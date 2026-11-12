@@ -49,6 +49,9 @@
 ```bash
 node scripts/docs-check.mjs   # G6：链接、模板完整性、术语、表名、服务键、占位词
 node scripts/check-deps.mjs   # G3：包依赖白名单、vendor 直连、internal 路径（代码阶段生效）
+
+# 或经由根 package.json
+pnpm check                     # 以上两项的组合
 ```
 
 ## 写作约定

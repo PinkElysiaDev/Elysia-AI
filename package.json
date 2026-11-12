@@ -1,0 +1,23 @@
+{
+  "name": "@elysia-ai/root",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Elysia-AI monorepo root（当前阶段仅含设计文档与自检脚本）",
+  "packageManager": "pnpm@10.0.0",
+  "engines": {
+    "node": ">=24.9"
+  },
+  "workspaces": [
+    "packages/*",
+    "plugins/*",
+    "apps/*",
+    "vendor/cordis/*"
+  ],
+  "scripts": {
+    "check:docs": "node scripts/docs-check.mjs",
+    "check:deps": "node scripts/check-deps.mjs",
+    "check": "pnpm check:docs && pnpm check:deps"
+  },
+  "license": "MIT"
+}
