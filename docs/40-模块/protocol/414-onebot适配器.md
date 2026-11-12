@@ -522,7 +522,7 @@ bot.send(channelId, elements)
 {
   "entries": {
     "adapter-onebot": {
-      "name": "@elysia-ai/plugin-adapter-onebot",
+      "plugin": "@elysia-ai/plugin-adapter-onebot",
       "config": {
         "protocol": "ws-reverse",
         "endpoint": "ws://0.0.0.0:6700",

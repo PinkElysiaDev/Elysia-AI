@@ -243,7 +243,7 @@ export default function createPanel(): PanelModule
 
 ```jsonc
 {
-  "name": "@elysia-ai/plugin-webui-console",
+  "plugin": "@elysia-ai/plugin-webui-console",
   "elysia": {
     "kind": "panel",
     "displayName": { "zh": "控制台面板", "en": "Console Panel" },
