@@ -42,6 +42,15 @@
 
 底座：**cordis v4（vendor 内嵌，`@elysia-ai/cordis*`）**，全仓只经 `@elysia-ai/kernel` 单一入口访问。
 
+## 文档自检
+
+设计文档自带两项检查（无需安装依赖，Node ≥ 24 直接跑）：
+
+```bash
+node scripts/docs-check.mjs   # G6：链接、模板完整性、术语、表名、服务键、占位词
+node scripts/check-deps.mjs   # G3：包依赖白名单、vendor 直连、internal 路径（代码阶段生效）
+```
+
 ## 写作约定
 
 文档主语言为中文，风格要求**工程化 + 直白通俗**：每页开头一句话职责 + 一个生活化类比，随后进入 API 签名、数据结构、表字段、状态迁移级别的细节。术语以 [03-术语表](docs/00-总纲/03-术语表.md) 为唯一基准。
