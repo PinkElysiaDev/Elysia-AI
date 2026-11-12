@@ -133,6 +133,8 @@ function checkTables(file, text, baseline) {
     if (word.endsWith('_id')) continue          // 列名
     if (word.startsWith('elysia.')) continue    // 文件名
     if (/^(packages|plugins|apps|docs|vendor|tests|scripts)\//.test(word)) continue
+    // 外部 API 字段名与常见模块名，不是我们的表
+    if (['node_modules', 'child_process', 'prompt_tokens', 'tool_calls', 'parallel_tool_calls'].includes(word)) continue
     if (baseline.tables.has(word)) continue
     warnings.push(`${relPath}: 疑似未定义的表名 "${word}"`)
   }
