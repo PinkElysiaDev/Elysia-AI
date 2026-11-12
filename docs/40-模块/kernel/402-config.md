@@ -195,7 +195,7 @@ export interface ConfigService {
 
 ### 4.1 根配置形状（`ElysiaConfig`）
 
-与 [23-配置约定](../../20-约定/23-配置约定.md) §3 完全一致；此处只列 ConfigStore 关心的字段。
+顶层段白名单以 [23-配置约定](../../20-约定/23-配置约定.md) §3 的"顶层段白名单"为准，本节与之逐项对应；各段的字段细节由归属模块页定义（下表的注释链接）。
 
 ```ts
 export interface ElysiaConfig {
@@ -203,7 +203,7 @@ export interface ElysiaConfig {
   readonly version: number                    // 配置格式版本，见 §4.4
   readonly workspace: {
     readonly dataDir: string                  // 相对 workspace 根
-    readonly logLevel: 'trace' | 'debug' | 'info' | 'warn' | 'error'
+    readonly logLevel: 'trace' | 'debug' | 'info' | 'warn' | 'error' | 'fatal'
   }
   readonly runtime: {
     readonly selfMessage: 'process' | 'drop'
@@ -217,9 +217,17 @@ export interface ElysiaConfig {
     readonly default: number
     readonly commandDefault: number
   }
+  readonly permissions?: PermissionsConfig                    // 见 424 §6
+  readonly filters?: FiltersConfig                            // 见 425 §6
   readonly database: DatabaseConfig
   readonly i18n: { readonly default: string; readonly fallbacks: readonly string[] }
-  readonly agent: AgentConfig
+  readonly agent: AgentConfig                                 // sandbox/compaction/memory 的形状以 438 §6、437 §6 为准
+  readonly loader?: LoaderConfig                              // 见 401 §6
+  readonly hmr?: HmrConfig                                    // 见 403 §6
+  readonly observability?: ObservabilityConfig                // 见 450 §6
+  readonly server?: ServerConfig                              // 见 451 §6
+  readonly daemon?: DaemonConfig                              // 见 452 §6
+  readonly cli?: CliConfig                                    // 见 452 §6
   readonly webui: { readonly enabled: boolean; readonly port: number; readonly open: boolean }
   readonly adapters: Record<string, EntryInputLike>   // 键 = 实例 id
   readonly plugins: Record<string, EntryInputLike>    // 键 = 实例 id
@@ -301,7 +309,7 @@ export interface ConfigMigration {
 
 ```
 ctx.config.load()
-  ├─ ① 定位文件：ELYSIA_CONFIG → ./elysia.json → 报错（列搜索路径）
+  ├─ ① 定位文件：`ELYSIA_CONFIG`（若设置）→ `--cwd`/`ELYSIA_HOME` 下的 `elysia.json` → 从 cwd 向上查 8 层 → 报错（列搜索路径）
   ├─ ② 读字节 + 计算 sha256（记录 checksum）
   ├─ ③ JSON.parse（失败：CONFIG_PARSE，带 line/col）
   ├─ ④ 版本检查与迁移（§4.4）

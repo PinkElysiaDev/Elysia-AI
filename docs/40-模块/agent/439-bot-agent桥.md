@@ -433,7 +433,7 @@ const chatChannel: ApprovalChannel = {
 | `trigger.prefix` | `/ask` | L0 | 免 @ 的指令前缀 |
 | `trigger.ambient` | `false` | L0 | 群里所有消息都投递（谨慎开启） |
 | `output.stream` | `true` | L0 | 关掉则只在结束时发一条 |
-| `output.flushIntervalMs` | `1200` | L0 | |
+| `output.segmentIntervalMs` | `1200` | L0 | |
 | `output.maxChunkChars` | `800` | L0 | |
 | `output.editMessages` | `true` | L0 | 平台不支持时自动降级 |
 | `output.markdown` | `auto` | L0 | `auto` \| `plain` \| `html`；按平台能力降级 |

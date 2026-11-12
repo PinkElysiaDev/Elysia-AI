@@ -328,11 +328,11 @@ Entry(id='commands', inject={})
 
 | # | 阶段 | 谁做 | 失败语义 |
 |---|---|---|---|
-| **P0** | **定位 workspace** | `--cwd` → `ELYSIA_HOME` → 从 `process.cwd()` 向上找 `elysia.json`（最多 8 层） | 找不到 → `LOADER_NO_CONFIG`，打印搜索过的路径，**退出码 1** |
+| **P0** | **定位 workspace** | `--cwd` → `ELYSIA_HOME` → 从 `process.cwd()` 向上找 `elysia.json`（最多 8 层）；`ELYSIA_CONFIG` 可直接指定文件，优先级最高 | 找不到 → `LOADER_NO_CONFIG`，打印搜索过的路径，**退出码 1** |
 | **P1** | **读配置** | 委托 `ctx.config.load()`；返回 `EntryTreeInput` + revision 号 | 语法/schema 错 → 打印 `file:line:col` + JSON Pointer，**退出码 2**，不启动 |
 | **P2** | **建根 Context** | `new Context()` → provide logger/events → `ctx.plugin(LoaderPlugin)` 让 `ctx.loader` 上线 | 建不起来 = 框架级故障，**退出码 3**（守护进程退避重启） |
 | **P3** | **套用 entry 树** | 按树序逐个建 Entry（不等待激活）；`disabled` 的只登记不建 fiber | 单个 entry 结构非法 → 记录并跳过；`required` 由 P6 兜底 |
-| **P4** | **解析依赖与激活** | 静态检查 inject 图：成环 → `KERNEL_CIRCULAR_INJECT` 列完整环；然后 fiber 自行 PENDING→LOADING→ACTIVE | 成环 = 硬失败（退出码 3）；缺失服务 = 继续等 |
+| **P4** | **解析依赖与激活** | 静态检查 inject 图：成环 → `KERNEL_CIRCULAR_INJECT` 列完整环；然后 fiber 自行 PENDING→LOADING→ACTIVE | 成环 = 硬失败（**退出码 2**，属配置错误、不重启）；缺失服务 = 继续等 |
 | **P5** | **服务就绪** | 数据库迁移、适配器登录、调度器启动、agent 服务注册；等所有 fiber 稳定或 `settleTimeout` 到期 | 数据库失败 = 致命（退出码 3）；适配器失败 = 降级（记 warn，可重试） |
 | **P6** | **必须激活审计** | 跑 `audit()`：`required: true` 的 entry 必须 ACTIVE | 失败 → 全树 dispose → **退出码 4**；`strictBoot: false` 时降级 |
 | **P7** | **对外服务** | 打开 WebUI 监听、CLI 打印就绪、守护进程心跳开始 | 端口占用 → **退出码 5**；WebUI 起不来但 CLI 可用 → warn 并继续 |

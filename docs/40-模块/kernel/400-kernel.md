@@ -179,10 +179,10 @@ export function isElysiaError(err: unknown): err is ElysiaError
 /** 各包通过 declare module 往这张表里加自己的码；它是「已知码 → details 形状」的字典 */
 export interface ElysiaErrorMap {
   // KERNEL_* 是本包新增的码，需按 24 §1.3 的规矩登记进那张表
-  KERNEL_EFFECT_INVALID: { fiber: string; got: string }
+  KERNEL_INVALID_EFFECT: { fiber: string; got: string }
   KERNEL_INACTIVE_EFFECT: { fiber: string }
   KERNEL_DISPOSED_CONTEXT: { fiber: string; operation: string }
-  KERNEL_SERVICE_DUPLICATE: { name: string; owner: string }
+  KERNEL_DUPLICATE_SERVICE: { name: string; owner: string }
   KERNEL_UNINJECTED_READ: { name: string; plugin: string }
   KERNEL_UNTIL_TIMEOUT: { target: string; waitedMs: number }
   KERNEL_FORBIDDEN_INTERNAL: { event: string }
@@ -454,7 +454,7 @@ dispose(fiber)
 
 ### 6.1 一个特殊约束：kernel 先于配置
 
-kernel 在**读 `elysia.json` 之前**就必须能工作（S2 阶段配置错了要报错，报错要用 logger）。所以 kernel 的参数**不放在 `elysia.json` 里**，而是走两级：
+kernel 在**读 `elysia.json` 之前**就必须能工作（P2 阶段配置错了要报错，报错要用 logger）。所以 kernel 的参数**不放在 `elysia.json` 里**，而是走两级：
 
 | 级 | 来源 | 何时生效 | 用途 |
 |---|---|---|---|
@@ -570,7 +570,7 @@ kernel 不额外发明 `kernel/ready` —— 需要"框架起来了"的信号，
 | `KERNEL_UNINJECTED_READ` | `strictGates: true` 下读取未 inject 的服务 | 是（补 `inject` 即可） |
 | `KERNEL_FORBIDDEN_INTERNAL` | 监听了禁止业务使用的 `internal/*` 事件 | 是（改事件或走公开事件） |
 
-**`KERNEL_CIRCULAR_INJECT` 为什么不在运行期检测**：运行期检测需要遍历图，且成环的表现是"两个 fiber 永远 PENDING"，很难和"服务确实还没起来"区分。正确做法是在 `elysia doctor` 与 loader 的 S5 阶段做静态检查，把错误提前到启动期。
+**`KERNEL_CIRCULAR_INJECT` 为什么不在运行期检测**：运行期检测需要遍历图，且成环的表现是"两个 fiber 永远 PENDING"，很难和"服务确实还没起来"区分。正确做法是在 `elysia doctor` 与 loader 的 P4 阶段做静态检查，把错误提前到启动期。
 
 ### 8.2 effect 内部错误
 
