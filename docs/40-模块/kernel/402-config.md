@@ -71,9 +71,9 @@ config 处在 kernel 之上、loader 之下；它**不依赖** loader（避免�
 ```ts
 // packages/config/src/types.ts
 import type { EntryTreeInput } from '@elysia-ai/loader/types' // 类型仅此一处，避免运行时依赖
+import type { ReloadLevel } from '@elysia-ai/kernel'        // 唯一定义在 400-kernel
 
-/** 重载等级：见 docs/10-架构/14-生命周期.md §3 */
-export type ReloadLevel = 'L0' | 'L1' | 'L2' | 'L3'
+export type { ReloadLevel }
 
 /** 一次已校验的配置快照（不可变、深冻结） */
 export interface ConfigSnapshot {
@@ -177,7 +177,7 @@ export interface ConfigService {
 **调用规范**：
 
 - 业务模块**只读** `ctx.config.<段>` 的冻结对象；不持有引用做缓存（L0 热读会换引用，见 §5.3）。
-- 只有 `cli`、`webui`、`agent` 调用 `commit()`；`file-watch` 走内部分支，见 §5.5。
+- 调用 `commit()` 的只有：`cli`、`webui`、`agent`、`loader`（**仅启动期规范化后的回写**，用于补齐 id 与 `$comment` 迁移结果）、`file-watch`（走内部分支，见 §5.5）。运行期的 entry 增删改一律由 hmr 触发，loader 自身不主动提交。
 - `generateSchema()` 只在 `elysia config schema` 与启动后首次变化时调用，**不在每次 commit 时调用**（聚合成本高）。
 
 ### 3.3 事件
