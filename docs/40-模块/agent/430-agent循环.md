@@ -71,6 +71,8 @@ export class AgentLoop extends Service {
 }
 ```
 
+`TokenUsage` / `Message` / `ContentBlock` / `ModelSelection` 的定义在 [431-模型适配](431-模型适配.md) §3——本页只消费，不重复定义。`ContentBlock` 与 `Message` 也用于 [432](432-会话日志.md) 的事件载荷，三页共用同一份类型来源。
+
 `systemPrompt` 是可选依赖：没有它时用 `agent.profiles.<name>.systemPrompt.text` 的裸文本，行为退化但可用。这正是 `ctx.get('systemPrompt')` 的唯一合法场景（见 [01-设计理念](../../00-总纲/01-设计理念.md) 原则二）。
 
 ---
@@ -104,6 +106,13 @@ export interface TurnOutcome {
   readonly finalText?: string
   readonly usage: TokenUsage
   readonly error?: ElysiaError
+}
+
+/** 一条人/系统产生、准备交给模型的用户侧消息（`Message` 的窄化形态） */
+export interface UserMessage {
+  readonly role: 'user'
+  readonly content: readonly ContentBlock[]
+  readonly source?: MessageSource
 }
 
 /** 四种输入统一成一种载荷；kind 决定它在日志里的来源标记 */
@@ -167,6 +176,36 @@ export interface AgentHandle {
 
   /** 等待当前 turn 结束（没在跑则立即返回） */
   whenIdle(): Promise<TurnOutcome | undefined>
+}
+
+export interface CreateAgentOptions {
+  readonly profile?: string
+  readonly sessionId?: string          // 指定则复用该 id（声明式 agent 用）
+  readonly title?: string
+  readonly kind?: AgentKind
+  readonly parentId?: AgentId
+  readonly model?: ModelSelection
+  readonly tools?: { allow?: readonly string[]; deny?: readonly string[] }
+  readonly metadata?: Readonly<Record<string, JsonValue>>
+  /** 创建后是否立即按队列唤醒 */
+  readonly wake?: boolean
+}
+
+export interface ResumeAgentOptions {
+  readonly profile?: string
+  /** 只读恢复：不跑 turn、不拿写锁 */
+  readonly readOnly?: boolean
+  /** 恢复后补跑残留 turn */
+  readonly continueInterrupted?: boolean
+}
+
+export type AgentKind = 'root' | 'subagent' | 'fork' | 'workflow'
+
+/** 轻量引用：只带身份，不带能力（用于归因与事件载荷） */
+export interface AgentRef {
+  readonly id: AgentId
+  readonly sessionId: string
+  readonly kind: AgentKind
 }
 
 export type AbortReason =

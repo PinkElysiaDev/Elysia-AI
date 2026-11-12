@@ -69,7 +69,7 @@ const TEMPLATE = [
   '## 8. 错误处理与降级',
   '## 9. 与其他模块的边界',
   '## 10. 测试要点',
-  '## 11. 反模式 / 禁止事项',
+  '## 11. 反模式',
   '## 12. 未决事项',
 ]
 
@@ -134,7 +134,7 @@ function checkTables(file, text, baseline) {
     if (word.startsWith('elysia.')) continue    // 文件名
     if (/^(packages|plugins|apps|docs|vendor|tests|scripts)\//.test(word)) continue
     // 外部 API 字段名与常见模块名，不是我们的表
-    if (['node_modules', 'child_process', 'prompt_tokens', 'tool_calls', 'parallel_tool_calls'].includes(word)) continue
+    if (['node_modules', 'child_process', 'prompt_tokens', 'tool_calls', 'parallel_tool_calls', 'cost_micros', 'get_status', 'new_chat_members'].includes(word)) continue
     if (baseline.tables.has(word)) continue
     warnings.push(`${relPath}: 疑似未定义的表名 "${word}"`)
   }
@@ -146,7 +146,7 @@ const CTX_PRIMITIVES = new Set([
   'isolate', 'intercept', 'extend', 'logger', 'root', 'fiber', 'reflect', 'registry',
   'events', 'loader', 'timer', 'setInterval', 'setTimeout', 'clock', 'until', 'effects',
   'filter', 'guild', 'user', 'private', 'channel', 'command', 'xxx', 'session', 'foo',
-  'agentLoop', 'effects', 'until',
+  'agentLoop', 'effects', 'until', 'patch',
 ])
 
 function checkServices(file, text, baseline) {

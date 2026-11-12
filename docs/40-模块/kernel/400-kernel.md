@@ -127,61 +127,77 @@ export type { EffectNode, UntilOptions, LogLevel, LogMessage } from './types.ts'
 
 **约定**：kernel 的 `index.ts` 里**不允许出现业务逻辑**，只允许 `export ... from`、类型定义、以及不超过 20 行的纯工具。
 
-### 3.2 错误体系
+### 3.2 错误体系（与 [24-错误与日志](../../20-约定/24-错误与日志.md) 同一套类）
+
+kernel 提供基类与**错误码类型层**；各域按 [24-错误与日志](../../20-约定/24-错误与日志.md) §1.1 定义子类（`ConfigError` / `PluginError` / `AdapterError` / `SessionError` / `ToolError` / `LlmError` / `SandboxError` / `WebuiError`）。字段与 24 完全一致，不另立一套：
 
 ```ts
-/** 各包通过 declare module 往这张表里加自己的码 */
-export interface ElysiaErrorMap {
-  KERNEL_INACTIVE_EFFECT: { fiber: string }
-  KERNEL_INVALID_EFFECT: { fiber: string; got: string }
-  KERNEL_DUPLICATE_SERVICE: { name: string; owner: string }
-  KERNEL_CIRCULAR_INJECT: { chain: string[] }
-  KERNEL_UNTIL_TIMEOUT: { target: string; waitedMs: number }
-  KERNEL_DISPOSED_CONTEXT: { fiber: string }
-  KERNEL_ALREADY_BOUND: { name: string; scope: string }
-  KERNEL_UNINJECTED_READ: { name: string; plugin: string }
-  KERNEL_FORBIDDEN_INTERNAL: { event: string }
+export interface ElysiaErrorOptions {
+  details?: Record<string, unknown>
+  /** 明确回答"重试有没有意义"，默认 false */
+  retryable?: boolean
+  /** i18n key，不是自然语言；没有则用户看到通用文案 */
+  userMessage?: string
+  cause?: unknown
+  /** JSON Pointer，指向出错的配置位置（如 `/plugins/fs-tools/config/root`） */
+  pointer?: string
 }
 
-export type ElysiaErrorCode = keyof ElysiaErrorMap
+export class ElysiaError extends Error {
+  readonly code: string
+  readonly details?: Record<string, unknown>
+  readonly retryable: boolean
+  readonly userMessage?: string
+  readonly pointer?: string
 
-export interface ElysiaErrorOptions {
-  cause?: unknown
-  /** JSON Pointer，指向出错的配置/数据位置（如 `/plugins/3/config/token`） */
-  pointer?: string
-  /** 面向用户的 i18n 键，由 presentation 层翻译 */
-  messageKey?: string
+  constructor(code: string, options?: ElysiaErrorOptions)
+
+  /** 结构化序列化：日志、RPC、审计统一走它，禁止直接 JSON.stringify(err) */
+  toJSON(): ElysiaErrorJson
+
+  /** 把任意 unknown 收敛成 ElysiaError；非错误对象包成 fallback 码 */
+  static from(err: unknown, fallback: string): ElysiaError
 }
 
 export interface ElysiaErrorJson {
   name: string
   code: string
   message: string
+  details?: Record<string, unknown>
+  retryable: boolean
+  userMessage?: string
   pointer?: string
-  messageKey?: string
-  data?: Record<string, unknown>
   cause?: ElysiaErrorJson | string
-}
-
-export class ElysiaError<C extends ElysiaErrorCode = ElysiaErrorCode> extends Error {
-  readonly code: C
-  readonly data: ElysiaErrorMap[C]
-  readonly pointer?: string
-  readonly messageKey?: string
-
-  constructor(code: C, data: ElysiaErrorMap[C], message?: string, options?: ElysiaErrorOptions)
-
-  /** 结构化序列化：日志、RPC、审计统一走它，禁止直接 JSON.stringify(err) */
-  toJSON(): ElysiaErrorJson
-
-  /** 把任意 unknown 收敛成 ElysiaError；非错误对象包成 `fallback` 码 */
-  static from(err: unknown, fallback: ElysiaErrorCode): ElysiaError
 }
 
 export function isElysiaError(err: unknown): err is ElysiaError
 ```
 
-**为什么错误码要带类型化的 `data`**：日志与 RPC 需要机器可读的上下文（哪个 fiber、哪个 pointer）。把 `data` 的形状写进 `ElysiaErrorMap`，上报方就无法漏字段，消费方 `switch (err.code)` 后 `err.data` 自动收窄。
+**类型层**（不改变运行时行为，只是让 `code` 与 `details` 对齐）：
+
+```ts
+/** 各包通过 declare module 往这张表里加自己的码；它是「已知码 → details 形状」的字典 */
+export interface ElysiaErrorMap {
+  // KERNEL_* 是本包新增的码，需按 24 §1.3 的规矩登记进那张表
+  KERNEL_EFFECT_INVALID: { fiber: string; got: string }
+  KERNEL_INACTIVE_EFFECT: { fiber: string }
+  KERNEL_DISPOSED_CONTEXT: { fiber: string; operation: string }
+  KERNEL_SERVICE_DUPLICATE: { name: string; owner: string }
+  KERNEL_UNINJECTED_READ: { name: string; plugin: string }
+  KERNEL_UNTIL_TIMEOUT: { target: string; waitedMs: number }
+  KERNEL_FORBIDDEN_INTERNAL: { event: string }
+
+  // 已由 24 §1.3 登记、kernel 只是产出方的码
+  PLUGIN_CYCLE: { chain: string[] }
+  PLUGIN_APPLY_FAILED: { fiber: string; plugin: string }
+}
+
+export type KnownErrorCode = keyof ElysiaErrorMap
+```
+
+**命名规矩**（照 24 §1.2）：`<域>_<原因>`，大写下划线。kernel 的域前缀是 `KERNEL`；凡是 24 已经登记过的概念（依赖环 `PLUGIN_CYCLE`、apply 失败 `PLUGIN_APPLY_FAILED`），**一律复用已有码，不许另造一个 `KERNEL_CIRCULAR_INJECT`**。
+
+**为什么这里既有 `string` 又有 `KnownErrorCode`**：`ElysiaError.code` 必须是 `string`——它要能承载第三方插件自定义的码，闭成联合类型会让插件无法扩展。类型层的价值在**消费侧**：`switch (err.code)` 命中已登记的码时，`err.details` 会被收窄成对应形状；写测试与 WebUI 错误映射都靠它。
 
 ### 3.3 Context 增强（kernel 自己声明的部分）
 
@@ -436,41 +452,46 @@ dispose(fiber)
 
 ## 6. 配置项
 
-`elysia.json` 的 `kernel` 段（完整字段与优先级规则见 [402-config](402-config.md)）：
+### 6.1 一个特殊约束：kernel 先于配置
+
+kernel 在**读 `elysia.json` 之前**就必须能工作（S2 阶段配置错了要报错，报错要用 logger）。所以 kernel 的参数**不放在 `elysia.json` 里**，而是走两级：
+
+| 级 | 来源 | 何时生效 | 用途 |
+|---|---|---|---|
+| 引导级 | 环境变量 `ELYSIA_KERNEL_*` | 进程启动即读 | 决定 logger 初始化形态、门规严格度 |
+| 运行级 | `elysia.json` → `workspace.logLevel` | 配置加载完成后覆盖 | 只覆盖日志级别这一个字段 |
+
+`workspace.logLevel` 是 [23-配置约定](../../20-约定/23-配置约定.md) §3 里已有的字段，kernel 不新增顶层段。
+
+```bash
+# 引导级环境变量（全部可选，前缀 ELYSIA_KERNEL_）
+ELYSIA_KERNEL_LOG_LEVEL=info
+ELYSIA_KERNEL_LOG_FORMAT=pretty       # pretty | json
+ELYSIA_KERNEL_LOG_BUFFER=1000
+ELYSIA_KERNEL_STRICT_GATES=true
+ELYSIA_KERNEL_TRACE_OUTER_STACK=true
+```
 
 ```json
 {
-  "kernel": {
-    "logger": {
-      "level": "info",
-      "bufferSize": 1000,
-      "maxLineLength": 10240,
-      "exporter": "console"
-    },
-    "effect": {
-      "slowWarnMs": 2000,
-      "strictGates": true,
-      "warnDisposedContext": true
-    },
-    "fiber": {
-      "traceOuterStack": true
-    }
+  "workspace": {
+    "dataDir": "./data",
+    "logLevel": "info"
   }
 }
 ```
 
-| 字段 | 类型 | 默认值 | 生效等级 | 说明 |
+| 参数 | 类型 | 默认值 | 运行期可否改 | 说明 |
 |---|---|---|---|---|
-| `kernel.logger.level` | `"trace"\|"debug"\|"info"\|"warn"\|"error"\|"fatal"` | `"info"` | L0 | 全局默认级别；exporter 可按名字覆写 |
-| `kernel.logger.bufferSize` | `integer` | `1000` | L2 | 环形缓冲容量；改动需重建 logger exporter |
-| `kernel.logger.maxLineLength` | `integer` | `10240` | L0 | 单行日志截断阈值，超出加 `...` |
-| `kernel.logger.exporter` | `"console"\|"silent"` | `"console"` | L2 | `silent` 用于测试与嵌入式 |
-| `kernel.effect.slowWarnMs` | `integer` | `2000` | L0 | 单条 effect 注册耗时超阈值 → `warn` 日志（查慢初始化） |
-| `kernel.effect.strictGates` | `boolean` | `true` | L2 | 关闭后 `ctx.get()` 的未注入读取只 warn 不抛（**仅测试用**） |
-| `kernel.effect.warnDisposedContext` | `boolean` | `true` | L0 | 已 dispose 的 ctx 上发生读取时打 warn |
-| `kernel.fiber.traceOuterStack` | `boolean` | `true` | L2 | 捕获 effect 登记现场调用栈，错误信息带"外层栈" |
+| `ELYSIA_KERNEL_LOG_LEVEL` / `workspace.logLevel` | `trace\|debug\|info\|warn\|error\|fatal` | `"info"` | ✔ L0 | 全局默认级别；exporter 可按名字覆写 |
+| `ELYSIA_KERNEL_LOG_FORMAT` | `pretty\|json` | `"pretty"`（TTY）/ `"json"`（非 TTY） | ✘（L2） | 控制台渲染格式 |
+| `ELYSIA_KERNEL_LOG_BUFFER` | `integer` | `1000` | ✘（L2） | 环形缓冲容量；WebUI 日志回放读它 |
+| `ELYSIA_KERNEL_STRICT_GATES` | `boolean` | `true` | ✘（L2） | 未注入读服务时抛 `KERNEL_UNINJECTED_READ` |
+| `ELYSIA_KERNEL_TRACE_OUTER_STACK` | `boolean` | `true` | ✘（L2） | 捕获 effect 登记现场调用栈 |
 
-**为什么 `strictGates` 允许关**：迁移期与测试夹具需要"随便读一下"。但它默认 `true`，且关闭时启动日志会打一条 `warn`——让"我关过它"这件事留下痕迹。
+**为什么这些不进配置文件**：它们决定"框架怎么报告问题"。如果配置文件本身坏了，配置里的日志级别就读不到——那正是最需要日志的时刻。引导级参数只能来自进程环境，这是唯一可靠的位置。
+
+**为什么 `STRICT_GATES` 允许关**：测试夹具与一次性脚本需要"随便读一下"。默认 `true`，关闭时启动日志必打一条 `warn`——让"我关过它"留下痕迹。
 
 ---
 
@@ -588,7 +609,7 @@ kernel 不额外发明 `kernel/ready` —— 需要"框架起来了"的信号，
 | runtime / agent | 提供 `Service` / 事件原语 | 全部业务语义 | 无（它们只依赖 kernel 的公开面） |
 | [450-可观测性](../ops/450-可观测性.md) | 提供日志骨架与环形缓冲 | 落盘、指标、审计、traceId 注入 | `LogMessage`、`logger.exporter` |
 
-**反向禁令**：kernel 不 import 任何 `packages/*` 或 `plugins/*`；kernel 不读 `process.env`（唯一例外是 `ELYSIA_LOG_LEVEL` 这一个引导期开关，且必须在文档里登记）；kernel 不认识 `elysia.json`。
+**反向禁令**：kernel 不 import 任何 `packages/*` 或 `plugins/*`；kernel 不读 `process.env`（唯一例外是 §6.1 列出的 `ELYSIA_KERNEL_*` 引导参数，每个都必须在本文登记）；kernel 不认识 `elysia.json` 的文件格式，只接受 `workspace.logLevel` 这一个值。
 
 ---
 

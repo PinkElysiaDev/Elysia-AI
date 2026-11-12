@@ -16,7 +16,7 @@
 | 定义 RPC 方法与参数校验规则 | [441-RPC协议](441-RPC协议.md) |
 | 渲染任何界面、管理前端状态 | [442-前端](442-前端.md) |
 | 决定插槽与面板长什么样、怎么加载 | [443-ui-slots](443-ui-slots.md) |
-| 读写数据库（含 `webui_tokens`） | `ctx.database`（见 [31-数据库表结构](../../30-数据/31-数据库表结构.md) §3.8） |
+| 读写数据库（含 `webui_tokens` 表） | `ctx.database`（表定义见 [31-数据库表结构](../../30-数据/31-数据库表结构.md) §3 末段） |
 | 改配置（写 `elysia.json`） | `ctx.config`（见 [402-config](../kernel/402-config.md)） |
 | 采集日志与指标 | `ctx.logger` / `ctx.metrics`（见 [450-可观测性](../ops/450-可观测性.md)） |
 | 反向代理、TLS 证书签发、多实例负载均衡 | 部署层（见 [451-部署](../ops/451-部署.md)） |
@@ -218,7 +218,8 @@ export class UISlotService extends Service {
 | `GET` | `/panels/<pluginId>/<panelId>.js` | 面板 ESM 入口 | 无 | `max-age=300` |
 | `GET` | `/healthz` | 存活探针 | 无 | `no-store` |
 | `GET` | `/readyz` | 就绪探针 | 无 | `no-store` |
-| `GET` | `/login` | token → cookie 交换，302 到 `/` | token | `no-store` |
+| `GET` | `/login?token=<t>` | token → cookie 交换，302 到 `basePath`（CLI 打开浏览器用） | token | `no-store` |
+| `POST` | `/login?token=<t>` | 同上但返回 `{ ok: true }`，供 SPA 启动时用 XHR 换取（避免整页跳转） | token | `no-store` |
 
 **SPA 回退规则**：只有 `GET` 且 `Accept` 含 `text/html` 且路径不含 `.` 时回退到 `index.html`。避免把 `/assets/foo.js` 的 404 变成一份 HTML（那会让浏览器把 HTML 当 JS 执行，报错极难查）。
 
@@ -231,7 +232,9 @@ export class UISlotService extends Service {
 | 一次性登录 URL | `?token=<临时令牌>` | 默认 120 秒 | 内存 Map，用完即删 |
 
 ```ts
-export type RpcScope = 'read' | 'write' | 'admin' | 'agent'
+/** 定义在 441（协议）的 rpc/protocol.ts，此处 import 后再 re-export；全仓只有一处定义 */
+import type { RpcPeer, RpcScope } from './rpc/protocol.ts'
+export type { RpcPeer, RpcScope }
 
 export interface TokenRecord {
   readonly id: string
