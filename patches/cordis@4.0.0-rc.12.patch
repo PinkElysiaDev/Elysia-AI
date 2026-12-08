@@ -1,0 +1,257 @@
+diff --git a/lib/index.js b/lib/index.js
+index 73a17e1c994b7b0f27db6be212284cd8db116611..4e68da550fbd2e6e940116a5e7ce0e76e7033f1b 100644
+--- a/lib/index.js
++++ b/lib/index.js
+@@ -326,6 +326,32 @@ var CordisError = class _CordisError extends Error {
+     INACTIVE_EFFECT: "cannot create effect on inactive context"
+   };
+ })(CordisError || (CordisError = {}));
++var effectInertia = /* @__PURE__ */ new WeakMap();
++function runDisposable(dispose) {
++  const result = dispose();
++  return effectInertia.get(dispose)?.() ?? result;
++}
++__name(runDisposable, "runDisposable");
++function emitPluginDisposed(context, fiber) {
++  const args = ["internal/plugin", fiber];
++  let resolved;
++  try {
++    resolved = context.events._resolve("emit", args);
++  } catch (error) {
++    context.logger.error(error);
++    return;
++  }
++  const [thisArg, callbacks] = resolved;
++  for (const callback of callbacks) {
++    try {
++      const returned = Reflect.apply(callback, thisArg, args);
++      void Promise.resolve(returned).catch((error) => context.logger.error(error));
++    } catch (error) {
++      context.logger.error(error);
++    }
++  }
++}
++__name(emitPluginDisposed, "emitPluginDisposed");
+ var INACTIVE = "__INACTIVE__";
+ var Fiber = class {
+   constructor(parent, config, inject, runtime, getOuterStack) {
+@@ -356,21 +382,11 @@ var Fiber = class {
+         }, "execute"),
+         collect
+       };
+-      this.context.emit("internal/plugin", this);
+-      for (const name of Object.keys(this.inject)) {
+-        this._checkImpl(name);
+-      }
+       this.dispose = parent.fiber.effect(() => {
+         const remove = runtime.fibers.push(this);
+-        try {
+-          this._refresh();
+-        } catch (error) {
+-          this.ctx.logger.error(error);
+-          this._error = error;
+-        }
+         return async () => {
+           this.uid = null;
+-          this.context.emit("internal/plugin", this);
++          emitPluginDisposed(this.context, this);
+           if (this.ctx.registry.has(runtime.callback)) {
+             remove();
+             if (!runtime.fibers.length) {
+@@ -378,6 +394,12 @@ var Fiber = class {
+             }
+           }
+           this._setEpoch(INACTIVE);
++          if (!this.inertia && this._disposables.length) {
++            this._updateState(() => {
++              this.inertia = this._unload();
++              return 5 /* UNLOADING */;
++            });
++          }
+           while (this.inertia) {
+             await this.inertia;
+           }
+@@ -385,6 +407,23 @@ var Fiber = class {
+           });
+         };
+       }, "ctx.plugin()");
++      try {
++        this.context.emit("internal/plugin", this);
++      } catch (error) {
++        void Promise.resolve(this.dispose()).catch((reason) => this.ctx.logger.error(reason));
++        throw error;
++      }
++      if (this.uid !== null && parent.fiber.state !== 5 /* UNLOADING */) {
++        for (const name of Object.keys(this.inject)) {
++          this._checkImpl(name);
++        }
++        try {
++          this._refresh();
++        } catch (error) {
++          this.ctx.logger.error(error);
++          this._error = error;
++        }
++      }
+     } else {
+       this.uid = 0;
+       this.ctx = this.context = parent;
+@@ -483,20 +522,27 @@ var Fiber = class {
+   }
+   effect(execute, label = "anonymous") {
+     this.assertActive();
++    if (this.state === 5 /* UNLOADING */) {
++      throw new CordisError("INACTIVE_EFFECT");
++    }
+     const disposables = [];
++    let disposing = false;
++    let disposalTask;
+     const dispose = /* @__PURE__ */ __name(() => {
++      if (disposing) return disposalTask;
++      disposing = true;
+       let task2;
+       for (const dispose2 of disposables.splice(0).reverse()) {
+         if (task2) {
+-          task2 = task2.then(dispose2);
++          task2 = task2.then(() => runDisposable(dispose2));
+         } else {
+-          const result = dispose2();
++          const result = runDisposable(dispose2);
+           if (isObject(result) && "then" in result) {
+             task2 = result;
+           }
+         }
+       }
+-      return task2;
++      return disposalTask = task2;
+     }, "dispose");
+     const meta = { label, children: [] };
+     const runner = {
+@@ -512,27 +558,91 @@ var Fiber = class {
+       getOuterStack: buildOuterStack()
+     };
+     let task;
++    let executing = true;
++    let resolveSetup;
++    let rejectSetup;
++    let setupBarrier;
++    let setupFailed = false;
++    let inFlight;
++    let removeWrapper = () => false;
++    const waitForSetup = /* @__PURE__ */ __name(() => {
++      setupBarrier ??= new Promise((resolve, reject) => {
++        resolveSetup = resolve;
++        rejectSetup = reject;
++      });
++      return setupBarrier;
++    }, "waitForSetup");
++    const disposeAfter = /* @__PURE__ */ __name((setup) => {
++      return Promise.resolve(setup).then(
++        () => dispose(),
++        async (reason) => {
++          await dispose();
++          throw reason;
++        }
++      );
++    }, "disposeAfter");
++    const finalizeDisposal = /* @__PURE__ */ __name((callback) => {
++      let result;
++      try {
++        result = callback();
++      } catch (error) {
++        removeWrapper();
++        throw error;
++      }
++      if (isObject(result) && "then" in result) {
++        const pending = Promise.resolve(result).finally(() => {
++          removeWrapper();
++          if (inFlight === pending) inFlight = void 0;
++        });
++        return inFlight = pending;
++      }
++      removeWrapper();
++      return result;
++    }, "finalizeDisposal");
++    const wrapper = defineProperty2(() => {
++      if (!runner.epoch) return setupFailed ? inFlight : void 0;
++      runner.epoch = false;
++      return finalizeDisposal(() => {
++        if (executing) return disposeAfter(waitForSetup());
++        return task ? disposeAfter(task) : dispose();
++      });
++    }, symbols.effect, meta);
++    effectInertia.set(wrapper, () => inFlight);
++    removeWrapper = this._disposables.push(wrapper);
+     try {
+       task = this._execute(runner);
+     } catch (reason) {
+-      dispose();
++      executing = false;
++      setupFailed = true;
++      runner.epoch = false;
++      let cleanup;
++      try {
++        cleanup = finalizeDisposal(dispose);
++      } finally {
++        rejectSetup?.(reason);
++      }
++      if (isObject(cleanup) && "then" in cleanup) {
++        cleanup.catch((error) => this.ctx.logger.error(error));
++      }
+       throw reason;
+     }
+-    task?.catch(dispose).catch((error) => this.ctx.logger.error(error));
+-    const wrapper = defineProperty2(() => {
+-      if (!runner.epoch) return;
++    executing = false;
++    if (setupBarrier) {
++      Promise.resolve(task).then(resolveSetup, rejectSetup);
++    }
++    task?.catch(() => {
++      if (!runner.epoch) return dispose();
+       runner.epoch = false;
+-      return task ? task.then(dispose) : dispose();
+-    }, symbols.effect, meta);
++      return finalizeDisposal(dispose);
++    }).catch((error) => this.ctx.logger.error(error));
+     const disposeAsync = /* @__PURE__ */ __name(() => {
+       if (!runner.epoch) return;
+       runner.epoch = false;
+-      return dispose();
++      return finalizeDisposal(dispose);
+     }, "disposeAsync");
+     wrapper.then = async (onFulfilled, onRejected) => {
+       return Promise.resolve(task).then(() => disposeAsync).then(onFulfilled, onRejected);
+     };
+-    disposables.push(this._disposables.push(wrapper));
+     return wrapper;
+   }
+   getEffects() {
+@@ -635,7 +745,7 @@ var Fiber = class {
+         await composeError(async (info) => {
+           await Promise.resolve();
+           info.error = new Error();
+-          await dispose();
++          await runDisposable(dispose);
+         }, this._runner.getOuterStack);
+       } catch (reason) {
+         this.ctx.logger.error(reason);
+@@ -804,6 +914,9 @@ var EventsService = class {
+       options = { prepend: options };
+     }
+     this.ctx.fiber.assertActive();
++    if (this.ctx.fiber.state === 5 /* UNLOADING */) {
++      throw new CordisError("INACTIVE_EFFECT");
++    }
+     listener = this.ctx.reflect.bind(listener);
+     const result = this.bail(this.ctx, "internal/listener", name, listener, options);
+     if (result) return result;
+@@ -1490,6 +1603,9 @@ var RegistryService = class {
+     const callback = this.resolve(plugin);
+     if (!callback) throw new Error('invalid plugin, expect function or object with an "apply" method, received ' + typeof plugin);
+     this.ctx.fiber.assertActive();
++    if (this.ctx.fiber.state === 5 /* UNLOADING */) {
++      throw new CordisError("INACTIVE_EFFECT");
++    }
+     let runtime = this._internal.get(callback);
+     if (!runtime) {
+       let name = plugin.name;

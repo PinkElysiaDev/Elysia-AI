@@ -1,21 +1,29 @@
 {
   "name": "@elysia-ai/root",
-  "version": "0.1.0-design",
+  "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Elysia-AI — 以 Agent 为一等公民的新时代通用 Bot 框架（完整项目设计文档）",
-  "packageManager": "pnpm@10.0.0",
+  "description": "Elysia-AI — 以 Agent 为一等公民的新时代通用 Bot 框架",
+  "packageManager": "pnpm@10.34.9",
   "engines": {
     "node": ">=24.9.0"
   },
-  "workspaces": [
-    "packages/*",
-    "plugins/*",
-    "apps/*"
-  ],
   "scripts": {
+    "build": "pnpm -r --if-present run build",
+    "typecheck": "tsc --noEmit && pnpm -r --if-present run typecheck",
+    "lint": "biome check .",
+    "lint:fix": "biome check --write .",
+    "test": "vitest run",
+    "check:deps": "node scripts/check-deps.mjs",
     "check:docs": "node scripts/docs-check.mjs",
-    "check": "node scripts/docs-check.mjs"
+    "check": "pnpm run typecheck && pnpm run lint && pnpm run test && pnpm run check:deps && pnpm run check:docs"
+  },
+  "devDependencies": {
+    "@biomejs/biome": "^2.6.10",
+    "@types/node": "^24.19.4",
+    "tsdown": "^0.23.9",
+    "typescript": "~5.9.3",
+    "vitest": "^4.1.12"
   },
   "license": "MIT"
 }

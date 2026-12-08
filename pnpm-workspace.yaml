@@ -1,0 +1,7 @@
+packages:
+  - packages/*
+  - plugins/*
+  - apps/*
+
+patchedDependencies:
+  cordis@4.0.0-rc.12: patches/cordis@4.0.0-rc.12.patch

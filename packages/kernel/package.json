@@ -1,0 +1,31 @@
+{
+  "name": "@elysia-ai/kernel",
+  "version": "0.1.0",
+  "description": "Elysia-AI L0 kernel facade over Cordis v4 with V6 concurrency hardening",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "engines": {
+    "node": ">=24.9.0"
+  },
+  "scripts": {
+    "build": "tsdown src/index.ts --dts --format esm --clean",
+    "typecheck": "tsc --noEmit"
+  },
+  "tsdown": {
+    "fixedExtension": false
+  },
+  "dependencies": {
+    "cordis": "4.0.0-rc.12",
+    "zod": "^4.6.7"
+  },
+  "license": "MIT"
+}
