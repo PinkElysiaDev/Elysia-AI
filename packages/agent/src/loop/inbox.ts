@@ -1,0 +1,537 @@
+import { EventSurface } from '@elysia-ai/database'
+import { AsyncSerialMutex, ElysiaError, ErrorDomain, isPlainRecord } from '@elysia-ai/kernel'
+import type { ContentBlock } from '../llm/types.ts'
+import { type EventAppender, generateUuidV7 } from '../session/store.ts'
+import {
+  type AgentEventRecord,
+  AgentEventType,
+  type AppendEventInput,
+  type PrincipalRef,
+} from '../session/types.ts'
+import {
+  AgentErrorCode,
+  type InboxDequeuedPayload,
+  type InboxEnqueuedPayload,
+  InboxMode,
+  type PendingInboxItem,
+} from './types.ts'
+
+const HTTP_STATUS_BAD_REQUEST = 400
+const INBOX_LOGGER_SCOPE = 'agent:inbox'
+
+/**
+ * Minimal logger interface accepted by {@link DurableInbox} for security audit warnings.
+ */
+export interface InboxLogger {
+  warn(details: unknown, message?: string): void
+}
+
+/**
+ * Configuration options for constructing a {@link DurableInbox}.
+ */
+export interface DurableInboxOptions {
+  /** Append-only event store backing `inbox.enqueued` and `inbox.dequeued` persistence. */
+  readonly appender: EventAppender
+  /** Optional structured logger recording downgraded unauthorized `steer` attempts. */
+  readonly logger?: InboxLogger
+  /** Optional injectable wall-clock function returning UTC milliseconds. */
+  readonly now?: () => number
+}
+
+/**
+ * Input submitted to {@link DurableInbox.enqueue}.
+ */
+export interface EnqueueInboxInput {
+  /** Target persisted Agent session identifier. */
+  readonly sessionId: string
+  /** Non-empty content blocks to persist in the Durable Inbox. */
+  readonly content: readonly ContentBlock[]
+  /** Immutable authenticated principal submitting this message. */
+  readonly principal: PrincipalRef
+  /** Requested delivery mode (`followup` by default; `steer` requires initiator or admin). */
+  readonly requestedMode?: InboxMode
+  /** Principal who initiated the currently active Turn, used to authorize `steer` requests. */
+  readonly activeTurnPrincipal?: PrincipalRef | null
+  /** Optional explicit Turn ID recorded on the `inbox.enqueued` event. */
+  readonly turnId?: string
+  /** Optional explicit inbox item ID (defaults to generated UUIDv7). */
+  readonly inboxId?: string
+  /** Optional model override carried forward when the item executes. */
+  readonly modelId?: string
+  /** Optional extra system prompt sections carried forward when the item executes. */
+  readonly systemSections?: readonly string[]
+  /** Optional opaque metadata carried forward when the item executes. */
+  readonly metadata?: Readonly<Record<string, unknown>>
+}
+
+/**
+ * Outcome returned by {@link DurableInbox.enqueue}.
+ */
+export interface EnqueueInboxResult {
+  /** Persisted pending inbox item reflecting the effective authorized queue mode. */
+  readonly item: PendingInboxItem
+  /** Committed `inbox.enqueued` event record. */
+  readonly record: AgentEventRecord
+  /** `true` when an unauthorized `steer` request was downgraded to `followup`. */
+  readonly isDowngraded: boolean
+}
+
+/**
+ * Consumer attribution recorded in `inbox.dequeued` events.
+ */
+export interface InboxConsumerRef {
+  /** Turn identifier consuming the item (defaults to `item.inboxId` when omitted). */
+  readonly turnId?: string
+  readonly stepId?: string | null
+}
+
+/**
+ * Reconstructed pending queues split by effective delivery mode in ascending `seq` order.
+ */
+export interface ReconstructedInboxQueues {
+  readonly steer: readonly PendingInboxItem[]
+  readonly followup: readonly PendingInboxItem[]
+}
+
+interface KeyedLockSlot {
+  readonly mutex: AsyncSerialMutex
+  pendingCount: number
+}
+
+/**
+ * Per-key serial mutex manager automatically pruning idle lock slots once drained.
+ */
+export class KeyedSerialLock {
+  private readonly slots = new Map<string, KeyedLockSlot>()
+
+  /**
+   * Execute `task` exclusively for `key`, serializing concurrent callers sharing the same key.
+   *
+   * @param key - Logical serialization key (for example `sessionId`).
+   * @param task - Asynchronous critical section executed while holding the lock.
+   * @returns Value resolved by `task`.
+   */
+  async runExclusive<TResult>(key: string, task: () => Promise<TResult>): Promise<TResult> {
+    let slot = this.slots.get(key)
+    if (!slot) {
+      slot = { mutex: new AsyncSerialMutex(), pendingCount: 0 }
+      this.slots.set(key, slot)
+    }
+    slot.pendingCount += 1
+    try {
+      return await slot.mutex.runExclusive(task)
+    } finally {
+      slot.pendingCount -= 1
+      if (slot.pendingCount === 0 && this.slots.get(key) === slot) {
+        this.slots.delete(key)
+      }
+    }
+  }
+}
+
+/**
+ * Verify whether `candidate` is authorized to submit a `steer` directive into an active Turn.
+ *
+ * Only administrators (`isAdmin === true`) or the exact authenticated initiator (`userId` match)
+ * of the active Turn may steer; ordinary members are strictly denied steering privileges.
+ *
+ * @param candidate - Authenticated principal attempting to steer.
+ * @param activeTurnPrincipal - Principal who initiated the currently active Turn, or `null`.
+ * @returns `true` if `candidate` is permitted to enqueue a `steer` message.
+ */
+export function canPrincipalSteerTurn(
+  candidate: PrincipalRef,
+  activeTurnPrincipal: PrincipalRef | null,
+): boolean {
+  if (candidate.isAdmin) {
+    return true
+  }
+  if (activeTurnPrincipal === null) {
+    return false
+  }
+  return (
+    candidate.userId !== null &&
+    activeTurnPrincipal.userId !== null &&
+    candidate.userId === activeTurnPrincipal.userId
+  )
+}
+
+/**
+ * Resolve the effective {@link InboxMode} after applying `steer` authorization rules.
+ *
+ * Unauthorized `steer` requests automatically downgrade to `followup` rather than dropping input.
+ *
+ * @param requestedMode - Mode requested by the caller (defaults to `followup`).
+ * @param candidate - Authenticated submitting principal.
+ * @param activeTurnPrincipal - Initiator of the active Turn, or `null`.
+ * @returns Authorized effective mode and downgrade indicator.
+ */
+export function resolveEffectiveInboxMode(
+  requestedMode: InboxMode | undefined,
+  candidate: PrincipalRef,
+  activeTurnPrincipal: PrincipalRef | null,
+): { readonly mode: InboxMode; readonly isDowngraded: boolean } {
+  const normalizedRequest = requestedMode ?? InboxMode.FOLLOWUP
+  if (normalizedRequest !== InboxMode.STEER) {
+    return { mode: InboxMode.FOLLOWUP, isDowngraded: false }
+  }
+  if (canPrincipalSteerTurn(candidate, activeTurnPrincipal)) {
+    return { mode: InboxMode.STEER, isDowngraded: false }
+  }
+  return { mode: InboxMode.FOLLOWUP, isDowngraded: true }
+}
+
+function isValidInboxMode(value: unknown): value is InboxMode {
+  return value === InboxMode.FOLLOWUP || value === InboxMode.STEER
+}
+
+function parsePrincipalRef(raw: unknown): PrincipalRef | null {
+  if (!isPlainRecord(raw)) return null
+  if (
+    (raw.userId !== null && typeof raw.userId !== 'string') ||
+    typeof raw.displayName !== 'string' ||
+    typeof raw.role !== 'string' ||
+    typeof raw.isAdmin !== 'boolean'
+  ) {
+    return null
+  }
+  return Object.freeze({
+    userId: raw.userId,
+    displayName: raw.displayName,
+    role: raw.role,
+    isAdmin: raw.isAdmin,
+  })
+}
+
+function parsePendingInboxItem(event: AgentEventRecord): PendingInboxItem | null {
+  const payload = event.payload
+  const inboxId = typeof payload.inboxId === 'string' ? payload.inboxId : ''
+  const mode = payload.mode
+  const principal = parsePrincipalRef(payload.principal)
+  if (
+    inboxId.length === 0 ||
+    !isValidInboxMode(mode) ||
+    !principal ||
+    !Array.isArray(payload.content)
+  ) {
+    return null
+  }
+  const requestedMode = isValidInboxMode(payload.requestedMode) ? payload.requestedMode : mode
+  const isDowngraded = payload.isDowngraded === true
+  const modelId = typeof payload.modelId === 'string' ? payload.modelId : undefined
+  const systemSections = Array.isArray(payload.systemSections)
+    ? payload.systemSections.filter((item): item is string => typeof item === 'string')
+    : undefined
+  const metadata = isPlainRecord(payload.metadata) ? payload.metadata : undefined
+
+  return Object.freeze({
+    inboxId,
+    seq: event.seq,
+    requestedMode,
+    mode,
+    isDowngraded,
+    content: payload.content as readonly ContentBlock[],
+    principal,
+    modelId,
+    systemSections,
+    metadata,
+    createdAt: event.createdAt,
+  })
+}
+
+/**
+ * Purely reconstruct pending `steer` and `followup` queues from append-only `agent_events`.
+ *
+ * Computes `enqueued \ dequeued` in ascending `seq` order so crash restarts recover every
+ * unconsumed message deterministically with zero volatile queue state.
+ *
+ * @param events - Persisted session events (in any order; processed ascending by `seq`).
+ * @returns Frozen pending `steer` and `followup` queues.
+ */
+export function reconstructPendingInbox(
+  events: readonly AgentEventRecord[],
+): ReconstructedInboxQueues {
+  const ordered = [...events].sort((left, right) => left.seq - right.seq)
+  const dequeuedIds = new Set<string>()
+  for (const event of ordered) {
+    if (event.type !== AgentEventType.INBOX_DEQUEUED) continue
+    const inboxId = event.payload.inboxId
+    if (typeof inboxId === 'string' && inboxId.length > 0) {
+      dequeuedIds.add(inboxId)
+    }
+  }
+
+  const steer: PendingInboxItem[] = []
+  const followup: PendingInboxItem[] = []
+  for (const event of ordered) {
+    if (event.type !== AgentEventType.INBOX_ENQUEUED) continue
+    const item = parsePendingInboxItem(event)
+    if (!item || dequeuedIds.has(item.inboxId)) continue
+    if (item.mode === InboxMode.STEER) {
+      steer.push(item)
+    } else {
+      followup.push(item)
+    }
+  }
+
+  return Object.freeze({
+    steer: Object.freeze(steer),
+    followup: Object.freeze(followup),
+  })
+}
+
+function buildEnqueuedPayload(
+  inboxId: string,
+  requestedMode: InboxMode,
+  mode: InboxMode,
+  isDowngraded: boolean,
+  input: EnqueueInboxInput,
+): Record<string, unknown> {
+  const payload: Record<string, unknown> = {
+    inboxId,
+    requestedMode,
+    mode,
+    isDowngraded,
+    content: input.content,
+    principal: input.principal,
+  }
+  if (input.modelId !== undefined) {
+    payload.modelId = input.modelId
+  }
+  if (input.systemSections !== undefined && input.systemSections.length > 0) {
+    payload.systemSections = [...input.systemSections]
+  }
+  if (input.metadata !== undefined) {
+    payload.metadata = input.metadata
+  }
+  return payload satisfies Partial<InboxEnqueuedPayload> & Record<string, unknown>
+}
+
+function buildDequeuedEventInput(
+  sessionId: string,
+  item: PendingInboxItem,
+  consumer: InboxConsumerRef,
+  createdAt: number,
+): AppendEventInput {
+  const effectiveTurnId = consumer.turnId ?? item.inboxId
+  const payload: InboxDequeuedPayload = {
+    inboxId: item.inboxId,
+    mode: item.mode,
+    consumedByTurnId: effectiveTurnId,
+    consumedByStepId: consumer.stepId ?? null,
+  }
+  return {
+    sessionId,
+    turnId: effectiveTurnId,
+    stepId: consumer.stepId ?? null,
+    type: AgentEventType.INBOX_DEQUEUED,
+    surface: EventSurface.EPHEMERAL,
+    ignorable: 1,
+    payload: payload as unknown as Record<string, unknown>,
+    createdAt,
+  }
+}
+
+/**
+ * Append-only Durable Inbox coordinating `followup` (next-turn) and `steer` (next-step) queues
+ * purely through persisted `inbox.enqueued` / `inbox.dequeued` events in `agent_events`.
+ */
+export class DurableInbox {
+  private readonly appender: EventAppender
+  private readonly logger: InboxLogger | undefined
+  private readonly now: () => number
+  private readonly sessionLocks = new KeyedSerialLock()
+
+  /**
+   * Construct a {@link DurableInbox} backed by an {@link EventAppender}.
+   *
+   * @param options - Event appender, optional security logger, and clock provider.
+   */
+  constructor(options: DurableInboxOptions) {
+    this.appender = options.appender
+    this.logger = options.logger
+    this.now = options.now ?? Date.now
+  }
+
+  /**
+   * Validate, authorize, and persist a new message into the session's Durable Inbox.
+   *
+   * Unauthorized `steer` attempts from non-initiator, non-admin principals are automatically
+   * downgraded to `followup` with a security warning log.
+   *
+   * @param input - Session target, content blocks, principal, and optional mode/initiator context.
+   * @returns Committed pending item, event record, and downgrade flag.
+   */
+  async enqueue(input: EnqueueInboxInput): Promise<EnqueueInboxResult> {
+    if (input.content.length === 0) {
+      throw new ElysiaError({
+        code: AgentErrorCode.INBOX_INVALID,
+        domain: ErrorDomain.AGENT,
+        message: 'Inbox message content must contain at least one ContentBlock',
+        httpStatus: HTTP_STATUS_BAD_REQUEST,
+        retryable: false,
+      })
+    }
+
+    const requestedMode = input.requestedMode ?? InboxMode.FOLLOWUP
+    const { mode, isDowngraded } = resolveEffectiveInboxMode(
+      requestedMode,
+      input.principal,
+      input.activeTurnPrincipal ?? null,
+    )
+    if (isDowngraded) {
+      this.logDowngradedSteer(input, requestedMode, mode)
+    }
+
+    const createdAt = this.now()
+    const inboxId = input.inboxId ?? generateUuidV7(createdAt)
+    const record = await this.appender.append({
+      sessionId: input.sessionId,
+      turnId: input.turnId ?? inboxId,
+      stepId: null,
+      type: AgentEventType.INBOX_ENQUEUED,
+      surface: EventSurface.EPHEMERAL,
+      ignorable: 1,
+      payload: buildEnqueuedPayload(inboxId, requestedMode, mode, isDowngraded, input),
+      createdAt,
+    })
+
+    const item = parsePendingInboxItem(record) as PendingInboxItem
+    return Object.freeze({ item, record, isDowngraded })
+  }
+
+  private logDowngradedSteer(
+    input: EnqueueInboxInput,
+    requestedMode: InboxMode,
+    effectiveMode: InboxMode,
+  ): void {
+    this.logger?.warn(
+      {
+        scope: INBOX_LOGGER_SCOPE,
+        sessionId: input.sessionId,
+        actorUserId: input.principal.userId,
+        actorRole: input.principal.role,
+        requestedMode,
+        effectiveMode,
+      },
+      'downgraded unauthorized steer request to followup',
+    )
+  }
+
+  /**
+   * Reconstruct all currently unconsumed `steer` and `followup` items for a session.
+   *
+   * @param sessionId - Target session identifier.
+   * @returns Frozen pending queues ordered by ascending `seq`.
+   */
+  async listPending(sessionId: string): Promise<ReconstructedInboxQueues> {
+    const events = await this.appender.loadAllEvents(sessionId)
+    return reconstructPendingInbox(events)
+  }
+
+  /**
+   * Atomically dequeue the oldest pending item matching `mode` by appending `inbox.dequeued`.
+   *
+   * @param sessionId - Target session identifier.
+   * @param mode - Queue mode (`followup` or `steer`) to pop from.
+   * @param consumer - Turn and optional Step identifier consuming the item.
+   * @returns Dequeued {@link PendingInboxItem}, or `null` if the target queue is empty.
+   */
+  async dequeueNext(
+    sessionId: string,
+    mode: InboxMode,
+    consumer: InboxConsumerRef,
+  ): Promise<PendingInboxItem | null> {
+    return this.sessionLocks.runExclusive(sessionId, async () => {
+      const queues = await this.listPending(sessionId)
+      const queue = mode === InboxMode.STEER ? queues.steer : queues.followup
+      const nextItem = queue[0]
+      if (!nextItem) return null
+
+      await this.appender.append(buildDequeuedEventInput(sessionId, nextItem, consumer, this.now()))
+      return nextItem
+    })
+  }
+
+  /**
+   * Atomically dequeue the oldest pending item across both `steer` and `followup` queues,
+   * prioritizing any orphaned `steer` items first so crash recovery or aborted turns never
+   * leave persisted steering directives stranded.
+   *
+   * @param sessionId - Target session identifier.
+   * @param consumer - Turn and optional Step identifier consuming the item.
+   * @returns Dequeued {@link PendingInboxItem}, or `null` when both queues are empty.
+   */
+  async dequeueNextAny(
+    sessionId: string,
+    consumer: InboxConsumerRef,
+  ): Promise<PendingInboxItem | null> {
+    return this.sessionLocks.runExclusive(sessionId, async () => {
+      const queues = await this.listPending(sessionId)
+      const nextItem = queues.steer[0] ?? queues.followup[0]
+      if (!nextItem) return null
+
+      await this.appender.append(buildDequeuedEventInput(sessionId, nextItem, consumer, this.now()))
+      return nextItem
+    })
+  }
+
+  /**
+   * Atomically dequeue all currently pending `steer` items in ascending `seq` order
+   * before the next model inference step.
+   *
+   * @param sessionId - Target session identifier.
+   * @param consumer - Active Turn and Step identifier consuming the steering directives.
+   * @returns Ordered list of dequeued `steer` items (empty when none are pending).
+   */
+  async dequeueAllSteer(
+    sessionId: string,
+    consumer: InboxConsumerRef,
+  ): Promise<readonly PendingInboxItem[]> {
+    return this.sessionLocks.runExclusive(sessionId, async () => {
+      const queues = await this.listPending(sessionId)
+      if (queues.steer.length === 0) return Object.freeze([])
+
+      const timestamp = this.now()
+      const dequeueInputs = queues.steer.map((item) =>
+        buildDequeuedEventInput(sessionId, item, consumer, timestamp),
+      )
+      await this.appender.appendBatchInSession(sessionId, dequeueInputs)
+      return queues.steer
+    })
+  }
+
+  /**
+   * Durably cancel a still-pending inbox item by appending its `inbox.dequeued` tombstone.
+   *
+   * Prevents a cancelled queued followup from resurfacing after a process restart.
+   *
+   * @param sessionId - Target session identifier.
+   * @param inboxId - Specific pending inbox item identifier to cancel.
+   * @returns `true` if the item was still pending and cancelled, `false` if already consumed.
+   */
+  async cancelPending(sessionId: string, inboxId: string): Promise<boolean> {
+    return this.sessionLocks.runExclusive(sessionId, async () => {
+      const queues = await this.listPending(sessionId)
+      const target =
+        queues.followup.find((item) => item.inboxId === inboxId) ??
+        queues.steer.find((item) => item.inboxId === inboxId)
+      if (!target) return false
+
+      await this.appender.append(
+        buildDequeuedEventInput(sessionId, target, { turnId: inboxId, stepId: null }, this.now()),
+      )
+      return true
+    })
+  }
+}
+
+/**
+ * Create a {@link DurableInbox} instance backed by the provided {@link EventAppender}.
+ *
+ * @param options - Store, optional logger, and clock options.
+ * @returns Configured {@link DurableInbox}.
+ */
+export function createDurableInbox(options: DurableInboxOptions): DurableInbox {
+  return new DurableInbox(options)
+}

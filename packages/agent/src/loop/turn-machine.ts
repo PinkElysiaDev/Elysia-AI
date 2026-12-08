@@ -1,0 +1,1161 @@
+import { AgentSessionStatus, EventSurface } from '@elysia-ai/database'
+import { type Context, ElysiaError, ErrorDomain, isPlainRecord } from '@elysia-ai/kernel'
+import { addTokenUsageBuckets, getTotalTokens } from '../llm/token-meter.ts'
+import {
+  type ContentBlock,
+  ContentBlockType,
+  EMPTY_TOKEN_USAGE_BUCKETS,
+  FinishReason,
+  LlmErrorCode,
+  type LlmServiceApi,
+  type LlmStreamChunk,
+  type LlmStreamRequest,
+  type TokenUsageBuckets,
+} from '../llm/types.ts'
+import { type PromptComposer, type PromptSection, PromptSectionSlot } from '../prompt/composer.ts'
+import { deriveMessages } from '../session/projection.ts'
+import { type EventAppender, generateUuidV7 } from '../session/store.ts'
+import {
+  AgentEventType,
+  type AppendEventInput,
+  type PrincipalRef,
+  type ToolResultPayload,
+} from '../session/types.ts'
+import { type BasicToolPipeline, raceWithAbortSignal } from '../tools/pipeline-basic.ts'
+import type { ToolRegistry } from '../tools/registry.ts'
+import {
+  type ToolBatchExecutionItem,
+  type ToolCallRequest,
+  ToolErrorCode,
+  type ToolExecutionResult,
+} from '../tools/types.ts'
+import type { DurableInbox } from './inbox.ts'
+import {
+  AgentErrorCode,
+  AgentEventName,
+  type AgentLoopConfig,
+  type AgentStepContext,
+  type AgentTurnEndEvent,
+  type AgentTurnStartEvent,
+  type AgentTurnStoppingContext,
+  type StepResult,
+  type TerminalTurnPhase,
+  type TurnOutcome,
+  TurnPhase,
+  type TurnStopDecision,
+} from './types.ts'
+
+const LOOP_LOGGER_SCOPE = 'agent:loop'
+const HTTP_STATUS_UNPROCESSABLE = 422
+const HTTP_STATUS_BAD_GATEWAY = 502
+const HTTP_STATUS_GATEWAY_TIMEOUT = 504
+const DEFAULT_CANCEL_REASON = 'turn_cancelled'
+
+const AUTO_CONTINUATION_PROMPT =
+  'Continue directly from where your previous response was cut off without repeating earlier text.'
+const TRUNCATED_TOOL_RETRY_PROMPT =
+  'Your previous tool call arguments were truncated due to output length limit and discarded. Please shorten the arguments and retry.'
+const SOURCE_AUTO_CONTINUATION = 'auto_continuation'
+const SOURCE_TRUNCATED_TOOL_RETRY = 'truncated_tool_retry'
+const SOURCE_TURN_STOPPING_HOOK = 'turn_stopping_hook'
+const SOURCE_STEER = 'steer'
+
+/**
+ * Construction dependencies and per-turn parameters for {@link TurnMachine}.
+ */
+export interface TurnMachineOptions {
+  /** Owning service Cordis context for `agent/*` events and logging. */
+  readonly ctx: Context
+  /** Model-neutral LLM streaming service (`ctx.llm`). */
+  readonly llm: LlmServiceApi
+  /** Append-only event store backing `agent_sessions` and `agent_events`. */
+  readonly appender: EventAppender
+  /** Durable Inbox delivering `steer` directives between steps. */
+  readonly inbox: DurableInbox
+  /** Registered Zod tool definitions projected to the model. */
+  readonly registry: ToolRegistry
+  /** Minimal M2 tool execution pipeline (G1/G2/G4/G5). */
+  readonly pipeline: BasicToolPipeline
+  /** Segmented system prompt composer. */
+  readonly promptComposer: PromptComposer
+  /** Effective loop configuration governing step, continuation, and timeout budgets. */
+  readonly config: AgentLoopConfig
+  /** Target Agent session identifier. */
+  readonly sessionId: string
+  /** Unique Turn identifier. */
+  readonly turnId: string
+  /** Canonical `<providerId>/<modelName>` model identifier for this Turn. */
+  readonly modelId: string
+  /** Initial user content blocks starting this Turn. */
+  readonly initialContent: readonly ContentBlock[]
+  /** Immutable authenticated principal authorizing this Turn. */
+  readonly principal: PrincipalRef
+  /** Combined Turn cancellation signal (caller signal + service shutdown signal). */
+  readonly signal: AbortSignal
+  /** Optional additional system prompt blocks appended in the `custom` slot. */
+  readonly systemSections?: readonly string[]
+  /** Optional opaque Turn metadata forwarded to events and hooks. */
+  readonly metadata?: Readonly<Record<string, unknown>>
+  /** Optional callback invoked whenever the Turn transitions to a new {@link TurnPhase}. */
+  readonly onPhaseChange?: (phase: TurnPhase) => void
+  /** Optional injectable wall-clock returning UTC milliseconds. */
+  readonly now?: () => number
+}
+
+interface StreamBlockDraft {
+  readonly blockType: 'text' | 'thinking' | 'tool_use'
+  readonly toolUseId?: string
+  readonly toolName?: string
+  readonly parts: string[]
+}
+
+interface StreamCollectionState {
+  readonly blocks: Map<number, StreamBlockDraft>
+  finishReason: FinishReason
+  usage: TokenUsageBuckets
+  hasReceivedChunk: boolean
+}
+
+interface ParsedStreamBlocks {
+  readonly assistantBlocks: readonly ContentBlock[]
+  readonly assistantText: string
+  readonly toolCalls: readonly ToolCallRequest[]
+  readonly invalidToolName: string | null
+  readonly invalidToolReason: string | null
+}
+
+interface PendingInjectedPrompt {
+  readonly text: string
+  readonly source: string
+}
+
+function formatErrorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+function isAbortSignalError(signal: AbortSignal, error: unknown): boolean {
+  if (signal.aborted) return true
+  if (ElysiaError.is(error)) {
+    return error.code === AgentErrorCode.TURN_CANCELLED || error.code === LlmErrorCode.ABORTED
+  }
+  return error instanceof Error && error.name === 'AbortError'
+}
+
+function extractAbortReasonText(signal: AbortSignal, error: unknown): string {
+  const candidate = signal.aborted ? signal.reason : error
+  if (typeof candidate === 'string' && candidate.trim().length > 0) {
+    return candidate.trim()
+  }
+  if (candidate instanceof Error && candidate.message.trim().length > 0) {
+    return candidate.message.trim()
+  }
+  return DEFAULT_CANCEL_REASON
+}
+
+function createLlmTimeoutError(modelId: string, timeoutMs: number): ElysiaError {
+  return new ElysiaError({
+    code: LlmErrorCode.UPSTREAM_ERROR,
+    domain: ErrorDomain.AGENT,
+    message: `LLM stream request for "${modelId}" timed out after ${String(timeoutMs)}ms`,
+    httpStatus: HTTP_STATUS_GATEWAY_TIMEOUT,
+    retryable: true,
+    details: { modelId, timeoutMs },
+  })
+}
+
+function buildExtraPromptSections(rawSections: readonly string[] | undefined): PromptSection[] {
+  if (!rawSections || rawSections.length === 0) return []
+  return rawSections.map((content, index) => ({
+    id: `turn:custom:${String(index)}`,
+    slot: PromptSectionSlot.CUSTOM,
+    content,
+  }))
+}
+
+function applyChunkToCollection(chunk: LlmStreamChunk, state: StreamCollectionState): void {
+  if (chunk.type === 'block_start') {
+    state.blocks.set(chunk.index, {
+      blockType: chunk.blockType,
+      toolUseId: chunk.toolUseId,
+      toolName: chunk.toolName,
+      parts: [],
+    })
+    return
+  }
+  if (chunk.type === 'text_delta') {
+    state.blocks.get(chunk.index)?.parts.push(chunk.text)
+    return
+  }
+  if (chunk.type === 'thinking_delta') {
+    state.blocks.get(chunk.index)?.parts.push(chunk.thinking)
+    return
+  }
+  if (chunk.type === 'tool_input_delta') {
+    state.blocks.get(chunk.index)?.parts.push(chunk.partialJson)
+    return
+  }
+  if (chunk.type === 'usage') {
+    state.usage = addTokenUsageBuckets(state.usage, chunk.usage)
+    return
+  }
+  if (chunk.type === 'message_stop') {
+    state.finishReason = chunk.finishReason
+  }
+}
+
+function parseSingleToolDraftInput(
+  rawJson: string,
+  toolName: string,
+):
+  | { readonly isOk: true; readonly input: Readonly<Record<string, unknown>> }
+  | {
+      readonly isOk: false
+      readonly reason: string
+    } {
+  const trimmed = rawJson.trim()
+  if (trimmed.length === 0) {
+    return { isOk: true, input: Object.freeze({}) }
+  }
+  try {
+    const parsed: unknown = JSON.parse(trimmed)
+    if (!isPlainRecord(parsed)) {
+      return { isOk: false, reason: `Tool "${toolName}" arguments must be a JSON object` }
+    }
+    return { isOk: true, input: parsed }
+  } catch (error: unknown) {
+    return {
+      isOk: false,
+      reason: `Tool "${toolName}" produced malformed JSON: ${formatErrorMessage(error)}`,
+    }
+  }
+}
+
+function parseCollectedStreamBlocks(blocks: Map<number, StreamBlockDraft>): ParsedStreamBlocks {
+  const assistantBlocks: ContentBlock[] = []
+  const textParts: string[] = []
+  const toolCalls: ToolCallRequest[] = []
+  const ordered = [...blocks.entries()].sort(([left], [right]) => left - right)
+
+  for (const [index, draft] of ordered) {
+    const joined = draft.parts.join('')
+    if (draft.blockType === 'text') {
+      if (joined.length > 0) {
+        assistantBlocks.push({ type: ContentBlockType.TEXT, text: joined })
+        textParts.push(joined)
+      }
+      continue
+    }
+    if (draft.blockType === 'thinking') {
+      if (joined.length > 0) {
+        assistantBlocks.push({ type: ContentBlockType.THINKING, thinking: joined })
+      }
+      continue
+    }
+
+    const toolName = draft.toolName ?? ''
+    const toolCallId = draft.toolUseId ?? `call_${String(index)}`
+    const parsedInput = parseSingleToolDraftInput(joined, toolName)
+    if (!parsedInput.isOk) {
+      return {
+        assistantBlocks,
+        assistantText: textParts.join(''),
+        toolCalls,
+        invalidToolName: toolName,
+        invalidToolReason: parsedInput.reason,
+      }
+    }
+    toolCalls.push({ toolCallId, toolName, rawInput: parsedInput.input })
+  }
+
+  return {
+    assistantBlocks,
+    assistantText: textParts.join(''),
+    toolCalls,
+    invalidToolName: null,
+    invalidToolReason: null,
+  }
+}
+
+function buildAttemptAuditPayload(
+  state: StreamCollectionState,
+  errorCode: string,
+  errorMessage: string,
+): Record<string, unknown> {
+  const partialTextParts: string[] = []
+  const partialThinkingParts: string[] = []
+  const partialTools: Array<Record<string, string>> = []
+
+  const ordered = [...state.blocks.entries()].sort(([left], [right]) => left - right)
+  for (const [, draft] of ordered) {
+    const joined = draft.parts.join('')
+    if (draft.blockType === 'text') partialTextParts.push(joined)
+    else if (draft.blockType === 'thinking') partialThinkingParts.push(joined)
+    else {
+      partialTools.push({
+        toolCallId: draft.toolUseId ?? '',
+        toolName: draft.toolName ?? '',
+        partialJson: joined,
+      })
+    }
+  }
+
+  return {
+    partialText: partialTextParts.join(''),
+    partialThinking: partialThinkingParts.join(''),
+    partialTools,
+    finishReason: state.finishReason,
+    errorCode,
+    errorMessage,
+  }
+}
+
+function buildToolResultEventInput(params: {
+  readonly sessionId: string
+  readonly turnId: string
+  readonly stepId: string
+  readonly toolCallId: string
+  readonly toolName: string
+  readonly result: ToolExecutionResult
+  readonly createdAt: number
+}): AppendEventInput {
+  const payload: Record<string, unknown> = {
+    toolCallId: params.toolCallId,
+    toolName: params.toolName,
+    content: params.result.content,
+    isError: !params.result.ok,
+    ok: params.result.ok,
+  }
+  if (params.result.errorCode !== undefined) {
+    payload.errorCode = params.result.errorCode
+  }
+  if (params.result.metadata !== undefined) {
+    payload.metadata = params.result.metadata
+  }
+  return {
+    sessionId: params.sessionId,
+    turnId: params.turnId,
+    stepId: params.stepId,
+    type: AgentEventType.TOOL_RESULT,
+    surface: EventSurface.APPEND,
+    ignorable: 0,
+    payload: payload satisfies Partial<ToolResultPayload> & Record<string, unknown>,
+    createdAt: params.createdAt,
+  }
+}
+
+function buildStepResult(
+  stepCtx: AgentStepContext,
+  streamState: StreamCollectionState,
+  assistantText: string,
+  toolCallCount: number,
+  flags: { readonly shouldContinue: boolean; readonly shouldStopTurn: boolean },
+): StepResult {
+  return Object.freeze({
+    stepId: stepCtx.stepId,
+    stepNumber: stepCtx.stepNumber,
+    finishReason: streamState.finishReason,
+    assistantText,
+    toolCallCount,
+    shouldContinue: flags.shouldContinue,
+    shouldStopTurn: flags.shouldStopTurn,
+    usage: streamState.usage,
+  })
+}
+
+function createSyntheticInterruptedToolResult(
+  toolName: string,
+  errorCode: string,
+  reason: string,
+): ToolExecutionResult {
+  return Object.freeze({
+    ok: false,
+    errorCode,
+    isRetryable: false,
+    content: Object.freeze([
+      Object.freeze({
+        type: ContentBlockType.TEXT,
+        text: `[${errorCode}] Tool "${toolName}" did not complete because the turn was interrupted (${reason}).`,
+      }),
+    ]),
+  })
+}
+
+/**
+ * Deterministic 8-phase Agent TurnMachine driving input persistence, `agent/pre-step`,
+ * LLM streaming, `finishReason === 'length'` auto-continuation, `assistant.attempt` audit trails,
+ * ordered tool execution, `agent/turn-stopping`, and abort convergence with paired synthetic tool results.
+ */
+export class TurnMachine {
+  private readonly options: TurnMachineOptions
+  private readonly now: () => number
+
+  private currentPhase: TurnPhase = TurnPhase.PROCESSING_INPUT
+  private stepCount = 0
+  private continuationCount = 0
+  private stopHookRetryCount = 0
+  private turnUsage: TokenUsageBuckets = EMPTY_TOKEN_USAGE_BUCKETS
+  private finalText = ''
+  private isContinuingFromLength = false
+  private pendingInjectedPrompt: PendingInjectedPrompt | null = null
+  private activeStepId: string | null = null
+  private pendingCommittedToolCalls: readonly ToolCallRequest[] = []
+  private readonly settledToolsByIndex = new Map<number, ToolBatchExecutionItem>()
+
+  /**
+   * Construct a {@link TurnMachine} for a single Turn execution.
+   *
+   * @param options - Runtime services, session/turn identifiers, budgets, and cancellation signal.
+   */
+  constructor(options: TurnMachineOptions) {
+    this.options = options
+    this.now = options.now ?? Date.now
+  }
+
+  /** Current {@link TurnPhase} of this TurnMachine. */
+  get phase(): TurnPhase {
+    return this.currentPhase
+  }
+
+  /** Number of model inference Steps executed so far. */
+  get executedSteps(): number {
+    return this.stepCount
+  }
+
+  /**
+   * Execute the Turn from `processing_input` through deterministic terminal convergence
+   * (`completed`, `aborted`, or `error`).
+   *
+   * Never rejects on normal cancellation or model/tool failures; always resolves to a frozen {@link TurnOutcome}.
+   *
+   * @returns Frozen terminal {@link TurnOutcome}.
+   */
+  async run(): Promise<TurnOutcome> {
+    const startedAt = this.now()
+    try {
+      this.options.signal.throwIfAborted()
+      await this.initializeTurn(startedAt)
+      return await this.runStepLoop(startedAt)
+    } catch (error: unknown) {
+      if (isAbortSignalError(this.options.signal, error)) {
+        const reason = extractAbortReasonText(this.options.signal, error)
+        return this.convergeTerminal({
+          phase: TurnPhase.ABORTED,
+          startedAt,
+          errorCode: AgentErrorCode.TURN_CANCELLED,
+          errorMessage: reason,
+        })
+      }
+      const errorCode = ElysiaError.is(error) ? error.code : LlmErrorCode.UPSTREAM_ERROR
+      return this.convergeTerminal({
+        phase: TurnPhase.ERROR,
+        startedAt,
+        errorCode,
+        errorMessage: formatErrorMessage(error),
+      })
+    }
+  }
+
+  private setPhase(phase: TurnPhase): void {
+    this.currentPhase = phase
+    this.options.onPhaseChange?.(phase)
+  }
+
+  private async initializeTurn(startedAt: number): Promise<void> {
+    this.setPhase(TurnPhase.PROCESSING_INPUT)
+
+    const startedPayload: Record<string, unknown> = {
+      modelId: this.options.modelId,
+      principal: this.options.principal,
+    }
+    const userPayload: Record<string, unknown> = {
+      content: this.options.initialContent,
+      principal: this.options.principal,
+    }
+    if (this.options.metadata !== undefined) {
+      startedPayload.metadata = this.options.metadata
+      userPayload.metadata = this.options.metadata
+    }
+
+    await this.options.appender.appendBatchInSession(
+      this.options.sessionId,
+      [
+        {
+          sessionId: this.options.sessionId,
+          turnId: this.options.turnId,
+          stepId: null,
+          type: AgentEventType.TURN_STARTED,
+          surface: EventSurface.EPHEMERAL,
+          ignorable: 1,
+          payload: startedPayload,
+          createdAt: startedAt,
+        },
+        {
+          sessionId: this.options.sessionId,
+          turnId: this.options.turnId,
+          stepId: null,
+          type: AgentEventType.USER_MESSAGE,
+          surface: EventSurface.APPEND,
+          ignorable: 0,
+          payload: userPayload,
+          createdAt: startedAt,
+        },
+      ],
+      { nextSessionStatus: AgentSessionStatus.RUNNING },
+    )
+
+    await this.emitTurnStart(startedAt)
+  }
+
+  private async runStepLoop(startedAt: number): Promise<TurnOutcome> {
+    while (true) {
+      this.options.signal.throwIfAborted()
+      if (this.stepCount >= this.options.config.maxStepsPerTurn) {
+        throw new ElysiaError({
+          code: AgentErrorCode.MAX_STEPS_EXCEEDED,
+          domain: ErrorDomain.AGENT,
+          message: `Turn "${this.options.turnId}" exceeded maxStepsPerTurn (${String(this.options.config.maxStepsPerTurn)})`,
+          httpStatus: HTTP_STATUS_UNPROCESSABLE,
+          retryable: false,
+          details: {
+            turnId: this.options.turnId,
+            maxStepsPerTurn: this.options.config.maxStepsPerTurn,
+          },
+        })
+      }
+
+      const stepResult = await this.executeNextStep()
+      if (stepResult.shouldStopTurn) {
+        return this.convergeTerminal({ phase: TurnPhase.COMPLETED, startedAt })
+      }
+      if (stepResult.shouldContinue || (await this.hasPendingSteer())) {
+        continue
+      }
+
+      const shouldContinueAfterStopHook = await this.evaluateTurnStopping()
+      if (shouldContinueAfterStopHook || (await this.hasPendingSteer())) {
+        continue
+      }
+      return this.convergeTerminal({ phase: TurnPhase.COMPLETED, startedAt })
+    }
+  }
+
+  private async hasPendingSteer(): Promise<boolean> {
+    this.options.signal.throwIfAborted()
+    const pending = await this.options.inbox.listPending(this.options.sessionId)
+    return pending.steer.length > 0
+  }
+
+  private async executeNextStep(): Promise<StepResult> {
+    this.stepCount += 1
+    const stepId = generateUuidV7(this.now())
+    this.activeStepId = stepId
+    this.setPhase(TurnPhase.PROCESSING_INPUT)
+    this.options.signal.throwIfAborted()
+
+    if (this.stepCount > 1) {
+      await this.appendPendingStepInputs(stepId)
+    }
+
+    const activeEvents = await this.options.appender.loadEventsFromLatestReplace(
+      this.options.sessionId,
+    )
+    const projectedMessages = deriveMessages(activeEvents)
+    const composedPrompt = this.options.promptComposer.compose({
+      extraSections: buildExtraPromptSections(this.options.systemSections),
+    })
+
+    const stepCtx: AgentStepContext = {
+      sessionId: this.options.sessionId,
+      turnId: this.options.turnId,
+      stepId,
+      stepNumber: this.stepCount,
+      modelId: this.options.modelId,
+      principal: this.options.principal,
+      signal: this.options.signal,
+      systemSections: [...composedPrompt.blocks],
+      messages: projectedMessages,
+      tools: this.options.registry.toLlmDefinitions(),
+      metadata: this.options.metadata,
+    }
+
+    const stepResult = await this.options.ctx.waterfall(AgentEventName.PRE_STEP, stepCtx, () =>
+      this.runStepInferenceAndTools(stepCtx),
+    )
+    this.options.signal.throwIfAborted()
+    return stepResult
+  }
+
+  private async appendPendingStepInputs(stepId: string): Promise<void> {
+    const timestamp = this.now()
+    const steerItems = await this.options.inbox.dequeueAllSteer(this.options.sessionId, {
+      turnId: this.options.turnId,
+      stepId,
+    })
+    const stepEvents = steerItems.map((item) =>
+      this.buildSteerUserMessageEvent(stepId, item, timestamp),
+    )
+
+    if (this.pendingInjectedPrompt !== null) {
+      const injected = this.pendingInjectedPrompt
+      this.pendingInjectedPrompt = null
+      stepEvents.push(this.buildInjectedUserMessageEvent(stepId, injected, timestamp))
+    }
+
+    if (stepEvents.length > 0) {
+      await this.options.appender.appendBatchInSession(this.options.sessionId, stepEvents)
+    }
+  }
+
+  private buildSteerUserMessageEvent(
+    stepId: string,
+    item: {
+      readonly inboxId: string
+      readonly content: readonly ContentBlock[]
+      readonly principal: PrincipalRef
+      readonly metadata?: Readonly<Record<string, unknown>>
+    },
+    createdAt: number,
+  ): AppendEventInput {
+    return {
+      sessionId: this.options.sessionId,
+      turnId: this.options.turnId,
+      stepId,
+      type: AgentEventType.USER_MESSAGE,
+      surface: EventSurface.APPEND,
+      ignorable: 0,
+      payload: {
+        content: item.content,
+        principal: item.principal,
+        metadata: { ...(item.metadata ?? {}), source: SOURCE_STEER, inboxId: item.inboxId },
+      },
+      createdAt,
+    }
+  }
+
+  private buildInjectedUserMessageEvent(
+    stepId: string,
+    injected: PendingInjectedPrompt,
+    createdAt: number,
+  ): AppendEventInput {
+    return {
+      sessionId: this.options.sessionId,
+      turnId: this.options.turnId,
+      stepId,
+      type: AgentEventType.USER_MESSAGE,
+      surface: EventSurface.APPEND,
+      ignorable: 0,
+      payload: {
+        content: [{ type: ContentBlockType.TEXT, text: injected.text }],
+        metadata: { source: injected.source },
+      },
+      createdAt,
+    }
+  }
+
+  private async runStepInferenceAndTools(stepCtx: AgentStepContext): Promise<StepResult> {
+    this.options.signal.throwIfAborted()
+    this.setPhase(TurnPhase.AWAITING_MODEL)
+
+    const streamState = await this.consumeModelStream(stepCtx)
+    const parsed = parseCollectedStreamBlocks(streamState.blocks)
+    if (parsed.invalidToolReason !== null) {
+      return this.handleMalformedToolOutput(stepCtx, streamState, parsed.invalidToolReason)
+    }
+
+    this.turnUsage = addTokenUsageBuckets(this.turnUsage, streamState.usage)
+    await this.commitAssistantMessage(stepCtx, parsed.assistantBlocks, streamState)
+    this.updateFinalText(parsed.assistantText, parsed.toolCalls.length)
+
+    if (parsed.toolCalls.length > 0) {
+      const shouldStopTurn = await this.executeAndCommitTools(stepCtx.stepId, parsed.toolCalls)
+      return buildStepResult(stepCtx, streamState, parsed.assistantText, parsed.toolCalls.length, {
+        shouldContinue: !shouldStopTurn,
+        shouldStopTurn,
+      })
+    }
+
+    const shouldAutoContinue = this.tryScheduleLengthContinuation(streamState.finishReason)
+    return buildStepResult(stepCtx, streamState, parsed.assistantText, 0, {
+      shouldContinue: shouldAutoContinue,
+      shouldStopTurn: false,
+    })
+  }
+
+  private tryScheduleLengthContinuation(finishReason: FinishReason): boolean {
+    if (
+      finishReason !== FinishReason.LENGTH ||
+      this.continuationCount >= this.options.config.maxAutoContinuations
+    ) {
+      return false
+    }
+    this.continuationCount += 1
+    this.isContinuingFromLength = true
+    this.pendingInjectedPrompt = {
+      text: AUTO_CONTINUATION_PROMPT,
+      source: SOURCE_AUTO_CONTINUATION,
+    }
+    return true
+  }
+
+  private async consumeModelStream(stepCtx: AgentStepContext): Promise<StreamCollectionState> {
+    const state: StreamCollectionState = {
+      blocks: new Map<number, StreamBlockDraft>(),
+      finishReason: FinishReason.STOP,
+      usage: EMPTY_TOKEN_USAGE_BUCKETS,
+      hasReceivedChunk: false,
+    }
+    const timeoutController = new AbortController()
+    const timeoutHandle = setTimeout(() => {
+      timeoutController.abort(
+        createLlmTimeoutError(stepCtx.modelId, this.options.config.llmRequestTimeoutMs),
+      )
+    }, this.options.config.llmRequestTimeoutMs)
+    timeoutHandle.unref?.()
+
+    const combinedSignal = AbortSignal.any([this.options.signal, timeoutController.signal])
+    const request: LlmStreamRequest = {
+      modelId: stepCtx.modelId,
+      system: stepCtx.systemSections,
+      messages: stepCtx.messages,
+      tools: stepCtx.tools.length > 0 ? stepCtx.tools : undefined,
+      signal: combinedSignal,
+      metadata: {
+        sessionId: stepCtx.sessionId,
+        turnId: stepCtx.turnId,
+        stepId: stepCtx.stepId,
+      },
+    }
+
+    try {
+      const iterable = await raceWithAbortSignal(this.options.llm.stream(request), combinedSignal)
+      await this.drainModelChunks(iterable, state, combinedSignal)
+      combinedSignal.throwIfAborted()
+      return state
+    } catch (error: unknown) {
+      await this.recordFailedAttemptAudit(stepCtx.stepId, state, error)
+      throw error
+    } finally {
+      clearTimeout(timeoutHandle)
+    }
+  }
+
+  private async drainModelChunks(
+    iterable: AsyncIterable<LlmStreamChunk>,
+    state: StreamCollectionState,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const iterator = iterable[Symbol.asyncIterator]()
+    try {
+      while (true) {
+        const nextChunk = await raceWithAbortSignal(iterator.next(), signal)
+        if (nextChunk.done) break
+        signal.throwIfAborted()
+        if (!state.hasReceivedChunk) {
+          state.hasReceivedChunk = true
+          this.setPhase(TurnPhase.STREAMING)
+        }
+        applyChunkToCollection(nextChunk.value, state)
+      }
+    } finally {
+      if (signal.aborted) {
+        void Promise.resolve(iterator.return?.()).catch(() => {})
+      } else {
+        await iterator.return?.()
+      }
+    }
+  }
+
+  private async recordFailedAttemptAudit(
+    stepId: string,
+    state: StreamCollectionState,
+    error: unknown,
+  ): Promise<void> {
+    if (this.options.appender.isClosed) return
+    const isAborted = isAbortSignalError(this.options.signal, error)
+    if (isAborted && !state.hasReceivedChunk) return
+
+    const errorCode = isAborted
+      ? AgentErrorCode.TURN_CANCELLED
+      : ElysiaError.is(error)
+        ? error.code
+        : LlmErrorCode.UPSTREAM_ERROR
+    try {
+      await this.options.appender.append({
+        sessionId: this.options.sessionId,
+        turnId: this.options.turnId,
+        stepId,
+        type: AgentEventType.ASSISTANT_ATTEMPT,
+        surface: EventSurface.EPHEMERAL,
+        ignorable: 1,
+        payload: buildAttemptAuditPayload(state, errorCode, formatErrorMessage(error)),
+        createdAt: this.now(),
+      })
+    } catch (auditError: unknown) {
+      this.options.ctx
+        .logger(LOOP_LOGGER_SCOPE)
+        .warn(
+          { err: auditError, turnId: this.options.turnId },
+          'failed to record assistant.attempt',
+        )
+    }
+  }
+
+  private async handleMalformedToolOutput(
+    stepCtx: AgentStepContext,
+    streamState: StreamCollectionState,
+    reason: string,
+  ): Promise<StepResult> {
+    await this.options.appender.append({
+      sessionId: this.options.sessionId,
+      turnId: this.options.turnId,
+      stepId: stepCtx.stepId,
+      type: AgentEventType.ASSISTANT_ATTEMPT,
+      surface: EventSurface.EPHEMERAL,
+      ignorable: 1,
+      payload: buildAttemptAuditPayload(streamState, LlmErrorCode.INVALID_TOOL_JSON, reason),
+      createdAt: this.now(),
+    })
+
+    if (
+      streamState.finishReason === FinishReason.LENGTH &&
+      this.continuationCount < this.options.config.maxAutoContinuations
+    ) {
+      this.continuationCount += 1
+      this.pendingInjectedPrompt = {
+        text: TRUNCATED_TOOL_RETRY_PROMPT,
+        source: SOURCE_TRUNCATED_TOOL_RETRY,
+      }
+      return Object.freeze({
+        stepId: stepCtx.stepId,
+        stepNumber: stepCtx.stepNumber,
+        finishReason: streamState.finishReason,
+        assistantText: '',
+        toolCallCount: 0,
+        shouldContinue: true,
+        shouldStopTurn: false,
+        usage: streamState.usage,
+      })
+    }
+
+    throw new ElysiaError({
+      code: LlmErrorCode.INVALID_TOOL_JSON,
+      domain: ErrorDomain.AGENT,
+      message: reason,
+      httpStatus: HTTP_STATUS_BAD_GATEWAY,
+      retryable: false,
+    })
+  }
+
+  private async commitAssistantMessage(
+    stepCtx: AgentStepContext,
+    blocks: readonly ContentBlock[],
+    streamState: StreamCollectionState,
+  ): Promise<void> {
+    if (blocks.length === 0) return
+    await this.options.appender.append({
+      sessionId: this.options.sessionId,
+      turnId: this.options.turnId,
+      stepId: stepCtx.stepId,
+      type: AgentEventType.ASSISTANT_MESSAGE,
+      surface: EventSurface.APPEND,
+      ignorable: 0,
+      payload: {
+        content: blocks,
+        model: stepCtx.modelId,
+        finishReason: streamState.finishReason,
+      },
+      createdAt: this.now(),
+    })
+  }
+
+  private updateFinalText(stepText: string, toolCallCount: number): void {
+    if (this.isContinuingFromLength) {
+      this.finalText = `${this.finalText}${stepText}`
+      this.isContinuingFromLength = false
+      return
+    }
+    if (stepText.length > 0 || toolCallCount === 0) {
+      this.finalText = stepText
+    }
+  }
+
+  private async executeAndCommitTools(
+    stepId: string,
+    toolCalls: readonly ToolCallRequest[],
+  ): Promise<boolean> {
+    this.setPhase(TurnPhase.SCHEDULING_TOOLS)
+    this.options.signal.throwIfAborted()
+
+    await this.commitToolCallEvents(stepId, toolCalls)
+    this.setPhase(TurnPhase.EXECUTING_TOOLS)
+    const batchItems = await this.options.pipeline.executeBatch(toolCalls, {
+      sessionId: this.options.sessionId,
+      turnId: this.options.turnId,
+      stepId,
+      principal: this.options.principal,
+      signal: this.options.signal,
+      metadata: this.options.metadata,
+      onItemSettled: (index, item) => {
+        this.settledToolsByIndex.set(index, item)
+      },
+    })
+
+    this.setPhase(TurnPhase.AGGREGATING_RESULTS)
+    await this.commitToolResultEvents(stepId, batchItems)
+    return batchItems.some((item) => item.shouldStopTurn)
+  }
+
+  private async commitToolCallEvents(
+    stepId: string,
+    toolCalls: readonly ToolCallRequest[],
+  ): Promise<void> {
+    const timestamp = this.now()
+    const inputs: AppendEventInput[] = toolCalls.map((call) => ({
+      sessionId: this.options.sessionId,
+      turnId: this.options.turnId,
+      stepId,
+      type: AgentEventType.TOOL_CALL,
+      surface: EventSurface.APPEND,
+      ignorable: 0,
+      payload: { toolCallId: call.toolCallId, toolName: call.toolName, input: call.rawInput },
+      createdAt: timestamp,
+    }))
+    await this.options.appender.appendBatchInSession(this.options.sessionId, inputs)
+    this.pendingCommittedToolCalls = toolCalls
+    this.settledToolsByIndex.clear()
+  }
+
+  private async commitToolResultEvents(
+    stepId: string,
+    batchItems: readonly ToolBatchExecutionItem[],
+  ): Promise<void> {
+    const timestamp = this.now()
+    const inputs = batchItems.map((item) =>
+      buildToolResultEventInput({
+        sessionId: this.options.sessionId,
+        turnId: this.options.turnId,
+        stepId,
+        toolCallId: item.toolCallId,
+        toolName: item.toolName,
+        result: item.result,
+        createdAt: timestamp,
+      }),
+    )
+    await this.options.appender.appendBatchInSession(this.options.sessionId, inputs)
+    this.pendingCommittedToolCalls = []
+    this.settledToolsByIndex.clear()
+  }
+
+  private async evaluateTurnStopping(): Promise<boolean> {
+    this.options.signal.throwIfAborted()
+    if (this.stopHookRetryCount >= this.options.config.maxStopHookRetries) {
+      return false
+    }
+
+    const stopCtx: AgentTurnStoppingContext = Object.freeze({
+      sessionId: this.options.sessionId,
+      turnId: this.options.turnId,
+      stepCount: this.stepCount,
+      retryCount: this.stopHookRetryCount,
+      maxRetries: this.options.config.maxStopHookRetries,
+      finalText: this.finalText,
+      principal: this.options.principal,
+      signal: this.options.signal,
+      metadata: this.options.metadata,
+    })
+
+    const decision = await this.options.ctx.waterfall(
+      AgentEventName.TURN_STOPPING,
+      stopCtx,
+      async (): Promise<TurnStopDecision> => ({ action: 'stop' }),
+    )
+
+    // Cancellation iron law: turn-stopping hooks may never override an aborted signal.
+    this.options.signal.throwIfAborted()
+
+    if (decision.action === 'continue' && decision.feedback.trim().length > 0) {
+      this.stopHookRetryCount += 1
+      this.pendingInjectedPrompt = {
+        text: decision.feedback,
+        source: SOURCE_TURN_STOPPING_HOOK,
+      }
+      return true
+    }
+    return false
+  }
+
+  private async convergeTerminal(params: {
+    readonly phase: TerminalTurnPhase
+    readonly startedAt: number
+    readonly errorCode?: string
+    readonly errorMessage?: string
+  }): Promise<TurnOutcome> {
+    this.setPhase(params.phase)
+    const endedAt = this.now()
+    const durationMs = Math.max(0, endedAt - params.startedAt)
+
+    await this.persistTerminalEvents(params, endedAt, durationMs)
+
+    const outcome: TurnOutcome = Object.freeze({
+      turnId: this.options.turnId,
+      sessionId: this.options.sessionId,
+      finalPhase: params.phase,
+      stepCount: this.stepCount,
+      finalText: this.finalText,
+      usage: this.turnUsage,
+      errorCode: params.errorCode,
+      errorMessage: params.errorMessage,
+    })
+
+    await this.emitTurnEnd({
+      sessionId: this.options.sessionId,
+      turnId: this.options.turnId,
+      outcome,
+      durationMs,
+      endedAt,
+    })
+    return outcome
+  }
+
+  private async persistTerminalEvents(
+    params: {
+      readonly phase: TerminalTurnPhase
+      readonly errorCode?: string
+      readonly errorMessage?: string
+    },
+    endedAt: number,
+    durationMs: number,
+  ): Promise<void> {
+    if (this.options.appender.isClosed) return
+    const batch: AppendEventInput[] = this.buildPendingSyntheticToolResults(params, endedAt)
+    batch.push(this.buildTerminalSummaryEvent(params, endedAt, durationMs))
+
+    const nextSessionStatus =
+      params.phase === TurnPhase.ERROR ? AgentSessionStatus.ERROR : AgentSessionStatus.IDLE
+
+    try {
+      await this.options.appender.appendBatchInSession(this.options.sessionId, batch, {
+        nextSessionStatus,
+      })
+      if (getTotalTokens(this.turnUsage) > 0) {
+        await this.options.appender.addSessionTokenUsage(
+          this.options.sessionId,
+          this.turnUsage,
+          endedAt,
+        )
+      }
+    } catch (error: unknown) {
+      this.options.ctx
+        .logger(LOOP_LOGGER_SCOPE)
+        .error(
+          { err: error, sessionId: this.options.sessionId, turnId: this.options.turnId },
+          'failed to persist terminal turn state',
+        )
+    }
+  }
+
+  private buildPendingSyntheticToolResults(
+    params: {
+      readonly phase: TerminalTurnPhase
+      readonly errorCode?: string
+      readonly errorMessage?: string
+    },
+    endedAt: number,
+  ): AppendEventInput[] {
+    if (this.pendingCommittedToolCalls.length === 0) return []
+    const stepId = this.activeStepId ?? generateUuidV7(endedAt)
+    const fallbackCode =
+      params.phase === TurnPhase.ABORTED
+        ? ToolErrorCode.ABORTED
+        : (params.errorCode ?? ToolErrorCode.EXECUTION_FAILED)
+    const reason = params.errorMessage ?? params.phase
+
+    const results = this.pendingCommittedToolCalls.map((call, index) => {
+      const settled = this.settledToolsByIndex.get(index)
+      const result =
+        settled?.result ?? createSyntheticInterruptedToolResult(call.toolName, fallbackCode, reason)
+      return buildToolResultEventInput({
+        sessionId: this.options.sessionId,
+        turnId: this.options.turnId,
+        stepId,
+        toolCallId: call.toolCallId,
+        toolName: call.toolName,
+        result,
+        createdAt: endedAt,
+      })
+    })
+    this.pendingCommittedToolCalls = []
+    this.settledToolsByIndex.clear()
+    return results
+  }
+
+  private buildTerminalSummaryEvent(
+    params: {
+      readonly phase: TerminalTurnPhase
+      readonly errorCode?: string
+      readonly errorMessage?: string
+    },
+    endedAt: number,
+    durationMs: number,
+  ): AppendEventInput {
+    const eventType =
+      params.phase === TurnPhase.COMPLETED
+        ? AgentEventType.TURN_COMPLETED
+        : params.phase === TurnPhase.ABORTED
+          ? AgentEventType.TURN_ABORTED
+          : AgentEventType.TURN_ERROR
+
+    const payload: Record<string, unknown> = {
+      stepCount: this.stepCount,
+      durationMs,
+      usage: this.turnUsage,
+    }
+    if (params.phase === TurnPhase.ABORTED) {
+      payload.reason = params.errorMessage ?? DEFAULT_CANCEL_REASON
+    }
+    if (params.errorCode !== undefined) {
+      payload.errorCode = params.errorCode
+    }
+    if (params.errorMessage !== undefined) {
+      payload.errorMessage = params.errorMessage
+    }
+    return {
+      sessionId: this.options.sessionId,
+      turnId: this.options.turnId,
+      stepId: null,
+      type: eventType,
+      surface: EventSurface.EPHEMERAL,
+      ignorable: 1,
+      payload,
+      createdAt: endedAt,
+    }
+  }
+
+  private async emitTurnStart(startedAt: number): Promise<void> {
+    const event: AgentTurnStartEvent = Object.freeze({
+      sessionId: this.options.sessionId,
+      turnId: this.options.turnId,
+      modelId: this.options.modelId,
+      principal: this.options.principal,
+      startedAt,
+      metadata: this.options.metadata,
+    })
+    try {
+      await this.options.ctx.parallel(AgentEventName.TURN_START, event)
+    } catch (error: unknown) {
+      this.options.ctx
+        .logger(LOOP_LOGGER_SCOPE)
+        .warn({ err: error, turnId: this.options.turnId }, 'agent/turn-start observer failed')
+    }
+  }
+
+  private async emitTurnEnd(event: AgentTurnEndEvent): Promise<void> {
+    try {
+      await this.options.ctx.parallel(AgentEventName.TURN_END, Object.freeze(event))
+    } catch (error: unknown) {
+      this.options.ctx
+        .logger(LOOP_LOGGER_SCOPE)
+        .warn({ err: error, turnId: this.options.turnId }, 'agent/turn-end observer failed')
+    }
+  }
+}

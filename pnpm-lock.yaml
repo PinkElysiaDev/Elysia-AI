@@ -6,7 +6,7 @@ settings:
 
 patchedDependencies:
   cordis@4.0.0-rc.12:
-    hash: 3e5377a4abe90b67c225b65659b2e8c80e76c54db1e5e9eb9a4e9e3e92280afc
+    hash: 642e901b4969c8d68fb1e1f3a36d074ce538415c4bd8b39aac8a223f24736ec4
     path: patches/cordis@4.0.0-rc.12.patch
 
 importers:
@@ -16,6 +16,42 @@ importers:
       '@biomejs/biome':
         specifier: ^2.6.10
         version: 2.6.10
+      '@elysia-ai/adapter-onebot':
+        specifier: workspace:*
+        version: link:plugins/adapter-onebot
+      '@elysia-ai/agent':
+        specifier: workspace:*
+        version: link:packages/agent
+      '@elysia-ai/bot-agent':
+        specifier: workspace:*
+        version: link:packages/bot-agent
+      '@elysia-ai/cli':
+        specifier: workspace:*
+        version: link:apps/cli
+      '@elysia-ai/database':
+        specifier: workspace:*
+        version: link:packages/database
+      '@elysia-ai/kernel':
+        specifier: workspace:*
+        version: link:packages/kernel
+      '@elysia-ai/llm-anthropic':
+        specifier: workspace:*
+        version: link:plugins/llm-anthropic
+      '@elysia-ai/llm-openai':
+        specifier: workspace:*
+        version: link:plugins/llm-openai
+      '@elysia-ai/protocol':
+        specifier: workspace:*
+        version: link:packages/protocol
+      '@elysia-ai/runtime':
+        specifier: workspace:*
+        version: link:packages/runtime
+      '@elysia-ai/test-utils':
+        specifier: workspace:*
+        version: link:packages/_test-utils
+      '@elysia-ai/tools-core':
+        specifier: workspace:*
+        version: link:plugins/tools-core
       '@types/node':
         specifier: ^24.19.4
         version: 24.19.4
@@ -28,17 +64,53 @@ importers:
       vitest:
         specifier: ^4.1.12
         version: 4.1.12(@types/node@24.19.4)(vite@8.4.2(@types/node@24.19.4))
+      zod:
+        specifier: ^4.6.7
+        version: 4.6.7
 
   apps/cli:
     dependencies:
+      '@elysia-ai/agent':
+        specifier: workspace:*
+        version: link:../../packages/agent
+      '@elysia-ai/bot-agent':
+        specifier: workspace:*
+        version: link:../../packages/bot-agent
       '@elysia-ai/database':
         specifier: workspace:*
         version: link:../../packages/database
       '@elysia-ai/kernel':
         specifier: workspace:*
         version: link:../../packages/kernel
+      '@elysia-ai/protocol':
+        specifier: workspace:*
+        version: link:../../packages/protocol
+      '@elysia-ai/runtime':
+        specifier: workspace:*
+        version: link:../../packages/runtime
 
   packages/_test-utils:
+    dependencies:
+      '@elysia-ai/agent':
+        specifier: workspace:*
+        version: link:../agent
+      '@elysia-ai/bot-agent':
+        specifier: workspace:*
+        version: link:../bot-agent
+      '@elysia-ai/database':
+        specifier: workspace:*
+        version: link:../database
+      '@elysia-ai/kernel':
+        specifier: workspace:*
+        version: link:../kernel
+      '@elysia-ai/protocol':
+        specifier: workspace:*
+        version: link:../protocol
+      '@elysia-ai/runtime':
+        specifier: workspace:*
+        version: link:../runtime
+
+  packages/agent:
     dependencies:
       '@elysia-ai/database':
         specifier: workspace:*
@@ -46,6 +118,27 @@ importers:
       '@elysia-ai/kernel':
         specifier: workspace:*
         version: link:../kernel
+      zod:
+        specifier: ^4.6.7
+        version: 4.6.7
+
+  packages/bot-agent:
+    dependencies:
+      '@elysia-ai/agent':
+        specifier: workspace:*
+        version: link:../agent
+      '@elysia-ai/kernel':
+        specifier: workspace:*
+        version: link:../kernel
+      '@elysia-ai/protocol':
+        specifier: workspace:*
+        version: link:../protocol
+      '@elysia-ai/runtime':
+        specifier: workspace:*
+        version: link:../runtime
+      zod:
+        specifier: ^4.6.7
+        version: 4.6.7
 
   packages/database:
     dependencies:
@@ -67,13 +160,99 @@ importers:
     dependencies:
       cordis:
         specifier: 4.0.0-rc.12
-        version: 4.0.0-rc.12(patch_hash=3e5377a4abe90b67c225b65659b2e8c80e76c54db1e5e9eb9a4e9e3e92280afc)
+        version: 4.0.0-rc.12(patch_hash=642e901b4969c8d68fb1e1f3a36d074ce538415c4bd8b39aac8a223f24736ec4)
       jsonc-parser:
         specifier: ^3.3.1
         version: 3.3.1
       pino:
         specifier: ^10.4.0
         version: 10.4.0
+      zod:
+        specifier: ^4.6.7
+        version: 4.6.7
+
+  packages/protocol:
+    dependencies:
+      '@elysia-ai/kernel':
+        specifier: workspace:*
+        version: link:../kernel
+      ws:
+        specifier: ^8.23.1
+        version: 8.23.1
+      zod:
+        specifier: ^4.6.7
+        version: 4.6.7
+    devDependencies:
+      '@types/ws':
+        specifier: ^8.18.2
+        version: 8.18.2
+
+  packages/runtime:
+    dependencies:
+      '@elysia-ai/database':
+        specifier: workspace:*
+        version: link:../database
+      '@elysia-ai/kernel':
+        specifier: workspace:*
+        version: link:../kernel
+      '@elysia-ai/protocol':
+        specifier: workspace:*
+        version: link:../protocol
+      zod:
+        specifier: ^4.6.7
+        version: 4.6.7
+
+  plugins/adapter-onebot:
+    dependencies:
+      '@elysia-ai/kernel':
+        specifier: workspace:*
+        version: link:../../packages/kernel
+      '@elysia-ai/protocol':
+        specifier: workspace:*
+        version: link:../../packages/protocol
+      ws:
+        specifier: ^8.23.1
+        version: 8.23.1
+      zod:
+        specifier: ^4.6.7
+        version: 4.6.7
+    devDependencies:
+      '@types/ws':
+        specifier: ^8.18.2
+        version: 8.18.2
+
+  plugins/llm-anthropic:
+    dependencies:
+      '@elysia-ai/agent':
+        specifier: workspace:*
+        version: link:../../packages/agent
+      '@elysia-ai/kernel':
+        specifier: workspace:*
+        version: link:../../packages/kernel
+      zod:
+        specifier: ^4.6.7
+        version: 4.6.7
+
+  plugins/llm-openai:
+    dependencies:
+      '@elysia-ai/agent':
+        specifier: workspace:*
+        version: link:../../packages/agent
+      '@elysia-ai/kernel':
+        specifier: workspace:*
+        version: link:../../packages/kernel
+      zod:
+        specifier: ^4.6.7
+        version: 4.6.7
+
+  plugins/tools-core:
+    dependencies:
+      '@elysia-ai/agent':
+        specifier: workspace:*
+        version: link:../../packages/agent
+      '@elysia-ai/kernel':
+        specifier: workspace:*
+        version: link:../../packages/kernel
       zod:
         specifier: ^4.6.7
         version: 4.6.7
@@ -282,6 +461,9 @@ packages:
 
   '@types/node@24.19.4':
     resolution: {integrity: sha512-s04odlR3ksJrLu7QLi+pddkWLD0RmSbcP9KuWn2/ozQKAp/YgwBC/6x9kJj8yAzZnGPfxePm7zm7nysVPCRagw==}
+
+  '@types/ws@8.18.2':
+    resolution: {integrity: sha512-67MQl+fpWKVTT1NYdnmo3U4sc/xPo/zQBncVnI74qmQa0z/b+1g6iYqNmGCPbxO+zz2aklb08a0oHfegiVd0/w==}
 
   '@vitest/expect@4.1.12':
     resolution: {integrity: sha512-vFlTt+YEu9WBpNjdGayNmlMVzrWPi1+sv853/7t2FU7hpO5gAFBKHzQmkCq5Xjpr+evegF2994LQT3hF3mRlqQ==}
@@ -796,6 +978,18 @@ packages:
     engines: {node: '>=8'}
     hasBin: true
 
+  ws@8.23.1:
+    resolution: {integrity: sha512-1rzWDSN0NOi3tpwgHsQExjWRoKUGtjCkJ2gZRaaRtzhYLboMytOI9pj9PU7yCgY37auqdd4OyLofZDbkeuZmPA==}
+    engines: {node: '>=10.0.0'}
+    peerDependencies:
+      bufferutil: ^4.0.1
+      utf-8-validate: '>=5.0.2'
+    peerDependenciesMeta:
+      bufferutil:
+        optional: true
+      utf-8-validate:
+        optional: true
+
   yuku@0.30.1:
     resolution: {integrity: sha512-qOjSCZGybW2hHsUJCXIaPl7L9nzg1ZOhZ4aedL5AqvXNCHe1jlvqYdoOCajoKhDvUy92NE8p28bV+U99w0rk2A==}
     engines: {node: '>=16.4.0'}
@@ -934,6 +1128,10 @@ snapshots:
     dependencies:
       undici-types: 7.24.6
 
+  '@types/ws@8.18.2':
+    dependencies:
+      '@types/node': 24.19.4
+
   '@vitest/expect@4.1.12':
     dependencies:
       '@standard-schema/spec': 1.1.0
@@ -1007,7 +1205,7 @@ snapshots:
 
   convert-source-map@2.0.0: {}
 
-  cordis@4.0.0-rc.12(patch_hash=3e5377a4abe90b67c225b65659b2e8c80e76c54db1e5e9eb9a4e9e3e92280afc):
+  cordis@4.0.0-rc.12(patch_hash=642e901b4969c8d68fb1e1f3a36d074ce538415c4bd8b39aac8a223f24736ec4):
     dependencies:
       '@standard-schema/spec': 1.1.0
       cosmokit: 1.8.1
@@ -1305,6 +1503,8 @@ snapshots:
     dependencies:
       siginfo: 2.0.0
       stackback: 0.0.2
+
+  ws@8.23.1: {}
 
   yuku@0.30.1:
     optionalDependencies:

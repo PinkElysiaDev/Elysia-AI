@@ -20,8 +20,12 @@
     "fixedExtension": false
   },
   "dependencies": {
+    "@elysia-ai/agent": "workspace:*",
+    "@elysia-ai/bot-agent": "workspace:*",
     "@elysia-ai/database": "workspace:*",
-    "@elysia-ai/kernel": "workspace:*"
+    "@elysia-ai/kernel": "workspace:*",
+    "@elysia-ai/protocol": "workspace:*",
+    "@elysia-ai/runtime": "workspace:*"
   },
   "license": "MIT"
 }

@@ -1,0 +1,954 @@
+/**
+ * Native L4 Bot x Agent fusion service (`BotAgentFusionService` / `ctx.fusion`).
+ *
+ * Bridges `ctx.protocol`, `ctx.runtime`, `ctx.permissions`, `ctx.identity`, and `ctx.agent`
+ * with zero direct database writes: samples ambient chat at `PREPROCESS (-50)`, handles
+ * triggers/coalescing/delegated bypass at `FUSION (500)`, releases transient `InboundSession`
+ * immediately via `handled()`, projects streams via persistent `ChannelTarget` through
+ * `StreamHub` + `ChannelRateLimiter`, and enforces live `ctx.permissions` checks in
+ * `tools/pre-execute`.
+ */
+
+import {
+  AgentEventName,
+  InboxMode,
+  KeyedSerialLock,
+  type PrincipalRef,
+  ToolErrorCode,
+  type ToolExecutionContext,
+  ToolGuardAction,
+  type ToolPreExecuteDecision,
+} from '@elysia-ai/agent'
+import {
+  asUserId,
+  type Context,
+  type Disposable,
+  isPlainRecord,
+  type SecretRedactor,
+  Service,
+} from '@elysia-ai/kernel'
+import {
+  type BotCapabilities,
+  type ChannelTarget,
+  type Element,
+  ElementType,
+  type MessageDeletedEvent,
+  type MessageUpdatedEvent,
+  serializeChannelTargetKey,
+} from '@elysia-ai/protocol'
+import {
+  DefaultTier,
+  handled,
+  type InboundSession,
+  MiddlewareOrder,
+  type MiddlewareResult,
+  type PermissionLevelDef,
+  type PermissionPrincipal,
+  type PermissionScope,
+  resolveDefaultTierRank,
+  UserFlag,
+} from '@elysia-ai/runtime'
+import {
+  type AmbientBuffer,
+  type AmbientMessageEntry,
+  createAmbientBuffer,
+} from './ambient-buffer.ts'
+import {
+  type BotAgentFusionConfig,
+  type BotAgentFusionConfigInput,
+  BusyTurnPolicy,
+  type ChannelFusionProfile,
+  type ChannelFusionProfileInput,
+  DEFAULT_STREAM_CHUNK_MAX_CHARS,
+  FusionOrchestrationMode,
+  parseBotAgentFusionConfig,
+  resolveChannelFusionProfile,
+} from './config.ts'
+import {
+  extractConversationKeyInput,
+  type ResolvedConversationKey,
+  resolveConversationKey,
+} from './conversation-key.ts'
+import {
+  type CoalescedBatch,
+  createMessageCoalescer,
+  type MessageCoalescer,
+  type TimerScheduler,
+} from './debounce.ts'
+import { buildAuthenticatedEnvelope, type EnvelopeMessage } from './envelope.ts'
+import {
+  type ChannelRateLimiter,
+  type ChannelStreamProjector,
+  createChannelRateLimiter,
+  createChannelStreamProjector,
+} from './im-chunker.ts'
+import { createStreamHub, type StreamHub, type StreamSubscriber } from './stream-hub.ts'
+
+const FUSION_SERVICE_KEY = 'fusion' as const
+const FUSION_LOGGER_SCOPE = 'bot-agent'
+const FUSION_LIFECYCLE_EFFECT_LABEL = 'bot-agent:fusion-lifecycle'
+const AMBIENT_MIDDLEWARE_NAME = 'bot-agent:ambient'
+const FUSION_MIDDLEWARE_NAME = 'bot-agent:fusion'
+const MESSAGE_UPDATED_EVENT = 'protocol/message-updated' as const
+const MESSAGE_DELETED_EVENT = 'protocol/message-deleted' as const
+const CHANNEL_PROFILE_KEY_DELIMITER = ':'
+const ANONYMOUS_ACTOR_PREFIX = 'anon:'
+const STREAM_DRAIN_TIMEOUT_MS = 3_000
+const DEFAULT_BUSY_NOTICE_TEXT = '当前会话正在处理上一条请求，请稍后再试。'
+const BUSY_NOTICE_I18N_KEY = 'fusion.busyNotice'
+const I18N_SERVICE_KEY = 'i18n' as const
+const BLOCKED_LEVEL_ID = 'blocked'
+const FALLBACK_MEMBER_LEVEL_ID = 'member'
+const DEFAULT_GUEST_RANK = 0
+const NICKNAME_SEPARATOR_PATTERN = /^[\s,，:：]+/
+
+const MEDIA_ELEMENT_TYPES: ReadonlySet<ElementType> = new Set([
+  ElementType.IMAGE,
+  ElementType.AUDIO,
+  ElementType.VIDEO,
+  ElementType.FILE,
+])
+
+const FALLBACK_BOT_CAPABILITIES: BotCapabilities = Object.freeze({
+  streamingEdit: false,
+  minEditIntervalMs: null,
+  nativeQuote: false,
+  nativeThread: false,
+  nativeButtons: false,
+  nativeMarkdown: false,
+  maxTextLength: DEFAULT_STREAM_CHUNK_MAX_CHARS,
+  safeChunkLength: DEFAULT_STREAM_CHUNK_MAX_CHARS,
+  recommendedRatePerSec: 1,
+})
+
+/**
+ * Optional configuration and deterministic test hook overrides for {@link BotAgentFusionService}.
+ */
+export interface BotAgentFusionServiceOptions {
+  /** Optional partial fusion configuration merged and validated by {@link BotAgentFusionConfigSchema}. */
+  readonly config?: BotAgentFusionConfigInput
+  /** Optional injectable wall clock returning UTC epoch milliseconds. */
+  readonly now?: () => number
+  /** Optional injectable timer/clock scheduler for coalescing and channel rate limiting. */
+  readonly scheduler?: TimerScheduler
+  /** Optional shared {@link SecretRedactor} used by the ambient ring buffer. */
+  readonly redactor?: SecretRedactor
+}
+
+/**
+ * Authoritative public contract exposed on `ctx.fusion`.
+ */
+export interface BotAgentFusionApi {
+  /** Resolve the stable logical `ConversationKey` for an inbound runtime session. */
+  resolveConversationKey(session: InboundSession): Promise<ResolvedConversationKey>
+  /** Mount or override a channel-specific fusion profile bound to the caller's `ctx.effect`. */
+  attachChannel(profile: ChannelFusionProfileInput): Disposable
+  /** Subscribe to a session's single-source `StreamHub` event stream bound to caller `ctx.effect`. */
+  projectStream(sessionId: string, subscriber: StreamSubscriber): Disposable
+  /** Read a non-destructive snapshot of buffered ambient messages for a channel. */
+  getAmbientSnapshot(platform: string, channelId: string): readonly AmbientMessageEntry[]
+  /** Clear all buffered ambient messages and consume cursors for a channel. */
+  clearAmbientBuffer(platform: string, channelId: string): void
+}
+
+interface PendingFusionMessage {
+  readonly target: ChannelTarget
+  readonly resolvedKey: ResolvedConversationKey
+  readonly profile: ChannelFusionProfile
+  readonly principalRef: PrincipalRef
+  readonly roles: readonly string[]
+  readonly message: EnvelopeMessage
+  readonly locale: string
+  readonly hasMedia: boolean
+}
+
+interface I18nOptionalService {
+  t(key: string, params?: Readonly<Record<string, unknown>>, locale?: string): string
+}
+
+function buildJsonSafeTarget(target: ChannelTarget): ChannelTarget {
+  const clean: {
+    platform: string
+    botId: string
+    channelId: string
+    isDirect: boolean
+    guildId?: string
+    threadId?: string
+  } = {
+    platform: target.platform,
+    botId: target.botId,
+    channelId: target.channelId,
+    isDirect: target.isDirect,
+  }
+  if (target.guildId !== undefined) clean.guildId = target.guildId
+  if (target.threadId !== undefined) clean.threadId = target.threadId
+  return Object.freeze(clean)
+}
+
+function buildJsonSafeScope(target: ChannelTarget): Readonly<Record<string, string>> {
+  const scope: Record<string, string> = {
+    platform: target.platform,
+    channelId: target.channelId,
+  }
+  if (target.guildId !== undefined) scope.guildId = target.guildId
+  return Object.freeze(scope)
+}
+
+function buildChannelOverrideKey(platform: string, botId: string, channelId: string): string {
+  return [
+    encodeURIComponent(platform),
+    encodeURIComponent(botId),
+    encodeURIComponent(channelId),
+  ].join(CHANNEL_PROFILE_KEY_DELIMITER)
+}
+
+function resolveActorCoalesceId(session: InboundSession): string {
+  return session.userId !== null && session.userId.length > 0
+    ? session.userId
+    : `${ANONYMOUS_ACTOR_PREFIX}${session.platformUid}`
+}
+
+function hasExplicitSelfAtMention(elements: readonly Element[], botId: string): boolean {
+  for (const element of elements) {
+    if (element.type !== ElementType.AT) continue
+    const attrs = element.attrs as { readonly id?: string; readonly type?: string }
+    if (attrs.id === botId && (attrs.type === undefined || attrs.type === 'user')) {
+      return true
+    }
+  }
+  return false
+}
+
+function hasMediaElement(elements: readonly Element[]): boolean {
+  return elements.some((element) => MEDIA_ELEMENT_TYPES.has(element.type))
+}
+
+function findMatchingLeadingToken(text: string, candidates: readonly string[]): string | null {
+  const trimmed = text.trimStart()
+  const lower = trimmed.toLowerCase()
+  for (const candidate of candidates) {
+    const token = candidate.trim()
+    if (token.length === 0) continue
+    if (lower.startsWith(token.toLowerCase())) {
+      return token
+    }
+  }
+  return null
+}
+
+function stripLeadingTriggerToken(text: string, token: string): string {
+  const remainder = text.trimStart().slice(token.length)
+  return remainder.replace(NICKNAME_SEPARATOR_PATTERN, '').trim()
+}
+
+function extractEffectiveMessageText(
+  session: InboundSession,
+  profile: ChannelFusionProfile,
+  prefixes: readonly string[],
+): string {
+  const baseText =
+    session.strippedText.trim().length > 0 ? session.strippedText.trim() : session.text.trim()
+  const matchedNickname = findMatchingLeadingToken(baseText, profile.triggerNicknames)
+  if (matchedNickname !== null) {
+    const stripped = stripLeadingTriggerToken(baseText, matchedNickname)
+    return stripped.length > 0 ? stripped : baseText
+  }
+  const matchedPrefix = findMatchingLeadingToken(baseText, prefixes)
+  if (matchedPrefix !== null) {
+    const stripped = stripLeadingTriggerToken(baseText, matchedPrefix)
+    return stripped.length > 0 ? stripped : baseText
+  }
+  return baseText
+}
+
+function resolveLevelIdForRank(rank: number, levels: readonly PermissionLevelDef[]): string {
+  const sorted = [...levels].sort((left, right) => left.rank - right.rank)
+  const exact = sorted.find((level) => level.rank === rank)
+  if (exact !== undefined) return exact.id
+
+  let matchedId = rank <= 0 ? BLOCKED_LEVEL_ID : FALLBACK_MEMBER_LEVEL_ID
+  for (const level of sorted) {
+    if (level.rank <= rank) matchedId = level.id
+  }
+  return matchedId
+}
+
+function resolveGuestRank(levels: readonly PermissionLevelDef[]): number {
+  const guest = levels.find(
+    (level) => level.tierAlias === DefaultTier.GUEST || level.id === DefaultTier.GUEST,
+  )
+  return guest?.rank ?? DEFAULT_GUEST_RANK
+}
+
+function isPrincipalBlocked(principal: PermissionPrincipal): boolean {
+  return (principal.flags & UserFlag.BANNED) !== 0 || principal.level <= 0
+}
+
+function extractStringArrayMetadata(
+  metadata: Readonly<Record<string, unknown>> | undefined,
+  key: string,
+): readonly string[] | undefined {
+  const raw = metadata?.[key]
+  if (!Array.isArray(raw)) return undefined
+  return raw.filter((item): item is string => typeof item === 'string')
+}
+
+function extractScopeFromMetadata(
+  metadata: Readonly<Record<string, unknown>> | undefined,
+): PermissionScope | null {
+  const raw = metadata?.fusionScope
+  if (!isPlainRecord(raw)) return null
+  const platform = typeof raw.platform === 'string' ? raw.platform : undefined
+  const guildId = typeof raw.guildId === 'string' ? raw.guildId : undefined
+  const channelId = typeof raw.channelId === 'string' ? raw.channelId : undefined
+  if (platform === undefined && guildId === undefined && channelId === undefined) {
+    return null
+  }
+  return { platform, guildId, channelId }
+}
+
+/**
+ * Authoritative L4 Bot x Agent native fusion service (`ctx.fusion`).
+ *
+ * Orchestrates ambient group listening (`PREPROCESS`), wake-up triggering & sliding
+ * coalescing (`FUSION`), `delegated` mode fail-safe bypass, immediate `InboundSession`
+ * release via `handled()`, persistent `ChannelTarget` streaming through `StreamHub`,
+ * and live `ctx.permissions` enforcement in `tools/pre-execute`.
+ */
+export class BotAgentFusionService extends Service implements BotAgentFusionApi {
+  /** Authoritative Cordis service key mounted at `ctx.fusion`. */
+  static readonly provide = FUSION_SERVICE_KEY
+  /** Required core peer services injected before `BotAgentFusionService` initializes. */
+  static readonly inject = [
+    'protocol',
+    'runtime',
+    'agent',
+    'permissions',
+    'identity',
+    'config',
+  ] as const
+
+  // Cordis wraps Service instances in a caller-tracking Proxy; TS `private` fields stay Proxy-safe.
+  private readonly serviceCtx: Context
+  private readonly config: BotAgentFusionConfig
+  private readonly now: () => number
+  private readonly scheduler: TimerScheduler | undefined
+  private readonly redactor: SecretRedactor | undefined
+  private readonly exactOverrides = new Map<string, ChannelFusionProfileInput>()
+  private readonly channelOverrides = new Map<string, ChannelFusionProfileInput>()
+  private readonly projectors = new Map<
+    string,
+    { readonly projector: ChannelStreamProjector; readonly dispose: Disposable }
+  >()
+  private readonly sessionLocks = new KeyedSerialLock()
+
+  private ambientBuffer: AmbientBuffer
+  private rateLimiter: ChannelRateLimiter
+  private streamHub: StreamHub
+  private coalescer: MessageCoalescer<PendingFusionMessage> | null = null
+
+  /**
+   * Construct a {@link BotAgentFusionService} bound to the owning Cordis {@link Context}.
+   *
+   * @param ctx - Active Cordis context with required peer services injected.
+   * @param options - Optional fusion configuration, clock, scheduler, and redactor overrides.
+   */
+  constructor(ctx: Context, options?: BotAgentFusionServiceOptions) {
+    super(ctx, BotAgentFusionService.provide)
+    this.serviceCtx = ctx
+    this.config = parseBotAgentFusionConfig(options?.config)
+    this.scheduler = options?.scheduler
+    this.now = options?.now ?? options?.scheduler?.now ?? Date.now
+    this.redactor = options?.redactor
+
+    this.ambientBuffer = createAmbientBuffer({
+      maxMessagesPerChannel: this.config.ambient.maxMessagesPerChannel,
+      maxAgeMs: this.config.ambient.maxAgeMs,
+      maxCharsPerMessage: this.config.ambient.maxCharsPerMessage,
+      maxTrackedChannels: this.config.ambient.maxTrackedChannels,
+      redactor: this.redactor,
+      now: this.now,
+    })
+    this.rateLimiter = createChannelRateLimiter({
+      minIntervalMsPerChannel: this.config.rateLimit.minIntervalMsPerChannel,
+      burstSize: this.config.rateLimit.burstSize,
+      scheduler: this.scheduler,
+    })
+    this.streamHub = createStreamHub({
+      logger: this.serviceCtx.logger(FUSION_LOGGER_SCOPE),
+    })
+  }
+
+  /**
+   * Mount all fusion subsystems inside a single async generator `ctx.effect` so Cordis v4
+   * tears them down in strict LIFO order:
+   * 1) Cut off inbound middleware, message-sync listeners, coalescer, and ambient buffer;
+   * 2) Drain and close `StreamHub`, clear session projectors and `ChannelRateLimiter`;
+   * 3) Detach the `tools/pre-execute` permission guard last.
+   */
+  async [Service.init](): Promise<void> {
+    const self = this
+    await this.serviceCtx.effect(async function* () {
+      // Layer 1 (torn down last): authoritative tools/pre-execute permission guard.
+      const offToolGuard = self.serviceCtx.on(AgentEventName.TOOLS_PRE_EXECUTE, (toolCtx, next) =>
+        self.guardToolPreExecute(toolCtx, next),
+      )
+      yield () => {
+        offToolGuard()
+      }
+
+      // Layer 2 (torn down second): StreamHub event subscription + channel rate limiter.
+      const offStreamAttach = self.streamHub.attach(self.serviceCtx)
+      yield async () => {
+        offStreamAttach()
+        await self.streamHub.drainAndClose(STREAM_DRAIN_TIMEOUT_MS)
+        self.disposeAllProjectors()
+        self.rateLimiter.clear()
+      }
+
+      // Layer 3 (torn down first): inbound middlewares, recall/edit sync, coalescer, ambient buffer.
+      const coalescer = self.createActiveCoalescer()
+      self.coalescer = coalescer
+      const offInbound = self.bindInboundHandlers()
+
+      yield async () => {
+        offInbound()
+        await coalescer.close()
+        self.coalescer = null
+        self.ambientBuffer.clearAll()
+        self.exactOverrides.clear()
+        self.channelOverrides.clear()
+      }
+    }, FUSION_LIFECYCLE_EFFECT_LABEL)
+  }
+
+  /**
+   * Return the active parsed {@link BotAgentFusionConfig}.
+   *
+   * @returns Parsed fusion configuration object.
+   */
+  getConfig(): BotAgentFusionConfig {
+    return this.config
+  }
+
+  /**
+   * Return the underlying single-source {@link StreamHub} instance.
+   *
+   * @returns Active {@link StreamHub}.
+   */
+  getStreamHub(): StreamHub {
+    return this.streamHub
+  }
+
+  /**
+   * Flush all pending coalescer buckets immediately (useful for graceful drain or tests).
+   */
+  async flushCoalescer(): Promise<void> {
+    if (this.coalescer !== null) {
+      await this.coalescer.flushAll()
+    }
+  }
+
+  /** @inheritdoc */
+  async resolveConversationKey(session: InboundSession): Promise<ResolvedConversationKey> {
+    const profile = this.resolveProfileForTarget(session.target)
+    return resolveConversationKey(extractConversationKeyInput(session), {
+      routingMode: profile.routingMode,
+      autoForkOnQuote: profile.autoForkOnQuote,
+    })
+  }
+
+  /** @inheritdoc */
+  attachChannel(profile: ChannelFusionProfileInput): Disposable {
+    const callerCtx = this.ctx
+    const frozenTarget = Object.freeze({ ...profile.target })
+    const storedProfile: ChannelFusionProfileInput = Object.freeze({
+      ...profile,
+      target: frozenTarget,
+    })
+    const exactKey = serializeChannelTargetKey(frozenTarget)
+    const channelKey = buildChannelOverrideKey(
+      frozenTarget.platform,
+      frozenTarget.botId,
+      frozenTarget.channelId,
+    )
+    const isChannelWide = frozenTarget.threadId === undefined
+
+    const disposeEffect = callerCtx.effect(() => {
+      this.exactOverrides.set(exactKey, storedProfile)
+      if (isChannelWide) {
+        this.channelOverrides.set(channelKey, storedProfile)
+      }
+      return () => {
+        if (this.exactOverrides.get(exactKey) === storedProfile) {
+          this.exactOverrides.delete(exactKey)
+        }
+        if (isChannelWide && this.channelOverrides.get(channelKey) === storedProfile) {
+          this.channelOverrides.delete(channelKey)
+        }
+      }
+    }, `fusion.attachChannel(${channelKey})`)
+
+    return () => {
+      disposeEffect()
+    }
+  }
+
+  /** @inheritdoc */
+  projectStream(sessionId: string, subscriber: StreamSubscriber): Disposable {
+    const callerCtx = this.ctx
+    const disposeEffect = callerCtx.effect(() => {
+      return this.streamHub.subscribe(sessionId, subscriber)
+    }, `fusion.projectStream(${sessionId}:${subscriber.id})`)
+
+    return () => {
+      disposeEffect()
+    }
+  }
+
+  /** @inheritdoc */
+  getAmbientSnapshot(platform: string, channelId: string): readonly AmbientMessageEntry[] {
+    return this.ambientBuffer.getSnapshot(platform, channelId)
+  }
+
+  /** @inheritdoc */
+  clearAmbientBuffer(platform: string, channelId: string): void {
+    this.ambientBuffer.clearChannel(platform, channelId)
+  }
+
+  private bindInboundHandlers(): Disposable {
+    const offUpdated = this.serviceCtx.on(MESSAGE_UPDATED_EVENT, (event: MessageUpdatedEvent) => {
+      this.ambientBuffer.updateMessage(
+        event.platform,
+        event.target.channelId,
+        event.message.id,
+        event.message.text,
+      )
+    })
+    const offDeleted = this.serviceCtx.on(MESSAGE_DELETED_EVENT, (event: MessageDeletedEvent) => {
+      this.ambientBuffer.deleteMessage(event.platform, event.target.channelId, event.messageId)
+    })
+    const offPre = this.serviceCtx.runtime.middleware(
+      (session, next) => this.handleAmbientPreprocess(session, next),
+      {
+        order: MiddlewareOrder.PREPROCESS,
+        name: AMBIENT_MIDDLEWARE_NAME,
+        includeUnrouted: true,
+        includeSelf: true,
+      },
+    )
+    const offFusion = this.serviceCtx.runtime.middleware(
+      (session, next) => this.handleFusionInbound(session, next),
+      { order: MiddlewareOrder.FUSION, name: FUSION_MIDDLEWARE_NAME },
+    )
+    return () => {
+      offFusion()
+      offPre()
+      offDeleted()
+      offUpdated()
+    }
+  }
+
+  private createActiveCoalescer(): MessageCoalescer<PendingFusionMessage> {
+    return createMessageCoalescer<PendingFusionMessage>({
+      isEnabled: this.config.coalesce.enabled,
+      windowMs: this.config.coalesce.windowMs,
+      maxCoalesceWaitMs: this.config.coalesce.maxWaitMs,
+      scheduler: this.scheduler,
+      onFlush: (batch) => this.submitCoalescedBatch(batch),
+      onError: (error, batch) => {
+        this.serviceCtx.logger(FUSION_LOGGER_SCOPE).error(
+          {
+            err: error,
+            conversationKey: batch.conversationKey,
+            userId: batch.userId,
+            itemCount: batch.items.length,
+          },
+          'failed to submit coalesced fusion turn',
+        )
+      },
+    })
+  }
+
+  private resolveProfileForTarget(target: ChannelTarget): ChannelFusionProfile {
+    const exactOverride = this.exactOverrides.get(serializeChannelTargetKey(target))
+    const fallbackOverride =
+      exactOverride ??
+      this.channelOverrides.get(
+        buildChannelOverrideKey(target.platform, target.botId, target.channelId),
+      )
+    return resolveChannelFusionProfile(target, this.config, fallbackOverride)
+  }
+
+  private handleAmbientPreprocess(
+    session: InboundSession,
+    next: () => Promise<MiddlewareResult>,
+  ): Promise<MiddlewareResult> {
+    if (!session.isDirect) {
+      const profile = this.resolveProfileForTarget(session.target)
+      if (profile.ambientBufferEnabled) {
+        this.ambientBuffer.record(session.platform, session.channelId, {
+          messageId: session.messageId,
+          userId: session.userId,
+          displayName: session.principal.displayName,
+          role: session.principal.levelId,
+          text: session.text,
+          timestamp: session.timestamp,
+        })
+      }
+    }
+    return next()
+  }
+
+  private async handleFusionInbound(
+    session: InboundSession,
+    next: () => Promise<MiddlewareResult>,
+  ): Promise<MiddlewareResult> {
+    if (session.observeOnly) return next()
+
+    const profile = this.resolveProfileForTarget(session.target)
+    if (profile.mode === FusionOrchestrationMode.DELEGATED) {
+      return next()
+    }
+
+    const resolvedKey = resolveConversationKey(extractConversationKeyInput(session), {
+      routingMode: profile.routingMode,
+      autoForkOnQuote: profile.autoForkOnQuote,
+    })
+    const actorKey = resolveActorCoalesceId(session)
+    const isBurstContinuation =
+      this.coalescer?.hasPending(resolvedKey.conversationKey, actorKey) === true
+
+    if (!this.shouldTriggerFusion(session, profile) && !isBurstContinuation) {
+      return next()
+    }
+
+    const pendingMessage = this.snapshotInboundMessage(session, resolvedKey, profile)
+    if (this.shouldCoalesceMessage(pendingMessage)) {
+      this.coalescer?.enqueue({
+        conversationKey: resolvedKey.conversationKey,
+        userId: actorKey,
+        item: pendingMessage,
+        windowMs: profile.coalesceWindowMs,
+        maxCoalesceWaitMs: this.config.coalesce.maxWaitMs,
+        shouldFlushImmediately: pendingMessage.hasMedia,
+      })
+      return handled()
+    }
+
+    // Immediate path: enqueue into Durable Inbox only (never await Turn completion), then release InboundSession.
+    await this.submitPendingMessages(resolvedKey.conversationKey, [pendingMessage])
+    return handled()
+  }
+
+  private shouldTriggerFusion(session: InboundSession, profile: ChannelFusionProfile): boolean {
+    if (session.isDirect) {
+      return this.config.trigger.directAutoReply
+    }
+    if (profile.triggerOnMention && hasExplicitSelfAtMention(session.elements, session.botId)) {
+      return true
+    }
+    if (profile.triggerOnReplyToBot && session.rawEvent.message.quote?.authorId === session.botId) {
+      return true
+    }
+    const candidateText = session.text.trim()
+    return (
+      findMatchingLeadingToken(candidateText, profile.triggerNicknames) !== null ||
+      findMatchingLeadingToken(candidateText, this.config.trigger.prefixes) !== null
+    )
+  }
+
+  private shouldCoalesceMessage(pending: PendingFusionMessage): boolean {
+    return (
+      this.coalescer !== null &&
+      this.config.coalesce.enabled &&
+      pending.profile.coalesceWindowMs > 0
+    )
+  }
+
+  private snapshotInboundMessage(
+    session: InboundSession,
+    resolvedKey: ResolvedConversationKey,
+    profile: ChannelFusionProfile,
+  ): PendingFusionMessage {
+    const levels = this.serviceCtx.permissions.listLevels()
+    const adminMinRank = resolveDefaultTierRank(DefaultTier.ADMIN, levels)
+    const isAdmin =
+      adminMinRank !== null &&
+      session.principal.level >= adminMinRank &&
+      (session.principal.flags & UserFlag.BANNED) === 0
+
+    return Object.freeze({
+      target: buildJsonSafeTarget(session.target),
+      resolvedKey,
+      profile,
+      principalRef: Object.freeze({
+        userId: session.userId,
+        displayName: session.principal.displayName,
+        role: session.principal.levelId,
+        isAdmin,
+      }),
+      roles: Object.freeze([...session.principal.roles]),
+      message: Object.freeze({
+        messageId: session.messageId,
+        text: extractEffectiveMessageText(session, profile, this.config.trigger.prefixes),
+        timestamp: session.timestamp,
+      }),
+      locale: session.locale,
+      hasMedia: hasMediaElement(session.elements),
+    })
+  }
+
+  private async submitCoalescedBatch(batch: CoalescedBatch<PendingFusionMessage>): Promise<void> {
+    if (batch.items.length === 0) return
+    await this.submitPendingMessages(batch.conversationKey, batch.items)
+  }
+
+  private async submitPendingMessages(
+    conversationKey: string,
+    items: readonly PendingFusionMessage[],
+  ): Promise<void> {
+    const latest = items[items.length - 1]
+    if (latest === undefined) return
+
+    const sessionRecord = await this.resolveOrCreateAgentSession(conversationKey, latest)
+    this.ensureSessionProjector(sessionRecord.id, latest.target)
+
+    const activeTurn = this.serviceCtx.agent.getActiveTurn(sessionRecord.id)
+    if (activeTurn !== null && latest.profile.busyPolicy === BusyTurnPolicy.BUSY_NOTICE) {
+      await this.sendBusyNotice(latest.target, latest.locale)
+      return
+    }
+
+    const inboxMode =
+      activeTurn !== null && latest.profile.busyPolicy === BusyTurnPolicy.STEER_OR_FOLLOWUP
+        ? InboxMode.STEER
+        : InboxMode.FOLLOWUP
+
+    const ambientMessages = this.consumeAmbientForBatch(conversationKey, items, latest)
+    const envelope = buildAuthenticatedEnvelope({
+      platform: latest.target.platform,
+      channelId: latest.target.channelId,
+      isDirect: latest.target.isDirect,
+      speaker: {
+        userId: latest.principalRef.userId,
+        displayName: latest.principalRef.displayName,
+        role: latest.principalRef.role,
+      },
+      messages: items.map((item) => item.message),
+      ambientMessages,
+    })
+
+    const turnMetadata = this.buildTurnMetadata(envelope.metadata, latest)
+    await this.serviceCtx.agent.submitTurn({
+      sessionId: sessionRecord.id,
+      content: envelope.contentBlocks,
+      principal: latest.principalRef,
+      inboxMode,
+      modelId: latest.profile.modelId,
+      metadata: turnMetadata,
+    })
+  }
+
+  private buildTurnMetadata(
+    envelopeMetadata: Readonly<Record<string, unknown>>,
+    latest: PendingFusionMessage,
+  ): Readonly<Record<string, unknown>> {
+    const turnMetadata: Record<string, unknown> = {
+      ...envelopeMetadata,
+      fusionTarget: buildJsonSafeTarget(latest.target),
+      fusionScope: buildJsonSafeScope(latest.target),
+      fusionRoles: latest.roles,
+    }
+    if (latest.profile.allowedTools !== undefined) {
+      turnMetadata.fusionAllowedTools = latest.profile.allowedTools
+    }
+    return Object.freeze(turnMetadata)
+  }
+
+  private async resolveOrCreateAgentSession(conversationKey: string, latest: PendingFusionMessage) {
+    return this.sessionLocks.runExclusive(conversationKey, async () => {
+      const existing = await this.serviceCtx.agent.findLatestSession(conversationKey)
+      if (existing !== null) return existing
+      return this.serviceCtx.agent.createSession({
+        conversationKey,
+        platform: latest.target.platform,
+        botId: latest.target.botId,
+        channelId: latest.target.channelId,
+        threadId: latest.resolvedKey.threadId,
+        ownerUserId: latest.principalRef.userId,
+        modelId: latest.profile.modelId,
+      })
+    })
+  }
+
+  private consumeAmbientForBatch(
+    conversationKey: string,
+    items: readonly PendingFusionMessage[],
+    latest: PendingFusionMessage,
+  ): readonly AmbientMessageEntry[] {
+    if (!latest.profile.ambientBufferEnabled || latest.target.isDirect) {
+      return Object.freeze([])
+    }
+    const excludedIds = new Set(items.map((item) => item.message.messageId))
+    return this.ambientBuffer.consume(latest.target.platform, latest.target.channelId, {
+      consumerKey: conversationKey,
+      excludeMessageIds: excludedIds,
+      maxMessages: latest.profile.ambientMaxMessages,
+    })
+  }
+
+  private ensureSessionProjector(sessionId: string, target: ChannelTarget): void {
+    const capabilities = this.resolveCapabilities(target)
+    const existing = this.projectors.get(sessionId)
+    if (existing !== undefined) {
+      existing.projector.updateRoute(target, capabilities)
+      return
+    }
+
+    const projector = createChannelStreamProjector({
+      sessionId,
+      target,
+      capabilities,
+      streamHub: this.streamHub,
+      rateLimiter: this.rateLimiter,
+      sendOutbound: (dest, content, options) =>
+        this.serviceCtx.runtime.send(dest, content, options),
+      editOutbound: async (dest, messageId, content) => {
+        const bot = this.serviceCtx.protocol.getBot(dest.platform, dest.botId)
+        if (bot === undefined) {
+          throw new Error(`Bot ${dest.platform}:${dest.botId} is offline`)
+        }
+        await bot.editMessage(dest, messageId, content)
+      },
+      editThrottleMs: this.config.streaming.editThrottleMs,
+      chunkMaxChars: this.config.streaming.chunkMaxChars,
+      isToolSummaryEnabled: this.config.streaming.showToolSummary,
+      now: this.now,
+    })
+    const dispose = this.streamHub.subscribe(sessionId, projector)
+    this.projectors.set(sessionId, { projector, dispose })
+  }
+
+  private resolveCapabilities(target: ChannelTarget): BotCapabilities {
+    const bot = this.serviceCtx.protocol.getBot(target.platform, target.botId)
+    return bot?.capabilities ?? FALLBACK_BOT_CAPABILITIES
+  }
+
+  private async sendBusyNotice(target: ChannelTarget, locale: string): Promise<void> {
+    const i18n = this.serviceCtx.get(I18N_SERVICE_KEY, true) as I18nOptionalService | undefined
+    const rendered = i18n?.t(BUSY_NOTICE_I18N_KEY, undefined, locale)
+    const noticeText =
+      rendered !== undefined && rendered !== BUSY_NOTICE_I18N_KEY && rendered.trim().length > 0
+        ? rendered
+        : DEFAULT_BUSY_NOTICE_TEXT
+
+    await this.rateLimiter.schedule(target, () => this.serviceCtx.runtime.send(target, noticeText))
+  }
+
+  private async guardToolPreExecute(
+    toolCtx: ToolExecutionContext,
+    next: () => Promise<ToolPreExecuteDecision>,
+  ): Promise<ToolPreExecuteDecision> {
+    const innerDecision = await next()
+    if (innerDecision.action === ToolGuardAction.DENY) {
+      return innerDecision
+    }
+
+    const allowedTools = extractStringArrayMetadata(toolCtx.metadata, 'fusionAllowedTools')
+    if (allowedTools !== undefined && !allowedTools.includes(toolCtx.toolName)) {
+      return {
+        action: ToolGuardAction.DENY,
+        errorCode: ToolErrorCode.GUARD_DENIED,
+        reason: `Tool "${toolCtx.toolName}" is not permitted by channel policy`,
+      }
+    }
+
+    const permPrincipal = await this.resolveAuthoritativePermissionPrincipal(toolCtx)
+    if (isPrincipalBlocked(permPrincipal)) {
+      return {
+        action: ToolGuardAction.DENY,
+        errorCode: ToolErrorCode.GUARD_DENIED,
+        reason: `Principal "${toolCtx.principal.displayName}" is blocked from executing "${toolCtx.toolName}"`,
+      }
+    }
+
+    if (toolCtx.entry.requiredCapabilities.length === 0) {
+      return innerDecision
+    }
+
+    const scope = await this.resolvePermissionScope(toolCtx)
+    const isAuthorized = await this.serviceCtx.permissions.checkAll(
+      permPrincipal,
+      toolCtx.entry.requiredCapabilities,
+      scope,
+    )
+    if (!isAuthorized) {
+      return {
+        action: ToolGuardAction.DENY,
+        errorCode: ToolErrorCode.GUARD_DENIED,
+        reason: `Principal "${toolCtx.principal.displayName}" lacks required capabilities for tool "${toolCtx.toolName}"`,
+      }
+    }
+
+    return innerDecision
+  }
+
+  private async resolveAuthoritativePermissionPrincipal(
+    toolCtx: ToolExecutionContext,
+  ): Promise<PermissionPrincipal> {
+    const levels = this.serviceCtx.permissions.listLevels()
+    const roles = extractStringArrayMetadata(toolCtx.metadata, 'fusionRoles') ?? []
+    const userId = toolCtx.principal.userId
+
+    if (userId !== null && userId.length > 0) {
+      const userRecord = await this.serviceCtx.identity.getUser(asUserId(userId))
+      if (userRecord === null) {
+        return Object.freeze({
+          userId,
+          level: 0,
+          levelId: BLOCKED_LEVEL_ID,
+          flags: UserFlag.BANNED,
+          roles: Object.freeze([]),
+        })
+      }
+      return Object.freeze({
+        userId: userRecord.id,
+        level: userRecord.level,
+        levelId: resolveLevelIdForRank(userRecord.level, levels),
+        flags: userRecord.flags,
+        roles: Object.freeze([...roles]),
+      })
+    }
+
+    const guestRank = resolveGuestRank(levels)
+    return Object.freeze({
+      userId: null,
+      level: guestRank,
+      levelId: resolveLevelIdForRank(guestRank, levels),
+      flags: 0,
+      roles: Object.freeze([...roles]),
+    })
+  }
+
+  private async resolvePermissionScope(
+    toolCtx: ToolExecutionContext,
+  ): Promise<PermissionScope | undefined> {
+    const fromMeta = extractScopeFromMetadata(toolCtx.metadata)
+    if (fromMeta !== null) return fromMeta
+
+    const sessionRecord = await this.serviceCtx.agent.getSession(toolCtx.sessionId)
+    if (sessionRecord === null) return undefined
+    return {
+      platform: sessionRecord.platform,
+      channelId: sessionRecord.channelId,
+    }
+  }
+
+  private disposeAllProjectors(): void {
+    for (const entry of this.projectors.values()) {
+      entry.dispose()
+    }
+    this.projectors.clear()
+  }
+}

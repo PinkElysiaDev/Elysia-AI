@@ -1,0 +1,520 @@
+import type { ApprovalStatus } from '@elysia-ai/database'
+import type { Awaitable, PageQuery, PageResult } from '@elysia-ai/kernel'
+import { z } from 'zod'
+import type {
+  ContentBlock,
+  FinishReason,
+  LlmMessage,
+  LlmStreamChunk,
+  LlmStreamRequest,
+  LlmToolDefinition,
+  TokenUsageBuckets,
+} from '../llm/types.ts'
+import type {
+  AgentEventRecord,
+  AgentSessionRecord,
+  CreateSessionInput,
+  PrincipalRef,
+} from '../session/types.ts'
+import type {
+  ToolExecutionContext,
+  ToolExecutionResult,
+  ToolPostExecuteContext,
+  ToolPreExecuteDecision,
+  ToolRegistryApi,
+  ToolRiskLevel,
+} from '../tools/types.ts'
+
+const MIN_NON_EMPTY_LENGTH = 1
+const MIN_POSITIVE_INT = 1
+const MIN_ZERO_INT = 0
+const DEFAULT_MODEL_ID = 'anthropic/claude-sonnet-4-5'
+const DEFAULT_MAX_STEPS_PER_TURN = 24
+const MAX_STEPS_PER_TURN_LIMIT = 200
+const DEFAULT_MAX_CONCURRENT_TURNS = 8
+const MAX_CONCURRENT_TURNS_LIMIT = 256
+const DEFAULT_MAX_AUTO_CONTINUATIONS = 3
+const MAX_AUTO_CONTINUATIONS_LIMIT = 10
+const DEFAULT_MAX_REACTIVE_COMPACTS = 2
+const MAX_REACTIVE_COMPACTS_LIMIT = 5
+const DEFAULT_MIN_RECLAIM_RATIO = 0.15
+const MIN_RECLAIM_RATIO_LOWER = 0.05
+const MIN_RECLAIM_RATIO_UPPER = 0.9
+const DEFAULT_MAX_STOP_HOOK_RETRIES = 2
+const MAX_STOP_HOOK_RETRIES_LIMIT = 5
+const DEFAULT_LLM_REQUEST_TIMEOUT_MS = 120_000
+const MIN_LLM_REQUEST_TIMEOUT_MS = 1_000
+const MAX_LLM_REQUEST_TIMEOUT_MS = 600_000
+const DEFAULT_LLM_TRANSIENT_RETRIES = 2
+const MAX_LLM_TRANSIENT_RETRIES_LIMIT = 5
+const DEFAULT_LOOP_TOOL_TIMEOUT_MS = 30_000
+const MIN_LOOP_TOOL_TIMEOUT_MS = 50
+const MAX_LOOP_TOOL_TIMEOUT_MS = 300_000
+const DEFAULT_MAX_PARALLEL_TOOLS_PER_STEP = 6
+const MAX_PARALLEL_TOOLS_LIMIT = 32
+const DEFAULT_MAX_QUEUED_SESSIONS = 128
+const MAX_QUEUED_SESSIONS_LIMIT = 4_096
+const DEFAULT_SHUTDOWN_GRACE_MS = 10_000
+const MIN_SHUTDOWN_GRACE_MS = 100
+const MAX_SHUTDOWN_GRACE_MS = 60_000
+
+/**
+ * Authoritative 10-state snake_case phases of the 8-phase deterministic TurnMachine
+ * (7 active execution phases + 3 terminal phases).
+ */
+export const TurnPhase = {
+  PROCESSING_INPUT: 'processing_input',
+  AWAITING_MODEL: 'awaiting_model',
+  STREAMING: 'streaming',
+  SCHEDULING_TOOLS: 'scheduling_tools',
+  AWAITING_PERMISSION: 'awaiting_permission',
+  EXECUTING_TOOLS: 'executing_tools',
+  AGGREGATING_RESULTS: 'aggregating_results',
+  COMPLETED: 'completed',
+  ABORTED: 'aborted',
+  ERROR: 'error',
+} as const
+
+/** Union of all 10 valid {@link TurnPhase} snake_case strings. */
+export type TurnPhase = (typeof TurnPhase)[keyof typeof TurnPhase]
+
+/** Union of the 3 terminal {@link TurnPhase} states. */
+export type TerminalTurnPhase =
+  | typeof TurnPhase.COMPLETED
+  | typeof TurnPhase.ABORTED
+  | typeof TurnPhase.ERROR
+
+/**
+ * Durable Inbox delivery semantics when messages arrive while a session Turn is active.
+ */
+export const InboxMode = {
+  /** Queued for execution as the next full Turn after the active Turn finishes. */
+  FOLLOWUP: 'followup',
+  /** Interleaved before the next model Step of the active Turn (initiator or admin only). */
+  STEER: 'steer',
+} as const
+
+/** Union of all valid {@link InboxMode} values. */
+export type InboxMode = (typeof InboxMode)[keyof typeof InboxMode]
+
+/**
+ * Authoritative `AGENT_*` error codes owned by the TurnMachine and `AgentService` loop.
+ */
+export const AgentErrorCode = {
+  TURN_CANCELLED: 'AGENT_TURN_CANCELLED',
+  MAX_STEPS_EXCEEDED: 'AGENT_MAX_STEPS_EXCEEDED',
+  CONCURRENCY_LIMIT: 'AGENT_CONCURRENCY_LIMIT',
+  CONTEXT_OVERFLOW_UNRECOVERABLE: 'AGENT_CONTEXT_OVERFLOW_UNRECOVERABLE',
+  SERVICE_STOPPING: 'AGENT_SERVICE_STOPPING',
+  SESSION_ARCHIVED: 'AGENT_SESSION_ARCHIVED',
+  INBOX_INVALID: 'AGENT_INBOX_INVALID',
+} as const
+
+/** Union of valid {@link AgentErrorCode} values. */
+export type AgentErrorCode = (typeof AgentErrorCode)[keyof typeof AgentErrorCode]
+
+/**
+ * Authoritative 11 exact Cordis event names emitted or dispatched by `@elysia-ai/agent`.
+ */
+export const AgentEventName = {
+  TURN_START: 'agent/turn-start',
+  TURN_END: 'agent/turn-end',
+  PRE_STEP: 'agent/pre-step',
+  TURN_STOPPING: 'agent/turn-stopping',
+  LLM_STREAM: 'llm/stream',
+  TOOLS_PRE_EXECUTE: 'tools/pre-execute',
+  TOOLS_EXECUTE: 'tools/execute',
+  TOOLS_POST_EXECUTE: 'tools/post-execute',
+  EVENT_APPENDED: 'agent/event-appended',
+  APPROVAL_REQUESTED: 'agent/approval-requested',
+  APPROVAL_RESOLVED: 'agent/approval-resolved',
+} as const
+
+/** Union of all 11 authoritative {@link AgentEventName} keys. */
+export type AgentEventName = (typeof AgentEventName)[keyof typeof AgentEventName]
+
+/**
+ * Input submitted to `ctx.agent.submitTurn()`.
+ */
+export interface SubmitTurnInput {
+  /** Target persisted Agent session ID. */
+  readonly sessionId: string
+  /** Structured provider-neutral content blocks supplied by the caller. */
+  readonly content: readonly ContentBlock[]
+  /** Immutable authenticated principal authorizing this submission. */
+  readonly principal: PrincipalRef
+  /** Requested Durable Inbox delivery mode when a Turn is already active (`followup` default). */
+  readonly inboxMode?: InboxMode
+  /** Optional per-turn model override in `<providerId>/<modelName>` format. */
+  readonly modelId?: string
+  /** Optional additional system prompt sections appended for this Turn. */
+  readonly systemSections?: readonly string[]
+  /** Opaque caller metadata forwarded to events and waterfall hooks. */
+  readonly metadata?: Readonly<Record<string, unknown>>
+  /** Optional caller cancellation signal merged with service shutdown signals. */
+  readonly signal?: AbortSignal
+}
+
+/**
+ * Terminal summary resolved by {@link TurnHandle.done} and published in `agent/turn-end`.
+ */
+export interface TurnOutcome {
+  /** Unique Turn identifier. */
+  readonly turnId: string
+  /** Owning Agent session identifier. */
+  readonly sessionId: string
+  /** Terminal convergence phase (`completed`, `aborted`, or `error`). */
+  readonly finalPhase: TerminalTurnPhase
+  /** Number of model inference Steps executed during this Turn. */
+  readonly stepCount: number
+  /** Concatenated assistant text produced across the Turn. */
+  readonly finalText: string
+  /** Mutually exclusive accumulated token usage across all Steps in this Turn. */
+  readonly usage: TokenUsageBuckets
+  /** Machine-readable error code when `finalPhase` is `'error'` or `'aborted'`. */
+  readonly errorCode?: string
+  /** Diagnostic message accompanying `errorCode`. */
+  readonly errorMessage?: string
+}
+
+/**
+ * Live handle returned immediately by `ctx.agent.submitTurn()`.
+ */
+export interface TurnHandle {
+  /** Unique Turn identifier (or inbox-assigned logical ID when queued). */
+  readonly turnId: string
+  /** Target Agent session identifier. */
+  readonly sessionId: string
+  /** `true` when the message was persisted into the Durable Inbox instead of starting immediately. */
+  readonly queued: boolean
+  /** Effective inbox queue mode after authorization checks (`null` when started immediately). */
+  readonly inboxMode: InboxMode | null
+  /** Promise settling once the owning Turn reaches a terminal phase. */
+  readonly done: Promise<TurnOutcome>
+  /** Request deterministic cancellation of this Turn. */
+  cancel(reason?: string): Promise<void>
+}
+
+/**
+ * Point-in-time snapshot of an active Turn running inside `AgentService`.
+ */
+export interface ActiveTurnSnapshot {
+  readonly turnId: string
+  readonly sessionId: string
+  readonly phase: TurnPhase
+  readonly principal: PrincipalRef
+  readonly stepCount: number
+  readonly startedAt: number
+}
+
+/**
+ * Payload persisted in `agent_events` for `inbox.enqueued` (`surface='ephemeral'`, `ignorable=1`).
+ */
+export interface InboxEnqueuedPayload {
+  readonly inboxId: string
+  readonly requestedMode: InboxMode
+  readonly mode: InboxMode
+  readonly isDowngraded: boolean
+  readonly content: readonly ContentBlock[]
+  readonly principal: PrincipalRef
+  readonly modelId?: string
+  readonly systemSections?: readonly string[]
+  readonly metadata?: Readonly<Record<string, unknown>>
+}
+
+/**
+ * Payload persisted in `agent_events` for `inbox.dequeued` (`surface='ephemeral'`, `ignorable=1`).
+ */
+export interface InboxDequeuedPayload {
+  readonly inboxId: string
+  readonly mode: InboxMode
+  readonly consumedByTurnId: string
+  readonly consumedByStepId: string | null
+}
+
+/**
+ * Reconstructed pending Durable Inbox item awaiting delivery to a Turn or Step.
+ */
+export interface PendingInboxItem {
+  readonly inboxId: string
+  readonly seq: number
+  readonly requestedMode: InboxMode
+  readonly mode: InboxMode
+  readonly isDowngraded: boolean
+  readonly content: readonly ContentBlock[]
+  readonly principal: PrincipalRef
+  readonly modelId?: string
+  readonly systemSections?: readonly string[]
+  readonly metadata?: Readonly<Record<string, unknown>>
+  readonly createdAt: number
+}
+
+/**
+ * Payload delivered via `parallel` event `agent/turn-start`.
+ */
+export interface AgentTurnStartEvent {
+  readonly sessionId: string
+  readonly turnId: string
+  readonly modelId: string
+  readonly principal: PrincipalRef
+  readonly startedAt: number
+  readonly metadata?: Readonly<Record<string, unknown>>
+}
+
+/**
+ * Payload delivered via `parallel` event `agent/turn-end`.
+ */
+export interface AgentTurnEndEvent {
+  readonly sessionId: string
+  readonly turnId: string
+  readonly outcome: TurnOutcome
+  readonly durationMs: number
+  readonly endedAt: number
+}
+
+/**
+ * Mutable pre-step context passed through the `agent/pre-step` waterfall.
+ */
+export interface AgentStepContext {
+  readonly sessionId: string
+  readonly turnId: string
+  readonly stepId: string
+  readonly stepNumber: number
+  readonly modelId: string
+  readonly principal: PrincipalRef
+  readonly signal: AbortSignal
+  /** Mutable list of ordered system prompt blocks before calling `ctx.llm.stream()`. */
+  readonly systemSections: string[]
+  /** Projected model-visible messages derived strictly from `agent_events`. */
+  messages: readonly LlmMessage[]
+  /** Projected JSON Schema tool definitions visible to the model for this Step. */
+  tools: readonly LlmToolDefinition[]
+  readonly metadata?: Readonly<Record<string, unknown>>
+}
+
+/**
+ * Outcome returned by each Step executed inside the `agent/pre-step` waterfall.
+ */
+export interface StepResult {
+  readonly stepId: string
+  readonly stepNumber: number
+  readonly finishReason: FinishReason
+  readonly assistantText: string
+  readonly toolCallCount: number
+  readonly shouldContinue: boolean
+  readonly shouldStopTurn: boolean
+  readonly usage: TokenUsageBuckets
+}
+
+/**
+ * Context passed through the `agent/turn-stopping` waterfall before `completed` convergence.
+ */
+export interface AgentTurnStoppingContext {
+  readonly sessionId: string
+  readonly turnId: string
+  readonly stepCount: number
+  readonly retryCount: number
+  readonly maxRetries: number
+  readonly finalText: string
+  readonly principal: PrincipalRef
+  readonly signal: AbortSignal
+  readonly metadata?: Readonly<Record<string, unknown>>
+}
+
+/**
+ * Decision returned by `agent/turn-stopping` waterfall interceptors.
+ */
+export type TurnStopDecision =
+  | { readonly action: 'stop' }
+  | { readonly action: 'continue'; readonly feedback: string }
+
+/**
+ * Payload emitted on `agent/approval-requested` when a tool suspends at G3.
+ */
+export interface ApprovalRequestEvent {
+  readonly approvalId: string
+  readonly sessionId: string
+  readonly turnId: string
+  readonly toolCallId: string
+  readonly toolName: string
+  readonly normalizedArgs: Readonly<Record<string, unknown>>
+  readonly riskLevel: ToolRiskLevel
+  readonly requestedByUserId: string | null
+  readonly justification?: string
+  readonly expiresAt: number
+  readonly createdAt: number
+}
+
+/**
+ * Payload emitted on `agent/approval-resolved` after a CAS approval decision wins.
+ */
+export interface ApprovalResolvedEvent {
+  readonly approvalId: string
+  readonly sessionId: string
+  readonly turnId: string
+  readonly toolCallId: string
+  readonly toolName: string
+  readonly status: ApprovalStatus
+  readonly resolvedByUserId: string | null
+  readonly reason?: string
+  readonly resolvedAt: number
+}
+
+/**
+ * Complete declaration of all 11 authoritative Cordis events owned by `@elysia-ai/agent`.
+ */
+export interface AgentEventMap {
+  'agent/turn-start'(event: AgentTurnStartEvent): Awaitable<void>
+  'agent/turn-end'(event: AgentTurnEndEvent): Awaitable<void>
+  'agent/pre-step'(stepCtx: AgentStepContext, next: () => Promise<StepResult>): Promise<StepResult>
+  'agent/turn-stopping'(
+    stopCtx: AgentTurnStoppingContext,
+    next: () => Promise<TurnStopDecision>,
+  ): Promise<TurnStopDecision>
+  'llm/stream'(
+    req: LlmStreamRequest,
+    next: () => Promise<AsyncIterable<LlmStreamChunk>>,
+  ): Promise<AsyncIterable<LlmStreamChunk>>
+  'tools/pre-execute'(
+    toolCtx: ToolExecutionContext,
+    next: () => Promise<ToolPreExecuteDecision>,
+  ): Promise<ToolPreExecuteDecision>
+  'tools/execute'(
+    toolCtx: ToolExecutionContext,
+    next: () => Promise<ToolExecutionResult>,
+  ): Promise<ToolExecutionResult>
+  'tools/post-execute'(
+    postCtx: ToolPostExecuteContext,
+    next: () => Promise<ToolExecutionResult>,
+  ): Promise<ToolExecutionResult>
+  'agent/event-appended'(record: AgentEventRecord): void
+  'agent/approval-requested'(event: ApprovalRequestEvent): void
+  'agent/approval-resolved'(event: ApprovalResolvedEvent): void
+}
+
+/**
+ * Zod v4 configuration schema governing TurnMachine execution limits and retry guardrails.
+ */
+export const AgentLoopConfigSchema = z
+  .object({
+    defaultModel: z.string().min(MIN_NON_EMPTY_LENGTH).default(DEFAULT_MODEL_ID),
+    maxStepsPerTurn: z
+      .number()
+      .int()
+      .min(MIN_POSITIVE_INT)
+      .max(MAX_STEPS_PER_TURN_LIMIT)
+      .default(DEFAULT_MAX_STEPS_PER_TURN),
+    maxConcurrentTurns: z
+      .number()
+      .int()
+      .min(MIN_POSITIVE_INT)
+      .max(MAX_CONCURRENT_TURNS_LIMIT)
+      .default(DEFAULT_MAX_CONCURRENT_TURNS),
+    maxAutoContinuations: z
+      .number()
+      .int()
+      .min(MIN_ZERO_INT)
+      .max(MAX_AUTO_CONTINUATIONS_LIMIT)
+      .default(DEFAULT_MAX_AUTO_CONTINUATIONS),
+    enableStreamingToolPrefetch: z.boolean().default(true),
+    maxReactiveCompactsPerTurn: z
+      .number()
+      .int()
+      .min(MIN_ZERO_INT)
+      .max(MAX_REACTIVE_COMPACTS_LIMIT)
+      .default(DEFAULT_MAX_REACTIVE_COMPACTS),
+    reactiveCompactMinReclaimRatio: z
+      .number()
+      .min(MIN_RECLAIM_RATIO_LOWER)
+      .max(MIN_RECLAIM_RATIO_UPPER)
+      .default(DEFAULT_MIN_RECLAIM_RATIO),
+    maxStopHookRetries: z
+      .number()
+      .int()
+      .min(MIN_ZERO_INT)
+      .max(MAX_STOP_HOOK_RETRIES_LIMIT)
+      .default(DEFAULT_MAX_STOP_HOOK_RETRIES),
+    llmRequestTimeoutMs: z
+      .number()
+      .int()
+      .min(MIN_LLM_REQUEST_TIMEOUT_MS)
+      .max(MAX_LLM_REQUEST_TIMEOUT_MS)
+      .default(DEFAULT_LLM_REQUEST_TIMEOUT_MS),
+    llmTransientMaxRetries: z
+      .number()
+      .int()
+      .min(MIN_ZERO_INT)
+      .max(MAX_LLM_TRANSIENT_RETRIES_LIMIT)
+      .default(DEFAULT_LLM_TRANSIENT_RETRIES),
+    defaultToolTimeoutMs: z
+      .number()
+      .int()
+      .min(MIN_LOOP_TOOL_TIMEOUT_MS)
+      .max(MAX_LOOP_TOOL_TIMEOUT_MS)
+      .default(DEFAULT_LOOP_TOOL_TIMEOUT_MS),
+    maxParallelToolsPerStep: z
+      .number()
+      .int()
+      .min(MIN_POSITIVE_INT)
+      .max(MAX_PARALLEL_TOOLS_LIMIT)
+      .default(DEFAULT_MAX_PARALLEL_TOOLS_PER_STEP),
+    maxQueuedSessions: z
+      .number()
+      .int()
+      .min(MIN_POSITIVE_INT)
+      .max(MAX_QUEUED_SESSIONS_LIMIT)
+      .default(DEFAULT_MAX_QUEUED_SESSIONS),
+    shutdownGraceMs: z
+      .number()
+      .int()
+      .min(MIN_SHUTDOWN_GRACE_MS)
+      .max(MAX_SHUTDOWN_GRACE_MS)
+      .default(DEFAULT_SHUTDOWN_GRACE_MS),
+  })
+  .strict()
+
+/** Parsed runtime configuration inferred from {@link AgentLoopConfigSchema}. */
+export type AgentLoopConfig = z.infer<typeof AgentLoopConfigSchema>
+
+/**
+ * Input accepted by `ctx.agent.createSession()`, where `modelId` defaults to the active config model.
+ */
+export interface CreateAgentSessionInput extends Omit<CreateSessionInput, 'modelId'> {
+  readonly modelId?: string
+}
+
+/**
+ * Composite thread snapshot returned by `ctx.agent.getThread()`.
+ */
+export interface AgentThreadView {
+  readonly session: AgentSessionRecord
+  readonly events: readonly AgentEventRecord[]
+  readonly messages: readonly LlmMessage[]
+  readonly activeTurn: ActiveTurnSnapshot | null
+  readonly nextCursor: string | null
+}
+
+/**
+ * Query options accepted by `ctx.agent.listEvents()` and `ctx.agent.getThread()`.
+ */
+export interface ListSessionEventsQuery extends PageQuery {
+  readonly afterSeq?: number
+}
+
+/**
+ * Complete public service contract exposed on `ctx.agent`.
+ */
+export interface AgentServiceApi extends ToolRegistryApi {
+  createSession(input: CreateAgentSessionInput): Promise<AgentSessionRecord>
+  getSession(sessionId: string): Promise<AgentSessionRecord | null>
+  findLatestSession(conversationKey: string): Promise<AgentSessionRecord | null>
+  archiveSession(sessionId: string): Promise<void>
+  submitTurn(input: SubmitTurnInput): Promise<TurnHandle>
+  cancelTurn(turnId: string, reason?: string): Promise<boolean>
+  getActiveTurn(sessionId: string): ActiveTurnSnapshot | null
+  listEvents(
+    sessionId: string,
+    query?: ListSessionEventsQuery,
+  ): Promise<PageResult<AgentEventRecord>>
+  getThread(sessionId: string, query?: ListSessionEventsQuery): Promise<AgentThreadView | null>
+}

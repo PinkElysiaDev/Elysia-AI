@@ -7,5 +7,12 @@
     "types": ["node"]
   },
   "include": ["src/**/*.ts", "test/**/*.ts"],
-  "references": [{ "path": "../kernel" }, { "path": "../database" }]
+  "references": [
+    { "path": "../kernel" },
+    { "path": "../database" },
+    { "path": "../protocol" },
+    { "path": "../runtime" },
+    { "path": "../agent" },
+    { "path": "../bot-agent" }
+  ]
 }

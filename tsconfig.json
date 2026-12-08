@@ -3,11 +3,19 @@
   "compilerOptions": {
     "noEmit": true
   },
-  "include": ["vitest.config.ts"],
+  "include": ["vitest.config.ts", "tests/**/*.ts"],
   "references": [
     { "path": "./packages/kernel" },
     { "path": "./packages/database" },
+    { "path": "./packages/protocol" },
+    { "path": "./packages/runtime" },
+    { "path": "./packages/agent" },
+    { "path": "./packages/bot-agent" },
     { "path": "./packages/_test-utils" },
+    { "path": "./plugins/adapter-onebot" },
+    { "path": "./plugins/llm-anthropic" },
+    { "path": "./plugins/llm-openai" },
+    { "path": "./plugins/tools-core" },
     { "path": "./apps/cli" }
   ]
 }

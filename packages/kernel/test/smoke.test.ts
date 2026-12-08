@@ -473,6 +473,39 @@ describe('Cordis@4.0.0-rc.12 V6 Fiber Concurrency Hardening Patches', () => {
     expect(root.registry.has(teardownPlugin)).toBe(false)
     expect(toFiberStatus(fiber.state)).toBe(FiberStatus.DISPOSED)
   })
+
+  it('V6-4: does not pre-occupy ctx.runtime as an accessor so Service("runtime") can be provided and injected', async () => {
+    const root = createRootContext()
+    const observedTags: string[] = []
+
+    class CustomRuntimeService extends Service {
+      static readonly provide = 'runtime' as const
+      readonly tag = 'elysia-runtime-ok'
+
+      constructor(ctx: Context) {
+        super(ctx, CustomRuntimeService.provide)
+      }
+    }
+
+    const consumer = definePlugin({
+      name: 'runtime-consumer',
+      inject: [CustomRuntimeService.provide] as const,
+      apply(ctx) {
+        const svc = ctx.get('runtime', true) as CustomRuntimeService | undefined
+        expect(svc).toBeInstanceOf(CustomRuntimeService)
+        observedTags.push(svc?.tag ?? 'missing')
+      },
+    })
+
+    const consumerFiber = root.plugin(consumer)
+    const providerFiber = root.plugin(CustomRuntimeService)
+    await providerFiber
+    await consumerFiber
+
+    expect(observedTags).toEqual(['elysia-runtime-ok'])
+    await consumerFiber.dispose()
+    await providerFiber.dispose()
+  })
 })
 
 describe('scripts/check-deps.mjs Dependency & Syntax Gate Verification', () => {

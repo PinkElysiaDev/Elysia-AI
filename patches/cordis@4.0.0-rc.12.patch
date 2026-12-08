@@ -245,6 +245,15 @@ index 73a17e1c994b7b0f27db6be212284cd8db116611..4e68da550fbd2e6e940116a5e7ce0e76
      listener = this.ctx.reflect.bind(listener);
      const result = this.bail(this.ctx, "internal/listener", name, listener, options);
      if (result) return result;
+@@ -868,7 +981,7 @@ var ReflectService = class {
+       noShadow: true
+     });
+     this.mixin("reflect", ["get", "set", "provide", "accessor", "mixin"]);
+-    this.mixin("fiber", ["runtime", "effect"]);
++    this.mixin("fiber", ["effect"]);
+     this.mixin("registry", ["inject", "plugin"]);
+     this.mixin("events", ["on", "once", "parallel", "emit", "serial", "bail", "waterfall"]);
+   }
 @@ -1490,6 +1603,9 @@ var RegistryService = class {
      const callback = this.resolve(plugin);
      if (!callback) throw new Error('invalid plugin, expect function or object with an "apply" method, received ' + typeof plugin);

@@ -1,6 +1,7 @@
 /**
  * Public entrypoint for `@elysia-ai/test-utils`: anti-fragile workspace, isolated
- * kernel, in-memory SQLite database, and typed event-wait test fixtures.
+ * kernel, in-memory SQLite database, typed event-wait helper, controllable
+ * `MockAdapter`/`MockBot`, and scripted `MockLlmProvider` test fixtures.
  */
 
 export {
@@ -15,6 +16,30 @@ export {
   type WaitForEventOptions,
   waitForEvent,
 } from './kernel.ts'
+export {
+  type CreateMockAdapterOptions,
+  createMockAdapter,
+  DEFAULT_MOCK_BOT_CAPABILITIES,
+  type InjectInteractionInput,
+  type InjectMessageInput,
+  MockAdapter,
+  type MockAdapterFixture,
+  MockBot,
+  type MockBotOptions,
+  type MockDeletedMessage,
+  type MockEditedMessage,
+  type MockSendInterceptor,
+  type MockSentMessage,
+  type WaitForSentMessageOptions,
+} from './mock-adapter.ts'
+export {
+  type CapturedLlmRequest,
+  type CreateMockLlmProviderOptions,
+  createMockLlmProvider,
+  type MockLlmProvider,
+  type MockLlmScriptedTurn,
+  type MockLlmToolCallSpec,
+} from './mock-llm.ts'
 export {
   type CreateTempWorkspaceOptions,
   createTempWorkspace,

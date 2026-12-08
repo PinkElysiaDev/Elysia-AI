@@ -1,0 +1,1298 @@
+/**
+ * Tri-mode OneBot 11 adapters (Forward WS via `WsClientAdapter`, Reverse WS with
+ * connection takeover fencing and optional WebUI soft-mount, and HTTP action/webhook
+ * mode) plus unified inbound event normalization.
+ */
+
+import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto'
+import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
+import type { AddressInfo } from 'node:net'
+import type { CancellableOptions, Context, Disposable } from '@elysia-ai/kernel'
+import {
+  Adapter,
+  type ChannelTarget,
+  ChannelType,
+  createProtocolError,
+  type Element,
+  GuildMemberChangeAction,
+  h,
+  type InboundMessageEvent,
+  LoginStatus,
+  type PreparedSocket,
+  ProtocolErrorCode,
+  ProtocolRequestKind,
+  redactUrlCredentials,
+  WsClientAdapter,
+  type WsReconnectPolicy,
+} from '@elysia-ai/protocol'
+import WebSocket, { WebSocketServer } from 'ws'
+import { type FetchLike, type OneBotActionTransport, OneBotBot } from './bot.ts'
+import {
+  DEFAULT_LISTEN_HOST,
+  DEFAULT_LISTEN_PORT,
+  DEFAULT_WS_REVERSE_PATH,
+  ONEBOT_PLATFORM,
+  type OneBotConfig,
+  OneBotMode,
+} from './config.ts'
+import { type OneBotMessagePayload, oneBotMessageToElements } from './cq-code.ts'
+import {
+  createOneBotActionError,
+  type OneBotActionResponse,
+  OneBotEchoBroker,
+} from './echo-broker.ts'
+import { OneBotGuildRateLimiter } from './rate-limiter.ts'
+
+const LOGGER_SCOPE = `adapter:${ONEBOT_PLATFORM}`
+const ANONYMOUS_PERSIST_POLICY = 'skip' as const
+const DEFAULT_WEBHOOK_MAX_BYTES = 1024 * 1024
+const HTTP_STATUS_NO_CONTENT = 204
+const HTTP_STATUS_BAD_REQUEST = 400
+const HTTP_STATUS_UNAUTHORIZED = 401
+const HTTP_STATUS_NOT_FOUND = 404
+const HTTP_STATUS_METHOD_NOT_ALLOWED = 405
+const HTTP_STATUS_PAYLOAD_TOO_LARGE = 413
+const HTTP_STATUS_TOO_MANY_REQUESTS = 429
+const HTTP_STATUS_BAD_GATEWAY = 502
+const HTTP_STATUS_SERVICE_UNAVAILABLE = 503
+const HTTP_STATUS_SERVER_ERROR_MIN = 500
+const WS_NORMAL_CLOSE_CODE = 1000
+const WS_UNAUTHORIZED_CLOSE_CODE = 4001
+const WS_MISSING_SELF_ID_CLOSE_CODE = 4003
+const SECONDS_TO_MS = 1_000
+const BEARER_HEADER_PREFIX = 'bearer '
+const TOKEN_HEADER_PREFIX = 'token '
+const HMAC_SHA1_PREFIX = 'sha1='
+const WEBUI_SERVICE_KEY = 'webui'
+const TRAILING_SLASHES_PATTERN = /\/+$/
+
+/**
+ * Optional soft-probed WebUI WebSocket route registrar contract (`ctx.get('webui', true)`).
+ */
+export interface WebuiWsHostSeam {
+  /** Mount a WebSocket upgrade handler onto the persistent WebUI Hono server. */
+  registerWsRoute?(
+    routePath: string,
+    onConnection: (socket: WebSocket, request: IncomingMessage) => void,
+  ): Disposable
+}
+
+/**
+ * Optional test/runtime dependencies accepted by OneBot adapter constructors and factories.
+ */
+export interface OneBotAdapterOptions {
+  /** Optional reconnect policy overrides for Forward WS mode. */
+  readonly reconnectPolicy?: Partial<WsReconnectPolicy>
+  /** Optional injectable `fetch` implementation for HTTP mode and media caching. */
+  readonly fetchFn?: FetchLike
+  /** Optional custom clock forwarded to {@link OneBotGuildRateLimiter}. */
+  readonly now?: () => number
+}
+
+interface RawOneBotEvent {
+  readonly post_type?: string
+  readonly self_id?: number | string
+  readonly time?: number
+  readonly message_type?: string
+  readonly sub_type?: string
+  readonly message_id?: number | string
+  readonly user_id?: number | string
+  readonly group_id?: number | string
+  readonly message?: OneBotMessagePayload
+  readonly anonymous?: {
+    readonly id?: number | string
+    readonly name?: string
+    readonly flag?: string
+  } | null
+  readonly sender?: {
+    readonly user_id?: number | string
+    readonly nickname?: string
+    readonly card?: string
+    readonly role?: string
+  }
+  readonly notice_type?: string
+  readonly operator_id?: number | string
+  readonly request_type?: string
+  readonly flag?: string
+  readonly comment?: string
+}
+
+interface ReverseBotSlot {
+  readonly bot: OneBotBot
+  readonly disposeBot: Disposable
+  connectionId: number
+  socket: WebSocket | null
+  broker: OneBotEchoBroker
+}
+
+function constantTimeStringEqual(left: string, right: string): boolean {
+  const leftDigest = createHash('sha256').update(left, 'utf8').digest()
+  const rightDigest = createHash('sha256').update(right, 'utf8').digest()
+  return timingSafeEqual(leftDigest, rightDigest)
+}
+
+function readSingleHeader(request: IncomingMessage, name: string): string | undefined {
+  const raw = request.headers[name.toLowerCase()]
+  if (typeof raw === 'string') return raw
+  if (Array.isArray(raw)) return raw[0]
+  return undefined
+}
+
+function extractAuthTokenFromRequest(request: IncomingMessage): string | undefined {
+  const authHeader = readSingleHeader(request, 'authorization')?.trim()
+  if (authHeader !== undefined) {
+    const lower = authHeader.toLowerCase()
+    if (lower.startsWith(BEARER_HEADER_PREFIX)) {
+      return authHeader.slice(BEARER_HEADER_PREFIX.length).trim()
+    }
+    if (lower.startsWith(TOKEN_HEADER_PREFIX)) {
+      return authHeader.slice(TOKEN_HEADER_PREFIX.length).trim()
+    }
+  }
+  if (request.url !== undefined) {
+    try {
+      const parsed = new URL(request.url, 'http://localhost')
+      return parsed.searchParams.get('access_token') ?? undefined
+    } catch {
+      return undefined
+    }
+  }
+  return undefined
+}
+
+/**
+ * Verify a OneBot HTTP webhook `X-Signature: sha1=<hex>` header using constant-time comparison.
+ *
+ * @param rawBody - Raw UTF-8 request body buffer.
+ * @param signatureHeader - Received `X-Signature` header value.
+ * @param secret - Configured `webhookSecret`.
+ * @returns `true` when the HMAC-SHA1 signature matches `secret`.
+ */
+export function verifyOneBotWebhookSignature(
+  rawBody: Buffer,
+  signatureHeader: string | undefined,
+  secret: string,
+): boolean {
+  if (signatureHeader === undefined || !signatureHeader.startsWith(HMAC_SHA1_PREFIX)) {
+    return false
+  }
+  const expected = `${HMAC_SHA1_PREFIX}${createHmac('sha1', secret).update(rawBody).digest('hex')}`
+  return constantTimeStringEqual(signatureHeader.toLowerCase(), expected)
+}
+
+function isActionResponseFrame(
+  frame: Record<string, unknown>,
+): frame is Record<string, unknown> & OneBotActionResponse {
+  return (
+    typeof frame.echo === 'string' &&
+    frame.echo.length > 0 &&
+    typeof frame.retcode === 'number' &&
+    typeof frame.status === 'string'
+  )
+}
+
+function decodeWsRawData(data: unknown): string | null {
+  if (typeof data === 'string') return data
+  if (Buffer.isBuffer(data)) return data.toString('utf8')
+  if (Array.isArray(data)) {
+    return Buffer.concat(data.filter((part): part is Buffer => Buffer.isBuffer(part))).toString(
+      'utf8',
+    )
+  }
+  if (data instanceof ArrayBuffer) return Buffer.from(data).toString('utf8')
+  if (ArrayBuffer.isView(data)) {
+    return Buffer.from(data.buffer, data.byteOffset, data.byteLength).toString('utf8')
+  }
+  return null
+}
+
+function createOfflineError(botId: string, reason: string): ReturnType<typeof createProtocolError> {
+  return createProtocolError({
+    code: ProtocolErrorCode.BOT_OFFLINE,
+    message: `OneBot ${botId} disconnected: ${reason}`,
+    httpStatus: HTTP_STATUS_SERVICE_UNAVAILABLE,
+    retryable: true,
+    details: { platform: ONEBOT_PLATFORM, botId, reason },
+  })
+}
+
+function createWsTransport(
+  socket: WebSocket,
+  broker: OneBotEchoBroker,
+  botId: string,
+): OneBotActionTransport {
+  return {
+    callAction<TData = unknown>(
+      action: string,
+      params: Readonly<Record<string, unknown>>,
+      options?: CancellableOptions,
+    ): Promise<TData> {
+      if (socket.readyState !== WebSocket.OPEN) {
+        return Promise.reject(createOfflineError(botId, 'socket is not open'))
+      }
+      return broker.call<TData>((frame) => socket.send(frame), action, params, options)
+    },
+  }
+}
+
+function normalizeRoutePath(rawPath: string): string {
+  return rawPath.startsWith('/') ? rawPath : `/${rawPath}`
+}
+
+function buildMessageEventTarget(frame: RawOneBotEvent, botId: string): ChannelTarget | null {
+  const isGroup = frame.message_type === 'group' && frame.group_id !== undefined
+  if (isGroup) {
+    const groupId = String(frame.group_id)
+    return {
+      platform: ONEBOT_PLATFORM,
+      botId,
+      channelId: groupId,
+      guildId: groupId,
+      isDirect: false,
+    }
+  }
+  if (frame.message_type === 'private' && frame.user_id !== undefined) {
+    return {
+      platform: ONEBOT_PLATFORM,
+      botId,
+      channelId: String(frame.user_id),
+      isDirect: true,
+    }
+  }
+  return null
+}
+
+function buildInboundAuthor(
+  frame: RawOneBotEvent,
+  senderId: string,
+  selfId: string,
+  isDirect: boolean,
+): InboundMessageEvent['author'] {
+  // Strict string equality invariant: NEVER derive isSelf from user.isBot.
+  const isSelf = senderId === selfId
+  const user = {
+    id: senderId,
+    name: frame.anonymous?.name ?? frame.sender?.nickname,
+    nick: frame.sender?.card,
+    isBot: isSelf,
+  }
+  return {
+    user,
+    member: isDirect ? undefined : { user, nick: frame.sender?.card },
+    isSelf,
+  }
+}
+
+function buildAnonymousMetadata(
+  frame: RawOneBotEvent,
+  isAnonymous: boolean,
+): Readonly<Record<string, unknown>> | undefined {
+  if (!isAnonymous) return undefined
+  return Object.freeze({
+    anonymous: true,
+    ...(frame.anonymous?.flag !== undefined ? { anonymousFlag: frame.anonymous.flag } : {}),
+    persistPolicy: ANONYMOUS_PERSIST_POLICY,
+  })
+}
+
+function buildInboundMessageEvent(
+  botId: string,
+  target: ChannelTarget,
+  frame: RawOneBotEvent,
+  elements: readonly Element[],
+): InboundMessageEvent {
+  const senderId = String(frame.user_id ?? '')
+  const selfId = String(frame.self_id ?? botId)
+  const isAnonymous =
+    frame.sub_type === 'anonymous' || (frame.anonymous !== null && frame.anonymous !== undefined)
+  const timestamp = frame.time !== undefined ? frame.time * SECONDS_TO_MS : Date.now()
+  const author = buildInboundAuthor(frame, senderId, selfId, target.isDirect)
+  const metadata = buildAnonymousMetadata(frame, isAnonymous)
+
+  return {
+    eventId: randomUUID(),
+    type: 'message',
+    platform: ONEBOT_PLATFORM,
+    botId,
+    timestamp,
+    target,
+    author,
+    ...(isAnonymous ? { isAnonymous: true } : {}),
+    message: {
+      id: String(frame.message_id ?? randomUUID()),
+      elements,
+      text: h.toPlainText(elements),
+      channel: {
+        id: target.channelId,
+        type: target.isDirect ? ChannelType.DIRECT : ChannelType.TEXT,
+        guildId: target.guildId,
+      },
+      guild: target.guildId !== undefined ? { id: target.guildId } : undefined,
+      author,
+      createdAt: timestamp,
+      ...(metadata !== undefined ? { metadata } : {}),
+    },
+    raw: frame,
+  }
+}
+
+async function emitInboundMessage(
+  ctx: Context,
+  bot: OneBotBot,
+  config: OneBotConfig,
+  frame: RawOneBotEvent,
+): Promise<void> {
+  const target = buildMessageEventTarget(frame, bot.botId)
+  if (target === null) return
+
+  const parsedElements = oneBotMessageToElements(frame.message ?? '', {
+    cardSecurity: config.cardSecurity,
+  })
+  const elements = await bot.cacheInboundMediaIfEager(parsedElements)
+  ctx.emit('protocol/message', buildInboundMessageEvent(bot.botId, target, frame, elements))
+}
+
+function emitNoticeEvent(ctx: Context, bot: OneBotBot, frame: RawOneBotEvent): void {
+  const timestamp = frame.time !== undefined ? frame.time * SECONDS_TO_MS : Date.now()
+  if (frame.notice_type === 'group_recall' || frame.notice_type === 'friend_recall') {
+    const isDirect = frame.notice_type === 'friend_recall'
+    const channelId = isDirect ? String(frame.user_id ?? '') : String(frame.group_id ?? '')
+    if (channelId.length === 0 || frame.message_id === undefined) return
+    ctx.emit('protocol/message-deleted', {
+      eventId: randomUUID(),
+      type: 'message-deleted',
+      platform: ONEBOT_PLATFORM,
+      botId: bot.botId,
+      timestamp,
+      target: {
+        platform: ONEBOT_PLATFORM,
+        botId: bot.botId,
+        channelId,
+        ...(isDirect ? {} : { guildId: channelId }),
+        isDirect,
+      },
+      messageId: String(frame.message_id),
+      operatorId: frame.operator_id !== undefined ? String(frame.operator_id) : undefined,
+      raw: frame,
+    })
+    return
+  }
+
+  if (frame.notice_type === 'group_increase' || frame.notice_type === 'group_decrease') {
+    if (frame.group_id === undefined || frame.user_id === undefined) return
+    const userId = String(frame.user_id)
+    const user = { id: userId, isBot: userId === bot.botId }
+    ctx.emit('protocol/guild-member-changed', {
+      eventId: randomUUID(),
+      type: 'guild-member-changed',
+      platform: ONEBOT_PLATFORM,
+      botId: bot.botId,
+      timestamp,
+      action:
+        frame.notice_type === 'group_increase'
+          ? GuildMemberChangeAction.ADDED
+          : GuildMemberChangeAction.REMOVED,
+      guild: { id: String(frame.group_id) },
+      member: { user },
+      user,
+      operatorId: frame.operator_id !== undefined ? String(frame.operator_id) : undefined,
+      raw: frame,
+    })
+  }
+}
+
+function emitRequestEvent(ctx: Context, bot: OneBotBot, frame: RawOneBotEvent): void {
+  if (frame.flag === undefined || frame.user_id === undefined) return
+  const timestamp = frame.time !== undefined ? frame.time * SECONDS_TO_MS : Date.now()
+  const user = { id: String(frame.user_id), isBot: false }
+
+  if (frame.request_type === 'friend') {
+    ctx.emit('protocol/request', {
+      eventId: randomUUID(),
+      type: 'request',
+      platform: ONEBOT_PLATFORM,
+      botId: bot.botId,
+      timestamp,
+      kind: ProtocolRequestKind.FRIEND,
+      requestId: frame.flag,
+      user,
+      comment: frame.comment,
+      raw: frame,
+    })
+    return
+  }
+
+  if (frame.request_type === 'group' && frame.group_id !== undefined) {
+    const kind =
+      frame.sub_type === 'invite'
+        ? ProtocolRequestKind.GUILD_INVITE
+        : ProtocolRequestKind.GUILD_MEMBER_JOIN
+    ctx.emit('protocol/request', {
+      eventId: randomUUID(),
+      type: 'request',
+      platform: ONEBOT_PLATFORM,
+      botId: bot.botId,
+      timestamp,
+      kind,
+      requestId: frame.flag,
+      user,
+      guild: { id: String(frame.group_id) },
+      comment: frame.comment,
+      raw: frame,
+    })
+  }
+}
+
+/**
+ * Normalize a raw OneBot 11 JSON event object and dispatch the corresponding
+ * authoritative `protocol/*` event through `ctx.emit`.
+ *
+ * @param ctx - Owning adapter plugin context.
+ * @param bot - Receiving {@link OneBotBot}.
+ * @param config - Validated OneBot adapter configuration.
+ * @param frame - Parsed OneBot 11 wire event object.
+ */
+export async function normalizeAndEmitOneBotEvent(
+  ctx: Context,
+  bot: OneBotBot,
+  config: OneBotConfig,
+  frame: RawOneBotEvent,
+): Promise<void> {
+  if (frame.post_type === 'message' || frame.post_type === 'message_sent') {
+    await emitInboundMessage(ctx, bot, config, frame)
+    return
+  }
+  if (frame.post_type === 'notice') {
+    emitNoticeEvent(ctx, bot, frame)
+    return
+  }
+  if (frame.post_type === 'request') {
+    emitRequestEvent(ctx, bot, frame)
+  }
+}
+
+/**
+ * Mode A: Forward WebSocket OneBot 11 adapter inheriting {@link WsClientAdapter}
+ * with `Authorization: Bearer` headers, `connectionId` epoch fencing, and echo correlation.
+ */
+export class OneBotForwardWsAdapter extends WsClientAdapter {
+  readonly platform = ONEBOT_PLATFORM
+
+  private readonly config: OneBotConfig
+  private readonly rateLimiter: OneBotGuildRateLimiter
+  private readonly broker: OneBotEchoBroker
+  private readonly fetchFn: FetchLike | undefined
+  private bot: OneBotBot | null = null
+  private disposeBot: Disposable | null = null
+
+  /**
+   * Construct a forward WebSocket OneBot 11 adapter.
+   *
+   * @param ctx - Owning plugin context with `protocol` injected.
+   * @param config - Validated OneBot configuration (`mode: 'ws'`).
+   * @param options - Optional reconnect policy, `fetchFn`, and clock overrides.
+   */
+  constructor(ctx: Context, config: OneBotConfig, options: OneBotAdapterOptions = {}) {
+    super(ctx, options.reconnectPolicy)
+    this.config = config
+    this.fetchFn = options.fetchFn
+    this.broker = new OneBotEchoBroker(config.actionTimeoutMs)
+    this.rateLimiter = new OneBotGuildRateLimiter({ ...config.rateLimit, now: options.now })
+  }
+
+  protected override async prepareSocket(): Promise<PreparedSocket> {
+    const endpoint = this.config.endpoint
+    if (endpoint === undefined) {
+      throw createProtocolError({
+        code: ProtocolErrorCode.UPSTREAM_FAILED,
+        message: 'OneBot forward ws mode requires config.endpoint',
+        httpStatus: HTTP_STATUS_BAD_REQUEST,
+      })
+    }
+    const headers =
+      this.config.accessToken !== undefined
+        ? { Authorization: `Bearer ${this.config.accessToken}` }
+        : undefined
+    return { url: endpoint, headers }
+  }
+
+  protected override async onOpen(socket: WebSocket, connectionId: number): Promise<void> {
+    const provisionalId = this.config.selfId ?? 'pending'
+    const transport = createWsTransport(socket, this.broker, provisionalId)
+    const resolvedSelfId = await this.resolveSelfId(transport)
+    if (connectionId !== this.currentConnectionId) return
+
+    const activeBot = this.ensureBotRegistered(resolvedSelfId)
+    activeBot.setTransport(createWsTransport(socket, this.broker, resolvedSelfId))
+    activeBot.setStatus(LoginStatus.ONLINE, 'forward websocket connected')
+  }
+
+  protected override async onMessage(data: unknown, connectionId: number): Promise<void> {
+    if (connectionId !== this.currentConnectionId) return
+    const rawText = decodeWsRawData(data)
+    if (rawText === null) return
+
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(rawText) as unknown
+    } catch {
+      this.ctx.logger(LOGGER_SCOPE).warn({ connectionId }, 'ignored malformed OneBot WS JSON frame')
+      return
+    }
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return
+
+    const frameRecord = parsed as Record<string, unknown>
+    if (isActionResponseFrame(frameRecord)) {
+      this.broker.handleResponse(frameRecord)
+      return
+    }
+
+    const event = frameRecord as RawOneBotEvent
+    if (this.bot === null && event.self_id !== undefined) {
+      this.ensureBotRegistered(String(event.self_id))
+    }
+    if (this.bot !== null) {
+      await normalizeAndEmitOneBotEvent(this.ctx, this.bot, this.config, event)
+    }
+  }
+
+  protected override onClose(code: number, reason: string, connectionId: number): void {
+    if (connectionId !== this.currentConnectionId) return
+    this.broker.rejectAll(createOfflineError(this.bot?.botId ?? 'unknown', `closed (${code})`))
+    if (this.bot !== null) {
+      this.bot.setTransport(null)
+      this.bot.setStatus(LoginStatus.RECONNECTING, reason || `ws closed (${code})`)
+    }
+  }
+
+  override async stop(): Promise<void> {
+    await super.stop()
+    this.broker.rejectAll(createOfflineError(this.bot?.botId ?? 'unknown', 'adapter stopping'))
+    this.bot?.setTransport(null)
+    this.disposeBot?.()
+    this.disposeBot = null
+    this.bot = null
+    this.rateLimiter.dispose()
+  }
+
+  private async resolveSelfId(transport: OneBotActionTransport): Promise<string> {
+    if (this.config.selfId !== undefined) return this.config.selfId
+    const info = await transport.callAction<{ readonly user_id?: number | string }>(
+      'get_login_info',
+      {},
+      { timeoutMs: this.config.actionTimeoutMs },
+    )
+    if (info.user_id === undefined) {
+      throw createProtocolError({
+        code: ProtocolErrorCode.UPSTREAM_FAILED,
+        message: 'OneBot get_login_info response omitted user_id',
+        httpStatus: HTTP_STATUS_BAD_GATEWAY,
+      })
+    }
+    return String(info.user_id)
+  }
+
+  private ensureBotRegistered(selfId: string): OneBotBot {
+    if (this.bot !== null) return this.bot
+    const bot = new OneBotBot(this.ctx, selfId, {
+      rateLimiter: this.rateLimiter,
+      config: this.config,
+      fetchFn: this.fetchFn,
+    })
+    this.bot = bot
+    this.bots.add(bot)
+    this.disposeBot = this.ctx.protocol.registerBot(bot)
+    return bot
+  }
+}
+
+/**
+ * Mode B: Reverse WebSocket OneBot 11 server supporting standalone `WebSocketServer`
+ * or optional soft-probed mounting onto `ctx.get('webui', true)`, multi-bot `X-Self-ID`
+ * multiplexing, constant-time auth, and takeover `connectionId` race protection.
+ */
+export class OneBotReverseWsAdapter extends Adapter {
+  readonly platform = ONEBOT_PLATFORM
+
+  private readonly config: OneBotConfig
+  private readonly rateLimiter: OneBotGuildRateLimiter
+  private readonly fetchFn: FetchLike | undefined
+  private readonly slots = new Map<string, ReverseBotSlot>()
+  private wss: WebSocketServer | null = null
+  private detachWebuiRoute: Disposable | null = null
+  private detachAbort: (() => void) | null = null
+  private stopPromise: Promise<void> | null = null
+  private isStopped = false
+
+  /**
+   * Construct a reverse WebSocket OneBot 11 adapter.
+   *
+   * @param ctx - Owning plugin context with `protocol` injected.
+   * @param config - Validated OneBot configuration (`mode: 'ws-reverse'`).
+   * @param options - Optional `fetchFn` and clock overrides.
+   */
+  constructor(ctx: Context, config: OneBotConfig, options: OneBotAdapterOptions = {}) {
+    super(ctx)
+    this.config = config
+    this.fetchFn = options.fetchFn
+    this.rateLimiter = new OneBotGuildRateLimiter({ ...config.rateLimit, now: options.now })
+  }
+
+  /** Actual TCP port bound by the standalone reverse WS server, or `null` when not listening. */
+  get listeningPort(): number | null {
+    const address = this.wss?.address()
+    if (address === null || address === undefined || typeof address === 'string') return null
+    return (address as AddressInfo).port
+  }
+
+  override async start(signal: AbortSignal): Promise<void> {
+    if (signal.aborted) return
+    this.isStopped = false
+    this.stopPromise = null
+    const onAbort = (): void => {
+      void this.stop()
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    this.detachAbort = () => signal.removeEventListener('abort', onAbort)
+
+    const listen = this.config.listen ?? {
+      host: DEFAULT_LISTEN_HOST,
+      port: DEFAULT_LISTEN_PORT,
+      path: DEFAULT_WS_REVERSE_PATH,
+      mountOnWebui: false,
+    }
+
+    const routePath = normalizeRoutePath(listen.path)
+    if (listen.mountOnWebui && this.tryMountOnWebui(routePath)) {
+      return
+    }
+    try {
+      await this.startStandaloneServer(listen.host, listen.port, routePath)
+    } catch (error: unknown) {
+      await this.stop()
+      throw error
+    }
+    if (this.isStopped || signal.aborted) {
+      await this.stop()
+    }
+  }
+
+  override stop(): Promise<void> {
+    if (this.stopPromise !== null) return this.stopPromise
+    this.isStopped = true
+    this.stopPromise = this.performStop()
+    return this.stopPromise
+  }
+
+  private async performStop(): Promise<void> {
+    this.detachAbort?.()
+    this.detachAbort = null
+    this.detachWebuiRoute?.()
+    this.detachWebuiRoute = null
+
+    for (const slot of this.slots.values()) {
+      slot.connectionId += 1
+      slot.broker.rejectAll(createOfflineError(slot.bot.botId, 'reverse ws adapter stopping'))
+      slot.bot.setTransport(null)
+      closeReverseSocket(slot.socket, 'adapter stopping')
+      slot.disposeBot()
+    }
+    this.slots.clear()
+    this.bots.clear()
+    this.rateLimiter.dispose()
+
+    const activeServer = this.wss
+    this.wss = null
+    if (activeServer !== null) {
+      await new Promise<void>((resolve) => {
+        activeServer.close(() => resolve())
+      })
+    }
+  }
+
+  private tryMountOnWebui(routePath: string): boolean {
+    const webui = this.ctx.get(WEBUI_SERVICE_KEY as never, true) as WebuiWsHostSeam | undefined
+    if (webui === undefined || typeof webui.registerWsRoute !== 'function') {
+      this.ctx
+        .logger(LOGGER_SCOPE)
+        .warn(
+          { path: routePath },
+          'webui service unavailable for reverse WS mount; falling back to standalone server',
+        )
+      return false
+    }
+    this.detachWebuiRoute = webui.registerWsRoute(routePath, (socket, request) => {
+      this.handleIncomingSocket(socket, request)
+    })
+    return true
+  }
+
+  private async startStandaloneServer(
+    host: string,
+    port: number,
+    routePath: string,
+  ): Promise<void> {
+    const server = new WebSocketServer({ host, port, path: routePath })
+    this.wss = server
+
+    await new Promise<void>((resolve, reject) => {
+      const onError = (error: Error): void => {
+        server.off('listening', onListening)
+        reject(error)
+      }
+      const onListening = (): void => {
+        server.off('error', onError)
+        resolve()
+      }
+      server.once('error', onError)
+      server.once('listening', onListening)
+    })
+
+    server.on('connection', (socket, request) => {
+      this.handleIncomingSocket(socket, request)
+    })
+  }
+
+  private handleIncomingSocket(socket: WebSocket, request: IncomingMessage): void {
+    if (this.isStopped) {
+      socket.close(WS_NORMAL_CLOSE_CODE, 'adapter stopped')
+      return
+    }
+    if (!this.isAuthorizedUpgrade(request)) {
+      socket.close(WS_UNAUTHORIZED_CLOSE_CODE, 'unauthorized')
+      return
+    }
+    const selfId = (readSingleHeader(request, 'x-self-id') ?? this.config.selfId)?.trim()
+    if (selfId === undefined || selfId.length === 0) {
+      socket.close(WS_MISSING_SELF_ID_CLOSE_CODE, 'missing X-Self-ID header')
+      return
+    }
+    this.attachSocketToSlot(selfId, socket)
+  }
+
+  private isAuthorizedUpgrade(request: IncomingMessage): boolean {
+    if (this.config.accessToken === undefined) return true
+    const candidate = extractAuthTokenFromRequest(request)
+    if (candidate === undefined) return false
+    return constantTimeStringEqual(candidate, this.config.accessToken)
+  }
+
+  private attachSocketToSlot(selfId: string, socket: WebSocket): void {
+    const broker = new OneBotEchoBroker(this.config.actionTimeoutMs)
+    const slot = this.getOrCreateBotSlot(selfId, broker)
+    const previousSocket = slot.socket
+    const previousBroker = slot.broker
+
+    // Increment connectionId atomically before closing the prior socket so its delayed close is ignored.
+    const connId = ++slot.connectionId
+    slot.socket = socket
+    slot.broker = broker
+    slot.bot.setTransport(createWsTransport(socket, broker, selfId))
+    slot.bot.setStatus(LoginStatus.ONLINE, 'reverse websocket connected')
+
+    if (previousSocket !== null && previousSocket !== socket) {
+      previousBroker.rejectAll(createOfflineError(selfId, 'superseded by newer connection'))
+      if (previousSocket.readyState <= WebSocket.OPEN) {
+        previousSocket.close(WS_NORMAL_CLOSE_CODE, 'superseded connection')
+      }
+    }
+
+    this.bindSlotSocketListeners(slot, socket, broker, connId)
+  }
+
+  private getOrCreateBotSlot(selfId: string, initialBroker: OneBotEchoBroker): ReverseBotSlot {
+    const existing = this.slots.get(selfId)
+    if (existing !== undefined) return existing
+
+    const bot = new OneBotBot(this.ctx, selfId, {
+      rateLimiter: this.rateLimiter,
+      config: this.config,
+      fetchFn: this.fetchFn,
+    })
+    const disposeBot = this.ctx.protocol.registerBot(bot)
+    this.bots.add(bot)
+    const created: ReverseBotSlot = {
+      bot,
+      disposeBot,
+      connectionId: 0,
+      socket: null,
+      broker: initialBroker,
+    }
+    this.slots.set(selfId, created)
+    return created
+  }
+
+  private bindSlotSocketListeners(
+    slot: ReverseBotSlot,
+    socket: WebSocket,
+    broker: OneBotEchoBroker,
+    connId: number,
+  ): void {
+    socket.addEventListener('message', (event) => {
+      if (connId !== slot.connectionId || this.isStopped) return
+      void this.handleSlotMessage(slot, broker, event.data).catch((error: unknown) => {
+        this.ctx
+          .logger(LOGGER_SCOPE)
+          .error({ err: error, botId: slot.bot.botId }, 'reverse ws message handler failed')
+      })
+    })
+
+    socket.addEventListener('close', (event) => {
+      // Takeover fence: stale socket close MUST NOT drop the newly active connection offline.
+      if (connId !== slot.connectionId) return
+      slot.socket = null
+      slot.bot.setTransport(null)
+      broker.rejectAll(createOfflineError(slot.bot.botId, `closed (${event.code})`))
+      if (!this.isStopped) {
+        slot.bot.setStatus(LoginStatus.OFFLINE, event.reason || `ws closed (${event.code})`)
+      }
+    })
+
+    socket.addEventListener('error', () => {
+      if (connId !== slot.connectionId || this.isStopped) return
+      this.ctx
+        .logger(LOGGER_SCOPE)
+        .warn({ botId: slot.bot.botId, connectionId: connId }, 'reverse ws transport error')
+    })
+  }
+
+  private async handleSlotMessage(
+    slot: ReverseBotSlot,
+    broker: OneBotEchoBroker,
+    data: unknown,
+  ): Promise<void> {
+    const rawText = decodeWsRawData(data)
+    if (rawText === null) return
+
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(rawText) as unknown
+    } catch {
+      this.ctx
+        .logger(LOGGER_SCOPE)
+        .warn({ botId: slot.bot.botId }, 'ignored malformed reverse WS JSON frame')
+      return
+    }
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return
+
+    const record = parsed as Record<string, unknown>
+    if (isActionResponseFrame(record)) {
+      broker.handleResponse(record)
+      return
+    }
+    await normalizeAndEmitOneBotEvent(this.ctx, slot.bot, this.config, record as RawOneBotEvent)
+  }
+}
+
+function closeReverseSocket(socket: WebSocket | null, reason: string): void {
+  if (socket === null) return
+  if (socket.readyState === WebSocket.OPEN) {
+    socket.close(WS_NORMAL_CLOSE_CODE, reason)
+    return
+  }
+  if (socket.readyState === WebSocket.CONNECTING) {
+    socket.terminate()
+  }
+}
+
+function readHttpRequestBody(request: IncomingMessage, maxBytes: number): Promise<Buffer> {
+  return new Promise<Buffer>((resolve, reject) => {
+    const chunks: Buffer[] = []
+    let totalBytes = 0
+    let isDone = false
+
+    const fail = (error: Error): void => {
+      if (isDone) return
+      isDone = true
+      reject(error)
+    }
+
+    request.on('data', (chunk: Buffer) => {
+      if (isDone) return
+      totalBytes += chunk.byteLength
+      if (totalBytes > maxBytes) {
+        request.destroy()
+        fail(
+          createProtocolError({
+            code: ProtocolErrorCode.MEDIA_TOO_LARGE,
+            message: `Webhook body exceeds ${maxBytes} bytes`,
+            httpStatus: HTTP_STATUS_PAYLOAD_TOO_LARGE,
+          }),
+        )
+        return
+      }
+      chunks.push(chunk)
+    })
+    request.on('end', () => {
+      if (isDone) return
+      isDone = true
+      resolve(Buffer.concat(chunks, totalBytes))
+    })
+    request.on('error', (error) => fail(error))
+  })
+}
+
+/**
+ * Mode C: HTTP fallback OneBot 11 adapter performing `POST /{action}` outbound API calls
+ * and optional HMAC-SHA1 verified HTTP webhook ingestion.
+ */
+export class OneBotHttpAdapter extends Adapter {
+  readonly platform = ONEBOT_PLATFORM
+
+  private readonly config: OneBotConfig
+  private readonly rateLimiter: OneBotGuildRateLimiter
+  private readonly fetchFn: FetchLike
+  private bot: OneBotBot | null = null
+  private disposeBot: Disposable | null = null
+  private server: Server | null = null
+  private detachAbort: (() => void) | null = null
+  private stopPromise: Promise<void> | null = null
+  private isStopped = false
+
+  /**
+   * Construct an HTTP mode OneBot 11 adapter.
+   *
+   * @param ctx - Owning plugin context with `protocol` injected.
+   * @param config - Validated OneBot configuration (`mode: 'http'`).
+   * @param options - Optional `fetchFn` and clock overrides.
+   */
+  constructor(ctx: Context, config: OneBotConfig, options: OneBotAdapterOptions = {}) {
+    super(ctx)
+    this.config = config
+    this.fetchFn = options.fetchFn ?? ((input, init) => fetch(input, init))
+    this.rateLimiter = new OneBotGuildRateLimiter({ ...config.rateLimit, now: options.now })
+  }
+
+  /** Actual TCP port bound by the HTTP webhook server, or `null` when not listening. */
+  get listeningPort(): number | null {
+    const address = this.server?.address()
+    if (address === null || address === undefined || typeof address === 'string') return null
+    return (address as AddressInfo).port
+  }
+
+  override async start(signal: AbortSignal): Promise<void> {
+    if (signal.aborted) return
+    this.isStopped = false
+    this.stopPromise = null
+    const onAbort = (): void => {
+      void this.stop()
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    this.detachAbort = () => signal.removeEventListener('abort', onAbort)
+
+    const transport = this.createHttpTransport()
+    const selfId = await this.resolveSelfId(transport, signal)
+    if (this.isStopped || signal.aborted) {
+      await this.stop()
+      return
+    }
+
+    const bot = new OneBotBot(this.ctx, selfId, {
+      rateLimiter: this.rateLimiter,
+      config: this.config,
+      transport,
+      fetchFn: this.fetchFn,
+    })
+    this.bot = bot
+    this.bots.add(bot)
+    this.disposeBot = this.ctx.protocol.registerBot(bot)
+    bot.setStatus(LoginStatus.ONLINE, 'http adapter started')
+
+    if (this.config.listen !== undefined) {
+      try {
+        await this.startWebhookServer(
+          this.config.listen.host,
+          this.config.listen.port,
+          normalizeRoutePath(this.config.listen.path),
+        )
+      } catch (error: unknown) {
+        await this.stop()
+        throw error
+      }
+      if (this.isStopped || signal.aborted) {
+        await this.stop()
+      }
+    }
+  }
+
+  override stop(): Promise<void> {
+    if (this.stopPromise !== null) return this.stopPromise
+    this.isStopped = true
+    this.stopPromise = this.performStop()
+    return this.stopPromise
+  }
+
+  private async performStop(): Promise<void> {
+    this.detachAbort?.()
+    this.detachAbort = null
+
+    this.bot?.setTransport(null)
+    this.disposeBot?.()
+    this.disposeBot = null
+    this.bot = null
+    this.bots.clear()
+    this.rateLimiter.dispose()
+
+    const activeServer = this.server
+    this.server = null
+    if (activeServer !== null) {
+      await new Promise<void>((resolve) => {
+        activeServer.close(() => resolve())
+      })
+    }
+  }
+
+  /**
+   * Verify signature and process a raw OneBot 11 HTTP webhook payload directly.
+   *
+   * @param rawBody - Raw UTF-8 JSON body buffer.
+   * @param signatureHeader - Optional `X-Signature` header (`sha1=<hex>`).
+   * @returns HTTP status code (`204` on success, `401` on bad signature, `400` on invalid JSON).
+   */
+  async handleWebhookPayload(rawBody: Buffer, signatureHeader?: string): Promise<number> {
+    if (this.config.webhookSecret !== undefined) {
+      const isValid = verifyOneBotWebhookSignature(
+        rawBody,
+        signatureHeader,
+        this.config.webhookSecret,
+      )
+      if (!isValid) return HTTP_STATUS_UNAUTHORIZED
+    }
+
+    let parsed: unknown
+    try {
+      parsed = JSON.parse(rawBody.toString('utf8')) as unknown
+    } catch {
+      return HTTP_STATUS_BAD_REQUEST
+    }
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+      return HTTP_STATUS_BAD_REQUEST
+    }
+
+    if (this.bot !== null) {
+      await normalizeAndEmitOneBotEvent(this.ctx, this.bot, this.config, parsed as RawOneBotEvent)
+    }
+    return HTTP_STATUS_NO_CONTENT
+  }
+
+  private createHttpTransport(): OneBotActionTransport {
+    const baseEndpoint = (this.config.endpoint ?? '').replace(TRAILING_SLASHES_PATTERN, '')
+    const safeEndpoint = redactUrlCredentials(baseEndpoint)
+    return {
+      callAction: async <TData = unknown>(
+        action: string,
+        params: Readonly<Record<string, unknown>>,
+        options?: CancellableOptions,
+      ): Promise<TData> => {
+        const timeoutMs = options?.timeoutMs ?? this.config.actionTimeoutMs
+        if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+          throw createProtocolError({
+            code: ProtocolErrorCode.UPSTREAM_FAILED,
+            message: `OneBot HTTP action timeoutMs must be a positive finite number (received ${String(timeoutMs)})`,
+            httpStatus: HTTP_STATUS_BAD_REQUEST,
+            retryable: false,
+          })
+        }
+        const timeoutSignal = AbortSignal.timeout(Math.round(timeoutMs))
+        const signal =
+          options?.signal !== undefined
+            ? AbortSignal.any([options.signal, timeoutSignal])
+            : timeoutSignal
+        const headers: Record<string, string> = { 'content-type': 'application/json' }
+        if (this.config.accessToken !== undefined) {
+          headers.authorization = `Bearer ${this.config.accessToken}`
+        }
+
+        const response = await this.sendHttpActionRequest(
+          `${baseEndpoint}/${action}`,
+          safeEndpoint,
+          action,
+          params,
+          headers,
+          signal,
+        )
+        return this.parseHttpActionResponse<TData>(action, response)
+      },
+    }
+  }
+
+  private async sendHttpActionRequest(
+    url: string,
+    safeEndpoint: string,
+    action: string,
+    params: Readonly<Record<string, unknown>>,
+    headers: Record<string, string>,
+    signal: AbortSignal,
+  ): Promise<Response> {
+    try {
+      return await this.fetchFn(url, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify(params),
+        signal,
+      })
+    } catch (error: unknown) {
+      if (signal.aborted) throw error
+      throw createProtocolError({
+        code: ProtocolErrorCode.UPSTREAM_FAILED,
+        message: `OneBot HTTP action "${action}" failed against ${safeEndpoint}`,
+        httpStatus: HTTP_STATUS_BAD_GATEWAY,
+        retryable: true,
+        cause: error,
+      })
+    }
+  }
+
+  private async parseHttpActionResponse<TData>(action: string, response: Response): Promise<TData> {
+    if (response.status === HTTP_STATUS_TOO_MANY_REQUESTS) {
+      const retryAfterSeconds = Number(response.headers.get('retry-after'))
+      const retryAfterMs =
+        Number.isFinite(retryAfterSeconds) && retryAfterSeconds > 0
+          ? Math.round(retryAfterSeconds * SECONDS_TO_MS)
+          : undefined
+      throw createProtocolError({
+        code: ProtocolErrorCode.RATE_LIMITED,
+        message: `OneBot HTTP action "${action}" rate limited (HTTP 429)`,
+        httpStatus: HTTP_STATUS_TOO_MANY_REQUESTS,
+        retryable: true,
+        details: {
+          action,
+          status: response.status,
+          ...(retryAfterMs !== undefined ? { retryAfterMs } : {}),
+        },
+      })
+    }
+    if (!response.ok) {
+      throw createProtocolError({
+        code: ProtocolErrorCode.UPSTREAM_FAILED,
+        message: `OneBot HTTP action "${action}" returned HTTP ${response.status}`,
+        httpStatus: HTTP_STATUS_BAD_GATEWAY,
+        retryable: response.status >= HTTP_STATUS_SERVER_ERROR_MIN,
+        details: { action, status: response.status },
+      })
+    }
+    let payload: OneBotActionResponse<TData>
+    try {
+      payload = (await response.json()) as OneBotActionResponse<TData>
+    } catch (error: unknown) {
+      throw createProtocolError({
+        code: ProtocolErrorCode.UPSTREAM_FAILED,
+        message: `OneBot HTTP action "${action}" returned invalid JSON`,
+        httpStatus: HTTP_STATUS_BAD_GATEWAY,
+        retryable: false,
+        cause: error,
+      })
+    }
+    if (payload.status === 'failed' || payload.retcode !== 0) {
+      throw createOneBotActionError(action, payload)
+    }
+    return payload.data
+  }
+
+  private async resolveSelfId(
+    transport: OneBotActionTransport,
+    signal: AbortSignal,
+  ): Promise<string> {
+    if (this.config.selfId !== undefined) return this.config.selfId
+    const info = await transport.callAction<{ readonly user_id?: number | string }>(
+      'get_login_info',
+      {},
+      { signal, timeoutMs: this.config.actionTimeoutMs },
+    )
+    if (info.user_id === undefined) {
+      throw createProtocolError({
+        code: ProtocolErrorCode.UPSTREAM_FAILED,
+        message: 'OneBot HTTP get_login_info response omitted user_id',
+        httpStatus: HTTP_STATUS_BAD_GATEWAY,
+      })
+    }
+    return String(info.user_id)
+  }
+
+  private async startWebhookServer(host: string, port: number, routePath: string): Promise<void> {
+    const httpServer = createServer((request, response) => {
+      void this.handleHttpRequest(request, response, routePath)
+    })
+    this.server = httpServer
+
+    await new Promise<void>((resolve, reject) => {
+      const onError = (error: Error): void => {
+        httpServer.off('listening', onListening)
+        reject(error)
+      }
+      const onListening = (): void => {
+        httpServer.off('error', onError)
+        resolve()
+      }
+      httpServer.once('error', onError)
+      httpServer.once('listening', onListening)
+      httpServer.listen(port, host)
+    })
+  }
+
+  private async handleHttpRequest(
+    request: IncomingMessage,
+    response: ServerResponse,
+    routePath: string,
+  ): Promise<void> {
+    let requestPath: string
+    try {
+      requestPath = new URL(request.url ?? '/', 'http://localhost').pathname
+    } catch {
+      response.statusCode = HTTP_STATUS_BAD_REQUEST
+      response.end()
+      return
+    }
+    if (requestPath !== routePath) {
+      response.statusCode = HTTP_STATUS_NOT_FOUND
+      response.end()
+      return
+    }
+    if (request.method !== 'POST') {
+      response.statusCode = HTTP_STATUS_METHOD_NOT_ALLOWED
+      response.end()
+      return
+    }
+    try {
+      const body = await readHttpRequestBody(request, DEFAULT_WEBHOOK_MAX_BYTES)
+      response.statusCode = await this.handleWebhookPayload(
+        body,
+        readSingleHeader(request, 'x-signature'),
+      )
+      response.end()
+    } catch (error: unknown) {
+      response.statusCode =
+        typeof error === 'object' && error !== null && 'httpStatus' in error
+          ? Number((error as { httpStatus: unknown }).httpStatus)
+          : HTTP_STATUS_BAD_REQUEST
+      response.end()
+    }
+  }
+}
+
+/** Union of all three concrete OneBot 11 transport adapters. */
+export type OneBotAdapter = OneBotForwardWsAdapter | OneBotReverseWsAdapter | OneBotHttpAdapter
+
+/**
+ * Instantiate the appropriate OneBot 11 transport adapter (`ws`, `ws-reverse`, or `http`)
+ * based on validated {@link OneBotConfig.mode}.
+ *
+ * @param ctx - Owning plugin context with `protocol` injected.
+ * @param config - Validated {@link OneBotConfig}.
+ * @param options - Optional reconnect policy, `fetchFn`, and clock overrides.
+ * @returns Concrete {@link OneBotAdapter}.
+ */
+export function createOneBotAdapter(
+  ctx: Context,
+  config: OneBotConfig,
+  options: OneBotAdapterOptions = {},
+): OneBotAdapter {
+  switch (config.mode) {
+    case OneBotMode.WS:
+      return new OneBotForwardWsAdapter(ctx, config, options)
+    case OneBotMode.WS_REVERSE:
+      return new OneBotReverseWsAdapter(ctx, config, options)
+    case OneBotMode.HTTP:
+      return new OneBotHttpAdapter(ctx, config, options)
+  }
+}

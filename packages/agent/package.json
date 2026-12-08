@@ -1,0 +1,32 @@
+{
+  "name": "@elysia-ai/agent",
+  "version": "0.1.0",
+  "description": "Elysia-AI L3 platform-agnostic agent kernel: LLM gateway, event-sourced sessions, turn machine, and tool pipeline",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "engines": {
+    "node": ">=24.9.0"
+  },
+  "scripts": {
+    "build": "tsdown src/index.ts --dts --format esm --clean",
+    "typecheck": "tsc --noEmit"
+  },
+  "tsdown": {
+    "fixedExtension": false
+  },
+  "dependencies": {
+    "@elysia-ai/database": "workspace:*",
+    "@elysia-ai/kernel": "workspace:*",
+    "zod": "^4.6.7"
+  },
+  "license": "MIT"
+}

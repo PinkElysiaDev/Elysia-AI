@@ -6,6 +6,7 @@ export default defineConfig({
       'packages/*/test/**/*.test.ts',
       'plugins/*/test/**/*.test.ts',
       'apps/*/test/**/*.test.ts',
+      'tests/integration/**/*.test.ts',
     ],
     environment: 'node',
     passWithNoTests: false,

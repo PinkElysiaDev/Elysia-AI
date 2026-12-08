@@ -1,0 +1,34 @@
+{
+  "name": "@elysia-ai/bot-agent",
+  "version": "0.1.0",
+  "description": "Elysia-AI L4 Bot x Agent native fusion layer: ambient buffer, debounce, stream hub, and command-tool bridge",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "engines": {
+    "node": ">=24.9.0"
+  },
+  "scripts": {
+    "build": "tsdown src/index.ts --dts --format esm --clean",
+    "typecheck": "tsc --noEmit"
+  },
+  "tsdown": {
+    "fixedExtension": false
+  },
+  "dependencies": {
+    "@elysia-ai/agent": "workspace:*",
+    "@elysia-ai/kernel": "workspace:*",
+    "@elysia-ai/protocol": "workspace:*",
+    "@elysia-ai/runtime": "workspace:*",
+    "zod": "^4.6.7"
+  },
+  "license": "MIT"
+}

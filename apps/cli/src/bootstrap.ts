@@ -1,6 +1,8 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { AgentService, LlmService } from '@elysia-ai/agent'
+import { BotAgentFusionService } from '@elysia-ai/bot-agent'
 import { DatabaseService } from '@elysia-ai/database'
 import {
   type Awaitable,
@@ -9,6 +11,7 @@ import {
   type ConfigService,
   type FiberHandle,
   type KernelHandle,
+  type KernelPlugin,
   type LoaderService,
   type LogDestinationStream,
   type LogLevel,
@@ -19,6 +22,23 @@ import {
   type StartupStage,
   shutdownKernel,
 } from '@elysia-ai/kernel'
+import { ProtocolService } from '@elysia-ai/protocol'
+import {
+  type CommandService,
+  CommandServiceImpl,
+  type FilterService,
+  FilterServiceImpl,
+  type I18nService,
+  I18nServiceImpl,
+  type IdentityService,
+  IdentityServiceImpl,
+  type PermissionService,
+  PermissionServiceImpl,
+  type RuntimeService,
+  RuntimeServiceImpl,
+  type SchedulerService,
+  SchedulerServiceImpl,
+} from '@elysia-ai/runtime'
 import { DEFAULT_CONFIG_FILENAME } from './commands/init.ts'
 import {
   type CliOutputOptions,
@@ -30,6 +50,17 @@ import {
 } from './exit-codes.ts'
 
 const DB_SERVICE_KEY = 'db' as const
+const PROTOCOL_SERVICE_KEY = 'protocol' as const
+const IDENTITY_SERVICE_KEY = 'identity' as const
+const I18N_SERVICE_KEY = 'i18n' as const
+const FILTERS_SERVICE_KEY = 'filters' as const
+const PERMISSIONS_SERVICE_KEY = 'permissions' as const
+const RUNTIME_SERVICE_KEY = 'runtime' as const
+const COMMANDS_SERVICE_KEY = 'commands' as const
+const SCHEDULER_SERVICE_KEY = 'scheduler' as const
+const LLM_SERVICE_KEY = 'llm' as const
+const AGENT_SERVICE_KEY = 'agent' as const
+const FUSION_SERVICE_KEY = 'fusion' as const
 const DATABASE_AUDIT_FIBER_NAME = 'database'
 const WORKER_LOGGER_SCOPE = 'cli:worker'
 const IPC_WORKER_READY_TYPE = 'worker:ready' as const
@@ -89,6 +120,28 @@ export interface WorkerRuntimeHandle {
   readonly loader: LoaderService
   /** Active `ctx.db` service instance, or `undefined` when P3 degraded in `--safe-mode`. */
   readonly db: DatabaseService | undefined
+  /** Active `ctx.protocol` service instance, or `undefined` when P4 business core is unmounted. */
+  readonly protocol: ProtocolService | undefined
+  /** Active `ctx.identity` service instance, or `undefined` when P4 business core is unmounted. */
+  readonly identity: IdentityService | undefined
+  /** Active `ctx.i18n` service instance, or `undefined` when P4 business core is unmounted. */
+  readonly i18n: I18nService | undefined
+  /** Active `ctx.filters` service instance, or `undefined` when P4 business core is unmounted. */
+  readonly filters: FilterService | undefined
+  /** Active `ctx.permissions` service instance, or `undefined` when P4 business core is unmounted. */
+  readonly permissions: PermissionService | undefined
+  /** Active `ctx.runtime` service instance, or `undefined` when P4 business core is unmounted. */
+  readonly runtime: RuntimeService | undefined
+  /** Active `ctx.commands` service instance, or `undefined` when P4 business core is unmounted. */
+  readonly commands: CommandService | undefined
+  /** Active `ctx.scheduler` service instance, or `undefined` when P4 business core is unmounted. */
+  readonly scheduler: SchedulerService | undefined
+  /** Active `ctx.llm` service instance, or `undefined` when P4 business core is unmounted. */
+  readonly llm: LlmService | undefined
+  /** Active `ctx.agent` service instance, or `undefined` when P4 business core is unmounted. */
+  readonly agent: AgentService | undefined
+  /** Active `ctx.fusion` service instance, or `undefined` when P4 business core is unmounted. */
+  readonly fusion: BotAgentFusionService | undefined
   /** Execute the 6-step graceful kernel shutdown sequence. */
   shutdown(options?: ShutdownOptions): Promise<ShutdownReport>
 }
@@ -258,26 +311,85 @@ function createDatabaseCoordinator(
   return { mount, reload }
 }
 
+interface BusinessServiceMountSpec {
+  readonly plugin: KernelPlugin<Record<string, unknown>>
+  readonly config?: Record<string, unknown>
+}
+
+function buildCoreBusinessMountPlan(rootDir: string): readonly BusinessServiceMountSpec[] {
+  return [
+    { plugin: ProtocolService as KernelPlugin<Record<string, unknown>> },
+    { plugin: IdentityServiceImpl as KernelPlugin<Record<string, unknown>> },
+    { plugin: I18nServiceImpl as KernelPlugin<Record<string, unknown>> },
+    { plugin: FilterServiceImpl as KernelPlugin<Record<string, unknown>> },
+    { plugin: PermissionServiceImpl as KernelPlugin<Record<string, unknown>> },
+    { plugin: RuntimeServiceImpl as KernelPlugin<Record<string, unknown>> },
+    { plugin: CommandServiceImpl as KernelPlugin<Record<string, unknown>> },
+    { plugin: SchedulerServiceImpl as KernelPlugin<Record<string, unknown>> },
+    { plugin: LlmService as KernelPlugin<Record<string, unknown>> },
+    {
+      plugin: AgentService as KernelPlugin<Record<string, unknown>>,
+      config: { workspaceRoot: rootDir },
+    },
+    { plugin: BotAgentFusionService as KernelPlugin<Record<string, unknown>> },
+  ]
+}
+
+async function mountDefaultBusinessCore(kernel: KernelHandle, rootDir: string): Promise<void> {
+  if (kernel.root.get(DB_SERVICE_KEY, true) === undefined) return
+  for (const spec of buildCoreBusinessMountPlan(rootDir)) {
+    const fiber = kernel.mountRootChild(RootChildGroup.BUSINESS, spec.plugin, spec.config)
+    await Promise.resolve(fiber)
+  }
+}
+
+function readOptionalService<T>(kernel: KernelHandle, key: string): T | undefined {
+  return kernel.root.get(key, true) as T | undefined
+}
+
+function createWorkerShutdown(bootstrap: BootstrapResult): WorkerRuntimeHandle['shutdown'] {
+  return (shutdownOptions?: ShutdownOptions): Promise<ShutdownReport> => {
+    const configuredShutdown = bootstrap.config.getSnapshot().data.runtime.shutdown
+    return shutdownKernel(bootstrap.kernel, {
+      reason: shutdownOptions?.reason ?? ShutdownReason.MANUAL,
+      exitCode: shutdownOptions?.exitCode ?? ExitCode.OK,
+      drainTimeoutMs: shutdownOptions?.drainTimeoutMs ?? configuredShutdown.drainTimeoutMs,
+      hardTimeoutMs: shutdownOptions?.hardTimeoutMs ?? configuredShutdown.hardTimeoutMs,
+      onDrain: shutdownOptions?.onDrain,
+    })
+  }
+}
+
 function buildWorkerRuntimeHandle(bootstrap: BootstrapResult): WorkerRuntimeHandle {
-  return Object.freeze({
+  const { kernel } = bootstrap
+  const handle = {
     bootstrap,
-    kernel: bootstrap.kernel,
+    kernel,
     config: bootstrap.config,
     loader: bootstrap.loader,
-    get db(): DatabaseService | undefined {
-      return bootstrap.kernel.root.get(DB_SERVICE_KEY, true) as DatabaseService | undefined
-    },
-    shutdown: (shutdownOptions?: ShutdownOptions): Promise<ShutdownReport> => {
-      const configuredShutdown = bootstrap.config.getSnapshot().data.runtime.shutdown
-      return shutdownKernel(bootstrap.kernel, {
-        reason: shutdownOptions?.reason ?? ShutdownReason.MANUAL,
-        exitCode: shutdownOptions?.exitCode ?? ExitCode.OK,
-        drainTimeoutMs: shutdownOptions?.drainTimeoutMs ?? configuredShutdown.drainTimeoutMs,
-        hardTimeoutMs: shutdownOptions?.hardTimeoutMs ?? configuredShutdown.hardTimeoutMs,
-        onDrain: shutdownOptions?.onDrain,
-      })
-    },
-  })
+    shutdown: createWorkerShutdown(bootstrap),
+  }
+  const serviceGetters: Readonly<Record<string, string>> = {
+    db: DB_SERVICE_KEY,
+    protocol: PROTOCOL_SERVICE_KEY,
+    identity: IDENTITY_SERVICE_KEY,
+    i18n: I18N_SERVICE_KEY,
+    filters: FILTERS_SERVICE_KEY,
+    permissions: PERMISSIONS_SERVICE_KEY,
+    runtime: RUNTIME_SERVICE_KEY,
+    commands: COMMANDS_SERVICE_KEY,
+    scheduler: SCHEDULER_SERVICE_KEY,
+    llm: LLM_SERVICE_KEY,
+    agent: AGENT_SERVICE_KEY,
+    fusion: FUSION_SERVICE_KEY,
+  }
+  for (const [prop, serviceKey] of Object.entries(serviceGetters)) {
+    Object.defineProperty(handle, prop, {
+      enumerable: true,
+      get: () => readOptionalService(kernel, serviceKey),
+    })
+  }
+  return Object.freeze(handle as WorkerRuntimeHandle)
 }
 
 async function ensureDatabaseAvailableOrThrow(
@@ -318,8 +430,9 @@ function createL2RestartHandler(
 }
 
 /**
- * Orchestrate M1 Worker cold start (`P0_KERNEL -> P1_CONFIG -> P2_CONTROL_PLANE -> P3_DATABASE -> P4_BUSINESS`):
+ * Orchestrate Worker cold start (`P0_KERNEL -> P1_CONFIG -> P2_CONTROL_PLANE -> P3_DATABASE -> P4_BUSINESS`):
  * loads JSONC configuration and secrets, mounts `ctx.db` (executing all 12 core table migrations),
+ * assembles the P4 business core (`protocol -> runtime services -> llm + agent -> fusion`),
  * and reconciles declarative plugin `entries` via `ctx.loader`.
  *
  * @param options - Configuration path, hooks, and startup mode options.
@@ -357,7 +470,10 @@ export async function startWorkerBootstrap(
     },
     mountControlPlane: options?.mountControlPlane,
     mountDatabase: dbCoordinator.mount,
-    mountBusinessCore: options?.mountBusinessCore,
+    mountBusinessCore: async (kernel) => {
+      await mountDefaultBusinessCore(kernel, rootDir)
+      await options?.mountBusinessCore?.(kernel)
+    },
     auditGraceMs: options?.auditGraceMs,
     shouldFailOnRequired: options?.isStrictRequired,
     onStageTransition: options?.onStageTransition,
