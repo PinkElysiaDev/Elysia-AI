@@ -1,0 +1,69 @@
+{
+  "name": "@elysia-ai/plugin-live-studio",
+  "version": "0.1.0",
+  "description": "Elysia-AI official live-streaming cognitive orchestration, instant rules, OBS overlays, and Studio deck plugin",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "engines": {
+    "node": ">=24.9.0"
+  },
+  "scripts": {
+    "build": "tsdown src/index.ts --dts --format esm --clean",
+    "typecheck": "tsc --noEmit"
+  },
+  "tsdown": {
+    "fixedExtension": false
+  },
+  "elysia": {
+    "manifestVersion": 1,
+    "kind": "service",
+    "displayName": "直播间认知编排与导播台",
+    "description": "零 Token 即时规则引擎、高密度弹幕自适应攒批、三通道同步表达、OBS 只读叠加层与 Studio 导播工作区",
+    "category": "streaming",
+    "minEngineVersion": ">=0.1.0",
+    "services": {
+      "provide": [
+        "liveStudio"
+      ],
+      "inject": [
+        "runtime",
+        "db"
+      ],
+      "optional": [
+        "bililive",
+        "agent",
+        "fusion",
+        "audio",
+        "live2d",
+        "tts",
+        "jukebox",
+        "webui"
+      ]
+    }
+  },
+  "dependencies": {
+    "@elysia-ai/agent": "workspace:*",
+    "@elysia-ai/bot-agent": "workspace:*",
+    "@elysia-ai/database": "workspace:*",
+    "@elysia-ai/kernel": "workspace:*",
+    "@elysia-ai/protocol": "workspace:*",
+    "@elysia-ai/runtime": "workspace:*",
+    "hono": "^4.13.24",
+    "kysely": "^0.29.9",
+    "ws": "^8.23.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/ws": "^8.18.2"
+  },
+  "license": "MIT"
+}

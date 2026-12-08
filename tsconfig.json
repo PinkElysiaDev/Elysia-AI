@@ -19,6 +19,10 @@
     { "path": "./plugins/llm-anthropic" },
     { "path": "./plugins/llm-openai" },
     { "path": "./plugins/plugin-audio" },
+    { "path": "./plugins/plugin-jukebox" },
+    { "path": "./plugins/plugin-live-studio" },
+    { "path": "./plugins/plugin-live2d" },
+    { "path": "./plugins/plugin-tts" },
     { "path": "./plugins/tools-core" },
     { "path": "./apps/cli" }
   ]

@@ -1,0 +1,59 @@
+{
+  "name": "@elysia-ai/plugin-live2d",
+  "version": "0.1.0",
+  "description": "Elysia-AI official database-free Live2D renderer & interactive avatar plugin (managed executor, model validator, lip-sync, stage control)",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "engines": {
+    "node": ">=24.9.0"
+  },
+  "scripts": {
+    "build": "tsdown src/index.ts --dts --format esm --clean",
+    "typecheck": "tsc --noEmit"
+  },
+  "tsdown": {
+    "fixedExtension": false
+  },
+  "elysia": {
+    "manifestVersion": 1,
+    "kind": "service",
+    "displayName": "Live2D 模型渲染与互动",
+    "description": "托管原生 Live2D 渲染执行器，提供模型安全校验、表情/动作/换装控制、舞台物理与音频驱动口型同步",
+    "category": "avatar",
+    "minEngineVersion": ">=0.1.0",
+    "services": {
+      "provide": [
+        "live2d"
+      ],
+      "inject": [
+        "config"
+      ],
+      "optional": [
+        "audio",
+        "commands",
+        "agent",
+        "webui"
+      ]
+    }
+  },
+  "dependencies": {
+    "@elysia-ai/agent": "workspace:*",
+    "@elysia-ai/kernel": "workspace:*",
+    "@elysia-ai/runtime": "workspace:*",
+    "ws": "^8.23.1",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/ws": "^8.18.2"
+  },
+  "license": "MIT"
+}

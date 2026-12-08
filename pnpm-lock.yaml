@@ -46,6 +46,18 @@ importers:
       '@elysia-ai/plugin-audio':
         specifier: workspace:*
         version: link:plugins/plugin-audio
+      '@elysia-ai/plugin-jukebox':
+        specifier: workspace:*
+        version: link:plugins/plugin-jukebox
+      '@elysia-ai/plugin-live-studio':
+        specifier: workspace:*
+        version: link:plugins/plugin-live-studio
+      '@elysia-ai/plugin-live2d':
+        specifier: workspace:*
+        version: link:plugins/plugin-live2d
+      '@elysia-ai/plugin-tts':
+        specifier: workspace:*
+        version: link:plugins/plugin-tts
       '@elysia-ai/protocol':
         specifier: workspace:*
         version: link:packages/protocol
@@ -397,6 +409,114 @@ importers:
       '@elysia-ai/kernel':
         specifier: workspace:*
         version: link:../../packages/kernel
+      ws:
+        specifier: ^8.23.1
+        version: 8.23.1
+      zod:
+        specifier: ^4.6.7
+        version: 4.6.7
+    devDependencies:
+      '@types/ws':
+        specifier: ^8.18.2
+        version: 8.18.2
+
+  plugins/plugin-jukebox:
+    dependencies:
+      '@elysia-ai/database':
+        specifier: workspace:*
+        version: link:../../packages/database
+      '@elysia-ai/kernel':
+        specifier: workspace:*
+        version: link:../../packages/kernel
+      '@elysia-ai/protocol':
+        specifier: workspace:*
+        version: link:../../packages/protocol
+      '@elysia-ai/runtime':
+        specifier: workspace:*
+        version: link:../../packages/runtime
+      kysely:
+        specifier: ^0.29.9
+        version: 0.29.9
+      zod:
+        specifier: ^4.6.7
+        version: 4.6.7
+
+  plugins/plugin-live-studio:
+    dependencies:
+      '@elysia-ai/agent':
+        specifier: workspace:*
+        version: link:../../packages/agent
+      '@elysia-ai/bot-agent':
+        specifier: workspace:*
+        version: link:../../packages/bot-agent
+      '@elysia-ai/database':
+        specifier: workspace:*
+        version: link:../../packages/database
+      '@elysia-ai/kernel':
+        specifier: workspace:*
+        version: link:../../packages/kernel
+      '@elysia-ai/protocol':
+        specifier: workspace:*
+        version: link:../../packages/protocol
+      '@elysia-ai/runtime':
+        specifier: workspace:*
+        version: link:../../packages/runtime
+      hono:
+        specifier: ^4.13.24
+        version: 4.13.24
+      kysely:
+        specifier: ^0.29.9
+        version: 0.29.9
+      ws:
+        specifier: ^8.23.1
+        version: 8.23.1
+      zod:
+        specifier: ^4.6.7
+        version: 4.6.7
+    devDependencies:
+      '@types/ws':
+        specifier: ^8.18.2
+        version: 8.18.2
+
+  plugins/plugin-live2d:
+    dependencies:
+      '@elysia-ai/agent':
+        specifier: workspace:*
+        version: link:../../packages/agent
+      '@elysia-ai/kernel':
+        specifier: workspace:*
+        version: link:../../packages/kernel
+      '@elysia-ai/runtime':
+        specifier: workspace:*
+        version: link:../../packages/runtime
+      ws:
+        specifier: ^8.23.1
+        version: 8.23.1
+      zod:
+        specifier: ^4.6.7
+        version: 4.6.7
+    devDependencies:
+      '@types/ws':
+        specifier: ^8.18.2
+        version: 8.18.2
+
+  plugins/plugin-tts:
+    dependencies:
+      '@elysia-ai/agent':
+        specifier: workspace:*
+        version: link:../../packages/agent
+      '@elysia-ai/database':
+        specifier: workspace:*
+        version: link:../../packages/database
+      '@elysia-ai/kernel':
+        specifier: workspace:*
+        version: link:../../packages/kernel
+      '@elysia-ai/runtime':
+        specifier: workspace:*
+        version: link:../../packages/runtime
+      kysely:
+        specifier: ^0.29.9
+        version: 0.29.9
       ws:
         specifier: ^8.23.1
         version: 8.23.1
