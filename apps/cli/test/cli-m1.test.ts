@@ -32,6 +32,7 @@ const POSIX_OWNER_ONLY_MODE = 0o600
 const WINDOWS_PLATFORM = 'win32'
 const SUBPROCESS_TIMEOUT_MS = 15_000
 const ZERO_GRACE_MS = 0
+const EPHEMERAL_WEBUI_PORT = 0
 const INVALID_PORT = 70_000
 const INVALID_EXIT_CODE = 99
 const CUSTOM_SHUTDOWN_DEADLINE_MS = 5_000
@@ -299,6 +300,7 @@ describe('M1 Worker Bootstrap, Comment-Preserving Patch Audit & Node 24 Direct R
 
     const runtime = await startWorkerBootstrap({
       configPath: initResult.configPath,
+      webuiPort: EPHEMERAL_WEBUI_PORT,
       auditGraceMs: ZERO_GRACE_MS,
       logDestination: { write(): void {} },
     })
@@ -381,6 +383,8 @@ describe('M1 Worker Bootstrap, Comment-Preserving Patch Audit & Node 24 Direct R
         BOOTSTRAP_SCRIPT_PATH,
         '--config',
         initResult.configPath,
+        '--port',
+        String(EPHEMERAL_WEBUI_PORT),
         '--audit-grace-ms',
         String(ZERO_GRACE_MS),
       ],
@@ -491,6 +495,7 @@ describe('M1 Worker Bootstrap, Comment-Preserving Patch Audit & Node 24 Direct R
     await expect(
       startWorkerBootstrap({
         configPath: pgConfigPath,
+        webuiPort: EPHEMERAL_WEBUI_PORT,
         auditGraceMs: ZERO_GRACE_MS,
         logDestination: { write(): void {} },
       }),
@@ -498,6 +503,7 @@ describe('M1 Worker Bootstrap, Comment-Preserving Patch Audit & Node 24 Direct R
 
     const degradedRuntime = await startWorkerBootstrap({
       configPath: pgConfigPath,
+      webuiPort: EPHEMERAL_WEBUI_PORT,
       auditGraceMs: ZERO_GRACE_MS,
       isSafeMode: true,
       logDestination: { write(): void {} },

@@ -1,0 +1,540 @@
+/**
+ * Pure browser-safe control plane domain types shared between `@elysia-ai/webui`
+ * and `@elysia-ai/webui-client`.
+ *
+ * Strictly zero Node built-ins, Zod runtime imports, or server package imports.
+ */
+
+/** Protocol contract schema version for `@elysia-ai/webui/contracts`. */
+export const WEBUI_CONTRACTS_VERSION = 1 as const
+
+/** Control plane RBAC principal roles (`owner` has full read/write; `observer` is read-only). */
+export const WebuiRole = {
+  /** Administrator with full configuration, secret, plugin, and approval write privileges. */
+  OWNER: 'owner',
+  /** Read-only observer limited to side-effect-free inspection and live streams. */
+  OBSERVER: 'observer',
+} as const
+
+/** Union of control plane RBAC role identifiers. */
+export type WebuiRole = (typeof WebuiRole)[keyof typeof WebuiRole]
+
+/** Authentication modes accepted by the control plane gateway. */
+export const WebuiAuthMode = {
+  /** Bearer token authentication only. */
+  TOKEN: 'token',
+  /** HttpOnly signed session cookie authentication only. */
+  COOKIE: 'cookie',
+  /** Accept both session cookies and bearer API tokens. */
+  BOTH: 'both',
+} as const
+
+/** Union of control plane authentication modes. */
+export type WebuiAuthMode = (typeof WebuiAuthMode)[keyof typeof WebuiAuthMode]
+
+/** Canonical machine-readable error codes emitted by `@elysia-ai/webui`. */
+export const WebuiErrorCode = {
+  UNAUTHORIZED: 'WEBUI_UNAUTHORIZED',
+  FORBIDDEN: 'WEBUI_FORBIDDEN',
+  ORIGIN_REJECTED: 'WEBUI_ORIGIN_REJECTED',
+  PUBLIC_PATH_FORBIDDEN: 'WEBUI_PUBLIC_PATH_FORBIDDEN',
+  ROUTE_PATH_FORBIDDEN: 'WEBUI_ROUTE_PATH_FORBIDDEN',
+  RPC_METHOD_NOT_FOUND: 'WEBUI_RPC_METHOD_NOT_FOUND',
+  RPC_INVALID_INPUT: 'WEBUI_RPC_INVALID_INPUT',
+  RPC_INVALID_OUTPUT: 'WEBUI_RPC_INVALID_OUTPUT',
+  REPLAY_CURSOR_EXPIRED: 'WEBUI_REPLAY_CURSOR_EXPIRED',
+  PAYLOAD_TOO_LARGE: 'WEBUI_PAYLOAD_TOO_LARGE',
+  RATE_LIMITED: 'WEBUI_RATE_LIMITED',
+  CONFIG_CONFLICT: 'CONFIG_CONFLICT',
+  SERVICE_UNAVAILABLE: 'KERNEL_SERVICE_UNAVAILABLE',
+} as const
+
+/** Union of canonical control plane error codes. */
+export type WebuiErrorCode = (typeof WebuiErrorCode)[keyof typeof WebuiErrorCode]
+
+/** Authenticated control plane operator identity attached to authorized requests. */
+export interface WebuiPrincipal {
+  /** Stable operator or API token identifier. */
+  readonly id: string
+  /** Display username or token label. */
+  readonly username: string
+  /** Assigned RBAC role governing fail-closed endpoint access. */
+  readonly role: WebuiRole
+  /** Credential channel used to authenticate the current request. */
+  readonly authMode: 'cookie' | 'token'
+}
+
+/** Structured error payload returned by HTTP RPC and REST control plane endpoints. */
+export interface WebuiErrorPayload {
+  /** Stable machine-readable error code. */
+  readonly code: string
+  /** Redacted human-readable diagnostic message. */
+  readonly message: string
+  /** Whether automated callers may retry the operation without user intervention. */
+  readonly retryable: boolean
+  /** Optional correlation identifier for tracing server logs. */
+  readonly requestId?: string
+  /** Optional redacted structured context details. */
+  readonly details?: Readonly<Record<string, unknown>>
+}
+
+/** Control plane availability state for a probed optional or required service. */
+export type ControlPlaneServiceStatus = 'active' | 'loading' | 'unavailable'
+
+/** Point-in-time health snapshot returned by `/healthz`, `/readyz`, and `system.health`. */
+export interface ControlPlaneHealthSnapshot {
+  /** Aggregate control plane readiness classification. */
+  readonly status: 'ok' | 'degraded' | 'shutting_down'
+  /** Unique process boot epoch identifier used to detect L2 restarts. */
+  readonly serverEpoch: string
+  /** Elapsed uptime in milliseconds since `WebuiService` initialized. */
+  readonly uptimeMs: number
+  /** Availability status map for core and optional platform services. */
+  readonly services: Readonly<Record<string, ControlPlaneServiceStatus>>
+  /** Aggregate tracked plugin entry counts by lifecycle state. */
+  readonly fibers: {
+    readonly active: number
+    readonly pending: number
+    readonly failed: number
+  }
+}
+
+/** Declarative control plane UI slot metadata registered by backend plugins. */
+export interface WebuiSlotRegistration {
+  /** Owning plugin identifier used for deterministic slot keying and cleanup. */
+  readonly pluginId: string
+  /** Plugin-local unique slot identifier. */
+  readonly slotId: string
+  /** Target SlotCore anchor name (for example `dashboard.widgets`). */
+  readonly targetSlot: string
+  /** Human-readable slot heading shown in the workbench UI. */
+  readonly title: string
+  /** Optional sort order within list/chain slots. */
+  readonly order?: number
+  /** Content hash of the plugin's UI assets for zero-unmount L1 reloads. */
+  readonly assetHash: string
+  /** Extension rendering tier (`schema-widget` or sandboxed `mcp-app`). */
+  readonly kind: 'schema-widget' | 'mcp-app'
+  /** Referenced MCP App identifier when `kind` is `'mcp-app'`. */
+  readonly mcpAppId?: string
+}
+
+/** Sandboxed MCP App static asset delivery mode governing CSP script directives. */
+export type McpAppBundleMode = 'singlefile' | 'esm'
+
+/** Registration descriptor for a sandboxed MCP App mounted under `/apps/<pluginId>/*`. */
+export interface McpAppRegistration {
+  /** Owning plugin identifier defining the `/apps/<pluginId>/*` URL namespace. */
+  readonly pluginId: string
+  /** Unique MCP App identifier within the plugin. */
+  readonly appId: string
+  /** Human-readable app title displayed by the host iframe container. */
+  readonly title: string
+  /** Absolute local static directory validated against path traversal. */
+  readonly assetDir: string
+  /** Entry HTML relative path inside `assetDir` (defaults to `'index.html'`). */
+  readonly entryHtml?: string
+  /** Explicit whitelist of `<namespace>/<method>` RPC targets callable via postMessage. */
+  readonly allowedRpcs: readonly string[]
+  /** Deterministic asset content hash for cache busting and stable slot keys. */
+  readonly assetHash: string
+  /** Asset bundling strategy determining CSP (`singlefile` allows inline scripts; `esm` forbids them). */
+  readonly bundleMode?: McpAppBundleMode
+}
+
+/** Browser-safe public summary of a registered MCP App exposed in `RpcManifest`. */
+export interface McpAppManifestEntry {
+  /** Owning plugin identifier. */
+  readonly pluginId: string
+  /** Unique app identifier within the plugin. */
+  readonly appId: string
+  /** Display title. */
+  readonly title: string
+  /** Public cookie-free entry URL (`/apps/<pluginId>/<entryHtml>`). */
+  readonly entryUrl: string
+  /** Allowed RPC targets bridged by the host frontend. */
+  readonly allowedRpcs: readonly string[]
+  /** Deterministic content hash of the app assets. */
+  readonly assetHash: string
+}
+
+/** Structural HTTP upgrade request shape kept browser-safe (satisfied by Node `IncomingMessage`). */
+export interface PublicAppUpgradeRequestLike {
+  /** Raw request URL path and query string. */
+  readonly url?: string
+  /** HTTP request method (`GET` for WebSocket upgrades). */
+  readonly method?: string
+  /** Sanitized request headers with admin `cookie` and `authorization` credentials stripped. */
+  readonly headers: Readonly<Record<string, string | readonly string[] | undefined>>
+}
+
+/** Structural socket handle kept browser-safe (satisfied by Node `Duplex`). */
+export interface PublicAppUpgradeSocketLike {
+  /** Write raw bytes or status response to the underlying stream. */
+  write(chunk: string | Uint8Array): boolean
+  /** Half-close the underlying stream. */
+  end(chunk?: string | Uint8Array): unknown
+  /** Forcefully destroy the underlying transport socket. */
+  destroy(error?: Error): unknown
+}
+
+/** Context forwarded to `PublicAppOptions.onUpgrade` for public read-only WebSockets. */
+export interface PublicAppWsUpgradeContext {
+  /** Sanitized upgrade request with admin cookies and authorization headers stripped. */
+  readonly request: PublicAppUpgradeRequestLike
+  /** Underlying duplex stream for the upgrade handshake. */
+  readonly socket: PublicAppUpgradeSocketLike
+  /** First packet bytes received after HTTP upgrade headers. */
+  readonly head: Uint8Array
+  /** Normalized request pathname matched against the registered public base path. */
+  readonly pathname: string
+}
+
+/** Configuration options accepted by `WebuiService.registerPublicApp()`. */
+export interface PublicAppOptions {
+  /** Owning plugin ID required to enforce `/public/<pluginId>` namespace ownership. */
+  readonly pluginId: string
+  /** Optional read-only WS upgrade hook auto-detached and closed on plugin dispose. */
+  readonly onUpgrade?: (upgradeCtx: PublicAppWsUpgradeContext) => void | Promise<void>
+  /** Optional CSP `frame-ancestors` directive sources for embedded public views. */
+  readonly frameAncestors?: readonly string[]
+}
+
+/** Structured log severity levels mirrored from `@elysia-ai/kernel`. */
+export type ControlPlaneLogLevel = 'trace' | 'debug' | 'info' | 'warn' | 'error' | 'fatal'
+
+/** Immutable redacted log record served over HTTP diagnostics and WS `log.tail`. */
+export interface ControlPlaneLogEntry {
+  readonly seq: number
+  readonly timestamp: number
+  readonly level: ControlPlaneLogLevel
+  readonly scope: string
+  readonly message: string
+  readonly fiberId?: string
+  readonly plugin?: string
+  readonly traceId?: string
+  readonly spanId?: string
+  readonly sessionId?: string
+  readonly turnId?: string
+  readonly fields?: Readonly<Record<string, unknown>>
+}
+
+/** Pure string fiber lifecycle states mirrored from `@elysia-ai/kernel`. */
+export type ControlPlaneFiberStatus =
+  | 'pending'
+  | 'loading'
+  | 'active'
+  | 'failed'
+  | 'unloading'
+  | 'disposed'
+
+/** Structured error or missing-dependency diagnostic attached to a plugin entry. */
+export interface ControlPlaneEntryDiagnostic {
+  readonly code: string
+  readonly message: string
+  readonly stack?: string
+  readonly missingServices?: readonly string[]
+  readonly occurredAt: number
+}
+
+/** Point-in-time runtime snapshot for a declarative configuration plugin entry. */
+export interface ControlPlaneEntryRecord {
+  readonly id: string
+  readonly plugin: string
+  readonly group?: string
+  readonly enabled: boolean
+  readonly required: boolean
+  readonly whenMatched: boolean
+  readonly status: ControlPlaneFiberStatus
+  readonly epoch: number
+  readonly reloadCount: number
+  readonly diagnostic?: ControlPlaneEntryDiagnostic
+  readonly updatedAt: number
+}
+
+/** Three-tier hot-reload classification (`L0` hot read, `L1` subtree reload, `L2` process restart). */
+export type ControlPlaneHotReloadLevel = 'L0' | 'L1' | 'L2'
+
+/** Single comment-preserving JSONC edit operation accepted by `config.patch`. */
+export interface ControlPlaneJsoncPatchOp {
+  readonly path: readonly (string | number)[]
+  readonly value: unknown
+}
+
+/** Single redacted RFC 6902 patch operation safe for logs, WebUI, and audit history. */
+export interface ControlPlaneRedactedPatchItem {
+  readonly op: 'add' | 'remove' | 'replace'
+  readonly path: string
+  readonly value?: unknown
+}
+
+/** Enriched JSONC syntax, schema, or secret validation diagnostic with 1-based line/column. */
+export interface ControlPlaneConfigValidationIssue {
+  readonly code: string
+  readonly filePath: string
+  readonly line: number
+  readonly column: number
+  readonly jsonPointer: string
+  readonly message: string
+  readonly suggestion?: string
+}
+
+/** Fully masked configuration snapshot returned by `config.getMasked`. */
+export interface ControlPlaneMaskedConfigSnapshot {
+  readonly rev: number
+  readonly snapshotHash: string
+  readonly rawJsonc: string
+  readonly data: Readonly<Record<string, unknown>>
+  readonly secretKeys: readonly string[]
+}
+
+/** Result returned after previewing or applying a `config.patch` operation. */
+export interface ControlPlaneConfigPatchResult {
+  readonly rev: number
+  readonly snapshotHash: string
+  readonly level: ControlPlaneHotReloadLevel
+  readonly restartRequired: boolean
+  readonly changedPointers: readonly string[]
+  readonly affectedEntryIds: readonly string[]
+  readonly redactedPatch: readonly ControlPlaneRedactedPatchItem[]
+  readonly reconciledAt: number
+}
+
+/** Redacted configuration revision record loaded from `config_revisions` or local rolling backups. */
+export interface ControlPlaneConfigRevision {
+  readonly rev: number
+  readonly actor: string
+  readonly summary: string
+  readonly patch: readonly ControlPlaneRedactedPatchItem[]
+  readonly snapshotHash: string
+  readonly createdAt: number
+  readonly source: 'db' | 'backup'
+}
+
+/** Pending or resolved Agent tool approval item exposed by `approvals.*`. */
+export interface ControlPlaneApprovalItem {
+  readonly id: string
+  readonly sessionId: string
+  readonly turnId: string
+  readonly toolCallId: string
+  readonly toolName: string
+  readonly normalizedArgs: Readonly<Record<string, unknown>>
+  readonly riskLevel: string
+  readonly requestedByUserId: string | null
+  readonly status: string
+  readonly resolvedByUserId: string | null
+  readonly expiresAt: number
+  readonly createdAt: number
+  readonly resolvedAt: number | null
+}
+
+/** Summary of a registered platform bot account exposed in health/baseline snapshots. */
+export interface ControlPlaneBotSummary {
+  readonly platform: string
+  readonly botId: string
+  readonly status: string
+  readonly selfName?: string
+}
+
+/** Whitelisted database table metadata entry returned by `explorer.tables`. */
+export interface ControlPlaneExplorerTableSummary {
+  readonly name: string
+  readonly rowCount: number
+}
+
+/** Read-only Agent session summary row returned by `explorer.sessions`. */
+export interface ControlPlaneAgentSessionSummary {
+  readonly id: string
+  readonly conversationKey: string
+  readonly platform: string
+  readonly botId: string
+  readonly channelId: string
+  readonly threadId: string | null
+  readonly ownerUserId: string | null
+  readonly modelId: string
+  readonly status: string
+  readonly lastSeq: number
+  readonly createdAt: number
+  readonly updatedAt: number
+}
+
+/** Whitelisted Filter AST fields aligned 100% with `@elysia-ai/runtime` (`424-filter-engine.md`). */
+export const FilterField = {
+  PLATFORM: 'platform',
+  BOT_ID: 'botId',
+  GUILD_ID: 'guildId',
+  CHANNEL_ID: 'channelId',
+  THREAD_ID: 'threadId',
+  USER_ID: 'userId',
+  PLATFORM_UID: 'platformUid',
+  IS_DIRECT: 'isDirect',
+  IS_SELF: 'isSelf',
+  IS_BOT: 'isBot',
+  IS_MENTIONED_SELF: 'isMentionedSelf',
+  LOCALE: 'locale',
+  TEXT: 'text',
+  USER_LEVEL: 'principal.level',
+  USER_LEVEL_ID: 'principal.levelId',
+} as const
+
+/** Union of all whitelisted {@link FilterField} identifiers. */
+export type FilterField = (typeof FilterField)[keyof typeof FilterField]
+
+/** Authoritative Filter AST discriminated union isomorphic with `@elysia-ai/runtime`. */
+export type FilterAst =
+  | { readonly op: 'and'; readonly children: readonly FilterAst[] }
+  | { readonly op: 'or'; readonly children: readonly FilterAst[] }
+  | { readonly op: 'not'; readonly child: FilterAst }
+  | { readonly op: 'eq'; readonly field: FilterField; readonly value: string | number | boolean }
+  | { readonly op: 'neq'; readonly field: FilterField; readonly value: string | number | boolean }
+  | {
+      readonly op: 'in'
+      readonly field: FilterField
+      readonly values: readonly (string | number)[]
+    }
+  | {
+      readonly op: 'nin'
+      readonly field: FilterField
+      readonly values: readonly (string | number)[]
+    }
+  | { readonly op: 'gt'; readonly field: FilterField; readonly value: number }
+  | { readonly op: 'gte'; readonly field: FilterField; readonly value: number }
+  | { readonly op: 'lt'; readonly field: FilterField; readonly value: number }
+  | { readonly op: 'lte'; readonly field: FilterField; readonly value: number }
+  | {
+      readonly op: 'starts_with'
+      readonly field: FilterField
+      readonly value: string
+      readonly ignoreCase?: boolean
+    }
+  | {
+      readonly op: 'contains'
+      readonly field: FilterField
+      readonly value: string
+      readonly ignoreCase?: boolean
+    }
+  | {
+      readonly op: 'glob'
+      readonly field: FilterField
+      readonly pattern: string
+      readonly ignoreCase?: boolean
+    }
+  | { readonly op: 'is_null'; readonly field: FilterField }
+  | { readonly op: 'not_null'; readonly field: FilterField }
+  | {
+      readonly op: 'regex'
+      readonly field: FilterField
+      readonly pattern: string
+      readonly flags?: '' | 'i'
+    }
+
+/** Canonical alias for {@link FilterAst} consumed by the visual Rule Builder. */
+export type FilterNode = FilterAst
+
+/** Flat simulated or runtime context evaluated against a {@link FilterAst}. */
+export interface FilterEvalInput {
+  readonly platform?: string | null
+  readonly botId?: string | null
+  readonly guildId?: string | null
+  readonly channelId?: string | null
+  readonly threadId?: string | null
+  readonly userId?: string | null
+  readonly platformUid?: string | null
+  readonly isDirect?: boolean | null
+  readonly isSelf?: boolean | null
+  readonly isBot?: boolean | null
+  readonly isMentionedSelf?: boolean | null
+  readonly locale?: string | null
+  readonly text?: string | null
+  readonly principal?: {
+    readonly level?: number | null
+    readonly levelId?: string | null
+  } | null
+}
+
+/** Per-node explain tree entry returned by `filters.explain` for Dry-Run highlighting. */
+export interface FilterExplainNode {
+  readonly op: FilterNode['op']
+  readonly matched: boolean
+  readonly field?: FilterField
+  readonly actualValue?: unknown
+  readonly expected?: unknown
+  /** `true` when skipped due to logical short-circuiting in an enclosing `and`/`or`. */
+  readonly isShortCircuited?: boolean
+  readonly reason: string
+  readonly children?: readonly FilterExplainNode[]
+}
+
+/** Dry-Run explain response envelope returned by `filters.explain`. */
+export interface FilterExplainResponse {
+  readonly matched: boolean
+  readonly elapsedUs: number
+  readonly tree: FilterExplainNode
+}
+
+/** Client-side editor wrapper node carrying a stable `_uid` React key and draft flag. */
+export type FilterEditorNode =
+  | {
+      readonly _uid: string
+      readonly op: 'and' | 'or'
+      readonly negated: boolean
+      readonly children: readonly FilterEditorNode[]
+    }
+  | {
+      readonly _uid: string
+      readonly op: 'eq' | 'neq'
+      readonly field: FilterField | ''
+      readonly value: string | number | boolean
+      readonly isDraft?: boolean
+    }
+  | {
+      readonly _uid: string
+      readonly op: 'in' | 'nin'
+      readonly field: FilterField | ''
+      readonly values: readonly (string | number)[]
+      readonly isDraft?: boolean
+    }
+  | {
+      readonly _uid: string
+      readonly op: 'gt' | 'gte' | 'lt' | 'lte'
+      readonly field: FilterField | ''
+      readonly value: number
+      readonly isDraft?: boolean
+    }
+  | {
+      readonly _uid: string
+      readonly op: 'starts_with' | 'contains'
+      readonly field: FilterField | ''
+      readonly value: string
+      readonly ignoreCase?: boolean
+      readonly isDraft?: boolean
+    }
+  | {
+      readonly _uid: string
+      readonly op: 'glob'
+      readonly field: FilterField | ''
+      readonly pattern: string
+      readonly ignoreCase?: boolean
+      readonly isDraft?: boolean
+    }
+  | {
+      readonly _uid: string
+      readonly op: 'regex'
+      readonly field: FilterField | ''
+      readonly pattern: string
+      readonly flags?: '' | 'i'
+      readonly isDraft?: boolean
+    }
+  | {
+      readonly _uid: string
+      readonly op: 'is_null' | 'not_null'
+      readonly field: FilterField | ''
+      readonly isDraft?: boolean
+    }
+
+/** Outcome returned by bulk Tag Chips parsing in the visual Rule Builder. */
+export interface BulkChipParseResult {
+  readonly added: readonly string[]
+  readonly duplicates: readonly string[]
+  readonly total: number
+}

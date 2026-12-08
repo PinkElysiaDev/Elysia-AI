@@ -26,6 +26,8 @@ const HELP_TEXT = `Elysia-AI CLI (${CLI_VERSION})
 命令:
   init [dir] [--force]                  初始化部署目录、带注释 JSONC 配置与 0600 密钥库
   start [--config <path>] [--safe-mode] 启动 Elysia-AI Worker（P0 -> P4 与 6 步优雅关机）
+  web [--config <path>] [--host <host>] [--port <port>] [--safe-mode]
+                                        快捷启动 Worker 并启用常驻 WebUI 控制平面（支持 --host / --port 覆写）
   config validate [path]                离线校验 JSONC 语法、Zod Schema 与密钥引用
 
 全局选项:
@@ -125,7 +127,7 @@ export function formatCliHelp(): string {
 }
 
 /**
- * Dispatch an Elysia-AI CLI invocation (`init`, `start`, `config validate`, `--help`, `--version`).
+ * Dispatch an Elysia-AI CLI invocation (`init`, `start`, `web`, `config validate`, `--help`, `--version`).
  *
  * @param argv - Raw argument array excluding `node` and script path.
  * @param options - Optional working directory, environment map, and output writers.
@@ -162,6 +164,14 @@ export async function runCli(argv: readonly string[], options?: RunCliOptions): 
     if (command === 'start') {
       return await runWorkerProcess(rest, { cwd, writeStdout, writeStderr })
     }
+    if (command === 'web') {
+      return await runWorkerProcess(rest, {
+        cwd,
+        isWebuiEnabled: true,
+        writeStdout,
+        writeStderr,
+      })
+    }
   } catch (error: unknown) {
     writeStderr(formatCliError(error))
     return ExitCode.FATAL_STARTUP
@@ -170,6 +180,22 @@ export async function runCli(argv: readonly string[], options?: RunCliOptions): 
   writeStderr(`未知命令："${command}"（运行 \`elysia --help\` 查看可用命令）`)
   return ExitCode.FATAL_STARTUP
 }
+
+export {
+  type ParsedWorkerArgs,
+  parseWorkerArgs,
+  type RunWorkerProcessOptions,
+  runWorkerProcess,
+  startWorkerBootstrap,
+  type WorkerBootstrapOptions,
+  type WorkerRuntimeHandle,
+} from './bootstrap.ts'
+export {
+  type ConfigValidateOptions,
+  type ConfigValidateResult,
+  runConfigValidateCommand,
+} from './commands/config-validate.ts'
+export { ExitCode } from './exit-codes.ts'
 
 if (isDirectModuleExecution(import.meta.url)) {
   void runCli(process.argv.slice(CLI_ARG_OFFSET)).then((exitCode) => {

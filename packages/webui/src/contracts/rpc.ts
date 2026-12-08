@@ -1,0 +1,439 @@
+/**
+ * Pure browser-safe HTTP RPC contracts, capability manifest types, and built-in
+ * endpoint input/output definitions shared between `@elysia-ai/webui` and `@elysia-ai/webui-client`.
+ */
+
+import type {
+  ControlPlaneAgentSessionSummary,
+  ControlPlaneApprovalItem,
+  ControlPlaneConfigPatchResult,
+  ControlPlaneConfigRevision,
+  ControlPlaneConfigValidationIssue,
+  ControlPlaneEntryRecord,
+  ControlPlaneExplorerTableSummary,
+  ControlPlaneFiberStatus,
+  ControlPlaneHealthSnapshot,
+  ControlPlaneJsoncPatchOp,
+  ControlPlaneLogEntry,
+  ControlPlaneLogLevel,
+  ControlPlaneMaskedConfigSnapshot,
+  FilterAst,
+  FilterEvalInput,
+  FilterExplainResponse,
+  McpAppManifestEntry,
+  WebuiAuthMode,
+  WebuiErrorPayload,
+  WebuiPrincipal,
+  WebuiRole,
+  WebuiSlotRegistration,
+} from './types.ts'
+
+/** Access levels enforced fail-closed by the WebUI HTTP RPC router. */
+export const RpcAccessLevel = {
+  /** Admin Owner only (default level for all write operations). */
+  OWNER: 'owner',
+  /** Admin Owner and Read-Only Observer (side-effect-free queries only). */
+  OBSERVER: 'observer',
+  /** Public bootstrap endpoints such as `/api/auth/login` and `/healthz`. */
+  PUBLIC: 'public',
+} as const
+
+/** Union of control plane RPC access levels. */
+export type RpcAccessLevel = (typeof RpcAccessLevel)[keyof typeof RpcAccessLevel]
+
+/** Structural validation issue shape compatible with Zod v4 without importing `zod`. */
+export interface RpcSchemaIssueLike {
+  readonly path: readonly PropertyKey[]
+  readonly message: string
+  readonly code?: string
+}
+
+/** Structural safe-parse result compatible with Zod v4 `safeParse`. */
+export type RpcSafeParseResult<TOutput> =
+  | { readonly success: true; readonly data: TOutput }
+  | {
+      readonly success: false
+      readonly error: { readonly issues: readonly RpcSchemaIssueLike[] }
+    }
+
+/** Browser-safe structural schema interface satisfied by any Zod v4 `z.ZodType<TOutput>`. */
+export interface RpcSchemaLike<TOutput = unknown> {
+  /** Parse and return a validated value or throw on validation failure. */
+  parse(input: unknown): TOutput
+  /** Validate input without throwing, returning structured issues on failure. */
+  safeParse(input: unknown): RpcSafeParseResult<TOutput>
+}
+
+/** Per-request security and cancellation context passed to every RPC handler. */
+export interface RpcRequestContext {
+  /** Authenticated control plane principal (`owner` or `observer`). */
+  readonly principal: WebuiPrincipal
+  /** Correlation identifier attached to server logs and RPC response envelopes. */
+  readonly requestId: string
+  /** Combined client-disconnect and server-timeout cancellation signal. */
+  readonly signal: AbortSignal
+  /** Resolved client IP honoring `webui.trustedProxies`. */
+  readonly remoteIp: string
+}
+
+/** Registration specification for a strongly typed control plane HTTP RPC method. */
+export interface RpcMethodSpec<TInput = unknown, TOutput = unknown> {
+  /** Logical RPC namespace segment (`POST /api/rpc/:namespace/:method`). */
+  readonly namespace: string
+  /** Method name within `namespace`. */
+  readonly method: string
+  /** Concise human-readable description exported in {@link RpcManifest}. */
+  readonly summary: string
+  /** Required RBAC access level (defaults to `'owner'`, fail-closed). */
+  readonly access?: RpcAccessLevel
+  /** Optional underlying kernel service keys probed to compute manifest availability. */
+  readonly requiresServices?: readonly string[]
+  /** Synchronous input validator (Zod v4 schema on the server). */
+  readonly input: RpcSchemaLike<TInput>
+  /** Synchronous output validator (Zod v4 schema on the server). */
+  readonly output: RpcSchemaLike<TOutput>
+  /** Request handler receiving validated input and authenticated request context. */
+  readonly handler: (input: TInput, rpcCtx: RpcRequestContext) => Promise<TOutput> | TOutput
+}
+
+/** Single method availability record inside {@link RpcManifest}. */
+export interface RpcManifestEntry {
+  readonly namespace: string
+  readonly method: string
+  readonly summary: string
+  readonly access: RpcAccessLevel
+  readonly available: boolean
+  readonly missingServices: readonly string[]
+}
+
+/** Capability self-awareness manifest exposed by `GET /api/manifest` and `system.manifest`. */
+export interface RpcManifest {
+  readonly apiVersion: 1
+  readonly serverEpoch: string
+  readonly clientBuildHash: string
+  readonly principalRole: WebuiRole
+  readonly methods: readonly RpcManifestEntry[]
+  readonly slots: readonly WebuiSlotRegistration[]
+  readonly mcpApps: readonly McpAppManifestEntry[]
+}
+
+/** Successful HTTP RPC JSON envelope. */
+export interface RpcSuccessResponse<TResult = unknown> {
+  readonly ok: true
+  readonly requestId: string
+  readonly result: TResult
+}
+
+/** Failed HTTP RPC JSON envelope. */
+export interface RpcErrorResponse {
+  readonly ok: false
+  readonly requestId: string
+  readonly error: WebuiErrorPayload
+}
+
+/** Discriminated HTTP RPC JSON response union. */
+export type RpcResponse<TResult = unknown> = RpcSuccessResponse<TResult> | RpcErrorResponse
+
+/** Public authentication probe returned by `GET /api/auth/status`. */
+export interface AuthStatusResponse {
+  readonly authMode: WebuiAuthMode
+  readonly isBootstrapPending: boolean
+  readonly isAuthenticated: boolean
+  readonly principal: WebuiPrincipal | null
+}
+
+/** Login request payload accepted by `POST /api/auth/login`. */
+export type AuthLoginRequest =
+  | { readonly username: string; readonly password: string }
+  | { readonly token: string }
+
+/** Login success response returned by `POST /api/auth/login`. */
+export interface AuthLoginResponse {
+  readonly principal: WebuiPrincipal
+}
+
+/** Empty input object accepted by zero-argument RPC methods. */
+export type EmptyRpcInput = Readonly<Record<string, never>>
+
+/** Input payload for `diagnostics.logs`. */
+export interface DiagnosticsLogsInput {
+  readonly afterSeq?: number
+  readonly limit?: number
+  readonly level?: ControlPlaneLogLevel
+  readonly plugin?: string
+  readonly traceId?: string
+  readonly keyword?: string
+}
+
+/** Output payload for `diagnostics.logs`. */
+export interface DiagnosticsLogsOutput {
+  readonly items: readonly ControlPlaneLogEntry[]
+  readonly latestSeq: number
+  readonly expired: boolean
+}
+
+/** Input payload for `diagnostics.plugins`. */
+export interface DiagnosticsPluginsInput {
+  readonly group?: string
+  readonly status?: ControlPlaneFiberStatus
+  readonly cursor?: string
+  readonly limit?: number
+}
+
+/** Output payload for `diagnostics.plugins`. */
+export interface DiagnosticsPluginsOutput {
+  readonly items: readonly ControlPlaneEntryRecord[]
+  readonly nextCursor: string | null
+}
+
+/** Input payload for `config.validate`. */
+export interface ConfigValidateInput {
+  readonly rawJsonc: string
+}
+
+/** Output payload for `config.validate`. */
+export interface ConfigValidateOutput {
+  readonly ok: boolean
+  readonly issues: readonly ControlPlaneConfigValidationIssue[]
+}
+
+/** Input payload for `config.patch`. */
+export interface ConfigPatchInput {
+  readonly expectedRev: number
+  readonly summary: string
+  readonly edits: readonly ControlPlaneJsoncPatchOp[]
+  readonly dryRun?: boolean
+  readonly allowThreeWayMerge?: boolean
+}
+
+/** Input payload for `config.revisions`. */
+export interface ConfigRevisionsInput {
+  readonly limit?: number
+}
+
+/** Output payload for `config.revisions`. */
+export interface ConfigRevisionsOutput {
+  readonly items: readonly ControlPlaneConfigRevision[]
+  readonly source: 'db' | 'backup'
+  readonly isDbAvailable: boolean
+}
+
+/** Output payload for `secrets.listKeys`. */
+export interface SecretsListKeysOutput {
+  readonly keys: readonly string[]
+}
+
+/** Input payload for `secrets.setKey`. */
+export interface SecretsSetKeyInput {
+  readonly key: string
+  readonly value: string
+}
+
+/** Output payload for `secrets.setKey`. */
+export interface SecretsSetKeyOutput {
+  readonly ok: true
+  readonly key: string
+}
+
+/** Input payload for `secrets.deleteKey`. */
+export interface SecretsDeleteKeyInput {
+  readonly key: string
+}
+
+/** Output payload for `secrets.deleteKey`. */
+export interface SecretsDeleteKeyOutput {
+  readonly isDeleted: boolean
+  readonly key: string
+}
+
+/** Input payload for `plugins.toggle`. */
+export interface PluginsToggleInput {
+  readonly id: string
+  readonly enabled: boolean
+}
+
+/** Output payload for `plugins.toggle`. */
+export interface PluginsToggleOutput {
+  readonly id: string
+  readonly enabled: boolean
+  readonly record: ControlPlaneEntryRecord | null
+}
+
+/** Input payload for `plugins.reload`. */
+export interface PluginsReloadInput {
+  readonly id: string
+}
+
+/** Output payload for `plugins.reload`. */
+export interface PluginsReloadOutput {
+  readonly record: ControlPlaneEntryRecord
+}
+
+/** Input payload for `filters.explain`. */
+export interface FiltersExplainInput {
+  readonly ast: FilterAst
+  readonly input: FilterEvalInput
+}
+
+/** Input payload for `approvals.list`. */
+export interface ApprovalsListInput {
+  readonly status?: 'pending' | 'approved' | 'rejected' | 'expired' | 'cancelled'
+  readonly sessionId?: string
+  readonly limit?: number
+}
+
+/** Output payload for `approvals.list`. */
+export interface ApprovalsListOutput {
+  readonly items: readonly ControlPlaneApprovalItem[]
+}
+
+/** Input payload for `approvals.resolve`. */
+export interface ApprovalsResolveInput {
+  readonly approvalId: string
+  readonly decision: 'approved' | 'rejected'
+  readonly reason?: string
+  readonly editedArgs?: Readonly<Record<string, unknown>>
+}
+
+/** Output payload for `approvals.resolve`. */
+export interface ApprovalsResolveOutput {
+  readonly approvalId: string
+  readonly status: 'approved' | 'rejected'
+  readonly resolvedBy: string
+  readonly resolvedAt: number
+}
+
+/** Output payload for `explorer.tables`. */
+export interface ExplorerTablesOutput {
+  readonly dialect: string
+  readonly tables: readonly ControlPlaneExplorerTableSummary[]
+}
+
+/** Input payload for `explorer.sessions`. */
+export interface ExplorerSessionsInput {
+  readonly cursor?: string
+  readonly limit?: number
+  readonly status?: string
+  readonly platform?: string
+}
+
+/** Output payload for `explorer.sessions`. */
+export interface ExplorerSessionsOutput {
+  readonly items: readonly ControlPlaneAgentSessionSummary[]
+  readonly nextCursor: string | null
+}
+
+/** Input payload for `agent.submitMessage`. */
+export interface AgentSubmitMessageInput {
+  readonly sessionId?: string
+  readonly text: string
+  readonly modelId?: string
+}
+
+/** Output payload for `agent.submitMessage`. */
+export interface AgentSubmitMessageOutput {
+  readonly sessionId: string
+  readonly turnId: string
+  readonly isQueued: boolean
+}
+
+/** Input payload for `agent.getThread`. */
+export interface AgentGetThreadInput {
+  readonly sessionId: string
+  readonly afterSeq?: number
+  readonly limit?: number
+}
+
+/** Output payload for `agent.getThread`. */
+export interface AgentGetThreadOutput {
+  readonly session: ControlPlaneAgentSessionSummary
+  readonly events: readonly Readonly<Record<string, unknown>>[]
+  readonly nextCursor: string | null
+}
+
+/** Complete typed map of built-in control plane RPC endpoints (`<namespace>/<method>`). */
+export interface BuiltinRpcContractMap {
+  readonly 'system/health': {
+    readonly input: EmptyRpcInput
+    readonly output: ControlPlaneHealthSnapshot
+  }
+  readonly 'system/manifest': {
+    readonly input: EmptyRpcInput
+    readonly output: RpcManifest
+  }
+  readonly 'diagnostics/logs': {
+    readonly input: DiagnosticsLogsInput
+    readonly output: DiagnosticsLogsOutput
+  }
+  readonly 'diagnostics/plugins': {
+    readonly input: DiagnosticsPluginsInput
+    readonly output: DiagnosticsPluginsOutput
+  }
+  readonly 'config/getMasked': {
+    readonly input: EmptyRpcInput
+    readonly output: ControlPlaneMaskedConfigSnapshot
+  }
+  readonly 'config/validate': {
+    readonly input: ConfigValidateInput
+    readonly output: ConfigValidateOutput
+  }
+  readonly 'config/patch': {
+    readonly input: ConfigPatchInput
+    readonly output: ControlPlaneConfigPatchResult
+  }
+  readonly 'config/revisions': {
+    readonly input: ConfigRevisionsInput
+    readonly output: ConfigRevisionsOutput
+  }
+  readonly 'secrets/listKeys': {
+    readonly input: EmptyRpcInput
+    readonly output: SecretsListKeysOutput
+  }
+  readonly 'secrets/setKey': {
+    readonly input: SecretsSetKeyInput
+    readonly output: SecretsSetKeyOutput
+  }
+  readonly 'secrets/deleteKey': {
+    readonly input: SecretsDeleteKeyInput
+    readonly output: SecretsDeleteKeyOutput
+  }
+  readonly 'plugins/toggle': {
+    readonly input: PluginsToggleInput
+    readonly output: PluginsToggleOutput
+  }
+  readonly 'plugins/reload': {
+    readonly input: PluginsReloadInput
+    readonly output: PluginsReloadOutput
+  }
+  readonly 'filters/explain': {
+    readonly input: FiltersExplainInput
+    readonly output: FilterExplainResponse
+  }
+  readonly 'approvals/list': {
+    readonly input: ApprovalsListInput
+    readonly output: ApprovalsListOutput
+  }
+  readonly 'approvals/resolve': {
+    readonly input: ApprovalsResolveInput
+    readonly output: ApprovalsResolveOutput
+  }
+  readonly 'explorer/tables': {
+    readonly input: EmptyRpcInput
+    readonly output: ExplorerTablesOutput
+  }
+  readonly 'explorer/sessions': {
+    readonly input: ExplorerSessionsInput
+    readonly output: ExplorerSessionsOutput
+  }
+  readonly 'agent/submitMessage': {
+    readonly input: AgentSubmitMessageInput
+    readonly output: AgentSubmitMessageOutput
+  }
+  readonly 'agent/getThread': {
+    readonly input: AgentGetThreadInput
+    readonly output: AgentGetThreadOutput
+  }
+}
+
+/** Union of all built-in `<namespace>/<method>` RPC route identifiers. */
+export type BuiltinRpcKey = keyof BuiltinRpcContractMap

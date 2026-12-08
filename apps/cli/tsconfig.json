@@ -13,6 +13,7 @@
     { "path": "../../packages/protocol" },
     { "path": "../../packages/runtime" },
     { "path": "../../packages/agent" },
-    { "path": "../../packages/bot-agent" }
+    { "path": "../../packages/bot-agent" },
+    { "path": "../../packages/webui" }
   ]
 }

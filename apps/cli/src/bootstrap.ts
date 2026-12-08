@@ -39,6 +39,7 @@ import {
   type SchedulerService,
   SchedulerServiceImpl,
 } from '@elysia-ai/runtime'
+import { WebuiServiceImpl, type WebuiServiceOptions } from '@elysia-ai/webui'
 import { DEFAULT_CONFIG_FILENAME } from './commands/init.ts'
 import {
   type CliOutputOptions,
@@ -49,6 +50,7 @@ import {
   resolveCliOutputWriters,
 } from './exit-codes.ts'
 
+const WEBUI_SERVICE_KEY = 'webui' as const
 const DB_SERVICE_KEY = 'db' as const
 const PROTOCOL_SERVICE_KEY = 'protocol' as const
 const IDENTITY_SERVICE_KEY = 'identity' as const
@@ -69,8 +71,12 @@ const SIGNAL_SIGINT = 'SIGINT' as const
 const SIGNAL_SIGTERM = 'SIGTERM' as const
 const PROCESS_MESSAGE_EVENT = 'message' as const
 const CLI_ARG_OFFSET = 2
+const MIN_CLI_PORT = 0
+const MAX_CLI_PORT = 65_535
 const NON_NEGATIVE_INT_PATTERN = /^\d+$/
 const BOOTSTRAP_ENTRY_BASENAMES: ReadonlySet<string> = new Set(['bootstrap.ts', 'bootstrap.js'])
+const WEBUI_CLIENT_INDEX_FILENAME = 'index.html'
+const WORKSPACE_WEBUI_CLIENT_DIST_RELATIVE_PATH = '../../../packages/webui-client/dist'
 
 /**
  * Options accepted by {@link startWorkerBootstrap}.
@@ -88,8 +94,16 @@ export interface WorkerBootstrapOptions {
   readonly logLevel?: LogLevel
   /** Optional custom Pino destination stream for silent or captured tests. */
   readonly logDestination?: LogDestinationStream
-  /** Optional P2 control-plane mount hook (reserved for M3 WebUI). */
+  /** Optional P2 control-plane mount hook invoked after default `WebuiServiceImpl` startup. */
   readonly mountControlPlane?: (kernel: KernelHandle) => Awaitable<void>
+  /** Optional override controlling whether the P2 WebUI control plane is mounted (defaults to `config.webui.enabled`). */
+  readonly isWebuiEnabled?: boolean
+  /** Optional override for the P2 WebUI bind host (defaults to `config.webui.host`). */
+  readonly webuiHost?: string
+  /** Optional override for the P2 WebUI bind port (`0` selects an ephemeral port; defaults to `config.webui.port`). */
+  readonly webuiPort?: number
+  /** Optional explicit directory containing built `@elysia-ai/webui-client` static assets. */
+  readonly webuiClientDistDir?: string
   /** Optional P4 business-core mount hook. */
   readonly mountBusinessCore?: (kernel: KernelHandle) => Awaitable<void>
   /** Startup audit grace window in milliseconds. */
@@ -118,6 +132,8 @@ export interface WorkerRuntimeHandle {
   readonly config: ConfigService
   /** Active `ctx.loader` service instance. */
   readonly loader: LoaderService
+  /** Active `ctx.webui` resident control plane service, or `undefined` when disabled. */
+  readonly webui: WebuiServiceImpl | undefined
   /** Active `ctx.db` service instance, or `undefined` when P3 degraded in `--safe-mode`. */
   readonly db: DatabaseService | undefined
   /** Active `ctx.protocol` service instance, or `undefined` when P4 business core is unmounted. */
@@ -166,6 +182,10 @@ export interface ParsedWorkerArgs {
   readonly isStrictRequired: boolean
   /** Optional `--audit-grace-ms` numeric override. */
   readonly auditGraceMs?: number
+  /** Optional `--host` override for the P2 WebUI control plane. */
+  readonly webuiHost?: string
+  /** Optional `--port` numeric override (`0`–`65535`) for the P2 WebUI control plane. */
+  readonly webuiPort?: number
 }
 
 /**
@@ -176,6 +196,8 @@ export interface RunWorkerProcessOptions extends CliOutputOptions {
   readonly cwd?: string
   /** Optional custom Pino destination stream. */
   readonly logDestination?: LogDestinationStream
+  /** Optional override forcing the P2 WebUI control plane enabled (used by `elysia web`). */
+  readonly isWebuiEnabled?: boolean
 }
 
 function resolveCanonicalPath(filePath: string): string {
@@ -230,59 +252,148 @@ function notifyWorkerReady(
   writeStdout: (line: string) => void,
 ): void {
   const bootMs = Date.now() - startedAtMs
+  const webuiUrl = runtime.webui?.baseUrl ?? null
   const degradedServices = runtime.bootstrap.auditReport.failedItems.map((item) => item.fiberName)
   if (typeof process.send === 'function') {
     process.send({
       type: IPC_WORKER_READY_TYPE,
       pid: process.pid,
-      webuiUrl: null,
+      webuiUrl,
       bootMs,
       degradedServices,
     })
   }
-  writeStdout(`Elysia-AI Worker 已就绪（耗时 ${String(bootMs)}ms，配置：${configPath}）`)
+  const webuiSuffix = webuiUrl !== null ? `，WebUI：${webuiUrl}` : ''
+  writeStdout(
+    `Elysia-AI Worker 已就绪（耗时 ${String(bootMs)}ms，配置：${configPath}${webuiSuffix}）`,
+  )
+}
+
+function parseNonNegativeIntFlag(rawValue: string, flagName: string, maxValue?: number): number {
+  if (!NON_NEGATIVE_INT_PATTERN.test(rawValue)) {
+    throw new Error(`无效的 ${flagName} 参数："${rawValue}"`)
+  }
+  const parsed = Number(rawValue)
+  if (maxValue !== undefined && parsed > maxValue) {
+    throw new Error(
+      `${flagName} 超出合法端口范围（${String(MIN_CLI_PORT)}-${String(maxValue)}）："${rawValue}"`,
+    )
+  }
+  return parsed
+}
+
+interface MutableWorkerArgsState {
+  configPath: string | undefined
+  isSafeMode: boolean
+  isStrictRequired: boolean
+  auditGraceMs: number | undefined
+  webuiHost: string | undefined
+  webuiPort: number | undefined
+}
+
+function consumeWorkerArgToken(
+  argv: readonly string[],
+  index: number,
+  state: MutableWorkerArgsState,
+): number {
+  const token = argv[index]
+  if (token === undefined) return 0
+  switch (token) {
+    case '--config':
+    case '-c':
+      state.configPath = readNextFlagValue(argv, index, token)
+      return 1
+    case '--safe-mode':
+      state.isSafeMode = true
+      return 0
+    case '--strict-required':
+      state.isStrictRequired = true
+      return 0
+    case '--audit-grace-ms':
+      state.auditGraceMs = parseNonNegativeIntFlag(readNextFlagValue(argv, index, token), token)
+      return 1
+    case '--host':
+      state.webuiHost = readNextFlagValue(argv, index, token)
+      return 1
+    case '--port':
+      state.webuiPort = parseNonNegativeIntFlag(
+        readNextFlagValue(argv, index, token),
+        token,
+        MAX_CLI_PORT,
+      )
+      return 1
+    default:
+      throw new Error(`未知启动选项："${token}"`)
+  }
 }
 
 /**
- * Parse CLI flags accepted by `elysia start` and direct `bootstrap.ts` execution.
+ * Parse CLI flags accepted by `elysia start`, `elysia web`, and direct `bootstrap.ts` execution.
  *
  * @param argv - Command-line arguments excluding `node` and script path.
  * @returns Parsed {@link ParsedWorkerArgs}.
  */
 export function parseWorkerArgs(argv: readonly string[]): ParsedWorkerArgs {
-  let configPath: string | undefined
-  let isSafeMode = false
-  let isStrictRequired = false
-  let auditGraceMs: number | undefined
-
-  for (let index = 0; index < argv.length; index += 1) {
-    const token = argv[index]
-    if (token === undefined) continue
-    if (token === '--config' || token === '-c') {
-      configPath = readNextFlagValue(argv, index, token)
-      index += 1
-    } else if (token === '--safe-mode') {
-      isSafeMode = true
-    } else if (token === '--strict-required') {
-      isStrictRequired = true
-    } else if (token === '--audit-grace-ms') {
-      const rawGrace = readNextFlagValue(argv, index, token)
-      if (!NON_NEGATIVE_INT_PATTERN.test(rawGrace)) {
-        throw new Error(`无效的 --audit-grace-ms 参数："${rawGrace}"`)
-      }
-      auditGraceMs = Number(rawGrace)
-      index += 1
-    } else {
-      throw new Error(`未知启动选项："${token}"`)
-    }
+  const state: MutableWorkerArgsState = {
+    configPath: undefined,
+    isSafeMode: false,
+    isStrictRequired: false,
+    auditGraceMs: undefined,
+    webuiHost: undefined,
+    webuiPort: undefined,
   }
+  for (let index = 0; index < argv.length; index += 1) {
+    index += consumeWorkerArgToken(argv, index, state)
+  }
+  return Object.freeze({
+    configPath: state.configPath,
+    isSafeMode: state.isSafeMode,
+    isStrictRequired: state.isStrictRequired,
+    auditGraceMs: state.auditGraceMs,
+    ...(state.webuiHost !== undefined ? { webuiHost: state.webuiHost } : {}),
+    ...(state.webuiPort !== undefined ? { webuiPort: state.webuiPort } : {}),
+  })
+}
 
-  return Object.freeze({ configPath, isSafeMode, isStrictRequired, auditGraceMs })
+function resolveWebuiClientDistDir(explicitDir: string | undefined): string | undefined {
+  if (explicitDir !== undefined) return path.resolve(explicitDir)
+  const moduleDir = path.dirname(fileURLToPath(import.meta.url))
+  const candidateDir = path.resolve(moduleDir, WORKSPACE_WEBUI_CLIENT_DIST_RELATIVE_PATH)
+  return fs.existsSync(path.join(candidateDir, WEBUI_CLIENT_INDEX_FILENAME))
+    ? candidateDir
+    : undefined
+}
+
+async function mountDefaultControlPlane(
+  kernel: KernelHandle,
+  rootDir: string,
+  options: WorkerBootstrapOptions | undefined,
+): Promise<void> {
+  const shouldMountWebui =
+    options?.isWebuiEnabled ?? kernel.root.config.getSnapshot().data.webui.enabled
+  if (!shouldMountWebui) return
+
+  const webuiOptions: WebuiServiceOptions = {
+    rootDir,
+    host: options?.webuiHost,
+    port: options?.webuiPort,
+    shouldStartServer: true,
+    clientDistDir: resolveWebuiClientDistDir(options?.webuiClientDistDir),
+    logBuffer: kernel.logBuffer,
+    redactor: kernel.redactor,
+  }
+  const fiber = kernel.mountRootChild(
+    RootChildGroup.CONTROL_PLANE,
+    WebuiServiceImpl as KernelPlugin<WebuiServiceOptions>,
+    webuiOptions,
+  )
+  await Promise.resolve(fiber)
 }
 
 function createDatabaseCoordinator(
   rootDir: string,
   onKernelObserved: (kernel: KernelHandle) => void,
+  onDatabaseMounted: (kernel: KernelHandle) => Promise<void>,
 ): {
   mount: (kernel: KernelHandle) => Promise<void>
   reload: (kernel: KernelHandle) => Promise<void>
@@ -294,8 +405,13 @@ function createDatabaseCoordinator(
     const fiber = kernel.mountRootChild(RootChildGroup.DATABASE, DatabaseService, {
       baseDir: rootDir,
     })
-    currentDbFiber = fiber
-    await Promise.resolve(fiber)
+    try {
+      await Promise.resolve(fiber)
+      currentDbFiber = fiber
+    } catch (error: unknown) {
+      await fiber.dispose().catch(() => undefined)
+      throw error
+    }
   }
 
   const reload = async (kernel: KernelHandle): Promise<void> => {
@@ -305,6 +421,7 @@ function createDatabaseCoordinator(
     }
     if (!kernel.isShuttingDown()) {
       await mount(kernel)
+      await onDatabaseMounted(kernel)
     }
   }
 
@@ -370,6 +487,7 @@ function buildWorkerRuntimeHandle(bootstrap: BootstrapResult): WorkerRuntimeHand
     shutdown: createWorkerShutdown(bootstrap),
   }
   const serviceGetters: Readonly<Record<string, string>> = {
+    webui: WEBUI_SERVICE_KEY,
     db: DB_SERVICE_KEY,
     protocol: PROTOCOL_SERVICE_KEY,
     identity: IDENTITY_SERVICE_KEY,
@@ -429,10 +547,45 @@ function createL2RestartHandler(
   }
 }
 
+function createDefaultBusinessCoreEnsurer(
+  rootDir: string,
+): (kernel: KernelHandle) => Promise<void> {
+  let hasMountedDefaultBusinessCore = false
+  return async (kernel: KernelHandle): Promise<void> => {
+    if (hasMountedDefaultBusinessCore || kernel.root.get(DB_SERVICE_KEY, true) === undefined) return
+    await mountDefaultBusinessCore(kernel, rootDir)
+    hasMountedDefaultBusinessCore = true
+  }
+}
+
+function createBootstrapPhaseHooks(
+  rootDir: string,
+  options: WorkerBootstrapOptions | undefined,
+  setActiveKernel: (kernel: KernelHandle) => void,
+  dbCoordinator: {
+    readonly mount: (kernel: KernelHandle) => Promise<void>
+  },
+  ensureBusinessCore: (kernel: KernelHandle) => Promise<void>,
+) {
+  return {
+    mountControlPlane: async (kernel: KernelHandle): Promise<void> => {
+      setActiveKernel(kernel)
+      await mountDefaultControlPlane(kernel, rootDir, options)
+      await options?.mountControlPlane?.(kernel)
+    },
+    mountDatabase: dbCoordinator.mount,
+    mountBusinessCore: async (kernel: KernelHandle): Promise<void> => {
+      await ensureBusinessCore(kernel)
+      await options?.mountBusinessCore?.(kernel)
+    },
+  }
+}
+
 /**
  * Orchestrate Worker cold start (`P0_KERNEL -> P1_CONFIG -> P2_CONTROL_PLANE -> P3_DATABASE -> P4_BUSINESS`):
- * loads JSONC configuration and secrets, mounts `ctx.db` (executing all 12 core table migrations),
- * assembles the P4 business core (`protocol -> runtime services -> llm + agent -> fusion`),
+ * loads JSONC configuration and secrets, mounts the database-independent P2 WebUI control plane
+ * (`ctx.webui` in `RootChildGroup.CONTROL_PLANE`), mounts `ctx.db` (executing all 12 core table
+ * migrations), assembles the P4 business core (`protocol -> runtime services -> llm + agent -> fusion`),
  * and reconciles declarative plugin `entries` via `ctx.loader`.
  *
  * @param options - Configuration path, hooks, and startup mode options.
@@ -444,9 +597,18 @@ export async function startWorkerBootstrap(
   const configPath = path.resolve(options?.configPath ?? DEFAULT_CONFIG_FILENAME)
   const rootDir = path.resolve(options?.rootDir ?? path.dirname(configPath))
   let activeKernel: KernelHandle | null = null
-  const dbCoordinator = createDatabaseCoordinator(rootDir, (kernel) => {
+  const setActiveKernel = (kernel: KernelHandle): void => {
     activeKernel = kernel
-  })
+  }
+  const ensureBusinessCore = createDefaultBusinessCoreEnsurer(rootDir)
+  const dbCoordinator = createDatabaseCoordinator(rootDir, setActiveKernel, ensureBusinessCore)
+  const phaseHooks = createBootstrapPhaseHooks(
+    rootDir,
+    options,
+    setActiveKernel,
+    dbCoordinator,
+    ensureBusinessCore,
+  )
 
   const bootstrap = await bootstrapKernel({
     kernelOptions: {
@@ -468,12 +630,7 @@ export async function startWorkerBootstrap(
         options?.onControlledReloadRequested,
       ),
     },
-    mountControlPlane: options?.mountControlPlane,
-    mountDatabase: dbCoordinator.mount,
-    mountBusinessCore: async (kernel) => {
-      await mountDefaultBusinessCore(kernel, rootDir)
-      await options?.mountBusinessCore?.(kernel)
-    },
+    ...phaseHooks,
     auditGraceMs: options?.auditGraceMs,
     shouldFailOnRequired: options?.isStrictRequired,
     onStageTransition: options?.onStageTransition,
@@ -551,7 +708,7 @@ function parseWorkerArgsOrReport(
 async function startWorkerForProcess(
   configPath: string,
   parsedArgs: ParsedWorkerArgs,
-  logDestination: LogDestinationStream | undefined,
+  processOptions: RunWorkerProcessOptions | undefined,
   onControlledReload: (runtime: WorkerRuntimeHandle) => Promise<void>,
   writeStderr: (line: string) => void,
 ): Promise<WorkerRuntimeHandle | null> {
@@ -562,7 +719,10 @@ async function startWorkerForProcess(
       auditGraceMs: parsedArgs.auditGraceMs,
       isSafeMode: parsedArgs.isSafeMode,
       isStrictRequired: parsedArgs.isStrictRequired,
-      logDestination,
+      isWebuiEnabled: processOptions?.isWebuiEnabled,
+      webuiHost: parsedArgs.webuiHost,
+      webuiPort: parsedArgs.webuiPort,
+      logDestination: processOptions?.logDestination,
       onControlledReloadRequested: async () => {
         if (runtime !== undefined) await onControlledReload(runtime)
       },
@@ -606,7 +766,7 @@ export async function runWorkerProcess(
   const runtime = await startWorkerForProcess(
     configPath,
     parsedArgs,
-    options?.logDestination,
+    options,
     async (liveRuntime) => {
       const report = await liveRuntime.shutdown({
         reason: ShutdownReason.L2_RESTART,
