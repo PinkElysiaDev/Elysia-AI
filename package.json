@@ -1,23 +1,21 @@
 {
   "name": "@elysia-ai/root",
-  "version": "0.0.0",
+  "version": "0.1.0-design",
   "private": true,
   "type": "module",
-  "description": "Elysia-AI monorepo root（当前阶段仅含设计文档与自检脚本）",
+  "description": "Elysia-AI — 以 Agent 为一等公民的新时代通用 Bot 框架（完整项目设计文档）",
   "packageManager": "pnpm@10.0.0",
   "engines": {
-    "node": ">=24.9"
+    "node": ">=24.9.0"
   },
   "workspaces": [
     "packages/*",
     "plugins/*",
-    "apps/*",
-    "vendor/cordis/*"
+    "apps/*"
   ],
   "scripts": {
     "check:docs": "node scripts/docs-check.mjs",
-    "check:deps": "node scripts/check-deps.mjs",
-    "check": "pnpm check:docs && pnpm check:deps"
+    "check": "node scripts/docs-check.mjs"
   },
   "license": "MIT"
 }
