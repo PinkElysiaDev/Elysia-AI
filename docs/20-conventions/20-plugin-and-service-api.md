@@ -296,6 +296,19 @@ export default definePlugin({
 | 14 | `ctx.fusion` | `@elysia-ai/bot-agent` | Bot×Agent 原生双向融合桥：群聊旁听缓冲、防抖合批、Command↔Tool 双向桥接、StreamHub 多端流式投影与跨端交互审批 | `bridgeCommandAsTool()`、`exposeToolAsCommand()`、`attachChannel(config)`、`projectStream()` | [总体系统架构](../10-architecture/10-system-architecture.md) |
 | 15 | `ctx.webui` | `@elysia-ai/webui` | 常驻控制平面（基于 Hono），**不强依赖 `ctx.db`**，L1 热重载全程零断连；提供管理控制台、RPC/WS、UI Slot 与 MCP App 承载 | `registerRoute()`、`registerRpc()`、`registerSlot()`、`registerMcpApp()`、`broadcast()` | [总体系统架构](../10-architecture/10-system-architecture.md) |
 
+### 5.3 官方 L6 垂直扩展插件服务键（与核心服务严格分账）
+
+以下 6 个服务键属于官方 [B 站直播 Vtuber 插件套件](../60-vtuber-plugins/60-vtuber-suite-overview.md)，**与上方 4+15 个核心服务严格分账**：它们均为按需启用的 L6 插件，通过标准 `Service` 类与 `declare module '@elysia-ai/kernel'` 扩充注册。**架构单向红线：L0–L5 任意核心包严禁反向依赖或硬引用下述扩展服务键**；上层插件之间的可选联动一律通过 `ctx.get('<key>', true)` 严格探测或子插件隔离接入。
+
+| # | 服务键 | 所属 L6 包 | 强依赖（`inject`） | 主要职责 | 专属规范 |
+|---|---|---|---|---|---|
+| 1 | `ctx.bililive` | `@elysia-ai/adapter-bililive` | `['protocol', 'identity', 'db']` | B 站直播 `open` / `hybrid` / `web` 三模协议接入、连击合并、三层防回声与直播领域事件派发 | [61-adapter-bililive.md](../60-vtuber-plugins/61-adapter-bililive.md) |
+| 2 | `ctx.audio` | `@elysia-ai/plugin-audio` | `['config']` | 托管无状态 `audio-executor` 的 `music` / `voice` 双总线播放、自动闪避（Auto-Ducking）与 30Hz 实时电平流 | [62-plugin-audio.md](../60-vtuber-plugins/62-plugin-audio.md) |
+| 3 | `ctx.live2d` | `@elysia-ai/plugin-live2d` | `['config']` | 托管 `live2d-executor` 的模型防逃逸加载、表情/动作/换装/舞台参数控制与音频口型同步 | [63-plugin-live2d.md](../60-vtuber-plugins/63-plugin-live2d.md) |
+| 4 | `ctx.jukebox` | `@elysia-ai/plugin-jukebox` | `['audio', 'commands', 'permissions', 'identity', 'db']` | 6 音源多平台点歌台、舰长/SC 插队、双重黑名单、空闲歌单轮播与持久化播放队列 | [64-plugin-jukebox.md](../60-vtuber-plugins/64-plugin-jukebox.md) |
+| 5 | `ctx.tts` | `@elysia-ai/plugin-tts` | `['audio', 'db']` | 多通道 HTTP/流式 TTS 语音合成、句级并行预合成队列、打断播报与本地 LRU 音频缓存 | [65-plugin-tts.md](../60-vtuber-plugins/65-plugin-tts.md) |
+| 6 | `ctx.liveStudio` | `@elysia-ai/plugin-live-studio` | `['runtime', 'db']` | 零 Token 即时规则、高密度弹幕自适应攒批认知（`AdaptiveBatcher`）、OBS 4 路只读叠加层与导播台扩展 | [66-plugin-live-studio.md](../60-vtuber-plugins/66-plugin-live-studio.md) |
+
 ---
 
 ## 六、`package.json` 的 `"elysia"` 插件清单声明规范

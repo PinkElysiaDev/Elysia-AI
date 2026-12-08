@@ -75,8 +75,9 @@ flowchart TB
       R_AUTH["/api/auth/*\n登录 / 登出 / 引导令牌交换"]
       R_RPC["/api/rpc/:ns/:method\n强类型 Zod RPC + Manifest + 密钥掩码"]
       R_FILE["/api/files/*\n原生二进制上传/下载"]
-      R_WS["/api/ws (ws upgrade)\n心跳 + Baseline + lastSeq 增量补洞"]
+      R_WS["/api/ws (ws upgrade)\n心跳 + Baseline + lastSeq 增量补洞 + 易失流通道"]
       R_APPS["/apps/:pluginId/*\nMCP Apps 只读静态资源 (独立 CORS/CSP, 禁 Cookie)"]
+      R_PUB["/overlay/* · /public/:pluginId/*\n受限公开挂载 (剥离管理 Cookie, 插件自带只读令牌/验签)"]
       R_HEALTH["/healthz · /readyz\n存活与模块就绪探针"]
       R_SPA["/*\n静态 SPA 产物 + clientBuildHash"]
     end
@@ -195,6 +196,22 @@ sequenceDiagram
   end
 ```
 
+### 3.4 公开只读挂载（`registerPublicApp`）与高频易失流（`broadcastVolatile`）
+
+除受管理员会话保护的 `/api/*` 控制面通道外，控制平面宿主额外提供两项面向实时多媒体、直播叠加层与外部平台回调的受控扩展原语，各自附带严苛的安全与背压铁律：
+
+1. **受限公开应用挂载（`registerPublicApp`）**：
+   - **定位**：专门用于挂载不需要管理员 Cookie、改由插件自有只读令牌或平台回调验签鉴权的公开前端/渲染/Webhook 端点（典型如 [66-plugin-live-studio.md](../../60-vtuber-plugins/66-plugin-live-studio.md) 的 OBS Browser Source 叠加层 `/overlay/*`，或第三方平台回调入口 `/public/<pluginId>/*`）。
+   - **强制路由白名单（Fail-Closed）**：宿主在注册前对 `basePath` 做严格路径归一化与白名单校验——**仅允许挂载在 `/overlay`（含 `/overlay/*`）或 `/public/<pluginId>` 命名空间下**（其中 `<pluginId>` 必须与调用方插件标识匹配且禁止 `..` 路径穿越）；**严禁劫持 `/api/*`、`/apps/*`、`/healthz`、`/readyz` 与根路径 `/`**，越界注册一律同步拒绝并抛出 `WEBUI_PUBLIC_PATH_FORBIDDEN`。
+   - **剥离管理员上下文铁律**：请求进入公开子应用（或其附属只读 WS 升级处理器）之前，网关**强制剥离 `elysia_session` / `Authorization` 管理员会话上下文且永不注入 `RpcRequestContext.principal`**，从结构上杜绝 OBS 链接或公开页面通过浏览器 Cookie 越权触碰管理员能力。
+   - **插件自担令牌校验与自动摘除**：插件必须在公开子应用内自行实施独立最小权限校验（如 `live_studio__overlay_tokens` 的 SHA-256 哈希 + `allowedViews` 视图白名单、或平台 HMAC 签名校验）；同时可通过 `options.onUpgrade` 挂载该命名空间专属的只读 WS 升级处理器。HTTP 子路由与附属 WS 处理器统一挂入调用方 `ctx.effect`，插件卸载或 L1 热重载时**原子摘除并主动关闭该公开命名空间下的全部活跃只读 WS 连接**。
+
+2. **高频易失实时流广播（`broadcastVolatile`）**：
+   - **定位**：专门面向高帧率、掉帧无害、只关心最新快照的实时遥测流（典型如 [62-plugin-audio.md](../../60-vtuber-plugins/62-plugin-audio.md) 的 **30Hz 音频 RMS/Peak 电平流**、Live2D 舞台 FPS / 口型遥测）。
+   - **零 `seq`、不入 `EventSeqRingBuffer`**：调用 `broadcastVolatile(topic, payload)` **绝不分配全局单调 `seq`，也绝不写入 `EventSeqRingBuffer`**——防止 30Hz 遥测流在 1 分钟内冲刷掉 2000 帧控制面增量缓冲，确保配置补丁、插件状态、Agent 流与审批事件的 `lastSeq` 断线补洞历史始终干净完整。
+   - **显式订阅定向推送**：服务端仅将易失帧推送给在 `hello` / `subscribe` 帧中显式声明 `volatileTopics` 包含该 `topic` 的在线客户端，未订阅标签页零额外带宽与 JSON 序列化开销。
+   - **单连接 Drop-Oldest 背压保护**：当某个连接的 `socket.bufferedAmount` 超过 `webui.ws.volatileMaxBufferedBytes`（默认 `256 KiB`）或同 `topic` 上一帧尚未刷出时，网关对该连接**直接丢弃旧帧、只保留最新一帧（Drop-Oldest）**，既不阻塞核心控制面增量帧，也不会拖垮控制面 WS 或误触发慢消费端断连。
+
 ---
 
 ## 四、核心 API 与契约定义
@@ -204,6 +221,8 @@ sequenceDiagram
 ### 4.1 角色、访问级别与服务主契约
 
 ```ts
+import type { IncomingMessage } from 'node:http'
+import type { Duplex } from 'node:stream'
 import type { Context, Disposable } from '@elysia-ai/kernel'
 import type { Hono } from 'hono'
 import type { z } from 'zod'
@@ -312,9 +331,32 @@ export interface WebuiSlotRegistration {
   readonly mcpAppId?: string
 }
 
+export interface PublicAppWsUpgradeContext {
+  readonly request: IncomingMessage
+  readonly socket: Duplex
+  readonly head: Buffer
+  readonly pathname: string
+}
+
+export interface PublicAppOptions {
+  /** 调用方插件 ID（用于强制约束 /public/<pluginId> 命名空间归属） */
+  readonly pluginId: string
+  /** 可选：挂载在同一公开命名空间下的只读 WS 升级处理器（如 OBS Overlay 只读 WS），随 ctx.effect 自动摘除并关闭活跃连接 */
+  readonly onUpgrade?: (upgradeCtx: PublicAppWsUpgradeContext) => void | Promise<void>
+  /** 可选：响应头 CSP frame-ancestors 白名单（宿主始终剥离 elysia_session 管理员上下文） */
+  readonly frameAncestors?: readonly string[]
+}
+
 export interface WebuiService {
-  /** 注册受保护的 Hono 子路由（自动挂接调用方 ctx.effect，卸载即摘除） */
+  /** 注册受管理员鉴权保护的 Hono 子路由（限 /api/ext/<pluginId>/*，自动挂接调用方 ctx.effect，卸载即摘除） */
   registerRoute(basePath: string, subApp: Hono): Disposable
+  /**
+   * 注册受路由白名单约束的公开子应用（仅允许 /overlay 或 /public/<pluginId> 命名空间，
+   * 严禁劫持 /api/*、/apps/*、/healthz、/readyz）。
+   * 宿主强制剥离/拒绝注入 elysia_session 管理员上下文，要求插件自带独立只读令牌或平台验签；
+   * HTTP 子应用与可选附属只读 WS 升级处理器均随调用方 ctx.effect 自动摘除。
+   */
+  registerPublicApp(basePath: string, subApp: Hono, options?: PublicAppOptions): Disposable
   /** 注册强类型 HTTP RPC 方法（自动挂接调用方 ctx.effect） */
   registerRpc<TInput extends z.ZodType, TOutput extends z.ZodType>(
     spec: RpcMethodSpec<TInput, TOutput>,
@@ -323,8 +365,14 @@ export interface WebuiService {
   registerSlot(slot: WebuiSlotRegistration): Disposable
   /** 注册 MCP Apps 沙箱静态资源与白名单桥接能力 */
   registerMcpApp(app: McpAppRegistration): Disposable
-  /** 向指定主题写入增量帧（自动分配单调 seq 并写入环形缓冲） */
+  /** 向指定权威主题写入增量帧（自动分配单调 seq 并写入 EventSeqRingBuffer） */
   broadcast(topic: WsTopic, payload: unknown): number
+  /**
+   * 广播高频易失实时流（如 30Hz 音频 RMS/Peak 电平、Live2D FPS 遥测）：
+   * 不分配 seq、不写入 EventSeqRingBuffer，仅定向推送给显式订阅该易失主题的在线客户端；
+   * 单连接发送缓冲区超阈值时直接丢弃旧帧保最新帧（Drop-Oldest），绝不拖垮控制面 WS。
+   */
+  broadcastVolatile(topic: string, payload: unknown): void
   /** 生成面向当前登录角色的能力清单快照 */
   getManifest(role: WebuiRole): RpcManifest
   /** 获取实时健康快照（供 /healthz、/readyz 与诊断面板复用） */
@@ -434,10 +482,13 @@ export type WsClientFrame =
       readonly lastSeq: number | null
       readonly serverEpoch?: string
       readonly topics: readonly WsTopic[]
+      /** 可选：显式订阅的高频易失实时流主题（如 'audio.levels'、'live2d.telemetry'），默认不订阅 */
+      readonly volatileTopics?: readonly string[]
     }
   | {
       readonly type: 'subscribe'
       readonly topics: readonly WsTopic[]
+      readonly volatileTopics?: readonly string[]
     }
   | {
       readonly type: 'pong'
@@ -465,6 +516,13 @@ export type WsServerFrame =
       readonly seq: number
       readonly ts: number
       readonly topic: WsTopic
+      readonly payload: unknown
+    }
+  | {
+      /** 高频易失帧：无 seq、不入环形缓冲、不参与补洞重放 */
+      readonly type: 'volatile'
+      readonly ts: number
+      readonly topic: string
       readonly payload: unknown
     }
   | {
@@ -570,6 +628,7 @@ export const WebuiConfigSchema = z.object({
     heartbeatMs: z.number().int().min(5_000).default(20_000).meta({ reloadTier: 'L0' }),
     replayBufferSize: z.number().int().min(200).max(20_000).default(2000).meta({ reloadTier: 'L0' }),
     maxBufferedBytes: z.number().int().min(65_536).default(4 * 1024 * 1024).meta({ reloadTier: 'L0' }),
+    volatileMaxBufferedBytes: z.number().int().min(16_384).default(256 * 1024).meta({ reloadTier: 'L0' }),
   }).prefault({}),
 })
 
@@ -603,6 +662,8 @@ export type WebuiConfig = z.infer<typeof WebuiConfigSchema>
 | **RPC 长耗时取消与超时** | 每个 HTTP RPC 均将 Web Standard `c.req.raw.signal` 与默认 30s 超时信号经 `AbortSignal.any(...)` 合成后传入 `rpcCtx.signal`；浏览器切换页面取消请求时，后端长查询立即中止释放资源。 |
 | **DB 热切瞬间并发访问 `explorer.*`** | `explorer` RPC 在执行前通过 `ctx.get('db', true)` 做严格模式探测；若 `ctx.db` 处于 `UNLOADING` / `LOADING` / `FAILED`，立刻返回 HTTP `503` 与 `KERNEL_SERVICE_UNAVAILABLE`（`retryable: true`），绝不触碰半初始化连接池。 |
 | **插件动态路由冲突与泄漏** | 插件调用 `ctx.webui.registerRoute('/api/ext/<pluginId>', subApp)` 时，宿主强制校验路径必须落在 `/api/ext/<pluginId>/*` 命名空间下（禁止劫持 `/api/auth/*`、`/api/rpc/*`、`/apps/*`），且挂载在调用方 `ctx.effect` 上，插件卸载自动摘除路由表项。 |
+| **公开子应用（`registerPublicApp`）越权或路径劫持** | 宿主强制白名单校验仅允许 `/overlay` 或 `/public/<pluginId>` 命名空间，拒绝任何对 `/api/*`、`/apps/*`、`/healthz`、`/readyz` 的挂载请求（抛 `WEBUI_PUBLIC_PATH_FORBIDDEN`）；进入子应用前强制剥离 `elysia_session` 管理员上下文；插件卸载时原子摘除 HTTP 路由并断开附属只读 WS 连接。 |
+| **高频易失流（`broadcastVolatile`）冲刷历史或拖垮 WS** | 易失帧不分配 `seq`、不写入 `EventSeqRingBuffer`；仅向显式订阅该 `volatileTopics` 的客户端推送；当单连接发送缓冲超过 `volatileMaxBufferedBytes`（默认 256 KiB）时直接执行 **Drop-Oldest** 丢弃旧帧只保最新帧，零积压、零冲刷。 |
 
 ### 6.3 控制平面核心错误码映射
 
@@ -613,6 +674,7 @@ export type WebuiConfig = z.infer<typeof WebuiConfigSchema>
 | `WEBUI_UNAUTHORIZED` | 401 | 否 | 未登录、Cookie 过期或 Bearer Token 无效；前端弹出登录对话框（保留当前后台路由，登录后无感续接） |
 | `WEBUI_FORBIDDEN` | 403 | 否 | 当前为 `observer` 角色，尝试调用需 `owner` 权限的写操作或审批操作 |
 | `WEBUI_ORIGIN_REJECTED` | 403 | 否 | 跨站请求或 WS 握手的 `Origin` / `Host` 未命中白名单，拦截 CSRF / CSWSH |
+| `WEBUI_PUBLIC_PATH_FORBIDDEN` | 403 | 否 | 插件调用 `registerPublicApp` 越出 `/overlay` 或 `/public/<pluginId>` 白名单，或试图劫持 `/api/*`、`/apps/*`、`/healthz`、`/readyz` |
 | `WEBUI_RPC_METHOD_NOT_FOUND` | 404 | 否 | 请求的 `:namespace/:method` 未注册或对应插件已卸载 |
 | `WEBUI_REPLAY_CURSOR_EXPIRED` | 410 | 否 | 请求的 `lastSeq` 超出环形缓冲窗口（WS 场景下以 `resync_required` 帧静默自愈） |
 | `WEBUI_PAYLOAD_TOO_LARGE` | 413 | 否 | JSON RPC 请求体或二进制上传超过 `maxUploadBytes` 限额 |
@@ -633,6 +695,8 @@ export type WebuiConfig = z.infer<typeof WebuiConfigSchema>
 | **T-441-06** | **全出口密钥自动掩码** | 在 `data/secrets.json` 写入测试密钥 `sk-test-998877`，调用 `config.getSnapshot` 并故意制造一条含该密钥字符串的错误日志 | RPC 响应仅见 `{ masked: true, display: '***' }`；日志流与异常详情中 `sk-test-998877` 出现次数为 `0`。 |
 | **T-441-07** | **慢消费端 WS 背压隔离** | 构造一个停止读取 socket 缓冲区的恶意客户端，同时向系统灌入高频日志流 | 仅该慢连接在达到 `maxBufferedBytes` 后被以 `4008` 切断，其余正常客户端延迟不受影响，服务端 RSS 内存稳定有界。 |
 | **T-441-08** | **依赖红线与无通配符静态门禁** | 运行 `pnpm check`（`scripts/check-arch.mjs`） | `packages/webui/package.json` 无 `@elysia-ai/database` 依赖，`src/` 内 0 处 `inject` 含 `'db'`、0 处 `ctx.on('...*')`、0 处 `enum`/装饰器。 |
+| **T-441-09** | **`registerPublicApp` 路由白名单与 Cookie 剥离** | ① 尝试注册 `/api/rpc`、`/apps/x`、`/healthz`；② 合法注册 `/overlay`（含附属只读 WS）并携带管理员 `elysia_session` Cookie 访问；③ 卸载插件 | ① 非法路径 100% 抛出 `WEBUI_PUBLIC_PATH_FORBIDDEN`；② 子应用内读取不到管理员 `principal` 与 `elysia_session` 上下文，独立只读令牌校验生效；③ 卸载后 `/overlay/*` 返回 `404` 且既有只读 WS 立即被服务端关闭。 |
+| **T-441-10** | **`broadcastVolatile` 零 `seq` 污染与 Drop-Oldest 背压** | 连接 2 个 WS 客户端（A 订阅 `audio.levels`、B 未订阅），以 30Hz 连续广播 3000 帧易失电平，期间对 A 模拟写缓冲拥塞 | 全局 `currentSeq` 增量严格为 `0`、`EventSeqRingBuffer` 历史 `delta` 帧零丢失；B 收到 `0` 帧 `volatile`；A 触发 Drop-Oldest 仅收到最新帧且控制面 `delta` 推送无断连、无阻塞。 |
 
 ---
 
@@ -668,3 +732,5 @@ export type WebuiConfig = z.infer<typeof WebuiConfigSchema>
 - 运维与部署：[451 · CLI 唯一入口、轻量双进程守护、可观测性与部署](../ops/451-cli-daemon-and-observability.md)
 - 痛点溯源：[02 · Koishi 六大痛点源码级复盘与根治方案](../../00-overview/02-koishi-pain-points.md)
 - 配置与密钥：[22 · JSONC 配置契约、热更分级与密钥管理](../../20-conventions/22-config-and-secrets.md)
+- OBS 叠加层与导播台实践：[66 · 直播间认知编排、OBS 叠加层与导播台插件](../../60-vtuber-plugins/66-plugin-live-studio.md)
+- 30Hz 易失电平流消费者：[62 · 双总线音频播放器插件](../../60-vtuber-plugins/62-plugin-audio.md)

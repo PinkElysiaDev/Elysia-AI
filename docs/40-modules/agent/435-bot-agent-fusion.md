@@ -65,14 +65,16 @@ flowchart TB
 - **策略向下收窄**：如果 `Deployment` 禁用了 `shell.exec` 或设置了更低的风险审批门槛，任何 `Channel` 或 `Session` 配置都**绝对不能**把它重新放开；
 - **审计向上冒泡**：每次工具调用、审批决策、Token 账单都携带完整四层坐标 `(deploymentId, botId, channelId, sessionId)`，WebUI 可以按单会话、单群、单 Bot 或全局任意维度一键聚合账单与安全审计。
 
-### 3.2 群聊预处理闸门（触发 → 旁听 → 防抖 → 运行中策略）
+### 3.2 群聊预处理闸门（触发 → 旁听 → 防抖 → 运行中策略 → 委派接管）
 
-`ctx.fusion` 在 `ctx.runtime.middleware` 的 `MiddlewareOrder.FUSION (500)` 槽位接入（同时在 `PREPROCESS (-50)` 槽位挂载轻量旁听采样器），让每条未命中传统精确指令的群消息依次穿过四重闸门：
+`ctx.fusion` 在 `ctx.runtime.middleware` 的 `MiddlewareOrder.FUSION (500)` 槽位接入（同时在 `PREPROCESS (-50)` 槽位挂载轻量旁听采样器），让每条未命中传统精确指令与专用前置编排器的群消息依次穿过四重闸门：
 
 ```mermaid
 flowchart LR
     MSG["InboundSession\n(已过 Filter AST 与防自环)"] --> AMB["1. Ambient Context 旁听采样\n写入 per-(platform,channelId) 环形缓冲\n(脱敏/有界/零DB写入)"]
-    AMB --> TRIG{"2. 触发判定闸门\n私聊 / @Bot / 昵称 / 引用Bot / 关键词?"}
+    AMB --> DEL{"0. 专用编排接管检查\n490 槽位已 return handled()\n或频道 mode === 'delegated'?"}
+    DEL -->|"已委派/已接管"| SKIP["ctx.fusion 自动跳过\n(零重复 submitTurn，仅保留可选旁听)"]
+    DEL -->|"mode === 'standard'"| TRIG{"2. 触发判定闸门\n私聊 / @Bot / 昵称 / 引用Bot / 关键词?"}
     TRIG -->|"未触发"| DONE["放行/结束 (零LLM成本)"]
     TRIG -->|"已触发"| DEB["3. 短句防抖合批\n800ms~1500ms 滑动窗口\n合并同用户连发碎句"]
     DEB --> BUSY{"4. 目标会话是否\n已有活跃 Turn?"}
@@ -91,6 +93,19 @@ flowchart LR
    - `followup`（默认）：写入 `ctx.agent` Durable Inbox（`next-turn`），向用户发送或更新单向秩 `waiting(0)` 排队提示；
    - `steer`：仅当发送者是**当前 Turn 发起人或群/全局管理员**且带有转向意图/指令时，以 `inboxMode: 'steer'` 写入 `next-step` 插队转向；普通成员尝试 `steer` 自动降级为 `followup`；
    - `busy_notice`：适用于高并发大群防积压，直接用 `ctx.i18n` 回复“正在处理上一位群友的请求，请稍后再试”。
+
+#### 高密度/专用平台编排器接管机制（Delegated Mode · 双保险零双触发）
+
+常规 IM 群聊的“单用户短句防抖 + `@Bot` 唤醒”模式并不适用于弹幕每秒刷屏数十条的高密度直播间等专用场景；若同一入站消息同时被专用编排插件（如 [66-plugin-live-studio.md](../../60-vtuber-plugins/66-plugin-live-studio.md)）和常规 `ctx.fusion` 各自提交一次 `ctx.agent.submitTurn(...)`，就会造成**灾难性的双触发 LLM 回复与翻倍 Token 账单**。为此 `ctx.fusion` 确立**双保险接管契约**：
+
+1. **第一道保险：洋葱管线前置槽位拦截（`MiddlewareOrder.FUSION - 10` = `490`）**：
+   - `ctx.fusion` 固定挂载于 `MiddlewareOrder.FUSION (500)` 槽位；
+   - 任何专用领域编排插件（例如直播间的 `InstantRuleEngine` + `AdaptiveBatcher`）应将其入站编排中间件挂载在 **`MiddlewareOrder.FUSION - 10 (490)`** 槽位——既位于传统确定性指令（`COMMANDS = 100`，如 `/点歌`）与常规业务（`BUSINESS = 200`）之后，又严格先于常规 `ctx.fusion (500)`；
+   - 专用插件完成规则答谢或送入自有攒批队列后**显式 `return handled()`**，洋葱管线立即终结，`ctx.fusion (500)` 自动跳过，绝不重复提交 Turn。
+2. **第二道保险：声明式 `mode: 'standard' | 'delegated'` 配置委派**：
+   - 在 `ChannelFusionProfile` 与全局 `BotAgentFusionConfigSchema`（含按平台声明的 `delegatedPlatforms`）中提供 `mode: 'standard' | 'delegated'`（默认 `'standard'`）；
+   - 当频道或所属平台解析为 **`'delegated'`** 模式时，`ctx.fusion` 在 `order = 500` 槽位**直接放行、永不主动发起 `submitTurn`**，仅按 `ambientBufferEnabled` 可选保留只读旁听采样（或完全交由专用插件管理）；
+   - **双保险价值**：即便专用插件在 L1 热重载的瞬时窗口尚未挂回 `490` 槽位，或插件某条分支漏写了 `return handled()`，`delegated` 频道也**绝不会意外回落到常规群聊防抖逐条触发 LLM**，同时仍可继续无感享受融合层的 `tools/pre-execute` 权限守卫、Command ↔ Tool 桥接与 `StreamHub` 观测能力。
 
 ### 3.3 多主体安全防注入：结构化元头与“归因 ≠ 授权”
 
@@ -161,6 +176,16 @@ import type { Disposable } from '@elysia-ai/kernel'
 import type { ChannelTarget, Element } from '@elysia-ai/protocol'
 import type { InboundSession } from '@elysia-ai/runtime'
 
+export const FusionOrchestrationMode = {
+  /** 常规群聊/私聊融合模式：由 ctx.fusion 负责触发、防抖合批与 submitTurn */
+  STANDARD: 'standard',
+  /** 委派接管模式：ctx.fusion 放弃主动 submitTurn（仅可选保留旁听），完全交由专用编排插件（如 490 槽位）管理 */
+  DELEGATED: 'delegated',
+} as const
+
+export type FusionOrchestrationMode =
+  (typeof FusionOrchestrationMode)[keyof typeof FusionOrchestrationMode]
+
 export const ConversationRoutingMode = {
   DIRECT: 'direct',
   CHANNEL_SHARED: 'channel_shared',
@@ -198,6 +223,8 @@ export interface AmbientMessageEntry {
 
 export interface ChannelFusionProfile {
   readonly target: ChannelTarget
+  /** 编排接管模式：'standard' 由 ctx.fusion 主导；'delegated' 交由专用插件（如 plugin-live-studio）接管，默认 'standard' */
+  readonly mode: FusionOrchestrationMode
   readonly routingMode: ConversationRoutingMode
   readonly autoForkOnQuote: boolean
   readonly triggerOnMention: boolean
@@ -255,6 +282,10 @@ export interface BotAgentFusionApi {
 import { z } from 'zod'
 
 export const BotAgentFusionConfigSchema = z.object({
+  /** 全局默认编排模式：'standard' 由 ctx.fusion 主导；'delegated' 仅保留旁听或完全交由专用编排插件接管 */
+  mode: z.enum(['standard', 'delegated']).default('standard'),
+  /** 平台级委派声明（如 ['bililive', 'bililive-open']），命中平台自动视作 delegated 模式，双保险杜绝双触发 */
+  delegatedPlatforms: z.array(z.string().min(1)).default([]),
   defaultRoutingMode: z
     .enum(['direct', 'channel_shared', 'thread_isolated', 'channel_per_user'])
     .default('channel_shared'),
@@ -357,6 +388,7 @@ await this.ctx.effect(async function* () {
 | **不可编辑平台长代码块跨段切分** | 语义分段器跟踪当前围栏状态（```` ``` ```` 或 `~~~` 及语言标签），强制在分片边界自动闭合并在下一片重开，保证前端渲染零破版。 |
 | **普通群友点击群内高危审批卡片的“批准”按钮** | `protocol/interaction` 回调先过 `ctx.identity` + `ctx.permissions.check(actor, 'agent:approval.resolve', scope)` 校验，无权限直接弹短暂拒绝提示，绝不调用 `resolveApproval`。 |
 | **旁听消息被撤回或编辑** | 监听 `protocol/message-updated` / `protocol/message-deleted`（通过融合层自身基础设施订阅），同步更新或抹除内存环形缓冲对应条目，不把已撤回内容泄露给 AI。 |
+| **专用编排插件与常规融合并存 / 热重载间隙** | 专用插件挂在 `MiddlewareOrder.FUSION - 10 (490)` 并在接管后 `return handled()`；叠加频道/平台配置 `mode: 'delegated'`，即使专用插件 L1 重载期间常规 `ctx.fusion (500)` 也不会意外回落提交重复 Turn。 |
 
 ---
 
@@ -369,6 +401,7 @@ await this.ctx.effect(async function* () {
 5. **不可编辑平台代码块自动闭合切分测试**：向 `streamingEdit = false` 的 Mock OneBot 频道输出一段包含 2500 字符 TypeScript 代码块的回复（`chunkMaxChars = 1000`）；验证发出 3 条有序分片，每条分片内的 ```` ```ts ```` 与 ```` ``` ```` 均成对完整闭合。
 6. **Command ↔ Tool 双向桥接测试**：注册带 `exposeAsTool: true` 与权限 `cmd:weather` 的指令 `weather`（未显式声明 `toolName`）以及显式声明 `toolName: 'scheduler.create_reminder'` 的指令；验证 `ctx.agent` 经 `ToolSearch` 可分别发现并调用 `cmd__weather` 与 `scheduler.create_reminder`，且无权限用户触发 Agent 调用时被同一套 `ctx.permissions` 策略拦截。
 7. **跨端审批卡片同步撤回 + 去重测试**：群聊中触发高危工具审批，群内与 WebUI 同时收到待审批卡片；管理员在 WebUI 批准后，断言 `agent/approval-resolved` 驱动群内审批卡片同步更新为“已批准”且移除/禁用操作按钮；再次点击群内按钮返回“已处理”。
+8. **Delegated Mode 双保险零双触发测试**：在 `order = MiddlewareOrder.FUSION - 10 (490)` 注册模拟直播编排插件（接管后 `return handled()`），同时为目标频道设置 `mode: 'delegated'`；验证：① 正常弹幕入站仅由专用插件处理，常规 `ctx.fusion` 提交计数严格为 `0`；② 卸载或热重载该 `490` 槽位插件期间再发送弹幕，`delegated` 频道仍被 `ctx.fusion` 静默跳过，不会意外触发普通群聊 LLM 回复，且 `order = 100` 确定性指令不受影响。
 
 ---
 
@@ -393,4 +426,5 @@ await this.ctx.effect(async function* () {
 - 会话日志与记忆：[432 · 事件溯源会话日志、崩溃恢复、三级压缩与四维记忆](./432-session-log-and-memory.md)
 - 五闸工具与审批：[433 · 五闸工具管道、异步审批经纪与可选 OS 沙箱](./433-tools-security-and-sandbox.md)
 - 事件与管线约定：[21-events-and-pipeline.md](../../20-conventions/21-events-and-pipeline.md)
+- 直播专用编排插件：[66 · 直播间认知编排、OBS 叠加层与导播台插件](../../60-vtuber-plugins/66-plugin-live-studio.md)
 - 总体系统架构：[10-system-architecture.md](../../10-architecture/10-system-architecture.md)

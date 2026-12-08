@@ -44,9 +44,16 @@
     ├── exports/                      # [层 4] 会话无损归档导出（.jsonl / .jsonl.gz）
     │   └── 2026-12/
     │       └── <session_id>.jsonl.gz
-    └── logs/                         # [层 4] 结构化 NDJSON 滚动日志
-        └── elysia-2026-12-08.ndjson
+    ├── logs/                         # [层 4] 结构化 NDJSON 滚动日志
+    │   └── elysia-2026-12-08.ndjson
+    ├── cache/                        # [层 4·可选插件] 官方媒体/直播插件缓存根目录
+    │   └── tts/                      # @elysia-ai/plugin-tts 句级合成音频磁盘 LRU 缓存
+    ├── models/                       # [层 4·可选插件] @elysia-ai/plugin-live2d 模型白名单目录（防路径逃逸）
+    ├── jukebox/                      # [层 4·可选插件] @elysia-ai/plugin-jukebox 原子导出（now-playing.txt/.json）
+    └── music/                        # [层 4·可选插件] @elysia-ai/plugin-jukebox 本地曲库白名单目录
 ```
+
+> **按需创建说明**：上述 `data/cache/tts/`、`data/models/`、`data/jukebox/`、`data/music/` 属于官方媒体/直播 L6 插件标准子目录，仅在启用对应插件时按需初始化，普通 IM Bot 部署不会产生冗余空目录。
 
 ### 2.3 关键设计细则
 
@@ -112,6 +119,20 @@ Elysia-AI **明确拒绝** ORM 式的隐式 `auto-sync`（根据代码模型自�
 1. **强制双下划线表名前缀**：所有表名与索引名必须以 `<plugin_short_name>__`（如 `rss__feeds`、`rss__items`、`idx_rss__items_pub`）开头；`plugin_short_name` 仅允许匹配 `/^[a-z][a-z0-9_]{1,31}$/`，且不可为 `core`、`agent`、`elysia`、`sqlite` 等保留前缀。
 2. **运行时白名单校验**：传给插件迁移器的 `PluginMigrationContext` 会对新建/修改的表名与索引名做严格前缀断言；试图 `CREATE / ALTER / DROP` 核心 12 张表或其他插件表的迁移会**直接抛错拒绝执行**。
 3. **独立迁移命名空间**：插件迁移记录写入 `schema_migrations` 时，自动绑定 `scope = 'plugin:<plugin_short_name>'`，与 `'core'` 互不干扰。
+4. **严禁跨写入域建物理外键**：插件可在**自身 Scope 的多张表内部**使用物理外键（例如 `bililive__event_log.session_id → bililive__sessions.id`），但引用核心 12 张表（如 `users.id`）或其他插件的表（如 `jukebox__play_history.live_session_id → bililive__sessions.id`）时，**严禁声明跨写入域的物理 `REFERENCES` 外键**，统一以逻辑 ID 关联，确保任意单个插件独立启停、重载或卸载时不引发跨表级联破坏。
+
+#### 官方标杆范例：B 站直播 Vtuber 套件（4 个迁移 Scope，共 11 张表）
+
+官方 [B 站直播 Vtuber 插件套件](../60-vtuber-plugins/60-vtuber-suite-overview.md) 是双下划线物理隔离与“严禁跨写入域建物理外键”的标准落地示范——**0 修改核心 12 表**，全部 11 张直播专属表兼顾 SQLite WAL 与 PostgreSQL 16+ 双库兼容：
+
+| 迁移 Scope | 唯一写入属主插件 | 专属表清单 | 表数 | 跨写入域隔离要点 |
+|---|---|---|---|---|
+| `plugin:bililive` | `@elysia-ai/adapter-bililive` | `bililive__sessions`、`bililive__viewer_stats`、`bililive__event_log` | 3 | `viewer_stats.user_id` 仅逻辑引用核心 `users.id`（严禁建物理外键），身份统一经 `ctx.identity` 写入 |
+| `plugin:jukebox` | `@elysia-ai/plugin-jukebox` | `jukebox__queue`、`jukebox__playlists`、`jukebox__playlist_items`、`jukebox__play_history`、`jukebox__blocks` | 5 | `play_history.live_session_id` 仅逻辑引用 `bililive__sessions.id`（严禁跨 Scope 建物理外键） |
+| `plugin:tts` | `@elysia-ai/plugin-tts` | `tts__channels` | 1 | 鉴权字段仅存 `${secret:tts.<id>}` 引用，明文密钥永不落库 |
+| `plugin:live_studio` | `@elysia-ai/plugin-live-studio` | `live_studio__instant_rules`、`live_studio__overlay_tokens` | 2 | 会话与长期记忆直接复用核心 `agent_sessions` / `agent_events` / `agent_memories`，零重复建表 |
+
+> **零表克制示范**：同套件的 `@elysia-ai/plugin-audio` 与 `@elysia-ai/plugin-live2d` 遵循前述黄金原则建 **0 张表**（静态偏好存 `elysia.config.json`，运行态由内存与执行器同步）。
 
 ### 3.4 前进优先（Expand & Contract）零破坏演进策略
 
@@ -307,3 +328,4 @@ export interface CacheInvalidationBus {
   - [错误、日志与编码规范](../20-conventions/23-errors-logging-and-style.md)
   - [子模块分页总索引](../40-modules/40-index.md)
   - [测试策略与质量门禁](../50-engineering/50-testing-and-quality.md)
+  - [B 站直播 Vtuber 官方插件套件总览](../60-vtuber-plugins/60-vtuber-suite-overview.md)

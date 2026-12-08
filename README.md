@@ -53,6 +53,7 @@
 | **数据** | `docs/30-data/` | 12 张核心数据库表全量 DDL（SQLite/PG）、四分存储模型、迁移与一致性策略 | [数据库表结构 DDL](docs/30-data/30-database-schema.md) |
 | **子模块分页** | `docs/40-modules/` | **19 份独立子模块规范**，覆盖 `kernel / protocol / runtime / agent / webui / ops` 六大域 | [子模块分页总索引](docs/40-modules/40-index.md) |
 | **工程与路线** | `docs/50-engineering/` | 分层测试策略、质量门禁、垂直切片路线图（Phase 1→3）与核心风险登记 | [测试策略与质量门禁](docs/50-engineering/50-testing-and-quality.md) |
+| **B 站直播套件** | `docs/60-vtuber-plugins/` | 6 个官方 L6 直播插件（B 站三模适配器、双总线音频、Live2D、点歌台、TTS、导播台/OBS）+ 2 个 C++ 原生执行器 | [B 站直播插件套件总览](docs/60-vtuber-plugins/60-vtuber-suite-overview.md) |
 
 ---
 
@@ -61,6 +62,7 @@
 - **评估者 / 架构师**：[01-项目定位与设计理念](docs/00-overview/01-vision-and-positioning.md) → [02-Koishi 六痛点根治](docs/00-overview/02-koishi-pain-points.md) → [10-总体系统架构](docs/10-architecture/10-system-architecture.md) → [11-技术选型](docs/10-architecture/11-tech-stack.md)
 - **框架实现工程师**：[12-仓库与文件结构](docs/10-architecture/12-repo-and-file-structure.md) → [13-全链路生命周期](docs/10-architecture/13-lifecycle.md) → [30-数据库表结构](docs/30-data/30-database-schema.md) → [51-路线图与风险](docs/50-engineering/51-roadmap-and-risks.md) → 按需进入 [40-子模块索引](docs/40-modules/40-index.md)
 - **插件 / 适配器开发者**：[20-插件契约与核心服务](docs/20-conventions/20-plugin-and-service-api.md) → [21-事件与管线](docs/20-conventions/21-events-and-pipeline.md) → [22-配置与密钥](docs/20-conventions/22-config-and-secrets.md) → [23-错误、日志与编码规范](docs/20-conventions/23-errors-logging-and-style.md)
+- **B 站直播 / Vtuber 插件开发者**：[60-B 站直播插件套件总览](docs/60-vtuber-plugins/60-vtuber-suite-overview.md) → [61-B 站三模适配器](docs/60-vtuber-plugins/61-adapter-bililive.md) → [62-双总线音频](docs/60-vtuber-plugins/62-plugin-audio.md) / [63-Live2D](docs/60-vtuber-plugins/63-plugin-live2d.md) / [64-点歌台](docs/60-vtuber-plugins/64-plugin-jukebox.md) / [65-TTS](docs/60-vtuber-plugins/65-plugin-tts.md) / [66-导播台与 OBS](docs/60-vtuber-plugins/66-plugin-live-studio.md)
 
 ---
 

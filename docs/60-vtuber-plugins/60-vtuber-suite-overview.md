@@ -1,0 +1,138 @@
+# 60 · B 站直播 Vtuber 官方插件套件总览（Bilibili Live Plugin Suite）
+
+> **一句话定位**：本套件不是另一套独立框架，而是建立在 **Elysia-AI（L0–L5 统一底座）** 之上的 **6 个标准 L6 官方插件 + 2 个 C++ 原生执行器**——把 B 站直播接入、双通道混音播放、Live2D 桌面渲染、多音源点歌台、多通道 TTS 与高密度直播认知/OBS 叠加层拆解为可按需自由拼装的乐高积木。
+
+---
+
+## 一、大白话理解：为什么做成“插件合集”而不是独立框架？
+
+很多直播 Bot 项目（以及早期 Koishi 独立直播尝试）容易陷入“为了直播重新造一套 LLM、记忆、权限、配置热更和 WebUI”的陷阱。在 **Elysia-AI** 中，所有通用底座能力已经一次做到极致：
+
+- **配置热更新、密钥保险箱、插件生命周期** → 直接用 `ctx.config`、`ctx.loader`、`ctx.effect`；
+- **跨平台用户身份归并** → 直接用 `ctx.identity`（`users` + `identities`）；
+- **弹幕指令与 Agent 工具单一真相源** → 直接用 `ctx.commands`（`exposeAsTool: true`）与 `ctx.fusion`；
+- **LLM 流式推理、事件溯源、长期记忆、MCP 与安全护栏** → 直接用 `ctx.llm`、`ctx.agent`（`agent_sessions` / `agent_events` / `agent_memories`）；
+- **Kysely 数据库（SQLite WAL / PostgreSQL）** → 插件按 `<plugin_short_name>__<table>` 独立迁移，绝不污染 12 张核心表；
+- **React 19 常驻控制平面** → 直接通过 `ctx.webui` 挂载 RPC、SlotCore 视图与 OBS 只读路由。
+
+> **跨平台联动红利**：同一实例可以同时挂载 **B 站直播间** 与 **QQ / Telegram / Discord 粉丝群**。粉丝通过 `ctx.identity` 绑定账号后，在 QQ 群里和 AI 聊过的梗、设定的称呼、拥有的房管权限，晚上开播到直播间发弹幕时 AI 能直接无感承接。
+
+---
+
+## 二、套件组成与分层拓扑（6 个 L6 插件 + 2 个原生执行器）
+
+```mermaid
+flowchart TB
+  subgraph NATIVE["native/ · C++20 跨平台原生执行器（仅执行、无状态）"]
+    EX_A["native/audio-executor\n(elysia-audio-executor :19277)\nminiaudio 双总线混音 + 30Hz 电平"]
+    EX_L["native/live2d-executor\n(elysia-live2d-executor :19276)\nCubism SDK · D3D11/Metal/OpenGL"]
+  end
+
+  subgraph L6_VTUBER["plugins/ · L6 B 站直播官方插件套件（全部零侵入核心）"]
+    P_BILI["@elysia-ai/adapter-bililive\n服务键: ctx.bililive\nopen/hybrid/web 三模 + 直播事件"]
+    P_AUD["@elysia-ai/plugin-audio\n服务键: ctx.audio\n双总线播放/闪避 + 30Hz 电平流"]
+    P_L2D["@elysia-ai/plugin-live2d\n服务键: ctx.live2d\n模型/表情/动作/换装/口型同步"]
+    P_TTS["@elysia-ai/plugin-tts\n服务键: ctx.tts\n多通道 HTTP/流式合成 + 语音队列"]
+    P_JUK["@elysia-ai/plugin-jukebox\n服务键: ctx.jukebox\n6 音源点歌/歌单/历史/黑名单"]
+    P_STU["@elysia-ai/plugin-live-studio\n服务键: ctx.liveStudio\n即时规则 · 攒批认知 · OBS Overlay · 导播台"]
+  end
+
+  subgraph CORE["L0–L5 Elysia-AI 核心底座（零修改）"]
+    C_PROTO["ctx.protocol / ctx.runtime\nctx.commands / ctx.identity / ctx.permissions"]
+    C_AGENT["ctx.llm / ctx.agent / ctx.fusion\nagent_sessions · agent_events · agent_memories"]
+    C_DB["ctx.db (Kysely SQLite/PG)"]
+    C_UI["ctx.webui (Hono/WS + React 19 Studio)"]
+  end
+
+  P_AUD <-->|"WS JSON-RPC 2.0"| EX_A
+  P_L2D <-->|"WS JSON-RPC 2.0"| EX_L
+  P_L2D -.->|"可选订阅 30Hz 电平口型同步"| P_AUD
+  P_TTS -->|"voice 总线"| P_AUD
+  P_JUK -->|"music 总线"| P_AUD
+  P_STU -.->|"可选编排"| P_BILI
+  P_STU -.->|"可选表达"| P_L2D
+  P_STU -.->|"可选播报"| P_TTS
+  P_STU -.->|"可选联动"| P_JUK
+
+  P_BILI --> C_PROTO
+  P_BILI --> C_DB
+  P_JUK --> C_PROTO
+  P_JUK --> C_DB
+  P_TTS --> C_DB
+  P_STU --> C_AGENT
+  P_STU --> C_DB
+  P_STU -.->|"可选注册公开应用/Slot/MCP App"| C_UI
+```
+
+### 2.1 六大插件职责与文档导航
+
+| # | npm 包名 | 目录 | 暴露服务键 | 强依赖（`inject`） | 可选探测（`ctx.get(..., true)`） | 专属设计文档 |
+|---|---|---|---|---|---|---|
+| 1 | `@elysia-ai/adapter-bililive` | `plugins/adapter-bililive/` | `ctx.bililive` | `['protocol', 'identity', 'db']` | `webui` | [61-adapter-bililive.md](./61-adapter-bililive.md) |
+| 2 | `@elysia-ai/plugin-audio` | `plugins/plugin-audio/` | `ctx.audio` | `['config']` | `webui` | [62-plugin-audio.md](./62-plugin-audio.md) |
+| 3 | `@elysia-ai/plugin-live2d` | `plugins/plugin-live2d/` | `ctx.live2d` | `['config']` | `audio`、`commands`、`agent`、`webui` | [63-plugin-live2d.md](./63-plugin-live2d.md) |
+| 4 | `@elysia-ai/plugin-jukebox` | `plugins/plugin-jukebox/` | `ctx.jukebox` | `['audio', 'commands', 'permissions', 'identity', 'db']` | `bililive`、`agent`、`webui` | [64-plugin-jukebox.md](./64-plugin-jukebox.md) |
+| 5 | `@elysia-ai/plugin-tts` | `plugins/plugin-tts/` | `ctx.tts` | `['audio', 'db']` | `commands`、`agent`、`webui` | [65-plugin-tts.md](./65-plugin-tts.md) |
+| 6 | `@elysia-ai/plugin-live-studio` | `plugins/plugin-live-studio/` | `ctx.liveStudio` | `['runtime', 'db']` | `bililive`、`agent`、`fusion`、`audio`、`live2d`、`tts`、`jukebox`、`webui` | [66-plugin-live-studio.md](./66-plugin-live-studio.md) |
+
+---
+
+## 三、按需拼装组合矩阵（告别“全家桶绑架”）
+
+每个插件均遵循 Elysia-AI 的**二值化依赖注入**（详见 [20-plugin-and-service-api.md](../20-conventions/20-plugin-and-service-api.md)），用户只需在 `elysia.config.json` 中启用真正需要的积木：
+
+| 典型用户场景 | 需启用的插件组合 | 是否需要 LLM / Agent | 是否需要 C++ 执行器 |
+|---|---|---|---|
+| **纯 B 站弹幕机器人 / 场控** | `adapter-bililive` | 可选 | 不需要 |
+| **独立 B 站直播点歌台** | `adapter-bililive` + `plugin-audio` + `plugin-jukebox` | 不需要 | 仅 `audio-executor` |
+| **多平台语音播报（QQ/TG/B 站通用）** | `plugin-audio` + `plugin-tts`（+ 任意平台适配器） | 可选 | 仅 `audio-executor` |
+| **纯桌面 Live2D 形象 + 音频口型** | `plugin-audio` + `plugin-live2d` | 不需要 | 两个执行器 |
+| **完整 AI Vtuber 直播工作站** | 全部 6 个插件 + LLM Provider 插件 | 需要（`ctx.agent`） | 两个执行器 |
+
+---
+
+## 四、统一数据库与技术栈约束
+
+### 4.1 数据库：Kysely 单一底座 + 插件表双下划线物理隔离
+
+本套件 **0 修改、0 新增** Elysia-AI 的 12 张核心表（[30-database-schema.md](../30-data/30-database-schema.md)）：
+- 对话、工具轨迹与长期记忆 100% 复用核心 `agent_sessions`、`agent_events`、`agent_memories`；
+- 自然人身份与跨平台绑定 100% 复用核心 `users`、`identities`（经 `ctx.identity` 访问）；
+- WebUI 鉴权与配对 100% 复用 `data/webui-auth.json`（不落库、不破坏红线 3）。
+
+直播领域独有的 **11 张插件表**全部通过 `ctx.db.registerPluginMigrations(shortName, migrations)` 注册，严格遵守 [31-storage-and-migrations.md](../30-data/31-storage-and-migrations.md) 的 `<plugin_short_name>__<table>` 命名规范、单一写入属主（红线 6）以及 **SQLite WAL + PostgreSQL 16+ 双库兼容**：
+
+| 迁移 Scope | 唯一写入属主插件 | 表清单 | 表数 |
+|---|---|---|---|
+| `plugin:bililive` | `@elysia-ai/adapter-bililive` | `bililive__sessions`、`bililive__viewer_stats`、`bililive__event_log` | 3 |
+| `plugin:jukebox` | `@elysia-ai/plugin-jukebox` | `jukebox__queue`、`jukebox__playlists`、`jukebox__playlist_items`、`jukebox__play_history`、`jukebox__blocks` | 5 |
+| `plugin:tts` | `@elysia-ai/plugin-tts` | `tts__channels` | 1 |
+| `plugin:live_studio` | `@elysia-ai/plugin-live-studio` | `live_studio__instant_rules`、`live_studio__overlay_tokens` | 2 |
+| — | `@elysia-ai/plugin-audio` / `@elysia-ai/plugin-live2d` | **0 张表**（纯静态配置 + 运行态内存/执行器同步） | 0 |
+
+> **跨插件逻辑引用铁律**：例如 `jukebox__play_history.live_session_id` 引用 `bililive__sessions.id`、或 `bililive__viewer_stats.user_id` 关联核心 `users.id` 时，**严禁跨写入域添加物理外键 `REFERENCES`**，保持松耦合，确保任意单个插件独立启停或卸载时不引发跨表级联破坏。
+
+### 4.2 前端与交互：统一 React 19 + 无卡片 Studio 美学
+
+- 控制台扩展全部运行在 `@elysia-ai/webui-client`（**React 19 + Vite 7 + TanStack Query + Zustand + Tailwind CSS v4 + Base UI/Radix + `motion/react`**）之上；
+- 简单配置与指标面板走 **Zod v4 → JSON Schema + UI Hints**（零前端代码）；
+- 富交互工作区（实时弹幕流、点歌台拖拽队列、Live2D 舞台控制、TTS 试听与 30Hz 音频电平条）走 **`SlotCore` + MCP Apps 沙箱 `iframe`**（详见 [442-frontend-and-extensions.md](../40-modules/webui/442-frontend-and-extensions.md)）；
+- OBS 浏览器源（弹幕/字幕/点歌/状态 4 个 Overlay）由 `plugin-live-studio` 经 **`ctx.webui.registerPublicApp('/overlay', ...)`** 托管为独立 React 19 静态轻页 + 只读令牌自鉴权（对齐 [441-control-plane-and-rpc.md](../40-modules/webui/441-control-plane-and-rpc.md) 的公开/自鉴权渲染端点规范，严守管理端 `/api/ext/<pluginId>` 路由隔离红线并彻底隔离管理会话 Cookie）。
+
+### 4.3 架构红线一致性
+
+全部 6 个插件 100% 遵守 Elysia-AI 的 6 条 CI 门禁红线与编码约定（[12-repo-and-file-structure.md](../10-architecture/12-repo-and-file-structure.md)、[23-errors-logging-and-style.md](../20-conventions/23-errors-logging-and-style.md)）：
+1. 严禁直接 `import 'cordis'`（统一从 `@elysia-ai/kernel` 导入）；
+2. 严禁 `enum` / 装饰器 / 构造函数参数属性（严格 `erasableSyntaxOnly: true`）；
+3. Zod v4 嵌套对象默认值一律使用 `.prefault({})`，严禁 `.default({})`；
+4. Cordis 事件订阅一律精确字符串键数组，严禁任何通配符 `*`；
+5. 密钥（B 站身份码/Cookie/AccessKey、TTS API Key、执行器令牌）一律通过 `${secret:...}` 注入并脱敏，严禁明文落库或写回日志。
+
+---
+
+## 五、关联文档
+
+- 总体系统架构与六层红线：[10-system-architecture.md](../10-architecture/10-system-architecture.md)、[12-repo-and-file-structure.md](../10-architecture/12-repo-and-file-structure.md)
+- 插件契约与核心服务登记表：[20-plugin-and-service-api.md](../20-conventions/20-plugin-and-service-api.md)、[21-events-and-pipeline.md](../20-conventions/21-events-and-pipeline.md)
+- 数据库双下划线隔离规范：[31-storage-and-migrations.md](../30-data/31-storage-and-migrations.md)
+- 路线图中的并行扩展轨道：[51-roadmap-and-risks.md](../50-engineering/51-roadmap-and-risks.md)

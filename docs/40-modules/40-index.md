@@ -185,9 +185,18 @@ flowchart TB
 
 ---
 
+## 四、延伸阅读：L6 官方垂直插件套件
+
+本目录（`docs/40-modules/`）的 **19 份子模块分页**专指 Elysia-AI 的 **L0–L5 核心架构**（及 `451` 标准 CLI 运维入口），旨在保持核心底座规范的边界清晰与低熵。基于 L0–L5 统一底座构建的大型 L6 垂直领域官方插件套件均独立成章沉淀于专属目录，按需查阅、按需启用，绝不反向侵入核心包：
+
+- **B 站直播 Vtuber 官方插件套件（`docs/60-vtuber-plugins/`）**：详见总览 [60-vtuber-suite-overview.md](../60-vtuber-plugins/60-vtuber-suite-overview.md)——包含 `adapter-bililive`、`plugin-audio`、`plugin-live2d`、`plugin-jukebox`、`plugin-tts`、`plugin-live-studio` 6 个零侵入 L6 官方插件、11 张双下划线物理隔离插件表，以及 2 个无状态 C++20 原生执行器（`native/`）。
+
+---
+
 ## 关联文档
 
 - 架构全景与六层边界：[10-system-architecture.md](../10-architecture/10-system-architecture.md)、[12-repo-and-file-structure.md](../10-architecture/12-repo-and-file-structure.md)
 - 全链路生命周期：[13-lifecycle.md](../10-architecture/13-lifecycle.md)
 - 强制工程契约：[20-plugin-and-service-api.md](../20-conventions/20-plugin-and-service-api.md)、[21-events-and-pipeline.md](../20-conventions/21-events-and-pipeline.md)、[22-config-and-secrets.md](../20-conventions/22-config-and-secrets.md)、[23-errors-logging-and-style.md](../20-conventions/23-errors-logging-and-style.md)
 - 数据库与存储：[30-database-schema.md](../30-data/30-database-schema.md)、[31-storage-and-migrations.md](../30-data/31-storage-and-migrations.md)
+- L6 官方垂直插件套件（B 站直播 Vtuber）：[60-vtuber-suite-overview.md](../60-vtuber-plugins/60-vtuber-suite-overview.md)

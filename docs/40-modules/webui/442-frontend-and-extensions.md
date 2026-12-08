@@ -27,7 +27,7 @@
 | **npm 包名** | `@elysia-ai/webui-client`（仓库路径：`packages/webui-client/`） |
 | **运行环境** | 纯浏览器 ESM SPA（构建产物由 `@elysia-ai/webui` 通过 `@hono/node-server/serve-static` 静态托管） |
 | **跨包导入铁律** | **零 Node / 服务端包运行时导入！** 仅允许通过 `import type` 从 `@elysia-ai/webui/contracts` 导入前后端共享 DTO、RPC 契约与 WS 帧类型（符合 `verbatimModuleSyntax: true`）。 |
-| **前端核心技术栈** | **React 19** + **Vite 7** + **TanStack Query v5**（服务端状态）+ **Zustand v5**（客户端 UI 与高频 WS 实时切片）+ **Tailwind CSS v4** + **Radix / Base UI** 无障碍原语（严禁手写 Dialog、Popover、Select、Tabs、Tooltip 等重型基础交互轮子） |
+| **前端核心技术栈** | **React 19** + **Vite 7** + **TanStack Query v5**（服务端状态）+ **Zustand v5**（客户端 UI 与高频 WS 实时切片）+ **Tailwind CSS v4** + **Radix / Base UI** 无障碍原语 + **`motion/react`**（物理弹簧与布局动效）+ **`@tanstack/react-virtual`**（万级日志/弹幕虚拟滚动） |
 | **前端路由** | 轻量类型安全路由（TanStack Router 或 React Router 声明式路由），支持 `basePath` 子路径部署 |
 
 ### 2.2 严格杜绝“双份真相”的状态边界
@@ -132,7 +132,15 @@ flowchart TB
 3. 对 `single` / `chain` 插槽自动无缝切换至下一顺位降级组件（确保审批、输入等核心交互永不卡死）；对 `list` / `keyed` 插槽渲染轻量内联错误提示卡并提供“重试渲染”按钮；
 4. 只有当该插件更新前端资产产生新 `versionHash` 或管理员手动点击“重试”时，才解除退位，彻底防止无限报错渲染死循环。
 
-### 3.4 五大核心工作台视图设计
+### 3.4 统一视觉与交互语言：现代无卡片 Studio 美学
+
+`@elysia-ai/webui-client` 以及全部官方插件工作区（含 [B 站直播套件](../../60-vtuber-plugins/66-plugin-live-studio.md)）统一采用**摒弃传统堆叠卡片（Non-Card / Borderless Studio）**的现代精致交互语言：
+
+- **全视口发丝线画布（Zero Card Nesting）**：废除粗重阴影与层层套娃的圆角卡片网格，改用通透的单一画布配合 `1px` 低对比度发丝线（Hairline Divider）与留白层级划分功能区，在高信息密度（实时日志、群规则、直播弹幕流）下依旧轻盈克制；
+- **有物理克制感的动效（`motion/react`）**：标签切换共享 `layoutId` 滑块、列表增删与侧滑 Inspector 抽屉使用阻尼弹簧过渡，尊重系统 `prefers-reduced-motion`；
+- **自然高效的交互原型**：全站常驻 `⌘K / Ctrl+K` 全局命令面板（直达页面/插件/直播快捷操作）、右侧非阻塞滑出式 **Inspector 抽屉**承载详情与表单编辑（不打断主列表上下文），以及默认支持浅色/深色双主题（Semantic CSS Tokens）。
+
+### 3.5 五大核心工作台视图设计
 
 #### 视图 1：仪表盘与诊断台（Dashboard & Diagnostics）
 - **无 DB 仍可排障**：完全依赖控制平面接口（`system.health`、`diagnostics.*`）与 WS `log.tail`；哪怕 P3 数据库连不上或迁移失败，打开首页即可一眼看到顶栏红灯提示、精确到 `file:line:column` 的错误卡片与一键跳转配置修复按钮；

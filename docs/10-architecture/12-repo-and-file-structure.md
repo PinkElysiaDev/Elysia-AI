@@ -154,7 +154,18 @@ Elysia-AI/
 │   ├── llm-anthropic/                    # @elysia-ai/llm-anthropic（首批：Anthropic Messages 协议）
 │   ├── llm-openai/                       # @elysia-ai/llm-openai（首批：OpenAI Responses / Chat 兼容网关）
 │   ├── tools-core/                       # @elysia-ai/tools-core（首批：基础安全工具集：时间/网页/记忆/定时等）
+│   ├── adapter-bililive/                 # @elysia-ai/adapter-bililive（B 站直播三模适配器 + 场次/流水）
+│   ├── plugin-audio/                     # @elysia-ai/plugin-audio（双总线音频混音器 + 30Hz 电平）
+│   ├── plugin-live2d/                    # @elysia-ai/plugin-live2d（Live2D 模型渲染、表情动作与口型同步）
+│   ├── plugin-jukebox/                   # @elysia-ai/plugin-jukebox（6 音源点歌台、歌单、历史与黑名单）
+│   ├── plugin-tts/                       # @elysia-ai/plugin-tts（多通道 HTTP/流式语音合成）
+│   ├── plugin-live-studio/               # @elysia-ai/plugin-live-studio（即时规则、攒批认知、OBS 叠加层与导播台）
 │   └── (后续扩展规划)                     # adapter-telegram / adapter-discord / adapter-lark / adapter-satori 轻量包装
+│
+├── native/                               # ═══ 可选 C++20 跨平台原生执行器（仅直播音频/Live2D 插件使用） ═══
+│   ├── common/                           # 共享 WS JSON-RPC 2.0、NativeWindow、miniaudio 与文本渲染抽象
+│   ├── audio-executor/                   # elysia-audio-executor（无窗口双总线播放器，默认 :19277）
+│   └── live2d-executor/                  # elysia-live2d-executor（Cubism SDK 透明渲染窗口，默认 :19276）
 │
 └── apps/                                 # ═══ L6 · 用户应用 ═══
     ├── cli/                              # @elysia-ai/cli（唯一 CLI 入口 + 双进程轻量守护，处理退出码 51）
@@ -193,7 +204,8 @@ Elysia-AI/
 | **应用 (2/2)** | `apps/starter` | `@elysia-ai/starter` | L6 | 开箱即用零代码模板工程，内置带注释 `elysia.config.json` 与示例 `skills/`，3 分钟启动完整 Bot+Agent |
 
 > **后续官方插件规划**（复用完全相同的 L6 插件契约，不改动 L0~L5 任何核心包）：
-> `@elysia-ai/adapter-telegram`、`@elysia-ai/adapter-discord`、`@elysia-ai/adapter-lark`；Satori 联邦客户端+服务端核心实现内置于 `@elysia-ai/protocol/satori` 子入口，同时按需提供轻量官方包装插件 `@elysia-ai/adapter-satori` 以便用户在配置条目中按插件方式独立启停。
+> - **多平台 IM 适配器**：`@elysia-ai/adapter-telegram`、`@elysia-ai/adapter-discord`、`@elysia-ai/adapter-lark`；Satori 联邦客户端+服务端核心实现内置于 `@elysia-ai/protocol/satori` 子入口，同时按需提供轻量官方包装插件 `@elysia-ai/adapter-satori` 以便用户在配置条目中按插件方式独立启停。
+> - **B 站直播 Vtuber 官方插件套件（6 个可按需拼装的 L6 插件 + `native/` C++ 执行器）**：`@elysia-ai/adapter-bililive`、`@elysia-ai/plugin-audio`、`@elysia-ai/plugin-live2d`、`@elysia-ai/plugin-jukebox`、`@elysia-ai/plugin-tts`、`@elysia-ai/plugin-live-studio`，全部通过 `<plugin>__<table>` 独立迁移与 `ctx.webui` 扩展挂载，详见 [60-vtuber-suite-overview.md](../60-vtuber-plugins/60-vtuber-suite-overview.md)。
 
 ---
 

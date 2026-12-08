@@ -92,10 +92,21 @@ const CONTEXT_METHODS = new Set([
   'dispose',
 ]);
 
+/** 官方 L6 扩展插件公开服务键（与 15 核心业务服务严格分账，详见 docs/60-vtuber-plugins/） */
+const OFFICIAL_PLUGIN_SERVICES = new Set([
+  'bililive',
+  'audio',
+  'live2d',
+  'jukebox',
+  'tts',
+  'liveStudio',
+]);
+
 const ALLOWED_CTX_KEYS = new Set([
   ...BUSINESS_SERVICES,
   ...CORDIS_SERVICES,
   ...CONTEXT_METHODS,
+  ...OFFICIAL_PLUGIN_SERVICES,
 ]);
 
 /** 明确禁止的同义词/拼写错误服务键（非反例说明语境下直接 FAIL） */

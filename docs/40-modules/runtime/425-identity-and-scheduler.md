@@ -67,14 +67,18 @@ sequenceDiagram
      - `autoProvisionUser: true`（默认）：在事务内以并发安全 upsert（`ON CONFLICT DO NOTHING` + 重查）自动创建 `level = defaultMemberRank`（默认 `10`）的 `users` 与 `identities` 行；
      - `autoProvisionUser: false`：返回轻量未绑定 `Principal`（`userId: null, isBound: false, level: guestRank`），需先完成注册/绑定方可调用受限能力；
    - 昵称/头像变化时仅做低频节流异步刷新（同账号 1 小时最多更新 1 次快照，避免每次聊天都触发数据库写操作）。
-2. **`removeUser(userId)` 黄金删法（严格遵守单一写入属主红线）**：
+2. **非消息类平台事件统一原子建档（`resolveOrCreateAccount`）**：
+   - 面对非普通消息类平台事件（例如 B 站直播的礼物 `bililive/gift`、醒目留言 SC、上舰、进房，见 [61-adapter-bililive.md](../../60-vtuber-plugins/61-adapter-bililive.md)，或 Discord Reaction、好友/加群申请 `protocol/request`），由于上游并未构造 `InboundMessageEvent`，适配器或业务插件应统一调用 `ctx.identity.resolveOrCreateAccount(input)` 按 `(platform, platformUid)` 原子查找或惰性创建 `users` + `identities` 并返回 `UserRecord`；
+   - **完全复用同一套并发与幂等内核**：`resolveOrCreateAccount` 与 `resolvePrincipal` 底层共享同一把同键防并发单飞合并表（In-Flight Promise Coalescing）、`identities(platform, platform_uid)` 唯一约束幂等插入（`ON CONFLICT DO NOTHING` + 重查）、LRU 缓存及低频昵称/头像节流刷新机制；即使同一位观众在同一毫秒内同时触发进房、送礼与发弹幕，也严格只创建 **1 条 `users` + 1 条 `identities`**，零孤儿行、零唯一键冲突；
+   - **单一写入属主铁律**：绝不允许任何平台适配器或 L6 插件绕过 `ctx.identity` 直接写入核心 `users` / `identities` 表（红线 6）。
+3. **`removeUser(userId)` 黄金删法（严格遵守单一写入属主红线）**：
    - 在 `ctx.db.transaction()` 中**仅操作自己拥有的两张表**：
      1. 物理 `DELETE FROM identities WHERE user_id = ?` —— 立刻释放 `(platform, platform_uid)` 复合主键槽位，防止以后重绑报唯一约束冲突，也杜绝幽灵复活；
      2. 软删 `UPDATE users SET deleted_at = ?, updated_at = ? WHERE id = ? AND deleted_at IS NULL` —— 保留历史 `agent_sessions`、`agent_approvals`、配置审计里的逻辑引用不悬空；
    - 事务提交后立即失效所有关联缓存，并依次触发 `onUserRemoved` 监听器：
      - 同包内的 `ctx.permissions` 收到回调后清理 `permission_policies` 中该用户策略；
      - 下游的 `ctx.fusion` / `ctx.agent` 收到回调后，经 `ctx.agent` 自身服务接口归档该用户的会话与清理个人记忆——**全程零跨表越权写操作**！
-3. **`users.flags` SQL 原子位运算**：
+4. **`users.flags` SQL 原子位运算**：
    - 所有用户标志位（`BANNED`、`BYPASS_RATE_LIMIT`、`BETA_TESTER`）强制走 SQL `flags | mask` / `flags & ~mask` 原子更新，彻底杜绝并发修改导致的 Lost Update。
 
 ### 3.3 `ctx.scheduler`：持久化调度、原子抢锁、退避重试与补跑机制
@@ -190,6 +194,15 @@ export interface IdentityService extends Service {
 
   /** 按平台账号查自然人记录（忽略已软删用户） */
   resolveAccount(platform: string, platformUid: string): Promise<UserRecord | null>
+
+  /** 面向非消息类平台事件（如礼物、SC、上舰、加群）：按平台账号原子查询或惰性创建统一用户 */
+  resolveOrCreateAccount(input: {
+    readonly platform: string
+    readonly platformUid: string
+    readonly displayName?: string
+    readonly avatarUrl?: string | null
+    readonly isBot?: boolean
+  }): Promise<UserRecord>
 
   /** 按 userId 查用户与其名下全部已绑定平台账号 */
   getUser(userId: UserId): Promise<UserRecord | null>
@@ -370,7 +383,7 @@ export interface SchedulerService extends Service {
 
 ### 6.2 并发与异常边界
 
-- **首次并发发言建档竞态**：同一新用户在 10ms 内连发 3 条消息并发进入 `resolvePrincipal()` → 通过 `identities(platform, platform_uid)` 复合主键唯一约束 + 同键单飞合并（In-Flight Promise Coalescing），确保只创建 1 条 `users` 记录，零孤儿行；
+- **首次并发建档竞态**：同一新用户在 10ms 内连发 3 条消息或同时触发进房/送礼/发弹幕并发进入 `resolvePrincipal()` 与 `resolveOrCreateAccount()` → 两条入口复用同一套 `identities(platform, platform_uid)` 复合主键唯一约束幂等插入 + 同键单飞合并（In-Flight Promise Coalescing），确保只创建 1 条 `users` 记录，零孤儿行；
 - **`flags` 并发写竞态**：全程 SQL 原子位运算 `flags | mask` 与 `flags & ~mask`，无读改写丢失；
 - **多实例 / 心跳重叠竞态**：通过 `UPDATE scheduled_jobs SET status = 'running' WHERE id = ? AND status = 'active' AND next_run_at <= ?` 原子 CAS 抢占，确保同一触发点全集群最多执行 1 次；
 - **用户注销下游监听失败**：`onUserRemoved` 中若某个下游监听器抛错，采用 `Promise.allSettled` 逐个隔离并打 `ERROR` 结构化日志（含 `userId`），绝不因某个下游插件故障阻断其他服务完成清理。
@@ -389,6 +402,7 @@ export interface SchedulerService extends Service {
 | **T-425-06** | 失败指数退避与 Cron 自愈 | 注册前 2 次抛错、第 3 次成功的处理器 | 触发到期 `once` 与 `cron` 任务 | 前两次按指数退避延后并递增 `retry_count`，第 3 次成功并清零；若耗尽 3 次重试，`once` 置 `failed`，`cron` 推进到下一周期不永久死亡 |
 | **T-425-07** | 崩溃重启 `skip` vs `catch-up-once` | 写入 1 条滞后 10 个周期的 `cron` 任务与 1 条遗留 `running` 僵尸任务 | 重启 `SchedulerService` | 僵尸任务被回收；`catch-up-once` 仅补跑 **1 次** 后推进到未来下周期；`skip` 零补跑直接推进到未来下周期 |
 | **T-425-08** | 自然语言提醒端到端推送 | 注册 `scheduler.create_reminder` 并模拟 Agent 调用（“明早 9 点提醒大家开会”） | 到点推进虚拟时钟（含中途重建服务模拟重启） | 任务落盘含 `ChannelTarget`，到点后通过 `ctx.runtime.send(target, ...)` 准确将提醒推送回原群聊 |
+| **T-425-09** | 非消息事件 `resolveOrCreateAccount` 并发幂等建档 | 全新 B 站观众 `(platform: 'bililive-open', platformUid: 'open_999')` 从未入库 | 同毫秒并发调用 `resolveOrCreateAccount`（模拟进房+送礼+SC）与 `resolvePrincipal`（模拟弹幕）共 8 次 | 复用同键单飞合并与唯一约束幂等插入：DB 严格仅产生 **1 条 `users` + 1 条 `identities`**，全部返回同一 `UserRecord.id` |
 
 ---
 
@@ -409,6 +423,8 @@ export interface SchedulerService extends Service {
   ❌ 严重违反红线 6（数据库表单一写入属主），会破坏活跃流、内存状态机与 `data/spills/` 文件回收。必须通过 `onUserRemoved` 通知各属主自行清理。
 - **误区 3：在定时任务回调里闭包含有 `InboundSession`**  
   ❌ `InboundSession` 是瞬时的且无法序列化进 `scheduled_jobs`；定时推送永远只保存纯数据 `ChannelTarget` 到 `target_json`，到点调用 `ctx.runtime.send(target, ...)`。
+- **误区 4：平台适配器收到礼物/SC/加群等非消息事件时，绕过 `ctx.identity` 直接 `INSERT INTO users / identities`**  
+  ❌ 严重违反红线 6（单一写入属主）且会绕过单飞合并与缓存一致性，导致并发建档产生孤儿行或主键冲突；必须统一调用 `ctx.identity.resolveOrCreateAccount(input)`。
 
 ---
 

@@ -92,7 +92,7 @@ flowchart TB
 | **L3 智能体内核** | `@elysia-ai/agent` | `ctx.llm`、`ctx.agent` | **纯粹的 Headless Agent 内核**，不依赖 `@elysia-ai/protocol` 或任何群聊/平台概念；可直接嵌入 CLI、SDK 或无头批处理任务。 |
 | **L4 原生融合层** | `@elysia-ai/bot-agent` | `ctx.fusion` | 唯一同时站在 `runtime`、`protocol` 与 `agent` 交汇处的桥梁：把聊天世界与智能体世界焊成有机整体。 |
 | **L5 控制平面** | `@elysia-ai/webui`<br/>`@elysia-ai/webui-client` | `ctx.webui` | **严禁硬依赖 `ctx.db`**；使用本地 `data/webui-auth.json` 自主鉴权；数据库重启、适配器断连或业务插件崩溃时，控制平面保持常驻在线。 |
-| **L6 插件与应用** | `plugins/*`<br/>`apps/*` | 按需提供具体适配器、模型提供方与工具集 | 全部通过公开服务契约与 `definePlugin` 接入，无特权后门。 |
+| **L6 插件与应用** | `plugins/*`<br/>`apps/*`<br/>（可选 `native/*`） | 按需提供具体适配器、模型提供方、工具集与垂直扩展服务 | 全部通过公开服务契约与 `definePlugin` / `Service` 接入，无特权后门；除基础协议与 LLM 插件外，还承载大型垂直官方插件套件（如 [B 站直播 Vtuber 套件](../60-vtuber-plugins/60-vtuber-suite-overview.md) 的 6 个 L6 插件及配套无状态 `native/` C++20 原生执行器），完全复用 L0–L5 底座、零侵入核心。 |
 
 ### 1.2 核心服务总览（4 内置 + 15 业务服务）
 
@@ -390,3 +390,4 @@ sequenceDiagram
 - 启动、Fiber、消息、Turn 与关机全链路生命周期：[13-lifecycle.md](./13-lifecycle.md)
 - 插件与服务 API 契约：[20-plugin-and-service-api.md](../20-conventions/20-plugin-and-service-api.md)
 - 模块详细设计总索引：[40-index.md](../40-modules/40-index.md)
+- L6 官方垂直插件套件示例（B 站直播 Vtuber 套件）：[60-vtuber-suite-overview.md](../60-vtuber-plugins/60-vtuber-suite-overview.md)

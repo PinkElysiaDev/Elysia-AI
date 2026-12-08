@@ -16,8 +16,9 @@
 | 数据库与查询 | Kysely + `better-sqlite3`（默认）+ 可选 `pg` | 类型安全、显式迁移、零代码生成黑盒、开箱即用单文件且可平滑升级 PG |
 | Web 宿主与通信 | Hono + `@hono/node-server` + `ws` | 现代轻快、原生 Web Standard API，绝不手写 `node:http` 路由与静态托管轮子 |
 | 日志与可观测性 | Pino（薄封装挂接 Cordis `LoggerService` exporter）+ 1000 条环形缓冲 + 可选 OTel | 兼得插件级来源归因、WebUI 实时回放、极致吞吐与标准企业级观测出口 |
-| WebUI 前端 | React 19 + Vite 7 + TanStack Query + Zustand + Tailwind CSS v4 + Radix/Base UI + 自研轻量 `SlotCore` + MCP Apps 沙箱 iframe | 高性能局部刷新、无障碍开箱即用、插件 UI 可控扩展且安全隔离 |
+| WebUI 前端 | React 19 + Vite 7 + TanStack Query + Zustand + Tailwind CSS v4 + Radix/Base UI + `motion/react` + `@tanstack/react-virtual` + 自研轻量 `SlotCore` + MCP Apps 沙箱 iframe | 高性能局部刷新、物理克制动效、万级日志/弹幕虚拟滚动、无障碍开箱即用、插件 UI 可控扩展且安全隔离 |
 | 工程工具链 | pnpm 10 workspace + `tsdown` + `vitest` + Biome / ESLint | 严格依赖隔离、极速打包、同构 TS 测试与自动化风格/依赖红线门禁 |
+| 可选原生执行器（`native/`） | C++20 + CMake + `miniaudio` + Cubism Native SDK（构建期注入）+ 本地 WS JSON-RPC 2.0 | 仅实时音视频 / Live2D 垂直套件按需使用；纯无状态进程隔离，普通 IM Bot 用户零编译零安装负担 |
 
 ---
 
@@ -219,7 +220,7 @@ Elysia-AI 需要一套经过生产级验证的插件生命周期与依赖注入�
 
 ### 7.2 候选方案对比
 
-| 维度 | Vue 3（Koishi 现用） | 重型组件库全家桶（AntD / MUI） | **React 19 + Vite 7 + TanStack Query + Zustand + Tailwind CSS v4 + Radix/Base UI + 自研轻量 `SlotCore` + MCP Apps 沙箱 iframe** |
+| 维度 | Vue 3（Koishi 现用） | 重型组件库全家桶（AntD / MUI） | **React 19 + Vite 7 + TanStack Query + Zustand + Tailwind CSS v4 + Radix/Base UI + `motion/react` + `@tanstack/react-virtual` + 自研轻量 `SlotCore` + MCP Apps 沙箱 iframe** |
 |---|---|---|---|
 | **AI/Agent 生态与组件** | 中 | 偏重传统后台表格，定制流式对话体验费力 | **极强（AI 交互生态、MCP Apps UI 事实首选）** |
 | **包体与首屏性能** | 中 | 差（动辄数 MB，主题覆盖难） | **极佳（Tailwind v4 按需零运行时开销 + Headless 原语树摇干净）** |
@@ -231,7 +232,8 @@ Elysia-AI 需要一套经过生产级验证的插件生命周期与依赖注入�
 - **状态双分治**：
   - **TanStack Query**：管理 REST 类服务端数据（配置树、插件列表、频道规则、历史会话、数据库只读视图），负责缓存失效与后台静默刷新；
   - **Zustand**：管理高频 WebSocket 实时状态（日志流、在线 Bot 心跳、Agent 流式文本缓冲、未决审批队列），通过细粒度 selector 确保“一个频道吐字不会导致侧边栏重渲染”。
-- **样式与无障碍交互**：**Tailwind CSS v4** + **Radix / Base UI** 无障碍 Headless 原语（键盘导航、Dialog 焦点锁定、Popover/Select 无障碍属性开箱达标）。
+- **样式与无障碍交互**：**Tailwind CSS v4** + **Radix / Base UI** 无障碍 Headless 原语（键盘导航、Dialog 焦点锁定、Popover/Select 无障碍属性开箱达标），配合全站统一的现代无卡片 Studio 发丝线视觉语言（详见 [442-frontend-and-extensions.md](../40-modules/webui/442-frontend-and-extensions.md)）。
+- **物理动效与万级虚拟滚动**：**`motion/react`**（物理弹簧过渡与 `layoutId` 共享布局动效，自动尊重 `prefers-reduced-motion`）+ **`@tanstack/react-virtual`**（支撑万级实时日志台与高密度直播弹幕时间线的 60fps 虚拟滚动，杜绝 DOM 节点膨胀）。
 - **双轨插件 UI 扩展**：
   1. **轻量自研 `SlotCore`**：内置模块与信任的一方插件通过极简声明式插槽（如 `nav.sidebar`、`dashboard.cards`、`channel.inspector`、`chat.toolbar`）注册组件，**不再复刻 `dsh` 的 69 个碎包体系**，严控前端构建复杂度；
   2. **MCP Apps 安全沙箱 `iframe`**：第三方工具或 MCP Server 返回的富交互 UI 卡片（如图表、表单、预览器）一律在受限 `sandbox` 属性的 `iframe` 内渲染，通过受控 `postMessage` 协议与宿主通信，**禁止接触控制平面 Cookie/Token 与宿主 DOM**。
@@ -269,6 +271,19 @@ Elysia-AI 需要一套经过生产级验证的插件生命周期与依赖注入�
 
 ---
 
+## 9. 可选原生执行器技术栈（`native/`，仅实时音视频/Live2D 套件使用）
+
+> **零负担前提**：普通 IM Bot / Agent 用户（仅运行 L0–L5 核心与常规协议/LLM 插件）**完全不需要 C++ 编译器、图形 SDK 或原生二进制，零编译、零安装负担**。本节技术栈仅在按需启用 [B 站直播 Vtuber 套件](../60-vtuber-plugins/60-vtuber-suite-overview.md) 中的音频播放（[62-plugin-audio.md](../60-vtuber-plugins/62-plugin-audio.md)）或桌面 Live2D 渲染（[63-plugin-live2d.md](../60-vtuber-plugins/63-plugin-live2d.md)）插件时介入。
+
+| 维度 | 选型与约束 | 核心职责与隔离边界 |
+|---|---|---|
+| **跨平台构建基线** | **C++20 + CMake**（共享 `native/common/` IPC 与流式解码基座） | 统一支持 Windows / macOS / Linux 三端一致编译与独立二进制产物分发，与主仓 pnpm TypeScript 构建解耦。 |
+| **双总线音频引擎** | **`miniaudio`**（原生对接 Windows **WASAPI** / macOS **CoreAudio** / Linux **PulseAudio**） | `native/audio-executor` 实现 `music` 与 `voice` 隔离双总线混音、自动语音闪避（Auto-Ducking）与 30Hz 实时 RMS/Peak 电平输出。 |
+| **Live2D 图形渲染** | **Cubism Native SDK**（Windows **D3D11** / macOS **Metal** / Linux **OpenGL 3.3**） | `native/live2d-executor` 负责无边框透明置顶窗口、点击穿透与 60fps 模型渲染；SDK 仅通过构建期环境变量 **`CUBISM_SDK_PATH`** 注入，**严禁将任何 Cubism SDK 源码或二进制提交入库**。 |
+| **进程与安全 IPC 边界** | **本地 WS JSON-RPC 2.0 + `Authorization: Bearer <token>`** | 两个执行器均为**无状态独立子进程**（不直连数据库、不持业务规则），仅监听回环地址 **`127.0.0.1`**（默认端口 `19277` / `19276`）；令牌经 `${secret:...}` 或启动期一次性随机生成，单执行器崩溃仅触发局部重拉与状态重同步，绝不拖垮主进程与常驻 WebUI。 |
+
+---
+
 ## 延伸阅读
 
 - 总体六层系统架构与 Bot × Agent 融合设计：[10-system-architecture.md](./10-system-architecture.md)
@@ -278,3 +293,4 @@ Elysia-AI 需要一套经过生产级验证的插件生命周期与依赖注入�
 - 配置、JSONC 与密钥管理规范：[22-config-and-secrets.md](../20-conventions/22-config-and-secrets.md)
 - 数据库表结构与迁移策略：[30-database-schema.md](../30-data/30-database-schema.md)、[31-storage-and-migrations.md](../30-data/31-storage-and-migrations.md)
 - 测试策略与风险路线图：[50-testing-and-quality.md](../50-engineering/50-testing-and-quality.md)、[51-roadmap-and-risks.md](../50-engineering/51-roadmap-and-risks.md)
+- B 站直播 Vtuber 官方插件套件总览：[60-vtuber-suite-overview.md](../60-vtuber-plugins/60-vtuber-suite-overview.md)
