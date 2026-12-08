@@ -53,7 +53,7 @@ Elysia-AI/
 │   │       │   └── postgres.ts           # pg 驱动适配 (可选生产级驱动)
 │   │       └── migrations/
 │   │           ├── runner.ts             # 显式版本迁移引擎 (schema_migrations 表读写与校验)
-│   │           └── 0001_initial.ts       # 12 张核心表初始 DDL 迁移脚本
+│   │           └── 0001_init_core.ts     # 12 张核心表初始 DDL 迁移脚本
 │   │
 │   ├── protocol/                         # L1 · @elysia-ai/protocol
 │   │   ├── package.json                  # 含 "./satori" 独立子入口导出
@@ -77,7 +77,7 @@ Elysia-AI/
 │   │       │   ├── service.ts            # ctx.runtime：入站总线、author.isSelf 策略、频道路由、中间件队列
 │   │       │   └── session.ts            # 瞬时 InboundSession 构造与生命周期释放
 │   │       ├── commands/
-│   │       │   ├── service.ts            # ctx.commands：Zod 参数解析、指令树、帮助生成、agentExposure 元数据
+│   │       │   ├── service.ts            # ctx.commands：Zod 参数解析、指令树、帮助生成、exposeAsTool 元数据
 │   │       │   └── tokenizer.ts          # 命令行词法解析器 (引号/标志/残余参数)
 │   │       ├── permissions/
 │   │       │   └── service.ts            # ctx.permissions：可扩展角色/规则权限图 (读写 permission_policies)
@@ -101,7 +101,7 @@ Elysia-AI/
 │   │       ├── session/
 │   │       │   ├── store.ts              # Event-Sourced 存储 (读写 agent_sessions / agent_events)
 │   │       │   ├── projection.ts         # 日志 → 模型请求投影 (Model-visible means logged)
-│   │       │   └── recovery.ts           # 崩溃恢复 (悬空 tool/call 补 TOOL_OUTCOME_UNKNOWN)
+│   │       │   └── recovery.ts           # 崩溃恢复 (悬空 tool.call 补 TOOL_OUTCOME_UNKNOWN)
 │   │       ├── loop/
 │   │       │   ├── service.ts            # ctx.agent：会话工厂、Durable Inbox 写入与并发控制
 │   │       │   └── turn-machine.ts       # 8 相位 Turn 状态机 + 流内提前工具准入
@@ -236,9 +236,9 @@ Elysia-AI/
 | # | 表名 | 唯一允许写入的包与服务 | 允许只读查询的消费者 | 说明（完整 DDL 见 [30-database-schema.md](../30-data/30-database-schema.md)） |
 |---|---|---|---|---|
 | 1 | `schema_migrations` | `@elysia-ai/database` (`ctx.db`) | `webui` (诊断) | 数据库版本迁移账本 |
-| 2 | `config_revisions` | `@elysia-ai/database` (`ctx.db` 订阅 `config/committed`) | `webui`、`kernel` (可选恢复) | 配置变更审计历史（不造成 L0→L1 反向依赖） |
+| 2 | `config_revisions` | `@elysia-ai/database` (`ctx.db` 订阅 `config/reconciled`) | `webui` | 配置变更审计历史（不造成 L0→L1 反向依赖） |
 | 3 | `users` | `@elysia-ai/runtime` (`ctx.identity`) | `bot-agent`、`webui` | 跨平台统一用户主表 |
-| 4 | `identities` | `@elysia-ai/runtime` (`ctx.identity`) | `bot-agent`、`webui` | 平台账号 `(platform, externalId) → userId` 绑定表 |
+| 4 | `identities` | `@elysia-ai/runtime` (`ctx.identity`) | `bot-agent`、`webui` | 平台账号 `(platform, platform_uid) → user_id` 绑定表 |
 | 5 | `channels` | `@elysia-ai/runtime` (`ctx.runtime`) | `bot-agent`、`webui` | 频道档案、路由模式与元数据 |
 | 6 | `channel_rules` | `@elysia-ai/runtime` (`ctx.filters`) | `bot-agent`、`webui` | 频道级过滤器与行为规则 |
 | 7 | `permission_policies` | `@elysia-ai/runtime` (`ctx.permissions`) | `bot-agent`、`webui` | 可扩展角色/策略权限图持久化表 |

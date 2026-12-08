@@ -86,10 +86,12 @@ export default definePlugin({
     const webui = ctx.get('webui', true)
     if (webui) {
       webui.registerSlot({
-        slot: 'dashboard.widgets',
-        id: 'plugin-welcome:stats',
+        pluginId: 'plugin-welcome',
+        slotId: 'stats',
+        targetSlot: 'dashboard.widgets',
         title: '欢迎插件统计',
-        render: () => ({ activeUsers: cooldownMap.size }),
+        assetHash: 'v1-welcome-stats',
+        kind: 'schema-widget',
       })
     }
   },
@@ -134,14 +136,17 @@ export class KnowledgeService extends Service {
   static readonly inject = ['config', 'db'] as const
   static readonly Config = KnowledgeConfig
 
+  #config: KnowledgeConfig
   #client: { close(): Promise<void>; query(q: string, signal?: AbortSignal): Promise<SearchHit[]> } | null = null
 
   constructor(
     ctx: Context,
-    private readonly config: KnowledgeConfig,
+    config: KnowledgeConfig,
   ) {
     // 父类自动在 ctx.reflect 上注册 'knowledge' 服务键
     super(ctx, KnowledgeService.provide)
+    // 严格遵守 erasableSyntaxOnly: true，严禁使用 TS 参数属性（private readonly config）
+    this.#config = config
   }
 
   // 3. 异步连接探测、握手与资源挂载全部放进 [Service.init]()
@@ -150,9 +155,9 @@ export class KnowledgeService extends Service {
 
     await this.ctx.effect(async () => {
       const controller = new AbortController()
-      const client = await connectKnowledgeBackend(this.config, controller.signal)
+      const client = await connectKnowledgeBackend(this.#config, controller.signal)
       this.#client = client
-      logger.info('knowledge service connected to %s', this.config.endpoint)
+      logger.info('knowledge service connected to %s', this.#config.endpoint)
 
       return async () => {
         controller.abort()
@@ -232,10 +237,13 @@ const WebuiPanelAddon = definePlugin({
   inject: ['webui'] as const,
   apply(ctx: Context) {
     ctx.webui.registerSlot({
-      slot: 'nav.sidebar',
-      id: 'audit-log',
+      pluginId: 'plugin-audit',
+      slotId: 'audit-log',
+      targetSlot: 'nav.sidebar',
       title: '审计日志',
-      route: '/plugins/audit',
+      assetHash: 'v1-audit-sidebar',
+      kind: 'mcp-app',
+      mcpAppId: 'audit-viewer',
     })
   },
 })
@@ -275,7 +283,7 @@ export default definePlugin({
 | 1 | `ctx.config` | `@elysia-ai/kernel` | JSONC 配置加载、保注释原子写回、`${secret:*}` / `${env:*}` 内存解析与 L0/L1/L2 变更分级协调 | `getSnapshot()`、`getSecret(name)`、`patch(edits)`、`watch(pointer, fn)` | [配置与密钥管理](./22-config-and-secrets.md) |
 | 2 | `ctx.loader` | `@elysia-ai/kernel` | 声明式 `entries` 配置树对账（Reconciler）、分组与 `when` 条件编排、子树精确热重载与崩溃隔离 | `reconcile()`、`enableEntry(id)`、`disableEntry(id)`、`reloadEntry(id)`、`listEntries()` | [子模块总索引](../40-modules/40-index.md) |
 | 3 | `ctx.db` | `@elysia-ai/database` | 基于 Kysely 的强类型数据库抽象（SQLite / PostgreSQL）、显式 SQL 迁移引擎与事务边界管理 | `kysely`、`transaction(fn)`、`migrateToLatest()`、`healthCheck()` | [数据库表结构 DDL](../30-data/30-database-schema.md) |
-| 4 | `ctx.protocol` | `@elysia-ai/protocol` | 跨平台协议交换层：多平台适配器注册、Bot 实例表、Universal 实体、Methods 元表、Element(h) 富消息 AST 与 Satori 双向联邦 | `registerAdapter()`、`getBot(platform, selfId)`、`listBots()`、`sendMessage(target, content)`、`encode()` | [子模块总索引](../40-modules/40-index.md) |
+| 4 | `ctx.protocol` | `@elysia-ai/protocol` | 跨平台协议交换层：多平台适配器注册、Bot 实例表、Universal 实体、Methods 元表、Element(h) 富消息 AST 与 Satori 双向联邦 | `registerAdapter()`、`getBot(platform, selfId)`、`listBots()`、`send(target, content)`、`encode()` | [子模块总索引](../40-modules/40-index.md) |
 | 5 | `ctx.runtime` | `@elysia-ai/runtime` | Bot 入站消息管线、`InboundSession` 瞬时会话构建、洋葱中间件编排、防自环保护与多 Bot 频道路由 | `middleware(fn, opts)`、`routeChannel(target)`、`dispatchInbound(event)` | [事件与管线规范](./21-events-and-pipeline.md) |
 | 6 | `ctx.commands` | `@elysia-ai/runtime` | 统一指令系统（Zod 参数校验、自动生成帮助、子指令树、跨端交互绑定），并与 Agent Tool 双向互转 | `register(spec)`、`resolve(input)`、`execute(session, input)`、`list(filter)` | [子模块总索引](../40-modules/40-index.md) |
 | 7 | `ctx.permissions` | `@elysia-ai/runtime` | 两层动态权限引擎（全局身份等级 + 频道/能力点细粒度策略），驱动指令与 Agent 工具统一鉴权 | `check(subject, capability, scope)`、`grant()`、`revoke()`、`registerCapability()` | [子模块总索引](../40-modules/40-index.md) |

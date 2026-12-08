@@ -15,7 +15,7 @@
 | `Service` | 核心/扩展服务 | 挂在 `ctx` 上的“电源插座”（如 `ctx.db`、`ctx.agent`）。插座没通电时依赖它的插件自动等待，插座断电前框架会先把所有插头安全拔掉。Elysia-AI 定义 15 个业务核心服务键 + 4 个 Cordis 原生键。 | [20-插件与服务 API](../20-conventions/20-plugin-and-service-api.md) |
 | `Entry` (`entries[]`) | 插件配置条目 | `elysia.config.json` 中描述“装载哪个插件、唯一 `id`、是否 `enabled`、生效 `filter` 以及业务 `config`”的结构化配置对象，彻底取代旧式 `~name:id` 键名混排。 | [22-配置与密钥](../20-conventions/22-config-and-secrets.md) |
 | `V6 Patch` | Fiber 并发重入补丁 | 通过 `pnpm patch` 打在 `cordis@4.0.0-rc.12` 上的最小安全补丁，封死 Fiber 清理期重入登记新副作用、初始化失败残留副作用等三个并发竞态缺口（源自 dsh 实证）。 | [11-技术选型](../10-architecture/11-tech-stack.md) |
-| `ConfigReconciler` (`ctx.loader`) | 生产配置协调器 | 负责比对新旧 `elysia.config.json` 差异、判定热更分级（L0/L1/L2）并按依赖拓扑平滑增删改对应 Fiber 的生产级协调引擎。 | [22-配置与密钥](../20-conventions/22-config-and-secrets.md) |
+| `ConfigReconciler` (`ctx.config`) | 生产配置协调器 | 负责比对新旧 `elysia.config.json` 差异、判定热更分级（L0/L1/L2）并按依赖拓扑平滑增删改对应 Fiber 的生产级协调引擎。 | [22-配置与密钥](../20-conventions/22-config-and-secrets.md) |
 | `DevWatcher` | 开发态热重载器 | 仅在开发模式（`elysia dev`）启用的本地源码文件监听器，检测到 TS 源码变动时重新导入模块并定向重建受影响插件的 Fiber，与生产配置热更职责完全隔离。 | [13-全链路生命周期](../10-architecture/13-lifecycle.md) |
 | `Reload Level` (`L0` / `L1` / `L2`) | 三档热更分级 | `L0` 内存热读值零卸载；`L1` 局部 Fiber 卸载重建不影响控制面与无关插件；`L2` 仅端口/TLS/原生依赖变更时经管理员显式确认的进程平滑重启。 | [22-配置与密钥](../20-conventions/22-config-and-secrets.md) |
 
@@ -33,7 +33,7 @@
 | `Element` (`h`) | 富消息元素 AST | 类似虚拟 DOM 的结构化消息片段（文本、`at`、图片、引用、卡片、交互按钮等），避免业务层拼接易出错的平台私有转义码（如 CQ 码）。 | [40-子模块分页总索引](../40-modules/40-index.md) |
 | `MessageEncoder` | 出站消息编码器 | 各平台适配器内部将标准 `Element[]` AST 翻译为平台原生 API 载荷（含分片、图片上传、长文折行或流式编辑）的专用组件。 | [40-子模块分页总索引](../40-modules/40-index.md) |
 | `InboundSession` | 瞬时入站会话 | **仅活在单次入站消息管线执行期内**的临时上下文对象，携带本次消息内容、触发主体、快捷回复方法与追踪 ID，**严禁跨轮或落库长期持有**。 | [21-事件与管线](../20-conventions/21-events-and-pipeline.md) |
-| `ChannelTarget` | 持久投递目标 | 纯数据、可序列化、可落库的出站地址 `{ platform, accountId, channelId, guildId?, threadId? }`，供定时播报、异步审批卡片与长任务结果回传使用。 | [21-事件与管线](../20-conventions/21-events-and-pipeline.md) |
+| `ChannelTarget` | 持久投递目标 | 纯数据、可序列化、可落库的出站地址 `{ platform, botId, channelId, guildId?, threadId? }`，供定时播报、异步审批卡片与长任务结果回传使用。 | [21-事件与管线](../20-conventions/21-events-and-pipeline.md) |
 | `Satori Federation` | Satori 双向联邦 | 协议层原生支持的双角色互通能力：Elysia-AI 既可作为 Satori 客户端连入外部机器人网关，也可作为 Satori 服务端对外暴露自身账号，实现与旧生态平滑联邦。 | [10-总体系统架构](../10-architecture/10-system-architecture.md) |
 
 ---
@@ -46,12 +46,12 @@
 | `Middleware` | 运行时中间件 | 挂载在消息管线上的可组合处理函数，支持拦截、改写、鉴权或继续放行；需显式声明 `includeSelf: true` 才会接收机器人自发消息。 | [21-事件与管线](../20-conventions/21-events-and-pipeline.md) |
 | `SelfMessagePolicy` | 自发消息处理策略 | 严格基于 `author.isSelf`（绝不误用 `isBot`）的三态开关：`ignore`（完全丢弃）、`observe-only`（仅审计与旁听观测，默认）、`passthrough`（全管线透传）。 | [02-Koishi 六痛点复盘](02-koishi-pain-points.md) |
 | `Anti-Echo Guard` | 防回声跳数保护 | 在出站消息追踪上下文中记录 `echoHop` 计数与短窗指纹，防止 `passthrough` 模式下出现机器人“自己回复自己”的死循环。 | [02-Koishi 六痛点复盘](02-koishi-pain-points.md) |
-| `ChannelRouting` | 多 Bot 频道路由 | 取代旧版硬锁 `assignee` 的多号协作机制，支持全局默认 + `channel_rules` 单群覆盖四模式：`shared`、`mention-only`、`primary-bot`、`exclusive-auto`。 | [02-Koishi 六痛点复盘](02-koishi-pain-points.md) |
+| `ChannelRouting` | 多 Bot 频道路由 | 取代旧版硬锁 `assignee` 的多号协作机制，支持全局默认 + `channels` 表（`channels.routing_mode`）单群覆盖：`inherit`、`shared`、`mention-only`、`primary-bot`、`exclusive-auto`、`disabled`。 | [02-Koishi 六痛点复盘](02-koishi-pain-points.md) |
 | `Command` (`ctx.commands`) | 统一指令系统 | 基于 Zod 参数契约的确定性斜杠/前缀命令引擎，支持自动帮助生成、多语言、权限校验，且可通过 `exposeAsTool: true` 一键投影为 Agent 工具。 | [20-插件与服务 API](../20-conventions/20-plugin-and-service-api.md) |
 | `Filter AST` (`ctx.filters`) | 独立过滤器抽象语法树 | 完全脱离数据库 ORM 的纯函数规则引擎，支持 `all / any / not / pred` 嵌套、空值严格返回 `false`、`Set` O(1) 预编译、Zod 拒空节点与防回溯正则检测。 | [02-Koishi 六痛点复盘](02-koishi-pain-points.md) |
 | `Dynamic Level` | 动态权限等级 | 用户可自由增删改的稀疏整数权重等级（如默认 `blocked:0 / member:10 / admin:100`，随时可插 `moderator:50`），彻底告别硬编码五级限制。 | [02-Koishi 六痛点复盘](02-koishi-pain-points.md) |
 | `Capability` | 语义化能力点 | 插件注册的具名权限点（如 `group.announcement.publish`、`agent.shell.exec`），用于取代各插件各自乱填的魔法数字等级。 | [02-Koishi 六痛点复盘](02-koishi-pain-points.md) |
-| `Permission Policy` (`permission_policies`, `ctx.permissions`) | 权限策略规则 | 落盘在数据库中的授权绑定记录，将“主体（用户/等级/群）”与“能力点”映射到 `allow` / `deny` / `require_approval`，显式拒绝优先且检环严格 Fail-Closed。 | [30-数据库表结构](../30-data/30-database-schema.md) |
+| `Permission Policy` (`permission_policies`, `ctx.permissions`) | 权限策略规则 | 落盘在数据库中的授权绑定记录，将“主体（用户/等级/群）”与“能力点”映射到严格二值效果 `'allow' | 'deny'`（高危审批由工具风险与 G3 审批经纪管理），显式拒绝一票否决且检环严格 Fail-Closed。 | [30-数据库表结构](../30-data/30-database-schema.md) |
 | `Unified Identity` (`users` + `identities`, `ctx.identity`) | 跨平台统一身份 | 将同一个真人在 QQ、Telegram、飞书等不同平台的账号（`identities`）归并到同一个内部 `users.id`，实现权限、偏好与记忆全平台通用。 | [30-数据库表结构](../30-data/30-database-schema.md) |
 | `Scheduler` (`scheduled_jobs`, `ctx.scheduler`) | 持久定时调度器 | 落盘到数据库的 Cron / 一次性定时任务服务，绑定纯数据 `ChannelTarget`，进程重启后自动恢复触发计划。 | [30-数据库表结构](../30-data/30-database-schema.md) |
 
@@ -110,7 +110,7 @@
 | **一句话比喻** | 刚拆开的一封挂号信（含信封和本次内容） | 通讯录里的收件地址（纯文本，永久可寄） | 档案室里持续续写的“项目立项卷宗” |
 | **生命周期** | 毫秒~秒级，仅活在一次入站消息管线执行期内 | 永久（纯 JSON 值对象，可安全存进数据库） | 小时~数月，存储在 `agent_sessions` + `agent_events` |
 | **能不能存进数据库 / 定时任务？** | **绝对禁止！**（含运行时引用与瞬时对象） | **专门为此而生！**（定时任务/审批通知必存它） | 本身就是数据库主实体 |
-| **与聊天平台的耦合度** | 强绑定单条入站消息与对应适配器事件 | 仅记录 `{ platform, accountId, channelId, ... }` | 平台无关，可绑定单个群，也可由同一用户在飞书和 Telegram 跨平台续聊 |
+| **与聊天平台的耦合度** | 强绑定单条入站消息与对应适配器事件 | 仅记录 `{ platform, botId, channelId, ... }` | 平台无关，可绑定单个群，也可由同一用户在飞书和 Telegram 跨平台续聊 |
 
 ### 辨析二：`Turn`（回合） vs `Step`（执行步）
 
@@ -131,7 +131,7 @@
 
 - **`Level`（动态等级）** 是给**人贴的粗粒度标签**（比如 `member: 10`、`moderator: 50`、`admin: 100`），方便管理员批量管理一类人群，数量和数值由用户自定义；
 - **`Capability`（能力点）** 是给**功能贴的语义化门锁**（比如 `command.ban`、`group.announcement.publish`、`agent.mcp.filesystem.write`），由插件作者在代码里声明；
-- **`Policy`（策略，`permission_policies` 表）** 是把**人和门锁连起来的钥匙规则**（例如：“在群 `10086` 中，`moderator` 等级对 `group.announcement.publish` 的效果是 `require_approval`；用户 `u_99` 显式 `deny`”）。
+- **`Policy`（策略，`permission_policies` 表）** 是把**人和门锁连起来的钥匙规则**（例如：“在群 `10086` 中，`moderator` 等级对 `group.announcement.publish` 的效果是 `allow`（高危外发审批仍由工具风险与 G3 审批经纪把关）；用户 `u_99` 显式 `deny`”）。
 - **一句话铁律**：**插件作者只管造锁（`Capability`），永远别替管理员决定几级能开锁（`Level`）；配钥匙（`Policy`）的权力归管理员与数据库策略表。**
 
 ### 辨析五：`Principal`（触发主体） vs `AmbientContext`（低信任旁听上下文）

@@ -60,7 +60,7 @@ export interface RuntimeSelfMessageConfig {
 - `'ignore'`：在入站管线入口直接忽略，仅记调试级指标；
 - `'observe-only'`（**推荐默认**）：跳过常规指令解析与普通业务中间件，但仍投递给显式声明 `includeSelf: true` 的只读观测中间件（如审计日志、Agent 群聊旁听缓冲 `AmbientContext`）；
 - `'passthrough'`：允许进入完整中间件与指令管线（适用于自测、双号联动或特殊自动化场景）。
-3. **中间件显式选择加入 `includeSelf`**：普通业务中间件默认 `includeSelf: false`（免于意外循环），审计/旁听/测试插件通过 `ctx.runtime.use(fn, { includeSelf: true })` 显式接收自发消息。
+3. **中间件显式选择加入 `includeSelf`**：普通业务中间件默认 `includeSelf: false`（免于意外循环），审计/旁听/测试插件通过 `ctx.runtime.middleware(fn, { includeSelf: true })` 显式接收自发消息。
 4. **防回声跳数保护（Anti-Echo Guard）**：所有由本框架发出的消息在上下文追踪元数据中携带单调递增的 `echoHop` 计数（以及短窗口消息指纹去重）；在 `'passthrough'` 模式下，一旦 `echoHop > maxSelfEchoHops` 立即强制熔断并输出告警日志，彻底杜绝“自己回复自己”的死循环雪崩。
 
 ### 1.4 验证验收标准
@@ -102,12 +102,12 @@ export interface RuntimeSelfMessageConfig {
 Elysia-AI 采用**“动态可变等级表 + 语义化能力策略表”双层权限模型**，由 `ctx.permissions` 统一治理 **Bot 指令、Agent 工具与 WebUI 控制动作**：
 
 1. **第一层：用户自定义可变等级表（从简到繁自由演进）**
-   - 等级列表存放在 `elysia.config.json` 的 `runtime.permissions.levels`（L0 热生效，无需重启）；
+   - 等级列表存放在 `elysia.config.json` 的 `runtime.permissionLevels`（L0 热生效，无需重启）；
    - **默认开箱只需 2 级**（`member: 10`、`admin: 100`，附带 `blocked: 0` 封禁态），采用“稀疏整数权重（`rank`）”设计——后续想在普通用户和管理员之间插一个 `moderator: 50` 或在顶层加一个 `owner: 1000`，**完全不需要批量迁移现有用户的旧数字**！
    - 管理员可随时自由增删改等级名称与权重，没有任何 `5` 级上限。
 2. **第二层：语义化能力点（Capability）与数据库策略表（`permission_policies`）**
    - **插件作者严禁硬编码魔法等级数字**！插件在注册指令或 Agent 工具时，只需声明**语义化能力名**（如 `group.announcement.publish`、`agent.shell.exec`、`command.ban`）与推荐默认门槛（例如 `defaultScope: 'member' | 'admin' | 'deny'`）；
-   - 管理员在 WebUI 或通过命令把“能力点”绑定到任意等级、特定用户、特定群或特定角色，规则落盘至 `permission_policies` 表，支持 `allow` / `deny` / `require_approval` 三种决策，遵循显式 `deny` 优先。
+   - 管理员在 WebUI 或通过命令把“能力点”绑定到任意等级、特定用户、特定群或特定角色，规则落盘至 `permission_policies` 表，`permission_policies.effect` 严格为 `'allow' | 'deny'`（遵循显式 `deny` 一票否决优先；高危审批由工具风险分级与 G3 审批经纪统一管理）。
 3. **统一覆盖 + 检环严格 Fail-Closed**
    - 权限图支持能力继承（`inherits`）与前置依赖（`depends`）；
    - **检环硬红线**：在策略写入与运行时求值阶段执行显式环检测（DFS 三色标记），一旦发现继承环或依赖环，**立即返回 `DENY`（Fail-Closed）并记录高危告警**，绝不因静默跳过节点而误放行。
@@ -119,7 +119,7 @@ export interface PermissionLevelDef {
   rank: number      // 稀疏权重，如 0 / 10 / 50 / 100，支持自由插入中间层级
 }
 
-export type PolicyEffect = 'allow' | 'deny' | 'require_approval'
+export type PolicyEffect = 'allow' | 'deny'
 ```
 
 ### 2.4 验证验收标准
@@ -157,14 +157,14 @@ Elysia-AI 彻底废除 `channel.assignee` 的隐式先到先得强制拦截，�
 1. **职责一刀切清**：
    - **频道路由（`channelRouting`）**：只解决**“同一个群里有多个 Bot 账号时，由谁来响应入站消息”**；
    - **过滤器（`ctx.filters`）**：只解决**“某个插件/能力在哪些平台、群组、用户或时段启用”**；
-   - **出站路由（`OutboundRouter`）**：主动通知、定时任务与审批卡片显式指定 `ChannelTarget`（含 `accountId`）或使用明确配置的主发账号，绝不复用入站认领字段。
-2. **四模式 `channelRouting`（全局默认 + `channel_rules` 单群可覆盖）**
+   - **出站路由（`OutboundRouter`）**：主动通知、定时任务与审批卡片显式指定 `ChannelTarget`（含 `botId`）或使用明确配置的主发账号，绝不复用入站认领字段。
+2. **四模式 `channelRouting`（全局默认 + `channels` 表单群可覆盖）**
 
 | 模式 | 行为说明 | 适用场景 |
 |---|---|---|
 | **`shared`（默认）** | 同群所有已启用 Bot 均正常接收与响应，互不屏蔽 | 多个不同职能 Bot 共存（客服号 + 积分号 + AI 助手） |
 | **`mention-only`** | 群聊中仅当消息显式 `@该 Bot` 或引用回复该 Bot 时才响应（旁听缓冲仍可按策略工作） | 活跃大群防刷屏、多助手按需点名 |
-| **`primary-bot`** | 在 `channel_rules` 中显式指定主响应账号 `primaryAccountId`；非主号仅在被显式 `@` 时响应 | 同类功能多号热备、明确主从分工 |
+| **`primary-bot`** | 在 `channels` 表中显式指定主响应账号（`channels.routing_mode = 'primary-bot'`）；非主号仅在被显式 `@` 时响应 | 同类功能多号热备、明确主从分工 |
 | **`exclusive-auto`** | 显式开启的兼容模式：自动协商单一主号响应，支持管理员在 WebUI 一键解除/换绑，绝不暗箱锁死 | 迁移旧 Koishi 单号独占习惯 |
 
 3. **可观测诊断**：任意一条被 `channelRouting` 静默跳过的消息都会在 WebUI“消息诊断追踪”中留下清晰原因码（如 `ROUTING_SKIPPED: mode=primary-bot, primary=bot-a, current=bot-b`），告别“盲猜为什么不回消息”。
@@ -172,7 +172,7 @@ Elysia-AI 彻底废除 `channel.assignee` 的隐式先到先得强制拦截，�
 ### 3.4 验证验收标准
 
 - [ ] **默认多号共存**：两台同平台 Bot 加入同一测试群，在默认 `shared` 配置下发送普通指令，两台 Bot 均正常收到并按各自插件规则处理；
-- [ ] **单群覆盖生效**：将测试群的 `channel_rules` 覆盖为 `primary-bot(bot-a)` 后，未 `@` 消息仅 `bot-a` 响应，显式 `@bot-b` 时 `bot-b` 正常响应；
+- [ ] **单群覆盖生效**：将测试群的 `channels` 表路由模式覆盖为 `primary-bot(bot-a)` 后，未 `@` 消息仅 `bot-a` 响应，显式 `@bot-b` 时 `bot-b` 正常响应；
 - [ ] **出站不耦合**：关闭入站响应或切换路由模式后，绑定 `ChannelTarget(bot-b)` 的定时任务仍能准确经由 `bot-b` 发出消息。
 
 ---
@@ -204,7 +204,7 @@ Elysia-AI 全面转向**结构化 JSONC + 强 Schema + 密钥物理分离 + 动�
 
 ```jsonc
 {
-  "$schema": "./node_modules/@elysia-ai/kernel/schema/elysia.config.schema.json",
+  "$schema": "./node_modules/@elysia-ai/kernel/schemas/elysia.config.schema.json",
   "schemaVersion": 1,
   "runtime": {
     "selfMessagePolicy": "observe-only",
@@ -212,7 +212,7 @@ Elysia-AI 全面转向**结构化 JSONC + 强 Schema + 密钥物理分离 + 动�
   },
   "database": {
     "dialect": "sqlite",
-    "path": "data/elysia.db"
+    "url": "file:./data/elysia.db"
   },
   "webui": {
     "host": "127.0.0.1",
@@ -224,7 +224,7 @@ Elysia-AI 全面转向**结构化 JSONC + 强 Schema + 密钥物理分离 + 动�
   "entries": [
     {
       "id": "adapter-onebot-main",
-      "plugin": "@elysia-ai/plugin-adapter-onebot",
+      "plugin": "@elysia-ai/adapter-onebot",
       "enabled": true,
       "filter": { "op": "eq", "field": "platform", "value": "onebot" },
       "config": {
@@ -300,14 +300,14 @@ Elysia-AI 全面转向**结构化 JSONC + 强 Schema + 密钥物理分离 + 动�
 
 1. **第一招：控制平面常驻，数据平面独立热更**
    - 宿主启动时将架构明确切分为**常驻控制平面**（`ctx.config`、`ctx.loader`、`ctx.webui`、Hono HTTP/WS 服务器）与**可热更数据平面**（`ctx.db`、`ctx.protocol`、`ctx.runtime`、`ctx.agent` 及所有业务插件）；
-   - **`ctx.webui` 绝对不硬依赖 `ctx.db`！** WebUI 管理员鉴权独立读写本地 `data/webui-auth.json`（含 Argon2id/scrypt 密码哈希与签名密钥），仅将 `ctx.db` 声明为可选观测源（用于展示数据库健康态与查询业务表）。因此，哪怕你把数据库从 SQLite 热切成 PostgreSQL，或数据库驱动因网络抖动重连，`ctx.webui` 始终保持在线、WS 连接不断、登录态不丢。
+   - **`ctx.webui` 绝对不硬依赖 `ctx.db`！** WebUI 管理员鉴权独立读写本地 `data/webui-auth.json`（含 Argon2id/scrypt 密码哈希与签名密钥），仅将 `ctx.db` 声明为可选观测源（用于展示数据库健康态与查询业务表）。因此，同方言修改 `database.url` 或数据库驱动重连走 **L1 局部重载**，`ctx.webui` 始终在线、WS 连接零断连、登录态不丢；即便跨方言切换 `database.dialect`（SQLite ↔ PostgreSQL）走 **L2 退出码 `51` 受控重启**，WebUI 也保持登录态与草稿零刷新，待新 Worker 就绪后自动按游标补洞续接。
 2. **第二招：废除一切前端强刷，改用游标增量补洞**
    - 前端 React 状态树（按域切片 Store）在 WS 瞬断时**绝不清空页面状态，绝不调用 `location.reload()`**；
    - 断线仅在顶部显示轻量非阻塞重连横幅，用户未提交的表单草稿完好保留；重连成功后客户端携带 `lastEventSeq` 发起增量补洞（Cursor Replay），仅拉取断线期间漏掉的 Delta 事件；仅当进程发生了显式 L2 升级导致游标失效时，静默做单 Store 局部重同步。
 3. **第三招：三档热更分级（L0 / L1 / L2），彻底告别动辄 `exit(51)`**
    - **L0（热读值，零卸载）**：改全局指令前缀、自发消息策略、权限等级表、日志级别、Agent 默认参数等——`ConfigReconciler` 原子更新内存配置快照与 `elysia.config.json`，各服务实时读取新值，**零 Fiber 销毁、零连接抖动**；
-   - **L1（局部 Fiber 重载）**：启停单个适配器/插件、切换数据库驱动、修改单插件敏感连接参数——仅卸载并重建该插件及其严格下游的 Fiber，控制面与无关插件丝毫不受影响；
-   - **L2（显式进程重启）**：仅当修改了 WebUI 监听端口/TLS 证书或升级了原生二进制依赖时，才在前端显式提示“需要平滑重启”，由管理员主动点击确认，绝不偷偷杀进程。
+   - **L1（局部 Fiber 重载）**：启停单个适配器/插件、同方言修改 `database.url`、修改单插件敏感连接参数——仅卸载并重建该插件及其严格下游的 Fiber，控制面与无关插件丝毫不受影响，WebUI WS 全程零断连；
+   - **L2（显式进程重启，退出码 `51`）**：仅当跨方言切换 `database.dialect`（SQLite ↔ PostgreSQL）、修改 WebUI 监听端口/TLS 证书或升级原生二进制依赖时，走受控优雅重启（退出码 `51` 交由守护进程无缝拉起），前端零刷新并自动按游标补洞恢复。
 4. **第四招：确定性前端插件 Entry ID + 静默热更新**
    - 插件注册的 WebUI 扩展点使用确定性标识 `pluginId + ':' + slotId`（附带资源内容哈希 `assetHash`），替代随机 `Math.random()`；
    - 后端业务插件 L1 重载时，只要前端静态资源的 `assetHash` 没变，客户端完全不卸载、不重载 JS/CSS，更**永远不弹出全屏 Loading 遮罩**。
@@ -317,7 +317,7 @@ Elysia-AI 全面转向**结构化 JSONC + 强 Schema + 密钥物理分离 + 动�
 ### 5.4 验证验收标准
 
 - [ ] **改全局配置零重启**：在 WebUI 修改 `runtime.prefixes` 与 `runtime.selfMessagePolicy` 并保存，验证浏览器 `navigation.reload` 计数为 `0`、WS 断开次数为 `0`、在线 Bot 连接零掉线；
-- [ ] **改数据库配置不断 WebUI**：将 `database` 配置从 SQLite 切换至另一 SQLite 文件或 PostgreSQL，验证 WebUI 页面零刷新、鉴权态不失效、WS 全程不断线，同时页面实时呈现数据平面 Fiber 重建日志；
+- [ ] **改数据库配置不断页**：同方言修改 `database.url`（如切换至另一 SQLite 文件）走 L1 局部重载，验证 WebUI 页面零刷新、鉴权态不失效、WS 全程不断线并实时呈现数据平面 Fiber 重建日志；跨方言切换 `database.dialect`（SQLite ↔ PostgreSQL）走 L2 退出码 `51` 受控重启，验证 WebUI 页面零刷新、保草稿并在新 Worker 就绪后自动按游标补洞恢复；
 - [ ] **网络抖动保表单**：在过滤器或插件表单编辑中途人为断开 WS 3 秒再恢复，验证页面不刷新、已输入未保存内容 100% 保留，恢复后通过 `lastEventSeq` 自动追平状态；
 - [ ] **单插件重载无遮罩**：重载某个业务插件 10 次，验证前端无全屏遮罩闪烁，无关页面组件重渲染次数为 `0`。
 
@@ -384,20 +384,24 @@ Elysia-AI 彻底剥离对数据库 ORM 表达式引擎的寄生依赖，在 `@el
    - 定义封闭的 Tagged Union AST（严格遵循 `erasableSyntaxOnly`，不使用 `enum`）：
 
 ```ts
-export type FilterOp = 'eq' | 'ne' | 'in' | 'nin' | 'gt' | 'gte' | 'lt' | 'lte' | 'contains' | 'regex'
-
 export type FilterNode =
-  | { kind: 'all'; children: FilterNode[] }   // 逻辑与 (AND)，空数组校验拒绝或显式语义
-  | { kind: 'any'; children: FilterNode[] }   // 逻辑或 (OR)
-  | { kind: 'not'; child: FilterNode }        // 逻辑非 (NOT)
-  | { kind: 'pred'; field: string; op: FilterOp; value: string | number | boolean | string[] }
+  | { readonly op: 'and'; readonly children: readonly FilterNode[] } // 逻辑与 (AND)，空数组校验拒绝
+  | { readonly op: 'or'; readonly children: readonly FilterNode[] }  // 逻辑或 (OR)，空数组校验拒绝
+  | { readonly op: 'not'; readonly child: FilterNode }               // 逻辑非 (NOT)
+  | { readonly op: 'eq' | 'neq'; readonly field: string; readonly value: string | number | boolean }
+  | { readonly op: 'in' | 'nin'; readonly field: string; readonly values: readonly (string | number)[] }
+  | { readonly op: 'gt' | 'gte' | 'lt' | 'lte'; readonly field: string; readonly value: number }
+  | { readonly op: 'starts_with' | 'contains'; readonly field: string; readonly value: string; readonly ignoreCase?: boolean }
+  | { readonly op: 'glob'; readonly field: string; readonly pattern: string; readonly ignoreCase?: boolean }
+  | { readonly op: 'is_null' | 'not_null'; readonly field: string }
+  | { readonly op: 'regex'; readonly field: string; readonly pattern: string; readonly flags?: 'i' | '' }
 ```
 
    - **空节点零容忍**：前端添加草稿行时仅存在于本地编辑态，未填完整的条件**绝不写入配置 AST**；后端 API 与 `ConfigReconciler` 入口均用 Zod 校验整棵 AST，发现任何空节点、未知字段或类型错配立刻拒绝保存并返回精确节点路径。
 2. **严格三值/空值语义：缺字段一律返回 `false`（根绝 Bug B）**
    - 当待测消息缺少某个字段（如私聊消息的 `guildId === undefined`）时：
      - `eq` / `in` / `gt` / `gte` / `lt` / `lte` / `contains` / `regex` **一律返回 `false`**；
-     - `ne` / `nin` 同样采用保守安全语义（缺失字段不等于任意非空值且不默认穿透，如需匹配私聊必须显式使用 `isDirect == true` 或 `exists` 谓词），彻底杜绝私聊穿透群白名单。
+     - `neq` / `nin` 同样采用保守安全语义（缺失字段不等于任意非空值且不默认穿透，如需匹配私聊必须显式使用 `isDirect == true` 或 `is_null` / `not_null` 谓词），彻底杜绝私聊穿透群白名单。
 3. **预编译执行器：`Set` O(1) 查找 + 禁危险回溯正则**
    - 配置生效时将 Filter AST 预编译为纯 JS 判定函数：
      - `in` / `nin` 的值数组预编译为 `Set<string>`，**无论列表有 30 条、300 条还是 5000 条群号，单次消息匹配复杂度恒定 O(1)**；

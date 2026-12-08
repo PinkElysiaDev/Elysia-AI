@@ -1,0 +1,275 @@
+# 50 · 分层测试策略、质量门禁与工程交付规范（Testing, Quality Gates & Delivery）
+
+> **一句话定位**：Elysia-AI 不靠“上线碰运气”和“肉眼点一点”兜底，而是用**四层测试金字塔**验证从纯函数逻辑到真机崩溃恢复的每一环，再用 **6 道自动化 CI 质量门禁（G1~G6）**锁死类型安全、架构边界与文档一致性，让每一次合入都可验证、可回溯、可放心交付。
+>
+> **生活化类比**：造一架靠谱的飞机，不能等全机拼完直接拉上跑道试飞——**单元测试**是在实验室里把每颗阀门和传感器单独测透；**契约与集成测试**是把发动机、油路和航电接上模拟台架通电联调；**Playwright E2E** 是坐进真实驾驶舱按一遍所有开关与仪表盘；**压力与混沌测试**是在暴雨、强风和模拟断电下做极限耐久演练；而 **G1~G6 CI 门禁**则是每道工序的自动质检闸机，任何一颗不合格的螺丝都进不了总装车间。
+
+---
+
+## 一、四层测试金字塔全景
+
+Elysia-AI 的测试体系按“**执行速度从毫秒到分钟、隔离度从纯函数到多进程混沌、运行频率从每次保存代码到发布前压测**”严格划分为四层：
+
+```text
+                       ▲
+                      / \
+                     / L4 \        压力与混沌测试（Soak & Chaos）
+                    / 混沌  \       高并发多群突发 · AbortSignal 熔断 · SIGKILL 重启恢复
+                   /─────────\      工具：Node 脚本 + 真实 Worker 子进程 ｜ 频率：Nightly / Release
+                  /    L3     \
+                 /  前端 & E2E  \   WebUI 交互与断连续传验证
+                /───────────────\   工具：Playwright + 真实 Hono/WS 后端 ｜ 频率：PR / Merge
+               /       L2        \
+              /   契约与集成测试    \ 真实 SQLite 内存迁移 · CAS 竞争 · Mock Adapter+LLM 闭环 · L1 零断连
+             /─────────────────────\ 工具：Vitest + better-sqlite3(:memory:) ｜ 频率：每次 PR
+            /          L1           \
+           /        单元测试          \ Filter AST · 权限环路 · Tokenizer/Zod · TurnMachine · 恢复 · 投影
+          /───────────────────────────\ 工具：Vitest 4（全内存，秒级跑完）｜ 频率：本地保存 / 每次提交
+```
+
+### 四层职责、耗时预算与触发时机总表
+
+| 层级 | 名称 | 核心工具 | 单次全量耗时预算 | 触发时机 | 核心验证目标 |
+|---|---|---|---|---|---|
+| **L1** | 单元测试（Unit） | Vitest 4（原生 ESM） | `< 10s` | 本地实时 watch / 每次 PR | 纯算法、状态机、边界条件、安全不变量与性能基准 |
+| **L2** | 契约与集成测试（Contract & Integration） | Vitest 4 + SQLite `:memory:` + Mock Adapter / Mock LLM | `< 30s` | 每次 PR / 合并前必过 | 跨包协作、12 表迁移与 CAS 并发、L1 热更不断连 |
+| **L3** | 前端与 E2E 测试（Frontend E2E） | Playwright + 真实 `@elysia-ai/webui` | `< 90s` | PR（涉 WebUI/协议）/ 主干合入 | 复杂表单长列表稳定性、Dry-Run 可视化、WS 断连保草稿 |
+| **L4** | 压力与混沌测试（Load & Chaos） | Node 24 压测驱动 + `@elysia-ai/cli` Worker | `5 ~ 15 min` | 每日 Nightly / 版本发布前 | 高并发 WAL 稳定性、强杀恢复、内存与 Fiber 泄漏审计 |
+
+---
+
+## 二、分层测试细则与必测用例矩阵
+
+### 2.1 Layer 1：单元测试（Vitest）
+
+单元测试严禁触碰外网、真实 IM 平台或宿主机文件系统，全部在毫秒内完成。以下 **6 大核心引擎**属于框架安全与正确性命脉，必须配备穷举式边界用例：
+
+| 被测模块 | 所属包 / 服务 | 强制覆盖的必测场景与断言标准 |
+|---|---|---|
+| **1. Filter AST 引擎** | `@elysia-ai/runtime` (`ctx.filters`) | ① **空值语义**：待测属性为 `undefined` / `null` 时，所有正向运算符（`eq`/`in`/`regex`/`gt` 等）一律返回 `false`，绝不静默放行；<br>② **空对象拒绝**：传入 `{}` 或无有效操作符的节点时，校验阶段直接抛出 `FILTER_SYNTAX_ERROR`（Fail-Loud），彻底杜绝 Koishi 式“配置漏写却静默全匹配”；<br>③ **复杂度护栏**：超过最大嵌套深度或节点数时抛出 `FILTER_COMPLEXITY_EXCEEDED`；<br>④ **千项集合性能**：构造包含 `1,000+` 个频道/用户 ID 的 `in` / `nin` 规则，验证预编译自动转换为 `Set<string>`，单次 `evaluate` P99 `< 0.1ms`。 |
+| **2. 两层动态权限引擎** | `@elysia-ai/runtime` (`ctx.permissions`) | ① **显式拒绝一票否决**：`permission_policies` 命中任意显式 `deny` 时**一票否决（无视 `priority` 大小）**；无显式 `deny` 时由命中且最高 `priority` 的 `allow` 放行；无显式策略命中时平滑回落至 `users.level` 门槛；<br>② **作用域层叠**：`channel > guild > platform > global` 精确覆盖；<br>③ **环路 Fail-Closed**：当角色/策略继承图被误配置出环路（如 `roleA → roleB → roleA`）时，检测器立即终止遍历并**严格返回拒绝（`PERM_DENIED`）+ 记告警日志**，绝不栈溢出，也绝不降级放行。 |
+| **3. Tokenizer 与 Zod 参数解析** | `@elysia-ai/runtime` (`ctx.commands`) | ① 引号包裹含空格参数、转义引号、负数值（不被误判为短标志 `-1`）、`--` 终止标志扫描、残余文本捕获；<br>② Zod 参数校验失败统一抛出 `SessionUserError`（`RUNTIME_COMMAND_INVALID_ARGS`），携带可读参数路径与自动生成的帮助文本，不触发 `ERROR` 级别系统堆栈。 |
+| **4. 10 态 TurnMachine 状态机** | `@elysia-ai/agent` (`ctx.agent`) | ① 正常纯文本路径（`processing_input → awaiting_model → streaming → completed`）；<br>② 多步工具闭环（`scheduling_tools → executing_tools → aggregating_results → processing_input`，含并发安全只读工具并行、独占写工具串行、流内提前工具准入 `In-Stream Pre-Admission`）；<br>③ 审批挂起（`scheduling_tools → awaiting_permission → executing_tools / aggregating_results`）及超时 Fail-Closed；<br>④ **`guard` 单调否决**：验证外层 `tools/pre-execute` 拦截器企图将 `deny` 翻案为 `allow` 时立即抛出 `TOOL_GUARD_MONOTONICITY_VIOLATION`；<br>⑤ **`AbortSignal` 熔断**：在任意相位触发中止信号，断言状态机确定性收敛到 `aborted` / `error` 终态且为在途工具补全合成结果。 |
+| **5. 崩溃恢复扫描器** | `@elysia-ai/agent` (`recovery.ts`) | ① 构造末尾含悬空 `tool.call`（无配对 `tool.result`）的事件流，运行恢复后断言自动追加 `TOOL_OUTCOME_UNKNOWN` 合成结果及 `turn.aborted`（`reason: 'crash_recovered'`）；<br>② 验证连续执行 2 次恢复扫描完全**幂等**（不会重复插入第二条合成结果）；<br>③ 验证滞留的 `status = 'running'` 会话被安全重置，过期 `agent_approvals` 统一收敛为 `expired`。 |
+| **6. `deriveMessages` 投影器** | `@elysia-ai/agent` (`projection.ts`) | ① 严格验证 *Model-visible means logged*（投影输出完全由 `agent_events` 决定，不依赖任何未落盘内存态）；<br>② 存在 `surface = 'replace'` 压缩锚点时，自动从最新锚点向后拼接，忽略被替代的旧消息；<br>③ 严格跳过 `ignorable = 1` 与 `surface = 'ephemeral'` 事件；<br>④ 含 `spill` 定位符的大工具输出正确渲染紧凑预览与句柄提示，绝不把整份原始大文件塞回上下文。 |
+
+#### 单元测试标准写法示例（100% 兼容 `erasableSyntaxOnly: true`）
+
+```ts
+import { describe, expect, it } from 'vitest'
+import { compileFilterAst, evaluateFilter } from '@elysia-ai/runtime'
+
+describe('Filter AST Engine (ctx.filters)', () => {
+  it('evaluates null/undefined target fields as false instead of silent pass', () => {
+    const compiled = compileFilterAst({
+      op: 'eq',
+      field: 'guildId',
+      value: '10001',
+    })
+
+    // 私聊会话 guildId 为 undefined，必须严格返回 false
+    expect(evaluateFilter(compiled, { platform: 'onebot', channelId: 'dm:42' })).toBe(false)
+    expect(evaluateFilter(compiled, { platform: 'onebot', channelId: 'g:1', guildId: undefined })).toBe(false)
+  })
+
+  it('rejects empty filter object with FILTER_SYNTAX_ERROR (Fail-Loud)', () => {
+    expect(() => compileFilterAst({} as never)).toThrowError(/FILTER_SYNTAX_ERROR/)
+  })
+
+  it('compiles 1,000+ item `in` clauses into Set for sub-millisecond evaluation', () => {
+    const allowList = Array.from({ length: 1500 }, (_, i) => `group:${100000 + i}`)
+    const compiled = compileFilterAst({
+      op: 'in',
+      field: 'channelId',
+      values: allowList,
+    })
+
+    const start = performance.now()
+    let hits = 0
+    for (let i = 0; i < 1000; i += 1) {
+      if (evaluateFilter(compiled, { platform: 'onebot', channelId: 'group:101499' })) {
+        hits += 1
+      }
+    }
+    const avgMs = (performance.now() - start) / 1000
+
+    expect(hits).toBe(1000)
+    expect(avgMs).toBeLessThan(0.1)
+  })
+})
+```
+
+---
+
+### 2.2 Layer 2：契约与集成测试（真实 SQLite 内存库 + Mock Adapter/LLM）
+
+集成测试将多个核心包装配到同一个真实 `@elysia-ai/kernel` 实例中，用**真实 SQLite 内存库（`:memory:` 或临时文件）**加上确定性的 `MockAdapter` 与 `MockLlmProvider` 验证跨包协作契约：
+
+#### A. 数据库迁移、单写入与并发 CAS 集成测试
+
+1. **全量迁移与防篡改测试**：
+   - 在空白 SQLite 库执行 `ctx.db.migrateToLatest()`，断言 12 张核心表（`schema_migrations`、`users`、`identities`、`channels`、`channel_rules`、`permission_policies`、`scheduled_jobs`、`agent_sessions`、`agent_events`、`agent_approvals`、`agent_memories`、`config_revisions`）及其核心索引、CHECK 约束全部生效；
+   - 人工修改已执行迁移的 `checksumSource` 后重启迁移器，断言立即 Fail-Fast 报错拒绝启动；
+   - 验证 `removeUser` 事务：**`users` 软删保留审计外键引用 + `identities` 物理删立即释放 `(platform, platform_uid)` 槽位**；
+   - 并发执行 20 组 `channels.flags` 置位/清位操作，验证 SQL 原子位运算（`flags | mask` / `flags & ~mask`）零更新丢失。
+2. **`agent_approvals` 双端并发 CAS 竞争测试**：
+   - 构造一张处于 `status = 'pending'` 的高危工具审批单；
+   - 使用 `Promise.allSettled` 同时发起两路裁决请求——一路模拟**聊天群内管理员点击“批准”**，另一路模拟**WebUI 审批中心管理员点击“拒绝”**；
+   - **必须同时满足 4 条硬断言**：
+     1. 两路请求中**有且仅有 1 路成功**（受 SQL `UPDATE agent_approvals SET status = ... WHERE id = ? AND status = 'pending'` 原子受影响行数保护）；
+     2. 失败的一路收到明确的“审批单已终结”冲突响应，不会覆盖胜出结果；
+     3. 若胜出方为 `approved`，目标工具实际执行次数严格等于 `1`；若胜出方为 `rejected`，工具执行次数严格等于 `0`；
+     4. `agent/approval-resolved` 事件恰好发出 1 次，用于驱动另一端即时更新或撤回审批卡片。
+
+#### B. Mock Adapter + Mock LLM 端到端业务闭环测试
+
+全部在单进程内存中 1 秒内跑完，不依赖真实外网与外部 API Key：
+
+| 集成用例编号 | 场景名称 | 测试编排与强制断言 |
+|---|---|---|
+| **IT-01** | **自发消息防回声与可控放行** | `MockAdapter` 注入 `author.isSelf = true` 的入站事件：① 默认配置下 `ctx.runtime` 直接丢弃、中间件调用次数为 `0`；② 在频道开启 `AllowSelfMessage` 位标志后，仅声明 `{ includeSelf: true }` 的中间件触发，普通指令与 Agent 仍免疫回声；③ 构造刻意循环触发场景，断言超过 `MAX_DEPTH = 64` 立刻熔断抛出 `RUNTIME_MIDDLEWARE_MAX_DEPTH`。 |
+| **IT-02** | **群聊旁听缓冲 + 防抖合批注入** | `MockAdapter` 在同一群内连续发送 5 条普通群聊消息（未 `@Bot`），随后成员 A 发出 `@Bot 总结一下大家刚才在讨论什么`（紧跟 200ms 内补充一句“重点说结论”）。断言：① 前 5 条进入内存 Ambient Ring Buffer 而未触发 LLM；② 成员 A 的两条连续消息被防抖合批为单次 Turn 输入；③ `MockLlmProvider` 收到的投影请求中完整包含带不可信边界标注的群聊旁听切片。 |
+| **IT-03** | **Command → Tool 原生桥接与权限透传** | 通过 `ctx.commands` 注册一个需 `level >= 100`（或 `cmd:deploy` 能力）的指令并经 `ctx.fusion` 暴露为 Agent Tool。分别用普通成员（`level = 10`）和管理员（`level = 100`）唤醒 `MockLlmProvider` 发起对该工具的调用。断言：① 普通成员触发时在五闸管道被 `ctx.permissions` 拒绝（`TOOL_GUARD_DENIED`），**严禁出现以 Bot 自身高权限代为执行的提权漏洞**；② 管理员触发时正常放行并返回结构化结果。 |
+| **IT-04** | **修改 `database.url` 不断 WebUI WS 连接（招牌验收用例！）** | 启动完整内核 + 真实 `ctx.webui`（监听随机空闲端口 `0`）+ 真实 `ctx.db`（SQLite 文件 A）+ 真实 `ws` 客户端建立长连接并记录 `connectionId` 与 `lastSeq`。随后通过 `ctx.config.patch` 将 `database.url` 修改为 SQLite 文件 B，触发 L1 子树热重载。严格断言：<br>① `ctx.db`、`ctx.runtime`、`ctx.agent` 按 Cordis 依赖序完成卸载与重建，且后续写入落入文件 B；<br>② **前端 `ws` 客户端的 `close` 事件触发次数严格等于 `0`**，同一条 TCP/WS 连接全程保持 `OPEN`；<br>③ 重载期间产生的日志与 `plugin/status-changed` 事件按单调递增 `seq` 持续送达客户端，零丢帧。 |
+| **IT-05** | **无 DB 故障降级启动 WebUI** | 刻意配置损坏的数据库路径并启动内核。断言 `ctx.webui` 依然成功进入 `ACTIVE`，管理员使用 `data/webui-auth.json` 凭据可正常登录，诊断接口准确报告 `db` 服务处于 `FAILED` 及依赖它的业务插件处于 `PENDING`，而非整进程白屏崩溃。 |
+
+---
+
+### 2.3 Layer 3：前端与 E2E 测试（Playwright）
+
+基于真实构建的 `@elysia-ai/webui-client` 静态资产与本地启动的 `@elysia-ai/webui` 后端（配 Mock Adapter/LLM）在无头 Chromium 中运行，重点守卫最容易出现状态错乱和回归的前端高复杂度交互：
+
+| E2E 场景编号 | 验收焦点 | 端到端操作与断言标准 |
+|---|---|---|
+| **E2E-01** | **Filter Rule Builder 长列表（50 项）增删改无错位** | 预置 50 条混合类型（`eq`/`in`/`regex`/`and`/`or`/`not`）规则的频道策略；在 UI 中依次执行：① 删除第 1 项与第 25 项；② 修改第 40 项的字段与值；③ 在尾部新增第 51 项；④ 点击保存并重新拉取后端接口。断言：DOM 中其余 48 项的输入值与顺序无一错位（验证稳定不可变节点 ID 作为 React Key，绝不用数组下标）、提交后的 JSON AST 与表单呈现 100% 一致。 |
+| **E2E-02** | **Filter Dry-Run 实时求值高亮** | 在 Rule Builder 右侧 Dry-Run 面板填入测试 `InboundSession` JSON（如指定 `platform: "onebot"`、`channelId: "group:999"`、`userId: "u1"`），点击运行演练。断言：① 命中分支渲染绿色高亮标识；② 未命中分支渲染红色标识；③ 因逻辑短路未求值的兄弟分支渲染中性跳过标识；④ 修改输入后结果实时刷新且无控制台报错。 |
+| **E2E-03** | **WS 断连重连保草稿无刷新** | ① 用户打开配置编辑页和对话输入栏，键入未保存的草稿文本（含 JSONC 注释修改）；<br>② 测试脚本向后端发送模拟网络中断（或触发退出码 `51` 的 L2 优雅重启，使 WS 断开 1.5 秒后恢复）；<br>③ 断言：`window.performance.navigation` / 页面加载计数未发生整页刷新（Reload 次数 = 0）、顶部显示非阻塞“正在重连…”状态条、两个输入框里的草稿内容逐字保留；<br>④ 后端恢复后，断言 WS 自动携 `lastSeq` 补洞拉回断线期间缺失的日志与状态帧，状态条自动消失。 |
+
+---
+
+### 2.4 Layer 4：压力与混沌测试（Soak & Chaos Testing）
+
+在独立 Nightly / 发版前流水线中执行，使用真实操作系统进程和本地 SQLite 文件验证系统在极端恶劣条件下的韧性：
+
+1. **高并发多群消息突发（Burst & Soak）**：
+   - **剧本**：启动单个完整 Worker 进程，通过压测驱动模拟 **50 个群 × 20 条/秒** 持续 3 分钟的突发消息洪峰（其中 85% 为普通群聊进入旁听缓冲、10% 为快路径确定性指令、5% 触发带延迟 Mock LLM 的 Agent Turn）。
+   - **通过标准**：
+     - SQLite WAL 模式下 `SQLITE_BUSY` 未捕获异常数 = `0`；
+     - 同一 `ChannelTarget` 内排队 Turn 严格按 FIFO 顺序完成，无交叉串台；
+     - 快路径指令 P99 延迟 `< 50ms`；
+     - 压测结束静置 30 秒后触发 GC，RSS 内存回落至稳态基线 ±15% 以内，活动定时器与 Fiber 数无泄漏残留。
+2. **工具执行中止信号（`AbortSignal`）熔断演练**：
+   - **剧本**：并发启动 20 个包含长耗时工具（睡眠 30 秒或持续流式输出）的 Agent Turn，在随机 50ms~800ms 窗口内随机注入三类中断：用户主动取消、工具超时、对应插件触发 L1 热卸载。
+   - **通过标准**：
+     - 100% 的 Turn 在 `1s` 内收敛到终态并写入 `turn.aborted` / `turn.completed`；
+     - 底层测试子进程/定时器清理率 100%，零僵尸句柄；
+     - `agent_events` 中不存在未闭合的孤儿 `tool.call`（所有中止调用均有明确配对结果）。
+3. **进程异常 `SIGKILL` 强杀重启恢复**：
+   - **剧本**：由 `@elysia-ai/cli` 拉起真实 Worker，触发一个正在执行写工具且同时存在另一条 `pending` 审批单的会话，在 `tool.call` 已落库但 `tool.result` 尚未写入的精确窗口对 Worker 发送 **`SIGKILL`**（绕过所有优雅关机钩子）。
+   - **通过标准**：
+     - 重新拉起 Worker 后，P3 崩溃恢复扫描在 `500ms` 内完成；
+     - 原 `running` 会话恢复为可接新消息状态；
+     - 悬空 `tool.call` 自动补齐 `TOOL_OUTCOME_UNKNOWN` 合成结果，过期/失效审批单收敛为 `expired`；
+     - 随后在同一群发送新消息，Agent 能读取到 `TOOL_OUTCOME_UNKNOWN` 提示并正常继续对话，不会触发死锁或外键异常。
+
+---
+
+## 三、6 道自动化 CI 质量门禁（G1 ~ G6）
+
+每次 Pull Request 与主干推送都会自动穿过以下 **6 道串并行结合的 CI 门禁**。任何一道红灯即禁止合并，严禁跳过校验强推（`--no-verify`）。
+
+```mermaid
+flowchart LR
+  PR["PR / Push 触发"] --> G1["G1 类型与语法<br/>tsc + biome"]
+  PR --> G2["G2 依赖边界<br/>6 条红线 + 无环"]
+  PR --> G5["G5 文档一致性<br/>docs-check.mjs"]
+
+  G1 --> G3["G3 单元与集成测试<br/>Vitest + 分级覆盖率"]
+  G2 --> G3
+  G3 --> G4["G4 Schema 与迁移<br/>SQLite + 校验和"]
+  G3 --> G6["G6 构建与烟雾<br/>tsdown + vite + Node24"]
+
+  G4 --> PASS["✅ 允许合并 / 发布"]
+  G5 --> PASS
+  G6 --> PASS
+```
+
+### G1 ~ G6 门禁执行明细表
+
+| 门禁 | 名称 | 执行命令 | 强制校验项（红灯条件） |
+|---|---|---|---|
+| **G1** | **类型与语法门禁** | `pnpm typecheck`<br>（`tsc -b --noEmit`）<br>`pnpm lint:format`<br>（`biome check .`） | ① 全仓通过 TypeScript 5.9 严格检查（`strict`、`noUncheckedIndexedAccess`、`verbatimModuleSyntax`）；<br>② **`erasableSyntaxOnly: true` 强约束**：任何文件出现 TypeScript `enum`、`const enum`、类/参数装饰器、构造函数参数属性立即失败；<br>③ 代码格式与基础静态规则零告警。 |
+| **G2** | **依赖边界门禁** | `node scripts/check-arch.mjs`<br>`pnpm lint:arch`（ESLint） | 100% 静态校验 [12-repo-and-file-structure.md](../10-architecture/12-repo-and-file-structure.md) 中的 **6 条硬依赖红线**：<br>① 除 `packages/kernel` 外严禁引入 `cordis` / `@cordisjs/*`；<br>② 包间依赖图（含 `import type`）严格无环且遵循 L0→L6 方向；<br>③ `@elysia-ai/webui` 严禁硬依赖 `@elysia-ai/database` 且 `inject` 禁含 `'db'`；<br>④ `@elysia-ai/agent` 严禁依赖 `@elysia-ai/protocol` 与 `@elysia-ai/runtime`；<br>⑤ 严禁越过 `"exports"` 白名单导入他包私有内部路径；<br>⑥ 12 张核心表的写操作（`.insertInto` / `.updateTable` / `.deleteFrom`）归属唯一合法属主包。 |
+| **G3** | **单元测试与务实覆盖率门禁** | `pnpm test:ci`<br>（Vitest 单元 + 契约集成） | ① 全部 L1 单元测试与 L2 契约集成测试 100% 通过（0 跳过未说明用例、0 悬空未捕获拒绝）；<br>② 执行**务实分级覆盖率门禁**（拒绝一刀切 100% 形式主义）：<br>• **核心安全与不变量路径 ≥ 90%**（`ctx.filters` 求值与校验、`ctx.permissions` 权限与环路检测、`@elysia-ai/agent` 五闸工具管道与 `guard` 单调否决、`TurnMachine` 与崩溃恢复、`ctx.config` 原子写与脱敏器）；<br>• **一般核心业务逻辑 ≥ 75%**；<br>• 纯静态类型声明、前端展示样板不强制刷覆盖率，由 Playwright E2E 兜底。 |
+| **G4** | **数据库 Schema 与迁移校验门禁** | `pnpm test:db-migrations` | ① 在全新 SQLite 内存库与临时文件库从 `0001` 顺序跑通至最新迁移，验证 12 张核心表、索引、外键与 `CHECK` 约束；<br>② 比对已发布历史迁移文件的 SHA-256 校验和，拦截任何对已发布迁移的篡改；<br>③ 校验 `packages/database/src/schema.ts` Kysely 类型与真实 DDL 列集合一致；<br>④ 主干与 Release 流水线额外在 PostgreSQL 16 容器中跑通同一套迁移与契约测试。 |
+| **G5** | **文档一致性自动校验门禁** | `node scripts/docs-check.mjs`<br>（`pnpm check:docs`） | ① 全仓 `README.md` 与 `docs/**/*.md` 所有相对 Markdown 链接目标文件真实存在；<br>② `docs/40-modules/*/*.md` 全部 19 份子模块页具备规定深度与核心结构；<br>③ 文档内所有 TS 代码块零 `enum`/`const enum`、零 `@Inject(` 装饰器、零构造函数参数属性、零 Zod v4 `.default({})` 陷阱、零 `require.cache`、零 `ctx.on('...*')` 通配符；<br>④ 文档中引用的 `ctx.<key>` 服务键与 12 张表名与权威契约一致；<br>⑤ 零遗留半成品占位词（`TODO`、`TBD`、`FIXME`、`待定`、`待补充`）。 |
+| **G6** | **构建与打包烟雾测试** | `pnpm build`<br>`pnpm test:smoke` | ① `tsdown` 成功构建全部 8 个核心包与官方插件，逐一核验每个包 `package.json` 的 `"exports"` 目标 JS 与 `.d.ts` 文件真实存在；<br>② `vite build` 成功打包 `@elysia-ai/webui-client`，并校验前端产物不含任何 Node 服务端模块引用；<br>③ **Node ≥ 24.9 原生直跑烟雾验证**：直接用 `node` 裸跑未转译的 TS 源码启动最小核心内核（验证原生 type-stripping + `rewriteRelativeImportExtensions` 真实可用），完成健康检查并优雅关机退出码 `0`。 |
+
+---
+
+## 四、测试夹具与反脆弱（Anti-Flaky）工程约定
+
+为了避免“测试难写导致没人写”或“CI 动不动随机红灯导致大家失去信任”，全仓统一遵守以下 4 条测试工程纪律：
+
+1. **统一测试夹具包（`packages/_test-utils`，私有不发布）**：
+   - 提供 `createTestKernel(overrides?)`、`createMemoryDb()`、`createMockAdapter()`、`createMockLlmProvider(scriptedTurns)` 与 `createTempWorkspace()`；
+   - 新写集成测试只需 10 行即可拉起完整闭环，禁止每个测试文件重复手写大段初始化样板。
+2. **禁止裸 `setTimeout` 赌时间（Anti-Flaky 铁律）**：
+   - 单元测试的超时、防抖、冷却、调度器推进一律使用 Vitest Fake Timers 或注入式可控时钟 `Clock` 接口；
+   - 集成测试等待异步事件必须使用事件同步原语（如 `waitForEvent(ctx, 'agent/turn-end', { timeoutMs: 2000 })`），禁止在用例里写 `await sleep(500)` 盲等。
+3. **测试隔离与零污染**：
+   - 每个用例使用独立 `:memory:` 数据库或基于 `fs.mkdtemp` 的独立临时目录，测试结束在 `afterEach` 自动调用 `shutdownKernel` 并清理临时目录；
+   - 任何测试严禁读写仓库根目录的 `elysia.config.json` 或 `data/`。
+4. **先写回归测试再修 Bug**：
+   - 凡线上或内测发现的缺陷（尤其是过滤器误放行、并发审批撞车、热重载资源泄漏），修复 PR 必须附带一条“修改前必红、修改后必绿”的针对性回归用例。
+
+---
+
+## 五、版本化与 SemVer 演进规范（仅面向 Elysia-AI 自家公开 API）
+
+本节仅规范 **Elysia-AI 自家发布包（`@elysia-ai/*`）与官方配置契约** 的版本演进纪律，不额外背负第三方框架历史包袱。
+
+### 5.1 什么是“受保护的公开 API 表面”？
+
+以下 5 类接口属于受 SemVer 保护的公开契约，其余未在 `"exports"` 暴露的内部文件均视为私有实现（可随时在 Patch/Minor 中调整）：
+
+1. 各 `@elysia-ai/*` 包 `package.json` `"exports"` 中声明的公开函数、类、类型与子入口（如 `@elysia-ai/protocol/satori`）；
+2. [20-plugin-and-service-api.md](../20-conventions/20-plugin-and-service-api.md) 登记的 **15 个核心业务服务**的方法签名与语义；
+3. [21-events-and-pipeline.md](../20-conventions/21-events-and-pipeline.md) 登记的 **23 个权威核心事件**的名称、派发模式与载荷结构；
+4. `elysia.config.json` 的 7 个权威顶层键与官方字段语义（受 `schemaVersion` 保护）；
+5. `package.json` 中的 `"elysia"` 插件清单契约（`manifestVersion: 1`）。
+
+### 5.2 版本号演进策略
+
+| 演进阶段 | 版本范围 | 变更约束说明 |
+|---|---|---|
+| **孵化与垂直闭环期（Phase 1 ~ Phase 2）** | `0.1.0` ~ `0.x.y` | 允许在次版本（`0.y.0`）进行必要的结构打磨，但**凡破坏公开契约的变更必须在 CHANGELOG 顶部单列 `Breaking Changes` 并提供明确迁移步骤**；补丁版（`0.y.z`）只允许 Bug 修复与无破坏补充。 |
+| **正式稳定期（Phase 3 及以后）** | `>= 1.0.0` | 严格遵循 **SemVer 2.0.0**：<br>• **Patch (`x.y.Z`)**：仅缺陷修复、安全补丁、性能优化，100% 向前/向后兼容；<br>• **Minor (`x.Y.0`)**：向后兼容的新功能、新可选配置项、新服务方法或新事件；<br>• **Major (`X.0.0`)**：允许移除已度过弃用周期的旧 API、升级 `schemaVersion` 或调整底层 Node/数据库最低基线。 |
+
+> **Monorepo 核心包版本策略**：L0~L5 的 8 个核心包（`kernel`、`database`、`protocol`、`runtime`、`agent`、`bot-agent`、`webui`、`webui-client`）采用**统一锁定步进发布（Fixed / Lockstep Versioning）**，避免用户组合出“核心包 A 是 `1.2`、核心包 B 是 `1.0`”的隐蔽兼容黑洞；L6 官方插件（适配器、LLM Provider、工具集）按独立 SemVer 演进并通过 `peerDependencies` 声明兼容的核心范围。
+
+### 5.3 公开 API 弃用周期与迁移指引
+
+自 `1.0.0` 起，移除任何公开 API 或配置字段必须完整走完 **三步弃用周期**（总过渡期不少于 **1 个完整 Minor 版本且 ≥ 90 天**）：
+
+1. **阶段 1 · 宣布弃用（Minor `X.Y.0`）**：
+   - 在 TypeScript 类型与文档上标注 `@deprecated` 及明确替代方案；
+   - 在运行时入口发出**每进程仅触发一次（warn-once）**的 `WARN` 级结构化日志（含 `deprecatedApi`、`replacement` 与迁移文档锚点），绝不刷屏；
+   - 保持旧行为 100% 可用，并通过专门的兼容性单测持续护航。
+2. **阶段 2 · 提供迁移工具（Minor `X.Y+1.0` 或同版附带）**：
+   - 涉及 `elysia.config.json` 字段重命名或结构升级时，在 `@elysia-ai/cli` 中提供 `elysia config migrate --dry-run / --apply` 自动保注释迁移命令；
+   - 涉及数据库结构变更时，严格遵守 [31-storage-and-migrations.md](../30-data/31-storage-and-migrations.md) 的 **Expand & Contract（先扩后缩）**前进迁移策略，禁止破坏性原地改列。
+3. **阶段 3 · 正式移除（下一 Major `X+1.0.0`）**：
+   - 删除已过期兼容适配层并更新 `minEngineVersion` 要求；
+   - 若旧配置或旧插件被加载，启动阶段 Fail-Loud 给出带明确修复指引的升级错误码，而非悄无声息失效。
+
+---
+
+## 延伸阅读
+
+- 垂直切片实施路线图与核心风险登记册：[51-roadmap-and-risks.md](./51-roadmap-and-risks.md)
+- Monorepo 仓库结构与 6 条硬依赖红线：[12-repo-and-file-structure.md](../10-architecture/12-repo-and-file-structure.md)
+- 全链路生命周期与崩溃恢复细节：[13-lifecycle.md](../10-architecture/13-lifecycle.md)
+- 插件契约与 15 个核心业务服务：[20-plugin-and-service-api.md](../20-conventions/20-plugin-and-service-api.md)
+- 权威 23 事件与五闸工具管道：[21-events-and-pipeline.md](../20-conventions/21-events-and-pipeline.md)
+- 12 张核心数据库表与显式迁移引擎：[30-database-schema.md](../30-data/30-database-schema.md)、[31-storage-and-migrations.md](../30-data/31-storage-and-migrations.md)

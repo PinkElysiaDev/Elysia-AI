@@ -64,7 +64,7 @@ flowchart TB
   PLUGINS --> L1
 
   WEBUI --> KERNEL
-  WEBUI -.->|可选只读 ctx.get('db', true)| DB
+  WEBUI -.->|"可选只读 ctx.get('db', true)"| DB
   WEBUI -.->|可选事件订阅与控制指令| FUSION
 
   FUSION --> RUNTIME
@@ -217,7 +217,7 @@ flowchart LR
 
 | 桥接方向 | 机制说明 | 安全铁律 |
 |---|---|---|
-| **Command → Tool** | 任意通过 `ctx.commands` 注册且显式声明 `agentExposure: { enabled: true, riskLevel }` 的指令，自动投影为一个标准 Agent Tool（参数 Schema 直接复用指令的 Zod 定义）。模型说“查一下群里今天的待办”，可直接调用对应指令能力。 | **默认关闭（Opt-in）**；执行时**按触发用户的 `identity` 权限与目标 `Channel` 策略双重校验**，严禁模型借机器人自身权限越权执行管理员指令。 |
+| **Command → Tool** | 任意通过 `ctx.commands` 注册且显式声明 `exposeAsTool: true`（配合 `riskLevel`）的指令，自动投影为一个标准 Agent Tool（参数 Schema 直接复用指令的 Zod 定义）。模型说“查一下群里今天的待办”，可直接调用对应指令能力。 | **默认关闭（Opt-in）**；执行时**按触发用户的 `identity` 权限与目标 `Channel` 策略双重校验**，严禁模型借机器人自身权限越权执行管理员指令。 |
 | **Tool → Command** | 声明了 `slashCommand` 映射的只读或受控 Agent Tool（如 `/search`、`/summarize`），可一键暴露为人类可直接敲击的确定性斜杠指令，跳过 LLM 推理直接走快路径，零 Token 消耗。 | 同样经过 `ctx.permissions` 与工具五闸管道中的 `guard` 检查，确保行为一致。 |
 
 **单源多端 `StreamHub` 扇出（Single-Source Multi-Sink Fan-out）**：
@@ -235,7 +235,7 @@ agent_events ──► StreamHub ──► Sink B: 高能力 IM 平台 (Discord 
                         按语义段落/句末边界智能分片投递，隐藏内部思维链，审批以文本指令回复完成
 ```
 
-**跨端审批闭环**：当某个高风险工具触发人工审批（`agent_approvals` 写入 `pending` 记录），`StreamHub` 会同时在 WebUI 弹出审批卡片，并在对应聊天频道按平台能力发出确认提示（按钮或 `/approve <shortId>`）。**任意一端率先批准或拒绝**，数据库通过乐观锁 CAS 更新状态，并立即广播 `approval/resolved` 撤销另一端的待办提示，唤醒挂起的 Turn 继续执行。
+**跨端审批闭环**：当某个高风险工具触发人工审批（`agent_approvals` 写入 `pending` 记录），`StreamHub` 会同时在 WebUI 弹出审批卡片，并在对应聊天频道按平台能力发出确认提示（按钮或 `/approve <shortId>`）。**任意一端率先批准或拒绝**，数据库通过乐观锁 CAS 更新状态，并立即广播 `agent/approval-resolved` 撤销另一端的待办提示，唤醒挂起的 Turn 继续执行。
 
 ---
 
@@ -264,8 +264,8 @@ flowchart TB
 
   BROWSER["浏览器 (@elysia-ai/webui-client)<br/>React 19 + WS 断线自动 seq 补洞"] <===> HONO
 
-  HONO -.->|只读软探测 ctx.get('db', true)<br/>DB 离线时自动降级展示离线提示| DB_SVC
-  HONO -.->|通过 ctx.config / ctx.loader 发起<br/>L0 热读 或 L1 单插件 Fiber 重载| RT
+  HONO -.->|"只读软探测 ctx.get('db', true)，DB 离线时自动降级展示离线提示"| DB_SVC
+  HONO -.->|"通过 ctx.config / ctx.loader 发起 L0 热读或 L1 单插件 Fiber 重载"| RT
   HONO -.->|订阅 StreamHub 与审批事件| AG
   ADAPTERS --- RT
   RT --- DB_SVC
@@ -338,9 +338,9 @@ sequenceDiagram
   FUS->>AG: 写入 Durable Inbox (仅携 ChannelTarget 与摘要)
   Note over AD,RT: InboundSession 在此结束并释放，后续全靠 ChannelTarget
 
-  AG->>DB: appendEvent(turn/start, user/message) → 获 seq
+  AG->>DB: appendEvent(turn.started, user.message) → 获 seq
   AG->>LLM: 投影上下文 + 准入工具集，发起流式请求
-  LLM-->>AG: 流式返回 thinking_delta / text_delta / tool_call
+  LLM-->>AG: 流式返回 thinking_delta / text_delta / tool.call
   AG->>DB: 先落盘事件拿 seq
   AG->>FUS: StreamHub 扇出实时事件
   FUS-->>UI: WS 实时推送思维链与流式文本
@@ -348,7 +348,7 @@ sequenceDiagram
 
   Note over AG: 模型请求调用高风险工具 (进入五闸管道)
   AG->>DB: 创建 agent_approvals (status = pending)
-  AG->>FUS: 广播 approval/requested
+  AG->>FUS: 广播 agent/approval-requested
   par 跨端并发推送审批请求
     FUS-->>UI: 弹出带参审批卡片
   and
@@ -356,11 +356,11 @@ sequenceDiagram
   end
 
   UI->>AG: 管理员点击「批准」(CAS 更新 DB 为 approved)
-  AG->>FUS: 广播 approval/resolved (撤销聊天端待办提示)
-  AG->>AG: 执行工具体 → 校验渲染 → 写入 tool/result 事件
+  AG->>FUS: 广播 agent/approval-resolved (撤销聊天端待办提示)
+  AG->>AG: 执行工具体 → 校验渲染 → 写入 tool.result 事件
   AG->>LLM: 携带工具结果发起下一步 Step
   LLM-->>AG: 返回最终结论并结束 Turn
-  AG->>DB: appendEvent(turn/end)
+  AG->>DB: appendEvent(turn.completed)
   AG->>FUS: StreamHub 扇出终态帧
   FUS-->>UI: 标记 Turn 完成并更新 Token 统计
   FUS-->>AD: 通过 ChannelTarget 发送最终结论

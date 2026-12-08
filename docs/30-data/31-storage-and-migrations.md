@@ -52,7 +52,7 @@
 
 1. **JSONC 原子写协议（层 1）**：
    - 任何通过 WebUI、CLI 或 Agent 修改 `elysia.config.json` 的操作，严禁直接 `fs.writeFile('elysia.config.json', ...)`（中途断电或进程被杀会留下半截损坏 JSON）。
-   - 必须严格执行 4 步：**先备份当前有效配置到 `data/backups/config/` → 写入同目录临时文件 `elysia.config.json.tmp.<pid>.<rand>` → 调用 `fileHandle.sync()` 刷盘 → `fs.rename()` 原子替换目标文件**。
+   - 必须严格执行 4 步：**先备份当前有效配置到 `data/backups/config/` → 写入同目录临时文件 `elysia.config.json.<pid>.<rand>.tmp` → 调用 `fileHandle.sync()` 刷盘 → `fs.rename()` 原子替换目标文件（Windows 遇杀毒/索引锁 `EACCES`/`EBUSY`/`EPERM` 时执行最多 10 次线性退避重试）**。
 2. **WebUI 零依赖 DB 铁律（层 2）**：
    - `@elysia-ai/webui` 启动时只读 `elysia.config.json` 与 `data/webui-auth.json`，不把 `ctx.db` 声明为必选依赖（仅作为可选只读/展示增强）。
    - 当 `ctx.db` 因迁移失败、磁盘满或 PG 网络中断不可用时，WebUI 依然可正常登录，展示数据库诊断告警、在线修改连接配置、浏览 `data/logs/` 与恢复 `data/backups/db/` 快照。

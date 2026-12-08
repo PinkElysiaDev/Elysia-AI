@@ -51,7 +51,7 @@
 | **架构** | `docs/10-architecture/` | 总体分层与 Bot×Agent 融合全景、技术选型与 Cordis 策略、Monorepo 目录树、全链路生命周期 | [总体系统架构](docs/10-architecture/10-system-architecture.md) |
 | **约定** | `docs/20-conventions/` | 插件契约与 15 个核心服务登记表、权威事件与管线、JSONC 配置与热更分级、错误/日志/编码红线 | [插件契约与核心服务 API](docs/20-conventions/20-plugin-and-service-api.md) |
 | **数据** | `docs/30-data/` | 12 张核心数据库表全量 DDL（SQLite/PG）、四分存储模型、迁移与一致性策略 | [数据库表结构 DDL](docs/30-data/30-database-schema.md) |
-| **子模块分页** | `docs/40-modules/` | **18 份独立子模块规范**，覆盖 `kernel / protocol / runtime / agent / webui / ops` 六大域 | [子模块分页总索引](docs/40-modules/40-index.md) |
+| **子模块分页** | `docs/40-modules/` | **19 份独立子模块规范**，覆盖 `kernel / protocol / runtime / agent / webui / ops` 六大域 | [子模块分页总索引](docs/40-modules/40-index.md) |
 | **工程与路线** | `docs/50-engineering/` | 分层测试策略、质量门禁、垂直切片路线图（Phase 1→3）与核心风险登记 | [测试策略与质量门禁](docs/50-engineering/50-testing-and-quality.md) |
 
 ---

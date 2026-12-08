@@ -30,7 +30,7 @@
 1. **保注释增量打补丁**：调用 `jsonc-parser` 的 `modify(rawText, jsonPath, newValue, formattingOptions)` 生成最小字符级编辑集，再用 `applyEdits(rawText, edits)` 产出新文本，原文件所有注释、空行、键顺序完整保留。
 2. **预校验闸门**：对新文本先做完整 Schema 与密钥规范校验；任何错误立即中止，绝不落盘脏配置。
 3. **滚动备份 + 同目录临时文件**：将旧文件备份到 `data/backups/config/elysia.config.<ts>.json`（默认保留最近 20 份），再把新内容写入同目录下的 `elysia.config.json.<pid>.<rand>.tmp` 并调用 `fileHandle.sync()` 刷盘。
-4. **原子 `rename` 与 Windows 杀毒锁重试**：执行 `fs.rename(tmpPath, configPath)` 原子替换。针对 Windows 常见的 `EPERM` / `EBUSY` / `EACCES`（杀毒软件或搜索索引器短暂占用句柄），执行指数退避重试（`20ms → 50ms → 100ms → 200ms → 400ms`，最多 5 次）；若仍失败则清理 `.tmp` 并抛出 `CONFIG_WRITE_LOCKED`。
+4. **原子 `rename` 与 Windows 杀毒锁重试**：执行 `fs.rename(tmpPath, configPath)` 原子替换。针对 Windows 常见的 `EPERM` / `EBUSY` / `EACCES`（杀毒软件或搜索索引器短暂占用句柄），执行 **10 次线性退避重试**（第 `k` 次等待 `25 * k` ms，总退避窗口约 1.375 秒）；若仍失败则清理 `.tmp` 并抛出 `CONFIG_WRITE_LOCKED`。
 
 ---
 
@@ -53,15 +53,31 @@
     "prefixes": ["/", "."],
     "nicknames": ["爱莉", "Elysia"],
     "defaultLocale": "zh-CN",
-    "selfMessagePolicy": "ignore",
+    "selfMessagePolicy": "observe-only",
     "strictSecrets": true,
+    // 两层动态权限第一层：用户可自由增删的稀疏权重等级表（L0 生效）
+    "permissionLevels": [
+      { "id": "blocked", "label": "已封禁", "rank": 0 },
+      { "id": "member", "label": "普通成员", "rank": 10, "tierAlias": "member" },
+      { "id": "admin", "label": "管理员", "rank": 100, "tierAlias": "admin" }
+    ],
+    // 多 Bot 频道路由全局默认策略（L0 生效）
+    "defaultChannelRouting": {
+      "mode": "shared",
+      "fallback": "claim",
+      "allowMentionOverride": true,
+      "failoverGraceMs": 30000
+    },
     "log": {
       "level": "info",
-      "ringBufferSize": 1000
+      "ringBufferSize": 1000,
+      "file": {
+        "enabled": true
+      }
     }
   },
 
-  // 4. 数据库配置（修改连接地址触发 L1 子树重载，WebUI 不断连）
+  // 4. 数据库配置（同方言改 url/pool 触发 L1 子树重载且 WebUI 不断连；跨方言改 dialect 触发 L2 受控重启）
   "database": {
     "dialect": "sqlite",
     "url": "file:./data/elysia.db",
@@ -83,7 +99,7 @@
 
   // 6. Agent 内核全局默认参数（多数为 L0 热读生效）
   "agent": {
-    "defaultModel": "openai/gpt-5",
+    "defaultModel": "anthropic/claude-sonnet-4-5",
     "maxStepsPerTurn": 24,
     "maxConcurrentTurns": 8,
     "defaultTemperature": 0.7,
@@ -104,7 +120,7 @@
     },
     {
       "id": "llm-openai-prod",
-      "plugin": "@elysia-ai/provider-openai",
+      "plugin": "@elysia-ai/llm-openai",
       "enabled": true,
       "group": "providers",
       "config": {
@@ -119,7 +135,7 @@
       "group": "community",
       // when：控制该条目何时挂载（环境/特性开关条件）
       "when": "env.NODE_ENV !== 'test'",
-      // filter：独立 Filter AST 表达式，限制仅在指定平台与群组生效
+      // filter：支持独立 Filter AST 对象（FilterNode）或表达式字符串，限制仅在指定平台与群组生效
       "filter": "platform == 'telegram' && guildId in ['g_1001', 'g_1002']",
       "config": {
         "greeting": "欢迎加入研发交流群！",
@@ -144,8 +160,8 @@ export interface ConfigEntry {
   readonly group?: string
   /** 可选挂载条件表达式（按启动环境或特征位决定是否加载） */
   readonly when?: string
-  /** 可选 Filter AST 字符串，自动编译并绑定到该插件的 Context 作用域 */
-  readonly filter?: string
+  /** 可选 Filter AST 对象（FilterNode）或表达式字符串，自动编译并绑定到该插件的 Context 作用域 */
+  readonly filter?: FilterNode | string
   /** 插件自身配置对象，交由插件导出的同步 Zod Config Schema 校验 */
   readonly config: Record<string, unknown>
 }
@@ -214,30 +230,32 @@ export const AdapterConfig = z.object({
 
 | 级别 | 名称 | 重启范围 | WebUI 连接 | 典型覆盖配置项 |
 |---|---|---|---|---|
-| **L0** | **热读生效** | **0 重启**（仅原子替换内存快照 + 派发 `config/reconciled`） | 完全不断连 | 全局前缀 `runtime.prefixes`、昵称 `runtime.nicknames`、默认语言 `runtime.defaultLocale`、自发消息策略、默认频道路由、权限等级表、动态频道规则、日志级别、Agent 默认温度 / 最大步数 / 并发限额 / 审批超时 |
-| **L1** | **精确子树热重载** | **仅重载受影响的插件 Fiber 及其下游依赖子树** | **完全不断连** | 修改任意 `entries[i].config`、增删或启停 `entries`、变更 `entries[i].filter` / `when`、变更 LLM Provider 密钥、**甚至修改 `database.url` 切换数据库** |
-| **L2** | **受控进程重启** | 由守护进程（Supervisor）优雅排水并拉起新主进程 | 自动重连 + 事件序号补洞无感恢复 | 修改 `webui.host` / `webui.port` / TLS 证书、升级已加载的底层 npm 包版本（ESM 模块图不可卸载）、更换 Node 运行时启动参数 |
+| **L0** | **热读生效** | **0 重启**（仅原子替换内存快照 + 派发 `config/reconciled`） | 完全不断连 | 全局前缀 `runtime.prefixes`、昵称 `runtime.nicknames`、默认语言 `runtime.defaultLocale`、自发消息策略 `runtime.selfMessagePolicy`、默认频道路由 `runtime.defaultChannelRouting`、权限等级表 `runtime.permissionLevels`、动态频道规则、日志级别 `runtime.log.level` 与内存环形缓冲容量 `runtime.log.ringBufferSize`（100–20000，L0）、Agent 默认温度 / 最大步数 / 并发限额 / 审批超时 |
+| **L1** | **精确子树热重载** | **仅重载受影响的插件 Fiber 及其下游依赖子树** | **完全不断连** | 修改任意 `entries[i].config`、增删或启停 `entries`、变更 `entries[i].filter` / `when`、变更 LLM Provider 密钥、开关文件日志 `runtime.log.file.enabled`（L1）、**同方言修改 `database.url` / `database.pool.*`** |
+| **L2** | **受控进程重启** | 由守护进程（Supervisor）优雅排水并拉起新主进程（退出码 `51`） | 自动重连 + 事件序号补洞零刷新恢复 | 修改 `webui.host` / `webui.port` / TLS 证书、**跨方言切换 `database.dialect`（SQLite ↔ PostgreSQL）**、升级已加载的底层 npm 包版本（ESM 模块图不可卸载）、更换 Node 运行时启动参数 |
 
-### 为什么修改 `database.url` 也能做到 L1 热重载且 WebUI 不断连？
+### 为什么同方言修改 `database.url` 可走 L1 热重载，而跨方言切换 `database.dialect` 走 L2？
 
-这是 Elysia-AI 最关键的架构隔离红利之一：
+这是 Elysia-AI 最关键的架构隔离与边界取舍之一：
 
 ```text
   @elysia-ai/kernel（ctx.config / ctx.loader）
     ├── @elysia-ai/webui（常驻控制平面）  ◄── 不强依赖 ctx.db！
     │     └── 仅通过 ctx.get('db', true) 按需探测数据查询能力
     │
-    └── @elysia-ai/database（ctx.db）     ◄── database.url 变更时仅重载此子树
+    └── @elysia-ai/database（ctx.db）     ◄── 同方言改 database.url 时仅重载此子树（L1）
           ├── @elysia-ai/runtime（依赖 db 的持久化能力）
           ├── @elysia-ai/agent（依赖 db 的事件溯源日志）
           └── 依赖 db 的业务插件
 ```
 
-当管理员在 WebUI 中把 SQLite 迁移切换到 PostgreSQL 并点击保存：
-1. `ctx.config` 识别出 `database.url` 属于 **L1 变更**，仅通知 `ctx.loader` 卸载 `ctx.db` 及其依赖子树；
-2. 正在运行中的业务插件和 Agent 有序进入 `UNLOADING`，释放旧连接；
-3. `ctx.db` 用新连接串重新初始化并执行迁移检查，就绪后依赖子树按拓扑顺序自动恢复 `ACTIVE`；
-4. 全程 `ctx.webui` 的 HTTP Server、WebSocket 通道与实时日志流**纹丝不动**，管理员在浏览器里直接亲眼看到数据库重连成功的实时进度条！
+- **同方言修改 `database.url` / `database.pool.*`（L1，WebUI 零断连）**：例如切换 SQLite 数据库文件路径，或将 PostgreSQL 连接串切至新实例/调整连接池参数：
+  1. `ctx.config` 识别出 `database.url` 属于 **L1 变更**，仅通知 `ctx.loader` 卸载 `ctx.db` 及其依赖子树；
+  2. 正在运行中的业务插件和 Agent 有序进入 `UNLOADING`，释放旧连接；
+  3. `ctx.db` 用新连接串重新初始化并执行迁移检查，就绪后依赖子树按拓扑顺序自动恢复 `ACTIVE`；
+  4. 全程 `ctx.webui` 的 HTTP Server、WebSocket 通道与实时日志流**纹丝不动**，管理员在浏览器里直接看到数据库重连成功的实时进度条。
+- **跨方言切换 `database.dialect`（SQLite ↔ PostgreSQL，L2 受控重启）**：
+  - 跨方言切换涉及底层数据库驱动、连接池语义与冷启动恢复流程变更，因此 `ctx.config` 将其判定为 **L2 变更**：新配置原子落盘后，控制面发出重启预告并由内核以退出码 **`51`** 优雅退出，守护进程在 1–2 秒内拉起新 Worker，WebUI 依靠事件序号自动重连补洞、**零刷新无感恢复**。
 
 ### 变更分级声明约定
 

@@ -259,14 +259,16 @@ Elysia-AI 目标运行时为 **Node ≥ 24.9**，全仓坚持 **零运行时语�
 
 ```ts
 export const TurnPhase = {
-  IDLE: 'idle',
-  PREPARING: 'preparing',
+  PROCESSING_INPUT: 'processing_input',
+  AWAITING_MODEL: 'awaiting_model',
   STREAMING: 'streaming',
-  TOOL_EXECUTION: 'tool_execution',
-  WAITING_APPROVAL: 'waiting_approval',
-  COMPACTING: 'compacting',
-  FINALIZING: 'finalizing',
-  TERMINATED: 'terminated',
+  SCHEDULING_TOOLS: 'scheduling_tools',
+  AWAITING_PERMISSION: 'awaiting_permission',
+  EXECUTING_TOOLS: 'executing_tools',
+  AGGREGATING_RESULTS: 'aggregating_results',
+  COMPLETED: 'completed',
+  ABORTED: 'aborted',
+  ERROR: 'error',
 } as const
 
 export type TurnPhase = (typeof TurnPhase)[keyof typeof TurnPhase]

@@ -40,7 +40,7 @@ sequenceDiagram
   Note over UI: 此刻起浏览器已可连接！哪怕后续 P3/P4 失败也能在线排障
 
   Note over W,DB: ── P3: 数据库连接、显式迁移与崩溃恢复 ──
-  W->>DB: 连接 SQLite (WAL) 或 PostgreSQL<br/>执行显式 schema_migrations 校验与迁移<br/>订阅 config/committed 落盘 config_revisions
+  W->>DB: 连接 SQLite (WAL) 或 PostgreSQL<br/>执行显式 schema_migrations 校验与迁移<br/>订阅 config/reconciled 落盘 config_revisions
   W->>DB: 执行崩溃恢复扫描 (回收异常会话、补 TOOL_OUTCOME_UNKNOWN、过期审批置 expired)
 
   Note over W,BIZ: ── P4: 装载业务内核与插件树 + 启动审计 ──
@@ -159,55 +159,62 @@ flowchart TD
 ### 关键设计要点（直击 Koishi 历史痛点）
 
 1. **`author.isSelf` 可配置而非硬编码写死丢弃**：默认关闭防死循环，但支持按频道/测试插件显式开启自发消息放行并强制附加最大递归跳数护栏，彻底解决 Koishi 痛点 1（见 [02-koishi-pain-points.md](../00-overview/02-koishi-pain-points.md)）。
-2. **`channelRouting` 替代粗暴 `assignee`**：支持 `primary_only`（主号响应）、`mention_only`（被 @ 者响应）、`broadcast`（多 Bot 各自独立响应，适用于多角色 AI 群聊）三种显式策略，与 `ctx.filters` 职责泾渭分明，解决 Koishi 痛点 3。
+2. **`channelRouting` 替代粗暴 `assignee`**：`channels.routing_mode` 支持 `inherit`（继承全局默认）、`shared`（多 Bot 共存独立响应）、`mention-only`（仅被 @ 或引用回复者响应）、`primary-bot`（指定主号响应，非主号仅被 @ 响应）、`exclusive-auto`（自动协商单主号且支持一键解除）与 `disabled`（频道静默禁用）六种显式策略，与 `ctx.filters` 职责泾渭分明，解决 Koishi 痛点 3。
 3. **`InboundSession` 严格短命**：慢路径一旦把输入安全写入 `agent_events` 收件箱，`InboundSession` 立即退出舞台、不占内存、不跨异步等待。
 
 ---
 
-## 4. 一次 Agent Turn 的 8 相位状态机生命周期
+## 4. 一次 Agent Turn 的 10 态 `TurnPhase` 状态机生命周期
 
-当 `ctx.agent` 从某个 `AgentSession` 的 Durable Inbox 认领到待处理输入后，启动一次标准的 **Turn（回合）**。一次 Turn 可包含多个 **Step**（每次 Step = 一次模型推理 + 它触发的工具批处理），严格按 **8 个具名相位**流转：
+当 `ctx.agent` 从某个 `AgentSession` 的 Durable Inbox 认领到待处理输入后，启动一次标准的 **Turn（回合）**。一次 Turn 可包含多个 **Step**（每次 Step = 一次模型推理 + 它触发的工具批处理），严格按 **10 个 snake_case `TurnPhase` 状态**（7 个运行相位 + 3 个终态）流转：
 
 ```mermaid
 stateDiagram-v2
-  [*] --> ProcessingInput: 认领 Durable Inbox 输入
+  [*] --> processing_input: 认领 Durable Inbox 输入
 
-  ProcessingInput --> AwaitingModelResponse: 落盘 turn/start & user/message<br/>组装系统提示词 + 裁剪准入工具集 + 投影日志消息
+  processing_input --> awaiting_model: 落盘 turn.started 与 user.message，组装提示词与工具集
 
-  AwaitingModelResponse --> Streaming: 收到 LLM 首包响应帧
-  AwaitingModelResponse --> Error: 模型鉴权/网络/配额重试耗尽
+  awaiting_model --> streaming: 收到 LLM 首包响应帧
+  awaiting_model --> aborted: AbortSignal 触发
+  awaiting_model --> error: 模型鉴权/网络/配额重试耗尽
 
-  Streaming --> SchedulingTools: 流结束且包含 tool_call<br/>(只读安全工具可在流内提前准入 pre-execute)
-  Streaming --> Completing: 流结束且无 tool_call (纯文本/达成终态)
-  Streaming --> Error: 流中途异常中断或收到 AbortSignal
+  streaming --> scheduling_tools: 流结束且包含 tool.call（只读安全工具可流内提前准入）
+  streaming --> completed: 流结束且无 tool.call（纯文本达成终态）
+  streaming --> aborted: AbortSignal 触发
+  streaming --> error: 流中途异常中断且重试耗尽
 
-  SchedulingTools --> AwaitingPermission: 存在工具在 pre-execute 触发人工审批 (ask)
-  SchedulingTools --> ExecutingTools: 全部工具获批或免审放行
+  scheduling_tools --> awaiting_permission: 存在工具命中 G3 人工审批
+  scheduling_tools --> executing_tools: 全部工具获批或免审放行
+  scheduling_tools --> aggregating_results: 全部工具被 G1/G2 拒绝
 
-  AwaitingPermission --> ExecutingTools: 审批通过 (approved) 或单工具拒绝继续其余批
-  AwaitingPermission --> Error: 全部拒绝/超时 fail-closed/审批取消
+  awaiting_permission --> executing_tools: 审批通过（CAS approved）
+  awaiting_permission --> aggregating_results: 审批拒绝或超时 Fail-Closed
+  awaiting_permission --> aborted: AbortSignal 触发
 
-  ExecutingTools --> AggregatingResults: 并发安全工具并行跑、独占工具串行跑<br/>执行后置校验、render 渲染与 post-execute
+  executing_tools --> aggregating_results: 并发安全工具并行、独占工具串行并完成结果渲染
+  executing_tools --> aborted: AbortSignal 触发
 
-  AggregatingResults --> AwaitingModelResponse: 落盘全部 tool/result<br/>检查并吸收 Durable Inbox 新 Steering 消息 → 下一 Step
-  AggregatingResults --> Completing: 命中 concludesTurn / maxSteps / 粘性 maxTokens
+  aggregating_results --> processing_input: 落盘全部 tool.result，检查 steer 队列进入下一 Step
+  aggregating_results --> completed: 命中 stopTurnOnSuccess 收敛
+  aggregating_results --> error: 超过 maxStepsPerTurn
 
-  Completing --> [*]: 落盘 turn/end (completed)<br/>StreamHub 扇出终态帧；若 Inbox 仍有新任务则自动起新 Turn
-  Error --> [*]: 为未完成 tool/call 补合成中止结果<br/>落盘 turn/end (aborted/error/blocked)
+  completed --> [*]: 落盘 turn.completed 并扇出终态帧
+  aborted --> [*]: 为在途 tool.call 补合成结果并落盘 turn.aborted
+  error --> [*]: 为在途 tool.call 补合成结果并落盘 turn.aborted（error）
 ```
 
-### 4.1 八相位职责与关键机制
+### 4.1 10 态 `TurnPhase` 职责与关键机制
 
-| # | 相位名 | 核心动作 | 持久化与并发规则 |
+| # | 相位名（`TurnPhase`） | 核心动作 | 持久化与并发规则 |
 |---|---|---|---|
-| 1 | `ProcessingInput` | 认领收件箱输入；检查上下文长度（必要时触发多级压缩）；按四层作用域树计算本轮准入工具集与分段系统提示词。 | 先写 `turn/start`、`user/message` 拿连续 `seq`（**Model-visible means logged**）。 |
-| 2 | `AwaitingModelResponse` | 将事件日志确定性投影为标准消息列表，经 `llm/stream` 瀑布发往模型适配器（挂接重试、路由、计量）。 | 持有本轮 `AbortController`，随时可被用户 `/stop` 或优雅关机中断。 |
-| 3 | `Streaming` | 逐块接收 `thinking_delta`、`text_delta`、`tool_call`；先写入缓冲/事件日志再由 `StreamHub` 扇出多端。 | **流内提前工具准入（In-Stream Pre-Admission）**：一旦某个声明为只读且并发安全的 `tool_call` 块 JSON 闭合，可提前启动参数校验与五闸前段准备，降低总延迟；但结果提交仍严格按模型声明序号排队。 |
-| 4 | `SchedulingTools` | 对本步全部 `tool_call` 参数深冻结，执行工具五闸前两闸（`tools/pre-execute` 权限判定 + `guard` 单调否决护栏），区分并发批与独占任务。 | 任何 `guard` 否决不可被后续插件翻案。 |
-| 5 | `AwaitingPermission` | 针对需审批的工具写入 `agent_approvals (status = pending)`，经 `ctx.fusion` 向 WebUI 与聊天端同步派发审批卡片，挂起等待结果或超时。 | **Fail-Closed 铁律**：若系统无审批通道或审批超时未决，默认**拒绝执行**并将原因如实返回给模型。 |
-| 6 | `ExecutingTools` | 并发安全工具并行执行，有副作用/写操作工具严格串行执行；大输出超过阈值自动落盘 `data/spills/` 并在结果中附引用句柄。 | 每个工具调用受独立超时与取消熔断保护，工具异常被转化为结构化错误结果交回模型，不炸毁整轮循环。 |
-| 7 | `AggregatingResults` | 经 `tools/post-execute` 脱敏/拦截后，按模型原始调用顺序落盘所有 `tool/result`；同时检查 **Durable Inbox** 是否有用户运行中追加的 Steering 消息，若有则一并吸收进日志。 | 严格保证**每一个 `tool/call` 都有唯一配对的 `tool/result`**。 |
-| 8 | `Completing` / `Error` | 落盘 `turn/end`（附精确 token usage 与终态原因），经 `StreamHub` 广播终态并驱动 IM 端输出收尾段落；随后检查 Inbox 是否还有排队任务以决定回到 `IDLE` 还是自动续跑。 | 即使被强行中止（`aborted`），也必须为在途工具补全合成错误结果，保持事件流结构永远闭合完整。 |
+| 1 | `processing_input` | 认领收件箱输入；检查上下文长度（必要时触发多级压缩）；按四层作用域树计算本轮准入工具集与分段系统提示词。 | 先写 `turn.started`、`user.message` 拿连续 `seq`（**Model-visible means logged**）。 |
+| 2 | `awaiting_model` | 将事件日志确定性投影为标准消息列表，经 `llm/stream` 瀑布发往模型适配器（挂接重试、路由、计量）。 | 持有本轮 `AbortController`，随时可被用户 `/stop` 或优雅关机中断。 |
+| 3 | `streaming` | 逐块接收 `thinking_delta`、`text_delta`、`tool.call`；先写入缓冲/事件日志再由 `StreamHub` 扇出多端。 | **流内提前工具准入（In-Stream Pre-Admission）**：一旦某个声明为只读且并发安全的 `tool.call` 块 JSON 闭合，可提前启动参数校验与五闸前段准备，降低总延迟；但结果提交仍严格按模型声明序号排队。 |
+| 4 | `scheduling_tools` | 对本步全部 `tool.call` 参数深冻结，执行工具五闸前两闸（`tools/pre-execute` 权限判定 + `guard` 单调否决护栏），区分并发批与独占任务。 | 任何 `guard` 否决不可被后续插件翻案。 |
+| 5 | `awaiting_permission` | 针对需审批的工具写入 `agent_approvals (status = pending)`，经 `ctx.fusion` 向 WebUI 与聊天端同步派发审批卡片，挂起等待结果或超时。 | **Fail-Closed 铁律**：若系统无审批通道或审批超时未决，默认**拒绝执行**并将原因如实返回给模型。 |
+| 6 | `executing_tools` | 并发安全工具并行执行，有副作用/写操作工具严格串行执行；大输出超过阈值自动落盘 `data/spills/` 并在结果中附引用句柄。 | 每个工具调用受独立超时与取消熔断保护，工具异常被转化为结构化错误结果交回模型，不炸毁整轮循环。 |
+| 7 | `aggregating_results` | 经 `tools/post-execute` 脱敏/拦截后，按模型原始调用顺序落盘所有 `tool.result`；同时检查 **Durable Inbox** 是否有用户运行中追加的 Steering 消息，若有则一并吸收进日志。 | 严格保证**每一个 `tool.call` 都有唯一配对的 `tool.result`**。 |
+| 8–10 | `completed` / `aborted` / `error` | 落盘终态事件（`turn.completed` 或 `turn.aborted`，附精确 token usage 与终态原因），经 `StreamHub` 广播终态并驱动 IM 端输出收尾段落；随后检查 Inbox 是否还有排队任务以决定回到 `idle` 还是自动续跑。 | 即使被强行中止（`aborted`）或失败（`error`），也必须为在途工具补全合成错误结果，保持事件流结构永远闭合完整。 |
 
 ---
 
@@ -218,14 +225,14 @@ stateDiagram-v2
 ```mermaid
 flowchart TD
   CHANGE["配置变更提交<br/>(WebUI 表单 / API / 文件监听)"] --> VAL["Step 1: Zod v4 全量预校验 + 冲突检测<br/>失败则拒绝写盘并精准返回 field + line:column"]
-  VAL --> WRITE["Step 2: jsonc-parser 局部无损写回<br/>原子落盘 (.tmp + rename, 保留注释)<br/>触发 config/committed → 记入 config_revisions"]
+  VAL --> WRITE["Step 2: jsonc-parser 局部无损写回<br/>原子落盘 (.tmp + rename, 保留注释)<br/>触发 config/reconciled → 记入 config_revisions"]
   WRITE --> DIFF["Step 3: 计算字段级 Diff 并取最高 reloadTier"]
 
-  DIFF -->|"最高 = L0<br/>(提示词/模型参数/频道开关/过滤器/日志级别)"| L0["【L0 毫秒级热读】<br/>原子更新内存配置快照<br/>发射具体事件 (如 config/hot-reloaded)<br/>✅ 0 个 Fiber 重启 · 0 断连"]
+  DIFF -->|"最高 = L0<br/>(提示词/模型参数/频道开关/过滤器/日志级别)"| L0["【L0 毫秒级热读】<br/>原子更新内存配置快照<br/>发射权威事件 config/reconciled<br/>✅ 0 个 Fiber 重启 · 0 断连"]
 
-  DIFF -->|"最高 = L1<br/>(单插件启停/Adapter Token/新增工具插件)"| L1["【L1 单插件/单子树精确重载】<br/>ctx.loader 按 entry.id Diff<br/>仅对受影响 Fiber 调 fiber.update()<br/>Cordis 按依赖序卸载再重建该子树<br/>✅ ctx.webui 纹丝不动 · WS 不断线"]
+  DIFF -->|"最高 = L1<br/>(单插件启停/Adapter Token/新增工具插件)"| L1["【L1 单插件/单子树精确重载】<br/>ctx.loader 按 entry.id Diff 并发射 plugin/status-changed<br/>仅对受影响 Fiber 调 fiber.update()<br/>Cordis 按依赖序卸载再重建该子树<br/>✅ ctx.webui 纹丝不动 · WS 不断线"]
 
-  DIFF -->|"最高 = L2<br/>(WebUI 端口/DB 方言/底层原生依赖变更)"| L2["【L2 受控优雅重启】<br/>向前端广播 system/restarting 预告<br/>Worker 优雅关机并以退出码 51 退出<br/>CLI 守护识别 51 立即拉起新 Worker<br/>✅ 前端不刷新页面，WS 自动重连并按 lastSeq 补洞"]
+  DIFF -->|"最高 = L2<br/>(WebUI 端口/DB 方言/底层原生依赖变更)"| L2["【L2 受控优雅重启】<br/>经 WebUI WS system.notice 广播重启预告<br/>Worker 优雅关机并以退出码 51 退出<br/>CLI 守护识别 51 立即拉起新 Worker<br/>✅ 前端不刷新页面，WS 自动重连并按 lastSeq 补洞"]
 ```
 
 ### L0 / L1 / L2 典型场景分级对照表
@@ -236,7 +243,7 @@ flowchart TD
 | **L1 局部 Fiber 重载** | `50ms ~ 1s` | 仅卸载并重建变更条目及其直接依赖子 Fiber | 启用/禁用某个插件、修改某个 QQ Bot 的 OneBot 地址/Token、增删 MCP Server、替换单个 LLM API Key | **塔台常亮不断线**：仅受影响的那个 Bot/插件短暂重连，其他 Bot 与 WebUI 零抖动。 |
 | **L2 受控优雅重启** | `1s ~ 3s` | 整进程有序替换（退出码 `51` 交接给 `@elysia-ai/cli` 守护） | 修改 `webui.port` / `webui.host`、切换 `database.dialect`（SQLite ↔ PG）、升级/安装原生 npm 插件 | **平滑续订不白屏**：页面顶部出现轻量“正在重启重连…”状态条，1~2 秒后 WS 自动补齐缺失帧并恢复交互。 |
 
-> **事件订阅规范提醒**：所有热更新通知均使用明确具名事件（如 `config/hot-reloaded`、`config/committed`、`loader/entry-updated`），**全仓严禁使用 `ctx.on('xxx/*')` 通配符监听**（详见 [21-events-and-pipeline.md](../20-conventions/21-events-and-pipeline.md)）。
+> **事件订阅规范提醒**：所有热更新通知均使用明确具名事件（如 `config/reconciled`、`plugin/status-changed`），**全仓严禁使用 `ctx.on('xxx/*')` 通配符监听**（详见 [21-events-and-pipeline.md](../20-conventions/21-events-and-pipeline.md)）。
 
 ---
 
@@ -253,13 +260,18 @@ Elysia-AI 在 `@elysia-ai/kernel` 中封装了专用的 **`shutdownKernel(ctx, o
 flowchart LR
   SIG["收到 SIGINT / SIGTERM<br/>或 L2 重启指令"] --> S1["① 置位 shuttingDown = true<br/>不可逆门闩，拒绝一切新插件/新 effect"]
   S1 --> S2["② 停止外部入站<br/>Adapter 停收消息 · Scheduler 停触发<br/>WebUI 广播关机/重启预告"]
-  S2 --> S3["③ 优雅排水 (Drain, 宽限 5~10s)<br/>等待在途快路径指令完成<br/>给在途 Agent Turn 发 AbortSignal<br/>并等待落盘 turn/end (shutdown)"]
+  S2 --> S3["③ 优雅排水 (Drain, 宽限 5~10s)<br/>等待在途快路径指令完成<br/>给在途 Agent Turn 发 AbortSignal<br/>并等待落盘 turn.aborted (shutdown)"]
   S3 --> S4["④ 显式卸载根下全部子 Fiber<br/>(绝不调 root.fiber.dispose!)<br/>先拆业务子树，最后拆 ctx.webui"]
   S4 --> S5["⑤ 刷盘关闭基础设施<br/>SQLite wal_checkpoint(TRUNCATE)<br/>db.close() · Pino/OTel flush"]
-  S5 --> S6["⑥ 干净退出<br/>正常退出码 0 / L2 重启码 51<br/>(15s 总超时保险丝兜底强退)"]
+  S5 --> S6["⑥ 干净退出<br/>退出码 0 正常 / 1 致命启动错 / 51 L2 重载 / 52 强制安全停机<br/>(15s 总超时保险丝兜底强退)"]
 ```
 
-- **双进程信号协同**：在 `@elysia-ai/cli` 守护模式下，守护进程捕获 `SIGINT`/`SIGTERM` 后转发给 Worker 并等待其完成上述 6 步；仅当 Worker 返回约定退出码 **`51`** 时，守护进程才判定为“L2 计划内重启”并立刻拉起新 Worker；若返回 `0` 则守护进程一并正常退出；若为非零异常崩溃，守护进程执行指数退避拉起并在连续崩溃达到阈值（如 1 分钟内 5 次）时熔断停止，避免无限刷屏。
+- **双进程信号协同与 4 退出码语义**：在 `@elysia-ai/cli` 守护模式下，守护进程捕获 `SIGINT`/`SIGTERM` 后转发给 Worker 并等待其完成上述 6 步；守护进程严格按 4 个约定退出码决策：
+  - **`0`（正常退出）**：Worker 正常关机，守护进程随之正常退出；
+  - **`1`（致命启动错误）**：顶层配置损坏、端口冲突、迁移校验失败等不可自愈错误，守护进程**绝不重启**并透传退出码 `1`；
+  - **`51`（L2 受控重载）**：计划内配置/依赖重启，守护进程立即拉起新 Worker；
+  - **`52`（强制安全停机）**：触发安全策略熔断或管理员要求强制停机，守护进程**绝不重启**并立即收口退出；
+  - 其他非零异常崩溃：守护进程执行指数退避拉起并在连续崩溃达到阈值（如 1 分钟内 5 次）时熔断停止，避免无限刷屏。
 
 ### 6.2 冷启动崩溃恢复（应对 `SIGKILL` / OOM / 宿主机断电）
 
@@ -267,10 +279,10 @@ flowchart LR
 
 | 扫描目标表 | 发现的异常残留形态 | 自动修复动作 | 设计哲学 |
 |---|---|---|---|
-| **`agent_sessions`** | `status = 'running'` 且无当前活跃进程持有租约 | 将会话状态重置为 `'interrupted'`（或 `'idle'`），释放频道排队锁并记录恢复审计事件。 | 防止“频道永久卡死在运行中、再也不理人”。 |
-| **`agent_events`** | 会话末尾存在已落盘 `tool/call`，但缺少对应 `tool/result`（悬空工具调用） | 为每一个悬空 `tool/call` 追加一条合成 `tool/result` 事件，状态码置为 **`TOOL_OUTCOME_UNKNOWN`**，提示内容明确告知模型：“上一次进程在执行该工具时意外崩溃，无法确认外部副作用是否已完成，请先只读核查现状后再决定下一步”；同时补写 `turn/end (reason: 'crash_recovered')`。 | **绝不盲目自动重试有副作用的工具**（避免重复发消息、重复删文件或重复扣费），也绝不假装成功，把核实权交回模型与用户。 |
-| **`agent_approvals`** | `status = 'pending'` 且已超过 `expires_at` 或原 Turn 已因崩溃终止 | 统一更新为 `status = 'expired'`，标记 `resolved_by = 'system:crash_recovery'`。 | **严格 Fail-Closed**：任何失去上下文确认的待审操作一律失效，宁可让用户重发起，绝不越权放行。 |
-| **`scheduled_jobs`** | 错过了触发时间的周期任务或半途中断的一次性任务 | 按任务声明的 `misfirePolicy`（默认 `skip` / 可选 `fire_once`）收敛下次触发时间，避免停机一晚重启后一口气补发 50 条重复提醒。 | 防止惊群效应与群聊刷屏事故。 |
+| **`agent_sessions`** | `status = 'running'` 且无当前活跃进程持有租约 | 将会话状态重置为 `'idle'`，释放频道排队锁并记录恢复审计事件。 | 防止“频道永久卡死在运行中、再也不理人”。 |
+| **`agent_events`** | 会话末尾存在已落盘 `tool.call`，但缺少对应 `tool.result`（悬空工具调用） | 为每一个悬空 `tool.call` 追加一条合成 `tool.result` 事件，状态码置为 **`TOOL_OUTCOME_UNKNOWN`**，提示内容明确告知模型：“上一次进程在执行该工具时意外崩溃，无法确认外部副作用是否已完成，请先只读核查现状后再决定下一步”；同时补写 `turn.aborted`（`reason: 'crash_recovered'`）。 | **绝不盲目自动重试有副作用的工具**（避免重复发消息、重复删文件或重复扣费），也绝不假装成功，把核实权交回模型与用户。 |
+| **`agent_approvals`** | `status = 'pending'` 的待审批单 | 仅对**已超过 `expires_at`** 的审批单更新为 `status = 'expired'`（`resolved_by_user_id = NULL`）；对**尚未过期**的 `pending` 审批单重新挂载审批监听与超时计时器，等待管理员跨端裁决或到期自动收敛。 | **严格 Fail-Closed 且兼顾恢复连续性**：已过期工单绝不放行，未过期工单重启后仍可由管理员明确批准或拒绝。 |
+| **`scheduled_jobs`** | 错过了触发时间的周期任务或半途中断的一次性任务 | 按任务声明的 `MisfirePolicy`（`'skip' | 'catch-up-once'`，默认 `'skip'`）收敛下次触发时间，避免停机一晚重启后一口气补发 50 条重复提醒。 | 防止惊群效应与群聊刷屏事故。 |
 
 ---
 

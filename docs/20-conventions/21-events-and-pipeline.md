@@ -96,8 +96,10 @@ for (const eventName of PROTOCOL_LIFECYCLE_EVENTS) {
 | 精确事件名 | 派发模式 | 发布者 | 载荷类型 | 支持 `Context.filter` | 典型消费者 |
 |---|---|---|---|---|---|
 | `runtime/session-created` | `emit` | `@elysia-ai/runtime` | `InboundSession`（`thisArg` 为 `session`） | **是**（已焊 `[Context.filter]`） | 作用域插件、入站中间件驱动、群聊旁听采样器 |
-| `runtime/before-send` | `waterfall` | `@elysia-ai/runtime` | `(sendCtx: OutboundSendContext, next)`（`thisArg` 可选绑定会话/目标过滤器） | **是** | 敏感词审核、频控流控、统一签名/水印、消息格式改写 |
-| `runtime/after-send` | `emit` | `@elysia-ai/runtime` | `OutboundSentRecord` | **是** | 发出消息持久化、统计打点、WebUI 实时消息流 |
+| `runtime/before-send` | `waterfall` | `@elysia-ai/protocol`（`MessageEncoder` 单一派发，接收 `ctx.runtime` 透传的可选 `OutboundFilterContext`） | `(sendCtx: OutboundSendContext, next)`（`thisArg` 可选绑定会话/目标过滤器） | **是** | 敏感词审核、频控流控、统一签名/水印、消息格式改写 |
+| `runtime/after-send` | `emit` | `@elysia-ai/protocol`（`MessageEncoder` 单一派发，接收 `ctx.runtime` 透传的可选 `OutboundFilterContext`） | `OutboundSentRecord` | **是** | 发出消息持久化、统计打点、WebUI 实时消息流 |
+
+> **单一派发者防重约定**：`runtime/before-send` 与 `runtime/after-send` 虽属运行时出站契约命名空间，但全仓有且仅有一个派发点——`@elysia-ai/protocol` 的 `MessageEncoder`（由 `ctx.runtime` 透传可选 `OutboundFilterContext`，严禁 `ctx.runtime` 与 `ctx.protocol` 双重派发），确保无论走 `ctx.runtime.send` 还是 Agent 异步经 `ChannelTarget` 出站，每条消息都精确触发一次出站拦截与审计。
 
 ### 3.3 Agent 层事件（`@elysia-ai/agent`，11 个）
 
@@ -221,7 +223,7 @@ declare module '@elysia-ai/kernel' {
 import { Context } from '@elysia-ai/kernel'
 
 export class InboundSession {
-  // ... 会话属性：platform, selfId, channelId, guildId, userId, isDirect, elements, text ...
+  // ... 会话属性：platform, botId, channelId, guildId, userId, isDirect, elements, text ...
 
   /**
    * 焊接到 Cordis v4 事件过滤协议：
@@ -255,12 +257,14 @@ export const MiddlewareOrder = {
   SECURITY: -100,
   /** 前置会话增强、上下文预处理 */
   PREPROCESS: -50,
-  /** 默认业务中间件 */
-  DEFAULT: 0,
-  /** 统一指令解析器内置槽位 */
+  /** 统一指令解析器内置槽位（指令优先于常规业务与 Agent 融合） */
   COMMANDS: 100,
-  /** Bot×Agent 自然语言融合兜底接管 */
-  AGENT_FALLBACK: 200,
+  /** 默认常规业务中间件 */
+  BUSINESS: 200,
+  /** Bot×Agent 自然语言融合接管 */
+  FUSION: 500,
+  /** 兜底纠错与未命中提示 */
+  FALLBACK: 900,
 } as const
 
 export type MiddlewareOrder = (typeof MiddlewareOrder)[keyof typeof MiddlewareOrder]
@@ -285,7 +289,7 @@ export type MiddlewareFn = (
 ) => Awaitable<MiddlewareResult>
 
 export interface MiddlewareOptions {
-  /** 数值越小越先执行，默认 0 */
+  /** 数值越小越先执行，默认 MiddlewareOrder.BUSINESS (200) */
   readonly order?: number
   /** 是否接收 Bot 自己发出的消息；默认 false（强防回声死循环） */
   readonly includeSelf?: boolean

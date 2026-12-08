@@ -15,7 +15,7 @@
 
 > **核心拆表原则**：什么数据由谁负责写，就进谁的柜子；高频检索的元数据与高频追加的大流水拆表；绝不把不同生命周期、不同写入频率的数据混塞在同一张“万能大表”里。
 >
-> 关于哪些数据不该进数据库（例如 `elysia.config.json` 静态启动骨架、`data/secrets.json` 敏感密钥与 WebUI 鉴权、`data/spills/` 超大工具输出），请见 [四分存储模型、迁移与一致性策略](./31-storage-and-migrations.md)。
+> 关于哪些数据不该进数据库（例如 `elysia.config.json` 静态启动骨架、`data/secrets.json` 敏感密钥、独立存放 WebUI 鉴权凭据的 `data/webui-auth.json`、`data/spills/` 超大工具输出），请见 [四分存储模型、迁移与一致性策略](./31-storage-and-migrations.md)。
 
 ---
 
@@ -243,11 +243,14 @@ Elysia-AI 的业务查询全部通过 **Kysely** 构建。为了让一套查询�
 // packages/database/src/schema.ts（片段示例，严格符合 erasableSyntaxOnly: true）
 import type { ColumnType, Generated } from 'kysely';
 
+// 注：ChannelRoutingMode 权威值由 @elysia-ai/runtime 导出；@elysia-ai/database 仅定义等价字符串列类型约束，不产生反向依赖
 export const ChannelRoutingMode = {
-  Inherit: 'inherit',
-  PrimaryOnly: 'primary_only',
-  AllBots: 'all_bots',
-  Disabled: 'disabled',
+  INHERIT: 'inherit',
+  SHARED: 'shared',
+  MENTION_ONLY: 'mention-only',
+  PRIMARY_BOT: 'primary-bot',
+  EXCLUSIVE_AUTO: 'exclusive-auto',
+  DISABLED: 'disabled',
 } as const;
 export type ChannelRoutingMode =
   (typeof ChannelRoutingMode)[keyof typeof ChannelRoutingMode];
@@ -354,7 +357,7 @@ CREATE INDEX idx_schema_migrations_applied
 CREATE TABLE users (
   id           TEXT    NOT NULL PRIMARY KEY,    -- UUIDv7
   display_name TEXT    NOT NULL DEFAULT '',
-  level        INTEGER NOT NULL DEFAULT 1 CHECK (level >= 0),
+  level        INTEGER NOT NULL DEFAULT 10 CHECK (level >= 0), -- 默认 10 (member)，对齐稀疏权重体系（member=10, admin=100）
   flags        INTEGER NOT NULL DEFAULT 0,      -- 位掩码，强制 SQL 原子位运算更新
   locale       TEXT,                            -- BCP-47，如 'zh-CN' / 'en-US'；NULL 表示继承默认
   deleted_at   INTEGER,                         -- NULL=正常；非 NULL=软删除时间（UTC ms）
@@ -429,8 +432,8 @@ CREATE TABLE channels (
   name           TEXT    NOT NULL DEFAULT '',
   locale         TEXT,                          -- 频道级默认语言（BCP-47）
   routing_mode   TEXT    NOT NULL DEFAULT 'inherit'
-                 CHECK (routing_mode IN ('inherit', 'primary_only', 'all_bots', 'disabled')),
-  primary_bot_id TEXT,                          -- 当 routing_mode='primary_only' 时的主响应 Bot ID
+                 CHECK (routing_mode IN ('inherit', 'shared', 'mention-only', 'primary-bot', 'exclusive-auto', 'disabled')),
+  primary_bot_id TEXT,                          -- 当 routing_mode IN ('primary-bot', 'exclusive-auto') 时生效的主响应 Bot ID
   flags          INTEGER NOT NULL DEFAULT 0,    -- 频道位掩码（如允许自发消息回环、开启群旁听等）
   updated_at     INTEGER NOT NULL,
   PRIMARY KEY (platform, channel_id)
@@ -452,7 +455,7 @@ CREATE INDEX idx_channels_primary_bot
 | 字段 | 语义与约束 |
 |---|---|
 | `(platform, channel_id)` | 复合主键。 |
-| `routing_mode` | 多 Bot 协作策略：`inherit`（继承全局配置）、`primary_only`（仅 `primary_bot_id` 响应常规消息，其他 Bot 仍可在显式 `@` 时按规则响应）、`all_bots`（多 Bot 共存并行响应）、`disabled`（本群静默）。 |
+| `routing_mode` | 多 Bot 协作策略（6 态）：`inherit`（继承全局配置 `runtime.defaultChannelRouting`）、`shared`（多 Bot 共存并行响应）、`mention-only`（仅响应显式 `@` 或引用回复）、`primary-bot`（仅 `primary_bot_id` 响应常规消息，其他 Bot 在显式 `@` 时仍可响应）、`exclusive-auto`（显式开启的单号自动独占模式，无主或主离线时按 `fallback` 抢占或静默）、`disabled`（本群静默）。其中 `primary_bot_id` 在 `primary-bot` 与 `exclusive-auto` 模式下生效。 |
 | `flags` | 位掩码（如 `1 << 0` 启用机器人自发消息放行以根治 Koishi 痛点 1、`1 << 1` 启用群聊旁听缓冲、`1 << 2` 静音模式），强制使用 SQL 原子位运算更新。 |
 
 ---
@@ -469,7 +472,7 @@ CREATE TABLE channel_rules (
   scope_id    TEXT    NOT NULL,                 -- global 时固定为 '*'；其他为对应 ID（如 'onebot:123456'）
   plugin_id   TEXT    NOT NULL,                 -- 目标插件 ID，或 '*' 表示全局消息入口规则
   enabled     INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
-  filter_json TEXT    NOT NULL DEFAULT '{"op":"all","children":[]}', -- 标准化 Filter AST JSON
+  filter_json TEXT    NOT NULL DEFAULT '{"op":"and","children":[]}', -- 标准化 FilterNode / FilterAst JSON
   updated_by  TEXT    NOT NULL DEFAULT 'system',-- 操作者（user_id / 'webui:admin' / 'system'）
   updated_at  INTEGER NOT NULL,
   UNIQUE (scope_type, scope_id, plugin_id)
@@ -508,7 +511,7 @@ CREATE TABLE permission_policies (
   scope_id     TEXT    NOT NULL,                -- global 时为 '*'
   capability   TEXT    NOT NULL,                -- 能力标识，如 'cmd:ban' / 'tool:shell.exec' / 'agent:chat'
   effect       TEXT    NOT NULL CHECK (effect IN ('allow', 'deny')),
-  priority     INTEGER NOT NULL DEFAULT 100,    -- 数值越大优先级越高；同优先级 deny 优于 allow
+  priority     INTEGER NOT NULL DEFAULT 100,    -- 同效果多条命中时高 priority 作为解释与溯源基准（显式 deny 永远一票否决压过 allow）
   reason       TEXT    NOT NULL DEFAULT '',     -- 策略备注，供审计与 WebUI 展示
   created_at   INTEGER NOT NULL
 );
@@ -527,7 +530,7 @@ CREATE INDEX idx_perm_capability_priority
 | 字段 | 语义与约束 |
 |---|---|
 | `capability` | 统一能力标识（使用清晰命名空间前缀如 `cmd:<name>`、`tool:<name>`、`agent:<action>`、`webui:<section>`），同时服务于 Bot 指令鉴权与 Agent 五闸工具管道鉴权。 |
-| `effect` & `priority` | 策略裁决遵循“高 `priority` 胜出；同 `priority` 下显式 `deny` 绝对优先于 `allow`；无显式策略时回落到 `users.level` 门槛判定”。 |
+| `effect` & `priority` | 策略裁决严格对齐 `423` 安全铁律：**显式 `deny` 永远压过 `allow`（一票否决，无视 `priority` 大小）**；同效果多条策略命中时，按 `priority` 降序取最高优先级作为裁决解释与溯源基准；无任何显式策略命中时，回落到第一层 `users.level` 门槛判定。 |
 
 ---
 
@@ -840,9 +843,9 @@ Elysia-AI 强制要求所有 `flags` 修改走 **SQL 层原子位运算**（SQLi
 ```ts
 // 位标志定义：统一使用 as const 常量对象 + 联合类型（遵循 erasableSyntaxOnly: true）
 export const ChannelFlag = {
-  AllowSelfMessage: 1 << 0, // 允许处理机器人自发消息（根治 Koishi 痛点 1）
-  AmbientBuffer: 1 << 1,    // 开启群聊旁听缓冲
-  Muted: 1 << 2,            // 频道静音
+  ALLOW_SELF_MESSAGE: 1 << 0, // 允许处理机器人自发消息（根治 Koishi 痛点 1）
+  AMBIENT_BUFFER: 1 << 1,     // 开启群聊旁听缓冲
+  MUTED: 1 << 2,              // 频道静音
 } as const;
 export type ChannelFlag = (typeof ChannelFlag)[keyof typeof ChannelFlag];
 ```

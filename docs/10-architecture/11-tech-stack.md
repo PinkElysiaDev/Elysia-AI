@@ -44,7 +44,7 @@
   - `enum` / `const enum` 和装饰器（含 TC39 Stage-3 装饰器 `@Inject`）都需要编译器**改写 AST 并生成运行时代码**，在 Node 原生直跑时会直接报语法错误，并触发 `erasableSyntaxOnly: true` 编译拦截。
   - 替代写法更清晰、零魔法：
     - 常量枚举统一使用 `export const FiberStatus = { PENDING: 'pending', ACTIVE: 'active', ... } as const; export type FiberStatus = (typeof FiberStatus)[keyof typeof FiberStatus];`；
-    - 插件依赖声明统一使用 `definePlugin({ inject: ['db', 'protocol'] as const, schema, apply })` 或服务类的 `static readonly inject = [...] as const`（详见 [20-plugin-and-service-api.md](../20-conventions/20-plugin-and-service-api.md)）。
+    - 插件依赖声明统一使用 `definePlugin({ inject: ['db', 'protocol'] as const, Config, apply })` 或服务类的 `static readonly inject = [...] as const`（详见 [20-plugin-and-service-api.md](../20-conventions/20-plugin-and-service-api.md)）。
 - **关键决策 2：为什么不强开 `isolatedDeclarations: true`？**
   - `isolatedDeclarations` 要求所有导出函数和导出变量**手动写出完整显式返回类型**，这对重度使用 **Zod v4** 组合推导（如 `export const ConfigSchema = z.object({ ... })`、`z.infer<typeof ConfigSchema>`）的代码是灾难性的折磨——开发者被迫把同一个 Schema 手抄两遍。
   - 本仓包数量克制（8 个核心包 + 官方插件），`tsdown` 结合 `tsc --noEmit` 与项目引用增量类型检查已足够快，因此**明确不开 `isolatedDeclarations`**，换取 Zod 驱动的单一类型真相源体验。
