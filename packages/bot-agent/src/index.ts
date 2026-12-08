@@ -3,8 +3,9 @@
  * configuration schemas & delegation modes, 4-mode `ConversationKey` resolution,
  * bounded redacted in-memory `AmbientBuffer`, sliding `MessageCoalescer`, authenticated
  * prompt envelope builder, fault-isolated `StreamHub` with monotonic status rank guards,
- * Markdown code-fence-aware IM chunker + `ChannelRateLimiter`, and `BotAgentFusionService`
- * (`ctx.fusion`).
+ * Markdown code-fence-aware IM chunker + `ChannelRateLimiter`, bidirectional Command <-> Tool
+ * bridge, cross-channel async `ApprovalRouter`, controlled `bot.*` toolset, and
+ * `BotAgentFusionService` (`ctx.fusion`).
  */
 
 import type { BotAgentFusionService } from './service.ts'
@@ -16,6 +17,50 @@ export {
   type AmbientMessageEntry,
   createAmbientBuffer,
 } from './ambient-buffer.ts'
+export {
+  type AdminApprovalTarget,
+  type AdminApprovalTargetResolver,
+  APPROVAL_BUTTON_ACTION_PREFIX,
+  APPROVAL_RESOLVE_CAPABILITY,
+  type ApprovalCardSyncRecord,
+  ApprovalRouter,
+  type ApprovalRouterOptions,
+  createApprovalRouter,
+  type DispatchedApprovalCard,
+  formatApprovalButtonActionId,
+  parseApprovalButtonActionId,
+  type ResolvedApprovalStatus,
+} from './approval-router.ts'
+export {
+  BOT_ADD_REACTION_TOOL_NAME,
+  BOT_FETCH_HISTORY_TOOL_NAME,
+  BOT_FILE_SEND_CAPABILITY,
+  BOT_HISTORY_READ_CAPABILITY,
+  BOT_MEDIA_SEND_CAPABILITY,
+  BOT_REACTION_ADD_CAPABILITY,
+  BOT_SEND_FILE_TOOL_NAME,
+  BOT_SEND_IMAGE_TOOL_NAME,
+  type BotAddReactionInput,
+  BotAddReactionInputSchema,
+  type BotControlToolsOptions,
+  type BotFetchHistoryInput,
+  BotFetchHistoryInputSchema,
+  type BotSendFileInput,
+  BotSendFileInputSchema,
+  type BotSendImageInput,
+  BotSendImageInputSchema,
+  DEFAULT_FETCH_HISTORY_LIMIT,
+  isCrossChannelTarget,
+  MAX_FETCH_HISTORY_LIMIT,
+  registerBotControlTools,
+} from './bot-tools.ts'
+export {
+  type BridgeCommandAsToolOptions,
+  CommandToolBridge,
+  type CommandToolBridgeOptions,
+  createCommandToolBridge,
+  type ExposeToolAsCommandOptions,
+} from './bridge.ts'
 export {
   AmbientConfigSchema,
   ApprovalNotifyMode,

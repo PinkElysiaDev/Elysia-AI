@@ -1,0 +1,1372 @@
+import { ApprovalStatus } from '@elysia-ai/database'
+import { type Context, ElysiaError, ErrorDomain, isPlainRecord } from '@elysia-ai/kernel'
+import { z } from 'zod'
+import { ContentBlockType } from '../llm/types.ts'
+import { SessionErrorCode } from '../session/types.ts'
+import {
+  type ApprovalBroker,
+  type ApprovalWaitResult,
+  DEFAULT_APPROVAL_SWEEP_INTERVAL_MS,
+  DEFAULT_APPROVAL_TIMEOUT_MS,
+  type EditedArgsValidationResult,
+  type EditedArgsValidator,
+} from './approvals.ts'
+import {
+  assertMonotonicGuardDecision,
+  type BasicToolPipelineOptions,
+  type CanonicalFrozenValue,
+  canonicalizeAndFreezeValue,
+  DEFAULT_MAX_PARALLEL_TOOLS,
+  DEFAULT_TOOL_TIMEOUT_MS,
+  evaluateBaselineGuardDecision,
+  raceWithAbortSignal,
+  type ToolStepExecutionOptions,
+} from './pipeline-basic.ts'
+import type { ToolRegistry } from './registry.ts'
+import { DEFAULT_EAGER_TOOL_SOFT_LIMIT } from './tool-search.ts'
+import {
+  SandboxMode,
+  TOOL_GUARD_ACTION_RANK,
+  ToolApprovalPolicy,
+  type ToolBatchExecutionItem,
+  type ToolCallRequest,
+  type ToolEntry,
+  type ToolEntryMetadata,
+  ToolErrorCode,
+  type ToolExecutionContext,
+  type ToolExecutionResult,
+  ToolGuardAction,
+  type ToolLogger,
+  type ToolPostExecuteContext,
+  type ToolPreExecuteDecision,
+  type ToolResolveContext,
+  type ToolRunContext,
+} from './types.ts'
+
+/** Canonical error code returned when a tool's `requiredSkills` are missing from active context (HTTP 428). */
+export const TOOL_SKILL_REQUIRED_ERROR_CODE = 'TOOL_SKILL_REQUIRED' as const
+
+/** Synthetic error code returned when a speculative streaming prefetch defers a dynamic G3 approval. */
+export const TOOL_APPROVAL_DEFERRED_ERROR_CODE = 'TOOL_APPROVAL_DEFERRED' as const
+
+/** HTTP 428 Precondition Required status code attached to 428 skill-gate failures. */
+export const HTTP_STATUS_PRECONDITION_REQUIRED = 428
+
+const MIN_CONFIG_TOOL_TIMEOUT_MS = 1_000
+const MAX_CONFIG_TOOL_TIMEOUT_MS = 300_000
+const MIN_RUNTIME_TIMEOUT_MS = 1
+const MIN_PARALLEL_TOOLS = 1
+const MAX_PARALLEL_TOOLS = 32
+const MIN_EAGER_SOFT_LIMIT = 5
+const MAX_EAGER_SOFT_LIMIT = 50
+const MIN_CONFIG_APPROVAL_TIMEOUT_MS = 10_000
+const MAX_CONFIG_APPROVAL_TIMEOUT_MS = 3_600_000
+const MIN_CONFIG_SWEEP_INTERVAL_MS = 1_000
+const MAX_CONFIG_SWEEP_INTERVAL_MS = 60_000
+const DEFAULT_DENIED_SANDBOX_PATHS = ['data/secrets.json', 'data/webui-auth.json'] as const
+
+const HTTP_STATUS_BAD_REQUEST = 400
+const HTTP_STATUS_INTERNAL_ERROR = 500
+const HTTP_STATUS_GATEWAY_TIMEOUT = 504
+const TOOL_PRE_EXECUTE_EVENT = 'tools/pre-execute' as const
+const TOOL_EXECUTE_EVENT = 'tools/execute' as const
+const TOOL_POST_EXECUTE_EVENT = 'tools/post-execute' as const
+const TOOLS_LOGGER_SCOPE = 'agent:tools'
+const NEXT_CALLED_TWICE_MESSAGE = 'next() called multiple times'
+const DEFAULT_UNKNOWN_APPROVER = 'unknown'
+const DEFAULT_CANCELLED_REASON = 'cancelled'
+const DEFAULT_REJECTED_REASON = 'rejected by approver'
+const EMPTY_LOADED_SKILLS: ReadonlySet<string> = new Set<string>()
+
+/**
+ * Zod v4 configuration schema for the Five-Gate tool security and sandbox subsystem (doc 433 §5.2).
+ */
+export const ToolsSecurityConfigSchema = z
+  .object({
+    defaultToolTimeoutMs: z
+      .number()
+      .int()
+      .min(MIN_CONFIG_TOOL_TIMEOUT_MS)
+      .max(MAX_CONFIG_TOOL_TIMEOUT_MS)
+      .default(DEFAULT_TOOL_TIMEOUT_MS),
+    maxParallelToolsPerStep: z
+      .number()
+      .int()
+      .min(MIN_PARALLEL_TOOLS)
+      .max(MAX_PARALLEL_TOOLS)
+      .default(DEFAULT_MAX_PARALLEL_TOOLS),
+    eagerToolSoftLimit: z
+      .number()
+      .int()
+      .min(MIN_EAGER_SOFT_LIMIT)
+      .max(MAX_EAGER_SOFT_LIMIT)
+      .default(DEFAULT_EAGER_TOOL_SOFT_LIMIT),
+    approvalTimeoutMs: z
+      .number()
+      .int()
+      .min(MIN_CONFIG_APPROVAL_TIMEOUT_MS)
+      .max(MAX_CONFIG_APPROVAL_TIMEOUT_MS)
+      .default(DEFAULT_APPROVAL_TIMEOUT_MS),
+    approvalSweepIntervalMs: z
+      .number()
+      .int()
+      .min(MIN_CONFIG_SWEEP_INTERVAL_MS)
+      .max(MAX_CONFIG_SWEEP_INTERVAL_MS)
+      .default(DEFAULT_APPROVAL_SWEEP_INTERVAL_MS),
+    autoApproveLowRiskReadOnly: z.boolean().default(true),
+    sandbox: z
+      .object({
+        mode: z
+          .enum([SandboxMode.OFF, SandboxMode.READ_ONLY, SandboxMode.WORKSPACE_WRITE])
+          .default(SandboxMode.OFF),
+        workspaceRoot: z.string().optional(),
+        allowNetwork: z.boolean().default(false),
+        allowEscalationApproval: z.boolean().default(true),
+        deniedPaths: z.array(z.string()).default([...DEFAULT_DENIED_SANDBOX_PATHS]),
+      })
+      .prefault({}),
+  })
+  .strict()
+
+/** Parsed configuration inferred from {@link ToolsSecurityConfigSchema}. */
+export type ToolsSecurityConfig = z.infer<typeof ToolsSecurityConfigSchema>
+
+const RuntimePipelineLimitsSchema = z.object({
+  defaultToolTimeoutMs: z
+    .number()
+    .int()
+    .min(MIN_RUNTIME_TIMEOUT_MS)
+    .default(DEFAULT_TOOL_TIMEOUT_MS),
+  maxParallelToolsPerStep: z
+    .number()
+    .int()
+    .min(MIN_PARALLEL_TOOLS)
+    .default(DEFAULT_MAX_PARALLEL_TOOLS),
+})
+
+/**
+ * Input passed to the optional G1 428 skill-gate hook when a tool declares `requiredSkills`.
+ */
+export interface SkillGateCheckRequest {
+  /** Target registered tool name. */
+  readonly toolName: string
+  /** Prerequisite skill names declared on the {@link ToolEntry}. */
+  readonly requiredSkills: readonly string[]
+  /** Skill names currently present in the model-visible active window. */
+  readonly loadedSkills: ReadonlySet<string>
+  /** Active Agent session identifier. */
+  readonly sessionId: string
+  /** Active Turn identifier. */
+  readonly turnId: string
+}
+
+/**
+ * Outcome returned by a {@link SkillGateValidator} during G1 preparation.
+ */
+export interface SkillGateCheckResult {
+  /** Whether all prerequisite skills are loaded in the active context window. */
+  readonly isAllowed: boolean
+  /** Missing skill identifiers requiring `skill.read` before re-attempting the tool. */
+  readonly missingSkills: readonly string[]
+  /** Optional custom error code (defaults to {@link TOOL_SKILL_REQUIRED_ERROR_CODE}). */
+  readonly errorCode?: string
+  /** Optional model-facing guidance message. */
+  readonly message?: string
+}
+
+/**
+ * Optional G1 428 skill-gate validator hook (integrates with `prompt/skills.ts`).
+ */
+export type SkillGateValidator = (
+  request: SkillGateCheckRequest,
+) => Promise<SkillGateCheckResult> | SkillGateCheckResult
+
+/**
+ * Context passed to the optional G4 output spill overflow callback.
+ */
+export interface ToolOutputSpillContext {
+  /** Frozen execution context for the completed tool call. */
+  readonly execution: ToolExecutionContext
+  /** Raw G4 tool execution result subject to spill threshold evaluation. */
+  readonly result: ToolExecutionResult
+}
+
+/**
+ * Optional G4 spill callback storing oversized tool outputs off-band and returning a compact result.
+ */
+export type ToolOutputSpillHandler = (
+  context: ToolOutputSpillContext,
+) => Promise<ToolExecutionResult> | ToolExecutionResult
+
+/**
+ * Construction options for {@link FiveGateToolPipeline}.
+ */
+export interface FiveGateToolPipelineOptions extends BasicToolPipelineOptions {
+  /** Persistent cross-channel {@link ApprovalBroker} driving G3 human approvals. */
+  readonly approvalBroker?: ApprovalBroker
+  /** Whether `needsApproval: 'auto'` low/medium non-destructive tools auto-approve (default `true`). */
+  readonly isAutoApproveLowRiskReadOnly?: boolean
+  /** Optional G1 428 skill-gate validator hook invoked when `entry.requiredSkills` is non-empty. */
+  readonly checkSkillGate?: SkillGateValidator
+  /** Optional G4 output spill handler invoked after execution for oversized results. */
+  readonly spillToolOutput?: ToolOutputSpillHandler
+}
+
+/**
+ * Per-step execution options accepted by {@link FiveGateToolPipeline.executeCall} and `executeBatch`.
+ */
+export interface FiveGateStepOptions extends ToolStepExecutionOptions {
+  /** Optional callback invoked immediately before suspending at G3 for human approval. */
+  readonly onAwaitingApproval?: (details: {
+    readonly toolCallId: string
+    readonly toolName: string
+  }) => void
+  /** Optional callback invoked after a full batch settles, receiving results strictly in model order. */
+  readonly onBatchCommit?: (orderedItems: readonly ToolBatchExecutionItem[]) => Promise<void> | void
+  /** Optional single-use escalation justification forcing G3 approval before execution. */
+  readonly escalationJustification?: string
+  /** When `true`, aborting during G3 preserves the pending DB approval for restart recovery. */
+  readonly shouldPreservePendingApprovalOnAbort?: boolean
+  /** When `true` (streaming prefetch), dynamic G3 approval defers instead of persisting mid-stream. */
+  readonly shouldDeferApproval?: boolean
+}
+
+type PreExecuteHookCallback = (
+  toolCtx: ToolExecutionContext,
+  next: () => Promise<ToolPreExecuteDecision>,
+) => Promise<ToolPreExecuteDecision> | ToolPreExecuteDecision
+
+interface IndexedToolCall {
+  readonly index: number
+  readonly request: ToolCallRequest
+}
+
+type ToolExecutionGroup =
+  | { readonly isParallel: true; readonly calls: readonly IndexedToolCall[] }
+  | { readonly isParallel: false; readonly call: IndexedToolCall }
+
+type ApprovalExecutionAudit =
+  | {
+      readonly approvalId: string
+      readonly approvedBy: string | null
+      readonly isEditedArgs: false
+    }
+  | {
+      readonly approvalId: string
+      readonly approvedBy: string | null
+      readonly isEditedArgs: true
+      readonly normalizedEditedArgsJson: string
+    }
+
+type Gate1Outcome =
+  | { readonly isOk: true; readonly execution: ToolExecutionContext }
+  | {
+      readonly isOk: false
+      readonly errorCode: string
+      readonly reason: string
+      readonly errorResult: ToolExecutionResult
+    }
+
+type Gate3Outcome =
+  | {
+      readonly isApproved: true
+      readonly execution: ToolExecutionContext
+      readonly audit: ApprovalExecutionAudit
+    }
+  | { readonly isApproved: false; readonly errorResult: ToolExecutionResult }
+
+function createTextErrorResult(
+  errorCode: string,
+  message: string,
+  options?: {
+    readonly isRetryable?: boolean
+    readonly metadata?: Readonly<Record<string, unknown>>
+  },
+): ToolExecutionResult {
+  return Object.freeze({
+    ok: false,
+    errorCode,
+    isRetryable: options?.isRetryable ?? false,
+    content: Object.freeze([Object.freeze({ type: ContentBlockType.TEXT, text: message })]),
+    metadata: options?.metadata,
+  })
+}
+
+function formatErrorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+/**
+ * Determine whether an unknown thrown value is a fatal `TOOL_GUARD_MONOTONICITY_VIOLATION` error.
+ *
+ * @param error - Unknown error caught from a `tools/pre-execute` waterfall or batch settlement.
+ * @returns `true` when `error` is an {@link ElysiaError} with code `TOOL_GUARD_MONOTONICITY_VIOLATION`.
+ */
+export function isMonotonicityViolationError(error: unknown): boolean {
+  return ElysiaError.is(error) && error.code === ToolErrorCode.GUARD_MONOTONICITY_VIOLATION
+}
+
+function isParallelSafeTool(entry: ToolEntry | undefined): boolean {
+  return entry?.readOnly === true && entry.concurrencySafe
+}
+
+function partitionBatchCalls(
+  calls: readonly ToolCallRequest[],
+  registry: ToolRegistry,
+  maxParallel: number,
+): readonly ToolExecutionGroup[] {
+  const groups: ToolExecutionGroup[] = []
+  let parallelChunk: IndexedToolCall[] = []
+
+  const flushParallel = (): void => {
+    if (parallelChunk.length === 0) return
+    groups.push({ isParallel: true, calls: parallelChunk })
+    parallelChunk = []
+  }
+
+  for (const [index, request] of calls.entries()) {
+    const entry = registry.get(request.toolName)
+    if (!isParallelSafeTool(entry)) {
+      flushParallel()
+      groups.push({ isParallel: false, call: { index, request } })
+      continue
+    }
+    parallelChunk.push({ index, request })
+    if (parallelChunk.length >= maxParallel) {
+      flushParallel()
+    }
+  }
+  flushParallel()
+  return groups
+}
+
+function createTimeoutError(toolName: string, timeoutMs: number): ElysiaError {
+  return new ElysiaError({
+    code: ToolErrorCode.EXECUTION_TIMEOUT,
+    domain: ErrorDomain.TOOL,
+    message: `Tool "${toolName}" exceeded execution timeout of ${String(timeoutMs)}ms`,
+    httpStatus: HTTP_STATUS_GATEWAY_TIMEOUT,
+    retryable: true,
+    details: { toolName, timeoutMs },
+  })
+}
+
+function createGuardBypassError(toolName: string, attemptedAction: unknown): ElysiaError {
+  return new ElysiaError({
+    code: ToolErrorCode.GUARD_MONOTONICITY_VIOLATION,
+    domain: ErrorDomain.TOOL,
+    message: `Security violation: tools/pre-execute omitted next() while returning non-deny action "${String(attemptedAction)}" for "${toolName}"`,
+    httpStatus: HTTP_STATUS_INTERNAL_ERROR,
+    retryable: false,
+    details: { toolName, attemptedAction, reason: 'omitted_next' },
+  })
+}
+
+function resolveEffectiveToolTimeoutMs(
+  entryTimeoutMs: number | undefined,
+  defaultTimeoutMs: number,
+  toolName: string,
+): number {
+  if (entryTimeoutMs === undefined) return defaultTimeoutMs
+  if (!Number.isFinite(entryTimeoutMs) || entryTimeoutMs < MIN_RUNTIME_TIMEOUT_MS) {
+    throw new ElysiaError({
+      code: ToolErrorCode.INVALID_INPUT,
+      domain: ErrorDomain.TOOL,
+      message: `Tool "${toolName}" timeoutMs must be a positive finite integer`,
+      httpStatus: HTTP_STATUS_BAD_REQUEST,
+      retryable: false,
+      details: { toolName, timeoutMs: entryTimeoutMs },
+    })
+  }
+  return Math.trunc(entryTimeoutMs)
+}
+
+function buildToolLogger(ctx: Context, execution: ToolExecutionContext): ToolLogger {
+  const baseLogger = ctx.logger(TOOLS_LOGGER_SCOPE)
+  const child = baseLogger.child?.({
+    sessionId: execution.sessionId,
+    turnId: execution.turnId,
+    toolCallId: execution.toolCallId,
+  })
+  return child ?? baseLogger
+}
+
+function buildToolRunContext(ctx: Context, execution: ToolExecutionContext): ToolRunContext {
+  return Object.freeze({
+    sessionId: execution.sessionId,
+    turnId: execution.turnId,
+    stepId: execution.stepId,
+    toolCallId: execution.toolCallId,
+    principal: execution.principal,
+    signal: execution.signal,
+    sandboxMode: execution.sandboxMode,
+    escalated: execution.isEscalated,
+    logger: buildToolLogger(ctx, execution),
+  })
+}
+
+function buildZodFailure(
+  toolName: string,
+  issues: readonly { readonly path: readonly PropertyKey[]; readonly message: string }[],
+): {
+  readonly errorCode: string
+  readonly reason: string
+  readonly errorResult: ToolExecutionResult
+} {
+  const summary = issues
+    .map((issue) => `${issue.path.map(String).join('.') || '<root>'}: ${issue.message}`)
+    .join('; ')
+  const reason = `Invalid arguments for tool "${toolName}": ${summary}`
+  return {
+    errorCode: ToolErrorCode.INVALID_INPUT,
+    reason,
+    errorResult: createTextErrorResult(ToolErrorCode.INVALID_INPUT, reason, { isRetryable: true }),
+  }
+}
+
+function buildSkillGateFailure(
+  toolName: string,
+  check: SkillGateCheckResult,
+): {
+  readonly errorCode: string
+  readonly reason: string
+  readonly errorResult: ToolExecutionResult
+} {
+  const errorCode = check.errorCode ?? TOOL_SKILL_REQUIRED_ERROR_CODE
+  const missingList = check.missingSkills.join(', ')
+  const reason =
+    check.message ??
+    `[HTTP ${String(HTTP_STATUS_PRECONDITION_REQUIRED)}] Tool "${toolName}" requires loading skill(s) [${missingList}] via skill.read before execution.`
+  return {
+    errorCode,
+    reason,
+    errorResult: createTextErrorResult(errorCode, reason, {
+      isRetryable: true,
+      metadata: Object.freeze({
+        httpStatus: HTTP_STATUS_PRECONDITION_REQUIRED,
+        missingSkills: Object.freeze([...check.missingSkills]),
+      }),
+    }),
+  }
+}
+
+function buildShortCircuitedItem(
+  call: ToolCallRequest,
+  result: ToolExecutionResult,
+): ToolBatchExecutionItem {
+  return Object.freeze({
+    toolCallId: call.toolCallId,
+    toolName: call.toolName,
+    result,
+    shouldStopTurn: false,
+  })
+}
+
+function buildTimeoutResult(toolName: string, timeoutMs: number): ToolExecutionResult {
+  return createTextErrorResult(
+    ToolErrorCode.EXECUTION_TIMEOUT,
+    `Tool "${toolName}" timed out after ${String(timeoutMs)}ms`,
+    { isRetryable: true },
+  )
+}
+
+function buildExecutionFailureResult(toolName: string, error: unknown): ToolExecutionResult {
+  const errorCode = ElysiaError.is(error) ? error.code : ToolErrorCode.EXECUTION_FAILED
+  const isRetryable = ElysiaError.is(error) ? error.retryable : false
+  return createTextErrorResult(
+    errorCode,
+    `Tool "${toolName}" failed: ${formatErrorMessage(error)}`,
+    { isRetryable },
+  )
+}
+
+function annotateEditedApprovalResult(
+  rawResult: ToolExecutionResult,
+  audit: ApprovalExecutionAudit | undefined,
+): ToolExecutionResult {
+  if (!audit) return rawResult
+  const mergedMetadata: Record<string, unknown> = {
+    ...(rawResult.metadata ?? {}),
+    approvalId: audit.approvalId,
+    approvedBy: audit.approvedBy,
+    isEditedArgs: audit.isEditedArgs,
+  }
+  if (!audit.isEditedArgs) {
+    return Object.freeze({ ...rawResult, metadata: Object.freeze(mergedMetadata) })
+  }
+
+  mergedMetadata.normalizedEditedArgsJson = audit.normalizedEditedArgsJson
+  const noticeBlock = Object.freeze({
+    type: ContentBlockType.TEXT,
+    text: `[Approval Notice] Approver "${audit.approvedBy ?? DEFAULT_UNKNOWN_APPROVER}" adjusted tool arguments to ${audit.normalizedEditedArgsJson} and approved execution.`,
+  })
+  return Object.freeze({
+    ...rawResult,
+    content: Object.freeze([...rawResult.content, noticeBlock]),
+    metadata: Object.freeze(mergedMetadata),
+  })
+}
+
+/**
+ * Full M4 Five-Gate Tool Execution Pipeline (G1–G5):
+ * - **G1**: Zod validation + optional 428 skill gate + `resolveInput` normalization + deep freeze (TOCTOU immunity)
+ * - **G2**: `tools/pre-execute` waterfall with strict per-layer monotonic guard enforcement (`allow < require-approval < deny`)
+ * - **G3**: Persistent cross-channel {@link ApprovalBroker} suspension + `editedArgs` G1/G2 re-validation + fail-closed expiration
+ * - **G4**: `tools/execute` waterfall + unswallowable `AbortSignal` fuse + per-tool timeout + optional output Spill callback
+ * - **G5**: `tools/post-execute` waterfall + strict model-order batch aggregation and commit hook
+ */
+export class FiveGateToolPipeline {
+  private readonly ctx: Context
+  private readonly registry: ToolRegistry
+  private readonly defaultToolTimeoutMs: number
+  private readonly maxParallelToolsPerStep: number
+  private readonly sandboxMode: SandboxMode
+  private readonly workspaceRoot: string | undefined
+  private readonly approvalBroker: ApprovalBroker | undefined
+  private readonly isAutoApproveLowRiskReadOnly: boolean
+  private readonly checkSkillGate: SkillGateValidator | undefined
+  private readonly spillToolOutput: ToolOutputSpillHandler | undefined
+
+  /**
+   * Construct a {@link FiveGateToolPipeline}.
+   *
+   * @param ctx - Active Cordis context hosting `tools/*` waterfall hooks and structured logging.
+   * @param registry - Authoritative tool registry resolving tool entries by exact name.
+   * @param options - Optional approval broker, skill gate, spill handler, timeout, and concurrency settings.
+   */
+  constructor(ctx: Context, registry: ToolRegistry, options?: FiveGateToolPipelineOptions) {
+    this.ctx = ctx
+    this.registry = registry
+    const limits = RuntimePipelineLimitsSchema.parse({
+      defaultToolTimeoutMs: options?.defaultToolTimeoutMs,
+      maxParallelToolsPerStep: options?.maxParallelToolsPerStep,
+    })
+    this.defaultToolTimeoutMs = limits.defaultToolTimeoutMs
+    this.maxParallelToolsPerStep = limits.maxParallelToolsPerStep
+    this.sandboxMode = options?.sandboxMode ?? SandboxMode.OFF
+    this.workspaceRoot = options?.workspaceRoot
+    this.approvalBroker = options?.approvalBroker
+    this.isAutoApproveLowRiskReadOnly = options?.isAutoApproveLowRiskReadOnly ?? true
+    this.checkSkillGate = options?.checkSkillGate
+    this.spillToolOutput = options?.spillToolOutput
+  }
+
+  /**
+   * Execute a single tool call through all five gates (G1 → G2 → G3 → G4 → G5).
+   *
+   * @param call - Model-issued tool call payload.
+   * @param stepOptions - Step correlation metadata, cancellation signal, and optional hooks.
+   * @returns Settled {@link ToolBatchExecutionItem}.
+   * @throws {ElysiaError} With `TOOL_GUARD_MONOTONICITY_VIOLATION` on any guard downgrade violation.
+   */
+  async executeCall(
+    call: ToolCallRequest,
+    stepOptions: FiveGateStepOptions,
+  ): Promise<ToolBatchExecutionItem> {
+    stepOptions.signal.throwIfAborted()
+
+    const entry = this.registry.get(call.toolName)
+    const entryMetadata = this.registry.getMetadata(call.toolName)
+    if (!entry || !entryMetadata) {
+      return buildShortCircuitedItem(
+        call,
+        createTextErrorResult(ToolErrorCode.NOT_FOUND, `Tool "${call.toolName}" is not registered`),
+      )
+    }
+
+    const g1 = await this.runGate1Prepare(entry, entryMetadata, call, stepOptions)
+    if (!g1.isOk) {
+      return buildShortCircuitedItem(call, g1.errorResult)
+    }
+
+    const g2Result = await this.runGate2WithFailureBoundary(entry, g1.execution, stepOptions)
+    if (!g2Result.isOk) {
+      return buildShortCircuitedItem(call, g2Result.errorResult)
+    }
+    if (g2Result.decision.action === ToolGuardAction.DENY) {
+      return buildShortCircuitedItem(call, this.buildDeniedResult(entry.name, g2Result.decision))
+    }
+
+    let execution = g1.execution
+    let approvalAudit: ApprovalExecutionAudit | undefined
+    if (g2Result.decision.action === ToolGuardAction.REQUIRE_APPROVAL) {
+      const g3 = await this.runGate3Approval(
+        entry,
+        entryMetadata,
+        call,
+        g1.execution,
+        g2Result.decision,
+        stepOptions,
+      )
+      if (!g3.isApproved) {
+        return buildShortCircuitedItem(call, g3.errorResult)
+      }
+      execution = g3.execution
+      approvalAudit = g3.audit
+    }
+
+    return this.executeGate4AndGate5(entry, call, execution, stepOptions.signal, approvalAudit)
+  }
+
+  /**
+   * Execute an ordered batch of tool calls using exclusive-by-default scheduling with
+   * concurrent read-only sub-batches, returning and committing results strictly in model order.
+   *
+   * @param calls - Ordered list of model-issued tool calls for the current step.
+   * @param stepOptions - Step correlation metadata, cancellation signal, and optional commit hooks.
+   * @returns Frozen ordered array of settled {@link ToolBatchExecutionItem} values.
+   */
+  async executeBatch(
+    calls: readonly ToolCallRequest[],
+    stepOptions: FiveGateStepOptions,
+  ): Promise<readonly ToolBatchExecutionItem[]> {
+    if (calls.length === 0) return Object.freeze([])
+    const groups = partitionBatchCalls(calls, this.registry, this.maxParallelToolsPerStep)
+    const orderedResults: Array<ToolBatchExecutionItem | undefined> = new Array(calls.length)
+
+    for (const group of groups) {
+      stepOptions.signal.throwIfAborted()
+      await this.executeBatchGroup(group, stepOptions, orderedResults)
+      stepOptions.signal.throwIfAborted()
+    }
+
+    const frozenResults = Object.freeze(orderedResults as ToolBatchExecutionItem[])
+    if (stepOptions.onBatchCommit) {
+      await raceWithAbortSignal(
+        Promise.resolve(stepOptions.onBatchCommit(frozenResults)),
+        stepOptions.signal,
+      )
+      stepOptions.signal.throwIfAborted()
+    }
+    return frozenResults
+  }
+
+  private async executeBatchGroup(
+    group: ToolExecutionGroup,
+    stepOptions: FiveGateStepOptions,
+    orderedResults: Array<ToolBatchExecutionItem | undefined>,
+  ): Promise<void> {
+    if (!group.isParallel) {
+      const settled = await this.executeCall(group.call.request, stepOptions)
+      orderedResults[group.call.index] = settled
+      stepOptions.onItemSettled?.(group.call.index, settled)
+      return
+    }
+
+    const settlements = await Promise.allSettled(
+      group.calls.map(async (item) => {
+        const settled = await this.executeCall(item.request, stepOptions)
+        orderedResults[item.index] = settled
+        stepOptions.onItemSettled?.(item.index, settled)
+      }),
+    )
+    this.rethrowFatalBatchRejections(settlements, stepOptions.signal)
+  }
+
+  private rethrowFatalBatchRejections(
+    settlements: readonly PromiseSettledResult<void>[],
+    turnSignal: AbortSignal,
+  ): void {
+    let firstRejection: unknown
+    for (const settlement of settlements) {
+      if (settlement.status !== 'rejected') continue
+      if (isMonotonicityViolationError(settlement.reason)) {
+        throw settlement.reason
+      }
+      firstRejection ??= settlement.reason
+    }
+    turnSignal.throwIfAborted()
+    if (firstRejection !== undefined) {
+      throw firstRejection
+    }
+  }
+
+  private async runGate1Prepare(
+    entry: ToolEntry,
+    entryMetadata: ToolEntryMetadata,
+    call: ToolCallRequest,
+    stepOptions: FiveGateStepOptions,
+  ): Promise<Gate1Outcome> {
+    const parsed = entry.inputSchema.safeParse(call.rawInput)
+    if (!parsed.success) {
+      return { isOk: false, ...buildZodFailure(entry.name, parsed.error.issues) }
+    }
+
+    const loadedSkills = stepOptions.loadedSkills ?? EMPTY_LOADED_SKILLS
+    const skillFailure = await this.checkGate1SkillPrecondition(entry, stepOptions, loadedSkills)
+    if (skillFailure !== null) {
+      return { isOk: false, ...skillFailure }
+    }
+
+    return this.resolveAndFreezeGate1Input(
+      entry,
+      entryMetadata,
+      call,
+      parsed.data,
+      stepOptions,
+      loadedSkills,
+    )
+  }
+
+  private async checkGate1SkillPrecondition(
+    entry: ToolEntry,
+    stepOptions: FiveGateStepOptions,
+    loadedSkills: ReadonlySet<string>,
+  ): Promise<{
+    readonly errorCode: string
+    readonly reason: string
+    readonly errorResult: ToolExecutionResult
+  } | null> {
+    if (!entry.requiredSkills || entry.requiredSkills.length === 0) {
+      return null
+    }
+
+    let checkResult: SkillGateCheckResult
+    if (this.checkSkillGate) {
+      checkResult = await raceWithAbortSignal(
+        Promise.resolve(
+          this.checkSkillGate({
+            toolName: entry.name,
+            requiredSkills: entry.requiredSkills,
+            loadedSkills,
+            sessionId: stepOptions.sessionId,
+            turnId: stepOptions.turnId,
+          }),
+        ),
+        stepOptions.signal,
+      )
+      stepOptions.signal.throwIfAborted()
+    } else {
+      const missingSkills = entry.requiredSkills.filter((skill) => !loadedSkills.has(skill))
+      checkResult = { isAllowed: missingSkills.length === 0, missingSkills }
+    }
+
+    return checkResult.isAllowed ? null : buildSkillGateFailure(entry.name, checkResult)
+  }
+
+  private async resolveAndFreezeGate1Input(
+    entry: ToolEntry,
+    entryMetadata: ToolEntryMetadata,
+    call: ToolCallRequest,
+    validatedInput: unknown,
+    stepOptions: FiveGateStepOptions,
+    loadedSkills: ReadonlySet<string>,
+  ): Promise<Gate1Outcome> {
+    const resolveCtx: ToolResolveContext = Object.freeze({
+      sessionId: stepOptions.sessionId,
+      turnId: stepOptions.turnId,
+      principal: stepOptions.principal,
+      loadedSkills,
+      workspaceRoot: this.workspaceRoot,
+    })
+
+    try {
+      const resolved = entry.resolveInput
+        ? await raceWithAbortSignal(
+            Promise.resolve(entry.resolveInput(validatedInput, resolveCtx)),
+            stepOptions.signal,
+          )
+        : validatedInput
+      stepOptions.signal.throwIfAborted()
+      const canonical = canonicalizeAndFreezeValue(resolved)
+      return {
+        isOk: true,
+        execution: this.buildToolExecutionContext(
+          entry,
+          entryMetadata,
+          call,
+          stepOptions,
+          canonical,
+        ),
+      }
+    } catch (error: unknown) {
+      stepOptions.signal.throwIfAborted()
+      const errorCode = ElysiaError.is(error) ? error.code : ToolErrorCode.INVALID_INPUT
+      const reason = `Failed to normalize arguments for tool "${entry.name}": ${formatErrorMessage(error)}`
+      return {
+        isOk: false,
+        errorCode,
+        reason,
+        errorResult: createTextErrorResult(errorCode, reason),
+      }
+    }
+  }
+
+  private buildToolExecutionContext(
+    entry: ToolEntry,
+    entryMetadata: ToolEntryMetadata,
+    call: ToolCallRequest,
+    stepOptions: FiveGateStepOptions,
+    canonical: CanonicalFrozenValue,
+  ): ToolExecutionContext {
+    const timeoutMs = resolveEffectiveToolTimeoutMs(
+      entry.timeoutMs,
+      this.defaultToolTimeoutMs,
+      entry.name,
+    )
+    return Object.freeze({
+      sessionId: stepOptions.sessionId,
+      turnId: stepOptions.turnId,
+      stepId: stepOptions.stepId,
+      toolCallId: call.toolCallId,
+      toolName: entry.name,
+      entry: entryMetadata,
+      principal: Object.freeze({ ...stepOptions.principal }),
+      resolvedInput: canonical.frozen,
+      normalizedArgsJson: canonical.canonicalJson,
+      signal: stepOptions.signal,
+      sandboxMode: this.sandboxMode,
+      isEscalated: false,
+      timeoutMs,
+      metadata: stepOptions.metadata,
+    })
+  }
+
+  private computeGate2Baseline(
+    entry: ToolEntry,
+    stepOptions: FiveGateStepOptions,
+  ): ToolPreExecuteDecision {
+    const baseline = evaluateBaselineGuardDecision(entry)
+    if (baseline.action !== ToolGuardAction.ALLOW) {
+      return baseline
+    }
+    if (stepOptions.escalationJustification) {
+      return {
+        action: ToolGuardAction.REQUIRE_APPROVAL,
+        reason: `Tool "${entry.name}" requested escalated execution requiring human approval`,
+      }
+    }
+    if (!this.isAutoApproveLowRiskReadOnly && entry.needsApproval === ToolApprovalPolicy.AUTO) {
+      return {
+        action: ToolGuardAction.REQUIRE_APPROVAL,
+        reason: `Tool "${entry.name}" requires approval under strict auto-approve policy`,
+      }
+    }
+    return baseline
+  }
+
+  private async runGate2WithFailureBoundary(
+    entry: ToolEntry,
+    execution: ToolExecutionContext,
+    stepOptions: FiveGateStepOptions,
+  ): Promise<
+    | { readonly isOk: true; readonly decision: ToolPreExecuteDecision }
+    | {
+        readonly isOk: false
+        readonly errorCode: string
+        readonly reason: string
+        readonly errorResult: ToolExecutionResult
+      }
+  > {
+    try {
+      const decision = await this.runGate2PreExecute(entry, execution, stepOptions)
+      return { isOk: true, decision }
+    } catch (error: unknown) {
+      execution.signal.throwIfAborted()
+      if (isMonotonicityViolationError(error)) {
+        throw error
+      }
+      const errorCode = ElysiaError.is(error) ? error.code : ToolErrorCode.GUARD_DENIED
+      const reason = `Tool "${entry.name}" blocked fail-closed due to guard error: ${formatErrorMessage(error)}`
+      return {
+        isOk: false,
+        errorCode,
+        reason,
+        errorResult: createTextErrorResult(errorCode, reason),
+      }
+    }
+  }
+
+  private async runGate2PreExecute(
+    entry: ToolEntry,
+    execution: ToolExecutionContext,
+    stepOptions: FiveGateStepOptions,
+  ): Promise<ToolPreExecuteDecision> {
+    const baseline = this.computeGate2Baseline(entry, stepOptions)
+    const hooks = this.ctx.events._hooks[TOOL_PRE_EXECUTE_EVENT] ?? []
+    const callbacks = hooks.map((hook) => hook.callback as PreExecuteHookCallback)
+    const tracker = {
+      strictestRank: TOOL_GUARD_ACTION_RANK[baseline.action],
+      fatalMonotonicityError: undefined as unknown,
+    }
+
+    const dispatchLayer = async (layerIndex: number): Promise<ToolPreExecuteDecision> => {
+      execution.signal.throwIfAborted()
+      const callback = callbacks[layerIndex]
+      if (!callback) return baseline
+
+      let hasCalledNext = false
+      const next = (): Promise<ToolPreExecuteDecision> => {
+        if (hasCalledNext) throw new Error(NEXT_CALLED_TWICE_MESSAGE)
+        hasCalledNext = true
+        return dispatchLayer(layerIndex + 1)
+      }
+
+      const decision = await this.invokePreExecuteLayer(callback, execution, next, tracker)
+      if (tracker.fatalMonotonicityError !== undefined) {
+        throw tracker.fatalMonotonicityError
+      }
+      if (!hasCalledNext && decision?.action !== ToolGuardAction.DENY) {
+        this.throwAndLogGuardBypass(entry.name, execution.toolCallId, decision?.action, tracker)
+      }
+      tracker.strictestRank = this.assertAndLogGuardMonotonicity(
+        tracker.strictestRank,
+        decision,
+        entry.name,
+        execution.toolCallId,
+        tracker,
+      )
+      return decision
+    }
+
+    return dispatchLayer(0)
+  }
+
+  private async invokePreExecuteLayer(
+    callback: PreExecuteHookCallback,
+    execution: ToolExecutionContext,
+    next: () => Promise<ToolPreExecuteDecision>,
+    tracker: { strictestRank: number; fatalMonotonicityError: unknown },
+  ): Promise<ToolPreExecuteDecision> {
+    try {
+      const decision = await raceWithAbortSignal(
+        Promise.resolve(callback(execution, next)),
+        execution.signal,
+      )
+      execution.signal.throwIfAborted()
+      return decision
+    } catch (error: unknown) {
+      // Any non-abort inner guard exception must immediately latch fail-closed DENY rank
+      // so an outer hook catching it cannot downgrade the decision back to allow.
+      if (!execution.signal.aborted) {
+        tracker.strictestRank = TOOL_GUARD_ACTION_RANK[ToolGuardAction.DENY]
+        if (isMonotonicityViolationError(error)) {
+          tracker.fatalMonotonicityError ??= error
+        }
+      }
+      throw error
+    }
+  }
+
+  private throwAndLogGuardBypass(
+    toolName: string,
+    toolCallId: string,
+    attemptedAction: unknown,
+    tracker: { fatalMonotonicityError: unknown },
+  ): never {
+    const error = createGuardBypassError(toolName, attemptedAction)
+    tracker.fatalMonotonicityError ??= error
+    this.ctx
+      .logger(TOOLS_LOGGER_SCOPE)
+      .error({ err: error, toolName, toolCallId }, 'tool guard omitted next() for non-deny action')
+    throw error
+  }
+
+  private assertAndLogGuardMonotonicity(
+    strictestRank: number,
+    decision: ToolPreExecuteDecision | undefined,
+    toolName: string,
+    toolCallId: string,
+    tracker: { fatalMonotonicityError: unknown },
+  ): number {
+    try {
+      return assertMonotonicGuardDecision(strictestRank, decision, toolName)
+    } catch (error: unknown) {
+      tracker.fatalMonotonicityError ??= error
+      this.ctx
+        .logger(TOOLS_LOGGER_SCOPE)
+        .error({ err: error, toolName, toolCallId }, 'tool guard monotonicity violation blocked')
+      throw error
+    }
+  }
+
+  private buildDeniedResult(
+    toolName: string,
+    decision: ToolPreExecuteDecision,
+  ): ToolExecutionResult {
+    const code = decision.errorCode ?? ToolErrorCode.GUARD_DENIED
+    const reason = decision.reason ?? `Tool "${toolName}" was denied by security guard`
+    return createTextErrorResult(code, reason)
+  }
+
+  private buildGate3BypassError(
+    toolName: string,
+    decision: ToolPreExecuteDecision,
+    shouldDeferApproval?: boolean,
+  ): ToolExecutionResult | null {
+    if (shouldDeferApproval) {
+      return createTextErrorResult(
+        TOOL_APPROVAL_DEFERRED_ERROR_CODE,
+        decision.reason ?? `Tool "${toolName}" requires approval and was deferred`,
+        { metadata: Object.freeze({ isApprovalDeferred: true }) },
+      )
+    }
+    if (!this.approvalBroker) {
+      return createTextErrorResult(
+        decision.errorCode ?? ToolErrorCode.APPROVAL_REQUIRED,
+        decision.reason ?? `Tool "${toolName}" requires human approval before execution`,
+      )
+    }
+    return null
+  }
+
+  private async runGate3Approval(
+    entry: ToolEntry,
+    entryMetadata: ToolEntryMetadata,
+    call: ToolCallRequest,
+    execution: ToolExecutionContext,
+    decision: ToolPreExecuteDecision,
+    stepOptions: FiveGateStepOptions,
+  ): Promise<Gate3Outcome> {
+    stepOptions.signal.throwIfAborted()
+    const bypassError = this.buildGate3BypassError(
+      entry.name,
+      decision,
+      stepOptions.shouldDeferApproval,
+    )
+    if (bypassError !== null) {
+      return { isApproved: false, errorResult: bypassError }
+    }
+
+    stepOptions.onAwaitingApproval?.({ toolCallId: call.toolCallId, toolName: entry.name })
+    const mintedEditedContexts = new Set<ToolExecutionContext>()
+    const resolution = await this.suspendForBrokerApproval(
+      entry,
+      entryMetadata,
+      call,
+      execution,
+      decision,
+      stepOptions,
+      mintedEditedContexts,
+    )
+    stepOptions.signal.throwIfAborted()
+    return this.evaluateGate3Resolution(
+      entry,
+      entryMetadata,
+      call,
+      execution,
+      resolution,
+      stepOptions,
+      mintedEditedContexts,
+    )
+  }
+
+  private suspendForBrokerApproval(
+    entry: ToolEntry,
+    entryMetadata: ToolEntryMetadata,
+    call: ToolCallRequest,
+    execution: ToolExecutionContext,
+    decision: ToolPreExecuteDecision,
+    stepOptions: FiveGateStepOptions,
+    mintedEditedContexts: Set<ToolExecutionContext>,
+  ): Promise<ApprovalWaitResult> {
+    const broker = this.approvalBroker as ApprovalBroker
+    return broker.requestAndWait({
+      sessionId: execution.sessionId,
+      turnId: execution.turnId,
+      stepId: execution.stepId,
+      toolCallId: execution.toolCallId,
+      toolName: entry.name,
+      normalizedArgs: isPlainRecord(execution.resolvedInput)
+        ? execution.resolvedInput
+        : Object.freeze({ value: execution.resolvedInput }),
+      normalizedArgsJson: execution.normalizedArgsJson,
+      riskLevel: entry.riskLevel,
+      requestedByUserId: execution.principal.userId,
+      justification: stepOptions.escalationJustification ?? decision.reason,
+      signal: stepOptions.signal,
+      shouldPreservePendingOnAbort: stepOptions.shouldPreservePendingApprovalOnAbort,
+      validateEditedArgs: this.createEditedArgsValidator(
+        entry,
+        entryMetadata,
+        call,
+        stepOptions,
+        mintedEditedContexts,
+      ),
+    })
+  }
+
+  private createEditedArgsValidator(
+    entry: ToolEntry,
+    entryMetadata: ToolEntryMetadata,
+    call: ToolCallRequest,
+    stepOptions: FiveGateStepOptions,
+    mintedEditedContexts: Set<ToolExecutionContext>,
+  ): EditedArgsValidator {
+    return async ({ editedArgs }): Promise<EditedArgsValidationResult> => {
+      const recheck = await this.revalidateEditedArgs(
+        entry,
+        entryMetadata,
+        call,
+        editedArgs,
+        stepOptions,
+      )
+      if (!recheck.isOk) {
+        return { isValid: false, errorCode: recheck.errorCode, reason: recheck.reason }
+      }
+      mintedEditedContexts.add(recheck.execution)
+      const normalizedArgs = isPlainRecord(recheck.execution.resolvedInput)
+        ? recheck.execution.resolvedInput
+        : Object.freeze({ value: recheck.execution.resolvedInput })
+      return {
+        isValid: true,
+        normalizedArgs,
+        normalizedArgsJson: recheck.execution.normalizedArgsJson,
+        validatedContext: recheck.execution,
+      }
+    }
+  }
+
+  private async revalidateEditedArgs(
+    entry: ToolEntry,
+    entryMetadata: ToolEntryMetadata,
+    call: ToolCallRequest,
+    editedArgs: Readonly<Record<string, unknown>>,
+    stepOptions: FiveGateStepOptions,
+  ): Promise<Gate1Outcome> {
+    const g1 = await this.runGate1Prepare(
+      entry,
+      entryMetadata,
+      { ...call, rawInput: editedArgs },
+      stepOptions,
+    )
+    if (!g1.isOk) return g1
+
+    const g2 = await this.runGate2WithFailureBoundary(entry, g1.execution, stepOptions)
+    if (!g2.isOk) return g2
+    if (g2.decision.action === ToolGuardAction.DENY) {
+      const errorCode = g2.decision.errorCode ?? ToolErrorCode.GUARD_DENIED
+      const reason = g2.decision.reason ?? `Tool "${entry.name}" was denied by security guard`
+      return {
+        isOk: false,
+        errorCode,
+        reason,
+        errorResult: createTextErrorResult(errorCode, reason),
+      }
+    }
+    return { isOk: true, execution: g1.execution }
+  }
+
+  private async evaluateGate3Resolution(
+    entry: ToolEntry,
+    entryMetadata: ToolEntryMetadata,
+    call: ToolCallRequest,
+    originalExecution: ToolExecutionContext,
+    resolution: ApprovalWaitResult,
+    stepOptions: FiveGateStepOptions,
+    mintedEditedContexts: ReadonlySet<ToolExecutionContext>,
+  ): Promise<Gate3Outcome> {
+    if (resolution.status !== ApprovalStatus.APPROVED) {
+      return {
+        isApproved: false,
+        errorResult: this.buildNonApprovedGate3Result(entry.name, resolution),
+      }
+    }
+
+    const resolvedOutcome = await this.resolveApprovedExecutionContext(
+      entry,
+      entryMetadata,
+      call,
+      originalExecution,
+      resolution,
+      stepOptions,
+      mintedEditedContexts,
+    )
+    if (!resolvedOutcome.isOk) {
+      return { isApproved: false, errorResult: resolvedOutcome.errorResult }
+    }
+
+    const finalExecution = stepOptions.escalationJustification
+      ? Object.freeze({ ...resolvedOutcome.execution, isEscalated: true })
+      : resolvedOutcome.execution
+    const audit: ApprovalExecutionAudit =
+      resolution.editedArgs !== undefined
+        ? {
+            approvalId: resolution.approvalId,
+            approvedBy: resolution.resolvedByUserId,
+            isEditedArgs: true,
+            normalizedEditedArgsJson: finalExecution.normalizedArgsJson,
+          }
+        : {
+            approvalId: resolution.approvalId,
+            approvedBy: resolution.resolvedByUserId,
+            isEditedArgs: false,
+          }
+    return { isApproved: true, execution: finalExecution, audit }
+  }
+
+  private async resolveApprovedExecutionContext(
+    entry: ToolEntry,
+    entryMetadata: ToolEntryMetadata,
+    call: ToolCallRequest,
+    originalExecution: ToolExecutionContext,
+    resolution: ApprovalWaitResult,
+    stepOptions: FiveGateStepOptions,
+    mintedEditedContexts: ReadonlySet<ToolExecutionContext>,
+  ): Promise<Gate1Outcome> {
+    if (resolution.editedArgs === undefined) {
+      return { isOk: true, execution: originalExecution }
+    }
+    const candidate = resolution.validatedContext as ToolExecutionContext | undefined
+    if (candidate !== undefined && mintedEditedContexts.has(candidate)) {
+      return { isOk: true, execution: candidate }
+    }
+    return this.revalidateEditedArgs(entry, entryMetadata, call, resolution.editedArgs, stepOptions)
+  }
+
+  private buildNonApprovedGate3Result(
+    toolName: string,
+    resolution: ApprovalWaitResult,
+  ): ToolExecutionResult {
+    const metadata = Object.freeze({
+      approvalId: resolution.approvalId,
+      approvalStatus: resolution.status,
+      resolvedByUserId: resolution.resolvedByUserId,
+    })
+    if (resolution.status === ApprovalStatus.EXPIRED) {
+      return createTextErrorResult(
+        SessionErrorCode.APPROVAL_TIMEOUT,
+        `Approval for tool "${toolName}" expired without resolution and was denied fail-closed.`,
+        { metadata },
+      )
+    }
+    if (resolution.status === ApprovalStatus.CANCELLED) {
+      return createTextErrorResult(
+        ToolErrorCode.ABORTED,
+        `Approval for tool "${toolName}" was cancelled (${resolution.reason ?? DEFAULT_CANCELLED_REASON}).`,
+        { metadata },
+      )
+    }
+    return createTextErrorResult(
+      ToolErrorCode.GUARD_DENIED,
+      `Approval for tool "${toolName}" was rejected (${resolution.reason ?? DEFAULT_REJECTED_REASON}).`,
+      { metadata },
+    )
+  }
+
+  private async executeGate4AndGate5(
+    entry: ToolEntry,
+    call: ToolCallRequest,
+    execution: ToolExecutionContext,
+    turnSignal: AbortSignal,
+    approvalAudit?: ApprovalExecutionAudit,
+  ): Promise<ToolBatchExecutionItem> {
+    const startedAt = performance.now()
+    const rawResult = await this.runGate4Execute(entry, execution, turnSignal)
+    const annotatedResult = annotateEditedApprovalResult(rawResult, approvalAudit)
+    const spilledResult = await this.applyOptionalSpill(execution, annotatedResult, turnSignal)
+    const durationMs = Math.max(0, Math.round(performance.now() - startedAt))
+    const finalResult = await this.runGate5PostExecute(
+      execution,
+      spilledResult,
+      durationMs,
+      turnSignal,
+    )
+    return Object.freeze({
+      toolCallId: call.toolCallId,
+      toolName: call.toolName,
+      result: finalResult,
+      shouldStopTurn: finalResult.ok && entry.stopTurnOnSuccess === true,
+    })
+  }
+
+  private async runGate4Execute(
+    entry: ToolEntry,
+    execution: ToolExecutionContext,
+    turnSignal: AbortSignal,
+  ): Promise<ToolExecutionResult> {
+    turnSignal.throwIfAborted()
+    const timeoutController = new AbortController()
+    const timeoutHandle = setTimeout(() => {
+      timeoutController.abort(createTimeoutError(entry.name, execution.timeoutMs))
+    }, execution.timeoutMs)
+    timeoutHandle.unref?.()
+
+    const combinedSignal = AbortSignal.any([turnSignal, timeoutController.signal])
+    const gatedContext = Object.freeze({ ...execution, signal: combinedSignal })
+    const runContext = buildToolRunContext(this.ctx, gatedContext)
+
+    try {
+      const result = await raceWithAbortSignal(
+        Promise.resolve(
+          this.ctx.waterfall(TOOL_EXECUTE_EVENT, gatedContext, () => {
+            combinedSignal.throwIfAborted()
+            return raceWithAbortSignal(
+              Promise.resolve().then(() => entry.execute(gatedContext.resolvedInput, runContext)),
+              combinedSignal,
+            )
+          }),
+        ),
+        combinedSignal,
+      )
+      turnSignal.throwIfAborted()
+      return timeoutController.signal.aborted
+        ? buildTimeoutResult(entry.name, execution.timeoutMs)
+        : result
+    } catch (error: unknown) {
+      turnSignal.throwIfAborted()
+      if (timeoutController.signal.aborted) {
+        return buildTimeoutResult(entry.name, execution.timeoutMs)
+      }
+      return buildExecutionFailureResult(entry.name, error)
+    } finally {
+      clearTimeout(timeoutHandle)
+    }
+  }
+
+  private async applyOptionalSpill(
+    execution: ToolExecutionContext,
+    result: ToolExecutionResult,
+    turnSignal: AbortSignal,
+  ): Promise<ToolExecutionResult> {
+    if (!this.spillToolOutput) return result
+    turnSignal.throwIfAborted()
+    const spilled = await raceWithAbortSignal(
+      Promise.resolve(this.spillToolOutput({ execution, result })),
+      turnSignal,
+    )
+    turnSignal.throwIfAborted()
+    return spilled
+  }
+
+  private async runGate5PostExecute(
+    execution: ToolExecutionContext,
+    rawResult: ToolExecutionResult,
+    durationMs: number,
+    turnSignal: AbortSignal,
+  ): Promise<ToolExecutionResult> {
+    turnSignal.throwIfAborted()
+    const postContext: ToolPostExecuteContext = Object.freeze({
+      execution,
+      result: rawResult,
+      durationMs,
+    })
+    const finalResult = await raceWithAbortSignal(
+      Promise.resolve(
+        this.ctx.waterfall(TOOL_POST_EXECUTE_EVENT, postContext, async () => {
+          turnSignal.throwIfAborted()
+          return rawResult
+        }),
+      ),
+      turnSignal,
+    )
+    turnSignal.throwIfAborted()
+    return finalResult
+  }
+}
+
+/**
+ * Create a full M4 {@link FiveGateToolPipeline} instance.
+ *
+ * @param ctx - Active Cordis context hosting `tools/*` waterfall events.
+ * @param registry - Tool registry resolving Zod-validated tools.
+ * @param options - Optional approval broker, skill gate, spill callback, and runtime limits.
+ * @returns Configured {@link FiveGateToolPipeline}.
+ */
+export function createFiveGateToolPipeline(
+  ctx: Context,
+  registry: ToolRegistry,
+  options?: FiveGateToolPipelineOptions,
+): FiveGateToolPipeline {
+  return new FiveGateToolPipeline(ctx, registry, options)
+}

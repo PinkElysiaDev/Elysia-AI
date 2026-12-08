@@ -1,27 +1,98 @@
-import { AgentSessionStatus } from '@elysia-ai/database'
+import path from 'node:path'
+import { AgentSessionStatus, EventSurface } from '@elysia-ai/database'
 import {
   type Context,
   type Disposable,
   ElysiaError,
   ErrorDomain,
   type PageResult,
+  type SecretRedactor,
   Service,
 } from '@elysia-ai/kernel'
-import { EMPTY_TOKEN_USAGE_BUCKETS, type LlmToolDefinition } from '../llm/types.ts'
+import { TokenMeter } from '../llm/token-meter.ts'
+import {
+  ContentBlockType,
+  EMPTY_TOKEN_USAGE_BUCKETS,
+  type LlmToolDefinition,
+} from '../llm/types.ts'
+import type { McpHeaderResolver } from '../mcp/http-transport.ts'
+import { McpManager, type McpManagerConfigInput, type McpTransportFactory } from '../mcp/manager.ts'
+import {
+  type CompactionConfig,
+  CompactionConfigSchema,
+  type CompactionEngine,
+  type CompactionSummarizerFn,
+  createCompactionEngine,
+  createLlmCompactionSummarizer,
+} from '../memory/compaction.ts'
+import {
+  createDreamConsolidator,
+  type DreamConfig,
+  type DreamConsolidator,
+} from '../memory/dream.ts'
+import {
+  createLlmMemoryExtractor,
+  createMemoryExtractor,
+  type ExtractionConfig,
+  type MemoryCandidateExtractorFn,
+  type MemoryExtractor,
+} from '../memory/extraction.ts'
+import {
+  createMemoryService,
+  type MemoryService,
+  type MemoryServiceConfig,
+} from '../memory/service.ts'
+import { createSpillStore, type SpillConfig, type SpillStore } from '../memory/spill.ts'
 import { PromptComposer } from '../prompt/composer.ts'
-import { deriveMessages } from '../session/projection.ts'
+import {
+  createSkillReadTool,
+  SKILL_READ_TOOL_NAME,
+  SkillErrorCode,
+  type SkillLoadedAuditInfo,
+  SkillRegistry,
+  type SkillRootDescriptor,
+  type SkillsConfig,
+  SkillsConfigSchema,
+} from '../prompt/skills.ts'
+import { deriveMessages, formatSpillLocatorSummary } from '../session/projection.ts'
 import { recoverCrashedSessions } from '../session/recovery.ts'
 import { EventAppender, generateUuidV7 } from '../session/store.ts'
 import {
   type AgentEventRecord,
+  AgentEventType,
   type AgentSessionRecord,
   type CrashRecoveryReport,
   type PrincipalRef,
   SessionErrorCode,
 } from '../session/types.ts'
-import { BasicToolPipeline } from '../tools/pipeline-basic.ts'
+import {
+  type ApprovalBroker,
+  type ApprovalBrokerResolveResult,
+  type ApprovalRecordView,
+  createApprovalBroker,
+  type ListPendingApprovalsFilter,
+  type ResolveApprovalWithSourceInput,
+} from '../tools/approvals.ts'
+import {
+  createFiveGateToolPipeline,
+  type FiveGateStepOptions,
+  type FiveGateToolPipeline,
+  type SkillGateCheckRequest,
+  type SkillGateCheckResult,
+  type ToolOutputSpillContext,
+} from '../tools/pipeline.ts'
 import { createToolRegistry, type ToolRegistry } from '../tools/registry.ts'
-import type { SandboxMode, ToolEntry, ToolEntryMetadata, ToolListFilter } from '../tools/types.ts'
+import { createToolSearch, type ToolSearch, type ToolSearchOptions } from '../tools/tool-search.ts'
+import type {
+  PendingApprovalView,
+  SandboxMode,
+  ToolBatchExecutionItem,
+  ToolCallRequest,
+  ToolEntry,
+  ToolEntryMetadata,
+  ToolExecutionResult,
+  ToolListFilter,
+} from '../tools/types.ts'
 import { createDurableInbox, type DurableInbox, KeyedSerialLock } from './inbox.ts'
 import { TurnMachine } from './turn-machine.ts'
 import {
@@ -48,6 +119,9 @@ const DEFAULT_SHUTDOWN_ABORT_REASON = 'service_shutdown'
 const DEFAULT_MANUAL_CANCEL_REASON = 'turn_cancelled'
 const SESSION_ARCHIVED_CANCEL_REASON = 'session_archived'
 const ABORT_EVENT_NAME = 'abort' as const
+const DATA_DIR_SEGMENT = 'data'
+const SPILLS_DIR_SEGMENT = 'spills'
+const EMPTY_LOADED_TEXT_SEPARATOR = '\n'
 
 const HTTP_STATUS_BAD_REQUEST = 400
 const HTTP_STATUS_NOT_FOUND = 404
@@ -64,10 +138,48 @@ export interface AgentServiceOptions {
   readonly loopConfig?: Partial<AgentLoopConfig>
   /** Optional default sandbox mode reported in tool execution contexts. */
   readonly sandboxMode?: SandboxMode
-  /** Optional workspace root forwarded to `ToolEntry.resolveInput`. */
+  /** Optional workspace root forwarded to `ToolEntry.resolveInput`, `SkillRegistry`, and `SpillStore`. */
   readonly workspaceRoot?: string
   /** Optional custom {@link PromptComposer} instance. */
   readonly promptComposer?: PromptComposer
+  /** Optional shared {@link SecretRedactor} scrubbing secrets persisted in approval records. */
+  readonly redactor?: SecretRedactor
+  /** Optional approval expiration timeout override in milliseconds. */
+  readonly approvalTimeoutMs?: number
+  /** Optional background approval expiry sweep interval override in milliseconds. */
+  readonly approvalSweepIntervalMs?: number
+  /** Whether `needsApproval: 'auto'` low/medium non-destructive tools auto-approve (default `true`). */
+  readonly isAutoApproveLowRiskReadOnly?: boolean
+  /** Optional `ToolSearch` limit overrides (excluding `registry`). */
+  readonly toolSearch?: Omit<ToolSearchOptions, 'registry'>
+  /** Optional directory path overriding `data/spills/` for {@link SpillStore}. */
+  readonly spillDir?: string
+  /** Optional {@link SpillStore} threshold, preview, and TTL overrides. */
+  readonly spillConfig?: Partial<SpillConfig>
+  /** Optional three-tier {@link CompactionEngine} configuration overrides. */
+  readonly compactionConfig?: Partial<CompactionConfig>
+  /** Optional custom summarization callback overriding `ctx.llm.complete()` during compaction. */
+  readonly compactionSummarizer?: CompactionSummarizerFn
+  /** Optional {@link MemoryService} recall budget overrides. */
+  readonly memoryConfig?: Partial<MemoryServiceConfig>
+  /** Optional {@link MemoryExtractor} debouncing and trust-boundary overrides. */
+  readonly extractionConfig?: Partial<ExtractionConfig>
+  /** Optional custom candidate extractor overriding `ctx.llm.complete()` during extraction. */
+  readonly memoryCandidateExtractor?: MemoryCandidateExtractorFn
+  /** Optional {@link DreamConsolidator} deduplication and pruning overrides. */
+  readonly dreamConfig?: Partial<DreamConfig>
+  /** Optional `SKILL.md` discovery, catalog token budget, and 428 gate overrides. */
+  readonly skillsConfig?: Partial<SkillsConfig>
+  /** Optional explicit ordered skill scan roots overriding `skillsConfig.roots`. */
+  readonly skillRoots?: readonly (string | SkillRootDescriptor)[]
+  /** Optional MCP server declarations and reconnect/timeout settings. */
+  readonly mcpConfig?: Partial<McpManagerConfigInput>
+  /** Optional custom MCP transport factory overriding built-in `stdio`/HTTP transports. */
+  readonly mcpTransportFactory?: McpTransportFactory
+  /** Optional dynamic HTTP header resolver for Streamable HTTP MCP servers. */
+  readonly mcpResolveHeaders?: (serverId: string) => McpHeaderResolver | undefined
+  /** Optional fallback context window ceiling used when model metadata is unavailable. */
+  readonly defaultContextWindow?: number
   /** Optional injectable wall-clock function returning UTC milliseconds. */
   readonly now?: () => number
 }
@@ -75,7 +187,22 @@ export interface AgentServiceOptions {
 interface ActiveAgentRuntime {
   readonly appender: EventAppender
   readonly inbox: DurableInbox
-  readonly pipeline: BasicToolPipeline
+  readonly approvalBroker: ApprovalBroker
+  readonly spillStore: SpillStore
+  readonly tokenMeter: TokenMeter
+  readonly compaction: CompactionEngine
+  readonly memoryService: MemoryService
+  readonly memoryExtractor: MemoryExtractor
+  readonly dreamConsolidator: DreamConsolidator
+  readonly skillRegistry: SkillRegistry
+  readonly mcpManager: McpManager
+  readonly toolSearch: ToolSearch
+  readonly pipeline: FiveGateToolPipeline
+}
+
+interface StartedSubsystemsHandle {
+  readonly stopApprovalSweeper: Disposable
+  readonly builtinToolDisposables: readonly Disposable[]
 }
 
 interface ActiveTurnEntry {
@@ -150,6 +277,115 @@ function waitWithGraceTimeout(
   )
 }
 
+function resolveDefaultSpillDir(
+  workspaceRoot: string | undefined,
+  overrideSpillDir: string | undefined,
+): string {
+  if (overrideSpillDir !== undefined && overrideSpillDir.trim().length > 0) {
+    return path.resolve(overrideSpillDir)
+  }
+  return path.resolve(workspaceRoot ?? process.cwd(), DATA_DIR_SEGMENT, SPILLS_DIR_SEGMENT)
+}
+
+function checkLoadedSkillsAgainstGate(request: SkillGateCheckRequest): SkillGateCheckResult {
+  const missingSkills = request.requiredSkills
+    .map((skill) => skill.trim())
+    .filter((skill) => skill.length > 0 && !request.loadedSkills.has(skill))
+  if (missingSkills.length === 0) {
+    return Object.freeze({ isAllowed: true, missingSkills: Object.freeze([]) })
+  }
+  const callList = missingSkills.map((name) => `${SKILL_READ_TOOL_NAME}({ name: "${name}" })`)
+  return Object.freeze({
+    isAllowed: false,
+    missingSkills: Object.freeze(missingSkills),
+    errorCode: SkillErrorCode.SKILL_REQUIRED,
+    message:
+      `HTTP 428 Precondition Required: required skill(s) [${missingSkills.join(', ')}] ` +
+      `must be present in the active context window before calling "${request.toolName}". ` +
+      `Invoke ${callList.join(', ')} first and then retry.`,
+  })
+}
+
+async function spillOversizedToolResult(
+  spillStore: SpillStore,
+  context: ToolOutputSpillContext,
+): Promise<ToolExecutionResult> {
+  const textParts: string[] = []
+  for (const block of context.result.content) {
+    if (block.type === ContentBlockType.TEXT) {
+      textParts.push(block.text)
+    }
+  }
+  const combinedText = textParts.join(EMPTY_LOADED_TEXT_SEPARATOR)
+  if (!spillStore.shouldSpill(combinedText)) {
+    return context.result
+  }
+
+  const captured = await spillStore.captureOutput(combinedText)
+  if (captured.isSpilled) {
+    const summaryText = formatSpillLocatorSummary(
+      context.execution.toolName,
+      captured.locator,
+      captured.preview,
+    )
+    return Object.freeze({
+      ...context.result,
+      content: Object.freeze([Object.freeze({ type: ContentBlockType.TEXT, text: summaryText })]),
+      metadata: Object.freeze({
+        ...(context.result.metadata ?? {}),
+        spill: captured.locator,
+        spillPreview: captured.preview,
+      }),
+    })
+  }
+  if (captured.isDegraded) {
+    return Object.freeze({
+      ...context.result,
+      content: Object.freeze([
+        Object.freeze({ type: ContentBlockType.TEXT, text: captured.preview }),
+      ]),
+      metadata: Object.freeze({
+        ...(context.result.metadata ?? {}),
+        spillDegraded: true,
+        spillError: captured.errorMessage,
+      }),
+    })
+  }
+  return context.result
+}
+
+async function recordSkillLoadedAudit(
+  appender: EventAppender,
+  info: SkillLoadedAuditInfo,
+  logger: ReturnType<Context['logger']>,
+  now: () => number,
+): Promise<void> {
+  if (appender.isClosed) return
+  try {
+    await appender.append({
+      sessionId: info.sessionId,
+      turnId: info.turnId,
+      stepId: info.stepId,
+      type: AgentEventType.SKILL_LOADED,
+      surface: EventSurface.EPHEMERAL,
+      ignorable: 1,
+      payload: {
+        skillName: info.skillName,
+        filePath: info.filePath,
+        skillDir: info.skillDir,
+        source: info.source,
+        toolCallId: info.toolCallId,
+      },
+      createdAt: now(),
+    })
+  } catch (error: unknown) {
+    logger.warn(
+      { err: error, skillName: info.skillName, sessionId: info.sessionId },
+      'failed to record skill.loaded audit event',
+    )
+  }
+}
+
 /**
  * Core L3 platform-agnostic Agent service (`ctx.agent`).
  *
@@ -206,14 +442,57 @@ export class AgentService extends Service implements AgentServiceApi {
     return this.recoveryReport
   }
 
+  /** Persistent cross-channel human approval broker backing Gate 3 (`agent_approvals`). */
+  get approvals(): ApprovalBroker {
+    return this.requireActiveRuntime().approvalBroker
+  }
+
+  /** Session-scoped deferred tool search & schema activation loader (`tool_search`). */
+  get toolSearch(): ToolSearch {
+    return this.requireActiveRuntime().toolSearch
+  }
+
+  /** Immutable disk-backed output spill store (`data/spills/`) for oversized tool results. */
+  get spills(): SpillStore {
+    return this.requireActiveRuntime().spillStore
+  }
+
+  /** Three-tier progressive context compaction engine (L1/L2/L3 reactive compact). */
+  get compaction(): CompactionEngine {
+    return this.requireActiveRuntime().compaction
+  }
+
+  /** Four-dimensional layered long-term memory service (`agent_memories`). */
+  get memory(): MemoryService {
+    return this.requireActiveRuntime().memoryService
+  }
+
+  /** Post-turn coalescing background memory extractor with per-session cursors. */
+  get memoryExtractor(): MemoryExtractor {
+    return this.requireActiveRuntime().memoryExtractor
+  }
+
+  /** Periodic per-namespace Dream memory consolidator and date normalizer. */
+  get dream(): DreamConsolidator {
+    return this.requireActiveRuntime().dreamConsolidator
+  }
+
+  /** Multi-root `SKILL.md` discovery registry and safe body loader. */
+  get skills(): SkillRegistry {
+    return this.requireActiveRuntime().skillRegistry
+  }
+
+  /** Multi-server MCP lifecycle coordinator with two-phase generational atomic swaps. */
+  get mcp(): McpManager {
+    return this.requireActiveRuntime().mcpManager
+  }
+
   /**
-   * Initialize `EventAppender`, `DurableInbox`, `BasicToolPipeline`, run startup crash recovery,
-   * and register deterministic single-generator LIFO teardown via `ctx.effect`.
-   *
-   * LIFO teardown guarantees:
+   * Initialize all M2–M4 Agent subsystems inside a single deterministic LIFO `ctx.effect`:
    * 1) Close ingress gate & cancel unstarted queued followups;
-   * 2) Abort all active Turns and drain until terminal events persist;
-   * 3) Clear tool registry and flush/close `EventAppender`.
+   * 2) Detach approval waiters (preserving pending DB rows) and abort/drain active Turns;
+   * 3) Stop expiry sweeper, shut down MCP transports, and abort/drain `MemoryExtractor`;
+   * 4) Dispose built-in tools, clear tool & skill registries, and flush/close `EventAppender`.
    */
   async [Service.init](): Promise<void> {
     const self = this
@@ -222,12 +501,14 @@ export class AgentService extends Service implements AgentServiceApi {
       self.activeRuntime = runtime
       yield async () => {
         self.toolRegistry.clear()
+        runtime.skillRegistry.clear()
         await runtime.appender.flushAndClose()
         self.activeRuntime = null
       }
 
+      const started = await self.startRuntimeSubsystems(runtime)
       yield async () => {
-        await self.abortAllTurnsAndDrain()
+        await self.stopRuntimeSubsystems(runtime, started)
       }
 
       self.recoveryReport = await recoverCrashedSessions({
@@ -236,6 +517,12 @@ export class AgentService extends Service implements AgentServiceApi {
         logger: self.serviceCtx.logger(AGENT_LOGGER_SCOPE),
         now: self.now,
       })
+      await runtime.approvalBroker.sweepExpired()
+
+      yield async () => {
+        runtime.approvalBroker.detachAllWaiters(DEFAULT_SHUTDOWN_ABORT_REASON)
+        await self.abortAllTurnsAndDrain()
+      }
 
       self.isAcceptingTurns = true
       yield () => {
@@ -459,6 +746,21 @@ export class AgentService extends Service implements AgentServiceApi {
   }
 
   /**
+   * Execute a single registered Agent tool directly through the authoritative five-gate
+   * pipeline (G1–G5) without running an LLM inference step (for example via Tool-to-Command bridges).
+   *
+   * @param call - Tool call identifier, target tool name, and raw input object.
+   * @param options - Step execution context carrying principal, cancellation signal, and metadata.
+   * @returns Settled {@link ToolBatchExecutionItem} after G1–G5 evaluation.
+   */
+  async executeTool(
+    call: ToolCallRequest,
+    options: FiveGateStepOptions,
+  ): Promise<ToolBatchExecutionItem> {
+    return this.requireActiveRuntime().pipeline.executeCall(call, options)
+  }
+
+  /**
    * Drain any pending persisted `followup` inbox items for a session (e.g. after crash recovery).
    *
    * @param sessionId - Target session identifier.
@@ -471,25 +773,242 @@ export class AgentService extends Service implements AgentServiceApi {
     )
   }
 
+  /**
+   * Resolve a persisted pending human approval atomically via SQL CAS across channels.
+   *
+   * @param input - Approval ID, decision, actor user ID, optional reason, edited args, and source.
+   * @returns CAS resolution outcome indicating whether this caller won or lost the race.
+   */
+  async resolveApproval(
+    input: ResolveApprovalWithSourceInput,
+  ): Promise<ApprovalBrokerResolveResult> {
+    return this.requireActiveRuntime().approvalBroker.resolveApproval(input)
+  }
+
+  /**
+   * List unexpired pending human approval tickets ordered by creation timestamp.
+   *
+   * @param filter - Optional `sessionId` and `limit` filters.
+   * @returns Frozen list of {@link PendingApprovalView} records.
+   */
+  async listPendingApprovals(
+    filter?: ListPendingApprovalsFilter,
+  ): Promise<readonly PendingApprovalView[]> {
+    return this.requireActiveRuntime().approvalBroker.listPendingApprovals(filter)
+  }
+
+  /**
+   * Inspect a single persisted approval record (pending or terminal) by ID.
+   *
+   * @param approvalId - Target approval ticket identifier.
+   * @returns Frozen {@link ApprovalRecordView}, or `null` when not found.
+   */
+  async getApproval(approvalId: string): Promise<ApprovalRecordView | null> {
+    return this.requireActiveRuntime().approvalBroker.getApproval(approvalId)
+  }
+
+  /**
+   * Cancel a pending human approval ticket via atomic SQL CAS.
+   *
+   * @param approvalId - Target approval ticket identifier.
+   * @param resolvedByUserId - Actor or system ID cancelling the approval.
+   * @param reason - Optional cancellation explanation.
+   * @returns CAS resolution outcome.
+   */
+  async cancelApproval(
+    approvalId: string,
+    resolvedByUserId: string,
+    reason?: string,
+  ): Promise<ApprovalBrokerResolveResult> {
+    return this.requireActiveRuntime().approvalBroker.cancelApproval(
+      approvalId,
+      resolvedByUserId,
+      reason,
+    )
+  }
+
+  /**
+   * Sweep and Fail-Closed expire any pending approval tickets whose `expires_at` has elapsed.
+   *
+   * @returns Frozen list of expired approval ticket identifiers.
+   */
+  async sweepExpiredApprovals(): Promise<readonly string[]> {
+    return this.requireActiveRuntime().approvalBroker.sweepExpired()
+  }
+
   private createActiveRuntime(): ActiveAgentRuntime {
+    const logger = this.serviceCtx.logger(AGENT_LOGGER_SCOPE)
     const appender = new EventAppender({
       db: this.serviceCtx.db,
       ctx: this.serviceCtx,
       now: this.now,
     })
-    const inbox = createDurableInbox({
-      appender,
-      logger: this.serviceCtx.logger(AGENT_LOGGER_SCOPE),
+    const inbox = createDurableInbox({ appender, logger, now: this.now })
+    const memory = this.createMemorySubsystems(appender, logger)
+    const toolsAndMcp = this.createToolsAndMcpSubsystems(memory.spillStore, logger)
+    return { appender, inbox, ...memory, ...toolsAndMcp }
+  }
+
+  private createMemorySubsystems(
+    appender: EventAppender,
+    logger: ReturnType<Context['logger']>,
+  ): Pick<
+    ActiveAgentRuntime,
+    | 'spillStore'
+    | 'tokenMeter'
+    | 'compaction'
+    | 'memoryService'
+    | 'memoryExtractor'
+    | 'dreamConsolidator'
+  > {
+    const spillStore = createSpillStore({
+      rootDir: resolveDefaultSpillDir(this.options.workspaceRoot, this.options.spillDir),
+      thresholdBytes: this.options.spillConfig?.spillThresholdBytes,
+      previewChars: this.options.spillConfig?.spillPreviewChars,
+      ttlMs: this.options.spillConfig?.ttlMs,
+      logger,
       now: this.now,
     })
+    const { tokenMeter, compaction } = this.createCompactionSubsystem(appender, logger)
+    const memoryService = createMemoryService({
+      db: this.serviceCtx.db,
+      config: this.options.memoryConfig,
+      now: this.now,
+    })
+    const extractCandidates: MemoryCandidateExtractorFn =
+      this.options.memoryCandidateExtractor ??
+      ((input) =>
+        createLlmMemoryExtractor(this.serviceCtx.llm, this.readLoopConfig().defaultModel)(input))
+    const memoryExtractor = createMemoryExtractor({
+      appender,
+      memoryService,
+      extractCandidates,
+      config: this.options.extractionConfig,
+      logger,
+    })
+    const dreamConsolidator = createDreamConsolidator({
+      db: this.serviceCtx.db,
+      config: this.options.dreamConfig,
+      now: this.now,
+    })
+    return { spillStore, tokenMeter, compaction, memoryService, memoryExtractor, dreamConsolidator }
+  }
+
+  private createCompactionSubsystem(
+    appender: EventAppender,
+    logger: ReturnType<Context['logger']>,
+  ): Pick<ActiveAgentRuntime, 'tokenMeter' | 'compaction'> {
+    const tokenMeter = new TokenMeter()
+    const parsedCompaction = CompactionConfigSchema.parse(this.options.compactionConfig ?? {})
+    const summarize: CompactionSummarizerFn =
+      this.options.compactionSummarizer ??
+      ((request) => {
+        const modelId =
+          parsedCompaction.autoCompact.summaryModelId ?? this.readLoopConfig().defaultModel
+        return createLlmCompactionSummarizer(this.serviceCtx.llm, modelId)(request)
+      })
+    const compaction = createCompactionEngine({
+      appender,
+      tokenMeter,
+      summarize,
+      config: parsedCompaction,
+      logger,
+      now: this.now,
+    })
+    return { tokenMeter, compaction }
+  }
+
+  private createToolsAndMcpSubsystems(
+    spillStore: SpillStore,
+    logger: ReturnType<Context['logger']>,
+  ): Pick<
+    ActiveAgentRuntime,
+    'approvalBroker' | 'skillRegistry' | 'mcpManager' | 'toolSearch' | 'pipeline'
+  > {
     const loopConfig = this.readLoopConfig()
-    const pipeline = new BasicToolPipeline(this.serviceCtx, this.toolRegistry, {
+    const globalAgent = this.serviceCtx.config.getSnapshot().data.agent
+    const approvalBroker = createApprovalBroker({
+      db: this.serviceCtx.db,
+      ctx: this.serviceCtx,
+      approvalTimeoutMs: this.options.approvalTimeoutMs ?? globalAgent.approvalTimeoutMs,
+      approvalSweepIntervalMs: this.options.approvalSweepIntervalMs,
+      redactor: this.options.redactor,
+      now: this.now,
+    })
+    const parsedSkills = SkillsConfigSchema.parse(this.options.skillsConfig ?? {})
+    const skillRegistry = new SkillRegistry({
+      workspaceRoot: this.options.workspaceRoot,
+      roots: this.options.skillRoots ?? parsedSkills.roots,
+      indexTokenBudget: parsedSkills.indexTokenBudget,
+      logger,
+    })
+    const mcpManager = this.createMcpSubsystem(logger)
+    const toolSearch = createToolSearch({
+      registry: this.toolRegistry,
+      ...this.options.toolSearch,
+    })
+    const pipeline = createFiveGateToolPipeline(this.serviceCtx, this.toolRegistry, {
+      approvalBroker,
       defaultToolTimeoutMs: loopConfig.defaultToolTimeoutMs,
       maxParallelToolsPerStep: loopConfig.maxParallelToolsPerStep,
       sandboxMode: this.options.sandboxMode,
       workspaceRoot: this.options.workspaceRoot,
+      isAutoApproveLowRiskReadOnly: this.options.isAutoApproveLowRiskReadOnly,
+      checkSkillGate: parsedSkills.enforceSkillGate428 ? checkLoadedSkillsAgainstGate : undefined,
+      spillToolOutput: (context) => spillOversizedToolResult(spillStore, context),
     })
-    return { appender, inbox, pipeline }
+    return { approvalBroker, skillRegistry, mcpManager, toolSearch, pipeline }
+  }
+
+  private createMcpSubsystem(logger: ReturnType<Context['logger']>): McpManager {
+    return new McpManager({
+      config: {
+        servers: this.options.mcpConfig?.servers ?? [],
+        callTimeoutMs: this.options.mcpConfig?.callTimeoutMs,
+        maxReconnectAttempts: this.options.mcpConfig?.maxReconnectAttempts,
+      },
+      toolRegistry: this.toolRegistry,
+      logger,
+      transportFactory: this.options.mcpTransportFactory,
+      resolveHeaders: this.options.mcpResolveHeaders,
+      isInActiveTurn: () => this.activeTurnsBySession.size > 0,
+    })
+  }
+
+  private async startRuntimeSubsystems(
+    runtime: ActiveAgentRuntime,
+  ): Promise<StartedSubsystemsHandle> {
+    const logger = this.serviceCtx.logger(AGENT_LOGGER_SCOPE)
+    await runtime.skillRegistry.reload()
+    await runtime.mcpManager.start()
+
+    const builtinToolDisposables: Disposable[] = [
+      runtime.toolSearch.registerTool(this.serviceCtx),
+      this.toolRegistry.register(
+        createSkillReadTool(runtime.skillRegistry, {
+          onSkillLoaded: (info) => recordSkillLoadedAudit(runtime.appender, info, logger, this.now),
+        }),
+        this.serviceCtx,
+      ),
+    ]
+    const stopApprovalSweeper = runtime.approvalBroker.startExpirySweeper()
+    return {
+      stopApprovalSweeper,
+      builtinToolDisposables: Object.freeze(builtinToolDisposables),
+    }
+  }
+
+  private async stopRuntimeSubsystems(
+    runtime: ActiveAgentRuntime,
+    started: StartedSubsystemsHandle,
+  ): Promise<void> {
+    started.stopApprovalSweeper()
+    for (const disposeTool of [...started.builtinToolDisposables].reverse()) {
+      disposeTool()
+    }
+    const graceMs = this.readLoopConfig().shutdownGraceMs
+    await runtime.mcpManager.shutdownAll({ graceMs })
+    await runtime.memoryExtractor.abortAndDrain(graceMs)
   }
 
   private async admitTurnSubmission(input: SubmitTurnInput): Promise<TurnHandle> {
@@ -710,9 +1229,12 @@ export class AgentService extends Service implements AgentServiceApi {
     const { activeEntry, resolveDone } = this.registerActiveTurn(params, abortController)
     const machine = this.createTurnMachine(params, combinedSignal, activeEntry)
 
-    void machine.run().then((outcome) => {
+    void machine.run().then(async (outcome) => {
       this.activeTurnsBySession.delete(params.session.id)
       this.activeTurnsById.delete(params.turnId)
+      if (this.activeTurnsBySession.size === 0 && this.activeRuntime !== null) {
+        await this.activeRuntime.mcpManager.notifyTurnBoundary().catch(() => {})
+      }
       resolveDone(outcome)
       params.waiter?.resolve(outcome)
       this.scheduleFollowupDrain(params.session.id)
@@ -783,6 +1305,11 @@ export class AgentService extends Service implements AgentServiceApi {
       pipeline: runtime.pipeline,
       promptComposer: this.composer,
       config: this.readLoopConfig(),
+      toolSearch: runtime.toolSearch,
+      compaction: runtime.compaction,
+      skillRegistry: runtime.skillRegistry,
+      mcpManager: runtime.mcpManager,
+      defaultContextWindow: this.options.defaultContextWindow,
       sessionId: params.session.id,
       turnId: params.turnId,
       modelId: params.modelId,

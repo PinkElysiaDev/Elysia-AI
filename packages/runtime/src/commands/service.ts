@@ -58,7 +58,8 @@ const MIN_FUZZY_SIMILARITY = 0.6
 const MAX_FUZZY_SUGGESTIONS = 3
 const DEFAULT_SLASH_GUEST_RANK = 0
 const TOOL_NAME_PREFIX = 'cmd__'
-const VALID_TOOL_NAME_PATTERN = /^[a-zA-Z][a-zA-Z0-9_-]{0,127}$/
+const MAX_TOOL_NAME_LENGTH = 128
+const VALID_TOOL_NAME_PATTERN = /^[a-zA-Z][a-zA-Z0-9_-]*(?:\.[a-zA-Z0-9_-]+)*$/
 const NON_ALNUM_PATTERN = /[^a-zA-Z0-9]+/g
 const EDGE_UNDERSCORE_PATTERN = /^_+|_+$/g
 const WHITESPACE_SPLIT_PATTERN = /\s+/
@@ -429,7 +430,7 @@ function validateAndBuildExposedTool(
   }
 
   const toolName = spec.toolName?.trim() || deriveDefaultToolName(normalizedName)
-  if (!VALID_TOOL_NAME_PATTERN.test(toolName)) {
+  if (toolName.length > MAX_TOOL_NAME_LENGTH || !VALID_TOOL_NAME_PATTERN.test(toolName)) {
     throw createCommandError(
       CommandErrorCode.INVALID_SPEC,
       `Invalid exposed toolName "${toolName}" for command "${normalizedName}"`,

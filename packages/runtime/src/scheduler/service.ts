@@ -1,4 +1,3 @@
-import { randomUUID } from 'node:crypto'
 import { type DatabaseService, ScheduledJobStatus, ScheduleType } from '@elysia-ai/database'
 import {
   type Awaitable,
@@ -7,123 +6,193 @@ import {
   type Disposable,
   ElysiaError,
   ErrorDomain,
-  isPlainRecord,
+  KernelErrorCode,
+  type RuntimeConfig,
   Service,
+  SessionUserError,
 } from '@elysia-ai/kernel'
-import type { ChannelTarget } from '@elysia-ai/protocol'
+import { type Element, h } from '@elysia-ai/protocol'
+import { z } from 'zod'
+import { parseDurationMs } from '../commands/args.ts'
+import {
+  type CommandInvocationContext,
+  type CommandService,
+  InvocationSource,
+  ToolRiskLevel,
+} from '../commands/service.ts'
+import type { I18nService } from '../i18n/service.ts'
+import type { RuntimeService } from '../runtime/service.ts'
+import {
+  assertValidTimezone,
+  computeMinimumCronIntervalMs,
+  computeNextCronRunAt,
+  createSchedulerError,
+  type ParsedCronExpression,
+  parseCronExpression,
+  SchedulerErrorCode,
+} from './cron.ts'
+import {
+  computeRetryBackoffMs,
+  type InsertJobWithQuotaResult,
+  type InsertScheduledJobParams,
+  JobStatus,
+  type ListScheduledJobsQuery,
+  MisfirePolicy,
+  type PersistedJobEnvelope,
+  type PersistentJobInput,
+  parsePersistedJobEnvelope,
+  type ScheduledJobPage,
+  type ScheduledJobRecord,
+  ScheduledJobStore,
+  type SchedulerRecoveryReport,
+} from './store.ts'
 
 const SCHEDULER_SERVICE_KEY = 'scheduler' as const
+const COMMANDS_SERVICE_KEY = 'commands' as const
+const RUNTIME_SERVICE_KEY = 'runtime' as const
+const I18N_SERVICE_KEY = 'i18n' as const
+const INTERNAL_SERVICE_EVENT = 'internal/service' as const
 const SCHEDULER_LOGGER_SCOPE = 'scheduler'
 const SCHEDULER_EFFECT_LABEL = 'scheduler:lifecycle'
 const DEFAULT_TIMEZONE = 'Asia/Shanghai'
+const DEFAULT_TICK_INTERVAL_MS = 1_000
+const MIN_TICK_INTERVAL_MS = 50
+const DEFAULT_BATCH_SIZE = 20
+const DEFAULT_LEASE_TIMEOUT_MS = 300_000
+const DEFAULT_JOB_TIMEOUT_MS = 60_000
 const DEFAULT_MAX_RETRIES = 3
-const DEFAULT_PAGE_LIMIT = 50
-const MAX_PAGE_LIMIT = 200
-const CRON_FIELD_COUNT = 5
-const MS_PER_MINUTE = 60_000
-const HOURS_PER_DAY = 24
-const MINUTES_PER_HOUR = 60
-const MAX_CRON_SEARCH_DAYS = 366
-const MAX_CRON_SEARCH_MS = MAX_CRON_SEARCH_DAYS * HOURS_PER_DAY * MINUTES_PER_HOUR * MS_PER_MINUTE
-const DST_SAFE_DAY_JUMP_HOUR_CUTOFF = 21
-const DST_SAFE_HOUR_STEP_MINUTES = 30
+const DEFAULT_MAX_REMINDERS_PER_USER = 20
+const DEFAULT_MIN_REMINDER_CRON_INTERVAL_MS = 300_000
+const DEFAULT_SHUTDOWN_GRACE_MS = 5_000
 const MAX_NODE_TIMEOUT_MS = 2_147_483_647
-const MIN_MINUTE = 0
-const MAX_MINUTE = 59
-const MIN_HOUR = 0
-const MAX_HOUR = 23
-const MIN_DAY_OF_MONTH = 1
-const MAX_DAY_OF_MONTH = 31
-const MIN_MONTH = 1
-const MAX_MONTH = 12
-const MIN_DAY_OF_WEEK = 0
-const MAX_DAY_OF_WEEK = 7
-const SUNDAY_ALIAS = 7
+const MAX_REMINDER_CONTENT_LENGTH = 500
+const MAX_REMINDER_JOB_NAME_PREVIEW_CHARS = 40
+const MAX_REMINDER_DELAY_SECONDS = 31_536_000
+const MS_PER_SECOND = 1_000
+const MS_PER_MINUTE = 60_000
+const CRON_FIELD_COUNT = 5
+const MIN_NON_EMPTY_LENGTH = 1
 const HTTP_STATUS_BAD_REQUEST = 400
 const HTTP_STATUS_CONFLICT = 409
-const INTEGER_PATTERN = /^\d+$/
-const WHITESPACE_PATTERN = /\s+/
+const HTTP_STATUS_TOO_MANY_REQUESTS = 429
+const HTTP_STATUS_SERVICE_UNAVAILABLE = 503
+const HTTP_STATUS_GATEWAY_TIMEOUT = 504
+const WHITESPACE_SPLIT_PATTERN = /\s+/
 
-const WEEKDAY_NAME_TO_INDEX: Readonly<Record<string, number>> = {
-  Sun: 0,
-  Mon: 1,
-  Tue: 2,
-  Wed: 3,
-  Thu: 4,
-  Fri: 5,
-  Sat: 6,
-}
+/** Built-in persistent handler key registered by `ctx.scheduler` for channel reminders. */
+export const REMINDER_HANDLER_KEY = 'core:reminder' as const
 
-/** Re-exported schedule cadence types (`cron` | `once`). */
-export { ScheduledJobStatus, ScheduleType }
+/** Canonical command name registered on `ctx.commands` for creating persistent reminders. */
+export const REMIND_COMMAND_NAME = 'remind' as const
 
-/** Alias for {@link ScheduledJobStatus} matching module contract naming. */
-export const JobStatus = ScheduledJobStatus
+/** Canonical Agent tool name exposed for the `/remind` command (`exposeAsTool: true`). */
+export const REMINDER_TOOL_NAME = 'scheduler.create_reminder' as const
 
-/** Union of valid {@link JobStatus} string values. */
-export type JobStatus = ScheduledJobStatus
+/** Semantic permission capability required to create persistent reminders. */
+export const REMINDER_CREATE_CAPABILITY = 'scheduler.reminder.create' as const
 
-/** Misfire recovery policies for persistent scheduled jobs. */
-export const MisfirePolicy = {
-  SKIP: 'skip',
-  CATCH_UP_ONCE: 'catch-up-once',
-} as const
+const SCHEDULER_I18N_ZH: Readonly<Record<string, unknown>> = Object.freeze({
+  runtime: {
+    scheduler: {
+      invalidSchedule: '提醒时间格式无效：{detail}',
+      cronTooFrequent: '周期提醒的最小触发间隔不能小于 {minMinutes} 分钟。',
+      quotaExceeded: '您的活跃提醒数量已达上限（最多 {limit} 条），请先取消部分旧提醒。',
+      reminderCreated: '已设置提醒（ID: {jobId}），将于 {nextRunIso} 提醒：{content}',
+    },
+  },
+})
 
-/** Union of valid {@link MisfirePolicy} string values. */
-export type MisfirePolicy = (typeof MisfirePolicy)[keyof typeof MisfirePolicy]
+const SCHEDULER_I18N_EN: Readonly<Record<string, unknown>> = Object.freeze({
+  runtime: {
+    scheduler: {
+      invalidSchedule: 'Invalid reminder schedule: {detail}',
+      cronTooFrequent: 'Recurring reminder interval must be at least {minMinutes} minutes.',
+      quotaExceeded: 'Active reminder limit reached (max {limit}). Cancel old reminders first.',
+      reminderCreated: 'Reminder scheduled (ID: {jobId}) for {nextRunIso}: {content}',
+    },
+  },
+})
 
-/** Canonical error codes raised by {@link SchedulerServiceImpl}. */
-export const SchedulerErrorCode = {
-  INVALID_CRON: 'RUNTIME_SCHEDULER_INVALID_CRON',
-  INVALID_SCHEDULE: 'RUNTIME_SCHEDULER_INVALID_SCHEDULE',
-  HANDLER_CONFLICT: 'RUNTIME_SCHEDULER_HANDLER_CONFLICT',
-} as const
+/**
+ * Zod v4 argument schema shared by the `/remind` chat command and the
+ * `scheduler.create_reminder` Agent tool (`exposeAsTool: true`).
+ */
+export const CreateReminderArgsSchema = z.object({
+  when: z
+    .string()
+    .trim()
+    .min(MIN_NON_EMPTY_LENGTH)
+    .optional()
+    .describe('Human delay (e.g. "10m", "1h30m"), ISO-8601 timestamp, or 5-field cron expression')
+    .meta({ positional: 0 }),
+  content: z
+    .string()
+    .trim()
+    .min(MIN_NON_EMPTY_LENGTH)
+    .max(MAX_REMINDER_CONTENT_LENGTH)
+    .describe('Reminder message text to send when triggered (max 500 characters)')
+    .meta({ positional: 1, rest: true }),
+  scheduleType: z
+    .enum([ScheduleType.ONCE, ScheduleType.CRON])
+    .optional()
+    .describe('Schedule cadence: "once" (default) or "cron" for recurring reminders'),
+  delaySeconds: z
+    .number()
+    .int()
+    .min(1)
+    .max(MAX_REMINDER_DELAY_SECONDS)
+    .optional()
+    .describe('Relative delay in whole seconds for one-shot reminders'),
+  runAtIso: z
+    .string()
+    .trim()
+    .min(MIN_NON_EMPTY_LENGTH)
+    .optional()
+    .describe('Absolute ISO-8601 trigger timestamp for one-shot reminders'),
+  cronExpr: z
+    .string()
+    .trim()
+    .min(MIN_NON_EMPTY_LENGTH)
+    .optional()
+    .describe('5-field Cron expression for recurring reminders (minimum interval 5 minutes)'),
+  timezone: z
+    .string()
+    .trim()
+    .min(MIN_NON_EMPTY_LENGTH)
+    .optional()
+    .describe('Optional IANA timezone identifier (defaults to scheduler timezone)'),
+  mentionCreator: z
+    .boolean()
+    .default(false)
+    .describe('Whether to @-mention the reminder creator upon delivery')
+    .meta({ short: 'm' }),
+})
 
-/** Union of canonical {@link SchedulerErrorCode} string values. */
-export type SchedulerErrorCode = (typeof SchedulerErrorCode)[keyof typeof SchedulerErrorCode]
+/** Validated input shape for the `/remind` command and `scheduler.create_reminder` tool. */
+export type CreateReminderArgs = z.infer<typeof CreateReminderArgsSchema>
 
-/** Parsed 5-field cron schedule representation (`min hour dom month dow`). */
-export interface ParsedCronExpression {
-  readonly source: string
-  readonly minutes: ReadonlySet<number>
-  readonly hours: ReadonlySet<number>
-  readonly daysOfMonth: ReadonlySet<number>
-  readonly months: ReadonlySet<number>
-  readonly daysOfWeek: ReadonlySet<number>
-}
-
-/** Materialized persistent job row owned by `ctx.scheduler` in `scheduled_jobs`. */
-export interface ScheduledJobRecord {
-  readonly id: string
-  readonly name: string
-  readonly pluginId: string
-  readonly scheduleType: ScheduleType
-  readonly cronExpr: string | null
-  readonly runAt: number | null
-  readonly timezone: string
-  readonly target: ChannelTarget | null
-  readonly payload: Readonly<Record<string, unknown>>
-  readonly status: JobStatus
-  readonly nextRunAt: number | null
-  readonly lastRunAt: number | null
-  readonly lastError: string | null
-  readonly retryCount: number
-  readonly createdAt: number
-  readonly updatedAt: number
-}
-
-/** Input payload for persisting a Cron or one-shot delayed job via {@link SchedulerService.schedulePersistent}. */
-export interface PersistentJobInput {
-  readonly name: string
-  readonly scheduleType: ScheduleType
-  readonly cronExpr?: string
-  readonly runAt?: number
-  readonly timezone?: string
-  readonly target?: ChannelTarget | null
-  readonly handlerKey: string
-  readonly payload?: Readonly<Record<string, unknown>>
-  readonly misfirePolicy?: MisfirePolicy
-  readonly maxRetries?: number
+/** Re-exported schedule cadence, status, policy, cron, and store types. */
+export {
+  assertValidTimezone,
+  computeMinimumCronIntervalMs,
+  computeNextCronRunAt,
+  computeRetryBackoffMs,
+  type InsertJobWithQuotaResult,
+  JobStatus,
+  type ListScheduledJobsQuery,
+  MisfirePolicy,
+  type ParsedCronExpression,
+  type PersistedJobEnvelope,
+  type PersistentJobInput,
+  parseCronExpression,
+  parsePersistedJobEnvelope,
+  type ScheduledJobPage,
+  type ScheduledJobRecord,
+  ScheduledJobStatus,
+  ScheduledJobStore,
+  SchedulerErrorCode,
+  type SchedulerRecoveryReport,
+  ScheduleType,
 }
 
 /** Handler invoked when a persistent job executes. */
@@ -138,28 +207,40 @@ export interface InMemoryCronOptions {
   readonly name?: string
 }
 
-/** Query parameters accepted by {@link SchedulerService.listJobs}. */
-export interface ListScheduledJobsQuery {
-  readonly pluginId?: string
-  readonly status?: JobStatus
-  readonly cursor?: string
-  readonly limit?: number
-}
-
-/** Cursor-paginated list response returned by {@link SchedulerService.listJobs}. */
-export interface ScheduledJobPage {
-  readonly items: readonly ScheduledJobRecord[]
-  readonly nextCursor: string | null
+/** Summary report returned by {@link SchedulerService.pollAndExecuteDueJobs}. */
+export interface PollDueJobsReport {
+  readonly scannedCount: number
+  readonly claimedCount: number
+  readonly succeededCount: number
+  readonly failedCount: number
+  readonly pausedCount: number
+  readonly skippedCasCount: number
 }
 
 /** Optional overrides accepted by {@link SchedulerServiceImpl}. */
 export interface SchedulerServiceOptions {
   readonly defaultTimezone?: string
+  readonly tickIntervalMs?: number
+  readonly batchSize?: number
+  readonly leaseTimeoutMs?: number
+  readonly jobTimeoutMs?: number
+  readonly defaultMisfirePolicy?: MisfirePolicy
+  readonly maxRetries?: number
+  readonly retryBaseDelayMs?: number
+  readonly retryMaxBackoffMs?: number
+  readonly retryJitterRatio?: number
+  readonly maxRemindersPerUser?: number
+  readonly minReminderCronIntervalMs?: number
+  readonly shutdownGraceMs?: number
+  readonly isPollingEnabled?: boolean
   readonly now?: () => number
+  readonly random?: () => number
 }
 
-/** Authoritative contract for the `ctx.scheduler` M2 scheduling service. */
+/** Authoritative contract for the `ctx.scheduler` L2 persistent CAS scheduling service. */
 export interface SchedulerService extends Service {
+  /** Result of the startup crash/misfire recovery scan, or `null` before init. */
+  readonly lastRecoveryReport: SchedulerRecoveryReport | null
   /** Schedule a lightweight in-memory one-shot timer bound to caller `ctx.effect`. */
   after(delayMs: number, fn: (signal: AbortSignal) => Awaitable<void>): Disposable
   /** Schedule a lightweight in-memory 5-field Cron job bound to caller `ctx.effect`. */
@@ -172,7 +253,9 @@ export interface SchedulerService extends Service {
   registerHandler(handlerKey: string, handler: PersistentJobHandler): Disposable
   /** Persist a durable Cron or one-shot job in `scheduled_jobs` (sole writer). */
   schedulePersistent(input: PersistentJobInput): Promise<ScheduledJobRecord>
-  /** Cancel a persisted job by ID. */
+  /** Fetch a single persisted job by ID, or `null` if absent. */
+  getJob(jobId: string): Promise<ScheduledJobRecord | null>
+  /** Cancel a persisted job by ID and abort it if running locally. */
   cancel(jobId: string): Promise<boolean>
   /** Pause an active persisted job by ID. */
   pause(jobId: string): Promise<boolean>
@@ -180,6 +263,10 @@ export interface SchedulerService extends Service {
   resume(jobId: string): Promise<boolean>
   /** Query persisted jobs with optional filtering and cursor pagination. */
   listJobs(query?: ListScheduledJobsQuery): Promise<ScheduledJobPage>
+  /** Scan due persistent jobs, atomically claim via CAS, and execute handlers. */
+  pollAndExecuteDueJobs(): Promise<PollDueJobsReport>
+  /** Manually run the two-phase crash/misfire recovery scanner. */
+  recoverStaleJobs(): Promise<SchedulerRecoveryReport>
 }
 
 interface SchedulerDependencyServices {
@@ -187,402 +274,246 @@ interface SchedulerDependencyServices {
   readonly db: DatabaseService
 }
 
-interface ZonedDateParts {
-  readonly minute: number
-  readonly hour: number
-  readonly dayOfMonth: number
-  readonly month: number
-  readonly dayOfWeek: number
+interface SchedulerRuntimeConfigSection {
+  readonly tickIntervalMs?: number
+  readonly defaultTimezone?: string
+  readonly defaultMisfirePolicy?: MisfirePolicy
+  readonly maxRetries?: number
+  readonly jobTimeoutMs?: number
+  readonly maxRemindersPerUser?: number
+  readonly leaseTimeoutMs?: number
+  readonly batchSize?: number
 }
 
-function createSchedulerError(
-  code: SchedulerErrorCode,
-  message: string,
-  httpStatus: number,
-  details?: Readonly<Record<string, unknown>>,
-): ElysiaError {
-  return new ElysiaError({
-    code,
-    domain: ErrorDomain.RUNTIME,
-    message,
-    httpStatus,
-    details,
-  })
+interface ExtendedSchedulerRuntimeConfig extends RuntimeConfig {
+  readonly scheduler?: SchedulerRuntimeConfigSection
 }
 
-function assertValidTimezone(timezone: string): void {
-  try {
-    new Intl.DateTimeFormat('en-US', { timeZone: timezone })
-  } catch {
-    throw createSchedulerError(
-      SchedulerErrorCode.INVALID_SCHEDULE,
-      `Invalid IANA timezone "${timezone}"`,
-      HTTP_STATUS_BAD_REQUEST,
-      { timezone },
-    )
-  }
+interface EffectiveSchedulerSettings {
+  readonly defaultTimezone: string
+  readonly tickIntervalMs: number
+  readonly batchSize: number
+  readonly leaseTimeoutMs: number
+  readonly jobTimeoutMs: number
+  readonly defaultMisfirePolicy: MisfirePolicy
+  readonly maxRetries: number
+  readonly maxRemindersPerUser: number
+  readonly minReminderCronIntervalMs: number
+  readonly shutdownGraceMs: number
 }
 
-function parseStrictCronInt(raw: string, min: number, max: number, fieldName: string): number {
-  if (!INTEGER_PATTERN.test(raw)) {
-    throw createSchedulerError(
-      SchedulerErrorCode.INVALID_CRON,
-      `Invalid integer "${raw}" in cron ${fieldName} field`,
-      HTTP_STATUS_BAD_REQUEST,
-    )
-  }
-  const value = Number(raw)
-  if (!Number.isSafeInteger(value) || value < min || value > max) {
-    throw createSchedulerError(
-      SchedulerErrorCode.INVALID_CRON,
-      `Value ${raw} out of bounds [${String(min)}, ${String(max)}] in cron ${fieldName} field`,
-      HTTP_STATUS_BAD_REQUEST,
-    )
-  }
-  return value
+interface ResolvedReminderSchedule {
+  readonly scheduleType: ScheduleType
+  readonly cronExpr?: string
+  readonly runAt?: number
 }
 
-function resolveCronRangeBounds(
-  rangeExpr: string,
-  hasStep: boolean,
-  min: number,
-  max: number,
-  fieldName: string,
-  isDayOfWeek: boolean,
-): { readonly start: number; readonly end: number } {
-  const upperDefault = isDayOfWeek ? MAX_DAY_OF_WEEK - 1 : max
-  if (rangeExpr === '*') return { start: min, end: upperDefault }
+type ClaimedJobOutcome =
+  | 'succeeded'
+  | 'failed'
+  | 'paused'
+  | 'aborted_on_shutdown'
+  | 'cancelled_mid_flight'
 
-  const dashParts = rangeExpr.split('-')
-  if (dashParts.length === 1) {
-    let start = parseStrictCronInt(dashParts[0] ?? '', min, max, fieldName)
-    if (isDayOfWeek && start === SUNDAY_ALIAS && hasStep) {
-      start = MIN_DAY_OF_WEEK
-    }
-    return { start, end: hasStep ? upperDefault : start }
-  }
-  if (dashParts.length === 2) {
-    return {
-      start: parseStrictCronInt(dashParts[0] ?? '', min, max, fieldName),
-      end: parseStrictCronInt(dashParts[1] ?? '', min, max, fieldName),
-    }
-  }
-  throw createSchedulerError(
-    SchedulerErrorCode.INVALID_CRON,
-    `Malformed range syntax "${rangeExpr}" in cron ${fieldName} field`,
-    HTTP_STATUS_BAD_REQUEST,
-  )
-}
-
-function addCronSegmentValues(
-  segment: string,
-  min: number,
-  max: number,
-  fieldName: string,
-  isDayOfWeek: boolean,
-  target: Set<number>,
-): void {
-  const slashParts = segment.split('/')
-  if (slashParts.length > 2) {
-    throw createSchedulerError(
-      SchedulerErrorCode.INVALID_CRON,
-      `Malformed step syntax "${segment}" in cron ${fieldName} field`,
-      HTTP_STATUS_BAD_REQUEST,
-    )
-  }
-  const rangeExpr = slashParts[0] ?? ''
-  const stepRaw = slashParts[1]
-  const step = stepRaw !== undefined ? parseStrictCronInt(stepRaw, 1, max - min + 1, fieldName) : 1
-  const { start, end } = resolveCronRangeBounds(
-    rangeExpr,
-    stepRaw !== undefined,
-    min,
-    max,
-    fieldName,
-    isDayOfWeek,
-  )
-
-  if (start > end) {
-    throw createSchedulerError(
-      SchedulerErrorCode.INVALID_CRON,
-      `Cron range start (${String(start)}) exceeds end (${String(end)}) in ${fieldName} field`,
-      HTTP_STATUS_BAD_REQUEST,
-    )
-  }
-  for (let val = start; val <= end; val += step) {
-    target.add(isDayOfWeek && val === SUNDAY_ALIAS ? 0 : val)
-  }
-}
-
-function parseCronField(
-  rawField: string,
-  min: number,
-  max: number,
-  fieldName: string,
-  isDayOfWeek = false,
-): ReadonlySet<number> {
-  const values = new Set<number>()
-  for (const segment of rawField.split(',')) {
-    if (segment.length === 0) {
-      throw createSchedulerError(
-        SchedulerErrorCode.INVALID_CRON,
-        `Empty token in cron ${fieldName} field`,
-        HTTP_STATUS_BAD_REQUEST,
-      )
-    }
-    addCronSegmentValues(segment, min, max, fieldName, isDayOfWeek, values)
-  }
-  return values
-}
-
-/**
- * Parse and validate a standard 5-field Cron expression (`minute hour dayOfMonth month dayOfWeek`).
- *
- * @param cronExpr - Raw 5-field Cron expression string.
- * @returns Precomputed {@link ParsedCronExpression} lookup sets.
- * @throws {ElysiaError} With code `RUNTIME_SCHEDULER_INVALID_CRON` (400) if invalid.
- */
-export function parseCronExpression(cronExpr: string): ParsedCronExpression {
-  const fields = cronExpr
-    .trim()
-    .split(WHITESPACE_PATTERN)
-    .filter((part) => part.length > 0)
-  if (fields.length !== CRON_FIELD_COUNT) {
-    throw createSchedulerError(
-      SchedulerErrorCode.INVALID_CRON,
-      `Cron expression must contain exactly 5 fields, received ${String(fields.length)}`,
-      HTTP_STATUS_BAD_REQUEST,
-      { cronExpr },
-    )
-  }
-
-  return Object.freeze({
-    source: cronExpr.trim(),
-    minutes: parseCronField(fields[0] ?? '', MIN_MINUTE, MAX_MINUTE, 'minute'),
-    hours: parseCronField(fields[1] ?? '', MIN_HOUR, MAX_HOUR, 'hour'),
-    daysOfMonth: parseCronField(fields[2] ?? '', MIN_DAY_OF_MONTH, MAX_DAY_OF_MONTH, 'dayOfMonth'),
-    months: parseCronField(fields[3] ?? '', MIN_MONTH, MAX_MONTH, 'month'),
-    daysOfWeek: parseCronField(
-      fields[4] ?? '',
-      MIN_DAY_OF_WEEK,
-      MAX_DAY_OF_WEEK,
-      'dayOfWeek',
-      true,
-    ),
-  })
-}
-
-function extractZonedDateParts(
-  epochMs: number,
-  formatter: Intl.DateTimeFormat | null,
-): ZonedDateParts {
-  if (formatter === null) {
-    const date = new Date(epochMs)
-    return {
-      minute: date.getUTCMinutes(),
-      hour: date.getUTCHours(),
-      dayOfMonth: date.getUTCDate(),
-      month: date.getUTCMonth() + 1,
-      dayOfWeek: date.getUTCDay(),
-    }
-  }
-
-  let minute = 0
-  let hour = 0
-  let dayOfMonth = 1
-  let month = 1
-  let dayOfWeek = 0
-  for (const part of formatter.formatToParts(new Date(epochMs))) {
-    if (part.type === 'minute') minute = Number(part.value)
-    else if (part.type === 'hour') hour = Number(part.value) % HOURS_PER_DAY
-    else if (part.type === 'day') dayOfMonth = Number(part.value)
-    else if (part.type === 'month') month = Number(part.value)
-    else if (part.type === 'weekday') dayOfWeek = WEEKDAY_NAME_TO_INDEX[part.value] ?? 0
-  }
-  return { minute, hour, dayOfMonth, month, dayOfWeek }
-}
-
-function matchesCronParts(parsed: ParsedCronExpression, parts: ZonedDateParts): boolean {
-  return (
-    parsed.minutes.has(parts.minute) &&
-    parsed.hours.has(parts.hour) &&
-    parsed.daysOfMonth.has(parts.dayOfMonth) &&
-    parsed.months.has(parts.month) &&
-    parsed.daysOfWeek.has(parts.dayOfWeek)
-  )
-}
-
-function computeDstSafeCronAdvanceMinutes(
-  parsed: ParsedCronExpression,
-  parts: ZonedDateParts,
-): number {
-  const isDayMatched =
-    parsed.months.has(parts.month) &&
-    parsed.daysOfMonth.has(parts.dayOfMonth) &&
-    parsed.daysOfWeek.has(parts.dayOfWeek)
-  if (!isDayMatched) {
-    if (parts.hour < DST_SAFE_DAY_JUMP_HOUR_CUTOFF) {
-      return (DST_SAFE_DAY_JUMP_HOUR_CUTOFF - parts.hour) * MINUTES_PER_HOUR
-    }
-    return Math.max(1, DST_SAFE_HOUR_STEP_MINUTES - (parts.minute % DST_SAFE_HOUR_STEP_MINUTES))
-  }
-  if (!parsed.hours.has(parts.hour)) {
-    return Math.max(1, DST_SAFE_HOUR_STEP_MINUTES - (parts.minute % DST_SAFE_HOUR_STEP_MINUTES))
-  }
-  return 1
-}
-
-/**
- * Compute the next UTC epoch millisecond strictly after `afterMs` matching a 5-field Cron expression.
- *
- * Uses DST-safe multi-hour jumping so even impossible dates (e.g. `0 0 31 2 *`) reject in milliseconds.
- *
- * @param cronExpr - Raw 5-field Cron expression or pre-parsed {@link ParsedCronExpression}.
- * @param afterMs - Reference UTC epoch milliseconds.
- * @param timezone - IANA timezone identifier (defaults to `'UTC'`).
- * @returns Next firing UTC epoch milliseconds.
- * @throws {ElysiaError} If the expression/timezone is invalid or no occurrence exists within 366 days.
- */
-export function computeNextCronRunAt(
-  cronExpr: string | ParsedCronExpression,
-  afterMs: number,
-  timezone = 'UTC',
-): number {
-  if (!Number.isFinite(afterMs)) {
-    throw createSchedulerError(
-      SchedulerErrorCode.INVALID_SCHEDULE,
-      `Invalid reference timestamp: ${String(afterMs)}`,
-      HTTP_STATUS_BAD_REQUEST,
-    )
-  }
-  const parsed = typeof cronExpr === 'string' ? parseCronExpression(cronExpr) : cronExpr
-  assertValidTimezone(timezone)
-  const formatter =
-    timezone === 'UTC'
-      ? null
-      : new Intl.DateTimeFormat('en-US', {
-          timeZone: timezone,
-          minute: 'numeric',
-          hour: 'numeric',
-          day: 'numeric',
-          month: 'numeric',
-          weekday: 'short',
-          hourCycle: 'h23',
-        })
-
-  const startMs = Math.floor(afterMs / MS_PER_MINUTE) * MS_PER_MINUTE + MS_PER_MINUTE
-  const limitMs = startMs + MAX_CRON_SEARCH_MS
-  let candidateMs = startMs
-  while (candidateMs < limitMs) {
-    const parts = extractZonedDateParts(candidateMs, formatter)
-    if (matchesCronParts(parsed, parts)) return candidateMs
-    candidateMs += computeDstSafeCronAdvanceMinutes(parsed, parts) * MS_PER_MINUTE
-  }
-
-  throw createSchedulerError(
-    SchedulerErrorCode.INVALID_CRON,
-    `Cron expression "${parsed.source}" has no firing time within the next 366 days`,
-    HTTP_STATUS_BAD_REQUEST,
-    { cronExpr: parsed.source, timezone },
-  )
-}
-
-const CURSOR_DELIMITER = ':'
-
-function encodeJobCursor(createdAt: number, id: string): string {
-  return `${String(createdAt)}${CURSOR_DELIMITER}${id}`
-}
-
-function decodeJobCursor(
-  cursor: string,
-): { readonly createdAt: number; readonly id: string } | null {
-  const splitIndex = cursor.indexOf(CURSOR_DELIMITER)
-  if (splitIndex <= 0) return null
-  const createdAt = Number(cursor.slice(0, splitIndex))
-  const id = cursor.slice(splitIndex + 1)
-  if (!Number.isSafeInteger(createdAt) || id.length === 0) return null
-  return { createdAt, id }
-}
-
-function resolvePageLimit(raw: number | undefined): number {
-  if (raw === undefined || !Number.isFinite(raw)) return DEFAULT_PAGE_LIMIT
-  return Math.min(Math.max(1, Math.trunc(raw)), MAX_PAGE_LIMIT)
-}
-
-function parseStoredTarget(rawJson: string): ChannelTarget | null {
-  try {
-    const parsed: unknown = JSON.parse(rawJson)
-    if (
-      isPlainRecord(parsed) &&
-      typeof parsed.platform === 'string' &&
-      typeof parsed.botId === 'string' &&
-      typeof parsed.channelId === 'string' &&
-      typeof parsed.isDirect === 'boolean'
-    ) {
-      return parsed as unknown as ChannelTarget
-    }
-    return null
-  } catch {
-    return null
-  }
-}
-
-function parseStoredPayload(rawJson: string): Readonly<Record<string, unknown>> {
-  try {
-    const parsed: unknown = JSON.parse(rawJson)
-    return isPlainRecord(parsed) ? Object.freeze(parsed) : Object.freeze({})
-  } catch {
-    return Object.freeze({})
-  }
-}
-
-function mapJobRowToRecord(row: {
-  readonly id: string
-  readonly name: string
-  readonly plugin_id: string
-  readonly schedule_type: ScheduleType
-  readonly cron_expr: string | null
-  readonly run_at: number | null
-  readonly timezone: string
-  readonly target_json: string
-  readonly payload_json: string
-  readonly status: ScheduledJobStatus
-  readonly next_run_at: number | null
-  readonly last_run_at: number | null
-  readonly last_error: string | null
-  readonly retry_count: number
-  readonly created_at: number
-  readonly updated_at: number
-}): ScheduledJobRecord {
-  return Object.freeze({
-    id: row.id,
-    name: row.name,
-    pluginId: row.plugin_id,
-    scheduleType: row.schedule_type,
-    cronExpr: row.cron_expr,
-    runAt: row.run_at !== null ? Number(row.run_at) : null,
-    timezone: row.timezone,
-    target: parseStoredTarget(row.target_json),
-    payload: parseStoredPayload(row.payload_json),
-    status: row.status,
-    nextRunAt: row.next_run_at !== null ? Number(row.next_run_at) : null,
-    lastRunAt: row.last_run_at !== null ? Number(row.last_run_at) : null,
-    lastError: row.last_error,
-    retryCount: Number(row.retry_count),
-    createdAt: Number(row.created_at),
-    updatedAt: Number(row.updated_at),
-  })
-}
+const EMPTY_POLL_REPORT: PollDueJobsReport = Object.freeze({
+  scannedCount: 0,
+  claimedCount: 0,
+  succeededCount: 0,
+  failedCount: 0,
+  pausedCount: 0,
+  skippedCasCount: 0,
+})
 
 function derivePluginIdFromContext(ctx: Context): string {
   const fiberName = ctx.fiber?.name
   return typeof fiberName === 'string' && fiberName.trim().length > 0 ? fiberName : 'unknown'
 }
 
+function createReminderUserError(
+  code: SchedulerErrorCode,
+  message: string,
+  userMessageKey: string,
+  userMessageParams: Readonly<Record<string, unknown>>,
+  httpStatus = HTTP_STATUS_BAD_REQUEST,
+): SessionUserError {
+  return new SessionUserError({
+    code,
+    domain: ErrorDomain.RUNTIME,
+    message,
+    userMessageKey,
+    userMessageParams,
+    httpStatus,
+  })
+}
+
+function waitForPromisesWithGrace(
+  promises: readonly Promise<unknown>[],
+  graceMs: number,
+): Promise<void> {
+  if (promises.length === 0) return Promise.resolve()
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const gracePromise = new Promise<void>((resolve) => {
+    timer = setTimeout(resolve, Math.max(0, graceMs))
+    timer.unref?.()
+  })
+  return Promise.race([Promise.allSettled(promises).then(() => undefined), gracePromise]).finally(
+    () => {
+      if (timer !== undefined) clearTimeout(timer)
+    },
+  )
+}
+
+function runHandlerWithTimeout(
+  handler: PersistentJobHandler,
+  job: ScheduledJobRecord,
+  parentSignal: AbortSignal,
+  graceExpiredSignal: AbortSignal,
+  jobTimeoutMs: number,
+): Promise<void> {
+  const timeoutController = new AbortController()
+  const combinedSignal = AbortSignal.any([parentSignal, timeoutController.signal])
+
+  return new Promise<void>((resolve, reject) => {
+    let isSettled = false
+    const onGraceExpired = (): void => {
+      finish(() => reject(new Error('Scheduler shutdown grace period expired')))
+    }
+    const finish = (callback: () => void): void => {
+      if (isSettled) return
+      isSettled = true
+      clearTimeout(timer)
+      graceExpiredSignal.removeEventListener('abort', onGraceExpired)
+      callback()
+    }
+
+    const timer = setTimeout(() => {
+      const timeoutError = createSchedulerError(
+        SchedulerErrorCode.JOB_TIMEOUT,
+        `Scheduled job "${job.name}" (${job.id}) timed out after ${String(jobTimeoutMs)}ms`,
+        HTTP_STATUS_GATEWAY_TIMEOUT,
+        { jobId: job.id, jobTimeoutMs },
+        true,
+      )
+      timeoutController.abort(timeoutError)
+      finish(() => reject(timeoutError))
+    }, jobTimeoutMs)
+    timer.unref?.()
+
+    if (graceExpiredSignal.aborted) {
+      onGraceExpired()
+      return
+    }
+    graceExpiredSignal.addEventListener('abort', onGraceExpired, { once: true })
+
+    void Promise.resolve()
+      .then(() => handler({ job, signal: combinedSignal }))
+      .then(
+        () => finish(resolve),
+        (error: unknown) => finish(() => reject(error)),
+      )
+  })
+}
+
+function buildReminderElements(envelope: PersistedJobEnvelope): readonly Element[] {
+  const content = typeof envelope.data.content === 'string' ? envelope.data.content : ''
+  const shouldMention = envelope.data.mentionCreator === true
+  const creatorUid =
+    typeof envelope.data.creatorPlatformUid === 'string'
+      ? envelope.data.creatorPlatformUid.trim()
+      : ''
+  const creatorName =
+    typeof envelope.data.creatorDisplayName === 'string'
+      ? envelope.data.creatorDisplayName.trim()
+      : undefined
+
+  if (shouldMention && creatorUid.length > 0) {
+    return [h.at(creatorUid, creatorName || undefined), h.text(` 提醒：${content}`)]
+  }
+  return [h.text(`提醒：${content}`)]
+}
+
+function parseWhenToken(rawWhen: string, nowMs: number): ResolvedReminderSchedule {
+  const trimmed = rawWhen.trim()
+  const durationMs = parseDurationMs(trimmed)
+  if (durationMs !== null && durationMs > 0) {
+    return { scheduleType: ScheduleType.ONCE, runAt: nowMs + durationMs }
+  }
+  const fields = trimmed.split(WHITESPACE_SPLIT_PATTERN).filter((part) => part.length > 0)
+  if (fields.length === CRON_FIELD_COUNT) {
+    return { scheduleType: ScheduleType.CRON, cronExpr: trimmed }
+  }
+  const parsedEpoch = Date.parse(trimmed)
+  if (Number.isFinite(parsedEpoch)) {
+    return { scheduleType: ScheduleType.ONCE, runAt: parsedEpoch }
+  }
+  throw createReminderUserError(
+    SchedulerErrorCode.INVALID_SCHEDULE,
+    `Cannot parse reminder time "${trimmed}"`,
+    'runtime.scheduler.invalidSchedule',
+    { detail: trimmed },
+  )
+}
+
+function assertScheduleTypeAllowed(
+  requested: ScheduleType | undefined,
+  expected: ScheduleType,
+  fieldLabel: string,
+): void {
+  if (requested === undefined || requested === expected) return
+  throw createReminderUserError(
+    SchedulerErrorCode.INVALID_SCHEDULE,
+    `${fieldLabel} cannot be combined with scheduleType="${requested}"`,
+    'runtime.scheduler.invalidSchedule',
+    { detail: `${fieldLabel} requires scheduleType="${expected}"` },
+  )
+}
+
+function parseIsoTimestampOrThrow(runAtIso: string): number {
+  const parsedEpoch = Date.parse(runAtIso)
+  if (Number.isFinite(parsedEpoch)) return parsedEpoch
+  throw createReminderUserError(
+    SchedulerErrorCode.INVALID_SCHEDULE,
+    `Invalid ISO-8601 timestamp "${runAtIso}"`,
+    'runtime.scheduler.invalidSchedule',
+    { detail: runAtIso },
+  )
+}
+
+function resolveReminderSchedule(
+  args: CreateReminderArgs,
+  nowMs: number,
+): ResolvedReminderSchedule {
+  if (args.cronExpr !== undefined) {
+    assertScheduleTypeAllowed(args.scheduleType, ScheduleType.CRON, 'cronExpr')
+    return { scheduleType: ScheduleType.CRON, cronExpr: args.cronExpr }
+  }
+  if (args.delaySeconds !== undefined) {
+    assertScheduleTypeAllowed(args.scheduleType, ScheduleType.ONCE, 'delaySeconds')
+    return { scheduleType: ScheduleType.ONCE, runAt: nowMs + args.delaySeconds * MS_PER_SECOND }
+  }
+  if (args.runAtIso !== undefined) {
+    assertScheduleTypeAllowed(args.scheduleType, ScheduleType.ONCE, 'runAtIso')
+    return { scheduleType: ScheduleType.ONCE, runAt: parseIsoTimestampOrThrow(args.runAtIso) }
+  }
+  if (args.when !== undefined) {
+    const parsed = parseWhenToken(args.when, nowMs)
+    assertScheduleTypeAllowed(args.scheduleType, parsed.scheduleType, `when="${args.when}"`)
+    return parsed
+  }
+  throw createReminderUserError(
+    SchedulerErrorCode.INVALID_SCHEDULE,
+    'Provide delaySeconds, runAtIso, cronExpr, or when',
+    'runtime.scheduler.invalidSchedule',
+    { detail: 'missing schedule time' },
+  )
+}
+
 /**
- * Authoritative L2 scheduling service (`ctx.scheduler`, M2 baseline) providing
- * `ctx.effect`-bound in-memory timers (`after` / `cron`) and sole-writer CRUD over
- * `scheduled_jobs`.
+ * Authoritative L2 persistent CAS scheduling service (`ctx.scheduler`) providing:
+ * - `ctx.effect`-bound in-memory timers (`after` / `cron`);
+ * - Sole-writer DB persistence over `scheduled_jobs` with atomic CAS locking;
+ * - Exponential retry backoff, crash/misfire recovery (`skip` / `catch-up-once`);
+ * - Built-in `/remind` command exposed as `scheduler.create_reminder` delivering via `ctx.runtime.send`.
  */
 export class SchedulerServiceImpl extends Service implements SchedulerService {
   /** Authoritative Cordis service key mounted at `ctx.scheduler`. */
@@ -593,13 +524,25 @@ export class SchedulerServiceImpl extends Service implements SchedulerService {
   private readonly serviceCtx: Context
   private readonly options: SchedulerServiceOptions
   private readonly handlers = new Map<string, PersistentJobHandler>()
+  private readonly inFlightJobs = new Map<
+    string,
+    { readonly controller: AbortController; readonly done: Promise<void> }
+  >()
+  private readonly releasedOnShutdownJobIds = new Set<string>()
   private readonly serviceAbortController = new AbortController()
+  private readonly shutdownGraceExpiredController = new AbortController()
+  private storeInstance: ScheduledJobStore | null = null
+  private recoveryReport: SchedulerRecoveryReport | null = null
+  private heartbeatTimer: ReturnType<typeof setTimeout> | null = null
+  private disposeRemindCommand: Disposable | null = null
+  private disposeI18nDicts: Disposable | null = null
+  private isStopping = false
 
   /**
    * Construct a {@link SchedulerServiceImpl} bound to the owning Cordis {@link Context}.
    *
    * @param ctx - Owning service context.
-   * @param options - Optional default timezone and clock overrides.
+   * @param options - Optional clock, backoff, recovery, and polling overrides.
    */
   constructor(ctx: Context, options: SchedulerServiceOptions = {}) {
     super(ctx, SchedulerServiceImpl.provide)
@@ -607,13 +550,41 @@ export class SchedulerServiceImpl extends Service implements SchedulerService {
     this.options = options
   }
 
+  /** @inheritdoc */
+  get lastRecoveryReport(): SchedulerRecoveryReport | null {
+    return this.recoveryReport
+  }
+
   /**
-   * Bind teardown cleanup on `serviceCtx.effect` to abort active timers and clear handlers.
+   * Initialize `ScheduledJobStore`, run startup crash/misfire recovery, register built-in
+   * `'core:reminder'` handler and `/remind` command, and start the heartbeat polling loop.
    */
   async [Service.init](): Promise<void> {
+    this.storeInstance = new ScheduledJobStore(this.getDeps().db)
+    this.handlers.set(REMINDER_HANDLER_KEY, (context) => this.executeReminderJob(context))
+    this.recoveryReport = await this.recoverStaleJobs()
+
     this.serviceCtx.effect(() => {
-      return () => {
+      this.tryAttachI18n()
+      this.tryAttachRemindCommand()
+      const unsubService = this.serviceCtx.on(INTERNAL_SERVICE_EVENT, (serviceName) => {
+        if (serviceName === COMMANDS_SERVICE_KEY) {
+          this.tryAttachRemindCommand()
+        } else if (serviceName === I18N_SERVICE_KEY) {
+          this.tryAttachI18n()
+        }
+      })
+      if (this.options.isPollingEnabled !== false) {
+        this.scheduleNextHeartbeat()
+      }
+
+      return async () => {
+        this.isStopping = true
+        this.clearHeartbeatTimer()
+        unsubService()
+        this.disposePeerIntegrations()
         this.serviceAbortController.abort()
+        await this.drainInFlightJobs()
         this.handlers.clear()
       }
     }, SCHEDULER_EFFECT_LABEL)
@@ -678,7 +649,7 @@ export class SchedulerServiceImpl extends Service implements SchedulerService {
     options: InMemoryCronOptions = {},
   ): Disposable {
     const parsed = parseCronExpression(cronExpr)
-    const timezone = options.timezone ?? this.options.defaultTimezone ?? DEFAULT_TIMEZONE
+    const timezone = options.timezone ?? this.readSettings().defaultTimezone
     assertValidTimezone(timezone)
     const callerCtx = this.ctx
     const label = options.name ?? parsed.source
@@ -745,155 +716,620 @@ export class SchedulerServiceImpl extends Service implements SchedulerService {
   /** @inheritdoc */
   async schedulePersistent(input: PersistentJobInput): Promise<ScheduledJobRecord> {
     const callerCtx = this.ctx
-    const now = this.now()
-    const timezone = input.timezone ?? this.options.defaultTimezone ?? DEFAULT_TIMEZONE
-    const { cronExpr, runAt, nextRunAt } = this.validatePersistentSchedule(input, timezone, now)
-    const id = randomUUID()
-    const pluginId = derivePluginIdFromContext(callerCtx)
-    const targetJson = input.target != null ? JSON.stringify(input.target) : '{}'
-    const payloadJson = JSON.stringify({
-      handlerKey: input.handlerKey.trim(),
-      misfirePolicy: input.misfirePolicy ?? MisfirePolicy.CATCH_UP_ONCE,
-      maxRetries:
-        input.maxRetries !== undefined && Number.isFinite(input.maxRetries)
-          ? Math.max(0, Math.trunc(input.maxRetries))
-          : DEFAULT_MAX_RETRIES,
-      data: input.payload ?? {},
-    })
+    const settings = this.readSettings()
+    const nowMs = this.now()
+    const timezone = input.timezone ?? settings.defaultTimezone
+    const validated = this.validatePersistentSchedule(input, timezone, nowMs)
+    const maxRetries =
+      input.maxRetries !== undefined && Number.isFinite(input.maxRetries)
+        ? Math.max(0, Math.trunc(input.maxRetries))
+        : settings.maxRetries
 
-    await this.getDeps().db.transaction(async (trx) => {
-      await trx
-        .insertInto('scheduled_jobs')
-        .values({
-          id,
-          name: input.name.trim(),
-          plugin_id: pluginId,
-          schedule_type: input.scheduleType,
-          cron_expr: cronExpr,
-          run_at: runAt,
-          timezone,
-          target_json: targetJson,
-          payload_json: payloadJson,
-          status: ScheduledJobStatus.ACTIVE,
-          next_run_at: nextRunAt,
-          last_run_at: null,
-          last_error: null,
-          retry_count: 0,
-          created_at: now,
-          updated_at: now,
-        })
-        .execute()
+    return this.getStore().insertJob({
+      name: input.name.trim(),
+      pluginId: derivePluginIdFromContext(callerCtx),
+      scheduleType: input.scheduleType,
+      cronExpr: validated.cronExpr,
+      runAt: validated.runAt,
+      timezone,
+      target: input.target ?? null,
+      envelope: {
+        handlerKey: input.handlerKey.trim(),
+        misfirePolicy: input.misfirePolicy ?? settings.defaultMisfirePolicy,
+        maxRetries,
+        createdByUserId: input.createdByUserId ?? null,
+        data: input.payload ?? {},
+      },
+      nextRunAt: validated.nextRunAt,
+      nowMs,
     })
+  }
 
-    const saved = await this.getDeps()
-      .db.kysely.selectFrom('scheduled_jobs')
-      .selectAll()
-      .where('id', '=', id)
-      .executeTakeFirstOrThrow()
-    return mapJobRowToRecord(saved)
+  /** @inheritdoc */
+  async getJob(jobId: string): Promise<ScheduledJobRecord | null> {
+    return this.getStore().getJobById(jobId)
   }
 
   /** @inheritdoc */
   async cancel(jobId: string): Promise<boolean> {
-    const now = this.now()
-    const updated = await this.getDeps()
-      .db.kysely.updateTable('scheduled_jobs')
-      .set({
-        status: ScheduledJobStatus.CANCELLED,
-        next_run_at: null,
-        updated_at: now,
-      })
-      .where('id', '=', jobId)
-      .where('status', '!=', ScheduledJobStatus.CANCELLED)
-      .executeTakeFirst()
-    return Number(updated.numUpdatedRows) > 0
+    const isCancelled = await this.getStore().cancelJob(jobId, this.now())
+    if (isCancelled) {
+      this.inFlightJobs.get(jobId)?.controller.abort()
+    }
+    return isCancelled
   }
 
   /** @inheritdoc */
   async pause(jobId: string): Promise<boolean> {
-    const now = this.now()
-    const updated = await this.getDeps()
-      .db.kysely.updateTable('scheduled_jobs')
-      .set({
-        status: ScheduledJobStatus.PAUSED,
-        updated_at: now,
-      })
-      .where('id', '=', jobId)
-      .where('status', '=', ScheduledJobStatus.ACTIVE)
-      .executeTakeFirst()
-    return Number(updated.numUpdatedRows) > 0
+    return this.getStore().pauseJob(jobId, this.now())
   }
 
   /** @inheritdoc */
   async resume(jobId: string): Promise<boolean> {
-    const now = this.now()
-    const row = await this.getDeps()
-      .db.kysely.selectFrom('scheduled_jobs')
-      .selectAll()
-      .where('id', '=', jobId)
-      .executeTakeFirst()
-    if (row === undefined || row.status !== ScheduledJobStatus.PAUSED) return false
-
-    const nextRunAt =
-      row.schedule_type === ScheduleType.CRON && row.cron_expr !== null
-        ? computeNextCronRunAt(row.cron_expr, now, row.timezone)
-        : row.run_at
-
-    const updated = await this.getDeps()
-      .db.kysely.updateTable('scheduled_jobs')
-      .set({
-        status: ScheduledJobStatus.ACTIVE,
-        next_run_at: nextRunAt,
-        updated_at: now,
-      })
-      .where('id', '=', jobId)
-      .where('status', '=', ScheduledJobStatus.PAUSED)
-      .executeTakeFirst()
-    return Number(updated.numUpdatedRows) > 0
+    return this.getStore().resumeJob(jobId, this.now())
   }
 
   /** @inheritdoc */
   async listJobs(query: ListScheduledJobsQuery = {}): Promise<ScheduledJobPage> {
-    const limit = resolvePageLimit(query.limit)
-    let builder = this.getDeps().db.kysely.selectFrom('scheduled_jobs').selectAll()
+    return this.getStore().listJobs(query)
+  }
 
-    if (query.pluginId !== undefined) {
-      builder = builder.where('plugin_id', '=', query.pluginId)
+  /** @inheritdoc */
+  async recoverStaleJobs(): Promise<SchedulerRecoveryReport> {
+    const settings = this.readSettings()
+    const report = await this.getStore().recoverAfterRestart(
+      this.now(),
+      settings.leaseTimeoutMs,
+      settings.defaultMisfirePolicy,
+    )
+    this.recoveryReport = report
+    if (
+      report.reclaimedRunningJobIds.length > 0 ||
+      report.skippedCronJobIds.length > 0 ||
+      report.skippedOnceJobIds.length > 0
+    ) {
+      this.serviceCtx.logger(SCHEDULER_LOGGER_SCOPE).info(
+        {
+          reclaimedCount: report.reclaimedRunningJobIds.length,
+          skippedCronCount: report.skippedCronJobIds.length,
+          skippedOnceCount: report.skippedOnceJobIds.length,
+          catchUpCount: report.catchUpPendingJobIds.length,
+        },
+        'scheduler crash and misfire recovery completed',
+      )
     }
-    if (query.status !== undefined) {
-      builder = builder.where('status', '=', query.status)
+    return report
+  }
+
+  /** @inheritdoc */
+  async pollAndExecuteDueJobs(): Promise<PollDueJobsReport> {
+    if (this.isStopping || this.serviceAbortController.signal.aborted) {
+      return EMPTY_POLL_REPORT
     }
-    if (query.cursor !== undefined && query.cursor.length > 0) {
-      const decoded = decodeJobCursor(query.cursor)
-      if (decoded !== null) {
-        builder = builder.where((eb) =>
-          eb.or([
-            eb('created_at', '<', decoded.createdAt),
-            eb.and([eb('created_at', '=', decoded.createdAt), eb('id', '<', decoded.id)]),
-          ]),
+    const settings = this.readSettings()
+    const nowMs = this.now()
+    const reclaimedIds = await this.getStore().reclaimAndReconcileExpiredLeases(
+      nowMs,
+      settings.leaseTimeoutMs,
+      settings.defaultMisfirePolicy,
+    )
+    if (reclaimedIds.length > 0) {
+      this.serviceCtx
+        .logger(SCHEDULER_LOGGER_SCOPE)
+        .warn({ reclaimedIds }, 'reclaimed expired running job leases during poll')
+    }
+    const dueIds = await this.getStore().findDueJobIds(this.now(), settings.batchSize)
+    if (dueIds.length === 0) return EMPTY_POLL_REPORT
+
+    const outcomes = await Promise.all(dueIds.map((jobId) => this.claimAndRunDueJob(jobId)))
+    return this.aggregatePollReport(dueIds.length, outcomes)
+  }
+
+  private async claimAndRunDueJob(jobId: string): Promise<ClaimedJobOutcome | 'skipped_cas'> {
+    if (this.isStopping || this.serviceAbortController.signal.aborted) return 'skipped_cas'
+    const claimed = await this.getStore().tryClaimDueJob(jobId, this.now())
+    if (claimed === null) return 'skipped_cas'
+
+    const jobController = new AbortController()
+    const parentSignal = AbortSignal.any([this.serviceAbortController.signal, jobController.signal])
+    let outcome: ClaimedJobOutcome = 'failed'
+
+    const execution = this.executeClaimedJob(claimed, parentSignal).then((result) => {
+      outcome = result
+    })
+    this.inFlightJobs.set(claimed.id, { controller: jobController, done: execution })
+    try {
+      await execution
+    } finally {
+      this.inFlightJobs.delete(claimed.id)
+    }
+    return outcome
+  }
+
+  private async executeClaimedJob(
+    job: ScheduledJobRecord,
+    parentSignal: AbortSignal,
+  ): Promise<ClaimedJobOutcome> {
+    const settings = this.readSettings()
+    const envelope = parsePersistedJobEnvelope(
+      job.payload,
+      settings.defaultMisfirePolicy,
+      settings.maxRetries,
+    )
+    const handler = this.handlers.get(envelope.handlerKey)
+    if (handler === undefined) {
+      this.serviceCtx
+        .logger(SCHEDULER_LOGGER_SCOPE)
+        .warn(
+          { jobId: job.id, handlerKey: envelope.handlerKey },
+          'handler missing for due job; pausing until registered',
         )
+      await this.getStore().pauseMissingHandlerJob(job.id, envelope.handlerKey, this.now())
+      return 'paused'
+    }
+
+    try {
+      await runHandlerWithTimeout(
+        handler,
+        job,
+        parentSignal,
+        this.shutdownGraceExpiredController.signal,
+        settings.jobTimeoutMs,
+      )
+      if (this.releasedOnShutdownJobIds.has(job.id)) return 'aborted_on_shutdown'
+      const isCompleted = await this.getStore().completeJobSuccess(job, this.now())
+      return isCompleted ? 'succeeded' : 'cancelled_mid_flight'
+    } catch (error: unknown) {
+      if (this.releasedOnShutdownJobIds.has(job.id)) return 'aborted_on_shutdown'
+      if (this.isStopping && this.serviceAbortController.signal.aborted) {
+        this.releasedOnShutdownJobIds.add(job.id)
+        await this.releaseShutdownLeaseSafely(job.id, envelope.handlerKey)
+        return 'aborted_on_shutdown'
+      }
+      const isRecorded = await this.handleClaimedJobFailure(job, envelope, error)
+      return isRecorded ? 'failed' : 'cancelled_mid_flight'
+    }
+  }
+
+  private async releaseShutdownLeaseSafely(jobId: string, handlerKey: string): Promise<void> {
+    try {
+      await this.getStore().releaseJobLeaseOnShutdown(jobId, this.now())
+    } catch (releaseError: unknown) {
+      this.serviceCtx
+        .logger(SCHEDULER_LOGGER_SCOPE)
+        .warn(
+          { jobId, handlerKey, err: releaseError },
+          'failed to release job lease during shutdown',
+        )
+    }
+    this.serviceCtx
+      .logger(SCHEDULER_LOGGER_SCOPE)
+      .warn({ jobId, handlerKey }, 'job aborted during shutdown; lease released')
+  }
+
+  private async handleClaimedJobFailure(
+    job: ScheduledJobRecord,
+    envelope: PersistedJobEnvelope,
+    error: unknown,
+  ): Promise<boolean> {
+    const errorMessage = error instanceof Error ? error.message : String(error)
+    const backoffDelayMs = computeRetryBackoffMs(job.retryCount, {
+      baseDelayMs: this.options.retryBaseDelayMs,
+      maxBackoffMs: this.options.retryMaxBackoffMs,
+      jitterRatio: this.options.retryJitterRatio,
+      random: this.options.random,
+    })
+    const failureOutcome = await this.getStore().recordJobFailure({
+      job,
+      errorMessage,
+      failedAtMs: this.now(),
+      maxRetries: envelope.maxRetries,
+      backoffDelayMs,
+    })
+    if (!failureOutcome.isUpdated) return false
+
+    const logger = this.serviceCtx.logger(SCHEDULER_LOGGER_SCOPE)
+    if (failureOutcome.disposition === 'retrying') {
+      logger.warn(
+        {
+          jobId: job.id,
+          handlerKey: envelope.handlerKey,
+          retryCount: failureOutcome.retryCount,
+          nextRunAt: failureOutcome.nextRunAt,
+          err: error,
+        },
+        'scheduled job failed; backoff retry scheduled',
+      )
+      return true
+    }
+    logger.error(
+      {
+        jobId: job.id,
+        handlerKey: envelope.handlerKey,
+        disposition: failureOutcome.disposition,
+        err: error,
+      },
+      'scheduled job exhausted retries',
+    )
+    return true
+  }
+
+  private aggregatePollReport(
+    scannedCount: number,
+    outcomes: readonly (ClaimedJobOutcome | 'skipped_cas')[],
+  ): PollDueJobsReport {
+    let claimedCount = 0
+    let succeededCount = 0
+    let failedCount = 0
+    let pausedCount = 0
+    let skippedCasCount = 0
+
+    for (const outcome of outcomes) {
+      switch (outcome) {
+        case 'skipped_cas':
+          skippedCasCount += 1
+          break
+        case 'succeeded':
+          claimedCount += 1
+          succeededCount += 1
+          break
+        case 'paused':
+          claimedCount += 1
+          pausedCount += 1
+          break
+        case 'failed':
+          claimedCount += 1
+          failedCount += 1
+          break
+        default:
+          claimedCount += 1
+          break
       }
     }
 
-    const rows = await builder
-      .orderBy('created_at', 'desc')
-      .orderBy('id', 'desc')
-      .limit(limit + 1)
-      .execute()
-
-    const hasMore = rows.length > limit
-    const pageRows = hasMore ? rows.slice(0, limit) : rows
-    const items = pageRows.map((row) => mapJobRowToRecord(row))
-    const lastItem = items[items.length - 1]
     return Object.freeze({
-      items: Object.freeze(items),
-      nextCursor:
-        hasMore && lastItem !== undefined ? encodeJobCursor(lastItem.createdAt, lastItem.id) : null,
+      scannedCount,
+      claimedCount,
+      succeededCount,
+      failedCount,
+      pausedCount,
+      skippedCasCount,
     })
+  }
+
+  private async executeReminderJob(context: {
+    readonly job: ScheduledJobRecord
+    readonly signal: AbortSignal
+  }): Promise<void> {
+    const { job, signal } = context
+    if (job.target === null) {
+      throw createSchedulerError(
+        SchedulerErrorCode.INVALID_SCHEDULE,
+        `Reminder job "${job.id}" has no valid ChannelTarget`,
+        HTTP_STATUS_BAD_REQUEST,
+        { jobId: job.id },
+      )
+    }
+    const runtime = this.serviceCtx.get(RUNTIME_SERVICE_KEY, true) as RuntimeService | undefined
+    if (runtime === undefined) {
+      throw createSchedulerError(
+        SchedulerErrorCode.RUNTIME_UNAVAILABLE,
+        `RuntimeService unavailable while delivering reminder "${job.id}"`,
+        HTTP_STATUS_SERVICE_UNAVAILABLE,
+        { jobId: job.id },
+        true,
+      )
+    }
+
+    const envelope = parsePersistedJobEnvelope(job.payload)
+    const elements = buildReminderElements(envelope)
+    await runtime.send(job.target, elements, { signal })
+  }
+
+  private tryAttachI18n(): void {
+    if (this.isStopping) return
+    const i18n = this.serviceCtx.get(I18N_SERVICE_KEY, true) as I18nService | undefined
+    if (i18n === undefined) {
+      this.disposeI18nDicts = null
+      return
+    }
+    if (this.disposeI18nDicts !== null) return
+    try {
+      const disposeZh = i18n.define('zh-CN', SCHEDULER_I18N_ZH)
+      const disposeEn = i18n.define('en', SCHEDULER_I18N_EN)
+      this.disposeI18nDicts = () => {
+        disposeEn()
+        disposeZh()
+      }
+    } catch (error: unknown) {
+      if (error instanceof ElysiaError && error.code === KernelErrorCode.INACTIVE_EFFECT) return
+      throw error
+    }
+  }
+
+  private tryAttachRemindCommand(): void {
+    if (this.isStopping) return
+    const commands = this.serviceCtx.get(COMMANDS_SERVICE_KEY, true) as CommandService | undefined
+    if (commands === undefined) {
+      this.disposeRemindCommand = null
+      return
+    }
+    if (this.disposeRemindCommand !== null) return
+    try {
+      this.disposeRemindCommand = commands.register({
+        name: REMIND_COMMAND_NAME,
+        aliases: ['提醒'],
+        description: 'Create a persistent one-shot or recurring reminder for this channel',
+        args: CreateReminderArgsSchema,
+        requiredCapabilities: [REMINDER_CREATE_CAPABILITY],
+        defaultTier: 'member',
+        exposeAsTool: true,
+        toolName: REMINDER_TOOL_NAME,
+        toolDescription:
+          'Schedule a persistent reminder delivered back to the current channel. Supports one-shot delaySeconds/runAtIso or recurring 5-field cronExpr (minimum 5-minute interval).',
+        riskLevel: ToolRiskLevel.LOW,
+        handler: (invocation) => this.handleRemindCommand(invocation),
+      })
+    } catch (error: unknown) {
+      if (error instanceof ElysiaError && error.code === KernelErrorCode.INACTIVE_EFFECT) return
+      throw error
+    }
+  }
+
+  private disposePeerIntegrations(): void {
+    this.disposeRemindCommand?.()
+    this.disposeRemindCommand = null
+    this.disposeI18nDicts?.()
+    this.disposeI18nDicts = null
+  }
+
+  private formatReminderCommandResponse(
+    invocation: CommandInvocationContext<CreateReminderArgs>,
+    job: ScheduledJobRecord,
+  ): string | Record<string, unknown> {
+    const nextRunIso = job.nextRunAt !== null ? new Date(job.nextRunAt).toISOString() : ''
+    if (invocation.source === InvocationSource.TOOL) {
+      return {
+        jobId: job.id,
+        scheduleType: job.scheduleType,
+        nextRunAt: job.nextRunAt,
+        nextRunIso,
+        timezone: job.timezone,
+        content: invocation.args.content,
+      }
+    }
+    return invocation.t('runtime.scheduler.reminderCreated', {
+      jobId: job.id,
+      nextRunIso,
+      content: invocation.args.content,
+    })
+  }
+
+  private async handleRemindCommand(
+    invocation: CommandInvocationContext<CreateReminderArgs>,
+  ): Promise<string | Record<string, unknown>> {
+    const settings = this.readSettings()
+    const nowMs = this.now()
+    const timezone = invocation.args.timezone ?? settings.defaultTimezone
+    this.assertValidReminderTimezone(timezone)
+
+    const resolved = resolveReminderSchedule(invocation.args, nowMs)
+    this.assertValidReminderTiming(resolved, timezone, nowMs, settings.minReminderCronIntervalMs)
+
+    const creatorKey =
+      invocation.principal.userId ??
+      `${invocation.principal.platform}:${invocation.principal.platformUid}`
+    const insertParams = this.buildReminderInsertParams(
+      invocation,
+      resolved,
+      creatorKey,
+      timezone,
+      settings.maxRetries,
+      nowMs,
+    )
+    const inserted = await this.getStore().insertJobWithCreatorQuota(
+      insertParams,
+      creatorKey,
+      settings.maxRemindersPerUser,
+    )
+    if (!inserted.ok) {
+      throw createReminderUserError(
+        SchedulerErrorCode.QUOTA_EXCEEDED,
+        `User "${creatorKey}" reached active reminder limit (${String(settings.maxRemindersPerUser)})`,
+        'runtime.scheduler.quotaExceeded',
+        { limit: settings.maxRemindersPerUser },
+        HTTP_STATUS_TOO_MANY_REQUESTS,
+      )
+    }
+    return this.formatReminderCommandResponse(invocation, inserted.job)
+  }
+
+  private buildReminderInsertParams(
+    invocation: CommandInvocationContext<CreateReminderArgs>,
+    resolved: ResolvedReminderSchedule,
+    creatorKey: string,
+    timezone: string,
+    maxRetries: number,
+    nowMs: number,
+  ): InsertScheduledJobParams {
+    const name = `reminder:${invocation.args.content.slice(0, MAX_REMINDER_JOB_NAME_PREVIEW_CHARS)}`
+    const validated = this.validatePersistentSchedule(
+      {
+        name,
+        scheduleType: resolved.scheduleType,
+        cronExpr: resolved.cronExpr,
+        runAt: resolved.runAt,
+        timezone,
+        target: invocation.target,
+        handlerKey: REMINDER_HANDLER_KEY,
+      },
+      timezone,
+      nowMs,
+    )
+    return {
+      name,
+      pluginId: derivePluginIdFromContext(this.serviceCtx),
+      scheduleType: resolved.scheduleType,
+      cronExpr: validated.cronExpr,
+      runAt: validated.runAt,
+      timezone,
+      target: invocation.target,
+      envelope: {
+        handlerKey: REMINDER_HANDLER_KEY,
+        misfirePolicy: MisfirePolicy.CATCH_UP_ONCE,
+        maxRetries,
+        createdByUserId: creatorKey,
+        data: {
+          content: invocation.args.content,
+          mentionCreator: invocation.args.mentionCreator,
+          creatorPlatformUid: invocation.principal.platformUid,
+          creatorDisplayName: invocation.principal.displayName,
+        },
+      },
+      nextRunAt: validated.nextRunAt,
+      nowMs,
+    }
+  }
+
+  private assertValidReminderTimezone(timezone: string): void {
+    try {
+      assertValidTimezone(timezone)
+    } catch {
+      throw createReminderUserError(
+        SchedulerErrorCode.INVALID_SCHEDULE,
+        `Invalid reminder timezone "${timezone}"`,
+        'runtime.scheduler.invalidSchedule',
+        { detail: timezone },
+      )
+    }
+  }
+
+  private assertValidReminderTiming(
+    resolved: ResolvedReminderSchedule,
+    timezone: string,
+    nowMs: number,
+    minIntervalMs: number,
+  ): void {
+    if (resolved.scheduleType === ScheduleType.ONCE) {
+      if (resolved.runAt === undefined || resolved.runAt <= nowMs) {
+        throw createReminderUserError(
+          SchedulerErrorCode.INVALID_SCHEDULE,
+          'One-shot reminder time must be in the future',
+          'runtime.scheduler.invalidSchedule',
+          { detail: 'reminder time must be in the future' },
+        )
+      }
+      return
+    }
+    const cronExpr = resolved.cronExpr ?? ''
+    let minGapMs: number
+    try {
+      minGapMs = computeMinimumCronIntervalMs(cronExpr, nowMs, timezone)
+    } catch (error: unknown) {
+      const detail = error instanceof Error ? error.message : String(error)
+      throw createReminderUserError(
+        SchedulerErrorCode.INVALID_CRON,
+        detail,
+        'runtime.scheduler.invalidSchedule',
+        { detail },
+      )
+    }
+    if (minGapMs < minIntervalMs) {
+      const minMinutes = Math.ceil(minIntervalMs / MS_PER_MINUTE)
+      throw createReminderUserError(
+        SchedulerErrorCode.CRON_INTERVAL_TOO_SHORT,
+        `Recurring reminder cron "${cronExpr}" interval is shorter than ${String(minMinutes)} minutes`,
+        'runtime.scheduler.cronTooFrequent',
+        { minMinutes },
+      )
+    }
+  }
+
+  private scheduleNextHeartbeat(): void {
+    if (this.isStopping || this.serviceAbortController.signal.aborted) return
+    const tickIntervalMs = Math.max(MIN_TICK_INTERVAL_MS, this.readSettings().tickIntervalMs)
+    this.heartbeatTimer = setTimeout(() => {
+      this.heartbeatTimer = null
+      void this.runHeartbeatTick()
+    }, tickIntervalMs)
+    this.heartbeatTimer.unref?.()
+  }
+
+  private async runHeartbeatTick(): Promise<void> {
+    if (this.isStopping || this.serviceAbortController.signal.aborted) return
+    try {
+      await this.pollAndExecuteDueJobs()
+    } catch (error: unknown) {
+      if (!this.isStopping) {
+        this.serviceCtx
+          .logger(SCHEDULER_LOGGER_SCOPE)
+          .error({ err: error }, 'scheduler heartbeat poll failed')
+      }
+    } finally {
+      this.scheduleNextHeartbeat()
+    }
+  }
+
+  private clearHeartbeatTimer(): void {
+    if (this.heartbeatTimer !== null) {
+      clearTimeout(this.heartbeatTimer)
+      this.heartbeatTimer = null
+    }
+  }
+
+  private async drainInFlightJobs(): Promise<void> {
+    const activeEntries = [...this.inFlightJobs.values()]
+    for (const entry of activeEntries) {
+      entry.controller.abort()
+    }
+    await waitForPromisesWithGrace(
+      activeEntries.map((entry) => entry.done),
+      this.readSettings().shutdownGraceMs,
+    )
+    for (const remainingJobId of this.inFlightJobs.keys()) {
+      if (this.releasedOnShutdownJobIds.has(remainingJobId)) continue
+      this.releasedOnShutdownJobIds.add(remainingJobId)
+      await this.releaseShutdownLeaseSafely(remainingJobId, 'shutdown_grace_expired')
+    }
+    this.shutdownGraceExpiredController.abort()
   }
 
   private getDeps(): SchedulerDependencyServices {
     return this.serviceCtx as unknown as SchedulerDependencyServices
+  }
+
+  private getStore(): ScheduledJobStore {
+    if (this.storeInstance === null) {
+      this.storeInstance = new ScheduledJobStore(this.getDeps().db)
+    }
+    return this.storeInstance
+  }
+
+  private readSettings(): EffectiveSchedulerSettings {
+    const runtimeCfg = this.getDeps().config.getSnapshot().data
+      .runtime as ExtendedSchedulerRuntimeConfig
+    const section = runtimeCfg.scheduler
+    return {
+      defaultTimezone: this.options.defaultTimezone ?? section?.defaultTimezone ?? DEFAULT_TIMEZONE,
+      tickIntervalMs:
+        this.options.tickIntervalMs ?? section?.tickIntervalMs ?? DEFAULT_TICK_INTERVAL_MS,
+      batchSize: this.options.batchSize ?? section?.batchSize ?? DEFAULT_BATCH_SIZE,
+      leaseTimeoutMs:
+        this.options.leaseTimeoutMs ?? section?.leaseTimeoutMs ?? DEFAULT_LEASE_TIMEOUT_MS,
+      jobTimeoutMs: this.options.jobTimeoutMs ?? section?.jobTimeoutMs ?? DEFAULT_JOB_TIMEOUT_MS,
+      defaultMisfirePolicy:
+        this.options.defaultMisfirePolicy ??
+        section?.defaultMisfirePolicy ??
+        MisfirePolicy.CATCH_UP_ONCE,
+      maxRetries: this.options.maxRetries ?? section?.maxRetries ?? DEFAULT_MAX_RETRIES,
+      maxRemindersPerUser:
+        this.options.maxRemindersPerUser ??
+        section?.maxRemindersPerUser ??
+        DEFAULT_MAX_REMINDERS_PER_USER,
+      minReminderCronIntervalMs:
+        this.options.minReminderCronIntervalMs ?? DEFAULT_MIN_REMINDER_CRON_INTERVAL_MS,
+      shutdownGraceMs: this.options.shutdownGraceMs ?? DEFAULT_SHUTDOWN_GRACE_MS,
+    }
   }
 
   private now(): number {
@@ -961,7 +1397,7 @@ export class SchedulerServiceImpl extends Service implements SchedulerService {
   private validatePersistentSchedule(
     input: PersistentJobInput,
     timezone: string,
-    now: number,
+    nowMs: number,
   ): {
     readonly cronExpr: string | null
     readonly runAt: number | null
@@ -984,7 +1420,7 @@ export class SchedulerServiceImpl extends Service implements SchedulerService {
           HTTP_STATUS_BAD_REQUEST,
         )
       }
-      const nextRunAt = computeNextCronRunAt(input.cronExpr, now, timezone)
+      const nextRunAt = computeNextCronRunAt(input.cronExpr, nowMs, timezone)
       return { cronExpr: input.cronExpr.trim(), runAt: null, nextRunAt }
     }
 

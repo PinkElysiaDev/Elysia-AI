@@ -11,18 +11,31 @@
 
 import {
   AgentEventName,
+  type AgentStepContext,
+  buildMemoryScopeQuery,
+  ContentBlockType,
+  formatMemoryContextSection,
   InboxMode,
   KeyedSerialLock,
+  type LlmMessage,
+  LlmMessageRole,
+  MemoryScene,
+  type MemoryService,
   type PrincipalRef,
+  SKILL_READ_CAPABILITY,
+  type StepResult,
   ToolErrorCode,
   type ToolExecutionContext,
   ToolGuardAction,
   type ToolPreExecuteDecision,
+  toMemoryPromptSlotItems,
 } from '@elysia-ai/agent'
 import {
   asUserId,
   type Context,
   type Disposable,
+  ElysiaError,
+  ErrorDomain,
   isPlainRecord,
   type SecretRedactor,
   Service,
@@ -37,12 +50,12 @@ import {
   serializeChannelTargetKey,
 } from '@elysia-ai/protocol'
 import {
+  type CommandService,
   DefaultTier,
   handled,
   type InboundSession,
   MiddlewareOrder,
   type MiddlewareResult,
-  type PermissionLevelDef,
   type PermissionPrincipal,
   type PermissionScope,
   resolveDefaultTierRank,
@@ -54,12 +67,30 @@ import {
   createAmbientBuffer,
 } from './ambient-buffer.ts'
 import {
+  type AdminApprovalTargetResolver,
+  type ApprovalRouter,
+  createApprovalRouter,
+} from './approval-router.ts'
+import { registerBotControlTools } from './bot-tools.ts'
+import {
+  type BridgeCommandAsToolOptions,
+  type CommandToolBridge,
+  createCommandToolBridge,
+  type ExposeToolAsCommandOptions,
+  extractFusionTargetFromMetadata,
+  isPrincipalBlocked,
+  resolveGuestRank,
+  resolveLevelIdForRank,
+  resolveOriginChannelTarget,
+} from './bridge.ts'
+import {
   type BotAgentFusionConfig,
   type BotAgentFusionConfigInput,
   BusyTurnPolicy,
   type ChannelFusionProfile,
   type ChannelFusionProfileInput,
   DEFAULT_STREAM_CHUNK_MAX_CHARS,
+  FusionErrorCode,
   FusionOrchestrationMode,
   parseBotAgentFusionConfig,
   resolveChannelFusionProfile,
@@ -85,6 +116,8 @@ import {
 import { createStreamHub, type StreamHub, type StreamSubscriber } from './stream-hub.ts'
 
 const FUSION_SERVICE_KEY = 'fusion' as const
+const COMMANDS_SERVICE_KEY = 'commands' as const
+const INTERNAL_SERVICE_EVENT = 'internal/service' as const
 const FUSION_LOGGER_SCOPE = 'bot-agent'
 const FUSION_LIFECYCLE_EFFECT_LABEL = 'bot-agent:fusion-lifecycle'
 const AMBIENT_MIDDLEWARE_NAME = 'bot-agent:ambient'
@@ -93,13 +126,13 @@ const MESSAGE_UPDATED_EVENT = 'protocol/message-updated' as const
 const MESSAGE_DELETED_EVENT = 'protocol/message-deleted' as const
 const CHANNEL_PROFILE_KEY_DELIMITER = ':'
 const ANONYMOUS_ACTOR_PREFIX = 'anon:'
+const MEMORY_CONTEXT_OPEN_TAG = '<memory-context>'
 const STREAM_DRAIN_TIMEOUT_MS = 3_000
 const DEFAULT_BUSY_NOTICE_TEXT = '当前会话正在处理上一条请求，请稍后再试。'
 const BUSY_NOTICE_I18N_KEY = 'fusion.busyNotice'
 const I18N_SERVICE_KEY = 'i18n' as const
 const BLOCKED_LEVEL_ID = 'blocked'
-const FALLBACK_MEMBER_LEVEL_ID = 'member'
-const DEFAULT_GUEST_RANK = 0
+const HTTP_STATUS_SERVICE_UNAVAILABLE = 503
 const NICKNAME_SEPARATOR_PATTERN = /^[\s,，:：]+/
 
 const MEDIA_ELEMENT_TYPES: ReadonlySet<ElementType> = new Set([
@@ -131,8 +164,14 @@ export interface BotAgentFusionServiceOptions {
   readonly now?: () => number
   /** Optional injectable timer/clock scheduler for coalescing and channel rate limiting. */
   readonly scheduler?: TimerScheduler
-  /** Optional shared {@link SecretRedactor} used by the ambient ring buffer. */
+  /** Optional shared {@link SecretRedactor} used by ambient buffers and approval cards. */
   readonly redactor?: SecretRedactor
+  /** Optional resolver returning admin DM targets for `admin_dm` / `both` approval modes. */
+  readonly resolveAdminTargets?: AdminApprovalTargetResolver
+  /** Whether built-in `bot.*` tools default to `deferred: true` (defaults to `false`). */
+  readonly isBotToolsDeferred?: boolean
+  /** Whether automatic scene-scoped `agent/pre-step` memory recall is enabled (defaults to `true`). */
+  readonly isMemoryRecallEnabled?: boolean
 }
 
 /**
@@ -143,6 +182,14 @@ export interface BotAgentFusionApi {
   resolveConversationKey(session: InboundSession): Promise<ResolvedConversationKey>
   /** Mount or override a channel-specific fusion profile bound to the caller's `ctx.effect`. */
   attachChannel(profile: ChannelFusionProfileInput): Disposable
+  /** Explicitly bridge an exposed `ctx.commands` command into `ctx.agent` with custom options. */
+  bridgeCommandAsTool(commandName: string, options?: BridgeCommandAsToolOptions): Disposable
+  /** Expose a registered Agent tool as a deterministic Bot command on `ctx.commands`. */
+  exposeToolAsCommand(
+    toolName: string,
+    commandName: string,
+    options?: ExposeToolAsCommandOptions,
+  ): Disposable
   /** Subscribe to a session's single-source `StreamHub` event stream bound to caller `ctx.effect`. */
   projectStream(sessionId: string, subscriber: StreamSubscriber): Disposable
   /** Read a non-destructive snapshot of buffered ambient messages for a channel. */
@@ -261,29 +308,6 @@ function extractEffectiveMessageText(
   return baseText
 }
 
-function resolveLevelIdForRank(rank: number, levels: readonly PermissionLevelDef[]): string {
-  const sorted = [...levels].sort((left, right) => left.rank - right.rank)
-  const exact = sorted.find((level) => level.rank === rank)
-  if (exact !== undefined) return exact.id
-
-  let matchedId = rank <= 0 ? BLOCKED_LEVEL_ID : FALLBACK_MEMBER_LEVEL_ID
-  for (const level of sorted) {
-    if (level.rank <= rank) matchedId = level.id
-  }
-  return matchedId
-}
-
-function resolveGuestRank(levels: readonly PermissionLevelDef[]): number {
-  const guest = levels.find(
-    (level) => level.tierAlias === DefaultTier.GUEST || level.id === DefaultTier.GUEST,
-  )
-  return guest?.rank ?? DEFAULT_GUEST_RANK
-}
-
-function isPrincipalBlocked(principal: PermissionPrincipal): boolean {
-  return (principal.flags & UserFlag.BANNED) !== 0 || principal.level <= 0
-}
-
 function extractStringArrayMetadata(
   metadata: Readonly<Record<string, unknown>> | undefined,
   key: string,
@@ -305,6 +329,30 @@ function extractScopeFromMetadata(
     return null
   }
   return { platform, guildId, channelId }
+}
+
+function extractLatestUserQueryText(messages: readonly LlmMessage[]): string {
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const message = messages[index]
+    if (!message || message.role !== LlmMessageRole.USER) continue
+    const parts: string[] = []
+    for (const block of message.content) {
+      if (block.type === ContentBlockType.TEXT && block.text.trim().length > 0) {
+        parts.push(block.text.trim())
+      }
+    }
+    if (parts.length > 0) {
+      return parts.join('\n')
+    }
+  }
+  return ''
+}
+
+function resolveMemorySceneForTarget(target: ChannelTarget): MemoryScene {
+  if (target.isDirect) return MemoryScene.DIRECT
+  return target.guildId !== undefined && target.guildId.length > 0
+    ? MemoryScene.GROUP
+    : MemoryScene.CHANNEL
 }
 
 /**
@@ -334,8 +382,12 @@ export class BotAgentFusionService extends Service implements BotAgentFusionApi 
   private readonly now: () => number
   private readonly scheduler: TimerScheduler | undefined
   private readonly redactor: SecretRedactor | undefined
+  private readonly resolveAdminTargets: AdminApprovalTargetResolver | undefined
+  private readonly isBotToolsDeferred: boolean
+  private readonly isMemoryRecallEnabled: boolean
   private readonly exactOverrides = new Map<string, ChannelFusionProfileInput>()
   private readonly channelOverrides = new Map<string, ChannelFusionProfileInput>()
+  private readonly sessionTargets = new Map<string, ChannelTarget>()
   private readonly projectors = new Map<
     string,
     { readonly projector: ChannelStreamProjector; readonly dispose: Disposable }
@@ -346,12 +398,15 @@ export class BotAgentFusionService extends Service implements BotAgentFusionApi 
   private rateLimiter: ChannelRateLimiter
   private streamHub: StreamHub
   private coalescer: MessageCoalescer<PendingFusionMessage> | null = null
+  private approvalRouter: ApprovalRouter | null = null
+  private commandBridge: CommandToolBridge | null = null
+  private isFusionActive = false
 
   /**
    * Construct a {@link BotAgentFusionService} bound to the owning Cordis {@link Context}.
    *
    * @param ctx - Active Cordis context with required peer services injected.
-   * @param options - Optional fusion configuration, clock, scheduler, and redactor overrides.
+   * @param options - Optional fusion configuration, clock, scheduler, redactor, and relay hooks.
    */
   constructor(ctx: Context, options?: BotAgentFusionServiceOptions) {
     super(ctx, BotAgentFusionService.provide)
@@ -360,6 +415,9 @@ export class BotAgentFusionService extends Service implements BotAgentFusionApi 
     this.scheduler = options?.scheduler
     this.now = options?.now ?? options?.scheduler?.now ?? Date.now
     this.redactor = options?.redactor
+    this.resolveAdminTargets = options?.resolveAdminTargets
+    this.isBotToolsDeferred = options?.isBotToolsDeferred === true
+    this.isMemoryRecallEnabled = options?.isMemoryRecallEnabled !== false
 
     this.ambientBuffer = createAmbientBuffer({
       maxMessagesPerChannel: this.config.ambient.maxMessagesPerChannel,
@@ -381,23 +439,33 @@ export class BotAgentFusionService extends Service implements BotAgentFusionApi 
 
   /**
    * Mount all fusion subsystems inside a single async generator `ctx.effect` so Cordis v4
-   * tears them down in strict LIFO order:
+   * tears them down in strict LIFO order (doc 435 §6.1):
    * 1) Cut off inbound middleware, message-sync listeners, coalescer, and ambient buffer;
    * 2) Drain and close `StreamHub`, clear session projectors and `ChannelRateLimiter`;
-   * 3) Detach the `tools/pre-execute` permission guard last.
+   * 3) Flush and dispose cross-channel `ApprovalRouter`;
+   * 4) Tear down `bot.*` tools, `CommandToolBridge`, memory recall hook, and `tools/pre-execute` guard.
    */
   async [Service.init](): Promise<void> {
     const self = this
     await this.serviceCtx.effect(async function* () {
-      // Layer 1 (torn down last): authoritative tools/pre-execute permission guard.
-      const offToolGuard = self.serviceCtx.on(AgentEventName.TOOLS_PRE_EXECUTE, (toolCtx, next) =>
-        self.guardToolPreExecute(toolCtx, next),
-      )
+      self.isFusionActive = true
+      // Layer 1 (torn down last): guards, group-safe memory recall, bot.* tools, command bridge.
+      const offCoreLayer = self.mountGuardToolsAndBridgeLayer()
       yield () => {
-        offToolGuard()
+        self.isFusionActive = false
+        offCoreLayer()
       }
 
-      // Layer 2 (torn down second): StreamHub event subscription + channel rate limiter.
+      // Layer 2 (torn down third): cross-channel async approval router & card synchronization.
+      const approvalRouter = self.createActiveApprovalRouter()
+      self.approvalRouter = approvalRouter
+      yield async () => {
+        await approvalRouter.flushPendingTasks()
+        approvalRouter.dispose()
+        self.approvalRouter = null
+      }
+
+      // Layer 3 (torn down second): StreamHub event subscription + channel rate limiter.
       const offStreamAttach = self.streamHub.attach(self.serviceCtx)
       yield async () => {
         offStreamAttach()
@@ -406,20 +474,35 @@ export class BotAgentFusionService extends Service implements BotAgentFusionApi 
         self.rateLimiter.clear()
       }
 
-      // Layer 3 (torn down first): inbound middlewares, recall/edit sync, coalescer, ambient buffer.
+      // Layer 4 (torn down first): inbound middlewares, recall/edit sync, coalescer, ambient buffer.
       const coalescer = self.createActiveCoalescer()
       self.coalescer = coalescer
       const offInbound = self.bindInboundHandlers()
-
       yield async () => {
+        self.isFusionActive = false
         offInbound()
         await coalescer.close()
         self.coalescer = null
         self.ambientBuffer.clearAll()
         self.exactOverrides.clear()
         self.channelOverrides.clear()
+        self.sessionTargets.clear()
       }
     }, FUSION_LIFECYCLE_EFFECT_LABEL)
+  }
+
+  /**
+   * Return the active cross-channel {@link ApprovalRouter}, or `null` before initialization.
+   */
+  getApprovalRouter(): ApprovalRouter | null {
+    return this.approvalRouter
+  }
+
+  /**
+   * Return the active {@link CommandToolBridge}, or `null` when `ctx.commands` is not mounted.
+   */
+  getCommandBridge(): CommandToolBridge | null {
+    return this.commandBridge
   }
 
   /**
@@ -495,6 +578,22 @@ export class BotAgentFusionService extends Service implements BotAgentFusionApi 
   }
 
   /** @inheritdoc */
+  bridgeCommandAsTool(commandName: string, options?: BridgeCommandAsToolOptions): Disposable {
+    const bridge = this.requireCommandBridge()
+    return bridge.bridgeCommandAsTool(commandName, options)
+  }
+
+  /** @inheritdoc */
+  exposeToolAsCommand(
+    toolName: string,
+    commandName: string,
+    options?: ExposeToolAsCommandOptions,
+  ): Disposable {
+    const bridge = this.requireCommandBridge()
+    return bridge.exposeToolAsCommand(toolName, commandName, options)
+  }
+
+  /** @inheritdoc */
   projectStream(sessionId: string, subscriber: StreamSubscriber): Disposable {
     const callerCtx = this.ctx
     const disposeEffect = callerCtx.effect(() => {
@@ -514,6 +613,85 @@ export class BotAgentFusionService extends Service implements BotAgentFusionApi 
   /** @inheritdoc */
   clearAmbientBuffer(platform: string, channelId: string): void {
     this.ambientBuffer.clearChannel(platform, channelId)
+  }
+
+  private mountGuardToolsAndBridgeLayer(): Disposable {
+    const disposers: Disposable[] = []
+    if (typeof this.serviceCtx.permissions.registerCapability === 'function') {
+      disposers.push(
+        this.serviceCtx.permissions.registerCapability({
+          id: SKILL_READ_CAPABILITY,
+          description: 'Read SKILL.md operating manuals via skill.read',
+          defaultTier: DefaultTier.GUEST,
+        }),
+      )
+    }
+    disposers.push(
+      this.serviceCtx.on(AgentEventName.TOOLS_PRE_EXECUTE, (toolCtx, next) =>
+        this.guardToolPreExecute(toolCtx, next),
+      ),
+      this.serviceCtx.on(AgentEventName.PRE_STEP, (stepCtx, next) =>
+        this.injectSceneScopedMemories(stepCtx, next),
+      ),
+      registerBotControlTools({
+        ctx: this.serviceCtx,
+        rateLimiter: this.rateLimiter,
+        ambientBuffer: this.ambientBuffer,
+        isDeferred: this.isBotToolsDeferred,
+      }),
+    )
+
+    this.syncCommandBridge()
+    const offServiceWatch = this.serviceCtx.on(INTERNAL_SERVICE_EVENT, (serviceName: unknown) => {
+      if (serviceName === COMMANDS_SERVICE_KEY) {
+        this.syncCommandBridge()
+      }
+    })
+    disposers.push(offServiceWatch, () => this.disposeCommandBridge())
+
+    return () => {
+      for (const dispose of disposers.splice(0).reverse()) {
+        dispose()
+      }
+    }
+  }
+
+  private syncCommandBridge(): void {
+    const commands = this.serviceCtx.get(COMMANDS_SERVICE_KEY, true) as CommandService | undefined
+    if (!this.isFusionActive || commands === undefined) {
+      this.disposeCommandBridge()
+      return
+    }
+    if (this.commandBridge !== null || typeof this.serviceCtx.agent.registerTool !== 'function') {
+      return
+    }
+    this.commandBridge = createCommandToolBridge({
+      ctx: this.serviceCtx,
+      commands,
+      onSessionTargetResolved: (sessionId, target) => {
+        this.sessionTargets.set(sessionId, target)
+      },
+      now: this.now,
+    })
+  }
+
+  private disposeCommandBridge(): void {
+    this.commandBridge?.dispose()
+    this.commandBridge = null
+  }
+
+  private requireCommandBridge(): CommandToolBridge {
+    this.syncCommandBridge()
+    if (this.commandBridge === null) {
+      throw new ElysiaError({
+        code: FusionErrorCode.INVALID_CONFIG,
+        domain: ErrorDomain.AGENT,
+        message: 'CommandToolBridge requires ctx.commands to be active',
+        httpStatus: HTTP_STATUS_SERVICE_UNAVAILABLE,
+        retryable: true,
+      })
+    }
+    return this.commandBridge
   }
 
   private bindInboundHandlers(): Disposable {
@@ -547,6 +725,18 @@ export class BotAgentFusionService extends Service implements BotAgentFusionApi 
       offDeleted()
       offUpdated()
     }
+  }
+
+  private createActiveApprovalRouter(): ApprovalRouter {
+    return createApprovalRouter({
+      ctx: this.serviceCtx,
+      rateLimiter: this.rateLimiter,
+      config: this.config.approvalRelay,
+      resolveAdminTargets: this.resolveAdminTargets,
+      resolveSessionTarget: (sessionId) => this.sessionTargets.get(sessionId) ?? null,
+      redactor: this.redactor,
+      now: this.now,
+    })
   }
 
   private createActiveCoalescer(): MessageCoalescer<PendingFusionMessage> {
@@ -605,6 +795,13 @@ export class BotAgentFusionService extends Service implements BotAgentFusionApi 
     next: () => Promise<MiddlewareResult>,
   ): Promise<MiddlewareResult> {
     if (session.observeOnly) return next()
+
+    if (
+      this.approvalRouter !== null &&
+      (await this.approvalRouter.tryHandleTextReplyApproval(session))
+    ) {
+      return handled()
+    }
 
     const profile = this.resolveProfileForTarget(session.target)
     if (profile.mode === FusionOrchestrationMode.DELEGATED) {
@@ -712,6 +909,7 @@ export class BotAgentFusionService extends Service implements BotAgentFusionApi 
     if (latest === undefined) return
 
     const sessionRecord = await this.resolveOrCreateAgentSession(conversationKey, latest)
+    this.sessionTargets.set(sessionRecord.id, latest.target)
     this.ensureSessionProjector(sessionRecord.id, latest.target)
 
     const activeTurn = this.serviceCtx.agent.getActiveTurn(sessionRecord.id)
@@ -844,6 +1042,66 @@ export class BotAgentFusionService extends Service implements BotAgentFusionApi 
         : DEFAULT_BUSY_NOTICE_TEXT
 
     await this.rateLimiter.schedule(target, () => this.serviceCtx.runtime.send(target, noticeText))
+  }
+
+  private tryGetMemoryService(): MemoryService | null {
+    const agentLike = this.serviceCtx.agent as unknown as { readonly memory?: MemoryService }
+    if (agentLike.memory !== undefined && typeof agentLike.memory.recall === 'function') {
+      return agentLike.memory
+    }
+    return null
+  }
+
+  private async resolveStepTarget(stepCtx: AgentStepContext): Promise<ChannelTarget | null> {
+    const fromMeta = extractFusionTargetFromMetadata(stepCtx.metadata)
+    if (fromMeta !== null) return fromMeta
+    const cachedTarget = this.sessionTargets.get(stepCtx.sessionId)
+    if (cachedTarget !== undefined) return cachedTarget
+    return resolveOriginChannelTarget(this.serviceCtx, stepCtx.sessionId)
+  }
+
+  private async recallMemorySectionForStep(
+    stepCtx: AgentStepContext,
+    memoryService: MemoryService,
+  ): Promise<string> {
+    const target = await this.resolveStepTarget(stepCtx)
+    if (target === null) return ''
+    const scene = resolveMemorySceneForTarget(target)
+    // buildMemoryScopeQuery physically pins allowPrivate: false for all group/channel scenes.
+    const scopeQuery = buildMemoryScopeQuery({
+      scene,
+      queryText: extractLatestUserQueryText(stepCtx.messages),
+      platform: target.platform,
+      guildId: target.guildId,
+      channelId: target.channelId,
+      userId: stepCtx.principal.userId,
+    })
+    const recalled = await memoryService.recall(scopeQuery)
+    return recalled.length > 0 ? formatMemoryContextSection(toMemoryPromptSlotItems(recalled)) : ''
+  }
+
+  private async injectSceneScopedMemories(
+    stepCtx: AgentStepContext,
+    next: () => Promise<StepResult>,
+  ): Promise<StepResult> {
+    if (!this.isMemoryRecallEnabled) return next()
+    const memoryService = this.tryGetMemoryService()
+    if (memoryService === null) return next()
+    if (stepCtx.systemSections.some((block) => block.includes(MEMORY_CONTEXT_OPEN_TAG))) {
+      return next()
+    }
+
+    try {
+      const memorySection = await this.recallMemorySectionForStep(stepCtx, memoryService)
+      if (memorySection.length > 0) {
+        stepCtx.systemSections.push(memorySection)
+      }
+    } catch (error: unknown) {
+      this.serviceCtx
+        .logger(FUSION_LOGGER_SCOPE)
+        .warn({ err: error, sessionId: stepCtx.sessionId }, 'scene-scoped memory recall failed')
+    }
+    return next()
   }
 
   private async guardToolPreExecute(

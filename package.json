@@ -20,6 +20,7 @@
   },
   "devDependencies": {
     "@biomejs/biome": "^2.6.10",
+    "@elysia-ai/adapter-bililive": "workspace:*",
     "@elysia-ai/adapter-onebot": "workspace:*",
     "@elysia-ai/agent": "workspace:*",
     "@elysia-ai/bot-agent": "workspace:*",
@@ -28,6 +29,7 @@
     "@elysia-ai/kernel": "workspace:*",
     "@elysia-ai/llm-anthropic": "workspace:*",
     "@elysia-ai/llm-openai": "workspace:*",
+    "@elysia-ai/plugin-audio": "workspace:*",
     "@elysia-ai/protocol": "workspace:*",
     "@elysia-ai/runtime": "workspace:*",
     "@elysia-ai/test-utils": "workspace:*",

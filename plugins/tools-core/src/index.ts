@@ -1,5 +1,25 @@
+import {
+  type AgentSessionRecord,
+  DEFAULT_RECALL_MAX_ITEMS,
+  DEFAULT_RECALL_TOKEN_BUDGET,
+  DEFAULT_SPILL_READ_BYTES,
+  MAX_SPILL_READ_BYTES,
+  MemoryScene,
+} from '@elysia-ai/agent'
 import { type Context, definePlugin, type PluginDefinition } from '@elysia-ai/kernel'
 import { z } from 'zod'
+import {
+  createMemoryRecallTool,
+  createMemorySaveTool,
+  MAX_MEMORY_RECALL_ITEMS,
+  MAX_MEMORY_RECALL_TOKENS,
+  type MemorySessionScopeResolver,
+  type MemoryToolServiceFacade,
+  type MemoryToolSessionScope,
+  MIN_MEMORY_RECALL_ITEMS,
+  MIN_MEMORY_RECALL_TOKENS,
+} from './memory.ts'
+import { createSpillReadTool, type SpillReadStoreFacade } from './spill-read.ts'
 import { createRuntimeStatusTool, type RuntimeProcessMetrics } from './status.ts'
 import { createGetTimeTool, isValidTimeZone, MAX_TIMEZONE_LENGTH } from './time.ts'
 import {
@@ -28,6 +48,7 @@ export const TOOLS_CORE_PACKAGE_NAME = '@elysia-ai/tools-core' as const
 export const TOOLS_CORE_PLUGIN_NAME = 'tools-core' as const
 
 const MIN_CONFIG_STRING_LENGTH = 1
+const DIRECT_CONVERSATION_KEY_PREFIX = 'dm:'
 
 /**
  * Zod v4 configuration schema for the `@elysia-ai/tools-core` plugin.
@@ -84,6 +105,48 @@ export const ToolsCoreConfigSchema = z
           .optional(),
       })
       .prefault({}),
+    /** Configuration governing `core.memory_recall` and `core.memory_save` tools. */
+    memory: z
+      .object({
+        /** Whether to register memory recall/save tools when `ctx.agent.memory` exists (defaults to `true`). */
+        isEnabled: z.boolean().default(true),
+        /** Default maximum recalled memory items when omitted by callers (defaults to `12`). */
+        defaultMaxItems: z
+          .number()
+          .int()
+          .min(MIN_MEMORY_RECALL_ITEMS)
+          .max(MAX_MEMORY_RECALL_ITEMS)
+          .default(DEFAULT_RECALL_MAX_ITEMS),
+        /** Default token budget for memory recall when omitted by callers (defaults to `1500`). */
+        defaultMaxTokens: z
+          .number()
+          .int()
+          .min(MIN_MEMORY_RECALL_TOKENS)
+          .max(MAX_MEMORY_RECALL_TOKENS)
+          .default(DEFAULT_RECALL_TOKEN_BUDGET),
+      })
+      .prefault({}),
+    /** Configuration governing the read-only `core.spill_read` tool. */
+    spillRead: z
+      .object({
+        /** Whether to register `core.spill_read` when `ctx.agent.spills` exists (defaults to `true`). */
+        isEnabled: z.boolean().default(true),
+        /** Default byte page size per `core.spill_read` call (defaults to `8192`). */
+        defaultMaxBytes: z
+          .number()
+          .int()
+          .min(1)
+          .max(MAX_SPILL_READ_BYTES)
+          .default(DEFAULT_SPILL_READ_BYTES),
+        /** Hard maximum byte page size per `core.spill_read` call (defaults to `65536`). */
+        maxBytesLimit: z
+          .number()
+          .int()
+          .min(1)
+          .max(MAX_SPILL_READ_BYTES)
+          .default(MAX_SPILL_READ_BYTES),
+      })
+      .prefault({}),
   })
   .prefault({})
 
@@ -95,7 +158,7 @@ export const Config = ToolsCoreConfigSchema
 
 /**
  * Optional runtime dependency overrides accepted by {@link createToolsCorePlugin}
- * for deterministic integration testing or custom network/clock wiring.
+ * for deterministic integration testing or custom network/clock/storage wiring.
  */
 export interface ToolsCoreRuntimeOptions {
   /** Injectable wall-clock function for `core.get_time`. */
@@ -108,14 +171,123 @@ export interface ToolsCoreRuntimeOptions {
   readonly createBoundaryNonce?: () => string
   /** Injectable runtime metrics reader for `core.runtime_status`. */
   readonly readProcessMetrics?: () => RuntimeProcessMetrics
+  /** Injectable memory service facade overriding `ctx.agent.memory`. */
+  readonly memoryService?: MemoryToolServiceFacade
+  /** Injectable authoritative session scope resolver overriding `ctx.agent.getSession`. */
+  readonly resolveSessionScope?: MemorySessionScopeResolver
+  /** Injectable spill store facade overriding `ctx.agent.spills`. */
+  readonly spillStore?: SpillReadStoreFacade
+}
+
+interface AgentSessionLookupFacade {
+  getSession(sessionId: string): Promise<AgentSessionRecord | null>
+}
+
+function createAgentSessionScopeResolver(agent: unknown): MemorySessionScopeResolver | undefined {
+  if (
+    typeof agent !== 'object' ||
+    agent === null ||
+    typeof (agent as Partial<AgentSessionLookupFacade>).getSession !== 'function'
+  ) {
+    return undefined
+  }
+  const sessionLookup = agent as AgentSessionLookupFacade
+  return async (sessionId: string): Promise<MemoryToolSessionScope | null> => {
+    const session = await sessionLookup.getSession(sessionId)
+    if (session === null) return null
+    const isDirect = session.conversationKey.startsWith(DIRECT_CONVERSATION_KEY_PREFIX)
+    return Object.freeze({
+      scene: isDirect ? MemoryScene.DIRECT : MemoryScene.GROUP,
+      platform: session.platform,
+      guildId: null,
+      channelId: session.channelId,
+      ownerUserId: session.ownerUserId,
+    })
+  }
+}
+
+function readAgentMemoryFacade(agent: unknown): MemoryToolServiceFacade | null {
+  if (typeof agent !== 'object' || agent === null || !('memory' in agent)) {
+    return null
+  }
+  try {
+    const candidate = (agent as { readonly memory?: unknown }).memory
+    if (
+      typeof candidate === 'object' &&
+      candidate !== null &&
+      typeof (candidate as MemoryToolServiceFacade).recall === 'function' &&
+      typeof (candidate as MemoryToolServiceFacade).upsert === 'function'
+    ) {
+      return candidate as MemoryToolServiceFacade
+    }
+    return null
+  } catch {
+    return null
+  }
+}
+
+function readAgentSpillFacade(agent: unknown): SpillReadStoreFacade | null {
+  if (typeof agent !== 'object' || agent === null || !('spills' in agent)) {
+    return null
+  }
+  try {
+    const candidate = (agent as { readonly spills?: unknown }).spills
+    if (
+      typeof candidate === 'object' &&
+      candidate !== null &&
+      typeof (candidate as SpillReadStoreFacade).readSlice === 'function'
+    ) {
+      return candidate as SpillReadStoreFacade
+    }
+    return null
+  } catch {
+    return null
+  }
+}
+
+function registerOptionalMemoryAndSpillTools(
+  ctx: Context,
+  config: ToolsCoreConfig,
+  runtimeOptions?: ToolsCoreRuntimeOptions,
+): void {
+  if (config.memory.isEnabled) {
+    const memoryService = runtimeOptions?.memoryService ?? readAgentMemoryFacade(ctx.agent)
+    if (memoryService !== null) {
+      const resolveSessionScope =
+        runtimeOptions?.resolveSessionScope ?? createAgentSessionScopeResolver(ctx.agent)
+      ctx.agent.registerTool(
+        createMemoryRecallTool({
+          memoryService,
+          resolveSessionScope,
+          defaultMaxItems: config.memory.defaultMaxItems,
+          defaultMaxTokens: config.memory.defaultMaxTokens,
+        }),
+      )
+      ctx.agent.registerTool(createMemorySaveTool({ memoryService, resolveSessionScope }))
+    }
+  }
+
+  if (config.spillRead.isEnabled) {
+    const spillStore = runtimeOptions?.spillStore ?? readAgentSpillFacade(ctx.agent)
+    if (spillStore !== null) {
+      ctx.agent.registerTool(
+        createSpillReadTool({
+          spillStore,
+          defaultMaxBytes: config.spillRead.defaultMaxBytes,
+          maxBytesLimit: config.spillRead.maxBytesLimit,
+        }),
+      )
+    }
+  }
 }
 
 /**
  * Build the `@elysia-ai/tools-core` Cordis plugin definition declaring `inject: ['agent']`
- * and registering `core.get_time`, `core.web_fetch`, and `core.runtime_status` through
- * `ctx.agent.registerTool` (automatically scoped to the plugin's `ctx.effect` lifecycle).
+ * and registering `core.get_time`, `core.web_fetch`, `core.runtime_status`, plus
+ * `core.memory_recall`, `core.memory_save`, and `core.spill_read` when backed by `ctx.agent`
+ * (automatically scoped to the plugin's `ctx.effect` lifecycle).
  *
- * @param runtimeOptions - Optional injectable clock, DNS, fetch, and metrics hooks.
+ * @param runtimeOptions - Optional injectable clock, DNS, fetch, metrics, memory, and spill hooks.
  * @returns Strongly typed {@link PluginDefinition} for `@elysia-ai/tools-core`.
  */
 export function createToolsCorePlugin(
@@ -155,6 +327,8 @@ export function createToolsCorePlugin(
           readProcessMetrics: runtimeOptions?.readProcessMetrics,
         }),
       )
+
+      registerOptionalMemoryAndSpillTools(ctx, config, runtimeOptions)
     },
   })
 }
@@ -164,6 +338,38 @@ export const toolsCorePlugin: PluginDefinition<ToolsCoreConfig> = createToolsCor
 
 export default toolsCorePlugin
 
+export {
+  createMemoryRecallTool,
+  createMemorySaveTool,
+  MAX_MEMORY_RECALL_ITEMS,
+  MAX_MEMORY_RECALL_TOKENS,
+  MEMORY_RECALL_CAPABILITY,
+  MEMORY_RECALL_TOOL_NAME,
+  MEMORY_SAVE_CAPABILITY,
+  MEMORY_SAVE_TOOL_NAME,
+  type MemoryRecallInput,
+  MemoryRecallInputSchema,
+  type MemoryRecallToolOptions,
+  type MemoryRecallToolOutput,
+  type MemorySaveInput,
+  MemorySaveInputSchema,
+  type MemorySaveToolOptions,
+  type MemorySessionScopeResolver,
+  type MemoryToolServiceFacade,
+  type MemoryToolSessionScope,
+  MIN_MEMORY_RECALL_ITEMS,
+  MIN_MEMORY_RECALL_TOKENS,
+  ToolMemoryNamespace,
+} from './memory.ts'
+export {
+  createSpillReadTool,
+  SPILL_READ_CAPABILITY,
+  SPILL_READ_TOOL_NAME,
+  type SpillReadInput,
+  SpillReadInputSchema,
+  type SpillReadStoreFacade,
+  type SpillReadToolOptions,
+} from './spill-read.ts'
 export {
   buildRuntimeStatusSnapshot,
   createRuntimeStatusTool,

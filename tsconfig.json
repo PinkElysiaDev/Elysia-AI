@@ -14,9 +14,11 @@
     { "path": "./packages/webui" },
     { "path": "./packages/webui-client" },
     { "path": "./packages/_test-utils" },
+    { "path": "./plugins/adapter-bililive" },
     { "path": "./plugins/adapter-onebot" },
     { "path": "./plugins/llm-anthropic" },
     { "path": "./plugins/llm-openai" },
+    { "path": "./plugins/plugin-audio" },
     { "path": "./plugins/tools-core" },
     { "path": "./apps/cli" }
   ]

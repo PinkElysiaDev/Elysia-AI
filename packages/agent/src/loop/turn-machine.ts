@@ -1,28 +1,41 @@
 import { AgentSessionStatus, EventSurface } from '@elysia-ai/database'
 import { type Context, ElysiaError, ErrorDomain, isPlainRecord } from '@elysia-ai/kernel'
-import { addTokenUsageBuckets, getTotalTokens } from '../llm/token-meter.ts'
+import { addTokenUsageBuckets, estimateTextTokens, getTotalTokens } from '../llm/token-meter.ts'
 import {
   type ContentBlock,
   ContentBlockType,
   EMPTY_TOKEN_USAGE_BUCKETS,
   FinishReason,
   LlmErrorCode,
+  type LlmMessage,
   type LlmServiceApi,
   type LlmStreamChunk,
   type LlmStreamRequest,
+  type LlmToolDefinition,
   type TokenUsageBuckets,
 } from '../llm/types.ts'
-import { type PromptComposer, type PromptSection, PromptSectionSlot } from '../prompt/composer.ts'
+import type { McpManager } from '../mcp/manager.ts'
+import { type CompactionEngine, isContextOverflowError } from '../memory/compaction.ts'
+import {
+  type PromptComposeInput,
+  type PromptComposer,
+  type PromptSection,
+  PromptSectionSlot,
+} from '../prompt/composer.ts'
+import { extractLoadedSkillsFromMessages, type SkillRegistry } from '../prompt/skills.ts'
 import { deriveMessages } from '../session/projection.ts'
 import { type EventAppender, generateUuidV7 } from '../session/store.ts'
 import {
   AgentEventType,
   type AppendEventInput,
   type PrincipalRef,
+  type SpillLocator,
   type ToolResultPayload,
 } from '../session/types.ts'
-import { type BasicToolPipeline, raceWithAbortSignal } from '../tools/pipeline-basic.ts'
+import type { FiveGateStepOptions } from '../tools/pipeline.ts'
+import { raceWithAbortSignal } from '../tools/pipeline-basic.ts'
 import type { ToolRegistry } from '../tools/registry.ts'
+import type { ToolSearch } from '../tools/tool-search.ts'
 import {
   type ToolBatchExecutionItem,
   type ToolCallRequest,
@@ -30,6 +43,11 @@ import {
   type ToolExecutionResult,
 } from '../tools/types.ts'
 import type { DurableInbox } from './inbox.ts'
+import {
+  createStreamingToolCoordinator,
+  type StreamingToolCoordinator,
+  type StreamingToolPipelineExecutor,
+} from './streaming-tools.ts'
 import {
   AgentErrorCode,
   AgentEventName,
@@ -50,6 +68,12 @@ const HTTP_STATUS_UNPROCESSABLE = 422
 const HTTP_STATUS_BAD_GATEWAY = 502
 const HTTP_STATUS_GATEWAY_TIMEOUT = 504
 const DEFAULT_CANCEL_REASON = 'turn_cancelled'
+const DEFAULT_FALLBACK_CONTEXT_WINDOW = 128_000
+const DEFERRED_TOOL_CATALOG_SECTION_ID = 'm4:deferred-tools-catalog'
+const DEFERRED_TOOL_CATALOG_TITLE = 'Deferred Tools'
+const STREAM_DISCARD_REASON_ERROR = 'stream_failed'
+const STREAM_DISCARD_REASON_MALFORMED = 'malformed_tool_json'
+const STREAM_DISCARD_REASON_NO_TOOLS = 'no_tool_calls'
 
 const AUTO_CONTINUATION_PROMPT =
   'Continue directly from where your previous response was cut off without repeating earlier text.'
@@ -74,12 +98,22 @@ export interface TurnMachineOptions {
   readonly inbox: DurableInbox
   /** Registered Zod tool definitions projected to the model. */
   readonly registry: ToolRegistry
-  /** Minimal M2 tool execution pipeline (G1/G2/G4/G5). */
-  readonly pipeline: BasicToolPipeline
+  /** Tool execution pipeline (satisfied by both `FiveGateToolPipeline` and `BasicToolPipeline`). */
+  readonly pipeline: StreamingToolPipelineExecutor
   /** Segmented system prompt composer. */
   readonly promptComposer: PromptComposer
   /** Effective loop configuration governing step, continuation, and timeout budgets. */
   readonly config: AgentLoopConfig
+  /** Optional M4 deferred tool loader projecting active schemas and compact catalog summaries. */
+  readonly toolSearch?: ToolSearch
+  /** Optional M4 three-tier progressive compaction engine (L1/L2/L3 reactive compact). */
+  readonly compaction?: CompactionEngine
+  /** Optional M4 `SKILL.md` registry contributing `<skills-catalog>` prompt index items. */
+  readonly skillRegistry?: SkillRegistry
+  /** Optional M4 MCP lifecycle manager deferring generational swaps until safe turn boundaries. */
+  readonly mcpManager?: McpManager
+  /** Optional fallback context window token ceiling when `llm.getModelInfo` omits metadata. */
+  readonly defaultContextWindow?: number
   /** Target Agent session identifier. */
   readonly sessionId: string
   /** Unique Turn identifier. */
@@ -170,6 +204,56 @@ function buildExtraPromptSections(rawSections: readonly string[] | undefined): P
     slot: PromptSectionSlot.CUSTOM,
     content,
   }))
+}
+
+function buildTurnPromptComposeInput(options: TurnMachineOptions): PromptComposeInput {
+  const extraSections = buildExtraPromptSections(options.systemSections)
+  const deferredCatalog = options.toolSearch?.formatDeferredCatalogSummary() ?? ''
+  if (deferredCatalog.length > 0) {
+    extraSections.push({
+      id: DEFERRED_TOOL_CATALOG_SECTION_ID,
+      slot: PromptSectionSlot.TOOLS,
+      title: DEFERRED_TOOL_CATALOG_TITLE,
+      content: deferredCatalog,
+      isCacheable: true,
+    })
+  }
+  const skillsCatalog = options.skillRegistry?.toCatalogSlotItems()
+  return {
+    skillsCatalog: skillsCatalog && skillsCatalog.length > 0 ? skillsCatalog : undefined,
+    extraSections,
+  }
+}
+
+function estimateSystemPromptTokens(sections: readonly string[]): number {
+  let total = 0
+  for (const section of sections) {
+    total += estimateTextTokens(section)
+  }
+  return total
+}
+
+function resolveStepContextWindow(options: TurnMachineOptions, modelId: string): number {
+  const contextWindow = options.llm.getModelInfo(modelId)?.capabilities.contextWindow
+  if (contextWindow !== undefined && Number.isFinite(contextWindow) && contextWindow > 0) {
+    return contextWindow
+  }
+  return options.defaultContextWindow ?? DEFAULT_FALLBACK_CONTEXT_WINDOW
+}
+
+function isSpillLocatorRecord(value: unknown): value is SpillLocator {
+  if (!isPlainRecord(value)) return false
+  return (
+    typeof value.id === 'string' &&
+    value.id.length > 0 &&
+    typeof value.relPath === 'string' &&
+    value.relPath.length > 0 &&
+    typeof value.byteSize === 'number' &&
+    Number.isFinite(value.byteSize) &&
+    value.byteSize >= 0 &&
+    typeof value.sha256 === 'string' &&
+    value.sha256.length > 0
+  )
 }
 
 function applyChunkToCollection(chunk: LlmStreamChunk, state: StreamCollectionState): void {
@@ -330,6 +414,12 @@ function buildToolResultEventInput(params: {
   }
   if (params.result.metadata !== undefined) {
     payload.metadata = params.result.metadata
+    if (isSpillLocatorRecord(params.result.metadata.spill)) {
+      payload.spill = params.result.metadata.spill
+    }
+    if (typeof params.result.metadata.spillPreview === 'string') {
+      payload.preview = params.result.metadata.spillPreview
+    }
   }
   return {
     sessionId: params.sessionId,
@@ -431,6 +521,7 @@ export class TurnMachine {
    */
   async run(): Promise<TurnOutcome> {
     const startedAt = this.now()
+    const releaseMcpTurn = this.options.mcpManager?.beginTurn()
     try {
       this.options.signal.throwIfAborted()
       await this.initializeTurn(startedAt)
@@ -452,6 +543,8 @@ export class TurnMachine {
         errorCode,
         errorMessage: formatErrorMessage(error),
       })
+    } finally {
+      releaseMcpTurn?.()
     }
   }
 
@@ -556,13 +649,12 @@ export class TurnMachine {
       await this.appendPendingStepInputs(stepId)
     }
 
-    const activeEvents = await this.options.appender.loadEventsFromLatestReplace(
-      this.options.sessionId,
+    const composedPrompt = this.options.promptComposer.compose(
+      buildTurnPromptComposeInput(this.options),
     )
-    const projectedMessages = deriveMessages(activeEvents)
-    const composedPrompt = this.options.promptComposer.compose({
-      extraSections: buildExtraPromptSections(this.options.systemSections),
-    })
+    const { messages, tools } = await this.prepareStepMessagesAndTools(
+      composedPrompt.estimatedTokens,
+    )
 
     const stepCtx: AgentStepContext = {
       sessionId: this.options.sessionId,
@@ -573,8 +665,8 @@ export class TurnMachine {
       principal: this.options.principal,
       signal: this.options.signal,
       systemSections: [...composedPrompt.blocks],
-      messages: projectedMessages,
-      tools: this.options.registry.toLlmDefinitions(),
+      messages,
+      tools,
       metadata: this.options.metadata,
     }
 
@@ -583,6 +675,44 @@ export class TurnMachine {
     )
     this.options.signal.throwIfAborted()
     return stepResult
+  }
+
+  private async prepareStepMessagesAndTools(systemPromptTokens: number): Promise<{
+    readonly messages: readonly LlmMessage[]
+    readonly tools: readonly LlmToolDefinition[]
+  }> {
+    let activeEvents = await this.options.appender.loadEventsFromLatestReplace(
+      this.options.sessionId,
+    )
+    let messages: readonly LlmMessage[]
+
+    if (this.options.compaction) {
+      const autoResult = await this.options.compaction.autoCompact({
+        sessionId: this.options.sessionId,
+        turnId: this.options.turnId,
+        contextWindow: resolveStepContextWindow(this.options, this.options.modelId),
+        systemPromptTokens,
+        signal: this.options.signal,
+      })
+      messages = autoResult.messages
+      if (autoResult.status === 'compacted') {
+        activeEvents = await this.options.appender.loadEventsFromLatestReplace(
+          this.options.sessionId,
+        )
+      }
+    } else {
+      messages = deriveMessages(activeEvents)
+    }
+
+    if (this.options.toolSearch) {
+      this.options.toolSearch.hydrateFromEvents(this.options.sessionId, activeEvents)
+      return {
+        messages,
+        tools: this.options.toolSearch.getVisibleDefinitions(this.options.sessionId),
+      }
+    }
+
+    return { messages, tools: this.options.registry.toLlmDefinitions() }
   }
 
   private async appendPendingStepInputs(stepId: string): Promise<void> {
@@ -654,11 +784,11 @@ export class TurnMachine {
 
   private async runStepInferenceAndTools(stepCtx: AgentStepContext): Promise<StepResult> {
     this.options.signal.throwIfAborted()
-    this.setPhase(TurnPhase.AWAITING_MODEL)
-
-    const streamState = await this.consumeModelStream(stepCtx)
+    const { streamState, coordinator, loadedSkills } =
+      await this.streamWithReactiveCompaction(stepCtx)
     const parsed = parseCollectedStreamBlocks(streamState.blocks)
     if (parsed.invalidToolReason !== null) {
+      await coordinator?.discard(STREAM_DISCARD_REASON_MALFORMED)
       return this.handleMalformedToolOutput(stepCtx, streamState, parsed.invalidToolReason)
     }
 
@@ -667,17 +797,107 @@ export class TurnMachine {
     this.updateFinalText(parsed.assistantText, parsed.toolCalls.length)
 
     if (parsed.toolCalls.length > 0) {
-      const shouldStopTurn = await this.executeAndCommitTools(stepCtx.stepId, parsed.toolCalls)
+      const shouldStopTurn = await this.executeAndCommitTools(
+        stepCtx.stepId,
+        parsed.toolCalls,
+        loadedSkills,
+        coordinator,
+      )
       return buildStepResult(stepCtx, streamState, parsed.assistantText, parsed.toolCalls.length, {
         shouldContinue: !shouldStopTurn,
         shouldStopTurn,
       })
     }
 
+    await coordinator?.discard(STREAM_DISCARD_REASON_NO_TOOLS)
     const shouldAutoContinue = this.tryScheduleLengthContinuation(streamState.finishReason)
     return buildStepResult(stepCtx, streamState, parsed.assistantText, 0, {
       shouldContinue: shouldAutoContinue,
       shouldStopTurn: false,
+    })
+  }
+
+  private async streamWithReactiveCompaction(stepCtx: AgentStepContext): Promise<{
+    readonly streamState: StreamCollectionState
+    readonly coordinator: StreamingToolCoordinator | null
+    readonly loadedSkills: ReadonlySet<string>
+  }> {
+    while (true) {
+      this.options.signal.throwIfAborted()
+      this.setPhase(TurnPhase.AWAITING_MODEL)
+      const loadedSkills = extractLoadedSkillsFromMessages(stepCtx.messages)
+      const coordinator = this.createStepStreamingCoordinator(stepCtx.stepId, loadedSkills)
+
+      try {
+        const streamState = await this.consumeModelStream(stepCtx, coordinator)
+        this.options.compaction?.circuitBreaker.recordHealthyProgress()
+        return { streamState, coordinator, loadedSkills }
+      } catch (error: unknown) {
+        await coordinator?.discard(STREAM_DISCARD_REASON_ERROR)
+        const canReactiveCompact =
+          this.options.compaction !== undefined &&
+          isContextOverflowError(error) &&
+          !this.options.signal.aborted
+        if (!canReactiveCompact) {
+          throw error
+        }
+        await this.applyReactiveCompaction(stepCtx)
+      }
+    }
+  }
+
+  private async applyReactiveCompaction(stepCtx: AgentStepContext): Promise<void> {
+    const compaction = this.options.compaction
+    if (!compaction) return
+    const compacted = await compaction.reactiveCompact({
+      sessionId: stepCtx.sessionId,
+      turnId: stepCtx.turnId,
+      systemPromptTokens: estimateSystemPromptTokens(stepCtx.systemSections),
+      stepNumber: stepCtx.stepNumber,
+      signal: this.options.signal,
+    })
+    stepCtx.messages = compacted.messages
+    if (this.options.toolSearch) {
+      const refreshedEvents = await this.options.appender.loadEventsFromLatestReplace(
+        stepCtx.sessionId,
+      )
+      this.options.toolSearch.hydrateFromEvents(stepCtx.sessionId, refreshedEvents)
+      stepCtx.tools = this.options.toolSearch.getVisibleDefinitions(stepCtx.sessionId)
+    }
+  }
+
+  private buildFiveGateStepOptions(
+    stepId: string,
+    loadedSkills: ReadonlySet<string>,
+  ): FiveGateStepOptions {
+    return {
+      sessionId: this.options.sessionId,
+      turnId: this.options.turnId,
+      stepId,
+      principal: this.options.principal,
+      signal: this.options.signal,
+      loadedSkills,
+      metadata: this.options.metadata,
+      onAwaitingApproval: () => {
+        this.setPhase(TurnPhase.AWAITING_PERMISSION)
+      },
+      onItemSettled: (index, item) => {
+        this.settledToolsByIndex.set(index, item)
+      },
+    }
+  }
+
+  private createStepStreamingCoordinator(
+    stepId: string,
+    loadedSkills: ReadonlySet<string>,
+  ): StreamingToolCoordinator | null {
+    if (!this.options.config.enableStreamingToolPrefetch) return null
+    return createStreamingToolCoordinator({
+      registry: this.options.registry,
+      pipeline: this.options.pipeline,
+      stepOptions: this.buildFiveGateStepOptions(stepId, loadedSkills),
+      isEnabled: true,
+      maxParallelPrefetches: this.options.config.maxParallelToolsPerStep,
     })
   }
 
@@ -697,7 +917,10 @@ export class TurnMachine {
     return true
   }
 
-  private async consumeModelStream(stepCtx: AgentStepContext): Promise<StreamCollectionState> {
+  private async consumeModelStream(
+    stepCtx: AgentStepContext,
+    coordinator: StreamingToolCoordinator | null,
+  ): Promise<StreamCollectionState> {
     const state: StreamCollectionState = {
       blocks: new Map<number, StreamBlockDraft>(),
       finishReason: FinishReason.STOP,
@@ -728,7 +951,7 @@ export class TurnMachine {
 
     try {
       const iterable = await raceWithAbortSignal(this.options.llm.stream(request), combinedSignal)
-      await this.drainModelChunks(iterable, state, combinedSignal)
+      await this.drainModelChunks(iterable, state, combinedSignal, coordinator)
       combinedSignal.throwIfAborted()
       return state
     } catch (error: unknown) {
@@ -743,6 +966,7 @@ export class TurnMachine {
     iterable: AsyncIterable<LlmStreamChunk>,
     state: StreamCollectionState,
     signal: AbortSignal,
+    coordinator: StreamingToolCoordinator | null,
   ): Promise<void> {
     const iterator = iterable[Symbol.asyncIterator]()
     try {
@@ -755,6 +979,7 @@ export class TurnMachine {
           this.setPhase(TurnPhase.STREAMING)
         }
         applyChunkToCollection(nextChunk.value, state)
+        coordinator?.onChunk(nextChunk.value)
       }
     } finally {
       if (signal.aborted) {
@@ -882,23 +1107,26 @@ export class TurnMachine {
   private async executeAndCommitTools(
     stepId: string,
     toolCalls: readonly ToolCallRequest[],
+    loadedSkills: ReadonlySet<string>,
+    coordinator: StreamingToolCoordinator | null,
   ): Promise<boolean> {
     this.setPhase(TurnPhase.SCHEDULING_TOOLS)
     this.options.signal.throwIfAborted()
 
-    await this.commitToolCallEvents(stepId, toolCalls)
-    this.setPhase(TurnPhase.EXECUTING_TOOLS)
-    const batchItems = await this.options.pipeline.executeBatch(toolCalls, {
-      sessionId: this.options.sessionId,
-      turnId: this.options.turnId,
-      stepId,
-      principal: this.options.principal,
-      signal: this.options.signal,
-      metadata: this.options.metadata,
-      onItemSettled: (index, item) => {
-        this.settledToolsByIndex.set(index, item)
-      },
-    })
+    let batchItems: readonly ToolBatchExecutionItem[]
+    try {
+      await this.commitToolCallEvents(stepId, toolCalls)
+      this.setPhase(TurnPhase.EXECUTING_TOOLS)
+      batchItems = coordinator
+        ? await coordinator.finalizeBatch(toolCalls)
+        : await this.options.pipeline.executeBatch(
+            toolCalls,
+            this.buildFiveGateStepOptions(stepId, loadedSkills),
+          )
+    } catch (error: unknown) {
+      await coordinator?.discard(STREAM_DISCARD_REASON_ERROR)
+      throw error
+    }
 
     this.setPhase(TurnPhase.AGGREGATING_RESULTS)
     await this.commitToolResultEvents(stepId, batchItems)
@@ -991,6 +1219,9 @@ export class TurnMachine {
     readonly errorMessage?: string
   }): Promise<TurnOutcome> {
     this.setPhase(params.phase)
+    if (params.phase === TurnPhase.COMPLETED) {
+      this.options.compaction?.circuitBreaker.recordHealthyProgress(this.options.turnId)
+    }
     const endedAt = this.now()
     const durationMs = Math.max(0, endedAt - params.startedAt)
 
