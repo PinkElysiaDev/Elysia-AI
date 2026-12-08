@@ -1,0 +1,290 @@
+import { ConfigServiceImpl, type ConfigServiceOptions } from './config/service.ts'
+import type { ConfigService } from './config/types.ts'
+import {
+  type Awaitable,
+  type CreateKernelOptions,
+  createKernel,
+  type KernelHandle,
+} from './cordis-facade.ts'
+import { ElysiaError, ErrorDomain, KernelErrorCode } from './errors.ts'
+import { FiberStatus } from './fiber-status.ts'
+import { LoaderServiceImpl, type LoaderServiceOptions } from './loader/service.ts'
+import type { EntryRuntimeRecord, LoaderService } from './loader/types.ts'
+import type { LogLevel } from './logging/types.ts'
+import { RootChildGroup, ShutdownReason } from './shutdown.ts'
+
+/** Default P4 startup audit grace period in milliseconds. */
+export const DEFAULT_STARTUP_AUDIT_GRACE_MS = 5_000
+
+const BOOTSTRAP_LOGGER_SCOPE = 'bootstrap'
+const CONFIG_SERVICE_KEY = 'config' as const
+const LOADER_SERVICE_KEY = 'loader' as const
+const LOG_LEVEL_POINTER = '/runtime/log/level'
+const BOOTSTRAP_RECONCILE_REASON = 'bootstrap:P4'
+const DATABASE_AUDIT_FIBER_NAME = 'database'
+const HTTP_STATUS_INTERNAL_ERROR = 500
+
+/** Ordered five-phase cold-start milestones (`P0 -> P4`). */
+export const StartupStage = {
+  P0_KERNEL: 'P0_KERNEL',
+  P1_CONFIG: 'P1_CONFIG',
+  P2_CONTROL_PLANE: 'P2_CONTROL_PLANE',
+  P3_DATABASE: 'P3_DATABASE',
+  P4_BUSINESS: 'P4_BUSINESS',
+} as const
+
+/** Union of all valid {@link StartupStage} identifiers. */
+export type StartupStage = (typeof StartupStage)[keyof typeof StartupStage]
+
+/** Single pending or failed item captured during the P4 startup audit. */
+export interface StartupAuditItem {
+  readonly fiberName: string
+  readonly entryId?: string
+  readonly status: FiberStatus
+  readonly missingServices: readonly string[]
+  readonly required: boolean
+  readonly errorMessage?: string
+}
+
+/** Structured summary returned by {@link auditKernelStartup} and {@link bootstrapKernel}. */
+export interface StartupAuditReport {
+  readonly passed: boolean
+  readonly elapsedMs: number
+  readonly degraded: boolean
+  readonly pendingItems: readonly StartupAuditItem[]
+  readonly failedItems: readonly StartupAuditItem[]
+}
+
+/** Options orchestrating the five-phase P0 -> P4 kernel cold start. */
+export interface BootstrapKernelOptions {
+  /** P0 kernel creation options (rootDir, logging, telemetry). */
+  readonly kernelOptions: CreateKernelOptions
+  /** P1 configuration service options (configPath, secretsPath, env). */
+  readonly configOptions: ConfigServiceOptions
+  /** Optional P1 loader overrides (rootDir defaults to `kernelOptions.rootDir`). */
+  readonly loaderOptions?: Partial<LoaderServiceOptions>
+  /** Optional P2 hook mounting the database-free control plane (`ctx.webui`). */
+  readonly mountControlPlane?: (kernel: KernelHandle) => Awaitable<void>
+  /** Optional P3 hook mounting `ctx.db` (failures isolate gracefully so P2 stays online). */
+  readonly mountDatabase?: (kernel: KernelHandle) => Awaitable<void>
+  /** Optional P4 hook mounting core business layers before reconciling `entries`. */
+  readonly mountBusinessCore?: (kernel: KernelHandle) => Awaitable<void>
+  /** Grace window in milliseconds before reporting pending entries (defaults to `5000`). */
+  readonly auditGraceMs?: number
+  /** When `true` (`--strict-required`), throws if any `required` entry is pending or failed. */
+  readonly shouldFailOnRequired?: boolean
+  /** Optional stage lifecycle observer invoked as each phase starts. */
+  readonly onStageTransition?: (stage: StartupStage) => void
+}
+
+/** Result produced when {@link bootstrapKernel} completes stages P0 through P4. */
+export interface BootstrapResult {
+  readonly kernel: KernelHandle
+  readonly config: ConfigService
+  readonly loader: LoaderService
+  readonly auditReport: StartupAuditReport
+  readonly completedStages: readonly StartupStage[]
+}
+
+function toAuditItemFromEntry(record: EntryRuntimeRecord): StartupAuditItem {
+  const baseItem = {
+    fiberName: record.plugin,
+    entryId: record.id,
+    status: record.status,
+    missingServices: record.diagnostic?.missingServices ?? [],
+    required: record.required,
+  }
+  return record.diagnostic?.message !== undefined
+    ? Object.freeze({ ...baseItem, errorMessage: record.diagnostic.message })
+    : Object.freeze(baseItem)
+}
+
+/**
+ * Audit all pending and failed entries after the startup grace period and build a
+ * frozen {@link StartupAuditReport}.
+ *
+ * @param loader - Active {@link LoaderService} instance.
+ * @param options - Optional grace period, elapsed start timestamp, and extra failed items.
+ * @returns Frozen {@link StartupAuditReport}.
+ */
+export async function auditKernelStartup(
+  loader: LoaderService,
+  options?: {
+    readonly graceMs?: number
+    readonly startedAtMs?: number
+    readonly extraFailedItems?: readonly StartupAuditItem[]
+  },
+): Promise<StartupAuditReport> {
+  const startedAtMs = options?.startedAtMs ?? Date.now()
+  const graceMs = options?.graceMs ?? DEFAULT_STARTUP_AUDIT_GRACE_MS
+  const unsettledEntries = await loader.auditPending(graceMs)
+
+  const pendingItems: StartupAuditItem[] = []
+  const failedItems: StartupAuditItem[] = [...(options?.extraFailedItems ?? [])]
+
+  for (const record of unsettledEntries) {
+    const auditItem = toAuditItemFromEntry(record)
+    if (record.status === FiberStatus.PENDING) {
+      pendingItems.push(auditItem)
+    } else {
+      failedItems.push(auditItem)
+    }
+  }
+
+  const hasRequiredFailure = [...pendingItems, ...failedItems].some((item) => item.required)
+  const isDegraded = pendingItems.length > 0 || failedItems.length > 0
+
+  return Object.freeze({
+    passed: !hasRequiredFailure,
+    elapsedMs: Date.now() - startedAtMs,
+    degraded: isDegraded,
+    pendingItems: Object.freeze(pendingItems),
+    failedItems: Object.freeze(failedItems),
+  })
+}
+
+async function runIsolatedDatabaseStage(
+  kernel: KernelHandle,
+  mountDatabase: (kernel: KernelHandle) => Awaitable<void>,
+): Promise<StartupAuditItem | undefined> {
+  try {
+    await mountDatabase(kernel)
+    return undefined
+  } catch (error: unknown) {
+    const errorMessage = error instanceof Error ? error.message : String(error)
+    kernel.root
+      .logger(BOOTSTRAP_LOGGER_SCOPE)
+      .error(
+        { err: error },
+        'P3 database initialization failed; continuing in degraded control-plane mode',
+      )
+    return Object.freeze({
+      fiberName: DATABASE_AUDIT_FIBER_NAME,
+      status: FiberStatus.FAILED,
+      missingServices: [],
+      required: false,
+      errorMessage,
+    })
+  }
+}
+
+async function mountFoundationServices(
+  kernel: KernelHandle,
+  options: BootstrapKernelOptions,
+): Promise<{ readonly config: ConfigService; readonly loader: LoaderService }> {
+  const configFiber = kernel.mountRootChild(RootChildGroup.CONTROL_PLANE, ConfigServiceImpl, {
+    ...options.configOptions,
+    redactor: options.configOptions.redactor ?? kernel.redactor,
+  })
+  await Promise.resolve(configFiber)
+
+  const config = kernel.root.get(CONFIG_SERVICE_KEY, true) as ConfigService
+  kernel.loggerBridge.setLevel(config.getSnapshot().data.runtime.log.level)
+  config.watch(LOG_LEVEL_POINTER, (nextLevel) => {
+    if (typeof nextLevel === 'string') {
+      kernel.loggerBridge.setLevel(nextLevel as LogLevel)
+    }
+  })
+
+  const loaderFiber = kernel.mountRootChild(RootChildGroup.CONTROL_PLANE, LoaderServiceImpl, {
+    rootDir: options.loaderOptions?.rootDir ?? options.kernelOptions.rootDir,
+    getWhenContext: options.loaderOptions?.getWhenContext,
+    moduleImporter: options.loaderOptions?.moduleImporter,
+    statusDebounceMs: options.loaderOptions?.statusDebounceMs,
+  })
+  await Promise.resolve(loaderFiber)
+  const loader = kernel.root.get(LOADER_SERVICE_KEY, true) as LoaderService
+  return { config, loader }
+}
+
+async function runPostFoundationStages(
+  kernel: KernelHandle,
+  config: ConfigService,
+  loader: LoaderService,
+  options: BootstrapKernelOptions,
+  completedStages: StartupStage[],
+  startedAtMs: number,
+): Promise<StartupAuditReport> {
+  options.onStageTransition?.(StartupStage.P2_CONTROL_PLANE)
+  await options.mountControlPlane?.(kernel)
+  completedStages.push(StartupStage.P2_CONTROL_PLANE)
+
+  options.onStageTransition?.(StartupStage.P3_DATABASE)
+  const extraFailedItems: StartupAuditItem[] = []
+  if (options.mountDatabase !== undefined) {
+    const dbFailure = await runIsolatedDatabaseStage(kernel, options.mountDatabase)
+    if (dbFailure !== undefined) extraFailedItems.push(dbFailure)
+  }
+  completedStages.push(StartupStage.P3_DATABASE)
+
+  options.onStageTransition?.(StartupStage.P4_BUSINESS)
+  await options.mountBusinessCore?.(kernel)
+  await loader.reconcile(config.getSnapshot().data.entries, { reason: BOOTSTRAP_RECONCILE_REASON })
+  const auditReport = await auditKernelStartup(loader, {
+    graceMs: options.auditGraceMs,
+    startedAtMs,
+    extraFailedItems,
+  })
+  completedStages.push(StartupStage.P4_BUSINESS)
+  return auditReport
+}
+
+/**
+ * Execute the authoritative five-phase Elysia-AI cold-start sequence (`P0 -> P4`):
+ * - `P0_KERNEL`: create isolated kernel with redactor, circular log buffer, and shutdown latch;
+ * - `P1_CONFIG`: mount `ctx.config` and `ctx.loader`, syncing and watching `runtime.log.level`;
+ * - `P2_CONTROL_PLANE`: mount database-free control plane prior to database startup;
+ * - `P3_DATABASE`: mount database with failure isolation so P2 stays online in degraded mode;
+ * - `P4_BUSINESS`: mount core business services, reconcile `entries`, and run startup audit.
+ *
+ * Any fatal error in P1, P2, P4, or strict required audit automatically runs graceful
+ * shutdown to release already-mounted resources before rethrowing.
+ *
+ * @param options - Phase hooks, config/loader options, and audit settings.
+ * @returns Bootstrapped kernel, config/loader services, audit report, and completed stages.
+ * @throws {ElysiaError} When `shouldFailOnRequired` is true and a required entry fails audit.
+ */
+export async function bootstrapKernel(options: BootstrapKernelOptions): Promise<BootstrapResult> {
+  const startedAtMs = Date.now()
+  const completedStages: StartupStage[] = []
+
+  options.onStageTransition?.(StartupStage.P0_KERNEL)
+  const kernel = createKernel(options.kernelOptions)
+  completedStages.push(StartupStage.P0_KERNEL)
+
+  try {
+    options.onStageTransition?.(StartupStage.P1_CONFIG)
+    const { config, loader } = await mountFoundationServices(kernel, options)
+    completedStages.push(StartupStage.P1_CONFIG)
+
+    const auditReport = await runPostFoundationStages(
+      kernel,
+      config,
+      loader,
+      options,
+      completedStages,
+      startedAtMs,
+    )
+
+    if (options.shouldFailOnRequired && !auditReport.passed) {
+      throw new ElysiaError({
+        code: KernelErrorCode.RECONCILE_FAILED,
+        domain: ErrorDomain.KERNEL,
+        message: 'Required startup entries failed P4 audit',
+        httpStatus: HTTP_STATUS_INTERNAL_ERROR,
+        details: { auditReport },
+      })
+    }
+
+    return Object.freeze({
+      kernel,
+      config,
+      loader,
+      auditReport,
+      completedStages: Object.freeze(completedStages),
+    })
+  } catch (error: unknown) {
+    await kernel.shutdown({ reason: ShutdownReason.FATAL_ERROR, exitCode: 1 })
+    throw error
+  }
+}

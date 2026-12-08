@@ -25,6 +25,8 @@
   },
   "dependencies": {
     "cordis": "4.0.0-rc.12",
+    "jsonc-parser": "^3.3.1",
+    "pino": "^10.4.0",
     "zod": "^4.6.7"
   },
   "license": "MIT"

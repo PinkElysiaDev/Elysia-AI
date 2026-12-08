@@ -1,0 +1,27 @@
+{
+  "name": "@elysia-ai/cli",
+  "version": "0.1.0",
+  "description": "Elysia-AI CLI entrypoint and worker lifecycle orchestrator",
+  "type": "module",
+  "bin": {
+    "elysia": "./dist/bin.js"
+  },
+  "files": [
+    "dist"
+  ],
+  "engines": {
+    "node": ">=24.9.0"
+  },
+  "scripts": {
+    "build": "tsdown src/bin.ts --dts --format esm --clean",
+    "typecheck": "tsc --noEmit"
+  },
+  "tsdown": {
+    "fixedExtension": false
+  },
+  "dependencies": {
+    "@elysia-ai/database": "workspace:*",
+    "@elysia-ai/kernel": "workspace:*"
+  },
+  "license": "MIT"
+}

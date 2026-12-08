@@ -1,0 +1,29 @@
+{
+  "name": "@elysia-ai/test-utils",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Internal Elysia-AI shared test fixtures for isolated kernels, memory DBs, and temp workspaces",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "engines": {
+    "node": ">=24.9.0"
+  },
+  "scripts": {
+    "build": "tsdown src/index.ts --dts --format esm --clean",
+    "typecheck": "tsc --noEmit"
+  },
+  "tsdown": {
+    "fixedExtension": false
+  },
+  "dependencies": {
+    "@elysia-ai/database": "workspace:*",
+    "@elysia-ai/kernel": "workspace:*"
+  },
+  "license": "MIT"
+}

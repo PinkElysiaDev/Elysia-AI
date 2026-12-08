@@ -1,0 +1,221 @@
+import path from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+import type { KernelPlugin } from '../cordis-facade.ts'
+import { ElysiaError, ErrorDomain, KernelErrorCode } from '../errors.ts'
+
+const RELATIVE_DOT_SLASH = './'
+const RELATIVE_PARENT_SLASH = '../'
+const RELATIVE_DOT_BACKSLASH = '.\\'
+const RELATIVE_PARENT_BACKSLASH = '..\\'
+const BACKSLASH_CHAR = '\\'
+const FORWARD_SLASH_CHAR = '/'
+const PARENT_ESCAPE_SEGMENT = '..'
+const FILE_SCHEME_PREFIX = 'file:'
+const VIRTUAL_SCHEME_PREFIX = 'virtual:'
+const URL_SCHEME_PATTERN = /^[a-zA-Z][a-zA-Z0-9+.-]+:/
+const WINDOWS_DRIVE_PREFIX_PATTERN = /^[a-zA-Z]:[\\/]/
+const PATH_SPLIT_PATTERN = /[\\/]/
+const HMR_QUERY_PARAM = 'elysia_hmr'
+const HTTP_STATUS_INTERNAL_ERROR = 500
+const DEFAULT_EXPORT_KEY = 'default'
+const NAMED_PLUGIN_EXPORT_KEY = 'plugin'
+
+/** Injectable dynamic ESM importer hook used for unit tests or custom loaders. */
+export type DynamicModuleImporter = (moduleSpecifier: string) => Promise<Record<string, unknown>>
+
+/** Options accepted by {@link loadPluginModule}. */
+export interface LoadPluginModuleOptions {
+  /** Workspace or deployment root directory bounding local file resolution. */
+  readonly rootDir: string
+  /** Optional dev-only query-busting version appended as `?elysia_hmr=<version>`. */
+  readonly cacheBustVersion?: number
+  /** Optional custom importer replacing native `import()` in tests. */
+  readonly importer?: DynamicModuleImporter
+}
+
+/** Resolved pure-ESM plugin module descriptor ready for Cordis mounting. */
+export interface ResolvedPluginModule {
+  readonly moduleUrl: string
+  readonly plugin: KernelPlugin
+}
+
+function createModuleResolutionError(specifier: string, message: string): ElysiaError {
+  return new ElysiaError({
+    code: KernelErrorCode.RECONCILE_FAILED,
+    domain: ErrorDomain.KERNEL,
+    message,
+    httpStatus: HTTP_STATUS_INTERNAL_ERROR,
+    details: { specifier },
+  })
+}
+
+function hasParentTraversalSegment(specifier: string): boolean {
+  return specifier.split(PATH_SPLIT_PATTERN).includes(PARENT_ESCAPE_SEGMENT)
+}
+
+function isLocalFileSpecifier(specifier: string): boolean {
+  return (
+    specifier.startsWith(RELATIVE_DOT_SLASH) ||
+    specifier.startsWith(RELATIVE_PARENT_SLASH) ||
+    specifier.startsWith(RELATIVE_DOT_BACKSLASH) ||
+    specifier.startsWith(RELATIVE_PARENT_BACKSLASH) ||
+    specifier.includes(BACKSLASH_CHAR) ||
+    WINDOWS_DRIVE_PREFIX_PATTERN.test(specifier) ||
+    path.isAbsolute(specifier) ||
+    path.win32.isAbsolute(specifier)
+  )
+}
+
+/**
+ * Check whether `candidatePath` stays strictly inside `rootDir` (blocks `../` traversal).
+ *
+ * @param candidatePath - Resolved target filesystem path.
+ * @param rootDir - Allowed root directory boundary.
+ * @returns `true` if `candidatePath` is inside or equal to `rootDir`.
+ */
+export function isPathInsideRoot(candidatePath: string, rootDir: string): boolean {
+  const relative = path.relative(path.resolve(rootDir), path.resolve(candidatePath))
+  return (
+    relative !== PARENT_ESCAPE_SEGMENT &&
+    !relative.startsWith(`${PARENT_ESCAPE_SEGMENT}${path.sep}`) &&
+    !path.isAbsolute(relative)
+  )
+}
+
+function assertLocalPathInsideRoot(
+  resolvedPath: string,
+  rootDir: string,
+  specifier: string,
+): string {
+  if (!isPathInsideRoot(resolvedPath, rootDir)) {
+    throw createModuleResolutionError(
+      specifier,
+      `Plugin specifier "${specifier}" escapes workspace root "${rootDir}"`,
+    )
+  }
+  return pathToFileURL(resolvedPath).href
+}
+
+function resolveFileSchemeUrl(specifier: string, rootDir: string): string {
+  let filePath: string
+  try {
+    filePath = fileURLToPath(specifier)
+  } catch {
+    throw createModuleResolutionError(
+      specifier,
+      `Malformed file URL plugin specifier "${specifier}"`,
+    )
+  }
+  return assertLocalPathInsideRoot(filePath, rootDir, specifier)
+}
+
+/**
+ * Resolve a plugin specifier (package name or workspace-relative file path) into a
+ * pure-ESM importable URL/specifier while blocking disallowed URL schemes (`data:`,
+ * `http:`, `https:`, `node:`, `blob:`, `ftp:`), out-of-root `file:` URLs, and POSIX
+ * or Windows path traversal outside `rootDir`.
+ *
+ * @param specifier - Package name (e.g. `@elysia-ai/adapter-onebot`) or local file path.
+ * @param rootDir - Deployment root directory bounding local file access.
+ * @returns Normalized `file://` URL for local files or safe package specifier.
+ * @throws {ElysiaError} With code `KERNEL_RECONCILE_FAILED` on disallowed scheme or traversal.
+ */
+export function resolvePluginModuleUrl(specifier: string, rootDir: string): string {
+  const lowerSpecifier = specifier.toLowerCase()
+  if (lowerSpecifier.startsWith(FILE_SCHEME_PREFIX)) {
+    return resolveFileSchemeUrl(specifier, rootDir)
+  }
+
+  if (lowerSpecifier.startsWith(VIRTUAL_SCHEME_PREFIX)) {
+    return specifier
+  }
+
+  if (!WINDOWS_DRIVE_PREFIX_PATTERN.test(specifier) && URL_SCHEME_PATTERN.test(specifier)) {
+    throw createModuleResolutionError(
+      specifier,
+      `Disallowed protocol scheme in plugin specifier "${specifier}"`,
+    )
+  }
+
+  if (hasParentTraversalSegment(specifier) && !isLocalFileSpecifier(specifier)) {
+    throw createModuleResolutionError(
+      specifier,
+      `Parent traversal ".." is forbidden in package specifier "${specifier}"`,
+    )
+  }
+
+  if (isLocalFileSpecifier(specifier)) {
+    const normalizedForResolve = WINDOWS_DRIVE_PREFIX_PATTERN.test(specifier)
+      ? specifier
+      : specifier.split(BACKSLASH_CHAR).join(FORWARD_SLASH_CHAR)
+    const resolvedPath = path.resolve(rootDir, normalizedForResolve)
+    return assertLocalPathInsideRoot(resolvedPath, rootDir, specifier)
+  }
+
+  return specifier
+}
+
+function isValidPluginExport(candidate: unknown): candidate is KernelPlugin {
+  if (typeof candidate === 'function') return true
+  if (candidate === null || typeof candidate !== 'object') return false
+  return typeof (candidate as { readonly apply?: unknown }).apply === 'function'
+}
+
+/**
+ * Normalize an imported ESM module namespace into a Cordis-compatible {@link KernelPlugin}.
+ *
+ * Accepts either a default export or a named `plugin` export satisfying `definePlugin`,
+ * a plain apply function, or a `Service` constructor class.
+ *
+ * @param moduleNamespace - Imported ESM module namespace object.
+ * @param specifier - Original specifier used in diagnostic error messages.
+ * @returns Validated {@link KernelPlugin}.
+ * @throws {ElysiaError} With code `KERNEL_RECONCILE_FAILED` when no valid export exists.
+ */
+export function normalizePluginModuleExport(
+  moduleNamespace: Record<string, unknown>,
+  specifier: string,
+): KernelPlugin {
+  const defaultExport = moduleNamespace[DEFAULT_EXPORT_KEY]
+  if (isValidPluginExport(defaultExport)) {
+    return defaultExport
+  }
+  const namedPluginExport = moduleNamespace[NAMED_PLUGIN_EXPORT_KEY]
+  if (isValidPluginExport(namedPluginExport)) {
+    return namedPluginExport
+  }
+
+  throw createModuleResolutionError(
+    specifier,
+    `Module "${specifier}" does not export a valid Elysia plugin or Service`,
+  )
+}
+
+async function defaultDynamicImport(moduleSpecifier: string): Promise<Record<string, unknown>> {
+  return (await import(moduleSpecifier)) as Record<string, unknown>
+}
+
+/**
+ * Resolve, dynamically import via pure ESM `import()`, and normalize a plugin module.
+ *
+ * @param specifier - Package specifier or workspace-relative file path.
+ * @param options - Root directory guard, optional dev HMR cache-busting version, and importer hook.
+ * @returns Resolved module URL and normalized {@link KernelPlugin}.
+ */
+export async function loadPluginModule(
+  specifier: string,
+  options: LoadPluginModuleOptions,
+): Promise<ResolvedPluginModule> {
+  const baseModuleUrl = resolvePluginModuleUrl(specifier, options.rootDir)
+  const importTarget =
+    options.cacheBustVersion !== undefined
+      ? `${baseModuleUrl}?${HMR_QUERY_PARAM}=${String(options.cacheBustVersion)}`
+      : baseModuleUrl
+  const importer = options.importer ?? defaultDynamicImport
+  const moduleNamespace = await importer(importTarget)
+
+  return {
+    moduleUrl: baseModuleUrl,
+    plugin: normalizePluginModuleExport(moduleNamespace, specifier),
+  }
+}

@@ -1,0 +1,946 @@
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import BetterSqlite3 from 'better-sqlite3'
+import { type Kysely, sql } from 'kysely'
+import { afterEach, describe, expect, it } from 'vitest'
+import {
+  createSqliteConnection,
+  SQLITE_MEMORY_PATH,
+  type SqliteConnectionHandle,
+} from '../src/dialects/sqlite.ts'
+import { buildCoreDdlStatements, CORE_INIT_MIGRATION } from '../src/migrations/0001_init_core.ts'
+import {
+  assertPluginIndexName,
+  assertPluginSqlAllowed,
+  assertPluginTableName,
+  assertValidPluginShortName,
+  CORE_MIGRATION_SCOPE,
+  computeMigrationChecksum,
+  DEFAULT_MAX_BACKUP_FILES,
+  MigrationRunner,
+} from '../src/migrations/runner.ts'
+import {
+  DbDialect,
+  type MigrationDefinition,
+  MigrationError,
+  MigrationErrorCode,
+  type PluginMigrationDefinition,
+} from '../src/migrations/types.ts'
+import {
+  ApprovalRiskLevel,
+  ApprovalStatus,
+  ChannelRoutingMode,
+  ChannelType,
+  CORE_TABLE_NAMES,
+  type DatabaseSchema,
+  EventSurface,
+  MemoryNamespaceType,
+  PolicyEffect,
+  PolicySubjectType,
+  ScheduledJobStatus,
+  ScheduleType,
+  ScopeType,
+} from '../src/schema.ts'
+
+const TEMP_DIR_PREFIX = 'elysia-db-migrations-'
+const DB_FILENAME = 'elysia.db'
+const EXPECTED_CORE_TABLE_COUNT = 12
+const EXPECTED_CORE_INDEX_COUNT = 24
+const EXPECTED_DEFAULT_USER_LEVEL = 10
+const EXPECTED_DEFAULT_POLICY_PRIORITY = 100
+const EXPECTED_DEFAULT_MEMORY_CONFIDENCE = 0.8
+const EXPECTED_DEFAULT_FILTER_JSON = '{"op":"and","children":[]}'
+const EXPECTED_DEFAULT_TOKEN_USAGE_JSON = '{"input":0,"output":0,"cacheRead":0,"cacheWrite":0}'
+const SECOND_MIGRATION_NUMBER = 2
+const TOTAL_ROLLING_MIGRATIONS = 12
+const VERSION_PAD_LENGTH = 4
+const TOO_LONG_PLUGIN_NAME_LENGTH = 33
+const FIXED_TIMESTAMP_MS = 1_765_173_600_000
+const FIXED_EXPIRES_AT_MS = 1_765_174_200_000
+const HTTP_STATUS_BAD_REQUEST = 400
+const HTTP_STATUS_CONFLICT = 409
+const INVALID_NEGATIVE_LEVEL = -1
+const INVALID_INT_BOOL = 2
+const INVALID_HIGH_CONFIDENCE = 1.5
+const INVALID_LOW_CONFIDENCE = -0.1
+const MIN_VALID_SEQ = 1
+const INVALID_ZERO_SEQ = 0
+const INVALID_MAX_BACKUPS = 0
+
+const EXPECTED_CORE_INDEX_NAMES = [
+  'idx_schema_migrations_applied',
+  'idx_users_active_level',
+  'idx_users_deleted_at',
+  'idx_identities_user_id',
+  'idx_channels_guild',
+  'idx_channels_primary_bot',
+  'idx_channel_rules_plugin_enabled',
+  'idx_channel_rules_scope',
+  'idx_perm_subject_scope',
+  'idx_perm_capability_priority',
+  'idx_scheduled_jobs_due',
+  'idx_scheduled_jobs_plugin',
+  'idx_agent_sessions_conv_updated',
+  'idx_agent_sessions_owner',
+  'idx_agent_sessions_parent',
+  'idx_agent_sessions_status_updated',
+  'idx_agent_events_turn',
+  'idx_agent_events_replace_anchor',
+  'idx_agent_approvals_status_expires',
+  'idx_agent_approvals_session',
+  'idx_agent_memories_ns_updated',
+  'idx_agent_memories_ns_category',
+  'idx_agent_memories_source_session',
+  'idx_config_revisions_created',
+] as const
+
+const openConnections: SqliteConnectionHandle[] = []
+const createdTempDirs: string[] = []
+
+afterEach(async () => {
+  for (const connection of openConnections.splice(0)) {
+    await connection.close()
+  }
+  for (const dirPath of createdTempDirs.splice(0)) {
+    fs.rmSync(dirPath, { recursive: true, force: true })
+  }
+})
+
+function openMemoryConnection(): SqliteConnectionHandle {
+  const connection = createSqliteConnection({ filename: SQLITE_MEMORY_PATH })
+  openConnections.push(connection)
+  return connection
+}
+
+function createTempDbPath(): { readonly dirPath: string; readonly dbPath: string } {
+  const dirPath = fs.mkdtempSync(path.join(os.tmpdir(), TEMP_DIR_PREFIX))
+  createdTempDirs.push(dirPath)
+  return { dirPath, dbPath: path.join(dirPath, DB_FILENAME) }
+}
+
+function createRunner(
+  connection: SqliteConnectionHandle,
+  overrides?: {
+    readonly backupDir?: string
+    readonly maxBackupFiles?: number
+    readonly coreMigrations?: readonly MigrationDefinition[]
+  },
+): MigrationRunner {
+  return new MigrationRunner({
+    db: connection.kysely,
+    dialect: DbDialect.SQLITE,
+    sqliteDb: connection.raw,
+    backupDir: overrides?.backupDir,
+    maxBackupFiles: overrides?.maxBackupFiles,
+    coreMigrations: overrides?.coreMigrations,
+  })
+}
+
+function assertMigrationError(
+  caughtError: unknown,
+  expectedCode: MigrationErrorCode,
+  expectedHttpStatus?: number,
+): MigrationError {
+  expect(MigrationError.is(caughtError)).toBe(true)
+  const migrationError = caughtError as MigrationError
+  expect(migrationError.code).toBe(expectedCode)
+  expect(migrationError.domain).toBe('database')
+  if (expectedHttpStatus !== undefined) {
+    expect(migrationError.httpStatus).toBe(expectedHttpStatus)
+  }
+  return migrationError
+}
+
+function expectSyncMigrationError(
+  action: () => void,
+  expectedCode: MigrationErrorCode,
+  expectedHttpStatus?: number,
+): MigrationError {
+  let caughtError: unknown
+  try {
+    action()
+  } catch (error) {
+    caughtError = error
+  }
+  return assertMigrationError(caughtError, expectedCode, expectedHttpStatus)
+}
+
+async function expectAsyncMigrationError(
+  action: () => Promise<unknown>,
+  expectedCode: MigrationErrorCode,
+  expectedHttpStatus?: number,
+): Promise<MigrationError> {
+  let caughtError: unknown
+  try {
+    await action()
+  } catch (error) {
+    caughtError = error
+  }
+  return assertMigrationError(caughtError, expectedCode, expectedHttpStatus)
+}
+
+async function seedCoreUserAndSession(db: Kysely<DatabaseSchema>): Promise<void> {
+  await db
+    .insertInto('users')
+    .values({
+      id: 'user-1',
+      display_name: 'Alice',
+      created_at: FIXED_TIMESTAMP_MS,
+      updated_at: FIXED_TIMESTAMP_MS,
+    })
+    .execute()
+
+  await db
+    .insertInto('agent_sessions')
+    .values({
+      id: 'session-1',
+      conversation_key: 'onebot:bot1:group:100',
+      platform: 'onebot',
+      bot_id: 'bot1',
+      channel_id: '100',
+      owner_user_id: 'user-1',
+      model_id: 'openai/gpt-4.1',
+      created_at: FIXED_TIMESTAMP_MS,
+      updated_at: FIXED_TIMESTAMP_MS,
+    })
+    .execute()
+}
+
+function createSyntheticCoreMigration(sequenceNumber: number): MigrationDefinition {
+  const padded = String(sequenceNumber).padStart(VERSION_PAD_LENGTH, '0')
+  const version = `${padded}_extra_marker_${padded}`
+  const tableName = `migration_marker_${padded}`
+  const ddl = `CREATE TABLE ${tableName} (id TEXT PRIMARY KEY)`
+  return {
+    version,
+    name: `Create marker table ${tableName}`,
+    checksumSource: ddl,
+    async up(db) {
+      await sql.raw(ddl).execute(db)
+    },
+  }
+}
+
+describe('Core 0001_init_core Migration & 12-Table Schema Constraints', () => {
+  it('initializes all 12 core tables, all 24 indexes, and is idempotent on re-run', async () => {
+    const connection = openMemoryConnection()
+    const runner = createRunner(connection)
+
+    const firstReport = await runner.runCoreMigrations()
+    expect(firstReport).toEqual({
+      scope: CORE_MIGRATION_SCOPE,
+      backupPath: null,
+      applied: ['0001_init_core'],
+      skipped: [],
+    })
+
+    const secondReport = await runner.runCoreMigrations()
+    expect(secondReport).toEqual({
+      scope: CORE_MIGRATION_SCOPE,
+      backupPath: null,
+      applied: [],
+      skipped: ['0001_init_core'],
+    })
+
+    const tableRows = connection.raw
+      .prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'`)
+      .all() as Array<{ readonly name: string }>
+    const tableNames = tableRows.map((row) => row.name).sort()
+    expect(tableNames).toHaveLength(EXPECTED_CORE_TABLE_COUNT)
+    expect(tableNames).toEqual([...CORE_TABLE_NAMES].sort())
+
+    const indexRows = connection.raw
+      .prepare(`SELECT name FROM sqlite_master WHERE type = 'index' AND sql IS NOT NULL`)
+      .all() as Array<{ readonly name: string }>
+    const indexNames = indexRows.map((row) => row.name).sort()
+    expect(indexNames).toHaveLength(EXPECTED_CORE_INDEX_COUNT)
+    expect(indexNames).toEqual([...EXPECTED_CORE_INDEX_NAMES].sort())
+
+    const appliedRecords = await runner.listAppliedMigrations(CORE_MIGRATION_SCOPE)
+    expect(appliedRecords).toHaveLength(1)
+    expect(appliedRecords[0]?.checksum).toBe(
+      computeMigrationChecksum(CORE_INIT_MIGRATION.checksumSource),
+    )
+  })
+
+  it('enforces default values across core tables matching docs/30-database-schema.md', async () => {
+    const connection = openMemoryConnection()
+    await createRunner(connection).runCoreMigrations()
+    const db = connection.kysely
+
+    await seedCoreUserAndSession(db)
+
+    await db
+      .insertInto('channels')
+      .values({ platform: 'onebot', channel_id: '100', updated_at: FIXED_TIMESTAMP_MS })
+      .execute()
+    await db
+      .insertInto('channel_rules')
+      .values({
+        id: 'rule-1',
+        scope_type: ScopeType.GLOBAL,
+        scope_id: '*',
+        plugin_id: '*',
+        updated_at: FIXED_TIMESTAMP_MS,
+      })
+      .execute()
+    await db
+      .insertInto('permission_policies')
+      .values({
+        id: 'policy-1',
+        subject_type: PolicySubjectType.USER,
+        subject_id: 'user-1',
+        scope_type: ScopeType.GLOBAL,
+        scope_id: '*',
+        capability: 'agent:chat',
+        effect: PolicyEffect.ALLOW,
+        created_at: FIXED_TIMESTAMP_MS,
+      })
+      .execute()
+    await db
+      .insertInto('agent_memories')
+      .values({
+        id: 'mem-1',
+        namespace_type: MemoryNamespaceType.USER,
+        namespace_id: 'user-1',
+        title: 'Preference',
+        content: 'Prefers concise replies',
+        created_at: FIXED_TIMESTAMP_MS,
+        updated_at: FIXED_TIMESTAMP_MS,
+      })
+      .execute()
+
+    const user = await db
+      .selectFrom('users')
+      .selectAll()
+      .where('id', '=', 'user-1')
+      .executeTakeFirstOrThrow()
+    expect(user.level).toBe(EXPECTED_DEFAULT_USER_LEVEL)
+    expect(user.flags).toBe(0)
+
+    const channel = await db
+      .selectFrom('channels')
+      .selectAll()
+      .where('platform', '=', 'onebot')
+      .executeTakeFirstOrThrow()
+    expect(channel.type).toBe(ChannelType.GROUP)
+    expect(channel.routing_mode).toBe(ChannelRoutingMode.INHERIT)
+    expect(channel.flags).toBe(0)
+
+    const rule = await db
+      .selectFrom('channel_rules')
+      .selectAll()
+      .where('id', '=', 'rule-1')
+      .executeTakeFirstOrThrow()
+    expect(rule.enabled).toBe(1)
+    expect(rule.filter_json).toBe(EXPECTED_DEFAULT_FILTER_JSON)
+    expect(rule.updated_by).toBe('system')
+
+    const policy = await db
+      .selectFrom('permission_policies')
+      .selectAll()
+      .where('id', '=', 'policy-1')
+      .executeTakeFirstOrThrow()
+    expect(policy.priority).toBe(EXPECTED_DEFAULT_POLICY_PRIORITY)
+
+    const session = await db
+      .selectFrom('agent_sessions')
+      .selectAll()
+      .where('id', '=', 'session-1')
+      .executeTakeFirstOrThrow()
+    expect(session.status).toBe('idle')
+    expect(session.last_seq).toBe(0)
+    expect(session.token_usage_json).toBe(EXPECTED_DEFAULT_TOKEN_USAGE_JSON)
+
+    const memory = await db
+      .selectFrom('agent_memories')
+      .selectAll()
+      .where('id', '=', 'mem-1')
+      .executeTakeFirstOrThrow()
+    expect(memory.category).toBe('fact')
+    expect(memory.confidence).toBe(EXPECTED_DEFAULT_MEMORY_CONFIDENCE)
+  })
+
+  it('enforces CHECK, UNIQUE, and FK constraints for users, identities, channels, rules, and policies', async () => {
+    const connection = openMemoryConnection()
+    await createRunner(connection).runCoreMigrations()
+    const db = connection.kysely
+    await seedCoreUserAndSession(db)
+
+    await expect(
+      db
+        .insertInto('users')
+        .values({
+          id: 'user-bad',
+          level: INVALID_NEGATIVE_LEVEL,
+          created_at: FIXED_TIMESTAMP_MS,
+          updated_at: FIXED_TIMESTAMP_MS,
+        })
+        .execute(),
+    ).rejects.toThrow(/CHECK constraint failed/)
+
+    await db
+      .insertInto('identities')
+      .values({
+        platform: 'onebot',
+        platform_uid: 'qq-10001',
+        user_id: 'user-1',
+        bound_at: FIXED_TIMESTAMP_MS,
+      })
+      .execute()
+    await expect(db.deleteFrom('users').where('id', '=', 'user-1').execute()).rejects.toThrow(
+      /FOREIGN KEY constraint failed/,
+    )
+
+    for (const [idx, mode] of Object.values(ChannelRoutingMode).entries()) {
+      await db
+        .insertInto('channels')
+        .values({
+          platform: 'onebot',
+          channel_id: `chan-${idx}`,
+          routing_mode: mode,
+          updated_at: FIXED_TIMESTAMP_MS,
+        })
+        .execute()
+    }
+    await expect(
+      sql`INSERT INTO channels (platform, channel_id, routing_mode, updated_at) VALUES ('onebot', 'chan-bad', 'broadcast', ${FIXED_TIMESTAMP_MS})`.execute(
+        db,
+      ),
+    ).rejects.toThrow(/CHECK constraint failed/)
+
+    await expect(
+      sql`INSERT INTO channel_rules (id, scope_type, scope_id, plugin_id, enabled, updated_at) VALUES ('r-bad', 'global', '*', '*', ${INVALID_INT_BOOL}, ${FIXED_TIMESTAMP_MS})`.execute(
+        db,
+      ),
+    ).rejects.toThrow(/CHECK constraint failed/)
+
+    await db
+      .insertInto('channel_rules')
+      .values({
+        id: 'r-1',
+        scope_type: ScopeType.CHANNEL,
+        scope_id: 'onebot:100',
+        plugin_id: 'rss',
+        updated_at: FIXED_TIMESTAMP_MS,
+      })
+      .execute()
+    await expect(
+      db
+        .insertInto('channel_rules')
+        .values({
+          id: 'r-dup',
+          scope_type: ScopeType.CHANNEL,
+          scope_id: 'onebot:100',
+          plugin_id: 'rss',
+          updated_at: FIXED_TIMESTAMP_MS,
+        })
+        .execute(),
+    ).rejects.toThrow(/UNIQUE constraint failed/)
+
+    await expect(
+      sql`INSERT INTO permission_policies (id, subject_type, subject_id, scope_type, scope_id, capability, effect, created_at) VALUES ('p-bad', 'everyone', '*', 'global', '*', 'cmd:help', 'ask', ${FIXED_TIMESTAMP_MS})`.execute(
+        db,
+      ),
+    ).rejects.toThrow(/CHECK constraint failed/)
+  })
+
+  it('enforces constraints and cascading FKs for scheduled_jobs and all agent_* tables', async () => {
+    const connection = openMemoryConnection()
+    await createRunner(connection).runCoreMigrations()
+    const db = connection.kysely
+    await seedCoreUserAndSession(db)
+
+    await expect(
+      db
+        .insertInto('scheduled_jobs')
+        .values({
+          id: 'job-bad-cron',
+          name: 'missing cron',
+          plugin_id: 'core',
+          schedule_type: ScheduleType.CRON,
+          cron_expr: null,
+          run_at: FIXED_TIMESTAMP_MS,
+          created_at: FIXED_TIMESTAMP_MS,
+          updated_at: FIXED_TIMESTAMP_MS,
+        })
+        .execute(),
+    ).rejects.toThrow(/CHECK constraint failed/)
+
+    await db
+      .insertInto('scheduled_jobs')
+      .values({
+        id: 'job-good-once',
+        name: 'valid once',
+        plugin_id: 'core',
+        schedule_type: ScheduleType.ONCE,
+        cron_expr: null,
+        run_at: FIXED_TIMESTAMP_MS,
+        status: ScheduledJobStatus.ACTIVE,
+        created_at: FIXED_TIMESTAMP_MS,
+        updated_at: FIXED_TIMESTAMP_MS,
+      })
+      .execute()
+
+    await expect(
+      db
+        .insertInto('agent_events')
+        .values({
+          session_id: 'session-1',
+          seq: INVALID_ZERO_SEQ,
+          turn_id: 'turn-1',
+          type: 'user.message',
+          surface: EventSurface.APPEND,
+          payload_json: '{}',
+          created_at: FIXED_TIMESTAMP_MS,
+        })
+        .execute(),
+    ).rejects.toThrow(/CHECK constraint failed/)
+
+    await db
+      .insertInto('agent_events')
+      .values({
+        session_id: 'session-1',
+        seq: MIN_VALID_SEQ,
+        turn_id: 'turn-1',
+        type: 'user.message',
+        payload_json: '{}',
+        created_at: FIXED_TIMESTAMP_MS,
+      })
+      .execute()
+
+    await db
+      .insertInto('agent_approvals')
+      .values({
+        id: 'appr-1',
+        session_id: 'session-1',
+        turn_id: 'turn-1',
+        tool_call_id: 'call-1',
+        tool_name: 'shell.exec',
+        normalized_args_json: '{}',
+        risk_level: ApprovalRiskLevel.HIGH,
+        status: ApprovalStatus.PENDING,
+        expires_at: FIXED_EXPIRES_AT_MS,
+        created_at: FIXED_TIMESTAMP_MS,
+      })
+      .execute()
+
+    await expect(
+      db
+        .insertInto('agent_approvals')
+        .values({
+          id: 'appr-dup',
+          session_id: 'session-1',
+          turn_id: 'turn-1',
+          tool_call_id: 'call-1',
+          tool_name: 'shell.exec',
+          normalized_args_json: '{}',
+          risk_level: ApprovalRiskLevel.HIGH,
+          expires_at: FIXED_EXPIRES_AT_MS,
+          created_at: FIXED_TIMESTAMP_MS,
+        })
+        .execute(),
+    ).rejects.toThrow(/UNIQUE constraint failed/)
+
+    await expect(
+      db
+        .insertInto('agent_memories')
+        .values({
+          id: 'mem-high',
+          namespace_type: MemoryNamespaceType.GLOBAL,
+          namespace_id: '*',
+          title: 'too confident',
+          content: 'invalid',
+          confidence: INVALID_HIGH_CONFIDENCE,
+          created_at: FIXED_TIMESTAMP_MS,
+          updated_at: FIXED_TIMESTAMP_MS,
+        })
+        .execute(),
+    ).rejects.toThrow(/CHECK constraint failed/)
+
+    await expect(
+      db
+        .insertInto('agent_memories')
+        .values({
+          id: 'mem-low',
+          namespace_type: MemoryNamespaceType.GLOBAL,
+          namespace_id: '*',
+          title: 'negative confidence',
+          content: 'invalid',
+          confidence: INVALID_LOW_CONFIDENCE,
+          created_at: FIXED_TIMESTAMP_MS,
+          updated_at: FIXED_TIMESTAMP_MS,
+        })
+        .execute(),
+    ).rejects.toThrow(/CHECK constraint failed/)
+
+    // Deleting agent_sessions cascades to agent_events and agent_approvals via physical FKs.
+    await db.deleteFrom('agent_sessions').where('id', '=', 'session-1').execute()
+    expect(await db.selectFrom('agent_events').selectAll().execute()).toHaveLength(0)
+    expect(await db.selectFrom('agent_approvals').selectAll().execute()).toHaveLength(0)
+  })
+
+  it('generates PostgreSQL-compatible DDL types without duplicating schema logic', () => {
+    const postgresDdl = buildCoreDdlStatements(DbDialect.POSTGRES).join('\n')
+    expect(postgresDdl).toContain('BIGINT')
+    expect(postgresDdl).toContain('SMALLINT')
+    expect(postgresDdl).toContain('JSONB')
+    expect(postgresDdl).toContain('DOUBLE PRECISION')
+    expect(postgresDdl).toContain('::jsonb')
+  })
+})
+
+describe('SHA-256 Tamper Detection, Validation & SQLite VACUUM INTO Rolling Backups', () => {
+  it('fails fast with CHECKSUM_MISMATCH on tampered checksumSource and validates versions/options', async () => {
+    const connection = openMemoryConnection()
+    await createRunner(connection).runCoreMigrations()
+
+    let hasSecondMigrationRun = false
+    const tamperedInit: MigrationDefinition = {
+      ...CORE_INIT_MIGRATION,
+      checksumSource: `${CORE_INIT_MIGRATION.checksumSource}\n-- tampered`,
+    }
+    const pendingSecond: MigrationDefinition = {
+      version: '0002_should_never_run',
+      name: 'Should never run after tamper',
+      checksumSource: 'CREATE TABLE never_created (id TEXT PRIMARY KEY)',
+      async up() {
+        hasSecondMigrationRun = true
+      },
+    }
+
+    const tamperedRunner = createRunner(connection, {
+      coreMigrations: [tamperedInit, pendingSecond],
+    })
+    await expectAsyncMigrationError(
+      () => tamperedRunner.runCoreMigrations(),
+      MigrationErrorCode.CHECKSUM_MISMATCH,
+      HTTP_STATUS_CONFLICT,
+    )
+    expect(hasSecondMigrationRun).toBe(false)
+
+    // Line-ending normalization keeps Windows CRLF and Unix LF checksums identical.
+    expect(computeMigrationChecksum('SELECT 1;\r\nSELECT 2;')).toBe(
+      computeMigrationChecksum('SELECT 1;\nSELECT 2;'),
+    )
+
+    // Invalid version format, duplicate versions, invalid maxBackupFiles, and SQL execution errors fail cleanly.
+    expect(() => createRunner(connection, { maxBackupFiles: INVALID_MAX_BACKUPS })).toThrow(
+      RangeError,
+    )
+
+    const badVersionRunner = createRunner(connection, {
+      coreMigrations: [{ ...CORE_INIT_MIGRATION, version: 'bad_version' }],
+    })
+    await expectAsyncMigrationError(
+      () => badVersionRunner.runCoreMigrations(),
+      MigrationErrorCode.INVALID_VERSION,
+      HTTP_STATUS_BAD_REQUEST,
+    )
+
+    const duplicateVersionRunner = createRunner(connection, {
+      coreMigrations: [CORE_INIT_MIGRATION, CORE_INIT_MIGRATION],
+    })
+    await expectAsyncMigrationError(
+      () => duplicateVersionRunner.runCoreMigrations(),
+      MigrationErrorCode.DUPLICATE_VERSION,
+      HTTP_STATUS_BAD_REQUEST,
+    )
+
+    const failingSqlRunner = createRunner(connection, {
+      coreMigrations: [
+        CORE_INIT_MIGRATION,
+        {
+          version: '0002_broken_sql',
+          name: 'Broken DDL',
+          checksumSource: 'BROKEN SQL SYNTAX',
+          async up(db) {
+            await sql.raw('CREATE TABLE broken_syntax (').execute(db)
+          },
+        },
+      ],
+    })
+    await expectAsyncMigrationError(
+      () => failingSqlRunner.runCoreMigrations(),
+      MigrationErrorCode.EXECUTION_FAILED,
+    )
+  })
+
+  it('creates consistent VACUUM INTO snapshots on file-backed SQLite and retains only 10 latest', async () => {
+    const { dirPath, dbPath } = createTempDbPath()
+    const backupDir = path.join(dirPath, 'backups', 'db')
+    const connection = createSqliteConnection({ filename: dbPath })
+    openConnections.push(connection)
+
+    const initialReport = await createRunner(connection, { backupDir }).runCoreMigrations()
+    expect(initialReport.backupPath).not.toBeNull()
+    expect(fs.existsSync(initialReport.backupPath as string)).toBe(true)
+    expect(fs.statSync(initialReport.backupPath as string).size).toBeGreaterThan(0)
+
+    // Write a user in WAL mode so subsequent VACUUM INTO backups must fold WAL frames cleanly.
+    await connection.kysely
+      .insertInto('users')
+      .values({
+        id: 'wal-user',
+        display_name: 'WAL Persisted User',
+        created_at: FIXED_TIMESTAMP_MS,
+        updated_at: FIXED_TIMESTAMP_MS,
+      })
+      .execute()
+
+    const migrations: MigrationDefinition[] = [CORE_INIT_MIGRATION]
+    const recordedBackupPaths: string[] = [initialReport.backupPath as string]
+
+    for (let index = SECOND_MIGRATION_NUMBER; index <= TOTAL_ROLLING_MIGRATIONS; index += 1) {
+      migrations.push(createSyntheticCoreMigration(index))
+      const report = await createRunner(connection, {
+        backupDir,
+        coreMigrations: [...migrations],
+      }).runCoreMigrations()
+      expect(report.applied).toHaveLength(1)
+      expect(report.backupPath).not.toBeNull()
+      recordedBackupPaths.push(report.backupPath as string)
+    }
+
+    // Re-running with zero pending migrations must not create any new backup.
+    const noopReport = await createRunner(connection, {
+      backupDir,
+      coreMigrations: [...migrations],
+    }).runCoreMigrations()
+    expect(noopReport.backupPath).toBeNull()
+
+    const retainedFiles = fs.readdirSync(backupDir).filter((name) => name.endsWith('.db.bak'))
+    expect(retainedFiles).toHaveLength(DEFAULT_MAX_BACKUP_FILES)
+
+    const evictedOldest = recordedBackupPaths.slice(
+      0,
+      TOTAL_ROLLING_MIGRATIONS - DEFAULT_MAX_BACKUP_FILES,
+    )
+    const expectedRetained = recordedBackupPaths.slice(
+      TOTAL_ROLLING_MIGRATIONS - DEFAULT_MAX_BACKUP_FILES,
+    )
+    for (const evictedPath of evictedOldest) {
+      expect(fs.existsSync(evictedPath)).toBe(false)
+    }
+    for (const retainedPath of expectedRetained) {
+      expect(fs.existsSync(retainedPath)).toBe(true)
+    }
+
+    const latestBackupPath = expectedRetained[expectedRetained.length - 1] as string
+    const snapshotDb = new BetterSqlite3(latestBackupPath, { readonly: true })
+    try {
+      const userRow = snapshotDb
+        .prepare('SELECT id, display_name FROM users WHERE id = ?')
+        .get('wal-user') as { readonly id: string; readonly display_name: string } | undefined
+      expect(userRow).toEqual({ id: 'wal-user', display_name: 'WAL Persisted User' })
+    } finally {
+      snapshotDb.close()
+    }
+  })
+})
+
+describe('Plugin Migration Prefix Whitelist, Reserved Names & Runtime SQL Guardrails', () => {
+  it('allows valid <plugin_short_name>__ tables, indexes, intra-scope FKs, and upserts', async () => {
+    const connection = openMemoryConnection()
+    const runner = createRunner(connection)
+    await runner.runCoreMigrations()
+
+    const bililiveMigrations: readonly PluginMigrationDefinition[] = [
+      {
+        version: '0001_init_bililive',
+        name: 'Create bililive tables',
+        checksumSource: 'CREATE TABLE bililive__sessions & bililive__event_log',
+        async up(context) {
+          expect(context.scope).toBe('plugin:bililive')
+          expect(context.tablePrefix).toBe('bililive__')
+          expect(context.indexPrefix).toBe('idx_bililive__')
+
+          const sessionsTable = context.qualifyTableName('sessions')
+          const eventLogTable = context.qualifyTableName('event_log')
+          const eventIndex = context.qualifyIndexName('event_log_session')
+
+          await context.executeSql(
+            `CREATE TABLE ${sessionsTable} (
+              id TEXT NOT NULL PRIMARY KEY,
+              room_id TEXT NOT NULL,
+              note TEXT NOT NULL DEFAULT 'DROP TABLE users'
+            )`,
+          )
+          await context.executeSql(
+            `CREATE TABLE ${eventLogTable} (
+              id TEXT NOT NULL PRIMARY KEY,
+              session_id TEXT NOT NULL REFERENCES ${sessionsTable} (id) ON DELETE CASCADE ON UPDATE CASCADE,
+              payload TEXT NOT NULL
+            )`,
+          )
+          await context.executeSql(`CREATE INDEX ${eventIndex} ON ${eventLogTable} (session_id)`)
+          await context.executeSql(
+            `INSERT INTO ${sessionsTable} (id, room_id) VALUES (?, ?)
+             ON CONFLICT (id) DO UPDATE SET room_id = excluded.room_id`,
+            ['live-1', '21452505'],
+          )
+        },
+      },
+    ]
+
+    runner.registerPluginMigrations('bililive', bililiveMigrations)
+    const reports = await runner.migrateToLatest()
+    expect(reports.map((report) => report.scope)).toEqual(['core', 'plugin:bililive'])
+    expect(reports[1]?.applied).toEqual(['0001_init_bililive'])
+
+    const appliedPluginRows = await runner.listAppliedMigrations('plugin:bililive')
+    expect(appliedPluginRows).toHaveLength(1)
+    expect(appliedPluginRows[0]?.version).toBe('0001_init_bililive')
+
+    const insertedSession = connection.raw
+      .prepare('SELECT id, room_id FROM bililive__sessions WHERE id = ?')
+      .get('live-1') as { readonly id: string; readonly room_id: string } | undefined
+    expect(insertedSession).toEqual({ id: 'live-1', room_id: '21452505' })
+
+    // Valid PostgreSQL CONCURRENTLY index DDL and scoped TRUNCATE pass guardrail inspection.
+    expect(() =>
+      assertPluginSqlAllowed(
+        'CREATE INDEX CONCURRENTLY idx_rss__feeds_url ON rss__feeds (url)',
+        'rss',
+      ),
+    ).not.toThrow()
+    expect(() =>
+      assertPluginSqlAllowed('DROP INDEX CONCURRENTLY IF EXISTS idx_rss__feeds_url', 'rss'),
+    ).not.toThrow()
+    expect(() => assertPluginSqlAllowed('TRUNCATE TABLE rss__feeds', 'rss')).not.toThrow()
+    expect(() => assertPluginSqlAllowed('TRUNCATE rss__feeds, rss__items', 'rss')).not.toThrow()
+  })
+
+  it('rejects malformed and reserved plugin short names eagerly', () => {
+    const invalidNames = [
+      'A',
+      'Rss',
+      '1bad',
+      'my-plugin',
+      'a',
+      'foo__bar',
+      'a'.repeat(TOO_LONG_PLUGIN_NAME_LENGTH),
+    ]
+    for (const invalidName of invalidNames) {
+      expectSyncMigrationError(
+        () => assertValidPluginShortName(invalidName),
+        MigrationErrorCode.INVALID_PLUGIN_NAME,
+        HTTP_STATUS_BAD_REQUEST,
+      )
+    }
+
+    const reservedNames = ['core', 'agent', 'elysia', 'sqlite', 'sqlite_custom', 'schema', 'system']
+    for (const reservedName of reservedNames) {
+      expectSyncMigrationError(
+        () => assertValidPluginShortName(reservedName),
+        MigrationErrorCode.RESERVED_PLUGIN_NAME,
+        HTTP_STATUS_BAD_REQUEST,
+      )
+    }
+  })
+
+  it('blocks plugin migrations from mutating core tables, cross-plugin tables, bad indexes, nested tx, or cross-domain FKs', async () => {
+    const connection = openMemoryConnection()
+    const runner = createRunner(connection)
+    await runner.runCoreMigrations()
+
+    expectSyncMigrationError(
+      () => assertPluginTableName('users', 'rss'),
+      MigrationErrorCode.FORBIDDEN_TABLE_ACCESS,
+    )
+    expectSyncMigrationError(
+      () => assertPluginTableName('other__feeds', 'rss'),
+      MigrationErrorCode.FORBIDDEN_TABLE_ACCESS,
+    )
+    expectSyncMigrationError(
+      () => assertPluginIndexName('idx_other__feeds', 'rss'),
+      MigrationErrorCode.FORBIDDEN_TABLE_ACCESS,
+    )
+
+    const forbiddenTableSqlCases = [
+      'ALTER TABLE users ADD COLUMN evil TEXT',
+      'ALTER TABLE IF EXISTS users ADD COLUMN evil TEXT',
+      'DROP /* sneaky */ TABLE channels',
+      'DROP TABLE rss__ok, users',
+      'TRUNCATE TABLE users',
+      'TRUNCATE users',
+      'TRUNCATE rss__ok, users',
+      'DELETE FROM schema_migrations',
+      'CREATE TABLE other__stolen (id TEXT PRIMARY KEY)',
+      'CREATE INDEX bad_idx ON rss__feeds (id)',
+      'CREATE INDEX idx_rss__bad ON users (id)',
+      'CREATE INDEX CONCURRENTLY bad_idx ON users (id)',
+      'CREATE INDEX CONCURRENTLY idx_rss__bad ON users (id)',
+      'DROP INDEX CONCURRENTLY idx_users_active_level',
+      'ALTER INDEX idx_users_active_level RENAME TO idx_rss__stolen',
+      'PRAGMA foreign_keys = OFF',
+      'CREATE TABLE rss__ok (id TEXT PRIMARY KEY); DROP TABLE users',
+    ]
+    for (const forbiddenSql of forbiddenTableSqlCases) {
+      expectSyncMigrationError(
+        () => assertPluginSqlAllowed(forbiddenSql, 'rss'),
+        MigrationErrorCode.FORBIDDEN_TABLE_ACCESS,
+      )
+    }
+
+    expectSyncMigrationError(
+      () =>
+        assertPluginSqlAllowed(
+          'CREATE TABLE rss__links (id TEXT PRIMARY KEY, user_id TEXT REFERENCES users(id))',
+          'rss',
+        ),
+      MigrationErrorCode.FORBIDDEN_CROSS_DOMAIN_FK,
+    )
+    expectSyncMigrationError(
+      () =>
+        assertPluginSqlAllowed(
+          'CREATE TABLE jukebox__history (id TEXT PRIMARY KEY, sid TEXT REFERENCES bililive__sessions(id))',
+          'jukebox',
+        ),
+      MigrationErrorCode.FORBIDDEN_CROSS_DOMAIN_FK,
+    )
+
+    // Even bypassing Kysely plugins cannot mutate core tables, and prior valid DDL rolls back atomically.
+    runner.registerPluginMigrations('rss', [
+      {
+        version: '0001_attempt_escalation',
+        name: 'Attempt core table mutation via withoutPlugins()',
+        checksumSource: 'CREATE TABLE rss__partial + DROP TABLE users',
+        async up(context) {
+          await context.db.schema
+            .createTable(context.qualifyTableName('partial'))
+            .addColumn('id', 'text', (col) => col.primaryKey())
+            .execute()
+          await context.db.withoutPlugins().schema.dropTable('users').execute()
+        },
+      },
+    ])
+    await expectAsyncMigrationError(
+      () => runner.runPluginMigrations('rss'),
+      MigrationErrorCode.FORBIDDEN_TABLE_ACCESS,
+    )
+
+    const partialTable = connection.raw
+      .prepare(`SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'rss__partial'`)
+      .get()
+    expect(partialTable).toBeUndefined()
+    expect(await runner.listAppliedMigrations('plugin:rss')).toHaveLength(0)
+
+    // Nested transaction attempts inside plugin migrations are also rejected.
+    runner.registerPluginMigrations('nested_tx', [
+      {
+        version: '0001_nested_tx',
+        name: 'Attempt nested transaction',
+        checksumSource: 'nested tx',
+        async up(context) {
+          await context.db.transaction().execute(async () => {})
+        },
+      },
+    ])
+    await expectAsyncMigrationError(
+      () => runner.runPluginMigrations('nested_tx'),
+      MigrationErrorCode.FORBIDDEN_TABLE_ACCESS,
+    )
+  })
+})

@@ -1,0 +1,463 @@
+import fs from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import BetterSqlite3, { type Database as BetterSqlite3Database } from 'better-sqlite3'
+import {
+  CompiledQuery,
+  type DatabaseConnection,
+  type Driver,
+  Kysely,
+  type RawBuilder,
+  SqliteDialect,
+  type SqliteDialectConfig,
+  SqliteDriver,
+  sql,
+} from 'kysely'
+import type { DatabaseSchema } from '../schema.ts'
+
+/** Special SQLite filename designating an in-memory database. */
+export const SQLITE_MEMORY_PATH = ':memory:'
+
+const SQLITE_MEMORY_URL = 'file::memory:'
+const FILE_URL_SCHEME = 'file://'
+const FILE_PREFIX = 'file:'
+
+/** Default SQLite journal mode enabling concurrent readers and writer. */
+export const SQLITE_JOURNAL_MODE = 'WAL'
+
+/** Default SQLite synchronous durability setting balanced for WAL mode. */
+export const SQLITE_SYNCHRONOUS_MODE = 'NORMAL'
+
+/** Default SQLite busy wait timeout in milliseconds before raising `SQLITE_BUSY`. */
+export const SQLITE_BUSY_TIMEOUT_MS = 5000
+
+/** Default SQLite foreign-key enforcement mode. */
+export const SQLITE_FOREIGN_KEYS_MODE = 'ON'
+
+/** Default SQLite page cache size in KiB (negative value denotes KiB: ~32 MiB). */
+export const SQLITE_CACHE_SIZE_KIB = -32000
+
+/** Default SQLite temporary table storage target. */
+export const SQLITE_TEMP_STORE_MODE = 'MEMORY'
+
+/** Default SQLite WAL auto-checkpoint threshold in pages (~4 MiB). */
+export const SQLITE_WAL_AUTOCHECKPOINT_PAGES = 1000
+
+const SQL_BEGIN_IMMEDIATE = 'BEGIN IMMEDIATE'
+const SQL_COMMIT = 'COMMIT'
+const SQL_ROLLBACK = 'ROLLBACK'
+
+const SAFE_BITMASK_MIN = 0
+const SAFE_BITMASK_MAX = 0x7fffffff
+const SQL_IDENTIFIER_PATTERN = /^[a-zA-Z_][a-zA-Z0-9_]*$/
+const NO_ACTIVE_TRANSACTION_MESSAGE = 'no transaction is active'
+
+/**
+ * Supported SQLite `PRAGMA wal_checkpoint(<mode>)` checkpoint modes.
+ */
+export const WalCheckpointMode = {
+  PASSIVE: 'PASSIVE',
+  FULL: 'FULL',
+  RESTART: 'RESTART',
+  TRUNCATE: 'TRUNCATE',
+} as const
+
+/** Union of valid SQLite WAL checkpoint modes. */
+export type WalCheckpointMode = (typeof WalCheckpointMode)[keyof typeof WalCheckpointMode]
+
+const VALID_WAL_CHECKPOINT_MODES: ReadonlySet<string> = new Set<string>(
+  Object.values(WalCheckpointMode),
+)
+
+function buildSqlitePragmaDirectives(
+  busyTimeoutMs: number,
+  isReadonly: boolean,
+): readonly string[] {
+  const sharedDirectives = [
+    `busy_timeout = ${busyTimeoutMs}`,
+    `foreign_keys = ${SQLITE_FOREIGN_KEYS_MODE}`,
+    `cache_size = ${SQLITE_CACHE_SIZE_KIB}`,
+    `temp_store = ${SQLITE_TEMP_STORE_MODE}`,
+  ]
+  if (isReadonly) {
+    return sharedDirectives
+  }
+  return [
+    `journal_mode = ${SQLITE_JOURNAL_MODE}`,
+    `synchronous = ${SQLITE_SYNCHRONOUS_MODE}`,
+    ...sharedDirectives,
+    `wal_autocheckpoint = ${SQLITE_WAL_AUTOCHECKPOINT_PAGES}`,
+  ]
+}
+
+/**
+ * Ordered list of production-grade SQLite PRAGMA directives applied to every connection.
+ */
+export const SQLITE_GOLDEN_PRAGMAS: readonly string[] = buildSqlitePragmaDirectives(
+  SQLITE_BUSY_TIMEOUT_MS,
+  false,
+)
+
+/**
+ * Options for applying Elysia-AI golden SQLite PRAGMA directives.
+ */
+export interface SqlitePragmaOptions {
+  /** Override `PRAGMA busy_timeout` in milliseconds (defaults to {@link SQLITE_BUSY_TIMEOUT_MS}). */
+  readonly busyTimeoutMs?: number
+  /** Skip write-only PRAGMAs when opening a read-only SQLite connection. */
+  readonly isReadonly?: boolean
+}
+
+/**
+ * Runtime snapshot of the 7 golden SQLite PRAGMA settings read back from an open connection.
+ */
+export interface SqlitePragmaSnapshot {
+  readonly journalMode: string
+  readonly synchronous: number
+  readonly busyTimeoutMs: number
+  readonly isForeignKeysEnabled: boolean
+  readonly cacheSize: number
+  readonly tempStore: number
+  readonly walAutocheckpointPages: number
+}
+
+/**
+ * Options for opening a managed SQLite connection backed by `better-sqlite3` and Kysely.
+ */
+export interface SqliteConnectionOptions extends SqlitePragmaOptions {
+  /** Filesystem path, `file:` URL, or `:memory:`. */
+  readonly filename: string
+  /** Base directory for resolving relative paths and relative `file:` URLs. */
+  readonly baseDir?: string
+  /** Automatically create missing parent directories for file-backed databases (default `true`). */
+  readonly shouldCreateParentDir?: boolean
+}
+
+/**
+ * Managed SQLite handle exposing both the typed Kysely query builder and underlying driver handle.
+ */
+export interface SqliteConnectionHandle {
+  readonly kysely: Kysely<DatabaseSchema>
+  readonly raw: BetterSqlite3Database
+  readonly filename: string
+  readonly isInMemory: boolean
+  /** Closes the Kysely pool and ensures the underlying `better-sqlite3` descriptor is closed. */
+  close(): Promise<void>
+}
+
+/**
+ * Structured result returned by SQLite `PRAGMA wal_checkpoint(<mode>)`.
+ */
+export interface WalCheckpointResult {
+  readonly mode: WalCheckpointMode
+  readonly isBusy: boolean
+  readonly logFrames: number
+  readonly checkpointedFrames: number
+}
+
+interface RawCheckpointRow {
+  readonly busy: number
+  readonly log: number
+  readonly checkpointed: number
+}
+
+/**
+ * Kysely SQLite driver subclass that starts transactions with `BEGIN IMMEDIATE` instead of
+ * SQLite's default `BEGIN DEFERRED`, preventing write-upgrade deadlocks that bypass `busy_timeout`.
+ */
+export class ImmediateSqliteDriver extends SqliteDriver {
+  /** Begin a SQLite write transaction using `BEGIN IMMEDIATE` to honor `busy_timeout`. */
+  override async beginTransaction(connection: DatabaseConnection): Promise<void> {
+    await connection.executeQuery(CompiledQuery.raw(SQL_BEGIN_IMMEDIATE))
+  }
+}
+
+/**
+ * Kysely SQLite dialect backed by {@link ImmediateSqliteDriver} so all `db.transaction()` calls
+ * acquire the SQLite write reservation up front via `BEGIN IMMEDIATE`.
+ */
+export class ImmediateSqliteDialect extends SqliteDialect {
+  readonly #dialectConfig: SqliteDialectConfig
+
+  constructor(config: SqliteDialectConfig) {
+    super(config)
+    this.#dialectConfig = config
+  }
+
+  /** Create an {@link ImmediateSqliteDriver} bound to the configured SQLite database. */
+  override createDriver(): Driver {
+    return new ImmediateSqliteDriver(this.#dialectConfig)
+  }
+}
+
+/**
+ * Normalize a SQLite database target (`:memory:`, `file:./...`, `file:///...`, or raw path)
+ * into a concrete filename accepted by `better-sqlite3`.
+ *
+ * @param target - Configured database URL or filesystem path.
+ * @param baseDir - Optional base directory for relative paths (defaults to `process.cwd()`).
+ * @returns Either `:memory:` or an absolute filesystem path.
+ */
+export function resolveSqliteFilename(target: string, baseDir?: string): string {
+  const trimmedTarget = target.trim()
+  if (trimmedTarget === SQLITE_MEMORY_PATH || trimmedTarget === SQLITE_MEMORY_URL) {
+    return SQLITE_MEMORY_PATH
+  }
+  if (trimmedTarget.startsWith(FILE_URL_SCHEME)) {
+    return fileURLToPath(trimmedTarget)
+  }
+  const relativeOrAbsolutePath = trimmedTarget.startsWith(FILE_PREFIX)
+    ? trimmedTarget.slice(FILE_PREFIX.length)
+    : trimmedTarget
+  return path.resolve(baseDir ?? process.cwd(), relativeOrAbsolutePath)
+}
+
+/**
+ * Apply the 7 Elysia-AI production SQLite PRAGMA directives in deterministic order.
+ *
+ * @param rawDb - Open `better-sqlite3` database instance.
+ * @param options - Optional busy timeout override and readonly flag.
+ */
+export function applySqliteGoldenPragmas(
+  rawDb: BetterSqlite3Database,
+  options?: SqlitePragmaOptions,
+): void {
+  const busyTimeoutMs = options?.busyTimeoutMs ?? SQLITE_BUSY_TIMEOUT_MS
+  if (!Number.isInteger(busyTimeoutMs) || busyTimeoutMs < 0) {
+    throw new RangeError(`SQLite busy_timeout must be a non-negative integer, got ${busyTimeoutMs}`)
+  }
+
+  const directives = buildSqlitePragmaDirectives(busyTimeoutMs, options?.isReadonly ?? false)
+  for (const directive of directives) {
+    rawDb.pragma(directive)
+  }
+}
+
+/**
+ * Read the effective values of all 7 golden SQLite PRAGMAs from an open connection.
+ *
+ * @param rawDb - Open `better-sqlite3` database instance.
+ * @returns Typed snapshot of active SQLite PRAGMA values.
+ */
+export function readSqlitePragmas(rawDb: BetterSqlite3Database): SqlitePragmaSnapshot {
+  const journalMode = String(rawDb.pragma('journal_mode', { simple: true })).toLowerCase()
+  const synchronous = Number(rawDb.pragma('synchronous', { simple: true }))
+  const busyTimeoutMs = Number(rawDb.pragma('busy_timeout', { simple: true }))
+  const foreignKeys = Number(rawDb.pragma('foreign_keys', { simple: true }))
+  const cacheSize = Number(rawDb.pragma('cache_size', { simple: true }))
+  const tempStore = Number(rawDb.pragma('temp_store', { simple: true }))
+  const walAutocheckpointPages = Number(rawDb.pragma('wal_autocheckpoint', { simple: true }))
+
+  return {
+    journalMode,
+    synchronous,
+    busyTimeoutMs,
+    isForeignKeysEnabled: foreignKeys === 1,
+    cacheSize,
+    tempStore,
+    walAutocheckpointPages,
+  }
+}
+
+/**
+ * Open a `better-sqlite3` database, apply the 7 golden PRAGMAs immediately, and wrap it in a
+ * strongly typed Kysely instance configured with `BEGIN IMMEDIATE` write transactions.
+ *
+ * @param options - Connection path, busy timeout, and directory creation options.
+ * @returns A managed {@link SqliteConnectionHandle} with idempotent `close()`.
+ */
+export function createSqliteConnection(options: SqliteConnectionOptions): SqliteConnectionHandle {
+  const resolvedFilename = resolveSqliteFilename(options.filename, options.baseDir)
+  const isInMemory = resolvedFilename === SQLITE_MEMORY_PATH
+  const isReadonly = options.isReadonly ?? false
+  const shouldCreateParentDir = options.shouldCreateParentDir ?? true
+
+  if (!isInMemory && !isReadonly && shouldCreateParentDir) {
+    fs.mkdirSync(path.dirname(resolvedFilename), { recursive: true })
+  }
+
+  const busyTimeoutMs = options.busyTimeoutMs ?? SQLITE_BUSY_TIMEOUT_MS
+  const rawDb = new BetterSqlite3(resolvedFilename, {
+    readonly: isReadonly,
+    timeout: busyTimeoutMs,
+  })
+
+  try {
+    applySqliteGoldenPragmas(rawDb, { busyTimeoutMs, isReadonly })
+  } catch (error) {
+    rawDb.close()
+    throw error
+  }
+
+  const kysely = new Kysely<DatabaseSchema>({
+    dialect: new ImmediateSqliteDialect({
+      database: rawDb,
+    }),
+  })
+
+  return {
+    kysely,
+    raw: rawDb,
+    filename: resolvedFilename,
+    isInMemory,
+    async close(): Promise<void> {
+      await kysely.destroy()
+      // Kysely skips driver.destroy() if no query ever initialized the driver.
+      if (rawDb.open) {
+        rawDb.close()
+      }
+    },
+  }
+}
+
+async function rollbackTransactionSafely<TDatabase>(
+  connectionDb: Kysely<TDatabase>,
+): Promise<void> {
+  try {
+    await sql.raw(SQL_ROLLBACK).execute(connectionDb)
+  } catch (rollbackError) {
+    const isAlreadyRolledBack =
+      rollbackError instanceof Error &&
+      rollbackError.message.toLowerCase().includes(NO_ACTIVE_TRANSACTION_MESSAGE)
+    if (!isAlreadyRolledBack) {
+      throw rollbackError
+    }
+  }
+}
+
+/**
+ * Execute an asynchronous write transaction explicitly framed with `BEGIN IMMEDIATE`, `COMMIT`,
+ * and automatic `ROLLBACK` on failure while holding Kysely's pinned connection mutex.
+ *
+ * @param db - Kysely instance targeting SQLite.
+ * @param callback - Async transaction body receiving the pinned connection-scoped Kysely handle.
+ * @returns The value resolved by `callback`.
+ */
+export async function runImmediateTransaction<TDatabase, TResult>(
+  db: Kysely<TDatabase>,
+  callback: (trx: Kysely<TDatabase>) => Promise<TResult>,
+): Promise<TResult> {
+  return db.connection().execute(async (connectionDb) => {
+    await sql.raw(SQL_BEGIN_IMMEDIATE).execute(connectionDb)
+    try {
+      const outcome = await callback(connectionDb)
+      await sql.raw(SQL_COMMIT).execute(connectionDb)
+      return outcome
+    } catch (error) {
+      await rollbackTransactionSafely(connectionDb)
+      throw error
+    }
+  })
+}
+
+/**
+ * Trigger an explicit SQLite WAL checkpoint (`PRAGMA wal_checkpoint(<mode>)`).
+ *
+ * Defaults to `TRUNCATE` to flush frames into the main database file and truncate the WAL file
+ * cleanly before shutdown or maintenance operations.
+ *
+ * @param rawDb - Open `better-sqlite3` database instance.
+ * @param mode - SQLite WAL checkpoint mode (defaults to {@link WalCheckpointMode.TRUNCATE}).
+ * @returns Checkpoint frame counts and busy status reported by SQLite.
+ */
+export function runWalCheckpoint(
+  rawDb: BetterSqlite3Database,
+  mode: WalCheckpointMode = WalCheckpointMode.TRUNCATE,
+): WalCheckpointResult {
+  if (!VALID_WAL_CHECKPOINT_MODES.has(mode)) {
+    throw new RangeError(`Unsupported SQLite WAL checkpoint mode: ${String(mode)}`)
+  }
+
+  const rows = rawDb.pragma(`wal_checkpoint(${mode})`) as RawCheckpointRow[]
+  const firstRow = rows[0]
+  if (!firstRow) {
+    throw new Error(`SQLite wal_checkpoint(${mode}) returned no diagnostic row`)
+  }
+
+  return {
+    mode,
+    isBusy: firstRow.busy !== 0,
+    logFrames: firstRow.log,
+    checkpointedFrames: firstRow.checkpointed,
+  }
+}
+
+/**
+ * Validate that a bitmask occupies only the non-negative low 31 bits (`0..30`), avoiding
+ * JavaScript signed 32-bit bitwise sign overflow across SQLite and PostgreSQL.
+ *
+ * @param mask - Integer bitmask to validate.
+ * @returns The validated bitmask integer.
+ * @throws {RangeError} When `mask` is not an integer in `[0, 0x7fffffff]`.
+ */
+export function assertSafeBitMask(mask: number): number {
+  if (!Number.isInteger(mask) || mask < SAFE_BITMASK_MIN || mask > SAFE_BITMASK_MAX) {
+    throw new RangeError(
+      `Bitmask must be a safe 31-bit integer in [${SAFE_BITMASK_MIN}, ${SAFE_BITMASK_MAX}], got ${mask}`,
+    )
+  }
+  return mask
+}
+
+function assertSqlColumnIdentifier(columnName: string): string {
+  if (!SQL_IDENTIFIER_PATTERN.test(columnName)) {
+    throw new RangeError(`Invalid SQL column identifier for bitwise operation: "${columnName}"`)
+  }
+  return columnName
+}
+
+/**
+ * Build a cross-dialect SQL expression that atomically sets bitmask flags (`<col> | <mask>`).
+ *
+ * @param columnName - Name of the integer flags column (e.g. `'flags'`).
+ * @param mask - Safe 31-bit integer mask to OR into the column.
+ * @returns Kysely raw SQL expression for use inside `.set({ ... })`.
+ */
+export function createBitwiseSetExpression(columnName: string, mask: number): RawBuilder<number> {
+  const safeColumn = assertSqlColumnIdentifier(columnName)
+  const safeMask = assertSafeBitMask(mask)
+  return sql<number>`${sql.ref(safeColumn)} | ${safeMask}`
+}
+
+/**
+ * Build a cross-dialect SQL expression that atomically clears bitmask flags (`<col> & ~<mask>`).
+ *
+ * @param columnName - Name of the integer flags column (e.g. `'flags'`).
+ * @param mask - Safe 31-bit integer mask to clear from the column.
+ * @returns Kysely raw SQL expression for use inside `.set({ ... })`.
+ */
+export function createBitwiseClearExpression(columnName: string, mask: number): RawBuilder<number> {
+  const safeColumn = assertSqlColumnIdentifier(columnName)
+  const safeMask = assertSafeBitMask(mask)
+  return sql<number>`${sql.ref(safeColumn)} & ~${safeMask}`
+}
+
+/**
+ * Build a cross-dialect SQL expression that atomically enables or disables bitmask flags.
+ *
+ * @param columnName - Name of the integer flags column (e.g. `'flags'`).
+ * @param mask - Safe 31-bit integer mask to set or clear.
+ * @param isEnabled - When `true`, sets bits (`| mask`); when `false`, clears bits (`& ~mask`).
+ * @returns Kysely raw SQL expression for use inside `.set({ ... })`.
+ */
+export function createBitwiseToggleExpression(
+  columnName: string,
+  mask: number,
+  isEnabled: boolean,
+): RawBuilder<number> {
+  return isEnabled
+    ? createBitwiseSetExpression(columnName, mask)
+    : createBitwiseClearExpression(columnName, mask)
+}
+
+/**
+ * Test whether every bit in `mask` is currently set on a stored integer `flags` value.
+ *
+ * @param flags - Current integer flags bitmask loaded from the database.
+ * @param mask - Safe 31-bit integer mask to test.
+ * @returns `true` if all bits in `mask` are set in `flags`.
+ */
+export function hasBitFlag(flags: number, mask: number): boolean {
+  const safeMask = assertSafeBitMask(mask)
+  return (flags & safeMask) === safeMask
+}

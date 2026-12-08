@@ -1,82 +1,379 @@
-import { Context, CordisError, Fiber, Service } from 'cordis'
-import type { z } from 'zod'
+import type { ConfigReconciledEvent, ConfigService } from './config/types.ts'
+import { Context } from './cordis-facade.ts'
+import type { LoaderService, PluginStatusChangedEvent } from './loader/types.ts'
 
-/**
- * Erasable string-union lifecycle status mapped from Cordis numeric FiberState.
- *
- * Isolates upper layers from Cordis's `const enum FiberState` so all workspace
- * packages remain 100% compatible with Node 24 native type-stripping.
- */
-export const FiberStatus = {
-  PENDING: 'pending',
-  LOADING: 'loading',
-  ACTIVE: 'active',
-  FAILED: 'failed',
-  DISPOSED: 'disposed',
-  UNLOADING: 'unloading',
-} as const
-
-/** Union of all valid Fiber lifecycle status strings. */
-export type FiberStatus = (typeof FiberStatus)[keyof typeof FiberStatus]
-
-// Matches upstream cordis@4.0.0-rc.12 FiberState numeric ordinals (0..5).
-const CORDIS_STATE_TO_STATUS: Readonly<Record<number, FiberStatus>> = {
-  0: FiberStatus.PENDING,
-  1: FiberStatus.LOADING,
-  2: FiberStatus.ACTIVE,
-  3: FiberStatus.FAILED,
-  4: FiberStatus.DISPOSED,
-  5: FiberStatus.UNLOADING,
-}
-
-/** Synchronous or asynchronous return value accepted by plugin lifecycles. */
-export type Awaitable<T> = T | Promise<T>
-
-/**
- * Declarative plugin contract compatible with Zod v4 schemas and `erasableSyntaxOnly`.
- */
-export interface PluginDefinition<TConfig = void> {
-  readonly name: string
-  readonly inject?: readonly string[]
-  readonly Config?: z.ZodType<TConfig>
-  readonly reusable?: boolean
-  apply(ctx: Context, config: TConfig): Awaitable<void>
-}
-
-/**
- * Define a typed Elysia-AI plugin without decorators or runtime syntax sugar.
- *
- * @param spec - Plugin metadata, optional Zod v4 config schema, and `apply` entry.
- * @returns The same plugin definition with preserved config inference.
- */
-export function definePlugin<TConfig = void>(
-  spec: PluginDefinition<TConfig>,
-): PluginDefinition<TConfig> {
-  return spec
-}
-
-/**
- * Translate a Cordis numeric `Fiber.state` ordinal into a serializable {@link FiberStatus}.
- *
- * @param rawState - Numeric state value read from a Cordis Fiber instance.
- * @returns The corresponding string status.
- * @throws {RangeError} When `rawState` is outside the known Cordis state ordinals (0..5).
- */
-export function toFiberStatus(rawState: number): FiberStatus {
-  const status = CORDIS_STATE_TO_STATUS[rawState]
-  if (status === undefined) {
-    throw new RangeError(`Unknown Cordis fiber state ordinal: ${String(rawState)}`)
+declare module 'cordis' {
+  interface Context {
+    /** Authoritative JSONC configuration, secret, and hot-reload reconciliation service. */
+    config: ConfigService
+    /** Declarative plugin entry reconciler and lifecycle status aggregator. */
+    loader: LoaderService
   }
-  return status
+
+  interface Events {
+    /** Emitted after `ctx.config.patch()` or `reloadFromDisk()` applies or rejects a change. */
+    'config/reconciled'(event: ConfigReconciledEvent): void
+    /** Debounced control-plane plugin lifecycle transitions translated to pure string status. */
+    'plugin/status-changed'(event: PluginStatusChangedEvent): void
+  }
 }
 
+export type { Events } from 'cordis'
+
 /**
- * Create a fresh root Cordis {@link Context} for kernel initialization and isolated tests.
+ * Create a fresh bare root Cordis {@link Context} for low-level smoke and isolation tests.
  *
- * @returns A newly constructed root Context instance.
+ * Prefer {@link createKernel} or {@link bootstrapKernel} for production runtimes.
+ *
+ * @returns Newly constructed root {@link Context}.
  */
 export function createRootContext(): Context {
   return new Context()
 }
 
-export { Context, CordisError, Fiber, Service }
+export {
+  auditKernelStartup,
+  type BootstrapKernelOptions,
+  type BootstrapResult,
+  bootstrapKernel,
+  DEFAULT_STARTUP_AUDIT_GRACE_MS,
+  type StartupAuditItem,
+  type StartupAuditReport,
+  StartupStage,
+} from './bootstrap.ts'
+export {
+  type AccountId,
+  asAccountId,
+  asChannelId,
+  asFiberId,
+  asSessionId,
+  asTurnId,
+  asUserId,
+  type Brand,
+  type ChannelId,
+  type FiberId,
+  type SessionId,
+  type TurnId,
+  type UserId,
+} from './brands.ts'
+export {
+  type ConfigDiffOptions,
+  type ConfigDiffResult,
+  collectChangedJsonPaths,
+  computeConfigDiff,
+  decideHotReloadLevel,
+  isJsonValueEqual,
+  isPlainRecord,
+  redactConfigValue,
+  resolvePointerReloadTier,
+} from './config/diff-tier.ts'
+export {
+  buildLineStartOffsets,
+  type ConfigParseOutcome,
+  DEFAULT_CONFIG_FILE_PATH,
+  enrichZodIssues,
+  formatValidationIssues,
+  fromJsonPointer,
+  locateOffset,
+  type ParsedJsoncDocument,
+  parseConfigOrThrow,
+  parseJsoncDocument,
+  type TextPosition,
+  toJsonPointer,
+  type ValidateConfigOptions,
+  validateConfigDocument,
+  type ZodIssueEnrichmentContext,
+} from './config/parser.ts'
+export {
+  AgentGlobalConfigSchema,
+  ConfigEntrySchema,
+  collectSchemaSecretPaths,
+  DatabaseConfigSchema,
+  DatabasePoolConfigSchema,
+  DefaultChannelRoutingSchema,
+  ElysiaRootConfigSchema,
+  isSecretConfigPath,
+  LogFileConfigSchema,
+  PermissionLevelSchema,
+  RuntimeConfigSchema,
+  RuntimeLogConfigSchema,
+  RuntimeShutdownConfigSchema,
+  resolveConfigFieldMeta,
+  WebuiAuthConfigSchema,
+  WebuiConfigSchema,
+  WebuiTlsConfigSchema,
+} from './config/schema.ts'
+export {
+  DEFAULT_SECRETS_RELATIVE_PATH,
+  findEntryIdsReferencingSecret,
+  isStrictSecretModeEnabled,
+  maskConfigForApi,
+  maskJsoncTextForApi,
+  parseExactSecretReference,
+  resolveConfigSecrets,
+  resolveDefaultSecretsPath,
+  type SecretReferenceMatch,
+  type SecretResolutionOptions,
+  type SecretResolutionResult,
+  SecretStore,
+  type SecretStoreOptions,
+  syncSecretsToRedactor,
+} from './config/secrets.ts'
+export {
+  AsyncSerialMutex,
+  ConfigServiceImpl,
+  type ConfigServiceOptions,
+  type DatabaseReloadHandler,
+  type L2RestartHandler,
+} from './config/service.ts'
+export {
+  type AgentGlobalConfig,
+  CONFIG_ERROR_DOMAIN,
+  ConfigDomainError,
+  type ConfigEntry,
+  ConfigErrorCode,
+  type ConfigFieldMeta,
+  type ConfigLogLevel,
+  ConfigParseError,
+  type ConfigParseErrorParams,
+  type ConfigPatchRequest,
+  type ConfigPatchResult,
+  type ConfigReconciledEvent,
+  type ConfigService,
+  type ConfigSnapshot,
+  type ConfigValidationIssue,
+  type ConfigValidationResult,
+  type ConfigWatchUnsubscribe,
+  ConfigWriteLockedError,
+  type ConfigWriteLockedErrorParams,
+  type DatabaseConfig,
+  type DatabaseDialect,
+  type DatabasePoolConfig,
+  type DefaultChannelRoutingConfig,
+  type DefaultChannelRoutingFallback,
+  type DefaultChannelRoutingMode,
+  type ElysiaRootConfig,
+  HotReloadLevel,
+  type JsoncPatchOp,
+  type JsonPath,
+  type JsonPathSegment,
+  type LogFileConfig,
+  type MaskedConfigSnapshot,
+  type MaskedSecretDescriptor,
+  type PermissionLevelConfig,
+  type PermissionTierAlias,
+  type RedactedPatchItem,
+  type RuntimeConfig,
+  type RuntimeLogConfig,
+  type RuntimeShutdownConfig,
+  type SelfMessagePolicy,
+  StaleWriteError,
+  type StaleWriteErrorParams,
+  type WebuiAuthConfig,
+  type WebuiAuthMode,
+  type WebuiConfig,
+  type WebuiTlsConfig,
+  WhenEvalError,
+  type WhenEvalErrorParams,
+} from './config/types.ts'
+export {
+  type CloseableWatcher,
+  ConfigFileWatcher,
+  type ConfigFileWatcherOptions,
+  DEFAULT_CONFIG_WATCH_DEBOUNCE_MS,
+  type DirectoryWatchFactory,
+} from './config/watcher.ts'
+export {
+  type AtomicRenameFn,
+  type AtomicWriteOptions,
+  type AtomicWriteReport,
+  applyJsoncEdits,
+  atomicWriteFile,
+  type BackoffDelayFn,
+  type ConfigBackupOptions,
+  computeContentHash,
+  createConfigBackup,
+  DEFAULT_MAX_BACKUPS,
+  DEFAULT_RENAME_BACKOFF_STEP_MS,
+  DEFAULT_RENAME_MAX_ATTEMPTS,
+  findConflictingPointers,
+  hasJsonPathConflict,
+  mergeAndApplyJsoncEdits,
+  readErrnoCode,
+  type ThreeWayMergeOptions,
+  type ThreeWayMergeResult,
+  type WritePatchedConfigOptions,
+  type WritePatchedConfigResult,
+  writePatchedConfigFile,
+} from './config/writer.ts'
+export {
+  type AsyncDisposableFn,
+  type Awaitable,
+  type CancellableOptions,
+  Context,
+  CordisError,
+  type CreateKernelOptions,
+  createKernel,
+  type Disposable,
+  definePlugin,
+  Fiber,
+  type FiberHandle,
+  type KernelHandle,
+  type KernelPlugin,
+  mountRootChild,
+  type OrderedEffectGenerator,
+  orderedEffect,
+  type PageQuery,
+  type PageResult,
+  type PluginApplyResult,
+  type PluginDefinition,
+  Service,
+  ValidationError,
+} from './cordis-facade.ts'
+export {
+  DEFAULT_DEV_DEBOUNCE_MS,
+  DEFAULT_DEV_DISPOSE_TIMEOUT_MS,
+  DEFAULT_DEV_MAX_HEAP_DELTA_MB,
+  DEFAULT_DEV_MAX_HEAP_RATIO,
+  DEFAULT_DEV_MAX_LOCAL_RELOADS,
+  DEV_PROCESS_RESTART_EXIT_CODE,
+  DevHmrAction,
+  type DevHmrDecision,
+  type DevMemorySnapshot,
+  DevWatcher,
+  type DevWatcherOptions,
+} from './dev/dev-watcher.ts'
+export {
+  ElysiaError,
+  type ElysiaErrorOptions,
+  ErrorDomain,
+  KernelErrorCode,
+  SessionUserError,
+  type SessionUserErrorOptions,
+} from './errors.ts'
+export {
+  createFiberSnapshot,
+  type FiberInspectable,
+  type FiberSnapshot,
+  FiberStatus,
+  toFiberStatus,
+} from './fiber-status.ts'
+export {
+  computeEntryDiffPlan,
+  type EntryDiffPlan,
+  EntryUpdateMode,
+  type EntryUpdatePlanItem,
+} from './loader/diff.ts'
+export {
+  type DynamicModuleImporter,
+  isPathInsideRoot,
+  type LoadPluginModuleOptions,
+  loadPluginModule,
+  normalizePluginModuleExport,
+  type ResolvedPluginModule,
+  resolvePluginModuleUrl,
+} from './loader/module-resolver.ts'
+export {
+  LoaderServiceImpl,
+  type LoaderServiceOptions,
+} from './loader/service.ts'
+export {
+  DEFAULT_STATUS_AGGREGATOR_DEBOUNCE_MS,
+  PluginStatusAggregator,
+  type PluginStatusAggregatorOptions,
+  type TrackedFiberMetadata,
+} from './loader/status-aggregator.ts'
+export {
+  type ElysiaPluginManifest,
+  type EntryDiagnostic,
+  type EntryListQuery,
+  type EntryRuntimeRecord,
+  type FilterScopeProvider,
+  type LoaderService,
+  PluginKind,
+  type PluginStatusChangedEvent,
+  type PluginStatusChangeItem,
+  type ReconcileDiffSummary,
+  type ReconcileEntriesOptions,
+} from './loader/types.ts'
+export {
+  type CompiledWhenExpression,
+  compileWhenExpression,
+  isWhenExpressionSatisfied,
+  MAX_WHEN_AST_NODES,
+  MAX_WHEN_NESTING_DEPTH,
+  MAX_WHEN_SOURCE_LENGTH,
+  type WhenEvalContext,
+} from './loader/when-evaluator.ts'
+export {
+  createOtelBridge,
+  type KernelSpan,
+  type KernelTracer,
+  type OtelBridge,
+  type OtelBridgeAdapter,
+  runWithSpan,
+  type SpanAttributeValue,
+  type SpanContext,
+  SpanStatusCode,
+} from './logging/otel-bridge.ts'
+export {
+  type CordisLogExporter,
+  type CordisLogMessage,
+  createPinoLogBridge,
+  type FiberAttribution,
+  PinoLogBridge,
+  type PinoLogBridgeOptions,
+  type StructuredLogInput,
+} from './logging/pino-exporter.ts'
+export {
+  createSecretRedactor,
+  DefaultSecretRedactor,
+  isSensitiveFieldName,
+  KEY_REDACTED_MARKER,
+  PINO_REDACT_PATHS,
+  VALUE_REDACTED_MARKER,
+} from './logging/redactor.ts'
+export {
+  createLogRingBuffer,
+  DEFAULT_RING_BUFFER_CAPACITY,
+  DefaultLogRingBuffer,
+} from './logging/ring-buffer.ts'
+export {
+  LOG_LEVEL_VALUES,
+  type LogContext,
+  type LogDestinationStream,
+  type LogEntry,
+  LogLevel,
+  type LogMethod,
+  type LogQueryResult,
+  type LogRingBuffer,
+  type SecretRedactor,
+  type StructuredLogger,
+} from './logging/types.ts'
+export {
+  createScopePath,
+  formatScopeSegments,
+  getScopeLevel,
+  isScopeAncestor,
+  narrowAllowedSet,
+  narrowNumericLimit,
+  narrowPolicyDecision,
+  narrowScopePath,
+  ScopeLevel,
+  type ScopePath,
+  type ScopePathExtension,
+  ScopePolicyDecision,
+} from './scope.ts'
+export {
+  createShutdownCoordinator,
+  RootChildGroup,
+  SHUTDOWN_DISPOSAL_ORDER,
+  type ShutdownableKernel,
+  type ShutdownControllerTarget,
+  type ShutdownExitCode,
+  type ShutdownFiberHandle,
+  type ShutdownOptions,
+  ShutdownReason,
+  type ShutdownReport,
+  shutdownKernel,
+} from './shutdown.ts'

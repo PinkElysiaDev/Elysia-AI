@@ -1,0 +1,513 @@
+import { randomUUID } from 'node:crypto'
+import {
+  Context,
+  CordisError,
+  Fiber,
+  type Logger,
+  type LoggerService,
+  type Plugin,
+  Service,
+  symbols,
+  ValidationError,
+} from 'cordis'
+import type { z } from 'zod'
+import { ElysiaError, ErrorDomain, KernelErrorCode } from './errors.ts'
+import { createOtelBridge, type OtelBridge } from './logging/otel-bridge.ts'
+import {
+  createPinoLogBridge,
+  type FiberAttribution,
+  type PinoLogBridge,
+} from './logging/pino-exporter.ts'
+import { createSecretRedactor } from './logging/redactor.ts'
+import { createLogRingBuffer } from './logging/ring-buffer.ts'
+import type {
+  LogContext,
+  LogDestinationStream,
+  LogLevel,
+  LogMethod,
+  LogRingBuffer,
+  SecretRedactor,
+  StructuredLogger,
+} from './logging/types.ts'
+import {
+  createShutdownCoordinator,
+  RootChildGroup,
+  type ShutdownOptions,
+  type ShutdownReport,
+} from './shutdown.ts'
+
+/** Cordis internal error code emitted when registering effects on an unloading/disposed fiber. */
+const CORDIS_INACTIVE_EFFECT_CODE = 'INACTIVE_EFFECT'
+
+/** HTTP status code mapped to kernel lifecycle registration violations. */
+const HTTP_STATUS_INTERNAL_ERROR = 500
+
+/** Diagnostic message thrown when registering effects during kernel shutdown. */
+const SHUTDOWN_EFFECT_MESSAGE = 'Cannot create effect while kernel is shutting down'
+
+/** Diagnostic message thrown when registering event listeners during kernel shutdown. */
+const SHUTDOWN_LISTENER_MESSAGE = 'Cannot register event listener while kernel is shutting down'
+
+/** Diagnostic message thrown when mounting plugins during kernel shutdown. */
+const SHUTDOWN_PLUGIN_MESSAGE = 'Cannot mount plugin while kernel is shutting down'
+
+declare module 'cordis' {
+  interface Logger {
+    /** Emit a `trace`-level structured log record through the kernel log bridge. */
+    trace: LogMethod
+    /** Emit a `fatal`-level structured log record through the kernel log bridge. */
+    fatal: LogMethod
+    /** Derive a child structured logger carrying fixed correlation bindings. */
+    child(bindings: LogContext & Readonly<Record<string, unknown>>): StructuredLogger
+  }
+
+  interface LoggerService {
+    /** Emit a `trace`-level structured log record attributed to the caller fiber. */
+    trace: LogMethod
+    /** Emit a `fatal`-level structured log record attributed to the caller fiber. */
+    fatal: LogMethod
+  }
+}
+
+/** Synchronous or Promise-wrapped value accepted by Elysia-AI plugin lifecycles. */
+export type Awaitable<T> = T | Promise<T>
+
+/** Synchronous idempotent cleanup function returned by registration APIs. */
+export type Disposable = () => void
+
+/** Synchronous or asynchronous cleanup callback accepted by `ctx.effect` and `orderedEffect`. */
+export type AsyncDisposableFn = () => Awaitable<void>
+
+/**
+ * Standard cancellation and timeout options passed to asynchronous I/O APIs.
+ */
+export interface CancellableOptions {
+  /** External cancellation signal propagated from caller or lifecycle teardown. */
+  readonly signal?: AbortSignal
+  /** Optional operation deadline in milliseconds. */
+  readonly timeoutMs?: number
+}
+
+/**
+ * Standard cursor-based pagination request accepted by list query APIs.
+ */
+export interface PageQuery {
+  /** Opaque cursor returned by the previous page (`undefined` for the first page). */
+  readonly cursor?: string
+  /** Maximum number of items requested for this page. */
+  readonly limit?: number
+}
+
+/**
+ * Standard cursor-based pagination response returned by list query APIs.
+ */
+export interface PageResult<T> {
+  /** Read-only slice of items for the current page. */
+  readonly items: readonly T[]
+  /** Opaque cursor for fetching the next page, or `null` at the end of the stream. */
+  readonly nextCursor: string | null
+}
+
+/**
+ * Permitted return types from a plugin `apply` function (plain, async, or generator effects).
+ */
+export type PluginApplyResult =
+  | Awaitable<void>
+  | Awaitable<AsyncDisposableFn>
+  | Iterable<AsyncDisposableFn, void, void>
+  | AsyncIterable<AsyncDisposableFn, void, void>
+
+/**
+ * Declarative functional plugin contract compatible with Zod v4 and `erasableSyntaxOnly`.
+ *
+ * @typeParam TConfig - Validated configuration shape inferred from `Config`.
+ */
+export interface PluginDefinition<TConfig = void> {
+  /** Unique human-readable plugin identifier. */
+  readonly name: string
+  /** Strict required service keys that must be `ACTIVE` before `apply` executes. */
+  readonly inject?: readonly string[]
+  /** Synchronous Zod v4 configuration schema validated by Cordis Standard Schema support. */
+  readonly Config?: z.ZodType<TConfig>
+  /** Whether multiple instances of this plugin may be mounted concurrently. */
+  readonly reusable?: boolean
+  /** Plugin initialization entrypoint invoked once all `inject` services are `ACTIVE`. */
+  apply(ctx: Context, config: TConfig): PluginApplyResult
+}
+
+/**
+ * Union of functional definitions, plain functions, and `Service` constructors accepted
+ * by {@link KernelHandle.mountRootChild} and {@link mountRootChild}.
+ */
+export type KernelPlugin<TConfig = unknown> =
+  | PluginDefinition<TConfig>
+  | ((ctx: Context, config: TConfig) => PluginApplyResult)
+  | (new (
+      ctx: Context,
+      config: TConfig,
+    ) => unknown)
+
+/**
+ * Controlled Fiber handle returned when mounting a plugin onto a Cordis context.
+ */
+export type FiberHandle = Fiber & PromiseLike<Fiber>
+
+/**
+ * Generator factory accepted by {@link orderedEffect} to register strictly ordered
+ * LIFO cleanup steps inside a single Cordis effect.
+ */
+export type OrderedEffectGenerator =
+  | (() => Generator<AsyncDisposableFn, void, void>)
+  | (() => AsyncGenerator<AsyncDisposableFn, void, void>)
+
+/**
+ * Options configuring a fresh Elysia-AI kernel instance created by {@link createKernel}.
+ */
+export interface CreateKernelOptions {
+  /** Stable deployment identifier (auto-generated UUID when omitted). */
+  readonly deploymentId?: string
+  /** Workspace or deployment root directory path. */
+  readonly rootDir: string
+  /** Optional path to `elysia.config.json`. */
+  readonly configPath?: string
+  /** Initial minimum log level (defaults to `info`). */
+  readonly logLevel?: LogLevel
+  /** Capacity of the in-memory circular log buffer (defaults to `1000`). */
+  readonly ringBufferSize?: number
+  /** Whether human-readable terminal formatting is requested for development logs. */
+  readonly prettyLogs?: boolean
+  /** Optional custom writable destination stream for Pino NDJSON output. */
+  readonly logDestination?: LogDestinationStream
+  /** Optional OpenTelemetry bridge overriding the default zero-overhead no-op seam. */
+  readonly otelBridge?: OtelBridge
+}
+
+/**
+ * Managed L0 kernel handle encapsulating the root Cordis {@link Context},
+ * secret redaction, circular log buffer, grouped root child fibers, and safe shutdown.
+ */
+export interface KernelHandle {
+  /** Root Cordis {@link Context} guarded by the `shuttingDown` latch. */
+  readonly root: Context
+  /** Deployment identifier bound to this kernel instance. */
+  readonly deploymentId: string
+  /** Deployment root directory path. */
+  readonly rootDir: string
+  /** Optional configuration file path associated with this kernel. */
+  readonly configPath: string | undefined
+  /** Return `true` once {@link shutdown} has been triggered. */
+  readonly isShuttingDown: () => boolean
+  /** Two-layer secret redactor scrubbing logs and stack traces. */
+  readonly redactor: SecretRedactor
+  /** Database-independent circular log buffer serving WebUI diagnostics. */
+  readonly logBuffer: LogRingBuffer
+  /** Pino + ring-buffer log bridge wired to `root.logger`. */
+  readonly loggerBridge: PinoLogBridge
+  /** OpenTelemetry tracing seam wired to logging and shutdown flush. */
+  readonly otelBridge: OtelBridge
+  /**
+   * Mount a controlled root child fiber under a deterministic shutdown teardown group.
+   *
+   * @param group - Lifecycle group (`business`, `database`, or `control-plane`).
+   * @param plugin - Plugin definition, plugin function, or `Service` class.
+   * @param config - Optional plugin configuration payload.
+   * @returns Managed {@link FiberHandle} tracked for reverse-order shutdown disposal.
+   * @throws {ElysiaError} With code `KERNEL_INACTIVE_EFFECT` when shutting down.
+   */
+  mountRootChild<TConfig = unknown>(
+    group: RootChildGroup,
+    plugin: KernelPlugin<TConfig>,
+    config?: TConfig | Record<string, unknown>,
+  ): FiberHandle
+  /**
+   * Execute the idempotent 6-step graceful shutdown sequence without calling `root.fiber.dispose()`.
+   *
+   * @param options - Optional shutdown reason, exit code, drain hook, and timeouts.
+   * @returns Frozen {@link ShutdownReport}.
+   */
+  shutdown(options?: ShutdownOptions): Promise<ShutdownReport>
+}
+
+interface RootChildTracker {
+  track(group: RootChildGroup, fiber: FiberHandle): void
+  untrack(fiber: Fiber): void
+  takeGroup(group: RootChildGroup): readonly FiberHandle[]
+}
+
+const guardedFibers = new WeakSet<Fiber>()
+
+function createInactiveEffectError(message: string, cause?: unknown): ElysiaError {
+  return new ElysiaError({
+    code: KernelErrorCode.INACTIVE_EFFECT,
+    domain: ErrorDomain.KERNEL,
+    message,
+    httpStatus: HTTP_STATUS_INTERNAL_ERROR,
+    retryable: false,
+    cause,
+  })
+}
+
+function translateCordisLifecycleError(error: unknown): unknown {
+  if (error instanceof CordisError && error.code === CORDIS_INACTIVE_EFFECT_CODE) {
+    return createInactiveEffectError(error.message, error)
+  }
+  return error
+}
+
+function guardLifecycleMethod<TTarget extends object, TKey extends keyof TTarget>(
+  target: TTarget,
+  methodKey: TKey,
+  shutdownMessage: string,
+  isShuttingDown: () => boolean,
+): void {
+  const originalMethod = target[methodKey]
+  if (typeof originalMethod !== 'function') return
+
+  const guardedMethod = function (this: TTarget, ...args: readonly unknown[]): unknown {
+    if (isShuttingDown()) {
+      throw createInactiveEffectError(shutdownMessage)
+    }
+    try {
+      return Reflect.apply(originalMethod, this, args)
+    } catch (error) {
+      throw translateCordisLifecycleError(error)
+    }
+  }
+
+  Object.defineProperty(target, methodKey, {
+    value: guardedMethod,
+    configurable: true,
+    writable: true,
+  })
+}
+
+function guardFiberEffect(fiber: Fiber, isShuttingDown: () => boolean): void {
+  if (guardedFibers.has(fiber)) return
+  guardedFibers.add(fiber)
+  guardLifecycleMethod(fiber, 'effect', SHUTDOWN_EFFECT_MESSAGE, isShuttingDown)
+}
+
+function installKernelLifecycleGuards(
+  root: Context,
+  isShuttingDown: () => boolean,
+  onFiberDisposed: (fiber: Fiber) => void,
+): void {
+  guardFiberEffect(root.fiber, isShuttingDown)
+
+  // Register before wrapping events.on so every child fiber is guarded prior to apply().
+  root.on('internal/plugin', (fiber: Fiber) => {
+    if (fiber.uid !== null) {
+      guardFiberEffect(fiber, isShuttingDown)
+      return
+    }
+    onFiberDisposed(fiber)
+  })
+
+  guardLifecycleMethod(root.events, 'on', SHUTDOWN_LISTENER_MESSAGE, isShuttingDown)
+  guardLifecycleMethod(root.registry, 'plugin', SHUTDOWN_PLUGIN_MESSAGE, isShuttingDown)
+}
+
+function attachKernelLogger(loggerService: LoggerService, loggerBridge: PinoLogBridge): void {
+  // Replace Cordis's default raw in-memory buffer exporter so unredacted records are never retained.
+  loggerService.exporters.clear()
+  loggerService.exporter(loggerBridge.createCordisExporter())
+
+  const originalInvoke = loggerService[symbols.invoke]
+  const wrappedInvoke = function (this: LoggerService, name?: string): Logger {
+    const cordisLogger = Reflect.apply(originalInvoke, this, [name]) as Logger
+    const fiberRef = cordisLogger.meta?.fiber as WeakRef<FiberAttribution> | undefined
+    const scopedLogger = loggerBridge.createScopedLogger(cordisLogger.name, fiberRef)
+    cordisLogger.trace = scopedLogger.trace
+    cordisLogger.fatal = scopedLogger.fatal
+    cordisLogger.child = scopedLogger.child
+    return cordisLogger
+  }
+
+  Object.defineProperty(loggerService, symbols.invoke, {
+    value: wrappedInvoke,
+    configurable: true,
+    writable: true,
+  })
+  Object.defineProperty(loggerService, 'trace', {
+    value: function (this: LoggerService, ...args: readonly unknown[]): void {
+      this().trace(...args)
+    },
+    configurable: true,
+    writable: true,
+  })
+  Object.defineProperty(loggerService, 'fatal', {
+    value: function (this: LoggerService, ...args: readonly unknown[]): void {
+      this().fatal(...args)
+    },
+    configurable: true,
+    writable: true,
+  })
+}
+
+function createRootChildTracker(): RootChildTracker {
+  const buckets: Record<RootChildGroup, Set<FiberHandle>> = {
+    [RootChildGroup.CONTROL_PLANE]: new Set<FiberHandle>(),
+    [RootChildGroup.DATABASE]: new Set<FiberHandle>(),
+    [RootChildGroup.BUSINESS]: new Set<FiberHandle>(),
+  }
+  const fiberToGroup = new WeakMap<Fiber, RootChildGroup>()
+
+  return {
+    track(group: RootChildGroup, mountedFiber: FiberHandle): void {
+      if (mountedFiber.uid === null) return
+      buckets[group].add(mountedFiber)
+      const baseFiber = Object.getPrototypeOf(mountedFiber) as Fiber
+      fiberToGroup.set(baseFiber, group)
+      fiberToGroup.set(mountedFiber, group)
+    },
+    untrack(fiber: Fiber): void {
+      const group = fiberToGroup.get(fiber)
+      if (group === undefined) return
+      fiberToGroup.delete(fiber)
+      for (const candidate of buckets[group]) {
+        if (candidate === fiber || Object.getPrototypeOf(candidate) === fiber) {
+          buckets[group].delete(candidate)
+        }
+      }
+    },
+    takeGroup(group: RootChildGroup): readonly FiberHandle[] {
+      const bucket = buckets[group]
+      if (bucket.size === 0) return []
+      const snapshot = [...bucket]
+      bucket.clear()
+      return snapshot
+    },
+  }
+}
+
+/**
+ * Define a strongly typed functional Elysia-AI plugin with zero decorators or runtime sugar.
+ *
+ * @param spec - Plugin metadata, optional Zod v4 `Config` schema, and `apply` entry.
+ * @returns The same plugin definition preserving configuration type inference.
+ */
+export function definePlugin<TConfig = void>(
+  spec: PluginDefinition<TConfig>,
+): PluginDefinition<TConfig> {
+  return spec
+}
+
+/**
+ * Register strictly LIFO-ordered cleanup steps inside a single Cordis generator effect.
+ *
+ * Cordis disposes multiple top-level `ctx.effect` registrations concurrently via
+ * `Promise.all`; folding dependent resources into one generator via `orderedEffect`
+ * guarantees deterministic reverse serial rollback on failure or unload.
+ *
+ * @param ctx - Active Cordis {@link Context} owning the effect.
+ * @param generatorFn - Sync generator yielding cleanup callbacks in acquisition order.
+ * @param label - Optional diagnostic label visible in `fiber.getEffects()`.
+ * @returns Idempotent synchronous/async dispose handle.
+ */
+export function orderedEffect(
+  ctx: Context,
+  generatorFn: () => Generator<AsyncDisposableFn, void, void>,
+  label?: string,
+): () => Promise<void>
+/**
+ * Register strictly LIFO-ordered cleanup steps inside a single Cordis async generator effect.
+ *
+ * @param ctx - Active Cordis {@link Context} owning the effect.
+ * @param generatorFn - Async generator yielding cleanup callbacks in acquisition order.
+ * @param label - Optional diagnostic label visible in `fiber.getEffects()`.
+ * @returns Callable PromiseLike dispose handle resolving when setup completes.
+ */
+export function orderedEffect(
+  ctx: Context,
+  generatorFn: () => AsyncGenerator<AsyncDisposableFn, void, void>,
+  label?: string,
+): PromiseLike<() => Promise<void>> & (() => Promise<void>)
+export function orderedEffect(
+  ctx: Context,
+  generatorFn: OrderedEffectGenerator,
+  label?: string,
+): unknown {
+  return ctx.effect(generatorFn, label)
+}
+
+/**
+ * Create an isolated Elysia-AI L0 kernel instance with two-layer secret redaction,
+ * circular log buffer, Pino log bridge, V6 lifecycle error translation, and
+ * reverse-order graceful shutdown.
+ *
+ * @param options - Deployment directory, logging, and optional telemetry configuration.
+ * @returns Frozen {@link KernelHandle}.
+ */
+export function createKernel(options: CreateKernelOptions): KernelHandle {
+  const root = new Context()
+  const deploymentId = options.deploymentId ?? randomUUID()
+  const redactor = createSecretRedactor()
+  const logBuffer = createLogRingBuffer(options.ringBufferSize)
+  const otelBridge = options.otelBridge ?? createOtelBridge()
+  const loggerBridge = createPinoLogBridge({
+    level: options.logLevel,
+    redactor,
+    ringBuffer: logBuffer,
+    otelBridge,
+    destination: options.logDestination,
+  })
+  const tracker = createRootChildTracker()
+  let isShuttingDownFlag = false
+
+  attachKernelLogger(root.logger, loggerBridge)
+  installKernelLifecycleGuards(
+    root,
+    () => isShuttingDownFlag,
+    (fiber) => tracker.untrack(fiber),
+  )
+
+  const shutdown = createShutdownCoordinator({
+    markShuttingDown: () => {
+      isShuttingDownFlag = true
+    },
+    takeGroupFibers: (group: RootChildGroup) => tracker.takeGroup(group),
+    flushObservability: () => loggerBridge.flush(),
+  })
+
+  return Object.freeze({
+    root,
+    deploymentId,
+    rootDir: options.rootDir,
+    configPath: options.configPath,
+    isShuttingDown: () => isShuttingDownFlag,
+    redactor,
+    logBuffer,
+    loggerBridge,
+    otelBridge,
+    mountRootChild: <TConfig = unknown>(
+      group: RootChildGroup,
+      plugin: KernelPlugin<TConfig>,
+      config?: TConfig | Record<string, unknown>,
+    ): FiberHandle => {
+      const mountedFiber = root.registry.plugin(plugin as Plugin, config)
+      tracker.track(group, mountedFiber)
+      return mountedFiber
+    },
+    shutdown,
+  })
+}
+
+/**
+ * Mount a controlled root child fiber onto a {@link KernelHandle} under the given shutdown group.
+ *
+ * @param kernel - Target kernel handle created by {@link createKernel}.
+ * @param group - Teardown group (`business`, `database`, or `control-plane`).
+ * @param plugin - Functional plugin, plugin function, or `Service` class.
+ * @param config - Optional configuration object passed to the plugin.
+ * @returns Managed {@link FiberHandle} registered for reverse-order shutdown disposal.
+ */
+export function mountRootChild<TConfig = unknown>(
+  kernel: KernelHandle,
+  group: RootChildGroup,
+  plugin: KernelPlugin<TConfig>,
+  config?: TConfig | Record<string, unknown>,
+): FiberHandle {
+  return kernel.mountRootChild(group, plugin, config)
+}
+
+export { Context, CordisError, Fiber, Service, ValidationError }
