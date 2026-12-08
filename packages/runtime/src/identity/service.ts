@@ -1,7 +1,8 @@
-import { randomBytes, randomUUID } from 'node:crypto'
+import { randomUUID } from 'node:crypto'
 import {
   CacheInvalidationEntity,
   createBitwiseToggleExpression,
+  hasBitFlag,
   UserFlag,
 } from '@elysia-ai/database'
 import {
@@ -17,6 +18,15 @@ import {
   type UserId,
 } from '@elysia-ai/kernel'
 import type { InboundMessageEvent } from '@elysia-ai/protocol'
+import {
+  BindCodeErrorCode,
+  BindCodeStore,
+  type BindCodeTicket,
+  type BindLockoutStatus,
+  type ConsumedBindCode,
+  DEFAULT_BIND_CODE_TTL_MS,
+  resolvePositiveInteger,
+} from './bind-code.ts'
 
 const IDENTITY_SERVICE_KEY = 'identity' as const
 const IDENTITY_LOGGER_SCOPE = 'identity'
@@ -25,28 +35,29 @@ const DEFAULT_MEMBER_RANK = 10
 const DEFAULT_GUEST_RANK = 0
 const DEFAULT_CACHE_MAX_SIZE = 10_000
 const DEFAULT_CACHE_TTL_MS = 60_000
-const DEFAULT_BIND_CODE_TTL_MS = 300_000
 const DEFAULT_PROFILE_REFRESH_INTERVAL_MS = 3_600_000
 const BIND_SWEEP_INTERVAL_MS = 60_000
-const BIND_CODE_RAW_LENGTH = 8
-const BIND_CODE_GROUP_SIZE = 4
-const BIND_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789'
-const MAX_FAILED_BIND_ATTEMPTS = 5
-const BIND_LOCKOUT_DURATION_MS = 600_000
 const HTTP_STATUS_BAD_REQUEST = 400
+const HTTP_STATUS_FORBIDDEN = 403
 const HTTP_STATUS_NOT_FOUND = 404
 const HTTP_STATUS_CONFLICT = 409
-const HTTP_STATUS_TOO_MANY_REQUESTS = 429
 
+/** Re-exported bind verification ticket and lockout status types. */
+export type { BindCodeTicket, BindLockoutStatus }
 /** Re-exported user bitmask flags stored in `users.flags`. */
 export { UserFlag }
 
 /** Canonical error codes raised by {@link IdentityServiceImpl}. */
 export const IdentityErrorCode = {
   MERGE_CONFLICT: 'PERM_IDENTITY_MERGE_CONFLICT',
-  BIND_CODE_INVALID: 'PERM_IDENTITY_BIND_CODE_INVALID',
-  BIND_RATE_LIMITED: 'PERM_IDENTITY_BIND_RATE_LIMITED',
+  BIND_CODE_INVALID: BindCodeErrorCode.INVALID,
+  BIND_RATE_LIMITED: BindCodeErrorCode.RATE_LIMITED,
+  SELF_BIND: 'PERM_IDENTITY_SELF_BIND',
+  DUPLICATE_PLATFORM: 'PERM_IDENTITY_DUPLICATE_PLATFORM',
   UNLINK_LAST_PRIVILEGED: 'PERM_IDENTITY_UNLINK_LAST_PRIVILEGED',
+  UNLINK_LAST_IDENTITY: 'PERM_IDENTITY_UNLINK_LAST_IDENTITY',
+  UNLINK_FORBIDDEN: 'PERM_IDENTITY_UNLINK_FORBIDDEN',
+  IDENTITY_NOT_FOUND: 'RUNTIME_IDENTITY_NOT_FOUND',
   USER_NOT_FOUND: 'RUNTIME_USER_NOT_FOUND',
 } as const
 
@@ -92,13 +103,6 @@ export interface IdentityLinkRecord {
   readonly boundAt: number
 }
 
-/** One-time high-entropy cross-platform bind verification ticket. */
-export interface BindCodeTicket {
-  readonly code: string
-  readonly expiresAt: number
-  readonly initiatorUserId: UserId
-}
-
 /** Input payload for non-message platform account resolution or lazy provisioning. */
 export interface ResolveOrCreateAccountInput {
   readonly platform: string
@@ -132,13 +136,22 @@ export interface LinkPlatformInput {
   readonly avatarUrl?: string | null
 }
 
+/** Optional operator ownership constraint accepted by {@link IdentityService.unlinkPlatform}. */
+export interface UnlinkPlatformOptions {
+  /** When supplied, rejects unlinking unless the target identity belongs to `expectedUserId`. */
+  readonly expectedUserId?: UserId
+}
+
 /** Optional configuration overrides passed when mounting {@link IdentityServiceImpl}. */
 export interface IdentityServiceOptions {
   readonly autoProvisionUser?: boolean
   readonly cacheMaxSize?: number
   readonly cacheTtlMs?: number
   readonly bindCodeTtlMs?: number
+  readonly maxFailedBindAttempts?: number
+  readonly bindLockoutDurationMs?: number
   readonly profileRefreshIntervalMs?: number
+  readonly now?: () => number
 }
 
 /** Authoritative contract for the `ctx.identity` cross-platform unified identity service. */
@@ -157,10 +170,16 @@ export interface IdentityService extends Service {
   createBindCode(initiatorUserId: UserId, initiatorPlatform: string): Promise<BindCodeTicket>
   /** Redeem a bind verification code with brute-force lockout and privilege-merge protection. */
   redeemBindCode(input: RedeemBindCodeInput): Promise<RedeemBindCodeResult>
+  /** Inspect brute-force lockout status for a platform account without mutating active codes. */
+  getBindLockoutStatus(platform: string, platformUid: string): BindLockoutStatus
   /** Administratively link a platform identity to `userId`. */
   linkPlatform(input: LinkPlatformInput): Promise<IdentityLinkRecord>
-  /** Physically unlink a platform identity (blocks unlinking a privileged user's final card). */
-  unlinkPlatform(platform: string, platformUid: string): Promise<boolean>
+  /** Physically unlink a platform identity (blocks unlinking any user's final remaining card). */
+  unlinkPlatform(
+    platform: string,
+    platformUid: string,
+    options?: UnlinkPlatformOptions,
+  ): Promise<boolean>
   /** Update a user's sparse numeric permission level and invalidate caches. */
   setUserLevel(userId: UserId, level: number): Promise<void>
   /** Update a user's preferred BCP-47 locale and invalidate caches. */
@@ -185,16 +204,6 @@ interface RuntimeIdentityConfigExtension {
 interface CachedAccountEntry {
   readonly user: UserRecord
   readonly expiresAt: number
-}
-
-interface PendingBindCodeEntry {
-  readonly ticket: BindCodeTicket
-  readonly initiatorPlatform: string
-}
-
-interface FailedAttemptState {
-  count: number
-  lockedUntil: number
 }
 
 interface RawUserRow {
@@ -225,18 +234,24 @@ function mapUserRow(row: RawUserRow): UserRecord {
   })
 }
 
-function generateSecureBindCode(): string {
-  const bytes = randomBytes(BIND_CODE_RAW_LENGTH)
-  const chars: string[] = []
-  for (let i = 0; i < BIND_CODE_RAW_LENGTH; i += 1) {
-    const byteVal = bytes[i] ?? 0
-    chars.push(BIND_CODE_ALPHABET[byteVal % BIND_CODE_ALPHABET.length] ?? 'A')
-  }
-  return `${chars.slice(0, BIND_CODE_GROUP_SIZE).join('')}-${chars.slice(BIND_CODE_GROUP_SIZE).join('')}`
+function isRestrictedAccount(user: { readonly flags: number; readonly level: number }): boolean {
+  return hasBitFlag(user.flags, UserFlag.BANNED) || user.level <= 0
 }
 
-function normalizeBindCodeInput(rawCode: string): string {
-  return rawCode.trim().toUpperCase()
+function assertInitiatorCanBind(user: {
+  readonly id: string
+  readonly flags: number
+  readonly level: number
+}): void {
+  if (!isRestrictedAccount(user)) return
+  throw new SessionUserError({
+    code: IdentityErrorCode.MERGE_CONFLICT,
+    domain: ErrorDomain.PERM,
+    message: 'Restricted or banned account cannot perform cross-platform binding',
+    httpStatus: HTTP_STATUS_FORBIDDEN,
+    userMessageKey: 'runtime.identity.bindBlocked',
+    details: { initiatorUserId: user.id },
+  })
 }
 
 function resolveLevelIdForRank(rank: number, levels: readonly PermissionLevelConfig[]): string {
@@ -295,19 +310,29 @@ export class IdentityServiceImpl extends Service implements IdentityService {
   private readonly userCacheKeys = new Map<UserId, Set<string>>()
   private readonly inFlightAccounts = new Map<string, Promise<UserRecord>>()
   private readonly lastProfileRefreshAt = new Map<string, number>()
-  private readonly pendingBindCodes = new Map<string, PendingBindCodeEntry>()
-  private readonly failedBindAttempts = new Map<string, FailedAttemptState>()
+  private readonly bindCodeStore: BindCodeStore
   private readonly userRemovedListeners = new Set<(userId: UserId) => Awaitable<void>>()
 
   /**
    * Construct an {@link IdentityServiceImpl} bound to the owning Cordis {@link Context}.
    *
    * @param ctx - Active Cordis context providing `config` and `db`.
-   * @param options - Optional provisioning, cache, and bind-code TTL overrides.
+   * @param options - Optional provisioning, cache, bind-code TTL, and clock overrides.
    */
   constructor(ctx: Context, options?: IdentityServiceOptions) {
     super(ctx, IdentityServiceImpl.provide)
     this.options = options ?? {}
+    this.bindCodeStore = new BindCodeStore({
+      ttlMs: this.options.bindCodeTtlMs,
+      maxFailedAttempts: this.options.maxFailedBindAttempts,
+      lockoutDurationMs: this.options.bindLockoutDurationMs,
+      now: () => this.now(),
+      onLockout: (event) => {
+        this.ctx
+          .logger(IDENTITY_LOGGER_SCOPE)
+          .warn(event, 'bind code brute-force lockout triggered')
+      },
+    })
   }
 
   /**
@@ -316,7 +341,7 @@ export class IdentityServiceImpl extends Service implements IdentityService {
   async [Service.init](): Promise<void> {
     await this.ctx.effect(() => {
       const sweepTimer = setInterval(() => {
-        this.sweepExpiredBindState(Date.now())
+        this.bindCodeStore.sweepExpired(this.now())
       }, BIND_SWEEP_INTERVAL_MS)
       sweepTimer.unref?.()
 
@@ -336,8 +361,7 @@ export class IdentityServiceImpl extends Service implements IdentityService {
         this.userCacheKeys.clear()
         this.inFlightAccounts.clear()
         this.lastProfileRefreshAt.clear()
-        this.pendingBindCodes.clear()
-        this.failedBindAttempts.clear()
+        this.bindCodeStore.clear()
         this.userRemovedListeners.clear()
       }
     }, IDENTITY_EFFECT_LABEL)
@@ -389,20 +413,20 @@ export class IdentityServiceImpl extends Service implements IdentityService {
   /** @inheritdoc */
   async resolveAccount(platform: string, platformUid: string): Promise<UserRecord | null> {
     const cacheKey = buildAccountCacheKey(platform, platformUid)
-    const cached = this.getCachedAccount(cacheKey, Date.now())
+    const cached = this.getCachedAccount(cacheKey, this.now())
     if (cached !== null) return cached
 
     const row = await this.queryActiveAccountRow(platform, platformUid)
     if (row === null) return null
     const user = mapUserRow(row)
-    this.setCachedAccount(cacheKey, user, Date.now())
+    this.setCachedAccount(cacheKey, user, this.now())
     return user
   }
 
   /** @inheritdoc */
   async resolveOrCreateAccount(input: ResolveOrCreateAccountInput): Promise<UserRecord> {
     const cacheKey = buildAccountCacheKey(input.platform, input.platformUid)
-    const now = Date.now()
+    const now = this.now()
     const cached = this.getCachedAccount(cacheKey, now)
     if (cached !== null) {
       this.scheduleThrottledProfileRefresh(cacheKey, cached, input, now)
@@ -470,57 +494,37 @@ export class IdentityServiceImpl extends Service implements IdentityService {
         httpStatus: HTTP_STATUS_NOT_FOUND,
       })
     }
+    assertInitiatorCanBind(initiator)
 
-    const now = Date.now()
-    this.sweepExpiredBindState(now)
-    let code = generateSecureBindCode()
-    while (this.pendingBindCodes.has(code)) {
-      code = generateSecureBindCode()
-    }
-    const ticket: BindCodeTicket = Object.freeze({
-      code,
-      expiresAt: now + this.resolveBindCodeTtlMs(),
+    return this.bindCodeStore.issue({
       initiatorUserId,
+      initiatorPlatform,
+      ttlMs: this.resolveBindCodeTtlMs(),
     })
-    this.pendingBindCodes.set(code, { ticket, initiatorPlatform })
-    return ticket
   }
 
   /** @inheritdoc */
   async redeemBindCode(input: RedeemBindCodeInput): Promise<RedeemBindCodeResult> {
-    const now = Date.now()
     const attemptKey = buildAccountCacheKey(input.platform, input.platformUid)
-    this.assertNotBindLocked(attemptKey, now)
+    // Consume synchronously before any await so concurrent callers cannot double-spend.
+    const consumed = this.bindCodeStore.consume({ code: input.code, attemptKey })
+    const now = this.now()
 
-    const normalizedCode = normalizeBindCodeInput(input.code)
-    const entry = this.pendingBindCodes.get(normalizedCode)
-    if (entry === undefined || entry.ticket.expiresAt <= now) {
-      this.pendingBindCodes.delete(normalizedCode)
-      this.recordFailedBindAttempt(attemptKey, now)
-      throw new SessionUserError({
-        code: IdentityErrorCode.BIND_CODE_INVALID,
-        domain: ErrorDomain.PERM,
-        message: 'Bind verification code is invalid or expired',
-        httpStatus: HTTP_STATUS_BAD_REQUEST,
-        userMessageKey: 'runtime.identity.bindCodeInvalid',
-      })
-    }
-
-    // Consume single-use verification ticket immediately before DB transaction.
-    this.pendingBindCodes.delete(normalizedCode)
-    this.failedBindAttempts.delete(attemptKey)
-
-    const mergedShadowUserId = await this.applyBindRedemptionInTx(
-      entry.ticket.initiatorUserId,
-      input,
-      now,
-    )
+    const mergedShadowUserId = await this.applyBindRedemptionInTx(consumed, input, now)
 
     this.evictAccountKey(attemptKey)
-    this.evictUserCache(entry.ticket.initiatorUserId)
-    if (mergedShadowUserId !== null) this.evictUserCache(mergedShadowUserId)
+    this.evictUserCache(consumed.initiatorUserId)
+    if (mergedShadowUserId !== null) {
+      this.bindCodeStore.revokeForUser(mergedShadowUserId)
+      this.evictUserCache(mergedShadowUserId)
+    }
     await this.publishIdentityInvalidation(attemptKey, now)
-    return Object.freeze({ userId: entry.ticket.initiatorUserId, mergedShadowUserId })
+    return Object.freeze({ userId: consumed.initiatorUserId, mergedShadowUserId })
+  }
+
+  /** @inheritdoc */
+  getBindLockoutStatus(platform: string, platformUid: string): BindLockoutStatus {
+    return this.bindCodeStore.getLockoutStatus(buildAccountCacheKey(platform, platformUid))
   }
 
   /** @inheritdoc */
@@ -541,7 +545,7 @@ export class IdentityServiceImpl extends Service implements IdentityService {
       userId: input.userId,
       username: input.username ?? '',
       avatarUrl: input.avatarUrl ?? null,
-      boundAt: Date.now(),
+      boundAt: this.now(),
     })
     await this.upsertIdentityLinkRow(record)
 
@@ -553,51 +557,21 @@ export class IdentityServiceImpl extends Service implements IdentityService {
   }
 
   /** @inheritdoc */
-  async unlinkPlatform(platform: string, platformUid: string): Promise<boolean> {
+  async unlinkPlatform(
+    platform: string,
+    platformUid: string,
+    options?: UnlinkPlatformOptions,
+  ): Promise<boolean> {
     const memberRank = resolveDefaultMemberRank(
       this.ctx.config.getSnapshot().data.runtime.permissionLevels,
     )
-    const unlinkedUserId = await this.ctx.db.transaction(async (trx) => {
-      const existing = await trx
-        .selectFrom('identities')
-        .innerJoin('users', 'identities.user_id', 'users.id')
-        .select(['identities.user_id', 'users.level'])
-        .where('identities.platform', '=', platform)
-        .where('identities.platform_uid', '=', platformUid)
-        .executeTakeFirst()
-
-      if (existing === undefined) return null
-
-      if (existing.level > memberRank) {
-        const linkedRows = await trx
-          .selectFrom('identities')
-          .select('platform')
-          .where('user_id', '=', existing.user_id)
-          .execute()
-        if (linkedRows.length <= 1) {
-          throw new ElysiaError({
-            code: IdentityErrorCode.UNLINK_LAST_PRIVILEGED,
-            domain: ErrorDomain.PERM,
-            message: 'Refusing to unlink the final platform identity of a privileged user',
-            httpStatus: HTTP_STATUS_CONFLICT,
-            details: { userId: existing.user_id, platform, platformUid },
-          })
-        }
-      }
-
-      await trx
-        .deleteFrom('identities')
-        .where('platform', '=', platform)
-        .where('platform_uid', '=', platformUid)
-        .execute()
-      return asUserId(existing.user_id)
-    })
-
+    const unlinkedUserId = await this.unlinkPlatformInTx(platform, platformUid, memberRank, options)
     if (unlinkedUserId === null) return false
+
     const cacheKey = buildAccountCacheKey(platform, platformUid)
     this.evictAccountKey(cacheKey)
     this.evictUserCache(unlinkedUserId)
-    await this.publishIdentityInvalidation(cacheKey, Date.now())
+    await this.publishIdentityInvalidation(cacheKey, this.now())
     return true
   }
 
@@ -611,7 +585,7 @@ export class IdentityServiceImpl extends Service implements IdentityService {
         httpStatus: HTTP_STATUS_BAD_REQUEST,
       })
     }
-    const now = Date.now()
+    const now = this.now()
     await this.ctx.db.transaction(async (trx) => {
       await trx
         .updateTable('users')
@@ -626,7 +600,7 @@ export class IdentityServiceImpl extends Service implements IdentityService {
 
   /** @inheritdoc */
   async setUserLocale(userId: UserId, locale: string | null): Promise<void> {
-    const now = Date.now()
+    const now = this.now()
     await this.ctx.db.transaction(async (trx) => {
       await trx
         .updateTable('users')
@@ -642,7 +616,7 @@ export class IdentityServiceImpl extends Service implements IdentityService {
   /** @inheritdoc */
   async setUserFlag(userId: UserId, mask: number, enabled: boolean): Promise<void> {
     const bitwiseExpr = createBitwiseToggleExpression('flags', mask, enabled)
-    const now = Date.now()
+    const now = this.now()
     await this.ctx.db.transaction(async (trx) => {
       await trx
         .updateTable('users')
@@ -657,7 +631,7 @@ export class IdentityServiceImpl extends Service implements IdentityService {
 
   /** @inheritdoc */
   async removeUser(userId: UserId): Promise<void> {
-    const now = Date.now()
+    const now = this.now()
     // Single-Writer Redline 6: mutate ONLY identities (physical delete) + users (soft delete).
     const releasedKeys = await this.ctx.db.transaction(async (trx) => {
       const links = await trx
@@ -677,11 +651,7 @@ export class IdentityServiceImpl extends Service implements IdentityService {
       return links.map((link) => buildAccountCacheKey(link.platform, link.platform_uid))
     })
 
-    for (const [code, entry] of this.pendingBindCodes) {
-      if (entry.ticket.initiatorUserId === userId) {
-        this.pendingBindCodes.delete(code)
-      }
-    }
+    this.bindCodeStore.revokeForUser(userId)
     for (const key of releasedKeys) {
       this.evictAccountKey(key)
     }
@@ -735,7 +705,7 @@ export class IdentityServiceImpl extends Service implements IdentityService {
     const defaultRank = resolveDefaultMemberRank(
       this.ctx.config.getSnapshot().data.runtime.permissionLevels,
     )
-    const now = Date.now()
+    const now = this.now()
 
     const user = await this.ctx.db.transaction(async (trx) => {
       const existing = await this.selectActiveAccountWithExecutor(
@@ -814,13 +784,86 @@ export class IdentityServiceImpl extends Service implements IdentityService {
     return mapUserRow(winner)
   }
 
-  private async assertActiveInitiatorInTx(
+  private async assertCanUnlinkIdentityInTx(
+    trx: typeof this.ctx.db.kysely,
+    existing: { readonly user_id: string; readonly level: number },
+    platform: string,
+    platformUid: string,
+    memberRank: number,
+    options?: UnlinkPlatformOptions,
+  ): Promise<void> {
+    if (options?.expectedUserId !== undefined && existing.user_id !== options.expectedUserId) {
+      throw new SessionUserError({
+        code: IdentityErrorCode.UNLINK_FORBIDDEN,
+        domain: ErrorDomain.PERM,
+        message: 'Operator cannot unlink a platform identity owned by another user',
+        httpStatus: HTTP_STATUS_FORBIDDEN,
+        userMessageKey: 'runtime.identity.unlinkForbidden',
+        details: { platform, expectedUserId: options.expectedUserId },
+      })
+    }
+
+    const linkedRows = await trx
+      .selectFrom('identities')
+      .select('platform')
+      .where('user_id', '=', existing.user_id)
+      .execute()
+    if (linkedRows.length > 1) return
+
+    const isPrivileged = existing.level > memberRank
+    throw new SessionUserError({
+      code: isPrivileged
+        ? IdentityErrorCode.UNLINK_LAST_PRIVILEGED
+        : IdentityErrorCode.UNLINK_LAST_IDENTITY,
+      domain: ErrorDomain.PERM,
+      message: 'Refusing to unlink the final remaining platform identity of a user',
+      httpStatus: HTTP_STATUS_CONFLICT,
+      userMessageKey: 'runtime.identity.unlinkLastIdentity',
+      details: { userId: existing.user_id, platform, platformUid },
+    })
+  }
+
+  private async unlinkPlatformInTx(
+    platform: string,
+    platformUid: string,
+    memberRank: number,
+    options?: UnlinkPlatformOptions,
+  ): Promise<UserId | null> {
+    return this.ctx.db.transaction(async (trx) => {
+      const existing = await trx
+        .selectFrom('identities')
+        .innerJoin('users', 'identities.user_id', 'users.id')
+        .select(['identities.user_id', 'users.level'])
+        .where('identities.platform', '=', platform)
+        .where('identities.platform_uid', '=', platformUid)
+        .where('users.deleted_at', 'is', null)
+        .executeTakeFirst()
+      if (existing === undefined) return null
+
+      await this.assertCanUnlinkIdentityInTx(
+        trx,
+        existing,
+        platform,
+        platformUid,
+        memberRank,
+        options,
+      )
+      await trx
+        .deleteFrom('identities')
+        .where('platform', '=', platform)
+        .where('platform_uid', '=', platformUid)
+        .execute()
+      return asUserId(existing.user_id)
+    })
+  }
+
+  private async selectActiveInitiatorInTx(
     trx: typeof this.ctx.db.kysely,
     initiatorUserId: UserId,
-  ): Promise<void> {
+  ): Promise<RawUserRow> {
     const activeInitiator = await trx
       .selectFrom('users')
-      .select('id')
+      .selectAll()
       .where('id', '=', initiatorUserId)
       .where('deleted_at', 'is', null)
       .executeTakeFirst()
@@ -833,75 +876,144 @@ export class IdentityServiceImpl extends Service implements IdentityService {
         userMessageKey: 'runtime.identity.bindCodeInvalid',
       })
     }
+    return activeInitiator
+  }
+
+  private async assertNoDuplicatePlatformBindInTx(
+    trx: typeof this.ctx.db.kysely,
+    initiatorUserId: UserId,
+    initiatorPlatform: string,
+    targetPlatform: string,
+  ): Promise<void> {
+    const existingPlatformRow =
+      targetPlatform === initiatorPlatform
+        ? { platform: initiatorPlatform }
+        : await trx
+            .selectFrom('identities')
+            .select('platform')
+            .where('user_id', '=', initiatorUserId)
+            .where('platform', '=', targetPlatform)
+            .executeTakeFirst()
+    if (existingPlatformRow === undefined) return
+    throw new SessionUserError({
+      code: IdentityErrorCode.DUPLICATE_PLATFORM,
+      domain: ErrorDomain.PERM,
+      message: `Initiator user already has an identity bound on platform "${targetPlatform}"`,
+      httpStatus: HTTP_STATUS_CONFLICT,
+      userMessageKey: 'runtime.identity.duplicatePlatform',
+      userMessageParams: { platform: targetPlatform },
+      details: { initiatorUserId, platform: targetPlatform },
+    })
   }
 
   private async applyBindRedemptionInTx(
-    initiatorUserId: UserId,
+    consumed: ConsumedBindCode,
     input: RedeemBindCodeInput,
     now: number,
   ): Promise<UserId | null> {
     const memberRank = resolveDefaultMemberRank(
       this.ctx.config.getSnapshot().data.runtime.permissionLevels,
     )
-    const username = input.username ?? input.platformUid
-    const avatarUrl = input.avatarUrl ?? null
 
     return this.ctx.db.transaction(async (trx) => {
-      await this.assertActiveInitiatorInTx(trx, initiatorUserId)
+      const initiator = await this.selectActiveInitiatorInTx(trx, consumed.initiatorUserId)
+      assertInitiatorCanBind(initiator)
 
       const existing = await this.selectActiveAccountWithExecutor(
         trx,
         input.platform,
         input.platformUid,
       )
+      if (existing !== null && existing.id === initiator.id) {
+        throw new SessionUserError({
+          code: IdentityErrorCode.SELF_BIND,
+          domain: ErrorDomain.PERM,
+          message: 'Cannot bind an identity to the same unified user account',
+          httpStatus: HTTP_STATUS_CONFLICT,
+          userMessageKey: 'runtime.identity.selfBind',
+          details: { userId: initiator.id, platform: input.platform },
+        })
+      }
+
+      await this.assertNoDuplicatePlatformBindInTx(
+        trx,
+        consumed.initiatorUserId,
+        consumed.initiatorPlatform,
+        input.platform,
+      )
       if (existing === null) {
-        await trx
-          .insertInto('identities')
-          .values({
-            platform: input.platform,
-            platform_uid: input.platformUid,
-            user_id: initiatorUserId,
-            username,
-            avatar_url: avatarUrl,
-            bound_at: now,
-          })
-          .execute()
+        await this.insertBoundIdentityInTx(trx, consumed.initiatorUserId, input, now)
         return null
       }
-      if (existing.id === initiatorUserId) return null
-      return this.absorbShadowAccountInTx(trx, existing, initiatorUserId, input, memberRank, now)
+      return this.absorbShadowAccountInTx(trx, initiator, existing, input, memberRank, now)
     })
   }
 
-  private async absorbShadowAccountInTx(
+  private async insertBoundIdentityInTx(
     trx: typeof this.ctx.db.kysely,
-    existing: RawUserRow,
-    initiatorUserId: UserId,
+    userId: UserId,
     input: RedeemBindCodeInput,
-    memberRank: number,
     now: number,
-  ): Promise<UserId> {
+  ): Promise<void> {
+    await trx
+      .insertInto('identities')
+      .values({
+        platform: input.platform,
+        platform_uid: input.platformUid,
+        user_id: userId,
+        username: input.username ?? input.platformUid,
+        avatar_url: input.avatarUrl ?? null,
+        bound_at: now,
+      })
+      .execute()
+  }
+
+  private async assertCanAbsorbShadowInTx(
+    trx: typeof this.ctx.db.kysely,
+    initiator: RawUserRow,
+    existing: RawUserRow,
+    memberRank: number,
+  ): Promise<void> {
     const siblingLinks = await trx
       .selectFrom('identities')
       .select('platform')
       .where('user_id', '=', existing.id)
       .execute()
 
-    if (existing.level > memberRank || siblingLinks.length > 1) {
-      throw new SessionUserError({
-        code: IdentityErrorCode.MERGE_CONFLICT,
-        domain: ErrorDomain.PERM,
-        message: 'Cannot silently merge a privileged or multi-platform account',
-        httpStatus: HTTP_STATUS_CONFLICT,
-        userMessageKey: 'runtime.identity.mergeConflict',
-        details: { existingUserId: existing.id, initiatorUserId },
-      })
-    }
+    const isPrivilegeEscalation = existing.level > initiator.level || existing.level > memberRank
+    const isMultiPlatform = siblingLinks.length > 1
+    const isRestrictedConsumer = isRestrictedAccount(existing)
+    if (!isPrivilegeEscalation && !isMultiPlatform && !isRestrictedConsumer) return
+
+    throw new SessionUserError({
+      code: IdentityErrorCode.MERGE_CONFLICT,
+      domain: ErrorDomain.PERM,
+      message: 'Cannot silently merge a higher-privilege, multi-platform, or restricted account',
+      httpStatus: HTTP_STATUS_CONFLICT,
+      userMessageKey: 'runtime.identity.mergeConflict',
+      details: {
+        existingUserId: existing.id,
+        existingLevel: existing.level,
+        initiatorUserId: initiator.id,
+        initiatorLevel: initiator.level,
+      },
+    })
+  }
+
+  private async absorbShadowAccountInTx(
+    trx: typeof this.ctx.db.kysely,
+    initiator: RawUserRow,
+    existing: RawUserRow,
+    input: RedeemBindCodeInput,
+    memberRank: number,
+    now: number,
+  ): Promise<UserId> {
+    await this.assertCanAbsorbShadowInTx(trx, initiator, existing, memberRank)
 
     await trx
       .updateTable('identities')
       .set({
-        user_id: initiatorUserId,
+        user_id: initiator.id,
         username: input.username ?? input.platformUid,
         avatar_url: input.avatarUrl ?? null,
         bound_at: now,
@@ -1088,49 +1200,8 @@ export class IdentityServiceImpl extends Service implements IdentityService {
     this.evictUserCache(asUserId(key))
   }
 
-  private assertNotBindLocked(attemptKey: string, now: number): void {
-    const state = this.failedBindAttempts.get(attemptKey)
-    if (state === undefined) return
-    if (state.lockedUntil > now) {
-      throw new SessionUserError({
-        code: IdentityErrorCode.BIND_RATE_LIMITED,
-        domain: ErrorDomain.PERM,
-        message: 'Too many failed bind attempts; temporarily locked',
-        httpStatus: HTTP_STATUS_TOO_MANY_REQUESTS,
-        userMessageKey: 'runtime.identity.bindRateLimited',
-        userMessageParams: { retryAfterMs: state.lockedUntil - now },
-        details: { attemptKey, lockedUntil: state.lockedUntil },
-      })
-    }
-    if (state.lockedUntil > 0 && state.lockedUntil <= now) {
-      this.failedBindAttempts.delete(attemptKey)
-    }
-  }
-
-  private recordFailedBindAttempt(attemptKey: string, now: number): void {
-    const state = this.failedBindAttempts.get(attemptKey) ?? { count: 0, lockedUntil: 0 }
-    state.count += 1
-    if (state.count >= MAX_FAILED_BIND_ATTEMPTS) {
-      state.lockedUntil = now + BIND_LOCKOUT_DURATION_MS
-      this.ctx
-        .logger(IDENTITY_LOGGER_SCOPE)
-        .warn(
-          { attemptKey, failedAttempts: state.count },
-          'bind code brute-force lockout triggered',
-        )
-    }
-    this.failedBindAttempts.set(attemptKey, state)
-  }
-
-  private sweepExpiredBindState(now: number): void {
-    for (const [code, entry] of this.pendingBindCodes) {
-      if (entry.ticket.expiresAt <= now) this.pendingBindCodes.delete(code)
-    }
-    for (const [key, state] of this.failedBindAttempts) {
-      if (state.lockedUntil > 0 && state.lockedUntil <= now) {
-        this.failedBindAttempts.delete(key)
-      }
-    }
+  private now(): number {
+    return this.options.now?.() ?? Date.now()
   }
 
   private readRuntimeIdentityConfig(): RuntimeIdentityConfigExtension['identity'] {
@@ -1145,28 +1216,22 @@ export class IdentityServiceImpl extends Service implements IdentityService {
     )
   }
 
-  private resolvePositiveNumber(candidate: number | undefined, fallback: number): number {
-    if (candidate === undefined || !Number.isFinite(candidate)) return fallback
-    const truncated = Math.trunc(candidate)
-    return truncated >= 1 ? truncated : fallback
-  }
-
   private resolveCacheMaxSize(): number {
-    return this.resolvePositiveNumber(
+    return resolvePositiveInteger(
       this.readRuntimeIdentityConfig()?.cacheMaxSize ?? this.options.cacheMaxSize,
       DEFAULT_CACHE_MAX_SIZE,
     )
   }
 
   private resolveCacheTtlMs(): number {
-    return this.resolvePositiveNumber(
+    return resolvePositiveInteger(
       this.readRuntimeIdentityConfig()?.cacheTtlMs ?? this.options.cacheTtlMs,
       DEFAULT_CACHE_TTL_MS,
     )
   }
 
   private resolveBindCodeTtlMs(): number {
-    return this.resolvePositiveNumber(
+    return resolvePositiveInteger(
       this.readRuntimeIdentityConfig()?.bindCodeTtlMs ?? this.options.bindCodeTtlMs,
       DEFAULT_BIND_CODE_TTL_MS,
     )

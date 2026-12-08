@@ -192,10 +192,14 @@ export interface BotAgentFusionApi {
   ): Disposable
   /** Subscribe to a session's single-source `StreamHub` event stream bound to caller `ctx.effect`. */
   projectStream(sessionId: string, subscriber: StreamSubscriber): Disposable
-  /** Read a non-destructive snapshot of buffered ambient messages for a channel. */
-  getAmbientSnapshot(platform: string, channelId: string): readonly AmbientMessageEntry[]
-  /** Clear all buffered ambient messages and consume cursors for a channel. */
-  clearAmbientBuffer(platform: string, channelId: string): void
+  /** Read a non-destructive snapshot of buffered ambient messages for a channel or thread. */
+  getAmbientSnapshot(
+    platform: string,
+    channelId: string,
+    threadId?: string,
+  ): readonly AmbientMessageEntry[]
+  /** Clear all buffered ambient messages and consume cursors for a channel or thread. */
+  clearAmbientBuffer(platform: string, channelId: string, threadId?: string): void
 }
 
 interface PendingFusionMessage {
@@ -606,13 +610,17 @@ export class BotAgentFusionService extends Service implements BotAgentFusionApi 
   }
 
   /** @inheritdoc */
-  getAmbientSnapshot(platform: string, channelId: string): readonly AmbientMessageEntry[] {
-    return this.ambientBuffer.getSnapshot(platform, channelId)
+  getAmbientSnapshot(
+    platform: string,
+    channelId: string,
+    threadId?: string,
+  ): readonly AmbientMessageEntry[] {
+    return this.ambientBuffer.getSnapshot(platform, channelId, undefined, threadId)
   }
 
   /** @inheritdoc */
-  clearAmbientBuffer(platform: string, channelId: string): void {
-    this.ambientBuffer.clearChannel(platform, channelId)
+  clearAmbientBuffer(platform: string, channelId: string, threadId?: string): void {
+    this.ambientBuffer.clearChannel(platform, channelId, threadId)
   }
 
   private mountGuardToolsAndBridgeLayer(): Disposable {
@@ -701,10 +709,16 @@ export class BotAgentFusionService extends Service implements BotAgentFusionApi 
         event.target.channelId,
         event.message.id,
         event.message.text,
+        event.target.threadId,
       )
     })
     const offDeleted = this.serviceCtx.on(MESSAGE_DELETED_EVENT, (event: MessageDeletedEvent) => {
-      this.ambientBuffer.deleteMessage(event.platform, event.target.channelId, event.messageId)
+      this.ambientBuffer.deleteMessage(
+        event.platform,
+        event.target.channelId,
+        event.messageId,
+        event.target.threadId,
+      )
     })
     const offPre = this.serviceCtx.runtime.middleware(
       (session, next) => this.handleAmbientPreprocess(session, next),
@@ -777,14 +791,19 @@ export class BotAgentFusionService extends Service implements BotAgentFusionApi 
     if (!session.isDirect) {
       const profile = this.resolveProfileForTarget(session.target)
       if (profile.ambientBufferEnabled) {
-        this.ambientBuffer.record(session.platform, session.channelId, {
-          messageId: session.messageId,
-          userId: session.userId,
-          displayName: session.principal.displayName,
-          role: session.principal.levelId,
-          text: session.text,
-          timestamp: session.timestamp,
-        })
+        this.ambientBuffer.record(
+          session.platform,
+          session.channelId,
+          {
+            messageId: session.messageId,
+            userId: session.userId,
+            displayName: session.principal.displayName,
+            role: session.principal.levelId,
+            text: session.text,
+            timestamp: session.timestamp,
+          },
+          session.target.threadId,
+        )
       }
     }
     return next()
@@ -991,6 +1010,7 @@ export class BotAgentFusionService extends Service implements BotAgentFusionApi 
     const excludedIds = new Set(items.map((item) => item.message.messageId))
     return this.ambientBuffer.consume(latest.target.platform, latest.target.channelId, {
       consumerKey: conversationKey,
+      threadId: latest.target.threadId,
       excludeMessageIds: excludedIds,
       maxMessages: latest.profile.ambientMaxMessages,
     })

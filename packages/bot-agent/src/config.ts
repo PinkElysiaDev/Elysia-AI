@@ -385,6 +385,9 @@ export function isChannelDelegated(
  * Resolve the complete, frozen {@link ChannelFusionProfile} for `target` by merging
  * optional channel overrides over global {@link BotAgentFusionConfig} defaults.
  *
+ * Native thread targets (`target.threadId` non-empty) default to `thread_isolated`
+ * unless an explicit `override.routingMode` is configured.
+ *
  * @param target - Persistent target channel.
  * @param config - Active parsed global fusion configuration.
  * @param override - Optional channel-specific override attached via `attachChannel()`.
@@ -398,9 +401,13 @@ export function resolveChannelFusionProfile(
   const mode = isChannelDelegated(target, config, override)
     ? FusionOrchestrationMode.DELEGATED
     : FusionOrchestrationMode.STANDARD
+  const hasNativeThread = target.threadId !== undefined && target.threadId.length > 0
+  const fallbackRoutingMode = hasNativeThread
+    ? ConversationRouteMode.THREAD_ISOLATED
+    : config.defaultRoutingMode
   const routingMode = target.isDirect
     ? ConversationRouteMode.DIRECT
-    : (override?.routingMode ?? config.defaultRoutingMode)
+    : (override?.routingMode ?? fallbackRoutingMode)
 
   return Object.freeze({
     target: Object.freeze({ ...target }),

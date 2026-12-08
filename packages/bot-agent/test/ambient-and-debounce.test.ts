@@ -724,6 +724,54 @@ describe('AmbientBuffer (ring capacity, TTL, truncation, redaction, cursor & rec
     const nextConsume = buffer.consume('onebot', 'g-1', { consumerKey: 'ch:onebot:bot-1:g-1' })
     expect(nextConsume.map((item) => item.messageId)).toEqual(['chat-5'])
   })
+
+  it('isolates sibling threads and parent channels in AmbientBuffer and auto-routes native threads', () => {
+    const buffer = createAmbientBuffer({ now: () => BASE_TIME_MS })
+    const makeEntry = (messageId: string, text: string, offsetMs: number) => ({
+      messageId,
+      userId: `u-${messageId}`,
+      displayName: 'User',
+      role: 'member',
+      text,
+      timestamp: BASE_TIME_MS + offsetMs,
+    })
+    buffer.record('discord', 'parent-ch', makeEntry('m-parent', 'parent chatter', 0))
+    buffer.record('discord', 'parent-ch', makeEntry('m-alpha', 'private alpha', 10), 'thread-alpha')
+    buffer.record('discord', 'parent-ch', makeEntry('m-beta', 'beta topic', 20), 'thread-beta')
+
+    expect(buffer.getSnapshot('discord', 'parent-ch').map((e) => e.messageId)).toEqual(['m-parent'])
+    const betaRead = buffer.consume('discord', 'parent-ch', { threadId: 'thread-beta' })
+    expect(betaRead.map((e) => e.text)).toEqual(['beta topic'])
+    expect(buffer.updateMessage('discord', 'parent-ch', 'm-alpha', 'edited', 'thread-beta')).toBe(
+      false,
+    )
+    expect(buffer.updateMessage('discord', 'parent-ch', 'm-alpha', 'edited', 'thread-alpha')).toBe(
+      true,
+    )
+    expect(buffer.getSnapshot('discord', 'parent-ch', undefined, 'thread-alpha')[0]?.text).toBe(
+      'edited',
+    )
+    expect(buffer.deleteMessage('discord', 'parent-ch', 'm-alpha', 'thread-alpha')).toBe(true)
+    expect(buffer.getSnapshot('discord', 'parent-ch', undefined, 'thread-alpha')).toHaveLength(0)
+
+    const defaultCfg = parseBotAgentFusionConfig()
+    const target: ChannelTarget = {
+      platform: 'discord',
+      botId: 'b-1',
+      channelId: 'parent-ch',
+      threadId: 'thread-alpha',
+      isDirect: false,
+    }
+    expect(resolveChannelFusionProfile(target, defaultCfg).routingMode).toBe(
+      ConversationRouteMode.THREAD_ISOLATED,
+    )
+    expect(
+      resolveChannelFusionProfile(target, defaultCfg, {
+        target,
+        routingMode: ConversationRouteMode.CHANNEL_SHARED,
+      }).routingMode,
+    ).toBe(ConversationRouteMode.CHANNEL_SHARED)
+  })
 })
 
 describe('MessageCoalescer (fake timers, maxCoalesceWaitMs & fault isolation)', () => {

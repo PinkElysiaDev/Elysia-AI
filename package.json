@@ -21,7 +21,11 @@
   "devDependencies": {
     "@biomejs/biome": "^2.6.10",
     "@elysia-ai/adapter-bililive": "workspace:*",
+    "@elysia-ai/adapter-discord": "workspace:*",
+    "@elysia-ai/adapter-lark": "workspace:*",
     "@elysia-ai/adapter-onebot": "workspace:*",
+    "@elysia-ai/adapter-satori": "workspace:*",
+    "@elysia-ai/adapter-telegram": "workspace:*",
     "@elysia-ai/agent": "workspace:*",
     "@elysia-ai/bot-agent": "workspace:*",
     "@elysia-ai/cli": "workspace:*",

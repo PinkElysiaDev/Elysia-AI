@@ -16,6 +16,17 @@ import type { InboundSession } from './runtime/session.ts'
 import type { SchedulerService } from './scheduler/service.ts'
 
 export {
+  ADMIN_OPS_CAPABILITY,
+  ADMIN_OPS_COMMAND_NAME,
+  type AdminOpsCapability,
+  type AdminOpsCommandDeps,
+  type AdminOpsCommandName,
+  BindCommandArgsSchema,
+  ClaimCommandArgsSchema,
+  registerAdminOpsCommands,
+  UnbindCommandArgsSchema,
+} from './commands/admin-ops.ts'
+export {
   type CommandArgFieldDescriptor,
   type CommandArgIssue,
   CommandArgKind,
@@ -117,7 +128,25 @@ export {
   type ResolveLocaleInput,
 } from './i18n/service.ts'
 export {
+  BIND_CODE_ALPHABET,
+  BIND_CODE_GROUP_SIZE,
+  BIND_CODE_RAW_LENGTH,
+  BindCodeErrorCode,
+  BindCodeStore,
+  type BindCodeStoreOptions,
   type BindCodeTicket,
+  type BindLockoutEvent,
+  type BindLockoutStatus,
+  type ConsumeBindCodeInput,
+  type ConsumedBindCode,
+  DEFAULT_BIND_CODE_TTL_MS,
+  DEFAULT_BIND_LOCKOUT_DURATION_MS,
+  DEFAULT_MAX_FAILED_BIND_ATTEMPTS,
+  generateBindCode,
+  type IssueBindCodeInput,
+  normalizeBindCode,
+} from './identity/bind-code.ts'
+export {
   IdentityErrorCode,
   type IdentityLinkRecord,
   type IdentityService,
@@ -128,6 +157,7 @@ export {
   type RedeemBindCodeInput,
   type RedeemBindCodeResult,
   type ResolveOrCreateAccountInput,
+  type UnlinkPlatformOptions,
   UserFlag,
   type UserRecord,
 } from './identity/service.ts'

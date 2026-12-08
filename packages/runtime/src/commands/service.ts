@@ -29,7 +29,6 @@ import type { FilterService } from '../filters/service.ts'
 import type { I18nService } from '../i18n/service.ts'
 import type { IdentityService, Principal } from '../identity/service.ts'
 import {
-  DefaultTier,
   PermissionErrorCode,
   type PermissionLevelDef,
   type PermissionScope,
@@ -37,6 +36,7 @@ import {
 } from '../permissions/service.ts'
 import { handled, MiddlewareOrder, type RuntimeService } from '../runtime/service.ts'
 import type { InboundSession } from '../runtime/session.ts'
+import { registerAdminOpsCommands } from './admin-ops.ts'
 import { formatCommandUsage, parseCommandArgs, resolveCommandArgs } from './args.ts'
 import {
   type CommandToken,
@@ -45,11 +45,9 @@ import {
 } from './tokenizer.ts'
 
 const COMMANDS_SERVICE_KEY = 'commands' as const
-const IDENTITY_SERVICE_KEY = 'identity' as const
 const COMMANDS_LOGGER_SCOPE = 'commands'
 const COMMANDS_EFFECT_LABEL = 'commands:lifecycle'
 const PROTOCOL_INTERACTION_EVENT = 'protocol/interaction' as const
-const CLAIM_CHANNEL_CAPABILITY = 'runtime.channel.claim'
 const DEFAULT_COMMAND_PREFIX = '/'
 const DEFAULT_FUZZY_MAX_DISTANCE = 2
 const MIN_FUZZY_DISTANCE = 1
@@ -79,9 +77,6 @@ const BUILTIN_I18N_ZH: Readonly<Record<string, unknown>> = Object.freeze({
       helpHeader: '可用指令列表：',
       statusSummary:
         '运行状态：在线 Bot {onlineBots}/{totalBots}，已注册指令 {commands} 个，暴露工具 {tools} 个。',
-      claimed: '已将当前频道绑定给当前 Bot（primary-bot）。',
-      unclaimed: '已释放当前频道的主响应 Bot 绑定。',
-      claimDirectUnsupported: '私聊会话无需执行频道认领操作。',
     },
   },
   perm: {
@@ -101,9 +96,6 @@ const BUILTIN_I18N_EN: Readonly<Record<string, unknown>> = Object.freeze({
       helpHeader: 'Available commands:',
       statusSummary:
         'Status: {onlineBots}/{totalBots} bots online, {commands} commands registered, {tools} tools exposed.',
-      claimed: 'This channel is now claimed by the current bot (primary-bot).',
-      unclaimed: 'Channel ownership has been released (inherit).',
-      claimDirectUnsupported: 'Channel claiming is not applicable in direct messages.',
     },
   },
   perm: {
@@ -317,6 +309,7 @@ interface CommandDependencyServices {
   readonly filters: FilterService
   readonly i18n: I18nService
   readonly protocol: ProtocolService
+  readonly identity: IdentityService
 }
 
 interface RegisteredCommand {
@@ -619,6 +612,7 @@ export class CommandServiceImpl extends Service implements CommandService {
     'filters',
     'i18n',
     'protocol',
+    'identity',
   ] as const
 
   private readonly serviceCtx: Context
@@ -642,7 +636,7 @@ export class CommandServiceImpl extends Service implements CommandService {
 
   /**
    * Mount built-in i18n messages, command/fallback middlewares, native slash interaction
-   * handling, and core `/help`, `/status`, `/claim`, `/unclaim` commands.
+   * handling, and core `/help`, `/status`, `/bind`, `/unbind`, `/claim`, `/unclaim` commands.
    */
   async [Service.init](): Promise<void> {
     this.serviceCtx.effect(() => {
@@ -650,14 +644,16 @@ export class CommandServiceImpl extends Service implements CommandService {
       const disposers: Disposable[] = [
         deps.i18n.define('zh-CN', BUILTIN_I18N_ZH),
         deps.i18n.define('en', BUILTIN_I18N_EN),
-        deps.permissions.registerCapability({
-          id: CLAIM_CHANNEL_CAPABILITY,
-          description: 'Claim or unclaim exclusive bot ownership for a channel',
-          defaultTier: DefaultTier.ADMIN,
-        }),
         ...this.mountCommandMiddlewares(deps.runtime),
         this.mountSlashInteractionListener(),
         ...this.registerBuiltInCommands(),
+        registerAdminOpsCommands({
+          commands: this,
+          identity: deps.identity,
+          runtime: deps.runtime,
+          permissions: deps.permissions,
+          i18n: deps.i18n,
+        }),
       ]
 
       return () => {
@@ -1465,12 +1461,9 @@ export class CommandServiceImpl extends Service implements CommandService {
   }
 
   private async resolveSlashPrincipal(event: InteractionEvent): Promise<Principal> {
-    const identity = this.serviceCtx.get(IDENTITY_SERVICE_KEY, true) as IdentityService | undefined
-    const account =
-      identity !== undefined
-        ? await identity.resolveAccount(event.platform, event.author.user.id)
-        : null
-    const levels = this.getDeps().permissions.listLevels()
+    const deps = this.getDeps()
+    const account = await deps.identity.resolveAccount(event.platform, event.author.user.id)
+    const levels = deps.permissions.listLevels()
     const level = account?.level ?? resolveSlashGuestRank(levels)
     const levelId = resolveLevelIdForRank(level, levels)
 
@@ -1535,14 +1528,6 @@ export class CommandServiceImpl extends Service implements CommandService {
         .describe('Optional command name to inspect')
         .meta({ positional: 0, rest: true }),
     })
-    const claimSchema = z.object({
-      botId: z
-        .string()
-        .min(1)
-        .optional()
-        .describe('Optional target botId to claim this channel')
-        .meta({ positional: 0 }),
-    })
 
     return [
       this.register({
@@ -1557,19 +1542,6 @@ export class CommandServiceImpl extends Service implements CommandService {
         aliases: ['状态'],
         description: 'Show runtime bot, command, and exposed tool status',
         handler: (inv) => this.handleStatusCommand(inv),
-      }),
-      this.register({
-        name: 'claim',
-        description: 'Claim this channel exclusively for a bot (primary-bot)',
-        args: claimSchema,
-        requiredCapabilities: [CLAIM_CHANNEL_CAPABILITY],
-        handler: async (inv) => this.handleClaimCommand(inv, true, inv.args.botId),
-      }),
-      this.register({
-        name: 'unclaim',
-        description: 'Release exclusive bot ownership for this channel (inherit)',
-        requiredCapabilities: [CLAIM_CHANNEL_CAPABILITY],
-        handler: async (inv) => this.handleClaimCommand(inv, false),
       }),
     ]
   }
@@ -1630,26 +1602,5 @@ export class CommandServiceImpl extends Service implements CommandService {
       commands: this.commandsByName.size,
       tools: this.exposedToolNames.size,
     })
-  }
-
-  private async handleClaimCommand(
-    inv: CommandInvocationContext<unknown>,
-    isClaim: boolean,
-    targetBotId?: string,
-  ): Promise<string> {
-    if (inv.target.isDirect) {
-      return inv.t('runtime.command.claimDirectUnsupported')
-    }
-    const routing = this.getDeps().runtime.routing
-    if (isClaim) {
-      await routing.claim(
-        inv.target.platform,
-        inv.target.channelId,
-        targetBotId ?? inv.target.botId,
-      )
-      return inv.t('runtime.command.claimed')
-    }
-    await routing.unclaim(inv.target.platform, inv.target.channelId)
-    return inv.t('runtime.command.unclaimed')
   }
 }

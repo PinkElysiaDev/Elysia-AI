@@ -68,6 +68,8 @@ export interface AmbientBufferOptions {
 export interface AmbientConsumeOptions {
   /** Logical consumer cursor key (typically `conversationKey`; defaults to channel-wide cursor). */
   readonly consumerKey?: string
+  /** Optional native thread identifier isolating sibling threads under the same parent channel. */
+  readonly threadId?: string
   /** Message IDs to exclude from the returned batch (e.g. the triggering user turn itself). */
   readonly excludeMessageIds?: ReadonlySet<string>
   /** Optional per-channel cap narrowing how many unread entries to return. */
@@ -93,8 +95,12 @@ function normalizePositiveInt(value: number | undefined, fallback: number): numb
   return truncated >= 1 ? truncated : fallback
 }
 
-function buildChannelKey(platform: string, channelId: string): string {
-  return `${encodeURIComponent(platform)}${CHANNEL_KEY_DELIMITER}${encodeURIComponent(channelId)}`
+function buildChannelKey(platform: string, channelId: string, threadId?: string): string {
+  const baseKey = `${encodeURIComponent(platform)}${CHANNEL_KEY_DELIMITER}${encodeURIComponent(channelId)}`
+  if (threadId !== undefined && threadId.length > 0) {
+    return `${baseKey}${CHANNEL_KEY_DELIMITER}${encodeURIComponent(threadId)}`
+  }
+  return baseKey
 }
 
 function truncatePreservingSurrogates(text: string, maxChars: number): string {
@@ -175,12 +181,14 @@ export class AmbientBuffer {
    * @param platform - Platform identifier.
    * @param channelId - Channel or group identifier.
    * @param rawEntry - Raw ambient entry metadata and plain text.
+   * @param threadId - Optional native thread identifier isolating sibling threads.
    * @returns Stored sanitized {@link AmbientMessageEntry}, or `null` if text was empty.
    */
   record(
     platform: string,
     channelId: string,
     rawEntry: AmbientMessageEntry,
+    threadId?: string,
   ): AmbientMessageEntry | null {
     const sanitizedText = sanitizeAmbientText(
       rawEntry.text,
@@ -201,7 +209,7 @@ export class AmbientBuffer {
       timestamp: rawEntry.timestamp,
     })
 
-    const state = this.#getOrCreateChannelState(buildChannelKey(platform, channelId))
+    const state = this.#getOrCreateChannelState(buildChannelKey(platform, channelId, threadId))
     this.#pruneExpiredItems(state, nowMs)
     this.#upsertRingItem(state, sanitizedEntry)
     return sanitizedEntry
@@ -215,6 +223,7 @@ export class AmbientBuffer {
    * @param channelId - Channel or group identifier.
    * @param messageId - Platform message ID that was edited.
    * @param updatedText - New plain-text content of the message.
+   * @param threadId - Optional native thread identifier isolating sibling threads.
    * @returns `true` if a matching buffered entry was updated.
    */
   updateMessage(
@@ -222,8 +231,9 @@ export class AmbientBuffer {
     channelId: string,
     messageId: string,
     updatedText: string,
+    threadId?: string,
   ): boolean {
-    const state = this.#channels.get(buildChannelKey(platform, channelId))
+    const state = this.#channels.get(buildChannelKey(platform, channelId, threadId))
     if (state === undefined) return false
 
     const target = state.items.find((item) => item.entry.messageId === messageId)
@@ -231,7 +241,7 @@ export class AmbientBuffer {
 
     const sanitizedText = sanitizeAmbientText(updatedText, this.#maxCharsPerMessage, this.#redactor)
     if (sanitizedText.length === 0) {
-      return this.deleteMessage(platform, channelId, messageId)
+      return this.deleteMessage(platform, channelId, messageId, threadId)
     }
     target.entry = Object.freeze({ ...target.entry, text: sanitizedText })
     return true
@@ -244,10 +254,16 @@ export class AmbientBuffer {
    * @param platform - Platform identifier.
    * @param channelId - Channel or group identifier.
    * @param messageId - Platform message ID that was deleted or recalled.
+   * @param threadId - Optional native thread identifier isolating sibling threads.
    * @returns `true` if a matching buffered entry was removed.
    */
-  deleteMessage(platform: string, channelId: string, messageId: string): boolean {
-    const state = this.#channels.get(buildChannelKey(platform, channelId))
+  deleteMessage(
+    platform: string,
+    channelId: string,
+    messageId: string,
+    threadId?: string,
+  ): boolean {
+    const state = this.#channels.get(buildChannelKey(platform, channelId, threadId))
     if (state === undefined) return false
 
     const idx = state.items.findIndex((item) => item.entry.messageId === messageId)
@@ -262,7 +278,7 @@ export class AmbientBuffer {
    *
    * @param platform - Platform identifier.
    * @param channelId - Channel or group identifier.
-   * @param options - Optional consumer key, excluded trigger message IDs, cap, and clock.
+   * @param options - Optional consumer key, thread ID, excluded trigger message IDs, cap, and clock.
    * @returns Frozen chronological list of newly consumed {@link AmbientMessageEntry} items.
    */
   consume(
@@ -270,7 +286,7 @@ export class AmbientBuffer {
     channelId: string,
     options?: AmbientConsumeOptions,
   ): readonly AmbientMessageEntry[] {
-    const key = buildChannelKey(platform, channelId)
+    const key = buildChannelKey(platform, channelId, options?.threadId)
     const state = this.#touchChannelState(key)
     if (state === undefined) return Object.freeze([])
 
@@ -301,10 +317,16 @@ export class AmbientBuffer {
    * @param platform - Platform identifier.
    * @param channelId - Channel or group identifier.
    * @param now - Optional explicit clock timestamp overriding the buffer's clock.
+   * @param threadId - Optional native thread identifier isolating sibling threads.
    * @returns Frozen chronological snapshot of buffered {@link AmbientMessageEntry} items.
    */
-  getSnapshot(platform: string, channelId: string, now?: number): readonly AmbientMessageEntry[] {
-    const state = this.#channels.get(buildChannelKey(platform, channelId))
+  getSnapshot(
+    platform: string,
+    channelId: string,
+    now?: number,
+    threadId?: string,
+  ): readonly AmbientMessageEntry[] {
+    const state = this.#channels.get(buildChannelKey(platform, channelId, threadId))
     if (state === undefined) return Object.freeze([])
 
     this.#pruneExpiredItems(state, now ?? this.#now())
@@ -312,13 +334,14 @@ export class AmbientBuffer {
   }
 
   /**
-   * Clear all buffered entries and consume cursors for a single channel.
+   * Clear all buffered entries and consume cursors for a single channel or thread.
    *
    * @param platform - Platform identifier.
    * @param channelId - Channel or group identifier.
+   * @param threadId - Optional native thread identifier isolating sibling threads.
    */
-  clearChannel(platform: string, channelId: string): void {
-    this.#channels.delete(buildChannelKey(platform, channelId))
+  clearChannel(platform: string, channelId: string, threadId?: string): void {
+    this.#channels.delete(buildChannelKey(platform, channelId, threadId))
   }
 
   /**

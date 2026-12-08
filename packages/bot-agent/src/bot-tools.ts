@@ -443,7 +443,12 @@ async function fetchPlatformOrAmbientHistory(
     return { source: 'platform_history', items }
   }
 
-  const snapshot = options.ambientBuffer.getSnapshot(target.platform, target.channelId)
+  const snapshot = options.ambientBuffer.getSnapshot(
+    target.platform,
+    target.channelId,
+    undefined,
+    target.threadId,
+  )
   const items = snapshot.slice(-input.limit).map((entry) => ({
     id: entry.messageId,
     author: entry.displayName,

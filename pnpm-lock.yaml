@@ -19,9 +19,21 @@ importers:
       '@elysia-ai/adapter-bililive':
         specifier: workspace:*
         version: link:plugins/adapter-bililive
+      '@elysia-ai/adapter-discord':
+        specifier: workspace:*
+        version: link:plugins/adapter-discord
+      '@elysia-ai/adapter-lark':
+        specifier: workspace:*
+        version: link:plugins/adapter-lark
       '@elysia-ai/adapter-onebot':
         specifier: workspace:*
         version: link:plugins/adapter-onebot
+      '@elysia-ai/adapter-satori':
+        specifier: workspace:*
+        version: link:plugins/adapter-satori
+      '@elysia-ai/adapter-telegram':
+        specifier: workspace:*
+        version: link:plugins/adapter-telegram
       '@elysia-ai/agent':
         specifier: workspace:*
         version: link:packages/agent
@@ -361,6 +373,44 @@ importers:
         specifier: ^8.18.2
         version: 8.18.2
 
+  plugins/adapter-discord:
+    dependencies:
+      '@elysia-ai/kernel':
+        specifier: workspace:*
+        version: link:../../packages/kernel
+      '@elysia-ai/protocol':
+        specifier: workspace:*
+        version: link:../../packages/protocol
+      ws:
+        specifier: ^8.23.1
+        version: 8.23.1
+      zod:
+        specifier: ^4.6.7
+        version: 4.6.7
+    devDependencies:
+      '@types/ws':
+        specifier: ^8.18.2
+        version: 8.18.2
+
+  plugins/adapter-lark:
+    dependencies:
+      '@elysia-ai/kernel':
+        specifier: workspace:*
+        version: link:../../packages/kernel
+      '@elysia-ai/protocol':
+        specifier: workspace:*
+        version: link:../../packages/protocol
+      ws:
+        specifier: ^8.23.1
+        version: 8.23.1
+      zod:
+        specifier: ^4.6.7
+        version: 4.6.7
+    devDependencies:
+      '@types/ws':
+        specifier: ^8.18.2
+        version: 8.18.2
+
   plugins/adapter-onebot:
     dependencies:
       '@elysia-ai/kernel':
@@ -379,6 +429,30 @@ importers:
       '@types/ws':
         specifier: ^8.18.2
         version: 8.18.2
+
+  plugins/adapter-satori:
+    dependencies:
+      '@elysia-ai/kernel':
+        specifier: workspace:*
+        version: link:../../packages/kernel
+      '@elysia-ai/protocol':
+        specifier: workspace:*
+        version: link:../../packages/protocol
+      zod:
+        specifier: ^4.6.7
+        version: 4.6.7
+
+  plugins/adapter-telegram:
+    dependencies:
+      '@elysia-ai/kernel':
+        specifier: workspace:*
+        version: link:../../packages/kernel
+      '@elysia-ai/protocol':
+        specifier: workspace:*
+        version: link:../../packages/protocol
+      zod:
+        specifier: ^4.6.7
+        version: 4.6.7
 
   plugins/llm-anthropic:
     dependencies:
