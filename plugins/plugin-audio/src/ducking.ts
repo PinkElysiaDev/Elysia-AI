@@ -170,8 +170,10 @@ export class AutoDuckingController {
    */
   onVoiceEnd(): void {
     if (this.isDisposed) return
+    const wasVoiceActive = this.isVoiceActiveFlag
     this.isVoiceActiveFlag = false
     if (this.phase !== DuckingPhase.DUCKED) return
+    if (!wasVoiceActive && this.releaseTimer !== null) return
 
     this.clearReleaseTimer()
     const delayMs = this.duckingConfig.releaseDelayMs

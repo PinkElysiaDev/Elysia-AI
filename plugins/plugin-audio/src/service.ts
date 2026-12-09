@@ -2,19 +2,22 @@
  * Dual-bus native audio service (`AudioService` / `ctx.audio`) for `@elysia-ai/plugin-audio`.
  *
  * Manages isolated `music` and `voice` buses over a managed or attached C++ audio
- * executor, smooth Auto-Ducking, strict `file://` allowlist path validation, pure
- * in-memory 30Hz level fan-out (`subscribeLevels`), and optional soft-probed WebUI
- * integration using `broadcastVolatile('audio.levels', frame)` without touching the
- * ordered control-plane ring buffer.
+ * executor, smooth Auto-Ducking with generation-fenced race protection, DNS-pinning
+ * SSRF-safe HTTP(S) audio bridging into a controlled local cache directory, strict
+ * `file://` allowlist path validation, pure in-memory 30Hz level fan-out
+ * (`subscribeLevels`), and optional soft-probed WebUI integration using
+ * `broadcastVolatile('audio.levels', frame)` without touching the ordered ring buffer.
  */
 
 import { randomBytes } from 'node:crypto'
+import path from 'node:path'
 import {
   type Context,
   type Disposable,
   definePlugin,
   ElysiaError,
   isPlainRecord,
+  type OutboundDnsLookupFn,
   type PluginDefinition,
   Service,
 } from '@elysia-ai/kernel'
@@ -30,9 +33,11 @@ import {
   type AudioChannelState,
   type AudioDeviceInfo,
   type AudioEndedEvent,
+  AudioEndedReason,
   AudioErrorCode,
   AudioExecutorState,
   type AudioExecutorStateEvent,
+  type AudioFormat,
   type AudioLevelsFrame,
   type AudioPlayRequest,
   AudioPluginConfig,
@@ -40,6 +45,7 @@ import {
   type AudioProgressEvent,
   type AudioServiceApi,
   createAudioError,
+  DEFAULT_HTTP_AUDIO_CACHE_DIR,
   formatAudioErrorMessage,
   LEGACY_VOICE_CHANNEL_ALIAS,
   MAX_AUDIO_VOLUME,
@@ -51,6 +57,7 @@ import {
   validatePositionMs,
 } from './config.ts'
 import { AutoDuckingController } from './ducking.ts'
+import { HttpAudioBridge, isHttpAudioUrl } from './http-audio-bridge.ts'
 import { ExecutorProcessManager, type PortProbeFn, type ProcessSpawnFn } from './process-manager.ts'
 import { AudioRpcClient, ExecutorRpcMethod, JSONRPC_METHOD_NOT_FOUND_CODE } from './rpc-client.ts'
 
@@ -63,6 +70,7 @@ const GENERATED_TOKEN_BYTES = 24
 const WEBUI_RPC_NAMESPACE = 'audio'
 const WEBUI_RPC_ACCESS_OWNER = 'owner' as const
 const WEBUI_RPC_ACCESS_OBSERVER = 'observer' as const
+const MAX_BRIDGED_URL_ALIASES = 64
 
 const AudioChannelParamSchema = z.enum([
   AudioChannel.MUSIC,
@@ -146,13 +154,27 @@ export interface WebuiAudioSeam {
 
 /**
  * Optional runtime overrides accepted by {@link AudioService} and {@link createAudioPlugin}
- * for deterministic tests or custom workspace paths.
+ * for deterministic tests, headless native execution, or custom workspace paths.
  */
 export interface AudioServiceRuntimeOptions {
   /** Workspace root directory used to resolve relative `allowedFileRoots` (defaults to `process.cwd()`). */
   readonly rootDir?: string
   /** Loopback host override (defaults to `'127.0.0.1'`). */
   readonly host?: string
+  /** When `true`, passes `--null-audio` when spawning `elysia-audio-executor`. */
+  readonly isNullAudio?: boolean
+  /** Controlled temporary cache directory for bridged HTTP(S) audio (defaults to `'data/cache/audio-http'`). */
+  readonly httpCacheDir?: string
+  /** Opt-in permitting loopback HTTP(S) targets (`127.0.0.1`/`localhost`/`::1`) in the HTTP bridge (defaults to `false`). */
+  readonly allowHttpLoopback?: boolean
+  /** Hard byte limit for bridged HTTP(S) audio downloads (defaults to `64 MiB`). */
+  readonly httpAudioMaxBytes?: number
+  /** Total fetch timeout in milliseconds for bridged HTTP(S) audio downloads (defaults to `30000`). */
+  readonly httpAudioTimeoutMs?: number
+  /** Optional custom DNS lookup override for the HTTP audio SSRF guard. */
+  readonly httpDnsLookup?: OutboundDnsLookupFn
+  /** Optional pre-configured {@link HttpAudioBridge} overriding default construction. */
+  readonly httpAudioBridge?: HttpAudioBridge
   /** Per-call RPC timeout override in milliseconds. */
   readonly rpcTimeoutMs?: number
   /** Handshake timeout override in milliseconds. */
@@ -189,13 +211,31 @@ export interface AudioServiceRuntimeOptions {
 
 interface MutableAudioChannelState {
   readonly channel: AudioChannel
+  playGeneration: number
+  pendingPlaySequence: number
   playing: boolean
   paused: boolean
   title: string
   url: string
+  executorUrl: string
+  bridgedFilePath: string | null
   volume: number
   positionMs: number
   durationMs: number
+}
+
+interface BridgedUrlAlias {
+  readonly originalUrl: string
+  readonly filePath: string
+}
+
+interface PreparedPlaySource {
+  readonly logicalUrl: string
+  readonly executorUrl: string
+  readonly bridgedFilePath: string | null
+  readonly validatedBase64: string | undefined
+  readonly format: AudioFormat | undefined
+  readonly shouldForwardHeaders: boolean
 }
 
 declare module '@elysia-ai/kernel' {
@@ -220,10 +260,14 @@ function createInitialChannelState(
 ): MutableAudioChannelState {
   return {
     channel,
+    playGeneration: 0,
+    pendingPlaySequence: 0,
     playing: false,
     paused: false,
     title: '',
     url: '',
+    executorUrl: '',
+    bridgedFilePath: null,
     volume,
     positionMs: 0,
     durationMs: 0,
@@ -248,6 +292,8 @@ function resetChannelPlayback(state: MutableAudioChannelState): void {
   state.paused = false
   state.title = ''
   state.url = ''
+  state.executorUrl = ''
+  state.bridgedFilePath = null
   state.positionMs = 0
   state.durationMs = 0
 }
@@ -301,6 +347,16 @@ function validateBase64Payload(rawBase64: string): string {
   return trimmed
 }
 
+function doesEndedEventMatchActiveBus(
+  bus: MutableAudioChannelState,
+  rawEventUrl: string,
+  resolvedEventUrl: string,
+): boolean {
+  if (rawEventUrl.length === 0) return true
+  if (bus.executorUrl.length === 0 && bus.url.length === 0) return false
+  return rawEventUrl === bus.executorUrl || rawEventUrl === bus.url || resolvedEventUrl === bus.url
+}
+
 /**
  * Authoritative L6 database-free audio service registered on `ctx.audio`.
  *
@@ -320,9 +376,15 @@ export class AudioService extends Service implements AudioServiceApi {
   private readonly config: AudioPluginConfig
   private readonly runtimeOptions: AudioServiceRuntimeOptions
   private readonly allowedFileRoots: readonly string[]
+  private readonly httpBridge: HttpAudioBridge
   private readonly busState: Record<AudioChannel, MutableAudioChannelState>
   private readonly ducking: AutoDuckingController
   private readonly levelSubscribers = new Set<(frame: AudioLevelsFrame) => void>()
+  private readonly pendingBridgeControllers: Record<AudioChannel, AbortController | null> = {
+    [AudioChannel.MUSIC]: null,
+    [AudioChannel.VOICE]: null,
+  }
+  private readonly bridgedUrlAliases = new Map<string, BridgedUrlAlias>()
 
   private activeDeviceId: string
   private rpcClient: AudioRpcClient | null = null
@@ -333,7 +395,7 @@ export class AudioService extends Service implements AudioServiceApi {
    *
    * @param ctx - Owning service context with `config` injected.
    * @param rawConfig - Plugin configuration parsed through {@link AudioPluginConfig}.
-   * @param runtimeOptions - Optional workspace path, timer, and process hook overrides.
+   * @param runtimeOptions - Optional workspace path, HTTP bridge, timer, and process hook overrides.
    */
   constructor(
     ctx: Context,
@@ -345,10 +407,29 @@ export class AudioService extends Service implements AudioServiceApi {
     this.config = AudioPluginConfig.parse(rawConfig ?? {})
     this.runtimeOptions = runtimeOptions ?? {}
     this.activeDeviceId = this.config.deviceId
+
+    const rootDir = this.runtimeOptions.rootDir ?? process.cwd()
+    const httpCacheDir =
+      this.runtimeOptions.httpAudioBridge?.directory ??
+      path.resolve(rootDir, this.runtimeOptions.httpCacheDir ?? DEFAULT_HTTP_AUDIO_CACHE_DIR)
+
     this.allowedFileRoots = resolveAllowedFileRoots(
-      this.config.allowedFileRoots,
-      this.runtimeOptions.rootDir ?? process.cwd(),
+      [...this.config.allowedFileRoots, httpCacheDir],
+      rootDir,
     )
+    this.httpBridge =
+      this.runtimeOptions.httpAudioBridge ??
+      new HttpAudioBridge({
+        cacheDir: httpCacheDir,
+        maxBytes: this.runtimeOptions.httpAudioMaxBytes,
+        timeoutMs: this.runtimeOptions.httpAudioTimeoutMs,
+        allowLoopback: this.runtimeOptions.allowHttpLoopback,
+        lookupFn: this.runtimeOptions.httpDnsLookup,
+        now: this.runtimeOptions.now,
+        onWarning: (message, details) => {
+          this.serviceCtx.logger(AUDIO_LOGGER_SCOPE).warn(details ?? {}, message)
+        },
+      })
     this.busState = {
       [AudioChannel.MUSIC]: createInitialChannelState(AudioChannel.MUSIC, this.config.musicVolume),
       [AudioChannel.VOICE]: createInitialChannelState(AudioChannel.VOICE, this.config.voiceVolume),
@@ -377,11 +458,15 @@ export class AudioService extends Service implements AudioServiceApi {
   }
 
   /**
-   * Initialize the managed/attached audio executor, register optional WebUI RPCs,
-   * and bind graceful shutdown + resource cleanup to `serviceCtx.effect`.
+   * Initialize the controlled HTTP audio cache directory, start the managed/attached
+   * audio executor, register optional WebUI RPCs, and bind graceful shutdown + resource
+   * cleanup to `serviceCtx.effect`.
    */
   async [Service.init](): Promise<void> {
     await this.serviceCtx.effect(async () => {
+      await this.httpBridge.ensureCacheDir()
+      await this.httpBridge.sweepExpiredFiles()
+
       const token = this.resolveExecutorToken()
       const rpcClient = this.createRpcClient(token)
       const processManager = this.createProcessManager(token, rpcClient)
@@ -399,16 +484,23 @@ export class AudioService extends Service implements AudioServiceApi {
       const webuiDisposables = this.registerOptionalWebuiRpcs()
       this.serviceCtx
         .logger(AUDIO_LOGGER_SCOPE)
-        .info({ port: this.config.port, mode: this.config.mode }, 'audio executor service online')
+        .info(
+          { port: processManager.boundPort, mode: this.config.mode },
+          'audio executor service online',
+        )
 
       return async () => {
         for (const disposeRpc of webuiDisposables) {
           disposeRpc()
         }
+        this.cancelAllPendingHttpBridges()
+        this.httpBridge.abortAll()
         this.ducking.dispose()
         this.levelSubscribers.clear()
         await processManager.stop()
         this.resetAllBusPlayback()
+        await this.httpBridge.dispose()
+        this.bridgedUrlAliases.clear()
         this.rpcClient = null
         this.processManager = null
       }
@@ -418,43 +510,107 @@ export class AudioService extends Service implements AudioServiceApi {
   /**
    * Start audio playback on a single isolated bus (`music` or `voice`/`tts`).
    *
-   * Validates `http(s)://` and whitelisted `file://` URLs before dispatching to the
-   * native executor and triggers Auto-Ducking when `channel` resolves to `voice`.
+   * Bridges `http(s)://` URLs through the DNS-pinning SSRF guard into the controlled
+   * local cache directory as `file://`, preserves `file://` allowlist and `audioBase64`
+   * direct paths, and generation-fences bus state + Auto-Ducking before `player.play`
+   * RPC dispatch so early `player.ended` notifications never strand ducking at 30%.
    *
    * @param req - Playback request specifying channel and audio source.
    */
   async play(req: AudioPlayRequest): Promise<void> {
     const channel = normalizeAudioChannel(req.channel)
-    const params = await this.buildPlayRpcParams(channel, req)
-    const rpcClient = this.requireRpcClient()
-    await rpcClient.call(ExecutorRpcMethod.PLAYER_PLAY, params)
-
     const bus = this.busState[channel]
+    const validatedPositionMs =
+      req.positionMs !== undefined ? validatePositionMs(req.positionMs) : undefined
+    const prepared = await this.preparePlaySource(channel, bus, req)
+
+    let rpcClient: AudioRpcClient
+    try {
+      rpcClient = this.requireRpcClient()
+    } catch (error: unknown) {
+      if (prepared.bridgedFilePath !== null) {
+        await this.httpBridge.cleanupFile(prepared.bridgedFilePath)
+      }
+      throw error
+    }
+
+    const previousBridgedFilePath = bus.bridgedFilePath
+    const generation = ++bus.playGeneration
     bus.playing = true
     bus.paused = false
     bus.title = req.title ?? ''
-    bus.url = typeof params.url === 'string' ? params.url : ''
-    bus.positionMs = typeof params.positionMs === 'number' ? params.positionMs : 0
+    bus.url = prepared.logicalUrl
+    bus.executorUrl = prepared.executorUrl
+    bus.bridgedFilePath = prepared.bridgedFilePath
+    bus.positionMs = validatedPositionMs ?? 0
     bus.durationMs = 0
 
+    // Arm ducking before awaiting player.play so an early player.ended notification
+    // cleanly invokes onVoiceEnd() without being overwritten by a late onVoiceStart().
     if (channel === AudioChannel.VOICE) {
       this.ducking.onVoiceStart()
+    }
+
+    const params = this.assemblePlayRpcParams(channel, req, prepared, validatedPositionMs)
+
+    try {
+      const rawResult = await rpcClient.call(ExecutorRpcMethod.PLAYER_PLAY, params)
+      if (
+        bus.playGeneration === generation &&
+        bus.playing &&
+        isPlainRecord(rawResult) &&
+        typeof rawResult.durationMs === 'number' &&
+        Number.isFinite(rawResult.durationMs) &&
+        rawResult.durationMs > 0
+      ) {
+        bus.durationMs = Math.round(rawResult.durationMs)
+      }
+      if (
+        previousBridgedFilePath !== null &&
+        previousBridgedFilePath !== prepared.bridgedFilePath
+      ) {
+        void this.httpBridge.cleanupFile(previousBridgedFilePath)
+      }
+    } catch (error: unknown) {
+      if (bus.playGeneration === generation) {
+        resetChannelPlayback(bus)
+        if (channel === AudioChannel.VOICE) {
+          this.ducking.onVoiceEnd()
+        }
+      }
+      if (prepared.bridgedFilePath !== null && bus.bridgedFilePath !== prepared.bridgedFilePath) {
+        void this.httpBridge.cleanupFile(prepared.bridgedFilePath)
+      }
+      throw error
     }
   }
 
   /**
-   * Stop playback on one bus without disturbing the sibling bus.
+   * Stop playback on one bus without disturbing the sibling bus, cancelling any
+   * in-flight HTTP audio download and cleaning up bridged temporary files.
    *
    * @param channel - Target bus (`music`, `voice`, or `tts`).
    */
   async stop(channel: AudioChannelInput): Promise<void> {
     const normalizedChannel = normalizeAudioChannel(channel)
+    const bus = this.busState[normalizedChannel]
+    bus.pendingPlaySequence += 1
+    this.cancelPendingHttpBridge(normalizedChannel)
+    const stopGeneration = ++bus.playGeneration
+    const activeBridgedFilePath = bus.bridgedFilePath
+
     await this.requireRpcClient().call(ExecutorRpcMethod.PLAYER_STOP, {
       channel: normalizedChannel,
     })
-    resetChannelPlayback(this.busState[normalizedChannel])
-    if (normalizedChannel === AudioChannel.VOICE) {
-      this.ducking.onVoiceEnd()
+
+    if (bus.playGeneration === stopGeneration) {
+      resetChannelPlayback(bus)
+      if (normalizedChannel === AudioChannel.VOICE) {
+        this.ducking.onVoiceEnd()
+      }
+    }
+    if (activeBridgedFilePath !== null && bus.bridgedFilePath !== activeBridgedFilePath) {
+      await this.httpBridge.cleanupFile(activeBridgedFilePath)
     }
   }
 
@@ -646,6 +802,8 @@ export class AudioService extends Service implements AudioServiceApi {
       host: this.runtimeOptions.host,
       port: this.config.port,
       token,
+      allowedFileRoots: this.allowedFileRoots,
+      isNullAudio: this.runtimeOptions.isNullAudio,
       rpcClient,
       probeIntervalMs: this.runtimeOptions.probeIntervalMs,
       startupTimeoutMs: this.runtimeOptions.startupTimeoutMs,
@@ -681,10 +839,11 @@ export class AudioService extends Service implements AudioServiceApi {
     }
   }
 
-  private async buildPlayRpcParams(
+  private async preparePlaySource(
     channel: AudioChannel,
+    bus: MutableAudioChannelState,
     req: AudioPlayRequest,
-  ): Promise<Record<string, unknown>> {
+  ): Promise<PreparedPlaySource> {
     const hasUrl = req.url !== undefined
     const hasAudioBase64 = req.audioBase64 !== undefined
     if (!hasUrl && !hasAudioBase64) {
@@ -694,6 +853,83 @@ export class AudioService extends Service implements AudioServiceApi {
       })
     }
 
+    const validatedUrl =
+      req.url !== undefined
+        ? await validateAudioSourceUrl(req.url, this.allowedFileRoots)
+        : undefined
+    const validatedBase64 =
+      req.audioBase64 !== undefined ? validateBase64Payload(req.audioBase64) : undefined
+
+    this.requireRpcClient()
+
+    const playSequence = ++bus.pendingPlaySequence
+    this.cancelPendingHttpBridge(channel)
+
+    if (
+      validatedUrl !== undefined &&
+      validatedBase64 === undefined &&
+      isHttpAudioUrl(validatedUrl)
+    ) {
+      return this.bridgeHttpSourceForChannel(channel, bus, playSequence, validatedUrl, req)
+    }
+
+    return {
+      logicalUrl: validatedUrl ?? '',
+      executorUrl: validatedUrl ?? '',
+      bridgedFilePath: null,
+      validatedBase64,
+      format: req.format,
+      shouldForwardHeaders: req.headers !== undefined,
+    }
+  }
+
+  private async bridgeHttpSourceForChannel(
+    channel: AudioChannel,
+    bus: MutableAudioChannelState,
+    playSequence: number,
+    validatedUrl: string,
+    req: AudioPlayRequest,
+  ): Promise<PreparedPlaySource> {
+    const bridgeController = new AbortController()
+    this.pendingBridgeControllers[channel] = bridgeController
+
+    try {
+      const bridged = await this.httpBridge.bridgeUrl(validatedUrl, {
+        headers: req.headers,
+        formatHint: req.format,
+        signal: bridgeController.signal,
+      })
+
+      if (bus.pendingPlaySequence !== playSequence || bridgeController.signal.aborted) {
+        await this.httpBridge.cleanupFile(bridged.filePath)
+        throw createAudioError({
+          code: AudioErrorCode.RPC_ABORTED,
+          message: 'HTTP audio play request was superseded before playback started',
+        })
+      }
+
+      this.recordBridgedUrlAlias(bridged.fileUrl, validatedUrl, bridged.filePath)
+      return {
+        logicalUrl: validatedUrl,
+        executorUrl: bridged.fileUrl,
+        bridgedFilePath: bridged.filePath,
+        validatedBase64: undefined,
+        format: req.format ?? bridged.format,
+        shouldForwardHeaders: false,
+      }
+    } finally {
+      if (this.pendingBridgeControllers[channel] === bridgeController) {
+        this.pendingBridgeControllers[channel] = null
+      }
+    }
+  }
+
+  private assemblePlayRpcParams(
+    channel: AudioChannel,
+    req: AudioPlayRequest,
+    prepared: PreparedPlaySource,
+    validatedPositionMs: number | undefined,
+  ): Record<string, unknown> {
     const params: Record<string, unknown> = {
       channel,
       volume:
@@ -702,18 +938,45 @@ export class AudioService extends Service implements AudioServiceApi {
           : this.busState[AudioChannel.VOICE].volume,
     }
 
-    if (req.url !== undefined) {
-      params.url = await validateAudioSourceUrl(req.url, this.allowedFileRoots)
-    }
-    if (req.audioBase64 !== undefined) {
-      params.audioBase64 = validateBase64Payload(req.audioBase64)
-    }
-    if (req.format !== undefined) params.format = req.format
+    if (prepared.executorUrl.length > 0) params.url = prepared.executorUrl
+    if (prepared.validatedBase64 !== undefined) params.audioBase64 = prepared.validatedBase64
+    if (prepared.format !== undefined) params.format = prepared.format
     if (req.title !== undefined) params.title = req.title
-    if (req.headers !== undefined) params.headers = req.headers
-    if (req.positionMs !== undefined) params.positionMs = validatePositionMs(req.positionMs)
+    if (prepared.shouldForwardHeaders && req.headers !== undefined) params.headers = req.headers
+    if (validatedPositionMs !== undefined) params.positionMs = validatedPositionMs
     if (this.activeDeviceId.length > 0) params.device = this.activeDeviceId
     return params
+  }
+
+  private recordBridgedUrlAlias(
+    bridgedFileUrl: string,
+    originalUrl: string,
+    filePath: string,
+  ): void {
+    this.bridgedUrlAliases.set(bridgedFileUrl, { originalUrl, filePath })
+    if (this.bridgedUrlAliases.size > MAX_BRIDGED_URL_ALIASES) {
+      const oldestKey = this.bridgedUrlAliases.keys().next().value
+      if (oldestKey !== undefined) {
+        this.bridgedUrlAliases.delete(oldestKey)
+      }
+    }
+  }
+
+  private cancelPendingHttpBridge(channel: AudioChannel): void {
+    const controller = this.pendingBridgeControllers[channel]
+    if (controller === null) return
+    this.pendingBridgeControllers[channel] = null
+    controller.abort(
+      createAudioError({
+        code: AudioErrorCode.RPC_ABORTED,
+        message: `Cancelled pending HTTP audio download on "${channel}" bus`,
+      }),
+    )
+  }
+
+  private cancelAllPendingHttpBridges(): void {
+    this.cancelPendingHttpBridge(AudioChannel.MUSIC)
+    this.cancelPendingHttpBridge(AudioChannel.VOICE)
   }
 
   private async pushDuckedMusicVolume(effectiveVolume: number): Promise<void> {
@@ -726,17 +989,64 @@ export class AudioService extends Service implements AudioServiceApi {
 
   private handleExecutorEnded(event: AudioEndedEvent): void {
     const bus = this.busState[event.channel]
-    bus.playing = false
-    bus.paused = false
-    bus.positionMs = 0
-    if (event.channel === AudioChannel.VOICE) {
-      this.ducking.onVoiceEnd()
+    const alias = event.url.length > 0 ? this.bridgedUrlAliases.get(event.url) : undefined
+    const resolvedEventUrl = alias !== undefined ? alias.originalUrl : event.url
+
+    if (bus.playing) {
+      if (!doesEndedEventMatchActiveBus(bus, event.url, resolvedEventUrl)) {
+        if (alias !== undefined && bus.bridgedFilePath !== alias.filePath) {
+          void this.httpBridge.cleanupFile(alias.filePath)
+        }
+        return
+      }
+
+      const endedBridgedFilePath = bus.bridgedFilePath ?? alias?.filePath ?? null
+      const emittedUrl = bus.url.length > 0 ? bus.url : resolvedEventUrl
+      bus.playGeneration += 1
+      bus.playing = false
+      bus.paused = false
+      bus.positionMs = 0
+      bus.executorUrl = ''
+      bus.bridgedFilePath = null
+
+      if (endedBridgedFilePath !== null) {
+        void this.httpBridge.cleanupFile(endedBridgedFilePath)
+      }
+      if (event.channel === AudioChannel.VOICE) {
+        this.ducking.onVoiceEnd()
+      }
+
+      this.serviceCtx.emit(
+        AUDIO_EVENT_ENDED,
+        Object.freeze({
+          channel: event.channel,
+          url: emittedUrl,
+          reason: event.reason,
+          ...(event.error !== undefined ? { error: event.error } : {}),
+        }),
+      )
+      return
     }
-    this.serviceCtx.emit(AUDIO_EVENT_ENDED, event)
+
+    if (alias !== undefined) {
+      void this.httpBridge.cleanupFile(alias.filePath)
+    }
+    if (event.reason === AudioEndedReason.STOPPED) {
+      this.serviceCtx.emit(
+        AUDIO_EVENT_ENDED,
+        Object.freeze({
+          channel: event.channel,
+          url: resolvedEventUrl,
+          reason: event.reason,
+          ...(event.error !== undefined ? { error: event.error } : {}),
+        }),
+      )
+    }
   }
 
   private handleExecutorProgress(event: AudioProgressEvent): void {
     const bus = this.busState[event.channel]
+    if (!bus.playing) return
     bus.positionMs = event.positionMs
     if (event.durationMs > 0) {
       bus.durationMs = event.durationMs
@@ -762,15 +1072,52 @@ export class AudioService extends Service implements AudioServiceApi {
   }
 
   private handleExecutorStateChange(event: AudioExecutorStateEvent): void {
+    const interruptedBuses: Array<{
+      readonly channel: AudioChannel
+      readonly url: string
+      readonly bridgedFilePath: string | null
+    }> = []
+
     if (
       event.state === AudioExecutorState.ERROR ||
       event.state === AudioExecutorState.RECONNECTING ||
       event.state === AudioExecutorState.STOPPED
     ) {
+      this.cancelAllPendingHttpBridges()
+      for (const channel of [AudioChannel.MUSIC, AudioChannel.VOICE] as const) {
+        const bus = this.busState[channel]
+        bus.playGeneration += 1
+        if (bus.playing) {
+          interruptedBuses.push({
+            channel,
+            url: bus.url,
+            bridgedFilePath: bus.bridgedFilePath,
+          })
+        }
+      }
       this.resetAllBusPlayback()
       this.ducking.reset()
+
+      for (const interrupted of interruptedBuses) {
+        if (interrupted.bridgedFilePath !== null) {
+          void this.httpBridge.cleanupFile(interrupted.bridgedFilePath)
+        }
+      }
     }
+
     this.serviceCtx.emit(AUDIO_EVENT_EXECUTOR_STATE, event)
+
+    for (const interrupted of interruptedBuses) {
+      this.serviceCtx.emit(
+        AUDIO_EVENT_ENDED,
+        Object.freeze({
+          channel: interrupted.channel,
+          url: interrupted.url,
+          reason: AudioEndedReason.ERROR,
+          ...(event.message !== undefined ? { error: event.message } : {}),
+        }),
+      )
+    }
   }
 
   private registerOptionalWebuiRpcs(): readonly Disposable[] {
@@ -863,7 +1210,7 @@ export class AudioService extends Service implements AudioServiceApi {
  * Create a declarative Cordis {@link PluginDefinition} mounting {@link AudioService}
  * with custom runtime options (e.g., workspace root or deterministic test hooks).
  *
- * @param runtimeOptions - Optional workspace path, timer, and process hook overrides.
+ * @param runtimeOptions - Optional workspace path, HTTP bridge, timer, and process hook overrides.
  * @returns Strongly typed {@link PluginDefinition} for `@elysia-ai/plugin-audio`.
  */
 export function createAudioPlugin(

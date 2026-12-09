@@ -59,6 +59,7 @@ describe('AudioPluginConfig schema and Auto-Ducking state machine', () => {
       allowedFileRoots: expect.any(Object),
     })
 
+    expect(AudioPluginConfig.parse({ port: 0 }).port).toBe(0)
     expect(() => AudioPluginConfig.parse({ port: 80 })).toThrow()
     expect(() => AudioPluginConfig.parse({ musicVolume: 101 })).toThrow()
     expect(() => AudioPluginConfig.parse({ ducking: { ratio: 0.01 } })).toThrow()

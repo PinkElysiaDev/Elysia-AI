@@ -22,6 +22,9 @@ export const DEFAULT_EXECUTOR_HOST = '127.0.0.1'
 /** Default loopback TCP port bound by `elysia-audio-executor`. */
 export const DEFAULT_EXECUTOR_PORT = 19_277
 
+/** Dynamic loopback TCP port (`0`) requesting an OS-assigned ephemeral port in `managed` mode. */
+export const DYNAMIC_EXECUTOR_PORT = 0
+
 /** Minimum valid non-privileged TCP port accepted by {@link AudioPluginConfig}. */
 export const MIN_EXECUTOR_PORT = 1_024
 
@@ -58,10 +61,15 @@ export const MAX_DUCKING_RELEASE_DELAY_MS = 3_000
 /** Default silence hold before restoring `music` volume (`350ms`). */
 export const DEFAULT_DUCKING_RELEASE_DELAY_MS = 350
 
+/** Default workspace-relative controlled directory storing SSRF-bridged HTTP(S) audio files. */
+export const DEFAULT_HTTP_AUDIO_CACHE_DIR = 'data/cache/audio-http' as const
+
 /** Default trusted workspace-relative directories permitted for `file://` playback. */
 export const DEFAULT_ALLOWED_FILE_ROOTS: readonly string[] = Object.freeze([
   'data/cache/tts',
+  DEFAULT_HTTP_AUDIO_CACHE_DIR,
   'data/jukebox',
+  'data/music',
 ])
 
 /** Exact Cordis event name emitted when playback finishes, stops, or errors on a bus. */
@@ -176,6 +184,7 @@ export const AudioErrorCode = {
   RPC_REMOTE_ERROR: 'RUNTIME_AUDIO_RPC_REMOTE_ERROR',
   EXECUTOR_UNAVAILABLE: 'RUNTIME_AUDIO_EXECUTOR_UNAVAILABLE',
   EXECUTOR_START_FAILED: 'RUNTIME_AUDIO_EXECUTOR_START_FAILED',
+  HTTP_BRIDGE_FAILED: 'RUNTIME_AUDIO_HTTP_BRIDGE_FAILED',
 } as const
 
 /** Union of all {@link AudioErrorCode} values. */
@@ -211,12 +220,12 @@ export const AudioPluginConfig = z.object({
     .default(AudioExecutorMode.MANAGED),
   /** Path to the native `elysia-audio-executor` binary used in `managed` mode. */
   executablePath: z.string().default(''),
-  /** Loopback TCP port where the native audio executor listens (defaults to `19277`). */
+  /** Loopback TCP port where the native audio executor listens (`0` for dynamic managed port, default `19277`). */
   port: z
-    .number()
-    .int()
-    .min(MIN_EXECUTOR_PORT)
-    .max(MAX_EXECUTOR_PORT)
+    .union([
+      z.literal(DYNAMIC_EXECUTOR_PORT),
+      z.number().int().min(MIN_EXECUTOR_PORT).max(MAX_EXECUTOR_PORT),
+    ])
     .default(DEFAULT_EXECUTOR_PORT),
   /** Optional Bearer authentication token (masked via `.meta({ secret: true })`). */
   token: z.string().optional().meta({ secret: true }),
@@ -421,6 +430,7 @@ const DEFAULT_HTTP_STATUS_BY_CODE: Readonly<Record<AudioErrorCode, number>> = {
   [AudioErrorCode.RPC_REMOTE_ERROR]: HTTP_STATUS_BAD_GATEWAY,
   [AudioErrorCode.EXECUTOR_UNAVAILABLE]: HTTP_STATUS_SERVICE_UNAVAILABLE,
   [AudioErrorCode.EXECUTOR_START_FAILED]: HTTP_STATUS_SERVICE_UNAVAILABLE,
+  [AudioErrorCode.HTTP_BRIDGE_FAILED]: HTTP_STATUS_BAD_GATEWAY,
 }
 
 const DEFAULT_RETRYABLE_BY_CODE: Readonly<Record<AudioErrorCode, boolean>> = {
@@ -435,6 +445,7 @@ const DEFAULT_RETRYABLE_BY_CODE: Readonly<Record<AudioErrorCode, boolean>> = {
   [AudioErrorCode.RPC_REMOTE_ERROR]: false,
   [AudioErrorCode.EXECUTOR_UNAVAILABLE]: true,
   [AudioErrorCode.EXECUTOR_START_FAILED]: true,
+  [AudioErrorCode.HTTP_BRIDGE_FAILED]: false,
 }
 
 /**
@@ -532,13 +543,18 @@ export function resolveAllowedFileRoots(
   baseDir: string,
 ): readonly string[] {
   const normalizedBase = path.resolve(baseDir)
-  const resolvedSet = new Set<string>()
+  const resolvedList: string[] = []
+  const seenKeys = new Set<string>()
   for (const entry of allowedFileRoots) {
     const trimmed = entry.trim()
     if (trimmed.length === 0) continue
-    resolvedSet.add(path.resolve(normalizedBase, trimmed))
+    const absoluteDir = path.resolve(normalizedBase, trimmed)
+    const dedupKey = process.platform === 'win32' ? absoluteDir.toLowerCase() : absoluteDir
+    if (seenKeys.has(dedupKey)) continue
+    seenKeys.add(dedupKey)
+    resolvedList.push(absoluteDir)
   }
-  return Object.freeze([...resolvedSet])
+  return Object.freeze(resolvedList)
 }
 
 async function resolveCanonicalPath(targetPath: string): Promise<string> {

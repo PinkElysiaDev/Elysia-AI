@@ -42,8 +42,10 @@ export {
   DEFAULT_DUCKING_RELEASE_DELAY_MS,
   DEFAULT_EXECUTOR_HOST,
   DEFAULT_EXECUTOR_PORT,
+  DEFAULT_HTTP_AUDIO_CACHE_DIR,
   DEFAULT_MUSIC_VOLUME,
   DEFAULT_VOICE_VOLUME,
+  DYNAMIC_EXECUTOR_PORT,
   formatAudioErrorMessage,
   LEGACY_VOICE_CHANNEL_ALIAS,
   MAX_AUDIO_VOLUME,
@@ -72,6 +74,21 @@ export {
   type DuckingVolumeEmitter,
 } from './ducking.ts'
 export {
+  type BridgedHttpAudioFile,
+  type BridgeHttpAudioRequestOptions,
+  DEFAULT_HTTP_AUDIO_MAX_BYTES,
+  DEFAULT_HTTP_AUDIO_MAX_REDIRECTS,
+  DEFAULT_HTTP_AUDIO_STALE_TTL_MS,
+  DEFAULT_HTTP_AUDIO_TIMEOUT_MS,
+  HTTP_AUDIO_TEMP_FILE_PREFIX,
+  HttpAudioBridge,
+  type HttpAudioBridgeOptions,
+  inferBridgedAudioType,
+  isHttpAudioUrl,
+  type PinnedSsrfFetchFn,
+} from './http-audio-bridge.ts'
+export {
+  AUDIO_EXECUTOR_TOKEN_ENV_VAR,
   computeBackoffDelayMs,
   DEFAULT_PORT_PROBE_TIMEOUT_MS,
   DEFAULT_PROBE_INTERVAL_MS,
@@ -82,8 +99,10 @@ export {
   type ExecutorProcessManagerOptions,
   isTcpPortListening,
   type ManagedChildProcess,
+  type ManagedChildStderrStream,
   type PortProbeFn,
   type ProcessSpawnFn,
+  type ProcessSpawnOptions,
 } from './process-manager.ts'
 export {
   AudioRpcClient,

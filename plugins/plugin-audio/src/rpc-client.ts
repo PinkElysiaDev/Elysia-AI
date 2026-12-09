@@ -20,6 +20,7 @@ import {
   createAudioError,
   DEFAULT_EXECUTOR_HOST,
   formatAudioErrorMessage,
+  MAX_EXECUTOR_PORT,
   normalizeAudioChannel,
 } from './config.ts'
 
@@ -265,7 +266,7 @@ function normalizeOutboundParams(
  */
 export class AudioRpcClient {
   private readonly host: string
-  private readonly port: number
+  private port: number
   private readonly token: string | undefined
   private readonly rpcTimeoutMs: number
   private readonly handshakeTimeoutMs: number
@@ -318,6 +319,28 @@ export class AudioRpcClient {
     return this.currentHelloInfo
   }
 
+  /** Current loopback TCP port targeted by subsequent {@link connect} calls. */
+  get targetPort(): number {
+    return this.port
+  }
+
+  /**
+   * Update the loopback TCP port used for subsequent {@link connect} calls
+   * (e.g., after spawning a managed executor with dynamic port `0`).
+   *
+   * @param nextPort - Concrete bound TCP port within `[1, 65535]`.
+   */
+  setPort(nextPort: number): void {
+    if (!Number.isInteger(nextPort) || nextPort < 1 || nextPort > MAX_EXECUTOR_PORT) {
+      throw createAudioError({
+        code: AudioErrorCode.INVALID_ARGUMENT,
+        message: `Audio executor target port must be an integer within [1, ${String(MAX_EXECUTOR_PORT)}]`,
+        details: { port: nextPort },
+      })
+    }
+    this.port = nextPort
+  }
+
   /**
    * Open an authenticated WebSocket connection, verify `system.hello`, and start heartbeats.
    *
@@ -331,6 +354,13 @@ export class AudioRpcClient {
         code: AudioErrorCode.RPC_ABORTED,
         message: 'Audio executor connection aborted before dial',
         cause: signal.reason,
+      })
+    }
+    if (!Number.isInteger(this.port) || this.port < 1 || this.port > MAX_EXECUTOR_PORT) {
+      throw createAudioError({
+        code: AudioErrorCode.INVALID_ARGUMENT,
+        message: `Cannot connect audio executor on invalid port ${String(this.port)}`,
+        details: { port: this.port },
       })
     }
 

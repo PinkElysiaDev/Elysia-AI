@@ -20,6 +20,7 @@ import {
   AUDIO_EVENT_ENDED,
   AUDIO_EVENT_EXECUTOR_STATE,
   AUDIO_EVENT_PROGRESS,
+  AUDIO_EXECUTOR_TOKEN_ENV_VAR,
   AUDIO_VOLATILE_LEVELS_TOPIC,
   AudioChannel,
   type AudioDeviceInfo,
@@ -37,6 +38,7 @@ import {
   createAudioPlugin,
   DEFAULT_EXECUTOR_HOST,
   DEFAULT_EXECUTOR_PORT,
+  DEFAULT_HTTP_AUDIO_CACHE_DIR,
   EXPECTED_EXECUTOR_ROLE,
   EXPECTED_PROTOCOL_VERSION,
   ExecutorNotificationMethod,
@@ -46,6 +48,8 @@ import {
   JSONRPC_METHOD_NOT_FOUND_CODE,
   JSONRPC_VERSION,
   type ManagedChildProcess,
+  type ManagedChildStderrStream,
+  type ProcessSpawnOptions,
   validateAudioSourceUrl,
   type WebuiAudioSeam,
   type WebuiRpcMethodSpecLike,
@@ -54,12 +58,16 @@ import {
 const SECRET_TOKEN_VALUE = 'secret-managed-executor-token-42'
 const HTTP_STATUS_UNAUTHORIZED = 401
 const TEST_MUSIC_VOLUME = 70
+const TEST_FULL_MUSIC_VOLUME = 100
 const TEST_VOICE_VOLUME = 100
 const TEST_UPDATED_MUSIC_VOLUME = 50
 const TEST_RPC_UPDATED_VOLUME = 65
 const TEST_DUCKED_INITIAL_VOLUME = 21
+const TEST_DUCKED_FULL_VOLUME = 30
 const TEST_DUCKED_UPDATED_VOLUME = 15
 const TEST_RELEASE_DELAY_MS = 60
+const TEST_RACE_RELEASE_DELAY_MS = 40
+const TEST_EARLY_ENDED_RPC_DELAY_MS = 35
 const TEST_SEEK_POSITION_MS = 12_500
 const TEST_PROGRESS_DELTA_MS = 1_000
 const TEST_DURATION_MS = 180_000
@@ -75,6 +83,7 @@ const FAST_RECONNECT_BASE_MS = 40
 const FAST_RECONNECT_MAX_MS = 120
 const WAIT_POLL_INTERVAL_MS = 10
 const DEFAULT_WAIT_TIMEOUT_MS = 1_500
+const REMOTE_DECODE_ERROR_CODE = -32_002
 
 const MOCK_DEVICES: readonly AudioDeviceInfo[] = [
   { id: 'dev-default', name: 'WASAPI Speakers', isDefault: true },
@@ -107,6 +116,7 @@ interface MockAudioExecutorOptions {
   readonly shouldSupportPlayerDevice?: boolean
   readonly shouldWrapDevicesObject?: boolean
   readonly shouldIgnoreShutdown?: boolean
+  readonly onPlay?: (ws: WebSocket, frame: IncomingRpcFrame) => boolean
 }
 
 function attachBearerUpgradeGuard(
@@ -130,6 +140,10 @@ function attachBearerUpgradeGuard(
 
 function sendMockRpcReply(ws: WebSocket, id: number, result: unknown): void {
   ws.send(JSON.stringify({ jsonrpc: JSONRPC_VERSION, id, result }))
+}
+
+function sendMockRpcError(ws: WebSocket, id: number, code: number, message: string): void {
+  ws.send(JSON.stringify({ jsonrpc: JSONRPC_VERSION, id, error: { code, message } }))
 }
 
 function handleMockExecutorRpc(
@@ -166,14 +180,12 @@ function handleMockExecutorRpc(
     frame.method === ExecutorRpcMethod.PLAYER_DEVICE &&
     options.shouldSupportPlayerDevice === false
   ) {
-    ws.send(
-      JSON.stringify({
-        jsonrpc: JSONRPC_VERSION,
-        id: frame.id,
-        error: { code: JSONRPC_METHOD_NOT_FOUND_CODE, message: 'Method not found' },
-      }),
-    )
+    sendMockRpcError(ws, frame.id, JSONRPC_METHOD_NOT_FOUND_CODE, 'Method not found')
     return
+  }
+
+  if (frame.method === ExecutorRpcMethod.PLAYER_PLAY && options.onPlay !== undefined) {
+    if (options.onPlay(ws, frame)) return
   }
 
   sendMockRpcReply(ws, frame.id, { ok: true })
@@ -225,8 +237,17 @@ async function startMockAudioExecutor(
   }
 }
 
+class FakeStderrStream extends EventEmitter implements ManagedChildStderrStream {
+  isResumed = false
+
+  resume(): void {
+    this.isResumed = true
+  }
+}
+
 class FakeManagedChild extends EventEmitter implements ManagedChildProcess {
   readonly pid = 42_424
+  readonly stderr = new FakeStderrStream()
   exitCode: number | null = null
   killed = false
   readonly killSignals: Array<NodeJS.Signals | number | undefined> = []
@@ -320,14 +341,29 @@ async function waitUntil(
   }
 }
 
+function extractRepeatedCliFlagValues(args: readonly string[], flag: string): readonly string[] {
+  const values: string[] = []
+  for (let idx = 0; idx < args.length; idx += 1) {
+    if (args[idx] === flag && args[idx + 1] !== undefined) {
+      values.push(args[idx + 1] as string)
+      idx += 1
+    }
+  }
+  return values
+}
+
 describe('AudioService (ctx.audio) full-chain integration, security, and process management', () => {
   const tempDirs: string[] = []
   const kernels: KernelHandle[] = []
   const executors: MockAudioExecutor[] = []
+  const extraServers: Server[] = []
 
   afterEach(async () => {
     for (const kernel of kernels.splice(0)) await kernel.shutdown()
     for (const executor of executors.splice(0)) await executor.close()
+    for (const server of extraServers.splice(0)) {
+      await new Promise<void>((resolveClose) => server.close(() => resolveClose()))
+    }
     for (const dir of tempDirs.splice(0)) await rm(dir, { recursive: true, force: true })
   })
 
@@ -347,6 +383,12 @@ describe('AudioService (ctx.audio) full-chain integration, security, and process
     })
     tempDirs.push(dir)
     kernels.push(kernel)
+
+    const musicDir = path.join(dir, 'data', 'music')
+    await mkdir(musicDir, { recursive: true })
+    const songFilePath = path.join(musicDir, 'song.wav')
+    await writeFile(songFilePath, Buffer.from('RIFFmockmusicwav'))
+    const songFileUrl = pathToFileURL(songFilePath).href
 
     const endedEvents: AudioEndedEvent[] = []
     const progressEvents: AudioProgressEvent[] = []
@@ -386,22 +428,21 @@ describe('AudioService (ctx.audio) full-chain integration, security, and process
     expect(await audio.listDevices()).toEqual(MOCK_DEVICES)
     await audio.setDevice('dev-obs')
 
-    // Start music bus.
+    // Start music bus with local whitelisted file:// URL under data/music.
     await audio.play({
       channel: AudioChannel.MUSIC,
-      url: 'https://cdn.example.com/song.mp3',
+      url: songFileUrl,
       title: 'Starlight',
     })
-    expect(executor.calls.at(-1)).toEqual({
-      method: ExecutorRpcMethod.PLAYER_PLAY,
-      params: {
-        channel: AudioChannel.MUSIC,
-        url: 'https://cdn.example.com/song.mp3',
-        title: 'Starlight',
-        volume: TEST_MUSIC_VOLUME,
-        device: 'dev-obs',
-      },
+    const lastMusicPlayCall = executor.calls.at(-1)
+    expect(lastMusicPlayCall?.method).toBe(ExecutorRpcMethod.PLAYER_PLAY)
+    expect(lastMusicPlayCall?.params).toMatchObject({
+      channel: AudioChannel.MUSIC,
+      title: 'Starlight',
+      volume: TEST_MUSIC_VOLUME,
+      device: 'dev-obs',
     })
+    const canonicalSongUrl = lastMusicPlayCall?.params?.url as string
     expect(audio.getState().music.playing).toBe(true)
     expect(audio.getState().voice.playing).toBe(false)
 
@@ -458,7 +499,7 @@ describe('AudioService (ctx.audio) full-chain integration, security, and process
     })
     executor.emitNotification(ExecutorNotificationMethod.PLAYER_ENDED, {
       channel: AudioChannel.MUSIC,
-      url: 'https://cdn.example.com/song.mp3',
+      url: canonicalSongUrl,
       reason: AudioEndedReason.COMPLETED,
     })
     await waitUntil(() => endedEvents.length === 1 && progressEvents.length === 1)
@@ -640,7 +681,7 @@ describe('AudioService (ctx.audio) full-chain integration, security, and process
     expect(mockWebui.reliableBroadcasts).toEqual([])
   })
 
-  it('handles managed spawn, exponential crash recovery, bus state reset, and 2s shutdown force-kill', async () => {
+  it('forwards repeatable --allow-dir & ELYSIA_AUDIO_TOKEN env (no --token CLI arg), emits audio/ended(error) on crash, and recovers', async () => {
     expect(computeBackoffDelayMs(0)).toBe(5_000)
     expect(computeBackoffDelayMs(1)).toBe(10_000)
     expect(computeBackoffDelayMs(2)).toBe(20_000)
@@ -656,19 +697,34 @@ describe('AudioService (ctx.audio) full-chain integration, security, and process
 
     const spawnedChildren: FakeManagedChild[] = []
     const spawnedArgsList: Array<readonly string[]> = []
+    const spawnedOptionsList: Array<ProcessSpawnOptions | undefined> = []
     let probeCounter = 0
 
     const { dir, kernel } = await createTestWorkspaceWithConfig()
     tempDirs.push(dir)
     kernels.push(kernel)
 
+    const ttsDir = path.join(dir, 'data', 'cache', 'tts')
+    const musicDir = path.join(dir, 'data', 'music')
+    await mkdir(ttsDir, { recursive: true })
+    await mkdir(musicDir, { recursive: true })
+    const trackFile = path.join(musicDir, 'track.wav')
+    const voiceFile = path.join(ttsDir, 'utterance.wav')
+    await writeFile(trackFile, Buffer.from('RIFFmocktrack'))
+    await writeFile(voiceFile, Buffer.from('RIFFmockvoice'))
+
     const stateEvents: AudioExecutorStateEvent[] = []
+    const endedEvents: AudioEndedEvent[] = []
     kernel.root.on(AUDIO_EVENT_EXECUTOR_STATE, (event) => stateEvents.push(event))
+    kernel.root.on(AUDIO_EVENT_ENDED, (event) => endedEvents.push(event))
 
     const audioFiber = kernel.mountRootChild(
       RootChildGroup.BUSINESS,
       createAudioPlugin({
         rootDir: dir,
+        isNullAudio: true,
+        attackFadeMs: 0,
+        releaseFadeMs: 0,
         probeIntervalMs: FAST_PROBE_INTERVAL_MS,
         startupTimeoutMs: FAST_STARTUP_TIMEOUT_MS,
         shutdownTimeoutMs: FAST_SHUTDOWN_TIMEOUT_MS,
@@ -678,8 +734,9 @@ describe('AudioService (ctx.audio) full-chain integration, security, and process
           probeCounter += 1
           return probeCounter % 2 === 0
         },
-        spawnProcess: (_binaryPath, args) => {
+        spawnProcess: (_binaryPath, args, options) => {
           spawnedArgsList.push(args)
+          spawnedOptionsList.push(options)
           const child = new FakeManagedChild()
           spawnedChildren.push(child)
           return child
@@ -690,25 +747,58 @@ describe('AudioService (ctx.audio) full-chain integration, security, and process
         executablePath: '/mock/elysia-audio-executor',
         port: executor.port,
         token: SECRET_TOKEN_VALUE,
+        musicVolume: TEST_FULL_MUSIC_VOLUME,
+        ducking: { enabled: true, ratio: 0.3, releaseDelayMs: TEST_RACE_RELEASE_DELAY_MS },
       },
     )
     await audioFiber
 
     expect(spawnedChildren.length).toBe(1)
-    expect(spawnedArgsList[0]).toEqual([
-      '--port',
-      String(executor.port),
-      '--token',
-      SECRET_TOKEN_VALUE,
+    const firstArgs = spawnedArgsList[0] ?? []
+    expect(firstArgs).toContain('--port')
+    expect(firstArgs).toContain(String(executor.port))
+    expect(firstArgs).toContain('--null-audio')
+    // Security invariant: --token and raw secret MUST NEVER appear in command-line args.
+    expect(firstArgs).not.toContain('--token')
+    expect(firstArgs.some((arg) => arg.includes(SECRET_TOKEN_VALUE))).toBe(false)
+    // Token MUST be passed solely via ELYSIA_AUDIO_TOKEN env.
+    expect(spawnedOptionsList[0]?.env[AUDIO_EXECUTOR_TOKEN_ENV_VAR]).toBe(SECRET_TOKEN_VALUE)
+    // Repeatable --allow-dir MUST cover canonical tts, audio-http, jukebox, and music roots.
+    const allowDirs = extractRepeatedCliFlagValues(firstArgs, '--allow-dir')
+    expect(allowDirs).toEqual([
+      path.resolve(dir, 'data/cache/tts'),
+      path.resolve(dir, DEFAULT_HTTP_AUDIO_CACHE_DIR),
+      path.resolve(dir, 'data/jukebox'),
+      path.resolve(dir, 'data/music'),
     ])
     expect(kernel.root.audio.connected).toBe(true)
 
+    // Start both music and voice (which ducks music from 100 -> 30).
     await kernel.root.audio.play({
       channel: AudioChannel.MUSIC,
-      url: 'https://cdn.example.com/track.mp3',
+      url: pathToFileURL(trackFile).href,
+    })
+    await kernel.root.audio.play({
+      channel: AudioChannel.VOICE,
+      url: pathToFileURL(voiceFile).href,
     })
     expect(kernel.root.audio.getState().music.playing).toBe(true)
+    expect(kernel.root.audio.getState().voice.playing).toBe(true)
+    await waitUntil(() =>
+      executor.calls.some(
+        (call) =>
+          call.method === ExecutorRpcMethod.PLAYER_VOLUME &&
+          call.params?.channel === AudioChannel.MUSIC &&
+          call.params?.volume === TEST_DUCKED_FULL_VOLUME,
+      ),
+    )
 
+    const musicUrlBeforeCrash = kernel.root.audio.getState().music.url
+    const voiceUrlBeforeCrash = kernel.root.audio.getState().voice.url
+    const callsCountBeforeCrash = executor.calls.length
+
+    // Simulate executor crash mid-playback -> MUST actively emit audio/ended(reason:'error')
+    // for every active bus (preventing TTS hang) and reset ducking back to 100% on reconnect!
     spawnedChildren[0]?.simulateCrash(1)
     await waitUntil(
       () =>
@@ -716,12 +806,339 @@ describe('AudioService (ctx.audio) full-chain integration, security, and process
         spawnedChildren.length === 2 &&
         kernel.root.audio.connected,
     )
+
     expect(kernel.root.audio.getState().music.playing).toBe(false)
+    expect(kernel.root.audio.getState().voice.playing).toBe(false)
+    expect(endedEvents).toHaveLength(2)
+    expect(endedEvents).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          channel: AudioChannel.MUSIC,
+          url: musicUrlBeforeCrash,
+          reason: AudioEndedReason.ERROR,
+        }),
+        expect.objectContaining({
+          channel: AudioChannel.VOICE,
+          url: voiceUrlBeforeCrash,
+          reason: AudioEndedReason.ERROR,
+        }),
+      ]),
+    )
+
+    // After reconnect, initial volume resync must restore full music volume (100), not ducked 30!
+    const postCrashCalls = executor.calls.slice(callsCountBeforeCrash)
+    expect(postCrashCalls).toContainEqual({
+      method: ExecutorRpcMethod.PLAYER_VOLUME,
+      params: { channel: AudioChannel.MUSIC, volume: TEST_FULL_MUSIC_VOLUME },
+    })
 
     await audioFiber.dispose()
     expect(executor.getShutdownCount()).toBeGreaterThanOrEqual(1)
     expect(spawnedChildren[1]?.killed).toBe(true)
     expect(spawnedChildren[1]?.killSignals).toEqual(['SIGKILL'])
+  })
+
+  it('refuses managed startup without leaking Bearer token when a foreign process already occupies the target port', async () => {
+    const receivedAuthHeaders: string[] = []
+    let receivedHttpRequestCount = 0
+    const rogueServer = createServer((req, res) => {
+      receivedHttpRequestCount += 1
+      if (req.headers.authorization !== undefined) {
+        receivedAuthHeaders.push(req.headers.authorization)
+      }
+      res.writeHead(404)
+      res.end()
+    })
+    rogueServer.on('upgrade', (req, socket) => {
+      receivedHttpRequestCount += 1
+      if (req.headers.authorization !== undefined) {
+        receivedAuthHeaders.push(req.headers.authorization)
+      }
+      socket.destroy()
+    })
+    await new Promise<void>((resolveListen) => {
+      rogueServer.listen(0, DEFAULT_EXECUTOR_HOST, () => resolveListen())
+    })
+    extraServers.push(rogueServer)
+    const roguePort = (rogueServer.address() as AddressInfo).port
+
+    let spawnCount = 0
+    const rpcClient = new AudioRpcClient({ port: roguePort, token: SECRET_TOKEN_VALUE })
+    const manager = new ExecutorProcessManager({
+      mode: AudioExecutorMode.MANAGED,
+      executablePath: '/mock/elysia-audio-executor',
+      port: roguePort,
+      token: SECRET_TOKEN_VALUE,
+      rpcClient,
+      spawnProcess: () => {
+        spawnCount += 1
+        return new FakeManagedChild()
+      },
+    })
+
+    await expect(manager.start()).rejects.toMatchObject({
+      code: AudioErrorCode.EXECUTOR_START_FAILED,
+    })
+    expect(spawnCount).toBe(0)
+    expect(receivedHttpRequestCount).toBe(0)
+    expect(receivedAuthHeaders).toEqual([])
+  })
+
+  it('supports managed dynamic port 0 discovery from child stderr without exposing --token in CLI args', async () => {
+    const executor = await startMockAudioExecutor({ token: SECRET_TOKEN_VALUE })
+    executors.push(executor)
+
+    const spawnedArgsList: Array<readonly string[]> = []
+    const spawnedEnvList: Array<NodeJS.ProcessEnv | undefined> = []
+    const spawnedChildren: FakeManagedChild[] = []
+
+    const rpcClient = new AudioRpcClient({ port: 0, token: SECRET_TOKEN_VALUE })
+    const manager = new ExecutorProcessManager({
+      mode: AudioExecutorMode.MANAGED,
+      executablePath: '/mock/elysia-audio-executor',
+      port: 0,
+      token: SECRET_TOKEN_VALUE,
+      allowedFileRoots: [path.join(os.tmpdir(), 'allowed-dynamic-dir')],
+      rpcClient,
+      probeIntervalMs: FAST_PROBE_INTERVAL_MS,
+      startupTimeoutMs: FAST_STARTUP_TIMEOUT_MS,
+      shutdownTimeoutMs: FAST_SHUTDOWN_TIMEOUT_MS,
+      spawnProcess: (_binary, args, options) => {
+        spawnedArgsList.push(args)
+        spawnedEnvList.push(options?.env)
+        const child = new FakeManagedChild()
+        spawnedChildren.push(child)
+        // Emit split stderr chunks mid-port-number (e.g. "...:5" then "4321 backend=...\n")
+        // to ensure line-buffered parsing never truncates the port digits prematurely.
+        const portDigits = String(executor.port)
+        const splitAt = Math.max(1, Math.floor(portDigits.length / 2))
+        const firstDigits = portDigits.slice(0, splitAt)
+        const remainingDigits = portDigits.slice(splitAt)
+        setTimeout(() => {
+          child.stderr.emit(
+            'data',
+            Buffer.from(`[elysia-audio-executor] listening on 127.0.0.1:${firstDigits}`),
+          )
+        }, 5)
+        setTimeout(() => {
+          child.stderr.emit('data', Buffer.from(`${remainingDigits} backend=null-audio\n`))
+        }, 12)
+        return child
+      },
+    })
+
+    const hello = await manager.start()
+    expect(hello.role).toBe(EXPECTED_EXECUTOR_ROLE)
+    expect(manager.boundPort).toBe(executor.port)
+    expect(rpcClient.targetPort).toBe(executor.port)
+    expect(spawnedArgsList[0]).toContain('--port')
+    expect(spawnedArgsList[0]).toContain('0')
+    expect(spawnedArgsList[0]).not.toContain('--token')
+    expect(spawnedEnvList[0]?.[AUDIO_EXECUTOR_TOKEN_ENV_VAR]).toBe(SECRET_TOKEN_VALUE)
+    expect(spawnedChildren[0]?.stderr.isResumed).toBe(true)
+
+    await manager.stop()
+  })
+
+  it('prevents ducking from getting stuck at 30% when player.ended arrives before player.play RPC response or when play fails', async () => {
+    let shouldFailNextVoicePlay = false
+    const executor = await startMockAudioExecutor({
+      token: SECRET_TOKEN_VALUE,
+      onPlay: (ws, frame) => {
+        if (frame.params?.channel !== AudioChannel.VOICE) return false
+        if (shouldFailNextVoicePlay) {
+          shouldFailNextVoicePlay = false
+          sendMockRpcError(ws, frame.id, REMOTE_DECODE_ERROR_CODE, 'Corrupt audio stream')
+          return true
+        }
+        // Adversarial race: emit player.ended BEFORE sending the JSON-RPC reply for player.play!
+        ws.send(
+          JSON.stringify({
+            jsonrpc: JSONRPC_VERSION,
+            method: ExecutorNotificationMethod.PLAYER_ENDED,
+            params: {
+              channel: AudioChannel.VOICE,
+              url: typeof frame.params?.url === 'string' ? frame.params.url : '',
+              reason: AudioEndedReason.COMPLETED,
+            },
+          }),
+        )
+        setTimeout(() => {
+          sendMockRpcReply(ws, frame.id, { ok: true, durationMs: 15 })
+        }, TEST_EARLY_ENDED_RPC_DELAY_MS)
+        return true
+      },
+    })
+    executors.push(executor)
+
+    const { dir, kernel } = await createTestWorkspaceWithConfig()
+    tempDirs.push(dir)
+    kernels.push(kernel)
+
+    const endedEvents: AudioEndedEvent[] = []
+    kernel.root.on(AUDIO_EVENT_ENDED, (event) => endedEvents.push(event))
+
+    await kernel.mountRootChild(
+      RootChildGroup.BUSINESS,
+      createAudioPlugin({ rootDir: dir, attackFadeMs: 0, releaseFadeMs: 0 }),
+      {
+        mode: AudioExecutorMode.ATTACH,
+        port: executor.port,
+        token: SECRET_TOKEN_VALUE,
+        musicVolume: TEST_FULL_MUSIC_VOLUME,
+        voiceVolume: TEST_VOICE_VOLUME,
+        ducking: { enabled: true, ratio: 0.3, releaseDelayMs: TEST_RACE_RELEASE_DELAY_MS },
+      },
+    )
+
+    const audio = kernel.root.audio
+
+    // Start background music at 100% volume.
+    await audio.play({
+      channel: AudioChannel.MUSIC,
+      audioBase64: Buffer.from('RIFFbgm').toString('base64'),
+      format: 'wav',
+      title: 'BGM',
+    })
+    const callsBeforeVoice = executor.calls.length
+
+    // Trigger short voice utterance where player.ended arrives BEFORE player.play resolves.
+    await audio.play({
+      channel: AudioChannel.VOICE,
+      audioBase64: Buffer.from('RIFFshort').toString('base64'),
+      format: 'wav',
+      title: 'Short Utterance',
+    })
+
+    // Voice must NOT remain stuck in playing=true after early player.ended.
+    expect(audio.getState().voice.playing).toBe(false)
+    expect(endedEvents).toHaveLength(1)
+    expect(endedEvents[0]).toMatchObject({
+      channel: AudioChannel.VOICE,
+      reason: AudioEndedReason.COMPLETED,
+    })
+
+    // Music volume must duck to 30 and then recover back to 100 (never stuck at 30!).
+    await waitUntil(() => {
+      const musicVolumeUpdates = executor.calls
+        .slice(callsBeforeVoice)
+        .filter(
+          (call) =>
+            call.method === ExecutorRpcMethod.PLAYER_VOLUME &&
+            call.params?.channel === AudioChannel.MUSIC,
+        )
+        .map((call) => call.params?.volume)
+      return (
+        musicVolumeUpdates.includes(TEST_DUCKED_FULL_VOLUME) &&
+        musicVolumeUpdates.at(-1) === TEST_FULL_MUSIC_VOLUME
+      )
+    })
+
+    // Now verify rollback when player.play rejects: voice playing resets to false and ducking restores to 100.
+    const callsBeforeFailedVoice = executor.calls.length
+    shouldFailNextVoicePlay = true
+    await expect(
+      audio.play({
+        channel: AudioChannel.VOICE,
+        audioBase64: Buffer.from('BROKEN').toString('base64'),
+        format: 'wav',
+      }),
+    ).rejects.toMatchObject({ code: AudioErrorCode.RPC_REMOTE_ERROR })
+
+    expect(audio.getState().voice.playing).toBe(false)
+    await waitUntil(() => {
+      const musicVolumeUpdates = executor.calls
+        .slice(callsBeforeFailedVoice)
+        .filter(
+          (call) =>
+            call.method === ExecutorRpcMethod.PLAYER_VOLUME &&
+            call.params?.channel === AudioChannel.MUSIC,
+        )
+        .map((call) => call.params?.volume)
+      return (
+        musicVolumeUpdates.includes(TEST_DUCKED_FULL_VOLUME) &&
+        musicVolumeUpdates.at(-1) === TEST_FULL_MUSIC_VOLUME
+      )
+    })
+  })
+
+  it('ignores stale player.ended from a superseded track so active playback and ducking stay intact', async () => {
+    const executor = await startMockAudioExecutor({ token: SECRET_TOKEN_VALUE })
+    executors.push(executor)
+
+    const { dir, kernel } = await createTestWorkspaceWithConfig()
+    tempDirs.push(dir)
+    kernels.push(kernel)
+
+    const ttsDir = path.join(dir, 'data', 'cache', 'tts')
+    await mkdir(ttsDir, { recursive: true })
+    const file1 = path.join(ttsDir, 'utt1.wav')
+    const file2 = path.join(ttsDir, 'utt2.wav')
+    await writeFile(file1, Buffer.from('RIFF1'))
+    await writeFile(file2, Buffer.from('RIFF2'))
+
+    const endedEvents: AudioEndedEvent[] = []
+    kernel.root.on(AUDIO_EVENT_ENDED, (event) => endedEvents.push(event))
+
+    await kernel.mountRootChild(
+      RootChildGroup.BUSINESS,
+      createAudioPlugin({ rootDir: dir, attackFadeMs: 0, releaseFadeMs: 0 }),
+      {
+        mode: AudioExecutorMode.ATTACH,
+        port: executor.port,
+        token: SECRET_TOKEN_VALUE,
+        musicVolume: TEST_FULL_MUSIC_VOLUME,
+        ducking: { enabled: true, ratio: 0.3, releaseDelayMs: 0 },
+      },
+    )
+
+    const audio = kernel.root.audio
+    await audio.play({ channel: AudioChannel.VOICE, url: pathToFileURL(file1).href })
+    const url1 = audio.getState().voice.url
+    await audio.play({ channel: AudioChannel.VOICE, url: pathToFileURL(file2).href })
+    const url2 = audio.getState().voice.url
+
+    const callsBeforeStaleEnd = executor.calls.length
+    // Late stale player.ended for utt1 arrives while utt2 is actively playing.
+    executor.emitNotification(ExecutorNotificationMethod.PLAYER_ENDED, {
+      channel: AudioChannel.VOICE,
+      url: url1,
+      reason: AudioEndedReason.COMPLETED,
+    })
+    await new Promise((resolveWait) => setTimeout(resolveWait, 30))
+
+    expect(audio.getState().voice.playing).toBe(true)
+    expect(audio.getState().voice.url).toBe(url2)
+    expect(endedEvents).toHaveLength(0)
+    // Music must NOT have restored to 100 while utt2 is still playing.
+    expect(
+      executor.calls
+        .slice(callsBeforeStaleEnd)
+        .some(
+          (call) =>
+            call.method === ExecutorRpcMethod.PLAYER_VOLUME &&
+            call.params?.volume === TEST_FULL_MUSIC_VOLUME,
+        ),
+    ).toBe(false)
+
+    // Matching player.ended for utt2 properly finishes voice and restores music to 100.
+    executor.emitNotification(ExecutorNotificationMethod.PLAYER_ENDED, {
+      channel: AudioChannel.VOICE,
+      url: url2,
+      reason: AudioEndedReason.COMPLETED,
+    })
+    await waitUntil(() => endedEvents.length === 1)
+    expect(audio.getState().voice.playing).toBe(false)
+    await waitUntil(() =>
+      executor.calls
+        .slice(callsBeforeStaleEnd)
+        .some(
+          (call) =>
+            call.method === ExecutorRpcMethod.PLAYER_VOLUME &&
+            call.params?.channel === AudioChannel.MUSIC &&
+            call.params?.volume === TEST_FULL_MUSIC_VOLUME,
+        ),
+    )
   })
 
   it('rejects managed startup cleanly when executablePath is missing or port never opens', async () => {
