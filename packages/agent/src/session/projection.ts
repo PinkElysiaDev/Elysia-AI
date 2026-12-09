@@ -5,6 +5,7 @@ import {
   ContentBlockType,
   type LlmMessage,
   LlmMessageRole,
+  type ToolResultContentBlock,
 } from '../llm/types.ts'
 import {
   type AgentEventRecord,
@@ -17,6 +18,15 @@ import {
 export const MAX_SPILL_PREVIEW_CHARS = 2_000
 
 const SPILL_PREVIEW_TRUNCATION_SUFFIX = '...[preview truncated]'
+const EMPTY_TOOL_OUTPUT_TEXT = '(empty tool output)'
+const RECOVERED_MISSING_TOOL_RESULT_TEXT = '[Recovered missing tool result]'
+const SINGLE_MESSAGE_STEP = 1
+const PAIRED_MESSAGE_STEP = 2
+const ALLOWED_USER_MESSAGE_BLOCK_TYPES: ReadonlySet<string> = new Set([
+  ContentBlockType.TEXT,
+  ContentBlockType.IMAGE,
+  ContentBlockType.FILE,
+])
 
 function ensureAscendingSeqOrder(events: readonly AgentEventRecord[]): readonly AgentEventRecord[] {
   for (let index = 1; index < events.length; index += 1) {
@@ -120,7 +130,9 @@ function projectCompactionEvent(event: AgentEventRecord): LlmMessage | null {
 }
 
 function projectUserMessageEvent(event: AgentEventRecord): LlmMessage | null {
-  const blocks = extractInlineContentBlocks(event.payload.content)
+  const blocks = extractInlineContentBlocks(event.payload.content).filter((block) =>
+    ALLOWED_USER_MESSAGE_BLOCK_TYPES.has(block.type),
+  )
   if (blocks.length > 0) {
     return { role: LlmMessageRole.USER, content: blocks }
   }
@@ -163,6 +175,40 @@ function resolveToolResultErrorFlag(payload: Readonly<Record<string, unknown>>):
   return false
 }
 
+function resolveProjectedToolResultContent(params: {
+  readonly toolName: string
+  readonly spill: SpillLocator | null
+  readonly inlineBlocks: readonly ContentBlock[]
+  readonly rawPreview: string
+  readonly isEligibleForMicrocompact: boolean
+  readonly inlineCharLimit: number
+}): readonly ContentBlock[] {
+  if (params.spill !== null) {
+    return [
+      {
+        type: ContentBlockType.TEXT,
+        text: formatSpillLocatorSummary(params.toolName, params.spill, params.rawPreview),
+      },
+    ]
+  }
+  if (params.isEligibleForMicrocompact && params.rawPreview.length > params.inlineCharLimit) {
+    return [
+      {
+        type: ContentBlockType.TEXT,
+        text: `[Folded historical tool output: ${params.toolName}, ${params.rawPreview.length} chars]`,
+      },
+    ]
+  }
+  const nonEmptyInlineBlocks = params.inlineBlocks.filter(
+    (block) => block.type !== ContentBlockType.TEXT || block.text.length > 0,
+  )
+  if (nonEmptyInlineBlocks.length > 0) {
+    return nonEmptyInlineBlocks
+  }
+  const fallbackText = params.rawPreview.length > 0 ? params.rawPreview : EMPTY_TOOL_OUTPUT_TEXT
+  return [{ type: ContentBlockType.TEXT, text: fallbackText }]
+}
+
 function projectToolResultEvent(
   event: AgentEventRecord,
   isEligibleForMicrocompact: boolean,
@@ -178,27 +224,14 @@ function projectToolResultEvent(
     typeof event.payload.preview === 'string'
       ? event.payload.preview
       : extractTextFromBlocks(inlineBlocks)
-
-  let projectedContent: readonly ContentBlock[]
-  if (spill !== null) {
-    projectedContent = [
-      {
-        type: ContentBlockType.TEXT,
-        text: formatSpillLocatorSummary(toolName, spill, rawPreview),
-      },
-    ]
-  } else if (isEligibleForMicrocompact && rawPreview.length > inlineCharLimit) {
-    projectedContent = [
-      {
-        type: ContentBlockType.TEXT,
-        text: `[Folded historical tool output: ${toolName}, ${rawPreview.length} chars]`,
-      },
-    ]
-  } else if (inlineBlocks.length > 0) {
-    projectedContent = inlineBlocks
-  } else {
-    projectedContent = [{ type: ContentBlockType.TEXT, text: rawPreview }]
-  }
+  const projectedContent = resolveProjectedToolResultContent({
+    toolName,
+    spill,
+    inlineBlocks,
+    rawPreview,
+    isEligibleForMicrocompact,
+    inlineCharLimit,
+  })
 
   return {
     role: LlmMessageRole.USER,
@@ -282,15 +315,132 @@ function appendOrMergeMessage(target: LlmMessage[], nextMessage: LlmMessage): vo
   target.push(nextMessage)
 }
 
+function createMissingToolResultBlock(toolUseId: string): ToolResultContentBlock {
+  return {
+    type: ContentBlockType.TOOL_RESULT,
+    toolUseId,
+    content: [{ type: ContentBlockType.TEXT, text: RECOVERED_MISSING_TOOL_RESULT_TEXT }],
+    isError: true,
+  }
+}
+
+function collectOrderedToolUseIds(blocks: readonly ContentBlock[]): readonly string[] {
+  const orderedIds: string[] = []
+  const seen = new Set<string>()
+  for (const block of blocks) {
+    if (block.type !== ContentBlockType.TOOL_USE || seen.has(block.id)) continue
+    seen.add(block.id)
+    orderedIds.push(block.id)
+  }
+  return orderedIds
+}
+
+function repairFollowingToolResultUserMessage(
+  expectedToolUseIds: readonly string[],
+  followingUserMessage: LlmMessage,
+): LlmMessage {
+  const expectedSet = new Set(expectedToolUseIds)
+  const seenResultIds = new Set<string>()
+  const matchedResults: ToolResultContentBlock[] = []
+  const trailingUserBlocks: ContentBlock[] = []
+
+  for (const block of followingUserMessage.content) {
+    if (block.type !== ContentBlockType.TOOL_RESULT) {
+      trailingUserBlocks.push(block)
+      continue
+    }
+    if (!expectedSet.has(block.toolUseId) || seenResultIds.has(block.toolUseId)) {
+      continue
+    }
+    seenResultIds.add(block.toolUseId)
+    matchedResults.push(block)
+  }
+
+  for (const expectedId of expectedToolUseIds) {
+    if (!seenResultIds.has(expectedId)) {
+      matchedResults.push(createMissingToolResultBlock(expectedId))
+    }
+  }
+
+  return {
+    role: LlmMessageRole.USER,
+    content: [...matchedResults, ...trailingUserBlocks],
+  }
+}
+
+function stripOrphanedToolResults(userMessage: LlmMessage): LlmMessage | null {
+  const remainingBlocks = userMessage.content.filter(
+    (block) => block.type !== ContentBlockType.TOOL_RESULT,
+  )
+  if (remainingBlocks.length === 0) return null
+  return { role: LlmMessageRole.USER, content: remainingBlocks }
+}
+
+/**
+ * Linearly enforce strict `tool_use` / `tool_result` pairing invariants across projected messages:
+ * - Every `ASSISTANT` message with `tool_use` IDs `U` is immediately followed by a `USER` message
+ *   containing exactly one `tool_result` per `id ∈ U` (deduplicating duplicates, stripping stray
+ *   `toolUseId ∉ U` blocks, and synthesizing `[Recovered missing tool result]` errors for gaps).
+ * - Any orphaned `tool_result` block not immediately preceded by a matching `ASSISTANT` `tool_use`
+ *   (such as stragglers crossing a `surface = 'replace'` compaction boundary) is stripped.
+ *
+ * @param messages - Merged {@link LlmMessage} sequence produced by event projection.
+ * @returns Protocol-compliant {@link LlmMessage} array with 100% closed tool pairings.
+ */
+export function enforceToolPairingInvariants(messages: readonly LlmMessage[]): LlmMessage[] {
+  const normalized: LlmMessage[] = []
+  let index = 0
+
+  while (index < messages.length) {
+    const current = messages[index]
+    if (!current) {
+      index += SINGLE_MESSAGE_STEP
+      continue
+    }
+    if (current.role === LlmMessageRole.USER) {
+      const cleanedUser = stripOrphanedToolResults(current)
+      if (cleanedUser) appendOrMergeMessage(normalized, cleanedUser)
+      index += SINGLE_MESSAGE_STEP
+      continue
+    }
+    if (current.role !== LlmMessageRole.ASSISTANT) {
+      normalized.push(current)
+      index += SINGLE_MESSAGE_STEP
+      continue
+    }
+
+    const expectedToolUseIds = collectOrderedToolUseIds(current.content)
+    appendOrMergeMessage(normalized, current)
+    if (expectedToolUseIds.length === 0) {
+      index += SINGLE_MESSAGE_STEP
+      continue
+    }
+
+    const following = messages[index + SINGLE_MESSAGE_STEP]
+    if (following?.role === LlmMessageRole.USER) {
+      normalized.push(repairFollowingToolResultUserMessage(expectedToolUseIds, following))
+      index += PAIRED_MESSAGE_STEP
+      continue
+    }
+    normalized.push({
+      role: LlmMessageRole.USER,
+      content: expectedToolUseIds.map((id) => createMissingToolResultBlock(id)),
+    })
+    index += SINGLE_MESSAGE_STEP
+  }
+
+  return normalized
+}
+
 /**
  * Pure, side-effect-free projection deriving the exact model-visible {@link LlmMessage} sequence
  * from persisted `agent_events` records (enforcing the *Model-visible means logged* invariant).
  *
  * - Locates the latest visible `surface = 'replace'` compaction anchor and ignores replaced history.
  * - Strictly skips all `ignorable = 1` and `surface = 'ephemeral'` events (e.g. `assistant.attempt`).
+ * - Whitelists `user.message` blocks to `text` / `image` / `file`, rejecting spoofed tool blocks.
  * - Renders `spill` tool outputs as compact previews + immutable locator summaries without disk I/O.
- * - Merges consecutive same-role assistant (`assistant.message` + `tool.call`s) and user
- *   (`tool.result`s / `steer`) turns for strict provider protocol compatibility.
+ * - Enforces strict `tool_use` ↔ `tool_result` pairing invariants for provider protocol compliance.
  *
  * @param events - Persisted {@link AgentEventRecord} sequence.
  * @param options - Optional in-memory `microcompact` folding settings.
@@ -317,5 +467,5 @@ export function deriveMessages(
     appendOrMergeMessage(messages, projected)
   }
 
-  return Object.freeze(messages)
+  return Object.freeze(enforceToolPairingInvariants(messages))
 }

@@ -241,6 +241,36 @@ export interface ApprovalWaitResult {
 }
 
 /**
+ * Callback invoked when a rehydrated pending approval resolves, expires, or is cancelled.
+ */
+export type RehydratedApprovalHandler = (
+  result: ApprovalWaitResult,
+  ticket: PendingApprovalView,
+) => Promise<void> | void
+
+/**
+ * Options accepted by {@link ApprovalBroker.rehydratePendingApproval}.
+ */
+export interface RehydratePendingApprovalOptions extends WaitForApprovalOptions {
+  /** When `true`, re-emits `agent/approval-requested` so listeners can republish pending cards. */
+  readonly shouldReemitRequest?: boolean
+}
+
+/**
+ * Outcome returned by {@link ApprovalBroker.rehydratePendingApproval}.
+ */
+export interface RehydratePendingApprovalResult {
+  /** `true` when an in-memory waiter and expiry timer were attached for a live pending ticket. */
+  readonly isRehydrated: boolean
+  /** Snapshot of the approval ticket when found in `agent_approvals`, or `null` when absent. */
+  readonly ticket: PendingApprovalView | null
+  /** Terminal status when the approval was already resolved or expired prior to rehydration. */
+  readonly terminalStatus?: Exclude<ApprovalStatus, typeof ApprovalStatus.PENDING>
+  /** Promise settling once the rehydrated handler finishes, or `null` if no handler was scheduled. */
+  readonly settled: Promise<void> | null
+}
+
+/**
  * Query filter accepted by {@link ApprovalBroker.listPendingApprovals}.
  */
 export interface ListPendingApprovalsFilter {
@@ -281,8 +311,15 @@ interface ApprovalDbRow {
   readonly resolved_at: number | null
 }
 
+interface WaiterScopeRef {
+  readonly sessionId: string
+  readonly turnId: string
+}
+
 interface PendingWaiterEntry {
   readonly approvalId: string
+  readonly sessionId: string
+  readonly turnId: string
   readonly promise: Promise<ApprovalWaitResult>
   readonly resolve: (result: ApprovalWaitResult) => void
   readonly reject: (error: unknown) => void
@@ -607,7 +644,12 @@ function buildApprovalRequestedPayload(params: InsertApprovalParams): Record<str
 async function resolveNextSessionStatusAfterApprovalClose(
   trx: AgentKysely,
   sessionId: string,
+  hasActiveWaiter: boolean,
 ): Promise<AgentSessionStatus | undefined> {
+  // Never blindly mark a session RUNNING when no live in-memory waiter will resume execution.
+  if (!hasActiveWaiter) {
+    return undefined
+  }
   const sessionRow = await trx
     .selectFrom('agent_sessions')
     .select(['status'])
@@ -646,6 +688,7 @@ export class ApprovalBroker {
 
   private readonly waiters = new Map<string, PendingWaiterEntry>()
   private readonly justificationsById = new Map<string, string>()
+  private readonly activeRehydratedResults = new Map<string, ApprovalWaitResult>()
   private detachGeneration = 0
   private lastDetachReason = DETACHED_DEFAULT_REASON
 
@@ -675,6 +718,31 @@ export class ApprovalBroker {
   /** Number of currently attached in-memory waiters suspended on pending approvals. */
   get activeWaiterCount(): number {
     return this.waiters.size
+  }
+
+  /**
+   * Check whether an in-memory waiter is currently attached for `approvalId`.
+   *
+   * @param approvalId - Persisted `agent_approvals.id`.
+   * @returns `true` if a live waiter is registered for `approvalId`.
+   */
+  hasActiveWaiter(approvalId: string): boolean {
+    return this.waiters.has(approvalId)
+  }
+
+  /**
+   * Check whether any in-memory approval waiter is currently suspended for `turnId`.
+   *
+   * @param turnId - Owning Turn identifier.
+   * @returns `true` if at least one live waiter belongs to `turnId`.
+   */
+  hasActiveWaiterForTurn(turnId: string): boolean {
+    for (const entry of this.waiters.values()) {
+      if (entry.turnId === turnId && !entry.isSettled) {
+        return true
+      }
+    }
+    return false
   }
 
   /**
@@ -713,7 +781,12 @@ export class ApprovalBroker {
     // so synchronous listeners invoking resolveApproval immediately hit validateEditedArgs and wake us.
     const waitPromise = persisted.ticket.isExisting
       ? this.waitForResolution(persisted.ticket.id, waitOptions)
-      : this.attachWaiter(persisted.ticket.id, persisted.ticket.expiresAt, waitOptions)
+      : this.attachWaiter(
+          persisted.ticket.id,
+          persisted.ticket.expiresAt,
+          { sessionId: persisted.ticket.sessionId, turnId: persisted.ticket.turnId },
+          waitOptions,
+        )
 
     try {
       this.recordPostCommitApprovalEvents(persisted)
@@ -754,7 +827,7 @@ export class ApprovalBroker {
       })
     }
     if (row.status !== ApprovalStatus.PENDING) {
-      return mapRowToWaitResult(row, this.now())
+      return this.activeRehydratedResults.get(row.id) ?? mapRowToWaitResult(row, this.now())
     }
     if (row.expires_at <= this.now()) {
       await this.expireApprovalById(approvalId)
@@ -762,7 +835,69 @@ export class ApprovalBroker {
       return mapRowToWaitResult(expiredRow ?? row, this.now())
     }
 
-    return this.attachWaiter(row.id, row.expires_at, options)
+    return this.attachWaiter(
+      row.id,
+      row.expires_at,
+      { sessionId: row.session_id, turnId: row.turn_id },
+      options,
+    )
+  }
+
+  /**
+   * Re-attach an in-memory waiter and `expires_at` fail-closed timer for an unexpired `pending`
+   * approval persisted prior to process restart, invoking `onResolved` upon terminal settlement.
+   *
+   * If the ticket expired between startup recovery and rehydration, expires it immediately via
+   * CAS and still delivers the terminal expiration result to `onResolved`.
+   *
+   * @param approvalId - Persisted `agent_approvals.id` surviving restart.
+   * @param onResolved - Recovery handler executed when the ticket resolves or expires.
+   * @param options - Optional cancellation signal, `editedArgs` validator, and re-emit flag.
+   * @returns Frozen {@link RehydratePendingApprovalResult} describing attachment and settlement.
+   */
+  async rehydratePendingApproval(
+    approvalId: string,
+    onResolved: RehydratedApprovalHandler,
+    options?: RehydratePendingApprovalOptions,
+  ): Promise<RehydratePendingApprovalResult> {
+    const normalizedId = assertNonEmptyString(approvalId, 'approvalId')
+    options?.signal?.throwIfAborted()
+    const startGeneration = this.detachGeneration
+
+    const row = await this.selectApprovalRow(normalizedId)
+    if (!row || this.detachGeneration !== startGeneration) {
+      return Object.freeze({ isRehydrated: false, ticket: null, settled: null })
+    }
+    const ticket = mapRowToPendingView(row, this.justificationsById.get(row.id))
+    if (row.status !== ApprovalStatus.PENDING) {
+      return Object.freeze({
+        isRehydrated: false,
+        ticket,
+        terminalStatus: row.status,
+        settled: null,
+      })
+    }
+    if (row.expires_at <= this.now()) {
+      return this.settleExpiredDuringRehydration(row, ticket, onResolved)
+    }
+
+    const waitPromise = this.attachWaiter(
+      row.id,
+      row.expires_at,
+      { sessionId: row.session_id, turnId: row.turn_id },
+      options,
+    )
+    const settled = this.bindRehydratedSettlement(
+      row.id,
+      ticket,
+      waitPromise,
+      onResolved,
+      options?.signal,
+    )
+    if (options?.shouldReemitRequest) {
+      this.reemitApprovalRequestSafely(row, ticket)
+    }
+    return Object.freeze({ isRehydrated: true, ticket, settled })
   }
 
   /**
@@ -1093,6 +1228,7 @@ export class ApprovalBroker {
   private attachWaiter(
     approvalId: string,
     expiresAt: number,
+    scope: WaiterScopeRef,
     options?: WaitForApprovalOptions,
   ): Promise<ApprovalWaitResult> {
     const existing = this.waiters.get(approvalId)
@@ -1120,6 +1256,8 @@ export class ApprovalBroker {
     const detachAbortListener = this.bindWaiterAbortSignal(approvalId, options)
     this.waiters.set(approvalId, {
       approvalId,
+      sessionId: scope.sessionId,
+      turnId: scope.turnId,
       promise,
       resolve: resolvePromise,
       reject: rejectPromise,
@@ -1129,6 +1267,90 @@ export class ApprovalBroker {
       isSettled: false,
     })
     return promise
+  }
+
+  private async settleExpiredDuringRehydration(
+    row: ApprovalDbRow,
+    ticket: PendingApprovalView,
+    onResolved: RehydratedApprovalHandler,
+  ): Promise<RehydratePendingApprovalResult> {
+    await this.expireApprovalById(row.id)
+    const latestRow = await this.selectApprovalRow(row.id)
+    const terminalRow = latestRow ?? row
+    const terminalStatus =
+      terminalRow.status === ApprovalStatus.PENDING ? ApprovalStatus.EXPIRED : terminalRow.status
+    const waitResult = mapRowToWaitResult({ ...terminalRow, status: terminalStatus }, this.now())
+    const settled = this.invokeRehydratedHandler(row.id, ticket, waitResult, onResolved)
+    return Object.freeze({
+      isRehydrated: false,
+      ticket,
+      terminalStatus,
+      settled,
+    })
+  }
+
+  private bindRehydratedSettlement(
+    approvalId: string,
+    ticket: PendingApprovalView,
+    waitPromise: Promise<ApprovalWaitResult>,
+    onResolved: RehydratedApprovalHandler,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    return waitPromise.then(
+      (result) => this.invokeRehydratedHandler(approvalId, ticket, result, onResolved),
+      (error: unknown) => {
+        const isExpectedDetach =
+          signal?.aborted === true ||
+          (ElysiaError.is(error) && error.code === AgentErrorCode.TURN_CANCELLED)
+        if (!isExpectedDetach) {
+          this.ctx
+            ?.logger(APPROVAL_LOGGER_SCOPE)
+            .warn({ err: error, approvalId }, 'rehydrated approval waiter rejected')
+        }
+      },
+    )
+  }
+
+  private async invokeRehydratedHandler(
+    approvalId: string,
+    ticket: PendingApprovalView,
+    result: ApprovalWaitResult,
+    onResolved: RehydratedApprovalHandler,
+  ): Promise<void> {
+    this.activeRehydratedResults.set(approvalId, result)
+    try {
+      await onResolved(result, ticket)
+    } catch (error: unknown) {
+      this.ctx
+        ?.logger(APPROVAL_LOGGER_SCOPE)
+        .error({ err: error, approvalId }, 'rehydrated approval handler failed')
+    } finally {
+      this.activeRehydratedResults.delete(approvalId)
+    }
+  }
+
+  private reemitApprovalRequestSafely(row: ApprovalDbRow, ticket: PendingApprovalView): void {
+    try {
+      this.emitApprovalRequested(
+        Object.freeze({
+          approvalId: row.id,
+          sessionId: row.session_id,
+          turnId: row.turn_id,
+          toolCallId: row.tool_call_id,
+          toolName: row.tool_name,
+          normalizedArgs: ticket.normalizedArgs,
+          riskLevel: row.risk_level,
+          requestedByUserId: row.requested_by_user_id,
+          justification: ticket.justification,
+          expiresAt: row.expires_at,
+          createdAt: row.created_at,
+        }),
+      )
+    } catch (error: unknown) {
+      this.ctx
+        ?.logger(APPROVAL_LOGGER_SCOPE)
+        .warn({ err: error, approvalId: row.id }, 'failed to re-emit approval-requested event')
+    }
   }
 
   private bindWaiterAbortSignal(approvalId: string, options?: WaitForApprovalOptions): () => void {
@@ -1320,6 +1542,7 @@ export class ApprovalBroker {
     const nextSessionStatus = await resolveNextSessionStatusAfterApprovalClose(
       trx,
       existingRow.session_id,
+      this.waiters.has(existingRow.id),
     )
     const eventRecord = await appendApprovalAuditEventInTrx(trx, {
       sessionId: existingRow.session_id,
@@ -1412,6 +1635,7 @@ export class ApprovalBroker {
       const nextSessionStatus = await resolveNextSessionStatusAfterApprovalClose(
         trx,
         row.session_id,
+        this.waiters.has(row.id),
       )
       return appendApprovalAuditEventInTrx(trx, {
         sessionId: row.session_id,

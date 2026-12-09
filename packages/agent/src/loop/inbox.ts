@@ -1,7 +1,7 @@
-import { EventSurface } from '@elysia-ai/database'
+import { AgentSessionStatus, EventSurface, type IntBool } from '@elysia-ai/database'
 import { AsyncSerialMutex, ElysiaError, ErrorDomain, isPlainRecord } from '@elysia-ai/kernel'
 import type { ContentBlock } from '../llm/types.ts'
-import { type EventAppender, generateUuidV7 } from '../session/store.ts'
+import { type EventAppender, generateUuidV7, type SessionDbHandle } from '../session/store.ts'
 import {
   type AgentEventRecord,
   AgentEventType,
@@ -32,6 +32,8 @@ export interface InboxLogger {
 export interface DurableInboxOptions {
   /** Append-only event store backing `inbox.enqueued` and `inbox.dequeued` persistence. */
   readonly appender: EventAppender
+  /** Optional database handle enabling cross-session pending inbox discovery on startup. */
+  readonly db?: SessionDbHandle
   /** Optional structured logger recording downgraded unauthorized `steer` attempts. */
   readonly logger?: InboxLogger
   /** Optional injectable wall-clock function returning UTC milliseconds. */
@@ -332,12 +334,62 @@ function buildDequeuedEventInput(
   }
 }
 
+interface InboxEventDbRow {
+  readonly session_id: string
+  readonly seq: number
+  readonly turn_id: string
+  readonly step_id: string | null
+  readonly type: string
+  readonly surface: EventSurface
+  readonly ignorable: IntBool
+  readonly payload_json: string
+  readonly created_at: number
+}
+
+function mapInboxEventRow(row: InboxEventDbRow): AgentEventRecord | null {
+  try {
+    const parsed: unknown = JSON.parse(row.payload_json)
+    if (!isPlainRecord(parsed)) return null
+    return Object.freeze({
+      sessionId: row.session_id,
+      seq: row.seq,
+      turnId: row.turn_id,
+      stepId: row.step_id,
+      type: row.type,
+      surface: row.surface,
+      ignorable: row.ignorable,
+      payload: parsed,
+      createdAt: row.created_at,
+    })
+  } catch {
+    return null
+  }
+}
+
+function groupInboxEventsBySession(
+  rows: readonly InboxEventDbRow[],
+): Map<string, AgentEventRecord[]> {
+  const grouped = new Map<string, AgentEventRecord[]>()
+  for (const row of rows) {
+    const record = mapInboxEventRow(row)
+    if (!record) continue
+    const list = grouped.get(row.session_id)
+    if (list) {
+      list.push(record)
+    } else {
+      grouped.set(row.session_id, [record])
+    }
+  }
+  return grouped
+}
+
 /**
  * Append-only Durable Inbox coordinating `followup` (next-turn) and `steer` (next-step) queues
  * purely through persisted `inbox.enqueued` / `inbox.dequeued` events in `agent_events`.
  */
 export class DurableInbox {
   private readonly appender: EventAppender
+  private readonly db: SessionDbHandle | undefined
   private readonly logger: InboxLogger | undefined
   private readonly now: () => number
   private readonly sessionLocks = new KeyedSerialLock()
@@ -345,10 +397,11 @@ export class DurableInbox {
   /**
    * Construct a {@link DurableInbox} backed by an {@link EventAppender}.
    *
-   * @param options - Event appender, optional security logger, and clock provider.
+   * @param options - Event appender, optional database handle, optional security logger, and clock.
    */
   constructor(options: DurableInboxOptions) {
     this.appender = options.appender
+    this.db = options.db
     this.logger = options.logger
     this.now = options.now ?? Date.now
   }
@@ -427,6 +480,50 @@ export class DurableInbox {
   async listPending(sessionId: string): Promise<ReconstructedInboxQueues> {
     const events = await this.appender.loadAllEvents(sessionId)
     return reconstructPendingInbox(events)
+  }
+
+  /**
+   * List all `idle` session IDs that currently hold at least one unconsumed `inbox.enqueued`
+   * event (ordered oldest-updated session first) for automatic startup drain.
+   *
+   * @returns Frozen list of idle session IDs with pending persisted inbox items.
+   */
+  async listSessionIdsWithPendingItems(): Promise<readonly string[]> {
+    if (!this.db) return Object.freeze([])
+
+    const rows = await this.db.kysely
+      .selectFrom('agent_events')
+      .innerJoin('agent_sessions', 'agent_sessions.id', 'agent_events.session_id')
+      .select([
+        'agent_events.session_id',
+        'agent_events.seq',
+        'agent_events.turn_id',
+        'agent_events.step_id',
+        'agent_events.type',
+        'agent_events.surface',
+        'agent_events.ignorable',
+        'agent_events.payload_json',
+        'agent_events.created_at',
+      ])
+      .where('agent_sessions.status', '=', AgentSessionStatus.IDLE)
+      .where('agent_events.type', 'in', [
+        AgentEventType.INBOX_ENQUEUED,
+        AgentEventType.INBOX_DEQUEUED,
+      ])
+      .orderBy('agent_sessions.updated_at', 'asc')
+      .orderBy('agent_sessions.id', 'asc')
+      .orderBy('agent_events.seq', 'asc')
+      .execute()
+
+    const grouped = groupInboxEventsBySession(rows)
+    const pendingSessionIds: string[] = []
+    for (const [sessionId, sessionEvents] of grouped.entries()) {
+      const queues = reconstructPendingInbox(sessionEvents)
+      if (queues.steer.length > 0 || queues.followup.length > 0) {
+        pendingSessionIds.push(sessionId)
+      }
+    }
+    return Object.freeze(pendingSessionIds)
   }
 
   /**

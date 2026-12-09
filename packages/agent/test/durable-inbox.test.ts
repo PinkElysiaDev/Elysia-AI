@@ -1,3 +1,6 @@
+import { mkdtemp, rm } from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
 import { AgentSessionStatus, DatabaseService, SQLITE_MEMORY_PATH } from '@elysia-ai/database'
 import {
   type Context,
@@ -38,6 +41,8 @@ const TEST_PROVIDER_ID = 'mock'
 const CONTEXT_WINDOW_SIZE = 32_000
 const MAX_OUTPUT_TOKENS = 4_096
 const CLEAN_SHUTDOWN_EXIT_CODE = 0
+const POLL_INTERVAL_MS = 15
+const POLL_TIMEOUT_MS = 3_000
 
 const ALICE_INITIATOR: PrincipalRef = Object.freeze({
   userId: 'user-alice',
@@ -77,10 +82,17 @@ class InMemoryConfigService extends Service {
   static readonly provide = 'config' as const
   private readonly snapshotData: ReturnType<typeof ElysiaRootConfigSchema.parse>
 
-  constructor(ctx: Context, maxConcurrentTurns = 8) {
+  constructor(
+    ctx: Context,
+    options?: number | { readonly maxConcurrentTurns?: number; readonly dbUrl?: string },
+  ) {
     super(ctx, 'config')
+    const maxConcurrentTurns =
+      typeof options === 'number' ? options : (options?.maxConcurrentTurns ?? 8)
+    const dbUrl =
+      typeof options === 'object' ? (options.dbUrl ?? SQLITE_MEMORY_PATH) : SQLITE_MEMORY_PATH
     this.snapshotData = ElysiaRootConfigSchema.parse({
-      database: { url: SQLITE_MEMORY_PATH },
+      database: { url: dbUrl },
       agent: { defaultModel: TEST_MODEL_ID, maxConcurrentTurns },
     })
   }
@@ -99,6 +111,7 @@ class InMemoryConfigService extends Service {
 }
 
 const activeKernels: KernelHandle[] = []
+const tempDirs: string[] = []
 
 afterEach(async () => {
   while (activeKernels.length > 0) {
@@ -110,7 +123,22 @@ afterEach(async () => {
       })
     }
   }
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop()
+    if (dir) {
+      await rm(dir, { recursive: true, force: true })
+    }
+  }
 })
+
+async function waitForInboxCondition(predicate: () => Promise<boolean>): Promise<void> {
+  const deadline = Date.now() + POLL_TIMEOUT_MS
+  while (Date.now() < deadline) {
+    if (await predicate()) return
+    await new Promise<void>((resolve) => setTimeout(resolve, POLL_INTERVAL_MS))
+  }
+  throw new Error('Timed out waiting for persisted DurableInbox startup drain')
+}
 
 function buildModelInfo(): LlmModelInfo {
   return {
@@ -770,5 +798,179 @@ describe('DurableInbox followup, steer authorization, and crash replay', () => {
 
     const archivedSession = await harness.kernel.root.agent.getSession(harness.sessionId)
     expect(archivedSession?.status).toBe(AgentSessionStatus.ARCHIVED)
+  })
+
+  it('automatically lists and drains persisted followup items across sessions after AgentService restart respecting maxConcurrentTurns', async () => {
+    const tempDir = await mkdtemp(path.join(os.tmpdir(), 'elysia-inbox-restart-'))
+    tempDirs.push(tempDir)
+    const dbUrl = path.join(tempDir, 'durable-inbox-restart.sqlite')
+
+    // Process 1: seed idle sessions with persisted followups + non-drainable sessions (consumed, waiting_approval, archived).
+    const kernel1 = createKernel({
+      rootDir: '/virtual/durable-inbox-restart-1',
+      logLevel: LogLevel.ERROR,
+      logDestination: { write: () => {} },
+    })
+    activeKernels.push(kernel1)
+    await kernel1.mountRootChild(RootChildGroup.CONTROL_PLANE, InMemoryConfigService, {
+      maxConcurrentTurns: 1,
+      dbUrl,
+    })
+    await kernel1.mountRootChild(RootChildGroup.DATABASE, DatabaseService)
+    await kernel1.mountRootChild(RootChildGroup.BUSINESS, LlmService, { defaultMaxRetries: 0 })
+    await kernel1.mountRootChild(RootChildGroup.BUSINESS, AgentService, {
+      loopConfig: { defaultModel: TEST_MODEL_ID, maxConcurrentTurns: 1 },
+    })
+
+    let seedClockMs = Date.now()
+    const nextSeedNow = (): number => {
+      seedClockMs += 1
+      return seedClockMs
+    }
+    const dbHandle1 = createSessionDbHandle(kernel1.root.db.kysely)
+    const appender1 = new EventAppender({ db: dbHandle1, now: nextSeedNow })
+    const inbox1 = createDurableInbox({ appender: appender1, db: dbHandle1, now: nextSeedNow })
+
+    const sessionPendingA = await appender1.createSession({
+      conversationKey: 'restart-inbox:pending-a',
+      platform: 'cli',
+      botId: 'local',
+      channelId: 'ch-a',
+      modelId: TEST_MODEL_ID,
+    })
+    const sessionPendingB = await appender1.createSession({
+      conversationKey: 'restart-inbox:pending-b',
+      platform: 'cli',
+      botId: 'local',
+      channelId: 'ch-b',
+      modelId: TEST_MODEL_ID,
+    })
+    const sessionConsumed = await appender1.createSession({
+      conversationKey: 'restart-inbox:consumed',
+      platform: 'cli',
+      botId: 'local',
+      channelId: 'ch-consumed',
+      modelId: TEST_MODEL_ID,
+    })
+    const sessionArchived = await appender1.createSession({
+      conversationKey: 'restart-inbox:archived',
+      platform: 'cli',
+      botId: 'local',
+      channelId: 'ch-archived',
+      modelId: TEST_MODEL_ID,
+    })
+
+    await inbox1.enqueue({
+      sessionId: sessionPendingA.id,
+      content: [{ type: ContentBlockType.TEXT, text: 'Persisted followup A' }],
+      principal: ALICE_INITIATOR,
+      requestedMode: InboxMode.FOLLOWUP,
+    })
+    await inbox1.enqueue({
+      sessionId: sessionPendingB.id,
+      content: [{ type: ContentBlockType.TEXT, text: 'Persisted followup B' }],
+      principal: BOB_MEMBER,
+      requestedMode: InboxMode.FOLLOWUP,
+    })
+    const consumedItem = await inbox1.enqueue({
+      sessionId: sessionConsumed.id,
+      content: [{ type: ContentBlockType.TEXT, text: 'Already consumed' }],
+      principal: ALICE_INITIATOR,
+      requestedMode: InboxMode.FOLLOWUP,
+    })
+    await inbox1.dequeueNext(sessionConsumed.id, InboxMode.FOLLOWUP, {
+      turnId: consumedItem.item.inboxId,
+    })
+    await inbox1.enqueue({
+      sessionId: sessionArchived.id,
+      content: [{ type: ContentBlockType.TEXT, text: 'Archived session message' }],
+      principal: BOB_MEMBER,
+      requestedMode: InboxMode.FOLLOWUP,
+    })
+    await appender1.archiveSession(sessionArchived.id)
+
+    expect(await inbox1.listSessionIdsWithPendingItems()).toEqual([
+      sessionPendingA.id,
+      sessionPendingB.id,
+    ])
+
+    // Destroy old AgentService / kernel to simulate process restart.
+    const idx1 = activeKernels.indexOf(kernel1)
+    if (idx1 >= 0) activeKernels.splice(idx1, 1)
+    await kernel1.shutdown({
+      reason: ShutdownReason.MANUAL,
+      exitCode: CLEAN_SHUTDOWN_EXIT_CODE,
+    })
+
+    // Process 2: start brand-new AgentService against the exact same SQLite file with maxConcurrentTurns = 1.
+    const kernel2 = createKernel({
+      rootDir: '/virtual/durable-inbox-restart-2',
+      logLevel: LogLevel.ERROR,
+      logDestination: { write: () => {} },
+    })
+    activeKernels.push(kernel2)
+    await kernel2.mountRootChild(RootChildGroup.CONTROL_PLANE, InMemoryConfigService, {
+      maxConcurrentTurns: 1,
+      dbUrl,
+    })
+    await kernel2.mountRootChild(RootChildGroup.DATABASE, DatabaseService)
+    await kernel2.mountRootChild(RootChildGroup.BUSINESS, LlmService, { defaultMaxRetries: 0 })
+
+    let inFlightCount = 0
+    let maxObservedConcurrency = 0
+    const drainedPrompts: string[] = []
+    const provider: LlmProvider = {
+      id: TEST_PROVIDER_ID,
+      displayName: 'Restart Drain Mock Provider',
+      listModels: () => [buildModelInfo()],
+      stream(req) {
+        return {
+          async *[Symbol.asyncIterator]() {
+            inFlightCount += 1
+            maxObservedConcurrency = Math.max(maxObservedConcurrency, inFlightCount)
+            const promptText = extractAllUserTexts(req).join(' | ')
+            drainedPrompts.push(promptText)
+            try {
+              await new Promise<void>((resolve) => setTimeout(resolve, POLL_INTERVAL_MS))
+              yield* yieldText(`Auto-drained: ${promptText}`)
+            } finally {
+              inFlightCount -= 1
+            }
+          },
+        }
+      },
+    }
+    kernel2.root.llm.registerProvider(provider)
+
+    await kernel2.mountRootChild(RootChildGroup.BUSINESS, AgentService, {
+      loopConfig: { defaultModel: TEST_MODEL_ID, maxConcurrentTurns: 1 },
+    })
+
+    // Without any manual drainSessionInbox() call, AgentService automatically drains both persisted sessions!
+    await waitForInboxCondition(async () => {
+      const threadA = await kernel2.root.agent.getThread(sessionPendingA.id)
+      const threadB = await kernel2.root.agent.getThread(sessionPendingB.id)
+      const hasCompletedA =
+        threadA?.events.some((event) => event.type === AgentEventType.TURN_COMPLETED) ?? false
+      const hasCompletedB =
+        threadB?.events.some((event) => event.type === AgentEventType.TURN_COMPLETED) ?? false
+      return (
+        hasCompletedA &&
+        hasCompletedB &&
+        threadA?.session.status === AgentSessionStatus.IDLE &&
+        threadB?.session.status === AgentSessionStatus.IDLE
+      )
+    })
+
+    expect(maxObservedConcurrency).toBe(1)
+    expect(drainedPrompts).toContain('Persisted followup A')
+    expect(drainedPrompts).toContain('Persisted followup B')
+    expect(drainedPrompts).not.toContain('Already consumed')
+    expect(drainedPrompts).not.toContain('Archived session message')
+
+    const threadA = await kernel2.root.agent.getThread(sessionPendingA.id)
+    const threadB = await kernel2.root.agent.getThread(sessionPendingB.id)
+    expect(reconstructPendingInbox(threadA?.events ?? []).followup).toHaveLength(0)
+    expect(reconstructPendingInbox(threadB?.events ?? []).followup).toHaveLength(0)
   })
 })

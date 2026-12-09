@@ -1,10 +1,11 @@
 import path from 'node:path'
-import { AgentSessionStatus, EventSurface } from '@elysia-ai/database'
+import { AgentSessionStatus, ApprovalStatus, EventSurface } from '@elysia-ai/database'
 import {
   type Context,
   type Disposable,
   ElysiaError,
   ErrorDomain,
+  isPlainRecord,
   type PageResult,
   type SecretRedactor,
   Service,
@@ -46,6 +47,7 @@ import { createSpillStore, type SpillConfig, type SpillStore } from '../memory/s
 import { PromptComposer } from '../prompt/composer.ts'
 import {
   createSkillReadTool,
+  extractLoadedSkillsFromMessages,
   SKILL_READ_TOOL_NAME,
   SkillErrorCode,
   type SkillLoadedAuditInfo,
@@ -55,12 +57,21 @@ import {
   SkillsConfigSchema,
 } from '../prompt/skills.ts'
 import { deriveMessages, formatSpillLocatorSummary } from '../session/projection.ts'
-import { recoverCrashedSessions } from '../session/recovery.ts'
+import {
+  buildRecoveredToolResultEvent,
+  buildRehydratedApprovalAbortedEvent,
+  buildRehydratedApprovalCompletedEvent,
+  buildRehydratedApprovalErrorResultEvent,
+  extractRecoveredApprovalOriginContext,
+  type RecoveredApprovalOriginContext,
+  recoverCrashedSessions,
+} from '../session/recovery.ts'
 import { EventAppender, generateUuidV7 } from '../session/store.ts'
 import {
   type AgentEventRecord,
   AgentEventType,
   type AgentSessionRecord,
+  type AppendEventInput,
   type CrashRecoveryReport,
   type PrincipalRef,
   SessionErrorCode,
@@ -89,7 +100,10 @@ import {
   type ApprovalBroker,
   type ApprovalBrokerResolveResult,
   type ApprovalRecordView,
+  type ApprovalWaitResult,
   createApprovalBroker,
+  type EditedArgsValidationRequest,
+  type EditedArgsValidationResult,
   type ListPendingApprovalsFilter,
   type ResolveApprovalWithSourceInput,
 } from '../tools/approvals.ts'
@@ -102,24 +116,34 @@ import {
   type SkillGateCheckResult,
   type ToolOutputSpillContext,
 } from '../tools/pipeline.ts'
+import {
+  type CanonicalFrozenValue,
+  canonicalizeAndFreezeValue,
+  evaluateBaselineGuardDecision,
+} from '../tools/pipeline-shared.ts'
 import { createToolRegistry, type ToolRegistry } from '../tools/registry.ts'
 import type { SandboxBackend, SandboxPolicy } from '../tools/sandbox/index.ts'
 import { createToolSearch, type ToolSearch, type ToolSearchOptions } from '../tools/tool-search.ts'
-import type {
-  PendingApprovalView,
-  SandboxMode,
-  ToolBatchExecutionItem,
-  ToolCallRequest,
-  ToolEntry,
-  ToolEntryMetadata,
-  ToolExecutionResult,
-  ToolListFilter,
+import {
+  type PendingApprovalView,
+  type SandboxMode,
+  type ToolBatchExecutionItem,
+  type ToolCallRequest,
+  type ToolEntry,
+  type ToolEntryMetadata,
+  ToolErrorCode,
+  type ToolExecutionContext,
+  type ToolExecutionResult,
+  ToolGuardAction,
+  type ToolListFilter,
+  type ToolPreExecuteDecision,
 } from '../tools/types.ts'
 import { createDurableInbox, type DurableInbox, KeyedSerialLock } from './inbox.ts'
 import { TurnMachine } from './turn-machine.ts'
 import {
   type ActiveTurnSnapshot,
   AgentErrorCode,
+  AgentEventName,
   type AgentLoopConfig,
   AgentLoopConfigSchema,
   type AgentServiceApi,
@@ -153,6 +177,7 @@ const HTTP_STATUS_CONFLICT = 409
 const HTTP_STATUS_TOO_MANY_REQUESTS = 429
 const HTTP_STATUS_CLIENT_CLOSED = 499
 const HTTP_STATUS_SERVICE_UNAVAILABLE = 503
+const REMAINING_PENDING_CHECK_LIMIT = 1
 
 /**
  * Optional configuration overrides accepted by {@link AgentService}.
@@ -326,6 +351,25 @@ function resolveDefaultSpillDir(
     return path.resolve(overrideSpillDir)
   }
   return path.resolve(workspaceRoot ?? process.cwd(), DATA_DIR_SEGMENT, SPILLS_DIR_SEGMENT)
+}
+
+function checkRehydratedSkillPrecondition(
+  entry: ToolEntry,
+  approval: PendingApprovalView,
+  loadedSkills: ReadonlySet<string>,
+): EditedArgsValidationResult | null {
+  if (!entry.requiredSkills || entry.requiredSkills.length === 0) {
+    return null
+  }
+  const skillCheck = checkLoadedSkillsAgainstGate({
+    toolName: entry.name,
+    requiredSkills: entry.requiredSkills,
+    loadedSkills,
+    sessionId: approval.sessionId,
+    turnId: approval.turnId,
+  })
+  if (skillCheck.isAllowed) return null
+  return { isValid: false, errorCode: skillCheck.errorCode, reason: skillCheck.message }
 }
 
 function checkLoadedSkillsAgainstGate(request: SkillGateCheckRequest): SkillGateCheckResult {
@@ -509,6 +553,10 @@ export class AgentService extends Service implements AgentServiceApi {
   private readonly archivingSessions = new Set<string>()
   private readonly sessionAdmissionLocks = new KeyedSerialLock()
   private readonly pendingDispatchTasks = new Set<Promise<void>>()
+  private readonly rehydratedApprovalSettledById = new Map<string, Promise<void>>()
+  private readonly activeRehydratedExecutionTasks = new Set<Promise<void>>()
+  private rehydrationAbortController = new AbortController()
+  private startupInboxDrainTimer: ReturnType<typeof setImmediate> | null = null
 
   /**
    * Construct an {@link AgentService} bound to the owning Cordis {@link Context}.
@@ -605,6 +653,7 @@ export class AgentService extends Service implements AgentServiceApi {
   async [Service.init](): Promise<void> {
     const self = this
     await this.serviceCtx.effect(async function* () {
+      self.rehydrationAbortController = new AbortController()
       const runtime = self.createActiveRuntime()
       self.activeRuntime = runtime
       yield async () => {
@@ -629,19 +678,16 @@ export class AgentService extends Service implements AgentServiceApi {
       await runtime.approvalBroker.sweepExpired()
 
       yield async () => {
-        runtime.approvalBroker.detachAllWaiters(DEFAULT_SHUTDOWN_ABORT_REASON)
-        await Promise.all([
-          runtime.subagentManager.abortAllAndDrain({
-            reason: DEFAULT_SHUTDOWN_ABORT_REASON,
-            graceMs: self.readLoopConfig().shutdownGraceMs,
-          }),
-          self.abortAllTurnsAndDrain(),
-        ])
+        await self.shutdownActiveWorkAndApprovals(runtime)
       }
 
       self.isAcceptingTurns = true
+      await self.rehydratePendingApprovals(runtime, self.recoveryReport.pendingApprovalIds)
+      await self.scheduleStartupInboxDrains(runtime)
+
       yield () => {
         self.isAcceptingTurns = false
+        self.cancelStartupInboxDrainTimer()
         self.cancelAllQueuedFollowups(DEFAULT_SHUTDOWN_ABORT_REASON)
       }
     }, AGENT_LIFECYCLE_EFFECT_LABEL)
@@ -898,7 +944,13 @@ export class AgentService extends Service implements AgentServiceApi {
   async resolveApproval(
     input: ResolveApprovalWithSourceInput,
   ): Promise<ApprovalBrokerResolveResult> {
-    return this.requireActiveRuntime().approvalBroker.resolveApproval(input)
+    const runtime = this.requireActiveRuntime()
+    const settled = this.rehydratedApprovalSettledById.get(input.approvalId)
+    const outcome = await runtime.approvalBroker.resolveApproval(input)
+    if (outcome.status === 'resolved' && settled !== undefined) {
+      await settled
+    }
+    return outcome
   }
 
   /**
@@ -936,11 +988,17 @@ export class AgentService extends Service implements AgentServiceApi {
     resolvedByUserId: string,
     reason?: string,
   ): Promise<ApprovalBrokerResolveResult> {
-    return this.requireActiveRuntime().approvalBroker.cancelApproval(
+    const runtime = this.requireActiveRuntime()
+    const settled = this.rehydratedApprovalSettledById.get(approvalId)
+    const outcome = await runtime.approvalBroker.cancelApproval(
       approvalId,
       resolvedByUserId,
       reason,
     )
+    if (outcome.status === 'resolved' && settled !== undefined) {
+      await settled
+    }
+    return outcome
   }
 
   /**
@@ -949,7 +1007,19 @@ export class AgentService extends Service implements AgentServiceApi {
    * @returns Frozen list of expired approval ticket identifiers.
    */
   async sweepExpiredApprovals(): Promise<readonly string[]> {
-    return this.requireActiveRuntime().approvalBroker.sweepExpired()
+    const runtime = this.requireActiveRuntime()
+    const expiredIds = await runtime.approvalBroker.sweepExpired()
+    const pendingSettlements: Promise<void>[] = []
+    for (const expiredId of expiredIds) {
+      const settled = this.rehydratedApprovalSettledById.get(expiredId)
+      if (settled !== undefined) {
+        pendingSettlements.push(settled)
+      }
+    }
+    if (pendingSettlements.length > 0) {
+      await Promise.allSettled(pendingSettlements)
+    }
+    return expiredIds
   }
 
   /**
@@ -1001,7 +1071,12 @@ export class AgentService extends Service implements AgentServiceApi {
       ctx: this.serviceCtx,
       now: this.now,
     })
-    const inbox = createDurableInbox({ appender, logger, now: this.now })
+    const inbox = createDurableInbox({
+      appender,
+      db: this.serviceCtx.db,
+      logger,
+      now: this.now,
+    })
     const memory = this.createMemorySubsystems(appender, logger)
     const toolsAndMcp = this.createToolsAndMcpSubsystems(memory.spillStore, logger)
     const subagentManager = this.createSubagentSubsystem(
@@ -1757,20 +1832,481 @@ export class AgentService extends Service implements AgentServiceApi {
     this.pruneWaitingSessionIfEmpty(sessionId)
   }
 
-  private async abortAllTurnsAndDrain(): Promise<void> {
-    const activeSnapshots = [...this.activeTurnsById.values()]
-    for (const active of activeSnapshots) {
-      active.abortController.abort(createAbortReasonError(DEFAULT_SHUTDOWN_ABORT_REASON))
+  private async rehydratePendingApprovals(
+    runtime: ActiveAgentRuntime,
+    pendingApprovalIds: readonly string[],
+  ): Promise<void> {
+    for (const approvalId of pendingApprovalIds) {
+      const result = await runtime.approvalBroker.rehydratePendingApproval(
+        approvalId,
+        (resolution, ticket) => this.trackRehydratedApprovalExecution(runtime, ticket, resolution),
+        {
+          validateEditedArgs: (request) => this.validateRehydratedEditedArgs(runtime, request),
+          shouldReemitRequest: true,
+          shouldPreservePendingOnAbort: true,
+        },
+      )
+      if (result.settled === null) continue
+      this.trackRehydratedApprovalSettlement(approvalId, result.settled)
+      if (!result.isRehydrated) {
+        await result.settled
+      }
+    }
+  }
+
+  private trackRehydratedApprovalSettlement(approvalId: string, settled: Promise<void>): void {
+    const tracked = settled.finally(() => {
+      if (this.rehydratedApprovalSettledById.get(approvalId) === tracked) {
+        this.rehydratedApprovalSettledById.delete(approvalId)
+      }
+    })
+    this.rehydratedApprovalSettledById.set(approvalId, tracked)
+  }
+
+  private trackRehydratedApprovalExecution(
+    runtime: ActiveAgentRuntime,
+    ticket: PendingApprovalView,
+    resolution: ApprovalWaitResult,
+  ): Promise<void> {
+    const task = this.sessionAdmissionLocks
+      .runExclusive(ticket.sessionId, () =>
+        this.handleRehydratedApprovalResolved(runtime, ticket, resolution),
+      )
+      .catch((error: unknown) => {
+        this.serviceCtx
+          .logger(AGENT_LOGGER_SCOPE)
+          .error(
+            { err: error, approvalId: ticket.id, sessionId: ticket.sessionId },
+            'failed to settle rehydrated approval',
+          )
+      })
+      .finally(() => {
+        this.activeRehydratedExecutionTasks.delete(task)
+      })
+    this.activeRehydratedExecutionTasks.add(task)
+    return task
+  }
+
+  private async handleRehydratedApprovalResolved(
+    runtime: ActiveAgentRuntime,
+    ticket: PendingApprovalView,
+    resolution: ApprovalWaitResult,
+  ): Promise<void> {
+    if (runtime.appender.isClosed || this.rehydrationAbortController.signal.aborted) {
+      return
+    }
+    const session = await runtime.appender.getSession(ticket.sessionId)
+    if (!session || session.status === AgentSessionStatus.ARCHIVED) {
+      return
     }
 
+    const activeEvents = await runtime.appender.loadEventsFromLatestReplace(ticket.sessionId)
+    const origin = extractRecoveredApprovalOriginContext(activeEvents, {
+      turnId: ticket.turnId,
+      toolCallId: ticket.toolCallId,
+      requestedByUserId: ticket.requestedByUserId,
+      fallbackArgs: ticket.normalizedArgs,
+    })
+
+    if (resolution.status === ApprovalStatus.APPROVED) {
+      await this.executeAndPersistApprovedRehydration(
+        runtime,
+        ticket,
+        resolution,
+        activeEvents,
+        origin,
+      )
+      return
+    }
+    await this.persistRejectedOrExpiredRehydration(runtime, ticket, resolution, origin)
+  }
+
+  private async executeAndPersistApprovedRehydration(
+    runtime: ActiveAgentRuntime,
+    ticket: PendingApprovalView,
+    resolution: ApprovalWaitResult,
+    activeEvents: readonly AgentEventRecord[],
+    origin: RecoveredApprovalOriginContext,
+  ): Promise<void> {
+    const eventsToAppend = await this.collectApprovedRehydrationEvents(
+      runtime,
+      ticket,
+      resolution,
+      activeEvents,
+      origin,
+    )
+    if (eventsToAppend === null) return
+
+    const hasRemainingPending = await this.hasRemainingPendingApprovals(runtime, ticket.sessionId)
+    if (!hasRemainingPending) {
+      eventsToAppend.push(
+        buildRehydratedApprovalCompletedEvent({
+          sessionId: ticket.sessionId,
+          turnId: ticket.turnId,
+          approvalId: ticket.id,
+          toolCallId: ticket.toolCallId,
+          createdAt: this.now(),
+        }),
+      )
+    }
+    await runtime.appender.appendBatchInSession(ticket.sessionId, eventsToAppend, {
+      nextSessionStatus: hasRemainingPending
+        ? AgentSessionStatus.WAITING_APPROVAL
+        : AgentSessionStatus.IDLE,
+    })
+    if (!hasRemainingPending) {
+      this.scheduleFollowupDrain(ticket.sessionId)
+    }
+  }
+
+  private async collectApprovedRehydrationEvents(
+    runtime: ActiveAgentRuntime,
+    ticket: PendingApprovalView,
+    resolution: ApprovalWaitResult,
+    activeEvents: readonly AgentEventRecord[],
+    origin: RecoveredApprovalOriginContext,
+  ): Promise<AppendEventInput[] | null> {
+    if (origin.hasExistingToolResult) return []
+    const stepId = origin.stepId ?? generateUuidV7(this.now())
+    const toolResult = await this.executeRecoveredApprovedTool(
+      runtime,
+      ticket,
+      resolution,
+      activeEvents,
+      origin,
+      stepId,
+    )
+    if (toolResult === null) return null
+    return [
+      buildRecoveredToolResultEvent({
+        sessionId: ticket.sessionId,
+        turnId: ticket.turnId,
+        stepId,
+        toolCallId: ticket.toolCallId,
+        toolName: ticket.toolName,
+        result: toolResult,
+        createdAt: this.now(),
+      }),
+    ]
+  }
+
+  private async executeRecoveredApprovedTool(
+    runtime: ActiveAgentRuntime,
+    ticket: PendingApprovalView,
+    resolution: ApprovalWaitResult,
+    activeEvents: readonly AgentEventRecord[],
+    origin: RecoveredApprovalOriginContext,
+    stepId: string,
+  ): Promise<ToolExecutionResult | null> {
+    const signal = this.rehydrationAbortController.signal
+    try {
+      const batchItem = await runtime.pipeline.executeCall(
+        {
+          toolCallId: ticket.toolCallId,
+          toolName: ticket.toolName,
+          rawInput: resolution.editedArgs ?? origin.rawInput,
+        },
+        {
+          sessionId: ticket.sessionId,
+          turnId: ticket.turnId,
+          stepId,
+          principal: origin.principal,
+          signal,
+          loadedSkills: extractLoadedSkillsFromMessages(deriveMessages(activeEvents)),
+          metadata: origin.metadata,
+        },
+      )
+      return batchItem.result
+    } catch (error: unknown) {
+      if (signal.aborted) return null
+      const errorCode = ElysiaError.is(error) ? error.code : ToolErrorCode.EXECUTION_FAILED
+      const message = error instanceof Error ? error.message : String(error)
+      return Object.freeze({
+        ok: false,
+        errorCode,
+        isRetryable: false,
+        content: Object.freeze([
+          Object.freeze({
+            type: ContentBlockType.TEXT,
+            text: `Recovered tool "${ticket.toolName}" failed: ${message}`,
+          }),
+        ]),
+      })
+    }
+  }
+
+  private async persistRejectedOrExpiredRehydration(
+    runtime: ActiveAgentRuntime,
+    ticket: PendingApprovalView,
+    resolution: ApprovalWaitResult,
+    origin: RecoveredApprovalOriginContext,
+  ): Promise<void> {
+    if (resolution.status === ApprovalStatus.APPROVED) return
+    const failureInput = {
+      sessionId: ticket.sessionId,
+      turnId: ticket.turnId,
+      stepId: origin.stepId,
+      approvalId: ticket.id,
+      toolCallId: ticket.toolCallId,
+      toolName: ticket.toolName,
+      status: resolution.status,
+      resolvedByUserId: resolution.resolvedByUserId,
+      reason: resolution.reason,
+      createdAt: this.now(),
+    }
+
+    const eventsToAppend: AppendEventInput[] = []
+    if (!origin.hasExistingToolResult) {
+      eventsToAppend.push(buildRehydratedApprovalErrorResultEvent(failureInput))
+    }
+
+    const hasRemainingPending = await this.hasRemainingPendingApprovals(runtime, ticket.sessionId)
+    if (!hasRemainingPending) {
+      eventsToAppend.push(buildRehydratedApprovalAbortedEvent(failureInput))
+    }
+    const nextSessionStatus = hasRemainingPending
+      ? AgentSessionStatus.WAITING_APPROVAL
+      : AgentSessionStatus.IDLE
+
+    await runtime.appender.appendBatchInSession(ticket.sessionId, eventsToAppend, {
+      nextSessionStatus,
+    })
+    if (!hasRemainingPending) {
+      this.scheduleFollowupDrain(ticket.sessionId)
+    }
+  }
+
+  private async hasRemainingPendingApprovals(
+    runtime: ActiveAgentRuntime,
+    sessionId: string,
+  ): Promise<boolean> {
+    const pending = await runtime.approvalBroker.listPendingApprovals({
+      sessionId,
+      limit: REMAINING_PENDING_CHECK_LIMIT,
+    })
+    return pending.length > 0
+  }
+
+  private async validateRehydratedEditedArgs(
+    runtime: ActiveAgentRuntime,
+    request: EditedArgsValidationRequest,
+  ): Promise<EditedArgsValidationResult> {
+    const entry = this.toolRegistry.get(request.approval.toolName)
+    const entryMetadata = this.toolRegistry.getMetadata(request.approval.toolName)
+    if (!entry || !entryMetadata) {
+      return {
+        isValid: false,
+        errorCode: ToolErrorCode.NOT_FOUND,
+        reason: `Tool "${request.approval.toolName}" is not registered`,
+      }
+    }
+
+    const parsed = entry.inputSchema.safeParse(request.editedArgs)
+    if (!parsed.success) {
+      const summary = parsed.error.issues
+        .map((issue) => `${issue.path.map(String).join('.') || '<root>'}: ${issue.message}`)
+        .join('; ')
+      return {
+        isValid: false,
+        errorCode: ToolErrorCode.INVALID_INPUT,
+        reason: `Invalid edited arguments for tool "${entry.name}": ${summary}`,
+      }
+    }
+
+    return this.validateNormalizedEditedArgsWithGate2(
+      runtime,
+      entry,
+      entryMetadata,
+      parsed.data,
+      request,
+    )
+  }
+
+  private async validateNormalizedEditedArgsWithGate2(
+    runtime: ActiveAgentRuntime,
+    entry: ToolEntry,
+    entryMetadata: ToolEntryMetadata,
+    validatedInput: unknown,
+    request: EditedArgsValidationRequest,
+  ): Promise<EditedArgsValidationResult> {
+    const activeEvents = await runtime.appender.loadEventsFromLatestReplace(
+      request.approval.sessionId,
+    )
+    const origin = extractRecoveredApprovalOriginContext(activeEvents, {
+      turnId: request.approval.turnId,
+      toolCallId: request.approval.toolCallId,
+      requestedByUserId: request.approval.requestedByUserId,
+      fallbackArgs: request.approval.normalizedArgs,
+    })
+    const loadedSkills = extractLoadedSkillsFromMessages(deriveMessages(activeEvents))
+    const skillFailure = checkRehydratedSkillPrecondition(entry, request.approval, loadedSkills)
+    if (skillFailure !== null) return skillFailure
+
+    try {
+      const resolved = entry.resolveInput
+        ? await entry.resolveInput(validatedInput, {
+            sessionId: request.approval.sessionId,
+            turnId: request.approval.turnId,
+            principal: origin.principal,
+            loadedSkills,
+            workspaceRoot: runtime.pipeline.activeSandboxPolicy.workspaceRoot,
+          })
+        : validatedInput
+      const canonical = canonicalizeAndFreezeValue(resolved)
+      return await this.runRehydratedGate2Check(
+        runtime,
+        entry,
+        entryMetadata,
+        origin,
+        request,
+        canonical,
+      )
+    } catch (error: unknown) {
+      const errorCode = ElysiaError.is(error) ? error.code : ToolErrorCode.INVALID_INPUT
+      const reason = error instanceof Error ? error.message : String(error)
+      return { isValid: false, errorCode, reason }
+    }
+  }
+
+  private async runRehydratedGate2Check(
+    runtime: ActiveAgentRuntime,
+    entry: ToolEntry,
+    entryMetadata: ToolEntryMetadata,
+    origin: RecoveredApprovalOriginContext,
+    request: EditedArgsValidationRequest,
+    canonical: CanonicalFrozenValue,
+  ): Promise<EditedArgsValidationResult> {
+    const toolCtx: ToolExecutionContext = Object.freeze({
+      sessionId: request.approval.sessionId,
+      turnId: request.approval.turnId,
+      stepId: origin.stepId ?? generateUuidV7(this.now()),
+      toolCallId: request.approval.toolCallId,
+      toolName: entry.name,
+      entry: entryMetadata,
+      principal: origin.principal,
+      resolvedInput: canonical.frozen,
+      normalizedArgsJson: canonical.canonicalJson,
+      signal: this.rehydrationAbortController.signal,
+      sandboxMode: runtime.pipeline.activeSandboxPolicy.mode,
+      isEscalated: false,
+      timeoutMs: entry.timeoutMs ?? this.readLoopConfig().defaultToolTimeoutMs,
+      metadata: origin.metadata,
+    })
+
+    const decision: ToolPreExecuteDecision = await this.serviceCtx.waterfall(
+      AgentEventName.TOOLS_PRE_EXECUTE,
+      toolCtx,
+      async () => evaluateBaselineGuardDecision(entry),
+    )
+    if (decision.action === ToolGuardAction.DENY) {
+      return {
+        isValid: false,
+        errorCode: decision.errorCode ?? ToolErrorCode.GUARD_DENIED,
+        reason: decision.reason ?? `Tool "${entry.name}" was denied by security guard`,
+      }
+    }
+    const normalizedArgs = isPlainRecord(canonical.frozen)
+      ? canonical.frozen
+      : Object.freeze({ value: canonical.frozen })
+    return {
+      isValid: true,
+      normalizedArgs,
+      normalizedArgsJson: canonical.canonicalJson,
+    }
+  }
+
+  private async scheduleStartupInboxDrains(runtime: ActiveAgentRuntime): Promise<void> {
+    const sessionIds = await runtime.inbox.listSessionIdsWithPendingItems()
+    if (sessionIds.length === 0 || !this.isAcceptingTurns) {
+      return
+    }
+    this.startupInboxDrainTimer = setImmediate(() => {
+      this.startupInboxDrainTimer = null
+      if (!this.isAcceptingTurns) return
+      const task = this.drainPersistedInboxSessions(sessionIds).finally(() => {
+        this.pendingDispatchTasks.delete(task)
+      })
+      this.pendingDispatchTasks.add(task)
+    })
+    this.startupInboxDrainTimer.unref?.()
+  }
+
+  private cancelStartupInboxDrainTimer(): void {
+    if (this.startupInboxDrainTimer === null) return
+    clearImmediate(this.startupInboxDrainTimer)
+    this.startupInboxDrainTimer = null
+  }
+
+  private async drainPersistedInboxSessions(sessionIds: readonly string[]): Promise<void> {
+    for (const sessionId of sessionIds) {
+      if (!this.isAcceptingTurns) return
+      try {
+        await this.drainSessionInbox(sessionId)
+      } catch (error: unknown) {
+        this.serviceCtx
+          .logger(AGENT_LOGGER_SCOPE)
+          .error(
+            { err: error, sessionId },
+            'failed to drain persisted DurableInbox session on startup',
+          )
+      }
+    }
+  }
+
+  private partitionActiveTurnsByApprovalWaiter(runtime: ActiveAgentRuntime): {
+    readonly awaitingApprovalTurns: readonly ActiveTurnEntry[]
+    readonly nonApprovalTurns: readonly ActiveTurnEntry[]
+  } {
+    const awaitingApprovalTurns: ActiveTurnEntry[] = []
+    const nonApprovalTurns: ActiveTurnEntry[] = []
+    for (const active of this.activeTurnsById.values()) {
+      if (runtime.approvalBroker.hasActiveWaiterForTurn(active.turnId)) {
+        awaitingApprovalTurns.push(active)
+      } else {
+        nonApprovalTurns.push(active)
+      }
+    }
+    return { awaitingApprovalTurns, nonApprovalTurns }
+  }
+
+  private async shutdownActiveWorkAndApprovals(runtime: ActiveAgentRuntime): Promise<void> {
     const graceMs = this.readLoopConfig().shutdownGraceMs
+    this.rehydrationAbortController.abort(createAbortReasonError(DEFAULT_SHUTDOWN_ABORT_REASON))
+    const { awaitingApprovalTurns, nonApprovalTurns } =
+      this.partitionActiveTurnsByApprovalWaiter(runtime)
+
+    for (const active of nonApprovalTurns) {
+      active.abortController.abort(createAbortReasonError(DEFAULT_SHUTDOWN_ABORT_REASON))
+    }
+    await Promise.all([
+      runtime.subagentManager.abortAllAndDrain({
+        reason: DEFAULT_SHUTDOWN_ABORT_REASON,
+        graceMs,
+      }),
+      waitWithGraceTimeout(
+        [
+          ...nonApprovalTurns.map((entry) => entry.done),
+          ...this.activeRehydratedExecutionTasks,
+          ...this.pendingDispatchTasks,
+        ],
+        graceMs,
+      ),
+    ])
+
+    // Close EventAppender before detaching G3-suspended turns so TurnMachine skips premature
+    // TOOL_ABORTED / IDLE writes and preserves WAITING_APPROVAL rows intact for restart recovery.
+    if (awaitingApprovalTurns.length > 0) {
+      await runtime.appender.flushAndClose()
+    }
+    runtime.approvalBroker.detachAllWaiters(DEFAULT_SHUTDOWN_ABORT_REASON)
+    for (const active of awaitingApprovalTurns) {
+      active.abortController.abort(createAbortReasonError(DEFAULT_SHUTDOWN_ABORT_REASON))
+    }
     await waitWithGraceTimeout(
-      activeSnapshots.map((entry) => entry.done),
+      awaitingApprovalTurns.map((entry) => entry.done),
       graceMs,
     )
-    if (this.pendingDispatchTasks.size > 0) {
-      await waitWithGraceTimeout([...this.pendingDispatchTasks], graceMs)
-    }
+    this.rehydratedApprovalSettledById.clear()
   }
 
   private cancelAllQueuedFollowups(reason: string): void {

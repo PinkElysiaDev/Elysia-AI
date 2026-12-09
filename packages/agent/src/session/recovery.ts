@@ -1,21 +1,41 @@
 import { AgentSessionStatus, ApprovalStatus, EventSurface } from '@elysia-ai/database'
+import { isPlainRecord } from '@elysia-ai/kernel'
 import { ContentBlockType } from '../llm/types.ts'
+import type { ToolExecutionResult } from '../tools/types.ts'
 import { type EventAppender, generateUuidV7, type SessionDbHandle } from './store.ts'
 import {
   type AgentEventRecord,
   AgentEventType,
   type AppendEventInput,
   type CrashRecoveryReport,
+  type PrincipalRef,
   type RecoveredSessionItem,
   SessionErrorCode,
+  type SpillLocator,
 } from './types.ts'
 
 /** Standardized `turn.aborted` reason recorded when crash recovery closes an interrupted turn. */
 export const CRASH_RECOVERY_ABORT_REASON = 'crash_recovered' as const
 
+/** Synthetic `tool.result` error code recorded when a rehydrated approval is rejected. */
+export const REHYDRATED_APPROVAL_DENIED_CODE = 'TOOL_APPROVAL_DENIED' as const
+
+/** Synthetic `tool.result` error code recorded when a rehydrated approval expires after restart. */
+export const REHYDRATED_APPROVAL_EXPIRED_CODE = 'TOOL_APPROVAL_EXPIRED' as const
+
+/** Synthetic `tool.result` error code recorded when a rehydrated approval is cancelled after restart. */
+export const REHYDRATED_APPROVAL_CANCELLED_CODE = 'TOOL_APPROVAL_CANCELLED' as const
+
 const APPROVAL_EXPIRED_RESOLUTION_JSON = JSON.stringify({
   reason: 'approval_expired_during_recovery',
 })
+const DEFAULT_RECOVERED_USER_NAME = 'recovered-user'
+const DEFAULT_RECOVERED_ROLE = 'member'
+const DEFAULT_REJECTED_REASON = 'rejected by approver'
+const DEFAULT_CANCELLED_REASON = 'cancelled'
+const APPROVAL_REJECTED_ABORT_REASON = 'approval_rejected'
+const APPROVAL_EXPIRED_ABORT_REASON = 'approval_expired'
+const APPROVAL_CANCELLED_ABORT_REASON = 'approval_cancelled'
 
 /**
  * Minimal structured logger surface accepted by {@link recoverCrashedSessions}.
@@ -40,6 +60,57 @@ export interface RecoverCrashedSessionsOptions {
   readonly now?: () => number
 }
 
+/**
+ * Reconstructed originating turn and tool call context extracted from persisted `agent_events`
+ * when resuming a rehydrated pending approval after process restart.
+ */
+export interface RecoveredApprovalOriginContext {
+  /** Originating step identifier from `tool.call`, or `null` when unavailable. */
+  readonly stepId: string | null
+  /** Originating unredacted tool call input, or fallback normalized arguments. */
+  readonly rawInput: Readonly<Record<string, unknown>>
+  /** Authenticated principal reconstructed from `turn.started` / `user.message` (non-admin fallback). */
+  readonly principal: PrincipalRef
+  /** Optional originating model identifier from `turn.started`. */
+  readonly modelId?: string
+  /** Optional opaque metadata reconstructed from `turn.started`. */
+  readonly metadata?: Readonly<Record<string, unknown>>
+  /** `true` when `events` already include a `tool.result` for this `toolCallId`. */
+  readonly hasExistingToolResult: boolean
+}
+
+/**
+ * Input required to construct synthetic rejection/expiration/cancellation events for a rehydrated approval.
+ */
+export interface RehydratedApprovalFailureEventInput {
+  readonly sessionId: string
+  readonly turnId: string
+  readonly stepId: string | null
+  readonly approvalId: string
+  readonly toolCallId: string
+  readonly toolName: string
+  readonly status:
+    | typeof ApprovalStatus.REJECTED
+    | typeof ApprovalStatus.EXPIRED
+    | typeof ApprovalStatus.CANCELLED
+  readonly resolvedByUserId: string | null
+  readonly reason?: string
+  readonly createdAt: number
+}
+
+/**
+ * Input required to persist a real tool execution result for a rehydrated approved tool call.
+ */
+export interface RecoveredToolResultEventInput {
+  readonly sessionId: string
+  readonly turnId: string
+  readonly stepId: string
+  readonly toolCallId: string
+  readonly toolName: string
+  readonly result: ToolExecutionResult
+  readonly createdAt: number
+}
+
 interface PendingApprovalRow {
   readonly id: string
   readonly session_id: string
@@ -54,6 +125,288 @@ interface DanglingToolCall {
   readonly toolName: string
   readonly turnId: string
   readonly stepId: string | null
+}
+
+function parseStoredPrincipalRef(raw: unknown): PrincipalRef | null {
+  if (!isPlainRecord(raw)) return null
+  if (
+    (raw.userId !== null && typeof raw.userId !== 'string') ||
+    typeof raw.displayName !== 'string' ||
+    typeof raw.role !== 'string' ||
+    typeof raw.isAdmin !== 'boolean'
+  ) {
+    return null
+  }
+  return Object.freeze({
+    userId: raw.userId,
+    displayName: raw.displayName,
+    role: raw.role,
+    isAdmin: raw.isAdmin,
+  })
+}
+
+function isSpillLocatorRecord(value: unknown): value is SpillLocator {
+  if (!isPlainRecord(value)) return false
+  return (
+    typeof value.id === 'string' &&
+    value.id.length > 0 &&
+    typeof value.relPath === 'string' &&
+    value.relPath.length > 0 &&
+    typeof value.byteSize === 'number' &&
+    Number.isFinite(value.byteSize) &&
+    value.byteSize >= 0 &&
+    typeof value.sha256 === 'string' &&
+    value.sha256.length > 0
+  )
+}
+
+function resolveRehydratedFailureDescriptor(
+  toolName: string,
+  status: RehydratedApprovalFailureEventInput['status'],
+  reason?: string,
+): { readonly errorCode: string; readonly abortReason: string; readonly message: string } {
+  if (status === ApprovalStatus.EXPIRED) {
+    return {
+      errorCode: REHYDRATED_APPROVAL_EXPIRED_CODE,
+      abortReason: APPROVAL_EXPIRED_ABORT_REASON,
+      message: `Approval for tool "${toolName}" expired without resolution and was denied fail-closed.`,
+    }
+  }
+  if (status === ApprovalStatus.CANCELLED) {
+    return {
+      errorCode: REHYDRATED_APPROVAL_CANCELLED_CODE,
+      abortReason: APPROVAL_CANCELLED_ABORT_REASON,
+      message: `Approval for tool "${toolName}" was cancelled (${reason ?? DEFAULT_CANCELLED_REASON}).`,
+    }
+  }
+  return {
+    errorCode: REHYDRATED_APPROVAL_DENIED_CODE,
+    abortReason: APPROVAL_REJECTED_ABORT_REASON,
+    message: `Approval for tool "${toolName}" was rejected (${reason ?? DEFAULT_REJECTED_REASON}).`,
+  }
+}
+
+interface MutableOriginState {
+  stepId: string | null
+  rawInput: Readonly<Record<string, unknown>>
+  turnPrincipal: PrincipalRef | null
+  fallbackPrincipal: PrincipalRef | null
+  modelId: string | undefined
+  metadata: Readonly<Record<string, unknown>> | undefined
+  hasExistingToolResult: boolean
+}
+
+function applyEventToOriginState(
+  event: AgentEventRecord,
+  turnId: string,
+  toolCallId: string,
+  state: MutableOriginState,
+): void {
+  if (event.type === AgentEventType.TOOL_RESULT && event.payload.toolCallId === toolCallId) {
+    state.hasExistingToolResult = true
+    return
+  }
+  if (event.type === AgentEventType.TOOL_CALL && event.payload.toolCallId === toolCallId) {
+    state.stepId = event.stepId
+    if (isPlainRecord(event.payload.input)) state.rawInput = event.payload.input
+    return
+  }
+  if (event.turnId !== turnId) return
+  if (event.type === AgentEventType.TURN_STARTED) {
+    state.turnPrincipal = parseStoredPrincipalRef(event.payload.principal) ?? state.turnPrincipal
+    if (typeof event.payload.modelId === 'string') state.modelId = event.payload.modelId
+    if (isPlainRecord(event.payload.metadata)) state.metadata = event.payload.metadata
+    return
+  }
+  if (event.type === AgentEventType.USER_MESSAGE && state.fallbackPrincipal === null) {
+    state.fallbackPrincipal = parseStoredPrincipalRef(event.payload.principal)
+  }
+}
+
+/**
+ * Reconstruct the originating `tool.call` input and `turn.started` principal context from persisted
+ * `agent_events` for a pending approval surviving process restart.
+ *
+ * Falls back fail-closed to a non-admin {@link PrincipalRef} if no persisted principal is found.
+ *
+ * @param events - Persisted active events for the target session.
+ * @param params - Approval correlation identifiers and fallback arguments.
+ * @returns Frozen {@link RecoveredApprovalOriginContext}.
+ */
+export function extractRecoveredApprovalOriginContext(
+  events: readonly AgentEventRecord[],
+  params: {
+    readonly turnId: string
+    readonly toolCallId: string
+    readonly requestedByUserId: string | null
+    readonly fallbackArgs: Readonly<Record<string, unknown>>
+  },
+): RecoveredApprovalOriginContext {
+  const state: MutableOriginState = {
+    stepId: null,
+    rawInput: params.fallbackArgs,
+    turnPrincipal: null,
+    fallbackPrincipal: null,
+    modelId: undefined,
+    metadata: undefined,
+    hasExistingToolResult: false,
+  }
+  for (const event of events) {
+    applyEventToOriginState(event, params.turnId, params.toolCallId, state)
+  }
+
+  const principal: PrincipalRef =
+    state.turnPrincipal ??
+    state.fallbackPrincipal ??
+    Object.freeze({
+      userId: params.requestedByUserId,
+      displayName: params.requestedByUserId ?? DEFAULT_RECOVERED_USER_NAME,
+      role: DEFAULT_RECOVERED_ROLE,
+      isAdmin: false,
+    })
+
+  return Object.freeze({
+    stepId: state.stepId,
+    rawInput: state.rawInput,
+    principal,
+    modelId: state.modelId,
+    metadata: state.metadata,
+    hasExistingToolResult: state.hasExistingToolResult,
+  })
+}
+
+/**
+ * Build a synthetic error `tool.result` event when a rehydrated approval is rejected, expired,
+ * or cancelled after process restart.
+ *
+ * @param input - Approval and tool call metadata for the failed approval.
+ * @returns Append-ready `tool.result` {@link AppendEventInput}.
+ */
+export function buildRehydratedApprovalErrorResultEvent(
+  input: RehydratedApprovalFailureEventInput,
+): AppendEventInput {
+  const descriptor = resolveRehydratedFailureDescriptor(input.toolName, input.status, input.reason)
+  return {
+    sessionId: input.sessionId,
+    turnId: input.turnId,
+    stepId: input.stepId,
+    type: AgentEventType.TOOL_RESULT,
+    surface: EventSurface.APPEND,
+    ignorable: 0,
+    payload: {
+      toolCallId: input.toolCallId,
+      toolName: input.toolName,
+      ok: false,
+      isError: true,
+      errorCode: descriptor.errorCode,
+      content: [{ type: ContentBlockType.TEXT, text: descriptor.message }],
+      metadata: {
+        approvalId: input.approvalId,
+        approvalStatus: input.status,
+        resolvedByUserId: input.resolvedByUserId,
+      },
+    },
+    createdAt: input.createdAt,
+  }
+}
+
+/**
+ * Build an ephemeral `turn.aborted` event closing an interrupted turn whose rehydrated approval
+ * ended in rejection, expiration, or cancellation.
+ *
+ * @param input - Approval and turn correlation metadata.
+ * @returns Append-ready `turn.aborted` {@link AppendEventInput}.
+ */
+export function buildRehydratedApprovalAbortedEvent(
+  input: RehydratedApprovalFailureEventInput,
+): AppendEventInput {
+  const descriptor = resolveRehydratedFailureDescriptor(input.toolName, input.status, input.reason)
+  return {
+    sessionId: input.sessionId,
+    turnId: input.turnId,
+    stepId: null,
+    type: AgentEventType.TURN_ABORTED,
+    surface: EventSurface.EPHEMERAL,
+    ignorable: 1,
+    payload: {
+      reason: descriptor.abortReason,
+      approvalId: input.approvalId,
+      toolCallId: input.toolCallId,
+      approvalStatus: input.status,
+      errorCode: descriptor.errorCode,
+    },
+    createdAt: input.createdAt,
+  }
+}
+
+/**
+ * Build a model-visible `tool.result` event from a real {@link ToolExecutionResult} produced
+ * after executing a rehydrated approved tool call.
+ *
+ * @param input - Session/turn/tool identifiers and settled tool execution result.
+ * @returns Append-ready `tool.result` {@link AppendEventInput}.
+ */
+export function buildRecoveredToolResultEvent(
+  input: RecoveredToolResultEventInput,
+): AppendEventInput {
+  const payload: Record<string, unknown> = {
+    toolCallId: input.toolCallId,
+    toolName: input.toolName,
+    content: input.result.content,
+    isError: !input.result.ok,
+    ok: input.result.ok,
+  }
+  if (input.result.errorCode !== undefined) {
+    payload.errorCode = input.result.errorCode
+  }
+  if (input.result.metadata !== undefined) {
+    payload.metadata = input.result.metadata
+    if (isSpillLocatorRecord(input.result.metadata.spill)) {
+      payload.spill = input.result.metadata.spill
+    }
+    if (typeof input.result.metadata.spillPreview === 'string') {
+      payload.preview = input.result.metadata.spillPreview
+    }
+  }
+  return {
+    sessionId: input.sessionId,
+    turnId: input.turnId,
+    stepId: input.stepId,
+    type: AgentEventType.TOOL_RESULT,
+    surface: EventSurface.APPEND,
+    ignorable: 0,
+    payload,
+    createdAt: input.createdAt,
+  }
+}
+
+/**
+ * Build an ephemeral `turn.completed` event closing a recovered turn once its final approved
+ * rehydrated tool call finishes executing and all pending approvals reach zero.
+ *
+ * @param input - Session, turn, approval correlation metadata, and commit timestamp.
+ * @returns Append-ready `turn.completed` {@link AppendEventInput}.
+ */
+export function buildRehydratedApprovalCompletedEvent(input: {
+  readonly sessionId: string
+  readonly turnId: string
+  readonly approvalId: string
+  readonly toolCallId: string
+  readonly createdAt: number
+}): AppendEventInput {
+  return {
+    sessionId: input.sessionId,
+    turnId: input.turnId,
+    stepId: null,
+    type: AgentEventType.TURN_COMPLETED,
+    surface: EventSurface.EPHEMERAL,
+    ignorable: 1,
+    payload: {
+      recoveredApprovalId: input.approvalId,
+      toolCallId: input.toolCallId,
+    },
+    createdAt: input.createdAt,
+  }
 }
 
 /**
