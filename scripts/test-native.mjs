@@ -30,6 +30,8 @@ const ROOT_FLAG = '--root'
 const WINDOWS_PLATFORM = 'win32'
 const CMAKE_ENV_VAR = 'CMAKE_BIN'
 const CTEST_ENV_VAR = 'CTEST_BIN'
+const CMAKE_PARALLEL_ENV_VAR = 'CMAKE_BUILD_PARALLEL_LEVEL'
+const POSITIVE_INT_PATTERN = /^[1-9]\d*$/
 const WINDOWS_EXE_SUFFIX = '.exe'
 const CMAKE_BASE_NAME = 'cmake'
 const CTEST_BASE_NAME = 'ctest'
@@ -157,7 +159,15 @@ function runCommandStep(stepLabel, executable, args, cwd) {
   }
 }
 
-function executeNativePipeline(rootDir, buildDir, toolchain) {
+function buildCmakeParallelArgs(env) {
+  const rawLevel = env[CMAKE_PARALLEL_ENV_VAR]?.trim() ?? ''
+  if (POSITIVE_INT_PATTERN.test(rawLevel)) {
+    return ['--parallel', rawLevel]
+  }
+  return ['--parallel']
+}
+
+function executeNativePipeline(rootDir, buildDir, toolchain, env) {
   const nativeSourceDir = path.join(rootDir, NATIVE_DIRNAME)
   runCommandStep(
     'Configuring native CMake project (Release + CTest)',
@@ -176,7 +186,7 @@ function executeNativePipeline(rootDir, buildDir, toolchain) {
   runCommandStep(
     'Building native C++20 executors and unit tests (Release)',
     toolchain.cmakeBin,
-    ['--build', buildDir, '--config', BUILD_CONFIG, '--parallel'],
+    ['--build', buildDir, '--config', BUILD_CONFIG, ...buildCmakeParallelArgs(env)],
     rootDir,
   )
 
@@ -213,7 +223,7 @@ export function runNativeTestSuite(options = {}) {
   const buildDir = fs.mkdtempSync(path.join(os.tmpdir(), TEMP_BUILD_PREFIX))
 
   try {
-    executeNativePipeline(rootDir, buildDir, toolchain)
+    executeNativePipeline(rootDir, buildDir, toolchain, env)
     console.log('[test:native] PASS: native build, CTest suites, and both protocol E2E passed.')
     return toolchain
   } finally {

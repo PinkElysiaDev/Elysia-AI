@@ -37,7 +37,13 @@ import { AgentService } from '../src/loop/service.ts'
 import { AgentEventName, type ApprovalRequestEvent, TurnPhase } from '../src/loop/types.ts'
 import { deriveMessages } from '../src/session/projection.ts'
 import {
+  buildRecoveredToolResultEvent,
+  buildRehydratedApprovalAbortedEvent,
+  buildRehydratedApprovalCompletedEvent,
+  buildRehydratedApprovalErrorResultEvent,
   CRASH_RECOVERY_ABORT_REASON,
+  extractRecoveredApprovalOriginContext,
+  REHYDRATED_APPROVAL_CANCELLED_CODE,
   REHYDRATED_APPROVAL_DENIED_CODE,
   REHYDRATED_APPROVAL_EXPIRED_CODE,
   recoverCrashedSessions,
@@ -848,5 +854,305 @@ describe('rehydrated unexpired approval recovery across AgentService restart', (
     expect((await appender.getSession(sessionB.id))?.status).toBe(
       AgentSessionStatus.WAITING_APPROVAL,
     )
+  })
+})
+
+function makeSyntheticEvent(
+  seq: number,
+  turnId: string,
+  type: AgentEventType,
+  payload: Readonly<Record<string, unknown>>,
+  stepId: string | null = null,
+): AgentEventRecord {
+  return Object.freeze({
+    sessionId: 'sess-origin-test',
+    seq,
+    turnId,
+    stepId,
+    type,
+    surface: EventSurface.APPEND,
+    ignorable: 0,
+    payload,
+    createdAt: NOW_TIMESTAMP_MS + seq,
+  })
+}
+
+function buildMalformedOriginEvents(): readonly AgentEventRecord[] {
+  return [
+    makeSyntheticEvent(1, 'other-turn', AgentEventType.TURN_STARTED, {
+      principal: { userId: 'other', displayName: 'Other', role: 'admin', isAdmin: true },
+    }),
+    makeSyntheticEvent(2, TURN_ID_A, AgentEventType.TURN_STARTED, {
+      principal: { userId: 42, displayName: 'BadUser', role: 'member', isAdmin: 'no' },
+      modelId: 999,
+      metadata: 'not-a-record',
+    }),
+    makeSyntheticEvent(3, TURN_ID_A, AgentEventType.USER_MESSAGE, {
+      principal: { userId: null, displayName: 'Guest Fallback', role: 'guest', isAdmin: false },
+    }),
+    makeSyntheticEvent(4, TURN_ID_A, AgentEventType.USER_MESSAGE, {
+      principal: { userId: 'u-ignored', displayName: 'Ignored', role: 'admin', isAdmin: true },
+    }),
+    makeSyntheticEvent(
+      5,
+      TURN_ID_A,
+      AgentEventType.TOOL_CALL,
+      { toolCallId: 'call-origin-1', toolName: 'ops.deploy', input: 'malformed-non-record' },
+      STEP_ID_1,
+    ),
+    makeSyntheticEvent(6, TURN_ID_A, AgentEventType.TOOL_RESULT, {
+      toolCallId: 'call-origin-1',
+      ok: true,
+    }),
+  ]
+}
+
+async function seedMultiApprovalRunningSession(
+  db: SessionDbHandle,
+  appender: EventAppender,
+): Promise<string> {
+  const session = await appender.createSession({
+    conversationKey: 'cli:multi-approval',
+    platform: 'cli',
+    botId: 'local',
+    channelId: 'ch-multi',
+    modelId: MODEL_ID,
+  })
+  const base = {
+    sessionId: session.id,
+    turnId: TURN_ID_A,
+    surface: EventSurface.APPEND,
+    ignorable: 0 as const,
+  }
+  await appender.appendBatchInSession(
+    session.id,
+    [
+      { ...base, type: AgentEventType.TOOL_CALL, payload: { toolCallId: 999, toolName: 'bad' } },
+      { ...base, type: AgentEventType.TOOL_RESULT, payload: { toolCallId: '' } },
+      {
+        ...base,
+        stepId: STEP_ID_1,
+        type: AgentEventType.TOOL_CALL,
+        payload: { toolCallId: 'call-active-1', toolName: 'ops.a', input: {} },
+      },
+      {
+        ...base,
+        stepId: STEP_ID_1,
+        type: AgentEventType.TOOL_CALL,
+        payload: { toolCallId: 'call-active-2', toolName: 'ops.b', input: {} },
+      },
+    ],
+    { nextSessionStatus: AgentSessionStatus.RUNNING },
+  )
+  await insertPendingApprovalPair(db, session.id)
+  return session.id
+}
+
+async function insertPendingApprovalPair(db: SessionDbHandle, sessionId: string): Promise<void> {
+  const baseRow = {
+    session_id: sessionId,
+    turn_id: TURN_ID_A,
+    normalized_args_json: '{}',
+    risk_level: ApprovalRiskLevel.HIGH,
+    requested_by_user_id: 'u1',
+    status: ApprovalStatus.PENDING,
+    resolved_by_user_id: null,
+    resolution_json: null,
+    expires_at: NOW_TIMESTAMP_MS + FUTURE_EXPIRY_OFFSET_MS,
+    resolved_at: null,
+  }
+  await db.kysely
+    .insertInto('agent_approvals')
+    .values([
+      {
+        ...baseRow,
+        id: 'apr-multi-1',
+        tool_call_id: 'call-active-1',
+        tool_name: 'ops.a',
+        created_at: NOW_TIMESTAMP_MS,
+      },
+      {
+        ...baseRow,
+        id: 'apr-multi-2',
+        tool_call_id: 'call-active-2',
+        tool_name: 'ops.b',
+        created_at: NOW_TIMESTAMP_MS + 1,
+      },
+    ])
+    .execute()
+}
+
+describe('recovery origin extraction, synthetic event builders, and edge branches', () => {
+  it('reconstructs origin context across malformed, fallback, and already-resolved events', () => {
+    const fallbackArgs = Object.freeze({ target: 'fallback' })
+    const resolved = extractRecoveredApprovalOriginContext(buildMalformedOriginEvents(), {
+      turnId: TURN_ID_A,
+      toolCallId: 'call-origin-1',
+      requestedByUserId: 'req-user',
+      fallbackArgs,
+    })
+    expect(resolved.hasExistingToolResult).toBe(true)
+    expect(resolved.stepId).toBe(STEP_ID_1)
+    expect(resolved.rawInput).toBe(fallbackArgs)
+    expect(resolved.principal).toEqual({
+      userId: null,
+      displayName: 'Guest Fallback',
+      role: 'guest',
+      isAdmin: false,
+    })
+
+    const failClosed = extractRecoveredApprovalOriginContext([], {
+      turnId: TURN_ID_B,
+      toolCallId: 'call-missing',
+      requestedByUserId: null,
+      fallbackArgs,
+    })
+    expect(failClosed.principal).toEqual({
+      userId: null,
+      displayName: 'recovered-user',
+      role: 'member',
+      isAdmin: false,
+    })
+
+    const withMeta = extractRecoveredApprovalOriginContext(
+      [
+        makeSyntheticEvent(1, TURN_ID_B, AgentEventType.TURN_STARTED, {
+          principal: 'not-an-object',
+          modelId: MODEL_ID,
+          metadata: { channel: 'ops' },
+        }),
+      ],
+      {
+        turnId: TURN_ID_B,
+        toolCallId: 'call-missing',
+        requestedByUserId: 'usr-fallback',
+        fallbackArgs,
+      },
+    )
+    expect(withMeta.principal.userId).toBe('usr-fallback')
+    expect(withMeta.modelId).toBe(MODEL_ID)
+    expect(withMeta.metadata).toEqual({ channel: 'ops' })
+  })
+
+  it('builds rehydrated failure, aborted, and completed events across all statuses', () => {
+    const base = {
+      sessionId: 'sess-1',
+      turnId: TURN_ID_A,
+      stepId: STEP_ID_1,
+      approvalId: 'apr-cancel',
+      toolCallId: 'call-cancel',
+      toolName: 'ops.deploy',
+      resolvedByUserId: 'admin-1',
+      createdAt: NOW_TIMESTAMP_MS,
+    }
+    expect(
+      buildRehydratedApprovalErrorResultEvent({ ...base, status: ApprovalStatus.CANCELLED }).payload
+        .errorCode,
+    ).toBe(REHYDRATED_APPROVAL_CANCELLED_CODE)
+    expect(
+      buildRehydratedApprovalAbortedEvent({
+        ...base,
+        status: ApprovalStatus.CANCELLED,
+        reason: 'operator_abort',
+      }).payload.reason,
+    ).toBe('approval_cancelled')
+    expect(
+      buildRehydratedApprovalErrorResultEvent({ ...base, status: ApprovalStatus.REJECTED }).payload
+        .errorCode,
+    ).toBe(REHYDRATED_APPROVAL_DENIED_CODE)
+    expect(
+      buildRehydratedApprovalCompletedEvent({
+        sessionId: 'sess-1',
+        turnId: TURN_ID_A,
+        approvalId: 'apr-ok',
+        toolCallId: 'call-ok',
+        createdAt: NOW_TIMESTAMP_MS,
+      }).type,
+    ).toBe(AgentEventType.TURN_COMPLETED)
+  })
+
+  it('builds recovered tool.result events with valid or malformed spill metadata and error codes', () => {
+    const validSpill = {
+      id: 'spill-1',
+      relPath: 'data/spills/s1.txt',
+      byteSize: 2048,
+      sha256: 'abc',
+    }
+    const spilled = buildRecoveredToolResultEvent({
+      sessionId: 'sess-1',
+      turnId: TURN_ID_A,
+      stepId: STEP_ID_1,
+      toolCallId: 'call-spill',
+      toolName: 'ops.dump',
+      createdAt: NOW_TIMESTAMP_MS,
+      result: {
+        ok: false,
+        errorCode: ToolErrorCode.EXECUTION_FAILED,
+        content: [{ type: ContentBlockType.TEXT, text: 'failed output' }],
+        metadata: { spill: validSpill, spillPreview: 'preview slice' },
+      },
+    })
+    expect(spilled.payload.spill).toEqual(validSpill)
+    expect(spilled.payload.preview).toBe('preview slice')
+
+    const badSpill = buildRecoveredToolResultEvent({
+      sessionId: 'sess-1',
+      turnId: TURN_ID_A,
+      stepId: STEP_ID_1,
+      toolCallId: 'call-bad-spill',
+      toolName: 'ops.dump',
+      createdAt: NOW_TIMESTAMP_MS,
+      result: {
+        ok: true,
+        content: [{ type: ContentBlockType.TEXT, text: 'ok' }],
+        metadata: {
+          spill: { id: 'bad', relPath: '', byteSize: -1, sha256: '' },
+          spillPreview: 123,
+        },
+      },
+    })
+    expect(badSpill.payload.spill).toBeUndefined()
+    expect(badSpill.payload.preview).toBeUndefined()
+  })
+
+  it('handles multi-approval grouping, empty RUNNING sessions, malformed events, and logger diagnostics', async () => {
+    const { db, appender } = await createRecoveryHarness()
+    const emptyRunning = await appender.createSession({
+      conversationKey: 'cli:empty-running',
+      platform: 'cli',
+      botId: 'local',
+      channelId: 'ch-empty',
+      modelId: MODEL_ID,
+    })
+    await appender.updateSessionStatus(emptyRunning.id, AgentSessionStatus.RUNNING)
+    const multiId = await seedMultiApprovalRunningSession(db, appender)
+
+    const loggedInfos: unknown[] = []
+    const logger = {
+      info(obj: unknown): void {
+        loggedInfos.push(obj)
+      },
+      warn(): void {},
+      error(): void {},
+    }
+    const report = await recoverCrashedSessions({
+      db,
+      appender,
+      logger,
+      now: () => NOW_TIMESTAMP_MS,
+    })
+    expect(report.pendingApprovalIds).toEqual(['apr-multi-1', 'apr-multi-2'])
+    expect((await appender.getSession(emptyRunning.id))?.status).toBe(AgentSessionStatus.IDLE)
+    expect((await appender.getSession(multiId))?.status).toBe(AgentSessionStatus.WAITING_APPROVAL)
+    expect(loggedInfos).toHaveLength(1)
+
+    const secondPass = await recoverCrashedSessions({
+      db,
+      appender,
+      logger,
+      now: () => NOW_TIMESTAMP_MS + 1,
+    })
+    expect(secondPass.recoveredSessions).toEqual([])
+    expect(loggedInfos).toHaveLength(1)
   })
 })

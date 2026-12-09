@@ -25,6 +25,7 @@ const SIGKILL_RECOVERY_BUDGET_MS = 500
 
 interface BurstSoakReport {
   readonly scenario: string
+  readonly scale: string
   readonly isPassed: boolean
   readonly expectedTotalEvents: number
   readonly verifiedEvents: number
@@ -33,22 +34,32 @@ interface BurstSoakReport {
   readonly unexpectedErrors: number
   readonly isFifoOrderIntact: boolean
   readonly isIntegrityOk: boolean
+  readonly p50Ms: number
+  readonly p95Ms: number
+  readonly p99Ms: number
+  readonly rssDeltaPct: number
+  readonly heapDeltaMiB: number
   readonly isMemoryStable: boolean
 }
 
 interface AbortStormReport {
   readonly scenario: string
+  readonly scale: string
   readonly isPassed: boolean
   readonly turnCount: number
+  readonly concurrency: number
   readonly maxConvergenceMs: number
   readonly totalToolCalls: number
   readonly orphanToolCallCount: number
+  readonly orphanToolCalls: number
   readonly stuckRunningSessionCount: number
   readonly leakedHandleCount: number
+  readonly leakedHandles: number
 }
 
 interface SigkillRecoveryReport {
   readonly scenario: string
+  readonly scale: string
   readonly isPassed: boolean
   readonly sessionCount: number
   readonly killSignal: string | null
@@ -59,6 +70,8 @@ interface SigkillRecoveryReport {
   readonly secondPassRecoveredSessions: number
   readonly secondPassRecoveredToolCalls: number
   readonly secondPassEventDelta: number
+  readonly idempotentDelta: number
+  readonly isIdempotent: boolean
   readonly isAllSessionsIdle: boolean
   readonly isAllFollowUpsSucceeded: boolean
   readonly isToolOutcomeUnknownProjected: boolean
@@ -85,6 +98,7 @@ describe('M6 L4 Chaos & Load Verification Suite', () => {
     ])
 
     expect(report.scenario).toBe('burst-soak')
+    expect(report.scale).toBe('ci')
     expect(report.isPassed).toBe(true)
     expect(report.sqliteBusyErrors).toBe(0)
     expect(report.unexpectedErrors).toBe(0)
@@ -92,11 +106,17 @@ describe('M6 L4 Chaos & Load Verification Suite', () => {
     expect(report.readerProbesCompleted).toBeGreaterThan(0)
     expect(report.isFifoOrderIntact).toBe(true)
     expect(report.isIntegrityOk).toBe(true)
+    expect(report.p50Ms).toBeGreaterThanOrEqual(0)
+    expect(report.p95Ms).toBeGreaterThanOrEqual(report.p50Ms)
+    expect(report.p99Ms).toBeGreaterThanOrEqual(report.p95Ms)
+    expect(Number.isFinite(report.rssDeltaPct)).toBe(true)
+    expect(Number.isFinite(report.heapDeltaMiB)).toBe(true)
     expect(report.isMemoryStable).toBe(true)
   })
 
   it('converges 100% of concurrent AbortSignal storm turns in < 1s with zero orphan tool calls or leaked handles', async () => {
     const report = await runChaosScriptJson<AbortStormReport>(ABORT_STORM_SCRIPT, [
+      '--scale=ci',
       '--turns',
       String(ABORT_STORM_TURN_COUNT),
       '--min-abort-ms',
@@ -108,22 +128,28 @@ describe('M6 L4 Chaos & Load Verification Suite', () => {
     ])
 
     expect(report.scenario).toBe('abort-storm')
+    expect(report.scale).toBe('ci')
     expect(report.isPassed).toBe(true)
     expect(report.turnCount).toBe(ABORT_STORM_TURN_COUNT)
+    expect(report.concurrency).toBe(ABORT_STORM_TURN_COUNT)
     expect(report.maxConvergenceMs).toBeLessThan(ABORT_CONVERGENCE_BUDGET_MS)
     expect(report.totalToolCalls).toBeGreaterThan(0)
     expect(report.orphanToolCallCount).toBe(0)
+    expect(report.orphanToolCalls).toBe(0)
     expect(report.stuckRunningSessionCount).toBe(0)
     expect(report.leakedHandleCount).toBe(0)
+    expect(report.leakedHandles).toBe(0)
   })
 
   it('recovers real SIGKILL-terminated running sessions and expired approvals idempotently in < 500ms', async () => {
     const report = await runChaosScriptJson<SigkillRecoveryReport>(SIGKILL_RECOVERY_SCRIPT, [
+      '--scale=ci',
       '--sessions',
       String(SIGKILL_SESSION_COUNT),
     ])
 
     expect(report.scenario).toBe('sigkill-recovery')
+    expect(report.scale).toBe('ci')
     expect(report.isPassed).toBe(true)
     expect(report.recoveryDurationMs).toBeLessThan(SIGKILL_RECOVERY_BUDGET_MS)
     expect(report.recoveredSessionCount).toBe(SIGKILL_SESSION_COUNT)
@@ -132,6 +158,8 @@ describe('M6 L4 Chaos & Load Verification Suite', () => {
     expect(report.secondPassRecoveredSessions).toBe(0)
     expect(report.secondPassRecoveredToolCalls).toBe(0)
     expect(report.secondPassEventDelta).toBe(0)
+    expect(report.idempotentDelta).toBe(0)
+    expect(report.isIdempotent).toBe(true)
     expect(report.isAllSessionsIdle).toBe(true)
     expect(report.isAllFollowUpsSucceeded).toBe(true)
     expect(report.isToolOutcomeUnknownProjected).toBe(true)

@@ -5,11 +5,11 @@
  * Launches N concurrent Agent TurnMachine runs executing long-running tools and
  * injects randomized mid-flight AbortSignals and tool timeouts, verifying:
  * 1. 100% of aborted turns converge to a terminal state in < 1000ms;
- * 2. Every committed `tool.call` is paired with a valid synthetic `tool.result`;
- * 3. Zero leaked tool timers/handles and zero sessions stuck in `running`.
+ * 2. Every committed `tool.call` is paired with a valid synthetic `tool.result` (`orphanToolCalls === 0`);
+ * 3. Zero leaked tool timers/handles (`leakedHandles === 0`) and zero sessions stuck in `running`.
  *
  * Usage:
- *   node tests/chaos/abort-storm.mjs [--turns 20] [--min-abort-ms 15] [--max-abort-ms 100] [--seed 20261208] [--json]
+ *   node tests/chaos/abort-storm.mjs [--scale=ci|full] [--turns 20] [--min-abort-ms 15] [--max-abort-ms 100] [--seed 20261208] [--json]
  */
 
 import fs from 'node:fs/promises'
@@ -45,9 +45,12 @@ import {
 import { z } from 'zod'
 
 const CLI_ARG_OFFSET = 2
-const DEFAULT_TURN_COUNT = 20
-const DEFAULT_MIN_ABORT_MS = 15
-const DEFAULT_MAX_ABORT_MS = 100
+const SCALE_CI = 'ci'
+const SCALE_FULL = 'full'
+const SCALE_PRESETS = Object.freeze({
+  [SCALE_CI]: Object.freeze({ turnCount: 20, minAbortMs: 15, maxAbortMs: 100 }),
+  [SCALE_FULL]: Object.freeze({ turnCount: 60, minAbortMs: 15, maxAbortMs: 250 }),
+})
 const DEFAULT_PRNG_SEED = 20_261_208
 const MAX_CONVERGENCE_BUDGET_MS = 1_000
 const SIMULATED_LONG_TOOL_SLEEP_MS = 30_000
@@ -60,6 +63,8 @@ const MAX_OUTPUT_TOKENS = 4_096
 const LCG_MULTIPLIER = 1_664_525
 const LCG_INCREMENT = 1_013_904_223
 const LCG_MODULUS = 0x1_0000_0000
+const PERCENTILE_P50 = 0.5
+const PERCENTILE_P95 = 0.95
 const POSITIVE_INT_PATTERN = /^[1-9]\d*$/
 const TEMP_DIR_PREFIX = 'elysia-chaos-abort-'
 const JSON_INDENT_SPACES = 2
@@ -99,48 +104,87 @@ class InlineChaosConfigService extends Service {
   }
 }
 
-function readPositiveIntFlag(argv, index, flagName) {
-  const rawValue = argv[index + 1]
-  if (rawValue === undefined || !POSITIVE_INT_PATTERN.test(rawValue)) {
+function splitCliToken(argv, index) {
+  const token = argv[index]
+  const eqIndex = token.indexOf('=')
+  if (eqIndex >= 0) {
+    return {
+      flag: token.slice(0, eqIndex),
+      inlineValue: token.slice(eqIndex + 1),
+    }
+  }
+  return { flag: token, inlineValue: undefined }
+}
+
+function consumeFlagValue(argv, index, flagName, inlineValue) {
+  if (inlineValue !== undefined) {
+    return { rawValue: inlineValue, consumedExtra: 0 }
+  }
+  const nextValue = argv[index + 1]
+  if (nextValue === undefined) {
+    throw new Error(`Missing value for ${flagName}`)
+  }
+  return { rawValue: nextValue, consumedExtra: 1 }
+}
+
+function parsePositiveIntValue(rawValue, flagName) {
+  if (!POSITIVE_INT_PATTERN.test(rawValue)) {
     throw new Error(`Invalid value for ${flagName}: "${String(rawValue ?? '')}"`)
   }
   return Number(rawValue)
 }
 
+function parseScaleValue(rawValue) {
+  if (rawValue === SCALE_CI || rawValue === SCALE_FULL) {
+    return rawValue
+  }
+  throw new Error(
+    `Invalid value for --scale: "${rawValue}" (expected "${SCALE_CI}" or "${SCALE_FULL}")`,
+  )
+}
+
 function parseAbortStormArgs(argv) {
-  let turnCount = DEFAULT_TURN_COUNT
-  let minAbortMs = DEFAULT_MIN_ABORT_MS
-  let maxAbortMs = DEFAULT_MAX_ABORT_MS
+  let scale = SCALE_CI
+  let turnCount
+  let minAbortMs
+  let maxAbortMs
   let seed = DEFAULT_PRNG_SEED
   let isJsonOutput = false
 
   for (let index = 0; index < argv.length; index += 1) {
-    const token = argv[index]
-    switch (token) {
-      case '--turns':
-        turnCount = readPositiveIntFlag(argv, index, token)
-        index += 1
-        break
-      case '--min-abort-ms':
-        minAbortMs = readPositiveIntFlag(argv, index, token)
-        index += 1
-        break
-      case '--max-abort-ms':
-        maxAbortMs = readPositiveIntFlag(argv, index, token)
-        index += 1
-        break
-      case '--seed':
-        seed = readPositiveIntFlag(argv, index, token)
-        index += 1
-        break
-      case '--json':
-        isJsonOutput = true
-        break
-      default:
-        throw new Error(`Unknown abort-storm option: "${token}"`)
+    const { flag, inlineValue } = splitCliToken(argv, index)
+    if (flag === '--json') {
+      isJsonOutput = true
+      continue
+    }
+    const { rawValue, consumedExtra } = consumeFlagValue(argv, index, flag, inlineValue)
+    index += consumedExtra
+    if (flag === '--scale') {
+      scale = parseScaleValue(rawValue)
+    } else if (flag === '--turns' || flag === '--concurrency') {
+      turnCount = parsePositiveIntValue(rawValue, flag)
+    } else if (flag === '--min-abort-ms') {
+      minAbortMs = parsePositiveIntValue(rawValue, flag)
+    } else if (flag === '--max-abort-ms') {
+      maxAbortMs = parsePositiveIntValue(rawValue, flag)
+    } else if (flag === '--seed') {
+      seed = parsePositiveIntValue(rawValue, flag)
+    } else {
+      throw new Error(`Unknown abort-storm option: "${flag}"`)
     }
   }
-  return { turnCount, minAbortMs, maxAbortMs: Math.max(minAbortMs, maxAbortMs), seed, isJsonOutput }
+
+  const preset = SCALE_PRESETS[scale]
+  const resolvedMinAbortMs = minAbortMs ?? preset.minAbortMs
+  const resolvedMaxAbortMs = Math.max(resolvedMinAbortMs, maxAbortMs ?? preset.maxAbortMs)
+  return {
+    scale,
+    turnCount: turnCount ?? preset.turnCount,
+    minAbortMs: resolvedMinAbortMs,
+    maxAbortMs: resolvedMaxAbortMs,
+    seed,
+    isJsonOutput,
+  }
 }
 
 function createSeededRandom(initialSeed) {
@@ -151,8 +195,22 @@ function createSeededRandom(initialSeed) {
   }
 }
 
-function registerChaosTools(registry, handleTracker) {
-  const createSlowExecutor = () => async (_input, runCtx) => {
+function computeConvergenceStats(turnResults) {
+  if (turnResults.length === 0) {
+    return { p50ConvergenceMs: 0, p95ConvergenceMs: 0, maxConvergenceMs: 0 }
+  }
+  const sorted = turnResults.map((item) => item.convergenceMs).sort((a, b) => a - b)
+  const pick = (ratio) =>
+    sorted[Math.min(sorted.length - 1, Math.max(0, Math.ceil(sorted.length * ratio) - 1))]
+  return {
+    p50ConvergenceMs: pick(PERCENTILE_P50),
+    p95ConvergenceMs: pick(PERCENTILE_P95),
+    maxConvergenceMs: sorted[sorted.length - 1],
+  }
+}
+
+function createSlowToolExecutor(handleTracker) {
+  return async (_input, runCtx) => {
     handleTracker.activeCount += 1
     try {
       await new Promise((resolve, reject) => {
@@ -172,6 +230,10 @@ function registerChaosTools(registry, handleTracker) {
       handleTracker.activeCount -= 1
     }
   }
+}
+
+function registerChaosTools(registry, handleTracker) {
+  const slowExecutor = createSlowToolExecutor(handleTracker)
 
   registry.register({
     name: 'chaos.slow_read',
@@ -183,7 +245,7 @@ function registerChaosTools(registry, handleTracker) {
     riskLevel: ToolRiskLevel.LOW,
     requiredCapabilities: [],
     needsApproval: ToolApprovalPolicy.NEVER,
-    execute: createSlowExecutor(),
+    execute: slowExecutor,
   })
 
   registry.register({
@@ -196,7 +258,7 @@ function registerChaosTools(registry, handleTracker) {
     riskLevel: ToolRiskLevel.MEDIUM,
     requiredCapabilities: [],
     needsApproval: ToolApprovalPolicy.NEVER,
-    execute: createSlowExecutor(),
+    execute: slowExecutor,
   })
 }
 
@@ -367,16 +429,49 @@ async function mountAbortStormHarness(tempDir, dbPath, handleTracker) {
   return { kernel, appender, inbox, registry, pipeline, promptComposer }
 }
 
+function buildAbortStormReport(params) {
+  const isAllConvergedInTime = params.turnResults.every(
+    (item) => item.isTerminal && item.convergenceMs < MAX_CONVERGENCE_BUDGET_MS,
+  )
+  const isPassed =
+    isAllConvergedInTime &&
+    params.closure.orphanToolCallCount === 0 &&
+    params.closure.stuckRunningSessionCount === 0 &&
+    params.leakedHandleCount === 0
+
+  return {
+    scenario: 'abort-storm',
+    scale: params.scale,
+    isPassed,
+    turnCount: params.turnCount,
+    concurrency: params.turnCount,
+    seed: params.seed,
+    p50ConvergenceMs: params.convergence.p50ConvergenceMs,
+    p95ConvergenceMs: params.convergence.p95ConvergenceMs,
+    maxConvergenceMs: params.convergence.maxConvergenceMs,
+    convergenceBudgetMs: MAX_CONVERGENCE_BUDGET_MS,
+    totalToolCalls: params.closure.totalToolCalls,
+    orphanToolCallCount: params.closure.orphanToolCallCount,
+    orphanToolCalls: params.closure.orphanToolCallCount,
+    stuckRunningSessionCount: params.closure.stuckRunningSessionCount,
+    leakedHandleCount: params.leakedHandleCount,
+    leakedHandles: params.leakedHandleCount,
+    durationMs: params.durationMs,
+  }
+}
+
 /**
  * Execute the concurrent Agent Turn AbortSignal storm chaos scenario.
  *
- * @param {{ turnCount?: number; minAbortMs?: number; maxAbortMs?: number; seed?: number }} [options]
+ * @param {{ scale?: 'ci' | 'full'; turnCount?: number; minAbortMs?: number; maxAbortMs?: number; seed?: number }} [options]
  * @returns {Promise<Record<string, unknown>>} Structured chaos verification report.
  */
 export async function runAbortStormChaos(options = {}) {
-  const turnCount = options.turnCount ?? DEFAULT_TURN_COUNT
-  const minAbortMs = options.minAbortMs ?? DEFAULT_MIN_ABORT_MS
-  const maxAbortMs = Math.max(minAbortMs, options.maxAbortMs ?? DEFAULT_MAX_ABORT_MS)
+  const scale = options.scale ?? SCALE_CI
+  const preset = SCALE_PRESETS[scale] ?? SCALE_PRESETS[SCALE_CI]
+  const turnCount = options.turnCount ?? preset.turnCount
+  const minAbortMs = options.minAbortMs ?? preset.minAbortMs
+  const maxAbortMs = Math.max(minAbortMs, options.maxAbortMs ?? preset.maxAbortMs)
   const seed = options.seed ?? DEFAULT_PRNG_SEED
   const nextRand = createSeededRandom(seed)
   const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), TEMP_DIR_PREFIX))
@@ -385,6 +480,7 @@ export async function runAbortStormChaos(options = {}) {
   const harness = await mountAbortStormHarness(tempDir, dbPath, handleTracker)
 
   try {
+    const startedAt = performance.now()
     const sessionIds = await createStormSessions(harness.appender, turnCount)
     const turnResults = await Promise.all(
       sessionIds.map((sessionId, idx) => {
@@ -393,35 +489,29 @@ export async function runAbortStormChaos(options = {}) {
       }),
     )
 
-    const maxConvergenceMs = Math.max(0, ...turnResults.map((item) => item.convergenceMs))
-    const isAllConvergedInTime = turnResults.every(
-      (item) => item.isTerminal && item.convergenceMs < MAX_CONVERGENCE_BUDGET_MS,
-    )
+    const convergence = computeConvergenceStats(turnResults)
     const closure = await auditSessionEventClosure(harness.appender, sessionIds)
     await harness.appender.flushAndClose()
+    const durationMs = Math.round(performance.now() - startedAt)
 
-    const isPassed =
-      isAllConvergedInTime &&
-      closure.orphanToolCallCount === 0 &&
-      closure.stuckRunningSessionCount === 0 &&
-      handleTracker.activeCount === 0
-
-    return {
-      scenario: 'abort-storm',
-      isPassed,
+    return buildAbortStormReport({
+      scale,
       turnCount,
       seed,
-      maxConvergenceMs,
-      convergenceBudgetMs: MAX_CONVERGENCE_BUDGET_MS,
-      totalToolCalls: closure.totalToolCalls,
-      orphanToolCallCount: closure.orphanToolCallCount,
-      stuckRunningSessionCount: closure.stuckRunningSessionCount,
+      turnResults,
+      convergence,
+      closure,
       leakedHandleCount: handleTracker.activeCount,
-    }
+      durationMs,
+    })
   } finally {
     await harness.kernel.shutdown({ reason: ShutdownReason.MANUAL, exitCode: EXIT_OK })
     await fs.rm(tempDir, { recursive: true, force: true })
   }
+}
+
+function formatAbortSummaryLine(report) {
+  return `[abort-storm] scale=${String(report.scale)} passed=${String(report.isPassed)} concurrency=${String(report.concurrency)} p95Convergence=${String(report.p95ConvergenceMs)}ms maxConvergence=${String(report.maxConvergenceMs)}ms orphanToolCalls=${String(report.orphanToolCalls)} leakedHandles=${String(report.leakedHandles)} duration=${String(report.durationMs)}ms`
 }
 
 function isDirectEntry() {
@@ -435,7 +525,7 @@ if (isDirectEntry()) {
     const report = await runAbortStormChaos(parsed)
     const output = parsed.isJsonOutput
       ? JSON.stringify(report, null, JSON_INDENT_SPACES)
-      : `[abort-storm] passed=${String(report.isPassed)} turns=${String(report.turnCount)} maxConvergence=${String(report.maxConvergenceMs)}ms orphanToolCalls=${String(report.orphanToolCallCount)} leakedHandles=${String(report.leakedHandleCount)}`
+      : formatAbortSummaryLine(report)
     process.stdout.write(`${output}\n`)
     process.exitCode = report.isPassed ? EXIT_OK : EXIT_FAIL
   } catch (error) {

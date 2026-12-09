@@ -2,12 +2,13 @@
 /**
  * L4 Chaos & Load Script: Multi-Group Concurrent SQLite WAL Burst & Soak.
  *
- * Blasts concurrent message/event bursts across N isolated group sessions against
+ * Blasts concurrent message/event bursts across N isolated guild/group sessions against
  * a real file-backed SQLite WAL database while running concurrent snapshot readers,
  * asserting zero uncaught SQLITE_BUSY errors, zero data corruption, strict FIFO
- * sequence ordering per session, and bounded memory growth.
+ * sequence ordering per session, bounded RSS/heap growth, and p50/p95/p99 latencies.
  *
  * Usage:
+ *   node tests/chaos/burst-soak.mjs [--scale=ci|full] [--guilds=50] [--rate=20] [--json]
  *   node tests/chaos/burst-soak.mjs [--groups 50] [--messages-per-group 20] [--json]
  */
 
@@ -24,12 +25,19 @@ import {
 } from '@elysia-ai/database'
 
 const CLI_ARG_OFFSET = 2
-const DEFAULT_GROUP_COUNT = 50
-const DEFAULT_MESSAGES_PER_GROUP = 20
-const DEFAULT_READER_PROBES = 25
+const SCALE_CI = 'ci'
+const SCALE_FULL = 'full'
+const SCALE_PRESETS = Object.freeze({
+  [SCALE_CI]: Object.freeze({ groupCount: 50, messagesPerGroup: 20, readerProbes: 25 }),
+  [SCALE_FULL]: Object.freeze({ groupCount: 50, messagesPerGroup: 100, readerProbes: 100 }),
+})
 const MAX_ALLOWED_HEAP_DELTA_MIB = 128
 const BYTES_PER_MIB = 1024 * 1024
+const PERCENT_MULTIPLIER = 100
 const METRIC_DECIMAL_PLACES = 2
+const PERCENTILE_P50 = 0.5
+const PERCENTILE_P95 = 0.95
+const PERCENTILE_P99 = 0.99
 const POSITIVE_INT_PATTERN = /^[1-9]\d*$/
 const SQLITE_INTEGRITY_OK = 'ok'
 const TEMP_DIR_PREFIX = 'elysia-chaos-burst-'
@@ -37,38 +45,85 @@ const JSON_INDENT_SPACES = 2
 const EXIT_OK = 0
 const EXIT_FAIL = 1
 
-function readPositiveIntFlag(argv, index, flagName) {
-  const rawValue = argv[index + 1]
-  if (rawValue === undefined || !POSITIVE_INT_PATTERN.test(rawValue)) {
+function roundMetric(value) {
+  return Number(value.toFixed(METRIC_DECIMAL_PLACES))
+}
+
+function splitCliToken(argv, index) {
+  const token = argv[index]
+  const eqIndex = token.indexOf('=')
+  if (eqIndex >= 0) {
+    return {
+      flag: token.slice(0, eqIndex),
+      inlineValue: token.slice(eqIndex + 1),
+    }
+  }
+  return { flag: token, inlineValue: undefined }
+}
+
+function consumeFlagValue(argv, index, flagName, inlineValue) {
+  if (inlineValue !== undefined) {
+    return { rawValue: inlineValue, consumedExtra: 0 }
+  }
+  const nextValue = argv[index + 1]
+  if (nextValue === undefined) {
+    throw new Error(`Missing value for ${flagName}`)
+  }
+  return { rawValue: nextValue, consumedExtra: 1 }
+}
+
+function parsePositiveIntValue(rawValue, flagName) {
+  if (!POSITIVE_INT_PATTERN.test(rawValue)) {
     throw new Error(`Invalid value for ${flagName}: "${String(rawValue ?? '')}"`)
   }
   return Number(rawValue)
 }
 
+function parseScaleValue(rawValue) {
+  if (rawValue === SCALE_CI || rawValue === SCALE_FULL) {
+    return rawValue
+  }
+  throw new Error(
+    `Invalid value for --scale: "${rawValue}" (expected "${SCALE_CI}" or "${SCALE_FULL}")`,
+  )
+}
+
 function parseBurstArgs(argv) {
-  let groupCount = DEFAULT_GROUP_COUNT
-  let messagesPerGroup = DEFAULT_MESSAGES_PER_GROUP
+  let scale = SCALE_CI
+  let groupCount
+  let messagesPerGroup
+  let readerProbes
   let isJsonOutput = false
 
   for (let index = 0; index < argv.length; index += 1) {
-    const token = argv[index]
-    switch (token) {
-      case '--groups':
-        groupCount = readPositiveIntFlag(argv, index, token)
-        index += 1
-        break
-      case '--messages-per-group':
-        messagesPerGroup = readPositiveIntFlag(argv, index, token)
-        index += 1
-        break
-      case '--json':
-        isJsonOutput = true
-        break
-      default:
-        throw new Error(`Unknown burst-soak option: "${token}"`)
+    const { flag, inlineValue } = splitCliToken(argv, index)
+    if (flag === '--json') {
+      isJsonOutput = true
+      continue
+    }
+    const { rawValue, consumedExtra } = consumeFlagValue(argv, index, flag, inlineValue)
+    index += consumedExtra
+    if (flag === '--scale') {
+      scale = parseScaleValue(rawValue)
+    } else if (flag === '--groups' || flag === '--guilds') {
+      groupCount = parsePositiveIntValue(rawValue, flag)
+    } else if (flag === '--messages-per-group' || flag === '--rate') {
+      messagesPerGroup = parsePositiveIntValue(rawValue, flag)
+    } else if (flag === '--reader-probes') {
+      readerProbes = parsePositiveIntValue(rawValue, flag)
+    } else {
+      throw new Error(`Unknown burst-soak option: "${flag}"`)
     }
   }
-  return { groupCount, messagesPerGroup, isJsonOutput }
+
+  const preset = SCALE_PRESETS[scale]
+  return {
+    scale,
+    groupCount: groupCount ?? preset.groupCount,
+    messagesPerGroup: messagesPerGroup ?? preset.messagesPerGroup,
+    readerProbes: readerProbes ?? preset.readerProbes,
+    isJsonOutput,
+  }
 }
 
 function isSqliteBusyError(error) {
@@ -76,6 +131,22 @@ function isSqliteBusyError(error) {
     typeof error === 'object' && error !== null ? String(Reflect.get(error, 'code') ?? '') : ''
   const message = error instanceof Error ? error.message : String(error)
   return code.includes('SQLITE_BUSY') || message.includes('SQLITE_BUSY')
+}
+
+function computeLatencyPercentiles(latenciesMs) {
+  if (latenciesMs.length === 0) {
+    return { p50Ms: 0, p95Ms: 0, p99Ms: 0 }
+  }
+  const sorted = [...latenciesMs].sort((left, right) => left - right)
+  const pick = (ratio) => {
+    const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil(sorted.length * ratio) - 1))
+    return roundMetric(sorted[idx])
+  }
+  return {
+    p50Ms: pick(PERCENTILE_P50),
+    p95Ms: pick(PERCENTILE_P95),
+    p99Ms: pick(PERCENTILE_P99),
+  }
 }
 
 async function createGroupSessions(appender, groupCount) {
@@ -93,8 +164,16 @@ async function createGroupSessions(appender, groupCount) {
   return sessionIds
 }
 
-async function runGroupWriteBurst(appender, sessionId, groupIndex, messagesPerGroup, counters) {
+async function runGroupWriteBurst(
+  appender,
+  sessionId,
+  groupIndex,
+  messagesPerGroup,
+  counters,
+  latenciesMs,
+) {
   for (let msgIdx = 0; msgIdx < messagesPerGroup; msgIdx += 1) {
+    const startedAt = performance.now()
     try {
       await appender.append({
         sessionId,
@@ -104,6 +183,7 @@ async function runGroupWriteBurst(appender, sessionId, groupIndex, messagesPerGr
         ignorable: 0,
         payload: { groupIndex, messageIndex: msgIdx, text: `burst-${String(msgIdx)}` },
       })
+      latenciesMs.push(performance.now() - startedAt)
     } catch (error) {
       if (isSqliteBusyError(error)) {
         counters.sqliteBusyErrors += 1
@@ -114,11 +194,11 @@ async function runGroupWriteBurst(appender, sessionId, groupIndex, messagesPerGr
   }
 }
 
-async function runConcurrentWalReaders(readerConn, sessionIds, counters) {
+async function runConcurrentWalReaders(readerConn, sessionIds, readerProbes, counters) {
   const countStmt = readerConn.raw.prepare(
     'SELECT COUNT(*) AS cnt FROM agent_events WHERE session_id = ?',
   )
-  for (let probe = 0; probe < DEFAULT_READER_PROBES; probe += 1) {
+  for (let probe = 0; probe < readerProbes; probe += 1) {
     const targetSessionId = sessionIds[probe % sessionIds.length]
     try {
       countStmt.get(targetSessionId)
@@ -158,9 +238,19 @@ async function verifySessionIntegrity(appender, conn, sessionIds, messagesPerGro
   return { verifiedEvents, isFifoOrderIntact, isIntegrityOk }
 }
 
+function measureMemoryMetrics(baselineUsage, finalUsage) {
+  const heapDeltaMiB = roundMetric((finalUsage.heapUsed - baselineUsage.heapUsed) / BYTES_PER_MIB)
+  const rssBaselineMiB = roundMetric(baselineUsage.rss / BYTES_PER_MIB)
+  const rssFinalMiB = roundMetric(finalUsage.rss / BYTES_PER_MIB)
+  const rssDeltaPct = roundMetric(
+    ((finalUsage.rss - baselineUsage.rss) / Math.max(1, baselineUsage.rss)) * PERCENT_MULTIPLIER,
+  )
+  return { heapDeltaMiB, rssBaselineMiB, rssFinalMiB, rssDeltaPct }
+}
+
 function buildBurstSoakReport(params) {
   const expectedTotalEvents = params.groupCount * params.messagesPerGroup
-  const isMemoryStable = params.heapDeltaMb < MAX_ALLOWED_HEAP_DELTA_MIB
+  const isMemoryStable = params.memory.heapDeltaMiB < MAX_ALLOWED_HEAP_DELTA_MIB
   const isPassed =
     params.counters.sqliteBusyErrors === 0 &&
     params.counters.unexpectedErrors === 0 &&
@@ -171,9 +261,12 @@ function buildBurstSoakReport(params) {
 
   return {
     scenario: 'burst-soak',
+    scale: params.scale,
     isPassed,
     groupCount: params.groupCount,
+    guildCount: params.groupCount,
     messagesPerGroup: params.messagesPerGroup,
+    ratePerGuild: params.messagesPerGroup,
     expectedTotalEvents,
     verifiedEvents: params.verification.verifiedEvents,
     readerProbesCompleted: params.counters.readerProbesCompleted,
@@ -181,7 +274,14 @@ function buildBurstSoakReport(params) {
     unexpectedErrors: params.counters.unexpectedErrors,
     isFifoOrderIntact: params.verification.isFifoOrderIntact,
     isIntegrityOk: params.verification.isIntegrityOk,
-    heapDeltaMb: params.heapDeltaMb,
+    p50Ms: params.percentiles.p50Ms,
+    p95Ms: params.percentiles.p95Ms,
+    p99Ms: params.percentiles.p99Ms,
+    heapDeltaMb: params.memory.heapDeltaMiB,
+    heapDeltaMiB: params.memory.heapDeltaMiB,
+    rssBaselineMiB: params.memory.rssBaselineMiB,
+    rssFinalMiB: params.memory.rssFinalMiB,
+    rssDeltaPct: params.memory.rssDeltaPct,
     isMemoryStable,
     durationMs: params.durationMs,
   }
@@ -199,15 +299,39 @@ async function openMigratedBurstDatabase(dbPath) {
   return { writerConn, readerConn }
 }
 
+async function executeBurstWorkload(appender, readerConn, sessionIds, params) {
+  const counters = { sqliteBusyErrors: 0, unexpectedErrors: 0, readerProbesCompleted: 0 }
+  const latenciesMs = []
+  const startedAt = performance.now()
+  const writerTasks = sessionIds.map((sessionId, groupIdx) =>
+    runGroupWriteBurst(
+      appender,
+      sessionId,
+      groupIdx,
+      params.messagesPerGroup,
+      counters,
+      latenciesMs,
+    ),
+  )
+  await Promise.all([
+    ...writerTasks,
+    runConcurrentWalReaders(readerConn, sessionIds, params.readerProbes, counters),
+  ])
+  return { counters, latenciesMs, durationMs: Math.round(performance.now() - startedAt) }
+}
+
 /**
  * Execute the multi-group SQLite WAL concurrent burst & soak scenario.
  *
- * @param {{ groupCount?: number; messagesPerGroup?: number }} [options] - Workload scale.
+ * @param {{ scale?: 'ci' | 'full'; groupCount?: number; messagesPerGroup?: number; readerProbes?: number }} [options] - Workload scale.
  * @returns {Promise<Record<string, unknown>>} Structured chaos verification metrics.
  */
 export async function runBurstSoakChaos(options = {}) {
-  const groupCount = options.groupCount ?? DEFAULT_GROUP_COUNT
-  const messagesPerGroup = options.messagesPerGroup ?? DEFAULT_MESSAGES_PER_GROUP
+  const scale = options.scale ?? SCALE_CI
+  const preset = SCALE_PRESETS[scale] ?? SCALE_PRESETS[SCALE_CI]
+  const groupCount = options.groupCount ?? preset.groupCount
+  const messagesPerGroup = options.messagesPerGroup ?? preset.messagesPerGroup
+  const readerProbes = options.readerProbes ?? preset.readerProbes
   const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), TEMP_DIR_PREFIX))
   const { writerConn, readerConn } = await openMigratedBurstDatabase(
     path.join(tempDir, 'burst-soak.db'),
@@ -216,16 +340,11 @@ export async function runBurstSoakChaos(options = {}) {
   try {
     const appender = new EventAppender({ db: createSessionDbHandle(writerConn.kysely) })
     const sessionIds = await createGroupSessions(appender, groupCount)
-    const baselineHeapBytes = process.memoryUsage().heapUsed
-    const startedAt = performance.now()
-    const counters = { sqliteBusyErrors: 0, unexpectedErrors: 0, readerProbesCompleted: 0 }
-
-    const writerTasks = sessionIds.map((sessionId, groupIdx) =>
-      runGroupWriteBurst(appender, sessionId, groupIdx, messagesPerGroup, counters),
-    )
-    await Promise.all([...writerTasks, runConcurrentWalReaders(readerConn, sessionIds, counters)])
-
-    const durationMs = Math.round(performance.now() - startedAt)
+    const baselineUsage = process.memoryUsage()
+    const workload = await executeBurstWorkload(appender, readerConn, sessionIds, {
+      messagesPerGroup,
+      readerProbes,
+    })
     const verification = await verifySessionIntegrity(
       appender,
       writerConn,
@@ -233,24 +352,27 @@ export async function runBurstSoakChaos(options = {}) {
       messagesPerGroup,
     )
     await appender.flushAndClose()
-    const heapDeltaMb = Number(
-      ((process.memoryUsage().heapUsed - baselineHeapBytes) / BYTES_PER_MIB).toFixed(
-        METRIC_DECIMAL_PLACES,
-      ),
-    )
+    const memory = measureMemoryMetrics(baselineUsage, process.memoryUsage())
+    const percentiles = computeLatencyPercentiles(workload.latenciesMs)
     return buildBurstSoakReport({
+      scale,
       groupCount,
       messagesPerGroup,
-      counters,
+      counters: workload.counters,
       verification,
-      heapDeltaMb,
-      durationMs,
+      memory,
+      percentiles,
+      durationMs: workload.durationMs,
     })
   } finally {
     await readerConn.close()
     await writerConn.close()
     await fs.rm(tempDir, { recursive: true, force: true })
   }
+}
+
+function formatBurstSummaryLine(report) {
+  return `[burst-soak] scale=${String(report.scale)} passed=${String(report.isPassed)} events=${String(report.verifiedEvents)}/${String(report.expectedTotalEvents)} p50=${String(report.p50Ms)}ms p95=${String(report.p95Ms)}ms p99=${String(report.p99Ms)}ms busyErrors=${String(report.sqliteBusyErrors)} rssDelta=${String(report.rssDeltaPct)}% heapDelta=${String(report.heapDeltaMiB)}MiB duration=${String(report.durationMs)}ms`
 }
 
 function isDirectEntry() {
@@ -264,7 +386,7 @@ if (isDirectEntry()) {
     const report = await runBurstSoakChaos(parsed)
     const output = parsed.isJsonOutput
       ? JSON.stringify(report, null, JSON_INDENT_SPACES)
-      : `[burst-soak] passed=${String(report.isPassed)} events=${String(report.verifiedEvents)}/${String(report.expectedTotalEvents)} busyErrors=${String(report.sqliteBusyErrors)} duration=${String(report.durationMs)}ms heapDelta=${String(report.heapDeltaMb)}MiB`
+      : formatBurstSummaryLine(report)
     process.stdout.write(`${output}\n`)
     process.exitCode = report.isPassed ? EXIT_OK : EXIT_FAIL
   } catch (error) {

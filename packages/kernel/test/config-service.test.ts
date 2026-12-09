@@ -3,6 +3,12 @@ import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { z } from 'zod'
+import { ElysiaRootConfigSchema } from '../src/config/schema.ts'
+import {
+  expandEntryExtraSecretPointers,
+  parseExactSecretReference,
+  resolveDefaultSecretsPath,
+} from '../src/config/secrets.ts'
 import {
   type CloseableWatcher,
   ConfigErrorCode,
@@ -893,5 +899,111 @@ describe('Plugin .meta({ secret: true }) wiring, dynamic index shift, and URL cr
     expect((directMasked.database as { readonly url: string }).url).toBe(
       'postgres://admin:***@db.internal:5432/elysia',
     )
+  })
+
+  it('starts and stops ConfigFileWatcher cleanly using default FS hooks', async () => {
+    const configPath = path.join(await createTempWorkspaceDir(), CONFIG_FILENAME)
+    await writeFile(configPath, '{"schemaVersion":1}\n', UTF8_ENCODING)
+    const realWatcher = new ConfigFileWatcher({
+      configPath,
+      debounceMs: 20,
+      onExternalChange: () => {},
+    })
+    realWatcher.start()
+    realWatcher.start()
+    expect(realWatcher.isRunning).toBe(true)
+    realWatcher.stop()
+    expect(realWatcher.isRunning).toBe(false)
+  })
+
+  it('covers ConfigFileWatcher error forwarding, ENOENT suppression, and pending timer cancel', async () => {
+    const configPath = path.join(await createTempWorkspaceDir(), CONFIG_FILENAME)
+    let emitFsEvent: ((eventType: string, filename: string | Buffer | null) => void) | undefined
+    const reportedErrors: unknown[] = []
+    let readBehavior: 'enoent' | 'eacces' | 'ok' = 'enoent'
+    const fakeWatcher = new ConfigFileWatcher({
+      configPath,
+      debounceMs: 10,
+      watchFn: (_dir, listener): CloseableWatcher => {
+        emitFsEvent = listener
+        return { close(): void {} }
+      },
+      readFileFn: async () => {
+        if (readBehavior === 'enoent') throw Object.assign(new Error('missing'), { code: 'ENOENT' })
+        if (readBehavior === 'eacces') throw Object.assign(new Error('denied'), { code: 'EACCES' })
+        return '{"schemaVersion":1,"rev":2}\n'
+      },
+      onExternalChange: () => {
+        throw new Error('external change callback boom')
+      },
+      onError: (err) => reportedErrors.push(err),
+    })
+
+    const waitTick = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 25))
+    fakeWatcher.start()
+    emitFsEvent?.('change', 'unrelated.json')
+    emitFsEvent?.('change', CONFIG_FILENAME)
+    await waitTick()
+    expect(reportedErrors).toHaveLength(0)
+
+    readBehavior = 'eacces'
+    emitFsEvent?.('change', null)
+    await waitTick()
+    readBehavior = 'ok'
+    emitFsEvent?.('change', CONFIG_FILENAME)
+    await waitTick()
+    expect(reportedErrors).toHaveLength(2)
+
+    emitFsEvent?.('change', CONFIG_FILENAME)
+    fakeWatcher.stop()
+  })
+
+  it('covers SecretStore validation, reference parsing, and wildcard/indexed entry secret pointer expansion', async () => {
+    const workspaceDir = await createTempWorkspaceDir()
+    const configPath = path.join(workspaceDir, CONFIG_FILENAME)
+    expect(resolveDefaultSecretsPath(configPath)).toBe(
+      path.join(workspaceDir, 'data', 'secrets.json'),
+    )
+    expect(parseExactSecretReference('plain-text')).toBeUndefined()
+    expect(parseExactSecretReference(`\${secret:${SECRET_KEY_ADMIN_TOKEN}}`)).toEqual({
+      source: 'secret',
+      key: SECRET_KEY_ADMIN_TOKEN,
+    })
+
+    const badSecretsPath = path.join(workspaceDir, SECRETS_FILENAME)
+    await writeFile(badSecretsPath, JSON.stringify({ version: 2, secrets: {} }), UTF8_ENCODING)
+    const store = new SecretStore({ filePath: badSecretsPath })
+    expect(store.filePath).toBe(badSecretsPath)
+    await expect(store.load()).rejects.toThrow(/Invalid secrets store format/)
+
+    const expanded = new Set<string>()
+    const sampleConfig = ElysiaRootConfigSchema.parse({
+      entries: [
+        {
+          id: 'multi',
+          plugin: 'virtual:multi',
+          enabled: true,
+          config: {
+            headers: { auth: 'secret-a', extra: 'secret-b' },
+            items: [{ nested: { key: 'k1' } }, { nested: { key: 'k2' } }],
+          },
+        },
+      ],
+    })
+    const matchedIdx = expandEntryExtraSecretPointers(
+      sampleConfig,
+      'multi',
+      [
+        ['headers', '*'],
+        ['items', '0', 'nested'],
+        ['items', '99', 'nested'],
+      ],
+      expanded,
+    )
+    expect(matchedIdx).toBe(0)
+    expect(expanded.has('/entries/0/config/headers/auth')).toBe(true)
+    expect(expanded.has('/entries/0/config/headers/extra')).toBe(true)
+    expect(expanded.has('/entries/0/config/items/0/nested')).toBe(true)
+    expect(expanded.has('/entries/0/config/items/0/nested/key')).toBe(true)
   })
 })

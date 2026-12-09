@@ -7,11 +7,11 @@
  *    expired `pending` approval ticket, signals readiness over IPC, and holds open;
  * 2. Sends a real OS `SIGKILL` to the victim process (bypassing all shutdown hooks);
  * 3. Spawns a fresh Node.js recovery subprocess that executes `recoverCrashedSessions()`
- *    twice (verifying < 500ms recovery latency, strict idempotency, `TOOL_OUTCOME_UNKNOWN`
- *    projection, expired approval convergence, and healthy follow-up turn writes).
+ *    twice (verifying < 500ms recovery latency, strict idempotency `delta === 0`,
+ *    `TOOL_OUTCOME_UNKNOWN` projection, expired approval convergence, and healthy follow-ups).
  *
  * Usage:
- *   node tests/chaos/sigkill-recovery.mjs [--sessions 3] [--json]
+ *   node tests/chaos/sigkill-recovery.mjs [--scale=ci|full] [--sessions 3] [--json]
  */
 
 import { spawn } from 'node:child_process'
@@ -41,9 +41,14 @@ import {
 
 const SCRIPT_PATH = fileURLToPath(import.meta.url)
 const CLI_ARG_OFFSET = 2
-const DEFAULT_SESSION_COUNT = 3
+const SCALE_CI = 'ci'
+const SCALE_FULL = 'full'
+const SCALE_PRESETS = Object.freeze({
+  [SCALE_CI]: Object.freeze({ sessionCount: 3 }),
+  [SCALE_FULL]: Object.freeze({ sessionCount: 10 }),
+})
 const RECOVERY_BUDGET_MS = 500
-const CHILD_TIMEOUT_MS = 15_000
+const CHILD_TIMEOUT_MS = 20_000
 const KEEP_ALIVE_INTERVAL_MS = 10_000
 const EXPIRED_APPROVAL_OFFSET_MS = 60_000
 const EXPIRED_APPROVAL_TTL_MS = 1_000
@@ -55,12 +60,27 @@ const JSON_INDENT_SPACES = 2
 const EXIT_OK = 0
 const EXIT_FAIL = 1
 
-function readFlagValue(argv, index, flagName) {
-  const value = argv[index + 1]
-  if (value === undefined) {
+function splitCliToken(argv, index) {
+  const token = argv[index]
+  const eqIndex = token.indexOf('=')
+  if (eqIndex >= 0) {
+    return {
+      flag: token.slice(0, eqIndex),
+      inlineValue: token.slice(eqIndex + 1),
+    }
+  }
+  return { flag: token, inlineValue: undefined }
+}
+
+function consumeFlagValue(argv, index, flagName, inlineValue) {
+  if (inlineValue !== undefined) {
+    return { rawValue: inlineValue, consumedExtra: 0 }
+  }
+  const nextValue = argv[index + 1]
+  if (nextValue === undefined) {
     throw new Error(`Missing value for ${flagName}`)
   }
-  return value
+  return { rawValue: nextValue, consumedExtra: 1 }
 }
 
 function parseSessionCountFlag(raw) {
@@ -70,37 +90,57 @@ function parseSessionCountFlag(raw) {
   return Number(raw)
 }
 
+function parseScaleValue(rawValue) {
+  if (rawValue === SCALE_CI || rawValue === SCALE_FULL) {
+    return rawValue
+  }
+  throw new Error(
+    `Invalid value for --scale: "${rawValue}" (expected "${SCALE_CI}" or "${SCALE_FULL}")`,
+  )
+}
+
 function parseCliArgs(argv) {
   let mode = 'orchestrator'
+  let scale = SCALE_CI
   let dbPath = ''
-  let sessionCount = DEFAULT_SESSION_COUNT
+  let sessionCount
   let isJsonOutput = false
 
   for (let index = 0; index < argv.length; index += 1) {
-    const token = argv[index]
-    switch (token) {
-      case '--victim':
-        mode = 'victim'
-        break
-      case '--recover':
-        mode = 'recover'
-        break
-      case '--db':
-        dbPath = readFlagValue(argv, index, token)
-        index += 1
-        break
-      case '--sessions':
-        sessionCount = parseSessionCountFlag(readFlagValue(argv, index, token))
-        index += 1
-        break
-      case '--json':
-        isJsonOutput = true
-        break
-      default:
-        throw new Error(`Unknown sigkill-recovery option: "${token}"`)
+    const { flag, inlineValue } = splitCliToken(argv, index)
+    if (flag === '--victim') {
+      mode = 'victim'
+      continue
+    }
+    if (flag === '--recover') {
+      mode = 'recover'
+      continue
+    }
+    if (flag === '--json') {
+      isJsonOutput = true
+      continue
+    }
+    const { rawValue, consumedExtra } = consumeFlagValue(argv, index, flag, inlineValue)
+    index += consumedExtra
+    if (flag === '--scale') {
+      scale = parseScaleValue(rawValue)
+    } else if (flag === '--db') {
+      dbPath = rawValue
+    } else if (flag === '--sessions') {
+      sessionCount = parseSessionCountFlag(rawValue)
+    } else {
+      throw new Error(`Unknown sigkill-recovery option: "${flag}"`)
     }
   }
-  return { mode, dbPath, sessionCount, isJsonOutput }
+
+  const preset = SCALE_PRESETS[scale]
+  return {
+    mode,
+    scale,
+    dbPath,
+    sessionCount: sessionCount ?? preset.sessionCount,
+    isJsonOutput,
+  }
 }
 
 function buildInterruptedEvents(sessionId, idx) {
@@ -360,17 +400,21 @@ function spawnRecoveryProcessAndReadJson(dbPath) {
 /**
  * Orchestrate the real two-process SIGKILL hard-kill and startup crash recovery test.
  *
- * @param {{ sessionCount?: number }} [options] - Number of running sessions to interrupt.
+ * @param {{ scale?: 'ci' | 'full'; sessionCount?: number }} [options] - Workload scale.
  * @returns {Promise<Record<string, unknown>>} Structured recovery verification report.
  */
 export async function runSigkillRecoveryChaos(options = {}) {
-  const sessionCount = options.sessionCount ?? DEFAULT_SESSION_COUNT
+  const scale = options.scale ?? SCALE_CI
+  const preset = SCALE_PRESETS[scale] ?? SCALE_PRESETS[SCALE_CI]
+  const sessionCount = options.sessionCount ?? preset.sessionCount
   const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), TEMP_DIR_PREFIX))
   const dbPath = path.join(tempDir, 'sigkill-recovery.db')
+  const startedAt = performance.now()
 
   try {
     const killResult = await spawnArmedVictimAndSigkill(dbPath, sessionCount)
     const recovery = await spawnRecoveryProcessAndReadJson(dbPath)
+    const durationMs = Math.round(performance.now() - startedAt)
 
     const isWithinBudget = recovery.recoveryDurationMs < RECOVERY_BUDGET_MS
     const isIdempotent =
@@ -389,15 +433,23 @@ export async function runSigkillRecoveryChaos(options = {}) {
 
     return {
       scenario: 'sigkill-recovery',
+      scale,
       isPassed,
       sessionCount,
       recoveryBudgetMs: RECOVERY_BUDGET_MS,
+      isIdempotent,
+      idempotentDelta: recovery.secondPassEventDelta,
+      durationMs,
       ...killResult,
       ...recovery,
     }
   } finally {
     await fs.rm(tempDir, { recursive: true, force: true })
   }
+}
+
+function formatSigkillSummaryLine(report) {
+  return `[sigkill-recovery] scale=${String(report.scale)} passed=${String(report.isPassed)} recovered=${String(report.recoveredSessionCount)}/${String(report.sessionCount)} recoveryDuration=${String(report.recoveryDurationMs)}ms idempotentDelta=${String(report.idempotentDelta)} duration=${String(report.durationMs)}ms`
 }
 
 function isDirectEntry() {
@@ -413,10 +465,13 @@ if (isDirectEntry()) {
     } else if (parsed.mode === 'recover') {
       await runRecoverySubprocess(parsed.dbPath)
     } else {
-      const report = await runSigkillRecoveryChaos({ sessionCount: parsed.sessionCount })
+      const report = await runSigkillRecoveryChaos({
+        scale: parsed.scale,
+        sessionCount: parsed.sessionCount,
+      })
       const output = parsed.isJsonOutput
         ? JSON.stringify(report, null, JSON_INDENT_SPACES)
-        : `[sigkill-recovery] passed=${String(report.isPassed)} recovered=${String(report.recoveredSessionCount)}/${String(report.sessionCount)} duration=${String(report.recoveryDurationMs)}ms idempotent=${String(report.secondPassEventDelta === 0)}`
+        : formatSigkillSummaryLine(report)
       process.stdout.write(`${output}\n`)
       process.exitCode = report.isPassed ? EXIT_OK : EXIT_FAIL
     }

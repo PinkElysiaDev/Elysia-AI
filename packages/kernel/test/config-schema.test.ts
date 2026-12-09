@@ -690,3 +690,83 @@ describe('generated Draft 2020-12 JSON Schema artifact', () => {
     }
   })
 })
+
+describe('schema metadata & secret-path introspection edge branches', () => {
+  it('resolves union, intersection, pipe, tuple+rest, record, and recursive lazy metadata cleanly', () => {
+    const unionSchema = z.union([
+      z.object({
+        token: z.string().meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+        onlyLeft: z.string().meta({ reloadTier: HotReloadLevel.L1_SUBTREE_RELOAD }),
+      }),
+      z.object({
+        token: z.string().meta({ secret: true, reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
+        onlyLeft: z.string(),
+      }),
+    ])
+    expect(resolveConfigFieldMeta(['token'], unionSchema)).toMatchObject({
+      secret: true,
+      reloadTier: HotReloadLevel.L2_PROCESS_RESTART,
+    })
+    expect(resolveConfigFieldMeta(['onlyLeft'], unionSchema).reloadTier).toBe(
+      HotReloadLevel.L1_SUBTREE_RELOAD,
+    )
+    expect(resolveConfigFieldMeta(['missingField'], unionSchema)).toEqual({})
+
+    const intersected = z.intersection(
+      z.object({
+        a: z.string().meta({ secret: true, reloadTier: HotReloadLevel.L1_SUBTREE_RELOAD }),
+      }),
+      z.object({ b: z.string().meta({ secret: true, reloadTier: HotReloadLevel.L0_HOT_READ }) }),
+    )
+    expect(isSecretConfigPath(['a'], intersected)).toBe(true)
+    expect(isSecretConfigPath(['b'], intersected)).toBe(true)
+    expect(collectSchemaSecretPaths(intersected)).toEqual([['a'], ['b']])
+
+    const piped = z.object({
+      apiKey: z
+        .string()
+        .pipe(z.string().meta({ secret: true, reloadTier: HotReloadLevel.L1_SUBTREE_RELOAD })),
+    })
+    expect(resolveConfigFieldMeta(['apiKey'], piped)).toMatchObject({
+      secret: true,
+      reloadTier: HotReloadLevel.L1_SUBTREE_RELOAD,
+    })
+    expect(collectSchemaSecretPaths(piped)).toEqual([['apiKey']])
+  })
+
+  it('handles tuple numeric/string/invalid indices, rest elements, records, and cyclic lazy graphs', () => {
+    const tupleSchema = z.object({
+      pair: z
+        .tuple([
+          z.string().meta({ secret: true, reloadTier: HotReloadLevel.L1_SUBTREE_RELOAD }),
+          z.number(),
+        ])
+        .rest(z.string().meta({ secret: true })),
+      map: z.record(z.string(), z.string().meta({ secret: true })),
+    })
+    expect(isSecretConfigPath(['pair', 0], tupleSchema)).toBe(true)
+    expect(isSecretConfigPath(['pair', '0'], tupleSchema)).toBe(true)
+    expect(isSecretConfigPath(['pair', '1'], tupleSchema)).toBe(false)
+    expect(isSecretConfigPath(['pair', '5'], tupleSchema)).toBe(true)
+    expect(isSecretConfigPath(['pair', 'not-an-index'], tupleSchema)).toBe(true)
+    expect(isSecretConfigPath(['map', 'anyKey'], tupleSchema)).toBe(true)
+    expect(resolveConfigFieldMeta(['map', 0], tupleSchema)).toEqual({})
+    expect(collectSchemaSecretPaths(tupleSchema)).toEqual([
+      ['pair', '0'],
+      ['pair', '*'],
+      ['map', '*'],
+    ])
+
+    type CyclicNode = { readonly next?: CyclicNode; readonly key?: string }
+    const cyclicSchema: z.ZodType<CyclicNode> = z.lazy(() =>
+      z.object({
+        key: z.string().meta({ secret: true }).optional(),
+        next: cyclicSchema.optional(),
+      }),
+    )
+    expect(collectSchemaSecretPaths(cyclicSchema)).toEqual([['key']])
+    expect(isSecretConfigPath(['next', 'next', 'key'], cyclicSchema)).toBe(true)
+    const selfLoop: z.ZodType<unknown> = z.lazy(() => selfLoop)
+    expect(resolveConfigFieldMeta(['anything'], selfLoop)).toEqual({})
+  })
+})
