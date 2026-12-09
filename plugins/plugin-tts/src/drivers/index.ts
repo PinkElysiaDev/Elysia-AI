@@ -12,11 +12,15 @@ import type { TtsDriver } from './types.ts'
 
 export {
   buildEdgeTtsFrames,
+  buildEdgeTtsHandshakeUrl,
   DEFAULT_EDGE_TTS_ENDPOINT,
+  EDGE_SEC_MS_GEC_VERSION,
+  EDGE_TRUSTED_CLIENT_TOKEN,
   edgeTtsDriver,
   escapeSsmlXml,
   extractEdgeBinaryAudioChunk,
   formatEdgeRateFromSpeed,
+  generateSecMsGecToken,
 } from './edge-tts.ts'
 export {
   buildGptSovitsRequest,

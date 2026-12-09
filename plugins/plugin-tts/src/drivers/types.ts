@@ -23,6 +23,9 @@ import {
 
 const HTTP_STATUS_OK_MIN = 200
 const HTTP_STATUS_OK_MAX = 299
+const HTTP_STATUS_REQUEST_TIMEOUT = 408
+const HTTP_STATUS_TOO_MANY_REQUESTS = 429
+const HTTP_STATUS_SERVER_ERROR_MIN = 500
 const MAX_ERROR_BODY_SNIPPET_CHARS = 300
 const AUTHORIZATION_HEADER = 'Authorization'
 
@@ -80,12 +83,15 @@ export interface TtsSynthesisResult {
  * Shared runtime dependencies injected into every TTS driver call.
  */
 export interface TtsDriverRuntimeContext {
-  readonly fetchFn: TtsFetchFn
+  /** Optional Fetch transport override (omitted in production to use L0 DNS-pinned fetch). */
+  readonly fetchFn?: TtsFetchFn
   readonly dnsLookup?: TtsDnsLookupFn
   readonly createWebSocket?: TtsWebSocketFactory
   readonly resolveSecret: SecretResolverFn
   readonly redactor: SecretRedactor
   readonly ssrfPolicy: TtsSsrfPolicy
+  /** Optional injectable wall-clock returning UTC epoch milliseconds. */
+  readonly now?: () => number
 }
 
 /**
@@ -160,12 +166,17 @@ export function assertHttpSynthesisResponseOk(
   if (result.status < HTTP_STATUS_OK_MIN || result.status > HTTP_STATUS_OK_MAX) {
     const snippet = new TextDecoder().decode(result.bytes).slice(0, MAX_ERROR_BODY_SNIPPET_CHARS)
     const redactedSnippet = redactor.redactString(snippet).trim()
+    const isTransientStatus =
+      result.status === HTTP_STATUS_REQUEST_TIMEOUT ||
+      result.status === HTTP_STATUS_TOO_MANY_REQUESTS ||
+      result.status >= HTTP_STATUS_SERVER_ERROR_MIN
     throw createTtsError({
       code: TtsErrorCode.DRIVER_HTTP_ERROR,
       message:
         redactedSnippet.length > 0
           ? `${driverLabel} upstream returned HTTP ${String(result.status)}: ${redactedSnippet}`
           : `${driverLabel} upstream returned HTTP ${String(result.status)}`,
+      isRetryable: isTransientStatus,
       details: { driver: driverLabel, status: result.status },
     })
   }

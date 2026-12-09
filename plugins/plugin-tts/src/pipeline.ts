@@ -5,9 +5,14 @@
 
 import { randomUUID } from 'node:crypto'
 import { pathToFileURL } from 'node:url'
+import { computeExponentialBackoffMs, ElysiaError, sleepWithAbort } from '@elysia-ai/kernel'
 import { computeTtsCacheKey, type TtsDiskCache } from './cache.ts'
 import {
   createTtsError,
+  DEFAULT_MIN_SEGMENT_PLAYBACK_MS,
+  DEFAULT_SYNTHESIS_MAX_RETRIES,
+  MAX_SEGMENT_PLAYBACK_MS,
+  MIN_SPEECH_SPEED,
   type TtsAudioFormat,
   type TtsChannelKind,
   type TtsChannelRecord,
@@ -16,12 +21,26 @@ import {
   TtsUtteranceEndReason,
   type TtsUtteranceStartedEvent,
 } from './config.ts'
-import type { TtsDriver, TtsDriverRuntimeContext } from './drivers/types.ts'
+import type { TtsDriver, TtsDriverRuntimeContext, TtsSynthesisResult } from './drivers/types.ts'
 
 const UTTERANCE_ID_PREFIX = 'tts_'
 const AUDIO_VOICE_BUS = 'voice' as const
 const AUDIO_ENDED_REASON_STOPPED = 'stopped' as const
 const AUDIO_ENDED_REASON_ERROR = 'error' as const
+const ESTIMATED_MS_PER_CHAR = 350
+const WATCHDOG_DURATION_MULTIPLIER = 3
+const DEFAULT_SYNTHESIS_RETRY_BASE_MS = 200
+const DEFAULT_SYNTHESIS_RETRY_MAX_MS = 2_000
+const DEFAULT_EXECUTOR_DISCONNECT_MESSAGE = 'Audio executor disconnected during voice playback'
+
+const SegmentPlaybackOutcome = {
+  COMPLETED: 'completed',
+  INTERRUPTED: 'interrupted',
+  EXECUTOR_ERROR: 'executor-error',
+  WATCHDOG_TIMEOUT: 'watchdog-timeout',
+} as const
+
+type SegmentPlaybackOutcome = (typeof SegmentPlaybackOutcome)[keyof typeof SegmentPlaybackOutcome]
 
 /**
  * Local structural seam matching `ctx.audio.play(req)` without importing `@elysia-ai/plugin-audio`.
@@ -47,6 +66,14 @@ export interface AudioEndedEventSeam {
 }
 
 /**
+ * Local structural seam matching `audio/executor-state` event payloads from `@elysia-ai/plugin-audio`.
+ */
+export interface AudioExecutorStateEventSeam {
+  readonly state: 'stopped' | 'starting' | 'online' | 'reconnecting' | 'error'
+  readonly message?: string
+}
+
+/**
  * Local structural seam matching the `ctx.audio` playback and interruption methods used by TTS.
  */
 export interface AudioServiceSeam {
@@ -67,6 +94,14 @@ export interface TtsPlaybackPipelineOptions {
   readonly prefetchConcurrency: number
   readonly maxQueueItems: number
   readonly requestTimeoutMs: number
+  /** Optional explicit per-segment playback watchdog ceiling in milliseconds. */
+  readonly maxSegmentPlaybackMs?: number
+  /** Maximum retries per sentence on retryable synthesis errors (defaults to `2`). */
+  readonly maxSynthesisRetries?: number
+  /** Base exponential backoff delay in milliseconds for synthesis retries (defaults to `200`). */
+  readonly synthesisRetryBaseMs?: number
+  /** Maximum exponential backoff delay in milliseconds for synthesis retries (defaults to `2000`). */
+  readonly synthesisRetryMaxMs?: number
   readonly onUtteranceStarted: (event: TtsUtteranceStartedEvent) => void
   readonly onUtteranceEnded: (event: TtsUtteranceEndedEvent) => void
   readonly onError?: (error: unknown, context: Readonly<Record<string, unknown>>) => void
@@ -118,9 +153,66 @@ interface PrefetchWindowState {
   inFlightCount: number
 }
 
+interface PlaybackWaitOutcome {
+  readonly event?: AudioEndedEventSeam
+  readonly isTimedOut: boolean
+}
+
 function createSilentRejectedCatcher(promise: Promise<string>): void {
   // Prevent Node unhandledRejection while a prefetched segment settles after barge-in or earlier error.
   promise.catch(() => {})
+}
+
+function isRetryableSynthesisError(error: unknown): boolean {
+  if (ElysiaError.is(error)) {
+    return error.retryable === true
+  }
+  return (
+    error !== null &&
+    typeof error === 'object' &&
+    'retryable' in error &&
+    (error as { readonly retryable?: unknown }).retryable === true
+  )
+}
+
+function resolveSegmentWatchdogMs(
+  sentenceText: string,
+  speed: number,
+  explicitMaxMs: number | undefined,
+): number {
+  if (explicitMaxMs !== undefined && Number.isFinite(explicitMaxMs) && explicitMaxMs > 0) {
+    return Math.max(1, Math.floor(explicitMaxMs))
+  }
+  const effectiveSpeed = Math.max(MIN_SPEECH_SPEED, speed)
+  const estimatedDurationMs = Math.ceil(
+    (Array.from(sentenceText).length * ESTIMATED_MS_PER_CHAR) / effectiveSpeed,
+  )
+  return Math.min(
+    MAX_SEGMENT_PLAYBACK_MS,
+    Math.max(DEFAULT_MIN_SEGMENT_PLAYBACK_MS, estimatedDurationMs * WATCHDOG_DURATION_MULTIPLIER),
+  )
+}
+
+function awaitPlaybackWithWatchdog(
+  endedPromise: Promise<AudioEndedEventSeam>,
+  timeoutMs: number,
+): Promise<PlaybackWaitOutcome> {
+  return new Promise<PlaybackWaitOutcome>((resolve) => {
+    let isSettled = false
+    const timer = setTimeout(() => {
+      if (isSettled) return
+      isSettled = true
+      resolve({ isTimedOut: true })
+    }, timeoutMs)
+    timer.unref?.()
+
+    void endedPromise.then((event) => {
+      if (isSettled) return
+      isSettled = true
+      clearTimeout(timer)
+      resolve({ event, isTimedOut: false })
+    })
+  })
 }
 
 function insertByPriorityDescending(queue: QueuedUtterance[], item: QueuedUtterance): void {
@@ -271,6 +363,24 @@ export class TtsPlaybackPipeline {
   }
 
   /**
+   * Immediately unblock any pending `voice` playback waiter when the audio executor transitions to
+   * `error`, `reconnecting`, or `stopped` without emitting `audio/ended`, preventing `isBusy` lockup.
+   *
+   * @param detail - Optional diagnostic detail reported by `audio/executor-state`.
+   */
+  handleExecutorDisconnected(detail?: string): void {
+    const waiter = this.activeWaiter
+    if (waiter === null) return
+    this.activeWaiter = null
+    waiter.resolve({
+      channel: AUDIO_VOICE_BUS,
+      url: waiter.expectedUrl,
+      reason: AUDIO_ENDED_REASON_ERROR,
+      error: detail ?? DEFAULT_EXECUTOR_DISCONNECT_MESSAGE,
+    })
+  }
+
+  /**
    * Resolve when all active and queued utterances have completed or been interrupted.
    */
   waitForIdle(): Promise<void> {
@@ -356,21 +466,60 @@ export class TtsPlaybackPipeline {
       inFlightCount: 0,
     }
 
+    let completedCount = 0
     for (let index = 0; index < utterance.sentences.length; index += 1) {
       if (this.isUtteranceCancelled(utterance)) return TtsUtteranceEndReason.INTERRUPTED
       windowState.currentPlayIndex = index
       this.schedulePrefetchWindow(utterance, windowState)
       const segmentPromise = windowState.segmentPromises[index]
       if (segmentPromise === undefined) break
-      const filePath = await segmentPromise
+
+      const filePath = await this.awaitSynthesizedSegmentOrSkip(utterance, index, segmentPromise)
+      if (filePath === null) {
+        if (this.isUtteranceCancelled(utterance)) return TtsUtteranceEndReason.INTERRUPTED
+        continue
+      }
+
       const segmentOutcome = await this.playSynthesizedSegment(
         utterance,
         filePath,
         utterance.sentences[index] ?? '',
+        index,
       )
-      if (segmentOutcome !== TtsUtteranceEndReason.COMPLETED) return segmentOutcome
+      if (segmentOutcome === SegmentPlaybackOutcome.INTERRUPTED) {
+        return TtsUtteranceEndReason.INTERRUPTED
+      }
+      if (segmentOutcome === SegmentPlaybackOutcome.EXECUTOR_ERROR) {
+        return TtsUtteranceEndReason.ERROR
+      }
+      if (segmentOutcome === SegmentPlaybackOutcome.COMPLETED) {
+        completedCount += 1
+      }
     }
-    return TtsUtteranceEndReason.COMPLETED
+
+    if (this.isUtteranceCancelled(utterance)) return TtsUtteranceEndReason.INTERRUPTED
+    return completedCount > 0 ? TtsUtteranceEndReason.COMPLETED : TtsUtteranceEndReason.ERROR
+  }
+
+  private async awaitSynthesizedSegmentOrSkip(
+    utterance: QueuedUtterance,
+    sentenceIndex: number,
+    segmentPromise: Promise<string>,
+  ): Promise<string | null> {
+    try {
+      return await segmentPromise
+    } catch (error: unknown) {
+      if (!this.isUtteranceCancelled(utterance)) {
+        this.options.onError?.(error, {
+          utteranceId: utterance.utteranceId,
+          channelId: utterance.channel.id,
+          sentenceIndex,
+          totalSentences: utterance.sentences.length,
+          action: 'skip-failed-sentence',
+        })
+      }
+      return null
+    }
   }
 
   private async executeUtterance(utterance: QueuedUtterance): Promise<void> {
@@ -380,6 +529,9 @@ export class TtsPlaybackPipeline {
     let endReason: TtsUtteranceEndReason = TtsUtteranceEndReason.COMPLETED
     try {
       endReason = await this.runUtteranceSegments(utterance)
+      if (endReason !== TtsUtteranceEndReason.COMPLETED) {
+        utterance.abortController.abort()
+      }
     } catch (error: unknown) {
       endReason = this.isUtteranceCancelled(utterance)
         ? TtsUtteranceEndReason.INTERRUPTED
@@ -417,12 +569,14 @@ export class TtsPlaybackPipeline {
       state.inFlightCount += 1
 
       const sentence = utterance.sentences[sentenceIndex] ?? ''
-      const synthesisPromise = this.synthesizeOrLoadCachedSegment(utterance, sentence).finally(
-        () => {
-          state.inFlightCount -= 1
-          this.schedulePrefetchWindow(utterance, state)
-        },
-      )
+      const synthesisPromise = this.synthesizeOrLoadCachedSegment(
+        utterance,
+        sentenceIndex,
+        sentence,
+      ).finally(() => {
+        state.inFlightCount -= 1
+        this.schedulePrefetchWindow(utterance, state)
+      })
       createSilentRejectedCatcher(synthesisPromise)
       state.segmentPromises[sentenceIndex] = synthesisPromise
     }
@@ -430,6 +584,7 @@ export class TtsPlaybackPipeline {
 
   private async synthesizeOrLoadCachedSegment(
     utterance: QueuedUtterance,
+    sentenceIndex: number,
     sentence: string,
   ): Promise<string> {
     if (this.isUtteranceCancelled(utterance)) {
@@ -453,21 +608,7 @@ export class TtsPlaybackPipeline {
     const cachedPath = await this.options.cache.get(cacheKey, format)
     if (cachedPath !== null) return cachedPath
 
-    const driver = this.options.drivers[utterance.channel.kind]
-    const result = await driver.synthesize(
-      {
-        channel: utterance.channel,
-        parsedConfig: utterance.parsedConfig,
-        text: sentence,
-        voice: utterance.voice,
-        emotion: utterance.emotion,
-        speed: utterance.speed,
-        format,
-        signal: utterance.abortController.signal,
-        timeoutMs: this.options.requestTimeoutMs,
-      },
-      this.options.runtimeContext,
-    )
+    const result = await this.synthesizeSegmentWithRetry(utterance, sentenceIndex, sentence, format)
 
     if (this.isUtteranceCancelled(utterance)) {
       throw createTtsError({
@@ -478,14 +619,96 @@ export class TtsPlaybackPipeline {
     return this.options.cache.put(cacheKey, result.format, result.audioBytes)
   }
 
+  private async synthesizeSegmentWithRetry(
+    utterance: QueuedUtterance,
+    sentenceIndex: number,
+    sentence: string,
+    format: TtsAudioFormat,
+  ): Promise<TtsSynthesisResult> {
+    const driver = this.options.drivers[utterance.channel.kind]
+    const maxRetries = Math.max(
+      0,
+      Math.floor(this.options.maxSynthesisRetries ?? DEFAULT_SYNTHESIS_MAX_RETRIES),
+    )
+
+    for (let attempt = 0; ; attempt += 1) {
+      if (this.isUtteranceCancelled(utterance)) {
+        throw createTtsError({
+          code: TtsErrorCode.SYNTHESIS_ABORTED,
+          message: 'TTS utterance was interrupted before synthesis attempt',
+        })
+      }
+      try {
+        return await driver.synthesize(
+          {
+            channel: utterance.channel,
+            parsedConfig: utterance.parsedConfig,
+            text: sentence,
+            voice: utterance.voice,
+            emotion: utterance.emotion,
+            speed: utterance.speed,
+            format,
+            signal: utterance.abortController.signal,
+            timeoutMs: this.options.requestTimeoutMs,
+          },
+          this.options.runtimeContext,
+        )
+      } catch (error: unknown) {
+        if (this.isUtteranceCancelled(utterance)) {
+          throw createTtsError({
+            code: TtsErrorCode.SYNTHESIS_ABORTED,
+            message: 'TTS synthesis aborted during retry loop',
+            cause: error,
+          })
+        }
+        if (attempt >= maxRetries || !isRetryableSynthesisError(error)) {
+          throw error
+        }
+        await this.delayBeforeSynthesisRetry(utterance, sentenceIndex, attempt, maxRetries, error)
+      }
+    }
+  }
+
+  private async delayBeforeSynthesisRetry(
+    utterance: QueuedUtterance,
+    sentenceIndex: number,
+    attempt: number,
+    maxRetries: number,
+    error: unknown,
+  ): Promise<void> {
+    const retryDelayMs = computeExponentialBackoffMs(attempt, {
+      baseMs: this.options.synthesisRetryBaseMs ?? DEFAULT_SYNTHESIS_RETRY_BASE_MS,
+      maxMs: this.options.synthesisRetryMaxMs ?? DEFAULT_SYNTHESIS_RETRY_MAX_MS,
+    })
+    this.options.onError?.(error, {
+      utteranceId: utterance.utteranceId,
+      channelId: utterance.channel.id,
+      sentenceIndex,
+      attempt: attempt + 1,
+      maxRetries,
+      retryDelayMs,
+      action: 'synthesis-retry',
+    })
+    try {
+      await sleepWithAbort(retryDelayMs, utterance.abortController.signal)
+    } catch (abortError: unknown) {
+      throw createTtsError({
+        code: TtsErrorCode.SYNTHESIS_ABORTED,
+        message: 'TTS synthesis retry backoff interrupted',
+        cause: abortError,
+      })
+    }
+  }
+
   private async playSynthesizedSegment(
     utterance: QueuedUtterance,
     filePath: string,
     sentenceText: string,
-  ): Promise<TtsUtteranceEndReason> {
+    sentenceIndex: number,
+  ): Promise<SegmentPlaybackOutcome> {
     // Wait for any in-flight voice bus stop to finish before starting the next utterance.
     await this.stopInFlight
-    if (this.isUtteranceCancelled(utterance)) return TtsUtteranceEndReason.INTERRUPTED
+    if (this.isUtteranceCancelled(utterance)) return SegmentPlaybackOutcome.INTERRUPTED
 
     const fileUrl = pathToFileURL(filePath).href
     const endedPromise = this.registerPlaybackWaiter(utterance.utteranceId, fileUrl)
@@ -506,14 +729,77 @@ export class TtsPlaybackPipeline {
       })
     }
 
-    const endedEvent = await endedPromise
-    if (this.isUtteranceCancelled(utterance) || endedEvent.reason === AUDIO_ENDED_REASON_STOPPED) {
-      return TtsUtteranceEndReason.INTERRUPTED
+    const watchdogMs = resolveSegmentWatchdogMs(
+      sentenceText,
+      utterance.speed,
+      this.options.maxSegmentPlaybackMs,
+    )
+    const waitOutcome = await awaitPlaybackWithWatchdog(endedPromise, watchdogMs)
+    return this.resolveSegmentPlaybackOutcome(
+      utterance,
+      waitOutcome,
+      fileUrl,
+      sentenceIndex,
+      watchdogMs,
+    )
+  }
+
+  private async resolveSegmentPlaybackOutcome(
+    utterance: QueuedUtterance,
+    waitOutcome: PlaybackWaitOutcome,
+    fileUrl: string,
+    sentenceIndex: number,
+    watchdogMs: number,
+  ): Promise<SegmentPlaybackOutcome> {
+    if (waitOutcome.isTimedOut) {
+      return this.handleSegmentWatchdogTimeout(utterance, fileUrl, sentenceIndex, watchdogMs)
     }
-    if (endedEvent.reason === AUDIO_ENDED_REASON_ERROR) {
-      return TtsUtteranceEndReason.ERROR
+    const endedEvent = waitOutcome.event
+    if (this.isUtteranceCancelled(utterance) || endedEvent?.reason === AUDIO_ENDED_REASON_STOPPED) {
+      return SegmentPlaybackOutcome.INTERRUPTED
     }
-    return TtsUtteranceEndReason.COMPLETED
+    if (endedEvent?.reason === AUDIO_ENDED_REASON_ERROR) {
+      this.options.onError?.(
+        createTtsError({
+          code: TtsErrorCode.AUDIO_PLAYBACK_FAILED,
+          message: endedEvent.error ?? DEFAULT_EXECUTOR_DISCONNECT_MESSAGE,
+        }),
+        {
+          utteranceId: utterance.utteranceId,
+          channelId: utterance.channel.id,
+          sentenceIndex,
+          action: 'executor-error',
+        },
+      )
+      return SegmentPlaybackOutcome.EXECUTOR_ERROR
+    }
+    return SegmentPlaybackOutcome.COMPLETED
+  }
+
+  private async handleSegmentWatchdogTimeout(
+    utterance: QueuedUtterance,
+    fileUrl: string,
+    sentenceIndex: number,
+    watchdogMs: number,
+  ): Promise<SegmentPlaybackOutcome> {
+    this.clearWaiterIfMatching(utterance.utteranceId, fileUrl)
+    this.options.onError?.(
+      createTtsError({
+        code: TtsErrorCode.AUDIO_PLAYBACK_FAILED,
+        message: `TTS voice segment playback timed out after ${String(watchdogMs)}ms`,
+      }),
+      {
+        utteranceId: utterance.utteranceId,
+        channelId: utterance.channel.id,
+        sentenceIndex,
+        watchdogMs,
+        action: 'playback-watchdog-timeout',
+      },
+    )
+    await this.stopVoiceBusSafely()
+    return this.isUtteranceCancelled(utterance)
+      ? SegmentPlaybackOutcome.INTERRUPTED
+      : SegmentPlaybackOutcome.WATCHDOG_TIMEOUT
   }
 
   private registerPlaybackWaiter(

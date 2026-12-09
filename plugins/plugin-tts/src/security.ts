@@ -9,7 +9,18 @@
 
 import { lookup as dnsLookupPromises } from 'node:dns/promises'
 import { isIP } from 'node:net'
-import { isPlainRecord, isSensitiveFieldName, type SecretRedactor } from '@elysia-ai/kernel'
+import {
+  ElysiaError,
+  fetchWithPinnedSsrfGuard,
+  isBlockedHostname,
+  isPlainRecord,
+  isPrivateOrReservedIp,
+  isSensitiveFieldName,
+  type SecretRedactor,
+  SsrfErrorCode,
+  type ValidatedOutboundUrl,
+  validateOutboundUrl,
+} from '@elysia-ai/kernel'
 import {
   createTtsError,
   formatTtsErrorMessage,
@@ -100,49 +111,38 @@ const HEX_RADIX = 16
 const IPV4_DECIMAL_OCTET_PATTERN = /^(?:0|[1-9]\d{0,2})$/
 
 const IPV6_GROUP_COUNT = 8
-const IPV6_GROUP_BITS = 16
-const IPV6_MAX_GROUP = 0xffff
 const IPV6_DOUBLE_COLON = '::'
 const IPV6_SINGLE_COLON = ':'
 const IPV6_ZONE_DELIMITER = '%'
 const IPV6_HEX_GROUP_PATTERN = /^[0-9a-f]{1,4}$/
-const IPV6_EMBEDDED_TAIL_GROUPS = 2
-const IPV6_COMPAT_ZERO_GROUPS = 6
-const IPV6_MAPPED_ZERO_GROUPS = 5
-const IPV6_SIIT_ZERO_GROUPS = 4
-const IPV6_MAPPED_TAG = 0xffff
+const IPV6_MAX_SPLIT_PARTS = 2
 const IPV6_AWS_IMDS_FIRST = 0xfd00
 const IPV6_AWS_IMDS_SECOND = 0x0ec2
 const IPV6_AWS_IMDS_EIGHTH = 0x0254
 const IPV6_ULA_MASK = 0xfe00
 const IPV6_ULA_PREFIX = 0xfc00
-const IPV6_LINK_LOCAL_MASK = 0xffc0
-const IPV6_LINK_LOCAL_PREFIX = 0xfe80
+const IPV6_SITE_LOCAL_MASK = 0xffc0
 const IPV6_SITE_LOCAL_PREFIX = 0xfec0
-const IPV6_MULTICAST_MASK = 0xff00
-const IPV6_MULTICAST_PREFIX = 0xff00
-const IPV6_DISCARD_FIRST = 0x0100
-const IPV6_TEREDO_FIRST = 0x2001
-const IPV6_NAT64_FIRST = 0x0064
-const IPV6_NAT64_SECOND = 0xff9b
-const IPV6_NAT64_LOCAL_THIRD = 0x0001
-const IPV6_SIX_TO_FOUR_FIRST = 0x2002
+
+const STATIC_PUBLIC_PLACEHOLDER_IP = '93.184.216.34'
+const STATIC_LOOPBACK_PLACEHOLDER_IP = '127.0.0.1'
+
+const KERNEL_SSRF_BLOCK_CODES: ReadonlySet<string> = new Set([
+  SsrfErrorCode.DISALLOWED_PROTOCOL,
+  SsrfErrorCode.EMBEDDED_CREDENTIALS,
+  SsrfErrorCode.BLOCKED_HOST,
+  SsrfErrorCode.BLOCKED_IP,
+  SsrfErrorCode.HOST_NOT_ALLOWLISTED,
+  SsrfErrorCode.TOO_MANY_REDIRECTS,
+  SsrfErrorCode.INVALID_REDIRECT,
+])
 
 interface Ipv4CidrRange {
   readonly network: number
   readonly prefixLength: number
 }
 
-const IPV4_ALWAYS_BLOCKED_RANGES: readonly Ipv4CidrRange[] = Object.freeze([
-  { network: 0x0000_0000, prefixLength: 8 }, // 0.0.0.0/8 unspecified
-  { network: 0x6464_64c8, prefixLength: 32 }, // 100.100.100.200/32 cloud metadata
-  { network: 0xa9fe_0000, prefixLength: 16 }, // 169.254.0.0/16 link-local & cloud IMDS
-  { network: 0xc000_0000, prefixLength: 24 }, // 192.0.0.0/24 IETF protocol assignments
-  { network: 0xc612_0000, prefixLength: 15 }, // 198.18.0.0/15 benchmarking
-  { network: 0xe000_0000, prefixLength: 4 }, // 224.0.0.0/4 multicast
-  { network: 0xf000_0000, prefixLength: 4 }, // 240.0.0.0/4 reserved
-])
-
+const IPV4_CLOUD_METADATA_RANGE: Ipv4CidrRange = { network: 0x6464_64c8, prefixLength: 32 }
 const IPV4_LOOPBACK_RANGE: Ipv4CidrRange = { network: 0x7f00_0000, prefixLength: 8 }
 
 const IPV4_PRIVATE_LAN_RANGES: readonly Ipv4CidrRange[] = Object.freeze([
@@ -222,6 +222,15 @@ export interface OriginChangeCheckParams {
 }
 
 /**
+ * Validated outbound TTS endpoint target with optional DNS-pinned IP record.
+ */
+export interface ValidatedTtsEndpointTarget {
+  readonly url: URL
+  readonly pinnedAddress?: string
+  readonly family?: typeof IPV4_ADDRESS_FAMILY | typeof IPV6_ADDRESS_FAMILY
+}
+
+/**
  * Options passed to {@link safeFetchWithRedirects}.
  */
 export interface SafeFetchOptions {
@@ -232,7 +241,8 @@ export interface SafeFetchOptions {
   readonly timeoutMs: number
   readonly signal?: AbortSignal
   readonly ssrfPolicy: TtsSsrfPolicy
-  readonly fetchFn: TtsFetchFn
+  /** Optional injectable Fetch transport for tests; omitted in production to use L0 DNS-pinned fetch. */
+  readonly fetchFn?: TtsFetchFn
   readonly dnsLookup?: TtsDnsLookupFn
   readonly redactor: SecretRedactor
   readonly maxBytes?: number
@@ -255,18 +265,21 @@ type Ipv6Groups = readonly [number, number, number, number, number, number, numb
 // ═══════════════════════════════════════════════════════════════════════════
 
 /**
- * Verify that an explicit caller context holds the `owner` role before mutating channels or testing.
+ * Enforce strict fail-closed `owner` authorization before mutating channels or running live tests.
  *
- * @param actor - Optional caller actor context supplied by control-plane/RPC/command layers.
+ * Rejects both omitted (`undefined`) and non-owner actors with HTTP 403 (`TTS_SECURITY_FORBIDDEN`).
+ *
+ * @param actor - Caller actor context supplied by control-plane/RPC/service callers.
  * @param operation - Human-readable operation name included in error diagnostics.
- * @throws {ElysiaError} With `TTS_SECURITY_FORBIDDEN` (403) if `actor.role !== 'owner'`.
+ * @throws {ElysiaError} With `TTS_SECURITY_FORBIDDEN` (403) when `actor?.role !== 'owner'`.
  */
 export function assertOwnerAccess(actor: TtsActorContext | undefined, operation: string): void {
-  if (actor === undefined || actor.role === TtsAccessRole.OWNER) return
+  if (actor?.role === TtsAccessRole.OWNER) return
+  const receivedRole = actor?.role ?? 'anonymous'
   throw createTtsError({
     code: TtsErrorCode.SECURITY_FORBIDDEN,
-    message: `Operation "${operation}" requires owner role (received "${actor.role}")`,
-    details: { operation, role: actor.role },
+    message: `Operation "${operation}" requires owner role (received "${receivedRole}")`,
+    details: { operation, role: receivedRole },
   })
 }
 
@@ -614,8 +627,8 @@ function isIpv4InRange(addressInt: number, range: Ipv4CidrRange): boolean {
   return (addressInt & mask) >>> 0 === range.network
 }
 
-function classifyIpv4Uint32(addressInt: number): HostAddressClass {
-  if (IPV4_ALWAYS_BLOCKED_RANGES.some((range) => isIpv4InRange(addressInt, range))) {
+function classifyBlockedIpv4(addressInt: number): HostAddressClass {
+  if (isIpv4InRange(addressInt, IPV4_CLOUD_METADATA_RANGE)) {
     return HostAddressClass.ALWAYS_BLOCKED
   }
   if (isIpv4InRange(addressInt, IPV4_LOOPBACK_RANGE)) {
@@ -624,17 +637,7 @@ function classifyIpv4Uint32(addressInt: number): HostAddressClass {
   if (IPV4_PRIVATE_LAN_RANGES.some((range) => isIpv4InRange(addressInt, range))) {
     return HostAddressClass.PRIVATE_LAN
   }
-  return HostAddressClass.PUBLIC
-}
-
-function expandEmbeddedIpv4Tail(rawIpv6: string): string | null {
-  const lastColon = rawIpv6.lastIndexOf(IPV6_SINGLE_COLON)
-  if (lastColon < 0) return null
-  const ipv4Int = parseIpv4ToUint32(rawIpv6.slice(lastColon + 1))
-  if (ipv4Int === null) return null
-  const highGroup = (ipv4Int >>> IPV6_GROUP_BITS).toString(HEX_RADIX)
-  const lowGroup = (ipv4Int & IPV6_MAX_GROUP).toString(HEX_RADIX)
-  return `${rawIpv6.slice(0, lastColon + 1)}${highGroup}:${lowGroup}`
+  return HostAddressClass.ALWAYS_BLOCKED
 }
 
 function parseHexGroups(segment: string): readonly number[] | null {
@@ -647,63 +650,30 @@ function parseHexGroups(segment: string): readonly number[] | null {
   return groups
 }
 
-function parseIpv6Groups(rawIp: string): Ipv6Groups | null {
-  const zoneIndex = rawIp.indexOf(IPV6_ZONE_DELIMITER)
-  const withoutZone = zoneIndex >= 0 ? rawIp.slice(0, zoneIndex) : rawIp
-  const expanded = withoutZone.includes('.') ? expandEmbeddedIpv4Tail(withoutZone) : withoutZone
-  if (expanded === null) return null
-
-  const parts = expanded.split(IPV6_DOUBLE_COLON)
-  if (parts.length > IPV6_EMBEDDED_TAIL_GROUPS) return null
-  if (parts.length === 1) {
-    const groups = parseHexGroups(parts[0] ?? '')
-    return groups !== null && groups.length === IPV6_GROUP_COUNT
-      ? (groups as unknown as Ipv6Groups)
-      : null
-  }
-
+function parsePureIpv6Groups(rawIp: string): Ipv6Groups | null {
+  if (rawIp.includes(IPV6_ZONE_DELIMITER) || rawIp.includes('.')) return null
+  const parts = rawIp.split(IPV6_DOUBLE_COLON)
+  if (parts.length > IPV6_MAX_SPLIT_PARTS) return null
   const left = parseHexGroups(parts[0] ?? '')
+  if (left === null) return null
+  if (parts.length === 1) {
+    return left.length === IPV6_GROUP_COUNT ? (left as unknown as Ipv6Groups) : null
+  }
   const right = parseHexGroups(parts[1] ?? '')
-  if (left === null || right === null) return null
+  if (right === null) return null
   const missingZeros = IPV6_GROUP_COUNT - left.length - right.length
   if (missingZeros < 1) return null
   return [...left, ...new Array<number>(missingZeros).fill(0), ...right] as unknown as Ipv6Groups
 }
 
-function hasZeroPrefix(groups: readonly number[], count: number): boolean {
-  for (let index = 0; index < count; index += 1) {
-    if (groups[index] !== 0) return false
-  }
-  return true
-}
-
-function combineIpv6TailToIpv4(highGroup: number, lowGroup: number): number {
-  return ((highGroup << IPV6_GROUP_BITS) | lowGroup) >>> 0
-}
-
-function classifyIpv6Groups(groups: Ipv6Groups): HostAddressClass {
+function classifyBlockedIpv6(rawIp: string): HostAddressClass {
+  const groups = parsePureIpv6Groups(rawIp)
+  if (groups === null) return HostAddressClass.ALWAYS_BLOCKED
   const [g0, g1, g2, g3, g4, g5, g6, g7] = groups
-  const isAllZero = hasZeroPrefix(groups, IPV6_GROUP_COUNT)
-  if (isAllZero) return HostAddressClass.ALWAYS_BLOCKED
-  if (hasZeroPrefix(groups, IPV6_GROUP_COUNT - 1) && g7 === 1) return HostAddressClass.LOOPBACK
 
-  const isMappedOrSiit =
-    (hasZeroPrefix(groups, IPV6_MAPPED_ZERO_GROUPS) && g5 === IPV6_MAPPED_TAG) ||
-    (hasZeroPrefix(groups, IPV6_SIIT_ZERO_GROUPS) && g4 === IPV6_MAPPED_TAG && g5 === 0) ||
-    hasZeroPrefix(groups, IPV6_COMPAT_ZERO_GROUPS)
-  if (isMappedOrSiit) return classifyIpv4Uint32(combineIpv6TailToIpv4(g6, g7))
-
-  if (
-    g0 === IPV6_NAT64_FIRST &&
-    g1 === IPV6_NAT64_SECOND &&
-    g2 === 0 &&
-    g3 === 0 &&
-    g4 === 0 &&
-    g5 === 0
-  ) {
-    return classifyIpv4Uint32(combineIpv6TailToIpv4(g6, g7))
-  }
-  if (g0 === IPV6_SIX_TO_FOUR_FIRST) return classifyIpv4Uint32(combineIpv6TailToIpv4(g1, g2))
+  const isLoopback =
+    g0 === 0 && g1 === 0 && g2 === 0 && g3 === 0 && g4 === 0 && g5 === 0 && g6 === 0 && g7 === 1
+  if (isLoopback) return HostAddressClass.LOOPBACK
 
   const isAwsImds =
     g0 === IPV6_AWS_IMDS_FIRST &&
@@ -714,26 +684,20 @@ function classifyIpv6Groups(groups: Ipv6Groups): HostAddressClass {
     g5 === 0 &&
     g6 === 0 &&
     g7 === IPV6_AWS_IMDS_EIGHTH
-  const isAlwaysBlockedRange =
-    isAwsImds ||
-    (g0 & IPV6_LINK_LOCAL_MASK) === IPV6_LINK_LOCAL_PREFIX ||
-    (g0 & IPV6_MULTICAST_MASK) === IPV6_MULTICAST_PREFIX ||
-    (g0 === IPV6_DISCARD_FIRST && g1 === 0 && g2 === 0 && g3 === 0) ||
-    (g0 === IPV6_TEREDO_FIRST && g1 === 0) ||
-    (g0 === IPV6_NAT64_FIRST && g1 === IPV6_NAT64_SECOND && g2 === IPV6_NAT64_LOCAL_THIRD)
-  if (isAlwaysBlockedRange) return HostAddressClass.ALWAYS_BLOCKED
+  if (isAwsImds) return HostAddressClass.ALWAYS_BLOCKED
 
   if (
     (g0 & IPV6_ULA_MASK) === IPV6_ULA_PREFIX ||
-    (g0 & IPV6_LINK_LOCAL_MASK) === IPV6_SITE_LOCAL_PREFIX
+    (g0 & IPV6_SITE_LOCAL_MASK) === IPV6_SITE_LOCAL_PREFIX
   ) {
     return HostAddressClass.PRIVATE_LAN
   }
-  return HostAddressClass.PUBLIC
+  return HostAddressClass.ALWAYS_BLOCKED
 }
 
 /**
- * Classify a hostname, IPv4 literal, or IPv6 literal into its SSRF security class.
+ * Classify a hostname, IPv4 literal, or IPv6 literal into its SSRF security class,
+ * backed by `@elysia-ai/kernel`'s L0 {@link isBlockedHostname} and {@link isPrivateOrReservedIp}.
  *
  * @param rawHost - Hostname or IP address string (with or without IPv6 brackets).
  * @returns Canonical {@link HostAddressClass}.
@@ -751,13 +715,13 @@ export function classifyHostAddress(rawHost: string): HostAddressClass {
   }
 
   const ipv4Int = parseIpv4ToUint32(host)
-  if (ipv4Int !== null) return classifyIpv4Uint32(ipv4Int)
-
-  if (host.includes(IPV6_SINGLE_COLON)) {
-    const groups = parseIpv6Groups(host)
-    return groups === null ? HostAddressClass.ALWAYS_BLOCKED : classifyIpv6Groups(groups)
+  if (ipv4Int !== null) {
+    return isPrivateOrReservedIp(host) ? classifyBlockedIpv4(ipv4Int) : HostAddressClass.PUBLIC
   }
-  return HostAddressClass.PUBLIC
+  if (host.includes(IPV6_SINGLE_COLON)) {
+    return isPrivateOrReservedIp(host) ? classifyBlockedIpv6(host) : HostAddressClass.PUBLIC
+  }
+  return isBlockedHostname(host) ? HostAddressClass.ALWAYS_BLOCKED : HostAddressClass.PUBLIC
 }
 
 function assertHostClassAllowed(
@@ -805,12 +769,110 @@ async function defaultDnsLookup(hostname: string): Promise<readonly ResolvedIpAd
   }))
 }
 
-async function assertDnsRecordsAllowed(
+function createStaticValidationLookup(isLoopback: boolean): TtsDnsLookupFn {
+  const placeholderAddress = isLoopback
+    ? STATIC_LOOPBACK_PLACEHOLDER_IP
+    : STATIC_PUBLIC_PLACEHOLDER_IP
+  return async () => [{ address: placeholderAddress, family: IPV4_ADDRESS_FAMILY }]
+}
+
+interface KernelSsrfErrorContext {
+  readonly targetLabel: string
+  readonly timeoutMs?: number
+  readonly callerSignal?: AbortSignal
+  readonly redactor?: SecretRedactor
+}
+
+function buildKernelSsrfBlockedError(
+  error: ElysiaError,
+  targetLabel: string,
+  redact: (message: string) => string,
+): ElysiaError {
+  const blockedTarget =
+    typeof error.details?.address === 'string'
+      ? error.details.address
+      : typeof error.details?.hostname === 'string'
+        ? error.details.hostname
+        : targetLabel
+  const isForbiddenMetadata = classifyHostAddress(blockedTarget) === HostAddressClass.ALWAYS_BLOCKED
+  return createTtsError({
+    code: TtsErrorCode.SSRF_BLOCKED,
+    message: isForbiddenMetadata
+      ? `TTS endpoint target "${blockedTarget}" resolves to a forbidden metadata, link-local, or reserved address`
+      : redact(error.message),
+    details: error.details,
+    cause: error,
+  })
+}
+
+function mapKernelElysiaSsrfError(
+  error: ElysiaError,
+  context: KernelSsrfErrorContext,
+  redact: (message: string) => string,
+): ElysiaError {
+  if (error.code === SsrfErrorCode.INVALID_URL) {
+    return createTtsError({
+      code: TtsErrorCode.INVALID_CHANNEL,
+      message: redact(error.message),
+      cause: error,
+    })
+  }
+  if (error.code === SsrfErrorCode.REQUEST_TIMEOUT) {
+    const message =
+      context.timeoutMs !== undefined
+        ? `TTS HTTP request timed out after ${String(context.timeoutMs)}ms`
+        : redact(error.message)
+    return createTtsError({ code: TtsErrorCode.DRIVER_TIMEOUT, message, cause: error })
+  }
+  if (error.code === SsrfErrorCode.RESPONSE_TOO_LARGE) {
+    return createTtsError({
+      code: TtsErrorCode.DRIVER_PROTOCOL_ERROR,
+      message: redact(error.message),
+      cause: error,
+    })
+  }
+  if (error.code === SsrfErrorCode.DNS_FAILED || error.code === SsrfErrorCode.TRANSPORT_ERROR) {
+    return createTtsError({
+      code: TtsErrorCode.DRIVER_NETWORK_ERROR,
+      message: redact(error.message),
+      cause: error,
+    })
+  }
+  if (KERNEL_SSRF_BLOCK_CODES.has(error.code)) {
+    return buildKernelSsrfBlockedError(error, context.targetLabel, redact)
+  }
+  return error
+}
+
+function mapKernelSsrfErrorToTtsError(
+  error: unknown,
+  context: KernelSsrfErrorContext,
+): ElysiaError {
+  const redact = (message: string): string =>
+    context.redactor !== undefined ? context.redactor.redactString(message) : message
+  if (ElysiaError.is(error)) {
+    return mapKernelElysiaSsrfError(error, context, redact)
+  }
+  if (context.callerSignal?.aborted) {
+    return createTtsError({
+      code: TtsErrorCode.SYNTHESIS_ABORTED,
+      message: 'TTS HTTP request was aborted',
+      cause: error,
+    })
+  }
+  return createTtsError({
+    code: TtsErrorCode.DRIVER_NETWORK_ERROR,
+    message: redact(`TTS HTTP request failed: ${formatTtsErrorMessage(error)}`),
+    cause: error,
+  })
+}
+
+async function resolvePrivateAllowedDnsTarget(
   hostname: string,
   protocol: string,
   policy: TtsSsrfPolicy,
   options: ValidateEndpointOptions,
-): Promise<void> {
+): Promise<ResolvedIpAddress> {
   const dnsLookup = options.dnsLookup ?? defaultDnsLookup
   const resolved = await dnsLookup(hostname, options.signal)
   if (resolved.length === 0) {
@@ -822,6 +884,7 @@ async function assertDnsRecordsAllowed(
   for (const entry of resolved) {
     assertHostClassAllowed(classifyHostAddress(entry.address), protocol, policy, entry.address)
   }
+  return resolved[0] as ResolvedIpAddress
 }
 
 function parseRawEndpointUrl(rawUrl: string): URL {
@@ -843,20 +906,52 @@ function parseRawEndpointUrl(rawUrl: string): URL {
   }
 }
 
+async function validateEndpointWithKernelGuard(
+  parsedUrl: URL,
+  hostname: string,
+  allowedProtocols: ReadonlySet<string>,
+  isEffectiveLoopbackAllowed: boolean,
+  options: ValidateEndpointOptions | undefined,
+): Promise<ValidatedTtsEndpointTarget> {
+  const shouldPinAddress = options?.shouldResolveDns === true || isIP(hostname) !== 0
+  const lookupFn =
+    options?.shouldResolveDns === true
+      ? options.dnsLookup
+      : createStaticValidationLookup(isEffectiveLoopbackAllowed)
+  try {
+    const validated: ValidatedOutboundUrl = await validateOutboundUrl(parsedUrl.href, {
+      allowedProtocols: [...allowedProtocols],
+      allowLoopback: isEffectiveLoopbackAllowed,
+      lookupFn,
+      signal: options?.signal,
+    })
+    return shouldPinAddress
+      ? { url: validated.url, pinnedAddress: validated.pinnedAddress, family: validated.family }
+      : { url: validated.url }
+  } catch (error: unknown) {
+    throw mapKernelSsrfErrorToTtsError(error, {
+      targetLabel: hostname,
+      callerSignal: options?.signal,
+    })
+  }
+}
+
 /**
- * Validate a candidate TTS endpoint URL against scheme, credential, IP/hostname, and optional DNS SSRF guards.
+ * Validate a candidate TTS endpoint URL using `@elysia-ai/kernel`'s L0 {@link validateOutboundUrl},
+ * returning the parsed {@link URL} alongside its DNS-pinned IP record when DNS resolution ran or
+ * an IP literal was supplied.
  *
  * @param rawUrl - Candidate endpoint URL string.
  * @param policy - Active outbound SSRF policy.
  * @param options - Optional DNS resolution controls and cancellation signal.
- * @returns Parsed and validated {@link URL}.
+ * @returns Validated {@link ValidatedTtsEndpointTarget}.
  * @throws {ElysiaError} With `TTS_SSRF_BLOCKED` (403) or `TTS_INVALID_CHANNEL` (400).
  */
-export async function validateTtsEndpointUrl(
+export async function validateTtsEndpointTarget(
   rawUrl: string,
   policy: TtsSsrfPolicy,
   options?: ValidateEndpointOptions,
-): Promise<URL> {
+): Promise<ValidatedTtsEndpointTarget> {
   const parsedUrl = parseRawEndpointUrl(rawUrl)
   const allowedProtocols = policy.allowedProtocols ?? DEFAULT_HTTP_PROTOCOLS
   if (!allowedProtocols.has(parsedUrl.protocol)) {
@@ -877,14 +972,50 @@ export async function validateTtsEndpointUrl(
   const staticClass = classifyHostAddress(hostname)
   assertHostClassAllowed(staticClass, parsedUrl.protocol, policy, hostname)
 
-  const shouldRunDns = options?.shouldResolveDns === true && isIP(hostname) === 0
-  if (shouldRunDns) {
-    // Public/non-loopback hostnames must never resolve into loopback (prevents DNS rebinding to 127.0.0.1/::1).
-    const dnsPolicy: TtsSsrfPolicy =
-      staticClass === HostAddressClass.LOOPBACK ? policy : { ...policy, isLoopbackAllowed: false }
-    await assertDnsRecordsAllowed(hostname, parsedUrl.protocol, dnsPolicy, options)
+  const isEffectiveLoopbackAllowed =
+    policy.isLoopbackAllowed && staticClass === HostAddressClass.LOOPBACK
+  if (!policy.isPrivateNetworkAllowed) {
+    return validateEndpointWithKernelGuard(
+      parsedUrl,
+      hostname,
+      allowedProtocols,
+      isEffectiveLoopbackAllowed,
+      options,
+    )
   }
-  return parsedUrl
+
+  if (options?.shouldResolveDns === true && isIP(hostname) === 0) {
+    // Public/non-loopback hostnames must never resolve into loopback (prevents DNS rebinding to 127.0.0.1/::1).
+    const dnsPolicy: TtsSsrfPolicy = isEffectiveLoopbackAllowed
+      ? policy
+      : { ...policy, isLoopbackAllowed: false }
+    const pinned = await resolvePrivateAllowedDnsTarget(
+      hostname,
+      parsedUrl.protocol,
+      dnsPolicy,
+      options,
+    )
+    return { url: parsedUrl, pinnedAddress: pinned.address, family: pinned.family }
+  }
+  return { url: parsedUrl }
+}
+
+/**
+ * Validate a candidate TTS endpoint URL against scheme, credential, IP/hostname, and optional DNS SSRF guards.
+ *
+ * @param rawUrl - Candidate endpoint URL string.
+ * @param policy - Active outbound SSRF policy.
+ * @param options - Optional DNS resolution controls and cancellation signal.
+ * @returns Parsed and validated {@link URL}.
+ * @throws {ElysiaError} With `TTS_SSRF_BLOCKED` (403) or `TTS_INVALID_CHANNEL` (400).
+ */
+export async function validateTtsEndpointUrl(
+  rawUrl: string,
+  policy: TtsSsrfPolicy,
+  options?: ValidateEndpointOptions,
+): Promise<URL> {
+  const target = await validateTtsEndpointTarget(rawUrl, policy, options)
+  return target.url
 }
 
 /**
@@ -1009,8 +1140,9 @@ async function executeSingleFetchHop(
       typeof state.body === 'string' ? state.body : new Uint8Array(state.body).buffer
   }
 
+  const fetchTransport: TtsFetchFn = options.fetchFn ?? ((url, init) => globalThis.fetch(url, init))
   try {
-    return await options.fetchFn(validatedUrl.href, requestInit)
+    return await fetchTransport(validatedUrl.href, requestInit)
   } catch (error: unknown) {
     if (isTimedOut()) {
       throw createTtsError({
@@ -1148,15 +1280,63 @@ async function executeRedirectLoop(
   })
 }
 
+async function executeKernelPinnedFetch(options: SafeFetchOptions): Promise<SafeFetchResult> {
+  const parsedInitial = parseRawEndpointUrl(options.url)
+  const initialHost = normalizeHostname(parsedInitial.hostname)
+  const initialClass = classifyHostAddress(initialHost)
+  assertHostClassAllowed(initialClass, parsedInitial.protocol, options.ssrfPolicy, initialHost)
+
+  const isInitialLoopback =
+    initialClass === HostAddressClass.LOOPBACK && options.ssrfPolicy.isLoopbackAllowed
+  const configuredProtocols = options.ssrfPolicy.allowedProtocols ?? DEFAULT_HTTP_PROTOCOLS
+  const effectiveProtocols =
+    isInitialLoopback || options.ssrfPolicy.isInsecureHttpAllowed
+      ? [...configuredProtocols]
+      : [...configuredProtocols].filter((protocol) => protocol !== HTTP_PROTOCOL)
+
+  try {
+    const response = await fetchWithPinnedSsrfGuard(parsedInitial.href, {
+      method: options.method,
+      headers: options.headers,
+      body: options.body,
+      allowedProtocols: effectiveProtocols,
+      allowLoopback: isInitialLoopback,
+      lookupFn: options.dnsLookup,
+      maxRedirects: MAX_TTS_REDIRECT_HOPS,
+      maxResponseBytes: options.maxBytes ?? MAX_TTS_RESPONSE_BYTES,
+      timeoutMs: options.timeoutMs,
+      signal: options.signal,
+    })
+    return {
+      finalUrl: response.finalUrl.href,
+      status: response.status,
+      contentType: response.headers[CONTENT_TYPE_HEADER_LOWER] ?? '',
+      bytes: response.body,
+    }
+  } catch (error: unknown) {
+    throw mapKernelSsrfErrorToTtsError(error, {
+      targetLabel: initialHost,
+      timeoutMs: options.timeoutMs,
+      callerSignal: options.signal,
+      redactor: options.redactor,
+    })
+  }
+}
+
 /**
- * Execute an SSRF-guarded HTTP request with manual per-hop redirect validation,
- * cross-origin credential & body protection, timeout/abort handling, and bounded response reading.
+ * Execute an SSRF-guarded HTTP request with DNS-pinning anti-TOCTOU protection (via `@elysia-ai/kernel`'s
+ * L0 {@link fetchWithPinnedSsrfGuard} in production), per-hop redirect validation, cross-origin
+ * credential & body protection, timeout/abort handling, and bounded response reading.
  *
- * @param options - Request parameters, SSRF policy, transport hook, and secret redactor.
+ * @param options - Request parameters, SSRF policy, optional test transport hook, and secret redactor.
  * @returns Final URL, HTTP status, content type, and bounded response payload bytes.
  */
 export async function safeFetchWithRedirects(options: SafeFetchOptions): Promise<SafeFetchResult> {
   assertOutboundHeadersSafe(options.headers)
+  if (options.fetchFn === undefined && !options.ssrfPolicy.isPrivateNetworkAllowed) {
+    return executeKernelPinnedFetch(options)
+  }
+
   const linked = createLinkedTimeoutSignal(options.signal, options.timeoutMs)
   try {
     return await executeRedirectLoop(options, linked.signal, linked.isTimedOut)

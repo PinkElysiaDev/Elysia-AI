@@ -8,6 +8,7 @@
  */
 
 import { createHash, randomBytes } from 'node:crypto'
+import { realpathSync } from 'node:fs'
 import { mkdir, open, readdir, rename, stat, unlink, utimes } from 'node:fs/promises'
 import path from 'node:path'
 import { AsyncSerialMutex, isPathInsideRoot, readErrnoCode } from '@elysia-ai/kernel'
@@ -170,22 +171,29 @@ export function computeTtsCacheKey(params: TtsCacheKeyParams): string {
   return createHash(SHA256_ALGORITHM).update(canonicalPayload, 'utf8').digest(SHA256_HEX_DIGEST)
 }
 
-/**
- * Validate a SHA-256 cache key and audio format, returning a strictly contained path under `cacheDir`.
- *
- * Blocks path traversal (`..`), path separators, null bytes, non-hex keys, and unsupported extensions.
- *
- * @param cacheDir - Root directory dedicated to TTS cache files.
- * @param cacheKey - 64-character lowercase hex SHA-256 digest.
- * @param format - Validated {@link TtsAudioFormat} (`mp3`, `wav`, or `ogg`).
- * @returns Normalized absolute path guaranteed to stay strictly inside `cacheDir`.
- * @throws {ElysiaError} With `TTS_CACHE_PATH_FORBIDDEN` (403) on any invalid or escaping path.
- */
-export function resolveSafeCacheFilePath(
-  cacheDir: string,
-  cacheKey: string,
-  format: TtsAudioFormat,
-): string {
+function resolveCanonicalDirPath(targetPath: string): string {
+  const normalizedTarget = path.resolve(targetPath)
+  const trailingSegments: string[] = []
+  let currentPath = normalizedTarget
+
+  while (true) {
+    try {
+      const canonicalAnchor = realpathSync(currentPath)
+      return trailingSegments.length === 0
+        ? canonicalAnchor
+        : path.join(canonicalAnchor, ...trailingSegments.reverse())
+    } catch {
+      const parentPath = path.dirname(currentPath)
+      if (parentPath === currentPath) {
+        return normalizedTarget
+      }
+      trailingSegments.push(path.basename(currentPath))
+      currentPath = parentPath
+    }
+  }
+}
+
+function assertValidCacheKeyAndFormat(cacheKey: string, format: TtsAudioFormat): void {
   if (!SHA256_HEX_PATTERN.test(cacheKey) || !VALID_AUDIO_FORMATS.has(format)) {
     throw createTtsError({
       code: TtsErrorCode.CACHE_PATH_FORBIDDEN,
@@ -193,8 +201,13 @@ export function resolveSafeCacheFilePath(
       details: { format },
     })
   }
+}
 
-  const normalizedRoot = path.resolve(cacheDir)
+function buildContainedCacheFilePath(
+  normalizedRoot: string,
+  cacheKey: string,
+  format: TtsAudioFormat,
+): string {
   const candidatePath = path.resolve(normalizedRoot, `${cacheKey}.${format}`)
   if (
     !isPathInsideRoot(candidatePath, normalizedRoot) ||
@@ -209,10 +222,33 @@ export function resolveSafeCacheFilePath(
 }
 
 /**
+ * Validate a SHA-256 cache key and audio format, returning a strictly contained canonical path under `cacheDir`.
+ *
+ * Blocks path traversal (`..`), path separators, null bytes, non-hex keys, and unsupported extensions,
+ * and resolves symlinks / Windows `subst` drives via `realpathSync` so generated `file://` URLs match
+ * `plugin-audio`'s canonicalized path checks.
+ *
+ * @param cacheDir - Root directory dedicated to TTS cache files.
+ * @param cacheKey - 64-character lowercase hex SHA-256 digest.
+ * @param format - Validated {@link TtsAudioFormat} (`mp3`, `wav`, or `ogg`).
+ * @returns Canonical absolute path guaranteed to stay strictly inside `cacheDir`.
+ * @throws {ElysiaError} With `TTS_CACHE_PATH_FORBIDDEN` (403) on any invalid or escaping path.
+ */
+export function resolveSafeCacheFilePath(
+  cacheDir: string,
+  cacheKey: string,
+  format: TtsAudioFormat,
+): string {
+  assertValidCacheKeyAndFormat(cacheKey, format)
+  const normalizedRoot = resolveCanonicalDirPath(cacheDir)
+  return buildContainedCacheFilePath(normalizedRoot, cacheKey, format)
+}
+
+/**
  * Content-addressed SHA-256 disk LRU cache with atomic writes and dual byte/count eviction.
  */
 export class TtsDiskCache {
-  private readonly cacheDir: string
+  private cacheDir: string
   private readonly maxBytes: number
   private readonly maxEntries: number
   private readonly now: () => number
@@ -227,7 +263,7 @@ export class TtsDiskCache {
    * @param options - Cache directory, byte/entry budgets, and optional clock hook.
    */
   constructor(options: TtsDiskCacheOptions) {
-    this.cacheDir = path.resolve(options.cacheDir)
+    this.cacheDir = resolveCanonicalDirPath(options.cacheDir)
     this.maxBytes = Math.max(
       1,
       Math.floor(
@@ -238,18 +274,19 @@ export class TtsDiskCache {
     this.now = options.now ?? (() => Date.now())
   }
 
-  /** Resolved absolute cache directory path. */
+  /** Resolved canonical absolute cache directory path. */
   get directory(): string {
     return this.cacheDir
   }
 
   /**
-   * Ensure the cache directory exists, purge stale `.tmp` artifacts, index existing
-   * `<sha256>.<format>` files in LRU order, and enforce configured capacity bounds.
+   * Ensure the cache directory exists, canonicalize its real path via `realpathSync`, purge stale `.tmp`
+   * artifacts, index existing `<sha256>.<format>` files in LRU order, and enforce configured capacity bounds.
    */
   async init(): Promise<void> {
     await this.writeMutex.runExclusive(async () => {
       await mkdir(this.cacheDir, { recursive: true })
+      this.cacheDir = resolveCanonicalDirPath(this.cacheDir)
       const scannedEntries = await this.scanExistingFiles()
       scannedEntries.sort((left, right) => left.lastAccessMs - right.lastAccessMs)
 
@@ -270,11 +307,12 @@ export class TtsDiskCache {
    *
    * @param cacheKey - 64-character lowercase hex SHA-256 digest.
    * @param format - Expected audio format extension.
-   * @returns Absolute path to the cached audio file, or `null` on cache miss.
+   * @returns Canonical absolute path to the cached audio file, or `null` on cache miss.
    */
   async get(cacheKey: string, format: TtsAudioFormat): Promise<string | null> {
-    const filePath = resolveSafeCacheFilePath(this.cacheDir, cacheKey, format)
+    assertValidCacheKeyAndFormat(cacheKey, format)
     if (!this.isInitialized) await this.init()
+    const filePath = buildContainedCacheFilePath(this.cacheDir, cacheKey, format)
 
     const indexKey = buildIndexKey(cacheKey, format)
     return this.writeMutex.runExclusive(async () => {
@@ -312,10 +350,10 @@ export class TtsDiskCache {
    * @param cacheKey - 64-character lowercase hex SHA-256 digest.
    * @param format - Audio format extension (`mp3`, `wav`, or `ogg`).
    * @param audioBytes - Non-empty synthesized audio payload.
-   * @returns Absolute path to the persisted cache file.
+   * @returns Canonical absolute path to the persisted cache file.
    */
   async put(cacheKey: string, format: TtsAudioFormat, audioBytes: Uint8Array): Promise<string> {
-    const filePath = resolveSafeCacheFilePath(this.cacheDir, cacheKey, format)
+    assertValidCacheKeyAndFormat(cacheKey, format)
     if (audioBytes.byteLength === 0) {
       throw createTtsError({
         code: TtsErrorCode.CACHE_IO_ERROR,
@@ -330,6 +368,7 @@ export class TtsDiskCache {
       })
     }
     if (!this.isInitialized) await this.init()
+    const filePath = buildContainedCacheFilePath(this.cacheDir, cacheKey, format)
 
     const indexKey = buildIndexKey(cacheKey, format)
     return this.writeMutex.runExclusive(async () => {
@@ -369,7 +408,8 @@ export class TtsDiskCache {
    * @param format - Audio format extension.
    */
   async delete(cacheKey: string, format: TtsAudioFormat): Promise<void> {
-    const filePath = resolveSafeCacheFilePath(this.cacheDir, cacheKey, format)
+    assertValidCacheKeyAndFormat(cacheKey, format)
+    const filePath = buildContainedCacheFilePath(this.cacheDir, cacheKey, format)
     const indexKey = buildIndexKey(cacheKey, format)
     await this.writeMutex.runExclusive(async () => {
       const existing = this.entries.get(indexKey)

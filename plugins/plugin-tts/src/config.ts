@@ -78,6 +78,24 @@ export const MAX_REQUEST_TIMEOUT_MS = 60_000
 /** Default per-request upstream TTS timeout in milliseconds (`15000ms`). */
 export const DEFAULT_REQUEST_TIMEOUT_MS = 15_000
 
+/** Minimum configurable segment playback watchdog timeout in milliseconds (`5000ms`). */
+export const MIN_SEGMENT_PLAYBACK_MS = 5_000
+
+/** Maximum configurable segment playback watchdog timeout in milliseconds (`300000ms`). */
+export const MAX_SEGMENT_PLAYBACK_MS = 300_000
+
+/** Default minimum segment playback watchdog floor in milliseconds (`30000ms`). */
+export const DEFAULT_MIN_SEGMENT_PLAYBACK_MS = 30_000
+
+/** Minimum configurable per-sentence synthesis retry count (`0`). */
+export const MIN_SYNTHESIS_MAX_RETRIES = 0
+
+/** Maximum configurable per-sentence synthesis retry count (`5`). */
+export const MAX_SYNTHESIS_MAX_RETRIES = 5
+
+/** Default per-sentence retry count for retryable synthesis errors (`2`). */
+export const DEFAULT_SYNTHESIS_MAX_RETRIES = 2
+
 /** Minimum speech playback rate multiplier (`0.25x`). */
 export const MIN_SPEECH_SPEED = 0.25
 
@@ -288,6 +306,20 @@ export const TtsPluginConfig = z.object({
     .min(MIN_REQUEST_TIMEOUT_MS)
     .max(MAX_REQUEST_TIMEOUT_MS)
     .default(DEFAULT_REQUEST_TIMEOUT_MS),
+  /** Optional explicit per-segment playback watchdog ceiling in milliseconds (`5000..300000`). */
+  maxSegmentPlaybackMs: z
+    .number()
+    .int()
+    .min(MIN_SEGMENT_PLAYBACK_MS)
+    .max(MAX_SEGMENT_PLAYBACK_MS)
+    .optional(),
+  /** Maximum retries per sentence on retryable synthesis errors (`0..5`, default `2`). */
+  maxSynthesisRetries: z
+    .number()
+    .int()
+    .min(MIN_SYNTHESIS_MAX_RETRIES)
+    .max(MAX_SYNTHESIS_MAX_RETRIES)
+    .default(DEFAULT_SYNTHESIS_MAX_RETRIES),
   /** Whether loopback targets (`127.0.0.1` / `localhost` / `::1`) are permitted (default `true`). */
   isLoopbackAllowed: z.boolean().default(true),
   /** Whether RFC1918/ULA private LAN targets are permitted (default `false`; metadata always blocked). */
@@ -389,6 +421,8 @@ export const EdgeTtsChannelConfigSchema = z.object({
   pitch: z.string().optional(),
   volume: z.string().optional(),
   outputFormat: z.string().min(1).optional(),
+  /** Whether to attach `Sec-MS-GEC` & `Sec-MS-GEC-Version` query params (defaults to `true` on Microsoft Edge endpoints). */
+  shouldAttachSecMsGec: z.boolean().optional(),
 })
 
 /** Validated configuration object for `edge-tts` channels. */
@@ -542,19 +576,19 @@ export interface TtsServiceApi {
   getChannel(channelId: string): Promise<TtsChannelRecord | null>
   /** Return the currently active default TTS channel ID (`null` when globally muted). */
   getActiveChannelId(): string | null
-  /** Set or clear (`null`) the active default TTS channel (`owner` required when actor is supplied). */
+  /** Set or clear (`null`) the active default TTS channel (strict fail-closed `owner` actor required). */
   setActiveChannel(channelId: string | null, actor?: TtsActorContext): Promise<void>
-  /** Create a validated TTS channel with strict secret-reference and SSRF checks (`owner` required). */
+  /** Create a validated TTS channel with strict secret-reference and SSRF checks (fail-closed `owner` required). */
   createChannel(input: TtsChannelCreateInput, actor?: TtsActorContext): Promise<TtsChannelRecord>
-  /** Update an existing TTS channel with origin-change anti-exfiltration checks (`owner` required). */
+  /** Update an existing TTS channel with origin-change anti-exfiltration checks (fail-closed `owner` required). */
   updateChannel(
     channelId: string,
     patch: TtsChannelUpdateInput,
     actor?: TtsActorContext,
   ): Promise<TtsChannelRecord>
-  /** Delete a TTS channel by ID (`owner` required). */
+  /** Delete a TTS channel by ID (fail-closed `owner` required). */
   deleteChannel(channelId: string, actor?: TtsActorContext): Promise<boolean>
-  /** Synthesize a test phrase against a configured channel without leaking secrets (`owner` required). */
+  /** Synthesize a test phrase against a configured channel without leaking secrets (fail-closed `owner` required). */
   testChannel(
     channelId: string,
     sampleText?: string,

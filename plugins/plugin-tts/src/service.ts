@@ -41,6 +41,7 @@ import {
   TTS_EVENT_UTTERANCE_STARTED,
   TTS_PLUGIN_SHORT_NAME,
   TTS_SERVICE_KEY,
+  TtsAccessRole,
   type TtsActorContext,
   type TtsChannelCreateInput,
   TtsChannelCreateInputSchema,
@@ -71,7 +72,12 @@ import {
   TTS_MIGRATIONS,
   updateTtsChannelRow,
 } from './migrations.ts'
-import { type AudioEndedEventSeam, type AudioServiceSeam, TtsPlaybackPipeline } from './pipeline.ts'
+import {
+  type AudioEndedEventSeam,
+  type AudioExecutorStateEventSeam,
+  type AudioServiceSeam,
+  TtsPlaybackPipeline,
+} from './pipeline.ts'
 import {
   assertOriginChangeSafe,
   assertOwnerAccess,
@@ -90,6 +96,12 @@ const TTS_LOGGER_SCOPE = 'plugin-tts'
 const TTS_SERVICE_EFFECT_LABEL = 'plugin-tts:service'
 const AUDIO_SERVICE_KEY = 'audio'
 const AUDIO_ENDED_EVENT = 'audio/ended' as const
+const AUDIO_EXECUTOR_STATE_EVENT = 'audio/executor-state' as const
+const DISCONNECTED_EXECUTOR_STATES: ReadonlySet<AudioExecutorStateEventSeam['state']> = new Set([
+  'error',
+  'reconnecting',
+  'stopped',
+])
 const CONFIG_SERVICE_KEY = 'config'
 const COMMANDS_SERVICE_KEY = 'commands'
 const AGENT_SERVICE_KEY = 'agent'
@@ -216,7 +228,7 @@ export interface TtsServiceRuntimeOptions {
   readonly rootDir?: string
   /** Optional explicit byte ceiling overriding `config.maxCacheMb`. */
   readonly maxCacheBytes?: number
-  /** Injectable HTTP `fetch` transport (defaults to `globalThis.fetch`). */
+  /** Injectable HTTP `fetch` transport for tests (omitted in production to use L0 DNS-pinned fetch). */
   readonly fetchFn?: TtsFetchFn
   /** Injectable DNS resolver for SSRF validation. */
   readonly dnsLookup?: TtsDnsLookupFn
@@ -230,12 +242,24 @@ export interface TtsServiceRuntimeOptions {
   readonly redactor?: SecretRedactor
   /** Injectable wall-clock returning UTC epoch milliseconds. */
   readonly now?: () => number
+  /** Optional explicit per-segment playback watchdog timeout override in milliseconds. */
+  readonly maxSegmentPlaybackMs?: number
+  /** Optional override for per-sentence synthesis retry count. */
+  readonly maxSynthesisRetries?: number
+  /** Optional base exponential backoff delay in milliseconds for synthesis retries. */
+  readonly synthesisRetryBaseMs?: number
+  /** Optional max exponential backoff delay in milliseconds for synthesis retries. */
+  readonly synthesisRetryMaxMs?: number
 }
 
 interface AudioEventBusSeam {
   on(
     eventName: typeof AUDIO_ENDED_EVENT,
     listener: (event: AudioEndedEventSeam) => void,
+  ): Disposable
+  on(
+    eventName: typeof AUDIO_EXECUTOR_STATE_EVENT,
+    listener: (event: AudioExecutorStateEventSeam) => void,
   ): Disposable
 }
 
@@ -373,12 +397,15 @@ export class TtsService extends Service implements TtsServiceApi {
       const pipeline = this.createPlaybackPipeline(audioSeam)
       this.pipeline = pipeline
 
-      const unsubscribeAudioEnded = (this.serviceCtx as unknown as AudioEventBusSeam).on(
-        AUDIO_ENDED_EVENT,
-        (event) => {
-          pipeline.handleAudioEnded(event)
-        },
-      )
+      const audioBus = this.serviceCtx as unknown as AudioEventBusSeam
+      const unsubscribeAudioEnded = audioBus.on(AUDIO_ENDED_EVENT, (event) => {
+        pipeline.handleAudioEnded(event)
+      })
+      const unsubscribeExecutorState = audioBus.on(AUDIO_EXECUTOR_STATE_EVENT, (event) => {
+        if (DISCONNECTED_EXECUTOR_STATES.has(event.state)) {
+          pipeline.handleExecutorDisconnected(event.message)
+        }
+      })
 
       const optionalDisposables = this.registerOptionalIntegrations()
       this.serviceCtx
@@ -389,6 +416,7 @@ export class TtsService extends Service implements TtsServiceApi {
         for (const dispose of optionalDisposables) {
           dispose()
         }
+        unsubscribeExecutorState()
         unsubscribeAudioEnded()
         await pipeline.dispose()
         this.pipeline = null
@@ -491,7 +519,7 @@ export class TtsService extends Service implements TtsServiceApi {
    * Set the active default channel ID, or pass `null` to mute global TTS playback.
    *
    * @param channelId - Target enabled channel ID or `null`.
-   * @param actor - Optional caller authorization context (`owner` required when provided).
+   * @param actor - Caller authorization context (strict fail-closed `owner` role required).
    */
   async setActiveChannel(channelId: string | null, actor?: TtsActorContext): Promise<void> {
     assertOwnerAccess(actor, 'tts.setActiveChannel')
@@ -522,7 +550,7 @@ export class TtsService extends Service implements TtsServiceApi {
    * schema validation, and static SSRF endpoint validation.
    *
    * @param rawInput - Channel creation payload.
-   * @param actor - Optional caller authorization context (`owner` required when provided).
+   * @param actor - Caller authorization context (strict fail-closed `owner` role required).
    * @returns Newly persisted {@link TtsChannelRecord}.
    */
   async createChannel(
@@ -573,7 +601,7 @@ export class TtsService extends Service implements TtsServiceApi {
    *
    * @param channelId - Target channel identifier.
    * @param rawPatch - Partial fields to update.
-   * @param actor - Optional caller authorization context (`owner` required when provided).
+   * @param actor - Caller authorization context (strict fail-closed `owner` role required).
    * @returns Updated {@link TtsChannelRecord} with incremented `revision`.
    */
   async updateChannel(
@@ -665,7 +693,7 @@ export class TtsService extends Service implements TtsServiceApi {
    * Delete a persisted TTS channel and deactivate it if it was the active channel.
    *
    * @param channelId - Channel identifier to delete.
-   * @param actor - Optional caller authorization context (`owner` required when provided).
+   * @param actor - Caller authorization context (strict fail-closed `owner` role required).
    * @returns `true` if a row was deleted, or `false` if not found.
    */
   async deleteChannel(channelId: string, actor?: TtsActorContext): Promise<boolean> {
@@ -682,7 +710,7 @@ export class TtsService extends Service implements TtsServiceApi {
    *
    * @param channelId - Target channel identifier to test.
    * @param sampleText - Optional short phrase (defaults to built-in Chinese test phrase).
-   * @param actor - Optional caller authorization context (`owner` required when provided).
+   * @param actor - Caller authorization context (strict fail-closed `owner` role required).
    * @returns Latency and sanitized pass/fail outcome.
    */
   async testChannel(
@@ -753,12 +781,13 @@ export class TtsService extends Service implements TtsServiceApi {
 
   private buildDriverRuntimeContext() {
     return {
-      fetchFn: this.runtimeOptions.fetchFn ?? ((url, init) => globalThis.fetch(url, init)),
+      fetchFn: this.runtimeOptions.fetchFn,
       dnsLookup: this.runtimeOptions.dnsLookup,
       createWebSocket: this.runtimeOptions.createWebSocket,
       resolveSecret: (key: string) => this.resolveSecretValue(key),
       redactor: this.redactor,
       ssrfPolicy: this.ssrfPolicy,
+      now: this.now,
     }
   }
 
@@ -771,6 +800,12 @@ export class TtsService extends Service implements TtsServiceApi {
       prefetchConcurrency: this.config.prefetchConcurrency,
       maxQueueItems: this.config.maxQueueItems,
       requestTimeoutMs: this.config.requestTimeoutMs,
+      maxSegmentPlaybackMs:
+        this.runtimeOptions.maxSegmentPlaybackMs ?? this.config.maxSegmentPlaybackMs,
+      maxSynthesisRetries:
+        this.runtimeOptions.maxSynthesisRetries ?? this.config.maxSynthesisRetries,
+      synthesisRetryBaseMs: this.runtimeOptions.synthesisRetryBaseMs,
+      synthesisRetryMaxMs: this.runtimeOptions.synthesisRetryMaxMs,
       onUtteranceStarted: (event) => {
         this.serviceCtx.emit(TTS_EVENT_UTTERANCE_STARTED, event)
       },
@@ -980,7 +1015,10 @@ export class TtsService extends Service implements TtsServiceApi {
         output: ChannelRecordOutputSchema,
         handler: async (input, rpcCtx) => {
           assertRpcOwnerPrincipal(rpcCtx?.principal, 'tts/createChannel')
-          return this.createChannel(input, { role: 'owner' })
+          return this.createChannel(input, {
+            role: TtsAccessRole.OWNER,
+            actorId: rpcCtx?.principal?.subject,
+          })
         },
       }),
       registerRpc({
@@ -994,7 +1032,10 @@ export class TtsService extends Service implements TtsServiceApi {
         handler: async (input, rpcCtx) => {
           assertRpcOwnerPrincipal(rpcCtx?.principal, 'tts/updateChannel')
           const { id, ...patch } = input
-          return this.updateChannel(id, patch, { role: 'owner' })
+          return this.updateChannel(id, patch, {
+            role: TtsAccessRole.OWNER,
+            actorId: rpcCtx?.principal?.subject,
+          })
         },
       }),
       registerRpc({
@@ -1007,7 +1048,12 @@ export class TtsService extends Service implements TtsServiceApi {
         output: RpcDeleteOutputSchema,
         handler: async (input, rpcCtx) => {
           assertRpcOwnerPrincipal(rpcCtx?.principal, 'tts/deleteChannel')
-          return { isDeleted: await this.deleteChannel(input.id, { role: 'owner' }) }
+          return {
+            isDeleted: await this.deleteChannel(input.id, {
+              role: TtsAccessRole.OWNER,
+              actorId: rpcCtx?.principal?.subject,
+            }),
+          }
         },
       }),
     ]
@@ -1027,7 +1073,10 @@ export class TtsService extends Service implements TtsServiceApi {
         output: RpcOkOutputSchema,
         handler: async (input, rpcCtx) => {
           assertRpcOwnerPrincipal(rpcCtx?.principal, 'tts/setActiveChannel')
-          await this.setActiveChannel(input.channelId, { role: 'owner' })
+          await this.setActiveChannel(input.channelId, {
+            role: TtsAccessRole.OWNER,
+            actorId: rpcCtx?.principal?.subject,
+          })
           return { ok: true }
         },
       }),
@@ -1041,7 +1090,10 @@ export class TtsService extends Service implements TtsServiceApi {
         output: TestChannelOutputSchema,
         handler: async (input, rpcCtx) => {
           assertRpcOwnerPrincipal(rpcCtx?.principal, 'tts/testChannel')
-          return this.testChannel(input.channelId, input.sampleText, { role: 'owner' })
+          return this.testChannel(input.channelId, input.sampleText, {
+            role: TtsAccessRole.OWNER,
+            actorId: rpcCtx?.principal?.subject,
+          })
         },
       }),
     ]

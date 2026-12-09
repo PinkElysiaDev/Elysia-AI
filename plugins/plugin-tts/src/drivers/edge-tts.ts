@@ -5,7 +5,8 @@
  * so both live Edge Speech streams and deterministic offline tests share one wire codec.
  */
 
-import { randomUUID } from 'node:crypto'
+import { createHash, randomBytes, randomUUID } from 'node:crypto'
+import type { LookupFunction } from 'node:net'
 import { type RawData, WebSocket } from 'ws'
 import {
   createTtsError,
@@ -19,7 +20,8 @@ import {
 import {
   createLinkedTimeoutSignal,
   MAX_TTS_RESPONSE_BYTES,
-  validateTtsEndpointUrl,
+  type ValidatedTtsEndpointTarget,
+  validateTtsEndpointTarget,
   WEBSOCKET_ALLOWED_PROTOCOLS,
 } from '../security.ts'
 import type {
@@ -27,14 +29,28 @@ import type {
   TtsDriverRuntimeContext,
   TtsSynthesisRequest,
   TtsSynthesisResult,
-  TtsWebSocketFactory,
   TtsWebSocketLike,
 } from './types.ts'
 
-/** Default Microsoft Edge ReadAloud WebSocket endpoint URL. */
-export const DEFAULT_EDGE_TTS_ENDPOINT =
-  'wss://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1?TrustedClientToken=6A5AA1D4EAFF4E9FB37E23D68491D6F4'
+/** Built-in Microsoft Edge ReadAloud trusted client token. */
+export const EDGE_TRUSTED_CLIENT_TOKEN = '6A5AA1D4EAFF4E9FB37E23D68491D6F4'
 
+/** Current Microsoft Edge `Sec-MS-GEC-Version` handshake parameter value. */
+export const EDGE_SEC_MS_GEC_VERSION = '1-130.0.2849.68'
+
+/** Default Microsoft Edge ReadAloud WebSocket endpoint URL. */
+export const DEFAULT_EDGE_TTS_ENDPOINT = `wss://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1?TrustedClientToken=${EDGE_TRUSTED_CLIENT_TOKEN}`
+
+const DEFAULT_EDGE_TRUSTED_HOST = 'speech.platform.bing.com'
+const EDGE_SEC_MS_GEC_QUERY_KEY = 'Sec-MS-GEC'
+const EDGE_SEC_MS_GEC_VERSION_QUERY_KEY = 'Sec-MS-GEC-Version'
+const EDGE_MS_PER_SECOND = 1_000
+const WINDOWS_EPOCH_OFFSET_SECONDS = 11_644_473_600
+const EDGE_GEC_WINDOW_SECONDS = 300
+const WINDOWS_FILETIME_TICKS_PER_SECOND = 10_000_000n
+const EDGE_MUID_RANDOM_BYTES = 16
+const SHA256_ALGORITHM = 'sha256'
+const HEX_ENCODING = 'hex'
 const DEFAULT_EDGE_PITCH = '+0Hz'
 const DEFAULT_EDGE_VOLUME = '+0%'
 const DEFAULT_EDGE_ORIGIN = 'chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold'
@@ -52,6 +68,77 @@ const EDGE_OUTPUT_FORMAT_BY_AUDIO_FORMAT: Readonly<Record<TtsAudioFormat, string
   [TtsAudioFormat.MP3]: 'audio-24khz-48kbitrate-mono-mp3',
   [TtsAudioFormat.WAV]: 'riff-24khz-16bit-mono-pcm',
   [TtsAudioFormat.OGG]: 'ogg-24khz-16bit-mono-opus',
+}
+
+/**
+ * Compute the deterministic Microsoft Edge `Sec-MS-GEC` anti-abuse handshake token for a UTC timestamp.
+ *
+ * Converts Unix milliseconds to Windows file-time seconds (`+11644473600`), floors to the nearest
+ * 300-second window, converts to 100-nanosecond ticks (`* 1e7`), concatenates
+ * {@link EDGE_TRUSTED_CLIENT_TOKEN}, and returns the 64-character uppercase SHA-256 hex digest.
+ *
+ * @param nowMs - UTC epoch milliseconds (defaults to `Date.now()`).
+ * @returns Deterministic 64-character uppercase SHA-256 hex token.
+ */
+export function generateSecMsGecToken(nowMs: number = Date.now()): string {
+  const unixSeconds = Math.floor(nowMs / EDGE_MS_PER_SECOND)
+  const windowsSeconds = unixSeconds + WINDOWS_EPOCH_OFFSET_SECONDS
+  const remainder =
+    ((windowsSeconds % EDGE_GEC_WINDOW_SECONDS) + EDGE_GEC_WINDOW_SECONDS) % EDGE_GEC_WINDOW_SECONDS
+  const flooredSeconds = windowsSeconds - remainder
+  const ticksText = (BigInt(flooredSeconds) * WINDOWS_FILETIME_TICKS_PER_SECOND).toString()
+  return createHash(SHA256_ALGORITHM)
+    .update(`${ticksText}${EDGE_TRUSTED_CLIENT_TOKEN}`, 'utf8')
+    .digest(HEX_ENCODING)
+    .toUpperCase()
+}
+
+/**
+ * Append `Sec-MS-GEC` and `Sec-MS-GEC-Version` query parameters to an Edge-TTS WebSocket URL when
+ * targeting the default Microsoft Edge endpoint (or when explicitly enabled via `shouldAttachSecMsGec`).
+ *
+ * @param validatedUrl - SSRF-validated WebSocket {@link URL}.
+ * @param options - Optional clock timestamp and explicit toggle overriding default endpoint detection.
+ * @returns Final WebSocket handshake URL string.
+ */
+export function buildEdgeTtsHandshakeUrl(
+  validatedUrl: URL,
+  options?: {
+    readonly nowMs?: number
+    readonly shouldAttachSecMsGec?: boolean
+  },
+): string {
+  const isMicrosoftEndpoint = validatedUrl.hostname.toLowerCase() === DEFAULT_EDGE_TRUSTED_HOST
+  const shouldAttach = options?.shouldAttachSecMsGec ?? isMicrosoftEndpoint
+  if (!shouldAttach) return validatedUrl.href
+
+  const handshakeUrl = new URL(validatedUrl.href)
+  if (!handshakeUrl.searchParams.has(EDGE_SEC_MS_GEC_QUERY_KEY)) {
+    handshakeUrl.searchParams.set(EDGE_SEC_MS_GEC_QUERY_KEY, generateSecMsGecToken(options?.nowMs))
+  }
+  if (!handshakeUrl.searchParams.has(EDGE_SEC_MS_GEC_VERSION_QUERY_KEY)) {
+    handshakeUrl.searchParams.set(EDGE_SEC_MS_GEC_VERSION_QUERY_KEY, EDGE_SEC_MS_GEC_VERSION)
+  }
+  return handshakeUrl.href
+}
+
+function generateEdgeMuidCookieHeader(): string {
+  const muidHex = randomBytes(EDGE_MUID_RANDOM_BYTES).toString(HEX_ENCODING).toUpperCase()
+  return `muid=${muidHex}`
+}
+
+function createPinnedWsLookup(pinnedAddress: string, family: 4 | 6): LookupFunction {
+  return (_hostname, lookupOptions, callback) => {
+    const isAllRequested =
+      typeof lookupOptions === 'object' && lookupOptions !== null && Boolean(lookupOptions.all)
+    process.nextTick(() => {
+      if (isAllRequested) {
+        callback(null, [{ address: pinnedAddress, family }])
+        return
+      }
+      callback(null, pinnedAddress, family)
+    })
+  }
 }
 
 /**
@@ -199,10 +286,19 @@ function bindWsListener(
 
 function createDefaultEdgeWebSocket(
   url: string,
-  options: { readonly headers?: Readonly<Record<string, string>> },
+  options: {
+    readonly headers?: Readonly<Record<string, string>>
+    readonly pinnedTarget?: ValidatedTtsEndpointTarget
+  },
 ): TtsWebSocketLike {
+  const pinnedLookup =
+    options.pinnedTarget?.pinnedAddress !== undefined && options.pinnedTarget.family !== undefined
+      ? createPinnedWsLookup(options.pinnedTarget.pinnedAddress, options.pinnedTarget.family)
+      : undefined
   const socket = new WebSocket(url, {
     headers: options.headers ? { ...options.headers } : undefined,
+    followRedirects: false,
+    ...(pinnedLookup !== undefined ? { lookup: pinnedLookup } : {}),
   })
   return {
     send: (data) => socket.send(data),
@@ -387,13 +483,13 @@ function streamEdgeTtsAudio(params: {
   })
 }
 
-async function resolveValidatedEdgeUrl(
+async function resolveValidatedEdgeTarget(
   endpoint: string,
   runtime: TtsDriverRuntimeContext,
   signal: AbortSignal,
-): Promise<URL> {
+): Promise<ValidatedTtsEndpointTarget> {
   const rawEndpoint = endpoint.trim().length > 0 ? endpoint.trim() : DEFAULT_EDGE_TTS_ENDPOINT
-  return validateTtsEndpointUrl(
+  return validateTtsEndpointTarget(
     rawEndpoint,
     { ...runtime.ssrfPolicy, allowedProtocols: WEBSOCKET_ALLOWED_PROTOCOLS },
     { shouldResolveDns: true, dnsLookup: runtime.dnsLookup, signal },
@@ -416,16 +512,21 @@ export const edgeTtsDriver: TtsDriver = {
     runtime: TtsDriverRuntimeContext,
   ): Promise<TtsSynthesisResult> {
     const config = EdgeTtsChannelConfigSchema.parse(request.parsedConfig)
-    const validatedUrl = await resolveValidatedEdgeUrl(
+    const validatedTarget = await resolveValidatedEdgeTarget(
       request.channel.endpoint,
       runtime,
       request.signal,
     )
+    const nowMs = runtime.now !== undefined ? runtime.now() : Date.now()
+    const handshakeUrl = buildEdgeTtsHandshakeUrl(validatedTarget.url, {
+      nowMs,
+      shouldAttachSecMsGec: config.shouldAttachSecMsGec,
+    })
 
     const voice = request.voice || config.voice
     const frames = buildEdgeTtsFrames({
       requestId: randomUUID().replaceAll('-', ''),
-      timestampUtc: new Date().toUTCString(),
+      timestampUtc: new Date(nowMs).toUTCString(),
       voice,
       rate: config.rate ?? formatEdgeRateFromSpeed(request.speed),
       pitch: config.pitch ?? DEFAULT_EDGE_PITCH,
@@ -434,11 +535,18 @@ export const edgeTtsDriver: TtsDriver = {
       text: request.text,
     })
 
-    const createWebSocket: TtsWebSocketFactory =
-      runtime.createWebSocket ?? createDefaultEdgeWebSocket
-    const socket = createWebSocket(validatedUrl.href, {
-      headers: { Origin: DEFAULT_EDGE_ORIGIN, 'User-Agent': DEFAULT_EDGE_USER_AGENT },
-    })
+    const handshakeHeaders = {
+      Origin: DEFAULT_EDGE_ORIGIN,
+      'User-Agent': DEFAULT_EDGE_USER_AGENT,
+      Cookie: generateEdgeMuidCookieHeader(),
+    }
+    const socket =
+      runtime.createWebSocket !== undefined
+        ? runtime.createWebSocket(handshakeUrl, { headers: handshakeHeaders })
+        : createDefaultEdgeWebSocket(handshakeUrl, {
+            headers: handshakeHeaders,
+            pinnedTarget: validatedTarget,
+          })
 
     const audioBytes = await streamEdgeTtsAudio({
       socket,

@@ -1,4 +1,5 @@
-import { mkdtemp, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises'
+import { realpathSync } from 'node:fs'
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { ElysiaError } from '@elysia-ai/kernel'
@@ -312,5 +313,33 @@ describe('TtsDiskCache (SHA-256 atomic writes, path containment, and LRU evictio
     const diskFiles = await readdir(cacheDir)
     expect(diskFiles.length).toBe(MAX_ENTRIES_TWO)
     expect(diskFiles.every((name) => !name.endsWith('.tmp'))).toBe(true)
+  })
+
+  it('canonicalizes symlinked cache directories via realpathSync so file paths match plugin-audio', async () => {
+    const baseDir = await createTempCacheDir()
+    const realTargetDir = path.join(baseDir, 'real-cache-root')
+    const linkDir = path.join(baseDir, 'link-cache-root')
+    await mkdir(realTargetDir, { recursive: true })
+    await symlink(realTargetDir, linkDir, process.platform === 'win32' ? 'junction' : 'dir')
+
+    const canonicalRealRoot = realpathSync(realTargetDir)
+    const nestedViaLink = path.join(linkDir, 'tts')
+    const cache = new TtsDiskCache({ cacheDir: nestedViaLink })
+    await cache.init()
+
+    const expectedCanonicalDir = path.join(canonicalRealRoot, 'tts')
+    expect(cache.directory).toBe(expectedCanonicalDir)
+
+    const cacheKey = computeTtsCacheKey({
+      channelId: 'ch-sym',
+      revision: 1,
+      voice: 'v',
+      format: TtsAudioFormat.WAV,
+      speed: 1,
+      text: 'symlink canonical test',
+    })
+    const savedPath = await cache.put(cacheKey, TtsAudioFormat.WAV, makeBytes(32, FILL_BYTE_A))
+    expect(savedPath).toBe(path.join(expectedCanonicalDir, `${cacheKey}.wav`))
+    expect(resolveSafeCacheFilePath(nestedViaLink, cacheKey, TtsAudioFormat.WAV)).toBe(savedPath)
   })
 })
