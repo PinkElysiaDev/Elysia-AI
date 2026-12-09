@@ -3,13 +3,42 @@ import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import {
+  AgentEventName,
+  AgentService,
+  LlmService,
+  SandboxMode,
+  ToolRiskLevel,
+} from '@elysia-ai/agent'
+import { BotAgentFusionService } from '@elysia-ai/bot-agent'
 import { CORE_TABLE_NAMES, createSqliteConnection } from '@elysia-ai/database'
-import { ConfigErrorCode } from '@elysia-ai/kernel'
+import {
+  ConfigErrorCode,
+  type Context,
+  createKernel,
+  type KernelHandle,
+  LogLevel,
+} from '@elysia-ai/kernel'
+import {
+  Bot,
+  type BotCapabilities,
+  type ChannelTarget,
+  type Element,
+  ElementType,
+  type Fragment,
+  LoginStatus,
+  type MessageEncoder,
+  type SendOptions,
+  type SendResult,
+} from '@elysia-ai/protocol'
 import { afterEach, describe, expect, it } from 'vitest'
 import { CLI_PACKAGE_NAME, CLI_VERSION, formatCliHelp, runCli } from '../src/bin.ts'
 import {
+  attachProcessErrorHandlers,
   attachProcessShutdownHandlers,
+  buildCoreBusinessMountPlan,
   parseWorkerArgs,
+  runWorkerProcess,
   startWorkerBootstrap,
 } from '../src/bootstrap.ts'
 import { runConfigValidateCommand } from '../src/commands/config-validate.ts'
@@ -39,6 +68,64 @@ const CUSTOM_SHUTDOWN_DEADLINE_MS = 5_000
 const JSON_INDENT_SPACES = 2
 const ADMIN_TOKEN_SECRET_REF = `\${secret:webui.admin_token}`
 const MISSING_SECRET_REF = `\${secret:missing.token}`
+const CUSTOM_PROD_SECRET = 'custom-prod-secret-9999'
+const CUSTOM_AGENT_MODEL = 'openai/gpt-5-mini'
+const CUSTOM_MAX_STEPS = 12
+const CUSTOM_MAX_CONCURRENT = 3
+const CUSTOM_APPROVAL_TIMEOUT_MS = 45_000
+const TEST_BOT_CAPABILITIES: BotCapabilities = Object.freeze({
+  streamingEdit: false,
+  minEditIntervalMs: null,
+  nativeQuote: true,
+  nativeThread: false,
+  nativeButtons: true,
+  nativeMarkdown: false,
+  maxTextLength: 4_000,
+  safeChunkLength: 1_500,
+  recommendedRatePerSec: 10,
+})
+
+class CaptureApprovalBot extends Bot {
+  readonly platform = 'onebot'
+  readonly botId = 'bot-prod'
+  readonly capabilities = TEST_BOT_CAPABILITIES
+  readonly sentPayloads: Array<{ readonly target: ChannelTarget; readonly content: Fragment }> = []
+
+  constructor(ctx: Context) {
+    super(ctx)
+  }
+
+  override createEncoder(): MessageEncoder {
+    throw new Error('createEncoder is not used when sendMessage is overridden')
+  }
+
+  override async sendMessage(
+    target: ChannelTarget,
+    content: Fragment,
+    _options?: SendOptions,
+  ): Promise<SendResult> {
+    this.sentPayloads.push({ target, content })
+    return {
+      cancelled: false,
+      messageIds: [`prod-card-${String(this.sentPayloads.length)}`],
+      chunksSent: 1,
+    }
+  }
+}
+
+function renderFragmentText(content: Fragment): string {
+  if (typeof content === 'string') return content
+  if (!Array.isArray(content)) return JSON.stringify(content)
+  return content
+    .map((item) => {
+      const element = item as Element
+      if (element.type === ElementType.TEXT) {
+        return String((element.attrs as { readonly content?: string }).content ?? '')
+      }
+      return JSON.stringify(element)
+    })
+    .join('\n')
+}
 
 interface CapturedCliOutput {
   readonly stdout: string[]
@@ -518,5 +605,380 @@ describe('M1 Worker Bootstrap, Comment-Preserving Patch Audit & Node 24 Direct R
         await degradedRuntime.shutdown()
       }
     }
+  })
+
+  it('wires kernel.redactor and snapshot.agent config into production AgentService and BotAgentFusionService', async () => {
+    const tempRoot = await createTempDir()
+    const deployDir = path.join(tempRoot, 'worker-redactor-wiring')
+    const initResult = await runInitCommand({
+      targetDir: deployDir,
+      writeStdout: () => {},
+      writeStderr: () => {},
+    })
+    expect(initResult.exitCode).toBe(ExitCode.OK)
+
+    const rawConfig = await fs.readFile(initResult.configPath, 'utf8')
+    const patchedConfig = rawConfig
+      .replace('"anthropic/claude-sonnet-4-5"', `"${CUSTOM_AGENT_MODEL}"`)
+      .replace('"maxStepsPerTurn": 24', `"maxStepsPerTurn": ${String(CUSTOM_MAX_STEPS)}`)
+      .replace('"maxConcurrentTurns": 8', `"maxConcurrentTurns": ${String(CUSTOM_MAX_CONCURRENT)}`)
+      .replace(
+        '"approvalTimeoutMs": 300000',
+        `"approvalTimeoutMs": ${String(CUSTOM_APPROVAL_TIMEOUT_MS)}`,
+      )
+    await fs.writeFile(initResult.configPath, patchedConfig, 'utf8')
+
+    const logChunks: string[] = []
+    const runtime = await startWorkerBootstrap({
+      configPath: initResult.configPath,
+      webuiPort: EPHEMERAL_WEBUI_PORT,
+      auditGraceMs: ZERO_GRACE_MS,
+      logDestination: {
+        write(chunk: string): void {
+          logChunks.push(chunk)
+        },
+      },
+    })
+
+    try {
+      expect(runtime.agent).toBeDefined()
+      expect(runtime.fusion).toBeDefined()
+      expect(runtime.protocol).toBeDefined()
+
+      const rawSecretsFile = JSON.parse(await fs.readFile(initResult.secretsPath, 'utf8')) as {
+        readonly secrets: Record<string, string>
+      }
+      const configAdminSecret = rawSecretsFile.secrets['webui.admin_token'] as string
+      expect(configAdminSecret.length).toBeGreaterThan(0)
+
+      const captureBot = new CaptureApprovalBot(runtime.kernel.root)
+      captureBot.setStatus(LoginStatus.ONLINE)
+      const disposeBot = runtime.protocol?.registerBot(captureBot)
+
+      const session = await runtime.agent?.createSession({
+        conversationKey: 'ch:onebot:bot-prod:group-prod',
+        platform: 'onebot',
+        botId: 'bot-prod',
+        channelId: 'group-prod',
+      })
+      expect(session?.modelId).toBe(CUSTOM_AGENT_MODEL)
+
+      // L0 hot-read patch of agent.defaultModel must still take effect live on AgentService.
+      await runtime.config.patch({
+        expectedRev: runtime.config.getSnapshot().rev,
+        actor: 'cli:test',
+        summary: 'hot-update defaultModel',
+        edits: [{ path: ['agent', 'defaultModel'], value: 'anthropic/claude-haiku-4-5' }],
+      })
+      const hotReloadedSession = await runtime.agent?.createSession({
+        conversationKey: 'ch:onebot:bot-prod:group-hot',
+        platform: 'onebot',
+        botId: 'bot-prod',
+        channelId: 'group-hot',
+      })
+      expect(hotReloadedSession?.modelId).toBe('anthropic/claude-haiku-4-5')
+
+      // Register a runtime custom secret directly on kernel.redactor (after L0 config.patch replaceAll).
+      runtime.kernel.redactor.register(CUSTOM_PROD_SECRET)
+
+      // 1) Real ApprovalBroker flow proves AgentService -> ApprovalBroker holds kernel.redactor
+      //    (scrubbing both secrets.json values and dynamically registered runtime secrets).
+      const ticket = await runtime.agent?.approvals.createApproval({
+        sessionId: session?.id as string,
+        turnId: '0196f8a2-7c12-7000-8000-000000009001',
+        toolCallId: 'call-prod-redact-1',
+        toolName: 'shell.exec',
+        normalizedArgs: {
+          command: `deploy --secret ${CUSTOM_PROD_SECRET} --admin ${configAdminSecret} --auth "Bearer prod-bearer-9999"`,
+          dsn: 'postgres://u:p@db.prod.local:5432/elysia',
+        },
+        riskLevel: ToolRiskLevel.HIGH,
+        requestedByUserId: null,
+        justification: `Deploying with ${CUSTOM_PROD_SECRET} and ${configAdminSecret}`,
+      })
+      await runtime.fusion?.getApprovalRouter()?.flushPendingTasks()
+
+      expect(ticket?.normalizedArgsJson).not.toContain(CUSTOM_PROD_SECRET)
+      expect(ticket?.normalizedArgsJson).not.toContain(configAdminSecret)
+      expect(ticket?.normalizedArgsJson).not.toContain('prod-bearer-9999')
+      expect(ticket?.normalizedArgsJson).not.toContain('postgres://u:p@')
+      expect(ticket?.expiresAt).toBe((ticket?.createdAt ?? 0) + CUSTOM_APPROVAL_TIMEOUT_MS)
+
+      const rawApprovalRow = await runtime.db?.kysely
+        .selectFrom('agent_approvals')
+        .select(['normalized_args_json'])
+        .where('id', '=', ticket?.id as string)
+        .executeTakeFirst()
+      expect(rawApprovalRow?.normalized_args_json).not.toContain(CUSTOM_PROD_SECRET)
+      expect(rawApprovalRow?.normalized_args_json).not.toContain(configAdminSecret)
+
+      // 2) Direct approval-requested event proves BotAgentFusionService/ApprovalRouter itself holds kernel.redactor.
+      runtime.kernel.root.events.emit(AgentEventName.APPROVAL_REQUESTED, {
+        approvalId: 'direct-fusion-card-1',
+        sessionId: session?.id as string,
+        turnId: '0196f8a2-7c12-7000-8000-000000009002',
+        toolCallId: 'call-prod-redact-2',
+        toolName: 'http.post',
+        normalizedArgs: {
+          rawPayload: `unredacted-upstream-${CUSTOM_PROD_SECRET}-${configAdminSecret}`,
+        },
+        riskLevel: ToolRiskLevel.HIGH,
+        requestedByUserId: null,
+        justification: `Direct event containing ${CUSTOM_PROD_SECRET}`,
+        expiresAt: Date.now() + CUSTOM_APPROVAL_TIMEOUT_MS,
+        createdAt: Date.now(),
+      })
+      await runtime.fusion?.getApprovalRouter()?.flushPendingTasks()
+
+      expect(captureBot.sentPayloads).toHaveLength(2)
+      for (const sent of captureBot.sentPayloads) {
+        const rendered = renderFragmentText(sent.content)
+        expect(rendered).not.toContain(CUSTOM_PROD_SECRET)
+        expect(rendered).not.toContain(configAdminSecret)
+        expect(rendered).toContain('***')
+      }
+
+      // 3) Kernel logs and ring buffer scrub the registered secret.
+      runtime.kernel.root
+        .logger('cli:test')
+        .error({ leaked: CUSTOM_PROD_SECRET }, `failed with ${CUSTOM_PROD_SECRET}`)
+      const joinedLogs = logChunks.join('\n')
+      expect(joinedLogs).not.toContain(CUSTOM_PROD_SECRET)
+      const bufferedEntries = runtime.kernel.logBuffer.queryAfter(0).items
+      const errorEntry = bufferedEntries.find((entry) => entry.scope === 'cli:test')
+      expect(errorEntry?.message).not.toContain(CUSTOM_PROD_SECRET)
+      expect(errorEntry?.message).toContain('***')
+
+      disposeBot?.()
+    } finally {
+      if (!runtime.kernel.isShuttingDown()) {
+        await runtime.shutdown()
+      }
+    }
+  })
+
+  it('builds forward-compatible LlmService, sandboxed AgentService, and BotAgentFusionService mount specs', async () => {
+    const tempRoot = await createTempDir()
+    const kernel = createKernel({
+      rootDir: tempRoot,
+      logLevel: LogLevel.ERROR,
+      logDestination: { write: () => {} },
+    })
+
+    try {
+      const fakeSnapshot = {
+        schemaVersion: 1 as const,
+        runtime: {},
+        database: {},
+        webui: {},
+        agent: {
+          defaultModel: CUSTOM_AGENT_MODEL,
+          maxStepsPerTurn: CUSTOM_MAX_STEPS,
+          maxConcurrentTurns: CUSTOM_MAX_CONCURRENT,
+          defaultTemperature: 0.5,
+          approvalTimeoutMs: CUSTOM_APPROVAL_TIMEOUT_MS,
+          llmTransientMaxRetries: 4,
+          retryBaseDelayMs: 250,
+          toolsSecurity: {
+            approvalSweepIntervalMs: 2_500,
+            autoApproveLowRiskReadOnly: false,
+            sandbox: {
+              mode: SandboxMode.WORKSPACE_WRITE as SandboxMode,
+              allowNetwork: false,
+              deniedPaths: ['data/secrets.json'],
+            },
+          },
+        },
+        fusion: {
+          coalesce: { enabled: false },
+        },
+        entries: [],
+      }
+
+      Object.defineProperty(kernel.root, 'config', {
+        value: {
+          getSnapshot: () => ({ data: fakeSnapshot }),
+        },
+        configurable: true,
+      })
+
+      const plan = await buildCoreBusinessMountPlan(kernel as KernelHandle, tempRoot)
+      const llmSpec = plan.find((spec) => spec.plugin === (LlmService as unknown))
+      const agentSpec = plan.find((spec) => spec.plugin === (AgentService as unknown))
+      const fusionSpec = plan.find((spec) => spec.plugin === (BotAgentFusionService as unknown))
+
+      expect(llmSpec?.config).toMatchObject({
+        defaultMaxRetries: 4,
+        retryBaseDelayMs: 250,
+      })
+      expect(agentSpec?.config).toMatchObject({
+        workspaceRoot: tempRoot,
+        redactor: kernel.redactor,
+        approvalTimeoutMs: CUSTOM_APPROVAL_TIMEOUT_MS,
+        approvalSweepIntervalMs: 2_500,
+        isAutoApproveLowRiskReadOnly: false,
+        sandboxMode: SandboxMode.WORKSPACE_WRITE,
+      })
+      expect(agentSpec?.config?.sandboxBackend).toBeDefined()
+      expect(agentSpec?.config?.loopConfig).toMatchObject({
+        defaultModel: CUSTOM_AGENT_MODEL,
+        maxStepsPerTurn: CUSTOM_MAX_STEPS,
+        maxConcurrentTurns: CUSTOM_MAX_CONCURRENT,
+      })
+      expect(fusionSpec?.config).toMatchObject({
+        redactor: kernel.redactor,
+        config: { coalesce: { enabled: false } },
+      })
+
+      // When sandbox mode is explicitly 'off', no OS sandbox backend should be instantiated.
+      fakeSnapshot.agent.toolsSecurity.sandbox.mode = SandboxMode.OFF
+      const offPlan = await buildCoreBusinessMountPlan(kernel as KernelHandle, tempRoot)
+      const offAgentSpec = offPlan.find((spec) => spec.plugin === (AgentService as unknown))
+      expect(offAgentSpec?.config?.sandboxMode).toBe(SandboxMode.OFF)
+      expect(offAgentSpec?.config?.sandboxBackend).toBeUndefined()
+    } finally {
+      await kernel.shutdown()
+    }
+  })
+
+  it('registers redacted process error guards and disposes all listeners cleanly without leaks', async () => {
+    const initialUncaughtCount = process.listenerCount('uncaughtException')
+    const initialRejectionCount = process.listenerCount('unhandledRejection')
+
+    const tempRoot = await createTempDir()
+    const logChunks: string[] = []
+    const kernel = createKernel({
+      rootDir: tempRoot,
+      logLevel: LogLevel.INFO,
+      logDestination: {
+        write(chunk: string): void {
+          logChunks.push(chunk)
+        },
+      },
+    })
+    kernel.redactor.register(CUSTOM_PROD_SECRET)
+
+    const fatalEvents: Array<{ readonly source: string; readonly redactedMessage: string }> = []
+    const disposeGuards = attachProcessErrorHandlers({
+      getKernel: () => kernel,
+      onFatalError(event) {
+        fatalEvents.push({ source: event.source, redactedMessage: event.redactedMessage })
+      },
+    })
+
+    try {
+      expect(process.listenerCount('uncaughtException')).toBe(initialUncaughtCount + 1)
+      expect(process.listenerCount('unhandledRejection')).toBe(initialRejectionCount + 1)
+
+      const listeners = process.listeners('unhandledRejection')
+      const registeredRejectionHandler = listeners[listeners.length - 1] as
+        | ((reason: unknown, promise: Promise<unknown>) => void)
+        | undefined
+      expect(registeredRejectionHandler).toBeDefined()
+
+      registeredRejectionHandler?.(
+        new Error(
+          `Crash leaking ${CUSTOM_PROD_SECRET} sk-ant-api03-crash-999999 Bearer crash-bearer-888`,
+        ),
+        Promise.resolve(),
+      )
+
+      expect(fatalEvents).toHaveLength(1)
+      expect(fatalEvents[0]?.source).toBe('unhandledRejection')
+      expect(fatalEvents[0]?.redactedMessage).not.toContain(CUSTOM_PROD_SECRET)
+      expect(fatalEvents[0]?.redactedMessage).not.toContain('sk-ant-api03-crash-999999')
+      expect(fatalEvents[0]?.redactedMessage).not.toContain('crash-bearer-888')
+
+      const fatalLogOutput = logChunks.join('\n')
+      expect(fatalLogOutput).not.toContain(CUSTOM_PROD_SECRET)
+      expect(fatalLogOutput).not.toContain('sk-ant-api03-crash-999999')
+      expect(fatalLogOutput).not.toContain('crash-bearer-888')
+      expect(fatalLogOutput).toContain('***')
+    } finally {
+      disposeGuards()
+      disposeGuards()
+      await kernel.shutdown()
+    }
+
+    expect(process.listenerCount('uncaughtException')).toBe(initialUncaughtCount)
+    expect(process.listenerCount('unhandledRejection')).toBe(initialRejectionCount)
+
+    // Verify runWorkerProcess cleans up all process error/signal listeners on exit.
+    const deployDir = path.join(tempRoot, 'worker-run-cleanup')
+    const initResult = await runInitCommand({
+      targetDir: deployDir,
+      writeStdout: () => {},
+      writeStderr: () => {},
+    })
+    expect(initResult.exitCode).toBe(ExitCode.OK)
+
+    const beforeSigint = process.listenerCount('SIGINT')
+    const workerExitCode = await runWorkerProcess(
+      [
+        '--config',
+        initResult.configPath,
+        '--port',
+        String(EPHEMERAL_WEBUI_PORT),
+        '--audit-grace-ms',
+        String(ZERO_GRACE_MS),
+      ],
+      {
+        cwd: deployDir,
+        logDestination: { write(): void {} },
+        writeStdout: () => {},
+        writeStderr: () => {},
+        onRuntimeReady() {
+          queueMicrotask(() => {
+            process.emit('SIGINT', 'SIGINT')
+          })
+          return undefined
+        },
+      },
+    )
+    expect(workerExitCode).toBe(ExitCode.OK)
+    expect(process.listenerCount('SIGINT')).toBe(beforeSigint)
+    expect(process.listenerCount('uncaughtException')).toBe(initialUncaughtCount)
+    expect(process.listenerCount('unhandledRejection')).toBe(initialRejectionCount)
+
+    // Verify fatal unhandledRejection inside runWorkerProcess redacts logs, shuts down, returns 1, and cleans up.
+    const fatalLogChunks: string[] = []
+    const fatalExitCode = await runWorkerProcess(
+      [
+        '--config',
+        initResult.configPath,
+        '--port',
+        String(EPHEMERAL_WEBUI_PORT),
+        '--audit-grace-ms',
+        String(ZERO_GRACE_MS),
+      ],
+      {
+        cwd: deployDir,
+        logDestination: {
+          write(chunk: string): void {
+            fatalLogChunks.push(chunk)
+          },
+        },
+        writeStdout: () => {},
+        writeStderr: () => {},
+        onRuntimeReady(liveRuntime) {
+          liveRuntime.kernel.redactor.register(CUSTOM_PROD_SECRET)
+          queueMicrotask(() => {
+            const currentListeners = process.listeners('unhandledRejection')
+            const guard = currentListeners[currentListeners.length - 1] as
+              | ((reason: unknown, promise: Promise<unknown>) => void)
+              | undefined
+            guard?.(new Error(`Fatal worker boom ${CUSTOM_PROD_SECRET}`), Promise.resolve())
+          })
+          return undefined
+        },
+      },
+    )
+    expect(fatalExitCode).toBe(ExitCode.FATAL_STARTUP)
+    const workerFatalLogs = fatalLogChunks.join('\n')
+    expect(workerFatalLogs).not.toContain(CUSTOM_PROD_SECRET)
+    expect(workerFatalLogs).toContain('***')
+    expect(process.listenerCount('SIGINT')).toBe(beforeSigint)
+    expect(process.listenerCount('uncaughtException')).toBe(initialUncaughtCount)
+    expect(process.listenerCount('unhandledRejection')).toBe(initialRejectionCount)
   })
 })

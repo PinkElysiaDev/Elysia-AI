@@ -1,26 +1,44 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import { AgentService, LlmService } from '@elysia-ai/agent'
-import { BotAgentFusionService } from '@elysia-ai/bot-agent'
+import {
+  type AgentLoopConfig,
+  AgentService,
+  type AgentServiceOptions,
+  createSandboxBackend,
+  LlmService,
+  type LlmServiceOptions,
+  SandboxMode,
+  type SandboxPolicy,
+} from '@elysia-ai/agent'
+import {
+  type BotAgentFusionConfigInput,
+  BotAgentFusionService,
+  type BotAgentFusionServiceOptions,
+} from '@elysia-ai/bot-agent'
 import { DatabaseService } from '@elysia-ai/database'
 import {
   type Awaitable,
   type BootstrapResult,
   bootstrapKernel,
   type ConfigService,
+  createSecretRedactor,
+  type ElysiaRootConfig,
   type FiberHandle,
+  isPlainRecord,
   type KernelHandle,
   type KernelPlugin,
   type LoaderService,
   type LogDestinationStream,
   type LogLevel,
   RootChildGroup,
+  type SecretRedactor,
   type ShutdownOptions,
   ShutdownReason,
   type ShutdownReport,
   type StartupStage,
   shutdownKernel,
+  VALUE_REDACTED_MARKER,
 } from '@elysia-ai/kernel'
 import { ProtocolService } from '@elysia-ai/protocol'
 import {
@@ -58,6 +76,7 @@ import {
   WorkerIpcMessageType,
 } from './ipc.ts'
 
+const CONFIG_SERVICE_KEY = 'config' as const
 const WEBUI_SERVICE_KEY = 'webui' as const
 const DB_SERVICE_KEY = 'db' as const
 const PROTOCOL_SERVICE_KEY = 'protocol' as const
@@ -77,13 +96,41 @@ const FATAL_STARTUP_CODE = 'WORKER_FATAL_STARTUP' as const
 const SIGNAL_SIGINT = 'SIGINT' as const
 const SIGNAL_SIGTERM = 'SIGTERM' as const
 const PROCESS_MESSAGE_EVENT = 'message' as const
+const PROCESS_UNCAUGHT_EXCEPTION_EVENT = 'uncaughtException' as const
+const PROCESS_UNHANDLED_REJECTION_EVENT = 'unhandledRejection' as const
+const FATAL_EXIT_FORCE_TIMEOUT_MS = 3_000
+const TEST_NODE_ENV = 'test' as const
 const CLI_ARG_OFFSET = 2
 const MIN_CLI_PORT = 0
 const MAX_CLI_PORT = 65_535
 const NON_NEGATIVE_INT_PATTERN = /^\d+$/
+const INLINE_KEY_VALUE_SECRET_PATTERN =
+  /\b((?:api[-_]?key|access[-_]?token|auth[-_]?token|secret|password|passwd|token)\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;'"<>]+)/gi
+const SK_TOKEN_PATTERN = /\bsk-[A-Za-z0-9_-]{8,}(?![A-Za-z0-9_-])/g
 const BOOTSTRAP_ENTRY_BASENAMES: ReadonlySet<string> = new Set(['bootstrap.ts', 'bootstrap.js'])
 const WEBUI_CLIENT_INDEX_FILENAME = 'index.html'
 const WORKSPACE_WEBUI_CLIENT_DIST_RELATIVE_PATH = '../../../packages/webui-client/dist'
+const AGENT_LOOP_NON_NEG_INT_KEYS = [
+  'maxAutoContinuations',
+  'maxReactiveCompactsPerTurn',
+  'maxStopHookRetries',
+  'llmTransientMaxRetries',
+] as const
+const AGENT_LOOP_POS_INT_KEYS = [
+  'llmRequestTimeoutMs',
+  'maxQueuedSessions',
+  'shutdownGraceMs',
+] as const
+const AGENT_SUBCONFIG_ALIASES: readonly (readonly [string, string])[] = [
+  ['spillConfig', 'spill'],
+  ['compactionConfig', 'compaction'],
+  ['memoryConfig', 'memory'],
+  ['extractionConfig', 'extraction'],
+  ['dreamConfig', 'dream'],
+  ['skillsConfig', 'skills'],
+  ['mcpConfig', 'mcp'],
+  ['subagentsConfig', 'subagents'],
+]
 
 /**
  * Options accepted by {@link startWorkerBootstrap}.
@@ -218,6 +265,54 @@ export interface RunWorkerProcessOptions extends CliOutputOptions {
   ) => Awaitable<(() => void) | undefined>
   /** Optional handler invoked on `supervisor:dev-change` IPC notifications. */
   readonly onDevChange?: (message: SupervisorDevChangeIpcMessage) => void
+  /**
+   * Whether uncaught process errors should call `process.exit(1)` after controlled shutdown
+   * (defaults to `true` in production Worker processes and `false` under Vitest / `NODE_ENV=test`).
+   */
+  readonly shouldExitOnFatalError?: boolean
+}
+
+/**
+ * Origin process event handled by {@link attachProcessErrorHandlers}.
+ */
+export type ProcessFatalErrorSource =
+  | typeof PROCESS_UNCAUGHT_EXCEPTION_EVENT
+  | typeof PROCESS_UNHANDLED_REJECTION_EVENT
+
+/**
+ * Redacted fatal error summary passed to {@link ProcessErrorGuardOptions.onFatalError}.
+ */
+export interface ProcessFatalErrorEvent {
+  /** Process event (`'uncaughtException'` or `'unhandledRejection'`). */
+  readonly source: ProcessFatalErrorSource
+  /** Secret-redacted summary text safe for logs and stderr. */
+  readonly redactedMessage: string
+  /** Deep-redacted structured error payload safe for logging. */
+  readonly redactedError: unknown
+}
+
+/**
+ * Options configuring {@link attachProcessErrorHandlers}.
+ */
+export interface ProcessErrorGuardOptions {
+  /** Callback returning the active {@link KernelHandle} once booted, or `null` beforehand. */
+  readonly getKernel: () => KernelHandle | null
+  /** Optional fallback {@link SecretRedactor} used before a kernel instance exists. */
+  readonly fallbackRedactor?: SecretRedactor
+  /** Optional stderr writer used when kernel logging is unavailable or throws. */
+  readonly writeStderr?: (line: string) => void
+  /** Optional single-shot callback invoked after fatal logging to trigger controlled exit. */
+  readonly onFatalError?: (event: ProcessFatalErrorEvent) => void
+}
+
+/**
+ * Single core business service plugin and configuration specification assembled for P4 mount.
+ */
+export interface BusinessServiceMountSpec {
+  /** Cordis service plugin constructor or definition mounted under `RootChildGroup.BUSINESS`. */
+  readonly plugin: KernelPlugin<Record<string, unknown>>
+  /** Optional validated configuration payload injected into the mounted service. */
+  readonly config?: Record<string, unknown>
 }
 
 function resolveCanonicalPath(filePath: string): string {
@@ -444,12 +539,363 @@ function createDatabaseCoordinator(
   return { mount, reload }
 }
 
-interface BusinessServiceMountSpec {
-  readonly plugin: KernelPlugin<Record<string, unknown>>
-  readonly config?: Record<string, unknown>
+function readNestedRecord(
+  source: object | undefined,
+  key: string,
+): Readonly<Record<string, unknown>> | undefined {
+  if (source === undefined) return undefined
+  const candidate: unknown = Reflect.get(source, key)
+  return isPlainRecord(candidate) ? candidate : undefined
 }
 
-function buildCoreBusinessMountPlan(rootDir: string): readonly BusinessServiceMountSpec[] {
+function readOptionalFiniteNumber(
+  source: Readonly<Record<string, unknown>> | undefined,
+  key: string,
+): number | undefined {
+  const value = source?.[key]
+  return typeof value === 'number' && Number.isFinite(value) ? value : undefined
+}
+
+function readOptionalNonNegativeInt(
+  source: Readonly<Record<string, unknown>> | undefined,
+  key: string,
+): number | undefined {
+  const value = readOptionalFiniteNumber(source, key)
+  return value !== undefined && Number.isInteger(value) && value >= 0 ? value : undefined
+}
+
+function readOptionalPositiveInt(
+  source: Readonly<Record<string, unknown>> | undefined,
+  key: string,
+): number | undefined {
+  const value = readOptionalNonNegativeInt(source, key)
+  return value !== undefined && value >= 1 ? value : undefined
+}
+
+function readOptionalBoolean(
+  source: Readonly<Record<string, unknown>> | undefined,
+  key: string,
+): boolean | undefined {
+  const value = source?.[key]
+  return typeof value === 'boolean' ? value : undefined
+}
+
+function readOptionalNonEmptyString(
+  source: Readonly<Record<string, unknown>> | undefined,
+  key: string,
+): string | undefined {
+  const value = source?.[key]
+  return typeof value === 'string' && value.trim().length > 0 ? value : undefined
+}
+
+function readOptionalStringArray(
+  source: Readonly<Record<string, unknown>> | undefined,
+  key: string,
+): readonly string[] | undefined {
+  const value = source?.[key]
+  if (!Array.isArray(value)) return undefined
+  const strings = value.filter((item): item is string => typeof item === 'string')
+  return strings.length === value.length ? strings : undefined
+}
+
+function readOptionalStringArrayMap(
+  source: Readonly<Record<string, unknown>> | undefined,
+  key: string,
+): Readonly<Record<string, readonly string[]>> | undefined {
+  const record = readNestedRecord(source, key)
+  if (record === undefined) return undefined
+  const output: Record<string, readonly string[]> = {}
+  for (const [entryKey, rawList] of Object.entries(record)) {
+    if (!Array.isArray(rawList) || !rawList.every((item) => typeof item === 'string')) {
+      continue
+    }
+    output[entryKey] = rawList
+  }
+  return Object.keys(output).length > 0 ? output : undefined
+}
+
+function parseSandboxMode(raw: unknown): SandboxMode | undefined {
+  if (
+    raw === SandboxMode.OFF ||
+    raw === SandboxMode.READ_ONLY ||
+    raw === SandboxMode.WORKSPACE_WRITE
+  ) {
+    return raw
+  }
+  return undefined
+}
+
+function setDefinedProperty(target: Record<string, unknown>, key: string, value: unknown): void {
+  if (value !== undefined) {
+    target[key] = value
+  }
+}
+
+function buildLlmServiceOptions(snapshot: ElysiaRootConfig): LlmServiceOptions {
+  const agentRecord = readNestedRecord(snapshot, 'agent')
+  const llmSection = readNestedRecord(snapshot, 'llm') ?? readNestedRecord(agentRecord, 'llm')
+  const loopSection = readNestedRecord(agentRecord, 'loop')
+  const options: Record<string, unknown> = {}
+
+  setDefinedProperty(
+    options,
+    'defaultMaxRetries',
+    readOptionalNonNegativeInt(llmSection, 'defaultMaxRetries') ??
+      readOptionalNonNegativeInt(agentRecord, 'llmTransientMaxRetries') ??
+      readOptionalNonNegativeInt(loopSection, 'llmTransientMaxRetries'),
+  )
+  setDefinedProperty(
+    options,
+    'retryBaseDelayMs',
+    readOptionalPositiveInt(llmSection, 'retryBaseDelayMs') ??
+      readOptionalPositiveInt(agentRecord, 'retryBaseDelayMs'),
+  )
+  setDefinedProperty(
+    options,
+    'maxRetryDelayMs',
+    readOptionalPositiveInt(llmSection, 'maxRetryDelayMs') ??
+      readOptionalPositiveInt(agentRecord, 'maxRetryDelayMs'),
+  )
+  setDefinedProperty(
+    options,
+    'retryJitterRatio',
+    readOptionalFiniteNumber(llmSection, 'retryJitterRatio') ??
+      readOptionalFiniteNumber(agentRecord, 'retryJitterRatio'),
+  )
+  setDefinedProperty(
+    options,
+    'defaultFallbackModels',
+    readOptionalStringArray(llmSection, 'defaultFallbackModels') ??
+      readOptionalStringArray(agentRecord, 'defaultFallbackModels'),
+  )
+  setDefinedProperty(
+    options,
+    'fallbackModelsByModel',
+    readOptionalStringArrayMap(llmSection, 'fallbackModelsByModel') ??
+      readOptionalStringArrayMap(agentRecord, 'fallbackModelsByModel'),
+  )
+  return options as LlmServiceOptions
+}
+
+function assignOptionalAgentLoopFields(
+  target: Record<string, unknown>,
+  loopSection: Readonly<Record<string, unknown>> | undefined,
+  agentRecord: Readonly<Record<string, unknown>> | undefined,
+  toolsSecurity: Readonly<Record<string, unknown>> | undefined,
+): void {
+  for (const key of AGENT_LOOP_NON_NEG_INT_KEYS) {
+    setDefinedProperty(
+      target,
+      key,
+      readOptionalNonNegativeInt(loopSection, key) ?? readOptionalNonNegativeInt(agentRecord, key),
+    )
+  }
+  for (const key of AGENT_LOOP_POS_INT_KEYS) {
+    setDefinedProperty(
+      target,
+      key,
+      readOptionalPositiveInt(loopSection, key) ?? readOptionalPositiveInt(agentRecord, key),
+    )
+  }
+  setDefinedProperty(
+    target,
+    'enableStreamingToolPrefetch',
+    readOptionalBoolean(loopSection, 'enableStreamingToolPrefetch') ??
+      readOptionalBoolean(agentRecord, 'enableStreamingToolPrefetch'),
+  )
+  setDefinedProperty(
+    target,
+    'reactiveCompactMinReclaimRatio',
+    readOptionalFiniteNumber(loopSection, 'reactiveCompactMinReclaimRatio') ??
+      readOptionalFiniteNumber(agentRecord, 'reactiveCompactMinReclaimRatio'),
+  )
+  setDefinedProperty(
+    target,
+    'defaultToolTimeoutMs',
+    readOptionalPositiveInt(toolsSecurity, 'defaultToolTimeoutMs') ??
+      readOptionalPositiveInt(loopSection, 'defaultToolTimeoutMs') ??
+      readOptionalPositiveInt(agentRecord, 'defaultToolTimeoutMs'),
+  )
+  setDefinedProperty(
+    target,
+    'maxParallelToolsPerStep',
+    readOptionalPositiveInt(toolsSecurity, 'maxParallelToolsPerStep') ??
+      readOptionalPositiveInt(loopSection, 'maxParallelToolsPerStep') ??
+      readOptionalPositiveInt(agentRecord, 'maxParallelToolsPerStep'),
+  )
+}
+
+function buildAgentLoopConfig(
+  kernel: KernelHandle,
+  snapshot: ElysiaRootConfig,
+  agentRecord: Readonly<Record<string, unknown>> | undefined,
+  toolsSecurity: Readonly<Record<string, unknown>> | undefined,
+): Partial<AgentLoopConfig> {
+  const loopSection = readNestedRecord(agentRecord, 'loop')
+  const loopConfig: Record<string, unknown> = {}
+  const readLiveAgent = (): ElysiaRootConfig['agent'] => {
+    const liveConfig = kernel.root.get(CONFIG_SERVICE_KEY, true) as ConfigService | undefined
+    return liveConfig !== undefined ? liveConfig.getSnapshot().data.agent : snapshot.agent
+  }
+
+  // Enumerable getters keep snapshot.agent fields wired while preserving L0_HOT_READ updates.
+  Object.defineProperties(loopConfig, {
+    defaultModel: { enumerable: true, get: () => readLiveAgent().defaultModel },
+    maxStepsPerTurn: { enumerable: true, get: () => readLiveAgent().maxStepsPerTurn },
+    maxConcurrentTurns: { enumerable: true, get: () => readLiveAgent().maxConcurrentTurns },
+  })
+  assignOptionalAgentLoopFields(loopConfig, loopSection, agentRecord, toolsSecurity)
+  return loopConfig as Partial<AgentLoopConfig>
+}
+
+interface ParsedSandboxConfig {
+  readonly policy: SandboxPolicy
+  readonly envAllowlist?: readonly string[]
+  readonly isStrictKernelIsolationRequired?: boolean
+}
+
+function buildParsedSandboxConfig(
+  mode: SandboxMode,
+  sandboxRecord: Readonly<Record<string, unknown>> | undefined,
+  rootDir: string,
+): ParsedSandboxConfig {
+  const workspaceRoot = readOptionalNonEmptyString(sandboxRecord, 'workspaceRoot') ?? rootDir
+  const isNetworkAllowed =
+    readOptionalBoolean(sandboxRecord, 'isNetworkAllowed') ??
+    readOptionalBoolean(sandboxRecord, 'allowNetwork')
+  const isEscalationApprovalAllowed =
+    readOptionalBoolean(sandboxRecord, 'isEscalationApprovalAllowed') ??
+    readOptionalBoolean(sandboxRecord, 'allowEscalationApproval')
+  const deniedPaths = readOptionalStringArray(sandboxRecord, 'deniedPaths')
+  const policy: SandboxPolicy = {
+    mode,
+    workspaceRoot,
+    ...(isNetworkAllowed !== undefined ? { isNetworkAllowed } : {}),
+    ...(isEscalationApprovalAllowed !== undefined ? { isEscalationApprovalAllowed } : {}),
+    ...(deniedPaths !== undefined ? { deniedPaths } : {}),
+  }
+  return {
+    policy,
+    envAllowlist: readOptionalStringArray(sandboxRecord, 'envAllowlist'),
+    isStrictKernelIsolationRequired: readOptionalBoolean(
+      sandboxRecord,
+      'isStrictKernelIsolationRequired',
+    ),
+  }
+}
+
+async function resolveAgentSandboxOptions(
+  agentRecord: Readonly<Record<string, unknown>> | undefined,
+  toolsSecurity: Readonly<Record<string, unknown>> | undefined,
+  rootDir: string,
+): Promise<Pick<AgentServiceOptions, 'sandboxMode' | 'sandboxPolicy' | 'sandboxBackend'>> {
+  const rawSandbox: unknown =
+    (toolsSecurity !== undefined ? Reflect.get(toolsSecurity, 'sandbox') : undefined) ??
+    (agentRecord !== undefined ? Reflect.get(agentRecord, 'sandbox') : undefined)
+  if (rawSandbox === undefined) return {}
+
+  const sandboxRecord = isPlainRecord(rawSandbox) ? rawSandbox : undefined
+  const mode =
+    typeof rawSandbox === 'string'
+      ? parseSandboxMode(rawSandbox)
+      : parseSandboxMode(sandboxRecord?.mode)
+  if (mode === undefined || mode === SandboxMode.OFF) {
+    return mode === SandboxMode.OFF ? { sandboxMode: SandboxMode.OFF } : {}
+  }
+
+  const parsed = buildParsedSandboxConfig(mode, sandboxRecord, rootDir)
+  const sandboxBackend = await createSandboxBackend({
+    mode,
+    workspaceRoot: parsed.policy.workspaceRoot,
+    isNetworkAllowed: parsed.policy.isNetworkAllowed,
+    deniedPaths: parsed.policy.deniedPaths,
+    envAllowlist: parsed.envAllowlist,
+    isStrictKernelIsolationRequired: parsed.isStrictKernelIsolationRequired,
+  })
+  return { sandboxMode: mode, sandboxPolicy: parsed.policy, sandboxBackend }
+}
+
+function assignOptionalAgentSubconfigs(
+  target: Record<string, unknown>,
+  agentRecord: Readonly<Record<string, unknown>> | undefined,
+  toolsSecurity: Readonly<Record<string, unknown>> | undefined,
+): void {
+  for (const [optionKey, shortKey] of AGENT_SUBCONFIG_ALIASES) {
+    setDefinedProperty(
+      target,
+      optionKey,
+      readNestedRecord(agentRecord, optionKey) ?? readNestedRecord(agentRecord, shortKey),
+    )
+  }
+  const eagerToolSoftLimit = readOptionalPositiveInt(toolsSecurity, 'eagerToolSoftLimit')
+  if (eagerToolSoftLimit !== undefined) {
+    target.toolSearch = { eagerToolSoftLimit }
+  }
+}
+
+async function buildAgentServiceOptions(
+  kernel: KernelHandle,
+  snapshot: ElysiaRootConfig,
+  rootDir: string,
+): Promise<AgentServiceOptions> {
+  const agentRecord = readNestedRecord(snapshot, 'agent')
+  const toolsSecurity =
+    readNestedRecord(agentRecord, 'toolsSecurity') ?? readNestedRecord(snapshot, 'toolsSecurity')
+  const sandboxOptions = await resolveAgentSandboxOptions(agentRecord, toolsSecurity, rootDir)
+
+  const options: Record<string, unknown> = {
+    workspaceRoot: rootDir,
+    redactor: kernel.redactor,
+    loopConfig: buildAgentLoopConfig(kernel, snapshot, agentRecord, toolsSecurity),
+    approvalTimeoutMs:
+      readOptionalPositiveInt(toolsSecurity, 'approvalTimeoutMs') ??
+      snapshot.agent.approvalTimeoutMs,
+    ...sandboxOptions,
+  }
+  setDefinedProperty(
+    options,
+    'approvalSweepIntervalMs',
+    readOptionalPositiveInt(toolsSecurity, 'approvalSweepIntervalMs'),
+  )
+  setDefinedProperty(
+    options,
+    'isAutoApproveLowRiskReadOnly',
+    readOptionalBoolean(toolsSecurity, 'autoApproveLowRiskReadOnly'),
+  )
+  assignOptionalAgentSubconfigs(options, agentRecord, toolsSecurity)
+  return options as AgentServiceOptions
+}
+
+function buildFusionServiceOptions(
+  kernel: KernelHandle,
+  snapshot: ElysiaRootConfig,
+): BotAgentFusionServiceOptions {
+  const agentRecord = readNestedRecord(snapshot, 'agent')
+  const fusionSection =
+    readNestedRecord(snapshot, 'fusion') ?? readNestedRecord(agentRecord, 'fusion')
+  return {
+    redactor: kernel.redactor,
+    ...(fusionSection !== undefined ? { config: fusionSection as BotAgentFusionConfigInput } : {}),
+  }
+}
+
+/**
+ * Assemble the ordered P4 business-core service mount plan with production configuration
+ * snapshot fields, optional OS sandbox backend, and the shared {@link KernelHandle.redactor}.
+ *
+ * @param kernel - Booted L0 kernel handle with `ctx.config` active.
+ * @param rootDir - Resolved workspace/deployment root directory.
+ * @returns Ordered list of {@link BusinessServiceMountSpec} entries ready for `mountRootChild`.
+ */
+export async function buildCoreBusinessMountPlan(
+  kernel: KernelHandle,
+  rootDir: string,
+): Promise<readonly BusinessServiceMountSpec[]> {
+  const snapshot = kernel.root.config.getSnapshot().data
+  const llmOptions = buildLlmServiceOptions(snapshot)
+  const agentOptions = await buildAgentServiceOptions(kernel, snapshot, rootDir)
+  const fusionOptions = buildFusionServiceOptions(kernel, snapshot)
+
   return [
     { plugin: ProtocolService as KernelPlugin<Record<string, unknown>> },
     { plugin: IdentityServiceImpl as KernelPlugin<Record<string, unknown>> },
@@ -459,18 +905,25 @@ function buildCoreBusinessMountPlan(rootDir: string): readonly BusinessServiceMo
     { plugin: RuntimeServiceImpl as KernelPlugin<Record<string, unknown>> },
     { plugin: CommandServiceImpl as KernelPlugin<Record<string, unknown>> },
     { plugin: SchedulerServiceImpl as KernelPlugin<Record<string, unknown>> },
-    { plugin: LlmService as KernelPlugin<Record<string, unknown>> },
+    {
+      plugin: LlmService as KernelPlugin<Record<string, unknown>>,
+      config: llmOptions as Record<string, unknown>,
+    },
     {
       plugin: AgentService as KernelPlugin<Record<string, unknown>>,
-      config: { workspaceRoot: rootDir },
+      config: agentOptions as Record<string, unknown>,
     },
-    { plugin: BotAgentFusionService as KernelPlugin<Record<string, unknown>> },
+    {
+      plugin: BotAgentFusionService as KernelPlugin<Record<string, unknown>>,
+      config: fusionOptions as Record<string, unknown>,
+    },
   ]
 }
 
 async function mountDefaultBusinessCore(kernel: KernelHandle, rootDir: string): Promise<void> {
   if (kernel.root.get(DB_SERVICE_KEY, true) === undefined) return
-  for (const spec of buildCoreBusinessMountPlan(rootDir)) {
+  const plan = await buildCoreBusinessMountPlan(kernel, rootDir)
+  for (const spec of plan) {
     const fiber = kernel.mountRootChild(RootChildGroup.BUSINESS, spec.plugin, spec.config)
     await Promise.resolve(fiber)
   }
@@ -720,6 +1173,154 @@ export function attachProcessShutdownHandlers(
   return detach
 }
 
+function scrubInlineFatalSecrets(text: string): string {
+  if (text.length === 0) return text
+  return text
+    .replace(INLINE_KEY_VALUE_SECRET_PATTERN, `$1${VALUE_REDACTED_MARKER}`)
+    .replace(SK_TOKEN_PATTERN, VALUE_REDACTED_MARKER)
+}
+
+function scrubInlineFatalTree(value: unknown): unknown {
+  if (typeof value === 'string') return scrubInlineFatalSecrets(value)
+  if (Array.isArray(value)) return value.map((item) => scrubInlineFatalTree(item))
+  if (!isPlainRecord(value)) return value
+  const output: Record<string, unknown> = {}
+  for (const [key, entryValue] of Object.entries(value)) {
+    output[key] = scrubInlineFatalTree(entryValue)
+  }
+  return output
+}
+
+function formatRedactedFatalEvent(
+  source: ProcessFatalErrorSource,
+  error: unknown,
+  redactor: SecretRedactor,
+): ProcessFatalErrorEvent {
+  const redactedError = scrubInlineFatalTree(redactor.redactValue(error))
+  const redactedMessage = scrubInlineFatalSecrets(redactor.redactString(formatCliError(error)))
+  return Object.freeze({ source, redactedMessage, redactedError })
+}
+
+function recordFatalProcessError(
+  kernel: KernelHandle | null,
+  event: ProcessFatalErrorEvent,
+  writeStderr: (line: string) => void,
+): void {
+  if (kernel !== null) {
+    try {
+      kernel.root
+        .logger(WORKER_LOGGER_SCOPE)
+        .fatal(
+          { source: event.source, err: event.redactedError },
+          `fatal ${event.source}: ${event.redactedMessage}`,
+        )
+      return
+    } catch {
+      // Fall through to redacted stderr reporting when the kernel logger cannot write.
+    }
+  }
+  writeStderr(`进程致命未捕获异常 [${event.source}]：${event.redactedMessage}`)
+}
+
+/**
+ * Register process-level `uncaughtException` and `unhandledRejection` safety guards that
+ * scrub secrets through the active kernel's {@link SecretRedactor} before emitting fatal logs,
+ * returning an idempotent `dispose` callback to prevent listener leaks in tests.
+ *
+ * @param options - Kernel accessor, fallback redactor, stderr writer, and exit trigger hook.
+ * @returns Idempotent cleanup function detaching both process error listeners.
+ */
+export function attachProcessErrorHandlers(options: ProcessErrorGuardOptions): () => void {
+  const fallbackRedactor = options.fallbackRedactor ?? createSecretRedactor()
+  const writeStderr = options.writeStderr ?? resolveCliOutputWriters().writeStderr
+  let isDetached = false
+  let hasTriggeredExit = false
+
+  const handleFatal = (source: ProcessFatalErrorSource, error: unknown): void => {
+    const kernel = options.getKernel()
+    const redactor = kernel?.redactor ?? fallbackRedactor
+    const event = formatRedactedFatalEvent(source, error, redactor)
+    recordFatalProcessError(kernel, event, writeStderr)
+    if (hasTriggeredExit) return
+    hasTriggeredExit = true
+    try {
+      options.onFatalError?.(event)
+    } catch {
+      // Never rethrow out of a process-level fatal guard.
+    }
+  }
+
+  const handleUncaughtException = (error: Error): void => {
+    handleFatal(PROCESS_UNCAUGHT_EXCEPTION_EVENT, error)
+  }
+  const handleUnhandledRejection = (reason: unknown): void => {
+    handleFatal(PROCESS_UNHANDLED_REJECTION_EVENT, reason)
+  }
+
+  process.on(PROCESS_UNCAUGHT_EXCEPTION_EVENT, handleUncaughtException)
+  process.on(PROCESS_UNHANDLED_REJECTION_EVENT, handleUnhandledRejection)
+
+  return (): void => {
+    if (isDetached) return
+    isDetached = true
+    process.off(PROCESS_UNCAUGHT_EXCEPTION_EVENT, handleUncaughtException)
+    process.off(PROCESS_UNHANDLED_REJECTION_EVENT, handleUnhandledRejection)
+  }
+}
+
+function isTestRunnerEnvironment(): boolean {
+  return process.env.VITEST !== undefined || process.env.NODE_ENV === TEST_NODE_ENV
+}
+
+function triggerControlledFatalExit(params: {
+  readonly getKernel: () => KernelHandle | null
+  readonly getRuntime: () => WorkerRuntimeHandle | null
+  readonly detachActiveHooks: () => void
+  readonly resolveExit: (code: ExitCode) => void
+  readonly shouldForceProcessExit: boolean
+}): void {
+  params.detachActiveHooks()
+  let hasFinalized = false
+  const finalize = (): void => {
+    if (hasFinalized) return
+    hasFinalized = true
+    params.resolveExit(ExitCode.FATAL_STARTUP)
+    if (params.shouldForceProcessExit) {
+      process.exitCode = ExitCode.FATAL_STARTUP
+      process.exit(ExitCode.FATAL_STARTUP)
+    }
+  }
+
+  const liveRuntime = params.getRuntime()
+  const liveKernel = liveRuntime?.kernel ?? params.getKernel()
+  if (liveKernel === null || liveKernel.isShuttingDown()) {
+    finalize()
+    return
+  }
+
+  const forceTimer = params.shouldForceProcessExit
+    ? setTimeout(finalize, FATAL_EXIT_FORCE_TIMEOUT_MS)
+    : undefined
+  forceTimer?.unref?.()
+
+  const shutdownPromise =
+    liveRuntime !== null
+      ? liveRuntime.shutdown({
+          reason: ShutdownReason.FATAL_ERROR,
+          exitCode: ExitCode.FATAL_STARTUP,
+        })
+      : shutdownKernel(liveKernel, {
+          reason: ShutdownReason.FATAL_ERROR,
+          exitCode: ExitCode.FATAL_STARTUP,
+        })
+  void shutdownPromise
+    .catch(() => undefined)
+    .finally(() => {
+      if (forceTimer !== undefined) clearTimeout(forceTimer)
+      finalize()
+    })
+}
+
 function parseWorkerArgsOrReport(
   argv: readonly string[],
   writeStderr: (line: string) => void,
@@ -736,7 +1337,11 @@ async function startWorkerForProcess(
   configPath: string,
   parsedArgs: ParsedWorkerArgs,
   processOptions: RunWorkerProcessOptions | undefined,
-  onControlledReload: (runtime: WorkerRuntimeHandle, reason: string) => Promise<void>,
+  callbacks: {
+    readonly onKernelObserved: (kernel: KernelHandle) => void
+    readonly getRedactor: () => SecretRedactor
+    readonly onControlledReload: (runtime: WorkerRuntimeHandle, reason: string) => Promise<void>
+  },
   writeStderr: (line: string) => void,
 ): Promise<WorkerRuntimeHandle | null> {
   let runtime: WorkerRuntimeHandle | undefined
@@ -751,13 +1356,20 @@ async function startWorkerForProcess(
       webuiPort: parsedArgs.webuiPort,
       shouldWatchConfig: processOptions?.shouldWatchConfig,
       logDestination: processOptions?.logDestination,
+      mountControlPlane: (kernel) => {
+        callbacks.onKernelObserved(kernel)
+      },
       onControlledReloadRequested: async () => {
-        if (runtime !== undefined) await onControlledReload(runtime, 'L2 configuration reload')
+        if (runtime !== undefined) {
+          await callbacks.onControlledReload(runtime, 'L2 configuration reload')
+        }
       },
     })
     return runtime
   } catch (error: unknown) {
-    const message = formatCliError(error)
+    const message = scrubInlineFatalSecrets(
+      callbacks.getRedactor().redactString(formatCliError(error)),
+    )
     sendIpcMessageToParent({
       type: WorkerIpcMessageType.FATAL_SUMMARY,
       code: FATAL_STARTUP_CODE,
@@ -784,13 +1396,124 @@ async function executeControlledReloadShutdown(
   return toSafeExitCode(report.exitCode)
 }
 
+interface WorkerProcessState {
+  kernel: KernelHandle | null
+  runtime: WorkerRuntimeHandle | null
+  detachHandlers: (() => void) | undefined
+  detachReadyHook: (() => void) | undefined
+  hasDetachedReadyHook: boolean
+}
+
+interface WorkerProcessLifecycle {
+  readonly state: WorkerProcessState
+  readonly exitPromise: Promise<ExitCode>
+  readonly resolveExit: (code: ExitCode) => void
+  readonly getRedactor: () => SecretRedactor
+  readonly cleanupReadyHook: () => void
+  readonly detachAll: () => void
+}
+
+function createInitialWorkerState(): WorkerProcessState {
+  return {
+    kernel: null,
+    runtime: null,
+    detachHandlers: undefined,
+    detachReadyHook: undefined,
+    hasDetachedReadyHook: false,
+  }
+}
+
+function createWorkerProcessLifecycle(
+  writeStderr: (line: string) => void,
+  shouldForceProcessExit: boolean,
+): WorkerProcessLifecycle {
+  const fallbackRedactor = createSecretRedactor()
+  const state = createInitialWorkerState()
+  let resolveExit!: (code: ExitCode) => void
+  const exitPromise = new Promise<ExitCode>((resolve) => {
+    resolveExit = resolve
+  })
+  const cleanupReadyHook = (): void => {
+    if (state.hasDetachedReadyHook) return
+    state.hasDetachedReadyHook = true
+    state.detachReadyHook?.()
+  }
+  const detachActiveHooks = (): void => {
+    cleanupReadyHook()
+    state.detachHandlers?.()
+  }
+  const detachErrorGuards = attachProcessErrorHandlers({
+    getKernel: () => state.kernel,
+    fallbackRedactor,
+    writeStderr,
+    onFatalError: () =>
+      triggerControlledFatalExit({
+        getKernel: () => state.kernel,
+        getRuntime: () => state.runtime,
+        detachActiveHooks,
+        resolveExit,
+        shouldForceProcessExit,
+      }),
+  })
+  return {
+    state,
+    exitPromise,
+    resolveExit,
+    getRedactor: () => state.kernel?.redactor ?? fallbackRedactor,
+    cleanupReadyHook,
+    detachAll: () => {
+      detachActiveHooks()
+      detachErrorGuards()
+    },
+  }
+}
+
+async function attachRunningWorkerHooks(params: {
+  readonly runtime: WorkerRuntimeHandle
+  readonly lifecycle: WorkerProcessLifecycle
+  readonly configPath: string
+  readonly startedAtMs: number
+  readonly options: RunWorkerProcessOptions | undefined
+  readonly onReload: (liveRuntime: WorkerRuntimeHandle, reason: string) => Promise<void>
+  readonly writeStdout: (line: string) => void
+}): Promise<void> {
+  const { runtime, lifecycle, configPath, startedAtMs, options, onReload, writeStdout } = params
+  lifecycle.state.runtime = runtime
+  lifecycle.state.kernel = runtime.kernel
+  lifecycle.state.detachHandlers = attachProcessShutdownHandlers(runtime, {
+    onDevChange: options?.onDevChange,
+    onShutdownComplete(report) {
+      lifecycle.cleanupReadyHook()
+      lifecycle.resolveExit(toSafeExitCode(report.exitCode))
+    },
+  })
+  lifecycle.state.detachReadyHook = await options?.onRuntimeReady?.(runtime, (reason) =>
+    onReload(runtime, reason),
+  )
+  notifyWorkerReady(runtime, configPath, startedAtMs, writeStdout)
+}
+
+function createWorkerReloadHandler(
+  lifecycle: WorkerProcessLifecycle,
+): (liveRuntime: WorkerRuntimeHandle, reason: string) => Promise<void> {
+  return async (liveRuntime: WorkerRuntimeHandle, reason: string): Promise<void> => {
+    const code = await executeControlledReloadShutdown(
+      liveRuntime,
+      reason,
+      lifecycle.cleanupReadyHook,
+      lifecycle.detachAll,
+    )
+    lifecycle.resolveExit(code)
+  }
+}
+
 /**
- * Run the Worker lifecycle until a shutdown signal (`SIGINT` / `SIGTERM` / IPC)
- * or L2 reload request completes 6-step graceful shutdown.
+ * Run the Worker lifecycle until a shutdown signal (`SIGINT` / `SIGTERM` / IPC),
+ * fatal process error, or L2 reload request completes 6-step graceful shutdown.
  *
  * @param argv - Command-line flags forwarded to {@link parseWorkerArgs}.
  * @param options - Working directory, optional dev hooks, and output writers.
- * @returns Deterministic {@link ExitCode} (`0` on clean shutdown, `1` on fatal startup error, `51` on L2 reload).
+ * @returns Deterministic {@link ExitCode} (`0` on clean shutdown, `1` on fatal error, `51` on L2 reload).
  */
 export async function runWorkerProcess(
   argv: readonly string[],
@@ -798,44 +1521,44 @@ export async function runWorkerProcess(
 ): Promise<ExitCode> {
   const { writeStdout, writeStderr } = resolveCliOutputWriters(options)
   const startedAtMs = Date.now()
-  const parsedArgs = parseWorkerArgsOrReport(argv, writeStderr)
-  if (parsedArgs === null) return ExitCode.FATAL_STARTUP
+  const shouldForceProcessExit = options?.shouldExitOnFatalError ?? !isTestRunnerEnvironment()
+  const lifecycle = createWorkerProcessLifecycle(writeStderr, shouldForceProcessExit)
 
-  const configPath = path.resolve(
-    options?.cwd ?? process.cwd(),
-    parsedArgs.configPath ?? DEFAULT_CONFIG_FILENAME,
-  )
-  let resolveExit!: (code: ExitCode) => void
-  const exitPromise = new Promise<ExitCode>((resolve) => {
-    resolveExit = resolve
-  })
-  let detachHandlers: (() => void) | undefined
-  let detachReadyHook: (() => void) | undefined
-  const onReload = async (liveRuntime: WorkerRuntimeHandle, reason: string): Promise<void> => {
-    resolveExit(
-      await executeControlledReloadShutdown(liveRuntime, reason, detachReadyHook, detachHandlers),
+  try {
+    const parsedArgs = parseWorkerArgsOrReport(argv, writeStderr)
+    if (parsedArgs === null) return ExitCode.FATAL_STARTUP
+    const configPath = path.resolve(
+      options?.cwd ?? process.cwd(),
+      parsedArgs.configPath ?? DEFAULT_CONFIG_FILENAME,
     )
+    const onReload = createWorkerReloadHandler(lifecycle)
+    const runtime = await startWorkerForProcess(
+      configPath,
+      parsedArgs,
+      options,
+      {
+        onKernelObserved: (kernel) => {
+          lifecycle.state.kernel = kernel
+        },
+        getRedactor: lifecycle.getRedactor,
+        onControlledReload: onReload,
+      },
+      writeStderr,
+    )
+    if (runtime === null) return ExitCode.FATAL_STARTUP
+    await attachRunningWorkerHooks({
+      runtime,
+      lifecycle,
+      configPath,
+      startedAtMs,
+      options,
+      onReload,
+      writeStdout,
+    })
+    return await lifecycle.exitPromise
+  } finally {
+    lifecycle.detachAll()
   }
-
-  const runtime = await startWorkerForProcess(
-    configPath,
-    parsedArgs,
-    options,
-    onReload,
-    writeStderr,
-  )
-  if (runtime === null) return ExitCode.FATAL_STARTUP
-
-  detachHandlers = attachProcessShutdownHandlers(runtime, {
-    onDevChange: options?.onDevChange,
-    onShutdownComplete(report) {
-      detachReadyHook?.()
-      resolveExit(toSafeExitCode(report.exitCode))
-    },
-  })
-  detachReadyHook = await options?.onRuntimeReady?.(runtime, (reason) => onReload(runtime, reason))
-  notifyWorkerReady(runtime, configPath, startedAtMs, writeStdout)
-  return exitPromise
 }
 
 if (isDirectModuleExecution(import.meta.url, BOOTSTRAP_ENTRY_BASENAMES)) {

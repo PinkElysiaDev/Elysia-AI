@@ -491,12 +491,38 @@ describe('ApprovalBroker atomic CAS & fail-closed lifecycle', () => {
     expect(rawRow?.resolution_json).not.toContain(editedSecret)
     expect(rawRow?.resolution_json).toContain('[REDACTED]')
 
-    // If a synchronous approval-requested listener throws, waiter/timer/abortListener are cleaned up.
-    const disposeThrowingListener = kernel.root.on(AgentEventName.APPROVAL_REQUESTED, () => {
-      throw new Error('ui_card_render_failed')
+    // 1) Broadcast listener errors on ctx.on(APPROVAL_REQUESTED) are isolated without blocking peers.
+    let healthyListenerCalls = 0
+    const disposeThrowingBroadcast = kernel.root.on(AgentEventName.APPROVAL_REQUESTED, () => {
+      throw new Error('isolated_broadcast_listener_failure')
+    })
+    const disposeHealthyBroadcast = kernel.root.on(AgentEventName.APPROVAL_REQUESTED, () => {
+      healthyListenerCalls += 1
+    })
+    await broker.createApproval({
+      sessionId,
+      turnId: TURN_ID,
+      toolCallId: 'call_isolated_broadcast',
+      toolName: 'http.post',
+      normalizedArgs: { url: 'https://example.com/isolated' },
+      riskLevel: ToolRiskLevel.MEDIUM,
+      requestedByUserId: 'u1',
+    })
+    expect(healthyListenerCalls).toBe(1)
+    disposeHealthyBroadcast()
+    disposeThrowingBroadcast()
+
+    // 2) If synchronous options.onApprovalRequested throws, waiter/timer/abortListener are cleaned up.
+    const throwingBroker = createApprovalBroker({
+      db: createSessionDbHandle(connection.kysely),
+      ctx: kernel.root,
+      approvalTimeoutMs: APPROVAL_WINDOW_MS,
+      onApprovalRequested: () => {
+        throw new Error('ui_card_render_failed')
+      },
     })
     await expect(
-      broker.requestAndWait({
+      throwingBroker.requestAndWait({
         sessionId,
         turnId: TURN_ID,
         toolCallId: 'call_listener_throw',
@@ -506,7 +532,91 @@ describe('ApprovalBroker atomic CAS & fail-closed lifecycle', () => {
         requestedByUserId: 'u1',
       }),
     ).rejects.toThrow('ui_card_render_failed')
-    expect(broker.activeWaiterCount).toBe(0)
-    disposeThrowingListener()
+    expect(throwingBroker.activeWaiterCount).toBe(0)
+  })
+
+  it('auto-redacts sk-ant, Bearer, and URL credentials in persisted args, resolution, and events even when no redactor is supplied', async () => {
+    const apiKeySecret = 'sk-ant-api03-keyfield-99887766'
+    const inlineSkSecret = 'sk-ant-api03-inline-55443322'
+    const bearerSecret = 'eyJ-bearer-prod-secret-112233'
+    const dbPassword = 'p'
+    const dbUrlWithCreds = `postgres://u:${dbPassword}@db.internal:5432/elysia`
+    const justSecret = 'sk-ant-api03-just-77665544'
+    const editSkSecret = 'sk-ant-api03-edited-33221100'
+    const editBearerSecret = 'tok-edited-bearer-889900'
+    const editDbPass = 'editPass999'
+    const reasonBearerSecret = 'tok-reason-bearer-445566'
+
+    // Explicitly omit secretValue so createApprovalBroker receives redactor: undefined.
+    const { connection, broker, sessionId, requestedEvents, resolvedEvents } =
+      await createApprovalHarness()
+
+    const ticket = await broker.createApproval({
+      sessionId,
+      turnId: TURN_ID,
+      stepId: STEP_ID,
+      toolCallId: 'call_default_redact',
+      toolName: 'shell.exec',
+      normalizedArgs: {
+        apiKey: apiKeySecret,
+        command: `curl -H "x-key: ${inlineSkSecret}" -H "Authorization: Bearer ${bearerSecret}" https://api.example.com`,
+        dsn: dbUrlWithCreds,
+      },
+      riskLevel: ToolRiskLevel.HIGH,
+      requestedByUserId: 'u-requester',
+      justification: `Deploy using ${justSecret} and Bearer ${bearerSecret}`,
+    })
+
+    const resolveOutcome = await broker.resolveApproval({
+      approvalId: ticket.id,
+      decision: ApprovalStatus.APPROVED,
+      resolvedByUserId: 'admin-1',
+      reason: `Approved with Bearer ${reasonBearerSecret}`,
+      editedArgs: {
+        command: `run ${editSkSecret} Bearer ${editBearerSecret}`,
+        dsn: `postgres://admin:${editDbPass}@db.internal:5432/app`,
+      },
+    })
+    expect(resolveOutcome.status).toBe('resolved')
+
+    const rawApproval = await connection.kysely
+      .selectFrom('agent_approvals')
+      .select(['normalized_args_json', 'resolution_json'])
+      .where('id', '=', ticket.id)
+      .executeTakeFirst()
+    const rawEvents = await connection.kysely
+      .selectFrom('agent_events')
+      .select(['type', 'payload_json'])
+      .where('session_id', '=', sessionId)
+      .execute()
+
+    const persistedText = [
+      ticket.normalizedArgsJson,
+      rawApproval?.normalized_args_json ?? '',
+      rawApproval?.resolution_json ?? '',
+      ...rawEvents.map((row) => row.payload_json),
+      JSON.stringify(requestedEvents[0]),
+      JSON.stringify(resolvedEvents[0]),
+    ].join('\n')
+
+    for (const leakedToken of [
+      apiKeySecret,
+      inlineSkSecret,
+      bearerSecret,
+      dbUrlWithCreds,
+      justSecret,
+      editSkSecret,
+      editBearerSecret,
+      editDbPass,
+      reasonBearerSecret,
+    ]) {
+      expect(persistedText).not.toContain(leakedToken)
+    }
+
+    expect(rawApproval?.normalized_args_json).toContain('[REDACTED]')
+    expect(rawApproval?.normalized_args_json).toContain('Bearer ***')
+    expect(rawApproval?.normalized_args_json).toContain('postgres://u:***@db.internal:5432/elysia')
+    expect(rawApproval?.resolution_json).toContain('Bearer ***')
+    expect(rawApproval?.resolution_json).toContain('postgres://admin:***@db.internal:5432/app')
   })
 })

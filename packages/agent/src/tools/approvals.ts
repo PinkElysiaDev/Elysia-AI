@@ -1,11 +1,13 @@
 import { AgentSessionStatus, ApprovalStatus, EventSurface } from '@elysia-ai/database'
 import {
   type Context,
+  createSecretRedactor,
   type Disposable,
   ElysiaError,
   ErrorDomain,
   isPlainRecord,
   type SecretRedactor,
+  VALUE_REDACTED_MARKER,
 } from '@elysia-ai/kernel'
 import {
   AgentErrorCode,
@@ -59,6 +61,11 @@ const HTTP_STATUS_NOT_FOUND = 404
 const HTTP_STATUS_CONFLICT = 409
 const HTTP_STATUS_CLIENT_CLOSED = 499
 const MIN_POSITIVE_INT = 1
+
+// Linear single-pass patterns (zero nested quantifiers) supplementing kernel SecretRedactor.
+const INLINE_KEY_VALUE_SECRET_PATTERN =
+  /\b((?:api[-_]?key|access[-_]?token|auth[-_]?token|secret|password|passwd|token)\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;'"<>]+)/gi
+const SK_TOKEN_PATTERN = /\bsk-[A-Za-z0-9_-]{8,}(?![A-Za-z0-9_-])/g
 
 /**
  * Valid origin channels recorded inside `agent_approvals.resolution_json`.
@@ -124,7 +131,7 @@ export interface ApprovalBrokerOptions {
   readonly approvalTimeoutMs?: number
   /** Default interval for periodic background expiration sweeps in milliseconds. */
   readonly approvalSweepIntervalMs?: number
-  /** Optional secret redactor scrubbing sensitive fields before persisting approval previews. */
+  /** Optional secret redactor scrubbing sensitive fields before persisting approvals (defaults to `createSecretRedactor()`). */
   readonly redactor?: SecretRedactor
   /** Optional broker-wide validator invoked when approving with `editedArgs`. */
   readonly validateEditedArgs?: EditedArgsValidator
@@ -304,6 +311,44 @@ interface AuditEventTrxParams {
   readonly payload: Readonly<Record<string, unknown>>
   readonly createdAt: number
   readonly nextSessionStatus?: AgentSessionStatus
+}
+
+function scrubInlineSecretString(text: string): string {
+  if (text.length === 0) return text
+  return text
+    .replace(INLINE_KEY_VALUE_SECRET_PATTERN, `$1${VALUE_REDACTED_MARKER}`)
+    .replace(SK_TOKEN_PATTERN, VALUE_REDACTED_MARKER)
+}
+
+function scrubInlineSecretTree(value: unknown): unknown {
+  if (typeof value === 'string') return scrubInlineSecretString(value)
+  if (Array.isArray(value)) return value.map((item) => scrubInlineSecretTree(item))
+  if (!isPlainRecord(value)) return value
+  const output: Record<string, unknown> = {}
+  for (const [key, entryValue] of Object.entries(value)) {
+    output[key] = scrubInlineSecretTree(entryValue)
+  }
+  return output
+}
+
+function redactTextForStorage(text: string, redactor: SecretRedactor): string {
+  return scrubInlineSecretString(redactor.redactString(text))
+}
+
+function redactOptionalTextForStorage(
+  text: string | undefined,
+  redactor: SecretRedactor,
+): string | undefined {
+  return text !== undefined ? redactTextForStorage(text, redactor) : undefined
+}
+
+function redactRecordForStorage(
+  record: Readonly<Record<string, unknown>>,
+  redactor: SecretRedactor,
+): Readonly<Record<string, unknown>> {
+  const kernelRedacted = redactor.redactValue(record)
+  const fullyRedacted = scrubInlineSecretTree(kernelRedacted)
+  return isPlainRecord(fullyRedacted) ? fullyRedacted : Object.freeze({})
 }
 
 function assertPositiveInteger(value: number, fieldName: string): number {
@@ -593,7 +638,7 @@ export class ApprovalBroker {
   private readonly ctx: Context | undefined
   private readonly approvalTimeoutMs: number
   private readonly approvalSweepIntervalMs: number
-  private readonly redactor: SecretRedactor | undefined
+  private readonly redactor: SecretRedactor
   private readonly defaultEditedArgsValidator: EditedArgsValidator | undefined
   private readonly onApprovalRequested: ((event: ApprovalRequestEvent) => void) | undefined
   private readonly onApprovalResolved: ((event: ApprovalResolvedEvent) => void) | undefined
@@ -620,7 +665,7 @@ export class ApprovalBroker {
       options.approvalSweepIntervalMs !== undefined
         ? assertPositiveInteger(options.approvalSweepIntervalMs, 'approvalSweepIntervalMs')
         : DEFAULT_APPROVAL_SWEEP_INTERVAL_MS
-    this.redactor = options.redactor
+    this.redactor = options.redactor ?? createSecretRedactor()
     this.defaultEditedArgsValidator = options.validateEditedArgs
     this.onApprovalRequested = options.onApprovalRequested
     this.onApprovalResolved = options.onApprovalResolved
@@ -915,7 +960,8 @@ export class ApprovalBroker {
         ? assertPositiveInteger(input.timeoutMs, 'timeoutMs')
         : this.approvalTimeoutMs
 
-    const sanitized = this.prepareStoredArgs(input.normalizedArgs, input.normalizedArgsJson)
+    const sanitized = this.prepareStoredArgs(input.normalizedArgs)
+    const sanitizedJustification = redactOptionalTextForStorage(input.justification, this.redactor)
     const createdAt = this.now()
     const expiresAt = createdAt + timeoutMs
     const approvalId = input.id ?? generateUuidV7(createdAt)
@@ -929,7 +975,7 @@ export class ApprovalBroker {
         .where('tool_call_id', '=', toolCallId)
         .executeTakeFirst()
       if (existing) {
-        return this.buildExistingApprovalBundle(existing, input.justification)
+        return this.buildExistingApprovalBundle(existing, sanitizedJustification)
       }
       return this.insertApprovalTicketInTrx(trx, {
         approvalId,
@@ -942,7 +988,7 @@ export class ApprovalBroker {
         canonicalJson: sanitized.canonicalJson,
         riskLevel: input.riskLevel,
         requestedByUserId: input.requestedByUserId,
-        justification: input.justification,
+        justification: sanitizedJustification,
         expiresAt,
         createdAt,
       })
@@ -1037,18 +1083,11 @@ export class ApprovalBroker {
     return { ticket, eventRecord, requestEvent }
   }
 
-  private prepareStoredArgs(
-    normalizedArgs: Readonly<Record<string, unknown>>,
-    precomputedJson?: string,
-  ): { readonly frozen: Readonly<Record<string, unknown>>; readonly canonicalJson: string } {
-    if (this.redactor !== undefined) {
-      const redacted = this.redactor.redactValue(normalizedArgs)
-      return canonicalizeAndFreezeValue(isPlainRecord(redacted) ? redacted : Object.freeze({}))
-    }
-    if (precomputedJson !== undefined && Object.isFrozen(normalizedArgs)) {
-      return { frozen: normalizedArgs, canonicalJson: precomputedJson }
-    }
-    return canonicalizeAndFreezeValue(normalizedArgs)
+  private prepareStoredArgs(normalizedArgs: Readonly<Record<string, unknown>>): {
+    readonly frozen: Readonly<Record<string, unknown>>
+    readonly canonicalJson: string
+  } {
+    return canonicalizeAndFreezeValue(redactRecordForStorage(normalizedArgs, this.redactor))
   }
 
   private attachWaiter(
@@ -1204,19 +1243,13 @@ export class ApprovalBroker {
   ): Promise<ApprovalBrokerResolveResult> {
     const resolvedAt = this.now()
     const source = input.source ?? ApprovalResolutionSource.API
-    const resolutionJson = buildResolutionJson({
-      source,
-      reason: input.reason,
-      editedArgs: this.redactOptionalRecordForStorage(editedBundle?.rawEditedArgs),
-      normalizedEditedArgs: this.redactOptionalRecordForStorage(
-        editedBundle?.validation.normalizedArgs,
-      ),
-    })
+    const sanitizedReason = redactOptionalTextForStorage(input.reason, this.redactor)
+    const resolutionJson = this.buildRedactedResolutionJson(source, sanitizedReason, editedBundle)
 
     const txOutcome = await this.executeResolutionCasTransaction(existingRow, {
       decision: input.decision,
       resolvedByUserId: input.resolvedByUserId,
-      reason: input.reason,
+      reason: sanitizedReason,
       resolutionJson,
       hasEditedArgs: editedBundle !== null,
       source,
@@ -1234,7 +1267,7 @@ export class ApprovalBroker {
     this.notifyResolutionCommitted(existingRow, {
       decision: input.decision,
       resolvedByUserId: input.resolvedByUserId,
-      reason: input.reason,
+      reason: sanitizedReason,
       resolvedAt,
       eventRecord: txOutcome.eventRecord,
       editedBundle,
@@ -1434,13 +1467,26 @@ export class ApprovalBroker {
     )
   }
 
+  private buildRedactedResolutionJson(
+    source: ApprovalResolutionSource,
+    reason: string | undefined,
+    editedBundle: ValidatedEditedArgsBundle | null,
+  ): string {
+    return buildResolutionJson({
+      source,
+      reason,
+      editedArgs: this.redactOptionalRecordForStorage(editedBundle?.rawEditedArgs),
+      normalizedEditedArgs: this.redactOptionalRecordForStorage(
+        editedBundle?.validation.normalizedArgs,
+      ),
+    })
+  }
+
   private redactOptionalRecordForStorage(
     record: Readonly<Record<string, unknown>> | undefined,
   ): Readonly<Record<string, unknown>> | undefined {
     if (record === undefined) return undefined
-    if (this.redactor === undefined) return record
-    const redacted = this.redactor.redactValue(record)
-    return canonicalizeAndFreezeValue(isPlainRecord(redacted) ? redacted : Object.freeze({})).frozen
+    return canonicalizeAndFreezeValue(redactRecordForStorage(record, this.redactor)).frozen
   }
 
   private cleanupWaiterSilently(approvalId: string): void {

@@ -16,7 +16,14 @@ import {
   type ApprovalResolvedEvent,
   type ToolRiskLevel,
 } from '@elysia-ai/agent'
-import type { Context, Disposable, SecretRedactor } from '@elysia-ai/kernel'
+import {
+  type Context,
+  createSecretRedactor,
+  type Disposable,
+  isPlainRecord,
+  type SecretRedactor,
+  VALUE_REDACTED_MARKER,
+} from '@elysia-ai/kernel'
 import {
   type Bot,
   type ChannelTarget,
@@ -61,6 +68,11 @@ const MAX_TRACKED_RESOLVED_HISTORY = 256
 const CHANNEL_KEY_DELIMITER = ':'
 const APPROVAL_DENIED_NOTICE = '权限不足：仅授权管理员可审批此工具请求。'
 const APPROVAL_ALREADY_RESOLVED_NOTICE = '该审批请求已由其他终端处理或已过期。'
+
+// Linear single-pass patterns (zero nested quantifiers) supplementing kernel SecretRedactor.
+const INLINE_KEY_VALUE_SECRET_PATTERN =
+  /\b((?:api[-_]?key|access[-_]?token|auth[-_]?token|secret|password|passwd|token)\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;'"<>]+)/gi
+const SK_TOKEN_PATTERN = /\bsk-[A-Za-z0-9_-]{8,}(?![A-Za-z0-9_-])/g
 
 const APPROVE_TEXT_KEYWORDS: ReadonlySet<string> = new Set([
   '批准',
@@ -140,7 +152,7 @@ export interface ApprovalRouterOptions {
   readonly resolveAdminTargets?: AdminApprovalTargetResolver
   /** Optional resolver returning the live {@link ChannelTarget} (preserving `guildId`) for an active session. */
   readonly resolveSessionTarget?: (sessionId: string) => ChannelTarget | null
-  /** Optional {@link SecretRedactor} scrubbing secrets from argument previews on cards. */
+  /** Optional {@link SecretRedactor} scrubbing secrets from argument previews on cards (defaults to `createSecretRedactor()`). */
   readonly redactor?: SecretRedactor
   /** Optional injectable wall-clock returning UTC epoch milliseconds. */
   readonly now?: () => number
@@ -207,11 +219,33 @@ function buildChannelDedupeKey(target: ChannelTarget): string {
   ].join(CHANNEL_KEY_DELIMITER)
 }
 
+function scrubInlineSecretString(text: string): string {
+  if (text.length === 0) return text
+  return text
+    .replace(INLINE_KEY_VALUE_SECRET_PATTERN, `$1${VALUE_REDACTED_MARKER}`)
+    .replace(SK_TOKEN_PATTERN, VALUE_REDACTED_MARKER)
+}
+
+function scrubInlineSecretTree(value: unknown): unknown {
+  if (typeof value === 'string') return scrubInlineSecretString(value)
+  if (Array.isArray(value)) return value.map((item) => scrubInlineSecretTree(item))
+  if (!isPlainRecord(value)) return value
+  const output: Record<string, unknown> = {}
+  for (const [key, entryValue] of Object.entries(value)) {
+    output[key] = scrubInlineSecretTree(entryValue)
+  }
+  return output
+}
+
+function redactCardText(text: string, redactor: SecretRedactor): string {
+  return scrubInlineSecretString(redactor.redactString(text))
+}
+
 function formatArgsPreview(
   normalizedArgs: Readonly<Record<string, unknown>>,
-  redactor?: SecretRedactor,
+  redactor: SecretRedactor,
 ): string {
-  const safeArgs = redactor ? redactor.redactValue(normalizedArgs) : normalizedArgs
+  const safeArgs = scrubInlineSecretTree(redactor.redactValue(normalizedArgs))
   const serialized = JSON.stringify(safeArgs)
   if (serialized.length <= MAX_ARGS_PREVIEW_CHARS) return serialized
   return `${serialized.slice(0, MAX_ARGS_PREVIEW_CHARS)}${ARGS_TRUNCATION_SUFFIX}`
@@ -219,13 +253,13 @@ function formatArgsPreview(
 
 function buildApprovalCardElements(
   event: ApprovalRequestEvent,
-  redactor?: SecretRedactor,
+  redactor: SecretRedactor,
 ): readonly Element[] {
   const riskBadge = event.riskLevel.toUpperCase()
   const argsPreview = formatArgsPreview(event.normalizedArgs, redactor)
   const justificationLine =
     event.justification && event.justification.trim().length > 0
-      ? `\n说明: ${event.justification.trim()}`
+      ? `\n说明: ${redactCardText(event.justification.trim(), redactor)}`
       : ''
   const headerText =
     `[需要审批][${riskBadge}] 工具 ${event.toolName}\n` +
@@ -249,10 +283,15 @@ function buildApprovalCardElements(
   ])
 }
 
-function formatTerminalApprovalText(event: ApprovalResolvedEvent): string {
+function formatTerminalApprovalText(
+  event: ApprovalResolvedEvent,
+  redactor: SecretRedactor,
+): string {
   const actor = event.resolvedByUserId ?? 'system'
   const reasonSuffix =
-    event.reason && event.reason.trim().length > 0 ? ` (${event.reason.trim()})` : ''
+    event.reason && event.reason.trim().length > 0
+      ? ` (${redactCardText(event.reason.trim(), redactor)})`
+      : ''
 
   if (event.status === APPROVAL_STATUS_APPROVED) {
     return `✅ 审批已通过 [${event.toolName}] (操作人: ${actor}${reasonSuffix})`
@@ -290,7 +329,7 @@ export class ApprovalRouter {
   private readonly adminDedupWindowMs: number
   private readonly resolveAdminTargets: AdminApprovalTargetResolver | undefined
   private readonly resolveSessionTarget: ((sessionId: string) => ChannelTarget | null) | undefined
-  private readonly redactor: SecretRedactor | undefined
+  private readonly redactor: SecretRedactor
   private readonly now: () => number
 
   private readonly dispatchedByApproval = new Map<string, DispatchedApprovalCard[]>()
@@ -317,7 +356,7 @@ export class ApprovalRouter {
     this.adminDedupWindowMs = options.config?.adminDedupWindowMs ?? DEFAULT_APPROVAL_DEDUP_WINDOW_MS
     this.resolveAdminTargets = options.resolveAdminTargets
     this.resolveSessionTarget = options.resolveSessionTarget
-    this.redactor = options.redactor
+    this.redactor = options.redactor ?? createSecretRedactor()
     this.now = options.now ?? Date.now
     this.attach()
   }
@@ -718,7 +757,7 @@ export class ApprovalRouter {
     if (this.syncedCardKeys.has(cardSyncKey)) return
     this.syncedCardKeys.add(cardSyncKey)
 
-    const terminalText = formatTerminalApprovalText(event)
+    const terminalText = formatTerminalApprovalText(event, this.redactor)
     const bot = this.ctx.protocol.getBot(card.target.platform, card.target.botId)
 
     if (canBotEditInPlace(bot)) {

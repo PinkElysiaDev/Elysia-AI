@@ -33,6 +33,7 @@ import {
 import {
   asUserId,
   type Context,
+  createSecretRedactor,
   type Disposable,
   ElysiaError,
   ErrorDomain,
@@ -164,7 +165,7 @@ export interface BotAgentFusionServiceOptions {
   readonly now?: () => number
   /** Optional injectable timer/clock scheduler for coalescing and channel rate limiting. */
   readonly scheduler?: TimerScheduler
-  /** Optional shared {@link SecretRedactor} used by ambient buffers and approval cards. */
+  /** Optional shared {@link SecretRedactor} used by ambient buffers and approval cards (defaults to `createSecretRedactor()`). */
   readonly redactor?: SecretRedactor
   /** Optional resolver returning admin DM targets for `admin_dm` / `both` approval modes. */
   readonly resolveAdminTargets?: AdminApprovalTargetResolver
@@ -385,7 +386,7 @@ export class BotAgentFusionService extends Service implements BotAgentFusionApi 
   private readonly config: BotAgentFusionConfig
   private readonly now: () => number
   private readonly scheduler: TimerScheduler | undefined
-  private readonly redactor: SecretRedactor | undefined
+  private readonly redactor: SecretRedactor
   private readonly resolveAdminTargets: AdminApprovalTargetResolver | undefined
   private readonly isBotToolsDeferred: boolean
   private readonly isMemoryRecallEnabled: boolean
@@ -418,7 +419,7 @@ export class BotAgentFusionService extends Service implements BotAgentFusionApi 
     this.config = parseBotAgentFusionConfig(options?.config)
     this.scheduler = options?.scheduler
     this.now = options?.now ?? options?.scheduler?.now ?? Date.now
-    this.redactor = options?.redactor
+    this.redactor = options?.redactor ?? createSecretRedactor()
     this.resolveAdminTargets = options?.resolveAdminTargets
     this.isBotToolsDeferred = options?.isBotToolsDeferred === true
     this.isMemoryRecallEnabled = options?.isMemoryRecallEnabled !== false
