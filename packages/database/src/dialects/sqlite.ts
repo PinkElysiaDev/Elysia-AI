@@ -1,6 +1,7 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { ElysiaError, type ElysiaErrorOptions, ErrorDomain } from '@elysia-ai/kernel'
 import BetterSqlite3, { type Database as BetterSqlite3Database } from 'better-sqlite3'
 import {
   CompiledQuery,
@@ -47,6 +48,7 @@ export const SQLITE_TEMP_STORE_MODE = 'MEMORY'
 /** Default SQLite WAL auto-checkpoint threshold in pages (~4 MiB). */
 export const SQLITE_WAL_AUTOCHECKPOINT_PAGES = 1000
 
+const SQLITE_JOURNAL_MODE_LOWER = SQLITE_JOURNAL_MODE.toLowerCase()
 const SQL_BEGIN_IMMEDIATE = 'BEGIN IMMEDIATE'
 const SQL_COMMIT = 'COMMIT'
 const SQL_ROLLBACK = 'ROLLBACK'
@@ -55,6 +57,66 @@ const SAFE_BITMASK_MIN = 0
 const SAFE_BITMASK_MAX = 0x7fffffff
 const SQL_IDENTIFIER_PATTERN = /^[a-zA-Z_][a-zA-Z0-9_]*$/
 const NO_ACTIVE_TRANSACTION_MESSAGE = 'no transaction is active'
+const DATABASE_ERROR_NAME = 'DatabaseError'
+const HTTP_STATUS_SERVICE_UNAVAILABLE = 503
+const HTTP_STATUS_INTERNAL_ERROR = 500
+const SQLITE_BUSY_CODE_PREFIX = 'SQLITE_BUSY'
+const SQLITE_DATABASE_LOCKED_MESSAGE = 'database is locked'
+const WAL_RETRY_BASE_DELAY_MS = 15
+const WAL_RETRY_MAX_DELAY_MS = 200
+const WAL_RETRY_BACKOFF_FACTOR = 2
+const WAL_RETRY_MAX_ATTEMPTS = 6
+const SLEEP_BUFFER_BYTE_LENGTH = 4
+
+const syncSleepState = new Int32Array(new SharedArrayBuffer(SLEEP_BUFFER_BYTE_LENGTH))
+
+/**
+ * Structured error codes emitted by the SQLite dialect connection and PRAGMA initialization layer.
+ */
+export const SqliteErrorCode = {
+  BUSY: 'DB_SQLITE_BUSY',
+  PRAGMA_FAILED: 'DB_SQLITE_PRAGMA_FAILED',
+} as const
+
+/** Union of all SQLite dialect error codes. */
+export type SqliteErrorCode = (typeof SqliteErrorCode)[keyof typeof SqliteErrorCode]
+
+/**
+ * Construction options for {@link DatabaseError}.
+ */
+export interface DatabaseErrorOptions extends Omit<ElysiaErrorOptions, 'domain'> {
+  /** Architectural domain override (defaults to {@link ErrorDomain.KERNEL}). */
+  readonly domain?: ErrorDomain
+}
+
+/**
+ * Structured database error extending {@link ElysiaError} for SQLite lock/PRAGMA failures
+ * and connection-level storage faults.
+ */
+export class DatabaseError extends ElysiaError {
+  /**
+   * Create a structured {@link DatabaseError}.
+   *
+   * @param options - Structured database error code, message, retryability, and diagnostic details.
+   */
+  constructor(options: DatabaseErrorOptions) {
+    super({
+      ...options,
+      domain: options.domain ?? ErrorDomain.KERNEL,
+    })
+    this.name = DATABASE_ERROR_NAME
+  }
+
+  /**
+   * Narrow an unknown caught value to {@link DatabaseError}.
+   *
+   * @param value - Unknown caught value.
+   * @returns `true` when `value` is a {@link DatabaseError} instance.
+   */
+  static override is(value: unknown): value is DatabaseError {
+    return value instanceof DatabaseError
+  }
+}
 
 /**
  * Supported SQLite `PRAGMA wal_checkpoint(<mode>)` checkpoint modes.
@@ -77,19 +139,20 @@ function buildSqlitePragmaDirectives(
   busyTimeoutMs: number,
   isReadonly: boolean,
 ): readonly string[] {
-  const sharedDirectives = [
-    `busy_timeout = ${busyTimeoutMs}`,
+  const busyTimeoutDirective = `busy_timeout = ${busyTimeoutMs}`
+  const trailingSharedDirectives = [
     `foreign_keys = ${SQLITE_FOREIGN_KEYS_MODE}`,
     `cache_size = ${SQLITE_CACHE_SIZE_KIB}`,
     `temp_store = ${SQLITE_TEMP_STORE_MODE}`,
   ]
   if (isReadonly) {
-    return sharedDirectives
+    return [busyTimeoutDirective, ...trailingSharedDirectives]
   }
   return [
+    busyTimeoutDirective,
     `journal_mode = ${SQLITE_JOURNAL_MODE}`,
     `synchronous = ${SQLITE_SYNCHRONOUS_MODE}`,
-    ...sharedDirectives,
+    ...trailingSharedDirectives,
     `wal_autocheckpoint = ${SQLITE_WAL_AUTOCHECKPOINT_PAGES}`,
   ]
 }
@@ -235,8 +298,78 @@ function stripSqlitePrefix(trimmedTarget: string, lowerTarget: string): string {
   return trimmedTarget
 }
 
+function sleepSyncMs(delayMs: number): void {
+  if (delayMs <= 0) return
+  Atomics.wait(syncSleepState, 0, 0, delayMs)
+}
+
+function isSqliteBusyError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') {
+    return false
+  }
+  const errorCode = (error as { readonly code?: unknown }).code
+  if (typeof errorCode === 'string' && errorCode.startsWith(SQLITE_BUSY_CODE_PREFIX)) {
+    return true
+  }
+  const errorMessage = (error as { readonly message?: unknown }).message
+  return (
+    typeof errorMessage === 'string' &&
+    errorMessage.toLowerCase().includes(SQLITE_DATABASE_LOCKED_MESSAGE)
+  )
+}
+
+function wrapSqlitePragmaError(
+  error: unknown,
+  directive: string,
+  attempts: number,
+  busyTimeoutMs: number,
+): DatabaseError {
+  if (DatabaseError.is(error)) {
+    return error
+  }
+  const isBusy = isSqliteBusyError(error)
+  return new DatabaseError({
+    code: isBusy ? SqliteErrorCode.BUSY : SqliteErrorCode.PRAGMA_FAILED,
+    message: isBusy
+      ? `SQLite database remained busy while applying PRAGMA ${directive} after ${attempts} attempt(s)`
+      : `Failed to apply SQLite PRAGMA ${directive}: ${error instanceof Error ? error.message : String(error)}`,
+    httpStatus: isBusy ? HTTP_STATUS_SERVICE_UNAVAILABLE : HTTP_STATUS_INTERNAL_ERROR,
+    retryable: isBusy,
+    details: { directive, attempts, busyTimeoutMs },
+    cause: error,
+  })
+}
+
+function ensureSqliteWalMode(rawDb: BetterSqlite3Database, busyTimeoutMs: number): void {
+  const walDirective = `journal_mode = ${SQLITE_JOURNAL_MODE}`
+  const deadline = Date.now() + busyTimeoutMs
+  let retryDelayMs = WAL_RETRY_BASE_DELAY_MS
+
+  for (let attempt = 1; attempt <= WAL_RETRY_MAX_ATTEMPTS; attempt += 1) {
+    try {
+      const currentMode = String(rawDb.pragma('journal_mode', { simple: true })).toLowerCase()
+      if (currentMode === SQLITE_JOURNAL_MODE_LOWER) {
+        return
+      }
+      rawDb.pragma(walDirective)
+      return
+    } catch (error) {
+      const remainingMs = deadline - Date.now()
+      const canRetry =
+        isSqliteBusyError(error) && attempt < WAL_RETRY_MAX_ATTEMPTS && remainingMs > 0
+      if (!canRetry) {
+        throw wrapSqlitePragmaError(error, walDirective, attempt, busyTimeoutMs)
+      }
+      sleepSyncMs(Math.min(remainingMs, retryDelayMs))
+      retryDelayMs = Math.min(WAL_RETRY_MAX_DELAY_MS, retryDelayMs * WAL_RETRY_BACKOFF_FACTOR)
+    }
+  }
+}
+
 /**
- * Apply the 7 Elysia-AI production SQLite PRAGMA directives in deterministic order.
+ * Apply the 7 Elysia-AI production SQLite PRAGMA directives in deterministic order, configuring
+ * `busy_timeout` before `journal_mode = WAL`, skipping redundant WAL switches when already active,
+ * and wrapping exhausted `SQLITE_BUSY` / PRAGMA errors in {@link DatabaseError}.
  *
  * @param rawDb - Open `better-sqlite3` database instance.
  * @param options - Optional busy timeout override and readonly flag.
@@ -251,8 +384,18 @@ export function applySqliteGoldenPragmas(
   }
 
   const directives = buildSqlitePragmaDirectives(busyTimeoutMs, options?.isReadonly ?? false)
+  const walDirective = `journal_mode = ${SQLITE_JOURNAL_MODE}`
+
   for (const directive of directives) {
-    rawDb.pragma(directive)
+    if (directive === walDirective) {
+      ensureSqliteWalMode(rawDb, busyTimeoutMs)
+      continue
+    }
+    try {
+      rawDb.pragma(directive)
+    } catch (error) {
+      throw wrapSqlitePragmaError(error, directive, 1, busyTimeoutMs)
+    }
   }
 }
 

@@ -43,6 +43,8 @@ export {
   createBitwiseSetExpression,
   createBitwiseToggleExpression,
   createSqliteConnection,
+  DatabaseError,
+  type DatabaseErrorOptions,
   hasBitFlag,
   ImmediateSqliteDialect,
   ImmediateSqliteDriver,
@@ -61,6 +63,7 @@ export {
   SQLITE_WAL_AUTOCHECKPOINT_PAGES,
   type SqliteConnectionHandle,
   type SqliteConnectionOptions,
+  SqliteErrorCode,
   type SqlitePragmaOptions,
   type SqlitePragmaSnapshot,
   WalCheckpointMode,
@@ -119,6 +122,7 @@ export {
   assertValidPluginShortName,
   CORE_MIGRATION_SCOPE,
   computeMigrationChecksum,
+  computeMigrationScopeLockKey,
   DEFAULT_MAX_BACKUP_FILES,
   MigrationRunner,
   type MigrationRunnerOptions,
@@ -174,6 +178,7 @@ export {
   type DatabaseHealthStatus,
   DatabaseService,
   type DatabaseServiceOptions,
+  PG_CONFIG_REVISIONS_LOCK_KEY,
 } from './service.ts'
 
 /** Canonical workspace package identifier for `@elysia-ai/database`. */

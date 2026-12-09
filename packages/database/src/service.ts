@@ -54,6 +54,9 @@ const HTTP_STATUS_SERVICE_UNAVAILABLE = 503
 const DB_UNAVAILABLE_MESSAGE = 'DatabaseService is not active or has already been closed'
 const DB_CLOSED_HEALTH_MESSAGE = 'Database connection is closed or not initialized'
 
+/** Transaction-scoped PostgreSQL advisory lock key serializing concurrent `config_revisions` inserts. */
+export const PG_CONFIG_REVISIONS_LOCK_KEY = 741829310
+
 /**
  * Optional settings customizing {@link DatabaseService} initialization and maintenance.
  */
@@ -448,6 +451,11 @@ export class DatabaseService extends Service {
       const sanitizedSummary = secretRedactor.redactString(event.summary)
 
       await runDialectWriteTransaction(state.connection.kysely, state.dialect, async (trx) => {
+        if (state.dialect === DbDialect.POSTGRES) {
+          await sql`SELECT pg_advisory_xact_lock(${sql.lit(PG_CONFIG_REVISIONS_LOCK_KEY)})`.execute(
+            trx,
+          )
+        }
         const latestRow = await trx
           .selectFrom('config_revisions')
           .select(sql<number | null>`MAX(rev)`.as('maxRev'))

@@ -3,7 +3,7 @@ import os from 'node:os'
 import path from 'node:path'
 import BetterSqlite3 from 'better-sqlite3'
 import { type Kysely, sql } from 'kysely'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   createSqliteConnection,
   SQLITE_MEMORY_PATH,
@@ -67,6 +67,14 @@ const INVALID_LOW_CONFIDENCE = -0.1
 const MIN_VALID_SEQ = 1
 const INVALID_ZERO_SEQ = 0
 const INVALID_MAX_BACKUPS = 0
+const LOCK_HOLD_DELAY_MS = 50
+const EXTERNAL_LOCK_RELEASE_MS = 70
+const STALE_LOCK_AGE_MS = 120_000
+const SHORT_STALE_TIMEOUT_MS = 40
+const SHORT_BUSY_TIMEOUT_MS = 60
+const LONG_STALE_TIMEOUT_MS = 60_000
+const HTTP_STATUS_SERVICE_UNAVAILABLE = 503
+const FROZEN_BACKUP_ISO = '2026-12-09T18:32:45.123Z'
 
 const EXPECTED_CORE_INDEX_NAMES = [
   'idx_schema_migrations_applied',
@@ -125,6 +133,8 @@ function createRunner(
     readonly backupDir?: string
     readonly maxBackupFiles?: number
     readonly coreMigrations?: readonly MigrationDefinition[]
+    readonly busyTimeoutMs?: number
+    readonly staleLockTimeoutMs?: number
   },
 ): MigrationRunner {
   return new MigrationRunner({
@@ -134,6 +144,8 @@ function createRunner(
     backupDir: overrides?.backupDir,
     maxBackupFiles: overrides?.maxBackupFiles,
     coreMigrations: overrides?.coreMigrations,
+    busyTimeoutMs: overrides?.busyTimeoutMs,
+    staleLockTimeoutMs: overrides?.staleLockTimeoutMs,
   })
 }
 
@@ -738,6 +750,150 @@ describe('SHA-256 Tamper Detection, Validation & SQLite VACUUM INTO Rolling Back
       snapshotDb.close()
     }
   })
+
+  it('includes PID and 4-byte random hex suffix in backup filenames with zero same-millisecond collision', async () => {
+    const { dirPath, dbPath } = createTempDbPath()
+    const secondDbPath = path.join(dirPath, 'second.db')
+    const backupDir = path.join(dirPath, 'shared-backups')
+    const firstConn = createSqliteConnection({ filename: dbPath })
+    const secondConn = createSqliteConnection({ filename: secondDbPath })
+    openConnections.push(firstConn, secondConn)
+
+    const expectedPattern = new RegExp(
+      `^elysia-pre-0001_init_core-.*-p${process.pid}-[0-9a-f]{8}\\.db\\.bak$`,
+    )
+    const isoSpy = vi.spyOn(Date.prototype, 'toISOString').mockReturnValue(FROZEN_BACKUP_ISO)
+    try {
+      const firstReport = await createRunner(firstConn, { backupDir }).runCoreMigrations()
+      const secondReport = await createRunner(secondConn, { backupDir }).runCoreMigrations()
+
+      expect(firstReport.backupPath).not.toBeNull()
+      expect(secondReport.backupPath).not.toBeNull()
+      expect(firstReport.backupPath).not.toBe(secondReport.backupPath)
+      expect(path.basename(firstReport.backupPath as string)).toMatch(expectedPattern)
+      expect(path.basename(secondReport.backupPath as string)).toMatch(expectedPattern)
+      expect(fs.existsSync(firstReport.backupPath as string)).toBe(true)
+      expect(fs.existsSync(secondReport.backupPath as string)).toBe(true)
+    } finally {
+      isoSpy.mockRestore()
+    }
+  })
+
+  it('serializes concurrent SQLite migrations via .migrate.lock, reclaims stale locks, and leaves zero lock residue', async () => {
+    const { dbPath } = createTempDbPath()
+    const lockPath = `${dbPath}.migrate.lock`
+    const connA = createSqliteConnection({ filename: dbPath })
+    const connB = createSqliteConnection({ filename: dbPath })
+    openConnections.push(connA, connB)
+
+    const events: string[] = []
+    const observedPayloads: Array<{ readonly pid?: number; readonly createdAt?: number }> = []
+    const slowCoreMigration: MigrationDefinition = {
+      ...CORE_INIT_MIGRATION,
+      async up(db, dialect) {
+        events.push('start')
+        expect(fs.existsSync(lockPath)).toBe(true)
+        observedPayloads.push(
+          JSON.parse(fs.readFileSync(lockPath, 'utf8')) as {
+            readonly pid?: number
+            readonly createdAt?: number
+          },
+        )
+        await new Promise((resolve) => setTimeout(resolve, LOCK_HOLD_DELAY_MS))
+        await CORE_INIT_MIGRATION.up(db, dialect)
+        events.push('end')
+      },
+    }
+
+    const runnerA = createRunner(connA, { coreMigrations: [slowCoreMigration] })
+    const runnerB = createRunner(connB, { coreMigrations: [slowCoreMigration] })
+    const [reportA, reportB] = await Promise.all([
+      runnerA.runCoreMigrations(),
+      runnerB.runCoreMigrations(),
+    ])
+
+    expect(events).toEqual(['start', 'end'])
+    expect(observedPayloads).toHaveLength(1)
+    expect(observedPayloads[0]?.pid).toBe(process.pid)
+    expect(typeof observedPayloads[0]?.createdAt).toBe('number')
+    expect(reportA.applied.length + reportB.applied.length).toBe(1)
+    expect(reportA.skipped.length + reportB.skipped.length).toBe(1)
+    expect(fs.existsSync(lockPath)).toBe(false)
+
+    // External live lock delays acquisition until released, then cleans up cleanly.
+    const nextMigrations = [
+      CORE_INIT_MIGRATION,
+      createSyntheticCoreMigration(SECOND_MIGRATION_NUMBER),
+    ]
+    fs.writeFileSync(
+      lockPath,
+      JSON.stringify({
+        pid: process.pid,
+        scope: CORE_MIGRATION_SCOPE,
+        createdAt: Date.now(),
+        token: 'ext',
+      }),
+      'utf8',
+    )
+    const releaseTimer = setTimeout(() => {
+      fs.rmSync(lockPath, { force: true })
+    }, EXTERNAL_LOCK_RELEASE_MS)
+    try {
+      const waitedReport = await createRunner(connA, {
+        coreMigrations: nextMigrations,
+      }).runCoreMigrations()
+      expect(waitedReport.applied).toEqual(['0002_extra_marker_0002'])
+      expect(fs.existsSync(lockPath)).toBe(false)
+    } finally {
+      clearTimeout(releaseTimer)
+    }
+
+    // Stale lock file past staleLockTimeoutMs is automatically reclaimed.
+    fs.writeFileSync(
+      lockPath,
+      JSON.stringify({
+        pid: 999_999,
+        scope: CORE_MIGRATION_SCOPE,
+        createdAt: Date.now() - STALE_LOCK_AGE_MS,
+        token: 'stale-owner',
+      }),
+      'utf8',
+    )
+    const staleReclaimReport = await createRunner(connA, {
+      coreMigrations: nextMigrations,
+      staleLockTimeoutMs: SHORT_STALE_TIMEOUT_MS,
+    }).runCoreMigrations()
+    expect(staleReclaimReport.skipped).toEqual(['0001_init_core', '0002_extra_marker_0002'])
+    expect(fs.existsSync(lockPath)).toBe(false)
+
+    // Fresh lock held beyond busyTimeoutMs fails with retryable 503 MigrationError without deleting owner lock.
+    fs.writeFileSync(
+      lockPath,
+      JSON.stringify({
+        pid: process.pid,
+        scope: CORE_MIGRATION_SCOPE,
+        createdAt: Date.now(),
+        token: 'active-contender',
+      }),
+      'utf8',
+    )
+    try {
+      const timeoutError = await expectAsyncMigrationError(
+        () =>
+          createRunner(connB, {
+            coreMigrations: nextMigrations,
+            busyTimeoutMs: SHORT_BUSY_TIMEOUT_MS,
+            staleLockTimeoutMs: LONG_STALE_TIMEOUT_MS,
+          }).runCoreMigrations(),
+        MigrationErrorCode.EXECUTION_FAILED,
+        HTTP_STATUS_SERVICE_UNAVAILABLE,
+      )
+      expect(timeoutError.retryable).toBe(true)
+      expect(fs.existsSync(lockPath)).toBe(true)
+    } finally {
+      fs.rmSync(lockPath, { force: true })
+    }
+  })
 })
 
 describe('Plugin Migration Prefix Whitelist, Reserved Names & Runtime SQL Guardrails', () => {
@@ -942,5 +1098,69 @@ describe('Plugin Migration Prefix Whitelist, Reserved Names & Runtime SQL Guardr
       () => runner.runPluginMigrations('nested_tx'),
       MigrationErrorCode.FORBIDDEN_TABLE_ACCESS,
     )
+  })
+
+  it('blocks CREATE VIRTUAL TABLE, PG INHERITS/PARTITION OF, and COMMENT ON write-domain bypasses', async () => {
+    const forbiddenBypassSql = [
+      'CREATE VIRTUAL TABLE users USING fts5(content)',
+      'CREATE VIRTUAL TABLE IF NOT EXISTS users_fts USING fts5(content)',
+      'CREATE VIRTUAL TABLE "users" USING fts5(content)',
+      'CREATE VIRTUAL TABLE other__fts USING fts5(content)',
+      'CREATE VIRTUAL TABLE main.foo__fts USING fts5(content)',
+      'CREATE TABLE foo__evil () INHERITS (users)',
+      'CREATE TABLE foo__evil (id TEXT) INHERITS (foo__base, users)',
+      'CREATE TABLE foo__evil (id TEXT) INHERITS (other__base)',
+      'CREATE TABLE foo__evil (id TEXT) INHERITS (public.users)',
+      'ALTER TABLE foo__evil INHERIT users',
+      'ALTER TABLE foo__evil NO INHERIT users',
+      'CREATE TABLE foo__part PARTITION OF users DEFAULT',
+      'ALTER TABLE foo__parent ATTACH PARTITION users DEFAULT',
+      "COMMENT ON TABLE users IS 'pwn'",
+      "COMMENT ON COLUMN users.display_name IS 'pwn'",
+      "COMMENT ON INDEX idx_users_active_level IS 'pwn'",
+      "COMMENT ON VIEW core_view IS 'pwn'",
+      "CREATE TABLE foo__ok (id TEXT PRIMARY KEY); COMMENT ON TABLE users IS 'pwn'",
+    ]
+    for (const statement of forbiddenBypassSql) {
+      expectSyncMigrationError(
+        () => assertPluginSqlAllowed(statement, 'foo'),
+        MigrationErrorCode.FORBIDDEN_TABLE_ACCESS,
+        HTTP_STATUS_BAD_REQUEST,
+      )
+    }
+
+    // Legitimate plugin-scoped virtual tables, intra-plugin inheritance, and columns named inherit/comment remain allowed.
+    const allowedStatements = [
+      'CREATE VIRTUAL TABLE foo__search USING fts5(body)',
+      'CREATE VIRTUAL TABLE IF NOT EXISTS foo__docs USING fts5(title, body)',
+      'CREATE TABLE foo__child (extra TEXT) INHERITS (foo__parent)',
+      'ALTER TABLE foo__child INHERIT foo__parent',
+      'CREATE TABLE foo__rules (id TEXT PRIMARY KEY, inherit INTEGER NOT NULL DEFAULT 0, comment TEXT)',
+      'ALTER TABLE foo__rules ADD COLUMN inherit INTEGER',
+    ]
+    for (const statement of allowedStatements) {
+      expect(() => assertPluginSqlAllowed(statement, 'foo')).not.toThrow()
+    }
+
+    // End-to-end runtime enforcement via MigrationRunner rejects virtual table escape and leaves zero recorded rows.
+    const connection = openMemoryConnection()
+    const runner = createRunner(connection)
+    await runner.runCoreMigrations()
+    runner.registerPluginMigrations('foo', [
+      {
+        version: '0001_virtual_escape',
+        name: 'Attempt unprefixed virtual table',
+        checksumSource: 'CREATE VIRTUAL TABLE users USING fts5(content)',
+        async up(context) {
+          await context.executeSql('CREATE VIRTUAL TABLE users USING fts5(content)')
+        },
+      },
+    ])
+    await expectAsyncMigrationError(
+      () => runner.runPluginMigrations('foo'),
+      MigrationErrorCode.FORBIDDEN_TABLE_ACCESS,
+      HTTP_STATUS_BAD_REQUEST,
+    )
+    expect(await runner.listAppliedMigrations('plugin:foo')).toHaveLength(0)
   })
 })

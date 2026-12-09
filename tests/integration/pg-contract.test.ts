@@ -244,6 +244,7 @@ const PG_IDENTITY_PK_PATTERN =
   /\bBIGINT\s+GENERATED\s+BY\s+DEFAULT\s+AS\s+IDENTITY\s+PRIMARY\s+KEY\b/gi
 const PG_JSONB_CAST_PATTERN = /('(?:''|[^'])*')::jsonb/gi
 const PG_START_TRANSACTION_PATTERN = /^\s*(?:BEGIN|START\s+TRANSACTION\b[\s\S]*)$/i
+const PG_ADVISORY_LOCK_PATTERN = /^\s*SELECT\s+pg_advisory_(?:xact_)?(?:un)?lock\s*\(/i
 const PG_PARAM_TOKEN_PATTERN = /\$(\d+)/g
 const RETURNING_CLAUSE_PATTERN = /\bRETURNING\b/i
 const SQL_FIRST_WORD_PATTERN = /^\s*([A-Za-z]+)/
@@ -356,6 +357,9 @@ function executeSimulatedPgStatement(
   if (command === 'COMMIT' || command === 'ROLLBACK') {
     ctx.backing.raw.exec(command)
     return { command, rowCount: 0, rows: [] }
+  }
+  if (PG_ADVISORY_LOCK_PATTERN.test(trimmed)) {
+    return { command: 'SELECT', rowCount: 1, rows: [{ pg_advisory_lock: true }] }
   }
 
   const sqliteTranslatedDdl = trimmed

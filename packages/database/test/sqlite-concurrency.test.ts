@@ -2,6 +2,8 @@ import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
 import { Worker } from 'node:worker_threads'
+import { ElysiaError } from '@elysia-ai/kernel'
+import type { Database as BetterSqlite3Database } from 'better-sqlite3'
 import type { CompiledQuery, DatabaseConnection } from 'kysely'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
@@ -11,6 +13,7 @@ import {
   createBitwiseSetExpression,
   createBitwiseToggleExpression,
   createSqliteConnection,
+  DatabaseError,
   hasBitFlag,
   ImmediateSqliteDialect,
   ImmediateSqliteDriver,
@@ -20,9 +23,11 @@ import {
   runWalCheckpoint,
   SQLITE_BUSY_TIMEOUT_MS,
   SQLITE_CACHE_SIZE_KIB,
+  SQLITE_GOLDEN_PRAGMAS,
   SQLITE_MEMORY_PATH,
   SQLITE_WAL_AUTOCHECKPOINT_PAGES,
   type SqliteConnectionHandle,
+  SqliteErrorCode,
   WalCheckpointMode,
 } from '../src/dialects/sqlite.ts'
 import { MigrationRunner } from '../src/migrations/runner.ts'
@@ -48,6 +53,11 @@ const INVALID_OVERFLOW_BITMASK = 0x80000000
 const INVALID_FLOAT_BITMASK = 1.5
 const INVALID_BUSY_TIMEOUT_MS = -100
 const EVEN_STEP = 2
+const CUSTOM_BUSY_TIMEOUT_MS = 2500
+const SHORT_WAL_RETRY_BUDGET_MS = 45
+const TRANSIENT_BUSY_FAILURES = 2
+const EXPECTED_TRANSIENT_WAL_ATTEMPTS = TRANSIENT_BUSY_FAILURES + 1
+const HTTP_STATUS_SERVICE_UNAVAILABLE = 503
 
 const openConnections: SqliteConnectionHandle[] = []
 const createdTempDirs: string[] = []
@@ -178,6 +188,103 @@ describe('SQLite Golden PRAGMAs, URL Resolution & WAL Checkpoint', () => {
     expect(unusedConnection.raw.open).toBe(true)
     await unusedConnection.close()
     expect(unusedConnection.raw.open).toBe(false)
+  })
+
+  it('orders busy_timeout strictly before journal_mode = WAL, skips redundant WAL switches, and retries SQLITE_BUSY', async () => {
+    const busyTimeoutIndex = SQLITE_GOLDEN_PRAGMAS.findIndex((directive) =>
+      directive.startsWith('busy_timeout = '),
+    )
+    const walIndex = SQLITE_GOLDEN_PRAGMAS.indexOf('journal_mode = WAL')
+    expect(busyTimeoutIndex).toBe(0)
+    expect(walIndex).toBeGreaterThan(busyTimeoutIndex)
+
+    // Verify cold-start non-WAL DB executes busy_timeout before probing and setting journal_mode = WAL.
+    const coldPragmaCalls: string[] = []
+    const coldMockDb = {
+      pragma(directive: string, options?: { readonly simple?: boolean }) {
+        coldPragmaCalls.push(directive)
+        if (directive === 'journal_mode' && options?.simple) {
+          return 'delete'
+        }
+        return undefined
+      },
+    } as unknown as BetterSqlite3Database
+    applySqliteGoldenPragmas(coldMockDb, { busyTimeoutMs: CUSTOM_BUSY_TIMEOUT_MS })
+    expect(coldPragmaCalls.indexOf(`busy_timeout = ${CUSTOM_BUSY_TIMEOUT_MS}`)).toBe(0)
+    expect(coldPragmaCalls.indexOf('journal_mode')).toBe(1)
+    expect(coldPragmaCalls.indexOf('journal_mode = WAL')).toBe(2)
+
+    // Verify already-WAL DB skips redundant journal_mode = WAL write pragma.
+    const warmPragmaCalls: string[] = []
+    const warmMockDb = {
+      pragma(directive: string, options?: { readonly simple?: boolean }) {
+        warmPragmaCalls.push(directive)
+        if (directive === 'journal_mode' && options?.simple) {
+          return 'wal'
+        }
+        return undefined
+      },
+    } as unknown as BetterSqlite3Database
+    applySqliteGoldenPragmas(warmMockDb)
+    expect(warmPragmaCalls[0]).toBe(`busy_timeout = ${SQLITE_BUSY_TIMEOUT_MS}`)
+    expect(warmPragmaCalls).toContain('journal_mode')
+    expect(warmPragmaCalls).not.toContain('journal_mode = WAL')
+
+    // Verify transient SQLITE_BUSY during journal_mode = WAL succeeds after short backoff retries.
+    let walSwitchAttempts = 0
+    const transientBusyDb = {
+      pragma(directive: string, options?: { readonly simple?: boolean }) {
+        if (directive === 'journal_mode' && options?.simple) {
+          return 'delete'
+        }
+        if (directive === 'journal_mode = WAL') {
+          walSwitchAttempts += 1
+          if (walSwitchAttempts <= TRANSIENT_BUSY_FAILURES) {
+            throw Object.assign(new Error('database is locked'), { code: 'SQLITE_BUSY' })
+          }
+        }
+        return undefined
+      },
+    } as unknown as BetterSqlite3Database
+    applySqliteGoldenPragmas(transientBusyDb)
+    expect(walSwitchAttempts).toBe(EXPECTED_TRANSIENT_WAL_ATTEMPTS)
+
+    // Verify persistent SQLITE_BUSY wraps final failure in structured DatabaseError.
+    const persistentBusyDb = {
+      pragma(directive: string, options?: { readonly simple?: boolean }) {
+        if (directive === 'journal_mode' && options?.simple) {
+          return 'delete'
+        }
+        if (directive === 'journal_mode = WAL') {
+          throw Object.assign(new Error('database is locked'), { code: 'SQLITE_BUSY' })
+        }
+        return undefined
+      },
+    } as unknown as BetterSqlite3Database
+    let caughtError: unknown
+    try {
+      applySqliteGoldenPragmas(persistentBusyDb, { busyTimeoutMs: SHORT_WAL_RETRY_BUDGET_MS })
+    } catch (error) {
+      caughtError = error
+    }
+    expect(DatabaseError.is(caughtError)).toBe(true)
+    expect(ElysiaError.is(caughtError)).toBe(true)
+    const dbError = caughtError as DatabaseError
+    expect(dbError.code).toBe(SqliteErrorCode.BUSY)
+    expect(dbError.httpStatus).toBe(HTTP_STATUS_SERVICE_UNAVAILABLE)
+    expect(dbError.retryable).toBe(true)
+    expect(dbError.cause).toBeInstanceOf(Error)
+
+    // Verify opening a second file-backed connection succeeds while the first holds BEGIN IMMEDIATE.
+    const { connection: primaryConn, dbPath } = await openMigratedFileDb()
+    primaryConn.raw.exec('BEGIN IMMEDIATE')
+    try {
+      const secondaryConn = createSqliteConnection({ filename: dbPath })
+      openConnections.push(secondaryConn)
+      expect(readSqlitePragmas(secondaryConn.raw).journalMode).toBe('wal')
+    } finally {
+      primaryConn.raw.exec('ROLLBACK')
+    }
   })
 })
 

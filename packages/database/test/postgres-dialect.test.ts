@@ -1,5 +1,21 @@
 import { EventEmitter } from 'node:events'
-import { ElysiaError } from '@elysia-ai/kernel'
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import {
+  type ConfigPatchResult,
+  type ConfigReconciledEvent,
+  type ConfigService,
+  type ConfigSnapshot,
+  type Context,
+  createKernel,
+  type DatabaseConfig,
+  ElysiaError,
+  type ElysiaRootConfig,
+  HotReloadLevel,
+  RootChildGroup,
+  Service,
+} from '@elysia-ai/kernel'
 import { type PostgresPoolClient, type PostgresQueryResult, sql } from 'kysely'
 import { type PoolConfig, types as pgGlobalTypes } from 'pg'
 import { describe, expect, it } from 'vitest'
@@ -9,10 +25,13 @@ import {
   buildInsertIgnoreStatement,
   buildLockingClause,
   buildPostgresPoolConfig,
+  CORE_MIGRATION_SCOPE,
+  computeMigrationScopeLockKey,
   createPgInt8Parser,
   createPgJsonbParser,
   createPgTypeOverrides,
   createPostgresConnection,
+  DatabaseService,
   DB_DIALECT_MISMATCH_CODE,
   DB_DIALECT_UNSUPPORTED_CODE,
   DB_PG_SQL_INCOMPATIBLE_CODE,
@@ -37,6 +56,7 @@ import {
   MigrationError,
   MigrationErrorCode,
   MigrationRunner,
+  PG_CONFIG_REVISIONS_LOCK_KEY,
   PG_OID_INT8,
   PG_OID_JSON,
   PG_OID_JSONB,
@@ -90,8 +110,21 @@ const MOCK_WAITING_CLIENTS = 1
 const HTTP_STATUS_BAD_REQUEST = 400
 const HTTP_STATUS_NOT_IMPLEMENTED = 501
 const HTTP_STATUS_SERVICE_UNAVAILABLE = 503
+const AUDIT_TEST_TEMP_PREFIX = 'elysia-pg-audit-lock-'
+const AUDIT_SHA256_LENGTH = 64
+const AUDIT_DEFAULT_RANK = 10
+const AUDIT_DEFAULT_PORT = 3777
+const AUDIT_DEFAULT_RING_SIZE = 1000
+const AUDIT_DEFAULT_DRAIN_MS = 5000
+const AUDIT_DEFAULT_HARD_MS = 10000
+const AUDIT_DEFAULT_FAILOVER_MS = 5000
+const AUDIT_DEFAULT_MAX_STEPS = 20
+const AUDIT_DEFAULT_MAX_TURNS = 4
+const AUDIT_DEFAULT_TEMP = 0.7
+const AUDIT_DEFAULT_APPROVAL_MS = 300000
 
 interface RecordedQueryCall {
+  readonly clientId: number
   readonly sql: string
   readonly parameters: readonly unknown[]
 }
@@ -117,6 +150,7 @@ class FakePgPool extends EventEmitter implements PostgresPoolLike {
   ended = false
   endCallCount = 0
 
+  private nextClientId = 0
   private readonly connectError: Error | undefined
   private readonly endError: Error | undefined
   private readonly onQuery: FakePgPoolOptions['onQuery']
@@ -136,6 +170,8 @@ class FakePgPool extends EventEmitter implements PostgresPoolLike {
     if (this.connectError) {
       throw this.connectError
     }
+    this.nextClientId += 1
+    const clientId = this.nextClientId
     const executedQueries = this.executedQueries
     const onQuery = this.onQuery
     const client: PostgresPoolClient = {
@@ -145,7 +181,7 @@ class FakePgPool extends EventEmitter implements PostgresPoolLike {
             ? sqlOrConfig
             : String((sqlOrConfig as { readonly text?: unknown }).text ?? '')
         const normalizedParams = parameters ?? []
-        executedQueries.push({ sql: sqlText, parameters: [...normalizedParams] })
+        executedQueries.push({ clientId, sql: sqlText, parameters: [...normalizedParams] })
         if (onQuery) {
           return onQuery(sqlText, normalizedParams)
         }
@@ -669,6 +705,257 @@ describe('PostgreSQL Compatibility Helpers (pg-compat.ts) & MigrationRunner PG M
     ]
     for (const statement of allowedScopedPgStatements) {
       expect(() => assertPluginSqlAllowed(statement, 'rss')).not.toThrow()
+    }
+  })
+
+  it('acquires and releases session-scoped pg_advisory_lock on the same pinned connection during PG migrations', async () => {
+    const appliedMigrations: Record<string, unknown>[] = []
+    const { factory, getCreatedPool } = createFakePoolFactory({
+      async onQuery(sqlText, parameters) {
+        if (sqlText.includes('from "schema_migrations"')) {
+          return { command: 'SELECT', rowCount: appliedMigrations.length, rows: appliedMigrations }
+        }
+        if (sqlText.startsWith('insert into "schema_migrations"')) {
+          const [scope, version, name, checksum, appliedAt, executionMs] = parameters
+          appliedMigrations.push({
+            scope,
+            version,
+            name,
+            checksum,
+            applied_at: appliedAt,
+            execution_ms: executionMs,
+          })
+          return { command: 'INSERT', rowCount: 1, rows: [] }
+        }
+        return { command: 'SELECT', rowCount: 0, rows: [] }
+      },
+    })
+
+    const handle = createPostgresConnection({ connectionString: PG_TEST_URL, poolFactory: factory })
+    const runner = new MigrationRunner({
+      db: handle.kysely,
+      dialect: DbDialect.POSTGRES,
+    })
+
+    const expectedLockKey = computeMigrationScopeLockKey(CORE_MIGRATION_SCOPE)
+    await runner.runCoreMigrations()
+
+    const queries = getCreatedPool().executedQueries
+    const lockIndex = queries.findIndex((entry) =>
+      entry.sql.includes(`pg_advisory_lock(${expectedLockKey})`),
+    )
+    const selectAppliedIndex = queries.findIndex((entry) =>
+      entry.sql.includes('from "schema_migrations"'),
+    )
+    const insertMigrationIndex = queries.findIndex((entry) =>
+      entry.sql.startsWith('insert into "schema_migrations"'),
+    )
+    const unlockIndex = queries.findIndex((entry) =>
+      entry.sql.includes(`pg_advisory_unlock(${expectedLockKey})`),
+    )
+
+    expect(lockIndex).toBe(0)
+    expect(selectAppliedIndex).toBeGreaterThan(lockIndex)
+    expect(insertMigrationIndex).toBeGreaterThan(selectAppliedIndex)
+    expect(unlockIndex).toBeGreaterThan(insertMigrationIndex)
+    expect(queries[lockIndex]?.clientId).toBe(queries[unlockIndex]?.clientId)
+
+    // Verify pg_advisory_unlock still executes in finally when a migration throws.
+    const failingRunner = new MigrationRunner({
+      db: handle.kysely,
+      dialect: DbDialect.POSTGRES,
+      coreMigrations: [
+        {
+          version: '0001_init_core',
+          name: 'Matching applied core',
+          checksumSource: 'tampered-mismatch',
+          async up() {},
+        },
+      ],
+    })
+    const queryCountBeforeFailure = queries.length
+    await expect(failingRunner.runCoreMigrations()).rejects.toThrow(MigrationError)
+
+    const failureQueries = queries.slice(queryCountBeforeFailure)
+    const failLock = failureQueries.find((entry) =>
+      entry.sql.includes(`pg_advisory_lock(${expectedLockKey})`),
+    )
+    const failUnlock = failureQueries.find((entry) =>
+      entry.sql.includes(`pg_advisory_unlock(${expectedLockKey})`),
+    )
+    expect(failLock).toBeDefined()
+    expect(failUnlock).toBeDefined()
+    expect(failLock?.clientId).toBe(failUnlock?.clientId)
+    await handle.destroy()
+  })
+
+  it('executes pg_advisory_xact_lock before SELECT MAX(rev) inside PostgreSQL config_revisions audit transactions', async () => {
+    const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), AUDIT_TEST_TEMP_PREFIX))
+    const appliedMigrations: Record<string, unknown>[] = []
+    const { factory, getCreatedPool } = createFakePoolFactory({
+      async onQuery(sqlText, parameters) {
+        if (sqlText.includes('from "schema_migrations"')) {
+          return { command: 'SELECT', rowCount: appliedMigrations.length, rows: appliedMigrations }
+        }
+        if (sqlText.startsWith('insert into "schema_migrations"')) {
+          const [scope, version, name, checksum, appliedAt, executionMs] = parameters
+          appliedMigrations.push({
+            scope,
+            version,
+            name,
+            checksum,
+            applied_at: appliedAt,
+            execution_ms: executionMs,
+          })
+          return { command: 'INSERT', rowCount: 1, rows: [] }
+        }
+        if (sqlText.includes('MAX(rev)')) {
+          return { command: 'SELECT', rowCount: 1, rows: [{ maxRev: 1 }] }
+        }
+        return { command: 'SELECT', rowCount: 0, rows: [] }
+      },
+    })
+
+    class PgAuditStubConfigService extends Service implements ConfigService {
+      static readonly provide = 'config' as const
+      private readonly snapshot: ConfigSnapshot
+
+      constructor(ctx: Context, database: DatabaseConfig) {
+        super(ctx, PgAuditStubConfigService.provide)
+        const data: ElysiaRootConfig = {
+          schemaVersion: 1,
+          runtime: {
+            prefixes: ['/'],
+            nicknames: ['elysia'],
+            defaultLocale: 'zh-CN',
+            selfMessagePolicy: 'ignore',
+            strictSecrets: false,
+            permissionLevels: [
+              { id: 'member', label: 'Member', rank: AUDIT_DEFAULT_RANK, tierAlias: 'member' },
+            ],
+            defaultChannelRouting: {
+              mode: 'shared',
+              fallback: 'claim',
+              allowMentionOverride: true,
+              failoverGraceMs: AUDIT_DEFAULT_FAILOVER_MS,
+            },
+            log: {
+              level: 'info',
+              ringBufferSize: AUDIT_DEFAULT_RING_SIZE,
+              file: { enabled: false },
+            },
+            shutdown: {
+              drainTimeoutMs: AUDIT_DEFAULT_DRAIN_MS,
+              hardTimeoutMs: AUDIT_DEFAULT_HARD_MS,
+            },
+          },
+          database,
+          webui: {
+            enabled: false,
+            host: '127.0.0.1',
+            port: AUDIT_DEFAULT_PORT,
+            auth: { mode: 'token' },
+          },
+          agent: {
+            defaultModel: 'openai/gpt-4.1',
+            maxStepsPerTurn: AUDIT_DEFAULT_MAX_STEPS,
+            maxConcurrentTurns: AUDIT_DEFAULT_MAX_TURNS,
+            defaultTemperature: AUDIT_DEFAULT_TEMP,
+            approvalTimeoutMs: AUDIT_DEFAULT_APPROVAL_MS,
+          },
+          entries: [],
+        }
+        this.snapshot = {
+          rev: 1,
+          snapshotHash: 'a'.repeat(AUDIT_SHA256_LENGTH),
+          loadedAt: UTC_TIMESTAMP_MS,
+          data,
+        }
+      }
+
+      getSnapshot(): ConfigSnapshot {
+        return this.snapshot
+      }
+      getMaskedSnapshot() {
+        return { rev: 1, snapshotHash: this.snapshot.snapshotHash, rawJsonc: '{}', data: {} }
+      }
+      getSecret() {
+        return undefined
+      }
+      async setSecret() {}
+      async deleteSecret() {
+        return false
+      }
+      listSecretKeys() {
+        return []
+      }
+      validate() {
+        return { ok: true, issues: [] }
+      }
+      async patch(): Promise<ConfigPatchResult> {
+        throw new Error('unused')
+      }
+      async reloadFromDisk(): Promise<ConfigReconciledEvent> {
+        throw new Error('unused')
+      }
+      watch() {
+        return () => {}
+      }
+    }
+
+    const kernel = createKernel({ rootDir: tempDir, logDestination: { write() {} } })
+    try {
+      await kernel.mountRootChild(RootChildGroup.CONTROL_PLANE, PgAuditStubConfigService, {
+        dialect: DbDialect.POSTGRES,
+        url: PG_TEST_URL,
+        pool: { max: DEFAULT_PG_POOL_MAX },
+      })
+      await kernel.mountRootChild(RootChildGroup.DATABASE, DatabaseService, {
+        baseDir: tempDir,
+        postgresPoolFactory: factory,
+      })
+
+      const pool = getCreatedPool()
+      const queriesBeforeAudit = pool.executedQueries.length
+
+      kernel.root.emit('config/reconciled', {
+        status: 'applied',
+        rev: 2,
+        actor: 'webui:admin',
+        summary: 'Update locale on PG',
+        level: HotReloadLevel.L0_HOT_READ,
+        restartRequired: false,
+        snapshotHash: 'b'.repeat(AUDIT_SHA256_LENGTH),
+        redactedPatch: [{ op: 'replace', path: '/runtime/defaultLocale', value: 'en-US' }],
+        changedPointers: ['/runtime/defaultLocale'],
+        affectedEntryIds: [],
+        timestamp: UTC_TIMESTAMP_MS,
+      })
+      await kernel.root.db.flushAuditWrites()
+
+      const auditQueries = pool.executedQueries.slice(queriesBeforeAudit)
+      const beginTxIndex = auditQueries.findIndex((entry) =>
+        /^\s*(?:begin|start\s+transaction)/i.test(entry.sql),
+      )
+      const xactLockIndex = auditQueries.findIndex((entry) =>
+        entry.sql.includes(`pg_advisory_xact_lock(${PG_CONFIG_REVISIONS_LOCK_KEY})`),
+      )
+      const maxRevIndex = auditQueries.findIndex((entry) => entry.sql.includes('MAX(rev)'))
+      const insertIndex = auditQueries.findIndex((entry) =>
+        entry.sql.includes('insert into "config_revisions"'),
+      )
+      const commitIndex = auditQueries.findIndex((entry) => /^\s*commit\b/i.test(entry.sql))
+
+      expect(beginTxIndex).toBeGreaterThanOrEqual(0)
+      expect(xactLockIndex).toBeGreaterThan(beginTxIndex)
+      expect(maxRevIndex).toBeGreaterThan(xactLockIndex)
+      expect(insertIndex).toBeGreaterThan(maxRevIndex)
+      expect(commitIndex).toBeGreaterThan(insertIndex)
+      expect(auditQueries[xactLockIndex]?.clientId).toBe(auditQueries[maxRevIndex]?.clientId)
+      expect(auditQueries[xactLockIndex]?.clientId).toBe(auditQueries[insertIndex]?.clientId)
+    } finally {
+      await kernel.shutdown()
+      fs.rmSync(tempDir, { recursive: true, force: true })
     }
   })
 })

@@ -1,4 +1,4 @@
-import { createHash } from 'node:crypto'
+import { createHash, randomBytes } from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import type { Database as BetterSqlite3Database } from 'better-sqlite3'
@@ -16,6 +16,7 @@ import {
   SqliteQueryCompiler,
   sql,
 } from 'kysely'
+import { SQLITE_BUSY_TIMEOUT_MS, SQLITE_MEMORY_PATH } from '../dialects/sqlite.ts'
 import { CORE_TABLE_NAME_SET, type DatabaseSchema } from '../schema.ts'
 import { buildSchemaMigrationsBootstrapStatements, CORE_MIGRATIONS } from './0001_init_core.ts'
 import {
@@ -71,18 +72,35 @@ const IDENTIFIER_SUFFIX_PATTERN = /^[a-z][a-z0-9_]*$/
 const BACKUP_FILE_PREFIX = 'elysia-pre-'
 const BACKUP_FILE_SUFFIX = '.db.bak'
 const BACKUP_DIR_SEGMENTS = ['backups', 'db'] as const
-const BACKUP_TIMESTAMP_SUFFIX_PATTERN = /-(\d{8}T\d{9}Z-\d+)\.db\.bak$/
+const BACKUP_RANDOM_BYTES = 4
+const BACKUP_PID_PREFIX = 'p'
+const BACKUP_TIMESTAMP_SUFFIX_PATTERN = /-(\d{8}T\d{9}Z-\d+(?:-p\d+-[0-9a-f]{8})?)\.db\.bak$/
 const BACKUP_SEQUENCE_PAD_LENGTH = 4
 const MTIME_SORT_KEY_PAD_LENGTH = 16
 const HTTP_STATUS_BAD_REQUEST = 400
 const HTTP_STATUS_CONFLICT = 409
+const HTTP_STATUS_SERVICE_UNAVAILABLE = 503
 const HASH_ALGORITHM_SHA256 = 'sha256'
 const HASH_DIGEST_HEX = 'hex'
 const FIRST_CAPTURE_GROUP = 1
 const SECOND_CAPTURE_GROUP = 2
+const PG_ADVISORY_LOCK_NAMESPACE = 'elysia:migration:'
+const PG_ADVISORY_LOCK_INT32_MASK = 0x7fffffff
+const SQLITE_MIGRATION_LOCK_SUFFIX = '.migrate.lock'
+const DEFAULT_SQLITE_STALE_LOCK_MS = 60_000
+const LOCK_RETRY_INITIAL_DELAY_MS = 20
+const LOCK_RETRY_MAX_DELAY_MS = 100
+const LOCK_RETRY_BACKOFF_FACTOR = 2
+const LOCK_RETRY_JITTER_MAX_MS = 15
+const LOCK_TOKEN_RANDOM_BYTES = 4
+const LOCK_UNLINK_MAX_ATTEMPTS = 5
+const LOCK_UNLINK_RETRY_DELAY_MS = 10
+const RETRYABLE_FS_LOCK_ERROR_CODES: ReadonlySet<string> = new Set(['EBUSY', 'EPERM', 'EACCES'])
+const FS_ERROR_EXISTS = 'EEXIST'
+const FS_ERROR_NOT_FOUND = 'ENOENT'
 
 const FORBIDDEN_PLUGIN_STATEMENT_PATTERN =
-  /^\s*(?:(?:PRAGMA|ATTACH|DETACH|VACUUM|BEGIN|COMMIT|END|ROLLBACK|SAVEPOINT|RELEASE|REINDEX|COPY|GRANT|REVOKE|LOCK|CLUSTER|ANALYZE|DO|SET|RESET|DISCARD|LISTEN|UNLISTEN|NOTIFY|PREPARE|EXECUTE|DEALLOCATE)\b|(?:CREATE|ALTER|DROP)\s+(?:SCHEMA|EXTENSION|ROLE|USER|DATABASE|TABLESPACE|FUNCTION|PROCEDURE|SYSTEM)\b)/i
+  /^\s*(?:(?:PRAGMA|ATTACH|DETACH|VACUUM|BEGIN|COMMIT|END|ROLLBACK|SAVEPOINT|RELEASE|REINDEX|COPY|GRANT|REVOKE|LOCK|CLUSTER|ANALYZE|DO|SET|RESET|DISCARD|LISTEN|UNLISTEN|NOTIFY|PREPARE|EXECUTE|DEALLOCATE|COMMENT)\b|(?:CREATE|ALTER|DROP)\s+(?:SCHEMA|EXTENSION|ROLE|USER|DATABASE|TABLESPACE|FUNCTION|PROCEDURE|SYSTEM)\b)/i
 
 const IDENT_TOKEN =
   '(?:"[^"]+"|`[^`]+`|\\[[^\\]]+\\]|[A-Za-z_][A-Za-z0-9_]*)(?:\\s*\\.\\s*(?:"[^"]+"|`[^`]+`|\\[[^\\]]+\\]|[A-Za-z_][A-Za-z0-9_]*))?'
@@ -90,7 +108,7 @@ const IDENT_LIST_TOKEN = `${IDENT_TOKEN}(?:\\s*,\\s*${IDENT_TOKEN})*`
 
 const TABLE_MUTATION_PATTERNS: readonly RegExp[] = [
   new RegExp(
-    `\\bCREATE\\s+(?:(?:TEMP|TEMPORARY|UNLOGGED)\\s+)?TABLE\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?(${IDENT_TOKEN})`,
+    `\\bCREATE\\s+(?:(?:TEMP|TEMPORARY|UNLOGGED)\\s+)?(?:VIRTUAL\\s+)?TABLE\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?(${IDENT_TOKEN})`,
     'gi',
   ),
   new RegExp(`\\bALTER\\s+TABLE\\s+(?:IF\\s+EXISTS\\s+)?(?:ONLY\\s+)?(${IDENT_TOKEN})`, 'gi'),
@@ -122,6 +140,8 @@ const TABLE_MUTATION_PATTERNS: readonly RegExp[] = [
     'gi',
   ),
   new RegExp(`\\bDELETE\\s+FROM\\s+(?:ONLY\\s+)?(${IDENT_TOKEN})`, 'gi'),
+  new RegExp(`\\bPARTITION\\s+OF\\s+(${IDENT_TOKEN})`, 'gi'),
+  new RegExp(`\\b(?:ATTACH|DETACH)\\s+PARTITION\\s+(${IDENT_TOKEN})`, 'gi'),
 ]
 
 const TABLE_LIST_MUTATION_PATTERNS: readonly RegExp[] = [
@@ -131,7 +151,14 @@ const TABLE_LIST_MUTATION_PATTERNS: readonly RegExp[] = [
     'gi',
   ),
   new RegExp(`\\bTRUNCATE\\s+(?:TABLE\\s+)?(?:ONLY\\s+)?(${IDENT_LIST_TOKEN})`, 'gi'),
+  new RegExp(`\\bINHERITS\\s*\\(\\s*(${IDENT_LIST_TOKEN})\\s*\\)`, 'gi'),
 ]
+
+const ALTER_TABLE_START_PATTERN = /^\s*ALTER\s+TABLE\b/i
+const ALTER_TABLE_INHERIT_PATTERN = new RegExp(
+  `(?<!\\b(?:ADD|DROP|ALTER|RENAME|COLUMN)\\s+)\\b(?:NO\\s+)?INHERIT\\s+(${IDENT_TOKEN})`,
+  'gi',
+)
 
 const CREATE_INDEX_PATTERN = new RegExp(
   `\\bCREATE\\s+(?:UNIQUE\\s+)?INDEX\\s+(?:CONCURRENTLY\\s+)?(?:IF\\s+NOT\\s+EXISTS\\s+)?(${IDENT_TOKEN})\\s+ON\\s+(?:ONLY\\s+)?(${IDENT_TOKEN})`,
@@ -175,6 +202,23 @@ export interface MigrationRunnerOptions {
   readonly coreMigrations?: readonly MigrationDefinition[]
   /** Optional callback invoked when PostgreSQL skips SQLite `VACUUM INTO` for logical backup. */
   readonly onBackupNotice?: (guidance: PreMigrationBackupGuidance) => void
+  /** Maximum wait in milliseconds for acquiring a file-backed SQLite `.migrate.lock`. */
+  readonly busyTimeoutMs?: number
+  /** Age threshold in milliseconds before an abandoned `.migrate.lock` is reclaimed as stale. */
+  readonly staleLockTimeoutMs?: number
+}
+
+/**
+ * Compute a deterministic non-negative 32-bit PostgreSQL advisory lock key for a migration scope.
+ *
+ * @param scope - Migration scope identifier (e.g. `'core'` or `'plugin:rss'`).
+ * @returns Non-negative 32-bit integer key compatible with `pg_advisory_lock`.
+ */
+export function computeMigrationScopeLockKey(scope: string): number {
+  const digest = createHash(HASH_ALGORITHM_SHA256)
+    .update(`${PG_ADVISORY_LOCK_NAMESPACE}${scope}`, 'utf8')
+    .digest()
+  return digest.readUInt32BE(0) & PG_ADVISORY_LOCK_INT32_MASK
 }
 
 /**
@@ -382,6 +426,14 @@ function assertSinglePluginStatementAllowed(statement: string, pluginShortName: 
   assertPatternGroupValid(statement, CREATE_TRIGGER_PATTERN, FIRST_CAPTURE_GROUP, assertTable)
   assertPatternGroupValid(statement, CREATE_TRIGGER_PATTERN, SECOND_CAPTURE_GROUP, assertTable)
   assertPatternGroupValid(statement, DROP_TRIGGER_PATTERN, FIRST_CAPTURE_GROUP, assertTable)
+  if (ALTER_TABLE_START_PATTERN.test(statement)) {
+    assertPatternGroupValid(
+      statement,
+      ALTER_TABLE_INHERIT_PATTERN,
+      FIRST_CAPTURE_GROUP,
+      assertTable,
+    )
+  }
   assertForeignKeyTargetsInStatement(statement, pluginShortName)
 }
 
@@ -503,7 +555,171 @@ function formatBackupTimestamp(now: Date): string {
   const isoDigits = now.toISOString().replaceAll('-', '').replaceAll(':', '').replace('.', '')
   nextBackupSequence += 1
   const paddedSequence = String(nextBackupSequence).padStart(BACKUP_SEQUENCE_PAD_LENGTH, '0')
-  return `${isoDigits}-${paddedSequence}`
+  const randomSuffix = randomBytes(BACKUP_RANDOM_BYTES).toString(HASH_DIGEST_HEX)
+  return `${isoDigits}-${paddedSequence}-${BACKUP_PID_PREFIX}${process.pid}-${randomSuffix}`
+}
+
+function sleepMs(durationMs: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, durationMs)
+  })
+}
+
+function getFsErrorCode(error: unknown): string | undefined {
+  if (!error || typeof error !== 'object') {
+    return undefined
+  }
+  const code = (error as { readonly code?: unknown }).code
+  return typeof code === 'string' ? code : undefined
+}
+
+function parseSqliteLockCreatedAt(rawContent: string): number | null {
+  try {
+    const parsed: unknown = JSON.parse(rawContent)
+    if (!parsed || typeof parsed !== 'object') return null
+    const createdAt = (parsed as { readonly createdAt?: unknown }).createdAt
+    return typeof createdAt === 'number' && Number.isFinite(createdAt) ? createdAt : null
+  } catch {
+    return null
+  }
+}
+
+async function tryReclaimStaleSqliteLock(
+  lockPath: string,
+  staleLockTimeoutMs: number,
+): Promise<boolean> {
+  try {
+    const stats = await fs.promises.stat(lockPath)
+    const rawContent = await fs.promises.readFile(lockPath, 'utf8')
+    const createdAt = parseSqliteLockCreatedAt(rawContent) ?? stats.mtimeMs
+    if (Date.now() - createdAt < staleLockTimeoutMs) {
+      return false
+    }
+    await fs.promises.unlink(lockPath)
+    return true
+  } catch (error) {
+    return getFsErrorCode(error) === FS_ERROR_NOT_FOUND
+  }
+}
+
+async function tryCreateSqliteLockFile(lockPath: string, payloadJson: string): Promise<boolean> {
+  let handle: fs.promises.FileHandle
+  try {
+    handle = await fs.promises.open(lockPath, 'wx')
+  } catch (error) {
+    if (getFsErrorCode(error) === FS_ERROR_EXISTS) return false
+    throw error
+  }
+  let writeSucceeded = false
+  try {
+    await handle.writeFile(payloadJson, 'utf8')
+    writeSucceeded = true
+    return true
+  } finally {
+    await handle.close()
+    if (!writeSucceeded) {
+      await fs.promises.unlink(lockPath).catch(() => {})
+    }
+  }
+}
+
+async function releaseSqliteLockFile(lockPath: string, expectedToken: string): Promise<void> {
+  for (let attempt = 0; attempt < LOCK_UNLINK_MAX_ATTEMPTS; attempt += 1) {
+    try {
+      const rawContent = await fs.promises.readFile(lockPath, 'utf8')
+      if (!rawContent.includes(expectedToken)) return
+      await fs.promises.unlink(lockPath)
+      return
+    } catch (error) {
+      const code = getFsErrorCode(error)
+      if (code === FS_ERROR_NOT_FOUND) return
+      if (!code || !RETRYABLE_FS_LOCK_ERROR_CODES.has(code)) return
+      await sleepMs(LOCK_UNLINK_RETRY_DELAY_MS)
+    }
+  }
+}
+
+async function acquireSqliteMigrationLock(
+  lockPath: string,
+  scope: string,
+  busyTimeoutMs: number,
+  staleLockTimeoutMs: number,
+): Promise<string> {
+  const token = randomBytes(LOCK_TOKEN_RANDOM_BYTES).toString(HASH_DIGEST_HEX)
+  const deadline = Date.now() + busyTimeoutMs
+  let retryDelayMs = LOCK_RETRY_INITIAL_DELAY_MS
+
+  while (true) {
+    const payloadJson = JSON.stringify({ pid: process.pid, scope, createdAt: Date.now(), token })
+    if (await tryCreateSqliteLockFile(lockPath, payloadJson)) {
+      return token
+    }
+    if (await tryReclaimStaleSqliteLock(lockPath, staleLockTimeoutMs)) {
+      continue
+    }
+    const remainingMs = deadline - Date.now()
+    if (remainingMs <= 0) {
+      throw new MigrationError({
+        code: MigrationErrorCode.EXECUTION_FAILED,
+        message: `Timed out after ${busyTimeoutMs}ms waiting for SQLite migration lock "${lockPath}"`,
+        httpStatus: HTTP_STATUS_SERVICE_UNAVAILABLE,
+        retryable: true,
+        details: { scope, lockPath, busyTimeoutMs },
+      })
+    }
+    const jitterMs = Math.floor(Math.random() * LOCK_RETRY_JITTER_MAX_MS)
+    await sleepMs(Math.min(remainingMs, retryDelayMs + jitterMs))
+    retryDelayMs = Math.min(LOCK_RETRY_MAX_DELAY_MS, retryDelayMs * LOCK_RETRY_BACKOFF_FACTOR)
+  }
+}
+
+async function withSqliteScopeLock<TResult>(
+  lockPath: string,
+  scope: string,
+  busyTimeoutMs: number,
+  staleLockTimeoutMs: number,
+  work: () => Promise<TResult>,
+): Promise<TResult> {
+  const token = await acquireSqliteMigrationLock(lockPath, scope, busyTimeoutMs, staleLockTimeoutMs)
+  try {
+    return await work()
+  } finally {
+    await releaseSqliteLockFile(lockPath, token)
+  }
+}
+
+async function unlockPostgresAdvisoryLock(
+  pinnedDb: Kysely<DatabaseSchema>,
+  lockKey: number,
+  shouldSuppressError: boolean,
+): Promise<void> {
+  try {
+    await sql`SELECT pg_advisory_unlock(${sql.lit(lockKey)})`.execute(pinnedDb)
+  } catch (unlockError) {
+    if (!shouldSuppressError) {
+      throw unlockError
+    }
+  }
+}
+
+async function withPostgresScopeLock<TResult>(
+  db: Kysely<DatabaseSchema>,
+  scope: string,
+  work: (pinnedDb: Kysely<DatabaseSchema>) => Promise<TResult>,
+): Promise<TResult> {
+  const lockKey = computeMigrationScopeLockKey(scope)
+  return db.connection().execute(async (pinnedDb) => {
+    await sql`SELECT pg_advisory_lock(${sql.lit(lockKey)})`.execute(pinnedDb)
+    let hasPrimaryError = false
+    try {
+      return await work(pinnedDb)
+    } catch (error) {
+      hasPrimaryError = true
+      throw error
+    } finally {
+      await unlockPostgresAdvisoryLock(pinnedDb, lockKey, hasPrimaryError)
+    }
+  })
 }
 
 function extractBackupSortKey(fileName: string, fullPath: string): string {
@@ -656,6 +872,8 @@ export class MigrationRunner {
   readonly #maxBackupFiles: number
   readonly #coreMigrations: readonly MigrationDefinition[]
   readonly #onBackupNotice: ((guidance: PreMigrationBackupGuidance) => void) | undefined
+  readonly #busyTimeoutMs: number | undefined
+  readonly #staleLockTimeoutMs: number
   readonly #pluginMigrations = new Map<string, readonly PluginMigrationDefinition[]>()
 
   constructor(options: MigrationRunnerOptions) {
@@ -663,6 +881,20 @@ export class MigrationRunner {
     if (!Number.isInteger(maxBackupFiles) || maxBackupFiles < 1) {
       throw new RangeError(
         `MigrationRunner maxBackupFiles must be an integer >= 1, got ${maxBackupFiles}`,
+      )
+    }
+    if (
+      options.busyTimeoutMs !== undefined &&
+      (!Number.isInteger(options.busyTimeoutMs) || options.busyTimeoutMs < 0)
+    ) {
+      throw new RangeError(
+        `MigrationRunner busyTimeoutMs must be a non-negative integer, got ${options.busyTimeoutMs}`,
+      )
+    }
+    const staleLockTimeoutMs = options.staleLockTimeoutMs ?? DEFAULT_SQLITE_STALE_LOCK_MS
+    if (!Number.isInteger(staleLockTimeoutMs) || staleLockTimeoutMs < 1) {
+      throw new RangeError(
+        `MigrationRunner staleLockTimeoutMs must be an integer >= 1, got ${staleLockTimeoutMs}`,
       )
     }
 
@@ -673,6 +905,8 @@ export class MigrationRunner {
     this.#maxBackupFiles = maxBackupFiles
     this.#coreMigrations = options.coreMigrations ?? CORE_MIGRATIONS
     this.#onBackupNotice = options.onBackupNotice
+    this.#busyTimeoutMs = options.busyTimeoutMs
+    this.#staleLockTimeoutMs = staleLockTimeoutMs
   }
 
   /**
@@ -742,8 +976,15 @@ export class MigrationRunner {
    * @returns Applied migration records ordered by `scope` and `version`.
    */
   async listAppliedMigrations(scope?: string): Promise<readonly AppliedMigrationRecord[]> {
-    await this.#ensureMigrationsTable()
-    let query = this.#db
+    return this.#listAppliedMigrationsOnDb(this.#db, scope)
+  }
+
+  async #listAppliedMigrationsOnDb(
+    db: Kysely<DatabaseSchema>,
+    scope?: string,
+  ): Promise<readonly AppliedMigrationRecord[]> {
+    await this.#ensureMigrationsTable(db)
+    let query = db
       .selectFrom('schema_migrations')
       .select(['scope', 'version', 'name', 'checksum', 'applied_at', 'execution_ms'])
       .orderBy('scope', 'asc')
@@ -780,9 +1021,9 @@ export class MigrationRunner {
     }))
   }
 
-  async #ensureMigrationsTable(): Promise<void> {
+  async #ensureMigrationsTable(db: Kysely<DatabaseSchema> = this.#db): Promise<void> {
     for (const statement of buildSchemaMigrationsBootstrapStatements(this.#dialect)) {
-      await sql.raw(statement).execute(this.#db)
+      await sql.raw(statement).execute(db)
     }
   }
 
@@ -798,16 +1039,58 @@ export class MigrationRunner {
     return { sqliteDb: this.#sqliteDb, backupDir }
   }
 
-  async #runInWriteTransaction(
-    callback: (trx: Kysely<DatabaseSchema>) => Promise<void>,
-  ): Promise<void> {
-    await runDialectWriteTransaction(this.#db, this.#dialect, callback)
+  #resolveSqliteLockPath(): string | null {
+    if (this.#dialect !== DbDialect.SQLITE || !this.#sqliteDb || this.#sqliteDb.memory) {
+      return null
+    }
+    const dbName = this.#sqliteDb.name
+    if (!dbName || dbName === SQLITE_MEMORY_PATH) {
+      return null
+    }
+    return `${dbName}${SQLITE_MIGRATION_LOCK_SUFFIX}`
   }
 
-  async #applySingleMigration(scope: string, item: NormalizedMigrationItem): Promise<void> {
+  #resolveSqliteLockTimeoutMs(): number {
+    if (this.#busyTimeoutMs !== undefined) {
+      return this.#busyTimeoutMs
+    }
+    if (this.#sqliteDb?.open) {
+      const configured = Number(this.#sqliteDb.pragma('busy_timeout', { simple: true }))
+      if (Number.isFinite(configured) && configured >= 0) {
+        return configured
+      }
+    }
+    return SQLITE_BUSY_TIMEOUT_MS
+  }
+
+  async #withScopeLock<TResult>(
+    scope: string,
+    work: (lockedDb: Kysely<DatabaseSchema>) => Promise<TResult>,
+  ): Promise<TResult> {
+    if (this.#dialect === DbDialect.POSTGRES) {
+      return withPostgresScopeLock(this.#db, scope, work)
+    }
+    const lockPath = this.#resolveSqliteLockPath()
+    if (!lockPath) {
+      return work(this.#db)
+    }
+    return withSqliteScopeLock(
+      lockPath,
+      scope,
+      this.#resolveSqliteLockTimeoutMs(),
+      this.#staleLockTimeoutMs,
+      () => work(this.#db),
+    )
+  }
+
+  async #applySingleMigration(
+    db: Kysely<DatabaseSchema>,
+    scope: string,
+    item: NormalizedMigrationItem,
+  ): Promise<void> {
     const startedAt = performance.now()
     try {
-      await this.#runInWriteTransaction(async (trx) => {
+      await runDialectWriteTransaction(db, this.#dialect, async (trx) => {
         await item.run(trx, this.#dialect)
         const executionMs = Math.max(0, Math.round(performance.now() - startedAt))
         await trx
@@ -840,7 +1123,17 @@ export class MigrationRunner {
     migrations: readonly NormalizedMigrationItem[],
   ): Promise<MigrationRunReport> {
     const sorted = validateAndSortMigrations(scope, migrations)
-    const appliedRows = await this.listAppliedMigrations(scope)
+    return this.#withScopeLock(scope, (lockedDb) =>
+      this.#executeScopeLocked(lockedDb, scope, sorted),
+    )
+  }
+
+  async #executeScopeLocked(
+    db: Kysely<DatabaseSchema>,
+    scope: string,
+    sorted: readonly NormalizedMigrationItem[],
+  ): Promise<MigrationRunReport> {
+    const appliedRows = await this.#listAppliedMigrationsOnDb(db, scope)
     const appliedByVersion = new Map(appliedRows.map((row) => [row.version, row]))
     const { skipped, pending } = verifyAppliedMigrationChecksums(scope, sorted, appliedByVersion)
 
@@ -853,7 +1146,7 @@ export class MigrationRunner {
 
     const applied: string[] = []
     for (const item of pending) {
-      await this.#applySingleMigration(scope, item)
+      await this.#applySingleMigration(db, scope, item)
       applied.push(item.version)
     }
 
