@@ -19,6 +19,7 @@ const TEST_DIR = path.dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = path.resolve(TEST_DIR, '../../..')
 const KERNEL_ENTRY_URL = pathToFileURL(path.resolve(TEST_DIR, '../src/index.ts')).href
 const CHECK_DEPS_SCRIPT = path.resolve(REPO_ROOT, 'scripts/check-deps.mjs')
+const CHECK_ARCH_SCRIPT = path.resolve(REPO_ROOT, 'scripts/check-arch.mjs')
 
 const TEMP_DIR_PREFIX = 'elysia-check-deps-'
 const INVALID_FIBER_STATE_ORDINAL = 99
@@ -96,12 +97,15 @@ function createValidPackageManifest(
   )
 }
 
-function runCheckDepsCli(workspaceDir: string): {
+function runCheckDepsCli(
+  workspaceDir: string,
+  scriptPath: string = CHECK_DEPS_SCRIPT,
+): {
   readonly status: number | null
   readonly stdout: string
   readonly stderr: string
 } {
-  const result = spawnSync(process.execPath, [CHECK_DEPS_SCRIPT, '--root', workspaceDir], {
+  const result = spawnSync(process.execPath, [scriptPath, '--root', workspaceDir], {
     encoding: 'utf8',
     timeout: DEPS_CLI_TIMEOUT_MS,
   })
@@ -658,5 +662,181 @@ describe('scripts/check-deps.mjs Dependency & Syntax Gate Verification', () => {
     expect(output.stderr).toContain('Forbidden constructor parameter property')
     expect(output.stderr).toContain('legacy.mjs:1')
     expect(output.stderr).toContain('legacy.mjs:2')
+  })
+
+  it('bypass vector 1: blocks template/concat/const-folded dynamic cordis imports and fail-closes unanalyzable import()', () => {
+    const blockedWorkspace = createTempWorkspace({
+      'packages/protocol/package.json': createValidPackageManifest('@elysia-ai/protocol'),
+      'packages/protocol/src/bypass.ts': [
+        `const prefix = 'cor'`,
+        `const foldedTarget = prefix + 'dis'`,
+        `export const loadTemplate = () => import(\`cordis\`)`,
+        `export const loadConcat = () => import('cor' + 'dis')`,
+        `export const loadConst = () => import(foldedTarget)`,
+        `export type TypeLeak = import('cordis').Context`,
+        `export const loadDynamic = (specifier: string) => import(specifier)`,
+      ].join('\n'),
+    })
+
+    const blockedOutput = runCheckDepsCli(blockedWorkspace)
+    expect(blockedOutput.status).toBe(EXIT_FAIL)
+    expect(blockedOutput.stderr).toContain(
+      `${RULE_CODES.CORDIS_ISOLATION}] packages/protocol/src/bypass.ts:3`,
+    )
+    expect(blockedOutput.stderr).toContain(
+      `${RULE_CODES.CORDIS_ISOLATION}] packages/protocol/src/bypass.ts:4`,
+    )
+    expect(blockedOutput.stderr).toContain(
+      `${RULE_CODES.CORDIS_ISOLATION}] packages/protocol/src/bypass.ts:5`,
+    )
+    expect(blockedOutput.stderr).toContain(
+      `${RULE_CODES.CORDIS_ISOLATION}] packages/protocol/src/bypass.ts:6`,
+    )
+    expect(blockedOutput.stderr).toContain(
+      `${RULE_CODES.PRIVATE_PATH_EXPORTS}] packages/protocol/src/bypass.ts:7`,
+    )
+    expect(blockedOutput.stderr).toContain('Unanalyzable dynamic import()')
+
+    const whitelistedWorkspace = createTempWorkspace({
+      'packages/kernel/package.json': createValidPackageManifest('@elysia-ai/kernel', {
+        dependencies: { cordis: '4.0.0-rc.12' },
+      }),
+      'packages/kernel/src/loader/module-resolver.ts': `export const load = (moduleSpecifier: string) => import(moduleSpecifier)\n`,
+    })
+
+    const allowedOutput = runCheckDepsCli(whitelistedWorkspace)
+    expect(allowedOutput.status).toBe(EXIT_OK)
+  })
+
+  it('bypass vector 2: blocks webui static get inject(), folded constants, and object property bindings containing db', () => {
+    const workspaceDir = createTempWorkspace({
+      'packages/webui/package.json': createValidPackageManifest('@elysia-ai/webui'),
+      'packages/webui/src/bypass.ts': [
+        `const DB_KEY = 'd' + 'b'`,
+        `const SHARED_DEPS = ['config', DB_KEY] as const`,
+        `export class GetterBypass { static get inject() { return ['db'] } }`,
+        `export class ConstGetterBypass { static get inject() { return SHARED_DEPS } }`,
+        `export const pluginSpec = { inject: SHARED_DEPS, apply() {} }`,
+        `export const callBypass = (ctx: { inject: (m: Record<string, boolean>, fn: () => void) => void }) => ctx.inject({ [DB_KEY]: true }, () => {})`,
+      ].join('\n'),
+    })
+
+    const output = runCheckDepsCli(workspaceDir)
+    expect(output.status).toBe(EXIT_FAIL)
+    expect(output.stderr).toContain(`${RULE_CODES.WEBUI_NO_DB}] packages/webui/src/bypass.ts:3`)
+    expect(output.stderr).toContain(`${RULE_CODES.WEBUI_NO_DB}] packages/webui/src/bypass.ts:4`)
+    expect(output.stderr).toContain(`${RULE_CODES.WEBUI_NO_DB}] packages/webui/src/bypass.ts:5`)
+    expect(output.stderr).toContain(`${RULE_CODES.WEBUI_NO_DB}] packages/webui/src/bypass.ts:6`)
+  })
+
+  it('bypass vector 3: blocks webui declaring @elysia-ai/database in devDependencies or optionalDependencies', () => {
+    const workspaceDir = createTempWorkspace({
+      'packages/database/package.json': createValidPackageManifest('@elysia-ai/database'),
+      'packages/database/src/index.ts': `export interface DatabaseService { readonly ok: true }\n`,
+      'packages/webui/package.json': createValidPackageManifest('@elysia-ai/webui', {
+        devDependencies: { '@elysia-ai/database': 'workspace:*' },
+        optionalDependencies: { '@elysia-ai/database': 'workspace:*' },
+      }),
+      'packages/webui/src/index.ts': `import type { DatabaseService } from '@elysia-ai/database'\nexport type Leak = DatabaseService\n`,
+    })
+
+    const output = runCheckDepsCli(workspaceDir)
+    expect(output.status).toBe(EXIT_FAIL)
+    expect(output.stderr).toContain(RULE_CODES.WEBUI_NO_DB)
+    expect(output.stderr).toContain('in devDependencies')
+    expect(output.stderr).toContain('in optionalDependencies')
+    expect(output.stderr).toContain('packages/webui/src/index.ts:1')
+  })
+
+  it('bypass vector 4: blocks constant-folded Kysely writes, raw sql/DDL cross-owner writes, and dynamic table writes outside migrations', () => {
+    const blockedWorkspace = createTempWorkspace({
+      'packages/bot-agent/package.json': createValidPackageManifest('@elysia-ai/bot-agent'),
+      'packages/bot-agent/src/bypass.ts': [
+        `declare const sql: ((strings: TemplateStringsArray, ...vals: unknown[]) => unknown) & { raw: (q: string) => unknown }`,
+        `export const writeFolded = (db: { insertInto: (t: string) => void }) => db.insertInto('us' + 'ers')`,
+        `export const writeDynamic = (db: { updateTable: (t: string) => void }, tbl: string) => db.updateTable(tbl)`,
+        `export const writeTaggedSql = (id: string) => sql\`INSERT INTO users (id) VALUES (\${id})\``,
+        `export const writePluginTable = () => sql.raw('DELETE FROM jukebox__play_history WHERE id = 1')`,
+        `export const alterPluginTable = () => 'ALTER TABLE live_studio__instant_rules ADD COLUMN x TEXT'`,
+        `export const dropPluginTable = () => sql\`DROP TABLE IF EXISTS bililive__sessions\``,
+      ].join('\n'),
+    })
+
+    const blockedOutput = runCheckDepsCli(blockedWorkspace)
+    expect(blockedOutput.status).toBe(EXIT_FAIL)
+    expect(blockedOutput.stderr).toContain(
+      `${RULE_CODES.TABLE_SINGLE_WRITER}] packages/bot-agent/src/bypass.ts:2`,
+    )
+    expect(blockedOutput.stderr).toContain(
+      `${RULE_CODES.TABLE_SINGLE_WRITER}] packages/bot-agent/src/bypass.ts:3`,
+    )
+    expect(blockedOutput.stderr).toContain(
+      `${RULE_CODES.TABLE_SINGLE_WRITER}] packages/bot-agent/src/bypass.ts:4`,
+    )
+    expect(blockedOutput.stderr).toContain('sole writer: @elysia-ai/plugin-jukebox')
+    expect(blockedOutput.stderr).toContain('sole writer: @elysia-ai/plugin-live-studio')
+    expect(blockedOutput.stderr).toContain('sole writer: @elysia-ai/adapter-bililive')
+
+    const validOwnerWorkspace = createTempWorkspace({
+      'packages/database/package.json': createValidPackageManifest('@elysia-ai/database'),
+      'packages/database/src/migrations/helper.ts': `export const dynamicInit = (db: { insertInto: (t: string) => void }, tbl: string) => db.insertInto(tbl)\n`,
+      'plugins/plugin-jukebox/package.json': createValidPackageManifest(
+        '@elysia-ai/plugin-jukebox',
+      ),
+      'plugins/plugin-jukebox/src/store.ts': `export const save = (db: { insertInto: (t: string) => void }) => db.insertInto('jukebox__play_history')\n`,
+    })
+
+    const allowedOutput = runCheckDepsCli(validOwnerWorkspace)
+    expect(allowedOutput.status).toBe(EXIT_OK)
+  })
+
+  it('bypass vector 5: scans root tests/ and scripts/ for /dist/ private imports, cordis, Zod .default({}), and matches check-arch.mjs CLI', () => {
+    const blockedWorkspace = createTempWorkspace({
+      'packages/kernel/package.json': createValidPackageManifest('@elysia-ai/kernel', {
+        dependencies: { cordis: '4.0.0-rc.12' },
+      }),
+      'packages/kernel/src/index.ts': `export const ok = true\n`,
+      'tests/integration/private-leak.test.ts': [
+        `import { ok } from '@elysia-ai/kernel/dist/index.js'`,
+        `import { ok as relOk } from '../../packages/kernel/dist/index.js'`,
+        `import { z } from 'zod'`,
+        `export const BadSchema = z.object({ retries: z.number().default(1) }).default({})`,
+        `export const refs = [ok, relOk]`,
+      ].join('\n'),
+      'scripts/bad-helper.mjs': `import { Context } from 'cordis'\nexport { Context }\n`,
+    })
+
+    const depsOutput = runCheckDepsCli(blockedWorkspace, CHECK_DEPS_SCRIPT)
+    const archOutput = runCheckDepsCli(blockedWorkspace, CHECK_ARCH_SCRIPT)
+    for (const output of [depsOutput, archOutput]) {
+      expect(output.status).toBe(EXIT_FAIL)
+      expect(output.stderr).toContain(
+        `${RULE_CODES.PRIVATE_PATH_EXPORTS}] tests/integration/private-leak.test.ts:1`,
+      )
+      expect(output.stderr).toContain(
+        `${RULE_CODES.PRIVATE_PATH_EXPORTS}] tests/integration/private-leak.test.ts:2`,
+      )
+      expect(output.stderr).toContain(
+        `${RULE_CODES.FORBIDDEN_SYNTAX}] tests/integration/private-leak.test.ts:4`,
+      )
+      expect(output.stderr).toContain('prefault({})')
+      expect(output.stderr).toContain(`${RULE_CODES.CORDIS_ISOLATION}] scripts/bad-helper.mjs:1`)
+    }
+
+    const cleanWorkspace = createTempWorkspace({
+      'packages/kernel/package.json': createValidPackageManifest('@elysia-ai/kernel', {
+        dependencies: { cordis: '4.0.0-rc.12' },
+      }),
+      'packages/kernel/src/index.ts': `export const ok = true\n`,
+      'tests/integration/clean.test.ts': [
+        `import { ok } from '@elysia-ai/kernel'`,
+        `import { z } from 'zod'`,
+        `export const MapSchema = z.record(z.string(), z.string()).default({})`,
+        `export const ObjSchema = z.object({ retries: z.number().default(1) }).prefault({})`,
+        `export const val = ok`,
+      ].join('\n'),
+    })
+
+    expect(runCheckDepsCli(cleanWorkspace, CHECK_ARCH_SCRIPT).status).toBe(EXIT_OK)
   })
 })
