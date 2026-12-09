@@ -6,9 +6,14 @@ import { fileURLToPath } from 'node:url'
 import {
   AgentEventName,
   AgentService,
+  ContentBlockType,
+  type LlmProvider,
   LlmService,
+  type LlmStreamChunk,
+  type LlmStreamRequest,
   SandboxMode,
   ToolRiskLevel,
+  TurnPhase,
 } from '@elysia-ai/agent'
 import { BotAgentFusionService } from '@elysia-ai/bot-agent'
 import { CORE_TABLE_NAMES, createSqliteConnection } from '@elysia-ai/database'
@@ -16,22 +21,30 @@ import {
   ConfigErrorCode,
   type Context,
   createKernel,
+  definePlugin,
+  ElysiaRootConfigSchema,
   type KernelHandle,
   LogLevel,
+  RootChildGroup,
+  ShutdownReason,
 } from '@elysia-ai/kernel'
 import {
+  Adapter,
   Bot,
   type BotCapabilities,
   type ChannelTarget,
+  ChannelType,
   type Element,
   ElementType,
   type Fragment,
+  type InboundMessageEvent,
   LoginStatus,
   type MessageEncoder,
   type SendOptions,
   type SendResult,
 } from '@elysia-ai/protocol'
-import { afterEach, describe, expect, it } from 'vitest'
+import { WsTopic } from '@elysia-ai/webui'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { CLI_PACKAGE_NAME, CLI_VERSION, formatCliHelp, runCli } from '../src/bin.ts'
 import {
   attachProcessErrorHandlers,
@@ -84,6 +97,102 @@ const TEST_BOT_CAPABILITIES: BotCapabilities = Object.freeze({
   safeChunkLength: 1_500,
   recommendedRatePerSec: 10,
 })
+
+class DrainTrackAdapter extends Adapter {
+  readonly platform = 'drain-test'
+  readonly onStop: () => void
+
+  constructor(ctx: Context, onStop: () => void) {
+    super(ctx)
+    this.onStop = onStop
+  }
+
+  override async start(_signal: AbortSignal): Promise<void> {}
+
+  override async stop(): Promise<void> {
+    this.onStop()
+  }
+}
+
+function createAbortWaitingLlmProvider(
+  onStreamEntered: () => void,
+  onStreamAborted: () => void,
+): LlmProvider {
+  return {
+    id: 'drain-mock',
+    displayName: 'Drain Mock LLM',
+    listModels: () => [
+      {
+        id: 'drain-mock/slow',
+        providerId: 'drain-mock',
+        displayName: 'Slow Drain Model',
+        capabilities: {
+          contextWindow: 128_000,
+          maxOutputTokens: 4_096,
+          supportsVision: false,
+          supportsTools: true,
+          supportsThinking: false,
+          supportsPromptCache: false,
+        },
+      },
+    ],
+    stream(req: LlmStreamRequest): AsyncIterable<LlmStreamChunk> {
+      return {
+        async *[Symbol.asyncIterator](): AsyncIterator<LlmStreamChunk> {
+          onStreamEntered()
+          await new Promise<void>((_resolve, reject) => {
+            const abortError = new Error('stream aborted by shutdown drain')
+            if (req.signal?.aborted) {
+              onStreamAborted()
+              reject(abortError)
+              return
+            }
+            req.signal?.addEventListener(
+              'abort',
+              () => {
+                onStreamAborted()
+                reject(abortError)
+              },
+              { once: true },
+            )
+          })
+        },
+      }
+    },
+  }
+}
+
+function createDrainTestInboundEvent(): InboundMessageEvent {
+  const target: ChannelTarget = {
+    platform: 'onebot',
+    botId: 'bot-drain',
+    channelId: 'group-drain',
+    isDirect: false,
+  }
+  const author = {
+    user: { id: 'user-drain-1', name: 'Drain Tester', isBot: false },
+    isSelf: false,
+  }
+  return {
+    type: 'message',
+    eventId: 'evt-drain-1',
+    platform: 'onebot',
+    botId: 'bot-drain',
+    timestamp: Date.now(),
+    target,
+    author,
+    message: {
+      id: 'msg-drain-1',
+      elements: [
+        { type: ElementType.TEXT, attrs: { content: 'late inbound message' }, children: [] },
+      ],
+      text: 'late inbound message',
+      channel: { id: 'group-drain', type: ChannelType.TEXT },
+      author,
+      createdAt: Date.now(),
+    },
+  }
+}
 
 class CaptureApprovalBot extends Bot {
   readonly platform = 'onebot'
@@ -836,6 +945,64 @@ describe('M1 Worker Bootstrap, Comment-Preserving Patch Audit & Node 24 Direct R
       const offAgentSpec = offPlan.find((spec) => spec.plugin === (AgentService as unknown))
       expect(offAgentSpec?.config?.sandboxMode).toBe(SandboxMode.OFF)
       expect(offAgentSpec?.config?.sandboxBackend).toBeUndefined()
+
+      // Canonical ElysiaRootConfigSchema.parse() snapshot must map flat kernel keys to strict Agent subconfigs.
+      const canonicalSnapshot = ElysiaRootConfigSchema.parse({
+        agent: {
+          spillThresholdBytes: 32_768,
+          spillPreviewChars: 1_000,
+          microcompact: { enabled: false, keepRecentToolResults: 4, inlineCharLimit: 2_000 },
+          compaction: {
+            autoCompactRatio: 0.7,
+            keepTailTurns: 3,
+            summaryModelId: 'openai/gpt-5-nano',
+          },
+          memory: {
+            recallMaxItems: 8,
+            recallTokenBudget: 1_500,
+            extractionCoalesceMs: 12_000,
+            dreamTriggerCount: 15,
+          },
+          subagents: {
+            enabled: false,
+            profileRoots: ['./agents'],
+            maxConcurrent: 2,
+            maxDepth: 1,
+            defaultMaxSteps: 8,
+          },
+        },
+      })
+      Object.defineProperty(kernel.root, 'config', {
+        value: {
+          getSnapshot: () => ({ data: canonicalSnapshot }),
+        },
+        configurable: true,
+      })
+      const canonicalPlan = await buildCoreBusinessMountPlan(kernel as KernelHandle, tempRoot)
+      const canonicalAgentSpec = canonicalPlan.find(
+        (spec) => spec.plugin === (AgentService as unknown),
+      )
+      expect(canonicalAgentSpec?.config).toMatchObject({
+        spillConfig: { spillThresholdBytes: 32_768, spillPreviewChars: 1_000 },
+        compactionConfig: {
+          microcompact: { enabled: false, keepRecentToolResults: 4, inlineCharLimit: 2_000 },
+          autoCompact: {
+            autoCompactRatio: 0.7,
+            keepTailTurns: 3,
+            summaryModelId: 'openai/gpt-5-nano',
+          },
+        },
+        memoryConfig: { recallMaxItems: 8, recallTokenBudget: 1_500 },
+        extractionConfig: { coalesceMs: 12_000 },
+        dreamConfig: { dreamTriggerCount: 15 },
+        subagentsConfig: {
+          isEnabled: false,
+          profileRoots: ['./agents'],
+          maxConcurrentSubagents: 2,
+          maxSubagentDepth: 1,
+          defaultMaxSteps: 8,
+        },
+      })
     } finally {
       await kernel.shutdown()
     }
@@ -980,5 +1147,209 @@ describe('M1 Worker Bootstrap, Comment-Preserving Patch Audit & Node 24 Direct R
     expect(process.listenerCount('SIGINT')).toBe(beforeSigint)
     expect(process.listenerCount('uncaughtException')).toBe(initialUncaughtCount)
     expect(process.listenerCount('unhandledRejection')).toBe(initialRejectionCount)
+  })
+
+  it('executes structured 6-step onDrain (system.notice, inbound pause, active turn abort) strictly BEFORE BUSINESS disposal on graceful shutdown and L2 reload', async () => {
+    const tempRoot = await createTempDir()
+    const deployDir = path.join(tempRoot, 'worker-drain-order')
+    const initResult = await runInitCommand({
+      targetDir: deployDir,
+      writeStdout: () => {},
+      writeStderr: () => {},
+    })
+    expect(initResult.exitCode).toBe(ExitCode.OK)
+
+    const timeline: string[] = []
+    const capturedNotices: Array<{ readonly topic: WsTopic; readonly payload: unknown }> = []
+    let inboundReachedCount = 0
+
+    const runtime = await startWorkerBootstrap({
+      configPath: initResult.configPath,
+      webuiPort: EPHEMERAL_WEBUI_PORT,
+      auditGraceMs: ZERO_GRACE_MS,
+      logDestination: { write(): void {} },
+      async mountBusinessCore(kernel) {
+        const sentinel = definePlugin({
+          name: 'cli-drain-business-sentinel',
+          apply(ctx) {
+            ctx.effect(() => () => {
+              timeline.push('business:dispose')
+            })
+          },
+        })
+        await Promise.resolve(kernel.mountRootChild(RootChildGroup.BUSINESS, sentinel))
+      },
+    })
+
+    try {
+      expect(runtime.webui).toBeDefined()
+      expect(runtime.protocol).toBeDefined()
+      expect(runtime.runtime).toBeDefined()
+      expect(runtime.llm).toBeDefined()
+      expect(runtime.agent).toBeDefined()
+
+      const adapter = new DrainTrackAdapter(runtime.kernel.root, () => {
+        timeline.push('adapter:stop')
+      })
+      runtime.protocol?.registerAdapter(adapter)
+
+      runtime.runtime?.middleware(
+        async (_session, next) => {
+          inboundReachedCount += 1
+          return next()
+        },
+        { order: 0, name: 'drain-test-downstream-probe' },
+      )
+
+      let resolveStreamEntered!: () => void
+      const streamEntered = new Promise<void>((resolve) => {
+        resolveStreamEntered = resolve
+      })
+      runtime.llm?.registerProvider(
+        createAbortWaitingLlmProvider(
+          () => resolveStreamEntered(),
+          () => {
+            timeline.push('agent:turn-aborted-signal')
+          },
+        ),
+      )
+
+      const session = await runtime.agent?.createSession({
+        conversationKey: 'ch:onebot:bot-drain:group-drain',
+        platform: 'onebot',
+        botId: 'bot-drain',
+        channelId: 'group-drain',
+        modelId: 'drain-mock/slow',
+      })
+      const turnHandle = await runtime.agent?.submitTurn({
+        sessionId: session?.id as string,
+        modelId: 'drain-mock/slow',
+        content: [{ type: ContentBlockType.TEXT, text: 'start long running turn' }],
+        principal: {
+          userId: 'user-drain-1',
+          displayName: 'Drain Tester',
+          role: 'member',
+          isAdmin: false,
+        },
+      })
+      await streamEntered
+
+      const webui = runtime.webui
+      expect(webui).toBeDefined()
+      const seqBeforeNotice = webui?.wsGateway.getStats().currentSeq ?? 0
+      const originalBroadcast = webui?.broadcast.bind(webui)
+      vi.spyOn(webui as NonNullable<typeof webui>, 'broadcast').mockImplementation(
+        (topic, payload) => {
+          if (topic === WsTopic.SYSTEM_NOTICE) {
+            timeline.push('webui:system.notice')
+            capturedNotices.push({ topic, payload })
+          }
+          return originalBroadcast?.(topic, payload) ?? 0
+        },
+      )
+
+      let isTurnSettledBeforeCustomDrain = false
+      void turnHandle?.done.then(() => {
+        isTurnSettledBeforeCustomDrain = true
+      })
+
+      const shutdownReport = await runtime.shutdown({
+        reason: ShutdownReason.SIGNAL,
+        exitCode: ExitCode.OK,
+        async onDrain() {
+          timeline.push('custom:onDrain')
+          await runtime.runtime?.dispatchInbound(createDrainTestInboundEvent())
+        },
+      })
+
+      expect(shutdownReport.exitCode).toBe(ExitCode.OK)
+      expect(shutdownReport.errors).toEqual([])
+      expect(capturedNotices).toHaveLength(1)
+      expect(capturedNotices[0]?.topic).toBe(WsTopic.SYSTEM_NOTICE)
+      expect(capturedNotices[0]?.payload).toMatchObject({
+        kind: 'shutting_down',
+        reason: ShutdownReason.SIGNAL,
+        exitCode: ExitCode.OK,
+      })
+      expect(webui?.wsGateway.getStats().currentSeq ?? 0).toBeGreaterThan(seqBeforeNotice)
+
+      const turnOutcome = await turnHandle?.done
+      expect(turnOutcome?.finalPhase).toBe(TurnPhase.ABORTED)
+      expect(isTurnSettledBeforeCustomDrain).toBe(true)
+      expect(inboundReachedCount).toBe(0)
+
+      const noticeIdx = timeline.indexOf('webui:system.notice')
+      const adapterStopIdx = timeline.indexOf('adapter:stop')
+      const turnAbortIdx = timeline.indexOf('agent:turn-aborted-signal')
+      const customDrainIdx = timeline.indexOf('custom:onDrain')
+      const businessDisposeIdx = timeline.indexOf('business:dispose')
+
+      expect(noticeIdx).toBeGreaterThanOrEqual(0)
+      expect(noticeIdx).toBeLessThan(adapterStopIdx)
+      expect(adapterStopIdx).toBeLessThan(turnAbortIdx)
+      expect(turnAbortIdx).toBeLessThan(customDrainIdx)
+      expect(customDrainIdx).toBeLessThan(businessDisposeIdx)
+    } finally {
+      if (!runtime.kernel.isShuttingDown()) {
+        await runtime.shutdown()
+      }
+    }
+
+    // Verify L2 controlled reload broadcasts system.notice with kind='restarting' before BUSINESS teardown.
+    const reloadTimeline: string[] = []
+    const reloadNotices: unknown[] = []
+    const reloadExitCode = await runWorkerProcess(
+      [
+        '--config',
+        initResult.configPath,
+        '--port',
+        String(EPHEMERAL_WEBUI_PORT),
+        '--audit-grace-ms',
+        String(ZERO_GRACE_MS),
+      ],
+      {
+        cwd: deployDir,
+        logDestination: { write(): void {} },
+        writeStdout: () => {},
+        writeStderr: () => {},
+        onRuntimeReady(liveRuntime, triggerControlledReload) {
+          const webui = liveRuntime.webui
+          if (webui !== undefined) {
+            const orig = webui.broadcast.bind(webui)
+            vi.spyOn(webui, 'broadcast').mockImplementation((topic, payload) => {
+              if (topic === WsTopic.SYSTEM_NOTICE) {
+                reloadTimeline.push('webui:system.notice')
+                reloadNotices.push(payload)
+              }
+              return orig(topic, payload)
+            })
+          }
+          const bizSentinel = definePlugin({
+            name: 'cli-l2-reload-business-sentinel',
+            apply(ctx) {
+              ctx.effect(() => () => {
+                reloadTimeline.push('business:dispose')
+              })
+            },
+          })
+          liveRuntime.kernel.mountRootChild(RootChildGroup.BUSINESS, bizSentinel)
+          queueMicrotask(() => {
+            void triggerControlledReload('L2 config reload test')
+          })
+          return undefined
+        },
+      },
+    )
+
+    expect(reloadExitCode).toBe(ExitCode.CONTROLLED_RELOAD)
+    expect(reloadNotices).toHaveLength(1)
+    expect(reloadNotices[0]).toMatchObject({
+      kind: 'restarting',
+      reason: ShutdownReason.L2_RESTART,
+      exitCode: ExitCode.CONTROLLED_RELOAD,
+    })
+    expect(reloadTimeline.indexOf('webui:system.notice')).toBeLessThan(
+      reloadTimeline.indexOf('business:dispose'),
+    )
   })
 })

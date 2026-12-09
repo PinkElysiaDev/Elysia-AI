@@ -150,6 +150,34 @@ function syncSlotFromLiveFiber(slot: ManagedEntrySlot): void {
   }
 }
 
+function createEmptyReconcileSummary(startedAt: number): ReconcileDiffSummary {
+  return Object.freeze({
+    added: Object.freeze([]),
+    updated: Object.freeze([]),
+    removed: Object.freeze([]),
+    unchanged: Object.freeze([]),
+    failed: Object.freeze([]),
+    durationMs: Date.now() - startedAt,
+  })
+}
+
+function createDisposedRecordFromEntry(entry: ConfigEntry): EntryRuntimeRecord {
+  const baseRecord = {
+    id: entry.id,
+    plugin: entry.plugin,
+    enabled: entry.enabled,
+    required: entry.required ?? false,
+    whenMatched: false,
+    status: FiberStatus.DISPOSED,
+    epoch: 0,
+    reloadCount: 0,
+    updatedAt: Date.now(),
+  }
+  return entry.group !== undefined
+    ? Object.freeze({ ...baseRecord, group: entry.group })
+    : Object.freeze(baseRecord)
+}
+
 function toFrozenRuntimeRecord(slot: ManagedEntrySlot): EntryRuntimeRecord {
   syncSlotFromLiveFiber(slot)
   const baseRecord = {
@@ -193,6 +221,7 @@ export class LoaderServiceImpl extends Service implements LoaderService {
   private aggregator: PluginStatusAggregator | null = null
   private lastKnownEntries: readonly ConfigEntry[] = []
   private hasReconciled = false
+  private isDisposing = false
 
   /**
    * Construct a {@link LoaderServiceImpl} bound to a Cordis context and deployment root.
@@ -218,9 +247,22 @@ export class LoaderServiceImpl extends Service implements LoaderService {
       return async () => {
         this.aggregator?.stop()
         this.aggregator = null
-        await this.disposeAllSlots()
+        await this.disposeAllEntries()
       }
     }, LOADER_EFFECT_LABEL)
+  }
+
+  /**
+   * Permanently block subsequent entry reconciliations/reloads and dispose all tracked
+   * entry fibers in reverse mount order under the reconcile serial mutex.
+   *
+   * Idempotent: repeated calls after entries are already drained resolve without extra work.
+   */
+  async disposeAllEntries(): Promise<void> {
+    this.isDisposing = true
+    await this.reconcileMutex.runExclusive(async () => {
+      await this.disposeAllSlots()
+    })
   }
 
   /** Reconcile target entries onto the active Cordis fiber tree via a serial mutex. */
@@ -228,7 +270,15 @@ export class LoaderServiceImpl extends Service implements LoaderService {
     entries: readonly ConfigEntry[],
     _options?: ReconcileEntriesOptions,
   ): Promise<ReconcileDiffSummary> {
-    return this.reconcileMutex.runExclusive(() => this.executeReconcile(entries))
+    if (this.isDisposing) {
+      return createEmptyReconcileSummary(Date.now())
+    }
+    return this.reconcileMutex.runExclusive(async () => {
+      if (this.isDisposing) {
+        return createEmptyReconcileSummary(Date.now())
+      }
+      return this.executeReconcile(entries)
+    })
   }
 
   /** Enable a configured entry by ID through `ctx.config.patch()`. */
@@ -243,29 +293,14 @@ export class LoaderServiceImpl extends Service implements LoaderService {
 
   /** Dispose and remount a single active entry, returning its updated frozen record. */
   async reloadEntry(id: string, cacheBustVersion?: number): Promise<EntryRuntimeRecord> {
+    if (this.isDisposing) {
+      return this.resolveDisposingReloadRecord(id)
+    }
     return this.reconcileMutex.runExclusive(async () => {
-      const slot = this.slots.get(id)
-      if (slot === undefined) {
-        throw new ElysiaError({
-          code: KernelErrorCode.RECONCILE_FAILED,
-          domain: ErrorDomain.KERNEL,
-          message: `Cannot reload unknown entry "${id}"`,
-          httpStatus: HTTP_STATUS_NOT_FOUND,
-        })
+      if (this.isDisposing) {
+        return this.resolveDisposingReloadRecord(id)
       }
-      if (!this.mountedEntries.has(id)) {
-        throw new ElysiaError({
-          code: KernelErrorCode.RECONCILE_FAILED,
-          domain: ErrorDomain.KERNEL,
-          message: `Cannot reload inactive entry "${id}" (disabled, group paused, or "when" unmatched)`,
-          httpStatus: HTTP_STATUS_BAD_REQUEST,
-        })
-      }
-      await this.disposeSlotFiber(slot)
-      slot.reloadCount += 1
-      await this.mountSlot(slot, cacheBustVersion)
-      this.mountedEntries.set(slot.id, slot.entry)
-      return toFrozenRuntimeRecord(slot)
+      return this.executeReloadEntryLocked(id, cacheBustVersion)
     })
   }
 
@@ -386,6 +421,60 @@ export class LoaderServiceImpl extends Service implements LoaderService {
     })
   }
 
+  private resolveDisposingReloadRecord(id: string): EntryRuntimeRecord {
+    const slot = this.slots.get(id)
+    if (slot !== undefined) {
+      const snapshot = toFrozenRuntimeRecord(slot)
+      return Object.freeze({ ...snapshot, status: FiberStatus.DISPOSED })
+    }
+    const lastKnown = this.lastKnownEntries.find((entry) => entry.id === id)
+    if (lastKnown !== undefined) {
+      return createDisposedRecordFromEntry(lastKnown)
+    }
+    throw new ElysiaError({
+      code: KernelErrorCode.RECONCILE_FAILED,
+      domain: ErrorDomain.KERNEL,
+      message: `Cannot reload unknown entry "${id}"`,
+      httpStatus: HTTP_STATUS_NOT_FOUND,
+    })
+  }
+
+  private async executeReloadEntryLocked(
+    id: string,
+    cacheBustVersion?: number,
+  ): Promise<EntryRuntimeRecord> {
+    const slot = this.slots.get(id)
+    if (slot === undefined) {
+      throw new ElysiaError({
+        code: KernelErrorCode.RECONCILE_FAILED,
+        domain: ErrorDomain.KERNEL,
+        message: `Cannot reload unknown entry "${id}"`,
+        httpStatus: HTTP_STATUS_NOT_FOUND,
+      })
+    }
+    if (!this.mountedEntries.has(id)) {
+      throw new ElysiaError({
+        code: KernelErrorCode.RECONCILE_FAILED,
+        domain: ErrorDomain.KERNEL,
+        message: `Cannot reload inactive entry "${id}" (disabled, group paused, or "when" unmatched)`,
+        httpStatus: HTTP_STATUS_BAD_REQUEST,
+      })
+    }
+    await this.disposeSlotFiber(slot)
+    if (this.isDisposing) {
+      this.mountedEntries.delete(slot.id)
+      return toFrozenRuntimeRecord(slot)
+    }
+    slot.reloadCount += 1
+    await this.mountSlot(slot, cacheBustVersion)
+    if (this.isDisposing) {
+      this.mountedEntries.delete(slot.id)
+      return toFrozenRuntimeRecord(slot)
+    }
+    this.mountedEntries.set(slot.id, slot.entry)
+    return toFrozenRuntimeRecord(slot)
+  }
+
   private async executeReconcile(entries: readonly ConfigEntry[]): Promise<ReconcileDiffSummary> {
     const startedAt = Date.now()
     this.lastKnownEntries = entries
@@ -396,18 +485,23 @@ export class LoaderServiceImpl extends Service implements LoaderService {
     const failedIds: string[] = []
 
     for (const removedId of diffPlan.removed) {
+      if (this.isDisposing) return createEmptyReconcileSummary(startedAt)
       await this.deactivateEntry(removedId, entries)
     }
 
     for (const addedEntry of diffPlan.added) {
+      if (this.isDisposing) return createEmptyReconcileSummary(startedAt)
       const slot = this.ensureSlot(addedEntry, true)
       const isSuccess = await this.mountSlot(slot)
+      if (this.isDisposing) return createEmptyReconcileSummary(startedAt)
       this.mountedEntries.set(addedEntry.id, addedEntry)
       if (!isSuccess) failedIds.push(addedEntry.id)
     }
 
     for (const updateItem of diffPlan.updated) {
+      if (this.isDisposing) return createEmptyReconcileSummary(startedAt)
       const isSuccess = await this.applyEntryUpdate(updateItem.entry, updateItem.mode)
+      if (this.isDisposing) return createEmptyReconcileSummary(startedAt)
       this.mountedEntries.set(updateItem.entry.id, updateItem.entry)
       if (!isSuccess) failedIds.push(updateItem.entry.id)
     }
@@ -506,6 +600,7 @@ export class LoaderServiceImpl extends Service implements LoaderService {
   }
 
   private async mountSlot(slot: ManagedEntrySlot, cacheBustVersion?: number): Promise<boolean> {
+    if (this.isDisposing) return false
     let mountContext: Context
     let loadedPlugin: KernelPlugin
     try {
@@ -514,6 +609,7 @@ export class LoaderServiceImpl extends Service implements LoaderService {
         cacheBustVersion,
         importer: this.options.moduleImporter,
       })
+      if (this.isDisposing) return false
       slot.moduleUrl = loaded.moduleUrl
       slot.pluginExport = loaded.plugin
       loadedPlugin = loaded.plugin
@@ -557,6 +653,7 @@ export class LoaderServiceImpl extends Service implements LoaderService {
     mountContext: Context,
     pluginExport: KernelPlugin,
   ): Promise<boolean> {
+    if (this.isDisposing) return false
     try {
       const mountedFiber = mountContext.registry.plugin(
         pluginExport as never,
@@ -635,7 +732,8 @@ export class LoaderServiceImpl extends Service implements LoaderService {
   }
 
   private async disposeAllSlots(): Promise<void> {
-    for (const slot of this.slots.values()) {
+    const orderedSlots = [...this.slots.values()].reverse()
+    for (const slot of orderedSlots) {
       await this.disposeSlotFiber(slot)
     }
     this.slots.clear()

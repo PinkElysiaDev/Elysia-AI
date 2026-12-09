@@ -119,4 +119,9 @@ export interface LoaderService {
   listEntries(query?: EntryListQuery): PageResult<EntryRuntimeRecord>
   /** Wait up to `graceMs` and return all entries remaining in `pending` or `failed` state. */
   auditPending(graceMs?: number): Promise<readonly EntryRuntimeRecord[]>
+  /**
+   * Permanently block new entry reconciliations/reloads and dispose all tracked entry
+   * fibers in reverse mount order under the reconcile serial mutex (idempotent).
+   */
+  disposeAllEntries(): Promise<void>
 }

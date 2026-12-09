@@ -2,6 +2,7 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import {
+  AgentEventName,
   type AgentLoopConfig,
   AgentService,
   type AgentServiceOptions,
@@ -16,13 +17,14 @@ import {
   BotAgentFusionService,
   type BotAgentFusionServiceOptions,
 } from '@elysia-ai/bot-agent'
-import { DatabaseService } from '@elysia-ai/database'
+import { AgentSessionStatus, DatabaseService } from '@elysia-ai/database'
 import {
   type Awaitable,
   type BootstrapResult,
   bootstrapKernel,
   type ConfigService,
   createSecretRedactor,
+  definePlugin,
   type ElysiaRootConfig,
   type FiberHandle,
   isPlainRecord,
@@ -38,6 +40,7 @@ import {
   type ShutdownReport,
   type StartupStage,
   shutdownKernel,
+  sleepWithAbort,
   VALUE_REDACTED_MARKER,
 } from '@elysia-ai/kernel'
 import { ProtocolService } from '@elysia-ai/protocol'
@@ -46,6 +49,7 @@ import {
   CommandServiceImpl,
   type FilterService,
   FilterServiceImpl,
+  handled,
   type I18nService,
   I18nServiceImpl,
   type IdentityService,
@@ -57,7 +61,7 @@ import {
   type SchedulerService,
   SchedulerServiceImpl,
 } from '@elysia-ai/runtime'
-import { WebuiServiceImpl, type WebuiServiceOptions } from '@elysia-ai/webui'
+import { WebuiServiceImpl, type WebuiServiceOptions, WsTopic } from '@elysia-ai/webui'
 import { DEFAULT_CONFIG_FILENAME } from './commands/init.ts'
 import {
   type CliOutputOptions,
@@ -99,6 +103,15 @@ const PROCESS_MESSAGE_EVENT = 'message' as const
 const PROCESS_UNCAUGHT_EXCEPTION_EVENT = 'uncaughtException' as const
 const PROCESS_UNHANDLED_REJECTION_EVENT = 'unhandledRejection' as const
 const FATAL_EXIT_FORCE_TIMEOUT_MS = 3_000
+const SHUTDOWN_NOTICE_FLUSH_MS = 30
+const SHUTDOWN_NOTICE_KIND_RESTARTING = 'restarting' as const
+const SHUTDOWN_NOTICE_KIND_SHUTTING_DOWN = 'shutting_down' as const
+const SHUTDOWN_DRAIN_CANCEL_REASON = 'graceful_shutdown_drain'
+const INBOUND_SHUTDOWN_GATE_ORDER = -1_000
+const INBOUND_SHUTDOWN_GATE_NAME = 'cli:shutdown-inbound-gate'
+const SHUTDOWN_DRAIN_GATE_PLUGIN_NAME = 'cli:shutdown-drain-gate'
+const DEFAULT_FALLBACK_DRAIN_TIMEOUT_MS = 8_000
+const DEFAULT_FALLBACK_HARD_TIMEOUT_MS = 15_000
 const TEST_NODE_ENV = 'test' as const
 const CLI_ARG_OFFSET = 2
 const MIN_CLI_PORT = 0
@@ -121,15 +134,9 @@ const AGENT_LOOP_POS_INT_KEYS = [
   'maxQueuedSessions',
   'shutdownGraceMs',
 ] as const
-const AGENT_SUBCONFIG_ALIASES: readonly (readonly [string, string])[] = [
-  ['spillConfig', 'spill'],
-  ['compactionConfig', 'compaction'],
-  ['memoryConfig', 'memory'],
-  ['extractionConfig', 'extraction'],
-  ['dreamConfig', 'dream'],
+const AGENT_DIRECT_SUBCONFIG_ALIASES: readonly (readonly [string, string])[] = [
   ['skillsConfig', 'skills'],
   ['mcpConfig', 'mcp'],
-  ['subagentsConfig', 'subagents'],
 ]
 
 /**
@@ -815,19 +822,193 @@ async function resolveAgentSandboxOptions(
   return { sandboxMode: mode, sandboxPolicy: parsed.policy, sandboxBackend }
 }
 
+function nonEmptyRecordOrUndefined(
+  record: Record<string, unknown>,
+): Readonly<Record<string, unknown>> | undefined {
+  return Object.keys(record).length > 0 ? record : undefined
+}
+
+function buildSpillSubconfig(
+  agentRecord: Readonly<Record<string, unknown>> | undefined,
+): Readonly<Record<string, unknown>> | undefined {
+  const explicit =
+    readNestedRecord(agentRecord, 'spillConfig') ?? readNestedRecord(agentRecord, 'spill')
+  if (explicit !== undefined) return explicit
+  const mapped: Record<string, unknown> = {}
+  setDefinedProperty(
+    mapped,
+    'spillThresholdBytes',
+    readOptionalPositiveInt(agentRecord, 'spillThresholdBytes'),
+  )
+  setDefinedProperty(
+    mapped,
+    'spillPreviewChars',
+    readOptionalPositiveInt(agentRecord, 'spillPreviewChars'),
+  )
+  return nonEmptyRecordOrUndefined(mapped)
+}
+
+function buildMicrocompactSection(
+  rawMicrocompact: Readonly<Record<string, unknown>> | undefined,
+): Readonly<Record<string, unknown>> | undefined {
+  if (rawMicrocompact === undefined) return undefined
+  const mapped: Record<string, unknown> = {}
+  setDefinedProperty(mapped, 'enabled', readOptionalBoolean(rawMicrocompact, 'enabled'))
+  setDefinedProperty(
+    mapped,
+    'keepRecentToolResults',
+    readOptionalNonNegativeInt(rawMicrocompact, 'keepRecentToolResults'),
+  )
+  setDefinedProperty(
+    mapped,
+    'inlineCharLimit',
+    readOptionalPositiveInt(rawMicrocompact, 'inlineCharLimit'),
+  )
+  return nonEmptyRecordOrUndefined(mapped)
+}
+
+function buildAutoCompactSection(
+  rawCompaction: Readonly<Record<string, unknown>> | undefined,
+): Readonly<Record<string, unknown>> | undefined {
+  if (rawCompaction === undefined) return undefined
+  const mapped: Record<string, unknown> = {}
+  setDefinedProperty(
+    mapped,
+    'autoCompactRatio',
+    readOptionalFiniteNumber(rawCompaction, 'autoCompactRatio'),
+  )
+  setDefinedProperty(
+    mapped,
+    'keepTailTurns',
+    readOptionalNonNegativeInt(rawCompaction, 'keepTailTurns'),
+  )
+  setDefinedProperty(
+    mapped,
+    'summaryModelId',
+    readOptionalNonEmptyString(rawCompaction, 'summaryModelId'),
+  )
+  return nonEmptyRecordOrUndefined(mapped)
+}
+
+function buildCompactionSubconfig(
+  agentRecord: Readonly<Record<string, unknown>> | undefined,
+): Readonly<Record<string, unknown>> | undefined {
+  const explicit = readNestedRecord(agentRecord, 'compactionConfig')
+  if (explicit !== undefined) return explicit
+
+  const rawCompaction = readNestedRecord(agentRecord, 'compaction')
+  const rawMicrocompact = readNestedRecord(agentRecord, 'microcompact')
+  const isNestedCompaction =
+    rawCompaction !== undefined &&
+    ('microcompact' in rawCompaction ||
+      'autoCompact' in rawCompaction ||
+      'reactiveCompact' in rawCompaction)
+  if (isNestedCompaction) {
+    if (rawMicrocompact !== undefined && !('microcompact' in rawCompaction)) {
+      return { ...rawCompaction, microcompact: buildMicrocompactSection(rawMicrocompact) }
+    }
+    return rawCompaction
+  }
+
+  const mapped: Record<string, unknown> = {}
+  setDefinedProperty(mapped, 'microcompact', buildMicrocompactSection(rawMicrocompact))
+  setDefinedProperty(mapped, 'autoCompact', buildAutoCompactSection(rawCompaction))
+  return nonEmptyRecordOrUndefined(mapped)
+}
+
+function buildMemorySubconfig(
+  agentRecord: Readonly<Record<string, unknown>> | undefined,
+): Readonly<Record<string, unknown>> | undefined {
+  const rawMemory =
+    readNestedRecord(agentRecord, 'memoryConfig') ?? readNestedRecord(agentRecord, 'memory')
+  if (rawMemory === undefined) return undefined
+  const mapped: Record<string, unknown> = {}
+  setDefinedProperty(mapped, 'recallMaxItems', readOptionalPositiveInt(rawMemory, 'recallMaxItems'))
+  setDefinedProperty(
+    mapped,
+    'recallTokenBudget',
+    readOptionalPositiveInt(rawMemory, 'recallTokenBudget'),
+  )
+  return nonEmptyRecordOrUndefined(mapped)
+}
+
+function buildExtractionSubconfig(
+  agentRecord: Readonly<Record<string, unknown>> | undefined,
+): Readonly<Record<string, unknown>> | undefined {
+  const explicit =
+    readNestedRecord(agentRecord, 'extractionConfig') ?? readNestedRecord(agentRecord, 'extraction')
+  if (explicit !== undefined) return explicit
+  const coalesceMs = readOptionalPositiveInt(
+    readNestedRecord(agentRecord, 'memory'),
+    'extractionCoalesceMs',
+  )
+  return coalesceMs !== undefined ? { coalesceMs } : undefined
+}
+
+function buildDreamSubconfig(
+  agentRecord: Readonly<Record<string, unknown>> | undefined,
+): Readonly<Record<string, unknown>> | undefined {
+  const explicit =
+    readNestedRecord(agentRecord, 'dreamConfig') ?? readNestedRecord(agentRecord, 'dream')
+  if (explicit !== undefined) return explicit
+  const dreamTriggerCount = readOptionalPositiveInt(
+    readNestedRecord(agentRecord, 'memory'),
+    'dreamTriggerCount',
+  )
+  return dreamTriggerCount !== undefined ? { dreamTriggerCount } : undefined
+}
+
+function buildSubagentsSubconfig(
+  agentRecord: Readonly<Record<string, unknown>> | undefined,
+): Readonly<Record<string, unknown>> | undefined {
+  const raw =
+    readNestedRecord(agentRecord, 'subagentsConfig') ?? readNestedRecord(agentRecord, 'subagents')
+  if (raw === undefined) return undefined
+  const mapped: Record<string, unknown> = {}
+  setDefinedProperty(
+    mapped,
+    'isEnabled',
+    readOptionalBoolean(raw, 'isEnabled') ?? readOptionalBoolean(raw, 'enabled'),
+  )
+  setDefinedProperty(mapped, 'profileRoots', readOptionalStringArray(raw, 'profileRoots'))
+  setDefinedProperty(
+    mapped,
+    'maxConcurrentSubagents',
+    readOptionalPositiveInt(raw, 'maxConcurrentSubagents') ??
+      readOptionalPositiveInt(raw, 'maxConcurrent'),
+  )
+  setDefinedProperty(
+    mapped,
+    'maxSubagentDepth',
+    readOptionalNonNegativeInt(raw, 'maxSubagentDepth') ??
+      readOptionalNonNegativeInt(raw, 'maxDepth'),
+  )
+  setDefinedProperty(mapped, 'defaultMaxSteps', readOptionalPositiveInt(raw, 'defaultMaxSteps'))
+  setDefinedProperty(mapped, 'shutdownGraceMs', readOptionalPositiveInt(raw, 'shutdownGraceMs'))
+  return nonEmptyRecordOrUndefined(mapped)
+}
+
 function assignOptionalAgentSubconfigs(
   target: Record<string, unknown>,
   agentRecord: Readonly<Record<string, unknown>> | undefined,
   toolsSecurity: Readonly<Record<string, unknown>> | undefined,
 ): void {
-  for (const [optionKey, shortKey] of AGENT_SUBCONFIG_ALIASES) {
+  setDefinedProperty(target, 'spillConfig', buildSpillSubconfig(agentRecord))
+  setDefinedProperty(target, 'compactionConfig', buildCompactionSubconfig(agentRecord))
+  setDefinedProperty(target, 'memoryConfig', buildMemorySubconfig(agentRecord))
+  setDefinedProperty(target, 'extractionConfig', buildExtractionSubconfig(agentRecord))
+  setDefinedProperty(target, 'dreamConfig', buildDreamSubconfig(agentRecord))
+  setDefinedProperty(target, 'subagentsConfig', buildSubagentsSubconfig(agentRecord))
+  for (const [optionKey, shortKey] of AGENT_DIRECT_SUBCONFIG_ALIASES) {
     setDefinedProperty(
       target,
       optionKey,
       readNestedRecord(agentRecord, optionKey) ?? readNestedRecord(agentRecord, shortKey),
     )
   }
-  const eagerToolSoftLimit = readOptionalPositiveInt(toolsSecurity, 'eagerToolSoftLimit')
+  const eagerToolSoftLimit =
+    readOptionalPositiveInt(toolsSecurity, 'eagerToolSoftLimit') ??
+    readOptionalPositiveInt(agentRecord, 'eagerToolSoftLimit')
   if (eagerToolSoftLimit !== undefined) {
     target.toolSearch = { eagerToolSoftLimit }
   }
@@ -855,12 +1036,14 @@ async function buildAgentServiceOptions(
   setDefinedProperty(
     options,
     'approvalSweepIntervalMs',
-    readOptionalPositiveInt(toolsSecurity, 'approvalSweepIntervalMs'),
+    readOptionalPositiveInt(toolsSecurity, 'approvalSweepIntervalMs') ??
+      readOptionalPositiveInt(agentRecord, 'approvalSweepIntervalMs'),
   )
   setDefinedProperty(
     options,
     'isAutoApproveLowRiskReadOnly',
-    readOptionalBoolean(toolsSecurity, 'autoApproveLowRiskReadOnly'),
+    readOptionalBoolean(toolsSecurity, 'autoApproveLowRiskReadOnly') ??
+      readOptionalBoolean(agentRecord, 'autoApproveLowRiskReadOnly'),
   )
   assignOptionalAgentSubconfigs(options, agentRecord, toolsSecurity)
   return options as AgentServiceOptions
@@ -920,40 +1103,321 @@ export async function buildCoreBusinessMountPlan(
   ]
 }
 
-async function mountDefaultBusinessCore(kernel: KernelHandle, rootDir: string): Promise<void> {
+interface WorkerDrainState {
+  readonly activeTurnIds: Set<string>
+  isInboundPaused: boolean
+}
+
+interface WorkerShutdownDrainParams {
+  readonly kernel: KernelHandle
+  readonly drainState: WorkerDrainState
+  readonly reason: ShutdownReason
+  readonly exitCode: number
+  readonly drainTimeoutMs: number
+  readonly customOnDrain?: (signal: AbortSignal) => Promise<void>
+}
+
+function createWorkerDrainState(): WorkerDrainState {
+  return {
+    activeTurnIds: new Set<string>(),
+    isInboundPaused: false,
+  }
+}
+
+function awaitWithAbortSignal(task: Promise<unknown>, signal: AbortSignal): Promise<boolean> {
+  if (signal.aborted) {
+    void task.catch(() => undefined)
+    return Promise.resolve(false)
+  }
+  return new Promise<boolean>((resolve) => {
+    const onAbort = (): void => {
+      resolve(false)
+    }
+    signal.addEventListener('abort', onAbort, { once: true })
+    void task
+      .catch(() => undefined)
+      .finally(() => {
+        signal.removeEventListener('abort', onAbort)
+        resolve(true)
+      })
+  })
+}
+
+function createShutdownDrainGatePlugin(
+  kernel: KernelHandle,
+  drainState: WorkerDrainState,
+): KernelPlugin<void> {
+  return definePlugin<void>({
+    name: SHUTDOWN_DRAIN_GATE_PLUGIN_NAME,
+    inject: [RUNTIME_SERVICE_KEY] as const,
+    apply(ctx) {
+      ctx.runtime.middleware(
+        async (_session, next) => {
+          if (drainState.isInboundPaused || kernel.isShuttingDown()) {
+            return handled()
+          }
+          return next()
+        },
+        {
+          order: INBOUND_SHUTDOWN_GATE_ORDER,
+          prepend: true,
+          includeSelf: true,
+          includeUnrouted: true,
+          name: INBOUND_SHUTDOWN_GATE_NAME,
+        },
+      )
+      ctx.on(AgentEventName.TURN_START, (event) => {
+        drainState.activeTurnIds.add(event.turnId)
+        if (!drainState.isInboundPaused && !kernel.isShuttingDown()) return
+        const agent = readOptionalService<AgentService>(kernel, AGENT_SERVICE_KEY)
+        if (agent === undefined) return
+        void agent.cancelTurn(event.turnId, SHUTDOWN_DRAIN_CANCEL_REASON).catch(() => undefined)
+      })
+      ctx.on(AgentEventName.TURN_END, (event) => {
+        drainState.activeTurnIds.delete(event.turnId)
+      })
+    },
+  })
+}
+
+async function mountShutdownDrainGate(
+  kernel: KernelHandle,
+  drainState: WorkerDrainState,
+): Promise<void> {
+  if (readOptionalService<RuntimeService>(kernel, RUNTIME_SERVICE_KEY) === undefined) return
+  const gatePlugin = createShutdownDrainGatePlugin(kernel, drainState)
+  const fiber = kernel.mountRootChild(RootChildGroup.BUSINESS, gatePlugin)
+  await Promise.resolve(fiber)
+}
+
+async function broadcastShutdownNotice(
+  kernel: KernelHandle,
+  params: {
+    readonly reason: ShutdownReason
+    readonly exitCode: number
+    readonly signal: AbortSignal
+  },
+): Promise<boolean> {
+  const webui = readOptionalService<WebuiServiceImpl>(kernel, WEBUI_SERVICE_KEY)
+  if (webui === undefined || typeof webui.broadcast !== 'function') {
+    return false
+  }
+  const kind =
+    params.exitCode === ExitCode.CONTROLLED_RELOAD || params.reason === ShutdownReason.L2_RESTART
+      ? SHUTDOWN_NOTICE_KIND_RESTARTING
+      : SHUTDOWN_NOTICE_KIND_SHUTTING_DOWN
+  try {
+    webui.broadcast(WsTopic.SYSTEM_NOTICE, {
+      kind,
+      reason: params.reason,
+      exitCode: params.exitCode,
+      timestamp: Date.now(),
+    })
+  } catch (error: unknown) {
+    kernel.root
+      .logger(WORKER_LOGGER_SCOPE)
+      .warn({ err: error, kind, reason: params.reason }, 'failed to broadcast shutdown notice')
+    return false
+  }
+  if (!params.signal.aborted) {
+    await sleepWithAbort(SHUTDOWN_NOTICE_FLUSH_MS, params.signal).catch(() => undefined)
+  }
+  return true
+}
+
+async function pauseInboundIntake(
+  kernel: KernelHandle,
+  drainState: WorkerDrainState,
+  signal: AbortSignal,
+): Promise<number> {
+  drainState.isInboundPaused = true
+  const protocol = readOptionalService<ProtocolService>(kernel, PROTOCOL_SERVICE_KEY)
+  if (protocol === undefined) return 0
+  const adapters = protocol.listAdapters()
+  if (adapters.length === 0) return 0
+
+  const logger = kernel.root.logger(WORKER_LOGGER_SCOPE)
+  const stopTasks = adapters.map(async (adapter) => {
+    try {
+      await adapter.stop()
+    } catch (error: unknown) {
+      logger.warn(
+        { err: error, platform: adapter.platform },
+        'failed to stop protocol adapter during shutdown drain',
+      )
+    }
+  })
+  await awaitWithAbortSignal(Promise.allSettled(stopTasks), signal)
+  return adapters.length
+}
+
+async function collectActiveTurnIds(
+  kernel: KernelHandle,
+  agent: AgentService,
+  drainState: WorkerDrainState,
+): Promise<readonly string[]> {
+  const turnIds = new Set<string>(drainState.activeTurnIds)
+  const db = readOptionalService<DatabaseService>(kernel, DB_SERVICE_KEY)
+  if (db === undefined) return [...turnIds]
+
+  try {
+    const runningRows = await db.kysely
+      .selectFrom('agent_sessions')
+      .select(['id'])
+      .where('status', '=', AgentSessionStatus.RUNNING)
+      .execute()
+    for (const row of runningRows) {
+      const activeTurn = agent.getActiveTurn(row.id)
+      if (activeTurn !== null) {
+        turnIds.add(activeTurn.turnId)
+      }
+    }
+  } catch (error: unknown) {
+    kernel.root
+      .logger(WORKER_LOGGER_SCOPE)
+      .warn({ err: error }, 'failed to query running agent sessions during shutdown drain')
+  }
+  return [...turnIds]
+}
+
+async function drainActiveAgentWork(
+  kernel: KernelHandle,
+  drainState: WorkerDrainState,
+  drainTimeoutMs: number,
+  signal: AbortSignal,
+): Promise<number> {
+  const agent = readOptionalService<AgentService>(kernel, AGENT_SERVICE_KEY)
+  if (agent === undefined) return 0
+
+  const logger = kernel.root.logger(WORKER_LOGGER_SCOPE)
+  try {
+    agent.approvals.detachAllWaiters(SHUTDOWN_DRAIN_CANCEL_REASON)
+  } catch (error: unknown) {
+    logger.warn({ err: error }, 'failed to detach approval waiters during shutdown drain')
+  }
+
+  const turnIds = await collectActiveTurnIds(kernel, agent, drainState)
+  const drainTasks: Promise<unknown>[] = turnIds.map((turnId) =>
+    agent.cancelTurn(turnId, SHUTDOWN_DRAIN_CANCEL_REASON).catch((error: unknown) => {
+      logger.warn({ err: error, turnId }, 'failed to cancel active turn during shutdown drain')
+    }),
+  )
+  try {
+    drainTasks.push(
+      agent.subagents
+        .abortAllAndDrain({ reason: SHUTDOWN_DRAIN_CANCEL_REASON, graceMs: drainTimeoutMs })
+        .catch((error: unknown) => {
+          logger.warn({ err: error }, 'failed to drain subagents during shutdown drain')
+        }),
+    )
+  } catch (error: unknown) {
+    logger.warn({ err: error }, 'failed to access subagents manager during shutdown drain')
+  }
+
+  if (drainTasks.length > 0) {
+    await awaitWithAbortSignal(Promise.allSettled(drainTasks), signal)
+  }
+  return turnIds.length
+}
+
+async function executeDefaultWorkerDrain(
+  params: Omit<WorkerShutdownDrainParams, 'customOnDrain'>,
+  signal: AbortSignal,
+): Promise<void> {
+  const startedAtMs = Date.now()
+  const noticeBroadcasted = await broadcastShutdownNotice(params.kernel, {
+    reason: params.reason,
+    exitCode: params.exitCode,
+    signal,
+  })
+  const stoppedAdapters = await pauseInboundIntake(params.kernel, params.drainState, signal)
+  const drainedTurns = await drainActiveAgentWork(
+    params.kernel,
+    params.drainState,
+    params.drainTimeoutMs,
+    signal,
+  )
+  params.kernel.root.logger(WORKER_LOGGER_SCOPE).info(
+    {
+      reason: params.reason,
+      exitCode: params.exitCode,
+      noticeBroadcasted,
+      stoppedAdapters,
+      drainedTurns,
+      aborted: signal.aborted,
+      durationMs: Date.now() - startedAtMs,
+    },
+    'completed worker graceful shutdown drain phase',
+  )
+}
+
+function createWorkerDrainHook(
+  params: WorkerShutdownDrainParams,
+): (signal: AbortSignal) => Promise<void> {
+  return async (signal: AbortSignal): Promise<void> => {
+    await executeDefaultWorkerDrain(params, signal)
+    if (params.customOnDrain !== undefined && !signal.aborted) {
+      await params.customOnDrain(signal)
+    }
+  }
+}
+
+async function mountDefaultBusinessCore(
+  kernel: KernelHandle,
+  rootDir: string,
+  drainState: WorkerDrainState,
+): Promise<void> {
   if (kernel.root.get(DB_SERVICE_KEY, true) === undefined) return
   const plan = await buildCoreBusinessMountPlan(kernel, rootDir)
   for (const spec of plan) {
     const fiber = kernel.mountRootChild(RootChildGroup.BUSINESS, spec.plugin, spec.config)
     await Promise.resolve(fiber)
   }
+  await mountShutdownDrainGate(kernel, drainState)
 }
 
 function readOptionalService<T>(kernel: KernelHandle, key: string): T | undefined {
   return kernel.root.get(key, true) as T | undefined
 }
 
-function createWorkerShutdown(bootstrap: BootstrapResult): WorkerRuntimeHandle['shutdown'] {
+function createWorkerShutdown(
+  bootstrap: BootstrapResult,
+  drainState: WorkerDrainState,
+): WorkerRuntimeHandle['shutdown'] {
   return (shutdownOptions?: ShutdownOptions): Promise<ShutdownReport> => {
     const configuredShutdown = bootstrap.config.getSnapshot().data.runtime.shutdown
+    const reason = shutdownOptions?.reason ?? ShutdownReason.MANUAL
+    const exitCode = shutdownOptions?.exitCode ?? ExitCode.OK
+    const drainTimeoutMs = shutdownOptions?.drainTimeoutMs ?? configuredShutdown.drainTimeoutMs
+    const hardTimeoutMs = shutdownOptions?.hardTimeoutMs ?? configuredShutdown.hardTimeoutMs
     return shutdownKernel(bootstrap.kernel, {
-      reason: shutdownOptions?.reason ?? ShutdownReason.MANUAL,
-      exitCode: shutdownOptions?.exitCode ?? ExitCode.OK,
-      drainTimeoutMs: shutdownOptions?.drainTimeoutMs ?? configuredShutdown.drainTimeoutMs,
-      hardTimeoutMs: shutdownOptions?.hardTimeoutMs ?? configuredShutdown.hardTimeoutMs,
-      onDrain: shutdownOptions?.onDrain,
+      reason,
+      exitCode,
+      drainTimeoutMs,
+      hardTimeoutMs,
+      onDrain: createWorkerDrainHook({
+        kernel: bootstrap.kernel,
+        drainState,
+        reason,
+        exitCode,
+        drainTimeoutMs,
+        customOnDrain: shutdownOptions?.onDrain,
+      }),
     })
   }
 }
 
-function buildWorkerRuntimeHandle(bootstrap: BootstrapResult): WorkerRuntimeHandle {
+function buildWorkerRuntimeHandle(
+  bootstrap: BootstrapResult,
+  drainState: WorkerDrainState,
+): WorkerRuntimeHandle {
   const { kernel } = bootstrap
   const handle = {
     bootstrap,
     kernel,
     config: bootstrap.config,
     loader: bootstrap.loader,
-    shutdown: createWorkerShutdown(bootstrap),
+    shutdown: createWorkerShutdown(bootstrap, drainState),
   }
   const serviceGetters: Readonly<Record<string, string>> = {
     webui: WEBUI_SERVICE_KEY,
@@ -999,6 +1463,7 @@ async function ensureDatabaseAvailableOrThrow(
 
 function createL2RestartHandler(
   getActiveKernel: () => KernelHandle | null,
+  drainState: WorkerDrainState,
   onControlledReloadRequested: (() => Promise<void> | void) | undefined,
 ): () => Promise<void> {
   return async (): Promise<void> => {
@@ -1008,9 +1473,24 @@ function createL2RestartHandler(
     }
     const activeKernel = getActiveKernel()
     if (activeKernel !== null) {
+      const configuredShutdown = readOptionalService<ConfigService>(
+        activeKernel,
+        CONFIG_SERVICE_KEY,
+      )?.getSnapshot().data.runtime.shutdown
+      const drainTimeoutMs = configuredShutdown?.drainTimeoutMs ?? DEFAULT_FALLBACK_DRAIN_TIMEOUT_MS
+      const hardTimeoutMs = configuredShutdown?.hardTimeoutMs ?? DEFAULT_FALLBACK_HARD_TIMEOUT_MS
       await shutdownKernel(activeKernel, {
         reason: ShutdownReason.L2_RESTART,
         exitCode: ExitCode.CONTROLLED_RELOAD,
+        drainTimeoutMs,
+        hardTimeoutMs,
+        onDrain: createWorkerDrainHook({
+          kernel: activeKernel,
+          drainState,
+          reason: ShutdownReason.L2_RESTART,
+          exitCode: ExitCode.CONTROLLED_RELOAD,
+          drainTimeoutMs,
+        }),
       })
     }
   }
@@ -1018,11 +1498,12 @@ function createL2RestartHandler(
 
 function createDefaultBusinessCoreEnsurer(
   rootDir: string,
+  drainState: WorkerDrainState,
 ): (kernel: KernelHandle) => Promise<void> {
   let hasMountedDefaultBusinessCore = false
   return async (kernel: KernelHandle): Promise<void> => {
     if (hasMountedDefaultBusinessCore || kernel.root.get(DB_SERVICE_KEY, true) === undefined) return
-    await mountDefaultBusinessCore(kernel, rootDir)
+    await mountDefaultBusinessCore(kernel, rootDir, drainState)
     hasMountedDefaultBusinessCore = true
   }
 }
@@ -1066,10 +1547,11 @@ export async function startWorkerBootstrap(
   const configPath = path.resolve(options?.configPath ?? DEFAULT_CONFIG_FILENAME)
   const rootDir = path.resolve(options?.rootDir ?? path.dirname(configPath))
   let activeKernel: KernelHandle | null = null
+  const drainState = createWorkerDrainState()
   const setActiveKernel = (kernel: KernelHandle): void => {
     activeKernel = kernel
   }
-  const ensureBusinessCore = createDefaultBusinessCoreEnsurer(rootDir)
+  const ensureBusinessCore = createDefaultBusinessCoreEnsurer(rootDir, drainState)
   const dbCoordinator = createDatabaseCoordinator(rootDir, setActiveKernel, ensureBusinessCore)
   const phaseHooks = createBootstrapPhaseHooks(
     rootDir,
@@ -1096,6 +1578,7 @@ export async function startWorkerBootstrap(
       },
       onL2RestartRequested: createL2RestartHandler(
         () => activeKernel,
+        drainState,
         options?.onControlledReloadRequested,
       ),
     },
@@ -1106,7 +1589,7 @@ export async function startWorkerBootstrap(
   })
 
   await ensureDatabaseAvailableOrThrow(bootstrap, options?.isSafeMode ?? false)
-  return buildWorkerRuntimeHandle(bootstrap)
+  return buildWorkerRuntimeHandle(bootstrap, drainState)
 }
 
 function routeWorkerIpcMessage(

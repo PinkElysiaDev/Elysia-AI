@@ -4,6 +4,7 @@ import {
   type Awaitable,
   type CreateKernelOptions,
   createKernel,
+  definePlugin,
   type KernelHandle,
 } from './cordis-facade.ts'
 import { ElysiaError, ErrorDomain, KernelErrorCode } from './errors.ts'
@@ -22,6 +23,8 @@ const LOADER_SERVICE_KEY = 'loader' as const
 const LOG_LEVEL_POINTER = '/runtime/log/level'
 const BOOTSTRAP_RECONCILE_REASON = 'bootstrap:P4'
 const DATABASE_AUDIT_FIBER_NAME = 'database'
+const LOADER_BUSINESS_SHUTDOWN_PLUGIN_NAME = 'loader:business-entries-shutdown'
+const LOADER_BUSINESS_SHUTDOWN_EFFECT_LABEL = 'loader:dispose-business-entries'
 const HTTP_STATUS_INTERNAL_ERROR = 500
 
 /** Ordered five-phase cold-start milestones (`P0 -> P4`). */
@@ -168,6 +171,25 @@ async function runIsolatedDatabaseStage(
   }
 }
 
+async function mountLoaderBusinessShutdownGuard(
+  kernel: KernelHandle,
+  loader: LoaderService,
+): Promise<void> {
+  const shutdownGuardPlugin = definePlugin({
+    name: LOADER_BUSINESS_SHUTDOWN_PLUGIN_NAME,
+    apply(ctx) {
+      ctx.effect(
+        () => async () => {
+          await loader.disposeAllEntries()
+        },
+        LOADER_BUSINESS_SHUTDOWN_EFFECT_LABEL,
+      )
+    },
+  })
+  const guardFiber = kernel.mountRootChild(RootChildGroup.BUSINESS, shutdownGuardPlugin)
+  await Promise.resolve(guardFiber)
+}
+
 async function mountFoundationServices(
   kernel: KernelHandle,
   options: BootstrapKernelOptions,
@@ -194,6 +216,7 @@ async function mountFoundationServices(
   })
   await Promise.resolve(loaderFiber)
   const loader = kernel.root.get(LOADER_SERVICE_KEY, true) as LoaderService
+  await mountLoaderBusinessShutdownGuard(kernel, loader)
   return { config, loader }
 }
 

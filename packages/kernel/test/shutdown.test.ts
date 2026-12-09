@@ -1,4 +1,9 @@
-import { describe, expect, it, vi } from 'vitest'
+import { mkdtemp, rm, writeFile } from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { bootstrapKernel } from '../src/bootstrap.ts'
+import type { ConfigEntry } from '../src/config/types.ts'
 import {
   type Context,
   createKernel,
@@ -8,6 +13,7 @@ import {
 } from '../src/cordis-facade.ts'
 import { ElysiaError, ErrorDomain, KernelErrorCode } from '../src/errors.ts'
 import { FiberStatus, toFiberStatus } from '../src/fiber-status.ts'
+import type { DynamicModuleImporter } from '../src/loader/module-resolver.ts'
 import { createOtelBridge, type OtelBridge } from '../src/logging/otel-bridge.ts'
 import { LogLevel } from '../src/logging/types.ts'
 import {
@@ -19,10 +25,42 @@ import {
 } from '../src/shutdown.ts'
 
 const TEST_ROOT_DIR = '/virtual/elysia-shutdown-test'
+const TEMP_DIR_PREFIX = 'elysia-shutdown-order-'
+const CONFIG_FILENAME = 'elysia.config.json'
+const UTF8_ENCODING = 'utf8'
+const AUDIT_GRACE_ZERO = 0
+const STATUS_DEBOUNCE_ZERO = 0
 const EXIT_CODE_OK: ShutdownExitCode = 0
 const EXIT_CODE_L2_RELOAD: ShutdownExitCode = 51
 const SHORT_DRAIN_TIMEOUT_MS = 40
 const SHORT_HARD_TIMEOUT_MS = 60
+
+const createdTempDirs: string[] = []
+
+afterEach(async () => {
+  while (createdTempDirs.length > 0) {
+    const dirPath = createdTempDirs.pop()
+    if (dirPath !== undefined) {
+      await rm(dirPath, { recursive: true, force: true })
+    }
+  }
+})
+
+async function createTempWorkspaceDir(): Promise<string> {
+  const dirPath = await mkdtemp(path.join(os.tmpdir(), TEMP_DIR_PREFIX))
+  createdTempDirs.push(dirPath)
+  return dirPath
+}
+
+function makeTestEntry(overrides: Partial<ConfigEntry> & { readonly id: string }): ConfigEntry {
+  return {
+    plugin: `virtual:${overrides.id}`,
+    enabled: true,
+    required: false,
+    config: {},
+    ...overrides,
+  }
+}
 
 interface Deferred<T = void> {
   readonly promise: Promise<T>
@@ -363,5 +401,233 @@ describe('Safe 6-Step Kernel Shutdown Protocol', () => {
       'business/failing-biz: socket already closed',
       'flush: exporter flush failed',
     ])
+  })
+
+  it('disposes ctx.loader user plugin entries in reverse order strictly BEFORE DATABASE disposal and keeps disposeAllEntries idempotent (K1-H1)', async () => {
+    const workspaceDir = await createTempWorkspaceDir()
+    const configPath = path.join(workspaceDir, CONFIG_FILENAME)
+    const entryAlpha = makeTestEntry({ id: 'entry-alpha', plugin: 'virtual:entry-alpha' })
+    const entryBeta = makeTestEntry({ id: 'entry-beta', plugin: 'virtual:entry-beta' })
+    await writeFile(
+      configPath,
+      JSON.stringify({ schemaVersion: 1, entries: [entryAlpha, entryBeta] }),
+      UTF8_ENCODING,
+    )
+
+    const timeline: string[] = []
+    const cleanupCounts = new Map<string, number>()
+    let isDbClosed = false
+
+    const moduleImporter: DynamicModuleImporter = async (specifier) => ({
+      default: definePlugin({
+        name: specifier,
+        apply(ctx) {
+          ctx.effect(() => async () => {
+            if (isDbClosed || ctx.get('db', true) === undefined) {
+              throw new Error(`database already closed during ${specifier} cleanup`)
+            }
+            cleanupCounts.set(specifier, (cleanupCounts.get(specifier) ?? 0) + 1)
+            timeline.push(`${specifier}:cleanup:start`)
+            await Promise.resolve()
+            timeline.push(`${specifier}:cleanup:end`)
+          })
+        },
+      }),
+    })
+
+    const result = await bootstrapKernel({
+      kernelOptions: {
+        rootDir: workspaceDir,
+        configPath,
+        logLevel: LogLevel.FATAL,
+        logDestination: { write(): void {} },
+      },
+      configOptions: { configPath },
+      loaderOptions: {
+        rootDir: workspaceDir,
+        moduleImporter,
+        statusDebounceMs: STATUS_DEBOUNCE_ZERO,
+      },
+      async mountDatabase(kernel) {
+        const dbPlugin = definePlugin({
+          name: 'mock-database',
+          apply(ctx) {
+            ctx.plugin(MockDatabaseService)
+            ctx.effect(() => async () => {
+              timeline.push('db:close:start')
+              await Promise.resolve()
+              isDbClosed = true
+              timeline.push('db:close:end')
+            })
+          },
+        })
+        await Promise.resolve(kernel.mountRootChild(RootChildGroup.DATABASE, dbPlugin))
+      },
+      auditGraceMs: AUDIT_GRACE_ZERO,
+    })
+
+    const report = await result.kernel.shutdown({
+      reason: ShutdownReason.SIGNAL,
+      exitCode: EXIT_CODE_OK,
+    })
+
+    expect(report.timedOut).toBe(false)
+    expect(report.errors).toEqual([])
+    expect(report.disposedGroups).toEqual([
+      RootChildGroup.BUSINESS,
+      RootChildGroup.DATABASE,
+      RootChildGroup.CONTROL_PLANE,
+    ])
+
+    const betaStartIdx = timeline.indexOf('virtual:entry-beta:cleanup:start')
+    const betaEndIdx = timeline.indexOf('virtual:entry-beta:cleanup:end')
+    const alphaStartIdx = timeline.indexOf('virtual:entry-alpha:cleanup:start')
+    const alphaEndIdx = timeline.indexOf('virtual:entry-alpha:cleanup:end')
+    const dbCloseStartIdx = timeline.indexOf('db:close:start')
+    const dbCloseEndIdx = timeline.indexOf('db:close:end')
+
+    expect(betaStartIdx).toBeGreaterThanOrEqual(0)
+    expect(betaStartIdx).toBeLessThan(betaEndIdx)
+    expect(betaEndIdx).toBeLessThan(alphaStartIdx)
+    expect(alphaStartIdx).toBeLessThan(alphaEndIdx)
+    expect(alphaEndIdx).toBeLessThan(dbCloseStartIdx)
+    expect(dbCloseStartIdx).toBeLessThan(dbCloseEndIdx)
+
+    // CONTROL_PLANE loader teardown and extra explicit calls must stay strictly idempotent.
+    await result.loader.disposeAllEntries()
+    expect(cleanupCounts.get('virtual:entry-alpha')).toBe(1)
+    expect(cleanupCounts.get('virtual:entry-beta')).toBe(1)
+    expect(result.loader.listEntries().items).toEqual([])
+  })
+
+  it('blocks concurrent reconcile() and reloadEntry() during disposeAllEntries() so zero entries resurrect (K3-M4)', async () => {
+    const workspaceDir = await createTempWorkspaceDir()
+    const configPath = path.join(workspaceDir, CONFIG_FILENAME)
+    const entryA = makeTestEntry({ id: 'entry-a', plugin: 'virtual:entry-a' })
+    const entryB = makeTestEntry({ id: 'entry-b', plugin: 'virtual:entry-b' })
+    await writeFile(
+      configPath,
+      JSON.stringify({ schemaVersion: 1, entries: [entryA] }),
+      UTF8_ENCODING,
+    )
+
+    const cleanupGate = createDeferred<void>()
+    const cleanupEntered = createDeferred<void>()
+    const mountCounts = new Map<string, number>()
+
+    const moduleImporter: DynamicModuleImporter = async (specifier) => ({
+      default: definePlugin({
+        name: specifier,
+        apply(ctx) {
+          mountCounts.set(specifier, (mountCounts.get(specifier) ?? 0) + 1)
+          ctx.effect(() => async () => {
+            if (specifier === 'virtual:entry-a') {
+              cleanupEntered.resolve()
+              await cleanupGate.promise
+            }
+          })
+        },
+      }),
+    })
+
+    const booted = await bootstrapKernel({
+      kernelOptions: {
+        rootDir: workspaceDir,
+        configPath,
+        logLevel: LogLevel.FATAL,
+        logDestination: { write(): void {} },
+      },
+      configOptions: { configPath },
+      loaderOptions: {
+        rootDir: workspaceDir,
+        moduleImporter,
+        statusDebounceMs: STATUS_DEBOUNCE_ZERO,
+      },
+      auditGraceMs: AUDIT_GRACE_ZERO,
+    })
+
+    try {
+      const disposePromise = booted.loader.disposeAllEntries()
+      await cleanupEntered.promise
+
+      const concurrentReconcile = booted.loader.reconcile([entryA, entryB])
+      const concurrentReload = booted.loader.reloadEntry('entry-a')
+
+      cleanupGate.resolve()
+      const [, reconcileSummary, reloadRecord] = await Promise.all([
+        disposePromise,
+        concurrentReconcile,
+        concurrentReload,
+      ])
+
+      expect(reconcileSummary.added).toEqual([])
+      expect(reconcileSummary.updated).toEqual([])
+      expect(reconcileSummary.removed).toEqual([])
+      expect(reconcileSummary.unchanged).toEqual([])
+      expect(reconcileSummary.failed).toEqual([])
+      expect(reloadRecord.status).toBe(FiberStatus.DISPOSED)
+
+      // Post-dispose reconcile must also short-circuit without reviving entries.
+      const lateSummary = await booted.loader.reconcile([entryA, entryB])
+      expect(lateSummary.added).toEqual([])
+      expect(mountCounts.get('virtual:entry-a')).toBe(1)
+      expect(mountCounts.get('virtual:entry-b')).toBeUndefined()
+      expect(booted.loader.listEntries().items).toEqual([])
+    } finally {
+      await booted.kernel.shutdown({ reason: ShutdownReason.MANUAL, exitCode: EXIT_CODE_OK })
+    }
+
+    // Reverse K3-M4 interleaving: reloadEntry enters disposeSlotFiber first, then disposeAllEntries arrives.
+    const raceCleanupEntered = createDeferred<void>()
+    const raceCleanupGate = createDeferred<void>()
+    let raceMountCount = 0
+    const entryRace = makeTestEntry({ id: 'entry-race', plugin: 'virtual:entry-race' })
+    const raceConfigPath = path.join(workspaceDir, 'race.config.json')
+    await writeFile(
+      raceConfigPath,
+      JSON.stringify({ schemaVersion: 1, entries: [entryRace] }),
+      UTF8_ENCODING,
+    )
+
+    const raceBooted = await bootstrapKernel({
+      kernelOptions: {
+        rootDir: workspaceDir,
+        configPath: raceConfigPath,
+        logLevel: LogLevel.FATAL,
+        logDestination: { write(): void {} },
+      },
+      configOptions: { configPath: raceConfigPath },
+      loaderOptions: {
+        rootDir: workspaceDir,
+        moduleImporter: async (specifier) => ({
+          default: definePlugin({
+            name: specifier,
+            apply(ctx) {
+              raceMountCount += 1
+              ctx.effect(() => async () => {
+                raceCleanupEntered.resolve()
+                await raceCleanupGate.promise
+              })
+            },
+          }),
+        }),
+        statusDebounceMs: STATUS_DEBOUNCE_ZERO,
+      },
+      auditGraceMs: AUDIT_GRACE_ZERO,
+    })
+
+    try {
+      const reloadInFlight = raceBooted.loader.reloadEntry('entry-race')
+      await raceCleanupEntered.promise
+      const disposeDuringReload = raceBooted.loader.disposeAllEntries()
+      raceCleanupGate.resolve()
+
+      const [reloadedDuringDispose] = await Promise.all([reloadInFlight, disposeDuringReload])
+      expect(reloadedDuringDispose.status).toBe(FiberStatus.DISPOSED)
+      expect(raceMountCount).toBe(1)
+      expect(raceBooted.loader.listEntries().items).toEqual([])
+    } finally {
+      await raceBooted.kernel.shutdown({ reason: ShutdownReason.MANUAL, exitCode: EXIT_CODE_OK })
+    }
   })
 })
