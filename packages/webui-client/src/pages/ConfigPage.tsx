@@ -3,15 +3,15 @@ import type {
   ControlPlaneConfigRevision,
   ControlPlaneConfigValidationIssue,
   ControlPlaneEntryRecord,
-  ControlPlaneJsoncPatchOp,
 } from '@elysia-ai/webui/contracts'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { History, Power, RotateCw } from 'lucide-react'
 import { type JSX, useState } from 'react'
-import { JsoncEditor } from '../components/JsoncEditor.tsx'
+import { JsoncEditor, type JsoncEditorPatchRequest } from '../components/JsoncEditor.tsx'
 import {
   type ControlPlaneRpcClient,
   isConfigConflictError,
+  RpcClientError,
   STUDIO_QUERY_KEYS,
 } from '../lib/rpc-client.ts'
 
@@ -24,6 +24,21 @@ export interface ConfigPageProps {
   readonly rpcClient: ControlPlaneRpcClient
   /** Restricts write mutations when the current user has `observer` role. */
   readonly isReadOnly?: boolean
+}
+
+function extractValidationIssuesFromError(
+  error: unknown,
+): readonly ControlPlaneConfigValidationIssue[] {
+  if (!(error instanceof RpcClientError) || !error.details) return []
+  const rawIssues = error.details.issues
+  if (!Array.isArray(rawIssues)) return []
+  return rawIssues.filter(
+    (item): item is ControlPlaneConfigValidationIssue =>
+      item !== null &&
+      typeof item === 'object' &&
+      typeof (item as Readonly<Record<string, unknown>>).message === 'string' &&
+      typeof (item as Readonly<Record<string, unknown>>).code === 'string',
+  )
 }
 
 function PluginControlList(props: {
@@ -106,29 +121,36 @@ function useConfigMutations(rpcClient: ControlPlaneRpcClient) {
     readonly ControlPlaneConfigValidationIssue[]
   >([])
   const [conflictMessage, setConflictMessage] = useState<string | null>(null)
+  const [lastCommittedRev, setLastCommittedRev] = useState<number | null>(null)
 
   const patchMutation = useMutation({
-    mutationFn: (request: {
-      readonly expectedRev: number
-      readonly summary: string
-      readonly edits: readonly ControlPlaneJsoncPatchOp[]
-      readonly isDryRun: boolean
-    }) =>
-      rpcClient.call('config/patch', {
-        expectedRev: request.expectedRev,
-        summary: request.summary,
-        edits: request.edits,
-        dryRun: request.isDryRun,
-      }),
+    mutationFn: (request: JsoncEditorPatchRequest) =>
+      'rawJsonc' in request
+        ? rpcClient.call('config/patch', {
+            expectedRev: request.expectedRev,
+            summary: request.summary,
+            rawJsonc: request.rawJsonc,
+            dryRun: request.isDryRun,
+          })
+        : rpcClient.call('config/patch', {
+            expectedRev: request.expectedRev,
+            summary: request.summary,
+            edits: request.edits,
+            dryRun: request.isDryRun,
+          }),
     onSuccess: (result, variables) => {
       setConflictMessage(null)
+      setValidationIssues([])
       setPreviewResult(result)
       if (!variables.isDryRun) {
+        setLastCommittedRev(result.rev)
         void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.configMasked })
         void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.configRevisions })
       }
     },
     onError: (error) => {
+      const issues = extractValidationIssuesFromError(error)
+      if (issues.length > 0) setValidationIssues(issues)
       const message = isConfigConflictError(error)
         ? `并发写入冲突 (409 CONFIG_CONFLICT)：${error.message}`
         : error instanceof Error
@@ -141,7 +163,14 @@ function useConfigMutations(rpcClient: ControlPlaneRpcClient) {
     },
   })
 
-  return { previewResult, validationIssues, conflictMessage, setValidationIssues, patchMutation }
+  return {
+    previewResult,
+    validationIssues,
+    conflictMessage,
+    lastCommittedRev,
+    setValidationIssues,
+    patchMutation,
+  }
 }
 
 function usePluginControlMutations(rpcClient: ControlPlaneRpcClient) {
@@ -211,6 +240,7 @@ export function ConfigPage(props: ConfigPageProps): JSX.Element {
           previewResult={configMutations.previewResult}
           validationIssues={configMutations.validationIssues}
           conflictMessage={configMutations.conflictMessage}
+          lastCommittedRev={configMutations.lastCommittedRev}
           onValidateJsonc={validateMutation.mutate}
           onSubmitPatch={configMutations.patchMutation.mutate}
           onReplaceSecret={(key, value) => controls.secretMutation.mutate({ key, value })}

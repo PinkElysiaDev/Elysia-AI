@@ -36,7 +36,7 @@ import { ChatPage } from '../src/pages/ChatPage.tsx'
 const FIFTY_RULE_COUNT = 50
 const DELETE_INDEX_TWELFTH = 11
 const EDIT_TARGET_ORIGINAL_INDEX = 39
-const RECONNECT_FIRST_BACKOFF_MS = 500
+const RECONNECT_FIRST_BACKOFF_MS = 600
 const SOCKET_OPEN_STATE = 1
 const SOCKET_CLOSED_STATE = 3
 
