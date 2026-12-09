@@ -23,6 +23,13 @@ import {
   type ToolStepExecutionOptions,
 } from './pipeline-basic.ts'
 import type { ToolRegistry } from './registry.ts'
+import {
+  type SandboxBackend,
+  SandboxBackendId,
+  SandboxErrorCode,
+  type SandboxEscalationJustification,
+  type SandboxPolicy,
+} from './sandbox/types.ts'
 import { DEFAULT_EAGER_TOOL_SOFT_LIMIT } from './tool-search.ts'
 import {
   SandboxMode,
@@ -199,6 +206,22 @@ export type ToolOutputSpillHandler = (
 ) => Promise<ToolExecutionResult> | ToolExecutionResult
 
 /**
+ * Normalized effective sandbox policy resolved by {@link FiveGateToolPipeline}.
+ */
+export interface ResolvedSandboxPolicy {
+  /** Active isolation tier (`off`, `read-only`, or `workspace-write`). */
+  readonly mode: SandboxMode
+  /** Optional authorized workspace root directory. */
+  readonly workspaceRoot: string | undefined
+  /** Whether outbound network access is allowed inside the sandbox. */
+  readonly isNetworkAllowed: boolean
+  /** Whether single-use escalation requests may be routed to G3 human approval. */
+  readonly isEscalationApprovalAllowed: boolean
+  /** Host paths denied to sandboxed tool executions. */
+  readonly deniedPaths: readonly string[]
+}
+
+/**
  * Construction options for {@link FiveGateToolPipeline}.
  */
 export interface FiveGateToolPipelineOptions extends BasicToolPipelineOptions {
@@ -210,6 +233,10 @@ export interface FiveGateToolPipelineOptions extends BasicToolPipelineOptions {
   readonly checkSkillGate?: SkillGateValidator
   /** Optional G4 output spill handler invoked after execution for oversized results. */
   readonly spillToolOutput?: ToolOutputSpillHandler
+  /** Optional declarative OS sandbox policy enforced across G3 and G4. */
+  readonly sandboxPolicy?: SandboxPolicy
+  /** Optional OS sandbox backend verified fail-closed before G4 when sandbox mode is active. */
+  readonly sandboxBackend?: SandboxBackend
 }
 
 /**
@@ -223,8 +250,15 @@ export interface FiveGateStepOptions extends ToolStepExecutionOptions {
   }) => void
   /** Optional callback invoked after a full batch settles, receiving results strictly in model order. */
   readonly onBatchCommit?: (orderedItems: readonly ToolBatchExecutionItem[]) => Promise<void> | void
-  /** Optional single-use escalation justification forcing G3 approval before execution. */
+  /** Optional legacy single-use escalation rationale string forcing G3 approval before execution. */
   readonly escalationJustification?: string
+  /**
+   * Optional structured single-use sandbox bypass escalation request.
+   *
+   * Requires a non-empty `justification` and forces G3 `ApprovalBroker` human approval;
+   * rejection yields `TOOL_APPROVAL_DENIED` and expiration yields `TOOL_APPROVAL_TIMEOUT`.
+   */
+  readonly sandboxEscalation?: SandboxEscalationJustification
   /** When `true`, aborting during G3 preserves the pending DB approval for restart recovery. */
   readonly shouldPreservePendingApprovalOnAbort?: boolean
   /** When `true` (streaming prefetch), dynamic G3 approval defers instead of persisting mid-stream. */
@@ -274,6 +308,82 @@ type Gate3Outcome =
       readonly audit: ApprovalExecutionAudit
     }
   | { readonly isApproved: false; readonly errorResult: ToolExecutionResult }
+
+interface ResolvedStepEscalation {
+  readonly isSandboxEscalation: boolean
+  readonly justification: string | undefined
+}
+
+type StepEscalationOutcome =
+  | { readonly isOk: true; readonly escalation: ResolvedStepEscalation }
+  | { readonly isOk: false; readonly errorResult: ToolExecutionResult }
+
+function buildApprovalExecutionAudit(
+  resolution: ApprovalWaitResult,
+  normalizedEditedArgsJson: string,
+): ApprovalExecutionAudit {
+  if (resolution.editedArgs !== undefined) {
+    return {
+      approvalId: resolution.approvalId,
+      approvedBy: resolution.resolvedByUserId,
+      isEditedArgs: true,
+      normalizedEditedArgsJson,
+    }
+  }
+  return {
+    approvalId: resolution.approvalId,
+    approvedBy: resolution.resolvedByUserId,
+    isEditedArgs: false,
+  }
+}
+
+function resolveEffectiveSandboxPolicy(
+  options?: FiveGateToolPipelineOptions,
+): ResolvedSandboxPolicy {
+  const policy = options?.sandboxPolicy
+  return Object.freeze({
+    mode: policy?.mode ?? options?.sandboxMode ?? SandboxMode.OFF,
+    workspaceRoot: policy?.workspaceRoot ?? options?.workspaceRoot,
+    isNetworkAllowed: policy?.isNetworkAllowed ?? false,
+    isEscalationApprovalAllowed: policy?.isEscalationApprovalAllowed ?? true,
+    deniedPaths: Object.freeze([...(policy?.deniedPaths ?? DEFAULT_DENIED_SANDBOX_PATHS)]),
+  })
+}
+
+function resolveStepEscalation(
+  stepOptions: FiveGateStepOptions,
+  policy: ResolvedSandboxPolicy,
+): StepEscalationOutcome {
+  if (stepOptions.sandboxEscalation !== undefined) {
+    const trimmed = stepOptions.sandboxEscalation.justification.trim()
+    if (trimmed.length === 0) {
+      return {
+        isOk: false,
+        errorResult: createTextErrorResult(
+          ToolErrorCode.INVALID_INPUT,
+          'Sandbox escalation requires a non-empty justification',
+        ),
+      }
+    }
+    if (!policy.isEscalationApprovalAllowed) {
+      return {
+        isOk: false,
+        errorResult: createTextErrorResult(
+          SandboxErrorCode.APPROVAL_DENIED,
+          'Sandbox escalation approval is disabled by active sandbox policy',
+        ),
+      }
+    }
+    return { isOk: true, escalation: { isSandboxEscalation: true, justification: trimmed } }
+  }
+  return {
+    isOk: true,
+    escalation: {
+      isSandboxEscalation: false,
+      justification: stepOptions.escalationJustification,
+    },
+  }
+}
 
 function createTextErrorResult(
   errorCode: string,
@@ -522,6 +632,8 @@ export class FiveGateToolPipeline {
   private readonly maxParallelToolsPerStep: number
   private readonly sandboxMode: SandboxMode
   private readonly workspaceRoot: string | undefined
+  private readonly sandboxPolicy: ResolvedSandboxPolicy
+  private readonly sandboxBackend: SandboxBackend | undefined
   private readonly approvalBroker: ApprovalBroker | undefined
   private readonly isAutoApproveLowRiskReadOnly: boolean
   private readonly checkSkillGate: SkillGateValidator | undefined
@@ -532,7 +644,7 @@ export class FiveGateToolPipeline {
    *
    * @param ctx - Active Cordis context hosting `tools/*` waterfall hooks and structured logging.
    * @param registry - Authoritative tool registry resolving tool entries by exact name.
-   * @param options - Optional approval broker, skill gate, spill handler, timeout, and concurrency settings.
+   * @param options - Optional approval broker, sandbox policy/backend, skill gate, spill handler, and limits.
    */
   constructor(ctx: Context, registry: ToolRegistry, options?: FiveGateToolPipelineOptions) {
     this.ctx = ctx
@@ -543,12 +655,24 @@ export class FiveGateToolPipeline {
     })
     this.defaultToolTimeoutMs = limits.defaultToolTimeoutMs
     this.maxParallelToolsPerStep = limits.maxParallelToolsPerStep
-    this.sandboxMode = options?.sandboxMode ?? SandboxMode.OFF
-    this.workspaceRoot = options?.workspaceRoot
+    this.sandboxPolicy = resolveEffectiveSandboxPolicy(options)
+    this.sandboxMode = this.sandboxPolicy.mode
+    this.workspaceRoot = this.sandboxPolicy.workspaceRoot
+    this.sandboxBackend = options?.sandboxBackend
     this.approvalBroker = options?.approvalBroker
     this.isAutoApproveLowRiskReadOnly = options?.isAutoApproveLowRiskReadOnly ?? true
     this.checkSkillGate = options?.checkSkillGate
     this.spillToolOutput = options?.spillToolOutput
+  }
+
+  /** Effective normalized sandbox policy enforced by this pipeline. */
+  get activeSandboxPolicy(): ResolvedSandboxPolicy {
+    return this.sandboxPolicy
+  }
+
+  /** Optional OS sandbox backend attached to this pipeline. */
+  get activeSandboxBackend(): SandboxBackend | undefined {
+    return this.sandboxBackend
   }
 
   /**
@@ -574,12 +698,21 @@ export class FiveGateToolPipeline {
       )
     }
 
+    const escalationCheck = resolveStepEscalation(stepOptions, this.sandboxPolicy)
+    if (!escalationCheck.isOk) {
+      return buildShortCircuitedItem(call, escalationCheck.errorResult)
+    }
+
     const g1 = await this.runGate1Prepare(entry, entryMetadata, call, stepOptions)
     if (!g1.isOk) {
       return buildShortCircuitedItem(call, g1.errorResult)
     }
 
-    const g2Result = await this.runGate2WithFailureBoundary(entry, g1.execution, stepOptions)
+    const g2Result = await this.runGate2WithFailureBoundary(
+      entry,
+      g1.execution,
+      escalationCheck.escalation,
+    )
     if (!g2Result.isOk) {
       return buildShortCircuitedItem(call, g2Result.errorResult)
     }
@@ -587,16 +720,47 @@ export class FiveGateToolPipeline {
       return buildShortCircuitedItem(call, this.buildDeniedResult(entry.name, g2Result.decision))
     }
 
-    let execution = g1.execution
+    return this.continueFromGate2Decision(
+      entry,
+      entryMetadata,
+      call,
+      g1.execution,
+      g2Result.decision,
+      stepOptions,
+      escalationCheck.escalation,
+    )
+  }
+
+  private async continueFromGate2Decision(
+    entry: ToolEntry,
+    entryMetadata: ToolEntryMetadata,
+    call: ToolCallRequest,
+    initialExecution: ToolExecutionContext,
+    decision: ToolPreExecuteDecision,
+    stepOptions: FiveGateStepOptions,
+    escalation: ResolvedStepEscalation,
+  ): Promise<ToolBatchExecutionItem> {
+    if (!escalation.isSandboxEscalation) {
+      const sandboxFailure = await this.ensureSandboxAvailableForCall(
+        entry.name,
+        stepOptions.signal,
+      )
+      if (sandboxFailure !== null) {
+        return buildShortCircuitedItem(call, sandboxFailure)
+      }
+    }
+
+    let execution = initialExecution
     let approvalAudit: ApprovalExecutionAudit | undefined
-    if (g2Result.decision.action === ToolGuardAction.REQUIRE_APPROVAL) {
+    if (decision.action === ToolGuardAction.REQUIRE_APPROVAL) {
       const g3 = await this.runGate3Approval(
         entry,
         entryMetadata,
         call,
-        g1.execution,
-        g2Result.decision,
+        initialExecution,
+        decision,
         stepOptions,
+        escalation,
       )
       if (!g3.isApproved) {
         return buildShortCircuitedItem(call, g3.errorResult)
@@ -606,6 +770,66 @@ export class FiveGateToolPipeline {
     }
 
     return this.executeGate4AndGate5(entry, call, execution, stepOptions.signal, approvalAudit)
+  }
+
+  private async probeSandboxBackendReadiness(
+    backend: SandboxBackend,
+    signal: AbortSignal,
+  ): Promise<{ readonly isReady: boolean; readonly reason?: string }> {
+    try {
+      const isAvailable = await raceWithAbortSignal(backend.isAvailable(), signal)
+      signal.throwIfAborted()
+      if (!backend.probe) {
+        return { isReady: isAvailable }
+      }
+      const probeResult = await raceWithAbortSignal(backend.probe(), signal)
+      signal.throwIfAborted()
+      const isModeSupported = probeResult.supportedModes.includes(this.sandboxPolicy.mode)
+      if (isAvailable && probeResult.isAvailable && isModeSupported) {
+        return { isReady: true }
+      }
+      const modeReason = !isModeSupported
+        ? `backend "${backend.id}" does not support mode "${this.sandboxPolicy.mode}"`
+        : undefined
+      return { isReady: false, reason: probeResult.reason ?? modeReason }
+    } catch (error: unknown) {
+      signal.throwIfAborted()
+      return { isReady: false, reason: formatErrorMessage(error) }
+    }
+  }
+
+  private async ensureSandboxAvailableForCall(
+    toolName: string,
+    signal: AbortSignal,
+  ): Promise<ToolExecutionResult | null> {
+    if (this.sandboxPolicy.mode === SandboxMode.OFF) return null
+    if (!this.sandboxBackend || this.sandboxBackend.id === SandboxBackendId.OFF) {
+      return createTextErrorResult(
+        SandboxErrorCode.UNAVAILABLE,
+        `Tool "${toolName}" blocked fail-closed: sandbox mode "${this.sandboxPolicy.mode}" requires an active isolation SandboxBackend`,
+        {
+          metadata: Object.freeze({
+            sandboxMode: this.sandboxPolicy.mode,
+            sandboxBackendId: this.sandboxBackend?.id,
+          }),
+        },
+      )
+    }
+
+    const readiness = await this.probeSandboxBackendReadiness(this.sandboxBackend, signal)
+    if (readiness.isReady) return null
+    const suffix = readiness.reason ? ` (${readiness.reason})` : ''
+    return createTextErrorResult(
+      SandboxErrorCode.UNAVAILABLE,
+      `Tool "${toolName}" blocked fail-closed: sandbox backend "${this.sandboxBackend.id}" is unavailable for mode "${this.sandboxPolicy.mode}"${suffix}`,
+      {
+        metadata: Object.freeze({
+          sandboxMode: this.sandboxPolicy.mode,
+          sandboxBackendId: this.sandboxBackend.id,
+          reason: readiness.reason,
+        }),
+      },
+    )
   }
 
   /**
@@ -824,13 +1048,13 @@ export class FiveGateToolPipeline {
 
   private computeGate2Baseline(
     entry: ToolEntry,
-    stepOptions: FiveGateStepOptions,
+    escalation: ResolvedStepEscalation,
   ): ToolPreExecuteDecision {
     const baseline = evaluateBaselineGuardDecision(entry)
     if (baseline.action !== ToolGuardAction.ALLOW) {
       return baseline
     }
-    if (stepOptions.escalationJustification) {
+    if (escalation.isSandboxEscalation || escalation.justification) {
       return {
         action: ToolGuardAction.REQUIRE_APPROVAL,
         reason: `Tool "${entry.name}" requested escalated execution requiring human approval`,
@@ -848,7 +1072,7 @@ export class FiveGateToolPipeline {
   private async runGate2WithFailureBoundary(
     entry: ToolEntry,
     execution: ToolExecutionContext,
-    stepOptions: FiveGateStepOptions,
+    escalation: ResolvedStepEscalation,
   ): Promise<
     | { readonly isOk: true; readonly decision: ToolPreExecuteDecision }
     | {
@@ -859,7 +1083,7 @@ export class FiveGateToolPipeline {
       }
   > {
     try {
-      const decision = await this.runGate2PreExecute(entry, execution, stepOptions)
+      const decision = await this.runGate2PreExecute(entry, execution, escalation)
       return { isOk: true, decision }
     } catch (error: unknown) {
       execution.signal.throwIfAborted()
@@ -880,9 +1104,9 @@ export class FiveGateToolPipeline {
   private async runGate2PreExecute(
     entry: ToolEntry,
     execution: ToolExecutionContext,
-    stepOptions: FiveGateStepOptions,
+    escalation: ResolvedStepEscalation,
   ): Promise<ToolPreExecuteDecision> {
-    const baseline = this.computeGate2Baseline(entry, stepOptions)
+    const baseline = this.computeGate2Baseline(entry, escalation)
     const hooks = this.ctx.events._hooks[TOOL_PRE_EXECUTE_EVENT] ?? []
     const callbacks = hooks.map((hook) => hook.callback as PreExecuteHookCallback)
     const tracker = {
@@ -992,6 +1216,7 @@ export class FiveGateToolPipeline {
   private buildGate3BypassError(
     toolName: string,
     decision: ToolPreExecuteDecision,
+    isSandboxEscalation: boolean,
     shouldDeferApproval?: boolean,
   ): ToolExecutionResult | null {
     if (shouldDeferApproval) {
@@ -1002,10 +1227,13 @@ export class FiveGateToolPipeline {
       )
     }
     if (!this.approvalBroker) {
-      return createTextErrorResult(
-        decision.errorCode ?? ToolErrorCode.APPROVAL_REQUIRED,
-        decision.reason ?? `Tool "${toolName}" requires human approval before execution`,
-      )
+      const code = isSandboxEscalation
+        ? SandboxErrorCode.APPROVAL_DENIED
+        : (decision.errorCode ?? ToolErrorCode.APPROVAL_REQUIRED)
+      const reason = isSandboxEscalation
+        ? `Sandbox escalation for tool "${toolName}" denied: ApprovalBroker is required for G3 human approval`
+        : (decision.reason ?? `Tool "${toolName}" requires human approval before execution`)
+      return createTextErrorResult(code, reason)
     }
     return null
   }
@@ -1017,11 +1245,13 @@ export class FiveGateToolPipeline {
     execution: ToolExecutionContext,
     decision: ToolPreExecuteDecision,
     stepOptions: FiveGateStepOptions,
+    escalation: ResolvedStepEscalation,
   ): Promise<Gate3Outcome> {
     stepOptions.signal.throwIfAborted()
     const bypassError = this.buildGate3BypassError(
       entry.name,
       decision,
+      escalation.isSandboxEscalation,
       stepOptions.shouldDeferApproval,
     )
     if (bypassError !== null) {
@@ -1037,6 +1267,7 @@ export class FiveGateToolPipeline {
       execution,
       decision,
       stepOptions,
+      escalation,
       mintedEditedContexts,
     )
     stepOptions.signal.throwIfAborted()
@@ -1047,6 +1278,7 @@ export class FiveGateToolPipeline {
       execution,
       resolution,
       stepOptions,
+      escalation,
       mintedEditedContexts,
     )
   }
@@ -1058,6 +1290,7 @@ export class FiveGateToolPipeline {
     execution: ToolExecutionContext,
     decision: ToolPreExecuteDecision,
     stepOptions: FiveGateStepOptions,
+    escalation: ResolvedStepEscalation,
     mintedEditedContexts: Set<ToolExecutionContext>,
   ): Promise<ApprovalWaitResult> {
     const broker = this.approvalBroker as ApprovalBroker
@@ -1073,7 +1306,7 @@ export class FiveGateToolPipeline {
       normalizedArgsJson: execution.normalizedArgsJson,
       riskLevel: entry.riskLevel,
       requestedByUserId: execution.principal.userId,
-      justification: stepOptions.escalationJustification ?? decision.reason,
+      justification: escalation.justification ?? decision.reason,
       signal: stepOptions.signal,
       shouldPreservePendingOnAbort: stepOptions.shouldPreservePendingApprovalOnAbort,
       validateEditedArgs: this.createEditedArgsValidator(
@@ -1081,6 +1314,7 @@ export class FiveGateToolPipeline {
         entryMetadata,
         call,
         stepOptions,
+        escalation,
         mintedEditedContexts,
       ),
     })
@@ -1091,6 +1325,7 @@ export class FiveGateToolPipeline {
     entryMetadata: ToolEntryMetadata,
     call: ToolCallRequest,
     stepOptions: FiveGateStepOptions,
+    escalation: ResolvedStepEscalation,
     mintedEditedContexts: Set<ToolExecutionContext>,
   ): EditedArgsValidator {
     return async ({ editedArgs }): Promise<EditedArgsValidationResult> => {
@@ -1100,6 +1335,7 @@ export class FiveGateToolPipeline {
         call,
         editedArgs,
         stepOptions,
+        escalation,
       )
       if (!recheck.isOk) {
         return { isValid: false, errorCode: recheck.errorCode, reason: recheck.reason }
@@ -1123,6 +1359,7 @@ export class FiveGateToolPipeline {
     call: ToolCallRequest,
     editedArgs: Readonly<Record<string, unknown>>,
     stepOptions: FiveGateStepOptions,
+    escalation: ResolvedStepEscalation,
   ): Promise<Gate1Outcome> {
     const g1 = await this.runGate1Prepare(
       entry,
@@ -1132,7 +1369,7 @@ export class FiveGateToolPipeline {
     )
     if (!g1.isOk) return g1
 
-    const g2 = await this.runGate2WithFailureBoundary(entry, g1.execution, stepOptions)
+    const g2 = await this.runGate2WithFailureBoundary(entry, g1.execution, escalation)
     if (!g2.isOk) return g2
     if (g2.decision.action === ToolGuardAction.DENY) {
       const errorCode = g2.decision.errorCode ?? ToolErrorCode.GUARD_DENIED
@@ -1154,12 +1391,17 @@ export class FiveGateToolPipeline {
     originalExecution: ToolExecutionContext,
     resolution: ApprovalWaitResult,
     stepOptions: FiveGateStepOptions,
+    escalation: ResolvedStepEscalation,
     mintedEditedContexts: ReadonlySet<ToolExecutionContext>,
   ): Promise<Gate3Outcome> {
     if (resolution.status !== ApprovalStatus.APPROVED) {
       return {
         isApproved: false,
-        errorResult: this.buildNonApprovedGate3Result(entry.name, resolution),
+        errorResult: this.buildNonApprovedGate3Result(
+          entry.name,
+          resolution,
+          escalation.isSandboxEscalation,
+        ),
       }
     }
 
@@ -1170,28 +1412,19 @@ export class FiveGateToolPipeline {
       originalExecution,
       resolution,
       stepOptions,
+      escalation,
       mintedEditedContexts,
     )
     if (!resolvedOutcome.isOk) {
       return { isApproved: false, errorResult: resolvedOutcome.errorResult }
     }
 
-    const finalExecution = stepOptions.escalationJustification
+    const hasEscalationApproval =
+      escalation.isSandboxEscalation || Boolean(escalation.justification)
+    const finalExecution = hasEscalationApproval
       ? Object.freeze({ ...resolvedOutcome.execution, isEscalated: true })
       : resolvedOutcome.execution
-    const audit: ApprovalExecutionAudit =
-      resolution.editedArgs !== undefined
-        ? {
-            approvalId: resolution.approvalId,
-            approvedBy: resolution.resolvedByUserId,
-            isEditedArgs: true,
-            normalizedEditedArgsJson: finalExecution.normalizedArgsJson,
-          }
-        : {
-            approvalId: resolution.approvalId,
-            approvedBy: resolution.resolvedByUserId,
-            isEditedArgs: false,
-          }
+    const audit = buildApprovalExecutionAudit(resolution, finalExecution.normalizedArgsJson)
     return { isApproved: true, execution: finalExecution, audit }
   }
 
@@ -1202,6 +1435,7 @@ export class FiveGateToolPipeline {
     originalExecution: ToolExecutionContext,
     resolution: ApprovalWaitResult,
     stepOptions: FiveGateStepOptions,
+    escalation: ResolvedStepEscalation,
     mintedEditedContexts: ReadonlySet<ToolExecutionContext>,
   ): Promise<Gate1Outcome> {
     if (resolution.editedArgs === undefined) {
@@ -1211,12 +1445,20 @@ export class FiveGateToolPipeline {
     if (candidate !== undefined && mintedEditedContexts.has(candidate)) {
       return { isOk: true, execution: candidate }
     }
-    return this.revalidateEditedArgs(entry, entryMetadata, call, resolution.editedArgs, stepOptions)
+    return this.revalidateEditedArgs(
+      entry,
+      entryMetadata,
+      call,
+      resolution.editedArgs,
+      stepOptions,
+      escalation,
+    )
   }
 
   private buildNonApprovedGate3Result(
     toolName: string,
     resolution: ApprovalWaitResult,
+    isSandboxEscalation: boolean,
   ): ToolExecutionResult {
     const metadata = Object.freeze({
       approvalId: resolution.approvalId,
@@ -1224,21 +1466,26 @@ export class FiveGateToolPipeline {
       resolvedByUserId: resolution.resolvedByUserId,
     })
     if (resolution.status === ApprovalStatus.EXPIRED) {
+      const code = isSandboxEscalation
+        ? SandboxErrorCode.APPROVAL_TIMEOUT
+        : SessionErrorCode.APPROVAL_TIMEOUT
       return createTextErrorResult(
-        SessionErrorCode.APPROVAL_TIMEOUT,
+        code,
         `Approval for tool "${toolName}" expired without resolution and was denied fail-closed.`,
         { metadata },
       )
     }
     if (resolution.status === ApprovalStatus.CANCELLED) {
+      const code = isSandboxEscalation ? SandboxErrorCode.APPROVAL_DENIED : ToolErrorCode.ABORTED
       return createTextErrorResult(
-        ToolErrorCode.ABORTED,
+        code,
         `Approval for tool "${toolName}" was cancelled (${resolution.reason ?? DEFAULT_CANCELLED_REASON}).`,
         { metadata },
       )
     }
+    const code = isSandboxEscalation ? SandboxErrorCode.APPROVAL_DENIED : ToolErrorCode.GUARD_DENIED
     return createTextErrorResult(
-      ToolErrorCode.GUARD_DENIED,
+      code,
       `Approval for tool "${toolName}" was rejected (${resolution.reason ?? DEFAULT_REJECTED_REASON}).`,
       { metadata },
     )

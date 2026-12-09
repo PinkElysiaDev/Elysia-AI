@@ -66,6 +66,26 @@ import {
   SessionErrorCode,
 } from '../session/types.ts'
 import {
+  type AgentBackendExecution,
+  type AgentExecutionBackend,
+  type AgentExecutionRequest,
+  createNarrowedChildToolRegistry,
+  createSubagentCancelError,
+  createSubagentManager,
+  IN_PROCESS_SUBAGENT_BACKEND_ID,
+  type SubagentForkInput,
+  type SubagentHandle,
+  type SubagentManager,
+  type SubagentMirroredApprovalRequest,
+  type SubagentMirroredApprovalResolved,
+  type SubagentProfileRootDescriptor,
+  type SubagentResult,
+  type SubagentRunRecord,
+  SubagentRunStatus,
+  type SubagentSpawnInput,
+  type SubagentsConfig,
+} from '../subagents/index.ts'
+import {
   type ApprovalBroker,
   type ApprovalBrokerResolveResult,
   type ApprovalRecordView,
@@ -77,11 +97,13 @@ import {
   createFiveGateToolPipeline,
   type FiveGateStepOptions,
   type FiveGateToolPipeline,
+  type ResolvedSandboxPolicy,
   type SkillGateCheckRequest,
   type SkillGateCheckResult,
   type ToolOutputSpillContext,
 } from '../tools/pipeline.ts'
 import { createToolRegistry, type ToolRegistry } from '../tools/registry.ts'
+import type { SandboxBackend, SandboxPolicy } from '../tools/sandbox/index.ts'
 import { createToolSearch, type ToolSearch, type ToolSearchOptions } from '../tools/tool-search.ts'
 import type {
   PendingApprovalView,
@@ -117,7 +139,9 @@ const AGENT_LOGGER_SCOPE = 'agent'
 const AGENT_LIFECYCLE_EFFECT_LABEL = 'agent:loop-lifecycle'
 const DEFAULT_SHUTDOWN_ABORT_REASON = 'service_shutdown'
 const DEFAULT_MANUAL_CANCEL_REASON = 'turn_cancelled'
+const DEFAULT_SUBAGENT_CANCEL_REASON = 'subagent_cancelled'
 const SESSION_ARCHIVED_CANCEL_REASON = 'session_archived'
+const IN_PROCESS_BACKEND_KIND = 'in-process' as const
 const ABORT_EVENT_NAME = 'abort' as const
 const DATA_DIR_SEGMENT = 'data'
 const SPILLS_DIR_SEGMENT = 'spills'
@@ -138,6 +162,10 @@ export interface AgentServiceOptions {
   readonly loopConfig?: Partial<AgentLoopConfig>
   /** Optional default sandbox mode reported in tool execution contexts. */
   readonly sandboxMode?: SandboxMode
+  /** Optional declarative OS sandbox policy forwarded to G3/G4 tool execution. */
+  readonly sandboxPolicy?: SandboxPolicy
+  /** Optional OS sandbox backend verified Fail-Closed before G4 when sandbox isolation is active. */
+  readonly sandboxBackend?: SandboxBackend
   /** Optional workspace root forwarded to `ToolEntry.resolveInput`, `SkillRegistry`, and `SpillStore`. */
   readonly workspaceRoot?: string
   /** Optional custom {@link PromptComposer} instance. */
@@ -178,6 +206,18 @@ export interface AgentServiceOptions {
   readonly mcpTransportFactory?: McpTransportFactory
   /** Optional dynamic HTTP header resolver for Streamable HTTP MCP servers. */
   readonly mcpResolveHeaders?: (serverId: string) => McpHeaderResolver | undefined
+  /** Optional subagent concurrency, depth, step-budget, and profile-root overrides. */
+  readonly subagentsConfig?: Partial<SubagentsConfig>
+  /** Optional explicit ordered subagent Markdown profile scan roots overriding `subagentsConfig.profileRoots`. */
+  readonly subagentProfileRoots?: readonly (string | SubagentProfileRootDescriptor)[]
+  /** Optional custom default subagent execution backend replacing built-in in-process execution. */
+  readonly subagentDefaultBackend?: AgentExecutionBackend
+  /** Optional additional pluggable execution backends registered on {@link SubagentManager} (e.g. ACP adapters). */
+  readonly subagentBackends?: readonly AgentExecutionBackend[]
+  /** Optional hook invoked whenever a subagent G3 approval request is mirrored to its parent session. */
+  readonly onSubagentApprovalMirrored?: (event: SubagentMirroredApprovalRequest) => void
+  /** Optional hook invoked whenever a mirrored subagent G3 approval resolves. */
+  readonly onSubagentApprovalResolvedMirrored?: (event: SubagentMirroredApprovalResolved) => void
   /** Optional fallback context window ceiling used when model metadata is unavailable. */
   readonly defaultContextWindow?: number
   /** Optional injectable wall-clock function returning UTC milliseconds. */
@@ -198,6 +238,7 @@ interface ActiveAgentRuntime {
   readonly mcpManager: McpManager
   readonly toolSearch: ToolSearch
   readonly pipeline: FiveGateToolPipeline
+  readonly subagentManager: SubagentManager
 }
 
 interface StartedSubsystemsHandle {
@@ -386,6 +427,58 @@ async function recordSkillLoadedAudit(
   }
 }
 
+function buildSubagentChildMetadata(
+  request: AgentExecutionRequest,
+): Readonly<Record<string, unknown>> {
+  const metadata: Record<string, unknown> = {
+    ...(request.metadata ?? {}),
+    subagentId: request.subagentId,
+    parentSessionId: request.parentSessionId,
+    parentTurnId: request.parentTurnId,
+    rootSessionId: request.rootSessionId,
+    mode: request.mode,
+    depth: request.depth,
+    isBackground: request.isBackground,
+  }
+  if (request.profileName !== undefined) {
+    metadata.profileName = request.profileName
+  }
+  return Object.freeze(metadata)
+}
+
+function mapSubagentTurnOutcome(
+  request: AgentExecutionRequest,
+  outcome: TurnOutcome,
+  completedAt: number,
+): SubagentResult {
+  const status =
+    outcome.finalPhase === TurnPhase.COMPLETED
+      ? SubagentRunStatus.COMPLETED
+      : outcome.finalPhase === TurnPhase.ABORTED
+        ? SubagentRunStatus.ABORTED
+        : SubagentRunStatus.ERROR
+  const summary =
+    outcome.finalText.trim().length > 0
+      ? outcome.finalText
+      : (outcome.errorMessage ?? `Subagent finished with status "${outcome.finalPhase}"`)
+
+  return Object.freeze({
+    subagentId: request.subagentId,
+    subagentSessionId: request.subagentSessionId,
+    parentSessionId: request.parentSessionId,
+    rootSessionId: request.rootSessionId,
+    mode: request.mode,
+    depth: request.depth,
+    status,
+    summary,
+    stepCount: outcome.stepCount,
+    usage: outcome.usage,
+    errorCode: outcome.errorCode,
+    errorMessage: outcome.errorMessage,
+    completedAt,
+  })
+}
+
 /**
  * Core L3 platform-agnostic Agent service (`ctx.agent`).
  *
@@ -487,12 +580,27 @@ export class AgentService extends Service implements AgentServiceApi {
     return this.requireActiveRuntime().mcpManager
   }
 
+  /** Multi-agent `spawn`/`fork` orchestrator, Markdown profile registry, and ACP backend seam. */
+  get subagents(): SubagentManager {
+    return this.requireActiveRuntime().subagentManager
+  }
+
+  /** Effective normalized OS sandbox policy enforced across G3 and G4 tool execution. */
+  get activeSandboxPolicy(): ResolvedSandboxPolicy {
+    return this.requireActiveRuntime().pipeline.activeSandboxPolicy
+  }
+
+  /** Optional OS sandbox backend attached to this service's tool pipeline, if configured. */
+  get activeSandboxBackend(): SandboxBackend | undefined {
+    return this.requireActiveRuntime().pipeline.activeSandboxBackend
+  }
+
   /**
-   * Initialize all M2–M4 Agent subsystems inside a single deterministic LIFO `ctx.effect`:
+   * Initialize all M2–M6 Agent subsystems inside a single deterministic LIFO `ctx.effect`:
    * 1) Close ingress gate & cancel unstarted queued followups;
-   * 2) Detach approval waiters (preserving pending DB rows) and abort/drain active Turns;
-   * 3) Stop expiry sweeper, shut down MCP transports, and abort/drain `MemoryExtractor`;
-   * 4) Dispose built-in tools, clear tool & skill registries, and flush/close `EventAppender`.
+   * 2) Detach approval waiters (preserving pending DB rows), abort/drain subagents & active Turns;
+   * 3) Stop expiry sweeper, shut down MCP transports, drain `MemoryExtractor`, & reap sandbox processes;
+   * 4) Dispose subagent listeners, clear tool & skill registries, and flush/close `EventAppender`.
    */
   async [Service.init](): Promise<void> {
     const self = this
@@ -500,6 +608,7 @@ export class AgentService extends Service implements AgentServiceApi {
       const runtime = self.createActiveRuntime()
       self.activeRuntime = runtime
       yield async () => {
+        runtime.subagentManager.dispose()
         self.toolRegistry.clear()
         runtime.skillRegistry.clear()
         await runtime.appender.flushAndClose()
@@ -521,7 +630,13 @@ export class AgentService extends Service implements AgentServiceApi {
 
       yield async () => {
         runtime.approvalBroker.detachAllWaiters(DEFAULT_SHUTDOWN_ABORT_REASON)
-        await self.abortAllTurnsAndDrain()
+        await Promise.all([
+          runtime.subagentManager.abortAllAndDrain({
+            reason: DEFAULT_SHUTDOWN_ABORT_REASON,
+            graceMs: self.readLoopConfig().shutdownGraceMs,
+          }),
+          self.abortAllTurnsAndDrain(),
+        ])
       }
 
       self.isAcceptingTurns = true
@@ -573,11 +688,12 @@ export class AgentService extends Service implements AgentServiceApi {
    * @param sessionId - Target session identifier.
    */
   async archiveSession(sessionId: string): Promise<void> {
-    const { appender } = this.requireActiveRuntime()
+    const { appender, subagentManager } = this.requireActiveRuntime()
     this.archivingSessions.add(sessionId)
     try {
       await this.sessionAdmissionLocks.runExclusive(sessionId, async () => {
         await this.cancelSessionQueuedWaitersLocked(sessionId, SESSION_ARCHIVED_CANCEL_REASON)
+        await subagentManager.cancelByParent(sessionId, SESSION_ARCHIVED_CANCEL_REASON)
         const activeTurn = this.activeTurnsBySession.get(sessionId)
         if (activeTurn) {
           activeTurn.abortController.abort(createAbortReasonError(SESSION_ARCHIVED_CANCEL_REASON))
@@ -836,6 +952,48 @@ export class AgentService extends Service implements AgentServiceApi {
     return this.requireActiveRuntime().approvalBroker.sweepExpired()
   }
 
+  /**
+   * Launch an isolated blank-context child subagent (`mode = 'spawn'`) with monotonically narrowed tools.
+   *
+   * @param input - Parent session context, prompt, optional profile/tools/backend, and abort signal.
+   * @returns Live {@link SubagentHandle}.
+   */
+  spawnSubagent(input: SubagentSpawnInput): Promise<SubagentHandle> {
+    return this.requireActiveRuntime().subagentManager.spawn(input)
+  }
+
+  /**
+   * Launch a forked child subagent (`mode = 'fork'`) seeded strictly from the parent session's
+   * completed-turn prefix (zero dangling `tool.call` events) with monotonically narrowed tools.
+   *
+   * @param input - Parent session context, prompt, optional profile/tools/backend, and abort signal.
+   * @returns Live {@link SubagentHandle}.
+   */
+  forkSubagent(input: SubagentForkInput): Promise<SubagentHandle> {
+    return this.requireActiveRuntime().subagentManager.fork(input)
+  }
+
+  /**
+   * Deterministically cancel an active subagent run by `subagentId` and await convergence.
+   *
+   * @param subagentId - Target subagent identifier.
+   * @param reason - Optional cancellation explanation recorded in `turn.aborted`.
+   * @returns `true` if a running subagent was found and cancelled, `false` otherwise.
+   */
+  cancelSubagent(subagentId: string, reason?: string): Promise<boolean> {
+    return this.requireActiveRuntime().subagentManager.cancel(subagentId, reason)
+  }
+
+  /**
+   * List tracked subagent run snapshots, optionally filtered by `parentSessionId`.
+   *
+   * @param parentSessionId - Optional parent session identifier filter.
+   * @returns Frozen list of {@link SubagentRunRecord} snapshots.
+   */
+  listSubagents(parentSessionId?: string): readonly SubagentRunRecord[] {
+    return this.requireActiveRuntime().subagentManager.listRuns(parentSessionId)
+  }
+
   private createActiveRuntime(): ActiveAgentRuntime {
     const logger = this.serviceCtx.logger(AGENT_LOGGER_SCOPE)
     const appender = new EventAppender({
@@ -846,7 +1004,13 @@ export class AgentService extends Service implements AgentServiceApi {
     const inbox = createDurableInbox({ appender, logger, now: this.now })
     const memory = this.createMemorySubsystems(appender, logger)
     const toolsAndMcp = this.createToolsAndMcpSubsystems(memory.spillStore, logger)
-    return { appender, inbox, ...memory, ...toolsAndMcp }
+    const subagentManager = this.createSubagentSubsystem(
+      appender,
+      inbox,
+      toolsAndMcp.approvalBroker,
+      logger,
+    )
+    return { appender, inbox, ...memory, ...toolsAndMcp, subagentManager }
   }
 
   private createMemorySubsystems(
@@ -952,12 +1116,138 @@ export class AgentService extends Service implements AgentServiceApi {
       defaultToolTimeoutMs: loopConfig.defaultToolTimeoutMs,
       maxParallelToolsPerStep: loopConfig.maxParallelToolsPerStep,
       sandboxMode: this.options.sandboxMode,
+      sandboxPolicy: this.options.sandboxPolicy,
+      sandboxBackend: this.options.sandboxBackend,
       workspaceRoot: this.options.workspaceRoot,
       isAutoApproveLowRiskReadOnly: this.options.isAutoApproveLowRiskReadOnly,
       checkSkillGate: parsedSkills.enforceSkillGate428 ? checkLoadedSkillsAgainstGate : undefined,
       spillToolOutput: (context) => spillOversizedToolResult(spillStore, context),
     })
     return { approvalBroker, skillRegistry, mcpManager, toolSearch, pipeline }
+  }
+
+  private createSubagentSubsystem(
+    appender: EventAppender,
+    inbox: DurableInbox,
+    approvalBroker: ApprovalBroker,
+    logger: ReturnType<Context['logger']>,
+  ): SubagentManager {
+    const hasSandboxOverride =
+      this.options.sandboxPolicy !== undefined || this.options.sandboxBackend !== undefined
+    const defaultBackend =
+      this.options.subagentDefaultBackend ??
+      (hasSandboxOverride
+        ? this.createSandboxedSubagentBackend(appender, inbox, approvalBroker)
+        : undefined)
+
+    return createSubagentManager({
+      ctx: this.serviceCtx,
+      llm: this.serviceCtx.llm,
+      appender,
+      inbox,
+      toolRegistry: this.toolRegistry,
+      approvalBroker,
+      promptComposer: this.composer,
+      config: this.options.subagentsConfig,
+      profileRoots: this.options.subagentProfileRoots,
+      defaultBackend,
+      backends: this.options.subagentBackends,
+      loopConfig: this.readLoopConfig(),
+      sandboxMode: this.options.sandboxPolicy?.mode ?? this.options.sandboxMode,
+      workspaceRoot: this.options.sandboxPolicy?.workspaceRoot ?? this.options.workspaceRoot,
+      isAutoApproveLowRiskReadOnly: this.options.isAutoApproveLowRiskReadOnly,
+      defaultContextWindow: this.options.defaultContextWindow,
+      onApprovalMirrored: this.options.onSubagentApprovalMirrored,
+      onApprovalResolvedMirrored: this.options.onSubagentApprovalResolvedMirrored,
+      logger,
+      now: this.now,
+    })
+  }
+
+  private createSandboxedSubagentBackend(
+    appender: EventAppender,
+    inbox: DurableInbox,
+    approvalBroker: ApprovalBroker,
+  ): AgentExecutionBackend {
+    const service = this
+    return Object.freeze({
+      id: IN_PROCESS_SUBAGENT_BACKEND_ID,
+      kind: IN_PROCESS_BACKEND_KIND,
+      async launch(request: AgentExecutionRequest): Promise<AgentBackendExecution> {
+        request.signal.throwIfAborted()
+        const childRegistry = createNarrowedChildToolRegistry(
+          service.toolRegistry,
+          request.allowedTools,
+        )
+        const localAbort = new AbortController()
+        const combinedSignal = AbortSignal.any([request.signal, localAbort.signal])
+        const machine = service.createChildSubagentTurnMachine(
+          { appender, inbox, approvalBroker, childRegistry, combinedSignal },
+          request,
+        )
+        const done = machine
+          .run()
+          .then((outcome) => mapSubagentTurnOutcome(request, outcome, service.now()))
+          .finally(() => {
+            childRegistry.clear()
+          })
+        return Object.freeze({
+          done,
+          cancel: async (reason: string = DEFAULT_SUBAGENT_CANCEL_REASON): Promise<void> => {
+            if (!localAbort.signal.aborted) {
+              localAbort.abort(createSubagentCancelError(reason))
+            }
+            await done
+          },
+        })
+      },
+    })
+  }
+
+  private createChildSubagentTurnMachine(
+    deps: {
+      readonly appender: EventAppender
+      readonly inbox: DurableInbox
+      readonly approvalBroker: ApprovalBroker
+      readonly childRegistry: ToolRegistry
+      readonly combinedSignal: AbortSignal
+    },
+    request: AgentExecutionRequest,
+  ): TurnMachine {
+    const loopConfig = AgentLoopConfigSchema.parse({
+      ...this.readLoopConfig(),
+      maxStepsPerTurn: request.maxSteps,
+    })
+    const childPipeline = createFiveGateToolPipeline(this.serviceCtx, deps.childRegistry, {
+      approvalBroker: deps.approvalBroker,
+      defaultToolTimeoutMs: loopConfig.defaultToolTimeoutMs,
+      maxParallelToolsPerStep: loopConfig.maxParallelToolsPerStep,
+      sandboxMode: this.options.sandboxMode,
+      sandboxPolicy: this.options.sandboxPolicy,
+      sandboxBackend: this.options.sandboxBackend,
+      workspaceRoot: this.options.workspaceRoot,
+      isAutoApproveLowRiskReadOnly: this.options.isAutoApproveLowRiskReadOnly,
+    })
+    return new TurnMachine({
+      ctx: this.serviceCtx,
+      llm: this.serviceCtx.llm,
+      appender: deps.appender,
+      inbox: deps.inbox,
+      registry: deps.childRegistry,
+      pipeline: childPipeline,
+      promptComposer: this.composer,
+      config: loopConfig,
+      defaultContextWindow: this.options.defaultContextWindow,
+      sessionId: request.subagentSessionId,
+      turnId: generateUuidV7(this.now()),
+      modelId: request.modelId,
+      initialContent: Object.freeze([{ type: ContentBlockType.TEXT, text: request.prompt }]),
+      principal: request.principal,
+      signal: deps.combinedSignal,
+      systemSections: request.systemPrompt ? [request.systemPrompt] : undefined,
+      metadata: buildSubagentChildMetadata(request),
+      now: this.now,
+    })
   }
 
   private createMcpSubsystem(logger: ReturnType<Context['logger']>): McpManager {
@@ -980,6 +1270,7 @@ export class AgentService extends Service implements AgentServiceApi {
   ): Promise<StartedSubsystemsHandle> {
     const logger = this.serviceCtx.logger(AGENT_LOGGER_SCOPE)
     await runtime.skillRegistry.reload()
+    await runtime.subagentManager.reloadProfiles()
     await runtime.mcpManager.start()
 
     const builtinToolDisposables: Disposable[] = [
@@ -991,6 +1282,11 @@ export class AgentService extends Service implements AgentServiceApi {
         this.serviceCtx,
       ),
     ]
+    if (runtime.subagentManager.config.isEnabled) {
+      for (const tool of runtime.subagentManager.createTools()) {
+        builtinToolDisposables.push(this.toolRegistry.register(tool, this.serviceCtx))
+      }
+    }
     const stopApprovalSweeper = runtime.approvalBroker.startExpirySweeper()
     return {
       stopApprovalSweeper,
@@ -1009,6 +1305,7 @@ export class AgentService extends Service implements AgentServiceApi {
     const graceMs = this.readLoopConfig().shutdownGraceMs
     await runtime.mcpManager.shutdownAll({ graceMs })
     await runtime.memoryExtractor.abortAndDrain(graceMs)
+    await this.options.sandboxBackend?.killAllActiveProcesses?.(graceMs)
   }
 
   private async admitTurnSubmission(input: SubmitTurnInput): Promise<TurnHandle> {

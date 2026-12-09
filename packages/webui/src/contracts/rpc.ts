@@ -20,6 +20,7 @@ import type {
   FilterAst,
   FilterEvalInput,
   FilterExplainResponse,
+  McpAppDescriptor,
   McpAppManifestEntry,
   WebuiAuthMode,
   WebuiErrorPayload,
@@ -351,6 +352,50 @@ export interface AgentGetThreadOutput {
   readonly nextCursor: string | null
 }
 
+/** Input payload for `mcpApps/list`. */
+export interface McpAppsListInput {
+  readonly pluginId?: string
+}
+
+/** Output payload for `mcpApps/list`. */
+export interface McpAppsListOutput {
+  readonly items: readonly McpAppDescriptor[]
+}
+
+/** Input payload for `mcpApps/issueSessionToken`. */
+export interface McpAppsIssueSessionTokenInput {
+  readonly pluginId: string
+  readonly appId: string
+  readonly ttlMs?: number
+}
+
+/** Short-lived, single-app-scoped one-time bridge token issued by `mcpApps/issueSessionToken`. */
+export interface McpAppsIssueSessionTokenOutput {
+  readonly appSessionToken: string
+  readonly pluginId: string
+  readonly appId: string
+  readonly allowedRpcs: readonly string[]
+  readonly issuedAt: number
+  readonly expiresAt: number
+  readonly isOneTime: true
+}
+
+/** Input payload for `mcpApps/verifySessionToken` (atomically consumes a one-time token). */
+export interface McpAppsVerifySessionTokenInput {
+  readonly pluginId: string
+  readonly appId: string
+  readonly appSessionToken: string
+}
+
+/** Output payload returned after atomically consuming a valid one-time `appSessionToken`. */
+export interface McpAppsVerifySessionTokenOutput {
+  readonly isValid: true
+  readonly pluginId: string
+  readonly appId: string
+  readonly allowedRpcs: readonly string[]
+  readonly expiresAt: number
+}
+
 /** Complete typed map of built-in control plane RPC endpoints (`<namespace>/<method>`). */
 export interface BuiltinRpcContractMap {
   readonly 'system/health': {
@@ -432,6 +477,18 @@ export interface BuiltinRpcContractMap {
   readonly 'agent/getThread': {
     readonly input: AgentGetThreadInput
     readonly output: AgentGetThreadOutput
+  }
+  readonly 'mcpApps/list': {
+    readonly input: McpAppsListInput
+    readonly output: McpAppsListOutput
+  }
+  readonly 'mcpApps/issueSessionToken': {
+    readonly input: McpAppsIssueSessionTokenInput
+    readonly output: McpAppsIssueSessionTokenOutput
+  }
+  readonly 'mcpApps/verifySessionToken': {
+    readonly input: McpAppsVerifySessionTokenInput
+    readonly output: McpAppsVerifySessionTokenOutput
   }
 }
 

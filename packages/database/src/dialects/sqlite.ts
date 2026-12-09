@@ -19,8 +19,12 @@ import type { DatabaseSchema } from '../schema.ts'
 export const SQLITE_MEMORY_PATH = ':memory:'
 
 const SQLITE_MEMORY_URL = 'file::memory:'
+const SQLITE_SCHEME_MEMORY_URL = 'sqlite::memory:'
 const FILE_URL_SCHEME = 'file://'
 const FILE_PREFIX = 'file:'
+const SQLITE_TRIPLE_SLASH_SCHEME = 'sqlite:///'
+const SQLITE_URL_SCHEME = 'sqlite://'
+const SQLITE_PREFIX = 'sqlite:'
 
 /** Default SQLite journal mode enabling concurrent readers and writer. */
 export const SQLITE_JOURNAL_MODE = 'WAL'
@@ -191,8 +195,8 @@ export class ImmediateSqliteDialect extends SqliteDialect {
 }
 
 /**
- * Normalize a SQLite database target (`:memory:`, `file:./...`, `file:///...`, or raw path)
- * into a concrete filename accepted by `better-sqlite3`.
+ * Normalize a SQLite database target (`:memory:`, `sqlite:...`, `file:./...`, `file:///...`,
+ * or raw path) into a concrete filename accepted by `better-sqlite3`.
  *
  * @param target - Configured database URL or filesystem path.
  * @param baseDir - Optional base directory for relative paths (defaults to `process.cwd()`).
@@ -200,16 +204,35 @@ export class ImmediateSqliteDialect extends SqliteDialect {
  */
 export function resolveSqliteFilename(target: string, baseDir?: string): string {
   const trimmedTarget = target.trim()
-  if (trimmedTarget === SQLITE_MEMORY_PATH || trimmedTarget === SQLITE_MEMORY_URL) {
+  const lowerTarget = trimmedTarget.toLowerCase()
+  if (
+    lowerTarget === SQLITE_MEMORY_PATH ||
+    lowerTarget === SQLITE_MEMORY_URL ||
+    lowerTarget === SQLITE_SCHEME_MEMORY_URL
+  ) {
     return SQLITE_MEMORY_PATH
   }
-  if (trimmedTarget.startsWith(FILE_URL_SCHEME)) {
+  if (lowerTarget.startsWith(FILE_URL_SCHEME)) {
     return fileURLToPath(trimmedTarget)
   }
-  const relativeOrAbsolutePath = trimmedTarget.startsWith(FILE_PREFIX)
-    ? trimmedTarget.slice(FILE_PREFIX.length)
-    : trimmedTarget
-  return path.resolve(baseDir ?? process.cwd(), relativeOrAbsolutePath)
+  if (lowerTarget.startsWith(SQLITE_TRIPLE_SLASH_SCHEME)) {
+    return fileURLToPath(`${FILE_URL_SCHEME}${trimmedTarget.slice(SQLITE_URL_SCHEME.length)}`)
+  }
+  const strippedTarget = stripSqlitePrefix(trimmedTarget, lowerTarget)
+  return path.resolve(baseDir ?? process.cwd(), strippedTarget)
+}
+
+function stripSqlitePrefix(trimmedTarget: string, lowerTarget: string): string {
+  if (lowerTarget.startsWith(FILE_PREFIX)) {
+    return trimmedTarget.slice(FILE_PREFIX.length)
+  }
+  if (lowerTarget.startsWith(SQLITE_URL_SCHEME)) {
+    return trimmedTarget.slice(SQLITE_URL_SCHEME.length)
+  }
+  if (lowerTarget.startsWith(SQLITE_PREFIX)) {
+    return trimmedTarget.slice(SQLITE_PREFIX.length)
+  }
+  return trimmedTarget
 }
 
 /**

@@ -16,9 +16,14 @@ import {
   SqliteQueryCompiler,
   sql,
 } from 'kysely'
-import { runImmediateTransaction } from '../dialects/sqlite.ts'
 import { CORE_TABLE_NAME_SET, type DatabaseSchema } from '../schema.ts'
 import { buildSchemaMigrationsBootstrapStatements, CORE_MIGRATIONS } from './0001_init_core.ts'
+import {
+  describePreMigrationBackupStrategy,
+  type PreMigrationBackupGuidance,
+  runDialectWriteTransaction,
+  stripSqlCommentsAndLiterals,
+} from './pg-compat.ts'
 import {
   type AppliedMigrationRecord,
   DbDialect,
@@ -73,12 +78,11 @@ const HTTP_STATUS_BAD_REQUEST = 400
 const HTTP_STATUS_CONFLICT = 409
 const HASH_ALGORITHM_SHA256 = 'sha256'
 const HASH_DIGEST_HEX = 'hex'
-const TWO_CHAR_TOKEN_LENGTH = 2
 const FIRST_CAPTURE_GROUP = 1
 const SECOND_CAPTURE_GROUP = 2
 
 const FORBIDDEN_PLUGIN_STATEMENT_PATTERN =
-  /^\s*(?:PRAGMA|ATTACH|DETACH|VACUUM|BEGIN|COMMIT|END|ROLLBACK|SAVEPOINT|RELEASE|REINDEX|COPY|GRANT|REVOKE|LOCK|CLUSTER|ANALYZE)\b/i
+  /^\s*(?:(?:PRAGMA|ATTACH|DETACH|VACUUM|BEGIN|COMMIT|END|ROLLBACK|SAVEPOINT|RELEASE|REINDEX|COPY|GRANT|REVOKE|LOCK|CLUSTER|ANALYZE|DO|SET|RESET|DISCARD|LISTEN|UNLISTEN|NOTIFY|PREPARE|EXECUTE|DEALLOCATE)\b|(?:CREATE|ALTER|DROP)\s+(?:SCHEMA|EXTENSION|ROLE|USER|DATABASE|TABLESPACE|FUNCTION|PROCEDURE|SYSTEM)\b)/i
 
 const IDENT_TOKEN =
   '(?:"[^"]+"|`[^`]+`|\\[[^\\]]+\\]|[A-Za-z_][A-Za-z0-9_]*)(?:\\s*\\.\\s*(?:"[^"]+"|`[^`]+`|\\[[^\\]]+\\]|[A-Za-z_][A-Za-z0-9_]*))?'
@@ -86,7 +90,7 @@ const IDENT_LIST_TOKEN = `${IDENT_TOKEN}(?:\\s*,\\s*${IDENT_TOKEN})*`
 
 const TABLE_MUTATION_PATTERNS: readonly RegExp[] = [
   new RegExp(
-    `\\bCREATE\\s+(?:TEMP\\s+|TEMPORARY\\s+)?TABLE\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?(${IDENT_TOKEN})`,
+    `\\bCREATE\\s+(?:(?:TEMP|TEMPORARY|UNLOGGED)\\s+)?TABLE\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?(${IDENT_TOKEN})`,
     'gi',
   ),
   new RegExp(`\\bALTER\\s+TABLE\\s+(?:IF\\s+EXISTS\\s+)?(?:ONLY\\s+)?(${IDENT_TOKEN})`, 'gi'),
@@ -95,9 +99,19 @@ const TABLE_MUTATION_PATTERNS: readonly RegExp[] = [
     'gi',
   ),
   new RegExp(
-    `\\bCREATE\\s+(?:TEMP\\s+|TEMPORARY\\s+)?VIEW\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?(${IDENT_TOKEN})`,
+    `\\bCREATE\\s+(?:OR\\s+REPLACE\\s+)?(?:(?:TEMP|TEMPORARY|MATERIALIZED)\\s+)?VIEW\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?(${IDENT_TOKEN})`,
     'gi',
   ),
+  new RegExp(
+    `\\bALTER\\s+(?:MATERIALIZED\\s+)?VIEW\\s+(?:IF\\s+EXISTS\\s+)?(${IDENT_TOKEN})`,
+    'gi',
+  ),
+  new RegExp(
+    `\\bALTER\\s+(?:MATERIALIZED\\s+)?VIEW\\s+(?:IF\\s+EXISTS\\s+)?${IDENT_TOKEN}\\s+RENAME\\s+TO\\s+(${IDENT_TOKEN})`,
+    'gi',
+  ),
+  new RegExp(`\\bREFRESH\\s+MATERIALIZED\\s+VIEW\\s+(?:CONCURRENTLY\\s+)?(${IDENT_TOKEN})`, 'gi'),
+  new RegExp(`\\bMERGE\\s+INTO\\s+(?:ONLY\\s+)?(${IDENT_TOKEN})`, 'gi'),
   new RegExp(
     `\\bINSERT\\s+(?:OR\\s+(?:ABORT|FAIL|IGNORE|REPLACE|ROLLBACK)\\s+)?INTO\\s+(${IDENT_TOKEN})`,
     'gi',
@@ -112,7 +126,10 @@ const TABLE_MUTATION_PATTERNS: readonly RegExp[] = [
 
 const TABLE_LIST_MUTATION_PATTERNS: readonly RegExp[] = [
   new RegExp(`\\bDROP\\s+TABLE\\s+(?:IF\\s+EXISTS\\s+)?(${IDENT_LIST_TOKEN})`, 'gi'),
-  new RegExp(`\\bDROP\\s+VIEW\\s+(?:IF\\s+EXISTS\\s+)?(${IDENT_LIST_TOKEN})`, 'gi'),
+  new RegExp(
+    `\\bDROP\\s+(?:MATERIALIZED\\s+)?VIEW\\s+(?:IF\\s+EXISTS\\s+)?(${IDENT_LIST_TOKEN})`,
+    'gi',
+  ),
   new RegExp(`\\bTRUNCATE\\s+(?:TABLE\\s+)?(?:ONLY\\s+)?(${IDENT_LIST_TOKEN})`, 'gi'),
 ]
 
@@ -156,6 +173,8 @@ export interface MigrationRunnerOptions {
   readonly maxBackupFiles?: number
   /** Override core migration list (defaults to {@link CORE_MIGRATIONS}). */
   readonly coreMigrations?: readonly MigrationDefinition[]
+  /** Optional callback invoked when PostgreSQL skips SQLite `VACUUM INTO` for logical backup. */
+  readonly onBackupNotice?: (guidance: PreMigrationBackupGuidance) => void
 }
 
 /**
@@ -289,54 +308,6 @@ export function assertPluginIndexName(indexName: string, pluginShortName: string
   return normalized
 }
 
-function stripSqlCommentsAndStrings(rawSql: string): string {
-  const chunks: string[] = []
-  let index = 0
-
-  while (index < rawSql.length) {
-    const currentChar = rawSql[index]
-    const nextChar = rawSql[index + 1]
-
-    if (currentChar === '-' && nextChar === '-') {
-      const newlineIndex = rawSql.indexOf('\n', index + TWO_CHAR_TOKEN_LENGTH)
-      index = newlineIndex === -1 ? rawSql.length : newlineIndex + 1
-      chunks.push(' ')
-      continue
-    }
-    if (currentChar === '/' && nextChar === '*') {
-      const closeIndex = rawSql.indexOf('*/', index + TWO_CHAR_TOKEN_LENGTH)
-      index = closeIndex === -1 ? rawSql.length : closeIndex + TWO_CHAR_TOKEN_LENGTH
-      chunks.push(' ')
-      continue
-    }
-    if (currentChar === "'") {
-      index = consumeSingleQuotedLiteral(rawSql, index)
-      chunks.push("''")
-      continue
-    }
-    chunks.push(rawSql.charAt(index))
-    index += 1
-  }
-
-  return chunks.join('')
-}
-
-function consumeSingleQuotedLiteral(source: string, startIndex: number): number {
-  let index = startIndex + 1
-  while (index < source.length) {
-    if (source.charAt(index) !== "'") {
-      index += 1
-      continue
-    }
-    if (source.charAt(index + 1) === "'") {
-      index += TWO_CHAR_TOKEN_LENGTH
-      continue
-    }
-    return index + 1
-  }
-  return source.length
-}
-
 function assertForeignKeyTargetsInStatement(statement: string, pluginShortName: string): void {
   const requiredPrefix = `${pluginShortName}${PLUGIN_TABLE_SEPARATOR}`
   for (const match of statement.matchAll(FOREIGN_KEY_REFERENCES_PATTERN)) {
@@ -425,7 +396,7 @@ function assertSinglePluginStatementAllowed(statement: string, pluginShortName: 
  */
 export function assertPluginSqlAllowed(rawSql: string, pluginShortName: string): void {
   assertValidPluginShortName(pluginShortName)
-  const sanitized = stripSqlCommentsAndStrings(rawSql)
+  const sanitized = stripSqlCommentsAndLiterals(rawSql)
   const statements = sanitized
     .split(';')
     .map((segment) => segment.trim())
@@ -684,6 +655,7 @@ export class MigrationRunner {
   readonly #backupDir: string | undefined
   readonly #maxBackupFiles: number
   readonly #coreMigrations: readonly MigrationDefinition[]
+  readonly #onBackupNotice: ((guidance: PreMigrationBackupGuidance) => void) | undefined
   readonly #pluginMigrations = new Map<string, readonly PluginMigrationDefinition[]>()
 
   constructor(options: MigrationRunnerOptions) {
@@ -700,6 +672,7 @@ export class MigrationRunner {
     this.#backupDir = options.backupDir
     this.#maxBackupFiles = maxBackupFiles
     this.#coreMigrations = options.coreMigrations ?? CORE_MIGRATIONS
+    this.#onBackupNotice = options.onBackupNotice
   }
 
   /**
@@ -828,11 +801,7 @@ export class MigrationRunner {
   async #runInWriteTransaction(
     callback: (trx: Kysely<DatabaseSchema>) => Promise<void>,
   ): Promise<void> {
-    if (this.#dialect === DbDialect.SQLITE) {
-      await runImmediateTransaction(this.#db, callback)
-      return
-    }
-    await this.#db.transaction().execute(callback)
+    await runDialectWriteTransaction(this.#db, this.#dialect, callback)
   }
 
   async #applySingleMigration(scope: string, item: NormalizedMigrationItem): Promise<void> {
@@ -880,15 +849,7 @@ export class MigrationRunner {
       return { scope, backupPath: null, applied: [], skipped }
     }
 
-    const backupTarget = this.#resolveBackupTarget()
-    const backupPath = backupTarget
-      ? createSqlitePreMigrationBackup(
-          backupTarget.sqliteDb,
-          backupTarget.backupDir,
-          lastPending.version,
-          this.#maxBackupFiles,
-        )
-      : null
+    const { backupPath, backupNotice } = this.#preparePreMigrationBackup(lastPending.version)
 
     const applied: string[] = []
     for (const item of pending) {
@@ -896,6 +857,31 @@ export class MigrationRunner {
       applied.push(item.version)
     }
 
+    if (backupNotice !== undefined) {
+      return { scope, backupPath, backupNotice, applied, skipped }
+    }
     return { scope, backupPath, applied, skipped }
+  }
+
+  #preparePreMigrationBackup(targetVersion: string): {
+    readonly backupPath: string | null
+    readonly backupNotice?: string
+  } {
+    if (this.#dialect === DbDialect.POSTGRES) {
+      const guidance = describePreMigrationBackupStrategy(DbDialect.POSTGRES, targetVersion)
+      this.#onBackupNotice?.(guidance)
+      return { backupPath: null, backupNotice: guidance.notice }
+    }
+    const backupTarget = this.#resolveBackupTarget()
+    if (!backupTarget) {
+      return { backupPath: null }
+    }
+    const backupPath = createSqlitePreMigrationBackup(
+      backupTarget.sqliteDb,
+      backupTarget.backupDir,
+      targetVersion,
+      this.#maxBackupFiles,
+    )
+    return { backupPath }
   }
 }

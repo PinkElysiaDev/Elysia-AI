@@ -122,6 +122,18 @@ export interface WebuiSlotRegistration {
 /** Sandboxed MCP App static asset delivery mode governing CSP script directives. */
 export type McpAppBundleMode = 'singlefile' | 'esm'
 
+/** Optional explicit CSP source whitelist for Mode B (`esm`) sandboxed MCP Apps. */
+export interface McpAppCspWhitelist {
+  /** Additional validated HTTPS/HTTP origins allowed in `script-src` (never `'unsafe-inline'`). */
+  readonly scriptSrc?: readonly string[]
+  /** Additional validated HTTPS/HTTP origins allowed in `style-src` (never `'unsafe-inline'`). */
+  readonly styleSrc?: readonly string[]
+  /** Additional validated HTTPS/HTTP origins allowed in `img-src`. */
+  readonly imgSrc?: readonly string[]
+  /** Additional validated HTTPS/HTTP origins allowed in `font-src`. */
+  readonly fontSrc?: readonly string[]
+}
+
 /** Registration descriptor for a sandboxed MCP App mounted under `/apps/<pluginId>/*`. */
 export interface McpAppRegistration {
   /** Owning plugin identifier defining the `/apps/<pluginId>/*` URL namespace. */
@@ -130,7 +142,7 @@ export interface McpAppRegistration {
   readonly appId: string
   /** Human-readable app title displayed by the host iframe container. */
   readonly title: string
-  /** Absolute local static directory validated against path traversal. */
+  /** Absolute local static directory validated against path traversal and symlink escape. */
   readonly assetDir: string
   /** Entry HTML relative path inside `assetDir` (defaults to `'index.html'`). */
   readonly entryHtml?: string
@@ -140,6 +152,8 @@ export interface McpAppRegistration {
   readonly assetHash: string
   /** Asset bundling strategy determining CSP (`singlefile` allows inline scripts; `esm` forbids them). */
   readonly bundleMode?: McpAppBundleMode
+  /** Optional explicit origin whitelist appended to Mode B CSP directives (strictly forbids `'unsafe-inline'`). */
+  readonly cspWhitelist?: McpAppCspWhitelist
 }
 
 /** Browser-safe public summary of a registered MCP App exposed in `RpcManifest`. */
@@ -157,6 +171,63 @@ export interface McpAppManifestEntry {
   /** Deterministic content hash of the app assets. */
   readonly assetHash: string
 }
+
+/** Detailed MCP App metadata descriptor returned by authenticated `mcpApps/list` RPC. */
+export interface McpAppDescriptor extends McpAppManifestEntry {
+  /** Active asset bundling strategy determining CSP (`'singlefile'` or `'esm'`). */
+  readonly bundleMode: McpAppBundleMode
+}
+
+/** Bot-Aware scope context summary forwarded to a sandboxed MCP App during init handshake. */
+export interface McpAppBridgeScope {
+  readonly sessionId?: string
+  readonly channelId?: string
+  readonly platform?: string
+}
+
+/** Host-to-iframe initialization handshake frame sent after verifying `elysia:mcp-app:ready`. */
+export interface McpAppInitHandshake {
+  readonly type: 'elysia:mcp-app:init'
+  readonly protocolVersion: '1.0'
+  readonly appId: string
+  readonly pluginId: string
+  readonly theme: {
+    readonly mode: 'light' | 'dark'
+    readonly tokens: Readonly<Record<string, string>>
+  }
+  readonly scope: McpAppBridgeScope
+  readonly allowedRpcs: readonly string[]
+  /** Optional short-lived single-app-scoped bridge token (never an admin session credential). */
+  readonly appSessionToken?: string
+}
+
+/** Allowed JSON-RPC 2.0 method identifiers accepted by the host `McpAppSandbox` bridge. */
+export type McpAppBridgeMethod = 'rpc/call' | 'ui/resize' | 'ui/toast' | 'ui/open-route'
+
+/** Inbound JSON-RPC 2.0 request frame sent by a sandboxed MCP App iframe. */
+export interface McpAppJsonRpcRequest {
+  readonly jsonrpc: '2.0'
+  readonly id: string | number
+  readonly method: McpAppBridgeMethod
+  readonly params?: Readonly<Record<string, unknown>>
+}
+
+/** Outbound JSON-RPC 2.0 response frame returned by the host `McpAppSandbox` bridge. */
+export type McpAppJsonRpcResponse =
+  | {
+      readonly jsonrpc: '2.0'
+      readonly id: string | number
+      readonly result: unknown
+    }
+  | {
+      readonly jsonrpc: '2.0'
+      readonly id: string | number
+      readonly error: {
+        readonly code: number
+        readonly message: string
+        readonly data?: unknown
+      }
+    }
 
 /** Structural HTTP upgrade request shape kept browser-safe (satisfied by Node `IncomingMessage`). */
 export interface PublicAppUpgradeRequestLike {

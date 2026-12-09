@@ -13,6 +13,11 @@ import {
   ScheduleType,
   ScopeType,
 } from '../schema.ts'
+import {
+  type DialectColumnTypes,
+  formatJsonColumnDefault,
+  getDialectColumnTypes,
+} from './pg-compat.ts'
 import { DbDialect, type MigrationDefinition } from './types.ts'
 
 const CORE_INIT_VERSION = '0001_init_core'
@@ -29,37 +34,8 @@ const DEFAULT_TOKEN_USAGE_JSON = '{"input":0,"output":0,"cacheRead":0,"cacheWrit
 const DEFAULT_MEMORY_CATEGORY = 'fact'
 const DEFAULT_MEMORY_CONFIDENCE = 0.8
 
-interface DialectColumnTypes {
-  readonly bigInt: string
-  readonly intBool: string
-  readonly json: string
-  readonly float64: string
-  readonly jsonDefaultSuffix: string
-}
-
-const DIALECT_COLUMN_TYPES: Readonly<Record<DbDialect, DialectColumnTypes>> = {
-  [DbDialect.SQLITE]: {
-    bigInt: 'INTEGER',
-    intBool: 'INTEGER',
-    json: 'TEXT',
-    float64: 'REAL',
-    jsonDefaultSuffix: '',
-  },
-  [DbDialect.POSTGRES]: {
-    bigInt: 'BIGINT',
-    intBool: 'SMALLINT',
-    json: 'JSONB',
-    float64: 'DOUBLE PRECISION',
-    jsonDefaultSuffix: '::jsonb',
-  },
-}
-
 function formatSqlStringList(values: readonly string[]): string {
   return values.map((value) => `'${value}'`).join(', ')
-}
-
-function formatJsonDefault(types: DialectColumnTypes, literal: string): string {
-  return `'${literal}'${types.jsonDefaultSuffix}`
 }
 
 const CHANNEL_TYPE_CHECK_VALUES = formatSqlStringList(Object.values(ChannelType))
@@ -85,7 +61,7 @@ const MEMORY_NAMESPACE_TYPE_CHECK_VALUES = formatSqlStringList(Object.values(Mem
  * @returns Ordered DDL statements creating `schema_migrations` and its index if absent.
  */
 export function buildSchemaMigrationsBootstrapStatements(dialect: DbDialect): readonly string[] {
-  const types = DIALECT_COLUMN_TYPES[dialect]
+  const types = getDialectColumnTypes(dialect)
   return [
     `CREATE TABLE IF NOT EXISTS schema_migrations (
       scope        TEXT    NOT NULL DEFAULT '${DEFAULT_MIGRATION_SCOPE}',
@@ -133,8 +109,11 @@ function buildUserAndIdentityStatements(types: DialectColumnTypes): readonly str
   ]
 }
 
-function buildChannelAndRuleStatements(types: DialectColumnTypes): readonly string[] {
-  const filterDefault = formatJsonDefault(types, DEFAULT_FILTER_JSON)
+function buildChannelAndRuleStatements(
+  dialect: DbDialect,
+  types: DialectColumnTypes,
+): readonly string[] {
+  const filterDefault = formatJsonColumnDefault(dialect, DEFAULT_FILTER_JSON)
   return [
     `CREATE TABLE channels (
       platform       TEXT    NOT NULL,
@@ -175,8 +154,7 @@ function buildChannelAndRuleStatements(types: DialectColumnTypes): readonly stri
   ]
 }
 
-function buildPolicyAndSchedulerStatements(types: DialectColumnTypes): readonly string[] {
-  const emptyJsonDefault = formatJsonDefault(types, DEFAULT_EMPTY_JSON_OBJECT)
+function buildPermissionPolicyStatements(types: DialectColumnTypes): readonly string[] {
   return [
     `CREATE TABLE permission_policies (
       id           TEXT    NOT NULL PRIMARY KEY,
@@ -194,6 +172,15 @@ function buildPolicyAndSchedulerStatements(types: DialectColumnTypes): readonly 
       ON permission_policies (subject_type, subject_id, scope_type, scope_id, priority DESC)`,
     `CREATE INDEX idx_perm_capability_priority
       ON permission_policies (capability, priority DESC)`,
+  ]
+}
+
+function buildScheduledJobStatements(
+  dialect: DbDialect,
+  types: DialectColumnTypes,
+): readonly string[] {
+  const emptyJsonDefault = formatJsonColumnDefault(dialect, DEFAULT_EMPTY_JSON_OBJECT)
+  return [
     `CREATE TABLE scheduled_jobs (
       id            TEXT    NOT NULL PRIMARY KEY,
       name          TEXT    NOT NULL,
@@ -226,8 +213,11 @@ function buildPolicyAndSchedulerStatements(types: DialectColumnTypes): readonly 
   ]
 }
 
-function buildAgentSessionAndEventStatements(types: DialectColumnTypes): readonly string[] {
-  const tokenUsageDefault = formatJsonDefault(types, DEFAULT_TOKEN_USAGE_JSON)
+function buildAgentSessionStatements(
+  dialect: DbDialect,
+  types: DialectColumnTypes,
+): readonly string[] {
+  const tokenUsageDefault = formatJsonColumnDefault(dialect, DEFAULT_TOKEN_USAGE_JSON)
   return [
     `CREATE TABLE agent_sessions (
       id                TEXT    NOT NULL PRIMARY KEY,
@@ -256,6 +246,11 @@ function buildAgentSessionAndEventStatements(types: DialectColumnTypes): readonl
       WHERE parent_session_id IS NOT NULL`,
     `CREATE INDEX idx_agent_sessions_status_updated
       ON agent_sessions (status, updated_at DESC)`,
+  ]
+}
+
+function buildAgentEventStatements(types: DialectColumnTypes): readonly string[] {
+  return [
     `CREATE TABLE agent_events (
       session_id   TEXT    NOT NULL REFERENCES agent_sessions (id) ON DELETE CASCADE,
       seq          ${types.bigInt} NOT NULL CHECK (seq >= 1),
@@ -347,13 +342,15 @@ function buildConfigAuditStatements(types: DialectColumnTypes): readonly string[
  * @returns Ordered DDL statements ready for sequential execution inside a transaction.
  */
 export function buildCoreDdlStatements(dialect: DbDialect): readonly string[] {
-  const types = DIALECT_COLUMN_TYPES[dialect]
+  const types = getDialectColumnTypes(dialect)
   return [
     ...buildSchemaMigrationsBootstrapStatements(dialect),
     ...buildUserAndIdentityStatements(types),
-    ...buildChannelAndRuleStatements(types),
-    ...buildPolicyAndSchedulerStatements(types),
-    ...buildAgentSessionAndEventStatements(types),
+    ...buildChannelAndRuleStatements(dialect, types),
+    ...buildPermissionPolicyStatements(types),
+    ...buildScheduledJobStatements(dialect, types),
+    ...buildAgentSessionStatements(dialect, types),
+    ...buildAgentEventStatements(types),
     ...buildAgentApprovalAndMemoryStatements(types),
     ...buildConfigAuditStatements(types),
   ]

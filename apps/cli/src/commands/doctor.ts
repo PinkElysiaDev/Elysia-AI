@@ -1,0 +1,712 @@
+import { randomBytes } from 'node:crypto'
+import fs from 'node:fs/promises'
+import net from 'node:net'
+import path from 'node:path'
+import {
+  CORE_MIGRATION_SCOPE,
+  CORE_MIGRATIONS,
+  computeMigrationChecksum,
+  createSqliteConnection,
+  DbDialect,
+  extractDatabaseUrlSecrets,
+  redactDatabaseUrl,
+  resolveConfiguredDialect,
+  resolveSqliteFilename,
+  SQLITE_MEMORY_PATH,
+  sanitizeDatabaseErrorMessage,
+} from '@elysia-ai/database'
+import {
+  type ElysiaRootConfig,
+  formatValidationIssues,
+  isStrictSecretModeEnabled,
+  readErrnoCode,
+  resolveConfigSecrets,
+  resolveDefaultSecretsPath,
+  SecretStore,
+  validateConfigDocument,
+} from '@elysia-ai/kernel'
+import { DEFAULT_WEBUI_AUTH_RELATIVE_PATH } from '@elysia-ai/webui'
+import {
+  type CliOutputOptions,
+  ExitCode,
+  formatCliError,
+  readNextFlagValue,
+  resolveCliOutputWriters,
+} from '../exit-codes.ts'
+import { DEFAULT_CONFIG_FILENAME } from './init.ts'
+
+/** Diagnostic check severity vocabulary returned by `elysia doctor`. */
+export const DoctorSeverity = {
+  PASS: 'pass',
+  WARN: 'warn',
+  FAIL: 'fail',
+} as const
+
+/** Union of valid {@link DoctorSeverity} values. */
+export type DoctorSeverity = (typeof DoctorSeverity)[keyof typeof DoctorSeverity]
+
+/** Single diagnostic item emitted by {@link runDoctorCommand}. */
+export interface DoctorCheckItem {
+  /** Stable machine-readable check identifier. */
+  readonly id: string
+  /** Concise human-readable check title. */
+  readonly title: string
+  /** Result severity (`pass` | `warn` | `fail`). */
+  readonly severity: DoctorSeverity
+  /** Diagnostic explanation or measurement summary. */
+  readonly detail: string
+  /** Optional actionable remediation instruction when not `pass`. */
+  readonly suggestion?: string
+}
+
+/** Structured report produced by `elysia doctor` and serialized for `--json`. */
+export interface DoctorReport {
+  /** ISO-8601 UTC timestamp when the check executed. */
+  readonly checkedAt: string
+  /** Evaluated Node.js runtime version string. */
+  readonly nodeVersion: string
+  /** `true` when zero checks reported `fail` severity. */
+  readonly ok: boolean
+  /** Ordered list of diagnostic check items. */
+  readonly items: readonly DoctorCheckItem[]
+}
+
+/** Options accepted by {@link runDoctorCommand}. */
+export interface DoctorCommandOptions extends CliOutputOptions {
+  /** Explicit path to `elysia.config.json` (defaults to `<cwd>/elysia.config.json`). */
+  readonly configPath?: string
+  /** Base working directory (defaults to `process.cwd()`). */
+  readonly cwd?: string
+  /** Optional override path to `data/secrets.json`. */
+  readonly secretsPath?: string
+  /** Emit machine-readable JSON to stdout instead of formatted text. */
+  readonly isJsonOutput?: boolean
+  /** Automatically tighten loose POSIX permissions on secret/auth files to `0600`. */
+  readonly shouldFixPerms?: boolean
+  /** Optional environment map overriding `process.env`. */
+  readonly env?: Readonly<Record<string, string | undefined>>
+  /** Optional Node version string override for deterministic testing. */
+  readonly nodeVersion?: string
+  /** Optional OS platform override for deterministic POSIX permission testing. */
+  readonly platform?: NodeJS.Platform
+}
+
+/** Outcome returned by {@link runDoctorCommand}. */
+export interface DoctorCommandResult {
+  /** Deterministic CLI exit code (`0` when `report.ok`, `1` otherwise). */
+  readonly exitCode: ExitCode
+  /** Full frozen diagnostic {@link DoctorReport}. */
+  readonly report: DoctorReport
+}
+
+const MIN_NODE_MAJOR = 24
+const MIN_NODE_MINOR = 9
+const DECIMAL_RADIX = 10
+const UTF8_ENCODING = 'utf8'
+const ENOENT_ERRNO = 'ENOENT'
+const WINDOWS_PLATFORM = 'win32'
+const POSIX_GROUP_OTHER_MASK = 0o077
+const POSIX_OWNER_ONLY_MODE = 0o600
+const POSIX_MODE_MASK = 0o777
+const POSIX_MODE_OCTAL_WIDTH = 4
+const OCTAL_PAD_CHAR = '0'
+const OCTAL_RADIX = 8
+const DATA_DIR_NAME = 'data'
+const PROBE_RANDOM_BYTES = 6
+const JSON_INDENT_SPACES = 2
+const SQLITE_INTEGRITY_OK = 'ok'
+const POSTGRES_SCHEMES: ReadonlySet<string> = new Set(['postgres:', 'postgresql:'])
+const CHECK_ID_NODE = 'node-runtime'
+const CHECK_ID_CONFIG = 'config-validation'
+const CHECK_ID_PERMS = 'secret-permissions'
+const CHECK_ID_DATA_DIR = 'data-dir-access'
+const CHECK_ID_WEBUI_PORT = 'webui-port'
+const CHECK_ID_DATABASE = 'database-health'
+
+function parseNodeVersionTuple(rawVersion: string): {
+  readonly major: number
+  readonly minor: number
+} | null {
+  const cleaned = rawVersion.trim().replace(/^v/, '')
+  const parts = cleaned.split('.')
+  const major = Number.parseInt(parts[0] ?? '', DECIMAL_RADIX)
+  const minor = Number.parseInt(parts[1] ?? '', DECIMAL_RADIX)
+  if (!Number.isInteger(major) || !Number.isInteger(minor)) return null
+  return { major, minor }
+}
+
+function checkNodeRuntime(nodeVersion: string): DoctorCheckItem {
+  const parsed = parseNodeVersionTuple(nodeVersion)
+  const isSupported =
+    parsed !== null &&
+    (parsed.major > MIN_NODE_MAJOR ||
+      (parsed.major === MIN_NODE_MAJOR && parsed.minor >= MIN_NODE_MINOR))
+  if (isSupported) {
+    return {
+      id: CHECK_ID_NODE,
+      title: 'Node.js 运行时版本',
+      severity: DoctorSeverity.PASS,
+      detail: `Node.js v${nodeVersion.replace(/^v/, '')} 满足 >= ${String(MIN_NODE_MAJOR)}.${String(MIN_NODE_MINOR)}.0 要求`,
+    }
+  }
+  return {
+    id: CHECK_ID_NODE,
+    title: 'Node.js 运行时版本',
+    severity: DoctorSeverity.FAIL,
+    detail: `当前 Node.js 版本 "${nodeVersion}" 低于最低要求 ${String(MIN_NODE_MAJOR)}.${String(MIN_NODE_MINOR)}.0`,
+    suggestion: `请升级 Node.js 至 >= ${String(MIN_NODE_MAJOR)}.${String(MIN_NODE_MINOR)}.0。`,
+  }
+}
+
+async function readRawConfigOrIssue(
+  configPath: string,
+): Promise<
+  | { readonly ok: true; readonly rawJsonc: string }
+  | { readonly ok: false; readonly item: DoctorCheckItem }
+> {
+  try {
+    return { ok: true, rawJsonc: await fs.readFile(configPath, UTF8_ENCODING) }
+  } catch (error: unknown) {
+    const isMissing = readErrnoCode(error) === ENOENT_ERRNO
+    return {
+      ok: false,
+      item: {
+        id: CHECK_ID_CONFIG,
+        title: '配置文件与密钥引用',
+        severity: DoctorSeverity.FAIL,
+        detail: isMissing
+          ? `找不到配置文件：${configPath}`
+          : `读取配置文件失败：${formatCliError(error)}`,
+        suggestion: isMissing
+          ? '请先执行 `elysia init` 或通过 `--config` 指定正确的配置文件路径。'
+          : '请检查配置文件权限与磁盘状态。',
+      },
+    }
+  }
+}
+
+function buildConfigItem(
+  severity: DoctorSeverity,
+  detail: string,
+  suggestion?: string,
+): DoctorCheckItem {
+  return {
+    id: CHECK_ID_CONFIG,
+    title: '配置文件与密钥引用',
+    severity,
+    detail,
+    ...(suggestion !== undefined ? { suggestion } : {}),
+  }
+}
+
+function buildSecretResolutionOutcome(
+  configPath: string,
+  config: ElysiaRootConfig,
+  resolution: ReturnType<typeof resolveConfigSecrets>,
+): { readonly item: DoctorCheckItem; readonly config: ElysiaRootConfig } {
+  if (resolution.issues.length > 0) {
+    return {
+      config,
+      item: buildConfigItem(
+        DoctorSeverity.FAIL,
+        formatValidationIssues(resolution.issues),
+        `请将明文密钥迁移至 \`\${secret:*}\` / \`\${env:*}\` 并补齐缺失密钥。`,
+      ),
+    }
+  }
+  if (resolution.warnings.length > 0) {
+    return {
+      config,
+      item: buildConfigItem(
+        DoctorSeverity.WARN,
+        formatValidationIssues(resolution.warnings),
+        `建议改用 \`\${secret:*}\` 或 \`\${env:*}\` 引用并开启 \`runtime.strictSecrets\`。`,
+      ),
+    }
+  }
+  return {
+    config,
+    item: buildConfigItem(
+      DoctorSeverity.PASS,
+      `JSONC、Zod Schema 与密钥引用校验通过（${configPath}）`,
+    ),
+  }
+}
+
+async function resolveSecretsCheckItem(
+  configPath: string,
+  secretsPath: string,
+  env: Readonly<Record<string, string | undefined>>,
+  parsedOutcome: Extract<ReturnType<typeof validateConfigDocument>, { readonly ok: true }>,
+): Promise<{ readonly item: DoctorCheckItem; readonly config: ElysiaRootConfig | null }> {
+  const secretStore = new SecretStore({ filePath: secretsPath })
+  try {
+    await secretStore.load()
+  } catch (error: unknown) {
+    return {
+      config: null,
+      item: buildConfigItem(
+        DoctorSeverity.FAIL,
+        `密钥库加载失败（${secretsPath}）：${formatCliError(error)}`,
+        '请检查 `data/secrets.json` JSON 格式是否正确。',
+      ),
+    }
+  }
+
+  const resolution = resolveConfigSecrets(parsedOutcome.config, {
+    getSecret: (key) => secretStore.get(key),
+    env,
+    isStrictSecrets: isStrictSecretModeEnabled(parsedOutcome.config.runtime.strictSecrets, env),
+    filePath: configPath,
+    rootNode: parsedOutcome.rootNode,
+    lineStartOffsets: parsedOutcome.lineStartOffsets,
+  })
+  return buildSecretResolutionOutcome(configPath, resolution.resolvedConfig, resolution)
+}
+
+async function checkConfigAndSecrets(
+  configPath: string,
+  secretsPath: string,
+  env: Readonly<Record<string, string | undefined>>,
+): Promise<{
+  readonly item: DoctorCheckItem
+  readonly config: ElysiaRootConfig | null
+}> {
+  const fileOutcome = await readRawConfigOrIssue(configPath)
+  if (!fileOutcome.ok) {
+    return { config: null, item: fileOutcome.item }
+  }
+  const parsedOutcome = validateConfigDocument(fileOutcome.rawJsonc, { filePath: configPath })
+  if (!parsedOutcome.ok) {
+    return {
+      config: null,
+      item: {
+        id: CHECK_ID_CONFIG,
+        title: '配置文件与密钥引用',
+        severity: DoctorSeverity.FAIL,
+        detail: formatValidationIssues(parsedOutcome.issues),
+        suggestion: '请根据上方 `file:line:column` 定位修复配置后重试。',
+      },
+    }
+  }
+  return resolveSecretsCheckItem(configPath, secretsPath, env, parsedOutcome)
+}
+
+async function inspectSingleSecretFileMode(
+  filePath: string,
+  shouldFixPerms: boolean,
+): Promise<{ readonly status: 'missing' | 'ok' | 'fixed' | 'loose'; readonly modeOctal?: string }> {
+  let stats: Awaited<ReturnType<typeof fs.stat>>
+  try {
+    stats = await fs.stat(filePath)
+  } catch (error: unknown) {
+    if (readErrnoCode(error) === ENOENT_ERRNO) return { status: 'missing' }
+    throw error
+  }
+  if ((stats.mode & POSIX_GROUP_OTHER_MASK) === 0) return { status: 'ok' }
+  const modeOctal = (stats.mode & POSIX_MODE_MASK)
+    .toString(OCTAL_RADIX)
+    .padStart(POSIX_MODE_OCTAL_WIDTH, OCTAL_PAD_CHAR)
+  if (shouldFixPerms) {
+    await fs.chmod(filePath, POSIX_OWNER_ONLY_MODE)
+    return { status: 'fixed', modeOctal }
+  }
+  return { status: 'loose', modeOctal }
+}
+
+async function checkSecretFilePermissions(
+  secretsPath: string,
+  rootDir: string,
+  platform: NodeJS.Platform,
+  shouldFixPerms: boolean,
+): Promise<DoctorCheckItem> {
+  if (platform === WINDOWS_PLATFORM) {
+    return {
+      id: CHECK_ID_PERMS,
+      title: '密钥与鉴权文件权限',
+      severity: DoctorSeverity.PASS,
+      detail: 'Windows 平台由 NTFS ACL 控制权限，跳过 POSIX 0600 位检查',
+    }
+  }
+
+  const targets = [secretsPath, path.join(rootDir, DEFAULT_WEBUI_AUTH_RELATIVE_PATH)]
+  const looseFiles: string[] = []
+  const fixedFiles: string[] = []
+
+  for (const targetPath of targets) {
+    const inspection = await inspectSingleSecretFileMode(targetPath, shouldFixPerms)
+    if (inspection.status === 'loose') {
+      looseFiles.push(`${targetPath} (mode=${inspection.modeOctal ?? 'unknown'})`)
+    } else if (inspection.status === 'fixed') {
+      fixedFiles.push(targetPath)
+    }
+  }
+
+  if (looseFiles.length > 0) {
+    return {
+      id: CHECK_ID_PERMS,
+      title: '密钥与鉴权文件权限',
+      severity: DoctorSeverity.WARN,
+      detail: `敏感文件权限过宽：${looseFiles.join(', ')}`,
+      suggestion: '请执行 `elysia doctor --fix-perms` 或 `chmod 600` 收紧文件权限。',
+    }
+  }
+
+  const fixedNote = fixedFiles.length > 0 ? `（已自动收紧至 0600：${fixedFiles.join(', ')}）` : ''
+  return {
+    id: CHECK_ID_PERMS,
+    title: '密钥与鉴权文件权限',
+    severity: DoctorSeverity.PASS,
+    detail: `密钥与鉴权文件权限符合 0600 安全基线${fixedNote}`,
+  }
+}
+
+async function checkDataDirectoryAccess(rootDir: string): Promise<DoctorCheckItem> {
+  const dataDir = path.join(rootDir, DATA_DIR_NAME)
+  const probeName = `.doctor-probe-${String(process.pid)}-${randomBytes(PROBE_RANDOM_BYTES).toString('hex')}`
+  const probePath = path.join(dataDir, probeName)
+
+  try {
+    await fs.mkdir(dataDir, { recursive: true })
+    await fs.writeFile(probePath, 'ok', UTF8_ENCODING)
+    await fs.readFile(probePath, UTF8_ENCODING)
+    await fs.unlink(probePath)
+    return {
+      id: CHECK_ID_DATA_DIR,
+      title: '数据目录读写权限',
+      severity: DoctorSeverity.PASS,
+      detail: `数据目录可正常读写：${dataDir}`,
+    }
+  } catch (error: unknown) {
+    await fs.unlink(probePath).catch(() => undefined)
+    return {
+      id: CHECK_ID_DATA_DIR,
+      title: '数据目录读写权限',
+      severity: DoctorSeverity.FAIL,
+      detail: `数据目录不可读写（${dataDir}）：${formatCliError(error)}`,
+      suggestion: '请检查运行用户对 `data/` 目录的读写与创建文件权限。',
+    }
+  }
+}
+
+function probePortAvailability(host: string, port: number): Promise<string | null> {
+  return new Promise((resolve) => {
+    const server = net.createServer()
+    server.unref()
+    server.once('error', (error: Error) => {
+      resolve(error.message)
+    })
+    server.once('listening', () => {
+      server.close(() => resolve(null))
+    })
+    server.listen(port, host)
+  })
+}
+
+async function checkWebuiPort(config: ElysiaRootConfig | null): Promise<DoctorCheckItem> {
+  if (config === null) {
+    return {
+      id: CHECK_ID_WEBUI_PORT,
+      title: 'WebUI 监听端口可用性',
+      severity: DoctorSeverity.WARN,
+      detail: '跳过端口检测：配置文件未通过校验',
+    }
+  }
+  if (!config.webui.enabled || config.webui.port === 0) {
+    return {
+      id: CHECK_ID_WEBUI_PORT,
+      title: 'WebUI 监听端口可用性',
+      severity: DoctorSeverity.PASS,
+      detail: config.webui.enabled ? 'WebUI 使用随机空闲端口 (port=0)' : 'WebUI 已禁用',
+    }
+  }
+
+  const bindError = await probePortAvailability(config.webui.host, config.webui.port)
+  if (bindError !== null) {
+    return {
+      id: CHECK_ID_WEBUI_PORT,
+      title: 'WebUI 监听端口可用性',
+      severity: DoctorSeverity.FAIL,
+      detail: `端口 ${config.webui.host}:${String(config.webui.port)} 无法监听：${bindError}`,
+      suggestion: '请释放占用该端口的进程，或在 `elysia.config.json` 中调整 `webui.port`。',
+    }
+  }
+  return {
+    id: CHECK_ID_WEBUI_PORT,
+    title: 'WebUI 监听端口可用性',
+    severity: DoctorSeverity.PASS,
+    detail: `端口 ${config.webui.host}:${String(config.webui.port)} 可正常绑定`,
+  }
+}
+
+function validateSqliteMigrations(
+  appliedRows: readonly { readonly version: string; readonly checksum: string }[],
+): string | null {
+  const appliedByVersion = new Map(appliedRows.map((row) => [row.version, row.checksum]))
+  for (const migration of CORE_MIGRATIONS) {
+    const recordedChecksum = appliedByVersion.get(migration.version)
+    if (recordedChecksum === undefined) {
+      return `核心迁移 "${migration.version}" 尚未应用`
+    }
+    const expectedChecksum = computeMigrationChecksum(migration.checksumSource)
+    if (recordedChecksum !== expectedChecksum) {
+      return `核心迁移 "${migration.version}" 校验和不匹配（疑似迁移被篡改）`
+    }
+  }
+  return null
+}
+
+async function inspectSqliteFileIntegrity(filename: string): Promise<DoctorCheckItem> {
+  let connection: ReturnType<typeof createSqliteConnection> | undefined
+  try {
+    connection = createSqliteConnection({ filename, isReadonly: true })
+    connection.raw.prepare('SELECT 1 AS probe').get()
+    const integrityRow = connection.raw.prepare('PRAGMA integrity_check').get() as
+      | { readonly integrity_check?: string }
+      | undefined
+    if (integrityRow?.integrity_check !== SQLITE_INTEGRITY_OK) {
+      return {
+        id: CHECK_ID_DATABASE,
+        title: '数据库连通性与完整性',
+        severity: DoctorSeverity.FAIL,
+        detail: `SQLite 完整性校验异常：${String(integrityRow?.integrity_check ?? 'unknown')}`,
+        suggestion: '请立即从最近 `.db.bak` 快照恢复数据库并排查磁盘故障。',
+      }
+    }
+
+    const appliedRows = connection.raw
+      .prepare('SELECT version, checksum FROM schema_migrations WHERE scope = ?')
+      .all(CORE_MIGRATION_SCOPE) as { readonly version: string; readonly checksum: string }[]
+    const migrationProblem = validateSqliteMigrations(appliedRows)
+    if (migrationProblem !== null) {
+      return {
+        id: CHECK_ID_DATABASE,
+        title: '数据库连通性与完整性',
+        severity: DoctorSeverity.FAIL,
+        detail: migrationProblem,
+        suggestion: '请运行 `elysia start` 执行未应用迁移，或核对数据库版本一致性。',
+      }
+    }
+
+    return {
+      id: CHECK_ID_DATABASE,
+      title: '数据库连通性与完整性',
+      severity: DoctorSeverity.PASS,
+      detail: `SQLite 连通性、integrity_check 与 ${String(CORE_MIGRATIONS.length)} 项核心迁移校验通过（${filename}）`,
+    }
+  } catch (error: unknown) {
+    return {
+      id: CHECK_ID_DATABASE,
+      title: '数据库连通性与完整性',
+      severity: DoctorSeverity.FAIL,
+      detail: `SQLite 检查失败（${filename}）：${formatCliError(error)}`,
+      suggestion: '请确认文件为合法 Elysia-AI SQLite 数据库且已完成初始化迁移。',
+    }
+  } finally {
+    await connection?.close()
+  }
+}
+
+async function checkSqliteDatabase(url: string, rootDir: string): Promise<DoctorCheckItem> {
+  const filename = resolveSqliteFilename(url, rootDir)
+  if (filename === SQLITE_MEMORY_PATH) {
+    return {
+      id: CHECK_ID_DATABASE,
+      title: '数据库连通性与完整性',
+      severity: DoctorSeverity.PASS,
+      detail: 'SQLite 内存数据库 (:memory:) 配置有效',
+    }
+  }
+
+  try {
+    await fs.access(filename)
+  } catch (error: unknown) {
+    if (readErrnoCode(error) === ENOENT_ERRNO) {
+      return {
+        id: CHECK_ID_DATABASE,
+        title: '数据库连通性与完整性',
+        severity: DoctorSeverity.WARN,
+        detail: `SQLite 数据库文件尚未创建：${filename}`,
+        suggestion: '首次运行 `elysia start` 时将自动创建数据库并执行全部 12 张核心表迁移。',
+      }
+    }
+    return {
+      id: CHECK_ID_DATABASE,
+      title: '数据库连通性与完整性',
+      severity: DoctorSeverity.FAIL,
+      detail: `无法访问 SQLite 数据库文件（${filename}）：${formatCliError(error)}`,
+      suggestion: '请检查数据库文件路径与访问权限。',
+    }
+  }
+
+  return inspectSqliteFileIntegrity(filename)
+}
+
+function checkPostgresDatabaseUrl(rawUrl: string, urlSecrets: readonly string[]): DoctorCheckItem {
+  const safeUrl = redactDatabaseUrl(rawUrl)
+  try {
+    const parsedUrl = new URL(rawUrl)
+    if (!POSTGRES_SCHEMES.has(parsedUrl.protocol)) {
+      throw new Error(`unsupported protocol "${parsedUrl.protocol}"`)
+    }
+    return {
+      id: CHECK_ID_DATABASE,
+      title: '数据库连通性与完整性',
+      severity: DoctorSeverity.PASS,
+      detail: `PostgreSQL 连接字符串格式有效（${safeUrl}）`,
+    }
+  } catch (error: unknown) {
+    return {
+      id: CHECK_ID_DATABASE,
+      title: '数据库连通性与完整性',
+      severity: DoctorSeverity.FAIL,
+      detail: `PostgreSQL 连接地址无效（${safeUrl}）：${sanitizeDatabaseErrorMessage(error, urlSecrets)}`,
+      suggestion: '请使用合法的 `postgres://` 或 `postgresql://` 连接字符串。',
+    }
+  }
+}
+
+async function checkDatabaseHealth(
+  config: ElysiaRootConfig | null,
+  rootDir: string,
+): Promise<DoctorCheckItem> {
+  if (config === null) {
+    return {
+      id: CHECK_ID_DATABASE,
+      title: '数据库连通性与完整性',
+      severity: DoctorSeverity.WARN,
+      detail: '跳过数据库体检：配置文件未通过校验',
+    }
+  }
+  const urlSecrets = extractDatabaseUrlSecrets(config.database.url)
+  let resolvedDialect: DbDialect
+  try {
+    resolvedDialect = resolveConfiguredDialect(config.database.url, config.database.dialect)
+  } catch (error: unknown) {
+    return {
+      id: CHECK_ID_DATABASE,
+      title: '数据库连通性与完整性',
+      severity: DoctorSeverity.FAIL,
+      detail: `数据库地址协议或方言配置无效：${sanitizeDatabaseErrorMessage(error, urlSecrets)}`,
+      suggestion:
+        '请检查 `database.dialect` 与 `database.url` 协议是否匹配（sqlite/file 或 postgres://）。',
+    }
+  }
+  if (resolvedDialect === DbDialect.SQLITE) {
+    return checkSqliteDatabase(config.database.url, rootDir)
+  }
+  return checkPostgresDatabaseUrl(config.database.url, urlSecrets)
+}
+
+function formatDoctorHumanReport(report: DoctorReport): string {
+  const lines = [
+    `Elysia-AI Doctor 体检报告（Node v${report.nodeVersion}，状态：${report.ok ? 'OK' : 'FAILED'}）`,
+  ]
+  for (const item of report.items) {
+    const badge = item.severity.toUpperCase()
+    lines.push(`[${badge}] ${item.title} (${item.id}): ${item.detail}`)
+    if (item.suggestion !== undefined) {
+      lines.push(`       建议：${item.suggestion}`)
+    }
+  }
+  return lines.join('\n')
+}
+
+/**
+ * Parse CLI arguments accepted by `elysia doctor`.
+ *
+ * @param argv - Raw arguments following `doctor`.
+ * @returns Parsed {@link DoctorCommandOptions} subset.
+ */
+export function parseDoctorArgs(
+  argv: readonly string[],
+): Omit<DoctorCommandOptions, 'cwd' | 'env'> {
+  let configPath: string | undefined
+  let secretsPath: string | undefined
+  let isJsonOutput = false
+  let shouldFixPerms = false
+
+  for (let index = 0; index < argv.length; index += 1) {
+    const token = argv[index]
+    if (token === undefined) continue
+    switch (token) {
+      case '--config':
+      case '-c':
+        configPath = readNextFlagValue(argv, index, token)
+        index += 1
+        break
+      case '--secrets':
+        secretsPath = readNextFlagValue(argv, index, token)
+        index += 1
+        break
+      case '--json':
+        isJsonOutput = true
+        break
+      case '--fix-perms':
+        shouldFixPerms = true
+        break
+      default:
+        throw new Error(`未知 doctor 选项："${token}"`)
+    }
+  }
+
+  return { configPath, secretsPath, isJsonOutput, shouldFixPerms }
+}
+
+/**
+ * Execute `elysia doctor` full-stack offline & online diagnostics:
+ * Node >= 24.9 version, JSONC/Zod/secret validation, secret file `0600` permissions,
+ * `data/` read-write probe, WebUI port availability, and SQLite connectivity/integrity/migrations.
+ *
+ * @param options - Configuration path, `--json`, `--fix-perms`, and injectable overrides.
+ * @returns Frozen {@link DoctorCommandResult} with exit code `0` (healthy) or `1` (any `fail`).
+ */
+export async function runDoctorCommand(
+  options?: DoctorCommandOptions,
+): Promise<DoctorCommandResult> {
+  const cwd = options?.cwd ?? process.cwd()
+  const configPath = path.resolve(cwd, options?.configPath ?? DEFAULT_CONFIG_FILENAME)
+  const rootDir = path.dirname(configPath)
+  const secretsPath =
+    options?.secretsPath !== undefined
+      ? path.resolve(cwd, options.secretsPath)
+      : resolveDefaultSecretsPath(configPath)
+  const env = options?.env ?? process.env
+  const nodeVersion = options?.nodeVersion ?? process.versions.node
+  const platform = options?.platform ?? process.platform
+  const shouldFixPerms = options?.shouldFixPerms ?? false
+  const { writeStdout } = resolveCliOutputWriters(options)
+
+  const nodeItem = checkNodeRuntime(nodeVersion)
+  const configOutcome = await checkConfigAndSecrets(configPath, secretsPath, env)
+  const permsItem = await checkSecretFilePermissions(secretsPath, rootDir, platform, shouldFixPerms)
+  const dataDirItem = await checkDataDirectoryAccess(rootDir)
+  const portItem = await checkWebuiPort(configOutcome.config)
+  const dbItem = await checkDatabaseHealth(configOutcome.config, rootDir)
+
+  const items: readonly DoctorCheckItem[] = Object.freeze([
+    nodeItem,
+    configOutcome.item,
+    permsItem,
+    dataDirItem,
+    portItem,
+    dbItem,
+  ])
+  const ok = items.every((item) => item.severity !== DoctorSeverity.FAIL)
+  const report: DoctorReport = Object.freeze({
+    checkedAt: new Date().toISOString(),
+    nodeVersion: nodeVersion.replace(/^v/, ''),
+    ok,
+    items,
+  })
+
+  writeStdout(
+    options?.isJsonOutput
+      ? JSON.stringify(report, null, JSON_INDENT_SPACES)
+      : formatDoctorHumanReport(report),
+  )
+  return Object.freeze({
+    exitCode: ok ? ExitCode.OK : ExitCode.FATAL_STARTUP,
+    report,
+  })
+}

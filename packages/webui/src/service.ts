@@ -48,8 +48,6 @@ import {
   type ControlPlaneBotSummary,
   type ControlPlaneHealthSnapshot,
   type ControlPlaneServiceStatus,
-  type McpAppBundleMode,
-  type McpAppManifestEntry,
   type McpAppRegistration,
   type PublicAppOptions,
   type PublicAppWsUpgradeContext,
@@ -63,6 +61,12 @@ import { listPendingApprovalsSoft, registerApprovalsRpcRoutes } from './routes/a
 import { registerConfigRpcRoutes } from './routes/config.ts'
 import { registerDataExplorerRpcRoutes } from './routes/data-explorer.ts'
 import { registerDiagnosticsRpcRoutes } from './routes/diagnostics.ts'
+import {
+  buildMcpAppForbiddenResponse,
+  guardRawMcpAppsWireUrl,
+  McpAppsRegistry,
+  registerMcpAppsRpcRoutes,
+} from './routes/mcp-apps.ts'
 import type { BuiltinRpcRegistrationDeps } from './routes/shared.ts'
 import {
   createWebuiError,
@@ -91,14 +95,12 @@ const WEBUI_LIFECYCLE_EFFECT_LABEL = 'webui:control-plane'
 const DEFAULT_MAX_UPLOAD_BYTES = 20 * 1024 * 1024
 const DEFAULT_RPC_TIMEOUT_MS = 30_000
 const DEFAULT_CLIENT_BUILD_HASH = 'dev-local'
-const DEFAULT_MCP_ENTRY_HTML = 'index.html'
 const DEFAULT_SPA_ENTRY_HTML = 'index.html'
 const DEFAULT_BACKUP_RELATIVE_DIR = 'data/backups/config'
 const DEFAULT_BASELINE_LOGS_LIMIT = 200
 const DEFAULT_BASELINE_APPROVALS_LIMIT = 50
 const DEFAULT_HEALTH_ENTRIES_LIMIT = 500
 const MIN_OWNER_PASSWORD_LENGTH = 8
-const MCP_APP_CACHE_CONTROL = 'public, max-age=300'
 const SPA_IMMUTABLE_CACHE_CONTROL = 'public, max-age=31536000, immutable'
 const SPA_NO_CACHE_CONTROL = 'no-cache'
 const FRAME_ANCESTORS_NONE = "'none'"
@@ -261,12 +263,6 @@ interface RegisteredPublicApp {
   readonly onUpgrade?: (upgradeCtx: PublicAppWsUpgradeContext) => void | Promise<void>
   readonly frameAncestors?: readonly string[]
   readonly activeSockets: Set<Duplex>
-}
-
-interface RegisteredMcpApp {
-  readonly registration: McpAppRegistration
-  readonly entryHtml: string
-  readonly bundleMode: McpAppBundleMode
 }
 
 interface RegisteredRpcMethod {
@@ -434,36 +430,6 @@ function buildRewrittenSubRequest(
   return new Request(parsedUrl.toString(), init)
 }
 
-function buildMcpAppCspHeader(
-  pluginId: string,
-  bundleMode: McpAppBundleMode,
-  hostOrigin: string,
-): string {
-  if (bundleMode === 'esm') {
-    const assetOriginPrefix = `${hostOrigin}/apps/${pluginId}/`
-    return [
-      "default-src 'none'",
-      `script-src ${assetOriginPrefix}`,
-      `style-src 'unsafe-inline' ${assetOriginPrefix}`,
-      `img-src data: blob: ${assetOriginPrefix}`,
-      "connect-src 'none'",
-      "frame-ancestors 'self'",
-      "form-action 'none'",
-      "base-uri 'none'",
-    ].join('; ')
-  }
-  return [
-    "default-src 'none'",
-    "script-src 'unsafe-inline'",
-    "style-src 'unsafe-inline'",
-    'img-src data: blob:',
-    "connect-src 'none'",
-    "frame-ancestors 'self'",
-    "form-action 'none'",
-    "base-uri 'none'",
-  ].join('; ')
-}
-
 function resolveMimeType(filePath: string): string {
   const ext = path.extname(filePath).toLowerCase()
   return STATIC_MIME_BY_EXT[ext] ?? 'application/octet-stream'
@@ -559,8 +525,7 @@ export class WebuiServiceImpl extends Service implements WebuiService {
   private readonly extRoutes = new Map<string, RegisteredExtRoute>()
   private readonly publicApps = new Map<string, RegisteredPublicApp>()
   private readonly slots = new Map<string, WebuiSlotRegistration>()
-  private readonly mcpApps = new Map<string, RegisteredMcpApp>()
-  private readonly mcpAppsByPluginId = new Map<string, RegisteredMcpApp[]>()
+  private readonly mcpAppsRegistry: McpAppsRegistry
 
   private httpServer: ServerType | null = null
   private resolvedBoundAddress: WebuiBoundAddress | null = null
@@ -585,6 +550,7 @@ export class WebuiServiceImpl extends Service implements WebuiService {
     this.redactor = options?.redactor ?? createSecretRedactor()
     this.authManager = this.createAuthManager(ctx, this.options)
     this.wsGatewayInstance = this.createWsGateway(ctx, this.options)
+    this.mcpAppsRegistry = new McpAppsRegistry({ now: this.now })
     this.app = new Hono<{ Bindings: HttpBindings }>()
     this.installAllHttpRoutes()
   }
@@ -656,6 +622,11 @@ export class WebuiServiceImpl extends Service implements WebuiService {
     return this.wsGatewayInstance
   }
 
+  /** Isolated MCP Apps asset host and scoped one-time bridge token registry. */
+  get mcpApps(): McpAppsRegistry {
+    return this.mcpAppsRegistry
+  }
+
   /** Underlying Hono application (useful for direct in-process `fetch` testing). */
   get honoApp(): WebuiHonoApp {
     return this.app
@@ -701,6 +672,7 @@ export class WebuiServiceImpl extends Service implements WebuiService {
           disposeRpc()
         }
         await this.stopHttpServer()
+        this.mcpAppsRegistry.disposeAll()
         this.authManager.dispose()
       }
     }, WEBUI_LIFECYCLE_EFFECT_LABEL)
@@ -824,45 +796,16 @@ export class WebuiServiceImpl extends Service implements WebuiService {
 
   /** @inheritdoc */
   registerMcpApp(app: McpAppRegistration): Disposable {
-    if (!isValidPluginId(app.pluginId)) {
-      throw createWebuiError({
-        code: WebuiErrorCode.ROUTE_PATH_FORBIDDEN,
-        message: `Invalid pluginId "${app.pluginId}" for MCP App registration`,
-        httpStatus: WebuiHttpStatus.BAD_REQUEST,
-      })
+    const registered = this.mcpAppsRegistry.register(app)
+    try {
+      return this.attachCallerEffect(
+        `webui.registerMcpApp(${registered.appKey})`,
+        () => registered.unregister,
+      )
+    } catch (error: unknown) {
+      registered.unregister()
+      throw error
     }
-
-    const entryHtml = app.entryHtml ?? DEFAULT_MCP_ENTRY_HTML
-    const safeEntry = resolveSafeStaticAssetPath(app.assetDir, entryHtml)
-    if (safeEntry === null) {
-      throw createWebuiError({
-        code: WebuiErrorCode.ROUTE_PATH_FORBIDDEN,
-        message: `MCP App entryHtml "${entryHtml}" escapes assetDir`,
-        httpStatus: WebuiHttpStatus.FORBIDDEN,
-      })
-    }
-
-    const appKey = `${app.pluginId}:${app.appId}`
-    const registered: RegisteredMcpApp = {
-      registration: Object.freeze({ ...app, assetDir: path.resolve(app.assetDir) }),
-      entryHtml,
-      bundleMode: app.bundleMode ?? 'singlefile',
-    }
-
-    return this.attachCallerEffect(`webui.registerMcpApp(${appKey})`, () => {
-      this.mcpApps.set(appKey, registered)
-      const pluginApps = this.mcpAppsByPluginId.get(app.pluginId) ?? []
-      pluginApps.push(registered)
-      this.mcpAppsByPluginId.set(app.pluginId, pluginApps)
-      return () => {
-        this.mcpApps.delete(appKey)
-        const activeApps = this.mcpAppsByPluginId.get(app.pluginId)
-        if (activeApps === undefined) return
-        const remaining = activeApps.filter((item) => item !== registered)
-        if (remaining.length === 0) this.mcpAppsByPluginId.delete(app.pluginId)
-        else this.mcpAppsByPluginId.set(app.pluginId, remaining)
-      }
-    })
   }
 
   /** @inheritdoc */
@@ -892,15 +835,6 @@ export class WebuiServiceImpl extends Service implements WebuiService {
       })
     }
 
-    const mcpApps: McpAppManifestEntry[] = [...this.mcpApps.values()].map((item) => ({
-      pluginId: item.registration.pluginId,
-      appId: item.registration.appId,
-      title: item.registration.title,
-      entryUrl: `/apps/${item.registration.pluginId}/${item.entryHtml.replace(/^\/+/, '')}`,
-      allowedRpcs: item.registration.allowedRpcs,
-      assetHash: item.registration.assetHash,
-    }))
-
     return {
       apiVersion: 1,
       serverEpoch: this.epochId,
@@ -908,7 +842,7 @@ export class WebuiServiceImpl extends Service implements WebuiService {
       principalRole: role,
       methods,
       slots: [...this.slots.values()],
-      mcpApps,
+      mcpApps: [...this.mcpAppsRegistry.listManifestEntries()],
     }
   }
 
@@ -988,10 +922,16 @@ export class WebuiServiceImpl extends Service implements WebuiService {
       ...registerConfigRpcRoutes(deps),
       ...registerApprovalsRpcRoutes(deps),
       ...registerDataExplorerRpcRoutes(deps),
+      ...registerMcpAppsRpcRoutes(deps, this.mcpAppsRegistry),
     ]
   }
 
   private installAllHttpRoutes(): void {
+    this.app.use('*', async (c, next) => {
+      const blocked = guardRawMcpAppsWireUrl(c.env?.incoming?.url)
+      if (blocked !== null) return blocked
+      await next()
+    })
     this.registerHealthAndAuthRoutes()
     this.registerManifestAndRpcRoutes()
     this.registerExtensionAndStaticRoutes()
@@ -1045,7 +985,8 @@ export class WebuiServiceImpl extends Service implements WebuiService {
 
   private registerExtensionAndStaticRoutes(): void {
     this.app.all('/api/ext/*', (c) => this.handleExtRouteRequest(c))
-    this.app.get('/apps/:pluginId/*', (c) => this.handleMcpAppRequest(c))
+    this.app.all('/apps/:pluginId', (c) => this.handleMcpAppRequest(c))
+    this.app.all('/apps/:pluginId/*', (c) => this.handleMcpAppRequest(c))
     this.app.all('/overlay', (c) => this.handlePublicAppRequest(c))
     this.app.all('/overlay/*', (c) => this.handlePublicAppRequest(c))
     this.app.all('/public/*', (c) => this.handlePublicAppRequest(c))
@@ -1289,65 +1230,24 @@ export class WebuiServiceImpl extends Service implements WebuiService {
     return response
   }
 
-  private async handleMcpAppRequest(c: WebuiHonoContext): Promise<Response> {
-    const pluginId = c.req.param('pluginId')
-    const pluginApps = pluginId !== undefined ? this.mcpAppsByPluginId.get(pluginId) : undefined
-    if (pluginId === undefined || pluginApps === undefined || pluginApps.length === 0) {
-      return c.text('Not Found', WebuiHttpStatus.NOT_FOUND)
-    }
-
-    const prefix = `/apps/${pluginId}`
-    const pathname = new URL(c.req.url).pathname
-    const rawRelative = pathname.slice(prefix.length)
-    const resolved = await this.resolveMcpAppAsset(pluginApps, rawRelative)
-    if (resolved === 'forbidden') return c.text('Forbidden', WebuiHttpStatus.FORBIDDEN)
-    if (resolved === null) return c.text('Not Found', WebuiHttpStatus.NOT_FOUND)
-
+  private handleMcpAppRequest(c: WebuiHonoContext): Promise<Response> {
     const networkCtx = this.resolveHonoNetworkContext(c)
-    const hostOrigin = networkCtx.effectiveHost
-      ? `${networkCtx.isSecure ? 'https' : 'http'}://${networkCtx.effectiveHost}`
-      : new URL(c.req.url).origin
-    return new Response(new Uint8Array(resolved.bytes), {
-      status: WebuiHttpStatus.OK,
-      headers: {
-        'Content-Type': resolveMimeType(resolved.filePath),
-        'Access-Control-Allow-Origin': '*',
-        'Cross-Origin-Resource-Policy': 'cross-origin',
-        'X-Content-Type-Options': 'nosniff',
-        'Referrer-Policy': 'no-referrer',
-        'Content-Security-Policy': buildMcpAppCspHeader(
-          pluginId,
-          resolved.app.bundleMode,
-          hostOrigin,
-        ),
-        'Cache-Control': MCP_APP_CACHE_CONTROL,
-      },
-    })
-  }
-
-  private async resolveMcpAppAsset(
-    pluginApps: readonly RegisteredMcpApp[],
-    rawRelative: string,
-  ): Promise<
-    | { readonly app: RegisteredMcpApp; readonly filePath: string; readonly bytes: Buffer }
-    | 'forbidden'
-    | null
-  > {
-    let hasForbidden = false
-    for (const candidateApp of pluginApps) {
-      const relativeSubpath = rawRelative || `/${candidateApp.entryHtml}`
-      const safeFilePath = resolveSafeStaticAssetPath(
-        candidateApp.registration.assetDir,
-        relativeSubpath,
-      )
-      if (safeFilePath === null) {
-        hasForbidden = true
-        continue
-      }
-      const bytes = await readStaticFileIfRegular(safeFilePath)
-      if (bytes !== null) return { app: candidateApp, filePath: safeFilePath, bytes }
+    // Validate Host against DNS rebinding while keeping Origin: null valid for sandboxed iframes.
+    try {
+      this.authManager.assertOriginAndHost({ host: networkCtx.effectiveHost }, networkCtx, {
+        method: 'GET',
+        isWebSocketUpgrade: false,
+        hasSessionCookie: false,
+      })
+    } catch {
+      return Promise.resolve(buildMcpAppForbiddenResponse())
     }
-    return hasForbidden ? 'forbidden' : null
+    const hostOrigin = `${networkCtx.isSecure ? 'https' : 'http'}://${networkCtx.effectiveHost}`
+    return this.mcpAppsRegistry.handleHttpRequest(c.req.raw, {
+      pluginId: c.req.param('pluginId'),
+      rawIncomingUrl: c.env?.incoming?.url,
+      hostOrigin,
+    })
   }
 
   private async handleSpaFallbackRequest(c: WebuiHonoContext): Promise<Response> {

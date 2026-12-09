@@ -1,0 +1,445 @@
+#!/usr/bin/env node
+/**
+ * L4 Chaos Script: Concurrent Agent Turn AbortSignal Storm.
+ *
+ * Launches N concurrent Agent TurnMachine runs executing long-running tools and
+ * injects randomized mid-flight AbortSignals and tool timeouts, verifying:
+ * 1. 100% of aborted turns converge to a terminal state in < 1000ms;
+ * 2. Every committed `tool.call` is paired with a valid synthetic `tool.result`;
+ * 3. Zero leaked tool timers/handles and zero sessions stuck in `running`.
+ *
+ * Usage:
+ *   node tests/chaos/abort-storm.mjs [--turns 20] [--min-abort-ms 15] [--max-abort-ms 100] [--seed 20261208] [--json]
+ */
+
+import fs from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
+import {
+  AgentEventType,
+  AgentLoopConfigSchema,
+  BasicToolPipeline,
+  ContentBlockType,
+  createDurableInbox,
+  createSessionDbHandle,
+  createToolRegistry,
+  EventAppender,
+  FinishReason,
+  LlmService,
+  PromptComposer,
+  ToolApprovalPolicy,
+  ToolRiskLevel,
+  TurnMachine,
+  TurnPhase,
+} from '@elysia-ai/agent'
+import { AgentSessionStatus, DatabaseService } from '@elysia-ai/database'
+import {
+  createKernel,
+  ElysiaRootConfigSchema,
+  LogLevel,
+  RootChildGroup,
+  Service,
+  ShutdownReason,
+} from '@elysia-ai/kernel'
+import { z } from 'zod'
+
+const CLI_ARG_OFFSET = 2
+const DEFAULT_TURN_COUNT = 20
+const DEFAULT_MIN_ABORT_MS = 15
+const DEFAULT_MAX_ABORT_MS = 100
+const DEFAULT_PRNG_SEED = 20_261_208
+const MAX_CONVERGENCE_BUDGET_MS = 1_000
+const SIMULATED_LONG_TOOL_SLEEP_MS = 30_000
+const DEFAULT_TOOL_TIMEOUT_MS = 5_000
+const STREAM_CHUNK_DELAY_MS = 10
+const TEST_MODEL_ID = 'chaos/abort-v1'
+const TEST_PROVIDER_ID = 'chaos'
+const CONTEXT_WINDOW_TOKENS = 32_000
+const MAX_OUTPUT_TOKENS = 4_096
+const LCG_MULTIPLIER = 1_664_525
+const LCG_INCREMENT = 1_013_904_223
+const LCG_MODULUS = 0x1_0000_0000
+const POSITIVE_INT_PATTERN = /^[1-9]\d*$/
+const TEMP_DIR_PREFIX = 'elysia-chaos-abort-'
+const JSON_INDENT_SPACES = 2
+const EXIT_OK = 0
+const EXIT_FAIL = 1
+
+const TERMINAL_PHASES = new Set([TurnPhase.COMPLETED, TurnPhase.ABORTED, TurnPhase.ERROR])
+
+const CHAOS_PRINCIPAL = Object.freeze({
+  userId: 'chaos-user',
+  displayName: 'Chaos Operator',
+  role: 'member',
+  isAdmin: false,
+})
+
+class InlineChaosConfigService extends Service {
+  static provide = 'config'
+
+  constructor(ctx, dbFileUrl) {
+    super(ctx, 'config')
+    this.snapshotData = ElysiaRootConfigSchema.parse({
+      database: { url: dbFileUrl },
+      agent: { defaultModel: TEST_MODEL_ID },
+    })
+  }
+
+  getSnapshot() {
+    return { data: this.snapshotData }
+  }
+
+  listSecretKeys() {
+    return []
+  }
+
+  getSecret() {
+    return undefined
+  }
+}
+
+function readPositiveIntFlag(argv, index, flagName) {
+  const rawValue = argv[index + 1]
+  if (rawValue === undefined || !POSITIVE_INT_PATTERN.test(rawValue)) {
+    throw new Error(`Invalid value for ${flagName}: "${String(rawValue ?? '')}"`)
+  }
+  return Number(rawValue)
+}
+
+function parseAbortStormArgs(argv) {
+  let turnCount = DEFAULT_TURN_COUNT
+  let minAbortMs = DEFAULT_MIN_ABORT_MS
+  let maxAbortMs = DEFAULT_MAX_ABORT_MS
+  let seed = DEFAULT_PRNG_SEED
+  let isJsonOutput = false
+
+  for (let index = 0; index < argv.length; index += 1) {
+    const token = argv[index]
+    switch (token) {
+      case '--turns':
+        turnCount = readPositiveIntFlag(argv, index, token)
+        index += 1
+        break
+      case '--min-abort-ms':
+        minAbortMs = readPositiveIntFlag(argv, index, token)
+        index += 1
+        break
+      case '--max-abort-ms':
+        maxAbortMs = readPositiveIntFlag(argv, index, token)
+        index += 1
+        break
+      case '--seed':
+        seed = readPositiveIntFlag(argv, index, token)
+        index += 1
+        break
+      case '--json':
+        isJsonOutput = true
+        break
+      default:
+        throw new Error(`Unknown abort-storm option: "${token}"`)
+    }
+  }
+  return { turnCount, minAbortMs, maxAbortMs: Math.max(minAbortMs, maxAbortMs), seed, isJsonOutput }
+}
+
+function createSeededRandom(initialSeed) {
+  let state = initialSeed >>> 0
+  return () => {
+    state = (Math.imul(state, LCG_MULTIPLIER) + LCG_INCREMENT) >>> 0
+    return state / LCG_MODULUS
+  }
+}
+
+function registerChaosTools(registry, handleTracker) {
+  const createSlowExecutor = () => async (_input, runCtx) => {
+    handleTracker.activeCount += 1
+    try {
+      await new Promise((resolve, reject) => {
+        if (runCtx.signal.aborted) {
+          reject(runCtx.signal.reason)
+          return
+        }
+        const timerId = setTimeout(resolve, SIMULATED_LONG_TOOL_SLEEP_MS)
+        const onAbort = () => {
+          clearTimeout(timerId)
+          reject(runCtx.signal.reason)
+        }
+        runCtx.signal.addEventListener('abort', onAbort, { once: true })
+      })
+      return { ok: true, content: [{ type: ContentBlockType.TEXT, text: 'completed' }] }
+    } finally {
+      handleTracker.activeCount -= 1
+    }
+  }
+
+  registry.register({
+    name: 'chaos.slow_read',
+    description: 'Cancellable slow read tool',
+    inputSchema: z.object({ idx: z.number() }),
+    readOnly: true,
+    destructive: false,
+    concurrencySafe: true,
+    riskLevel: ToolRiskLevel.LOW,
+    requiredCapabilities: [],
+    needsApproval: ToolApprovalPolicy.NEVER,
+    execute: createSlowExecutor(),
+  })
+
+  registry.register({
+    name: 'chaos.slow_write',
+    description: 'Cancellable slow write tool',
+    inputSchema: z.object({ idx: z.number() }),
+    readOnly: false,
+    destructive: false,
+    concurrencySafe: false,
+    riskLevel: ToolRiskLevel.MEDIUM,
+    requiredCapabilities: [],
+    needsApproval: ToolApprovalPolicy.NEVER,
+    execute: createSlowExecutor(),
+  })
+}
+
+function buildChaosModelInfo() {
+  return {
+    id: TEST_MODEL_ID,
+    providerId: TEST_PROVIDER_ID,
+    displayName: 'Chaos Model',
+    capabilities: {
+      contextWindow: CONTEXT_WINDOW_TOKENS,
+      maxOutputTokens: MAX_OUTPUT_TOKENS,
+      supportsVision: false,
+      supportsTools: true,
+      supportsThinking: false,
+      supportsPromptCache: false,
+    },
+  }
+}
+
+function createChaosLlmProvider() {
+  let callCounter = 0
+  return {
+    id: TEST_PROVIDER_ID,
+    displayName: 'Chaos Abort Provider',
+    listModels: () => [buildChaosModelInfo()],
+    stream(request) {
+      const batchId = ++callCounter
+      return {
+        async *[Symbol.asyncIterator]() {
+          yield { type: 'message_start', model: TEST_MODEL_ID }
+          await new Promise((resolve) => setTimeout(resolve, STREAM_CHUNK_DELAY_MS))
+          if (request.signal?.aborted) {
+            throw request.signal.reason ?? new Error('stream aborted')
+          }
+          const tools = [
+            { id: `call-r-${String(batchId)}`, name: 'chaos.slow_read' },
+            { id: `call-w-${String(batchId)}`, name: 'chaos.slow_write' },
+          ]
+          for (const [idx, tool] of tools.entries()) {
+            yield {
+              type: 'block_start',
+              index: idx,
+              blockType: 'tool_use',
+              toolUseId: tool.id,
+              toolName: tool.name,
+            }
+            yield {
+              type: 'tool_input_delta',
+              index: idx,
+              partialJson: JSON.stringify({ idx: batchId }),
+            }
+            yield { type: 'block_stop', index: idx }
+          }
+          yield { type: 'message_stop', finishReason: FinishReason.TOOL_USE }
+        },
+      }
+    },
+  }
+}
+
+async function auditSessionEventClosure(appender, sessionIds) {
+  let totalToolCalls = 0
+  let orphanToolCallCount = 0
+  let stuckRunningSessionCount = 0
+
+  for (const sessionId of sessionIds) {
+    const session = await appender.getSession(sessionId)
+    if (session?.status !== AgentSessionStatus.IDLE) {
+      stuckRunningSessionCount += 1
+    }
+    const events = await appender.loadAllEvents(sessionId)
+    const callIds = new Set()
+    const resultIds = new Set()
+    for (const event of events) {
+      const toolCallId = event.payload.toolCallId
+      if (typeof toolCallId !== 'string') continue
+      if (event.type === AgentEventType.TOOL_CALL) callIds.add(toolCallId)
+      if (event.type === AgentEventType.TOOL_RESULT) resultIds.add(toolCallId)
+    }
+    totalToolCalls += callIds.size
+    for (const callId of callIds) {
+      if (!resultIds.has(callId)) orphanToolCallCount += 1
+    }
+  }
+  return { totalToolCalls, orphanToolCallCount, stuckRunningSessionCount }
+}
+
+async function executeAbortedTurn(harness, sessionId, turnIdx, abortDelayMs) {
+  const controller = new AbortController()
+  let abortedAtMs = 0
+  const abortTimer = setTimeout(() => {
+    abortedAtMs = performance.now()
+    controller.abort(`chaos_abort_turn_${String(turnIdx)}`)
+  }, abortDelayMs)
+
+  const machine = new TurnMachine({
+    ctx: harness.kernel.root,
+    llm: harness.kernel.root.llm,
+    appender: harness.appender,
+    inbox: harness.inbox,
+    registry: harness.registry,
+    pipeline: harness.pipeline,
+    promptComposer: harness.promptComposer,
+    config: AgentLoopConfigSchema.parse({ defaultModel: TEST_MODEL_ID }),
+    sessionId,
+    turnId: `chaos-turn-${String(turnIdx)}`,
+    modelId: TEST_MODEL_ID,
+    initialContent: [{ type: ContentBlockType.TEXT, text: `Abort storm turn ${String(turnIdx)}` }],
+    principal: CHAOS_PRINCIPAL,
+    signal: controller.signal,
+  })
+
+  try {
+    const outcome = await machine.run()
+    const finishedAtMs = performance.now()
+    const convergenceMs = abortedAtMs > 0 ? Math.max(0, Math.round(finishedAtMs - abortedAtMs)) : 0
+    return {
+      finalPhase: outcome.finalPhase,
+      isTerminal: TERMINAL_PHASES.has(outcome.finalPhase),
+      convergenceMs,
+    }
+  } finally {
+    clearTimeout(abortTimer)
+  }
+}
+
+async function createStormSessions(appender, turnCount) {
+  const sessionIds = []
+  for (let idx = 0; idx < turnCount; idx += 1) {
+    const session = await appender.createSession({
+      conversationKey: `chaos:abort:${String(idx)}`,
+      platform: 'chaos',
+      botId: 'bot1',
+      channelId: `ch:${String(idx)}`,
+      modelId: TEST_MODEL_ID,
+    })
+    sessionIds.push(session.id)
+  }
+  return sessionIds
+}
+
+async function mountAbortStormHarness(tempDir, dbPath, handleTracker) {
+  const kernel = createKernel({
+    rootDir: tempDir,
+    logLevel: LogLevel.ERROR,
+    logDestination: { write() {} },
+  })
+  await kernel.mountRootChild(
+    RootChildGroup.CONTROL_PLANE,
+    InlineChaosConfigService,
+    `file:${dbPath}`,
+  )
+  await kernel.mountRootChild(RootChildGroup.DATABASE, DatabaseService, { baseDir: tempDir })
+  await kernel.mountRootChild(RootChildGroup.BUSINESS, LlmService, { defaultMaxRetries: 0 })
+  kernel.root.llm.registerProvider(createChaosLlmProvider())
+
+  const appender = new EventAppender({
+    db: createSessionDbHandle(kernel.root.db.kysely),
+    ctx: kernel.root,
+  })
+  const inbox = createDurableInbox({ appender })
+  const registry = createToolRegistry()
+  registerChaosTools(registry, handleTracker)
+  const pipeline = new BasicToolPipeline(kernel.root, registry, {
+    defaultToolTimeoutMs: DEFAULT_TOOL_TIMEOUT_MS,
+  })
+  const promptComposer = new PromptComposer()
+  return { kernel, appender, inbox, registry, pipeline, promptComposer }
+}
+
+/**
+ * Execute the concurrent Agent Turn AbortSignal storm chaos scenario.
+ *
+ * @param {{ turnCount?: number; minAbortMs?: number; maxAbortMs?: number; seed?: number }} [options]
+ * @returns {Promise<Record<string, unknown>>} Structured chaos verification report.
+ */
+export async function runAbortStormChaos(options = {}) {
+  const turnCount = options.turnCount ?? DEFAULT_TURN_COUNT
+  const minAbortMs = options.minAbortMs ?? DEFAULT_MIN_ABORT_MS
+  const maxAbortMs = Math.max(minAbortMs, options.maxAbortMs ?? DEFAULT_MAX_ABORT_MS)
+  const seed = options.seed ?? DEFAULT_PRNG_SEED
+  const nextRand = createSeededRandom(seed)
+  const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), TEMP_DIR_PREFIX))
+  const dbPath = path.join(tempDir, 'abort-storm.db')
+  const handleTracker = { activeCount: 0 }
+  const harness = await mountAbortStormHarness(tempDir, dbPath, handleTracker)
+
+  try {
+    const sessionIds = await createStormSessions(harness.appender, turnCount)
+    const turnResults = await Promise.all(
+      sessionIds.map((sessionId, idx) => {
+        const delayMs = minAbortMs + Math.floor(nextRand() * (maxAbortMs - minAbortMs + 1))
+        return executeAbortedTurn(harness, sessionId, idx, delayMs)
+      }),
+    )
+
+    const maxConvergenceMs = Math.max(0, ...turnResults.map((item) => item.convergenceMs))
+    const isAllConvergedInTime = turnResults.every(
+      (item) => item.isTerminal && item.convergenceMs < MAX_CONVERGENCE_BUDGET_MS,
+    )
+    const closure = await auditSessionEventClosure(harness.appender, sessionIds)
+    await harness.appender.flushAndClose()
+
+    const isPassed =
+      isAllConvergedInTime &&
+      closure.orphanToolCallCount === 0 &&
+      closure.stuckRunningSessionCount === 0 &&
+      handleTracker.activeCount === 0
+
+    return {
+      scenario: 'abort-storm',
+      isPassed,
+      turnCount,
+      seed,
+      maxConvergenceMs,
+      convergenceBudgetMs: MAX_CONVERGENCE_BUDGET_MS,
+      totalToolCalls: closure.totalToolCalls,
+      orphanToolCallCount: closure.orphanToolCallCount,
+      stuckRunningSessionCount: closure.stuckRunningSessionCount,
+      leakedHandleCount: handleTracker.activeCount,
+    }
+  } finally {
+    await harness.kernel.shutdown({ reason: ShutdownReason.MANUAL, exitCode: EXIT_OK })
+    await fs.rm(tempDir, { recursive: true, force: true })
+  }
+}
+
+function isDirectEntry() {
+  const entry = process.argv[1]
+  return entry !== undefined && path.resolve(entry) === path.resolve(fileURLToPath(import.meta.url))
+}
+
+if (isDirectEntry()) {
+  try {
+    const parsed = parseAbortStormArgs(process.argv.slice(CLI_ARG_OFFSET))
+    const report = await runAbortStormChaos(parsed)
+    const output = parsed.isJsonOutput
+      ? JSON.stringify(report, null, JSON_INDENT_SPACES)
+      : `[abort-storm] passed=${String(report.isPassed)} turns=${String(report.turnCount)} maxConvergence=${String(report.maxConvergenceMs)}ms orphanToolCalls=${String(report.orphanToolCallCount)} leakedHandles=${String(report.leakedHandleCount)}`
+    process.stdout.write(`${output}\n`)
+    process.exitCode = report.isPassed ? EXIT_OK : EXIT_FAIL
+  } catch (error) {
+    process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`)
+    process.exitCode = EXIT_FAIL
+  }
+}

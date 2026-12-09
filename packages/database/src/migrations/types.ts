@@ -147,6 +147,8 @@ export interface AppliedMigrationRecord {
 export interface MigrationRunReport {
   readonly scope: string
   readonly backupPath: string | null
+  /** Logical backup advisory emitted on PostgreSQL when SQLite `VACUUM INTO` is skipped. */
+  readonly backupNotice?: string
   readonly applied: readonly string[]
   readonly skipped: readonly string[]
 }

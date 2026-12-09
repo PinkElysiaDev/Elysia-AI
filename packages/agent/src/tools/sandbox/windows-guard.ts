@@ -1,0 +1,700 @@
+import path from 'node:path'
+import {
+  assertSandboxProbeAvailable,
+  buildSanitizedSandboxEnv,
+  createSandboxError,
+  DEFAULT_SANDBOX_DENIED_PATHS,
+  DEFAULT_SANDBOX_ENV_ALLOWLIST,
+  DEFAULT_SANDBOX_FS_ADAPTER,
+  DEFAULT_SANDBOX_MAX_OUTPUT_BYTES,
+  defaultSandboxSpawn,
+  hasWindowsAlternateDataStream,
+  hasWindowsUncOrDevicePrefix,
+  isPathInsideDeniedPaths,
+  isPathWithinRoot,
+  resolvePathThroughDeepestAncestor,
+  resolveValidatedSandboxPaths,
+  SandboxProcessTracker,
+  type ValidatedSandboxPaths,
+  validateSandboxExecRequest,
+} from './shared.ts'
+import {
+  type SandboxBackend,
+  SandboxBackendId,
+  SandboxErrorCode,
+  type SandboxExecRequest,
+  type SandboxExecResult,
+  type SandboxFsAdapter,
+  SandboxMode,
+  type SandboxProbeResult,
+  type SandboxSpawnFn,
+} from './types.ts'
+
+const WINDOWS_PLATFORM: NodeJS.Platform = 'win32'
+const OPTION_ASSIGNMENT_CHAR = '='
+const OPTION_PREFIX_CHAR = '-'
+const DOUBLE_DASH_SEPARATOR = '--'
+const VALUE_OPTION_SKIP_STEP = 2
+const SHORT_OPTION_PREFIX_LENGTH = 2
+
+const SHORT_DRIVE_OPTION_PATTERN = /^-[A-Za-z]([A-Za-z]:[\\/].*)$/
+const FLAG_DELIMITER_VALUE_PATTERN = /^--?[A-Za-z][A-Za-z0-9_-]*[:=](.+)$/
+const SLASH_OPTION_VALUE_PATTERN = /^\/[A-Za-z][A-Za-z0-9_-]*[:=](.+)$/
+const SHORT_ATTACHED_OPTION_PATTERN = /^-[A-Za-z](.+)$/
+
+/** Explicit capability limitations reported by {@link WindowsGuardSandboxBackend.probe}. */
+export const WINDOWS_GUARD_LIMITATIONS: readonly string[] = Object.freeze([
+  'No OS kernel mount or network namespace isolation on Windows without AppContainer/Job Object driver',
+  'Enforces realpath/NTFS junction workspace containment, env allowlist stripping, shell:false direct argv, and static read-only command blocking',
+])
+
+const SUPPORTED_WINDOWS_MODES: readonly SandboxMode[] = Object.freeze([
+  SandboxMode.OFF,
+  SandboxMode.READ_ONLY,
+  SandboxMode.WORKSPACE_WRITE,
+])
+
+const WINDOWS_EXECUTABLE_EXTENSIONS: readonly string[] = Object.freeze([
+  '.exe',
+  '.cmd',
+  '.bat',
+  '.com',
+  '.ps1',
+])
+
+const SHELL_INJECTION_COMMAND_PATTERN = /[&|;><`\r\n\0]/
+const SHELL_OPERATOR_ARG_PATTERN = /(?:&&|\|\||>>|>|<|\||\$\(|`)/
+const WINDOWS_PATH_LIKE_PATTERN = /(?:[\\/]|^[A-Za-z]:|\.\.)/
+const URL_SCHEME_PATTERN = /^[a-z][a-z0-9+.-]*:\/\//i
+const WINDOWS_ARG_ADS_PATTERN = /(?:^|[\\/])[^\\/:\s"'{}[\]()]+(?::[^\\/:\s"'{}[\]()]+)+$/
+
+const WINDOWS_PRIVILEGED_COMMANDS = new Set<string>([
+  'runas',
+  'gsudo',
+  'sudo',
+  'icacls',
+  'takeown',
+  'cacls',
+  'reg',
+  'regedit',
+  'regsvr32',
+  'bcdedit',
+  'diskpart',
+  'format',
+  'netsh',
+  'sc',
+  'schtasks',
+  'wmic',
+  'certutil',
+  'bitsadmin',
+  'mshta',
+  'cscript',
+  'wscript',
+  'rundll32',
+])
+
+const WINDOWS_SHELL_INTERPRETERS = new Set<string>([
+  'cmd',
+  'powershell',
+  'pwsh',
+  'bash',
+  'sh',
+  'wsl',
+])
+
+const WINDOWS_READONLY_WRITE_COMMANDS = new Set<string>([
+  'del',
+  'erase',
+  'rm',
+  'rmdir',
+  'rd',
+  'mkdir',
+  'md',
+  'move',
+  'mv',
+  'ren',
+  'rename',
+  'copy',
+  'cp',
+  'xcopy',
+  'robocopy',
+  'attrib',
+  'mklink',
+  'fsutil',
+  'touch',
+  'tee',
+  'truncate',
+  'dd',
+  'chmod',
+  'chown',
+  'setx',
+])
+
+const WINDOWS_NETWORK_COMMANDS = new Set<string>([
+  'curl',
+  'wget',
+  'ssh',
+  'scp',
+  'sftp',
+  'ftp',
+  'tftp',
+  'nc',
+  'ncat',
+  'netcat',
+  'telnet',
+  'invoke-webrequest',
+  'invoke-restmethod',
+])
+
+const GIT_COMMAND = 'git'
+const GIT_READONLY_FORBIDDEN_FLAGS = new Set<string>([
+  '-c',
+  '--config-env',
+  '--exec-path',
+  '--upload-pack',
+  '--receive-pack',
+])
+const GIT_OPTIONS_WITH_VALUE = new Set<string>([
+  '-C',
+  '--git-dir',
+  '--work-tree',
+  '--namespace',
+  '--super-prefix',
+  '--list-cmds',
+])
+const GIT_READONLY_SUBCOMMANDS = new Set<string>([
+  'blame',
+  'cat-file',
+  'check-ignore',
+  'describe',
+  'diff',
+  'grep',
+  'log',
+  'ls-files',
+  'ls-tree',
+  'merge-base',
+  'rev-list',
+  'rev-parse',
+  'shortlog',
+  'show',
+  'status',
+  'version',
+])
+
+const PACKAGE_MANAGER_COMMANDS = new Set<string>(['npm', 'pnpm', 'yarn'])
+const PACKAGE_MANAGER_OPTIONS_WITH_VALUE = new Set<string>([
+  '-C',
+  '-w',
+  '--cache',
+  '--cwd',
+  '--dir',
+  '--filter',
+  '--prefix',
+  '--registry',
+  '--userconfig',
+  '--workspace',
+])
+const PACKAGE_MANAGER_READONLY_SUBCOMMANDS = new Set<string>([
+  'audit',
+  'bin',
+  'explain',
+  'info',
+  'licenses',
+  'list',
+  'ls',
+  'outdated',
+  'ping',
+  'prefix',
+  'root',
+  'show',
+  'version',
+  'view',
+  'whoami',
+  'why',
+])
+
+const SAFE_INFO_ONLY_FLAGS = new Set<string>(['-v', '-V', '--version', '-h', '--help'])
+
+const POWERSHELL_ENCODED_FLAGS = new Set<string>(['-encodedcommand', '-enc', '-ec', '-e'])
+
+/**
+ * Construction options for {@link WindowsGuardSandboxBackend}.
+ */
+export interface WindowsGuardSandboxOptions {
+  /** Default workspace root directory when omitted on individual requests. */
+  readonly workspaceRoot?: string
+  /** Default network access policy (defaults to `false`). */
+  readonly isNetworkAllowed?: boolean
+  /**
+   * When `true`, fail closed with `TOOL_SANDBOX_UNAVAILABLE` because Windows Guard
+   * does not provide OS kernel namespace isolation (`hasKernelIsolation: false`).
+   */
+  readonly isStrictKernelIsolationRequired?: boolean
+  /** Default denied host paths blocked for working directories and command arguments. */
+  readonly deniedPaths?: readonly string[]
+  /** Custom allowlist of environment variable names preserved for child processes. */
+  readonly envAllowlist?: readonly string[]
+  /** Injectable platform override for deterministic cross-platform tests. */
+  readonly platform?: NodeJS.Platform
+  /** Injectable process spawn factory enforcing `shell: false`. */
+  readonly spawnFn?: SandboxSpawnFn
+  /** Injectable filesystem adapter supporting realpath/junction resolution tests. */
+  readonly fsAdapter?: SandboxFsAdapter
+}
+
+/**
+ * Normalize a Windows executable name or path to its lowercase stem without `.exe`/`.cmd`/`.bat`.
+ *
+ * @param command - Raw command token or absolute Windows executable path.
+ * @returns Lowercase normalized command stem (e.g. `'C:\\Windows\\System32\\CMD.EXE'` → `'cmd'`).
+ */
+export function normalizeWindowsCommandName(command: string): string {
+  const baseName = path.win32.basename(command.trim()).toLowerCase()
+  for (const ext of WINDOWS_EXECUTABLE_EXTENSIONS) {
+    if (baseName.endsWith(ext)) {
+      return baseName.slice(0, -ext.length)
+    }
+  }
+  return baseName
+}
+
+function isOptionWithValue(arg: string, optionsWithValue: ReadonlySet<string>): boolean {
+  if (optionsWithValue.has(arg)) return true
+  return arg.startsWith(DOUBLE_DASH_SEPARATOR) && optionsWithValue.has(arg.toLowerCase())
+}
+
+function extractSubcommandAfterGlobalOptions(
+  args: readonly string[],
+  optionsWithValue: ReadonlySet<string>,
+): string | undefined {
+  let index = 0
+  while (index < args.length) {
+    const raw = args[index]?.trim() ?? ''
+    if (raw === DOUBLE_DASH_SEPARATOR) {
+      return args[index + 1]?.trim().toLowerCase()
+    }
+    if (isOptionWithValue(raw, optionsWithValue)) {
+      index += VALUE_OPTION_SKIP_STEP
+      continue
+    }
+    if (raw.startsWith(OPTION_PREFIX_CHAR)) {
+      index += 1
+      continue
+    }
+    return raw.toLowerCase()
+  }
+  return undefined
+}
+
+function hasForbiddenGitReadOnlyFlag(args: readonly string[]): boolean {
+  for (const rawArg of args) {
+    const trimmed = rawArg.trim()
+    if (trimmed === DOUBLE_DASH_SEPARATOR) return false
+    const eqIndex = trimmed.indexOf(OPTION_ASSIGNMENT_CHAR)
+    const flagPart = eqIndex >= 0 ? trimmed.slice(0, eqIndex) : trimmed
+    if (
+      GIT_READONLY_FORBIDDEN_FLAGS.has(flagPart) ||
+      (flagPart.startsWith(DOUBLE_DASH_SEPARATOR) &&
+        GIT_READONLY_FORBIDDEN_FLAGS.has(flagPart.toLowerCase())) ||
+      (flagPart.startsWith('-c') && flagPart.length > SHORT_OPTION_PREFIX_LENGTH)
+    ) {
+      return true
+    }
+  }
+  return false
+}
+
+function isInfoOnlyInvocation(args: readonly string[]): boolean {
+  return args.length > 0 && args.every((arg) => SAFE_INFO_ONLY_FLAGS.has(arg.trim()))
+}
+
+function assertReadOnlySubcommandAllowlisted(
+  normalizedCommand: string,
+  args: readonly string[],
+  optionsWithValue: ReadonlySet<string>,
+  allowedSubcommands: ReadonlySet<string>,
+): void {
+  if (isInfoOnlyInvocation(args)) return
+  const subcommand = extractSubcommandAfterGlobalOptions(args, optionsWithValue)
+  if (subcommand === undefined || !allowedSubcommands.has(subcommand)) {
+    throw createSandboxError(
+      SandboxErrorCode.POLICY_VIOLATION,
+      `Windows read-only sandbox blocked non-readonly subcommand "${normalizedCommand} ${subcommand ?? '<none>'}"`,
+      { details: { command: normalizedCommand, subcommand, mode: SandboxMode.READ_ONLY } },
+    )
+  }
+}
+
+function assertReadOnlyWindowsPolicy(normalizedCommand: string, args: readonly string[]): void {
+  if (
+    WINDOWS_SHELL_INTERPRETERS.has(normalizedCommand) ||
+    WINDOWS_READONLY_WRITE_COMMANDS.has(normalizedCommand)
+  ) {
+    throw createSandboxError(
+      SandboxErrorCode.POLICY_VIOLATION,
+      `Windows read-only sandbox blocked write or shell command "${normalizedCommand}"`,
+      { details: { command: normalizedCommand, mode: SandboxMode.READ_ONLY } },
+    )
+  }
+
+  if (normalizedCommand === GIT_COMMAND) {
+    if (hasForbiddenGitReadOnlyFlag(args)) {
+      throw createSandboxError(
+        SandboxErrorCode.POLICY_VIOLATION,
+        'Windows read-only sandbox blocked git config/exec-path override flags',
+        { details: { command: normalizedCommand, mode: SandboxMode.READ_ONLY } },
+      )
+    }
+    assertReadOnlySubcommandAllowlisted(
+      normalizedCommand,
+      args,
+      GIT_OPTIONS_WITH_VALUE,
+      GIT_READONLY_SUBCOMMANDS,
+    )
+  } else if (PACKAGE_MANAGER_COMMANDS.has(normalizedCommand)) {
+    assertReadOnlySubcommandAllowlisted(
+      normalizedCommand,
+      args,
+      PACKAGE_MANAGER_OPTIONS_WITH_VALUE,
+      PACKAGE_MANAGER_READONLY_SUBCOMMANDS,
+    )
+  }
+
+  for (const arg of args) {
+    if (SHELL_OPERATOR_ARG_PATTERN.test(arg)) {
+      throw createSandboxError(
+        SandboxErrorCode.POLICY_VIOLATION,
+        `Windows read-only sandbox blocked shell redirection or chaining operator in argument "${arg}"`,
+        { details: { command: normalizedCommand, arg } },
+      )
+    }
+  }
+}
+
+/**
+ * Statically verify that a Windows command and argument vector comply with `read-only` or
+ * `workspace-write` guard rules (blocking shell injection, privilege escalation, encoded
+ * PowerShell payloads, unauthorized network binaries, and read-only mutations).
+ *
+ * @param params - Command, argument array, active mode, and network flag.
+ * @throws {ElysiaError} With `TOOL_SANDBOX_POLICY_VIOLATION` on any policy breach.
+ */
+export function assertWindowsCommandAllowed(params: {
+  readonly command: string
+  readonly args: readonly string[]
+  readonly mode: Exclude<SandboxMode, typeof SandboxMode.OFF>
+  readonly isNetworkAllowed: boolean
+}): void {
+  if (SHELL_INJECTION_COMMAND_PATTERN.test(params.command)) {
+    throw createSandboxError(
+      SandboxErrorCode.POLICY_VIOLATION,
+      `Windows sandbox rejected command containing shell metacharacters: "${params.command}"`,
+      { details: { command: params.command } },
+    )
+  }
+
+  const normalizedCommand = normalizeWindowsCommandName(params.command)
+  if (WINDOWS_PRIVILEGED_COMMANDS.has(normalizedCommand)) {
+    throw createSandboxError(
+      SandboxErrorCode.POLICY_VIOLATION,
+      `Windows sandbox blocked privileged system command "${normalizedCommand}"`,
+      { details: { command: normalizedCommand } },
+    )
+  }
+  if (!params.isNetworkAllowed && WINDOWS_NETWORK_COMMANDS.has(normalizedCommand)) {
+    throw createSandboxError(
+      SandboxErrorCode.POLICY_VIOLATION,
+      `Windows sandbox blocked network command "${normalizedCommand}" while network is disabled`,
+      { details: { command: normalizedCommand } },
+    )
+  }
+
+  for (const arg of params.args) {
+    if (POWERSHELL_ENCODED_FLAGS.has(arg.trim().toLowerCase())) {
+      throw createSandboxError(
+        SandboxErrorCode.POLICY_VIOLATION,
+        `Windows sandbox blocked obfuscated encoded command flag "${arg}"`,
+        { details: { command: normalizedCommand, arg } },
+      )
+    }
+  }
+
+  if (params.mode === SandboxMode.READ_ONLY) {
+    assertReadOnlyWindowsPolicy(normalizedCommand, params.args)
+  }
+}
+
+function extractPathCandidateFromArg(rawArg: string): string | null {
+  const trimmed = rawArg.trim()
+  if (trimmed.length === 0) return null
+  if (!trimmed.startsWith(OPTION_PREFIX_CHAR)) {
+    const slashMatch = SLASH_OPTION_VALUE_PATTERN.exec(trimmed)
+    return slashMatch?.[1]?.trim() || trimmed
+  }
+
+  const shortDriveMatch = SHORT_DRIVE_OPTION_PATTERN.exec(trimmed)
+  if (shortDriveMatch?.[1]) {
+    return shortDriveMatch[1].trim()
+  }
+  const delimitedMatch = FLAG_DELIMITER_VALUE_PATTERN.exec(trimmed)
+  if (delimitedMatch?.[1]) {
+    const value = delimitedMatch[1].trim()
+    return value.length > 0 ? value : null
+  }
+  if (!trimmed.startsWith(DOUBLE_DASH_SEPARATOR)) {
+    const shortMatch = SHORT_ATTACHED_OPTION_PATTERN.exec(trimmed)
+    if (shortMatch?.[1]) {
+      const value = shortMatch[1].trim()
+      return value.length > 0 ? value : null
+    }
+  }
+  return null
+}
+
+function hasWindowsArgAlternateDataStream(candidate: string): boolean {
+  if (URL_SCHEME_PATTERN.test(candidate)) return false
+  return hasWindowsAlternateDataStream(candidate) && WINDOWS_ARG_ADS_PATTERN.test(candidate)
+}
+
+function assertCanonicalWindowsPathSafe(
+  candidate: string,
+  canonicalPath: string,
+  validatedPaths: ValidatedSandboxPaths,
+): void {
+  if (!isPathWithinRoot(canonicalPath, validatedPaths.resolvedWorkspaceRoot, WINDOWS_PLATFORM)) {
+    throw createSandboxError(
+      SandboxErrorCode.PATH_VIOLATION,
+      `Windows sandbox argument "${candidate}" resolves outside workspaceRoot "${validatedPaths.resolvedWorkspaceRoot}"`,
+      {
+        details: {
+          candidate,
+          canonicalPath,
+          workspaceRoot: validatedPaths.resolvedWorkspaceRoot,
+        },
+      },
+    )
+  }
+  if (
+    isPathInsideDeniedPaths(canonicalPath, validatedPaths.resolvedDeniedPaths, WINDOWS_PLATFORM)
+  ) {
+    throw createSandboxError(
+      SandboxErrorCode.PATH_VIOLATION,
+      `Windows sandbox argument "${candidate}" targets a denied host path`,
+      { details: { candidate, canonicalPath } },
+    )
+  }
+}
+
+async function validateSingleWindowsArgPath(
+  candidate: string,
+  validatedPaths: ValidatedSandboxPaths,
+  fsAdapter: SandboxFsAdapter,
+): Promise<void> {
+  if (hasWindowsUncOrDevicePrefix(candidate) || hasWindowsArgAlternateDataStream(candidate)) {
+    throw createSandboxError(
+      SandboxErrorCode.PATH_VIOLATION,
+      `Windows sandbox rejected UNC/device prefix or NTFS alternate data stream argument "${candidate}"`,
+      { details: { candidate } },
+    )
+  }
+
+  if (WINDOWS_PATH_LIKE_PATTERN.test(candidate)) {
+    const logicalPath = path.win32.isAbsolute(candidate)
+      ? path.win32.normalize(candidate)
+      : path.win32.resolve(validatedPaths.resolvedCwd, candidate)
+    const canonicalPath = await resolvePathThroughDeepestAncestor(
+      logicalPath,
+      fsAdapter,
+      WINDOWS_PLATFORM,
+    )
+    assertCanonicalWindowsPathSafe(candidate, canonicalPath, validatedPaths)
+    return
+  }
+
+  // Probe bare tokens inside cwd so a symlink or NTFS junction named without separators cannot escape.
+  let bareCanonical: string
+  try {
+    bareCanonical = await fsAdapter.realpath(
+      path.win32.resolve(validatedPaths.resolvedCwd, candidate),
+    )
+  } catch {
+    return
+  }
+  assertCanonicalWindowsPathSafe(candidate, bareCanonical, validatedPaths)
+}
+
+/**
+ * Inspect path-like command arguments to block relative traversal (`..`), cross-drive paths,
+ * NTFS symbolic links / junctions escaping `workspaceRoot`, ADS streams, and denied paths.
+ *
+ * @param args - Positional arguments passed to the target executable.
+ * @param validatedPaths - Canonical workspace root, cwd, and denied paths.
+ * @param fsAdapter - Filesystem adapter used to expand symlinks and NTFS junctions.
+ */
+export async function validateWindowsArgumentPaths(
+  args: readonly string[],
+  validatedPaths: ValidatedSandboxPaths,
+  fsAdapter: SandboxFsAdapter,
+): Promise<void> {
+  for (const rawArg of args) {
+    const candidate = extractPathCandidateFromArg(rawArg)
+    if (candidate === null) continue
+    await validateSingleWindowsArgPath(candidate, validatedPaths, fsAdapter)
+  }
+}
+
+/**
+ * Windows guarded sandbox backend providing realpath/NTFS junction containment, strict
+ * environment allowlist stripping, `shell: false` direct argv invocation, and static
+ * command/read-only analysis while explicitly reporting its non-kernel capability boundary.
+ */
+export class WindowsGuardSandboxBackend implements SandboxBackend {
+  /** Stable backend identifier (`'windows-guard'`). */
+  readonly id = SandboxBackendId.WINDOWS_GUARD
+
+  readonly #workspaceRoot: string | undefined
+  readonly #isNetworkAllowed: boolean
+  readonly #isStrictKernelIsolationRequired: boolean
+  readonly #deniedPaths: readonly string[]
+  readonly #envAllowlist: readonly string[]
+  readonly #platform: NodeJS.Platform
+  readonly #fsAdapter: SandboxFsAdapter
+  readonly #tracker: SandboxProcessTracker
+
+  /**
+   * Construct a {@link WindowsGuardSandboxBackend}.
+   *
+   * @param options - Optional workspace root, strict kernel-isolation policy, and test seams.
+   */
+  constructor(options?: WindowsGuardSandboxOptions) {
+    const spawnFn = options?.spawnFn ?? defaultSandboxSpawn
+    this.#workspaceRoot = options?.workspaceRoot
+    this.#isNetworkAllowed = options?.isNetworkAllowed ?? false
+    this.#isStrictKernelIsolationRequired = options?.isStrictKernelIsolationRequired ?? false
+    this.#deniedPaths = options?.deniedPaths ?? DEFAULT_SANDBOX_DENIED_PATHS
+    this.#envAllowlist = options?.envAllowlist ?? DEFAULT_SANDBOX_ENV_ALLOWLIST
+    this.#platform = options?.platform ?? process.platform
+    this.#fsAdapter = options?.fsAdapter ?? DEFAULT_SANDBOX_FS_ADAPTER
+    this.#tracker = new SandboxProcessTracker(spawnFn)
+  }
+
+  /**
+   * Return `true` when running on Windows and strict kernel-only isolation is not demanded.
+   */
+  async isAvailable(): Promise<boolean> {
+    const result = await this.probe()
+    return result.isAvailable
+  }
+
+  /**
+   * Report host Windows guard readiness and explicit non-kernel capability limitations.
+   *
+   * @returns Detailed {@link SandboxProbeResult} with `hasKernelIsolation: false`.
+   */
+  async probe(): Promise<SandboxProbeResult> {
+    if (this.#platform !== WINDOWS_PLATFORM) {
+      return Object.freeze({
+        backendId: this.id,
+        platform: this.#platform,
+        isAvailable: false,
+        hasKernelIsolation: false,
+        supportedModes: Object.freeze([]),
+        limitations: WINDOWS_GUARD_LIMITATIONS,
+        reason: `Windows guard sandbox requires win32; host platform is "${this.#platform}"`,
+      })
+    }
+
+    if (this.#isStrictKernelIsolationRequired) {
+      return Object.freeze({
+        backendId: this.id,
+        platform: this.#platform,
+        isAvailable: false,
+        hasKernelIsolation: false,
+        supportedModes: Object.freeze([]),
+        limitations: WINDOWS_GUARD_LIMITATIONS,
+        reason:
+          'Windows host lacks full OS kernel sandbox isolation and strict kernel isolation is required',
+      })
+    }
+
+    return Object.freeze({
+      backendId: this.id,
+      platform: this.#platform,
+      isAvailable: true,
+      hasKernelIsolation: false,
+      supportedModes: SUPPORTED_WINDOWS_MODES,
+      limitations: WINDOWS_GUARD_LIMITATIONS,
+    })
+  }
+
+  /**
+   * Execute a command with `shell: false`, sanitized env, realpath/junction containment,
+   * and static read-only / privilege-escalation command checks.
+   *
+   * @param request - Command, args, cwd, sandbox mode, env, and cancellation signal.
+   * @returns Captured {@link SandboxExecResult}.
+   */
+  async exec(request: SandboxExecRequest): Promise<SandboxExecResult> {
+    validateSandboxExecRequest(request)
+    request.signal.throwIfAborted()
+
+    const sanitizedEnv = buildSanitizedSandboxEnv(request.env ?? process.env, this.#envAllowlist)
+    const maxOutputBytes = request.maxOutputBytes ?? DEFAULT_SANDBOX_MAX_OUTPUT_BYTES
+
+    if (request.mode === SandboxMode.OFF) {
+      return this.#tracker.runProcess({
+        command: request.command,
+        args: request.args,
+        cwd: request.cwd,
+        env: sanitizedEnv,
+        signal: request.signal,
+        maxOutputBytes,
+      })
+    }
+    return this.#execIsolated(request, request.mode, sanitizedEnv, maxOutputBytes)
+  }
+
+  async #execIsolated(
+    request: SandboxExecRequest,
+    mode: Exclude<SandboxMode, typeof SandboxMode.OFF>,
+    sanitizedEnv: NodeJS.ProcessEnv,
+    maxOutputBytes: number,
+  ): Promise<SandboxExecResult> {
+    const probeResult = await this.probe()
+    assertSandboxProbeAvailable(probeResult, mode)
+
+    const validatedPaths = await resolveValidatedSandboxPaths({
+      workspaceRoot: request.workspaceRoot ?? this.#workspaceRoot ?? request.cwd,
+      cwd: request.cwd,
+      deniedPaths: [...this.#deniedPaths, ...(request.deniedPaths ?? [])],
+      fsAdapter: this.#fsAdapter,
+      platform: WINDOWS_PLATFORM,
+    })
+
+    assertWindowsCommandAllowed({
+      command: request.command,
+      args: request.args,
+      mode,
+      isNetworkAllowed: request.isNetworkAllowed ?? this.#isNetworkAllowed,
+    })
+    await validateWindowsArgumentPaths(request.args, validatedPaths, this.#fsAdapter)
+
+    return this.#tracker.runProcess({
+      command: request.command,
+      args: request.args,
+      cwd: validatedPaths.resolvedCwd,
+      env: sanitizedEnv,
+      signal: request.signal,
+      maxOutputBytes,
+    })
+  }
+
+  /**
+   * Terminate all active child processes tracked by this backend.
+   *
+   * @param graceMs - Graceful `SIGTERM` wait window before `SIGKILL` escalation.
+   */
+  killAllActiveProcesses(graceMs?: number): Promise<void> {
+    return this.#tracker.killAllActiveProcesses(graceMs)
+  }
+}

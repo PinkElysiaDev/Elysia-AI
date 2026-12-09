@@ -1,10 +1,41 @@
 /**
- * Public entrypoint for `@elysia-ai/database`: 12-table Kysely schema, SQLite WAL dialect,
- * explicit forward-only migration engine, cache invalidation bus, and `DatabaseService` (`ctx.db`).
+ * Public entrypoint for `@elysia-ai/database`: 12-table Kysely schema, SQLite WAL and
+ * PostgreSQL 16+ dialects, explicit forward-only migration engine, cache invalidation bus,
+ * and `DatabaseService` (`ctx.db`).
  */
 
 import type { DatabaseService } from './service.ts'
 
+export {
+  buildPostgresPoolConfig,
+  createPgInt8Parser,
+  createPgJsonbParser,
+  createPgTypeOverrides,
+  createPostgresConnection,
+  DEFAULT_PG_APPLICATION_NAME,
+  DEFAULT_PG_CONNECTION_TIMEOUT_MS,
+  DEFAULT_PG_IDLE_TIMEOUT_MS,
+  DEFAULT_PG_POOL_MAX,
+  DEFAULT_PG_POOL_MIN,
+  decodeJsonbColumn,
+  encodeJsonbParameter,
+  Int8OverflowStrategy,
+  JsonbReadMode,
+  PG_OID_INT8,
+  PG_OID_JSON,
+  PG_OID_JSONB,
+  type PgTypeParserOptions,
+  type PostgresConnectionHandle,
+  type PostgresConnectionOptions,
+  PostgresErrorCode,
+  type PostgresHealthCheckResult,
+  type PostgresPoolFactory,
+  type PostgresPoolLike,
+  type PostgresPoolMetrics,
+  parsePgInt8,
+  parsePgJsonb,
+  redactPostgresUrl,
+} from './dialects/postgres.ts'
 export {
   applySqliteGoldenPragmas,
   assertSafeBitMask,
@@ -50,6 +81,37 @@ export {
   CORE_INIT_MIGRATION,
   CORE_MIGRATIONS,
 } from './migrations/0001_init_core.ts'
+export {
+  assertPostgresCompatibleSql,
+  buildInsertIgnoreStatement,
+  buildLockingClause,
+  DB_DIALECT_MISMATCH_CODE,
+  DB_DIALECT_UNSUPPORTED_CODE,
+  DB_PG_SQL_INCOMPATIBLE_CODE,
+  DIALECT_COLUMN_TYPES,
+  type DialectColumnTypes,
+  describePreMigrationBackupStrategy,
+  detectDialectFromUrl,
+  extractDatabaseUrlSecrets,
+  findSqliteOnlySyntaxLeaks,
+  formatJsonColumnDefault,
+  getDialectColumnTypes,
+  isPostgresUrl,
+  isSqliteUrl,
+  POSTGRES_URL_PROTOCOLS,
+  PostgresLockMode,
+  PostgresTransactionIsolation,
+  type PreMigrationBackupGuidance,
+  redactDatabaseUrl,
+  resolveConfiguredDialect,
+  rewriteInsertIgnoreForDialect,
+  runDialectWriteTransaction,
+  SQLITE_URL_PREFIXES,
+  type SqliteSyntaxLeakage,
+  sanitizeDatabaseErrorMessage,
+  stripSqlCommentsAndLiterals,
+  type WriteTransactionOptions,
+} from './migrations/pg-compat.ts'
 export {
   assertPluginIndexName,
   assertPluginSqlAllowed,

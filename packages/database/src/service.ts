@@ -3,6 +3,7 @@ import {
   type ConfigService,
   type Context,
   createSecretRedactor,
+  type DatabaseConfig,
   ElysiaError,
   ErrorDomain,
   fromJsonPointer,
@@ -14,9 +15,15 @@ import {
 } from '@elysia-ai/kernel'
 import { type Kysely, sql } from 'kysely'
 import {
+  createPostgresConnection,
+  type Int8OverflowStrategy,
+  type PostgresConnectionHandle,
+  type PostgresPoolFactory,
+  type PostgresPoolMetrics,
+} from './dialects/postgres.ts'
+import {
   createSqliteConnection,
   readSqlitePragmas,
-  runImmediateTransaction,
   runWalCheckpoint,
   type SqliteConnectionHandle,
   WalCheckpointMode,
@@ -26,6 +33,7 @@ import {
   CacheInvalidationEntity,
   createInProcessInvalidationBus,
 } from './invalidation.ts'
+import { resolveConfiguredDialect, runDialectWriteTransaction } from './migrations/pg-compat.ts'
 import { MigrationRunner } from './migrations/runner.ts'
 import {
   DbDialect,
@@ -42,8 +50,6 @@ const CONFIG_RECONCILED_EVENT = 'config/reconciled' as const
 const CONFIG_RECONCILED_STATUS_APPLIED = 'applied' as const
 const CONFIG_INVALIDATION_WILDCARD_KEY = '*'
 const HEALTH_PROBE_SQL = 'SELECT 1 AS probe'
-const DB_DIALECT_UNSUPPORTED_CODE = 'DB_DIALECT_UNSUPPORTED'
-const HTTP_STATUS_NOT_IMPLEMENTED = 501
 const HTTP_STATUS_SERVICE_UNAVAILABLE = 503
 const DB_UNAVAILABLE_MESSAGE = 'DatabaseService is not active or has already been closed'
 const DB_CLOSED_HEALTH_MESSAGE = 'Database connection is closed or not initialized'
@@ -62,6 +68,12 @@ export interface DatabaseServiceOptions {
   readonly coreMigrations?: readonly MigrationDefinition[]
   /** Optional custom cache invalidation bus (defaults to {@link InProcessInvalidationBus}). */
   readonly invalidationBus?: CacheInvalidationBus
+  /** Optional injectable PostgreSQL pool factory for deterministic testing. */
+  readonly postgresPoolFactory?: PostgresPoolFactory
+  /** Optional PostgreSQL TCP connection acquisition timeout in milliseconds. */
+  readonly postgresConnectionTimeoutMillis?: number
+  /** Optional `INT8` overflow strategy for PostgreSQL connections (default `'throw'`). */
+  readonly int8Overflow?: Int8OverflowStrategy
 }
 
 /**
@@ -76,14 +88,23 @@ export interface DatabaseHealthStatus {
   readonly latencyMs: number
   /** Active SQLite journal mode (e.g. `'wal'` or `'memory'`), or `null` when unavailable. */
   readonly journalMode: string | null
+  /** Live PostgreSQL pool saturation metrics (populated only for `postgres` dialect). */
+  readonly pool?: PostgresPoolMetrics
   /** Diagnostic failure summary when `isHealthy` is `false`, otherwise `null`. */
   readonly error: string | null
 }
 
-interface ActiveDatabaseState {
-  readonly connection: SqliteConnectionHandle
-  readonly runner: MigrationRunner
-}
+type ActiveDatabaseState =
+  | {
+      readonly dialect: typeof DbDialect.SQLITE
+      readonly connection: SqliteConnectionHandle
+      readonly runner: MigrationRunner
+    }
+  | {
+      readonly dialect: typeof DbDialect.POSTGRES
+      readonly connection: PostgresConnectionHandle
+      readonly runner: MigrationRunner
+    }
 
 function formatErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
@@ -114,9 +135,9 @@ function sanitizeAuditPatch(
 }
 
 /**
- * Core L1 database service (`ctx.db`) managing Kysely SQLite connections, explicit forward-only
- * schema migrations, `BEGIN IMMEDIATE` transactions, cache invalidation signaling, and redacted
- * `config_revisions` audit persistence.
+ * Core L1 database service (`ctx.db`) managing Kysely SQLite and PostgreSQL 16+ connections,
+ * explicit forward-only schema migrations, atomic write transactions, cache invalidation
+ * signaling, and redacted `config_revisions` audit persistence.
  */
 export class DatabaseService extends Service {
   /** Authoritative Cordis service key registered on `ctx.db`. */
@@ -190,13 +211,14 @@ export class DatabaseService extends Service {
         await this.auditWriteChain
         this.invalidationBus.dispose()
         this.activeState = null
-        await this.closeConnectionCleanly(state.connection)
+        await this.closeConnectionCleanly(state)
       }
     }, DB_EFFECT_LABEL)
   }
 
   /**
-   * Execute an atomic write transaction (`BEGIN IMMEDIATE` on SQLite) against the 12-table schema.
+   * Execute an atomic write transaction (`BEGIN IMMEDIATE` on SQLite, explicit isolation level
+   * on PostgreSQL 16+) against the 12-table schema.
    *
    * @param callback - Async transaction body receiving a connection-pinned Kysely handle.
    * @returns Value resolved by `callback`.
@@ -204,8 +226,8 @@ export class DatabaseService extends Service {
   async transaction<TResult>(
     callback: (trx: Kysely<DatabaseSchema>) => Promise<TResult>,
   ): Promise<TResult> {
-    const { connection } = this.requireActiveState()
-    return runImmediateTransaction(connection.kysely, callback)
+    const state = this.requireActiveState()
+    return runDialectWriteTransaction(state.connection.kysely, state.dialect, callback)
   }
 
   /**
@@ -235,7 +257,7 @@ export class DatabaseService extends Service {
   }
 
   /**
-   * Probe live database connectivity and report latency and SQLite journal diagnostics.
+   * Probe live database connectivity and report latency plus SQLite journal or PG pool metrics.
    *
    * Never throws on connection failure; callers inspect `isHealthy` and `error`.
    *
@@ -246,23 +268,18 @@ export class DatabaseService extends Service {
     if (!state) {
       return this.createUnhealthyStatus(0, DB_CLOSED_HEALTH_MESSAGE)
     }
-
-    const startedAt = performance.now()
-    try {
-      await sql.raw(HEALTH_PROBE_SQL).execute(state.connection.kysely)
-      const latencyMs = Math.max(0, Math.round(performance.now() - startedAt))
-      const journalMode = readSqlitePragmas(state.connection.raw).journalMode
+    if (state.dialect === DbDialect.POSTGRES) {
+      const pgHealth = await state.connection.healthCheck()
       return {
-        isHealthy: true,
-        dialect: this.activeDialect,
-        latencyMs,
-        journalMode,
-        error: null,
+        isHealthy: pgHealth.isHealthy,
+        dialect: DbDialect.POSTGRES,
+        latencyMs: pgHealth.latencyMs,
+        journalMode: null,
+        pool: pgHealth.pool,
+        error: pgHealth.error,
       }
-    } catch (error) {
-      const latencyMs = Math.max(0, Math.round(performance.now() - startedAt))
-      return this.createUnhealthyStatus(latencyMs, formatErrorMessage(error))
     }
+    return this.probeSqliteHealth(state.connection)
   }
 
   /**
@@ -273,7 +290,32 @@ export class DatabaseService extends Service {
   }
 
   private getOpenState(): ActiveDatabaseState | null {
-    return this.activeState?.connection.raw.open ? this.activeState : null
+    if (!this.activeState) return null
+    if (this.activeState.dialect === DbDialect.POSTGRES) {
+      return this.activeState.connection.isClosed ? null : this.activeState
+    }
+    return this.activeState.connection.raw.open ? this.activeState : null
+  }
+
+  private async probeSqliteHealth(
+    connection: SqliteConnectionHandle,
+  ): Promise<DatabaseHealthStatus> {
+    const startedAt = performance.now()
+    try {
+      await sql.raw(HEALTH_PROBE_SQL).execute(connection.kysely)
+      const latencyMs = Math.max(0, Math.round(performance.now() - startedAt))
+      const journalMode = readSqlitePragmas(connection.raw).journalMode
+      return {
+        isHealthy: true,
+        dialect: DbDialect.SQLITE,
+        latencyMs,
+        journalMode,
+        error: null,
+      }
+    } catch (error) {
+      const latencyMs = Math.max(0, Math.round(performance.now() - startedAt))
+      return this.createUnhealthyStatus(latencyMs, formatErrorMessage(error))
+    }
   }
 
   private requireActiveState(): ActiveDatabaseState {
@@ -292,23 +334,19 @@ export class DatabaseService extends Service {
 
   private async openAndMigrate(): Promise<ActiveDatabaseState> {
     const databaseConfig = this.ctx.config.getSnapshot().data.database
-    if (databaseConfig.dialect !== DbDialect.SQLITE) {
-      throw new ElysiaError({
-        code: DB_DIALECT_UNSUPPORTED_CODE,
-        domain: ErrorDomain.KERNEL,
-        message: `Database dialect "${databaseConfig.dialect}" is not enabled in M1; configure "sqlite"`,
-        httpStatus: HTTP_STATUS_NOT_IMPLEMENTED,
-        retryable: false,
-        details: { dialect: databaseConfig.dialect },
-      })
+    const resolvedDialect = resolveConfiguredDialect(databaseConfig.url, databaseConfig.dialect)
+    this.activeDialect = resolvedDialect
+    if (resolvedDialect === DbDialect.POSTGRES) {
+      return this.openPostgresState(databaseConfig)
     }
+    return this.openSqliteState(databaseConfig.url)
+  }
 
-    this.activeDialect = DbDialect.SQLITE
+  private async openSqliteState(url: string): Promise<ActiveDatabaseState> {
     const connection = createSqliteConnection({
-      filename: databaseConfig.url,
+      filename: url,
       baseDir: this.options.baseDir,
     })
-
     const runner = new MigrationRunner({
       db: connection.kysely,
       dialect: DbDialect.SQLITE,
@@ -324,21 +362,63 @@ export class DatabaseService extends Service {
       await connection.close()
       throw error
     }
-
-    return { connection, runner }
+    return { dialect: DbDialect.SQLITE, connection, runner }
   }
 
-  private async closeConnectionCleanly(connection: SqliteConnectionHandle): Promise<void> {
+  private async openPostgresState(databaseConfig: DatabaseConfig): Promise<ActiveDatabaseState> {
     const logger = this.ctx.logger(DB_LOGGER_SCOPE)
-    if (!connection.isInMemory && connection.raw.open) {
+    const connection = createPostgresConnection({
+      connectionString: databaseConfig.url,
+      max: databaseConfig.pool.max,
+      min: databaseConfig.pool.min,
+      idleTimeoutMillis: databaseConfig.pool.idleTimeoutMs,
+      connectionTimeoutMillis: this.options.postgresConnectionTimeoutMillis,
+      int8Overflow: this.options.int8Overflow,
+      poolFactory: this.options.postgresPoolFactory,
+      onPoolError: (sanitizedError) => {
+        logger.error(
+          { err: sanitizedError, url: sanitizedError.details?.url },
+          'postgres idle pool client error',
+        )
+      },
+    })
+    const runner = new MigrationRunner({
+      db: connection.kysely,
+      dialect: DbDialect.POSTGRES,
+      coreMigrations: this.options.coreMigrations,
+      onBackupNotice: (guidance) => {
+        logger.info({ dialect: guidance.dialect, strategy: guidance.strategy }, guidance.notice)
+      },
+    })
+
+    try {
+      await runner.migrateToLatest()
+    } catch (error) {
+      await connection.destroy()
+      throw error
+    }
+    return { dialect: DbDialect.POSTGRES, connection, runner }
+  }
+
+  private async closeConnectionCleanly(state: ActiveDatabaseState): Promise<void> {
+    const logger = this.ctx.logger(DB_LOGGER_SCOPE)
+    if (state.dialect === DbDialect.POSTGRES) {
+      await state.connection.destroy()
+      logger.info(
+        { dialect: DbDialect.POSTGRES, url: state.connection.redactedUrl },
+        'database connection closed',
+      )
+      return
+    }
+    if (!state.connection.isInMemory && state.connection.raw.open) {
       try {
-        runWalCheckpoint(connection.raw, WalCheckpointMode.TRUNCATE)
+        runWalCheckpoint(state.connection.raw, WalCheckpointMode.TRUNCATE)
       } catch (error) {
         logger.warn({ err: error }, 'failed to truncate SQLite WAL during shutdown')
       }
     }
-    await connection.close()
-    logger.info({ filename: connection.filename }, 'database connection closed')
+    await state.connection.close()
+    logger.info({ filename: state.connection.filename }, 'database connection closed')
   }
 
   private createUnhealthyStatus(latencyMs: number, errorMessage: string): DatabaseHealthStatus {
@@ -367,7 +447,7 @@ export class DatabaseService extends Service {
       const sanitizedPatch = sanitizeAuditPatch(event.redactedPatch, secretRedactor)
       const sanitizedSummary = secretRedactor.redactString(event.summary)
 
-      await runImmediateTransaction(state.connection.kysely, async (trx) => {
+      await runDialectWriteTransaction(state.connection.kysely, state.dialect, async (trx) => {
         const latestRow = await trx
           .selectFrom('config_revisions')
           .select(sql<number | null>`MAX(rev)`.as('maxRev'))

@@ -286,13 +286,13 @@ afterEach(async () => {
 })
 
 async function waitForCondition(
-  predicate: () => boolean,
+  predicate: () => boolean | Promise<boolean>,
   label: string,
   timeoutMs: number = DEFAULT_WAIT_TIMEOUT_MS,
   describeState?: () => string,
 ): Promise<void> {
   const deadline = Date.now() + timeoutMs
-  while (!predicate()) {
+  while (!(await predicate())) {
     if (Date.now() > deadline) {
       const detail = describeState !== undefined ? ` [${describeState()}]` : ''
       throw new Error(`Timed out waiting for condition: ${label}${detail}`)
@@ -1067,9 +1067,20 @@ describe('V2 + V3 VTuber Workstation end-to-end multi-package convergence', () =
         'Bilibili local track queued and playing on music bus',
       )
 
-      const nowPlayingText = await readFile(
-        path.join(workspace.rootDir, NOW_PLAYING_RELATIVE_FILE),
-        'utf8',
+      const nowPlayingPath = path.join(workspace.rootDir, NOW_PLAYING_RELATIVE_FILE)
+      let nowPlayingText = ''
+      await waitForCondition(
+        async () => {
+          try {
+            nowPlayingText = await readFile(nowPlayingPath, 'utf8')
+            return nowPlayingText.includes('Sample Song')
+          } catch {
+            return false
+          }
+        },
+        'jukebox flushed now-playing.txt with Sample Song',
+        DEFAULT_WAIT_TIMEOUT_MS,
+        () => `nowPlayingText=${JSON.stringify(nowPlayingText)}`,
       )
       expect(nowPlayingText).toContain('Sample Song')
 

@@ -1,0 +1,628 @@
+import fs from 'node:fs/promises'
+import net from 'node:net'
+import os from 'node:os'
+import path from 'node:path'
+import {
+  AgentEventType,
+  ContentBlockType,
+  createSessionDbHandle,
+  EventAppender,
+} from '@elysia-ai/agent'
+import {
+  createSqliteConnection,
+  DbDialect,
+  EventSurface,
+  MigrationRunner,
+} from '@elysia-ai/database'
+import {
+  DEV_PROCESS_RESTART_EXIT_CODE,
+  DevHmrAction,
+  KEY_REDACTED_MARKER,
+  VALUE_REDACTED_MARKER,
+} from '@elysia-ai/kernel'
+import { DEFAULT_WEBUI_AUTH_RELATIVE_PATH, WebuiAuthManager, WebuiRole } from '@elysia-ai/webui'
+import { afterEach, describe, expect, it } from 'vitest'
+import { runCli } from '../src/bin.ts'
+import {
+  parseDevCommandArgs,
+  resolveAffectedEntriesForFiles,
+  startDevWorker,
+} from '../src/commands/dev.ts'
+import { type DoctorReport, DoctorSeverity, runDoctorCommand } from '../src/commands/doctor.ts'
+import {
+  runExportSessionCommand,
+  type SessionExportEventLine,
+  type SessionExportMetaLine,
+} from '../src/commands/export-session.ts'
+import { runInitCommand } from '../src/commands/init.ts'
+import { startWebControlPlane } from '../src/commands/web.ts'
+import { ExitCode } from '../src/exit-codes.ts'
+
+const TEMP_DIR_PREFIX = 'elysia-cli-m6-'
+const EPHEMERAL_PORT = 0
+const ZERO_GRACE_MS = 0
+const HTTP_STATUS_OK = 200
+const EXPORT_EVENT_COUNT = 25
+const SMALL_EXPORT_BATCH_SIZE = 4
+const TEST_ADMIN_SECRET = 'sk-elysia-export-secret-998877'
+const TEST_BEARER_SECRET = 'eyJhbGciOiJIUzI1NiJ9.sessionleak'
+const TEST_DB_URL_WITH_PASS = 'postgres://bot:secretpass456@db.local/prod'
+const LOW_NODE_VERSION = '22.12.0'
+const CURRENT_NODE_VERSION = '24.18.0'
+const JSON_INDENT_SPACES = 2
+const POSIX_LOOSE_MODE = 0o644
+const POSIX_OWNER_ONLY_MODE = 0o600
+const POSIX_MODE_MASK = 0o777
+const WINDOWS_PLATFORM = 'win32'
+
+interface CapturedOutput {
+  readonly stdout: string[]
+  readonly stderr: string[]
+  readonly writeStdout: (line: string) => void
+  readonly writeStderr: (line: string) => void
+}
+
+const createdTempDirs: string[] = []
+const activeServers: net.Server[] = []
+
+afterEach(async () => {
+  for (const server of activeServers.splice(0)) {
+    await new Promise<void>((resolve) => server.close(() => resolve()))
+  }
+  for (const dirPath of createdTempDirs.splice(0)) {
+    await fs.rm(dirPath, { recursive: true, force: true })
+  }
+})
+
+async function createTempDir(): Promise<string> {
+  const dirPath = await fs.mkdtemp(path.join(os.tmpdir(), TEMP_DIR_PREFIX))
+  createdTempDirs.push(dirPath)
+  return dirPath
+}
+
+function createOutputCapture(): CapturedOutput {
+  const stdout: string[] = []
+  const stderr: string[] = []
+  return {
+    stdout,
+    stderr,
+    writeStdout(line: string): void {
+      stdout.push(line)
+    },
+    writeStderr(line: string): void {
+      stderr.push(line)
+    },
+  }
+}
+
+async function occupyEphemeralLoopbackPort(): Promise<number> {
+  const server = net.createServer()
+  activeServers.push(server)
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(EPHEMERAL_PORT, '127.0.0.1', () => resolve())
+  })
+  const address = server.address()
+  if (!address || typeof address === 'string') {
+    throw new Error('Failed to obtain ephemeral TCP port')
+  }
+  return address.port
+}
+
+async function initMigratedWorkspace(dirName: string): Promise<{
+  readonly deployDir: string
+  readonly configPath: string
+  readonly secretsPath: string
+  readonly dbPath: string
+}> {
+  const tempRoot = await createTempDir()
+  const deployDir = path.join(tempRoot, dirName)
+  const initResult = await runInitCommand({
+    targetDir: deployDir,
+    writeStdout: () => {},
+    writeStderr: () => {},
+  })
+  expect(initResult.exitCode).toBe(ExitCode.OK)
+
+  const dbPath = path.join(deployDir, 'data', 'elysia.db')
+  const conn = createSqliteConnection({ filename: dbPath })
+  try {
+    const runner = new MigrationRunner({
+      db: conn.kysely,
+      dialect: DbDialect.SQLITE,
+      sqliteDb: conn.raw,
+    })
+    await runner.migrateToLatest()
+  } finally {
+    await conn.close()
+  }
+
+  return {
+    deployDir,
+    configPath: initResult.configPath,
+    secretsPath: initResult.secretsPath,
+    dbPath,
+  }
+}
+
+describe('elysia dev & DevWatcher Command Integration', () => {
+  it('parses dev flags, maps changed plugin files to entries, and escalates core changes to exit 51', async () => {
+    const parsed = parseDevCommandArgs([
+      '--config',
+      'custom.json',
+      '--watch',
+      'plugins',
+      '--port',
+      String(EPHEMERAL_PORT),
+      '--no-supervisor',
+    ])
+    expect(parsed.watchDirs).toEqual(['plugins'])
+    expect(parsed.isSupervisorDisabled).toBe(true)
+    expect(parsed.workerArgs).toContain('--config')
+
+    const matchedIds = resolveAffectedEntriesForFiles(
+      [
+        {
+          id: 'tools-core',
+          plugin: '@elysia-ai/tools-core',
+          enabled: true,
+          required: false,
+          config: {},
+        },
+      ],
+      ['plugins/tools-core/src/time.ts', 'docs/readme.md'],
+    )
+    expect(matchedIds).toEqual(['tools-core'])
+
+    const workspace = await initMigratedWorkspace('dev-worker')
+    const restartDecisions: number[] = []
+    const devHandle = await startDevWorker({
+      configPath: workspace.configPath,
+      webuiPort: EPHEMERAL_PORT,
+      auditGraceMs: ZERO_GRACE_MS,
+      logDestination: { write(): void {} },
+      devWatcherOptions: {
+        nodeEnv: 'development',
+        watchRoots: [],
+        onRestartRequested: (decision) => {
+          if (decision.exitCode !== undefined) {
+            restartDecisions.push(decision.exitCode)
+          }
+        },
+      },
+    })
+
+    try {
+      const decision = await devHandle.devWatcher.watcher.handleChangedFiles([
+        'packages/kernel/src/index.ts',
+      ])
+      expect(decision.action).toBe(DevHmrAction.PROCESS_RESTART)
+      expect(decision.exitCode).toBe(DEV_PROCESS_RESTART_EXIT_CODE)
+      expect(restartDecisions).toEqual([DEV_PROCESS_RESTART_EXIT_CODE])
+    } finally {
+      await devHandle.shutdown()
+    }
+  })
+})
+
+describe('elysia web Subcommands & Ephemeral Port Control Plane', () => {
+  it('starts WebUI control plane on --port 0 and handles url, auth-reset, and token-create', async () => {
+    const workspace = await initMigratedWorkspace('web-ops')
+
+    const handle = await startWebControlPlane({
+      configPath: workspace.configPath,
+      port: EPHEMERAL_PORT,
+      auditGraceMs: ZERO_GRACE_MS,
+      logDestination: { write(): void {} },
+    })
+    try {
+      expect(handle.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/)
+      const healthResp = await fetch(`${handle.url}/healthz`)
+      expect(healthResp.status).toBe(HTTP_STATUS_OK)
+    } finally {
+      await handle.shutdown()
+    }
+
+    const urlOutput = createOutputCapture()
+    expect(
+      await runCli(['web', 'url', '--config', workspace.configPath], {
+        cwd: workspace.deployDir,
+        ...urlOutput,
+      }),
+    ).toBe(ExitCode.OK)
+    expect(urlOutput.stdout[0]).toBe('http://127.0.0.1:5140')
+
+    const resetOutput = createOutputCapture()
+    expect(
+      await runCli(
+        [
+          'web',
+          'auth-reset',
+          '--config',
+          workspace.configPath,
+          '--username',
+          'root',
+          '--password',
+          'StrongPass!2026',
+        ],
+        { cwd: workspace.deployDir, ...resetOutput },
+      ),
+    ).toBe(ExitCode.OK)
+    expect(resetOutput.stdout[0]).toContain('root')
+
+    const tokenOutput = createOutputCapture()
+    expect(
+      await runCli(
+        [
+          'web',
+          'token-create',
+          '--config',
+          workspace.configPath,
+          '--name',
+          'ci-probe',
+          '--role',
+          'observer',
+        ],
+        { cwd: workspace.deployDir, ...tokenOutput },
+      ),
+    ).toBe(ExitCode.OK)
+    const tokenMatch = /ely_[A-Za-z0-9_-]+/.exec(tokenOutput.stdout.join('\n'))
+    expect(tokenMatch?.[0]).toBeDefined()
+
+    const authManager = new WebuiAuthManager({
+      authFilePath: path.join(workspace.deployDir, DEFAULT_WEBUI_AUTH_RELATIVE_PATH),
+    })
+    await authManager.loadOrInitialize()
+    const principal = await authManager.authenticateRequest({
+      authorization: `Bearer ${tokenMatch?.[0] ?? ''}`,
+    })
+    expect(principal?.role).toBe(WebuiRole.OBSERVER)
+
+    const invalidRoleOutput = createOutputCapture()
+    expect(
+      await runCli(
+        ['web', 'token-create', '--config', workspace.configPath, '--role', 'superadmin'],
+        { cwd: workspace.deployDir, ...invalidRoleOutput },
+      ),
+    ).toBe(ExitCode.FATAL_STARTUP)
+    expect(invalidRoleOutput.stderr[0]).toContain('无效的 --role')
+  })
+})
+
+describe('elysia doctor Offline & Online Diagnostics', () => {
+  it('passes with exit code 0 on a healthy migrated deployment and outputs machine-readable JSON', async () => {
+    const workspace = await initMigratedWorkspace('doctor-healthy')
+    const freePort = await occupyEphemeralLoopbackPort()
+    // Release the port immediately so doctor sees an available port.
+    const occupiedServer = activeServers.pop()
+    await new Promise<void>((resolve) => occupiedServer?.close(() => resolve()))
+
+    const rawConfig = await fs.readFile(workspace.configPath, 'utf8')
+    await fs.writeFile(
+      workspace.configPath,
+      rawConfig.replace('"port": 5140', `"port": ${String(freePort)}`),
+      'utf8',
+    )
+
+    const output = createOutputCapture()
+    const result = await runDoctorCommand({
+      configPath: workspace.configPath,
+      isJsonOutput: true,
+      nodeVersion: CURRENT_NODE_VERSION,
+      ...output,
+    })
+
+    expect(result.exitCode).toBe(ExitCode.OK)
+    expect(result.report.ok).toBe(true)
+    const parsedJson = JSON.parse(output.stdout[0] ?? '{}') as DoctorReport
+    expect(parsedJson.ok).toBe(true)
+    expect(parsedJson.items.every((item) => item.severity === DoctorSeverity.PASS)).toBe(true)
+  })
+
+  it('reports fail items and exits 1 on low Node version, plaintext secrets, port conflict, and corrupt SQLite', async () => {
+    const tempRoot = await createTempDir()
+    const deployDir = path.join(tempRoot, 'doctor-broken')
+    await fs.mkdir(path.join(deployDir, 'data'), { recursive: true })
+
+    const busyPort = await occupyEphemeralLoopbackPort()
+    const configPath = path.join(deployDir, 'elysia.config.json')
+    const corruptDbPath = path.join(deployDir, 'data', 'elysia.db')
+    await fs.writeFile(corruptDbPath, 'NOT A VALID SQLITE FILE', 'utf8')
+    await fs.writeFile(
+      configPath,
+      JSON.stringify(
+        {
+          schemaVersion: 1,
+          runtime: { strictSecrets: true },
+          database: { dialect: 'sqlite', url: 'file:./data/elysia.db' },
+          webui: {
+            enabled: true,
+            host: '127.0.0.1',
+            port: busyPort,
+            auth: { adminToken: 'raw-plaintext-secret-999' },
+          },
+        },
+        null,
+        JSON_INDENT_SPACES,
+      ),
+      'utf8',
+    )
+
+    const output = createOutputCapture()
+    const result = await runDoctorCommand({
+      configPath,
+      isJsonOutput: true,
+      nodeVersion: LOW_NODE_VERSION,
+      ...output,
+    })
+
+    expect(result.exitCode).toBe(ExitCode.FATAL_STARTUP)
+    expect(result.report.ok).toBe(false)
+    const itemById = new Map(result.report.items.map((item) => [item.id, item]))
+    expect(itemById.get('node-runtime')?.severity).toBe(DoctorSeverity.FAIL)
+    expect(itemById.get('config-validation')?.severity).toBe(DoctorSeverity.FAIL)
+    expect(itemById.get('webui-port')?.severity).toBe(DoctorSeverity.FAIL)
+    expect(itemById.get('database-health')?.severity).toBe(DoctorSeverity.FAIL)
+
+    if (process.platform !== WINDOWS_PLATFORM) {
+      const secretsPath = path.join(deployDir, 'data', 'secrets.json')
+      await fs.writeFile(secretsPath, '{"version":1,"secrets":{}}\n', 'utf8')
+      await fs.chmod(secretsPath, POSIX_LOOSE_MODE)
+      const permWarnResult = await runDoctorCommand({
+        configPath,
+        secretsPath,
+        nodeVersion: CURRENT_NODE_VERSION,
+        writeStdout: () => {},
+      })
+      expect(
+        permWarnResult.report.items.find((item) => item.id === 'secret-permissions')?.severity,
+      ).toBe(DoctorSeverity.WARN)
+
+      await runDoctorCommand({
+        configPath,
+        secretsPath,
+        shouldFixPerms: true,
+        nodeVersion: CURRENT_NODE_VERSION,
+        writeStdout: () => {},
+      })
+      const fixedStats = await fs.stat(secretsPath)
+      expect(fixedStats.mode & POSIX_MODE_MASK).toBe(POSIX_OWNER_ONLY_MODE)
+    }
+
+    const cliOutput = createOutputCapture()
+    expect(await runCli(['doctor', '--config', configPath], { ...cliOutput })).toBe(
+      ExitCode.FATAL_STARTUP,
+    )
+    expect(cliOutput.stdout[0]).toContain('Elysia-AI Doctor')
+  })
+
+  it('auto-detects postgres:// URLs even with default dialect and never leaks database passwords in doctor or export-session output', async () => {
+    const tempRoot = await createTempDir()
+    const deployDir = path.join(tempRoot, 'pg-redact-check')
+    await fs.mkdir(path.join(deployDir, 'data'), { recursive: true })
+
+    const pgPassword = 'DoctorPgSecretPass2026!'
+    const atPassword = 'p@ssDoctorSecret99'
+    const mysqlPassword = 'MysqlSecret99'
+    const configPath = path.join(deployDir, 'elysia.config.json')
+
+    // Case 1: Valid postgres:// URL with default dialect omitted (defaults to 'sqlite').
+    await fs.writeFile(
+      configPath,
+      JSON.stringify(
+        {
+          schemaVersion: 1,
+          database: { url: `postgres://admin:${pgPassword}@db.internal:5432/elysia` },
+          webui: { enabled: false },
+        },
+        null,
+        JSON_INDENT_SPACES,
+      ),
+      'utf8',
+    )
+
+    const doctorOutput = createOutputCapture()
+    const doctorResult = await runDoctorCommand({
+      configPath,
+      isJsonOutput: true,
+      nodeVersion: CURRENT_NODE_VERSION,
+      ...doctorOutput,
+    })
+    expect(doctorResult.exitCode).toBe(ExitCode.OK)
+    const dbCheck = doctorResult.report.items.find((item) => item.id === 'database-health')
+    expect(dbCheck?.severity).toBe(DoctorSeverity.PASS)
+    expect(dbCheck?.detail).toContain('PostgreSQL')
+    expect(doctorOutput.stdout.join('\n')).not.toContain(pgPassword)
+    expect(doctorOutput.stderr.join('\n')).not.toContain(pgPassword)
+
+    // Case 2: export-session against postgres:// (with default dialect) fails cleanly without leaking password.
+    const exportPgOutput = createOutputCapture()
+    const exportPgResult = await runExportSessionCommand({
+      sessionId: 'sess-pg-1',
+      configPath,
+      ...exportPgOutput,
+    })
+    expect(exportPgResult.exitCode).toBe(ExitCode.FATAL_STARTUP)
+    expect(exportPgOutput.stderr.join('\n')).toContain('PostgreSQL')
+    expect(exportPgOutput.stdout.join('\n')).not.toContain(pgPassword)
+    expect(exportPgOutput.stderr.join('\n')).not.toContain(pgPassword)
+
+    // Case 3: Malformed postgres:// URL containing '@' inside password never leaks password.
+    await fs.writeFile(
+      configPath,
+      JSON.stringify(
+        {
+          schemaVersion: 1,
+          database: { url: `postgres://admin:${atPassword}@bad host/elysia` },
+          webui: { enabled: false },
+        },
+        null,
+        JSON_INDENT_SPACES,
+      ),
+      'utf8',
+    )
+    const malformedOutput = createOutputCapture()
+    const malformedResult = await runDoctorCommand({
+      configPath,
+      isJsonOutput: true,
+      nodeVersion: CURRENT_NODE_VERSION,
+      ...malformedOutput,
+    })
+    expect(malformedResult.exitCode).toBe(ExitCode.FATAL_STARTUP)
+    expect(malformedOutput.stdout.join('\n')).not.toContain(atPassword)
+    expect(malformedOutput.stdout.join('\n')).not.toContain('ssDoctorSecret99')
+
+    // Case 4: Unsupported protocol URL (mysql://) fails cleanly without leaking password.
+    await fs.writeFile(
+      configPath,
+      JSON.stringify(
+        {
+          schemaVersion: 1,
+          database: { url: `mysql://root:${mysqlPassword}@db.internal:3306/elysia` },
+          webui: { enabled: false },
+        },
+        null,
+        JSON_INDENT_SPACES,
+      ),
+      'utf8',
+    )
+    const unknownProtoOutput = createOutputCapture()
+    const unknownProtoResult = await runDoctorCommand({
+      configPath,
+      isJsonOutput: true,
+      nodeVersion: CURRENT_NODE_VERSION,
+      ...unknownProtoOutput,
+    })
+    expect(unknownProtoResult.exitCode).toBe(ExitCode.FATAL_STARTUP)
+    expect(unknownProtoOutput.stdout.join('\n')).not.toContain(mysqlPassword)
+  })
+})
+
+describe('elysia export-session Cursor Streaming & Full Secret Redaction', () => {
+  it('streams paginated redacted JSONL to an atomic output file and stdout with zero plaintext secret leakage', async () => {
+    const workspace = await initMigratedWorkspace('export-session')
+    const secretsFile = JSON.parse(await fs.readFile(workspace.secretsPath, 'utf8')) as {
+      readonly version: number
+      readonly secrets: Record<string, string>
+    }
+    secretsFile.secrets['llm.provider_key'] = TEST_ADMIN_SECRET
+    await fs.writeFile(
+      workspace.secretsPath,
+      `${JSON.stringify(secretsFile, null, JSON_INDENT_SPACES)}\n`,
+      'utf8',
+    )
+
+    const conn = createSqliteConnection({ filename: workspace.dbPath })
+    let sessionId = ''
+    try {
+      const appender = new EventAppender({ db: createSessionDbHandle(conn.kysely) })
+      const session = await appender.createSession({
+        conversationKey: 'onebot:bot1:group:123456',
+        platform: 'onebot',
+        botId: 'bot1',
+        channelId: 'group:123456',
+        modelId: 'mock/model-1',
+      })
+      sessionId = session.id
+
+      for (let index = 1; index <= EXPORT_EVENT_COUNT; index += 1) {
+        const isSecretRow = index === 7
+        await appender.append({
+          sessionId,
+          turnId: `turn-${String(index)}`,
+          type: isSecretRow ? AgentEventType.TOOL_RESULT : AgentEventType.USER_MESSAGE,
+          surface: EventSurface.APPEND,
+          ignorable: 0,
+          payload: isSecretRow
+            ? {
+                apiKey: 'unregistered-inline-api-key',
+                headers: { authorization: `Bearer ${TEST_BEARER_SECRET}` },
+                content: [
+                  {
+                    type: ContentBlockType.TEXT,
+                    text: `leaked ${TEST_ADMIN_SECRET} and ${TEST_DB_URL_WITH_PASS}`,
+                  },
+                ],
+              }
+            : { text: `message #${String(index)}` },
+        })
+      }
+      await appender.flushAndClose()
+    } finally {
+      await conn.close()
+    }
+
+    const outFilePath = path.join(workspace.deployDir, 'exports', 'session.jsonl')
+    const fileOutput = createOutputCapture()
+    const cliCode = await runCli(
+      [
+        'export-session',
+        sessionId,
+        '--config',
+        workspace.configPath,
+        '--out',
+        outFilePath,
+        '--batch-size',
+        String(SMALL_EXPORT_BATCH_SIZE),
+      ],
+      { cwd: workspace.deployDir, ...fileOutput },
+    )
+    expect(cliCode).toBe(ExitCode.OK)
+
+    const rawFile = await fs.readFile(outFilePath, 'utf8')
+    const lines = rawFile.trim().split('\n')
+    expect(lines).toHaveLength(EXPORT_EVENT_COUNT + 1)
+
+    for (const secretLiteral of [
+      TEST_ADMIN_SECRET,
+      TEST_BEARER_SECRET,
+      'unregistered-inline-api-key',
+      'secretpass456',
+    ]) {
+      expect(rawFile).not.toContain(secretLiteral)
+    }
+
+    const metaHeader = JSON.parse(lines[0] ?? '{}') as SessionExportMetaLine
+    expect(metaHeader._meta).toBe(true)
+    expect(metaHeader.schemaVersion).toBe(1)
+    expect(metaHeader.sessionId).toBe(sessionId)
+    expect(metaHeader.lastSeq).toBe(EXPORT_EVENT_COUNT)
+
+    const exportedEvents = lines.slice(1).map((line) => JSON.parse(line) as SessionExportEventLine)
+    expect(exportedEvents.map((event) => event.seq)).toEqual(
+      Array.from({ length: EXPORT_EVENT_COUNT }, (_, idx) => idx + 1),
+    )
+
+    const redactedSecretEvent = exportedEvents[6]
+    expect(redactedSecretEvent?.payload.apiKey).toBe(KEY_REDACTED_MARKER)
+    expect(JSON.stringify(redactedSecretEvent?.payload)).toContain(VALUE_REDACTED_MARKER)
+
+    // No stray .tmp files left in export directory after atomic rename.
+    const exportDirFiles = await fs.readdir(path.dirname(outFilePath))
+    expect(exportDirFiles).toEqual(['session.jsonl'])
+
+    // Stdout mode emits pure redacted JSONL directly.
+    const stdoutCapture = createOutputCapture()
+    const stdoutResult = await runExportSessionCommand({
+      sessionId,
+      configPath: workspace.configPath,
+      batchSize: SMALL_EXPORT_BATCH_SIZE,
+      ...stdoutCapture,
+    })
+    expect(stdoutResult.exitCode).toBe(ExitCode.OK)
+    expect(stdoutResult.outputPath).toBeNull()
+    expect(stdoutResult.eventCount).toBe(EXPORT_EVENT_COUNT)
+    expect(stdoutCapture.stdout).toHaveLength(EXPORT_EVENT_COUNT + 1)
+    expect(stdoutCapture.stdout.join('\n')).not.toContain(TEST_ADMIN_SECRET)
+
+    // Missing session ID fails deterministically with exit code 1.
+    const missingOutput = createOutputCapture()
+    const missingResult = await runExportSessionCommand({
+      sessionId: 'nonexistent-session-id',
+      configPath: workspace.configPath,
+      ...missingOutput,
+    })
+    expect(missingResult.exitCode).toBe(ExitCode.FATAL_STARTUP)
+    expect(missingOutput.stderr[0]).toContain('找不到会话')
+  })
+})

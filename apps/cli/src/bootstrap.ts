@@ -49,6 +49,14 @@ import {
   readNextFlagValue,
   resolveCliOutputWriters,
 } from './exit-codes.ts'
+import {
+  createWorkerPongMessage,
+  isSupervisorIpcMessage,
+  type SupervisorDevChangeIpcMessage,
+  SupervisorIpcMessageType,
+  sendIpcMessageToParent,
+  WorkerIpcMessageType,
+} from './ipc.ts'
 
 const WEBUI_SERVICE_KEY = 'webui' as const
 const DB_SERVICE_KEY = 'db' as const
@@ -65,8 +73,7 @@ const AGENT_SERVICE_KEY = 'agent' as const
 const FUSION_SERVICE_KEY = 'fusion' as const
 const DATABASE_AUDIT_FIBER_NAME = 'database'
 const WORKER_LOGGER_SCOPE = 'cli:worker'
-const IPC_WORKER_READY_TYPE = 'worker:ready' as const
-const IPC_SUPERVISOR_SHUTDOWN_TYPE = 'supervisor:shutdown' as const
+const FATAL_STARTUP_CODE = 'WORKER_FATAL_STARTUP' as const
 const SIGNAL_SIGINT = 'SIGINT' as const
 const SIGNAL_SIGTERM = 'SIGTERM' as const
 const PROCESS_MESSAGE_EVENT = 'message' as const
@@ -168,6 +175,8 @@ export interface WorkerRuntimeHandle {
 export interface ProcessShutdownBindingOptions {
   /** Callback invoked once the 6-step graceful shutdown finishes. */
   readonly onShutdownComplete?: (report: ShutdownReport) => void
+  /** Optional callback invoked when the Supervisor forwards a `supervisor:dev-change` IPC event. */
+  readonly onDevChange?: (message: SupervisorDevChangeIpcMessage) => void
 }
 
 /**
@@ -186,6 +195,8 @@ export interface ParsedWorkerArgs {
   readonly webuiHost?: string
   /** Optional `--port` numeric override (`0`–`65535`) for the P2 WebUI control plane. */
   readonly webuiPort?: number
+  /** Set to `true` when `--no-supervisor` was explicitly passed. */
+  readonly isSupervisorDisabled?: boolean
 }
 
 /**
@@ -198,6 +209,15 @@ export interface RunWorkerProcessOptions extends CliOutputOptions {
   readonly logDestination?: LogDestinationStream
   /** Optional override forcing the P2 WebUI control plane enabled (used by `elysia web`). */
   readonly isWebuiEnabled?: boolean
+  /** Whether `ctx.config` should watch `configPath` for external disk edits. */
+  readonly shouldWatchConfig?: boolean
+  /** Optional lifecycle hook executed after startup and before emitting `worker:ready`. */
+  readonly onRuntimeReady?: (
+    runtime: WorkerRuntimeHandle,
+    triggerControlledReload: (reason: string) => Promise<void>,
+  ) => Awaitable<(() => void) | undefined>
+  /** Optional handler invoked on `supervisor:dev-change` IPC notifications. */
+  readonly onDevChange?: (message: SupervisorDevChangeIpcMessage) => void
 }
 
 function resolveCanonicalPath(filePath: string): string {
@@ -233,14 +253,6 @@ export function isDirectModuleExecution(
   return true
 }
 
-function isSupervisorShutdownMessage(message: unknown): boolean {
-  return (
-    typeof message === 'object' &&
-    message !== null &&
-    Reflect.get(message, 'type') === IPC_SUPERVISOR_SHUTDOWN_TYPE
-  )
-}
-
 function toSafeExitCode(code: number): ExitCode {
   return isExitCode(code) ? code : ExitCode.FATAL_STARTUP
 }
@@ -254,15 +266,13 @@ function notifyWorkerReady(
   const bootMs = Date.now() - startedAtMs
   const webuiUrl = runtime.webui?.baseUrl ?? null
   const degradedServices = runtime.bootstrap.auditReport.failedItems.map((item) => item.fiberName)
-  if (typeof process.send === 'function') {
-    process.send({
-      type: IPC_WORKER_READY_TYPE,
-      pid: process.pid,
-      webuiUrl,
-      bootMs,
-      degradedServices,
-    })
-  }
+  sendIpcMessageToParent({
+    type: WorkerIpcMessageType.READY,
+    pid: process.pid,
+    webuiUrl,
+    bootMs,
+    degradedServices,
+  })
   const webuiSuffix = webuiUrl !== null ? `，WebUI：${webuiUrl}` : ''
   writeStdout(
     `Elysia-AI Worker 已就绪（耗时 ${String(bootMs)}ms，配置：${configPath}${webuiSuffix}）`,
@@ -289,6 +299,7 @@ interface MutableWorkerArgsState {
   auditGraceMs: number | undefined
   webuiHost: string | undefined
   webuiPort: number | undefined
+  isSupervisorDisabled: boolean
 }
 
 function consumeWorkerArgToken(
@@ -309,6 +320,9 @@ function consumeWorkerArgToken(
     case '--strict-required':
       state.isStrictRequired = true
       return 0
+    case '--no-supervisor':
+      state.isSupervisorDisabled = true
+      return 0
     case '--audit-grace-ms':
       state.auditGraceMs = parseNonNegativeIntFlag(readNextFlagValue(argv, index, token), token)
       return 1
@@ -328,7 +342,7 @@ function consumeWorkerArgToken(
 }
 
 /**
- * Parse CLI flags accepted by `elysia start`, `elysia web`, and direct `bootstrap.ts` execution.
+ * Parse CLI flags accepted by `elysia start`, `elysia web`, `elysia dev`, and direct `bootstrap.ts` execution.
  *
  * @param argv - Command-line arguments excluding `node` and script path.
  * @returns Parsed {@link ParsedWorkerArgs}.
@@ -341,6 +355,7 @@ export function parseWorkerArgs(argv: readonly string[]): ParsedWorkerArgs {
     auditGraceMs: undefined,
     webuiHost: undefined,
     webuiPort: undefined,
+    isSupervisorDisabled: false,
   }
   for (let index = 0; index < argv.length; index += 1) {
     index += consumeWorkerArgToken(argv, index, state)
@@ -352,6 +367,7 @@ export function parseWorkerArgs(argv: readonly string[]): ParsedWorkerArgs {
     auditGraceMs: state.auditGraceMs,
     ...(state.webuiHost !== undefined ? { webuiHost: state.webuiHost } : {}),
     ...(state.webuiPort !== undefined ? { webuiPort: state.webuiPort } : {}),
+    ...(state.isSupervisorDisabled ? { isSupervisorDisabled: true } : {}),
   })
 }
 
@@ -640,6 +656,23 @@ export async function startWorkerBootstrap(
   return buildWorkerRuntimeHandle(bootstrap)
 }
 
+function routeWorkerIpcMessage(
+  message: unknown,
+  onShutdown: (source: string) => void,
+  onDevChange: ((message: SupervisorDevChangeIpcMessage) => void) | undefined,
+): void {
+  if (!isSupervisorIpcMessage(message)) return
+  if (message.type === SupervisorIpcMessageType.PING) {
+    sendIpcMessageToParent(createWorkerPongMessage(message.ts))
+    return
+  }
+  if (message.type === SupervisorIpcMessageType.SHUTDOWN) {
+    onShutdown(SupervisorIpcMessageType.SHUTDOWN)
+    return
+  }
+  onDevChange?.(message)
+}
+
 /**
  * Bind `SIGINT`, `SIGTERM`, and supervisor IPC shutdown messages to the 6-step
  * graceful kernel shutdown protocol, returning an idempotent detach callback.
@@ -677,15 +710,9 @@ export function attachProcessShutdownHandlers(
       })
   }
 
-  const handleSignal = (signal: NodeJS.Signals): void => {
-    triggerGracefulShutdown(signal)
-  }
-
-  const handleIpcMessage = (message: unknown): void => {
-    if (isSupervisorShutdownMessage(message)) {
-      triggerGracefulShutdown(IPC_SUPERVISOR_SHUTDOWN_TYPE)
-    }
-  }
+  const handleSignal = (signal: NodeJS.Signals): void => triggerGracefulShutdown(signal)
+  const handleIpcMessage = (message: unknown): void =>
+    routeWorkerIpcMessage(message, triggerGracefulShutdown, options?.onDevChange)
 
   process.on(SIGNAL_SIGINT, handleSignal)
   process.on(SIGNAL_SIGTERM, handleSignal)
@@ -709,7 +736,7 @@ async function startWorkerForProcess(
   configPath: string,
   parsedArgs: ParsedWorkerArgs,
   processOptions: RunWorkerProcessOptions | undefined,
-  onControlledReload: (runtime: WorkerRuntimeHandle) => Promise<void>,
+  onControlledReload: (runtime: WorkerRuntimeHandle, reason: string) => Promise<void>,
   writeStderr: (line: string) => void,
 ): Promise<WorkerRuntimeHandle | null> {
   let runtime: WorkerRuntimeHandle | undefined
@@ -722,24 +749,47 @@ async function startWorkerForProcess(
       isWebuiEnabled: processOptions?.isWebuiEnabled,
       webuiHost: parsedArgs.webuiHost,
       webuiPort: parsedArgs.webuiPort,
+      shouldWatchConfig: processOptions?.shouldWatchConfig,
       logDestination: processOptions?.logDestination,
       onControlledReloadRequested: async () => {
-        if (runtime !== undefined) await onControlledReload(runtime)
+        if (runtime !== undefined) await onControlledReload(runtime, 'L2 configuration reload')
       },
     })
     return runtime
   } catch (error: unknown) {
-    writeStderr(`启动失败：${formatCliError(error)}`)
+    const message = formatCliError(error)
+    sendIpcMessageToParent({
+      type: WorkerIpcMessageType.FATAL_SUMMARY,
+      code: FATAL_STARTUP_CODE,
+      message,
+    })
+    writeStderr(`启动失败：${message}`)
     return null
   }
 }
 
+async function executeControlledReloadShutdown(
+  liveRuntime: WorkerRuntimeHandle,
+  reason: string,
+  detachReadyHook: (() => void) | undefined,
+  detachHandlers: (() => void) | undefined,
+): Promise<ExitCode> {
+  sendIpcMessageToParent({ type: WorkerIpcMessageType.REQUEST_RELOAD, reason, tier: 'L2' })
+  detachReadyHook?.()
+  const report = await liveRuntime.shutdown({
+    reason: ShutdownReason.L2_RESTART,
+    exitCode: ExitCode.CONTROLLED_RELOAD,
+  })
+  detachHandlers?.()
+  return toSafeExitCode(report.exitCode)
+}
+
 /**
- * Run the M1 Worker lifecycle until a shutdown signal (`SIGINT` / `SIGTERM` / IPC)
+ * Run the Worker lifecycle until a shutdown signal (`SIGINT` / `SIGTERM` / IPC)
  * or L2 reload request completes 6-step graceful shutdown.
  *
  * @param argv - Command-line flags forwarded to {@link parseWorkerArgs}.
- * @param options - Working directory and output hooks.
+ * @param options - Working directory, optional dev hooks, and output writers.
  * @returns Deterministic {@link ExitCode} (`0` on clean shutdown, `1` on fatal startup error, `51` on L2 reload).
  */
 export async function runWorkerProcess(
@@ -748,7 +798,6 @@ export async function runWorkerProcess(
 ): Promise<ExitCode> {
   const { writeStdout, writeStderr } = resolveCliOutputWriters(options)
   const startedAtMs = Date.now()
-
   const parsedArgs = parseWorkerArgsOrReport(argv, writeStderr)
   if (parsedArgs === null) return ExitCode.FATAL_STARTUP
 
@@ -756,34 +805,35 @@ export async function runWorkerProcess(
     options?.cwd ?? process.cwd(),
     parsedArgs.configPath ?? DEFAULT_CONFIG_FILENAME,
   )
-
   let resolveExit!: (code: ExitCode) => void
   const exitPromise = new Promise<ExitCode>((resolve) => {
     resolveExit = resolve
   })
   let detachHandlers: (() => void) | undefined
+  let detachReadyHook: (() => void) | undefined
+  const onReload = async (liveRuntime: WorkerRuntimeHandle, reason: string): Promise<void> => {
+    resolveExit(
+      await executeControlledReloadShutdown(liveRuntime, reason, detachReadyHook, detachHandlers),
+    )
+  }
 
   const runtime = await startWorkerForProcess(
     configPath,
     parsedArgs,
     options,
-    async (liveRuntime) => {
-      const report = await liveRuntime.shutdown({
-        reason: ShutdownReason.L2_RESTART,
-        exitCode: ExitCode.CONTROLLED_RELOAD,
-      })
-      detachHandlers?.()
-      resolveExit(toSafeExitCode(report.exitCode))
-    },
+    onReload,
     writeStderr,
   )
   if (runtime === null) return ExitCode.FATAL_STARTUP
 
   detachHandlers = attachProcessShutdownHandlers(runtime, {
+    onDevChange: options?.onDevChange,
     onShutdownComplete(report) {
+      detachReadyHook?.()
       resolveExit(toSafeExitCode(report.exitCode))
     },
   })
+  detachReadyHook = await options?.onRuntimeReady?.(runtime, (reason) => onReload(runtime, reason))
   notifyWorkerReady(runtime, configPath, startedAtMs, writeStdout)
   return exitPromise
 }

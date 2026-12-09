@@ -26,10 +26,12 @@
   "dependencies": {
     "@elysia-ai/kernel": "workspace:*",
     "better-sqlite3": "^13.2.0",
-    "kysely": "^0.29.9"
+    "kysely": "^0.29.9",
+    "pg": "^8.23.1"
   },
   "devDependencies": {
-    "@types/better-sqlite3": "^9.6.0"
+    "@types/better-sqlite3": "^9.6.0",
+    "@types/pg": "^8.23.1"
   },
   "license": "MIT"
 }

@@ -21,15 +21,17 @@ import {
   toFiberStatus,
 } from '@elysia-ai/kernel'
 import BetterSqlite3 from 'better-sqlite3'
-import { sql } from 'kysely'
+import { type PostgresPoolClient, sql } from 'kysely'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   CacheInvalidationEntity,
   type CacheInvalidationMessage,
   createInProcessInvalidationBus,
   DatabaseService,
+  DB_DIALECT_UNSUPPORTED_CODE,
   DbDialect,
   MigrationErrorCode,
+  type PostgresPoolLike,
   SQLITE_MEMORY_PATH,
 } from '../src/index.ts'
 
@@ -63,7 +65,13 @@ const SUMMARY_INLINE_URL_PASSWORD = 'inlinePass999'
 const SUMMARY_INLINE_BEARER_TOKEN = 'inlineBearer888'
 const INITIAL_SNAPSHOT_HASH = 'a'.repeat(SHA256_HEX_LENGTH)
 const UPDATED_SNAPSHOT_HASH = 'b'.repeat(SHA256_HEX_LENGTH)
-const POSTGRES_TEST_URL = 'postgres://user:pass@localhost:5432/elysia'
+const POSTGRES_SECRET_PASS = 'pgSuperSecretPass2026'
+const POSTGRES_TEST_URL = `postgres://user:${POSTGRES_SECRET_PASS}@localhost:5432/elysia`
+const UNSUPPORTED_MYSQL_PASS = 'mysqlSecretLeak99'
+const UNSUPPORTED_MYSQL_URL = `mysql://root:${UNSUPPORTED_MYSQL_PASS}@localhost:3306/elysia`
+const MOCK_PG_TOTAL_COUNT = 3
+const MOCK_PG_IDLE_COUNT = 2
+const MOCK_PG_WAITING_COUNT = 0
 
 interface StubConfigOptions {
   readonly database: DatabaseConfig
@@ -190,6 +198,56 @@ afterEach(async () => {
     fs.rmSync(dirPath, { recursive: true, force: true })
   }
 })
+
+function createInMemoryServicePgPool(): {
+  readonly pool: PostgresPoolLike
+  readonly executedSql: string[]
+  readonly getEndCalls: () => number
+} {
+  const executedSql: string[] = []
+  const migrationRows: Record<string, unknown>[] = []
+  let endCalls = 0
+
+  const pool: PostgresPoolLike = {
+    options: {},
+    totalCount: MOCK_PG_TOTAL_COUNT,
+    idleCount: MOCK_PG_IDLE_COUNT,
+    waitingCount: MOCK_PG_WAITING_COUNT,
+    ended: false,
+    async connect(): Promise<PostgresPoolClient> {
+      return {
+        query: (async (sqlText: string, parameters: readonly unknown[]) => {
+          executedSql.push(sqlText)
+          if (sqlText.includes('from "schema_migrations"')) {
+            return { command: 'SELECT', rowCount: migrationRows.length, rows: migrationRows }
+          }
+          if (sqlText.startsWith('insert into "schema_migrations"')) {
+            const [scope, version, name, checksum, appliedAt, executionMs] = parameters
+            migrationRows.push({
+              scope,
+              version,
+              name,
+              checksum,
+              applied_at: appliedAt,
+              execution_ms: executionMs,
+            })
+            return { command: 'INSERT', rowCount: 1, rows: [] }
+          }
+          if (sqlText.includes('MAX(rev)')) {
+            return { command: 'SELECT', rowCount: 1, rows: [{ maxRev: null }] }
+          }
+          return { command: 'SELECT', rowCount: 1, rows: [{ probe: 1 }] }
+        }) as PostgresPoolClient['query'],
+        release() {},
+      }
+    },
+    async end(): Promise<void> {
+      endCalls += 1
+      ;(pool as { ended: boolean }).ended = true
+    },
+  }
+  return { pool, executedSql, getEndCalls: () => endCalls }
+}
 
 function createTestWorkspace(): { readonly rootDir: string; readonly kernel: KernelHandle } {
   const rootDir = fs.mkdtempSync(path.join(os.tmpdir(), TEMP_DIR_PREFIX))
@@ -338,12 +396,12 @@ describe('DatabaseService (ctx.db) Lifecycle, HealthCheck & Plugin Migrations', 
     ).rejects.toMatchObject({ code: MigrationErrorCode.FORBIDDEN_TABLE_ACCESS })
   })
 
-  it('rejects unsupported postgres dialect cleanly during M1 initialization', async () => {
+  it('rejects unsupported database URL protocols cleanly without leaking credentials', async () => {
     const { rootDir, kernel } = createTestWorkspace()
     await kernel.mountRootChild(RootChildGroup.CONTROL_PLANE, StubConfigService, {
       database: {
-        dialect: DbDialect.POSTGRES,
-        url: POSTGRES_TEST_URL,
+        dialect: DbDialect.SQLITE,
+        url: UNSUPPORTED_MYSQL_URL,
         pool: { max: DEFAULT_POOL_MAX },
       },
     })
@@ -360,8 +418,51 @@ describe('DatabaseService (ctx.db) Lifecycle, HealthCheck & Plugin Migrations', 
     }
 
     expect(ElysiaError.is(caughtError)).toBe(true)
-    expect((caughtError as ElysiaError).code).toBe('DB_DIALECT_UNSUPPORTED')
+    expect((caughtError as ElysiaError).code).toBe(DB_DIALECT_UNSUPPORTED_CODE)
     expect((caughtError as ElysiaError).httpStatus).toBe(HTTP_STATUS_NOT_IMPLEMENTED)
+    expect((caughtError as ElysiaError).message).not.toContain(UNSUPPORTED_MYSQL_PASS)
+    expect(JSON.stringify((caughtError as ElysiaError).details)).not.toContain(
+      UNSUPPORTED_MYSQL_PASS,
+    )
+  })
+
+  it('auto-dispatches postgres:// URLs with pool metrics, logical backup notice, and zero password logs', async () => {
+    const { rootDir, kernel } = createTestWorkspace()
+    const pgHarness = createInMemoryServicePgPool()
+    await kernel.mountRootChild(RootChildGroup.CONTROL_PLANE, StubConfigService, {
+      database: {
+        dialect: DbDialect.SQLITE,
+        url: POSTGRES_TEST_URL,
+        pool: { max: DEFAULT_POOL_MAX },
+      },
+    })
+
+    const dbFiber = kernel.mountRootChild(RootChildGroup.DATABASE, DatabaseService, {
+      baseDir: rootDir,
+      postgresPoolFactory: () => pgHarness.pool,
+    })
+    await dbFiber
+
+    const activeDb = kernel.root.get('db', true) as DatabaseService
+    expect(activeDb.dialect).toBe(DbDialect.POSTGRES)
+
+    const health = await activeDb.healthCheck()
+    expect(health.isHealthy).toBe(true)
+    expect(health.dialect).toBe(DbDialect.POSTGRES)
+    expect(health.journalMode).toBeNull()
+    expect(health.pool).toEqual({
+      totalCount: MOCK_PG_TOTAL_COUNT,
+      idleCount: MOCK_PG_IDLE_COUNT,
+      waitingCount: MOCK_PG_WAITING_COUNT,
+    })
+    expect(pgHarness.executedSql.some((stmt) => stmt.includes('VACUUM INTO'))).toBe(false)
+
+    await dbFiber.dispose()
+    expect(pgHarness.getEndCalls()).toBe(1)
+
+    const allLogsText = JSON.stringify(kernel.logBuffer.queryAfter(0).items)
+    expect(allLogsText).toContain('pg_dump')
+    expect(allLogsText).not.toContain(POSTGRES_SECRET_PASS)
   })
 })
 
