@@ -1,6 +1,15 @@
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
+import {
+  ExitCode,
+  formatCliHelp,
+  parseWorkerArgs,
+  runCli,
+  runConfigValidateCommand,
+  startWorkerBootstrap,
+  type WorkerRuntimeHandle,
+} from '@elysia-ai/cli'
 import { createSqliteConnection } from '@elysia-ai/database'
 import { KernelErrorCode, LogLevel, type ShutdownReport } from '@elysia-ai/kernel'
 import { createTempWorkspace, type TempWorkspace } from '@elysia-ai/test-utils'
@@ -21,15 +30,6 @@ import {
   WsTopic,
 } from '@elysia-ai/webui'
 import { afterEach, describe, expect, it } from 'vitest'
-import {
-  ExitCode,
-  formatCliHelp,
-  parseWorkerArgs,
-  runCli,
-  runConfigValidateCommand,
-  startWorkerBootstrap,
-  type WorkerRuntimeHandle,
-} from '../../apps/cli/dist/bin.js'
 
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url))
 const REPO_ROOT = path.resolve(THIS_DIR, '../..')

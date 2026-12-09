@@ -3,6 +3,12 @@
   "version": "0.1.0",
   "description": "Elysia-AI CLI entrypoint and worker lifecycle orchestrator",
   "type": "module",
+  "exports": {
+    ".": {
+      "types": "./dist/bin.d.ts",
+      "default": "./dist/bin.js"
+    }
+  },
   "bin": {
     "elysia": "./dist/bin.js"
   },
