@@ -48,6 +48,12 @@ const TEST_CAPABILITIES: BotCapabilities = {
 const SILENT_LOG_DESTINATION = { write: (): void => {} }
 
 const SHORT_RECONNECT_BASE_MS = 200
+const FAST_RECONNECT_TEST_DELAY_MS = 50
+const HEARTBEAT_TEST_INTERVAL_MS = 40
+const HEARTBEAT_TEST_TIMEOUT_MS = 60
+const HEARTBEAT_TIMEOUT_CLOSE_CODE = 4000
+const REQUIRED_ALIVE_PING_COUNT = 3
+const LONG_FAKE_TIMER_ADVANCE_MS = 60_000
 const SHORT_MEDIA_TTL_MS = 30
 const LONG_MEDIA_TTL_MS = 60_000
 const SMALL_MEDIA_QUOTA_BYTES = 16
@@ -104,9 +110,14 @@ class StubAdapter extends Adapter {
 class SyntheticWebSocket extends EventEmitter {
   readyState: number = WebSocket.CONNECTING
   closeCalls: Array<{ readonly code?: number; readonly reason?: string }> = []
+  pingCount = 0
 
   addEventListener(type: string, listener: (event: unknown) => void): void {
     this.on(type, listener)
+  }
+
+  ping(): void {
+    this.pingCount += 1
   }
 
   close(code?: number, reason?: string): void {
@@ -117,6 +128,10 @@ class SyntheticWebSocket extends EventEmitter {
   triggerOpen(): void {
     this.readyState = WebSocket.OPEN
     this.emit('open', {})
+  }
+
+  triggerPong(): void {
+    this.emit('pong')
   }
 
   triggerMessage(data: unknown): void {
@@ -196,6 +211,121 @@ class RealLoopbackWsAdapter extends WsClientAdapter {
   }
 
   protected override onMessage(): void {}
+}
+
+class SyncThrowingWsAdapter extends WsClientAdapter {
+  readonly platform = 'sync-throw'
+  readonly openedConnectionIds: number[] = []
+  readonly received: Array<{ readonly text: string; readonly connectionId: number }> = []
+  private readonly targetUrl: string
+
+  constructor(ctx: Context, targetUrl: string) {
+    super(ctx, {
+      baseDelayMs: FAST_RECONNECT_TEST_DELAY_MS,
+      maxDelayMs: FAST_RECONNECT_TEST_DELAY_MS,
+      jitterRatio: 0,
+      heartbeatIntervalMs: 0,
+    })
+    this.targetUrl = targetUrl
+  }
+
+  protected override async prepareSocket(): Promise<PreparedSocket> {
+    return { url: this.targetUrl }
+  }
+
+  protected override onOpen(_socket: WebSocket, connectionId: number): void {
+    this.openedConnectionIds.push(connectionId)
+    if (connectionId === 1) throw new Error('sync onOpen boom')
+  }
+
+  protected override onMessage(data: unknown, connectionId: number): void {
+    const text = String(data)
+    if (text === 'boom') throw new Error('sync onMessage boom')
+    this.received.push({ text, connectionId })
+  }
+
+  protected override onClose(_code: number, _reason: string, connectionId: number): void {
+    if (connectionId === 1) throw new Error('sync onClose boom')
+  }
+}
+
+class HeartbeatLoopbackWsAdapter extends WsClientAdapter {
+  readonly platform = 'heartbeat-loopback'
+  readonly openedConnectionIds: number[] = []
+  readonly closedCodes: number[] = []
+  private readonly targetUrl: string
+
+  constructor(ctx: Context, targetUrl: string) {
+    super(ctx, {
+      baseDelayMs: FAST_RECONNECT_TEST_DELAY_MS,
+      maxDelayMs: FAST_RECONNECT_TEST_DELAY_MS,
+      jitterRatio: 0,
+      heartbeatIntervalMs: HEARTBEAT_TEST_INTERVAL_MS,
+      heartbeatTimeoutMs: HEARTBEAT_TEST_TIMEOUT_MS,
+    })
+    this.targetUrl = targetUrl
+  }
+
+  protected override async prepareSocket(): Promise<PreparedSocket> {
+    return { url: this.targetUrl }
+  }
+
+  protected override onOpen(_socket: WebSocket, connectionId: number): void {
+    this.openedConnectionIds.push(connectionId)
+  }
+
+  protected override onMessage(): void {}
+
+  protected override onClose(code: number): void {
+    this.closedCodes.push(code)
+  }
+}
+
+interface LoopbackWsFixture {
+  readonly server: WebSocketServer
+  readonly url: string
+  close(): Promise<void>
+}
+
+async function startLoopbackWsServer(autoPong = true): Promise<LoopbackWsFixture> {
+  const server = new WebSocketServer({ host: '127.0.0.1', port: 0, autoPong })
+  await new Promise<void>((resolve) => server.once('listening', resolve))
+  const address = server.address()
+  if (typeof address === 'string' || address === null) {
+    throw new Error('Unexpected WebSocketServer address')
+  }
+  return {
+    server,
+    url: `ws://127.0.0.1:${address.port}/`,
+    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+  }
+}
+
+interface ProcessErrorTrap {
+  readonly uncaught: unknown[]
+  readonly unhandled: unknown[]
+  dispose(): void
+}
+
+function installProcessErrorTrap(): ProcessErrorTrap {
+  const uncaught: unknown[] = []
+  const unhandled: unknown[] = []
+  const onUncaught = (error: unknown): void => {
+    uncaught.push(error)
+  }
+  const onUnhandled = (reason: unknown): void => {
+    unhandled.push(reason)
+  }
+  process.on('uncaughtException', onUncaught)
+  process.on('unhandledRejection', onUnhandled)
+  return {
+    uncaught,
+    unhandled,
+    dispose: () => {
+      process.off('uncaughtException', onUncaught)
+      process.off('unhandledRejection', onUnhandled)
+    },
+  }
 }
 
 function waitForCondition(
@@ -294,6 +424,7 @@ describe('WsClientAdapter connectionId fence, ws headers, and URL redaction', ()
     const firstSocket = adapter.sockets[0]
     if (firstSocket === undefined) throw new Error('expected first socket')
     firstSocket.triggerOpen()
+    await Promise.resolve()
     expect(adapter.openedConnectionIds).toEqual([1])
 
     // Start a fresh dial (simulating reconnect to epoch 2) while socket 1 still holds stale listeners.
@@ -303,11 +434,13 @@ describe('WsClientAdapter connectionId fence, ws headers, and URL redaction', ()
     const secondSocket = adapter.sockets[1]
     if (secondSocket === undefined) throw new Error('expected second socket')
     secondSocket.triggerOpen()
+    await Promise.resolve()
     expect(adapter.openedConnectionIds).toEqual([1, 2])
 
     // Delayed events from stale socket 1 must NOT reach handlers or close socket 2.
     firstSocket.triggerMessage('stale-payload')
     firstSocket.triggerClose(1006, 'late close from epoch 1')
+    await Promise.resolve()
 
     expect(adapter.receivedMessages).toEqual([])
     expect(adapter.closedEvents).toEqual([])
@@ -316,6 +449,7 @@ describe('WsClientAdapter connectionId fence, ws headers, and URL redaction', ()
 
     // Active socket 2 messages still arrive cleanly.
     secondSocket.triggerMessage('fresh-payload')
+    await Promise.resolve()
     expect(adapter.receivedMessages).toEqual([{ data: 'fresh-payload', connectionId: 2 }])
 
     await adapter.stop()
@@ -408,6 +542,130 @@ describe('WsClientAdapter connectionId fence, ws headers, and URL redaction', ()
       expect(logText).not.toContain('secret777')
     } finally {
       await adapter.stop()
+      vi.useRealTimers()
+    }
+  })
+
+  it('guards synchronous throws in onOpen, onMessage, and onClose without uncaughtException', async () => {
+    const fixture = await startLoopbackWsServer()
+    const serverSockets: WebSocket[] = []
+    fixture.server.on('connection', (ws) => {
+      serverSockets.push(ws)
+      if (serverSockets.length === 1) {
+        ws.send('boom')
+        ws.send('after-boom')
+        return
+      }
+      ws.send('after-reconnect')
+    })
+
+    const errorTrap = installProcessErrorTrap()
+    const controller = new AbortController()
+    const adapter = new SyncThrowingWsAdapter(kernel.root, fixture.url)
+
+    try {
+      await adapter.start(controller.signal)
+      await waitForCondition(() => adapter.received.some((item) => item.text === 'after-boom'))
+      serverSockets[0]?.close(TRANSIENT_CLOSE_CODE, 'trigger sync onClose throw')
+
+      await waitForCondition(() => adapter.received.some((item) => item.text === 'after-reconnect'))
+      expect(adapter.openedConnectionIds).toEqual([1, 2])
+      expect(errorTrap.uncaught).toEqual([])
+      expect(errorTrap.unhandled).toEqual([])
+
+      const logText = JSON.stringify(kernel.logBuffer.queryAfter(0).items)
+      expect(logText).toContain('onOpen handler error')
+      expect(logText).toContain('onMessage handler error')
+      expect(logText).toContain('onClose handler error')
+    } finally {
+      errorTrap.dispose()
+      await adapter.stop()
+      await fixture.close()
+    }
+  })
+
+  it('closes silent zombie sockets via base heartbeat watchdog and stays online when pong arrives', async () => {
+    const fixture = await startLoopbackWsServer(false)
+    const serverConnections: Array<{
+      pingsReceived: number
+      closeCode: number | null
+      closeReason: string
+    }> = []
+    fixture.server.on('connection', (ws) => {
+      const connIndex = serverConnections.length
+      const record = { pingsReceived: 0, closeCode: null as number | null, closeReason: '' }
+      serverConnections.push(record)
+      ws.on('ping', (payload) => {
+        record.pingsReceived += 1
+        // Connection #1 stays silent to trigger watchdog timeout; connection #2 answers pong.
+        if (connIndex >= 1) ws.pong(payload)
+      })
+      ws.on('close', (code, reason) => {
+        record.closeCode = code
+        record.closeReason = reason.toString('utf8')
+      })
+    })
+
+    const controller = new AbortController()
+    const adapter = new HeartbeatLoopbackWsAdapter(kernel.root, fixture.url)
+
+    try {
+      await adapter.start(controller.signal)
+      await waitForCondition(
+        () =>
+          adapter.openedConnectionIds.length >= 2 &&
+          (serverConnections[1]?.pingsReceived ?? 0) >= REQUIRED_ALIVE_PING_COUNT,
+      )
+
+      expect(serverConnections[0]?.pingsReceived).toBeGreaterThanOrEqual(1)
+      expect(serverConnections[0]?.closeCode).toBe(HEARTBEAT_TIMEOUT_CLOSE_CODE)
+      expect(serverConnections[0]?.closeReason).toBe('heartbeat timeout')
+      expect(adapter.closedCodes).toEqual([HEARTBEAT_TIMEOUT_CLOSE_CODE])
+      expect(adapter.openedConnectionIds).toEqual([1, 2])
+      expect(serverConnections).toHaveLength(2)
+      expect(serverConnections[1]?.closeCode).toBeNull()
+    } finally {
+      await adapter.stop()
+      await fixture.close()
+    }
+  })
+
+  it('disables base heartbeat watchdog when heartbeatIntervalMs is 0 and clears timers on stop', async () => {
+    vi.useFakeTimers()
+    const controller = new AbortController()
+    const disabledAdapter = new SyntheticWsAdapter(kernel.root, {
+      heartbeatIntervalMs: 0,
+      heartbeatTimeoutMs: HEARTBEAT_TEST_TIMEOUT_MS,
+    })
+    const activeAdapter = new SyntheticWsAdapter(kernel.root, {
+      heartbeatIntervalMs: HEARTBEAT_TEST_INTERVAL_MS,
+      heartbeatTimeoutMs: HEARTBEAT_TEST_TIMEOUT_MS,
+    })
+
+    try {
+      await disabledAdapter.start(controller.signal)
+      const disabledSocket = disabledAdapter.sockets[0]
+      if (disabledSocket === undefined) throw new Error('expected disabled socket')
+      disabledSocket.triggerOpen()
+      await vi.advanceTimersByTimeAsync(LONG_FAKE_TIMER_ADVANCE_MS)
+      expect(disabledSocket.pingCount).toBe(0)
+      expect(disabledSocket.closeCalls).toEqual([])
+
+      await activeAdapter.start(controller.signal)
+      const activeSocket = activeAdapter.sockets[0]
+      if (activeSocket === undefined) throw new Error('expected active socket')
+      activeSocket.triggerOpen()
+      await vi.advanceTimersByTimeAsync(HEARTBEAT_TEST_INTERVAL_MS)
+      expect(activeSocket.pingCount).toBe(1)
+      activeSocket.triggerPong()
+      await activeAdapter.stop()
+
+      await vi.advanceTimersByTimeAsync(LONG_FAKE_TIMER_ADVANCE_MS)
+      expect(activeSocket.pingCount).toBe(1)
+      expect(activeSocket.closeCalls).toHaveLength(1)
+    } finally {
+      await disabledAdapter.stop()
+      await activeAdapter.stop()
       vi.useRealTimers()
     }
   })

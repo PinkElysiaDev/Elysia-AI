@@ -3,7 +3,12 @@
  * and dynamic remote bot proxy (`SatoriRemoteBot` + `SatoriMessageEncoder`).
  */
 
-import type { CancellableOptions, Context, Disposable, ElysiaError } from '@elysia-ai/kernel'
+import {
+  type CancellableOptions,
+  type Context,
+  type Disposable,
+  ElysiaError,
+} from '@elysia-ai/kernel'
 import WebSocket from 'ws'
 import {
   Bot,
@@ -62,7 +67,6 @@ const DEFAULT_SAFE_CHUNK_LENGTH = 3_500
 const DEFAULT_RATE_PER_SEC = 3
 const DEFAULT_STREAMING_EDIT_INTERVAL_MS = 500
 const DEFAULT_WAIT_READY_TIMEOUT_MS = 10_000
-const HEARTBEAT_TIMEOUT_CLOSE_CODE = 4000
 const HTTP_STATUS_BAD_REQUEST = 400
 const HTTP_STATUS_UNAUTHORIZED = 401
 const HTTP_STATUS_FORBIDDEN = 403
@@ -620,8 +624,6 @@ export class SatoriClientAdapter extends WsClientAdapter {
   private readonly wsEventsUrl: string
   private readonly resolveToken: () => string | undefined
   private readonly platformPrefix: string | undefined
-  private readonly heartbeatIntervalMs: number
-  private readonly heartbeatTimeoutMs: number
   private readonly requestTimeoutMs: number
   private readonly fetchFn: SatoriFetchLike | undefined
   private readonly dnsLookup: SatoriDnsLookupFn | undefined
@@ -630,8 +632,6 @@ export class SatoriClientAdapter extends WsClientAdapter {
   private serverProxyUrls: readonly string[] = Object.freeze([])
   private lastSn: number | undefined
   private isReadyState = false
-  private heartbeatTimer: ReturnType<typeof setInterval> | null = null
-  private pongTimer: ReturnType<typeof setTimeout> | null = null
 
   /**
    * Construct a {@link SatoriClientAdapter} connected to an upstream Satori v1 server.
@@ -640,7 +640,17 @@ export class SatoriClientAdapter extends WsClientAdapter {
    * @param options - Endpoint, authentication, heartbeat, and reconnect configuration.
    */
   constructor(ctx: Context, options: SatoriClientAdapterOptions) {
-    super(ctx, options.reconnectPolicy)
+    super(ctx, {
+      ...options.reconnectPolicy,
+      heartbeatIntervalMs:
+        options.heartbeatIntervalMs ??
+        options.reconnectPolicy?.heartbeatIntervalMs ??
+        DEFAULT_SATORI_HEARTBEAT_INTERVAL_MS,
+      heartbeatTimeoutMs:
+        options.heartbeatTimeoutMs ??
+        options.reconnectPolicy?.heartbeatTimeoutMs ??
+        DEFAULT_SATORI_HEARTBEAT_TIMEOUT_MS,
+    })
     const staticToken = options.token?.trim()
     if (options.resolveToken === undefined && (!staticToken || staticToken.length === 0)) {
       throw createProtocolError({
@@ -654,8 +664,6 @@ export class SatoriClientAdapter extends WsClientAdapter {
     this.resolveToken = options.resolveToken ?? (() => staticToken)
     this.platformPrefix = options.platformPrefix
     this.platform = formatFederatedPlatform(SATORI_PLATFORM_NAME, options.platformPrefix)
-    this.heartbeatIntervalMs = options.heartbeatIntervalMs ?? DEFAULT_SATORI_HEARTBEAT_INTERVAL_MS
-    this.heartbeatTimeoutMs = options.heartbeatTimeoutMs ?? DEFAULT_SATORI_HEARTBEAT_TIMEOUT_MS
     this.requestTimeoutMs = options.requestTimeoutMs ?? DEFAULT_SATORI_REQUEST_TIMEOUT_MS
     this.fetchFn = options.fetchFn
     this.dnsLookup = options.dnsLookup
@@ -736,7 +744,11 @@ export class SatoriClientAdapter extends WsClientAdapter {
       },
     }
     socket.send(JSON.stringify(identifyFrame))
-    this.startHeartbeat(socket, connectionId)
+  }
+
+  protected override sendHeartbeat(socket: WebSocket, connectionId: number): void {
+    if (connectionId !== this.currentConnectionId || socket.readyState !== WebSocket.OPEN) return
+    socket.send(JSON.stringify({ op: SatoriOpcode.PING }))
   }
 
   protected override onMessage(rawFrame: unknown, connectionId: number): void {
@@ -752,12 +764,11 @@ export class SatoriClientAdapter extends WsClientAdapter {
       return
     }
     if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return
-    this.dispatchSignalFrame(parsed as Partial<SatoriSignalFrame>)
+    this.dispatchSignalFrame(parsed as Partial<SatoriSignalFrame>, connectionId)
   }
 
   protected override onClose(code: number, reason: string, connectionId: number): void {
     if (connectionId !== this.currentConnectionId) return
-    this.clearHeartbeatTimers()
     this.isReadyState = false
     const isFatal = this.policy.fatalCloseCodes.includes(code)
     const nextStatus = isFatal ? LoginStatus.OFFLINE : LoginStatus.RECONNECTING
@@ -782,7 +793,6 @@ export class SatoriClientAdapter extends WsClientAdapter {
   }
 
   override async stop(): Promise<void> {
-    this.clearHeartbeatTimers()
     this.isReadyState = false
     await super.stop()
     this.rejectReadyWaiters(
@@ -795,9 +805,9 @@ export class SatoriClientAdapter extends WsClientAdapter {
     this.disposeAllRemoteBots()
   }
 
-  private dispatchSignalFrame(frame: Partial<SatoriSignalFrame>): void {
+  private dispatchSignalFrame(frame: Partial<SatoriSignalFrame>, connectionId: number): void {
     if (frame.op === SatoriOpcode.PONG) {
-      this.clearPongTimer()
+      this.markHeartbeatAlive(connectionId)
       return
     }
     if (frame.op === SatoriOpcode.READY && frame.body !== undefined) {
@@ -882,10 +892,38 @@ export class SatoriClientAdapter extends WsClientAdapter {
       fetchFn: this.fetchFn,
       dnsLookup: this.dnsLookup,
     })
-    const disposeBot = this.ctx.protocol.registerBot(bot)
+    let disposeBot: Disposable
+    try {
+      disposeBot = this.ctx.protocol.registerBot(bot)
+    } catch (error: unknown) {
+      this.logRemoteBotRegistrationError(bot, error)
+      return
+    }
     this.bots.add(bot)
     this.remoteBots.set(key, { bot, disposeBot })
     bot.setStatus(satoriStatusToLoginStatus(login.status), 'satori remote login synced')
+  }
+
+  private logRemoteBotRegistrationError(bot: SatoriRemoteBot, error: unknown): void {
+    const logger = this.ctx.logger(LOGGER_SCOPE)
+    const isConflict = ElysiaError.is(error) && error.code === ProtocolErrorCode.BOT_CONFLICT
+    if (isConflict) {
+      logger.error(
+        {
+          err: error,
+          code: error.code,
+          platform: bot.platform,
+          botId: bot.botId,
+          platformPrefix: this.platformPrefix,
+        },
+        'skipped conflicting Satori remote bot registration; configure platformPrefix to isolate remote bots from local accounts',
+      )
+      return
+    }
+    logger.error(
+      { err: error, platform: bot.platform, botId: bot.botId },
+      'failed to register Satori remote bot',
+    )
   }
 
   private removeRemoteBotByKey(key: string): void {
@@ -900,48 +938,6 @@ export class SatoriClientAdapter extends WsClientAdapter {
     for (const key of [...this.remoteBots.keys()]) {
       this.removeRemoteBotByKey(key)
     }
-  }
-
-  private startHeartbeat(socket: WebSocket, connectionId: number): void {
-    this.clearHeartbeatTimers()
-    this.heartbeatTimer = setInterval(() => {
-      if (connectionId !== this.currentConnectionId || socket.readyState !== WebSocket.OPEN) {
-        this.clearHeartbeatTimers()
-        return
-      }
-      socket.send(JSON.stringify({ op: SatoriOpcode.PING }))
-      this.armPongTimeout(socket, connectionId)
-    }, this.heartbeatIntervalMs)
-    this.heartbeatTimer.unref?.()
-  }
-
-  private armPongTimeout(socket: WebSocket, connectionId: number): void {
-    this.clearPongTimer()
-    this.pongTimer = setTimeout(() => {
-      if (connectionId !== this.currentConnectionId) return
-      this.ctx
-        .logger(LOGGER_SCOPE)
-        .warn({ connectionId }, 'Satori heartbeat PONG timeout; closing socket to reconnect')
-      if (socket.readyState === WebSocket.OPEN) {
-        socket.close(HEARTBEAT_TIMEOUT_CLOSE_CODE, 'heartbeat timeout')
-      }
-    }, this.heartbeatTimeoutMs)
-    this.pongTimer.unref?.()
-  }
-
-  private clearPongTimer(): void {
-    if (this.pongTimer !== null) {
-      clearTimeout(this.pongTimer)
-      this.pongTimer = null
-    }
-  }
-
-  private clearHeartbeatTimers(): void {
-    if (this.heartbeatTimer !== null) {
-      clearInterval(this.heartbeatTimer)
-      this.heartbeatTimer = null
-    }
-    this.clearPongTimer()
   }
 
   private rejectReadyWaiters(error: Error): void {

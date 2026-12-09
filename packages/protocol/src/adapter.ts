@@ -27,9 +27,11 @@ const URL_REDACTED_MARKER = '***'
 const INVALID_URL_REDACTED = '[INVALID_URL_REDACTED]'
 const SENSITIVE_QUERY_PARAM_PATTERN = /token|secret|key|auth|pass/i
 const WS_NORMAL_CLOSE_CODE = 1000
+const WS_HEARTBEAT_TIMEOUT_CLOSE_CODE = 4000
 const WS_STOPPING_CLOSE_REASON = 'adapter stopping'
 const WS_STALE_CLOSE_REASON = 'stale connection'
 const WS_SUPERSEDED_CLOSE_REASON = 'superseded connection'
+const WS_HEARTBEAT_TIMEOUT_CLOSE_REASON = 'heartbeat timeout'
 const MIN_RECONNECT_DELAY_MS = 200
 const BACKOFF_EXPONENT_BASE = 2
 const JITTER_CENTER_SCALE = 2
@@ -53,9 +55,9 @@ export interface WsReconnectPolicy {
   readonly stableResetMs: number
   /** WebSocket close codes treated as fatal auth/config errors that halt auto-reconnect. */
   readonly fatalCloseCodes: readonly number[]
-  /** Recommended heartbeat ping interval in milliseconds for subclasses. */
+  /** Heartbeat probe interval in milliseconds (`<= 0` disables the base heartbeat watchdog). */
   readonly heartbeatIntervalMs: number
-  /** Recommended heartbeat pong timeout in milliseconds for subclasses. */
+  /** Maximum wait for a heartbeat acknowledgement in milliseconds (`<= 0` disables). */
   readonly heartbeatTimeoutMs: number
 }
 
@@ -141,6 +143,9 @@ export abstract class Adapter {
  * - Uses a monotonically increasing `connectionId` epoch fence so delayed events from
  *   previous sockets can never corrupt or close a newer connection.
  * - Applies exponential backoff with jitter and halts on `fatalCloseCodes`.
+ * - Runs a configurable heartbeat watchdog (`heartbeatIntervalMs` / `heartbeatTimeoutMs`)
+ *   with customizable probe and acknowledgement hooks.
+ * - Isolates synchronous and asynchronous subclass callback errors from crashing the process.
  * - Redacts URL credentials before emitting any log record.
  */
 export abstract class WsClientAdapter extends Adapter {
@@ -149,10 +154,20 @@ export abstract class WsClientAdapter extends Adapter {
   private socket: WebSocket | null = null
   private retryTimer: ReturnType<typeof setTimeout> | null = null
   private stableTimer: ReturnType<typeof setTimeout> | null = null
+  #watchdogIntervalTimer: ReturnType<typeof setInterval> | null = null
+  #watchdogTimeoutTimer: ReturnType<typeof setTimeout> | null = null
   private isStopped = false
   private detachAbortListener: (() => void) | null = null
 
   protected readonly policy: WsReconnectPolicy
+
+  /**
+   * Whether inbound `message` frames also satisfy a pending heartbeat timeout.
+   *
+   * Disabled (`false`) by default so stalled peers that stop acknowledging heartbeats
+   * are detected reliably; subclasses may override to `true` for traffic-based liveness.
+   */
+  protected readonly shouldRefreshHeartbeatOnMessage: boolean = false
 
   /**
    * Construct a {@link WsClientAdapter} with optional reconnect policy overrides.
@@ -181,6 +196,33 @@ export abstract class WsClientAdapter extends Adapter {
 
   /** Optional hook invoked when the active socket epoch closes. */
   protected onClose(_code: number, _reason: string, _connectionId: number): void {}
+
+  /**
+   * Emit a heartbeat probe for the active socket epoch.
+   *
+   * Defaults to a Node `ws` RFC 6455 `ping` control frame; subclasses with application-level
+   * heartbeats may override this method and call {@link markHeartbeatAlive} upon acknowledgement.
+   *
+   * @param ws - Active WebSocket instance.
+   * @param _connectionId - Monotonic connection epoch identifier.
+   */
+  protected sendHeartbeat(ws: WebSocket, _connectionId: number): void {
+    if (ws.readyState !== WebSocket.OPEN) return
+    ws.ping()
+  }
+
+  /**
+   * Acknowledge heartbeat liveness for `connectionId`, clearing any pending timeout timer.
+   *
+   * Invoked automatically on inbound WebSocket `pong` control frames (and optionally on inbound
+   * messages when {@link shouldRefreshHeartbeatOnMessage} is `true`).
+   *
+   * @param connectionId - Monotonic connection epoch identifier.
+   */
+  protected markHeartbeatAlive(connectionId: number): void {
+    if (!this.isCurrentConnection(connectionId)) return
+    this.#clearWatchdogTimeoutTimer()
+  }
 
   /**
    * Instantiate the underlying `ws` {@link WebSocket} carrying custom HTTP headers.
@@ -315,9 +357,14 @@ export abstract class WsClientAdapter extends Adapter {
 
     ws.addEventListener('message', (event) => {
       if (!this.isCurrentConnection(connId)) return
-      void Promise.resolve(this.onMessage(event.data, connId)).catch((error: unknown) => {
-        logger.error({ err: error, connectionId: connId }, 'onMessage handler error')
-      })
+      if (this.shouldRefreshHeartbeatOnMessage) {
+        this.markHeartbeatAlive(connId)
+      }
+      this.#runGuardedHandler(connId, 'onMessage', () => this.onMessage(event.data, connId))
+    })
+
+    ws.on('pong', () => {
+      this.markHeartbeatAlive(connId)
     })
 
     ws.addEventListener('close', (event) => {
@@ -330,12 +377,27 @@ export abstract class WsClientAdapter extends Adapter {
     })
   }
 
+  #runGuardedHandler(
+    connId: number,
+    handlerName: string,
+    handler: () => void | Promise<void>,
+  ): void {
+    const logger = this.ctx.logger(`${ADAPTER_LOGGER_PREFIX}${this.platform}`)
+    void Promise.resolve()
+      .then(() => {
+        if (!this.isCurrentConnection(connId)) return
+        return handler()
+      })
+      .catch((error: unknown) => {
+        logger.error({ err: error, connectionId: connId }, `${handlerName} handler error`)
+      })
+  }
+
   private handleSocketOpen(ws: WebSocket, connId: number): void {
     if (!this.isCurrentConnection(connId)) {
       ws.close(WS_NORMAL_CLOSE_CODE, WS_STALE_CLOSE_REASON)
       return
     }
-    const logger = this.ctx.logger(`${ADAPTER_LOGGER_PREFIX}${this.platform}`)
     this.stableTimer = setTimeout(() => {
       if (connId === this.connectionId) {
         this.attempt = 0
@@ -343,9 +405,8 @@ export abstract class WsClientAdapter extends Adapter {
     }, this.policy.stableResetMs)
     this.stableTimer.unref?.()
 
-    void Promise.resolve(this.onOpen(ws, connId)).catch((error: unknown) => {
-      logger.error({ err: error, connectionId: connId }, 'onOpen handler error')
-    })
+    this.#startHeartbeatWatchdog(ws, connId)
+    this.#runGuardedHandler(connId, 'onOpen', () => this.onOpen(ws, connId))
   }
 
   private handleSocketClose(
@@ -359,7 +420,14 @@ export abstract class WsClientAdapter extends Adapter {
     if (connId !== this.connectionId) return
     this.clearTimers()
     this.socket = null
-    this.onClose(code, reason, connId)
+
+    try {
+      this.onClose(code, reason, connId)
+    } catch (error: unknown) {
+      this.ctx
+        .logger(`${ADAPTER_LOGGER_PREFIX}${this.platform}`)
+        .error({ err: error, code, reason, connectionId: connId }, 'onClose handler error')
+    }
 
     if (this.isStopped || signal.aborted) return
     if (this.policy.fatalCloseCodes.includes(code)) {
@@ -372,6 +440,69 @@ export abstract class WsClientAdapter extends Adapter {
       return
     }
     this.scheduleReconnect(signal)
+  }
+
+  #isWatchdogEnabled(): boolean {
+    const { heartbeatIntervalMs, heartbeatTimeoutMs } = this.policy
+    return (
+      Number.isFinite(heartbeatIntervalMs) &&
+      heartbeatIntervalMs > 0 &&
+      Number.isFinite(heartbeatTimeoutMs) &&
+      heartbeatTimeoutMs > 0
+    )
+  }
+
+  #startHeartbeatWatchdog(ws: WebSocket, connId: number): void {
+    this.#clearWatchdogTimers()
+    if (!this.#isWatchdogEnabled()) return
+
+    this.#watchdogIntervalTimer = setInterval(() => {
+      this.#runWatchdogProbe(ws, connId)
+    }, this.policy.heartbeatIntervalMs)
+    this.#watchdogIntervalTimer.unref?.()
+  }
+
+  #runWatchdogProbe(ws: WebSocket, connId: number): void {
+    if (!this.isCurrentConnection(connId) || ws.readyState !== WebSocket.OPEN) {
+      this.#clearWatchdogTimers()
+      return
+    }
+    this.#armWatchdogTimeout(ws, connId)
+    try {
+      this.sendHeartbeat(ws, connId)
+    } catch (error: unknown) {
+      this.#closeUnhealthySocket(
+        ws,
+        connId,
+        'sendHeartbeat failed; closing socket to reconnect',
+        error,
+      )
+    }
+  }
+
+  #armWatchdogTimeout(ws: WebSocket, connId: number): void {
+    // Keep an already-armed timeout active so shorter probe intervals never reset the deadline.
+    if (this.#watchdogTimeoutTimer !== null) return
+    this.#watchdogTimeoutTimer = setTimeout(() => {
+      this.#watchdogTimeoutTimer = null
+      this.#closeUnhealthySocket(
+        ws,
+        connId,
+        'websocket heartbeat timeout; closing socket to reconnect',
+      )
+    }, this.policy.heartbeatTimeoutMs)
+    this.#watchdogTimeoutTimer.unref?.()
+  }
+
+  #closeUnhealthySocket(ws: WebSocket, connId: number, logMessage: string, error?: unknown): void {
+    if (!this.isCurrentConnection(connId)) return
+    this.#clearWatchdogTimers()
+    const logPayload =
+      error !== undefined ? { err: error, connectionId: connId } : { connectionId: connId }
+    this.ctx.logger(`${ADAPTER_LOGGER_PREFIX}${this.platform}`).warn(logPayload, logMessage)
+    if (ws.readyState === WebSocket.OPEN) {
+      ws.close(WS_HEARTBEAT_TIMEOUT_CLOSE_CODE, WS_HEARTBEAT_TIMEOUT_CLOSE_REASON)
+    }
   }
 
   private computeBackoffDelayMs(): number {
@@ -396,6 +527,22 @@ export abstract class WsClientAdapter extends Adapter {
       this.retryTimer = null
       void this.dial(signal)
     }, delayMs)
+    this.retryTimer.unref?.()
+  }
+
+  #clearWatchdogTimeoutTimer(): void {
+    if (this.#watchdogTimeoutTimer !== null) {
+      clearTimeout(this.#watchdogTimeoutTimer)
+      this.#watchdogTimeoutTimer = null
+    }
+  }
+
+  #clearWatchdogTimers(): void {
+    if (this.#watchdogIntervalTimer !== null) {
+      clearInterval(this.#watchdogIntervalTimer)
+      this.#watchdogIntervalTimer = null
+    }
+    this.#clearWatchdogTimeoutTimer()
   }
 
   private clearTimers(): void {
@@ -407,6 +554,7 @@ export abstract class WsClientAdapter extends Adapter {
       clearTimeout(this.stableTimer)
       this.stableTimer = null
     }
+    this.#clearWatchdogTimers()
   }
 }
 

@@ -23,6 +23,7 @@ import {
   InteractionKind,
   LoginStatus,
   MessageEncoder,
+  ProtocolErrorCode,
   ProtocolRequestKind,
   ProtocolService,
   type ResolvedMedia,
@@ -274,6 +275,31 @@ async function mountKernelWithProtocol(): Promise<KernelHandle> {
   const kernel = createKernel({ rootDir: process.cwd(), logDestination: SILENT_LOG_DESTINATION })
   await kernel.mountRootChild(RootChildGroup.BUSINESS, ProtocolService)
   return kernel
+}
+
+function installProcessErrorTrap(): {
+  readonly uncaught: unknown[]
+  readonly unhandled: unknown[]
+  dispose(): void
+} {
+  const uncaught: unknown[] = []
+  const unhandled: unknown[] = []
+  const onUncaught = (error: unknown): void => {
+    uncaught.push(error)
+  }
+  const onUnhandled = (reason: unknown): void => {
+    unhandled.push(reason)
+  }
+  process.on('uncaughtException', onUncaught)
+  process.on('unhandledRejection', onUnhandled)
+  return {
+    uncaught,
+    unhandled,
+    dispose: () => {
+      process.off('uncaughtException', onUncaught)
+      process.off('unhandledRejection', onUnhandled)
+    },
+  }
 }
 
 describe('Satori v1 Element XML/AST codec', () => {
@@ -959,5 +985,93 @@ describe('Satori replay ring window, SSRF proxy defenses, and ctx.effect cleanup
     await serverFiber.dispose()
     expect(mountedServer.listeningPort).toBeNull()
     await clientKernel.shutdown()
+  })
+
+  it('catches PROTO_BOT_CONFLICT without platformPrefix while keeping local and other remote bots healthy', async () => {
+    const serverKernel = await mountKernelWithProtocol()
+    const serverCollidingBot = new MockLocalBot(serverKernel.root, TEST_PLATFORM, TEST_BOT_ID)
+    const serverHealthyBot = new MockLocalBot(serverKernel.root, TEST_PLATFORM, SECOND_BOT_ID)
+    serverKernel.root.protocol.registerBot(serverCollidingBot)
+    serverKernel.root.protocol.registerBot(serverHealthyBot)
+    serverCollidingBot.setStatus(LoginStatus.ONLINE)
+    serverHealthyBot.setStatus(LoginStatus.ONLINE)
+
+    const satoriServer = new SatoriServer(serverKernel.root, {
+      host: '127.0.0.1',
+      port: 0,
+      token: TEST_TOKEN,
+      dnsLookup: createPublicDnsLookup(),
+    })
+    await satoriServer.start()
+
+    // Pre-register a local bot with the same (platform, self_id) on the client node.
+    const clientLocalBot = new MockLocalBot(kernel.root, TEST_PLATFORM, TEST_BOT_ID)
+    kernel.root.protocol.registerBot(clientLocalBot)
+    clientLocalBot.setStatus(LoginStatus.ONLINE)
+
+    const errorTrap = installProcessErrorTrap()
+    const clientAbort = new AbortController()
+    const clientAdapter = new SatoriClientAdapter(kernel.root, {
+      endpoint: satoriServer.endpointUrl as string,
+      token: TEST_TOKEN,
+      dnsLookup: createPublicDnsLookup(),
+    })
+    kernel.root.protocol.registerAdapter(clientAdapter)
+
+    try {
+      await clientAdapter.start(clientAbort.signal)
+      await clientAdapter.waitUntilReady()
+
+      expect(kernel.root.protocol.getBot(TEST_PLATFORM, TEST_BOT_ID)).toBe(clientLocalBot)
+      expect(clientAdapter.isOwnedBot(clientLocalBot)).toBe(false)
+
+      const remoteHealthyBot = kernel.root.protocol.getBot(TEST_PLATFORM, SECOND_BOT_ID)
+      expect(remoteHealthyBot).toBeInstanceOf(SatoriRemoteBot)
+      expect(remoteHealthyBot?.status).toBe(LoginStatus.ONLINE)
+      expect(remoteHealthyBot !== undefined && clientAdapter.isOwnedBot(remoteHealthyBot)).toBe(
+        true,
+      )
+
+      const sendResult = await kernel.root.protocol.send(
+        {
+          platform: TEST_PLATFORM,
+          botId: SECOND_BOT_ID,
+          channelId: 'ch-healthy',
+          guildId: 'g-1',
+          isDirect: false,
+        },
+        'remote bot still healthy',
+      )
+      expect(sendResult.messageIds).toEqual(['srv-msg-1'])
+      expect(serverHealthyBot.sentCalls).toHaveLength(1)
+
+      serverCollidingBot.setStatus(LoginStatus.RECONNECTING)
+      const relayedIds: string[] = []
+      kernel.root.on('protocol/message', (ev) => relayedIds.push(ev.message.id))
+      serverKernel.root.emit(
+        'protocol/message',
+        createSampleInboundMessage(SECOND_BOT_ID, 'healthy-in-1', 'after conflict update'),
+      )
+      await waitForCondition(() => relayedIds.includes('healthy-in-1'))
+
+      expect(errorTrap.uncaught).toEqual([])
+      expect(errorTrap.unhandled).toEqual([])
+      const serializedErrors = JSON.stringify(
+        kernel.logBuffer.queryAfter(0).items.filter((entry) => entry.level === 'error'),
+      )
+      expect(serializedErrors).toContain(ProtocolErrorCode.BOT_CONFLICT)
+      expect(serializedErrors).toContain('platformPrefix')
+
+      clientAbort.abort()
+      await clientAdapter.stop()
+      expect(kernel.root.protocol.getBot(TEST_PLATFORM, TEST_BOT_ID)).toBe(clientLocalBot)
+      expect(kernel.root.protocol.getBot(TEST_PLATFORM, SECOND_BOT_ID)).toBeUndefined()
+    } finally {
+      errorTrap.dispose()
+      clientAbort.abort()
+      await clientAdapter.stop()
+      await satoriServer.stop()
+      await serverKernel.shutdown()
+    }
   })
 })
