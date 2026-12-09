@@ -87,20 +87,15 @@ import {
   SessionErrorCode,
 } from '../session/types.ts'
 import {
-  type AgentBackendExecution,
   type AgentExecutionBackend,
-  type AgentExecutionRequest,
-  createNarrowedChildToolRegistry,
-  createSubagentCancelError,
+  createInProcessAgentBackend,
   createSubagentManager,
-  IN_PROCESS_SUBAGENT_BACKEND_ID,
   type SubagentForkInput,
   type SubagentHandle,
   type SubagentManager,
   type SubagentMirroredApprovalRequest,
   type SubagentMirroredApprovalResolved,
   type SubagentProfileRootDescriptor,
-  type SubagentResult,
   type SubagentRunRecord,
   SubagentRunStatus,
   type SubagentSpawnInput,
@@ -124,6 +119,7 @@ import {
   type ResolvedSandboxPolicy,
   type SkillGateCheckRequest,
   type SkillGateCheckResult,
+  type SkillGateValidator,
   type ToolOutputSpillContext,
 } from '../tools/pipeline.ts'
 import {
@@ -170,9 +166,7 @@ const AGENT_LOGGER_SCOPE = 'agent'
 const AGENT_LIFECYCLE_EFFECT_LABEL = 'agent:loop-lifecycle'
 const DEFAULT_SHUTDOWN_ABORT_REASON = 'service_shutdown'
 const DEFAULT_MANUAL_CANCEL_REASON = 'turn_cancelled'
-const DEFAULT_SUBAGENT_CANCEL_REASON = 'subagent_cancelled'
 const SESSION_ARCHIVED_CANCEL_REASON = 'session_archived'
-const IN_PROCESS_BACKEND_KIND = 'in-process' as const
 const ABORT_EVENT_NAME = 'abort' as const
 const DATA_DIR_SEGMENT = 'data'
 const SPILLS_DIR_SEGMENT = 'spills'
@@ -183,6 +177,7 @@ const GROUP_KEY_SEGMENT = ':group:'
 const CLI_PLATFORM_NAME = 'cli'
 const FUSION_TARGET_METADATA_KEY = 'fusionTarget'
 const FUSION_SCOPE_METADATA_KEY = 'fusionScope'
+const FUSION_ALLOWED_TOOLS_METADATA_KEY = 'fusionAllowedTools'
 const DEFAULT_DREAM_SWEEP_INTERVAL_MS = 6 * 60 * 60 * 1_000
 const DEFAULT_SPILL_CLEANUP_INTERVAL_MS = 6 * 60 * 60 * 1_000
 const MIN_MAINTENANCE_INTERVAL_MS = 10
@@ -288,6 +283,19 @@ interface ActiveAgentRuntime {
   readonly toolSearch: ToolSearch
   readonly pipeline: FiveGateToolPipeline
   readonly subagentManager: SubagentManager
+}
+
+interface SubagentSubsystemDeps {
+  readonly appender: EventAppender
+  readonly inbox: DurableInbox
+  readonly spillStore: SpillStore
+  readonly tokenMeter: TokenMeter
+  readonly compaction: CompactionEngine
+  readonly approvalBroker: ApprovalBroker
+  readonly skillRegistry: SkillRegistry
+  readonly toolSearch: ToolSearch
+  readonly checkSkillGate: SkillGateValidator | undefined
+  readonly logger: ReturnType<Context['logger']>
 }
 
 interface StartedSubsystemsHandle {
@@ -503,6 +511,18 @@ function extractMetadataRecord(
   return isPlainRecord(candidate) ? candidate : null
 }
 
+function extractStringListMetadata(
+  metadata: Readonly<Record<string, unknown>> | undefined,
+  key: string,
+): readonly string[] | undefined {
+  const candidate = metadata?.[key]
+  if (!Array.isArray(candidate)) return undefined
+  return candidate
+    .filter((item): item is string => typeof item === 'string')
+    .map((item) => item.trim())
+    .filter((item) => item.length > 0)
+}
+
 function extractGuildIdFromMetadata(
   metadata: Readonly<Record<string, unknown>> | undefined,
 ): string | null {
@@ -626,58 +646,6 @@ function startUnrefIntervalTask(
     isDisposed = true
     clearInterval(timer)
   }
-}
-
-function buildSubagentChildMetadata(
-  request: AgentExecutionRequest,
-): Readonly<Record<string, unknown>> {
-  const metadata: Record<string, unknown> = {
-    ...(request.metadata ?? {}),
-    subagentId: request.subagentId,
-    parentSessionId: request.parentSessionId,
-    parentTurnId: request.parentTurnId,
-    rootSessionId: request.rootSessionId,
-    mode: request.mode,
-    depth: request.depth,
-    isBackground: request.isBackground,
-  }
-  if (request.profileName !== undefined) {
-    metadata.profileName = request.profileName
-  }
-  return Object.freeze(metadata)
-}
-
-function mapSubagentTurnOutcome(
-  request: AgentExecutionRequest,
-  outcome: TurnOutcome,
-  completedAt: number,
-): SubagentResult {
-  const status =
-    outcome.finalPhase === TurnPhase.COMPLETED
-      ? SubagentRunStatus.COMPLETED
-      : outcome.finalPhase === TurnPhase.ABORTED
-        ? SubagentRunStatus.ABORTED
-        : SubagentRunStatus.ERROR
-  const summary =
-    outcome.finalText.trim().length > 0
-      ? outcome.finalText
-      : (outcome.errorMessage ?? `Subagent finished with status "${outcome.finalPhase}"`)
-
-  return Object.freeze({
-    subagentId: request.subagentId,
-    subagentSessionId: request.subagentSessionId,
-    parentSessionId: request.parentSessionId,
-    rootSessionId: request.rootSessionId,
-    mode: request.mode,
-    depth: request.depth,
-    status,
-    summary,
-    stepCount: outcome.stepCount,
-    usage: outcome.usage,
-    errorCode: outcome.errorCode,
-    errorMessage: outcome.errorMessage,
-    completedAt,
-  })
 }
 
 /**
@@ -1236,13 +1204,29 @@ export class AgentService extends Service implements AgentServiceApi {
       now: this.now,
     })
     const memory = this.createMemorySubsystems(appender, logger)
-    const toolsAndMcp = this.createToolsAndMcpSubsystems(appender, memory.spillStore, logger)
-    const subagentManager = this.createSubagentSubsystem(
+    const parsedSkills = SkillsConfigSchema.parse(this.options.skillsConfig ?? {})
+    const checkSkillGate = parsedSkills.enforceSkillGate428
+      ? checkLoadedSkillsAgainstGate
+      : undefined
+    const toolsAndMcp = this.createToolsAndMcpSubsystems(
       appender,
-      inbox,
-      toolsAndMcp.approvalBroker,
+      memory.spillStore,
+      parsedSkills,
+      checkSkillGate,
       logger,
     )
+    const subagentManager = this.createSubagentSubsystem({
+      appender,
+      inbox,
+      spillStore: memory.spillStore,
+      tokenMeter: memory.tokenMeter,
+      compaction: memory.compaction,
+      approvalBroker: toolsAndMcp.approvalBroker,
+      skillRegistry: toolsAndMcp.skillRegistry,
+      toolSearch: toolsAndMcp.toolSearch,
+      checkSkillGate,
+      logger,
+    })
     return { appender, inbox, ...memory, ...toolsAndMcp, subagentManager }
   }
 
@@ -1319,6 +1303,8 @@ export class AgentService extends Service implements AgentServiceApi {
   private createToolsAndMcpSubsystems(
     appender: EventAppender,
     spillStore: SpillStore,
+    parsedSkills: SkillsConfig,
+    checkSkillGate: SkillGateValidator | undefined,
     logger: ReturnType<Context['logger']>,
   ): Pick<
     ActiveAgentRuntime,
@@ -1334,7 +1320,6 @@ export class AgentService extends Service implements AgentServiceApi {
       redactor: this.options.redactor,
       now: this.now,
     })
-    const parsedSkills = SkillsConfigSchema.parse(this.options.skillsConfig ?? {})
     const skillRegistry = new SkillRegistry({
       workspaceRoot: this.options.workspaceRoot,
       roots: this.options.skillRoots ?? parsedSkills.roots,
@@ -1355,7 +1340,7 @@ export class AgentService extends Service implements AgentServiceApi {
       sandboxBackend: this.options.sandboxBackend,
       workspaceRoot: this.options.workspaceRoot,
       isAutoApproveLowRiskReadOnly: this.options.isAutoApproveLowRiskReadOnly,
-      checkSkillGate: parsedSkills.enforceSkillGate428 ? checkLoadedSkillsAgainstGate : undefined,
+      checkSkillGate,
       spillToolOutput: (context) => spillOversizedToolResult(spillStore, context),
     })
     approvalBroker.setDefaultEditedArgsValidator((request) =>
@@ -1364,27 +1349,16 @@ export class AgentService extends Service implements AgentServiceApi {
     return { approvalBroker, skillRegistry, mcpManager, toolSearch, pipeline }
   }
 
-  private createSubagentSubsystem(
-    appender: EventAppender,
-    inbox: DurableInbox,
-    approvalBroker: ApprovalBroker,
-    logger: ReturnType<Context['logger']>,
-  ): SubagentManager {
-    const hasSandboxOverride =
-      this.options.sandboxPolicy !== undefined || this.options.sandboxBackend !== undefined
+  private createSubagentSubsystem(deps: SubagentSubsystemDeps): SubagentManager {
     const defaultBackend =
-      this.options.subagentDefaultBackend ??
-      (hasSandboxOverride
-        ? this.createSandboxedSubagentBackend(appender, inbox, approvalBroker)
-        : undefined)
-
+      this.options.subagentDefaultBackend ?? this.createDefaultSubagentBackend(deps)
     return createSubagentManager({
       ctx: this.serviceCtx,
       llm: this.serviceCtx.llm,
-      appender,
-      inbox,
+      appender: deps.appender,
+      inbox: deps.inbox,
       toolRegistry: this.toolRegistry,
-      approvalBroker,
+      approvalBroker: deps.approvalBroker,
       promptComposer: this.composer,
       config: this.options.subagentsConfig,
       profileRoots: this.options.subagentProfileRoots,
@@ -1395,97 +1369,56 @@ export class AgentService extends Service implements AgentServiceApi {
       workspaceRoot: this.options.sandboxPolicy?.workspaceRoot ?? this.options.workspaceRoot,
       isAutoApproveLowRiskReadOnly: this.options.isAutoApproveLowRiskReadOnly,
       defaultContextWindow: this.options.defaultContextWindow,
+      resolveParentAllowedTools: (parentSessionId) =>
+        this.resolveParentAllowedToolsForSession(deps.toolSearch, parentSessionId),
       onApprovalMirrored: this.options.onSubagentApprovalMirrored,
       onApprovalResolvedMirrored: this.options.onSubagentApprovalResolvedMirrored,
-      logger,
+      logger: deps.logger,
       now: this.now,
     })
   }
 
-  private createSandboxedSubagentBackend(
-    appender: EventAppender,
-    inbox: DurableInbox,
-    approvalBroker: ApprovalBroker,
-  ): AgentExecutionBackend {
-    const service = this
-    return Object.freeze({
-      id: IN_PROCESS_SUBAGENT_BACKEND_ID,
-      kind: IN_PROCESS_BACKEND_KIND,
-      async launch(request: AgentExecutionRequest): Promise<AgentBackendExecution> {
-        request.signal.throwIfAborted()
-        const childRegistry = createNarrowedChildToolRegistry(
-          service.toolRegistry,
-          request.allowedTools,
-        )
-        const localAbort = new AbortController()
-        const combinedSignal = AbortSignal.any([request.signal, localAbort.signal])
-        const machine = service.createChildSubagentTurnMachine(
-          { appender, inbox, approvalBroker, childRegistry, combinedSignal },
-          request,
-        )
-        const done = machine
-          .run()
-          .then((outcome) => mapSubagentTurnOutcome(request, outcome, service.now()))
-          .finally(() => {
-            childRegistry.clear()
-          })
-        return Object.freeze({
-          done,
-          cancel: async (reason: string = DEFAULT_SUBAGENT_CANCEL_REASON): Promise<void> => {
-            if (!localAbort.signal.aborted) {
-              localAbort.abort(createSubagentCancelError(reason))
-            }
-            await done
-          },
-        })
-      },
-    })
-  }
-
-  private createChildSubagentTurnMachine(
-    deps: {
-      readonly appender: EventAppender
-      readonly inbox: DurableInbox
-      readonly approvalBroker: ApprovalBroker
-      readonly childRegistry: ToolRegistry
-      readonly combinedSignal: AbortSignal
-    },
-    request: AgentExecutionRequest,
-  ): TurnMachine {
-    const loopConfig = AgentLoopConfigSchema.parse({
-      ...this.readLoopConfig(),
-      maxStepsPerTurn: request.maxSteps,
-    })
-    const childPipeline = createFiveGateToolPipeline(this.serviceCtx, deps.childRegistry, {
+  private createDefaultSubagentBackend(deps: SubagentSubsystemDeps): AgentExecutionBackend {
+    return createInProcessAgentBackend({
+      ctx: this.serviceCtx,
+      llm: this.serviceCtx.llm,
+      appender: deps.appender,
+      inbox: deps.inbox,
+      toolRegistry: this.toolRegistry,
       approvalBroker: deps.approvalBroker,
-      defaultToolTimeoutMs: loopConfig.defaultToolTimeoutMs,
-      maxParallelToolsPerStep: loopConfig.maxParallelToolsPerStep,
+      promptComposer: this.composer,
+      loopConfig: this.readLoopConfig(),
       sandboxMode: this.options.sandboxMode,
       sandboxPolicy: this.options.sandboxPolicy,
       sandboxBackend: this.options.sandboxBackend,
       workspaceRoot: this.options.workspaceRoot,
       isAutoApproveLowRiskReadOnly: this.options.isAutoApproveLowRiskReadOnly,
-    })
-    return new TurnMachine({
-      ctx: this.serviceCtx,
-      llm: this.serviceCtx.llm,
-      appender: deps.appender,
-      inbox: deps.inbox,
-      registry: deps.childRegistry,
-      pipeline: childPipeline,
-      promptComposer: this.composer,
-      config: loopConfig,
+      checkSkillGate: deps.checkSkillGate,
+      skillRegistry: deps.skillRegistry,
+      spillToolOutput: (context) => spillOversizedToolResult(deps.spillStore, context),
+      compaction: deps.compaction,
+      tokenMeter: deps.tokenMeter,
       defaultContextWindow: this.options.defaultContextWindow,
-      sessionId: request.subagentSessionId,
-      turnId: generateUuidV7(this.now()),
-      modelId: request.modelId,
-      initialContent: Object.freeze([{ type: ContentBlockType.TEXT, text: request.prompt }]),
-      principal: request.principal,
-      signal: deps.combinedSignal,
-      systemSections: request.systemPrompt ? [request.systemPrompt] : undefined,
-      metadata: buildSubagentChildMetadata(request),
       now: this.now,
     })
+  }
+
+  private resolveParentAllowedToolsForSession(
+    toolSearch: ToolSearch,
+    parentSessionId: string,
+  ): readonly string[] {
+    const visibleToolNames = toolSearch
+      .getVisibleDefinitions(parentSessionId)
+      .map((def) => def.name)
+    const fusionAllowedTools = extractStringListMetadata(
+      this.activeTurnsBySession.get(parentSessionId)?.metadata,
+      FUSION_ALLOWED_TOOLS_METADATA_KEY,
+    )
+    if (fusionAllowedTools === undefined) {
+      return visibleToolNames
+    }
+    const fusionAllowedSet = new Set(fusionAllowedTools)
+    return visibleToolNames.filter((toolName) => fusionAllowedSet.has(toolName))
   }
 
   private createMcpSubsystem(logger: ReturnType<Context['logger']>): McpManager {

@@ -1,5 +1,6 @@
 import { AgentSessionStatus, EventSurface } from '@elysia-ai/database'
 import { type Context, type Disposable, ElysiaError } from '@elysia-ai/kernel'
+import type { TokenMeter } from '../llm/token-meter.ts'
 import { ContentBlockType, EMPTY_TOKEN_USAGE_BUCKETS, type LlmServiceApi } from '../llm/types.ts'
 import type { DurableInbox } from '../loop/inbox.ts'
 import {
@@ -11,12 +12,16 @@ import {
   InboxMode,
   TurnPhase,
 } from '../loop/types.ts'
+import type { CompactionEngine } from '../memory/compaction.ts'
 import type { PromptComposer } from '../prompt/composer.ts'
+import type { SkillRegistry } from '../prompt/skills.ts'
 import { deriveMessages } from '../session/projection.ts'
 import { type EventAppender, generateUuidV7 } from '../session/store.ts'
 import { AgentEventType, type AgentSessionRecord, type PrincipalRef } from '../session/types.ts'
 import type { ApprovalBroker } from '../tools/approvals.ts'
+import type { SkillGateValidator, ToolOutputSpillHandler } from '../tools/pipeline.ts'
 import type { ToolRegistry } from '../tools/registry.ts'
+import type { SandboxBackend, SandboxPolicy } from '../tools/sandbox/types.ts'
 import type { SandboxMode, ToolEntry } from '../tools/types.ts'
 import { createInProcessAgentBackend } from './backend.ts'
 import { extractCompletedTurnPrefix, seedForkedSessionEvents } from './fork-prefix.ts'
@@ -114,13 +119,30 @@ export interface SubagentManagerOptions {
   readonly loopConfig?: Partial<AgentLoopConfig>
   /** Optional sandbox mode forwarded to child tool pipelines. */
   readonly sandboxMode?: SandboxMode
+  /** Optional declarative OS sandbox policy forwarded to the default in-process child pipeline. */
+  readonly sandboxPolicy?: SandboxPolicy
+  /** Optional OS sandbox backend forwarded to the default in-process child pipeline. */
+  readonly sandboxBackend?: SandboxBackend
   /** Optional workspace root forwarded to profile scanning and child tool pipelines. */
   readonly workspaceRoot?: string
   /** Whether `needsApproval: 'auto'` low/medium non-destructive tools auto-approve. */
   readonly isAutoApproveLowRiskReadOnly?: boolean
+  /** Optional G1 428 skill-gate validator forwarded to the default in-process child pipeline. */
+  readonly checkSkillGate?: SkillGateValidator
+  /** Optional `SKILL.md` registry forwarded to the default in-process child turns. */
+  readonly skillRegistry?: SkillRegistry
+  /** Optional G4 output spill handler forwarded to the default in-process child pipeline. */
+  readonly spillToolOutput?: ToolOutputSpillHandler
+  /** Optional three-tier compaction engine (L1/L2/L3) forwarded to default in-process child turns. */
+  readonly compaction?: CompactionEngine
+  /** Optional per-session API usage token meter forwarded to default in-process child turns. */
+  readonly tokenMeter?: TokenMeter
   /** Optional fallback context window ceiling forwarded to child turns. */
   readonly defaultContextWindow?: number
-  /** Optional callback resolving the parent session's allowed tools when omitted on launch input. */
+  /**
+   * Optional callback resolving the parent session's authoritative allowed tools ceiling
+   * (monotonically intersected with any per-launch `parentAllowedTools`).
+   */
   readonly resolveParentAllowedTools?: (
     parentSessionId: string,
     principal: PrincipalRef,
@@ -259,8 +281,18 @@ function intersectOrderedToolLists(
   baseTools: readonly string[],
   constraintTools: readonly string[],
 ): readonly string[] {
-  const allowedSet = new Set(constraintTools)
-  return Object.freeze(baseTools.filter((toolName) => allowedSet.has(toolName)))
+  const allowedSet = new Set(
+    constraintTools.map((name) => name.trim()).filter((name) => name.length > 0),
+  )
+  const intersected: string[] = []
+  const seen = new Set<string>()
+  for (const rawName of baseTools) {
+    const toolName = rawName.trim()
+    if (toolName.length === 0 || !allowedSet.has(toolName) || seen.has(toolName)) continue
+    seen.add(toolName)
+    intersected.push(toolName)
+  }
+  return Object.freeze(intersected)
 }
 
 function assertAllowedRequestedTool(rawName: string, ceilingSet: ReadonlySet<string>): string {
@@ -881,8 +913,15 @@ export class SubagentManager implements SubagentManagerApi {
       promptComposer: options.promptComposer,
       loopConfig: options.loopConfig,
       sandboxMode: options.sandboxMode,
+      sandboxPolicy: options.sandboxPolicy,
+      sandboxBackend: options.sandboxBackend,
       workspaceRoot: options.workspaceRoot,
       isAutoApproveLowRiskReadOnly: options.isAutoApproveLowRiskReadOnly,
+      checkSkillGate: options.checkSkillGate,
+      skillRegistry: options.skillRegistry,
+      spillToolOutput: options.spillToolOutput,
+      compaction: options.compaction,
+      tokenMeter: options.tokenMeter,
       defaultContextWindow: options.defaultContextWindow,
       now: this.#now,
     })
@@ -989,16 +1028,21 @@ export class SubagentManager implements SubagentManagerApi {
   ): Promise<readonly string[]> {
     const trackedParent = this.#runsBySessionId.get(input.parentSessionId)
     let resolvedParentTools: readonly string[]
-    if (input.parentAllowedTools !== undefined) {
-      resolvedParentTools = input.parentAllowedTools
-    } else if (this.#resolveParentAllowedTools) {
-      resolvedParentTools = await this.#resolveParentAllowedTools(
+    if (this.#resolveParentAllowedTools) {
+      const authoritativeParentTools = await this.#resolveParentAllowedTools(
         input.parentSessionId,
         input.principal,
       )
+      resolvedParentTools =
+        input.parentAllowedTools !== undefined
+          ? intersectOrderedToolLists(authoritativeParentTools, input.parentAllowedTools)
+          : authoritativeParentTools
+    } else if (input.parentAllowedTools !== undefined) {
+      resolvedParentTools = input.parentAllowedTools
     } else {
+      // Fail closed: default ceiling exposes only immediately visible eager tools, never unactivated deferred tools.
       resolvedParentTools = this.#toolRegistry
-        .list({ includeDeferred: true })
+        .list({ includeDeferred: false })
         .map((tool) => tool.name)
     }
 
@@ -1290,11 +1334,7 @@ export class SubagentManager implements SubagentManagerApi {
 
     this.#mirroredRequestApprovalIds.add(event.approvalId)
     const mirrored = buildMirroredApprovalRequest(event, tracked)
-    this.#trackBackgroundTask(this.#persistParentApprovalMirrorEvent(tracked, event, mirrored))
-    this.#ctx.events.emit(AgentEventName.APPROVAL_REQUESTED, mirrored)
-    for (const listener of this.#approvalMirrorListeners) {
-      listener(mirrored)
-    }
+    this.#trackBackgroundTask(this.#mirrorApprovalRequested(tracked, event, mirrored))
   }
 
   #handleApprovalResolved(event: ApprovalResolvedEvent): void {
@@ -1304,10 +1344,79 @@ export class SubagentManager implements SubagentManagerApi {
 
     this.#mirroredResolvedApprovalIds.add(event.approvalId)
     const mirrored = buildMirroredApprovalResolved(event, tracked)
-    this.#trackBackgroundTask(this.#persistParentApprovalResolvedEvent(tracked, event))
-    this.#ctx.events.emit(AgentEventName.APPROVAL_RESOLVED, mirrored)
-    for (const listener of this.#approvalResolvedMirrorListeners) {
-      listener(mirrored)
+    this.#trackBackgroundTask(this.#mirrorApprovalResolved(tracked, event, mirrored))
+  }
+
+  async #mirrorApprovalRequested(
+    tracked: TrackedSubagentRun,
+    rawEvent: ApprovalRequestEvent,
+    mirrored: SubagentMirroredApprovalRequest,
+  ): Promise<void> {
+    const isPersisted = await this.#persistParentApprovalRequested(tracked, rawEvent, mirrored)
+    if (!isPersisted || this.#isDisposed) return
+    this.#broadcastMirroredApproval(
+      AgentEventName.APPROVAL_REQUESTED,
+      mirrored,
+      () => {
+        this.#ctx.events.emit(AgentEventName.APPROVAL_REQUESTED, mirrored)
+      },
+      this.#approvalMirrorListeners,
+    )
+  }
+
+  async #mirrorApprovalResolved(
+    tracked: TrackedSubagentRun,
+    rawEvent: ApprovalResolvedEvent,
+    mirrored: SubagentMirroredApprovalResolved,
+  ): Promise<void> {
+    const isPersisted = await this.#persistParentApprovalResolved(tracked, rawEvent)
+    if (!isPersisted || this.#isDisposed) return
+    this.#broadcastMirroredApproval(
+      AgentEventName.APPROVAL_RESOLVED,
+      mirrored,
+      () => {
+        this.#ctx.events.emit(AgentEventName.APPROVAL_RESOLVED, mirrored)
+      },
+      this.#approvalResolvedMirrorListeners,
+    )
+  }
+
+  #broadcastMirroredApproval<
+    TEvent extends SubagentMirroredApprovalRequest | SubagentMirroredApprovalResolved,
+  >(
+    eventName: typeof AgentEventName.APPROVAL_REQUESTED | typeof AgentEventName.APPROVAL_RESOLVED,
+    mirrored: TEvent,
+    emitToBus: () => void,
+    listeners: ReadonlySet<(event: TEvent) => void>,
+  ): void {
+    try {
+      emitToBus()
+    } catch (error: unknown) {
+      this.#logger.error(
+        {
+          err: error,
+          approvalId: mirrored.approvalId,
+          parentSessionId: mirrored.parentSessionId,
+          eventName,
+        },
+        'mirrored subagent approval bus listener failed',
+      )
+    }
+
+    for (const listener of [...listeners]) {
+      try {
+        listener(mirrored)
+      } catch (error: unknown) {
+        this.#logger.error(
+          {
+            err: error,
+            approvalId: mirrored.approvalId,
+            parentSessionId: mirrored.parentSessionId,
+            eventName,
+          },
+          'mirrored subagent approval callback failed',
+        )
+      }
     }
   }
 
@@ -1321,11 +1430,11 @@ export class SubagentManager implements SubagentManagerApi {
     }
   }
 
-  #persistParentApprovalMirrorEvent(
+  #persistParentApprovalRequested(
     tracked: TrackedSubagentRun,
     rawEvent: ApprovalRequestEvent,
     mirrored: SubagentMirroredApprovalRequest,
-  ): Promise<void> {
+  ): Promise<boolean> {
     return this.#appendParentEphemeralAuditEvent(
       tracked,
       AgentEventType.TOOL_APPROVAL_REQUESTED,
@@ -1350,10 +1459,10 @@ export class SubagentManager implements SubagentManagerApi {
     )
   }
 
-  #persistParentApprovalResolvedEvent(
+  #persistParentApprovalResolved(
     tracked: TrackedSubagentRun,
     rawEvent: ApprovalResolvedEvent,
-  ): Promise<void> {
+  ): Promise<boolean> {
     return this.#appendParentEphemeralAuditEvent(
       tracked,
       AgentEventType.TOOL_APPROVAL_RESOLVED,
@@ -1380,9 +1489,15 @@ export class SubagentManager implements SubagentManagerApi {
     type: AgentEventType,
     payload: Readonly<Record<string, unknown>>,
     createdAt: number,
-    warningMessage: string,
-  ): Promise<void> {
-    if (this.#appender.isClosed) return
+    errorMessage: string,
+  ): Promise<boolean> {
+    if (this.#appender.isClosed) {
+      this.#logger.error(
+        { approvalId: payload.approvalId, parentSessionId: tracked.parentSessionId },
+        `${errorMessage}: event appender is closed`,
+      )
+      return false
+    }
     try {
       await this.#appender.append({
         sessionId: tracked.parentSessionId,
@@ -1394,11 +1509,13 @@ export class SubagentManager implements SubagentManagerApi {
         payload,
         createdAt,
       })
+      return true
     } catch (error: unknown) {
-      this.#logger.warn(
+      this.#logger.error(
         { err: error, approvalId: payload.approvalId, parentSessionId: tracked.parentSessionId },
-        warningMessage,
+        errorMessage,
       )
+      return false
     }
   }
 

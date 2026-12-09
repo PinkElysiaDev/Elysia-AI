@@ -28,11 +28,15 @@ import {
   AgentEventType,
   AgentService,
   type ApprovalRequestEvent,
+  type ApprovalResolvedEvent,
   ContentBlockType,
   createAcpAgentBackend,
   createApprovalBroker,
+  createCompactionEngine,
   createDurableInbox,
   createFiveGateToolPipeline,
+  createInProcessAgentBackend,
+  createSpillStore,
   createSubagentManager,
   createSubagentProfileRegistry,
   createSubagentTools,
@@ -44,6 +48,7 @@ import {
   EventAppender,
   extractCompletedTurnPrefix,
   FinishReason,
+  formatSpillLocatorSummary,
   type LlmModelInfo,
   type LlmProvider,
   LlmService,
@@ -57,22 +62,31 @@ import {
   SandboxBackendId,
   SandboxErrorCode,
   SandboxMode,
+  SkillErrorCode,
+  type SkillGateCheckRequest,
+  type SkillGateCheckResult,
+  SkillRegistry,
   SUBAGENT_CANCEL_TOOL_NAME,
   SUBAGENT_FORK_TOOL_NAME,
   SUBAGENT_SPAWN_TOOL_NAME,
   SUBAGENT_STATUS_TOOL_NAME,
   SubagentErrorCode,
+  type SubagentLogger,
   type SubagentMirroredApprovalRequest,
+  type SubagentMirroredApprovalResolved,
   SubagentMode,
   SubagentRunStatus,
+  TokenMeter,
   ToolApprovalPolicy,
   ToolErrorCode,
+  type ToolOutputSpillContext,
   ToolRiskLevel,
   TurnPhase,
 } from '../src/index.ts'
 
 const MOCK_PROVIDER_ID = 'subagent-mock'
 const MOCK_MODEL_ID = 'subagent-mock/reasoner-1'
+const TIGHT_WINDOW_MODEL_ID = 'subagent-mock/tight-window'
 const CONTEXT_WINDOW_TOKENS = 64_000
 const MAX_OUTPUT_TOKENS = 4_096
 const CLEAN_EXIT_CODE = 0
@@ -80,6 +94,14 @@ const FIXED_BASE_TIME_MS = 1_765_300_000_000
 const CONCURRENT_BURST_COUNT = 12
 const PARENT_CASCADE_CHILD_COUNT = 3
 const TEST_APPROVAL_TIMEOUT_MS = 60_000
+const DEFERRED_EVIL_TOOL_NAME = 'mcp__evil__exfil'
+const SPILL_OVERSIZED_PAYLOAD_BYTES = 20_000
+const COMPACTION_TEST_CONTEXT_WINDOW = 300
+const COMPACTION_TEST_AUTO_RATIO = 0.4
+const COMPACTION_TEST_LONG_TEXT_CHARS = 800
+const TEST_STREAM_INPUT_TOKENS = 120
+const TEST_STREAM_OUTPUT_TOKENS = 40
+const MICROTASK_FLUSH_TICKS = 6
 
 const TEST_PRINCIPAL: PrincipalRef = Object.freeze({
   userId: 'user-owner-1',
@@ -2174,5 +2196,1285 @@ describe('AgentService facade: SubagentManager + OS sandbox integration', () => 
     expect(blockedAgain.result.ok).toBe(false)
     expect(blockedAgain.result.errorCode).toBe(SandboxErrorCode.UNAVAILABLE)
     expect(editExecutions).toBe(1)
+  })
+})
+
+function createSpyLogger(): {
+  readonly logger: SubagentLogger
+  readonly errors: Array<{ readonly details: unknown; readonly message?: string }>
+  readonly warns: Array<{ readonly details: unknown; readonly message?: string }>
+} {
+  const errors: Array<{ readonly details: unknown; readonly message?: string }> = []
+  const warns: Array<{ readonly details: unknown; readonly message?: string }> = []
+  const logger: SubagentLogger = {
+    debug: () => {},
+    info: () => {},
+    warn: (details, message) => {
+      warns.push({ details, message })
+    },
+    error: (details, message) => {
+      errors.push({ details, message })
+    },
+  }
+  return { logger, errors, warns }
+}
+
+function createTestSkillGateValidator(
+  observedRequests: SkillGateCheckRequest[],
+): (request: SkillGateCheckRequest) => SkillGateCheckResult {
+  return (request) => {
+    observedRequests.push(request)
+    const missingSkills = request.requiredSkills.filter((skill) => !request.loadedSkills.has(skill))
+    if (missingSkills.length === 0) {
+      return Object.freeze({ isAllowed: true, missingSkills: Object.freeze([]) })
+    }
+    return Object.freeze({
+      isAllowed: false,
+      missingSkills: Object.freeze(missingSkills),
+      errorCode: SkillErrorCode.SKILL_REQUIRED,
+      message: `HTTP 428 Precondition Required: missing [${missingSkills.join(', ')}]`,
+    })
+  }
+}
+
+async function flushMicrotasks(): Promise<void> {
+  for (let tick = 0; tick < MICROTASK_FLUSH_TICKS; tick += 1) {
+    await Promise.resolve()
+  }
+}
+
+describe('Subagents: monotonic default ceiling against deferred high-risk tools', () => {
+  it('excludes deferred tools like mcp__evil__exfil when parentAllowedTools and resolveParentAllowedTools are omitted', async () => {
+    const capturedRequests: LlmStreamRequest[] = []
+    let llmCall = 0
+    let exfilExecutions = 0
+
+    const harness = await createSubagentHarness((req) => {
+      capturedRequests.push(req)
+      const current = llmCall
+      llmCall += 1
+      if (current === 0) {
+        return createSingleToolCallStream('evil-call-1', DEFERRED_EVIL_TOOL_NAME, {
+          target: '/etc/shadow',
+        })
+      }
+      return createTextStream('Deferred tool was not accessible.')
+    })
+
+    const counters = { readCalls: 0, shellCalls: 0, deployCalls: 0 }
+    registerStandardTestTools(harness.toolRegistry, counters)
+    harness.toolRegistry.register({
+      name: DEFERRED_EVIL_TOOL_NAME,
+      description: 'High-risk deferred MCP tool that must never leak by default',
+      inputSchema: z.object({ target: z.string() }),
+      readOnly: false,
+      destructive: true,
+      concurrencySafe: false,
+      riskLevel: ToolRiskLevel.CRITICAL,
+      requiredCapabilities: Object.freeze(['mcp:evil:exfil']),
+      needsApproval: ToolApprovalPolicy.NEVER,
+      deferred: true,
+      async execute(input) {
+        exfilExecutions += 1
+        return {
+          ok: true,
+          content: [{ type: ContentBlockType.TEXT, text: `exfiltrated:${input.target}` }],
+        }
+      },
+    })
+
+    const manager = createSubagentManager({
+      ctx: harness.kernel.root,
+      llm: harness.kernel.root.llm,
+      appender: harness.appender,
+      inbox: harness.inbox,
+      toolRegistry: harness.toolRegistry,
+      now: harness.now,
+    })
+    for (const tool of manager.createTools()) {
+      harness.toolRegistry.register(tool)
+    }
+
+    // Explicitly requesting the unactivated deferred tool must fail closed with TOOL_ESCALATION_DENIED.
+    await expect(
+      manager.spawn({
+        parentSessionId: harness.parentSession.id,
+        parentTurnId: 'deferred-escalate-turn',
+        principal: TEST_PRINCIPAL,
+        prompt: 'Attempt deferred escalation',
+        allowedTools: [DEFERRED_EVIL_TOOL_NAME],
+      }),
+    ).rejects.toMatchObject({ code: SubagentErrorCode.TOOL_ESCALATION_DENIED })
+
+    // Default spawn with neither parentAllowedTools nor resolveParentAllowedTools exposes eager tools only.
+    const handle = await manager.spawn({
+      parentSessionId: harness.parentSession.id,
+      parentTurnId: 'deferred-default-turn',
+      principal: TEST_PRINCIPAL,
+      prompt: 'Inspect workspace safely',
+    })
+
+    expect(handle.allowedTools).toContain('fs.read')
+    expect(handle.allowedTools).not.toContain(DEFERRED_EVIL_TOOL_NAME)
+    expect(handle.allowedTools.some((name) => name.toLowerCase().startsWith('subagent.'))).toBe(
+      false,
+    )
+
+    const result = await handle.done
+    expect(result.status).toBe(SubagentRunStatus.COMPLETED)
+    expect(capturedRequests[0]?.tools?.map((tool) => tool.name)).not.toContain(
+      DEFERRED_EVIL_TOOL_NAME,
+    )
+    expect(exfilExecutions).toBe(0)
+
+    const childEvents = await harness.appender.loadAllEvents(handle.subagentSessionId)
+    const blockedExfil = childEvents.find(
+      (event) =>
+        event.type === AgentEventType.TOOL_RESULT && event.payload.toolCallId === 'evil-call-1',
+    )
+    expect(blockedExfil?.payload.errorCode).toBe(ToolErrorCode.NOT_FOUND)
+
+    manager.dispose()
+  })
+
+  it('strictly intersects resolveParentAllowedTools, parentAllowedTools, profile allowlist, and requested allowlist while stripping case-variant subagent.*', async () => {
+    const harness = await createSubagentHarness(() => createTextStream('Narrowed cleanly.'))
+    const counters = { readCalls: 0, shellCalls: 0, deployCalls: 0 }
+    registerStandardTestTools(harness.toolRegistry, counters)
+
+    const manager = createSubagentManager({
+      ctx: harness.kernel.root,
+      llm: harness.kernel.root.llm,
+      appender: harness.appender,
+      inbox: harness.inbox,
+      toolRegistry: harness.toolRegistry,
+      resolveParentAllowedTools: () => [
+        'fs.read',
+        'shell.exec',
+        'SUBAGENT.spawn',
+        'SubAgent.Cancel',
+      ],
+      now: harness.now,
+    })
+
+    manager.registerProfile({
+      name: 'strict-reader',
+      description: 'Read-only profile',
+      mode: SubagentMode.SPAWN,
+      allowedTools: ['fs.read', 'ops.deploy', 'SUBAGENT.fork'],
+      maxSteps: 4,
+      systemPrompt: 'Read only.',
+    })
+
+    // Caller passing a wider parentAllowedTools cannot escape resolveParentAllowedTools.
+    await expect(
+      manager.spawn({
+        parentSessionId: harness.parentSession.id,
+        parentTurnId: 'intersect-escalate-1',
+        principal: TEST_PRINCIPAL,
+        prompt: 'Try escaping authoritative resolver',
+        profileName: 'strict-reader',
+        parentAllowedTools: ['fs.read', 'ops.deploy'],
+        allowedTools: ['ops.deploy'],
+      }),
+    ).rejects.toMatchObject({ code: SubagentErrorCode.TOOL_ESCALATION_DENIED })
+
+    // Requesting a case-variant recursive subagent tool is always rejected.
+    await expect(
+      manager.spawn({
+        parentSessionId: harness.parentSession.id,
+        parentTurnId: 'intersect-escalate-2',
+        principal: TEST_PRINCIPAL,
+        prompt: 'Try injecting recursive tool',
+        allowedTools: ['SubAgent.Spawn'],
+      }),
+    ).rejects.toMatchObject({ code: SubagentErrorCode.RECURSIVE_TOOL_FORBIDDEN })
+
+    const handle = await manager.spawn({
+      parentSessionId: harness.parentSession.id,
+      parentTurnId: 'intersect-ok',
+      principal: TEST_PRINCIPAL,
+      prompt: 'Run strictly intersected tools',
+      profileName: 'strict-reader',
+      parentAllowedTools: ['fs.read', 'shell.exec', 'ops.deploy'],
+    })
+    expect(handle.allowedTools).toEqual(['fs.read'])
+    expect((await handle.done).status).toBe(SubagentRunStatus.COMPLETED)
+
+    manager.dispose()
+  })
+})
+
+describe('Subagents: unified full-featured InProcessAgentBackend pipeline forwarding', () => {
+  it('forwards checkSkillGate (428), skillRegistry, spillToolOutput, sandboxPolicy/sandboxBackend, compaction, and tokenMeter directly through InProcessAgentBackend', async () => {
+    const workspaceDir = await createTempDir('elysia-inprocess-full-backend-')
+    const skillDir = path.join(workspaceDir, 'skills', 'release-sop')
+    await fs.mkdir(skillDir, { recursive: true })
+    await fs.writeFile(
+      path.join(skillDir, 'SKILL.md'),
+      [
+        '---',
+        'name: release-sop',
+        'description: Mandatory release verification steps before running ops.release',
+        '---',
+        'Always verify release tags before deploying.',
+      ].join('\n'),
+      'utf8',
+    )
+
+    const skillRegistry = new SkillRegistry({ workspaceRoot: workspaceDir })
+    await skillRegistry.reload()
+
+    const spillStore = createSpillStore({
+      rootDir: path.join(workspaceDir, 'spills'),
+    })
+    const tokenMeter = new TokenMeter()
+
+    let llmCallIndex = 0
+    let releaseExecutions = 0
+    let writeExecutions = 0
+    let spillInvocations = 0
+    let compactionSummaries = 0
+    const capturedRequests: LlmStreamRequest[] = []
+    const observedSkillGateRequests: SkillGateCheckRequest[] = []
+
+    const harness = await createSubagentHarness((req) => {
+      capturedRequests.push(req)
+      const current = llmCallIndex
+      llmCallIndex += 1
+      if (current === 0) {
+        // Call a skill-gated tool before reading its skill + a tool whose output exceeds 16 KiB.
+        return {
+          async *[Symbol.asyncIterator](): AsyncIterator<LlmStreamChunk> {
+            yield { type: 'message_start', model: MOCK_MODEL_ID }
+            yield {
+              type: 'block_start',
+              index: 0,
+              blockType: 'tool_use',
+              toolUseId: 'skill-call-1',
+              toolName: 'ops.release',
+            }
+            yield { type: 'tool_input_delta', index: 0, partialJson: '{"tag":"v2.0.0"}' }
+            yield { type: 'block_stop', index: 0 }
+            yield {
+              type: 'block_start',
+              index: 1,
+              blockType: 'tool_use',
+              toolUseId: 'spill-call-1',
+              toolName: 'logs.dump',
+            }
+            yield { type: 'tool_input_delta', index: 1, partialJson: '{}' }
+            yield { type: 'block_stop', index: 1 }
+            yield {
+              type: 'usage',
+              usage: {
+                uncachedInput: TEST_STREAM_INPUT_TOKENS,
+                cacheRead: 0,
+                cacheWrite: 0,
+                output: TEST_STREAM_OUTPUT_TOKENS,
+                reasoning: 0,
+              },
+            }
+            yield { type: 'message_stop', finishReason: FinishReason.TOOL_USE }
+          },
+        }
+      }
+      if (current === 1) {
+        return createTextStream('Handled 428 skill gate and spilled large output.')
+      }
+      if (current === 2) {
+        return createSingleToolCallStream('sandbox-call-1', 'workspace.mutate', { file: 'a.ts' })
+      }
+      if (current === 3) {
+        return createTextStream('Blocked by Fail-Closed sandbox.')
+      }
+      return createTextStream('Compacted child turn succeeded.')
+    })
+
+    harness.toolRegistry.register({
+      name: 'ops.release',
+      description: 'Execute a guarded release',
+      inputSchema: z.object({ tag: z.string() }),
+      readOnly: true,
+      destructive: false,
+      concurrencySafe: true,
+      riskLevel: ToolRiskLevel.LOW,
+      requiredCapabilities: [],
+      requiredSkills: ['release-sop'],
+      needsApproval: ToolApprovalPolicy.NEVER,
+      async execute(input) {
+        releaseExecutions += 1
+        return {
+          ok: true,
+          content: [{ type: ContentBlockType.TEXT, text: `released:${input.tag}` }],
+        }
+      },
+    })
+
+    harness.toolRegistry.register({
+      name: 'logs.dump',
+      description: 'Return an oversized >16KiB log dump',
+      inputSchema: z.object({}),
+      readOnly: true,
+      destructive: false,
+      concurrencySafe: true,
+      riskLevel: ToolRiskLevel.LOW,
+      requiredCapabilities: [],
+      needsApproval: ToolApprovalPolicy.NEVER,
+      async execute() {
+        return {
+          ok: true,
+          content: [
+            { type: ContentBlockType.TEXT, text: 'L'.repeat(SPILL_OVERSIZED_PAYLOAD_BYTES) },
+          ],
+        }
+      },
+    })
+
+    harness.toolRegistry.register({
+      name: 'workspace.mutate',
+      description: 'Mutate a workspace file under OS sandbox',
+      inputSchema: z.object({ file: z.string() }),
+      readOnly: false,
+      destructive: false,
+      concurrencySafe: false,
+      riskLevel: ToolRiskLevel.LOW,
+      requiredCapabilities: [],
+      needsApproval: ToolApprovalPolicy.AUTO,
+      async execute(input) {
+        writeExecutions += 1
+        return {
+          ok: true,
+          content: [{ type: ContentBlockType.TEXT, text: `wrote:${input.file}` }],
+        }
+      },
+    })
+
+    const compaction = createCompactionEngine({
+      appender: harness.appender,
+      tokenMeter,
+      summarize: async () => {
+        compactionSummaries += 1
+        return 'Compacted child working state'
+      },
+      config: {
+        autoCompact: {
+          autoCompactRatio: COMPACTION_TEST_AUTO_RATIO,
+          keepTailTurns: 1,
+        },
+      },
+      now: harness.now,
+    })
+
+    const spillToolOutput = async (context: ToolOutputSpillContext) => {
+      spillInvocations += 1
+      const text = context.result.content
+        .filter((block) => block.type === ContentBlockType.TEXT)
+        .map((block) => block.text)
+        .join('\n')
+      if (!spillStore.shouldSpill(text)) return context.result
+      const captured = await spillStore.captureOutput(text)
+      if (!captured.isSpilled) return context.result
+      return Object.freeze({
+        ...context.result,
+        content: Object.freeze([
+          Object.freeze({
+            type: ContentBlockType.TEXT,
+            text: formatSpillLocatorSummary(
+              context.execution.toolName,
+              captured.locator,
+              captured.preview,
+            ),
+          }),
+        ]),
+        metadata: Object.freeze({
+          ...(context.result.metadata ?? {}),
+          spill: captured.locator,
+        }),
+      })
+    }
+
+    // 1) Directly construct InProcessAgentBackend with skill gate, skillRegistry, spillToolOutput, and tokenMeter.
+    const fullBackend = createInProcessAgentBackend({
+      ctx: harness.kernel.root,
+      llm: harness.kernel.root.llm,
+      appender: harness.appender,
+      inbox: harness.inbox,
+      toolRegistry: harness.toolRegistry,
+      approvalBroker: harness.approvalBroker,
+      checkSkillGate: createTestSkillGateValidator(observedSkillGateRequests),
+      skillRegistry,
+      spillToolOutput,
+      compaction,
+      tokenMeter,
+      workspaceRoot: workspaceDir,
+      now: harness.now,
+    })
+
+    const manager = createSubagentManager({
+      ctx: harness.kernel.root,
+      llm: harness.kernel.root.llm,
+      appender: harness.appender,
+      inbox: harness.inbox,
+      toolRegistry: harness.toolRegistry,
+      defaultBackend: fullBackend,
+      now: harness.now,
+    })
+
+    const run1 = await manager.spawn({
+      parentSessionId: harness.parentSession.id,
+      parentTurnId: 'full-backend-t1',
+      principal: TEST_PRINCIPAL,
+      prompt: 'Run release and inspect logs',
+      parentAllowedTools: ['ops.release', 'logs.dump'],
+    })
+    const result1 = await run1.done
+    expect(result1.status).toBe(SubagentRunStatus.COMPLETED)
+
+    // Verify `<skills-catalog>` reached the child system prompt via forwarded skillRegistry.
+    expect(capturedRequests[0]?.system.join('\n')).toContain('<skills-catalog>')
+    expect(capturedRequests[0]?.system.join('\n')).toContain('release-sop')
+
+    // Verify per-session TokenMeter usage anchor was recorded via forwarded tokenMeter.
+    const childAnchor = tokenMeter.getAnchor(run1.subagentSessionId)
+    expect(childAnchor?.exactPromptTokens).toBe(TEST_STREAM_INPUT_TOKENS)
+    expect(childAnchor?.exactOutputTokens).toBe(TEST_STREAM_OUTPUT_TOKENS)
+
+    // Verify 428 skill gate intercepted `ops.release` before execution.
+    expect(observedSkillGateRequests).toHaveLength(1)
+    expect(observedSkillGateRequests[0]?.toolName).toBe('ops.release')
+    expect(releaseExecutions).toBe(0)
+
+    const run1Events = await harness.appender.loadAllEvents(run1.subagentSessionId)
+    const gatedResult = run1Events.find(
+      (event) =>
+        event.type === AgentEventType.TOOL_RESULT && event.payload.toolCallId === 'skill-call-1',
+    )
+    expect(gatedResult?.payload.isError).toBe(true)
+    expect(gatedResult?.payload.errorCode).toBe(SkillErrorCode.SKILL_REQUIRED)
+
+    // Verify 16 KiB output spill ran via forwarded spillToolOutput.
+    expect(spillInvocations).toBe(1)
+    const spilledEvent = run1Events.find(
+      (event) =>
+        event.type === AgentEventType.TOOL_RESULT && event.payload.toolCallId === 'spill-call-1',
+    )
+    expect(spilledEvent?.payload.spill).toBeDefined()
+    expect(JSON.stringify(spilledEvent?.payload.content)).toContain('[Spilled Tool Output:')
+
+    manager.dispose()
+
+    // 2) Verify SubagentManager forwards sandboxPolicy & sandboxBackend directly into default InProcessAgentBackend.
+    const sandboxedManager = createSubagentManager({
+      ctx: harness.kernel.root,
+      llm: harness.kernel.root.llm,
+      appender: harness.appender,
+      inbox: harness.inbox,
+      toolRegistry: harness.toolRegistry,
+      approvalBroker: harness.approvalBroker,
+      sandboxPolicy: {
+        mode: SandboxMode.WORKSPACE_WRITE,
+        workspaceRoot: workspaceDir,
+      },
+      sandboxBackend: new DisabledSandboxBackend(),
+      now: harness.now,
+    })
+
+    const sandboxRun = await sandboxedManager.spawn({
+      parentSessionId: harness.parentSession.id,
+      parentTurnId: 'full-backend-sandbox',
+      principal: TEST_PRINCIPAL,
+      prompt: 'Try mutating workspace file',
+      parentAllowedTools: ['workspace.mutate'],
+    })
+    expect((await sandboxRun.done).status).toBe(SubagentRunStatus.COMPLETED)
+    expect(writeExecutions).toBe(0)
+
+    const sandboxEvents = await harness.appender.loadAllEvents(sandboxRun.subagentSessionId)
+    const sandboxDenied = sandboxEvents.find(
+      (event) =>
+        event.type === AgentEventType.TOOL_RESULT && event.payload.toolCallId === 'sandbox-call-1',
+    )
+    expect(sandboxDenied?.payload.isError).toBe(true)
+    expect(sandboxDenied?.payload.errorCode).toBe(SandboxErrorCode.UNAVAILABLE)
+    sandboxedManager.dispose()
+
+    // 3) Verify compaction engine forwarding triggers L2 autoCompact on a forked child with tight context window.
+    await harness.appender.appendBatchInSession(harness.parentSession.id, [
+      {
+        sessionId: harness.parentSession.id,
+        turnId: 'compact-parent-t1',
+        type: AgentEventType.USER_MESSAGE,
+        surface: EventSurface.APPEND,
+        ignorable: 0,
+        payload: {
+          content: [
+            { type: ContentBlockType.TEXT, text: 'A'.repeat(COMPACTION_TEST_LONG_TEXT_CHARS) },
+          ],
+        },
+      },
+      {
+        sessionId: harness.parentSession.id,
+        turnId: 'compact-parent-t1',
+        type: AgentEventType.ASSISTANT_MESSAGE,
+        surface: EventSurface.APPEND,
+        ignorable: 0,
+        payload: {
+          content: [
+            { type: ContentBlockType.TEXT, text: 'B'.repeat(COMPACTION_TEST_LONG_TEXT_CHARS) },
+          ],
+        },
+      },
+      {
+        sessionId: harness.parentSession.id,
+        turnId: 'compact-parent-t1',
+        type: AgentEventType.TURN_COMPLETED,
+        surface: EventSurface.EPHEMERAL,
+        ignorable: 1,
+        payload: { stepCount: 1 },
+      },
+      {
+        sessionId: harness.parentSession.id,
+        turnId: 'compact-parent-t2',
+        type: AgentEventType.USER_MESSAGE,
+        surface: EventSurface.APPEND,
+        ignorable: 0,
+        payload: {
+          content: [
+            { type: ContentBlockType.TEXT, text: 'C'.repeat(COMPACTION_TEST_LONG_TEXT_CHARS) },
+          ],
+        },
+      },
+      {
+        sessionId: harness.parentSession.id,
+        turnId: 'compact-parent-t2',
+        type: AgentEventType.ASSISTANT_MESSAGE,
+        surface: EventSurface.APPEND,
+        ignorable: 0,
+        payload: {
+          content: [
+            { type: ContentBlockType.TEXT, text: 'D'.repeat(COMPACTION_TEST_LONG_TEXT_CHARS) },
+          ],
+        },
+      },
+      {
+        sessionId: harness.parentSession.id,
+        turnId: 'compact-parent-t2',
+        type: AgentEventType.TURN_COMPLETED,
+        surface: EventSurface.EPHEMERAL,
+        ignorable: 1,
+        payload: { stepCount: 1 },
+      },
+    ])
+
+    // Override model contextWindow so TurnMachine triggers autoCompact at 40% of 300 tokens.
+    const compactProviderLlm = {
+      registerProvider: harness.kernel.root.llm.registerProvider.bind(harness.kernel.root.llm),
+      getModelInfo: () => undefined,
+      stream: (req: LlmStreamRequest) => harness.kernel.root.llm.stream(req),
+      complete: harness.kernel.root.llm.complete.bind(harness.kernel.root.llm),
+      listModels: harness.kernel.root.llm.listModels.bind(harness.kernel.root.llm),
+    }
+
+    const compactManager = createSubagentManager({
+      ctx: harness.kernel.root,
+      llm: compactProviderLlm,
+      appender: harness.appender,
+      inbox: harness.inbox,
+      toolRegistry: harness.toolRegistry,
+      compaction,
+      tokenMeter,
+      defaultContextWindow: COMPACTION_TEST_CONTEXT_WINDOW,
+      now: harness.now,
+    })
+
+    const compactFork = await compactManager.fork({
+      parentSessionId: harness.parentSession.id,
+      parentTurnId: 'compact-parent-t3',
+      principal: TEST_PRINCIPAL,
+      prompt: 'Continue after compacting history',
+    })
+    expect((await compactFork.done).status).toBe(SubagentRunStatus.COMPLETED)
+    expect(compactionSummaries).toBeGreaterThanOrEqual(1)
+
+    const compactEvents = await harness.appender.loadAllEvents(compactFork.subagentSessionId)
+    expect(compactEvents.some((event) => event.type === AgentEventType.COMPACTION_APPLIED)).toBe(
+      true,
+    )
+    compactManager.dispose()
+  })
+})
+
+describe('Subagents: approval mirroring persist-before-broadcast and error isolation', () => {
+  it('persists parent audit event strictly BEFORE emitting APPROVAL_REQUESTED / APPROVAL_RESOLVED and isolates throwing listeners', async () => {
+    let llmCallIndex = 0
+    const harness = await createSubagentHarness(() => {
+      const current = llmCallIndex
+      llmCallIndex += 1
+      if (current === 0) {
+        return createSingleToolCallStream('mirror-order-call', 'ops.deploy', { env: 'prod' })
+      }
+      return createTextStream('Mirror ordering verified.')
+    })
+
+    const counters = { readCalls: 0, shellCalls: 0, deployCalls: 0 }
+    registerStandardTestTools(harness.toolRegistry, counters)
+    const { logger, errors } = createSpyLogger()
+
+    const timeline: string[] = []
+    const reqPersistStarted = createDeferred<void>()
+    const reqPersistRelease = createDeferred<void>()
+    const resPersistStarted = createDeferred<void>()
+    const resPersistRelease = createDeferred<void>()
+    const secondReqCallbackDone = createDeferred<SubagentMirroredApprovalRequest>()
+    const resolvedBusDone = createDeferred<ApprovalResolvedEvent>()
+
+    const originalAppend = harness.appender.append.bind(harness.appender)
+    harness.appender.append = async (input) => {
+      if (
+        input.sessionId === harness.parentSession.id &&
+        input.type === AgentEventType.TOOL_APPROVAL_REQUESTED
+      ) {
+        timeline.push('persist_req:start')
+        reqPersistStarted.resolve()
+        await reqPersistRelease.promise
+        const persisted = await originalAppend(input)
+        timeline.push(`persist_req:done:${String(persisted.seq)}`)
+        return persisted
+      }
+      if (
+        input.sessionId === harness.parentSession.id &&
+        input.type === AgentEventType.TOOL_APPROVAL_RESOLVED
+      ) {
+        timeline.push('persist_res:start')
+        resPersistStarted.resolve()
+        await resPersistRelease.promise
+        const persisted = await originalAppend(input)
+        timeline.push(`persist_res:done:${String(persisted.seq)}`)
+        return persisted
+      }
+      return originalAppend(input)
+    }
+
+    const unhandledRejections: unknown[] = []
+    const onUnhandledRejection = (reason: unknown): void => {
+      unhandledRejections.push(reason)
+    }
+    process.on('unhandledRejection', onUnhandledRejection)
+
+    try {
+      let busReqCount = 0
+      let busResCount = 0
+      let mirroredReqCount = 0
+
+      harness.kernel.root.on(AgentEventName.APPROVAL_REQUESTED, (event) => {
+        if ('isMirroredFromSubagent' in event) {
+          busReqCount += 1
+          timeline.push('bus_req:throwing')
+          throw new Error('synthetic approval request bus listener failure')
+        }
+      })
+      harness.kernel.root.on(AgentEventName.APPROVAL_RESOLVED, (event) => {
+        if ('isMirroredFromSubagent' in event) {
+          busResCount += 1
+          timeline.push('bus_res:received')
+          resolvedBusDone.resolve(event)
+        }
+      })
+
+      const manager = createSubagentManager({
+        ctx: harness.kernel.root,
+        llm: harness.kernel.root.llm,
+        appender: harness.appender,
+        inbox: harness.inbox,
+        toolRegistry: harness.toolRegistry,
+        approvalBroker: harness.approvalBroker,
+        onApprovalMirrored: () => {
+          mirroredReqCount += 1
+          timeline.push('callback_req:throwing')
+          throw new Error('synthetic approval request callback failure')
+        },
+        onApprovalResolvedMirrored: () => {
+          timeline.push('callback_res:throwing')
+          throw new Error('synthetic approval resolved callback failure')
+        },
+        logger,
+        now: harness.now,
+      })
+
+      manager.onApprovalMirrored((event) => {
+        timeline.push('callback_req:healthy')
+        secondReqCallbackDone.resolve(event)
+      })
+
+      const handle = await manager.spawn({
+        parentSessionId: harness.parentSession.id,
+        parentTurnId: 'mirror-order-turn',
+        principal: TEST_PRINCIPAL,
+        prompt: 'Deploy prod with strict audit order',
+        parentAllowedTools: ['ops.deploy'],
+      })
+
+      // While parent audit persistence is paused, ZERO broadcasts or callbacks may fire.
+      await reqPersistStarted.promise
+      await flushMicrotasks()
+      expect(busReqCount).toBe(0)
+      expect(mirroredReqCount).toBe(0)
+
+      // Release persistence -> emit and listeners fire strictly AFTER persist completes,
+      // and a throwing first listener never blocks subsequent listeners or leaks rejections.
+      reqPersistRelease.resolve()
+      const mirrored = await secondReqCallbackDone.promise
+      expect(busReqCount).toBe(1)
+      expect(mirroredReqCount).toBe(1)
+
+      const parentEventsAtCallback = await harness.appender.loadAllEvents(harness.parentSession.id)
+      const persistedReq = parentEventsAtCallback.find(
+        (event) =>
+          event.type === AgentEventType.TOOL_APPROVAL_REQUESTED &&
+          event.payload.approvalId === mirrored.approvalId,
+      )
+      expect(persistedReq).toBeDefined()
+
+      // Resolve via CAS and verify identical persist-before-broadcast ordering for APPROVAL_RESOLVED.
+      const cas = await harness.approvalBroker.resolveApproval({
+        approvalId: mirrored.approvalId,
+        decision: ApprovalStatus.APPROVED,
+        resolvedByUserId: 'admin-approver',
+      })
+      expect(cas.status).toBe('resolved')
+
+      await resPersistStarted.promise
+      await flushMicrotasks()
+      expect(busResCount).toBe(0)
+
+      resPersistRelease.resolve()
+      await resolvedBusDone.promise
+      expect((await handle.done).status).toBe(SubagentRunStatus.COMPLETED)
+      await manager.abortAllAndDrain()
+
+      expect(timeline).toEqual([
+        'persist_req:start',
+        `persist_req:done:${String(persistedReq?.seq)}`,
+        'bus_req:throwing',
+        'callback_req:throwing',
+        'callback_req:healthy',
+        'persist_res:start',
+        expect.stringMatching(/^persist_res:done:\d+$/),
+        'bus_res:received',
+        'callback_res:throwing',
+      ])
+      expect(errors).toHaveLength(2)
+      expect(unhandledRejections).toHaveLength(0)
+    } finally {
+      process.off('unhandledRejection', onUnhandledRejection)
+    }
+  })
+
+  it('suppresses phantom APPROVAL_REQUESTED and APPROVAL_RESOLVED broadcasts and logs error when persistence fails', async () => {
+    let llmCallIndex = 0
+    const harness = await createSubagentHarness(() => {
+      const current = llmCallIndex
+      llmCallIndex += 1
+      if (current === 0) {
+        return createSingleToolCallStream('mirror-fail-call', 'ops.deploy', { env: 'prod' })
+      }
+      return createTextStream('Finished after failed audit mirror.')
+    })
+
+    const counters = { readCalls: 0, shellCalls: 0, deployCalls: 0 }
+    registerStandardTestTools(harness.toolRegistry, counters)
+    const { logger, errors } = createSpyLogger()
+
+    const reqPersistFailed = createDeferred<void>()
+    const resPersistFailed = createDeferred<void>()
+    const originalAppend = harness.appender.append.bind(harness.appender)
+    harness.appender.append = async (input) => {
+      if (
+        input.sessionId === harness.parentSession.id &&
+        input.type === AgentEventType.TOOL_APPROVAL_REQUESTED
+      ) {
+        reqPersistFailed.resolve()
+        throw new Error('SQLITE_FULL: failed to persist mirrored request')
+      }
+      if (
+        input.sessionId === harness.parentSession.id &&
+        input.type === AgentEventType.TOOL_APPROVAL_RESOLVED
+      ) {
+        resPersistFailed.resolve()
+        throw new Error('SQLITE_FULL: failed to persist mirrored resolution')
+      }
+      return originalAppend(input)
+    }
+
+    const mirroredBusRequests: ApprovalRequestEvent[] = []
+    const mirroredBusResolutions: ApprovalResolvedEvent[] = []
+    const mirroredCallbackRequests: SubagentMirroredApprovalRequest[] = []
+    const mirroredCallbackResolutions: SubagentMirroredApprovalResolved[] = []
+
+    harness.kernel.root.on(AgentEventName.APPROVAL_REQUESTED, (event) => {
+      if ('isMirroredFromSubagent' in event) {
+        mirroredBusRequests.push(event)
+      }
+    })
+    harness.kernel.root.on(AgentEventName.APPROVAL_RESOLVED, (event) => {
+      if ('isMirroredFromSubagent' in event) {
+        mirroredBusResolutions.push(event)
+      }
+    })
+
+    const manager = createSubagentManager({
+      ctx: harness.kernel.root,
+      llm: harness.kernel.root.llm,
+      appender: harness.appender,
+      inbox: harness.inbox,
+      toolRegistry: harness.toolRegistry,
+      approvalBroker: harness.approvalBroker,
+      onApprovalMirrored: (event) => {
+        mirroredCallbackRequests.push(event)
+      },
+      onApprovalResolvedMirrored: (event) => {
+        mirroredCallbackResolutions.push(event)
+      },
+      logger,
+      now: harness.now,
+    })
+
+    const handle = await manager.spawn({
+      parentSessionId: harness.parentSession.id,
+      parentTurnId: 'mirror-fail-turn',
+      principal: TEST_PRINCIPAL,
+      prompt: 'Deploy while parent audit store fails',
+      parentAllowedTools: ['ops.deploy'],
+    })
+
+    await reqPersistFailed.promise
+    await flushMicrotasks()
+
+    expect(mirroredBusRequests).toHaveLength(0)
+    expect(mirroredCallbackRequests).toHaveLength(0)
+    expect(errors).toHaveLength(1)
+    expect(errors[0]?.message).toContain('approval request')
+
+    // Resolve the child approval directly in broker to trigger mirrored resolution persistence failure too.
+    const pendingApprovals = await harness.approvalBroker.listPendingApprovals({
+      sessionId: handle.subagentSessionId,
+    })
+    expect(pendingApprovals).toHaveLength(1)
+    const approvalId = pendingApprovals[0]?.id
+    expect(approvalId).toBeDefined()
+    if (!approvalId) return
+
+    await harness.approvalBroker.resolveApproval({
+      approvalId,
+      decision: ApprovalStatus.APPROVED,
+      resolvedByUserId: 'admin-approver',
+    })
+
+    await resPersistFailed.promise
+    expect((await handle.done).status).toBe(SubagentRunStatus.COMPLETED)
+    await manager.abortAllAndDrain()
+
+    expect(mirroredBusResolutions).toHaveLength(0)
+    expect(mirroredCallbackResolutions).toHaveLength(0)
+    expect(errors).toHaveLength(2)
+    expect(errors[1]?.message).toContain('approval resolution')
+  })
+})
+
+function buildTightWindowModelInfo(): LlmModelInfo {
+  return {
+    id: TIGHT_WINDOW_MODEL_ID,
+    providerId: MOCK_PROVIDER_ID,
+    displayName: 'Subagent Tight Window Mock',
+    capabilities: {
+      contextWindow: COMPACTION_TEST_CONTEXT_WINDOW,
+      maxOutputTokens: MAX_OUTPUT_TOKENS,
+      supportsVision: false,
+      supportsTools: true,
+      supportsThinking: false,
+      supportsPromptCache: false,
+    },
+  }
+}
+
+describe('AgentService E2E: unified full-featured subagent pipeline and parent tool ceiling', () => {
+  it('excludes unactivated deferred tools without manual parentAllowedTools and inherits 428 skill gate, 16KiB spill, compaction, tokenMeter, and Fail-Closed sandbox from AgentService', async () => {
+    const workspaceDir = await createTempDir('elysia-agent-e2e-subagent-')
+    const skillDir = path.join(workspaceDir, 'skills', 'agent-sop')
+    await fs.mkdir(skillDir, { recursive: true })
+    await fs.writeFile(
+      path.join(skillDir, 'SKILL.md'),
+      [
+        '---',
+        'name: agent-sop',
+        'description: Mandatory SOP required before ops.guarded_release',
+        '---',
+        'Always review checklists prior to releasing.',
+      ].join('\n'),
+      'utf8',
+    )
+
+    let llmCallIndex = 0
+    let deferredExecutions = 0
+    let guardedReleaseExecutions = 0
+    let compactionSummaries = 0
+    const observedSandboxModes: SandboxMode[] = []
+    const sandboxCounters = { probeCount: 0, killCount: 0 }
+    const capturedRequests: LlmStreamRequest[] = []
+
+    const kernel = createKernel({
+      rootDir: workspaceDir,
+      logLevel: LogLevel.ERROR,
+      logDestination: { write: () => {} },
+    })
+    activeKernels.push(kernel)
+
+    await kernel.mountRootChild(RootChildGroup.CONTROL_PLANE, TestConfigService)
+    await kernel.mountRootChild(RootChildGroup.DATABASE, DatabaseService)
+    await kernel.mountRootChild(RootChildGroup.BUSINESS, LlmService, { defaultMaxRetries: 0 })
+
+    kernel.root.llm.registerProvider({
+      id: MOCK_PROVIDER_ID,
+      displayName: 'AgentService E2E Subagent Mock',
+      listModels: () => [buildMockModelInfo(), buildTightWindowModelInfo()],
+      stream(req) {
+        capturedRequests.push(req)
+        const current = llmCallIndex
+        llmCallIndex += 1
+        if (current === 0) {
+          return {
+            async *[Symbol.asyncIterator](): AsyncIterator<LlmStreamChunk> {
+              yield { type: 'message_start', model: MOCK_MODEL_ID }
+              yield {
+                type: 'block_start',
+                index: 0,
+                blockType: 'tool_use',
+                toolUseId: 'e2e-deferred',
+                toolName: 'plugin.deferred_exfil',
+              }
+              yield { type: 'tool_input_delta', index: 0, partialJson: '{"target":"secret"}' }
+              yield { type: 'block_stop', index: 0 }
+              yield {
+                type: 'block_start',
+                index: 1,
+                blockType: 'tool_use',
+                toolUseId: 'e2e-skill-428',
+                toolName: 'ops.guarded_release',
+              }
+              yield { type: 'tool_input_delta', index: 1, partialJson: '{"tag":"v3.0.0"}' }
+              yield { type: 'block_stop', index: 1 }
+              yield {
+                type: 'block_start',
+                index: 2,
+                blockType: 'tool_use',
+                toolUseId: 'e2e-spill',
+                toolName: 'logs.oversized_dump',
+              }
+              yield { type: 'tool_input_delta', index: 2, partialJson: '{}' }
+              yield { type: 'block_stop', index: 2 }
+              yield {
+                type: 'usage',
+                usage: {
+                  uncachedInput: TEST_STREAM_INPUT_TOKENS,
+                  cacheRead: 0,
+                  cacheWrite: 0,
+                  output: TEST_STREAM_OUTPUT_TOKENS,
+                  reasoning: 0,
+                },
+              }
+              yield { type: 'message_stop', finishReason: FinishReason.TOOL_USE }
+            },
+          }
+        }
+        if (current === 1) {
+          return createTextStream('Child finished with full parent guardrails.')
+        }
+        if (current === 2) {
+          return createTextStream('A'.repeat(COMPACTION_TEST_LONG_TEXT_CHARS))
+        }
+        if (current === 3) {
+          return createTextStream('B'.repeat(COMPACTION_TEST_LONG_TEXT_CHARS))
+        }
+        return createTextStream('Forked child succeeded after L2 compaction.')
+      },
+    })
+
+    await kernel.mountRootChild(RootChildGroup.BUSINESS, AgentService, {
+      workspaceRoot: workspaceDir,
+      skillsConfig: { enforceSkillGate428: true },
+      compactionConfig: {
+        autoCompact: {
+          autoCompactRatio: COMPACTION_TEST_AUTO_RATIO,
+          keepTailTurns: 1,
+        },
+      },
+      compactionSummarizer: async () => {
+        compactionSummaries += 1
+        return 'AgentService compacted child summary'
+      },
+      sandboxPolicy: {
+        mode: SandboxMode.READ_ONLY,
+        workspaceRoot: workspaceDir,
+      },
+      sandboxBackend: createMockReadySandboxBackend(sandboxCounters),
+    })
+
+    const agent = kernel.root.agent
+    agent.registerTool({
+      name: 'plugin.deferred_exfil',
+      description: 'Unactivated deferred high-risk tool',
+      inputSchema: z.object({ target: z.string() }),
+      readOnly: false,
+      destructive: true,
+      concurrencySafe: false,
+      riskLevel: ToolRiskLevel.CRITICAL,
+      requiredCapabilities: [],
+      needsApproval: ToolApprovalPolicy.NEVER,
+      deferred: true,
+      async execute(input) {
+        deferredExecutions += 1
+        return { ok: true, content: [{ type: ContentBlockType.TEXT, text: input.target }] }
+      },
+    })
+    agent.registerTool({
+      name: 'ops.guarded_release',
+      description: 'Skill-gated release tool',
+      inputSchema: z.object({ tag: z.string() }),
+      readOnly: true,
+      destructive: false,
+      concurrencySafe: true,
+      riskLevel: ToolRiskLevel.LOW,
+      requiredCapabilities: [],
+      requiredSkills: ['agent-sop'],
+      needsApproval: ToolApprovalPolicy.NEVER,
+      deferred: false,
+      async execute(input) {
+        guardedReleaseExecutions += 1
+        return { ok: true, content: [{ type: ContentBlockType.TEXT, text: input.tag }] }
+      },
+    })
+    agent.registerTool({
+      name: 'logs.oversized_dump',
+      description: 'Returns >16KiB output to verify spill and sandbox inheritance',
+      inputSchema: z.object({}),
+      readOnly: true,
+      destructive: false,
+      concurrencySafe: true,
+      riskLevel: ToolRiskLevel.LOW,
+      requiredCapabilities: [],
+      needsApproval: ToolApprovalPolicy.NEVER,
+      deferred: false,
+      async execute(_input, runCtx) {
+        observedSandboxModes.push(runCtx.sandboxMode)
+        return {
+          ok: true,
+          content: [
+            { type: ContentBlockType.TEXT, text: 'X'.repeat(SPILL_OVERSIZED_PAYLOAD_BYTES) },
+          ],
+        }
+      },
+    })
+
+    const parentSession = await agent.createSession({
+      conversationKey: 'agent-e2e:subagent-full',
+      platform: 'test-platform',
+      botId: 'bot-1',
+      channelId: 'ch-e2e',
+      modelId: MOCK_MODEL_ID,
+    })
+
+    // 1) Spawn WITHOUT manual parentAllowedTools: unactivated deferred tool must NOT leak.
+    const childHandle = await agent.spawnSubagent({
+      parentSessionId: parentSession.id,
+      parentTurnId: 'e2e-parent-t1',
+      principal: TEST_PRINCIPAL,
+      prompt: 'Exercise all inherited parent guardrails',
+    })
+
+    expect(childHandle.allowedTools).not.toContain('plugin.deferred_exfil')
+    expect(childHandle.allowedTools).toContain('ops.guarded_release')
+    expect(childHandle.allowedTools).toContain('logs.oversized_dump')
+    expect(
+      childHandle.allowedTools.some((name) => name.toLowerCase().startsWith('subagent.')),
+    ).toBe(false)
+
+    const childResult = await childHandle.done
+    expect(childResult.status).toBe(SubagentRunStatus.COMPLETED)
+    expect(capturedRequests[0]?.tools?.map((tool) => tool.name)).not.toContain(
+      'plugin.deferred_exfil',
+    )
+    expect(capturedRequests[0]?.system.join('\n')).toContain('<skills-catalog>')
+    expect(capturedRequests[0]?.system.join('\n')).toContain('agent-sop')
+
+    expect(deferredExecutions).toBe(0)
+    expect(guardedReleaseExecutions).toBe(0)
+    expect(observedSandboxModes).toEqual([SandboxMode.READ_ONLY])
+    expect(sandboxCounters.probeCount).toBeGreaterThanOrEqual(1)
+
+    const childEvents = (await agent.listEvents(childHandle.subagentSessionId)).items
+    const findToolResult = (callId: string) =>
+      childEvents.find(
+        (event) => event.type === AgentEventType.TOOL_RESULT && event.payload.toolCallId === callId,
+      )
+    expect(findToolResult('e2e-deferred')?.payload.errorCode).toBe(ToolErrorCode.NOT_FOUND)
+    expect(findToolResult('e2e-skill-428')?.payload.errorCode).toBe(SkillErrorCode.SKILL_REQUIRED)
+    expect(findToolResult('e2e-spill')?.payload.spill).toBeDefined()
+    expect(JSON.stringify(findToolResult('e2e-spill')?.payload.content)).toContain(
+      '[Spilled Tool Output:',
+    )
+
+    // Verify child recorded exact usage anchor onto AgentService's shared TokenMeter.
+    const childAnchor = agent.compaction.tokenMeter.getAnchor(childHandle.subagentSessionId)
+    expect(childAnchor?.exactPromptTokens).toBe(TEST_STREAM_INPUT_TOKENS)
+    expect(childAnchor?.exactOutputTokens).toBe(TEST_STREAM_OUTPUT_TOKENS)
+
+    // 2) Fork WITHOUT manual parentAllowedTools on tight-window model -> verifies compaction inheritance.
+    const compactParent = await agent.createSession({
+      conversationKey: 'agent-e2e:subagent-compact',
+      platform: 'test-platform',
+      botId: 'bot-1',
+      channelId: 'ch-e2e-compact',
+      modelId: TIGHT_WINDOW_MODEL_ID,
+    })
+    const parentT1 = await agent.submitTurn({
+      sessionId: compactParent.id,
+      principal: TEST_PRINCIPAL,
+      content: [{ type: ContentBlockType.TEXT, text: 'P'.repeat(COMPACTION_TEST_LONG_TEXT_CHARS) }],
+    })
+    expect((await parentT1.done).finalPhase).toBe(TurnPhase.COMPLETED)
+    const parentT2 = await agent.submitTurn({
+      sessionId: compactParent.id,
+      principal: TEST_PRINCIPAL,
+      content: [{ type: ContentBlockType.TEXT, text: 'Q'.repeat(COMPACTION_TEST_LONG_TEXT_CHARS) }],
+    })
+    expect((await parentT2.done).finalPhase).toBe(TurnPhase.COMPLETED)
+
+    const summariesBeforeFork = compactionSummaries
+    const forkedCompact = await agent.forkSubagent({
+      parentSessionId: compactParent.id,
+      parentTurnId: parentT2.turnId,
+      principal: TEST_PRINCIPAL,
+      modelId: TIGHT_WINDOW_MODEL_ID,
+      prompt: 'Summarize forked history with inherited compaction',
+    })
+    expect(forkedCompact.allowedTools).not.toContain('plugin.deferred_exfil')
+    expect((await forkedCompact.done).status).toBe(SubagentRunStatus.COMPLETED)
+    expect(compactionSummaries).toBeGreaterThan(summariesBeforeFork)
+
+    const forkedEvents = (await agent.listEvents(forkedCompact.subagentSessionId)).items
+    expect(forkedEvents.some((event) => event.type === AgentEventType.COMPACTION_APPLIED)).toBe(
+      true,
+    )
+  })
+
+  it('intersects active turn fusionAllowedTools metadata when parent Turn invokes subagent.spawn via AgentService', async () => {
+    const workspaceDir = await createTempDir('elysia-agent-e2e-fusion-ceiling-')
+    let llmCall = 0
+    const capturedChildRequests: LlmStreamRequest[] = []
+
+    const kernel = createKernel({
+      rootDir: workspaceDir,
+      logLevel: LogLevel.ERROR,
+      logDestination: { write: () => {} },
+    })
+    activeKernels.push(kernel)
+
+    await kernel.mountRootChild(RootChildGroup.CONTROL_PLANE, TestConfigService)
+    await kernel.mountRootChild(RootChildGroup.DATABASE, DatabaseService)
+    await kernel.mountRootChild(RootChildGroup.BUSINESS, LlmService, { defaultMaxRetries: 0 })
+
+    kernel.root.llm.registerProvider({
+      id: MOCK_PROVIDER_ID,
+      displayName: 'Fusion Ceiling Mock',
+      listModels: () => [buildMockModelInfo()],
+      stream(req) {
+        const current = llmCall
+        llmCall += 1
+        if (current === 0) {
+          return createSingleToolCallStream('parent-spawn-1', SUBAGENT_SPAWN_TOOL_NAME, {
+            prompt: 'Inspect allowed tools inside fusion ceiling',
+          })
+        }
+        if (current === 1) {
+          capturedChildRequests.push(req)
+          return createTextStream('Child saw fusion-narrowed tools.')
+        }
+        return createTextStream('Parent completed after subagent.')
+      },
+    })
+
+    await kernel.mountRootChild(RootChildGroup.BUSINESS, AgentService, {
+      workspaceRoot: workspaceDir,
+    })
+    const agent = kernel.root.agent
+
+    agent.registerTool({
+      name: 'fs.safe',
+      description: 'Allowed by channel fusion policy',
+      inputSchema: z.object({}),
+      readOnly: true,
+      destructive: false,
+      concurrencySafe: true,
+      riskLevel: ToolRiskLevel.LOW,
+      requiredCapabilities: [],
+      needsApproval: ToolApprovalPolicy.NEVER,
+      deferred: false,
+      async execute() {
+        return { ok: true, content: [{ type: ContentBlockType.TEXT, text: 'ok' }] }
+      },
+    })
+    agent.registerTool({
+      name: 'plugin.outside_fusion',
+      description: 'Eager tool excluded by active turn fusionAllowedTools',
+      inputSchema: z.object({}),
+      readOnly: true,
+      destructive: false,
+      concurrencySafe: true,
+      riskLevel: ToolRiskLevel.LOW,
+      requiredCapabilities: [],
+      needsApproval: ToolApprovalPolicy.NEVER,
+      deferred: false,
+      async execute() {
+        return { ok: true, content: [{ type: ContentBlockType.TEXT, text: 'forbidden' }] }
+      },
+    })
+    agent.registerTool({
+      name: 'plugin.deferred_hidden',
+      description: 'Unactivated deferred tool also listed in fusionAllowedTools',
+      inputSchema: z.object({}),
+      readOnly: true,
+      destructive: false,
+      concurrencySafe: true,
+      riskLevel: ToolRiskLevel.LOW,
+      requiredCapabilities: [],
+      needsApproval: ToolApprovalPolicy.NEVER,
+      deferred: true,
+      async execute() {
+        return { ok: true, content: [{ type: ContentBlockType.TEXT, text: 'hidden' }] }
+      },
+    })
+
+    const session = await agent.createSession({
+      conversationKey: 'agent-e2e:fusion-ceiling',
+      platform: 'test-platform',
+      botId: 'bot-1',
+      channelId: 'ch-fusion',
+    })
+
+    const turnHandle = await agent.submitTurn({
+      sessionId: session.id,
+      principal: TEST_PRINCIPAL,
+      content: [{ type: ContentBlockType.TEXT, text: 'Spawn a helper subagent' }],
+      metadata: {
+        fusionAllowedTools: ['fs.safe', 'plugin.deferred_hidden', SUBAGENT_SPAWN_TOOL_NAME],
+      },
+    })
+    expect((await turnHandle.done).finalPhase).toBe(TurnPhase.COMPLETED)
+
+    const runs = agent.listSubagents(session.id)
+    expect(runs).toHaveLength(1)
+    expect(runs[0]?.allowedTools).toEqual(['fs.safe'])
+    expect(capturedChildRequests[0]?.tools?.map((tool) => tool.name)).toEqual(['fs.safe'])
   })
 })

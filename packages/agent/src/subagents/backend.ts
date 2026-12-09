@@ -1,6 +1,6 @@
 import { AgentSessionStatus, EventSurface } from '@elysia-ai/database'
 import { type Context, ElysiaError } from '@elysia-ai/kernel'
-import { getTotalTokens } from '../llm/token-meter.ts'
+import { getTotalTokens, type TokenMeter } from '../llm/token-meter.ts'
 import {
   ContentBlockType,
   EMPTY_TOKEN_USAGE_BUCKETS,
@@ -17,13 +17,20 @@ import {
   type TurnOutcome,
   TurnPhase,
 } from '../loop/types.ts'
+import type { CompactionEngine } from '../memory/compaction.ts'
 import { PromptComposer } from '../prompt/composer.ts'
+import type { SkillRegistry } from '../prompt/skills.ts'
 import { type EventAppender, generateUuidV7 } from '../session/store.ts'
 import { AgentEventType, type AppendEventInput } from '../session/types.ts'
 import type { ApprovalBroker } from '../tools/approvals.ts'
-import { createFiveGateToolPipeline } from '../tools/pipeline.ts'
+import {
+  createFiveGateToolPipeline,
+  type SkillGateValidator,
+  type ToolOutputSpillHandler,
+} from '../tools/pipeline.ts'
 import { raceWithAbortSignal } from '../tools/pipeline-shared.ts'
 import { createToolRegistry, type ToolRegistry } from '../tools/registry.ts'
+import type { SandboxBackend, SandboxPolicy } from '../tools/sandbox/types.ts'
 import type { SandboxMode } from '../tools/types.ts'
 import {
   type AgentBackendExecution,
@@ -66,10 +73,24 @@ export interface InProcessAgentBackendOptions {
   readonly loopConfig?: Partial<AgentLoopConfig>
   /** Optional default sandbox mode applied to child tool pipelines. */
   readonly sandboxMode?: SandboxMode
+  /** Optional declarative OS sandbox policy enforced fail-closed across child G3 and G4. */
+  readonly sandboxPolicy?: SandboxPolicy
+  /** Optional OS sandbox backend verified fail-closed before child G4 tool execution. */
+  readonly sandboxBackend?: SandboxBackend
   /** Optional workspace root forwarded to child tool pipelines. */
   readonly workspaceRoot?: string
   /** Whether `needsApproval: 'auto'` low/medium non-destructive tools auto-approve (default `true`). */
   readonly isAutoApproveLowRiskReadOnly?: boolean
+  /** Optional G1 428 skill-gate validator hook forwarded to child tool pipelines. */
+  readonly checkSkillGate?: SkillGateValidator
+  /** Optional `SKILL.md` registry contributing `<skills-catalog>` index items to child turns. */
+  readonly skillRegistry?: SkillRegistry
+  /** Optional G4 output spill handler capturing oversized child tool results off-band. */
+  readonly spillToolOutput?: ToolOutputSpillHandler
+  /** Optional three-tier progressive compaction engine (L1/L2/L3) forwarded to child turns. */
+  readonly compaction?: CompactionEngine
+  /** Optional per-session API usage token meter forwarded to child turns. */
+  readonly tokenMeter?: TokenMeter
   /** Optional fallback context window ceiling for child turns. */
   readonly defaultContextWindow?: number
   /** Optional injectable wall-clock returning UTC epoch milliseconds. */
@@ -300,8 +321,12 @@ export class InProcessAgentBackend implements AgentExecutionBackend {
       defaultToolTimeoutMs: loopConfig.defaultToolTimeoutMs,
       maxParallelToolsPerStep: loopConfig.maxParallelToolsPerStep,
       sandboxMode: this.#options.sandboxMode,
+      sandboxPolicy: this.#options.sandboxPolicy,
+      sandboxBackend: this.#options.sandboxBackend,
       workspaceRoot: this.#options.workspaceRoot,
       isAutoApproveLowRiskReadOnly: this.#options.isAutoApproveLowRiskReadOnly,
+      checkSkillGate: this.#options.checkSkillGate,
+      spillToolOutput: this.#options.spillToolOutput,
     })
 
     return new TurnMachine({
@@ -313,6 +338,9 @@ export class InProcessAgentBackend implements AgentExecutionBackend {
       pipeline: childPipeline,
       promptComposer: this.#promptComposer,
       config: loopConfig,
+      compaction: this.#options.compaction,
+      skillRegistry: this.#options.skillRegistry,
+      tokenMeter: this.#options.tokenMeter,
       defaultContextWindow: this.#options.defaultContextWindow,
       sessionId: request.subagentSessionId,
       turnId: generateUuidV7(this.#now()),
