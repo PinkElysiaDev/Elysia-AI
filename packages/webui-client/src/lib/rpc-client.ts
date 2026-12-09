@@ -40,6 +40,14 @@ export const STUDIO_QUERY_KEYS = {
   explorerTables: ['webui', 'explorer', 'tables'] as const,
   explorerSessions: ['webui', 'explorer', 'sessions'] as const,
   agentThread: (sessionId: string) => ['webui', 'agent', 'thread', sessionId] as const,
+  permissionsLevels: ['webui', 'permissions', 'levels'] as const,
+  permissionsPolicies: ['webui', 'permissions', 'policies'] as const,
+  channelsBots: ['webui', 'channels', 'bots'] as const,
+  channelsList: ['webui', 'channels', 'list'] as const,
+  channelsRoutingDiagnostics: ['webui', 'channels', 'routingDiagnostics'] as const,
+  mcpAppsList: ['webui', 'mcpApps', 'list'] as const,
+  mcpAppSessionToken: (pluginId: string, appId: string, assetHash: string, nonce: number) =>
+    ['webui', 'mcpApps', 'sessionToken', pluginId, appId, assetHash, nonce] as const,
 } as const
 
 /** Options accepted when constructing a {@link ControlPlaneRpcClient}. */
@@ -133,6 +141,32 @@ export function isForbiddenError(error: unknown): error is RpcClientError {
     error instanceof RpcClientError &&
     (error.status === HTTP_STATUS_FORBIDDEN || error.code === ERROR_CODE_FORBIDDEN)
   )
+}
+
+/**
+ * Build an unauthenticated {@link AuthStatusResponse} preserving known server auth metadata
+ * when recovering from a `401` session expiration without reloading the page.
+ *
+ * @param previous - Previously cached auth status snapshot, if any.
+ * @returns Unauthenticated status snapshot triggering the inline login overlay.
+ */
+export function createUnauthenticatedStatus(previous?: AuthStatusResponse): AuthStatusResponse {
+  return {
+    authMode: previous?.authMode ?? 'both',
+    isBootstrapPending: previous?.isBootstrapPending ?? false,
+    isAuthenticated: false,
+    principal: null,
+  }
+}
+
+/**
+ * Resolve the normalized deployment sub-path injected by `@elysia-ai/webui` (`window.__ELYSIA_BASE_PATH__`).
+ *
+ * @returns Normalized base path prefix (e.g. `'/admin'`) or `''` for root deployments.
+ */
+export function resolveRuntimeBasePath(): string {
+  const injected = (globalThis as { readonly __ELYSIA_BASE_PATH__?: unknown }).__ELYSIA_BASE_PATH__
+  return typeof injected === 'string' ? normalizeBasePath(injected) : ''
 }
 
 function normalizeBasePath(basePath: string | undefined): string {
@@ -266,7 +300,8 @@ async function invokeBuiltinRpc<TKey extends BuiltinRpcKey>(
  * @returns Configured {@link ControlPlaneRpcClient}.
  */
 export function createRpcClient(options: RpcClientOptions = {}): ControlPlaneRpcClient {
-  const prefix = normalizeBasePath(options.basePath)
+  const prefix =
+    options.basePath !== undefined ? normalizeBasePath(options.basePath) : resolveRuntimeBasePath()
   const fetchImpl = options.fetchFn ?? ((input, init) => globalThis.fetch(input, init))
 
   return {

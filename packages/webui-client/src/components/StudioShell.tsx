@@ -1,16 +1,19 @@
 import {
   Activity,
   Bell,
+  Blocks,
   Command,
   Filter,
   MessageSquare,
   Moon,
+  Network,
   PanelLeftClose,
   PanelLeftOpen,
   PanelRight,
   RefreshCw,
   ScrollText,
   Settings2,
+  ShieldCheck,
   Sun,
   Wifi,
   WifiOff,
@@ -32,8 +35,11 @@ export const StudioPage = {
   DASHBOARD: 'dashboard',
   CONFIG: 'config',
   FILTERS: 'filters',
+  PERMISSIONS: 'permissions',
+  CHANNELS: 'channels',
   LOGS: 'logs',
   CHAT: 'chat',
+  EXTENSIONS: 'extensions',
 } as const
 
 /** Union of built-in Studio navigation routes. */
@@ -56,12 +62,24 @@ export interface StudioShellProps {
   readonly onToggleTheme: () => void
   readonly isSidebarCollapsed: boolean
   readonly onToggleSidebar: () => void
-  readonly wsStatus: StudioWsStatus
-  readonly lastSeq: number | null
-  readonly nextRetryMs: number
-  readonly hasBuildUpdate: boolean
-  readonly onApplyBuildUpdate: () => void
-  readonly pendingApprovalCount: number
+  /** Optional direct WS status override (omit when using isolated `<WsStatusBadge />`). */
+  readonly wsStatus?: StudioWsStatus
+  /** Optional direct WS cursor override (omit when using isolated `<WsStatusBadge />`). */
+  readonly lastSeq?: number | null
+  /** Optional direct reconnect backoff override (omit when using `topBanners`). */
+  readonly nextRetryMs?: number
+  /** Optional direct build-update banner override (omit when using `topBanners`). */
+  readonly hasBuildUpdate?: boolean
+  /** Optional explicit refresh callback invoked when the user clicks the build-update banner. */
+  readonly onApplyBuildUpdate?: () => void
+  /** Optional direct pending-approval badge count (omit when using `pendingApprovalBadge`). */
+  readonly pendingApprovalCount?: number
+  /** Isolated leaf node rendering live WS status without re-rendering the shell tree. */
+  readonly wsStatusBadge?: ReactNode
+  /** Isolated leaf node rendering live reconnect/update/system-notice banners. */
+  readonly topBanners?: ReactNode
+  /** Isolated leaf node rendering live pending-approval count in the top bar. */
+  readonly pendingApprovalBadge?: ReactNode
   readonly onOpenCommandPalette: () => void
   readonly isInspectorOpen: boolean
   readonly inspectorTitle: string
@@ -80,8 +98,11 @@ const NAV_ITEMS: readonly NavItemDefinition[] = [
   { id: StudioPage.DASHBOARD, label: '仪表盘与诊断', icon: Activity },
   { id: StudioPage.CONFIG, label: '配置与插件', icon: Settings2 },
   { id: StudioPage.FILTERS, label: '过滤器规则', icon: Filter },
+  { id: StudioPage.PERMISSIONS, label: '权限矩阵', icon: ShieldCheck },
+  { id: StudioPage.CHANNELS, label: '频道与路由', icon: Network },
   { id: StudioPage.LOGS, label: '实时日志流', icon: ScrollText },
   { id: StudioPage.CHAT, label: '对话与审批', icon: MessageSquare },
+  { id: StudioPage.EXTENSIONS, label: '扩展工作区', icon: Blocks },
 ]
 
 function formatReconnectLabel(wsStatus: StudioWsStatus, nextRetryMs: number): string {
@@ -91,7 +112,13 @@ function formatReconnectLabel(wsStatus: StudioWsStatus, nextRetryMs: number): st
   return `与控制平面断开，${seconds} 秒后自动重连（当前页面与未保存草稿已完整保留）`
 }
 
-function WsReconnectBanner(props: {
+/**
+ * Presentational non-blocking WS reconnect banner shared by prop-driven tests and isolated leaves.
+ *
+ * @param props - Connection status, next backoff interval, and reduced-motion preference.
+ * @returns Animated reconnect status banner.
+ */
+export function WsReconnectBannerView(props: {
   readonly wsStatus: StudioWsStatus
   readonly nextRetryMs: number
   readonly isReducedMotion: boolean
@@ -122,7 +149,13 @@ function WsReconnectBanner(props: {
   )
 }
 
-function BuildUpdateBanner(props: {
+/**
+ * Presentational gentle build-update notification bar prompting an explicit user-triggered refresh.
+ *
+ * @param props - Build-update visibility flag, refresh handler, and reduced-motion preference.
+ * @returns Animated update notification banner.
+ */
+export function BuildUpdateBannerView(props: {
   readonly hasBuildUpdate: boolean
   readonly onApplyBuildUpdate: () => void
   readonly isReducedMotion: boolean
@@ -256,7 +289,13 @@ function SidebarRail(props: {
   )
 }
 
-function WsStatusPill(props: {
+/**
+ * Presentational WebSocket connection status indicator pill rendered inside the Studio top bar.
+ *
+ * @param props - Current connection state and last acknowledged replay sequence number.
+ * @returns Compact monospace status pill.
+ */
+export function WsStatusPillView(props: {
   readonly wsStatus: StudioWsStatus
   readonly lastSeq: number | null
 }): JSX.Element {
@@ -275,6 +314,29 @@ function WsStatusPill(props: {
         <span className="text-[var(--studio-ink-muted)]">#{props.lastSeq}</span>
       )}
     </span>
+  )
+}
+
+/**
+ * Presentational pending-approval counter button rendered in the Studio top bar.
+ *
+ * @param props - Pending count and click handler navigating to the approval center.
+ * @returns Highlighted approval badge button or `null` when count is zero.
+ */
+export function PendingApprovalButtonView(props: {
+  readonly pendingApprovalCount: number
+  readonly onOpenApprovals: () => void
+}): JSX.Element | null {
+  if (props.pendingApprovalCount <= 0) return null
+  return (
+    <button
+      type="button"
+      onClick={props.onOpenApprovals}
+      className="inline-flex items-center gap-1 px-2 py-1 text-xs rounded border border-[var(--studio-warn-border)] bg-[var(--studio-warn-soft)] text-[var(--studio-warn)] cursor-pointer"
+    >
+      <Bell className="w-3 h-3" />
+      <span>{props.pendingApprovalCount} 待审批</span>
+    </button>
   )
 }
 
@@ -311,12 +373,10 @@ function TopBarIconActions(props: {
 
 function StudioTopBar(props: {
   readonly title: string
-  readonly wsStatus: StudioWsStatus
-  readonly lastSeq: number | null
-  readonly pendingApprovalCount: number
+  readonly wsStatusBadge: ReactNode
+  readonly pendingApprovalBadge: ReactNode
   readonly theme: 'light' | 'dark'
   readonly onOpenCommandPalette: () => void
-  readonly onOpenApprovals: () => void
   readonly onToggleInspector: () => void
   readonly onToggleTheme: () => void
 }): JSX.Element {
@@ -333,17 +393,8 @@ function StudioTopBar(props: {
           <span>命令面板</span>
           <span className="studio-mono text-[10px] opacity-70">⌘K</span>
         </button>
-        <WsStatusPill wsStatus={props.wsStatus} lastSeq={props.lastSeq} />
-        {props.pendingApprovalCount > 0 && (
-          <button
-            type="button"
-            onClick={props.onOpenApprovals}
-            className="inline-flex items-center gap-1 px-2 py-1 text-xs rounded border border-[var(--studio-warn-border)] bg-[var(--studio-warn-soft)] text-[var(--studio-warn)] cursor-pointer"
-          >
-            <Bell className="w-3 h-3" />
-            <span>{props.pendingApprovalCount} 待审批</span>
-          </button>
-        )}
+        {props.wsStatusBadge}
+        {props.pendingApprovalBadge}
         <TopBarIconActions
           theme={props.theme}
           onToggleInspector={props.onToggleInspector}
@@ -413,18 +464,32 @@ function InspectorDrawer(props: {
 export function StudioShell(props: StudioShellProps): JSX.Element {
   const isReducedMotion = Boolean(useReducedMotion())
   const activeTitle = NAV_ITEMS.find((item) => item.id === props.activePage)?.label ?? '控制台'
+  const wsStatusBadge = props.wsStatusBadge ?? (
+    <WsStatusPillView wsStatus={props.wsStatus ?? 'idle'} lastSeq={props.lastSeq ?? null} />
+  )
+  const pendingApprovalBadge = props.pendingApprovalBadge ?? (
+    <PendingApprovalButtonView
+      pendingApprovalCount={props.pendingApprovalCount ?? 0}
+      onOpenApprovals={() => props.onSelectPage(StudioPage.CHAT)}
+    />
+  )
+  const topBanners = props.topBanners ?? (
+    <>
+      <WsReconnectBannerView
+        wsStatus={props.wsStatus ?? 'idle'}
+        nextRetryMs={props.nextRetryMs ?? 0}
+        isReducedMotion={isReducedMotion}
+      />
+      <BuildUpdateBannerView
+        hasBuildUpdate={props.hasBuildUpdate ?? false}
+        onApplyBuildUpdate={props.onApplyBuildUpdate ?? (() => undefined)}
+        isReducedMotion={isReducedMotion}
+      />
+    </>
+  )
   return (
     <div className="h-screen w-screen flex flex-col overflow-hidden bg-[var(--studio-canvas)] text-[var(--studio-ink-primary)]">
-      <WsReconnectBanner
-        wsStatus={props.wsStatus}
-        nextRetryMs={props.nextRetryMs}
-        isReducedMotion={isReducedMotion}
-      />
-      <BuildUpdateBanner
-        hasBuildUpdate={props.hasBuildUpdate}
-        onApplyBuildUpdate={props.onApplyBuildUpdate}
-        isReducedMotion={isReducedMotion}
-      />
+      {topBanners}
       <div className="flex-1 min-h-0 flex overflow-hidden">
         <SidebarRail
           activePage={props.activePage}
@@ -436,12 +501,10 @@ export function StudioShell(props: StudioShellProps): JSX.Element {
         <div className="flex-1 min-w-0 flex flex-col overflow-hidden">
           <StudioTopBar
             title={activeTitle}
-            wsStatus={props.wsStatus}
-            lastSeq={props.lastSeq}
-            pendingApprovalCount={props.pendingApprovalCount}
+            wsStatusBadge={wsStatusBadge}
+            pendingApprovalBadge={pendingApprovalBadge}
             theme={props.theme}
             onOpenCommandPalette={props.onOpenCommandPalette}
-            onOpenApprovals={() => props.onSelectPage(StudioPage.CHAT)}
             onToggleInspector={props.onToggleInspector}
             onToggleTheme={props.onToggleTheme}
           />

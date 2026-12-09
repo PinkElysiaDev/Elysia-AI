@@ -3,7 +3,7 @@ import type {
   ControlPlaneApprovalItem,
 } from '@elysia-ai/webui/contracts'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Check, Send, ShieldAlert, X } from 'lucide-react'
+import { Check, Clock, Send, ShieldAlert, X } from 'lucide-react'
 import { type JSX, useEffect, useState } from 'react'
 import {
   type ControlPlaneRpcClient,
@@ -22,6 +22,10 @@ import {
 const SESSIONS_FETCH_LIMIT = 30
 const COMPOSER_TEXTAREA_ROWS = 2
 const JSON_INDENT_SPACES = 2
+const COUNTDOWN_TICK_MS = 1_000
+const MS_PER_SECOND = 1_000
+const SECONDS_PER_MINUTE = 60
+const URGENT_APPROVAL_THRESHOLD_MS = 15_000
 const EMPTY_LIVE_AGENT_EVENTS: readonly LiveAgentStreamEvent[] = []
 
 /** Props accepted by `ChatPage`. */
@@ -77,17 +81,84 @@ function BuiltinChatComposer(props: SlotRenderProps<ComposerSlotPayload>): JSX.E
   )
 }
 
+function formatApprovalCountdown(remainingMs: number): string {
+  const totalSeconds = Math.ceil(remainingMs / MS_PER_SECOND)
+  if (totalSeconds >= SECONDS_PER_MINUTE) {
+    const minutes = Math.floor(totalSeconds / SECONDS_PER_MINUTE)
+    const seconds = totalSeconds % SECONDS_PER_MINUTE
+    return `剩余 ${String(minutes)}m ${String(seconds)}s`
+  }
+  return `剩余 ${String(totalSeconds)}s`
+}
+
+function useApprovalCountdownClock(hasActiveDeadlines: boolean): number {
+  const [nowMs, setNowMs] = useState(() => Date.now())
+  useEffect(() => {
+    if (!hasActiveDeadlines) return
+    setNowMs(Date.now())
+    const timer = setInterval(() => setNowMs(Date.now()), COUNTDOWN_TICK_MS)
+    return () => clearInterval(timer)
+  }, [hasActiveDeadlines])
+  return nowMs
+}
+
+function ApprovalExpiryBadge(props: {
+  readonly approvalId: string
+  readonly expiresAt: number
+  readonly nowMs: number
+}): JSX.Element | null {
+  if (props.expiresAt <= 0) return null
+  const remainingMs = props.expiresAt - props.nowMs
+  const isExpired = remainingMs <= 0
+  const isUrgent = !isExpired && remainingMs <= URGENT_APPROVAL_THRESHOLD_MS
+  const toneClass =
+    isExpired || isUrgent
+      ? 'border-[var(--studio-danger-border)] bg-[var(--studio-danger-soft)] text-[var(--studio-danger)]'
+      : 'border-[var(--studio-warn-border)] bg-[var(--studio-warn-soft)] text-[var(--studio-warn)]'
+  return (
+    <span
+      data-testid={`approval-countdown-${props.approvalId}`}
+      data-expired={isExpired ? 'true' : 'false'}
+      className={`inline-flex items-center gap-1 px-1.5 py-0.5 rounded border studio-mono text-[10px] ${toneClass}`}
+    >
+      <Clock className="w-3 h-3" />
+      <span>{isExpired ? '已过期' : formatApprovalCountdown(remainingMs)}</span>
+    </span>
+  )
+}
+
 function ApprovalCardRow(props: {
   readonly item: ControlPlaneApprovalItem
+  readonly nowMs: number
   readonly isReadOnly: boolean
+  readonly pendingDecision: 'approved' | 'rejected' | null
   readonly onResolve: (decision: 'approved' | 'rejected') => void
 }): JSX.Element {
   const { item } = props
+  const isExpired = item.expiresAt > 0 && item.expiresAt <= props.nowMs
+  const isPending = props.pendingDecision !== null
+  const isActionDisabled = isExpired || isPending
+
   return (
-    <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded border border-[var(--studio-warn-border)] bg-[var(--studio-surface)] text-xs">
-      <div className="min-w-0">
-        <div className="font-medium studio-mono">
-          {item.toolName} <span className="text-[var(--studio-ink-muted)]">({item.riskLevel})</span>
+    <div
+      data-testid={`approval-card-${item.id}`}
+      className={`flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded border bg-[var(--studio-surface)] text-xs ${
+        isExpired
+          ? 'border-[var(--studio-danger-border)] opacity-75'
+          : 'border-[var(--studio-warn-border)]'
+      }`}
+    >
+      <div className="min-w-0 space-y-0.5">
+        <div className="flex flex-wrap items-center gap-2 font-medium studio-mono">
+          <span>
+            {item.toolName}{' '}
+            <span className="text-[var(--studio-ink-muted)]">({item.riskLevel})</span>
+          </span>
+          <ApprovalExpiryBadge
+            approvalId={item.id}
+            expiresAt={item.expiresAt}
+            nowMs={props.nowMs}
+          />
         </div>
         <div className="text-[11px] studio-mono text-[var(--studio-ink-secondary)] truncate">
           {JSON.stringify(item.normalizedArgs)}
@@ -97,19 +168,23 @@ function ApprovalCardRow(props: {
         <div className="flex items-center gap-1.5">
           <button
             type="button"
+            disabled={isActionDisabled}
+            aria-busy={props.pendingDecision === 'approved'}
             onClick={() => props.onResolve('approved')}
-            className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-[var(--studio-ok-border)] bg-[var(--studio-ok-soft)] text-[var(--studio-ok)] cursor-pointer"
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-[var(--studio-ok-border)] bg-[var(--studio-ok-soft)] text-[var(--studio-ok)] disabled:opacity-45 cursor-pointer"
           >
             <Check className="w-3 h-3" />
-            批准
+            {props.pendingDecision === 'approved' ? '批准中…' : '批准'}
           </button>
           <button
             type="button"
+            disabled={isActionDisabled}
+            aria-busy={props.pendingDecision === 'rejected'}
             onClick={() => props.onResolve('rejected')}
-            className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-[var(--studio-danger-border)] bg-[var(--studio-danger-soft)] text-[var(--studio-danger)] cursor-pointer"
+            className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-[var(--studio-danger-border)] bg-[var(--studio-danger-soft)] text-[var(--studio-danger)] disabled:opacity-45 cursor-pointer"
           >
             <X className="w-3 h-3" />
-            拒绝
+            {props.pendingDecision === 'rejected' ? '拒绝中…' : '拒绝'}
           </button>
         </div>
       )}
@@ -120,8 +195,13 @@ function ApprovalCardRow(props: {
 function ApprovalQueueStrip(props: {
   readonly approvals: readonly ControlPlaneApprovalItem[]
   readonly isReadOnly: boolean
+  readonly pendingApprovalId: string | null
+  readonly pendingDecision: 'approved' | 'rejected' | null
+  readonly resolveErrorMessage: string | null
   readonly onResolve: (approvalId: string, decision: 'approved' | 'rejected') => void
 }): JSX.Element | null {
+  const hasDeadlines = props.approvals.some((item) => item.expiresAt > 0)
+  const nowMs = useApprovalCountdownClock(hasDeadlines)
   if (props.approvals.length === 0) return null
   return (
     <div className="px-5 py-3 bg-[var(--studio-warn-soft)] studio-hairline-b space-y-2">
@@ -129,12 +209,23 @@ function ApprovalQueueStrip(props: {
         <ShieldAlert className="w-4 h-4" />
         <span>跨端同步审批中心 ({props.approvals.length} 项待裁决)</span>
       </div>
+      {props.resolveErrorMessage && (
+        <div
+          role="alert"
+          data-testid="approval-resolve-error"
+          className="px-2.5 py-1.5 rounded border border-[var(--studio-danger-border)] bg-[var(--studio-danger-soft)] text-[var(--studio-danger)] text-xs"
+        >
+          审批提交失败：{props.resolveErrorMessage}
+        </div>
+      )}
       <div className="space-y-1.5">
         {props.approvals.map((item) => (
           <ApprovalCardRow
             key={item.id}
             item={item}
+            nowMs={nowMs}
             isReadOnly={props.isReadOnly}
+            pendingDecision={props.pendingApprovalId === item.id ? props.pendingDecision : null}
             onResolve={(decision) => props.onResolve(item.id, decision)}
           />
         ))}
@@ -349,6 +440,15 @@ export function ChatPage(props: ChatPageProps): JSX.Element {
         <ApprovalQueueStrip
           approvals={mergedApprovals}
           isReadOnly={isReadOnly}
+          pendingApprovalId={
+            approvalMutation.isPending ? (approvalMutation.variables?.approvalId ?? null) : null
+          }
+          pendingDecision={
+            approvalMutation.isPending ? (approvalMutation.variables?.decision ?? null) : null
+          }
+          resolveErrorMessage={
+            approvalMutation.error instanceof Error ? approvalMutation.error.message : null
+          }
           onResolve={(approvalId, decision) => approvalMutation.mutate({ approvalId, decision })}
         />
         <div className="flex-1 overflow-y-auto p-5">

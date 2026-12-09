@@ -7,15 +7,32 @@ import type {
   WsTopic,
 } from '@elysia-ai/webui/contracts'
 import type { QueryClient } from '@tanstack/react-query'
-import { STUDIO_QUERY_KEYS } from './rpc-client.ts'
+import { resolveRuntimeBasePath, STUDIO_QUERY_KEYS } from './rpc-client.ts'
 import { type LiveAgentStreamEvent, type StudioStoreState, useStudioStore } from './store.ts'
+
+declare const __ELYSIA_CLIENT_BUILD_HASH__: string | undefined
 
 const INITIAL_RECONNECT_DELAY_MS = 500
 const MAX_RECONNECT_DELAY_MS = 10_000
 const BACKOFF_MULTIPLIER = 2
+const RECONNECT_JITTER_RATIO = 0.2
+const JITTER_CENTER_OFFSET = 0.5
+const JITTER_SPAN_MULTIPLIER = 2
+const MIN_RECONNECT_DELAY_MS = 1
 const WS_OPEN_READY_STATE = 1
+const WS_CLOSE_POLICY_VIOLATION = 1008
 const DEFAULT_WS_ORIGIN = 'ws://127.0.0.1'
 const WS_ENDPOINT_PATH = '/api/ws'
+const DEFAULT_WS_UNAUTHORIZED_REASON = 'WebSocket authentication expired'
+
+const WS_CLOSE_UNAUTHORIZED_CODES: ReadonlySet<number> = new Set([4001, 4401])
+const WS_UNAUTHORIZED_ERROR_CODES: ReadonlySet<string> = new Set([
+  'WEBUI_UNAUTHORIZED',
+  'UNAUTHORIZED',
+  'AUTH_EXPIRED',
+  'SESSION_EXPIRED',
+])
+const WS_UNAUTHORIZED_REASON_PATTERN = /(?:unauthoriz|auth|401|expired|session)/i
 
 const SUBSCRIBED_WS_TOPICS: readonly WsTopic[] = [
   'config.patch',
@@ -52,6 +69,10 @@ export interface ControlPlaneWsOptions {
   readonly localBuildHash?: string | null
   /** Optional high-frequency volatile telemetry topics to subscribe explicitly. */
   readonly volatileTopics?: readonly string[]
+  /** Optional callback triggered when the server rejects or closes WS due to auth expiration. */
+  readonly onUnauthorized?: (reason: string) => void
+  /** Optional PRNG returning `[0, 1)` for deterministic reconnect jitter testing. */
+  readonly randomFn?: () => number
 }
 
 /** Handle managing the single `/api/ws` reconnect lifecycle (strictly zero forced page reloads). */
@@ -64,15 +85,57 @@ export interface ControlPlaneWsManager {
   setVolatileTopics(topics: readonly string[]): void
 }
 
-function resolveDefaultWsUrl(): string {
-  if (typeof window === 'undefined') return `${DEFAULT_WS_ORIGIN}${WS_ENDPOINT_PATH}`
-  const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-  return `${protocol}//${window.location.host}${WS_ENDPOINT_PATH}`
+function resolveDefaultLocalBuildHash(): string | null {
+  const fromGlobal = (globalThis as { readonly __ELYSIA_CLIENT_BUILD_HASH__?: string })
+    .__ELYSIA_CLIENT_BUILD_HASH__
+  if (typeof fromGlobal === 'string' && fromGlobal.length > 0) {
+    return fromGlobal
+  }
+  if (typeof __ELYSIA_CLIENT_BUILD_HASH__ === 'string' && __ELYSIA_CLIENT_BUILD_HASH__.length > 0) {
+    return __ELYSIA_CLIENT_BUILD_HASH__
+  }
+  return null
 }
 
-function computeReconnectDelayMs(attempt: number): number {
+function resolveDefaultWsUrl(): string {
+  const basePath = resolveRuntimeBasePath()
+  if (typeof window === 'undefined') return `${DEFAULT_WS_ORIGIN}${basePath}${WS_ENDPOINT_PATH}`
+  const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
+  return `${protocol}//${window.location.host}${basePath}${WS_ENDPOINT_PATH}`
+}
+
+/**
+ * Compute exponential reconnect backoff delay with symmetric `±20%` jitter to prevent
+ * synchronized client reconnect storms after a control plane restart.
+ *
+ * @param attempt - 1-based reconnect attempt counter.
+ * @param randomFn - Uniform `[0, 1)` random generator (defaults to `Math.random`).
+ * @returns Jittered reconnect delay in milliseconds.
+ */
+export function computeReconnectDelayMs(
+  attempt: number,
+  randomFn: () => number = Math.random,
+): number {
   const exponential = INITIAL_RECONNECT_DELAY_MS * BACKOFF_MULTIPLIER ** Math.max(0, attempt - 1)
-  return Math.min(MAX_RECONNECT_DELAY_MS, exponential)
+  const baseDelay = Math.min(MAX_RECONNECT_DELAY_MS, exponential)
+  const sample = Math.min(1, Math.max(0, randomFn()))
+  const jitterFactor =
+    1 + (sample - JITTER_CENTER_OFFSET) * JITTER_SPAN_MULTIPLIER * RECONNECT_JITTER_RATIO
+  return Math.max(MIN_RECONNECT_DELAY_MS, Math.round(baseDelay * jitterFactor))
+}
+
+function isUnauthorizedWsErrorCode(code: string): boolean {
+  return WS_UNAUTHORIZED_ERROR_CODES.has(code.trim().toUpperCase())
+}
+
+function isUnauthorizedCloseEvent(event: CloseEvent | undefined): boolean {
+  if (!event || typeof event.code !== 'number') return false
+  if (WS_CLOSE_UNAUTHORIZED_CODES.has(event.code)) return true
+  return (
+    event.code === WS_CLOSE_POLICY_VIOLATION &&
+    typeof event.reason === 'string' &&
+    WS_UNAUTHORIZED_REASON_PATTERN.test(event.reason)
+  )
 }
 
 function isRecord(candidate: unknown): candidate is Readonly<Record<string, unknown>> {
@@ -157,6 +220,8 @@ class ControlPlaneWsClient implements ControlPlaneWsManager {
   readonly #store: { readonly getState: () => StudioStoreState }
   readonly #socketFactory: (url: string) => WebSocketLike
   readonly #localBuildHash: string | null
+  readonly #onUnauthorized?: (reason: string) => void
+  readonly #randomFn: () => number
   #volatileTopics: readonly string[]
   #socket: WebSocketLike | null = null
   #reconnectTimer: ReturnType<typeof setTimeout> | null = null
@@ -170,7 +235,10 @@ class ControlPlaneWsClient implements ControlPlaneWsManager {
     this.#queryClient = options.queryClient
     this.#store = options.store ?? useStudioStore
     this.#socketFactory = options.socketFactory ?? ((targetUrl) => new WebSocket(targetUrl))
-    this.#localBuildHash = options.localBuildHash ?? null
+    this.#localBuildHash =
+      options.localBuildHash !== undefined ? options.localBuildHash : resolveDefaultLocalBuildHash()
+    this.#onUnauthorized = options.onUnauthorized
+    this.#randomFn = options.randomFn ?? Math.random
     this.#volatileTopics = options.volatileTopics ?? []
   }
 
@@ -261,10 +329,35 @@ class ControlPlaneWsClient implements ControlPlaneWsManager {
     void this.#queryClient?.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.approvals })
   }
 
+  #handleUnauthorizedShutdown(reason: string): void {
+    this.#isManuallyDisconnected = true
+    if (this.#reconnectTimer !== null) {
+      clearTimeout(this.#reconnectTimer)
+      this.#reconnectTimer = null
+    }
+    const activeSocket = this.#socket
+    this.#socket = null
+    activeSocket?.close()
+    this.#store.getState().setWsConnectionState({ wsStatus: 'disconnected', nextRetryMs: 0 })
+    this.#onUnauthorized?.(reason)
+  }
+
+  #handleErrorFrame(code: string, message: string): void {
+    if (isUnauthorizedWsErrorCode(code)) {
+      this.#handleUnauthorizedShutdown(message || DEFAULT_WS_UNAUTHORIZED_REASON)
+      return
+    }
+    this.#store.getState().setSystemNotice(`控制平面 WS 错误 (${code})：${message}`)
+  }
+
   #handleServerFrame(frame: WsServerFrame): void {
     const state = this.#store.getState()
     if (frame.type === 'heartbeat') {
       this.#sendFrame({ type: 'pong', ts: frame.ts })
+      return
+    }
+    if (frame.type === 'error') {
+      this.#handleErrorFrame(frame.code, frame.message)
       return
     }
     if (frame.type === 'baseline' || frame.type === 'baseline_required') {
@@ -313,7 +406,7 @@ class ControlPlaneWsClient implements ControlPlaneWsManager {
     if (this.#isManuallyDisconnected || this.#reconnectTimer !== null) return
     const state = this.#store.getState()
     const nextAttempt = state.reconnectAttempt + 1
-    const delayMs = computeReconnectDelayMs(nextAttempt)
+    const delayMs = computeReconnectDelayMs(nextAttempt, this.#randomFn)
     state.setWsConnectionState({
       wsStatus: 'reconnecting',
       reconnectAttempt: nextAttempt,
@@ -356,9 +449,13 @@ class ControlPlaneWsClient implements ControlPlaneWsManager {
       if (frame) this.#handleServerFrame(frame)
     }
 
-    socket.onclose = () => {
+    socket.onclose = (event) => {
       if (this.#socket !== socket) return
       this.#socket = null
+      if (isUnauthorizedCloseEvent(event)) {
+        this.#handleUnauthorizedShutdown(event.reason || DEFAULT_WS_UNAUTHORIZED_REASON)
+        return
+      }
       this.#scheduleReconnect()
     }
 
