@@ -20,12 +20,6 @@ int runExecutorServer(const elysia::live2d::CliOptions& options) {
   auto backend = elysia::live2d::createRenderBackend(options.isHeadless);
   elysia::live2d::Live2dEngine engine(std::move(backend), options.modelsDir,
                                       options.stageBackgroundDir);
-  const std::string engineError = engine.start();
-  if (!engineError.empty()) {
-    std::cerr << "[elysia-live2d-executor] Render backend failed to start: " << engineError << "\n";
-    return EXIT_FAILURE_CODE;
-  }
-
   elysia::live2d::Live2dRpcHandler rpcHandler(engine, elysia::common::requestGracefulShutdown);
   elysia::common::WsServerConfig wsConfig{
       options.port,
@@ -36,8 +30,19 @@ int runExecutorServer(const elysia::live2d::CliOptions& options) {
   };
 
   elysia::common::WsServer wsServer(std::move(wsConfig));
+  engine.setNotificationSink(
+      [&wsServer](std::string_view notificationJson) { wsServer.broadcastText(notificationJson); });
+
+  const std::string engineError = engine.start();
+  if (!engineError.empty()) {
+    engine.setNotificationSink({});
+    std::cerr << "[elysia-live2d-executor] Render backend failed to start: " << engineError << "\n";
+    return EXIT_FAILURE_CODE;
+  }
+
   const std::string wsError = wsServer.start();
   if (!wsError.empty()) {
+    engine.setNotificationSink({});
     engine.stop();
     std::cerr << "[elysia-live2d-executor] WebSocket server failed to start: " << wsError << "\n";
     return EXIT_FAILURE_CODE;
@@ -50,6 +55,7 @@ int runExecutorServer(const elysia::live2d::CliOptions& options) {
     elysia::common::waitForShutdownRequest(std::chrono::milliseconds(SHUTDOWN_POLL_INTERVAL_MS));
   }
 
+  engine.setNotificationSink({});
   wsServer.stop();
   engine.stop();
   return EXIT_SUCCESS_CODE;

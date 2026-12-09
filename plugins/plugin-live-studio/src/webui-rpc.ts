@@ -44,8 +44,16 @@ const TriggerManualSpeakInputSchema = z
     emotion: z.string().optional(),
     sendDanmaku: z.boolean().optional(),
     roomId: z.string().optional(),
+    interrupt: z.boolean().optional(),
   })
   .strict()
+
+const InterruptInputSchema = z
+  .object({
+    roomId: z.string().optional(),
+  })
+  .strict()
+  .prefault({})
 
 const InstantRuleMatchSchema = z.object({
   minPriceFen: z.number().int().nonnegative().optional(),
@@ -126,6 +134,8 @@ export interface LiveStudioRpcHandlers {
   getRuntimeStats(): LiveStudioRuntimeStats
   pauseAiAutoReply(isPaused: boolean): void
   triggerManualSpeak(params: TriggerManualSpeakParams): Promise<void>
+  interruptRoom?(roomId: string): void
+  interruptAll?(): void
   listInstantRules(): Promise<readonly InstantRuleRecord[]>
   upsertInstantRule(input: UpsertInstantRuleInput): Promise<InstantRuleRecord>
   deleteInstantRule(id: string): Promise<boolean>
@@ -200,6 +210,24 @@ function registerControlWriteRpcs(
       output: OkOutputSchema,
       handler: async (input) => {
         await handlers.triggerManualSpeak(input)
+        return { ok: true }
+      },
+    }),
+    registerRpc({
+      namespace: RPC_NAMESPACE_LIVE_STUDIO,
+      method: 'interrupt',
+      summary: 'Synchronously interrupt tri-channel subtitle, danmaku queue, and TTS playback',
+      access: RPC_ACCESS_OWNER,
+      requiresServices: [LIVE_STUDIO_SERVICE_KEY],
+      input: InterruptInputSchema,
+      output: OkOutputSchema,
+      handler: (input) => {
+        const roomId = input.roomId?.trim() ?? ''
+        if (roomId.length > 0) {
+          handlers.interruptRoom?.(roomId)
+        } else {
+          handlers.interruptAll?.()
+        }
         return { ok: true }
       },
     }),

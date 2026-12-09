@@ -5,6 +5,7 @@
 
 #include <cstdint>
 #include <filesystem>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <optional>
@@ -86,6 +87,9 @@ struct Live2dEnvironment {
   std::filesystem::path stageBackgroundDir;
 };
 
+/** Callback receiving pre-serialized JSON-RPC 2.0 outbound notification frames. */
+using NotificationSink = std::function<void(std::string_view notificationJson)>;
+
 /**
  * Thread-safe coordinator owning validated Live2D model state, security boundaries,
  * stage/window/subtitle configuration, lip-sync parameter routing, and render backend lifecycle.
@@ -108,6 +112,18 @@ class Live2dEngine {
 
   Live2dEngine(const Live2dEngine&) = delete;
   Live2dEngine& operator=(const Live2dEngine&) = delete;
+
+  /** Sets the outbound JSON-RPC notification sink (e.g. WsServer::broadcastText). */
+  void setNotificationSink(NotificationSink sink);
+
+  /** Updates cached window geometry and broadcasts a `window.moved` JSON-RPC notification. */
+  void notifyWindowMoved(int posX, int posY, int width, int height);
+
+  /** Updates cached stage/transform state and broadcasts a `live2d.stageChanged` notification. */
+  void notifyStageChanged(const StageState& stage, const TransformState& transform);
+
+  /** Broadcasts an `executor.error` JSON-RPC notification to all authenticated clients. */
+  void notifyExecutorError(std::string_view code, std::string_view message, bool isFatal);
 
   /** Starts the render backend. Returns empty string on success. */
   std::string start();
@@ -176,10 +192,16 @@ class Live2dEngine {
 
  private:
   Live2dStatusSnapshot buildStatusSnapshotLocked() const;
+  void emitNotification(std::string_view notificationJson) const;
+  void emitWindowMovedNotification(const WindowState& window) const;
+  void emitStageChangedNotification(const StageState& stage, const TransformState& transform) const;
 
   std::unique_ptr<IRenderBackend> backend_;
   bool isModelsDirPinned_ = false;
   bool isStageBgDirPinned_ = false;
+
+  mutable std::mutex notificationMutex_;
+  NotificationSink notificationSink_;
 
   mutable std::mutex mutex_;
   Live2dEnvironment env_;

@@ -4,9 +4,13 @@
  */
 
 import { createHash } from 'node:crypto'
+import fs from 'node:fs'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import type { Disposable } from '@elysia-ai/kernel'
 import {
   LIVE_STUDIO_PLUGIN_ID,
+  type WebuiMcpAppRegistrationSeam,
   type WebuiServiceSeam,
   type WebuiSlotRegistrationSeam,
 } from '../config.ts'
@@ -15,6 +19,8 @@ import {
 export const STUDIO_WORKSPACES_TARGET_SLOT = 'studio.workspaces' as const
 
 const HASH_PREFIX_LENGTH = 16
+const ASSETS_DIRNAME = 'assets'
+const MCP_APP_BUNDLE_MODE_ESM = 'esm' as const
 
 /**
  * Extended metadata describing one borderless Studio workspace panel.
@@ -27,6 +33,7 @@ export interface StudioWorkspaceDescriptor {
   readonly order: number
   readonly kind: 'schema-widget' | 'mcp-app'
   readonly mcpAppId: string
+  readonly entryHtml: string
   readonly layout: 'split-borderless' | 'inspector-canvas'
   readonly optionalServices: readonly string[]
   readonly allowedRpcs: readonly string[]
@@ -44,12 +51,14 @@ export const STUDIO_WORKSPACE_DESCRIPTORS: readonly StudioWorkspaceDescriptor[] 
     order: 10,
     kind: 'mcp-app',
     mcpAppId: 'live-studio-deck',
+    entryHtml: 'deck/index.html',
     layout: 'split-borderless',
     optionalServices: ['bililive', 'agent', 'tts', 'live2d'],
     allowedRpcs: [
       'liveStudio/getStats',
       'liveStudio/pauseAiAutoReply',
       'liveStudio/triggerManualSpeak',
+      'liveStudio/interrupt',
       'bililive/getRooms',
       'bililive/sendDanmaku',
     ],
@@ -62,9 +71,28 @@ export const STUDIO_WORKSPACE_DESCRIPTORS: readonly StudioWorkspaceDescriptor[] 
     order: 20,
     kind: 'mcp-app',
     mcpAppId: 'live-studio-jukebox',
+    entryHtml: 'jukebox/index.html',
     layout: 'inspector-canvas',
     optionalServices: ['jukebox', 'audio'],
-    allowedRpcs: ['liveStudio/getStats'],
+    allowedRpcs: [
+      'liveStudio/getStats',
+      'jukebox/getSnapshot',
+      'jukebox/search',
+      'jukebox/playNow',
+      'jukebox/skip',
+      'jukebox/remove',
+      'jukebox/reorder',
+      'jukebox/listBlocks',
+      'jukebox/addBlock',
+      'jukebox/removeBlock',
+      'jukebox/listPlaylists',
+      'jukebox/listPlaylistItems',
+      'jukebox/createPlaylist',
+      'jukebox/updatePlaylist',
+      'jukebox/deletePlaylist',
+      'jukebox/addPlaylistItem',
+      'jukebox/removePlaylistItem',
+    ],
   }),
   Object.freeze({
     slotId: 'stage-mixer',
@@ -74,9 +102,26 @@ export const STUDIO_WORKSPACE_DESCRIPTORS: readonly StudioWorkspaceDescriptor[] 
     order: 30,
     kind: 'mcp-app',
     mcpAppId: 'live-studio-stage-mixer',
+    entryHtml: 'stage-mixer/index.html',
     layout: 'split-borderless',
     optionalServices: ['live2d', 'audio'],
-    allowedRpcs: ['liveStudio/getStats', 'audio/getState', 'audio/setVolume'],
+    allowedRpcs: [
+      'liveStudio/getStats',
+      'audio/getState',
+      'audio/listDevices',
+      'audio/setVolume',
+      'audio/setDevice',
+      'live2d/status',
+      'live2d/listModels',
+      'live2d/loadModel',
+      'live2d/setExpression',
+      'live2d/playMotion',
+      'live2d/applyEmotion',
+      'live2d/applyStage',
+      'live2d/applyTransform',
+      'live2d/applyWindow',
+      'live2d/setLocked',
+    ],
   }),
   Object.freeze({
     slotId: 'voice-rules',
@@ -86,6 +131,7 @@ export const STUDIO_WORKSPACE_DESCRIPTORS: readonly StudioWorkspaceDescriptor[] 
     order: 40,
     kind: 'mcp-app',
     mcpAppId: 'live-studio-voice-rules',
+    entryHtml: 'voice-rules/index.html',
     layout: 'inspector-canvas',
     optionalServices: ['tts'],
     allowedRpcs: [
@@ -93,6 +139,13 @@ export const STUDIO_WORKSPACE_DESCRIPTORS: readonly StudioWorkspaceDescriptor[] 
       'liveStudio/upsertRule',
       'liveStudio/deleteRule',
       'liveStudio/triggerManualSpeak',
+      'tts/listChannels',
+      'tts/getActiveChannel',
+      'tts/setActiveChannel',
+      'tts/testChannel',
+      'tts/speak',
+      'tts/stopCurrent',
+      'tts/clearQueue',
     ],
   }),
   Object.freeze({
@@ -103,6 +156,7 @@ export const STUDIO_WORKSPACE_DESCRIPTORS: readonly StudioWorkspaceDescriptor[] 
     order: 50,
     kind: 'mcp-app',
     mcpAppId: 'live-studio-overlays',
+    entryHtml: 'overlays/index.html',
     layout: 'inspector-canvas',
     optionalServices: ['webui'],
     allowedRpcs: [
@@ -113,6 +167,26 @@ export const STUDIO_WORKSPACE_DESCRIPTORS: readonly StudioWorkspaceDescriptor[] 
     ],
   }),
 ])
+
+/**
+ * Resolve the absolute static `assets/` directory shipped with `@elysia-ai/plugin-live-studio`
+ * cleanly across both TypeScript source execution (`src/ui/slots.ts`) and bundled `dist/index.js`.
+ *
+ * @returns Absolute path to the package's static `assets` directory.
+ */
+export function resolveStudioAssetsDir(): string {
+  const moduleDir = path.dirname(fileURLToPath(import.meta.url))
+  const candidates = [
+    path.resolve(moduleDir, '..', ASSETS_DIRNAME),
+    path.resolve(moduleDir, '..', '..', ASSETS_DIRNAME),
+  ]
+  for (const candidate of candidates) {
+    if (fs.existsSync(path.join(candidate, 'deck', 'index.html'))) {
+      return candidate
+    }
+  }
+  return candidates[0] ?? path.resolve(moduleDir, ASSETS_DIRNAME)
+}
 
 /**
  * Compute a deterministic content hash for a Studio slot descriptor so L1 plugin reloads
@@ -152,6 +226,33 @@ export function buildStudioSlotRegistrations(): readonly WebuiSlotRegistrationSe
 }
 
 /**
+ * Build the 5 deterministic Mode B (`esm`) {@link WebuiMcpAppRegistrationSeam} descriptors
+ * ready for `ctx.webui.registerMcpApp`.
+ *
+ * @param assetDir - Optional override for the static `assets/` directory.
+ * @returns Frozen array of 5 sandboxed MCP App registration descriptors.
+ */
+export function buildStudioMcpAppRegistrations(
+  assetDir: string = resolveStudioAssetsDir(),
+): readonly WebuiMcpAppRegistrationSeam[] {
+  const resolvedDir = path.resolve(assetDir)
+  return Object.freeze(
+    STUDIO_WORKSPACE_DESCRIPTORS.map((descriptor) =>
+      Object.freeze({
+        pluginId: LIVE_STUDIO_PLUGIN_ID,
+        appId: descriptor.mcpAppId,
+        title: descriptor.title,
+        assetDir: resolvedDir,
+        entryHtml: descriptor.entryHtml,
+        allowedRpcs: Object.freeze([...descriptor.allowedRpcs]),
+        assetHash: computeStudioSlotAssetHash(descriptor),
+        bundleMode: MCP_APP_BUNDLE_MODE_ESM,
+      }),
+    ),
+  )
+}
+
+/**
  * Register all 5 borderless Studio workspace slots on a soft-probed `ctx.webui` service.
  *
  * @param webui - Soft-probed `ctx.webui` seam.
@@ -163,6 +264,28 @@ export function registerStudioWorkspaceSlots(webui: WebuiServiceSeam): Disposabl
     return () => {}
   }
   const disposers = buildStudioSlotRegistrations().map((slot) => registerSlot.call(webui, slot))
+  return () => {
+    for (const dispose of disposers.splice(0).reverse()) {
+      dispose()
+    }
+  }
+}
+
+/**
+ * Register all 5 sandboxed Mode B static ESM Studio MCP Apps on a soft-probed `ctx.webui` service.
+ *
+ * @param webui - Soft-probed `ctx.webui` seam.
+ * @param assetDir - Optional override for the static `assets/` directory.
+ * @returns Combined {@link Disposable} unregistering all 5 MCP Apps.
+ */
+export function registerStudioMcpApps(webui: WebuiServiceSeam, assetDir?: string): Disposable {
+  const registerMcpApp = webui.registerMcpApp
+  if (typeof registerMcpApp !== 'function') {
+    return () => {}
+  }
+  const disposers = buildStudioMcpAppRegistrations(assetDir).map((app) =>
+    registerMcpApp.call(webui, app),
+  )
   return () => {
     for (const dispose of disposers.splice(0).reverse()) {
       dispose()

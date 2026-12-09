@@ -1,5 +1,7 @@
 #include "elysia/live2d/live2d_engine.hpp"
 
+#include "elysia/common/json_rpc.hpp"
+
 #include <algorithm>
 
 namespace elysia::live2d {
@@ -83,6 +85,50 @@ EngineOperationResult commitExtraMotionLocked(ValidatedModelPackage& model,
   return {ValidationErrorKind::None, {}, resolvedName};
 }
 
+bool hasWindowGeometryChanged(const WindowState& before, const WindowState& after) noexcept {
+  return before.posX != after.posX || before.posY != after.posY || before.width != after.width ||
+         before.height != after.height;
+}
+
+bool hasStageStateChanged(const StageState& before, const StageState& after) noexcept {
+  return before.windX != after.windX || before.windY != after.windY ||
+         before.gravityX != after.gravityX || before.gravityY != after.gravityY ||
+         before.physicsSpeed != after.physicsSpeed || before.bgMode != after.bgMode ||
+         before.bgColor != after.bgColor || before.bgAlpha != after.bgAlpha ||
+         before.bgImage != after.bgImage ||
+         before.isFpsOverlayEnabled != after.isFpsOverlayEnabled;
+}
+
+bool hasTransformStateChanged(const TransformState& before, const TransformState& after) noexcept {
+  return before.scale != after.scale || before.offsetX != after.offsetX ||
+         before.offsetY != after.offsetY;
+}
+
+common::JsonValue serializeStageNotificationParams(const StageState& stage,
+                                                   const TransformState& transform) {
+  common::JsonObject stageObj;
+  stageObj.emplace("windX", common::JsonValue(stage.windX));
+  stageObj.emplace("windY", common::JsonValue(stage.windY));
+  stageObj.emplace("gravityX", common::JsonValue(stage.gravityX));
+  stageObj.emplace("gravityY", common::JsonValue(stage.gravityY));
+  stageObj.emplace("physicsSpeed", common::JsonValue(stage.physicsSpeed));
+  stageObj.emplace("bgMode", common::JsonValue(stage.bgMode));
+  stageObj.emplace("bgColor", common::JsonValue(stage.bgColor));
+  stageObj.emplace("bgAlpha", common::JsonValue(stage.bgAlpha));
+  stageObj.emplace("bgImage", common::JsonValue(stage.bgImage));
+  stageObj.emplace("fpsOverlay", common::JsonValue(stage.isFpsOverlayEnabled));
+
+  common::JsonObject transformObj;
+  transformObj.emplace("scale", common::JsonValue(transform.scale));
+  transformObj.emplace("offsetX", common::JsonValue(transform.offsetX));
+  transformObj.emplace("offsetY", common::JsonValue(transform.offsetY));
+
+  common::JsonObject root;
+  root.emplace("stage", common::JsonValue(std::move(stageObj)));
+  root.emplace("transform", common::JsonValue(std::move(transformObj)));
+  return common::JsonValue(std::move(root));
+}
+
 }  // namespace
 
 Live2dEngine::Live2dEngine(std::unique_ptr<IRenderBackend> backend,
@@ -91,10 +137,67 @@ Live2dEngine::Live2dEngine(std::unique_ptr<IRenderBackend> backend,
     : backend_(std::move(backend)),
       isModelsDirPinned_(!modelsDir.empty()),
       isStageBgDirPinned_(!stageBackgroundDir.empty()),
-      env_{{}, std::move(modelsDir), std::move(stageBackgroundDir)} {}
+      env_{{}, std::move(modelsDir), std::move(stageBackgroundDir)} {
+  backend_->setCallbacks(RenderBackendCallbacks{
+      [this](int posX, int posY, int width, int height) {
+        notifyWindowMoved(posX, posY, width, height);
+      },
+      [this](const StageState& stage, const TransformState& transform) {
+        notifyStageChanged(stage, transform);
+      },
+      [this](std::string_view code, std::string_view message, bool isFatal) {
+        notifyExecutorError(code, message, isFatal);
+      },
+  });
+}
 
 Live2dEngine::~Live2dEngine() {
+  setNotificationSink({});
   stop();
+}
+
+void Live2dEngine::setNotificationSink(NotificationSink sink) {
+  std::lock_guard<std::mutex> lock(notificationMutex_);
+  notificationSink_ = std::move(sink);
+}
+
+void Live2dEngine::notifyWindowMoved(int posX, int posY, int width, int height) {
+  WindowState updated;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    window_.posX = posX;
+    window_.posY = posY;
+    window_.width = width;
+    window_.height = height;
+    updated = window_;
+  }
+  emitWindowMovedNotification(updated);
+}
+
+void Live2dEngine::notifyStageChanged(const StageState& stage, const TransformState& transform) {
+  StageState updatedStage;
+  TransformState updatedTransform;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    stage_ = stage;
+    transform_ = transform;
+    updatedStage = stage_;
+    updatedTransform = transform_;
+  }
+  emitStageChangedNotification(updatedStage, updatedTransform);
+}
+
+void Live2dEngine::notifyExecutorError(std::string_view code,
+                                       std::string_view message,
+                                       bool isFatal) {
+  common::JsonObject params;
+  if (!code.empty()) {
+    params.emplace("code", common::JsonValue(code));
+  }
+  params.emplace("message", common::JsonValue(message));
+  params.emplace("fatal", common::JsonValue(isFatal));
+  emitNotification(
+      common::buildJsonRpcNotification("executor.error", common::JsonValue(std::move(params))));
 }
 
 std::string Live2dEngine::start() {
@@ -127,6 +230,7 @@ ModelValidationResult Live2dEngine::loadModel(std::string_view relativePath) {
 
   const std::string backendError = backend_->loadModel(*validated.package);
   if (!backendError.empty()) {
+    notifyExecutorError("MODEL_LOAD_FAILED", backendError, false);
     return {ValidationErrorKind::InvalidModel, backendError, std::nullopt};
   }
 
@@ -267,14 +371,26 @@ void Live2dEngine::applyLipSync(float mouthOpenY) noexcept {
 TransformState Live2dEngine::applyTransform(std::optional<double> scale,
                                             std::optional<double> offsetX,
                                             std::optional<double> offsetY) {
-  std::lock_guard<std::mutex> lock(mutex_);
-  if (scale.has_value()) {
-    transform_.scale = std::clamp(*scale, MIN_SCALE_FACTOR, MAX_SCALE_FACTOR);
+  TransformState updated;
+  StageState currentStage;
+  bool isChanged = false;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const TransformState before = transform_;
+    if (scale.has_value()) {
+      transform_.scale = std::clamp(*scale, MIN_SCALE_FACTOR, MAX_SCALE_FACTOR);
+    }
+    if (offsetX.has_value()) transform_.offsetX = *offsetX;
+    if (offsetY.has_value()) transform_.offsetY = *offsetY;
+    backend_->applyTransform(transform_);
+    updated = transform_;
+    currentStage = stage_;
+    isChanged = hasTransformStateChanged(before, transform_);
   }
-  if (offsetX.has_value()) transform_.offsetX = *offsetX;
-  if (offsetY.has_value()) transform_.offsetY = *offsetY;
-  backend_->applyTransform(transform_);
-  return transform_;
+  if (isChanged) {
+    emitStageChangedNotification(currentStage, updated);
+  }
+  return updated;
 }
 
 StageUpdateResult Live2dEngine::applyStagePatch(const StagePatch& patch) {
@@ -296,17 +412,39 @@ StageUpdateResult Live2dEngine::applyStagePatch(const StagePatch& patch) {
     }
   }
 
-  std::lock_guard<std::mutex> lock(mutex_);
-  mergeStagePatchInto(stage_, patch);
-  backend_->applyStage(stage_);
-  return {ValidationErrorKind::None, {}, stage_};
+  StageState updatedStage;
+  TransformState currentTransform;
+  bool isChanged = false;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const StageState before = stage_;
+    mergeStagePatchInto(stage_, patch);
+    backend_->applyStage(stage_);
+    updatedStage = stage_;
+    currentTransform = transform_;
+    isChanged = hasStageStateChanged(before, stage_);
+  }
+  if (isChanged) {
+    emitStageChangedNotification(updatedStage, currentTransform);
+  }
+  return {ValidationErrorKind::None, {}, updatedStage};
 }
 
 WindowState Live2dEngine::applyWindowPatch(const WindowPatch& patch) {
-  std::lock_guard<std::mutex> lock(mutex_);
-  mergeWindowPatchInto(window_, patch);
-  backend_->applyWindow(window_);
-  return window_;
+  WindowState updated;
+  bool isGeometryChanged = false;
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    const WindowState before = window_;
+    mergeWindowPatchInto(window_, patch);
+    backend_->applyWindow(window_);
+    updated = window_;
+    isGeometryChanged = hasWindowGeometryChanged(before, window_);
+  }
+  if (isGeometryChanged) {
+    emitWindowMovedNotification(updated);
+  }
+  return updated;
 }
 
 void Live2dEngine::setLocked(bool isLocked) {
@@ -367,6 +505,33 @@ Live2dStatusSnapshot Live2dEngine::buildStatusSnapshotLocked() const {
   snapshot.display = display_;
   snapshot.features = backend_->getCapabilities();
   return snapshot;
+}
+
+void Live2dEngine::emitNotification(std::string_view notificationJson) const {
+  NotificationSink sinkCopy;
+  {
+    std::lock_guard<std::mutex> lock(notificationMutex_);
+    sinkCopy = notificationSink_;
+  }
+  if (sinkCopy) {
+    sinkCopy(notificationJson);
+  }
+}
+
+void Live2dEngine::emitWindowMovedNotification(const WindowState& window) const {
+  common::JsonObject params;
+  params.emplace("x", common::JsonValue(static_cast<std::int64_t>(window.posX)));
+  params.emplace("y", common::JsonValue(static_cast<std::int64_t>(window.posY)));
+  params.emplace("width", common::JsonValue(static_cast<std::int64_t>(window.width)));
+  params.emplace("height", common::JsonValue(static_cast<std::int64_t>(window.height)));
+  emitNotification(
+      common::buildJsonRpcNotification("window.moved", common::JsonValue(std::move(params))));
+}
+
+void Live2dEngine::emitStageChangedNotification(const StageState& stage,
+                                                const TransformState& transform) const {
+  emitNotification(common::buildJsonRpcNotification(
+      "live2d.stageChanged", serializeStageNotificationParams(stage, transform)));
 }
 
 }  // namespace elysia::live2d

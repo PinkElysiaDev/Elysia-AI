@@ -1,11 +1,16 @@
+#include "elysia/common/json_rpc.hpp"
+#include "elysia/common/ws_server.hpp"
 #include "elysia/live2d/cli_options.hpp"
 #include "elysia/live2d/image_header.hpp"
 #include "elysia/live2d/live2d_engine.hpp"
 #include "elysia/live2d/model_validator.hpp"
 #include "elysia/live2d/render_backend.hpp"
 
+#include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -273,6 +278,150 @@ void testEnginePinnedBgInPlaceExtraAndFallback() {
   std::filesystem::remove_all(tempRoot, ec);
 }
 
+void setProcessEnvVar(const char* name, const char* value) {
+#ifdef _WIN32
+  _putenv_s(name, value != nullptr ? value : "");
+#else
+  if (value != nullptr && value[0] != '\0') {
+    setenv(name, value, 1);
+  } else {
+    unsetenv(name);
+  }
+#endif
+}
+
+bool containsCapability(const std::vector<std::string>& caps, std::string_view expected) {
+  return std::find(caps.begin(), caps.end(), expected) != caps.end();
+}
+
+void testHonestHeadlessStubAndDesktopBackendMetadata() {
+  const auto tempRoot = std::filesystem::temp_directory_path() / "elysia_live2d_stub_honesty_test";
+  std::error_code ec;
+  std::filesystem::remove_all(tempRoot, ec);
+  const auto modelsDir = tempRoot / "models";
+  const auto modelDir = modelsDir / "haru";
+  seedBaseHaruModel(modelDir);
+  testValidModelAndDiagnostics(modelsDir, modelDir);
+
+  auto stub = elysia::live2d::createRenderBackend(true);
+  assertCondition(stub->getBackendName() == "stub-headless",
+                  "Headless stub reports backend name 'stub-headless'");
+  const auto caps = stub->getCapabilities();
+  assertCondition(caps.size() == 1 && caps.front() == "headless-stub",
+                  "Headless stub honestly reports only ['headless-stub'] capabilities");
+
+  elysia::live2d::Live2dEngine engine(std::move(stub), modelsDir, {});
+  assertCondition(engine.start().empty(), "Headless engine starts cleanly");
+  assertCondition(engine.getStatusSnapshot().fps == 0.0,
+                  "Headless engine reports fps == 0.0 before load");
+  assertCondition(engine.loadModel("haru/haru.model3.json").isOk(), "Headless engine loads model");
+  const auto loadedSnap = engine.getStatusSnapshot();
+  assertCondition(loadedSnap.fps == 0.0,
+                  "Headless engine honestly reports fps == 0.0 even after loadModel");
+  assertCondition(loadedSnap.features.size() == 1 && loadedSnap.features.front() == "headless-stub",
+                  "Status snapshot honestly reports ['headless-stub']");
+  engine.stop();
+
+#ifdef _WIN32
+  auto desktop = elysia::live2d::createRenderBackend(false);
+  const auto desktopCaps = desktop->getCapabilities();
+  assertCondition(desktop->getBackendName() == "d3d11-win32" ||
+                      desktop->getBackendName() == "d3d11-cubism",
+                  "Windows non-headless backend selects Win32 D3D11 backend");
+  assertCondition(!containsCapability(desktopCaps, "headless-stub") &&
+                      containsCapability(desktopCaps, "transparent") &&
+                      containsCapability(desktopCaps, "always-on-top") &&
+                      containsCapability(desktopCaps, "click-through") &&
+                      containsCapability(desktopCaps, "position") &&
+                      containsCapability(desktopCaps, "lip-sync"),
+                  "Windows desktop backend advertises real D3D11/DirectComposition capabilities");
+#endif
+
+  std::filesystem::remove_all(tempRoot, ec);
+}
+
+void testOutboundNotificationsAndWsBroadcastWiring() {
+  std::vector<std::string> frames;
+  elysia::live2d::Live2dEngine engine(elysia::live2d::createRenderBackend(true), {}, {});
+  engine.setNotificationSink(
+      [&frames](std::string_view payload) { frames.emplace_back(payload); });
+  assertCondition(engine.start().empty(), "Notification test engine starts");
+
+  // 1. User drag callback -> window.moved notification
+  constexpr int DRAG_X = 120;
+  constexpr int DRAG_Y = 240;
+  constexpr int DRAG_W = 800;
+  constexpr int DRAG_H = 960;
+  engine.notifyWindowMoved(DRAG_X, DRAG_Y, DRAG_W, DRAG_H);
+  assertCondition(frames.size() == 1, "notifyWindowMoved emits exactly 1 notification");
+  if (!frames.empty()) {
+    const auto parsed = elysia::common::parseJsonRpcRequest(frames.back());
+    assertCondition(parsed.hasRequest() && parsed.request->isNotification() &&
+                        parsed.request->method == "window.moved",
+                    "Emitted window.moved is a valid JSON-RPC 2.0 notification");
+    const auto* xField = parsed.request->params.findField("x");
+    const auto* yField = parsed.request->params.findField("y");
+    const auto* wField = parsed.request->params.findField("width");
+    const auto* hField = parsed.request->params.findField("height");
+    assertCondition(xField != nullptr && xField->asInt64() == DRAG_X && yField != nullptr &&
+                        yField->asInt64() == DRAG_Y && wField != nullptr &&
+                        wField->asInt64() == DRAG_W && hField != nullptr &&
+                        hField->asInt64() == DRAG_H,
+                    "window.moved carries exact x/y/width/height geometry");
+  }
+
+  // 2. Identical geometry applyWindowPatch does NOT emit redundant window.moved
+  elysia::live2d::WindowPatch sameGeom{};
+  sameGeom.posX = DRAG_X;
+  sameGeom.posY = DRAG_Y;
+  sameGeom.width = DRAG_W;
+  sameGeom.height = DRAG_H;
+  engine.applyWindowPatch(sameGeom);
+  assertCondition(frames.size() == 1, "No-op window geometry patch emits no duplicate window.moved");
+
+  // 3. Stage & transform changes emit live2d.stageChanged
+  constexpr double TEST_PHYSICS = 1.75;
+  elysia::live2d::StagePatch stagePatch{};
+  stagePatch.physicsSpeed = TEST_PHYSICS;
+  assertCondition(engine.applyStagePatch(stagePatch).isOk(), "applyStagePatch succeeds");
+  assertCondition(frames.size() == 2, "applyStagePatch emits live2d.stageChanged");
+  if (frames.size() >= 2) {
+    const auto parsed = elysia::common::parseJsonRpcRequest(frames.back());
+    const auto* stageObj = parsed.hasRequest() ? parsed.request->params.findField("stage") : nullptr;
+    const auto* speedField = stageObj != nullptr ? stageObj->findField("physicsSpeed") : nullptr;
+    assertCondition(parsed.hasRequest() && parsed.request->method == "live2d.stageChanged" &&
+                        speedField != nullptr &&
+                        std::abs(speedField->asNumber().value_or(0.0) - TEST_PHYSICS) <
+                            LIPSYNC_CLAMP_EPSILON,
+                    "live2d.stageChanged carries updated stage.physicsSpeed");
+  }
+
+  // 4. Executor error emits executor.error
+  engine.notifyExecutorError("GPU_DEVICE_LOST", "Simulated device reset", true);
+  assertCondition(frames.size() == 3, "notifyExecutorError emits executor.error");
+  if (frames.size() >= 3) {
+    const auto parsed = elysia::common::parseJsonRpcRequest(frames.back());
+    const auto* codeField = parsed.hasRequest() ? parsed.request->params.findField("code") : nullptr;
+    const auto* fatalField =
+        parsed.hasRequest() ? parsed.request->params.findField("fatal") : nullptr;
+    assertCondition(parsed.hasRequest() && parsed.request->method == "executor.error" &&
+                        codeField != nullptr && codeField->asString() == "GPU_DEVICE_LOST" &&
+                        fatalField != nullptr && fatalField->asBool() == true,
+                    "executor.error carries code, message, and fatal flag");
+  }
+
+  // 5. Verify wiring directly into WsServer::broadcastText is lock-safe
+  elysia::common::WsServer wsServer(elysia::common::WsServerConfig{
+      0, "unit-test-token",
+      [](std::uint64_t, std::string_view) { return elysia::common::WsMessageResponse{}; }});
+  assertCondition(wsServer.start().empty(), "Loopback WsServer starts for broadcast wiring test");
+  engine.setNotificationSink([&wsServer](std::string_view msg) { wsServer.broadcastText(msg); });
+  engine.notifyWindowMoved(DRAG_X + 10, DRAG_Y + 10, DRAG_W, DRAG_H);
+  engine.setNotificationSink({});
+  wsServer.stop();
+  engine.stop();
+}
+
 void testEngineStateAndCliOptions() {
   constexpr std::array<const char*, 6> VALID_ARGS{
       "elysia-live2d-executor", "--port", "19276", "--token", "tok", "--headless"};
@@ -282,6 +431,19 @@ void testEngineStateAndCliOptions() {
                       cliRes.options->port == elysia::live2d::DEFAULT_LIVE2D_EXECUTOR_PORT &&
                       cliRes.options->isHeadless,
                   "Live2D CLI valid options parsed");
+
+  const char* prevEnv = std::getenv(elysia::live2d::LIVE2D_TOKEN_ENV_VAR);
+  const std::string savedEnv = prevEnv != nullptr ? std::string(prevEnv) : std::string{};
+  setProcessEnvVar(elysia::live2d::LIVE2D_TOKEN_ENV_VAR, "env-secret-live2d-token");
+  constexpr std::array<const char*, 4> ENV_ONLY_ARGS{
+      "elysia-live2d-executor", "--port", "19276", "--headless"};
+  const auto envCliRes =
+      elysia::live2d::parseCliOptions(static_cast<int>(ENV_ONLY_ARGS.size()), ENV_ONLY_ARGS.data());
+  setProcessEnvVar(elysia::live2d::LIVE2D_TOKEN_ENV_VAR,
+                   savedEnv.empty() ? nullptr : savedEnv.c_str());
+  assertCondition(envCliRes.hasOptions() &&
+                      envCliRes.options->bearerToken == "env-secret-live2d-token",
+                  "Live2D CLI reads bearer token from ELYSIA_LIVE2D_TOKEN without --token argv");
 
   auto backend = elysia::live2d::createRenderBackend(true);
   elysia::live2d::Live2dEngine engine(std::move(backend), {}, {});
@@ -300,6 +462,8 @@ int main() {
   testImageHeaderParsing();
   testModelValidatorSecurityAndLimits();
   testEnginePinnedBgInPlaceExtraAndFallback();
+  testHonestHeadlessStubAndDesktopBackendMetadata();
+  testOutboundNotificationsAndWsBroadcastWiring();
   testEngineStateAndCliOptions();
 
   if (g_failureCount > 0) {

@@ -1,10 +1,11 @@
 /**
  * Native Live2D executor lifecycle manager supporting `managed` and `attach` modes.
  *
- * - `managed`: probes the loopback port first; if idle, spawns `elysia-live2d-executor`
- *   with pinned `--port`, `--token`, `--models-dir`, and `--bg-dir` flags, polls readiness
- *   every 300ms (15s timeout), restarts crashes with capped exponential backoff (`5s -> 60s`),
- *   and performs graceful `system.shutdown` (2s grace) with `SIGKILL` fallback on stop.
+ * - `managed`: verifies the loopback port is not occupied by an unmanaged process, spawns
+ *   `elysia-live2d-executor` with pinned `--port`, `--models-dir`, and `--bg-dir` flags
+ *   plus `ELYSIA_LIVE2D_TOKEN` injected via child process environment (never `--token` in argv),
+ *   polls readiness every 300ms (15s timeout), restarts crashes with capped exponential backoff
+ *   (`5s -> 60s`), and performs graceful `system.shutdown` (2s grace) with `SIGKILL` fallback on stop.
  * - `attach`: connects to an externally managed executor and reconnects on transport loss
  *   without spawning or killing any OS child process.
  */
@@ -41,10 +42,12 @@ export const DEFAULT_LIVE2D_RECONNECT_BASE_MS = 5_000
 /** Default maximum crash-recovery / reconnect backoff ceiling (`60s`). */
 export const DEFAULT_LIVE2D_RECONNECT_MAX_MS = 60_000
 
+/** Environment variable carrying the Bearer token to a managed `elysia-live2d-executor` child. */
+export const LIVE2D_TOKEN_ENV_VAR = 'ELYSIA_LIVE2D_TOKEN' as const
+
 const BACKOFF_MULTIPLIER = 2
 const FORCE_KILL_SETTLE_MS = 500
 const PORT_CLI_FLAG = '--port'
-const TOKEN_CLI_FLAG = '--token'
 const MODELS_DIR_CLI_FLAG = '--models-dir'
 const BG_DIR_CLI_FLAG = '--bg-dir'
 const HEADLESS_CLI_FLAG = '--headless'
@@ -75,10 +78,17 @@ export interface ManagedLive2dChildProcess {
 /** Injectable TCP port readiness probe callback. */
 export type Live2dPortProbeFn = (host: string, port: number) => Promise<boolean>
 
+/** Spawn environment options forwarded when launching a managed `elysia-live2d-executor`. */
+export interface Live2dProcessSpawnOptions {
+  /** Child process environment carrying `ELYSIA_LIVE2D_TOKEN` (never passed in argv). */
+  readonly env: Readonly<Record<string, string | undefined>>
+}
+
 /** Injectable process spawner callback. */
 export type Live2dProcessSpawnFn = (
   executablePath: string,
   args: readonly string[],
+  options?: Live2dProcessSpawnOptions,
 ) => ManagedLive2dChildProcess
 
 /**
@@ -93,7 +103,7 @@ export interface Live2dProcessManagerOptions {
   readonly host?: string
   /** Loopback TCP port where the executor listens. */
   readonly port: number
-  /** Bearer token passed to a spawned executor via `--token`. */
+  /** Bearer token injected to a spawned executor via `ELYSIA_LIVE2D_TOKEN` env var. */
   readonly token: string
   /** Resolved absolute whitelisted models directory passed via `--models-dir`. */
   readonly modelsDir: string
@@ -128,10 +138,12 @@ export interface Live2dProcessManagerOptions {
 function defaultSpawnProcess(
   executablePath: string,
   args: readonly string[],
+  options?: Live2dProcessSpawnOptions,
 ): ManagedLive2dChildProcess {
   return spawn(executablePath, [...args], {
     windowsHide: true,
     stdio: 'ignore',
+    env: options?.env,
   })
 }
 
@@ -360,8 +372,6 @@ export class Live2dProcessManager {
     const args: string[] = [
       PORT_CLI_FLAG,
       String(this.port),
-      TOKEN_CLI_FLAG,
-      this.token,
       MODELS_DIR_CLI_FLAG,
       this.modelsDir,
       BG_DIR_CLI_FLAG,
@@ -369,6 +379,13 @@ export class Live2dProcessManager {
     ]
     if (this.isHeadless) args.push(HEADLESS_CLI_FLAG)
     return args
+  }
+
+  private buildSpawnEnv(): Readonly<Record<string, string | undefined>> {
+    return {
+      ...process.env,
+      [LIVE2D_TOKEN_ENV_VAR]: this.token,
+    }
   }
 
   private async connectAndActivate(signal: AbortSignal): Promise<Live2dHelloInfo> {
@@ -394,7 +411,21 @@ export class Live2dProcessManager {
   }
 
   private async ensureManagedExecutorListening(signal: AbortSignal): Promise<void> {
-    if (await this.probePort(this.host, this.port)) return
+    if (this.hasManagedChild && this.managedChild !== null) {
+      if (await this.probePort(this.host, this.port)) return
+      await this.waitForExecutorReady(this.managedChild, signal)
+      return
+    }
+
+    // Security guard: in managed mode, NEVER transmit our Bearer token to an unmanaged
+    // process that is already occupying the target loopback port (prevents local port hijacking).
+    if (await this.probePort(this.host, this.port)) {
+      throw createLive2dError({
+        code: Live2dErrorCode.EXECUTOR_START_FAILED,
+        message: `Refusing to connect in managed mode: loopback port ${this.host}:${String(this.port)} is already occupied by an unmanaged process`,
+        details: { host: this.host, port: this.port },
+      })
+    }
 
     const binaryPath = this.executablePath.trim()
     if (binaryPath.length === 0) {
@@ -405,7 +436,9 @@ export class Live2dProcessManager {
       })
     }
 
-    const child = this.spawnProcess(binaryPath, this.buildSpawnArgs())
+    const child = this.spawnProcess(binaryPath, this.buildSpawnArgs(), {
+      env: this.buildSpawnEnv(),
+    })
     this.attachManagedChild(child)
     await this.waitForExecutorReady(child, signal)
   }

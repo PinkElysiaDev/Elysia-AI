@@ -38,6 +38,7 @@ import {
   orderedEffect,
   Service,
 } from '@elysia-ai/kernel'
+import type { ProtocolService } from '@elysia-ai/protocol'
 import {
   handled,
   type IdentityService,
@@ -48,6 +49,7 @@ import {
 import {
   AdaptiveBatcher,
   buildLivePromptCard,
+  isHighPriorityLiveEvent,
   type LiveEventBatch,
   registerStaySilentTool,
 } from './adaptive-batcher.ts'
@@ -97,7 +99,7 @@ import {
 } from './migrations.ts'
 import { OVERLAY_PUBLIC_BASE_PATH, OverlayServer } from './overlay-server.ts'
 import { TriChannelOutputDispatcher } from './tri-channel.ts'
-import { registerStudioWorkspaceSlots } from './ui/index.ts'
+import { registerStudioMcpApps, registerStudioWorkspaceSlots } from './ui/index.ts'
 import { registerLiveStudioWebuiRpcs } from './webui-rpc.ts'
 
 const LOGGER_SCOPE = 'plugin-live-studio'
@@ -108,13 +110,13 @@ const INTERNAL_SERVICE_EVENT = 'internal/service' as const
 const AUDIO_OVERLAY_THROTTLE_MS = 100
 const IDLE_SESSION_SEGMENT = 'idle'
 const DEFAULT_GUEST_ROLE = 'guest'
-const DEFAULT_MEMBER_ROLE = 'member'
 const DEFAULT_LIVE_PRINCIPAL_NAME = '直播间观众'
 const LIVE_AUDIENCE_PLATFORM = 'live-studio'
 const LIVE_AUDIENCE_UID_PREFIX = 'audience:'
 const MAX_MEMORY_RECALL_VIEWERS = 5
 const DEFAULT_MEMORY_RECALL_QUERY = 'live room audience'
 const SERVICE_KEY_IDENTITY = 'identity'
+const SERVICE_KEY_PROTOCOL = 'protocol'
 const SERVICE_KEY_BILILIVE = 'bililive'
 const SERVICE_KEY_AGENT = 'agent'
 const SERVICE_KEY_FUSION = 'fusion'
@@ -263,6 +265,10 @@ function normalizeNonDanmakuEvent(
         : undefined,
     likeCount: isLike && typeof rawPayload.count === 'number' ? rawPayload.count : undefined,
     liveTitle: isLiveStart && typeof rawPayload.title === 'string' ? rawPayload.title : undefined,
+    botId:
+      typeof rawPayload.botId === 'string' && rawPayload.botId.trim().length > 0
+        ? rawPayload.botId.trim()
+        : undefined,
   })
 }
 
@@ -376,6 +382,7 @@ export class LiveStudioService extends Service implements LiveStudioServiceApi {
   private readonly overlayServer: OverlayServer
   private readonly sessionLocks = new KeyedSerialLock()
   private readonly liveRoomBySessionId = new Map<string, string>()
+  private readonly botIdByRoomId = new Map<string, string>()
   private readonly delegatedFusionTargets = new Map<string, Disposable>()
 
   private isAiPaused = false
@@ -421,6 +428,7 @@ export class LiveStudioService extends Service implements LiveStudioServiceApi {
     this.batcher = new AdaptiveBatcher({
       config: this.config.batcher,
       scheduler: deps.scheduler,
+      resolveBotId: (roomId) => this.resolveBotIdForRoom(roomId),
       onFlush: (batch) => this.submitLiveBatchToAgent(batch),
       onError: (error, batch) => {
         this.serviceCtx
@@ -454,6 +462,7 @@ export class LiveStudioService extends Service implements LiveStudioServiceApi {
           self.triChannel.dispose()
           self.overlayServer.closeAll()
           self.liveRoomBySessionId.clear()
+          self.botIdByRoomId.clear()
         }
 
         const offInbound = self.mountPipelineAndExactListeners()
@@ -503,7 +512,18 @@ export class LiveStudioService extends Service implements LiveStudioServiceApi {
       text: params.text,
       emotion: params.emotion,
       shouldSendDanmaku: params.sendDanmaku,
+      interrupt: params.interrupt ?? true,
     })
+  }
+
+  /** @inheritdoc */
+  interruptRoom(roomId: string): void {
+    this.triChannel.interruptRoom(roomId)
+  }
+
+  /** @inheritdoc */
+  interruptAll(): void {
+    this.triChannel.interruptAll()
   }
 
   /** @inheritdoc */
@@ -617,8 +637,26 @@ export class LiveStudioService extends Service implements LiveStudioServiceApi {
       return next()
     }
 
-    this.ensureFusionChannelDelegated(session.botId, session.channelId)
+    if (session.botId.length > 0 && session.channelId.length > 0) {
+      this.botIdByRoomId.set(session.channelId, session.botId)
+    }
     const event = extractDanmakuEventFromSession(session)
+
+    if (!this.config.batcher.enabled) {
+      const ruleOutcome = await this.evaluateOverlayAndInstantRules(event)
+      if (ruleOutcome.shouldStopPropagation) {
+        return handled()
+      }
+      this.serviceCtx
+        .logger(LOGGER_SCOPE)
+        .debug(
+          { roomId: session.channelId, botId: session.botId, messageId: session.messageId },
+          'batcher disabled and no instant rule stopped propagation; delegating danmaku to downstream pipeline',
+        )
+      return next()
+    }
+
+    this.ensureFusionChannelDelegated(session.botId, session.channelId)
     await this.processLiveEvent(event)
     // Strictly terminate the inbound pipeline at order 490 so ctx.fusion (500) never double-triggers.
     return handled()
@@ -630,8 +668,9 @@ export class LiveStudioService extends Service implements LiveStudioServiceApi {
     ) as unknown as DynamicExactEventRegistrar
 
     const routeEvent = (eventType: InstantRuleEventType) => (payload: unknown) => {
-      const normalized = normalizeNonDanmakuEvent(eventType, payload, this.now())
-      if (normalized === null) return
+      const rawNormalized = normalizeNonDanmakuEvent(eventType, payload, this.now())
+      if (rawNormalized === null) return
+      const normalized = this.enrichEventBotId(rawNormalized)
       void this.processLiveEvent(normalized).catch((error: unknown) => {
         this.serviceCtx
           .logger(LOGGER_SCOPE)
@@ -733,7 +772,14 @@ export class LiveStudioService extends Service implements LiveStudioServiceApi {
 
     const offTurnEnd = this.serviceCtx.on(AgentEventName.TURN_END, (event) => {
       if (!this.liveRoomBySessionId.has(event.sessionId)) return
-      void this.triChannel.onTurnEnd(event.sessionId, event.turnId)
+      void this.triChannel.onTurnEnd(event.sessionId, event.turnId).catch((error: unknown) => {
+        this.serviceCtx
+          .logger(LOGGER_SCOPE)
+          .warn(
+            { err: error, sessionId: event.sessionId, turnId: event.turnId },
+            'tri-channel turn end flush failed',
+          )
+      })
     })
 
     return [offLlmStream, offEventAppended, offTurnEnd]
@@ -765,16 +811,21 @@ export class LiveStudioService extends Service implements LiveStudioServiceApi {
     }
   }
 
-  private async processLiveEvent(event: LiveNormalizedEvent): Promise<void> {
+  private async evaluateOverlayAndInstantRules(event: LiveNormalizedEvent) {
     if (isDanmakuOverlayEventType(event.eventType)) {
       this.overlayServer.pushDanmakuEvent(event)
     }
 
-    const ruleOutcome = await this.instantRules.evaluate(
+    const isHighPriority = isHighPriorityLiveEvent(event)
+    return this.instantRules.evaluate(
       event,
-      this.createInstantRuleActionDispatcher(),
+      this.createInstantRuleActionDispatcher(isHighPriority),
       this.config.output,
     )
+  }
+
+  private async processLiveEvent(event: LiveNormalizedEvent): Promise<void> {
+    const ruleOutcome = await this.evaluateOverlayAndInstantRules(event)
     if (ruleOutcome.shouldStopPropagation || this.isAiPaused) {
       return
     }
@@ -786,18 +837,23 @@ export class LiveStudioService extends Service implements LiveStudioServiceApi {
     const agent = this.probeOptional<AgentServiceApi>(SERVICE_KEY_AGENT)
     if (agent === undefined) return
 
-    const conversationKey = buildLiveConversationKey(batch.roomId, batch.sessionId)
-    const principal = await this.resolveLiveAudiencePrincipal(batch.roomId)
+    const effectiveBotId =
+      batch.botId.length > 0 ? batch.botId : (this.resolveBotIdForRoom(batch.roomId) ?? '')
+    const resolvedBatch: LiveEventBatch =
+      effectiveBotId === batch.botId ? batch : Object.freeze({ ...batch, botId: effectiveBotId })
+
+    const conversationKey = buildLiveConversationKey(resolvedBatch.roomId, resolvedBatch.sessionId)
+    const principal = await this.resolveLiveAudiencePrincipal(resolvedBatch.roomId)
     const sessionRecord = await this.resolveOrCreateLiveAgentSession(
       agent,
       conversationKey,
-      batch,
+      resolvedBatch,
       principal,
     )
-    this.liveRoomBySessionId.set(sessionRecord.id, batch.roomId)
+    this.liveRoomBySessionId.set(sessionRecord.id, resolvedBatch.roomId)
 
-    const promptCard = buildLivePromptCard(batch)
-    const systemSections = await this.buildLiveTurnSystemSections(agent, batch)
+    const promptCard = buildLivePromptCard(resolvedBatch)
+    const systemSections = await this.buildLiveTurnSystemSections(agent, resolvedBatch)
     const modelId =
       this.config.persona.agentModelId.trim().length > 0
         ? this.config.persona.agentModelId.trim()
@@ -811,21 +867,21 @@ export class LiveStudioService extends Service implements LiveStudioServiceApi {
       modelId,
       systemSections: systemSections.length > 0 ? systemSections : undefined,
       metadata: {
-        liveStudioRoomId: batch.roomId,
-        liveStudioSessionId: batch.sessionId,
+        liveStudioRoomId: resolvedBatch.roomId,
+        liveStudioSessionId: resolvedBatch.sessionId,
         fusionTarget: {
           platform: BILILIVE_PLATFORM_KEY,
-          botId: batch.botId,
-          channelId: batch.roomId,
+          botId: resolvedBatch.botId,
+          channelId: resolvedBatch.roomId,
           isDirect: false,
         },
         fusionScope: {
           platform: BILILIVE_PLATFORM_KEY,
-          channelId: batch.roomId,
+          channelId: resolvedBatch.roomId,
         },
       },
     })
-    this.triChannel.registerTurn(sessionRecord.id, handle.turnId, batch.roomId)
+    this.triChannel.registerTurn(sessionRecord.id, handle.turnId, resolvedBatch.roomId)
   }
 
   private async buildLiveTurnSystemSections(
@@ -888,7 +944,7 @@ export class LiveStudioService extends Service implements LiveStudioServiceApi {
     return Object.freeze({
       userId: account.id,
       displayName,
-      role: DEFAULT_MEMBER_ROLE,
+      role: DEFAULT_GUEST_ROLE,
       isAdmin: false,
     })
   }
@@ -971,11 +1027,14 @@ export class LiveStudioService extends Service implements LiveStudioServiceApi {
       )
     }
     disposers.push(registerStudioWorkspaceSlots(webui))
+    disposers.push(registerStudioMcpApps(webui))
     disposers.push(
       registerLiveStudioWebuiRpcs(webui, {
         getRuntimeStats: () => this.getRuntimeStats(),
         pauseAiAutoReply: (paused) => this.pauseAiAutoReply(paused),
         triggerManualSpeak: (params) => this.triggerManualSpeak(params),
+        interruptRoom: (roomId) => this.interruptRoom(roomId),
+        interruptAll: () => this.interruptAll(),
         listInstantRules: () => this.listInstantRules(),
         upsertInstantRule: (input) => this.upsertInstantRule(input),
         deleteInstantRule: (id) => this.deleteInstantRule(id),
@@ -1011,18 +1070,72 @@ export class LiveStudioService extends Service implements LiveStudioServiceApi {
   }
 
   private syncBililiveDelegation(): void {
+    const bililive = this.probeOptional<BililiveServiceSeam>(SERVICE_KEY_BILILIVE)
+    if (bililive !== undefined) {
+      for (const room of bililive.getRooms()) {
+        if (room.roomId.length > 0 && room.id.length > 0) {
+          this.botIdByRoomId.set(room.roomId, room.id)
+        }
+      }
+    }
+
+    if (!this.config.batcher.enabled) {
+      this.disposeAllFusionDelegations()
+      return
+    }
     const fusion = this.probeOptional<BotAgentFusionApi>(SERVICE_KEY_FUSION)
     if (fusion === undefined) {
       this.disposeAllFusionDelegations()
       return
     }
-    const bililive = this.probeOptional<BililiveServiceSeam>(SERVICE_KEY_BILILIVE)
     if (bililive === undefined) return
     for (const room of bililive.getRooms()) {
       if (room.roomId.length > 0) {
         this.ensureFusionChannelDelegated(room.id, room.roomId)
       }
     }
+  }
+
+  private enrichEventBotId(event: LiveNormalizedEvent): LiveNormalizedEvent {
+    if (event.botId !== undefined && event.botId.length > 0) {
+      this.botIdByRoomId.set(event.roomId, event.botId)
+      return event
+    }
+    const resolved = this.resolveBotIdForRoom(event.roomId)
+    if (resolved === undefined || resolved.length === 0) return event
+    return Object.freeze({ ...event, botId: resolved })
+  }
+
+  private resolveBotIdForRoom(roomId: string): string | undefined {
+    const cached = this.botIdByRoomId.get(roomId)
+    if (cached !== undefined && cached.length > 0) return cached
+
+    const bililive = this.probeOptional<BililiveServiceSeam>(SERVICE_KEY_BILILIVE)
+    if (bililive !== undefined) {
+      const matchedRoom = bililive.getRooms().find((room) => room.roomId === roomId)
+      if (matchedRoom !== undefined && matchedRoom.id.length > 0) {
+        this.botIdByRoomId.set(roomId, matchedRoom.id)
+        return matchedRoom.id
+      }
+    }
+
+    const protocol = this.probeOptional<ProtocolService>(SERVICE_KEY_PROTOCOL)
+    if (protocol !== undefined && typeof protocol.listBots === 'function') {
+      const bililiveBots = protocol
+        .listBots()
+        .filter((bot) => bot.platform === BILILIVE_PLATFORM_KEY)
+      const exactMatch = bililiveBots.find((bot) => {
+        const candidateRoomId = (bot as unknown as { readonly roomId?: unknown }).roomId
+        return candidateRoomId === roomId || bot.user?.id === roomId
+      })
+      const chosen = exactMatch ?? (bililiveBots.length === 1 ? bililiveBots[0] : undefined)
+      if (chosen !== undefined && chosen.botId.length > 0) {
+        this.botIdByRoomId.set(roomId, chosen.botId)
+        return chosen.botId
+      }
+    }
+
+    return undefined
   }
 
   private ensureFusionChannelDelegated(botId: string, roomId: string): void {
@@ -1072,7 +1185,7 @@ export class LiveStudioService extends Service implements LiveStudioServiceApi {
     return onlineRoom?.roomId ?? ''
   }
 
-  private createInstantRuleActionDispatcher(): InstantRuleActionDispatcher {
+  private createInstantRuleActionDispatcher(isHighPriority: boolean): InstantRuleActionDispatcher {
     return {
       sendDanmaku: async (roomId, text) => {
         const bililive = this.probeOptional<BililiveServiceSeam>(SERVICE_KEY_BILILIVE)
@@ -1086,6 +1199,7 @@ export class LiveStudioService extends Service implements LiveStudioServiceApi {
           text,
           emotion,
           channelId: this.config.persona.ttsChannelOverride ?? undefined,
+          ...(isHighPriority ? { interrupt: true } : {}),
         })
       },
       applyEmotion: async (emotionKey) => {
@@ -1141,10 +1255,18 @@ export class LiveStudioService extends Service implements LiveStudioServiceApi {
         readonly text: string
         readonly emotion?: string
         readonly channelId?: string
+        readonly interrupt?: boolean
       }) => {
         const tts = this.probeOptional<TtsServiceSeam>(SERVICE_KEY_TTS)
         if (tts === undefined) return
         await tts.speak(params)
+      },
+      stopTts: async () => {
+        const tts = this.probeOptional<TtsServiceSeam>(SERVICE_KEY_TTS)
+        if (tts === undefined) return
+        const stopPromise = tts.stopCurrent?.()
+        const clearPromise = tts.clearQueue?.()
+        await Promise.all([stopPromise, clearPromise])
       },
     }
   }

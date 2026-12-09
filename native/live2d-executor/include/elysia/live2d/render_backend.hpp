@@ -3,6 +3,7 @@
 #include "elysia/live2d/model_validator.hpp"
 
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <optional>
 #include <string>
@@ -65,6 +66,13 @@ struct DisplayOverlayState {
   std::uint64_t durationMs = 0;
 };
 
+/** Asynchronous backend callbacks forwarded to outbound JSON-RPC 2.0 notifications. */
+struct RenderBackendCallbacks {
+  std::function<void(int posX, int posY, int width, int height)> onWindowMoved;
+  std::function<void(const StageState& stage, const TransformState& transform)> onStageChanged;
+  std::function<void(std::string_view code, std::string_view message, bool isFatal)> onError;
+};
+
 /**
  * Abstract Live2D graphics rendering backend interface.
  * Defaults to StubRenderBackend (zero proprietary Cubism SDK dependency); when built with
@@ -79,6 +87,9 @@ class IRenderBackend {
 
   /** Returns platform capability flags advertised in system.hello features[]. */
   virtual std::vector<std::string> getCapabilities() const = 0;
+
+  /** Registers outbound callbacks for user-driven window drags, stage edits, and async errors. */
+  virtual void setCallbacks(RenderBackendCallbacks callbacks) = 0;
 
   /** Starts the render backend lifecycle (returns empty string on success). */
   virtual std::string start() = 0;
@@ -120,11 +131,21 @@ class IRenderBackend {
   virtual std::uint64_t getLipSyncUpdateCount() const noexcept = 0;
 };
 
+#ifdef _WIN32
 /**
- * Factory creating the Live2D render backend (stub-headless by default when CUBISM_SDK_PATH
- * is not provided or --headless is requested).
+ * Creates the Windows frameless DirectComposition + D3D11 transparent desktop render backend.
  *
- * @param isHeadless When true, forces the headless stub backend.
+ * @return Owned Win32 D3D11 render backend instance.
+ */
+std::unique_ptr<IRenderBackend> createWin32D3d11RenderBackend();
+#endif
+
+/**
+ * Factory creating the Live2D render backend.
+ * Uses StubRenderBackend when --headless is set or on non-Windows platforms; uses
+ * Win32D3d11RenderBackend on Windows desktop mode when --headless is not requested.
+ *
+ * @param isHeadless When true, forces the deterministic headless stub backend.
  * @return Owned render backend instance.
  */
 std::unique_ptr<IRenderBackend> createRenderBackend(bool isHeadless);

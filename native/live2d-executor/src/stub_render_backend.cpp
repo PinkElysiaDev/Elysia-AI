@@ -8,28 +8,15 @@ namespace elysia::live2d {
 
 namespace {
 
-constexpr double STUB_NOMINAL_FPS = 60.0;
-
 class StubRenderBackend final : public IRenderBackend {
  public:
-  std::string getBackendName() const override {
-#ifdef ELYSIA_HAS_CUBISM_SDK
-    return "cubism-sdk-stub";
-#else
-    return "stub-headless";
-#endif
-  }
+  std::string getBackendName() const override { return "stub-headless"; }
 
-  std::vector<std::string> getCapabilities() const override {
-    return {
-        "transparent",
-        "always-on-top",
-        "click-through",
-        "position",
-        "lip-sync",
-        "stage",
-        "subtitle",
-    };
+  std::vector<std::string> getCapabilities() const override { return {"headless-stub"}; }
+
+  void setCallbacks(RenderBackendCallbacks callbacks) override {
+    std::lock_guard<std::mutex> lock(stateMutex_);
+    callbacks_ = std::move(callbacks);
   }
 
   std::string start() override {
@@ -84,12 +71,7 @@ class StubRenderBackend final : public IRenderBackend {
     display_ = display;
   }
 
-  double getCurrentFps() const noexcept override {
-    return (isRunning_.load(std::memory_order_acquire) &&
-            isModelLoaded_.load(std::memory_order_acquire))
-               ? STUB_NOMINAL_FPS
-               : 0.0;
-  }
+  double getCurrentFps() const noexcept override { return 0.0; }
 
   float getCurrentMouthOpenY() const noexcept override {
     return mouthOpenY_.load(std::memory_order_acquire);
@@ -105,6 +87,7 @@ class StubRenderBackend final : public IRenderBackend {
   std::atomic<float> mouthOpenY_{0.0f};
   std::atomic<std::uint64_t> lipSyncUpdateCount_{0};
   mutable std::mutex stateMutex_;
+  RenderBackendCallbacks callbacks_;
   std::optional<std::string> activeExpression_;
   std::string activeMotion_;
   TransformState transform_;
@@ -115,7 +98,14 @@ class StubRenderBackend final : public IRenderBackend {
 
 }  // namespace
 
-std::unique_ptr<IRenderBackend> createRenderBackend(bool /*isHeadless*/) {
+std::unique_ptr<IRenderBackend> createRenderBackend(bool isHeadless) {
+#ifdef _WIN32
+  if (!isHeadless) {
+    return createWin32D3d11RenderBackend();
+  }
+#else
+  (void)isHeadless;
+#endif
   return std::make_unique<StubRenderBackend>();
 }
 

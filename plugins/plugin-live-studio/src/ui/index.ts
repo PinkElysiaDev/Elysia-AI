@@ -3,9 +3,12 @@
  */
 
 export {
+  buildStudioMcpAppRegistrations,
   buildStudioSlotRegistrations,
   computeStudioSlotAssetHash,
+  registerStudioMcpApps,
   registerStudioWorkspaceSlots,
+  resolveStudioAssetsDir,
   STUDIO_WORKSPACE_DESCRIPTORS,
   STUDIO_WORKSPACES_TARGET_SLOT,
   type StudioWorkspaceDescriptor,

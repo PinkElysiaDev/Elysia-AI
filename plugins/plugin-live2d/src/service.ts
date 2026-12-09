@@ -251,6 +251,7 @@ export class Live2dService extends Service implements Live2dServiceApi {
   private rpcClient: Live2dRpcClient | null = null
   private processManager: Live2dProcessManager | null = null
   private writebackCoordinator: Live2dConfigWritebackCoordinator | null = null
+  private cachedResolvedEntryId: string | undefined = undefined
 
   /**
    * Construct a new {@link Live2dService} bound to the owning Cordis {@link Context}.
@@ -658,11 +659,48 @@ export class Live2dService extends Service implements Live2dServiceApi {
     return new Live2dConfigWritebackCoordinator({
       configService: this.serviceCtx.config,
       entryId: this.runtimeOptions.entryId,
+      resolveEntryId: () => this.resolveInstanceEntryId(),
+      instancePort: this.config.port,
       debounceMs: this.runtimeOptions.writebackDebounceMs,
       onWriteError: (message, error) => {
         this.serviceCtx.logger(LIVE2D_LOGGER_SCOPE).warn({ err: error }, message)
       },
     })
+  }
+
+  private resolveInstanceEntryId(): string | undefined {
+    const explicit = this.runtimeOptions.entryId?.trim()
+    if (explicit !== undefined && explicit.length > 0) return explicit
+    if (this.cachedResolvedEntryId !== undefined) return this.cachedResolvedEntryId
+
+    const loader = this.serviceCtx.get('loader', true) as
+      | { getEntryFiberUid?(id: string): number | null }
+      | undefined
+    if (typeof loader?.getEntryFiberUid !== 'function') return undefined
+
+    const ancestorFiberUids = new Set<number>()
+    const visitedFibers = new Set<unknown>()
+    let cursor = this.serviceCtx.fiber as
+      | { readonly uid?: unknown; readonly parent?: { readonly fiber?: unknown } }
+      | undefined
+    while (cursor !== undefined && cursor !== null && !visitedFibers.has(cursor)) {
+      visitedFibers.add(cursor)
+      if (typeof cursor.uid === 'number') ancestorFiberUids.add(cursor.uid)
+      cursor = cursor.parent?.fiber as
+        | { readonly uid?: unknown; readonly parent?: { readonly fiber?: unknown } }
+        | undefined
+    }
+    if (ancestorFiberUids.size === 0) return undefined
+
+    const entries = this.serviceCtx.config.getSnapshot().data.entries
+    for (const entry of entries) {
+      const uid = loader.getEntryFiberUid(entry.id)
+      if (uid !== null && ancestorFiberUids.has(uid)) {
+        this.cachedResolvedEntryId = entry.id
+        return entry.id
+      }
+    }
+    return undefined
   }
 
   private createRpcClient(token: string): Live2dRpcClient {
@@ -847,7 +885,9 @@ export class Live2dService extends Service implements Live2dServiceApi {
     }
 
     const entries = this.serviceCtx.config.getSnapshot().data.entries
-    const entryIndex = findLive2dEntryIndex(entries, this.runtimeOptions.entryId)
+    const entryIndex = findLive2dEntryIndex(entries, this.resolveInstanceEntryId(), {
+      port: this.config.port,
+    })
     if (entryIndex < 0) return
 
     const entry = entries[entryIndex]

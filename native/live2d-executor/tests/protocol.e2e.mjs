@@ -301,8 +301,11 @@ function launchExecutor(executablePath, token, modelsDir, bgDir) {
   return new Promise((resolve, reject) => {
     const child = spawn(
       executablePath,
-      ['--port', '0', '--token', token, '--models-dir', modelsDir, '--bg-dir', bgDir, '--headless'],
-      { stdio: ['ignore', 'pipe', 'pipe'] },
+      ['--port', '0', '--models-dir', modelsDir, '--bg-dir', bgDir, '--headless'],
+      {
+        stdio: ['ignore', 'pipe', 'pipe'],
+        env: { ...process.env, ELYSIA_LIVE2D_TOKEN: token },
+      },
     )
 
     let stderrLog = ''
@@ -367,7 +370,11 @@ async function verifyAuthAndHello(port, token) {
   assert.equal(hello.result.protocolVersion, 1)
   assert.equal(hello.result.role, 'live2d-executor')
   assert.equal(hello.result.backend, 'stub-headless')
-  assert.ok(Array.isArray(hello.result.features) && hello.result.features.includes('lip-sync'))
+  assert.deepEqual(
+    hello.result.features,
+    ['headless-stub'],
+    'Headless stub must honestly advertise only ["headless-stub"]',
+  )
 
   const ping = await client.call('system.ping')
   assert.equal(ping.result.pong, true)
@@ -523,16 +530,28 @@ async function verifyStageAndBgConfinement(client, bgDir) {
   })
   assert.equal(badBgStage.error?.code, JSONRPC_PATH_FORBIDDEN)
 
+  const okStageNotifPromise = client.waitForNotification(
+    (msg) =>
+      msg.method === 'live2d.stageChanged' &&
+      msg.params?.stage?.bgImage === 'stage.png' &&
+      msg.params?.stage?.physicsSpeed === TEST_PHYSICS_SPEED,
+  )
   const okStage = await client.call('live2d.setStage', {
     bgMode: 'image',
     bgImage: 'stage.png',
     physicsSpeed: TEST_PHYSICS_SPEED,
   })
   assert.equal(okStage.result.stage.bgImage, 'stage.png')
+  const okStageNotif = await okStageNotifPromise
+  assert.equal(okStageNotif.params.stage.bgMode, 'image')
 
   fs.unlinkSync(path.join(bgDir, 'stage.png'))
+  const resetStageNotifPromise = client.waitForNotification(
+    (msg) => msg.method === 'live2d.stageChanged' && msg.params?.stage?.bgMode === 'transparent',
+  )
   const resetStage = await client.call('live2d.setStage', { bgMode: 'transparent' })
   assert.equal(resetStage.result.stage.bgMode, 'transparent')
+  await resetStageNotifPromise
 }
 
 /**
@@ -551,18 +570,31 @@ async function verifyStageWindowAndLipSync(client, port, token, bgDir) {
     return status.result.lipSyncUpdates >= LIPSYNC_BURST_COUNT
   })
 
+  const transformNotifPromise = client.waitForNotification(
+    (msg) =>
+      msg.method === 'live2d.stageChanged' &&
+      msg.params?.transform?.scale === TEST_SCALE &&
+      msg.params?.transform?.offsetX === TEST_OFFSET_X,
+  )
   const transformReply = await client.call('live2d.transform', {
     scale: TEST_SCALE,
     offsetX: TEST_OFFSET_X,
     offsetY: TEST_OFFSET_Y,
   })
   assert.equal(transformReply.result.transform.scale, TEST_SCALE)
+  await transformNotifPromise
 
   await verifyStageAndBgConfinement(client, bgDir)
 
   const lockReply = await client.call('live2d.lock', { locked: true })
   assert.equal(lockReply.result.locked, true)
 
+  const winMovedNotifPromise = client.waitForNotification(
+    (msg) =>
+      msg.method === 'window.moved' &&
+      msg.params?.width === TEST_WINDOW_WIDTH &&
+      msg.params?.height === TEST_WINDOW_HEIGHT,
+  )
   const winReply = await client.call('window.apply', {
     width: TEST_WINDOW_WIDTH,
     height: TEST_WINDOW_HEIGHT,
@@ -571,6 +603,9 @@ async function verifyStageWindowAndLipSync(client, port, token, bgDir) {
   assert.equal(winReply.result.window.width, TEST_WINDOW_WIDTH)
   assert.equal(winReply.result.window.clickThrough, true)
   assert.equal(winReply.result.window.locked, true)
+  const winMovedNotif = await winMovedNotifPromise
+  assert.equal(winMovedNotif.params.width, TEST_WINDOW_WIDTH)
+  assert.equal(winMovedNotif.params.height, TEST_WINDOW_HEIGHT)
 
   const displayReply = await client.call('display.show', {
     text: 'Hello Vtuber!',
@@ -582,6 +617,8 @@ async function verifyStageWindowAndLipSync(client, port, token, bgDir) {
   const status = await client.call('live2d.status')
   assert.equal(status.result.loaded, true)
   assert.equal(status.result.locked, true)
+  assert.equal(status.result.fps, 0, 'Headless stub must honestly report fps === 0 after load')
+  assert.deepEqual(status.result.features, ['headless-stub'])
   assert.ok(Math.abs(status.result.mouthOpenY - FINAL_LIPSYNC_VALUE) < LIPSYNC_TOLERANCE)
 }
 

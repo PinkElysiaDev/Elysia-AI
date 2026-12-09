@@ -300,6 +300,7 @@ export interface TriggerManualSpeakParams {
   readonly emotion?: string
   readonly sendDanmaku?: boolean
   readonly roomId?: string
+  readonly interrupt?: boolean
 }
 
 /**
@@ -493,6 +494,24 @@ export interface WebuiSlotRegistrationSeam {
   readonly mcpAppId?: string
 }
 
+/** Structural MCP App registration descriptor matching `WebuiService.registerMcpApp(app)`. */
+export interface WebuiMcpAppRegistrationSeam {
+  readonly pluginId: string
+  readonly appId: string
+  readonly title: string
+  readonly assetDir: string
+  readonly entryHtml?: string
+  readonly allowedRpcs: readonly string[]
+  readonly assetHash: string
+  readonly bundleMode?: 'singlefile' | 'esm'
+  readonly cspWhitelist?: {
+    readonly scriptSrc?: readonly string[]
+    readonly styleSrc?: readonly string[]
+    readonly imgSrc?: readonly string[]
+    readonly fontSrc?: readonly string[]
+  }
+}
+
 /** Structural RPC registration descriptor matching `WebuiService.registerRpc(spec)`. */
 export interface WebuiRpcMethodSpecSeam<TInput = unknown, TOutput = unknown> {
   readonly namespace: string
@@ -513,6 +532,7 @@ export interface WebuiServiceSeam {
     options?: WebuiPublicAppOptionsSeam,
   ): Disposable
   registerSlot?(slot: WebuiSlotRegistrationSeam): Disposable
+  registerMcpApp?(app: WebuiMcpAppRegistrationSeam): Disposable
   registerRpc?<TInput, TOutput>(spec: WebuiRpcMethodSpecSeam<TInput, TOutput>): Disposable
   broadcastVolatile?(topic: string, payload: unknown): void
 }
@@ -527,6 +547,10 @@ export interface LiveStudioServiceApi {
   revokeOverlayToken(id: string): Promise<boolean>
   /** Manually broadcast text through the tri-channel pipeline (danmaku, Live2D/subtitle, TTS). */
   triggerManualSpeak(params: TriggerManualSpeakParams): Promise<void>
+  /** Synchronously interrupt active subtitle timers, pending danmaku queue, and TTS for one room. */
+  interruptRoom(roomId: string): void
+  /** Synchronously interrupt active subtitle timers, pending danmaku queues, and TTS across all rooms. */
+  interruptAll(): void
   /** Pause or resume AI auto-reply for incoming live batches (instant rules stay active). */
   pauseAiAutoReply(isPaused: boolean): void
   /** Return point-in-time live studio operational telemetry. */

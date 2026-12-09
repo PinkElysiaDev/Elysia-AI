@@ -121,6 +121,7 @@ export {
   LIVE2D_SILENT_WRITEBACK_ACTOR,
   Live2dConfigWritebackCoordinator,
   type Live2dConfigWritebackOptions,
+  type Live2dEntryMatchHint,
 } from './config-writeback.ts'
 export {
   type AudioLevelSampleLike,
@@ -180,10 +181,12 @@ export {
   DEFAULT_LIVE2D_RECONNECT_MAX_MS,
   DEFAULT_LIVE2D_STARTUP_TIMEOUT_MS,
   isLoopbackPortListening,
+  LIVE2D_TOKEN_ENV_VAR,
   type Live2dPortProbeFn,
   Live2dProcessManager,
   type Live2dProcessManagerOptions,
   type Live2dProcessSpawnFn,
+  type Live2dProcessSpawnOptions,
   type ManagedLive2dChildProcess,
 } from './process-manager.ts'
 export {

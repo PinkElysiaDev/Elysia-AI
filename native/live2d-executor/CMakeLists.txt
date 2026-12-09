@@ -25,7 +25,11 @@ if(ELYSIA_RESOLVED_CUBISM_SDK)
   )
   target_compile_definitions(elysia_live2d_core PUBLIC ELYSIA_HAS_CUBISM_SDK=1)
 else()
-  message(STATUS "CUBISM_SDK_PATH not provided; building elysia-live2d-executor with stub-headless render backend.")
+  if(WIN32)
+    message(STATUS "CUBISM_SDK_PATH not provided; building elysia-live2d-executor with Win32 D3D11/DirectComposition shell (transparent clear frame) and --headless stub.")
+  else()
+    message(STATUS "CUBISM_SDK_PATH not provided; building elysia-live2d-executor with --headless stub render backend.")
+  endif()
 endif()
 
 target_include_directories(elysia_live2d_core
@@ -34,6 +38,10 @@ target_include_directories(elysia_live2d_core
 )
 
 target_link_libraries(elysia_live2d_core PUBLIC elysia_common)
+if(WIN32)
+  target_sources(elysia_live2d_core PRIVATE src/win32_d3d11_render_backend.cpp)
+  target_link_libraries(elysia_live2d_core PUBLIC d3d11 dxgi dcomp user32 gdi32)
+endif()
 elysia_configure_target(elysia_live2d_core)
 
 add_executable(elysia-live2d-executor

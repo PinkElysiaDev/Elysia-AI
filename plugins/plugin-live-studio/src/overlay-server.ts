@@ -28,6 +28,7 @@ import {
   touchOverlayTokenLastUsed,
   verifyOverlayTokenRecord,
 } from './migrations.ts'
+import { OVERLAY_CLIENT_SCRIPT } from './overlay-client-script.ts'
 
 /** Mounted base path registered with `ctx.webui.registerPublicApp`. */
 export const OVERLAY_PUBLIC_BASE_PATH = '/overlay' as const
@@ -35,11 +36,33 @@ export const OVERLAY_PUBLIC_BASE_PATH = '/overlay' as const
 /** Mounted read-only WebSocket pathname handled by `onUpgrade`. */
 export const OVERLAY_WS_PATHNAME = '/overlay/ws' as const
 
+/** Same-origin read-only overlay client script path served under `/overlay`. */
+export const OVERLAY_CLIENT_SCRIPT_PATH = '/overlay/client.js' as const
+
 /** Custom WebSocket close code sent when an overlay token is revoked. */
 export const OVERLAY_WS_CLOSE_REVOKED = 4001
 
+/** Custom WebSocket close code sent when a slow overlay consumer exceeds backpressure thresholds. */
+export const OVERLAY_WS_CLOSE_SLOW_CONSUMER = 4008
+
 /** Standard WebSocket close code sent when shutting down the overlay server. */
 export const OVERLAY_WS_CLOSE_GOING_AWAY = 1001
+
+/** Hard global connection ceiling across overlay WS + SSE streams. */
+export const DEFAULT_MAX_OVERLAY_CONNECTIONS = 64
+
+/** Hard per-token connection ceiling across overlay WS + SSE streams. */
+export const DEFAULT_MAX_OVERLAY_CONNECTIONS_PER_TOKEN = 16
+
+/** Hard maximum inbound WebSocket frame payload size in bytes for read-only overlay clients. */
+export const DEFAULT_OVERLAY_WS_MAX_PAYLOAD_BYTES = 4_096
+
+/** Slow-consumer WebSocket `bufferedAmount` backpressure threshold in bytes (256 KiB). */
+export const DEFAULT_OVERLAY_WS_MAX_BUFFERED_BYTES = 256 * 1024
+
+/** Hardened Content-Security-Policy header for OBS overlay HTML documents (zero inline scripts). */
+export const OVERLAY_CSP_HEADER =
+  "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data: https:; frame-ancestors 'self' obs:; base-uri 'none'; form-action 'none'"
 
 const HTTP_STATUS_OK = 200
 const HTTP_STATUS_BAD_REQUEST = 400
@@ -47,8 +70,10 @@ const HTTP_STATUS_UNAUTHORIZED = 401
 const HTTP_STATUS_FORBIDDEN = 403
 const HTTP_STATUS_NOT_FOUND = 404
 const HTTP_STATUS_METHOD_NOT_ALLOWED = 405
+const HTTP_STATUS_TOO_MANY_REQUESTS = 429
 const MAX_DANMAKU_RING_SIZE = 50
 const MAX_JUKEBOX_QUEUE_PREVIEW = 10
+const MAX_CONSECUTIVE_SLOW_DROPS = 3
 const FALLBACK_GUARD_OVERLAY_LABEL = '大航海'
 const OVERLAY_TOKEN_HEADER = 'x-overlay-token'
 const OVERLAY_WS_RELATIVE_PATH = '/ws'
@@ -57,8 +82,6 @@ const OVERLAY_WS_PROTOCOL_PREFIX = 'elysia-overlay.'
 const OVERLAY_WS_SUBPROTOCOL_NAME = 'elysia-overlay'
 const SAFE_CSS_VALUE_PATTERN = /^[a-zA-Z0-9\s#(),.%_-]{1,64}$/
 const DANGEROUS_CSS_PATTERN = /(?:url\s*\(|expression\s*\(|javascript:|import|@)/i
-const OVERLAY_CSP_HEADER =
-  "default-src 'none'; style-src 'unsafe-inline'; img-src https: data:; connect-src 'self' ws: wss:; frame-ancestors 'self' obs:; base-uri 'none'; form-action 'none'"
 
 const VIEW_SET: ReadonlySet<string> = new Set(ALL_OVERLAY_VIEWS)
 const VIEW_TITLES: Readonly<Record<OverlayViewKind, string>> = {
@@ -72,6 +95,7 @@ const HTTP_STATUS_TEXT: Readonly<Record<number, string>> = {
   [HTTP_STATUS_UNAUTHORIZED]: 'Unauthorized',
   [HTTP_STATUS_FORBIDDEN]: 'Forbidden',
   [HTTP_STATUS_NOT_FOUND]: 'Not Found',
+  [HTTP_STATUS_TOO_MANY_REQUESTS]: 'Too Many Requests',
 }
 
 /**
@@ -149,6 +173,14 @@ export interface OverlayServerOptions {
   readonly db: DatabaseService
   /** Optional wall-clock override returning UTC epoch milliseconds. */
   readonly now?: () => number
+  /** Maximum concurrent WS + SSE connections across all tokens (defaults to `64`). */
+  readonly maxTotalConnections?: number
+  /** Maximum concurrent WS + SSE connections per overlay token (defaults to `16`). */
+  readonly maxConnectionsPerToken?: number
+  /** Maximum inbound WebSocket payload bytes accepted by `wsServer` (defaults to `4096`). */
+  readonly wsMaxPayloadBytes?: number
+  /** Maximum per-socket `bufferedAmount` bytes before dropping/disconnecting (defaults to `256 KiB`). */
+  readonly wsMaxBufferedBytes?: number
 }
 
 interface OverlaySseClient {
@@ -162,6 +194,7 @@ interface OverlayWsClient {
   readonly tokenId: string
   readonly view: OverlayViewKind
   readonly socket: WebSocket
+  slowDropCount: number
 }
 
 type OverlayAuthOutcome =
@@ -359,9 +392,9 @@ function renderOverlayDocumentHtml(
     '<head>',
     '<meta charset="utf-8">',
     `<title>${title}</title>`,
-    `<style>:root{--overlay-font:${fontFamily};--overlay-size:${fontSize};--overlay-color:${textColor}}html,body{margin:0;padding:0;background:transparent;color:var(--overlay-color);font-family:var(--overlay-font);font-size:var(--overlay-size);overflow:hidden}</style>`,
+    `<style>:root{--overlay-font:${fontFamily};--overlay-size:${fontSize};--overlay-color:${textColor}}html,body{margin:0;padding:0;background:transparent;color:var(--overlay-color);font-family:var(--overlay-font);font-size:var(--overlay-size);overflow:hidden}#overlay-subtitle{transition:opacity .24s ease}#overlay-subtitle[data-visible="false"]{opacity:0}.overlay-list{list-style:none;margin:0;padding:8px;display:flex;flex-direction:column;gap:6px}.dm-item{display:flex;align-items:baseline;gap:6px}.jb-progress{height:4px;background:rgba(255,255,255,.2);border-radius:999px;overflow:hidden}.jb-progress-fill{height:100%;width:0;background:currentColor}.st-meters{display:flex;gap:6px}.st-meter-bar{width:48px;height:6px;background:rgba(255,255,255,.2);border-radius:999px;overflow:hidden}.st-meter-fill{height:100%;width:0;background:currentColor}</style>`,
     '</head>',
-    `<body>${bodyHtml}</body>`,
+    `<body>${bodyHtml}<script src="${OVERLAY_CLIENT_SCRIPT_PATH}" defer></script></body>`,
     '</html>',
   ].join('')
 }
@@ -372,6 +405,9 @@ function renderOverlayDocumentHtml(
 export class OverlayServer {
   private readonly db: DatabaseService
   private readonly now: () => number
+  private readonly maxTotalConnections: number
+  private readonly maxConnectionsPerToken: number
+  private readonly wsMaxBufferedBytes: number
   private readonly app: Hono
   private readonly wsServer: WebSocketServer
   private readonly wsClients = new Set<OverlayWsClient>()
@@ -384,11 +420,27 @@ export class OverlayServer {
   /**
    * Construct an {@link OverlayServer}.
    *
-   * @param options - Active database handle and optional clock override.
+   * @param options - Active database handle and optional clock/limit overrides.
    */
   constructor(options: OverlayServerOptions) {
     this.db = options.db
     this.now = options.now ?? (() => Date.now())
+    this.maxTotalConnections = Math.max(
+      1,
+      Math.trunc(options.maxTotalConnections ?? DEFAULT_MAX_OVERLAY_CONNECTIONS),
+    )
+    this.maxConnectionsPerToken = Math.max(
+      1,
+      Math.trunc(options.maxConnectionsPerToken ?? DEFAULT_MAX_OVERLAY_CONNECTIONS_PER_TOKEN),
+    )
+    const wsMaxPayloadBytes = Math.max(
+      64,
+      Math.trunc(options.wsMaxPayloadBytes ?? DEFAULT_OVERLAY_WS_MAX_PAYLOAD_BYTES),
+    )
+    this.wsMaxBufferedBytes = Math.max(
+      1_024,
+      Math.trunc(options.wsMaxBufferedBytes ?? DEFAULT_OVERLAY_WS_MAX_BUFFERED_BYTES),
+    )
     const initialTs = this.now()
     this.subtitleState = Object.freeze({
       text: '',
@@ -413,6 +465,7 @@ export class OverlayServer {
     })
     this.wsServer = new WebSocketServer({
       noServer: true,
+      maxPayload: wsMaxPayloadBytes,
       handleProtocols: (protocols) => {
         if (protocols.has(OVERLAY_WS_SUBPROTOCOL_NAME)) return OVERLAY_WS_SUBPROTOCOL_NAME
         for (const candidate of protocols) {
@@ -608,6 +661,12 @@ export class OverlayServer {
       return
     }
 
+    const limitError = this.checkConnectionLimits(auth.token.id)
+    if (limitError !== null) {
+      writeRawUpgradeHttpError(upgradeCtx.socket, HTTP_STATUS_TOO_MANY_REQUESTS, limitError)
+      return
+    }
+
     this.completeReadOnlyWsUpgrade(upgradeCtx, auth.token.id, auth.effectiveView)
   }
 
@@ -680,10 +739,44 @@ export class OverlayServer {
       return next()
     })
 
+    app.get('/client.js', () => this.handleClientScriptRequest())
     app.get('/events', (c) => this.handleSseRequest(c))
     app.get('/snapshot/:view', (c) => this.handleSnapshotRequest(c))
     app.get('/:view', (c) => this.handleViewHtmlRequest(c))
     return app
+  }
+
+  private handleClientScriptRequest(): Response {
+    return new Response(OVERLAY_CLIENT_SCRIPT, {
+      status: HTTP_STATUS_OK,
+      headers: {
+        'Content-Type': 'text/javascript; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+        'Referrer-Policy': 'no-referrer',
+      },
+    })
+  }
+
+  private countConnectionsForToken(tokenId: string): number {
+    let count = 0
+    for (const client of this.wsClients) {
+      if (client.tokenId === tokenId) count += 1
+    }
+    for (const sseClient of this.sseClients) {
+      if (sseClient.tokenId === tokenId) count += 1
+    }
+    return count
+  }
+
+  private checkConnectionLimits(tokenId: string): string | null {
+    if (this.connectedOverlays >= this.maxTotalConnections) {
+      return `Overlay global connection limit (${String(this.maxTotalConnections)}) exceeded`
+    }
+    if (this.countConnectionsForToken(tokenId) >= this.maxConnectionsPerToken) {
+      return `Overlay per-token connection limit (${String(this.maxConnectionsPerToken)}) exceeded`
+    }
+    return null
   }
 
   private async authenticateOverlayRequest(
@@ -790,6 +883,11 @@ export class OverlayServer {
       return c.json({ ok: false, error: auth.reason }, auth.status)
     }
 
+    const limitError = this.checkConnectionLimits(auth.token.id)
+    if (limitError !== null) {
+      return c.json({ ok: false, error: limitError }, HTTP_STATUS_TOO_MANY_REQUESTS)
+    }
+
     const stream = this.createSseReadableStream(auth.token.id, viewParam, c.req.raw.signal)
     return new Response(stream, {
       status: HTTP_STATUS_OK,
@@ -813,6 +911,7 @@ export class OverlayServer {
     return new ReadableStream<Uint8Array>({
       start: (controller) => {
         let isClosed = false
+        let slowDropCount = 0
         const closeClient = (): void => {
           if (isClosed) return
           isClosed = true
@@ -828,6 +927,14 @@ export class OverlayServer {
           view,
           sendChunk: (chunk: string) => {
             if (isClosed) return
+            if (controller.desiredSize !== null && controller.desiredSize <= 0) {
+              slowDropCount += 1
+              if (slowDropCount >= MAX_CONSECUTIVE_SLOW_DROPS) {
+                closeClient()
+              }
+              return
+            }
+            slowDropCount = 0
             try {
               controller.enqueue(encoder.encode(chunk))
             } catch {
@@ -861,7 +968,7 @@ export class OverlayServer {
     const headBuffer = Buffer.from(upgradeCtx.head)
 
     this.wsServer.handleUpgrade(incomingReq, duplexSocket, headBuffer, (ws) => {
-      const client: OverlayWsClient = { tokenId, view, socket: ws }
+      const client: OverlayWsClient = { tokenId, view, socket: ws, slowDropCount: 0 }
       this.wsClients.add(client)
 
       const cleanup = (): void => {
@@ -885,9 +992,20 @@ export class OverlayServer {
     const serialized = JSON.stringify({ type: eventName, view, payload })
     for (const client of [...this.wsClients]) {
       if (client.view !== view) continue
-      if (client.socket.readyState === client.socket.OPEN) {
-        client.socket.send(serialized)
+      if (client.socket.readyState !== client.socket.OPEN) continue
+      if (client.socket.bufferedAmount > this.wsMaxBufferedBytes) {
+        client.slowDropCount += 1
+        if (
+          client.slowDropCount >= MAX_CONSECUTIVE_SLOW_DROPS ||
+          client.socket.bufferedAmount > this.wsMaxBufferedBytes * 2
+        ) {
+          this.wsClients.delete(client)
+          client.socket.close(OVERLAY_WS_CLOSE_SLOW_CONSUMER, 'Slow overlay consumer')
+        }
+        continue
       }
+      client.slowDropCount = 0
+      client.socket.send(serialized)
     }
     const sseFrame = `event: ${eventName}\ndata: ${serialized}\n\n`
     for (const sseClient of [...this.sseClients]) {

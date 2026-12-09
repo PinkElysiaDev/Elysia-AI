@@ -91,6 +91,8 @@ export interface AdaptiveBatcherOptions {
   readonly onFlush: (batch: LiveEventBatch) => Promise<void> | void
   /** Optional error callback isolating flush callback failures. */
   readonly onError?: (error: unknown, batch: LiveEventBatch) => void
+  /** Optional resolver mapping a live `roomId` to its real registered `botId`. */
+  readonly resolveBotId?: (roomId: string) => string | undefined
   /** Optional injectable timer scheduler for deterministic tests. */
   readonly scheduler?: TimerScheduler
 }
@@ -340,6 +342,7 @@ export class AdaptiveBatcher {
   private readonly config: LiveStudioPluginConfig['batcher']
   private readonly onFlush: AdaptiveBatcherOptions['onFlush']
   private readonly onError: AdaptiveBatcherOptions['onError']
+  private readonly resolveBotId: AdaptiveBatcherOptions['resolveBotId']
   private readonly scheduler: TimerScheduler
   private readonly buckets = new Map<string, RoomBatchBucket>()
   private readonly inFlightFlushes = new Set<Promise<void>>()
@@ -355,6 +358,7 @@ export class AdaptiveBatcher {
     this.config = options.config
     this.onFlush = options.onFlush
     this.onError = options.onError
+    this.resolveBotId = options.resolveBotId
     this.scheduler = options.scheduler ?? createDefaultTimerScheduler()
   }
 
@@ -393,7 +397,14 @@ export class AdaptiveBatcher {
     this.pruneArrivalWindow(bucket, nowMs)
 
     if (event.sessionId !== null) bucket.sessionId = event.sessionId
-    if (event.botId !== undefined && event.botId.length > 0) bucket.botId = event.botId
+    if (event.botId !== undefined && event.botId.length > 0) {
+      bucket.botId = event.botId
+    } else if (bucket.botId.length === 0) {
+      const resolvedBotId = this.resolveBotId?.(event.roomId)
+      if (resolvedBotId !== undefined && resolvedBotId.length > 0) {
+        bucket.botId = resolvedBotId
+      }
+    }
     if (bucket.firstEventAt === null) bucket.firstEventAt = nowMs
 
     this.insertBoundedItem(bucket, event)
@@ -451,7 +462,7 @@ export class AdaptiveBatcher {
       items: [],
       arrivalTimestamps: [],
       sessionId: null,
-      botId: roomId,
+      botId: '',
       droppedCount: 0,
       firstEventAt: null,
       lastFlushAt: null,
@@ -557,6 +568,13 @@ export class AdaptiveBatcher {
     bucket.droppedCount = 0
     bucket.firstEventAt = null
     bucket.lastFlushAt = nowMs
+
+    if (bucket.botId.length === 0) {
+      const resolvedBotId = this.resolveBotId?.(bucket.roomId)
+      if (resolvedBotId !== undefined && resolvedBotId.length > 0) {
+        bucket.botId = resolvedBotId
+      }
+    }
 
     const eventsPerMin = bucket.arrivalTimestamps.length
     const batch: LiveEventBatch = Object.freeze({

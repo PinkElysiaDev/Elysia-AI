@@ -11,6 +11,7 @@
 import {
   type ConfigEntry,
   type ConfigService,
+  isPlainRecord,
   type JsoncPatchOp,
   StaleWriteError,
 } from '@elysia-ai/kernel'
@@ -38,14 +39,24 @@ const TRANSFORM_KEY_SEGMENT = 'transform'
 const PLUGIN_SHORT_SUFFIX = 'plugin-live2d'
 const WRITEBACK_SUMMARY = 'Silent sync of Live2D desktop window/stage state'
 
+/** Optional instance disambiguation hint used when multiple Live2D entries exist without an explicit `entryId`. */
+export interface Live2dEntryMatchHint {
+  /** Loopback port configured on the active Live2D plugin instance. */
+  readonly port?: number
+}
+
 /**
  * Construction options for {@link Live2dConfigWritebackCoordinator}.
  */
 export interface Live2dConfigWritebackOptions {
   /** Authoritative `ctx.config` service receiving comment-preserving L0 patches. */
   readonly configService: ConfigService
-  /** Optional explicit `entries[i].id` to target; auto-detected by plugin name when omitted. */
+  /** Optional explicit `entries[i].id` to target; prioritized over plugin-name scanning. */
   readonly entryId?: string
+  /** Optional lazy resolver discovering the current plugin instance's `entryId` from `ctx.loader`. */
+  readonly resolveEntryId?: () => string | undefined
+  /** Optional configured port used only to disambiguate multiple Live2D entries when `entryId` is unavailable. */
+  readonly instancePort?: number
   /** Debounce window in milliseconds merging rapid drag/stage notifications (defaults to `300`). */
   readonly debounceMs?: number
   /** Optional warning callback invoked if config persistence fails after retry. */
@@ -68,6 +79,16 @@ interface PendingWritebackBatch {
   readonly transform: Record<string, number>
 }
 
+function isLive2dPluginName(pluginName: string): boolean {
+  return pluginName === LIVE2D_PACKAGE_NAME || pluginName.endsWith(PLUGIN_SHORT_SUFFIX)
+}
+
+function normalizeEntryId(entryId: string | undefined): string | undefined {
+  if (entryId === undefined) return undefined
+  const trimmed = entryId.trim()
+  return trimmed.length > 0 ? trimmed : undefined
+}
+
 /**
  * Determine whether a configuration entry belongs to `@elysia-ai/plugin-live2d`
  * (or matches an explicit `entryId` override).
@@ -77,22 +98,52 @@ interface PendingWritebackBatch {
  * @returns `true` if `entry` targets this Live2D plugin instance.
  */
 export function isLive2dConfigEntry(entry: ConfigEntry, explicitEntryId?: string): boolean {
-  if (explicitEntryId !== undefined) return entry.id === explicitEntryId
-  return entry.plugin === LIVE2D_PACKAGE_NAME || entry.plugin.endsWith(PLUGIN_SHORT_SUFFIX)
+  const normalizedId = normalizeEntryId(explicitEntryId)
+  if (normalizedId !== undefined) return entry.id === normalizedId
+  return isLive2dPluginName(entry.plugin)
 }
 
 /**
  * Find the array index of the active Live2D plugin entry inside `entries`.
  *
+ * Prioritizes exact `explicitEntryId` matching for multi-instance isolation. When
+ * `explicitEntryId` is absent and multiple Live2D entries exist, disambiguates via
+ * `matchHint.port` if unique; otherwise returns `-1` rather than mutating an unrelated instance.
+ *
  * @param entries - Ordered `elysia.config.json#entries` array.
  * @param explicitEntryId - Optional explicit `entry.id` override.
- * @returns Zero-based entry index, or `-1` when not present.
+ * @param matchHint - Optional instance port disambiguation hint.
+ * @returns Zero-based entry index, or `-1` when not uniquely resolved.
  */
 export function findLive2dEntryIndex(
   entries: readonly ConfigEntry[],
   explicitEntryId?: string,
+  matchHint?: Live2dEntryMatchHint,
 ): number {
-  return entries.findIndex((entry) => isLive2dConfigEntry(entry, explicitEntryId))
+  const normalizedId = normalizeEntryId(explicitEntryId)
+  if (normalizedId !== undefined) {
+    return entries.findIndex((entry) => entry.id === normalizedId)
+  }
+
+  const candidateIndices: number[] = []
+  for (let idx = 0; idx < entries.length; idx += 1) {
+    const entry = entries[idx]
+    if (entry !== undefined && isLive2dPluginName(entry.plugin)) {
+      candidateIndices.push(idx)
+    }
+  }
+  if (candidateIndices.length === 0) return -1
+  if (candidateIndices.length === 1) return candidateIndices[0] ?? -1
+
+  if (matchHint?.port !== undefined) {
+    const portMatched = candidateIndices.filter((idx) => {
+      const cfg = entries[idx]?.config
+      return isPlainRecord(cfg) && cfg.port === matchHint.port
+    })
+    if (portMatched.length === 1) return portMatched[0] ?? -1
+  }
+
+  return -1
 }
 
 /**
@@ -100,13 +151,16 @@ export function findLive2dEntryIndex(
  *
  * @param entries - Ordered `elysia.config.json#entries` array.
  * @param explicitEntryId - Optional explicit `entry.id` override.
- * @returns Matching {@link ConfigEntry} or `undefined` when absent.
+ * @param matchHint - Optional instance port disambiguation hint.
+ * @returns Matching {@link ConfigEntry} or `undefined` when absent or ambiguous.
  */
 export function findLive2dConfigEntry(
   entries: readonly ConfigEntry[],
   explicitEntryId?: string,
+  matchHint?: Live2dEntryMatchHint,
 ): ConfigEntry | undefined {
-  return entries.find((entry) => isLive2dConfigEntry(entry, explicitEntryId))
+  const index = findLive2dEntryIndex(entries, explicitEntryId, matchHint)
+  return index >= 0 ? entries[index] : undefined
 }
 
 function appendLeafEdits(
@@ -142,6 +196,8 @@ function buildPatchEdits(
 export class Live2dConfigWritebackCoordinator {
   private readonly configService: ConfigService
   private readonly entryId: string | undefined
+  private readonly resolveEntryId: (() => string | undefined) | undefined
+  private readonly instancePort: number | undefined
   private readonly debounceMs: number
   private readonly onWriteError: ((message: string, error: unknown) => void) | undefined
 
@@ -160,7 +216,9 @@ export class Live2dConfigWritebackCoordinator {
    */
   constructor(options: Live2dConfigWritebackOptions) {
     this.configService = options.configService
-    this.entryId = options.entryId
+    this.entryId = normalizeEntryId(options.entryId)
+    this.resolveEntryId = options.resolveEntryId
+    this.instancePort = options.instancePort
     this.debounceMs = Math.max(0, options.debounceMs ?? DEFAULT_WRITEBACK_DEBOUNCE_MS)
     this.onWriteError = options.onWriteError
   }
@@ -293,7 +351,10 @@ export class Live2dConfigWritebackCoordinator {
   ): Promise<ConfigWritebackFlushResult> {
     for (let attempt = 0; attempt < MAX_CONFLICT_RETRIES; attempt += 1) {
       const snapshot = this.configService.getSnapshot()
-      const entryIndex = findLive2dEntryIndex(snapshot.data.entries, this.entryId)
+      const targetEntryId = this.entryId ?? normalizeEntryId(this.resolveEntryId?.())
+      const entryIndex = findLive2dEntryIndex(snapshot.data.entries, targetEntryId, {
+        port: this.instancePort,
+      })
       if (entryIndex < 0) return { isWritten: false, editCount: 0 }
 
       const edits = buildPatchEdits(entryIndex, batch)
