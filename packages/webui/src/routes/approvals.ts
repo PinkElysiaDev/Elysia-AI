@@ -5,7 +5,7 @@
  * for listing approvals) so WebUI maintains zero hard coupling to L1/L3 services.
  */
 
-import type { Context, Disposable } from '@elysia-ai/kernel'
+import { type Context, type Disposable, ElysiaError, ErrorDomain } from '@elysia-ai/kernel'
 import { z } from 'zod'
 import { RpcAccessLevel } from '../contracts/rpc.ts'
 import { type ControlPlaneApprovalItem, WebuiErrorCode } from '../contracts/types.ts'
@@ -30,6 +30,10 @@ const WEBUI_PLATFORM_ID = 'webui'
 const WEBUI_BOT_ID = 'control-plane'
 const WEBUI_CHANNEL_ID = 'console'
 const PENDING_APPROVAL_STATUS = 'pending'
+const APPROVED_APPROVAL_STATUS = 'approved'
+const REJECTED_APPROVAL_STATUS = 'rejected'
+const ALREADY_RESOLVED_OUTCOME_STATUS = 'already_resolved_or_expired'
+const APPROVAL_CONFLICT_ERROR_CODE = 'APPROVAL_CONFLICT'
 
 const ApprovalsListInputSchema = z
   .object({
@@ -97,23 +101,45 @@ const AgentGetThreadOutputSchema = z
   })
   .strict()
 
+type ApprovalStatusLike = 'pending' | 'approved' | 'rejected' | 'expired' | 'cancelled'
+type ApprovalDecisionStatus = 'approved' | 'rejected'
+type ApprovalListItem = ControlPlaneApprovalItem & { readonly justification?: string }
+type ApprovalsListQuery = z.infer<typeof ApprovalsListInputSchema>
+
+interface OptionalPendingApprovalViewLike {
+  readonly id: string
+  readonly sessionId: string
+  readonly turnId: string
+  readonly toolCallId: string
+  readonly toolName: string
+  readonly normalizedArgs: Readonly<Record<string, unknown>>
+  readonly riskLevel: string
+  readonly requestedByUserId: string | null
+  readonly justification?: string
+  readonly expiresAt: number
+  readonly createdAt: number
+}
+
+interface OptionalResolveApprovalResultLike {
+  readonly approvalId: string
+  readonly status: 'resolved' | 'already_resolved_or_expired'
+  readonly finalStatus?: ApprovalStatusLike
+  readonly resolvedAt?: number
+}
+
 interface OptionalAgentServiceLike {
-  listPendingApprovals?(query?: {
-    readonly status?: string
+  listPendingApprovals?(filter?: {
     readonly sessionId?: string
     readonly limit?: number
-  }): Promise<readonly ControlPlaneApprovalItem[]>
+  }): Promise<readonly OptionalPendingApprovalViewLike[]>
   resolveApproval?(input: {
     readonly approvalId: string
-    readonly decision: 'approved' | 'rejected'
+    readonly decision: ApprovalDecisionStatus
     readonly resolvedByUserId: string
     readonly reason?: string
     readonly editedArgs?: Readonly<Record<string, unknown>>
-  }): Promise<{
-    readonly approvalId: string
-    readonly status: 'approved' | 'rejected'
-    readonly resolvedAt: number
-  }>
+    readonly source?: 'webui'
+  }): Promise<OptionalResolveApprovalResultLike>
   createSession(input: {
     readonly conversationKey: string
     readonly platform: string
@@ -189,6 +215,29 @@ function mapApprovalDbRow(row: Readonly<Record<string, unknown>>): ControlPlaneA
   }
 }
 
+function mapPendingApprovalView(view: OptionalPendingApprovalViewLike): ApprovalListItem {
+  return {
+    id: view.id,
+    sessionId: view.sessionId,
+    turnId: view.turnId,
+    toolCallId: view.toolCallId,
+    toolName: view.toolName,
+    normalizedArgs: { ...view.normalizedArgs },
+    riskLevel: view.riskLevel,
+    requestedByUserId: view.requestedByUserId,
+    ...(view.justification !== undefined ? { justification: view.justification } : {}),
+    status: PENDING_APPROVAL_STATUS,
+    resolvedByUserId: null,
+    expiresAt: view.expiresAt,
+    createdAt: view.createdAt,
+    resolvedAt: null,
+  }
+}
+
+function isPendingApprovalQuery(status: ApprovalsListQuery['status']): boolean {
+  return status === undefined || status === PENDING_APPROVAL_STATUS
+}
+
 async function queryApprovalsFromOptionalDb(
   db: OptionalDbForApprovalsLike,
   query: {
@@ -204,6 +253,77 @@ async function queryApprovalsFromOptionalDb(
   return rows.map(mapApprovalDbRow)
 }
 
+async function queryApprovalsFromDbOrThrow(
+  db: OptionalDbForApprovalsLike,
+  query: ApprovalsListQuery,
+): Promise<readonly ApprovalListItem[]> {
+  try {
+    return await queryApprovalsFromOptionalDb(db, query)
+  } catch (error: unknown) {
+    throw createServiceUnavailableError(
+      'db',
+      error instanceof Error ? error.message : 'Unable to query agent approvals',
+    )
+  }
+}
+
+async function listApprovalsWithOptionalFallback(
+  ctx: Context,
+  input: ApprovalsListQuery,
+): Promise<readonly ApprovalListItem[]> {
+  const agent = probeOptionalService<OptionalAgentServiceLike>(ctx, 'agent')
+  if (isPendingApprovalQuery(input.status) && typeof agent?.listPendingApprovals === 'function') {
+    const pending = await agent.listPendingApprovals({
+      ...(input.sessionId !== undefined ? { sessionId: input.sessionId } : {}),
+      limit: input.limit,
+    })
+    return pending.map(mapPendingApprovalView)
+  }
+
+  const optionalDb = probeOptionalService<OptionalDbForApprovalsLike>(ctx, 'db')
+  if (optionalDb !== undefined) {
+    return queryApprovalsFromDbOrThrow(optionalDb, input)
+  }
+  if (agent === undefined) {
+    throw createServiceUnavailableError('agent')
+  }
+  throw createServiceUnavailableError(
+    'db',
+    'Optional service "db" is unavailable to query historical approvals',
+  )
+}
+
+function createApprovalConflictError(
+  approvalId: string,
+  finalStatus: ApprovalStatusLike | undefined,
+): ElysiaError {
+  const details: Record<string, unknown> = {
+    approvalId,
+    ...(finalStatus !== undefined ? { finalStatus } : {}),
+  }
+  const message =
+    finalStatus !== undefined
+      ? `Approval "${approvalId}" is already resolved or expired (finalStatus: ${finalStatus})`
+      : `Approval "${approvalId}" was not found, already resolved, or expired`
+  return new ElysiaError({
+    code: APPROVAL_CONFLICT_ERROR_CODE,
+    domain: ErrorDomain.WEBUI,
+    message,
+    httpStatus: WebuiHttpStatus.CONFLICT,
+    retryable: false,
+    details,
+  })
+}
+
+function resolveDecisionStatus(
+  finalStatus: ApprovalStatusLike | undefined,
+  fallback: ApprovalDecisionStatus,
+): ApprovalDecisionStatus {
+  return finalStatus === APPROVED_APPROVAL_STATUS || finalStatus === REJECTED_APPROVAL_STATUS
+    ? finalStatus
+    : fallback
+}
+
 /**
  * Soft-probe pending Agent tool approvals for WebSocket baseline construction without
  * throwing when `ctx.agent` or `ctx.db` is offline or reloading.
@@ -217,10 +337,10 @@ export async function listPendingApprovalsSoft(
   limit: number = DEFAULT_APPROVALS_LIMIT,
 ): Promise<readonly ControlPlaneApprovalItem[]> {
   const agent = probeOptionalService<OptionalAgentServiceLike>(ctx, 'agent')
-  if (agent === undefined) return []
   try {
-    if (typeof agent.listPendingApprovals === 'function') {
-      return await agent.listPendingApprovals({ status: PENDING_APPROVAL_STATUS, limit })
+    if (typeof agent?.listPendingApprovals === 'function') {
+      const pending = await agent.listPendingApprovals({ limit })
+      return pending.map(mapPendingApprovalView)
     }
     const optionalDb = probeOptionalService<OptionalDbForApprovalsLike>(ctx, 'db')
     if (optionalDb === undefined) return []
@@ -237,27 +357,14 @@ function registerApprovalsListRpc(deps: BuiltinRpcRegistrationDeps): Disposable 
   return deps.registerRpc({
     namespace: 'approvals',
     method: 'list',
-    summary: 'List pending or historical Agent tool approvals via optional ctx.agent probe',
+    summary: 'List pending or historical Agent tool approvals via optional ctx.agent/ctx.db probe',
     access: RpcAccessLevel.OBSERVER,
     requiresServices: ['agent'],
     input: ApprovalsListInputSchema,
     output: ApprovalsListOutputSchema,
-    handler: async (input) => {
-      const agent = requireOptionalService<OptionalAgentServiceLike>(deps.ctx, 'agent')
-      if (typeof agent.listPendingApprovals === 'function') {
-        return { items: [...(await agent.listPendingApprovals(input))] }
-      }
-      const optionalDb = probeOptionalService<OptionalDbForApprovalsLike>(deps.ctx, 'db')
-      if (optionalDb === undefined) return { items: [] }
-      try {
-        return { items: [...(await queryApprovalsFromOptionalDb(optionalDb, input))] }
-      } catch (error: unknown) {
-        throw createServiceUnavailableError(
-          'db',
-          error instanceof Error ? error.message : 'Unable to query agent approvals',
-        )
-      }
-    },
+    handler: async (input) => ({
+      items: [...(await listApprovalsWithOptionalFallback(deps.ctx, input))],
+    }),
   })
 }
 
@@ -285,12 +392,16 @@ function registerApprovalsResolveRpc(deps: BuiltinRpcRegistrationDeps): Disposab
         resolvedByUserId: resolvedBy,
         reason: input.reason,
         editedArgs: input.editedArgs,
+        source: WEBUI_PLATFORM_ID,
       })
+      if (outcome.status === ALREADY_RESOLVED_OUTCOME_STATUS) {
+        throw createApprovalConflictError(outcome.approvalId, outcome.finalStatus)
+      }
       return {
         approvalId: outcome.approvalId,
-        status: outcome.status,
+        status: resolveDecisionStatus(outcome.finalStatus, input.decision),
         resolvedBy,
-        resolvedAt: outcome.resolvedAt,
+        resolvedAt: outcome.resolvedAt ?? Date.now(),
       }
     },
   })

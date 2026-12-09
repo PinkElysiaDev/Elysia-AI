@@ -249,6 +249,7 @@ export const ApprovalItemOutputSchema = z
     normalizedArgs: z.record(z.string(), z.unknown()),
     riskLevel: z.string(),
     requestedByUserId: z.string().nullable(),
+    justification: z.string().optional(),
     status: z.string(),
     resolvedByUserId: z.string().nullable(),
     expiresAt: z.number(),

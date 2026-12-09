@@ -32,6 +32,44 @@ const DEFAULT_CONFIG_PORT = 5140
 const EPHEMERAL_PORT = 0
 const CONCURRENT_WS_CLIENT_COUNT = 3
 const FRAME_WAIT_TIMEOUT_MS = 3_000
+const APPROVAL_TTL_MS = 60_000
+const APPROVAL_CONFLICT_ERROR_CODE = 'APPROVAL_CONFLICT'
+const MOCK_APPROVAL_JUSTIFICATION = 'High-risk shell execution requires operator sign-off'
+const HTTP_STATUS_OK = 200
+const HTTP_STATUS_CONFLICT = 409
+const HTTP_STATUS_SERVICE_UNAVAILABLE = 503
+const SAMPLE_DB_APPROVAL_ROWS: readonly Readonly<Record<string, unknown>>[] = [
+  {
+    id: 'apr_hist_01',
+    session_id: 'ses_hist_01',
+    turn_id: 'trn_hist_01',
+    tool_call_id: 'call_hist_01',
+    tool_name: 'shell.exec',
+    normalized_args_json: '{"command":"uptime"}',
+    risk_level: 'high',
+    requested_by_user_id: 'usr_1',
+    status: 'approved',
+    resolved_by_user_id: 'webui:owner',
+    expires_at: 2_000,
+    created_at: 1_000,
+    resolved_at: 1_500,
+  },
+  {
+    id: 'apr_pend_01',
+    session_id: 'ses_hist_01',
+    turn_id: 'trn_hist_02',
+    tool_call_id: 'call_hist_02',
+    tool_name: 'fs.write',
+    normalized_args_json: '{"path":"config.json"}',
+    risk_level: 'high',
+    requested_by_user_id: null,
+    status: 'pending',
+    resolved_by_user_id: null,
+    expires_at: 3_000,
+    created_at: 2_000,
+    resolved_at: null,
+  },
+]
 
 const activeCleanups: Array<() => Promise<void>> = []
 
@@ -52,14 +90,19 @@ class MockReloadableDbService extends Service {
 
   readonly dialect = 'sqlite'
   private readonly sessionRows: readonly Readonly<Record<string, unknown>>[]
+  private readonly approvalRows: readonly Readonly<Record<string, unknown>>[]
   private isOpen = true
 
   constructor(
     ctx: Context,
-    options?: { readonly sessionRows?: readonly Readonly<Record<string, unknown>>[] },
+    options?: {
+      readonly sessionRows?: readonly Readonly<Record<string, unknown>>[]
+      readonly approvalRows?: readonly Readonly<Record<string, unknown>>[]
+    },
   ) {
     super(ctx, MockReloadableDbService.provide)
     this.sessionRows = options?.sessionRows ?? []
+    this.approvalRows = options?.approvalRows ?? []
   }
 
   async [Service.init](): Promise<void> {
@@ -75,19 +118,39 @@ class MockReloadableDbService extends Service {
     if (!this.isOpen) {
       throw new Error('Mock DB connection is closed')
     }
-    const rows = this.sessionRows
+    const sessionRows = this.sessionRows
+    const approvalRows = this.approvalRows
     return {
       selectFrom(tableName: string) {
+        const filters: Array<{ readonly column: string; readonly value: unknown }> = []
+        let rowLimit: number | undefined
+        const sourceRows =
+          tableName === 'agent_sessions'
+            ? sessionRows
+            : tableName === 'agent_approvals'
+              ? approvalRows
+              : []
         const makeBuilder = () => ({
           select: () => makeBuilder(),
           selectAll: () => makeBuilder(),
-          where: () => makeBuilder(),
+          where: (column: string, _op: string, value: unknown) => {
+            filters.push({ column, value })
+            return makeBuilder()
+          },
           orderBy: () => makeBuilder(),
-          limit: () => makeBuilder(),
+          limit: (limitValue: number) => {
+            rowLimit = limitValue
+            return makeBuilder()
+          },
           offset: () => makeBuilder(),
-          execute: async () => (tableName === 'agent_sessions' ? rows : []),
+          execute: async () => {
+            const matched = sourceRows.filter((row) =>
+              filters.every((filter) => row[filter.column] === filter.value),
+            )
+            return rowLimit !== undefined ? matched.slice(0, rowLimit) : matched
+          },
           executeTakeFirst: async () => ({
-            total: tableName === 'agent_sessions' ? rows.length : 0,
+            total: sourceRows.length,
           }),
         })
         return makeBuilder()
@@ -123,16 +186,66 @@ class MockFilterService extends Service {
   }
 }
 
+interface MockPendingApprovalView {
+  readonly id: string
+  readonly sessionId: string
+  readonly turnId: string
+  readonly toolCallId: string
+  readonly toolName: string
+  readonly normalizedArgs: Readonly<Record<string, unknown>>
+  readonly riskLevel: string
+  readonly requestedByUserId: string | null
+  readonly justification?: string
+  readonly expiresAt: number
+  readonly createdAt: number
+}
+
+/**
+ * Contract-accurate duck-typed `agent` mock returning the exact `PendingApprovalView`
+ * and `ApprovalBrokerResolveResult` shapes produced by real `@elysia-ai/agent`.
+ */
 class MockAgentService extends Service {
   static readonly provide = 'agent' as const
   static readonly inject = [] as const
 
-  readonly resolvedApprovals: Array<{ readonly approvalId: string; readonly decision: string }> = []
+  readonly resolvedApprovals: Array<{
+    readonly approvalId: string
+    readonly decision: string
+    readonly source?: string
+  }> = []
   readonly createdSessions: Array<Readonly<Record<string, unknown>>> = []
   readonly submittedTurns: Array<Readonly<Record<string, unknown>>> = []
+  private readonly pendingById = new Map<string, MockPendingApprovalView>()
+  private readonly terminalStatusById = new Map<string, 'approved' | 'rejected'>()
 
   constructor(ctx: Context) {
     super(ctx, MockAgentService.provide)
+    const createdAt = Date.now()
+    this.pendingById.set('apr_001', {
+      id: 'apr_001',
+      sessionId: 'ses_001',
+      turnId: 'trn_001',
+      toolCallId: 'call_001',
+      toolName: 'shell.exec',
+      normalizedArgs: { command: 'ls' },
+      riskLevel: 'high',
+      requestedByUserId: 'usr_1',
+      justification: MOCK_APPROVAL_JUSTIFICATION,
+      expiresAt: createdAt + APPROVAL_TTL_MS,
+      createdAt,
+    })
+    this.pendingById.set('apr_002', {
+      id: 'apr_002',
+      sessionId: 'ses_002',
+      turnId: 'trn_002',
+      toolCallId: 'call_002',
+      toolName: 'fs.write',
+      normalizedArgs: { path: 'deploy.env' },
+      riskLevel: 'high',
+      requestedByUserId: null,
+      expiresAt: createdAt + APPROVAL_TTL_MS,
+      createdAt: createdAt + 1,
+    })
   }
 
   async createSession(input: Readonly<Record<string, unknown>>) {
@@ -154,34 +267,47 @@ class MockAgentService extends Service {
     }
   }
 
-  async listPendingApprovals() {
-    return [
-      {
-        id: 'apr_001',
-        sessionId: 'ses_001',
-        turnId: 'trn_001',
-        toolCallId: 'call_001',
-        toolName: 'shell.exec',
-        normalizedArgs: { command: 'ls' },
-        riskLevel: 'high',
-        requestedByUserId: 'usr_1',
-        status: 'pending',
-        resolvedByUserId: null,
-        expiresAt: Date.now() + 60_000,
-        createdAt: Date.now(),
-        resolvedAt: null,
-      },
-    ]
+  async listPendingApprovals(filter?: {
+    readonly sessionId?: string
+    readonly limit?: number
+  }): Promise<readonly MockPendingApprovalView[]> {
+    const items = [...this.pendingById.values()].filter(
+      (item) => filter?.sessionId === undefined || item.sessionId === filter.sessionId,
+    )
+    return filter?.limit !== undefined ? items.slice(0, filter.limit) : items
   }
 
   async resolveApproval(input: {
     readonly approvalId: string
     readonly decision: 'approved' | 'rejected'
-  }) {
-    this.resolvedApprovals.push({ approvalId: input.approvalId, decision: input.decision })
+    readonly resolvedByUserId: string
+    readonly reason?: string
+    readonly editedArgs?: Readonly<Record<string, unknown>>
+    readonly source?: string
+  }): Promise<{
+    readonly approvalId: string
+    readonly status: 'resolved' | 'already_resolved_or_expired'
+    readonly finalStatus?: 'approved' | 'rejected'
+    readonly resolvedAt?: number
+  }> {
+    this.resolvedApprovals.push({
+      approvalId: input.approvalId,
+      decision: input.decision,
+      source: input.source,
+    })
+    if (!this.pendingById.has(input.approvalId)) {
+      return {
+        approvalId: input.approvalId,
+        status: 'already_resolved_or_expired',
+        finalStatus: this.terminalStatusById.get(input.approvalId),
+      }
+    }
+    this.pendingById.delete(input.approvalId)
+    this.terminalStatusById.set(input.approvalId, input.decision)
     return {
       approvalId: input.approvalId,
-      status: input.decision,
+      status: 'resolved',
+      finalStatus: input.decision,
       resolvedAt: Date.now(),
     }
   }
@@ -521,16 +647,54 @@ describe('Control Plane Zero-DB Resilience, L1 Reload Stability & Optional Probe
     expect((explainRes.json.result as { readonly matched: boolean }).matched).toBe(false)
 
     const approvalsRes = await callRpc(baseUrl, cookiePair, 'approvals/list')
-    expect(approvalsRes.status).toBe(200)
-    expect((approvalsRes.json.result as { readonly items: readonly unknown[] }).items).toHaveLength(
-      1,
-    )
+    expect(approvalsRes.status).toBe(HTTP_STATUS_OK)
+    const approvalItems = (
+      approvalsRes.json.result as {
+        readonly items: readonly Readonly<Record<string, unknown>>[]
+      }
+    ).items
+    expect(approvalItems).toHaveLength(2)
+    expect(approvalItems[0]).toMatchObject({
+      id: 'apr_001',
+      status: 'pending',
+      resolvedByUserId: null,
+      resolvedAt: null,
+      justification: MOCK_APPROVAL_JUSTIFICATION,
+    })
+    expect(approvalItems[1]).toMatchObject({
+      id: 'apr_002',
+      status: 'pending',
+      resolvedByUserId: null,
+      resolvedAt: null,
+    })
+    expect(approvalItems[1]).not.toHaveProperty('justification')
+
+    // Requesting historical statuses without DB fails closed with 503 KERNEL_SERVICE_UNAVAILABLE.
+    const historicalNoDbRes = await callRpc(baseUrl, cookiePair, 'approvals/list', {
+      status: 'approved',
+    })
+    expect(historicalNoDbRes.status).toBe(HTTP_STATUS_SERVICE_UNAVAILABLE)
 
     const resolveRes = await callRpc(baseUrl, cookiePair, 'approvals/resolve', {
       approvalId: 'apr_001',
       decision: 'approved',
     })
-    expect(resolveRes.status).toBe(200)
+    expect(resolveRes.status).toBe(HTTP_STATUS_OK)
+    expect(resolveRes.json.result).toMatchObject({
+      approvalId: 'apr_001',
+      status: 'approved',
+    })
+
+    // Re-resolving an already resolved ticket returns 409 APPROVAL_CONFLICT (never 500).
+    const duplicateResolveRes = await callRpc(baseUrl, cookiePair, 'approvals/resolve', {
+      approvalId: 'apr_001',
+      decision: 'rejected',
+    })
+    expect(duplicateResolveRes.status).toBe(HTTP_STATUS_CONFLICT)
+    expect(duplicateResolveRes.json.error).toMatchObject({
+      code: APPROVAL_CONFLICT_ERROR_CODE,
+      details: { approvalId: 'apr_001', finalStatus: 'approved' },
+    })
 
     // Verify agent.submitMessage matches real CreateAgentSessionInput & PrincipalRef contracts.
     const submitRes = await callRpc(baseUrl, cookiePair, 'agent/submitMessage', {
@@ -573,7 +737,12 @@ describe('Control Plane Zero-DB Resilience, L1 Reload Stability & Optional Probe
     expect(baselineMsg.type).toBe('baseline')
     if (baselineMsg.type === 'baseline') {
       expect(baselineMsg.baseline.pendingApprovals).toHaveLength(1)
-      expect(baselineMsg.baseline.pendingApprovals[0]?.id).toBe('apr_001')
+      expect(baselineMsg.baseline.pendingApprovals[0]).toMatchObject({
+        id: 'apr_002',
+        status: 'pending',
+        resolvedByUserId: null,
+        resolvedAt: null,
+      })
     }
     ws.close()
 
@@ -666,5 +835,39 @@ describe('Control Plane Zero-DB Resilience, L1 Reload Stability & Optional Probe
     })
     expect(validateRes.status).toBe(200)
     expect((validateRes.json.result as { readonly ok: boolean }).ok).toBe(true)
+  })
+
+  it('falls back to read-only optional ctx.db queries for approvals/list when ctx.agent is offline', async () => {
+    const { kernel, baseUrl, cookiePair } = await createNoDbKernel()
+    await Promise.resolve(
+      kernel.mountRootChild(RootChildGroup.DATABASE, MockReloadableDbService, {
+        approvalRows: SAMPLE_DB_APPROVAL_ROWS,
+      }),
+    )
+
+    const approvedRes = await callRpc(baseUrl, cookiePair, 'approvals/list', {
+      status: 'approved',
+    })
+    expect(approvedRes.status).toBe(HTTP_STATUS_OK)
+    const approvedItems = (
+      approvedRes.json.result as { readonly items: readonly Readonly<Record<string, unknown>>[] }
+    ).items
+    expect(approvedItems).toHaveLength(1)
+    expect(approvedItems[0]).toMatchObject({
+      id: 'apr_hist_01',
+      status: 'approved',
+      resolvedByUserId: 'webui:owner',
+      resolvedAt: 1_500,
+    })
+
+    const pendingRes = await callRpc(baseUrl, cookiePair, 'approvals/list', {
+      status: 'pending',
+    })
+    expect(pendingRes.status).toBe(HTTP_STATUS_OK)
+    const pendingItems = (
+      pendingRes.json.result as { readonly items: readonly Readonly<Record<string, unknown>>[] }
+    ).items
+    expect(pendingItems).toHaveLength(1)
+    expect(pendingItems[0]?.id).toBe('apr_pend_01')
   })
 })
