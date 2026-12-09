@@ -178,21 +178,31 @@ jobs:
       - name: Run real SIGKILL crash-recovery smoke
         run: node tests/chaos/sigkill-recovery.mjs --json
 
-  # Reserved for Commit C36 (Layer 3 Playwright WebUI E2E: E2E-01, E2E-02, E2E-03).
-  # Activate once `tests/e2e/` and `pnpm run test:e2e` land in C36:
-  #
-  # e2e-webui:
-  #   name: WebUI Playwright E2E (L3)
-  #   runs-on: ubuntu-latest
-  #   timeout-minutes: 15
-  #   steps:
-  #     - uses: actions/checkout@v4
-  #     - uses: pnpm/action-setup@v4
-  #     - uses: actions/setup-node@v4
-  #       with:
-  #         node-version: "24"
-  #         cache: pnpm
-  #     - run: pnpm install --frozen-lockfile
-  #     - run: pnpm run build
-  #     - run: pnpm exec playwright install --with-deps chromium
-  #     - run: pnpm run test:e2e
+  e2e-webui:
+    name: WebUI Playwright E2E (L3)
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: pnpm
+
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build all workspace packages
+        run: pnpm run build
+
+      - name: Install Playwright Chromium
+        run: pnpm exec playwright install --with-deps chromium
+
+      - name: Run Playwright WebUI E2E & MCP Apps sandbox suite
+        run: pnpm run test:e2e
