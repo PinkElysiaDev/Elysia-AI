@@ -51,6 +51,12 @@ const SHUTDOWN_LISTENER_MESSAGE = 'Cannot register event listener while kernel i
 /** Diagnostic message thrown when mounting plugins during kernel shutdown. */
 const SHUTDOWN_PLUGIN_MESSAGE = 'Cannot mount plugin while kernel is shutting down'
 
+/** Logger scope used when isolating uncaught broadcast event listener errors. */
+const KERNEL_EVENTS_LOGGER_SCOPE = 'kernel:events'
+
+/** Cordis fiber creation event whose synchronous throws drive V6-3b orphan rollback. */
+const INTERNAL_PLUGIN_EVENT = 'internal/plugin'
+
 declare module 'cordis' {
   interface Logger {
     /** Emit a `trace`-level structured log record through the kernel log bridge. */
@@ -235,6 +241,74 @@ interface RootChildTracker {
 }
 
 const guardedFibers = new WeakSet<Fiber>()
+
+type CordisEventCallback = (...args: readonly unknown[]) => unknown
+
+interface CordisEventsInternals {
+  _resolve(
+    type: 'emit',
+    args: unknown[],
+  ): readonly [thisArg: unknown, callbacks: readonly CordisEventCallback[], eventName: unknown]
+}
+
+function isPromiseLike(value: unknown): value is PromiseLike<unknown> {
+  return (
+    value !== null &&
+    (typeof value === 'object' || typeof value === 'function') &&
+    typeof (value as { readonly then?: unknown }).then === 'function'
+  )
+}
+
+function formatEventName(eventName: unknown): string {
+  return typeof eventName === 'symbol' ? eventName.toString() : String(eventName)
+}
+
+function logEventListenerError(root: Context, eventName: unknown, error: unknown): void {
+  root
+    .logger(KERNEL_EVENTS_LOGGER_SCOPE)
+    .error({ err: error, event: formatEventName(eventName) }, 'event listener error isolated')
+}
+
+function invokeIsolatedListener(
+  root: Context,
+  eventName: unknown,
+  callback: CordisEventCallback,
+  thisArg: unknown,
+  args: readonly unknown[],
+): void {
+  let result: unknown
+  try {
+    result = Reflect.apply(callback, thisArg, args)
+  } catch (error: unknown) {
+    logEventListenerError(root, eventName, error)
+    return
+  }
+  if (!isPromiseLike(result)) return
+  void Promise.resolve(result).catch((error: unknown) => {
+    logEventListenerError(root, eventName, error)
+  })
+}
+
+function installEventEmitIsolation(root: Context): void {
+  const isolatedEmit = function (this: CordisEventsInternals, ...args: unknown[]): void {
+    const [thisArg, callbacks, eventName] = this._resolve('emit', args)
+    if (eventName === INTERNAL_PLUGIN_EVENT) {
+      for (const callback of callbacks) {
+        Reflect.apply(callback, thisArg, args)
+      }
+      return
+    }
+    for (const callback of callbacks) {
+      invokeIsolatedListener(root, eventName, callback, thisArg, args)
+    }
+  }
+
+  Object.defineProperty(root.events, 'emit', {
+    value: isolatedEmit,
+    configurable: true,
+    writable: true,
+  })
+}
 
 function createInactiveEffectError(message: string, cause?: unknown): ElysiaError {
   return new ElysiaError({
@@ -501,6 +575,7 @@ export function createKernel(options: CreateKernelOptions): KernelHandle {
   const isShuttingDown = (): boolean => isShuttingDownFlag
 
   attachKernelLogger(root.logger, observability.loggerBridge)
+  installEventEmitIsolation(root)
   installKernelLifecycleGuards(root, isShuttingDown, (fiber) => tracker.untrack(fiber))
 
   const shutdown = createShutdownCoordinator({

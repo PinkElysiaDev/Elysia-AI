@@ -380,11 +380,13 @@ export class ConfigServiceImpl extends Service implements ConfigService {
           configPath: this.options.configPath,
           debounceMs: this.options.watchDebounceMs,
           watchFn: this.options.watchFn,
-          onExternalChange: () => {
-            void this.reloadFromDisk(DEFAULT_DISK_RELOAD_ACTOR)
+          onExternalChange: async () => {
+            await this.reloadFromDisk(DEFAULT_DISK_RELOAD_ACTOR)
           },
           onError: (error) => {
-            this.ctx.logger(CONFIG_LOGGER_SCOPE).warn({ err: error }, 'config watcher error')
+            this.ctx
+              .logger(CONFIG_LOGGER_SCOPE)
+              .error({ err: error, configPath: this.options.configPath }, 'config watcher error')
           },
         })
         this.fileWatcher.recordSelfWriteHash(activeHash)
@@ -540,9 +542,23 @@ export class ConfigServiceImpl extends Service implements ConfigService {
     return this.buildPatchResult(event.rev, event.snapshotHash, diff, event.timestamp)
   }
 
+  private async readConfigTextForReload(actor: string): Promise<string> {
+    try {
+      return await readFile(this.options.configPath, FILE_ENCODING)
+    } catch (error: unknown) {
+      this.ctx
+        .logger(CONFIG_LOGGER_SCOPE)
+        .error(
+          { err: error, actor, configPath: this.options.configPath },
+          'failed to read config file during reload',
+        )
+      throw error
+    }
+  }
+
   private async executeReloadFromDisk(actor: string): Promise<ConfigReconciledEvent> {
     const previousState = this.requireState()
-    const diskText = await readFile(this.options.configPath, FILE_ENCODING)
+    const diskText = await this.readConfigTextForReload(actor)
     const evaluated = this.evaluateJsoncText(diskText, true)
 
     if (!evaluated.ok) {

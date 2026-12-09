@@ -1,7 +1,7 @@
 import {
+  createScanner,
   findNodeAtLocation,
   getLocation,
-  getNodeValue,
   type Node as JsoncNode,
   type ParseError,
   parseTree,
@@ -20,6 +20,15 @@ import {
 
 /** Default logical file path attached to diagnostics when callers omit one. */
 export const DEFAULT_CONFIG_FILE_PATH = 'elysia.config.json'
+
+/** Hard upper bound on container nesting depth for JSONC parsing and secret resolution. */
+export const MAX_CONFIG_NESTING_DEPTH = 64
+
+const JSONC_TOKEN_OPEN_BRACE = 1
+const JSONC_TOKEN_CLOSE_BRACE = 2
+const JSONC_TOKEN_OPEN_BRACKET = 3
+const JSONC_TOKEN_CLOSE_BRACKET = 4
+const JSONC_TOKEN_EOF = 17
 
 const CHAR_CODE_LF = 10
 const ONE_BASED_OFFSET = 1
@@ -247,9 +256,128 @@ function createSyntaxIssue(
   }
 }
 
+interface ValueExtractionState {
+  overflowOffset: number | undefined
+}
+
 /**
- * Parse raw JSONC text with `jsonc-parser`, preserving CST node offsets and
- * translating syntax errors into 1-based `file:line:column` diagnostics.
+ * Iteratively scan raw JSONC text using `jsonc-parser`'s flat lexer to detect
+ * object/array nesting deeper than `maxDepth` before recursive CST parsing runs.
+ *
+ * @param rawText - Raw JSONC source string.
+ * @param maxDepth - Maximum allowed container nesting depth (defaults to {@link MAX_CONFIG_NESTING_DEPTH}).
+ * @returns 0-based character offset of the first overflowing container token, or `undefined`.
+ */
+export function findJsoncNestingOverflow(
+  rawText: string,
+  maxDepth: number = MAX_CONFIG_NESTING_DEPTH,
+): number | undefined {
+  const scanner = createScanner(rawText, true)
+  const containerStack: number[] = []
+
+  while (true) {
+    const token: number = scanner.scan()
+    if (token === JSONC_TOKEN_EOF) return undefined
+
+    if (token === JSONC_TOKEN_OPEN_BRACE || token === JSONC_TOKEN_OPEN_BRACKET) {
+      containerStack.push(token)
+      if (containerStack.length > maxDepth) {
+        return scanner.getTokenOffset()
+      }
+      continue
+    }
+
+    const expectedOpen =
+      token === JSONC_TOKEN_CLOSE_BRACE
+        ? JSONC_TOKEN_OPEN_BRACE
+        : token === JSONC_TOKEN_CLOSE_BRACKET
+          ? JSONC_TOKEN_OPEN_BRACKET
+          : undefined
+    if (expectedOpen !== undefined && containerStack[containerStack.length - 1] === expectedOpen) {
+      containerStack.pop()
+    }
+  }
+}
+
+function createNestingDepthIssue(
+  offset: number,
+  filePath: string,
+  lineStartOffsets: readonly number[],
+): ConfigValidationIssue {
+  const position = locateOffset(lineStartOffsets, offset)
+  return {
+    code: ConfigErrorCode.SYNTAX_ERROR,
+    filePath,
+    line: position.line,
+    column: position.column,
+    jsonPointer: POINTER_ROOT,
+    message: `JSONC 嵌套深度超过最大限制 (${String(MAX_CONFIG_NESTING_DEPTH)})`,
+    suggestion: `请简化配置层级结构，确保对象与数组嵌套深度不超过 ${String(MAX_CONFIG_NESTING_DEPTH)} 层。`,
+  }
+}
+
+function extractObjectNodeValue(
+  node: JsoncNode,
+  nextDepth: number,
+  maxDepth: number,
+  state: ValueExtractionState,
+): Record<string, unknown> {
+  const result = Object.create(null) as Record<string, unknown>
+  for (const propertyNode of node.children ?? []) {
+    const keyNode = propertyNode.children?.[0]
+    const valueNode = propertyNode.children?.[1]
+    if (!keyNode || !valueNode || typeof keyNode.value !== 'string') continue
+    result[keyNode.value] = extractJsoncNodeValue(valueNode, nextDepth, maxDepth, state)
+    if (state.overflowOffset !== undefined) return result
+  }
+  return result
+}
+
+function extractArrayNodeValue(
+  node: JsoncNode,
+  nextDepth: number,
+  maxDepth: number,
+  state: ValueExtractionState,
+): unknown[] {
+  const items: unknown[] = []
+  for (const childNode of node.children ?? []) {
+    items.push(extractJsoncNodeValue(childNode, nextDepth, maxDepth, state))
+    if (state.overflowOffset !== undefined) return items
+  }
+  return items
+}
+
+function extractJsoncNodeValue(
+  node: JsoncNode,
+  depth: number,
+  maxDepth: number,
+  state: ValueExtractionState,
+): unknown {
+  if (node.type === 'array' || node.type === 'object') {
+    const nextDepth = depth + 1
+    if (nextDepth > maxDepth) {
+      state.overflowOffset ??= node.offset
+      return undefined
+    }
+    return node.type === 'array'
+      ? extractArrayNodeValue(node, nextDepth, maxDepth, state)
+      : extractObjectNodeValue(node, nextDepth, maxDepth, state)
+  }
+  if (
+    node.type === 'null' ||
+    node.type === 'string' ||
+    node.type === 'number' ||
+    node.type === 'boolean'
+  ) {
+    return node.value
+  }
+  return undefined
+}
+
+/**
+ * Parse raw JSONC text with `jsonc-parser`, preserving CST node offsets,
+ * enforcing {@link MAX_CONFIG_NESTING_DEPTH}, and translating syntax errors
+ * into 1-based `file:line:column` diagnostics.
  *
  * @param rawText - Raw JSONC content.
  * @param filePath - Logical path shown in diagnostic records.
@@ -260,18 +388,39 @@ export function parseJsoncDocument(
   filePath: string = DEFAULT_CONFIG_FILE_PATH,
 ): ParsedJsoncDocument {
   const lineStartOffsets = buildLineStartOffsets(rawText)
+  const overflowOffset = findJsoncNestingOverflow(rawText, MAX_CONFIG_NESTING_DEPTH)
+  if (overflowOffset !== undefined) {
+    return {
+      filePath,
+      rawText,
+      rootNode: undefined,
+      value: undefined,
+      lineStartOffsets,
+      syntaxIssues: [createNestingDepthIssue(overflowOffset, filePath, lineStartOffsets)],
+    }
+  }
+
   const parseErrors: ParseError[] = []
   const rootNode = parseTree(rawText, parseErrors, JSONC_PARSE_OPTIONS)
-
   const syntaxIssues = parseErrors.map((parseError) =>
     createSyntaxIssue(parseError, rawText, filePath, lineStartOffsets),
   )
 
+  const extractionState: ValueExtractionState = { overflowOffset: undefined }
+  const value = rootNode
+    ? extractJsoncNodeValue(rootNode, 0, MAX_CONFIG_NESTING_DEPTH, extractionState)
+    : undefined
+  if (extractionState.overflowOffset !== undefined) {
+    syntaxIssues.push(
+      createNestingDepthIssue(extractionState.overflowOffset, filePath, lineStartOffsets),
+    )
+  }
+
   return {
     filePath,
     rawText,
-    rootNode,
-    value: rootNode ? getNodeValue(rootNode) : undefined,
+    rootNode: extractionState.overflowOffset === undefined ? rootNode : undefined,
+    value: extractionState.overflowOffset === undefined ? value : undefined,
     lineStartOffsets,
     syntaxIssues,
   }

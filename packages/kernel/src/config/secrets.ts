@@ -15,7 +15,9 @@ import type { SecretRedactor } from '../logging/types.ts'
 import { isPlainRecord } from './diff-tier.ts'
 import {
   DEFAULT_CONFIG_FILE_PATH,
+  findJsoncNestingOverflow,
   locateOffset,
+  MAX_CONFIG_NESTING_DEPTH,
   type TextPosition,
   toJsonPointer,
 } from './parser.ts'
@@ -320,6 +322,14 @@ export class SecretStore {
   }
 
   #parseJsonPayload(rawContent: string): unknown {
+    if (findJsoncNestingOverflow(rawContent, MAX_CONFIG_NESTING_DEPTH) !== undefined) {
+      throw new ElysiaError({
+        code: ConfigErrorCode.VALIDATION_FAILED,
+        domain: ErrorDomain.CONFIG,
+        message: `Secrets store JSON at "${this.#filePath}" exceeds max nesting depth (${String(MAX_CONFIG_NESTING_DEPTH)})`,
+        httpStatus: HTTP_STATUS_INTERNAL_ERROR,
+      })
+    }
     try {
       return JSON.parse(rawContent) as unknown
     } catch (error: unknown) {
@@ -456,18 +466,48 @@ function resolveStringNode(rawValue: string, segments: JsonPath, state: SecretWa
   return replaced
 }
 
-function walkAndResolveNode(value: unknown, segments: JsonPath, state: SecretWalkState): unknown {
+function recordNestingDepthViolation(segments: JsonPath, state: SecretWalkState): void {
+  const position = locatePathPosition(
+    segments,
+    state.options.rootNode,
+    state.options.lineStartOffsets,
+  )
+  state.issues.push({
+    code: ConfigErrorCode.VALIDATION_FAILED,
+    filePath: state.filePath,
+    line: position.line,
+    column: position.column,
+    jsonPointer: toJsonPointer(segments),
+    message: `配置嵌套深度超过最大限制 (${String(MAX_CONFIG_NESTING_DEPTH)})`,
+    suggestion: `请简化配置层级结构，确保对象与数组嵌套深度不超过 ${String(MAX_CONFIG_NESTING_DEPTH)} 层。`,
+  })
+}
+
+function walkAndResolveNode(
+  value: unknown,
+  segments: JsonPath,
+  state: SecretWalkState,
+  depth: number,
+): unknown {
   if (typeof value === 'string') {
     return resolveStringNode(value, segments, state)
   }
-  if (Array.isArray(value)) {
-    return value.map((item, index) => walkAndResolveNode(item, [...segments, index], state))
+  if (!Array.isArray(value) && !isPlainRecord(value)) return value
+
+  const nextDepth = depth + 1
+  if (nextDepth > MAX_CONFIG_NESTING_DEPTH) {
+    recordNestingDepthViolation(segments, state)
+    return value
   }
-  if (!isPlainRecord(value)) return value
+  if (Array.isArray(value)) {
+    return value.map((item, index) =>
+      walkAndResolveNode(item, [...segments, index], state, nextDepth),
+    )
+  }
 
   const resolvedRecord: Record<string, unknown> = {}
   for (const [key, nestedValue] of Object.entries(value)) {
-    resolvedRecord[key] = walkAndResolveNode(nestedValue, [...segments, key], state)
+    resolvedRecord[key] = walkAndResolveNode(nestedValue, [...segments, key], state, nextDepth)
   }
   return resolvedRecord
 }
@@ -494,7 +534,7 @@ export function resolveConfigSecrets(
     warnings: [],
   }
 
-  const resolvedConfig = walkAndResolveNode(rawConfig, [], state) as ElysiaRootConfig
+  const resolvedConfig = walkAndResolveNode(rawConfig, [], state, 0) as ElysiaRootConfig
   return {
     resolvedConfig,
     resolvedSecretValues: [...state.resolvedSecrets],
@@ -523,7 +563,8 @@ function buildMaskedSecretDescriptor(rawValue: string): MaskedSecretDescriptor {
 function maskConfigNode(
   value: unknown,
   segments: JsonPath,
-  extraSecretPointers?: ReadonlySet<string>,
+  extraSecretPointers: ReadonlySet<string> | undefined,
+  depth: number,
 ): unknown {
   if (typeof value === 'string') {
     if (
@@ -534,16 +575,26 @@ function maskConfigNode(
     }
     return value.replace(INLINE_PLACEHOLDER_PATTERN, MASKED_VALUE)
   }
+  if (!Array.isArray(value) && !isPlainRecord(value)) return value
+
+  const nextDepth = depth + 1
+  if (nextDepth > MAX_CONFIG_NESTING_DEPTH) {
+    return MASKED_VALUE
+  }
   if (Array.isArray(value)) {
     return value.map((item, index) =>
-      maskConfigNode(item, [...segments, index], extraSecretPointers),
+      maskConfigNode(item, [...segments, index], extraSecretPointers, nextDepth),
     )
   }
-  if (!isPlainRecord(value)) return value
 
   const maskedRecord: Record<string, unknown> = {}
   for (const [key, nestedValue] of Object.entries(value)) {
-    maskedRecord[key] = maskConfigNode(nestedValue, [...segments, key], extraSecretPointers)
+    maskedRecord[key] = maskConfigNode(
+      nestedValue,
+      [...segments, key],
+      extraSecretPointers,
+      nextDepth,
+    )
   }
   return maskedRecord
 }
@@ -560,49 +611,69 @@ export function maskConfigForApi(
   rawConfig: ElysiaRootConfig,
   extraSecretPointers?: ReadonlySet<string>,
 ): Readonly<Record<string, unknown>> {
-  return maskConfigNode(rawConfig, [], extraSecretPointers) as Readonly<Record<string, unknown>>
+  return maskConfigNode(rawConfig, [], extraSecretPointers, 0) as Readonly<Record<string, unknown>>
+}
+
+function maybeMaskJsoncStringNode(
+  node: JsoncNode,
+  segments: JsonPath,
+  edits: Edit[],
+  extraSecretPointers: ReadonlySet<string> | undefined,
+): void {
+  const rawValue = typeof node.value === 'string' ? node.value : ''
+  if (
+    !isSensitiveOrSecretPath(segments, extraSecretPointers) ||
+    parseExactSecretReference(rawValue) !== undefined
+  ) {
+    return
+  }
+  edits.push({
+    offset: node.offset,
+    length: node.length,
+    content: MASKED_JSON_STRING_LITERAL,
+  })
 }
 
 function collectJsoncSecretMaskEdits(
   node: JsoncNode,
   segments: JsonPath,
   edits: Edit[],
-  extraSecretPointers?: ReadonlySet<string>,
+  extraSecretPointers: ReadonlySet<string> | undefined,
+  depth: number,
 ): void {
   if (node.type === 'string') {
-    const rawValue = typeof node.value === 'string' ? node.value : ''
-    if (
-      isSensitiveOrSecretPath(segments, extraSecretPointers) &&
-      parseExactSecretReference(rawValue) === undefined
-    ) {
-      edits.push({
-        offset: node.offset,
-        length: node.length,
-        content: MASKED_JSON_STRING_LITERAL,
-      })
-    }
+    maybeMaskJsoncStringNode(node, segments, edits, extraSecretPointers)
     return
   }
 
-  if (node.type === 'object' && node.children) {
+  const nextDepth = depth + 1
+  if (nextDepth > MAX_CONFIG_NESTING_DEPTH || !node.children) return
+
+  if (node.type === 'object') {
     for (const propertyNode of node.children) {
       const keyNode = propertyNode.children?.[0]
       const valueNode = propertyNode.children?.[1]
-      if (keyNode && valueNode && typeof keyNode.value === 'string') {
-        collectJsoncSecretMaskEdits(
-          valueNode,
-          [...segments, keyNode.value],
-          edits,
-          extraSecretPointers,
-        )
-      }
+      if (!keyNode || !valueNode || typeof keyNode.value !== 'string') continue
+      collectJsoncSecretMaskEdits(
+        valueNode,
+        [...segments, keyNode.value],
+        edits,
+        extraSecretPointers,
+        nextDepth,
+      )
     }
     return
   }
 
-  if (node.type === 'array' && node.children) {
+  if (node.type === 'array') {
     for (const [index, elementNode] of node.children.entries()) {
-      collectJsoncSecretMaskEdits(elementNode, [...segments, index], edits, extraSecretPointers)
+      collectJsoncSecretMaskEdits(
+        elementNode,
+        [...segments, index],
+        edits,
+        extraSecretPointers,
+        nextDepth,
+      )
     }
   }
 }
@@ -622,16 +693,19 @@ export function maskJsoncTextForApi(
   rawJsonc: string,
   extraSecretPointers?: ReadonlySet<string>,
 ): string {
+  if (findJsoncNestingOverflow(rawJsonc, MAX_CONFIG_NESTING_DEPTH) !== undefined) {
+    return MASKED_JSON_STRING_LITERAL
+  }
   const parseErrors: ParseError[] = []
   const rootNode = parseTree(rawJsonc, parseErrors, JSONC_MASK_PARSE_OPTIONS)
   if (!rootNode) return rawJsonc
 
   const edits: Edit[] = []
-  collectJsoncSecretMaskEdits(rootNode, [], edits, extraSecretPointers)
+  collectJsoncSecretMaskEdits(rootNode, [], edits, extraSecretPointers, 0)
   return edits.length > 0 ? applyEdits(rawJsonc, edits) : rawJsonc
 }
 
-function hasSecretReferenceInNode(value: unknown, targetKey: string): boolean {
+function hasSecretReferenceInNode(value: unknown, targetKey: string, depth: number): boolean {
   if (typeof value === 'string') {
     for (const match of value.matchAll(INLINE_PLACEHOLDER_PATTERN)) {
       if (
@@ -643,11 +717,16 @@ function hasSecretReferenceInNode(value: unknown, targetKey: string): boolean {
     }
     return false
   }
+  if (!Array.isArray(value) && !isPlainRecord(value)) return false
+
+  const nextDepth = depth + 1
+  if (nextDepth > MAX_CONFIG_NESTING_DEPTH) return false
   if (Array.isArray(value)) {
-    return value.some((item) => hasSecretReferenceInNode(item, targetKey))
+    return value.some((item) => hasSecretReferenceInNode(item, targetKey, nextDepth))
   }
-  if (!isPlainRecord(value)) return false
-  return Object.values(value).some((nested) => hasSecretReferenceInNode(nested, targetKey))
+  return Object.values(value).some((nested) =>
+    hasSecretReferenceInNode(nested, targetKey, nextDepth),
+  )
 }
 
 /**
@@ -664,7 +743,7 @@ export function findEntryIdsReferencingSecret(
   secretKey: string,
 ): readonly string[] {
   return rawConfig.entries
-    .filter((entry) => hasSecretReferenceInNode(entry.config, secretKey))
+    .filter((entry) => hasSecretReferenceInNode(entry.config, secretKey, 0))
     .map((entry) => entry.id)
 }
 
