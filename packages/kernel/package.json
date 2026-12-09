@@ -8,16 +8,18 @@
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
-    }
+    },
+    "./schemas/elysia.config.schema.json": "./schemas/elysia.config.schema.json"
   },
   "files": [
-    "dist"
+    "dist",
+    "schemas"
   ],
   "engines": {
     "node": ">=24.9.0"
   },
   "scripts": {
-    "build": "tsdown src/index.ts --dts --format esm --clean",
+    "build": "tsdown src/index.ts --dts --format esm --clean && node scripts/generate-schema.mjs",
     "typecheck": "tsc --noEmit"
   },
   "tsdown": {

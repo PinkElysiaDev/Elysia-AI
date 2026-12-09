@@ -253,6 +253,7 @@ describe('JSONC parser, CST locator, and Zod v4 diagnostics', () => {
       'database',
       'webui',
       'agent',
+      'fusion',
       'entries',
     ])
   })

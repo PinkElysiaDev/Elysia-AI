@@ -49,6 +49,30 @@ export type DatabaseDialect = 'sqlite' | 'postgres'
 /** Supported WebUI control-plane authentication modes. */
 export type WebuiAuthMode = 'token' | 'cookie' | 'both'
 
+/** Supported misfire recovery policies under `runtime.scheduler.defaultMisfirePolicy`. */
+export type SchedulerMisfirePolicy = 'skip' | 'catch-up-once'
+
+/** Supported OS sandbox isolation modes under `agent.toolsSecurity.sandbox.mode`. */
+export type AgentSandboxMode = 'off' | 'read-only' | 'workspace-write'
+
+/** Supported MCP transport protocols under `agent.mcp.servers[*].transport`. */
+export type AgentMcpTransportType = 'stdio' | 'streamable_http'
+
+/** Supported MCP connection isolation scopes under `agent.mcp.servers[*].isolation`. */
+export type AgentMcpIsolationMode = 'workspace' | 'per_session'
+
+/** Supported orchestration ownership modes under `fusion.mode`. */
+export type FusionOrchestrationMode = 'standard' | 'delegated'
+
+/** Supported logical conversation routing modes under `fusion.defaultRoutingMode`. */
+export type FusionRoutingMode = 'direct' | 'channel_shared' | 'thread_isolated' | 'channel_per_user'
+
+/** Supported busy-turn handling policies under `fusion.busyPolicy`. */
+export type FusionBusyPolicy = 'followup' | 'steer_or_followup' | 'busy_notice'
+
+/** Supported cross-channel approval notification modes under `fusion.approvalRelay.notifyMode`. */
+export type FusionApprovalNotifyMode = 'channel_card' | 'admin_dm' | 'both'
+
 /** Single segment of a JSON Path (object property name or 0-based array index). */
 export type JsonPathSegment = string | number
 
@@ -100,6 +124,41 @@ export interface RuntimeShutdownConfig {
   readonly hardTimeoutMs: number
 }
 
+/** Command typo fuzzy-suggestion settings under `runtime.fuzzySuggest`. */
+export interface RuntimeFuzzySuggestConfig {
+  readonly enabled?: boolean
+  readonly maxDistance?: number
+}
+
+/** Filter AST compilation guardrails under `runtime.filters`. */
+export interface RuntimeFiltersConfig {
+  readonly allowRegex?: boolean
+  readonly maxDepth?: number
+  readonly maxNodes?: number
+  readonly maxSetSize?: number
+  readonly maxRegexInputLength?: number
+}
+
+/** Unified cross-platform identity settings under `runtime.identity`. */
+export interface RuntimeIdentityConfig {
+  readonly autoProvisionUser?: boolean
+  readonly cacheMaxSize?: number
+  readonly cacheTtlMs?: number
+  readonly bindCodeTtlMs?: number
+}
+
+/** Persistent CAS scheduler settings under `runtime.scheduler`. */
+export interface RuntimeSchedulerConfig {
+  readonly tickIntervalMs?: number
+  readonly defaultTimezone?: string
+  readonly defaultMisfirePolicy?: SchedulerMisfirePolicy
+  readonly maxRetries?: number
+  readonly jobTimeoutMs?: number
+  readonly maxRemindersPerUser?: number
+  readonly leaseTimeoutMs?: number
+  readonly batchSize?: number
+}
+
 /** Global runtime settings (`elysia.config.json#runtime`). */
 export interface RuntimeConfig {
   readonly prefixes: readonly string[]
@@ -111,6 +170,18 @@ export interface RuntimeConfig {
   readonly defaultChannelRouting: DefaultChannelRoutingConfig
   readonly log: RuntimeLogConfig
   readonly shutdown: RuntimeShutdownConfig
+  readonly maxSelfEchoHops?: number
+  readonly echoWindowMs?: number
+  readonly promptDefaultTimeoutMs?: number
+  readonly emitUserErrorFallback?: boolean
+  readonly strictSessionDisposedGuard?: boolean
+  readonly directNeedsPrefix?: boolean
+  readonly fuzzySuggest?: RuntimeFuzzySuggestConfig
+  readonly fallbackLocale?: string
+  readonly i18nOverrides?: Readonly<Record<string, Readonly<Record<string, string>>>>
+  readonly filters?: RuntimeFiltersConfig
+  readonly identity?: RuntimeIdentityConfig
+  readonly scheduler?: RuntimeSchedulerConfig
 }
 
 /** Connection pool sizing parameters under `database.pool`. */
@@ -131,6 +202,8 @@ export interface DatabaseConfig {
 export interface WebuiAuthConfig {
   readonly mode: WebuiAuthMode
   readonly adminToken?: string
+  readonly sessionTtlMs?: number
+  readonly allowObserver?: boolean
 }
 
 /** Optional TLS certificate paths under `webui.tls`. */
@@ -140,13 +213,110 @@ export interface WebuiTlsConfig {
   readonly caPath?: string
 }
 
+/** WebSocket gateway replay and backpressure settings under `webui.ws`. */
+export interface WebuiWsConfig {
+  readonly heartbeatMs?: number
+  readonly replayBufferSize?: number
+  readonly maxBufferedBytes?: number
+  readonly volatileMaxBufferedBytes?: number
+}
+
 /** Control-plane WebUI server configuration (`elysia.config.json#webui`). */
 export interface WebuiConfig {
   readonly enabled: boolean
   readonly host: string
   readonly port: number
+  readonly basePath?: string
   readonly auth: WebuiAuthConfig
   readonly tls?: WebuiTlsConfig
+  readonly trustedProxies?: readonly string[]
+  readonly allowedOrigins?: readonly string[]
+  readonly maxUploadBytes?: number
+  readonly ws?: WebuiWsConfig
+}
+
+/** L1 micro-compaction settings under `agent.microcompact`. */
+export interface AgentMicrocompactConfig {
+  readonly enabled?: boolean
+  readonly keepRecentToolResults?: number
+  readonly inlineCharLimit?: number
+}
+
+/** L2 context compaction settings under `agent.compaction`. */
+export interface AgentCompactionConfig {
+  readonly autoCompactRatio?: number
+  readonly keepTailTurns?: number
+  readonly summaryModelId?: string
+}
+
+/** Long-term memory recall, extraction, and Dream settings under `agent.memory`. */
+export interface AgentMemoryConfig {
+  readonly enabled?: boolean
+  readonly recallMaxItems?: number
+  readonly recallTokenBudget?: number
+  readonly extractionCoalesceMs?: number
+  readonly extractionModelId?: string
+  readonly dreamTriggerCount?: number
+}
+
+/** OS sandbox containment policy under `agent.toolsSecurity.sandbox`. */
+export interface AgentSandboxConfig {
+  readonly mode?: AgentSandboxMode
+  readonly workspaceRoot?: string
+  readonly allowNetwork?: boolean
+  readonly allowEscalationApproval?: boolean
+  readonly deniedPaths?: readonly string[]
+}
+
+/** Tool execution, approval, and sandbox settings under `agent.toolsSecurity`. */
+export interface AgentToolsSecurityConfig {
+  readonly defaultToolTimeoutMs?: number
+  readonly maxParallelToolsPerStep?: number
+  readonly eagerToolSoftLimit?: number
+  readonly approvalTimeoutMs?: number
+  readonly approvalSweepIntervalMs?: number
+  readonly autoApproveLowRiskReadOnly?: boolean
+  readonly sandbox?: AgentSandboxConfig
+}
+
+/** Markdown `SKILL.md` discovery and 428 gate settings under `agent.skills`. */
+export interface AgentSkillsConfig {
+  readonly roots?: readonly string[]
+  readonly indexTokenBudget?: number
+  readonly enforceSkillGate428?: boolean
+}
+
+/** Single declarative MCP server entry under `agent.mcp.servers[i]`. */
+export interface AgentMcpServerConfig {
+  readonly id: string
+  readonly transport: AgentMcpTransportType
+  readonly command?: string
+  readonly args?: readonly string[]
+  readonly env?: Readonly<Record<string, string>>
+  readonly cwd?: string
+  readonly url?: string
+  readonly headers?: Readonly<Record<string, string>>
+  readonly isolation?: AgentMcpIsolationMode
+  readonly deferredTools?: boolean
+  readonly enabled?: boolean
+  readonly timeoutMs?: number
+  readonly allowPrivateNetwork?: boolean
+}
+
+/** MCP subsystem connection and timeout settings under `agent.mcp`. */
+export interface AgentMcpConfig {
+  readonly servers?: readonly AgentMcpServerConfig[]
+  readonly callTimeoutMs?: number
+  readonly maxReconnectAttempts?: number
+}
+
+/** Multi-agent `spawn`/`fork` guardrail settings under `agent.subagents`. */
+export interface AgentSubagentsConfig {
+  readonly enabled?: boolean
+  readonly profileRoots?: readonly string[]
+  readonly maxConcurrent?: number
+  readonly maxDepth?: number
+  readonly defaultMaxSteps?: number
 }
 
 /** Global defaults for the Agent runtime (`elysia.config.json#agent`). */
@@ -156,6 +326,89 @@ export interface AgentGlobalConfig {
   readonly maxConcurrentTurns: number
   readonly defaultTemperature: number
   readonly approvalTimeoutMs: number
+  readonly maxAutoContinuations?: number
+  readonly enableStreamingToolPrefetch?: boolean
+  readonly maxReactiveCompactsPerTurn?: number
+  readonly reactiveCompactMinReclaimRatio?: number
+  readonly maxStopHookRetries?: number
+  readonly llmRequestTimeoutMs?: number
+  readonly llmTransientMaxRetries?: number
+  readonly maxQueuedSessions?: number
+  readonly shutdownGraceMs?: number
+  readonly spillThresholdBytes?: number
+  readonly spillPreviewChars?: number
+  readonly microcompact?: AgentMicrocompactConfig
+  readonly compaction?: AgentCompactionConfig
+  readonly memory?: AgentMemoryConfig
+  readonly defaultToolTimeoutMs?: number
+  readonly maxParallelToolsPerStep?: number
+  readonly eagerToolSoftLimit?: number
+  readonly approvalSweepIntervalMs?: number
+  readonly autoApproveLowRiskReadOnly?: boolean
+  readonly sandbox?: AgentSandboxConfig
+  readonly toolsSecurity?: AgentToolsSecurityConfig
+  readonly skills?: AgentSkillsConfig
+  readonly mcp?: AgentMcpConfig
+  readonly subagents?: AgentSubagentsConfig
+}
+
+/** Wake-up trigger configuration under `fusion.trigger`. */
+export interface FusionTriggerConfig {
+  readonly directAutoReply?: boolean
+  readonly mention?: boolean
+  readonly replyToBot?: boolean
+  readonly nicknames?: readonly string[]
+  readonly prefixes?: readonly string[]
+}
+
+/** Bounded ambient chat buffer configuration under `fusion.ambient`. */
+export interface FusionAmbientConfig {
+  readonly enabled?: boolean
+  readonly maxMessagesPerChannel?: number
+  readonly maxAgeMs?: number
+  readonly maxCharsPerMessage?: number
+  readonly maxTrackedChannels?: number
+}
+
+/** Burst message coalescing configuration under `fusion.coalesce`. */
+export interface FusionCoalesceConfig {
+  readonly enabled?: boolean
+  readonly windowMs?: number
+  readonly maxWaitMs?: number
+}
+
+/** Platform-adaptive streaming output settings under `fusion.streaming`. */
+export interface FusionStreamingConfig {
+  readonly editThrottleMs?: number
+  readonly chunkMaxChars?: number
+  readonly showToolSummary?: boolean
+}
+
+/** Shared channel outbound rate limiting settings under `fusion.rateLimit`. */
+export interface FusionRateLimitConfig {
+  readonly minIntervalMsPerChannel?: number
+  readonly burstSize?: number
+}
+
+/** Cross-channel approval notification relay settings under `fusion.approvalRelay`. */
+export interface FusionApprovalRelayConfig {
+  readonly notifyMode?: FusionApprovalNotifyMode
+  readonly adminDedupWindowMs?: number
+}
+
+/** Optional Bot-Agent fusion orchestration settings (`elysia.config.json#fusion`). */
+export interface FusionConfig {
+  readonly mode?: FusionOrchestrationMode
+  readonly delegatedPlatforms?: readonly string[]
+  readonly defaultRoutingMode?: FusionRoutingMode
+  readonly autoForkOnQuote?: boolean
+  readonly trigger?: FusionTriggerConfig
+  readonly ambient?: FusionAmbientConfig
+  readonly coalesce?: FusionCoalesceConfig
+  readonly busyPolicy?: FusionBusyPolicy
+  readonly streaming?: FusionStreamingConfig
+  readonly rateLimit?: FusionRateLimitConfig
+  readonly approvalRelay?: FusionApprovalRelayConfig
 }
 
 /** Declarative plugin / adapter / provider entry (`elysia.config.json#entries[i]`). */
@@ -178,7 +431,7 @@ export interface ConfigEntry {
   readonly config: Readonly<Record<string, unknown>>
 }
 
-/** Authoritative seven-key root schema for `elysia.config.json`. */
+/** Authoritative root schema for `elysia.config.json` (7 core keys + optional `fusion`). */
 export interface ElysiaRootConfig {
   readonly $schema?: string
   readonly schemaVersion: 1
@@ -186,6 +439,7 @@ export interface ElysiaRootConfig {
   readonly database: DatabaseConfig
   readonly webui: WebuiConfig
   readonly agent: AgentGlobalConfig
+  readonly fusion?: FusionConfig
   readonly entries: readonly ConfigEntry[]
 }
 
