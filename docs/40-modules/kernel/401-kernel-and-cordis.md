@@ -20,7 +20,7 @@
 | **导出/封装的底座服务键** | `ctx.events`、`ctx.logger`、`ctx.reflect`、`ctx.registry`（Cordis 4 大内置底座服务，经 kernel 强类型外观重导出） |
 | **同包伴生业务服务键** | `ctx.config`（详见 [402-config-reconciler.md](./402-config-reconciler.md)）、`ctx.loader`（详见 [403-loader-and-dev-hmr.md](./403-loader-and-dev-hmr.md)） |
 | **允许的外部依赖** | 精确锁定 `"cordis": "4.0.0-rc.12"`（**严禁 `^` / `~`**）、`pino`、`jsonc-parser`、`zod`（v4）、可选 `@opentelemetry/api` |
-| **禁止依赖红线** | **严禁依赖 L1–L6 任何业务包**（包括 `database`、`protocol`、`runtime`、`agent`、`bot-agent`、`webui`）；同时全仓除本包外**严禁任何其他包或插件出现 `import 'cordis'`**（由 ESLint 与 `scripts/check-arch.mjs` 强拦截） |
+| **禁止依赖红线** | **严禁依赖 L1–L6 任何业务包**（包括 `database`、`protocol`、`runtime`、`agent`、`bot-agent`、`webui`）；同时全仓除本包外**严禁任何其他包或插件出现 `import 'cordis'`**（由基于 TS AST 的 `scripts/check-deps.mjs` / `scripts/check-arch.mjs` 强拦截） |
 
 ---
 

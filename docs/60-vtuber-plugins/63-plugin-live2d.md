@@ -6,7 +6,7 @@
 
 ## 一、一句话职责与通俗类比
 
-**一句话职责**：托管跨平台 C++ Live2D 原生渲染窗口进程（`elysia-live2d-executor`，Windows D3D11 / macOS Metal / Linux OpenGL 3.3），将模型加载、不可信模型资源防逃逸校验、表情/动作/换装控制、舞台物理参数、窗口透明置顶/点击穿透以及 **音频驱动口型同步（Lip-Sync）** 封装为可热插拔的 `ctx.live2d` 服务，并按需向 `ctx.commands` 和 `ctx.agent` 暴露标准动作/表情工具。
+**一句话职责**：托管 C++20 Live2D 原生执行器进程（`elysia-live2d-executor`：Windows 已落地 **DirectComposition / D3D11 无边框透明置顶窗口壳**，提供 **`--headless` 诚实无头模式**，支持本地构建期可选 **`-DCUBISM_SDK_PATH`** 注入 Cubism Native SDK，仓库零专有 SDK 提交），将模型加载、不可信模型资源防逃逸校验、表情/动作/换装控制、舞台物理参数、窗口透明置顶/点击穿透与拖窗写回以及 **音频驱动口型同步（Lip-Sync）** 封装为可热插拔的 `ctx.live2d` 服务，并按需向 `ctx.commands` 和 `ctx.agent` 暴露标准动作/表情工具。
 
 **通俗类比**：把它想象成**虚拟主播的“人偶操纵师 + 舞台灯光师”**：
 - `native/live2d-executor` 是**舞台上的提线人偶和渲染幕布**——只管把每一帧漂亮地画在透明窗口上给 OBS 捕获，不操心业务规则；
@@ -19,7 +19,7 @@
 | 维度 | 规范定义 |
 |---|---|
 | **npm 包与路径** | `@elysia-ai/plugin-live2d`（`plugins/plugin-live2d/`，L6） |
-| **原生执行器路径** | `native/live2d-executor/`（依赖 Cubism Native SDK，构建期经 `CUBISM_SDK_PATH` 传入，**严禁将 SDK 二进制入库**） |
+| **原生执行器路径** | `native/live2d-executor/`（Windows 内置 DirectComposition/D3D11 无边框透明窗口壳 + 跨平台 `--headless` 诚实无头桩后端；可选通过本地构建参数 `-DCUBISM_SDK_PATH` 或环境变量 `CUBISM_SDK_PATH` 启用 Cubism Native SDK，**严禁将任何专有 SDK 源码或二进制入库**） |
 | **对外服务键** | `ctx.live2d`（`Live2dService`） |
 | **强依赖（`inject`）** | `['config'] as const`（独立可用，不绑死 B 站或 LLM） |
 | **可选软探测（子插件隔离）** | `audio`（订阅 30Hz `voice` 电平驱动口型同步）、`commands`（注册 `/表情`、`/动作`、`/换装` 管理员指令）、`agent`（注册 `live2d.*` Agent 表达工具）、`webui`（挂载模型/舞台/窗口控制 RPC 与预览 Slot） |
@@ -31,7 +31,7 @@
 
 ### 3.1 执行器 RPC 方法与双向防回声同步
 
-执行器监听 `127.0.0.1:19276`（WS JSON-RPC 2.0 + Bearer 令牌），全部触碰图形设备与模型的 RPC 由 IPC 线程投递到主渲染线程执行（单次超时 5s）：
+执行器监听 `127.0.0.1:19276`（WS JSON-RPC 2.0 + Bearer 令牌；托管模式经子进程环境变量 **`ELYSIA_LIVE2D_TOKEN`** 传递令牌而非命令行参数，同时检测目标端口防陌生进程劫持并支持 `--models-dir` / `--bg-dir` / `--headless`），全部触碰图形设备与模型的 RPC 由 IPC 线程投递到主渲染线程执行（单次超时 5s）：
 
 | 类别 | Method | 参数与语义 |
 |---|---|---|
@@ -53,14 +53,15 @@
    - **致命错误**（清单/`.moc3`/主纹理损坏或越界）：拒绝加载并返回结构化错误；
    - **可容忍诊断**（个别动作/表情/HitArea 缺失）：允许模型正常渲染，并在 `diagnostics[]` 中回报给 WebUI 展示修复提示。
 
-### 3.3 跨平台渲染与窗口能力矩阵
+### 3.3 当前真实渲染实现与跨平台能力矩阵
 
-| 能力 | Windows | macOS | Linux |
+`native/live2d-executor` 坚持**诚实能力声明**——`system.hello` 按实际编译与启动模式如实返回 `backend` 与 `features[]`，绝不虚标未实现的图形管线：
+
+| 平台 / 模式 | 当前真实实现状态 | 窗口与渲染行为 | `system.hello` 能力回报 |
 |---|---|---|---|
-| **图形后端 / Cubism** | D3D11 / `CubismRenderer_D3D11` | Metal / `CubismRenderer_Metal` | OpenGL 3.3 / `CubismRenderer_GL` |
-| **无边框透明窗口** | Win32 + `WS_EX_NOREDIRECTIONBITMAP` + DirectComposition | `NSPanel`（不抢焦点）+ `CAMetalLayer` | X11（32-bit visual + 合成器）/ Wayland alpha surface |
-| **点击穿透** | 按模型包围盒逐帧 `HitTest` | `ignoresMouseEvents` | XShape `set_input_region` / Wayland input region |
-| **能力降级协商** | `system.hello` 返回 `features[]`（如 Wayland 无绝对定位时 WebUI 自动隐藏坐标输入框） | 同左 | 同左 |
+| **Windows（默认桌面模式）** | **已落地**（`win32_d3d11_render_backend.cpp`） | Win32 + `WS_EX_NOREDIRECTIONBITMAP` + **DirectComposition / D3D11** 无边框透明置顶窗口壳，支持透明/纯色预乘清屏帧、置顶、点击穿透（`WS_EX_TRANSPARENT`）、实时 FPS 测量及用户拖窗 `window.moved` 双向回传 | `backend: "d3d11-win32"`，`features: ["transparent", "always-on-top", "click-through", "position", "lip-sync", "stage", "subtitle"]` |
+| **Windows + `-DCUBISM_SDK_PATH`** | **构建期可选钩子**（仓库零专有 SDK 提交） | 本地提供 Live2D Cubism Native SDK（含 `Core/include` 与 `Framework/src`）时以 `ELYSIA_HAS_CUBISM_SDK=1` 接入 Cubism 渲染调用点；未提供 SDK 时窗口壳与全部 RPC/校验/口型状态机照常运行 | `backend: "d3d11-cubism"`，额外追加 `"cubism-sdk"` 能力标识 |
+| **`--headless` 模式 / macOS & Linux** | **已落地诚实无头桩**（`stub_render_backend.cpp`） | 无窗口无头运行，完整执行 `.model3.json` 安全防逃逸校验、表情/动作/舞台/口型状态机与全部 WS JSON-RPC 2.0 协议（用于无桌面服务器、CI 与 E2E 测试）；macOS Metal / Linux OpenGL 3.3 桌面窗口作为后续跨端扩展预留 | `backend: "stub-headless"`，`features: ["headless-stub"]`（前端据此诚实展示无头模式提示，不伪装 GPU 渲染） |
 
 ---
 

@@ -49,7 +49,7 @@
 针对 Koishi `@koishijs/client` 导致整页白屏与全屏遮罩的四大源码根因（详见 [02 · 痛点 5 源码复盘](../../00-overview/02-koishi-pain-points.md)），前端执行四条铁律：
 
 1. **废除一切 `window.location.reload()` 自动强刷**：
-   - 全仓 ESLint 禁止在 WS 回调或数据同步钩子中调用 `location.reload()`；
+   - 严格禁止在 WS 回调或数据同步钩子中调用 `location.reload()`（由前端代码审查与 Playwright E2E-03 零刷新断言持续守护）；
    - WS 断开时，仅在页面顶部滑出一条**高度 32px 的非阻塞重连提示条**（“与控制平面断开，2 秒后重连…”），**当前路由、滚动条位置、配置编辑器光标、过滤器草稿与聊天输入框文字 100% 原地保留**；
    - 重连成功后自动携带 `lastSeq` 与 `serverEpoch` 完成增量补洞（或静默局部合并 `baseline`），顶部横幅自动收回。
 2. **基于 `clientBuildHash` 的显式温和版本更新提示**：

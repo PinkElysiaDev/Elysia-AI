@@ -1,4 +1,4 @@
-# 431 · Agent 主循环、8 相位 TurnMachine 与模型中立 LlmAdapter
+# 431 · Agent 主循环、10 态 `TurnPhase` 状态机与模型中立 LlmAdapter
 
 > **模块定位**：`@elysia-ai/agent` 的推理心脏与模型接入底座，负责把一次“用户提问 → 模型流式思考 → 工具编排 → 审批挂起 → 结果收敛”的完整对话轮次变成可中断、可持久化恢复、可观测、跨模型厂商的确定性状态机。
 
@@ -6,11 +6,11 @@
 
 ## 一、一句话职责与通俗类比
 
-**一句话职责**：`ctx.agent` 的 Turn 执行引擎驱动 **8 相位确定性状态机（TurnMachine）** 与 **持久化收件箱（Durable Inbox）**，并经由模型中立的 `ctx.llm` 适配层对接任意大模型厂商，实现流式思考、提前工具准入、自动续写、超窗自愈与精确 Token 计量。
+**一句话职责**：`ctx.agent` 的 Turn 执行引擎驱动 **10 态 `TurnPhase` 确定性状态机（TurnMachine，7 个运行相位 + 3 个终态）** 与 **持久化收件箱（Durable Inbox）**，并经由模型中立的 `ctx.llm` 适配层对接任意大模型厂商，实现流式思考、提前工具准入、自动续写、超窗自愈与精确 Token 计量。
 
 **通俗类比**：
 可以把一套 Agent 推理内核想象成**一家米其林餐厅的后厨出餐系统**：
-- **8 相位 TurnMachine** 就是标准出餐流水线：接单核验 → 下锅烹制 → 边出菜边摆盘 → 发现缺配菜时去冷库拿料（调工具）→ 遇到昂贵食材先找主厨签字（等审批）→ 装盘验收 → 上菜收尾。任何一步停电或客人退单（`AbortSignal`），系统都知道停在哪一格、怎么安全收口。
+- **10 态 `TurnPhase` TurnMachine** 就是标准出餐流水线：接单核验 → 下锅烹制 → 边出菜边摆盘 → 发现缺配菜时去冷库拿料（调工具）→ 遇到昂贵食材先找主厨签字（等审批）→ 装盘验收 → 上菜收尾（`completed` / `aborted` / `error` 三终态收敛）。任何一步停电或客人退单（`AbortSignal`），系统都知道停在哪一格、怎么安全收口。
 - **Durable Inbox（双队列收件箱）** 就像后厨的**防丢点菜单夹**：普通加菜（`followup`）夹在下一桌顺序做；点单客人或店长喊“别放香菜了”（`steer`）可以插队到下一道工序提醒厨师转向。因为先写进账本（`agent_events`）再干活，后厨重启也不会把客人的单子弄丢。
 - **`ctx.llm`（模型中立适配层）** 就像**万能灶具标准接口**：不管是燃气灶（Anthropic Messages 协议）、电磁炉（OpenAI Responses/Chat 协议）还是本地柴火灶（Ollama），接上统一插头、实现一个 `stream()` 方法就能开火，上层菜谱（TurnMachine）完全不用改一行代码。
 
@@ -25,7 +25,7 @@
 | **暴露服务键** | `ctx.llm`（`LlmService`）、`ctx.agent`（`AgentService`） |
 | **允许强依赖（`inject`）** | `ctx.llm`：`['config']`；`ctx.agent`：`['config', 'db', 'llm']` |
 | **可选能力探测** | 无（纯内核，不探查上层 Bot 或 WebUI 服务） |
-| **绝对依赖红线（红线 4）** | **严禁**直接或间接依赖 `@elysia-ai/protocol`、`@elysia-ai/runtime`、`@elysia-ai/bot-agent` 或 `@elysia-ai/webui`（含 `import type`）。包内严禁出现 QQ、OneBot、Telegram、Guild、Group 等聊天平台词汇。 |
+| **绝对依赖红线（红线 4）** | **严禁**直接或间接依赖 `@elysia-ai/protocol`、`@elysia-ai/runtime`、`@elysia-ai/bot-agent` 或 `@elysia-ai/webui` 等平台层包（含 `import type`），严禁耦合具体聊天平台协议实现；记忆系统与会话路由允许使用平台中立的四维作用域标识（`global` / `guild` / `channel` / `user`，对应 [432-session-log-and-memory.md](./432-session-log-and-memory.md)）与不透明路由标签。 |
 | **可独立运行场景** | CLI 无头脚本、单元测试、自动化 Eval 基准、第三方 Node.js SDK 嵌入——无需启动任何聊天机器人适配器即可跑通完整多轮推理与工具调用闭环。 |
 | **写入属主表** | 独占写入 `agent_sessions`、`agent_events`（见 [数据库表结构 DDL](../../30-data/30-database-schema.md)） |
 
@@ -35,9 +35,9 @@
 
 ## 三、核心概念与工作机制
 
-### 3.1 8 相位 TurnMachine 状态机
+### 3.1 10 态 `TurnPhase` 状态机（7 运行相位 + 3 终态）
 
-一次 Turn（轮次）代表“从接收一条或多条用户输入（含 Inbox 出队），经历 1~N 个模型推理 Step，直至产出最终答复或确定性终结”的完整生命周期。TurnMachine 融合了确定性相位切分与流内并发优化，严格包含 **8 个运行相位**（含终态收敛）：
+一次 Turn（轮次）代表“从接收一条或多条用户输入（含 Inbox 出队），经历 1~N 个模型推理 Step，直至产出最终答复或确定性终结”的完整生命周期。TurnMachine 融合了确定性相位切分与流内并发优化，严格包含 **10 个 snake_case `TurnPhase` 状态**（7 个运行相位 + 3 个终态，与 [13-lifecycle.md](../../10-architecture/13-lifecycle.md) 完全对齐）：
 
 ```mermaid
 stateDiagram-v2
@@ -82,7 +82,7 @@ stateDiagram-v2
 5. **`awaiting_permission`**：存在高危工具命中 G3 审批时，写入 `agent_approvals` 挂起单，派发 `agent/approval-requested`，并将 `agent_sessions.status` 置为 `'waiting_approval'` 等待跨端 CAS 裁决或超时 Fail-Closed。
 6. **`executing_tools`**：按并发调度契约执行工具（只读安全批并行、其余独占串行），回收流内提前启动的句柄，严格透传 `AbortSignal`。
 7. **`aggregating_results`**：**严格按模型原始 `tool_use` 声明顺序**将每个 `tool.result` 写入 `agent_events`（确保日志确定性）；若某工具声明 `stopTurnOnSuccess: true` 且执行成功，直接收敛至 `completed`；否则检查步数预算与 `steer` 队列，进入下一 Step。
-8. **`completed` / `aborted` / `error`（终态）**：记录终态事件、刷新 `agent_sessions.token_usage_json` 与 `status`、派发 `agent/turn-end`（`parallel`），若存在待处理 `followup` 队列则自动拉起下一 Turn。
+8. **`completed`（终态）** / 9. **`aborted`（终态）** / 10. **`error`（终态）**：记录对应终态事件、刷新 `agent_sessions.token_usage_json` 与 `status`、派发 `agent/turn-end`（`parallel`），若存在待处理 `followup` 队列则自动拉起下一 Turn。
 
 ### 3.2 Durable Inbox 双队列（`followup` vs `steer`）
 
@@ -146,7 +146,7 @@ flowchart LR
 
 > 以下全部 TypeScript 契约 100% 遵守 Node ≥ 24.9 `erasableSyntaxOnly: true`（零 `enum`、零装饰器、零构造函数参数属性）。
 
-### 4.1 8 相位状态与 Inbox 契约
+### 4.1 10 态 `TurnPhase` 与 Inbox 契约
 
 ```ts
 import type { Disposable, PageQuery, PageResult } from '@elysia-ai/kernel'
@@ -459,7 +459,7 @@ await this.ctx.effect(async function* () {
 
 ## 七、关键测试验收场景
 
-1. **8 相位完整闭环单测（无平台 Headless）**：仅加载 `kernel` + `database`（SQLite 内存库）+ `agent` + Mock `LlmProvider`，不安装 `protocol` 与 `runtime`，完整跑通 `processing_input → awaiting_model → streaming → scheduling_tools → executing_tools → aggregating_results → completed`，校验事件序列 `seq` 连续无空洞。
+1. **10 态 `TurnPhase` 完整闭环单测（无平台 Headless）**：仅加载 `kernel` + `database`（SQLite 内存库）+ `agent` + Mock `LlmProvider`，不安装 `protocol` 与 `runtime`，完整跑通 `processing_input → awaiting_model → streaming → scheduling_tools → executing_tools → aggregating_results → completed` 及 `aborted` / `error` 收敛路径，校验事件序列 `seq` 连续无空洞。
 2. **Durable Inbox 重启不丢消息**：在 Turn 运行于 `executing_tools` 阶段时入队 1 条 `steer`（发起人）与 1 条 `followup`，随后模拟进程崩溃重启；验证恢复后未核销的 Inbox 条目被准确重放，且普通非发起人用户的 `steer` 被安全拦截。
 3. **流内提前工具准入与顺序提交**：Mock LLM 依次流式输出只读工具 A（耗时 200ms）、只读工具 B（耗时 50ms）、写工具 C；验证 A/B 在流未结束时即并发启动，写工具 C 等流结束后独占执行，且最终写入 `agent_events` 的 `tool.result` 严格为 `A → B → C` 顺序。
 4. **流断流 `assistant.attempt` 隔离验证**：Mock LLM 输出半截文本后抛出网络重置，第二次重试成功；验证 `agent_events` 中保留了 `assistant.attempt`（`ignorable = 1`），而 `deriveMessages()` 投影给模型的消息中完全不含半成品残片。
@@ -472,8 +472,8 @@ await this.ctx.effect(async function* () {
 ## 八、设计权衡与常见误区
 
 ### 设计权衡
-- **为什么选择 8 相位显式状态机，而不是 `while (true)` 递归函数？**
-  简单的 `while (true)` 循环在面对流内提前执行、异步跨端审批挂起（可能挂起几分钟甚至跨越进程重启）、中途 `steer` 插队与 WebUI 实时状态展示时会迅速变成一团布尔标志地狱。显式 8 相位把每个可暂停/可观测的边界具象化，WebUI 只需读当前相位就能准确渲染“思考中 / 等你批准 / 执行工具中”。
+- **为什么选择 10 态 `TurnPhase` 显式状态机，而不是 `while (true)` 递归函数？**
+  简单的 `while (true)` 循环在面对流内提前执行、异步跨端审批挂起（可能挂起几分钟甚至跨越进程重启）、中途 `steer` 插队与 WebUI 实时状态展示时会迅速变成一团布尔标志地狱。显式 10 态 `TurnPhase`（7 运行相位 + 3 终态）把每个可暂停/可观测的边界具象化，WebUI 只需读当前相位就能准确渲染“思考中 / 等你批准 / 执行工具中 / 已完成 / 已中止 / 异常”。
 - **为什么 `LlmProvider` 只要求实现 `stream()` 而不拆分 `complete()`？**
   避免每个模型适配器写两套重复的请求组装、鉴权、错误映射和用量解析代码；`ctx.llm.complete()` 直接消费 `stream()` 聚合成块即可，同时所有中间件只需拦截 `llm/stream` 一个瀑布点。
 

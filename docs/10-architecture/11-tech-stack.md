@@ -17,8 +17,8 @@
 | Web 宿主与通信 | Hono + `@hono/node-server` + `ws` | 现代轻快、原生 Web Standard API，绝不手写 `node:http` 路由与静态托管轮子 |
 | 日志与可观测性 | Pino（薄封装挂接 Cordis `LoggerService` exporter）+ 1000 条环形缓冲 + 可选 OTel | 兼得插件级来源归因、WebUI 实时回放、极致吞吐与标准企业级观测出口 |
 | WebUI 前端 | React 19 + Vite 7 + TanStack Query + Zustand + Tailwind CSS v4 + Radix/Base UI + `motion/react` + `@tanstack/react-virtual` + 自研轻量 `SlotCore` + MCP Apps 沙箱 iframe | 高性能局部刷新、物理克制动效、万级日志/弹幕虚拟滚动、无障碍开箱即用、插件 UI 可控扩展且安全隔离 |
-| 工程工具链 | pnpm 10 workspace + `tsdown` + `vitest` + Biome / ESLint | 严格依赖隔离、极速打包、同构 TS 测试与自动化风格/依赖红线门禁 |
-| 可选原生执行器（`native/`） | C++20 + CMake + `miniaudio` + Cubism Native SDK（构建期注入）+ 本地 WS JSON-RPC 2.0 | 仅实时音视频 / Live2D 垂直套件按需使用；纯无状态进程隔离，普通 IM Bot 用户零编译零安装负担 |
+| 工程工具链 | pnpm 10 workspace + `tsdown` + `vitest` + Biome + TS AST 架构门禁 | 严格依赖隔离、极速打包、同构 TS 测试与自动化风格/6 条依赖红线门禁 |
+| 可选原生执行器（`native/`） | C++20 + CMake + `miniaudio.h` / `stb_vorbis.c` + Win32 DirectComposition/D3D11（含 `--headless` 桩与可选 `-DCUBISM_SDK_PATH`）+ 本地 WS JSON-RPC 2.0 | 仅实时音视频 / Live2D 垂直套件按需使用；纯无状态进程隔离，普通 IM Bot 用户零编译零安装负担 |
 
 ---
 
@@ -251,23 +251,23 @@ Elysia-AI 需要一套经过生产级验证的插件生命周期与依赖注入�
 
 ### 8.2 候选方案对比
 
-| 维度 | npm / yarn workspaces + tsc + Jest | Turborepo + Rollup + ESLint | **pnpm 10 workspace + `tsdown` + `vitest` + Biome / ESLint** |
+| 维度 | npm / yarn workspaces + tsc + Jest | Turborepo + Rollup + ESLint | **pnpm 10 workspace + `tsdown` + `vitest` + Biome + TS AST 架构门禁** |
 |---|---|---|---|
 | **幽灵依赖防护** | 弱（默认扁平提升） | 取决于包管理器 | **极强（pnpm 严格符号链接隔离，未声明即报错）** |
 | **底层补丁支持** | 需额外 `patch-package` | 需额外工具 | **pnpm 原生内置 `pnpm patch` 与 `patchedDependencies`** |
 | **ESM + `.d.ts` 打包速度** | 慢 | 中 | **极快（`tsdown` 基于 Rolldown/Oxc，原生面向纯 ESM 库构建）** |
 | **测试体验** | Jest 对纯 ESM + TS 24 折腾度高 | 需单独配置 | **`vitest` 开箱支持纯 ESM、源码级 TS 与并发隔离测试** |
-| **代码检查与红线门禁** | 慢 | 规则全但速度慢 | **Biome（毫秒级格式化 + 基础 lint）+ 极轻定制 ESLint / 门禁脚本（强校验 6 条依赖红线与禁止语法）** |
+| **代码检查与红线门禁** | 慢 | 规则全但速度慢 | **Biome（`biome.json` 毫秒级格式化 + lint）+ TypeScript Compiler API AST 架构门禁（`scripts/check-deps.mjs` / `scripts/check-arch.mjs`，无 ESLint 依赖）** |
 
 ### 8.3 最终选型
-- **包管理与工作区**：**pnpm 10**（`packageManager: "pnpm@10.0.0"`），利用 `workspace:*` 协议与原生 `patchedDependencies` 管理 `cordis` 最小补丁。
-- **构建器**：**`tsdown`**（统一为 8 个核心包及官方插件输出纯净 ESM 产物与 `.d.ts` 类型声明；开发期依靠 Node 24 原生 type-stripping 直接指向 `.ts` 源码入口）。
-- **测试框架**：**`vitest`**（支持单元测试、SQLite 内存集成测试、Adapter 契约测试与 WebUI 组件测试，详见 [50-testing-and-quality.md](../50-engineering/50-testing-and-quality.md)）。
-- **规范与门禁**：**Biome** 负责格式化与常规静态检查；配合轻量 **ESLint**（针对 `no-restricted-imports` 依赖红线）及仓库级门禁脚本 `scripts/check-arch.mjs`（校验包依赖图无环、禁止越过 kernel 导入 cordis、禁止 `enum`/装饰器、`docs-check` 链接巡检）。
+- **包管理与工作区**：**pnpm 10**（`packageManager: "pnpm@10.34.9"`），利用 `workspace:*` 协议与原生 `patchedDependencies` 管理 `cordis` 最小补丁。
+- **构建器**：**`tsdown`**（统一为 8 个核心包及 14 个官方插件输出纯净 ESM 产物与 `.d.ts` 类型声明；开发期依靠 Node 24 原生 type-stripping 直接指向 `.ts` 源码入口，并由 `scripts/ensure-built.mjs` 保障全新克隆自动构建）。
+- **测试框架**：**`vitest`**（支持单元测试、SQLite/PG 契约集成测试、Adapter 契约测试与 WebUI 组件测试，配合 `@vitest/coverage-v8` 与 Playwright E2E，详见 [50-testing-and-quality.md](../50-engineering/50-testing-and-quality.md)）。
+- **规范与门禁**：全仓统一采用 **Biome**（`biome.json`，执行 `pnpm run lint:format`）负责格式化与常规静态检查，**不引入 ESLint**；跨包架构边界与语法红线由纯 ESM + TypeScript Compiler API AST 门禁脚本 **`scripts/check-deps.mjs`**（含兼容入口 `scripts/check-arch.mjs`，对应 `pnpm run lint:arch`）统一强校验（6 条依赖红线、23 张核心/插件表写入属主、禁止 `enum`/装饰器/参数属性/CJS/通配事件/Zod v4 `.default({})`），配合 `scripts/verify-exports.mjs` 与 `scripts/docs-check.mjs` 构成完整闭环。
 
 ### 8.4 明确代价与应对
-- **代价**：`tsdown` 相对 Rollup 较新；Biome 暂不完全覆盖自定义跨包架构边界规则。
-- **应对**：`tsdown` 仅负责标准的 ESM 库转译与声明生成，不编写复杂私有打包插件，必要时可在 1 小时内替换为 `esbuild + tsc`；架构红线由独立于 linter 的纯 Node 静态门禁脚本（`scripts/check-arch.mjs`）做最终 CI 兜底。
+- **代价**：`tsdown` 相对 Rollup 较新；Biome 不内置自定义跨包架构边界规则。
+- **应对**：`tsdown` 仅负责标准的 ESM 库转译与声明生成，不编写复杂私有打包插件，必要时可在 1 小时内替换为 `esbuild + tsc`；架构红线由独立于 linter 的 TypeScript Compiler API AST 静态门禁脚本（`scripts/check-deps.mjs` / `scripts/check-arch.mjs`）在本地与 CI 流水线强制兜底。
 
 ---
 
@@ -277,10 +277,10 @@ Elysia-AI 需要一套经过生产级验证的插件生命周期与依赖注入�
 
 | 维度 | 选型与约束 | 核心职责与隔离边界 |
 |---|---|---|
-| **跨平台构建基线** | **C++20 + CMake**（共享 `native/common/` IPC 与流式解码基座） | 统一支持 Windows / macOS / Linux 三端一致编译与独立二进制产物分发，与主仓 pnpm TypeScript 构建解耦。 |
-| **双总线音频引擎** | **`miniaudio`**（原生对接 Windows **WASAPI** / macOS **CoreAudio** / Linux **PulseAudio**） | `native/audio-executor` 实现 `music` 与 `voice` 隔离双总线混音、自动语音闪避（Auto-Ducking）与 30Hz 实时 RMS/Peak 电平输出。 |
-| **Live2D 图形渲染** | **Cubism Native SDK**（Windows **D3D11** / macOS **Metal** / Linux **OpenGL 3.3**） | `native/live2d-executor` 负责无边框透明置顶窗口、点击穿透与 60fps 模型渲染；SDK 仅通过构建期环境变量 **`CUBISM_SDK_PATH`** 注入，**严禁将任何 Cubism SDK 源码或二进制提交入库**。 |
-| **进程与安全 IPC 边界** | **本地 WS JSON-RPC 2.0 + `Authorization: Bearer <token>`** | 两个执行器均为**无状态独立子进程**（不直连数据库、不持业务规则），仅监听回环地址 **`127.0.0.1`**（默认端口 `19277` / `19276`）；令牌经 `${secret:...}` 或启动期一次性随机生成，单执行器崩溃仅触发局部重拉与状态重同步，绝不拖垮主进程与常驻 WebUI。 |
+| **跨平台构建基线** | **C++20 + CMake + CTest**（共享 `native/common/` WS JSON-RPC 2.0、路径防逃逸与恒定时间鉴权基座） | 由 `scripts/test-native.mjs` 在临时目录异地构建并跑通 Windows / macOS / Linux 三端 CTest 与 WS 协议 E2E，与主仓 pnpm TypeScript 构建解耦、仓库零构建产物残留。 |
+| **双总线音频引擎** | **`miniaudio.h` + `stb_vorbis.c`**（内置于 `native/third_party/`，对接 Windows WASAPI / macOS CoreAudio / Linux PulseAudio/ALSA，支持 `--null-audio` 无头测试） | `native/audio-executor` 实现 `music` / `voice` 隔离双总线混音、WAV/PCM/MP3/FLAC/OGG Vorbis 多格式本地解码、自动语音闪避与 30Hz 电平输出；`http(s)://` 网络音频流由 Node 侧 `@elysia-ai/plugin-audio` 经 DNS-Pinning SSRF 安全桥下载落盘至受控临时目录后转白名单 `file://` 投喂。 |
+| **Live2D 窗口壳与渲染** | **Win32 DirectComposition / D3D11 透明窗口壳 + `--headless` 诚实无头桩 + 可选 `-DCUBISM_SDK_PATH`** | Windows 已落地无边框透明置顶、点击穿透与拖窗坐标回传窗口壳；非 Windows 平台或显式 `--headless` 下运行无头桩后端并诚实报告能力集；Cubism Native SDK 仅通过本地构建期 `-DCUBISM_SDK_PATH`（或环境变量 `CUBISM_SDK_PATH`）按需注入，**仓库零专有 SDK 源码或二进制提交**。 |
+| **进程与安全 IPC 边界** | **本地 WS JSON-RPC 2.0 + `Authorization: Bearer <token>`（环境变量注入）** | 两个执行器均为**无状态独立子进程**（不直连数据库、不持业务规则），仅监听回环地址 **`127.0.0.1`**（默认端口 `19277` / `19276`，支持 `--port 0` 动态端口）；托管模式通过 `ELYSIA_AUDIO_TOKEN` / `ELYSIA_LIVE2D_TOKEN` 环境变量传递令牌（避免命令行暴露）并校验端口防劫持。 |
 
 ---
 

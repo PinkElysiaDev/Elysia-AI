@@ -422,7 +422,7 @@ await this.ctx.effect(async function* () {
 
 **关联文档**：
 - 上一篇：[434 · SKILL.md 与 428 技能门、MCP 原子交换与子代理系统](./434-skills-mcp-and-subagents.md)
-- Agent 主循环：[431 · Agent 主循环、8 相位 TurnMachine 与模型中立 LlmAdapter](./431-agent-loop-and-llm.md)
+- Agent 主循环：[431 · Agent 主循环、10 态 `TurnPhase` 状态机与模型中立 LlmAdapter](./431-agent-loop-and-llm.md)
 - 会话日志与记忆：[432 · 事件溯源会话日志、崩溃恢复、三级压缩与四维记忆](./432-session-log-and-memory.md)
 - 五闸工具与审批：[433 · 五闸工具管道、异步审批经纪与可选 OS 沙箱](./433-tools-security-and-sandbox.md)
 - 事件与管线约定：[21-events-and-pipeline.md](../../20-conventions/21-events-and-pipeline.md)

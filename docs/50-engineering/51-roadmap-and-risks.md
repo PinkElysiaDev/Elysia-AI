@@ -69,7 +69,7 @@ flowchart LR
 - **核心交付项**：
   1. **`@elysia-ai/protocol` + `@elysia-ai/adapter-onebot`**：落地 Universal 实体、Methods 元表、Element(h) 富消息 AST、Encoder、持久 `ChannelTarget` 与 `ctx.protocol`；实现 OneBot v11 一等适配器（支持反向 WS / 正向 WS / HTTP，开箱对接 NapCat / LLOneBot 等主流 QQ 实现）。
   2. **`@elysia-ai/runtime` 核心**：落地 `ctx.runtime` 入站管线、`InboundSession` 原型焊接 `[Context.filter]`、可配置 `author.isSelf` 防回声策略与 `MAX_DEPTH = 64` 护栏；落地独立 Filter AST 引擎（`ctx.filters`，含空值 `false`、空对象拒绝与大集合 `Set` 编译）；落地 `ctx.commands`（Tokenizer + Zod 参数 + 自动帮助）、`ctx.permissions`（动态等级 + 基础策略表）、`ctx.identity`（跨平台账号映射）与 `ctx.i18n` 基础文案。
-  3. **`@elysia-ai/agent` 最小内核 + 首批 Provider/Tools**：落地 `ctx.llm`（接入 Anthropic Messages 与 OpenAI Responses/Chat 双协议适配器）；落地 `ctx.agent` 的 8 相位 `TurnMachine` 主干、Durable Inbox、Append-Only `agent_events` 落库、`deriveMessages` 投影器、P3 崩溃恢复（补 `TOOL_OUTCOME_UNKNOWN`）；提供 3 个首批内置只读安全工具（当前时间/时区查询、轻量网页摘要抓取、基础群/用户状态查询）。
+  3. **`@elysia-ai/agent` 最小内核 + 首批 Provider/Tools**：落地 `ctx.llm`（接入 Anthropic Messages 与 OpenAI Responses/Chat 双协议适配器）；落地 `ctx.agent` 的 10 态 `TurnPhase` `TurnMachine` 主干、Durable Inbox、Append-Only `agent_events` 落库、`deriveMessages` 投影器、P3 崩溃恢复（补 `TOOL_OUTCOME_UNKNOWN`）；提供首批内置只读安全工具（当前时间/时区查询、轻量网页摘要抓取、基础运行状态查询）。
   4. **`@elysia-ai/bot-agent` 基础融合**：落地 `ctx.fusion`、群聊内存环形旁听缓冲（Ambient Ring Buffer）、连发防抖合批、Per-`ChannelTarget` 单向排队秩与面向传统 IM 的流式分段投递。
 - **验收标准（Exit Criteria）**：
   - 真机 QQ 群接入成功：`/help`、`/status` 等确定性指令 P99 `< 20ms` 响应；

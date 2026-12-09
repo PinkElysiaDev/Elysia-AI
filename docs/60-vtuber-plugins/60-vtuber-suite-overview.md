@@ -24,17 +24,17 @@
 ```mermaid
 flowchart TB
   subgraph NATIVE["native/ · C++20 跨平台原生执行器（仅执行、无状态）"]
-    EX_A["native/audio-executor\n(elysia-audio-executor :19277)\nminiaudio 双总线混音 + 30Hz 电平"]
-    EX_L["native/live2d-executor\n(elysia-live2d-executor :19276)\nCubism SDK · D3D11/Metal/OpenGL"]
+    EX_A["native/audio-executor\n(elysia-audio-executor :19277)\nminiaudio.h + stb_vorbis.c 双总线混音 + 30Hz 电平"]
+    EX_L["native/live2d-executor\n(elysia-live2d-executor :19276)\nWin32 DirectComposition/D3D11 窗口壳 · --headless · 可选 -DCUBISM_SDK_PATH"]
   end
 
   subgraph L6_VTUBER["plugins/ · L6 B 站直播官方插件套件（全部零侵入核心）"]
     P_BILI["@elysia-ai/adapter-bililive\n服务键: ctx.bililive\nopen/hybrid/web 三模 + 直播事件"]
-    P_AUD["@elysia-ai/plugin-audio\n服务键: ctx.audio\n双总线播放/闪避 + 30Hz 电平流"]
-    P_L2D["@elysia-ai/plugin-live2d\n服务键: ctx.live2d\n模型/表情/动作/换装/口型同步"]
+    P_AUD["@elysia-ai/plugin-audio\n服务键: ctx.audio\n双总线播放/闪避 + 30Hz 电平 + SSRF HTTP 音频桥"]
+    P_L2D["@elysia-ai/plugin-live2d\n服务键: ctx.live2d\n模型校验/表情动作/口型同步/窗口联动"]
     P_TTS["@elysia-ai/plugin-tts\n服务键: ctx.tts\n多通道 HTTP/流式合成 + 语音队列"]
-    P_JUK["@elysia-ai/plugin-jukebox\n服务键: ctx.jukebox\n6 音源点歌/歌单/历史/黑名单"]
-    P_STU["@elysia-ai/plugin-live-studio\n服务键: ctx.liveStudio\n即时规则 · 攒批认知 · OBS Overlay · 导播台"]
+    P_JUK["@elysia-ai/plugin-jukebox\n服务键: ctx.jukebox\n6 音源(含自建代理端点)/歌单 CRUD/历史/黑名单"]
+    P_STU["@elysia-ai/plugin-live-studio\n服务键: ctx.liveStudio\n即时规则 · 攒批认知 · 实时 OBS Overlay · 5 大 MCP Apps"]
   end
 
   subgraph CORE["L0–L5 Elysia-AI 核心底座（零修改）"]
@@ -116,8 +116,11 @@ flowchart TB
 
 - 控制台扩展全部运行在 `@elysia-ai/webui-client`（**React 19 + Vite 7 + TanStack Query + Zustand + Tailwind CSS v4 + Base UI/Radix + `motion/react`**）之上；
 - 简单配置与指标面板走 **Zod v4 → JSON Schema + UI Hints**（零前端代码）；
-- 富交互工作区（实时弹幕流、点歌台拖拽队列、Live2D 舞台控制、TTS 试听与 30Hz 音频电平条）走 **`SlotCore` + MCP Apps 沙箱 `iframe`**（详见 [442-frontend-and-extensions.md](../40-modules/webui/442-frontend-and-extensions.md)）；
-- OBS 浏览器源（弹幕/字幕/点歌/状态 4 个 Overlay）由 `plugin-live-studio` 经 **`ctx.webui.registerPublicApp('/overlay', ...)`** 托管为独立 React 19 静态轻页 + 只读令牌自鉴权（对齐 [441-control-plane-and-rpc.md](../40-modules/webui/441-control-plane-and-rpc.md) 的公开/自鉴权渲染端点规范，严守管理端 `/api/ext/<pluginId>` 路由隔离红线并彻底隔离管理会话 Cookie）。
+- 富交互工作区（实时弹幕流、点歌台拖拽队列、Live2D 舞台控制、TTS 试听与 30Hz 音频电平条）由 `plugin-live-studio` 注册为 **5 大 Mode B MCP Apps 沙箱 `iframe`** 配合 `SlotCore` 锚点承载（详见 [442-frontend-and-extensions.md](../40-modules/webui/442-frontend-and-extensions.md)）；
+- OBS 浏览器源（弹幕/字幕/点歌/状态 4 个 Overlay）由 `plugin-live-studio` 经 **`ctx.webui.registerPublicApp('/overlay', ...)`** 托管为轻量 HTML + 同源 `/overlay/client.js`（严格 CSP 零 `'unsafe-inline'` 脚本）+ `/overlay/ws` 只读令牌实时推送（对齐 [441-control-plane-and-rpc.md](../40-modules/webui/441-control-plane-and-rpc.md) 的公开/自鉴权渲染端点规范，严守管理端 `/api/ext/<pluginId>` 路由隔离红线并彻底隔离管理会话 Cookie）；
+- **原生执行器真实实现边界**：
+  - `native/audio-executor` 内置 `native/third_party/{miniaudio.h,stb_vorbis.c}` 实现跨平台 WASAPI / CoreAudio / PulseAudio/ALSA 输出后端、WAV/PCM/MP3/FLAC/OGG Vorbis 多格式本地解码与 `--null-audio` 无头测试后端；`http(s)://` 网络音频不直连于原生 C++ 内，而由 Node 侧 `@elysia-ai/plugin-audio` 经 DNS-Pinning SSRF 安全桥下载落盘至受控临时缓存目录（`data/cache/audio-http/`）再转白名单 `file://` 投喂执行器；
+  - `native/live2d-executor` 在 Windows 上已实现 Win32 DirectComposition / D3D11 无边框透明置顶窗口壳（含点击穿透与拖窗坐标回传），并提供 `--headless` 诚实无头桩后端（非 Windows 平台默认回落并如实汇报能力集）；Cubism Native SDK 仅通过本地构建期可选 `-DCUBISM_SDK_PATH`（或环境变量 `CUBISM_SDK_PATH`）注入，**仓库零专有 SDK 提交**。
 
 ### 4.3 架构红线一致性
 

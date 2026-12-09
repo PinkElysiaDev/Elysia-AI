@@ -174,36 +174,51 @@ describe('Filter AST Engine (ctx.filters)', () => {
 
 ---
 
-## 三、6 道自动化 CI 质量门禁（G1 ~ G6）
+## 三、6 道自动化 CI 质量门禁（G1 ~ G6）与扩展验证流水线
 
-每次 Pull Request 与主干推送都会自动穿过以下 **6 道串并行结合的 CI 门禁**。任何一道红灯即禁止合并，严禁跳过校验强推（`--no-verify`）。
+每次 Pull Request 与主干推送都会由 **`.github/workflows/ci.yml`** 自动穿过以下 **6 道核心质量门禁（G1 ~ G6）** 以及 **真实 PostgreSQL 16 契约、三端原生 C++20、L3 Playwright E2E 与 L4 混沌冒烟**流水线；扩展规模浸泡压测由 **`.github/workflows/nightly-chaos.yml`** 每日定时或手动触发执行。任何一道红灯即禁止合并，严禁跳过校验强推（`--no-verify`）。
 
 ```mermaid
 flowchart LR
-  PR["PR / Push 触发"] --> G1["G1 类型与语法<br/>tsc + biome"]
-  PR --> G2["G2 依赖边界<br/>6 条红线 + 无环"]
-  PR --> G5["G5 文档一致性<br/>docs-check.mjs"]
+  PR["PR / Push 触发\n(.github/workflows/ci.yml)"] --> BUILD["构建全仓 25 包\npnpm run build"]
+  BUILD --> G1["G1 类型与风格\ntypecheck + lint:format"]
+  BUILD --> G2["G2 依赖与红线\nlint:arch (TS AST)"]
+  BUILD --> G5["G5 文档一致性\ncheck:docs (--strict-modules)"]
 
-  G1 --> G3["G3 单元与集成测试<br/>Vitest + 分级覆盖率"]
+  G1 --> G3["G3 单元集成与覆盖率\ntest:ci (Vitest v8)"]
   G2 --> G3
-  G3 --> G4["G4 Schema 与迁移<br/>SQLite + 校验和"]
-  G3 --> G6["G6 构建与烟雾<br/>tsdown + vite + Node24"]
+  G3 --> G4["G4 迁移与双库契约\ntest:db-migrations + test:pg"]
+  G3 --> G6["G6 导出与烟雾\ntest:smoke (Node 24)"]
+
+  BUILD --> E2E["L3 浏览器 E2E\ntest:e2e (Playwright)"]
+  PR --> NATIVE["三端 C++20 原生门禁\ntest:native (CTest + E2E)"]
+  BUILD --> CHAOS["L4 混沌冒烟\nburst-soak / abort-storm / sigkill"]
 
   G4 --> PASS["✅ 允许合并 / 发布"]
   G5 --> PASS
   G6 --> PASS
+  E2E --> PASS
+  NATIVE --> PASS
+  CHAOS --> PASS
 ```
 
-### G1 ~ G6 门禁执行明细表
+### G1 ~ G6 门禁与扩展验证脚本明细表（对齐根 `package.json`）
 
-| 门禁 | 名称 | 执行命令 | 强制校验项（红灯条件） |
-|---|---|---|---|
-| **G1** | **类型与语法门禁** | `pnpm typecheck`<br>（`tsc -b --noEmit`）<br>`pnpm lint:format`<br>（`biome check .`） | ① 全仓通过 TypeScript 5.9 严格检查（`strict`、`noUncheckedIndexedAccess`、`verbatimModuleSyntax`）；<br>② **`erasableSyntaxOnly: true` 强约束**：任何文件出现 TypeScript `enum`、`const enum`、类/参数装饰器、构造函数参数属性立即失败；<br>③ 代码格式与基础静态规则零告警。 |
-| **G2** | **依赖边界门禁** | `node scripts/check-arch.mjs`<br>`pnpm lint:arch`（ESLint） | 100% 静态校验 [12-repo-and-file-structure.md](../10-architecture/12-repo-and-file-structure.md) 中的 **6 条硬依赖红线**：<br>① 除 `packages/kernel` 外严禁引入 `cordis` / `@cordisjs/*`；<br>② 包间依赖图（含 `import type`）严格无环且遵循 L0→L6 方向；<br>③ `@elysia-ai/webui` 严禁硬依赖 `@elysia-ai/database` 且 `inject` 禁含 `'db'`；<br>④ `@elysia-ai/agent` 严禁依赖 `@elysia-ai/protocol` 与 `@elysia-ai/runtime`；<br>⑤ 严禁越过 `"exports"` 白名单导入他包私有内部路径；<br>⑥ 12 张核心表的写操作（`.insertInto` / `.updateTable` / `.deleteFrom`）归属唯一合法属主包。 |
-| **G3** | **单元测试与务实覆盖率门禁** | `pnpm test:ci`<br>（Vitest 单元 + 契约集成） | ① 全部 L1 单元测试与 L2 契约集成测试 100% 通过（0 跳过未说明用例、0 悬空未捕获拒绝）；<br>② 执行**务实分级覆盖率门禁**（拒绝一刀切 100% 形式主义）：<br>• **核心安全与不变量路径 ≥ 90%**（`ctx.filters` 求值与校验、`ctx.permissions` 权限与环路检测、`@elysia-ai/agent` 五闸工具管道与 `guard` 单调否决、`TurnMachine` 与崩溃恢复、`ctx.config` 原子写与脱敏器）；<br>• **一般核心业务逻辑 ≥ 75%**；<br>• 纯静态类型声明、前端展示样板不强制刷覆盖率，由 Playwright E2E 兜底。 |
-| **G4** | **数据库 Schema 与迁移校验门禁** | `pnpm test:db-migrations` | ① 在全新 SQLite 内存库与临时文件库从 `0001` 顺序跑通至最新迁移，验证 12 张核心表、索引、外键与 `CHECK` 约束；<br>② 比对已发布历史迁移文件的 SHA-256 校验和，拦截任何对已发布迁移的篡改；<br>③ 校验 `packages/database/src/schema.ts` Kysely 类型与真实 DDL 列集合一致；<br>④ 主干与 Release 流水线额外在 PostgreSQL 16 容器中跑通同一套迁移与契约测试。 |
-| **G5** | **文档一致性自动校验门禁** | `node scripts/docs-check.mjs`<br>（`pnpm check:docs`） | ① 全仓 `README.md` 与 `docs/**/*.md` 所有相对 Markdown 链接目标文件真实存在；<br>② `docs/40-modules/*/*.md` 全部 19 份子模块页具备规定深度与核心结构；<br>③ 文档内所有 TS 代码块零 `enum`/`const enum`、零 `@Inject(` 装饰器、零构造函数参数属性、零 Zod v4 `.default({})` 陷阱、零 `require.cache`、零 `ctx.on('...*')` 通配符；<br>④ 文档中引用的 `ctx.<key>` 服务键与 12 张表名与权威契约一致；<br>⑤ 零遗留半成品占位词（`TODO`、`TBD`、`FIXME`、`待定`、`待补充`）。 |
-| **G6** | **构建与打包烟雾测试** | `pnpm build`<br>`pnpm test:smoke` | ① `tsdown` 成功构建全部 8 个核心包与官方插件，逐一核验每个包 `package.json` 的 `"exports"` 目标 JS 与 `.d.ts` 文件真实存在；<br>② `vite build` 成功打包 `@elysia-ai/webui-client`，并校验前端产物不含任何 Node 服务端模块引用；<br>③ **Node ≥ 24.9 原生直跑烟雾验证**：直接用 `node` 裸跑未转译的 TS 源码启动最小核心内核（验证原生 type-stripping + `rewriteRelativeImportExtensions` 真实可用），完成健康检查并优雅关机退出码 `0`。 |
+> **全新克隆自动构建保障**：根 `package.json` 注册了 `"pretest": "node scripts/ensure-built.mjs"`，在运行测试前自动核查 `packages/*`、`plugins/*`、`apps/*` 的 `dist/` 产物是否缺失或过期并按需触发 `pnpm run build`，避免全新克隆直接跑测试失败。
+
+| 门禁 / 维度 | 名称 | 根 `package.json` 真实命令 | CI Job / 本地载体 | 强制校验项（红灯条件） |
+|---|---|---|---|---|
+| **G1** | **类型与风格门禁** | `pnpm run typecheck`<br>（`tsc --noEmit && pnpm -r --if-present run typecheck`）<br>`pnpm run lint:format`<br>（`biome check .`） | `ci.yml` → `gates-ts` | ① 全仓通过 TypeScript 5.9 严格检查（`strict`、`noUncheckedIndexedAccess`、`verbatimModuleSyntax`）；<br>② **`erasableSyntaxOnly: true` 强约束**：任何文件出现 TypeScript `enum`、`const enum`、装饰器、构造函数参数属性立即失败；<br>③ Biome（`biome.json`）格式与静态规则零错误、零告警（全仓不使用 ESLint）。 |
+| **G2** | **依赖边界与语法红线门禁** | `pnpm run lint:arch`<br>（`node scripts/check-deps.mjs`，等价于 `pnpm run check:deps` 与薄入口 `node scripts/check-arch.mjs`） | `ci.yml` → `gates-ts` | 基于 **TypeScript Compiler API AST** 扫描全仓（含 `packages/`、`plugins/`、`apps/`、`tests/`、`scripts/`），100% 强制校验 [12-repo-and-file-structure.md](../10-architecture/12-repo-and-file-structure.md) 的 **6 条硬依赖红线**与语法红线：<br>① 除 `packages/kernel` 外严禁引入 `cordis` / `@cordisjs/*`；<br>② 包间依赖图（含 `import type`）严格无环且遵循 L0→L6 方向；<br>③ `@elysia-ai/webui` 严禁硬依赖 `@elysia-ai/database` 且 `inject` 禁含 `'db'`；<br>④ `@elysia-ai/agent` 严禁依赖 `@elysia-ai/protocol` / `@elysia-ai/runtime` 等平台层包；<br>⑤ 严禁越过 `"exports"` 白名单导入他包私有内部路径；<br>⑥ 12 张核心表 + 11 张插件表（共 23 张表）的写操作归属唯一合法属主包；<br>⑦ 禁 `enum` / 装饰器 / 参数属性 / CJS `require` / 通配符事件 / Zod v4 `z.object(...).default({})`。 |
+| **G3** | **单元集成测试与分级覆盖率门禁** | `pnpm run test:ci`<br>（`vitest run --coverage`） | `ci.yml` → `gates-ts`（上传 `coverage-v8` 产物） | ① 全部 L1 单元测试与 L2 契约/生产装配集成测试 100% 通过；<br>② `@vitest/coverage-v8` 在 `vitest.config.ts` 中硬性执行**务实分级覆盖率门禁**：<br>• 全局核心业务底线：lines / statements / functions `≥ 75%`，branches `≥ 65%`；<br>• 核心安全与不变量路径（`permissions`、`agent/tools`、`session/recovery`、`session/projection`、`kernel/config`、`logging/redactor`、`loader/when-evaluator`）：lines / statements / functions `≥ 90%`（`filters`、`turn-machine` 同步锁死逐指标门槛）；<br>• `packages/_test-utils`、`packages/webui-client` 与纯类型文件排除出覆盖率统计，前端由 Playwright E2E 兜底。 |
+| **G4** | **数据库 Schema、迁移与真实 PG16 契约门禁** | `pnpm run test:db-migrations`<br>`pnpm run test:pg` | `ci.yml` → `gates-ts` + `postgres-contract`<br>本地：`docker-compose.test.yml` | ① `test:db-migrations` 跑通 SQLite 全量迁移、SHA-256 防篡改、WAL 并发读写与双库契约；<br>② `test:pg` 在 `ci.yml` 的 `postgres:16-alpine` 服务容器（或本地 `docker compose -f docker-compose.test.yml up -d --wait` 暴露端口 `55432` + `ELYSIA_TEST_PG_URL`）下以 **0 跳过**实跑全套 23 表真实 PostgreSQL 16 迁移与事务契约。 |
+| **G5** | **文档一致性自动校验门禁** | `pnpm run check:docs`<br>（`node scripts/docs-check.mjs --strict-modules`） | `ci.yml` → `gates-ts` | ① 全仓 44 份文档所有相对 Markdown 链接零断链；<br>② `docs/40-modules/*/*.md` 全部 19/19 份子模块页深度与核心结构达标；<br>③ 文档内 TS 代码块零 `enum` / `@Inject(` / 构造函数参数属性 / Zod v4 `.default({})` / `require.cache` / `ctx.on('...*')`；<br>④ 15/15 核心业务服务键与 12/12 核心表名完整覆盖、零非法别名；<br>⑤ 零遗留半成品占位词（`TODO`、`TBD`、`FIXME`、`待定`、`待补充`）。 |
+| **G6** | **构建、导出完整性与 Node 24 烟雾门禁** | `pnpm run build`<br>`pnpm run test:smoke`<br>（`node scripts/verify-exports.mjs && vitest run packages/kernel/test/smoke.test.ts`） | `ci.yml` → `gates-ts` | ① `pnpm run build` 成功构建全部 25 个 Workspace 包（`tsdown` ESM + `.d.ts` 与 `webui-client` Vite 7 静态资产）；<br>② `scripts/verify-exports.mjs` 逐包核验 `package.json#exports` 目标文件存在，且 `packages/webui-client/dist` 零 Node 内置模块引用泄漏；<br>③ **Node ≥ 24.9 原生直跑烟雾**：直接运行未转译 TS 内核完成健康检查并优雅关机退出码 `0`。 |
+| **L3 E2E** | **WebUI 浏览器端到端与 MCP Apps 沙箱门禁** | `pnpm run test:e2e`<br>（`playwright test`） | `ci.yml` → `e2e-webui`（真 Chromium） | 在真实无头 Chromium 中启动构建后前端与真实 `@elysia-ai/webui` 后端，端到端验收 E2E-01（50 条 Filter Rule Builder）、E2E-02（Dry-Run 实时高亮）、E2E-03（WS 断连重连保草稿无刷新）及 MCP Apps `iframe` 严格沙箱隔离。 |
+| **Native** | **三端 C++20 原生构建与协议 E2E 门禁** | `pnpm run test:native`<br>（`node scripts/test-native.mjs`） | `ci.yml` → `native-cpp`（`ubuntu-latest` / `windows-latest` / `macos-latest`） | 在 `os.tmpdir()` 临时目录执行异地 CMake Release 编译（仓库零构建产物残留），跑通 CTest 双单元套件（`elysia_audio_unit_tests`、`elysia_live2d_unit_tests`）及两套二进制 WS JSON-RPC 2.0 `protocol.e2e.mjs` 实测后自动清理临时目录。 |
+| **L4 Chaos** | **压力与混沌韧性演练** | `node tests/chaos/burst-soak.mjs --json`<br>`node tests/chaos/abort-storm.mjs --json`<br>`node tests/chaos/sigkill-recovery.mjs --json` | `ci.yml` → `chaos-smoke`<br>`nightly-chaos.yml` → `extended-chaos-soak` | PR 流水线跑 CI 规模冒烟校验 WAL 并发、并发中止与真实 OS `SIGKILL` 恢复；Nightly 流水线按扩展参数（如 `--groups 100 --messages-per-group 50`、`--turns 60`、`--sessions 10`）执行高强度浸泡压测并归档 JSON 指标报告。 |
+
+> **本地便捷组合命令**：`pnpm run check` 一键顺序执行 `typecheck && lint && test && check:deps && check:docs`；本地验证真实 PostgreSQL 16 契约时可执行 `docker compose -f docker-compose.test.yml up -d --wait`，设置 `ELYSIA_TEST_PG_URL="postgres://elysia:elysia_test@127.0.0.1:55432/elysia_test"` 后运行 `pnpm run test:pg`。
 
 ---
 

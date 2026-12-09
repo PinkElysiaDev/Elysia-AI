@@ -38,7 +38,7 @@ flowchart TB
   end
 
   subgraph L3["L3 · 纯智能体内核 (Agent Core · 无聊天平台依赖)"]
-    AGENT["@elysia-ai/agent<br/>ctx.llm · ctx.agent<br/>Event-Sourced Session · 8 相位 Turn 循环<br/>工具五闸管道 · 记忆与上下文压缩"]
+    AGENT["@elysia-ai/agent<br/>ctx.llm · ctx.agent<br/>Event-Sourced Session · 10 态 TurnPhase<br/>工具五闸管道 · 记忆与上下文压缩"]
   end
 
   subgraph L2["L2 · 机器人运行时 (Bot Runtime)"]
@@ -122,7 +122,7 @@ Elysia-AI 业务核心服务 (15)
 │   └── ctx.scheduler    持久化定时任务（cron / 一次性延迟）与幂等调度器
 ├── L3 (@elysia-ai/agent)
 │   ├── ctx.llm          提供商中立的模型适配器注册表、统一内容块流与 token 计量
-│   └── ctx.agent        Event-Sourced 会话管理、8 相位 Turn 循环、工具五闸管道、记忆与压缩
+│   └── ctx.agent        Event-Sourced 会话管理、10 态 TurnPhase 状态机、工具五闸管道、记忆与压缩
 ├── L4 (@elysia-ai/bot-agent)
 │   └── ctx.fusion       Bot×Agent 融合中枢（旁听缓冲、Command↔Tool 桥、StreamHub、跨端审批）
 └── L5 (@elysia-ai/webui)

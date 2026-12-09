@@ -290,7 +290,7 @@ pnpm.cmd run build
   - `packages/agent/test/recovery.test.ts`（悬空 `tool.call` 补 `TOOL_OUTCOME_UNKNOWN`、连续跑 2 次完全幂等、过期审批收敛 `expired`）
   - `packages/agent/test/event-store-and-llm.test.ts`（Per-Session 并发写无 `seq` 冲突、深冻结防篡改、4 桶 Token 互斥统计）
 
-##### Unit `W2-3` · `@elysia-ai/agent` 8 相位 TurnMachine 主干、Durable Inbox 与最小工具执行
+##### Unit `W2-3` · `@elysia-ai/agent` 10 态 `TurnPhase` TurnMachine 主干、Durable Inbox 与最小工具执行
 
 - **文件所有权（独占）**：
   - `packages/agent/src/loop/types.ts`（`TurnPhase` 10 态常量、`SubmitTurnInput`、`TurnHandle`、`InboxMode`、`AgentEventMap` 11 个事件类型声明）
@@ -298,7 +298,7 @@ pnpm.cmd run build
   - `packages/agent/src/tools/types.ts`（`ToolRiskLevel`、`ToolApprovalPolicy`、`ToolGuardAction`、`ToolEntry`、`ToolExecutionContext`、`ToolExecutionResult`）
   - `packages/agent/src/tools/registry.ts`（Zod 工具注册表、`z.toJSONSchema()` 投影、按 `ctx.effect` 自动反注册）
   - `packages/agent/src/tools/pipeline-basic.ts`（M2 最小工具执行器：G1 Zod 校验 + `resolveInput` 深冻结 + G2 `tools/pre-execute` 瀑布 + 单调否决初版守卫 + G4 超时与 `AbortSignal` + G5 保序汇总；M4 在 `pipeline.ts` 扩展审批/沙箱/Spill）
-  - `packages/agent/src/loop/turn-machine.ts`（8 相位 `TurnMachine`：`processing_input → awaiting_model → streaming → scheduling_tools → executing_tools → aggregating_results → completed/aborted/error`、`finishReason='length'` 自动续写、`assistant.attempt` 失败留痕、`AbortSignal` 在任意相位收敛并补齐在途工具合成结果）
+  - `packages/agent/src/loop/turn-machine.ts`（10 态 `TurnPhase` `TurnMachine`：`processing_input → awaiting_model → streaming → scheduling_tools → awaiting_permission → executing_tools → aggregating_results → completed/aborted/error`、`finishReason='length'` 自动续写、`assistant.attempt` 失败留痕、`AbortSignal` 在任意相位收敛并补齐在途工具合成结果）
   - `packages/agent/src/loop/service.ts`（`AgentService` / `ctx.agent`：会话工厂、`submitTurn`、`cancelTurn`、`registerTool`、`getThread`、启动自动运行崩溃恢复）
   - `packages/agent/src/index.ts`
 - **必写测试**：

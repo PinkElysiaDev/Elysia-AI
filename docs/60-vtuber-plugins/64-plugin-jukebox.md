@@ -30,14 +30,15 @@
 
 ## 三、核心机制：音源解析安全、队列状态机与空闲轮播
 
-### 3.1 六大音源与 SSRF / 凭据防护
+### 3.1 六大音源、自建代理端点与 SSRF / 凭据防护
 
-- **支持音源**：`netease`（网易云）、`qqmusic`（QQ 音乐）、`bilibili`（B 站视频/音频）、`kugou`（酷狗）、`kuwo`（酷我）、`local`（白名单本地目录）；
-- **音源凭据安全**：会员 Cookie 全部经 `${secret:...}` 注入，RPC 返回配置时统一掩码；修改配置时采用**反掩码外泄校验**（若提交值仍为占位掩码且目标上游域名变更，直接拒绝覆盖，防止攻击者诱导后端把旧 Cookie 发往恶意主机）；
-- **链接识别 SSRF 防护（`suggest` / URL 解析）**：仅允许匹配各音源官方域名白名单的 `https://` URL，禁止解析内网/回环 IP（`127.0.0.0/8`、`10.0.0.0/8`、`169.254.0.0/16`、`::1` 等）与非 HTTP(S) Scheme，重定向目标同样二次校验；
-- **双重黑名单检查**：
+- **支持音源（6 类）**：`netease`（网易云）、`qqmusic`（QQ 音乐）、`bilibili`（B 站视频/音频，内置标准 **WBI 请求签名** `mixinKey` 置换 + `wts` + MD5 `w_rid`）、`kugou`（酷狗）、`kuwo`（酷我）、`local`（白名单本地目录）；
+- **自建 HTTPS 代理端点支持**：针对部分在线音乐平台上游风控或加密签名接口，配置提供按音源覆写基址的 **`endpoints` / `sourceEndpoints`**（支持网易云、QQ 音乐、B 站、酷狗、酷我 5 个在线音源独立指向自托管 HTTPS 代理网关）；所有自定义端点同样强制要求 `https://` 并走统一的 DNS-Pinning SSRF 校验；
+- **音源凭据安全**：会员 Cookie 强制经 `${secret:...}` 或 `${env:...}` 注入（**直接写入明文 Cookie 时直接拒绝并抛 `RUNTIME_JUKEBOX_PLAINTEXT_SECRET_FORBIDDEN`**），RPC 返回配置时统一掩码；修改配置时采用**反掩码外泄校验**（若提交值仍为占位掩码且目标上游域名变更，直接拒绝覆盖，防止攻击者诱导后端把旧 Cookie 发往恶意主机）；
+- **链接识别与 DNS-Pinning SSRF 防护**：统一委托 `@elysia-ai/kernel` `fetchWithPinnedSsrfGuard` 与精确官方域名白名单（拒绝宽泛共享 CDN 通配域名如 `.akamaized.net`，仅精确放行 B 站官方镜像主机名），禁止解析内网/回环/云元数据 IP 与非 HTTPS Scheme，重定向目标逐跳二次校验；
+- **双重黑名单与规范化防绕过**：关键词匹配前先剥离零宽字符并做大小写规范化；
   1. 解析前：用原始输入关键词匹配 `jukebox__blocks`（拦截违禁关键词）；
-  2. 解析后：用真实 `source + songId + title + artist` 再查一次，彻底杜绝“用网易云数字 ID 绕过歌名黑名单”。
+  2. 解析后：用真实 `source + songId + title + artist` 再查一次，彻底杜绝“用数字 ID 或零宽字符绕过歌名黑名单”。
 
 ### 3.2 队列调度、空闲垫场与重启恢复
 
@@ -53,16 +54,17 @@ flowchart LR
 
 - **重启恢复一致性**：进程重启加载 `jukebox__queue` 时，先将残留的 `state = 'playing'` 条目归档至 `jukebox__play_history`（`status = 'interrupted'`, `reason = 'restart'`），其余 `pending` 项按 `position` 恢复；
 - **单首歌上限保护**：支持配置 `maxDurationSec`（默认 `600s`），超长曲目可在入队时拒绝或在播至上限时由定时器优雅切歌（`reason = 'maxDuration'`）；
-- **Now-Playing 原子导出**：采用 `.tmp` → `rename` 原子替换 `data/jukebox/now-playing.txt` 与 `now-playing.json`，防止 OBS 读到半截空文本闪烁。
+- **Now-Playing 原子导出**：导出前清洗标题与用户名中的换行与控制字符（防 OBS 文本源注入），并采用 `.tmp` → `rename` 原子替换 `data/jukebox/now-playing.txt` 与 `now-playing.json`，防止 OBS 读到半截空文本闪烁。
 
 ### 3.3 标准指令集（同步投影为 Agent 工具）
 
 | 指令 | 权限能力点 | `exposeAsTool` | 说明 |
 |---|---|---|---|
 | `/点歌 <关键词或链接>` | `jukebox.request` | `true`（`jukebox.request_song`） | 搜索并入队；普通观众受单人队列上限与冷却限制 |
-| `/切歌` | `jukebox.skip`（点歌本人或房管/主播） | `true`（`jukebox.skip_current`） | 跳过当前播放曲目 |
-| `/撤回点歌` | `jukebox.cancel_own` | `true` | 撤回自己最近点播且未播放的歌曲 |
+| `/切歌` | `jukebox.skip`（点歌本人或房管/主播） | `true`（`jukebox.skip_current`） | 跳过当前播放曲目（非本人/管理员参与投票切歌） |
+| `/撤回点歌` | `jukebox.cancel_own` | `true`（`jukebox.cancel_own_song`） | 撤回自己最近点播且未播放的歌曲 |
 | `/队列` / `/当前播放` | 公开只读 | `true`（`jukebox.get_queue`） | 查看当前播放与待播列表 |
+| `/歌单 <创建\|添加\|删除\|列表\|启用\|停用>` | `jukebox.manage`（管理员） | `true`（`jukebox.manage_playlist`） | 完整管理普通/空闲歌单 CRUD 与曲目编排（同步对应 `jukebox__playlists` / `jukebox__playlist_items`） |
 | `/拉黑歌曲 <关键词或ID>` | `jukebox.manage`（管理员） | `false`（仅管理） | 新增黑名单并自动剔除队列中的命中项 |
 
 ---
@@ -97,11 +99,23 @@ export const JukeboxPluginConfig = z.object({
   localMusicDir: z.string().default('data/music'),
   guardPriorityEnabled: z.boolean().default(true),
   paidCutInMinFen: z.number().int().min(0).default(1000),
+  /** 可选在线音源上游/自建 HTTPS 代理端点覆写（仍强制执行 DNS-Pinning SSRF 校验） */
+  endpoints: z
+    .object({
+      netease: z.string().optional(),
+      qqmusic: z.string().optional(),
+      bilibili: z.string().optional(),
+      kugou: z.string().optional(),
+      kuwo: z.string().optional(),
+    })
+    .prefault({}),
   sourceSecrets: z
     .object({
       neteaseCookie: z.string().optional().meta({ secret: true }),
       qqmusicCookie: z.string().optional().meta({ secret: true }),
       bilibiliCookie: z.string().optional().meta({ secret: true }),
+      kugouCookie: z.string().optional().meta({ secret: true }),
+      kuwoCookie: z.string().optional().meta({ secret: true }),
     })
     .prefault({}),
 })

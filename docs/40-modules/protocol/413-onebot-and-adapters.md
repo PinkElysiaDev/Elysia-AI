@@ -394,7 +394,7 @@ export const OneBotConfigSchema = z.object({
       host: z.string().default('127.0.0.1'),
       port: z.number().int().min(1).max(65535).default(8080),
       path: z.string().default('/onebot/v11/ws'),
-      /** true 时尝试通过 ctx.get('webui', true) 复用 WebUI Hono WS 路由 */
+      /** true 时尝试通过 ctx.get('webui', true) 调用 ctx.webui.registerPublicApp('/public/adapter-onebot', ...) 共端口挂载 */
       mountOnWebui: z.boolean().default(false),
     })
     .optional(),

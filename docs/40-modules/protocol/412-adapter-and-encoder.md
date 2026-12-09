@@ -23,7 +23,7 @@
 | **所属 npm 包** | `@elysia-ai/protocol`（主入口 `packages/protocol/src/index.ts`）与 `@elysia-ai/protocol/satori`（内置子入口 `packages/protocol/src/satori/index.ts`，层级：**L1**） |
 | **核心服务键** | `ctx.protocol`（`ProtocolService`，`static readonly provide = 'protocol' as const`） |
 | **强依赖** | 仅强依赖 `@elysia-ai/kernel`（L0，使用 `Service`、`Context`、`ctx.effect`、`ctx.logger`、`ElysiaError`） |
-| **可选软探测** | Satori Server 与 `internal:` 媒体路由在需要暴露 HTTP/WS 时，既支持独立端口监听，也支持通过 `ctx.get('webui', true)` 可选挂载到常驻 Hono 宿主（**严禁把 `webui` 写进 `inject` 或 `dependencies`**） |
+| **可选软探测** | 需对外暴露 HTTP/WS 端点的适配器（如 `@elysia-ai/adapter-satori`、`adapter-onebot`、`adapter-telegram`、`adapter-lark`）默认支持独立端口监听；当 `mountOnWebui: true` 时，通过 `ctx.get('webui', true)` 可选探测并调用 **`ctx.webui.registerPublicApp('/public/<pluginId>', subApp, { pluginId, onUpgrade? })`**（例如 `/public/adapter-satori`、`/public/adapter-onebot`、`/public/adapter-telegram`、`/public/adapter-lark`）与常驻 Hono 宿主共端口挂载（自动隔离管理员 Cookie、插件卸载原子摘除，若 `ctx.webui` 不可用则自动降级为独立监听；**严禁把 `webui` 写进 `inject` 或 `dependencies`**） |
 | **严禁依赖** | 严禁依赖 `@elysia-ai/database`、`@elysia-ai/runtime`、`@elysia-ai/agent`、`cordis`（红线 1、红线 2） |
 | **L1/L2 零环路与单一派发点说明** | `MessageEncoder.send()` 是全仓 `runtime/before-send`（`waterfall`）与 `runtime/after-send`（`emit`）的**唯一派发点**。`SendOptions` 接收可选 `filterContext?: object`：当由 `@elysia-ai/runtime`（L2）的 `ctx.runtime.send()` 调用时，L2 构造带 `[Context.filter]` 焊接的 `OutboundFilterContext` 并通过 `options.filterContext` 透传进来作为事件 `thisArg`，从而同时满足按频道/会话作用域过滤与**零重复派发**；出站上下文 DTO（`SendOptions`、`OutboundSendContext`、`OutboundSentRecord`、`SendOutcome`）定义并导出自 `@elysia-ai/protocol`，严格保持 **L1 → L2 单向无环**。 |
 
@@ -869,9 +869,9 @@ export abstract class MessageEncoder {
 
 ---
 
-### 4.4 Satori v1 双向联邦桥（`@elysia-ai/protocol/satori`）
+### 4.4 Satori v1 双向联邦桥（`@elysia-ai/protocol/satori` 与 `@elysia-ai/adapter-satori`）
 
-Satori 联邦核心内置于 `@elysia-ai/protocol/satori` 子入口（同时可由轻量插件 `@elysia-ai/adapter-satori` 包装，方便在 `elysia.config.json` 的 `entries` 中按插件方式独立启停）。
+Satori v1 联邦核心引擎（`SatoriServer`、`SatoriClientAdapter`、`SatoriOpcode` 与 `proxyUrls` SSRF 校验器）内置于 **`@elysia-ai/protocol/satori`** 子入口；官方 L6 包装插件 **`@elysia-ai/adapter-satori`**（单一主入口 `"."`，不拆分子路径导出）以 `mode: 'client' | 'server' | 'both'` 统一封装其配置、密钥解析与生命周期，方便用户在 `elysia.config.json` 的 `entries` 中按插件独立启停，并支持 `server.mountOnWebui: true` 经 `ctx.webui.registerPublicApp('/public/adapter-satori', ...)` 共端口复用常驻 WebUI 宿主（含 `onUpgrade` 接管 WebSocket 事件流）。
 
 #### 1. Satori Server 契约
 
@@ -923,29 +923,48 @@ Satori 联邦核心内置于 `@elysia-ai/protocol/satori` 子入口（同时可�
 
 ### 5.1 同步 Zod 配置 Schema（敏感字段必标 `secret: true`）
 
+`@elysia-ai/adapter-satori` 通过单一主入口导出三模配置契约（`server` / `client` 均使用 Zod v4 `.prefault({})`）：
+
 ```ts
 import { z } from 'zod'
 
+export const SatoriAdapterMode = {
+  CLIENT: 'client',
+  SERVER: 'server',
+  BOTH: 'both',
+} as const
+
+export type SatoriAdapterMode = (typeof SatoriAdapterMode)[keyof typeof SatoriAdapterMode]
+
 export const SatoriServerConfigSchema = z.object({
-  host: z.string().default('127.0.0.1'),
-  port: z.number().int().min(1).max(65535).default(5500),
-  basePath: z.string().default('/satori'),
-  /** 可选：挂载到常驻 WebUI Hono 宿主（true 时忽略独立 host/port） */
+  host: z.string().min(1).default('127.0.0.1'),
+  port: z.number().int().min(0).max(65535).default(5500),
+  /** 默认空串直接暴露 /v1/*；按需可自定义前缀如 "/satori" */
+  basePath: z.string().default(''),
+  /** true 时通过 ctx.get('webui', true) 调用 ctx.webui.registerPublicApp('/public/adapter-satori', ...) 共端口挂载 */
   mountOnWebui: z.boolean().default(false),
-  token: z.string().min(16).meta({ secret: true }),
-  replayWindowMs: z.number().int().min(10_000).max(1_800_000).default(300_000),
-  maxBufferedEvents: z.number().int().min(100).max(50_000).default(5_000),
-  proxyUrlAllowlist: z.array(z.string().url()).default([]),
+  token: z.string().trim().min(16).optional().meta({ secret: true }),
+  replayWindowMs: z.number().int().min(1_000).max(1_800_000).default(300_000),
+  maxBufferedEvents: z.number().int().min(1).max(50_000).default(5_000),
+  proxyUrlAllowlist: z.array(z.url()).default([]),
   maxProxyBytes: z.number().int().min(1024).default(32 * 1024 * 1024),
+  proxyTimeoutMs: z.number().int().min(500).default(15_000),
 })
 
 export const SatoriClientConfigSchema = z.object({
-  endpoint: z.string().url(),
-  token: z.string().min(1).meta({ secret: true }),
+  endpoint: z.url().optional(),
+  token: z.string().trim().min(16).optional().meta({ secret: true }),
   /** 可选平台前缀隔离，防止与本地直连适配器撞号 */
-  platformPrefix: z.string().max(32).optional(),
-  heartbeatIntervalMs: z.number().int().min(5_000).default(15_000),
-  requestTimeoutMs: z.number().int().min(1_000).default(15_000),
+  platformPrefix: z.string().min(1).max(32).optional(),
+  heartbeatIntervalMs: z.number().int().min(1_000).default(15_000),
+  heartbeatTimeoutMs: z.number().int().min(500).default(10_000),
+  requestTimeoutMs: z.number().int().min(500).default(15_000),
+})
+
+export const SatoriAdapterConfigSchema = z.object({
+  mode: z.enum(['client', 'server', 'both']).default('client'),
+  server: SatoriServerConfigSchema.prefault({}),
+  client: SatoriClientConfigSchema.prefault({}),
 })
 ```
 
@@ -956,28 +975,35 @@ export const SatoriClientConfigSchema = z.object({
   "entries": [
     {
       "id": "satori-server-main",
-      "plugin": "@elysia-ai/adapter-satori/server",
+      "plugin": "@elysia-ai/adapter-satori",
       "enabled": true,
       "group": "federation",
       "config": {
-        "host": "127.0.0.1",
-        "port": 5500,
-        "basePath": "/satori",
-        "token": "${secret:satori.server_token}",
-        "replayWindowMs": 300000,
-        "maxBufferedEvents": 5000,
-        "proxyUrlAllowlist": ["https://gchat.qpic.cn/", "https://cdn.discordapp.com/"]
+        "mode": "server",
+        "server": {
+          "host": "127.0.0.1",
+          "port": 5500,
+          "basePath": "",
+          "mountOnWebui": false,
+          "token": "${secret:satori.server_token}",
+          "replayWindowMs": 300000,
+          "maxBufferedEvents": 5000,
+          "proxyUrlAllowlist": ["https://gchat.qpic.cn/", "https://cdn.discordapp.com/"]
+        }
       }
     },
     {
       "id": "satori-client-community-bridge",
-      "plugin": "@elysia-ai/adapter-satori/client",
+      "plugin": "@elysia-ai/adapter-satori",
       "enabled": true,
       "group": "adapters",
       "config": {
-        "endpoint": "http://127.0.0.1:5501/satori",
-        "token": "${env:EXTERNAL_SATORI_TOKEN}",
-        "requestTimeoutMs": 15000
+        "mode": "client",
+        "client": {
+          "endpoint": "http://127.0.0.1:5501",
+          "token": "${env:EXTERNAL_SATORI_TOKEN}",
+          "requestTimeoutMs": 15000
+        }
       }
     }
   ]

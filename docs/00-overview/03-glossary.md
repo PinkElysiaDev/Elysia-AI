@@ -62,7 +62,7 @@
 | 规范英文 / 代码标识 | 中文规范名 | 大白话解释 | 权威归属文档 |
 |---|---|---|---|
 | `AgentSession` (`agent_sessions`) | 持久智能体会话 | 存储在数据库中的长生命周期对话上下文（区别于瞬时 `InboundSession`），可跨多条聊天消息、跨进程重启甚至跨平台持续推进。 | [30-数据库表结构](../30-data/30-database-schema.md) |
-| `TurnMachine` (`@elysia-ai/agent`, `ctx.agent`) | 八相位回合状态机 | 驱动一次完整 Agent 推理回合的确定性有限状态机，严密管控输入组装、模型调用、工具审批、重试降级与收尾落盘。 | [10-总体系统架构](../10-architecture/10-system-architecture.md) |
+| `TurnMachine` (`@elysia-ai/agent`, `ctx.agent`) | 10 态 `TurnPhase` 回合状态机 | 驱动一次完整 Agent 推理回合的确定性有限状态机（7 个运行相位 + 3 个终态），严密管控输入组装、模型调用、工具审批、重试降级与收尾落盘。 | [10-总体系统架构](../10-architecture/10-system-architecture.md) |
 | `Turn` | 推理回合 | 一次由用户或系统事件触发的完整目标响应周期（从收到合并后的触发请求开始，到向外部交付最终答复或终止为止），内部可包含 1 到 N 个 `Step`。 | [40-子模块分页总索引](../40-modules/40-index.md) |
 | `Step` | 执行步 | 单个 `Turn` 内部的一次原子迭代：通常对应“调用一次 LLM 生成回复或工具调用请求 → 执行该批工具并回填结果”的一轮循环。 | [40-子模块分页总索引](../40-modules/40-index.md) |
 | `Durable Inbox` | 持久收件箱队列 | 防并发踩踏的会话入站缓冲机制：当同一个 `AgentSession` 正在跑 `Turn` 时，新到的消息按规则入队/合批，确保状态机串行一致、重启不丢消息。 | [40-子模块分页总索引](../40-modules/40-index.md) |

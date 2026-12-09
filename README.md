@@ -1,15 +1,15 @@
-# Elysia-AI 项目设计文档
+# Elysia-AI
 
-**以 Agent 为一等公民的新时代通用 Bot 框架**——以 **Cordis v4** 为插件与可逆副作用底座，自研跨平台协议交换层（原生支持 Satori 双向联邦），重构现代化 Bot 插件运行时并从根源消灭 Koishi 六大痛点，将 **Agent 内核与聊天平台深度原生融合**，配合**控制面常驻、全程不重启的 WebUI**。
+**以 Agent 为一等公民的新时代通用 Bot 框架**——以 **Cordis v4** 为插件与可逆副作用底座，自研跨平台协议交换层（原生支持 Satori v1 双向联邦），重构现代化 Bot 插件运行时并从根源消灭 Koishi 六大痛点，将 **Agent 内核与聊天平台深度原生融合**，配合**控制面常驻、全程不重启的 WebUI**。
 
-> 当前仓库阶段：**完整工程设计蓝图**（尚未进入业务编码）。整套文档以“**工程化落地 + 直白通俗**”为最高准则：每篇先用大白话讲清“是什么、为什么”，再给出可直接指导建仓与编码的目录结构、类型契约、DDL、状态机与边界约定。
+> 当前仓库状态：**已落地并经全面代码审计与安全加固的 Monorepo 实现**——包含 **25 个 TypeScript Workspace 包**（9 个 `packages/` 核心包含私有测试夹具 `@elysia-ai/test-utils` + 14 个 `plugins/` 官方 L6 插件 + 2 个 `apps/` 应用 `@elysia-ai/cli` / `@elysia-ai/starter`）与 **2 个可选原生 C++20 执行器**（`native/audio-executor`、`native/live2d-executor`），配套完整 6 道 CI 门禁、真实 PostgreSQL 16 契约测试、Playwright 浏览器 E2E 与 L4 混沌演练套件。
 
 ---
 
 ## 一页看懂 Elysia-AI
 
 ```text
-  聊天平台（OneBot 11 / Telegram / Discord / 飞书 / Satori 联邦 ...）
+  聊天平台（OneBot v11 / Telegram / Discord / 飞书 / Satori 联邦 / B 站直播 ...）
         │
         ▼
   ┌─────────────────────────────────────────────────────────────────────┐
@@ -28,18 +28,65 @@
   ┌─────────────────────────────────────────────────────────────────────┐
   │ @elysia-ai/bot-agent + @elysia-ai/agent（Agent 内核与融合层）         │
   │  群聊旁听缓冲 · 防抖合批 · Command↔Tool 互转 · StreamHub 扇出投影     │
-  │  8 相位 TurnMachine · Durable Inbox · 事件溯源日志 · 五闸工具管道     │
+  │  10 态 TurnPhase · Durable Inbox · 事件溯源日志 · 五闸工具管道        │
   │  三级压缩 · 四维分层记忆 · SKILL.md(428 门) · MCP · 子代理 · 跨端审批 │
   └───────────────────────────┬─────────────────────────────────────────┘
                               │
   ┌───────────────────────────┴──────────────────┐  ┌───────────────────┐
   │ @elysia-ai/database（Kysely · SQLite / PG）  │  │ @elysia-ai/webui  │
-  │  12 张核心表 · 显式 SQL 迁移 · 事件溯源存储   │  │ 常驻控制平面(Hono) │
+  │  12 张核心表 + 11 插件表 · 显式 SQL 迁移      │  │ 常驻控制平面(Hono) │
   └──────────────────────────────────────────────┘  │ 不依赖 DB、零重启 │
                                                     └───────────────────┘
   ═══════════════════════════════════════════════════════════════════════
   底座：@elysia-ai/kernel（Cordis v4 精确锁版 + V6 补丁 · JSONC 热协调）
+  扩展：14 个 L6 官方插件 + 可选 C++20 原生执行器（audio-executor / live2d-executor）
 ```
+
+---
+
+## 快速开始
+
+环境要求：**Node.js ≥ 24.9.0**、**pnpm 10**（原生 C++20 执行器仅在按需启用音频/Live2D 直播插件时需要 CMake + C++20 编译器）。
+
+```bash
+# 1. 安装工作区依赖（自动应用 patches/cordis@4.0.0-rc.12.patch）
+pnpm install --frozen-lockfile
+
+# 2. 构建全部 25 个 TypeScript Workspace 包（含 WebUI React 19 前端产物）
+pnpm run build
+
+# 3. 使用 CLI 初始化或直接体验内置模板工程（apps/starter）
+node apps/cli/dist/bin.js doctor --config apps/starter/elysia.config.json
+node apps/cli/dist/bin.js config validate apps/starter/elysia.config.json
+node apps/cli/dist/bin.js start --config apps/starter/elysia.config.json --no-supervisor
+```
+
+> **提示**：CLI 同时提供 `init`、`start`、`dev`、`web`、`config validate|diff|rollback|migrate`、`secret set|migrate`、`backup`、`doctor`、`export-session` 全套运维子命令，详见 [451-cli-daemon-and-observability.md](docs/40-modules/ops/451-cli-daemon-and-observability.md)。
+
+---
+
+## 6 道验证门禁与全量测试命令
+
+仓库配套完整本地与 CI（`.github/workflows/{ci,nightly-chaos}.yml`）质量验证门禁（详见 [50-testing-and-quality.md](docs/50-engineering/50-testing-and-quality.md)）：
+
+```bash
+# 构建与 6 道核心质量门禁（G1 ~ G6）
+pnpm run build               # G6: 全量构建 25 个 Workspace 包（tsdown + Vite 7）
+pnpm run typecheck           # G1: 全仓 TypeScript 5.9 严格类型检查（erasableSyntaxOnly: true）
+pnpm run lint:format         # G1: Biome 格式化与静态规范检查（biome check .）
+pnpm run lint:arch           # G2: TS AST 扫描 6 条架构红线、23 表写入属主与禁止语法
+pnpm run check:docs          # G5: 文档一致性严格自检（node scripts/docs-check.mjs --strict-modules）
+pnpm run test:ci             # G3: Vitest 全量单元/集成测试 + v8 分级覆盖率阈值门禁
+pnpm run test:db-migrations  # G4: SQLite 迁移、WAL 并发与双库契约门禁
+pnpm run test:smoke          # G6: 包 exports 完整性、前端零 Node 泄漏与 Node 24 原生直跑烟雾
+
+# 浏览器 E2E、原生 C++20 与真实 PostgreSQL 16 验证
+pnpm run test:e2e            # L3: Playwright 真 Chromium WebUI 与 MCP Apps 沙箱 E2E
+pnpm run test:native         # Native: 异地 CMake Release 编译 + CTest + 双执行器 WS 协议 E2E
+pnpm run test:pg             # G4/PG: 配合 docker-compose.test.yml + ELYSIA_TEST_PG_URL 实跑 23 表 PG 16 契约
+```
+
+> **一键本地常规巡检**：`pnpm run check` 依次执行 `typecheck`、`lint`、`test`（含 `pretest` 自动构建校验 `scripts/ensure-built.mjs`）、`check:deps` 与 `check:docs`。
 
 ---
 
@@ -68,10 +115,10 @@
 
 ## 文档一致性自检
 
-设计文档配套零依赖自检脚本（Node ≥ 24.9 直接运行），校验相对链接完整性、核心服务键/表名/事件名一致性，以及 `erasableSyntaxOnly` 禁止语法红线（防 `enum` / 装饰器 / `require.cache` / 事件通配符误写）：
+仓库配套零依赖文档自检脚本（Node ≥ 24.9 直接运行），校验相对链接完整性、19 份子模块页深度、15 核心业务服务键与 12 核心表名覆盖，以及 `erasableSyntaxOnly` / Zod v4 禁止语法红线（防 `enum` / 装饰器 / 参数属性 / `.default({})` / `require.cache` / 事件通配符误写）：
 
 ```bash
-node scripts/docs-check.mjs
+node scripts/docs-check.mjs --strict-modules
 # 或
-pnpm check
+pnpm run check:docs
 ```

@@ -373,7 +373,7 @@ await this.ctx.effect(async function* () {
 ---
 
 **关联文档**：
-- 上一篇：[431 · Agent 主循环、8 相位 TurnMachine 与模型中立 LlmAdapter](./431-agent-loop-and-llm.md)
+- 上一篇：[431 · Agent 主循环、10 态 `TurnPhase` 状态机与模型中立 LlmAdapter](./431-agent-loop-and-llm.md)
 - 下一篇：[433 · 五闸工具管道、异步审批经纪与可选 OS 沙箱](./433-tools-security-and-sandbox.md)
 - 数据库表结构：[30-database-schema.md](../../30-data/30-database-schema.md)
 - 四分存储与 Spill：[31-storage-and-migrations.md](../../30-data/31-storage-and-migrations.md)

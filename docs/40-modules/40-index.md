@@ -71,7 +71,7 @@ flowchart TB
 |---|---|---|---|
 | **411** | [跨平台协议模型、Universal 实体与 Element(h) 消息 AST](./protocol/411-protocol-and-elements.md) | `@elysia-ai/protocol` | `ctx.protocol`：统一入站事件、持久 `ChannelTarget`、标准消息元素 AST（Text/At/Image/Card/Button）与能力画像 |
 | **412** | [Adapter / Bot 基类、分段编码器与 Satori 联邦](./protocol/412-adapter-and-encoder.md) | `@elysia-ai/protocol` | `Adapter` / `Bot` 抽象基类、重连退避、限流器、多段消息编码器以及 `@elysia-ai/protocol/satori` 双向联邦 |
-| **413** | [OneBot v11/v12 与多平台官方适配器规范](./protocol/413-onebot-and-adapters.md) | `@elysia-ai/adapter-onebot` 等 | 首批 OneBot 协议适配实现规范与 Telegram / Discord / 飞书等后续适配器的统一契约测试标准 |
+| **413** | [OneBot v11 与多平台官方适配器规范](./protocol/413-onebot-and-adapters.md) | `@elysia-ai/adapter-onebot` 等 | 首批 OneBot v11 协议适配实现规范与 Telegram / Discord / 飞书等官方适配器的统一契约测试标准 |
 
 ### 1.3 `runtime/` — L2 确定性机器人运行时域（5 份）
 
@@ -87,7 +87,7 @@ flowchart TB
 
 | 编号 | 模块规范文档 | 对应源码包 | 一句话职责 |
 |---|---|---|---|
-| **431** | [8 相位 Turn 状态机与统一 LLM 网关](./agent/431-agent-loop-and-llm.md) | `@elysia-ai/agent` | `ctx.agent` & `ctx.llm`：8 相位 Turn 循环、Durable Inbox、流内提前工具准入与提供商中立的统一模型流式网关 |
+| **431** | [10 态 TurnPhase 状态机与统一 LLM 网关](./agent/431-agent-loop-and-llm.md) | `@elysia-ai/agent` | `ctx.agent` & `ctx.llm`：10 态 `TurnPhase` 循环、Durable Inbox、流内提前工具准入与提供商中立的统一模型流式网关 |
 | **432** | [Event-Sourced 会话日志、三级压缩与四维记忆](./agent/432-session-log-and-memory.md) | `@elysia-ai/agent` | `ctx.agent` 存储与记忆层：`agent_events` Append-Only 日志、崩溃恢复、`replace` 三级压缩、大输出 Spill 与四维分层记忆 |
 | **433** | [五闸工具管道、单调守卫、审批与执行沙箱](./agent/433-tools-security-and-sandbox.md) | `@elysia-ai/agent` | 工具注册表与 G1–G5 五闸管道、`guard` 单调否决不可翻案、CAS 跨端审批工单与受控沙箱执行边界 |
 | **434** | [Skill 技能体系、MCP 协议集成与子代理编排](./agent/434-skills-mcp-and-subagents.md) | `@elysia-ai/agent` | `skills/*/SKILL.md` 动态挂载、MCP Server 托管与能力投影、隔离作用域与独立预算的子代理（Subagent）派生 |
@@ -170,7 +170,7 @@ flowchart TB
 | `CommandSpec`、`CommandContext`、`I18nDictionary` | `@elysia-ai/runtime` | 统一指令声明（含 `exposeAsTool` 元数据）与国际化词典类型 | `bot-agent`、业务插件 | [422](./runtime/422-commands-and-i18n.md) |
 | `FilterNode`（含别名 `FilterAst`）、`CompiledFilter`、`ChannelRuleRecord` | `@elysia-ai/runtime` | 独立 Filter AST 布尔节点联合类型、编译后求值器与频道规则结构 | `bot-agent`、`webui`、业务插件（严守红线 2：L0 `kernel` 禁引 L2，如需软调用仅走 duck-typed 内部接口） | [424](./runtime/424-filter-engine.md) |
 | `PersistentJobInput`、`MisfirePolicy`、`ScheduledJobRecord` | `@elysia-ai/runtime` | 持久化定时任务输入/记录定义与错过触发（misfire）收敛策略 | `bot-agent`、业务插件 | [425](./runtime/425-identity-and-scheduler.md) |
-| `AgentSession`、`AgentEvent`、`AgentEventRecord`、`EventSurface`、`TurnPhase` | `@elysia-ai/agent` | Event-Sourced 会话头、不可变事件载荷、8 相位状态机与 `append/replace/ephemeral` 投影面 | `bot-agent`、`webui`、`cli` | [431](./agent/431-agent-loop-and-llm.md)、[432](./agent/432-session-log-and-memory.md) |
+| `AgentSession`、`AgentEvent`、`AgentEventRecord`、`EventSurface`、`TurnPhase` | `@elysia-ai/agent` | Event-Sourced 会话头、不可变事件载荷、10 态 `TurnPhase` 状态机与 `append/replace/ephemeral` 投影面 | `bot-agent`、`webui`、`cli` | [431](./agent/431-agent-loop-and-llm.md)、[432](./agent/432-session-log-and-memory.md) |
 | `LlmProvider`、`LlmStreamRequest`、`LlmStreamChunk`、`ContentBlock` | `@elysia-ai/agent` | 提供商中立的大模型流式请求、统一内容块词汇与 Token 用量计量 | `llm-openai`、`llm-anthropic`、`bot-agent` | [431](./agent/431-agent-loop-and-llm.md) |
 | `ToolEntry`、`ToolExecutionContext`、`ToolGuardAction`、`ToolExecutionResult` | `@elysia-ai/agent` | Agent 工具注册契约、五闸管道上下文与单调守卫动作（`allow`/`require-approval`/`deny`） | `tools-core`、`bot-agent`、业务插件 | [433](./agent/433-tools-security-and-sandbox.md) |
 | `ApprovalRequestEvent`、`ApprovalResolvedEvent`、`AgentMemoryEntry`、`SkillManifest`、`SubagentHandle` | `@elysia-ai/agent` | 跨端审批事件、四维长期记忆条目、Skill 清单与子代理控制句柄 | `bot-agent`、`webui`、工具/Skill 插件 | [432](./agent/432-session-log-and-memory.md)、[433](./agent/433-tools-security-and-sandbox.md)、[434](./agent/434-skills-mcp-and-subagents.md) |
