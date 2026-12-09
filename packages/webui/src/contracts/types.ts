@@ -47,6 +47,7 @@ export const WebuiErrorCode = {
   RATE_LIMITED: 'WEBUI_RATE_LIMITED',
   CONFIG_CONFLICT: 'CONFIG_CONFLICT',
   SERVICE_UNAVAILABLE: 'KERNEL_SERVICE_UNAVAILABLE',
+  NOT_IMPLEMENTED: 'WEBUI_NOT_IMPLEMENTED',
 } as const
 
 /** Union of canonical control plane error codes. */
@@ -609,3 +610,176 @@ export interface BulkChipParseResult {
   readonly duplicates: readonly string[]
   readonly total: number
 }
+
+/** Hierarchical scope tiers shared by `channel_rules` and `permission_policies`. */
+export type ControlPlaneRuleScopeType = 'global' | 'platform' | 'guild' | 'channel'
+
+/** Single structured Filter AST or ReDoS validation issue returned by `filters/validate`. */
+export interface ControlPlaneFilterValidationIssue {
+  readonly path: string
+  readonly code: string
+  readonly message: string
+}
+
+/** Materialized dynamic filter rule stored in `channel_rules` via `ctx.filters`. */
+export interface ControlPlaneChannelRule {
+  readonly id: string
+  readonly scopeType: ControlPlaneRuleScopeType
+  readonly scopeId: string
+  readonly pluginId: string
+  readonly enabled: boolean
+  readonly filter: FilterAst | null
+  readonly updatedBy: string
+  readonly updatedAt: number
+}
+
+/** Combined static + dynamic plugin dry-run diagnostic returned by `filters/dryRunPlugin`. */
+export interface ControlPlanePluginDryRunResult {
+  readonly matched: boolean
+  readonly staticExplain: FilterExplainNode | null
+  readonly matchedDynamicRule: ControlPlaneChannelRule | null
+  readonly dynamicExplain: FilterExplainNode | null
+  readonly reason: string
+}
+
+/** Semantic default permission tier aliases defined under `runtime.permissionLevels`. */
+export type ControlPlanePermissionTierAlias = 'guest' | 'member' | 'moderator' | 'admin' | 'owner'
+
+/** Sparse permission level definition stored in `runtime.permissionLevels`. */
+export interface ControlPlanePermissionLevel {
+  readonly id: string
+  readonly label: string
+  readonly rank: number
+  readonly tierAlias?: ControlPlanePermissionTierAlias
+}
+
+/** Subject kinds targeted by `permission_policies` rows. */
+export type ControlPlanePolicySubjectType = 'user' | 'level' | 'role' | 'everyone'
+
+/** Authorization effect stored in `permission_policies`. */
+export type ControlPlanePolicyEffect = 'allow' | 'deny'
+
+/** Persisted capability permission policy returned by `permissions/listPolicies`. */
+export interface ControlPlanePermissionPolicy {
+  readonly id: string
+  readonly subjectType: ControlPlanePolicySubjectType
+  readonly subjectId: string
+  readonly scopeType: ControlPlaneRuleScopeType
+  readonly scopeId: string
+  readonly capability: string
+  readonly effect: ControlPlanePolicyEffect
+  readonly priority: number
+  readonly reason: string
+  readonly createdAt: number
+}
+
+/** Six-state multi-bot channel routing mode stored in `channels.routing_mode`. */
+export type ControlPlaneChannelRoutingMode =
+  | 'inherit'
+  | 'shared'
+  | 'mention-only'
+  | 'primary-bot'
+  | 'exclusive-auto'
+  | 'disabled'
+
+/** Supported conversation channel kinds stored in `channels.type`. */
+export type ControlPlaneChannelType = 'direct' | 'group' | 'channel' | 'thread'
+
+/** Detailed registered platform bot descriptor returned by `channels/listBots`. */
+export interface ControlPlaneBotDetail extends ControlPlaneBotSummary {
+  readonly avatarUrl?: string
+  readonly features: readonly string[]
+}
+
+/** Materialized channel metadata row returned by `channels/listChannels`. */
+export interface ControlPlaneChannelSummary {
+  readonly platform: string
+  readonly channelId: string
+  readonly guildId: string | null
+  readonly type: ControlPlaneChannelType
+  readonly name: string
+  readonly locale: string | null
+  readonly routingMode: ControlPlaneChannelRoutingMode
+  readonly primaryBotId: string | null
+  readonly flags: number
+  readonly updatedAt: number
+}
+
+/** Machine-readable routing verdict reason codes captured by `ctx.runtime`. */
+export type ControlPlaneRoutingReasonCode =
+  | 'DIRECT_MESSAGE'
+  | 'SHARED_ALLOW'
+  | 'MENTION_ALLOW'
+  | 'PRIMARY_BOT_ALLOW'
+  | 'EXCLUSIVE_CLAIMED'
+  | 'ROUTING_SKIPPED_NOT_MENTIONED'
+  | 'ROUTING_SKIPPED_NOT_PRIMARY'
+  | 'ROUTING_UNCLAIMED_SILENT'
+  | 'ROUTING_CHANNEL_DISABLED'
+
+/** Immutable routing-skip diagnostic entry returned by `channels/getRoutingDiagnostics`. */
+export interface ControlPlaneRoutingDiagnostic {
+  readonly timestamp: number
+  readonly traceId: string
+  readonly platform: string
+  readonly botId: string
+  readonly channelId: string
+  readonly guildId: string | null
+  readonly messageId: string
+  readonly reasonCode: ControlPlaneRoutingReasonCode
+  readonly effectiveMode: Exclude<ControlPlaneChannelRoutingMode, 'inherit'>
+  readonly primaryBotId: string | null
+}
+
+/** Redacted persisted Agent session event returned by `agent/getEvents`. */
+export interface ControlPlaneAgentEventItem {
+  readonly sessionId: string
+  readonly seq: number
+  readonly turnId: string
+  readonly stepId: string | null
+  readonly type: string
+  readonly surface: string
+  readonly ignorable: number
+  readonly payload: Readonly<Record<string, unknown>>
+  readonly createdAt: number
+}
+
+/** Four-dimensional memory isolation namespace types stored in `agent_memories`. */
+export type ControlPlaneMemoryNamespaceType = 'global' | 'guild' | 'channel' | 'user'
+
+/** Authoritative memory categories stored in `agent_memories.category`. */
+export type ControlPlaneMemoryCategory = 'fact' | 'preference' | 'rule' | 'summary' | 'episode'
+
+/** Privacy classification controlling cross-scene memory recall visibility. */
+export type ControlPlaneMemoryVisibility = 'private' | 'public'
+
+/** Persisted long-term Agent memory entry returned by `agent/listMemories` and `agent/updateMemory`. */
+export interface ControlPlaneAgentMemoryItem {
+  readonly id: string
+  readonly namespaceType: ControlPlaneMemoryNamespaceType
+  readonly namespaceId: string
+  readonly category: ControlPlaneMemoryCategory
+  readonly title: string
+  readonly content: string
+  readonly visibility: ControlPlaneMemoryVisibility
+  readonly confidence: number
+  readonly sourceSessionId: string | null
+  readonly lastRecalledAt: number | null
+  readonly createdAt: number
+  readonly updatedAt: number
+}
+
+/** Strict whitelist union of the 12 core database table names accessible to `explorer/queryTable`. */
+export type ControlPlaneExplorerTableName =
+  | 'schema_migrations'
+  | 'users'
+  | 'identities'
+  | 'channels'
+  | 'channel_rules'
+  | 'permission_policies'
+  | 'scheduled_jobs'
+  | 'agent_sessions'
+  | 'agent_events'
+  | 'agent_approvals'
+  | 'agent_memories'
+  | 'config_revisions'

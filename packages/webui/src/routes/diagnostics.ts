@@ -5,9 +5,12 @@
  * control plane state so troubleshooting remains 100% available when `ctx.db` is offline.
  */
 
-import type { Disposable } from '@elysia-ai/kernel'
+import { type Disposable, ElysiaError, ErrorDomain } from '@elysia-ai/kernel'
 import { z } from 'zod'
 import { RpcAccessLevel } from '../contracts/rpc.ts'
+import { WebuiErrorCode } from '../contracts/types.ts'
+import { probeOptionalService } from '../webui-errors.ts'
+import { registerChannelsRpcRoutes } from './channels.ts'
 import {
   type BuiltinRpcRegistrationDeps,
   ControlPlaneHealthOutputSchema,
@@ -17,6 +20,7 @@ import {
   LogEntryOutputSchema,
   LogLevelSchema,
   MIN_NON_EMPTY_LENGTH,
+  type OptionalWebuiControlTargetLike,
   RpcManifestOutputSchema,
 } from './shared.ts'
 
@@ -24,6 +28,23 @@ const DEFAULT_LOG_QUERY_LIMIT = 200
 const MAX_LOG_QUERY_LIMIT = 1_000
 const DEFAULT_PLUGIN_LIST_LIMIT = 100
 const MAX_PLUGIN_LIST_LIMIT = 500
+const MAX_RESTART_REASON_LENGTH = 256
+const HTTP_STATUS_NOT_IMPLEMENTED = 501
+
+const SystemRequestL2RestartInputSchema = z
+  .object({
+    reason: z.string().trim().min(MIN_NON_EMPTY_LENGTH).max(MAX_RESTART_REASON_LENGTH),
+  })
+  .strict()
+
+const SystemRequestL2RestartOutputSchema = z
+  .object({
+    accepted: z.literal(true),
+    reason: z.string(),
+    requestedBy: z.string(),
+    requestedAt: z.number().int().min(0),
+  })
+  .strict()
 
 const DiagnosticsLogsInputSchema = z
   .object({
@@ -102,6 +123,40 @@ function registerSystemRpcs(deps: BuiltinRpcRegistrationDeps): readonly Disposab
       output: RpcManifestOutputSchema,
       handler: (_input, rpcCtx) => deps.getManifest(rpcCtx.principal.role),
     }),
+    deps.registerRpc({
+      namespace: 'system',
+      method: 'requestL2Restart',
+      summary: 'Request controlled L2 process restart (exit code 51) via attached CLI supervisor',
+      access: RpcAccessLevel.OWNER,
+      input: SystemRequestL2RestartInputSchema,
+      output: SystemRequestL2RestartOutputSchema,
+      handler: async (input, rpcCtx) => {
+        const webuiTarget =
+          deps.webui ?? probeOptionalService<OptionalWebuiControlTargetLike>(deps.ctx, 'webui')
+        const requestHook = webuiTarget?.requestL2Restart
+        const isAccepted =
+          typeof requestHook === 'function'
+            ? await requestHook.call(webuiTarget, input.reason)
+            : false
+        if (!isAccepted) {
+          throw new ElysiaError({
+            code: WebuiErrorCode.NOT_IMPLEMENTED,
+            domain: ErrorDomain.WEBUI,
+            message:
+              'Controlled L2 restart is unavailable because no CLI supervisor host is attached',
+            httpStatus: HTTP_STATUS_NOT_IMPLEMENTED,
+            retryable: false,
+            details: { reason: input.reason },
+          })
+        }
+        return {
+          accepted: true as const,
+          reason: input.reason,
+          requestedBy: `webui:${rpcCtx.principal.username}`,
+          requestedAt: Date.now(),
+        }
+      },
+    }),
   ]
 }
 
@@ -146,7 +201,8 @@ function registerDiagnosticsQueryRpcs(deps: BuiltinRpcRegistrationDeps): readonl
 }
 
 /**
- * Register zero-DB control plane health, manifest, log tail, and plugin diagnostic RPCs.
+ * Register zero-DB control plane health, manifest, L2 restart, log tail, plugin diagnostics,
+ * and multi-bot channels/routing RPCs.
  *
  * @param deps - Shared control plane route dependencies.
  * @returns Array of cleanup {@link Disposable} handles.
@@ -154,5 +210,9 @@ function registerDiagnosticsQueryRpcs(deps: BuiltinRpcRegistrationDeps): readonl
 export function registerDiagnosticsRpcRoutes(
   deps: BuiltinRpcRegistrationDeps,
 ): readonly Disposable[] {
-  return [...registerSystemRpcs(deps), ...registerDiagnosticsQueryRpcs(deps)]
+  return [
+    ...registerSystemRpcs(deps),
+    ...registerDiagnosticsQueryRpcs(deps),
+    ...registerChannelsRpcRoutes(deps),
+  ]
 }

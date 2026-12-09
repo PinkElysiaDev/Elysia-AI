@@ -1,5 +1,6 @@
 /**
- * Built-in read-only database explorer RPC methods (`explorer.tables`, `explorer.sessions`).
+ * Built-in read-only database explorer RPC methods (`explorer.tables`, `explorer.sessions`,
+ * `explorer.queryTable`).
  *
  * Enforces Architecture Redline 3: zero static dependency on `@elysia-ai/database` and
  * zero `db` entry in `inject`. Always probes `ctx.get('db', true)` dynamically and returns
@@ -7,23 +8,27 @@
  * closed, or undergoing an L1 reload — keeping the WebUI host and WS clients uninterrupted.
  */
 
-import type { Disposable } from '@elysia-ai/kernel'
+import { type Disposable, isPlainRecord, type SecretRedactor } from '@elysia-ai/kernel'
 import { z } from 'zod'
 import { RpcAccessLevel } from '../contracts/rpc.ts'
-import type {
-  ControlPlaneAgentSessionSummary,
-  ControlPlaneExplorerTableSummary,
+import {
+  type ControlPlaneExplorerTableName,
+  type ControlPlaneExplorerTableSummary,
+  WebuiErrorCode,
 } from '../contracts/types.ts'
-import { createServiceUnavailableError, requireOptionalService } from '../webui-errors.ts'
+import { createWebuiError, requireOptionalService, WebuiHttpStatus } from '../webui-errors.ts'
 import {
   AgentSessionSummaryOutputSchema,
   type BuiltinRpcRegistrationDeps,
   EmptyInputSchema,
   MIN_NON_EMPTY_LENGTH,
+  mapAgentSessionDbRow,
+  parseOffsetCursor,
+  runWithDbUnavailableTranslation,
 } from './shared.ts'
 
 /** Whitelisted 12 core table names permitted for read-only explorer inspection (no raw SQL). */
-const EXPLORER_CORE_TABLE_NAMES = [
+export const EXPLORER_CORE_TABLE_NAMES = [
   'schema_migrations',
   'users',
   'identities',
@@ -38,9 +43,33 @@ const EXPLORER_CORE_TABLE_NAMES = [
   'config_revisions',
 ] as const
 
+const EXPLORER_CORE_TABLE_SET: ReadonlySet<string> = new Set<string>(EXPLORER_CORE_TABLE_NAMES)
+
+const EXPLORER_TABLE_DEFAULT_SORT: Readonly<
+  Record<
+    ControlPlaneExplorerTableName,
+    { readonly column: string; readonly direction: 'asc' | 'desc' }
+  >
+> = {
+  schema_migrations: { column: 'applied_at', direction: 'desc' },
+  users: { column: 'updated_at', direction: 'desc' },
+  identities: { column: 'bound_at', direction: 'desc' },
+  channels: { column: 'updated_at', direction: 'desc' },
+  channel_rules: { column: 'updated_at', direction: 'desc' },
+  permission_policies: { column: 'created_at', direction: 'desc' },
+  scheduled_jobs: { column: 'updated_at', direction: 'desc' },
+  agent_sessions: { column: 'updated_at', direction: 'desc' },
+  agent_events: { column: 'created_at', direction: 'desc' },
+  agent_approvals: { column: 'created_at', direction: 'desc' },
+  agent_memories: { column: 'updated_at', direction: 'desc' },
+  config_revisions: { column: 'rev', direction: 'desc' },
+}
+
 const DEFAULT_SESSIONS_LIMIT = 50
 const MAX_SESSIONS_LIMIT = 100
-const DECIMAL_RADIX = 10
+const DEFAULT_TABLE_QUERY_LIMIT = 50
+const MAX_TABLE_QUERY_LIMIT = 200
+const JSON_COLUMN_SUFFIX = '_json'
 
 const ExplorerTablesOutputSchema = z
   .object({
@@ -73,6 +102,28 @@ const ExplorerSessionsOutputSchema = z
   })
   .strict()
 
+const ExplorerTableNameSchema = z.enum(EXPLORER_CORE_TABLE_NAMES)
+
+const ExplorerQueryTableInputSchema = z
+  .object({
+    table: ExplorerTableNameSchema,
+    cursor: z.string().min(MIN_NON_EMPTY_LENGTH).optional(),
+    offset: z.number().int().min(0).optional(),
+    limit: z.number().int().min(1).max(MAX_TABLE_QUERY_LIMIT).default(DEFAULT_TABLE_QUERY_LIMIT),
+    sortDirection: z.enum(['asc', 'desc']).optional(),
+  })
+  .strict()
+
+const ExplorerQueryTableOutputSchema = z
+  .object({
+    table: ExplorerTableNameSchema,
+    rows: z.array(z.record(z.string(), z.unknown())),
+    totalCount: z.number().int().min(0),
+    offset: z.number().int().min(0),
+    nextCursor: z.string().nullable(),
+  })
+  .strict()
+
 interface ExpressionBuilderLike {
   readonly fn: {
     countAll(): { as(alias: string): unknown }
@@ -97,38 +148,29 @@ interface OptionalReadOnlyDbLike {
   }
 }
 
-function parseOffsetCursor(cursor: string | undefined): number {
-  if (cursor === undefined) return 0
-  const parsed = Number.parseInt(cursor, DECIMAL_RADIX)
-  return Number.isInteger(parsed) && parsed >= 0 ? parsed : 0
-}
-
-function mapSessionRow(row: Readonly<Record<string, unknown>>): ControlPlaneAgentSessionSummary {
-  return {
-    id: String(row.id ?? ''),
-    conversationKey: String(row.conversation_key ?? ''),
-    platform: String(row.platform ?? ''),
-    botId: String(row.bot_id ?? ''),
-    channelId: String(row.channel_id ?? ''),
-    threadId: typeof row.thread_id === 'string' ? row.thread_id : null,
-    ownerUserId: typeof row.owner_user_id === 'string' ? row.owner_user_id : null,
-    modelId: String(row.model_id ?? ''),
-    status: String(row.status ?? 'idle'),
-    lastSeq: typeof row.last_seq === 'number' ? row.last_seq : 0,
-    createdAt: typeof row.created_at === 'number' ? row.created_at : 0,
-    updatedAt: typeof row.updated_at === 'number' ? row.updated_at : 0,
-  }
-}
-
-async function runWithDbUnavailableTranslation<TResult>(
-  task: () => Promise<TResult>,
-): Promise<TResult> {
+function redactJsonColumnValue(rawValue: string, redactor: SecretRedactor): string {
   try {
-    return await task()
-  } catch (error: unknown) {
-    const reason = error instanceof Error ? error.message : 'Database query failed'
-    throw createServiceUnavailableError('db', `Database explorer unavailable: ${reason}`)
+    const parsed: unknown = JSON.parse(rawValue)
+    return JSON.stringify(redactor.redactValue(parsed))
+  } catch {
+    return redactor.redactString(rawValue)
   }
+}
+
+function redactExplorerRow(
+  row: Readonly<Record<string, unknown>>,
+  redactor: SecretRedactor,
+): Record<string, unknown> {
+  const baseRedacted = redactor.redactValue(row)
+  if (!isPlainRecord(baseRedacted)) return {}
+  const sanitized: Record<string, unknown> = {}
+  for (const [column, value] of Object.entries(baseRedacted)) {
+    sanitized[column] =
+      column.endsWith(JSON_COLUMN_SUFFIX) && typeof value === 'string'
+        ? redactJsonColumnValue(value, redactor)
+        : value
+  }
+  return sanitized
 }
 
 async function countSingleCoreTable(
@@ -196,7 +238,7 @@ function registerExplorerSessionsRpc(deps: BuiltinRpcRegistrationDeps): Disposab
         const hasMore = rows.length > input.limit
         const pageRows = hasMore ? rows.slice(0, input.limit) : rows
         return {
-          items: pageRows.map(mapSessionRow),
+          items: pageRows.map(mapAgentSessionDbRow),
           nextCursor: hasMore ? String(offset + pageRows.length) : null,
         }
       })
@@ -204,8 +246,56 @@ function registerExplorerSessionsRpc(deps: BuiltinRpcRegistrationDeps): Disposab
   })
 }
 
+function registerExplorerQueryTableRpc(deps: BuiltinRpcRegistrationDeps): Disposable {
+  return deps.registerRpc({
+    namespace: 'explorer',
+    method: 'queryTable',
+    summary:
+      'Paginate redacted rows from one of the 12 whitelisted core tables (zero arbitrary SQL)',
+    access: RpcAccessLevel.OBSERVER,
+    requiresServices: ['db'],
+    input: ExplorerQueryTableInputSchema,
+    output: ExplorerQueryTableOutputSchema,
+    handler: (input) => {
+      if (!EXPLORER_CORE_TABLE_SET.has(input.table)) {
+        throw createWebuiError({
+          code: WebuiErrorCode.RPC_INVALID_INPUT,
+          message: `Table "${String(input.table)}" is not in the core explorer whitelist`,
+          httpStatus: WebuiHttpStatus.BAD_REQUEST,
+        })
+      }
+      const db = requireOptionalService<OptionalReadOnlyDbLike>(deps.ctx, 'db')
+      return runWithDbUnavailableTranslation(async () => {
+        const effectiveOffset = input.offset ?? parseOffsetCursor(input.cursor)
+        const sortSpec = EXPLORER_TABLE_DEFAULT_SORT[input.table]
+        const direction = input.sortDirection ?? sortSpec.direction
+        const [rows, totalSummary] = await Promise.all([
+          db.kysely
+            .selectFrom(input.table)
+            .selectAll()
+            .orderBy(sortSpec.column, direction)
+            .limit(input.limit + 1)
+            .offset(effectiveOffset)
+            .execute(),
+          countSingleCoreTable(db, input.table),
+        ])
+        const hasMore = rows.length > input.limit
+        const pageRows = hasMore ? rows.slice(0, input.limit) : rows
+        return {
+          table: input.table,
+          rows: pageRows.map((row) => redactExplorerRow(row, deps.redactor)),
+          totalCount: totalSummary.rowCount,
+          offset: effectiveOffset,
+          nextCursor: hasMore ? String(effectiveOffset + pageRows.length) : null,
+        }
+      })
+    },
+  })
+}
+
 /**
- * Register built-in read-only database explorer RPCs (`explorer.tables`, `explorer.sessions`).
+ * Register built-in read-only database explorer RPCs (`explorer.tables`, `explorer.sessions`,
+ * `explorer.queryTable`).
  *
  * @param deps - Shared control plane route dependencies.
  * @returns Array of cleanup {@link Disposable} handles.
@@ -213,5 +303,9 @@ function registerExplorerSessionsRpc(deps: BuiltinRpcRegistrationDeps): Disposab
 export function registerDataExplorerRpcRoutes(
   deps: BuiltinRpcRegistrationDeps,
 ): readonly Disposable[] {
-  return [registerExplorerTablesRpc(deps), registerExplorerSessionsRpc(deps)]
+  return [
+    registerExplorerTablesRpc(deps),
+    registerExplorerSessionsRpc(deps),
+    registerExplorerQueryTableRpc(deps),
+  ]
 }

@@ -1,0 +1,1590 @@
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
+import {
+  ConfigServiceImpl,
+  type Context,
+  createKernel,
+  KernelErrorCode,
+  type KernelHandle,
+  LoaderServiceImpl,
+  RootChildGroup,
+  Service,
+  ShutdownReason,
+} from '@elysia-ai/kernel'
+import { afterEach, describe, expect, it } from 'vitest'
+import {
+  type ControlPlaneAgentEventItem,
+  type ControlPlaneAgentMemoryItem,
+  type ControlPlaneChannelRule,
+  type ControlPlanePermissionPolicy,
+  type ControlPlaneRoutingDiagnostic,
+  type FilterAst,
+  type FilterEvalInput,
+  WebuiErrorCode,
+  WebuiRole,
+} from '../src/contracts/index.ts'
+import { WebuiServiceImpl } from '../src/index.ts'
+
+const LOOPBACK_HOST = '127.0.0.1'
+const DEFAULT_CONFIG_PORT = 5140
+const UPDATED_L2_CONFIG_PORT = 5199
+const EPHEMERAL_PORT = 0
+const ADMIN_SECRET_KEY = 'webui.admin_token'
+const ADMIN_SECRET_VALUE = 'sk-admin-super-secret-value-9988'
+const INLINE_HOOK_SECRET_KEY = 'hook.pass'
+const INLINE_HOOK_SECRET_VALUE = 'hook-secret-pass-7766'
+const ADMIN_SECRET_REF = `${'$'}{secret:${ADMIN_SECRET_KEY}}`
+const INLINE_HOOK_URL_REF = `https://user:${'$'}{secret:${INLINE_HOOK_SECRET_KEY}}@hooks.example.com/notify`
+const OWNER_USERNAME = 'alice_owner'
+const OWNER_PASSWORD = 'OwnerPassword!2026'
+const OBSERVER_USERNAME = 'bob_observer'
+const OBSERVER_PASSWORD = 'ObserverPassword!2026'
+const HTTP_OK = 200
+const HTTP_BAD_REQUEST = 400
+const HTTP_FORBIDDEN = 403
+const HTTP_CONFLICT = 409
+const HTTP_NOT_IMPLEMENTED = 501
+const HTTP_SERVICE_UNAVAILABLE = 503
+const SAMPLE_NOW_MS = 1_760_000_000_000
+const INITIAL_COMMENT = '// keep-this-top-comment: production baseline'
+const INLINE_COMMENT = '// keep-this-port-comment: default listener'
+
+interface RpcCallResult<T = unknown> {
+  readonly status: number
+  readonly body: T
+}
+
+interface RpcErrorEnvelope {
+  readonly error: {
+    readonly code: string
+    readonly message: string
+    readonly retryable?: boolean
+    readonly details?: Readonly<Record<string, unknown>>
+  }
+}
+
+interface ControlPlaneTestHarness {
+  readonly rootDir: string
+  readonly configPath: string
+  readonly backupDir: string
+  readonly kernel: KernelHandle
+  readonly webui: WebuiServiceImpl
+  readonly baseUrl: string
+  readonly ownerCookie: string
+  readonly observerCookie: string
+  readonly restartReasons: string[]
+  callRpc<T = unknown>(
+    methodPath: string,
+    payload: unknown,
+    cookie?: string,
+  ): Promise<RpcCallResult<T>>
+  cleanup(): Promise<void>
+}
+
+const activeCleanups: Array<() => Promise<void>> = []
+
+afterEach(async () => {
+  while (activeCleanups.length > 0) {
+    const fn = activeCleanups.pop()
+    await fn?.()
+  }
+})
+
+/** Duck-typed mock `filters` service mirroring `packages/runtime/src/filters/service.ts`. */
+class MockFilterService extends Service {
+  static readonly provide = 'filters' as const
+  static readonly inject = ['config'] as const
+
+  private readonly rules = new Map<string, ControlPlaneChannelRule>()
+
+  constructor(ctx: Context) {
+    super(ctx, MockFilterService.provide)
+  }
+
+  async [Service.init](): Promise<void> {}
+
+  validate(raw: unknown) {
+    if (
+      typeof raw === 'object' &&
+      raw !== null &&
+      'op' in raw &&
+      (raw as { readonly op: unknown }).op === 'regex' &&
+      'pattern' in raw &&
+      (raw as { readonly pattern: unknown }).pattern === '(a+)+'
+    ) {
+      return {
+        valid: false,
+        issues: [{ path: 'pattern', code: 'FILTER_UNSAFE_REGEX', message: 'Nested quantifier' }],
+      }
+    }
+    return { valid: true, issues: [] }
+  }
+
+  explain(ast: FilterAst, _input: FilterEvalInput) {
+    return {
+      op: ast.op,
+      matched: true,
+      isShortCircuited: false,
+      reason: 'mock_matched',
+    }
+  }
+
+  async listChannelRules(query?: {
+    readonly scopeType?: string
+    readonly scopeId?: string
+    readonly pluginId?: string
+  }): Promise<readonly ControlPlaneChannelRule[]> {
+    return [...this.rules.values()].filter((rule) => {
+      if (query?.scopeType !== undefined && rule.scopeType !== query.scopeType) return false
+      if (query?.scopeId !== undefined && rule.scopeId !== query.scopeId) return false
+      if (query?.pluginId !== undefined && rule.pluginId !== query.pluginId) return false
+      return true
+    })
+  }
+
+  async setChannelRule(input: {
+    readonly scopeType: ControlPlaneChannelRule['scopeType']
+    readonly scopeId: string
+    readonly pluginId: string
+    readonly enabled: boolean
+    readonly filter?: FilterAst
+    readonly updatedBy?: string
+  }): Promise<ControlPlaneChannelRule> {
+    const key = `${input.scopeType}:${input.scopeId}:${input.pluginId}`
+    const existing = this.rules.get(key)
+    const rule: ControlPlaneChannelRule = {
+      id: existing?.id ?? `rule_${String(this.rules.size + 1)}`,
+      scopeType: input.scopeType,
+      scopeId: input.scopeId,
+      pluginId: input.pluginId,
+      enabled: input.enabled,
+      filter: input.filter ?? null,
+      updatedBy: input.updatedBy ?? 'system',
+      updatedAt: SAMPLE_NOW_MS,
+    }
+    this.rules.set(key, rule)
+    return rule
+  }
+
+  async deleteChannelRule(scopeType: string, scopeId: string, pluginId: string): Promise<boolean> {
+    return this.rules.delete(`${scopeType}:${scopeId}:${pluginId}`)
+  }
+
+  async dryRunPlugin(pluginId: string, staticAst: FilterAst | null, input: FilterEvalInput) {
+    const channelRule = this.rules.get(`channel:${input.channelId ?? ''}:${pluginId}`) ?? null
+    const matched = channelRule?.enabled ?? true
+    return {
+      matched,
+      staticExplain:
+        staticAst !== null
+          ? { op: staticAst.op, matched: true, isShortCircuited: false, reason: 'static_matched' }
+          : null,
+      matchedDynamicRule: channelRule,
+      dynamicExplain:
+        channelRule?.filter != null
+          ? {
+              op: channelRule.filter.op,
+              matched: true,
+              isShortCircuited: false,
+              reason: 'dynamic_matched',
+            }
+          : null,
+      reason: channelRule !== null ? 'matched_channel_rule' : 'default_allow',
+    }
+  }
+}
+
+/** Duck-typed mock `permissions` service mirroring `packages/runtime/src/permissions/service.ts`. */
+class MockPermissionService extends Service {
+  static readonly provide = 'permissions' as const
+  static readonly inject = ['config'] as const
+
+  private readonly policies = new Map<string, ControlPlanePermissionPolicy>()
+  private nextId = 1
+
+  constructor(ctx: Context) {
+    super(ctx, MockPermissionService.provide)
+  }
+
+  async [Service.init](): Promise<void> {}
+
+  listLevels() {
+    return [
+      { id: 'guest', rank: 0, label: '访客' },
+      { id: 'member', rank: 100, label: '成员' },
+      { id: 'owner', rank: 1000, label: '所有者' },
+    ]
+  }
+
+  async listPolicies(query?: {
+    readonly subjectType?: string
+    readonly subjectId?: string
+    readonly capability?: string
+    readonly cursor?: string
+    readonly limit?: number
+  }) {
+    const filtered = [...this.policies.values()].filter((policy) => {
+      if (query?.subjectType !== undefined && policy.subjectType !== query.subjectType) return false
+      if (query?.subjectId !== undefined && policy.subjectId !== query.subjectId) return false
+      if (query?.capability !== undefined && policy.capability !== query.capability) return false
+      return true
+    })
+    const offset = query?.cursor !== undefined ? Number(query.cursor) || 0 : 0
+    const limit = query?.limit ?? 50
+    const items = filtered.slice(offset, offset + limit)
+    const nextCursor =
+      offset + items.length < filtered.length ? String(offset + items.length) : null
+    return { items, nextCursor }
+  }
+
+  async grant(input: {
+    readonly subjectType: ControlPlanePermissionPolicy['subjectType']
+    readonly subjectId: string
+    readonly capability: string
+    readonly scopeType: ControlPlanePermissionPolicy['scopeType']
+    readonly scopeId: string
+    readonly priority?: number
+    readonly reason?: string
+  }): Promise<ControlPlanePermissionPolicy> {
+    return this.storePolicy(input, 'allow')
+  }
+
+  async deny(input: {
+    readonly subjectType: ControlPlanePermissionPolicy['subjectType']
+    readonly subjectId: string
+    readonly capability: string
+    readonly scopeType: ControlPlanePermissionPolicy['scopeType']
+    readonly scopeId: string
+    readonly priority?: number
+    readonly reason?: string
+  }): Promise<ControlPlanePermissionPolicy> {
+    return this.storePolicy(input, 'deny')
+  }
+
+  async revoke(policyId: string): Promise<boolean> {
+    return this.policies.delete(policyId)
+  }
+
+  private storePolicy(
+    input: {
+      readonly subjectType: ControlPlanePermissionPolicy['subjectType']
+      readonly subjectId: string
+      readonly capability: string
+      readonly scopeType: ControlPlanePermissionPolicy['scopeType']
+      readonly scopeId: string
+      readonly priority?: number
+      readonly reason?: string
+    },
+    effect: 'allow' | 'deny',
+  ): ControlPlanePermissionPolicy {
+    const id = `pol_${String(this.nextId++)}`
+    const policy: ControlPlanePermissionPolicy = {
+      id,
+      subjectType: input.subjectType,
+      subjectId: input.subjectId,
+      capability: input.capability,
+      effect,
+      scopeType: input.scopeType,
+      scopeId: input.scopeId,
+      priority: input.priority ?? 0,
+      reason: input.reason ?? '',
+      createdAt: SAMPLE_NOW_MS,
+    }
+    this.policies.set(id, policy)
+    return policy
+  }
+}
+
+/** Duck-typed mock `protocol` service mirroring `packages/protocol/src/service.ts`. */
+class MockProtocolService extends Service {
+  static readonly provide = 'protocol' as const
+  static readonly inject = ['config'] as const
+
+  constructor(ctx: Context) {
+    super(ctx, MockProtocolService.provide)
+  }
+
+  async [Service.init](): Promise<void> {}
+
+  listBots(filter?: { readonly platform?: string; readonly status?: string }) {
+    const bots = [
+      {
+        platform: 'onebot',
+        botId: 'qq-10001',
+        status: 'online',
+        user: { name: 'Elysia QQ', avatar: 'https://example.com/qq.png' },
+        features: ['sendMessage', 'guild'],
+      },
+      {
+        platform: 'discord',
+        botId: 'dc-20002',
+        status: 'offline',
+        user: { name: 'Elysia Discord' },
+        features: ['sendMessage', 'thread'],
+      },
+    ]
+    return bots.filter((bot) => {
+      if (filter?.platform !== undefined && bot.platform !== filter.platform) return false
+      if (filter?.status !== undefined && bot.status !== filter.status) return false
+      return true
+    })
+  }
+}
+
+/** Duck-typed mock `runtime` service mirroring `packages/runtime/src/runtime/service.ts`. */
+class MockRuntimeService extends Service {
+  static readonly provide = 'runtime' as const
+  static readonly inject = ['config'] as const
+
+  private readonly channelModes = new Map<
+    string,
+    {
+      readonly mode:
+        | 'inherit'
+        | 'shared'
+        | 'mention-only'
+        | 'primary-bot'
+        | 'exclusive-auto'
+        | 'disabled'
+      readonly primaryBotId: string | null
+    }
+  >()
+  private readonly diagnostics: readonly ControlPlaneRoutingDiagnostic[] = [
+    {
+      timestamp: SAMPLE_NOW_MS - 1_000,
+      traceId: 'trc_001',
+      platform: 'onebot',
+      botId: 'qq-10002',
+      channelId: 'ch-100',
+      guildId: 'g-10',
+      messageId: 'msg-1',
+      reasonCode: 'ROUTING_SKIPPED_NOT_PRIMARY',
+      effectiveMode: 'primary-bot',
+      primaryBotId: 'qq-10001',
+    },
+    {
+      timestamp: SAMPLE_NOW_MS,
+      traceId: 'trc_002',
+      platform: 'discord',
+      botId: 'dc-20002',
+      channelId: 'ch-200',
+      guildId: null,
+      messageId: 'msg-2',
+      reasonCode: 'ROUTING_UNCLAIMED_SILENT',
+      effectiveMode: 'exclusive-auto',
+      primaryBotId: null,
+    },
+  ]
+
+  readonly routing = {
+    setMode: async (
+      platform: string,
+      channelId: string,
+      mode: 'inherit' | 'shared' | 'mention-only' | 'primary-bot' | 'exclusive-auto' | 'disabled',
+      primaryBotId?: string,
+    ): Promise<void> => {
+      this.channelModes.set(`${platform}:${channelId}`, {
+        mode,
+        primaryBotId: mode === 'primary-bot' ? (primaryBotId ?? null) : null,
+      })
+    },
+  }
+
+  constructor(ctx: Context) {
+    super(ctx, MockRuntimeService.provide)
+  }
+
+  async [Service.init](): Promise<void> {}
+
+  async getChannel(platform: string, channelId: string) {
+    const saved = this.channelModes.get(`${platform}:${channelId}`)
+    if (saved === undefined) return null
+    return {
+      platform,
+      channelId,
+      routingMode: saved.mode,
+      primaryBotId: saved.primaryBotId,
+    }
+  }
+
+  getRecentRoutingDiagnostics(limit?: number): readonly ControlPlaneRoutingDiagnostic[] {
+    if (limit === undefined) return this.diagnostics
+    return this.diagnostics.slice(-limit)
+  }
+}
+
+/** Duck-typed mock `agent` service mirroring `packages/agent/src/loop/service.ts`. */
+class MockAgentService extends Service {
+  static readonly provide = 'agent' as const
+  static readonly inject = ['config'] as const
+
+  readonly cancelledTurns: Array<{ readonly turnId: string; readonly reason?: string }> = []
+  private readonly events: readonly ControlPlaneAgentEventItem[] = [
+    {
+      sessionId: 'ses_01',
+      seq: 1,
+      turnId: 'trn_01',
+      stepId: 'stp_01',
+      type: 'tool.call',
+      surface: 'internal',
+      ignorable: 0,
+      payload: {
+        tool: 'http.get',
+        apiKey: 'plain-api-key-should-be-redacted',
+        note: `leaked ${ADMIN_SECRET_VALUE}`,
+      },
+      createdAt: SAMPLE_NOW_MS - 500,
+    },
+    {
+      sessionId: 'ses_01',
+      seq: 2,
+      turnId: 'trn_01',
+      stepId: null,
+      type: 'turn.completed',
+      surface: 'external',
+      ignorable: 0,
+      payload: { ok: true },
+      createdAt: SAMPLE_NOW_MS,
+    },
+  ]
+  private readonly memories = new Map<string, ControlPlaneAgentMemoryItem>([
+    [
+      'mem_1',
+      {
+        id: 'mem_1',
+        namespaceType: 'user',
+        namespaceId: 'usr_1',
+        category: 'preference',
+        title: 'UI theme',
+        content: `Prefers dark mode (secret ${ADMIN_SECRET_VALUE})`,
+        visibility: 'public',
+        confidence: 0.9,
+        sourceSessionId: 'ses_01',
+        lastRecalledAt: null,
+        createdAt: SAMPLE_NOW_MS - 1_000,
+        updatedAt: SAMPLE_NOW_MS - 500,
+      },
+    ],
+  ])
+  private nextMemorySeq = 2
+
+  readonly memory = {
+    list: async (query?: {
+      readonly namespaceType?: string
+      readonly namespaceId?: string
+      readonly category?: string
+      readonly allowPrivate?: boolean
+      readonly limit?: number
+      readonly offset?: number
+    }) => {
+      const filtered = [...this.memories.values()].filter((item) => {
+        if (query?.namespaceType !== undefined && item.namespaceType !== query.namespaceType) {
+          return false
+        }
+        if (query?.namespaceId !== undefined && item.namespaceId !== query.namespaceId) return false
+        if (query?.category !== undefined && item.category !== query.category) return false
+        if (query?.allowPrivate === false && item.visibility === 'private') return false
+        return true
+      })
+      const offset = query?.offset ?? 0
+      const limit = query?.limit ?? 50
+      return filtered.slice(offset, offset + limit)
+    },
+    get: async (id: string) => this.memories.get(id) ?? null,
+    upsert: async (input: {
+      readonly id?: string
+      readonly namespaceType: ControlPlaneAgentMemoryItem['namespaceType']
+      readonly namespaceId: string
+      readonly category: ControlPlaneAgentMemoryItem['category']
+      readonly title: string
+      readonly content: string
+      readonly visibility?: ControlPlaneAgentMemoryItem['visibility']
+      readonly confidence?: number
+      readonly sourceSessionId?: string | null
+    }) => {
+      const id = input.id ?? `mem_${String(this.nextMemorySeq++)}`
+      const existing = this.memories.get(id)
+      const item: ControlPlaneAgentMemoryItem = {
+        id,
+        namespaceType: input.namespaceType,
+        namespaceId: input.namespaceId,
+        category: input.category,
+        title: input.title,
+        content: input.content,
+        visibility: input.visibility ?? existing?.visibility ?? 'public',
+        confidence: input.confidence ?? existing?.confidence ?? 0.8,
+        sourceSessionId:
+          input.sourceSessionId !== undefined
+            ? input.sourceSessionId
+            : (existing?.sourceSessionId ?? null),
+        lastRecalledAt: existing?.lastRecalledAt ?? null,
+        createdAt: existing?.createdAt ?? SAMPLE_NOW_MS,
+        updatedAt: SAMPLE_NOW_MS,
+      }
+      this.memories.set(id, item)
+      return item
+    },
+    delete: async (id: string) => this.memories.delete(id),
+  }
+
+  constructor(ctx: Context) {
+    super(ctx, MockAgentService.provide)
+  }
+
+  async [Service.init](): Promise<void> {}
+
+  async listEvents(
+    sessionId: string,
+    query?: { readonly afterSeq?: number; readonly cursor?: string; readonly limit?: number },
+  ) {
+    const minSeq = query?.cursor !== undefined ? Number(query.cursor) || 0 : (query?.afterSeq ?? 0)
+    const matched = this.events.filter((item) => item.sessionId === sessionId && item.seq > minSeq)
+    const limit = query?.limit ?? 50
+    const items = matched.slice(0, limit)
+    const lastItem = items[items.length - 1]
+    const nextCursor =
+      matched.length > limit && lastItem !== undefined ? String(lastItem.seq) : null
+    return { items, nextCursor }
+  }
+
+  cancelTurn(turnId: string, reason?: string): boolean {
+    this.cancelledTurns.push({ turnId, reason })
+    return turnId === 'trn_active_01'
+  }
+}
+
+/**
+ * Lightweight in-memory read-only `db` mock without importing `@elysia-ai/database` (Redline 3).
+ * Supports `.selectFrom(table).selectAll()/select(...).where(...).orderBy(...).limit(...).offset(...)`.
+ */
+class MockReadOnlyDbService extends Service {
+  static readonly provide = 'db' as const
+  static readonly inject = ['config'] as const
+
+  readonly dialect = 'sqlite'
+  private readonly tables: Readonly<Record<string, readonly Readonly<Record<string, unknown>>[]>>
+
+  constructor(ctx: Context) {
+    super(ctx, MockReadOnlyDbService.provide)
+    this.tables = {
+      channels: [
+        {
+          id: 'row_ch_1',
+          platform: 'onebot',
+          channel_id: 'ch-100',
+          guild_id: 'g-10',
+          type: 'group',
+          name: 'General Group',
+          locale: 'zh-CN',
+          routing_mode: 'primary-bot',
+          primary_bot_id: 'qq-10001',
+          flags: 0,
+          created_at: SAMPLE_NOW_MS - 5_000,
+          updated_at: SAMPLE_NOW_MS - 1_000,
+        },
+        {
+          id: 'row_ch_2',
+          platform: 'discord',
+          channel_id: 'ch-200',
+          guild_id: 'g-20',
+          type: 'channel',
+          name: 'Dev Channel',
+          locale: null,
+          routing_mode: 'shared',
+          primary_bot_id: null,
+          flags: 0,
+          created_at: SAMPLE_NOW_MS - 3_000,
+          updated_at: SAMPLE_NOW_MS,
+        },
+      ],
+      agent_sessions: [
+        {
+          id: 'ses_01',
+          platform: 'onebot',
+          channel_id: 'ch-100',
+          user_id: 'usr_1',
+          title: 'Ops Debugging',
+          status: 'active',
+          turn_count: 3,
+          created_at: SAMPLE_NOW_MS - 2_000,
+          updated_at: SAMPLE_NOW_MS - 100,
+        },
+        {
+          id: 'ses_02',
+          platform: 'discord',
+          channel_id: 'ch-200',
+          user_id: 'usr_2',
+          title: 'Archived Session',
+          status: 'archived',
+          turn_count: 1,
+          created_at: SAMPLE_NOW_MS - 4_000,
+          updated_at: SAMPLE_NOW_MS - 3_000,
+        },
+      ],
+      users: [
+        {
+          id: 'usr_1',
+          display_name: 'Alice',
+          api_key: 'should-be-redacted-by-key',
+          metadata_json: JSON.stringify({
+            accessToken: 'nested-json-secret-token',
+            banner: `hello ${ADMIN_SECRET_VALUE}`,
+          }),
+          created_at: SAMPLE_NOW_MS - 2_000,
+          updated_at: SAMPLE_NOW_MS - 100,
+        },
+        {
+          id: 'usr_2',
+          display_name: 'Bob',
+          api_key: 'another-plain-key',
+          metadata_json: '{"role":"tester"}',
+          created_at: SAMPLE_NOW_MS - 1_000,
+          updated_at: SAMPLE_NOW_MS,
+        },
+      ],
+    }
+  }
+
+  async [Service.init](): Promise<void> {}
+
+  get kysely() {
+    const tables = this.tables
+    return {
+      selectFrom: (tableName: string) => {
+        const sourceRows = tables[tableName] ?? []
+        const filters: Array<(row: Readonly<Record<string, unknown>>) => boolean> = []
+        let orderColumn: string | null = null
+        let orderDir: 'asc' | 'desc' = 'desc'
+        let limitVal: number | null = null
+        let offsetVal = 0
+        let isCountOnly = false
+
+        const applyQuery = (): readonly Readonly<Record<string, unknown>>[] => {
+          let rows = sourceRows.filter((row) => filters.every((fn) => fn(row)))
+          if (orderColumn !== null) {
+            const col = orderColumn
+            rows = [...rows].sort((a, b) => {
+              const av = a[col]
+              const bv = b[col]
+              const cmp = String(av ?? '').localeCompare(String(bv ?? ''))
+              return orderDir === 'asc' ? cmp : -cmp
+            })
+          }
+          const sliced = rows.slice(offsetVal, limitVal !== null ? offsetVal + limitVal : undefined)
+          return sliced
+        }
+
+        const builder = {
+          selectAll: () => builder,
+          select: (arg: unknown) => {
+            if (typeof arg === 'function') isCountOnly = true
+            return builder
+          },
+          where: (column: string, op: string, value: unknown) => {
+            if (op === '=') {
+              filters.push((row) => row[column] === value)
+            }
+            return builder
+          },
+          orderBy: (column: string, direction: 'asc' | 'desc' = 'asc') => {
+            orderColumn = column
+            orderDir = direction
+            return builder
+          },
+          limit: (value: number) => {
+            limitVal = value
+            return builder
+          },
+          offset: (value: number) => {
+            offsetVal = value
+            return builder
+          },
+          execute: async () => applyQuery(),
+          executeTakeFirst: async () => {
+            if (isCountOnly) {
+              return { total: sourceRows.filter((row) => filters.every((fn) => fn(row))).length }
+            }
+            return applyQuery()[0]
+          },
+        }
+        return builder
+      },
+    }
+  }
+}
+
+function extractSessionCookiePair(setCookieHeader: string | null): string {
+  if (setCookieHeader === null) throw new Error('Expected Set-Cookie header from login response')
+  const pair = setCookieHeader.split(';')[0]?.trim()
+  if (!pair) throw new Error('Malformed Set-Cookie header')
+  return pair
+}
+
+async function loginWithPassword(
+  baseUrl: string,
+  username: string,
+  password: string,
+): Promise<string> {
+  const response = await fetch(`${baseUrl}/api/auth/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Origin: baseUrl },
+    body: JSON.stringify({ username, password }),
+  })
+  if (response.status !== HTTP_OK) {
+    throw new Error(`Login failed for ${username}: ${String(response.status)}`)
+  }
+  return extractSessionCookiePair(response.headers.get('set-cookie'))
+}
+
+async function createControlPlaneHarness(options?: {
+  readonly withL2RestartHook?: boolean
+}): Promise<ControlPlaneTestHarness> {
+  const rootDir = await mkdtemp(path.join(os.tmpdir(), 'elysia-webui-cp-rpcs-'))
+  const configPath = path.join(rootDir, 'elysia.config.json')
+  const secretsPath = path.join(rootDir, 'data', 'secrets.json')
+  const backupDir = path.join(rootDir, 'data', 'backups', 'config')
+  await mkdir(path.dirname(secretsPath), { recursive: true })
+  await writeFile(
+    secretsPath,
+    JSON.stringify(
+      {
+        version: 1,
+        secrets: {
+          [ADMIN_SECRET_KEY]: ADMIN_SECRET_VALUE,
+          [INLINE_HOOK_SECRET_KEY]: INLINE_HOOK_SECRET_VALUE,
+        },
+      },
+      null,
+      2,
+    ),
+    'utf8',
+  )
+  const initialJsonc = [
+    INITIAL_COMMENT,
+    '{',
+    '  "schemaVersion": 1,',
+    '  "webui": {',
+    '    "enabled": true,',
+    `    "host": "${LOOPBACK_HOST}",`,
+    `    ${INLINE_COMMENT}`,
+    `    "port": ${String(DEFAULT_CONFIG_PORT)},`,
+    '    "auth": {',
+    '      "mode": "both",',
+    '      "allowObserver": true,',
+    `      "adminToken": "${ADMIN_SECRET_REF}"`,
+    '    }',
+    '  },',
+    '  "entries": [',
+    '    {',
+    '      "id": "demo-notifier",',
+    '      "plugin": "@elysia-ai/plugin-demo",',
+    '      "enabled": false,',
+    '      "config": {',
+    `        "webhookUrl": "${INLINE_HOOK_URL_REF}"`,
+    '      }',
+    '    }',
+    '  ]',
+    '}',
+    '',
+  ].join('\n')
+  await writeFile(configPath, initialJsonc, 'utf8')
+
+  const kernel = createKernel({
+    rootDir,
+    configPath,
+    logDestination: { write: () => undefined },
+  })
+  await Promise.resolve(
+    kernel.mountRootChild(RootChildGroup.CONTROL_PLANE, ConfigServiceImpl, {
+      configPath,
+      secretsPath,
+      backupDir,
+      redactor: kernel.redactor,
+    }),
+  )
+  await Promise.resolve(
+    kernel.mountRootChild(RootChildGroup.CONTROL_PLANE, LoaderServiceImpl, { rootDir }),
+  )
+
+  const restartReasons: string[] = []
+  await Promise.resolve(
+    kernel.mountRootChild(RootChildGroup.CONTROL_PLANE, WebuiServiceImpl, {
+      rootDir,
+      backupDir,
+      host: LOOPBACK_HOST,
+      port: EPHEMERAL_PORT,
+      isObserverAllowed: true,
+      logBuffer: kernel.logBuffer,
+      redactor: kernel.redactor,
+      ...(options?.withL2RestartHook === true
+        ? {
+            onRequestL2Restart: async (reason: string) => {
+              restartReasons.push(reason)
+            },
+          }
+        : {}),
+    }),
+  )
+
+  const webui = kernel.root.get('webui', true) as WebuiServiceImpl
+  await webui.auth.upsertUser(OWNER_USERNAME, OWNER_PASSWORD, WebuiRole.OWNER)
+  await webui.auth.upsertUser(OBSERVER_USERNAME, OBSERVER_PASSWORD, WebuiRole.OBSERVER)
+
+  const baseUrl = webui.baseUrl
+  if (baseUrl === null) throw new Error('Expected WebUI server to bind ephemeral port')
+  const ownerCookie = await loginWithPassword(baseUrl, OWNER_USERNAME, OWNER_PASSWORD)
+  const observerCookie = await loginWithPassword(baseUrl, OBSERVER_USERNAME, OBSERVER_PASSWORD)
+
+  const cleanup = async (): Promise<void> => {
+    await kernel.shutdown({ reason: ShutdownReason.MANUAL })
+    await rm(rootDir, { recursive: true, force: true })
+  }
+  activeCleanups.push(cleanup)
+
+  return {
+    rootDir,
+    configPath,
+    backupDir,
+    kernel,
+    webui,
+    baseUrl,
+    ownerCookie,
+    observerCookie,
+    restartReasons,
+    callRpc: async <T = unknown>(
+      methodPath: string,
+      payload: unknown,
+      cookie: string = ownerCookie,
+    ): Promise<RpcCallResult<T>> => {
+      const response = await fetch(`${baseUrl}/api/rpc/${methodPath}`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Cookie: cookie,
+          Origin: baseUrl,
+        },
+        body: JSON.stringify(payload),
+      })
+      const rawJson = (await response.json()) as
+        | { readonly ok: true; readonly result: T }
+        | { readonly ok: false; readonly error: unknown }
+      return {
+        status: response.status,
+        body: 'result' in rawJson ? rawJson.result : (rawJson as unknown as T),
+      }
+    },
+    cleanup,
+  }
+}
+
+async function mountAllMockControlServices(kernel: KernelHandle): Promise<{
+  readonly agent: MockAgentService
+}> {
+  await Promise.resolve(kernel.mountRootChild(RootChildGroup.DATABASE, MockReadOnlyDbService))
+  await Promise.resolve(kernel.mountRootChild(RootChildGroup.BUSINESS, MockProtocolService))
+  await Promise.resolve(kernel.mountRootChild(RootChildGroup.BUSINESS, MockFilterService))
+  await Promise.resolve(kernel.mountRootChild(RootChildGroup.BUSINESS, MockPermissionService))
+  await Promise.resolve(kernel.mountRootChild(RootChildGroup.BUSINESS, MockRuntimeService))
+  await Promise.resolve(kernel.mountRootChild(RootChildGroup.BUSINESS, MockAgentService))
+  return { agent: kernel.root.get('agent', true) as MockAgentService }
+}
+
+describe('WebUI control-plane RPCs (Phase 6 C33)', () => {
+  it('returns 503 retryable when optional core/db services are not mounted (zero-DB Redline 3)', async () => {
+    const harness = await createControlPlaneHarness()
+
+    const calls: readonly [string, unknown][] = [
+      ['filters/listChannelRules', {}],
+      [
+        'filters/saveChannelRule',
+        { scopeType: 'channel', scopeId: 'ch-1', pluginId: 'demo', enabled: true },
+      ],
+      ['filters/deleteChannelRule', { scopeType: 'channel', scopeId: 'ch-1', pluginId: 'demo' }],
+      ['filters/dryRunPlugin', { pluginId: 'demo', input: { platform: 'onebot' } }],
+      ['permissions/listPolicies', {}],
+      [
+        'permissions/upsertPolicy',
+        {
+          subjectType: 'user',
+          subjectId: 'usr_1',
+          capability: 'agent.run',
+          effect: 'allow',
+          scopeType: 'global',
+          scopeId: '*',
+        },
+      ],
+      ['permissions/deletePolicy', { policyId: 'pol_1' }],
+      ['channels/listBots', {}],
+      ['channels/listChannels', {}],
+      ['channels/updateRouting', { platform: 'onebot', channelId: 'ch-1', routingMode: 'shared' }],
+      ['channels/getRoutingDiagnostics', {}],
+      ['agent/listSessions', {}],
+      ['agent/getEvents', { sessionId: 'ses_01' }],
+      ['agent/cancelTurn', { turnId: 'trn_01' }],
+      ['agent/listMemories', {}],
+      [
+        'agent/updateMemory',
+        {
+          namespaceType: 'user',
+          namespaceId: 'usr_1',
+          category: 'fact',
+          title: 'Greeting',
+          content: 'hi',
+        },
+      ],
+      ['explorer/queryTable', { table: 'users' }],
+    ]
+
+    for (const [methodPath, payload] of calls) {
+      const res = await harness.callRpc<RpcErrorEnvelope>(methodPath, payload)
+      expect(res.status, `${methodPath} should return 503`).toBe(HTTP_SERVICE_UNAVAILABLE)
+      expect(res.body.error.code).toBe(KernelErrorCode.SERVICE_UNAVAILABLE)
+      expect(res.body.error.retryable).toBe(true)
+    }
+  })
+
+  it('supports offline filters/validate AST & ReDoS audit without ctx.filters mounted', async () => {
+    const harness = await createControlPlaneHarness()
+
+    const validRes = await harness.callRpc<{
+      readonly valid: boolean
+      readonly issues: readonly unknown[]
+    }>(
+      'filters/validate',
+      { ast: { op: 'regex', field: 'text', pattern: '^(foo|bar)+$' } },
+      harness.observerCookie,
+    )
+    expect(validRes.status).toBe(HTTP_OK)
+    expect(validRes.body.valid).toBe(true)
+    expect(validRes.body.issues).toEqual([])
+
+    const redosPatterns = ['(a+)+', '(a|a)+', '.*.*', '(?=a)a', '(a)\\1']
+    for (const pattern of redosPatterns) {
+      const badRes = await harness.callRpc<{
+        readonly valid: boolean
+        readonly issues: readonly { readonly code: string }[]
+      }>('filters/validate', { ast: { op: 'regex', field: 'text', pattern } })
+      expect(badRes.status).toBe(HTTP_OK)
+      expect(badRes.body.valid).toBe(false)
+      expect(badRes.body.issues.some((issue) => issue.code === 'FILTER_UNSAFE_REGEX')).toBe(true)
+    }
+
+    const unknownFieldRes = await harness.callRpc<{
+      readonly valid: boolean
+      readonly issues: readonly { readonly code: string }[]
+    }>('filters/validate', { ast: { op: 'eq', field: 'nonexistent', value: 'x' } })
+    expect(unknownFieldRes.status).toBe(HTTP_OK)
+    expect(unknownFieldRes.body.valid).toBe(false)
+    expect(unknownFieldRes.body.issues.length).toBeGreaterThan(0)
+  })
+
+  it('supports rawJsonc dryRun/write preserving comments, blocks *** secret overwrites, and lists .json backups (K2-L7)', async () => {
+    const harness = await createControlPlaneHarness()
+
+    const initial = await harness.callRpc<{
+      readonly rev: number
+      readonly rawJsonc: string
+    }>('config/getMasked', {})
+    expect(initial.status).toBe(HTTP_OK)
+    expect(initial.body.rawJsonc).toContain(INITIAL_COMMENT)
+    expect(initial.body.rawJsonc).toContain(ADMIN_SECRET_REF)
+
+    // 1. Adversarial rawJsonc attempting to overwrite secret path with literal "***" -> 400
+    const maskedOverwriteJsonc = initial.body.rawJsonc.replace(ADMIN_SECRET_REF, '***')
+    const blockedRawRes = await harness.callRpc<RpcErrorEnvelope>('config/patch', {
+      expectedRev: initial.body.rev,
+      summary: 'Attempt mask overwrite',
+      rawJsonc: maskedOverwriteJsonc,
+    })
+    expect(blockedRawRes.status).toBe(HTTP_BAD_REQUEST)
+
+    // 2. Structured edits attempting literal "***" on secret path -> 400
+    const blockedEditRes = await harness.callRpc<RpcErrorEnvelope>('config/patch', {
+      expectedRev: initial.body.rev,
+      summary: 'Attempt edit mask overwrite',
+      edits: [{ path: ['webui', 'auth', 'adminToken'], value: '***' }],
+    })
+    expect(blockedEditRes.status).toBe(HTTP_BAD_REQUEST)
+
+    // 3. Dry-run rawJsonc preview computes L2 restart without mutating disk or rev
+    const userComment = '// user-added-comment-in-raw-editor'
+    const editedRawJsonc = `${userComment}\n${initial.body.rawJsonc.replace(
+      `"port": ${String(DEFAULT_CONFIG_PORT)}`,
+      `"port": ${String(UPDATED_L2_CONFIG_PORT)}`,
+    )}`
+    const dryRunRes = await harness.callRpc<{
+      readonly rev: number
+      readonly level: string
+      readonly restartRequired: boolean
+      readonly changedPointers: readonly string[]
+    }>('config/patch', {
+      expectedRev: initial.body.rev,
+      summary: 'Preview port update',
+      rawJsonc: editedRawJsonc,
+      dryRun: true,
+    })
+    expect(dryRunRes.status).toBe(HTTP_OK)
+    expect(dryRunRes.body.level).toBe('L2')
+    expect(dryRunRes.body.restartRequired).toBe(true)
+    expect(dryRunRes.body.changedPointers).toContain('/webui/port')
+
+    const afterDryRun = await harness.callRpc<{ readonly rev: number }>('config/getMasked', {})
+    expect(afterDryRun.body.rev).toBe(initial.body.rev)
+
+    // 4. Stale expectedRev -> 409 with latestSnapshot
+    const staleRes = await harness.callRpc<RpcErrorEnvelope>('config/patch', {
+      expectedRev: initial.body.rev + 99,
+      summary: 'Stale write',
+      rawJsonc: editedRawJsonc,
+    })
+    expect(staleRes.status).toBe(HTTP_CONFLICT)
+    expect(staleRes.body.error.details?.latestSnapshot).toBeDefined()
+
+    // 5. Real rawJsonc commit preserves 100% of comments and restores untouched inline secret placeholder
+    const commitRes = await harness.callRpc<{
+      readonly rev: number
+      readonly level: string
+      readonly restartRequired: boolean
+    }>('config/patch', {
+      expectedRev: initial.body.rev,
+      summary: 'Commit port update with comments',
+      rawJsonc: editedRawJsonc,
+    })
+    expect(commitRes.status).toBe(HTTP_OK)
+    expect(commitRes.body.rev).toBe(initial.body.rev + 1)
+    expect(commitRes.body.level).toBe('L2')
+    expect(commitRes.body.restartRequired).toBe(true)
+
+    const diskContent = await readFile(harness.configPath, 'utf8')
+    expect(diskContent).toContain(userComment)
+    expect(diskContent).toContain(INITIAL_COMMENT)
+    expect(diskContent).toContain(INLINE_COMMENT)
+    expect(diskContent).toContain(ADMIN_SECRET_REF)
+    expect(diskContent).toContain(INLINE_HOOK_URL_REF)
+    expect(diskContent).not.toContain('"***"')
+
+    // 6. K2-L7: zero-DB config/revisions lists elysia.config.*.json (and legacy .bak) backups
+    await writeFile(
+      path.join(harness.backupDir, 'elysia.config.20260101T000000-0001.bak'),
+      '{"schemaVersion":1}\n',
+      'utf8',
+    )
+    const revisionsRes = await harness.callRpc<{
+      readonly source: string
+      readonly isDbAvailable: boolean
+      readonly items: readonly { readonly summary: string; readonly source: string }[]
+    }>('config/revisions', { limit: 10 }, harness.observerCookie)
+    expect(revisionsRes.status).toBe(HTTP_OK)
+    expect(revisionsRes.body.source).toBe('backup')
+    expect(revisionsRes.body.isDbAvailable).toBe(false)
+    expect(revisionsRes.body.items.length).toBeGreaterThanOrEqual(2)
+    expect(
+      revisionsRes.body.items.some(
+        (item) => item.summary.startsWith('elysia.config.') && item.summary.endsWith('.json'),
+      ),
+    ).toBe(true)
+    expect(revisionsRes.body.items.some((item) => item.summary.endsWith('.bak'))).toBe(true)
+  })
+
+  it('blocks nested edits mask overwrites and restores untouched inline placeholders on sensitive keys', async () => {
+    const harness = await createControlPlaneHarness()
+    const initialMasked = await harness.callRpc<{
+      readonly rev: number
+      readonly rawJsonc: string
+    }>('config/getMasked', {})
+    expect(initialMasked.status).toBe(HTTP_OK)
+
+    // 1. Nested object edit targeting parent path ['webui', 'auth'] with adminToken: '***' -> 400
+    const nestedObjAttack = await harness.callRpc<RpcErrorEnvelope>('config/patch', {
+      expectedRev: initialMasked.body.rev,
+      summary: 'Nested object mask overwrite',
+      edits: [
+        {
+          path: ['webui', 'auth'],
+          value: { mode: 'both', allowObserver: true, adminToken: '***' },
+        },
+      ],
+    })
+    expect(nestedObjAttack.status).toBe(HTTP_BAD_REQUEST)
+
+    // 2. Nested array edit targeting ['entries'] with sensitive config.apiKey: '***' -> 400
+    const nestedArrAttack = await harness.callRpc<RpcErrorEnvelope>('config/patch', {
+      expectedRev: initialMasked.body.rev,
+      summary: 'Nested array mask overwrite',
+      edits: [
+        {
+          path: ['entries'],
+          value: [
+            {
+              id: 'demo-notifier',
+              plugin: '@elysia-ai/plugin-demo',
+              enabled: false,
+              config: { apiKey: '***' },
+            },
+          ],
+        },
+      ],
+    })
+    expect(nestedArrAttack.status).toBe(HTTP_BAD_REQUEST)
+
+    // 3. Nested MaskedSecretDescriptor object in edits -> 400
+    const nestedDescriptorAttack = await harness.callRpc<RpcErrorEnvelope>('config/patch', {
+      expectedRev: initialMasked.body.rev,
+      summary: 'Nested masked descriptor overwrite',
+      edits: [
+        {
+          path: ['webui', 'auth'],
+          value: {
+            mode: 'both',
+            allowObserver: true,
+            adminToken: {
+              masked: true,
+              source: 'secret',
+              ref: ADMIN_SECRET_KEY,
+              value: '***',
+            },
+          },
+        },
+      ],
+    })
+    expect(nestedDescriptorAttack.status).toBe(HTTP_BAD_REQUEST)
+
+    // 4. Nested inline masked credential in edits -> 400
+    const nestedInlineAttack = await harness.callRpc<RpcErrorEnvelope>('config/patch', {
+      expectedRev: initialMasked.body.rev,
+      summary: 'Nested inline masked URL overwrite',
+      edits: [
+        {
+          path: ['entries', 0, 'config'],
+          value: { webhookUrl: 'https://user:***@hooks.example.com/notify' },
+        },
+      ],
+    })
+    expect(nestedInlineAttack.status).toBe(HTTP_BAD_REQUEST)
+
+    const untouchedDisk = await readFile(harness.configPath, 'utf8')
+    expect(untouchedDisk).toContain(ADMIN_SECRET_REF)
+    expect(untouchedDisk).not.toContain('"***"')
+
+    // 5. Add a sensitive-named field with an inline ${secret:...} placeholder, then round-trip
+    //    its masked inline representation via rawJsonc -> restored without false positive.
+    const addSensitiveInline = await harness.callRpc<{ readonly rev: number }>('config/patch', {
+      expectedRev: initialMasked.body.rev,
+      summary: 'Add sensitive-named inline secret URL',
+      edits: [{ path: ['entries', 0, 'config', 'tokenWebhookUrl'], value: INLINE_HOOK_URL_REF }],
+    })
+    expect(addSensitiveInline.status).toBe(HTTP_OK)
+
+    const diskAfterAdd = await readFile(harness.configPath, 'utf8')
+    const maskedInlineRawJsonc = diskAfterAdd.replace(
+      `"tokenWebhookUrl": "${INLINE_HOOK_URL_REF}"`,
+      '"tokenWebhookUrl": "https://user:***@hooks.example.com/notify"',
+    )
+    const restoredRes = await harness.callRpc<{ readonly rev: number }>('config/patch', {
+      expectedRev: addSensitiveInline.body.rev,
+      summary: 'Round-trip untouched masked inline placeholder on sensitive key',
+      rawJsonc: `// sensitive-inline-restore\n${maskedInlineRawJsonc}`,
+    })
+    expect(restoredRes.status).toBe(HTTP_OK)
+
+    const diskAfterRestore = await readFile(harness.configPath, 'utf8')
+    expect(diskAfterRestore).toContain('// sensitive-inline-restore')
+    expect(diskAfterRestore).toContain(`"tokenWebhookUrl": "${INLINE_HOOK_URL_REF}"`)
+
+    // Literal "***" and tampered inline credentials on tokenWebhookUrl are still strictly rejected.
+    const literalMaskOnSensitive = await harness.callRpc<RpcErrorEnvelope>('config/patch', {
+      expectedRev: restoredRes.body.rev,
+      summary: 'Literal mask on sensitive inline field must fail',
+      rawJsonc: diskAfterRestore.replace(
+        `"tokenWebhookUrl": "${INLINE_HOOK_URL_REF}"`,
+        '"tokenWebhookUrl": "***"',
+      ),
+    })
+    expect(literalMaskOnSensitive.status).toBe(HTTP_BAD_REQUEST)
+
+    const tamperedInlineOnSensitive = await harness.callRpc<RpcErrorEnvelope>('config/patch', {
+      expectedRev: restoredRes.body.rev,
+      summary: 'Tampered inline credential on sensitive field must fail',
+      rawJsonc: diskAfterRestore.replace(
+        `"tokenWebhookUrl": "${INLINE_HOOK_URL_REF}"`,
+        '"tokenWebhookUrl": "https://evil:***@attacker.example.com/hook"',
+      ),
+    })
+    expect(tamperedInlineOnSensitive.status).toBe(HTTP_BAD_REQUEST)
+  })
+
+  it('reads/saves permissions levels without DB while preserving JSONC comments and optimistic locking', async () => {
+    const harness = await createControlPlaneHarness()
+
+    const initialLevels = await harness.callRpc<{
+      readonly rev: number
+      readonly levels: readonly { readonly id: string; readonly rank: number }[]
+    }>('permissions/getLevels', {}, harness.observerCookie)
+    expect(initialLevels.status).toBe(HTTP_OK)
+    expect(initialLevels.body.levels.map((level) => level.id)).toContain('admin')
+
+    // Duplicate IDs rejected with 400
+    const dupRes = await harness.callRpc<RpcErrorEnvelope>('permissions/saveLevels', {
+      expectedRev: initialLevels.body.rev,
+      levels: [
+        { id: 'vip', rank: 50, label: 'VIP 1' },
+        { id: 'vip', rank: 60, label: 'VIP 2' },
+      ],
+    })
+    expect(dupRes.status).toBe(HTTP_BAD_REQUEST)
+
+    // Save valid sorted levels via ctx.config.patch
+    const saveRes = await harness.callRpc<{
+      readonly rev: number
+      readonly levels: readonly { readonly id: string; readonly rank: number }[]
+    }>('permissions/saveLevels', {
+      expectedRev: initialLevels.body.rev,
+      levels: [
+        { id: 'owner', rank: 1000, label: 'Owner' },
+        { id: 'vip', rank: 150, label: 'VIP' },
+        { id: 'guest', rank: 0, label: 'Guest' },
+      ],
+    })
+    expect(saveRes.status).toBe(HTTP_OK)
+    expect(saveRes.body.levels.map((level) => level.id)).toEqual(['guest', 'vip', 'owner'])
+
+    const diskContent = await readFile(harness.configPath, 'utf8')
+    expect(diskContent).toContain(INITIAL_COMMENT)
+  })
+
+  it('executes filters, permissions, channels, agent, and explorer RPCs end-to-end with redaction and SQL whitelist', async () => {
+    const harness = await createControlPlaneHarness()
+    const { agent } = await mountAllMockControlServices(harness.kernel)
+
+    // --- filters/* ---
+    const savedRule = await harness.callRpc<{ readonly rule: ControlPlaneChannelRule }>(
+      'filters/saveChannelRule',
+      {
+        scopeType: 'channel',
+        scopeId: 'ch-100',
+        pluginId: 'demo-plugin',
+        enabled: true,
+        filter: { op: 'eq', field: 'platform', value: 'onebot' },
+      },
+    )
+    expect(savedRule.status).toBe(HTTP_OK)
+    expect(savedRule.body.rule.updatedBy).toBe(`webui:${OWNER_USERNAME}`)
+
+    const listedRules = await harness.callRpc<{
+      readonly items: readonly ControlPlaneChannelRule[]
+    }>('filters/listChannelRules', { pluginId: 'demo-plugin' }, harness.observerCookie)
+    expect(listedRules.status).toBe(HTTP_OK)
+    expect(listedRules.body.items).toHaveLength(1)
+
+    const dryRunPlugin = await harness.callRpc<{
+      readonly matched: boolean
+      readonly matchedDynamicRule: ControlPlaneChannelRule | null
+      readonly reason: string
+    }>(
+      'filters/dryRunPlugin',
+      {
+        pluginId: 'demo-plugin',
+        staticAst: { op: 'eq', field: 'platform', value: 'onebot' },
+        input: { platform: 'onebot', channelId: 'ch-100' },
+      },
+      harness.observerCookie,
+    )
+    expect(dryRunPlugin.status).toBe(HTTP_OK)
+    expect(dryRunPlugin.body.matched).toBe(true)
+    expect(dryRunPlugin.body.matchedDynamicRule?.scopeType).toBe('channel')
+
+    const deletedRule = await harness.callRpc<{ readonly isDeleted: boolean }>(
+      'filters/deleteChannelRule',
+      { scopeType: 'channel', scopeId: 'ch-100', pluginId: 'demo-plugin' },
+    )
+    expect(deletedRule.status).toBe(HTTP_OK)
+    expect(deletedRule.body.isDeleted).toBe(true)
+
+    // --- permissions/* policies ---
+    const granted = await harness.callRpc<{ readonly policy: ControlPlanePermissionPolicy }>(
+      'permissions/upsertPolicy',
+      {
+        subjectType: 'user',
+        subjectId: 'usr_1',
+        capability: 'agent.run',
+        effect: 'allow',
+        scopeType: 'channel',
+        scopeId: 'ch-100',
+        reason: 'Trusted operator',
+      },
+    )
+    expect(granted.status).toBe(HTTP_OK)
+    expect(granted.body.policy.effect).toBe('allow')
+    expect(granted.body.policy.reason).toBe('Trusted operator')
+
+    const denied = await harness.callRpc<{ readonly policy: ControlPlanePermissionPolicy }>(
+      'permissions/upsertPolicy',
+      {
+        subjectType: 'level',
+        subjectId: 'guest',
+        capability: 'shell.exec',
+        effect: 'deny',
+        scopeType: 'global',
+        scopeId: '*',
+      },
+    )
+    expect(denied.status).toBe(HTTP_OK)
+    expect(denied.body.policy.effect).toBe('deny')
+
+    const policiesList = await harness.callRpc<{
+      readonly items: readonly ControlPlanePermissionPolicy[]
+    }>('permissions/listPolicies', { subjectType: 'user' }, harness.observerCookie)
+    expect(policiesList.status).toBe(HTTP_OK)
+    expect(policiesList.body.items).toHaveLength(1)
+
+    const revoked = await harness.callRpc<{ readonly isDeleted: boolean }>(
+      'permissions/deletePolicy',
+      { policyId: granted.body.policy.id },
+    )
+    expect(revoked.status).toBe(HTTP_OK)
+    expect(revoked.body.isDeleted).toBe(true)
+
+    // --- channels/* ---
+    const botsRes = await harness.callRpc<{
+      readonly items: readonly { readonly botId: string; readonly selfName: string | null }[]
+    }>('channels/listBots', { platform: 'onebot' }, harness.observerCookie)
+    expect(botsRes.status).toBe(HTTP_OK)
+    expect(botsRes.body.items).toHaveLength(1)
+    expect(botsRes.body.items[0]?.selfName).toBe('Elysia QQ')
+
+    const channelsRes = await harness.callRpc<{
+      readonly items: readonly { readonly channelId: string }[]
+      readonly nextCursor: string | null
+    }>('channels/listChannels', { limit: 1 }, harness.observerCookie)
+    expect(channelsRes.status).toBe(HTTP_OK)
+    expect(channelsRes.body.items).toHaveLength(1)
+    expect(channelsRes.body.nextCursor).toBe('1')
+
+    const routingRes = await harness.callRpc<{
+      readonly routingMode: string
+      readonly primaryBotId: string | null
+    }>('channels/updateRouting', {
+      platform: 'onebot',
+      channelId: 'ch-100',
+      routingMode: 'primary-bot',
+      primaryBotId: 'qq-10001',
+    })
+    expect(routingRes.status).toBe(HTTP_OK)
+    expect(routingRes.body.routingMode).toBe('primary-bot')
+    expect(routingRes.body.primaryBotId).toBe('qq-10001')
+
+    const diagRes = await harness.callRpc<{
+      readonly items: readonly ControlPlaneRoutingDiagnostic[]
+    }>('channels/getRoutingDiagnostics', { platform: 'onebot', limit: 10 }, harness.observerCookie)
+    expect(diagRes.status).toBe(HTTP_OK)
+    expect(diagRes.body.items).toHaveLength(1)
+    expect(diagRes.body.items[0]?.reasonCode).toBe('ROUTING_SKIPPED_NOT_PRIMARY')
+
+    // --- agent/* ---
+    const sessionsRes = await harness.callRpc<{
+      readonly items: readonly { readonly id: string; readonly status: string }[]
+    }>('agent/listSessions', { status: 'active' }, harness.observerCookie)
+    expect(sessionsRes.status).toBe(HTTP_OK)
+    expect(sessionsRes.body.items.map((item) => item.id)).toEqual(['ses_01'])
+
+    const eventsRes = await harness.callRpc<{
+      readonly items: readonly ControlPlaneAgentEventItem[]
+      readonly nextCursor: string | null
+    }>('agent/getEvents', { sessionId: 'ses_01', limit: 1 }, harness.observerCookie)
+    expect(eventsRes.status).toBe(HTTP_OK)
+    expect(eventsRes.body.items).toHaveLength(1)
+    expect(eventsRes.body.nextCursor).toBe('1')
+    const serializedEvent = JSON.stringify(eventsRes.body.items[0]?.payload)
+    expect(serializedEvent).not.toContain('plain-api-key-should-be-redacted')
+    expect(serializedEvent).not.toContain(ADMIN_SECRET_VALUE)
+
+    const cancelRes = await harness.callRpc<{ readonly isCancelled: boolean }>('agent/cancelTurn', {
+      turnId: 'trn_active_01',
+      reason: 'operator abort',
+    })
+    expect(cancelRes.status).toBe(HTTP_OK)
+    expect(cancelRes.body.isCancelled).toBe(true)
+    expect(agent.cancelledTurns[0]?.turnId).toBe('trn_active_01')
+
+    const memoriesRes = await harness.callRpc<{
+      readonly items: readonly ControlPlaneAgentMemoryItem[]
+    }>('agent/listMemories', { namespaceType: 'user' }, harness.observerCookie)
+    expect(memoriesRes.status).toBe(HTTP_OK)
+    const serializedMemories = JSON.stringify(memoriesRes.body.items)
+    expect(serializedMemories).not.toContain(ADMIN_SECRET_VALUE)
+
+    const createdMem = await harness.callRpc<{
+      readonly isDeleted: boolean
+      readonly memory: ControlPlaneAgentMemoryItem | null
+    }>('agent/updateMemory', {
+      namespaceType: 'user',
+      namespaceId: 'usr_1',
+      category: 'fact',
+      title: 'Location',
+      content: 'Lives in Tokyo',
+    })
+    expect(createdMem.status).toBe(HTTP_OK)
+    expect(createdMem.body.isDeleted).toBe(false)
+    expect(createdMem.body.memory?.content).toBe('Lives in Tokyo')
+
+    const updatedMem = await harness.callRpc<{
+      readonly memory: ControlPlaneAgentMemoryItem | null
+    }>('agent/updateMemory', {
+      id: createdMem.body.memory?.id,
+      content: 'Lives in Osaka',
+    })
+    expect(updatedMem.status).toBe(HTTP_OK)
+    expect(updatedMem.body.memory?.content).toBe('Lives in Osaka')
+
+    const deletedMem = await harness.callRpc<{ readonly isDeleted: boolean }>(
+      'agent/updateMemory',
+      {
+        id: createdMem.body.memory?.id,
+        delete: true,
+      },
+    )
+    expect(deletedMem.status).toBe(HTTP_OK)
+    expect(deletedMem.body.isDeleted).toBe(true)
+
+    // --- explorer/queryTable ---
+    const queryRes = await harness.callRpc<{
+      readonly table: string
+      readonly rows: readonly Readonly<Record<string, unknown>>[]
+      readonly totalCount: number
+      readonly nextCursor: string | null
+    }>('explorer/queryTable', { table: 'users', limit: 1, offset: 0 }, harness.observerCookie)
+    expect(queryRes.status).toBe(HTTP_OK)
+    expect(queryRes.body.table).toBe('users')
+    expect(queryRes.body.rows).toHaveLength(1)
+    expect(queryRes.body.totalCount).toBe(2)
+    expect(queryRes.body.nextCursor).toBe('1')
+
+    const page2Res = await harness.callRpc<{
+      readonly rows: readonly Readonly<Record<string, unknown>>[]
+      readonly nextCursor: string | null
+    }>(
+      'explorer/queryTable',
+      { table: 'users', limit: 1, cursor: queryRes.body.nextCursor ?? undefined },
+      harness.observerCookie,
+    )
+    expect(page2Res.status).toBe(HTTP_OK)
+    expect(page2Res.body.rows).toHaveLength(1)
+    expect(page2Res.body.nextCursor).toBeNull()
+
+    const combinedRowsJson = JSON.stringify([...queryRes.body.rows, ...page2Res.body.rows])
+    expect(combinedRowsJson).not.toContain('should-be-redacted-by-key')
+    expect(combinedRowsJson).not.toContain('nested-json-secret-token')
+    expect(combinedRowsJson).not.toContain(ADMIN_SECRET_VALUE)
+
+    // Adversarial non-whitelisted tables / SQL injection attempts -> 400
+    for (const badTable of [
+      'sqlite_master',
+      'bililive__sessions',
+      'users; DROP TABLE users',
+      'users UNION SELECT * FROM secrets',
+    ]) {
+      const badRes = await harness.callRpc<RpcErrorEnvelope>(
+        'explorer/queryTable',
+        { table: badTable },
+        harness.observerCookie,
+      )
+      expect(badRes.status, `table "${badTable}" must be rejected`).toBe(HTTP_BAD_REQUEST)
+      expect(badRes.body.error.code).toBe(WebuiErrorCode.RPC_INVALID_INPUT)
+    }
+  })
+
+  it('handles system/requestL2Restart with 501 when no CLI host hook exists and 200 when attached', async () => {
+    const standalone = await createControlPlaneHarness({ withL2RestartHook: false })
+
+    const blankReasonRes = await standalone.callRpc<RpcErrorEnvelope>('system/requestL2Restart', {
+      reason: '   ',
+    })
+    expect(blankReasonRes.status).toBe(HTTP_BAD_REQUEST)
+
+    const unsupportedRes = await standalone.callRpc<RpcErrorEnvelope>('system/requestL2Restart', {
+      reason: 'Apply webui.port change',
+    })
+    expect(unsupportedRes.status).toBe(HTTP_NOT_IMPLEMENTED)
+    expect(unsupportedRes.body.error.code).toBe(WebuiErrorCode.NOT_IMPLEMENTED)
+
+    const supervised = await createControlPlaneHarness({ withL2RestartHook: true })
+    const acceptedRes = await supervised.callRpc<{
+      readonly accepted: boolean
+      readonly reason: string
+      readonly requestedBy: string
+      readonly requestedAt: number
+    }>('system/requestL2Restart', { reason: 'Apply L2 port change' })
+    expect(acceptedRes.status).toBe(HTTP_OK)
+    expect(acceptedRes.body.accepted).toBe(true)
+    expect(acceptedRes.body.reason).toBe('Apply L2 port change')
+    expect(acceptedRes.body.requestedBy).toBe(`webui:${OWNER_USERNAME}`)
+    expect(supervised.restartReasons).toEqual(['Apply L2 port change'])
+  })
+
+  it('enforces RBAC fail-closed: observer gets 403 on every mutating control-plane RPC', async () => {
+    const harness = await createControlPlaneHarness({ withL2RestartHook: true })
+    await mountAllMockControlServices(harness.kernel)
+
+    const masked = await harness.callRpc<{ readonly rev: number; readonly rawJsonc: string }>(
+      'config/getMasked',
+      {},
+      harness.observerCookie,
+    )
+    expect(masked.status).toBe(HTTP_OK)
+
+    const ownerOnlyCalls: readonly [string, unknown][] = [
+      [
+        'config/patch',
+        { expectedRev: masked.body.rev, summary: 'nope', rawJsonc: masked.body.rawJsonc },
+      ],
+      [
+        'filters/saveChannelRule',
+        { scopeType: 'channel', scopeId: 'ch-100', pluginId: 'demo', enabled: true },
+      ],
+      ['filters/deleteChannelRule', { scopeType: 'channel', scopeId: 'ch-100', pluginId: 'demo' }],
+      [
+        'permissions/saveLevels',
+        { expectedRev: masked.body.rev, levels: [{ id: 'owner', rank: 1000, label: 'Owner' }] },
+      ],
+      [
+        'permissions/upsertPolicy',
+        {
+          subjectType: 'user',
+          subjectId: 'usr_1',
+          capability: 'agent.run',
+          effect: 'allow',
+          scopeType: 'global',
+          scopeId: '*',
+        },
+      ],
+      ['permissions/deletePolicy', { policyId: 'pol_1' }],
+      [
+        'channels/updateRouting',
+        { platform: 'onebot', channelId: 'ch-100', routingMode: 'shared' },
+      ],
+      ['agent/cancelTurn', { turnId: 'trn_active_01' }],
+      [
+        'agent/updateMemory',
+        {
+          namespaceType: 'user',
+          namespaceId: 'usr_1',
+          category: 'fact',
+          title: 'Blocked',
+          content: 'blocked',
+        },
+      ],
+      ['system/requestL2Restart', { reason: 'observer cannot restart' }],
+    ]
+
+    for (const [methodPath, payload] of ownerOnlyCalls) {
+      const res = await harness.callRpc<RpcErrorEnvelope>(
+        methodPath,
+        payload,
+        harness.observerCookie,
+      )
+      expect(res.status, `observer must receive 403 for ${methodPath}`).toBe(HTTP_FORBIDDEN)
+      expect(res.body.error.code).toBe(WebuiErrorCode.FORBIDDEN)
+    }
+  })
+})

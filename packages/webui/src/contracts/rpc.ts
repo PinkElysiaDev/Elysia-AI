@@ -4,19 +4,37 @@
  */
 
 import type {
+  ControlPlaneAgentEventItem,
+  ControlPlaneAgentMemoryItem,
   ControlPlaneAgentSessionSummary,
   ControlPlaneApprovalItem,
+  ControlPlaneBotDetail,
+  ControlPlaneChannelRoutingMode,
+  ControlPlaneChannelRule,
+  ControlPlaneChannelSummary,
   ControlPlaneConfigPatchResult,
   ControlPlaneConfigRevision,
   ControlPlaneConfigValidationIssue,
   ControlPlaneEntryRecord,
+  ControlPlaneExplorerTableName,
   ControlPlaneExplorerTableSummary,
   ControlPlaneFiberStatus,
+  ControlPlaneFilterValidationIssue,
   ControlPlaneHealthSnapshot,
   ControlPlaneJsoncPatchOp,
   ControlPlaneLogEntry,
   ControlPlaneLogLevel,
   ControlPlaneMaskedConfigSnapshot,
+  ControlPlaneMemoryCategory,
+  ControlPlaneMemoryNamespaceType,
+  ControlPlaneMemoryVisibility,
+  ControlPlanePermissionLevel,
+  ControlPlanePermissionPolicy,
+  ControlPlanePluginDryRunResult,
+  ControlPlanePolicyEffect,
+  ControlPlanePolicySubjectType,
+  ControlPlaneRoutingDiagnostic,
+  ControlPlaneRuleScopeType,
   FilterAst,
   FilterEvalInput,
   FilterExplainResponse,
@@ -198,14 +216,24 @@ export interface ConfigValidateOutput {
   readonly issues: readonly ControlPlaneConfigValidationIssue[]
 }
 
-/** Input payload for `config.patch`. */
-export interface ConfigPatchInput {
-  readonly expectedRev: number
-  readonly summary: string
-  readonly edits: readonly ControlPlaneJsoncPatchOp[]
-  readonly dryRun?: boolean
-  readonly allowThreeWayMerge?: boolean
-}
+/** Input payload for `config/patch` supporting either structured JSONC edits or raw JSONC source. */
+export type ConfigPatchInput =
+  | {
+      readonly expectedRev: number
+      readonly summary: string
+      readonly edits: readonly ControlPlaneJsoncPatchOp[]
+      readonly rawJsonc?: undefined
+      readonly dryRun?: boolean
+      readonly allowThreeWayMerge?: boolean
+    }
+  | {
+      readonly expectedRev: number
+      readonly summary: string
+      readonly rawJsonc: string
+      readonly edits?: undefined
+      readonly dryRun?: boolean
+      readonly allowThreeWayMerge?: boolean
+    }
 
 /** Input payload for `config.revisions`. */
 export interface ConfigRevisionsInput {
@@ -276,6 +304,201 @@ export interface FiltersExplainInput {
   readonly input: FilterEvalInput
 }
 
+/** Input payload for `filters/validate` (offline AST + ReDoS validation). */
+export interface FiltersValidateInput {
+  readonly ast: unknown
+}
+
+/** Output payload for `filters/validate`. */
+export interface FiltersValidateOutput {
+  readonly valid: boolean
+  readonly nodeCount?: number
+  readonly ast?: FilterAst
+  readonly issues: readonly ControlPlaneFilterValidationIssue[]
+}
+
+/** Input payload for `filters/listChannelRules`. */
+export interface FiltersListChannelRulesInput {
+  readonly scopeType?: ControlPlaneRuleScopeType
+  readonly scopeId?: string
+  readonly pluginId?: string
+}
+
+/** Output payload for `filters/listChannelRules`. */
+export interface FiltersListChannelRulesOutput {
+  readonly items: readonly ControlPlaneChannelRule[]
+}
+
+/** Input payload for `filters/saveChannelRule`. */
+export interface FiltersSaveChannelRuleInput {
+  readonly scopeType: ControlPlaneRuleScopeType
+  readonly scopeId: string
+  readonly pluginId: string
+  readonly enabled: boolean
+  readonly filter?: FilterAst | null
+}
+
+/** Output payload for `filters/saveChannelRule`. */
+export interface FiltersSaveChannelRuleOutput {
+  readonly rule: ControlPlaneChannelRule
+}
+
+/** Input payload for `filters/deleteChannelRule`. */
+export interface FiltersDeleteChannelRuleInput {
+  readonly scopeType: ControlPlaneRuleScopeType
+  readonly scopeId: string
+  readonly pluginId: string
+}
+
+/** Output payload for `filters/deleteChannelRule`. */
+export interface FiltersDeleteChannelRuleOutput {
+  readonly isDeleted: boolean
+  readonly scopeType: ControlPlaneRuleScopeType
+  readonly scopeId: string
+  readonly pluginId: string
+}
+
+/** Input payload for `filters/dryRunPlugin`. */
+export interface FiltersDryRunPluginInput {
+  readonly pluginId: string
+  readonly staticAst?: FilterAst | null
+  readonly input?: FilterEvalInput
+}
+
+/** Output payload for `filters/dryRunPlugin`. */
+export type FiltersDryRunPluginOutput = ControlPlanePluginDryRunResult
+
+/** Output payload for `permissions/getLevels`. */
+export interface PermissionsGetLevelsOutput {
+  readonly rev: number
+  readonly levels: readonly ControlPlanePermissionLevel[]
+}
+
+/** Input payload for `permissions/saveLevels`. */
+export interface PermissionsSaveLevelsInput {
+  readonly expectedRev?: number
+  readonly summary?: string
+  readonly levels: readonly ControlPlanePermissionLevel[]
+}
+
+/** Output payload for `permissions/saveLevels`. */
+export interface PermissionsSaveLevelsOutput {
+  readonly rev: number
+  readonly snapshotHash: string
+  readonly levels: readonly ControlPlanePermissionLevel[]
+}
+
+/** Input payload for `permissions/listPolicies`. */
+export interface PermissionsListPoliciesInput {
+  readonly subjectType?: ControlPlanePolicySubjectType
+  readonly subjectId?: string
+  readonly capability?: string
+  readonly cursor?: string
+  readonly limit?: number
+}
+
+/** Output payload for `permissions/listPolicies`. */
+export interface PermissionsListPoliciesOutput {
+  readonly items: readonly ControlPlanePermissionPolicy[]
+  readonly nextCursor: string | null
+}
+
+/** Input payload for `permissions/upsertPolicy`. */
+export interface PermissionsUpsertPolicyInput {
+  readonly subjectType: ControlPlanePolicySubjectType
+  readonly subjectId: string
+  readonly scopeType: ControlPlaneRuleScopeType
+  readonly scopeId: string
+  readonly capability: string
+  readonly effect: ControlPlanePolicyEffect
+  readonly priority?: number
+  readonly reason?: string
+}
+
+/** Output payload for `permissions/upsertPolicy`. */
+export interface PermissionsUpsertPolicyOutput {
+  readonly policy: ControlPlanePermissionPolicy
+}
+
+/** Input payload for `permissions/deletePolicy`. */
+export interface PermissionsDeletePolicyInput {
+  readonly policyId: string
+}
+
+/** Output payload for `permissions/deletePolicy`. */
+export interface PermissionsDeletePolicyOutput {
+  readonly isDeleted: boolean
+  readonly policyId: string
+}
+
+/** Input payload for `channels/listBots`. */
+export interface ChannelsListBotsInput {
+  readonly platform?: string
+  readonly status?: string
+}
+
+/** Output payload for `channels/listBots`. */
+export interface ChannelsListBotsOutput {
+  readonly items: readonly ControlPlaneBotDetail[]
+}
+
+/** Input payload for `channels/listChannels`. */
+export interface ChannelsListChannelsInput {
+  readonly platform?: string
+  readonly routingMode?: ControlPlaneChannelRoutingMode
+  readonly cursor?: string
+  readonly limit?: number
+}
+
+/** Output payload for `channels/listChannels`. */
+export interface ChannelsListChannelsOutput {
+  readonly items: readonly ControlPlaneChannelSummary[]
+  readonly nextCursor: string | null
+}
+
+/** Input payload for `channels/updateRouting`. */
+export interface ChannelsUpdateRoutingInput {
+  readonly platform: string
+  readonly channelId: string
+  readonly routingMode: ControlPlaneChannelRoutingMode
+  readonly primaryBotId?: string | null
+}
+
+/** Output payload for `channels/updateRouting`. */
+export interface ChannelsUpdateRoutingOutput {
+  readonly platform: string
+  readonly channelId: string
+  readonly routingMode: ControlPlaneChannelRoutingMode
+  readonly primaryBotId: string | null
+  readonly updatedAt: number
+}
+
+/** Input payload for `channels/getRoutingDiagnostics`. */
+export interface ChannelsGetRoutingDiagnosticsInput {
+  readonly limit?: number
+  readonly platform?: string
+  readonly channelId?: string
+  readonly reasonCode?: string
+}
+
+/** Output payload for `channels/getRoutingDiagnostics`. */
+export interface ChannelsGetRoutingDiagnosticsOutput {
+  readonly items: readonly ControlPlaneRoutingDiagnostic[]
+}
+
+/** Input payload for `system/requestL2Restart`. */
+export interface SystemRequestL2RestartInput {
+  readonly reason: string
+}
+
+/** Output payload for `system/requestL2Restart`. */
+export interface SystemRequestL2RestartOutput {
+  readonly accepted: true
+  readonly reason: string
+  readonly requestedBy: string
+  readonly requestedAt: number
+}
+
 /** Input payload for `approvals.list`. */
 export interface ApprovalsListInput {
   readonly status?: 'pending' | 'approved' | 'rejected' | 'expired' | 'cancelled'
@@ -322,6 +545,117 @@ export interface ExplorerSessionsInput {
 export interface ExplorerSessionsOutput {
   readonly items: readonly ControlPlaneAgentSessionSummary[]
   readonly nextCursor: string | null
+}
+
+/** Input payload for `explorer/queryTable` (strictly whitelisted core tables, zero raw SQL). */
+export interface ExplorerQueryTableInput {
+  readonly table: ControlPlaneExplorerTableName
+  readonly cursor?: string
+  readonly offset?: number
+  readonly limit?: number
+  readonly sortDirection?: 'asc' | 'desc'
+}
+
+/** Output payload for `explorer/queryTable` with redacted row records. */
+export interface ExplorerQueryTableOutput {
+  readonly table: ControlPlaneExplorerTableName
+  readonly rows: readonly Readonly<Record<string, unknown>>[]
+  readonly totalCount: number
+  readonly offset: number
+  readonly nextCursor: string | null
+}
+
+/** Input payload for `agent/listSessions`. */
+export interface AgentListSessionsInput {
+  readonly cursor?: string
+  readonly limit?: number
+  readonly status?: string
+  readonly platform?: string
+  readonly channelId?: string
+}
+
+/** Output payload for `agent/listSessions`. */
+export interface AgentListSessionsOutput {
+  readonly items: readonly ControlPlaneAgentSessionSummary[]
+  readonly nextCursor: string | null
+}
+
+/** Input payload for `agent/getEvents` (redacted event pagination). */
+export interface AgentGetEventsInput {
+  readonly sessionId: string
+  readonly afterSeq?: number
+  readonly cursor?: string
+  readonly limit?: number
+}
+
+/** Output payload for `agent/getEvents`. */
+export interface AgentGetEventsOutput {
+  readonly items: readonly ControlPlaneAgentEventItem[]
+  readonly nextCursor: string | null
+}
+
+/** Input payload for `agent/cancelTurn`. */
+export interface AgentCancelTurnInput {
+  readonly turnId: string
+  readonly reason?: string
+}
+
+/** Output payload for `agent/cancelTurn`. */
+export interface AgentCancelTurnOutput {
+  readonly turnId: string
+  readonly isCancelled: boolean
+}
+
+/** Input payload for `agent/listMemories`. */
+export interface AgentListMemoriesInput {
+  readonly namespaceType?: ControlPlaneMemoryNamespaceType
+  readonly namespaceId?: string
+  readonly category?: ControlPlaneMemoryCategory
+  readonly allowPrivate?: boolean
+  readonly limit?: number
+  readonly offset?: number
+}
+
+/** Output payload for `agent/listMemories`. */
+export interface AgentListMemoriesOutput {
+  readonly items: readonly ControlPlaneAgentMemoryItem[]
+}
+
+/** Input payload for `agent/updateMemory` (create, partial/full update, or delete by ID). */
+export type AgentUpdateMemoryInput =
+  | {
+      readonly id: string
+      readonly delete: true
+    }
+  | {
+      readonly id?: string
+      readonly delete?: false
+      readonly namespaceType: ControlPlaneMemoryNamespaceType
+      readonly namespaceId: string
+      readonly category: ControlPlaneMemoryCategory
+      readonly title: string
+      readonly content: string
+      readonly visibility?: ControlPlaneMemoryVisibility
+      readonly confidence?: number
+      readonly sourceSessionId?: string | null
+    }
+  | {
+      readonly id: string
+      readonly delete?: false
+      readonly namespaceType?: ControlPlaneMemoryNamespaceType
+      readonly namespaceId?: string
+      readonly category?: ControlPlaneMemoryCategory
+      readonly title?: string
+      readonly content?: string
+      readonly visibility?: ControlPlaneMemoryVisibility
+      readonly confidence?: number
+      readonly sourceSessionId?: string | null
+    }
+
+/** Output payload for `agent/updateMemory`. */
+export interface AgentUpdateMemoryOutput {
+  readonly memory: ControlPlaneAgentMemoryItem | null
+  readonly isDeleted: boolean
 }
 
 /** Input payload for `agent.submitMessage`. */
@@ -406,6 +740,10 @@ export interface BuiltinRpcContractMap {
     readonly input: EmptyRpcInput
     readonly output: RpcManifest
   }
+  readonly 'system/requestL2Restart': {
+    readonly input: SystemRequestL2RestartInput
+    readonly output: SystemRequestL2RestartOutput
+  }
   readonly 'diagnostics/logs': {
     readonly input: DiagnosticsLogsInput
     readonly output: DiagnosticsLogsOutput
@@ -454,6 +792,62 @@ export interface BuiltinRpcContractMap {
     readonly input: FiltersExplainInput
     readonly output: FilterExplainResponse
   }
+  readonly 'filters/validate': {
+    readonly input: FiltersValidateInput
+    readonly output: FiltersValidateOutput
+  }
+  readonly 'filters/listChannelRules': {
+    readonly input: FiltersListChannelRulesInput
+    readonly output: FiltersListChannelRulesOutput
+  }
+  readonly 'filters/saveChannelRule': {
+    readonly input: FiltersSaveChannelRuleInput
+    readonly output: FiltersSaveChannelRuleOutput
+  }
+  readonly 'filters/deleteChannelRule': {
+    readonly input: FiltersDeleteChannelRuleInput
+    readonly output: FiltersDeleteChannelRuleOutput
+  }
+  readonly 'filters/dryRunPlugin': {
+    readonly input: FiltersDryRunPluginInput
+    readonly output: FiltersDryRunPluginOutput
+  }
+  readonly 'permissions/getLevels': {
+    readonly input: EmptyRpcInput
+    readonly output: PermissionsGetLevelsOutput
+  }
+  readonly 'permissions/saveLevels': {
+    readonly input: PermissionsSaveLevelsInput
+    readonly output: PermissionsSaveLevelsOutput
+  }
+  readonly 'permissions/listPolicies': {
+    readonly input: PermissionsListPoliciesInput
+    readonly output: PermissionsListPoliciesOutput
+  }
+  readonly 'permissions/upsertPolicy': {
+    readonly input: PermissionsUpsertPolicyInput
+    readonly output: PermissionsUpsertPolicyOutput
+  }
+  readonly 'permissions/deletePolicy': {
+    readonly input: PermissionsDeletePolicyInput
+    readonly output: PermissionsDeletePolicyOutput
+  }
+  readonly 'channels/listBots': {
+    readonly input: ChannelsListBotsInput
+    readonly output: ChannelsListBotsOutput
+  }
+  readonly 'channels/listChannels': {
+    readonly input: ChannelsListChannelsInput
+    readonly output: ChannelsListChannelsOutput
+  }
+  readonly 'channels/updateRouting': {
+    readonly input: ChannelsUpdateRoutingInput
+    readonly output: ChannelsUpdateRoutingOutput
+  }
+  readonly 'channels/getRoutingDiagnostics': {
+    readonly input: ChannelsGetRoutingDiagnosticsInput
+    readonly output: ChannelsGetRoutingDiagnosticsOutput
+  }
   readonly 'approvals/list': {
     readonly input: ApprovalsListInput
     readonly output: ApprovalsListOutput
@@ -469,6 +863,30 @@ export interface BuiltinRpcContractMap {
   readonly 'explorer/sessions': {
     readonly input: ExplorerSessionsInput
     readonly output: ExplorerSessionsOutput
+  }
+  readonly 'explorer/queryTable': {
+    readonly input: ExplorerQueryTableInput
+    readonly output: ExplorerQueryTableOutput
+  }
+  readonly 'agent/listSessions': {
+    readonly input: AgentListSessionsInput
+    readonly output: AgentListSessionsOutput
+  }
+  readonly 'agent/getEvents': {
+    readonly input: AgentGetEventsInput
+    readonly output: AgentGetEventsOutput
+  }
+  readonly 'agent/cancelTurn': {
+    readonly input: AgentCancelTurnInput
+    readonly output: AgentCancelTurnOutput
+  }
+  readonly 'agent/listMemories': {
+    readonly input: AgentListMemoriesInput
+    readonly output: AgentListMemoriesOutput
+  }
+  readonly 'agent/updateMemory': {
+    readonly input: AgentUpdateMemoryInput
+    readonly output: AgentUpdateMemoryOutput
   }
   readonly 'agent/submitMessage': {
     readonly input: AgentSubmitMessageInput

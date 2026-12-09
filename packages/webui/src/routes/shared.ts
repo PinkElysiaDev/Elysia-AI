@@ -4,6 +4,8 @@
  */
 
 import {
+  ConfigDomainError,
+  ConfigErrorCode,
   type Context,
   type Disposable,
   FiberStatus,
@@ -11,17 +13,24 @@ import {
   LogLevel,
   type LogRingBuffer,
   type SecretRedactor,
+  type StaleWriteError,
 } from '@elysia-ai/kernel'
 import { z } from 'zod'
 import { RpcAccessLevel, type RpcManifest, type RpcMethodSpec } from '../contracts/rpc.ts'
 import {
+  type ControlPlaneAgentSessionSummary,
   type ControlPlaneHealthSnapshot,
+  type FilterAst,
   type FilterExplainNode,
   WebuiRole,
 } from '../contracts/types.ts'
+import { createServiceUnavailableError } from '../webui-errors.ts'
 
 /** Minimum string length enforced on non-empty identifier and text inputs. */
 export const MIN_NON_EMPTY_LENGTH = 1
+
+const DECIMAL_RADIX = 10
+const MAX_FILTER_PATTERN_LENGTH = 256
 
 /** Shared strict empty-object input schema accepted by zero-argument RPC methods. */
 export const EmptyInputSchema = z.object({}).strict().prefault({})
@@ -186,6 +195,147 @@ export const HotReloadLevelOutputSchema = z.enum([
   HotReloadLevel.L2_PROCESS_RESTART,
 ])
 
+/** Shared Zod v4 schema for whitelisted Filter AST field identifiers. */
+export const FilterFieldSchema = z.enum([
+  'platform',
+  'botId',
+  'guildId',
+  'channelId',
+  'threadId',
+  'userId',
+  'platformUid',
+  'isDirect',
+  'isSelf',
+  'isBot',
+  'isMentionedSelf',
+  'locale',
+  'text',
+  'principal.level',
+  'principal.levelId',
+])
+
+const FilterPrimitiveValueSchema = z.union([z.string(), z.number().finite(), z.boolean()])
+
+/** Shared Zod v4 discriminated union schema validating {@link FilterAst} nodes. */
+export const FilterAstSchema: z.ZodType<FilterAst> = z.lazy(() =>
+  z.discriminatedUnion('op', [
+    z
+      .object({
+        op: z.literal('and'),
+        children: z.array(FilterAstSchema).min(MIN_NON_EMPTY_LENGTH),
+      })
+      .strict(),
+    z
+      .object({
+        op: z.literal('or'),
+        children: z.array(FilterAstSchema).min(MIN_NON_EMPTY_LENGTH),
+      })
+      .strict(),
+    z.object({ op: z.literal('not'), child: FilterAstSchema }).strict(),
+    z
+      .object({
+        op: z.literal('eq'),
+        field: FilterFieldSchema,
+        value: FilterPrimitiveValueSchema,
+      })
+      .strict(),
+    z
+      .object({
+        op: z.literal('neq'),
+        field: FilterFieldSchema,
+        value: FilterPrimitiveValueSchema,
+      })
+      .strict(),
+    z
+      .object({
+        op: z.literal('in'),
+        field: FilterFieldSchema,
+        values: z.array(z.union([z.string(), z.number().finite()])).min(MIN_NON_EMPTY_LENGTH),
+      })
+      .strict(),
+    z
+      .object({
+        op: z.literal('nin'),
+        field: FilterFieldSchema,
+        values: z.array(z.union([z.string(), z.number().finite()])).min(MIN_NON_EMPTY_LENGTH),
+      })
+      .strict(),
+    z
+      .object({ op: z.literal('gt'), field: FilterFieldSchema, value: z.number().finite() })
+      .strict(),
+    z
+      .object({ op: z.literal('gte'), field: FilterFieldSchema, value: z.number().finite() })
+      .strict(),
+    z
+      .object({ op: z.literal('lt'), field: FilterFieldSchema, value: z.number().finite() })
+      .strict(),
+    z
+      .object({ op: z.literal('lte'), field: FilterFieldSchema, value: z.number().finite() })
+      .strict(),
+    z
+      .object({
+        op: z.literal('starts_with'),
+        field: FilterFieldSchema,
+        value: z.string(),
+        ignoreCase: z.boolean().optional(),
+      })
+      .strict(),
+    z
+      .object({
+        op: z.literal('contains'),
+        field: FilterFieldSchema,
+        value: z.string(),
+        ignoreCase: z.boolean().optional(),
+      })
+      .strict(),
+    z
+      .object({
+        op: z.literal('glob'),
+        field: FilterFieldSchema,
+        pattern: z.string().min(MIN_NON_EMPTY_LENGTH).max(MAX_FILTER_PATTERN_LENGTH),
+        ignoreCase: z.boolean().optional(),
+      })
+      .strict(),
+    z.object({ op: z.literal('is_null'), field: FilterFieldSchema }).strict(),
+    z.object({ op: z.literal('not_null'), field: FilterFieldSchema }).strict(),
+    z
+      .object({
+        op: z.literal('regex'),
+        field: FilterFieldSchema,
+        pattern: z.string().min(MIN_NON_EMPTY_LENGTH).max(MAX_FILTER_PATTERN_LENGTH),
+        flags: z.enum(['', 'i']).optional(),
+      })
+      .strict(),
+  ]),
+)
+
+/** Shared Zod v4 schema for hierarchical scope tiers (`global`, `platform`, `guild`, `channel`). */
+export const RuleScopeTypeSchema = z.enum(['global', 'platform', 'guild', 'channel'])
+
+/** Shared Zod v4 schema for six-state multi-bot channel routing modes. */
+export const ChannelRoutingModeSchema = z.enum([
+  'inherit',
+  'shared',
+  'mention-only',
+  'primary-bot',
+  'exclusive-auto',
+  'disabled',
+])
+
+/** Shared Zod v4 output schema for a persisted dynamic filter rule row (`channel_rules`). */
+export const ChannelRuleOutputSchema = z
+  .object({
+    id: z.string(),
+    scopeType: RuleScopeTypeSchema,
+    scopeId: z.string(),
+    pluginId: z.string(),
+    enabled: z.boolean(),
+    filter: FilterAstSchema.nullable(),
+    updatedBy: z.string(),
+    updatedAt: z.number(),
+  })
+  .strict()
+
 /** Shared Zod v4 output schema for a recursive {@link FilterExplainNode} tree. */
 export const FilterExplainNodeOutputSchema: z.ZodType<FilterExplainNode> = z.lazy(() =>
   z
@@ -210,25 +360,7 @@ export const FilterExplainNodeOutputSchema: z.ZodType<FilterExplainNode> = z.laz
         'regex',
       ]),
       matched: z.boolean(),
-      field: z
-        .enum([
-          'platform',
-          'botId',
-          'guildId',
-          'channelId',
-          'threadId',
-          'userId',
-          'platformUid',
-          'isDirect',
-          'isSelf',
-          'isBot',
-          'isMentionedSelf',
-          'locale',
-          'text',
-          'principal.level',
-          'principal.levelId',
-        ])
-        .optional(),
+      field: FilterFieldSchema.optional(),
       actualValue: z.unknown().optional(),
       expected: z.unknown().optional(),
       isShortCircuited: z.boolean().optional(),
@@ -276,6 +408,12 @@ export const AgentSessionSummaryOutputSchema = z
   })
   .strict()
 
+/** Optional control-plane host hooks exposed on `ctx.webui` (such as controlled L2 restart). */
+export interface OptionalWebuiControlTargetLike {
+  /** Trigger controlled L2 restart via attached CLI supervisor; returns `false` if unavailable. */
+  readonly requestL2Restart?: (reason: string) => Promise<boolean>
+}
+
 /** Shared dependencies injected into built-in RPC registration modules. */
 export interface BuiltinRpcRegistrationDeps {
   readonly ctx: Context
@@ -285,4 +423,91 @@ export interface BuiltinRpcRegistrationDeps {
   readonly logBuffer: LogRingBuffer | undefined
   readonly redactor: SecretRedactor
   readonly backupDir: string | undefined
+  readonly webui?: OptionalWebuiControlTargetLike
+}
+
+/**
+ * Parse a non-negative decimal integer offset cursor string, falling back to `0`.
+ *
+ * @param cursor - Optional pagination cursor representing a row offset.
+ * @returns Non-negative integer offset.
+ */
+export function parseOffsetCursor(cursor: string | undefined): number {
+  if (cursor === undefined) return 0
+  const parsed = Number.parseInt(cursor, DECIMAL_RADIX)
+  return Number.isInteger(parsed) && parsed >= 0 ? parsed : 0
+}
+
+/**
+ * Map a raw `agent_sessions` database row into a {@link ControlPlaneAgentSessionSummary}.
+ *
+ * @param row - Raw database row returned by optional Kysely `selectFrom('agent_sessions')`.
+ * @returns Normalized read-only session summary.
+ */
+export function mapAgentSessionDbRow(
+  row: Readonly<Record<string, unknown>>,
+): ControlPlaneAgentSessionSummary {
+  return {
+    id: String(row.id ?? ''),
+    conversationKey: String(row.conversation_key ?? ''),
+    platform: String(row.platform ?? ''),
+    botId: String(row.bot_id ?? ''),
+    channelId: String(row.channel_id ?? ''),
+    threadId: typeof row.thread_id === 'string' ? row.thread_id : null,
+    ownerUserId: typeof row.owner_user_id === 'string' ? row.owner_user_id : null,
+    modelId: String(row.model_id ?? ''),
+    status: String(row.status ?? 'idle'),
+    lastSeq: typeof row.last_seq === 'number' ? row.last_seq : 0,
+    createdAt: typeof row.created_at === 'number' ? row.created_at : 0,
+    updatedAt: typeof row.updated_at === 'number' ? row.updated_at : 0,
+  }
+}
+
+/**
+ * Wrap an optional read-only database query so connection closures or reload failures
+ * translate cleanly into HTTP `503 KERNEL_SERVICE_UNAVAILABLE (retryable: true)`.
+ *
+ * @param task - Asynchronous database query closure.
+ * @param errorContext - Human-readable subsystem label for diagnostics.
+ * @returns Resolved query outcome.
+ */
+export async function runWithDbUnavailableTranslation<TResult>(
+  task: () => Promise<TResult>,
+  errorContext: string = 'Database explorer unavailable',
+): Promise<TResult> {
+  try {
+    return await task()
+  } catch (error: unknown) {
+    const reason = error instanceof Error ? error.message : 'Database query failed'
+    throw createServiceUnavailableError('db', `${errorContext}: ${reason}`)
+  }
+}
+
+/**
+ * Enrich a kernel {@link StaleWriteError} (409) with the latest masked config snapshot
+ * so control-plane clients can render three-way conflict recovery UI.
+ *
+ * @param error - Thrown optimistic-concurrency conflict error.
+ * @param deps - Shared control-plane route dependencies.
+ * @returns Structured {@link ConfigDomainError} preserving HTTP 409 and `CONFIG_CONFLICT`.
+ */
+export function enrichStaleWriteError(
+  error: StaleWriteError,
+  deps: BuiltinRpcRegistrationDeps,
+): ConfigDomainError {
+  const latestSnapshot = deps.ctx.config.getMaskedSnapshot()
+  return new ConfigDomainError({
+    name: 'StaleWriteError',
+    code: ConfigErrorCode.CONFLICT,
+    message: error.message,
+    httpStatus: error.httpStatus,
+    retryable: true,
+    details: {
+      expectedRev: error.expectedRev,
+      currentRev: error.currentRev,
+      conflictPointers: error.conflictPointers,
+      latestSnapshot,
+    },
+    cause: error,
+  })
 }

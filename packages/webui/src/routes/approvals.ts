@@ -5,10 +5,26 @@
  * for listing approvals) so WebUI maintains zero hard coupling to L1/L3 services.
  */
 
-import { type Context, type Disposable, ElysiaError, ErrorDomain } from '@elysia-ai/kernel'
+import {
+  type Context,
+  type Disposable,
+  ElysiaError,
+  ErrorDomain,
+  isPlainRecord,
+  type SecretRedactor,
+} from '@elysia-ai/kernel'
 import { z } from 'zod'
 import { RpcAccessLevel } from '../contracts/rpc.ts'
-import { type ControlPlaneApprovalItem, WebuiErrorCode } from '../contracts/types.ts'
+import {
+  type ControlPlaneAgentEventItem,
+  type ControlPlaneAgentMemoryItem,
+  type ControlPlaneAgentSessionSummary,
+  type ControlPlaneApprovalItem,
+  type ControlPlaneMemoryCategory,
+  type ControlPlaneMemoryNamespaceType,
+  type ControlPlaneMemoryVisibility,
+  WebuiErrorCode,
+} from '../contracts/types.ts'
 import {
   createServiceUnavailableError,
   createWebuiError,
@@ -17,15 +33,25 @@ import {
   WebuiHttpStatus,
 } from '../webui-errors.ts'
 import {
+  AgentSessionSummaryOutputSchema,
   ApprovalItemOutputSchema,
   type BuiltinRpcRegistrationDeps,
   MIN_NON_EMPTY_LENGTH,
+  mapAgentSessionDbRow,
+  parseOffsetCursor,
+  runWithDbUnavailableTranslation,
 } from './shared.ts'
 
 const DEFAULT_APPROVALS_LIMIT = 50
 const MAX_APPROVALS_LIMIT = 200
+const DEFAULT_SESSIONS_LIMIT = 50
+const MAX_SESSIONS_LIMIT = 100
 const DEFAULT_THREAD_EVENTS_LIMIT = 100
 const MAX_THREAD_EVENTS_LIMIT = 500
+const DEFAULT_MEMORIES_LIMIT = 100
+const MAX_MEMORIES_LIMIT = 500
+const MIN_MEMORY_CONFIDENCE = 0
+const MAX_MEMORY_CONFIDENCE = 1
 const WEBUI_PLATFORM_ID = 'webui'
 const WEBUI_BOT_ID = 'control-plane'
 const WEBUI_CHANNEL_ID = 'console'
@@ -101,6 +127,162 @@ const AgentGetThreadOutputSchema = z
   })
   .strict()
 
+const MemoryNamespaceTypeSchema = z.enum(['global', 'guild', 'channel', 'user'])
+const MemoryCategorySchema = z.enum(['fact', 'preference', 'rule', 'summary', 'episode'])
+const MemoryVisibilitySchema = z.enum(['private', 'public'])
+
+const AgentListSessionsInputSchema = z
+  .object({
+    cursor: z.string().min(MIN_NON_EMPTY_LENGTH).optional(),
+    limit: z.number().int().min(1).max(MAX_SESSIONS_LIMIT).default(DEFAULT_SESSIONS_LIMIT),
+    status: z.string().min(MIN_NON_EMPTY_LENGTH).optional(),
+    platform: z.string().min(MIN_NON_EMPTY_LENGTH).optional(),
+    channelId: z.string().min(MIN_NON_EMPTY_LENGTH).optional(),
+  })
+  .strict()
+  .prefault({})
+
+const AgentListSessionsOutputSchema = z
+  .object({
+    items: z.array(AgentSessionSummaryOutputSchema),
+    nextCursor: z.string().nullable(),
+  })
+  .strict()
+
+const AgentGetEventsInputSchema = z
+  .object({
+    sessionId: z.string().min(MIN_NON_EMPTY_LENGTH),
+    afterSeq: z.number().int().min(0).optional(),
+    cursor: z.string().min(MIN_NON_EMPTY_LENGTH).optional(),
+    limit: z
+      .number()
+      .int()
+      .min(1)
+      .max(MAX_THREAD_EVENTS_LIMIT)
+      .default(DEFAULT_THREAD_EVENTS_LIMIT),
+  })
+  .strict()
+
+const AgentEventItemOutputSchema = z
+  .object({
+    sessionId: z.string(),
+    seq: z.number().int().min(0),
+    turnId: z.string(),
+    stepId: z.string().nullable(),
+    type: z.string(),
+    surface: z.string(),
+    ignorable: z.number().int().min(0),
+    payload: z.record(z.string(), z.unknown()),
+    createdAt: z.number(),
+  })
+  .strict()
+
+const AgentGetEventsOutputSchema = z
+  .object({
+    items: z.array(AgentEventItemOutputSchema),
+    nextCursor: z.string().nullable(),
+  })
+  .strict()
+
+const AgentCancelTurnInputSchema = z
+  .object({
+    turnId: z.string().min(MIN_NON_EMPTY_LENGTH),
+    reason: z.string().min(MIN_NON_EMPTY_LENGTH).optional(),
+  })
+  .strict()
+
+const AgentCancelTurnOutputSchema = z
+  .object({
+    turnId: z.string(),
+    isCancelled: z.boolean(),
+  })
+  .strict()
+
+const AgentMemoryItemOutputSchema = z
+  .object({
+    id: z.string(),
+    namespaceType: MemoryNamespaceTypeSchema,
+    namespaceId: z.string(),
+    category: MemoryCategorySchema,
+    title: z.string(),
+    content: z.string(),
+    visibility: MemoryVisibilitySchema,
+    confidence: z.number().min(MIN_MEMORY_CONFIDENCE).max(MAX_MEMORY_CONFIDENCE),
+    sourceSessionId: z.string().nullable(),
+    lastRecalledAt: z.number().nullable(),
+    createdAt: z.number(),
+    updatedAt: z.number(),
+  })
+  .strict()
+
+const AgentListMemoriesInputSchema = z
+  .object({
+    namespaceType: MemoryNamespaceTypeSchema.optional(),
+    namespaceId: z.string().min(MIN_NON_EMPTY_LENGTH).optional(),
+    category: MemoryCategorySchema.optional(),
+    allowPrivate: z.boolean().optional(),
+    limit: z.number().int().min(1).max(MAX_MEMORIES_LIMIT).default(DEFAULT_MEMORIES_LIMIT),
+    offset: z.number().int().min(0).default(0),
+  })
+  .strict()
+  .prefault({})
+
+const AgentListMemoriesOutputSchema = z
+  .object({
+    items: z.array(AgentMemoryItemOutputSchema),
+  })
+  .strict()
+
+const AgentUpdateMemoryDeleteSchema = z
+  .object({
+    id: z.string().min(MIN_NON_EMPTY_LENGTH),
+    delete: z.literal(true),
+  })
+  .strict()
+
+const AgentUpdateMemoryCreateSchema = z
+  .object({
+    id: z.string().min(MIN_NON_EMPTY_LENGTH).optional(),
+    delete: z.literal(false).optional(),
+    namespaceType: MemoryNamespaceTypeSchema,
+    namespaceId: z.string().min(MIN_NON_EMPTY_LENGTH),
+    category: MemoryCategorySchema,
+    title: z.string().min(MIN_NON_EMPTY_LENGTH),
+    content: z.string().min(MIN_NON_EMPTY_LENGTH),
+    visibility: MemoryVisibilitySchema.optional(),
+    confidence: z.number().min(MIN_MEMORY_CONFIDENCE).max(MAX_MEMORY_CONFIDENCE).optional(),
+    sourceSessionId: z.string().min(MIN_NON_EMPTY_LENGTH).nullable().optional(),
+  })
+  .strict()
+
+const AgentUpdateMemoryPatchSchema = z
+  .object({
+    id: z.string().min(MIN_NON_EMPTY_LENGTH),
+    delete: z.literal(false).optional(),
+    namespaceType: MemoryNamespaceTypeSchema.optional(),
+    namespaceId: z.string().min(MIN_NON_EMPTY_LENGTH).optional(),
+    category: MemoryCategorySchema.optional(),
+    title: z.string().min(MIN_NON_EMPTY_LENGTH).optional(),
+    content: z.string().min(MIN_NON_EMPTY_LENGTH).optional(),
+    visibility: MemoryVisibilitySchema.optional(),
+    confidence: z.number().min(MIN_MEMORY_CONFIDENCE).max(MAX_MEMORY_CONFIDENCE).optional(),
+    sourceSessionId: z.string().min(MIN_NON_EMPTY_LENGTH).nullable().optional(),
+  })
+  .strict()
+
+const AgentUpdateMemoryInputSchema = z.union([
+  AgentUpdateMemoryDeleteSchema,
+  AgentUpdateMemoryCreateSchema,
+  AgentUpdateMemoryPatchSchema,
+])
+
+const AgentUpdateMemoryOutputSchema = z
+  .object({
+    memory: AgentMemoryItemOutputSchema.nullable(),
+    isDeleted: z.boolean(),
+  })
+  .strict()
+
 type ApprovalStatusLike = 'pending' | 'approved' | 'rejected' | 'expired' | 'cancelled'
 type ApprovalDecisionStatus = 'approved' | 'rejected'
 type ApprovalListItem = ControlPlaneApprovalItem & { readonly justification?: string }
@@ -127,6 +309,30 @@ interface OptionalResolveApprovalResultLike {
   readonly resolvedAt?: number
 }
 
+interface OptionalMemoryServiceLike {
+  list(query?: {
+    readonly namespaceType?: ControlPlaneMemoryNamespaceType
+    readonly namespaceId?: string
+    readonly category?: ControlPlaneMemoryCategory
+    readonly allowPrivate?: boolean
+    readonly limit?: number
+    readonly offset?: number
+  }): Promise<readonly ControlPlaneAgentMemoryItem[]>
+  get?(memoryId: string): Promise<ControlPlaneAgentMemoryItem | null>
+  upsert(input: {
+    readonly id?: string
+    readonly namespaceType: ControlPlaneMemoryNamespaceType
+    readonly namespaceId: string
+    readonly category: ControlPlaneMemoryCategory
+    readonly title: string
+    readonly content: string
+    readonly visibility?: ControlPlaneMemoryVisibility
+    readonly confidence?: number
+    readonly sourceSessionId?: string | null
+  }): Promise<ControlPlaneAgentMemoryItem>
+  delete?(memoryId: string): Promise<boolean>
+}
+
 interface OptionalAgentServiceLike {
   listPendingApprovals?(filter?: {
     readonly sessionId?: string
@@ -140,6 +346,25 @@ interface OptionalAgentServiceLike {
     readonly editedArgs?: Readonly<Record<string, unknown>>
     readonly source?: 'webui'
   }): Promise<OptionalResolveApprovalResultLike>
+  listSessions?(query?: {
+    readonly cursor?: string
+    readonly limit?: number
+    readonly status?: string
+    readonly platform?: string
+    readonly channelId?: string
+  }): Promise<{
+    readonly items: readonly ControlPlaneAgentSessionSummary[]
+    readonly nextCursor: string | null
+  }>
+  listEvents?(
+    sessionId: string,
+    query?: { readonly afterSeq?: number; readonly cursor?: string; readonly limit?: number },
+  ): Promise<{
+    readonly items: readonly ControlPlaneAgentEventItem[]
+    readonly nextCursor: string | null
+  }>
+  cancelTurn?(turnId: string, reason?: string): Promise<boolean>
+  readonly memory?: OptionalMemoryServiceLike
   createSession(input: {
     readonly conversationKey: string
     readonly platform: string
@@ -175,6 +400,7 @@ interface ApprovalQueryBuilderLike {
   where(column: string, op: '=', value: string): ApprovalQueryBuilderLike
   orderBy(column: string, direction: 'asc' | 'desc'): ApprovalQueryBuilderLike
   limit(limit: number): ApprovalQueryBuilderLike
+  offset?(offset: number): ApprovalQueryBuilderLike
   execute(): Promise<readonly Readonly<Record<string, unknown>>[]>
 }
 
@@ -483,9 +709,273 @@ function registerAgentGetThreadRpc(deps: BuiltinRpcRegistrationDeps): Disposable
   })
 }
 
+function redactAgentEventRecord(
+  event: ControlPlaneAgentEventItem,
+  redactor: SecretRedactor,
+): ControlPlaneAgentEventItem {
+  const redactedPayload = redactor.redactValue(event.payload)
+  return {
+    sessionId: event.sessionId,
+    seq: event.seq,
+    turnId: event.turnId,
+    stepId: event.stepId,
+    type: event.type,
+    surface: event.surface,
+    ignorable: event.ignorable,
+    payload: isPlainRecord(redactedPayload) ? { ...redactedPayload } : {},
+    createdAt: event.createdAt,
+  }
+}
+
+function redactAgentMemoryItem(
+  entry: ControlPlaneAgentMemoryItem,
+  redactor: SecretRedactor,
+): ControlPlaneAgentMemoryItem {
+  return {
+    id: entry.id,
+    namespaceType: entry.namespaceType,
+    namespaceId: entry.namespaceId,
+    category: entry.category,
+    title: redactor.redactString(entry.title),
+    content: redactor.redactString(entry.content),
+    visibility: entry.visibility,
+    confidence: entry.confidence,
+    sourceSessionId: entry.sourceSessionId,
+    lastRecalledAt: entry.lastRecalledAt,
+    createdAt: entry.createdAt,
+    updatedAt: entry.updatedAt,
+  }
+}
+
+function registerAgentListSessionsRpc(deps: BuiltinRpcRegistrationDeps): Disposable {
+  return deps.registerRpc({
+    namespace: 'agent',
+    method: 'listSessions',
+    summary: 'List persisted Agent sessions with cursor pagination via optional ctx.agent/ctx.db',
+    access: RpcAccessLevel.OBSERVER,
+    requiresServices: ['agent'],
+    input: AgentListSessionsInputSchema,
+    output: AgentListSessionsOutputSchema,
+    handler: async (input) => {
+      const agent = probeOptionalService<OptionalAgentServiceLike>(deps.ctx, 'agent')
+      if (typeof agent?.listSessions === 'function') {
+        const page = await agent.listSessions(input)
+        return { items: [...page.items], nextCursor: page.nextCursor }
+      }
+      const optionalDb = probeOptionalService<OptionalDbForApprovalsLike>(deps.ctx, 'db')
+      if (optionalDb === undefined) {
+        throw createServiceUnavailableError(agent === undefined ? 'agent' : 'db')
+      }
+      return runWithDbUnavailableTranslation(async () => {
+        const offset = parseOffsetCursor(input.cursor)
+        let builder = optionalDb.kysely.selectFrom('agent_sessions').selectAll()
+        if (input.status !== undefined) builder = builder.where('status', '=', input.status)
+        if (input.platform !== undefined) builder = builder.where('platform', '=', input.platform)
+        if (input.channelId !== undefined) {
+          builder = builder.where('channel_id', '=', input.channelId)
+        }
+        builder = builder.orderBy('updated_at', 'desc').limit(input.limit + 1)
+        const rows =
+          typeof builder.offset === 'function'
+            ? await builder.offset(offset).execute()
+            : await builder.execute()
+        const hasMore = rows.length > input.limit
+        const pageRows = hasMore ? rows.slice(0, input.limit) : rows
+        return {
+          items: pageRows.map(mapAgentSessionDbRow),
+          nextCursor: hasMore ? String(offset + pageRows.length) : null,
+        }
+      }, 'Agent session listing unavailable')
+    },
+  })
+}
+
+function registerAgentGetEventsRpc(deps: BuiltinRpcRegistrationDeps): Disposable {
+  return deps.registerRpc({
+    namespace: 'agent',
+    method: 'getEvents',
+    summary: 'Paginate secret-redacted Agent session events via optional ctx.agent probe',
+    access: RpcAccessLevel.OBSERVER,
+    requiresServices: ['agent'],
+    input: AgentGetEventsInputSchema,
+    output: AgentGetEventsOutputSchema,
+    handler: async (input) => {
+      const agent = requireOptionalService<OptionalAgentServiceLike>(deps.ctx, 'agent')
+      if (typeof agent.listEvents !== 'function') {
+        throw createServiceUnavailableError('agent', 'Agent event pagination is not active')
+      }
+      const page = await agent.listEvents(input.sessionId, {
+        ...(input.afterSeq !== undefined ? { afterSeq: input.afterSeq } : {}),
+        ...(input.cursor !== undefined ? { cursor: input.cursor } : {}),
+        limit: input.limit,
+      })
+      return {
+        items: page.items.map((event) => redactAgentEventRecord(event, deps.redactor)),
+        nextCursor: page.nextCursor,
+      }
+    },
+  })
+}
+
+function registerAgentCancelTurnRpc(deps: BuiltinRpcRegistrationDeps): Disposable {
+  return deps.registerRpc({
+    namespace: 'agent',
+    method: 'cancelTurn',
+    summary: 'Request deterministic cancellation of an active or queued Agent turn',
+    access: RpcAccessLevel.OWNER,
+    requiresServices: ['agent'],
+    input: AgentCancelTurnInputSchema,
+    output: AgentCancelTurnOutputSchema,
+    handler: async (input) => {
+      const agent = requireOptionalService<OptionalAgentServiceLike>(deps.ctx, 'agent')
+      if (typeof agent.cancelTurn !== 'function') {
+        throw createServiceUnavailableError('agent', 'Agent turn cancellation is not active')
+      }
+      const isCancelled = await agent.cancelTurn(input.turnId, input.reason)
+      return { turnId: input.turnId, isCancelled }
+    },
+  })
+}
+
+type AgentMemoryMutationInput = z.infer<
+  typeof AgentUpdateMemoryCreateSchema | typeof AgentUpdateMemoryPatchSchema
+>
+
+function registerAgentListMemoriesRpc(deps: BuiltinRpcRegistrationDeps): Disposable {
+  return deps.registerRpc({
+    namespace: 'agent',
+    method: 'listMemories',
+    summary: 'List layered Agent long-term memories via optional ctx.agent.memory probe',
+    access: RpcAccessLevel.OBSERVER,
+    requiresServices: ['agent'],
+    input: AgentListMemoriesInputSchema,
+    output: AgentListMemoriesOutputSchema,
+    handler: async (input) => {
+      const agent = requireOptionalService<OptionalAgentServiceLike>(deps.ctx, 'agent')
+      const memoryService = agent.memory
+      if (typeof memoryService?.list !== 'function') {
+        throw createServiceUnavailableError('agent', 'Agent memory subsystem is not active')
+      }
+      const entries = await memoryService.list({
+        ...(input.namespaceType !== undefined ? { namespaceType: input.namespaceType } : {}),
+        ...(input.namespaceId !== undefined ? { namespaceId: input.namespaceId } : {}),
+        ...(input.category !== undefined ? { category: input.category } : {}),
+        allowPrivate: input.allowPrivate ?? false,
+        limit: input.limit,
+        offset: input.offset,
+      })
+      return {
+        items: entries.map((entry) => redactAgentMemoryItem(entry, deps.redactor)),
+      }
+    },
+  })
+}
+
+async function resolveMemoryUpsertPayload(
+  memoryService: NonNullable<OptionalAgentServiceLike['memory']>,
+  input: AgentMemoryMutationInput,
+): Promise<Parameters<NonNullable<OptionalAgentServiceLike['memory']>['upsert']>[0]> {
+  const hasFullFields =
+    input.namespaceType !== undefined &&
+    input.namespaceId !== undefined &&
+    input.category !== undefined &&
+    input.title !== undefined &&
+    input.content !== undefined
+
+  let existing: ControlPlaneAgentMemoryItem | null = null
+  if (!hasFullFields) {
+    if (input.id === undefined || typeof memoryService.get !== 'function') {
+      throw createWebuiError({
+        code: WebuiErrorCode.RPC_INVALID_INPUT,
+        message:
+          'Creating a memory requires namespaceType, namespaceId, category, title, and content',
+        httpStatus: WebuiHttpStatus.BAD_REQUEST,
+      })
+    }
+    existing = await memoryService.get(input.id)
+    if (existing === null) {
+      throw createWebuiError({
+        code: WebuiErrorCode.RPC_METHOD_NOT_FOUND,
+        message: `Agent memory "${input.id}" not found`,
+        httpStatus: WebuiHttpStatus.NOT_FOUND,
+        details: { memoryId: input.id },
+      })
+    }
+  }
+
+  const namespaceType = input.namespaceType ?? existing?.namespaceType
+  const namespaceId = input.namespaceId ?? existing?.namespaceId
+  const category = input.category ?? existing?.category
+  const title = input.title ?? existing?.title
+  const content = input.content ?? existing?.content
+  if (
+    namespaceType === undefined ||
+    namespaceId === undefined ||
+    category === undefined ||
+    title === undefined ||
+    content === undefined
+  ) {
+    throw createWebuiError({
+      code: WebuiErrorCode.RPC_INVALID_INPUT,
+      message: 'Incomplete memory payload after hydration',
+      httpStatus: WebuiHttpStatus.BAD_REQUEST,
+    })
+  }
+
+  const visibility = input.visibility ?? existing?.visibility
+  const confidence = input.confidence ?? existing?.confidence
+  const sourceSessionId =
+    input.sourceSessionId !== undefined ? input.sourceSessionId : existing?.sourceSessionId
+
+  return {
+    ...(input.id !== undefined ? { id: input.id } : {}),
+    namespaceType,
+    namespaceId,
+    category,
+    title,
+    content,
+    ...(visibility !== undefined ? { visibility } : {}),
+    ...(confidence !== undefined ? { confidence } : {}),
+    ...(sourceSessionId !== undefined ? { sourceSessionId } : {}),
+  }
+}
+
+function registerAgentUpdateMemoryRpc(deps: BuiltinRpcRegistrationDeps): Disposable {
+  return deps.registerRpc({
+    namespace: 'agent',
+    method: 'updateMemory',
+    summary: 'Create, update, or delete an Agent memory entry via optional ctx.agent.memory',
+    access: RpcAccessLevel.OWNER,
+    requiresServices: ['agent'],
+    input: AgentUpdateMemoryInputSchema,
+    output: AgentUpdateMemoryOutputSchema,
+    handler: async (input) => {
+      const agent = requireOptionalService<OptionalAgentServiceLike>(deps.ctx, 'agent')
+      const memoryService = agent.memory
+      if (memoryService === undefined) {
+        throw createServiceUnavailableError('agent', 'Agent memory subsystem is not active')
+      }
+      if (input.delete === true) {
+        if (typeof memoryService.delete !== 'function') {
+          throw createServiceUnavailableError('agent', 'Agent memory deletion is not active')
+        }
+        const isDeleted = await memoryService.delete(input.id)
+        return { memory: null, isDeleted }
+      }
+      const payload = await resolveMemoryUpsertPayload(memoryService, input)
+      const saved = await memoryService.upsert(payload)
+      return { memory: redactAgentMemoryItem(saved, deps.redactor), isDeleted: false }
+    },
+  })
+}
+
+function registerAgentMemoryRpcs(deps: BuiltinRpcRegistrationDeps): readonly Disposable[] {
+  return [registerAgentListMemoriesRpc(deps), registerAgentUpdateMemoryRpc(deps)]
+}
+
 /**
  * Register built-in Agent approval (`approvals.list`, `approvals.resolve`) and
- * console chat (`agent.submitMessage`, `agent.getThread`) RPC methods.
+ * Agent operations (`agent.*`) RPC methods.
  *
  * @param deps - Shared control plane route dependencies.
  * @returns Array of cleanup {@link Disposable} handles.
@@ -496,6 +986,10 @@ export function registerApprovalsRpcRoutes(
   return [
     registerApprovalsListRpc(deps),
     registerApprovalsResolveRpc(deps),
+    registerAgentListSessionsRpc(deps),
+    registerAgentGetEventsRpc(deps),
+    registerAgentCancelTurnRpc(deps),
+    ...registerAgentMemoryRpcs(deps),
     registerAgentSubmitMessageRpc(deps),
     registerAgentGetThreadRpc(deps),
   ]
