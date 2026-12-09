@@ -8,7 +8,7 @@ import { create } from 'zustand'
 import { StudioPage, type StudioWsStatus } from '../components/StudioShell.tsx'
 
 /** Maximum live log entries retained in the client-side ring buffer. */
-export const MAX_LIVE_LOG_ENTRIES = 1000
+const MAX_LIVE_LOG_ENTRIES = 1000
 
 const MAX_AGENT_EVENTS_PER_SESSION = 500
 const THEME_STORAGE_KEY = 'elysia:ui:theme'

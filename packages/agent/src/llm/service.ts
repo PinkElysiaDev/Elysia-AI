@@ -358,6 +358,27 @@ const EMPTY_CHUNK_STREAM: AsyncIterable<LlmStreamChunk> = {
   },
 }
 
+async function* iteratePrimedStream(
+  firstChunk: LlmStreamChunk,
+  iterator: AsyncIterator<LlmStreamChunk>,
+  signal: AbortSignal,
+  onAbort: () => void,
+  closeIterator: () => Promise<void>,
+): AsyncGenerator<LlmStreamChunk> {
+  signal.removeEventListener(ABORT_EVENT_NAME, onAbort)
+  try {
+    yield firstChunk
+    while (true) {
+      signal.throwIfAborted()
+      const nextResult = await iterator.next()
+      if (nextResult.done) return
+      yield nextResult.value
+    }
+  } finally {
+    await closeIterator()
+  }
+}
+
 function createPrimedStreamIterable(
   firstChunk: LlmStreamChunk,
   iterator: AsyncIterator<LlmStreamChunk>,
@@ -370,19 +391,8 @@ function createPrimedStreamIterable(
   signal.addEventListener(ABORT_EVENT_NAME, onAbort, { once: true })
 
   return {
-    async *[Symbol.asyncIterator](): AsyncIterator<LlmStreamChunk> {
-      signal.removeEventListener(ABORT_EVENT_NAME, onAbort)
-      try {
-        yield firstChunk
-        while (true) {
-          signal.throwIfAborted()
-          const nextResult = await iterator.next()
-          if (nextResult.done) return
-          yield nextResult.value
-        }
-      } finally {
-        await closeIterator()
-      }
+    [Symbol.asyncIterator](): AsyncIterator<LlmStreamChunk> {
+      return iteratePrimedStream(firstChunk, iterator, signal, onAbort, closeIterator)
     },
   }
 }

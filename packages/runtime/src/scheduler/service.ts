@@ -603,42 +603,54 @@ export class SchedulerServiceImpl extends Service implements SchedulerService {
     const callerCtx = this.ctx
     const clampedDelay = Math.min(Math.trunc(delayMs), MAX_NODE_TIMEOUT_MS)
 
-    const disposeEffect = callerCtx.effect(() => {
-      const controller = new AbortController()
-      const combinedSignal = AbortSignal.any([
-        controller.signal,
-        this.serviceAbortController.signal,
-      ])
-      let timer: ReturnType<typeof setTimeout> | null = null
-      const onServiceAbort = (): void => {
-        if (timer !== null) clearTimeout(timer)
-      }
-      this.serviceAbortController.signal.addEventListener('abort', onServiceAbort, { once: true })
-
-      if (!combinedSignal.aborted) {
-        timer = setTimeout(() => {
-          timer = null
-          if (combinedSignal.aborted) return
-          void Promise.resolve()
-            .then(() => fn(combinedSignal))
-            .catch((error: unknown) => {
-              this.serviceCtx
-                .logger(SCHEDULER_LOGGER_SCOPE)
-                .error({ err: error }, 'in-memory after() timer callback failed')
-            })
-        }, clampedDelay)
-        timer.unref?.()
-      }
-
-      return () => {
-        this.serviceAbortController.signal.removeEventListener('abort', onServiceAbort)
-        if (timer !== null) clearTimeout(timer)
-        controller.abort()
-      }
-    }, 'scheduler.after')
+    const disposeEffect = callerCtx.effect(
+      () => this.scheduleAfterEffect(fn, clampedDelay),
+      'scheduler.after',
+    )
 
     return () => {
       disposeEffect()
+    }
+  }
+
+  private runAfterCallbackSafely(
+    fn: (signal: AbortSignal) => Awaitable<void>,
+    signal: AbortSignal,
+  ): void {
+    if (signal.aborted) return
+    void Promise.resolve()
+      .then(() => fn(signal))
+      .catch((error: unknown) => {
+        this.serviceCtx
+          .logger(SCHEDULER_LOGGER_SCOPE)
+          .error({ err: error }, 'in-memory after() timer callback failed')
+      })
+  }
+
+  private scheduleAfterEffect(
+    fn: (signal: AbortSignal) => Awaitable<void>,
+    clampedDelay: number,
+  ): () => void {
+    const controller = new AbortController()
+    const combinedSignal = AbortSignal.any([controller.signal, this.serviceAbortController.signal])
+    let timer: ReturnType<typeof setTimeout> | null = null
+    const onServiceAbort = (): void => {
+      if (timer !== null) clearTimeout(timer)
+    }
+    this.serviceAbortController.signal.addEventListener('abort', onServiceAbort, { once: true })
+
+    if (!combinedSignal.aborted) {
+      timer = setTimeout(() => {
+        timer = null
+        this.runAfterCallbackSafely(fn, combinedSignal)
+      }, clampedDelay)
+      timer.unref?.()
+    }
+
+    return () => {
+      this.serviceAbortController.signal.removeEventListener('abort', onServiceAbort)
+      if (timer !== null) clearTimeout(timer)
+      controller.abort()
     }
   }
 

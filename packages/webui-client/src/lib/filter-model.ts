@@ -287,7 +287,7 @@ export const FILTER_FIELD_SPECS: readonly FilterFieldSpec[] = [
 ]
 
 /** Catalog of all leaf operators paired with their compatible field value kinds. */
-export const FILTER_OPERATOR_SPECS: readonly FilterOperatorSpec[] = [
+const FILTER_OPERATOR_SPECS: readonly FilterOperatorSpec[] = [
   { op: 'eq', label: '等于 (=)', summaryVerb: '=', valueKinds: ['string', 'number', 'boolean'] },
   {
     op: 'neq',
@@ -338,7 +338,7 @@ let nextNodeCounter = 0
  *
  * @returns Stable node identifier never reused after deletion.
  */
-export function createStableNodeUid(): string {
+function createStableNodeUid(): string {
   nextNodeCounter += 1
   return `fnode_${String(nextNodeCounter)}`
 }

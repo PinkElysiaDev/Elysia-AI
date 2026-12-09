@@ -1129,23 +1129,35 @@ export class RuntimeServiceImpl extends Service implements RuntimeService {
     }
   }
 
+  private async sendSessionElementsSafely(
+    session: InboundSession,
+    elements: readonly Element[],
+  ): Promise<void> {
+    if (session.observeOnly || elements.length === 0) return
+    await session.send(elements).catch(() => undefined)
+  }
+
+  private async handleSessionUserError(
+    session: InboundSession,
+    error: SessionUserError,
+  ): Promise<void> {
+    this.serviceCtx
+      .logger(RUNTIME_LOGGER_SCOPE)
+      .debug(
+        { code: error.code, key: error.userMessageKey, sessionId: session.sessionId },
+        error.message,
+      )
+    if (session.observeOnly) return
+    const rendered =
+      error.userMessageKey !== undefined
+        ? session.t(error.userMessageKey, error.userMessageParams)
+        : [h.text(error.message)]
+    await this.sendSessionElementsSafely(session, rendered)
+  }
+
   private async handlePipelineError(session: InboundSession, error: unknown): Promise<void> {
     if (error instanceof SessionUserError) {
-      this.serviceCtx
-        .logger(RUNTIME_LOGGER_SCOPE)
-        .debug(
-          { code: error.code, key: error.userMessageKey, sessionId: session.sessionId },
-          error.message,
-        )
-      if (!session.observeOnly) {
-        const rendered =
-          error.userMessageKey !== undefined
-            ? session.t(error.userMessageKey, error.userMessageParams)
-            : [h.text(error.message)]
-        if (rendered.length > 0) {
-          await session.send(rendered).catch(() => undefined)
-        }
-      }
+      await this.handleSessionUserError(session, error)
       return
     }
 
@@ -1160,10 +1172,7 @@ export class RuntimeServiceImpl extends Service implements RuntimeService {
     const shouldEmitFallback =
       this.options.emitUserErrorFallback ?? this.getRuntimeConfig().emitUserErrorFallback ?? true
     if (!session.observeOnly && shouldEmitFallback) {
-      const fallback = session.t(FALLBACK_USER_ERROR_KEY)
-      if (fallback.length > 0) {
-        await session.send(fallback).catch(() => undefined)
-      }
+      await this.sendSessionElementsSafely(session, session.t(FALLBACK_USER_ERROR_KEY))
     }
   }
 

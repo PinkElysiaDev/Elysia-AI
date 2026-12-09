@@ -123,6 +123,24 @@ function registerModelCommand(commands: CommandService, live2d: Live2dServiceApi
   })
 }
 
+function mountLive2dCommandsEffect(ctx: Context): () => void {
+  const commands = ctx.commands
+  const live2d = ctx.live2d
+  const disposables = [
+    registerExpressionCommand(commands, live2d),
+    registerMotionCommand(commands, live2d),
+    registerCostumeCommand(commands, live2d),
+    registerModelCommand(commands, live2d),
+  ]
+  return () => {
+    for (const dispose of disposables) dispose()
+  }
+}
+
+function applyLive2dCommandsAddon(ctx: Context): void {
+  ctx.effect(() => mountLive2dCommandsEffect(ctx), COMMANDS_ADDON_EFFECT_LABEL)
+}
+
 /**
  * Create the isolated optional `commands` sub-plugin (`inject: ['live2d', 'commands']`).
  *
@@ -132,21 +150,6 @@ export function createLive2dCommandsAddon(): PluginDefinition {
   return definePlugin({
     name: LIVE2D_COMMANDS_ADDON_NAME,
     inject: [LIVE2D_SERVICE_KEY, COMMANDS_SERVICE_KEY] as const,
-    apply(ctx: Context): void {
-      const commands = ctx.commands
-      const live2d = ctx.live2d
-
-      ctx.effect(() => {
-        const disposables = [
-          registerExpressionCommand(commands, live2d),
-          registerMotionCommand(commands, live2d),
-          registerCostumeCommand(commands, live2d),
-          registerModelCommand(commands, live2d),
-        ]
-        return () => {
-          for (const dispose of disposables) dispose()
-        }
-      }, COMMANDS_ADDON_EFFECT_LABEL)
-    },
+    apply: applyLive2dCommandsAddon,
   })
 }

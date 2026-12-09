@@ -1,7 +1,7 @@
 import { ElysiaError } from '@elysia-ai/kernel'
 import { z } from 'zod'
 import { ContentBlockType } from '../llm/types.ts'
-import { raceWithAbortSignal } from '../tools/pipeline-basic.ts'
+import { raceWithAbortSignal } from '../tools/pipeline-shared.ts'
 import {
   ToolApprovalPolicy,
   type ToolEntry,

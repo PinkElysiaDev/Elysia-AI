@@ -22,7 +22,7 @@ import { type EventAppender, generateUuidV7 } from '../session/store.ts'
 import { AgentEventType, type AppendEventInput } from '../session/types.ts'
 import type { ApprovalBroker } from '../tools/approvals.ts'
 import { createFiveGateToolPipeline } from '../tools/pipeline.ts'
-import { raceWithAbortSignal } from '../tools/pipeline-basic.ts'
+import { raceWithAbortSignal } from '../tools/pipeline-shared.ts'
 import { createToolRegistry, type ToolRegistry } from '../tools/registry.ts'
 import type { SandboxMode } from '../tools/types.ts'
 import {

@@ -256,16 +256,7 @@ export class FilterServiceImpl extends Service implements FilterService {
       await this.reloadRulesCache()
 
       const unsubscribe = this.ctx.db.invalidation.subscribe((message) => {
-        if (
-          message.entity === CacheInvalidationEntity.CHANNEL_RULES &&
-          message.originId !== this.ctx.db.invalidation.originId
-        ) {
-          void this.reloadRulesCache().catch((error: unknown) => {
-            this.ctx
-              .logger(FILTERS_LOGGER_SCOPE)
-              .error({ err: error }, 'failed to reload channel_rules cache after invalidation')
-          })
-        }
+        this.handleChannelRulesInvalidation(message)
       })
 
       return () => {
@@ -273,6 +264,23 @@ export class FilterServiceImpl extends Service implements FilterService {
         this.rulesByPlugin.clear()
       }
     }, FILTERS_EFFECT_LABEL)
+  }
+
+  private handleChannelRulesInvalidation(message: {
+    readonly entity: string
+    readonly originId: string
+  }): void {
+    if (
+      message.entity !== CacheInvalidationEntity.CHANNEL_RULES ||
+      message.originId === this.ctx.db.invalidation.originId
+    ) {
+      return
+    }
+    void this.reloadRulesCache().catch((error: unknown) => {
+      this.ctx
+        .logger(FILTERS_LOGGER_SCOPE)
+        .error({ err: error }, 'failed to reload channel_rules cache after invalidation')
+    })
   }
 
   /** @inheritdoc */

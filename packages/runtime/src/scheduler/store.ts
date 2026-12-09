@@ -185,7 +185,7 @@ interface ScheduledJobRow {
  * @param timestampMs - UTC epoch milliseconds (defaults to `Date.now()`).
  * @returns Lowercase 36-character UUIDv7 string.
  */
-export function generateJobUuidV7(timestampMs = Date.now()): string {
+function generateJobUuidV7(timestampMs = Date.now()): string {
   const bytes = randomBytes(UUID_V7_BYTE_LENGTH)
   let remainingMs = Math.max(0, Math.trunc(timestampMs))
   for (let index = UUID_V7_TIMESTAMP_BYTES - 1; index >= 0; index -= 1) {

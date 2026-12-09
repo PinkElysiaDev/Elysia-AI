@@ -1,7 +1,7 @@
 import { lookup as dnsLookupPromises } from 'node:dns/promises'
 import { isIP } from 'node:net'
 import { type Disposable, isPlainRecord } from '@elysia-ai/kernel'
-import { raceWithAbortSignal } from '../tools/pipeline-basic.ts'
+import { raceWithAbortSignal } from '../tools/pipeline-shared.ts'
 import {
   buildMcpCallToolParams,
   buildMcpInitializeParams,

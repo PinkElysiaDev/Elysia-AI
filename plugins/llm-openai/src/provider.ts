@@ -144,10 +144,13 @@ function shouldSkipDefaultHeader(
   config: OpenAIProviderConfig,
   apiKey: string | undefined,
 ): boolean {
-  if (lowerKey === HEADER_CONTENT_TYPE || lowerKey === HEADER_ACCEPT) return true
-  if (lowerKey === HEADER_AUTHORIZATION && apiKey !== undefined) return true
-  if (lowerKey === HEADER_ORGANIZATION_LOWER && config.organization !== undefined) return true
-  return lowerKey === HEADER_PROJECT_LOWER && config.project !== undefined
+  return (
+    lowerKey === HEADER_CONTENT_TYPE ||
+    lowerKey === HEADER_ACCEPT ||
+    (lowerKey === HEADER_AUTHORIZATION && apiKey !== undefined) ||
+    (lowerKey === HEADER_ORGANIZATION_LOWER && config.organization !== undefined) ||
+    (lowerKey === HEADER_PROJECT_LOWER && config.project !== undefined)
+  )
 }
 
 function buildRequestHeaders(

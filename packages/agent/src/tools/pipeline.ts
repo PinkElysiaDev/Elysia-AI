@@ -13,7 +13,6 @@ import {
 } from './approvals.ts'
 import {
   assertMonotonicGuardDecision,
-  type BasicToolPipelineOptions,
   type CanonicalFrozenValue,
   canonicalizeAndFreezeValue,
   DEFAULT_MAX_PARALLEL_TOOLS,
@@ -21,7 +20,7 @@ import {
   evaluateBaselineGuardDecision,
   raceWithAbortSignal,
   type ToolStepExecutionOptions,
-} from './pipeline-basic.ts'
+} from './pipeline-shared.ts'
 import type { ToolRegistry } from './registry.ts'
 import {
   type SandboxBackend,
@@ -224,7 +223,15 @@ export interface ResolvedSandboxPolicy {
 /**
  * Construction options for {@link FiveGateToolPipeline}.
  */
-export interface FiveGateToolPipelineOptions extends BasicToolPipelineOptions {
+export interface FiveGateToolPipelineOptions {
+  /** Default G4 execution timeout in milliseconds when a tool omits `timeoutMs`. */
+  readonly defaultToolTimeoutMs?: number
+  /** Maximum number of consecutive parallel read-only tools executed concurrently. */
+  readonly maxParallelToolsPerStep?: number
+  /** Default sandbox mode reported in tool execution contexts (defaults to `'off'`). */
+  readonly sandboxMode?: SandboxMode
+  /** Optional workspace root forwarded to `resolveInput`. */
+  readonly workspaceRoot?: string
   /** Persistent cross-channel {@link ApprovalBroker} driving G3 human approvals. */
   readonly approvalBroker?: ApprovalBroker
   /** Whether `needsApproval: 'auto'` low/medium non-destructive tools auto-approve (default `true`). */

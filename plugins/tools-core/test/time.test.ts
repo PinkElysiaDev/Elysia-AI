@@ -1,7 +1,8 @@
 import {
-  BasicToolPipeline,
   ContentBlockType,
+  createFiveGateToolPipeline,
   createToolRegistry,
+  type FiveGateToolPipeline,
   type LlmToolDefinition,
   type PrincipalRef,
   projectZodInputSchema,
@@ -84,11 +85,11 @@ const NOOP_LOGGER = Object.freeze({
 class MockAgentToolService extends Service {
   static readonly provide = 'agent' as const
   readonly registry = createToolRegistry()
-  readonly pipeline: BasicToolPipeline
+  readonly pipeline: FiveGateToolPipeline
 
   constructor(ctx: Context) {
     super(ctx, MockAgentToolService.provide)
-    this.pipeline = new BasicToolPipeline(ctx, this.registry)
+    this.pipeline = createFiveGateToolPipeline(ctx, this.registry)
   }
 
   registerTool<TInput, TResolved = TInput>(entry: ToolEntry<TInput, TResolved>): Disposable {
@@ -348,8 +349,8 @@ describe('core.runtime_status tool', () => {
   })
 })
 
-describe('@elysia-ai/tools-core Cordis plugin lifecycle & BasicToolPipeline integration', () => {
-  it('mounts via definePlugin({ inject: ["agent"] }), executes through BasicToolPipeline, and auto-unregisters via ctx.effect', async () => {
+describe('@elysia-ai/tools-core Cordis plugin lifecycle & FiveGateToolPipeline integration', () => {
+  it('mounts via definePlugin({ inject: ["agent"] }), executes through FiveGateToolPipeline, and auto-unregisters via ctx.effect', async () => {
     expect(TOOLS_CORE_PACKAGE_NAME).toBe('@elysia-ai/tools-core')
     expect(toolsCorePlugin.name).toBe(TOOLS_CORE_PLUGIN_NAME)
     expect(toolsCorePlugin.inject).toEqual(['agent'])

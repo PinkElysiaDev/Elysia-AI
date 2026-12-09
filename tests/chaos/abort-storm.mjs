@@ -19,9 +19,9 @@ import { fileURLToPath } from 'node:url'
 import {
   AgentEventType,
   AgentLoopConfigSchema,
-  BasicToolPipeline,
   ContentBlockType,
   createDurableInbox,
+  createFiveGateToolPipeline,
   createSessionDbHandle,
   createToolRegistry,
   EventAppender,
@@ -360,7 +360,7 @@ async function mountAbortStormHarness(tempDir, dbPath, handleTracker) {
   const inbox = createDurableInbox({ appender })
   const registry = createToolRegistry()
   registerChaosTools(registry, handleTracker)
-  const pipeline = new BasicToolPipeline(kernel.root, registry, {
+  const pipeline = createFiveGateToolPipeline(kernel.root, registry, {
     defaultToolTimeoutMs: DEFAULT_TOOL_TIMEOUT_MS,
   })
   const promptComposer = new PromptComposer()

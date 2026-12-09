@@ -589,17 +589,14 @@ export {
 } from './tools/pipeline.ts'
 export {
   assertMonotonicGuardDecision,
-  BasicToolPipeline,
-  type BasicToolPipelineOptions,
   type CanonicalFrozenValue,
   canonicalizeAndFreezeValue,
-  createBasicToolPipeline,
   DEFAULT_MAX_PARALLEL_TOOLS,
   DEFAULT_TOOL_TIMEOUT_MS,
   evaluateBaselineGuardDecision,
   raceWithAbortSignal,
   type ToolStepExecutionOptions,
-} from './tools/pipeline-basic.ts'
+} from './tools/pipeline-shared.ts'
 export {
   createToolRegistry,
   projectZodInputSchema,

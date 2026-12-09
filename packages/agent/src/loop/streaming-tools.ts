@@ -6,7 +6,7 @@ import {
   isMonotonicityViolationError,
   TOOL_APPROVAL_DEFERRED_ERROR_CODE,
 } from '../tools/pipeline.ts'
-import { DEFAULT_MAX_PARALLEL_TOOLS, raceWithAbortSignal } from '../tools/pipeline-basic.ts'
+import { DEFAULT_MAX_PARALLEL_TOOLS, raceWithAbortSignal } from '../tools/pipeline-shared.ts'
 import type { ToolRegistry } from '../tools/registry.ts'
 import {
   ToolApprovalPolicy,
@@ -32,7 +32,7 @@ const StreamingCoordinatorLimitsSchema = z.object({
 /**
  * Minimal tool pipeline executor contract consumed by {@link StreamingToolCoordinator}.
  *
- * Satisfied by both {@link FiveGateToolPipeline} and {@link BasicToolPipeline}.
+ * Satisfied by {@link FiveGateToolPipeline} and custom pipeline adapters.
  */
 export interface StreamingToolPipelineExecutor {
   executeCall(

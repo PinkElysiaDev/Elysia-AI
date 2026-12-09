@@ -25,7 +25,7 @@ import {
   AgentEventType,
   SessionErrorCode,
 } from '../session/types.ts'
-import { canonicalizeAndFreezeValue } from './pipeline-basic.ts'
+import { canonicalizeAndFreezeValue } from './pipeline-shared.ts'
 import {
   type PendingApprovalView,
   type ResolveApprovalInput,

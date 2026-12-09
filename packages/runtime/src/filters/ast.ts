@@ -260,9 +260,6 @@ export const FilterAstSchema: z.ZodType<FilterAst> = z.lazy(() =>
   ]),
 )
 
-/** Alias of {@link FilterAstSchema} paired with {@link FilterNode}. */
-export const FilterNodeSchema = FilterAstSchema
-
 /** Flat runtime context snapshot evaluated against compiled Filter AST predicates. */
 export interface FilterEvalInput {
   readonly platform?: string | null
@@ -681,7 +678,7 @@ export function validateFilterAst(
  * @param field - Whitelisted filter field key.
  * @returns Raw field value, or `undefined` / `null` when absent.
  */
-export function readFilterField(input: FilterEvalInput, field: FilterField): unknown {
+function readFilterField(input: FilterEvalInput, field: FilterField): unknown {
   if (field === FilterField.USER_LEVEL) return input.principal?.level
   if (field === FilterField.USER_LEVEL_ID) return input.principal?.levelId
   return input[field]

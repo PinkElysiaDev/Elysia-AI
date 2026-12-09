@@ -450,17 +450,7 @@ export class JukeboxQueueEngine {
    */
   async cancelOwnLatest(userId: string): Promise<JukeboxQueueItem | null> {
     return this.serialMutex.runExclusive(async () => {
-      let latestIndex = -1
-      let latestRequestedAt = -1
-      for (let idx = 0; idx < this.pendingItems.length; idx += 1) {
-        const item = this.pendingItems[idx]
-        if (item !== undefined && !item.isIdle && item.userId === userId) {
-          if (item.requestedAt >= latestRequestedAt) {
-            latestRequestedAt = item.requestedAt
-            latestIndex = idx
-          }
-        }
-      }
+      const latestIndex = this.findLatestUserPendingIndex(userId)
       if (latestIndex < 0) return null
       const [removed] = this.pendingItems.splice(latestIndex, 1)
       if (removed === undefined) return null
@@ -592,14 +582,12 @@ export class JukeboxQueueEngine {
   async handleAudioEnded(event: AudioEndedEventLike): Promise<void> {
     if (event.channel !== MUSIC_CHANNEL || this.isDisposed) return
     await this.serialMutex.runExclusive(async () => {
-      if (event.reason === 'stopped' && this.shouldSuppressStoppedUrl(event.url)) {
-        return
-      }
-      if (this.currentItem === null) return
       if (
-        event.url.length > 0 &&
-        this.activeStreamUrl.length > 0 &&
-        event.url !== this.activeStreamUrl
+        (event.reason === 'stopped' && this.shouldSuppressStoppedUrl(event.url)) ||
+        this.currentItem === null ||
+        (event.url.length > 0 &&
+          this.activeStreamUrl.length > 0 &&
+          event.url !== this.activeStreamUrl)
       ) {
         return
       }
@@ -980,6 +968,25 @@ export class JukeboxQueueEngine {
       await this.finalizeActiveTrackLocked(JukeboxPlayStatus.FAILED, REASON_AUDIO_ERROR)
       await this.advanceQueueLocked()
     }
+  }
+
+  private findLatestUserPendingIndex(userId: string): number {
+    let latestIndex = -1
+    let latestRequestedAt = -1
+    for (let idx = 0; idx < this.pendingItems.length; idx += 1) {
+      const item = this.pendingItems[idx]
+      if (
+        item === undefined ||
+        item.isIdle ||
+        item.userId !== userId ||
+        item.requestedAt < latestRequestedAt
+      ) {
+        continue
+      }
+      latestRequestedAt = item.requestedAt
+      latestIndex = idx
+    }
+    return latestIndex
   }
 
   private shouldSuppressStoppedUrl(url: string): boolean {

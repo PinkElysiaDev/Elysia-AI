@@ -430,17 +430,23 @@ export function orderedEffect(
   return ctx.effect(generatorFn, label)
 }
 
-/**
- * Create an isolated Elysia-AI L0 kernel instance with two-layer secret redaction,
- * circular log buffer, Pino log bridge, V6 lifecycle error translation, and
- * reverse-order graceful shutdown.
- *
- * @param options - Deployment directory, logging, and optional telemetry configuration.
- * @returns Frozen {@link KernelHandle}.
- */
-export function createKernel(options: CreateKernelOptions): KernelHandle {
-  const root = new Context()
-  const deploymentId = options.deploymentId ?? randomUUID()
+interface KernelObservability {
+  readonly redactor: SecretRedactor
+  readonly logBuffer: LogRingBuffer
+  readonly otelBridge: OtelBridge
+  readonly loggerBridge: PinoLogBridge
+}
+
+interface KernelHandleDeps {
+  readonly root: Context
+  readonly options: CreateKernelOptions
+  readonly observability: KernelObservability
+  readonly isShuttingDown: () => boolean
+  readonly tracker: RootChildTracker
+  readonly shutdown: (options?: ShutdownOptions) => Promise<ShutdownReport>
+}
+
+function createKernelObservability(options: CreateKernelOptions): KernelObservability {
   const redactor = createSecretRedactor()
   const logBuffer = createLogRingBuffer(options.ringBufferSize)
   const otelBridge = options.otelBridge ?? createOtelBridge()
@@ -451,45 +457,61 @@ export function createKernel(options: CreateKernelOptions): KernelHandle {
     otelBridge,
     destination: options.logDestination,
   })
+  return { redactor, logBuffer, otelBridge, loggerBridge }
+}
+
+function buildKernelHandle(deps: KernelHandleDeps): KernelHandle {
+  const deploymentId = deps.options.deploymentId ?? randomUUID()
+  return Object.freeze({
+    root: deps.root,
+    deploymentId,
+    rootDir: deps.options.rootDir,
+    configPath: deps.options.configPath,
+    isShuttingDown: deps.isShuttingDown,
+    redactor: deps.observability.redactor,
+    logBuffer: deps.observability.logBuffer,
+    loggerBridge: deps.observability.loggerBridge,
+    otelBridge: deps.observability.otelBridge,
+    mountRootChild: <TConfig = unknown>(
+      group: RootChildGroup,
+      plugin: KernelPlugin<TConfig>,
+      config?: TConfig | Record<string, unknown>,
+    ): FiberHandle => {
+      const mountedFiber = deps.root.registry.plugin(plugin as Plugin, config)
+      deps.tracker.track(group, mountedFiber)
+      return mountedFiber
+    },
+    shutdown: deps.shutdown,
+  })
+}
+
+/**
+ * Create an isolated Elysia-AI L0 kernel instance with two-layer secret redaction,
+ * circular log buffer, Pino log bridge, V6 lifecycle error translation, and
+ * reverse-order graceful shutdown.
+ *
+ * @param options - Deployment directory, logging, and optional telemetry configuration.
+ * @returns Frozen {@link KernelHandle}.
+ */
+export function createKernel(options: CreateKernelOptions): KernelHandle {
+  const root = new Context()
+  const observability = createKernelObservability(options)
   const tracker = createRootChildTracker()
   let isShuttingDownFlag = false
+  const isShuttingDown = (): boolean => isShuttingDownFlag
 
-  attachKernelLogger(root.logger, loggerBridge)
-  installKernelLifecycleGuards(
-    root,
-    () => isShuttingDownFlag,
-    (fiber) => tracker.untrack(fiber),
-  )
+  attachKernelLogger(root.logger, observability.loggerBridge)
+  installKernelLifecycleGuards(root, isShuttingDown, (fiber) => tracker.untrack(fiber))
 
   const shutdown = createShutdownCoordinator({
     markShuttingDown: () => {
       isShuttingDownFlag = true
     },
     takeGroupFibers: (group: RootChildGroup) => tracker.takeGroup(group),
-    flushObservability: () => loggerBridge.flush(),
+    flushObservability: () => observability.loggerBridge.flush(),
   })
 
-  return Object.freeze({
-    root,
-    deploymentId,
-    rootDir: options.rootDir,
-    configPath: options.configPath,
-    isShuttingDown: () => isShuttingDownFlag,
-    redactor,
-    logBuffer,
-    loggerBridge,
-    otelBridge,
-    mountRootChild: <TConfig = unknown>(
-      group: RootChildGroup,
-      plugin: KernelPlugin<TConfig>,
-      config?: TConfig | Record<string, unknown>,
-    ): FiberHandle => {
-      const mountedFiber = root.registry.plugin(plugin as Plugin, config)
-      tracker.track(group, mountedFiber)
-      return mountedFiber
-    },
-    shutdown,
-  })
+  return buildKernelHandle({ root, options, observability, isShuttingDown, tracker, shutdown })
 }
 
 /**

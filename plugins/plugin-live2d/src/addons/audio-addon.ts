@@ -56,6 +56,54 @@ function isAudioLevelsSeam(candidate: unknown): candidate is AudioLevelsSeam {
   )
 }
 
+function handleAudioLevelFrame(
+  processor: LipSyncProcessor,
+  frame: AudioLevelsFrameLike,
+  options?: Live2dAudioAddonOptions,
+): void {
+  if (options?.isEnabled !== undefined && !options.isEnabled()) {
+    processor.reset()
+    return
+  }
+  if (options?.getGain !== undefined) {
+    processor.setGain(options.getGain())
+  }
+  processor.processFrame(frame)
+}
+
+function mountAudioLipSyncEffect(
+  audio: AudioLevelsSeam,
+  processor: LipSyncProcessor,
+  options?: Live2dAudioAddonOptions,
+): () => void {
+  const disposeLevels = audio.subscribeLevels((frame) => {
+    handleAudioLevelFrame(processor, frame, options)
+  })
+  return () => {
+    disposeLevels()
+    processor.dispose()
+  }
+}
+
+function applyLive2dAudioAddon(ctx: Context, options?: Live2dAudioAddonOptions): void {
+  const audio = ctx.get(AUDIO_SERVICE_KEY, true)
+  if (!isAudioLevelsSeam(audio)) return
+
+  const live2d = ctx.live2d
+  const processor = new LipSyncProcessor({
+    gain: options?.getGain?.() ?? DEFAULT_LIP_SYNC_GAIN,
+    minIntervalMs: options?.minIntervalMs,
+    deltaThreshold: options?.deltaThreshold,
+    silenceHoldMs: options?.silenceHoldMs,
+    now: options?.now,
+    onMouthOpenY: (mouthOpenY) => {
+      live2d.sendLipSync(mouthOpenY)
+    },
+  })
+
+  ctx.effect(() => mountAudioLipSyncEffect(audio, processor, options), AUDIO_ADDON_EFFECT_LABEL)
+}
+
 /**
  * Create the isolated optional `audio` sub-plugin (`inject: ['live2d', 'audio']`).
  *
@@ -71,38 +119,7 @@ export function createLive2dAudioAddon(options?: Live2dAudioAddonOptions): Plugi
     name: LIVE2D_AUDIO_ADDON_NAME,
     inject: [LIVE2D_SERVICE_KEY, AUDIO_SERVICE_KEY] as const,
     apply(ctx: Context): void {
-      const audio = ctx.get(AUDIO_SERVICE_KEY, true)
-      if (!isAudioLevelsSeam(audio)) return
-
-      const live2d = ctx.live2d
-      const processor = new LipSyncProcessor({
-        gain: options?.getGain?.() ?? DEFAULT_LIP_SYNC_GAIN,
-        minIntervalMs: options?.minIntervalMs,
-        deltaThreshold: options?.deltaThreshold,
-        silenceHoldMs: options?.silenceHoldMs,
-        now: options?.now,
-        onMouthOpenY: (mouthOpenY) => {
-          live2d.sendLipSync(mouthOpenY)
-        },
-      })
-
-      ctx.effect(() => {
-        const disposeLevels = audio.subscribeLevels((frame) => {
-          if (options?.isEnabled !== undefined && !options.isEnabled()) {
-            processor.reset()
-            return
-          }
-          if (options?.getGain !== undefined) {
-            processor.setGain(options.getGain())
-          }
-          processor.processFrame(frame)
-        })
-
-        return () => {
-          disposeLevels()
-          processor.dispose()
-        }
-      }, AUDIO_ADDON_EFFECT_LABEL)
+      applyLive2dAudioAddon(ctx, options)
     },
   })
 }

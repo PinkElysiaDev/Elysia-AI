@@ -65,7 +65,7 @@ export const LogEntryOutputSchema = z
   .strict()
 
 /** Shared Zod v4 output schema for a plugin entry diagnostic object. */
-export const EntryDiagnosticOutputSchema = z
+const EntryDiagnosticOutputSchema = z
   .object({
     code: z.string(),
     message: z.string(),

@@ -122,6 +122,22 @@ function buildStatusTool(
   }
 }
 
+function mountLive2dAgentToolsEffect(ctx: Context): () => void {
+  const agent = ctx.agent
+  const live2d = ctx.live2d
+  const disposables = [
+    agent.registerTool(buildExpressTool(live2d)),
+    agent.registerTool(buildStatusTool(live2d)),
+  ]
+  return () => {
+    for (const dispose of disposables) dispose()
+  }
+}
+
+function applyLive2dAgentAddon(ctx: Context): void {
+  ctx.effect(() => mountLive2dAgentToolsEffect(ctx), AGENT_ADDON_EFFECT_LABEL)
+}
+
 /**
  * Create the isolated optional `agent` sub-plugin (`inject: ['live2d', 'agent']`).
  *
@@ -131,19 +147,6 @@ export function createLive2dAgentAddon(): PluginDefinition {
   return definePlugin({
     name: LIVE2D_AGENT_ADDON_NAME,
     inject: [LIVE2D_SERVICE_KEY, AGENT_SERVICE_KEY] as const,
-    apply(ctx: Context): void {
-      const agent = ctx.agent
-      const live2d = ctx.live2d
-
-      ctx.effect(() => {
-        const disposables = [
-          agent.registerTool(buildExpressTool(live2d)),
-          agent.registerTool(buildStatusTool(live2d)),
-        ]
-        return () => {
-          for (const dispose of disposables) dispose()
-        }
-      }, AGENT_ADDON_EFFECT_LABEL)
-    },
+    apply: applyLive2dAgentAddon,
   })
 }

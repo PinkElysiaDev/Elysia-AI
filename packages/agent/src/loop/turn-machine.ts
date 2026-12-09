@@ -33,7 +33,7 @@ import {
   type ToolResultPayload,
 } from '../session/types.ts'
 import type { FiveGateStepOptions } from '../tools/pipeline.ts'
-import { raceWithAbortSignal } from '../tools/pipeline-basic.ts'
+import { raceWithAbortSignal } from '../tools/pipeline-shared.ts'
 import type { ToolRegistry } from '../tools/registry.ts'
 import type { ToolSearch } from '../tools/tool-search.ts'
 import {
@@ -98,7 +98,7 @@ export interface TurnMachineOptions {
   readonly inbox: DurableInbox
   /** Registered Zod tool definitions projected to the model. */
   readonly registry: ToolRegistry
-  /** Tool execution pipeline (satisfied by both `FiveGateToolPipeline` and `BasicToolPipeline`). */
+  /** Tool execution pipeline (satisfied by `FiveGateToolPipeline` and custom pipeline adapters). */
   readonly pipeline: StreamingToolPipelineExecutor
   /** Segmented system prompt composer. */
   readonly promptComposer: PromptComposer

@@ -13,8 +13,7 @@
       "!**/node_modules",
       "!patches",
       "!docs",
-      "!README.md",
-      "!scripts/docs-check.mjs"
+      "!README.md"
     ]
   },
   "formatter": {

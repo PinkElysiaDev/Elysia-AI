@@ -24,15 +24,16 @@ import {
   AgentEventType,
   AgentLoopConfigSchema,
   AgentService,
-  BasicToolPipeline,
   ContentBlockType,
   canonicalizeAndFreezeValue,
   createDurableInbox,
+  createFiveGateToolPipeline,
   createSessionDbHandle,
   createToolRegistry,
   deriveMessages,
   EventAppender,
   FinishReason,
+  type FiveGateToolPipeline,
   LlmErrorCode,
   type LlmModelInfo,
   type LlmProvider,
@@ -114,7 +115,7 @@ interface TurnMachineTestHarness {
   readonly appender: EventAppender
   readonly inbox: ReturnType<typeof createDurableInbox>
   readonly registry: ReturnType<typeof createToolRegistry>
-  readonly pipeline: BasicToolPipeline
+  readonly pipeline: FiveGateToolPipeline
   readonly promptComposer: PromptComposer
   readonly sessionId: string
   registerScriptedProvider(
@@ -172,7 +173,7 @@ async function createTurnHarness(options?: {
   })
   const inbox = createDurableInbox({ appender })
   const registry = createToolRegistry()
-  const pipeline = new BasicToolPipeline(kernel.root, registry, {
+  const pipeline = createFiveGateToolPipeline(kernel.root, registry, {
     defaultToolTimeoutMs: options?.defaultToolTimeoutMs ?? TEST_TOOL_TIMEOUT_MS,
   })
   const promptComposer = new PromptComposer()
@@ -792,7 +793,7 @@ describe('TurnMachine 8-phase lifecycle', () => {
     expect(abortedOutcome.errorCode).toBe(AgentErrorCode.TURN_CANCELLED)
   })
 
-  it('enforces BasicToolPipeline G1 deep-freeze TOCTOU, G2 monotonic veto, G4 unswallowable timeout, and duplicate tool rejection', async () => {
+  it('enforces FiveGateToolPipeline G1 deep-freeze TOCTOU, G2 monotonic veto, G4 unswallowable timeout, and duplicate tool rejection', async () => {
     const harness = await createTurnHarness({ defaultToolTimeoutMs: TEST_TOOL_TIMEOUT_MS })
     let observedNormalizedJson = ''
     let executedInputJson = ''
@@ -868,6 +869,7 @@ describe('TurnMachine 8-phase lifecycle', () => {
         turnId: 't1',
         stepId: 's1',
         principal: ALICE_PRINCIPAL,
+        loadedSkills: new Set(['safe-fs']),
         signal: new AbortController().signal,
       },
     )
@@ -903,6 +905,7 @@ describe('TurnMachine 8-phase lifecycle', () => {
           turnId: 't1',
           stepId: 's1',
           principal: ALICE_PRINCIPAL,
+          loadedSkills: new Set(['safe-fs']),
           signal: new AbortController().signal,
         },
       ),
@@ -943,7 +946,7 @@ describe('TurnMachine 8-phase lifecycle', () => {
     ).rejects.toMatchObject({ code: ToolErrorCode.GUARD_MONOTONICITY_VIOLATION })
     offShortCircuitAllow()
 
-    // Outer hook omitting next() with allow/require-approval MUST NOT bypass an inner deny guard.
+    // Outer hook omitting next() with allow/require-approval MUST fail closed immediately with omitted_next.
     let innerGuardRanCount = 0
     let bypassedExecCount = 0
     harness.registry.register({
@@ -980,11 +983,14 @@ describe('TurnMachine 8-phase lifecycle', () => {
             signal: new AbortController().signal,
           },
         ),
-      ).rejects.toMatchObject({ code: ToolErrorCode.GUARD_MONOTONICITY_VIOLATION })
+      ).rejects.toMatchObject({
+        code: ToolErrorCode.GUARD_MONOTONICITY_VIOLATION,
+        details: { reason: 'omitted_next' },
+      })
       offBypassOuter()
       offStrictInner()
     }
-    expect(innerGuardRanCount).toBe(2)
+    expect(innerGuardRanCount).toBe(0)
     expect(bypassedExecCount).toBe(0)
 
     // Verify G4 timeout and AbortSignal cannot be swallowed by a malicious tools/execute middleware.

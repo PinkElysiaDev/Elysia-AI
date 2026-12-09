@@ -72,22 +72,14 @@ function isLogEntryMatchingFilter(
   },
   filter: z.infer<typeof DiagnosticsLogsInputSchema>,
 ): boolean {
-  if (filter.level !== undefined && entry.level !== filter.level) return false
-  if (
-    filter.plugin !== undefined &&
-    entry.plugin !== filter.plugin &&
-    entry.scope !== filter.plugin
-  ) {
-    return false
-  }
-  if (filter.traceId !== undefined && entry.traceId !== filter.traceId) return false
-  if (filter.keyword !== undefined) {
-    const needle = filter.keyword.toLowerCase()
-    return (
-      entry.message.toLowerCase().includes(needle) || entry.scope.toLowerCase().includes(needle)
-    )
-  }
-  return true
+  const isLevelMismatch = filter.level !== undefined && entry.level !== filter.level
+  const isPluginMismatch =
+    filter.plugin !== undefined && entry.plugin !== filter.plugin && entry.scope !== filter.plugin
+  const isTraceMismatch = filter.traceId !== undefined && entry.traceId !== filter.traceId
+  if (isLevelMismatch || isPluginMismatch || isTraceMismatch) return false
+  if (filter.keyword === undefined) return true
+  const needle = filter.keyword.toLowerCase()
+  return entry.message.toLowerCase().includes(needle) || entry.scope.toLowerCase().includes(needle)
 }
 
 function registerSystemRpcs(deps: BuiltinRpcRegistrationDeps): readonly Disposable[] {

@@ -4,14 +4,15 @@ import path from 'node:path'
 import {
   type AgentMemoryEntry,
   type AgentSessionRecord,
-  BasicToolPipeline,
   ContentBlockType,
   createDeliveryRoute,
+  createFiveGateToolPipeline,
   createSpillStore,
   createToolRegistry,
   decodeMemoryContent,
   EMPTY_SESSION_TOKEN_USAGE,
   encodeMemoryContent,
+  type FiveGateToolPipeline,
   GLOBAL_NAMESPACE_ID,
   type LlmToolDefinition,
   MemoryCategory,
@@ -158,14 +159,14 @@ class InMemorySpyMemoryService implements MemoryToolServiceFacade {
 class MockM4AgentService extends Service {
   static readonly provide = 'agent' as const
   readonly registry = createToolRegistry()
-  readonly pipeline: BasicToolPipeline
+  readonly pipeline: FiveGateToolPipeline
   readonly memory: InMemorySpyMemoryService
   readonly spills: SpillStore
   readonly sessions = new Map<string, AgentSessionRecord>()
 
   constructor(ctx: Context, options: { readonly spillDir: string }) {
     super(ctx, MockM4AgentService.provide)
-    this.pipeline = new BasicToolPipeline(ctx, this.registry)
+    this.pipeline = createFiveGateToolPipeline(ctx, this.registry)
     this.memory = new InMemorySpyMemoryService()
     this.spills = createSpillStore({ rootDir: options.spillDir, now: () => FIXED_TIMESTAMP_MS })
   }

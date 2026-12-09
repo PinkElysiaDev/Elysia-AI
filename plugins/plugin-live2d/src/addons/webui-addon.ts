@@ -312,6 +312,51 @@ function registerWindowControlRpcs(
   ]
 }
 
+function collectLive2dWebuiDisposables(
+  webui: WebuiLive2dSeam,
+  live2d: Live2dServiceApi,
+): readonly Disposable[] {
+  const disposables: Disposable[] = []
+  if (typeof webui.registerRpc === 'function') {
+    const boundRegisterRpc = webui.registerRpc.bind(webui)
+    disposables.push(
+      ...registerReadRpcs(boundRegisterRpc, live2d),
+      ...registerModelAndExpressionRpcs(boundRegisterRpc, live2d),
+      ...registerMotionAndEmotionRpcs(boundRegisterRpc, live2d),
+      ...registerStageTransformRpcs(boundRegisterRpc, live2d),
+      ...registerWindowControlRpcs(boundRegisterRpc, live2d),
+    )
+  }
+  if (typeof webui.registerSlot === 'function') {
+    disposables.push(
+      webui.registerSlot({
+        pluginId: WEBUI_PLUGIN_ID,
+        slotId: LIVE2D_WEBUI_SLOT_ID,
+        targetSlot: LIVE2D_WEBUI_TARGET_SLOT,
+        title: WEBUI_SLOT_TITLE,
+        order: WEBUI_SLOT_ORDER,
+        assetHash: LIVE2D_WEBUI_SLOT_ASSET_HASH,
+        kind: 'schema-widget',
+      }),
+    )
+  }
+  return disposables
+}
+
+function mountLive2dWebuiEffect(webui: WebuiLive2dSeam, live2d: Live2dServiceApi): () => void {
+  const disposables = collectLive2dWebuiDisposables(webui, live2d)
+  return () => {
+    for (const dispose of disposables) dispose()
+  }
+}
+
+function applyLive2dWebuiAddon(ctx: Context): void {
+  const webui = ctx.get(WEBUI_SERVICE_KEY, true) as WebuiLive2dSeam | undefined
+  if (webui === undefined || webui === null) return
+  const live2d = ctx.live2d
+  ctx.effect(() => mountLive2dWebuiEffect(webui, live2d), WEBUI_ADDON_EFFECT_LABEL)
+}
+
 /**
  * Create the isolated optional `webui` sub-plugin (`inject: ['live2d', 'webui']`).
  *
@@ -321,40 +366,6 @@ export function createLive2dWebuiAddon(): PluginDefinition {
   return definePlugin({
     name: LIVE2D_WEBUI_ADDON_NAME,
     inject: [LIVE2D_SERVICE_KEY, WEBUI_SERVICE_KEY] as const,
-    apply(ctx: Context): void {
-      const webui = ctx.get(WEBUI_SERVICE_KEY, true) as WebuiLive2dSeam | undefined
-      if (webui === undefined || webui === null) return
-      const live2d = ctx.live2d
-
-      ctx.effect(() => {
-        const disposables: Disposable[] = []
-        if (typeof webui.registerRpc === 'function') {
-          const boundRegisterRpc = webui.registerRpc.bind(webui)
-          disposables.push(
-            ...registerReadRpcs(boundRegisterRpc, live2d),
-            ...registerModelAndExpressionRpcs(boundRegisterRpc, live2d),
-            ...registerMotionAndEmotionRpcs(boundRegisterRpc, live2d),
-            ...registerStageTransformRpcs(boundRegisterRpc, live2d),
-            ...registerWindowControlRpcs(boundRegisterRpc, live2d),
-          )
-        }
-        if (typeof webui.registerSlot === 'function') {
-          disposables.push(
-            webui.registerSlot({
-              pluginId: WEBUI_PLUGIN_ID,
-              slotId: LIVE2D_WEBUI_SLOT_ID,
-              targetSlot: LIVE2D_WEBUI_TARGET_SLOT,
-              title: WEBUI_SLOT_TITLE,
-              order: WEBUI_SLOT_ORDER,
-              assetHash: LIVE2D_WEBUI_SLOT_ASSET_HASH,
-              kind: 'schema-widget',
-            }),
-          )
-        }
-        return () => {
-          for (const dispose of disposables) dispose()
-        }
-      }, WEBUI_ADDON_EFFECT_LABEL)
-    },
+    apply: applyLive2dWebuiAddon,
   })
 }
