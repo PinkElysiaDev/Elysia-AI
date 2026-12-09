@@ -30,8 +30,20 @@ const EXECUTABLE_NAME =
   process.platform === 'win32' ? 'elysia-audio-executor.exe' : 'elysia-audio-executor'
 
 const HTTP_UNAUTHORIZED = 401
+const HTTP_SERVICE_UNAVAILABLE = 503
+const MAX_CONCURRENT_WS_CLIENTS = 16
 const JSONRPC_PATH_FORBIDDEN = -32001
+const JSONRPC_DECODE_ERROR = -32002
 const JSONRPC_BACKEND_ERROR = -32003
+
+// Minimal valid synthetic MP3 (48kHz mono, 48kbps, 4 frames), FLAC (24kHz mono 440Hz sine),
+// and OGG Vorbis (48kHz mono, 6 packets) fixtures verifying ma_decoder + stb_vorbis end-to-end.
+const FIXTURE_MP3_BASE64 =
+  '//s0wAAAACQFiACAHgAEgLEAEAPAAQCAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA//s0wAAAACQFiACAHgAEgLEAEAPAGYzAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA//s0wAAAACQFiACAHgAEgLEAEAPAAQCAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA//s0wAAAACQFiACAHgAEgLEAEAPAGYzAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA'
+const FIXTURE_FLAC_BASE64 =
+  'ZkxhQ4AAACIBAAEAAAAAAAAABdwA8AAAAQAAAAAAAAAAAAAAAAAAAAAA//iGCABUAgAAB1sOnRWuHHUi2yjLLjEy+jcWOnc9Ej7dP9Q/8T82PaQ7QTgVNCsvjypTJIYePhePEJAJWQID+qXzWuw55Vze2djG0znORMn3xmLDkMGLwFrAAcCCwdnEBMb6yrLPHtQx2djgAOaV7YH0q/v7A1kKrBHbGM0fayWeK1IwcjTuOLc7vz39P2g//D+3Ppk8qDnoNmQyKC1BJ8EhuRtAFGoNTgYG/qn3UfAW6RHiWtwH1i/Q5Mw5yD7FAcKLwObAF8AhwQPCvMVEyJPMn9FZ1rHcluLy6bHwvPf7/1QGsQ32FQwb2yJLKEYtujKSNr46MDzePrw/xj/3P1A90TuBOGc0jTABKtMlEx7VGC4RNgoDAq77UPQC7N3l+N9s2U/TtM6wylTGrcPJwbHAbcAAwG3BscPJxq3KVM6w07TZT99s5fjs3fQC+1ACrgoDETYYLh7VJRMq0zABNI04ZzuBPdE/UD/3P8Y+vDzeOjA2vjKSLbooRiJLG9sVDA32BrH/VPf78LzpseLy3JbWsdFZzJ/Ik8VEwrzBA8AhwBfA5sKLxQHIPsw50OTWL9wH4lrpEfAW91H+qQYGDU4UahtAIbknwS1BMig2ZDnoPKg+mT+3P/w/aD39O784tzTuMHIrUiWeH2sYzRHbCqwDWfv79KvtgeaV4ADZ2NQxzx7Kssb6W38='
+const FIXTURE_OGG_BASE64 =
+  'T2dnUwACAAAAAAAAAABTWUxFAAAAAF2Wa8UBHgF2b3JiaXMAAAAAAYC7AAAAAAAAAPoAAAAAAACIAU9nZ1MAAAAAAAAAAAAAU1lMRQEAAAAp3A1tAhtJA3ZvcmJpcwsAAABlbHlzaWEtdGVzdAAAAAABBXZvcmJpcwFCQ1YBAAIAAAAAQkNWAgAEAACEEEIEAACKBwCAigEBAAAgAABAAAAAAAAAAgDAAAAAABABAAAAAAAAAAAAAAAAAk9nZ1MABIACAAAAAAAAU1lMRQIAAADSM21kBgQEBAQEBHJz8w9ycwMAcnPzD3JzAwByc/MPcnMDAA=='
 const READY_TIMEOUT_MS = 5000
 const EXIT_TIMEOUT_MS = 5000
 const TOKEN_RANDOM_BYTES = 16
@@ -69,7 +81,7 @@ const EXPECTED_ROUNDED_DUCK_VOLUME = 22
 const SEEK_TARGET_MS = 1500
 const MIN_ACTIVE_LEVEL = 0.05
 const MIN_LEVEL_FRAMES_OBSERVED = 3
-const READY_PORT_PATTERN = /listening on 127\.0\.0\.1:(\d+)/
+const READY_PORT_PATTERN = /listening on 127\.0\.0\.1:(\d+)(?:\s|$)/
 
 /**
  * Generates an in-memory 16-bit mono PCM RIFF/WAVE sine wave buffer.
@@ -140,28 +152,43 @@ function resolveExecutablePath() {
  */
 function launchExecutor(executablePath, token, allowDir) {
   return new Promise((resolve, reject) => {
-    const child = spawn(
-      executablePath,
-      ['--port', '0', '--token', token, '--allow-dir', allowDir, '--null-audio'],
-      { stdio: ['ignore', 'pipe', 'pipe'] },
-    )
+    const child = spawn(executablePath, ['--port', '0', '--allow-dir', allowDir, '--null-audio'], {
+      stdio: ['ignore', 'pipe', 'pipe'],
+      env: { ...process.env, ELYSIA_AUDIO_TOKEN: token },
+    })
 
     let stderrLog = ''
+    let stderrLineBuffer = ''
+    let isSettled = false
     const timer = setTimeout(() => {
+      if (isSettled) return
+      isSettled = true
       child.kill('SIGKILL')
       reject(new Error(`Executor failed to become ready in time. stderr:\n${stderrLog}`))
     }, READY_TIMEOUT_MS)
 
     child.stderr.on('data', (chunk) => {
-      stderrLog += chunk.toString('utf8')
-      const match = READY_PORT_PATTERN.exec(stderrLog)
-      if (match) {
-        clearTimeout(timer)
-        resolve({ child, port: Number(match[1]) })
+      const text = chunk.toString('utf8')
+      stderrLog += text
+      if (isSettled) return
+
+      stderrLineBuffer += text
+      const lines = stderrLineBuffer.split('\n')
+      stderrLineBuffer = lines.pop() ?? ''
+      for (const line of lines) {
+        const match = READY_PORT_PATTERN.exec(line)
+        if (match) {
+          isSettled = true
+          clearTimeout(timer)
+          resolve({ child, port: Number(match[1]) })
+          return
+        }
       }
     })
 
     child.once('exit', (code) => {
+      if (isSettled) return
+      isSettled = true
       clearTimeout(timer)
       reject(new Error(`Executor exited prematurely with code ${code}. stderr:\n${stderrLog}`))
     })
@@ -378,10 +405,93 @@ async function verifyMusicControlsIsolation(client) {
 }
 
 /**
- * Creates a temporary workspace containing an allowed WAV, an outside WAV, and an NTFS junction
- * (or POSIX directory symlink) inside allowDir pointing outside.
+ * Verifies multi-format MP3, FLAC, and OGG Vorbis decoding via both whitelisted file:// URLs
+ * and inline audioBase64 payloads, plus safe rejection of malformed compressed bytes.
  *
- * @returns {{ tempRoot: string, allowDir: string, allowedWavPath: string, outsideWavPath: string, junctionEscapeWavPath: string }}
+ * @param {JsonRpcWsClient} client Authenticated RPC client.
+ * @param {{ allowedMp3Path: string, allowedFlacPath: string, allowedOggPath: string }} mediaPaths
+ */
+async function verifyMultiFormatDecoders(client, mediaPaths) {
+  const fileCases = [
+    { label: 'mp3-file', url: pathToFileURL(mediaPaths.allowedMp3Path).href, format: 'mp3' },
+    { label: 'flac-file', url: pathToFileURL(mediaPaths.allowedFlacPath).href, format: 'flac' },
+    { label: 'ogg-file', url: pathToFileURL(mediaPaths.allowedOggPath).href, format: 'ogg' },
+  ]
+  for (const testCase of fileCases) {
+    const reply = await client.call('player.play', {
+      channel: 'voice',
+      url: testCase.url,
+      title: testCase.label,
+    })
+    assert.equal(reply.error, undefined, `${testCase.label} must decode without error`)
+    assert.equal(reply.result.ok, true)
+    assert.ok(reply.result.durationMs > 0, `${testCase.label} must report positive durationMs`)
+    await client.call('player.stop', { channel: 'voice' })
+  }
+
+  const base64Cases = [
+    { label: 'mp3-b64', audioBase64: FIXTURE_MP3_BASE64, format: 'mp3' },
+    { label: 'flac-b64', audioBase64: FIXTURE_FLAC_BASE64, format: 'flac' },
+    { label: 'ogg-b64', audioBase64: FIXTURE_OGG_BASE64, format: 'ogg' },
+  ]
+  for (const testCase of base64Cases) {
+    const reply = await client.call('player.play', {
+      channel: 'voice',
+      audioBase64: testCase.audioBase64,
+      format: testCase.format,
+      title: testCase.label,
+    })
+    assert.equal(reply.error, undefined, `${testCase.label} must decode without error`)
+    assert.equal(reply.result.ok, true)
+    assert.ok(reply.result.durationMs > 0, `${testCase.label} must report positive durationMs`)
+    await client.call('player.stop', { channel: 'voice' })
+  }
+
+  const malformedReply = await client.call('player.play', {
+    channel: 'voice',
+    audioBase64: Buffer.from('not-a-valid-ogg-or-mp3-stream').toString('base64'),
+    format: 'ogg',
+  })
+  assert.equal(
+    malformedReply.error?.code,
+    JSONRPC_DECODE_ERROR,
+    'Malformed compressed audio must return JSON-RPC decode error -32002 without crashing',
+  )
+}
+
+/**
+ * Verifies the shared WsServer rejects connections above MAX_CONCURRENT_WS_CLIENTS (16) with
+ * HTTP 503 Service Unavailable and recovers capacity once extra clients close.
+ *
+ * @param {number} port Listening loopback port.
+ * @param {string} token Valid Bearer authentication token.
+ */
+async function verifyWsConcurrencyLimit(port, token) {
+  const extraClients = []
+  try {
+    // One primary client is already connected, so open 15 more to reach the 16-client ceiling.
+    for (let idx = 1; idx < MAX_CONCURRENT_WS_CLIENTS; idx += 1) {
+      extraClients.push(await JsonRpcWsClient.connect(port, token))
+    }
+
+    const overflowAttempt = await attemptWsUpgrade(port, {
+      Authorization: `Bearer ${token}`,
+    })
+    assert.equal(
+      overflowAttempt.statusCode,
+      HTTP_SERVICE_UNAVAILABLE,
+      '17th concurrent WS connection must be rejected with HTTP 503 Service Unavailable',
+    )
+  } finally {
+    for (const extra of extraClients) {
+      extra.close()
+    }
+  }
+}
+
+/**
+ * Creates a temporary workspace containing an allowed WAV/MP3/FLAC/OGG, an outside WAV,
+ * and an NTFS junction (or POSIX directory symlink) inside allowDir pointing outside.
  */
 function createTestFixtureWorkspace() {
   const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'elysia-audio-e2e-'))
@@ -391,11 +501,17 @@ function createTestFixtureWorkspace() {
   fs.mkdirSync(outsideDir, { recursive: true })
 
   const allowedWavPath = path.join(allowDir, 'tone.wav')
+  const allowedMp3Path = path.join(allowDir, 'tone.mp3')
+  const allowedFlacPath = path.join(allowDir, 'tone.flac')
+  const allowedOggPath = path.join(allowDir, 'tone.ogg')
   const outsideWavPath = path.join(tempRoot, 'outside.wav')
   const secretWavPath = path.join(outsideDir, 'secret.wav')
   const escapeLinkDir = path.join(allowDir, 'escape-link')
   const sampleWav = synthesizeSineWav(SHORT_VOICE_DURATION_MS, MUSIC_TONE_HZ, FULL_AMPLITUDE)
   fs.writeFileSync(allowedWavPath, sampleWav)
+  fs.writeFileSync(allowedMp3Path, Buffer.from(FIXTURE_MP3_BASE64, 'base64'))
+  fs.writeFileSync(allowedFlacPath, Buffer.from(FIXTURE_FLAC_BASE64, 'base64'))
+  fs.writeFileSync(allowedOggPath, Buffer.from(FIXTURE_OGG_BASE64, 'base64'))
   fs.writeFileSync(outsideWavPath, sampleWav)
   fs.writeFileSync(secretWavPath, sampleWav)
   fs.symlinkSync(outsideDir, escapeLinkDir, process.platform === 'win32' ? 'junction' : 'dir')
@@ -404,6 +520,9 @@ function createTestFixtureWorkspace() {
     tempRoot,
     allowDir,
     allowedWavPath,
+    allowedMp3Path,
+    allowedFlacPath,
+    allowedOggPath,
     outsideWavPath,
     junctionEscapeWavPath: path.join(escapeLinkDir, 'secret.wav'),
   }
@@ -429,8 +548,10 @@ async function main() {
       fixture.outsideWavPath,
       fixture.junctionEscapeWavPath,
     )
+    await verifyMultiFormatDecoders(client, fixture)
     await verifyDualBusLevelsAndCompletion(client)
     await verifyMusicControlsIsolation(client)
+    await verifyWsConcurrencyLimit(launched.port, token)
 
     const shutdownReply = await client.call('system.shutdown')
     assert.equal(shutdownReply.result.ok, true)

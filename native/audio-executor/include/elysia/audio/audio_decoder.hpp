@@ -65,9 +65,10 @@ AudioDecodeResult decodeRawPcm16Bytes(std::span<const std::uint8_t> pcmBytes,
                                       std::uint16_t sourceChannels);
 
 /**
- * Decodes an audio payload according to format hint ("wav", "pcm", or empty auto-detect).
+ * Decodes an audio payload according to format hint ("wav", "mp3", "flac", "ogg", "pcm",
+ * or empty auto-detect) and resamples to canonical 48 kHz stereo float.
  *
- * @param payloadBytes Raw binary audio bytes.
+ * @param payloadBytes Raw binary audio bytes (must not exceed MAX_AUDIO_FILE_BYTES).
  * @param formatHint Optional format name from player.play.
  * @param pcmSampleRateHz Sample rate used when formatHint is "pcm".
  * @param pcmChannels Channel count used when formatHint is "pcm".
@@ -77,6 +78,21 @@ AudioDecodeResult decodeAudioPayload(std::span<const std::uint8_t> payloadBytes,
                                      std::string_view formatHint,
                                      std::uint32_t pcmSampleRateHz,
                                      std::uint16_t pcmChannels);
+
+/**
+ * Decodes a validated regular audio file (.wav/.mp3/.flac/.ogg/.pcm) while enforcing
+ * MAX_AUDIO_FILE_BYTES and MAX_DECODED_TRACK_FRAMES bounds.
+ *
+ * @param validatedPath Canonical regular file path already validated by path_guard.
+ * @param formatHint Optional format override ("wav", "mp3", "flac", "ogg", "pcm", or empty).
+ * @param pcmSampleRateHz Sample rate used when decoding raw PCM16.
+ * @param pcmChannels Channel count used when decoding raw PCM16.
+ * @return Decoded canonical stereo buffer or error message.
+ */
+AudioDecodeResult decodeAudioFile(const std::filesystem::path& validatedPath,
+                                  std::string_view formatHint,
+                                  std::uint32_t pcmSampleRateHz,
+                                  std::uint16_t pcmChannels);
 
 /**
  * Reads raw bytes from a validated regular file while enforcing MAX_AUDIO_FILE_BYTES.

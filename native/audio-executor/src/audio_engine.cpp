@@ -275,47 +275,47 @@ void AudioEngine::publishProgressIfObserved() {
 
 PlayOutcome AudioEngine::loadDecodedBuffer(const PlayCommand& command,
                                            DecodedAudioBuffer& bufferOut) {
-  std::vector<std::uint8_t> rawBytes;
   if (!command.audioBase64.empty()) {
     auto decoded = common::decodeBase64(command.audioBase64);
     if (!decoded.has_value()) {
       return {PlayErrorKind::DecodeFailed, "Invalid base64 audioBase64 payload", 0};
     }
-    rawBytes = std::move(*decoded);
-  } else if (!command.url.empty()) {
+    AudioDecodeResult decodeResult =
+        decodeAudioPayload(*decoded, command.format, command.pcmSampleRateHz, command.pcmChannels);
+    if (!decodeResult.hasAudio()) {
+      return {PlayErrorKind::DecodeFailed, std::move(decodeResult.errorMessage), 0};
+    }
+    bufferOut = std::move(*decodeResult.audio);
+    return {PlayErrorKind::None, {}, bufferOut.durationMs};
+  }
+
+  if (!command.url.empty()) {
     if (hasPrefixCaseInsensitive(command.url, FILE_URL_PREFIX)) {
       const auto resolved = common::resolveControlledFileUrl(command.url, allowedFileRoots_);
       if (!resolved.hasResolvedPath()) {
         return {PlayErrorKind::PathForbidden, resolved.errorMessage, 0};
       }
-      std::string ioError;
-      auto fileBytes = readBoundedAudioFile(*resolved.resolvedPath, ioError);
-      if (!fileBytes.has_value()) {
-        return {PlayErrorKind::DecodeFailed, std::move(ioError), 0};
+      AudioDecodeResult decodeResult = decodeAudioFile(
+          *resolved.resolvedPath, command.format, command.pcmSampleRateHz, command.pcmChannels);
+      if (!decodeResult.hasAudio()) {
+        return {PlayErrorKind::DecodeFailed, std::move(decodeResult.errorMessage), 0};
       }
-      rawBytes = std::move(*fileBytes);
-    } else if (hasPrefixCaseInsensitive(command.url, HTTP_URL_PREFIX) ||
-               hasPrefixCaseInsensitive(command.url, HTTPS_URL_PREFIX)) {
+      bufferOut = std::move(*decodeResult.audio);
+      return {PlayErrorKind::None, {}, bufferOut.durationMs};
+    }
+    if (hasPrefixCaseInsensitive(command.url, HTTP_URL_PREFIX) ||
+        hasPrefixCaseInsensitive(command.url, HTTPS_URL_PREFIX)) {
       return {PlayErrorKind::InvalidParams,
               "Direct HTTP(S) streaming is disabled in offline native build; pass audioBase64 or "
               "whitelisted file:// URL",
               0};
-    } else {
-      return {PlayErrorKind::PathForbidden,
-              "Unsupported URL scheme; only whitelisted file:// URLs or audioBase64 are allowed",
-              0};
     }
-  } else {
-    return {PlayErrorKind::InvalidParams, "player.play requires either audioBase64 or url", 0};
+    return {PlayErrorKind::PathForbidden,
+            "Unsupported URL scheme; only whitelisted file:// URLs or audioBase64 are allowed",
+            0};
   }
 
-  AudioDecodeResult decodeResult =
-      decodeAudioPayload(rawBytes, command.format, command.pcmSampleRateHz, command.pcmChannels);
-  if (!decodeResult.hasAudio()) {
-    return {PlayErrorKind::DecodeFailed, std::move(decodeResult.errorMessage), 0};
-  }
-  bufferOut = std::move(*decodeResult.audio);
-  return {PlayErrorKind::None, {}, bufferOut.durationMs};
+  return {PlayErrorKind::InvalidParams, "player.play requires either audioBase64 or url", 0};
 }
 
 }  // namespace elysia::audio

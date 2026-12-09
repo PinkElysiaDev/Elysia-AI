@@ -11,6 +11,7 @@
 #include <array>
 #include <charconv>
 #include <cmath>
+#include <iostream>
 #include <optional>
 #include <vector>
 
@@ -194,11 +195,19 @@ void WinmmAudioBackend::runFeederLoop() {
   std::array<std::vector<std::int16_t>, RING_BUFFER_SLOTS> pcmSlots;
   std::array<WAVEHDR, RING_BUFFER_SLOTS> headers{};
 
+  std::size_t preparedCount = 0;
   for (std::size_t slot = 0; slot < RING_BUFFER_SLOTS; ++slot) {
     pcmSlots[slot].assign(samplesPerBlock, 0);
     headers[slot].lpData = reinterpret_cast<LPSTR>(pcmSlots[slot].data());
     headers[slot].dwBufferLength = static_cast<DWORD>(samplesPerBlock * sizeof(std::int16_t));
-    waveOutPrepareHeader(waveHandle, &headers[slot], sizeof(WAVEHDR));
+    const MMRESULT prepareResult = waveOutPrepareHeader(waveHandle, &headers[slot], sizeof(WAVEHDR));
+    if (prepareResult != MMSYSERR_NOERROR) {
+      std::cerr << "[elysia-audio-executor] waveOutPrepareHeader failed (MMRESULT="
+                << prepareResult << "), stopping feeder loop\n";
+      isRunning_.store(false, std::memory_order_release);
+      break;
+    }
+    ++preparedCount;
   }
 
   const std::array<HANDLE, 2> waitHandles{
@@ -208,7 +217,7 @@ void WinmmAudioBackend::runFeederLoop() {
 
   while (isRunning_.load(std::memory_order_acquire)) {
     bool hasQueuedSlot = false;
-    for (std::size_t slot = 0; slot < RING_BUFFER_SLOTS; ++slot) {
+    for (std::size_t slot = 0; slot < preparedCount; ++slot) {
       if ((headers[slot].dwFlags & WHDR_INQUEUE) != 0) {
         continue;
       }
@@ -217,18 +226,24 @@ void WinmmAudioBackend::runFeederLoop() {
         renderCallback_(floatMix.data(), AUDIO_RENDER_BLOCK_FRAMES);
       }
       convertFloatBlockToInt16(floatMix, pcmSlots[slot]);
-      waveOutWrite(waveHandle, &headers[slot], sizeof(WAVEHDR));
+      const MMRESULT writeResult = waveOutWrite(waveHandle, &headers[slot], sizeof(WAVEHDR));
+      if (writeResult != MMSYSERR_NOERROR) {
+        std::cerr << "[elysia-audio-executor] waveOutWrite failed (MMRESULT=" << writeResult
+                  << "), stopping feeder loop\n";
+        isRunning_.store(false, std::memory_order_release);
+        break;
+      }
       hasQueuedSlot = true;
     }
 
-    if (!hasQueuedSlot) {
+    if (!hasQueuedSlot && isRunning_.load(std::memory_order_acquire)) {
       WaitForMultipleObjects(static_cast<DWORD>(waitHandles.size()), waitHandles.data(), FALSE,
                              FEEDER_WAIT_TIMEOUT_MS);
     }
   }
 
   waveOutReset(waveHandle);
-  for (std::size_t slot = 0; slot < RING_BUFFER_SLOTS; ++slot) {
+  for (std::size_t slot = 0; slot < preparedCount; ++slot) {
     waveOutUnprepareHeader(waveHandle, &headers[slot], sizeof(WAVEHDR));
   }
 }

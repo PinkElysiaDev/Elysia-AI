@@ -8,6 +8,7 @@
 #include <atomic>
 #include <chrono>
 #include <iostream>
+#include <string>
 
 namespace {
 
@@ -90,8 +91,10 @@ int runExecutorServer(const elysia::audio::CliOptions& options) {
     return EXIT_FAILURE_CODE;
   }
 
-  std::cerr << "[elysia-audio-executor] listening on 127.0.0.1:" << wsServer.getBoundPort()
-            << " backend=" << engine.getBackendName() << std::endl;
+  const std::string readyLine = "[elysia-audio-executor] listening on 127.0.0.1:" +
+                                std::to_string(wsServer.getBoundPort()) +
+                                " backend=" + engine.getBackendName() + "\n";
+  std::cerr << readyLine << std::flush;
   while (!elysia::common::hasShutdownBeenRequested()) {
     elysia::common::waitForShutdownRequest(std::chrono::milliseconds(SHUTDOWN_POLL_INTERVAL_MS));
   }

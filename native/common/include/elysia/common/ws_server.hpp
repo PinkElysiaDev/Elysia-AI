@@ -21,6 +21,15 @@ inline constexpr std::size_t MAX_HTTP_HEADER_BYTES = 16 * 1024;
 /** Maximum permitted reassembled WebSocket message payload size in bytes (24 MiB). */
 inline constexpr std::size_t MAX_WS_MESSAGE_BYTES = 24 * 1024 * 1024;
 
+/** Maximum permitted concurrent client connections (including active handshakes). */
+inline constexpr std::size_t MAX_CONCURRENT_CLIENTS = 16;
+
+/** Socket write timeout in milliseconds to prevent slow consumers from stalling broadcasts. */
+inline constexpr int WS_SEND_TIMEOUT_MS = 3000;
+
+/** Post-upgrade idle read timeout in milliseconds (> 2x 30s ping cadence) to reap zombies. */
+inline constexpr int WS_IDLE_RECV_TIMEOUT_MS = 90000;
+
 /** Response returned by a WebSocket text message handler. */
 struct WsMessageResponse {
   std::optional<std::string> replyText;
@@ -36,6 +45,9 @@ struct WsServerConfig {
   std::uint16_t port = 0;
   std::string expectedBearerToken;
   WsTextMessageHandler onTextMessage;
+  std::size_t maxConcurrentClients = MAX_CONCURRENT_CLIENTS;
+  int sendTimeoutMs = WS_SEND_TIMEOUT_MS;
+  int idleRecvTimeoutMs = WS_IDLE_RECV_TIMEOUT_MS;
 };
 
 /**
@@ -107,6 +119,7 @@ class WsServer {
   void runClientSession(std::shared_ptr<ClientSession> session,
                         std::shared_ptr<std::atomic<bool>> isFinished);
   void removeClientSession(std::uint64_t sessionId);
+  void decrementActiveConnections();
   void reapFinishedWorkersLocked();
 
   WsServerConfig config_;
@@ -118,6 +131,7 @@ class WsServer {
   std::thread acceptThread_;
 
   mutable std::mutex clientsMutex_;
+  std::size_t activeConnections_ = 0;
   std::unordered_map<std::uint64_t, std::shared_ptr<ClientSession>> authenticatedClients_;
   std::vector<ClientWorker> clientWorkers_;
 };

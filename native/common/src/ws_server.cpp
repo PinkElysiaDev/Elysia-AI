@@ -7,6 +7,7 @@
 #include <algorithm>
 #include <array>
 #include <cctype>
+#include <chrono>
 #include <climits>
 #include <cstring>
 #include <map>
@@ -18,6 +19,7 @@
 #include <arpa/inet.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
+#include <poll.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <unistd.h>
@@ -30,6 +32,10 @@ namespace {
 constexpr const char* LOOPBACK_IPV4_ADDRESS = "127.0.0.1";
 constexpr int LISTEN_BACKLOG = 16;
 constexpr int HANDSHAKE_TIMEOUT_MS = 5000;
+constexpr int POLL_SLICE_MS = 100;
+constexpr int OVERLOAD_SEND_TIMEOUT_MS = 500;
+constexpr int OVERLOAD_DRAIN_TIMEOUT_MS = 100;
+constexpr std::size_t OVERLOAD_DRAIN_LIMIT_BYTES = 4096;
 constexpr std::size_t HTTP_READ_CHUNK_BYTES = 1024;
 
 constexpr std::string_view WS_HANDSHAKE_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
@@ -43,6 +49,9 @@ constexpr std::string_view HTTP_400_RESPONSE =
     "HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 constexpr std::string_view HTTP_401_RESPONSE =
     "HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer\r\nContent-Length: 0\r\n"
+    "Connection: close\r\n\r\n";
+constexpr std::string_view HTTP_503_RESPONSE =
+    "HTTP/1.1 503 Service Unavailable\r\nRetry-After: 5\r\nContent-Length: 0\r\n"
     "Connection: close\r\n\r\n";
 
 constexpr std::uint8_t WS_FIN_BIT = 0x80U;
@@ -118,6 +127,17 @@ void shutdownSocketOnly(NativeSocket sock) noexcept {
 #endif
 }
 
+void shutdownSocketWriteOnly(NativeSocket sock) noexcept {
+  if (sock == INVALID_NATIVE_SOCKET) {
+    return;
+  }
+#ifdef _WIN32
+  shutdown(sock, SD_SEND);
+#else
+  shutdown(sock, SHUT_WR);
+#endif
+}
+
 void closeSocketOnly(NativeSocket sock) noexcept {
   if (sock == INVALID_NATIVE_SOCKET) {
     return;
@@ -135,15 +155,30 @@ void shutdownAndCloseSocket(NativeSocket sock) noexcept {
 }
 
 void configureSocketRecvTimeout(NativeSocket sock, int timeoutMs) noexcept {
+  const int clampedMs = std::max(0, timeoutMs);
 #ifdef _WIN32
-  const DWORD timeoutValue = static_cast<DWORD>(timeoutMs);
+  const DWORD timeoutValue = static_cast<DWORD>(clampedMs);
   setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, reinterpret_cast<const char*>(&timeoutValue),
              sizeof(timeoutValue));
 #else
   timeval tv{};
-  tv.tv_sec = timeoutMs / MILLIS_PER_SECOND;
-  tv.tv_usec = (timeoutMs % MILLIS_PER_SECOND) * MICROS_PER_MILLI;
+  tv.tv_sec = clampedMs / MILLIS_PER_SECOND;
+  tv.tv_usec = (clampedMs % MILLIS_PER_SECOND) * MICROS_PER_MILLI;
   setsockopt(sock, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+#endif
+}
+
+void configureSocketSendTimeout(NativeSocket sock, int timeoutMs) noexcept {
+  const int clampedMs = std::max(0, timeoutMs);
+#ifdef _WIN32
+  const DWORD timeoutValue = static_cast<DWORD>(clampedMs);
+  setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, reinterpret_cast<const char*>(&timeoutValue),
+             sizeof(timeoutValue));
+#else
+  timeval tv{};
+  tv.tv_sec = clampedMs / MILLIS_PER_SECOND;
+  tv.tv_usec = (clampedMs % MILLIS_PER_SECOND) * MICROS_PER_MILLI;
+  setsockopt(sock, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 #endif
 }
 
@@ -173,9 +208,73 @@ bool isAllBytesSent(NativeSocket sock, const std::uint8_t* bytes, std::size_t le
   return true;
 }
 
-bool isExactBytesRead(NativeSocket sock, std::uint8_t* buffer, std::size_t length) {
+enum class PollReadState {
+  Ready,
+  Timeout,
+  Error,
+};
+
+PollReadState waitSocketReadable(NativeSocket sock, int timeoutMs) noexcept {
+  const int clampedMs = std::max(0, timeoutMs);
+#ifdef _WIN32
+  fd_set readSet;
+  FD_ZERO(&readSet);
+  FD_SET(sock, &readSet);
+  timeval tv{};
+  tv.tv_sec = clampedMs / MILLIS_PER_SECOND;
+  tv.tv_usec = (clampedMs % MILLIS_PER_SECOND) * MICROS_PER_MILLI;
+  const int res = select(0, &readSet, nullptr, nullptr, &tv);
+  if (res > 0) {
+    return PollReadState::Ready;
+  }
+  return res == 0 ? PollReadState::Timeout : PollReadState::Error;
+#else
+  pollfd pfd{};
+  pfd.fd = sock;
+  pfd.events = POLLIN;
+  const int res = poll(&pfd, 1, clampedMs);
+  if (res < 0) {
+    return PollReadState::Error;
+  }
+  if (res == 0) {
+    return PollReadState::Timeout;
+  }
+  if ((pfd.revents & (POLLERR | POLLNVAL)) != 0) {
+    return PollReadState::Error;
+  }
+  return PollReadState::Ready;
+#endif
+}
+
+bool isExactBytesRead(NativeSocket sock,
+                      std::uint8_t* buffer,
+                      std::size_t length,
+                      int idleTimeoutMs,
+                      const std::atomic<bool>& isServerRunning,
+                      const std::atomic<bool>& isSessionActive) {
   std::size_t totalRead = 0;
+  auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(1, idleTimeoutMs));
   while (totalRead < length) {
+    if (!isServerRunning.load(std::memory_order_acquire) ||
+        !isSessionActive.load(std::memory_order_acquire)) {
+      return false;
+    }
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= deadline) {
+      return false;
+    }
+    const auto remainingMs =
+        std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+    const int waitSliceMs = static_cast<int>(
+        std::min<long long>(std::max<long long>(1, remainingMs), POLL_SLICE_MS));
+    const PollReadState pollState = waitSocketReadable(sock, waitSliceMs);
+    if (pollState == PollReadState::Timeout) {
+      continue;
+    }
+    if (pollState == PollReadState::Error) {
+      return false;
+    }
+
     const std::size_t remaining = length - totalRead;
 #ifdef _WIN32
     const int chunkSize = static_cast<int>(
@@ -189,6 +288,7 @@ bool isExactBytesRead(NativeSocket sock, std::uint8_t* buffer, std::size_t lengt
       return false;
     }
     totalRead += static_cast<std::size_t>(received);
+    deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(std::max(1, idleTimeoutMs));
   }
   return true;
 }
@@ -234,15 +334,38 @@ struct ParsedHttpUpgrade {
   std::map<std::string, std::string, std::less<>> headers;
 };
 
-std::optional<ParsedHttpUpgrade> readHttpUpgradeRequest(NativeSocket sock) {
+std::optional<ParsedHttpUpgrade> readHttpUpgradeRequest(
+    NativeSocket sock,
+    const std::atomic<bool>& isServerRunning,
+    const std::atomic<bool>& isSessionActive) {
   std::string rawRequest;
   rawRequest.reserve(HTTP_READ_CHUNK_BYTES);
   std::array<char, HTTP_READ_CHUNK_BYTES> chunk{};
+  const auto deadline =
+      std::chrono::steady_clock::now() + std::chrono::milliseconds(HANDSHAKE_TIMEOUT_MS);
 
   while (rawRequest.find(HTTP_HEADER_TERMINATOR) == std::string::npos) {
-    if (rawRequest.size() >= MAX_HTTP_HEADER_BYTES) {
+    if (rawRequest.size() >= MAX_HTTP_HEADER_BYTES ||
+        !isServerRunning.load(std::memory_order_acquire) ||
+        !isSessionActive.load(std::memory_order_acquire)) {
       return std::nullopt;
     }
+    const auto now = std::chrono::steady_clock::now();
+    if (now >= deadline) {
+      return std::nullopt;
+    }
+    const auto remainingMs =
+        std::chrono::duration_cast<std::chrono::milliseconds>(deadline - now).count();
+    const int waitSliceMs = static_cast<int>(
+        std::min<long long>(std::max<long long>(1, remainingMs), POLL_SLICE_MS));
+    const PollReadState pollState = waitSocketReadable(sock, waitSliceMs);
+    if (pollState == PollReadState::Timeout) {
+      continue;
+    }
+    if (pollState == PollReadState::Error) {
+      return std::nullopt;
+    }
+
     const auto received = recv(sock, chunk.data(), static_cast<int>(chunk.size()), 0);
     if (received <= 0) {
       return std::nullopt;
@@ -302,9 +425,13 @@ bool hasRequiredWsUpgradeHeaders(const ParsedHttpUpgrade& upgrade, std::string& 
   return isUpgradeValid;
 }
 
-bool isValidHandshakeCompleted(NativeSocket sock, std::string_view expectedToken) {
+bool isValidHandshakeCompleted(NativeSocket sock,
+                               std::string_view expectedToken,
+                               int idleRecvTimeoutMs,
+                               const std::atomic<bool>& isServerRunning,
+                               const std::atomic<bool>& isSessionActive) {
   configureSocketRecvTimeout(sock, HANDSHAKE_TIMEOUT_MS);
-  const auto upgrade = readHttpUpgradeRequest(sock);
+  const auto upgrade = readHttpUpgradeRequest(sock, isServerRunning, isSessionActive);
   if (!upgrade.has_value()) {
     return false;
   }
@@ -338,8 +465,27 @@ bool isValidHandshakeCompleted(NativeSocket sock, std::string_view expectedToken
                       response.size())) {
     return false;
   }
-  configureSocketRecvTimeout(sock, 0);
+  configureSocketRecvTimeout(sock, idleRecvTimeoutMs);
   return true;
+}
+
+void rejectOverloadedClient(NativeSocket sock) noexcept {
+  configureSocketSendTimeout(sock, OVERLOAD_SEND_TIMEOUT_MS);
+  configureSocketRecvTimeout(sock, OVERLOAD_DRAIN_TIMEOUT_MS);
+  isAllBytesSent(sock, reinterpret_cast<const std::uint8_t*>(HTTP_503_RESPONSE.data()),
+                 HTTP_503_RESPONSE.size());
+  shutdownSocketWriteOnly(sock);
+
+  std::array<char, HTTP_READ_CHUNK_BYTES> drainBuf{};
+  std::size_t drainedBytes = 0;
+  while (drainedBytes < OVERLOAD_DRAIN_LIMIT_BYTES) {
+    const auto received = recv(sock, drainBuf.data(), static_cast<int>(drainBuf.size()), 0);
+    if (received <= 0) {
+      break;
+    }
+    drainedBytes += static_cast<std::size_t>(received);
+  }
+  closeSocketOnly(sock);
 }
 
 std::vector<std::uint8_t> buildServerFrame(std::uint8_t opcode, std::string_view payload) {
@@ -373,20 +519,28 @@ struct DecodedWsFrame {
   std::string payload;
 };
 
-std::optional<std::uint64_t> readExtendedPayloadLength(NativeSocket sock, std::uint8_t lenCode) {
+std::optional<std::uint64_t> readExtendedPayloadLength(
+    NativeSocket sock,
+    std::uint8_t lenCode,
+    int idleTimeoutMs,
+    const std::atomic<bool>& isServerRunning,
+    const std::atomic<bool>& isSessionActive) {
   if (lenCode < WS_LEN_16BIT_MARKER) {
     return static_cast<std::uint64_t>(lenCode);
   }
   if (lenCode == WS_LEN_16BIT_MARKER) {
     std::array<std::uint8_t, WS_EXT_LEN16_BYTES> ext{};
-    if (!isExactBytesRead(sock, ext.data(), ext.size())) {
+    if (!isExactBytesRead(sock, ext.data(), ext.size(), idleTimeoutMs, isServerRunning,
+                          isSessionActive)) {
       return std::nullopt;
     }
     return (static_cast<std::uint64_t>(ext[0]) << BITS_PER_BYTE) | ext[1];
   }
 
   std::array<std::uint8_t, WS_EXT_LEN64_BYTES> ext{};
-  if (!isExactBytesRead(sock, ext.data(), ext.size()) || (ext[0] & HIGH_BIT_MASK) != 0) {
+  if (!isExactBytesRead(sock, ext.data(), ext.size(), idleTimeoutMs, isServerRunning,
+                        isSessionActive) ||
+      (ext[0] & HIGH_BIT_MASK) != 0) {
     return std::nullopt;
   }
   std::uint64_t decodedLen = 0;
@@ -396,9 +550,13 @@ std::optional<std::uint64_t> readExtendedPayloadLength(NativeSocket sock, std::u
   return decodedLen;
 }
 
-std::optional<DecodedWsFrame> readClientFrame(NativeSocket sock) {
+std::optional<DecodedWsFrame> readClientFrame(NativeSocket sock,
+                                              int idleTimeoutMs,
+                                              const std::atomic<bool>& isServerRunning,
+                                              const std::atomic<bool>& isSessionActive) {
   std::array<std::uint8_t, WS_BASE_HEADER_BYTES> header{};
-  if (!isExactBytesRead(sock, header.data(), header.size())) {
+  if (!isExactBytesRead(sock, header.data(), header.size(), idleTimeoutMs, isServerRunning,
+                        isSessionActive)) {
     return std::nullopt;
   }
 
@@ -409,20 +567,23 @@ std::optional<DecodedWsFrame> readClientFrame(NativeSocket sock) {
     return std::nullopt;
   }
 
-  const auto payloadLen =
-      readExtendedPayloadLength(sock, static_cast<std::uint8_t>(header[1] & WS_LEN_MASK));
+  const auto payloadLen = readExtendedPayloadLength(
+      sock, static_cast<std::uint8_t>(header[1] & WS_LEN_MASK), idleTimeoutMs, isServerRunning,
+      isSessionActive);
   if (!payloadLen.has_value() || *payloadLen > MAX_WS_MESSAGE_BYTES) {
     return std::nullopt;
   }
 
   std::array<std::uint8_t, WS_MASK_KEY_BYTES> maskKey{};
-  if (!isExactBytesRead(sock, maskKey.data(), maskKey.size())) {
+  if (!isExactBytesRead(sock, maskKey.data(), maskKey.size(), idleTimeoutMs, isServerRunning,
+                        isSessionActive)) {
     return std::nullopt;
   }
 
   std::string payload(static_cast<std::size_t>(*payloadLen), '\0');
   if (*payloadLen > 0 &&
-      !isExactBytesRead(sock, reinterpret_cast<std::uint8_t*>(payload.data()), payload.size())) {
+      !isExactBytesRead(sock, reinterpret_cast<std::uint8_t*>(payload.data()), payload.size(),
+                        idleTimeoutMs, isServerRunning, isSessionActive)) {
     return std::nullopt;
   }
   for (std::size_t idx = 0; idx < payload.size(); ++idx) {
@@ -452,7 +613,14 @@ struct WsServer::ClientSession {
       return false;
     }
     const auto frame = buildServerFrame(opcode, payload);
-    return isAllBytesSent(socketHandle, frame.data(), frame.size());
+    const bool isSent = isAllBytesSent(socketHandle, frame.data(), frame.size());
+    if (!isSent) {
+      // Slow or broken consumer timed out / errored on write: tear down socket so its reader
+      // thread exits promptly and future broadcasts do not stall on this session.
+      isActive.store(false, std::memory_order_release);
+      shutdownSocketOnly(socketHandle);
+    }
+    return isSent;
   }
 
   bool isFrameProcessed(const DecodedWsFrame& frame,
@@ -641,6 +809,11 @@ void WsServer::sendText(std::uint64_t sessionId, std::string_view text) {
 }
 
 void WsServer::runAcceptLoop() {
+  const std::size_t maxClients =
+      config_.maxConcurrentClients > 0 ? config_.maxConcurrentClients : MAX_CONCURRENT_CLIENTS;
+  const int sendTimeoutMs =
+      config_.sendTimeoutMs > 0 ? config_.sendTimeoutMs : WS_SEND_TIMEOUT_MS;
+
   while (isRunning_.load(std::memory_order_acquire)) {
     sockaddr_in peerAddr{};
     socklen_t peerLen = sizeof(peerAddr);
@@ -651,27 +824,56 @@ void WsServer::runAcceptLoop() {
     }
     enableTcpNoDelay(clientSock);
 
-    const std::uint64_t nextId = nextSessionId_.fetch_add(1, std::memory_order_relaxed);
-    auto session = std::make_shared<ClientSession>(nextId, clientSock);
-    auto isFinished = std::make_shared<std::atomic<bool>>(false);
+    bool isAccepted = false;
+    {
+      std::lock_guard<std::mutex> lock(clientsMutex_);
+      reapFinishedWorkersLocked();
+      if (activeConnections_ < maxClients) {
+        ++activeConnections_;
+        const std::uint64_t nextId = nextSessionId_.fetch_add(1, std::memory_order_relaxed);
+        auto session = std::make_shared<ClientSession>(nextId, clientSock);
+        auto isFinished = std::make_shared<std::atomic<bool>>(false);
+        configureSocketSendTimeout(clientSock, sendTimeoutMs);
+        ClientWorker worker{session, isFinished,
+                            std::thread(&WsServer::runClientSession, this, session, isFinished)};
+        clientWorkers_.push_back(std::move(worker));
+        isAccepted = true;
+      }
+    }
 
-    std::lock_guard<std::mutex> lock(clientsMutex_);
-    reapFinishedWorkersLocked();
-    ClientWorker worker{session, isFinished,
-                        std::thread(&WsServer::runClientSession, this, session, isFinished)};
-    clientWorkers_.push_back(std::move(worker));
+    if (!isAccepted) {
+      rejectOverloadedClient(clientSock);
+    }
   }
 }
 
 void WsServer::runClientSession(std::shared_ptr<ClientSession> session,
                                 std::shared_ptr<std::atomic<bool>> isFinished) {
+  struct SessionExitGuard {
+    WsServer* server;
+    std::uint64_t sessionId;
+    std::shared_ptr<ClientSession> sessionRef;
+    std::shared_ptr<std::atomic<bool>> finishedFlag;
+    bool shouldSendClose = false;
+
+    ~SessionExitGuard() {
+      server->removeClientSession(sessionId);
+      sessionRef->requestClose(shouldSendClose);
+      server->decrementActiveConnections();
+      finishedFlag->store(true, std::memory_order_release);
+    }
+  };
+
+  SessionExitGuard exitGuard{this, session->sessionId, session, isFinished, false};
   const NativeSocket clientSock = session->socketHandle;
-  if (!isValidHandshakeCompleted(clientSock, config_.expectedBearerToken)) {
-    session->requestClose(false);
-    isFinished->store(true, std::memory_order_release);
+  const int idleRecvTimeoutMs =
+      config_.idleRecvTimeoutMs > 0 ? config_.idleRecvTimeoutMs : WS_IDLE_RECV_TIMEOUT_MS;
+  if (!isValidHandshakeCompleted(clientSock, config_.expectedBearerToken, idleRecvTimeoutMs,
+                                 isRunning_, session->isActive)) {
     return;
   }
 
+  exitGuard.shouldSendClose = true;
   session->isUpgraded.store(true, std::memory_order_release);
   {
     std::lock_guard<std::mutex> lock(clientsMutex_);
@@ -683,22 +885,26 @@ void WsServer::runClientSession(std::shared_ptr<ClientSession> session,
 
   while (isRunning_.load(std::memory_order_acquire) &&
          session->isActive.load(std::memory_order_acquire)) {
-    const auto frame = readClientFrame(clientSock);
+    const auto frame =
+        readClientFrame(clientSock, idleRecvTimeoutMs, isRunning_, session->isActive);
     if (!frame.has_value() ||
         !session->isFrameProcessed(*frame, messageBuffer, isReadingFragment,
                                    config_.onTextMessage)) {
       break;
     }
   }
-
-  removeClientSession(session->sessionId);
-  session->requestClose(true);
-  isFinished->store(true, std::memory_order_release);
 }
 
 void WsServer::removeClientSession(std::uint64_t sessionId) {
   std::lock_guard<std::mutex> lock(clientsMutex_);
   authenticatedClients_.erase(sessionId);
+}
+
+void WsServer::decrementActiveConnections() {
+  std::lock_guard<std::mutex> lock(clientsMutex_);
+  if (activeConnections_ > 0) {
+    --activeConnections_;
+  }
 }
 
 void WsServer::reapFinishedWorkersLocked() {

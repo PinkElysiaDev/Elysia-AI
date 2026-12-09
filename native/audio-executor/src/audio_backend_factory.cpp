@@ -2,7 +2,9 @@
 
 #include "elysia/audio/null_audio_backend.hpp"
 
-#ifdef _WIN32
+#ifdef ELYSIA_HAS_MINIAUDIO
+#include "elysia/audio/miniaudio_backend.hpp"
+#elif defined(_WIN32)
 #include "elysia/audio/winmm_audio_backend.hpp"
 #endif
 
@@ -13,8 +15,7 @@ std::unique_ptr<IAudioOutputBackend> createAudioOutputBackend(bool isNullAudio) 
     return std::make_unique<NullAudioBackend>();
   }
 #ifdef ELYSIA_HAS_MINIAUDIO
-  // Integration seam for optional offline miniaudio.h backend when ELYSIA_USE_MINIAUDIO=ON.
-  return std::make_unique<NullAudioBackend>();
+  return std::make_unique<MiniaudioBackend>();
 #elif defined(_WIN32)
   return std::make_unique<WinmmAudioBackend>();
 #else

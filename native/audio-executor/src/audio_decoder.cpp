@@ -1,6 +1,11 @@
 #include "elysia/audio/audio_decoder.hpp"
 
+#ifdef ELYSIA_HAS_MINIAUDIO
+#include <miniaudio.h>
+#endif
+
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <cstring>
 #include <fstream>
@@ -43,6 +48,127 @@ constexpr std::uint32_t SHIFT_8 = 8;
 constexpr std::uint32_t SHIFT_16 = 16;
 constexpr std::uint32_t SHIFT_24 = 24;
 constexpr std::uint64_t MILLIS_PER_SECOND = 1000;
+#ifdef ELYSIA_HAS_MINIAUDIO
+constexpr ma_uint64 DECODE_CHUNK_FRAMES = 4096;
+constexpr std::size_t MAX_INITIAL_RESERVE_FRAMES = static_cast<std::size_t>(MIX_SAMPLE_RATE_HZ) * 60;
+#endif
+
+std::string normalizeFormatHint(std::string_view rawHint) {
+  while (!rawHint.empty() &&
+         (rawHint.front() == ' ' || rawHint.front() == '\t' || rawHint.front() == '.')) {
+    rawHint.remove_prefix(1);
+  }
+  while (!rawHint.empty() && (rawHint.back() == ' ' || rawHint.back() == '\t')) {
+    rawHint.remove_suffix(1);
+  }
+  std::string normalized;
+  normalized.reserve(rawHint.size());
+  for (unsigned char ch : rawHint) {
+    normalized.push_back(static_cast<char>(std::tolower(ch)));
+  }
+  return normalized;
+}
+
+#ifdef ELYSIA_HAS_MINIAUDIO
+struct MiniaudioDecoderGuard {
+  ma_decoder* decoder = nullptr;
+  ~MiniaudioDecoderGuard() {
+    if (decoder != nullptr) {
+      ma_decoder_uninit(decoder);
+    }
+  }
+};
+
+std::optional<ma_encoding_format> resolveMiniaudioEncodingFormat(std::string_view normalizedHint) {
+  if (normalizedHint.empty()) {
+    return ma_encoding_format_unknown;
+  }
+  if (normalizedHint == "wav" || normalizedHint == "wave") {
+    return ma_encoding_format_wav;
+  }
+  if (normalizedHint == "mp3" || normalizedHint == "mpeg") {
+    return ma_encoding_format_mp3;
+  }
+  if (normalizedHint == "flac") {
+    return ma_encoding_format_flac;
+  }
+  if (normalizedHint == "ogg" || normalizedHint == "oga" || normalizedHint == "vorbis") {
+    return ma_encoding_format_vorbis;
+  }
+  return std::nullopt;
+}
+
+std::string formatDecoderInitError(std::string_view context, ma_result result) {
+  const char* desc = ma_result_description(result);
+  std::string msg(context);
+  msg += " (ma_result=";
+  msg += std::to_string(static_cast<int>(result));
+  if (desc != nullptr && desc[0] != '\0') {
+    msg += ": ";
+    msg += desc;
+  }
+  msg += ")";
+  return msg;
+}
+
+AudioDecodeResult drainMiniaudioDecoder(ma_decoder& decoder) {
+  ma_uint64 estimatedFrames = 0;
+  if (ma_decoder_get_length_in_pcm_frames(&decoder, &estimatedFrames) == MA_SUCCESS &&
+      estimatedFrames > MAX_DECODED_TRACK_FRAMES) {
+    return {std::nullopt, "Decoded audio exceeds maximum permitted duration"};
+  }
+
+  std::vector<float> outputSamples;
+  if (estimatedFrames > 0) {
+    const std::size_t reserveFrames =
+        std::min<std::size_t>(static_cast<std::size_t>(estimatedFrames), MAX_INITIAL_RESERVE_FRAMES);
+    outputSamples.reserve(reserveFrames * MIX_CHANNEL_COUNT);
+  }
+
+  std::vector<float> chunkBuffer(static_cast<std::size_t>(DECODE_CHUNK_FRAMES) * MIX_CHANNEL_COUNT);
+  std::size_t totalFrames = 0;
+
+  while (true) {
+    ma_uint64 framesRead = 0;
+    const ma_result readRes = ma_decoder_read_pcm_frames(
+        &decoder, chunkBuffer.data(), DECODE_CHUNK_FRAMES, &framesRead);
+    if (readRes != MA_SUCCESS && readRes != MA_AT_END) {
+      return {std::nullopt, formatDecoderInitError("Failed while decoding audio frames", readRes)};
+    }
+    if (framesRead == 0) {
+      break;
+    }
+
+    const auto chunkFrames = static_cast<std::size_t>(framesRead);
+    if (chunkFrames > MAX_DECODED_TRACK_FRAMES ||
+        totalFrames > MAX_DECODED_TRACK_FRAMES - chunkFrames) {
+      return {std::nullopt, "Decoded audio exceeds maximum permitted duration"};
+    }
+
+    const std::size_t sampleCount = chunkFrames * MIX_CHANNEL_COUNT;
+    const std::size_t baseOffset = outputSamples.size();
+    outputSamples.resize(baseOffset + sampleCount);
+    for (std::size_t idx = 0; idx < sampleCount; ++idx) {
+      const float sample = chunkBuffer[idx];
+      outputSamples[baseOffset + idx] =
+          std::isfinite(sample) ? std::clamp(sample, -1.0f, 1.0f) : 0.0f;
+    }
+
+    totalFrames += chunkFrames;
+    if (readRes == MA_AT_END) {
+      break;
+    }
+  }
+
+  if (totalFrames == 0) {
+    return {std::nullopt, "Audio payload contains zero decodable frames"};
+  }
+
+  const std::uint64_t durationMs =
+      (static_cast<std::uint64_t>(totalFrames) * MILLIS_PER_SECOND) / MIX_SAMPLE_RATE_HZ;
+  return {DecodedAudioBuffer{std::move(outputSamples), MIX_SAMPLE_RATE_HZ, durationMs}, {}};
+}
+#endif
 
 std::uint16_t readUint16Le(const std::uint8_t* ptr) noexcept {
   return static_cast<std::uint16_t>(ptr[0] | (static_cast<std::uint16_t>(ptr[1]) << SHIFT_8));
@@ -245,14 +371,110 @@ AudioDecodeResult decodeAudioPayload(std::span<const std::uint8_t> payloadBytes,
   if (payloadBytes.empty()) {
     return {std::nullopt, "Audio payload is empty"};
   }
-  if (formatHint == "pcm") {
+  if (payloadBytes.size() > MAX_AUDIO_FILE_BYTES) {
+    return {std::nullopt, "Audio payload exceeds 64 MiB limit"};
+  }
+
+  const std::string normalizedHint = normalizeFormatHint(formatHint);
+  if (normalizedHint == "pcm") {
     return decodeRawPcm16Bytes(payloadBytes, pcmSampleRateHz, pcmChannels);
   }
-  if (formatHint.empty() || formatHint == "wav") {
+
+#ifdef ELYSIA_HAS_MINIAUDIO
+  const auto encodingFormat = resolveMiniaudioEncodingFormat(normalizedHint);
+  if (!encodingFormat.has_value()) {
+    return {std::nullopt, "Unsupported audio format '" + std::string(formatHint) +
+                              "' (supported: wav, mp3, flac, ogg, pcm)"};
+  }
+
+  ma_decoder_config config =
+      ma_decoder_config_init(ma_format_f32, MIX_CHANNEL_COUNT, MIX_SAMPLE_RATE_HZ);
+  config.encodingFormat = *encodingFormat;
+
+  ma_decoder decoder{};
+  const ma_result initRes =
+      ma_decoder_init_memory(payloadBytes.data(), payloadBytes.size(), &config, &decoder);
+  if (initRes != MA_SUCCESS) {
+    return {std::nullopt, formatDecoderInitError("Failed to decode audio payload", initRes)};
+  }
+  MiniaudioDecoderGuard guard{&decoder};
+  return drainMiniaudioDecoder(decoder);
+#else
+  if (normalizedHint.empty() || normalizedHint == "wav" || normalizedHint == "wave") {
     return decodeWavBytes(payloadBytes);
   }
   return {std::nullopt,
           "Unsupported audio format '" + std::string(formatHint) + "' (supported: wav, pcm)"};
+#endif
+}
+
+AudioDecodeResult decodeAudioFile(const std::filesystem::path& validatedPath,
+                                  std::string_view formatHint,
+                                  std::uint32_t pcmSampleRateHz,
+                                  std::uint16_t pcmChannels) {
+  std::error_code ec;
+  const std::uintmax_t fileSize = std::filesystem::file_size(validatedPath, ec);
+  if (ec) {
+    return {std::nullopt, "Unable to inspect audio file size"};
+  }
+  if (fileSize == 0 || fileSize > MAX_AUDIO_FILE_BYTES) {
+    return {std::nullopt, "Audio file size is empty or exceeds 64 MiB limit"};
+  }
+
+  const std::string normalizedHint = normalizeFormatHint(formatHint);
+  const std::string extHint =
+      normalizedHint.empty() ? normalizeFormatHint(validatedPath.extension().string())
+                             : normalizedHint;
+  if (extHint == "pcm") {
+    std::string ioError;
+    auto fileBytes = readBoundedAudioFile(validatedPath, ioError);
+    if (!fileBytes.has_value()) {
+      return {std::nullopt, std::move(ioError)};
+    }
+    return decodeRawPcm16Bytes(*fileBytes, pcmSampleRateHz, pcmChannels);
+  }
+
+#ifdef ELYSIA_HAS_MINIAUDIO
+  ma_encoding_format encodingFormat = ma_encoding_format_unknown;
+  if (!normalizedHint.empty()) {
+    const auto resolved = resolveMiniaudioEncodingFormat(normalizedHint);
+    if (!resolved.has_value()) {
+      return {std::nullopt, "Unsupported audio format '" + std::string(formatHint) +
+                                "' (supported: wav, mp3, flac, ogg, pcm)"};
+    }
+    encodingFormat = *resolved;
+  }
+
+  ma_decoder_config config =
+      ma_decoder_config_init(ma_format_f32, MIX_CHANNEL_COUNT, MIX_SAMPLE_RATE_HZ);
+  config.encodingFormat = encodingFormat;
+
+  ma_decoder decoder{};
+  ma_result initRes = MA_ERROR;
+#ifdef _WIN32
+  if (encodingFormat == ma_encoding_format_vorbis) {
+    // stb_vorbis has no native wchar_t file opener; route explicit Vorbis files through miniaudio's
+    // built-in UTF-16 VFS so non-ASCII Windows paths decode reliably.
+    initRes = ma_decoder_init_vfs_w(nullptr, validatedPath.c_str(), &config, &decoder);
+  } else {
+    initRes = ma_decoder_init_file_w(validatedPath.c_str(), &config, &decoder);
+  }
+#else
+  initRes = ma_decoder_init_file(validatedPath.c_str(), &config, &decoder);
+#endif
+  if (initRes != MA_SUCCESS) {
+    return {std::nullopt, formatDecoderInitError("Failed to decode audio file", initRes)};
+  }
+  MiniaudioDecoderGuard guard{&decoder};
+  return drainMiniaudioDecoder(decoder);
+#else
+  std::string ioError;
+  auto fileBytes = readBoundedAudioFile(validatedPath, ioError);
+  if (!fileBytes.has_value()) {
+    return {std::nullopt, std::move(ioError)};
+  }
+  return decodeAudioPayload(*fileBytes, formatHint, pcmSampleRateHz, pcmChannels);
+#endif
 }
 
 std::optional<std::vector<std::uint8_t>> readBoundedAudioFile(
