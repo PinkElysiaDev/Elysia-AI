@@ -67,6 +67,7 @@ const MIN_BODY_BYTES = KIBIBYTE
 const MIN_TIMEOUT_MS = 500
 const MIN_HEARTBEAT_INTERVAL_MS = 1_000
 const MAX_PLATFORM_PREFIX_LENGTH = 32
+const MIN_SERVER_TOKEN_LENGTH = 16
 
 /**
  * Satori v1 WebSocket signaling opcodes (`as const` union replacing TS `enum`).
@@ -402,7 +403,8 @@ export const SatoriServerConfigSchema = z.object({
   host: z.string().min(1).default(DEFAULT_SATORI_HOST),
   port: z.number().int().min(MIN_PORT).max(MAX_PORT).default(DEFAULT_SATORI_PORT),
   basePath: z.string().default(DEFAULT_SATORI_BASE_PATH),
-  token: z.string().trim().min(1).meta({ secret: true }),
+  mountOnWebui: z.boolean().default(false),
+  token: z.string().trim().min(MIN_SERVER_TOKEN_LENGTH).meta({ secret: true }),
   replayWindowMs: z
     .number()
     .int()

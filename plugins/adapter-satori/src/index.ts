@@ -39,7 +39,37 @@ export const SATORI_ADAPTER_PACKAGE_NAME = '@elysia-ai/adapter-satori' as const
 export const SATORI_ADAPTER_PROTOCOL_VERSION = SATORI_PROTOCOL_VERSION
 
 const CONFIG_SERVICE_KEY = 'config'
+const WEBUI_SERVICE_KEY = 'webui'
+const ADAPTER_PLUGIN_ID = 'adapter-satori'
+const WEBUI_PUBLIC_MOUNT_PATH = '/public/adapter-satori'
+const LOGGER_SCOPE = 'adapter:satori'
 const CLIENT_ABORT_EFFECT_LABEL = 'adapter-satori:client-abort'
+
+interface SatoriWebuiUpgradeContext {
+  readonly request: {
+    readonly url?: string
+    readonly method?: string
+    readonly headers: Readonly<Record<string, string | readonly string[] | undefined>>
+  }
+  readonly socket: {
+    write(chunk: string | Uint8Array): boolean
+    end(chunk?: string | Uint8Array): unknown
+    destroy(error?: Error): unknown
+  }
+  readonly head: Uint8Array
+  readonly pathname: string
+}
+
+interface SatoriWebuiPublicAppHost {
+  registerPublicApp(
+    basePath: string,
+    subApp: { fetch(request: Request): Promise<Response> | Response },
+    options?: {
+      readonly pluginId: string
+      readonly onUpgrade?: (upgradeCtx: SatoriWebuiUpgradeContext) => void | Promise<void>
+    },
+  ): () => void
+}
 
 /**
  * Optional runtime seams accepted by {@link createSatoriAdapterRuntime} for deterministic testing.
@@ -65,6 +95,8 @@ export interface SatoriAdapterRuntime {
   readonly server: SatoriServer | null
   /** Mounted {@link SatoriClientAdapter} when `mode` includes `'client'`, otherwise `null`. */
   readonly client: SatoriClientAdapter | null
+  /** Whether the server is mounted onto `ctx.webui` via `registerPublicApp('/public/adapter-satori')`. */
+  readonly mountedOnWebui: boolean
   /** Gracefully stop all mounted server/client handles owned by this runtime. */
   stop(): Promise<void>
 }
@@ -146,6 +178,54 @@ function createClientInstance(
   })
 }
 
+async function startServerWithOptionalWebuiMount(
+  ctx: Context,
+  server: SatoriServer,
+  mountOnWebui: boolean,
+): Promise<{ readonly mountedOnWebui: boolean; readonly detachWebui: (() => void) | null }> {
+  if (!mountOnWebui) {
+    await server.start()
+    return { mountedOnWebui: false, detachWebui: null }
+  }
+  const webui = ctx.get(WEBUI_SERVICE_KEY as never, true) as SatoriWebuiPublicAppHost | undefined
+  if (webui === undefined || typeof webui.registerPublicApp !== 'function') {
+    ctx
+      .logger(LOGGER_SCOPE)
+      .warn(
+        { mountPath: WEBUI_PUBLIC_MOUNT_PATH },
+        'webui service unavailable for satori mountOnWebui; falling back to standalone server',
+      )
+    await server.start()
+    return { mountedOnWebui: false, detachWebui: null }
+  }
+
+  await server.startAttached()
+  let rawDetach: () => void
+  try {
+    rawDetach = webui.registerPublicApp(
+      WEBUI_PUBLIC_MOUNT_PATH,
+      { fetch: (request) => server.handleWebRequest(request) },
+      {
+        pluginId: ADAPTER_PLUGIN_ID,
+        onUpgrade: (upgradeCtx) => {
+          server.handleExternalUpgrade(upgradeCtx, WEBUI_PUBLIC_MOUNT_PATH)
+        },
+      },
+    )
+  } catch (error: unknown) {
+    await server.stop()
+    throw error
+  }
+  let isDetached = false
+  const detachOnce = (): void => {
+    if (isDetached) return
+    isDetached = true
+    rawDetach()
+  }
+  ctx.effect(() => () => detachOnce(), 'adapter-satori:webui-mount')
+  return { mountedOnWebui: true, detachWebui: detachOnce }
+}
+
 /**
  * Instantiate, register on `ctx.protocol`, bind to `ctx.effect`, and start Satori
  * server and/or client instances according to `config.mode`.
@@ -167,10 +247,14 @@ export async function createSatoriAdapterRuntime(
 
   let server: SatoriServer | null = null
   let client: SatoriClientAdapter | null = null
+  let mountedOnWebui = false
+  let detachWebui: (() => void) | null = null
 
   if (shouldStartServer) {
     server = createServerInstance(ctx, config, () => client, options)
-    await server.start()
+    const mounted = await startServerWithOptionalWebuiMount(ctx, server, config.server.mountOnWebui)
+    mountedOnWebui = mounted.mountedOnWebui
+    detachWebui = mounted.detachWebui
   }
 
   if (shouldStartClient) {
@@ -185,8 +269,14 @@ export async function createSatoriAdapterRuntime(
     mode: config.mode,
     server,
     client,
+    mountedOnWebui,
     async stop(): Promise<void> {
       if (client !== null) await client.stop()
+      if (detachWebui !== null) {
+        const detach = detachWebui
+        detachWebui = null
+        detach()
+      }
       if (server !== null) await server.stop()
     },
   })

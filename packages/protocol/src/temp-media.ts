@@ -7,7 +7,16 @@
 import { randomBytes } from 'node:crypto'
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises'
 import path from 'node:path'
-import type { CancellableOptions, Disposable } from '@elysia-ai/kernel'
+import {
+  type CancellableOptions,
+  DEFAULT_SSRF_MAX_REDIRECTS,
+  type Disposable,
+  ElysiaError,
+  fetchWithPinnedSsrfGuard,
+  type OutboundDnsLookupFn,
+  SsrfErrorCode,
+  validateOutboundUrl,
+} from '@elysia-ai/kernel'
 import { createProtocolError, ProtocolErrorCode } from './universal.ts'
 
 const KIBIBYTE = 1024
@@ -39,12 +48,46 @@ const DEFAULT_BINARY_MIME = 'application/octet-stream'
 const DEFAULT_DATA_URI_MIME = 'text/plain;charset=US-ASCII'
 const DEFAULT_DATA_URI_FILENAME = 'inline-data'
 const DEFAULT_REMOTE_FILENAME = 'remote-media'
+const HTTP_STATUS_OK_MIN = 200
+const HTTP_STATUS_REDIRECT_MIN = 300
+const HTTP_STATUS_REDIRECT_MAX = 400
 const HTTP_STATUS_BAD_REQUEST = 400
+const HTTP_STATUS_FORBIDDEN = 403
 const HTTP_STATUS_NOT_FOUND = 404
 const HTTP_STATUS_PAYLOAD_TOO_LARGE = 413
 const HTTP_STATUS_SERVER_ERROR_MIN = 500
 const HTTP_STATUS_BAD_GATEWAY = 502
 const ERRNO_ENOENT = 'ENOENT'
+
+const SSRF_BLOCKED_CODES: ReadonlySet<string> = new Set([
+  SsrfErrorCode.INVALID_URL,
+  SsrfErrorCode.DISALLOWED_PROTOCOL,
+  SsrfErrorCode.EMBEDDED_CREDENTIALS,
+  SsrfErrorCode.BLOCKED_HOST,
+  SsrfErrorCode.BLOCKED_IP,
+  SsrfErrorCode.HOST_NOT_ALLOWLISTED,
+])
+
+/**
+ * Injectable `fetch`-compatible HTTP transport accepted by {@link TempMediaStoreOptions}
+ * and {@link ResolveMediaOptions} for deterministic unit tests.
+ */
+export type TempMediaFetchLike = (
+  input: string | URL | Request,
+  init?: RequestInit,
+) => Promise<Response>
+
+/**
+ * Options controlling {@link TempMediaStore.resolve} including optional SSRF test seams.
+ */
+export interface ResolveMediaOptions extends CancellableOptions {
+  /** Override store-level loopback opt-in (defaults to store setting / `false`). */
+  readonly allowLoopback?: boolean
+  /** Optional custom DNS lookup forwarded to L0 SSRF validation. */
+  readonly lookupFn?: OutboundDnsLookupFn
+  /** Optional injectable `fetch` transport for deterministic unit tests. */
+  readonly fetchFn?: TempMediaFetchLike
+}
 
 /** Accepted binary sources when registering temporary media. */
 export type TempMediaSource = Uint8Array | Blob | ReadableStream<Uint8Array>
@@ -111,6 +154,12 @@ export interface TempMediaStoreOptions {
   readonly tempDir?: string
   /** Byte threshold above which entries spill to `tempDir` when configured (defaults to `4 MiB`). */
   readonly spillThresholdBytes?: number
+  /** Opt-in permitting loopback (`127.0.0.0/8`, `::1`, `localhost`) remote media URLs (defaults to `false`). */
+  readonly allowLoopback?: boolean
+  /** Optional custom DNS resolver forwarded to L0 SSRF validation. */
+  readonly lookupFn?: OutboundDnsLookupFn
+  /** Optional injectable `fetch` transport for deterministic unit tests (still SSRF-validated). */
+  readonly fetchFn?: TempMediaFetchLike
 }
 
 /**
@@ -328,33 +377,216 @@ async function readRemoteResponseBytes(
   return data
 }
 
-async function fetchRemoteMedia(
-  parsedUrl: URL,
-  maxBytes: number,
-  options?: CancellableOptions,
-): Promise<ResolvedMedia> {
-  const signal = combineAbortSignals({
-    signal: options?.signal,
-    timeoutMs: options?.timeoutMs ?? DEFAULT_REMOTE_FETCH_TIMEOUT_MS,
-  })
-  let response: Response
-  try {
-    response = await fetch(parsedUrl, { signal })
-  } catch (error: unknown) {
-    if (options?.signal?.aborted) throw error
-    throw createProtocolError({
+function mapSsrfErrorToProtocolError(error: unknown, fallbackOrigin: string): Error {
+  if (!ElysiaError.is(error)) {
+    return createProtocolError({
       code: ProtocolErrorCode.UPSTREAM_FAILED,
-      message: `Failed to fetch remote media from ${parsedUrl.origin}`,
+      message: `Failed to fetch remote media from ${fallbackOrigin}`,
       httpStatus: HTTP_STATUS_BAD_GATEWAY,
       retryable: true,
       cause: error,
     })
   }
+  if (error.code === SsrfErrorCode.RESPONSE_TOO_LARGE) {
+    return createProtocolError({
+      code: ProtocolErrorCode.MEDIA_TOO_LARGE,
+      message: error.message,
+      httpStatus: HTTP_STATUS_PAYLOAD_TOO_LARGE,
+      retryable: false,
+      details: { ssrfCode: error.code, ...error.details },
+      cause: error,
+    })
+  }
+  if (SSRF_BLOCKED_CODES.has(error.code)) {
+    return createProtocolError({
+      code: ProtocolErrorCode.INVALID_MEDIA_URI,
+      message: error.message,
+      httpStatus: HTTP_STATUS_FORBIDDEN,
+      retryable: false,
+      details: { ssrfCode: error.code, ...error.details },
+      cause: error,
+    })
+  }
+  return createProtocolError({
+    code: ProtocolErrorCode.UPSTREAM_FAILED,
+    message: error.message,
+    httpStatus: error.httpStatus,
+    retryable: error.retryable,
+    details: { ssrfCode: error.code, ...error.details },
+    cause: error,
+  })
+}
 
-  assertRemoteResponseValid(response, maxBytes)
-  const data = await readRemoteResponseBytes(response, maxBytes, signal)
-  const mime = response.headers.get('content-type')?.split(';')[0]?.trim() || DEFAULT_BINARY_MIME
-  return { data, mime, filename: extractFilenameFromUrl(parsedUrl) }
+function isRedirectResponse(response: Response): boolean {
+  return (
+    response.type === 'opaqueredirect' ||
+    (response.status >= HTTP_STATUS_REDIRECT_MIN && response.status < HTTP_STATUS_REDIRECT_MAX)
+  )
+}
+
+function resolveNextInjectedRedirectUrl(currentUrl: URL, response: Response): URL {
+  const location = response.headers.get('location')?.trim()
+  if (!location) {
+    throw createProtocolError({
+      code: ProtocolErrorCode.UPSTREAM_FAILED,
+      message: 'Remote media redirect response omitted a Location header',
+      httpStatus: HTTP_STATUS_BAD_GATEWAY,
+      retryable: false,
+    })
+  }
+  try {
+    return new URL(location, currentUrl)
+  } catch {
+    throw createInvalidMediaUriError(location, 'malformed redirect Location URL')
+  }
+}
+
+async function fetchRemoteMediaWithInjectedFetch(
+  parsedUrl: URL,
+  maxBytes: number,
+  fetchFn: TempMediaFetchLike,
+  guardOptions: {
+    readonly allowLoopback: boolean
+    readonly lookupFn: OutboundDnsLookupFn | undefined
+    readonly signal: AbortSignal | undefined
+    readonly callerSignal: AbortSignal | undefined
+  },
+): Promise<ResolvedMedia> {
+  let currentUrl = parsedUrl
+  for (let redirectCount = 0; ; redirectCount += 1) {
+    const validated = await validateUrlOrThrowProtocol(currentUrl.href, guardOptions)
+    let response: Response
+    try {
+      response = await fetchFn(validated.url, {
+        method: 'GET',
+        redirect: 'manual',
+        signal: guardOptions.signal,
+      })
+    } catch (error: unknown) {
+      if (guardOptions.callerSignal?.aborted) throw error
+      throw mapSsrfErrorToProtocolError(error, validated.url.origin)
+    }
+
+    if (!isRedirectResponse(response)) {
+      assertRemoteResponseValid(response, maxBytes)
+      const data = await readRemoteResponseBytes(response, maxBytes, guardOptions.signal)
+      const mime =
+        response.headers.get('content-type')?.split(';')[0]?.trim() || DEFAULT_BINARY_MIME
+      return { data, mime, filename: extractFilenameFromUrl(validated.url) }
+    }
+
+    await response.body?.cancel()
+    if (redirectCount >= DEFAULT_SSRF_MAX_REDIRECTS) {
+      throw createProtocolError({
+        code: ProtocolErrorCode.UPSTREAM_FAILED,
+        message: `Remote media request exceeded maxRedirects limit (${DEFAULT_SSRF_MAX_REDIRECTS})`,
+        httpStatus: HTTP_STATUS_BAD_GATEWAY,
+        retryable: false,
+      })
+    }
+    currentUrl = resolveNextInjectedRedirectUrl(validated.url, response)
+  }
+}
+
+async function validateUrlOrThrowProtocol(
+  rawUrl: string,
+  guardOptions: {
+    readonly allowLoopback: boolean
+    readonly lookupFn: OutboundDnsLookupFn | undefined
+    readonly signal: AbortSignal | undefined
+    readonly callerSignal: AbortSignal | undefined
+  },
+): Promise<{ readonly url: URL }> {
+  try {
+    return await validateOutboundUrl(rawUrl, {
+      allowedProtocols: ['http:', 'https:'],
+      allowLoopback: guardOptions.allowLoopback,
+      lookupFn: guardOptions.lookupFn,
+      signal: guardOptions.signal,
+    })
+  } catch (error: unknown) {
+    if (guardOptions.callerSignal?.aborted) throw error
+    throw mapSsrfErrorToProtocolError(error, rawUrl)
+  }
+}
+
+async function fetchRemoteMediaWithPinnedGuard(
+  parsedUrl: URL,
+  maxBytes: number,
+  params: {
+    readonly allowLoopback: boolean
+    readonly lookupFn: OutboundDnsLookupFn | undefined
+    readonly timeoutMs: number
+    readonly signal: AbortSignal | undefined
+  },
+): Promise<ResolvedMedia> {
+  let pinnedResponse: Awaited<ReturnType<typeof fetchWithPinnedSsrfGuard>>
+  try {
+    pinnedResponse = await fetchWithPinnedSsrfGuard(parsedUrl.href, {
+      method: 'GET',
+      allowedProtocols: ['http:', 'https:'],
+      allowLoopback: params.allowLoopback,
+      lookupFn: params.lookupFn,
+      maxRedirects: DEFAULT_SSRF_MAX_REDIRECTS,
+      maxResponseBytes: maxBytes,
+      timeoutMs: params.timeoutMs,
+      signal: params.signal,
+    })
+  } catch (error: unknown) {
+    if (params.signal?.aborted) throw error
+    throw mapSsrfErrorToProtocolError(error, parsedUrl.origin)
+  }
+
+  if (
+    pinnedResponse.status < HTTP_STATUS_OK_MIN ||
+    pinnedResponse.status >= HTTP_STATUS_REDIRECT_MIN
+  ) {
+    throw createProtocolError({
+      code: ProtocolErrorCode.UPSTREAM_FAILED,
+      message: `Remote media request failed with HTTP ${pinnedResponse.status}`,
+      httpStatus: HTTP_STATUS_BAD_GATEWAY,
+      retryable: pinnedResponse.status >= HTTP_STATUS_SERVER_ERROR_MIN,
+      details: { status: pinnedResponse.status },
+    })
+  }
+  const mime = pinnedResponse.headers['content-type']?.split(';')[0]?.trim() || DEFAULT_BINARY_MIME
+  return {
+    data: pinnedResponse.body,
+    mime,
+    filename: extractFilenameFromUrl(pinnedResponse.finalUrl),
+  }
+}
+
+async function fetchRemoteMedia(
+  parsedUrl: URL,
+  maxBytes: number,
+  options: ResolveMediaOptions | undefined,
+  defaults: {
+    readonly allowLoopback: boolean
+    readonly lookupFn: OutboundDnsLookupFn | undefined
+    readonly fetchFn: TempMediaFetchLike | undefined
+  },
+): Promise<ResolvedMedia> {
+  const allowLoopback = options?.allowLoopback ?? defaults.allowLoopback
+  const lookupFn = options?.lookupFn ?? defaults.lookupFn
+  const injectedFetch = options?.fetchFn ?? defaults.fetchFn
+  const timeoutMs = options?.timeoutMs ?? DEFAULT_REMOTE_FETCH_TIMEOUT_MS
+
+  if (injectedFetch !== undefined) {
+    const signal = combineAbortSignals({ signal: options?.signal, timeoutMs })
+    return fetchRemoteMediaWithInjectedFetch(parsedUrl, maxBytes, injectedFetch, {
+      allowLoopback,
+      lookupFn,
+      signal,
+      callerSignal: options?.signal,
+    })
+  }
+  return fetchRemoteMediaWithPinnedGuard(parsedUrl, maxBytes, {
+    allowLoopback,
+    lookupFn,
+    timeoutMs,
+    signal: options?.signal,
+  })
 }
 
 /**
@@ -368,6 +600,9 @@ export class TempMediaStore {
   private readonly maxTtlMs: number
   private readonly tempDir: string | undefined
   private readonly spillThresholdBytes: number
+  private readonly allowLoopback: boolean
+  private readonly lookupFn: OutboundDnsLookupFn | undefined
+  private readonly fetchFn: TempMediaFetchLike | undefined
   private readonly entries = new Map<string, StoredMediaEntry>()
   private currentTotalBytes = 0
   private reservedBytes = 0
@@ -397,6 +632,9 @@ export class TempMediaStore {
       'spillThresholdBytes',
       options.spillThresholdBytes ?? DEFAULT_SPILL_THRESHOLD_BYTES,
     )
+    this.allowLoopback = options.allowLoopback === true
+    this.lookupFn = options.lookupFn
+    this.fetchFn = options.fetchFn
   }
 
   /** Total byte footprint currently occupied across active temporary media entries. */
@@ -439,7 +677,7 @@ export class TempMediaStore {
    * @param options - Optional cancellation signal and timeout.
    * @returns Decoded {@link ResolvedMedia}.
    */
-  async resolve(uri: string, options?: CancellableOptions): Promise<ResolvedMedia> {
+  async resolve(uri: string, options?: ResolveMediaOptions): Promise<ResolvedMedia> {
     options?.signal?.throwIfAborted()
     if (uri.startsWith(INTERNAL_MEDIA_URI_PREFIX)) {
       return this.resolveInternalMedia(uri)
@@ -457,7 +695,11 @@ export class TempMediaStore {
     if (parsedUrl.protocol !== 'http:' && parsedUrl.protocol !== 'https:') {
       throw createInvalidMediaUriError(uri, `unsupported protocol "${parsedUrl.protocol}"`)
     }
-    return fetchRemoteMedia(parsedUrl, this.defaultMaxBytes, options)
+    return fetchRemoteMedia(parsedUrl, this.defaultMaxBytes, options, {
+      allowLoopback: this.allowLoopback,
+      lookupFn: this.lookupFn,
+      fetchFn: this.fetchFn,
+    })
   }
 
   /**

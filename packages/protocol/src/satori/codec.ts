@@ -28,8 +28,10 @@ import {
 import { isProtocolMethodName, type ProtocolMethodName } from '../methods.ts'
 import type { ChannelTarget } from '../target.ts'
 import {
+  type Channel,
   ChannelType,
   createProtocolError,
+  type Guild,
   type GuildMember,
   type Login,
   LoginStatus,
@@ -43,10 +45,12 @@ import {
 import { formatFederatedPlatform } from './shared.ts'
 import { filterSafeSatoriProxyUrls } from './ssrf.ts'
 import {
+  type SatoriChannel,
   SatoriChannelType,
   type SatoriElement,
   type SatoriEvent,
   SatoriEventType,
+  type SatoriGuild,
   type SatoriGuildMember,
   type SatoriLogin,
   SatoriLoginStatus,
@@ -59,6 +63,7 @@ const CLOSING_TAG_PREFIX_LENGTH = 2
 const ERROR_SNIPPET_LENGTH = 24
 const DEFAULT_FILE_NAME = 'file'
 const XML_TAG_NAME_PATTERN = /^[a-z][a-z0-9:_-]*$/i
+const NUMERIC_TIMESTAMP_PATTERN = /^-?\d+(?:\.\d+)?$/
 const WHITESPACE_CHAR_PATTERN = /\s/
 const ATTR_NAME_CHAR_PATTERN = /[A-Za-z0-9:_-]/
 const XML_ENTITY_PATTERN = /&(?:amp|lt|gt|quot|#39|apos);/g
@@ -903,7 +908,78 @@ export function satoriChannelTypeToElysia(
   }
 }
 
-function userToSatoriUser(user: User): SatoriUser {
+/**
+ * Normalize an inbound Satori wire timestamp into UTC epoch milliseconds.
+ *
+ * Accepts canonical Unix millisecond numbers as well as non-standard numeric strings,
+ * ISO-8601 date strings (e.g. `'2026-12-09T20:27:05.123Z'`), and `Date` instances,
+ * returning `fallback` for missing or unparseable values.
+ *
+ * @param raw - Raw inbound wire timestamp value.
+ * @param fallback - Fallback UTC epoch millisecond value when `raw` is invalid or absent.
+ * @returns Normalized finite UTC epoch milliseconds.
+ */
+export function normalizeSatoriTimestamp(raw: unknown, fallback: number): number {
+  if (typeof raw === 'number') {
+    return Number.isFinite(raw) ? raw : fallback
+  }
+  if (raw instanceof Date) {
+    const epochMs = raw.getTime()
+    return Number.isFinite(epochMs) ? epochMs : fallback
+  }
+  if (typeof raw !== 'string') return fallback
+  const trimmed = raw.trim()
+  if (trimmed.length === 0) return fallback
+  if (NUMERIC_TIMESTAMP_PATTERN.test(trimmed)) {
+    const parsedNum = Number(trimmed)
+    return Number.isFinite(parsedNum) ? parsedNum : fallback
+  }
+  const parsedIso = Date.parse(trimmed)
+  return Number.isFinite(parsedIso) ? parsedIso : fallback
+}
+
+function normalizeOptionalSatoriTimestamp(raw: unknown): number | undefined {
+  if (raw === undefined || raw === null) return undefined
+  const normalized = normalizeSatoriTimestamp(raw, Number.NaN)
+  return Number.isFinite(normalized) ? normalized : undefined
+}
+
+/**
+ * Convert an Elysia {@link Channel} entity into a Satori v1 wire {@link SatoriChannel}.
+ *
+ * @param channel - Elysia channel entity.
+ * @returns Satori v1 wire channel object.
+ */
+export function elysiaChannelToSatoriChannel(channel: Channel): SatoriChannel {
+  return {
+    id: channel.id,
+    type: channelTypeToSatori(channel.type),
+    ...(channel.name !== undefined ? { name: channel.name } : {}),
+    ...(channel.parentId !== undefined ? { parent_id: channel.parentId } : {}),
+  }
+}
+
+/**
+ * Convert an Elysia {@link Guild} entity into a Satori v1 wire {@link SatoriGuild}.
+ *
+ * @param guild - Elysia guild entity.
+ * @returns Satori v1 wire guild object.
+ */
+export function elysiaGuildToSatoriGuild(guild: Guild): SatoriGuild {
+  return {
+    id: guild.id,
+    ...(guild.name !== undefined ? { name: guild.name } : {}),
+    ...(guild.avatar !== undefined ? { avatar: guild.avatar } : {}),
+  }
+}
+
+/**
+ * Convert an Elysia {@link User} entity into a Satori v1 wire {@link SatoriUser}.
+ *
+ * @param user - Elysia user entity.
+ * @returns Satori v1 wire user object.
+ */
+export function elysiaUserToSatoriUser(user: User): SatoriUser {
   return {
     id: user.id,
     ...(user.name !== undefined ? { name: user.name } : {}),
@@ -911,6 +987,10 @@ function userToSatoriUser(user: User): SatoriUser {
     ...(user.avatar !== undefined ? { avatar: user.avatar } : {}),
     is_bot: user.isBot,
   }
+}
+
+function userToSatoriUser(user: User): SatoriUser {
+  return elysiaUserToSatoriUser(user)
 }
 
 function satoriUserToElysiaUser(user: SatoriUser | undefined, fallbackId: string): User {
@@ -923,7 +1003,13 @@ function satoriUserToElysiaUser(user: SatoriUser | undefined, fallbackId: string
   }
 }
 
-function memberToSatoriMember(member: GuildMember): SatoriGuildMember {
+/**
+ * Convert an Elysia {@link GuildMember} entity into a Satori v1 wire {@link SatoriGuildMember}.
+ *
+ * @param member - Elysia guild member entity.
+ * @returns Satori v1 wire guild member object.
+ */
+export function elysiaMemberToSatoriMember(member: GuildMember): SatoriGuildMember {
   return {
     ...(member.user !== undefined ? { user: userToSatoriUser(member.user) } : {}),
     ...(member.nick !== undefined ? { nick: member.nick } : {}),
@@ -933,17 +1019,22 @@ function memberToSatoriMember(member: GuildMember): SatoriGuildMember {
   }
 }
 
+function memberToSatoriMember(member: GuildMember): SatoriGuildMember {
+  return elysiaMemberToSatoriMember(member)
+}
+
 function satoriMemberToElysiaMember(
   member: SatoriGuildMember | undefined,
 ): GuildMember | undefined {
   if (member === undefined) return undefined
+  const joinedAt = normalizeOptionalSatoriTimestamp(member.joined_at)
   return {
     ...(member.user !== undefined
       ? { user: satoriUserToElysiaUser(member.user, member.user.id) }
       : {}),
     ...(member.nick !== undefined ? { nick: member.nick } : {}),
     ...(member.avatar !== undefined ? { avatar: member.avatar } : {}),
-    ...(member.joined_at !== undefined ? { joinedAt: member.joined_at } : {}),
+    ...(joinedAt !== undefined ? { joinedAt } : {}),
     ...(member.roles !== undefined ? { roles: [...member.roles] } : {}),
   }
 }
@@ -1076,6 +1167,8 @@ export function satoriMessageToElysiaMessage(
   const quote: MessageQuoteRef | undefined =
     satoriMessage.quote !== undefined ? buildQuoteRefFromSatori(satoriMessage.quote) : undefined
 
+  const updatedAt = normalizeOptionalSatoriTimestamp(satoriMessage.updated_at)
+
   return {
     id: satoriMessage.id,
     elements,
@@ -1099,8 +1192,8 @@ export function satoriMessageToElysiaMessage(
         : {}),
     author,
     ...(quote !== undefined ? { quote } : {}),
-    createdAt: satoriMessage.created_at ?? Date.now(),
-    ...(satoriMessage.updated_at !== undefined ? { updatedAt: satoriMessage.updated_at } : {}),
+    createdAt: normalizeSatoriTimestamp(satoriMessage.created_at, Date.now()),
+    ...(updatedAt !== undefined ? { updatedAt } : {}),
     ...(metadata !== undefined ? { metadata } : {}),
   }
 }
@@ -1336,7 +1429,7 @@ function decodeDeletedMessageDispatch(
       type: 'message-deleted',
       platform,
       botId,
-      timestamp: event.timestamp,
+      timestamp: normalizeSatoriTimestamp(event.timestamp, Date.now()),
       target,
       messageId: event.message?.id ?? '',
       ...(event.operator?.id !== undefined ? { operatorId: event.operator.id } : {}),
@@ -1373,7 +1466,7 @@ function decodeSatoriMessageDispatch(
     eventId,
     platform,
     botId,
-    timestamp: event.timestamp,
+    timestamp: normalizeSatoriTimestamp(event.timestamp, Date.now()),
     target,
     message,
     raw: event,
@@ -1417,7 +1510,7 @@ function decodeSatoriInteractionDispatch(
       type: 'interaction',
       platform,
       botId,
-      timestamp: event.timestamp,
+      timestamp: normalizeSatoriTimestamp(event.timestamp, Date.now()),
       kind,
       interactionId: event.elysia?.interactionId ?? `${event.sn}`,
       ...(event.elysia?.interactionToken !== undefined
@@ -1462,7 +1555,7 @@ function decodeSatoriGuildMemberDispatch(
       type: 'guild-member-changed',
       platform,
       botId,
-      timestamp: event.timestamp,
+      timestamp: normalizeSatoriTimestamp(event.timestamp, Date.now()),
       action,
       guild: { ...event.guild },
       member: satoriMemberToElysiaMember(event.member) ?? { user },
@@ -1501,7 +1594,7 @@ function decodeSatoriMemberOrRequestDispatch(
       type: 'request',
       platform,
       botId,
-      timestamp: event.timestamp,
+      timestamp: normalizeSatoriTimestamp(event.timestamp, Date.now()),
       kind,
       requestId: event.message?.id ?? `${event.sn}`,
       user: satoriUserToElysiaUser(event.user, event.user.id),
@@ -1560,7 +1653,7 @@ export function satoriEventToProtocolDispatch(
         type: 'bot-status',
         platform,
         botId,
-        timestamp: event.timestamp,
+        timestamp: normalizeSatoriTimestamp(event.timestamp, Date.now()),
         previousStatus: satoriStatusToLoginStatus(event.elysia?.previousStatus),
         status: login.status,
         login,

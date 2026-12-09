@@ -159,6 +159,12 @@ export interface MessageAuthor {
    * and NEVER infer self-authorship from `user.isBot`.
    */
   readonly isSelf: boolean
+  /**
+   * Optional identity namespace overriding `event.platform` during runtime principal
+   * resolution (e.g. `'bililive-open'` vs `'bililive'` while keeping `event.platform`
+   * consistent for channel filters and routing).
+   */
+  readonly identityPlatform?: string
 }
 
 /**

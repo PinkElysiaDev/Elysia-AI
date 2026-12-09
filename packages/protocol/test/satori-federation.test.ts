@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import { createConnection } from 'node:net'
 import {
+  type CancellableOptions,
   type Context,
   createKernel,
   definePlugin,
@@ -13,27 +14,33 @@ import WebSocket from 'ws'
 import {
   Bot,
   type BotCapabilities,
+  type Channel,
   type ChannelTarget,
   ChannelType,
   type Element,
+  type Guild,
   GuildMemberChangeAction,
   h,
   type InboundMessageEvent,
   type InteractionEvent,
   InteractionKind,
   LoginStatus,
+  type Message,
   MessageEncoder,
   ProtocolErrorCode,
   ProtocolRequestKind,
   ProtocolService,
   type ResolvedMedia,
   type SendOptions,
+  type User,
 } from '../src/index.ts'
+import { normalizeSatoriTimestamp } from '../src/satori/codec.ts'
 import {
   filterSafeSatoriProxyUrls,
   isBlockedIpAddress,
   parseSatoriXmlToElements,
   protocolEventToSatoriEvent,
+  SatoriChannelType,
   SatoriClientAdapter,
   SatoriCloseCode,
   type SatoriDnsLookupFn,
@@ -43,8 +50,10 @@ import {
   SatoriOpcode,
   SatoriRemoteBot,
   SatoriServer,
+  SatoriServerConfigSchema,
   type SatoriSignalFrame,
   satoriEventToProtocolDispatch,
+  satoriMessageToElysiaMessage,
   serializeElementsToSatoriXml,
   validateSatoriProxyUrl,
 } from '../src/satori/index.ts'
@@ -135,6 +144,29 @@ class MockLocalBot extends Bot {
   }> = []
   readonly deletedMessageIds: string[] = []
   readonly uploadedMedia: ResolvedMedia[] = []
+  readonly getGuildCalls: string[] = []
+  readonly getUserCalls: string[] = []
+  readonly getChannelCalls: string[] = []
+  readonly reactionCalls: Array<{
+    readonly op: 'create' | 'delete'
+    readonly target: ChannelTarget
+    readonly messageId: string
+    readonly emoji: string | undefined
+  }> = []
+  readonly interactionReplies: Array<{
+    readonly interactionId: string
+    readonly content: string | readonly Element[]
+  }> = []
+  readonly createdChannels: Array<{
+    readonly parentChannelId: string
+    readonly name: string
+    readonly messageId?: string
+  }> = []
+  readonly interactionUpdates: Array<{
+    readonly target: ChannelTarget
+    readonly messageId: string
+    readonly content: readonly Element[]
+  }> = []
   private nextMessageSeq = 0
   private readonly advertisedProxyUrls: readonly string[]
 
@@ -185,8 +217,88 @@ class MockLocalBot extends Bot {
     return `https://cdn.example.com/media/uploaded-${media.filename}`
   }
 
-  async getGuild(params: Readonly<Record<string, unknown>>): Promise<Record<string, unknown>> {
-    return { id: String(params.guild_id ?? 'g-1'), name: 'Elysia Guild' }
+  async getGuild(guildId: string, _options?: CancellableOptions): Promise<Guild> {
+    this.getGuildCalls.push(guildId)
+    return { id: guildId, name: 'Elysia Guild' }
+  }
+
+  async getUser(userId: string, _options?: CancellableOptions): Promise<User> {
+    this.getUserCalls.push(userId)
+    return { id: userId, name: `User-${userId}`, isBot: false }
+  }
+
+  async getChannel(channelId: string, _options?: CancellableOptions): Promise<Channel> {
+    this.getChannelCalls.push(channelId)
+    return { id: channelId, type: ChannelType.TEXT, name: 'general', parentId: 'cat-1' }
+  }
+
+  async getMessage(
+    target: ChannelTarget,
+    messageId: string,
+    _options?: CancellableOptions,
+  ): Promise<Message> {
+    const elements = h.normalize('fetched body')
+    return {
+      id: messageId,
+      elements,
+      text: 'fetched body',
+      channel: { id: target.channelId, type: ChannelType.TEXT, guildId: target.guildId },
+      author: { user: { id: 'u-5', name: 'Alice', isBot: false }, isSelf: false },
+      createdAt: BASE_EPOCH_MS,
+    }
+  }
+
+  async createReaction(
+    target: ChannelTarget,
+    messageId: string,
+    emoji: string,
+    _options?: CancellableOptions,
+  ): Promise<void> {
+    this.reactionCalls.push({ op: 'create', target, messageId, emoji })
+  }
+
+  async deleteReaction(
+    target: ChannelTarget,
+    messageId: string,
+    emoji?: string,
+    _options?: CancellableOptions,
+  ): Promise<void> {
+    this.reactionCalls.push({ op: 'delete', target, messageId, emoji })
+  }
+
+  async createChannel(
+    parentChannelId: string,
+    params: { readonly name: string; readonly messageId?: string },
+    _options?: CancellableOptions,
+  ): Promise<Channel> {
+    this.createdChannels.push({
+      parentChannelId,
+      name: params.name,
+      messageId: params.messageId,
+    })
+    return {
+      id: 'thread-new-1',
+      type: ChannelType.TEXT,
+      name: params.name,
+      parentId: parentChannelId,
+    }
+  }
+
+  async replyInteraction(
+    interactionId: string,
+    content: string | readonly Element[],
+    _options?: Record<string, unknown>,
+  ): Promise<void> {
+    this.interactionReplies.push({ interactionId, content })
+  }
+
+  async updateInteractionMessage(
+    target: ChannelTarget,
+    messageId: string,
+    content: readonly Element[],
+    _options?: CancellableOptions,
+  ): Promise<void> {
+    this.interactionUpdates.push({ target, messageId, content })
   }
 }
 
@@ -386,6 +498,69 @@ describe('Satori v1 Element XML/AST codec', () => {
       expect(decodedThread.payload.target.threadId).toBe('thread-42')
     }
   })
+
+  it('normalizes both Unix ms integers and non-standard ISO-8601 strings in inbound timestamps', () => {
+    const isoCreated = '2026-12-09T20:27:05.123Z'
+    const isoUpdated = '2026-12-09T20:28:10.000Z'
+    const expectedCreatedMs = Date.parse(isoCreated)
+    const expectedUpdatedMs = Date.parse(isoUpdated)
+
+    expect(normalizeSatoriTimestamp(BASE_EPOCH_MS, 0)).toBe(BASE_EPOCH_MS)
+    expect(normalizeSatoriTimestamp(isoCreated, 0)).toBe(expectedCreatedMs)
+    expect(normalizeSatoriTimestamp(String(BASE_EPOCH_MS), 0)).toBe(BASE_EPOCH_MS)
+    expect(normalizeSatoriTimestamp('not-a-timestamp', 12345)).toBe(12345)
+
+    const target: ChannelTarget = {
+      platform: TEST_PLATFORM,
+      botId: TEST_BOT_ID,
+      channelId: 'ch-iso',
+      guildId: 'g-iso',
+      isDirect: false,
+    }
+    const decodedMessage = satoriMessageToElysiaMessage(
+      {
+        id: 'iso-msg-1',
+        content: 'hello iso',
+        created_at: isoCreated as unknown as number,
+        updated_at: isoUpdated as unknown as number,
+      },
+      target,
+      TEST_BOT_ID,
+    )
+    expect(decodedMessage.createdAt).toBe(expectedCreatedMs)
+    expect(decodedMessage.updatedAt).toBe(expectedUpdatedMs)
+
+    const decodedEvent = satoriEventToProtocolDispatch({
+      sn: 7,
+      type: 'message-created',
+      timestamp: isoCreated as unknown as number,
+      login: { platform: TEST_PLATFORM, self_id: TEST_BOT_ID, status: SatoriLoginStatus.ONLINE },
+      channel: { id: 'ch-iso', type: SatoriChannelType.TEXT },
+      guild: { id: 'g-iso' },
+      message: {
+        id: 'iso-msg-2',
+        content: 'event iso',
+        created_at: isoCreated as unknown as number,
+      },
+    })
+    expect(decodedEvent?.eventName).toBe('protocol/message')
+    if (decodedEvent?.eventName === 'protocol/message') {
+      expect(decodedEvent.payload.timestamp).toBe(expectedCreatedMs)
+      expect(decodedEvent.payload.message.createdAt).toBe(expectedCreatedMs)
+    }
+  })
+
+  it('rejects SatoriServer tokens shorter than 16 characters in both schema and constructor', async () => {
+    expect(SatoriServerConfigSchema.safeParse({ token: 'short-token-15!' }).success).toBe(false)
+    expect(SatoriServerConfigSchema.safeParse({ token: 'valid-token-16ch' }).success).toBe(true)
+
+    const kernel = await mountKernelWithProtocol()
+    try {
+      expect(() => new SatoriServer(kernel.root, { token: 'too-short-15chr' })).toThrow(ElysiaError)
+    } finally {
+      await kernel.shutdown()
+    }
+  })
 })
 
 describe('Satori v1 bidirectional federation (Server <-> Client)', () => {
@@ -475,11 +650,142 @@ describe('Satori v1 bidirectional federation (Server <-> Client)', () => {
       getGuild: (
         params: Record<string, unknown>,
       ) => Promise<{ readonly id: string; readonly name: string }>
+      getUser: (
+        params: Record<string, unknown>,
+      ) => Promise<{ readonly id: string; readonly name: string; readonly is_bot: boolean }>
+      getChannel: (
+        params: Record<string, unknown>,
+      ) => Promise<{ readonly id: string; readonly type: number; readonly parent_id: string }>
+      createReaction: (params: Record<string, unknown>) => Promise<Record<string, unknown>>
+      deleteReaction: (params: Record<string, unknown>) => Promise<Record<string, unknown>>
+      replyInteraction: (params: Record<string, unknown>) => Promise<Record<string, unknown>>
     }
     expect(await typedRemote.getGuild({ guild_id: 'g-99' })).toEqual({
       id: 'g-99',
       name: 'Elysia Guild',
     })
+    // Native Bot.getGuild must receive exact positional string guildId (never a snake_case object).
+    expect(localBot.getGuildCalls).toEqual(['g-99'])
+
+    expect(await typedRemote.getUser({ user_id: 'u-42' })).toEqual({
+      id: 'u-42',
+      name: 'User-u-42',
+      is_bot: false,
+    })
+    expect(localBot.getUserCalls).toEqual(['u-42'])
+
+    expect(await typedRemote.getChannel({ channel_id: 'ch-77' })).toEqual({
+      id: 'ch-77',
+      type: SatoriChannelType.TEXT,
+      name: 'general',
+      parent_id: 'cat-1',
+    })
+    expect(localBot.getChannelCalls).toEqual(['ch-77'])
+
+    await typedRemote.createReaction({
+      channel_id: 'ch-1',
+      guild_id: 'g-1',
+      message_id: 'srv-msg-1',
+      emoji: '👍',
+    })
+    await typedRemote.deleteReaction({
+      channel_id: 'ch-1',
+      guild_id: 'g-1',
+      message_id: 'srv-msg-1',
+      emoji: '👍',
+    })
+    expect(localBot.reactionCalls).toEqual([
+      {
+        op: 'create',
+        target: {
+          platform: TEST_PLATFORM,
+          botId: TEST_BOT_ID,
+          channelId: 'ch-1',
+          guildId: 'g-1',
+          isDirect: false,
+        },
+        messageId: 'srv-msg-1',
+        emoji: '👍',
+      },
+      {
+        op: 'delete',
+        target: {
+          platform: TEST_PLATFORM,
+          botId: TEST_BOT_ID,
+          channelId: 'ch-1',
+          guildId: 'g-1',
+          isDirect: false,
+        },
+        messageId: 'srv-msg-1',
+        emoji: '👍',
+      },
+    ])
+
+    await typedRemote.replyInteraction({ interaction_id: 'int-9', content: 'Approved' })
+    expect(localBot.interactionReplies).toEqual([{ interactionId: 'int-9', content: 'Approved' }])
+
+    const createdChannel = await typedRemote.callMethod<{
+      readonly id: string
+      readonly name: string
+      readonly parent_id: string
+    }>('channel.create', {
+      channel_id: 'ch-parent',
+      data: { name: 'incident-thread', message_id: 'srv-msg-1' },
+    })
+    expect(createdChannel).toEqual({
+      id: 'thread-new-1',
+      type: SatoriChannelType.TEXT,
+      name: 'incident-thread',
+      parent_id: 'ch-parent',
+    })
+    expect(localBot.createdChannels).toEqual([
+      { parentChannelId: 'ch-parent', name: 'incident-thread', messageId: 'srv-msg-1' },
+    ])
+
+    const fetchedMessage = await typedRemote.callMethod<{
+      readonly id: string
+      readonly content: string
+      readonly created_at: number
+    }>('message.get', { channel_id: 'ch-1', guild_id: 'g-1', message_id: 'srv-msg-1' })
+    expect(fetchedMessage.id).toBe('srv-msg-1')
+    expect(fetchedMessage.content).toBe('fetched body')
+    expect(fetchedMessage.created_at).toBe(BASE_EPOCH_MS)
+
+    await typedRemote.callMethod('interaction.update', {
+      channel_id: 'ch-1',
+      guild_id: 'g-1',
+      message_id: 'srv-msg-1',
+      content: 'Updated card',
+    })
+    expect(localBot.interactionUpdates).toHaveLength(1)
+    expect(localBot.interactionUpdates[0]?.messageId).toBe('srv-msg-1')
+    expect(localBot.interactionUpdates[0]?.target.channelId).toBe('ch-1')
+
+    // Cascaded SatoriServer exposing SatoriRemoteBot continues passthrough without mis-mapping params.
+    const relayServer = new SatoriServer(clientKernel.root, {
+      host: '127.0.0.1',
+      port: 0,
+      token: TEST_TOKEN,
+    })
+    await relayServer.start()
+    try {
+      const relayRes = await postSatoriMethod(
+        relayServer.endpointUrl as string,
+        'guild.get',
+        {
+          authorization: `Bearer ${TEST_TOKEN}`,
+          'content-type': 'application/json',
+          'satori-platform': TEST_PLATFORM,
+          'satori-user-id': TEST_BOT_ID,
+        },
+        JSON.stringify({ guild_id: 'g-cascade-7' }),
+      )
+      expect(relayRes.status).toBe(HTTP_STATUS_OK)
+      expect(await relayRes.json()).toEqual({ id: 'g-cascade-7', name: 'Elysia Guild' })
+      expect(localBot.getGuildCalls).toContain('g-cascade-7')
+    } finally {
+      await relayServer.stop()
+    }
 
     const aborted = new AbortController()
     aborted.abort(new Error('cancelled-by-caller'))
@@ -634,7 +940,7 @@ describe('Satori v1 bidirectional federation (Server <-> Client)', () => {
         )
       ).status,
     ).toBe(HTTP_STATUS_PAYLOAD_TOO_LARGE)
-    expect((await postSatoriMethod(base, 'reaction.create', authJson)).status).toBe(
+    expect((await postSatoriMethod(base, 'guild.member.kick', authJson)).status).toBe(
       HTTP_STATUS_NOT_IMPLEMENTED,
     )
     expect(
@@ -912,6 +1218,30 @@ describe('Satori replay ring window, SSRF proxy defenses, and ctx.effect cleanup
       expect(new Uint8Array(await okRes.arrayBuffer())).toEqual(new Uint8Array([9, 8, 7]))
     } finally {
       await proxyServer.stop()
+    }
+  })
+
+  it('uses L0 DNS-pinned guard (single lookup) when fetchFn is omitted and blocks rebinding IPs', async () => {
+    let dnsCalls = 0
+    const pinnedProxyServer = new SatoriServer(kernel.root, {
+      port: 0,
+      token: TEST_TOKEN,
+      proxyUrlAllowlist: [ALLOWED_PROXY_PREFIX],
+      dnsLookup: async () => {
+        dnsCalls += 1
+        return [{ address: '169.254.169.254', family: 4 }]
+      },
+    })
+    await pinnedProxyServer.start()
+    try {
+      const base = pinnedProxyServer.endpointUrl as string
+      const res = await fetch(`${base}/v1/proxy/${encodeURIComponent(ALLOWED_PROXY_TARGET)}`, {
+        headers: { authorization: `Bearer ${TEST_TOKEN}` },
+      })
+      expect(res.status).toBe(HTTP_STATUS_FORBIDDEN)
+      expect(dnsCalls).toBe(1)
+    } finally {
+      await pinnedProxyServer.stop()
     }
   })
 

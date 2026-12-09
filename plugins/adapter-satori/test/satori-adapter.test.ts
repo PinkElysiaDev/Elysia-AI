@@ -1,4 +1,5 @@
 import {
+  type CancellableOptions,
   collectSchemaSecretPaths,
   createKernel,
   type KernelHandle,
@@ -9,10 +10,12 @@ import {
   type BotCapabilities,
   type ChannelTarget,
   type Element,
+  type Guild,
   LoginStatus,
   MessageEncoder,
   ProtocolService,
   type SendOptions,
+  type User,
 } from '@elysia-ai/protocol'
 import { SatoriRemoteBot } from '@elysia-ai/protocol/satori'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -68,9 +71,21 @@ class DemoBot extends Bot {
   readonly botId = TEST_BOT_ID
   readonly capabilities = TEST_CAPABILITIES
   readonly receivedElements: Array<readonly Element[]> = []
+  readonly getGuildCalls: string[] = []
+  readonly getUserCalls: string[] = []
 
   override createEncoder(target: ChannelTarget, options?: SendOptions): MessageEncoder {
     return new DemoEncoder(this, target, options)
+  }
+
+  async getGuild(guildId: string, _options?: CancellableOptions): Promise<Guild> {
+    this.getGuildCalls.push(guildId)
+    return { id: guildId, name: 'Demo Guild' }
+  }
+
+  async getUser(userId: string, _options?: CancellableOptions): Promise<User> {
+    this.getUserCalls.push(userId)
+    return { id: userId, name: `Demo-${userId}`, isBot: false }
   }
 }
 
@@ -139,6 +154,27 @@ describe('@elysia-ai/adapter-satori configuration schema', () => {
     expect(secretPaths.map((segments) => segments.join('.'))).toEqual(
       expect.arrayContaining(['server.token', 'client.token']),
     )
+  })
+
+  it('rejects tokens shorter than 16 characters in server and client schemas', () => {
+    expect(
+      SatoriAdapterConfigSchema.safeParse({
+        mode: SatoriAdapterMode.SERVER,
+        server: { token: 'too-short-15chr' },
+      }).success,
+    ).toBe(false)
+    expect(
+      SatoriAdapterConfigSchema.safeParse({
+        mode: SatoriAdapterMode.CLIENT,
+        client: { endpoint: 'http://127.0.0.1:5500', token: 'short-token' },
+      }).success,
+    ).toBe(false)
+    expect(
+      SatoriAdapterConfigSchema.safeParse({
+        mode: SatoriAdapterMode.SERVER,
+        server: { token: 'exact-16-char-tk' },
+      }).success,
+    ).toBe(true)
   })
 })
 
@@ -264,5 +300,101 @@ describe('@elysia-ai/adapter-satori plugin lifecycle and zero-leak logging', () 
     await upstream.stop()
     expect(dual.server?.listeningPort).toBeNull()
     expect(dualKernel.root.protocol.getBot(`up:${TEST_PLATFORM}`, TEST_BOT_ID)).toBeUndefined()
+  })
+
+  it('mounts onto ctx.webui.registerPublicApp when mountOnWebui is enabled and dispatches native positional Bot methods', async () => {
+    const logs: string[] = []
+    const kernel = await createProtocolKernel(logs)
+    kernelsToClean.push(kernel)
+
+    const localBot = new DemoBot(kernel.root)
+    kernel.root.protocol.registerBot(localBot)
+    localBot.setStatus(LoginStatus.ONLINE)
+
+    const registeredApps: Array<{
+      readonly basePath: string
+      readonly pluginId: string
+      readonly fetch: (request: Request) => Promise<Response> | Response
+      readonly hasOnUpgrade: boolean
+      detached: boolean
+    }> = []
+
+    kernel.root.provide('webui' as never)
+    kernel.root.set(
+      'webui' as never,
+      {
+        registerPublicApp(
+          basePath: string,
+          subApp: { fetch(request: Request): Promise<Response> | Response },
+          options?: { readonly pluginId: string; readonly onUpgrade?: unknown },
+        ) {
+          const entry = {
+            basePath,
+            pluginId: options?.pluginId ?? '',
+            fetch: subApp.fetch,
+            hasOnUpgrade: typeof options?.onUpgrade === 'function',
+            detached: false,
+          }
+          registeredApps.push(entry)
+          return () => {
+            entry.detached = true
+          }
+        },
+      } as never,
+    )
+
+    const runtime = await createSatoriAdapterRuntime(
+      kernel.root,
+      SatoriAdapterConfigSchema.parse({
+        mode: SatoriAdapterMode.SERVER,
+        server: { mountOnWebui: true, token: TEST_SERVER_TOKEN },
+      }),
+    )
+
+    expect(runtime.mountedOnWebui).toBe(true)
+    expect(runtime.server?.listeningPort).toBeNull()
+    expect(registeredApps).toHaveLength(1)
+    expect(registeredApps[0]?.basePath).toBe('/public/adapter-satori')
+    expect(registeredApps[0]?.pluginId).toBe('adapter-satori')
+    expect(registeredApps[0]?.hasOnUpgrade).toBe(true)
+
+    const guildResponse = await registeredApps[0]?.fetch(
+      new Request('http://127.0.0.1:5140/v1/guild.get', {
+        method: 'POST',
+        headers: {
+          'x-satori-token': TEST_SERVER_TOKEN,
+          'content-type': 'application/json',
+          'satori-platform': TEST_PLATFORM,
+          'satori-user-id': TEST_BOT_ID,
+        },
+        body: JSON.stringify({ guild_id: 'g-webui-1' }),
+      }),
+    )
+    expect(guildResponse?.status).toBe(200)
+    expect(await guildResponse?.json()).toEqual({ id: 'g-webui-1', name: 'Demo Guild' })
+    expect(localBot.getGuildCalls).toEqual(['g-webui-1'])
+
+    const userResponse = await registeredApps[0]?.fetch(
+      new Request('http://127.0.0.1:5140/v1/user.get', {
+        method: 'POST',
+        headers: {
+          authorization: `Bearer ${TEST_SERVER_TOKEN}`,
+          'content-type': 'application/json',
+          'satori-platform': TEST_PLATFORM,
+          'satori-user-id': TEST_BOT_ID,
+        },
+        body: JSON.stringify({ user_id: 'u-webui-2' }),
+      }),
+    )
+    expect(userResponse?.status).toBe(200)
+    expect(await userResponse?.json()).toEqual({
+      id: 'u-webui-2',
+      name: 'Demo-u-webui-2',
+      is_bot: false,
+    })
+    expect(localBot.getUserCalls).toEqual(['u-webui-2'])
+
+    await runtime.stop()
+    expect(registeredApps[0]?.detached).toBe(true)
   })
 })

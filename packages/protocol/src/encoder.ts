@@ -29,7 +29,35 @@ const BEFORE_SEND_EVENT_NAME = 'runtime/before-send' as const
 const AFTER_SEND_EVENT_NAME = 'runtime/after-send' as const
 const EMPTY_CONTENT_CANCEL_REASON = 'empty-content'
 const DEFAULT_ECHO_HOP = 1
+const HTTP_STATUS_INTERNAL_ERROR = 500
 const HTTP_STATUS_SERVICE_UNAVAILABLE = 503
+
+function buildEffectiveAbortSignal(options: SendOptions): AbortSignal | undefined {
+  const signals: AbortSignal[] = []
+  if (options.signal !== undefined) signals.push(options.signal)
+  if (options.timeoutMs !== undefined) {
+    if (!Number.isFinite(options.timeoutMs) || options.timeoutMs < 0) {
+      throw new RangeError(
+        `SendOptions.timeoutMs must be a non-negative finite number (received ${String(options.timeoutMs)})`,
+      )
+    }
+    signals.push(AbortSignal.timeout(Math.round(options.timeoutMs)))
+  }
+  if (signals.length === 0) return undefined
+  return signals.length === 1 ? signals[0] : AbortSignal.any(signals)
+}
+
+function isValidSendOutcome(value: unknown): value is SendOutcome {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
+  const candidate = value as Record<string, unknown>
+  if (typeof candidate.cancelled !== 'boolean') return false
+  if (candidate.reason !== undefined && typeof candidate.reason !== 'string') return false
+  if (candidate.messageIds === undefined) return true
+  return (
+    Array.isArray(candidate.messageIds) &&
+    candidate.messageIds.every((messageId) => typeof messageId === 'string')
+  )
+}
 
 /**
  * `AggregateError` thrown by {@link MessageEncoder.send} when one or more outbound
@@ -47,20 +75,26 @@ export abstract class MessageEncoder {
   protected readonly bot: Bot
   protected readonly target: ChannelTarget
   protected readonly options: SendOptions
+  protected readonly effectiveSignal: AbortSignal | undefined
   protected readonly results: string[] = []
   protected readonly errors: unknown[] = []
+  private hasEmittedAfterSend = false
 
   /**
    * Construct a {@link MessageEncoder} bound to a target bot, destination, and send options.
    *
    * @param bot - Target platform {@link Bot}.
    * @param target - Validated destination {@link ChannelTarget}.
-   * @param options - Optional cancellation, quote, tracing, and scope-filter options.
+   * @param options - Optional cancellation, timeout, quote, tracing, and scope-filter options.
    */
   constructor(bot: Bot, target: ChannelTarget, options: SendOptions = {}) {
     this.bot = bot
     this.target = target
-    this.options = options
+    this.effectiveSignal = buildEffectiveAbortSignal(options)
+    this.options =
+      this.effectiveSignal !== undefined && this.effectiveSignal !== options.signal
+        ? { ...options, signal: this.effectiveSignal }
+        : options
   }
 
   /**
@@ -79,7 +113,7 @@ export abstract class MessageEncoder {
    *
    * @param fragment - Rich-message {@link Fragment} to send.
    * @returns Structured {@link SendResult} detailing sent message IDs or cancellation.
-   * @throws {PartialSendAggregateError} When one or more chunk flushes fail.
+   * @throws {PartialSendAggregateError} When one or more chunk visits/flushes fail or abort mid-send.
    */
   async send(fragment: Fragment): Promise<SendResult> {
     await this.prepare()
@@ -95,21 +129,19 @@ export abstract class MessageEncoder {
     }
 
     const filterContext = this.options.filterContext
-    const outcome = await this.dispatchBeforeSend(filterContext, sendContext, () =>
-      this.executeEncodeAndFlush(sendContext),
+    const rawOutcome = await this.dispatchBeforeSend(filterContext, sendContext, () =>
+      this.executeEncodeAndFlush(sendContext, filterContext, echoHop),
+    )
+    const outcome = this.assertValidBeforeSendOutcome(
+      rawOutcome,
+      sendContext,
+      filterContext,
+      echoHop,
     )
 
     const messageIds = outcome.messageIds ?? []
     if (!outcome.cancelled && messageIds.length > 0) {
-      this.emitAfterSend(filterContext, {
-        target: this.target,
-        messageIds,
-        elements: sendContext.elements,
-        echoHop,
-        traceId: this.options.traceId,
-        sessionId: this.options.sessionId,
-        timestamp: Date.now(),
-      })
+      this.emitAfterSendOnce(filterContext, sendContext, messageIds, echoHop)
     }
 
     return Object.freeze({
@@ -124,7 +156,7 @@ export abstract class MessageEncoder {
    * Stage 1: verify cancellation state and bot online readiness before encoding.
    */
   protected async prepare(): Promise<void> {
-    this.options.signal?.throwIfAborted()
+    this.effectiveSignal?.throwIfAborted()
     if (this.bot.status !== LoginStatus.ONLINE) {
       throw createProtocolError({
         code: ProtocolErrorCode.BOT_OFFLINE,
@@ -177,31 +209,81 @@ export abstract class MessageEncoder {
     }
   }
 
-  private async executeEncodeAndFlush(sendContext: OutboundSendContext): Promise<SendOutcome> {
+  private async executeEncodeAndFlush(
+    sendContext: OutboundSendContext,
+    filterContext: OutboundFilterContext | undefined,
+    echoHop: number,
+  ): Promise<SendOutcome> {
     if (sendContext.elements.length === 0) {
       return { cancelled: true, reason: EMPTY_CONTENT_CANCEL_REASON, messageIds: [] }
     }
-    for (const element of sendContext.elements) {
-      this.options.signal?.throwIfAborted()
-      await this.visit(element)
+    const visitCompleted = await this.visitElementsSafely(sendContext.elements)
+    if (visitCompleted) {
+      await this.safeFlush()
     }
-    await this.safeFlush()
 
     if (this.errors.length > 0) {
       const partialMessageIds = Object.freeze([...this.results])
-      const aggregate = new AggregateError(
-        this.errors,
-        `MessageEncoder failed with ${this.errors.length} chunk error(s); partialMessageIds=${partialMessageIds.join(',')}`,
-      ) as PartialSendAggregateError
-      Object.defineProperty(aggregate, 'partialMessageIds', {
-        value: partialMessageIds,
-        enumerable: true,
-        writable: false,
-      })
-      throw aggregate
+      if (partialMessageIds.length > 0) {
+        this.emitAfterSendOnce(filterContext, sendContext, partialMessageIds, echoHop)
+      }
+      throw this.createPartialSendAggregateError(partialMessageIds)
     }
 
     return { cancelled: false, messageIds: Object.freeze([...this.results]) }
+  }
+
+  private async visitElementsSafely(elements: readonly Element[]): Promise<boolean> {
+    try {
+      for (const element of elements) {
+        this.effectiveSignal?.throwIfAborted()
+        await this.visit(element)
+      }
+      this.effectiveSignal?.throwIfAborted()
+      return true
+    } catch (error: unknown) {
+      this.errors.push(error)
+      return false
+    }
+  }
+
+  private createPartialSendAggregateError(
+    partialMessageIds: readonly string[],
+  ): PartialSendAggregateError {
+    const aggregate = new AggregateError(
+      this.errors,
+      `MessageEncoder failed with ${this.errors.length} chunk error(s); partialMessageIds=${partialMessageIds.join(',')}`,
+    ) as PartialSendAggregateError
+    Object.defineProperty(aggregate, 'partialMessageIds', {
+      value: partialMessageIds,
+      enumerable: true,
+      writable: false,
+    })
+    return aggregate
+  }
+
+  private assertValidBeforeSendOutcome(
+    rawOutcome: unknown,
+    sendContext: OutboundSendContext,
+    filterContext: OutboundFilterContext | undefined,
+    echoHop: number,
+  ): SendOutcome {
+    if (isValidSendOutcome(rawOutcome)) return rawOutcome
+    const partialMessageIds = Object.freeze([...this.results])
+    if (partialMessageIds.length > 0) {
+      this.emitAfterSendOnce(filterContext, sendContext, partialMessageIds, echoHop)
+    }
+    throw createProtocolError({
+      code: ProtocolErrorCode.UPSTREAM_FAILED,
+      message:
+        'Invalid SendOutcome returned by runtime/before-send interceptor; ensure listeners return await next() or { cancelled: true, reason }',
+      httpStatus: HTTP_STATUS_INTERNAL_ERROR,
+      retryable: false,
+      details: {
+        receivedType: rawOutcome === null ? 'null' : typeof rawOutcome,
+        partialMessageIds,
+      },
+    })
   }
 
   private dispatchBeforeSend(
@@ -215,10 +297,23 @@ export abstract class MessageEncoder {
     return this.bot.ctx.waterfall(BEFORE_SEND_EVENT_NAME, sendContext, innerSend)
   }
 
-  private emitAfterSend(
+  private emitAfterSendOnce(
     filterContext: OutboundFilterContext | undefined,
-    record: OutboundSentRecord,
+    sendContext: OutboundSendContext,
+    messageIds: readonly string[],
+    echoHop: number,
   ): void {
+    if (this.hasEmittedAfterSend || messageIds.length === 0) return
+    this.hasEmittedAfterSend = true
+    const record: OutboundSentRecord = {
+      target: this.target,
+      messageIds,
+      elements: sendContext.elements,
+      echoHop,
+      traceId: this.options.traceId,
+      sessionId: this.options.sessionId,
+      timestamp: Date.now(),
+    }
     if (filterContext !== undefined) {
       this.bot.ctx.emit(filterContext, AFTER_SEND_EVENT_NAME, record)
       return

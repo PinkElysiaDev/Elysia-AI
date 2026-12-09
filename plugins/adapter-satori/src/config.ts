@@ -30,6 +30,7 @@ const MIN_BYTES = KIBIBYTE
 const MIN_TIMEOUT_MS = 500
 const MIN_HEARTBEAT_INTERVAL_MS = 1_000
 const MAX_PLATFORM_PREFIX_LENGTH = 32
+const MIN_TOKEN_LENGTH = 16
 const ALLOWED_ENDPOINT_PROTOCOLS: ReadonlySet<string> = new Set(['http:', 'https:', 'ws:', 'wss:'])
 
 /**
@@ -53,7 +54,8 @@ export const SatoriAdapterServerConfigSchema = z.object({
   host: z.string().min(1).default(DEFAULT_SATORI_HOST),
   port: z.number().int().min(MIN_PORT).max(MAX_PORT).default(DEFAULT_SATORI_PORT),
   basePath: z.string().default(DEFAULT_SATORI_BASE_PATH),
-  token: z.string().trim().min(1).optional().meta({ secret: true }),
+  mountOnWebui: z.boolean().default(false),
+  token: z.string().trim().min(MIN_TOKEN_LENGTH).optional().meta({ secret: true }),
   replayWindowMs: z
     .number()
     .int()
@@ -84,7 +86,7 @@ export const SatoriAdapterServerConfigSchema = z.object({
  */
 export const SatoriAdapterClientConfigSchema = z.object({
   endpoint: z.url().optional(),
-  token: z.string().trim().min(1).optional().meta({ secret: true }),
+  token: z.string().trim().min(MIN_TOKEN_LENGTH).optional().meta({ secret: true }),
   platformPrefix: z.string().min(1).max(MAX_PLATFORM_PREFIX_LENGTH).optional(),
   heartbeatIntervalMs: z
     .number()

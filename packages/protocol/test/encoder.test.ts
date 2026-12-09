@@ -1,3 +1,5 @@
+import { createServer } from 'node:http'
+import type { AddressInfo } from 'node:net'
 import { Context, createKernel, ElysiaError, type KernelHandle } from '@elysia-ai/kernel'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import {
@@ -8,12 +10,14 @@ import {
   ElementType,
   h,
   LoginStatus,
+  type MessageAuthor,
   MessageEncoder,
   type OutboundFilterContext,
   type OutboundSentRecord,
   type PartialSendAggregateError,
   ProtocolErrorCode,
   type SendOptions,
+  TempMediaStore,
 } from '../src/index.ts'
 
 const ONE_BOT_CAPABILITIES: BotCapabilities = {
@@ -40,12 +44,19 @@ interface EncoderHooks {
   readonly stages?: string[]
   readonly failOnChunkIndexes?: ReadonlySet<number>
   readonly sentPayloads?: Element[][]
+  readonly onVisit?: (
+    element: Element,
+    index: number,
+    signal: AbortSignal | undefined,
+  ) => Promise<void> | void
+  readonly flushDelayMs?: number
 }
 
 class MockEncoder extends MessageEncoder {
   private readonly buffer: Element[] = []
   private readonly hooks: EncoderHooks
   private chunkCounter = 0
+  private visitCounter = 0
 
   constructor(
     bot: Bot,
@@ -70,9 +81,14 @@ class MockEncoder extends MessageEncoder {
   }
 
   protected override async visit(element: Element): Promise<void> {
+    const visitIndex = this.visitCounter
+    this.visitCounter += 1
     this.hooks.stages?.push(`visit:${element.type}`)
     if (element.type === ElementType.IMAGE && this.buffer.length > 0) {
       await this.safeFlush()
+    }
+    if (this.hooks.onVisit !== undefined) {
+      await this.hooks.onVisit(element, visitIndex, this.options.signal)
     }
     this.buffer.push(element)
   }
@@ -82,6 +98,26 @@ class MockEncoder extends MessageEncoder {
     const chunkIndex = this.chunkCounter
     this.chunkCounter += 1
     this.hooks.stages?.push(`flush:${chunkIndex}`)
+
+    if (this.hooks.flushDelayMs !== undefined) {
+      const delayMs = this.hooks.flushDelayMs
+      await new Promise<void>((resolve, reject) => {
+        const signal = this.options.signal
+        if (signal?.aborted) {
+          reject(signal.reason)
+          return
+        }
+        const onAbort = (): void => {
+          clearTimeout(timer)
+          reject(signal?.reason)
+        }
+        const timer = setTimeout(() => {
+          signal?.removeEventListener('abort', onAbort)
+          resolve()
+        }, delayMs)
+        signal?.addEventListener('abort', onAbort, { once: true })
+      })
+    }
 
     const chunk = [...this.buffer]
     this.buffer.length = 0
@@ -278,7 +314,150 @@ describe('MessageEncoder 6-stage outbound pipeline', () => {
     const aggregate = caughtError as PartialSendAggregateError
     expect(aggregate.errors).toHaveLength(1)
     expect(aggregate.partialMessageIds).toEqual(['msg_1', 'msg_3'])
+    // AntiEchoGuard must receive already-sent chunk IDs even when a later chunk fails.
+    expect(afterSendRecords).toHaveLength(1)
+    expect(afterSendRecords[0]?.messageIds).toEqual(['msg_1', 'msg_3'])
+  })
+
+  it('preserves partialMessageIds, skips final flush, and emits runtime/after-send on mid-loop visit failure or abort', async () => {
+    const afterSendRecords: OutboundSentRecord[] = []
+    const stages: string[] = []
+    kernel.root.on('runtime/after-send', (record) => {
+      afterSendRecords.push(record)
+    })
+
+    // Case 1: chunk 1 flushes ('msg_1'), then chunk 2 visit() throws before final flush.
+    bot.hooks = {
+      stages,
+      onVisit: (_el, index) => {
+        if (index === 1) throw new Error('visit boom on chunk 2')
+      },
+    }
+    let visitCaught: unknown
+    try {
+      await bot.sendMessage(TEST_TARGET, [
+        h.text('chunk-1'),
+        h.image('https://example.com/2.png'),
+        h.text('chunk-3-unreachable'),
+      ])
+    } catch (error: unknown) {
+      visitCaught = error
+    }
+    expect(visitCaught).toBeInstanceOf(AggregateError)
+    const visitAggregate = visitCaught as PartialSendAggregateError
+    expect(visitAggregate.partialMessageIds).toEqual(['msg_1'])
+    expect(visitAggregate.errors).toHaveLength(1)
+    expect(String(visitAggregate.errors[0])).toContain('visit boom on chunk 2')
+    expect(stages.filter((stage) => stage.startsWith('flush:'))).toEqual(['flush:0'])
+    expect(afterSendRecords).toHaveLength(1)
+    expect(afterSendRecords[0]?.messageIds).toEqual(['msg_1'])
+
+    // Case 2: chunk 1 flushes ('msg_1'), then AbortSignal cancels before chunk 3.
+    const controller = new AbortController()
+    const abortStages: string[] = []
+    bot.hooks = {
+      stages: abortStages,
+      onVisit: (_el, index) => {
+        if (index === 1) controller.abort(new Error('mid-send-cancel'))
+      },
+    }
+    let abortCaught: unknown
+    try {
+      await bot.sendMessage(
+        TEST_TARGET,
+        [h.text('chunk-1'), h.image('https://example.com/2.png'), h.text('chunk-3')],
+        { signal: controller.signal },
+      )
+    } catch (error: unknown) {
+      abortCaught = error
+    }
+    expect(abortCaught).toBeInstanceOf(AggregateError)
+    const abortAggregate = abortCaught as PartialSendAggregateError
+    expect(abortAggregate.partialMessageIds).toEqual(['msg_1'])
+    expect(String(abortAggregate.errors[0])).toContain('mid-send-cancel')
+    expect(abortStages.filter((stage) => stage.startsWith('flush:'))).toEqual(['flush:0'])
+    expect(afterSendRecords).toHaveLength(2)
+    expect(afterSendRecords[1]?.messageIds).toEqual(['msg_1'])
+  })
+
+  it('wires SendOptions.timeoutMs into effective AbortSignal and rejects timed-out deliveries', async () => {
+    const afterSendRecords: OutboundSentRecord[] = []
+    kernel.root.on('runtime/after-send', (record) => {
+      afterSendRecords.push(record)
+    })
+
+    // Single slow flush exceeding timeoutMs aborts cleanly via synthesized signal.
+    bot.hooks = { flushDelayMs: 180 }
+    let caught: unknown
+    try {
+      await bot.sendMessage(TEST_TARGET, 'slow payload', { timeoutMs: 25 })
+    } catch (error: unknown) {
+      caught = error
+    }
+    expect(caught).toBeInstanceOf(AggregateError)
+    const timeoutAggregate = caught as PartialSendAggregateError
+    expect(timeoutAggregate.partialMessageIds).toEqual([])
+    expect((timeoutAggregate.errors[0] as Error)?.name).toBe('TimeoutError')
     expect(afterSendRecords).toHaveLength(0)
+
+    // Mid-send timeout after chunk 1 succeeded preserves partialMessageIds & emits after-send.
+    bot.hooks = {
+      onVisit: async (_el, index) => {
+        if (index === 1) {
+          await new Promise<void>((resolve) => setTimeout(resolve, 60))
+        }
+      },
+    }
+    let partialTimeout: unknown
+    try {
+      await bot.sendMessage(
+        TEST_TARGET,
+        [h.text('first-chunk'), h.image('https://example.com/slow.png'), h.text('after-timeout')],
+        { timeoutMs: 25 },
+      )
+    } catch (error: unknown) {
+      partialTimeout = error
+    }
+    expect(partialTimeout).toBeInstanceOf(AggregateError)
+    const partialAgg = partialTimeout as PartialSendAggregateError
+    expect(partialAgg.partialMessageIds).toEqual(['msg_1'])
+    expect((partialAgg.errors[0] as Error)?.name).toBe('TimeoutError')
+    expect(afterSendRecords).toHaveLength(1)
+    expect(afterSendRecords[0]?.messageIds).toEqual(['msg_1'])
+  })
+
+  it('validates runtime/before-send outcome instead of throwing TypeError when listener omits return', async () => {
+    const afterSendRecords: OutboundSentRecord[] = []
+    kernel.root.on('runtime/after-send', (record) => {
+      afterSendRecords.push(record)
+    })
+    kernel.root.on('runtime/before-send', (async (_sendCtx, next) => {
+      await next()
+      return undefined as unknown as Awaited<ReturnType<typeof next>>
+    }) as Parameters<typeof kernel.root.on<'runtime/before-send'>>[1])
+
+    let caught: unknown
+    try {
+      await bot.sendMessage(TEST_TARGET, 'missing return in interceptor')
+    } catch (error: unknown) {
+      caught = error
+    }
+    expect(caught).toBeInstanceOf(ElysiaError)
+    expect(caught).not.toBeInstanceOf(TypeError)
+    expect((caught as ElysiaError).httpStatus).toBe(500)
+    expect((caught as ElysiaError).message).toContain('return await next()')
+    // Already-sent message still triggers runtime/after-send so AntiEchoGuard records it.
+    expect(afterSendRecords).toHaveLength(1)
+    expect(afterSendRecords[0]?.messageIds).toEqual(['msg_1'])
+  })
+
+  it('supports optional MessageAuthor.identityPlatform for cross-identity adapters', () => {
+    const author: MessageAuthor = {
+      user: { id: 'open-uid-1', name: 'Viewer', isBot: false },
+      isSelf: false,
+      identityPlatform: 'bililive-open',
+    }
+    expect(author.identityPlatform).toBe('bililive-open')
   })
 
   it('fails fast with PROTO_BOT_OFFLINE when bot is offline and honors AbortSignal', async () => {
@@ -333,5 +512,74 @@ describe('MessageEncoder 6-stage outbound pipeline', () => {
       code: ProtocolErrorCode.UNSUPPORTED_CAPABILITY,
       httpStatus: 501,
     })
+  })
+})
+
+describe('TempMediaStore L0 SSRF + DNS-pinning guard', () => {
+  it('blocks loopback, private, and cloud metadata IPs by default and rejects SSRF redirects', async () => {
+    const store = new TempMediaStore()
+    const blockedUrls = [
+      'http://127.0.0.1/secret.png',
+      'http://169.254.169.254/latest/meta-data/',
+      'http://[::1]/secret.png',
+      'http://10.0.0.1/internal.bin',
+      'http://metadata.google.internal/computeMetadata/v1/',
+    ]
+    for (const blockedUrl of blockedUrls) {
+      await expect(
+        store.resolve(blockedUrl),
+        `expected block for ${blockedUrl}`,
+      ).rejects.toMatchObject({
+        code: ProtocolErrorCode.INVALID_MEDIA_URI,
+        httpStatus: 403,
+      })
+    }
+
+    // Even when a test injects fetchFn, redirects pivoting to cloud metadata are blocked.
+    const redirectStore = new TempMediaStore({
+      lookupFn: async () => [{ address: '93.184.216.34', family: 4 }],
+      fetchFn: async () =>
+        new Response(null, {
+          status: 302,
+          headers: { location: 'http://169.254.169.254/latest/meta-data/' },
+        }),
+    })
+    await expect(redirectStore.resolve('https://cdn.example.com/start.png')).rejects.toMatchObject({
+      code: ProtocolErrorCode.INVALID_MEDIA_URI,
+      httpStatus: 403,
+    })
+  })
+
+  it('permits loopback only with explicit allowLoopback opt-in while still blocking cloud metadata', async () => {
+    const server = createServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'image/png' })
+      res.end(Buffer.from([0x89, 0x50, 0x4e, 0x47]))
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const { port } = server.address() as AddressInfo
+
+    try {
+      const defaultStore = new TempMediaStore()
+      await expect(defaultStore.resolve(`http://127.0.0.1:${port}/pic.png`)).rejects.toMatchObject({
+        code: ProtocolErrorCode.INVALID_MEDIA_URI,
+        httpStatus: 403,
+      })
+
+      const loopbackStore = new TempMediaStore({ allowLoopback: true })
+      const resolved = await loopbackStore.resolve(`http://127.0.0.1:${port}/pic.png`)
+      expect(Array.from(resolved.data)).toEqual([0x89, 0x50, 0x4e, 0x47])
+      expect(resolved.mime).toBe('image/png')
+      expect(resolved.filename).toBe('pic.png')
+
+      // Cloud metadata stays strictly blocked even with allowLoopback: true.
+      await expect(
+        loopbackStore.resolve('http://169.254.169.254/latest/meta-data/'),
+      ).rejects.toMatchObject({
+        code: ProtocolErrorCode.INVALID_MEDIA_URI,
+        httpStatus: 403,
+      })
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()))
+    }
   })
 })
