@@ -25,6 +25,11 @@ const HTTP_CONFLICT = 409
 const HTTP_SERVICE_UNAVAILABLE = 503
 const UPDATED_COOLDOWN_MS = 9000
 const UPDATED_TEMPERATURE = 0.2
+const UPDATED_MEMBER_RANK = 25
+const PERMISSION_LEVEL_INSERTED_RANK = 5
+const PERMISSION_LEVEL_BLOCKED_RANK = 0
+const PERMISSION_LEVEL_MEMBER_RANK = 10
+const PERMISSION_LEVEL_ADMIN_RANK = 100
 const BACKUP_LIMIT_SMALL = 3
 const BACKUP_WRITE_COUNT = 5
 const EXPECTED_PATCHED_ENTRY_COUNT = 2
@@ -219,6 +224,183 @@ describe('comment-preserving JSONC edits and three-way merge', () => {
         edits: [{ path: ['agent', 'defaultTemperature'], value: UPDATED_TEMPERATURE }],
       }),
     ).toThrow(StaleWriteError)
+  })
+
+  it('deletes elements from single-line JSONC arrays with trailing comma and inline comment without corrupting syntax', async () => {
+    const inlineArrayJsonc = [
+      '{',
+      '  "schemaVersion": 1,',
+      '  "runtime": {',
+      '    "prefixes": ["/", "."], // inline prefix comment',
+      '    "nicknames": ["爱莉", "Elysia",], // inline trailing-comma array comment',
+      '  },',
+      '}',
+      '',
+    ].join('\n')
+
+    const patchedLastDeleted = applyJsoncEdits(inlineArrayJsonc, [
+      { path: ['runtime', 'prefixes', 1], value: undefined },
+      { path: ['runtime', 'nicknames', 1], value: undefined },
+    ])
+
+    expect(patchedLastDeleted).toContain('// inline prefix comment')
+    expect(patchedLastDeleted).toContain('// inline trailing-comma array comment')
+    expect(patchedLastDeleted).not.toContain('""]')
+
+    const parsedLastDeleted = parseConfigOrThrow(patchedLastDeleted)
+    expect(parsedLastDeleted.runtime.prefixes).toEqual(['/'])
+    expect(parsedLastDeleted.runtime.nicknames).toEqual(['爱莉'])
+
+    // Deleting index 0 and emptying a single-item inline array also keep valid JSONC & comments.
+    const singleItemJsonc = [
+      '{',
+      '  "schemaVersion": 1,',
+      '  "runtime": {',
+      '    "prefixes": ["/", "."], // keep comment on CRLF',
+      '  },',
+      '}',
+      '',
+    ].join('\r\n')
+    const patchedFirstDeleted = applyJsoncEdits(singleItemJsonc, [
+      { path: ['runtime', 'prefixes', 0], value: undefined },
+    ])
+    expect(patchedFirstDeleted).toContain('// keep comment on CRLF')
+    expect(patchedFirstDeleted).toContain('\r\n')
+    expect(parseConfigOrThrow(patchedFirstDeleted).runtime.prefixes).toEqual(['.'])
+
+    const emptiedInlineArray = applyJsoncEdits(
+      '{\n  "schemaVersion": 1,\n  "runtime": {\n    "prefixes": ["/"], // empty me\n  },\n}\n',
+      [{ path: ['runtime', 'prefixes', 0], value: undefined }],
+    )
+    expect(emptiedInlineArray).toContain('// empty me')
+    expect(parseConfigOrThrow(emptiedInlineArray).runtime.prefixes).toEqual([])
+
+    // End-to-end writePatchedConfigFile pre-validation gate succeeds on inline array deletion.
+    const tempDir = await createIsolatedTempDir()
+    const configPath = path.join(tempDir, 'elysia.config.json')
+    const backupDir = path.join(tempDir, 'data', 'backups', 'config')
+    await writeFile(configPath, inlineArrayJsonc, UTF8_ENCODING)
+
+    const result = await writePatchedConfigFile({
+      configPath,
+      backupDir,
+      baseText: inlineArrayJsonc,
+      expectedRev: INITIAL_REV,
+      currentRev: INITIAL_REV,
+      edits: [{ path: ['runtime', 'prefixes', 1], value: undefined }],
+    })
+    expect(result.nextConfig.runtime.prefixes).toEqual(['/'])
+    expect(result.nextText).toContain('// inline prefix comment')
+  })
+
+  it('rejects stale index patches with 409 StaleWriteError when external edits shift runtime.permissionLevels or entries by id', () => {
+    const keyedBaseJsonc = JSON.stringify(
+      {
+        schemaVersion: 1,
+        runtime: {
+          permissionLevels: [
+            { id: 'blocked', label: '已封禁', rank: PERMISSION_LEVEL_BLOCKED_RANK },
+            { id: 'member', label: '普通成员', rank: PERMISSION_LEVEL_MEMBER_RANK },
+            { id: 'admin', label: '管理员', rank: PERMISSION_LEVEL_ADMIN_RANK, tierAlias: 'admin' },
+          ],
+        },
+        agent: {
+          defaultTemperature: 0.7,
+        },
+        entries: [
+          { id: 'plugin-welcome', plugin: '@elysia-ai/plugin-welcome', enabled: true, config: {} },
+          { id: 'plugin-echo', plugin: '@elysia-ai/plugin-echo', enabled: true, config: {} },
+        ],
+      },
+      null,
+      2,
+    )
+
+    // External human prepends "guest" at index 0, shifting "blocked" -> 1 and "member" -> 2.
+    const diskWithPrependedLevel = applyJsoncEdits(keyedBaseJsonc, [
+      {
+        path: ['runtime', 'permissionLevels'],
+        value: [
+          { id: 'guest', label: '访客', rank: PERMISSION_LEVEL_INSERTED_RANK },
+          { id: 'blocked', label: '已封禁', rank: PERMISSION_LEVEL_BLOCKED_RANK },
+          { id: 'member', label: '普通成员', rank: PERMISSION_LEVEL_MEMBER_RANK },
+          { id: 'admin', label: '管理员', rank: PERMISSION_LEVEL_ADMIN_RANK, tierAlias: 'admin' },
+        ],
+      },
+    ])
+
+    // Stale caller attempts to add tierAlias or edit rank on old index 1 ("member", now "blocked").
+    try {
+      mergeAndApplyJsoncEdits({
+        baseText: keyedBaseJsonc,
+        diskText: diskWithPrependedLevel,
+        expectedRev: INITIAL_REV,
+        currentRev: INITIAL_REV,
+        edits: [
+          { path: ['runtime', 'permissionLevels', 1, 'tierAlias'], value: 'moderator' },
+          { path: ['runtime', 'permissionLevels', 1, 'rank'], value: UPDATED_MEMBER_RANK },
+        ],
+      })
+      expect.unreachable('Expected 409 StaleWriteError when permissionLevels shifted by id')
+    } catch (error: unknown) {
+      expect(error).toBeInstanceOf(StaleWriteError)
+      const staleError = error as StaleWriteError
+      expect(staleError.httpStatus).toBe(HTTP_CONFLICT)
+      expect(staleError.conflictPointers).toEqual([
+        '/runtime/permissionLevels/1/tierAlias',
+        '/runtime/permissionLevels/1/rank',
+      ])
+    }
+
+    // Disjoint caller edit outside permissionLevels still merges cleanly.
+    const mergedDisjoint = mergeAndApplyJsoncEdits({
+      baseText: keyedBaseJsonc,
+      diskText: diskWithPrependedLevel,
+      expectedRev: INITIAL_REV,
+      currentRev: INITIAL_REV,
+      edits: [{ path: ['agent', 'defaultTemperature'], value: UPDATED_TEMPERATURE }],
+    })
+    expect(mergedDisjoint.isThreeWayMerged).toBe(true)
+    const parsedDisjoint = parseConfigOrThrow(mergedDisjoint.nextText)
+    expect(parsedDisjoint.runtime.permissionLevels[0]?.id).toBe('guest')
+    expect(parsedDisjoint.runtime.permissionLevels[1]?.id).toBe('blocked')
+    expect(parsedDisjoint.runtime.permissionLevels[1]?.tierAlias).toBeUndefined()
+    expect(parsedDisjoint.agent.defaultTemperature).toBe(UPDATED_TEMPERATURE)
+
+    // External reorder of entries also blocks stale positional patch on index 0.
+    const diskWithReorderedEntries = applyJsoncEdits(keyedBaseJsonc, [
+      {
+        path: ['entries'],
+        value: [
+          { id: 'plugin-echo', plugin: '@elysia-ai/plugin-echo', enabled: true, config: {} },
+          { id: 'plugin-welcome', plugin: '@elysia-ai/plugin-welcome', enabled: true, config: {} },
+        ],
+      },
+    ])
+    expect(() =>
+      mergeAndApplyJsoncEdits({
+        baseText: keyedBaseJsonc,
+        diskText: diskWithReorderedEntries,
+        expectedRev: INITIAL_REV,
+        currentRev: INITIAL_REV,
+        edits: [{ path: ['entries', 0, 'enabled'], value: false }],
+      }),
+    ).toThrow(StaleWriteError)
+
+    // In-place field update on permissionLevels[0] (same id, same length) allows disjoint index 2 edit.
+    const diskWithInPlaceLabelEdit = applyJsoncEdits(keyedBaseJsonc, [
+      { path: ['runtime', 'permissionLevels', 0, 'label'], value: '已拉黑' },
+    ])
+    const mergedInPlace = mergeAndApplyJsoncEdits({
+      baseText: keyedBaseJsonc,
+      diskText: diskWithInPlaceLabelEdit,
+      expectedRev: INITIAL_REV,
+      currentRev: INITIAL_REV,
+      edits: [{ path: ['runtime', 'permissionLevels', 2, 'label'], value: '超级管理员' }],
+    })
+    const parsedInPlace = parseConfigOrThrow(mergedInPlace.nextText)
+    expect(parsedInPlace.runtime.permissionLevels[0]?.label).toBe('已拉黑')
+    expect(parsedInPlace.runtime.permissionLevels[2]?.label).toBe('超级管理员')
   })
 })
 

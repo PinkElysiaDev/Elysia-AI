@@ -1,5 +1,5 @@
 import { ConfigServiceImpl, type ConfigServiceOptions } from './config/service.ts'
-import type { ConfigService } from './config/types.ts'
+import type { ConfigService, LogFileConfig } from './config/types.ts'
 import {
   type Awaitable,
   type CreateKernelOptions,
@@ -21,6 +21,7 @@ const BOOTSTRAP_LOGGER_SCOPE = 'bootstrap'
 const CONFIG_SERVICE_KEY = 'config' as const
 const LOADER_SERVICE_KEY = 'loader' as const
 const LOG_LEVEL_POINTER = '/runtime/log/level'
+const LOG_FILE_POINTER = '/runtime/log/file'
 const BOOTSTRAP_RECONCILE_REASON = 'bootstrap:P4'
 const DATABASE_AUDIT_FIBER_NAME = 'database'
 const LOADER_BUSINESS_SHUTDOWN_PLUGIN_NAME = 'loader:business-entries-shutdown'
@@ -190,6 +191,43 @@ async function mountLoaderBusinessShutdownGuard(
   await Promise.resolve(guardFiber)
 }
 
+function isLogFileConfig(value: unknown): value is LogFileConfig {
+  return (
+    value !== null &&
+    typeof value === 'object' &&
+    typeof (value as { readonly enabled?: unknown }).enabled === 'boolean'
+  )
+}
+
+function syncLogFileSink(kernel: KernelHandle, rootDir: string, fileConfig: LogFileConfig): void {
+  kernel.loggerBridge.configureFileSink({
+    rootDir,
+    enabled: fileConfig.enabled,
+    dir: fileConfig.dir,
+  })
+}
+
+function wireKernelLoggingConfig(
+  kernel: KernelHandle,
+  config: ConfigService,
+  rootDir: string,
+): void {
+  const initialLogConfig = config.getSnapshot().data.runtime.log
+  kernel.loggerBridge.setLevel(initialLogConfig.level)
+  syncLogFileSink(kernel, rootDir, initialLogConfig.file)
+
+  config.watch(LOG_LEVEL_POINTER, (nextLevel) => {
+    if (typeof nextLevel === 'string') {
+      kernel.loggerBridge.setLevel(nextLevel as LogLevel)
+    }
+  })
+  config.watch(LOG_FILE_POINTER, (nextFileConfig) => {
+    if (isLogFileConfig(nextFileConfig)) {
+      syncLogFileSink(kernel, rootDir, nextFileConfig)
+    }
+  })
+}
+
 async function mountFoundationServices(
   kernel: KernelHandle,
   options: BootstrapKernelOptions,
@@ -201,12 +239,7 @@ async function mountFoundationServices(
   await Promise.resolve(configFiber)
 
   const config = kernel.root.get(CONFIG_SERVICE_KEY, true) as ConfigService
-  kernel.loggerBridge.setLevel(config.getSnapshot().data.runtime.log.level)
-  config.watch(LOG_LEVEL_POINTER, (nextLevel) => {
-    if (typeof nextLevel === 'string') {
-      kernel.loggerBridge.setLevel(nextLevel as LogLevel)
-    }
-  })
+  wireKernelLoggingConfig(kernel, config, options.kernelOptions.rootDir)
 
   const loaderFiber = kernel.mountRootChild(RootChildGroup.CONTROL_PLANE, LoaderServiceImpl, {
     rootDir: options.loaderOptions?.rootDir ?? options.kernelOptions.rootDir,
@@ -255,7 +288,8 @@ async function runPostFoundationStages(
 /**
  * Execute the authoritative five-phase Elysia-AI cold-start sequence (`P0 -> P4`):
  * - `P0_KERNEL`: create isolated kernel with redactor, circular log buffer, and shutdown latch;
- * - `P1_CONFIG`: mount `ctx.config` and `ctx.loader`, syncing and watching `runtime.log.level`;
+ * - `P1_CONFIG`: mount `ctx.config` and `ctx.loader`, syncing and watching `runtime.log.level`
+ *   and `runtime.log.file`;
  * - `P2_CONTROL_PLANE`: mount database-free control plane prior to database startup;
  * - `P3_DATABASE`: mount database with failure isolation so P2 stays online in degraded mode;
  * - `P4_BUSINESS`: mount core business services, reconcile `entries`, and run startup audit.
@@ -273,6 +307,10 @@ export async function bootstrapKernel(options: BootstrapKernelOptions): Promise<
 
   options.onStageTransition?.(StartupStage.P0_KERNEL)
   const kernel = createKernel(options.kernelOptions)
+  if (options.kernelOptions.prettyLogs !== undefined) {
+    kernel.loggerBridge.setPrettyLogs(options.kernelOptions.prettyLogs)
+  }
+  kernel.loggerBridge.bindShutdownCheck(kernel.isShuttingDown)
   completedStages.push(StartupStage.P0_KERNEL)
 
   try {

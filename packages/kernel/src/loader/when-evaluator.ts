@@ -1,4 +1,5 @@
 import { WhenEvalError } from '../config/types.ts'
+import { isSensitiveFieldName } from '../logging/redactor.ts'
 
 /** Maximum number of AST nodes allowed in a single `when` expression. */
 export const MAX_WHEN_AST_NODES = 64
@@ -25,6 +26,8 @@ const DOUBLE_QUOTE_CHAR = '"'
 const ALLOWED_SCALAR_ROOTS = new Set(['platform', 'arch', 'nodeMajor', 'mode'])
 const ALLOWED_MAP_ROOTS = new Set(['env', 'features'])
 const FORBIDDEN_PROPERTY_NAMES = new Set(['__proto__', 'constructor', 'prototype'])
+const SENSITIVE_ENV_KEY_PATTERN =
+  /^(?:AWS_|OPENAI_|ANTHROPIC_)|(?:^|_)(?:KEY|KEY_ID|SECRET|TOKEN|PASSWORD|PASSWD|DATABASE_URL)$/i
 
 const WHITESPACE_PATTERN = /\s/
 const DIGIT_PATTERN = /[0-9]/
@@ -651,6 +654,27 @@ function isComparisonSatisfied(
   }
 }
 
+/**
+ * Determine whether an environment variable name denotes sensitive credential material
+ * that must be hidden (`undefined`) from plugin `when` expressions.
+ *
+ * @param envKey - Environment variable name accessed via `env.<KEY>`.
+ * @returns `true` when the variable must be filtered out of `when` evaluation.
+ */
+export function isSensitiveWhenEnvKey(envKey: string): boolean {
+  return isSensitiveFieldName(envKey) || SENSITIVE_ENV_KEY_PATTERN.test(envKey)
+}
+
+function readSafeWhenEnvValue(
+  env: Readonly<Record<string, string | undefined>>,
+  key: string,
+): string | undefined {
+  if (isSensitiveWhenEnvKey(key) || !Object.hasOwn(env, key)) {
+    return undefined
+  }
+  return env[key]
+}
+
 function evaluateAstNode(node: WhenAstNode, context: WhenEvalContext): RuntimeValue {
   switch (node.kind) {
     case 'literal':
@@ -660,11 +684,12 @@ function evaluateAstNode(node: WhenAstNode, context: WhenEvalContext): RuntimeVa
     case 'scalar_root':
       return context[node.root]
     case 'map_member': {
-      const sourceRecord = node.root === 'env' ? context.env : context.features
-      if (!Object.hasOwn(sourceRecord, node.property)) {
-        return node.root === 'features' ? false : undefined
+      if (node.root === 'env') {
+        return readSafeWhenEnvValue(context.env, node.property)
       }
-      return sourceRecord[node.property]
+      return Object.hasOwn(context.features, node.property)
+        ? context.features[node.property]
+        : false
     }
     case 'not':
       return !evaluateAstNode(node.operand, context)

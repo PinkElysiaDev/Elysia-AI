@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest'
 import { CONFIG_ERROR_DOMAIN, ConfigErrorCode, WhenEvalError } from '../src/config/types.ts'
 import {
   compileWhenExpression,
+  isSensitiveWhenEnvKey,
   isWhenExpressionSatisfied,
   MAX_WHEN_AST_NODES,
   MAX_WHEN_NESTING_DEPTH,
@@ -164,5 +165,65 @@ describe('when-evaluator whitelisted expression engine', () => {
 
     const oversizedSource = `'${'a'.repeat(EXCEEDING_SOURCE_PADDING)}'`
     expect(() => compileWhenExpression(oversizedSource)).toThrow(WhenEvalError)
+  })
+
+  it('hides sensitive environment variables while preserving safe runtime env vars', () => {
+    const contextWithSecrets: WhenEvalContext = {
+      ...BASE_CONTEXT,
+      env: {
+        NODE_ENV: 'production',
+        ELYSIA_MODE: 'vtuber',
+        CI: 'true',
+        TZ: 'Asia/Shanghai',
+        LANG: 'zh_CN.UTF-8',
+        OPENAI_API_KEY: 'sk-openai-live-secret',
+        OPENAI_ORG_ID: 'org-secret-123',
+        ANTHROPIC_API_KEY: 'sk-ant-live-secret',
+        DATABASE_URL: 'postgres://admin:pass@db.internal:5432/elysia',
+        MY_SECRET_TOKEN: 'tok-live-secret',
+        AWS_ACCESS_KEY_ID: 'AKIAIOSFODNN7EXAMPLE',
+        AWS_SECRET_ACCESS_KEY: 'aws-secret-value',
+        DB_PASSWORD: 'db-secret-password',
+        SIGNING_KEY: 'hmac-signing-key',
+        ELYSIA_ADMIN_TOKEN: 'admin-bearer-token',
+      },
+    }
+
+    const blockedEnvVars: readonly string[] = [
+      'OPENAI_API_KEY',
+      'OPENAI_ORG_ID',
+      'ANTHROPIC_API_KEY',
+      'DATABASE_URL',
+      'MY_SECRET_TOKEN',
+      'AWS_ACCESS_KEY_ID',
+      'AWS_SECRET_ACCESS_KEY',
+      'DB_PASSWORD',
+      'SIGNING_KEY',
+      'ELYSIA_ADMIN_TOKEN',
+    ]
+
+    for (const key of blockedEnvVars) {
+      expect(isSensitiveWhenEnvKey(key)).toBe(true)
+      expect(isWhenExpressionSatisfied(`env.${key}`, contextWithSecrets)).toBe(false)
+      expect(isWhenExpressionSatisfied(`!env.${key}`, contextWithSecrets)).toBe(true)
+      expect(
+        compileWhenExpression(`env.${key} === '${contextWithSecrets.env[key]}'`).evaluate(
+          contextWithSecrets,
+        ),
+      ).toBe(false)
+    }
+
+    expect(isSensitiveWhenEnvKey('NODE_ENV')).toBe(false)
+    expect(isSensitiveWhenEnvKey('ELYSIA_MODE')).toBe(false)
+    expect(isSensitiveWhenEnvKey('CI')).toBe(false)
+    expect(isSensitiveWhenEnvKey('TZ')).toBe(false)
+    expect(isSensitiveWhenEnvKey('LANG')).toBe(false)
+
+    expect(
+      isWhenExpressionSatisfied(
+        "env.NODE_ENV === 'production' && env.ELYSIA_MODE === 'vtuber' && env.CI === 'true' && env.TZ === 'Asia/Shanghai' && env.LANG === 'zh_CN.UTF-8'",
+        contextWithSecrets,
+      ),
+    ).toBe(true)
   })
 })

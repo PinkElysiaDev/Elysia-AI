@@ -138,6 +138,102 @@ function isObjectArray(items: readonly unknown[]): boolean {
   return items.length > 0 && items.every(isPlainRecord)
 }
 
+function readRecordId(value: unknown): string | undefined {
+  if (!isPlainRecord(value)) return undefined
+  const idValue = value.id
+  return typeof idValue === 'string' && idValue.length > 0 ? idValue : undefined
+}
+
+function hasUniqueStringIds(items: readonly unknown[]): boolean {
+  const seenIds = new Set<string>()
+  for (const item of items) {
+    const itemId = readRecordId(item)
+    if (itemId === undefined || seenIds.has(itemId)) return false
+    seenIds.add(itemId)
+  }
+  return true
+}
+
+function isIdKeyedObjectArrayPair(
+  previousArray: readonly unknown[],
+  nextArray: readonly unknown[],
+): boolean {
+  if (previousArray.length === 0 && nextArray.length === 0) return false
+  const areAllIdRecords =
+    previousArray.every((item) => readRecordId(item) !== undefined) &&
+    nextArray.every((item) => readRecordId(item) !== undefined)
+  if (!areAllIdRecords) return false
+  return hasUniqueStringIds(previousArray) || hasUniqueStringIds(nextArray)
+}
+
+function hasKeyedArrayStructuralChange(
+  previousArray: readonly unknown[],
+  nextArray: readonly unknown[],
+): boolean {
+  if (!isIdKeyedObjectArrayPair(previousArray, nextArray)) return false
+  if (previousArray.length !== nextArray.length) return true
+  return previousArray.some(
+    (previousItem, index) => readRecordId(previousItem) !== readRecordId(nextArray[index]),
+  )
+}
+
+function collectKeyedArrayStructuralPathsRecursive(
+  previousValue: unknown,
+  nextValue: unknown,
+  prefix: JsonPath,
+  results: JsonPath[],
+): void {
+  if (Object.is(previousValue, nextValue)) return
+
+  if (Array.isArray(previousValue) && Array.isArray(nextValue)) {
+    if (hasKeyedArrayStructuralChange(previousValue, nextValue)) {
+      results.push(prefix)
+      return
+    }
+    const sharedLength = Math.min(previousValue.length, nextValue.length)
+    for (let index = 0; index < sharedLength; index += 1) {
+      collectKeyedArrayStructuralPathsRecursive(
+        previousValue[index],
+        nextValue[index],
+        [...prefix, index],
+        results,
+      )
+    }
+    return
+  }
+
+  if (!isPlainRecord(previousValue) || !isPlainRecord(nextValue)) return
+  for (const key of Object.keys(previousValue)) {
+    if (!Object.hasOwn(nextValue, key)) continue
+    collectKeyedArrayStructuralPathsRecursive(
+      previousValue[key],
+      nextValue[key],
+      [...prefix, key],
+      results,
+    )
+  }
+}
+
+/**
+ * Identify all JSON Paths pointing to `id`-keyed object arrays (such as `/entries` or
+ * `/runtime/permissionLevels`) whose length or index-to-`id` alignment changed externally.
+ *
+ * Used by three-way merge conflict detection to fail closed with `409 StaleWriteError`
+ * rather than replaying stale positional index patches onto shifted elements.
+ *
+ * @param previousValue - Baseline parsed JSON value.
+ * @param nextValue - Updated on-disk parsed JSON value.
+ * @returns Array paths that experienced structural insertions, deletions, or reordering.
+ */
+export function collectKeyedArrayStructuralPaths(
+  previousValue: unknown,
+  nextValue: unknown,
+): readonly JsonPath[] {
+  const results: JsonPath[] = []
+  collectKeyedArrayStructuralPathsRecursive(previousValue, nextValue, [], results)
+  return results
+}
+
 function diffObjectRecords(
   previousRecord: Readonly<Record<string, unknown>>,
   nextRecord: Readonly<Record<string, unknown>>,
@@ -164,14 +260,14 @@ function diffObjectRecords(
 }
 
 function shouldRecurseArrayElement(
-  prefix: JsonPath,
+  isKeyedArray: boolean,
   previousItem: unknown,
   nextItem: unknown,
 ): boolean {
   if (!isPlainRecord(previousItem) || !isPlainRecord(nextItem)) return false
-  const isEntriesArray = prefix.length === 1 && prefix[0] === ENTRIES_ROOT_KEY
-  if (!isEntriesArray) return true
-  return previousItem.id === nextItem.id
+  if (!isKeyedArray) return true
+  const previousId = readRecordId(previousItem)
+  return previousId !== undefined && previousId === readRecordId(nextItem)
 }
 
 function diffArrays(
@@ -183,7 +279,8 @@ function diffArrays(
   if (isJsonValueEqual(previousArray, nextArray)) return
 
   const isEntriesArray = prefix.length === 1 && prefix[0] === ENTRIES_ROOT_KEY
-  if (!isEntriesArray && !isObjectArray(previousArray) && !isObjectArray(nextArray)) {
+  const isKeyedArray = isEntriesArray || isIdKeyedObjectArrayPair(previousArray, nextArray)
+  if (!isKeyedArray && !isObjectArray(previousArray) && !isObjectArray(nextArray)) {
     entries.push({ op: 'replace', segments: prefix, value: nextArray })
     return
   }
@@ -201,7 +298,7 @@ function diffArrays(
     }
     const previousItem = previousArray[index]
     const nextItem = nextArray[index]
-    if (shouldRecurseArrayElement(prefix, previousItem, nextItem)) {
+    if (shouldRecurseArrayElement(isKeyedArray, previousItem, nextItem)) {
       collectRawDiff(previousItem, nextItem, elementPath, entries)
       continue
     }

@@ -1,11 +1,18 @@
 import { createHash, randomBytes } from 'node:crypto'
 import { mkdir, open, readdir, readFile, rename, unlink, writeFile } from 'node:fs/promises'
 import path from 'node:path'
-import { applyEdits, type FormattingOptions, modify } from 'jsonc-parser'
+import {
+  applyEdits,
+  type FormattingOptions,
+  findNodeAtLocation,
+  getNodeValue,
+  modify,
+} from 'jsonc-parser'
 import type { z } from 'zod'
-import { collectChangedJsonPaths } from './diff-tier.ts'
+import { collectChangedJsonPaths, collectKeyedArrayStructuralPaths } from './diff-tier.ts'
 import {
   formatValidationIssues,
+  locateOffset,
   parseConfigOrThrow,
   parseJsoncDocument,
   toJsonPointer,
@@ -153,6 +160,39 @@ export function computeContentHash(content: string): string {
   return createHash(HASH_ALGORITHM).update(content, FILE_ENCODING).digest(HASH_ENCODING)
 }
 
+function resolveSingleLineArrayDeletion(
+  rawText: string,
+  edit: JsoncPatchOp,
+  formattingOptions: FormattingOptions,
+): string | undefined {
+  if (edit.value !== undefined || edit.path.length === 0) return undefined
+  const targetSegment = edit.path[edit.path.length - 1]
+  if (typeof targetSegment !== 'number' || !Number.isInteger(targetSegment) || targetSegment < 0) {
+    return undefined
+  }
+
+  const parentPath = edit.path.slice(0, -1)
+  const parsed = parseJsoncDocument(rawText)
+  if (parsed.rootNode === undefined) return undefined
+  const parentNode = findNodeAtLocation(parsed.rootNode, [...parentPath])
+  if (parentNode?.type !== 'array') return undefined
+
+  const startLine = locateOffset(parsed.lineStartOffsets, parentNode.offset).line
+  const endOffset = parentNode.offset + Math.max(0, parentNode.length - 1)
+  const endLine = locateOffset(parsed.lineStartOffsets, endOffset).line
+  if (startLine !== endLine) return undefined
+
+  // Replace single-line arrays whole because jsonc-parser's index-delete corrupts `]` when no
+  // whitespace precedes it, while whole-array replacement preserves outer commas and comments.
+  const currentArray: unknown = getNodeValue(parentNode)
+  if (!Array.isArray(currentArray)) return undefined
+  if (targetSegment >= currentArray.length) return rawText
+
+  const nextArray = currentArray.filter((_, itemIndex) => itemIndex !== targetSegment)
+  const textEdits = modify(rawText, [...parentPath], nextArray, { formattingOptions })
+  return applyEdits(rawText, textEdits)
+}
+
 /**
  * Apply an ordered list of {@link JsoncPatchOp} edits incrementally via `jsonc-parser`
  * `modify()` + `applyEdits()`, preserving all comments, blank lines, and trailing commas.
@@ -166,6 +206,11 @@ export function applyJsoncEdits(rawText: string, edits: readonly JsoncPatchOp[])
   let updatedText = rawText
 
   for (const edit of edits) {
+    const inlineDeletion = resolveSingleLineArrayDeletion(updatedText, edit, formattingOptions)
+    if (inlineDeletion !== undefined) {
+      updatedText = inlineDeletion
+      continue
+    }
     const textEdits = modify(updatedText, [...edit.path], edit.value, { formattingOptions })
     updatedText = applyEdits(updatedText, textEdits)
   }
@@ -230,11 +275,16 @@ function resolveThreeWayMerge(
   }
 
   const externalPaths = collectChangedJsonPaths(baseDocument.value, diskDocument.value)
+  const structuralKeyedArrayPaths = collectKeyedArrayStructuralPaths(
+    baseDocument.value,
+    diskDocument.value,
+  )
   const externalPointers = externalPaths.map((segments) => toJsonPointer(segments))
   const editPaths = options.edits.map((edit) => edit.path)
+  const conflictBasisPaths = [...externalPaths, ...structuralKeyedArrayPaths]
 
   const conflictPointers = shouldAllowMerge
-    ? findConflictingPointers(externalPaths, editPaths)
+    ? findConflictingPointers(conflictBasisPaths, editPaths)
     : externalPointers.length > 0
       ? externalPointers
       : [toJsonPointer([])]

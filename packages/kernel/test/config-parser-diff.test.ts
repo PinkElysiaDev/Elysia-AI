@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import { z } from 'zod'
 import {
+  collectChangedJsonPaths,
+  collectKeyedArrayStructuralPaths,
   computeConfigDiff,
   decideHotReloadLevel,
   resolvePointerReloadTier,
@@ -43,6 +45,7 @@ const TEST_COLUMN_THREE = 3
 const UNKNOWN_KEY_LINE = 4
 const PORT_ERROR_LINE = 6
 const MISSING_COMMA_LINE = 4
+const GUEST_PERMISSION_RANK = 5
 
 const FULL_ANNOTATED_JSONC = `{
   // Top-level schema pointer
@@ -456,5 +459,54 @@ describe('config diff, L0/L1/L2 reload tier classification, and patch redaction'
         safeNumber: CUSTOM_SAFE_NUMBER,
       },
     })
+  })
+
+  it('marks shifted element indices and structural paths for id-keyed arrays like runtime.permissionLevels', () => {
+    const baseline = createBaselineConfig()
+    const prependedLevelsConfig: ElysiaRootConfig = {
+      ...baseline,
+      runtime: {
+        ...baseline.runtime,
+        permissionLevels: [
+          { id: 'guest', label: '访客', rank: GUEST_PERMISSION_RANK },
+          ...baseline.runtime.permissionLevels,
+        ],
+      },
+    }
+
+    const shiftedPaths = collectChangedJsonPaths(baseline, prependedLevelsConfig)
+    expect(shiftedPaths).toEqual([
+      ['runtime', 'permissionLevels', 0],
+      ['runtime', 'permissionLevels', 1],
+      ['runtime', 'permissionLevels', 2],
+      ['runtime', 'permissionLevels', 3],
+    ])
+    expect(collectKeyedArrayStructuralPaths(baseline, prependedLevelsConfig)).toEqual([
+      ['runtime', 'permissionLevels'],
+    ])
+
+    const diff = computeConfigDiff(baseline, prependedLevelsConfig)
+    expect(diff.level).toBe(HotReloadLevel.L0_HOT_READ)
+    expect(diff.changedPointers).toEqual([
+      '/runtime/permissionLevels/0',
+      '/runtime/permissionLevels/1',
+      '/runtime/permissionLevels/2',
+      '/runtime/permissionLevels/3',
+    ])
+
+    // In-place update keeping identical ids and length reports only leaf path and no structural shift.
+    const inPlaceLevelConfig: ElysiaRootConfig = {
+      ...baseline,
+      runtime: {
+        ...baseline.runtime,
+        permissionLevels: baseline.runtime.permissionLevels.map((level) =>
+          level.id === 'member' ? { ...level, label: '认证成员' } : level,
+        ),
+      },
+    }
+    expect(collectChangedJsonPaths(baseline, inPlaceLevelConfig)).toEqual([
+      ['runtime', 'permissionLevels', 1, 'label'],
+    ])
+    expect(collectKeyedArrayStructuralPaths(baseline, inPlaceLevelConfig)).toEqual([])
   })
 })

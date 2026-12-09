@@ -1,4 +1,7 @@
+import { closeSync, mkdirSync, openSync, writeSync } from 'node:fs'
+import path from 'node:path'
 import { type Logger as PinoLogger, type LoggerOptions as PinoLoggerOptions, pino } from 'pino'
+import { ElysiaError, ErrorDomain, KernelErrorCode } from '../errors.ts'
 import { createOtelBridge, type OtelBridge } from './otel-bridge.ts'
 import { KEY_REDACTED_MARKER, PINO_REDACT_PATHS } from './redactor.ts'
 import {
@@ -26,6 +29,36 @@ const TRUNCATION_SUFFIX = '...'
 
 /** Printf-style placeholders supported for Cordis-compatible log calls. */
 const PRINTF_SPECIFIER_PATTERN = /%([sdifoO%])/g
+
+/** Default relative directory under `rootDir` for daily NDJSON log files. */
+const DEFAULT_LOG_FILE_DIR = 'data/logs'
+
+/** Prefix and extension used for daily NDJSON log filenames (`elysia-YYYY-MM-DD.ndjson`). */
+const LOG_FILE_PREFIX = 'elysia-'
+const LOG_FILE_EXTENSION = '.ndjson'
+const ISO_DATE_PREFIX_LENGTH = 10
+const FILE_APPEND_FLAG = 'a'
+const UTF8_ENCODING = 'utf8'
+const PARENT_TRAVERSAL_SEGMENT = '..'
+const NULL_BYTE_CHAR = '\0'
+const PATH_SEGMENT_SPLIT_PATTERN = /[\\/]/
+const WINDOWS_DRIVE_PREFIX_PATTERN = /^[a-zA-Z]:/
+const HTTP_STATUS_BAD_REQUEST = 400
+const NEWLINE_CHAR = '\n'
+const DEFAULT_PRETTY_LEVEL_LABEL = 'INFO'
+
+/** Human-readable severity labels mapped from Pino numeric log levels. */
+const PINO_NUMERIC_LEVEL_LABELS: Readonly<Record<number, string>> = {
+  10: 'TRACE',
+  20: 'DEBUG',
+  30: 'INFO',
+  40: 'WARN',
+  50: 'ERROR',
+  60: 'FATAL',
+}
+
+/** Standard Pino envelope keys formatted into the pretty log header rather than trailing JSON. */
+const PRETTY_HEADER_KEYS = new Set(['level', 'time', 'scope', 'msg', 'seq'])
 
 /** Ordered correlation keys copied between {@link LogEntry} and Pino payloads. */
 const TOP_LEVEL_CONTEXT_KEY_LIST = [
@@ -83,6 +116,18 @@ export interface CordisLogExporter {
 }
 
 /**
+ * Configuration enabling, retargeting, or disabling daily NDJSON log file output.
+ */
+export interface LogFileSinkOptions {
+  /** Workspace or deployment root directory bounding relative log directory paths. */
+  readonly rootDir: string
+  /** Whether daily NDJSON log files should be written (`true` to enable, `false` to disable). */
+  readonly enabled: boolean
+  /** Optional relative directory inside `rootDir` (defaults to `'data/logs'`). */
+  readonly dir?: string
+}
+
+/**
  * Construction options for {@link PinoLogBridge}.
  */
 export interface PinoLogBridgeOptions {
@@ -96,7 +141,13 @@ export interface PinoLogBridgeOptions {
   readonly otelBridge?: OtelBridge
   /** Optional writable destination stream for Pino NDJSON output. */
   readonly destination?: LogDestinationStream
-  /** Optional callback notified when the underlying Pino sink throws during export. */
+  /** Whether human-readable development formatting is enabled on the primary output stream. */
+  readonly prettyLogs?: boolean
+  /** Optional initial daily NDJSON log file sink configuration (`runtime.log.file`). */
+  readonly fileSink?: LogFileSinkOptions
+  /** Optional clock supplier used to derive UTC `YYYY-MM-DD` daily log filenames. */
+  readonly now?: () => Date
+  /** Optional callback notified when the underlying Pino or file sink throws during export. */
   readonly onExportError?: (error: unknown) => void
 }
 
@@ -242,10 +293,189 @@ function assignDefinedContextFields(
   }
 }
 
-function createPinoInstance(
-  level: LogLevel,
-  destination: LogDestinationStream | undefined,
-): PinoLogger {
+function formatUtcDateKey(date: Date): string {
+  return date.toISOString().slice(0, ISO_DATE_PREFIX_LENGTH)
+}
+
+function createInvalidLogDirError(dir: string, message: string): ElysiaError {
+  return new ElysiaError({
+    code: KernelErrorCode.RECONCILE_FAILED,
+    domain: ErrorDomain.KERNEL,
+    message,
+    httpStatus: HTTP_STATUS_BAD_REQUEST,
+    details: { dir },
+  })
+}
+
+function resolveSafeLogDirectory(rootDir: string, configuredDir?: string): string {
+  const rawDir =
+    configuredDir !== undefined && configuredDir.trim().length > 0
+      ? configuredDir.trim()
+      : DEFAULT_LOG_FILE_DIR
+  const resolvedRoot = path.resolve(rootDir)
+  const resolvedDir = path.resolve(resolvedRoot, rawDir)
+  const relative = path.relative(resolvedRoot, resolvedDir)
+  const isUnsafePath =
+    rawDir.includes(NULL_BYTE_CHAR) ||
+    WINDOWS_DRIVE_PREFIX_PATTERN.test(rawDir) ||
+    path.isAbsolute(rawDir) ||
+    path.win32.isAbsolute(rawDir) ||
+    rawDir.split(PATH_SEGMENT_SPLIT_PATTERN).includes(PARENT_TRAVERSAL_SEGMENT) ||
+    relative === PARENT_TRAVERSAL_SEGMENT ||
+    relative.startsWith(`${PARENT_TRAVERSAL_SEGMENT}${path.sep}`) ||
+    path.isAbsolute(relative)
+
+  if (isUnsafePath) {
+    throw createInvalidLogDirError(
+      rawDir,
+      `Log file directory "${rawDir}" must stay within workspace root "${resolvedRoot}"`,
+    )
+  }
+  return resolvedDir
+}
+
+function collectPrettyExtraFields(
+  record: Readonly<Record<string, unknown>>,
+): Record<string, unknown> | undefined {
+  const extra: Record<string, unknown> = {}
+  let hasExtra = false
+  for (const [key, value] of Object.entries(record)) {
+    if (PRETTY_HEADER_KEYS.has(key) || value === undefined) continue
+    extra[key] = value
+    hasExtra = true
+  }
+  return hasExtra ? extra : undefined
+}
+
+function formatPrettyLogLine(ndjsonChunk: string): string {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(ndjsonChunk)
+  } catch {
+    return ndjsonChunk
+  }
+  if (!isPlainFieldObject(parsed)) return ndjsonChunk
+
+  const timestamp = new Date(
+    typeof parsed.time === 'number' ? parsed.time : Date.now(),
+  ).toISOString()
+  const levelLabel =
+    typeof parsed.level === 'number'
+      ? (PINO_NUMERIC_LEVEL_LABELS[parsed.level] ?? String(parsed.level))
+      : DEFAULT_PRETTY_LEVEL_LABEL
+  const scopeTag =
+    typeof parsed.scope === 'string' && parsed.scope.length > 0 ? `[${parsed.scope}]` : ''
+  const message = typeof parsed.msg === 'string' ? parsed.msg : ''
+  const extra = collectPrettyExtraFields(parsed)
+  const parts = [timestamp, levelLabel, scopeTag, message].filter((part) => part.length > 0)
+  if (extra !== undefined) {
+    parts.push(JSON.stringify(extra))
+  }
+  return `${parts.join(' ')}${NEWLINE_CHAR}`
+}
+
+class DailyNdjsonFileSink {
+  readonly #now: () => Date
+  #dir: string | null = null
+  #fd: number | null = null
+  #activeDateKey: string | null = null
+  #activeFilePath: string | undefined = undefined
+
+  constructor(now: () => Date) {
+    this.#now = now
+  }
+
+  isEnabled(): boolean {
+    return this.#dir !== null
+  }
+
+  getActiveFilePath(): string | undefined {
+    return this.#activeFilePath
+  }
+
+  configure(options: LogFileSinkOptions | null): void {
+    if (options === null || !options.enabled) {
+      this.#dir = null
+      this.#closeHandle()
+      return
+    }
+
+    const resolvedDir = resolveSafeLogDirectory(options.rootDir, options.dir)
+    mkdirSync(resolvedDir, { recursive: true })
+    if (this.#dir !== resolvedDir) {
+      this.#closeHandle()
+      this.#dir = resolvedDir
+    }
+  }
+
+  write(chunk: string): void {
+    if (this.#dir === null) return
+    const dateKey = formatUtcDateKey(this.#now())
+    const fd =
+      this.#fd !== null && this.#activeDateKey === dateKey
+        ? this.#fd
+        : this.#openDailyFile(this.#dir, dateKey)
+    writeSync(fd, chunk, null, UTF8_ENCODING)
+  }
+
+  dispose(): void {
+    this.#dir = null
+    this.#closeHandle()
+  }
+
+  #openDailyFile(targetDir: string, dateKey: string): number {
+    this.#closeHandle()
+    const filePath = path.join(targetDir, `${LOG_FILE_PREFIX}${dateKey}${LOG_FILE_EXTENSION}`)
+    const openedFd = openSync(filePath, FILE_APPEND_FLAG)
+    this.#fd = openedFd
+    this.#activeDateKey = dateKey
+    this.#activeFilePath = filePath
+    return openedFd
+  }
+
+  #closeHandle(): void {
+    if (this.#fd === null) return
+    const fdToClose = this.#fd
+    this.#fd = null
+    this.#activeDateKey = null
+    this.#activeFilePath = undefined
+    closeSync(fdToClose)
+  }
+}
+
+function createMultiplexDestination(
+  primary: LogDestinationStream | undefined,
+  fileSink: DailyNdjsonFileSink,
+  isPrettyEnabled: () => boolean,
+  onFileSinkError: ((error: unknown) => void) | undefined,
+): LogDestinationStream {
+  return {
+    write(chunk: string): void {
+      if (fileSink.isEnabled()) {
+        try {
+          fileSink.write(chunk)
+        } catch (error: unknown) {
+          onFileSinkError?.(error)
+        }
+      }
+      const primaryChunk = isPrettyEnabled() ? formatPrettyLogLine(chunk) : chunk
+      if (primary !== undefined) {
+        primary.write(primaryChunk)
+        return
+      }
+      process.stdout.write(primaryChunk)
+    },
+    flush(callback?: (error?: Error) => void): void {
+      if (primary?.flush !== undefined) {
+        primary.flush(callback)
+        return
+      }
+      callback?.()
+    },
+  }
+}
+
+function createPinoInstance(level: LogLevel, destination: LogDestinationStream): PinoLogger {
   const pinoOptions: PinoLoggerOptions = {
     level,
     base: null,
@@ -254,33 +484,49 @@ function createPinoInstance(
       censor: KEY_REDACTED_MARKER,
     },
   }
-  return destination !== undefined ? pino(pinoOptions, destination) : pino(pinoOptions)
+  return pino(pinoOptions, destination)
 }
 
 /**
  * Dual-sink structured log bridge connecting Cordis `ctx.logger` to Pino NDJSON
- * output and the database-free {@link LogRingBuffer} through {@link SecretRedactor}.
+ * output, optional daily NDJSON log files, and the database-free {@link LogRingBuffer}
+ * through {@link SecretRedactor}.
  */
 export class PinoLogBridge {
   readonly #redactor: SecretRedactor
   readonly #ringBuffer: LogRingBuffer
   readonly #otelBridge: OtelBridge
+  readonly #fileSink: DailyNdjsonFileSink
   readonly #pino: PinoLogger
   readonly #onExportError: ((error: unknown) => void) | undefined
   #level: LogLevel
+  #isPrettyLogs: boolean
+  #isShuttingDown: (() => boolean) | undefined
 
   /**
-   * Construct a {@link PinoLogBridge} backed by Pino and a circular ring buffer.
+   * Construct a {@link PinoLogBridge} backed by Pino, an optional daily NDJSON file sink,
+   * and a circular ring buffer.
    *
    * @param options - Redactor, ring buffer, level, and optional sink configuration.
    */
   constructor(options: PinoLogBridgeOptions) {
     this.#level = options.level ?? DEFAULT_LOG_LEVEL
+    this.#isPrettyLogs = options.prettyLogs ?? false
     this.#redactor = options.redactor
     this.#ringBuffer = options.ringBuffer
     this.#otelBridge = options.otelBridge ?? createOtelBridge()
     this.#onExportError = options.onExportError
-    this.#pino = createPinoInstance(this.#level, options.destination)
+    this.#fileSink = new DailyNdjsonFileSink(options.now ?? (() => new Date()))
+    if (options.fileSink !== undefined) {
+      this.#fileSink.configure(options.fileSink)
+    }
+    const destination = createMultiplexDestination(
+      options.destination,
+      this.#fileSink,
+      () => this.#isPrettyLogs,
+      this.#onExportError,
+    )
+    this.#pino = createPinoInstance(this.#level, destination)
   }
 
   /**
@@ -300,6 +546,66 @@ export class PinoLogBridge {
   setLevel(nextLevel: LogLevel): void {
     this.#level = nextLevel
     this.#pino.level = nextLevel
+  }
+
+  /**
+   * Return whether human-readable formatting is active on the primary output stream.
+   *
+   * @returns `true` when pretty formatting is enabled.
+   */
+  isPrettyLogs(): boolean {
+    return this.#isPrettyLogs
+  }
+
+  /**
+   * Enable or disable human-readable formatting on the primary output stream while
+   * keeping daily NDJSON log files strictly machine-readable.
+   *
+   * @param isEnabled - Whether to format primary output lines for development terminals.
+   */
+  setPrettyLogs(isEnabled: boolean): void {
+    this.#isPrettyLogs = isEnabled
+  }
+
+  /**
+   * Hot-configure the optional daily NDJSON log file sink (`runtime.log.file`, L1 reload).
+   *
+   * Enabling validates `dir` against path traversal inside `rootDir` and creates the directory;
+   * disabling or changing directories synchronously closes any active file handle.
+   *
+   * @param options - Target file sink settings, or `null` to disable file output.
+   * @throws {ElysiaError} When `options.dir` attempts absolute-path or `..` traversal outside `rootDir`.
+   */
+  configureFileSink(options: LogFileSinkOptions | null): void {
+    this.#fileSink.configure(options)
+  }
+
+  /**
+   * Return whether daily NDJSON log file persistence is currently enabled.
+   *
+   * @returns `true` when file output is active.
+   */
+  isFileSinkEnabled(): boolean {
+    return this.#fileSink.isEnabled()
+  }
+
+  /**
+   * Return the currently open daily NDJSON log file path, if a record has been written.
+   *
+   * @returns Active NDJSON file path, or `undefined` when no file handle is open.
+   */
+  getActiveLogFilePath(): string | undefined {
+    return this.#fileSink.getActiveFilePath()
+  }
+
+  /**
+   * Bind a kernel shutdown predicate so {@link flush} automatically closes open log file
+   * handles during graceful shutdown to prevent lingering Windows file locks.
+   *
+   * @param isShuttingDown - Predicate returning `true` once kernel shutdown has started.
+   */
+  bindShutdownCheck(isShuttingDown: () => boolean): void {
+    this.#isShuttingDown = isShuttingDown
   }
 
   /**
@@ -379,13 +685,27 @@ export class PinoLogBridge {
   }
 
   /**
-   * Flush buffered Pino output and OpenTelemetry telemetry spans prior to shutdown.
+   * Flush buffered Pino output and OpenTelemetry telemetry spans.
+   *
+   * When invoked during kernel shutdown, also closes any open daily NDJSON file handle
+   * so Windows file locks are fully released before process exit or cleanup.
    */
   async flush(): Promise<void> {
     await new Promise<void>((resolve) => {
       this.#pino.flush(() => resolve())
     })
+    if (this.#isShuttingDown?.()) {
+      this.#fileSink.dispose()
+    }
     await this.#otelBridge.flush()
+  }
+
+  /**
+   * Flush all buffered output and permanently close any open daily NDJSON log file handle.
+   */
+  async dispose(): Promise<void> {
+    await this.flush()
+    this.#fileSink.dispose()
   }
 
   #buildRedactedEntry(input: StructuredLogInput): Omit<LogEntry, 'seq'> {
