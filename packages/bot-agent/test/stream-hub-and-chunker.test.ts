@@ -1,7 +1,9 @@
 import {
   AGENT_EVENT_APPENDED_EVENT,
+  AgentEventName,
   type AgentEventRecord,
   AgentEventType,
+  type AgentTurnDeltaEvent,
   ContentBlockType,
   FinishReason,
 } from '@elysia-ai/agent'
@@ -31,6 +33,9 @@ const WIDE_FENCE_LEN = 40
 const TINY_CAPABILITY_CHUNK = 16
 const PATHOLOGICAL_INFO_LENGTH = 120
 const EDIT_THROTTLE_MS = 700
+const DELTA_THROTTLE_MS = 500
+const DELTA_STEP_WITHIN_WINDOW_MS = 100
+const DELTA_STEP_PAST_WINDOW_MS = 550
 const STREAM_EVENT_SEQ_WORKING_1 = 5
 const STREAM_EVENT_SEQ_WORKING_2 = 6
 const STREAM_EVENT_SEQ_DONE = 10
@@ -609,6 +614,153 @@ describe('ChannelRateLimiter & ChannelStreamProjector', () => {
       expect(piece.length).toBeLessThanOrEqual(MIN_CHUNK_BUDGET)
     }
 
+    await hub.drainAndClose()
+    limiter.clear()
+  })
+
+  it('streams throttled in-place draft edits on agent/turn-delta, enforces WORKING < DONE monotonicity, and skips non-editable platforms', async () => {
+    const root = createRootContext()
+    const hub = createStreamHub()
+    const detach = hub.attach(root)
+    const limiter = createChannelRateLimiter({
+      minIntervalMsPerChannel: 100,
+      burstSize: 20,
+    })
+
+    let nowMs = BASE_TIME_MS
+    const tgSent: string[] = []
+    const tgEdited: Array<{ readonly messageId: string; readonly content: string }> = []
+    const tgProjector = createChannelStreamProjector({
+      sessionId: 'sess-delta-tg',
+      target: createTarget('tg-delta-chat'),
+      capabilities: TELEGRAM_CAPABILITIES,
+      streamHub: hub,
+      rateLimiter: limiter,
+      editThrottleMs: DELTA_THROTTLE_MS,
+      now: () => nowMs,
+      sendOutbound: async (_target, content) => {
+        tgSent.push(String(content))
+        return { cancelled: false, messageIds: [`tg-draft-${String(tgSent.length)}`] }
+      },
+      editOutbound: async (_target, messageId, content) => {
+        tgEdited.push({ messageId, content: String(content) })
+      },
+    })
+    const offTg = hub.subscribe('sess-delta-tg', tgProjector)
+
+    // Fault isolation: sibling throwing onDelta must never disrupt healthy projector.
+    const offFaulty = hub.subscribe('sess-delta-tg', {
+      id: 'sub-delta-boom',
+      onEvent() {},
+      onDelta() {
+        throw new Error('delta subscriber boom')
+      },
+    })
+
+    // Non-editable OneBot projector must ignore all turn-delta events and only send on TURN_COMPLETED.
+    const onebotSent: string[] = []
+    const onebotProjector = createChannelStreamProjector({
+      sessionId: 'sess-delta-qq',
+      target: createTarget('qq-delta-chat'),
+      capabilities: ONEBOT_CAPABILITIES,
+      streamHub: hub,
+      rateLimiter: limiter,
+      now: () => nowMs,
+      sendOutbound: async (_target, content) => {
+        onebotSent.push(String(content))
+        return { cancelled: false, messageIds: [`qq-${String(onebotSent.length)}`] }
+      },
+    })
+    const offQq = hub.subscribe('sess-delta-qq', onebotProjector)
+
+    const emitDelta = async (sessionId: string, text: string): Promise<void> => {
+      const deltaEvent: AgentTurnDeltaEvent = Object.freeze({
+        sessionId,
+        turnId: 'turn-stream-1',
+        stepId: 'step-1',
+        chunk: { type: 'text_delta' as const, index: 0, text },
+      })
+      await hub.publishDelta(deltaEvent)
+    }
+
+    // 1) Editable platform: t=0 sends draft; t+100 throttled; t+650 edits in-place; t+750 throttled; DONE edits final.
+    await emitDelta('sess-delta-tg', 'Hello')
+    nowMs += DELTA_STEP_WITHIN_WINDOW_MS
+    await emitDelta('sess-delta-tg', ' world')
+    nowMs += DELTA_STEP_PAST_WINDOW_MS
+    await emitDelta('sess-delta-tg', ', Elysia')
+    nowMs += DELTA_STEP_WITHIN_WINDOW_MS
+    await emitDelta('sess-delta-tg', '!')
+
+    expect(tgSent).toEqual(['Hello'])
+    expect(tgEdited).toEqual([{ messageId: 'tg-draft-1', content: 'Hello world, Elysia' }])
+
+    // Emit authoritative ASSISTANT_MESSAGE + TURN_COMPLETED via Cordis bridge.
+    root.emit(
+      AGENT_EVENT_APPENDED_EVENT,
+      createEventRecord('sess-delta-tg', 'turn-stream-1', 1, AgentEventType.ASSISTANT_MESSAGE, {
+        content: [{ type: ContentBlockType.TEXT, text: 'Hello world, Elysia!' }],
+        finishReason: FinishReason.STOP,
+      }),
+    )
+    root.emit(
+      AGENT_EVENT_APPENDED_EVENT,
+      createEventRecord('sess-delta-tg', 'turn-stream-1', 2, AgentEventType.TURN_COMPLETED),
+    )
+    await hub.publish(
+      createEventRecord('sess-delta-tg', 'turn-stream-1', 3, AgentEventType.TURN_COMPLETED),
+    )
+    expect(tgEdited).toEqual([
+      { messageId: 'tg-draft-1', content: 'Hello world, Elysia' },
+      { messageId: 'tg-draft-1', content: 'Hello world, Elysia!' },
+    ])
+
+    // Late/delayed delta AFTER DONE must be dropped strictly (WORKING(1) < DONE(2)).
+    nowMs += DELTA_STEP_PAST_WINDOW_MS
+    await emitDelta('sess-delta-tg', ' late regression')
+    expect(tgEdited).toHaveLength(2)
+
+    // 2) Non-editable platform: zero sends during delta bursts; single chunked send at TURN_COMPLETED.
+    await emitDelta('sess-delta-qq', 'Chunk A ')
+    nowMs += DELTA_STEP_PAST_WINDOW_MS
+    await emitDelta('sess-delta-qq', 'Chunk B')
+    expect(onebotSent).toHaveLength(0)
+
+    await hub.publish(
+      createEventRecord('sess-delta-qq', 'turn-stream-1', 1, AgentEventType.ASSISTANT_MESSAGE, {
+        content: [{ type: ContentBlockType.TEXT, text: 'Chunk A Chunk B' }],
+        finishReason: FinishReason.STOP,
+      }),
+    )
+    await hub.publish(
+      createEventRecord('sess-delta-qq', 'turn-stream-1', 2, AgentEventType.TURN_COMPLETED),
+    )
+    expect(onebotSent).toEqual(['Chunk A Chunk B'])
+
+    // Cordis agent/turn-delta listener wiring smoke check.
+    const observedViaBridge: string[] = []
+    const offBridgeObserver = hub.subscribe('sess-bridge-delta', {
+      id: 'bridge-observer',
+      onEvent() {},
+      onDelta(evt) {
+        if (evt.chunk.type === 'text_delta') observedViaBridge.push(evt.chunk.text)
+      },
+    })
+    root.emit(AgentEventName.TURN_DELTA, {
+      sessionId: 'sess-bridge-delta',
+      turnId: 't-bridge',
+      stepId: 's-bridge',
+      chunk: { type: 'text_delta', index: 0, text: 'via-cordis' },
+    })
+    await Promise.resolve()
+    await Promise.resolve()
+    expect(observedViaBridge).toEqual(['via-cordis'])
+
+    offBridgeObserver()
+    offFaulty()
+    offTg()
+    offQq()
+    detach()
     await hub.drainAndClose()
     limiter.clear()
   })

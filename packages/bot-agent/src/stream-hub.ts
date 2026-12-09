@@ -5,7 +5,13 @@
  * execution to prevent out-of-order network updates from overwriting terminal replies.
  */
 
-import { AGENT_EVENT_APPENDED_EVENT, type AgentEventRecord, AgentEventType } from '@elysia-ai/agent'
+import {
+  AGENT_EVENT_APPENDED_EVENT,
+  AgentEventName,
+  type AgentEventRecord,
+  AgentEventType,
+  type AgentTurnDeltaEvent,
+} from '@elysia-ai/agent'
 import type { Context, Disposable } from '@elysia-ai/kernel'
 import { StatusRank } from './config.ts'
 
@@ -47,6 +53,8 @@ export interface StreamSubscriber {
   readonly id: string
   /** Handler invoked for each appended Agent event; errors are isolated per subscriber. */
   onEvent(event: AgentEventRecord): Promise<void> | void
+  /** Optional handler invoked for ephemeral `agent/turn-delta` token chunks. */
+  onDelta?(event: AgentTurnDeltaEvent): Promise<void> | void
 }
 
 /**
@@ -187,18 +195,28 @@ export class StreamHub {
     return this.#isClosed
   }
 
+  /** Number of distinct sessions currently holding at least one active subscriber. */
+  get trackedSessionCount(): number {
+    return this.#sessionSubscribers.size
+  }
+
   /**
-   * Bind this hub to the exact Cordis `'agent/event-appended'` event stream (zero wildcards).
+   * Bind this hub to the exact Cordis `'agent/event-appended'` and `'agent/turn-delta'`
+   * event streams (zero wildcards).
    *
-   * @param ctx - Active Cordis {@link Context} emitting `'agent/event-appended'`.
-   * @returns Idempotent {@link Disposable} detaching the listener.
+   * @param ctx - Active Cordis {@link Context} emitting agent events and ephemeral deltas.
+   * @returns Idempotent {@link Disposable} detaching both listeners.
    */
   attach(ctx: Context): Disposable {
-    const unsubscribe = ctx.on(AGENT_EVENT_APPENDED_EVENT, (record: AgentEventRecord) => {
+    const offAppended = ctx.on(AGENT_EVENT_APPENDED_EVENT, (record: AgentEventRecord) => {
       void this.publish(record)
     })
+    const offDelta = ctx.on(AgentEventName.TURN_DELTA, (delta: AgentTurnDeltaEvent) => {
+      void this.publishDelta(delta)
+    })
     return () => {
-      unsubscribe()
+      offDelta()
+      offAppended()
     }
   }
 
@@ -269,7 +287,39 @@ export class StreamHub {
       return Object.freeze({ deliveredCount: 0, failedCount: 0, failedSubscriberIds: [] })
     }
 
-    const fanoutPromise = this.#executeFanout(targets, record)
+    const fanoutPromise = this.#settleFanout(targets, (subscriber) => subscriber.onEvent(record), {
+      sessionId: record.sessionId,
+      eventType: record.type,
+      seq: record.seq,
+    })
+    this.#trackInFlight(fanoutPromise.then(() => undefined))
+    return fanoutPromise
+  }
+
+  /**
+   * Fan out an ephemeral {@link AgentTurnDeltaEvent} to all matching session and global
+   * subscribers implementing `onDelta` concurrently via `Promise.allSettled`.
+   *
+   * @param delta - Ephemeral token-level delta emitted by `agent/turn-delta`.
+   * @returns Delivery summary {@link StreamFanoutReport}.
+   */
+  async publishDelta(delta: AgentTurnDeltaEvent): Promise<StreamFanoutReport> {
+    if (this.#isClosed) {
+      return Object.freeze({ deliveredCount: 0, failedCount: 0, failedSubscriberIds: [] })
+    }
+
+    const targets = this.#collectTargetsForSession(delta.sessionId).filter(
+      (subscriber) => typeof subscriber.onDelta === 'function',
+    )
+    if (targets.length === 0) {
+      return Object.freeze({ deliveredCount: 0, failedCount: 0, failedSubscriberIds: [] })
+    }
+
+    const fanoutPromise = this.#settleFanout(targets, (subscriber) => subscriber.onDelta?.(delta), {
+      sessionId: delta.sessionId,
+      turnId: delta.turnId,
+      stepId: delta.stepId,
+    })
     this.#trackInFlight(fanoutPromise.then(() => undefined))
     return fanoutPromise
   }
@@ -375,12 +425,13 @@ export class StreamHub {
     return [...deduped.values()]
   }
 
-  async #executeFanout(
+  async #settleFanout(
     targets: readonly StreamSubscriber[],
-    record: AgentEventRecord,
+    invoke: (subscriber: StreamSubscriber) => Promise<void> | void,
+    logContext: Readonly<Record<string, unknown>>,
   ): Promise<StreamFanoutReport> {
     const settled = await Promise.allSettled(
-      targets.map((subscriber) => Promise.resolve().then(() => subscriber.onEvent(record))),
+      targets.map((subscriber) => Promise.resolve().then(() => invoke(subscriber))),
     )
 
     let deliveredCount = 0
@@ -397,11 +448,9 @@ export class StreamHub {
       failedSubscriberIds.push(subscriber.id)
       this.#logger?.warn(
         {
+          ...logContext,
           err: outcome.reason,
           subscriberId: subscriber.id,
-          sessionId: record.sessionId,
-          eventType: record.type,
-          seq: record.seq,
         },
         'StreamHub subscriber delivery failed (isolated)',
       )

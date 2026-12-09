@@ -111,6 +111,7 @@ export {
   type AgentServiceApi,
   type AgentStepContext,
   type AgentThreadView,
+  type AgentTurnDeltaEvent,
   type AgentTurnEndEvent,
   type AgentTurnStartEvent,
   type AgentTurnStoppingContext,

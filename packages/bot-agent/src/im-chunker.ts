@@ -7,6 +7,7 @@
 import {
   type AgentEventRecord,
   AgentEventType,
+  type AgentTurnDeltaEvent,
   ContentBlockType,
   FinishReason,
 } from '@elysia-ai/agent'
@@ -141,9 +142,13 @@ interface ChannelBucketState {
 
 interface TurnProjectionBuffer {
   finalText: string
+  streamedDraftText: string
+  activeStepId: string | null
+  nextWorkingSeq: number
   isContinuingFromLength: boolean
   anchorMessageId: string | null
-  lastEditAt: number
+  lastRenderedContent: string | null
+  lastEditAt: number | null
   hasDeliveredTerminal: boolean
 }
 
@@ -834,6 +839,46 @@ export class ChannelStreamProjector implements StreamSubscriber {
   }
 
   /** @inheritdoc */
+  async onDelta(event: AgentTurnDeltaEvent): Promise<void> {
+    if (
+      !this.#capabilities.streamingEdit ||
+      event.sessionId !== this.#sessionId ||
+      event.chunk.type !== 'text_delta' ||
+      event.chunk.text.length === 0
+    ) {
+      return
+    }
+    const anchorKey = this.#buildAnchorKey(event.turnId)
+    if (this.#streamHub.getAnchorRank(anchorKey) === StatusRank.DONE) return
+
+    const buffer = this.#getOrCreateTurnBuffer(event.turnId)
+    if (buffer.hasDeliveredTerminal) return
+
+    this.#appendStreamDraft(buffer, event.stepId, event.chunk.text)
+    const trimmedDraft = buffer.streamedDraftText.trim()
+    if (trimmedDraft.length === 0) return
+
+    const nowMs = this.#now()
+    if (this.#isEditThrottled(buffer, nowMs)) return
+
+    const preview =
+      chunkMarkdownForIm(trimmedDraft, { maxChars: this.#resolveEffectiveChunkMaxChars() })[0] ?? ''
+    if (preview.length === 0) return
+
+    buffer.lastEditAt = nowMs
+    buffer.nextWorkingSeq += 1
+    await this.#streamHub.submitAnchorUpdate(anchorKey, {
+      rank: StatusRank.WORKING,
+      seq: buffer.nextWorkingSeq,
+      content: preview,
+      apply: async (content) => {
+        await this.#sendOrEditAnchor(buffer, content)
+        buffer.lastEditAt = this.#now()
+      },
+    })
+  }
+
+  /** @inheritdoc */
   async onEvent(record: AgentEventRecord): Promise<void> {
     if (record.sessionId !== this.#sessionId) return
 
@@ -863,13 +908,44 @@ export class ChannelStreamProjector implements StreamSubscriber {
     if (existing !== undefined) return existing
     const created: TurnProjectionBuffer = {
       finalText: '',
+      streamedDraftText: '',
+      activeStepId: null,
+      nextWorkingSeq: 0,
       isContinuingFromLength: false,
       anchorMessageId: null,
-      lastEditAt: 0,
+      lastRenderedContent: null,
+      lastEditAt: null,
       hasDeliveredTerminal: false,
     }
     this.#turns.set(turnId, created)
     return created
+  }
+
+  #appendStreamDraft(buffer: TurnProjectionBuffer, stepId: string, textDelta: string): void {
+    if (buffer.activeStepId !== stepId) {
+      if (!buffer.isContinuingFromLength) {
+        buffer.streamedDraftText = ''
+      }
+      buffer.activeStepId = stepId
+    }
+    buffer.streamedDraftText = `${buffer.streamedDraftText}${textDelta}`
+  }
+
+  #resolveEffectiveEditThrottleMs(): number {
+    return Math.max(this.#configuredEditThrottleMs, this.#capabilities.minEditIntervalMs ?? 0)
+  }
+
+  #resolveEffectiveChunkMaxChars(): number {
+    const safeCapLength = normalizePositiveInt(
+      this.#capabilities.safeChunkLength,
+      this.#configuredChunkMaxChars,
+    )
+    return Math.max(MIN_VALID_CHUNK_CHARS, Math.min(this.#configuredChunkMaxChars, safeCapLength))
+  }
+
+  #isEditThrottled(buffer: TurnProjectionBuffer, nowMs: number): boolean {
+    if (buffer.lastEditAt === null) return false
+    return nowMs - buffer.lastEditAt < this.#resolveEffectiveEditThrottleMs()
   }
 
   #recordAssistantStep(record: AgentEventRecord): void {
@@ -893,11 +969,7 @@ export class ChannelStreamProjector implements StreamSubscriber {
     if (!this.#capabilities.streamingEdit || !this.#isToolSummaryEnabled) return
     const buffer = this.#getOrCreateTurnBuffer(record.turnId)
     const nowMs = this.#now()
-    const effectiveThrottleMs = Math.max(
-      this.#configuredEditThrottleMs,
-      this.#capabilities.minEditIntervalMs ?? 0,
-    )
-    if (buffer.lastEditAt > 0 && nowMs - buffer.lastEditAt < effectiveThrottleMs) {
+    if (this.#isEditThrottled(buffer, nowMs)) {
       return
     }
 
@@ -905,9 +977,11 @@ export class ChannelStreamProjector implements StreamSubscriber {
     const progressText = `${DEFAULT_TOOL_WORKING_PREFIX}Running ${toolName}...`
     const anchorKey = this.#buildAnchorKey(record.turnId)
 
+    buffer.lastEditAt = nowMs
+    buffer.nextWorkingSeq = Math.max(buffer.nextWorkingSeq + 1, record.seq)
     await this.#streamHub.submitAnchorUpdate(anchorKey, {
       rank: StatusRank.WORKING,
-      seq: record.seq,
+      seq: buffer.nextWorkingSeq,
       content: progressText,
       apply: async (content) => {
         await this.#sendOrEditAnchor(buffer, content)
@@ -979,15 +1053,7 @@ export class ChannelStreamProjector implements StreamSubscriber {
   }
 
   async #deliverChunkedText(buffer: TurnProjectionBuffer, text: string): Promise<void> {
-    const safeCapLength = normalizePositiveInt(
-      this.#capabilities.safeChunkLength,
-      this.#configuredChunkMaxChars,
-    )
-    const effectiveMaxChars = Math.max(
-      MIN_VALID_CHUNK_CHARS,
-      Math.min(this.#configuredChunkMaxChars, safeCapLength),
-    )
-    const chunks = chunkMarkdownForIm(text, { maxChars: effectiveMaxChars })
+    const chunks = chunkMarkdownForIm(text, { maxChars: this.#resolveEffectiveChunkMaxChars() })
     if (chunks.length === 0) return
 
     const firstChunk = chunks[0] ?? ''
@@ -1008,6 +1074,9 @@ export class ChannelStreamProjector implements StreamSubscriber {
   }
 
   async #sendOrEditAnchor(buffer: TurnProjectionBuffer, content: string): Promise<void> {
+    if (buffer.anchorMessageId !== null && buffer.lastRenderedContent === content) {
+      return
+    }
     if (buffer.anchorMessageId !== null && this.#editOutbound !== undefined) {
       try {
         const messageId = buffer.anchorMessageId
@@ -1015,10 +1084,12 @@ export class ChannelStreamProjector implements StreamSubscriber {
           this.#target,
           () => this.#editOutbound?.(this.#target, messageId, content) ?? Promise.resolve(),
         )
+        buffer.lastRenderedContent = content
         return
       } catch {
         // Fallback: if platform edit fails (deleted/uneditable), send a fresh message.
         buffer.anchorMessageId = null
+        buffer.lastRenderedContent = null
       }
     }
 
@@ -1028,6 +1099,7 @@ export class ChannelStreamProjector implements StreamSubscriber {
     const firstId = receipt.messageIds[0]
     if (!receipt.cancelled && firstId !== undefined) {
       buffer.anchorMessageId = firstId
+      buffer.lastRenderedContent = content
     }
   }
 

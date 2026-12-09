@@ -24,7 +24,7 @@ export interface ConversationKeyInput {
   readonly userId: string | null
   /** Platform-native user identifier used as collision-free fallback when `userId` is `null`. */
   readonly platformUid: string
-  /** Originating platform message ID (used as fallback root in `thread_isolated` mode). */
+  /** Originating platform message ID associated with the inbound event. */
   readonly messageId: string
   /** Optional quoted / replied-to platform message ID for thread derivation and auto-forking. */
   readonly quoteMessageId?: string
@@ -189,17 +189,31 @@ function resolveThreadIsolatedKey(
   const { platform, botId, channelId } = input.target
   const nativeThreadId = resolveNonEmptyId(input.target.threadId)
   const quoteId = resolveNonEmptyId(input.quoteMessageId)
-  const threadOrRootId = nativeThreadId ?? quoteId ?? input.messageId
+  const threadOrQuoteId = nativeThreadId ?? quoteId
+
+  if (threadOrQuoteId === null) {
+    return Object.freeze({
+      conversationKey: buildChannelSharedConversationKey(platform, botId, channelId),
+      routingMode: ConversationRouteMode.THREAD_ISOLATED,
+      threadId: null,
+    })
+  }
+
   const shouldForkFromKey =
     autoForkOnQuote && quoteId !== null
       ? buildChannelSharedConversationKey(platform, botId, channelId)
       : undefined
 
   return Object.freeze({
-    conversationKey: buildThreadIsolatedConversationKey(platform, botId, channelId, threadOrRootId),
+    conversationKey: buildThreadIsolatedConversationKey(
+      platform,
+      botId,
+      channelId,
+      threadOrQuoteId,
+    ),
     routingMode: ConversationRouteMode.THREAD_ISOLATED,
-    threadId: threadOrRootId,
-    shouldForkFromKey,
+    threadId: threadOrQuoteId,
+    ...(shouldForkFromKey !== undefined ? { shouldForkFromKey } : {}),
   })
 }
 

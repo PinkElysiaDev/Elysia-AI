@@ -24,6 +24,7 @@ import {
   AgentEventType,
   AgentLoopConfigSchema,
   AgentService,
+  type AgentTurnDeltaEvent,
   ContentBlockType,
   canonicalizeAndFreezeValue,
   createDurableInbox,
@@ -42,6 +43,7 @@ import {
   type LlmStreamRequest,
   type PrincipalRef,
   PromptComposer,
+  SessionErrorCode,
   ToolApprovalPolicy,
   ToolErrorCode,
   ToolGuardAction,
@@ -1235,5 +1237,180 @@ describe('TurnMachine 8-phase lifecycle', () => {
     const timeoutOutcome = await timeoutMachine.run()
     expect(timeoutOutcome.finalPhase).toBe(TurnPhase.ERROR)
     expect(timeoutOutcome.errorCode).toBe(LlmErrorCode.UPSTREAM_ERROR)
+  })
+
+  it('emits ephemeral agent/turn-delta text chunks without persisting them to agent_events and isolates observer errors', async () => {
+    const harness = await createTurnHarness()
+    const deltas: AgentTurnDeltaEvent[] = []
+    const offDelta = harness.kernel.root.on(AgentEventName.TURN_DELTA, (event) => {
+      deltas.push(event)
+    })
+
+    harness.registerScriptedProvider(() => ({
+      async *[Symbol.asyncIterator]() {
+        yield { type: 'message_start', model: TEST_MODEL_ID }
+        yield { type: 'block_start', index: 0, blockType: 'text' }
+        yield { type: 'text_delta', index: 0, text: 'Hello' }
+        yield { type: 'text_delta', index: 0, text: '' }
+        yield { type: 'text_delta', index: 0, text: ' world' }
+        yield { type: 'block_stop', index: 0 }
+        yield { type: 'message_stop', finishReason: FinishReason.STOP }
+      },
+    }))
+
+    const machine = new TurnMachine({
+      ctx: harness.kernel.root,
+      llm: harness.kernel.root.llm,
+      appender: harness.appender,
+      inbox: harness.inbox,
+      registry: harness.registry,
+      pipeline: harness.pipeline,
+      promptComposer: harness.promptComposer,
+      config: AgentLoopConfigSchema.parse({ defaultModel: TEST_MODEL_ID }),
+      sessionId: harness.sessionId,
+      turnId: 'turn-delta-stream',
+      modelId: TEST_MODEL_ID,
+      initialContent: [{ type: ContentBlockType.TEXT, text: 'Stream please' }],
+      principal: ALICE_PRINCIPAL,
+      signal: new AbortController().signal,
+    })
+    const outcome = await machine.run()
+    offDelta()
+
+    expect(outcome.finalPhase).toBe(TurnPhase.COMPLETED)
+    expect(outcome.finalText).toBe('Hello world')
+    expect(deltas.map((evt) => (evt.chunk.type === 'text_delta' ? evt.chunk.text : ''))).toEqual([
+      'Hello',
+      ' world',
+    ])
+    expect(deltas.every((evt) => evt.sessionId === harness.sessionId)).toBe(true)
+    expect(deltas.every((evt) => evt.turnId === 'turn-delta-stream')).toBe(true)
+    expect(deltas.every((evt) => evt.stepId.length > 0)).toBe(true)
+
+    // Verify agent_events table contains strictly zero turn-delta rows.
+    const persisted = await harness.appender.listEvents(harness.sessionId)
+    expect(persisted.items.some((row) => row.type.includes('delta'))).toBe(false)
+
+    // A throwing agent/turn-delta observer must never abort the LLM stream.
+    const offThrowing = harness.kernel.root.on(AgentEventName.TURN_DELTA, () => {
+      throw new Error('delta subscriber boom')
+    })
+    const resilientMachine = new TurnMachine({
+      ctx: harness.kernel.root,
+      llm: harness.kernel.root.llm,
+      appender: harness.appender,
+      inbox: harness.inbox,
+      registry: harness.registry,
+      pipeline: harness.pipeline,
+      promptComposer: harness.promptComposer,
+      config: AgentLoopConfigSchema.parse({ defaultModel: TEST_MODEL_ID }),
+      sessionId: harness.sessionId,
+      turnId: 'turn-delta-isolated',
+      modelId: TEST_MODEL_ID,
+      initialContent: [{ type: ContentBlockType.TEXT, text: 'Survive throw' }],
+      principal: ALICE_PRINCIPAL,
+      signal: new AbortController().signal,
+    })
+    const resilientOutcome = await resilientMachine.run()
+    offThrowing()
+    expect(resilientOutcome.finalPhase).toBe(TurnPhase.COMPLETED)
+    expect(resilientOutcome.finalText).toBe('Hello world')
+  })
+
+  it('forks sessions via AgentService.forkSession copying only completed-turn history and setting parentSessionId', async () => {
+    const harness = await createTurnHarness()
+    await harness.kernel.mountRootChild(RootChildGroup.BUSINESS, AgentService, {
+      loopConfig: { defaultModel: TEST_MODEL_ID },
+    })
+
+    const observedPrompts: LlmStreamRequest[] = []
+    harness.registerScriptedProvider((req) => {
+      observedPrompts.push(req)
+      const turnText = observedPrompts.length === 1 ? 'Parent answer 1' : 'Forked reply 2'
+      return {
+        async *[Symbol.asyncIterator]() {
+          yield { type: 'message_start', model: TEST_MODEL_ID }
+          yield { type: 'block_start', index: 0, blockType: 'text' }
+          yield { type: 'text_delta', index: 0, text: turnText }
+          yield { type: 'block_stop', index: 0 }
+          yield { type: 'message_stop', finishReason: FinishReason.STOP }
+        },
+      }
+    })
+
+    const parent = await harness.kernel.root.agent.createSession({
+      conversationKey: 'ch:onebot:bot-1:fork-parent',
+      platform: 'onebot',
+      botId: 'bot-1',
+      channelId: 'fork-parent',
+      modelId: TEST_MODEL_ID,
+    })
+    const turn1 = await harness.kernel.root.agent.submitTurn({
+      sessionId: parent.id,
+      content: [{ type: ContentBlockType.TEXT, text: 'Parent question 1' }],
+      principal: ALICE_PRINCIPAL,
+    })
+    expect((await turn1.done).finalPhase).toBe(TurnPhase.COMPLETED)
+
+    // Append an uncompleted turn with a dangling tool call on the parent -> MUST be excluded from fork!
+    await harness.appender.appendBatchInSession(parent.id, [
+      {
+        sessionId: parent.id,
+        turnId: 'uncompleted-turn',
+        stepId: null,
+        type: AgentEventType.USER_MESSAGE,
+        surface: EventSurface.APPEND,
+        ignorable: 0,
+        payload: {
+          content: [{ type: ContentBlockType.TEXT, text: 'Unfinished parent chatter' }],
+          principal: ALICE_PRINCIPAL,
+        },
+        createdAt: Date.now(),
+      },
+      {
+        sessionId: parent.id,
+        turnId: 'uncompleted-turn',
+        stepId: 'step-dangling',
+        type: AgentEventType.TOOL_CALL,
+        surface: EventSurface.APPEND,
+        ignorable: 0,
+        payload: { toolCallId: 'dangling-call-1', toolName: 'core.echo', input: {} },
+        createdAt: Date.now(),
+      },
+    ])
+
+    const forked = await harness.kernel.root.agent.forkSession(parent.id, {
+      conversationKey: 'th:onebot:bot-1:fork-parent:root-1',
+      platform: 'onebot',
+      botId: 'bot-1',
+      channelId: 'fork-parent',
+      threadId: 'root-1',
+    })
+    expect(forked.parentSessionId).toBe(parent.id)
+    expect(forked.modelId).toBe(parent.modelId)
+    expect(forked.lastSeq).toBeGreaterThan(0)
+
+    const forkedThread = await harness.kernel.root.agent.getThread(forked.id)
+    expect(forkedThread?.messages).toHaveLength(2)
+    expect(JSON.stringify(forkedThread?.messages)).toContain('Parent question 1')
+    expect(JSON.stringify(forkedThread?.messages)).toContain('Parent answer 1')
+    expect(JSON.stringify(forkedThread?.messages)).not.toContain('Unfinished parent chatter')
+
+    const forkTurn = await harness.kernel.root.agent.submitTurn({
+      sessionId: forked.id,
+      content: [{ type: ContentBlockType.TEXT, text: 'Follow-up in quote branch' }],
+      principal: ALICE_PRINCIPAL,
+    })
+    expect((await forkTurn.done).finalPhase).toBe(TurnPhase.COMPLETED)
+    expect(observedPrompts[1]?.messages).toHaveLength(3)
+
+    await expect(
+      harness.kernel.root.agent.forkSession('missing-session-id', {
+        conversationKey: 'th:onebot:bot-1:missing:root',
+        platform: 'onebot',
+        botId: 'bot-1',
+        channelId: 'missing',
+      }),
+    ).rejects.toMatchObject({ code: SessionErrorCode.SESSION_NOT_FOUND })
   })
 })

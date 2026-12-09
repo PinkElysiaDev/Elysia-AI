@@ -64,7 +64,9 @@ const APPROVAL_STATUS_EXPIRED = 'expired' as const
 const DIRECT_CONVERSATION_PREFIX = 'dm:'
 const MAX_ARGS_PREVIEW_CHARS = 300
 const ARGS_TRUNCATION_SUFFIX = '...'
+const MAX_TRACKED_APPROVALS = 512
 const MAX_TRACKED_RESOLVED_HISTORY = 256
+const MAX_TRACKED_ADMIN_WINDOWS = 512
 const CHANNEL_KEY_DELIMITER = ':'
 const APPROVAL_DENIED_NOTICE = '权限不足：仅授权管理员可审批此工具请求。'
 const APPROVAL_ALREADY_RESOLVED_NOTICE = '该审批请求已由其他终端处理或已过期。'
@@ -219,6 +221,44 @@ function buildChannelDedupeKey(target: ChannelTarget): string {
   ].join(CHANNEL_KEY_DELIMITER)
 }
 
+function buildCardMessageIndexKey(target: ChannelTarget, messageId: string): string {
+  return `${buildChannelDedupeKey(target)}${CHANNEL_KEY_DELIMITER}${encodeURIComponent(messageId)}`
+}
+
+function isMatchingCardTarget(cardTarget: ChannelTarget, inboundTarget: ChannelTarget): boolean {
+  if (serializeChannelTargetKey(cardTarget) === serializeChannelTargetKey(inboundTarget)) {
+    return true
+  }
+  return (
+    cardTarget.guildId === undefined &&
+    cardTarget.isDirect === inboundTarget.isDirect &&
+    (cardTarget.threadId ?? '') === (inboundTarget.threadId ?? '')
+  )
+}
+
+function refreshMapEntry<K, V>(map: Map<K, V>, key: K, value: V): void {
+  map.delete(key)
+  map.set(key, value)
+}
+
+function hasKeyInApprovalSet(
+  buckets: ReadonlyMap<string, ReadonlySet<string>>,
+  approvalId: string,
+  entryKey: string,
+): boolean {
+  return buckets.get(approvalId)?.has(entryKey) === true
+}
+
+function addKeyToApprovalSet(
+  buckets: Map<string, Set<string>>,
+  approvalId: string,
+  entryKey: string,
+): void {
+  const bucket = buckets.get(approvalId) ?? new Set<string>()
+  bucket.add(entryKey)
+  refreshMapEntry(buckets, approvalId, bucket)
+}
+
 function scrubInlineSecretString(text: string): string {
   if (text.length === 0) return text
   return text
@@ -332,13 +372,15 @@ export class ApprovalRouter {
   private readonly redactor: SecretRedactor
   private readonly now: () => number
 
+  private readonly trackedApprovals = new Set<string>()
   private readonly dispatchedByApproval = new Map<string, DispatchedApprovalCard[]>()
+  private readonly cardByMessageKey = new Map<string, DispatchedApprovalCard>()
   private readonly originTargetByApproval = new Map<string, ChannelTarget>()
   private readonly syncRecordsByApproval = new Map<string, ApprovalCardSyncRecord[]>()
   private readonly resolvedEventsByApproval = new Map<string, ApprovalResolvedEvent>()
-  private readonly syncedCardKeys = new Set<string>()
-  private readonly dispatchedChannelKeys = new Set<string>()
-  private readonly notifiedAdminApprovalKeys = new Set<string>()
+  private readonly syncedCardKeys = new Map<string, Set<string>>()
+  private readonly dispatchedChannelKeys = new Map<string, Set<string>>()
+  private readonly notifiedAdminApprovalKeys = new Map<string, Set<string>>()
   private readonly adminWindowLastSentAt = new Map<string, number>()
   private readonly pendingTasks = new Set<Promise<void>>()
   private readonly disposers: Disposable[] = []
@@ -445,7 +487,9 @@ export class ApprovalRouter {
     for (const off of this.disposers.splice(0).reverse()) {
       off()
     }
+    this.trackedApprovals.clear()
     this.dispatchedByApproval.clear()
+    this.cardByMessageKey.clear()
     this.originTargetByApproval.clear()
     this.syncRecordsByApproval.clear()
     this.resolvedEventsByApproval.clear()
@@ -492,10 +536,12 @@ export class ApprovalRouter {
   }
 
   private async handleApprovalRequested(event: ApprovalRequestEvent): Promise<void> {
-    if (this.isDisposed) return
+    if (this.isDisposed || this.resolvedEventsByApproval.has(event.approvalId)) return
     const originTarget = await this.resolveOriginTarget(event.sessionId)
+    if (this.isDisposed || this.resolvedEventsByApproval.has(event.approvalId)) return
+    this.touchTrackedApproval(event.approvalId)
     if (originTarget !== null) {
-      this.originTargetByApproval.set(event.approvalId, originTarget)
+      refreshMapEntry(this.originTargetByApproval, event.approvalId, originTarget)
     }
     const elements = buildApprovalCardElements(event, this.redactor)
     const tasks: Promise<void>[] = []
@@ -537,9 +583,11 @@ export class ApprovalRouter {
     target: ChannelTarget,
     elements: readonly Element[],
   ): Promise<void> {
-    const channelDedupKey = `${event.approvalId}:${buildChannelDedupeKey(target)}`
-    if (this.dispatchedChannelKeys.has(channelDedupKey)) return
-    this.dispatchedChannelKeys.add(channelDedupKey)
+    if (this.resolvedEventsByApproval.has(event.approvalId)) return
+    const channelKey = buildChannelDedupeKey(target)
+    if (hasKeyInApprovalSet(this.dispatchedChannelKeys, event.approvalId, channelKey)) return
+    this.touchTrackedApproval(event.approvalId)
+    addKeyToApprovalSet(this.dispatchedChannelKeys, event.approvalId, channelKey)
 
     const result = await this.rateLimiter.schedule(target, () =>
       this.ctx.runtime.send(target, elements, { sessionId: event.sessionId }),
@@ -600,25 +648,34 @@ export class ApprovalRouter {
     adminUserId: string,
     nowMs: number,
   ): boolean {
-    const exactKey = `${approvalId}:${adminUserId}`
-    if (this.notifiedAdminApprovalKeys.has(exactKey)) {
+    this.pruneExpiredAdminWindows(nowMs)
+    if (
+      this.resolvedEventsByApproval.has(approvalId) ||
+      hasKeyInApprovalSet(this.notifiedAdminApprovalKeys, approvalId, adminUserId)
+    ) {
       return false
     }
     const windowKey = `${originKey}:${adminUserId}`
-    const lastSentAt = this.adminWindowLastSentAt.get(windowKey)
-    if (lastSentAt !== undefined && nowMs - lastSentAt < this.adminDedupWindowMs) {
+    if (this.adminWindowLastSentAt.has(windowKey)) {
       return false
     }
-    this.notifiedAdminApprovalKeys.add(exactKey)
-    this.adminWindowLastSentAt.set(windowKey, nowMs)
+    this.touchTrackedApproval(approvalId)
+    addKeyToApprovalSet(this.notifiedAdminApprovalKeys, approvalId, adminUserId)
+    this.recordAdminWindow(windowKey, nowMs)
     return true
   }
 
   private async registerCardOrSyncIfResolved(card: DispatchedApprovalCard): Promise<void> {
     if (this.isDisposed) return
+    this.touchTrackedApproval(card.approvalId)
     const list = this.dispatchedByApproval.get(card.approvalId) ?? []
     list.push(card)
-    this.dispatchedByApproval.set(card.approvalId, list)
+    refreshMapEntry(this.dispatchedByApproval, card.approvalId, list)
+    refreshMapEntry(
+      this.cardByMessageKey,
+      buildCardMessageIndexKey(card.target, card.messageId),
+      card,
+    )
 
     const resolvedEvent = this.resolvedEventsByApproval.get(card.approvalId)
     if (resolvedEvent !== undefined) {
@@ -735,17 +792,19 @@ export class ApprovalRouter {
     this.recordResolvedEvent(event)
 
     const cards = this.dispatchedByApproval.get(event.approvalId)
-    if (!cards || cards.length === 0) return
-
-    await Promise.allSettled([...cards].map((card) => this.syncSingleCardToTerminal(card, event)))
+    if (cards && cards.length > 0) {
+      await Promise.allSettled([...cards].map((card) => this.syncSingleCardToTerminal(card, event)))
+    }
+    this.cleanupTerminalDispatchState(event.approvalId)
   }
 
   private recordResolvedEvent(event: ApprovalResolvedEvent): void {
-    this.resolvedEventsByApproval.set(event.approvalId, event)
-    if (this.resolvedEventsByApproval.size <= MAX_TRACKED_RESOLVED_HISTORY) return
-    const oldestKey = this.resolvedEventsByApproval.keys().next().value
-    if (oldestKey !== undefined) {
-      this.resolvedEventsByApproval.delete(oldestKey)
+    this.touchTrackedApproval(event.approvalId)
+    refreshMapEntry(this.resolvedEventsByApproval, event.approvalId, event)
+    while (this.resolvedEventsByApproval.size > MAX_TRACKED_RESOLVED_HISTORY) {
+      const oldestResolvedId = this.resolvedEventsByApproval.keys().next().value
+      if (oldestResolvedId === undefined) break
+      this.evictApprovalState(oldestResolvedId)
     }
   }
 
@@ -753,9 +812,10 @@ export class ApprovalRouter {
     card: DispatchedApprovalCard,
     event: ApprovalResolvedEvent,
   ): Promise<void> {
-    const cardSyncKey = `${card.approvalId}:${serializeChannelTargetKey(card.target)}:${card.messageId}`
-    if (this.syncedCardKeys.has(cardSyncKey)) return
-    this.syncedCardKeys.add(cardSyncKey)
+    const cardSyncKey = `${serializeChannelTargetKey(card.target)}${CHANNEL_KEY_DELIMITER}${card.messageId}`
+    if (hasKeyInApprovalSet(this.syncedCardKeys, card.approvalId, cardSyncKey)) return
+    this.touchTrackedApproval(card.approvalId)
+    addKeyToApprovalSet(this.syncedCardKeys, card.approvalId, cardSyncKey)
 
     const terminalText = formatTerminalApprovalText(event, this.redactor)
     const bot = this.ctx.protocol.getBot(card.target.platform, card.target.botId)
@@ -789,6 +849,8 @@ export class ApprovalRouter {
     method: 'edit' | 'fallback_send',
     terminalText: string,
   ): void {
+    if (this.isDisposed || !this.resolvedEventsByApproval.has(card.approvalId)) return
+    this.touchTrackedApproval(card.approvalId)
     const list = this.syncRecordsByApproval.get(card.approvalId) ?? []
     list.push(
       Object.freeze({
@@ -801,28 +863,82 @@ export class ApprovalRouter {
         terminalText,
       }),
     )
-    this.syncRecordsByApproval.set(card.approvalId, list)
+    refreshMapEntry(this.syncRecordsByApproval, card.approvalId, list)
   }
 
   private findTrackedCardByMessageId(
     target: ChannelTarget,
     messageId: string,
   ): DispatchedApprovalCard | null {
-    const expectedExactKey = serializeChannelTargetKey(target)
-    const expectedChannelKey = buildChannelDedupeKey(target)
-    for (const cards of this.dispatchedByApproval.values()) {
-      for (const card of cards) {
-        if (card.messageId !== messageId) continue
-        if (
-          serializeChannelTargetKey(card.target) === expectedExactKey ||
-          (card.target.guildId === undefined &&
-            buildChannelDedupeKey(card.target) === expectedChannelKey)
-        ) {
-          return card
-        }
+    const card = this.cardByMessageKey.get(buildCardMessageIndexKey(target, messageId))
+    if (card === undefined || !isMatchingCardTarget(card.target, target)) {
+      return null
+    }
+    this.touchTrackedApproval(card.approvalId)
+    return card
+  }
+
+  private touchTrackedApproval(approvalId: string): void {
+    this.trackedApprovals.delete(approvalId)
+    this.trackedApprovals.add(approvalId)
+    while (this.trackedApprovals.size > MAX_TRACKED_APPROVALS) {
+      const victimId = this.selectEvictionVictimId()
+      if (victimId === undefined) break
+      this.evictApprovalState(victimId)
+    }
+  }
+
+  private selectEvictionVictimId(): string | undefined {
+    const oldestResolvedId = this.resolvedEventsByApproval.keys().next().value
+    if (oldestResolvedId !== undefined) return oldestResolvedId
+    return this.trackedApprovals.values().next().value
+  }
+
+  private cleanupTerminalDispatchState(approvalId: string): void {
+    this.originTargetByApproval.delete(approvalId)
+    this.dispatchedChannelKeys.delete(approvalId)
+    this.notifiedAdminApprovalKeys.delete(approvalId)
+    this.pruneExpiredAdminWindows(this.now())
+  }
+
+  private evictApprovalState(approvalId: string): void {
+    this.removeIndexedCardsForApproval(approvalId)
+    this.trackedApprovals.delete(approvalId)
+    this.dispatchedByApproval.delete(approvalId)
+    this.originTargetByApproval.delete(approvalId)
+    this.syncRecordsByApproval.delete(approvalId)
+    this.resolvedEventsByApproval.delete(approvalId)
+    this.syncedCardKeys.delete(approvalId)
+    this.dispatchedChannelKeys.delete(approvalId)
+    this.notifiedAdminApprovalKeys.delete(approvalId)
+  }
+
+  private removeIndexedCardsForApproval(approvalId: string): void {
+    const cards = this.dispatchedByApproval.get(approvalId)
+    if (cards === undefined) return
+    for (const card of cards) {
+      const indexKey = buildCardMessageIndexKey(card.target, card.messageId)
+      if (this.cardByMessageKey.get(indexKey) === card) {
+        this.cardByMessageKey.delete(indexKey)
       }
     }
-    return null
+  }
+
+  private pruneExpiredAdminWindows(nowMs: number): void {
+    for (const [windowKey, lastSentAt] of this.adminWindowLastSentAt) {
+      if (nowMs - lastSentAt >= this.adminDedupWindowMs) {
+        this.adminWindowLastSentAt.delete(windowKey)
+      }
+    }
+  }
+
+  private recordAdminWindow(windowKey: string, nowMs: number): void {
+    refreshMapEntry(this.adminWindowLastSentAt, windowKey, nowMs)
+    while (this.adminWindowLastSentAt.size > MAX_TRACKED_ADMIN_WINDOWS) {
+      const oldestWindowKey = this.adminWindowLastSentAt.keys().next().value
+      if (oldestWindowKey === undefined) break
+      this.adminWindowLastSentAt.delete(oldestWindowKey)
+    }
   }
 }
 

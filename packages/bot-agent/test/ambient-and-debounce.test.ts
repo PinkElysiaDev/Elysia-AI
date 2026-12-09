@@ -32,6 +32,7 @@ import {
 } from '@elysia-ai/protocol'
 import {
   HANDLED,
+  I18nServiceImpl,
   type InboundSession,
   type MiddlewareFn,
   type MiddlewareOptions,
@@ -79,6 +80,8 @@ const MAX_BATCH_ITEMS_LIMIT = 3
 const ADMIN_RANK = 100
 const MEMBER_RANK = 10
 const LIVE_PRE_FUSION_ORDER = MiddlewareOrder.FUSION - 10
+const MAX_TRACKED_SESSIONS_LIMIT = 1_024
+const SESSION_LRU_OVERFLOW_COUNT = 1_030
 
 const DEFAULT_LEVELS: readonly PermissionLevelDef[] = Object.freeze([
   { id: 'blocked', label: 'Blocked', rank: 0 },
@@ -97,6 +100,11 @@ interface MockRuntimeState {
   readonly middlewares: MockMiddlewareEntry[]
   readonly sentMessages: Array<{ readonly target: ChannelTarget; readonly content: unknown }>
   readonly submittedTurns: SubmitTurnInput[]
+  readonly forkedSessions: Array<{
+    readonly sourceSessionId: string
+    readonly childSessionId: string
+    readonly conversationKey: string
+  }>
   readonly users: Map<
     string,
     { readonly id: UserId; readonly level: number; readonly flags: number }
@@ -133,6 +141,7 @@ function createFakeInboundSession(params: {
   readonly elements?: readonly Element[]
   readonly quoteAuthorId?: string
   readonly quoteId?: string
+  readonly locale?: string
   readonly timestamp?: number
 }): InboundSession & { markDisposed(): void } {
   const target = params.target ?? createChannelTarget()
@@ -142,6 +151,7 @@ function createFakeInboundSession(params: {
   const level = params.level ?? MEMBER_RANK
   const levelId = params.levelId ?? 'member'
   const flags = params.flags ?? 0
+  const locale = params.locale ?? 'zh-CN'
   const timestamp = params.timestamp ?? BASE_TIME_MS
   const isQuoteOnly = params.quoteAuthorId === target.botId && params.elements === undefined
   const elements: readonly Element[] =
@@ -164,7 +174,7 @@ function createFakeInboundSession(params: {
       level,
       levelId,
       flags,
-      locale: 'zh-CN',
+      locale,
       isBound: userId !== null,
       isSelf: params.isSelf === true,
       isBot: false,
@@ -218,7 +228,7 @@ function createFakeInboundSession(params: {
     elements,
     text: params.text,
     strippedText: params.strippedText ?? params.text,
-    locale: 'zh-CN',
+    locale,
     signal: new AbortController().signal,
     state: new Map<string, unknown>(),
     get disposed(): boolean {
@@ -298,6 +308,7 @@ function createManualScheduler(initialNow: number): {
 async function mountMockFusionHarness(
   fusionConfig?: BotAgentFusionConfigInput,
   scheduler?: TimerScheduler,
+  options?: { readonly mountI18n?: boolean },
 ): Promise<{
   readonly root: Context
   readonly state: MockRuntimeState
@@ -305,6 +316,7 @@ async function mountMockFusionHarness(
     session: InboundSession & { markDisposed(): void },
     options?: { readonly isUnrouted?: boolean },
   ) => Promise<MiddlewareResult>
+  readonly disposeFusion: () => Promise<void>
   readonly disposeAll: () => Promise<void>
 }> {
   const root = createRootContext()
@@ -316,6 +328,7 @@ async function mountMockFusionHarness(
     middlewares: [],
     sentMessages: [],
     submittedTurns: [],
+    forkedSessions: [],
     users: new Map([
       ['u-alice', { id: asUserId('u-alice'), level: MEMBER_RANK, flags: 0 }],
       ['u-admin', { id: asUserId('u-admin'), level: ADMIN_RANK, flags: 0 }],
@@ -331,6 +344,16 @@ async function mountMockFusionHarness(
     static readonly provide = 'config' as const
     constructor(ctx: Context) {
       super(ctx, 'config')
+    }
+    getSnapshot() {
+      return {
+        data: {
+          runtime: {
+            defaultLocale: 'zh-CN',
+            fallbackLocale: 'en',
+          },
+        },
+      }
     }
   }
   class MockProtocolService extends Service {
@@ -453,6 +476,33 @@ async function mountMockFusionHarness(
       sessionsById.set(id, record)
       return record
     }
+    async forkSession(
+      sourceSessionId: string,
+      input: {
+        readonly conversationKey: string
+        readonly platform: string
+        readonly botId: string
+        readonly channelId: string
+        readonly threadId?: string | null
+        readonly ownerUserId?: string | null
+        readonly modelId?: string
+      },
+    ): Promise<AgentSessionRecord> {
+      const parent = sessionsById.get(sourceSessionId)
+      const created = await this.createSession({
+        ...input,
+        modelId: input.modelId ?? parent?.modelId,
+      })
+      const forked: AgentSessionRecord = { ...created, parentSessionId: sourceSessionId }
+      sessionsByKey.set(input.conversationKey, forked)
+      sessionsById.set(forked.id, forked)
+      state.forkedSessions.push({
+        sourceSessionId,
+        childSessionId: forked.id,
+        conversationKey: input.conversationKey,
+      })
+      return forked
+    }
     getActiveTurn(sessionId: string) {
       return state.activeTurnBySession.get(sessionId) ?? null
     }
@@ -477,7 +527,11 @@ async function mountMockFusionHarness(
   fibers.push(await root.plugin(MockIdentityService))
   fibers.push(await root.plugin(MockPermissionsService))
   fibers.push(await root.plugin(MockAgentService))
-  fibers.push(await root.plugin(BotAgentFusionService, { config: fusionConfig, scheduler }))
+  if (options?.mountI18n === true) {
+    fibers.push(await root.plugin(I18nServiceImpl))
+  }
+  const fusionFiber = await root.plugin(BotAgentFusionService, { config: fusionConfig, scheduler })
+  fibers.push(fusionFiber)
 
   const dispatchSession = async (
     session: InboundSession & { markDisposed(): void },
@@ -507,6 +561,9 @@ async function mountMockFusionHarness(
     root,
     state,
     dispatchSession,
+    async disposeFusion(): Promise<void> {
+      await fusionFiber.dispose()
+    },
     async disposeAll(): Promise<void> {
       for (const fiber of [...fibers].reverse()) {
         await fiber.dispose()
@@ -605,6 +662,152 @@ describe('resolveConversationKey (4 routing modes)', () => {
       { routingMode: ConversationRouteMode.CHANNEL_PER_USER, autoForkOnQuote: false },
     )
     expect(perUser.conversationKey).toBe('cu:onebot:bot-1:grp-1:anon%3Aqq%3A99')
+  })
+
+  it('groups plain non-thread non-quote messages under channel-shared key in thread_isolated mode', () => {
+    const channelTarget = createChannelTarget({ channelId: 'grp-shared-fallback' })
+    const plainFirst = resolveConversationKey(
+      { target: channelTarget, userId: 'u-1', platformUid: 'qq-1', messageId: 'm-plain-1' },
+      { routingMode: ConversationRouteMode.THREAD_ISOLATED, autoForkOnQuote: true },
+    )
+    const plainSecond = resolveConversationKey(
+      {
+        target: createChannelTarget({ channelId: 'grp-shared-fallback', threadId: '   ' }),
+        userId: 'u-2',
+        platformUid: 'qq-2',
+        messageId: 'm-plain-2',
+        quoteMessageId: '  ',
+      },
+      { routingMode: ConversationRouteMode.THREAD_ISOLATED, autoForkOnQuote: true },
+    )
+    expect(plainFirst.conversationKey).toBe('ch:onebot:bot-1:grp-shared-fallback')
+    expect(plainFirst.routingMode).toBe(ConversationRouteMode.THREAD_ISOLATED)
+    expect(plainFirst.threadId).toBeNull()
+    expect(plainFirst.shouldForkFromKey).toBeUndefined()
+    expect(plainSecond.conversationKey).toBe(plainFirst.conversationKey)
+    expect(plainSecond.threadId).toBeNull()
+
+    const nativeThread = resolveConversationKey(
+      {
+        target: createChannelTarget({ channelId: 'grp-shared-fallback', threadId: 'thread-42' }),
+        userId: 'u-1',
+        platformUid: 'qq-1',
+        messageId: 'm-native-1',
+      },
+      { routingMode: ConversationRouteMode.THREAD_ISOLATED, autoForkOnQuote: true },
+    )
+    expect(nativeThread.conversationKey).toBe('th:onebot:bot-1:grp-shared-fallback:thread-42')
+    expect(nativeThread.threadId).toBe('thread-42')
+    expect(nativeThread.shouldForkFromKey).toBeUndefined()
+
+    const quoteNoFork = resolveConversationKey(
+      {
+        target: channelTarget,
+        userId: 'u-1',
+        platformUid: 'qq-1',
+        messageId: 'm-quote-1',
+        quoteMessageId: 'root-77',
+      },
+      { routingMode: ConversationRouteMode.THREAD_ISOLATED, autoForkOnQuote: false },
+    )
+    expect(quoteNoFork.conversationKey).toBe('th:onebot:bot-1:grp-shared-fallback:root-77')
+    expect(quoteNoFork.threadId).toBe('root-77')
+    expect(quoteNoFork.shouldForkFromKey).toBeUndefined()
+  })
+
+  it('reuses one shared Agent session for plain turns in thread_isolated mode while isolating quotes', async () => {
+    const channelTarget = createChannelTarget({ channelId: 'grp-shared-e2e' })
+    const harness = await mountMockFusionHarness({
+      defaultRoutingMode: ConversationRouteMode.THREAD_ISOLATED,
+      coalesce: { enabled: false },
+    })
+    try {
+      await harness.dispatchSession(
+        createFakeInboundSession({
+          target: channelTarget,
+          messageId: 'e2e-plain-1',
+          text: '@Bot first turn',
+          isMentionedSelf: true,
+        }),
+      )
+      await harness.dispatchSession(
+        createFakeInboundSession({
+          target: channelTarget,
+          messageId: 'e2e-plain-2',
+          text: '@Bot second turn',
+          isMentionedSelf: true,
+        }),
+      )
+      await harness.dispatchSession(
+        createFakeInboundSession({
+          target: channelTarget,
+          messageId: 'e2e-quote-3',
+          text: '@Bot quoted branch',
+          isMentionedSelf: true,
+          quoteId: 'e2e-plain-1',
+        }),
+      )
+      expect(harness.state.submittedTurns).toHaveLength(3)
+      expect(harness.state.submittedTurns[0]?.sessionId).toBe(
+        harness.state.submittedTurns[1]?.sessionId,
+      )
+      expect(harness.state.submittedTurns[2]?.sessionId).not.toBe(
+        harness.state.submittedTurns[0]?.sessionId,
+      )
+      expect(harness.state.forkedSessions).toEqual([
+        {
+          sourceSessionId: harness.state.submittedTurns[0]?.sessionId,
+          childSessionId: harness.state.submittedTurns[2]?.sessionId,
+          conversationKey: 'th:onebot:bot-1:grp-shared-e2e:e2e-plain-1',
+        },
+      ])
+
+      // Quoting in a fresh channel with no parent session falls back to createSession cleanly.
+      await harness.dispatchSession(
+        createFakeInboundSession({
+          target: createChannelTarget({ channelId: 'grp-no-parent' }),
+          messageId: 'e2e-orphan-quote',
+          text: '@Bot orphan quote',
+          isMentionedSelf: true,
+          quoteId: 'pre-bot-msg',
+        }),
+      )
+      expect(harness.state.forkedSessions).toHaveLength(1)
+    } finally {
+      await harness.disposeAll()
+    }
+  })
+
+  it('skips forkSession when autoForkOnQuote is disabled', async () => {
+    const channelTarget = createChannelTarget({ channelId: 'grp-no-autofork' })
+    const harness = await mountMockFusionHarness({
+      defaultRoutingMode: ConversationRouteMode.THREAD_ISOLATED,
+      autoForkOnQuote: false,
+      coalesce: { enabled: false },
+    })
+    try {
+      await harness.dispatchSession(
+        createFakeInboundSession({
+          target: channelTarget,
+          messageId: 'nf-1',
+          text: '@Bot main turn',
+          isMentionedSelf: true,
+        }),
+      )
+      await harness.dispatchSession(
+        createFakeInboundSession({
+          target: channelTarget,
+          messageId: 'nf-2',
+          text: '@Bot quoted turn',
+          isMentionedSelf: true,
+          quoteId: 'nf-1',
+        }),
+      )
+      expect(harness.state.submittedTurns).toHaveLength(2)
+      expect(harness.state.forkedSessions).toHaveLength(0)
+    } finally {
+      await harness.disposeAll()
+    }
   })
 })
 
@@ -1358,6 +1561,96 @@ describe('BotAgentFusionService (delegated bypass, coalesced turn & permissions 
       )
       expect(harness.state.submittedTurns).toHaveLength(2)
       detachReplyOnly()
+    } finally {
+      await harness.disposeAll()
+    }
+  })
+
+  it('evicts idle projectors and sessionTargets above LRU cap 1024 while protecting active sessions and shrinking StreamHub', async () => {
+    const harness = await mountMockFusionHarness({ coalesce: { enabled: false } })
+    try {
+      let protectedSessionId = ''
+      for (let idx = 1; idx <= SESSION_LRU_OVERFLOW_COUNT; idx += 1) {
+        const target = createChannelTarget({ channelId: `grp-lru-${String(idx)}` })
+        await harness.dispatchSession(
+          createFakeInboundSession({
+            target,
+            messageId: `lru-msg-${String(idx)}`,
+            text: `@Bot ping ${String(idx)}`,
+            isMentionedSelf: true,
+          }),
+        )
+        if (idx === 1) {
+          protectedSessionId = harness.state.submittedTurns[0]?.sessionId ?? ''
+          harness.state.activeTurnBySession.set(protectedSessionId, {
+            turnId: 'turn-active-1',
+            sessionId: protectedSessionId,
+          })
+        }
+      }
+
+      const internal = harness.root.fusion as unknown as {
+        readonly projectors: Map<string, unknown>
+        readonly sessionTargets: Map<string, ChannelTarget>
+      }
+      expect(internal.projectors.size).toBe(MAX_TRACKED_SESSIONS_LIMIT)
+      expect(internal.sessionTargets.size).toBe(MAX_TRACKED_SESSIONS_LIMIT)
+      expect(harness.root.fusion.getStreamHub().trackedSessionCount).toBe(
+        MAX_TRACKED_SESSIONS_LIMIT,
+      )
+      // Active sess-1 must stay pinned while oldest idle sessions (sess-2) are evicted.
+      expect(internal.projectors.has(protectedSessionId)).toBe(true)
+      expect(internal.sessionTargets.has(protectedSessionId)).toBe(true)
+      const secondSessionId = harness.state.submittedTurns[1]?.sessionId ?? ''
+      expect(internal.projectors.has(secondSessionId)).toBe(false)
+      expect(internal.sessionTargets.has(secondSessionId)).toBe(false)
+    } finally {
+      await harness.disposeAll()
+    }
+  })
+
+  it('registers default fusion.busyNotice i18n keys on mount, renders localized busy notices, and cleans up on dispose', async () => {
+    const harness = await mountMockFusionHarness(
+      { busyPolicy: BusyTurnPolicy.BUSY_NOTICE, coalesce: { enabled: false } },
+      undefined,
+      { mountI18n: true },
+    )
+    try {
+      expect(harness.root.i18n.t('fusion.busyNotice', undefined, 'zh-CN')).toBe(
+        '当前会话正在处理上一条请求，请稍后再试。',
+      )
+      expect(harness.root.i18n.t('fusion.busyNotice', undefined, 'en-US')).toContain(
+        'currently processing',
+      )
+
+      const target = createChannelTarget({ channelId: 'grp-i18n-busy' })
+      await harness.dispatchSession(
+        createFakeInboundSession({
+          target,
+          messageId: 'i18n-busy-1',
+          text: '@Bot start',
+          isMentionedSelf: true,
+          locale: 'en-US',
+        }),
+      )
+      const sessionId = harness.state.submittedTurns[0]?.sessionId ?? ''
+      harness.state.activeTurnBySession.set(sessionId, { turnId: 't-busy', sessionId })
+
+      await harness.dispatchSession(
+        createFakeInboundSession({
+          target,
+          messageId: 'i18n-busy-2',
+          text: '@Bot second',
+          isMentionedSelf: true,
+          locale: 'en-US',
+        }),
+      )
+      expect(harness.state.sentMessages).toHaveLength(1)
+      expect(String(harness.state.sentMessages[0]?.content)).toContain('currently processing')
+
+      // Disposing BotAgentFusionService unregisters its default i18n frames cleanly.
+      await harness.disposeFusion()
+      expect(harness.root.i18n.t('fusion.busyNotice', undefined, 'en-US')).toBe('fusion.busyNotice')
     } finally {
       await harness.disposeAll()
     }

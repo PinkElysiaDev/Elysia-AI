@@ -114,10 +114,11 @@ export const AgentErrorCode = {
 export type AgentErrorCode = (typeof AgentErrorCode)[keyof typeof AgentErrorCode]
 
 /**
- * Authoritative 11 exact Cordis event names emitted or dispatched by `@elysia-ai/agent`.
+ * Authoritative 12 exact Cordis event names emitted or dispatched by `@elysia-ai/agent`.
  */
 export const AgentEventName = {
   TURN_START: 'agent/turn-start',
+  TURN_DELTA: 'agent/turn-delta',
   TURN_END: 'agent/turn-end',
   PRE_STEP: 'agent/pre-step',
   TURN_STOPPING: 'agent/turn-stopping',
@@ -130,7 +131,7 @@ export const AgentEventName = {
   APPROVAL_RESOLVED: 'agent/approval-resolved',
 } as const
 
-/** Union of all 11 authoritative {@link AgentEventName} keys. */
+/** Union of all 12 authoritative {@link AgentEventName} keys. */
 export type AgentEventName = (typeof AgentEventName)[keyof typeof AgentEventName]
 
 /**
@@ -262,6 +263,18 @@ export interface AgentTurnStartEvent {
 }
 
 /**
+ * Ephemeral token-level streaming delta emitted synchronously via `agent/turn-delta`.
+ *
+ * Never persisted to `agent_events`; intended strictly for live streaming projections.
+ */
+export interface AgentTurnDeltaEvent {
+  readonly sessionId: string
+  readonly turnId: string
+  readonly stepId: string
+  readonly chunk: LlmStreamChunk
+}
+
+/**
  * Payload delivered via `parallel` event `agent/turn-end`.
  */
 export interface AgentTurnEndEvent {
@@ -361,10 +374,11 @@ export interface ApprovalResolvedEvent {
 }
 
 /**
- * Complete declaration of all 11 authoritative Cordis events owned by `@elysia-ai/agent`.
+ * Complete declaration of all 12 authoritative Cordis events owned by `@elysia-ai/agent`.
  */
 export interface AgentEventMap {
   'agent/turn-start'(event: AgentTurnStartEvent): Awaitable<void>
+  'agent/turn-delta'(event: AgentTurnDeltaEvent): void
   'agent/turn-end'(event: AgentTurnEndEvent): Awaitable<void>
   'agent/pre-step'(stepCtx: AgentStepContext, next: () => Promise<StepResult>): Promise<StepResult>
   'agent/turn-stopping'(
@@ -506,6 +520,7 @@ export interface ListSessionEventsQuery extends PageQuery {
  */
 export interface AgentServiceApi extends ToolRegistryApi {
   createSession(input: CreateAgentSessionInput): Promise<AgentSessionRecord>
+  forkSession(sourceSessionId: string, input: CreateAgentSessionInput): Promise<AgentSessionRecord>
   getSession(sessionId: string): Promise<AgentSessionRecord | null>
   findLatestSession(conversationKey: string): Promise<AgentSessionRecord | null>
   archiveSession(sessionId: string): Promise<void>

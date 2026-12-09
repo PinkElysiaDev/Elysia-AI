@@ -7,7 +7,8 @@ import {
 } from '@elysia-ai/agent'
 import { ApprovalStatus } from '@elysia-ai/database'
 import {
-  type Context,
+  asUserId,
+  Context,
   createKernel,
   createRootContext,
   type Fiber,
@@ -16,10 +17,12 @@ import {
   Service,
   ShutdownReason,
 } from '@elysia-ai/kernel'
-import { type ChannelTarget, type Element, ElementType } from '@elysia-ai/protocol'
+import { type ChannelTarget, ChannelType, type Element, ElementType, h } from '@elysia-ai/protocol'
+import type { InboundSession } from '@elysia-ai/runtime'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   ApprovalNotifyMode,
+  type ApprovalRouter,
   BotAgentFusionService,
   createApprovalRouter,
   createChannelRateLimiter,
@@ -30,6 +33,23 @@ const APPROVAL_TTL_MS = 60_000
 const CLEAN_EXIT_CODE = 0
 const RATE_INTERVAL_MS = 10
 const RATE_BURST_SIZE = 10
+const BULK_RATE_BURST_SIZE = 2_000
+const ADMIN_RANK = 100
+const ADMIN_DEDUP_WINDOW_MS = 30_000
+const WINDOW_HALF_STEP_MS = 10_000
+const WINDOW_EXPIRED_STEP_MS = 35_000
+const MAX_APPROVAL_CAPACITY = 512
+const MAX_RESOLVED_CAPACITY = 256
+const RESOLVED_OVERFLOW_COUNT = 280
+const PENDING_OVERFLOW_COUNT = 540
+const WINDOW_OVERFLOW_COUNT = 540
+const EVICTED_RESOLVED_INDEX = 1
+const RETAINED_RESOLVED_INDEX = RESOLVED_OVERFLOW_COUNT
+const EVICTED_PENDING_INDEX = 1
+const RETAINED_PENDING_INDEX = PENDING_OVERFLOW_COUNT
+const MIXED_RESOLVED_COUNT = 40
+const MIXED_EXTRA_PENDING_COUNT = 30
+const MIXED_PENDING_COUNT = MAX_APPROVAL_CAPACITY - MIXED_EXTRA_PENDING_COUNT
 
 const SK_KEY_FIELD_SECRET = 'sk-ant-api03-field-secret-111111'
 const SK_INLINE_SECRET = 'sk-ant-api03-inline-secret-222222'
@@ -47,10 +67,137 @@ interface CapturedOutboundMessage {
 interface ApprovalHarness {
   readonly ctx: Context
   readonly sentMessages: CapturedOutboundMessage[]
+  readonly resolvedCalls: Array<{
+    readonly approvalId: string
+    readonly decision: 'approved' | 'rejected'
+  }>
   readonly originTarget: ChannelTarget
   readonly adminDmTarget: ChannelTarget
   readonly sessionId: string
+  readonly setAuthorizePermissions: (isAuthorized: boolean) => void
   readonly disposeAll: () => Promise<void>
+}
+
+interface ApprovalRouterInternalCounts {
+  readonly trackedApprovals: Set<string>
+  readonly dispatchedByApproval: Map<string, readonly unknown[]>
+  readonly cardByMessageKey: Map<string, unknown>
+  readonly originTargetByApproval: Map<string, unknown>
+  readonly syncRecordsByApproval: Map<string, readonly unknown[]>
+  readonly resolvedEventsByApproval: Map<string, unknown>
+  readonly syncedCardKeys: Map<string, ReadonlySet<string>>
+  readonly dispatchedChannelKeys: Map<string, ReadonlySet<string>>
+  readonly notifiedAdminApprovalKeys: Map<string, ReadonlySet<string>>
+  readonly adminWindowLastSentAt: Map<string, number>
+}
+
+function readInternalRouterState(router: ApprovalRouter): ApprovalRouterInternalCounts {
+  return router as unknown as ApprovalRouterInternalCounts
+}
+
+function createQuotedReplySession(params: {
+  readonly target: ChannelTarget
+  readonly quoteMessageId: string
+  readonly text: string
+  readonly messageId: string
+}): InboundSession {
+  const userId = asUserId('u-admin-1')
+  const elements: readonly Element[] = [h.text(params.text)]
+  return {
+    sessionId: `in-${params.messageId}`,
+    traceId: `trace-${params.messageId}`,
+    timestamp: BASE_TIME_MS,
+    target: params.target,
+    principal: {
+      userId,
+      platform: params.target.platform,
+      platformUid: 'qq-admin-1',
+      displayName: 'AdminOne',
+      level: ADMIN_RANK,
+      levelId: 'admin',
+      flags: 0,
+      locale: 'zh-CN',
+      isBound: true,
+      isSelf: false,
+      isBot: false,
+      roles: [],
+    },
+    platform: params.target.platform,
+    botId: params.target.botId,
+    channelId: params.target.channelId,
+    guildId: params.target.guildId,
+    threadId: params.target.threadId,
+    isDirect: params.target.isDirect,
+    messageId: params.messageId,
+    userId,
+    platformUid: 'qq-admin-1',
+    isSelf: false,
+    isBot: false,
+    observeOnly: false,
+    isMentionedSelf: false,
+    echoHop: 0,
+    rawEvent: {
+      eventId: `evt-${params.messageId}`,
+      type: 'message',
+      platform: params.target.platform,
+      botId: params.target.botId,
+      timestamp: BASE_TIME_MS,
+      target: params.target,
+      author: { user: { id: 'qq-admin-1', name: 'AdminOne', isBot: false }, isSelf: false },
+      message: {
+        id: params.messageId,
+        elements,
+        text: params.text,
+        channel: {
+          id: params.target.channelId,
+          type: params.target.isDirect ? ChannelType.DIRECT : ChannelType.TEXT,
+          guildId: params.target.guildId,
+        },
+        author: { user: { id: 'qq-admin-1', name: 'AdminOne', isBot: false }, isSelf: false },
+        quote: { id: params.quoteMessageId },
+        createdAt: BASE_TIME_MS,
+      },
+    },
+    elements,
+    text: params.text,
+    strippedText: params.text,
+    locale: 'zh-CN',
+    signal: new AbortController().signal,
+    state: new Map<string, unknown>(),
+    disposed: false,
+    [Context.filter]() {
+      return true
+    },
+    async send() {
+      return { cancelled: false, messageIds: [] }
+    },
+    async reply() {
+      return { cancelled: false, messageIds: [] }
+    },
+    t() {
+      return []
+    },
+    async prompt() {
+      return null
+    },
+  }
+}
+
+function buildResolvedApprovalEvent(
+  request: ApprovalRequestEvent,
+  resolvedAt = BASE_TIME_MS + 1_000,
+): ApprovalResolvedEvent {
+  return Object.freeze({
+    approvalId: request.approvalId,
+    sessionId: request.sessionId,
+    turnId: request.turnId,
+    toolCallId: request.toolCallId,
+    toolName: request.toolName,
+    status: ApprovalStatus.APPROVED,
+    resolvedByUserId: 'admin-1',
+    reason: 'approved in test',
+    resolvedAt,
+  })
 }
 
 const activeKernels: KernelHandle[] = []
@@ -85,6 +232,11 @@ function extractRenderedText(content: unknown): string {
 
 async function mountApprovalServices(ctx: Context): Promise<ApprovalHarness> {
   const sentMessages: CapturedOutboundMessage[] = []
+  const resolvedCalls: Array<{
+    readonly approvalId: string
+    readonly decision: 'approved' | 'rejected'
+  }> = []
+  let isPermissionAuthorized = false
   const sessionId = 'sess-approval-redaction-1'
   const originTarget: ChannelTarget = Object.freeze({
     platform: 'onebot',
@@ -171,10 +323,10 @@ async function mountApprovalServices(ctx: Context): Promise<ApprovalHarness> {
       return []
     }
     async check() {
-      return false
+      return isPermissionAuthorized
     }
     async checkAll() {
-      return false
+      return isPermissionAuthorized
     }
   }
   class MockAgentService extends Service {
@@ -188,8 +340,12 @@ async function mountApprovalServices(ctx: Context): Promise<ApprovalHarness> {
     async getApproval() {
       return null
     }
-    async resolveApproval() {
-      return { approvalId: 'noop', status: 'already_resolved_or_expired' as const }
+    async resolveApproval(input: {
+      readonly approvalId: string
+      readonly decision: 'approved' | 'rejected'
+    }) {
+      resolvedCalls.push({ approvalId: input.approvalId, decision: input.decision })
+      return { approvalId: input.approvalId, status: 'already_resolved_or_expired' as const }
     }
   }
 
@@ -208,7 +364,18 @@ async function mountApprovalServices(ctx: Context): Promise<ApprovalHarness> {
     }
   }
   activeDisposers.push(disposeAll)
-  return { ctx, sentMessages, originTarget, adminDmTarget, sessionId, disposeAll }
+  return {
+    ctx,
+    sentMessages,
+    resolvedCalls,
+    originTarget,
+    adminDmTarget,
+    sessionId,
+    setAuthorizePermissions(isAuthorized: boolean) {
+      isPermissionAuthorized = isAuthorized
+    },
+    disposeAll,
+  }
 }
 
 function buildSensitiveApprovalRequest(
@@ -376,5 +543,330 @@ describe('ApprovalRouter & BotAgentFusionService approval card redaction', () =>
     expect(cardText).not.toContain(DB_URL_CREDENTIAL)
     expect(cardText).toContain('[REDACTED]')
     expect(cardText).toContain('Bearer ***')
+  })
+
+  it('resolves tracked cards via O(1) index across guildId-less fallback and rejects spoofed guilds', async () => {
+    const root = createRootContext()
+    const harness = await mountApprovalServices(root)
+    harness.setAuthorizePermissions(true)
+    const rateLimiter = createChannelRateLimiter({
+      minIntervalMsPerChannel: RATE_INTERVAL_MS,
+      burstSize: BULK_RATE_BURST_SIZE,
+    })
+    const fallbackRouter = createApprovalRouter({
+      ctx: root,
+      rateLimiter,
+      now: () => BASE_TIME_MS,
+    })
+    activeDisposers.push(async () => {
+      fallbackRouter.dispose()
+      rateLimiter.clear()
+    })
+
+    const fallbackReq = buildSensitiveApprovalRequest(harness.sessionId, 'appr-index-fallback')
+    root.events.emit(AgentEventName.APPROVAL_REQUESTED, fallbackReq)
+    await fallbackRouter.flushPendingTasks()
+    const fallbackCard = fallbackRouter.getDispatchedCards(fallbackReq.approvalId)[0]
+    expect(fallbackCard?.target.guildId).toBeUndefined()
+
+    const isFallbackHandled = await fallbackRouter.tryHandleTextReplyApproval(
+      createQuotedReplySession({
+        target: harness.originTarget,
+        quoteMessageId: fallbackCard?.messageId ?? '',
+        text: '批准',
+        messageId: 'reply-fallback-1',
+      }),
+    )
+    expect(isFallbackHandled).toBe(true)
+    expect(harness.resolvedCalls.at(-1)).toEqual({
+      approvalId: fallbackReq.approvalId,
+      decision: 'approved',
+    })
+    fallbackRouter.dispose()
+  })
+
+  it('matches explicit guild targets in O(1) card index while rejecting cross-guild spoofing', async () => {
+    const root = createRootContext()
+    const harness = await mountApprovalServices(root)
+    harness.setAuthorizePermissions(true)
+    const rateLimiter = createChannelRateLimiter({
+      minIntervalMsPerChannel: RATE_INTERVAL_MS,
+      burstSize: BULK_RATE_BURST_SIZE,
+    })
+    const guildRouter = createApprovalRouter({
+      ctx: root,
+      rateLimiter,
+      resolveSessionTarget: () => harness.originTarget,
+      now: () => BASE_TIME_MS,
+    })
+    activeDisposers.push(async () => {
+      guildRouter.dispose()
+      rateLimiter.clear()
+    })
+
+    const guildReq = buildSensitiveApprovalRequest(harness.sessionId, 'appr-index-guild')
+    root.events.emit(AgentEventName.APPROVAL_REQUESTED, guildReq)
+    await guildRouter.flushPendingTasks()
+    const guildCard = guildRouter.getDispatchedCards(guildReq.approvalId)[0]
+    expect(guildCard?.target.guildId).toBe(harness.originTarget.guildId)
+
+    const isSpoofedHandled = await guildRouter.tryHandleTextReplyApproval(
+      createQuotedReplySession({
+        target: { ...harness.originTarget, guildId: 'group-spoofed' },
+        quoteMessageId: guildCard?.messageId ?? '',
+        text: '批准',
+        messageId: 'reply-spoof-1',
+      }),
+    )
+    expect(isSpoofedHandled).toBe(false)
+
+    const isValidHandled = await guildRouter.tryHandleTextReplyApproval(
+      createQuotedReplySession({
+        target: harness.originTarget,
+        quoteMessageId: guildCard?.messageId ?? '',
+        text: '拒绝',
+        messageId: 'reply-valid-1',
+      }),
+    )
+    expect(isValidHandled).toBe(true)
+    expect(harness.resolvedCalls.at(-1)).toEqual({
+      approvalId: guildReq.approvalId,
+      decision: 'rejected',
+    })
+  })
+
+  it('cleans terminal dispatch maps immediately and purges card index when resolved history evicts', async () => {
+    const root = createRootContext()
+    const harness = await mountApprovalServices(root)
+    harness.setAuthorizePermissions(true)
+    let nowMs = BASE_TIME_MS
+    const rateLimiter = createChannelRateLimiter({
+      minIntervalMsPerChannel: RATE_INTERVAL_MS,
+      burstSize: BULK_RATE_BURST_SIZE,
+    })
+    const router = createApprovalRouter({
+      ctx: root,
+      rateLimiter,
+      config: { notifyMode: ApprovalNotifyMode.BOTH, adminDedupWindowMs: ADMIN_DEDUP_WINDOW_MS },
+      resolveSessionTarget: () => harness.originTarget,
+      resolveAdminTargets: () => [
+        Object.freeze({ adminUserId: 'admin-1', target: harness.adminDmTarget }),
+      ],
+      now: () => nowMs,
+    })
+    activeDisposers.push(async () => {
+      router.dispose()
+      rateLimiter.clear()
+    })
+
+    let firstMsgId = ''
+    let lastMsgId = ''
+    for (let idx = 1; idx <= RESOLVED_OVERFLOW_COUNT; idx += 1) {
+      nowMs += WINDOW_EXPIRED_STEP_MS
+      const req = buildSensitiveApprovalRequest(harness.sessionId, `appr-res-${String(idx)}`)
+      root.events.emit(AgentEventName.APPROVAL_REQUESTED, req)
+      await router.flushPendingTasks()
+      const channelCard = router
+        .getDispatchedCards(req.approvalId)
+        .find((c) => c.kind === 'channel')
+      if (idx === EVICTED_RESOLVED_INDEX) firstMsgId = channelCard?.messageId ?? ''
+      if (idx === RETAINED_RESOLVED_INDEX) lastMsgId = channelCard?.messageId ?? ''
+      root.events.emit(AgentEventName.APPROVAL_RESOLVED, buildResolvedApprovalEvent(req, nowMs + 1))
+      await router.flushPendingTasks()
+    }
+
+    const internal = readInternalRouterState(router)
+    expect(internal.originTargetByApproval.size).toBe(0)
+    expect(internal.dispatchedChannelKeys.size).toBe(0)
+    expect(internal.notifiedAdminApprovalKeys.size).toBe(0)
+    expect(internal.resolvedEventsByApproval.size).toBe(MAX_RESOLVED_CAPACITY)
+    expect(internal.dispatchedByApproval.size).toBe(MAX_RESOLVED_CAPACITY)
+    expect(internal.syncRecordsByApproval.size).toBe(MAX_RESOLVED_CAPACITY)
+    expect(internal.syncedCardKeys.size).toBe(MAX_RESOLVED_CAPACITY)
+    expect(router.getDispatchedCards(`appr-res-${String(EVICTED_RESOLVED_INDEX)}`)).toHaveLength(0)
+    expect(router.getSyncRecords(`appr-res-${String(RETAINED_RESOLVED_INDEX)}`)).toHaveLength(2)
+
+    const isEvictedHandled = await router.tryHandleTextReplyApproval(
+      createQuotedReplySession({
+        target: harness.originTarget,
+        quoteMessageId: firstMsgId,
+        text: '批准',
+        messageId: 'reply-evicted-res',
+      }),
+    )
+    const isRetainedHandled = await router.tryHandleTextReplyApproval(
+      createQuotedReplySession({
+        target: harness.originTarget,
+        quoteMessageId: lastMsgId,
+        text: '批准',
+        messageId: 'reply-retained-res',
+      }),
+    )
+    expect(isEvictedHandled).toBe(false)
+    expect(isRetainedHandled).toBe(true)
+  })
+
+  it('bounds all pending maps at LRU capacity 512 and deletes evicted cards from O(1) index', async () => {
+    const root = createRootContext()
+    const harness = await mountApprovalServices(root)
+    harness.setAuthorizePermissions(true)
+    const rateLimiter = createChannelRateLimiter({
+      minIntervalMsPerChannel: RATE_INTERVAL_MS,
+      burstSize: BULK_RATE_BURST_SIZE,
+    })
+    const router = createApprovalRouter({
+      ctx: root,
+      rateLimiter,
+      config: { notifyMode: ApprovalNotifyMode.CHANNEL_CARD },
+      resolveSessionTarget: () => harness.originTarget,
+      now: () => BASE_TIME_MS,
+    })
+    activeDisposers.push(async () => {
+      router.dispose()
+      rateLimiter.clear()
+    })
+
+    let firstPendingMsgId = ''
+    let lastPendingMsgId = ''
+    for (let idx = 1; idx <= PENDING_OVERFLOW_COUNT; idx += 1) {
+      const req = buildSensitiveApprovalRequest(harness.sessionId, `appr-pend-${String(idx)}`)
+      root.events.emit(AgentEventName.APPROVAL_REQUESTED, req)
+      await router.flushPendingTasks()
+      const card = router.getDispatchedCards(req.approvalId)[0]
+      if (idx === EVICTED_PENDING_INDEX) firstPendingMsgId = card?.messageId ?? ''
+      if (idx === RETAINED_PENDING_INDEX) lastPendingMsgId = card?.messageId ?? ''
+    }
+
+    const internal = readInternalRouterState(router)
+    expect(internal.trackedApprovals.size).toBe(MAX_APPROVAL_CAPACITY)
+    expect(internal.dispatchedByApproval.size).toBe(MAX_APPROVAL_CAPACITY)
+    expect(internal.originTargetByApproval.size).toBe(MAX_APPROVAL_CAPACITY)
+    expect(internal.dispatchedChannelKeys.size).toBe(MAX_APPROVAL_CAPACITY)
+    expect(internal.cardByMessageKey.size).toBe(MAX_APPROVAL_CAPACITY)
+    expect(router.getDispatchedCards(`appr-pend-${String(EVICTED_PENDING_INDEX)}`)).toHaveLength(0)
+
+    const isEvictedHandled = await router.tryHandleTextReplyApproval(
+      createQuotedReplySession({
+        target: harness.originTarget,
+        quoteMessageId: firstPendingMsgId,
+        text: '批准',
+        messageId: 'reply-evicted-pend',
+      }),
+    )
+    const isRetainedHandled = await router.tryHandleTextReplyApproval(
+      createQuotedReplySession({
+        target: harness.originTarget,
+        quoteMessageId: lastPendingMsgId,
+        text: '批准',
+        messageId: 'reply-retained-pend',
+      }),
+    )
+    expect(isEvictedHandled).toBe(false)
+    expect(isRetainedHandled).toBe(true)
+  })
+
+  it('prunes expired adminWindowLastSentAt entries on write and terminal cleanup while bounding bursts', async () => {
+    const root = createRootContext()
+    const harness = await mountApprovalServices(root)
+    let nowMs = BASE_TIME_MS
+    let activeChannelNum = 0
+    const rateLimiter = createChannelRateLimiter({
+      minIntervalMsPerChannel: RATE_INTERVAL_MS,
+      burstSize: BULK_RATE_BURST_SIZE,
+    })
+    const router = createApprovalRouter({
+      ctx: root,
+      rateLimiter,
+      config: {
+        notifyMode: ApprovalNotifyMode.ADMIN_DM,
+        adminDedupWindowMs: ADMIN_DEDUP_WINDOW_MS,
+      },
+      resolveSessionTarget: () =>
+        Object.freeze({
+          platform: 'onebot',
+          botId: 'bot-1',
+          channelId: `group-win-${String(activeChannelNum)}`,
+          guildId: `group-win-${String(activeChannelNum)}`,
+          isDirect: false,
+        }),
+      resolveAdminTargets: () => [
+        Object.freeze({ adminUserId: 'admin-1', target: harness.adminDmTarget }),
+      ],
+      now: () => nowMs,
+    })
+    activeDisposers.push(async () => {
+      router.dispose()
+      rateLimiter.clear()
+    })
+
+    for (let idx = 1; idx <= WINDOW_OVERFLOW_COUNT; idx += 1) {
+      activeChannelNum = idx
+      root.events.emit(
+        AgentEventName.APPROVAL_REQUESTED,
+        buildSensitiveApprovalRequest(harness.sessionId, `appr-win-${String(idx)}`),
+      )
+      await router.flushPendingTasks()
+    }
+    const internal = readInternalRouterState(router)
+    expect(internal.adminWindowLastSentAt.size).toBe(MAX_APPROVAL_CAPACITY)
+
+    const sentBeforeDup = harness.sentMessages.length
+    nowMs += WINDOW_HALF_STEP_MS
+    const dupReq = buildSensitiveApprovalRequest(harness.sessionId, 'appr-win-dup')
+    root.events.emit(AgentEventName.APPROVAL_REQUESTED, dupReq)
+    await router.flushPendingTasks()
+    expect(harness.sentMessages).toHaveLength(sentBeforeDup)
+
+    nowMs += WINDOW_EXPIRED_STEP_MS
+    root.events.emit(AgentEventName.APPROVAL_RESOLVED, buildResolvedApprovalEvent(dupReq, nowMs))
+    await router.flushPendingTasks()
+    expect(internal.adminWindowLastSentAt.size).toBe(0)
+  })
+
+  it('evicts resolved approvals ahead of active pending approvals when total capacity exceeds 512', async () => {
+    const root = createRootContext()
+    const harness = await mountApprovalServices(root)
+    const rateLimiter = createChannelRateLimiter({
+      minIntervalMsPerChannel: RATE_INTERVAL_MS,
+      burstSize: BULK_RATE_BURST_SIZE,
+    })
+    const mixedRouter = createApprovalRouter({
+      ctx: root,
+      rateLimiter,
+      config: { notifyMode: ApprovalNotifyMode.CHANNEL_CARD },
+      resolveSessionTarget: () => harness.originTarget,
+      now: () => BASE_TIME_MS,
+    })
+    activeDisposers.push(async () => {
+      mixedRouter.dispose()
+      rateLimiter.clear()
+    })
+
+    for (let idx = 1; idx <= MIXED_RESOLVED_COUNT; idx += 1) {
+      const req = buildSensitiveApprovalRequest(harness.sessionId, `mix-res-${String(idx)}`)
+      root.events.emit(AgentEventName.APPROVAL_REQUESTED, req)
+      await mixedRouter.flushPendingTasks()
+      root.events.emit(AgentEventName.APPROVAL_RESOLVED, buildResolvedApprovalEvent(req))
+      await mixedRouter.flushPendingTasks()
+    }
+    for (let idx = 1; idx <= MIXED_PENDING_COUNT; idx += 1) {
+      const req = buildSensitiveApprovalRequest(harness.sessionId, `mix-pend-${String(idx)}`)
+      root.events.emit(AgentEventName.APPROVAL_REQUESTED, req)
+      await mixedRouter.flushPendingTasks()
+    }
+    for (let idx = 1; idx <= MIXED_EXTRA_PENDING_COUNT; idx += 1) {
+      const req = buildSensitiveApprovalRequest(harness.sessionId, `mix-extra-${String(idx)}`)
+      root.events.emit(AgentEventName.APPROVAL_REQUESTED, req)
+      await mixedRouter.flushPendingTasks()
+    }
+
+    const mixedInternal = readInternalRouterState(mixedRouter)
+    expect(mixedInternal.trackedApprovals.size).toBe(MAX_APPROVAL_CAPACITY)
+    expect(mixedInternal.resolvedEventsByApproval.size).toBe(0)
+    expect(mixedRouter.getDispatchedCards('mix-pend-1')).toHaveLength(1)
+    expect(mixedRouter.getDispatchedCards('mix-res-1')).toHaveLength(0)
+    expect(mixedRouter.getDispatchedCards(`mix-res-${String(MIXED_RESOLVED_COUNT)}`)).toHaveLength(
+      0,
+    )
   })
 })

@@ -60,6 +60,7 @@ import {
   AgentEventName,
   type AgentLoopConfig,
   type AgentStepContext,
+  type AgentTurnDeltaEvent,
   type AgentTurnEndEvent,
   type AgentTurnStartEvent,
   type AgentTurnStoppingContext,
@@ -995,7 +996,7 @@ export class TurnMachine {
 
     try {
       const iterable = await raceWithAbortSignal(this.options.llm.stream(request), combinedSignal)
-      await this.drainModelChunks(iterable, state, combinedSignal, coordinator)
+      await this.drainModelChunks(iterable, state, combinedSignal, coordinator, stepCtx.stepId)
       combinedSignal.throwIfAborted()
       return state
     } catch (error: unknown) {
@@ -1011,6 +1012,7 @@ export class TurnMachine {
     state: StreamCollectionState,
     signal: AbortSignal,
     coordinator: StreamingToolCoordinator | null,
+    stepId: string,
   ): Promise<void> {
     const iterator = iterable[Symbol.asyncIterator]()
     try {
@@ -1023,6 +1025,9 @@ export class TurnMachine {
           this.setPhase(TurnPhase.STREAMING)
         }
         applyChunkToCollection(nextChunk.value, state)
+        if (nextChunk.value.type === 'text_delta' && nextChunk.value.text.length > 0) {
+          this.emitTurnDelta(stepId, nextChunk.value)
+        }
         coordinator?.onChunk(nextChunk.value)
       }
     } finally {
@@ -1437,6 +1442,25 @@ export class TurnMachine {
       this.options.ctx
         .logger(LOOP_LOGGER_SCOPE)
         .warn({ err: error, turnId: this.options.turnId }, 'agent/turn-start observer failed')
+    }
+  }
+
+  private emitTurnDelta(stepId: string, chunk: LlmStreamChunk): void {
+    const event: AgentTurnDeltaEvent = Object.freeze({
+      sessionId: this.options.sessionId,
+      turnId: this.options.turnId,
+      stepId,
+      chunk,
+    })
+    try {
+      this.options.ctx.emit(AgentEventName.TURN_DELTA, event)
+    } catch (error: unknown) {
+      this.options.ctx
+        .logger(LOOP_LOGGER_SCOPE)
+        .warn(
+          { err: error, turnId: this.options.turnId, stepId },
+          'agent/turn-delta observer failed',
+        )
     }
   }
 

@@ -129,9 +129,21 @@ const CHANNEL_PROFILE_KEY_DELIMITER = ':'
 const ANONYMOUS_ACTOR_PREFIX = 'anon:'
 const MEMORY_CONTEXT_OPEN_TAG = '<memory-context>'
 const STREAM_DRAIN_TIMEOUT_MS = 3_000
+const MAX_TRACKED_SESSIONS = 1_024
 const DEFAULT_BUSY_NOTICE_TEXT = '当前会话正在处理上一条请求，请稍后再试。'
+const DEFAULT_BUSY_NOTICE_EN_TEXT =
+  'This conversation is currently processing your previous request. Please try again shortly.'
 const BUSY_NOTICE_I18N_KEY = 'fusion.busyNotice'
 const I18N_SERVICE_KEY = 'i18n' as const
+const FUSION_DEFAULT_I18N_DICTS: Readonly<Record<string, Readonly<Record<string, unknown>>>> =
+  Object.freeze({
+    zh: Object.freeze({
+      fusion: Object.freeze({ busyNotice: DEFAULT_BUSY_NOTICE_TEXT }),
+    }),
+    en: Object.freeze({
+      fusion: Object.freeze({ busyNotice: DEFAULT_BUSY_NOTICE_EN_TEXT }),
+    }),
+  })
 const BLOCKED_LEVEL_ID = 'blocked'
 const HTTP_STATUS_SERVICE_UNAVAILABLE = 503
 const NICKNAME_SEPARATOR_PATTERN = /^[\s,，:：]+/
@@ -215,6 +227,7 @@ interface PendingFusionMessage {
 }
 
 interface I18nOptionalService {
+  define?(locale: string, dict: Readonly<Record<string, unknown>>): Disposable
   t(key: string, params?: Readonly<Record<string, unknown>>, locale?: string): string
 }
 
@@ -405,6 +418,8 @@ export class BotAgentFusionService extends Service implements BotAgentFusionApi 
   private coalescer: MessageCoalescer<PendingFusionMessage> | null = null
   private approvalRouter: ApprovalRouter | null = null
   private commandBridge: CommandToolBridge | null = null
+  private registeredI18nService: I18nOptionalService | null = null
+  private readonly i18nDisposers: Disposable[] = []
   private isFusionActive = false
 
   /**
@@ -651,12 +666,19 @@ export class BotAgentFusionService extends Service implements BotAgentFusionApi 
     )
 
     this.syncCommandBridge()
+    this.syncDefaultI18nDictionaries()
     const offServiceWatch = this.serviceCtx.on(INTERNAL_SERVICE_EVENT, (serviceName: unknown) => {
       if (serviceName === COMMANDS_SERVICE_KEY) {
         this.syncCommandBridge()
+      } else if (serviceName === I18N_SERVICE_KEY) {
+        this.syncDefaultI18nDictionaries()
       }
     })
-    disposers.push(offServiceWatch, () => this.disposeCommandBridge())
+    disposers.push(
+      offServiceWatch,
+      () => this.disposeI18nDictionaries(),
+      () => this.disposeCommandBridge(),
+    )
 
     return () => {
       for (const dispose of disposers.splice(0).reverse()) {
@@ -678,7 +700,7 @@ export class BotAgentFusionService extends Service implements BotAgentFusionApi 
       ctx: this.serviceCtx,
       commands,
       onSessionTargetResolved: (sessionId, target) => {
-        this.sessionTargets.set(sessionId, target)
+        this.recordSessionTarget(sessionId, target)
       },
       now: this.now,
     })
@@ -687,6 +709,29 @@ export class BotAgentFusionService extends Service implements BotAgentFusionApi 
   private disposeCommandBridge(): void {
     this.commandBridge?.dispose()
     this.commandBridge = null
+  }
+
+  private syncDefaultI18nDictionaries(): void {
+    const i18n = this.serviceCtx.get(I18N_SERVICE_KEY, true) as I18nOptionalService | undefined
+    if (!this.isFusionActive || i18n === undefined || typeof i18n.define !== 'function') {
+      this.disposeI18nDictionaries()
+      return
+    }
+    if (this.registeredI18nService === i18n) {
+      return
+    }
+    this.disposeI18nDictionaries()
+    this.registeredI18nService = i18n
+    for (const [locale, dictionary] of Object.entries(FUSION_DEFAULT_I18N_DICTS)) {
+      this.i18nDisposers.push(i18n.define(locale, dictionary))
+    }
+  }
+
+  private disposeI18nDictionaries(): void {
+    this.registeredI18nService = null
+    for (const dispose of this.i18nDisposers.splice(0).reverse()) {
+      dispose()
+    }
   }
 
   private requireCommandBridge(): CommandToolBridge {
@@ -929,7 +974,7 @@ export class BotAgentFusionService extends Service implements BotAgentFusionApi 
     if (latest === undefined) return
 
     const sessionRecord = await this.resolveOrCreateAgentSession(conversationKey, latest)
-    this.sessionTargets.set(sessionRecord.id, latest.target)
+    this.recordSessionTarget(sessionRecord.id, latest.target)
     this.ensureSessionProjector(sessionRecord.id, latest.target)
 
     const activeTurn = this.serviceCtx.agent.getActiveTurn(sessionRecord.id)
@@ -988,7 +1033,7 @@ export class BotAgentFusionService extends Service implements BotAgentFusionApi 
     return this.sessionLocks.runExclusive(conversationKey, async () => {
       const existing = await this.serviceCtx.agent.findLatestSession(conversationKey)
       if (existing !== null) return existing
-      return this.serviceCtx.agent.createSession({
+      const sessionInput = {
         conversationKey,
         platform: latest.target.platform,
         botId: latest.target.botId,
@@ -996,7 +1041,15 @@ export class BotAgentFusionService extends Service implements BotAgentFusionApi 
         threadId: latest.resolvedKey.threadId,
         ownerUserId: latest.principalRef.userId,
         modelId: latest.profile.modelId,
-      })
+      }
+      const forkFromKey = latest.resolvedKey.shouldForkFromKey
+      if (forkFromKey !== undefined && latest.profile.autoForkOnQuote) {
+        const parentSession = await this.serviceCtx.agent.findLatestSession(forkFromKey)
+        if (parentSession !== null) {
+          return this.serviceCtx.agent.forkSession(parentSession.id, sessionInput)
+        }
+      }
+      return this.serviceCtx.agent.createSession(sessionInput)
     })
   }
 
@@ -1021,6 +1074,8 @@ export class BotAgentFusionService extends Service implements BotAgentFusionApi 
     const capabilities = this.resolveCapabilities(target)
     const existing = this.projectors.get(sessionId)
     if (existing !== undefined) {
+      this.projectors.delete(sessionId)
+      this.projectors.set(sessionId, existing)
       existing.projector.updateRoute(target, capabilities)
       return
     }
@@ -1047,6 +1102,41 @@ export class BotAgentFusionService extends Service implements BotAgentFusionApi 
     })
     const dispose = this.streamHub.subscribe(sessionId, projector)
     this.projectors.set(sessionId, { projector, dispose })
+    this.evictIdleProjectors(sessionId)
+  }
+
+  private recordSessionTarget(sessionId: string, target: ChannelTarget): void {
+    this.sessionTargets.delete(sessionId)
+    this.sessionTargets.set(sessionId, target)
+    this.evictIdleSessionTargets(sessionId)
+  }
+
+  private isSessionActive(sessionId: string): boolean {
+    return this.serviceCtx.agent.getActiveTurn(sessionId) !== null
+  }
+
+  private evictIdleProjectors(protectedSessionId: string): void {
+    if (this.projectors.size <= MAX_TRACKED_SESSIONS) return
+    for (const [candidateSessionId, entry] of this.projectors) {
+      if (this.projectors.size <= MAX_TRACKED_SESSIONS) break
+      if (candidateSessionId === protectedSessionId || this.isSessionActive(candidateSessionId)) {
+        continue
+      }
+      this.projectors.delete(candidateSessionId)
+      entry.dispose()
+      this.sessionTargets.delete(candidateSessionId)
+    }
+  }
+
+  private evictIdleSessionTargets(protectedSessionId: string): void {
+    if (this.sessionTargets.size <= MAX_TRACKED_SESSIONS) return
+    for (const candidateSessionId of this.sessionTargets.keys()) {
+      if (this.sessionTargets.size <= MAX_TRACKED_SESSIONS) break
+      if (candidateSessionId === protectedSessionId || this.isSessionActive(candidateSessionId)) {
+        continue
+      }
+      this.sessionTargets.delete(candidateSessionId)
+    }
   }
 
   private resolveCapabilities(target: ChannelTarget): BotCapabilities {

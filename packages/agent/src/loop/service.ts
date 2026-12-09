@@ -90,6 +90,7 @@ import {
   type AgentExecutionBackend,
   createInProcessAgentBackend,
   createSubagentManager,
+  extractCompletedTurnPrefix,
   type SubagentForkInput,
   type SubagentHandle,
   type SubagentManager,
@@ -100,6 +101,7 @@ import {
   SubagentRunStatus,
   type SubagentSpawnInput,
   type SubagentsConfig,
+  seedForkedSessionEvents,
 } from '../subagents/index.ts'
 import {
   type ApprovalBroker,
@@ -829,6 +831,49 @@ export class AgentService extends Service implements AgentServiceApi {
     const { appender } = this.requireActiveRuntime()
     const modelId = input.modelId ?? this.readLoopConfig().defaultModel
     return appender.createSession({ ...input, modelId })
+  }
+
+  /**
+   * Fork a new persisted Agent session seeded with the completed-turn model-visible prefix
+   * of `sourceSessionId` and linked via `parentSessionId = sourceSessionId`.
+   *
+   * Copies only closed turns (starting from the latest visible compaction `replace` anchor)
+   * with guaranteed closed `tool.call`/`tool.result` pairing, without mutating the source session.
+   *
+   * @param sourceSessionId - Parent `agent_sessions.id` whose completed history prefix is copied.
+   * @param input - Routing metadata and optional model override for the new forked session.
+   * @returns Frozen {@link AgentSessionRecord} reflecting the newly seeded forked session.
+   */
+  async forkSession(
+    sourceSessionId: string,
+    input: CreateAgentSessionInput,
+  ): Promise<AgentSessionRecord> {
+    const { appender } = this.requireActiveRuntime()
+    const sourceSession = await appender.getSession(sourceSessionId)
+    if (!sourceSession) {
+      throw new ElysiaError({
+        code: SessionErrorCode.SESSION_NOT_FOUND,
+        domain: ErrorDomain.AGENT,
+        message: `Agent session "${sourceSessionId}" does not exist`,
+        httpStatus: HTTP_STATUS_NOT_FOUND,
+        retryable: false,
+        details: { sessionId: sourceSessionId },
+      })
+    }
+
+    const sourceEvents = await appender.loadEventsFromLatestReplace(sourceSession.id)
+    const prefix = extractCompletedTurnPrefix(sourceEvents)
+    const modelId = input.modelId ?? sourceSession.modelId
+    const created = await appender.createSession({
+      ...input,
+      modelId,
+      parentSessionId: sourceSession.id,
+    })
+    if (prefix.events.length === 0) {
+      return created
+    }
+    await seedForkedSessionEvents(appender, created.id, prefix.events)
+    return (await appender.getSession(created.id)) ?? created
   }
 
   /**
