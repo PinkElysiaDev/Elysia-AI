@@ -1,21 +1,7 @@
-import {
-  assertPluginSqlAllowed,
-  DatabaseService,
-  DbDialect,
-  SQLITE_MEMORY_PATH,
-} from '@elysia-ai/database'
-import {
-  type ConfigService,
-  type ConfigSnapshot,
-  type Context,
-  createKernel,
-  ElysiaRootConfigSchema,
-  type KernelHandle,
-  RootChildGroup,
-  Service,
-} from '@elysia-ai/kernel'
+import { assertPluginSqlAllowed, DatabaseService, DbDialect } from '@elysia-ai/database'
+import { createKernel, type KernelHandle, RootChildGroup } from '@elysia-ai/kernel'
 import { sql } from 'kysely'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   appendBililiveEventLog,
   asBililiveDb,
@@ -33,14 +19,22 @@ import {
   pruneExpiredEventLogs,
   recoverOrphanedSessions,
 } from '../src/index.ts'
+import { SILENT_LOG_DESTINATION, StubBililiveConfigService } from './test-helpers.ts'
 
-const SILENT_LOG_DESTINATION = { write: (): void => {} }
 const NOW_MS = 1_735_000_000_000
 const ONE_HOUR_MS = 60 * 60 * 1_000
 const TEN_MINUTES_MS = 10 * 60 * 1_000
 const MS_PER_DAY = 24 * 60 * 60 * 1_000
 const RETENTION_DAYS = 30
 const BATCH_DANMAKU_COUNT = 25
+const BURST_THROTTLE_COUNT = 20
+const THROTTLE_FLUSH_INTERVAL_MS = 2_000
+const THROTTLE_PRE_TICK_MS = THROTTLE_FLUSH_INTERVAL_MS - 1
+const THROTTLE_STEP_MS = 10
+const RETRY_EVENT_OFFSET_MS = 5_000
+const RETRY_DANMAKU_DELTA = 2
+const INITIAL_SESSION_PEAK_ONLINE = 10
+const PEAK_ONLINE_BURST = 350
 const GIFT_PRICE_FEN = 500
 const SC_PRICE_FEN = 3_000
 const GUARD_PRICE_FEN = 19_800
@@ -54,57 +48,12 @@ const EXPECTED_PLUGIN_INDEX_NAMES = [
   'idx_bililive__viewer_room_user',
 ] as const
 
-class StubDbConfigService extends Service implements ConfigService {
-  static readonly provide = 'config' as const
-  private readonly snapshot: ConfigSnapshot
-
-  constructor(ctx: Context) {
-    super(ctx, StubDbConfigService.provide)
-    this.snapshot = Object.freeze({
-      rev: 1,
-      snapshotHash: 'migrations-test',
-      loadedAt: Date.now(),
-      data: ElysiaRootConfigSchema.parse({
-        runtime: { log: { level: 'error' } },
-        database: { dialect: 'sqlite', url: SQLITE_MEMORY_PATH, pool: { max: 1 } },
-      }),
-    })
-  }
-
-  getSnapshot(): ConfigSnapshot {
-    return this.snapshot
-  }
-  getMaskedSnapshot() {
-    return { rev: 1, snapshotHash: 'migrations-test', rawJsonc: '{}', data: {} }
-  }
-  getSecret(): string | undefined {
-    return undefined
-  }
-  async setSecret(): Promise<void> {}
-  async deleteSecret(): Promise<boolean> {
-    return false
-  }
-  listSecretKeys(): readonly string[] {
-    return []
-  }
-  validate() {
-    return { ok: true, issues: [] }
-  }
-  async patch(): Promise<never> {
-    throw new Error('not implemented')
-  }
-  async reloadFromDisk(): Promise<never> {
-    throw new Error('not implemented')
-  }
-  watch() {
-    return () => {}
-  }
-}
-
 describe('plugin:bililive isolated migrations, constraints, session recovery, and 2s stats batcher', () => {
   let kernel: KernelHandle | null = null
 
   afterEach(async () => {
+    vi.useRealTimers()
+    vi.restoreAllMocks()
     if (kernel !== null) {
       await kernel.shutdown()
       kernel = null
@@ -113,7 +62,7 @@ describe('plugin:bililive isolated migrations, constraints, session recovery, an
 
   it('creates all 3 double-underscore tables, 7 indexes, zero cross-domain FKs, and valid PostgreSQL DDL', async () => {
     kernel = createKernel({ rootDir: process.cwd(), logDestination: SILENT_LOG_DESTINATION })
-    await kernel.mountRootChild(RootChildGroup.CONTROL_PLANE, StubDbConfigService)
+    await kernel.mountRootChild(RootChildGroup.CONTROL_PLANE, StubBililiveConfigService)
     await kernel.mountRootChild(RootChildGroup.DATABASE, DatabaseService)
 
     const firstReport = await kernel.root.db.registerPluginMigrations(
@@ -167,7 +116,7 @@ describe('plugin:bililive isolated migrations, constraints, session recovery, an
 
   it('enforces single active session per room, idempotent dedupe_key replay, orphaned session recovery, and retention pruning', async () => {
     kernel = createKernel({ rootDir: process.cwd(), logDestination: SILENT_LOG_DESTINATION })
-    await kernel.mountRootChild(RootChildGroup.CONTROL_PLANE, StubDbConfigService)
+    await kernel.mountRootChild(RootChildGroup.CONTROL_PLANE, StubBililiveConfigService)
     await kernel.mountRootChild(RootChildGroup.DATABASE, DatabaseService)
     await kernel.root.db.registerPluginMigrations(BILILIVE_PLUGIN_SHORT_NAME, BILILIVE_MIGRATIONS)
 
@@ -286,7 +235,7 @@ describe('plugin:bililive isolated migrations, constraints, session recovery, an
 
   it('assigns monotonic viewer #no and coalesces high-frequency viewer_stats via BililiveStatsBatcher', async () => {
     kernel = createKernel({ rootDir: process.cwd(), logDestination: SILENT_LOG_DESTINATION })
-    await kernel.mountRootChild(RootChildGroup.CONTROL_PLANE, StubDbConfigService)
+    await kernel.mountRootChild(RootChildGroup.CONTROL_PLANE, StubBililiveConfigService)
     await kernel.mountRootChild(RootChildGroup.DATABASE, DatabaseService)
     await kernel.root.db.registerPluginMigrations(BILILIVE_PLUGIN_SHORT_NAME, BILILIVE_MIGRATIONS)
 
@@ -393,7 +342,7 @@ describe('plugin:bililive isolated migrations, constraints, session recovery, an
     expect(mergeTopGuardLevel(0, 0)).toBe(0)
 
     kernel = createKernel({ rootDir: process.cwd(), logDestination: SILENT_LOG_DESTINATION })
-    await kernel.mountRootChild(RootChildGroup.CONTROL_PLANE, StubDbConfigService)
+    await kernel.mountRootChild(RootChildGroup.CONTROL_PLANE, StubBililiveConfigService)
     await kernel.mountRootChild(RootChildGroup.DATABASE, DatabaseService)
     await kernel.root.db.registerPluginMigrations(BILILIVE_PLUGIN_SHORT_NAME, BILILIVE_MIGRATIONS)
 
@@ -478,5 +427,159 @@ describe('plugin:bililive isolated migrations, constraints, session recovery, an
       .where('user_id', '=', 'upgrade-fan')
       .executeTakeFirstOrThrow()
     expect(afterDbUpgrade).toEqual({ guard_level: 2, top_guard_level: 2 })
+  })
+
+  it('coalesces 20 burst danmaku, event logs, and session updates into a single 2s throttled transaction and requeues on failure', async () => {
+    kernel = createKernel({ rootDir: process.cwd(), logDestination: SILENT_LOG_DESTINATION })
+    await kernel.mountRootChild(RootChildGroup.CONTROL_PLANE, StubBililiveConfigService)
+    await kernel.mountRootChild(RootChildGroup.DATABASE, DatabaseService)
+    await kernel.root.db.registerPluginMigrations(BILILIVE_PLUGIN_SHORT_NAME, BILILIVE_MIGRATIONS)
+
+    const db = asBililiveDb(kernel.root.db.kysely)
+    await db
+      .insertInto('bililive__sessions')
+      .values({
+        id: 'sess-throttle-1',
+        room_id: '10001',
+        started_at: NOW_MS,
+        ended_at: null,
+        title: 'Throttle Test',
+        area_name: 'Virtual',
+        first_event_at: null,
+        last_event_at: null,
+        peak_online: INITIAL_SESSION_PEAK_ONLINE,
+        stats_json: '{}',
+        close_reason: null,
+      })
+      .execute()
+
+    vi.useFakeTimers()
+    const txSpy = vi.spyOn(kernel.root.db, 'transaction')
+    const batcher = new BililiveStatsBatcher({
+      db: kernel.root.db,
+      flushIntervalMs: THROTTLE_FLUSH_INTERVAL_MS,
+    })
+    batcher.start()
+
+    for (let i = 0; i < BURST_THROTTLE_COUNT; i += 1) {
+      const eventTs = NOW_MS + i * THROTTLE_STEP_MS
+      batcher.enqueue({
+        roomId: '10001',
+        userId: 'burst-viewer',
+        name: 'BurstFan',
+        isAnchor: false,
+        isAdmin: false,
+        guardLevel: 0,
+        timestamp: eventTs,
+        danmakuCount: 1,
+      })
+      batcher.enqueueSessionActivity({
+        sessionId: 'sess-throttle-1',
+        eventTimestamp: eventTs,
+        peakOnline: i === BURST_THROTTLE_COUNT - 1 ? PEAK_ONLINE_BURST : i + 1,
+      })
+      batcher.enqueueEventLog({
+        id: `burst-dm-${i}`,
+        roomId: '10001',
+        sessionId: 'sess-throttle-1',
+        eventType: 'danmaku',
+        dedupeKey: `burst-key-${i}`,
+        userId: 'burst-viewer',
+        contentText: `msg-${i}`,
+        timestamp: eventTs,
+      })
+    }
+    // Also enqueue a duplicate dedupeKey inside the same batch to verify idempotent conflict handling.
+    batcher.enqueueEventLog({
+      id: 'burst-dm-dup',
+      roomId: '10001',
+      sessionId: 'sess-throttle-1',
+      eventType: 'danmaku',
+      dedupeKey: 'burst-key-0',
+      userId: 'burst-viewer',
+      contentText: 'msg-0-dup',
+      timestamp: NOW_MS,
+    })
+
+    expect(batcher.bufferedCount).toBe(1)
+    expect(batcher.bufferedSessionCount).toBe(1)
+    expect(batcher.bufferedEventLogCount).toBe(BURST_THROTTLE_COUNT + 1)
+
+    await vi.advanceTimersByTimeAsync(THROTTLE_PRE_TICK_MS)
+    expect(txSpy).toHaveBeenCalledTimes(0)
+
+    await vi.advanceTimersByTimeAsync(1)
+    expect(txSpy).toHaveBeenCalledTimes(1)
+    batcher.stopTimer()
+
+    const viewerRow = await db
+      .selectFrom('bililive__viewer_stats')
+      .select(['danmaku_count', 'last_seen_at'])
+      .where('room_id', '=', '10001')
+      .where('user_id', '=', 'burst-viewer')
+      .executeTakeFirstOrThrow()
+    const lastBurstTs = NOW_MS + (BURST_THROTTLE_COUNT - 1) * THROTTLE_STEP_MS
+    expect(viewerRow).toEqual({
+      danmaku_count: BURST_THROTTLE_COUNT,
+      last_seen_at: lastBurstTs,
+    })
+
+    const sessionRow = await db
+      .selectFrom('bililive__sessions')
+      .select(['first_event_at', 'last_event_at', 'peak_online'])
+      .where('id', '=', 'sess-throttle-1')
+      .executeTakeFirstOrThrow()
+    expect(sessionRow).toEqual({
+      first_event_at: NOW_MS,
+      last_event_at: lastBurstTs,
+      peak_online: PEAK_ONLINE_BURST,
+    })
+
+    const eventLogs = await db.selectFrom('bililive__event_log').select('id').execute()
+    expect(eventLogs).toHaveLength(BURST_THROTTLE_COUNT)
+
+    // Failure during flush requeues viewer, session, and event_log buffers without losing data.
+    const retryEventTs = NOW_MS + RETRY_EVENT_OFFSET_MS
+    batcher.enqueue({
+      roomId: '10001',
+      userId: 'burst-viewer',
+      name: 'BurstFan',
+      isAnchor: false,
+      isAdmin: false,
+      guardLevel: 0,
+      timestamp: retryEventTs,
+      danmakuCount: RETRY_DANMAKU_DELTA,
+    })
+    batcher.enqueueSessionActivity({
+      sessionId: 'sess-throttle-1',
+      eventTimestamp: retryEventTs,
+    })
+    batcher.enqueueEventLog({
+      id: 'burst-dm-retry',
+      roomId: '10001',
+      sessionId: 'sess-throttle-1',
+      eventType: 'danmaku',
+      dedupeKey: 'burst-key-retry',
+      userId: 'burst-viewer',
+      contentText: 'retry-msg',
+      timestamp: retryEventTs,
+    })
+
+    txSpy.mockRejectedValueOnce(new Error('SQLITE_BUSY'))
+    await expect(batcher.flush()).rejects.toThrow('SQLITE_BUSY')
+    expect(batcher.bufferedCount).toBe(1)
+    expect(batcher.bufferedSessionCount).toBe(1)
+    expect(batcher.bufferedEventLogCount).toBe(1)
+
+    await batcher.flush()
+    const afterRetry = await db
+      .selectFrom('bililive__viewer_stats')
+      .select('danmaku_count')
+      .where('room_id', '=', '10001')
+      .where('user_id', '=', 'burst-viewer')
+      .executeTakeFirstOrThrow()
+    expect(afterRetry.danmaku_count).toBe(BURST_THROTTLE_COUNT + RETRY_DANMAKU_DELTA)
+    const logsAfterRetry = await db.selectFrom('bililive__event_log').select('id').execute()
+    expect(logsAfterRetry).toHaveLength(BURST_THROTTLE_COUNT + 1)
   })
 })

@@ -513,7 +513,7 @@ export function decodePackets(
  */
 export function normalizeCoinToFen(totalCoins: number, isPaid = true): number {
   if (!isPaid || !Number.isFinite(totalCoins) || totalCoins <= 0) return 0
-  return Math.max(0, Math.round(totalCoins / COINS_PER_FEN))
+  return Math.min(Number.MAX_SAFE_INTEGER, Math.max(0, Math.round(totalCoins / COINS_PER_FEN)))
 }
 
 /**
@@ -524,7 +524,9 @@ export function normalizeCoinToFen(totalCoins: number, isPaid = true): number {
  */
 export function normalizeRmbToFen(rmb: number): number {
   if (!Number.isFinite(rmb) || rmb <= 0) return 0
-  return Math.max(0, Math.round(rmb * FEN_PER_RMB))
+  const scaled = rmb * FEN_PER_RMB
+  if (!Number.isFinite(scaled)) return Number.MAX_SAFE_INTEGER
+  return Math.min(Number.MAX_SAFE_INTEGER, Math.max(0, Math.round(scaled)))
 }
 
 /**

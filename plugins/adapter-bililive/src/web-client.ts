@@ -84,9 +84,14 @@ const DANMU_MEDAL_NAME_INDEX = 1
 const DANMU_MEDAL_WEARING_INDEX = 11
 const DEFAULT_FALLBACK_WSS_HOST = 'broadcastlv.chat.bilibili.com'
 const DEFAULT_FALLBACK_WSS_PORT = 443
+const HTTP_STATUS_UNAUTHORIZED = 401
 const HTTP_STATUS_TOO_MANY_REQUESTS = 429
 const RATE_LIMIT_ERROR_CODES = new Set([10030, 10031, -509])
+const AUTH_EXPIRED_ERROR_CODES = new Set([-101, -111])
+const NAV_NOT_LOGGED_IN_CODE = -101
 const RATE_LIMIT_MESSAGE_PATTERN = /频率|过快|频繁|rate|limit/i
+const AUTH_EXPIRED_MESSAGE_PATTERN = /账号未登录|请先登录|csrf\s*校验失败|登录已失效/i
+const NAV_COOKIE_EXPIRED_REASON = 'Bilibili Web cookie expired or unauthenticated on nav probe'
 
 const WBI_MIXIN_KEY_ENC_TAB: readonly number[] = [
   46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35, 27, 43, 5, 49, 33, 9, 42, 19, 29, 28,
@@ -126,6 +131,7 @@ export interface SendWebDanmakuResult {
   readonly error?: string
   readonly isRateLimited?: boolean
   readonly retryAfterMs?: number
+  readonly isAuthExpired?: boolean
 }
 
 /**
@@ -157,6 +163,7 @@ export interface BililiveWebClientOptions {
   readonly onEvent: (event: RawBililiveInboundEvent) => void
   readonly onStatusChange: (update: WebClientStatusUpdate) => void
   readonly onRoomResolved?: (info: { readonly roomId: string; readonly anchorUid?: string }) => void
+  readonly onCookieExpired?: (reason: string) => void
 }
 
 interface ResolvedDanmuHost {
@@ -270,11 +277,13 @@ function combineRequestSignals(signal: AbortSignal | undefined, timeoutMs: numbe
 async function parseSendDanmakuResponse(response: Response): Promise<SendWebDanmakuResult> {
   if (!response.ok) {
     const isHttpRateLimited = response.status === HTTP_STATUS_TOO_MANY_REQUESTS
+    const isAuthExpired = response.status === HTTP_STATUS_UNAUTHORIZED
     return {
       ok: false,
       error: `Bilibili Web msg/send returned HTTP ${response.status}`,
       isRateLimited: isHttpRateLimited,
       retryAfterMs: isHttpRateLimited ? DEFAULT_WEB_RATE_LIMIT_RETRY_MS : undefined,
+      isAuthExpired,
     }
   }
 
@@ -290,11 +299,14 @@ async function parseSendDanmakuResponse(response: Response): Promise<SendWebDanm
 
   const isRateLimited =
     RATE_LIMIT_ERROR_CODES.has(code) || RATE_LIMIT_MESSAGE_PATTERN.test(diagnostic)
+  const isAuthExpired =
+    AUTH_EXPIRED_ERROR_CODES.has(code) || AUTH_EXPIRED_MESSAGE_PATTERN.test(diagnostic)
   return {
     ok: false,
     error: diagnostic || `Bilibili Web msg/send failed with code ${code}`,
     isRateLimited,
     retryAfterMs: isRateLimited ? DEFAULT_WEB_RATE_LIMIT_RETRY_MS : undefined,
+    isAuthExpired,
   }
 }
 
@@ -694,7 +706,7 @@ function extractStemFromUrl(url: string): string {
 export class BililiveWebClient {
   private readonly roomConfigId: string
   private readonly initialRoomId: string
-  private readonly webCredentials: WebSessionCredentials | null
+  private webCredentials: WebSessionCredentials | null
   private readonly liveApiBaseUrl: string
   private readonly mainApiBaseUrl: string
   private readonly fetchFn: BililiveFetchFn
@@ -710,6 +722,8 @@ export class BililiveWebClient {
   private readonly onRoomResolved:
     | ((info: { readonly roomId: string; readonly anchorUid?: string }) => void)
     | undefined
+  private readonly onCookieExpired: ((reason: string) => void) | undefined
+  private isCookieDegraded = false
 
   private resolvedRoomId: string
   private anchorUid: string | undefined
@@ -754,11 +768,21 @@ export class BililiveWebClient {
     this.onEvent = options.onEvent
     this.onStatusChange = options.onStatusChange
     this.onRoomResolved = options.onRoomResolved
+    this.onCookieExpired = options.onCookieExpired
   }
 
   /** Whether valid `SESSDATA` + `bili_jct` credentials are available for outbound danmaku. */
   get canSendDanmaku(): boolean {
     return this.webCredentials !== null
+  }
+
+  /**
+   * Drop expired Web session credentials and degrade subsequent connections to anonymous
+   * read-only mode (`DEGRADED`).
+   */
+  degradeToAnonymous(): void {
+    this.webCredentials = null
+    this.isCookieDegraded = true
   }
 
   /** Resolved canonical (non-short) Bilibili room ID. */
@@ -861,7 +885,16 @@ export class BililiveWebClient {
       })
       if (!response.ok) return null
       const decoded = asJsonRecord(await response.json())
-      const wbiImg = asJsonRecord(asJsonRecord(decoded?.data)?.wbi_img)
+      const navData = asJsonRecord(decoded?.data)
+      const navCode = typeof decoded?.code === 'number' ? decoded.code : WEB_RESPONSE_OK_CODE
+      if (
+        this.webCredentials !== null &&
+        (navCode === NAV_NOT_LOGGED_IN_CODE || navData?.isLogin === false)
+      ) {
+        this.degradeToAnonymous()
+        this.onCookieExpired?.(NAV_COOKIE_EXPIRED_REASON)
+      }
+      const wbiImg = asJsonRecord(navData?.wbi_img)
       if (wbiImg === null) return null
 
       const imgKey = extractStemFromUrl(readRecordString(wbiImg, 'img_url'))
@@ -1002,7 +1035,9 @@ export class BililiveWebClient {
         if (this.webCredentials === null) {
           this.onStatusChange({
             status: BililiveRoomStatus.DEGRADED,
-            reasonCode: BililiveReasonCode.ANONYMOUS_READONLY,
+            reasonCode: this.isCookieDegraded
+              ? BililiveReasonCode.COOKIE_EXPIRED
+              : BililiveReasonCode.ANONYMOUS_READONLY,
           })
           return
         }

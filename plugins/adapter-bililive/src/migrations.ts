@@ -11,7 +11,7 @@ import {
   type PluginMigrationContext,
   type PluginMigrationDefinition,
 } from '@elysia-ai/database'
-import { type Generated, type Kysely, sql } from 'kysely'
+import { type Generated, type Kysely, sql, type UpdateObject } from 'kysely'
 import {
   BILILIVE_PLUGIN_SHORT_NAME,
   type BililiveGuardLevel,
@@ -36,6 +36,7 @@ export const BILILIVE_TABLE_NAMES = Object.freeze([
 const BILILIVE_INIT_MIGRATION_NAME = 'Initialize bililive sessions, viewer_stats, and event_log'
 const MS_PER_DAY = 24 * 60 * 60 * 1_000
 const EMPTY_JSON_OBJECT = '{}'
+const EVENT_LOG_INSERT_CHUNK_SIZE = 50
 
 /**
  * Valid `close_reason` values stored on `bililive__sessions`.
@@ -298,41 +299,92 @@ export function asBililiveDb(db: Kysely<DatabaseSchema>): Kysely<BililiveDatabas
 }
 
 /**
+ * Close all unclosed (`ended_at IS NULL`) rows in `bililive__sessions` inside an active
+ * transaction, optionally scoped to a single `roomId`, inferring each row's `ended_at`
+ * via `min(nowMs, coalesce(last_event_at, started_at) + 30 min)` with `close_reason = 'idle'`.
+ *
+ * @param trx - Active Kysely transaction handle scoped to {@link BililiveDatabaseSchema}.
+ * @param nowMs - Current UTC timestamp in milliseconds.
+ * @param roomId - Optional room filter; closes dangling sessions across all rooms when omitted.
+ * @returns Number of orphaned sessions closed.
+ */
+export async function closeOrphanedSessionsInTrx(
+  trx: Kysely<BililiveDatabaseSchema>,
+  nowMs: number,
+  roomId?: string,
+): Promise<number> {
+  let query = trx
+    .selectFrom('bililive__sessions')
+    .select(['id', 'started_at', 'last_event_at'])
+    .where('ended_at', 'is', null)
+  if (roomId !== undefined) {
+    query = query.where('room_id', '=', roomId)
+  }
+  const openRows = await query.execute()
+
+  for (const row of openRows) {
+    const anchorTs = row.last_event_at ?? row.started_at
+    const inferredEndedAt = Math.min(nowMs, anchorTs + DEFAULT_IDLE_SESSION_OFFSET_MS)
+    await trx
+      .updateTable('bililive__sessions')
+      .set({
+        ended_at: inferredEndedAt,
+        close_reason: BililiveCloseReason.IDLE,
+      })
+      .where('id', '=', row.id)
+      .where('ended_at', 'is', null)
+      .execute()
+  }
+  return openRows.length
+}
+
+/**
  * Scan `bililive__sessions` for unclosed legacy rows (`ended_at IS NULL`) left over
  * from an unclean exit and close each using `min(now, coalesce(last_event_at, started_at) + 30 min)`
  * with `close_reason = 'idle'`.
  *
  * @param dbService - Active `ctx.db` service.
  * @param nowMs - Current UTC timestamp in milliseconds.
+ * @param roomId - Optional room filter; recovers all rooms when omitted.
  * @returns Number of orphaned sessions closed.
  */
 export async function recoverOrphanedSessions(
   dbService: DatabaseService,
   nowMs: number = Date.now(),
+  roomId?: string,
 ): Promise<number> {
-  return dbService.transaction(async (rawTrx) => {
-    const trx = asBililiveDb(rawTrx)
-    const openRows = await trx
-      .selectFrom('bililive__sessions')
-      .select(['id', 'started_at', 'last_event_at'])
-      .where('ended_at', 'is', null)
-      .execute()
+  return dbService.transaction((rawTrx) =>
+    closeOrphanedSessionsInTrx(asBililiveDb(rawTrx), nowMs, roomId),
+  )
+}
 
-    for (const row of openRows) {
-      const anchorTs = row.last_event_at ?? row.started_at
-      const inferredEndedAt = Math.min(nowMs, anchorTs + DEFAULT_IDLE_SESSION_OFFSET_MS)
-      await trx
-        .updateTable('bililive__sessions')
-        .set({
-          ended_at: inferredEndedAt,
-          close_reason: BililiveCloseReason.IDLE,
-        })
-        .where('id', '=', row.id)
-        .where('ended_at', 'is', null)
-        .execute()
-    }
-    return openRows.length
-  })
+/**
+ * Idempotently close the specified active sessions (`ended_at IS NULL`) with an explicit
+ * close timestamp and {@link BililiveCloseReason} (e.g. `'shutdown'` on graceful unload).
+ *
+ * @param dbService - Active `ctx.db` service.
+ * @param sessionIds - Candidate open session IDs to close.
+ * @param closeReason - Terminal close reason to record.
+ * @param nowMs - Close timestamp in UTC milliseconds.
+ * @returns Number of sessions transitioned from open to closed.
+ */
+export async function closeOpenSessionsWithReason(
+  dbService: DatabaseService,
+  sessionIds: readonly string[],
+  closeReason: BililiveCloseReason,
+  nowMs: number = Date.now(),
+): Promise<number> {
+  if (sessionIds.length === 0) return 0
+  const result = await asBililiveDb(dbService.kysely)
+    .updateTable('bililive__sessions')
+    .set({
+      ended_at: nowMs,
+      close_reason: closeReason,
+    })
+    .where('id', 'in', [...sessionIds])
+    .where('ended_at', 'is', null)
+    .executeTakeFirst()
+  return Number(result.numUpdatedRows)
 }
 
 /**
@@ -464,6 +516,27 @@ export interface AppendBililiveEventLogInput {
   readonly timestamp: number
 }
 
+function buildEventLogInsertRow(entry: AppendBililiveEventLogInput) {
+  return {
+    id: entry.id,
+    room_id: entry.roomId,
+    session_id: entry.sessionId,
+    event_type: entry.eventType,
+    dedupe_key: entry.dedupeKey ?? null,
+    user_id: entry.userId ?? null,
+    viewer_no: entry.viewerNo ?? null,
+    user_name: entry.userName ?? '',
+    is_admin: entry.isAdmin ? 1 : 0,
+    is_anchor: entry.isAnchor ? 1 : 0,
+    guard_level: entry.guardLevel ?? 0,
+    medal_wearing: entry.isMedalWearing ? 1 : 0,
+    content_text: entry.contentText ?? '',
+    price_fen: entry.priceFen ?? 0,
+    payload_json: entry.payloadJson ?? EMPTY_JSON_OBJECT,
+    ts: entry.timestamp,
+  }
+}
+
 /**
  * Idempotently append an event record to `bililive__event_log`.
  *
@@ -479,24 +552,7 @@ export async function appendBililiveEventLog(
 ): Promise<boolean> {
   const result = await asBililiveDb(dbService.kysely)
     .insertInto('bililive__event_log')
-    .values({
-      id: entry.id,
-      room_id: entry.roomId,
-      session_id: entry.sessionId,
-      event_type: entry.eventType,
-      dedupe_key: entry.dedupeKey ?? null,
-      user_id: entry.userId ?? null,
-      viewer_no: entry.viewerNo ?? null,
-      user_name: entry.userName ?? '',
-      is_admin: entry.isAdmin ? 1 : 0,
-      is_anchor: entry.isAnchor ? 1 : 0,
-      guard_level: entry.guardLevel ?? 0,
-      medal_wearing: entry.isMedalWearing ? 1 : 0,
-      content_text: entry.contentText ?? '',
-      price_fen: entry.priceFen ?? 0,
-      payload_json: entry.payloadJson ?? EMPTY_JSON_OBJECT,
-      ts: entry.timestamp,
-    })
+    .values(buildEventLogInsertRow(entry))
     .onConflict((oc) => oc.doNothing())
     .executeTakeFirst()
   return Number(result.numInsertedOrUpdatedRows ?? 0) > 0
@@ -553,6 +609,29 @@ interface PendingViewerStatsDelta {
   likeCount: number
   shareCount: number
   enterCount: number
+}
+
+/**
+ * Incremental live session activity timestamps and peak online count
+ * coalesced in memory by {@link BililiveStatsBatcher}.
+ */
+export type SessionActivityDeltaInput =
+  | {
+      readonly sessionId: string
+      readonly eventTimestamp: number
+      readonly peakOnline?: number
+    }
+  | {
+      readonly sessionId: string
+      readonly eventTimestamp?: number
+      readonly peakOnline: number
+    }
+
+interface PendingSessionActivityDelta {
+  readonly sessionId: string
+  firstEventAt: number | null
+  lastEventAt: number | null
+  peakOnline: number | null
 }
 
 /**
@@ -706,6 +785,94 @@ function buildDeltaUpdateSet(delta: PendingViewerStatsDelta) {
   }
 }
 
+function createPendingSessionDelta(input: SessionActivityDeltaInput): PendingSessionActivityDelta {
+  return {
+    sessionId: input.sessionId,
+    firstEventAt: input.eventTimestamp ?? null,
+    lastEventAt: input.eventTimestamp ?? null,
+    peakOnline: input.peakOnline ?? null,
+  }
+}
+
+function mergeNullableMin(
+  current: number | null,
+  incoming: number | null | undefined,
+): number | null {
+  if (incoming === null || incoming === undefined) return current
+  return current === null ? incoming : Math.min(current, incoming)
+}
+
+function mergeNullableMax(
+  current: number | null,
+  incoming: number | null | undefined,
+): number | null {
+  if (incoming === null || incoming === undefined) return current
+  return current === null ? incoming : Math.max(current, incoming)
+}
+
+function mergeSessionDeltaFields(
+  target: PendingSessionActivityDelta,
+  firstEventAt: number | null | undefined,
+  lastEventAt: number | null | undefined,
+  peakOnline: number | null | undefined,
+): void {
+  target.firstEventAt = mergeNullableMin(target.firstEventAt, firstEventAt)
+  target.lastEventAt = mergeNullableMax(target.lastEventAt, lastEventAt)
+  target.peakOnline = mergeNullableMax(target.peakOnline, peakOnline)
+}
+
+function mergeFailedViewerDelta(
+  target: PendingViewerStatsDelta,
+  failed: PendingViewerStatsDelta,
+): void {
+  // Preserve counts and timestamps from both the failed snapshot and deltas enqueued during flush.
+  target.firstSeenAt = Math.min(target.firstSeenAt, failed.firstSeenAt)
+  target.lastSeenAt = Math.max(target.lastSeenAt, failed.lastSeenAt)
+  target.topGuardLevel = mergeTopGuardLevel(target.topGuardLevel, failed.topGuardLevel)
+  if (target.followAt === null) target.followAt = failed.followAt
+  target.danmakuCount += failed.danmakuCount
+  target.giftCount += failed.giftCount
+  target.giftTotalFen += failed.giftTotalFen
+  target.scCount += failed.scCount
+  target.scTotalFen += failed.scTotalFen
+  target.guardCount += failed.guardCount
+  target.guardTotalFen += failed.guardTotalFen
+  target.likeCount += failed.likeCount
+  target.shareCount += failed.shareCount
+  target.enterCount += failed.enterCount
+}
+
+async function applySessionActivityUpdate(
+  trx: Kysely<BililiveDatabaseSchema>,
+  delta: PendingSessionActivityDelta,
+): Promise<void> {
+  const patch: UpdateObject<BililiveDatabaseSchema, 'bililive__sessions'> = {}
+  if (delta.firstEventAt !== null) {
+    patch.first_event_at = sql<number>`CASE WHEN first_event_at IS NULL OR first_event_at > ${delta.firstEventAt} THEN ${delta.firstEventAt} ELSE first_event_at END`
+  }
+  if (delta.lastEventAt !== null) {
+    patch.last_event_at = sql<number>`CASE WHEN last_event_at IS NULL OR last_event_at < ${delta.lastEventAt} THEN ${delta.lastEventAt} ELSE last_event_at END`
+  }
+  if (delta.peakOnline !== null) {
+    patch.peak_online = sql<number>`CASE WHEN peak_online < ${delta.peakOnline} THEN ${delta.peakOnline} ELSE peak_online END`
+  }
+  await trx.updateTable('bililive__sessions').set(patch).where('id', '=', delta.sessionId).execute()
+}
+
+async function insertEventLogBatch(
+  trx: Kysely<BililiveDatabaseSchema>,
+  entries: readonly AppendBililiveEventLogInput[],
+): Promise<void> {
+  for (let offset = 0; offset < entries.length; offset += EVENT_LOG_INSERT_CHUNK_SIZE) {
+    const chunk = entries.slice(offset, offset + EVENT_LOG_INSERT_CHUNK_SIZE)
+    await trx
+      .insertInto('bililive__event_log')
+      .values(chunk.map(buildEventLogInsertRow))
+      .onConflict((oc) => oc.doNothing())
+      .execute()
+  }
+}
+
 async function upsertSingleViewerDelta(
   trx: Kysely<BililiveDatabaseSchema>,
   delta: PendingViewerStatsDelta,
@@ -719,13 +886,16 @@ async function upsertSingleViewerDelta(
 
 /**
  * Throttled 2-second batch writer coalescing high-frequency `bililive__viewer_stats` counter
- * updates into serialized atomic `BEGIN IMMEDIATE` transactions.
+ * deltas, `bililive__sessions` activity updates, and `bililive__event_log` archives into
+ * serialized atomic `BEGIN IMMEDIATE` transactions.
  */
 export class BililiveStatsBatcher {
   private readonly db: DatabaseService
   private readonly flushIntervalMs: number
   private readonly onFlushError: ((error: unknown) => void) | undefined
   private readonly pending = new Map<string, PendingViewerStatsDelta>()
+  private readonly pendingSessions = new Map<string, PendingSessionActivityDelta>()
+  private pendingEventLogs: AppendBililiveEventLogInput[] = []
   private timer: ReturnType<typeof setInterval> | null = null
   private flushChain: Promise<number> = Promise.resolve(0)
 
@@ -740,9 +910,19 @@ export class BililiveStatsBatcher {
     this.onFlushError = options.onFlushError
   }
 
-  /** Number of distinct `(roomId, userId)` entries currently buffered in memory. */
+  /** Number of distinct `(roomId, userId)` viewer deltas currently buffered in memory. */
   get bufferedCount(): number {
     return this.pending.size
+  }
+
+  /** Number of distinct active sessions with buffered timestamp or peak-online updates. */
+  get bufferedSessionCount(): number {
+    return this.pendingSessions.size
+  }
+
+  /** Number of archived event log entries currently buffered in memory. */
+  get bufferedEventLogCount(): number {
+    return this.pendingEventLogs.length
   }
 
   /**
@@ -758,6 +938,34 @@ export class BililiveStatsBatcher {
       return
     }
     this.pending.set(key, createPendingDelta(delta))
+  }
+
+  /**
+   * Coalesce a session timestamp or peak-online update into memory for the next batched flush.
+   *
+   * @param delta - Session identifier with event timestamp and/or peak online count.
+   */
+  enqueueSessionActivity(delta: SessionActivityDeltaInput): void {
+    const existing = this.pendingSessions.get(delta.sessionId)
+    if (existing !== undefined) {
+      mergeSessionDeltaFields(
+        existing,
+        delta.eventTimestamp,
+        delta.eventTimestamp,
+        delta.peakOnline,
+      )
+      return
+    }
+    this.pendingSessions.set(delta.sessionId, createPendingSessionDelta(delta))
+  }
+
+  /**
+   * Buffer an archived event log entry into memory for the next batched flush.
+   *
+   * @param entry - Normalized event log row payload.
+   */
+  enqueueEventLog(entry: AppendBililiveEventLogInput): void {
+    this.pendingEventLogs.push(entry)
   }
 
   /** Start the periodic 2-second background flush timer. */
@@ -779,7 +987,8 @@ export class BililiveStatsBatcher {
   }
 
   /**
-   * Drain all currently buffered viewer deltas and commit them in one atomic transaction.
+   * Drain all currently buffered viewer deltas, session activity updates, and event logs
+   * and commit them in one atomic transaction.
    *
    * Concurrent calls serialize cleanly on an internal promise chain so teardown flushes
    * never race with periodic timer ticks.
@@ -793,46 +1002,71 @@ export class BililiveStatsBatcher {
   }
 
   private async executeFlushBatch(): Promise<number> {
-    if (this.pending.size === 0) return 0
-    const snapshot = [...this.pending.values()]
+    if (
+      this.pending.size === 0 &&
+      this.pendingSessions.size === 0 &&
+      this.pendingEventLogs.length === 0
+    ) {
+      return 0
+    }
+    const viewerSnapshot = [...this.pending.values()]
+    const sessionSnapshot = [...this.pendingSessions.values()]
+    const eventLogSnapshot = this.pendingEventLogs
     this.pending.clear()
+    this.pendingSessions.clear()
+    this.pendingEventLogs = []
 
     try {
       await this.db.transaction(async (rawTrx) => {
         const trx = asBililiveDb(rawTrx)
-        for (const delta of snapshot) {
-          await upsertSingleViewerDelta(trx, delta)
+        for (const sessionDelta of sessionSnapshot) {
+          await applySessionActivityUpdate(trx, sessionDelta)
+        }
+        for (const viewerDelta of viewerSnapshot) {
+          await upsertSingleViewerDelta(trx, viewerDelta)
+        }
+        if (eventLogSnapshot.length > 0) {
+          await insertEventLogBatch(trx, eventLogSnapshot)
         }
       })
-      return snapshot.length
+      return viewerSnapshot.length
     } catch (error) {
-      this.requeueFailedBatch(snapshot)
+      this.requeueFailedBatch(viewerSnapshot, sessionSnapshot, eventLogSnapshot)
       throw error
     }
   }
 
-  private requeueFailedBatch(failedItems: readonly PendingViewerStatsDelta[]): void {
-    for (const item of failedItems) {
+  private requeueFailedBatch(
+    failedViewers: readonly PendingViewerStatsDelta[],
+    failedSessions: readonly PendingSessionActivityDelta[],
+    failedEventLogs: readonly AppendBililiveEventLogInput[],
+  ): void {
+    for (const item of failedViewers) {
       const key = buildViewerBatchKey(item.roomId, item.userId)
       const newer = this.pending.get(key)
       if (newer === undefined) {
         this.pending.set(key, item)
         continue
       }
-      // Preserve counts from both the failed snapshot and any deltas enqueued during flush.
-      newer.firstSeenAt = Math.min(newer.firstSeenAt, item.firstSeenAt)
-      newer.topGuardLevel = mergeTopGuardLevel(newer.topGuardLevel, item.topGuardLevel)
-      if (newer.followAt === null) newer.followAt = item.followAt
-      newer.danmakuCount += item.danmakuCount
-      newer.giftCount += item.giftCount
-      newer.giftTotalFen += item.giftTotalFen
-      newer.scCount += item.scCount
-      newer.scTotalFen += item.scTotalFen
-      newer.guardCount += item.guardCount
-      newer.guardTotalFen += item.guardTotalFen
-      newer.likeCount += item.likeCount
-      newer.shareCount += item.shareCount
-      newer.enterCount += item.enterCount
+      mergeFailedViewerDelta(newer, item)
+    }
+
+    for (const sessionItem of failedSessions) {
+      const newerSession = this.pendingSessions.get(sessionItem.sessionId)
+      if (newerSession === undefined) {
+        this.pendingSessions.set(sessionItem.sessionId, sessionItem)
+        continue
+      }
+      mergeSessionDeltaFields(
+        newerSession,
+        sessionItem.firstEventAt,
+        sessionItem.lastEventAt,
+        sessionItem.peakOnline,
+      )
+    }
+
+    if (failedEventLogs.length > 0) {
+      this.pendingEventLogs = [...failedEventLogs, ...this.pendingEventLogs]
     }
   }
 }

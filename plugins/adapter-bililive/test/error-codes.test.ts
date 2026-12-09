@@ -1,23 +1,18 @@
 import { createHmac } from 'node:crypto'
 import { type AddressInfo, createServer as createTcpServer } from 'node:net'
-import { DatabaseService, SQLITE_MEMORY_PATH } from '@elysia-ai/database'
 import {
-  type ConfigService,
-  type ConfigSnapshot,
   type Context,
   createKernel,
   type Disposable,
   definePlugin,
   ElysiaError,
-  ElysiaRootConfigSchema,
   type KernelHandle,
   RootChildGroup,
   Service,
 } from '@elysia-ai/kernel'
-import { type InboundMessageEvent, ProtocolErrorCode, ProtocolService } from '@elysia-ai/protocol'
-import { IdentityServiceImpl } from '@elysia-ai/runtime'
+import { type InboundMessageEvent, ProtocolErrorCode } from '@elysia-ai/protocol'
 import { afterEach, describe, expect, it } from 'vitest'
-import WebSocket, { WebSocketServer } from 'ws'
+import WebSocket from 'ws'
 import {
   asBililiveDb,
   BILILIVE_OPEN_IDENTITY_PLATFORM,
@@ -28,9 +23,7 @@ import {
   type BililiveFetchFn,
   type BililiveGiftEvent,
   BililiveOpenErrorCode,
-  BililivePacketOp,
   type BililivePluginConfigInput,
-  BililiveProtover,
   BililiveReasonCode,
   BililiveRoomStatus,
   BililiveTeardownStep,
@@ -40,12 +33,16 @@ import {
   classifyOpenPlatformError,
   closeWebSocketSafely,
   createBililiveServiceClass,
-  encodePacket,
 } from '../src/index.ts'
+import {
+  createJsonResponse,
+  type MockBililiveWsServer,
+  mountBililiveCoreServices,
+  SILENT_LOG_DESTINATION,
+  startMockBililiveWsServer,
+  waitForCondition,
+} from './test-helpers.ts'
 
-const SILENT_LOG_DESTINATION = { write: (): void => {} }
-const CONDITION_POLL_MS = 10
-const CONDITION_TIMEOUT_MS = 3_000
 const SHORT_RETRY_DELAY_MS = 100
 const SHORT_STATS_FLUSH_MS = 60_000
 const OPEN_HEARTBEAT_TEST_MS = 60_000
@@ -63,155 +60,9 @@ const TEST_SELF_OPEN_ID_ALIAS = 'open_self_opaque_999'
 const TEST_WEB_VIEWER_UID = '777888'
 const TEST_GIFT_COMBO_WINDOW_MS = 5_000
 
-class StubConfigService extends Service implements ConfigService {
-  static readonly provide = 'config' as const
-  private readonly snapshot: ConfigSnapshot
-
-  constructor(ctx: Context) {
-    super(ctx, StubConfigService.provide)
-    this.snapshot = Object.freeze({
-      rev: 1,
-      snapshotHash: 'bililive-test',
-      loadedAt: Date.now(),
-      data: ElysiaRootConfigSchema.parse({
-        runtime: { log: { level: 'error' } },
-        database: { dialect: 'sqlite', url: SQLITE_MEMORY_PATH, pool: { max: 1 } },
-      }),
-    })
-  }
-
-  getSnapshot(): ConfigSnapshot {
-    return this.snapshot
-  }
-  getMaskedSnapshot() {
-    return { rev: 1, snapshotHash: 'bililive-test', rawJsonc: '{}', data: {} }
-  }
-  getSecret(): string | undefined {
-    return undefined
-  }
-  async setSecret(): Promise<void> {}
-  async deleteSecret(): Promise<boolean> {
-    return false
-  }
-  listSecretKeys(): readonly string[] {
-    return []
-  }
-  validate() {
-    return { ok: true, issues: [] }
-  }
-  async patch(): Promise<never> {
-    throw new Error('not implemented')
-  }
-  async reloadFromDisk(): Promise<never> {
-    throw new Error('not implemented')
-  }
-  watch() {
-    return () => {}
-  }
-}
-
-function waitForCondition(
-  predicate: () => boolean,
-  timeoutMs = CONDITION_TIMEOUT_MS,
-): Promise<void> {
-  return new Promise((resolve, reject) => {
-    const deadline = Date.now() + timeoutMs
-    const tick = (): void => {
-      if (predicate()) {
-        resolve()
-        return
-      }
-      if (Date.now() >= deadline) {
-        reject(new Error(`Condition not satisfied within ${timeoutMs}ms`))
-        return
-      }
-      setTimeout(tick, CONDITION_POLL_MS)
-    }
-    tick()
-  })
-}
-
-function createJsonResponse(body: Record<string, unknown>, status = 200): Response {
-  return new Response(JSON.stringify(body), {
-    status,
-    headers: { 'Content-Type': 'application/json' },
-  })
-}
-
-function handleMockWsFrame(socket: WebSocket, raw: WebSocket.RawData): void {
-  const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw as ArrayBuffer)
-  const op = buf.readUInt32BE(8)
-  if (op === BililivePacketOp.AUTH) {
-    socket.send(
-      encodePacket({
-        op: BililivePacketOp.AUTH_REPLY,
-        protover: BililiveProtover.HEARTBEAT_OR_AUTH,
-        body: { code: 0 },
-      }),
-    )
-    return
-  }
-  if (op === BililivePacketOp.HEARTBEAT) {
-    const pop = Buffer.alloc(4)
-    pop.writeUInt32BE(88, 0)
-    socket.send(
-      encodePacket({
-        op: BililivePacketOp.HEARTBEAT_REPLY,
-        protover: BililiveProtover.HEARTBEAT_OR_AUTH,
-        body: pop,
-      }),
-    )
-  }
-}
-
-async function startMockBililiveWsServer(): Promise<{
-  readonly url: string
-  readonly sockets: WebSocket[]
-  readonly sendCommand: (payload: Record<string, unknown>) => void
-  readonly close: () => Promise<void>
-}> {
-  const server = new WebSocketServer({ host: '127.0.0.1', port: 0 })
-  await new Promise<void>((resolve) => server.once('listening', resolve))
-  const port = (server.address() as AddressInfo).port
-  const sockets: WebSocket[] = []
-
-  server.on('connection', (socket) => {
-    sockets.push(socket)
-    socket.on('message', (raw) => handleMockWsFrame(socket, raw))
-  })
-
-  return {
-    url: `ws://127.0.0.1:${port}`,
-    sockets,
-    sendCommand: (payload) => {
-      const frame = encodePacket({
-        op: BililivePacketOp.MESSAGE,
-        protover: BililiveProtover.PLAIN_JSON,
-        body: payload,
-      })
-      for (const socket of sockets) {
-        if (socket.readyState === WebSocket.OPEN) socket.send(frame)
-      }
-    },
-    close: async () => {
-      for (const socket of sockets) {
-        if (socket.readyState <= WebSocket.OPEN) socket.terminate()
-      }
-      await new Promise<void>((resolve) => server.close(() => resolve()))
-    },
-  }
-}
-
-async function mountCoreServices(kernel: KernelHandle): Promise<void> {
-  await kernel.mountRootChild(RootChildGroup.CONTROL_PLANE, StubConfigService)
-  await kernel.mountRootChild(RootChildGroup.DATABASE, DatabaseService)
-  await kernel.mountRootChild(RootChildGroup.BUSINESS, ProtocolService)
-  await kernel.mountRootChild(RootChildGroup.BUSINESS, IdentityServiceImpl)
-}
-
 describe('Open Platform error codes (7007 / 7008 / 8002) & HMAC-SHA256 signing', () => {
   let kernel: KernelHandle | null = null
-  let mockWs: Awaited<ReturnType<typeof startMockBililiveWsServer>> | null = null
+  let mockWs: MockBililiveWsServer | null = null
 
   afterEach(async () => {
     if (kernel !== null) {
@@ -304,7 +155,7 @@ describe('Open Platform error codes (7007 / 7008 / 8002) & HMAC-SHA256 signing',
 
     for (const scenario of scenarios) {
       kernel = createKernel({ rootDir: process.cwd(), logDestination: SILENT_LOG_DESTINATION })
-      await mountCoreServices(kernel)
+      await mountBililiveCoreServices(kernel)
 
       let appStartCalls = 0
       const expiredEvents: BililiveCodeExpiredEvent[] = []
@@ -370,7 +221,7 @@ describe('Open Platform error codes (7007 / 7008 / 8002) & HMAC-SHA256 signing',
     const wsServer = await startMockBililiveWsServer()
     mockWs = wsServer
     kernel = createKernel({ rootDir: process.cwd(), logDestination: SILENT_LOG_DESTINATION })
-    await mountCoreServices(kernel)
+    await mountBililiveCoreServices(kernel)
 
     const teardownSteps: BililiveTeardownStep[] = []
     const appEndPayloads: Array<Record<string, unknown>> = []
@@ -565,13 +416,22 @@ describe('Open Platform error codes (7007 / 7008 / 8002) & HMAC-SHA256 signing',
 
     expect(selfEvent?.platform).toBe(BILILIVE_PLATFORM)
     expect(selfEvent?.target.platform).toBe(BILILIVE_PLATFORM)
-    expect(selfEvent?.author.isSelf).toBe(true)
+    expect(selfEvent?.author).toMatchObject({
+      isSelf: true,
+      identityPlatform: BILILIVE_OPEN_IDENTITY_PLATFORM,
+    })
 
     expect(viewerOpenEvent?.platform).toBe(BILILIVE_PLATFORM)
-    expect(viewerOpenEvent?.author.isSelf).toBe(false)
+    expect(viewerOpenEvent?.author).toMatchObject({
+      isSelf: false,
+      identityPlatform: BILILIVE_OPEN_IDENTITY_PLATFORM,
+    })
 
     expect(viewerWebEvent?.platform).toBe(BILILIVE_PLATFORM)
-    expect(viewerWebEvent?.author.isSelf).toBe(false)
+    expect(viewerWebEvent?.author).toMatchObject({
+      isSelf: false,
+      identityPlatform: BILILIVE_WEB_IDENTITY_PLATFORM,
+    })
 
     // Verify strict identity namespace isolation via ctx.identity (no collision between open_id and uid).
     const openAccount = await kernel.root.identity.resolveAccount(
@@ -622,7 +482,7 @@ describe('Open Platform error codes (7007 / 7008 / 8002) & HMAC-SHA256 signing',
     const wsServer = await startMockBililiveWsServer()
     mockWs = wsServer
     kernel = createKernel({ rootDir: process.cwd(), logDestination: SILENT_LOG_DESTINATION })
-    await mountCoreServices(kernel)
+    await mountBililiveCoreServices(kernel)
 
     let appStartAttempts = 0
     const expiredEvents: BililiveCodeExpiredEvent[] = []
@@ -687,7 +547,7 @@ describe('Open Platform error codes (7007 / 7008 / 8002) & HMAC-SHA256 signing',
 
   it('registers WebuiService RpcMethodSpec objects cleanly, isolates serviceCtx for db-less callers, and closes CONNECTING sockets without unhandled errors', async () => {
     kernel = createKernel({ rootDir: process.cwd(), logDestination: SILENT_LOG_DESTINATION })
-    await mountCoreServices(kernel)
+    await mountBililiveCoreServices(kernel)
 
     const registeredSpecs = new Map<string, BililiveWebuiRpcMethodSpec>()
     let disposedSpecCount = 0

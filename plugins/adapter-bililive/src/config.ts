@@ -134,6 +134,7 @@ export const BililiveReasonCode = {
   DUPLICATE_SESSION: 'duplicate_session',
   PROJECT_FORBIDDEN: 'project_forbidden',
   ANONYMOUS_READONLY: 'anonymous_readonly',
+  COOKIE_EXPIRED: 'cookie_expired',
   DISCONNECTED: 'disconnected',
 } as const
 

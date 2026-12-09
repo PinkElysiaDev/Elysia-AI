@@ -110,11 +110,14 @@ export {
   BililiveViewerFlag,
   type BililiveViewerStatsTable,
   buildBililiveDdlStatements,
+  closeOpenSessionsWithReason,
+  closeOrphanedSessionsInTrx,
   type EnsureViewerNumberInput,
   ensureViewerNumber,
   mergeTopGuardLevel,
   pruneExpiredEventLogs,
   recoverOrphanedSessions,
+  type SessionActivityDeltaInput,
   type ViewerStatsDeltaInput,
 } from './migrations.ts'
 export {

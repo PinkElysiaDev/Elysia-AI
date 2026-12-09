@@ -31,6 +31,7 @@ import {
   BililiveMode,
   BililivePluginConfig,
   type BililivePluginConfigInput,
+  BililiveReasonCode,
   type BililiveRoomConfig,
   type BililiveRoomState,
   BililiveRoomStatus,
@@ -45,11 +46,12 @@ import { BililiveEchoGuard } from './echo-guard.ts'
 import { GiftComboTracker, trackGiftCombo } from './gift-combo.ts'
 import {
   type AppendBililiveEventLogInput,
-  appendBililiveEventLog,
   asBililiveDb,
   BILILIVE_MIGRATIONS,
   BililiveCloseReason,
   BililiveStatsBatcher,
+  closeOpenSessionsWithReason,
+  closeOrphanedSessionsInTrx,
   ensureViewerNumber,
   pruneExpiredEventLogs,
   recoverOrphanedSessions,
@@ -71,6 +73,7 @@ const RPC_ACCESS_OBSERVER = 'observer' as const
 const RPC_ACCESS_OWNER = 'owner' as const
 const ERROR_NOT_CONNECTED = 'not-connected'
 const ROOM_NOT_FOUND_MESSAGE = 'Room is not configured'
+const EMPTY_SESSION_STATS_JSON = '{}'
 
 const EmptyRpcInputSchema = z.object({}).prefault({})
 const SendDanmakuRpcInputSchema = z.object({
@@ -174,6 +177,7 @@ interface ManagedRoomRuntime {
   reasonCode: string | undefined
   activeSessionId: string | null
   onlineCount: number
+  isCookieExpired: boolean
   inboundChain: Promise<void>
 }
 
@@ -305,6 +309,7 @@ function buildDanmakuInboundEvent(
       isBot: isSelf,
     },
     isSelf,
+    identityPlatform: event.viewer.identityPlatform,
   }
   return {
     eventId: event.messageId,
@@ -348,8 +353,10 @@ export class BililiveService extends Service implements BililiveServiceApi {
   private readonly deps: BililiveServiceDeps
   private readonly now: () => number
   private readonly roomsByConfigId = new Map<string, ManagedRoomRuntime>()
+  private readonly activeSessionIdsByRoomId = new Map<string, string>()
   private readonly auxiliaryDisposers = new Set<Disposable>()
   private statsBatcher: BililiveStatsBatcher | null = null
+  private sessionChain: Promise<void> = Promise.resolve()
 
   /**
    * Construct a {@link BililiveService} bound to a Cordis {@link Context}.
@@ -447,6 +454,7 @@ export class BililiveService extends Service implements BililiveServiceApi {
 
   /** @inheritdoc */
   async endManualSession(roomId: string): Promise<void> {
+    await this.drainInboundChains()
     await this.closeActiveSession(roomId, BililiveCloseReason.MANUAL, this.now())
   }
 
@@ -518,19 +526,16 @@ export class BililiveService extends Service implements BililiveServiceApi {
       echoGuard.setSelfUid(outboundCredentials.uid)
     }
 
-    const sender = this.createDanmakuSender(outboundCredentials)
-    const bot = new BililiveBot(this.serviceCtx, {
-      botId: roomConfig.id,
-      roomId: initialRoomId,
-      mode: roomConfig.mode,
-      echoGuard,
-      sender,
-      sendIntervalMs: this.config.sendIntervalMs,
-      now: this.now,
-    })
-    const disposeBot = this.serviceCtx.protocol.registerBot(bot)
-
     let runtimeRef: ManagedRoomRuntime | null = null
+    const getRuntime = (): ManagedRoomRuntime | null => runtimeRef
+    const bot = this.createRoomBot(
+      roomConfig,
+      initialRoomId,
+      echoGuard,
+      outboundCredentials,
+      getRuntime,
+    )
+    const disposeBot = this.serviceCtx.protocol.registerBot(bot)
     const comboTracker = new GiftComboTracker({
       comboWindowMs: roomConfig.comboWindowMs,
       now: this.now,
@@ -541,13 +546,12 @@ export class BililiveService extends Service implements BililiveServiceApi {
       },
     })
 
-    const client = this.createRoomClient(roomConfig, () => runtimeRef)
     const runtime: ManagedRoomRuntime = {
       config: roomConfig,
       bot,
       echoGuard,
       comboTracker,
-      client,
+      client: this.createRoomClient(roomConfig, getRuntime),
       disposeBot,
       viewerNoCache: new Map<string, number>(),
       roomId: initialRoomId,
@@ -555,10 +559,33 @@ export class BililiveService extends Service implements BililiveServiceApi {
       reasonCode: undefined,
       activeSessionId: null,
       onlineCount: 0,
+      isCookieExpired: false,
       inboundChain: Promise.resolve(),
     }
     runtimeRef = runtime
     this.roomsByConfigId.set(roomConfig.id, runtime)
+  }
+
+  private createRoomBot(
+    roomConfig: BililiveRoomConfig,
+    initialRoomId: string,
+    echoGuard: BililiveEchoGuard,
+    outboundCredentials: WebSessionCredentials | null,
+    getRuntime: () => ManagedRoomRuntime | null,
+  ): BililiveBot {
+    return new BililiveBot(this.serviceCtx, {
+      botId: roomConfig.id,
+      roomId: initialRoomId,
+      mode: roomConfig.mode,
+      echoGuard,
+      sender: this.createDanmakuSender(outboundCredentials),
+      sendIntervalMs: this.config.sendIntervalMs,
+      now: this.now,
+      onAuthExpired: (reason) => {
+        const currentRoom = getRuntime()
+        if (currentRoom !== null) this.degradeRoomOnCookieExpired(currentRoom, reason)
+      },
+    })
   }
 
   private createDanmakuSender(
@@ -619,6 +646,11 @@ export class BililiveService extends Service implements BililiveServiceApi {
         if (room === null) return
         room.roomId = resolved.roomId
         room.bot.setRoomId(resolved.roomId)
+        room.activeSessionId = this.activeSessionIdsByRoomId.get(resolved.roomId) ?? null
+      },
+      onCookieExpired: (reason) => {
+        const room = getRuntime()
+        if (room !== null) this.degradeRoomOnCookieExpired(room, reason)
       },
     })
     return { kind: 'web', client }
@@ -658,9 +690,25 @@ export class BililiveService extends Service implements BililiveServiceApi {
         if (room === null) return
         room.roomId = resolved.roomId
         room.bot.setRoomId(resolved.roomId)
+        room.activeSessionId = this.activeSessionIdsByRoomId.get(resolved.roomId) ?? null
       },
     })
     return { kind: 'open', client }
+  }
+
+  private degradeRoomOnCookieExpired(room: ManagedRoomRuntime, reason: string): void {
+    room.isCookieExpired = true
+    room.bot.disableOutbound()
+    if (room.client.kind === 'web') {
+      room.client.client.degradeToAnonymous()
+    }
+    this.applyRoomStatus(room, BililiveRoomStatus.DEGRADED, BililiveReasonCode.COOKIE_EXPIRED)
+    this.serviceCtx
+      .logger(LOGGER_SCOPE)
+      .warn(
+        { id: room.config.id, roomId: room.roomId, reason },
+        'Bilibili Web cookie expired; degraded room to read-only mode',
+      )
   }
 
   private applyRoomStatus(
@@ -668,9 +716,18 @@ export class BililiveService extends Service implements BililiveServiceApi {
     status: BililiveRoomStatus,
     reasonCode?: string,
   ): void {
-    room.status = status
-    room.reasonCode = reasonCode
-    room.bot.setStatus(mapRoomStatusToLoginStatus(status), reasonCode)
+    // Keep degraded cookie-expired status across reconnects once outbound credentials failed.
+    const effectiveStatus =
+      status === BililiveRoomStatus.ONLINE && room.isCookieExpired
+        ? BililiveRoomStatus.DEGRADED
+        : status
+    const effectiveReason =
+      status === BililiveRoomStatus.ONLINE && room.isCookieExpired
+        ? BililiveReasonCode.COOKIE_EXPIRED
+        : reasonCode
+    room.status = effectiveStatus
+    room.reasonCode = effectiveReason
+    room.bot.setStatus(mapRoomStatusToLoginStatus(effectiveStatus), effectiveReason)
   }
 
   private async startAllRooms(): Promise<void> {
@@ -756,7 +813,7 @@ export class BililiveService extends Service implements BililiveServiceApi {
         await this.handleSuperchatEvent(room, event)
         return
       case 'superchat-delete':
-        await this.handleSuperchatDeleteEvent(room, event)
+        this.handleSuperchatDeleteEvent(room, event)
         return
       case 'guard':
         await this.handleGuardEvent(room, event)
@@ -774,7 +831,7 @@ export class BililiveService extends Service implements BililiveServiceApi {
         await this.closeActiveSession(event.roomId, BililiveCloseReason.LIVE_END, event.timestamp)
         return
       case 'online':
-        await this.handleOnlineEvent(room, event.onlineCount, event.timestamp)
+        this.handleOnlineEvent(room, event.onlineCount, event.timestamp)
         return
       case 'warning':
       case 'cut-off':
@@ -802,12 +859,11 @@ export class BililiveService extends Service implements BililiveServiceApi {
       echoResult.matchedBy,
     )
 
-    await this.touchSessionEventTimestamp(room, event.timestamp)
+    this.recordSessionEventTimestamp(room, event.timestamp)
     this.statsBatcher?.enqueue(
       buildBaseViewerDelta(event.roomId, viewer, event.timestamp, { danmakuCount: 1 }),
     )
-    await appendBililiveEventLog(
-      this.serviceCtx.db,
+    this.recordEventLog(
       buildViewerEventLogEntry(viewer, {
         id: event.messageId,
         roomId: event.roomId,
@@ -852,15 +908,14 @@ export class BililiveService extends Service implements BililiveServiceApi {
     room: ManagedRoomRuntime,
     gift: BililiveGiftEvent,
   ): Promise<void> {
-    await this.touchSessionEventTimestamp(room, gift.timestamp)
+    this.recordSessionEventTimestamp(room, gift.timestamp)
     this.statsBatcher?.enqueue(
       buildBaseViewerDelta(gift.roomId, gift.viewer, gift.timestamp, {
         giftCount: gift.count,
         giftTotalFen: gift.priceFen,
       }),
     )
-    await appendBililiveEventLog(
-      this.serviceCtx.db,
+    this.recordEventLog(
       buildViewerEventLogEntry(gift.viewer, {
         id: gift.eventId,
         roomId: gift.roomId,
@@ -888,15 +943,14 @@ export class BililiveService extends Service implements BililiveServiceApi {
     event: Extract<RawBililiveInboundEvent, { readonly kind: 'superchat' }>,
   ): Promise<void> {
     const viewer = await this.resolveViewerSnapshot(room, event.viewer, event.timestamp)
-    await this.touchSessionEventTimestamp(room, event.timestamp)
+    this.recordSessionEventTimestamp(room, event.timestamp)
     this.statsBatcher?.enqueue(
       buildBaseViewerDelta(event.roomId, viewer, event.timestamp, {
         scCount: 1,
         scTotalFen: event.priceFen,
       }),
     )
-    await appendBililiveEventLog(
-      this.serviceCtx.db,
+    this.recordEventLog(
       buildViewerEventLogEntry(viewer, {
         id: event.eventId,
         roomId: event.roomId,
@@ -926,11 +980,11 @@ export class BililiveService extends Service implements BililiveServiceApi {
     })
   }
 
-  private async handleSuperchatDeleteEvent(
+  private handleSuperchatDeleteEvent(
     room: ManagedRoomRuntime,
     event: Extract<RawBililiveInboundEvent, { readonly kind: 'superchat-delete' }>,
-  ): Promise<void> {
-    await appendBililiveEventLog(this.serviceCtx.db, {
+  ): void {
+    this.recordEventLog({
       id: event.eventId,
       roomId: event.roomId,
       sessionId: room.activeSessionId,
@@ -966,15 +1020,14 @@ export class BililiveService extends Service implements BililiveServiceApi {
       unit: event.unit,
       priceFen: event.priceFen,
     }
-    await this.touchSessionEventTimestamp(room, event.timestamp)
+    this.recordSessionEventTimestamp(room, event.timestamp)
     this.statsBatcher?.enqueue(
       buildBaseViewerDelta(event.roomId, elevatedViewer, event.timestamp, {
         guardCount: event.count,
         guardTotalFen: event.priceFen,
       }),
     )
-    await appendBililiveEventLog(
-      this.serviceCtx.db,
+    this.recordEventLog(
       buildViewerEventLogEntry(elevatedViewer, {
         id: event.eventId,
         roomId: event.roomId,
@@ -1005,7 +1058,7 @@ export class BililiveService extends Service implements BililiveServiceApi {
     >,
   ): Promise<void> {
     const viewer = await this.resolveViewerSnapshot(room, event.viewer, event.timestamp)
-    await this.touchSessionEventTimestamp(room, event.timestamp)
+    this.recordSessionEventTimestamp(room, event.timestamp)
     const count = event.kind === 'like' ? event.count : 1
     this.statsBatcher?.enqueue(
       buildBaseViewerDelta(event.roomId, viewer, event.timestamp, {
@@ -1038,19 +1091,17 @@ export class BililiveService extends Service implements BililiveServiceApi {
     this.serviceCtx.emit(BililiveEventType.SHARE, basePayload)
   }
 
-  private async handleOnlineEvent(
+  private handleOnlineEvent(
     room: ManagedRoomRuntime,
     onlineCount: number,
     timestamp: number,
-  ): Promise<void> {
+  ): void {
     room.onlineCount = onlineCount
     if (room.activeSessionId !== null) {
-      await asBililiveDb(this.serviceCtx.db.kysely)
-        .updateTable('bililive__sessions')
-        .set({ peak_online: onlineCount })
-        .where('id', '=', room.activeSessionId)
-        .where('peak_online', '<', onlineCount)
-        .execute()
+      this.statsBatcher?.enqueueSessionActivity({
+        sessionId: room.activeSessionId,
+        peakOnline: onlineCount,
+      })
     }
     this.serviceCtx.emit(BililiveEventType.ONLINE, {
       roomId: room.roomId,
@@ -1065,7 +1116,7 @@ export class BililiveService extends Service implements BililiveServiceApi {
   ): Promise<void> {
     const eventType =
       event.kind === 'warning' ? BililiveEventType.WARNING : BililiveEventType.CUT_OFF
-    await appendBililiveEventLog(this.serviceCtx.db, {
+    this.recordEventLog({
       id: event.eventId,
       roomId: event.roomId,
       sessionId: room.activeSessionId,
@@ -1093,25 +1144,74 @@ export class BililiveService extends Service implements BililiveServiceApi {
     await this.closeActiveSession(event.roomId, BililiveCloseReason.CUT_OFF, event.timestamp)
   }
 
-  private async openOrReuseSession(
+  private runSerializedSessionOp<T>(operation: () => Promise<T>): Promise<T> {
+    const next = this.sessionChain.then(operation)
+    this.sessionChain = next.then(
+      () => undefined,
+      () => undefined,
+    )
+    return next
+  }
+
+  private openOrReuseSession(
     roomId: string,
     title: string,
     areaName: string,
     timestamp: number,
   ): Promise<string> {
-    const existing = await this.getActiveSession(roomId)
-    if (existing !== null) {
-      this.setRoomActiveSessionId(roomId, existing.id)
-      return existing.id
-    }
+    return this.runSerializedSessionOp(async () => {
+      const trackedSessionId = this.activeSessionIdsByRoomId.get(roomId) ?? null
+      const outcome = await this.ensureOrCreateSessionInTrx(
+        roomId,
+        title,
+        areaName,
+        timestamp,
+        trackedSessionId,
+      )
+      this.setRoomActiveSessionId(roomId, outcome.sessionId)
+      if (outcome.isNewlyCreated) {
+        this.serviceCtx.emit(BililiveEventType.LIVE_START, {
+          roomId,
+          sessionId: outcome.sessionId,
+          title,
+          areaName: areaName.length > 0 ? areaName : undefined,
+          timestamp,
+        })
+      }
+      return outcome.sessionId
+    })
+  }
 
-    const sessionId = randomUUID()
-    await this.serviceCtx.db.transaction(async (rawTrx) => {
+  private ensureOrCreateSessionInTrx(
+    roomId: string,
+    title: string,
+    areaName: string,
+    timestamp: number,
+    trackedSessionId: string | null,
+  ): Promise<{ readonly sessionId: string; readonly isNewlyCreated: boolean }> {
+    return this.serviceCtx.db.transaction(async (rawTrx) => {
       const trx = asBililiveDb(rawTrx)
+      if (trackedSessionId !== null) {
+        const trackedRow = await trx
+          .selectFrom('bililive__sessions')
+          .select('id')
+          .where('id', '=', trackedSessionId)
+          .where('room_id', '=', roomId)
+          .where('ended_at', 'is', null)
+          .executeTakeFirst()
+        if (trackedRow !== undefined) {
+          return { sessionId: trackedRow.id, isNewlyCreated: false }
+        }
+      }
+
+      // Idempotently close any untracked dangling sessions for this room before opening a fresh one.
+      await closeOrphanedSessionsInTrx(trx, timestamp, roomId)
+
+      const newSessionId = randomUUID()
       await trx
         .insertInto('bililive__sessions')
         .values({
-          id: sessionId,
+          id: newSessionId,
           room_id: roomId,
           started_at: timestamp,
           ended_at: null,
@@ -1120,70 +1220,63 @@ export class BililiveService extends Service implements BililiveServiceApi {
           first_event_at: null,
           last_event_at: null,
           peak_online: 0,
-          stats_json: '{}',
+          stats_json: EMPTY_SESSION_STATS_JSON,
           close_reason: null,
         })
         .execute()
+      return { sessionId: newSessionId, isNewlyCreated: true }
     })
-
-    this.setRoomActiveSessionId(roomId, sessionId)
-    this.serviceCtx.emit(BililiveEventType.LIVE_START, {
-      roomId,
-      sessionId,
-      title,
-      areaName: areaName.length > 0 ? areaName : undefined,
-      timestamp,
-    })
-    return sessionId
   }
 
-  private async closeActiveSession(
+  private closeActiveSession(
     roomId: string,
     reason: 'liveEnd' | 'cutOff' | 'manual',
     timestamp: number,
   ): Promise<void> {
-    const active = await this.getActiveSession(roomId)
-    if (active === null) {
+    return this.runSerializedSessionOp(async () => {
+      // Flush buffered viewer_stats, event logs, and session timestamps before closing the session.
+      await this.statsBatcher?.flush()
+      const active = await this.getActiveSession(roomId)
+      if (active === null) {
+        this.setRoomActiveSessionId(roomId, null)
+        return
+      }
+
+      await asBililiveDb(this.serviceCtx.db.kysely)
+        .updateTable('bililive__sessions')
+        .set({ ended_at: timestamp, close_reason: reason })
+        .where('room_id', '=', roomId)
+        .where('ended_at', 'is', null)
+        .execute()
+
       this.setRoomActiveSessionId(roomId, null)
-      return
-    }
-
-    await asBililiveDb(this.serviceCtx.db.kysely)
-      .updateTable('bililive__sessions')
-      .set({ ended_at: timestamp, close_reason: reason })
-      .where('id', '=', active.id)
-      .where('ended_at', 'is', null)
-      .execute()
-
-    this.setRoomActiveSessionId(roomId, null)
-    this.serviceCtx.emit(BililiveEventType.LIVE_END, {
-      roomId,
-      sessionId: active.id,
-      reason,
-      timestamp,
+      this.serviceCtx.emit(BililiveEventType.LIVE_END, {
+        roomId,
+        sessionId: active.id,
+        reason,
+        timestamp,
+      })
     })
   }
 
-  private async touchSessionEventTimestamp(
-    room: ManagedRoomRuntime,
-    timestamp: number,
-  ): Promise<void> {
+  private recordSessionEventTimestamp(room: ManagedRoomRuntime, timestamp: number): void {
     if (room.activeSessionId === null) return
-    const db = asBililiveDb(this.serviceCtx.db.kysely)
-    await db
-      .updateTable('bililive__sessions')
-      .set({ first_event_at: timestamp })
-      .where('id', '=', room.activeSessionId)
-      .where('first_event_at', 'is', null)
-      .execute()
-    await db
-      .updateTable('bililive__sessions')
-      .set({ last_event_at: timestamp })
-      .where('id', '=', room.activeSessionId)
-      .execute()
+    this.statsBatcher?.enqueueSessionActivity({
+      sessionId: room.activeSessionId,
+      eventTimestamp: timestamp,
+    })
+  }
+
+  private recordEventLog(entry: AppendBililiveEventLogInput): void {
+    this.statsBatcher?.enqueueEventLog(entry)
   }
 
   private setRoomActiveSessionId(roomId: string, sessionId: string | null): void {
+    if (sessionId === null) {
+      this.activeSessionIdsByRoomId.delete(roomId)
+    } else {
+      this.activeSessionIdsByRoomId.set(roomId, sessionId)
+    }
     for (const room of this.roomsByConfigId.values()) {
       if (room.roomId === roomId) {
         room.activeSessionId = sessionId
@@ -1245,7 +1338,20 @@ export class BililiveService extends Service implements BililiveServiceApi {
   private async flushAndClearStatsBatcher(batcher: BililiveStatsBatcher): Promise<void> {
     batcher.stopTimer()
     await this.drainInboundChains()
+    await this.sessionChain
     await batcher.flush()
+    const openSessionIds = [...this.activeSessionIdsByRoomId.values()]
+    if (openSessionIds.length > 0) {
+      await closeOpenSessionsWithReason(
+        this.serviceCtx.db,
+        openSessionIds,
+        BililiveCloseReason.SHUTDOWN,
+        this.now(),
+      )
+      for (const roomId of [...this.activeSessionIdsByRoomId.keys()]) {
+        this.setRoomActiveSessionId(roomId, null)
+      }
+    }
     this.deps.onTeardownStep?.(BililiveTeardownStep.FLUSH_STATS)
     this.statsBatcher = null
   }

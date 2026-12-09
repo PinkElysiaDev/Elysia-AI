@@ -29,6 +29,7 @@ const HTTP_STATUS_TOO_MANY_REQUESTS = 429
 const HTTP_STATUS_NOT_IMPLEMENTED = 501
 const HTTP_STATUS_BAD_GATEWAY = 502
 const WHITESPACE_COLLAPSE_PATTERN = /\s+/g
+const DEFAULT_COOKIE_EXPIRED_MESSAGE = 'Bilibili Web cookie expired or invalid'
 
 /**
  * Transport callback dispatching a single danmaku chunk to Bilibili Web `msg/send`.
@@ -56,6 +57,8 @@ export interface BililiveBotOptions {
   readonly sendIntervalMs?: number
   /** Injectable wall-clock function returning UTC milliseconds (defaults to `Date.now`). */
   readonly now?: () => number
+  /** Optional hook notified when outbound delivery detects expired or invalid Web credentials. */
+  readonly onAuthExpired?: (reason: string) => void
 }
 
 /**
@@ -196,6 +199,8 @@ export class BililiveBot extends Bot {
   private readonly sender: BililiveDanmakuSender | null
   private readonly sendIntervalMs: number
   private readonly now: () => number
+  private readonly onAuthExpired: ((reason: string) => void) | undefined
+  private isOutboundDisabled = false
   private resolvedRoomId: string
   private lastSendAt = 0
   private sendSequence = 0
@@ -216,11 +221,20 @@ export class BililiveBot extends Bot {
     this.sender = options.sender
     this.sendIntervalMs = options.sendIntervalMs ?? DEFAULT_SEND_INTERVAL_MS
     this.now = options.now ?? (() => Date.now())
+    this.onAuthExpired = options.onAuthExpired
   }
 
   /** Whether this bot is permitted and configured to send outbound danmaku. */
   get canSendDanmaku(): boolean {
-    return this.mode !== BililiveMode.OPEN && this.sender !== null
+    return this.mode !== BililiveMode.OPEN && this.sender !== null && !this.isOutboundDisabled
+  }
+
+  /**
+   * Disable outbound danmaku delivery at runtime (for example after Web cookie expiration)
+   * so subsequent send attempts fail fast with `PROTO_UNSUPPORTED_CAPABILITY`.
+   */
+  disableOutbound(): void {
+    this.isOutboundDisabled = true
   }
 
   /** Resolved canonical Bilibili room ID currently bound to this bot. */
@@ -258,6 +272,18 @@ export class BililiveBot extends Bot {
 
     const outcome = await activeSender.sendChunk(roomId, text, signal)
     if (!outcome.ok) {
+      if (outcome.isAuthExpired) {
+        const reason = outcome.error ?? DEFAULT_COOKIE_EXPIRED_MESSAGE
+        this.disableOutbound()
+        this.onAuthExpired?.(reason)
+        throw createProtocolError({
+          code: ProtocolErrorCode.UPSTREAM_FAILED,
+          message: reason,
+          httpStatus: HTTP_STATUS_BAD_GATEWAY,
+          retryable: false,
+          details: { roomId, isAuthExpired: true },
+        })
+      }
       if (outcome.isRateLimited) {
         throw createProtocolError({
           code: ProtocolErrorCode.RATE_LIMITED,
@@ -285,7 +311,7 @@ export class BililiveBot extends Bot {
   }
 
   private requireDanmakuSender(): BililiveDanmakuSender {
-    if (this.mode !== BililiveMode.OPEN && this.sender !== null) {
+    if (this.mode !== BililiveMode.OPEN && this.sender !== null && !this.isOutboundDisabled) {
       return this.sender
     }
     throw createProtocolError({

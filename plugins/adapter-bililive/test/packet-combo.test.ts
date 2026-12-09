@@ -51,6 +51,7 @@ const EXPECTED_WEB_GOLD_FEN = 100
 const WEB_SILVER_GIFT_COINS = 5_000
 const WEB_SC_RMB = 50
 const EXPECTED_WEB_SC_FEN = 5_000
+const OVERFLOW_TEST_VALUE = 1e308
 const WEB_GUARD_MONTHS = 2
 const EXPECTED_WEB_GUARD_FEN = 39_600
 
@@ -355,7 +356,11 @@ describe('Protocol normalization (integer priceFen & timestamp defense)', () => 
       EXPECTED_OPEN_GIFT_FEN,
     )
     expect(normalizeCoinToFen(OPEN_GIFT_UNIT_COINS, false)).toBe(0)
+    expect(normalizeCoinToFen(OVERFLOW_TEST_VALUE, true)).toBe(Number.MAX_SAFE_INTEGER)
+    expect(Number.isSafeInteger(normalizeCoinToFen(OVERFLOW_TEST_VALUE, true))).toBe(true)
     expect(normalizeRmbToFen(OPEN_SC_RMB)).toBe(EXPECTED_OPEN_SC_FEN)
+    expect(normalizeRmbToFen(OVERFLOW_TEST_VALUE)).toBe(Number.MAX_SAFE_INTEGER)
+    expect(Number.isSafeInteger(normalizeRmbToFen(OVERFLOW_TEST_VALUE))).toBe(true)
     expect(normalizeTimestampMs(SECONDS_TIMESTAMP, FALLBACK_TIMESTAMP_MS)).toBe(
       SECONDS_TIMESTAMP * 1_000,
     )

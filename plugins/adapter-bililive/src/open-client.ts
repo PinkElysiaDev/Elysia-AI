@@ -518,6 +518,11 @@ export function parseOpenPlatformCommand(
   return parser(roomId, body, timestamp, anchorOpenId, fallbackNow)
 }
 
+function extractGameIdFromStartData(payload: Record<string, unknown>): string {
+  const gameInfo = asJsonRecord(payload.game_info)
+  return gameInfo !== null ? readRecordString(gameInfo, 'game_id') : ''
+}
+
 function extractSessionFromStartData(
   payload: Record<string, unknown>,
   fallbackRoomId: string,
@@ -657,18 +662,7 @@ export class BililiveOpenClient {
     const session = this.activeSession
     if (session === null) return false
     this.activeSession = null
-    try {
-      await this.postOpenApi(
-        OPEN_END_PATH,
-        { app_id: this.credentials.appId, game_id: session.gameId },
-        DEFAULT_OPEN_APP_END_TIMEOUT_MS,
-      )
-    } catch (error) {
-      this.logger?.warn(
-        { err: error, roomConfigId: this.roomConfigId },
-        'Open Platform appEnd failed during session release',
-      )
-    }
+    await this.releaseGameId(session.gameId)
     return true
   }
 
@@ -696,28 +690,37 @@ export class BililiveOpenClient {
     closeWebSocketSafely(socket, WS_NORMAL_CLOSE_CODE, WS_CLOSING_REASON)
   }
 
+  private async releaseGameId(gameId: string): Promise<void> {
+    try {
+      await this.postOpenApi(
+        OPEN_END_PATH,
+        { app_id: this.credentials.appId, game_id: gameId },
+        DEFAULT_OPEN_APP_END_TIMEOUT_MS,
+      )
+    } catch (error) {
+      this.logger?.warn(
+        { err: error, roomConfigId: this.roomConfigId, gameId },
+        'Open Platform appEnd failed during session release',
+      )
+    }
+  }
+
   private async startFreshSession(): Promise<void> {
     if (this.isStopped || this.isHaltedFatal) return
 
-    let envelope: OpenApiResponseEnvelope
-    try {
-      envelope = await this.postOpenApi(
-        OPEN_START_PATH,
-        { code: this.credentials.identityCode, app_id: this.credentials.appId },
-        this.httpTimeoutMs,
-      )
-    } catch (error) {
-      if (this.isStopped || this.isHaltedFatal) return
-      this.logger?.warn(
-        { err: error, roomConfigId: this.roomConfigId },
-        'Open Platform appStart transport error; scheduling backoff reconnect',
-      )
-      this.onStatusChange({ status: BililiveRoomStatus.RECONNECTING })
-      this.scheduleReconnect(false)
+    const envelope = await this.requestAppStartEnvelope()
+    if (envelope === null) return
+
+    const returnedGameId =
+      envelope.code === OPEN_RESPONSE_OK_CODE && envelope.data !== undefined
+        ? extractGameIdFromStartData(envelope.data)
+        : ''
+
+    if (this.isStopped || this.isHaltedFatal) {
+      // Release any remote session allocated while stop() raced with appStart to prevent 7008 leaks.
+      if (returnedGameId.length > 0) await this.releaseGameId(returnedGameId)
       return
     }
-
-    if (this.isStopped || this.isHaltedFatal) return
     if (envelope.code !== OPEN_RESPONSE_OK_CODE) {
       this.handleOpenApiError(envelope.code, envelope.message)
       return
@@ -727,8 +730,7 @@ export class BililiveOpenClient {
       ? extractSessionFromStartData(envelope.data, this.resolvedRoomId)
       : null
     if (session === null) {
-      this.onStatusChange({ status: BililiveRoomStatus.RECONNECTING })
-      this.scheduleReconnect(false)
+      await this.handleIncompleteStartData(returnedGameId)
       return
     }
 
@@ -741,6 +743,38 @@ export class BililiveOpenClient {
       anchorUid: session.anchorUid,
     })
     this.dialWebSocket(session, 0)
+  }
+
+  private async requestAppStartEnvelope(): Promise<OpenApiResponseEnvelope | null> {
+    try {
+      return await this.postOpenApi(
+        OPEN_START_PATH,
+        { code: this.credentials.identityCode, app_id: this.credentials.appId },
+        this.httpTimeoutMs,
+      )
+    } catch (error) {
+      if (this.isStopped || this.isHaltedFatal) return null
+      this.logger?.warn(
+        { err: error, roomConfigId: this.roomConfigId },
+        'Open Platform appStart transport error; scheduling backoff reconnect',
+      )
+      this.onStatusChange({ status: BililiveRoomStatus.RECONNECTING })
+      this.scheduleReconnect(false)
+      return null
+    }
+  }
+
+  private async handleIncompleteStartData(returnedGameId: string): Promise<void> {
+    // Close the partially initialized remote game_id before reconnecting so next appStart does not hit 7008.
+    if (returnedGameId.length > 0) {
+      this.logger?.warn(
+        { roomConfigId: this.roomConfigId, gameId: returnedGameId },
+        'Open Platform appStart returned incomplete session data; releasing dangling game_id',
+      )
+      await this.releaseGameId(returnedGameId)
+    }
+    this.onStatusChange({ status: BililiveRoomStatus.RECONNECTING })
+    this.scheduleReconnect(false)
   }
 
   private handleOpenApiError(code: number, message: string): void {
