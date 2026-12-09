@@ -269,9 +269,10 @@ export const JukeboxSourceSecretsSchema = z.object({
 export type JukeboxSourceSecrets = z.infer<typeof JukeboxSourceSecretsSchema>
 
 /**
- * Nested Zod v4 schema for optional official upstream API endpoint overrides per online source.
+ * Nested Zod v4 schema for optional upstream API or custom self-hosted proxy endpoint
+ * overrides per online source.
  *
- * Every override must still satisfy the strict official domain allowlist and HTTPS rules.
+ * Every override must still satisfy HTTPS, non-internal hostname, and DNS-pinned SSRF checks.
  */
 export const JukeboxSourceEndpointsSchema = z.object({
   netease: z.string().optional(),
@@ -323,6 +324,7 @@ export const JukeboxPluginConfig = z.object({
   localMusicDir: z.string().min(1).default(DEFAULT_LOCAL_MUSIC_DIR),
   guardPriorityEnabled: z.boolean().default(true),
   paidCutInMinFen: z.number().int().min(0).default(DEFAULT_PAID_CUT_IN_MIN_FEN),
+  endpoints: JukeboxSourceEndpointsSchema.prefault({}),
   sourceEndpoints: JukeboxSourceEndpointsSchema.prefault({}),
   sourceSecrets: JukeboxSourceSecretsSchema.prefault({}),
 })
@@ -454,6 +456,32 @@ export interface JukeboxPlaylistItemRecord extends JukeboxTrack {
 }
 
 /**
+ * Input accepted by {@link JukeboxServiceApi.createPlaylist}.
+ */
+export interface JukeboxCreatePlaylistInput {
+  readonly name: string
+  readonly kind?: JukeboxPlaylistKind
+  readonly enabled?: boolean
+  readonly loopMode?: JukeboxPlaylistLoopMode
+  readonly sortOrder?: number
+  readonly source?: string
+  readonly ref?: string
+}
+
+/**
+ * Partial update patch accepted by {@link JukeboxServiceApi.updatePlaylist}.
+ */
+export interface JukeboxUpdatePlaylistInput {
+  readonly name?: string
+  readonly kind?: JukeboxPlaylistKind
+  readonly enabled?: boolean
+  readonly loopMode?: JukeboxPlaylistLoopMode
+  readonly sortOrder?: number
+  readonly source?: string
+  readonly ref?: string
+}
+
+/**
  * Materialized play history entry stored in `jukebox__play_history`.
  */
 export interface JukeboxPlayHistoryRecord extends JukeboxTrack {
@@ -525,10 +553,34 @@ export interface JukeboxServiceApi {
   listBlockRules(): Promise<readonly JukeboxBlockRule[]>
   /** List all persisted playlists from `jukebox__playlists`. */
   listPlaylists(): Promise<readonly JukeboxPlaylistRecord[]>
+  /** List all persisted track items in a playlist ordered by `position ASC`. */
+  listPlaylistItems(playlistId: string): Promise<readonly JukeboxPlaylistItemRecord[]>
+  /** Create and persist a new playlist in `jukebox__playlists`. */
+  createPlaylist(input: JukeboxCreatePlaylistInput): Promise<JukeboxPlaylistRecord>
+  /** Update playlist metadata or activation state in `jukebox__playlists`. */
+  updatePlaylist(
+    playlistId: string,
+    patch: JukeboxUpdatePlaylistInput,
+  ): Promise<JukeboxPlaylistRecord>
+  /** Delete a playlist and cascade-delete its items from `jukebox__playlist_items`. */
+  deletePlaylist(playlistId: string): Promise<boolean>
+  /** Resolve (if query) and append a track to `jukebox__playlist_items`. */
+  addPlaylistItem(
+    playlistId: string,
+    trackOrQuery: JukeboxTrack | string,
+    source?: MusicSourceKind,
+  ): Promise<JukeboxPlaylistItemRecord>
+  /** Remove a single item from `jukebox__playlist_items` and update `item_count`. */
+  removePlaylistItem(playlistId: string, itemId: string): Promise<boolean>
+  /** Reorder items within a playlist according to `orderedItemIds`. */
+  reorderPlaylistItems(
+    playlistId: string,
+    orderedItemIds: readonly string[],
+  ): Promise<readonly JukeboxPlaylistItemRecord[]>
   /** Return masked online source endpoints and secret status (`'***'` or `null`). */
   getMaskedSourceConfig(): JukeboxMaskedSourceConfig
-  /** Update an online source endpoint/secret reference with anti-masked-leak verification. */
-  updateSourceConfig(update: JukeboxSourceConfigUpdate): JukeboxMaskedSourceConfig
+  /** Update and persist an online source endpoint/secret reference with anti-masked-leak verification. */
+  updateSourceConfig(update: JukeboxSourceConfigUpdate): Promise<JukeboxMaskedSourceConfig>
   /** Return an immutable snapshot of current playback, pending queue, and pause state. */
   getSnapshot(): JukeboxSnapshot
 }

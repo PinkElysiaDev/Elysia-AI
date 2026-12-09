@@ -928,7 +928,7 @@ describe('plugin-jukebox queue state machine, priority, idle rotation, crash rec
     expect(audio.playCalls.at(-1)?.url?.startsWith('file://')).toBe(true)
 
     // Masked source config update accepts valid secret reference and hides raw value behind '***'.
-    const updatedCfg = kernel.root.jukebox.updateSourceConfig({
+    const updatedCfg = await kernel.root.jukebox.updateSourceConfig({
       source: MusicSourceKind.NETEASE,
       cookieSecretRef: ['$', '{secret:jukebox.netease_cookie}'].join(''),
     })

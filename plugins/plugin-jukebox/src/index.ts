@@ -14,6 +14,7 @@ export {
   findPostResolveBlockMatch,
   findPreResolveBlockMatch,
   JukeboxBlacklistStore,
+  normalizeBlacklistText,
   throwBlockedTrackError,
 } from './blacklist.ts'
 export {
@@ -23,6 +24,7 @@ export {
   JUKEBOX_CAPABILITY_SKIP,
   JUKEBOX_TOOL_CANCEL_OWN,
   JUKEBOX_TOOL_GET_QUEUE,
+  JUKEBOX_TOOL_MANAGE_PLAYLIST,
   JUKEBOX_TOOL_REQUEST_SONG,
   JUKEBOX_TOOL_SKIP_CURRENT,
   type RegisterJukeboxCommandsDeps,
@@ -68,6 +70,7 @@ export {
   JukeboxBlockMatchMode,
   type JukeboxBlockRule,
   JukeboxBlockTarget,
+  type JukeboxCreatePlaylistInput,
   type JukeboxEnqueueParams,
   JukeboxErrorCode,
   type JukeboxMaskedSourceConfig,
@@ -89,6 +92,7 @@ export {
   type JukeboxSourceSecrets,
   JukeboxSourceSecretsSchema,
   type JukeboxTrack,
+  type JukeboxUpdatePlaylistInput,
   type JukeboxVoteSkipResult,
   MASKED_SECRET_VALUE,
   MAX_PER_USER_LIMIT,
@@ -133,7 +137,9 @@ export {
   type NowPlayingJsonPayload,
   NowPlayingWriter,
   resolveNowPlayingJsonPath,
+  sanitizeNowPlayingField,
 } from './now-playing.ts'
+export { JukeboxPlaylistStore } from './playlists.ts'
 export {
   computeQueuePriority,
   JukeboxQueueEngine,
@@ -143,8 +149,12 @@ export {
   createJukeboxPlugin,
   JukeboxService,
   type JukeboxServiceRuntimeOptions,
+  resolveConfiguredSourceCookie,
 } from './service.ts'
 export {
+  type BilibiliSourceAdapterOptions,
+  type BilibiliWbiKeys,
+  type BilibiliWbiSignedResult,
   createBilibiliSourceAdapter,
   createDefaultMusicSourceAdapters,
   createKugouSourceAdapter,
@@ -154,6 +164,8 @@ export {
   createQqMusicSourceAdapter,
   DEFAULT_SOURCE_ENDPOINTS,
   DEFAULT_SOURCE_REQUEST_TIMEOUT_MS,
+  deriveBilibiliMixinKey,
+  extractBilibiliWbiKeyFromUrl,
   extractLocalPrefixedPath,
   extractSongRefFromOfficialUrl,
   isUrlLikeQuery,
@@ -170,6 +182,7 @@ export {
   type SafeSourceFetchOptions,
   safeSourceFetch,
   safeSourceFetchJson,
+  signBilibiliWbiParams,
   validateResolvedStreamUrl,
 } from './sources/index.ts'
 export {
@@ -177,7 +190,9 @@ export {
   assertSafeSecretUpdate,
   assertSecretReferenceOnly,
   assertUsableOutboundCredential,
+  buildSourceAllowlistRules,
   defaultJukeboxDnsLookup,
+  extractCustomAllowedHostsForSource,
   identifySourceByUrl,
   isBlockedInternalHostname,
   isHostAllowedForSource,
@@ -190,6 +205,7 @@ export {
   type ResolvedIpRecord,
   type SafeSecretUpdateResult,
   type SecretUpdateValidationInput,
+  type SourceAllowlistRules,
   validateLocalMusicFilePath,
   validateOutboundSourceUrl,
 } from './ssrf-guard.ts'

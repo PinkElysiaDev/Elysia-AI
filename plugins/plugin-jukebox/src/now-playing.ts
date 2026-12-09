@@ -11,6 +11,41 @@ const NULL_BYTE_CHAR = '\0'
 const TXT_EXTENSION = '.txt'
 const JSON_EXTENSION = '.json'
 const JSON_INDENT_SPACES = 2
+const ASCII_MAX_CONTROL_CODE = 0x1f
+const ASCII_DEL_CODE = 0x7f
+const UNICODE_LINE_SEP_CODE = 0x2028
+const UNICODE_PARA_SEP_CODE = 0x2029
+
+/**
+ * Strip ASCII control characters (`0x00–0x1F`, `0x7F`), tabs, newlines (`\r`/`\n`), and
+ * Unicode line/paragraph separators from Now-Playing metadata so untrusted danmaku titles
+ * or usernames cannot inject extra lines into single-line OBS text sources.
+ *
+ * @param rawValue - Untrusted metadata string (title, artist, album, or requester name).
+ * @returns Sanitized single-line display string.
+ */
+export function sanitizeNowPlayingField(rawValue: string): string {
+  let sanitized = ''
+  let prevWasControl = false
+  for (let index = 0; index < rawValue.length; index += 1) {
+    const code = rawValue.charCodeAt(index)
+    const isControl =
+      code <= ASCII_MAX_CONTROL_CODE ||
+      code === ASCII_DEL_CODE ||
+      code === UNICODE_LINE_SEP_CODE ||
+      code === UNICODE_PARA_SEP_CODE
+    if (isControl) {
+      if (!prevWasControl) {
+        sanitized += ' '
+        prevWasControl = true
+      }
+    } else {
+      sanitized += rawValue[index]
+      prevWasControl = false
+    }
+  }
+  return sanitized.trim()
+}
 
 /**
  * Structured payload serialized into the companion `now-playing.json` file.
@@ -42,12 +77,11 @@ export interface NowPlayingJsonPayload {
  */
 export function formatNowPlayingText(item: JukeboxQueueItem | null, isPaused: boolean): string {
   if (item === null) return ''
-  const titlePart = item.artist.length > 0 ? `${item.title} - ${item.artist}` : item.title
-  const requesterTag = item.isIdle
-    ? '空闲歌单'
-    : item.userName.length > 0
-      ? `点歌: ${item.userName}`
-      : ''
+  const title = sanitizeNowPlayingField(item.title)
+  const artist = sanitizeNowPlayingField(item.artist)
+  const userName = sanitizeNowPlayingField(item.userName)
+  const titlePart = artist.length > 0 ? `${title} - ${artist}` : title
+  const requesterTag = item.isIdle ? '空闲歌单' : userName.length > 0 ? `点歌: ${userName}` : ''
   const pausedPrefix = isPaused ? '[已暂停] ' : ''
   return requesterTag.length > 0
     ? `${pausedPrefix}${titlePart} (${requesterTag})`
@@ -128,12 +162,12 @@ export class NowPlayingWriter {
                 id: item.id,
                 source: item.source,
                 songId: item.songId,
-                title: item.title,
-                artist: item.artist,
-                album: item.album,
+                title: sanitizeNowPlayingField(item.title),
+                artist: sanitizeNowPlayingField(item.artist),
+                album: sanitizeNowPlayingField(item.album),
                 durationMs: item.durationMs,
                 coverUrl: item.coverUrl,
-                userName: item.userName,
+                userName: sanitizeNowPlayingField(item.userName),
                 isIdle: item.isIdle,
               },
         updatedAt: this.now(),

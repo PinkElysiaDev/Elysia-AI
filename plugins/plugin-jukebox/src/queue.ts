@@ -120,6 +120,22 @@ interface InterruptedPlaybackState {
   readonly resumePositionMs: number
 }
 
+interface IdlePlaylistSlice {
+  readonly id: string
+  readonly loopMode: JukeboxPlaylistLoopMode
+  readonly tracks: readonly JukeboxTrack[]
+}
+
+interface IdleRotationRound {
+  readonly signature: string
+  readonly tracks: readonly JukeboxTrack[]
+  cursor: number
+}
+
+function buildTrackKey(track: Pick<JukeboxTrack, 'source' | 'songId'>): string {
+  return `${track.source}:${track.songId}`
+}
+
 function compareQueueOrder(left: JukeboxQueueItem, right: JukeboxQueueItem): number {
   if (left.priority !== right.priority) return right.priority - left.priority
   return left.position - right.position
@@ -183,7 +199,8 @@ export class JukeboxQueueEngine {
   private isExecutorOffline = false
   private interruptedState: InterruptedPlaybackState | null = null
   private maxDurationTimer: ReturnType<typeof setTimeout> | null = null
-  private idleCursor = 0
+  private idleRound: IdleRotationRound | null = null
+  private lastIdleTrackKey: string | null = null
   private isDisposed = false
   private readonly voteSkipVoters = new Set<string>()
   private readonly lastRequestAtByUser = new Map<string, number>()
@@ -648,6 +665,45 @@ export class JukeboxQueueEngine {
     this.isDisposed = true
     this.clearMaxDurationTimer()
     this.voteSkipVoters.clear()
+    this.idleRound = null
+  }
+
+  /**
+   * Invalidate the cached idle-playlist shuffle round after any playlist mutation so the
+   * next idle selection reflects updated playlists, tracks, or loop modes immediately.
+   */
+  invalidateIdleRotation(): void {
+    this.idleRound = null
+  }
+
+  /**
+   * Kick off idle-playlist playback immediately if idle mode is enabled, audio is online,
+   * nothing is currently playing, and the user queue is empty.
+   */
+  async tryStartIdleIfIdle(): Promise<void> {
+    if (!this.deps.config.idleEnabled || this.isDisposed) return
+    await this.serialMutex.runExclusive(async () => {
+      if (this.currentItem === null && this.pendingItems.length === 0 && !this.isExecutorOffline) {
+        await this.advanceQueueLocked()
+      }
+    })
+  }
+
+  /**
+   * Resolve a song query, song ID, `local:<path>`, or official HTTPS URL into a canonical
+   * {@link JukeboxTrack} using the jukebox's SSRF-protected source adapters and blacklist checks.
+   *
+   * @param query - Song title, artist, ID, `local:<path>`, or official HTTPS URL.
+   * @param source - Optional explicit source override.
+   * @returns Resolved canonical {@link JukeboxTrack}.
+   */
+  async resolveTrack(query: string, source?: MusicSourceKind): Promise<JukeboxTrack> {
+    return this.resolveAndCheckTrack({
+      queryOrTrack: query,
+      userId: IDLE_USER_ID,
+      userName: IDLE_USER_NAME,
+      source,
+    })
   }
 
   private async resolveAndCheckTrack(params: JukeboxEnqueueParams): Promise<JukeboxTrack> {
@@ -789,7 +845,10 @@ export class JukeboxQueueEngine {
     return this.selectNextIdleTrackLocked()
   }
 
-  private async loadPlayableIdleTracksLocked(): Promise<readonly JukeboxTrack[]> {
+  private async loadIdlePlaylistSlicesLocked(): Promise<{
+    readonly slices: readonly IdlePlaylistSlice[]
+    readonly signature: string
+  }> {
     const db = asJukeboxDb(this.deps.db.kysely)
     const playlists = await db
       .selectFrom('jukebox__playlists')
@@ -797,11 +856,14 @@ export class JukeboxQueueEngine {
       .where('kind', '=', JukeboxPlaylistKind.IDLE)
       .where('enabled', '=', 1)
       .orderBy('sort_order', 'asc')
+      .orderBy('created_at', 'asc')
       .execute()
-    if (playlists.length === 0) return []
+    if (playlists.length === 0) return { slices: [], signature: '' }
 
     const enabledRules = await this.deps.blacklistStore.listEnabledRules()
-    const flattened: JukeboxTrack[] = []
+    const slices: IdlePlaylistSlice[] = []
+    const signatureParts: string[] = []
+
     for (const rawPlaylist of playlists) {
       const playlist = mapPlaylistRow(rawPlaylist)
       const rawItems = await db
@@ -809,26 +871,94 @@ export class JukeboxQueueEngine {
         .selectAll()
         .where('playlist_id', '=', playlist.id)
         .orderBy('position', 'asc')
+        .orderBy('added_at', 'asc')
         .execute()
-      const items = rawItems.map(mapPlaylistItemRow)
-      const ordered =
-        playlist.loopMode === JukeboxPlaylistLoopMode.SHUFFLE
-          ? shuffleTracks(items, this.randomFn)
-          : items
-      flattened.push(
-        ...ordered.filter((entry) => findPostResolveBlockMatch(entry, enabledRules) === null),
+      const unblocked = rawItems
+        .map(mapPlaylistItemRow)
+        .filter((entry) => findPostResolveBlockMatch(entry, enabledRules) === null)
+      if (unblocked.length === 0) continue
+
+      slices.push({
+        id: playlist.id,
+        loopMode: playlist.loopMode,
+        tracks: unblocked,
+      })
+      const itemIds = unblocked
+        .map((entry) => `${entry.id}:${entry.source}:${entry.songId}`)
+        .join(',')
+      signatureParts.push(
+        `${playlist.id}|${playlist.loopMode}|${String(playlist.sortOrder)}|${itemIds}`,
       )
     }
-    return flattened
+
+    return { slices, signature: signatureParts.join(';') }
+  }
+
+  private buildNextIdleRound(
+    slices: readonly IdlePlaylistSlice[],
+    signature: string,
+  ): IdleRotationRound {
+    const roundTracks: JukeboxTrack[] = []
+    let firstSliceIsShuffle = false
+
+    for (const [sliceIndex, slice] of slices.entries()) {
+      if (sliceIndex === 0 && slice.loopMode === JukeboxPlaylistLoopMode.SHUFFLE) {
+        firstSliceIsShuffle = true
+      }
+      const ordered =
+        slice.loopMode === JukeboxPlaylistLoopMode.SHUFFLE
+          ? shuffleTracks(slice.tracks, this.randomFn)
+          : [...slice.tracks]
+      roundTracks.push(...ordered)
+    }
+
+    // Avoid immediate back-to-back repeat across shuffle round boundaries when possible.
+    if (
+      firstSliceIsShuffle &&
+      roundTracks.length > 1 &&
+      this.lastIdleTrackKey !== null &&
+      roundTracks[0] !== undefined &&
+      buildTrackKey(roundTracks[0]) === this.lastIdleTrackKey
+    ) {
+      const swapIndex = roundTracks.findIndex(
+        (candidate, idx) => idx > 0 && buildTrackKey(candidate) !== this.lastIdleTrackKey,
+      )
+      if (swapIndex > 0) {
+        const firstTrack = roundTracks[0]
+        const swapTrack = roundTracks[swapIndex]
+        if (firstTrack !== undefined && swapTrack !== undefined) {
+          roundTracks[0] = swapTrack
+          roundTracks[swapIndex] = firstTrack
+        }
+      }
+    }
+
+    return {
+      signature,
+      tracks: Object.freeze(roundTracks),
+      cursor: 0,
+    }
   }
 
   private async selectNextIdleTrackLocked(): Promise<JukeboxQueueItem | null> {
-    const flattened = await this.loadPlayableIdleTracksLocked()
-    if (flattened.length === 0) return null
+    const { slices, signature } = await this.loadIdlePlaylistSlicesLocked()
+    if (slices.length === 0) {
+      this.idleRound = null
+      return null
+    }
 
-    const chosen = flattened[this.idleCursor % flattened.length]
-    this.idleCursor = (this.idleCursor + 1) % flattened.length
+    if (
+      this.idleRound === null ||
+      this.idleRound.signature !== signature ||
+      this.idleRound.cursor >= this.idleRound.tracks.length
+    ) {
+      this.idleRound = this.buildNextIdleRound(slices, signature)
+    }
+
+    const chosen = this.idleRound.tracks[this.idleRound.cursor]
+    this.idleRound.cursor += 1
     if (chosen === undefined) return null
+    this.lastIdleTrackKey = buildTrackKey(chosen)
 
     const idleItem: JukeboxQueueItem = Object.freeze({
       source: chosen.source,

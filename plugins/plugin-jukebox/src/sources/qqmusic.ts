@@ -22,6 +22,15 @@ const QQMUSIC_REFERER = 'https://y.qq.com/'
 const QQMUSIC_STREAM_HOST_BASE = 'https://ws.stream.qqmusic.qq.com/'
 const QQMUSIC_SONG_URL_PATTERN = /\/(?:songDetail|song)\/([A-Za-z0-9]+)(?:\.html)?/
 const QQMUSIC_MID_PATTERN = /^[A-Za-z0-9]{4,32}$/
+const QQMUSIC_DEFAULT_GUID = '1429839143'
+const QQMUSIC_VKEY_MODULE = 'vkey.GetVkeyServer'
+const QQMUSIC_VKEY_METHOD = 'CgiGetVkey'
+const QQMUSIC_UIN = '0'
+const QQMUSIC_LOGIN_FLAG = 1
+const QQMUSIC_PLATFORM = '20'
+const QQMUSIC_DEFAULT_SONGTYPE = 0
+const HTTP_METHOD_POST = 'POST'
+const CONTENT_TYPE_JSON = 'application/json'
 const MS_PER_SECOND = 1_000
 const ARTIST_SEPARATOR = ' / '
 
@@ -144,6 +153,19 @@ async function resolveQqMusicTrackById(
   return firstSong !== undefined ? mapQqSongToTrack(firstSong) : null
 }
 
+function extractQqSipBase(payload: unknown): string {
+  if (!isPlainRecord(payload)) return QQMUSIC_STREAM_HOST_BASE
+  const req0 = isPlainRecord(payload.req_0) ? payload.req_0 : null
+  const dataObj = req0 !== null && isPlainRecord(req0.data) ? req0.data : null
+  const sipList = dataObj !== null && Array.isArray(dataObj.sip) ? dataObj.sip : []
+  for (const candidate of sipList) {
+    if (typeof candidate === 'string' && candidate.trim().startsWith('https://')) {
+      return candidate.trim()
+    }
+  }
+  return QQMUSIC_STREAM_HOST_BASE
+}
+
 async function resolveQqMusicStreamUrl(
   track: JukeboxTrack,
   ctx: MusicSourceContext,
@@ -151,14 +173,31 @@ async function resolveQqMusicStreamUrl(
 ): Promise<ResolvedAudioStream> {
   const base = ctx.endpoints[MusicSourceKind.QQMUSIC]
   const vkeyUrl = new URL('/cgi-bin/musicu.fcg', base)
-  vkeyUrl.searchParams.set('format', 'json')
-  vkeyUrl.searchParams.set('songmid', track.songId)
+  const requestBody = JSON.stringify({
+    req_0: {
+      module: QQMUSIC_VKEY_MODULE,
+      method: QQMUSIC_VKEY_METHOD,
+      param: {
+        guid: QQMUSIC_DEFAULT_GUID,
+        songmid: [track.songId],
+        songtype: [QQMUSIC_DEFAULT_SONGTYPE],
+        uin: QQMUSIC_UIN,
+        loginflag: QQMUSIC_LOGIN_FLAG,
+        platform: QQMUSIC_PLATFORM,
+      },
+    },
+  })
 
   const payload = await safeSourceFetchJson({
     source: MusicSourceKind.QQMUSIC,
     url: vkeyUrl.href,
     ctx,
-    headers: { Referer: QQMUSIC_REFERER },
+    method: HTTP_METHOD_POST,
+    headers: {
+      Referer: QQMUSIC_REFERER,
+      'Content-Type': CONTENT_TYPE_JSON,
+    },
+    body: requestBody,
     signal,
   })
 
@@ -171,9 +210,8 @@ async function resolveQqMusicStreamUrl(
     })
   }
 
-  const rawAudioUrl = purl.startsWith('https://')
-    ? purl
-    : new URL(purl, QQMUSIC_STREAM_HOST_BASE).href
+  const streamHostBase = extractQqSipBase(payload)
+  const rawAudioUrl = purl.startsWith('https://') ? purl : new URL(purl, streamHostBase).href
   const verifiedUrl = await validateResolvedStreamUrl(
     rawAudioUrl,
     MusicSourceKind.QQMUSIC,

@@ -2,6 +2,9 @@
  * Outbound SSRF protection, official per-source domain allowlists, local music path
  * containment (anti-traversal / anti-symlink escape), and anti-masked-credential-leak
  * validation for `@elysia-ai/plugin-jukebox`.
+ *
+ * Delegates IPv4/IPv6 CIDR classification, obfuscated-IP blocking, hostname blocklisting,
+ * and DNS validation directly to `@elysia-ai/kernel`'s unified L0 SSRF guard.
  */
 
 import { lookup as dnsLookupPromises } from 'node:dns/promises'
@@ -9,7 +12,16 @@ import { lstat, realpath } from 'node:fs/promises'
 import { isIP } from 'node:net'
 import path from 'node:path'
 import { pathToFileURL } from 'node:url'
-import { isPathInsideRoot, parseExactSecretReference } from '@elysia-ai/kernel'
+import {
+  ElysiaError,
+  isBlockedHostname,
+  isPathInsideRoot,
+  isPrivateOrReservedIp,
+  type OutboundDnsLookupFn,
+  parseExactSecretReference,
+  type ResolvedIpRecord,
+  validateOutboundUrl,
+} from '@elysia-ai/kernel'
 import {
   createJukeboxError,
   JukeboxErrorCode,
@@ -17,6 +29,8 @@ import {
   MusicSourceKind,
   type OnlineMusicSourceKind,
 } from './config.ts'
+
+export { isPrivateOrReservedIp, type ResolvedIpRecord }
 
 /** Maximum redirect hops followed with per-hop SSRF and allowlist verification. */
 export const MAX_SOURCE_REDIRECT_HOPS = 5
@@ -36,7 +50,7 @@ export const ALLOWED_LOCAL_AUDIO_EXTENSIONS: ReadonlySet<string> = new Set([
  * Strict official domain allowlists per online music source (exact hosts + suffix domains).
  *
  * Covers official API, song page, and audio CDN hosts while rejecting arbitrary third-party
- * or internal hosts.
+ * or multi-tenant shared CDN hosts (such as wildcard `.akamaized.net`).
  */
 export const OFFICIAL_SOURCE_DOMAIN_ALLOWLIST: Readonly<
   Record<OnlineMusicSourceKind, readonly string[]>
@@ -65,7 +79,8 @@ export const OFFICIAL_SOURCE_DOMAIN_ALLOWLIST: Readonly<
     'b23.tv',
     '.bilivideo.com',
     '.bilivideo.cn',
-    '.akamaized.net',
+    'upos-hz-mirrorakam.akamaized.net',
+    'upos-sz-mirrorakam.akamaized.net',
   ]),
   [MusicSourceKind.KUGOU]: Object.freeze([
     'kugou.com',
@@ -88,9 +103,14 @@ export const OFFICIAL_SOURCE_DOMAIN_ALLOWLIST: Readonly<
 })
 
 const HTTPS_PROTOCOL = 'https:'
+const ALLOWED_HTTPS_PROTOCOLS: readonly string[] = Object.freeze([HTTPS_PROTOCOL])
 const NULL_BYTE_CHAR = '\0'
 const ENCODED_NULL_BYTE_PATTERN = /%00/i
 const WINDOWS_UNC_PREFIX = '\\\\'
+const IPV4_FAMILY = 4 as const
+const IPV6_FAMILY = 6 as const
+const MAX_ASCII_CONTROL_CODE = 0x1f
+const ASCII_DEL_CODE = 0x7f
 const MASKED_ASTERISK_PATTERN = /^[*•·]{3,}$/
 const MASKED_PLACEHOLDER_LITERALS: ReadonlySet<string> = new Set([
   MASKED_SECRET_VALUE,
@@ -102,94 +122,18 @@ const MASKED_PLACEHOLDER_LITERALS: ReadonlySet<string> = new Set([
 ])
 const MASKED_PLACEHOLDER_TOKEN_PATTERN = /(?:\*{3,}|\[redacted\]|<redacted>|\[masked\]|<masked>)/i
 
-const BLOCKED_EXACT_HOSTNAMES: ReadonlySet<string> = new Set([
-  'localhost',
-  'localhost.localdomain',
-  'ip6-localhost',
-  'ip6-loopback',
-  'metadata.google.internal',
-  'metadata.goog',
-  'instance-data',
-])
-
-const BLOCKED_HOSTNAME_SUFFIXES: readonly string[] = Object.freeze([
-  '.localhost',
-  '.localdomain',
-  '.local',
-  '.internal',
-  '.home.arpa',
-])
-
-const IPV4_FAMILY = 4 as const
-const IPV6_FAMILY = 6 as const
-const IPV4_OCTET_COUNT = 4
-const IPV4_OCTET_BITS = 8
-const IPV4_BIT_LENGTH = 32
-const IPV4_MAX_OCTET = 255
-const IPV4_ALL_BITS_MASK = 0xffff_ffff
-const DECIMAL_RADIX = 10
-const HEX_RADIX = 16
-const IPV6_GROUP_COUNT = 8
-const IPV6_GROUP_BITS = 16
-const IPV6_MAX_GROUP = 0xffff
-const IPV6_EMBEDDED_IPV4_GROUP_COUNT = 2
-const IPV6_TRANSLATED_ZERO_PREFIX_COUNT = 4
-const IPV6_MAPPED_ZERO_PREFIX_COUNT = 5
-const IPV6_COMPAT_ZERO_PREFIX_COUNT = 6
-const IPV6_MAPPED_TAG_GROUP = 0xffff
-const IPV6_DISCARD_PREFIX_GROUP = 0x0100
-const IPV6_TEREDO_FIRST_GROUP = 0x2001
-const IPV6_NAT64_FIRST_GROUP = 0x0064
-const IPV6_NAT64_SECOND_GROUP = 0xff9b
-const IPV6_NAT64_LOCAL_THIRD_GROUP = 0x0001
-const IPV6_SIX_TO_FOUR_PREFIX = 0x2002
-const IPV6_ULA_MASK = 0xfe00
-const IPV6_ULA_PREFIX = 0xfc00
-const IPV6_LINK_LOCAL_MASK = 0xffc0
-const IPV6_LINK_LOCAL_PREFIX = 0xfe80
-const IPV6_SITE_LOCAL_PREFIX = 0xfec0
-const IPV6_MULTICAST_MASK = 0xff00
-const IPV6_MULTICAST_PREFIX = 0xff00
-const IPV6_ZONE_DELIMITER = '%'
-const IPV6_DOUBLE_COLON = '::'
-const IPV6_SINGLE_COLON = ':'
-const IPV4_DECIMAL_OCTET_PATTERN = /^(?:0|[1-9]\d{0,2})$/
-const IPV6_HEX_GROUP_PATTERN = /^[0-9a-f]{1,4}$/
-
-interface Ipv4CidrRange {
-  readonly network: number
-  readonly prefixLength: number
-}
-
-const IPV4_BLOCKED_CIDR_RANGES: readonly Ipv4CidrRange[] = Object.freeze([
-  { network: 0x0000_0000, prefixLength: 8 },
-  { network: 0x0a00_0000, prefixLength: 8 },
-  { network: 0x6440_0000, prefixLength: 10 },
-  { network: 0x7f00_0000, prefixLength: 8 },
-  { network: 0xa9fe_0000, prefixLength: 16 },
-  { network: 0xac10_0000, prefixLength: 12 },
-  { network: 0xc000_0000, prefixLength: 24 },
-  { network: 0xc0a8_0000, prefixLength: 16 },
-  { network: 0xc612_0000, prefixLength: 15 },
-  { network: 0xe000_0000, prefixLength: 4 },
-  { network: 0xf000_0000, prefixLength: 4 },
-])
-
-/**
- * Single DNS resolution record returned by {@link JukeboxDnsLookupFn}.
- */
-export interface ResolvedIpRecord {
-  readonly address: string
-  readonly family: typeof IPV4_FAMILY | typeof IPV6_FAMILY
-}
-
 /**
  * Injectable DNS lookup signature returning all A/AAAA records for a hostname.
  */
-export type JukeboxDnsLookupFn = (
-  hostname: string,
-  signal?: AbortSignal,
-) => Promise<readonly ResolvedIpRecord[]>
+export type JukeboxDnsLookupFn = OutboundDnsLookupFn
+
+/**
+ * Split host and suffix allowlist rules accepted by `@elysia-ai/kernel`'s L0 SSRF guard.
+ */
+export interface SourceAllowlistRules {
+  readonly allowedHosts: readonly string[]
+  readonly allowedHostSuffixes: readonly string[]
+}
 
 /**
  * Input validated by {@link assertSafeSecretUpdate} to block masked-credential exfiltration.
@@ -210,8 +154,6 @@ export interface SafeSecretUpdateResult {
   readonly secretRef: string | undefined
 }
 
-type Ipv6Groups = readonly [number, number, number, number, number, number, number, number]
-
 function stripIpv6Brackets(hostname: string): string {
   if (hostname.startsWith('[') && hostname.endsWith(']')) {
     return hostname.slice(1, -1)
@@ -227,6 +169,14 @@ function trimTrailingDots(value: string): string {
   return endIndex === value.length ? value : value.slice(0, endIndex)
 }
 
+function hasControlChar(value: string): boolean {
+  for (let index = 0; index < value.length; index += 1) {
+    const code = value.charCodeAt(index)
+    if (code <= MAX_ASCII_CONTROL_CODE || code === ASCII_DEL_CODE) return true
+  }
+  return false
+}
+
 /**
  * Normalize a raw hostname string (lowercase, strip IPv6 brackets and trailing FQDN dots).
  *
@@ -237,160 +187,15 @@ export function normalizeHostname(rawHostname: string): string {
   return trimTrailingDots(stripIpv6Brackets(rawHostname.trim().toLowerCase()))
 }
 
-function parseIpv4ToUint32(address: string): number | null {
-  const parts = address.split('.')
-  if (parts.length !== IPV4_OCTET_COUNT) return null
-
-  let result = 0
-  for (const part of parts) {
-    if (!IPV4_DECIMAL_OCTET_PATTERN.test(part)) return null
-    const octet = Number.parseInt(part, DECIMAL_RADIX)
-    if (octet > IPV4_MAX_OCTET) return null
-    result = ((result << IPV4_OCTET_BITS) | octet) >>> 0
-  }
-  return result
-}
-
-function isBlockedIpv4Uint32(addressInt: number): boolean {
-  for (const range of IPV4_BLOCKED_CIDR_RANGES) {
-    const mask = (IPV4_ALL_BITS_MASK << (IPV4_BIT_LENGTH - range.prefixLength)) >>> 0
-    if ((addressInt & mask) >>> 0 === range.network) {
-      return true
-    }
-  }
-  return false
-}
-
-function expandEmbeddedIpv4Tail(rawIpv6: string): string | null {
-  const lastColonIndex = rawIpv6.lastIndexOf(IPV6_SINGLE_COLON)
-  if (lastColonIndex < 0) return null
-  const ipv4Int = parseIpv4ToUint32(rawIpv6.slice(lastColonIndex + 1))
-  if (ipv4Int === null) return null
-
-  const highGroup = (ipv4Int >>> IPV6_GROUP_BITS).toString(HEX_RADIX)
-  const lowGroup = (ipv4Int & IPV6_MAX_GROUP).toString(HEX_RADIX)
-  return `${rawIpv6.slice(0, lastColonIndex + 1)}${highGroup}:${lowGroup}`
-}
-
-function parseHexGroupSegment(segment: string): readonly number[] | null {
-  if (segment.length === 0) return []
-  const groups: number[] = []
-  for (const token of segment.split(IPV6_SINGLE_COLON)) {
-    if (!IPV6_HEX_GROUP_PATTERN.test(token)) return null
-    groups.push(Number.parseInt(token, HEX_RADIX))
-  }
-  return groups
-}
-
-function parseIpv6Groups(rawIp: string): Ipv6Groups | null {
-  const normalized = rawIp.includes('.') ? expandEmbeddedIpv4Tail(rawIp) : rawIp
-  if (normalized === null) return null
-
-  const parts = normalized.split(IPV6_DOUBLE_COLON)
-  if (parts.length > IPV6_EMBEDDED_IPV4_GROUP_COUNT) return null
-
-  const [leftSeg = '', rightSeg = ''] = parts
-  const leftGroups = parseHexGroupSegment(leftSeg)
-  if (leftGroups === null) return null
-
-  if (parts.length === 1) {
-    return leftGroups.length === IPV6_GROUP_COUNT ? (leftGroups as unknown as Ipv6Groups) : null
-  }
-
-  const rightGroups = parseHexGroupSegment(rightSeg)
-  if (rightGroups === null) return null
-
-  const missingZeros = IPV6_GROUP_COUNT - leftGroups.length - rightGroups.length
-  if (missingZeros < 1) return null
-
-  return [
-    ...leftGroups,
-    ...new Array<number>(missingZeros).fill(0),
-    ...rightGroups,
-  ] as unknown as Ipv6Groups
-}
-
-function hasZeroPrefix(groups: readonly number[], count: number): boolean {
-  for (let index = 0; index < count; index += 1) {
-    if (groups[index] !== 0) return false
-  }
-  return true
-}
-
-function combineGroupsToIpv4(highGroup: number, lowGroup: number): number {
-  return ((highGroup << IPV6_GROUP_BITS) | lowGroup) >>> 0
-}
-
-function isBlockedIpv6Groups(groups: Ipv6Groups): boolean {
-  const [first, second, third, fourth, fifth, sixth, seventh, eighth] = groups
-  const isZeroOrMapped =
-    hasZeroPrefix(groups, IPV6_COMPAT_ZERO_PREFIX_COUNT) ||
-    (hasZeroPrefix(groups, IPV6_MAPPED_ZERO_PREFIX_COUNT) && sixth === IPV6_MAPPED_TAG_GROUP) ||
-    (hasZeroPrefix(groups, IPV6_TRANSLATED_ZERO_PREFIX_COUNT) &&
-      fifth === IPV6_MAPPED_TAG_GROUP &&
-      sixth === 0)
-  if (isZeroOrMapped) return true
-
-  const isLocalOrReserved =
-    (first & IPV6_ULA_MASK) === IPV6_ULA_PREFIX ||
-    (first & IPV6_LINK_LOCAL_MASK) === IPV6_LINK_LOCAL_PREFIX ||
-    (first & IPV6_LINK_LOCAL_MASK) === IPV6_SITE_LOCAL_PREFIX ||
-    (first & IPV6_MULTICAST_MASK) === IPV6_MULTICAST_PREFIX ||
-    (first === IPV6_DISCARD_PREFIX_GROUP && second === 0 && third === 0 && fourth === 0) ||
-    (first === IPV6_TEREDO_FIRST_GROUP && second === 0) ||
-    (first === IPV6_NAT64_FIRST_GROUP &&
-      second === IPV6_NAT64_SECOND_GROUP &&
-      third === IPV6_NAT64_LOCAL_THIRD_GROUP)
-  if (isLocalOrReserved) return true
-
-  if (
-    first === IPV6_NAT64_FIRST_GROUP &&
-    second === IPV6_NAT64_SECOND_GROUP &&
-    hasZeroPrefix(groups.slice(IPV6_EMBEDDED_IPV4_GROUP_COUNT), IPV4_OCTET_COUNT)
-  ) {
-    return isBlockedIpv4Uint32(combineGroupsToIpv4(seventh, eighth))
-  }
-  return first === IPV6_SIX_TO_FOUR_PREFIX
-    ? isBlockedIpv4Uint32(combineGroupsToIpv4(second, third))
-    : false
-}
-
 /**
- * Determine whether a hostname refers to localhost, mDNS `.local`, or cloud metadata hosts.
+ * Determine whether a hostname refers to localhost, mDNS `.local`, internal domains,
+ * cloud metadata hosts, or a non-public IP literal via `@elysia-ai/kernel`.
  *
  * @param hostname - Raw or normalized hostname.
  * @returns `true` if the hostname is forbidden by SSRF policy.
  */
 export function isBlockedInternalHostname(hostname: string): boolean {
-  const normalized = normalizeHostname(hostname)
-  if (normalized.length === 0 || BLOCKED_EXACT_HOSTNAMES.has(normalized)) {
-    return true
-  }
-  return BLOCKED_HOSTNAME_SUFFIXES.some((suffix) => normalized.endsWith(suffix))
-}
-
-/**
- * Determine whether an IPv4 or IPv6 literal belongs to a private, loopback, link-local,
- * cloud metadata, unspecified, multicast, IPv4-mapped (`::ffff:*`), or non-public range.
- *
- * Fails closed (`true`) for zone-scoped or syntactically invalid IP addresses.
- *
- * @param ipAddress - Candidate IPv4 or IPv6 address literal.
- * @returns `true` if the IP must be rejected by SSRF defenses.
- */
-export function isPrivateOrReservedIp(ipAddress: string): boolean {
-  const normalized = stripIpv6Brackets(ipAddress.trim().toLowerCase())
-  if (normalized.length === 0 || normalized.includes(IPV6_ZONE_DELIMITER)) {
-    return true
-  }
-
-  const ipv4Int = parseIpv4ToUint32(normalized)
-  if (ipv4Int !== null) return isBlockedIpv4Uint32(ipv4Int)
-
-  const ipv6Groups = parseIpv6Groups(normalized)
-  if (ipv6Groups !== null) return isBlockedIpv6Groups(ipv6Groups)
-
-  return true
+  return isBlockedHostname(hostname)
 }
 
 /**
@@ -408,6 +213,7 @@ export function isHostAllowedForSource(hostname: string, source: OnlineMusicSour
   if (
     normalized.length === 0 ||
     normalized.startsWith('.') ||
+    isIP(normalized) !== 0 ||
     isBlockedInternalHostname(normalized)
   ) {
     return false
@@ -418,6 +224,84 @@ export function isHostAllowedForSource(hostname: string, source: OnlineMusicSour
       ? normalized.length > rule.length && normalized.endsWith(rule)
       : normalized === rule,
   )
+}
+
+/**
+ * Build exact-host and domain-suffix allowlists for `@elysia-ai/kernel`'s L0 SSRF guard,
+ * optionally extending a source's official list with validated operator-configured proxy hosts.
+ *
+ * @param source - Optional online music source; when omitted, merges all 5 official lists.
+ * @param extraAllowedHosts - Optional operator-configured custom proxy hostnames.
+ * @returns Frozen `{ allowedHosts, allowedHostSuffixes }` ruleset.
+ */
+export function buildSourceAllowlistRules(
+  source?: OnlineMusicSourceKind,
+  extraAllowedHosts?: readonly string[],
+): SourceAllowlistRules {
+  const entries =
+    source !== undefined
+      ? OFFICIAL_SOURCE_DOMAIN_ALLOWLIST[source]
+      : Object.values(OFFICIAL_SOURCE_DOMAIN_ALLOWLIST).flat()
+
+  const hostSet = new Set<string>()
+  const suffixSet = new Set<string>()
+  for (const rule of entries) {
+    if (rule.startsWith('.')) {
+      suffixSet.add(rule)
+    } else {
+      hostSet.add(rule)
+    }
+  }
+
+  for (const extraHost of extraAllowedHosts ?? []) {
+    const normalized = normalizeHostname(extraHost)
+    if (
+      normalized.length > 0 &&
+      !normalized.startsWith('.') &&
+      isIP(normalized) === 0 &&
+      !isBlockedInternalHostname(normalized)
+    ) {
+      hostSet.add(normalized)
+    }
+  }
+
+  return Object.freeze({
+    allowedHosts: Object.freeze([...hostSet]),
+    allowedHostSuffixes: Object.freeze([...suffixSet]),
+  })
+}
+
+/**
+ * Extract a validated custom proxy hostname for `source` from its configured endpoint URL
+ * when the operator has overridden the default official upstream host.
+ *
+ * @param source - Online music source identifier.
+ * @param configuredEndpoint - Active base URL configured for `source`.
+ * @returns Single-element array with the custom proxy hostname, or an empty array.
+ */
+export function extractCustomAllowedHostsForSource(
+  source: OnlineMusicSourceKind,
+  configuredEndpoint: string | undefined,
+): readonly string[] {
+  if (configuredEndpoint === undefined || configuredEndpoint.trim().length === 0) return []
+  let parsedUrl: URL
+  try {
+    parsedUrl = new URL(configuredEndpoint.trim())
+  } catch {
+    return []
+  }
+  if (parsedUrl.protocol !== HTTPS_PROTOCOL) return []
+  const host = normalizeHostname(parsedUrl.hostname)
+  if (
+    host.length === 0 ||
+    host.startsWith('.') ||
+    isIP(host) !== 0 ||
+    isBlockedInternalHostname(host) ||
+    isHostAllowedForSource(host, source)
+  ) {
+    return []
+  }
+  return Object.freeze([host])
 }
 
 /**
@@ -464,7 +348,31 @@ export async function defaultJukeboxDnsLookup(
   )
 }
 
-function assertPermittedSourceHost(parsedUrl: URL, source?: OnlineMusicSourceKind): void {
+function parseAndValidateHttpsEndpointUrl(rawUrl: string): URL {
+  const trimmed = rawUrl.trim()
+  if (
+    trimmed.length === 0 ||
+    trimmed.includes(NULL_BYTE_CHAR) ||
+    ENCODED_NULL_BYTE_PATTERN.test(trimmed) ||
+    hasControlChar(trimmed)
+  ) {
+    throw createJukeboxError({
+      code: JukeboxErrorCode.SSRF_BLOCKED,
+      message: 'Blocked empty or control-character-containing source URL',
+    })
+  }
+
+  let parsedUrl: URL
+  try {
+    parsedUrl = new URL(trimmed)
+  } catch (error: unknown) {
+    throw createJukeboxError({
+      code: JukeboxErrorCode.SSRF_BLOCKED,
+      message: `Invalid source URL "${trimmed}"`,
+      cause: error,
+    })
+  }
+
   if (parsedUrl.protocol !== HTTPS_PROTOCOL) {
     throw createJukeboxError({
       code: JukeboxErrorCode.SSRF_BLOCKED,
@@ -480,7 +388,12 @@ function assertPermittedSourceHost(parsedUrl: URL, source?: OnlineMusicSourceKin
   }
 
   const host = normalizeHostname(parsedUrl.hostname)
-  if (isBlockedInternalHostname(host) || isIP(host) !== 0) {
+  if (
+    host.length === 0 ||
+    host.startsWith('.') ||
+    isBlockedInternalHostname(host) ||
+    isIP(host) !== 0
+  ) {
     throw createJukeboxError({
       code: JukeboxErrorCode.SSRF_BLOCKED,
       message: `Blocked direct IP or internal hostname "${host}"`,
@@ -488,53 +401,15 @@ function assertPermittedSourceHost(parsedUrl: URL, source?: OnlineMusicSourceKin
     })
   }
 
-  const isPermittedHost =
-    source !== undefined
-      ? isHostAllowedForSource(host, source)
-      : identifySourceByUrl(parsedUrl.href) !== null
-  if (!isPermittedHost) {
-    throw createJukeboxError({
-      code: JukeboxErrorCode.SSRF_BLOCKED,
-      message: `Hostname "${host}" is outside the official music source domain allowlist`,
-      details: { host, source: source ?? null },
-    })
-  }
-}
-
-function parseAndValidateHttpsUrl(rawUrl: string, source?: OnlineMusicSourceKind): URL {
-  const trimmed = rawUrl.trim()
-  if (
-    trimmed.length === 0 ||
-    trimmed.includes(NULL_BYTE_CHAR) ||
-    ENCODED_NULL_BYTE_PATTERN.test(trimmed)
-  ) {
-    throw createJukeboxError({
-      code: JukeboxErrorCode.SSRF_BLOCKED,
-      message: 'Blocked empty or null-byte-containing source URL',
-    })
-  }
-
-  let parsedUrl: URL
-  try {
-    parsedUrl = new URL(trimmed)
-  } catch (error: unknown) {
-    throw createJukeboxError({
-      code: JukeboxErrorCode.SSRF_BLOCKED,
-      message: `Invalid source URL "${trimmed}"`,
-      cause: error,
-    })
-  }
-
-  assertPermittedSourceHost(parsedUrl, source)
   return parsedUrl
 }
 
 /**
- * Validate an outbound online-source URL synchronously against HTTPS + official domain allowlist
- * rules and asynchronously against DNS resolution to reject private/loopback/metadata IPs.
+ * Validate an outbound online-source URL synchronously against HTTPS + allowlist rules and
+ * asynchronously against DNS resolution via `@elysia-ai/kernel`'s L0 {@link validateOutboundUrl}.
  *
  * @param rawUrl - Candidate HTTPS URL (including redirect targets).
- * @param options - Optional source scope, custom DNS lookup, and AbortSignal.
+ * @param options - Optional source scope, operator custom proxy hosts, DNS lookup, and AbortSignal.
  * @returns Validated {@link URL} instance safe for outbound fetch.
  * @throws {ElysiaError} With `RUNTIME_JUKEBOX_SSRF_BLOCKED` (403) on any SSRF violation.
  */
@@ -542,46 +417,49 @@ export async function validateOutboundSourceUrl(
   rawUrl: string,
   options?: {
     readonly source?: OnlineMusicSourceKind
+    readonly extraAllowedHosts?: readonly string[]
     readonly dnsLookup?: JukeboxDnsLookupFn
     readonly signal?: AbortSignal
   },
 ): Promise<URL> {
-  const parsedUrl = parseAndValidateHttpsUrl(rawUrl, options?.source)
-  const host = normalizeHostname(parsedUrl.hostname)
-  const dnsLookup = options?.dnsLookup ?? defaultJukeboxDnsLookup
+  const trimmed = rawUrl.trim()
+  const { allowedHosts, allowedHostSuffixes } = buildSourceAllowlistRules(
+    options?.source,
+    options?.extraAllowedHosts,
+  )
 
-  let addresses: readonly ResolvedIpRecord[]
   try {
-    addresses = await dnsLookup(host, options?.signal)
+    const validated = await validateOutboundUrl(trimmed, {
+      allowedProtocols: ALLOWED_HTTPS_PROTOCOLS,
+      allowedHosts,
+      allowedHostSuffixes,
+      allowLoopback: false,
+      lookupFn: options?.dnsLookup,
+      signal: options?.signal,
+    })
+    const bareHost = normalizeHostname(validated.url.hostname)
+    if (isIP(bareHost) !== 0) {
+      throw createJukeboxError({
+        code: JukeboxErrorCode.SSRF_BLOCKED,
+        message: `Blocked direct IP hostname "${bareHost}"`,
+        details: { host: bareHost },
+      })
+    }
+    return validated.url
   } catch (error: unknown) {
-    options?.signal?.throwIfAborted()
+    if (options?.signal?.aborted) {
+      throw options.signal.reason instanceof Error ? options.signal.reason : error
+    }
+    if (ElysiaError.is(error) && error.code === JukeboxErrorCode.SSRF_BLOCKED) {
+      throw error
+    }
     throw createJukeboxError({
       code: JukeboxErrorCode.SSRF_BLOCKED,
-      message: `DNS resolution failed for "${host}"`,
-      details: { host },
+      message: error instanceof Error ? error.message : `Blocked outbound source URL "${trimmed}"`,
+      details: ElysiaError.is(error) ? error.details : { source: options?.source ?? null },
       cause: error,
     })
   }
-
-  if (addresses.length === 0) {
-    throw createJukeboxError({
-      code: JukeboxErrorCode.SSRF_BLOCKED,
-      message: `DNS resolution returned no addresses for "${host}"`,
-      details: { host },
-    })
-  }
-
-  for (const record of addresses) {
-    if (isPrivateOrReservedIp(record.address)) {
-      throw createJukeboxError({
-        code: JukeboxErrorCode.SSRF_BLOCKED,
-        message: `Blocked SSRF target: "${host}" resolved to non-public IP "${record.address}"`,
-        details: { host, resolvedAddress: record.address },
-      })
-    }
-  }
-
-  return parsedUrl
 }
 
 async function resolveCanonicalAnchor(targetPath: string): Promise<string> {
@@ -783,19 +661,19 @@ export function assertSecretReferenceOnly(secretRef: string, fieldName: string):
 
 /**
  * Enforce anti-masked-credential-leak protection when updating an online source's endpoint
- * and/or secret reference.
+ * (official or operator self-hosted HTTPS proxy) and/or secret reference.
  *
  * Blocks the classic exfiltration attack where an attacker submits a masked placeholder (`***`)
  * while simultaneously changing the upstream endpoint host to trick the backend into forwarding
- * an existing stored Cookie to a different host. Also enforces official domain allowlisting and
- * `${secret:...}`-only storage on non-masked updates.
+ * an existing stored Cookie to a different host. Also enforces HTTPS + non-internal hostname
+ * checks and `${secret:...}` / `${env:...}`-only storage on non-masked updates.
  *
  * @param input - Current and submitted source endpoint & secret reference values.
  * @returns Validated next `{ endpoint, secretRef }` pair.
  * @throws {ElysiaError} With `RUNTIME_JUKEBOX_SECRET_LEAK_BLOCKED` (403), `RUNTIME_JUKEBOX_SSRF_BLOCKED` (403), or `RUNTIME_JUKEBOX_PLAINTEXT_SECRET_FORBIDDEN` (400).
  */
 export function assertSafeSecretUpdate(input: SecretUpdateValidationInput): SafeSecretUpdateResult {
-  const currentUrl = parseAndValidateHttpsUrl(input.currentEndpoint, input.source)
+  const currentUrl = parseAndValidateHttpsEndpointUrl(input.currentEndpoint)
   const submittedSecret = input.submittedSecretRef?.trim()
   const hasSubmittedMasked =
     submittedSecret !== undefined && isMaskedSecretPlaceholder(submittedSecret)
@@ -812,7 +690,7 @@ export function assertSafeSecretUpdate(input: SecretUpdateValidationInput): Safe
 
   const nextUrl =
     input.nextEndpoint !== undefined
-      ? parseAndValidateHttpsUrl(input.nextEndpoint, input.source)
+      ? parseAndValidateHttpsEndpointUrl(input.nextEndpoint)
       : currentUrl
   const isOriginChanged = nextUrl.origin !== currentUrl.origin
 

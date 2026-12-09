@@ -40,8 +40,12 @@ export interface MusicSourceContext {
   readonly rootDir: string
   readonly localMusicDir: string
   readonly endpoints: Readonly<Record<OnlineMusicSourceKind, string>>
-  readonly fetchFn: JukeboxFetchFn
-  readonly dnsLookup: JukeboxDnsLookupFn
+  /**
+   * Optional Fetch API override for deterministic tests. When omitted in production,
+   * outbound requests execute via `@elysia-ai/kernel`'s DNS-pinned `fetchWithPinnedSsrfGuard`.
+   */
+  readonly fetchFn?: JukeboxFetchFn
+  readonly dnsLookup?: JukeboxDnsLookupFn
   readonly resolveCookie: (source: OnlineMusicSourceKind) => string | undefined
   readonly requestTimeoutMs: number
 }

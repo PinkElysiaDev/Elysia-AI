@@ -515,7 +515,20 @@ describe('plugin-jukebox SSRF guard, local path isolation, anti-masked secret le
             }),
           )
         }
-        if (url.includes('/x/web-interface/search/type')) {
+        if (url.includes('/x/web-interface/nav')) {
+          return new Response(
+            JSON.stringify({
+              code: 0,
+              data: {
+                wbi_img: {
+                  img_url: 'https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png',
+                  sub_url: 'https://i0.hdslb.com/bfs/wbi/4932caff0ff746eab6f01bf08b70ac45.png',
+                },
+              },
+            }),
+          )
+        }
+        if (url.includes('/x/web-interface/wbi/search/type')) {
           return new Response(
             JSON.stringify({
               data: {

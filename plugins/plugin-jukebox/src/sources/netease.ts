@@ -20,7 +20,10 @@ import type { MusicSourceAdapter, MusicSourceContext, ResolvedAudioStream } from
 
 const NETEASE_REFERER = 'https://music.163.com/'
 const NETEASE_SEARCH_TYPE_SONG = '1'
+const NETEASE_DEFAULT_OFFSET = '0'
 const NETEASE_DEFAULT_BITRATE = '320000'
+const HTTP_METHOD_POST = 'POST'
+const CONTENT_TYPE_FORM_URLENCODED = 'application/x-www-form-urlencoded'
 const NETEASE_HASH_ID_PATTERN = /(?:^|[?&#])id=(\d+)/
 const NETEASE_NUMERIC_ID_PATTERN = /^\d{3,16}$/
 const ARTIST_SEPARATOR = ' / '
@@ -97,15 +100,23 @@ async function searchNeteaseTracks(
 ): Promise<readonly JukeboxTrack[]> {
   const base = ctx.endpoints[MusicSourceKind.NETEASE]
   const searchUrl = new URL('/api/cloudsearch/pc', base)
-  searchUrl.searchParams.set('s', query)
-  searchUrl.searchParams.set('type', NETEASE_SEARCH_TYPE_SONG)
-  searchUrl.searchParams.set('limit', String(limit))
+  const formBody = new URLSearchParams({
+    s: query,
+    type: NETEASE_SEARCH_TYPE_SONG,
+    limit: String(limit),
+    offset: NETEASE_DEFAULT_OFFSET,
+  }).toString()
 
   const payload = await safeSourceFetchJson({
     source: MusicSourceKind.NETEASE,
     url: searchUrl.href,
     ctx,
-    headers: { Referer: NETEASE_REFERER },
+    method: HTTP_METHOD_POST,
+    headers: {
+      Referer: NETEASE_REFERER,
+      'Content-Type': CONTENT_TYPE_FORM_URLENCODED,
+    },
+    body: formBody,
     signal,
   })
 
@@ -127,13 +138,20 @@ async function resolveNeteaseTrackById(
 
   const base = ctx.endpoints[MusicSourceKind.NETEASE]
   const detailUrl = new URL('/api/song/detail', base)
-  detailUrl.searchParams.set('ids', `[${normalizedId}]`)
+  const formBody = new URLSearchParams({
+    ids: `[${normalizedId}]`,
+  }).toString()
 
   const payload = await safeSourceFetchJson({
     source: MusicSourceKind.NETEASE,
     url: detailUrl.href,
     ctx,
-    headers: { Referer: NETEASE_REFERER },
+    method: HTTP_METHOD_POST,
+    headers: {
+      Referer: NETEASE_REFERER,
+      'Content-Type': CONTENT_TYPE_FORM_URLENCODED,
+    },
+    body: formBody,
     signal,
   })
 

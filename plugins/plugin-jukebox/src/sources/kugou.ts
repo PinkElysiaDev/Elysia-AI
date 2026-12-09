@@ -16,7 +16,12 @@ import {
   safeSourceFetchJson,
   validateResolvedStreamUrl,
 } from './http-client.ts'
-import type { MusicSourceAdapter, MusicSourceContext, ResolvedAudioStream } from './types.ts'
+import {
+  DEFAULT_SOURCE_ENDPOINTS,
+  type MusicSourceAdapter,
+  type MusicSourceContext,
+  type ResolvedAudioStream,
+} from './types.ts'
 
 const KUGOU_REFERER = 'https://www.kugou.com/'
 const KUGOU_DETAIL_ENDPOINT = 'https://wwwapi.kugou.com/yy/index.php'
@@ -97,6 +102,14 @@ async function searchKugouTracks(
   return Object.freeze(tracks.slice(0, limit))
 }
 
+function resolveKugouDetailUrl(ctx: MusicSourceContext): URL {
+  const configuredBase = ctx.endpoints[MusicSourceKind.KUGOU]
+  if (configuredBase !== DEFAULT_SOURCE_ENDPOINTS[MusicSourceKind.KUGOU]) {
+    return new URL('/yy/index.php', configuredBase)
+  }
+  return new URL(KUGOU_DETAIL_ENDPOINT)
+}
+
 async function resolveKugouTrackById(
   songId: string,
   ctx: MusicSourceContext,
@@ -105,7 +118,7 @@ async function resolveKugouTrackById(
   const trimmedId = songId.trim()
   if (!KUGOU_HASH_PATTERN.test(trimmedId)) return null
 
-  const detailUrl = new URL(KUGOU_DETAIL_ENDPOINT)
+  const detailUrl = resolveKugouDetailUrl(ctx)
   detailUrl.searchParams.set('r', 'play/getdata')
   detailUrl.searchParams.set('hash', trimmedId)
 
@@ -126,7 +139,7 @@ async function resolveKugouStreamUrl(
   ctx: MusicSourceContext,
   signal?: AbortSignal,
 ): Promise<ResolvedAudioStream> {
-  const detailUrl = new URL(KUGOU_DETAIL_ENDPOINT)
+  const detailUrl = resolveKugouDetailUrl(ctx)
   detailUrl.searchParams.set('r', 'play/getdata')
   detailUrl.searchParams.set('hash', track.songId)
 

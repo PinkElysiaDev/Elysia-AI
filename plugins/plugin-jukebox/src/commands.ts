@@ -21,8 +21,13 @@ import {
 } from '@elysia-ai/runtime'
 import { z } from 'zod'
 import {
+  createJukeboxError,
   JukeboxBlockMatchMode,
   JukeboxBlockTarget,
+  JukeboxErrorCode,
+  JukeboxPlaylistKind,
+  JukeboxPlaylistLoopMode,
+  type JukeboxPlaylistRecord,
   type JukeboxServiceApi,
   type JukeboxSnapshot,
   MusicSourceKindSchema,
@@ -53,6 +58,9 @@ export const JUKEBOX_TOOL_CANCEL_OWN = 'jukebox.cancel_own_song' as const
 
 /** Agent tool identifier exposed for `/队列`. */
 export const JUKEBOX_TOOL_GET_QUEUE = 'jukebox.get_queue' as const
+
+/** Agent tool identifier exposed for `/歌单`. */
+export const JUKEBOX_TOOL_MANAGE_PLAYLIST = 'jukebox.manage_playlist' as const
 
 const BILILIVE_PLATFORM_NAME = 'bililive'
 const RUNTIME_SERVICE_KEY = 'runtime'
@@ -109,6 +117,60 @@ const BlockSongArgsSchema = z.object({
     .meta({ short: 'r' })
     .describe('Optional human-readable block reason.'),
 })
+
+const PlaylistActionSchema = z.enum([
+  '创建',
+  '添加',
+  '删除',
+  '列表',
+  '启用',
+  '停用',
+  'create',
+  'add',
+  'delete',
+  'list',
+  'enable',
+  'disable',
+])
+
+const ManagePlaylistArgsSchema = z.object({
+  action: PlaylistActionSchema.meta({
+    positional: 0,
+    placeholder: '创建|添加|删除|列表|启用',
+  }).describe('Playlist management action: 创建/添加/删除/列表/启用/停用.'),
+  target: z
+    .string()
+    .trim()
+    .optional()
+    .meta({ positional: 1, placeholder: '歌单名称或ID' })
+    .describe('Target playlist name or ID.'),
+  query: z
+    .string()
+    .trim()
+    .optional()
+    .meta({ positional: 2, rest: true, placeholder: '歌曲关键词或曲目ID' })
+    .describe('Song query/ID/URL to add, or item ID to remove from the playlist.'),
+  kind: z
+    .enum([JukeboxPlaylistKind.IDLE, JukeboxPlaylistKind.NORMAL])
+    .optional()
+    .meta({ short: 'k' })
+    .describe('Playlist kind (`idle` or `normal`).'),
+  loopMode: z
+    .enum([JukeboxPlaylistLoopMode.CYCLE, JukeboxPlaylistLoopMode.SHUFFLE])
+    .optional()
+    .meta({ short: 'm' })
+    .describe('Playlist loop mode (`cycle` or `shuffle`).'),
+  source: MusicSourceKindSchema.optional()
+    .meta({ short: 's' })
+    .describe('Optional music source when resolving a song query to add.'),
+  enabled: z
+    .boolean()
+    .optional()
+    .meta({ short: 'e' })
+    .describe('Optional enabled status when creating a playlist.'),
+})
+
+type ManagePlaylistArgs = z.infer<typeof ManagePlaylistArgsSchema>
 
 /**
  * Dependencies required to mount jukebox permissions and commands.
@@ -308,6 +370,149 @@ function registerQueueCommand(deps: RegisterJukeboxCommandsDeps): Disposable {
   })
 }
 
+async function resolvePlaylistByIdOrName(
+  jukebox: JukeboxServiceApi,
+  rawTarget: string | undefined,
+): Promise<JukeboxPlaylistRecord> {
+  const target = rawTarget?.trim() ?? ''
+  if (target.length === 0) {
+    throw createJukeboxError({
+      code: JukeboxErrorCode.INVALID_INPUT,
+      message: '请指定歌单名称或 ID。',
+    })
+  }
+  const playlists = await jukebox.listPlaylists()
+  const matched =
+    playlists.find((entry) => entry.id === target) ??
+    playlists.find((entry) => entry.name === target)
+  if (matched === undefined) {
+    throw createJukeboxError({
+      code: JukeboxErrorCode.ITEM_NOT_FOUND,
+      message: `未找到歌单「${target}」。`,
+      details: { target },
+    })
+  }
+  return matched
+}
+
+async function formatPlaylistListSummary(
+  jukebox: JukeboxServiceApi,
+  rawTarget: string | undefined,
+): Promise<string> {
+  if (rawTarget !== undefined && rawTarget.trim().length > 0) {
+    const playlist = await resolvePlaylistByIdOrName(jukebox, rawTarget)
+    const items = await jukebox.listPlaylistItems(playlist.id)
+    if (items.length === 0) {
+      return `歌单「${playlist.name}」（ID: ${playlist.id}）当前暂无曲目。`
+    }
+    const lines = [
+      `歌单「${playlist.name}」（${playlist.kind}/${playlist.loopMode}，${playlist.enabled ? '已启用' : '已停用'}，共 ${String(items.length)} 首）：`,
+    ]
+    for (const [index, item] of items.entries()) {
+      const artistPart = item.artist.length > 0 ? ` - ${item.artist}` : ''
+      lines.push(
+        `${String(index + 1)}. ${item.title}${artistPart}（${item.source}，ID: ${item.id}）`,
+      )
+    }
+    return lines.join('\n')
+  }
+
+  const playlists = await jukebox.listPlaylists()
+  if (playlists.length === 0) return '当前没有已创建的歌单。'
+  const lines = [`已配置歌单（共 ${String(playlists.length)} 个）：`]
+  for (const [index, playlist] of playlists.entries()) {
+    const statusText = playlist.enabled ? '启用' : '停用'
+    lines.push(
+      `${String(index + 1)}. ${playlist.name} [${playlist.kind}/${playlist.loopMode}/${statusText}]（${String(playlist.itemCount)} 首，ID: ${playlist.id}）`,
+    )
+  }
+  return lines.join('\n')
+}
+
+async function executeManagePlaylistAction(
+  jukebox: JukeboxServiceApi,
+  args: ManagePlaylistArgs,
+): Promise<string> {
+  const action = args.action
+  if (action === '列表' || action === 'list') {
+    return formatPlaylistListSummary(jukebox, args.target)
+  }
+
+  if (action === '创建' || action === 'create') {
+    const name = args.target?.trim() ?? ''
+    if (name.length === 0) {
+      throw createJukeboxError({
+        code: JukeboxErrorCode.INVALID_INPUT,
+        message: '创建歌单时请提供歌单名称。',
+      })
+    }
+    const created = await jukebox.createPlaylist({
+      name,
+      kind: args.kind ?? JukeboxPlaylistKind.IDLE,
+      loopMode: args.loopMode ?? JukeboxPlaylistLoopMode.CYCLE,
+      enabled: args.enabled,
+    })
+    return `已创建歌单：${created.name}（ID: ${created.id}，类型: ${created.kind}，模式: ${created.loopMode}，状态: ${created.enabled ? '启用' : '停用'}）`
+  }
+
+  const playlist = await resolvePlaylistByIdOrName(jukebox, args.target)
+
+  if (action === '添加' || action === 'add') {
+    const query = args.query?.trim() ?? ''
+    if (query.length === 0) {
+      throw createJukeboxError({
+        code: JukeboxErrorCode.INVALID_INPUT,
+        message: '添加歌单曲目时请提供歌曲关键词、ID 或官方链接。',
+      })
+    }
+    const added = await jukebox.addPlaylistItem(playlist.id, query, args.source)
+    const artistPart = added.artist.length > 0 ? ` - ${added.artist}` : ''
+    return `已添加曲目至歌单「${playlist.name}」：${added.title}${artistPart}（曲目ID: ${added.id}）`
+  }
+
+  if (action === '启用' || action === 'enable' || action === '停用' || action === 'disable') {
+    const isEnable = action === '启用' || action === 'enable'
+    const updated = await jukebox.updatePlaylist(playlist.id, {
+      enabled: isEnable,
+      kind: args.kind,
+      loopMode: args.loopMode,
+    })
+    return `${isEnable ? '已启用' : '已停用'}歌单：${updated.name}（ID: ${updated.id}，模式: ${updated.loopMode}）`
+  }
+
+  const itemQuery = args.query?.trim() ?? ''
+  if (itemQuery.length > 0) {
+    const removedItem = await jukebox.removePlaylistItem(playlist.id, itemQuery)
+    if (!removedItem) {
+      throw createJukeboxError({
+        code: JukeboxErrorCode.ITEM_NOT_FOUND,
+        message: `歌单「${playlist.name}」中未找到曲目「${itemQuery}」。`,
+        details: { playlistId: playlist.id, itemId: itemQuery },
+      })
+    }
+    return `已从歌单「${playlist.name}」移除曲目（ID: ${itemQuery}）。`
+  }
+
+  await jukebox.deletePlaylist(playlist.id)
+  return `已删除歌单：${playlist.name}（ID: ${playlist.id}）`
+}
+
+function registerManagePlaylistCommand(deps: RegisterJukeboxCommandsDeps): Disposable {
+  return deps.commands.register({
+    name: '歌单',
+    aliases: ['playlist', 'jukebox-playlist'],
+    description: '管理点歌台歌单（创建/添加/删除/列表/启用/停用）',
+    args: ManagePlaylistArgsSchema,
+    requiredCapabilities: [JUKEBOX_CAPABILITY_MANAGE],
+    exposeAsTool: true,
+    toolName: JUKEBOX_TOOL_MANAGE_PLAYLIST,
+    toolDescription:
+      'Manage jukebox playlists (create, add track, delete playlist/item, list, enable/disable).',
+    riskLevel: ToolRiskLevel.MEDIUM,
+    handler: (invocation) => executeManagePlaylistAction(deps.jukebox, invocation.args),
+  })
+}
+
 function registerBlockSongCommand(deps: RegisterJukeboxCommandsDeps): Disposable {
   return deps.commands.register({
     name: '拉黑歌曲',
@@ -383,6 +588,7 @@ export function registerJukeboxCommands(deps: RegisterJukeboxCommandsDeps): Disp
     registerSkipSongCommand(deps),
     registerCancelOwnCommand(deps),
     registerQueueCommand(deps),
+    registerManagePlaylistCommand(deps),
     registerBlockSongCommand(deps),
   ]
 

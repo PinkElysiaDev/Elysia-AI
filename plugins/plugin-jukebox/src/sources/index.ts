@@ -236,7 +236,15 @@ export async function resolveTrackFromQuery(
   })
 }
 
-export { createBilibiliSourceAdapter } from './bilibili.ts'
+export {
+  type BilibiliSourceAdapterOptions,
+  type BilibiliWbiKeys,
+  type BilibiliWbiSignedResult,
+  createBilibiliSourceAdapter,
+  deriveBilibiliMixinKey,
+  extractBilibiliWbiKeyFromUrl,
+  signBilibiliWbiParams,
+} from './bilibili.ts'
 export {
   MAX_SOURCE_JSON_BYTES,
   readJsonNonNegativeNumber,

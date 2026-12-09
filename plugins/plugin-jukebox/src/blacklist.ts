@@ -26,29 +26,46 @@ export interface ExtractedBlockTrackRef {
 
 const REGEX_IGNORE_CASE_FLAG = 'i' as const
 const EMPTY_STRING = ''
+const ZERO_WIDTH_AND_BIDI_PATTERN = /[\u200B-\u200F\u202A-\u202E\u2060\uFEFF]/g
+
+/**
+ * Normalize text for blacklist comparison using NFKC compatibility folding,
+ * zero-width/bidi control character stripping, whitespace trimming, and case folding.
+ *
+ * Prevents bypassing keyword or song-ID blacklists via fullwidth ASCII characters
+ * (e.g. `ＢＡＤ`) or invisible zero-width joiners/spaces (e.g. `\u200B`, `\uFEFF`).
+ *
+ * @param value - Raw song title, artist, query, or rule text.
+ * @returns Canonical normalized comparison string.
+ */
+export function normalizeBlacklistText(value: string): string {
+  return value.normalize('NFKC').replace(ZERO_WIDTH_AND_BIDI_PATTERN, '').trim().toLowerCase()
+}
 
 function isPatternMatched(
   pattern: string,
   candidateText: string,
   matchMode: JukeboxBlockMatchMode,
 ): boolean {
-  const trimmedCandidate = candidateText.trim()
-  if (trimmedCandidate.length === 0 || pattern.length === 0) return false
+  const normalizedCandidate = normalizeBlacklistText(candidateText)
+  if (normalizedCandidate.length === 0 || pattern.trim().length === 0) return false
 
   if (matchMode === JukeboxBlockMatchMode.EXACT) {
-    return trimmedCandidate.toLowerCase() === pattern.trim().toLowerCase()
+    const normalizedPattern = normalizeBlacklistText(pattern)
+    return normalizedPattern.length > 0 && normalizedCandidate === normalizedPattern
   }
   if (matchMode === JukeboxBlockMatchMode.REGEX) {
     const regex = compileSafeRegex(pattern, REGEX_IGNORE_CASE_FLAG)
-    return regex.test(trimmedCandidate)
+    return regex.test(normalizedCandidate)
   }
-  return trimmedCandidate.toLowerCase().includes(pattern.toLowerCase())
+  const normalizedPattern = normalizeBlacklistText(pattern)
+  return normalizedPattern.length > 0 && normalizedCandidate.includes(normalizedPattern)
 }
 
 function isRuleSongIdMatched(rule: JukeboxBlockRule, source: string, songId: string): boolean {
   if (rule.songId.length === 0 || songId.length === 0) return false
   if (rule.source.length > 0 && rule.source !== source) return false
-  return rule.songId.toLowerCase() === songId.toLowerCase()
+  return normalizeBlacklistText(rule.songId) === normalizeBlacklistText(songId)
 }
 
 function collectPostResolveTargets(
@@ -92,7 +109,10 @@ export function findPreResolveBlockMatch(
     ) {
       return rule
     }
-    if (rule.songId.length > 0 && rule.songId.toLowerCase() === trimmedQuery.toLowerCase()) {
+    if (
+      rule.songId.length > 0 &&
+      normalizeBlacklistText(rule.songId) === normalizeBlacklistText(trimmedQuery)
+    ) {
       return rule
     }
     if (rule.pattern.length > 0 && isPatternMatched(rule.pattern, trimmedQuery, rule.matchMode)) {

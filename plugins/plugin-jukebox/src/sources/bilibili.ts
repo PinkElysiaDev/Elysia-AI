@@ -1,7 +1,9 @@
 /**
- * Bilibili video/audio (`bilibili`) source adapter for `@elysia-ai/plugin-jukebox`.
+ * Bilibili video/audio (`bilibili`) source adapter for `@elysia-ai/plugin-jukebox`
+ * with standard WBI request signing (`mixinKey` permutation, `wts`, and MD5 `w_rid`).
  */
 
+import { createHash } from 'node:crypto'
 import { isPlainRecord } from '@elysia-ai/kernel'
 import {
   createJukeboxError,
@@ -27,6 +29,137 @@ const DURATION_SPLIT_PATTERN = ':'
 const SECONDS_PER_MINUTE = 60
 const MS_PER_SECOND = 1_000
 const BILIBILI_DASH_FNVAL = '16'
+const WBI_MIXIN_KEY_LENGTH = 32
+const WBI_FORBIDDEN_VALUE_CHARS = /[!'()*]/g
+const WBI_MD5_ALGORITHM = 'md5'
+const WBI_HEX_ENCODING = 'hex'
+const DEFAULT_WBI_KEY_TTL_MS = 6 * 60 * 60 * 1_000
+
+/**
+ * Standard 64-entry Bilibili WBI mixin permutation table.
+ */
+const WBI_MIXIN_KEY_ENC_TAB: readonly number[] = Object.freeze([
+  46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35, 27, 43, 5, 49, 33, 9, 42, 19, 29, 28,
+  14, 39, 12, 38, 41, 13, 37, 48, 7, 16, 24, 55, 40, 61, 26, 17, 0, 1, 60, 51, 30, 4, 22, 25, 54,
+  21, 56, 59, 6, 63, 57, 62, 11, 36, 20, 34, 44, 52,
+])
+
+/**
+ * Pair of Bilibili WBI keys extracted from `/x/web-interface/nav` (`img_url` & `sub_url`).
+ */
+export interface BilibiliWbiKeys {
+  readonly imgKey: string
+  readonly subKey: string
+}
+
+/**
+ * Result produced by {@link signBilibiliWbiParams}.
+ */
+export interface BilibiliWbiSignedResult {
+  readonly wts: string
+  readonly w_rid: string
+  readonly queryString: string
+  readonly params: Readonly<Record<string, string>>
+}
+
+/**
+ * Optional configuration for {@link createBilibiliSourceAdapter} supporting deterministic
+ * WBI key injection and custom clocks for unit testing.
+ */
+export interface BilibiliSourceAdapterOptions {
+  readonly wbiKeys?: BilibiliWbiKeys
+  readonly wbiKeyTtlMs?: number
+  readonly now?: () => number
+}
+
+interface CachedWbiKeysEntry {
+  readonly endpoint: string
+  readonly keys: BilibiliWbiKeys
+  readonly fetchedAt: number
+}
+
+/**
+ * Extract the WBI key stem from a Bilibili `img_url` or `sub_url` image path
+ * (e.g. `https://i0.hdslb.com/bfs/wbi/7cd084941338484aae1ad9425b84077c.png` -> `7cd084...`).
+ *
+ * @param rawUrl - Image URL returned inside `/x/web-interface/nav` `data.wbi_img`.
+ * @returns Extracted key stem, or `""` if invalid.
+ */
+export function extractBilibiliWbiKeyFromUrl(rawUrl: string): string {
+  const trimmed = rawUrl.trim()
+  if (trimmed.length === 0) return ''
+  const withoutFragment = trimmed.split('#')[0] ?? trimmed
+  const withoutQuery = withoutFragment.split('?')[0] ?? withoutFragment
+  const slashIndex = withoutQuery.lastIndexOf('/')
+  const fileName = slashIndex >= 0 ? withoutQuery.slice(slashIndex + 1) : withoutQuery
+  const dotIndex = fileName.lastIndexOf('.')
+  const stem = dotIndex > 0 ? fileName.slice(0, dotIndex) : fileName
+  return stem.trim()
+}
+
+/**
+ * Derive the 32-character Bilibili WBI `mixinKey` from `(imgKey, subKey)` using the
+ * canonical 64-entry permutation table.
+ *
+ * @param imgKey - WBI image key stem.
+ * @param subKey - WBI sub key stem.
+ * @returns 32-character shuffled mixin key.
+ */
+export function deriveBilibiliMixinKey(imgKey: string, subKey: string): string {
+  const combined = `${imgKey}${subKey}`
+  let mixed = ''
+  for (const position of WBI_MIXIN_KEY_ENC_TAB) {
+    const ch = combined[position]
+    if (ch !== undefined) mixed += ch
+    if (mixed.length >= WBI_MIXIN_KEY_LENGTH) break
+  }
+  return mixed
+}
+
+/**
+ * Sign a Bilibili WBI query parameter object:
+ * 1. Injects second-precision `wts` timestamp;
+ * 2. Sorts keys lexicographically and strips forbidden characters (`!'()*`) from values;
+ * 3. Encodes canonical `key=value` pairs with `encodeURIComponent`;
+ * 4. Computes `w_rid = md5(query + mixinKey)`.
+ *
+ * @param params - Un-signed request query parameters.
+ * @param keys - Active `{ imgKey, subKey }` pair.
+ * @param wtsSeconds - Optional Unix timestamp in seconds (defaults to current clock).
+ * @returns Signed `{ wts, w_rid, queryString, params }`.
+ */
+export function signBilibiliWbiParams(
+  params: Readonly<Record<string, string | number>>,
+  keys: BilibiliWbiKeys,
+  wtsSeconds: number = Math.floor(Date.now() / MS_PER_SECOND),
+): BilibiliWbiSignedResult {
+  const mixinKey = deriveBilibiliMixinKey(keys.imgKey, keys.subKey)
+  const wts = String(Math.floor(wtsSeconds))
+  const combined: Record<string, string | number> = { ...params, wts }
+  const sortedKeys = Object.keys(combined).sort()
+
+  const sanitizedParams: Record<string, string> = {}
+  const encodedPairs: string[] = []
+  for (const key of sortedKeys) {
+    const rawValue = String(combined[key] ?? '')
+    const sanitizedValue = rawValue.replace(WBI_FORBIDDEN_VALUE_CHARS, '')
+    sanitizedParams[key] = sanitizedValue
+    encodedPairs.push(`${encodeURIComponent(key)}=${encodeURIComponent(sanitizedValue)}`)
+  }
+
+  const canonicalQuery = encodedPairs.join('&')
+  const wRid = createHash(WBI_MD5_ALGORITHM)
+    .update(`${canonicalQuery}${mixinKey}`)
+    .digest(WBI_HEX_ENCODING)
+
+  sanitizedParams.w_rid = wRid
+  return Object.freeze({
+    wts,
+    w_rid: wRid,
+    queryString: `${canonicalQuery}&w_rid=${wRid}`,
+    params: Object.freeze(sanitizedParams),
+  })
+}
 
 function stripSearchHighlightTags(rawTitle: string): string {
   return rawTitle.replace(HTML_EM_TAG_PATTERN, '').trim()
@@ -105,35 +238,21 @@ function extractBilibiliAudioStreamUrl(payload: unknown): string {
   return ''
 }
 
-async function searchBilibiliTracks(
-  query: string,
-  limit: number,
-  ctx: MusicSourceContext,
-  signal?: AbortSignal,
-): Promise<readonly JukeboxTrack[]> {
-  const base = ctx.endpoints[MusicSourceKind.BILIBILI]
-  const searchUrl = new URL('/x/web-interface/search/type', base)
-  searchUrl.searchParams.set('search_type', 'video')
-  searchUrl.searchParams.set('keyword', query)
-  searchUrl.searchParams.set('page_size', String(limit))
-
-  const payload = await safeSourceFetchJson({
-    source: MusicSourceKind.BILIBILI,
-    url: searchUrl.href,
-    ctx,
-    headers: { Referer: BILIBILI_REFERER },
-    signal,
-  })
-
+function extractWbiKeysFromNavPayload(payload: unknown): BilibiliWbiKeys {
   const dataObj = isPlainRecord(payload) && isPlainRecord(payload.data) ? payload.data : null
-  const resultList = dataObj !== null && Array.isArray(dataObj.result) ? dataObj.result : []
-  const tracks: JukeboxTrack[] = []
-  for (const item of resultList) {
-    if (!isPlainRecord(item)) continue
-    const mapped = mapBilibiliItemToTrack(item)
-    if (mapped !== null) tracks.push(mapped)
+  const wbiImg = dataObj !== null && isPlainRecord(dataObj.wbi_img) ? dataObj.wbi_img : null
+  const imgKey =
+    wbiImg !== null ? extractBilibiliWbiKeyFromUrl(readJsonString(wbiImg, 'img_url')) : ''
+  const subKey =
+    wbiImg !== null ? extractBilibiliWbiKeyFromUrl(readJsonString(wbiImg, 'sub_url')) : ''
+  if (imgKey.length === 0 || subKey.length === 0) {
+    throw createJukeboxError({
+      code: JukeboxErrorCode.UPSTREAM_ERROR,
+      message: 'Bilibili /x/web-interface/nav did not return valid WBI img_url/sub_url keys',
+      details: { source: MusicSourceKind.BILIBILI },
+    })
   }
-  return Object.freeze(tracks.slice(0, limit))
+  return Object.freeze({ imgKey, subKey })
 }
 
 async function resolveBilibiliTrackById(
@@ -212,11 +331,88 @@ async function resolveBilibiliStreamUrl(
 }
 
 /**
- * Create the Bilibili (`bilibili`) {@link MusicSourceAdapter}.
+ * Create the Bilibili (`bilibili`) {@link MusicSourceAdapter} with automatic `/x/web-interface/nav`
+ * WBI key caching or injected `wbiKeys` for deterministic testing.
  *
+ * @param options - Optional injected WBI keys, cache TTL, and clock function.
  * @returns Official Bilibili audio/video source adapter guarded by SSRF and domain allowlists.
  */
-export function createBilibiliSourceAdapter(): MusicSourceAdapter {
+export function createBilibiliSourceAdapter(
+  options: BilibiliSourceAdapterOptions = {},
+): MusicSourceAdapter {
+  const now = options.now ?? Date.now
+  const wbiKeyTtlMs = options.wbiKeyTtlMs ?? DEFAULT_WBI_KEY_TTL_MS
+  let cachedWbi: CachedWbiKeysEntry | null = null
+
+  async function resolveWbiKeys(
+    ctx: MusicSourceContext,
+    signal?: AbortSignal,
+  ): Promise<BilibiliWbiKeys> {
+    if (options.wbiKeys !== undefined) return options.wbiKeys
+
+    const base = ctx.endpoints[MusicSourceKind.BILIBILI]
+    const currentMs = now()
+    if (
+      cachedWbi !== null &&
+      cachedWbi.endpoint === base &&
+      currentMs - cachedWbi.fetchedAt < wbiKeyTtlMs
+    ) {
+      return cachedWbi.keys
+    }
+
+    const navUrl = new URL('/x/web-interface/nav', base)
+    const navPayload = await safeSourceFetchJson({
+      source: MusicSourceKind.BILIBILI,
+      url: navUrl.href,
+      ctx,
+      headers: { Referer: BILIBILI_REFERER },
+      signal,
+    })
+    const keys = extractWbiKeysFromNavPayload(navPayload)
+    cachedWbi = { endpoint: base, keys, fetchedAt: currentMs }
+    return keys
+  }
+
+  async function searchBilibiliTracks(
+    query: string,
+    limit: number,
+    ctx: MusicSourceContext,
+    signal?: AbortSignal,
+  ): Promise<readonly JukeboxTrack[]> {
+    const base = ctx.endpoints[MusicSourceKind.BILIBILI]
+    const wbiKeys = await resolveWbiKeys(ctx, signal)
+    const signed = signBilibiliWbiParams(
+      {
+        search_type: 'video',
+        keyword: query,
+        page_size: String(limit),
+      },
+      wbiKeys,
+      Math.floor(now() / MS_PER_SECOND),
+    )
+
+    const searchUrl = new URL('/x/web-interface/wbi/search/type', base)
+    searchUrl.search = signed.queryString
+
+    const payload = await safeSourceFetchJson({
+      source: MusicSourceKind.BILIBILI,
+      url: searchUrl.href,
+      ctx,
+      headers: { Referer: BILIBILI_REFERER },
+      signal,
+    })
+
+    const dataObj = isPlainRecord(payload) && isPlainRecord(payload.data) ? payload.data : null
+    const resultList = dataObj !== null && Array.isArray(dataObj.result) ? dataObj.result : []
+    const tracks: JukeboxTrack[] = []
+    for (const item of resultList) {
+      if (!isPlainRecord(item)) continue
+      const mapped = mapBilibiliItemToTrack(item)
+      if (mapped !== null) tracks.push(mapped)
+    }
+    return Object.freeze(tracks.slice(0, limit))
+  }
+
   return {
     kind: MusicSourceKind.BILIBILI,
     parseUrl: parseBilibiliUrl,
