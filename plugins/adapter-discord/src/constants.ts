@@ -38,6 +38,9 @@ export const DISCORD_MAX_BUTTON_LABEL_LENGTH = 80
 /** Hard Discord component `custom_id` character limit (`100` characters). */
 export const DISCORD_MAX_CUSTOM_ID_LENGTH = 100
 
+/** Prefix for lossless hashed `custom_id` tokens replacing >100-char action IDs. */
+export const DISCORD_CUSTOM_ID_TOKEN_PREFIX = 'ecid:' as const
+
 /** Maximum interactive buttons placed in a single Discord ActionRow (`5`). */
 export const DISCORD_MAX_COMPONENTS_PER_ROW = 5
 
@@ -129,6 +132,7 @@ export const DISCORD_NON_RESUMABLE_CLOSE_CODES: readonly number[] = Object.freez
 export const DiscordGatewayIntent = {
   GUILDS: 1 << 0,
   GUILD_MEMBERS: 1 << 1,
+  GUILD_PRESENCES: 1 << 8,
   GUILD_MESSAGES: 1 << 9,
   GUILD_MESSAGE_REACTIONS: 1 << 10,
   DIRECT_MESSAGES: 1 << 12,
@@ -139,13 +143,12 @@ export const DiscordGatewayIntent = {
 /** Union of all {@link DiscordGatewayIntent} bitflag values. */
 export type DiscordGatewayIntent = (typeof DiscordGatewayIntent)[keyof typeof DiscordGatewayIntent]
 
-/** Default Gateway intents enabling guild/DM messaging, threads, reactions, and message content. */
+/** Default non-privileged Gateway intents enabling guild/DM messaging, threads, and reactions. */
 export const DISCORD_DEFAULT_INTENTS =
   DiscordGatewayIntent.GUILDS |
   DiscordGatewayIntent.GUILD_MESSAGES |
   DiscordGatewayIntent.GUILD_MESSAGE_REACTIONS |
-  DiscordGatewayIntent.DIRECT_MESSAGES |
-  DiscordGatewayIntent.MESSAGE_CONTENT
+  DiscordGatewayIntent.DIRECT_MESSAGES
 
 /** Discord numeric channel types (`as const`). */
 export const DiscordChannelType = {

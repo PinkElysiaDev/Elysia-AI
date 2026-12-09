@@ -335,18 +335,26 @@ export class LarkWsAdapter extends WsClientAdapter {
     if (payload === null) return
 
     const eventId = extractLarkEventId(payload)
-    if (eventId !== undefined && this.deduplicator.isDuplicateAndRecord(eventId)) {
+    if (eventId !== undefined && !this.deduplicator.tryReserve(eventId)) {
       this.sendFrameAck(frame.frameId, undefined, connectionId)
       return
     }
 
-    const dispatched = await dispatchLarkInboundPayload(
-      this.ctx,
-      bot,
-      payload,
-      this.config.webhook.cardAckWaitMs,
-    )
-    this.sendFrameAck(frame.frameId, dispatched.cardResponse, connectionId)
+    try {
+      const dispatched = await dispatchLarkInboundPayload(
+        this.ctx,
+        bot,
+        payload,
+        this.config.webhook.cardAckWaitMs,
+      )
+      if (eventId !== undefined && !this.isAdapterStopped) {
+        this.deduplicator.commit(eventId)
+      }
+      this.sendFrameAck(frame.frameId, dispatched.cardResponse, connectionId)
+    } catch (error: unknown) {
+      if (eventId !== undefined) this.deduplicator.release(eventId)
+      throw error
+    }
   }
 
   private sendFrameAck(

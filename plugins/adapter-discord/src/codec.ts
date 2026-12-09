@@ -5,6 +5,7 @@
  * - Native `button` -> Discord ActionRow mapping and `card` -> Discord Embed mapping
  */
 
+import { createHash } from 'node:crypto'
 import {
   type Element,
   ElementType,
@@ -13,6 +14,7 @@ import {
   type MessageQuoteRef,
 } from '@elysia-ai/protocol'
 import {
+  DISCORD_CUSTOM_ID_TOKEN_PREFIX,
   DISCORD_MAX_ACTION_ROWS,
   DISCORD_MAX_BUTTON_LABEL_LENGTH,
   DISCORD_MAX_COMPONENTS_PER_ROW,
@@ -64,6 +66,93 @@ const HTTPS_PROTOCOL = 'https:'
 const IMAGE_MIME_PREFIX = 'image/'
 const AUDIO_MIME_PREFIX = 'audio/'
 const VIDEO_MIME_PREFIX = 'video/'
+const CUSTOM_ID_HASH_ALGORITHM = 'sha256'
+const CUSTOM_ID_HASH_ENCODING = 'base64url'
+const DEFAULT_MAX_CUSTOM_ID_ENTRIES = 2_048
+
+/** Encoder mapping arbitrary action IDs into Discord `<= 100`-char `custom_id` values. */
+export type DiscordCustomIdEncoder = (actionId: string) => string
+
+/** Resolver restoring a received Discord `custom_id` back to its full original `actionId`. */
+export type DiscordCustomIdResolver = (rawCustomId: string) => string
+
+/**
+ * Compute a deterministic Discord-safe `custom_id` for `actionId`: returns `actionId`
+ * verbatim when `<= 100` chars, or `ecid:<sha256-base64url>` (48 chars) when oversized.
+ *
+ * @param actionId - Full button action identifier.
+ * @returns Wire-safe `custom_id` strictly within Discord's 100-character limit.
+ */
+export function createDiscordCustomIdToken(actionId: string): string {
+  if (actionId.length <= DISCORD_MAX_CUSTOM_ID_LENGTH) return actionId
+  const digest = createHash(CUSTOM_ID_HASH_ALGORITHM)
+    .update(actionId, 'utf8')
+    .digest(CUSTOM_ID_HASH_ENCODING)
+  return `${DISCORD_CUSTOM_ID_TOKEN_PREFIX}${digest}`
+}
+
+/**
+ * Bounded LRU bidirectional token store mapping oversized (`> 100`-character) Discord
+ * component `custom_id` values to `ecid:<sha256-base64url>` and restoring the full
+ * original `actionId` upon `INTERACTION_CREATE` without silent truncation.
+ */
+export class DiscordCustomIdStore {
+  private readonly maxEntries: number
+  private readonly tokenToActionId = new Map<string, string>()
+
+  /**
+   * Construct a {@link DiscordCustomIdStore}.
+   *
+   * @param maxEntries - Maximum hashed token mappings retained in LRU memory (defaults to `2,048`).
+   */
+  constructor(maxEntries = DEFAULT_MAX_CUSTOM_ID_ENTRIES) {
+    this.maxEntries = Math.max(1, maxEntries)
+  }
+
+  /** Number of currently cached oversized `custom_id` token mappings. */
+  get size(): number {
+    return this.tokenToActionId.size
+  }
+
+  /**
+   * Encode `actionId` into a Discord-safe `custom_id`, caching oversized mappings in LRU order.
+   *
+   * @param actionId - Original button action identifier.
+   * @returns `actionId` verbatim if `<= 100` chars, else `ecid:<sha256-base64url>`.
+   */
+  encode(actionId: string): string {
+    if (actionId.length <= DISCORD_MAX_CUSTOM_ID_LENGTH) return actionId
+    const token = createDiscordCustomIdToken(actionId)
+    if (this.tokenToActionId.has(token)) {
+      this.tokenToActionId.delete(token)
+    } else if (this.tokenToActionId.size >= this.maxEntries) {
+      const oldestKey = this.tokenToActionId.keys().next().value
+      if (oldestKey !== undefined) this.tokenToActionId.delete(oldestKey)
+    }
+    this.tokenToActionId.set(token, actionId)
+    return token
+  }
+
+  /**
+   * Resolve a received Discord component `custom_id` back to its full original `actionId`,
+   * refreshing LRU recency on hit and returning `rawCustomId` unchanged if unmapped.
+   *
+   * @param rawCustomId - Wire `custom_id` received in `INTERACTION_CREATE`.
+   * @returns Full original `actionId`.
+   */
+  resolve(rawCustomId: string): string {
+    const resolved = this.tokenToActionId.get(rawCustomId)
+    if (resolved === undefined) return rawCustomId
+    this.tokenToActionId.delete(rawCustomId)
+    this.tokenToActionId.set(rawCustomId, resolved)
+    return resolved
+  }
+
+  /** Release all cached `custom_id` token mappings during shutdown. */
+  clear(): void {
+    this.tokenToActionId.clear()
+  }
+}
 
 /** Options controlling inbound Discord content parsing in {@link parseDiscordContentToElements}. */
 export interface ParseDiscordContentOptions {
@@ -352,7 +441,10 @@ function isSafeHttpUrl(uri: string): boolean {
   }
 }
 
-function elementToDiscordButton(element: Element<'button'>): DiscordButtonComponent {
+function elementToDiscordButton(
+  element: Element<'button'>,
+  encodeCustomId: DiscordCustomIdEncoder = createDiscordCustomIdToken,
+): DiscordButtonComponent {
   const childLabel = h.toPlainText(element.children).trim()
   const rawLabel = element.attrs.label ?? element.attrs.text ?? (childLabel || element.attrs.id)
   const label = truncateText(rawLabel, DISCORD_MAX_BUTTON_LABEL_LENGTH)
@@ -375,7 +467,7 @@ function elementToDiscordButton(element: Element<'button'>): DiscordButtonCompon
     type: DiscordComponentType.BUTTON,
     style: mapButtonStyle(element.attrs.style),
     label,
-    custom_id: element.attrs.id.slice(0, DISCORD_MAX_CUSTOM_ID_LENGTH),
+    custom_id: encodeCustomId(element.attrs.id),
     ...(element.attrs.disabled === true ? { disabled: true } : {}),
   }
 }
@@ -385,14 +477,18 @@ function elementToDiscordButton(element: Element<'button'>): DiscordButtonCompon
  * (at most 5 buttons per row and 5 rows per message per Discord API v10 limits).
  *
  * @param buttons - Interactive `button` AST elements.
+ * @param encodeCustomId - Optional stateful encoder mapping `> 100`-char action IDs to lossless tokens.
  * @returns Discord ActionRow component array ready for message payloads.
  */
 export function buildDiscordActionRows(
   buttons: readonly Element<'button'>[],
+  encodeCustomId: DiscordCustomIdEncoder = createDiscordCustomIdToken,
 ): readonly DiscordActionRowComponent[] {
   if (buttons.length === 0) return []
   const maxButtons = DISCORD_MAX_COMPONENTS_PER_ROW * DISCORD_MAX_ACTION_ROWS
-  const capped = buttons.slice(0, maxButtons).map(elementToDiscordButton)
+  const capped = buttons
+    .slice(0, maxButtons)
+    .map((button) => elementToDiscordButton(button, encodeCustomId))
   const rows: DiscordActionRowComponent[] = []
 
   for (let offset = 0; offset < capped.length; offset += DISCORD_MAX_COMPONENTS_PER_ROW) {
@@ -497,9 +593,13 @@ export function buildDiscordEmbedFromCard(card: Element<'card'>): BuiltDiscordCa
  * interactive approval card clears previously attached ActionRow buttons.
  *
  * @param fragment - Updated message content fragment.
+ * @param encodeCustomId - Optional stateful encoder mapping `> 100`-char action IDs to lossless tokens.
  * @returns Single-message {@link DiscordEditMessageBody} bounded to 2,000 characters.
  */
-export function buildDiscordEditPayload(fragment: Fragment): DiscordEditMessageBody {
+export function buildDiscordEditPayload(
+  fragment: Fragment,
+  encodeCustomId: DiscordCustomIdEncoder = createDiscordCustomIdToken,
+): DiscordEditMessageBody {
   const elements = h.normalize(fragment)
   const textParts: string[] = []
   const embeds: DiscordEmbed[] = []
@@ -537,7 +637,7 @@ export function buildDiscordEditPayload(fragment: Fragment): DiscordEditMessageB
   return {
     content: truncateText(textParts.join(''), DISCORD_MAX_TEXT_LENGTH),
     embeds,
-    components: buildDiscordActionRows(buttons),
+    components: buildDiscordActionRows(buttons, encodeCustomId),
   }
 }
 

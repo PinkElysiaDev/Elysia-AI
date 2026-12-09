@@ -1,6 +1,9 @@
 import { createHmac } from 'node:crypto'
-import type { IncomingMessage } from 'node:http'
+import { readFileSync } from 'node:fs'
+import { createServer } from 'node:http'
 import type { AddressInfo } from 'node:net'
+import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { createKernel, ElysiaError, type KernelHandle, RootChildGroup } from '@elysia-ai/kernel'
 import {
   type BotStatusEvent,
@@ -21,6 +24,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import WebSocket, { WebSocketServer } from 'ws'
 import {
   MediaCachePolicy,
+  ONEBOT_ASYNC_RETCODE,
   ONEBOT_RISK_RETCODE,
   OneBotBot,
   type OneBotConfig,
@@ -30,6 +34,8 @@ import {
   OneBotMode,
   OneBotReverseWsAdapter,
   type OneBotSegment,
+  type OneBotWebuiFetchApp,
+  type OneBotWebuiPublicAppOptions,
   oneBotAdapterPlugin,
   type WebuiWsHostSeam,
 } from '../src/index.ts'
@@ -445,14 +451,20 @@ describe('OneBot 11 Forward WS, Reverse WS, HTTP modes, and media caching', () =
       await adapter.stop()
     }
 
-    // Verify optional soft-probed WebUI mount without hard dependency on @elysia-ai/webui.
-    let mountedPath: string | null = null
-    let isDetached = false
+    // Verify optional soft-probed WebUI mount via registerPublicApp without hard dependency on @elysia-ai/webui.
+    const capturedMount: {
+      path: string | null
+      subApp: OneBotWebuiFetchApp | null
+      options?: OneBotWebuiPublicAppOptions
+      isDetached: boolean
+    } = { path: null, subApp: null, isDetached: false }
     const mockWebui: WebuiWsHostSeam = {
-      registerWsRoute(routePath) {
-        mountedPath = routePath
+      registerPublicApp(basePath, subApp, options) {
+        capturedMount.path = basePath
+        capturedMount.subApp = subApp
+        capturedMount.options = options
         return () => {
-          isDetached = true
+          capturedMount.isDetached = true
         }
       },
     }
@@ -466,9 +478,16 @@ describe('OneBot 11 Forward WS, Reverse WS, HTTP modes, and media caching', () =
       }),
     )
     await webuiAdapter.start(new AbortController().signal)
-    expect(mountedPath).toBe('/onebot/webui-ws')
+    expect(capturedMount.path).toBe('/public/adapter-onebot')
+    expect(capturedMount.options?.pluginId).toBe('adapter-onebot')
+    expect(typeof capturedMount.options?.onUpgrade).toBe('function')
+    expect(capturedMount.subApp).not.toBeNull()
+    const nonUpgradeRes = await capturedMount.subApp?.fetch(
+      new Request('http://127.0.0.1/public/adapter-onebot', { method: 'GET' }),
+    )
+    expect(nonUpgradeRes?.status).toBe(426)
     await webuiAdapter.stop()
-    expect(isDetached).toBe(true)
+    expect(capturedMount.isDetached).toBe(true)
   })
 
   it('supports HTTP action transport, HMAC-SHA1 webhook verification, and eager-small media preservation', async () => {
@@ -976,11 +995,11 @@ describe('OneBot 11 Forward WS, Reverse WS, HTTP modes, and media caching', () =
     }
   })
 
-  it('catches duplicate selfId on WebUI soft-mount reverse WS route with 4009 without throwing', async () => {
-    let capturedHandler: ((socket: WebSocket, request: IncomingMessage) => void) | null = null
+  it('catches duplicate selfId on WebUI registerPublicApp reverse WS upgrade with 4009 without throwing', async () => {
+    let mountedOptions: OneBotWebuiPublicAppOptions | undefined
     kernel.root.provide('webui' as never, {
-      registerWsRoute(_path, handler) {
-        capturedHandler = handler
+      registerPublicApp(_basePath, _subApp, options) {
+        mountedOptions = options
         return () => {}
       },
     } satisfies WebuiWsHostSeam)
@@ -997,27 +1016,73 @@ describe('OneBot 11 Forward WS, Reverse WS, HTTP modes, and media caching', () =
       config: OneBotConfigSchema.parse({ mode: OneBotMode.WS, endpoint: 'ws://127.0.0.1:3001' }),
     })
     const disposeSeed = kernel.root.protocol.registerBot(seedBot)
+
+    // Real HTTP server delegating upgrades with the exact WebuiService.registerPublicApp onUpgrade contract
+    // (stripping Authorization header while preserving query string and X-Self-ID).
+    const hostServer = createServer()
+    hostServer.on('upgrade', (request, socket, head) => {
+      const sanitizedHeaders: Record<string, string | readonly string[] | undefined> = {}
+      for (const [key, value] of Object.entries(request.headers)) {
+        if (key.toLowerCase() === 'authorization') continue
+        sanitizedHeaders[key.toLowerCase()] = value
+      }
+      const pathname = new URL(request.url ?? '/', 'http://127.0.0.1').pathname
+      void mountedOptions?.onUpgrade?.({
+        request: { url: request.url, method: request.method, headers: sanitizedHeaders },
+        socket,
+        head,
+        pathname,
+      })
+    })
+    await new Promise<void>((resolve) => hostServer.listen(0, '127.0.0.1', resolve))
+    const hostPort = (hostServer.address() as AddressInfo).port
     await webuiAdapter.start(new AbortController().signal)
+
+    const clients: WebSocket[] = []
     try {
-      let closeCall: { readonly code: number; readonly reason: string } | null = null
-      const fakeSocket = {
-        readyState: WebSocket.OPEN,
-        close(code: number, reason: string) {
-          closeCall = { code, reason }
-        },
-        terminate() {},
-      } as unknown as WebSocket
-      const fakeRequest = {
-        headers: { authorization: 'Bearer webui-conflict-secret', 'x-self-id': '40009' },
-      } as unknown as IncomingMessage
-      expect(() => capturedHandler?.(fakeSocket, fakeRequest)).not.toThrow()
-      expect(closeCall).toEqual({
+      // 1) Duplicate selfId 40009 closes with 4009 without crashing.
+      const dupClient = new WebSocket(
+        `ws://127.0.0.1:${hostPort}/public/adapter-onebot/onebot/webui-dup?access_token=webui-conflict-secret`,
+        { headers: { 'x-self-id': '40009' } },
+      )
+      clients.push(dupClient)
+      expect(await waitForWsClose(dupClient)).toEqual({
         code: WS_BOT_CONFLICT_CLOSE_CODE,
         reason: 'bot registration conflict',
       })
+
+      // 2) Fresh selfId 40019 connects cleanly over WebUI registerPublicApp and comes ONLINE.
+      const okClient = new WebSocket(
+        `ws://127.0.0.1:${hostPort}/public/adapter-onebot/onebot/webui-dup?access_token=webui-conflict-secret`,
+        { headers: { 'x-self-id': '40019' } },
+      )
+      clients.push(okClient)
+      await waitForCondition(
+        () => kernel.root.protocol.getBot('onebot', '40019')?.status === LoginStatus.ONLINE,
+      )
+
+      // 3) Unmatched subpath under /public/adapter-onebot is rejected with 404 before WS upgrade.
+      const wrongPathStatus = await new Promise<number>((resolve, reject) => {
+        const wrongClient = new WebSocket(
+          `ws://127.0.0.1:${hostPort}/public/adapter-onebot/wrong?access_token=webui-conflict-secret`,
+          { headers: { 'x-self-id': '40020' } },
+        )
+        wrongClient.on('error', () => {})
+        wrongClient.once('unexpected-response', (_req, res) => {
+          res.resume()
+          resolve(res.statusCode ?? 0)
+        })
+        wrongClient.once('open', () => {
+          clients.push(wrongClient)
+          reject(new Error('expected 404 rejection'))
+        })
+      })
+      expect(wrongPathStatus).toBe(404)
     } finally {
+      for (const client of clients) client.terminate()
       disposeSeed()
       await webuiAdapter.stop()
+      await new Promise<void>((resolve) => hostServer.close(() => resolve()))
     }
   })
 
@@ -1045,6 +1110,187 @@ describe('OneBot 11 Forward WS, Reverse WS, HTTP modes, and media caching', () =
       client?.terminate()
       await adapter.stop()
     }
+  })
+
+  it('closes forward WS socket on get_login_info failure to reconnect, binds lazy-registered bot transport, accepts status:"async", and declares OneBot v11 only', async () => {
+    // 1) Forward WS: attempt #1 fails get_login_info -> actively closes socket & reconnects -> attempt #2 succeeds and handles status:"async".
+    let loginAttempts = 0
+    let firstSocketCloseCode: number | null = null
+    const mockServer = await startMockOneBotServer((call, socket) => {
+      if (call.action === 'get_login_info') {
+        loginAttempts += 1
+        if (loginAttempts === 1) {
+          socket.once('close', (code) => {
+            firstSocketCloseCode = code
+          })
+          socket.send(
+            JSON.stringify({
+              status: 'failed',
+              retcode: 1403,
+              data: null,
+              wording: 'temporary auth boot failure',
+              echo: call.echo,
+            }),
+          )
+          return
+        }
+        socket.send(
+          JSON.stringify({
+            status: 'ok',
+            retcode: 0,
+            data: { user_id: 50001, nickname: 'RecoveredBot' },
+            echo: call.echo,
+          }),
+        )
+        return
+      }
+      if (call.action === 'send_group_msg') {
+        socket.send(
+          JSON.stringify({
+            status: 'async',
+            retcode: ONEBOT_ASYNC_RETCODE,
+            data: null,
+            echo: call.echo,
+          }),
+        )
+      }
+    })
+
+    const forwardAdapter = new OneBotForwardWsAdapter(
+      kernel.root,
+      OneBotConfigSchema.parse({
+        mode: OneBotMode.WS,
+        endpoint: `ws://127.0.0.1:${mockServer.port}`,
+      }),
+      { reconnectPolicy: { baseDelayMs: SHORT_RECONNECT_MS, maxDelayMs: 300, jitterRatio: 0 } },
+    )
+    const ctrl = new AbortController()
+    try {
+      await forwardAdapter.start(ctrl.signal)
+      await waitForCondition(
+        () =>
+          loginAttempts >= 2 &&
+          kernel.root.protocol.getBot('onebot', '50001')?.status === LoginStatus.ONLINE,
+      )
+      expect(firstSocketCloseCode).toBe(WS_INTERNAL_ERROR_CLOSE_CODE)
+      expect(mockServer.sockets.length).toBeGreaterThanOrEqual(2)
+
+      // Outbound send succeeding on OneBot async response (status: 'async', retcode: 1, data: null).
+      const asyncSend = await kernel.root.protocol.send(
+        {
+          platform: 'onebot',
+          botId: '50001',
+          channelId: '77777',
+          guildId: '77777',
+          isDirect: false,
+        },
+        'async ws delivery',
+      )
+      expect(asyncSend.chunksSent).toBe(1)
+      expect(asyncSend.messageIds).toHaveLength(1)
+    } finally {
+      ctrl.abort()
+      await forwardAdapter.stop()
+      await mockServer.close()
+    }
+
+    // 2) Lazy registration via early inbound event binds activeSocket transport and ONLINE immediately.
+    const lazyActions: RecordedOneBotCall[] = []
+    const lazyServer = await startMockOneBotServer((call, socket) => {
+      lazyActions.push(call)
+      if (call.action === 'get_login_info') {
+        // Deliberately push an early inbound event carrying self_id before answering get_login_info.
+        socket.send(
+          JSON.stringify({
+            post_type: 'message',
+            message_type: 'private',
+            self_id: 50005,
+            user_id: 9001,
+            message_id: 1,
+            message: 'early ping',
+          }),
+        )
+        return
+      }
+      if (call.action === 'send_private_msg') {
+        socket.send(
+          JSON.stringify({
+            status: 'ok',
+            retcode: 0,
+            data: { message_id: 505 },
+            echo: call.echo,
+          }),
+        )
+      }
+    })
+    const lazyAdapter = new OneBotForwardWsAdapter(
+      kernel.root,
+      OneBotConfigSchema.parse({
+        mode: OneBotMode.WS,
+        endpoint: `ws://127.0.0.1:${lazyServer.port}`,
+        actionTimeoutMs: 5_000,
+      }),
+    )
+    const lazyCtrl = new AbortController()
+    let lazyReplyIds: readonly string[] = []
+    kernel.root.on('protocol/message', (event) => {
+      if (event.botId !== '50005') return
+      void kernel.root.protocol.send(event.target, 'instant lazy reply').then((res) => {
+        lazyReplyIds = res.messageIds
+      })
+    })
+    try {
+      await lazyAdapter.start(lazyCtrl.signal)
+      await waitForCondition(() => lazyReplyIds.length === 1)
+      expect(kernel.root.protocol.getBot('onebot', '50005')?.status).toBe(LoginStatus.ONLINE)
+      expect(lazyReplyIds).toEqual(['505'])
+    } finally {
+      lazyCtrl.abort()
+      await lazyAdapter.stop()
+      await lazyServer.close()
+    }
+
+    // 3) HTTP mode also accepts status: "async" / retcode: 1 as success.
+    const asyncHttpAdapter = new OneBotHttpAdapter(
+      kernel.root,
+      OneBotConfigSchema.parse({
+        mode: OneBotMode.HTTP,
+        endpoint: 'http://127.0.0.1:5700',
+        selfId: '50009',
+        accessToken: 'async-http-secret',
+      }),
+      {
+        fetchFn: async () =>
+          new Response(
+            JSON.stringify({ status: 'async', retcode: ONEBOT_ASYNC_RETCODE, data: null }),
+            { status: 200, headers: { 'content-type': 'application/json' } },
+          ),
+      },
+    )
+    await asyncHttpAdapter.start(new AbortController().signal)
+    try {
+      const httpAsyncResult = await kernel.root.protocol.send(
+        { platform: 'onebot', botId: '50009', channelId: 'u-1', isDirect: true },
+        'async http delivery',
+      )
+      expect(httpAsyncResult.chunksSent).toBe(1)
+    } finally {
+      await asyncHttpAdapter.stop()
+    }
+
+    // 4) package.json accurately declares OneBot v11 without unimplemented v12 claims.
+    const manifestPath = path.resolve(
+      path.dirname(fileURLToPath(import.meta.url)),
+      '../package.json',
+    )
+    const manifest = JSON.parse(readFileSync(manifestPath, 'utf8')) as {
+      readonly description: string
+      readonly elysia: { readonly description: string }
+    }
+    expect(manifest.description).toContain('OneBot v11')
+    expect(manifest.description).not.toContain('v12')
+    expect(manifest.elysia.description).toContain('OneBot v11')
+    expect(manifest.elysia.description).not.toContain('v12')
   })
 })
 

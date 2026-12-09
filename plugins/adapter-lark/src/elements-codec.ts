@@ -13,6 +13,15 @@ const LARK_FILE_URI_PREFIX = 'lark:file:'
 const ALL_MENTION_KEY = '@_all'
 const ALL_USER_ID = 'all'
 const REGEX_META_PATTERN = /[.*+?^${}()|[\]\\]/g
+const SAFE_LARK_AT_ID_PATTERN = /^[a-zA-Z0-9._-]+$/
+const LARK_AT_TAG_PATTERN = /<(\/?at)\b/gi
+const FULLWIDTH_LESS_THAN = '＜'
+const LARK_AT_ESCAPE_PATTERN = /[<">]/g
+const LARK_AT_ESCAPE_MAP: Readonly<Record<string, string>> = {
+  '<': '&lt;',
+  '>': '&gt;',
+  '"': '&quot;',
+}
 
 /**
  * Mention descriptor carried in Lark `im.message.receive_v1` `message.mentions[]`.
@@ -269,20 +278,58 @@ export function parseLarkInboundMessageContent(
   return rawContent.length > 0 ? h.normalize(rawContent) : Object.freeze([])
 }
 
-function formatSingleElementToLarkText(element: Element): string {
+/**
+ * Neutralize literal `<at` and `</at` markup inside untrusted text or markdown so
+ * Lark/Feishu never interprets plain text as an executable `@all` or user mention tag.
+ *
+ * @param rawText - Untrusted outbound plain text or markdown string.
+ * @returns Sanitized text with literal `<at` / `</at` tags converted to fullwidth `＜at` / `＜/at`.
+ */
+export function neutralizeLarkAtTags(rawText: string): string {
+  return rawText.replace(LARK_AT_TAG_PATTERN, `${FULLWIDTH_LESS_THAN}$1`)
+}
+
+/**
+ * Validate whether a candidate Lark `user_id` / `open_id` is safe to interpolate into an
+ * outbound `<at>` tag for a non-broadcast mention (strictly forbidding `'all'`).
+ *
+ * @param userId - Candidate `Element<'at'>['attrs']['id']` string.
+ * @returns `true` if `userId` matches `/^[a-zA-Z0-9._-]+$/` and is not `'all'`.
+ */
+export function isSafeLarkAtUserId(userId: string): boolean {
+  return SAFE_LARK_AT_ID_PATTERN.test(userId) && userId.toLowerCase() !== ALL_USER_ID
+}
+
+/**
+ * Escape `<`, `>`, and `"` inside Lark `<at>` display names so untrusted display labels
+ * cannot break out of tag attributes or inject nested `<at>` markup.
+ *
+ * @param rawName - Candidate mention display label.
+ * @returns Escaped label safe inside Lark `<at>` tags and `@name` fallbacks.
+ */
+export function escapeLarkAtDisplayName(rawName: string): string {
+  return rawName.replace(LARK_AT_ESCAPE_PATTERN, (char) => LARK_AT_ESCAPE_MAP[char] ?? char)
+}
+
+function formatLarkAtElementToText(element: Element<'at'>): string {
+  if (element.attrs.type === 'all') return '<at user_id="all">所有人</at>'
+  const candidateId = element.attrs.id
+  if (candidateId !== undefined && isSafeLarkAtUserId(candidateId)) {
+    const safeLabel = escapeLarkAtDisplayName(element.attrs.name ?? candidateId)
+    return `<at user_id="${candidateId}">${safeLabel}</at>`
+  }
+  const fallbackLabel = element.attrs.name ?? candidateId
+  return fallbackLabel !== undefined && fallbackLabel.length > 0
+    ? `@${escapeLarkAtDisplayName(fallbackLabel)}`
+    : ''
+}
+
+function formatUntrustedElementToLarkText(element: Element): string {
   switch (element.type) {
     case 'text':
       return (element as Element<'text'>).attrs.content
     case 'markdown':
       return (element as Element<'markdown'>).attrs.content
-    case 'at': {
-      const at = element as Element<'at'>
-      if (at.attrs.type === 'all') return '<at user_id="all">所有人</at>'
-      if (at.attrs.id !== undefined) {
-        return `<at user_id="${at.attrs.id}">${at.attrs.name ?? at.attrs.id}</at>`
-      }
-      return at.attrs.name !== undefined ? `@${at.attrs.name}` : ''
-    }
     case 'sharp': {
       const sharp = element as Element<'sharp'>
       return `#${sharp.attrs.name ?? sharp.attrs.id}`
@@ -306,11 +353,30 @@ function formatSingleElementToLarkText(element: Element): string {
 }
 
 /**
- * Render an outbound `Element[]` chunk into plain text suitable for Lark `msg_type: 'text'`.
+ * Render an outbound `Element[]` chunk into plain text suitable for Lark `msg_type: 'text'`,
+ * neutralizing literal `<at>` injection inside untrusted text/markdown while preserving
+ * validated explicit `at` elements.
  *
  * @param elements - Normalized outbound elements.
- * @returns Lark text message content string with `<at user_id="...">` and media fallbacks.
+ * @returns Lark text message content string with safe `<at user_id="...">` and media fallbacks.
  */
 export function renderElementsToLarkText(elements: readonly Element[]): string {
-  return elements.map(formatSingleElementToLarkText).join('')
+  const output: string[] = []
+  const untrustedRun: string[] = []
+  const flushUntrusted = (): void => {
+    if (untrustedRun.length === 0) return
+    output.push(neutralizeLarkAtTags(untrustedRun.join('')))
+    untrustedRun.length = 0
+  }
+
+  for (const element of elements) {
+    if (element.type === 'at') {
+      flushUntrusted()
+      output.push(formatLarkAtElementToText(element as Element<'at'>))
+      continue
+    }
+    untrustedRun.push(formatUntrustedElementToLarkText(element))
+  }
+  flushUntrusted()
+  return output.join('')
 }

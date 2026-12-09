@@ -93,7 +93,10 @@ export {
   scrubLarkSecrets,
 } from './config.ts'
 export {
+  escapeLarkAtDisplayName,
+  isSafeLarkAtUserId,
   type LarkInboundMention,
+  neutralizeLarkAtTags,
   parseLarkInboundMessageContent,
   renderElementsToLarkText,
   replaceLarkMentionPlaceholders,
@@ -121,7 +124,9 @@ export {
 export {
   LarkWebhookAdapter,
   type LarkWebhookAdapterOptions,
+  type LarkWebuiFetchApp,
   type LarkWebuiHttpHostSeam,
+  type LarkWebuiPublicAppOptions,
 } from './webhook-adapter.ts'
 export { LarkWsAdapter, type LarkWsAdapterOptions } from './ws-adapter.ts'
 

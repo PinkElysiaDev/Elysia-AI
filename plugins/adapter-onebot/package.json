@@ -1,7 +1,7 @@
 {
   "name": "@elysia-ai/adapter-onebot",
   "version": "0.1.0",
-  "description": "Elysia-AI official OneBot v11/v12 protocol adapter plugin",
+  "description": "Elysia-AI official OneBot v11 protocol adapter plugin",
   "type": "module",
   "sideEffects": false,
   "exports": {
@@ -27,7 +27,7 @@
     "manifestVersion": 1,
     "kind": "adapter",
     "displayName": "OneBot 协议适配器",
-    "description": "OneBot v11/v12 协议适配器（支持正向 WS、反向 WS 与 HTTP 三模接入）",
+    "description": "OneBot v11 协议适配器（支持正向 WS、反向 WS 与 HTTP 三模接入）",
     "category": "adapter",
     "minEngineVersion": ">=0.1.0",
     "services": {

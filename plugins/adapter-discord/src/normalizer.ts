@@ -21,7 +21,11 @@ import {
   type MessageUpdatedEvent,
   type User,
 } from '@elysia-ai/protocol'
-import { extractDiscordQuoteRef, parseDiscordMessageToElements } from './codec.ts'
+import {
+  type DiscordCustomIdResolver,
+  extractDiscordQuoteRef,
+  parseDiscordMessageToElements,
+} from './codec.ts'
 import {
   DISCORD_PLATFORM_KEY,
   DiscordApplicationCommandOptionType,
@@ -539,9 +543,11 @@ function buildComponentInteractionEvent(
   interaction: DiscordInteractionWire,
   target: ChannelTarget,
   author: MessageAuthor,
+  resolveCustomId?: DiscordCustomIdResolver,
 ): InteractionEvent | null {
-  const customId = interaction.data?.custom_id
-  if (customId === undefined || customId.length === 0) return null
+  const rawCustomId = interaction.data?.custom_id
+  if (rawCustomId === undefined || rawCustomId.length === 0) return null
+  const actionId = resolveCustomId !== undefined ? resolveCustomId(rawCustomId) : rawCustomId
   const componentType = interaction.data?.component_type
   const selectedValues = interaction.data?.values
   return {
@@ -555,7 +561,7 @@ function buildComponentInteractionEvent(
     interactionToken: interaction.token,
     target,
     author,
-    actionId: customId,
+    actionId,
     messageId: interaction.message !== undefined ? String(interaction.message.id) : undefined,
     values: Object.freeze({
       ...(componentType !== undefined ? { componentType } : {}),
@@ -572,12 +578,14 @@ function buildComponentInteractionEvent(
  * @param botId - Receiving Discord bot ID.
  * @param interaction - Inbound Discord interaction wire payload.
  * @param cache - Active {@link DiscordChannelCache}.
+ * @param resolveCustomId - Optional resolver restoring hashed `ecid:` `custom_id` tokens.
  * @returns {@link InteractionEvent}, or `null` for unsupported/incomplete interactions.
  */
 export function buildDiscordInteractionEvent(
   botId: string,
   interaction: DiscordInteractionWire,
   cache: DiscordChannelCache,
+  resolveCustomId?: DiscordCustomIdResolver,
 ): InteractionEvent | null {
   const rawUser = interaction.member?.user ?? interaction.user
   const rawChannelId = interaction.channel_id ?? interaction.channel?.id
@@ -599,7 +607,13 @@ export function buildDiscordInteractionEvent(
     return buildSlashCommandInteractionEvent(botId, interaction, channelCtx.target, author)
   }
   if (interaction.type === DiscordInteractionType.MESSAGE_COMPONENT) {
-    return buildComponentInteractionEvent(botId, interaction, channelCtx.target, author)
+    return buildComponentInteractionEvent(
+      botId,
+      interaction,
+      channelCtx.target,
+      author,
+      resolveCustomId,
+    )
   }
   return null
 }

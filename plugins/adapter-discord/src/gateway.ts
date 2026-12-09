@@ -22,6 +22,7 @@ import {
   DiscordComponentAckMode,
   type DiscordConfig,
   resolveDiscordBotToken,
+  resolveDiscordGatewayIntents,
 } from './config.ts'
 import {
   DISCORD_API_VERSION,
@@ -29,6 +30,7 @@ import {
   DISCORD_NON_RESUMABLE_CLOSE_CODES,
   DISCORD_PLATFORM_KEY,
   DiscordGatewayCloseCode,
+  DiscordGatewayIntent,
   DiscordGatewayOpcode,
   DiscordInteractionType,
 } from './constants.ts'
@@ -40,7 +42,7 @@ import {
   buildDiscordMessageUpdatedEvent,
   DiscordChannelCache,
 } from './normalizer.ts'
-import { DiscordRestClient, sleepWithAbort } from './rest-client.ts'
+import { DiscordRestClient } from './rest-client.ts'
 import type {
   DiscordChannelWire,
   DiscordGatewayPayload,
@@ -166,7 +168,7 @@ export class DiscordGatewayAdapter extends WsClientAdapter {
   private readonly restClient: DiscordRestClient
   private readonly channelCache = new DiscordChannelCache()
   private readonly now: () => number
-  private readonly sleep: SleepFn
+  private readonly sleep: SleepFn | undefined
   private readonly random: () => number
 
   private readonly session: GatewaySessionState = {
@@ -201,7 +203,7 @@ export class DiscordGatewayAdapter extends WsClientAdapter {
     this.config = config
     this.getSecret = options.getSecret ?? createDiscordSecretLookup(ctx)
     this.now = options.now ?? (() => Date.now())
-    this.sleep = options.sleep ?? sleepWithAbort
+    this.sleep = options.sleep
     this.random = options.random ?? (() => Math.random())
     this.restClient = new DiscordRestClient(ctx, {
       config,
@@ -272,6 +274,10 @@ export class DiscordGatewayAdapter extends WsClientAdapter {
     this.activeSocket = null
     this.session.isReady = false
 
+    if (code === DiscordGatewayCloseCode.DISALLOWED_INTENTS) {
+      this.logDisallowedIntentsGuidance(connectionId, reason)
+    }
+
     const isFatal = this.policy.fatalCloseCodes.includes(code)
     if (isFatal || DISCORD_NON_RESUMABLE_CLOSE_CODES.includes(code)) {
       this.clearSessionState()
@@ -286,6 +292,7 @@ export class DiscordGatewayAdapter extends WsClientAdapter {
     this.clearGatewayTimers()
     await super.stop()
     this.activeSocket = null
+    this.bot?.dispose()
     this.disposeBot?.()
     this.disposeBot = null
     this.bot = null
@@ -403,7 +410,7 @@ export class DiscordGatewayAdapter extends WsClientAdapter {
       op: DiscordGatewayOpcode.IDENTIFY,
       d: {
         token,
-        intents: this.config.gateway.intents,
+        intents: resolveDiscordGatewayIntents(this.config.gateway),
         properties: {
           os: process.platform,
           browser: DISCORD_IDENTIFY_CLIENT_NAME,
@@ -412,6 +419,32 @@ export class DiscordGatewayAdapter extends WsClientAdapter {
         ...(this.config.gateway.shard !== undefined ? { shard: this.config.gateway.shard } : {}),
       },
     })
+  }
+
+  private logDisallowedIntentsGuidance(connectionId: number, reason: string): void {
+    const effectiveIntents = resolveDiscordGatewayIntents(this.config.gateway)
+    const enabledPrivileged: string[] = []
+    if ((effectiveIntents & DiscordGatewayIntent.MESSAGE_CONTENT) !== 0) {
+      enabledPrivileged.push('Message Content Intent (gateway.privilegedIntents.messageContent)')
+    }
+    if ((effectiveIntents & DiscordGatewayIntent.GUILD_MEMBERS) !== 0) {
+      enabledPrivileged.push('Server Members Intent (gateway.privilegedIntents.guildMembers)')
+    }
+    if ((effectiveIntents & DiscordGatewayIntent.GUILD_PRESENCES) !== 0) {
+      enabledPrivileged.push('Presence Intent')
+    }
+    const intentSummary =
+      enabledPrivileged.length > 0 ? enabledPrivileged.join(', ') : 'privileged intents'
+    this.ctx.logger(LOGGER_SCOPE).error(
+      {
+        connectionId,
+        code: DiscordGatewayCloseCode.DISALLOWED_INTENTS,
+        reason,
+        intents: effectiveIntents,
+        requestedPrivilegedIntents: enabledPrivileged,
+      },
+      `Discord Gateway closed with 4014 (DISALLOWED_INTENTS). Enable ${intentSummary} in Discord Developer Portal (Bot -> Privileged Gateway Intents), or disable them in gateway.privilegedIntents / gateway.intents.`,
+    )
   }
 
   private handleServerReconnect(connectionId: number): void {
@@ -603,7 +636,12 @@ export class DiscordGatewayAdapter extends WsClientAdapter {
     activeBot: DiscordBot,
   ): Promise<void> {
     activeBot.trackInboundInteraction(interaction.id, interaction.token, interaction.type)
-    const event = buildDiscordInteractionEvent(activeBot.botId, interaction, this.channelCache)
+    const event = buildDiscordInteractionEvent(
+      activeBot.botId,
+      interaction,
+      this.channelCache,
+      (customId) => activeBot.resolveCustomId(customId),
+    )
     if (event === null) return
 
     const shouldAutoDeferComponent =
@@ -664,6 +702,7 @@ export class DiscordGatewayAdapter extends WsClientAdapter {
     if (this.bot !== null && this.bot.botId === botId) {
       return this.bot
     }
+    this.bot?.dispose()
     this.disposeBot?.()
     const created = new DiscordBot(this.ctx, botId, {
       config: this.config,

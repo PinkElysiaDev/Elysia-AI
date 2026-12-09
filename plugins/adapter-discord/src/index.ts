@@ -23,6 +23,10 @@ export {
   buildDiscordActionRows,
   buildDiscordEditPayload,
   buildDiscordEmbedFromCard,
+  createDiscordCustomIdToken,
+  type DiscordCustomIdEncoder,
+  type DiscordCustomIdResolver,
+  DiscordCustomIdStore,
   extractDiscordQuoteRef,
   formatDiscordInlineElement,
   type ParseDiscordContentOptions,
@@ -40,6 +44,8 @@ export {
   DiscordConfigSchema,
   type DiscordGatewayConfig,
   DiscordGatewayConfigSchema,
+  type DiscordPrivilegedIntentsConfig,
+  DiscordPrivilegedIntentsConfigSchema,
   type DiscordRateLimitConfig,
   DiscordRateLimitConfigSchema,
   DiscordSlashCommandChoiceSchema,
@@ -48,6 +54,7 @@ export {
   type DiscordStreamingConfig,
   DiscordStreamingConfigSchema,
   resolveDiscordBotToken,
+  resolveDiscordGatewayIntents,
   sanitizeDiscordError,
   scrubDiscordSecret,
 } from './config.ts'
@@ -55,6 +62,7 @@ export {
   DISCORD_ADAPTER_PACKAGE_NAME,
   DISCORD_API_VERSION,
   DISCORD_CAPABILITIES,
+  DISCORD_CUSTOM_ID_TOKEN_PREFIX,
   DISCORD_DEFAULT_API_BASE_URL,
   DISCORD_DEFAULT_GATEWAY_URL,
   DISCORD_DEFAULT_INTENTS,
@@ -117,6 +125,11 @@ export {
   normalizeDiscordRouteKey,
   sleepWithAbort,
 } from './rest-client.ts'
+export {
+  buildDiscordMessageKey,
+  DiscordStreamEditor,
+  type DiscordStreamEditorOptions,
+} from './stream-editor.ts'
 export type {
   DiscordActionRowComponent,
   DiscordAttachmentWire,

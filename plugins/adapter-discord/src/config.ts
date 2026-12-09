@@ -25,6 +25,7 @@ import {
   DISCORD_DEFAULT_REQUEST_TIMEOUT_MS,
   DISCORD_DEFAULT_RETRY_AFTER_MS,
   DiscordApplicationCommandOptionType,
+  DiscordGatewayIntent,
 } from './constants.ts'
 import type {
   DiscordSlashCommandDefinition,
@@ -95,11 +96,18 @@ export const DiscordSlashCommandSchema: z.ZodType<DiscordSlashCommandDefinition>
   dm_permission: z.boolean().optional(),
 })
 
+/** Synchronous Zod v4 schema for opt-in Discord privileged Gateway intent toggles. */
+export const DiscordPrivilegedIntentsConfigSchema = z.object({
+  messageContent: z.boolean().default(false),
+  guildMembers: z.boolean().default(false),
+})
+
 /** Synchronous Zod v4 schema for Discord Gateway v10 transport and heartbeat settings. */
 export const DiscordGatewayConfigSchema = z
   .object({
     url: z.url().optional(),
     intents: z.number().int().nonnegative().default(DISCORD_DEFAULT_INTENTS),
+    privilegedIntents: DiscordPrivilegedIntentsConfigSchema.prefault({}),
     shard: z.tuple([z.number().int().nonnegative(), z.number().int().positive()]).optional(),
     heartbeatJitterRatio: z.number().min(0).max(1).optional(),
     invalidSessionDelayMinMs: z
@@ -209,6 +217,9 @@ export const DiscordConfigSchema = z
       })
     }
   })
+
+/** Resolved opt-in Discord privileged Gateway intent toggles. */
+export type DiscordPrivilegedIntentsConfig = z.infer<typeof DiscordPrivilegedIntentsConfigSchema>
 
 /** Resolved Discord Gateway configuration type. */
 export type DiscordGatewayConfig = z.infer<typeof DiscordGatewayConfigSchema>
@@ -345,6 +356,27 @@ export function sanitizeDiscordError(error: unknown, secrets: readonly string[])
     return sanitized
   }
   return new Error(scrubDiscordSecret(String(error), secrets))
+}
+
+/**
+ * Resolve the effective Discord Gateway v10 intent bitmask sent in `OP 2 IDENTIFY` by
+ * combining `gateway.intents` (preserving explicit integer overrides) with any opt-in
+ * `gateway.privilegedIntents` toggles (`messageContent`, `guildMembers`).
+ *
+ * @param gateway - Resolved {@link DiscordGatewayConfig} intents and privileged toggles.
+ * @returns Effective non-negative Gateway intent bitmask integer.
+ */
+export function resolveDiscordGatewayIntents(
+  gateway: Pick<DiscordGatewayConfig, 'intents' | 'privilegedIntents'>,
+): number {
+  let mask = gateway.intents
+  if (gateway.privilegedIntents.messageContent) {
+    mask |= DiscordGatewayIntent.MESSAGE_CONTENT
+  }
+  if (gateway.privilegedIntents.guildMembers) {
+    mask |= DiscordGatewayIntent.GUILD_MEMBERS
+  }
+  return mask
 }
 
 /**

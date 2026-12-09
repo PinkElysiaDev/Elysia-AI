@@ -192,6 +192,7 @@ export class BoundedEventDeduplicator {
   private readonly ttlMs: number
   private readonly now: () => number
   private readonly entries = new Map<string, number>()
+  private readonly inFlight = new Set<string>()
 
   /**
    * Construct a {@link BoundedEventDeduplicator}.
@@ -204,40 +205,80 @@ export class BoundedEventDeduplicator {
     this.now = options.now ?? Date.now
   }
 
-  /** Number of currently tracked `event_id` entries. */
+  /** Number of currently tracked committed and in-flight `event_id` entries. */
   get size(): number {
-    return this.entries.size
+    return this.entries.size + this.inFlight.size
   }
 
   /**
-   * Check whether `eventId` was already seen within its TTL window; otherwise record it.
+   * Attempt to reserve an `eventId` for exclusive in-flight processing before dispatch.
+   *
+   * Blocks both previously committed events within TTL and concurrent redeliveries while
+   * allowing callers to call {@link release} on failure so transient errors can be retried.
    *
    * @param eventId - Unique Lark `event_id`.
-   * @returns `true` if `eventId` is an unexpired duplicate; `false` for first sighting.
+   * @returns `true` if reservation succeeded; `false` if already in-flight or committed.
    */
-  isDuplicateAndRecord(eventId: string): boolean {
+  tryReserve(eventId: string): boolean {
     const currentMs = this.now()
     this.pruneExpiredEntries(currentMs)
+    if (this.inFlight.has(eventId)) return false
 
     const existingExpiry = this.entries.get(eventId)
     if (existingExpiry !== undefined && currentMs < existingExpiry) {
       // Refresh recency in LRU order while preserving original expiration deadline.
       this.entries.delete(eventId)
       this.entries.set(eventId, existingExpiry)
-      return true
+      return false
     }
 
-    if (this.entries.size >= this.maxEntries) {
+    this.inFlight.add(eventId)
+    return true
+  }
+
+  /**
+   * Permanently record a reserved `eventId` after successful dispatch with bounded LRU + TTL.
+   *
+   * @param eventId - Unique Lark `event_id` previously reserved via {@link tryReserve}.
+   */
+  commit(eventId: string): void {
+    this.inFlight.delete(eventId)
+    const currentMs = this.now()
+    this.pruneExpiredEntries(currentMs)
+    if (this.entries.has(eventId)) {
+      this.entries.delete(eventId)
+    } else if (this.entries.size >= this.maxEntries) {
       const oldestKey = this.entries.keys().next().value
       if (oldestKey !== undefined) this.entries.delete(oldestKey)
     }
     this.entries.set(eventId, currentMs + this.ttlMs)
+  }
+
+  /**
+   * Release an in-flight reservation after a failed dispatch so Lark retries are accepted.
+   *
+   * @param eventId - Unique Lark `event_id` previously reserved via {@link tryReserve}.
+   */
+  release(eventId: string): void {
+    this.inFlight.delete(eventId)
+  }
+
+  /**
+   * Check whether `eventId` was already seen within its TTL window; otherwise record it immediately.
+   *
+   * @param eventId - Unique Lark `event_id`.
+   * @returns `true` if `eventId` is an unexpired duplicate; `false` for first sighting.
+   */
+  isDuplicateAndRecord(eventId: string): boolean {
+    if (!this.tryReserve(eventId)) return true
+    this.commit(eventId)
     return false
   }
 
-  /** Release all tracked `event_id` entries. */
+  /** Release all tracked committed and in-flight `event_id` entries. */
   clear(): void {
     this.entries.clear()
+    this.inFlight.clear()
   }
 
   private pruneExpiredEntries(currentMs: number): void {

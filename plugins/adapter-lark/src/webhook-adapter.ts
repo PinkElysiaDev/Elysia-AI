@@ -51,16 +51,39 @@ const HEADER_SIGNATURE = 'x-lark-signature'
 const URL_VERIFICATION_TYPE = 'url_verification'
 const WEBHOOK_CREDENTIALS_UNCONFIGURED_ERROR = 'webhook_credentials_unconfigured'
 const WEBUI_SERVICE_KEY = 'webui'
+const LARK_WEBUI_PLUGIN_ID = 'adapter-lark'
+const LARK_WEBUI_PUBLIC_BASE_PATH = '/public/adapter-lark'
+const TRAILING_SLASHES_PATTERN = /\/+$/
 const JSON_CONTENT_TYPE = 'application/json; charset=utf-8'
 
 /**
- * Optional soft-probed WebUI HTTP webhook registrar contract (`ctx.get('webui', true)`).
+ * Standard Fetch sub-application contract accepted by `WebuiService.registerPublicApp`
+ * without introducing any hard dependency on `hono` or `@elysia-ai/webui`.
+ */
+export interface LarkWebuiFetchApp {
+  /** Process a rewritten Fetch `Request` and return a standard Fetch `Response`. */
+  fetch(request: Request): Promise<Response> | Response
+}
+
+/**
+ * Options accepted by `WebuiService.registerPublicApp` (`packages/webui/src/service.ts`).
+ */
+export interface LarkWebuiPublicAppOptions {
+  /** Owning plugin ID enforcing `/public/<pluginId>` namespace isolation. */
+  readonly pluginId: string
+  /** Optional CSP `frame-ancestors` directive sources. */
+  readonly frameAncestors?: readonly string[]
+}
+
+/**
+ * Optional soft-probed WebUI public app registrar contract (`ctx.get('webui', true)`).
  */
 export interface LarkWebuiHttpHostSeam {
-  /** Mount an HTTP callback handler onto the persistent WebUI host server. */
-  registerHttpRoute?(
-    routePath: string,
-    handler: (request: IncomingMessage, response: ServerResponse) => void,
+  /** Mount a standard Fetch public sub-app under `/public/<pluginId>` onto the persistent WebUI host. */
+  registerPublicApp?(
+    basePath: string,
+    subApp: LarkWebuiFetchApp,
+    options?: LarkWebuiPublicAppOptions,
   ): Disposable
 }
 
@@ -81,8 +104,29 @@ interface HttpJsonReply {
   readonly body: Readonly<Record<string, unknown>>
 }
 
+interface LarkWebhookHeaders {
+  readonly timestamp: string | undefined
+  readonly nonce: string | undefined
+  readonly signature: string | undefined
+}
+
+type BoundedBodyReadResult =
+  | { readonly ok: true; readonly body: string }
+  | { readonly ok: false; readonly statusCode: number }
+
 function normalizeRoutePath(rawPath: string): string {
-  return rawPath.startsWith('/') ? rawPath : `/${rawPath}`
+  const leading = rawPath.startsWith('/') ? rawPath : `/${rawPath}`
+  return leading.length > 1 ? leading.replace(TRAILING_SLASHES_PATTERN, '') : leading
+}
+
+function resolveLarkWebuiMountPath(routePath: string): string {
+  if (
+    routePath === LARK_WEBUI_PUBLIC_BASE_PATH ||
+    routePath.startsWith(`${LARK_WEBUI_PUBLIC_BASE_PATH}/`)
+  ) {
+    return routePath
+  }
+  return LARK_WEBUI_PUBLIC_BASE_PATH
 }
 
 function readSingleHeader(request: IncomingMessage, name: string): string | undefined {
@@ -99,28 +143,46 @@ function readSingleHeader(request: IncomingMessage, name: string): string | unde
   return undefined
 }
 
+function extractNodeWebhookHeaders(request: IncomingMessage): LarkWebhookHeaders {
+  return {
+    timestamp: readSingleHeader(request, HEADER_TIMESTAMP),
+    nonce: readSingleHeader(request, HEADER_NONCE),
+    signature: readSingleHeader(request, HEADER_SIGNATURE),
+  }
+}
+
+function extractFetchWebhookHeaders(headers: Headers): LarkWebhookHeaders {
+  return {
+    timestamp: headers.get(HEADER_TIMESTAMP) ?? undefined,
+    nonce: headers.get(HEADER_NONCE) ?? undefined,
+    signature: headers.get(HEADER_SIGNATURE) ?? undefined,
+  }
+}
+
 function extractRequestPathname(rawUrl: string | undefined): string {
   if (rawUrl === undefined) return '/'
   const queryIndex = rawUrl.indexOf('?')
-  return queryIndex >= 0 ? rawUrl.slice(0, queryIndex) : rawUrl
+  return normalizeRoutePath(queryIndex >= 0 ? rawUrl.slice(0, queryIndex) : rawUrl)
+}
+
+function extractFetchRequestPathname(rawUrl: string): string {
+  try {
+    return normalizeRoutePath(new URL(rawUrl).pathname)
+  } catch {
+    return extractRequestPathname(rawUrl)
+  }
 }
 
 function readBoundedRequestBody(
   request: IncomingMessage,
   maxBodyBytes: number,
-): Promise<
-  { readonly ok: true; readonly body: string } | { readonly ok: false; readonly statusCode: number }
-> {
+): Promise<BoundedBodyReadResult> {
   return new Promise((resolve) => {
     const chunks: Buffer[] = []
     let totalBytes = 0
     let isResolved = false
 
-    const finish = (
-      result:
-        | { readonly ok: true; readonly body: string }
-        | { readonly ok: false; readonly statusCode: number },
-    ): void => {
+    const finish = (result: BoundedBodyReadResult): void => {
       if (isResolved) return
       isResolved = true
       resolve(result)
@@ -143,6 +205,46 @@ function readBoundedRequestBody(
     request.on('error', () => {
       finish({ ok: false, statusCode: HTTP_STATUS_BAD_REQUEST })
     })
+  })
+}
+
+async function readBoundedFetchBody(
+  request: Request,
+  maxBodyBytes: number,
+): Promise<BoundedBodyReadResult> {
+  const declaredLength = Number(request.headers.get('content-length'))
+  if (Number.isFinite(declaredLength) && declaredLength > maxBodyBytes) {
+    return { ok: false, statusCode: HTTP_STATUS_PAYLOAD_TOO_LARGE }
+  }
+  if (request.body === null) {
+    return { ok: true, body: '' }
+  }
+  const reader = request.body.getReader()
+  const chunks: Uint8Array[] = []
+  let totalBytes = 0
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      totalBytes += value.byteLength
+      if (totalBytes > maxBodyBytes) {
+        await reader.cancel('payload too large').catch(() => undefined)
+        return { ok: false, statusCode: HTTP_STATUS_PAYLOAD_TOO_LARGE }
+      }
+      chunks.push(value)
+    }
+  } catch {
+    return { ok: false, statusCode: HTTP_STATUS_BAD_REQUEST }
+  } finally {
+    reader.releaseLock()
+  }
+  return { ok: true, body: Buffer.concat(chunks, totalBytes).toString('utf8') }
+}
+
+function buildFetchJsonResponse(reply: HttpJsonReply): Response {
+  return new Response(JSON.stringify(reply.body), {
+    status: reply.statusCode,
+    headers: { 'Content-Type': JSON_CONTENT_TYPE },
   })
 }
 
@@ -290,13 +392,46 @@ export class LarkWebhookAdapter extends Adapter {
     const webui = this.ctx.get(WEBUI_SERVICE_KEY as never, true) as
       | LarkWebuiHttpHostSeam
       | undefined
-    if (webui === undefined || typeof webui.registerHttpRoute !== 'function') {
+    if (webui === undefined || typeof webui.registerPublicApp !== 'function') {
       return false
     }
-    this.detachWebuiRoute = webui.registerHttpRoute(routePath, (request, response) => {
-      void this.handleHttpRequest(request, response, routePath)
-    })
+    const mountBasePath = resolveLarkWebuiMountPath(routePath)
+    this.detachWebuiRoute = webui.registerPublicApp(
+      mountBasePath,
+      {
+        fetch: (request: Request) => this.handleWebuiFetchRequest(request, routePath),
+      },
+      { pluginId: LARK_WEBUI_PLUGIN_ID },
+    )
     return true
+  }
+
+  private async handleWebuiFetchRequest(request: Request, expectedPath: string): Promise<Response> {
+    const pathname = extractFetchRequestPathname(request.url)
+    if (pathname !== '/' && pathname !== expectedPath) {
+      return buildFetchJsonResponse({
+        statusCode: HTTP_STATUS_NOT_FOUND,
+        body: { error: 'not_found' },
+      })
+    }
+    if (request.method.toUpperCase() !== 'POST') {
+      return buildFetchJsonResponse({
+        statusCode: HTTP_STATUS_METHOD_NOT_ALLOWED,
+        body: { error: 'method_not_allowed' },
+      })
+    }
+    const bodyRead = await readBoundedFetchBody(request, this.config.webhook.maxBodyBytes)
+    if (!bodyRead.ok) {
+      return buildFetchJsonResponse({
+        statusCode: bodyRead.statusCode,
+        body: { error: 'payload_rejected' },
+      })
+    }
+    const reply = await this.executeWebhookProcessing(
+      extractFetchWebhookHeaders(request.headers),
+      bodyRead.body,
+    )
+    return buildFetchJsonResponse(reply)
   }
 
   private async startHttpServer(host: string, port: number, routePath: string): Promise<void> {
@@ -350,9 +485,19 @@ export class LarkWebhookAdapter extends Adapter {
       return
     }
 
+    const reply = await this.executeWebhookProcessing(
+      extractNodeWebhookHeaders(request),
+      bodyRead.body,
+    )
+    writeJsonResponse(response, reply)
+  }
+
+  private async executeWebhookProcessing(
+    headers: LarkWebhookHeaders,
+    rawBody: string,
+  ): Promise<HttpJsonReply> {
     try {
-      const reply = await this.processWebhookBody(request, bodyRead.body)
-      writeJsonResponse(response, reply)
+      return await this.processWebhookBody(headers, rawBody)
     } catch (error: unknown) {
       const secrets = collectLarkSecretsForScrubbing(this.config, this.getSecret, [
         this.tokenManager.cachedTokenForRedaction,
@@ -363,48 +508,57 @@ export class LarkWebhookAdapter extends Adapter {
           { err: sanitizeLarkError(error, secrets) },
           'unexpected Lark webhook processing error',
         )
-      writeJsonResponse(response, {
+      return {
         statusCode: HTTP_STATUS_INTERNAL_ERROR,
         body: { error: 'internal_error' },
-      })
+      }
     }
   }
 
   private async processWebhookBody(
-    request: IncomingMessage,
+    headers: LarkWebhookHeaders,
     rawBody: string,
   ): Promise<HttpJsonReply> {
-    const verified = this.verifyAndDecodeWebhookBody(request, rawBody)
+    const verified = this.verifyAndDecodeWebhookBody(headers, rawBody)
     if (!verified.ok) return verified.reply
 
     if (verified.payload.type === URL_VERIFICATION_TYPE) {
       return this.handleUrlVerification(verified.payload)
     }
 
-    const eventId = extractLarkEventId(verified.payload)
-    if (eventId !== undefined && this.deduplicator.isDuplicateAndRecord(eventId)) {
-      return { statusCode: HTTP_STATUS_OK, body: { code: 0, msg: 'duplicate_ignored' } }
-    }
-
     if (this.activeBot === null) {
       return { statusCode: HTTP_STATUS_OK, body: { code: 0, msg: 'bot_unavailable' } }
     }
-    const dispatched = await dispatchLarkInboundPayload(
-      this.ctx,
-      this.activeBot,
-      verified.payload,
-      this.config.webhook.cardAckWaitMs,
-    )
-    return {
-      statusCode: HTTP_STATUS_OK,
-      body: dispatched.cardResponse
-        ? (dispatched.cardResponse as unknown as Readonly<Record<string, unknown>>)
-        : { code: 0, msg: 'ok' },
+
+    const eventId = extractLarkEventId(verified.payload)
+    if (eventId !== undefined && !this.deduplicator.tryReserve(eventId)) {
+      return { statusCode: HTTP_STATUS_OK, body: { code: 0, msg: 'duplicate_ignored' } }
+    }
+
+    try {
+      const dispatched = await dispatchLarkInboundPayload(
+        this.ctx,
+        this.activeBot,
+        verified.payload,
+        this.config.webhook.cardAckWaitMs,
+      )
+      if (eventId !== undefined && !this.isStopped) {
+        this.deduplicator.commit(eventId)
+      }
+      return {
+        statusCode: HTTP_STATUS_OK,
+        body: dispatched.cardResponse
+          ? (dispatched.cardResponse as unknown as Readonly<Record<string, unknown>>)
+          : { code: 0, msg: 'ok' },
+      }
+    } catch (error: unknown) {
+      if (eventId !== undefined) this.deduplicator.release(eventId)
+      throw error
     }
   }
 
   private verifyAndDecodeWebhookBody(
-    request: IncomingMessage,
+    headers: LarkWebhookHeaders,
     rawBody: string,
   ):
     | { readonly ok: true; readonly payload: RawLarkInboundPayload }
@@ -424,7 +578,7 @@ export class LarkWebhookAdapter extends Adapter {
         },
       }
     }
-    const sigError = this.checkRequestSignature(request, rawBody, encryptKey)
+    const sigError = this.checkRequestSignature(headers, rawBody, encryptKey)
     if (sigError !== null) return { ok: false, reply: sigError }
 
     const decoded = this.decodeWebhookPayload(rawBody, encryptKey)
@@ -452,11 +606,11 @@ export class LarkWebhookAdapter extends Adapter {
   }
 
   private checkRequestSignature(
-    request: IncomingMessage,
+    headers: LarkWebhookHeaders,
     rawBody: string,
     encryptKey: string | undefined,
   ): HttpJsonReply | null {
-    const signature = readSingleHeader(request, HEADER_SIGNATURE)
+    const signature = headers.signature
     if (encryptKey === undefined) {
       if (signature !== undefined) {
         return { statusCode: HTTP_STATUS_UNAUTHORIZED, body: { error: 'unexpected_signature' } }
@@ -464,8 +618,8 @@ export class LarkWebhookAdapter extends Adapter {
       return null
     }
     const isValid = verifyLarkSignature({
-      timestamp: readSingleHeader(request, HEADER_TIMESTAMP),
-      nonce: readSingleHeader(request, HEADER_NONCE),
+      timestamp: headers.timestamp,
+      nonce: headers.nonce,
       signature,
       rawBody,
       encryptKey,

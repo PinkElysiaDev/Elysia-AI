@@ -28,6 +28,7 @@ import {
   buildDiscordActionRows,
   buildDiscordEditPayload,
   buildDiscordEmbedFromCard,
+  DiscordCustomIdStore,
   formatDiscordInlineElement,
   projectDiscordSlashCommand,
   splitDiscordText,
@@ -45,8 +46,10 @@ import {
   normalizeDiscordMessage,
   normalizeDiscordUser,
 } from './normalizer.ts'
-import { type DiscordRestClient, sleepWithAbort } from './rest-client.ts'
+import type { DiscordRestClient } from './rest-client.ts'
+import { buildDiscordMessageKey, DiscordStreamEditor } from './stream-editor.ts'
 import type {
+  DiscordActionRowComponent,
   DiscordChannelWire,
   DiscordCreateMessageBody,
   DiscordEmbed,
@@ -61,7 +64,6 @@ import type {
 
 const MAX_DISCORD_EMBEDS = 10
 const MAX_TRACKED_INTERACTIONS = 2_048
-const MAX_TRACKED_EDIT_STATES = 2_048
 const DATA_URI_PREFIX = 'data:'
 const HTTP_URL_PREFIX = 'http://'
 const HTTPS_URL_PREFIX = 'https://'
@@ -125,15 +127,22 @@ interface TrackedInteractionState {
   isAcked: boolean
 }
 
-interface MessageEditThrottleState {
-  lastEditAtMs: number
-  serialTail: Promise<void>
-}
-
 interface RawDiscordPayloadOverride {
   readonly content?: string
   readonly embeds?: readonly DiscordEmbed[]
   readonly flags?: number
+}
+
+function buildDiscordEditSignature(payload: {
+  readonly content?: string
+  readonly embeds?: readonly DiscordEmbed[]
+  readonly components?: readonly DiscordActionRowComponent[]
+}): string {
+  return JSON.stringify({
+    content: payload.content ?? '',
+    embeds: payload.embeds ?? [],
+    components: payload.components ?? [],
+  })
 }
 
 /**
@@ -237,7 +246,9 @@ export class DiscordMessageEncoder extends MessageEncoder {
         ? splitDiscordText(staged.text, this.discordBot.capabilities.safeChunkLength)
         : ['']
     const discordChannelId = resolveDiscordTargetChannelId(this.target)
-    const components = buildDiscordActionRows(staged.buttons)
+    const components = buildDiscordActionRows(staged.buttons, (actionId) =>
+      this.discordBot.encodeCustomId(actionId),
+    )
 
     for (const [index, chunkContent] of textChunks.entries()) {
       this.options.signal?.throwIfAborted()
@@ -261,7 +272,13 @@ export class DiscordMessageEncoder extends MessageEncoder {
         isLast ? staged.attachments : undefined,
         this.options,
       )
-      this.results.push(String(created.id))
+      const sentId = String(created.id)
+      this.discordBot.recordSentMessageContent(
+        discordChannelId,
+        sentId,
+        buildDiscordEditSignature(body),
+      )
+      this.results.push(sentId)
     }
   }
 
@@ -373,10 +390,8 @@ export class DiscordBot extends Bot {
 
   private readonly restClient: DiscordRestClient
   private readonly channelCache: DiscordChannelCache
-  private readonly now: () => number
-  private readonly sleep: SleepFn
-  private readonly minEditIntervalMs: number
-  private readonly editStates = new Map<string, MessageEditThrottleState>()
+  private readonly streamEditor: DiscordStreamEditor
+  private readonly customIdStore = new DiscordCustomIdStore()
   private readonly interactions = new Map<string, TrackedInteractionState>()
   private applicationId: string
 
@@ -392,11 +407,14 @@ export class DiscordBot extends Bot {
     this.botId = String(botId)
     this.restClient = options.restClient
     this.channelCache = options.channelCache
-    this.now = options.now ?? (() => Date.now())
-    this.sleep = options.sleep ?? sleepWithAbort
-    this.minEditIntervalMs = options.config.streaming.minEditIntervalMs
+    const minEditIntervalMs = options.config.streaming.minEditIntervalMs
+    this.streamEditor = new DiscordStreamEditor({
+      minIntervalMs: minEditIntervalMs,
+      now: options.now,
+      sleep: options.sleep,
+    })
     this.applicationId = options.applicationId ?? options.config.applicationId ?? this.botId
-    this.capabilities = buildDiscordCapabilities(this.minEditIntervalMs)
+    this.capabilities = buildDiscordCapabilities(minEditIntervalMs)
   }
 
   /** Update the resolved Discord application ID (learned from `READY.application.id`). */
@@ -409,6 +427,39 @@ export class DiscordBot extends Bot {
   /** Current Discord application ID used for Slash Command sync and webhook followups. */
   get currentApplicationId(): string {
     return this.applicationId
+  }
+
+  /**
+   * Seed the initial rendered payload signature for a newly sent message so immediate
+   * redundant `editMessage` calls with identical payloads are skipped.
+   *
+   * @param channelId - Discord REST channel or thread snowflake ID.
+   * @param messageId - Discord message snowflake ID.
+   * @param signature - Canonical payload signature produced by {@link buildDiscordEditSignature}.
+   */
+  recordSentMessageContent(channelId: string, messageId: string, signature: string): void {
+    this.streamEditor.recordInitialContent(buildDiscordMessageKey(channelId, messageId), signature)
+  }
+
+  /**
+   * Encode a button `actionId` within Discord's 100-char `custom_id` limit, mapping
+   * oversized IDs losslessly to `ecid:<sha256-base64url>` in a bounded LRU store.
+   *
+   * @param actionId - Full button action identifier.
+   * @returns Wire-safe `custom_id` (`<= 100` chars).
+   */
+  encodeCustomId(actionId: string): string {
+    return this.customIdStore.encode(actionId)
+  }
+
+  /**
+   * Restore a received Discord component `custom_id` back into its full original `actionId`.
+   *
+   * @param rawCustomId - Raw `custom_id` carried on `INTERACTION_CREATE`.
+   * @returns Original full `actionId` string.
+   */
+  resolveCustomId(rawCustomId: string): string {
+    return this.customIdStore.resolve(rawCustomId)
   }
 
   /** Record an inbound Discord interaction so reply/update methods can resolve token & ACK state. */
@@ -438,7 +489,8 @@ export class DiscordBot extends Bot {
 
   /**
    * Edit an existing Discord message in place (`PATCH /channels/:id/messages/:msgId`)
-   * with per-message throttling honoring `capabilities.minEditIntervalMs`.
+   * with payload deduplication and trailing-edge coalescing honoring
+   * `capabilities.minEditIntervalMs`.
    *
    * @param target - Destination channel or thread {@link ChannelTarget}.
    * @param messageId - Target Discord message snowflake ID.
@@ -453,37 +505,32 @@ export class DiscordBot extends Bot {
   ): Promise<void> {
     options?.signal?.throwIfAborted()
     const channelId = resolveDiscordTargetChannelId(target)
-    const editKey = `${channelId}:${messageId}`
-    const payload = buildDiscordEditPayload(content)
+    const messageKey = buildDiscordMessageKey(channelId, messageId)
+    const payload = buildDiscordEditPayload(content, (actionId) => this.encodeCustomId(actionId))
+    const signature = buildDiscordEditSignature(payload)
 
-    await this.runSerializedEdit(editKey, async () => {
-      options?.signal?.throwIfAborted()
-      const state = this.getOrCreateEditState(editKey)
-      const elapsed = this.now() - state.lastEditAtMs
-      if (
-        state.lastEditAtMs > 0 &&
-        this.minEditIntervalMs > 0 &&
-        elapsed < this.minEditIntervalMs
-      ) {
-        await this.sleep(this.minEditIntervalMs - elapsed, options?.signal)
-      }
-
-      await this.restClient.request<DiscordMessageWire>(
-        'PATCH',
-        `/channels/${encodeURIComponent(channelId)}/messages/${encodeURIComponent(messageId)}`,
-        { body: payload, signal: options?.signal, timeoutMs: options?.timeoutMs },
-      )
-      state.lastEditAtMs = this.now()
-    })
+    await this.streamEditor.scheduleEdit(
+      messageKey,
+      signature,
+      async (effectiveSignal) => {
+        await this.restClient.request<DiscordMessageWire>(
+          'PATCH',
+          `/channels/${encodeURIComponent(channelId)}/messages/${encodeURIComponent(messageId)}`,
+          { body: payload, signal: effectiveSignal, timeoutMs: options?.timeoutMs },
+        )
+      },
+      options?.signal,
+    )
   }
 
-  /** Delete a Discord message via `DELETE /channels/:id/messages/:msgId`. */
+  /** Delete a Discord message via `DELETE /channels/:id/messages/:msgId` and evict pending edit timers. */
   override async deleteMessage(
     target: ChannelTarget,
     messageId: string,
     options?: CancellableOptions,
   ): Promise<void> {
     const channelId = resolveDiscordTargetChannelId(target)
+    this.streamEditor.evictMessage(buildDiscordMessageKey(channelId, messageId))
     await this.restClient.request<void>(
       'DELETE',
       `/channels/${encodeURIComponent(channelId)}/messages/${encodeURIComponent(messageId)}`,
@@ -660,7 +707,7 @@ export class DiscordBot extends Bot {
     options: DiscordInteractionReplyOptions = {},
   ): Promise<void> {
     const { token, isAcked } = this.resolveInteractionState(interactionId, options.interactionToken)
-    const encoded = buildDiscordEditPayload(content)
+    const encoded = buildDiscordEditPayload(content, (actionId) => this.encodeCustomId(actionId))
     const callbackPayload = {
       ...encoded,
       ...(options.isEphemeral === true ? { flags: DiscordMessageFlag.EPHEMERAL } : {}),
@@ -715,7 +762,7 @@ export class DiscordBot extends Bot {
     options: DiscordInteractionUpdateOptions = {},
   ): Promise<void> {
     const { token, isAcked } = this.resolveInteractionState(interactionId, options.interactionToken)
-    const payload = buildDiscordEditPayload(content)
+    const payload = buildDiscordEditPayload(content, (actionId) => this.encodeCustomId(actionId))
 
     if (!isAcked) {
       await this.restClient.request<void>(
@@ -793,6 +840,16 @@ export class DiscordBot extends Bot {
     return normalizeDiscordUser(rawUser)
   }
 
+  /**
+   * Release pending streaming edit timers and internal interaction/customId caches
+   * during adapter teardown.
+   */
+  dispose(): void {
+    this.streamEditor.dispose()
+    this.customIdStore.clear()
+    this.interactions.clear()
+  }
+
   private resolveInteractionState(
     interactionId: string,
     explicitToken: string | undefined,
@@ -818,30 +875,5 @@ export class DiscordBot extends Bot {
     }
     evictOldestMapEntry(this.interactions, MAX_TRACKED_INTERACTIONS)
     this.interactions.set(id, { token, type: 0, isAcked: true })
-  }
-
-  private getOrCreateEditState(editKey: string): MessageEditThrottleState {
-    const existing = this.editStates.get(editKey)
-    if (existing !== undefined) return existing
-    evictOldestMapEntry(this.editStates, MAX_TRACKED_EDIT_STATES)
-    const created: MessageEditThrottleState = { lastEditAtMs: 0, serialTail: Promise.resolve() }
-    this.editStates.set(editKey, created)
-    return created
-  }
-
-  private async runSerializedEdit(editKey: string, task: () => Promise<void>): Promise<void> {
-    const state = this.getOrCreateEditState(editKey)
-    const previousTail = state.serialTail
-    let releaseTail!: () => void
-    state.serialTail = new Promise<void>((resolveTail) => {
-      releaseTail = resolveTail
-    })
-
-    await previousTail
-    try {
-      await task()
-    } finally {
-      releaseTail()
-    }
   }
 }

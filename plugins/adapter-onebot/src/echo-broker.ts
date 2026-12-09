@@ -9,6 +9,12 @@ import type { CancellableOptions, ElysiaError } from '@elysia-ai/kernel'
 import { createProtocolError, ProtocolErrorCode } from '@elysia-ai/protocol'
 import { DEFAULT_ACTION_TIMEOUT_MS } from './config.ts'
 
+/** Canonical OneBot 11 retcode indicating synchronous success. */
+export const ONEBOT_OK_RETCODE = 0
+
+/** Canonical OneBot 11 retcode indicating accepted asynchronous execution. */
+export const ONEBOT_ASYNC_RETCODE = 1
+
 /** Canonical OneBot 11 retcode indicating platform risk-control / rate limiting. */
 export const ONEBOT_RISK_RETCODE = 1200
 
@@ -49,6 +55,25 @@ interface PendingEchoEntry {
   readonly reject: (error: unknown) => void
   readonly timer: ReturnType<typeof setTimeout>
   readonly detachAbort: () => void
+}
+
+/**
+ * Determine whether a OneBot 11 action response frame represents a successful
+ * synchronous (`status: 'ok'`, `retcode: 0`) or accepted asynchronous
+ * (`status: 'async'` / `retcode: 1`) execution.
+ *
+ * @param frame - Parsed OneBot 11 action response frame.
+ * @returns `true` when the action succeeded or was accepted asynchronously.
+ */
+export function isOneBotActionSuccess(
+  frame: Pick<OneBotActionResponse, 'status' | 'retcode'>,
+): boolean {
+  if (frame.status === 'failed') return false
+  return (
+    frame.retcode === ONEBOT_OK_RETCODE ||
+    frame.status === 'async' ||
+    frame.retcode === ONEBOT_ASYNC_RETCODE
+  )
 }
 
 /**
@@ -220,7 +245,7 @@ export class OneBotEchoBroker {
     const entry = this.takeEntry(frame.echo)
     if (entry === undefined) return false
 
-    if (frame.status === 'failed' || frame.retcode !== 0) {
+    if (!isOneBotActionSuccess(frame)) {
       entry.reject(createOneBotActionError('action', frame))
       return true
     }

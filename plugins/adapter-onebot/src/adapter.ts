@@ -45,6 +45,7 @@ import {
 import { type OneBotMessagePayload, oneBotMessageToElements } from './cq-code.ts'
 import {
   createOneBotActionError,
+  isOneBotActionSuccess,
   type OneBotActionResponse,
   OneBotEchoBroker,
 } from './echo-broker.ts'
@@ -59,6 +60,7 @@ const HTTP_STATUS_UNAUTHORIZED = 401
 const HTTP_STATUS_NOT_FOUND = 404
 const HTTP_STATUS_METHOD_NOT_ALLOWED = 405
 const HTTP_STATUS_PAYLOAD_TOO_LARGE = 413
+const HTTP_STATUS_UPGRADE_REQUIRED = 426
 const HTTP_STATUS_TOO_MANY_REQUESTS = 429
 const HTTP_STATUS_BAD_GATEWAY = 502
 const HTTP_STATUS_SERVICE_UNAVAILABLE = 503
@@ -73,21 +75,77 @@ const WS_UNAUTHORIZED_REASON = 'unauthorized'
 const WS_MISSING_SELF_ID_REASON = 'missing X-Self-ID header'
 const WS_BOT_CONFLICT_CLOSE_REASON = 'bot registration conflict'
 const WS_INTERNAL_ERROR_CLOSE_REASON = 'reverse ws connection error'
+const WS_LOGIN_INFO_FAILED_REASON = 'get_login_info failed'
 const SECONDS_TO_MS = 1_000
 const BEARER_HEADER_PREFIX = 'bearer '
 const TOKEN_HEADER_PREFIX = 'token '
 const HMAC_SHA1_PREFIX = 'sha1='
 const WEBUI_SERVICE_KEY = 'webui'
+const ONEBOT_WEBUI_PLUGIN_ID = 'adapter-onebot'
+const ONEBOT_WEBUI_PUBLIC_BASE_PATH = '/public/adapter-onebot'
+const JSON_CONTENT_TYPE = 'application/json; charset=utf-8'
+const RAW_UPGRADE_NOT_FOUND_RESPONSE =
+  'HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n'
+const RAW_UPGRADE_BAD_REQUEST_RESPONSE =
+  'HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n'
+const RAW_UPGRADE_UNAVAILABLE_RESPONSE =
+  'HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n'
 const TRAILING_SLASHES_PATTERN = /\/+$/
 
 /**
- * Optional soft-probed WebUI WebSocket route registrar contract (`ctx.get('webui', true)`).
+ * Structural HTTP upgrade request shape matching `PublicAppUpgradeRequestLike`
+ * in `@elysia-ai/webui` (satisfied by Node `IncomingMessage` and WebUI sanitized requests).
+ */
+export interface OneBotWebuiUpgradeRequestLike {
+  readonly url?: string
+  readonly method?: string
+  readonly headers: Readonly<Record<string, string | readonly string[] | undefined>>
+}
+
+/**
+ * Structural duplex socket shape matching `PublicAppUpgradeSocketLike` in `@elysia-ai/webui`.
+ */
+export interface OneBotWebuiUpgradeSocketLike {
+  write(chunk: string | Uint8Array): boolean
+  end(chunk?: string | Uint8Array): unknown
+  destroy(error?: Error): unknown
+}
+
+/**
+ * Upgrade context forwarded to `WebuiService.registerPublicApp` `options.onUpgrade`.
+ */
+export interface OneBotWebuiUpgradeContext {
+  readonly request: OneBotWebuiUpgradeRequestLike
+  readonly socket: OneBotWebuiUpgradeSocketLike
+  readonly head: Uint8Array
+  readonly pathname: string
+}
+
+/**
+ * Standard Fetch sub-application contract accepted by `WebuiService.registerPublicApp`.
+ */
+export interface OneBotWebuiFetchApp {
+  fetch(request: Request): Promise<Response> | Response
+}
+
+/**
+ * Options accepted by `WebuiService.registerPublicApp` (`packages/webui/src/service.ts`).
+ */
+export interface OneBotWebuiPublicAppOptions {
+  readonly pluginId: string
+  readonly onUpgrade?: (upgradeCtx: OneBotWebuiUpgradeContext) => void | Promise<void>
+  readonly frameAncestors?: readonly string[]
+}
+
+/**
+ * Optional soft-probed WebUI public app registrar contract (`ctx.get('webui', true)`).
  */
 export interface WebuiWsHostSeam {
-  /** Mount a WebSocket upgrade handler onto the persistent WebUI Hono server. */
-  registerWsRoute?(
-    routePath: string,
-    onConnection: (socket: WebSocket, request: IncomingMessage) => void,
+  /** Mount a public sub-app and WebSocket upgrade hook under `/public/<pluginId>`. */
+  registerPublicApp?(
+    basePath: string,
+    subApp: OneBotWebuiFetchApp,
+    options?: OneBotWebuiPublicAppOptions,
   ): Disposable
 }
 
@@ -139,10 +197,19 @@ interface ReverseBotSlot {
   broker: OneBotEchoBroker
 }
 
-function readSingleHeader(request: IncomingMessage, name: string): string | undefined {
-  const raw = request.headers[name.toLowerCase()]
+function readSingleHeader(
+  request: OneBotWebuiUpgradeRequestLike,
+  name: string,
+): string | undefined {
+  const lowerName = name.toLowerCase()
+  const raw = request.headers[lowerName]
   if (typeof raw === 'string') return raw
   if (Array.isArray(raw)) return raw[0]
+  for (const [headerKey, headerValue] of Object.entries(request.headers)) {
+    if (headerKey.toLowerCase() !== lowerName) continue
+    if (typeof headerValue === 'string') return headerValue
+    if (Array.isArray(headerValue)) return headerValue[0]
+  }
   return undefined
 }
 
@@ -161,7 +228,7 @@ function extractAuthTokenFromHeader(authHeader: string | undefined): string | un
   return undefined
 }
 
-function extractAuthTokenFromRequest(request: IncomingMessage): string | undefined {
+function extractAuthTokenFromRequest(request: OneBotWebuiUpgradeRequestLike): string | undefined {
   const authHeader = readSingleHeader(request, 'authorization')
   if (authHeader !== undefined) {
     return extractAuthTokenFromHeader(authHeader)
@@ -260,7 +327,30 @@ function createWsTransport(
 }
 
 function normalizeRoutePath(rawPath: string): string {
-  return rawPath.startsWith('/') ? rawPath : `/${rawPath}`
+  const leading = rawPath.startsWith('/') ? rawPath : `/${rawPath}`
+  return leading.length > 1 ? leading.replace(TRAILING_SLASHES_PATTERN, '') : leading
+}
+
+function resolveOneBotWebuiMountPath(routePath: string): string {
+  if (
+    routePath === ONEBOT_WEBUI_PUBLIC_BASE_PATH ||
+    routePath.startsWith(`${ONEBOT_WEBUI_PUBLIC_BASE_PATH}/`)
+  ) {
+    return routePath
+  }
+  return ONEBOT_WEBUI_PUBLIC_BASE_PATH
+}
+
+function isMatchingOneBotWebuiUpgradePath(
+  upgradePathname: string,
+  mountBasePath: string,
+  routePath: string,
+): boolean {
+  if (upgradePathname === mountBasePath) return true
+  if (mountBasePath === ONEBOT_WEBUI_PUBLIC_BASE_PATH && routePath !== '/') {
+    return upgradePathname === `${mountBasePath}${routePath}`
+  }
+  return false
 }
 
 function buildMessageEventTarget(frame: RawOneBotEvent, botId: string): ChannelTarget | null {
@@ -506,6 +596,7 @@ export class OneBotForwardWsAdapter extends WsClientAdapter {
   private readonly rateLimiter: OneBotGuildRateLimiter
   private readonly broker: OneBotEchoBroker
   private readonly fetchFn: FetchLike | undefined
+  private activeSocket: WebSocket | null = null
   private bot: OneBotBot | null = null
   private disposeBot: Disposable | null = null
 
@@ -541,9 +632,26 @@ export class OneBotForwardWsAdapter extends WsClientAdapter {
   }
 
   protected override async onOpen(socket: WebSocket, connectionId: number): Promise<void> {
+    if (connectionId !== this.currentConnectionId) return
+    this.activeSocket = socket
     const provisionalId = this.config.selfId ?? 'pending'
     const transport = createWsTransport(socket, this.broker, provisionalId)
-    const resolvedSelfId = await this.resolveSelfId(transport)
+
+    let resolvedSelfId: string
+    try {
+      resolvedSelfId = await this.resolveSelfId(transport)
+    } catch (error: unknown) {
+      if (connectionId !== this.currentConnectionId) return
+      this.ctx
+        .logger(LOGGER_SCOPE)
+        .warn(
+          { err: error, connectionId },
+          'OneBot forward WS get_login_info failed; closing socket to trigger reconnect',
+        )
+      // Actively close with a non-fatal code so WsClientAdapter schedules exponential backoff reconnect.
+      closeWsSocket(socket, WS_LOGIN_INFO_FAILED_REASON, WS_INTERNAL_ERROR_CLOSE_CODE)
+      return
+    }
     if (connectionId !== this.currentConnectionId) return
 
     const activeBot = this.ensureBotRegistered(resolvedSelfId)
@@ -582,6 +690,7 @@ export class OneBotForwardWsAdapter extends WsClientAdapter {
 
   protected override onClose(code: number, reason: string, connectionId: number): void {
     if (connectionId !== this.currentConnectionId) return
+    this.activeSocket = null
     this.broker.rejectAll(createOfflineError(this.bot?.botId ?? 'unknown', `closed (${code})`))
     if (this.bot !== null) {
       this.bot.setTransport(null)
@@ -590,23 +699,25 @@ export class OneBotForwardWsAdapter extends WsClientAdapter {
   }
 
   override async stop(): Promise<void> {
+    this.activeSocket = null
     await super.stop()
     this.broker.rejectAll(createOfflineError(this.bot?.botId ?? 'unknown', 'adapter stopping'))
     this.bot?.setTransport(null)
     this.disposeBot?.()
     this.disposeBot = null
     this.bot = null
+    this.bots.clear()
     this.rateLimiter.dispose()
   }
 
   private async resolveSelfId(transport: OneBotActionTransport): Promise<string> {
     if (this.config.selfId !== undefined) return this.config.selfId
-    const info = await transport.callAction<{ readonly user_id?: number | string }>(
+    const info = await transport.callAction<{ readonly user_id?: number | string } | null>(
       'get_login_info',
       {},
       { timeoutMs: this.config.actionTimeoutMs },
     )
-    if (info.user_id === undefined) {
+    if (info?.user_id === undefined || info.user_id === null) {
       throw createProtocolError({
         code: ProtocolErrorCode.UPSTREAM_FAILED,
         message: 'OneBot get_login_info response omitted user_id',
@@ -626,6 +737,10 @@ export class OneBotForwardWsAdapter extends WsClientAdapter {
     this.bot = bot
     this.bots.add(bot)
     this.disposeBot = this.ctx.protocol.registerBot(bot)
+    if (this.activeSocket !== null && this.activeSocket.readyState === WebSocket.OPEN) {
+      bot.setTransport(createWsTransport(this.activeSocket, this.broker, selfId))
+      bot.setStatus(LoginStatus.ONLINE, 'forward websocket connected')
+    }
     return bot
   }
 }
@@ -643,6 +758,7 @@ export class OneBotReverseWsAdapter extends Adapter {
   private readonly fetchFn: FetchLike | undefined
   private readonly slots = new Map<string, ReverseBotSlot>()
   private wss: WebSocketServer | null = null
+  private webuiWss: WebSocketServer | null = null
   private detachWebuiRoute: Disposable | null = null
   private detachAbort: (() => void) | null = null
   private stopPromise: Promise<void> | null = null
@@ -718,12 +834,16 @@ export class OneBotReverseWsAdapter extends Adapter {
       slot.connectionId += 1
       slot.broker.rejectAll(createOfflineError(slot.bot.botId, 'reverse ws adapter stopping'))
       slot.bot.setTransport(null)
-      closeReverseSocket(slot.socket, 'adapter stopping')
+      closeWsSocket(slot.socket, 'adapter stopping')
       slot.disposeBot()
     }
     this.slots.clear()
     this.bots.clear()
     this.rateLimiter.dispose()
+
+    const activeWebuiServer = this.webuiWss
+    this.webuiWss = null
+    activeWebuiServer?.close()
 
     const activeServer = this.wss
     this.wss = null
@@ -736,7 +856,7 @@ export class OneBotReverseWsAdapter extends Adapter {
 
   private tryMountOnWebui(routePath: string): boolean {
     const webui = this.ctx.get(WEBUI_SERVICE_KEY as never, true) as WebuiWsHostSeam | undefined
-    if (webui === undefined || typeof webui.registerWsRoute !== 'function') {
+    if (webui === undefined || typeof webui.registerPublicApp !== 'function') {
       this.ctx
         .logger(LOGGER_SCOPE)
         .warn(
@@ -745,10 +865,72 @@ export class OneBotReverseWsAdapter extends Adapter {
         )
       return false
     }
-    this.detachWebuiRoute = webui.registerWsRoute(routePath, (socket, request) => {
-      this.handleIncomingSocket(socket, request)
-    })
-    return true
+    const mountBasePath = resolveOneBotWebuiMountPath(routePath)
+    const upgradeServer = new WebSocketServer({ noServer: true })
+    this.webuiWss = upgradeServer
+    try {
+      this.detachWebuiRoute = webui.registerPublicApp(
+        mountBasePath,
+        {
+          fetch: () =>
+            new Response(JSON.stringify({ ok: false, error: 'WebSocket upgrade required' }), {
+              status: HTTP_STATUS_UPGRADE_REQUIRED,
+              headers: { 'Content-Type': JSON_CONTENT_TYPE },
+            }),
+        },
+        {
+          pluginId: ONEBOT_WEBUI_PLUGIN_ID,
+          onUpgrade: (upgradeCtx) => {
+            this.handleWebuiUpgrade(upgradeCtx, mountBasePath, routePath)
+          },
+        },
+      )
+      return true
+    } catch (error: unknown) {
+      this.webuiWss = null
+      upgradeServer.close()
+      throw error
+    }
+  }
+
+  private handleWebuiUpgrade(
+    upgradeCtx: OneBotWebuiUpgradeContext,
+    mountBasePath: string,
+    routePath: string,
+  ): void {
+    if (this.isStopped || this.webuiWss === null) {
+      upgradeCtx.socket.write(RAW_UPGRADE_UNAVAILABLE_RESPONSE)
+      upgradeCtx.socket.destroy()
+      return
+    }
+    const normalizedPathname = normalizeRoutePath(upgradeCtx.pathname)
+    if (!isMatchingOneBotWebuiUpgradePath(normalizedPathname, mountBasePath, routePath)) {
+      upgradeCtx.socket.write(RAW_UPGRADE_NOT_FOUND_RESPONSE)
+      upgradeCtx.socket.destroy()
+      return
+    }
+    const headBuffer = Buffer.isBuffer(upgradeCtx.head)
+      ? upgradeCtx.head
+      : Buffer.from(upgradeCtx.head.buffer, upgradeCtx.head.byteOffset, upgradeCtx.head.byteLength)
+    try {
+      this.webuiWss.handleUpgrade(
+        upgradeCtx.request as unknown as IncomingMessage,
+        upgradeCtx.socket as never,
+        headBuffer,
+        (socket) => {
+          this.handleIncomingSocket(socket, upgradeCtx.request)
+        },
+      )
+    } catch (error: unknown) {
+      this.ctx
+        .logger(LOGGER_SCOPE)
+        .warn(
+          { err: error, pathname: upgradeCtx.pathname },
+          'failed OneBot reverse WS WebUI upgrade',
+        )
+      upgradeCtx.socket.write(RAW_UPGRADE_BAD_REQUEST_RESPONSE)
+      upgradeCtx.socket.destroy()
+    }
   }
 
   private async startStandaloneServer(
@@ -781,20 +963,20 @@ export class OneBotReverseWsAdapter extends Adapter {
     })
   }
 
-  private handleIncomingSocket(socket: WebSocket, request: IncomingMessage): void {
+  private handleIncomingSocket(socket: WebSocket, request: OneBotWebuiUpgradeRequestLike): void {
     let resolvedSelfId: string | undefined
     try {
       if (this.isStopped) {
-        closeReverseSocket(socket, WS_ADAPTER_STOPPED_REASON, WS_NORMAL_CLOSE_CODE)
+        closeWsSocket(socket, WS_ADAPTER_STOPPED_REASON, WS_NORMAL_CLOSE_CODE)
         return
       }
       if (!this.isAuthorizedUpgrade(request)) {
-        closeReverseSocket(socket, WS_UNAUTHORIZED_REASON, WS_UNAUTHORIZED_CLOSE_CODE)
+        closeWsSocket(socket, WS_UNAUTHORIZED_REASON, WS_UNAUTHORIZED_CLOSE_CODE)
         return
       }
       const selfId = (readSingleHeader(request, 'x-self-id') ?? this.config.selfId)?.trim()
       if (selfId === undefined || selfId.length === 0) {
-        closeReverseSocket(socket, WS_MISSING_SELF_ID_REASON, WS_MISSING_SELF_ID_CLOSE_CODE)
+        closeWsSocket(socket, WS_MISSING_SELF_ID_REASON, WS_MISSING_SELF_ID_CLOSE_CODE)
         return
       }
       resolvedSelfId = selfId
@@ -822,10 +1004,10 @@ export class OneBotReverseWsAdapter extends Adapter {
           ? 'rejected duplicate OneBot reverse WS connection due to bot registration conflict'
           : 'failed to attach incoming OneBot reverse WS connection',
       )
-    closeReverseSocket(socket, closeReason, closeCode)
+    closeWsSocket(socket, closeReason, closeCode)
   }
 
-  private isAuthorizedUpgrade(request: IncomingMessage): boolean {
+  private isAuthorizedUpgrade(request: OneBotWebuiUpgradeRequestLike): boolean {
     const expectedToken = this.config.accessToken?.trim()
     if (expectedToken === undefined || expectedToken.length === 0) {
       return isInsecureLocalOnlyAllowed(this.config)
@@ -941,7 +1123,7 @@ export class OneBotReverseWsAdapter extends Adapter {
   }
 }
 
-function closeReverseSocket(
+function closeWsSocket(
   socket: WebSocket | null,
   reason: string,
   code = WS_NORMAL_CLOSE_CODE,
@@ -1262,7 +1444,7 @@ export class OneBotHttpAdapter extends Adapter {
         cause: error,
       })
     }
-    if (payload.status === 'failed' || payload.retcode !== 0) {
+    if (!isOneBotActionSuccess(payload)) {
       throw createOneBotActionError(action, payload)
     }
     return payload.data
@@ -1273,12 +1455,12 @@ export class OneBotHttpAdapter extends Adapter {
     signal: AbortSignal,
   ): Promise<string> {
     if (this.config.selfId !== undefined) return this.config.selfId
-    const info = await transport.callAction<{ readonly user_id?: number | string }>(
+    const info = await transport.callAction<{ readonly user_id?: number | string } | null>(
       'get_login_info',
       {},
       { signal, timeoutMs: this.config.actionTimeoutMs },
     )
-    if (info.user_id === undefined) {
+    if (info?.user_id === undefined || info.user_id === null) {
       throw createProtocolError({
         code: ProtocolErrorCode.UPSTREAM_FAILED,
         message: 'OneBot HTTP get_login_info response omitted user_id',

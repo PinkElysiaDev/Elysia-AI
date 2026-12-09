@@ -2,6 +2,9 @@ import { ElysiaError } from '@elysia-ai/kernel'
 import { createProtocolError, ProtocolErrorCode } from '@elysia-ai/protocol'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
+  isOneBotActionSuccess,
+  ONEBOT_ASYNC_RETCODE,
+  ONEBOT_OK_RETCODE,
   ONEBOT_RISK_RETCODE,
   OneBotEchoBroker,
   OneBotGuildRateLimiter,
@@ -150,6 +153,58 @@ describe('OneBotEchoBroker correlation, cancellation, and error mapping', () => 
     )
     await expect(pendingA).rejects.toMatchObject({ code: ProtocolErrorCode.BOT_OFFLINE })
     await expect(pendingB).rejects.toMatchObject({ code: ProtocolErrorCode.BOT_OFFLINE })
+    expect(broker.pendingCount).toBe(0)
+  })
+
+  it('accepts OneBot async action responses (status: "async" or retcode: 1) as success and rejects failed frames', async () => {
+    expect(isOneBotActionSuccess({ status: 'ok', retcode: ONEBOT_OK_RETCODE })).toBe(true)
+    expect(isOneBotActionSuccess({ status: 'async', retcode: ONEBOT_ASYNC_RETCODE })).toBe(true)
+    expect(isOneBotActionSuccess({ status: 'async', retcode: ONEBOT_OK_RETCODE })).toBe(true)
+    expect(isOneBotActionSuccess({ status: 'ok', retcode: ONEBOT_ASYNC_RETCODE })).toBe(true)
+    expect(isOneBotActionSuccess({ status: 'failed', retcode: ONEBOT_OK_RETCODE })).toBe(false)
+    expect(isOneBotActionSuccess({ status: 'failed', retcode: ONEBOT_ASYNC_RETCODE })).toBe(false)
+    expect(isOneBotActionSuccess({ status: 'ok', retcode: 1400 })).toBe(false)
+
+    const broker = new OneBotEchoBroker(BROKER_TIMEOUT_MS)
+    const sentEchoes: string[] = []
+    const sendFrame = (raw: string): void => {
+      sentEchoes.push((JSON.parse(raw) as { echo: string }).echo)
+    }
+
+    const asyncNullPromise = broker.call<null>(sendFrame, 'send_group_msg', { group_id: 1 })
+    const asyncRetcodeOnlyPromise = broker.call<{ readonly message_id: number }>(
+      sendFrame,
+      'send_private_msg',
+      { user_id: 2 },
+    )
+    const failedAsyncRetcodePromise = broker.call(sendFrame, 'send_group_msg', { group_id: 3 })
+
+    broker.handleResponse({
+      status: 'async',
+      retcode: ONEBOT_ASYNC_RETCODE,
+      data: null,
+      echo: sentEchoes[0],
+    })
+    broker.handleResponse({
+      status: 'ok',
+      retcode: ONEBOT_ASYNC_RETCODE,
+      data: { message_id: 99 },
+      echo: sentEchoes[1],
+    })
+    broker.handleResponse({
+      status: 'failed',
+      retcode: ONEBOT_ASYNC_RETCODE,
+      data: null,
+      wording: 'explicitly failed',
+      echo: sentEchoes[2],
+    })
+
+    await expect(asyncNullPromise).resolves.toBeNull()
+    await expect(asyncRetcodeOnlyPromise).resolves.toEqual({ message_id: 99 })
+    await expect(failedAsyncRetcodePromise).rejects.toMatchObject({
+      code: ProtocolErrorCode.UPSTREAM_FAILED,
+      message: 'explicitly failed',
+    })
     expect(broker.pendingCount).toBe(0)
   })
 })

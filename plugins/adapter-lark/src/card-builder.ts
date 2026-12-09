@@ -5,6 +5,11 @@
 
 import { type Element, ElementType, h } from '@elysia-ai/protocol'
 import { isSafeHttpUrl, LARK_PLATFORM } from './config.ts'
+import {
+  escapeLarkAtDisplayName,
+  isSafeLarkAtUserId,
+  neutralizeLarkAtTags,
+} from './elements-codec.ts'
 
 const CARD_SCHEMA_VERSION = '2.0'
 const LARK_IMAGE_URI_PREFIX = 'lark:image:'
@@ -97,6 +102,7 @@ interface CardBuildState {
   header: LarkCardHeader | undefined
   readonly bodyElements: LarkCardBodyElement[]
   readonly inlineBuffer: string[]
+  readonly untrustedInlineBuffer: string[]
   readonly buttonBuffer: LarkCardButton[]
 }
 
@@ -143,7 +149,14 @@ function compileButtonElement(element: Element<'button'>): LarkCardButton {
   }
 }
 
+function flushUntrustedInlineBuffer(state: CardBuildState): void {
+  if (state.untrustedInlineBuffer.length === 0) return
+  state.inlineBuffer.push(neutralizeLarkAtTags(state.untrustedInlineBuffer.join('')))
+  state.untrustedInlineBuffer.length = 0
+}
+
 function flushInlineBuffer(state: CardBuildState): void {
+  flushUntrustedInlineBuffer(state)
   if (state.inlineBuffer.length === 0) return
   const content = state.inlineBuffer.join('').trim()
   state.inlineBuffer.length = 0
@@ -160,15 +173,19 @@ function flushButtonBuffer(state: CardBuildState): void {
 
 function appendMentionInline(state: CardBuildState, element: Element<'at'>): void {
   if (element.attrs.type === 'all') {
+    flushUntrustedInlineBuffer(state)
     state.inlineBuffer.push('<at id=all></at>')
     return
   }
-  if (element.attrs.id !== undefined && element.attrs.id.length > 0) {
-    state.inlineBuffer.push(`<at id=${element.attrs.id}></at>`)
+  const candidateId = element.attrs.id
+  if (candidateId !== undefined && isSafeLarkAtUserId(candidateId)) {
+    flushUntrustedInlineBuffer(state)
+    state.inlineBuffer.push(`<at id=${candidateId}></at>`)
     return
   }
-  if (element.attrs.name !== undefined) {
-    state.inlineBuffer.push(`@${element.attrs.name}`)
+  const fallbackLabel = element.attrs.name ?? candidateId
+  if (fallbackLabel !== undefined && fallbackLabel.length > 0) {
+    state.untrustedInlineBuffer.push(`@${escapeLarkAtDisplayName(fallbackLabel)}`)
   }
 }
 
@@ -186,7 +203,7 @@ function appendImageElement(state: CardBuildState, element: Element<'image'>): v
     return
   }
   const altLabel = element.attrs.alt ?? 'image'
-  state.inlineBuffer.push(isSafeHttpUrl(src) ? `[${altLabel}](${src})` : `[${altLabel}]`)
+  state.untrustedInlineBuffer.push(isSafeHttpUrl(src) ? `[${altLabel}](${src})` : `[${altLabel}]`)
 }
 
 function appendCardContainer(state: CardBuildState, element: Element<'card'>): void {
@@ -201,7 +218,7 @@ function appendCardContainer(state: CardBuildState, element: Element<'card'>): v
       template: resolveHeaderTemplate(element.attrs.color),
     }
   } else if (element.attrs.title !== undefined) {
-    state.inlineBuffer.push(`**${element.attrs.title}**\n`)
+    state.untrustedInlineBuffer.push(`**${element.attrs.title}**\n`)
   }
   for (const child of element.children) {
     appendElementToCardState(state, child)
@@ -209,7 +226,10 @@ function appendCardContainer(state: CardBuildState, element: Element<'card'>): v
   flushInlineBuffer(state)
   flushButtonBuffer(state)
   if (element.attrs.footer !== undefined && element.attrs.footer.length > 0) {
-    state.bodyElements.push({ tag: 'markdown', content: `*${element.attrs.footer}*` })
+    state.bodyElements.push({
+      tag: 'markdown',
+      content: `*${neutralizeLarkAtTags(element.attrs.footer)}*`,
+    })
   }
 }
 
@@ -223,17 +243,17 @@ function appendElementToCardState(state: CardBuildState, element: Element): void
 
   switch (element.type) {
     case ElementType.TEXT:
-      state.inlineBuffer.push((element as Element<'text'>).attrs.content)
+      state.untrustedInlineBuffer.push((element as Element<'text'>).attrs.content)
       return
     case ElementType.MARKDOWN:
-      state.inlineBuffer.push((element as Element<'markdown'>).attrs.content)
+      state.untrustedInlineBuffer.push((element as Element<'markdown'>).attrs.content)
       return
     case ElementType.AT:
       appendMentionInline(state, element as Element<'at'>)
       return
     case ElementType.SHARP: {
       const sharp = element as Element<'sharp'>
-      state.inlineBuffer.push(`#${sharp.attrs.name ?? sharp.attrs.id}`)
+      state.untrustedInlineBuffer.push(`#${sharp.attrs.name ?? sharp.attrs.id}`)
       return
     }
     case ElementType.IMAGE:
@@ -247,13 +267,13 @@ function appendElementToCardState(state: CardBuildState, element: Element): void
       const rendered = isSafeHttpUrl(file.attrs.src)
         ? `[${file.attrs.filename}](${file.attrs.src})`
         : `[${file.attrs.filename}]`
-      state.inlineBuffer.push(rendered)
+      state.untrustedInlineBuffer.push(rendered)
       return
     }
     case ElementType.RAW: {
       const raw = element as Element<'raw'>
       if (raw.attrs.fallbackText !== undefined) {
-        state.inlineBuffer.push(raw.attrs.fallbackText)
+        state.untrustedInlineBuffer.push(raw.attrs.fallbackText)
       }
       return
     }
@@ -310,6 +330,7 @@ export function buildLarkInteractiveCard(
     header: undefined,
     bodyElements: [],
     inlineBuffer: [],
+    untrustedInlineBuffer: [],
     buttonBuffer: [],
   }
   for (const element of elements) {

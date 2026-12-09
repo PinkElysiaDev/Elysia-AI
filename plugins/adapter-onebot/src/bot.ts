@@ -4,6 +4,7 @@
  * `internal:media/` resolution, per-guild rate limiting, and whitelisted media caching.
  */
 
+import { randomUUID } from 'node:crypto'
 import path from 'node:path'
 import { type CancellableOptions, type Context, ElysiaError } from '@elysia-ai/kernel'
 import {
@@ -319,13 +320,17 @@ export class OneBotMessageEncoder extends MessageEncoder {
         }
 
     try {
-      const response = await this.oneBot.callAction<OneBotSendMsgResult>(
+      const response = await this.oneBot.callAction<OneBotSendMsgResult | null>(
         action,
         params,
         this.options,
       )
       this.oneBot.recordSendSuccess(this.target)
-      this.results.push(String(response.message_id))
+      const messageId =
+        response?.message_id !== undefined && response.message_id !== null
+          ? String(response.message_id)
+          : `async_${randomUUID()}`
+      this.results.push(messageId)
     } catch (error: unknown) {
       this.rethrowWithRiskBackoffIfNeeded(error)
     }

@@ -16,6 +16,11 @@ export {
   OneBotForwardWsAdapter,
   OneBotHttpAdapter,
   OneBotReverseWsAdapter,
+  type OneBotWebuiFetchApp,
+  type OneBotWebuiPublicAppOptions,
+  type OneBotWebuiUpgradeContext,
+  type OneBotWebuiUpgradeRequestLike,
+  type OneBotWebuiUpgradeSocketLike,
   verifyOneBotWebhookSignature,
   type WebuiWsHostSeam,
 } from './adapter.ts'
@@ -79,7 +84,10 @@ export {
 } from './cq-code.ts'
 export {
   createOneBotActionError,
+  isOneBotActionSuccess,
   isOneBotRiskControlResponse,
+  ONEBOT_ASYNC_RETCODE,
+  ONEBOT_OK_RETCODE,
   ONEBOT_RISK_RETCODE,
   type OneBotActionResponse,
   OneBotEchoBroker,

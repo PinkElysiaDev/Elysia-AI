@@ -1,5 +1,4 @@
-import { EventEmitter } from 'node:events'
-import { request as httpRequest, type IncomingMessage, type ServerResponse } from 'node:http'
+import { request as httpRequest } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import {
   type ConfigService,
@@ -23,7 +22,7 @@ import {
   ProtocolErrorCode,
   ProtocolService,
 } from '@elysia-ai/protocol'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import WebSocket, { WebSocketServer } from 'ws'
 import {
   BoundedEventDeduplicator,
@@ -40,10 +39,13 @@ import {
   LarkMode,
   LarkTokenManager,
   LarkWebhookAdapter,
+  type LarkWebuiFetchApp,
   type LarkWebuiHttpHostSeam,
+  type LarkWebuiPublicAppOptions,
   LarkWsAdapter,
   larkAdapterPlugin,
   parseLarkInboundMessageContent,
+  renderElementsToLarkText,
   replaceLarkMentionPlaceholders,
 } from '../src/index.ts'
 
@@ -1490,10 +1492,14 @@ describe('Lark Open Platform adapter (@elysia-ai/adapter-lark)', () => {
         text: 'blocked non-loopback event',
       }),
     )
-    let mountedHandler: ((req: IncomingMessage, res: ServerResponse) => void) | null = null
+    let mountedApp: LarkWebuiFetchApp | null = null
+    let mountedBasePath: string | null = null
+    let mountedOptions: LarkWebuiPublicAppOptions | undefined
     kernel.root.provide('webui' as never, {
-      registerHttpRoute(_routePath, handler) {
-        mountedHandler = handler
+      registerPublicApp(basePath, subApp, options) {
+        mountedBasePath = basePath
+        mountedApp = subApp
+        mountedOptions = options
         return () => {}
       },
     } satisfies LarkWebuiHttpHostSeam)
@@ -1510,7 +1516,9 @@ describe('Lark Open Platform adapter (@elysia-ai/adapter-lark)', () => {
     )
     await nonLoopbackAdapter.start(new AbortController().signal)
     try {
-      const reply = await invokeMountedLarkWebhook(mountedHandler, samplePayload)
+      expect(mountedBasePath).toBe('/public/adapter-lark')
+      expect(mountedOptions).toEqual({ pluginId: 'adapter-lark' })
+      const reply = await invokeMountedLarkWebhook(mountedApp, samplePayload)
       expect(reply.statusCode).toBe(HTTP_STATUS_UNAUTHORIZED)
       expect(JSON.parse(reply.body)).toEqual({ error: 'webhook_credentials_unconfigured' })
       expect(inboundEvents).toHaveLength(0)
@@ -1556,31 +1564,284 @@ describe('Lark Open Platform adapter (@elysia-ai/adapter-lark)', () => {
       await localDevAdapter.stop()
     }
   })
+
+  it('neutralizes outbound <at> injection in text/markdown/cards while preserving validated ElementType.AT mentions', () => {
+    const renderedText = renderElementsToLarkText([
+      h.text('Hi <at user_id="all">everyone</at> and <AT id=all></AT> '),
+      h.markdown('md <at id=all>ping</at> '),
+      h.text('<'),
+      h.text('at user_id="all"></at> '),
+      h.atAll(),
+      h.text(' '),
+      h.at('ou_safe.123-abc', 'Alice <at user_id="all"> "Boss"'),
+      h.text(' '),
+      h.at('all', 'SpoofAll'),
+      h.text(' '),
+      h.at('ou_1"><at user_id="all">evil', 'InjectedId'),
+    ])
+    expect(renderedText).toContain('＜at user_id="all">everyone＜/at>')
+    expect(renderedText).toContain('＜AT id=all>＜/AT>')
+    expect(renderedText).toContain('＜at id=all>ping＜/at>')
+    expect(renderedText).toContain('<at user_id="all">所有人</at>')
+    expect(renderedText).toContain(
+      '<at user_id="ou_safe.123-abc">Alice &lt;at user_id=&quot;all&quot;&gt; &quot;Boss&quot;</at>',
+    )
+    expect(renderedText).toContain('@SpoofAll')
+    expect(renderedText).toContain('@InjectedId')
+    expect(renderedText.match(/<at\b/gi)).toHaveLength(2)
+
+    const card = buildLarkInteractiveCard([
+      h.card(
+        { title: 'Notice', footer: 'Footer <at id=all></at>' },
+        h.text('Body <at user_id="all"></at> '),
+        h.markdown('Md <at id=all></at> '),
+        h.text('<'),
+        h.markdown('at id=all></at> '),
+        h.atAll(),
+        h.text(' '),
+        h.at('ou_valid_42', 'Bob'),
+        h.text(' '),
+        h.at('all', 'BlockedAll'),
+        h.text(' '),
+        h.at('bad id"><at id=all>', '<at id=all>'),
+      ),
+    ])
+    const serializedCard = JSON.stringify(card)
+    expect(serializedCard).toContain('＜at user_id=\\"all\\">＜/at>')
+    expect(serializedCard).toContain('＜at id=all>＜/at>')
+    expect(serializedCard).toContain('<at id=all></at>')
+    expect(serializedCard).toContain('<at id=ou_valid_42></at>')
+    expect(serializedCard).toContain('@BlockedAll')
+    expect(serializedCard).toContain('@&lt;at id=all&gt;')
+    expect(serializedCard.match(/<at\b/gi)).toHaveLength(2)
+  })
+
+  it('releases failed dedup reservations for retry while blocking concurrent in-flight duplicates across Webhook and WS', async () => {
+    let clock = TEST_BASE_TIME_MS
+    const deduper = new BoundedEventDeduplicator({
+      maxEntries: SMALL_DEDUPE_CAPACITY,
+      ttlMs: SHORT_DEDUPE_TTL_MS,
+      now: () => clock,
+    })
+    expect(deduper.tryReserve('evt_lock')).toBe(true)
+    expect(deduper.tryReserve('evt_lock')).toBe(false)
+    deduper.release('evt_lock')
+    expect(deduper.tryReserve('evt_lock')).toBe(true)
+    deduper.commit('evt_lock')
+    expect(deduper.tryReserve('evt_lock')).toBe(false)
+    clock += SIX_SECONDS_MS
+    expect(deduper.tryReserve('evt_lock')).toBe(true)
+    deduper.clear()
+
+    // 1) Webhook: transient dispatch failure releases reservation so retry succeeds; concurrent delivery is blocked.
+    let releaseSlowRoleLookup!: () => void
+    let isSlowLookupEntered = false
+    const slowLookupGate = new Promise<void>((resolve) => {
+      releaseSlowRoleLookup = resolve
+    })
+    const { fetchFn } = createRecordingFetch(async (call) => {
+      if (call.url.endsWith(`/open-apis/im/v1/chats/${TEST_GROUP_CHAT_ID}`)) {
+        isSlowLookupEntered = true
+        await slowLookupGate
+      }
+      return matchReadOnlyLarkRoute(call) ?? createJsonResponse({ code: 0, msg: 'ok', data: {} })
+    })
+    const webhookAdapter = new LarkWebhookAdapter(
+      kernel.root,
+      createBaseLarkConfig({ enterprise: { syncChatRoles: true } }),
+      { fetchFn },
+    )
+    const receivedWebhook: InboundMessageEvent[] = []
+    kernel.root.on('protocol/message', (event) => receivedWebhook.push(event))
+    await webhookAdapter.start(new AbortController().signal)
+    try {
+      const bot = webhookAdapter.bot
+      if (bot === null) throw new Error('expected active webhook LarkBot')
+      vi.spyOn(bot, 'resolveEnterpriseChatRoles').mockRejectedValueOnce(
+        new Error('transient role resolver failure'),
+      )
+
+      const url = `http://127.0.0.1:${webhookAdapter.listeningPort}/lark/webhook`
+      const retryPayload = buildLarkMessageWebhookPayload({
+        eventId: 'evt_retry_webhook',
+        messageId: 'om_retry_1',
+        chatId: TEST_GROUP_CHAT_ID,
+        chatType: 'group',
+        senderId: TEST_MEMBER_ID,
+        text: 'retry me',
+      })
+      expect((await postSignedWebhook(url, retryPayload)).status).toBe(500)
+      expect(receivedWebhook).toHaveLength(0)
+
+      // Retry after release succeeds once slow lookup completes; concurrent delivery is blocked while in-flight.
+      const firstRetry = postSignedWebhook(url, retryPayload)
+      await waitForCondition(() => isSlowLookupEntered)
+      const concurrentReplay = await postSignedWebhook(url, retryPayload)
+      expect(await concurrentReplay.json()).toEqual({ code: 0, msg: 'duplicate_ignored' })
+      releaseSlowRoleLookup()
+      expect((await firstRetry).status).toBe(HTTP_STATUS_OK)
+      expect(receivedWebhook).toHaveLength(1)
+
+      // Post-commit duplicate is deduplicated.
+      const duplicateAfterCommit = await postSignedWebhook(url, retryPayload)
+      expect(await duplicateAfterCommit.json()).toEqual({ code: 0, msg: 'duplicate_ignored' })
+      expect(receivedWebhook).toHaveLength(1)
+    } finally {
+      await webhookAdapter.stop()
+    }
+
+    // 2) WS mode: failed dispatch releases reservation without ACK so redelivered event succeeds.
+    const mockWs = await startMockLarkWsServer(() => {})
+    const wsMockFetch = buildDefaultLarkMockFetch({ wsUrl: `ws://127.0.0.1:${mockWs.port}/ws` })
+    const wsAdapter = new LarkWsAdapter(kernel.root, createBaseLarkConfig({ mode: LarkMode.WS }), {
+      fetchFn: wsMockFetch.fetchFn,
+    })
+    const receivedWs: InboundMessageEvent[] = []
+    kernel.root.on('protocol/message', (event) => {
+      if (event.eventId === 'evt_ws_retry_1') receivedWs.push(event)
+    })
+    try {
+      await wsAdapter.start(new AbortController().signal)
+      await waitForCondition(
+        () =>
+          kernel.root.protocol.getBot(LARK_PLATFORM, TEST_BOT_OPEN_ID)?.status ===
+          LoginStatus.ONLINE,
+      )
+      const wsBot = wsAdapter.bot
+      if (wsBot === null) throw new Error('expected active WS LarkBot')
+      let isWsFailedOnce = false
+      vi.spyOn(wsBot, 'resolveEnterpriseChatRoles').mockImplementationOnce(() => {
+        isWsFailedOnce = true
+        return Promise.reject(new Error('transient ws dispatch error'))
+      })
+
+      const wsPayload = buildLarkMessageWebhookPayload({
+        eventId: 'evt_ws_retry_1',
+        messageId: 'om_ws_retry_1',
+        chatId: TEST_GROUP_CHAT_ID,
+        chatType: 'group',
+        senderId: TEST_MEMBER_ID,
+        text: 'ws retry payload',
+      })
+      const socket = mockWs.sockets[0]
+      if (socket === undefined) throw new Error('expected WS socket')
+      socket.send(JSON.stringify({ type: 'event', frameId: 'fr_fail_1', payload: wsPayload }))
+      await waitForCondition(() => isWsFailedOnce)
+      expect(receivedWs).toHaveLength(0)
+      expect(mockWs.receivedFrames.some((f) => f.frameId === 'fr_fail_1')).toBe(false)
+
+      socket.send(JSON.stringify({ type: 'event', frameId: 'fr_ok_2', payload: wsPayload }))
+      await waitForCondition(() =>
+        mockWs.receivedFrames.some((f) => f.type === 'ack' && f.frameId === 'fr_ok_2'),
+      )
+      expect(receivedWs).toHaveLength(1)
+
+      // Post-commit WS duplicate is acknowledged without double-dispatching.
+      socket.send(JSON.stringify({ type: 'event', frameId: 'fr_dup_3', payload: wsPayload }))
+      await waitForCondition(() =>
+        mockWs.receivedFrames.some((f) => f.type === 'ack' && f.frameId === 'fr_dup_3'),
+      )
+      expect(receivedWs).toHaveLength(1)
+    } finally {
+      await wsAdapter.stop()
+      await mockWs.close()
+    }
+  })
+
+  it('mounts LarkWebhookAdapter via WebuiService.registerPublicApp Fetch contract and enforces auth/limits/dispose', async () => {
+    let mountedBasePath: string | null = null
+    let mountedSubApp: LarkWebuiFetchApp | null = null
+    let mountedOptions: LarkWebuiPublicAppOptions | undefined
+    let isDisposed = false
+    kernel.root.provide('webui' as never, {
+      registerPublicApp(basePath, subApp, options) {
+        mountedBasePath = basePath
+        mountedSubApp = subApp
+        mountedOptions = options
+        return () => {
+          isDisposed = true
+        }
+      },
+    } satisfies LarkWebuiHttpHostSeam)
+
+    const inboundEvents: InboundMessageEvent[] = []
+    kernel.root.on('protocol/message', (event) => inboundEvents.push(event))
+
+    const adapter = new LarkWebhookAdapter(
+      kernel.root,
+      createBaseLarkConfig({
+        webhook: {
+          host: '127.0.0.1',
+          port: 0,
+          path: '/lark/webhook',
+          mountOnWebui: true,
+          maxBodyBytes: SMALL_WEBHOOK_MAX_BYTES,
+        },
+      }),
+      { fetchFn: buildDefaultLarkMockFetch().fetchFn },
+    )
+    await adapter.start(new AbortController().signal)
+    try {
+      expect(adapter.listeningPort).toBeNull()
+      expect(mountedBasePath).toBe('/public/adapter-lark')
+      expect(mountedOptions).toEqual({ pluginId: 'adapter-lark' })
+      if (mountedSubApp === null) throw new Error('expected mounted Fetch sub-app')
+      const subApp: LarkWebuiFetchApp = mountedSubApp
+
+      const getRes = await subApp.fetch(new Request('http://127.0.0.1/', { method: 'GET' }))
+      expect(getRes.status).toBe(HTTP_STATUS_METHOD_NOT_ALLOWED)
+
+      const wrongPathRes = await subApp.fetch(
+        new Request('http://127.0.0.1/wrong-path', { method: 'POST', body: '{}' }),
+      )
+      expect(wrongPathRes.status).toBe(HTTP_STATUS_NOT_FOUND)
+
+      const oversizedRes = await subApp.fetch(
+        new Request('http://127.0.0.1/lark/webhook', {
+          method: 'POST',
+          body: 'x'.repeat(SMALL_WEBHOOK_MAX_BYTES + OVERSIZE_EXTRA_BYTES),
+        }),
+      )
+      expect(oversizedRes.status).toBe(HTTP_STATUS_PAYLOAD_TOO_LARGE)
+
+      const signed = buildSignedEncryptedWebhookRequest(
+        buildLarkMessageWebhookPayload({
+          eventId: 'evt_webui_public_1',
+          messageId: 'om_webui_1',
+          chatId: TEST_DM_CHAT_ID,
+          chatType: 'p2p',
+          senderId: TEST_MEMBER_ID,
+          text: 'hello via registerPublicApp',
+        }),
+      )
+      const okRes = await subApp.fetch(
+        new Request('http://127.0.0.1/lark/webhook', {
+          method: 'POST',
+          headers: signed.headers,
+          body: signed.body,
+        }),
+      )
+      expect(okRes.status).toBe(HTTP_STATUS_OK)
+      expect(inboundEvents).toHaveLength(1)
+      expect(inboundEvents[0]?.message.text).toBe('hello via registerPublicApp')
+    } finally {
+      await adapter.stop()
+      expect(isDisposed).toBe(true)
+    }
+  })
 })
 
-function invokeMountedLarkWebhook(
-  handler: ((request: IncomingMessage, response: ServerResponse) => void) | null,
+async function invokeMountedLarkWebhook(
+  subApp: LarkWebuiFetchApp | null,
   bodyText: string,
 ): Promise<{ readonly statusCode: number; readonly body: string }> {
-  const fakeRequest = Object.assign(new EventEmitter(), {
-    url: '/lark/webhook',
-    method: 'POST',
-    headers: { 'content-type': 'application/json' },
-    pause() {},
-  }) as unknown as IncomingMessage
-  return new Promise((resolve) => {
-    let capturedStatus = 0
-    const fakeResponse = {
-      writableEnded: false,
-      writeHead(status: number) {
-        capturedStatus = status
-      },
-      end(payload: string) {
-        resolve({ statusCode: capturedStatus, body: payload })
-      },
-    } as unknown as ServerResponse
-    handler?.(fakeRequest, fakeResponse)
-    ;(fakeRequest as unknown as EventEmitter).emit('data', Buffer.from(bodyText, 'utf8'))
-    ;(fakeRequest as unknown as EventEmitter).emit('end')
-  })
+  if (subApp === null) throw new Error('expected mounted Lark WebUI subApp')
+  const response = await subApp.fetch(
+    new Request('http://127.0.0.1/lark/webhook', {
+      method: 'POST',
+      headers: { 'content-type': 'application/json' },
+      body: bodyText,
+    }),
+  )
+  return { statusCode: response.status, body: await response.text() }
 }

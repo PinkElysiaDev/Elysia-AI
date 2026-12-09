@@ -20,13 +20,16 @@ import {
   ProtocolErrorCode,
   ProtocolService,
 } from '@elysia-ai/protocol'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import WebSocket, { WebSocketServer } from 'ws'
 import { z } from 'zod'
 import {
   buildDiscordActionRows,
   createDiscordSecretLookup,
   DISCORD_CAPABILITIES,
+  DISCORD_CUSTOM_ID_TOKEN_PREFIX,
+  DISCORD_DEFAULT_INTENTS,
+  DISCORD_MAX_CUSTOM_ID_LENGTH,
   DISCORD_MAX_TEXT_LENGTH,
   DISCORD_PLATFORM_KEY,
   DISCORD_SAFE_CHUNK_LENGTH,
@@ -38,6 +41,7 @@ import {
   DiscordComponentAckMode,
   DiscordComponentType,
   DiscordConfigSchema,
+  DiscordCustomIdStore,
   DiscordGatewayAdapter,
   DiscordGatewayCloseCode,
   DiscordGatewayIntent,
@@ -49,6 +53,7 @@ import {
   DiscordRestClient,
   discordAdapterPlugin,
   parseDiscordContentToElements,
+  resolveDiscordGatewayIntents,
   splitDiscordText,
 } from '../src/index.ts'
 
@@ -1505,5 +1510,305 @@ describe('Discord Gateway v10 & REST API v10 adapter', () => {
     expect(abortErr).toBeInstanceOf(Error)
     expect((abortErr as Error).message).not.toContain(SECRET_BOT_TOKEN)
     expect((abortErr as Error).stack ?? '').not.toContain(SECRET_BOT_TOKEN)
+  })
+
+  it('excludes privileged MESSAGE_CONTENT from default intents, supports opt-in privilegedIntents, and logs 4014 Developer Portal guidance', async () => {
+    expect((DISCORD_DEFAULT_INTENTS & DiscordGatewayIntent.MESSAGE_CONTENT) === 0).toBe(true)
+    expect((DISCORD_DEFAULT_INTENTS & DiscordGatewayIntent.GUILD_MEMBERS) === 0).toBe(true)
+
+    const defaultCfg = DiscordConfigSchema.parse({ token: SECRET_BOT_TOKEN })
+    expect(defaultCfg.gateway.privilegedIntents).toEqual({
+      messageContent: false,
+      guildMembers: false,
+    })
+    expect(resolveDiscordGatewayIntents(defaultCfg.gateway)).toBe(DISCORD_DEFAULT_INTENTS)
+
+    const optInCfg = DiscordConfigSchema.parse({
+      token: SECRET_BOT_TOKEN,
+      gateway: { privilegedIntents: { messageContent: true, guildMembers: true } },
+    })
+    expect(resolveDiscordGatewayIntents(optInCfg.gateway)).toBe(
+      DISCORD_DEFAULT_INTENTS |
+        DiscordGatewayIntent.MESSAGE_CONTENT |
+        DiscordGatewayIntent.GUILD_MEMBERS,
+    )
+
+    // Verify default IDENTIFY omits MESSAGE_CONTENT, and opt-in + 4014 logs actionable Developer Portal guidance.
+    let shouldCloseWith4014 = false
+    const gateway = await startMockDiscordGateway(
+      (conn) => {
+        sendGatewayJson(conn.socket, {
+          op: DiscordGatewayOpcode.HELLO,
+          d: { heartbeat_interval: 30_000 },
+        })
+      },
+      (conn, frame) => {
+        if (frame.op === DiscordGatewayOpcode.IDENTIFY) {
+          if (shouldCloseWith4014) {
+            conn.socket.close(DiscordGatewayCloseCode.DISALLOWED_INTENTS, 'Disallowed intent(s)')
+            return
+          }
+          sendGatewayJson(conn.socket, {
+            op: DiscordGatewayOpcode.DISPATCH,
+            s: 1,
+            t: 'READY',
+            d: {
+              v: 10,
+              session_id: 'non-priv-sess',
+              user: { id: BOT_SNOWFLAKE_ID, username: 'ElysiaDefault', bot: true },
+            },
+          })
+        }
+      },
+    )
+
+    const defaultAdapter = new DiscordGatewayAdapter(
+      kernel.root,
+      DiscordConfigSchema.parse({
+        token: SECRET_BOT_TOKEN,
+        gateway: { url: `ws://127.0.0.1:${gateway.port}/gateway` },
+      }),
+    )
+    const defaultCtrl = new AbortController()
+    try {
+      await defaultAdapter.start(defaultCtrl.signal)
+      await waitForCondition(() => defaultAdapter.activeBot?.status === LoginStatus.ONLINE)
+      const firstIdentify = gateway.connections[0]?.received.find(
+        (f) => f.op === DiscordGatewayOpcode.IDENTIFY,
+      )
+      const sentIntents = (firstIdentify?.d as { readonly intents?: number } | undefined)?.intents
+      expect(sentIntents).toBe(DISCORD_DEFAULT_INTENTS)
+      expect(((sentIntents ?? 0) & DiscordGatewayIntent.MESSAGE_CONTENT) === 0).toBe(true)
+    } finally {
+      defaultCtrl.abort()
+      await defaultAdapter.stop()
+    }
+
+    shouldCloseWith4014 = true
+    const privAdapter = new DiscordGatewayAdapter(
+      kernel.root,
+      DiscordConfigSchema.parse({
+        token: SECRET_BOT_TOKEN,
+        gateway: {
+          url: `ws://127.0.0.1:${gateway.port}/gateway`,
+          privilegedIntents: { messageContent: true },
+        },
+      }),
+      { reconnectPolicy: { baseDelayMs: 50, maxDelayMs: 50, jitterRatio: 0 } },
+    )
+    const privCtrl = new AbortController()
+    try {
+      await privAdapter.start(privCtrl.signal)
+      await waitForCondition(() =>
+        kernel.logBuffer
+          .queryAfter(0)
+          .items.some((entry) => entry.message.includes('Discord Developer Portal')),
+      )
+      const privIdentify = gateway.connections[1]?.received.find(
+        (f) => f.op === DiscordGatewayOpcode.IDENTIFY,
+      )
+      const privIntents = (privIdentify?.d as { readonly intents?: number } | undefined)?.intents
+      expect(privIntents).toBe(DISCORD_DEFAULT_INTENTS | DiscordGatewayIntent.MESSAGE_CONTENT)
+      const logMessages = kernel.logBuffer
+        .queryAfter(0)
+        .items.map((entry) => entry.message)
+        .join('\n')
+      expect(logMessages).toContain('4014')
+      expect(logMessages).toContain('Privileged Gateway Intents')
+    } finally {
+      privCtrl.abort()
+      await privAdapter.stop()
+      await gateway.close()
+    }
+  })
+
+  it('coalesces high-frequency streaming edits into trailing-edge PATCH, deduplicates identical payloads, and cleans up timers on dispose', async () => {
+    vi.useFakeTimers()
+    try {
+      const restMock = createRecordingFetch((call) => {
+        if (call.method === 'POST') return createJsonResponse({ id: 'coalesce-msg-1' })
+        return createJsonResponse({ id: 'coalesce-msg-1' })
+      })
+      const config = DiscordConfigSchema.parse({
+        token: SECRET_BOT_TOKEN,
+        apiBaseUrl: 'https://discord.mock.local/api/v10',
+        streaming: { minEditIntervalMs: 500 },
+      })
+      const restClient = new DiscordRestClient(kernel.root, { config, fetchFn: restMock.fetchFn })
+      const bot = new DiscordBot(kernel.root, BOT_SNOWFLAKE_ID, {
+        config,
+        restClient,
+        channelCache: new DiscordChannelCache(),
+      })
+      kernel.root.protocol.registerBot(bot)
+      bot.setStatus(LoginStatus.ONLINE)
+
+      const target: ChannelTarget = {
+        platform: DISCORD_PLATFORM_KEY,
+        botId: BOT_SNOWFLAKE_ID,
+        channelId: PARENT_CHANNEL_ID,
+        guildId: GUILD_SNOWFLAKE_ID,
+        isDirect: false,
+      }
+
+      // Sending initial message records signature so identical edit is deduplicated with zero PATCH calls.
+      const sent = await kernel.root.protocol.send(target, 'Initial draft')
+      expect(sent.messageIds).toEqual(['coalesce-msg-1'])
+      await bot.editMessage(target, 'coalesce-msg-1', 'Initial draft')
+      expect(restMock.calls.filter((c) => c.method === 'PATCH')).toHaveLength(0)
+
+      // Burst of 5 edits within 500ms: chunk 1 fires immediately, chunks 2..5 coalesce into 1 trailing PATCH for chunk 5.
+      await bot.editMessage(target, 'coalesce-msg-1', 'Chunk 1')
+      const trailingPromises = Promise.all([
+        bot.editMessage(target, 'coalesce-msg-1', 'Chunk 2'),
+        bot.editMessage(target, 'coalesce-msg-1', 'Chunk 3'),
+        bot.editMessage(target, 'coalesce-msg-1', 'Chunk 4'),
+        bot.editMessage(target, 'coalesce-msg-1', 'Chunk 5 FINAL'),
+      ])
+      expect(restMock.calls.filter((c) => c.method === 'PATCH')).toHaveLength(1)
+      await vi.advanceTimersByTimeAsync(500)
+      await trailingPromises
+
+      const patchCalls = restMock.calls.filter((c) => c.method === 'PATCH')
+      expect(patchCalls).toHaveLength(2)
+      expect((patchCalls[1]?.body as { readonly content?: string })?.content).toBe('Chunk 5 FINAL')
+
+      // Duplicate edit matching last committed content is skipped.
+      await bot.editMessage(target, 'coalesce-msg-1', 'Chunk 5 FINAL')
+      expect(restMock.calls.filter((c) => c.method === 'PATCH')).toHaveLength(2)
+
+      // Pending trailing edit is rejected cleanly and timer cancelled when bot.dispose() runs.
+      const pendingBeforeDispose = bot.editMessage(target, 'coalesce-msg-1', 'Never sent')
+      const disposeAssertion = expect(pendingBeforeDispose).rejects.toMatchObject({
+        code: ProtocolErrorCode.BOT_OFFLINE,
+      })
+      bot.dispose()
+      await disposeAssertion
+      await vi.advanceTimersByTimeAsync(1_000)
+      expect(restMock.calls.filter((c) => c.method === 'PATCH')).toHaveLength(2)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('losslessly encodes >100-char button custom_id as ecid:<sha256-base64url> and restores full actionId on INTERACTION_CREATE', async () => {
+    // Bounded LRU unit check on DiscordCustomIdStore.
+    const lru = new DiscordCustomIdStore(2)
+    const idA = `approval:${'a'.repeat(120)}`
+    const idB = `approval:${'b'.repeat(120)}`
+    const idC = `approval:${'c'.repeat(120)}`
+    const tokA = lru.encode(idA)
+    const tokB = lru.encode(idB)
+    expect(tokA.startsWith(DISCORD_CUSTOM_ID_TOKEN_PREFIX)).toBe(true)
+    expect(tokA.length).toBeLessThanOrEqual(DISCORD_MAX_CUSTOM_ID_LENGTH)
+    expect(lru.resolve(tokA)).toBe(idA) // Refresh A in LRU so B is evicted when C enters.
+    const tokC = lru.encode(idC)
+    expect(lru.size).toBe(2)
+    expect(lru.resolve(tokA)).toBe(idA)
+    expect(lru.resolve(tokC)).toBe(idC)
+    expect(lru.resolve(tokB)).toBe(tokB)
+
+    // Full Gateway + REST round-trip for a 150-char approval action ID.
+    const longActionId = `fusion:approval:approve:${'x'.repeat(130)}`
+    expect(longActionId.length).toBeGreaterThan(DISCORD_MAX_CUSTOM_ID_LENGTH)
+
+    const restMock = createRecordingFetch((call) => {
+      if (call.url.endsWith('/callback')) return createJsonResponse(null, 204)
+      return createJsonResponse({ id: 'long-cid-msg-1' })
+    })
+    const gateway = await startMockDiscordGateway(
+      (conn) => {
+        sendGatewayJson(conn.socket, {
+          op: DiscordGatewayOpcode.HELLO,
+          d: { heartbeat_interval: 30_000 },
+        })
+      },
+      (conn, frame) => {
+        if (frame.op === DiscordGatewayOpcode.IDENTIFY) {
+          sendGatewayJson(conn.socket, {
+            op: DiscordGatewayOpcode.DISPATCH,
+            s: 1,
+            t: 'READY',
+            d: {
+              v: 10,
+              session_id: 'custom-id-sess',
+              user: { id: BOT_SNOWFLAKE_ID, username: 'ElysiaCustomId', bot: true },
+              application: { id: APP_SNOWFLAKE_ID },
+            },
+          })
+        }
+      },
+    )
+
+    const interactions: InteractionEvent[] = []
+    kernel.root.on('protocol/interaction', (event) => interactions.push(event))
+
+    const adapter = new DiscordGatewayAdapter(
+      kernel.root,
+      DiscordConfigSchema.parse({
+        token: SECRET_BOT_TOKEN,
+        apiBaseUrl: 'https://discord.mock.local/api/v10',
+        gateway: {
+          url: `ws://127.0.0.1:${gateway.port}/gateway`,
+          autoAckComponentMode: DiscordComponentAckMode.NONE,
+        },
+      }),
+      { fetchFn: restMock.fetchFn },
+    )
+    const ctrl = new AbortController()
+    kernel.root.protocol.registerAdapter(adapter)
+    try {
+      await adapter.start(ctrl.signal)
+      await waitForCondition(() => adapter.activeBot?.status === LoginStatus.ONLINE)
+
+      const target: ChannelTarget = {
+        platform: DISCORD_PLATFORM_KEY,
+        botId: BOT_SNOWFLAKE_ID,
+        channelId: PARENT_CHANNEL_ID,
+        guildId: GUILD_SNOWFLAKE_ID,
+        isDirect: false,
+      }
+      await kernel.root.protocol.send(target, [
+        h.text('Confirm deployment'),
+        h.button({ id: longActionId, type: 'action', label: 'Confirm', style: 'primary' }),
+      ])
+      const postCall = restMock.calls.find((c) => c.method === 'POST')
+      const rows = (
+        postCall?.body as {
+          readonly components?: readonly {
+            readonly components: readonly { readonly custom_id?: string }[]
+          }[]
+        }
+      )?.components
+      const wireCustomId = rows?.[0]?.components[0]?.custom_id ?? ''
+      expect(wireCustomId.startsWith(DISCORD_CUSTOM_ID_TOKEN_PREFIX)).toBe(true)
+      expect(wireCustomId.length).toBeLessThanOrEqual(DISCORD_MAX_CUSTOM_ID_LENGTH)
+      expect(wireCustomId).not.toBe(longActionId.slice(0, DISCORD_MAX_CUSTOM_ID_LENGTH))
+
+      const conn = gateway.connections[0]
+      if (conn === undefined) throw new Error('expected active gateway connection')
+      sendGatewayJson(conn.socket, {
+        op: DiscordGatewayOpcode.DISPATCH,
+        s: 2,
+        t: 'INTERACTION_CREATE',
+        d: {
+          id: 'int-long-cid-1',
+          application_id: APP_SNOWFLAKE_ID,
+          type: DiscordInteractionType.MESSAGE_COMPONENT,
+          token: 'long-cid-token',
+          guild_id: GUILD_SNOWFLAKE_ID,
+          channel_id: PARENT_CHANNEL_ID,
+          member: { user: { id: HUMAN_SNOWFLAKE_ID, username: 'Alice', bot: false } },
+          message: { id: 'long-cid-msg-1', channel_id: PARENT_CHANNEL_ID },
+          data: { custom_id: wireCustomId, component_type: DiscordComponentType.BUTTON },
+        },
+      })
+      await waitForCondition(() => interactions.length === 1)
+      expect(interactions[0]?.actionId).toBe(longActionId)
+    } finally {
+      ctrl.abort()
+      await adapter.stop()
+      await gateway.close()
+    }
   })
 })
