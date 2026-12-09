@@ -307,10 +307,23 @@ export {
 } from './loader/when-evaluator.ts'
 export {
   createOtelBridge,
+  createOtlpOtelBridge,
+  generateW3cSpanId,
+  generateW3cTraceId,
+  isValidW3cSpanId,
+  isValidW3cTraceId,
   type KernelSpan,
   type KernelTracer,
   type OtelBridge,
   type OtelBridgeAdapter,
+  type OtelOtlpBridgeOptions,
+  type OtlpExporterOptions,
+  type OtlpFetchFn,
+  type OtlpFetchResponse,
+  OtlpHttpSpanExporter,
+  type OtlpSpanEvent,
+  type OtlpSpanRecord,
+  OtlpTracer,
   runWithSpan,
   type SpanAttributeValue,
   type SpanContext,
@@ -365,6 +378,24 @@ export {
   ScopePolicyDecision,
 } from './scope.ts'
 export {
+  DEFAULT_SSRF_MAX_REDIRECTS,
+  DEFAULT_SSRF_MAX_RESPONSE_BYTES,
+  DEFAULT_SSRF_TIMEOUT_MS,
+  fetchWithPinnedSsrfGuard,
+  type IpAddressFamily,
+  isBlockedHostname,
+  isPrivateOrReservedIp,
+  type OutboundDnsLookupFn,
+  type PinnedSsrfFetchOptions,
+  type PinnedSsrfFetchResponse,
+  type ResolvedIpRecord,
+  SsrfErrorCode,
+  type ValidatedOutboundUrl,
+  type ValidateOutboundUrlOptions,
+  validateOutboundUrl,
+} from './security/ssrf.ts'
+export { isTimingSafeStringEqual } from './security/timing-safe.ts'
+export {
   createShutdownCoordinator,
   RootChildGroup,
   SHUTDOWN_DISPOSAL_ORDER,
@@ -377,3 +408,13 @@ export {
   type ShutdownReport,
   shutdownKernel,
 } from './shutdown.ts'
+export {
+  computeExponentialBackoffMs,
+  DEFAULT_BACKOFF_BASE_MS,
+  DEFAULT_BACKOFF_FACTOR,
+  DEFAULT_BACKOFF_JITTER_RATIO,
+  DEFAULT_BACKOFF_MAX_MS,
+  type ExponentialBackoffOptions,
+  sleepWithAbort,
+} from './utils/async.ts'
+export { generateUuidV7 } from './utils/uuid.ts'
