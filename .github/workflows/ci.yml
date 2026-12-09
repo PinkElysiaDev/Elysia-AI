@@ -1,0 +1,198 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+jobs:
+  gates-ts:
+    name: TS 6-Gates & Coverage
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: pnpm
+
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build all workspace packages (G6)
+        run: pnpm run build
+
+      - name: Typecheck workspace (G1)
+        run: pnpm run typecheck
+
+      - name: Check formatting and lint (G1)
+        run: pnpm run lint:format
+
+      - name: Check 6 architecture red lines (G2)
+        run: pnpm run lint:arch
+
+      - name: Check docs consistency (G5)
+        run: pnpm run check:docs
+
+      - name: Run unit/integration tests with v8 coverage thresholds (G3)
+        run: pnpm run test:ci
+
+      - name: Run database migration & concurrency gate (G4)
+        run: pnpm run test:db-migrations
+
+      - name: Verify package exports, client bundle, and Node 24 smoke (G6)
+        run: pnpm run test:smoke
+
+      - name: Upload coverage report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: coverage-v8
+          path: coverage/
+          retention-days: 14
+
+  postgres-contract:
+    name: Live PostgreSQL 16 Contract
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: elysia
+          POSTGRES_PASSWORD: elysia_test
+          POSTGRES_DB: elysia_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U elysia -d elysia_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: pnpm
+
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build all workspace packages
+        run: pnpm run build
+
+      - name: Run 23-table live PostgreSQL 16 contract suite (0 skipped)
+        env:
+          ELYSIA_TEST_PG_URL: postgres://elysia:elysia_test@127.0.0.1:5432/elysia_test
+        run: |
+          REPORT_PATH="${RUNNER_TEMP}/pg-contract-report.json"
+          pnpm run test:pg --reporter=verbose --reporter=json --outputFile="${REPORT_PATH}"
+          node --input-type=module -e "
+            import fs from 'node:fs'
+            const report = JSON.parse(fs.readFileSync(process.argv[1], 'utf8'))
+            if (report.numPendingTests !== 0 || report.numFailedTests !== 0 || report.numPassedTests < 5) {
+              console.error('Live PostgreSQL contract must execute all tests with 0 skipped:', {
+                passed: report.numPassedTests,
+                pending: report.numPendingTests,
+                failed: report.numFailedTests,
+              })
+              process.exit(1)
+            }
+          " "${REPORT_PATH}"
+
+  native-cpp:
+    name: Native C++20 CTest & E2E (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+
+      - name: Build native executors, run CTest, and execute protocol E2E
+        run: pnpm run test:native
+
+  chaos-smoke:
+    name: L4 Chaos Smoke Suite
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: pnpm
+
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build all workspace packages
+        run: pnpm run build
+
+      - name: Run SQLite WAL burst-soak smoke
+        run: node tests/chaos/burst-soak.mjs --json
+
+      - name: Run concurrent AbortSignal storm smoke
+        run: node tests/chaos/abort-storm.mjs --json
+
+      - name: Run real SIGKILL crash-recovery smoke
+        run: node tests/chaos/sigkill-recovery.mjs --json
+
+  # Reserved for Commit C36 (Layer 3 Playwright WebUI E2E: E2E-01, E2E-02, E2E-03).
+  # Activate once `tests/e2e/` and `pnpm run test:e2e` land in C36:
+  #
+  # e2e-webui:
+  #   name: WebUI Playwright E2E (L3)
+  #   runs-on: ubuntu-latest
+  #   timeout-minutes: 15
+  #   steps:
+  #     - uses: actions/checkout@v4
+  #     - uses: pnpm/action-setup@v4
+  #     - uses: actions/setup-node@v4
+  #       with:
+  #         node-version: "24"
+  #         cache: pnpm
+  #     - run: pnpm install --frozen-lockfile
+  #     - run: pnpm run build
+  #     - run: pnpm exec playwright install --with-deps chromium
+  #     - run: pnpm run test:e2e

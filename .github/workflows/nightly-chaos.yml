@@ -1,0 +1,100 @@
+name: Nightly Chaos & Soak
+
+on:
+  schedule:
+    - cron: "0 3 * * *"
+  workflow_dispatch:
+    inputs:
+      burst_groups:
+        description: "Number of concurrent SQLite WAL group sessions for burst-soak"
+        required: false
+        default: "100"
+        type: string
+      burst_messages_per_group:
+        description: "Number of messages per group for burst-soak"
+        required: false
+        default: "50"
+        type: string
+      abort_turns:
+        description: "Number of concurrent turns for AbortSignal storm"
+        required: false
+        default: "60"
+        type: string
+      sigkill_sessions:
+        description: "Number of active running sessions killed by SIGKILL"
+        required: false
+        default: "10"
+        type: string
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  extended-chaos-soak:
+    name: L4 Extended Chaos & Soak
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: pnpm
+
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build all workspace packages
+        run: pnpm run build
+
+      - name: Run extended SQLite WAL burst-soak
+        env:
+          BURST_GROUPS: ${{ github.event.inputs.burst_groups || '100' }}
+          BURST_MESSAGES_PER_GROUP: ${{ github.event.inputs.burst_messages_per_group || '50' }}
+        run: |
+          mkdir -p chaos-reports
+          set -o pipefail
+          node tests/chaos/burst-soak.mjs \
+            --groups "${BURST_GROUPS}" \
+            --messages-per-group "${BURST_MESSAGES_PER_GROUP}" \
+            --json | tee chaos-reports/burst-soak.json
+
+      - name: Run extended AbortSignal storm
+        env:
+          ABORT_TURNS: ${{ github.event.inputs.abort_turns || '60' }}
+        run: |
+          mkdir -p chaos-reports
+          set -o pipefail
+          node tests/chaos/abort-storm.mjs \
+            --turns "${ABORT_TURNS}" \
+            --min-abort-ms 15 \
+            --max-abort-ms 250 \
+            --json | tee chaos-reports/abort-storm.json
+
+      - name: Run extended SIGKILL crash-recovery
+        env:
+          SIGKILL_SESSIONS: ${{ github.event.inputs.sigkill_sessions || '10' }}
+        run: |
+          mkdir -p chaos-reports
+          set -o pipefail
+          node tests/chaos/sigkill-recovery.mjs \
+            --sessions "${SIGKILL_SESSIONS}" \
+            --json | tee chaos-reports/sigkill-recovery.json
+
+      - name: Upload nightly chaos reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nightly-chaos-reports
+          path: chaos-reports/
+          retention-days: 30

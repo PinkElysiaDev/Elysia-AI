@@ -1,0 +1,30 @@
+# Local PostgreSQL 16 test database for dual-database contract verification.
+#
+# Quick start:
+#   docker compose -f docker-compose.test.yml up -d --wait
+#
+# Run live 23-table PostgreSQL 16 contract suite:
+#   # Linux / macOS (bash/zsh):
+#   ELYSIA_TEST_PG_URL="postgres://elysia:elysia_test@127.0.0.1:55432/elysia_test" pnpm run test:pg
+#
+#   # Windows PowerShell 5.1:
+#   $env:ELYSIA_TEST_PG_URL="postgres://elysia:elysia_test@127.0.0.1:55432/elysia_test"; pnpm.cmd run test:pg
+#
+# Teardown (removes ephemeral container and volume):
+#   docker compose -f docker-compose.test.yml down -v
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    ports:
+      - "55432:5432"
+    environment:
+      POSTGRES_USER: elysia
+      POSTGRES_PASSWORD: elysia_test
+      POSTGRES_DB: elysia_test
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U elysia -d elysia_test"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+      start_period: 3s

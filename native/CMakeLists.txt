@@ -11,6 +11,11 @@ option(ELYSIA_BUILD_LIVE2D "Build elysia-live2d-executor (stub/headless by defau
 option(ELYSIA_USE_MINIAUDIO "Enable miniaudio backend when miniaudio.h is available locally" OFF)
 option(ELYSIA_BUILD_NATIVE_TESTS "Build native C++ unit tests" ON)
 
+if(ELYSIA_BUILD_NATIVE_TESTS)
+  include(CTest)
+  enable_testing()
+endif()
+
 set(CUBISM_SDK_PATH "" CACHE PATH "Optional path to local Live2D Cubism Native SDK (never committed to repo)")
 
 function(elysia_configure_target target_name)
