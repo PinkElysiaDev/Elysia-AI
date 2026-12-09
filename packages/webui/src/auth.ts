@@ -36,6 +36,12 @@ const SESSION_ID_BYTES = 18
 const RECORD_ID_RANDOM_BYTES = 6
 const JSON_INDENT_SPACES = 2
 const DEFAULT_LOOPBACK_HOST = '127.0.0.1'
+const DEFAULT_COOKIE_PATH = '/'
+const BOOTSTRAP_OWNER_PRINCIPAL_ID = 'bootstrap_owner' as const
+const CFG_ADMIN_TOKEN_PRINCIPAL_ID = 'cfg_admin_token' as const
+const USER_ID_PREFIX = 'usr_'
+const API_TOKEN_ID_PREFIX = 'tok_'
+const ADMIN_TOKEN_FINGERPRINT_CONTEXT = 'admin-token-fp:'
 const COOKIE_HEADER_NAME = 'cookie'
 const COOKIE_HEADER_DELIMITER = '; '
 const GENERIC_HEADER_DELIMITER = ', '
@@ -67,7 +73,8 @@ const HEX_RADIX = 16
 const DECIMAL_RADIX = 10
 const OCTET_MASK = 0xff
 const VALID_HOST_HEADER_PATTERN = /^(?:\[[0-9a-fA-F:]+\]|[a-zA-Z0-9.-]+)(?::\d{1,5})?$/
-const LOOPBACK_HOSTS: ReadonlySet<string> = new Set(['127.0.0.1', 'localhost', '::1', '[::1]'])
+const LOOPBACK_HOSTS: ReadonlySet<string> = new Set(['127.0.0.1', 'localhost', '::1'])
+const WILDCARD_BIND_HOSTS: ReadonlySet<string> = new Set(['0.0.0.0', '::'])
 const MUTATION_HTTP_METHODS: ReadonlySet<string> = new Set(['POST', 'PUT', 'PATCH', 'DELETE'])
 
 const WebuiAuthUserSchema = z
@@ -129,16 +136,26 @@ export interface WebuiAuthManagerOptions {
   readonly authMode?: WebuiAuthMode
   /** Optional static admin owner token resolved from `webui.auth.adminToken`. */
   readonly getStaticAdminToken?: () => string | undefined
+  /** Optional L0 dynamic getter for whether read-only `observer` credentials are permitted. */
+  readonly getIsObserverAllowed?: () => boolean
   /** Whether read-only `observer` credentials are permitted (defaults to `true`). */
   readonly isObserverAllowed?: boolean
+  /** Optional L0 dynamic getter for session cookie TTL in milliseconds. */
+  readonly getSessionTtlMs?: () => number
   /** Session cookie TTL in milliseconds (defaults to 7 days). */
   readonly sessionTtlMs?: number
   /** Bound server host used as an allowed `Host` header candidate. */
   readonly bindHost?: string
+  /** Optional L0 dynamic getter for trusted reverse-proxy IPs or CIDR blocks. */
+  readonly getTrustedProxies?: () => readonly string[]
   /** Explicit allowlist of trusted reverse-proxy IPs or CIDR blocks (defaults to `[]`). */
   readonly trustedProxies?: readonly string[]
+  /** Optional L0 dynamic getter for allowed cross-origin `Origin` values. */
+  readonly getAllowedOrigins?: () => readonly string[]
   /** Explicit allowlist of additional permitted cross-origin `Origin` values. */
   readonly allowedOrigins?: readonly string[]
+  /** Optional dynamic getter for cookie `Path` attribute (defaults to `'/'`). */
+  readonly getCookiePath?: () => string
   /** Optional kernel redactor to register the cookie signing key and bootstrap token. */
   readonly redactor?: SecretRedactor
   /** Optional platform override for deterministic POSIX permission tests. */
@@ -166,6 +183,7 @@ interface ActiveSessionRecord {
   readonly sessionId: string
   readonly principal: WebuiPrincipal
   readonly expiresAt: number
+  readonly credentialFingerprint?: string
 }
 
 interface SignedCookiePayload {
@@ -174,6 +192,7 @@ interface SignedCookiePayload {
   readonly username: string
   readonly role: WebuiRole
   readonly exp: number
+  readonly fp?: string
 }
 
 interface LoginFailureWindow {
@@ -505,6 +524,49 @@ export function isRoleAuthorized(
   return role === WebuiRole.OWNER
 }
 
+function normalizeHostnameForMatch(rawHost: string): string {
+  const trimmed = rawHost.trim().toLowerCase()
+  return trimmed.startsWith('[') && trimmed.endsWith(']') ? trimmed.slice(1, -1) : trimmed
+}
+
+/**
+ * Determine whether a bind host address is an all-interfaces wildcard (`0.0.0.0` or `::`).
+ *
+ * @param bindHost - Configured or bound listener host string.
+ * @returns `true` if `bindHost` is a wildcard interface address.
+ */
+export function isWildcardBindHost(bindHost: string): boolean {
+  return WILDCARD_BIND_HOSTS.has(normalizeHostnameForMatch(bindHost))
+}
+
+function readRightmostForwardedToken(rawHeader: string | undefined): string | undefined {
+  if (rawHeader === undefined) return undefined
+  const parts = rawHeader
+    .split(',')
+    .map((part) => part.trim())
+    .filter((part) => part.length > 0)
+  return parts[parts.length - 1]
+}
+
+function resolveClientIpFromForwardedChain(
+  forwardedFor: string | undefined,
+  directIp: string,
+  trustedProxies: readonly string[],
+): string {
+  const xffParts = (forwardedFor ?? '')
+    .split(',')
+    .map((part) => normalizeIpAddress(part))
+    .filter((part) => part.length > 0)
+  const chain = directIp.length > 0 ? [...xffParts, directIp] : xffParts
+  for (let index = chain.length - 1; index >= 0; index -= 1) {
+    const hop = chain[index]
+    if (hop !== undefined && !isIpInTrustedProxies(hop, trustedProxies)) {
+      return hop
+    }
+  }
+  return chain[0] ?? (directIp || DEFAULT_LOOPBACK_HOST)
+}
+
 function extractHostHostname(hostHeader: string): string {
   if (hostHeader.startsWith('[')) {
     const closingIndex = hostHeader.indexOf(']')
@@ -532,15 +594,21 @@ function isHostAllowedForOrigin(
   allowedOrigins: readonly string[],
 ): boolean {
   if (!VALID_HOST_HEADER_PATTERN.test(hostHeader)) return false
-  const hostname = extractHostHostname(hostHeader)
+  const hostname = normalizeHostnameForMatch(extractHostHostname(hostHeader))
   if (LOOPBACK_HOSTS.has(hostname)) return true
-  const normalizedBind = bindHost.trim().toLowerCase()
-  if (normalizedBind === '0.0.0.0' || normalizedBind === '::' || hostname === normalizedBind) {
+  const normalizedBind = normalizeHostnameForMatch(bindHost)
+  if (
+    normalizedBind.length > 0 &&
+    !WILDCARD_BIND_HOSTS.has(normalizedBind) &&
+    hostname === normalizedBind
+  ) {
     return true
   }
   return allowedOrigins.some((origin) => {
     try {
-      return new URL(origin).hostname.toLowerCase() === hostname
+      const parsed = new URL(origin)
+      if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return false
+      return normalizeHostnameForMatch(parsed.hostname) === hostname
     } catch {
       return false
     }
@@ -662,7 +730,26 @@ export class WebuiAuthManager {
     if (role === WebuiRole.OWNER) {
       this.initialBootstrapToken = null
     }
+    if (!this.isBootstrapPending()) {
+      this.revokeSessionsByPrincipalId(BOOTSTRAP_OWNER_PRINCIPAL_ID)
+    }
     return nextRecord
+  }
+
+  /**
+   * Revoke an issued API bearer token from `data/webui-auth.json` and immediately
+   * invalidate any active session cookies minted from that token.
+   *
+   * @param tokenId - Persisted token identifier (`tok_*`).
+   * @returns `true` if the token existed and was revoked, or `false` if not found.
+   */
+  async revokeApiToken(tokenId: string): Promise<boolean> {
+    const store = this.requireStore()
+    const nextTokens = store.apiTokens.filter((entry) => entry.id !== tokenId)
+    if (nextTokens.length === store.apiTokens.length) return false
+    await this.persistStore({ ...store, apiTokens: nextTokens })
+    this.revokeSessionsByPrincipalId(tokenId)
+    return true
   }
 
   /**
@@ -706,7 +793,8 @@ export class WebuiAuthManager {
     isDirectTls: boolean = false,
   ): ClientNetworkContext {
     const directIp = normalizeIpAddress(socketRemoteAddress)
-    const isFromTrustedProxy = isIpInTrustedProxies(directIp, this.options.trustedProxies ?? [])
+    const trustedProxies = this.getTrustedProxies()
+    const isFromTrustedProxy = isIpInTrustedProxies(directIp, trustedProxies)
     const rawHost = readHeaderValue(headers, 'host') ?? ''
 
     if (!isFromTrustedProxy) {
@@ -717,15 +805,19 @@ export class WebuiAuthManager {
       }
     }
 
-    const forwardedFor = readHeaderValue(headers, 'x-forwarded-for')
-    const clientIp =
-      normalizeIpAddress(forwardedFor?.split(',')[0]) || directIp || DEFAULT_LOOPBACK_HOST
-    const forwardedProto = readHeaderValue(headers, 'x-forwarded-proto')?.toLowerCase()
-    const forwardedHost = readHeaderValue(headers, 'x-forwarded-host')
+    const clientIp = resolveClientIpFromForwardedChain(
+      readHeaderValue(headers, 'x-forwarded-for'),
+      directIp,
+      trustedProxies,
+    )
+    const forwardedProto = readRightmostForwardedToken(
+      readHeaderValue(headers, 'x-forwarded-proto'),
+    )?.toLowerCase()
+    const forwardedHost = readRightmostForwardedToken(readHeaderValue(headers, 'x-forwarded-host'))
     return {
       remoteIp: clientIp,
       isSecure: isDirectTls || forwardedProto === 'https',
-      effectiveHost: forwardedHost || rawHost,
+      effectiveHost: forwardedHost ?? rawHost,
     }
   }
 
@@ -746,7 +838,7 @@ export class WebuiAuthManager {
       readonly hasSessionCookie: boolean
     },
   ): void {
-    const allowedOrigins = this.options.allowedOrigins ?? []
+    const allowedOrigins = this.getAllowedOrigins()
     if (
       networkCtx.effectiveHost.length === 0 ||
       !isHostAllowedForOrigin(networkCtx.effectiveHost, this.effectiveBindHost, allowedOrigins)
@@ -996,10 +1088,47 @@ export class WebuiAuthManager {
     return token.length > 0 ? token : null
   }
 
+  private isObserverAllowed(): boolean {
+    return this.options.getIsObserverAllowed?.() ?? this.options.isObserverAllowed ?? true
+  }
+
+  private getSessionTtlMs(): number {
+    return this.options.getSessionTtlMs?.() ?? this.options.sessionTtlMs ?? DEFAULT_SESSION_TTL_MS
+  }
+
+  private getTrustedProxies(): readonly string[] {
+    return this.options.getTrustedProxies?.() ?? this.options.trustedProxies ?? []
+  }
+
+  private getAllowedOrigins(): readonly string[] {
+    return this.options.getAllowedOrigins?.() ?? this.options.allowedOrigins ?? []
+  }
+
+  private getCookiePath(): string {
+    const rawPath = this.options.getCookiePath?.()
+    return rawPath?.startsWith('/') ? rawPath : DEFAULT_COOKIE_PATH
+  }
+
+  private revokeSessionsByPrincipalId(principalId: string): void {
+    for (const [sessionId, record] of this.sessions.entries()) {
+      if (record.principal.id === principalId) {
+        this.sessions.delete(sessionId)
+        this.revokedSessions.set(sessionId, record.expiresAt)
+      }
+    }
+  }
+
+  private computeAdminTokenFingerprint(token: string): string {
+    const store = this.requireStore()
+    return createHmac('sha256', store.cookieSigningKey)
+      .update(`${ADMIN_TOKEN_FINGERPRINT_CONTEXT}${token}`, 'utf8')
+      .digest('base64url')
+  }
+
   private async verifyBearerToken(token: string): Promise<WebuiPrincipal | null> {
     const principal = await this.verifyLoginToken(token)
     if (principal === null) return null
-    if (principal.role === WebuiRole.OBSERVER && this.options.isObserverAllowed === false) {
+    if (principal.role === WebuiRole.OBSERVER && !this.isObserverAllowed()) {
       return null
     }
     return { ...principal, authMode: 'token' }
@@ -1014,7 +1143,7 @@ export class WebuiAuthManager {
       isTimingSafeStringEqual(token, staticAdminToken)
     ) {
       return {
-        id: 'cfg_admin_token',
+        id: CFG_ADMIN_TOKEN_PRINCIPAL_ID,
         username: 'admin-token',
         role: WebuiRole.OWNER,
         authMode: 'token',
@@ -1023,10 +1152,11 @@ export class WebuiAuthManager {
 
     if (
       store.bootstrapTokenHash !== null &&
+      store.users.length === 0 &&
       (await verifyScryptHash(token, store.bootstrapTokenHash))
     ) {
       return {
-        id: 'bootstrap_owner',
+        id: BOOTSTRAP_OWNER_PRINCIPAL_ID,
         username: 'bootstrap-owner',
         role: WebuiRole.OWNER,
         authMode: 'token',
@@ -1074,11 +1204,23 @@ export class WebuiAuthManager {
     principal: WebuiPrincipal,
     isSecure: boolean,
   ): AuthenticatedSessionResult {
-    const ttlMs = this.options.sessionTtlMs ?? DEFAULT_SESSION_TTL_MS
+    const ttlMs = this.getSessionTtlMs()
     const expiresAt = this.now() + ttlMs
     const sessionId = randomBytes(SESSION_ID_BYTES).toString('base64url')
     const cookiePrincipal: WebuiPrincipal = { ...principal, authMode: 'cookie' }
-    this.sessions.set(sessionId, { sessionId, principal: cookiePrincipal, expiresAt })
+    let credentialFingerprint: string | undefined
+    if (cookiePrincipal.id === CFG_ADMIN_TOKEN_PRINCIPAL_ID) {
+      const staticAdminToken = this.options.getStaticAdminToken?.()
+      if (typeof staticAdminToken === 'string' && staticAdminToken.length > 0) {
+        credentialFingerprint = this.computeAdminTokenFingerprint(staticAdminToken)
+      }
+    }
+    this.sessions.set(sessionId, {
+      sessionId,
+      principal: cookiePrincipal,
+      expiresAt,
+      credentialFingerprint,
+    })
 
     const payload: SignedCookiePayload = {
       sid: sessionId,
@@ -1086,6 +1228,7 @@ export class WebuiAuthManager {
       username: cookiePrincipal.username,
       role: cookiePrincipal.role,
       exp: expiresAt,
+      ...(credentialFingerprint !== undefined ? { fp: credentialFingerprint } : {}),
     }
     const token = this.signCookiePayload(payload)
     const maxAgeSec = Math.max(1, Math.floor(ttlMs / MS_PER_SECOND))
@@ -1127,7 +1270,8 @@ export class WebuiAuthManager {
         typeof decoded.uid !== 'string' ||
         typeof decoded.username !== 'string' ||
         (decoded.role !== WebuiRole.OWNER && decoded.role !== WebuiRole.OBSERVER) ||
-        typeof decoded.exp !== 'number'
+        typeof decoded.exp !== 'number' ||
+        (decoded.fp !== undefined && typeof decoded.fp !== 'string')
       ) {
         return null
       }
@@ -1150,11 +1294,14 @@ export class WebuiAuthManager {
 
     const active = this.sessions.get(payload.sid)
     if (active !== undefined) {
-      if (active.expiresAt <= nowMs) {
+      if (
+        active.expiresAt <= nowMs ||
+        !this.isPrincipalStillActive(active.principal, active.credentialFingerprint)
+      ) {
         this.sessions.delete(payload.sid)
         return null
       }
-      return this.isPrincipalStillActive(active.principal) ? active.principal : null
+      return active.principal
     }
 
     // Rehydrate valid pre-restart cookies verified by persisted cookieSigningKey.
@@ -1164,25 +1311,51 @@ export class WebuiAuthManager {
       role: payload.role,
       authMode: 'cookie',
     }
-    if (!this.isPrincipalStillActive(rehydrated)) return null
+    if (!this.isPrincipalStillActive(rehydrated, payload.fp)) return null
     this.sessions.set(payload.sid, {
       sessionId: payload.sid,
       principal: rehydrated,
       expiresAt: payload.exp,
+      credentialFingerprint: payload.fp,
     })
     return rehydrated
   }
 
-  private isPrincipalStillActive(principal: WebuiPrincipal): boolean {
-    if (principal.role === WebuiRole.OBSERVER && this.options.isObserverAllowed === false) {
+  private isPrincipalStillActive(
+    principal: WebuiPrincipal,
+    credentialFingerprint?: string,
+  ): boolean {
+    if (principal.role === WebuiRole.OBSERVER && !this.isObserverAllowed()) {
       return false
     }
     const store = this.requireStore()
-    if (principal.id.startsWith('usr_')) {
+    if (principal.id === BOOTSTRAP_OWNER_PRINCIPAL_ID) {
+      return store.bootstrapTokenHash !== null && store.users.length === 0
+    }
+    if (principal.id === CFG_ADMIN_TOKEN_PRINCIPAL_ID) {
+      const currentAdminToken = this.options.getStaticAdminToken?.()
+      if (
+        typeof currentAdminToken !== 'string' ||
+        currentAdminToken.length === 0 ||
+        credentialFingerprint === undefined
+      ) {
+        return false
+      }
+      return isTimingSafeStringEqual(
+        credentialFingerprint,
+        this.computeAdminTokenFingerprint(currentAdminToken),
+      )
+    }
+    if (principal.id.startsWith(USER_ID_PREFIX)) {
       const user = store.users.find((entry) => entry.id === principal.id)
       return user !== undefined && !user.disabled && user.role === principal.role
     }
-    return true
+    if (principal.id.startsWith(API_TOKEN_ID_PREFIX)) {
+      const tokenRecord = store.apiTokens.find((entry) => entry.id === principal.id)
+      if (tokenRecord === undefined || tokenRecord.role !== principal.role) return false
+      return tokenRecord.expiresAt === null || tokenRecord.expiresAt > this.now()
+    }
+    return false
   }
 
   private formatSessionCookieHeader(token: string, maxAgeSec: number, isSecure: boolean): string {
@@ -1190,7 +1363,7 @@ export class WebuiAuthManager {
       `${WEBUI_SESSION_COOKIE_NAME}=${token}`,
       'HttpOnly',
       'SameSite=Lax',
-      'Path=/',
+      `Path=${this.getCookiePath()}`,
       `Max-Age=${String(maxAgeSec)}`,
     ]
     if (isSecure) {
@@ -1200,7 +1373,7 @@ export class WebuiAuthManager {
   }
 
   private assertObserverEnabled(role: WebuiRole): void {
-    if (role === WebuiRole.OBSERVER && this.options.isObserverAllowed === false) {
+    if (role === WebuiRole.OBSERVER && !this.isObserverAllowed()) {
       throw createWebuiError({
         code: WebuiErrorCode.FORBIDDEN,
         message: 'Read-only observer access is disabled by configuration',

@@ -420,15 +420,33 @@ describe('Control Plane Zero-DB Resilience, L1 Reload Stability & Optional Probe
     // Emit a diagnostic log entry into the DB-free kernel ring buffer.
     kernel.root.logger('bootstrap').warn('P3 database offline; running in control-plane safe mode')
 
+    // 451 spec: anonymous /healthz returns liveness only (zero internal details).
     const healthzRes = await fetch(`${baseUrl}/healthz`)
     expect(healthzRes.status).toBe(200)
-    const health = (await healthzRes.json()) as ControlPlaneHealthSnapshot
-    expect(health.status).toBe('degraded')
-    expect(health.services.webui).toBe('active')
-    expect(health.services.db).toBe('unavailable')
+    const healthzBody = (await healthzRes.json()) as Readonly<Record<string, unknown>>
+    expect(healthzBody).toEqual({ status: 'ok' })
 
-    const readyzRes = await fetch(`${baseUrl}/readyz`)
-    expect(readyzRes.status).toBe(503)
+    // 451 spec: /readyz returns 200 on degraded by default (avoiding LB eviction of control plane),
+    // 503 only on ?strict=1, and full module details only when authenticated (observer+).
+    const anonReadyzRes = await fetch(`${baseUrl}/readyz`)
+    expect(anonReadyzRes.status).toBe(200)
+    const anonReadyz = (await anonReadyzRes.json()) as Readonly<Record<string, unknown>>
+    expect(anonReadyz.status).toBe('degraded')
+    expect(typeof anonReadyz.degradedModulesCount).toBe('number')
+    expect(anonReadyz).not.toHaveProperty('services')
+    expect(anonReadyz).not.toHaveProperty('fibers')
+
+    const strictReadyzRes = await fetch(`${baseUrl}/readyz?strict=1`)
+    expect(strictReadyzRes.status).toBe(503)
+
+    const authedReadyzRes = await fetch(`${baseUrl}/readyz`, {
+      headers: { Cookie: cookiePair },
+    })
+    expect(authedReadyzRes.status).toBe(200)
+    const authedReadyz = (await authedReadyzRes.json()) as ControlPlaneHealthSnapshot
+    expect(authedReadyz.status).toBe('degraded')
+    expect(authedReadyz.services.webui).toBe('active')
+    expect(authedReadyz.services.db).toBe('unavailable')
 
     // Manifest accurately declares explorer.* unavailable with missingServices: ['db'].
     const manifestRes = await fetch(`${baseUrl}/api/manifest`, {

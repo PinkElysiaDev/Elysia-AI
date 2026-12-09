@@ -532,4 +532,29 @@ describe('EventSeqRingBuffer & /api/ws Incremental Sync / Volatile Backpressure'
 
     await client.close()
   })
+
+  it('broadcasts fallback system.notice before closing sockets when WebuiServiceImpl disposes without explicit notifyShutdown', async () => {
+    const harness = await createWsHarness({ replayBufferSize: 20 })
+    const client = await openAuthenticatedWs(harness.wsUrl, {
+      Cookie: harness.cookiePair,
+      Origin: harness.baseUrl,
+    })
+    client.send({ type: 'hello', lastSeq: null, topics: [WsTopic.PLUGIN_DELTA] })
+    await client.waitForFrame((frame) => frame.type === 'baseline')
+
+    const noticePromise = client.waitForFrame((frame) => frame.type === 'system.notice')
+    const closePromise = new Promise<number>((resolve) => {
+      client.socket.once('close', (code) => resolve(code))
+    })
+
+    await harness.kernel.shutdown({ reason: ShutdownReason.MANUAL, exitCode: 0 })
+
+    const notice = await noticePromise
+    expect(notice.type).toBe('system.notice')
+    if (notice.type === 'system.notice') {
+      expect(notice.topic).toBe(WsTopic.SYSTEM_NOTICE)
+      expect(notice.payload).toMatchObject({ kind: 'shutting_down' })
+    }
+    expect(await closePromise).toBe(1001)
+  })
 })

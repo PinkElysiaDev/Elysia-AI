@@ -38,6 +38,9 @@ export const DEFAULT_WS_MAX_BUFFERED_BYTES = 4 * 1024 * 1024
 /** Default per-connection volatile buffer threshold triggering Drop-Oldest (`256 KiB`). */
 export const DEFAULT_WS_VOLATILE_MAX_BUFFERED_BYTES = 256 * 1024
 
+/** Default maximum inbound WebSocket frame payload in bytes (`256 KiB`). */
+export const DEFAULT_WS_MAX_PAYLOAD_BYTES = 256 * 1024
+
 /** Custom WebSocket close code sent when evicting a stalled slow consumer. */
 export const WS_CLOSE_SLOW_CONSUMER = 4008
 
@@ -49,6 +52,7 @@ const MIN_BUFFER_CAPACITY = 1
 const MAX_BUFFER_CAPACITY = 20_000
 const LOG_TAIL_DROP_DIVISOR = 2
 const VOLATILE_DRAIN_DELAY_MS = 16
+const WS_HEARTBEAT_TIMEOUT_MULTIPLIER = 2.5
 const WS_INVALID_FRAME_CODE = 'WEBUI_WS_INVALID_FRAME'
 const HTTP_STATUS_TEXT_BY_CODE: Readonly<Record<number, string>> = {
   [WebuiHttpStatus.UNAUTHORIZED]: 'Unauthorized',
@@ -112,8 +116,12 @@ export interface WebuiWsGatewayOptions {
   readonly getBaseline: () => Promise<WsBaselinePayload> | WsBaselinePayload
   readonly replayBufferSize?: number
   readonly heartbeatMs?: number
+  readonly getHeartbeatMs?: () => number
   readonly maxBufferedBytes?: number
+  readonly getMaxBufferedBytes?: () => number
   readonly volatileMaxBufferedBytes?: number
+  readonly getVolatileMaxBufferedBytes?: () => number
+  readonly maxPayloadBytes?: number
   readonly isDirectTls?: boolean
   readonly now?: () => number
 }
@@ -318,9 +326,10 @@ export class WebuiWsGateway {
   private readonly maxBufferedBytes: number
   private readonly volatileMaxBufferedBytes: number
   private readonly ringBuffer: EventSeqRingBuffer
-  private readonly wss = new WebSocketServer({ noServer: true })
+  private readonly wss: WebSocketServer
   private readonly clients = new Set<WsClientSession>()
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null
+  private activeHeartbeatIntervalMs: number | null = null
   private droppedVolatileFrames = 0
   private droppedLogFrames = 0
   private evictedSlowConsumers = 0
@@ -339,16 +348,32 @@ export class WebuiWsGateway {
     this.ringBuffer = new EventSeqRingBuffer(
       options.replayBufferSize ?? DEFAULT_WS_REPLAY_BUFFER_SIZE,
     )
+    this.wss = new WebSocketServer({
+      noServer: true,
+      maxPayload: options.maxPayloadBytes ?? DEFAULT_WS_MAX_PAYLOAD_BYTES,
+    })
   }
 
   /** Start the periodic WebSocket heartbeat interval (`timer.unref()`). */
   startHeartbeat(): void {
     if (this.heartbeatTimer !== null) return
-    const intervalMs = this.options.heartbeatMs ?? DEFAULT_WS_HEARTBEAT_MS
+    const intervalMs = this.getHeartbeatMs()
+    this.activeHeartbeatIntervalMs = intervalMs
     this.heartbeatTimer = setInterval(() => {
       this.broadcastHeartbeat()
     }, intervalMs)
     this.heartbeatTimer.unref?.()
+  }
+
+  /** Reschedule the active heartbeat timer when L0 config updates `webui.ws.heartbeatMs`. */
+  refreshHeartbeatInterval(): void {
+    if (this.heartbeatTimer === null) return
+    const nextIntervalMs = this.getHeartbeatMs()
+    if (nextIntervalMs === this.activeHeartbeatIntervalMs) return
+    clearInterval(this.heartbeatTimer)
+    this.heartbeatTimer = null
+    this.activeHeartbeatIntervalMs = null
+    this.startHeartbeat()
   }
 
   /**
@@ -474,6 +499,7 @@ export class WebuiWsGateway {
     if (this.heartbeatTimer !== null) {
       clearInterval(this.heartbeatTimer)
       this.heartbeatTimer = null
+      this.activeHeartbeatIntervalMs = null
     }
     for (const client of [...this.clients]) {
       this.clearClientVolatileTimer(client)
@@ -506,6 +532,9 @@ export class WebuiWsGateway {
 
     socket.on('message', (rawData) => {
       void this.handleClientMessage(client, rawDataToUtf8String(rawData))
+    })
+    socket.on('pong', () => {
+      client.lastHeartbeatAt = this.now()
     })
     socket.on('close', () => {
       this.detachClient(client)
@@ -643,16 +672,29 @@ export class WebuiWsGateway {
     client.isHelloCompleted = true
   }
 
+  private getHeartbeatMs(): number {
+    return this.options.getHeartbeatMs?.() ?? this.options.heartbeatMs ?? DEFAULT_WS_HEARTBEAT_MS
+  }
+
+  private getMaxBufferedBytes(): number {
+    return this.options.getMaxBufferedBytes?.() ?? this.maxBufferedBytes
+  }
+
+  private getVolatileMaxBufferedBytes(): number {
+    return this.options.getVolatileMaxBufferedBytes?.() ?? this.volatileMaxBufferedBytes
+  }
+
   private sendOrderedSerialized(client: WsClientSession, serialized: string, topic: WsTopic): void {
     if (client.socket.readyState !== WebSocket.OPEN) return
+    const maxBuffered = this.getMaxBufferedBytes()
     const buffered = client.socket.bufferedAmount
-    if (buffered >= this.maxBufferedBytes) {
+    if (buffered >= maxBuffered) {
       this.evictedSlowConsumers += 1
       client.socket.close(WS_CLOSE_SLOW_CONSUMER, 'Slow Consumer')
       this.detachClient(client)
       return
     }
-    if (topic === WsTopic.LOG_TAIL && buffered >= this.maxBufferedBytes / LOG_TAIL_DROP_DIVISOR) {
+    if (topic === WsTopic.LOG_TAIL && buffered >= maxBuffered / LOG_TAIL_DROP_DIVISOR) {
       this.droppedLogFrames += 1
       return
     }
@@ -675,7 +717,7 @@ export class WebuiWsGateway {
 
   private shouldDropOldestVolatile(client: WsClientSession, topic: string): boolean {
     return (
-      client.socket.bufferedAmount > this.volatileMaxBufferedBytes ||
+      client.socket.bufferedAmount > this.getVolatileMaxBufferedBytes() ||
       client.pendingVolatileByTopic.has(topic)
     )
   }
@@ -703,7 +745,7 @@ export class WebuiWsGateway {
       client.pendingVolatileByTopic.clear()
       return
     }
-    if (client.socket.bufferedAmount > this.volatileMaxBufferedBytes) {
+    if (client.socket.bufferedAmount > this.getVolatileMaxBufferedBytes()) {
       client.volatileDrainTimer = setTimeout(() => {
         client.volatileDrainTimer = null
         this.flushPendingVolatile(client)
@@ -726,14 +768,37 @@ export class WebuiWsGateway {
   }
 
   private broadcastHeartbeat(): void {
+    const nowMs = this.now()
+    const staleThresholdMs = this.getHeartbeatMs() * WS_HEARTBEAT_TIMEOUT_MULTIPLIER
     const serialized = JSON.stringify({
       type: 'heartbeat',
-      ts: this.now(),
+      ts: nowMs,
       serverEpoch: this.options.serverEpoch,
     } satisfies WsServerFrame)
     for (const client of [...this.clients]) {
-      if (client.socket.readyState !== WebSocket.OPEN) continue
+      if (client.socket.readyState !== WebSocket.OPEN) {
+        this.detachClient(client)
+        continue
+      }
+      if (nowMs - client.lastHeartbeatAt > staleThresholdMs) {
+        this.detachClient(client)
+        client.socket.terminate()
+        continue
+      }
       this.writeRawFrameSafe(client, serialized)
+      this.pingSocketSafe(client)
+    }
+  }
+
+  private pingSocketSafe(client: WsClientSession): void {
+    try {
+      client.socket.ping(undefined, undefined, (error: Error | undefined) => {
+        if (error !== undefined && error !== null) {
+          this.detachClient(client)
+        }
+      })
+    } catch {
+      this.detachClient(client)
     }
   }
 

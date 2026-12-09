@@ -1351,5 +1351,52 @@ describe('M1 Worker Bootstrap, Comment-Preserving Patch Audit & Node 24 Direct R
     expect(reloadTimeline.indexOf('webui:system.notice')).toBeLessThan(
       reloadTimeline.indexOf('business:dispose'),
     )
+
+    // Verify WebuiService.requestL2Restart hook wired by CLI bootstrap triggers controlled reload (exit 51).
+    const rpcRestartNotices: unknown[] = []
+    let rpcRestartAccepted = false
+    const rpcReloadExitCode = await runWorkerProcess(
+      [
+        '--config',
+        initResult.configPath,
+        '--port',
+        String(EPHEMERAL_WEBUI_PORT),
+        '--audit-grace-ms',
+        String(ZERO_GRACE_MS),
+      ],
+      {
+        cwd: deployDir,
+        logDestination: { write(): void {} },
+        writeStdout: () => {},
+        writeStderr: () => {},
+        onRuntimeReady(liveRuntime) {
+          const webui = liveRuntime.webui
+          if (webui !== undefined) {
+            const orig = webui.broadcast.bind(webui)
+            vi.spyOn(webui, 'broadcast').mockImplementation((topic, payload) => {
+              if (topic === WsTopic.SYSTEM_NOTICE) {
+                rpcRestartNotices.push(payload)
+              }
+              return orig(topic, payload)
+            })
+            queueMicrotask(() => {
+              void webui.requestL2Restart('webui owner requested L2 restart').then((accepted) => {
+                rpcRestartAccepted = accepted
+              })
+            })
+          }
+          return undefined
+        },
+      },
+    )
+
+    expect(rpcRestartAccepted).toBe(true)
+    expect(rpcReloadExitCode).toBe(ExitCode.CONTROLLED_RELOAD)
+    expect(rpcRestartNotices).toHaveLength(1)
+    expect(rpcRestartNotices[0]).toMatchObject({
+      kind: 'restarting',
+      reason: ShutdownReason.L2_RESTART,
+      exitCode: ExitCode.CONTROLLED_RELOAD,
+    })
   })
 })

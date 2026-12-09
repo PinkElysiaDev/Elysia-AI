@@ -32,7 +32,11 @@ import { createAdaptorServer, type HttpBindings, type ServerType } from '@hono/n
 import { Hono, type Context as HonoContext } from 'hono'
 import { z } from 'zod'
 import {
+  type ClientNetworkContext,
+  DEFAULT_SESSION_TTL_MS,
   DEFAULT_WEBUI_AUTH_RELATIVE_PATH,
+  isRoleAuthorized,
+  isWildcardBindHost,
   stripAdminCredentialsFromHeaders,
   WebuiAuthManager,
 } from './auth.ts'
@@ -73,6 +77,7 @@ import {
   isPrefixMatch,
   isValidPluginId,
   mapErrorToWebuiPayload,
+  normalizeMountBasePath,
   probeOptionalService,
   redactSecretStringsDeep,
   resolveSafeStaticAssetPath,
@@ -83,6 +88,7 @@ import {
 import {
   DEFAULT_WS_HEARTBEAT_MS,
   DEFAULT_WS_MAX_BUFFERED_BYTES,
+  DEFAULT_WS_MAX_PAYLOAD_BYTES,
   DEFAULT_WS_REPLAY_BUFFER_SIZE,
   DEFAULT_WS_VOLATILE_MAX_BUFFERED_BYTES,
   WebuiWsGateway,
@@ -93,7 +99,10 @@ const WEBUI_SERVICE_KEY = 'webui' as const
 const WEBUI_LOGGER_SCOPE = 'webui'
 const WEBUI_LIFECYCLE_EFFECT_LABEL = 'webui:control-plane'
 const DEFAULT_MAX_UPLOAD_BYTES = 20 * 1024 * 1024
+const AUTH_BODY_MAX_BYTES = 16 * 1024
+const DECIMAL_RADIX = 10
 const DEFAULT_RPC_TIMEOUT_MS = 30_000
+const SHUTDOWN_NOTICE_FLUSH_WAIT_MS = 30
 const DEFAULT_CLIENT_BUILD_HASH = 'dev-local'
 const DEFAULT_SPA_ENTRY_HTML = 'index.html'
 const DEFAULT_BACKUP_RELATIVE_DIR = 'data/backups/config'
@@ -101,11 +110,18 @@ const DEFAULT_BASELINE_LOGS_LIMIT = 200
 const DEFAULT_BASELINE_APPROVALS_LIMIT = 50
 const DEFAULT_HEALTH_ENTRIES_LIMIT = 500
 const MIN_OWNER_PASSWORD_LENGTH = 8
+const ROOT_BASE_PATH = '/'
+const HEALTHZ_PATH = '/healthz'
+const READYZ_PATH = '/readyz'
 const SPA_IMMUTABLE_CACHE_CONTROL = 'public, max-age=31536000, immutable'
 const SPA_NO_CACHE_CONTROL = 'no-cache'
 const FRAME_ANCESTORS_NONE = "'none'"
 const WS_UPGRADE_PATH = '/api/ws'
 const CLIENT_MANIFEST_FILENAME = 'client-manifest.json'
+const STRICT_QUERY_TRUE_VALUES: ReadonlySet<string> = new Set(['1', 'true'])
+const UNSAFE_BASE_PATH_CHARS_PATTERN = /[<>"'\s]/
+const HTML_HEAD_OPEN_PATTERN = /<head(?:\s[^>]*)?>/i
+const HTML_ROOT_ASSET_ATTR_PATTERN = /\b(href|src)=(["'])\/assets\//g
 const PUBLIC_SOCKET_CLOSE_RESPONSE =
   'HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n'
 const BAD_UPGRADE_REQUEST_RESPONSE =
@@ -183,6 +199,14 @@ export interface WebuiWsRuntimeOptions {
   readonly replayBufferSize?: number
   readonly maxBufferedBytes?: number
   readonly volatileMaxBufferedBytes?: number
+  readonly maxPayloadBytes?: number
+}
+
+/** Optional metadata and abort signal forwarded to {@link WebuiService.notifyShutdown}. */
+export interface WebuiShutdownNoticeOptions {
+  readonly exitCode?: number
+  readonly flushWaitMs?: number
+  readonly signal?: AbortSignal
 }
 
 /** Configuration options accepted when mounting {@link WebuiServiceImpl}. */
@@ -205,20 +229,24 @@ export interface WebuiServiceOptions {
   readonly host?: string
   /** Optional bind port overriding `ctx.config.webui.port` (`0` binds an ephemeral port). */
   readonly port?: number
-  /** Trusted reverse-proxy IPs or CIDR ranges (defaults to `[]`). */
+  /** Optional mount prefix overriding `ctx.config.webui.basePath` (defaults to `'/'`). */
+  readonly basePath?: string
+  /** Trusted reverse-proxy IPs or CIDR ranges overriding `ctx.config.webui.trustedProxies`. */
   readonly trustedProxies?: readonly string[]
-  /** Extra allowed cross-origin `Origin` values (defaults to `[]`). */
+  /** Extra allowed cross-origin `Origin` values overriding `ctx.config.webui.allowedOrigins`. */
   readonly allowedOrigins?: readonly string[]
-  /** Whether read-only `observer` role is enabled (defaults to `true`). */
+  /** Whether read-only `observer` role is enabled overriding `ctx.config.webui.auth.allowObserver`. */
   readonly isObserverAllowed?: boolean
-  /** Session cookie TTL in milliseconds (defaults to 7 days). */
+  /** Session cookie TTL in milliseconds overriding `ctx.config.webui.auth.sessionTtlMs`. */
   readonly sessionTtlMs?: number
-  /** Maximum JSON RPC / body size in bytes (defaults to 20 MiB). */
+  /** Maximum JSON RPC / body size in bytes overriding `ctx.config.webui.maxUploadBytes`. */
   readonly maxUploadBytes?: number
   /** Default HTTP RPC execution timeout in milliseconds (defaults to 30 seconds). */
   readonly rpcTimeoutMs?: number
-  /** Optional WebSocket replay buffer and backpressure limits. */
+  /** Optional WebSocket replay buffer and backpressure limits overriding `ctx.config.webui.ws`. */
   readonly ws?: WebuiWsRuntimeOptions
+  /** Optional host callback invoked when an owner requests an L2 controlled process restart. */
+  readonly onRequestL2Restart?: (reason: string) => Promise<void> | void
   /** Override whether to bind a TCP HTTP listener (defaults to `config.webui.enabled`). */
   readonly shouldStartServer?: boolean
   /** Optional injectable wall-clock function returning UTC milliseconds. */
@@ -244,9 +272,25 @@ export interface WebuiService {
   broadcast(topic: WsTopic, payload: unknown): number
   /** Broadcast a high-frequency volatile frame (zero `seq`, explicit subscribers, Drop-Oldest). */
   broadcastVolatile(topic: string, payload: unknown): void
+  /**
+   * Broadcast a high-priority `system.notice` warning to all connected WebSocket clients
+   * before shutdown or L2 restart and wait briefly for frames to flush over TCP.
+   */
+  notifyShutdown(
+    kind: 'shutting_down' | 'restarting',
+    reason: string,
+    options?: WebuiShutdownNoticeOptions,
+  ): Promise<void>
+  /**
+   * Request an L2 controlled process restart from the hosting runtime (for example CLI Worker).
+   *
+   * @param reason - Operator or system reason describing why L2 restart was requested.
+   * @returns `true` if a host restart callback handled the request, or `false` when unavailable.
+   */
+  requestL2Restart(reason: string): Promise<boolean>
   /** Generate a role-scoped capability and extension manifest snapshot. */
   getManifest(role: WebuiRole): RpcManifest
-  /** Compute a live control plane health snapshot reusable by `/healthz` and diagnostics. */
+  /** Compute a live control plane health snapshot reusable by `/readyz` and diagnostics. */
   getHealthSnapshot(): ControlPlaneHealthSnapshot
 }
 
@@ -499,6 +543,74 @@ function sanitizeUpgradeHeadersRecord(
   return Object.freeze(record)
 }
 
+function normalizeConfiguredBasePath(rawBasePath: string): string {
+  const trimmed = rawBasePath.trim()
+  if (trimmed.length === 0 || trimmed === ROOT_BASE_PATH) return ROOT_BASE_PATH
+  if (UNSAFE_BASE_PATH_CHARS_PATTERN.test(trimmed)) {
+    throw createWebuiError({
+      code: WebuiErrorCode.ROUTE_PATH_FORBIDDEN,
+      message: `Invalid webui.basePath "${rawBasePath}"`,
+      httpStatus: WebuiHttpStatus.BAD_REQUEST,
+    })
+  }
+  return normalizeMountBasePath(trimmed, WebuiErrorCode.ROUTE_PATH_FORBIDDEN)
+}
+
+function stripWireBasePath(rawUrl: string | undefined, basePath: string): string | undefined {
+  if (rawUrl === undefined || basePath === ROOT_BASE_PATH) return rawUrl
+  if (rawUrl === basePath) return ROOT_BASE_PATH
+  if (rawUrl.startsWith(`${basePath}/`)) return rawUrl.slice(basePath.length)
+  if (rawUrl.startsWith(`${basePath}?`)) return `${ROOT_BASE_PATH}${rawUrl.slice(basePath.length)}`
+  return rawUrl
+}
+
+function injectBasePathIntoHtml(rawHtmlBytes: Buffer, basePath: string): Uint8Array {
+  if (basePath === ROOT_BASE_PATH) return new Uint8Array(rawHtmlBytes)
+  const safeJsonBasePath = JSON.stringify(basePath).replaceAll('<', '\\u003c')
+  const injection = `<base href="${basePath}/"><script>window.__ELYSIA_BASE_PATH__=${safeJsonBasePath}</script>`
+  const rewrittenAssets = rawHtmlBytes
+    .toString('utf8')
+    .replace(HTML_ROOT_ASSET_ATTR_PATTERN, `$1=$2${basePath}/assets/`)
+  const injectedHtml = HTML_HEAD_OPEN_PATTERN.test(rewrittenAssets)
+    ? rewrittenAssets.replace(HTML_HEAD_OPEN_PATTERN, (match) => `${match}${injection}`)
+    : `${injection}${rewrittenAssets}`
+  return new Uint8Array(Buffer.from(injectedHtml, 'utf8'))
+}
+
+function countDegradedModules(snapshot: ControlPlaneHealthSnapshot): number {
+  let unavailableServices = 0
+  for (const state of Object.values(snapshot.services)) {
+    if (state !== 'active') {
+      unavailableServices += 1
+    }
+  }
+  return unavailableServices + snapshot.fibers.failed
+}
+
+function createPayloadTooLargeError(maxBytes: number) {
+  return createWebuiError({
+    code: WebuiErrorCode.PAYLOAD_TOO_LARGE,
+    message: `Request body exceeds maximum size of ${String(maxBytes)} bytes`,
+    httpStatus: WebuiHttpStatus.PAYLOAD_TOO_LARGE,
+  })
+}
+
+function waitForFlushWindow(waitMs: number, signal?: AbortSignal): Promise<void> {
+  if (waitMs <= 0 || signal?.aborted) return Promise.resolve()
+  return new Promise<void>((resolve) => {
+    const onAbort = (): void => {
+      clearTimeout(timer)
+      resolve()
+    }
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort)
+      resolve()
+    }, waitMs)
+    timer.unref?.()
+    signal?.addEventListener('abort', onAbort, { once: true })
+  })
+}
+
 /**
  * Resident L5 control plane service (`ctx.webui`) providing Hono HTTP RPC, single-port
  * WebSocket incremental sync, standalone local auth, and isolated extension hosting.
@@ -521,6 +633,7 @@ export class WebuiServiceImpl extends Service implements WebuiService {
   private readonly authManager: WebuiAuthManager
   private readonly wsGatewayInstance: WebuiWsGateway
   private readonly app: WebuiHonoApp
+  private readonly routesApp: WebuiHonoApp
   private readonly rpcMethods = new Map<string, RegisteredRpcMethod>()
   private readonly extRoutes = new Map<string, RegisteredExtRoute>()
   private readonly publicApps = new Map<string, RegisteredPublicApp>()
@@ -532,6 +645,7 @@ export class WebuiServiceImpl extends Service implements WebuiService {
   private resolvedClientDistDir: string | null = null
   private currentClientBuildHash: string
   private isDisposing = false
+  private hasNotifiedShutdown = false
 
   /**
    * Construct a {@link WebuiServiceImpl} bound to a Cordis context providing `config` and `loader`.
@@ -552,7 +666,32 @@ export class WebuiServiceImpl extends Service implements WebuiService {
     this.wsGatewayInstance = this.createWsGateway(ctx, this.options)
     this.mcpAppsRegistry = new McpAppsRegistry({ now: this.now })
     this.app = new Hono<{ Bindings: HttpBindings }>()
+    this.routesApp = new Hono<{ Bindings: HttpBindings }>()
     this.installAllHttpRoutes()
+  }
+
+  private getNormalizedBasePath(): string {
+    const configured =
+      this.options.basePath ??
+      this.serviceCtx.config.getSnapshot().data.webui.basePath ??
+      ROOT_BASE_PATH
+    return normalizeConfiguredBasePath(configured)
+  }
+
+  private stripConfiguredBasePath(rawPathname: string): string | null {
+    const basePath = this.getNormalizedBasePath()
+    if (basePath === ROOT_BASE_PATH) return rawPathname
+    if (!isPrefixMatch(rawPathname, basePath)) return null
+    const remainder = rawPathname.slice(basePath.length)
+    return remainder.length === 0 ? ROOT_BASE_PATH : remainder
+  }
+
+  private getMaxUploadBytes(): number {
+    return (
+      this.options.maxUploadBytes ??
+      this.serviceCtx.config.getSnapshot().data.webui.maxUploadBytes ??
+      DEFAULT_MAX_UPLOAD_BYTES
+    )
   }
 
   private createAuthManager(ctx: Context, options: WebuiServiceOptions): WebuiAuthManager {
@@ -562,11 +701,24 @@ export class WebuiServiceImpl extends Service implements WebuiService {
       authFilePath: options.authFilePath ?? path.join(rootDir, DEFAULT_WEBUI_AUTH_RELATIVE_PATH),
       getAuthMode: () => this.serviceCtx.config.getSnapshot().data.webui.auth.mode,
       getStaticAdminToken: () => this.serviceCtx.config.getSnapshot().data.webui.auth.adminToken,
-      isObserverAllowed: options.isObserverAllowed ?? true,
-      sessionTtlMs: options.sessionTtlMs,
+      getIsObserverAllowed: () =>
+        options.isObserverAllowed ??
+        this.serviceCtx.config.getSnapshot().data.webui.auth.allowObserver ??
+        true,
+      getSessionTtlMs: () =>
+        options.sessionTtlMs ??
+        this.serviceCtx.config.getSnapshot().data.webui.auth.sessionTtlMs ??
+        DEFAULT_SESSION_TTL_MS,
       bindHost: options.host ?? webuiConfig.host,
-      trustedProxies: options.trustedProxies ?? [],
-      allowedOrigins: options.allowedOrigins ?? [],
+      getTrustedProxies: () =>
+        options.trustedProxies ??
+        this.serviceCtx.config.getSnapshot().data.webui.trustedProxies ??
+        [],
+      getAllowedOrigins: () =>
+        options.allowedOrigins ??
+        this.serviceCtx.config.getSnapshot().data.webui.allowedOrigins ??
+        [],
+      getCookiePath: () => this.getNormalizedBasePath(),
       redactor: this.redactor,
       onPermissionWarning: (message) => {
         this.serviceCtx.logger(WEBUI_LOGGER_SCOPE).warn(message)
@@ -583,11 +735,33 @@ export class WebuiServiceImpl extends Service implements WebuiService {
       authManager: this.authManager,
       redactor: this.redactor,
       getBaseline: () => this.buildWsBaseline(),
-      replayBufferSize: options.ws?.replayBufferSize ?? DEFAULT_WS_REPLAY_BUFFER_SIZE,
-      heartbeatMs: options.ws?.heartbeatMs ?? DEFAULT_WS_HEARTBEAT_MS,
-      maxBufferedBytes: options.ws?.maxBufferedBytes ?? DEFAULT_WS_MAX_BUFFERED_BYTES,
+      replayBufferSize:
+        options.ws?.replayBufferSize ??
+        webuiConfig.ws?.replayBufferSize ??
+        DEFAULT_WS_REPLAY_BUFFER_SIZE,
+      heartbeatMs:
+        options.ws?.heartbeatMs ?? webuiConfig.ws?.heartbeatMs ?? DEFAULT_WS_HEARTBEAT_MS,
+      getHeartbeatMs: () =>
+        this.options.ws?.heartbeatMs ??
+        this.serviceCtx.config.getSnapshot().data.webui.ws?.heartbeatMs ??
+        DEFAULT_WS_HEARTBEAT_MS,
+      maxBufferedBytes:
+        options.ws?.maxBufferedBytes ??
+        webuiConfig.ws?.maxBufferedBytes ??
+        DEFAULT_WS_MAX_BUFFERED_BYTES,
+      getMaxBufferedBytes: () =>
+        this.options.ws?.maxBufferedBytes ??
+        this.serviceCtx.config.getSnapshot().data.webui.ws?.maxBufferedBytes ??
+        DEFAULT_WS_MAX_BUFFERED_BYTES,
       volatileMaxBufferedBytes:
-        options.ws?.volatileMaxBufferedBytes ?? DEFAULT_WS_VOLATILE_MAX_BUFFERED_BYTES,
+        options.ws?.volatileMaxBufferedBytes ??
+        webuiConfig.ws?.volatileMaxBufferedBytes ??
+        DEFAULT_WS_VOLATILE_MAX_BUFFERED_BYTES,
+      getVolatileMaxBufferedBytes: () =>
+        this.options.ws?.volatileMaxBufferedBytes ??
+        this.serviceCtx.config.getSnapshot().data.webui.ws?.volatileMaxBufferedBytes ??
+        DEFAULT_WS_VOLATILE_MAX_BUFFERED_BYTES,
+      maxPayloadBytes: options.ws?.maxPayloadBytes ?? DEFAULT_WS_MAX_PAYLOAD_BYTES,
       isDirectTls: webuiConfig.tls !== undefined,
       now: this.now,
     })
@@ -604,7 +778,9 @@ export class WebuiServiceImpl extends Service implements WebuiService {
     const host = this.resolvedBoundAddress.host.includes(':')
       ? `[${this.resolvedBoundAddress.host}]`
       : this.resolvedBoundAddress.host
-    return `http://${host}:${String(this.resolvedBoundAddress.port)}`
+    const basePath = this.getNormalizedBasePath()
+    const suffix = basePath === ROOT_BASE_PATH ? '' : basePath
+    return `http://${host}:${String(this.resolvedBoundAddress.port)}${suffix}`
   }
 
   /** Unique server boot epoch identifier included in WS handshakes and manifests. */
@@ -650,7 +826,10 @@ export class WebuiServiceImpl extends Service implements WebuiService {
       const unbindEvents = bindAuthoritativeControlPlaneEvents(
         this.serviceCtx,
         (topic, payload) => this.broadcast(topic, payload),
-        () => this.syncConfigSecretsToRedactor(),
+        () => {
+          this.syncConfigSecretsToRedactor()
+          this.wsGatewayInstance.refreshHeartbeatInterval()
+        },
       )
       const unsubscribeLogs = this.options.logBuffer?.subscribe((entry) => {
         this.broadcast(WsTopic.LOG_TAIL, entry)
@@ -670,6 +849,9 @@ export class WebuiServiceImpl extends Service implements WebuiService {
         unbindEvents()
         for (const disposeRpc of builtinDisposables) {
           disposeRpc()
+        }
+        if (!this.hasNotifiedShutdown) {
+          await this.notifyShutdown('shutting_down', 'webui_dispose')
         }
         await this.stopHttpServer()
         this.mcpAppsRegistry.disposeAll()
@@ -819,6 +1001,36 @@ export class WebuiServiceImpl extends Service implements WebuiService {
   }
 
   /** @inheritdoc */
+  async notifyShutdown(
+    kind: 'shutting_down' | 'restarting',
+    reason: string,
+    options?: WebuiShutdownNoticeOptions,
+  ): Promise<void> {
+    if (this.hasNotifiedShutdown) return
+    this.hasNotifiedShutdown = true
+    const payload: Record<string, unknown> = {
+      kind,
+      reason,
+      timestamp: this.now(),
+      ...(options?.exitCode !== undefined ? { exitCode: options.exitCode } : {}),
+    }
+    this.broadcast(WsTopic.SYSTEM_NOTICE, payload)
+    const flushWaitMs = options?.flushWaitMs ?? SHUTDOWN_NOTICE_FLUSH_WAIT_MS
+    const shouldWaitForFlush =
+      options?.flushWaitMs !== undefined || this.wsGatewayInstance.getStats().connectedClients > 0
+    if (shouldWaitForFlush) {
+      await waitForFlushWindow(flushWaitMs, options?.signal)
+    }
+  }
+
+  /** @inheritdoc */
+  async requestL2Restart(reason: string): Promise<boolean> {
+    if (this.options.onRequestL2Restart === undefined) return false
+    await this.options.onRequestL2Restart(reason)
+    return true
+  }
+
+  /** @inheritdoc */
   getManifest(role: WebuiRole): RpcManifest {
     const methods: RpcManifestEntry[] = []
     for (const spec of this.rpcMethods.values()) {
@@ -846,12 +1058,17 @@ export class WebuiServiceImpl extends Service implements WebuiService {
     }
   }
 
+  private isShuttingDown(): boolean {
+    return this.isDisposing || this.hasNotifiedShutdown
+  }
+
   /** @inheritdoc */
   getHealthSnapshot(): ControlPlaneHealthSnapshot {
+    const isStopping = this.isShuttingDown()
     const services: Record<string, ControlPlaneServiceStatus> = {
       config: 'active',
       loader: 'active',
-      webui: this.isDisposing ? 'unavailable' : 'active',
+      webui: isStopping ? 'unavailable' : 'active',
     }
     for (const key of OPTIONAL_HEALTH_SERVICE_KEYS) {
       services[key] =
@@ -862,7 +1079,7 @@ export class WebuiServiceImpl extends Service implements WebuiService {
       limit: DEFAULT_HEALTH_ENTRIES_LIMIT,
     }).items
     const fibers = countEntryFiberStatuses(entries)
-    const status = this.isDisposing
+    const status = isStopping
       ? 'shutting_down'
       : fibers.failed > 0 || services.db !== 'active'
         ? 'degraded'
@@ -927,50 +1144,96 @@ export class WebuiServiceImpl extends Service implements WebuiService {
   }
 
   private installAllHttpRoutes(): void {
-    this.app.use('*', async (c, next) => {
-      const blocked = guardRawMcpAppsWireUrl(c.env?.incoming?.url)
-      if (blocked !== null) return blocked
-      await next()
-    })
     this.registerHealthAndAuthRoutes()
     this.registerManifestAndRpcRoutes()
     this.registerExtensionAndStaticRoutes()
+    this.app.all('*', (c) => this.dispatchWithBasePath(c))
+  }
+
+  private dispatchWithBasePath(c: WebuiHonoContext): Promise<Response> | Response {
+    const basePath = this.getNormalizedBasePath()
+    const rawIncomingUrl = stripWireBasePath(c.env?.incoming?.url, basePath)
+    const blocked = guardRawMcpAppsWireUrl(rawIncomingUrl)
+    if (blocked !== null) return blocked
+
+    if (basePath === ROOT_BASE_PATH) {
+      return this.routesApp.fetch(c.req.raw, c.env)
+    }
+
+    const pathname = new URL(c.req.url).pathname
+    if (isPrefixMatch(pathname, basePath)) {
+      const rewrittenRequest = buildRewrittenSubRequest(c.req.raw, basePath)
+      const rewrittenEnv =
+        c.env?.incoming !== undefined && rawIncomingUrl !== undefined
+          ? {
+              ...c.env,
+              incoming: Object.create(c.env.incoming, {
+                url: { value: rawIncomingUrl, enumerable: true, configurable: true },
+              }) as IncomingMessage,
+            }
+          : c.env
+      return this.routesApp.fetch(rewrittenRequest, rewrittenEnv)
+    }
+
+    if (pathname === HEALTHZ_PATH || pathname === READYZ_PATH) {
+      return this.routesApp.fetch(c.req.raw, c.env)
+    }
+
+    return c.text('Not Found', WebuiHttpStatus.NOT_FOUND)
   }
 
   private registerHealthAndAuthRoutes(): void {
-    this.app.get('/healthz', (c) => {
+    this.routesApp.get('/healthz', (c) => {
+      if (this.isShuttingDown()) {
+        return c.json({ status: 'shutting_down' }, WebuiHttpStatus.SERVICE_UNAVAILABLE)
+      }
+      return c.json({ status: 'ok' }, WebuiHttpStatus.OK)
+    })
+
+    this.routesApp.get('/readyz', async (c) => {
       const snapshot = this.getHealthSnapshot()
+      const strictParam = c.req.query('strict')?.toLowerCase()
+      const isStrict = strictParam !== undefined && STRICT_QUERY_TRUE_VALUES.has(strictParam)
       const status =
-        snapshot.status === 'shutting_down'
+        snapshot.status === 'shutting_down' || (snapshot.status === 'degraded' && isStrict)
           ? WebuiHttpStatus.SERVICE_UNAVAILABLE
           : WebuiHttpStatus.OK
-      return c.json(snapshot, status)
-    })
-
-    this.app.get('/readyz', (c) => {
-      const snapshot = this.getHealthSnapshot()
-      const status =
-        snapshot.status === 'ok' ? WebuiHttpStatus.OK : WebuiHttpStatus.SERVICE_UNAVAILABLE
-      return c.json(snapshot, status)
-    })
-
-    this.app.get('/api/auth/status', async (c) => {
+      const degradedModulesCount = countDegradedModules(snapshot)
       const principal = await this.authManager.authenticateRequest(c.req.raw.headers)
-      return c.json({
-        authMode: this.authManager.getAuthMode(),
-        isBootstrapPending: this.authManager.isBootstrapPending(),
-        isAuthenticated: principal !== null,
-        principal,
-      })
+      if (principal !== null && isRoleAuthorized(principal.role, RpcAccessLevel.OBSERVER)) {
+        return c.json({ ...snapshot, degradedModulesCount }, status)
+      }
+      return c.json({ status: snapshot.status, degradedModulesCount }, status)
     })
 
-    this.app.post('/api/auth/login', (c) => this.handleLoginRequest(c))
-    this.app.post('/api/auth/logout', (c) => this.handleLogoutRequest(c))
-    this.app.post('/api/auth/setup', (c) => this.handleSetupOwnerRequest(c))
+    this.routesApp.get('/api/auth/status', async (c) => {
+      const requestId = randomUUID()
+      try {
+        const networkCtx = this.resolveHonoNetworkContext(c)
+        this.authManager.assertOriginAndHost(c.req.raw.headers, networkCtx, {
+          method: c.req.method,
+          isWebSocketUpgrade: false,
+          hasSessionCookie: this.authManager.hasSessionCookie(c.req.raw.headers),
+        })
+        const principal = await this.authManager.authenticateRequest(c.req.raw.headers)
+        return c.json({
+          authMode: this.authManager.getAuthMode(),
+          isBootstrapPending: this.authManager.isBootstrapPending(),
+          isAuthenticated: principal !== null,
+          principal,
+        })
+      } catch (error: unknown) {
+        return this.buildErrorJsonResponse(c, error, requestId)
+      }
+    })
+
+    this.routesApp.post('/api/auth/login', (c) => this.handleLoginRequest(c))
+    this.routesApp.post('/api/auth/logout', (c) => this.handleLogoutRequest(c))
+    this.routesApp.post('/api/auth/setup', (c) => this.handleSetupOwnerRequest(c))
   }
 
   private registerManifestAndRpcRoutes(): void {
-    this.app.get('/api/manifest', async (c) => {
+    this.routesApp.get('/api/manifest', async (c) => {
       const requestId = randomUUID()
       try {
         const principal = await this.authenticateAndAuthorize(c, RpcAccessLevel.OBSERVER)
@@ -980,20 +1243,20 @@ export class WebuiServiceImpl extends Service implements WebuiService {
       }
     })
 
-    this.app.post('/api/rpc/:namespace/:method', (c) => this.handleRpcRequest(c))
+    this.routesApp.post('/api/rpc/:namespace/:method', (c) => this.handleRpcRequest(c))
   }
 
   private registerExtensionAndStaticRoutes(): void {
-    this.app.all('/api/ext/*', (c) => this.handleExtRouteRequest(c))
-    this.app.all('/apps/:pluginId', (c) => this.handleMcpAppRequest(c))
-    this.app.all('/apps/:pluginId/*', (c) => this.handleMcpAppRequest(c))
-    this.app.all('/overlay', (c) => this.handlePublicAppRequest(c))
-    this.app.all('/overlay/*', (c) => this.handlePublicAppRequest(c))
-    this.app.all('/public/*', (c) => this.handlePublicAppRequest(c))
-    this.app.all('*', (c) => this.handleSpaFallbackRequest(c))
+    this.routesApp.all('/api/ext/*', (c) => this.handleExtRouteRequest(c))
+    this.routesApp.all('/apps/:pluginId', (c) => this.handleMcpAppRequest(c))
+    this.routesApp.all('/apps/:pluginId/*', (c) => this.handleMcpAppRequest(c))
+    this.routesApp.all('/overlay', (c) => this.handlePublicAppRequest(c))
+    this.routesApp.all('/overlay/*', (c) => this.handlePublicAppRequest(c))
+    this.routesApp.all('/public/*', (c) => this.handlePublicAppRequest(c))
+    this.routesApp.all('*', (c) => this.handleSpaFallbackRequest(c))
   }
 
-  private resolveHonoNetworkContext(c: WebuiHonoContext) {
+  private resolveHonoNetworkContext(c: WebuiHonoContext): ClientNetworkContext {
     const remoteAddress = c.env?.incoming?.socket?.remoteAddress
     const isDirectTls = this.serviceCtx.config.getSnapshot().data.webui.tls !== undefined
     return this.authManager.resolveNetworkContext(c.req.raw.headers, remoteAddress, isDirectTls)
@@ -1002,8 +1265,9 @@ export class WebuiServiceImpl extends Service implements WebuiService {
   private async authenticateAndAuthorize(
     c: WebuiHonoContext,
     requiredAccess: RpcAccessLevel,
+    preResolvedNetworkCtx?: ClientNetworkContext,
   ): Promise<WebuiPrincipal> {
-    const networkCtx = this.resolveHonoNetworkContext(c)
+    const networkCtx = preResolvedNetworkCtx ?? this.resolveHonoNetworkContext(c)
     this.authManager.assertOriginAndHost(c.req.raw.headers, networkCtx, {
       method: c.req.method,
       isWebSocketUpgrade: false,
@@ -1022,16 +1286,28 @@ export class WebuiServiceImpl extends Service implements WebuiService {
     return principal
   }
 
-  private async parseJsonBodyWithLimit(c: WebuiHonoContext): Promise<unknown> {
-    const maxBytes = this.options.maxUploadBytes ?? DEFAULT_MAX_UPLOAD_BYTES
-    const rawBuffer = Buffer.from(await c.req.raw.arrayBuffer())
-    if (rawBuffer.byteLength > maxBytes) {
-      throw createWebuiError({
-        code: WebuiErrorCode.PAYLOAD_TOO_LARGE,
-        message: `Request body exceeds maximum size of ${String(maxBytes)} bytes`,
-        httpStatus: WebuiHttpStatus.PAYLOAD_TOO_LARGE,
-      })
+  private async parseJsonBodyWithLimit(
+    c: WebuiHonoContext,
+    maxBytesOverride?: number,
+  ): Promise<unknown> {
+    const configuredMaxBytes = this.getMaxUploadBytes()
+    const maxBytes =
+      maxBytesOverride !== undefined
+        ? Math.min(maxBytesOverride, configuredMaxBytes)
+        : configuredMaxBytes
+
+    const rawContentLength = c.req.header('content-length')
+    if (rawContentLength !== undefined) {
+      const declaredBytes = Number.parseInt(rawContentLength.trim(), DECIMAL_RADIX)
+      if (Number.isFinite(declaredBytes) && declaredBytes > maxBytes) {
+        await c.req.raw.body?.cancel('Payload exceeds limit').catch(() => undefined)
+        throw createPayloadTooLargeError(maxBytes)
+      }
     }
+
+    const bodyStream = c.req.raw.body
+    if (bodyStream === null) return {}
+    const rawBuffer = await this.readStreamWithinLimit(bodyStream, maxBytes)
     const text = rawBuffer.toString('utf8').trim()
     if (text.length === 0) return {}
     try {
@@ -1046,6 +1322,31 @@ export class WebuiServiceImpl extends Service implements WebuiService {
     }
   }
 
+  private async readStreamWithinLimit(
+    stream: ReadableStream<Uint8Array>,
+    maxBytes: number,
+  ): Promise<Buffer> {
+    const reader = stream.getReader()
+    const chunks: Uint8Array[] = []
+    let totalBytes = 0
+    try {
+      while (true) {
+        const { done, value } = await reader.read()
+        if (done) break
+        if (value === undefined || value.byteLength === 0) continue
+        totalBytes += value.byteLength
+        if (totalBytes > maxBytes) {
+          await reader.cancel('Payload exceeds limit').catch(() => undefined)
+          throw createPayloadTooLargeError(maxBytes)
+        }
+        chunks.push(value)
+      }
+    } finally {
+      reader.releaseLock()
+    }
+    return totalBytes === 0 ? Buffer.alloc(0) : Buffer.concat(chunks, totalBytes)
+  }
+
   private async handleLoginRequest(c: WebuiHonoContext): Promise<Response> {
     const requestId = randomUUID()
     try {
@@ -1055,7 +1356,7 @@ export class WebuiServiceImpl extends Service implements WebuiService {
         isWebSocketUpgrade: false,
         hasSessionCookie: this.authManager.hasSessionCookie(c.req.raw.headers),
       })
-      const rawBody = await this.parseJsonBodyWithLimit(c)
+      const rawBody = await this.parseJsonBodyWithLimit(c, AUTH_BODY_MAX_BYTES)
       const parsed = LoginBodySchema.safeParse(rawBody)
       if (!parsed.success) {
         throw createWebuiError({
@@ -1094,7 +1395,7 @@ export class WebuiServiceImpl extends Service implements WebuiService {
     const requestId = randomUUID()
     try {
       await this.authenticateAndAuthorize(c, RpcAccessLevel.OWNER)
-      const rawBody = await this.parseJsonBodyWithLimit(c)
+      const rawBody = await this.parseJsonBodyWithLimit(c, AUTH_BODY_MAX_BYTES)
       const parsed = SetupOwnerBodySchema.safeParse(rawBody)
       if (!parsed.success) {
         throw createWebuiError({
@@ -1118,6 +1419,10 @@ export class WebuiServiceImpl extends Service implements WebuiService {
   private async handleRpcRequest(c: WebuiHonoContext): Promise<Response> {
     const requestId = randomUUID()
     try {
+      const networkCtx = this.resolveHonoNetworkContext(c)
+      // Authenticate before checking route existence so unauthenticated callers cannot enumerate RPC names.
+      const principal = await this.authenticateAndAuthorize(c, RpcAccessLevel.OBSERVER, networkCtx)
+
       const routeKey = `${c.req.param('namespace')}/${c.req.param('method')}`
       const spec = this.rpcMethods.get(routeKey)
       if (spec === undefined) {
@@ -1128,8 +1433,7 @@ export class WebuiServiceImpl extends Service implements WebuiService {
         })
       }
 
-      const networkCtx = this.resolveHonoNetworkContext(c)
-      const principal = await this.authenticateAndAuthorize(c, spec.access)
+      this.authManager.assertAuthorized(principal, spec.access)
       const rawBody = await this.parseJsonBodyWithLimit(c)
       const redactedResult = await this.executeValidatedRpc(spec, routeKey, rawBody, {
         principal,
@@ -1262,12 +1566,19 @@ export class WebuiServiceImpl extends Service implements WebuiService {
       return c.text('Not Found', WebuiHttpStatus.NOT_FOUND)
     }
 
+    const basePath = this.getNormalizedBasePath()
     const requestedPath = pathname === '/' ? `/${DEFAULT_SPA_ENTRY_HTML}` : pathname
     const safeAssetPath = resolveSafeStaticAssetPath(this.resolvedClientDistDir, requestedPath)
     if (safeAssetPath !== null) {
       const assetBytes = await readStaticFileIfRegular(safeAssetPath)
       if (assetBytes !== null) {
-        return new Response(new Uint8Array(assetBytes), {
+        const isEntryHtml =
+          path.basename(safeAssetPath).toLowerCase() === DEFAULT_SPA_ENTRY_HTML &&
+          path.dirname(safeAssetPath) === path.resolve(this.resolvedClientDistDir)
+        const responseBytes = isEntryHtml
+          ? injectBasePathIntoHtml(assetBytes, basePath)
+          : new Uint8Array(assetBytes)
+        return new Response(responseBytes, {
           status: WebuiHttpStatus.OK,
           headers: {
             'Content-Type': resolveMimeType(safeAssetPath),
@@ -1284,7 +1595,7 @@ export class WebuiServiceImpl extends Service implements WebuiService {
         path.join(this.resolvedClientDistDir, DEFAULT_SPA_ENTRY_HTML),
       )
       if (indexBytes !== null) {
-        return new Response(new Uint8Array(indexBytes), {
+        return new Response(injectBasePathIntoHtml(indexBytes, basePath), {
           status: WebuiHttpStatus.OK,
           headers: {
             'Content-Type': 'text/html; charset=utf-8',
@@ -1329,6 +1640,19 @@ export class WebuiServiceImpl extends Service implements WebuiService {
     this.resolvedBoundAddress = Object.freeze({ host, port: boundPort })
     this.authManager.setBoundHost(host)
     this.wsGatewayInstance.startHeartbeat()
+
+    const effectiveAllowedOrigins =
+      this.options.allowedOrigins ??
+      this.serviceCtx.config.getSnapshot().data.webui.allowedOrigins ??
+      []
+    if (isWildcardBindHost(host) && effectiveAllowedOrigins.length === 0) {
+      this.serviceCtx
+        .logger(WEBUI_LOGGER_SCOPE)
+        .warn(
+          { host },
+          'WebUI is bound to a wildcard address without webui.allowedOrigins; only loopback Host headers are allowed until allowedOrigins is configured',
+        )
+    }
   }
 
   private async stopHttpServer(): Promise<void> {
@@ -1357,11 +1681,18 @@ export class WebuiServiceImpl extends Service implements WebuiService {
     socket: Duplex,
     head: Buffer,
   ): Promise<void> {
-    let pathname: string
+    let rawPathname: string
     try {
-      pathname = new URL(request.url ?? '/', 'http://127.0.0.1').pathname
+      rawPathname = new URL(request.url ?? '/', 'http://127.0.0.1').pathname
     } catch {
       socket.write(BAD_UPGRADE_REQUEST_RESPONSE)
+      socket.destroy()
+      return
+    }
+
+    const pathname = this.stripConfiguredBasePath(rawPathname)
+    if (pathname === null) {
+      socket.write(PUBLIC_SOCKET_CLOSE_RESPONSE)
       socket.destroy()
       return
     }

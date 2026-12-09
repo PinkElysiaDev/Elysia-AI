@@ -196,6 +196,12 @@ describe('WebuiAuthManager & Control Plane Security Boundaries', () => {
     expect(setupRes.status).toBe(200)
     expect(harness.webui.auth.isBootstrapPending()).toBe(false)
 
+    // Existing 7-day bootstrap_owner cookie must immediately become 401 once owner is created.
+    const staleBootstrapCookieRes = await fetch(`${harness.baseUrl}/api/manifest`, {
+      headers: { Cookie: cookiePair },
+    })
+    expect(staleBootstrapCookieRes.status).toBe(401)
+
     // Bootstrap token must now be rejected.
     const staleBootstrapRes = await fetch(`${harness.baseUrl}/api/auth/login`, {
       method: 'POST',
@@ -334,7 +340,7 @@ describe('WebuiAuthManager & Control Plane Security Boundaries', () => {
     })
     expect(allowedOriginRes.status).toBe(200)
 
-    // DNS rebinding Host check rejects unknown Host directly on Hono app.
+    // DNS rebinding Host check rejects unknown Host directly on Hono app (both RPC and /api/auth/status).
     const dnsRebindRes = await harness.webui.honoApp.fetch(
       new Request('http://attacker.evil:5140/api/rpc/system/health', {
         method: 'POST',
@@ -343,6 +349,14 @@ describe('WebuiAuthManager & Control Plane Security Boundaries', () => {
       }),
     )
     expect(dnsRebindRes.status).toBe(403)
+
+    const statusDnsRebindRes = await harness.webui.honoApp.fetch(
+      new Request('http://attacker.evil:5140/api/auth/status', {
+        method: 'GET',
+        headers: { Host: 'attacker.evil:5140' },
+      }),
+    )
+    expect(statusDnsRebindRes.status).toBe(403)
 
     // Trusted proxy CIDR matching and spoofing defense.
     expect(isIpInTrustedProxies('127.0.0.1', ['127.0.0.1/32'])).toBe(true)

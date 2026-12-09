@@ -480,15 +480,26 @@ async function assertDegradedSafeModeEndpoints(
 ): Promise<void> {
   const healthzResp = await fetch(`${baseUrl}/healthz`)
   expect(healthzResp.status).toBe(HTTP_STATUS_OK)
-  const healthzJson = (await healthzResp.json()) as ControlPlaneHealthSnapshot
-  expect(healthzJson.services.webui).toBe('active')
-  expect(healthzJson.services.db).toBe('unavailable')
-  expect(healthzJson.status).toBe('degraded')
+  const healthzJson = (await healthzResp.json()) as Readonly<Record<string, unknown>>
+  expect(healthzJson).toEqual({ status: 'ok' })
 
-  const readyzResp = await fetch(`${baseUrl}/readyz`)
-  expect(readyzResp.status).toBe(HTTP_STATUS_SERVICE_UNAVAILABLE)
-  const readyzJson = (await readyzResp.json()) as ControlPlaneHealthSnapshot
-  expect(readyzJson.status).toBe('degraded')
+  const anonReadyzResp = await fetch(`${baseUrl}/readyz`)
+  expect(anonReadyzResp.status).toBe(HTTP_STATUS_OK)
+  const anonReadyzJson = (await anonReadyzResp.json()) as Readonly<Record<string, unknown>>
+  expect(anonReadyzJson.status).toBe('degraded')
+  expect(anonReadyzJson).not.toHaveProperty('services')
+
+  const strictReadyzResp = await fetch(`${baseUrl}/readyz?strict=1`)
+  expect(strictReadyzResp.status).toBe(HTTP_STATUS_SERVICE_UNAVAILABLE)
+
+  const authedReadyzResp = await fetch(`${baseUrl}/readyz`, {
+    headers: { Cookie: ownerCookie },
+  })
+  expect(authedReadyzResp.status).toBe(HTTP_STATUS_OK)
+  const authedReadyzJson = (await authedReadyzResp.json()) as ControlPlaneHealthSnapshot
+  expect(authedReadyzJson.status).toBe('degraded')
+  expect(authedReadyzJson.services.webui).toBe('active')
+  expect(authedReadyzJson.services.db).toBe('unavailable')
 
   const logsResult = requireRpcResult(
     await callRpc<DiagnosticsLogsOutput>(baseUrl, ownerCookie, 'diagnostics', 'logs'),
@@ -803,7 +814,9 @@ describe('Step 3 [M3] Control Plane Integration Tests (IT-04, IT-05, Security & 
     expect(runtime.db).toBeDefined()
     expect(runtime.filters).toBeDefined()
 
-    const readyzAfterResp = await fetch(`${baseUrl}/readyz`)
+    const readyzAfterResp = await fetch(`${baseUrl}/readyz?strict=1`, {
+      headers: { Cookie: ownerCookie },
+    })
     expect(readyzAfterResp.status).toBe(HTTP_STATUS_OK)
     const readyzAfterJson = (await readyzAfterResp.json()) as ControlPlaneHealthSnapshot
     expect(readyzAfterJson.status).toBe('ok')

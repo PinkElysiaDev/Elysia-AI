@@ -40,7 +40,6 @@ import {
   type ShutdownReport,
   type StartupStage,
   shutdownKernel,
-  sleepWithAbort,
   VALUE_REDACTED_MARKER,
 } from '@elysia-ai/kernel'
 import { ProtocolService } from '@elysia-ai/protocol'
@@ -61,7 +60,7 @@ import {
   type SchedulerService,
   SchedulerServiceImpl,
 } from '@elysia-ai/runtime'
-import { WebuiServiceImpl, type WebuiServiceOptions, WsTopic } from '@elysia-ai/webui'
+import { WebuiServiceImpl, type WebuiServiceOptions } from '@elysia-ai/webui'
 import { DEFAULT_CONFIG_FILENAME } from './commands/init.ts'
 import {
   type CliOutputOptions,
@@ -103,7 +102,8 @@ const PROCESS_MESSAGE_EVENT = 'message' as const
 const PROCESS_UNCAUGHT_EXCEPTION_EVENT = 'uncaughtException' as const
 const PROCESS_UNHANDLED_REJECTION_EVENT = 'unhandledRejection' as const
 const FATAL_EXIT_FORCE_TIMEOUT_MS = 3_000
-const SHUTDOWN_NOTICE_FLUSH_MS = 30
+const L2_RESTART_DEFER_MS = 20
+const DEFAULT_L2_RESTART_REASON = 'L2 configuration reload'
 const SHUTDOWN_NOTICE_KIND_RESTARTING = 'restarting' as const
 const SHUTDOWN_NOTICE_KIND_SHUTTING_DOWN = 'shutting_down' as const
 const SHUTDOWN_DRAIN_CANCEL_REASON = 'graceful_shutdown_drain'
@@ -177,8 +177,8 @@ export interface WorkerBootstrapOptions {
   readonly shouldWatchConfig?: boolean
   /** Optional stage transition observer. */
   readonly onStageTransition?: (stage: StartupStage) => void
-  /** Optional callback invoked when an L2 config change requests controlled reload (`51`). */
-  readonly onControlledReloadRequested?: () => Promise<void> | void
+  /** Optional callback invoked when an L2 config change or WebUI operator requests controlled reload (`51`). */
+  readonly onControlledReloadRequested?: (reason?: string) => Promise<void> | void
 }
 
 /**
@@ -486,6 +486,7 @@ async function mountDefaultControlPlane(
   kernel: KernelHandle,
   rootDir: string,
   options: WorkerBootstrapOptions | undefined,
+  onRequestL2Restart: (reason?: string) => Promise<void>,
 ): Promise<void> {
   const shouldMountWebui =
     options?.isWebuiEnabled ?? kernel.root.config.getSnapshot().data.webui.enabled
@@ -499,6 +500,17 @@ async function mountDefaultControlPlane(
     clientDistDir: resolveWebuiClientDistDir(options?.webuiClientDistDir),
     logBuffer: kernel.logBuffer,
     redactor: kernel.redactor,
+    onRequestL2Restart: (reason: string) => {
+      // Defer slightly so an in-flight HTTP RPC response can flush before shutdown tears down sockets.
+      const timer = setTimeout(() => {
+        void onRequestL2Restart(reason).catch((error: unknown) => {
+          kernel.root
+            .logger(WORKER_LOGGER_SCOPE)
+            .error({ err: error, reason }, 'failed to execute requested L2 restart')
+        })
+      }, L2_RESTART_DEFER_MS)
+      timer.unref?.()
+    },
   }
   const fiber = kernel.mountRootChild(
     RootChildGroup.CONTROL_PLANE,
@@ -1199,7 +1211,7 @@ async function broadcastShutdownNotice(
   },
 ): Promise<boolean> {
   const webui = readOptionalService<WebuiServiceImpl>(kernel, WEBUI_SERVICE_KEY)
-  if (webui === undefined || typeof webui.broadcast !== 'function') {
+  if (webui === undefined || typeof webui.notifyShutdown !== 'function') {
     return false
   }
   const kind =
@@ -1207,20 +1219,15 @@ async function broadcastShutdownNotice(
       ? SHUTDOWN_NOTICE_KIND_RESTARTING
       : SHUTDOWN_NOTICE_KIND_SHUTTING_DOWN
   try {
-    webui.broadcast(WsTopic.SYSTEM_NOTICE, {
-      kind,
-      reason: params.reason,
+    await webui.notifyShutdown(kind, params.reason, {
       exitCode: params.exitCode,
-      timestamp: Date.now(),
+      signal: params.signal,
     })
   } catch (error: unknown) {
     kernel.root
       .logger(WORKER_LOGGER_SCOPE)
       .warn({ err: error, kind, reason: params.reason }, 'failed to broadcast shutdown notice')
     return false
-  }
-  if (!params.signal.aborted) {
-    await sleepWithAbort(SHUTDOWN_NOTICE_FLUSH_MS, params.signal).catch(() => undefined)
   }
   return true
 }
@@ -1464,11 +1471,14 @@ async function ensureDatabaseAvailableOrThrow(
 function createL2RestartHandler(
   getActiveKernel: () => KernelHandle | null,
   drainState: WorkerDrainState,
-  onControlledReloadRequested: (() => Promise<void> | void) | undefined,
-): () => Promise<void> {
-  return async (): Promise<void> => {
+  onControlledReloadRequested: ((reason?: string) => Promise<void> | void) | undefined,
+): (reason?: string) => Promise<void> {
+  let hasTriggeredReload = false
+  return async (reason?: string): Promise<void> => {
+    if (hasTriggeredReload) return
+    hasTriggeredReload = true
     if (onControlledReloadRequested !== undefined) {
-      await onControlledReloadRequested()
+      await onControlledReloadRequested(reason)
       return
     }
     const activeKernel = getActiveKernel()
@@ -1508,25 +1518,33 @@ function createDefaultBusinessCoreEnsurer(
   }
 }
 
-function createBootstrapPhaseHooks(
-  rootDir: string,
-  options: WorkerBootstrapOptions | undefined,
-  setActiveKernel: (kernel: KernelHandle) => void,
-  dbCoordinator: {
+interface BootstrapPhaseHooksParams {
+  readonly rootDir: string
+  readonly options: WorkerBootstrapOptions | undefined
+  readonly setActiveKernel: (kernel: KernelHandle) => void
+  readonly dbCoordinator: {
     readonly mount: (kernel: KernelHandle) => Promise<void>
-  },
-  ensureBusinessCore: (kernel: KernelHandle) => Promise<void>,
-) {
+  }
+  readonly ensureBusinessCore: (kernel: KernelHandle) => Promise<void>
+  readonly onRequestL2Restart: (reason?: string) => Promise<void>
+}
+
+function createBootstrapPhaseHooks(params: BootstrapPhaseHooksParams) {
   return {
     mountControlPlane: async (kernel: KernelHandle): Promise<void> => {
-      setActiveKernel(kernel)
-      await mountDefaultControlPlane(kernel, rootDir, options)
-      await options?.mountControlPlane?.(kernel)
+      params.setActiveKernel(kernel)
+      await mountDefaultControlPlane(
+        kernel,
+        params.rootDir,
+        params.options,
+        params.onRequestL2Restart,
+      )
+      await params.options?.mountControlPlane?.(kernel)
     },
-    mountDatabase: dbCoordinator.mount,
+    mountDatabase: params.dbCoordinator.mount,
     mountBusinessCore: async (kernel: KernelHandle): Promise<void> => {
-      await ensureBusinessCore(kernel)
-      await options?.mountBusinessCore?.(kernel)
+      await params.ensureBusinessCore(kernel)
+      await params.options?.mountBusinessCore?.(kernel)
     },
   }
 }
@@ -1551,15 +1569,21 @@ export async function startWorkerBootstrap(
   const setActiveKernel = (kernel: KernelHandle): void => {
     activeKernel = kernel
   }
+  const handleL2Restart = createL2RestartHandler(
+    () => activeKernel,
+    drainState,
+    options?.onControlledReloadRequested,
+  )
   const ensureBusinessCore = createDefaultBusinessCoreEnsurer(rootDir, drainState)
   const dbCoordinator = createDatabaseCoordinator(rootDir, setActiveKernel, ensureBusinessCore)
-  const phaseHooks = createBootstrapPhaseHooks(
+  const phaseHooks = createBootstrapPhaseHooks({
     rootDir,
     options,
     setActiveKernel,
     dbCoordinator,
     ensureBusinessCore,
-  )
+    onRequestL2Restart: handleL2Restart,
+  })
 
   const bootstrap = await bootstrapKernel({
     kernelOptions: {
@@ -1576,11 +1600,7 @@ export async function startWorkerBootstrap(
       onDatabaseReloadRequested: async () => {
         if (activeKernel !== null) await dbCoordinator.reload(activeKernel)
       },
-      onL2RestartRequested: createL2RestartHandler(
-        () => activeKernel,
-        drainState,
-        options?.onControlledReloadRequested,
-      ),
+      onL2RestartRequested: () => handleL2Restart(DEFAULT_L2_RESTART_REASON),
     },
     ...phaseHooks,
     auditGraceMs: options?.auditGraceMs,
@@ -1842,9 +1862,9 @@ async function startWorkerForProcess(
       mountControlPlane: (kernel) => {
         callbacks.onKernelObserved(kernel)
       },
-      onControlledReloadRequested: async () => {
+      onControlledReloadRequested: async (reason?: string) => {
         if (runtime !== undefined) {
-          await callbacks.onControlledReload(runtime, 'L2 configuration reload')
+          await callbacks.onControlledReload(runtime, reason ?? DEFAULT_L2_RESTART_REASON)
         }
       },
     })
