@@ -17,6 +17,7 @@ import {
   type HeartbeatTimeoutSnapshot,
   ProcessSupervisor,
   runSupervisor,
+  type StartupTimeoutSnapshot,
   SupervisorState,
   type WorkerExitSnapshot,
 } from '../src/supervisor.ts'
@@ -36,6 +37,14 @@ const DEFAULT_BREAKER_WINDOW_MS = 60_000
 const REQUIRED_MISSED_HEARTBEATS = 3
 const EXPECTED_RELOAD_SPAWN_COUNT = 3
 const MAX_CONTROLLED_RELOAD_GAP_MS = 500
+const RUNTIME_CRASH_EXIT_CODE = 2
+const SLOW_STARTUP_HEARTBEAT_MS = 50
+const SLOW_STARTUP_READY_DELAY_MS = 260
+const SLOW_STARTUP_GRACE_MS = 2_000
+const SHORT_STARTUP_TIMEOUT_MS = 180
+const READY_HEARTBEAT_HOLD_CYCLES = 2
+const EXPECTED_RECOVERY_SPAWN_COUNT = 2
+const SUBPROCESS_TEST_TIMEOUT_MS = 15_000
 const ZERO_GRACE_MS = 0
 const EPHEMERAL_PORT = 0
 
@@ -153,18 +162,52 @@ setTimeout(() => process.exit(1), 15)
     expect(fatalStderr.join('\n')).toContain('CONFIG_SYNTAX_ERROR')
   })
 
-  it('restarts immediately with zero backoff on exit code 51 and resets crash backoff counters', async () => {
+  it('stops immediately without restarting on exit code 1 even when no fatal summary IPC is sent', async () => {
     const tempDir = await createTempDir()
-    const counterPath = path.join(tempDir, 'runs.txt')
-    const reloadScript = await writeFixtureWorkerScript(
+    const rawExitOneScript = await writeFixtureWorkerScript(
       tempDir,
-      'reload-51.mjs',
-      `import fs from 'node:fs'
+      'raw-fatal-1.mjs',
+      'process.exit(1)\n',
+    )
+    const stderrLines: string[] = []
+    const breakerEvents: CircuitBreakerSnapshot[] = []
+
+    const supervisor = new ProcessSupervisor({
+      entryScript: rawExitOneScript,
+      stdio: 'pipe',
+      heartbeatIntervalMs: 0,
+      backoffBaseMs: FAST_BACKOFF_BASE_MS,
+      backoffMaxMs: FAST_BACKOFF_MAX_MS,
+      crashWindowMs: DEFAULT_BREAKER_WINDOW_MS,
+      maxCrashesInWindow: DEFAULT_BREAKER_LIMIT,
+      shouldAttachProcessSignals: false,
+      writeStdout: () => {},
+      writeStderr: (line) => stderrLines.push(line),
+      onCircuitBreakerOpen: (snapshot) => {
+        breakerEvents.push(snapshot)
+      },
+    })
+
+    expect(await supervisor.run()).toBe(ExitCode.FATAL_STARTUP)
+    expect(supervisor.spawnCount).toBe(1)
+    expect(breakerEvents).toHaveLength(0)
+    expect(stderrLines.join('\n')).toContain(String(ExitCode.FATAL_STARTUP))
+  })
+
+  it(
+    'restarts immediately with zero backoff on exit code 51 and resets crash backoff counters',
+    async () => {
+      const tempDir = await createTempDir()
+      const counterPath = path.join(tempDir, 'runs.txt')
+      const reloadScript = await writeFixtureWorkerScript(
+        tempDir,
+        'reload-51.mjs',
+        `import fs from 'node:fs'
 const counterFile = ${JSON.stringify(counterPath)}
 const currentRun = (fs.existsSync(counterFile) ? Number(fs.readFileSync(counterFile, 'utf8')) : 0) + 1
 fs.writeFileSync(counterFile, String(currentRun))
 if (currentRun === 1) {
-  process.exit(1)
+  process.exit(${String(RUNTIME_CRASH_EXIT_CODE)})
 }
 process.send?.({ type: 'worker:ready', pid: process.pid, webuiUrl: null, bootMs: 1, degradedServices: [] })
 if (currentRun === 2) {
@@ -174,79 +217,240 @@ if (currentRun === 2) {
   setTimeout(() => process.exit(0), 15)
 }
 `,
-    )
+      )
 
-    let exit51AtMs = 0
-    let spawn3AtMs = 0
-    const exitCodes: Array<number | null> = []
+      let exit51AtMs = 0
+      let spawn3AtMs = 0
+      const exitCodes: Array<number | null> = []
 
-    const supervisor = new ProcessSupervisor({
-      entryScript: reloadScript,
-      stdio: 'pipe',
-      heartbeatIntervalMs: 0,
-      backoffBaseMs: FAST_BACKOFF_BASE_MS,
-      backoffMaxMs: FAST_BACKOFF_MAX_MS,
-      shouldAttachProcessSignals: false,
-      writeStdout: () => {},
-      writeStderr: () => {},
-      onWorkerExit: (snapshot) => {
-        exitCodes.push(snapshot.code)
-        if (snapshot.code === ExitCode.CONTROLLED_RELOAD) {
-          exit51AtMs = Date.now()
-        }
-      },
-      onWorkerSpawned: ({ spawnCount }) => {
-        if (spawnCount === EXPECTED_RELOAD_SPAWN_COUNT) {
-          spawn3AtMs = Date.now()
-        }
-      },
-    })
+      const supervisor = new ProcessSupervisor({
+        entryScript: reloadScript,
+        stdio: 'pipe',
+        heartbeatIntervalMs: 0,
+        backoffBaseMs: FAST_BACKOFF_BASE_MS,
+        backoffMaxMs: FAST_BACKOFF_MAX_MS,
+        shouldAttachProcessSignals: false,
+        writeStdout: () => {},
+        writeStderr: () => {},
+        onWorkerExit: (snapshot) => {
+          exitCodes.push(snapshot.code)
+          if (snapshot.code === ExitCode.CONTROLLED_RELOAD) {
+            exit51AtMs = Date.now()
+          }
+        },
+        onWorkerSpawned: ({ spawnCount }) => {
+          if (spawnCount === EXPECTED_RELOAD_SPAWN_COUNT) {
+            spawn3AtMs = Date.now()
+          }
+        },
+      })
 
-    const finalCode = await supervisor.run()
-    expect(finalCode).toBe(ExitCode.OK)
-    expect(supervisor.spawnCount).toBe(EXPECTED_RELOAD_SPAWN_COUNT)
-    expect(exitCodes).toEqual([ExitCode.FATAL_STARTUP, ExitCode.CONTROLLED_RELOAD, ExitCode.OK])
-    expect(spawn3AtMs - exit51AtMs).toBeLessThan(MAX_CONTROLLED_RELOAD_GAP_MS)
+      const finalCode = await supervisor.run()
+      expect(finalCode).toBe(ExitCode.OK)
+      expect(supervisor.spawnCount).toBe(EXPECTED_RELOAD_SPAWN_COUNT)
+      expect(exitCodes).toEqual([RUNTIME_CRASH_EXIT_CODE, ExitCode.CONTROLLED_RELOAD, ExitCode.OK])
+      expect(spawn3AtMs - exit51AtMs).toBeLessThan(MAX_CONTROLLED_RELOAD_GAP_MS)
+    },
+    SUBPROCESS_TEST_TIMEOUT_MS,
+  )
+
+  it(
+    'opens the crash circuit breaker after 5 unexpected runtime crashes inside the rolling window and exits 1',
+    async () => {
+      const tempDir = await createTempDir()
+      const crashingScript = await writeFixtureWorkerScript(
+        tempDir,
+        'crash-loop.mjs',
+        `process.exit(${String(RUNTIME_CRASH_EXIT_CODE)})\n`,
+      )
+
+      const breakerEvents: CircuitBreakerSnapshot[] = []
+      const exitCode = await runSupervisor({
+        entryScript: crashingScript,
+        stdio: 'pipe',
+        heartbeatIntervalMs: 0,
+        backoffBaseMs: FAST_BACKOFF_BASE_MS,
+        backoffMaxMs: FAST_BACKOFF_MAX_MS,
+        crashWindowMs: DEFAULT_BREAKER_WINDOW_MS,
+        maxCrashesInWindow: DEFAULT_BREAKER_LIMIT,
+        shouldAttachProcessSignals: false,
+        writeStdout: () => {},
+        writeStderr: () => {},
+        onCircuitBreakerOpen: (snapshot) => {
+          breakerEvents.push(snapshot)
+        },
+      })
+
+      expect(exitCode).toBe(ExitCode.FATAL_STARTUP)
+      expect(breakerEvents).toEqual([
+        { crashesInWindow: DEFAULT_BREAKER_LIMIT, windowMs: DEFAULT_BREAKER_WINDOW_MS },
+      ])
+    },
+    SUBPROCESS_TEST_TIMEOUT_MS,
+  )
+
+  it(
+    'grants startupTimeoutMs grace before starting heartbeat checks and reaps only when startupTimeoutMs expires',
+    async () => {
+      const tempDir = await createTempDir()
+      const pingBeforeReadyMarker = path.join(tempDir, 'ping-before-ready.txt')
+      const slowStartScript = await writeFixtureWorkerScript(
+        tempDir,
+        'slow-start-worker.mjs',
+        `import fs from 'node:fs'
+let isReadySent = false
+process.on('message', (msg) => {
+  if (msg?.type === 'supervisor:ping') {
+    if (!isReadySent) {
+      fs.writeFileSync(${JSON.stringify(pingBeforeReadyMarker)}, 'unexpected-ping', 'utf8')
+    }
+    process.send?.({ type: 'worker:pong', ts: msg.ts, eventLoopLagMs: 1, rssBytes: process.memoryUsage().rss })
+  } else if (msg?.type === 'supervisor:shutdown') {
+    process.exit(0)
+  }
+})
+setTimeout(() => {
+  isReadySent = true
+  process.send?.({ type: 'worker:ready', pid: process.pid, webuiUrl: null, bootMs: ${String(SLOW_STARTUP_READY_DELAY_MS)}, degradedServices: [] })
+}, ${String(SLOW_STARTUP_READY_DELAY_MS)})
+setInterval(() => {}, 10_000)
+`,
+      )
+
+      const slowHeartbeatTimeouts: HeartbeatTimeoutSnapshot[] = []
+      const slowStartupTimeouts: StartupTimeoutSnapshot[] = []
+      let slowSupervisor!: ProcessSupervisor
+
+      slowSupervisor = new ProcessSupervisor({
+        entryScript: slowStartScript,
+        stdio: 'pipe',
+        startupTimeoutMs: SLOW_STARTUP_GRACE_MS,
+        heartbeatIntervalMs: SLOW_STARTUP_HEARTBEAT_MS,
+        maxMissedHeartbeats: REQUIRED_MISSED_HEARTBEATS,
+        shutdownTimeoutMs: FAST_SHUTDOWN_TIMEOUT_MS,
+        shouldAttachProcessSignals: false,
+        writeStdout: () => {},
+        writeStderr: () => {},
+        onHeartbeatTimeout: (snapshot) => slowHeartbeatTimeouts.push(snapshot),
+        onStartupTimeout: (snapshot) => slowStartupTimeouts.push(snapshot),
+        onWorkerReady: () => {
+          setTimeout(() => {
+            void slowSupervisor.shutdown('SIGTERM')
+          }, SLOW_STARTUP_HEARTBEAT_MS * READY_HEARTBEAT_HOLD_CYCLES)
+        },
+      })
+
+      expect(await slowSupervisor.run()).toBe(ExitCode.OK)
+      expect(slowSupervisor.spawnCount).toBe(1)
+      expect(slowHeartbeatTimeouts).toHaveLength(0)
+      expect(slowStartupTimeouts).toHaveLength(0)
+      await expect(fs.access(pingBeforeReadyMarker)).rejects.toThrow()
+
+      // Worker that never emits worker:ready is reaped once startupTimeoutMs expires and replaced.
+      const stuckCounterPath = path.join(tempDir, 'stuck-runs.txt')
+      const stuckStartupScript = await writeFixtureWorkerScript(
+        tempDir,
+        'stuck-startup-worker.mjs',
+        `import fs from 'node:fs'
+const counterFile = ${JSON.stringify(stuckCounterPath)}
+const runNum = (fs.existsSync(counterFile) ? Number(fs.readFileSync(counterFile, 'utf8')) : 0) + 1
+fs.writeFileSync(counterFile, String(runNum))
+if (runNum >= 2) {
+  process.send?.({ type: 'worker:ready', pid: process.pid, webuiUrl: null, bootMs: 2, degradedServices: [] })
+  process.on('message', (msg) => {
+    if (msg?.type === 'supervisor:shutdown') {
+      process.exit(0)
+    }
   })
+}
+setInterval(() => {}, 10_000)
+`,
+      )
 
-  it('opens the crash circuit breaker after 5 crashes inside the rolling window and exits 1', async () => {
-    const tempDir = await createTempDir()
-    const crashingScript = await writeFixtureWorkerScript(
-      tempDir,
-      'crash-loop.mjs',
-      'process.exit(1)\n',
-    )
+      const startupTimeouts: StartupTimeoutSnapshot[] = []
+      const heartbeatTimeouts: HeartbeatTimeoutSnapshot[] = []
+      const exitSnapshots: WorkerExitSnapshot[] = []
+      let stuckSupervisor!: ProcessSupervisor
 
-    const breakerEvents: CircuitBreakerSnapshot[] = []
-    const exitCode = await runSupervisor({
-      entryScript: crashingScript,
-      stdio: 'pipe',
-      heartbeatIntervalMs: 0,
-      backoffBaseMs: FAST_BACKOFF_BASE_MS,
-      backoffMaxMs: FAST_BACKOFF_MAX_MS,
-      crashWindowMs: DEFAULT_BREAKER_WINDOW_MS,
-      maxCrashesInWindow: DEFAULT_BREAKER_LIMIT,
-      shouldAttachProcessSignals: false,
-      writeStdout: () => {},
-      writeStderr: () => {},
-      onCircuitBreakerOpen: (snapshot) => {
-        breakerEvents.push(snapshot)
-      },
-    })
+      stuckSupervisor = new ProcessSupervisor({
+        entryScript: stuckStartupScript,
+        stdio: 'pipe',
+        startupTimeoutMs: SHORT_STARTUP_TIMEOUT_MS,
+        heartbeatIntervalMs: SLOW_STARTUP_HEARTBEAT_MS,
+        maxMissedHeartbeats: REQUIRED_MISSED_HEARTBEATS,
+        forceKillGraceMs: FAST_FORCE_KILL_GRACE_MS,
+        backoffBaseMs: FAST_BACKOFF_BASE_MS,
+        shutdownTimeoutMs: FAST_SHUTDOWN_TIMEOUT_MS,
+        shouldAttachProcessSignals: false,
+        writeStdout: () => {},
+        writeStderr: () => {},
+        onStartupTimeout: (snapshot) => startupTimeouts.push(snapshot),
+        onHeartbeatTimeout: (snapshot) => heartbeatTimeouts.push(snapshot),
+        onWorkerExit: (snapshot) => exitSnapshots.push(snapshot),
+        onWorkerReady: () => {
+          void stuckSupervisor.shutdown('SIGTERM')
+        },
+      })
 
-    expect(exitCode).toBe(ExitCode.FATAL_STARTUP)
-    expect(breakerEvents).toEqual([
-      { crashesInWindow: DEFAULT_BREAKER_LIMIT, windowMs: DEFAULT_BREAKER_WINDOW_MS },
-    ])
-  })
+      expect(await stuckSupervisor.run()).toBe(ExitCode.OK)
+      expect(stuckSupervisor.spawnCount).toBe(EXPECTED_RECOVERY_SPAWN_COUNT)
+      expect(startupTimeouts).toHaveLength(1)
+      expect(startupTimeouts[0]?.timeoutMs).toBe(SHORT_STARTUP_TIMEOUT_MS)
+      expect(heartbeatTimeouts).toHaveLength(0)
+      expect(exitSnapshots[0]?.isReapedForStartupTimeout).toBe(true)
+      expect(exitSnapshots[0]?.isReapedForHeartbeatTimeout).toBe(false)
+      expect(exitSnapshots[1]?.code).toBe(ExitCode.OK)
+    },
+    SUBPROCESS_TEST_TIMEOUT_MS,
+  )
 
-  it('reaps an unresponsive Worker after 3 missed IPC heartbeats and restarts a healthy replacement', async () => {
-    const tempDir = await createTempDir()
-    const counterPath = path.join(tempDir, 'hb-runs.txt')
-    const heartbeatScript = await writeFixtureWorkerScript(
-      tempDir,
-      'heartbeat-worker.mjs',
-      `import fs from 'node:fs'
+  it(
+    'returns exit code 0 without restarting when Worker exits with 51 during DRAINING shutdown',
+    async () => {
+      const tempDir = await createTempDir()
+      const drainExit51Script = await writeFixtureWorkerScript(
+        tempDir,
+        'drain-exit-51.mjs',
+        `process.send?.({ type: 'worker:ready', pid: process.pid, webuiUrl: null, bootMs: 1, degradedServices: [] })
+process.on('message', (msg) => {
+  if (msg?.type === 'supervisor:shutdown') {
+    process.exit(51)
+  }
+})
+setInterval(() => {}, 10_000)
+`,
+      )
+
+      let supervisor!: ProcessSupervisor
+      supervisor = new ProcessSupervisor({
+        entryScript: drainExit51Script,
+        stdio: 'pipe',
+        heartbeatIntervalMs: 0,
+        shutdownTimeoutMs: FAST_SHUTDOWN_TIMEOUT_MS,
+        shouldAttachProcessSignals: false,
+        writeStdout: () => {},
+        writeStderr: () => {},
+        onWorkerReady: () => {
+          void supervisor.shutdown('SIGTERM')
+        },
+      })
+
+      expect(await supervisor.run()).toBe(ExitCode.OK)
+      expect(supervisor.spawnCount).toBe(1)
+      expect(supervisor.state).toBe(SupervisorState.STOPPED)
+    },
+    SUBPROCESS_TEST_TIMEOUT_MS,
+  )
+
+  it(
+    'reaps an unresponsive Worker after 3 missed IPC heartbeats and restarts a healthy replacement',
+    async () => {
+      const tempDir = await createTempDir()
+      const counterPath = path.join(tempDir, 'hb-runs.txt')
+      const heartbeatScript = await writeFixtureWorkerScript(
+        tempDir,
+        'heartbeat-worker.mjs',
+        `import fs from 'node:fs'
 const counterFile = ${JSON.stringify(counterPath)}
 const runNum = (fs.existsSync(counterFile) ? Number(fs.readFileSync(counterFile, 'utf8')) : 0) + 1
 fs.writeFileSync(counterFile, String(runNum))
@@ -271,86 +475,93 @@ process.on('message', (msg) => {
 })
 setInterval(() => {}, 10_000)
 `,
-    )
+      )
 
-    const timeoutSnapshots: HeartbeatTimeoutSnapshot[] = []
-    const exitSnapshots: WorkerExitSnapshot[] = []
-    let supervisor!: ProcessSupervisor
+      const timeoutSnapshots: HeartbeatTimeoutSnapshot[] = []
+      const exitSnapshots: WorkerExitSnapshot[] = []
+      let supervisor!: ProcessSupervisor
 
-    supervisor = new ProcessSupervisor({
-      entryScript: heartbeatScript,
-      stdio: 'pipe',
-      heartbeatIntervalMs: FAST_HEARTBEAT_MS,
-      maxMissedHeartbeats: REQUIRED_MISSED_HEARTBEATS,
-      forceKillGraceMs: FAST_FORCE_KILL_GRACE_MS,
-      backoffBaseMs: FAST_BACKOFF_BASE_MS,
-      shutdownTimeoutMs: FAST_SHUTDOWN_TIMEOUT_MS,
-      shouldAttachProcessSignals: false,
-      writeStdout: () => {},
-      writeStderr: () => {},
-      onHeartbeatTimeout: (snapshot) => {
-        timeoutSnapshots.push(snapshot)
-      },
-      onWorkerExit: (snapshot) => {
-        exitSnapshots.push(snapshot)
-      },
-      onWorkerReady: () => {
-        if (supervisor.spawnCount === 2) {
-          setTimeout(() => {
-            void supervisor.shutdown('SIGTERM')
-          }, FAST_HEARTBEAT_MS + 20)
-        }
-      },
-    })
+      supervisor = new ProcessSupervisor({
+        entryScript: heartbeatScript,
+        stdio: 'pipe',
+        heartbeatIntervalMs: FAST_HEARTBEAT_MS,
+        maxMissedHeartbeats: REQUIRED_MISSED_HEARTBEATS,
+        forceKillGraceMs: FAST_FORCE_KILL_GRACE_MS,
+        backoffBaseMs: FAST_BACKOFF_BASE_MS,
+        shutdownTimeoutMs: FAST_SHUTDOWN_TIMEOUT_MS,
+        shouldAttachProcessSignals: false,
+        writeStdout: () => {},
+        writeStderr: () => {},
+        onHeartbeatTimeout: (snapshot) => {
+          timeoutSnapshots.push(snapshot)
+        },
+        onWorkerExit: (snapshot) => {
+          exitSnapshots.push(snapshot)
+        },
+        onWorkerReady: () => {
+          if (supervisor.spawnCount === 2) {
+            setTimeout(() => {
+              void supervisor.shutdown('SIGTERM')
+            }, FAST_HEARTBEAT_MS + 20)
+          }
+        },
+      })
 
-    const finalCode = await supervisor.run()
-    expect(finalCode).toBe(ExitCode.OK)
-    expect(supervisor.spawnCount).toBe(2)
-    expect(timeoutSnapshots).toHaveLength(1)
-    expect(timeoutSnapshots[0]?.missedCount).toBe(REQUIRED_MISSED_HEARTBEATS)
-    expect(timeoutSnapshots[0]?.lastRssBytes).toBeGreaterThan(0)
-    expect(exitSnapshots[0]?.isReapedForHeartbeatTimeout).toBe(true)
-    expect(exitSnapshots[1]?.code).toBe(ExitCode.OK)
-  })
+      const finalCode = await supervisor.run()
+      expect(finalCode).toBe(ExitCode.OK)
+      expect(supervisor.spawnCount).toBe(2)
+      expect(timeoutSnapshots).toHaveLength(1)
+      expect(timeoutSnapshots[0]?.missedCount).toBe(REQUIRED_MISSED_HEARTBEATS)
+      expect(timeoutSnapshots[0]?.lastRssBytes).toBeGreaterThan(0)
+      expect(exitSnapshots[0]?.isReapedForHeartbeatTimeout).toBe(true)
+      expect(exitSnapshots[0]?.isReapedForStartupTimeout).toBe(false)
+      expect(exitSnapshots[1]?.code).toBe(ExitCode.OK)
+    },
+    SUBPROCESS_TEST_TIMEOUT_MS,
+  )
 
-  it('forwards graceful shutdown to a real Elysia bootstrap Worker and exits 0 cleanly', async () => {
-    const tempDir = await createTempDir()
-    const deployDir = path.join(tempDir, 'supervised-worker')
-    const initResult = await runInitCommand({
-      targetDir: deployDir,
-      writeStdout: () => {},
-      writeStderr: () => {},
-    })
-    expect(initResult.exitCode).toBe(ExitCode.OK)
+  it(
+    'forwards graceful shutdown to a real Elysia bootstrap Worker and exits 0 cleanly',
+    async () => {
+      const tempDir = await createTempDir()
+      const deployDir = path.join(tempDir, 'supervised-worker')
+      const initResult = await runInitCommand({
+        targetDir: deployDir,
+        writeStdout: () => {},
+        writeStderr: () => {},
+      })
+      expect(initResult.exitCode).toBe(ExitCode.OK)
 
-    let readyWebuiUrl: string | null = null
-    let supervisor!: ProcessSupervisor
+      let readyWebuiUrl: string | null = null
+      let supervisor!: ProcessSupervisor
 
-    supervisor = new ProcessSupervisor({
-      entryScript: BOOTSTRAP_SCRIPT_PATH,
-      workerArgs: [
-        '--config',
-        initResult.configPath,
-        '--port',
-        String(EPHEMERAL_PORT),
-        '--audit-grace-ms',
-        String(ZERO_GRACE_MS),
-      ],
-      cwd: deployDir,
-      stdio: 'pipe',
-      heartbeatIntervalMs: REAL_WORKER_HEARTBEAT_MS,
-      shutdownTimeoutMs: FAST_SHUTDOWN_TIMEOUT_MS,
-      shouldAttachProcessSignals: false,
-      writeStdout: () => {},
-      writeStderr: () => {},
-      onWorkerReady: (message) => {
-        readyWebuiUrl = message.webuiUrl
-        void supervisor.shutdown('SIGTERM')
-      },
-    })
+      supervisor = new ProcessSupervisor({
+        entryScript: BOOTSTRAP_SCRIPT_PATH,
+        workerArgs: [
+          '--config',
+          initResult.configPath,
+          '--port',
+          String(EPHEMERAL_PORT),
+          '--audit-grace-ms',
+          String(ZERO_GRACE_MS),
+        ],
+        cwd: deployDir,
+        stdio: 'pipe',
+        heartbeatIntervalMs: REAL_WORKER_HEARTBEAT_MS,
+        shutdownTimeoutMs: FAST_SHUTDOWN_TIMEOUT_MS,
+        shouldAttachProcessSignals: false,
+        writeStdout: () => {},
+        writeStderr: () => {},
+        onWorkerReady: (message) => {
+          readyWebuiUrl = message.webuiUrl
+          void supervisor.shutdown('SIGTERM')
+        },
+      })
 
-    const exitCode = await supervisor.run()
-    expect(exitCode).toBe(ExitCode.OK)
-    expect(readyWebuiUrl).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/)
-  })
+      const exitCode = await supervisor.run()
+      expect(exitCode).toBe(ExitCode.OK)
+      expect(readyWebuiUrl).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/)
+    },
+    SUBPROCESS_TEST_TIMEOUT_MS,
+  )
 })

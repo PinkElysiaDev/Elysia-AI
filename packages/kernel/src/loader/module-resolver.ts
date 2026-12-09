@@ -1,3 +1,4 @@
+import { createRequire } from 'node:module'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import type { KernelPlugin } from '../cordis-facade.ts'
@@ -16,6 +17,9 @@ const URL_SCHEME_PATTERN = /^[a-zA-Z][a-zA-Z0-9+.-]+:/
 const WINDOWS_DRIVE_PREFIX_PATTERN = /^[a-zA-Z]:[\\/]/
 const PATH_SPLIT_PATTERN = /[\\/]/
 const HMR_QUERY_PARAM = 'elysia_hmr'
+const PACKAGE_MANIFEST_FILENAME = 'package.json'
+const QUERY_SEPARATOR_CHAR = '?'
+const QUERY_PARAM_AMPERSAND = '&'
 const HTTP_STATUS_INTERNAL_ERROR = 500
 const DEFAULT_EXPORT_KEY = 'default'
 const NAMED_PLUGIN_EXPORT_KEY = 'plugin'
@@ -195,8 +199,50 @@ async function defaultDynamicImport(moduleSpecifier: string): Promise<Record<str
   return (await import(moduleSpecifier)) as Record<string, unknown>
 }
 
+function isBarePackageSpecifier(moduleUrl: string): boolean {
+  const lowerUrl = moduleUrl.toLowerCase()
+  return !lowerUrl.startsWith(FILE_SCHEME_PREFIX) && !lowerUrl.startsWith(VIRTUAL_SCHEME_PREFIX)
+}
+
+function tryResolveViaImportMeta(specifier: string): string | null {
+  try {
+    const resolvedUrl = import.meta.resolve(specifier)
+    return resolvedUrl.toLowerCase().startsWith(FILE_SCHEME_PREFIX) ? resolvedUrl : null
+  } catch {
+    return null
+  }
+}
+
+function resolveBarePackageToFileUrl(specifier: string, rootDir: string): string {
+  const anchorManifestPath = path.join(path.resolve(rootDir), PACKAGE_MANIFEST_FILENAME)
+  try {
+    const packageResolver = createRequire(anchorManifestPath)
+    return pathToFileURL(packageResolver.resolve(specifier)).href
+  } catch (createRequireError: unknown) {
+    const fallbackUrl = tryResolveViaImportMeta(specifier)
+    if (fallbackUrl !== null) return fallbackUrl
+    const detail =
+      createRequireError instanceof Error ? createRequireError.message : String(createRequireError)
+    throw createModuleResolutionError(
+      specifier,
+      `Failed to resolve bare package specifier "${specifier}" for HMR reload: ${detail}`,
+    )
+  }
+}
+
+function appendCacheBustQuery(moduleUrl: string, cacheBustVersion: number): string {
+  const separator = moduleUrl.includes(QUERY_SEPARATOR_CHAR)
+    ? QUERY_PARAM_AMPERSAND
+    : QUERY_SEPARATOR_CHAR
+  return `${moduleUrl}${separator}${HMR_QUERY_PARAM}=${String(cacheBustVersion)}`
+}
+
 /**
  * Resolve, dynamically import via pure ESM `import()`, and normalize a plugin module.
+ *
+ * When `cacheBustVersion` is provided for a bare package specifier, resolves it first
+ * to its concrete `file://` URL before appending `?elysia_hmr=<version>` so Node ESM
+ * never rejects bare specifiers with query parameters (`ERR_MODULE_NOT_FOUND`).
  *
  * @param specifier - Package specifier or workspace-relative file path.
  * @param options - Root directory guard, optional dev HMR cache-busting version, and importer hook.
@@ -207,15 +253,19 @@ export async function loadPluginModule(
   options: LoadPluginModuleOptions,
 ): Promise<ResolvedPluginModule> {
   const baseModuleUrl = resolvePluginModuleUrl(specifier, options.rootDir)
+  const resolvedUrl =
+    options.cacheBustVersion !== undefined && isBarePackageSpecifier(baseModuleUrl)
+      ? resolveBarePackageToFileUrl(baseModuleUrl, options.rootDir)
+      : baseModuleUrl
   const importTarget =
     options.cacheBustVersion !== undefined
-      ? `${baseModuleUrl}?${HMR_QUERY_PARAM}=${String(options.cacheBustVersion)}`
-      : baseModuleUrl
+      ? appendCacheBustQuery(resolvedUrl, options.cacheBustVersion)
+      : resolvedUrl
   const importer = options.importer ?? defaultDynamicImport
   const moduleNamespace = await importer(importTarget)
 
   return {
-    moduleUrl: baseModuleUrl,
+    moduleUrl: resolvedUrl,
     plugin: normalizePluginModuleExport(moduleNamespace, specifier),
   }
 }

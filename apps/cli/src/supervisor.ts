@@ -1,10 +1,5 @@
 import { type ChildProcess, type ForkOptions, fork } from 'node:child_process'
-import {
-  type CliOutputOptions,
-  ExitCode,
-  isExitCode,
-  resolveCliOutputWriters,
-} from './exit-codes.ts'
+import { type CliOutputOptions, ExitCode, resolveCliOutputWriters } from './exit-codes.ts'
 import {
   isWorkerIpcMessage,
   type ShutdownSignalName,
@@ -16,6 +11,9 @@ import {
   WorkerIpcMessageType,
   type WorkerReadyIpcMessage,
 } from './ipc.ts'
+
+/** Default startup readiness grace timeout in milliseconds before reaping an unready Worker (120 seconds). */
+export const DEFAULT_STARTUP_TIMEOUT_MS = 120_000
 
 /** Default IPC heartbeat interval in milliseconds (10 seconds). */
 export const DEFAULT_HEARTBEAT_INTERVAL_MS = 10_000
@@ -55,6 +53,14 @@ const CHILD_EVENT_MESSAGE = 'message' as const
 const CHILD_EVENT_EXIT = 'exit' as const
 const CHILD_EVENT_ERROR = 'error' as const
 
+const ReapReason = {
+  NONE: 'none',
+  HEARTBEAT_TIMEOUT: 'heartbeat_timeout',
+  STARTUP_TIMEOUT: 'startup_timeout',
+} as const
+
+type ReapReason = (typeof ReapReason)[keyof typeof ReapReason]
+
 /** Finite lifecycle states of {@link ProcessSupervisor}. */
 export const SupervisorState = {
   IDLE: 'idle',
@@ -85,6 +91,16 @@ export interface WorkerExitSnapshot {
   readonly spawnCount: number
   /** `true` when the exit resulted from heartbeat-timeout reaping. */
   readonly isReapedForHeartbeatTimeout: boolean
+  /** `true` when the exit resulted from startup-timeout reaping before `worker:ready`. */
+  readonly isReapedForStartupTimeout: boolean
+}
+
+/** Diagnostic snapshot emitted when a Worker fails to report `worker:ready` within `startupTimeoutMs`. */
+export interface StartupTimeoutSnapshot {
+  /** Timed-out Worker process ID. */
+  readonly pid: number | undefined
+  /** Configured startup readiness timeout in milliseconds. */
+  readonly timeoutMs: number
 }
 
 /** Diagnostic snapshot emitted when the Worker misses consecutive IPC heartbeats. */
@@ -136,6 +152,8 @@ export interface SupervisorOptions extends CliOutputOptions {
   readonly execArgv?: readonly string[]
   /** Child stdio strategy (`'inherit'` or `'pipe'`, defaults to `'inherit'`). */
   readonly stdio?: 'inherit' | 'pipe'
+  /** Startup readiness grace timeout in milliseconds before reaping an unready Worker (`0` disables; defaults to `120_000`). */
+  readonly startupTimeoutMs?: number
   /** IPC heartbeat interval in milliseconds (`0` disables heartbeat; defaults to `10_000`). */
   readonly heartbeatIntervalMs?: number
   /** Consecutive missed heartbeats before reaping the Worker (defaults to `3`). */
@@ -169,6 +187,8 @@ export interface SupervisorOptions extends CliOutputOptions {
   readonly onWorkerReady?: (message: WorkerReadyIpcMessage) => void
   /** Optional hook notified whenever a Worker exits. */
   readonly onWorkerExit?: (snapshot: WorkerExitSnapshot) => void
+  /** Optional hook notified when startup readiness timeout triggers forced reaping. */
+  readonly onStartupTimeout?: (snapshot: StartupTimeoutSnapshot) => void
   /** Optional hook notified when IPC heartbeat timeout triggers forced reaping. */
   readonly onHeartbeatTimeout?: (snapshot: HeartbeatTimeoutSnapshot) => void
   /** Optional hook notified when the crash circuit breaker opens. */
@@ -183,6 +203,7 @@ interface ResolvedSupervisorConfig {
   readonly env: Readonly<Record<string, string | undefined>>
   readonly execArgv: readonly string[]
   readonly stdio: 'inherit' | 'pipe'
+  readonly startupTimeoutMs: number
   readonly heartbeatIntervalMs: number
   readonly maxMissedHeartbeats: number
   readonly shutdownTimeoutMs: number
@@ -198,6 +219,7 @@ interface ResolvedSupervisorConfig {
 }
 
 interface WorkerTimers {
+  startupGrace: ReturnType<typeof setTimeout> | undefined
   heartbeat: ReturnType<typeof setInterval> | undefined
   stableUptime: ReturnType<typeof setTimeout> | undefined
   forceKill: ReturnType<typeof setTimeout> | undefined
@@ -228,6 +250,7 @@ function resolveSupervisorConfig(options: SupervisorOptions): ResolvedSupervisor
     env: { ...process.env, ...options.env },
     execArgv: options.execArgv ?? [],
     stdio: options.stdio ?? 'inherit',
+    startupTimeoutMs: options.startupTimeoutMs ?? DEFAULT_STARTUP_TIMEOUT_MS,
     heartbeatIntervalMs: options.heartbeatIntervalMs ?? DEFAULT_HEARTBEAT_INTERVAL_MS,
     maxMissedHeartbeats: Math.max(1, options.maxMissedHeartbeats ?? DEFAULT_MAX_MISSED_HEARTBEATS),
     shutdownTimeoutMs: options.shutdownTimeoutMs ?? DEFAULT_SHUTDOWN_TIMEOUT_MS,
@@ -256,13 +279,31 @@ function isChildAlive(child: ChildProcess | null): child is ChildProcess {
   return child !== null && child.exitCode === null && child.signalCode === null
 }
 
+function resolveDrainingExitCode(code: number | null): ExitCode {
+  if (code === ExitCode.FATAL_STARTUP || code === ExitCode.FORCED_HALT) {
+    return code
+  }
+  return ExitCode.OK
+}
+
+function formatUnexpectedCrashReason(
+  code: number | null,
+  signal: NodeJS.Signals | null,
+  reapReason: ReapReason,
+): string {
+  if (reapReason === ReapReason.HEARTBEAT_TIMEOUT) return '心跳假死回收'
+  if (reapReason === ReapReason.STARTUP_TIMEOUT) return '启动超时回收'
+  return signal !== null ? `信号 ${signal}` : `退出码 ${String(code)}`
+}
+
 /**
  * Lightweight dual-process Supervisor managing an Elysia-AI Worker child process over Node IPC.
  *
- * Enforces deterministic exit-code handling (`0` clean stop, `51` zero-backoff L2 reload,
- * `52` forced halt without restart, `1`/signal crash backoff), periodic IPC heartbeat reaping
- * (`SIGTERM` -> `SIGKILL`), rolling-window crash circuit breaking, and cross-platform
- * graceful `SIGINT`/`SIGTERM` forwarding.
+ * Enforces deterministic exit-code handling (`0` clean stop, `1` fatal startup halt without
+ * restart, `51` zero-backoff L2 reload, `52` forced halt without restart, other non-zero
+ * codes/signals/reaped timeouts via crash backoff), startup readiness grace before periodic
+ * IPC heartbeat reaping (`SIGTERM` -> `SIGKILL`), rolling-window crash circuit breaking, and
+ * cross-platform graceful `SIGINT`/`SIGTERM` forwarding.
  */
 export class ProcessSupervisor {
   readonly #options: SupervisorOptions
@@ -271,6 +312,7 @@ export class ProcessSupervisor {
   readonly #writeStderr: (line: string) => void
   readonly #crashTimestamps: number[] = []
   readonly #timers: WorkerTimers = {
+    startupGrace: undefined,
     heartbeat: undefined,
     stableUptime: undefined,
     forceKill: undefined,
@@ -284,7 +326,7 @@ export class ProcessSupervisor {
   #consecutiveCrashCount = 0
   #missedHeartbeats = 0
   #isAwaitingPong = false
-  #isReapingFrozenWorker = false
+  #reapReason: ReapReason = ReapReason.NONE
   #lastFatalSummary: WorkerFatalSummaryIpcMessage | null = null
   #lastRssBytes: number | null = null
   #lastEventLoopLagMs: number | null = null
@@ -477,14 +519,14 @@ export class ProcessSupervisor {
       child.stdout?.resume()
       child.stderr?.resume()
     }
-    this.#startHeartbeatMonitor(child)
+    this.#startStartupGraceTimer(child)
     this.#options.onWorkerSpawned?.({ pid: child.pid, spawnCount: this.#spawnCount })
   }
 
   #resetWorkerTracking(): void {
     this.#missedHeartbeats = 0
     this.#isAwaitingPong = false
-    this.#isReapingFrozenWorker = false
+    this.#reapReason = ReapReason.NONE
     this.#lastFatalSummary = null
     this.#lastRssBytes = null
     this.#lastEventLoopLagMs = null
@@ -510,9 +552,12 @@ export class ProcessSupervisor {
   #handleWorkerMessage(child: ChildProcess, message: WorkerIpcMessage): void {
     switch (message.type) {
       case WorkerIpcMessageType.READY:
+        if (this.#state !== SupervisorState.RUNNING) return
         this.#state = SupervisorState.READY
+        this.#clearTimer('startupGrace')
         this.#isAwaitingPong = false
         this.#missedHeartbeats = 0
+        this.#startHeartbeatMonitor(child)
         this.#scheduleStableUptimeReset(child)
         this.#options.onWorkerReady?.(message)
         return
@@ -540,6 +585,16 @@ export class ProcessSupervisor {
       this.#crashTimestamps.length = 0
     }, this.#config.stableUptimeMs)
     this.#timers.stableUptime.unref?.()
+  }
+
+  #startStartupGraceTimer(child: ChildProcess): void {
+    if (this.#config.startupTimeoutMs <= 0) return
+    this.#clearTimer('startupGrace')
+    this.#timers.startupGrace = setTimeout(() => {
+      if (this.#activeChild !== child || this.#state !== SupervisorState.RUNNING) return
+      this.#reapStartupTimedOutWorker(child)
+    }, this.#config.startupTimeoutMs)
+    this.#timers.startupGrace.unref?.()
   }
 
   #startHeartbeatMonitor(child: ChildProcess): void {
@@ -573,9 +628,38 @@ export class ProcessSupervisor {
     }
   }
 
+  #terminateChildWithForceKillFallback(child: ChildProcess): void {
+    if (!isChildAlive(child)) return
+    child.kill(SIGNAL_SIGTERM)
+    this.#timers.forceKill = setTimeout(() => {
+      if (this.#activeChild === child && isChildAlive(child)) {
+        child.kill(SIGNAL_SIGKILL)
+      }
+    }, this.#config.forceKillGraceMs)
+    this.#timers.forceKill.unref?.()
+  }
+
+  #reapStartupTimedOutWorker(child: ChildProcess): void {
+    if (this.#reapReason !== ReapReason.NONE) return
+    this.#reapReason = ReapReason.STARTUP_TIMEOUT
+    this.#clearTimer('startupGrace')
+    this.#clearTimer('heartbeat')
+
+    const snapshot: StartupTimeoutSnapshot = Object.freeze({
+      pid: child.pid,
+      timeoutMs: this.#config.startupTimeoutMs,
+    })
+    this.#writeStderr(
+      `Worker (pid=${String(child.pid ?? 'unknown')}) 启动超过 ${String(snapshot.timeoutMs)}ms 未发送 ready，判定启动超时并执行回收。`,
+    )
+    this.#options.onStartupTimeout?.(snapshot)
+    this.#terminateChildWithForceKillFallback(child)
+  }
+
   #reapFrozenWorker(child: ChildProcess): void {
-    if (this.#isReapingFrozenWorker) return
-    this.#isReapingFrozenWorker = true
+    if (this.#reapReason !== ReapReason.NONE) return
+    this.#reapReason = ReapReason.HEARTBEAT_TIMEOUT
+    this.#clearTimer('startupGrace')
     this.#clearTimer('heartbeat')
 
     const snapshot: HeartbeatTimeoutSnapshot = Object.freeze({
@@ -588,20 +672,12 @@ export class ProcessSupervisor {
       `Worker (pid=${String(child.pid ?? 'unknown')}) 连续 ${String(snapshot.missedCount)} 次 IPC 心跳超时，判定事件循环假死并执行回收。`,
     )
     this.#options.onHeartbeatTimeout?.(snapshot)
-
-    if (isChildAlive(child)) {
-      child.kill(SIGNAL_SIGTERM)
-      this.#timers.forceKill = setTimeout(() => {
-        if (this.#activeChild === child && isChildAlive(child)) {
-          child.kill(SIGNAL_SIGKILL)
-        }
-      }, this.#config.forceKillGraceMs)
-      this.#timers.forceKill.unref?.()
-    }
+    this.#terminateChildWithForceKillFallback(child)
   }
 
   #handleWorkerExit(child: ChildProcess, code: number | null, signal: NodeJS.Signals | null): void {
-    const isReaped = this.#isReapingFrozenWorker
+    const reapReason = this.#reapReason
+    const isReaped = reapReason !== ReapReason.NONE
     const fatalSummary = this.#lastFatalSummary
     this.#clearAllTimers()
     this.#activeChild = null
@@ -612,13 +688,13 @@ export class ProcessSupervisor {
         code,
         signal,
         spawnCount: this.#spawnCount,
-        isReapedForHeartbeatTimeout: isReaped,
+        isReapedForHeartbeatTimeout: reapReason === ReapReason.HEARTBEAT_TIMEOUT,
+        isReapedForStartupTimeout: reapReason === ReapReason.STARTUP_TIMEOUT,
       }),
     )
 
     if (this.#state === SupervisorState.DRAINING) {
-      const drainExit = code !== null && isExitCode(code) ? code : ExitCode.OK
-      this.#finishRun(drainExit)
+      this.#finishRun(resolveDrainingExitCode(code))
       return
     }
     if (!isReaped && code === ExitCode.OK) {
@@ -634,13 +710,17 @@ export class ProcessSupervisor {
       this.#finishRun(ExitCode.FORCED_HALT)
       return
     }
-    if (!isReaped && code === ExitCode.FATAL_STARTUP && fatalSummary !== null) {
-      this.#writeStderr(`Worker 启动致命错误 [${fatalSummary.code}]：${fatalSummary.message}`)
+    if (!isReaped && code === ExitCode.FATAL_STARTUP) {
+      const diagnostic =
+        fatalSummary !== null
+          ? `Worker 启动致命错误 [${fatalSummary.code}]：${fatalSummary.message}`
+          : 'Worker 以启动/配置致命错误码 1 退出，Supervisor 停止重启。'
+      this.#writeStderr(diagnostic)
       this.#finishRun(ExitCode.FATAL_STARTUP)
       return
     }
 
-    this.#handleUnexpectedCrash(code, signal, isReaped)
+    this.#handleUnexpectedCrash(code, signal, reapReason)
   }
 
   #handleControlledReload(): void {
@@ -653,7 +733,7 @@ export class ProcessSupervisor {
   #handleUnexpectedCrash(
     code: number | null,
     signal: NodeJS.Signals | null,
-    isReaped: boolean,
+    reapReason: ReapReason,
   ): void {
     const nowMs = this.#config.now()
     const cutoffMs = nowMs - this.#config.crashWindowMs
@@ -681,11 +761,7 @@ export class ProcessSupervisor {
       this.#config.backoffBaseMs,
       this.#config.backoffMaxMs,
     )
-    const reasonLabel = isReaped
-      ? '心跳假死回收'
-      : signal !== null
-        ? `信号 ${signal}`
-        : `退出码 ${String(code)}`
+    const reasonLabel = formatUnexpectedCrashReason(code, signal, reapReason)
     this.#writeStderr(`Worker 异常退出（${reasonLabel}），${String(delayMs)}ms 后执行退避重启。`)
     this.#state = SupervisorState.CRASH_BACKOFF
     this.#timers.backoff = setTimeout(() => {
@@ -706,6 +782,7 @@ export class ProcessSupervisor {
   }
 
   #clearNonShutdownTimers(): void {
+    this.#clearTimer('startupGrace')
     this.#clearTimer('heartbeat')
     this.#clearTimer('stableUptime')
     this.#clearTimer('forceKill')

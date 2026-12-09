@@ -109,8 +109,13 @@ export interface LoaderService {
   enableEntry(id: string, actor?: string): Promise<void>
   /** Disable a single entry by ID (persisted through `ctx.config.patch()`). */
   disableEntry(id: string, actor?: string): Promise<void>
-  /** Force a clean dispose + remount of a single entry and return its updated record. */
-  reloadEntry(id: string): Promise<EntryRuntimeRecord>
+  /**
+   * Force a clean dispose + remount of a single entry and return its updated record.
+   *
+   * @param id - Target configured entry ID.
+   * @param cacheBustVersion - Optional dev-only monotonic HMR version appended as `?elysia_hmr=<version>`.
+   */
+  reloadEntry(id: string, cacheBustVersion?: number): Promise<EntryRuntimeRecord>
   /** Batch enable or disable all entries belonging to a logical `group`. */
   setGroupEnabled(group: string, isEnabled: boolean): Promise<ReconcileDiffSummary>
   /** Return a frozen runtime status snapshot for a single entry ID, if tracked. */

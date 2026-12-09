@@ -5,6 +5,8 @@ import {
   type DevHmrDecision,
   DevWatcher,
   type DevWatcherOptions,
+  isPathInsideRoot,
+  isPlainRecord,
 } from '@elysia-ai/kernel'
 import {
   parseWorkerArgs,
@@ -38,9 +40,20 @@ export const DEFAULT_DEV_WATCH_SUBDIRS: readonly string[] = Object.freeze([
   'packages',
 ])
 
+const PLUGINS_DIR_NAME = 'plugins'
 const PLUGINS_PREFIX = 'plugins/'
+const NODE_MODULES_DIR_NAME = 'node_modules'
+const PACKAGE_MANIFEST_FILENAME = 'package.json'
+const SERVICE_PLUGIN_KIND = 'service'
+const LEADING_DOT_SLASH = './'
+const CURRENT_DIR_SEGMENT = '.'
+const PARENT_DIR_SEGMENT = '..'
+const SCOPED_PACKAGE_PREFIX = '@'
+const SCHEME_SEPARATOR = ':'
 const SLASH_CHAR = '/'
 const BACKSLASH_CHAR = '\\'
+const UTF8_ENCODING = 'utf8'
+const SCOPED_PACKAGE_SEGMENT_COUNT = 2
 const DEV_SUBCOMMAND_NAME = 'dev'
 const NO_SUPERVISOR_FLAG = '--no-supervisor'
 const WATCH_FLAG = '--watch'
@@ -109,6 +122,167 @@ function normalizePosixPath(filePath: string): string {
   return filePath.split(BACKSLASH_CHAR).join(SLASH_CHAR)
 }
 
+function stripLeadingDotSlash(posixPath: string): string {
+  return posixPath.startsWith(LEADING_DOT_SLASH)
+    ? posixPath.slice(LEADING_DOT_SLASH.length)
+    : posixPath
+}
+
+function isSafePathSegment(segment: string | undefined): segment is string {
+  return (
+    segment !== undefined &&
+    segment.length > 0 &&
+    segment !== CURRENT_DIR_SEGMENT &&
+    segment !== PARENT_DIR_SEGMENT &&
+    !segment.includes(SLASH_CHAR) &&
+    !segment.includes(BACKSLASH_CHAR)
+  )
+}
+
+function isEntryMatchingPluginDir(entry: ConfigEntry, pluginDirName: string): boolean {
+  if (
+    entry.id === pluginDirName ||
+    entry.plugin === pluginDirName ||
+    entry.plugin.endsWith(`${SLASH_CHAR}${pluginDirName}`)
+  ) {
+    return true
+  }
+  const normalizedPlugin = stripLeadingDotSlash(normalizePosixPath(entry.plugin))
+  return normalizedPlugin.startsWith(`${PLUGINS_PREFIX}${pluginDirName}${SLASH_CHAR}`)
+}
+
+function addSafeManifestCandidate(
+  candidates: string[],
+  seen: Set<string>,
+  resolvedRoot: string,
+  manifestPath: string,
+): void {
+  const resolved = path.resolve(manifestPath)
+  const rootManifest = path.join(resolvedRoot, PACKAGE_MANIFEST_FILENAME)
+  if (
+    resolved === rootManifest ||
+    seen.has(resolved) ||
+    !isPathInsideRoot(resolved, resolvedRoot)
+  ) {
+    return
+  }
+  seen.add(resolved)
+  candidates.push(resolved)
+}
+
+function parseBarePackageCoordinates(
+  specifier: string,
+): { readonly packageName: string; readonly dirName: string } | null {
+  if (
+    specifier.startsWith(CURRENT_DIR_SEGMENT) ||
+    specifier.startsWith(SLASH_CHAR) ||
+    specifier.includes(SCHEME_SEPARATOR)
+  ) {
+    return null
+  }
+  const segments = specifier.split(SLASH_CHAR)
+  if (specifier.startsWith(SCOPED_PACKAGE_PREFIX)) {
+    const scope = segments[0]
+    const pkgDir = segments[1]
+    if (
+      segments.length < SCOPED_PACKAGE_SEGMENT_COUNT ||
+      !isSafePathSegment(scope) ||
+      !isSafePathSegment(pkgDir)
+    ) {
+      return null
+    }
+    return { packageName: `${scope}${SLASH_CHAR}${pkgDir}`, dirName: pkgDir }
+  }
+  const pkgName = segments[0]
+  return isSafePathSegment(pkgName) ? { packageName: pkgName, dirName: pkgName } : null
+}
+
+function appendLocalManifestCandidates(
+  candidates: string[],
+  seen: Set<string>,
+  resolvedRoot: string,
+  entryPlugin: string,
+): void {
+  const normalizedPlugin = stripLeadingDotSlash(normalizePosixPath(entryPlugin))
+  if (normalizedPlugin.startsWith(PLUGINS_PREFIX)) {
+    const localDirName = normalizedPlugin.slice(PLUGINS_PREFIX.length).split(SLASH_CHAR)[0]
+    if (isSafePathSegment(localDirName)) {
+      addSafeManifestCandidate(
+        candidates,
+        seen,
+        resolvedRoot,
+        path.join(resolvedRoot, PLUGINS_DIR_NAME, localDirName, PACKAGE_MANIFEST_FILENAME),
+      )
+    }
+    return
+  }
+  if (entryPlugin.startsWith(LEADING_DOT_SLASH)) {
+    const pluginDir = path.dirname(path.resolve(resolvedRoot, normalizedPlugin))
+    addSafeManifestCandidate(
+      candidates,
+      seen,
+      resolvedRoot,
+      path.join(pluginDir, PACKAGE_MANIFEST_FILENAME),
+    )
+  }
+}
+
+function appendBarePackageManifestCandidates(
+  candidates: string[],
+  seen: Set<string>,
+  resolvedRoot: string,
+  entryPlugin: string,
+): void {
+  const barePackage = parseBarePackageCoordinates(entryPlugin)
+  if (barePackage === null) return
+  addSafeManifestCandidate(
+    candidates,
+    seen,
+    resolvedRoot,
+    path.join(resolvedRoot, PLUGINS_DIR_NAME, barePackage.dirName, PACKAGE_MANIFEST_FILENAME),
+  )
+  addSafeManifestCandidate(
+    candidates,
+    seen,
+    resolvedRoot,
+    path.join(
+      resolvedRoot,
+      NODE_MODULES_DIR_NAME,
+      barePackage.packageName,
+      PACKAGE_MANIFEST_FILENAME,
+    ),
+  )
+}
+
+function resolvePluginManifestCandidates(rootDir: string, entry: ConfigEntry): readonly string[] {
+  const resolvedRoot = path.resolve(rootDir)
+  const candidates: string[] = []
+  const seen = new Set<string>()
+
+  appendLocalManifestCandidates(candidates, seen, resolvedRoot, entry.plugin)
+  appendBarePackageManifestCandidates(candidates, seen, resolvedRoot, entry.plugin)
+  if (isSafePathSegment(entry.id)) {
+    addSafeManifestCandidate(
+      candidates,
+      seen,
+      resolvedRoot,
+      path.join(resolvedRoot, PLUGINS_DIR_NAME, entry.id, PACKAGE_MANIFEST_FILENAME),
+    )
+  }
+
+  return candidates
+}
+
+function isServiceProviderManifest(manifest: unknown): boolean {
+  if (!isPlainRecord(manifest)) return false
+  const elysiaMeta = manifest.elysia
+  if (!isPlainRecord(elysiaMeta)) return false
+  if (elysiaMeta.kind === SERVICE_PLUGIN_KIND) return true
+  const services = elysiaMeta.services
+  if (!isPlainRecord(services) || !Array.isArray(services.provide)) return false
+  return services.provide.some((item) => typeof item === 'string' && item.trim().length > 0)
+}
+
 /**
  * Filter candidate watch directories down to existing filesystem directories.
  *
@@ -138,7 +312,8 @@ export function resolveExistingWatchRoots(
 }
 
 /**
- * Map workspace-relative modified file paths to affected declarative plugin entry IDs.
+ * Map workspace-relative modified file paths to affected declarative plugin entry IDs
+ * using exact plugin directory segment matching.
  *
  * @param entries - Configured plugin entries from `elysia.config.json`.
  * @param changedFiles - Workspace-relative modified file paths.
@@ -150,21 +325,49 @@ export function resolveAffectedEntriesForFiles(
 ): readonly string[] {
   const affected = new Set<string>()
   for (const rawFile of changedFiles) {
-    const normalized = normalizePosixPath(rawFile)
+    const normalized = stripLeadingDotSlash(normalizePosixPath(rawFile))
     if (!normalized.startsWith(PLUGINS_PREFIX)) continue
     const pluginDirName = normalized.slice(PLUGINS_PREFIX.length).split(SLASH_CHAR)[0]
     if (!pluginDirName) continue
     for (const entry of entries) {
-      if (
-        entry.id === pluginDirName ||
-        entry.plugin.includes(pluginDirName) ||
-        entry.plugin.endsWith(`/${pluginDirName}`)
-      ) {
+      if (isEntryMatchingPluginDir(entry, pluginDirName)) {
         affected.add(entry.id)
       }
     }
   }
   return [...affected]
+}
+
+/**
+ * Determine whether a configured plugin entry provides Cordis services by inspecting its
+ * `package.json#elysia` manifest (`kind === 'service'` or non-empty `services.provide`).
+ *
+ * Used by {@link attachDevWatcherToWorker} to enforce DevWatcher Redline 1 so edits to
+ * service-providing plugins trigger controlled exit-51 restarts instead of local ESM HMR.
+ *
+ * @param rootDir - Deployment or workspace root directory.
+ * @param entries - Configured plugin entries from `elysia.config.json`.
+ * @param entryId - Target plugin entry ID to inspect.
+ * @returns `true` when the entry's plugin manifest declares service provision or `kind === 'service'`.
+ */
+export function isServiceProviderEntry(
+  rootDir: string,
+  entries: readonly ConfigEntry[],
+  entryId: string,
+): boolean {
+  const entry = entries.find((item) => item.id === entryId)
+  if (entry === undefined) return false
+
+  for (const manifestPath of resolvePluginManifestCandidates(rootDir, entry)) {
+    if (!fs.existsSync(manifestPath)) continue
+    try {
+      const parsed: unknown = JSON.parse(fs.readFileSync(manifestPath, UTF8_ENCODING))
+      return isServiceProviderManifest(parsed)
+    } catch {
+      return false
+    }
+  }
+  return false
 }
 
 /**
@@ -198,8 +401,9 @@ export function parseDevCommandArgs(argv: readonly string[]): ParsedDevCommandAr
 
 /**
  * Mount a kernel {@link DevWatcher} onto a running {@link WorkerRuntimeHandle},
- * routing leaf plugin edits through `ctx.loader.reconcile()` and escalating core/budget
- * redlines to controlled exit-51 restarts.
+ * routing leaf plugin edits through `ctx.loader.reloadEntry()` with monotonic HMR
+ * cache-busting versions and escalating service-provider/core/budget redlines to
+ * controlled exit-51 restarts.
  *
  * @param runtime - Active worker runtime handle.
  * @param options - Watch roots, budgets, and restart escalation callback.
@@ -226,8 +430,10 @@ export function attachDevWatcherToWorker(
     getMemorySnapshot: options?.getMemorySnapshot,
     resolveAffectedEntries: (changedFiles) =>
       resolveAffectedEntriesForFiles(runtime.config.getSnapshot().data.entries, changedFiles),
-    reloadLeafEntry: async (entryId) => {
-      await runtime.loader.reloadEntry(entryId)
+    isServiceProviderEntry: (entryId) =>
+      isServiceProviderEntry(rootDir, runtime.config.getSnapshot().data.entries, entryId),
+    reloadLeafEntry: async (entryId, hmrVersion) => {
+      await runtime.loader.reloadEntry(entryId, hmrVersion)
     },
     onProcessRestart: async (_exitCode, decision) => {
       logger.info({ reason: decision.reason }, 'DevWatcher escalating change to L2 exit 51 restart')
