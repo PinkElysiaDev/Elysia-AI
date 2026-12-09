@@ -6,6 +6,7 @@ import { z } from 'zod'
 import {
   bootstrapKernel,
   type ConfigEntry,
+  ConfigErrorCode,
   ConfigServiceImpl,
   type Context,
   createKernel,
@@ -467,5 +468,87 @@ describe('LoaderService minimal diff, error isolation, fail-closed filter, and s
         shouldFailOnRequired: true,
       }),
     ).rejects.toThrow(ElysiaError)
+  })
+
+  it('isolates WhenEvalError per entry without crashing sibling entries and recovers cleanly when fixed', async () => {
+    const workspaceDir = await createTempWorkspaceDir()
+    const configPath = path.join(workspaceDir, CONFIG_FILENAME)
+    await writeFile(configPath, '{"schemaVersion": 1}\n', UTF8_ENCODING)
+
+    const mountedIds: string[] = []
+    const disposedIds: string[] = []
+    const moduleImporter: DynamicModuleImporter = async (specifier) => ({
+      default: definePlugin({
+        name: specifier,
+        apply(ctx) {
+          mountedIds.push(specifier)
+          ctx.effect(() => () => {
+            disposedIds.push(specifier)
+          })
+        },
+      }),
+    })
+
+    const kernel = createSilentKernel(workspaceDir)
+    await Promise.resolve(
+      kernel.mountRootChild(RootChildGroup.CONTROL_PLANE, ConfigServiceImpl, { configPath }),
+    )
+    await Promise.resolve(
+      kernel.mountRootChild(RootChildGroup.CONTROL_PLANE, LoaderServiceImpl, {
+        rootDir: workspaceDir,
+        moduleImporter,
+        getWhenContext: () => DEV_WHEN_CONTEXT,
+        statusDebounceMs: STATUS_DEBOUNCE_ZERO,
+      }),
+    )
+
+    const loader = kernel.root.get('loader', true) as LoaderServiceImpl
+    const healthyBefore = makeEntry({ id: 'healthy-before', when: "mode === 'dev'" })
+    const badSyntax = makeEntry({ id: 'bad-when-syntax', when: "mode === 'unterminated" })
+    const badForbidden = makeEntry({ id: 'bad-when-forbidden', when: 'process.exit(1)' })
+    const healthyAfter = makeEntry({ id: 'healthy-after' })
+
+    const firstSummary = await loader.reconcile([
+      healthyBefore,
+      badSyntax,
+      badForbidden,
+      healthyAfter,
+    ])
+    expect(firstSummary.added).toEqual(['healthy-before', 'healthy-after'])
+    expect(firstSummary.failed).toEqual(['bad-when-syntax', 'bad-when-forbidden'])
+    expect(loader.getEntryStatus('healthy-before')?.status).toBe(FiberStatus.ACTIVE)
+    expect(loader.getEntryStatus('healthy-after')?.status).toBe(FiberStatus.ACTIVE)
+    expect(loader.getEntryStatus('bad-when-syntax')?.status).toBe(FiberStatus.FAILED)
+    expect(loader.getEntryStatus('bad-when-syntax')?.whenMatched).toBe(false)
+    expect(loader.getEntryStatus('bad-when-syntax')?.diagnostic?.code).toBe(
+      ConfigErrorCode.VALIDATION_FAILED,
+    )
+    expect(loader.getEntryStatus('bad-when-forbidden')?.status).toBe(FiberStatus.FAILED)
+    expect(loader.getEntryStatus('bad-when-forbidden')?.diagnostic?.code).toBe(
+      ConfigErrorCode.VALIDATION_FAILED,
+    )
+
+    // Breaking a previously active entry's `when` disposes its fiber, marks it FAILED, and leaves siblings active.
+    const uidAfter = loader.getEntryFiberUid('healthy-after')
+    const brokenBefore = makeEntry({ id: 'healthy-before', when: 'globalThis.pwn()' })
+    const secondSummary = await loader.reconcile([brokenBefore, healthyAfter])
+    expect(secondSummary.removed).toEqual(['healthy-before'])
+    expect(secondSummary.failed).toEqual(['healthy-before'])
+    expect(disposedIds).toContain('virtual:healthy-before')
+    expect(loader.getEntryStatus('healthy-before')?.status).toBe(FiberStatus.FAILED)
+    expect(loader.getEntryStatus('healthy-before')?.diagnostic?.code).toBe(
+      ConfigErrorCode.VALIDATION_FAILED,
+    )
+    expect(loader.getEntryStatus('healthy-after')?.status).toBe(FiberStatus.ACTIVE)
+    expect(loader.getEntryFiberUid('healthy-after')).toBe(uidAfter)
+
+    // Fixing the broken `when` expression recovers the entry cleanly.
+    const recoveredSummary = await loader.reconcile([healthyBefore, healthyAfter])
+    expect(recoveredSummary.added).toEqual(['healthy-before'])
+    expect(recoveredSummary.failed).toEqual([])
+    expect(loader.getEntryStatus('healthy-before')?.status).toBe(FiberStatus.ACTIVE)
+    expect(loader.getEntryStatus('healthy-before')?.diagnostic).toBeUndefined()
+    expect(mountedIds).toContain('virtual:healthy-before')
+    expect(mountedIds).toContain('virtual:healthy-after')
   })
 })

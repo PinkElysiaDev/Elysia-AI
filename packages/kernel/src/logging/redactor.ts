@@ -3,6 +3,15 @@ import type { SecretRedactor } from './types.ts'
 /** Minimum plaintext secret length eligible for full-text registration. */
 const MIN_SECRET_LENGTH = 6
 
+/**
+ * Maximum length for pure-alphanumeric secrets that require non-alphanumeric boundary
+ * assertions so short numeric/alphanumeric credentials never corrupt longer IDs.
+ */
+const SHORT_ALPHANUMERIC_SECRET_MAX_LENGTH = 12
+
+/** Matches strings composed strictly of ASCII letters and digits. */
+const ALPHANUMERIC_ONLY_PATTERN = /^[A-Za-z0-9]+$/
+
 /** Replacement marker used when a sensitive object field name matches. */
 export const KEY_REDACTED_MARKER = '[REDACTED]'
 
@@ -28,8 +37,9 @@ const BEARER_TOKEN_PATTERN = /\b(Bearer\s+)[^\s'",;)}\]]+/gi
 /** Matches inline `Basic <base64>` authorization values in free text. */
 const BASIC_AUTH_PATTERN = /\b(Basic\s+)[A-Za-z0-9+/=]{6,}/gi
 
-/** Matches embedded credentials inside URLs (`scheme://user:pass@host`). */
-const URL_CREDENTIAL_PATTERN = /([a-z][a-z0-9+.-]*:\/\/[^/\s:@]+:)([^/\s@]+)(@)/gi
+/** Matches embedded credentials inside URLs (`scheme://user:pass@host` or `scheme://:pass@host`). */
+const URL_CREDENTIAL_PATTERN =
+  /([a-z][a-z0-9+.-]*:\/\/[^/\s:@?#'",;)}\]<>]*:)([^/\s?#'",;)}\]<>]+)(@)/gi
 
 /** Characters escaped before compiling plaintext secrets into a single RegExp. */
 const REGEX_ESCAPE_PATTERN = /[.*+?^${}()|[\]\\]/g
@@ -69,6 +79,32 @@ function escapeRegExp(literal: string): string {
   return literal.replace(REGEX_ESCAPE_PATTERN, '\\$&')
 }
 
+function toSecretPatternFragment(secret: string): string {
+  const escaped = escapeRegExp(secret)
+  if (
+    secret.length < SHORT_ALPHANUMERIC_SECRET_MAX_LENGTH &&
+    ALPHANUMERIC_ONLY_PATTERN.test(secret)
+  ) {
+    return `(?<![A-Za-z0-9])${escaped}(?![A-Za-z0-9])`
+  }
+  return escaped
+}
+
+/**
+ * Scrub inline `Bearer`, `Basic`, and embedded URL (`scheme://user:pass@host`) credentials
+ * from arbitrary text without altering unrelated content.
+ *
+ * @param input - Raw string value, config literal, or log line.
+ * @returns Sanitized text with inline credentials replaced by `***`.
+ */
+export function scrubInlineCredentials(input: string): string {
+  if (input.length === 0) return input
+  return input
+    .replace(BEARER_TOKEN_PATTERN, `$1${VALUE_REDACTED_MARKER}`)
+    .replace(BASIC_AUTH_PATTERN, `$1${VALUE_REDACTED_MARKER}`)
+    .replace(URL_CREDENTIAL_PATTERN, `$1${VALUE_REDACTED_MARKER}$3`)
+}
+
 /**
  * Determine whether an object property name denotes sensitive credential material.
  *
@@ -84,7 +120,7 @@ function buildSecretMatcher(secrets: ReadonlySet<string>): RegExp | null {
   // Sort longest-first so overlapping secrets never leave trailing plaintext fragments.
   const sortedPatterns = [...secrets]
     .sort((left, right) => right.length - left.length)
-    .map(escapeRegExp)
+    .map(toSecretPatternFragment)
   return new RegExp(sortedPatterns.join('|'), 'g')
 }
 
@@ -151,9 +187,7 @@ export class DefaultSecretRedactor implements SecretRedactor {
     if (secretPattern !== null) {
       sanitized = sanitized.replace(secretPattern, VALUE_REDACTED_MARKER)
     }
-    sanitized = sanitized.replace(BEARER_TOKEN_PATTERN, `$1${VALUE_REDACTED_MARKER}`)
-    sanitized = sanitized.replace(BASIC_AUTH_PATTERN, `$1${VALUE_REDACTED_MARKER}`)
-    return sanitized.replace(URL_CREDENTIAL_PATTERN, `$1${VALUE_REDACTED_MARKER}$3`)
+    return scrubInlineCredentials(sanitized)
   }
 
   /**

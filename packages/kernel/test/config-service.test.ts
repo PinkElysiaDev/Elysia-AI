@@ -2,6 +2,7 @@ import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { z } from 'zod'
 import {
   type CloseableWatcher,
   ConfigErrorCode,
@@ -13,9 +14,12 @@ import {
   createKernel,
   definePlugin,
   ElysiaError,
+  FiberStatus,
   HotReloadLevel,
   type KernelHandle,
   LoaderServiceImpl,
+  maskConfigForApi,
+  maskJsoncTextForApi,
   RootChildGroup,
   SecretStore,
   ShutdownReason,
@@ -500,5 +504,394 @@ describe('ConfigService patch(), watch(), setSecret(), L0/L1/L2 reconciliation, 
     watcher.stop()
     expect(isClosed).toBe(true)
     expect(watcher.isRunning).toBe(false)
+  })
+})
+
+describe('Plugin .meta({ secret: true }) wiring, dynamic index shift, and URL credential mask scrubbing', () => {
+  it('blocks plaintext plugin secret in production, masks getMaskedSnapshot, syncs redactor, and tracks shifted entry indices', async () => {
+    const workspaceDir = await createTempWorkspaceDir()
+    const configPath = path.join(workspaceDir, CONFIG_FILENAME)
+    const secretsPath = path.join(workspaceDir, SECRETS_FILENAME)
+    const plaintextPassphrase = 'ultra-custom-passphrase-884422'
+    const managedPassphraseKey = 'vault.custom_passphrase'
+    const managedPassphraseValue = 'vault-resolved-passphrase-773311'
+    const managedAccountCodeKey = 'vault.acc_code'
+
+    const vaultPluginSchema = z.object({
+      customPassphrase: z.string().meta({ secret: true }),
+      accounts: z
+        .array(
+          z.object({
+            label: z.string(),
+            passcode: z.string().meta({ secret: true }),
+          }),
+        )
+        .optional(),
+    })
+
+    // 1. Production mode: plaintext in non-heuristic .meta({ secret: true }) field blocks plugin load,
+    //    yet still masks getMaskedSnapshot() and registers the value into kernel.redactor.
+    await writeFile(
+      configPath,
+      JSON.stringify(
+        {
+          schemaVersion: 1,
+          runtime: { strictSecrets: false },
+          entries: [
+            {
+              id: 'vault-plugin',
+              plugin: 'virtual:vault-plugin',
+              enabled: true,
+              config: { customPassphrase: plaintextPassphrase },
+            },
+          ],
+        },
+        null,
+        2,
+      ),
+      UTF8_ENCODING,
+    )
+
+    let prodApplyCount = 0
+    const prodKernel = createSilentKernel(workspaceDir)
+    await Promise.resolve(
+      prodKernel.mountRootChild(RootChildGroup.CONTROL_PLANE, ConfigServiceImpl, {
+        configPath,
+        secretsPath,
+        redactor: prodKernel.redactor,
+        env: { NODE_ENV: 'production' },
+      }),
+    )
+    await Promise.resolve(
+      prodKernel.mountRootChild(RootChildGroup.CONTROL_PLANE, LoaderServiceImpl, {
+        rootDir: workspaceDir,
+        moduleImporter: async () => ({
+          default: definePlugin({
+            name: 'vault-plugin',
+            Config: vaultPluginSchema,
+            apply() {
+              prodApplyCount += 1
+            },
+          }),
+        }),
+      }),
+    )
+
+    const prodConfig = prodKernel.root.get('config', true) as ConfigService
+    const prodLoader = prodKernel.root.get('loader', true) as LoaderServiceImpl
+    const prodReconcile = await prodLoader.reconcile(prodConfig.getSnapshot().data.entries)
+
+    expect(prodApplyCount).toBe(0)
+    expect(prodReconcile.failed).toEqual(['vault-plugin'])
+    expect(prodLoader.getEntryStatus('vault-plugin')?.status).toBe(FiberStatus.FAILED)
+    expect(prodLoader.getEntryStatus('vault-plugin')?.diagnostic?.code).toBe(
+      ConfigErrorCode.SECRET_PLAINTEXT,
+    )
+
+    const prodMasked = prodConfig.getMaskedSnapshot()
+    const prodEntries = prodMasked.data.entries as readonly {
+      readonly config: { readonly customPassphrase: unknown }
+    }[]
+    expect(prodEntries[0]?.config.customPassphrase).toEqual({
+      masked: true,
+      source: 'plaintext',
+      value: '***',
+    })
+    expect(prodMasked.rawJsonc).not.toContain(plaintextPassphrase)
+    expect(prodKernel.redactor.redactString(`leak=${plaintextPassphrase}`)).toBe('leak=***')
+
+    // 2. Production mode with ${secret:...}: mounts cleanly, masks with ref, survives entry array index shift,
+    //    rejects later plaintext patch on shifted index, and unregisters on disable/unload.
+    await writeSecretsFixture(secretsPath, {
+      [managedPassphraseKey]: managedPassphraseValue,
+      [managedAccountCodeKey]: 'nested-account-passcode-9911',
+    })
+    await writeFile(
+      configPath,
+      JSON.stringify(
+        {
+          schemaVersion: 1,
+          runtime: { strictSecrets: true },
+          entries: [
+            {
+              id: 'vault-plugin',
+              plugin: 'virtual:vault-plugin',
+              enabled: true,
+              config: {
+                customPassphrase: `\${secret:${managedPassphraseKey}}`,
+                accounts: [{ label: 'primary', passcode: `\${secret:${managedAccountCodeKey}}` }],
+              },
+            },
+          ],
+        },
+        null,
+        2,
+      ),
+      UTF8_ENCODING,
+    )
+
+    const seenPassphrases: string[] = []
+    const okKernel = createSilentKernel(workspaceDir)
+    await Promise.resolve(
+      okKernel.mountRootChild(RootChildGroup.CONTROL_PLANE, ConfigServiceImpl, {
+        configPath,
+        secretsPath,
+        redactor: okKernel.redactor,
+        env: { NODE_ENV: 'production' },
+      }),
+    )
+    await Promise.resolve(
+      okKernel.mountRootChild(RootChildGroup.CONTROL_PLANE, LoaderServiceImpl, {
+        rootDir: workspaceDir,
+        moduleImporter: async (specifier) => {
+          if (specifier === 'virtual:front-plugin') {
+            return { default: definePlugin({ name: 'front-plugin', apply() {} }) }
+          }
+          return {
+            default: definePlugin({
+              name: 'vault-plugin',
+              Config: vaultPluginSchema,
+              apply(_ctx, cfg) {
+                seenPassphrases.push(cfg.customPassphrase)
+              },
+            }),
+          }
+        },
+      }),
+    )
+
+    const okConfig = okKernel.root.get('config', true) as ConfigService
+    const okLoader = okKernel.root.get('loader', true) as LoaderServiceImpl
+    await okLoader.reconcile(okConfig.getSnapshot().data.entries)
+    expect(seenPassphrases).toEqual([managedPassphraseValue])
+    expect(okKernel.redactor.redactString(`val=${managedPassphraseValue}`)).toBe('val=***')
+
+    // Insert a new entry at index 0, shifting vault-plugin from index 0 -> index 1.
+    const currentEntries = okConfig.getSnapshot().data.entries
+    await okConfig.patch({
+      expectedRev: okConfig.getSnapshot().rev,
+      actor: 'test:admin',
+      summary: 'prepend front entry to shift vault-plugin to index 1',
+      edits: [
+        {
+          path: ['entries'],
+          value: [
+            {
+              id: 'front-plugin',
+              plugin: 'virtual:front-plugin',
+              enabled: true,
+              config: { customPassphrase: 'public-label-not-secret' },
+            },
+            {
+              ...currentEntries[0],
+              config: {
+                customPassphrase: `\${secret:${managedPassphraseKey}}`,
+                accounts: [{ label: 'primary', passcode: `\${secret:${managedAccountCodeKey}}` }],
+              },
+            },
+          ],
+        },
+      ],
+    })
+
+    const shiftedMasked = okConfig.getMaskedSnapshot()
+    const shiftedEntries = shiftedMasked.data.entries as readonly {
+      readonly config: {
+        readonly customPassphrase: unknown
+        readonly accounts?: readonly { readonly label: string; readonly passcode: unknown }[]
+      }
+    }[]
+    expect(shiftedEntries[0]?.config.customPassphrase).toBe('public-label-not-secret')
+    expect(shiftedEntries[1]?.config.customPassphrase).toEqual({
+      masked: true,
+      source: 'secret',
+      ref: managedPassphraseKey,
+      value: '***',
+    })
+    expect(shiftedEntries[1]?.config.accounts?.[0]?.passcode).toEqual({
+      masked: true,
+      source: 'secret',
+      ref: 'vault.acc_code',
+      value: '***',
+    })
+
+    // Attempting to write plaintext into the shifted index 1 secret field must be rejected.
+    await expect(
+      okConfig.patch({
+        expectedRev: okConfig.getSnapshot().rev,
+        actor: 'test:admin',
+        summary: 'attempt plaintext secret write after shift',
+        edits: [
+          {
+            path: ['entries', 1, 'config', 'customPassphrase'],
+            value: 'sneaky-plaintext-after-shift',
+          },
+        ],
+      }),
+    ).rejects.toMatchObject({ code: ConfigErrorCode.SECRET_PLAINTEXT })
+
+    // 3. Dev mode (strictSecrets: false, NODE_ENV=development): plaintext mounts with warning,
+    //    is masked in getMaskedSnapshot, enters redactor, and unregisters cleanly when disabled.
+    const devPassphrase = 'dev-only-custom-passphrase-5566'
+    await writeFile(
+      configPath,
+      JSON.stringify(
+        {
+          schemaVersion: 1,
+          runtime: { strictSecrets: false },
+          entries: [
+            {
+              id: 'vault-dev',
+              plugin: 'virtual:vault-dev',
+              enabled: true,
+              config: { customPassphrase: devPassphrase },
+            },
+          ],
+        },
+        null,
+        2,
+      ),
+      UTF8_ENCODING,
+    )
+
+    const devKernel = createSilentKernel(workspaceDir)
+    await Promise.resolve(
+      devKernel.mountRootChild(RootChildGroup.CONTROL_PLANE, ConfigServiceImpl, {
+        configPath,
+        secretsPath,
+        redactor: devKernel.redactor,
+        env: { NODE_ENV: 'development' },
+      }),
+    )
+    await Promise.resolve(
+      devKernel.mountRootChild(RootChildGroup.CONTROL_PLANE, LoaderServiceImpl, {
+        rootDir: workspaceDir,
+        moduleImporter: async () => ({
+          default: definePlugin({
+            name: 'vault-dev',
+            Config: vaultPluginSchema,
+            apply() {},
+          }),
+        }),
+      }),
+    )
+
+    const devConfig = devKernel.root.get('config', true) as ConfigService
+    const devLoader = devKernel.root.get('loader', true) as LoaderServiceImpl
+    await devLoader.reconcile(devConfig.getSnapshot().data.entries)
+
+    expect(devLoader.getEntryStatus('vault-dev')?.status).toBe(FiberStatus.ACTIVE)
+    expect(devKernel.redactor.redactString(`dbg=${devPassphrase}`)).toBe('dbg=***')
+    const devMasked = devConfig.getMaskedSnapshot()
+    const devEntries = devMasked.data.entries as readonly {
+      readonly config: { readonly customPassphrase: unknown }
+    }[]
+    expect(devEntries[0]?.config.customPassphrase).toEqual({
+      masked: true,
+      source: 'plaintext',
+      value: '***',
+    })
+    expect(devMasked.rawJsonc).not.toContain(devPassphrase)
+
+    // Disabling the entry disposes its effect and unregisters the dynamic secret pointers.
+    await devLoader.disableEntry('vault-dev', 'test:admin')
+    expect(devLoader.getEntryStatus('vault-dev')?.status).toBe(FiberStatus.DISPOSED)
+    expect(devKernel.redactor.redactString(`after=${devPassphrase}`)).toBe(`after=${devPassphrase}`)
+  })
+
+  it('scrubs embedded URL credentials and Bearer/Basic tokens in both getMaskedSnapshot().data and maskJsoncTextForApi', async () => {
+    const workspaceDir = await createTempWorkspaceDir()
+    const configPath = path.join(workspaceDir, CONFIG_FILENAME)
+    const secretsPath = path.join(workspaceDir, SECRETS_FILENAME)
+    const dbPassword = 'S3cr3tPass'
+    const redisPassword = 'RedisPass99!'
+    const bearerJwt = 'eyJhbGciOiJIUzI1NiJ9.payload.sig'
+    const basicCreds = 'YWRtaW46UzNjcjN0UGFzcw=='
+    const pgUrl = `postgres://admin:${dbPassword}@db.internal:5432/elysia`
+    const redisUrl = `redis://:${redisPassword}@cache.internal:6379/0`
+
+    const rawJsonc = `{
+  // Production database connection string
+  "schemaVersion": 1,
+  "runtime": {
+    "strictSecrets": true
+  },
+  "database": {
+    "dialect": "postgres",
+    "url": "${pgUrl}"
+  },
+  "webui": {
+    "auth": {
+      "mode": "token",
+      "adminToken": "\${secret:${SECRET_KEY_ADMIN_TOKEN}}"
+    }
+  },
+  "entries": [
+    {
+      "id": "cache-worker",
+      "plugin": "virtual:cache-worker",
+      "enabled": true,
+      "config": {
+        "cacheEndpoint": "${redisUrl}",
+        "upstreamHeader": "Bearer ${bearerJwt}",
+        "proxyHeader": "Basic ${basicCreds}",
+        "safeEndpoint": "https://api.internal:8443/v1"
+      }
+    }
+  ]
+}
+`
+    await writeFile(configPath, rawJsonc, UTF8_ENCODING)
+    await writeSecretsFixture(secretsPath, { [SECRET_KEY_ADMIN_TOKEN]: SECRET_VALUE_ADMIN })
+
+    // Standalone maskJsoncTextForApi scrubs URL passwords and Bearer/Basic while keeping comments and exact ${secret:...}.
+    const maskedStandaloneJsonc = maskJsoncTextForApi(rawJsonc)
+    expect(maskedStandaloneJsonc).toContain('// Production database connection string')
+    expect(maskedStandaloneJsonc).toContain(`\${secret:${SECRET_KEY_ADMIN_TOKEN}}`)
+    expect(maskedStandaloneJsonc).toContain('postgres://admin:***@db.internal:5432/elysia')
+    expect(maskedStandaloneJsonc).toContain('redis://:***@cache.internal:6379/0')
+    expect(maskedStandaloneJsonc).toContain('Bearer ***')
+    expect(maskedStandaloneJsonc).toContain('Basic ***')
+    expect(maskedStandaloneJsonc).toContain('https://api.internal:8443/v1')
+    expect(maskedStandaloneJsonc).not.toContain(dbPassword)
+    expect(maskedStandaloneJsonc).not.toContain(redisPassword)
+    expect(maskedStandaloneJsonc).not.toContain(bearerJwt)
+    expect(maskedStandaloneJsonc).not.toContain(basicCreds)
+
+    // Full ConfigService.getMaskedSnapshot() scrubs both data tree and rawJsonc.
+    const kernel = createSilentKernel(workspaceDir)
+    await Promise.resolve(
+      kernel.mountRootChild(RootChildGroup.CONTROL_PLANE, ConfigServiceImpl, {
+        configPath,
+        secretsPath,
+        redactor: kernel.redactor,
+        env: { NODE_ENV: 'production' },
+      }),
+    )
+
+    const config = kernel.root.get('config', true) as ConfigService
+    const masked = config.getMaskedSnapshot()
+    const maskedDb = masked.data.database as { readonly url: string }
+    const maskedEntries = masked.data.entries as readonly {
+      readonly config: Readonly<Record<string, unknown>>
+    }[]
+
+    expect(maskedDb.url).toBe('postgres://admin:***@db.internal:5432/elysia')
+    expect(maskedEntries[0]?.config.cacheEndpoint).toBe('redis://:***@cache.internal:6379/0')
+    expect(maskedEntries[0]?.config.upstreamHeader).toBe('Bearer ***')
+    expect(maskedEntries[0]?.config.proxyHeader).toBe('Basic ***')
+    expect(maskedEntries[0]?.config.safeEndpoint).toBe('https://api.internal:8443/v1')
+
+    const serializedMasked = JSON.stringify(masked)
+    expect(serializedMasked).not.toContain(dbPassword)
+    expect(serializedMasked).not.toContain(redisPassword)
+    expect(serializedMasked).not.toContain(bearerJwt)
+    expect(serializedMasked).not.toContain(basicCreds)
+
+    // Direct maskConfigForApi also scrubs inline placeholders followed by URL credentials.
+    const directMasked = maskConfigForApi(config.getSnapshot().data)
+    expect((directMasked.database as { readonly url: string }).url).toBe(
+      'postgres://admin:***@db.internal:5432/elysia',
+    )
   })
 })

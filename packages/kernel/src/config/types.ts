@@ -1,3 +1,5 @@
+import type { Disposable } from '../cordis-facade.ts'
+
 /** Domain identifier shared by all configuration-layer errors. */
 export const CONFIG_ERROR_DOMAIN = 'config' as const
 
@@ -571,6 +573,15 @@ export interface ConfigService {
     pointer: string,
     listener: (nextValue: unknown, previousValue: unknown) => void,
   ): ConfigWatchUnsubscribe
+  /**
+   * Register plugin-declared secret JSON Pointers relative to `entries[i].config` for `entryId`.
+   *
+   * Resolves entry array indices dynamically by `entryId`, immediately syncs plaintext values
+   * into the kernel redactor, and enforces strict-mode plaintext secret rejection.
+   * Optional on the interface to remain compatible with lightweight test stubs; always
+   * implemented by {@link ConfigServiceImpl}.
+   */
+  registerExtraSecretPointers?(entryId: string, relativePointers: readonly string[]): Disposable
 }
 
 /** Construction parameters shared by all configuration-domain error classes. */

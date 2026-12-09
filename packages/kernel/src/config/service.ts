@@ -1,5 +1,5 @@
 import { readFile } from 'node:fs/promises'
-import { type Context, Service } from '../cordis-facade.ts'
+import { type Context, type Disposable, Service } from '../cordis-facade.ts'
 import { ElysiaError, ErrorDomain } from '../errors.ts'
 import type { LoaderService } from '../loader/types.ts'
 import { createSecretRedactor } from '../logging/redactor.ts'
@@ -7,10 +7,13 @@ import type { SecretRedactor } from '../logging/types.ts'
 import { type ConfigDiffResult, computeConfigDiff, isJsonValueEqual } from './diff-tier.ts'
 import { formatValidationIssues, fromJsonPointer, validateConfigDocument } from './parser.ts'
 import {
+  auditRegisteredEntrySecrets,
+  expandEntryExtraSecretPointers,
   findEntryIdsReferencingSecret,
   isStrictSecretModeEnabled,
   maskConfigForApi,
   maskJsoncTextForApi,
+  normalizeRelativeSecretPointer,
   resolveConfigSecrets,
   resolveDefaultSecretsPath,
   SecretStore,
@@ -102,6 +105,11 @@ interface ActiveConfigState {
 interface WatchSubscription {
   readonly pointer: string
   readonly listener: (nextValue: unknown, previousValue: unknown) => void
+}
+
+interface EntrySecretRegistration {
+  readonly entryId: string
+  readonly relativePaths: readonly (readonly string[])[]
 }
 
 interface EvaluatedConfigText {
@@ -236,6 +244,8 @@ export class ConfigServiceImpl extends Service implements ConfigService {
   private readonly redactor: SecretRedactor
   private readonly writeMutex = new AsyncSerialMutex()
   private readonly watchers = new Set<WatchSubscription>()
+  private readonly entrySecretRegistrations = new Set<EntrySecretRegistration>()
+  private readonly rejectedEntrySecretPointers = new Map<string, readonly (readonly string[])[]>()
   private fileWatcher: ConfigFileWatcher | null = null
   private state: ActiveConfigState | null = null
 
@@ -286,12 +296,13 @@ export class ConfigServiceImpl extends Service implements ConfigService {
   /** Return a fully masked configuration view safe for WebUI and external RPC consumers. */
   getMaskedSnapshot(): MaskedConfigSnapshot {
     const active = this.requireState()
-    const cstMaskedJsonc = maskJsoncTextForApi(active.rawJsonc, this.options.extraSecretPointers)
+    const extraSecretPointers = this.buildEffectiveExtraSecretPointers(active.rawConfig)
+    const cstMaskedJsonc = maskJsoncTextForApi(active.rawJsonc, extraSecretPointers)
     return Object.freeze({
       rev: active.rev,
       snapshotHash: active.snapshotHash,
       rawJsonc: this.redactor.redactString(cstMaskedJsonc),
-      data: deepFreezeValue(maskConfigForApi(active.rawConfig, this.options.extraSecretPointers)),
+      data: deepFreezeValue(maskConfigForApi(active.rawConfig, extraSecretPointers)),
     })
   }
 
@@ -360,6 +371,34 @@ export class ConfigServiceImpl extends Service implements ConfigService {
     }
   }
 
+  /**
+   * Register plugin-declared relative secret JSON Pointers keyed by `entryId`, immediately
+   * synchronizing values into {@link SecretRedactor} and enforcing strict plaintext rejection.
+   */
+  registerExtraSecretPointers(entryId: string, relativePointers: readonly string[]): Disposable {
+    const relativePaths = relativePointers.map(normalizeRelativeSecretPointer)
+    if (relativePaths.length === 0) {
+      return () => {}
+    }
+
+    const registration: EntrySecretRegistration = { entryId, relativePaths }
+    this.entrySecretRegistrations.add(registration)
+
+    if (this.state !== null) {
+      this.auditAndSyncEntrySecretRegistration(this.state, registration)
+    }
+
+    let isDisposed = false
+    return () => {
+      if (isDisposed) return
+      isDisposed = true
+      this.entrySecretRegistrations.delete(registration)
+      if (this.state !== null) {
+        this.refreshActiveRedactor(this.state)
+      }
+    }
+  }
+
   private requireState(): ActiveConfigState {
     if (this.state === null) {
       throw new ElysiaError({
@@ -397,6 +436,8 @@ export class ConfigServiceImpl extends Service implements ConfigService {
         this.fileWatcher?.stop()
         this.fileWatcher = null
         this.watchers.clear()
+        this.entrySecretRegistrations.clear()
+        this.rejectedEntrySecretPointers.clear()
       }
     }, WATCHER_EFFECT_LABEL)
   }
@@ -414,6 +455,7 @@ export class ConfigServiceImpl extends Service implements ConfigService {
       parsed.config.runtime.strictSecrets,
       this.options.env,
     )
+    const extraSecretPointers = this.buildEffectiveExtraSecretPointers(parsed.config)
     const secretOutcome = resolveConfigSecrets(parsed.config, {
       getSecret: (key) => this.secretStore.get(key),
       env: this.options.env,
@@ -421,16 +463,9 @@ export class ConfigServiceImpl extends Service implements ConfigService {
       filePath: this.options.configPath,
       rootNode: parsed.rootNode,
       lineStartOffsets: parsed.lineStartOffsets,
-      extraSecretPointers: this.options.extraSecretPointers,
+      extraSecretPointers,
       onPlaintextWarning: shouldEmitWarnings
-        ? (issue) => {
-            this.ctx
-              .logger(CONFIG_LOGGER_SCOPE)
-              .warn(
-                { pointer: issue.jsonPointer, line: issue.line, column: issue.column },
-                `${issue.message} (${issue.suggestion ?? ''})`,
-              )
-          }
+        ? (issue) => this.logPlaintextSecretWarning(issue)
         : undefined,
     })
 
@@ -469,12 +504,114 @@ export class ConfigServiceImpl extends Service implements ConfigService {
       resolvedSecretValues: evaluated.resolvedSecretValues,
     }
     this.state = nextState
-    syncSecretsToRedactor(
-      this.redactor,
-      this.secretStore.listValues(),
-      evaluated.resolvedSecretValues,
-    )
+    this.pruneRemovedRejectedPointers(evaluated.rawConfig)
+    this.refreshActiveRedactor(nextState)
     return nextState
+  }
+
+  private logPlaintextSecretWarning(issue: ConfigValidationIssue): void {
+    this.ctx
+      .logger(CONFIG_LOGGER_SCOPE)
+      .warn(
+        { pointer: issue.jsonPointer, line: issue.line, column: issue.column },
+        `${issue.message} (${issue.suggestion ?? ''})`,
+      )
+  }
+
+  private auditAndSyncEntrySecretRegistration(
+    active: ActiveConfigState,
+    registration: EntrySecretRegistration,
+  ): void {
+    const isStrict = isStrictSecretModeEnabled(
+      active.rawConfig.runtime.strictSecrets,
+      this.options.env,
+    )
+    const audit = auditRegisteredEntrySecrets({
+      rawConfig: active.rawConfig,
+      resolvedConfig: active.resolvedConfig,
+      rawJsonc: active.rawJsonc,
+      entryId: registration.entryId,
+      relativePaths: registration.relativePaths,
+      isStrictSecrets: isStrict,
+      filePath: this.options.configPath,
+      onPlaintextWarning: (issue) => this.logPlaintextSecretWarning(issue),
+    })
+
+    if (audit.issues.length > 0) {
+      this.entrySecretRegistrations.delete(registration)
+      this.rejectedEntrySecretPointers.set(registration.entryId, registration.relativePaths)
+      this.refreshActiveRedactor(active)
+      throw createValidationRejectionError(audit.issues)
+    }
+
+    this.rejectedEntrySecretPointers.delete(registration.entryId)
+    this.refreshActiveRedactor(active)
+  }
+
+  private buildDynamicEntrySecretPointers(config: ElysiaRootConfig): Set<string> {
+    const dynamicPointers = new Set<string>()
+    for (const registration of this.entrySecretRegistrations) {
+      expandEntryExtraSecretPointers(
+        config,
+        registration.entryId,
+        registration.relativePaths,
+        dynamicPointers,
+      )
+    }
+    for (const [entryId, relativePaths] of this.rejectedEntrySecretPointers) {
+      expandEntryExtraSecretPointers(config, entryId, relativePaths, dynamicPointers)
+    }
+    return dynamicPointers
+  }
+
+  private buildEffectiveExtraSecretPointers(
+    config: ElysiaRootConfig,
+  ): ReadonlySet<string> | undefined {
+    const dynamicPointers = this.buildDynamicEntrySecretPointers(config)
+    const staticPointers = this.options.extraSecretPointers
+    if (dynamicPointers.size === 0) {
+      return staticPointers
+    }
+    if (staticPointers !== undefined) {
+      for (const pointer of staticPointers) {
+        dynamicPointers.add(pointer)
+      }
+    }
+    return dynamicPointers
+  }
+
+  private buildCombinedExtraSecretPointers(
+    previousConfig: ElysiaRootConfig,
+    nextConfig: ElysiaRootConfig,
+  ): ReadonlySet<string> | undefined {
+    const previousPointers = this.buildEffectiveExtraSecretPointers(previousConfig)
+    const nextPointers = this.buildEffectiveExtraSecretPointers(nextConfig)
+    if (previousPointers === undefined) return nextPointers
+    if (nextPointers === undefined) return previousPointers
+    return new Set([...previousPointers, ...nextPointers])
+  }
+
+  private pruneRemovedRejectedPointers(config: ElysiaRootConfig): void {
+    if (this.rejectedEntrySecretPointers.size === 0) return
+    const activeIds = new Set(config.entries.map((entry) => entry.id))
+    for (const entryId of [...this.rejectedEntrySecretPointers.keys()]) {
+      if (!activeIds.has(entryId)) {
+        this.rejectedEntrySecretPointers.delete(entryId)
+      }
+    }
+  }
+
+  private refreshActiveRedactor(active: ActiveConfigState): void {
+    const refreshed = resolveConfigSecrets(active.rawConfig, {
+      getSecret: (key) => this.secretStore.get(key),
+      env: this.options.env,
+      isStrictSecrets: false,
+      filePath: this.options.configPath,
+      extraSecretPointers: this.buildEffectiveExtraSecretPointers(active.rawConfig),
+    })
+    syncSecretsToRedactor(this.redactor, this.secretStore.listValues(), [
+      ...refreshed.resolvedSecretValues,
+    ])
   }
 
   private async persistPatchedConfig(
@@ -522,7 +659,10 @@ export class ConfigServiceImpl extends Service implements ConfigService {
     }
 
     const diff = computeConfigDiff(previousState.resolvedConfig, evaluated.resolvedConfig, {
-      extraSecretPointers: this.options.extraSecretPointers,
+      extraSecretPointers: this.buildCombinedExtraSecretPointers(
+        previousState.rawConfig,
+        evaluated.rawConfig,
+      ),
     })
     const nextRev = previousState.rev + 1
     const nextHash = computeContentHash(merged.nextText)
@@ -574,7 +714,10 @@ export class ConfigServiceImpl extends Service implements ConfigService {
     }
 
     const diff = computeConfigDiff(previousState.resolvedConfig, evaluated.resolvedConfig, {
-      extraSecretPointers: this.options.extraSecretPointers,
+      extraSecretPointers: this.buildCombinedExtraSecretPointers(
+        previousState.rawConfig,
+        evaluated.rawConfig,
+      ),
     })
     const committed = this.commitState(previousState.rev + 1, diskText, evaluated)
     this.fileWatcher?.recordSelfWriteHash(committed.snapshotHash)
@@ -603,16 +746,15 @@ export class ConfigServiceImpl extends Service implements ConfigService {
           { secretKey, issueCount: evaluated.issues.length },
           'skipped config reconciliation because config validation failed after secret update',
         )
-      syncSecretsToRedactor(
-        this.redactor,
-        this.secretStore.listValues(),
-        previousState.resolvedSecretValues,
-      )
+      this.refreshActiveRedactor(previousState)
       return
     }
 
     const realDiff = computeConfigDiff(previousState.resolvedConfig, evaluated.resolvedConfig, {
-      extraSecretPointers: this.options.extraSecretPointers,
+      extraSecretPointers: this.buildCombinedExtraSecretPointers(
+        previousState.rawConfig,
+        evaluated.rawConfig,
+      ),
     })
     const referencedEntryIds = findEntryIdsReferencingSecret(previousState.rawConfig, secretKey)
     const affectedEntryIds = [...new Set([...realDiff.affectedEntryIds, ...referencedEntryIds])]

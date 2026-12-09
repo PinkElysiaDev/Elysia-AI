@@ -10,12 +10,14 @@ import {
 } from 'jsonc-parser'
 import { z } from 'zod'
 import { ElysiaError, ErrorDomain } from '../errors.ts'
-import { isSensitiveFieldName } from '../logging/redactor.ts'
+import { isSensitiveFieldName, scrubInlineCredentials } from '../logging/redactor.ts'
 import type { SecretRedactor } from '../logging/types.ts'
 import { isPlainRecord } from './diff-tier.ts'
 import {
+  buildLineStartOffsets,
   DEFAULT_CONFIG_FILE_PATH,
   findJsoncNestingOverflow,
+  fromJsonPointer,
   locateOffset,
   MAX_CONFIG_NESTING_DEPTH,
   type TextPosition,
@@ -49,6 +51,11 @@ const JSON_INDENT_SPACES = 2
 
 const EXACT_PLACEHOLDER_PATTERN = /^\$\{(secret|env):([A-Za-z0-9._-]+)\}$/
 const INLINE_PLACEHOLDER_PATTERN = /\$\{(secret|env):([A-Za-z0-9._-]+)\}/g
+const INLINE_PLACEHOLDER_TEST_PATTERN = /\$\{(secret|env):([A-Za-z0-9._-]+)\}/
+const WILDCARD_SEGMENT = '*'
+const POINTER_PREFIX_CHAR = '/'
+const ENTRIES_KEY = 'entries'
+const ENTRY_CONFIG_KEY = 'config'
 const SECRET_REF_SOURCE = 'secret' as const
 const ENV_REF_SOURCE = 'env' as const
 const PLAINTEXT_SOURCE = 'plaintext' as const
@@ -128,11 +135,42 @@ function locatePathPosition(
   return locateOffset(lineStartOffsets, node ? node.offset : rootNode.offset)
 }
 
+function matchesPointerPattern(segments: JsonPath, patternPointer: string): boolean {
+  const patternSegments = fromJsonPointer(patternPointer)
+  if (patternSegments.length > segments.length) return false
+  for (let index = 0; index < patternSegments.length; index += 1) {
+    const expected = patternSegments[index]
+    if (expected !== WILDCARD_SEGMENT && expected !== String(segments[index])) {
+      return false
+    }
+  }
+  return true
+}
+
+function matchesExtraSecretPointers(
+  segments: JsonPath,
+  extraSecretPointers?: ReadonlySet<string>,
+): boolean {
+  if (!extraSecretPointers || extraSecretPointers.size === 0) return false
+  if (extraSecretPointers.has(toJsonPointer(segments))) return true
+  for (let prefixLength = segments.length - 1; prefixLength > 0; prefixLength -= 1) {
+    if (extraSecretPointers.has(toJsonPointer(segments.slice(0, prefixLength)))) {
+      return true
+    }
+  }
+  for (const candidate of extraSecretPointers) {
+    if (candidate.includes(WILDCARD_SEGMENT) && matchesPointerPattern(segments, candidate)) {
+      return true
+    }
+  }
+  return false
+}
+
 function isSecretTargetPath(
   segments: JsonPath,
   extraSecretPointers?: ReadonlySet<string>,
 ): boolean {
-  return isSecretConfigPath(segments) || extraSecretPointers?.has(toJsonPointer(segments)) === true
+  return isSecretConfigPath(segments) || matchesExtraSecretPointers(segments, extraSecretPointers)
 }
 
 function isSensitiveOrSecretPath(
@@ -560,6 +598,10 @@ function buildMaskedSecretDescriptor(rawValue: string): MaskedSecretDescriptor {
   }
 }
 
+function maskNonSensitiveString(rawValue: string): string {
+  return scrubInlineCredentials(rawValue.replace(INLINE_PLACEHOLDER_PATTERN, MASKED_VALUE))
+}
+
 function maskConfigNode(
   value: unknown,
   segments: JsonPath,
@@ -573,7 +615,7 @@ function maskConfigNode(
     ) {
       return buildMaskedSecretDescriptor(value)
     }
-    return value.replace(INLINE_PLACEHOLDER_PATTERN, MASKED_VALUE)
+    return maskNonSensitiveString(value)
   }
   if (!Array.isArray(value) && !isPlainRecord(value)) return value
 
@@ -621,17 +663,25 @@ function maybeMaskJsoncStringNode(
   extraSecretPointers: ReadonlySet<string> | undefined,
 ): void {
   const rawValue = typeof node.value === 'string' ? node.value : ''
-  if (
-    !isSensitiveOrSecretPath(segments, extraSecretPointers) ||
-    parseExactSecretReference(rawValue) !== undefined
-  ) {
+  if (parseExactSecretReference(rawValue) !== undefined) {
     return
   }
-  edits.push({
-    offset: node.offset,
-    length: node.length,
-    content: MASKED_JSON_STRING_LITERAL,
-  })
+  if (isSensitiveOrSecretPath(segments, extraSecretPointers)) {
+    edits.push({
+      offset: node.offset,
+      length: node.length,
+      content: MASKED_JSON_STRING_LITERAL,
+    })
+    return
+  }
+  const maskedValue = maskNonSensitiveString(rawValue)
+  if (maskedValue !== rawValue) {
+    edits.push({
+      offset: node.offset,
+      length: node.length,
+      content: JSON.stringify(maskedValue),
+    })
+  }
 }
 
 function collectJsoncSecretMaskEdits(
@@ -745,6 +795,297 @@ export function findEntryIdsReferencingSecret(
   return rawConfig.entries
     .filter((entry) => hasSecretReferenceInNode(entry.config, secretKey, 0))
     .map((entry) => entry.id)
+}
+
+/** Options accepted by {@link auditRegisteredEntrySecrets}. */
+export interface EntrySecretAuditOptions {
+  readonly rawConfig: ElysiaRootConfig
+  readonly resolvedConfig: ElysiaRootConfig
+  readonly rawJsonc: string
+  readonly entryId: string
+  readonly relativePaths: readonly (readonly string[])[]
+  readonly isStrictSecrets: boolean
+  readonly filePath?: string
+  readonly onPlaintextWarning?: (issue: ConfigValidationIssue) => void
+}
+
+/** Result returned by {@link auditRegisteredEntrySecrets}. */
+export interface EntrySecretAuditResult {
+  readonly secretValues: readonly string[]
+  readonly issues: readonly ConfigValidationIssue[]
+  readonly warnings: readonly ConfigValidationIssue[]
+}
+
+/**
+ * Normalize a relative secret JSON Pointer (e.g. `"/customPassphrase"` or `"customPassphrase"`)
+ * into unescaped path segments relative to `entries[i].config`.
+ *
+ * @param relativePointer - Relative RFC 6901 pointer or bare property path.
+ * @returns Unescaped path segment array.
+ */
+export function normalizeRelativeSecretPointer(relativePointer: string): readonly string[] {
+  if (relativePointer.length === 0) return []
+  const pointer = relativePointer.startsWith(POINTER_PREFIX_CHAR)
+    ? relativePointer
+    : `${POINTER_PREFIX_CHAR}${relativePointer}`
+  return fromJsonPointer(pointer)
+}
+
+function collectDescendantPointers(
+  value: unknown,
+  currentPath: JsonPath,
+  target: Set<string>,
+  depth: number,
+): void {
+  if (depth > MAX_CONFIG_NESTING_DEPTH) return
+  target.add(toJsonPointer(currentPath))
+  if (Array.isArray(value)) {
+    for (const [index, item] of value.entries()) {
+      collectDescendantPointers(item, [...currentPath, index], target, depth + 1)
+    }
+    return
+  }
+  if (!isPlainRecord(value)) return
+  for (const [key, nested] of Object.entries(value)) {
+    collectDescendantPointers(nested, [...currentPath, key], target, depth + 1)
+  }
+}
+
+function expandWildcardStep(
+  node: unknown,
+  currentPath: JsonPath,
+  relativePath: readonly string[],
+  nextIndex: number,
+  target: Set<string>,
+  nextDepth: number,
+): void {
+  if (Array.isArray(node)) {
+    for (const [itemIndex, item] of node.entries()) {
+      expandRelativeSecretPath(
+        item,
+        [...currentPath, itemIndex],
+        relativePath,
+        nextIndex,
+        target,
+        nextDepth,
+      )
+    }
+    return
+  }
+  if (!isPlainRecord(node)) return
+  for (const [key, nested] of Object.entries(node)) {
+    expandRelativeSecretPath(
+      nested,
+      [...currentPath, key],
+      relativePath,
+      nextIndex,
+      target,
+      nextDepth,
+    )
+  }
+}
+
+function expandRelativeSecretPath(
+  node: unknown,
+  currentPath: JsonPath,
+  relativePath: readonly string[],
+  segmentIndex: number,
+  target: Set<string>,
+  depth: number,
+): void {
+  if (depth > MAX_CONFIG_NESTING_DEPTH) return
+  if (segmentIndex >= relativePath.length) {
+    collectDescendantPointers(node, currentPath, target, depth)
+    return
+  }
+  const segment = relativePath[segmentIndex]
+  if (segment === undefined) return
+  if (segment === WILDCARD_SEGMENT) {
+    expandWildcardStep(node, currentPath, relativePath, segmentIndex + 1, target, depth + 1)
+    return
+  }
+  if (Array.isArray(node)) {
+    const numericIndex = Number(segment)
+    if (Number.isInteger(numericIndex) && numericIndex >= 0 && numericIndex < node.length) {
+      expandRelativeSecretPath(
+        node[numericIndex],
+        [...currentPath, numericIndex],
+        relativePath,
+        segmentIndex + 1,
+        target,
+        depth + 1,
+      )
+    }
+    return
+  }
+  if (isPlainRecord(node) && Object.hasOwn(node, segment)) {
+    expandRelativeSecretPath(
+      node[segment],
+      [...currentPath, segment],
+      relativePath,
+      segmentIndex + 1,
+      target,
+      depth + 1,
+    )
+  }
+}
+
+/**
+ * Dynamically synthesize concrete and wildcard RFC 6901 secret pointers for `entryId`
+ * against the current `config.entries` array so array insertions/removals never shift paths.
+ *
+ * @param config - Root configuration whose `entries` array defines current indices.
+ * @param entryId - Target plugin entry `id`.
+ * @param relativePaths - Normalized relative secret segment paths under `entry.config`.
+ * @param target - Mutable set receiving synthesized pointers.
+ * @returns Matched index in `config.entries`, or `-1` if `entryId` is not present.
+ */
+export function expandEntryExtraSecretPointers(
+  config: ElysiaRootConfig,
+  entryId: string,
+  relativePaths: readonly (readonly string[])[],
+  target: Set<string>,
+): number {
+  const entryIndex = config.entries.findIndex((entry) => entry.id === entryId)
+  if (entryIndex < 0) return entryIndex
+  const entry = config.entries[entryIndex]
+  if (entry === undefined) return -1
+  const basePath: JsonPath = [ENTRIES_KEY, entryIndex, ENTRY_CONFIG_KEY]
+  for (const relativePath of relativePaths) {
+    target.add(toJsonPointer([...basePath, ...relativePath]))
+    expandRelativeSecretPath(entry.config, basePath, relativePath, 0, target, 0)
+  }
+  return entryIndex
+}
+
+function collectMatchingSecretStrings(
+  value: unknown,
+  segments: JsonPath,
+  targetPointers: ReadonlySet<string>,
+  collected: Set<string>,
+  depth: number,
+): void {
+  if (typeof value === 'string') {
+    if (
+      value.length > 0 &&
+      !INLINE_PLACEHOLDER_TEST_PATTERN.test(value) &&
+      matchesExtraSecretPointers(segments, targetPointers)
+    ) {
+      collected.add(value)
+    }
+    return
+  }
+  const nextDepth = depth + 1
+  if (nextDepth > MAX_CONFIG_NESTING_DEPTH) return
+  if (Array.isArray(value)) {
+    for (const [index, item] of value.entries()) {
+      collectMatchingSecretStrings(item, [...segments, index], targetPointers, collected, nextDepth)
+    }
+    return
+  }
+  if (!isPlainRecord(value)) return
+  for (const [key, nested] of Object.entries(value)) {
+    collectMatchingSecretStrings(nested, [...segments, key], targetPointers, collected, nextDepth)
+  }
+}
+
+function walkRawEntrySecretAudit(
+  value: unknown,
+  segments: JsonPath,
+  state: SecretWalkState,
+  depth: number,
+): void {
+  if (typeof value === 'string') {
+    const isTarget = matchesExtraSecretPointers(segments, state.options.extraSecretPointers)
+    if (isTarget && value.length > 0 && !INLINE_PLACEHOLDER_TEST_PATTERN.test(value)) {
+      recordPlaintextSecretViolation(value, segments, state)
+    }
+    return
+  }
+  const nextDepth = depth + 1
+  if (nextDepth > MAX_CONFIG_NESTING_DEPTH) return
+  if (Array.isArray(value)) {
+    for (const [index, item] of value.entries()) {
+      walkRawEntrySecretAudit(item, [...segments, index], state, nextDepth)
+    }
+    return
+  }
+  if (!isPlainRecord(value)) return
+  for (const [key, nested] of Object.entries(value)) {
+    walkRawEntrySecretAudit(nested, [...segments, key], state, nextDepth)
+  }
+}
+
+function createEntryAuditWalkState(
+  options: EntrySecretAuditOptions,
+  entryPointers: ReadonlySet<string>,
+): SecretWalkState {
+  const rootNode =
+    findJsoncNestingOverflow(options.rawJsonc, MAX_CONFIG_NESTING_DEPTH) === undefined
+      ? parseTree(options.rawJsonc, [], JSONC_MASK_PARSE_OPTIONS)
+      : undefined
+  const lineStartOffsets = rootNode ? buildLineStartOffsets(options.rawJsonc) : undefined
+
+  return {
+    options: {
+      getSecret: () => undefined,
+      isStrictSecrets: options.isStrictSecrets,
+      filePath: options.filePath,
+      rootNode,
+      lineStartOffsets,
+      extraSecretPointers: entryPointers,
+      onPlaintextWarning: options.onPlaintextWarning,
+    },
+    env: {},
+    filePath: options.filePath ?? DEFAULT_CONFIG_FILE_PATH,
+    resolvedSecrets: new Set<string>(),
+    issues: [],
+    warnings: [],
+  }
+}
+
+/**
+ * Audit an entry's raw and resolved configuration against newly registered plugin secret
+ * pointers, recording plaintext violations (blocking in strict mode, warning in dev mode)
+ * and collecting secret values for {@link SecretRedactor}.
+ *
+ * @param options - Active config snapshots, raw JSONC text, entry ID, and strict mode flag.
+ * @returns Collected secret values, blocking strict-mode issues, and dev-mode warnings.
+ */
+export function auditRegisteredEntrySecrets(
+  options: EntrySecretAuditOptions,
+): EntrySecretAuditResult {
+  const entryPointers = new Set<string>()
+  const entryIndex = expandEntryExtraSecretPointers(
+    options.rawConfig,
+    options.entryId,
+    options.relativePaths,
+    entryPointers,
+  )
+  const rawEntry = entryIndex >= 0 ? options.rawConfig.entries[entryIndex] : undefined
+  if (rawEntry === undefined) {
+    return { secretValues: [], issues: [], warnings: [] }
+  }
+
+  const state = createEntryAuditWalkState(options, entryPointers)
+  const basePath: JsonPath = [ENTRIES_KEY, entryIndex, ENTRY_CONFIG_KEY]
+  walkRawEntrySecretAudit(rawEntry.config, basePath, state, 0)
+  const resolvedEntry = options.resolvedConfig.entries[entryIndex]
+  if (resolvedEntry !== undefined) {
+    collectMatchingSecretStrings(
+      resolvedEntry.config,
+      basePath,
+      entryPointers,
+      state.resolvedSecrets,
+      0,
+    )
+  }
+
+  return {
+    secretValues: [...state.resolvedSecrets],
+    issues: state.issues,
+    warnings: state.warnings,
+  }
 }
 
 /**

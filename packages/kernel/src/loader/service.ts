@@ -1,6 +1,15 @@
+import type { z } from 'zod'
+import { toJsonPointer } from '../config/parser.ts'
+import { collectSchemaSecretPaths } from '../config/schema.ts'
 import { AsyncSerialMutex } from '../config/service.ts'
-import type { ConfigEntry, ConfigService } from '../config/types.ts'
 import {
+  ConfigDomainError,
+  type ConfigEntry,
+  type ConfigService,
+  WhenEvalError,
+} from '../config/types.ts'
+import {
+  type Awaitable,
   type Context,
   type Fiber,
   type FiberHandle,
@@ -29,6 +38,7 @@ const CONFIG_SERVICE_KEY = 'config' as const
 const FILTERS_SERVICE_KEY = 'filters' as const
 const LOADER_LOGGER_SCOPE = 'loader'
 const LOADER_EFFECT_LABEL = 'loader:reconciler'
+const ENTRY_SECRETS_EFFECT_PREFIX = 'loader:entry-secrets:'
 const DEFAULT_LOADER_ACTOR = 'loader:api'
 const DEFAULT_PAGE_LIMIT = 50
 const DEFAULT_AUDIT_GRACE_MS = 0
@@ -57,6 +67,7 @@ interface ManagedEntrySlot {
   moduleUrl: string
   pluginExport: KernelPlugin | null
   fiber: FiberHandle | null
+  secretPointersDispose: (() => Awaitable<void>) | null
   status: FiberStatus
   epoch: number
   reloadCount: number
@@ -77,6 +88,54 @@ function buildDefaultWhenContext(): WhenEvalContext {
   }
 }
 
+interface WhenEntryFailure {
+  readonly entry: ConfigEntry
+  readonly error: WhenEvalError
+}
+
+interface DesiredEntriesOutcome {
+  readonly desired: Map<string, ConfigEntry>
+  readonly whenFailures: Map<string, WhenEntryFailure>
+}
+
+type WhenConditionOutcome =
+  | { readonly ok: true; readonly matched: boolean }
+  | { readonly ok: false; readonly error: WhenEvalError }
+
+function isZodSchemaLike(candidate: unknown): candidate is z.ZodType {
+  return (
+    candidate !== null &&
+    typeof candidate === 'object' &&
+    'def' in candidate &&
+    typeof (candidate as { readonly safeParse?: unknown }).safeParse === 'function'
+  )
+}
+
+function extractPluginConfigSchema(plugin: KernelPlugin): z.ZodType | undefined {
+  if (plugin === null || (typeof plugin !== 'object' && typeof plugin !== 'function')) {
+    return undefined
+  }
+  const candidate = (plugin as { readonly Config?: unknown }).Config
+  return isZodSchemaLike(candidate) ? candidate : undefined
+}
+
+function evaluateEntryWhenCondition(
+  entry: ConfigEntry,
+  whenContext: WhenEvalContext,
+): WhenConditionOutcome {
+  if (entry.when === undefined) {
+    return { ok: true, matched: true }
+  }
+  try {
+    return { ok: true, matched: isWhenExpressionSatisfied(entry.when, whenContext) }
+  } catch (error: unknown) {
+    if (error instanceof WhenEvalError) {
+      return { ok: false, error }
+    }
+    throw error
+  }
+}
+
 function createManagedEntrySlot(
   entry: ConfigEntry,
   status: FiberStatus,
@@ -88,6 +147,7 @@ function createManagedEntrySlot(
     moduleUrl: '',
     pluginExport: null,
     fiber: null,
+    secretPointersDispose: null,
     status,
     epoch: 0,
     reloadCount: 0,
@@ -98,7 +158,8 @@ function createManagedEntrySlot(
 }
 
 function createDiagnosticFromError(error: unknown, fallbackCode: string): EntryDiagnostic {
-  const code = error instanceof ElysiaError ? error.code : fallbackCode
+  const code =
+    error instanceof ElysiaError || error instanceof ConfigDomainError ? error.code : fallbackCode
   const message = error instanceof Error ? error.message : String(error)
   const stack = error instanceof Error ? error.stack : undefined
   return stack !== undefined
@@ -480,13 +541,19 @@ export class LoaderServiceImpl extends Service implements LoaderService {
     this.lastKnownEntries = entries
     this.hasReconciled = true
 
-    const desiredEntries = this.computeDesiredEntries(entries)
+    const { desired: desiredEntries, whenFailures } = this.computeDesiredEntries(entries)
     const diffPlan = computeEntryDiffPlan(this.mountedEntries, desiredEntries)
     const failedIds: string[] = []
 
     for (const removedId of diffPlan.removed) {
       if (this.isDisposing) return createEmptyReconcileSummary(startedAt)
       await this.deactivateEntry(removedId, entries)
+    }
+
+    for (const [failedId, failure] of whenFailures) {
+      const slot = this.ensureSlot(failure.entry, false)
+      this.markSlotFailed(slot, failure.error)
+      failedIds.push(failedId)
     }
 
     for (const addedEntry of diffPlan.added) {
@@ -516,31 +583,37 @@ export class LoaderServiceImpl extends Service implements LoaderService {
     })
   }
 
-  private computeDesiredEntries(entries: readonly ConfigEntry[]): Map<string, ConfigEntry> {
+  private computeDesiredEntries(entries: readonly ConfigEntry[]): DesiredEntriesOutcome {
     const whenContext = (this.options.getWhenContext ?? buildDefaultWhenContext)()
     const desired = new Map<string, ConfigEntry>()
+    const whenFailures = new Map<string, WhenEntryFailure>()
     const presentIds = new Set<string>()
 
     for (const entry of entries) {
       presentIds.add(entry.id)
       const isGroupDisabled = entry.group !== undefined && this.disabledGroups.has(entry.group)
-      const isWhenMatched =
-        entry.when === undefined || isWhenExpressionSatisfied(entry.when, whenContext)
-
-      if (entry.enabled && !isGroupDisabled && isWhenMatched) {
+      const whenOutcome = evaluateEntryWhenCondition(entry, whenContext)
+      if (!whenOutcome.ok) {
+        whenFailures.set(entry.id, { entry, error: whenOutcome.error })
+        continue
+      }
+      if (entry.enabled && !isGroupDisabled && whenOutcome.matched) {
         desired.set(entry.id, entry)
         continue
       }
-      this.recordInactiveSlot(entry, isWhenMatched)
+      this.recordInactiveSlot(entry, whenOutcome.matched)
     }
 
+    this.pruneRemovedInactiveSlots(presentIds)
+    return { desired, whenFailures }
+  }
+
+  private pruneRemovedInactiveSlots(presentIds: ReadonlySet<string>): void {
     for (const existingId of [...this.slots.keys()]) {
       if (!presentIds.has(existingId) && !this.mountedEntries.has(existingId)) {
         this.slots.delete(existingId)
       }
     }
-
-    return desired
   }
 
   private recordInactiveSlot(entry: ConfigEntry, isWhenMatched: boolean): void {
@@ -551,6 +624,11 @@ export class LoaderServiceImpl extends Service implements LoaderService {
     }
     slot.entry = entry
     slot.whenMatched = isWhenMatched
+    if (slot.fiber === null && slot.status === FiberStatus.FAILED) {
+      slot.status = FiberStatus.DISPOSED
+      slot.diagnostic = undefined
+      slot.updatedAt = Date.now()
+    }
   }
 
   private ensureSlot(entry: ConfigEntry, isWhenMatched: boolean): ManagedEntrySlot {
@@ -613,6 +691,8 @@ export class LoaderServiceImpl extends Service implements LoaderService {
       slot.moduleUrl = loaded.moduleUrl
       slot.pluginExport = loaded.plugin
       loadedPlugin = loaded.plugin
+      await this.registerPluginSecretPointers(slot, loadedPlugin)
+      if (this.isDisposing) return false
       const scoped = this.resolveMountContext(slot)
       if (scoped === null) return true
       mountContext = scoped
@@ -622,6 +702,52 @@ export class LoaderServiceImpl extends Service implements LoaderService {
     }
 
     return this.mountFiberAndSettle(slot, mountContext, loadedPlugin)
+  }
+
+  private async disposeSlotSecretPointers(slot: ManagedEntrySlot): Promise<void> {
+    const dispose = slot.secretPointersDispose
+    slot.secretPointersDispose = null
+    if (dispose === null) return
+    try {
+      await dispose()
+    } catch (error: unknown) {
+      this.ctx
+        .logger(LOADER_LOGGER_SCOPE)
+        .warn({ err: error, entryId: slot.id }, 'failed to unregister entry secret pointers')
+    }
+  }
+
+  private async registerPluginSecretPointers(
+    slot: ManagedEntrySlot,
+    plugin: KernelPlugin,
+  ): Promise<void> {
+    await this.disposeSlotSecretPointers(slot)
+    const configSchema = extractPluginConfigSchema(plugin)
+    if (configSchema === undefined) return
+
+    const secretPaths = collectSchemaSecretPaths(configSchema)
+    if (secretPaths.length === 0) return
+
+    const configService = this.ctx.get(CONFIG_SERVICE_KEY, true) as ConfigService | undefined
+    if (configService?.registerExtraSecretPointers === undefined) return
+
+    const relativePointers = secretPaths.map((segments) => toJsonPointer(segments))
+    const unregister = configService.registerExtraSecretPointers(slot.id, relativePointers)
+    try {
+      const effectDispose = this.ctx.effect(
+        () => () => {
+          unregister()
+        },
+        `${ENTRY_SECRETS_EFFECT_PREFIX}${slot.id}`,
+      )
+      slot.secretPointersDispose = () => {
+        unregister()
+        return effectDispose()
+      }
+    } catch (error: unknown) {
+      unregister()
+      throw error
+    }
   }
 
   private resolveMountContext(slot: ManagedEntrySlot): Context | null {
@@ -726,6 +852,7 @@ export class LoaderServiceImpl extends Service implements LoaderService {
           .warn({ err: error, entryId: slot.id }, 'failed to dispose entry fiber cleanly')
       }
     }
+    await this.disposeSlotSecretPointers(slot)
     slot.status = FiberStatus.DISPOSED
     slot.diagnostic = undefined
     slot.updatedAt = Date.now()

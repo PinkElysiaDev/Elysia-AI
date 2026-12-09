@@ -283,6 +283,49 @@ describe('SecretRedactor & Two-Layer Zero-Leak Pipeline', () => {
     const debugRecord = bridge.emit({ level: LogLevel.DEBUG, scope: 'test', args: ['now visible'] })
     expect(debugRecord?.level).toBe(LogLevel.DEBUG)
   })
+
+  it('prevents short numeric/alphanumeric secrets from corrupting longer IDs while redacting standalone secrets and long tokens', () => {
+    const shortNumericPin = '654321'
+    const shortAlphaCode = 'ab12cd34'
+    const highEntropyToken = 'sk-high-entropy-token-99887766'
+    const longAlphanumericToken = 'a1b2c3d4e5f67890'
+    const redactor = createSecretRedactor([
+      shortNumericPin,
+      shortAlphaCode,
+      highEntropyToken,
+      longAlphanumericToken,
+    ])
+
+    // Short numeric secret must never corrupt longer numeric or alphanumeric identifiers.
+    expect(redactor.redactString('user_id=65432199')).toBe('user_id=65432199')
+    expect(redactor.redactString('order_id=99654321')).toBe('order_id=99654321')
+    expect(redactor.redactString('trace=abc654321xyz')).toBe('trace=abc654321xyz')
+    expect(redactor.redactString('session=ab12cd3499')).toBe('session=ab12cd3499')
+
+    // Standalone / non-alphanumeric-bounded short secrets are still 100% redacted.
+    expect(redactor.redactString('654321')).toBe(VALUE_REDACTED_MARKER)
+    expect(redactor.redactString('pin=654321, user_id=65432199')).toBe(
+      `pin=${VALUE_REDACTED_MARKER}, user_id=65432199`,
+    )
+    expect(redactor.redactString('{"code":"ab12cd34","next":"ab12cd345"}')).toBe(
+      `{"code":"${VALUE_REDACTED_MARKER}","next":"ab12cd345"}`,
+    )
+
+    // High-entropy and >=12-char tokens remain 100% redacted even when concatenated.
+    expect(redactor.redactString(`prefix${highEntropyToken}suffix`)).toBe(
+      `prefix${VALUE_REDACTED_MARKER}suffix`,
+    )
+    expect(redactor.redactString(`tok=${longAlphanumericToken}tail`)).toBe(
+      `tok=${VALUE_REDACTED_MARKER}tail`,
+    )
+
+    // URL scrubber does not corrupt JSON strings containing host:port followed by an email field.
+    const benignJson = '{"url":"https://api.internal:8443","contact":"ops@example.com"}'
+    expect(redactor.redactString(benignJson)).toBe(benignJson)
+    expect(redactor.redactString('redis://:myRedisPass@cache.internal:6379/0')).toBe(
+      `redis://:${VALUE_REDACTED_MARKER}@cache.internal:6379/0`,
+    )
+  })
 })
 
 describe('LogRingBuffer (1000-entry circular window & cursor replay)', () => {
