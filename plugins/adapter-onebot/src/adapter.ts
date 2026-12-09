@@ -4,10 +4,16 @@
  * mode) plus unified inbound event normalization.
  */
 
-import { createHash, createHmac, randomUUID, timingSafeEqual } from 'node:crypto'
+import { createHmac, randomUUID } from 'node:crypto'
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
-import type { CancellableOptions, Context, Disposable } from '@elysia-ai/kernel'
+import {
+  type CancellableOptions,
+  type Context,
+  type Disposable,
+  ElysiaError,
+  isTimingSafeStringEqual,
+} from '@elysia-ai/kernel'
 import {
   Adapter,
   type ChannelTarget,
@@ -31,6 +37,7 @@ import {
   DEFAULT_LISTEN_HOST,
   DEFAULT_LISTEN_PORT,
   DEFAULT_WS_REVERSE_PATH,
+  isLoopbackBindHost,
   ONEBOT_PLATFORM,
   type OneBotConfig,
   OneBotMode,
@@ -57,8 +64,15 @@ const HTTP_STATUS_BAD_GATEWAY = 502
 const HTTP_STATUS_SERVICE_UNAVAILABLE = 503
 const HTTP_STATUS_SERVER_ERROR_MIN = 500
 const WS_NORMAL_CLOSE_CODE = 1000
+const WS_INTERNAL_ERROR_CLOSE_CODE = 1011
 const WS_UNAUTHORIZED_CLOSE_CODE = 4001
 const WS_MISSING_SELF_ID_CLOSE_CODE = 4003
+const WS_BOT_CONFLICT_CLOSE_CODE = 4009
+const WS_ADAPTER_STOPPED_REASON = 'adapter stopped'
+const WS_UNAUTHORIZED_REASON = 'unauthorized'
+const WS_MISSING_SELF_ID_REASON = 'missing X-Self-ID header'
+const WS_BOT_CONFLICT_CLOSE_REASON = 'bot registration conflict'
+const WS_INTERNAL_ERROR_CLOSE_REASON = 'reverse ws connection error'
 const SECONDS_TO_MS = 1_000
 const BEARER_HEADER_PREFIX = 'bearer '
 const TOKEN_HEADER_PREFIX = 'token '
@@ -125,12 +139,6 @@ interface ReverseBotSlot {
   broker: OneBotEchoBroker
 }
 
-function constantTimeStringEqual(left: string, right: string): boolean {
-  const leftDigest = createHash('sha256').update(left, 'utf8').digest()
-  const rightDigest = createHash('sha256').update(right, 'utf8').digest()
-  return timingSafeEqual(leftDigest, rightDigest)
-}
-
 function readSingleHeader(request: IncomingMessage, name: string): string | undefined {
   const raw = request.headers[name.toLowerCase()]
   if (typeof raw === 'string') return raw
@@ -138,26 +146,41 @@ function readSingleHeader(request: IncomingMessage, name: string): string | unde
   return undefined
 }
 
+function extractAuthTokenFromHeader(authHeader: string | undefined): string | undefined {
+  const trimmed = authHeader?.trim()
+  if (trimmed === undefined || trimmed.length === 0) return undefined
+  const lower = trimmed.toLowerCase()
+  if (lower.startsWith(BEARER_HEADER_PREFIX)) {
+    const token = trimmed.slice(BEARER_HEADER_PREFIX.length).trim()
+    return token.length > 0 ? token : undefined
+  }
+  if (lower.startsWith(TOKEN_HEADER_PREFIX)) {
+    const token = trimmed.slice(TOKEN_HEADER_PREFIX.length).trim()
+    return token.length > 0 ? token : undefined
+  }
+  return undefined
+}
+
 function extractAuthTokenFromRequest(request: IncomingMessage): string | undefined {
-  const authHeader = readSingleHeader(request, 'authorization')?.trim()
+  const authHeader = readSingleHeader(request, 'authorization')
   if (authHeader !== undefined) {
-    const lower = authHeader.toLowerCase()
-    if (lower.startsWith(BEARER_HEADER_PREFIX)) {
-      return authHeader.slice(BEARER_HEADER_PREFIX.length).trim()
-    }
-    if (lower.startsWith(TOKEN_HEADER_PREFIX)) {
-      return authHeader.slice(TOKEN_HEADER_PREFIX.length).trim()
-    }
+    return extractAuthTokenFromHeader(authHeader)
   }
   if (request.url !== undefined) {
     try {
       const parsed = new URL(request.url, 'http://localhost')
-      return parsed.searchParams.get('access_token') ?? undefined
+      const queryToken = parsed.searchParams.get('access_token')?.trim()
+      return queryToken !== undefined && queryToken.length > 0 ? queryToken : undefined
     } catch {
       return undefined
     }
   }
   return undefined
+}
+
+function isInsecureLocalOnlyAllowed(config: OneBotConfig): boolean {
+  const bindHost = config.listen?.host ?? DEFAULT_LISTEN_HOST
+  return config.allowInsecureLocalOnly === true && isLoopbackBindHost(bindHost)
 }
 
 /**
@@ -173,11 +196,12 @@ export function verifyOneBotWebhookSignature(
   signatureHeader: string | undefined,
   secret: string,
 ): boolean {
-  if (signatureHeader === undefined || !signatureHeader.startsWith(HMAC_SHA1_PREFIX)) {
+  const normalized = signatureHeader?.trim().toLowerCase()
+  if (normalized === undefined || !normalized.startsWith(HMAC_SHA1_PREFIX)) {
     return false
   }
   const expected = `${HMAC_SHA1_PREFIX}${createHmac('sha1', secret).update(rawBody).digest('hex')}`
-  return constantTimeStringEqual(signatureHeader.toLowerCase(), expected)
+  return isTimingSafeStringEqual(normalized, expected)
 }
 
 function isActionResponseFrame(
@@ -748,33 +772,67 @@ export class OneBotReverseWsAdapter extends Adapter {
       server.once('listening', onListening)
     })
 
+    server.on('error', (error: Error) => {
+      this.ctx.logger(LOGGER_SCOPE).error({ err: error }, 'reverse ws server error')
+    })
+
     server.on('connection', (socket, request) => {
       this.handleIncomingSocket(socket, request)
     })
   }
 
   private handleIncomingSocket(socket: WebSocket, request: IncomingMessage): void {
-    if (this.isStopped) {
-      socket.close(WS_NORMAL_CLOSE_CODE, 'adapter stopped')
-      return
+    let resolvedSelfId: string | undefined
+    try {
+      if (this.isStopped) {
+        closeReverseSocket(socket, WS_ADAPTER_STOPPED_REASON, WS_NORMAL_CLOSE_CODE)
+        return
+      }
+      if (!this.isAuthorizedUpgrade(request)) {
+        closeReverseSocket(socket, WS_UNAUTHORIZED_REASON, WS_UNAUTHORIZED_CLOSE_CODE)
+        return
+      }
+      const selfId = (readSingleHeader(request, 'x-self-id') ?? this.config.selfId)?.trim()
+      if (selfId === undefined || selfId.length === 0) {
+        closeReverseSocket(socket, WS_MISSING_SELF_ID_REASON, WS_MISSING_SELF_ID_CLOSE_CODE)
+        return
+      }
+      resolvedSelfId = selfId
+      this.attachSocketToSlot(selfId, socket)
+    } catch (error: unknown) {
+      this.handleIncomingSocketError(socket, resolvedSelfId, error)
     }
-    if (!this.isAuthorizedUpgrade(request)) {
-      socket.close(WS_UNAUTHORIZED_CLOSE_CODE, 'unauthorized')
-      return
-    }
-    const selfId = (readSingleHeader(request, 'x-self-id') ?? this.config.selfId)?.trim()
-    if (selfId === undefined || selfId.length === 0) {
-      socket.close(WS_MISSING_SELF_ID_CLOSE_CODE, 'missing X-Self-ID header')
-      return
-    }
-    this.attachSocketToSlot(selfId, socket)
+  }
+
+  private handleIncomingSocketError(
+    socket: WebSocket,
+    selfId: string | undefined,
+    error: unknown,
+  ): void {
+    const isBotConflict = ElysiaError.is(error) && error.code === ProtocolErrorCode.BOT_CONFLICT
+    const closeCode = isBotConflict ? WS_BOT_CONFLICT_CLOSE_CODE : WS_INTERNAL_ERROR_CLOSE_CODE
+    const closeReason = isBotConflict
+      ? WS_BOT_CONFLICT_CLOSE_REASON
+      : WS_INTERNAL_ERROR_CLOSE_REASON
+    this.ctx
+      .logger(LOGGER_SCOPE)
+      .error(
+        { err: error, botId: selfId, closeCode, isBotConflict },
+        isBotConflict
+          ? 'rejected duplicate OneBot reverse WS connection due to bot registration conflict'
+          : 'failed to attach incoming OneBot reverse WS connection',
+      )
+    closeReverseSocket(socket, closeReason, closeCode)
   }
 
   private isAuthorizedUpgrade(request: IncomingMessage): boolean {
-    if (this.config.accessToken === undefined) return true
+    const expectedToken = this.config.accessToken?.trim()
+    if (expectedToken === undefined || expectedToken.length === 0) {
+      return isInsecureLocalOnlyAllowed(this.config)
+    }
     const candidate = extractAuthTokenFromRequest(request)
     if (candidate === undefined) return false
-    return constantTimeStringEqual(candidate, this.config.accessToken)
+    return isTimingSafeStringEqual(candidate, expectedToken)
   }
 
   private attachSocketToSlot(selfId: string, socket: WebSocket): void {
@@ -788,6 +846,7 @@ export class OneBotReverseWsAdapter extends Adapter {
     slot.socket = socket
     slot.broker = broker
     slot.bot.setTransport(createWsTransport(socket, broker, selfId))
+    this.bindSlotSocketListeners(slot, socket, broker, connId)
     slot.bot.setStatus(LoginStatus.ONLINE, 'reverse websocket connected')
 
     if (previousSocket !== null && previousSocket !== socket) {
@@ -796,8 +855,6 @@ export class OneBotReverseWsAdapter extends Adapter {
         previousSocket.close(WS_NORMAL_CLOSE_CODE, 'superseded connection')
       }
     }
-
-    this.bindSlotSocketListeners(slot, socket, broker, connId)
   }
 
   private getOrCreateBotSlot(selfId: string, initialBroker: OneBotEchoBroker): ReverseBotSlot {
@@ -884,10 +941,14 @@ export class OneBotReverseWsAdapter extends Adapter {
   }
 }
 
-function closeReverseSocket(socket: WebSocket | null, reason: string): void {
+function closeReverseSocket(
+  socket: WebSocket | null,
+  reason: string,
+  code = WS_NORMAL_CLOSE_CODE,
+): void {
   if (socket === null) return
   if (socket.readyState === WebSocket.OPEN) {
-    socket.close(WS_NORMAL_CLOSE_CODE, reason)
+    socket.close(code, reason)
     return
   }
   if (socket.readyState === WebSocket.CONNECTING) {
@@ -1043,20 +1104,21 @@ export class OneBotHttpAdapter extends Adapter {
   }
 
   /**
-   * Verify signature and process a raw OneBot 11 HTTP webhook payload directly.
+   * Verify inbound credentials (`X-Signature` HMAC-SHA1 or `Authorization: Bearer`)
+   * and process a raw OneBot 11 HTTP webhook payload directly.
    *
    * @param rawBody - Raw UTF-8 JSON body buffer.
    * @param signatureHeader - Optional `X-Signature` header (`sha1=<hex>`).
-   * @returns HTTP status code (`204` on success, `401` on bad signature, `400` on invalid JSON).
+   * @param authorizationHeader - Optional `Authorization` header (`Bearer <accessToken>`).
+   * @returns HTTP status code (`204` on success, `401` on unauthorized/unconfigured, `400` on invalid JSON).
    */
-  async handleWebhookPayload(rawBody: Buffer, signatureHeader?: string): Promise<number> {
-    if (this.config.webhookSecret !== undefined) {
-      const isValid = verifyOneBotWebhookSignature(
-        rawBody,
-        signatureHeader,
-        this.config.webhookSecret,
-      )
-      if (!isValid) return HTTP_STATUS_UNAUTHORIZED
+  async handleWebhookPayload(
+    rawBody: Buffer,
+    signatureHeader?: string,
+    authorizationHeader?: string,
+  ): Promise<number> {
+    if (!this.isAuthorizedWebhookRequest(rawBody, signatureHeader, authorizationHeader)) {
+      return HTTP_STATUS_UNAUTHORIZED
     }
 
     let parsed: unknown
@@ -1073,6 +1135,23 @@ export class OneBotHttpAdapter extends Adapter {
       await normalizeAndEmitOneBotEvent(this.ctx, this.bot, this.config, parsed as RawOneBotEvent)
     }
     return HTTP_STATUS_NO_CONTENT
+  }
+
+  private isAuthorizedWebhookRequest(
+    rawBody: Buffer,
+    signatureHeader: string | undefined,
+    authorizationHeader: string | undefined,
+  ): boolean {
+    const webhookSecret = this.config.webhookSecret?.trim()
+    if (webhookSecret !== undefined && webhookSecret.length > 0) {
+      return verifyOneBotWebhookSignature(rawBody, signatureHeader, webhookSecret)
+    }
+    const accessToken = this.config.accessToken?.trim()
+    if (accessToken !== undefined && accessToken.length > 0) {
+      const candidateToken = extractAuthTokenFromHeader(authorizationHeader)
+      return candidateToken !== undefined && isTimingSafeStringEqual(candidateToken, accessToken)
+    }
+    return isInsecureLocalOnlyAllowed(this.config)
   }
 
   private createHttpTransport(): OneBotActionTransport {
@@ -1258,6 +1337,7 @@ export class OneBotHttpAdapter extends Adapter {
       response.statusCode = await this.handleWebhookPayload(
         body,
         readSingleHeader(request, 'x-signature'),
+        readSingleHeader(request, 'authorization'),
       )
       response.end()
     } catch (error: unknown) {

@@ -1,4 +1,5 @@
 import { createHmac } from 'node:crypto'
+import type { IncomingMessage } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { createKernel, ElysiaError, type KernelHandle, RootChildGroup } from '@elysia-ai/kernel'
 import {
@@ -22,6 +23,7 @@ import {
   MediaCachePolicy,
   ONEBOT_RISK_RETCODE,
   OneBotBot,
+  type OneBotConfig,
   OneBotConfigSchema,
   OneBotForwardWsAdapter,
   OneBotHttpAdapter,
@@ -38,6 +40,11 @@ const CONDITION_TIMEOUT_MS = 2_000
 const SHORT_RECONNECT_MS = 200
 const DEFAULT_RISK_COOLDOWN_MS = 10_000
 const ONEBOT_SAFE_CHUNK_LEN = 1_500
+const HTTP_STATUS_NO_CONTENT = 204
+const HTTP_STATUS_UNAUTHORIZED = 401
+const WS_INTERNAL_ERROR_CLOSE_CODE = 1011
+const WS_UNAUTHORIZED_CLOSE_CODE = 4001
+const WS_BOT_CONFLICT_CLOSE_CODE = 4009
 
 interface RecordedOneBotCall {
   readonly action: string
@@ -454,6 +461,7 @@ describe('OneBot 11 Forward WS, Reverse WS, HTTP modes, and media caching', () =
       kernel.root,
       OneBotConfigSchema.parse({
         mode: OneBotMode.WS_REVERSE,
+        accessToken: 'webui-reverse-token',
         listen: { host: '127.0.0.1', port: 0, path: '/onebot/webui-ws', mountOnWebui: true },
       }),
     )
@@ -596,6 +604,7 @@ describe('OneBot 11 Forward WS, Reverse WS, HTTP modes, and media caching', () =
         mode: OneBotMode.HTTP,
         endpoint: 'http://127.0.0.1:5700',
         selfId: '30002',
+        webhookSecret: 'http-rate-limit-secret',
       }),
       {
         fetchFn: async () =>
@@ -637,6 +646,7 @@ describe('OneBot 11 Forward WS, Reverse WS, HTTP modes, and media caching', () =
       OneBotConfigSchema.parse({
         mode: OneBotMode.HTTP,
         endpoint: 'http://127.0.0.1:5700',
+        webhookSecret: 'http-ghost-check-secret',
       }),
       {
         fetchFn: () =>
@@ -663,6 +673,7 @@ describe('OneBot 11 Forward WS, Reverse WS, HTTP modes, and media caching', () =
       kernel.root,
       OneBotConfigSchema.parse({
         mode: OneBotMode.WS_REVERSE,
+        accessToken: 'hot-reload-secret',
         listen: { host: '127.0.0.1', port: 0, path: '/onebot/hot-reload', mountOnWebui: false },
       }),
     )
@@ -679,6 +690,7 @@ describe('OneBot 11 Forward WS, Reverse WS, HTTP modes, and media caching', () =
       kernel.root,
       OneBotConfigSchema.parse({
         mode: OneBotMode.WS_REVERSE,
+        accessToken: 'hot-reload-secret',
         listen: {
           host: '127.0.0.1',
           port: boundPort,
@@ -694,4 +706,419 @@ describe('OneBot 11 Forward WS, Reverse WS, HTTP modes, and media caching', () =
       await reboundAdapter.stop()
     }
   })
+
+  it('rejects OneBot HTTP and Reverse WS configs missing inbound credentials', async () => {
+    expect(
+      OneBotConfigSchema.safeParse({
+        mode: OneBotMode.HTTP,
+        endpoint: 'http://127.0.0.1:5700',
+        listen: { host: '127.0.0.1', port: 0, path: '/onebot/webhook', mountOnWebui: false },
+      }).success,
+    ).toBe(false)
+    expect(
+      OneBotConfigSchema.safeParse({
+        mode: OneBotMode.HTTP,
+        endpoint: 'http://127.0.0.1:5700',
+        webhookSecret: '   ',
+      }).success,
+    ).toBe(false)
+    await expect(
+      kernel.mountRootChild(RootChildGroup.BUSINESS, oneBotAdapterPlugin, {
+        mode: OneBotMode.HTTP,
+        endpoint: 'http://127.0.0.1:5700',
+      }),
+    ).rejects.toThrow()
+    expect(
+      OneBotConfigSchema.safeParse({
+        mode: OneBotMode.WS_REVERSE,
+        listen: { host: '127.0.0.1', port: 0, path: '/onebot/ws', mountOnWebui: false },
+      }).success,
+    ).toBe(false)
+    expect(
+      OneBotConfigSchema.safeParse({
+        mode: OneBotMode.WS_REVERSE,
+        accessToken: '   ',
+      }).success,
+    ).toBe(false)
+    expect(
+      OneBotConfigSchema.safeParse({
+        mode: OneBotMode.HTTP,
+        endpoint: 'http://127.0.0.1:5700',
+        accessToken: 'http-bearer-only',
+      }).success,
+    ).toBe(true)
+  })
+
+  it('rejects allowInsecureLocalOnly on non-loopback hosts and permits it on loopback hosts', () => {
+    for (const nonLoopbackHost of ['0.0.0.0', '::', '192.168.1.25']) {
+      expect(
+        OneBotConfigSchema.safeParse({
+          mode: OneBotMode.HTTP,
+          endpoint: 'http://127.0.0.1:5700',
+          allowInsecureLocalOnly: true,
+          listen: { host: nonLoopbackHost, port: 0, path: '/onebot/webhook', mountOnWebui: false },
+        }).success,
+      ).toBe(false)
+      expect(
+        OneBotConfigSchema.safeParse({
+          mode: OneBotMode.WS_REVERSE,
+          allowInsecureLocalOnly: true,
+          listen: { host: nonLoopbackHost, port: 0, path: '/onebot/ws', mountOnWebui: false },
+        }).success,
+      ).toBe(false)
+      expect(
+        OneBotConfigSchema.safeParse({
+          mode: OneBotMode.WS_REVERSE,
+          accessToken: 'valid-token',
+          allowInsecureLocalOnly: true,
+          listen: { host: nonLoopbackHost, port: 0, path: '/onebot/ws', mountOnWebui: false },
+        }).success,
+      ).toBe(false)
+    }
+
+    for (const loopbackHost of ['127.0.0.1', '::1', 'localhost']) {
+      expect(
+        OneBotConfigSchema.safeParse({
+          mode: OneBotMode.WS_REVERSE,
+          allowInsecureLocalOnly: true,
+          listen: { host: loopbackHost, port: 0, path: '/onebot/ws', mountOnWebui: false },
+        }).success,
+      ).toBe(true)
+      expect(
+        OneBotConfigSchema.safeParse({
+          mode: OneBotMode.HTTP,
+          endpoint: 'http://127.0.0.1:5700',
+          allowInsecureLocalOnly: true,
+          listen: { host: loopbackHost, port: 0, path: '/onebot/webhook', mountOnWebui: false },
+        }).success,
+      ).toBe(true)
+    }
+  })
+
+  it('fails closed with 401 at runtime for unconfigured HTTP webhooks and non-loopback dev bypass', async () => {
+    const inboundEvents: InboundMessageEvent[] = []
+    kernel.root.on('protocol/message', (event) => inboundEvents.push(event))
+    const samplePayload = buildPrivateWebhookPayload(31001, 90001, 'forged webhook event')
+    const unconfiguredConfig: OneBotConfig = {
+      ...OneBotConfigSchema.parse({
+        mode: OneBotMode.HTTP,
+        endpoint: 'http://127.0.0.1:5700',
+        selfId: '31001',
+        webhookSecret: 'temp-secret',
+        listen: { host: '127.0.0.1', port: 0, path: '/onebot/webhook', mountOnWebui: false },
+      }),
+      webhookSecret: undefined,
+      accessToken: undefined,
+      allowInsecureLocalOnly: false,
+    }
+    const unconfiguredHttp = new OneBotHttpAdapter(kernel.root, unconfiguredConfig)
+    await unconfiguredHttp.start(new AbortController().signal)
+    try {
+      const response = await fetch(
+        `http://127.0.0.1:${unconfiguredHttp.listeningPort}/onebot/webhook`,
+        { method: 'POST', headers: { 'content-type': 'application/json' }, body: samplePayload },
+      )
+      expect(response.status).toBe(HTTP_STATUS_UNAUTHORIZED)
+      expect(await unconfiguredHttp.handleWebhookPayload(Buffer.from(samplePayload, 'utf8'))).toBe(
+        HTTP_STATUS_UNAUTHORIZED,
+      )
+      expect(inboundEvents).toHaveLength(0)
+    } finally {
+      await unconfiguredHttp.stop()
+    }
+
+    const unsafeNonLoopback = new OneBotHttpAdapter(kernel.root, {
+      ...unconfiguredConfig,
+      allowInsecureLocalOnly: true,
+      listen: { host: '0.0.0.0', port: 0, path: '/onebot/webhook', mountOnWebui: false },
+    })
+    expect(await unsafeNonLoopback.handleWebhookPayload(Buffer.from(samplePayload, 'utf8'))).toBe(
+      HTTP_STATUS_UNAUTHORIZED,
+    )
+  })
+
+  it('authenticates HTTP webhooks via Bearer accessToken when webhookSecret is omitted', async () => {
+    const inboundEvents: InboundMessageEvent[] = []
+    kernel.root.on('protocol/message', (event) => inboundEvents.push(event))
+    const samplePayload = buildPrivateWebhookPayload(31002, 90002, 'bearer authenticated event')
+    const bearerHttp = new OneBotHttpAdapter(
+      kernel.root,
+      OneBotConfigSchema.parse({
+        mode: OneBotMode.HTTP,
+        endpoint: 'http://127.0.0.1:5700',
+        selfId: '31002',
+        accessToken: 'http-bearer-secret',
+        listen: { host: '127.0.0.1', port: 0, path: '/onebot/webhook', mountOnWebui: false },
+      }),
+    )
+    await bearerHttp.start(new AbortController().signal)
+    try {
+      const hookUrl = `http://127.0.0.1:${bearerHttp.listeningPort}/onebot/webhook`
+      expect((await fetch(hookUrl, { method: 'POST', body: samplePayload })).status).toBe(
+        HTTP_STATUS_UNAUTHORIZED,
+      )
+      expect(
+        (
+          await fetch(hookUrl, {
+            method: 'POST',
+            headers: { authorization: 'Bearer wrong-token' },
+            body: samplePayload,
+          })
+        ).status,
+      ).toBe(HTTP_STATUS_UNAUTHORIZED)
+      expect(
+        (
+          await fetch(hookUrl, {
+            method: 'POST',
+            headers: { authorization: 'Bearer http-bearer-secret' },
+            body: samplePayload,
+          })
+        ).status,
+      ).toBe(HTTP_STATUS_NO_CONTENT)
+      expect(inboundEvents).toHaveLength(1)
+    } finally {
+      await bearerHttp.stop()
+    }
+  })
+
+  it('closes unconfigured Reverse WS connections with 4001 and permits loopback allowInsecureLocalOnly', async () => {
+    const unconfiguredReverse = new OneBotReverseWsAdapter(kernel.root, {
+      ...OneBotConfigSchema.parse({
+        mode: OneBotMode.WS_REVERSE,
+        accessToken: 'temp-rev-token',
+        listen: { host: '127.0.0.1', port: 0, path: '/onebot/ws', mountOnWebui: false },
+      }),
+      accessToken: undefined,
+      allowInsecureLocalOnly: false,
+    })
+    await unconfiguredReverse.start(new AbortController().signal)
+    const rejectedClient = new WebSocket(
+      `ws://127.0.0.1:${unconfiguredReverse.listeningPort}/onebot/ws`,
+      { headers: { 'x-self-id': '32001' } },
+    )
+    try {
+      expect((await waitForWsClose(rejectedClient)).code).toBe(WS_UNAUTHORIZED_CLOSE_CODE)
+      expect(kernel.root.protocol.getBot('onebot', '32001')).toBeUndefined()
+    } finally {
+      rejectedClient.terminate()
+      await unconfiguredReverse.stop()
+    }
+
+    const localDevReverse = new OneBotReverseWsAdapter(
+      kernel.root,
+      OneBotConfigSchema.parse({
+        mode: OneBotMode.WS_REVERSE,
+        allowInsecureLocalOnly: true,
+        listen: { host: '127.0.0.1', port: 0, path: '/onebot/ws', mountOnWebui: false },
+      }),
+    )
+    await localDevReverse.start(new AbortController().signal)
+    const localDevClient = new WebSocket(
+      `ws://127.0.0.1:${localDevReverse.listeningPort}/onebot/ws`,
+      { headers: { 'x-self-id': '32002' } },
+    )
+    try {
+      await waitForCondition(
+        () => kernel.root.protocol.getBot('onebot', '32002')?.status === LoginStatus.ONLINE,
+      )
+    } finally {
+      localDevClient.terminate()
+      await localDevReverse.stop()
+    }
+  })
+
+  it('closes duplicate selfId Reverse WS connections with 4009 without crashing while original bot stays online', async () => {
+    const uncaught = captureUncaughtExceptions()
+    const primary = createLoopbackReverseAdapter(kernel, 'primary-secret', '/onebot/primary')
+    const secondary = createLoopbackReverseAdapter(kernel, 'secondary-secret', '/onebot/secondary')
+    let primaryClient: WebSocket | null = null
+    let duplicateClient: WebSocket | null = null
+    try {
+      await primary.start(new AbortController().signal)
+      await secondary.start(new AbortController().signal)
+      primaryClient = connectReverseClientWithAck(
+        primary.listeningPort ?? 0,
+        '/onebot/primary',
+        'primary-secret',
+        '40001',
+        4091,
+      )
+      await waitForCondition(
+        () => kernel.root.protocol.getBot('onebot', '40001')?.status === LoginStatus.ONLINE,
+      )
+
+      duplicateClient = new WebSocket(
+        `ws://127.0.0.1:${secondary.listeningPort}/onebot/secondary`,
+        {
+          headers: { authorization: 'Bearer secondary-secret', 'x-self-id': '40001' },
+        },
+      )
+      expect(await waitForWsClose(duplicateClient)).toEqual({
+        code: WS_BOT_CONFLICT_CLOSE_CODE,
+        reason: 'bot registration conflict',
+      })
+      expect(uncaught.errors).toHaveLength(0)
+      expect(kernel.root.protocol.getBot('onebot', '40001')?.status).toBe(LoginStatus.ONLINE)
+      const delivery = await kernel.root.protocol.send(
+        { platform: 'onebot', botId: '40001', channelId: 'u-alive', isDirect: true },
+        'still alive after duplicate selfId',
+      )
+      expect(delivery.messageIds).toEqual(['4091'])
+      expect(JSON.stringify(kernel.logBuffer.queryAfter(0).items)).toContain(
+        'bot registration conflict',
+      )
+    } finally {
+      uncaught.dispose()
+      primaryClient?.terminate()
+      duplicateClient?.terminate()
+      await secondary.stop()
+      await primary.stop()
+    }
+  })
+
+  it('catches duplicate selfId on WebUI soft-mount reverse WS route with 4009 without throwing', async () => {
+    let capturedHandler: ((socket: WebSocket, request: IncomingMessage) => void) | null = null
+    kernel.root.provide('webui' as never, {
+      registerWsRoute(_path, handler) {
+        capturedHandler = handler
+        return () => {}
+      },
+    } satisfies WebuiWsHostSeam)
+    const webuiAdapter = new OneBotReverseWsAdapter(
+      kernel.root,
+      OneBotConfigSchema.parse({
+        mode: OneBotMode.WS_REVERSE,
+        accessToken: 'webui-conflict-secret',
+        listen: { host: '127.0.0.1', port: 0, path: '/onebot/webui-dup', mountOnWebui: true },
+      }),
+    )
+    const seedBot = new OneBotBot(kernel.root, '40009', {
+      rateLimiter: undefined as never,
+      config: OneBotConfigSchema.parse({ mode: OneBotMode.WS, endpoint: 'ws://127.0.0.1:3001' }),
+    })
+    const disposeSeed = kernel.root.protocol.registerBot(seedBot)
+    await webuiAdapter.start(new AbortController().signal)
+    try {
+      let closeCall: { readonly code: number; readonly reason: string } | null = null
+      const fakeSocket = {
+        readyState: WebSocket.OPEN,
+        close(code: number, reason: string) {
+          closeCall = { code, reason }
+        },
+        terminate() {},
+      } as unknown as WebSocket
+      const fakeRequest = {
+        headers: { authorization: 'Bearer webui-conflict-secret', 'x-self-id': '40009' },
+      } as unknown as IncomingMessage
+      expect(() => capturedHandler?.(fakeSocket, fakeRequest)).not.toThrow()
+      expect(closeCall).toEqual({
+        code: WS_BOT_CONFLICT_CLOSE_CODE,
+        reason: 'bot registration conflict',
+      })
+    } finally {
+      disposeSeed()
+      await webuiAdapter.stop()
+    }
+  })
+
+  it('isolates arbitrary synchronous Reverse WS registration errors with close 1011 and zero uncaughtException', async () => {
+    const uncaught = captureUncaughtExceptions()
+    const adapter = createLoopbackReverseAdapter(kernel, 'sync-error-secret', '/onebot/sync-err')
+    const originalRegisterBot = kernel.root.protocol.registerBot.bind(kernel.root.protocol)
+    let client: WebSocket | null = null
+    try {
+      await adapter.start(new AbortController().signal)
+      kernel.root.protocol.registerBot = (() => {
+        throw new Error('simulated sync registration failure')
+      }) as typeof kernel.root.protocol.registerBot
+      client = new WebSocket(`ws://127.0.0.1:${adapter.listeningPort}/onebot/sync-err`, {
+        headers: { authorization: 'Bearer sync-error-secret', 'x-self-id': '40010' },
+      })
+      expect((await waitForWsClose(client)).code).toBe(WS_INTERNAL_ERROR_CLOSE_CODE)
+      expect(uncaught.errors).toHaveLength(0)
+      expect(JSON.stringify(kernel.logBuffer.queryAfter(0).items)).toContain(
+        'simulated sync registration failure',
+      )
+    } finally {
+      kernel.root.protocol.registerBot = originalRegisterBot
+      uncaught.dispose()
+      client?.terminate()
+      await adapter.stop()
+    }
+  })
 })
+
+function captureUncaughtExceptions(): {
+  readonly errors: Error[]
+  readonly dispose: () => void
+} {
+  const errors: Error[] = []
+  const listener = (error: Error): void => {
+    errors.push(error)
+  }
+  process.on('uncaughtException', listener)
+  return {
+    errors,
+    dispose: () => {
+      process.off('uncaughtException', listener)
+    },
+  }
+}
+
+function buildPrivateWebhookPayload(selfId: number, userId: number, text: string): string {
+  return JSON.stringify({
+    post_type: 'message',
+    message_type: 'private',
+    self_id: selfId,
+    user_id: userId,
+    message_id: userId,
+    message: text,
+  })
+}
+
+function waitForWsClose(
+  socket: WebSocket,
+): Promise<{ readonly code: number; readonly reason: string }> {
+  return new Promise((resolve) => {
+    socket.once('close', (code, reason) => resolve({ code, reason: reason.toString('utf8') }))
+  })
+}
+
+function createLoopbackReverseAdapter(
+  kernel: KernelHandle,
+  accessToken: string,
+  path: string,
+): OneBotReverseWsAdapter {
+  return new OneBotReverseWsAdapter(
+    kernel.root,
+    OneBotConfigSchema.parse({
+      mode: OneBotMode.WS_REVERSE,
+      accessToken,
+      listen: { host: '127.0.0.1', port: 0, path, mountOnWebui: false },
+    }),
+  )
+}
+
+function connectReverseClientWithAck(
+  port: number,
+  path: string,
+  accessToken: string,
+  selfId: string,
+  ackMessageId: number,
+): WebSocket {
+  const client = new WebSocket(`ws://127.0.0.1:${port}${path}`, {
+    headers: { authorization: `Bearer ${accessToken}`, 'x-self-id': selfId },
+  })
+  client.on('message', (raw) => {
+    const call = JSON.parse(raw.toString('utf8')) as RecordedOneBotCall
+    client.send(
+      JSON.stringify({
+        status: 'ok',
+        retcode: 0,
+        data: { message_id: ackMessageId },
+        echo: call.echo,
+      }),
+    )
+  })
+  return client
+}

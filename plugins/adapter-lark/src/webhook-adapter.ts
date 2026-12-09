@@ -15,6 +15,7 @@ import { LarkBot, resolveInitialLarkBotProfile } from './bot.ts'
 import {
   collectLarkSecretsForScrubbing,
   createLarkSecretLookup,
+  isLoopbackBindHost,
   LARK_PLATFORM,
   type LarkConfig,
   type LarkSecretLookupFn,
@@ -48,6 +49,7 @@ const HEADER_TIMESTAMP = 'x-lark-request-timestamp'
 const HEADER_NONCE = 'x-lark-request-nonce'
 const HEADER_SIGNATURE = 'x-lark-signature'
 const URL_VERIFICATION_TYPE = 'url_verification'
+const WEBHOOK_CREDENTIALS_UNCONFIGURED_ERROR = 'webhook_credentials_unconfigured'
 const WEBUI_SERVICE_KEY = 'webui'
 const JSON_CONTENT_TYPE = 'application/json; charset=utf-8'
 
@@ -372,26 +374,14 @@ export class LarkWebhookAdapter extends Adapter {
     request: IncomingMessage,
     rawBody: string,
   ): Promise<HttpJsonReply> {
-    const encryptKey = resolveLarkEncryptKey(this.config, this.getSecret)
-    const verificationToken = resolveLarkVerificationToken(this.config, this.getSecret)
-    const sigError = this.checkRequestSignature(request, rawBody, encryptKey)
-    if (sigError !== null) return sigError
+    const verified = this.verifyAndDecodeWebhookBody(request, rawBody)
+    if (!verified.ok) return verified.reply
 
-    const decoded = this.decodeWebhookPayload(rawBody, encryptKey)
-    if (!decoded.ok) return decoded.reply
-
-    if (
-      verificationToken !== undefined &&
-      !verifyLarkVerificationToken(extractLarkVerificationToken(decoded.payload), verificationToken)
-    ) {
-      return { statusCode: HTTP_STATUS_UNAUTHORIZED, body: { error: 'invalid_verification_token' } }
+    if (verified.payload.type === URL_VERIFICATION_TYPE) {
+      return this.handleUrlVerification(verified.payload)
     }
 
-    if (decoded.payload.type === URL_VERIFICATION_TYPE) {
-      return this.handleUrlVerification(decoded.payload)
-    }
-
-    const eventId = extractLarkEventId(decoded.payload)
+    const eventId = extractLarkEventId(verified.payload)
     if (eventId !== undefined && this.deduplicator.isDuplicateAndRecord(eventId)) {
       return { statusCode: HTTP_STATUS_OK, body: { code: 0, msg: 'duplicate_ignored' } }
     }
@@ -402,7 +392,7 @@ export class LarkWebhookAdapter extends Adapter {
     const dispatched = await dispatchLarkInboundPayload(
       this.ctx,
       this.activeBot,
-      decoded.payload,
+      verified.payload,
       this.config.webhook.cardAckWaitMs,
     )
     return {
@@ -411,6 +401,54 @@ export class LarkWebhookAdapter extends Adapter {
         ? (dispatched.cardResponse as unknown as Readonly<Record<string, unknown>>)
         : { code: 0, msg: 'ok' },
     }
+  }
+
+  private verifyAndDecodeWebhookBody(
+    request: IncomingMessage,
+    rawBody: string,
+  ):
+    | { readonly ok: true; readonly payload: RawLarkInboundPayload }
+    | { readonly ok: false; readonly reply: HttpJsonReply } {
+    const encryptKey = resolveLarkEncryptKey(this.config, this.getSecret)
+    const verificationToken = resolveLarkVerificationToken(this.config, this.getSecret)
+    if (
+      encryptKey === undefined &&
+      verificationToken === undefined &&
+      !this.isInsecureLocalBypassAllowed()
+    ) {
+      return {
+        ok: false,
+        reply: {
+          statusCode: HTTP_STATUS_UNAUTHORIZED,
+          body: { error: WEBHOOK_CREDENTIALS_UNCONFIGURED_ERROR },
+        },
+      }
+    }
+    const sigError = this.checkRequestSignature(request, rawBody, encryptKey)
+    if (sigError !== null) return { ok: false, reply: sigError }
+
+    const decoded = this.decodeWebhookPayload(rawBody, encryptKey)
+    if (!decoded.ok) return decoded
+
+    if (
+      verificationToken !== undefined &&
+      !verifyLarkVerificationToken(extractLarkVerificationToken(decoded.payload), verificationToken)
+    ) {
+      return {
+        ok: false,
+        reply: {
+          statusCode: HTTP_STATUS_UNAUTHORIZED,
+          body: { error: 'invalid_verification_token' },
+        },
+      }
+    }
+    return decoded
+  }
+
+  private isInsecureLocalBypassAllowed(): boolean {
+    return (
+      this.config.allowInsecureLocalOnly === true && isLoopbackBindHost(this.config.webhook.host)
+    )
   }
 
   private checkRequestSignature(

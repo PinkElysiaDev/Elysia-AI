@@ -36,6 +36,7 @@ const LARK_SAFE_CHUNK_LENGTH = 3_500
 const LARK_RECOMMENDED_RATE_PER_SEC = 5
 const ALLOWED_HTTP_PROTOCOLS: ReadonlySet<string> = new Set(['http:', 'https:'])
 const ALLOWED_WS_PROTOCOLS: ReadonlySet<string> = new Set(['ws:', 'wss:'])
+const LOOPBACK_BIND_HOSTS: ReadonlySet<string> = new Set(['127.0.0.1', 'localhost', '::1', '[::1]'])
 const BEARER_TOKEN_PATTERN = /\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi
 const URL_USERINFO_PATTERN = /(https?:\/\/|wss?:\/\/)([^/\s@]+)@/gi
 const REDACTED_MARKER = '***'
@@ -117,6 +118,57 @@ function hasAllowedProtocol(rawUrl: string, allowed: ReadonlySet<string>): boole
     return allowed.has(new URL(rawUrl).protocol)
   } catch {
     return false
+  }
+}
+
+function hasNonEmptyCredential(value: string | undefined): boolean {
+  return value !== undefined && value.trim().length > 0
+}
+
+/**
+ * Determine whether a webhook listener bind host targets only the local loopback interface.
+ *
+ * @param host - Configured webhook bind host string.
+ * @returns `true` when `host` is `127.0.0.1`, `::1`, `[::1]`, or `localhost` (case-insensitive).
+ */
+export function isLoopbackBindHost(host: string): boolean {
+  return LOOPBACK_BIND_HOSTS.has(host.trim().toLowerCase())
+}
+
+function validateLarkWebhookSecurity(
+  value: {
+    readonly mode: LarkMode
+    readonly encryptKey?: string
+    readonly encryptKeySecretKey?: string
+    readonly verificationToken?: string
+    readonly verificationTokenSecretKey?: string
+    readonly allowInsecureLocalOnly: boolean
+    readonly webhook: { readonly host: string }
+  },
+  issueCtx: z.RefinementCtx,
+): void {
+  const isLoopbackHost = isLoopbackBindHost(value.webhook.host)
+  if (value.allowInsecureLocalOnly && !isLoopbackHost) {
+    issueCtx.addIssue({
+      code: 'custom',
+      path: ['allowInsecureLocalOnly'],
+      message:
+        'allowInsecureLocalOnly may only be enabled when webhook.host is a loopback address (127.0.0.1, ::1, or localhost)',
+    })
+  }
+  if (value.mode !== LarkMode.WEBHOOK) return
+  const hasWebhookCredential =
+    hasNonEmptyCredential(value.encryptKey) ||
+    value.encryptKeySecretKey !== undefined ||
+    hasNonEmptyCredential(value.verificationToken) ||
+    value.verificationTokenSecretKey !== undefined
+  if (!hasWebhookCredential && !(value.allowInsecureLocalOnly && isLoopbackHost)) {
+    issueCtx.addIssue({
+      code: 'custom',
+      path: ['encryptKey'],
+      message:
+        'Lark webhook mode requires encryptKey/encryptKeySecretKey or verificationToken/verificationTokenSecretKey (or explicit allowInsecureLocalOnly: true on a loopback webhook.host)',
+    })
   }
 }
 
@@ -238,6 +290,7 @@ export const LarkConfigSchema = z
     encryptKeySecretKey: z.string().trim().min(MIN_NON_EMPTY_LENGTH).optional(),
     verificationToken: z.string().min(MIN_NON_EMPTY_LENGTH).optional().meta({ secret: true }),
     verificationTokenSecretKey: z.string().trim().min(MIN_NON_EMPTY_LENGTH).optional(),
+    allowInsecureLocalOnly: z.boolean().default(false),
     apiBaseUrl: z
       .url()
       .refine((value) => hasAllowedProtocol(value, ALLOWED_HTTP_PROTOCOLS), {
@@ -262,13 +315,14 @@ export const LarkConfigSchema = z
     enterprise: LarkEnterpriseConfigSchema.prefault({}),
   })
   .superRefine((value, issueCtx) => {
-    if (value.appSecret === undefined && value.appSecretKey === undefined) {
+    if (!hasNonEmptyCredential(value.appSecret) && value.appSecretKey === undefined) {
       issueCtx.addIssue({
         code: 'custom',
         path: ['appSecret'],
         message: 'Lark adapter requires either appSecret or appSecretKey',
       })
     }
+    validateLarkWebhookSecurity(value, issueCtx)
   })
 
 /** Resolved Lark webhook listener configuration type. */

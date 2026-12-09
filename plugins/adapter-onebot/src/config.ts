@@ -74,6 +74,9 @@ const MIN_FETCH_TIMEOUT_MS = 500
 const MIN_ACTION_TIMEOUT_MS = 500
 const ONEBOT_HARD_MAX_TEXT_LENGTH = 4_500
 const ONEBOT_SAFE_CHUNK_LENGTH = 1_500
+const LOOPBACK_BIND_HOSTS: ReadonlySet<string> = new Set(['127.0.0.1', 'localhost', '::1', '[::1]'])
+const FORWARD_WS_PROTOCOLS: readonly string[] = ['ws:', 'wss:']
+const HTTP_ENDPOINT_PROTOCOLS: readonly string[] = ['http:', 'https:']
 
 /**
  * Supported OneBot 11 transport connection modes (`as const` replacing TS `enum`).
@@ -197,6 +200,67 @@ function hasAllowedProtocol(rawUrl: string, allowedProtocols: readonly string[])
   }
 }
 
+function hasNonEmptyCredential(value: string | undefined): boolean {
+  return value !== undefined && value.trim().length > 0
+}
+
+/**
+ * Determine whether a listener bind host restricts binding strictly to the local loopback interface.
+ *
+ * @param host - Configured listener bind host string.
+ * @returns `true` when `host` is `127.0.0.1`, `::1`, `[::1]`, or `localhost` (case-insensitive).
+ */
+export function isLoopbackBindHost(host: string): boolean {
+  return LOOPBACK_BIND_HOSTS.has(host.trim().toLowerCase())
+}
+
+function validateOneBotInboundSecurity(
+  value: {
+    readonly mode: OneBotMode
+    readonly listen?: { readonly host: string }
+    readonly accessToken?: string
+    readonly webhookSecret?: string
+    readonly allowInsecureLocalOnly: boolean
+  },
+  issueCtx: z.RefinementCtx,
+): void {
+  const bindHost = value.listen?.host ?? DEFAULT_LISTEN_HOST
+  const isLoopbackHost = isLoopbackBindHost(bindHost)
+  if (value.allowInsecureLocalOnly && !isLoopbackHost) {
+    issueCtx.addIssue({
+      code: 'custom',
+      path: ['allowInsecureLocalOnly'],
+      message:
+        'allowInsecureLocalOnly may only be enabled when listen.host is a loopback address (127.0.0.1, ::1, or localhost)',
+    })
+  }
+  const isInsecureLocalAllowed = value.allowInsecureLocalOnly && isLoopbackHost
+  if (value.mode === OneBotMode.WS_REVERSE && !hasNonEmptyCredential(value.accessToken)) {
+    if (!isInsecureLocalAllowed) {
+      issueCtx.addIssue({
+        code: 'custom',
+        path: ['accessToken'],
+        message:
+          'Reverse ws mode requires accessToken (or explicit allowInsecureLocalOnly: true on a loopback listen.host)',
+      })
+    }
+    return
+  }
+  if (
+    value.mode === OneBotMode.HTTP &&
+    !hasNonEmptyCredential(value.webhookSecret) &&
+    !hasNonEmptyCredential(value.accessToken) &&
+    !isInsecureLocalAllowed
+  ) {
+    issueCtx.addIssue({
+      code: 'custom',
+      path: ['webhookSecret'],
+      message:
+        'HTTP mode requires webhookSecret or accessToken (or explicit allowInsecureLocalOnly: true on a loopback listen.host)',
+    })
+  }
+}
+
 /**
  * Complete synchronous Zod v4 configuration schema for `@elysia-ai/adapter-onebot`.
  *
@@ -210,6 +274,7 @@ export const OneBotConfigSchema = z
     listen: OneBotListenConfigSchema.optional(),
     accessToken: z.string().min(1).optional().meta({ secret: true }),
     webhookSecret: z.string().min(1).optional().meta({ secret: true }),
+    allowInsecureLocalOnly: z.boolean().default(false),
     selfId: z.string().min(1).optional(),
     actionTimeoutMs: z.number().int().min(MIN_ACTION_TIMEOUT_MS).default(DEFAULT_ACTION_TIMEOUT_MS),
     rateLimit: OneBotRateLimitConfigSchema.prefault({}),
@@ -217,8 +282,12 @@ export const OneBotConfigSchema = z
     mediaCache: OneBotMediaCacheConfigSchema.prefault({}),
   })
   .superRefine((value, issueCtx) => {
+    validateOneBotInboundSecurity(value, issueCtx)
     if (value.mode === OneBotMode.WS) {
-      if (value.endpoint === undefined || !hasAllowedProtocol(value.endpoint, ['ws:', 'wss:'])) {
+      if (
+        value.endpoint === undefined ||
+        !hasAllowedProtocol(value.endpoint, FORWARD_WS_PROTOCOLS)
+      ) {
         issueCtx.addIssue({
           code: 'custom',
           path: ['endpoint'],
@@ -227,17 +296,15 @@ export const OneBotConfigSchema = z
       }
       return
     }
-    if (value.mode === OneBotMode.HTTP) {
-      if (
-        value.endpoint === undefined ||
-        !hasAllowedProtocol(value.endpoint, ['http:', 'https:'])
-      ) {
-        issueCtx.addIssue({
-          code: 'custom',
-          path: ['endpoint'],
-          message: 'HTTP mode requires an http:// or https:// endpoint URL',
-        })
-      }
+    if (
+      value.mode === OneBotMode.HTTP &&
+      (value.endpoint === undefined || !hasAllowedProtocol(value.endpoint, HTTP_ENDPOINT_PROTOCOLS))
+    ) {
+      issueCtx.addIssue({
+        code: 'custom',
+        path: ['endpoint'],
+        message: 'HTTP mode requires an http:// or https:// endpoint URL',
+      })
     }
   })
 

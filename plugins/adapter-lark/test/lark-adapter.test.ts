@@ -1,4 +1,5 @@
-import { request as httpRequest } from 'node:http'
+import { EventEmitter } from 'node:events'
+import { request as httpRequest, type IncomingMessage, type ServerResponse } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import {
   type ConfigService,
@@ -39,6 +40,7 @@ import {
   LarkMode,
   LarkTokenManager,
   LarkWebhookAdapter,
+  type LarkWebuiHttpHostSeam,
   LarkWsAdapter,
   larkAdapterPlugin,
   parseLarkInboundMessageContent,
@@ -1263,11 +1265,18 @@ describe('Lark Open Platform adapter (@elysia-ai/adapter-lark)', () => {
       },
     )
 
+    let shouldThrowSecretLookup = true
     const webhookAdapter = new LarkWebhookAdapter(captureKernel.root, createBaseLarkConfig(), {
       fetchFn: buildDefaultLarkMockFetch().fetchFn,
-    })
-    captureKernel.root.on('protocol/message', () => {
-      throw new Error(`listener crash ${TEST_APP_SECRET} ${TEST_ENCRYPT_KEY} ${TEST_VERIFY_TOKEN}`)
+      getSecret: (key: string) => {
+        if (key === 'lark.verification_token' && shouldThrowSecretLookup) {
+          shouldThrowSecretLookup = false
+          throw new Error(
+            `webhook crash ${TEST_APP_SECRET} ${TEST_ENCRYPT_KEY} ${TEST_VERIFY_TOKEN}`,
+          )
+        }
+        return getKernelSecret(captureKernel, key)
+      },
     })
     await webhookAdapter.start(new AbortController().signal)
     try {
@@ -1345,4 +1354,233 @@ describe('Lark Open Platform adapter (@elysia-ai/adapter-lark)', () => {
       await new Promise<void>((resolve) => server.close(() => resolve()))
     }
   })
+
+  it('rejects Lark webhook configs without encryptKey or verificationToken', async () => {
+    expect(
+      LarkConfigSchema.safeParse({
+        mode: LarkMode.WEBHOOK,
+        appId: TEST_APP_ID,
+        appSecret: TEST_APP_SECRET,
+      }).success,
+    ).toBe(false)
+    expect(
+      LarkConfigSchema.safeParse({
+        mode: LarkMode.WEBHOOK,
+        appId: TEST_APP_ID,
+        appSecret: TEST_APP_SECRET,
+        encryptKey: '   ',
+      }).success,
+    ).toBe(false)
+    await expect(
+      kernel.mountRootChild(RootChildGroup.BUSINESS, larkAdapterPlugin, {
+        mode: LarkMode.WEBHOOK,
+        appId: TEST_APP_ID,
+        appSecretKey: 'lark.app_secret',
+      }),
+    ).rejects.toThrow()
+
+    for (const variant of [
+      { encryptKey: TEST_ENCRYPT_KEY },
+      { encryptKeySecretKey: 'lark.encrypt_key' },
+      { verificationToken: TEST_VERIFY_TOKEN },
+      { verificationTokenSecretKey: 'lark.verification_token' },
+    ]) {
+      expect(
+        LarkConfigSchema.safeParse({
+          mode: LarkMode.WEBHOOK,
+          appId: TEST_APP_ID,
+          appSecret: TEST_APP_SECRET,
+          ...variant,
+        }).success,
+      ).toBe(true)
+    }
+    expect(
+      LarkConfigSchema.safeParse({
+        mode: LarkMode.WS,
+        appId: TEST_APP_ID,
+        appSecret: TEST_APP_SECRET,
+      }).success,
+    ).toBe(true)
+  })
+
+  it('rejects Lark allowInsecureLocalOnly on non-loopback hosts and permits it on loopback', () => {
+    for (const nonLoopbackHost of ['0.0.0.0', '::', '192.168.10.20']) {
+      expect(
+        LarkConfigSchema.safeParse({
+          mode: LarkMode.WEBHOOK,
+          appId: TEST_APP_ID,
+          appSecret: TEST_APP_SECRET,
+          allowInsecureLocalOnly: true,
+          webhook: { host: nonLoopbackHost, port: 0, path: '/lark/webhook' },
+        }).success,
+      ).toBe(false)
+      expect(
+        LarkConfigSchema.safeParse({
+          mode: LarkMode.WEBHOOK,
+          appId: TEST_APP_ID,
+          appSecret: TEST_APP_SECRET,
+          verificationToken: TEST_VERIFY_TOKEN,
+          allowInsecureLocalOnly: true,
+          webhook: { host: nonLoopbackHost, port: 0, path: '/lark/webhook' },
+        }).success,
+      ).toBe(false)
+    }
+
+    for (const loopbackHost of ['127.0.0.1', '::1', 'localhost']) {
+      expect(
+        LarkConfigSchema.safeParse({
+          mode: LarkMode.WEBHOOK,
+          appId: TEST_APP_ID,
+          appSecret: TEST_APP_SECRET,
+          allowInsecureLocalOnly: true,
+          webhook: { host: loopbackHost, port: 0, path: '/lark/webhook' },
+        }).success,
+      ).toBe(true)
+    }
+  })
+
+  it('returns 401 webhook_credentials_unconfigured at runtime and blocks forged open_id events', async () => {
+    const inboundEvents: InboundMessageEvent[] = []
+    kernel.root.on('protocol/message', (event) => inboundEvents.push(event))
+    const forgedPayload = JSON.stringify(
+      buildLarkMessageWebhookPayload({
+        eventId: 'evt_forged_open_id',
+        messageId: 'om_forged_1',
+        chatId: TEST_DM_CHAT_ID,
+        chatType: 'p2p',
+        senderId: TEST_OWNER_ID,
+        text: '/admin spoofed command',
+      }),
+    )
+    const unconfiguredConfig: LarkConfig = {
+      ...createBaseLarkConfig(),
+      encryptKey: undefined,
+      encryptKeySecretKey: undefined,
+      verificationToken: undefined,
+      verificationTokenSecretKey: undefined,
+      allowInsecureLocalOnly: false,
+    }
+    const unconfiguredAdapter = new LarkWebhookAdapter(kernel.root, unconfiguredConfig, {
+      fetchFn: buildDefaultLarkMockFetch().fetchFn,
+    })
+    await unconfiguredAdapter.start(new AbortController().signal)
+    try {
+      const response = await fetch(
+        `http://127.0.0.1:${unconfiguredAdapter.listeningPort}/lark/webhook`,
+        { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: forgedPayload },
+      )
+      expect(response.status).toBe(HTTP_STATUS_UNAUTHORIZED)
+      expect(await response.json()).toEqual({ error: 'webhook_credentials_unconfigured' })
+      expect(inboundEvents).toHaveLength(0)
+    } finally {
+      await unconfiguredAdapter.stop()
+    }
+  })
+
+  it('blocks runtime non-loopback allowInsecureLocalOnly bypass with 401', async () => {
+    const inboundEvents: InboundMessageEvent[] = []
+    kernel.root.on('protocol/message', (event) => inboundEvents.push(event))
+    const samplePayload = JSON.stringify(
+      buildLarkMessageWebhookPayload({
+        eventId: 'evt_non_loopback_bypass',
+        messageId: 'om_non_loopback_1',
+        chatId: TEST_DM_CHAT_ID,
+        chatType: 'p2p',
+        senderId: TEST_OWNER_ID,
+        text: 'blocked non-loopback event',
+      }),
+    )
+    let mountedHandler: ((req: IncomingMessage, res: ServerResponse) => void) | null = null
+    kernel.root.provide('webui' as never, {
+      registerHttpRoute(_routePath, handler) {
+        mountedHandler = handler
+        return () => {}
+      },
+    } satisfies LarkWebuiHttpHostSeam)
+    const nonLoopbackAdapter = new LarkWebhookAdapter(
+      kernel.root,
+      {
+        ...createBaseLarkConfig(),
+        encryptKey: undefined,
+        verificationToken: undefined,
+        allowInsecureLocalOnly: true,
+        webhook: { ...createBaseLarkConfig().webhook, host: '0.0.0.0', mountOnWebui: true },
+      },
+      { fetchFn: buildDefaultLarkMockFetch().fetchFn },
+    )
+    await nonLoopbackAdapter.start(new AbortController().signal)
+    try {
+      const reply = await invokeMountedLarkWebhook(mountedHandler, samplePayload)
+      expect(reply.statusCode).toBe(HTTP_STATUS_UNAUTHORIZED)
+      expect(JSON.parse(reply.body)).toEqual({ error: 'webhook_credentials_unconfigured' })
+      expect(inboundEvents).toHaveLength(0)
+    } finally {
+      await nonLoopbackAdapter.stop()
+    }
+  })
+
+  it('allows unauthenticated Lark webhook only when allowInsecureLocalOnly is true on loopback', async () => {
+    const inboundEvents: InboundMessageEvent[] = []
+    kernel.root.on('protocol/message', (event) => inboundEvents.push(event))
+    const samplePayload = JSON.stringify(
+      buildLarkMessageWebhookPayload({
+        eventId: 'evt_local_dev_1',
+        messageId: 'om_local_dev_1',
+        chatId: TEST_DM_CHAT_ID,
+        chatType: 'p2p',
+        senderId: TEST_OWNER_ID,
+        text: 'local dev event',
+      }),
+    )
+    const localDevAdapter = new LarkWebhookAdapter(
+      kernel.root,
+      LarkConfigSchema.parse({
+        mode: LarkMode.WEBHOOK,
+        appId: TEST_APP_ID,
+        botId: TEST_BOT_OPEN_ID,
+        appSecretKey: 'lark.app_secret',
+        allowInsecureLocalOnly: true,
+        webhook: { host: '127.0.0.1', port: 0, path: '/lark/dev-webhook' },
+      }),
+      { fetchFn: buildDefaultLarkMockFetch().fetchFn },
+    )
+    await localDevAdapter.start(new AbortController().signal)
+    try {
+      const response = await fetch(
+        `http://127.0.0.1:${localDevAdapter.listeningPort}/lark/dev-webhook`,
+        { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: samplePayload },
+      )
+      expect(response.status).toBe(HTTP_STATUS_OK)
+      expect(inboundEvents).toHaveLength(1)
+    } finally {
+      await localDevAdapter.stop()
+    }
+  })
 })
+
+function invokeMountedLarkWebhook(
+  handler: ((request: IncomingMessage, response: ServerResponse) => void) | null,
+  bodyText: string,
+): Promise<{ readonly statusCode: number; readonly body: string }> {
+  const fakeRequest = Object.assign(new EventEmitter(), {
+    url: '/lark/webhook',
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    pause() {},
+  }) as unknown as IncomingMessage
+  return new Promise((resolve) => {
+    let capturedStatus = 0
+    const fakeResponse = {
+      writableEnded: false,
+      writeHead(status: number) {
+        capturedStatus = status
+      },
+      end(payload: string) {
+        resolve({ statusCode: capturedStatus, body: payload })
+      },
+    } as unknown as ServerResponse
+    handler?.(fakeRequest, fakeResponse)
+    ;(fakeRequest as unknown as EventEmitter).emit('data', Buffer.from(bodyText, 'utf8'))
+    ;(fakeRequest as unknown as EventEmitter).emit('end')
+  })
+}

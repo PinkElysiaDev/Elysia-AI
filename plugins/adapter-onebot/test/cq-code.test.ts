@@ -202,7 +202,17 @@ describe('OneBotConfigSchema Zod v4 defaults and secret metadata', () => {
       OneBotConfigSchema.safeParse({ mode: OneBotMode.HTTP, endpoint: 'ws://127.0.0.1:3001' })
         .success,
     ).toBe(false)
-    expect(OneBotConfigSchema.safeParse({ mode: OneBotMode.WS_REVERSE }).success).toBe(true)
+    expect(OneBotConfigSchema.safeParse({ mode: OneBotMode.WS_REVERSE }).success).toBe(false)
+    expect(
+      OneBotConfigSchema.safeParse({ mode: OneBotMode.WS_REVERSE, accessToken: 'reverse-tok' })
+        .success,
+    ).toBe(true)
+    expect(
+      OneBotConfigSchema.safeParse({
+        mode: OneBotMode.WS_REVERSE,
+        allowInsecureLocalOnly: true,
+      }).success,
+    ).toBe(true)
 
     expect(OneBotConfigSchema.shape.accessToken.meta()).toEqual({ secret: true })
     expect(OneBotConfigSchema.shape.webhookSecret.meta()).toEqual({ secret: true })
