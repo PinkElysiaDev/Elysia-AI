@@ -94,8 +94,11 @@ export interface ReconcileEntriesOptions {
  * strictly decoupled from L2 `@elysia-ai/runtime`.
  */
 export interface FilterScopeProvider {
-  /** Compile `filter` and return a scoped child Context for mounting an entry. */
-  scope(ctx: Context, filter: unknown): Context
+  /**
+   * Compile optional `filter` and return a scoped child Context for mounting an entry,
+   * attributing dynamic `channel_rules` to `pluginId` (typically `entry.id`).
+   */
+  scope(ctx: Context, filter: unknown, pluginId?: string): Context
 }
 
 /** Authoritative contract for the `ctx.loader` declarative entry reconciler service. */

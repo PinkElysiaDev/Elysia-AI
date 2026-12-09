@@ -7,10 +7,9 @@ import type {
   SendOptions,
   SendOutcome,
 } from '@elysia-ai/protocol'
-import type { FilterService } from '../filters/service.ts'
+import { matchesContextFailClosed } from '../filters/service.ts'
 import type { Principal } from '../identity/service.ts'
 
-const FILTERS_SERVICE_KEY = 'filters' as const
 const HTTP_STATUS_INTERNAL_ERROR = 500
 
 /** Canonical error code thrown when a disposed transient {@link InboundSession} is misused. */
@@ -219,9 +218,7 @@ export class InboundSessionImpl implements InboundSession {
 
   /** @inheritdoc */
   [Context.filter](targetCtx: Context): boolean {
-    const filters = targetCtx.get(FILTERS_SERVICE_KEY, true) as FilterService | undefined
-    if (filters === undefined) return true
-    return filters.matchesContext(targetCtx, this)
+    return matchesContextFailClosed(targetCtx, this)
   }
 
   /** @inheritdoc */

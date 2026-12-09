@@ -813,7 +813,7 @@ describe('Persistent CAS SchedulerService (W4A-4B)', () => {
       schedulerOptions: { now: () => nowMs },
     })
 
-    // 1. Missing handler gracefully transitions to paused (not deleted/failed) and resumes later
+    // 1. Missing handler gracefully transitions to paused (not deleted/failed) and auto-resumes on registerHandler
     const orphanJob = await ctx.scheduler.schedulePersistent({
       name: 'plugin-offline-job',
       scheduleType: ScheduleType.ONCE,
@@ -831,7 +831,9 @@ describe('Persistent CAS SchedulerService (W4A-4B)', () => {
     ctx.scheduler.registerHandler('future:plugin', () => {
       resumedRan += 1
     })
-    expect(await ctx.scheduler.resume(orphanJob.id)).toBe(true)
+    const autoResumedState = await ctx.scheduler.getJob(orphanJob.id)
+    expect(autoResumedState?.status).toBe(JobStatus.ACTIVE)
+    expect(autoResumedState?.lastError).toBeNull()
     await ctx.scheduler.pollAndExecuteDueJobs()
     expect(resumedRan).toBe(1)
     expect((await ctx.scheduler.getJob(orphanJob.id))?.status).toBe(JobStatus.COMPLETED)
@@ -1086,5 +1088,214 @@ describe('Persistent CAS SchedulerService (W4A-4B)', () => {
     const recoveredSkipCron = await boot2.ctx.scheduler.getJob(crashedSkipCron.id)
     expect(recoveredSkipCron?.status).toBe(JobStatus.ACTIVE)
     expect(recoveredSkipCron?.nextRunAt).toBeGreaterThan(nowMs)
+  })
+
+  it('C28: enforces Vixie Cron DOM+DOW OR semantics, 6-field seconds, leap day 29 Feb, and DST fall-back deduplication', () => {
+    // 1. Vixie Cron DOM + DOW OR semantics when both day fields are restricted
+    const domAndDow = parseCronExpression('0 9 15 * 1')
+    expect(domAndDow.isDomWildcard).toBe(false)
+    expect(domAndDow.isDowWildcard).toBe(false)
+    expect(domAndDow.hasSeconds).toBe(false)
+
+    // Starting 2026-06-07 (Sunday) 00:00 UTC -> next run is Monday 2026-06-08 09:00 UTC (DOW=1, even though DOM!=15)
+    expect(computeNextCronRunAt(domAndDow, Date.UTC(2026, 5, 7, 0, 0, 0), 'UTC')).toBe(
+      Date.UTC(2026, 5, 8, 9, 0, 0),
+    )
+    // Starting 2026-07-14 (Tuesday) 00:00 UTC -> next run is Wednesday 2026-07-15 09:00 UTC (DOM=15, even though DOW!=1)
+    expect(computeNextCronRunAt(domAndDow, Date.UTC(2026, 6, 14, 0, 0, 0), 'UTC')).toBe(
+      Date.UTC(2026, 6, 15, 9, 0, 0),
+    )
+
+    // 2. Optional 6-field second-precision Cron
+    const sixField = parseCronExpression('*/15 * * * * *')
+    expect(sixField.hasSeconds).toBe(true)
+    expect([...sixField.seconds].sort((a, b) => a - b)).toEqual([0, 15, 30, 45])
+    const baseSecMs = Date.UTC(2026, 5, 10, 8, 0, 5)
+    expect(computeNextCronRunAt(sixField, baseSecMs, 'UTC')).toBe(Date.UTC(2026, 5, 10, 8, 0, 15))
+    expect(computeMinimumCronIntervalMs(sixField, baseSecMs, 'UTC')).toBe(15 * ONE_SECOND_MS)
+
+    // 3. Leap day (Feb 29) across non-leap years within 4-year+ window
+    expect(computeNextCronRunAt('0 0 29 2 *', Date.UTC(2025, 0, 1, 0, 0, 0), 'UTC')).toBe(
+      Date.UTC(2028, 1, 29, 0, 0, 0),
+    )
+    expect(computeNextCronRunAt('0 0 29 2 *', Date.UTC(2024, 1, 29, 0, 0, 0), 'UTC')).toBe(
+      Date.UTC(2028, 1, 29, 0, 0, 0),
+    )
+
+    // 4. DST fall-back repeated hour deduplication (America/New_York 2026-11-01 02:00 EDT -> 01:00 EST)
+    const beforeFallBack = Date.UTC(2026, 10, 1, 5, 0, 0) // 2026-11-01 01:00 EDT (UTC-4)
+    const first0130 = computeNextCronRunAt('30 1 * * *', beforeFallBack, 'America/New_York')
+    expect(first0130).toBe(Date.UTC(2026, 10, 1, 5, 30, 0)) // First occurrence: 01:30 EDT
+
+    // Strictly after 01:30 EDT MUST skip duplicate 01:30 EST (06:30Z) and advance to Nov 2 01:30 EST!
+    const afterFirst0130 = computeNextCronRunAt('30 1 * * *', first0130, 'America/New_York')
+    expect(afterFirst0130).toBe(Date.UTC(2026, 10, 2, 6, 30, 0)) // 2026-11-02 01:30 EST (UTC-5)
+
+    // 6-field expression also deduplicates DST fall-back repeated hour
+    const firstSixSec = computeNextCronRunAt('0 30 1 * * *', beforeFallBack, 'America/New_York')
+    expect(firstSixSec).toBe(Date.UTC(2026, 10, 1, 5, 30, 0))
+    expect(computeNextCronRunAt('0 30 1 * * *', firstSixSec, 'America/New_York')).toBe(
+      Date.UTC(2026, 10, 2, 6, 30, 0),
+    )
+
+    // 30-minute DST fall-back timezone (Australia/Lord_Howe 2026-04-05 02:00 UTC+11 -> 01:30 UTC+10:30)
+    const beforeLordHowe = Date.UTC(2026, 3, 4, 14, 30, 0) // 2026-04-05 01:30 LHDT
+    const firstLh = computeNextCronRunAt('45 1 * * *', beforeLordHowe, 'Australia/Lord_Howe')
+    expect(firstLh).toBe(Date.UTC(2026, 3, 4, 14, 45, 0)) // First 01:45 LHDT
+    expect(computeNextCronRunAt('45 1 * * *', firstLh, 'Australia/Lord_Howe')).toBe(
+      Date.UTC(2026, 3, 5, 15, 15, 0), // 2026-04-06 01:45 LHST (skips duplicate 2026-04-05 15:15Z!)
+    )
+  })
+
+  it('C28: auto-resumes cron/once missing-handler jobs on registerHandler without disturbing manual pauses, and supports /remind list & cancel', async () => {
+    let nowMs = BASE_FIXED_EPOCH_MS
+    const { ctx, bot } = await createSchedulerHarness({
+      schedulerOptions: { now: () => nowMs },
+    })
+
+    // 1. Auto-resume paused missing-handler CRON + ONCE jobs while preserving manual pause & other missing handler
+    const missingCron = await ctx.scheduler.schedulePersistent({
+      name: 'missing-cron',
+      scheduleType: ScheduleType.CRON,
+      cronExpr: '*/5 * * * *',
+      timezone: 'UTC',
+      handlerKey: 'late:plugin',
+    })
+    const otherMissing = await ctx.scheduler.schedulePersistent({
+      name: 'other-missing-once',
+      scheduleType: ScheduleType.ONCE,
+      runAt: nowMs + FIVE_MINUTES_MS,
+      handlerKey: 'still:absent',
+    })
+    const manuallyPaused = await ctx.scheduler.schedulePersistent({
+      name: 'manual-pause-once',
+      scheduleType: ScheduleType.ONCE,
+      runAt: nowMs + TEN_MINUTES_MS,
+      handlerKey: 'late:plugin',
+    })
+    expect(await ctx.scheduler.pause(manuallyPaused.id)).toBe(true)
+
+    nowMs = Math.max(missingCron.nextRunAt ?? nowMs, nowMs + FIVE_MINUTES_MS)
+    const pauseReport = await ctx.scheduler.pollAndExecuteDueJobs()
+    expect(pauseReport.pausedCount).toBe(2)
+    expect((await ctx.scheduler.getJob(missingCron.id))?.status).toBe(JobStatus.PAUSED)
+    expect((await ctx.scheduler.getJob(otherMissing.id))?.status).toBe(JobStatus.PAUSED)
+
+    // Advance 10 minutes before plugin comes online and registers 'late:plugin'
+    nowMs += TEN_MINUTES_MS
+    let lateCronRuns = 0
+    ctx.scheduler.registerHandler('late:plugin', () => {
+      lateCronRuns += 1
+    })
+
+    const resumedCron = await ctx.scheduler.getJob(missingCron.id)
+    expect(resumedCron?.status).toBe(JobStatus.ACTIVE)
+    expect(resumedCron?.lastError).toBeNull()
+    expect(resumedCron?.nextRunAt).toBeGreaterThan(nowMs)
+    // Manually paused job and unrelated missing-handler job MUST stay paused
+    expect((await ctx.scheduler.getJob(manuallyPaused.id))?.status).toBe(JobStatus.PAUSED)
+    expect((await ctx.scheduler.getJob(otherMissing.id))?.status).toBe(JobStatus.PAUSED)
+
+    nowMs = resumedCron?.nextRunAt ?? nowMs + FIVE_MINUTES_MS
+    await ctx.scheduler.pollAndExecuteDueJobs()
+    expect(lateCronRuns).toBe(1)
+
+    // 2. /remind list and /remind cancel <jobId> with creator-or-admin authorization
+    const memberA = await ctx.identity.resolveOrCreateAccount({
+      platform: 'onebot',
+      platformUid: 'u-rem-a',
+      displayName: 'Alice',
+    })
+    const memberB = await ctx.identity.resolveOrCreateAccount({
+      platform: 'onebot',
+      platformUid: 'u-rem-b',
+      displayName: 'Bob',
+    })
+    const adminAcc = await ctx.identity.resolveOrCreateAccount({
+      platform: 'onebot',
+      platformUid: 'u-rem-admin',
+      displayName: 'Admin',
+    })
+    await ctx.identity.setUserLevel(adminAcc.id, ADMIN_RANK)
+
+    await ctx.runtime.dispatchInbound(
+      makeChatEvent({ userId: 'u-rem-a', channelId: 'grp-r1', text: '/remind 10m Alice standup' }),
+    )
+    await ctx.runtime.dispatchInbound(
+      makeChatEvent({ userId: 'u-rem-b', channelId: 'grp-r1', text: '/remind 20m Bob review' }),
+    )
+
+    const allJobs = (await ctx.scheduler.listJobs()).items
+    const aliceJob = allJobs.find((j) => j.name.includes('Alice standup'))
+    const bobJob = allJobs.find((j) => j.name.includes('Bob review'))
+    expect(aliceJob).toBeDefined()
+    expect(bobJob).toBeDefined()
+    expect(memberA.id).not.toBe(memberB.id)
+
+    // Alice lists her own reminders: sees Alice's, NOT Bob's
+    bot.sent.length = 0
+    await ctx.runtime.dispatchInbound(
+      makeChatEvent({ userId: 'u-rem-a', channelId: 'grp-r1', text: '/remind list' }),
+    )
+    expect(bot.sent[0]?.text).toContain(aliceJob?.id ?? '')
+    expect(bot.sent[0]?.text).not.toContain(bobJob?.id ?? '')
+
+    // Bob cannot cancel Alice's reminder -> PERM_DENIED, job remains ACTIVE
+    bot.sent.length = 0
+    await ctx.runtime.dispatchInbound(
+      makeChatEvent({
+        userId: 'u-rem-b',
+        channelId: 'grp-r1',
+        text: `/remind cancel ${aliceJob?.id ?? ''}`,
+      }),
+    )
+    expect(bot.sent[0]?.text).toContain('无权取消')
+    expect((await ctx.scheduler.getJob(aliceJob?.id ?? ''))?.status).toBe(JobStatus.ACTIVE)
+
+    // Alice cancels her own reminder -> CANCELLED
+    bot.sent.length = 0
+    await ctx.runtime.dispatchInbound(
+      makeChatEvent({
+        userId: 'u-rem-a',
+        channelId: 'grp-r1',
+        text: `/remind cancel ${aliceJob?.id ?? ''}`,
+      }),
+    )
+    expect(bot.sent[0]?.text).toContain('已取消提醒')
+    expect((await ctx.scheduler.getJob(aliceJob?.id ?? ''))?.status).toBe(JobStatus.CANCELLED)
+
+    // Admin lists channel reminders (sees Bob's) and cancels Bob's reminder -> CANCELLED
+    bot.sent.length = 0
+    await ctx.runtime.dispatchInbound(
+      makeChatEvent({ userId: 'u-rem-admin', channelId: 'grp-r1', text: '/remind list' }),
+    )
+    expect(bot.sent[0]?.text).toContain(bobJob?.id ?? '')
+
+    bot.sent.length = 0
+    await ctx.runtime.dispatchInbound(
+      makeChatEvent({
+        userId: 'u-rem-admin',
+        channelId: 'grp-r1',
+        text: `/remind cancel ${bobJob?.id ?? ''}`,
+      }),
+    )
+    expect(bot.sent[0]?.text).toContain('已取消提醒')
+    expect((await ctx.scheduler.getJob(bobJob?.id ?? ''))?.status).toBe(JobStatus.CANCELLED)
+
+    // Cannot cancel a non-reminder system job via /remind cancel (returns JOB_NOT_FOUND)
+    const cancelNonReminder = await ctx.commands.invokeProgrammatic({
+      commandName: 'remind cancel',
+      rawArgs: { jobId: missingCron.id },
+      target: { platform: 'onebot', botId: 'bot-1', channelId: 'grp-r1', isDirect: false },
+      principal: {
+        ...createMemberPrincipal(adminAcc.id),
+        level: ADMIN_RANK,
+        levelId: 'admin',
+      },
+      source: InvocationSource.TOOL,
+    })
+    expect(cancelNonReminder.ok).toBe(false)
+    expect(cancelNonReminder.errorCode).toBe(SchedulerErrorCode.JOB_NOT_FOUND)
+    expect((await ctx.scheduler.getJob(missingCron.id))?.status).toBe(JobStatus.ACTIVE)
   })
 })

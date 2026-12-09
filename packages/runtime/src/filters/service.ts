@@ -34,7 +34,8 @@ const WILDCARD_KEY = '*'
 const DEFAULT_EMPTY_FILTER_SENTINEL = '{"op":"and","children":[]}'
 const LEGACY_ALL_FILTER_SENTINEL = '{"op":"all","children":[]}'
 const HTTP_STATUS_BAD_REQUEST = 400
-const FILTER_SCOPE_SYMBOL = Symbol.for('elysia.runtime.filterScope')
+/** Symbol storing compiled static filter scopes and `entry.id` attribution on a Cordis Context. */
+export const FILTER_SCOPE_SYMBOL: symbol = Symbol.for('elysia.runtime.filterScope')
 
 /** Four hierarchical scope tiers supported by `channel_rules` (ordered broadest to narrowest). */
 export const RuleScopeType = ScopeType
@@ -159,6 +160,42 @@ function readContextFilterScope(targetCtx: Context): ContextFilterScope | undefi
   return (targetCtx as unknown as Record<symbol, unknown>)[FILTER_SCOPE_SYMBOL] as
     | ContextFilterScope
     | undefined
+}
+
+/**
+ * Return `true` when `targetCtx` (or any prototype ancestor) carries filter scope metadata.
+ *
+ * @param targetCtx - Candidate Cordis {@link Context}.
+ * @returns `true` if `FILTER_SCOPE_SYMBOL` metadata is attached.
+ */
+export function hasContextFilterScope(targetCtx: Context): boolean {
+  return readContextFilterScope(targetCtx) !== undefined
+}
+
+/**
+ * Return the `entry.id` / `pluginId` explicitly attributed onto `targetCtx` via `ctx.filters.scope`.
+ *
+ * @param targetCtx - Candidate Cordis {@link Context}.
+ * @returns Attributed plugin/entry ID, or `undefined` if unscoped.
+ */
+export function getScopedPluginId(targetCtx: Context): string | undefined {
+  return readContextFilterScope(targetCtx)?.pluginId
+}
+
+/**
+ * Evaluate `ctx.filters.matchesContext(targetCtx, input)` with strict Fail-Closed semantics.
+ *
+ * Returns `false` whenever `ctx.filters` is offline or unavailable on `targetCtx` instead of
+ * silently failing open.
+ *
+ * @param targetCtx - Target listener or middleware owner {@link Context}.
+ * @param input - Runtime filter evaluation snapshot.
+ * @returns `true` only when `ctx.filters` is active and permits the context.
+ */
+export function matchesContextFailClosed(targetCtx: Context, input: FilterEvalInput): boolean {
+  const filters = targetCtx.get(FILTERS_SERVICE_KEY, true) as FilterService | undefined
+  if (filters === undefined) return false
+  return filters.matchesContext(targetCtx, input)
 }
 
 function buildCandidateScopeKeys(input: FilterEvalInput): readonly string[] {
@@ -310,12 +347,23 @@ export class FilterServiceImpl extends Service implements FilterService {
 
   /** @inheritdoc */
   scope(parentCtx: Context, astOrExpr: unknown, pluginId?: string): Context {
-    const ast: unknown = typeof astOrExpr === 'string' ? this.parse(astOrExpr) : astOrExpr
-    const compiled = compileFilterAst(ast, this.resolveCompileOptions())
     const inherited = readContextFilterScope(parentCtx)
+    const inheritedFilters = inherited?.filters ?? []
+    const nextFilters =
+      astOrExpr === undefined || astOrExpr === null
+        ? inheritedFilters
+        : Object.freeze([
+            ...inheritedFilters,
+            compileFilterAst(
+              typeof astOrExpr === 'string' ? this.parse(astOrExpr) : astOrExpr,
+              this.resolveCompileOptions(),
+            ),
+          ])
+    const normalizedPluginId =
+      typeof pluginId === 'string' && pluginId.trim().length > 0 ? pluginId.trim() : undefined
     const nextScope: ContextFilterScope = Object.freeze({
-      filters: Object.freeze([...(inherited?.filters ?? []), compiled]),
-      pluginId: pluginId ?? inherited?.pluginId,
+      filters: nextFilters,
+      pluginId: normalizedPluginId ?? inherited?.pluginId,
     })
     return parentCtx.extend({ [FILTER_SCOPE_SYMBOL]: nextScope }) as unknown as Context
   }

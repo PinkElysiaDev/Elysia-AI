@@ -9,10 +9,14 @@ export const DEFAULT_ANTI_ECHO_TTL_MS = 15_000
 /** Default maximum self-echo hops allowed before circuit-breaking. */
 export const DEFAULT_MAX_SELF_ECHO_HOPS = 2
 
+/** Extra burst headroom above `maxSelfEchoHops` for sliding-window self passthrough limiting. */
+export const SELF_PASSTHROUGH_BURST_HEADROOM = 2
+
 const FINGERPRINT_HASH_HEX_LENGTH = 16
 const KEY_DELIMITER = ':'
 const MESSAGE_ID_KEY_PREFIX = 'id'
 const CONTENT_HASH_KEY_PREFIX = 'hash'
+const BURST_WINDOW_KEY_PREFIX = 'burst'
 
 /** Configuration options accepted by {@link AntiEchoGuard}. */
 export interface AntiEchoGuardOptions {
@@ -41,6 +45,24 @@ export interface AntiEchoLookupInput {
   readonly messageId?: string
   readonly text: string
   readonly now?: number
+}
+
+/** Input payload evaluated against the per-channel self-authored `passthrough` burst window. */
+export interface AntiEchoPassthroughBurstInput {
+  readonly platform: string
+  readonly botId: string
+  readonly channelId: string
+  readonly maxSelfEchoHops?: number
+  readonly windowMs?: number
+  readonly now?: number
+}
+
+/** Verdict returned by {@link AntiEchoGuard.tryConsumePassthroughSlot}. */
+export interface AntiEchoPassthroughBurstVerdict {
+  readonly isAllowed: boolean
+  readonly currentCount: number
+  readonly limit: number
+  readonly windowMs: number
 }
 
 interface TrackedEchoEntry {
@@ -77,6 +99,23 @@ function buildEchoKey(
     encodeURIComponent(channelId),
     encodeURIComponent(token),
   ].join(KEY_DELIMITER)
+}
+
+function buildChannelWindowKey(platform: string, botId: string, channelId: string): string {
+  return [
+    BURST_WINDOW_KEY_PREFIX,
+    encodeURIComponent(platform),
+    encodeURIComponent(botId),
+    encodeURIComponent(channelId),
+  ].join(KEY_DELIMITER)
+}
+
+function resolvePassthroughBurstLimit(rawMaxSelfEchoHops: number | undefined): number | null {
+  if (rawMaxSelfEchoHops === undefined) {
+    return DEFAULT_MAX_SELF_ECHO_HOPS + SELF_PASSTHROUGH_BURST_HEADROOM
+  }
+  if (!Number.isFinite(rawMaxSelfEchoHops)) return null
+  return Math.max(0, Math.trunc(rawMaxSelfEchoHops)) + SELF_PASSTHROUGH_BURST_HEADROOM
 }
 
 /**
@@ -118,6 +157,7 @@ export class AntiEchoGuard {
   readonly #capacity: number
   readonly #ttlMs: number
   readonly #entries = new Map<string, TrackedEchoEntry>()
+  readonly #passthroughWindows = new Map<string, number[]>()
 
   /**
    * Construct a bounded {@link AntiEchoGuard}.
@@ -209,6 +249,40 @@ export class AntiEchoGuard {
   }
 
   /**
+   * Evaluate and consume a sliding-window burst slot for a self-authored `passthrough` message
+   * scoped to `(platform, botId, channelId)`.
+   *
+   * Enforces a hard ceiling of `maxSelfEchoHops + 2` admissions within `windowMs` so platforms
+   * that rewrite both `messageId` and message text cannot bypass fingerprint tracking into an
+   * unbounded self-echo loop. Non-finite `maxSelfEchoHops` values fail closed.
+   *
+   * @param input - Channel coordinates, hop cap, sliding window duration, and timestamp.
+   * @returns Frozen {@link AntiEchoPassthroughBurstVerdict} indicating admission or circuit-break.
+   */
+  tryConsumePassthroughSlot(input: AntiEchoPassthroughBurstInput): AntiEchoPassthroughBurstVerdict {
+    const now = resolveTimestampMs(input.now)
+    const windowMs = resolvePositiveInt(input.windowMs, this.#ttlMs)
+    const limit = resolvePassthroughBurstLimit(input.maxSelfEchoHops)
+    if (limit === null) {
+      return Object.freeze({ isAllowed: false, currentCount: 0, limit: 0, windowMs })
+    }
+
+    const key = buildChannelWindowKey(input.platform, input.botId, input.channelId)
+    const cutoff = now - windowMs
+    const existing = this.#passthroughWindows.get(key)
+    const active = existing !== undefined ? existing.filter((ts) => ts > cutoff) : []
+
+    if (active.length >= limit) {
+      this.#setWindowBounded(key, active)
+      return Object.freeze({ isAllowed: false, currentCount: active.length, limit, windowMs })
+    }
+
+    active.push(now)
+    this.#setWindowBounded(key, active)
+    return Object.freeze({ isAllowed: true, currentCount: active.length, limit, windowMs })
+  }
+
+  /**
    * Purge all entries whose TTL has elapsed as of `now`.
    *
    * @param now - Current UTC epoch milliseconds (defaults to `Date.now()`).
@@ -223,12 +297,14 @@ export class AntiEchoGuard {
         evicted += 1
       }
     }
+    this.#sweepExpiredWindows(safeNow - this.#ttlMs)
     return evicted
   }
 
   /** Clear all tracked entries on service teardown. */
   clear(): void {
     this.#entries.clear()
+    this.#passthroughWindows.clear()
   }
 
   #readLiveEntry(key: string, now: number): TrackedEchoEntry | null {
@@ -249,5 +325,30 @@ export class AntiEchoGuard {
       if (oldestKey !== undefined) this.#entries.delete(oldestKey)
     }
     this.#entries.set(key, entry)
+  }
+
+  #setWindowBounded(key: string, timestamps: number[]): void {
+    if (timestamps.length === 0) {
+      this.#passthroughWindows.delete(key)
+      return
+    }
+    if (this.#passthroughWindows.has(key)) {
+      this.#passthroughWindows.delete(key)
+    } else if (this.#passthroughWindows.size >= this.#capacity) {
+      const oldestKey = this.#passthroughWindows.keys().next().value
+      if (oldestKey !== undefined) this.#passthroughWindows.delete(oldestKey)
+    }
+    this.#passthroughWindows.set(key, timestamps)
+  }
+
+  #sweepExpiredWindows(cutoffMs: number): void {
+    for (const [key, timestamps] of this.#passthroughWindows) {
+      const active = timestamps.filter((ts) => ts > cutoffMs)
+      if (active.length === 0) {
+        this.#passthroughWindows.delete(key)
+      } else if (active.length !== timestamps.length) {
+        this.#passthroughWindows.set(key, active)
+      }
+    }
   }
 }

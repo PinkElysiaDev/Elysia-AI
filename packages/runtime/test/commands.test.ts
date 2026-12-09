@@ -4,8 +4,11 @@ import {
   type ConfigSnapshot,
   type Context,
   createKernel,
+  type DynamicModuleImporter,
+  definePlugin,
   type ElysiaRootConfig,
   type KernelHandle,
+  LoaderServiceImpl,
   LogLevel,
   RootChildGroup,
   Service,
@@ -44,6 +47,7 @@ import {
   PermissionServiceImpl,
   PolicyScopeType,
   PolicySubjectType,
+  RuleScopeType,
   RuntimeServiceImpl,
   ToolRiskLevel,
 } from '../src/index.ts'
@@ -756,5 +760,154 @@ describe('CommandService (ctx.commands)', () => {
     expect(scopedRuns).toBe(0)
     expect(bot.sent.some((text) => text.includes('SECRET_EXECUTED'))).toBe(false)
     expect(bot.sent.some((text) => text.includes(PermissionErrorCode.DENIED))).toBe(true)
+  })
+
+  it('C28: attributes dynamic channel_rules to loader entry.id and enforces /plugin disable|enable', async () => {
+    const { handle, ctx, bot } = await createCommandsHarness()
+    const hits: string[] = []
+
+    // Mount two distinct entries from the SAME plugin export (different from entry.id!) without static filter
+    const moduleImporter: DynamicModuleImporter = async () => ({
+      default: definePlugin<{ readonly tag: string }>({
+        name: 'shared-export-fn',
+        inject: ['runtime'] as const,
+        apply(pluginCtx, pluginConfig) {
+          pluginCtx.runtime.middleware(async (session, next) => {
+            if (session.text === 'ping-entry') {
+              hits.push(`${pluginConfig.tag}:${session.channelId}`)
+            }
+            return next()
+          })
+        },
+      }),
+    })
+    await handle.mountRootChild(RootChildGroup.CONTROL_PLANE, LoaderServiceImpl, {
+      rootDir: '/virtual/commands-test',
+      moduleImporter,
+      statusDebounceMs: 0,
+    })
+    const loader = ctx.get('loader', true) as LoaderServiceImpl
+    const reconcileSummary = await loader.reconcile([
+      {
+        id: 'welcome-entry-a',
+        plugin: 'virtual:shared',
+        enabled: true,
+        required: false,
+        config: { tag: 'A' },
+      },
+      {
+        id: 'welcome-entry-b',
+        plugin: 'virtual:shared',
+        enabled: true,
+        required: false,
+        config: { tag: 'B' },
+      },
+    ])
+    expect(reconcileSummary.failed).toEqual([])
+
+    // Baseline: both entries run in ch-1
+    await ctx.runtime.dispatchInbound(makeCommandEvent({ channelId: 'ch-1', text: 'ping-entry' }))
+    expect(hits).toEqual(['A:ch-1', 'B:ch-1'])
+
+    // Non-admin member cannot run /plugin disable
+    await ctx.runtime.dispatchInbound(
+      makeCommandEvent({
+        userId: 'u-normal',
+        channelId: 'ch-1',
+        text: '/plugin disable welcome-entry-a',
+      }),
+    )
+    expect(bot.sent[bot.sent.length - 1]).toContain('权限不足')
+
+    // Admin disables welcome-entry-a in ch-1 only
+    const adminAcc = await ctx.identity.resolveOrCreateAccount({
+      platform: 'onebot',
+      platformUid: 'u-admin-rule',
+      displayName: 'RuleAdmin',
+    })
+    await ctx.identity.setUserLevel(adminAcc.id, ADMIN_RANK)
+
+    await ctx.runtime.dispatchInbound(
+      makeCommandEvent({
+        userId: 'u-admin-rule',
+        channelId: 'ch-1',
+        text: '/plugin disable welcome-entry-a',
+      }),
+    )
+    expect(bot.sent[bot.sent.length - 1]).toContain('welcome-entry-a')
+
+    const rules = await ctx.filters.listChannelRules({ pluginId: 'welcome-entry-a' })
+    expect(rules).toHaveLength(1)
+    expect(rules[0]).toMatchObject({
+      scopeType: RuleScopeType.CHANNEL,
+      scopeId: 'onebot:ch-1',
+      pluginId: 'welcome-entry-a',
+      enabled: false,
+    })
+
+    // In ch-1: welcome-entry-a is disabled, welcome-entry-b still runs! In ch-2: both still run!
+    hits.length = 0
+    await ctx.runtime.dispatchInbound(makeCommandEvent({ channelId: 'ch-1', text: 'ping-entry' }))
+    await ctx.runtime.dispatchInbound(makeCommandEvent({ channelId: 'ch-2', text: 'ping-entry' }))
+    expect(hits).toEqual(['B:ch-1', 'A:ch-2', 'B:ch-2'])
+
+    // Admin re-enables welcome-entry-a in ch-1
+    await ctx.runtime.dispatchInbound(
+      makeCommandEvent({
+        userId: 'u-admin-rule',
+        channelId: 'ch-1',
+        text: '/plugin enable welcome-entry-a',
+      }),
+    )
+    hits.length = 0
+    await ctx.runtime.dispatchInbound(makeCommandEvent({ channelId: 'ch-1', text: 'ping-entry' }))
+    expect(hits).toEqual(['A:ch-1', 'B:ch-1'])
+  })
+
+  it('C28: ignores unclosed quotes in non-command chat while reporting syntax errors for matched/fuzzy commands', async () => {
+    const { ctx, bot } = await createCommandsHarness()
+    const fallbackTexts: string[] = []
+
+    ctx.commands.register({
+      name: 'kick',
+      description: 'Kick a user',
+      args: z.object({
+        reason: z.string().meta({ positional: 0 }),
+      }),
+      handler: ({ args }) => `kicked:${args.reason}`,
+    })
+    ctx.runtime.middleware(
+      async (session, next) => {
+        fallbackTexts.push(session.text)
+        return next()
+      },
+      { order: MiddlewareOrder.BUSINESS },
+    )
+
+    // Non-command messages starting with '/' or '.' containing unclosed quotes must pass through silently
+    const chatMessages = [
+      "/etc/hosts don't edit manually",
+      '...wait "that is wild',
+      '/notacmd "unterminated quote',
+      '/"leading-quote-unclosed',
+    ]
+    for (const msg of chatMessages) {
+      expect(ctx.commands.resolve([h.text(msg)])).toBeNull()
+      await ctx.runtime.dispatchInbound(makeCommandEvent({ text: msg }))
+    }
+    expect(fallbackTexts).toEqual(chatMessages)
+    expect(bot.sent).toEqual([])
+
+    // Matched command with unclosed quote STILL reports syntax error (RUNTIME_COMMAND_INVALID_ARGS)
+    expect(() => ctx.commands.resolve([h.text('/kick "unterminated')])).toThrowError(
+      expect.objectContaining({ code: CommandErrorCode.INVALID_ARGS }),
+    )
+    await ctx.runtime.dispatchInbound(makeCommandEvent({ text: '/kick "unterminated' }))
+    expect(bot.sent).toHaveLength(1)
+
+    // Fuzzy typo candidate for 'help' ('halp') with unclosed quote ALSO reports syntax error
+    expect(() => ctx.commands.resolve([h.text('/halp "unterminated')])).toThrowError(
+      expect.objectContaining({ code: CommandErrorCode.INVALID_ARGS }),
+    )
   })
 })

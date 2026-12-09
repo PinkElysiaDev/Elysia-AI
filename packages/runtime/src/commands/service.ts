@@ -25,7 +25,7 @@ import {
 } from '@elysia-ai/protocol'
 import { z } from 'zod'
 import type { FilterEvalInput } from '../filters/ast.ts'
-import type { FilterService } from '../filters/service.ts'
+import { type FilterService, getScopedPluginId } from '../filters/service.ts'
 import type { I18nService } from '../i18n/service.ts'
 import type { IdentityService, Principal } from '../identity/service.ts'
 import {
@@ -34,7 +34,12 @@ import {
   type PermissionScope,
   type PermissionService,
 } from '../permissions/service.ts'
-import { handled, MiddlewareOrder, type RuntimeService } from '../runtime/service.ts'
+import {
+  handled,
+  MiddlewareOrder,
+  type RuntimeService,
+  resolveEventIdentityPlatform,
+} from '../runtime/service.ts'
 import type { InboundSession } from '../runtime/session.ts'
 import { registerAdminOpsCommands } from './admin-ops.ts'
 import { formatCommandUsage, parseCommandArgs, resolveCommandArgs } from './args.ts'
@@ -61,6 +66,7 @@ const VALID_TOOL_NAME_PATTERN = /^[a-zA-Z][a-zA-Z0-9_-]*(?:\.[a-zA-Z0-9_-]+)*$/
 const NON_ALNUM_PATTERN = /[^a-zA-Z0-9]+/g
 const EDGE_UNDERSCORE_PATTERN = /^_+|_+$/g
 const WHITESPACE_SPLIT_PATTERN = /\s+/
+const OPENING_QUOTE_PATTERN = /["'\u201c\u2018]/
 const HTTP_STATUS_BAD_REQUEST = 400
 const HTTP_STATUS_FORBIDDEN = 403
 const HTTP_STATUS_CONFLICT = 409
@@ -356,6 +362,8 @@ function normalizeCommandSegments(rawPath: string): readonly string[] {
 }
 
 function deriveOwnerPluginId(ctx: Context): string {
+  const scopedPluginId = getScopedPluginId(ctx)
+  if (scopedPluginId !== undefined && scopedPluginId.length > 0) return scopedPluginId
   const fiberName = ctx.fiber?.name
   return typeof fiberName === 'string' && fiberName.trim().length > 0 ? fiberName : 'unknown'
 }
@@ -510,6 +518,20 @@ function stripCommandPrefixFromElements(
   return null
 }
 
+function extractLeadingUnquotedCommandWord(elements: readonly Element[]): string | null {
+  for (const element of elements) {
+    if (element.type !== ElementType.TEXT) return null
+    const trimmed = String(
+      (element.attrs as { readonly content?: string }).content ?? '',
+    ).trimStart()
+    if (trimmed.length === 0) continue
+    const firstWord = trimmed.split(WHITESPACE_SPLIT_PATTERN)[0] ?? ''
+    if (firstWord.length === 0 || OPENING_QUOTE_PATTERN.test(firstWord)) return null
+    return firstWord.toLowerCase()
+  }
+  return null
+}
+
 function computeDamerauLevenshtein(source: string, target: string): number {
   const lenA = source.length
   const lenB = target.length
@@ -652,6 +674,7 @@ export class CommandServiceImpl extends Service implements CommandService {
           identity: deps.identity,
           runtime: deps.runtime,
           permissions: deps.permissions,
+          filters: deps.filters,
           i18n: deps.i18n,
         }),
       ]
@@ -1095,6 +1118,11 @@ export class CommandServiceImpl extends Service implements CommandService {
     )
     if (stripped === null) return null
 
+    const leadingWord = extractLeadingUnquotedCommandWord(stripped.elements)
+    if (leadingWord === null || !this.hasLeadingCommandCandidate(leadingWord)) {
+      return null
+    }
+
     let tokens: readonly CommandToken[]
     try {
       tokens = tokenizeCommandElements(stripped.elements)
@@ -1110,6 +1138,23 @@ export class CommandServiceImpl extends Service implements CommandService {
       rawTokens: tokens.slice(match.consumedCount),
       matchedPrefix: stripped.matchedPrefix,
     }
+  }
+
+  private hasLeadingCommandCandidate(wordLower: string): boolean {
+    if (this.trieRoot.children.has(wordLower)) return true
+    const cfg = this.getRuntimeConfig()
+    const isFuzzyEnabled = this.options.fuzzySuggestEnabled ?? cfg.fuzzySuggest?.enabled ?? true
+    if (!isFuzzyEnabled) return false
+
+    const maxDistance = resolveFuzzyMaxDistance(
+      this.options.fuzzySuggestMaxDistance ?? cfg.fuzzySuggest?.maxDistance,
+    )
+    for (const entry of this.commandsByName.values()) {
+      if (entry.hidden) continue
+      const bestDistance = this.computeBestTriggerDistance(wordLower, entry)
+      if (bestDistance !== null && bestDistance <= maxDistance) return true
+    }
+    return false
   }
 
   private matchLongestTriePrefix(
@@ -1462,14 +1507,15 @@ export class CommandServiceImpl extends Service implements CommandService {
 
   private async resolveSlashPrincipal(event: InteractionEvent): Promise<Principal> {
     const deps = this.getDeps()
-    const account = await deps.identity.resolveAccount(event.platform, event.author.user.id)
+    const identityPlatform = resolveEventIdentityPlatform(event)
+    const account = await deps.identity.resolveAccount(identityPlatform, event.author.user.id)
     const levels = deps.permissions.listLevels()
     const level = account?.level ?? resolveSlashGuestRank(levels)
     const levelId = resolveLevelIdForRank(level, levels)
 
     return Object.freeze({
       userId: account?.id ?? null,
-      platform: event.platform,
+      platform: identityPlatform,
       platformUid: event.author.user.id,
       displayName:
         account?.displayName ??

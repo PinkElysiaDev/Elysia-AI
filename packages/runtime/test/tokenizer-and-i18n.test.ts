@@ -234,6 +234,25 @@ describe('Element-Aware command tokenizer', () => {
       expect(userErr.isUserFacing).toBe(true)
     }
   })
+
+  it('C28: treats leading-escaped \\-r / \\-- as text and preserves Windows paths in unquoted segments', () => {
+    const tokens = tokenizeCommandElements([
+      h.text(
+        '\\-r \\-- -p \\--flag C:\\new\\test C:\\Users\\root\\readme.txt foo\\ bar "a\\nb\\tc"',
+      ),
+    ])
+
+    expect(tokens[0]).toMatchObject({ kind: 'text', value: '-r', isAfterTerminator: false })
+    expect(tokens[1]).toMatchObject({ kind: 'text', value: '--', isAfterTerminator: false })
+    // Because \-- was escaped, it did NOT activate the option terminator so -p stays an option!
+    expect(tokens[2]).toMatchObject({ kind: 'option', name: 'p', isShort: true, isNegated: false })
+    expect(tokens[3]).toMatchObject({ kind: 'text', value: '--flag', isAfterTerminator: false })
+    expect(tokens[4]).toMatchObject({ kind: 'text', value: 'C:\\new\\test' })
+    expect(tokens[5]).toMatchObject({ kind: 'text', value: 'C:\\Users\\root\\readme.txt' })
+    expect(tokens[6]).toMatchObject({ kind: 'text', value: 'foo bar' })
+    // Quoted segment still decodes \n and \t
+    expect(tokens[7]).toMatchObject({ kind: 'text', value: 'a\nb\tc', isQuoted: true })
+  })
 })
 
 describe('Zod command args mapper, cmdArgs helpers, and usage generator', () => {

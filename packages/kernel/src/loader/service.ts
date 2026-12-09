@@ -751,10 +751,14 @@ export class LoaderServiceImpl extends Service implements LoaderService {
   }
 
   private resolveMountContext(slot: ManagedEntrySlot): Context | null {
-    if (slot.entry.filter === undefined) return this.ctx
+    const filterService = this.ctx.get(FILTERS_SERVICE_KEY, true) as FilterScopeProvider | undefined
+    if (slot.entry.filter === undefined) {
+      return filterService !== undefined
+        ? filterService.scope(this.ctx, undefined, slot.id)
+        : this.ctx
+    }
 
     // Fail-closed: never widen a filtered entry to unscoped global context if ctx.filters is absent.
-    const filterService = this.ctx.get(FILTERS_SERVICE_KEY, true) as FilterScopeProvider | undefined
     if (filterService === undefined) {
       const previousStatus = slot.status
       slot.status = FiberStatus.PENDING
@@ -771,7 +775,7 @@ export class LoaderServiceImpl extends Service implements LoaderService {
       })
       return null
     }
-    return filterService.scope(this.ctx, slot.entry.filter)
+    return filterService.scope(this.ctx, slot.entry.filter, slot.id)
   }
 
   private async mountFiberAndSettle(

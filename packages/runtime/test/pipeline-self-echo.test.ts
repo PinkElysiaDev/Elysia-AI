@@ -2,7 +2,7 @@ import { DatabaseService, SQLITE_MEMORY_PATH } from '@elysia-ai/database'
 import {
   type ConfigService,
   type ConfigSnapshot,
-  type Context,
+  Context,
   createKernel,
   ElysiaError,
   type ElysiaRootConfig,
@@ -24,6 +24,7 @@ import {
   type InboundMessageEvent,
   LoginStatus,
   MessageEncoder,
+  type OutboundFilterContext,
   ProtocolService,
   type SendOptions,
 } from '@elysia-ai/protocol'
@@ -50,6 +51,7 @@ import {
   SchedulerServiceImpl,
   type SchedulerServiceOptions,
   ScheduleType,
+  SELF_PASSTHROUGH_BURST_HEADROOM,
   SelfMessagePolicy,
 } from '../src/index.ts'
 
@@ -244,6 +246,7 @@ function makeInboundEvent(overrides: {
   readonly userId?: string
   readonly isSelf?: boolean
   readonly isBot?: boolean
+  readonly identityPlatform?: string
 }): InboundMessageEvent {
   const platform = overrides.platform ?? 'onebot'
   const botId = overrides.botId ?? 'bot-1'
@@ -252,6 +255,13 @@ function makeInboundEvent(overrides: {
   const text = overrides.text ?? 'hello'
   const elements = overrides.elements ?? [h.text(text)]
   const userId = overrides.userId ?? (overrides.isSelf ? botId : 'u-100')
+  const author = {
+    user: { id: userId, name: 'Tester', isBot: overrides.isBot ?? false },
+    isSelf: overrides.isSelf ?? false,
+    ...(overrides.identityPlatform !== undefined
+      ? { identityPlatform: overrides.identityPlatform }
+      : {}),
+  }
 
   return {
     eventId: overrides.eventId ?? `evt-${Math.random().toString(36).slice(2)}`,
@@ -276,16 +286,10 @@ function makeInboundEvent(overrides: {
         name: 'General',
         guildId: isDirect ? undefined : (overrides.guildId ?? 'g-1'),
       },
-      author: {
-        user: { id: userId, name: 'Tester', isBot: overrides.isBot ?? false },
-        isSelf: overrides.isSelf ?? false,
-      },
+      author,
       createdAt: Date.now(),
     },
-    author: {
-      user: { id: userId, name: 'Tester', isBot: overrides.isBot ?? false },
-      isSelf: overrides.isSelf ?? false,
-    },
+    author,
   }
 }
 
@@ -723,6 +727,213 @@ describe('RuntimeService inbound pipeline & self-message governance', () => {
     // Subsequent inbound messages no longer hit the unloaded plugin's middleware
     await ctx.runtime.dispatchInbound(makeInboundEvent({ text: 'after unload' }))
     expect(triggerCount).toBe(1)
+  })
+
+  it('C28: resolves principal via author.identityPlatform without splitting cross-domain accounts', async () => {
+    const { ctx } = await createRuntimeHarness()
+    const bililiveBot = new MemoryBot(ctx, 'bililive', 'bili-room-1')
+    bililiveBot.setStatus(LoginStatus.ONLINE)
+    ctx.protocol.registerBot(bililiveBot)
+
+    const adapterProvisioned = await ctx.identity.resolveOrCreateAccount({
+      platform: 'bililive-open',
+      platformUid: 'open-id-9001',
+      displayName: 'OpenViewer',
+    })
+
+    let observedSessionPlatform = ''
+    let observedPrincipalPlatform = ''
+    let observedUserId: string | null = null
+    ctx.runtime.middleware(async (session) => {
+      observedSessionPlatform = session.platform
+      observedPrincipalPlatform = session.principal.platform
+      observedUserId = session.userId
+      return handled()
+    })
+
+    await ctx.runtime.dispatchInbound(
+      makeInboundEvent({
+        platform: 'bililive',
+        botId: 'bili-room-1',
+        channelId: 'room-100',
+        userId: 'open-id-9001',
+        identityPlatform: 'bililive-open',
+        text: 'hello stream',
+      }),
+    )
+
+    expect(observedSessionPlatform).toBe('bililive')
+    expect(observedPrincipalPlatform).toBe('bililive-open')
+    expect(observedUserId).toBe(adapterProvisioned.id)
+
+    // Ensure no split account was provisioned under raw 'bililive'
+    expect(await ctx.identity.resolveAccount('bililive', 'open-id-9001')).toBeNull()
+  })
+
+  it('C28: circuit-breaks passthrough self-echo bursts even when platform rewrites both messageId and text', async () => {
+    let nowMs = 10_000
+    const maxSelfEchoHops = 2
+    const echoWindowMs = 5_000
+    const expectedBurstLimit = maxSelfEchoHops + SELF_PASSTHROUGH_BURST_HEADROOM
+
+    // 1. Unit test sliding window admission, channel isolation, expiry, and NaN fail-closed
+    const guard = new AntiEchoGuard({ capacity: 32, ttlMs: echoWindowMs })
+    for (let idx = 1; idx <= expectedBurstLimit; idx += 1) {
+      const verdict = guard.tryConsumePassthroughSlot({
+        platform: 'onebot',
+        botId: 'bot-1',
+        channelId: 'ch-a',
+        maxSelfEchoHops,
+        windowMs: echoWindowMs,
+        now: nowMs + idx * 100,
+      })
+      expect(verdict.isAllowed).toBe(true)
+      expect(verdict.currentCount).toBe(idx)
+    }
+    const overflow = guard.tryConsumePassthroughSlot({
+      platform: 'onebot',
+      botId: 'bot-1',
+      channelId: 'ch-a',
+      maxSelfEchoHops,
+      windowMs: echoWindowMs,
+      now: nowMs + 1_000,
+    })
+    expect(overflow.isAllowed).toBe(false)
+    expect(overflow.limit).toBe(expectedBurstLimit)
+
+    // Different channel stays unaffected
+    expect(
+      guard.tryConsumePassthroughSlot({
+        platform: 'onebot',
+        botId: 'bot-1',
+        channelId: 'ch-b',
+        maxSelfEchoHops,
+        windowMs: echoWindowMs,
+        now: nowMs + 1_000,
+      }).isAllowed,
+    ).toBe(true)
+
+    // After sliding window expires, ch-a recovers
+    expect(
+      guard.tryConsumePassthroughSlot({
+        platform: 'onebot',
+        botId: 'bot-1',
+        channelId: 'ch-a',
+        maxSelfEchoHops,
+        windowMs: echoWindowMs,
+        now: nowMs + echoWindowMs + 500,
+      }).isAllowed,
+    ).toBe(true)
+
+    // Non-finite maxSelfEchoHops fails closed
+    expect(
+      guard.tryConsumePassthroughSlot({
+        platform: 'onebot',
+        botId: 'bot-1',
+        channelId: 'ch-c',
+        maxSelfEchoHops: Number.NaN,
+        now: nowMs,
+      }).isAllowed,
+    ).toBe(false)
+
+    // 2. Full pipeline adversarial loop: platform mutates BOTH messageId AND text on every echo
+    const { ctx, bot, handle } = await createRuntimeHarness({
+      policy: SelfMessagePolicy.PASSTHROUGH,
+      runtimeOptions: { maxSelfEchoHops, echoWindowMs, now: () => nowMs },
+    })
+
+    let rewriteCounter = 0
+    const echoQueue: InboundMessageEvent[] = []
+    ctx.on('runtime/after-send', (record) => {
+      rewriteCounter += 1
+      echoQueue.push(
+        makeInboundEvent({
+          channelId: record.target.channelId,
+          guildId: record.target.guildId,
+          messageId: `rewritten-platform-id-${String(rewriteCounter)}`,
+          text: `[platform-rewritten-${String(rewriteCounter)}] ${h.toPlainText(record.elements)}!`,
+          isSelf: true,
+          isBot: true,
+        }),
+      )
+    })
+
+    const admittedTexts: string[] = []
+    ctx.runtime.middleware(async (session) => {
+      admittedTexts.push(session.text)
+      return `reply-${String(admittedTexts.length)}`
+    })
+
+    await ctx.runtime.dispatchInbound(makeInboundEvent({ text: 'trigger', isSelf: false }))
+    while (echoQueue.length > 0 && rewriteCounter < 20) {
+      const nextEcho = echoQueue.shift()
+      if (nextEcho !== undefined) {
+        nowMs += 100
+        await ctx.runtime.dispatchInbound(nextEcho)
+      }
+    }
+
+    // 1 user message + 4 self passthrough admissions (= maxSelfEchoHops + 2); 5th self echo circuit-broken!
+    expect(admittedTexts).toHaveLength(1 + expectedBurstLimit)
+    expect(bot.sent).toHaveLength(1 + expectedBurstLimit)
+    const burstWarnLogs = handle.logBuffer
+      .queryAfter(0)
+      .items.filter(
+        (entry) =>
+          entry.level === LogLevel.WARN &&
+          entry.message.includes('passthrough burst circuit breaker'),
+      )
+    expect(burstWarnLogs.length).toBeGreaterThanOrEqual(1)
+  })
+
+  it('C28: fails closed on Context.filter when targetCtx has FILTER_SCOPE_SYMBOL or ctx.filters is unavailable', async () => {
+    const { ctx } = await createRuntimeHarness()
+    let capturedSession: InboundSession | null = null
+    let capturedOutboundFilterCtx: OutboundFilterContext | null = null
+
+    ctx.on('runtime/session-created', (session) => {
+      capturedSession = session
+    })
+
+    await ctx.runtime.dispatchInbound(makeInboundEvent({ text: 'probe' }))
+    expect(capturedSession).not.toBeNull()
+
+    // Create a detached kernel context WITHOUT ctx.filters, plus a scoped derivative carrying FILTER_SCOPE_SYMBOL
+    const detachedKernel = createKernel({
+      rootDir: '/virtual/detached-fail-closed',
+      logDestination: { write() {} },
+    })
+    activeHandles.push(detachedKernel)
+    const scopedOnLive = ctx.filters.scope(ctx, "guildId == 'g-1'", 'entry-guarded')
+    const fakeScopedDetached = detachedKernel.root.extend({
+      [Symbol.for('elysia.runtime.filterScope')]: (
+        scopedOnLive as unknown as Record<symbol, unknown>
+      )[Symbol.for('elysia.runtime.filterScope')],
+    }) as unknown as Context
+
+    const sessionRef = capturedSession as unknown as InboundSession
+    expect(sessionRef[Context.filter](scopedOnLive)).toBe(true)
+    expect(sessionRef[Context.filter](fakeScopedDetached)).toBe(false)
+    expect(sessionRef[Context.filter](detachedKernel.root)).toBe(false)
+
+    // Verify OutboundFilterContext also fails closed on detached / offline-filters context
+    const originalSend = ctx.protocol.send.bind(ctx.protocol)
+    ctx.protocol.send = async (target, content, sendOptions) => {
+      capturedOutboundFilterCtx = sendOptions?.filterContext ?? null
+      return originalSend(target, content, sendOptions)
+    }
+    await ctx.runtime.send(
+      { platform: 'onebot', botId: 'bot-1', channelId: 'ch-1', guildId: 'g-1', isDirect: false },
+      'outbound-probe',
+    )
+    expect(capturedOutboundFilterCtx).not.toBeNull()
+    const outboundFilterFn = (capturedOutboundFilterCtx as OutboundFilterContext | null)?.[
+      Context.filter
+    ]
+    expect(outboundFilterFn).toBeTypeOf('function')
+    expect(outboundFilterFn?.(scopedOnLive)).toBe(true)
+    expect(outboundFilterFn?.(fakeScopedDetached)).toBe(false)
+    expect(outboundFilterFn?.(detachedKernel.root)).toBe(false)
   })
 })
 

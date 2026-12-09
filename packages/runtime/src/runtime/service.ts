@@ -33,11 +33,12 @@ import {
   type SendOptions,
 } from '@elysia-ai/protocol'
 import type { FilterEvalInput } from '../filters/ast.ts'
-import type { FilterService } from '../filters/service.ts'
+import { type FilterService, matchesContextFailClosed } from '../filters/service.ts'
 import type { I18nService } from '../i18n/service.ts'
 import type { IdentityService, Principal } from '../identity/service.ts'
 import {
   AntiEchoGuard,
+  type AntiEchoPassthroughBurstVerdict,
   DEFAULT_ANTI_ECHO_CAPACITY,
   DEFAULT_ANTI_ECHO_TTL_MS,
   DEFAULT_MAX_SELF_ECHO_HOPS,
@@ -47,6 +48,8 @@ import {
   type ChannelRecord,
   ChannelRouter,
   type ChannelRoutingApi,
+  type ChannelRoutingDecision,
+  type ChannelRoutingReasonCode,
   isBotMentionedInEvent,
   RUNTIME_CHANNEL_ROUTING_CONFLICT_CODE,
 } from './routing.ts'
@@ -59,7 +62,6 @@ import {
 } from './session.ts'
 
 const RUNTIME_SERVICE_KEY = 'runtime' as const
-const FILTERS_SERVICE_KEY = 'filters' as const
 const RUNTIME_LOGGER_SCOPE = 'runtime'
 const RUNTIME_EFFECT_LABEL = 'runtime:lifecycle'
 const PROTOCOL_MESSAGE_EVENT = 'protocol/message' as const
@@ -68,6 +70,7 @@ const RUNTIME_AFTER_SEND_EVENT = 'runtime/after-send' as const
 const RUNTIME_SESSION_CREATED_EVENT = 'runtime/session-created' as const
 const DEFAULT_CHANNEL_CACHE_MAX_SIZE = 4096
 const DEFAULT_CHANNEL_CACHE_TTL_MS = 300_000
+const DEFAULT_ROUTING_DIAGNOSTICS_CAPACITY = 200
 const DEFAULT_PROMPT_TIMEOUT_MS = 60_000
 const DEFAULT_ANTI_ECHO_SWEEP_INTERVAL_MS = 30_000
 const DEFAULT_PROACTIVE_ECHO_HOP = 0
@@ -168,11 +171,26 @@ export interface MiddlewareOptions {
 /** Input payload for creating or updating a channel metadata record via {@link RuntimeService.upsertChannel}. */
 export type UpsertChannelInput = Omit<ChannelRecord, 'flags' | 'updatedAt'>
 
+/** Immutable diagnostic record captured when multi-bot channel routing skips an inbound message. */
+export interface RoutingDiagnosticEntry {
+  readonly timestamp: number
+  readonly traceId: string
+  readonly platform: string
+  readonly botId: string
+  readonly channelId: string
+  readonly guildId: string | null
+  readonly messageId: string
+  readonly reasonCode: ChannelRoutingReasonCode
+  readonly effectiveMode: Exclude<ChannelRoutingMode, 'inherit'>
+  readonly primaryBotId: string | null
+}
+
 /** Optional tuning overrides accepted by {@link RuntimeServiceImpl}. */
 export interface RuntimeServiceOptions {
   readonly maxSelfEchoHops?: number
   readonly echoWindowMs?: number
   readonly antiEchoCapacity?: number
+  readonly routingDiagnosticsCapacity?: number
   readonly channelCacheMaxSize?: number
   readonly channelCacheTtlMs?: number
   readonly promptDefaultTimeoutMs?: number
@@ -194,6 +212,12 @@ export interface RuntimeService extends Service {
   send(target: ChannelTarget, content: Fragment, options?: SendOptions): Promise<RuntimeSendOutcome>
   /** Run a normalized inbound protocol event through the complete 7-stage runtime pipeline. */
   dispatchInbound(event: InboundMessageEvent): Promise<void>
+  /**
+   * Return a frozen chronological snapshot of recent routing-skip diagnostics retained in memory.
+   *
+   * @param limit - Optional maximum number of most recent entries to return.
+   */
+  getRecentRoutingDiagnostics(limit?: number): readonly RoutingDiagnosticEntry[]
   /** Fetch persisted channel metadata from `channels`, or `null` if absent. */
   getChannel(platform: string, channelId: string): Promise<ChannelRecord | null>
   /** Upsert channel metadata into `channels` (sole writer). */
@@ -280,6 +304,50 @@ class BoundedChannelCache {
 
   clear(): void {
     this.#entries.clear()
+  }
+}
+
+class BoundedRoutingDiagnosticRing {
+  readonly #capacity: number
+  readonly #slots: Array<RoutingDiagnosticEntry | undefined>
+  #head = 0
+  #count = 0
+
+  constructor(capacity: number) {
+    this.#capacity = resolvePositiveInt(capacity, DEFAULT_ROUTING_DIAGNOSTICS_CAPACITY)
+    this.#slots = new Array<RoutingDiagnosticEntry | undefined>(this.#capacity)
+  }
+
+  push(entry: RoutingDiagnosticEntry): void {
+    this.#slots[this.#head] = Object.freeze(entry)
+    this.#head = (this.#head + 1) % this.#capacity
+    if (this.#count < this.#capacity) {
+      this.#count += 1
+    }
+  }
+
+  getRecent(limit?: number): readonly RoutingDiagnosticEntry[] {
+    if (this.#count === 0) return Object.freeze([])
+    let takeCount = this.#count
+    if (limit !== undefined) {
+      if (!Number.isFinite(limit)) return Object.freeze([])
+      takeCount = Math.min(this.#count, Math.max(0, Math.trunc(limit)))
+    }
+    if (takeCount === 0) return Object.freeze([])
+
+    const startSlot = (this.#head - takeCount + this.#capacity) % this.#capacity
+    const result: RoutingDiagnosticEntry[] = []
+    for (let offset = 0; offset < takeCount; offset += 1) {
+      const item = this.#slots[(startSlot + offset) % this.#capacity]
+      if (item !== undefined) result.push(item)
+    }
+    return Object.freeze(result)
+  }
+
+  clear(): void {
+    this.#slots.fill(undefined)
+    this.#head = 0
+    this.#count = 0
   }
 }
 
@@ -415,10 +483,24 @@ function buildOutboundFilterContext(target: ChannelTarget): OutboundFilterContex
   }
   return {
     [Context.filter](targetCtx: Context): boolean {
-      const filters = targetCtx.get(FILTERS_SERVICE_KEY, true) as FilterService | undefined
-      return filters === undefined ? true : filters.matchesContext(targetCtx, evalInput)
+      return matchesContextFailClosed(targetCtx, evalInput)
     },
   }
+}
+
+/**
+ * Resolve the effective identity platform domain for an inbound event, honoring
+ * `author.identityPlatform` when provided by cross-domain adapters (e.g. `bililive-open`).
+ *
+ * @param event - Inbound message or interaction event carrying `platform` and `author`.
+ * @returns Non-empty identity platform key passed to `ctx.identity`.
+ */
+export function resolveEventIdentityPlatform(event: {
+  readonly platform: string
+  readonly author: { readonly identityPlatform?: string }
+}): string {
+  const override = event.author.identityPlatform?.trim()
+  return override !== undefined && override.length > 0 ? override : event.platform
 }
 
 /**
@@ -440,6 +522,7 @@ export class RuntimeServiceImpl extends Service implements RuntimeService {
   private readonly antiEcho: AntiEchoGuard
   private readonly router: ChannelRouter
   private readonly channelCache: BoundedChannelCache
+  private readonly routingDiagnostics: BoundedRoutingDiagnosticRing
   private readonly middlewares: RegisteredMiddleware[] = []
   private readonly promptWaiters = new Map<string, PendingPromptWaiter>()
   private readonly depthAls = new AsyncLocalStorage<number>()
@@ -464,6 +547,9 @@ export class RuntimeServiceImpl extends Service implements RuntimeService {
     this.channelCache = new BoundedChannelCache(
       options.channelCacheMaxSize ?? DEFAULT_CHANNEL_CACHE_MAX_SIZE,
       options.channelCacheTtlMs ?? DEFAULT_CHANNEL_CACHE_TTL_MS,
+    )
+    this.routingDiagnostics = new BoundedRoutingDiagnosticRing(
+      options.routingDiagnosticsCapacity ?? DEFAULT_ROUTING_DIAGNOSTICS_CAPACITY,
     )
     const deps = this.getDeps()
     this.router = new ChannelRouter({
@@ -498,6 +584,7 @@ export class RuntimeServiceImpl extends Service implements RuntimeService {
         this.middlewares.length = 0
         this.antiEcho.clear()
         this.channelCache.clear()
+        this.routingDiagnostics.clear()
         this.router.clear()
       }
     }, RUNTIME_EFFECT_LABEL)
@@ -582,6 +669,11 @@ export class RuntimeServiceImpl extends Service implements RuntimeService {
     } finally {
       session.markDisposed()
     }
+  }
+
+  /** @inheritdoc */
+  getRecentRoutingDiagnostics(limit?: number): readonly RoutingDiagnosticEntry[] {
+    return this.routingDiagnostics.getRecent(limit)
   }
 
   /** @inheritdoc */
@@ -799,7 +891,7 @@ export class RuntimeServiceImpl extends Service implements RuntimeService {
   }> {
     if (!event.author.isSelf) {
       const channel = await this.syncInboundChannel(event)
-      const decision = await this.router.evaluate(event)
+      const decision = await this.evaluateChannelRouting(event, traceId)
       return {
         shouldDrop: false,
         isSelfObserveOnly: false,
@@ -809,6 +901,50 @@ export class RuntimeServiceImpl extends Service implements RuntimeService {
       }
     }
     return this.evaluateSelfAuthoredEvent(event, traceId)
+  }
+
+  private async evaluateChannelRouting(
+    event: InboundMessageEvent,
+    traceId: string,
+  ): Promise<ChannelRoutingDecision> {
+    const decision = await this.router.evaluate(event)
+    if (!decision.shouldRespond) {
+      this.recordRoutingSkipDiagnostic(event, decision, traceId)
+    }
+    return decision
+  }
+
+  private recordRoutingSkipDiagnostic(
+    event: InboundMessageEvent,
+    decision: ChannelRoutingDecision,
+    traceId: string,
+  ): void {
+    const entry: RoutingDiagnosticEntry = {
+      timestamp: this.now(),
+      traceId,
+      platform: event.platform,
+      botId: event.botId,
+      channelId: event.target.channelId,
+      guildId: event.target.guildId ?? null,
+      messageId: event.message.id,
+      reasonCode: decision.reasonCode,
+      effectiveMode: decision.effectiveMode,
+      primaryBotId: decision.primaryBotId,
+    }
+    this.routingDiagnostics.push(entry)
+    this.serviceCtx.logger(RUNTIME_LOGGER_SCOPE).debug(
+      {
+        platform: entry.platform,
+        botId: entry.botId,
+        channelId: entry.channelId,
+        messageId: entry.messageId,
+        reasonCode: entry.reasonCode,
+        effectiveMode: entry.effectiveMode,
+        primaryBotId: entry.primaryBotId,
+        traceId,
+      },
+      'channel routing skipped inbound message',
+    )
   }
 
   private async evaluateSelfAuthoredEvent(
@@ -825,6 +961,10 @@ export class RuntimeServiceImpl extends Service implements RuntimeService {
     const maxSelfEchoHops = resolveNonNegativeInt(
       this.options.maxSelfEchoHops ?? runtimeCfg.maxSelfEchoHops,
       DEFAULT_MAX_SELF_ECHO_HOPS,
+    )
+    const echoWindowMs = resolvePositiveInt(
+      this.options.echoWindowMs ?? runtimeCfg.echoWindowMs,
+      DEFAULT_ANTI_ECHO_TTL_MS,
     )
     const echoHop = this.antiEcho.resolveEchoHop({
       platform: event.platform,
@@ -846,7 +986,14 @@ export class RuntimeServiceImpl extends Service implements RuntimeService {
       }
     }
 
-    return this.resolveSelfPolicyDecision(event, traceId, echoHop, runtimeCfg.selfMessagePolicy)
+    return this.resolveSelfPolicyDecision(
+      event,
+      traceId,
+      echoHop,
+      runtimeCfg.selfMessagePolicy,
+      maxSelfEchoHops,
+      echoWindowMs,
+    )
   }
 
   private async resolveSelfPolicyDecision(
@@ -854,6 +1001,8 @@ export class RuntimeServiceImpl extends Service implements RuntimeService {
     traceId: string,
     echoHop: number,
     configuredPolicy: SelfMessagePolicy,
+    maxSelfEchoHops: number,
+    echoWindowMs: number,
   ): Promise<{
     readonly shouldDrop: boolean
     readonly isSelfObserveOnly: boolean
@@ -870,7 +1019,22 @@ export class RuntimeServiceImpl extends Service implements RuntimeService {
       return { shouldDrop: true, isSelfObserveOnly: false, isUnrouted: false, echoHop, channel }
     }
 
-    const decision = await this.router.evaluate(event)
+    if (effectivePolicy === SelfMessagePolicy.PASSTHROUGH) {
+      const burstVerdict = this.antiEcho.tryConsumePassthroughSlot({
+        platform: event.platform,
+        botId: event.botId,
+        channelId: event.target.channelId,
+        maxSelfEchoHops,
+        windowMs: echoWindowMs,
+        now: this.now(),
+      })
+      if (!burstVerdict.isAllowed) {
+        this.logEchoBurstCircuitBreak(event, burstVerdict, traceId)
+        return { shouldDrop: true, isSelfObserveOnly: false, isUnrouted: false, echoHop, channel }
+      }
+    }
+
+    const decision = await this.evaluateChannelRouting(event, traceId)
     return {
       shouldDrop: false,
       isSelfObserveOnly: effectivePolicy === SelfMessagePolicy.OBSERVE_ONLY,
@@ -906,6 +1070,25 @@ export class RuntimeServiceImpl extends Service implements RuntimeService {
         traceId,
       },
       'anti-echo circuit breaker dropped self-authored message',
+    )
+  }
+
+  private logEchoBurstCircuitBreak(
+    event: InboundMessageEvent,
+    verdict: AntiEchoPassthroughBurstVerdict,
+    traceId: string,
+  ): void {
+    this.serviceCtx.logger(RUNTIME_LOGGER_SCOPE).warn(
+      {
+        platform: event.platform,
+        botId: event.botId,
+        channelId: event.target.channelId,
+        currentCount: verdict.currentCount,
+        limit: verdict.limit,
+        windowMs: verdict.windowMs,
+        traceId,
+      },
+      'anti-echo passthrough burst circuit breaker dropped self-authored message',
     )
   }
 
@@ -960,7 +1143,10 @@ export class RuntimeServiceImpl extends Service implements RuntimeService {
     },
   ): Promise<InboundSessionImpl> {
     const deps = this.getDeps()
-    const principal: Principal = await deps.identity.resolvePrincipal(event)
+    const identityPlatform = resolveEventIdentityPlatform(event)
+    const principalEvent =
+      identityPlatform !== event.platform ? { ...event, platform: identityPlatform } : event
+    const principal: Principal = await deps.identity.resolvePrincipal(principalEvent)
     const locale = deps.i18n.resolveLocale({
       userLocale: principal.locale,
       channelLocale: gate.channel?.locale,
@@ -1084,7 +1270,7 @@ export class RuntimeServiceImpl extends Service implements RuntimeService {
   ): boolean {
     if (isSelfObserveOnly && !mw.includeSelf) return false
     if (isUnrouted && !mw.includeUnrouted) return false
-    return this.getDeps().filters.matchesContext(mw.ownerCtx, session)
+    return matchesContextFailClosed(mw.ownerCtx, session)
   }
 
   private async invokeMiddlewareLayer(

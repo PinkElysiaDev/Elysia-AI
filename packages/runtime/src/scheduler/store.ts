@@ -618,6 +618,31 @@ export class ScheduledJobStore {
   }
 
   /**
+   * List all non-terminal (`active`, `running`, `paused`) jobs owned by `handlerKey`,
+   * ordered by earliest `next_run_at` ascending then `created_at` ascending.
+   *
+   * @param handlerKey - Persisted job handler identifier (e.g. `'core:reminder'`).
+   * @returns Frozen list of matching non-terminal {@link ScheduledJobRecord} items.
+   */
+  async listNonTerminalJobsByHandler(handlerKey: string): Promise<readonly ScheduledJobRecord[]> {
+    const rows = await this.db.kysely
+      .selectFrom('scheduled_jobs')
+      .selectAll()
+      .where('status', 'in', [...NON_TERMINAL_STATUSES])
+      .orderBy('next_run_at', 'asc')
+      .orderBy('created_at', 'asc')
+      .execute()
+    const matched: ScheduledJobRecord[] = []
+    for (const row of rows) {
+      const record = mapJobRowToRecord(row)
+      if (parsePersistedJobEnvelope(record.payload).handlerKey === handlerKey) {
+        matched.push(record)
+      }
+    }
+    return Object.freeze(matched)
+  }
+
+  /**
    * Scan up to `batchSize` due `'active'` job IDs ordered by earliest `next_run_at`.
    *
    * @param nowMs - Current UTC epoch timestamp in milliseconds.
@@ -826,6 +851,65 @@ export class ScheduledJobStore {
       })
       .where('id', '=', jobId)
       .where('status', '=', ScheduledJobStatus.RUNNING)
+      .executeTakeFirst()
+    return Number(updated.numUpdatedRows) > 0
+  }
+
+  /**
+   * Auto-resume `'paused'` jobs whose `last_error` equals `HANDLER_NOT_REGISTERED:<handlerKey>`,
+   * recomputing `next_run_at`, clearing `last_error`, and transitioning status to `'active'`.
+   *
+   * @param handlerKey - Newly registered handler identifier.
+   * @param nowMs - Current UTC epoch timestamp in milliseconds.
+   * @returns Frozen array of resumed job IDs.
+   */
+  async resumeJobsPausedForMissingHandler(
+    handlerKey: string,
+    nowMs: number,
+  ): Promise<readonly string[]> {
+    const expectedError = truncateErrorMessage(`${MISSING_HANDLER_ERROR_PREFIX}${handlerKey}`)
+    const pausedRows = await this.db.kysely
+      .selectFrom('scheduled_jobs')
+      .selectAll()
+      .where('status', '=', ScheduledJobStatus.PAUSED)
+      .where('last_error', '=', expectedError)
+      .execute()
+    if (pausedRows.length === 0) return Object.freeze([])
+
+    const resumedIds: string[] = []
+    for (const row of pausedRows) {
+      const isResumed = await this.resumeSingleMissingHandlerRow(row, expectedError, nowMs)
+      if (isResumed) resumedIds.push(row.id)
+    }
+    return Object.freeze(resumedIds)
+  }
+
+  private async resumeSingleMissingHandlerRow(
+    row: ScheduledJobRow,
+    expectedError: string,
+    nowMs: number,
+  ): Promise<boolean> {
+    let nextRunAt: number | null
+    try {
+      nextRunAt =
+        row.schedule_type === ScheduleType.CRON && row.cron_expr !== null
+          ? computeNextCronRunAt(row.cron_expr, nowMs, row.timezone)
+          : (row.run_at ?? nowMs)
+    } catch {
+      return false
+    }
+
+    const updated = await this.db.kysely
+      .updateTable('scheduled_jobs')
+      .set({
+        status: ScheduledJobStatus.ACTIVE,
+        next_run_at: nextRunAt,
+        last_error: null,
+        updated_at: nowMs,
+      })
+      .where('id', '=', row.id)
+      .where('status', '=', ScheduledJobStatus.PAUSED)
+      .where('last_error', '=', expectedError)
       .executeTakeFirst()
     return Number(updated.numUpdatedRows) > 0
   }

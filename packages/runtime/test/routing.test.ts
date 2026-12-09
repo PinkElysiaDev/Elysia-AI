@@ -250,11 +250,15 @@ async function createRoutingHarness(
     allowMentionOverride: true,
     failoverGraceMs: DEFAULT_FAILOVER_GRACE_MS,
   },
+  extraRuntimeOptions?: {
+    readonly routingDiagnosticsCapacity?: number
+    readonly logLevel?: LogLevel
+  },
 ) {
   let currentNow = 1_000_000
   const handle = createKernel({
     rootDir: '/virtual/routing-test',
-    logLevel: LogLevel.ERROR,
+    logLevel: extraRuntimeOptions?.logLevel ?? LogLevel.ERROR,
     ringBufferSize: DEFAULT_LOG_RING_SIZE,
     logDestination: { write() {} },
   })
@@ -267,6 +271,7 @@ async function createRoutingHarness(
   await handle.mountRootChild(RootChildGroup.BUSINESS, IdentityServiceImpl)
   await handle.mountRootChild(RootChildGroup.BUSINESS, RuntimeServiceImpl, {
     now: () => currentNow,
+    routingDiagnosticsCapacity: extraRuntimeOptions?.routingDiagnosticsCapacity,
   })
 
   const ctx = handle.root
@@ -280,6 +285,7 @@ async function createRoutingHarness(
   ctx.protocol.registerBot(botB)
 
   return {
+    handle,
     ctx,
     configSvc,
     botA,
@@ -520,5 +526,80 @@ describe('Multi-bot channel routing engine (ctx.runtime.routing)', () => {
     )
     expect(resFallback).toEqual({ sent: 1, failed: 0 })
     expect(botA.sent).toEqual([{ channelId: 'ch-3', text: 'failover-broadcast' }])
+  })
+
+  it('C28: emits debug logs and bounds getRecentRoutingDiagnostics with reasonCode/effectiveMode/primaryBotId on skipped messages', async () => {
+    const { handle, ctx, advanceNow } = await createRoutingHarness(
+      {
+        mode: ChannelRoutingMode.EXCLUSIVE_AUTO,
+        fallback: UnownedChannelFallback.SILENT,
+        allowMentionOverride: true,
+        failoverGraceMs: DEFAULT_FAILOVER_GRACE_MS,
+      },
+      { routingDiagnosticsCapacity: 3, logLevel: LogLevel.DEBUG },
+    )
+
+    // 1. Unclaimed silent skip
+    await ctx.runtime.dispatchInbound(makeGroupEvent({ botId: 'bot-a', channelId: 'ch-silent' }))
+    advanceNow(1_000)
+
+    // 2. Primary-bot non-primary skip
+    await ctx.runtime.routing.claim('onebot', 'ch-primary', 'bot-a')
+    await ctx.runtime.dispatchInbound(makeGroupEvent({ botId: 'bot-b', channelId: 'ch-primary' }))
+    advanceNow(1_000)
+
+    // 3. Mention-only unmentioned skip
+    await ctx.runtime.routing.setMode('onebot', 'ch-mention', ChannelRoutingMode.MENTION_ONLY)
+    await ctx.runtime.dispatchInbound(makeGroupEvent({ botId: 'bot-a', channelId: 'ch-mention' }))
+    advanceNow(1_000)
+
+    // 4. Disabled channel skip (evicts #1 due to capacity=3)
+    await ctx.runtime.routing.setMode('onebot', 'ch-disabled', ChannelRoutingMode.DISABLED)
+    await ctx.runtime.dispatchInbound(makeGroupEvent({ botId: 'bot-b', channelId: 'ch-disabled' }))
+
+    // Routed message does NOT pollute skip diagnostics
+    await ctx.runtime.dispatchInbound(makeGroupEvent({ botId: 'bot-a', channelId: 'ch-primary' }))
+
+    const retained = ctx.runtime.getRecentRoutingDiagnostics()
+    expect(retained).toHaveLength(3)
+    expect(retained.map((item) => item.reasonCode)).toEqual([
+      'ROUTING_SKIPPED_NOT_PRIMARY',
+      'ROUTING_SKIPPED_NOT_MENTIONED',
+      'ROUTING_CHANNEL_DISABLED',
+    ])
+    expect(retained[0]).toMatchObject({
+      channelId: 'ch-primary',
+      botId: 'bot-b',
+      effectiveMode: ChannelRoutingMode.PRIMARY_BOT,
+      primaryBotId: 'bot-a',
+    })
+    expect(retained[2]).toMatchObject({
+      channelId: 'ch-disabled',
+      botId: 'bot-b',
+      effectiveMode: ChannelRoutingMode.DISABLED,
+    })
+
+    // Limit slices the newest N entries chronologically
+    const lastTwo = ctx.runtime.getRecentRoutingDiagnostics(2)
+    expect(lastTwo.map((item) => item.reasonCode)).toEqual([
+      'ROUTING_SKIPPED_NOT_MENTIONED',
+      'ROUTING_CHANNEL_DISABLED',
+    ])
+    expect(ctx.runtime.getRecentRoutingDiagnostics(0)).toEqual([])
+
+    // Structured debug logs include reasonCode, effectiveMode, and primaryBotId
+    const debugSkips = handle.logBuffer
+      .queryAfter(0)
+      .items.filter(
+        (entry) =>
+          entry.level === LogLevel.DEBUG &&
+          entry.message.includes('channel routing skipped inbound message'),
+      )
+    expect(debugSkips).toHaveLength(4)
+    expect(debugSkips[1]?.fields).toMatchObject({
+      reasonCode: 'ROUTING_SKIPPED_NOT_PRIMARY',
+      effectiveMode: ChannelRoutingMode.PRIMARY_BOT,
+      primaryBotId: 'bot-a',
+    })
   })
 })

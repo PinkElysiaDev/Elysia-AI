@@ -34,7 +34,14 @@ import {
   MAX_REGEX_PATTERN_LENGTH,
   validateLinearRegex,
 } from '../src/filters/regex-guard.ts'
-import { FilterServiceImpl, RuleScopeType } from '../src/filters/service.ts'
+import {
+  FILTER_SCOPE_SYMBOL,
+  FilterServiceImpl,
+  getScopedPluginId,
+  hasContextFilterScope,
+  matchesContextFailClosed,
+  RuleScopeType,
+} from '../src/filters/service.ts'
 
 const LARGE_WHITELIST_COUNT = 10_000
 const BENCH_EVAL_ITERATIONS = 1_500
@@ -582,6 +589,47 @@ describe('FilterService static + four-tier dynamic channel_rules', () => {
         platform: 'onebot',
         channelId: 'c_bad',
       }),
+    ).toBe(false)
+  })
+
+  it('attributes pluginId via scope(ctx, undefined|null, entryId) without static filter and fails closed when ctx.filters is offline', async () => {
+    const { kernel, filters, filterFiber } = await setupFilterService()
+
+    const scopedUndef = filters.scope(kernel.root, undefined, 'entry-alpha')
+    const scopedNull = filters.scope(kernel.root, null, 'entry-beta')
+
+    expect(hasContextFilterScope(scopedUndef)).toBe(true)
+    expect(hasContextFilterScope(scopedNull)).toBe(true)
+    expect(getScopedPluginId(scopedUndef)).toBe('entry-alpha')
+    expect(getScopedPluginId(scopedNull)).toBe('entry-beta')
+    expect((scopedUndef as unknown as Record<symbol, unknown>)[FILTER_SCOPE_SYMBOL]).toBeDefined()
+
+    // Channel disable targeting entry-alpha blocks entry-alpha while keeping entry-beta active
+    await filters.setChannelRule({
+      scopeType: RuleScopeType.CHANNEL,
+      scopeId: 'onebot:ch-target',
+      pluginId: 'entry-alpha',
+      enabled: false,
+      updatedBy: 'admin-1',
+    })
+
+    expect(
+      filters.matchesContext(scopedUndef, { platform: 'onebot', channelId: 'ch-target' }),
+    ).toBe(false)
+    expect(filters.matchesContext(scopedUndef, { platform: 'onebot', channelId: 'ch-other' })).toBe(
+      true,
+    )
+    expect(filters.matchesContext(scopedNull, { platform: 'onebot', channelId: 'ch-target' })).toBe(
+      true,
+    )
+
+    // Dispose ctx.filters -> Fail-Closed returns false for both scoped and unscoped contexts
+    await filterFiber.dispose()
+    expect(
+      matchesContextFailClosed(scopedUndef, { platform: 'onebot', channelId: 'ch-other' }),
+    ).toBe(false)
+    expect(
+      matchesContextFailClosed(kernel.root, { platform: 'onebot', channelId: 'ch-other' }),
     ).toBe(false)
   })
 })

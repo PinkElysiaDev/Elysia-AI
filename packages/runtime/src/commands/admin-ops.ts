@@ -6,6 +6,7 @@ import {
   type UserId,
 } from '@elysia-ai/kernel'
 import { z } from 'zod'
+import { type FilterService, RuleScopeType } from '../filters/service.ts'
 import type { I18nService } from '../i18n/service.ts'
 import { IdentityErrorCode, type IdentityService } from '../identity/service.ts'
 import { DefaultTier, type PermissionService } from '../permissions/service.ts'
@@ -28,6 +29,8 @@ export const ADMIN_OPS_CAPABILITY = {
   IDENTITY_UNBIND: 'runtime.identity.unbind',
   /** Claim or release exclusive multi-bot channel ownership (`/claim`, `/unclaim`). */
   CHANNEL_CLAIM: 'runtime.channel.claim',
+  /** Enable or disable a plugin in the current channel via `channel_rules` (`/plugin enable|disable`). */
+  PLUGIN_RULE_MANAGE: 'runtime.plugin.manage',
 } as const
 
 /** Union of canonical {@link ADMIN_OPS_CAPABILITY} string values. */
@@ -39,6 +42,8 @@ export const ADMIN_OPS_COMMAND_NAME = {
   UNBIND: 'unbind',
   CLAIM: 'claim',
   UNCLAIM: 'unclaim',
+  PLUGIN_ENABLE: 'plugin enable',
+  PLUGIN_DISABLE: 'plugin disable',
 } as const
 
 /** Union of canonical {@link ADMIN_OPS_COMMAND_NAME} string values. */
@@ -77,12 +82,23 @@ export const ClaimCommandArgsSchema = z.object({
     .meta({ positional: 0 }),
 })
 
+/** Zod v4 argument schema for `/plugin enable <pluginId>` and `/plugin disable <pluginId>`. */
+export const PluginChannelRuleArgsSchema = z.object({
+  pluginId: z
+    .string()
+    .trim()
+    .min(MIN_NON_EMPTY_LENGTH)
+    .describe('Target plugin entry ID to enable or disable in the current channel')
+    .meta({ positional: 0 }),
+})
+
 /** Dependencies required by {@link registerAdminOpsCommands}. */
 export interface AdminOpsCommandDeps {
   readonly commands: CommandService
   readonly identity: IdentityService
   readonly runtime: RuntimeService
   readonly permissions: PermissionService
+  readonly filters: FilterService
   readonly i18n: I18nService
 }
 
@@ -111,6 +127,8 @@ const ADMIN_OPS_I18N_ZH: Readonly<Record<string, unknown>> = Object.freeze({
       unclaimed: '已释放当前频道的主响应 Bot 绑定（inherit）。',
       claimDirectUnsupported: '私聊会话无需执行频道认领操作。',
       claimBotNotFound: '目标 Bot "{botId}" 未在当前平台注册，无法认领频道。',
+      pluginEnabled: '已在当前频道启用插件 "{pluginId}"。',
+      pluginDisabled: '已在当前频道禁用插件 "{pluginId}"。',
     },
   },
 })
@@ -146,6 +164,8 @@ const ADMIN_OPS_I18N_EN: Readonly<Record<string, unknown>> = Object.freeze({
       unclaimed: 'Channel ownership has been released (inherit).',
       claimDirectUnsupported: 'Channel claiming is not applicable in direct messages.',
       claimBotNotFound: 'Target bot "{botId}" is not registered on this platform.',
+      pluginEnabled: 'Enabled plugin "{pluginId}" in the current channel.',
+      pluginDisabled: 'Disabled plugin "{pluginId}" in the current channel.',
     },
   },
 })
@@ -271,6 +291,23 @@ async function handleUnclaimCommand(
   return inv.t('runtime.command.unclaimed')
 }
 
+async function handlePluginChannelRuleCommand(
+  filters: FilterService,
+  isEnabled: boolean,
+  inv: CommandInvocationContext<z.infer<typeof PluginChannelRuleArgsSchema>>,
+): Promise<string> {
+  const updatedBy = inv.principal.userId ?? `${inv.principal.platform}:${inv.principal.platformUid}`
+  await filters.setChannelRule({
+    scopeType: RuleScopeType.CHANNEL,
+    scopeId: `${inv.target.platform}:${inv.target.channelId}`,
+    pluginId: inv.args.pluginId,
+    enabled: isEnabled,
+    updatedBy,
+  })
+  const key = isEnabled ? 'runtime.command.pluginEnabled' : 'runtime.command.pluginDisabled'
+  return inv.t(key, { pluginId: inv.args.pluginId })
+}
+
 function registerAdminOpsCapabilities(permissions: PermissionService): Disposable[] {
   return [
     permissions.registerCapability({
@@ -286,6 +323,11 @@ function registerAdminOpsCapabilities(permissions: PermissionService): Disposabl
     permissions.registerCapability({
       id: ADMIN_OPS_CAPABILITY.CHANNEL_CLAIM,
       description: 'Claim or unclaim exclusive bot ownership for a channel',
+      defaultTier: DefaultTier.ADMIN,
+    }),
+    permissions.registerCapability({
+      id: ADMIN_OPS_CAPABILITY.PLUGIN_RULE_MANAGE,
+      description: 'Enable or disable plugins for the current channel via dynamic channel_rules',
       defaultTier: DefaultTier.ADMIN,
     }),
   ]
@@ -322,18 +364,32 @@ function registerOpsCommandEntries(deps: AdminOpsCommandDeps): Disposable[] {
       requiredCapabilities: [ADMIN_OPS_CAPABILITY.CHANNEL_CLAIM],
       handler: (inv) => handleUnclaimCommand(deps.runtime, inv),
     }),
+    deps.commands.register({
+      name: ADMIN_OPS_COMMAND_NAME.PLUGIN_ENABLE,
+      description: 'Enable a plugin entry in the current channel via channel_rules',
+      args: PluginChannelRuleArgsSchema,
+      requiredCapabilities: [ADMIN_OPS_CAPABILITY.PLUGIN_RULE_MANAGE],
+      handler: (inv) => handlePluginChannelRuleCommand(deps.filters, true, inv),
+    }),
+    deps.commands.register({
+      name: ADMIN_OPS_COMMAND_NAME.PLUGIN_DISABLE,
+      description: 'Disable a plugin entry in the current channel via channel_rules',
+      args: PluginChannelRuleArgsSchema,
+      requiredCapabilities: [ADMIN_OPS_CAPABILITY.PLUGIN_RULE_MANAGE],
+      handler: (inv) => handlePluginChannelRuleCommand(deps.filters, false, inv),
+    }),
   ]
 }
 
 /**
  * Register the built-in cross-platform operational command suite (`/bind`, `/unbind`,
- * `/claim`, `/unclaim`), their semantic `ctx.permissions` capabilities, and localized
- * `zh-CN`/`en` messages.
+ * `/claim`, `/unclaim`, `/plugin enable`, `/plugin disable`), their semantic
+ * `ctx.permissions` capabilities, and localized `zh-CN`/`en` messages.
  *
  * Every command strictly enforces authorization through `ctx.permissions` with zero
  * hardcoded rank checks or bypasses.
  *
- * @param deps - Runtime, command, identity, permission, and i18n service collaborators.
+ * @param deps - Runtime, command, identity, permission, filter, and i18n service collaborators.
  * @returns Idempotent {@link Disposable} unregistering all commands, capabilities, and locales.
  */
 export function registerAdminOpsCommands(deps: AdminOpsCommandDeps): Disposable {

@@ -5,6 +5,7 @@ import { type Element, ElementType } from '@elysia-ai/protocol'
 export const RUNTIME_COMMAND_INVALID_ARGS_CODE = 'RUNTIME_COMMAND_INVALID_ARGS' as const
 
 const HTTP_STATUS_BAD_REQUEST = 400
+const ESCAPE_SEQUENCE_LENGTH = 2
 const DOUBLE_DASH = '--'
 const SINGLE_DASH = '-'
 const NEGATED_OPTION_PREFIX = 'no-'
@@ -21,6 +22,7 @@ const QUOTE_PAIRS: Readonly<Record<string, string>> = {
   '\u201c': '\u201d', // “ ... ”
   '\u2018': '\u2019', // ‘ ... ’
 }
+const CLOSING_QUOTES: ReadonlySet<string> = new Set(Object.values(QUOTE_PAIRS))
 
 /** Text token produced by {@link tokenizeCommandElements}. */
 export interface TextCommandToken {
@@ -55,6 +57,7 @@ interface RawTextSegment {
   readonly value: string
   readonly isQuoted: boolean
   readonly isLeadingQuoted: boolean
+  readonly isLeadingEscaped: boolean
   readonly startOffset: number
 }
 
@@ -85,11 +88,22 @@ function createUnclosedQuoteError(openQuote: string, offset: number): SessionUse
   })
 }
 
-function decodeEscapeChar(escaped: string): string {
+function decodeQuotedEscapeChar(escaped: string): string {
   if (escaped === 'n') return '\n'
   if (escaped === 't') return '\t'
   if (escaped === 'r') return '\r'
   return escaped
+}
+
+function isUnquotedEscapableChar(ch: string): boolean {
+  if (ch.length === 0) return false
+  return (
+    WHITESPACE_PATTERN.test(ch) ||
+    ch === SINGLE_DASH ||
+    ch === BACKSLASH ||
+    QUOTE_PAIRS[ch] !== undefined ||
+    CLOSING_QUOTES.has(ch)
+  )
 }
 
 function scanTextElementSegments(content: string, baseOffset: number): readonly RawTextSegment[] {
@@ -123,8 +137,8 @@ function consumeQuotedRun(
     const ch = content[index]
     if (ch === undefined) break
     if (ch === BACKSLASH && index + 1 < content.length) {
-      text += decodeEscapeChar(content[index + 1] ?? '')
-      index += 2
+      text += decodeQuotedEscapeChar(content[index + 1] ?? '')
+      index += ESCAPE_SEQUENCE_LENGTH
       continue
     }
     if (ch === closeQuote) {
@@ -144,14 +158,17 @@ function readSingleTextSegment(
   let index = startIndex
   let buffer = ''
   let isQuoted = false
+  let isLeadingEscaped = false
   const isLeadingQuoted = QUOTE_PAIRS[content[startIndex] ?? ''] !== undefined
 
   while (index < content.length) {
     const ch = content[index]
     if (ch === undefined || WHITESPACE_PATTERN.test(ch)) break
-    if (ch === BACKSLASH && index + 1 < content.length) {
-      buffer += decodeEscapeChar(content[index + 1] ?? '')
-      index += 2
+    const nextCh = content[index + 1] ?? ''
+    if (ch === BACKSLASH && isUnquotedEscapableChar(nextCh)) {
+      isLeadingEscaped = isLeadingEscaped || index === startIndex
+      buffer += nextCh
+      index += ESCAPE_SEQUENCE_LENGTH
       continue
     }
     const closingQuote = QUOTE_PAIRS[ch]
@@ -167,7 +184,13 @@ function readSingleTextSegment(
   }
 
   return {
-    segment: { value: buffer, isQuoted, isLeadingQuoted, startOffset: baseOffset + startIndex },
+    segment: {
+      value: buffer,
+      isQuoted,
+      isLeadingQuoted,
+      isLeadingEscaped,
+      startOffset: baseOffset + startIndex,
+    },
     nextIndex: index,
   }
 }
@@ -238,7 +261,7 @@ function tryClassifyShortOption(segment: RawTextSegment): OptionCommandToken | n
 }
 
 function classifySegment(segment: RawTextSegment, isAfterTerminator: boolean): CommandToken {
-  if (!isAfterTerminator && !segment.isLeadingQuoted) {
+  if (!isAfterTerminator && !segment.isLeadingQuoted && !segment.isLeadingEscaped) {
     if (segment.value.startsWith(DOUBLE_DASH) && segment.value.length > DOUBLE_DASH.length) {
       const longOpt = tryClassifyLongOption(segment)
       if (longOpt !== null) return longOpt
@@ -286,7 +309,12 @@ export function tokenizeCommandElements(elements: readonly Element[]): readonly 
     textOffset += content.length
 
     for (const segment of segments) {
-      if (!isAfterTerminator && !segment.isQuoted && segment.value === DOUBLE_DASH) {
+      if (
+        !isAfterTerminator &&
+        !segment.isQuoted &&
+        !segment.isLeadingEscaped &&
+        segment.value === DOUBLE_DASH
+      ) {
         isAfterTerminator = true
         continue
       }

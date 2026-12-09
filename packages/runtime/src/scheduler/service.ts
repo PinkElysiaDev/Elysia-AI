@@ -20,7 +20,9 @@ import {
   InvocationSource,
   ToolRiskLevel,
 } from '../commands/service.ts'
+import { getScopedPluginId } from '../filters/service.ts'
 import type { I18nService } from '../i18n/service.ts'
+import { DefaultTier, PermissionErrorCode, type PermissionService } from '../permissions/service.ts'
 import type { RuntimeService } from '../runtime/service.ts'
 import {
   assertValidTimezone,
@@ -49,6 +51,7 @@ import {
 
 const SCHEDULER_SERVICE_KEY = 'scheduler' as const
 const COMMANDS_SERVICE_KEY = 'commands' as const
+const PERMISSIONS_SERVICE_KEY = 'permissions' as const
 const RUNTIME_SERVICE_KEY = 'runtime' as const
 const I18N_SERVICE_KEY = 'i18n' as const
 const INTERNAL_SERVICE_EVENT = 'internal/service' as const
@@ -70,9 +73,12 @@ const MAX_REMINDER_JOB_NAME_PREVIEW_CHARS = 40
 const MAX_REMINDER_DELAY_SECONDS = 31_536_000
 const MS_PER_SECOND = 1_000
 const MS_PER_MINUTE = 60_000
-const CRON_FIELD_COUNT = 5
+const CRON_FIELD_COUNT_STANDARD = 5
+const CRON_FIELD_COUNT_WITH_SECONDS = 6
 const MIN_NON_EMPTY_LENGTH = 1
 const HTTP_STATUS_BAD_REQUEST = 400
+const HTTP_STATUS_FORBIDDEN = 403
+const HTTP_STATUS_NOT_FOUND = 404
 const HTTP_STATUS_CONFLICT = 409
 const HTTP_STATUS_TOO_MANY_REQUESTS = 429
 const HTTP_STATUS_SERVICE_UNAVAILABLE = 503
@@ -85,11 +91,20 @@ export const REMINDER_HANDLER_KEY = 'core:reminder' as const
 /** Canonical command name registered on `ctx.commands` for creating persistent reminders. */
 export const REMIND_COMMAND_NAME = 'remind' as const
 
+/** Canonical command name registered on `ctx.commands` for listing active reminders. */
+export const REMIND_LIST_COMMAND_NAME = 'remind list' as const
+
+/** Canonical command name registered on `ctx.commands` for cancelling a reminder by ID. */
+export const REMIND_CANCEL_COMMAND_NAME = 'remind cancel' as const
+
 /** Canonical Agent tool name exposed for the `/remind` command (`exposeAsTool: true`). */
 export const REMINDER_TOOL_NAME = 'scheduler.create_reminder' as const
 
-/** Semantic permission capability required to create persistent reminders. */
+/** Semantic permission capability required to create, list, and cancel own persistent reminders. */
 export const REMINDER_CREATE_CAPABILITY = 'scheduler.reminder.create' as const
+
+/** Semantic admin capability permitting inspection and cancellation of other users' reminders. */
+export const REMINDER_MANAGE_CAPABILITY = 'scheduler.reminder.manage' as const
 
 const SCHEDULER_I18N_ZH: Readonly<Record<string, unknown>> = Object.freeze({
   runtime: {
@@ -98,6 +113,12 @@ const SCHEDULER_I18N_ZH: Readonly<Record<string, unknown>> = Object.freeze({
       cronTooFrequent: '周期提醒的最小触发间隔不能小于 {minMinutes} 分钟。',
       quotaExceeded: '您的活跃提醒数量已达上限（最多 {limit} 条），请先取消部分旧提醒。',
       reminderCreated: '已设置提醒（ID: {jobId}），将于 {nextRunIso} 提醒：{content}',
+      reminderListEmpty: '当前没有活跃的提醒任务。',
+      reminderListHeader: '当前活跃提醒列表：',
+      reminderCancelled: '已取消提醒（ID: {jobId}）。',
+      reminderNotFound: '未找到提醒任务（ID: {jobId}）。',
+      reminderCancelForbidden: '无权取消其他用户创建的提醒任务。',
+      reminderAlreadyInactive: '提醒任务（ID: {jobId}）已结束或已取消。',
     },
   },
 })
@@ -109,6 +130,12 @@ const SCHEDULER_I18N_EN: Readonly<Record<string, unknown>> = Object.freeze({
       cronTooFrequent: 'Recurring reminder interval must be at least {minMinutes} minutes.',
       quotaExceeded: 'Active reminder limit reached (max {limit}). Cancel old reminders first.',
       reminderCreated: 'Reminder scheduled (ID: {jobId}) for {nextRunIso}: {content}',
+      reminderListEmpty: 'There are no active reminders.',
+      reminderListHeader: 'Active reminders:',
+      reminderCancelled: 'Cancelled reminder (ID: {jobId}).',
+      reminderNotFound: 'Reminder not found (ID: {jobId}).',
+      reminderCancelForbidden: 'You do not have permission to cancel another user’s reminder.',
+      reminderAlreadyInactive: 'Reminder (ID: {jobId}) is already finished or cancelled.',
     },
   },
 })
@@ -170,6 +197,31 @@ export const CreateReminderArgsSchema = z.object({
 
 /** Validated input shape for the `/remind` command and `scheduler.create_reminder` tool. */
 export type CreateReminderArgs = z.infer<typeof CreateReminderArgsSchema>
+
+/** Zod v4 argument schema for `/remind list`. */
+export const ListRemindersArgsSchema = z.object({
+  all: z
+    .boolean()
+    .default(false)
+    .describe('Admin-only flag to list active reminders across all channels')
+    .meta({ short: 'a' }),
+})
+
+/** Validated input shape for `/remind list`. */
+export type ListRemindersArgs = z.infer<typeof ListRemindersArgsSchema>
+
+/** Zod v4 argument schema for `/remind cancel <jobId>`. */
+export const CancelReminderArgsSchema = z.object({
+  jobId: z
+    .string()
+    .trim()
+    .min(MIN_NON_EMPTY_LENGTH)
+    .describe('Target reminder job ID to cancel')
+    .meta({ positional: 0 }),
+})
+
+/** Validated input shape for `/remind cancel <jobId>`. */
+export type CancelReminderArgs = z.infer<typeof CancelReminderArgsSchema>
 
 /** Re-exported schedule cadence, status, policy, cron, and store types. */
 export {
@@ -325,8 +377,27 @@ const EMPTY_POLL_REPORT: PollDueJobsReport = Object.freeze({
 })
 
 function derivePluginIdFromContext(ctx: Context): string {
+  const scopedPluginId = getScopedPluginId(ctx)
+  if (scopedPluginId !== undefined && scopedPluginId.length > 0) return scopedPluginId
   const fiberName = ctx.fiber?.name
   return typeof fiberName === 'string' && fiberName.trim().length > 0 ? fiberName : 'unknown'
+}
+
+function resolveReminderCreatorKey(principal: {
+  readonly userId: string | null
+  readonly platform: string
+  readonly platformUid: string
+}): string {
+  return principal.userId ?? `${principal.platform}:${principal.platformUid}`
+}
+
+function formatReminderSummaryLine(
+  job: ScheduledJobRecord,
+  envelope: PersistedJobEnvelope,
+): string {
+  const nextRunIso = job.nextRunAt !== null ? new Date(job.nextRunAt).toISOString() : '-'
+  const content = typeof envelope.data.content === 'string' ? envelope.data.content : job.name
+  return `- ${job.id} [${job.status}] ${nextRunIso}: ${content}`
 }
 
 function createReminderUserError(
@@ -439,7 +510,10 @@ function parseWhenToken(rawWhen: string, nowMs: number): ResolvedReminderSchedul
     return { scheduleType: ScheduleType.ONCE, runAt: nowMs + durationMs }
   }
   const fields = trimmed.split(WHITESPACE_SPLIT_PATTERN).filter((part) => part.length > 0)
-  if (fields.length === CRON_FIELD_COUNT) {
+  if (
+    fields.length === CRON_FIELD_COUNT_STANDARD ||
+    fields.length === CRON_FIELD_COUNT_WITH_SECONDS
+  ) {
     return { scheduleType: ScheduleType.CRON, cronExpr: trimmed }
   }
   const parsedEpoch = Date.parse(trimmed)
@@ -529,12 +603,14 @@ export class SchedulerServiceImpl extends Service implements SchedulerService {
     { readonly controller: AbortController; readonly done: Promise<void> }
   >()
   private readonly releasedOnShutdownJobIds = new Set<string>()
+  private readonly pendingHandlerResumes = new Set<Promise<void>>()
   private readonly serviceAbortController = new AbortController()
   private readonly shutdownGraceExpiredController = new AbortController()
   private storeInstance: ScheduledJobStore | null = null
   private recoveryReport: SchedulerRecoveryReport | null = null
   private heartbeatTimer: ReturnType<typeof setTimeout> | null = null
   private disposeRemindCommand: Disposable | null = null
+  private disposeManageCapability: Disposable | null = null
   private disposeI18nDicts: Disposable | null = null
   private isStopping = false
 
@@ -566,10 +642,13 @@ export class SchedulerServiceImpl extends Service implements SchedulerService {
 
     this.serviceCtx.effect(() => {
       this.tryAttachI18n()
+      this.tryAttachManageCapability()
       this.tryAttachRemindCommand()
       const unsubService = this.serviceCtx.on(INTERNAL_SERVICE_EVENT, (serviceName) => {
         if (serviceName === COMMANDS_SERVICE_KEY) {
           this.tryAttachRemindCommand()
+        } else if (serviceName === PERMISSIONS_SERVICE_KEY) {
+          this.tryAttachManageCapability()
         } else if (serviceName === I18N_SERVICE_KEY) {
           this.tryAttachI18n()
         }
@@ -713,6 +792,7 @@ export class SchedulerServiceImpl extends Service implements SchedulerService {
         )
       }
       this.handlers.set(normalizedKey, handler)
+      this.scheduleMissingHandlerResume(normalizedKey)
       return () => {
         if (this.handlers.get(normalizedKey) === handler) {
           this.handlers.delete(normalizedKey)
@@ -759,11 +839,13 @@ export class SchedulerServiceImpl extends Service implements SchedulerService {
 
   /** @inheritdoc */
   async getJob(jobId: string): Promise<ScheduledJobRecord | null> {
+    await this.flushPendingHandlerResumes()
     return this.getStore().getJobById(jobId)
   }
 
   /** @inheritdoc */
   async cancel(jobId: string): Promise<boolean> {
+    await this.flushPendingHandlerResumes()
     const isCancelled = await this.getStore().cancelJob(jobId, this.now())
     if (isCancelled) {
       this.inFlightJobs.get(jobId)?.controller.abort()
@@ -773,16 +855,19 @@ export class SchedulerServiceImpl extends Service implements SchedulerService {
 
   /** @inheritdoc */
   async pause(jobId: string): Promise<boolean> {
+    await this.flushPendingHandlerResumes()
     return this.getStore().pauseJob(jobId, this.now())
   }
 
   /** @inheritdoc */
   async resume(jobId: string): Promise<boolean> {
+    await this.flushPendingHandlerResumes()
     return this.getStore().resumeJob(jobId, this.now())
   }
 
   /** @inheritdoc */
   async listJobs(query: ListScheduledJobsQuery = {}): Promise<ScheduledJobPage> {
+    await this.flushPendingHandlerResumes()
     return this.getStore().listJobs(query)
   }
 
@@ -818,6 +903,7 @@ export class SchedulerServiceImpl extends Service implements SchedulerService {
     if (this.isStopping || this.serviceAbortController.signal.aborted) {
       return EMPTY_POLL_REPORT
     }
+    await this.flushPendingHandlerResumes()
     const settings = this.readSettings()
     const nowMs = this.now()
     const reclaimedIds = await this.getStore().reclaimAndReconcileExpiredLeases(
@@ -1059,6 +1145,28 @@ export class SchedulerServiceImpl extends Service implements SchedulerService {
     }
   }
 
+  private tryAttachManageCapability(): void {
+    if (this.isStopping) return
+    const permissions = this.serviceCtx.get(PERMISSIONS_SERVICE_KEY, true) as
+      | PermissionService
+      | undefined
+    if (permissions === undefined) {
+      this.disposeManageCapability = null
+      return
+    }
+    if (this.disposeManageCapability !== null) return
+    try {
+      this.disposeManageCapability = permissions.registerCapability({
+        id: REMINDER_MANAGE_CAPABILITY,
+        description: 'Inspect and cancel reminders created by other users',
+        defaultTier: DefaultTier.ADMIN,
+      })
+    } catch (error: unknown) {
+      if (error instanceof ElysiaError && error.code === KernelErrorCode.INACTIVE_EFFECT) return
+      throw error
+    }
+  }
+
   private tryAttachRemindCommand(): void {
     if (this.isStopping) return
     const commands = this.serviceCtx.get(COMMANDS_SERVICE_KEY, true) as CommandService | undefined
@@ -1067,8 +1175,22 @@ export class SchedulerServiceImpl extends Service implements SchedulerService {
       return
     }
     if (this.disposeRemindCommand !== null) return
+    const disposers: Disposable[] = []
     try {
-      this.disposeRemindCommand = commands.register({
+      this.registerRemindCommandSuite(commands, disposers)
+      this.disposeRemindCommand = () => {
+        for (const dispose of disposers.reverse()) dispose()
+      }
+    } catch (error: unknown) {
+      for (const dispose of disposers.reverse()) dispose()
+      if (error instanceof ElysiaError && error.code === KernelErrorCode.INACTIVE_EFFECT) return
+      throw error
+    }
+  }
+
+  private registerRemindCommandSuite(commands: CommandService, disposers: Disposable[]): void {
+    disposers.push(
+      commands.register({
         name: REMIND_COMMAND_NAME,
         aliases: ['提醒'],
         description: 'Create a persistent one-shot or recurring reminder for this channel',
@@ -1078,21 +1200,168 @@ export class SchedulerServiceImpl extends Service implements SchedulerService {
         exposeAsTool: true,
         toolName: REMINDER_TOOL_NAME,
         toolDescription:
-          'Schedule a persistent reminder delivered back to the current channel. Supports one-shot delaySeconds/runAtIso or recurring 5-field cronExpr (minimum 5-minute interval).',
+          'Schedule a persistent reminder delivered back to the current channel. Supports one-shot delaySeconds/runAtIso or recurring 5/6-field cronExpr (minimum 5-minute interval).',
         riskLevel: ToolRiskLevel.LOW,
         handler: (invocation) => this.handleRemindCommand(invocation),
-      })
-    } catch (error: unknown) {
-      if (error instanceof ElysiaError && error.code === KernelErrorCode.INACTIVE_EFFECT) return
-      throw error
-    }
+      }),
+      commands.register({
+        name: REMIND_LIST_COMMAND_NAME,
+        aliases: ['提醒 列表'],
+        description: 'List active reminders owned by you (or in this channel for admins)',
+        args: ListRemindersArgsSchema,
+        requiredCapabilities: [REMINDER_CREATE_CAPABILITY],
+        handler: (invocation) => this.handleRemindListCommand(invocation),
+      }),
+      commands.register({
+        name: REMIND_CANCEL_COMMAND_NAME,
+        aliases: ['提醒 取消'],
+        description: 'Cancel an active reminder by job ID (creator or admin only)',
+        args: CancelReminderArgsSchema,
+        requiredCapabilities: [REMINDER_CREATE_CAPABILITY],
+        handler: (invocation) => this.handleRemindCancelCommand(invocation),
+      }),
+    )
   }
 
   private disposePeerIntegrations(): void {
     this.disposeRemindCommand?.()
     this.disposeRemindCommand = null
+    this.disposeManageCapability?.()
+    this.disposeManageCapability = null
     this.disposeI18nDicts?.()
     this.disposeI18nDicts = null
+  }
+
+  private scheduleMissingHandlerResume(handlerKey: string): void {
+    if (this.isStopping || this.serviceAbortController.signal.aborted) return
+    const task = this.resumePausedJobsForHandler(handlerKey).finally(() => {
+      this.pendingHandlerResumes.delete(task)
+    })
+    this.pendingHandlerResumes.add(task)
+  }
+
+  private async resumePausedJobsForHandler(handlerKey: string): Promise<void> {
+    try {
+      const resumedIds = await this.getStore().resumeJobsPausedForMissingHandler(
+        handlerKey,
+        this.now(),
+      )
+      if (resumedIds.length > 0) {
+        this.serviceCtx
+          .logger(SCHEDULER_LOGGER_SCOPE)
+          .info({ handlerKey, resumedIds }, 'auto-resumed jobs paused for missing handler')
+      }
+    } catch (error: unknown) {
+      if (!this.isStopping) {
+        this.serviceCtx
+          .logger(SCHEDULER_LOGGER_SCOPE)
+          .error({ err: error, handlerKey }, 'failed to auto-resume missing-handler jobs')
+      }
+    }
+  }
+
+  private async flushPendingHandlerResumes(): Promise<void> {
+    if (this.pendingHandlerResumes.size === 0) return
+    await Promise.allSettled([...this.pendingHandlerResumes])
+  }
+
+  private async hasReminderManagePermission(
+    invocation: CommandInvocationContext<unknown>,
+  ): Promise<boolean> {
+    const permissions = this.serviceCtx.get(PERMISSIONS_SERVICE_KEY, true) as
+      | PermissionService
+      | undefined
+    if (permissions === undefined) return false
+    return permissions.check(invocation.principal, REMINDER_MANAGE_CAPABILITY, {
+      platform: invocation.target.platform,
+      guildId: invocation.target.guildId ?? null,
+      channelId: invocation.target.channelId,
+    })
+  }
+
+  private async handleRemindListCommand(
+    invocation: CommandInvocationContext<ListRemindersArgs>,
+  ): Promise<string | Record<string, unknown>> {
+    await this.flushPendingHandlerResumes()
+    const callerKey = resolveReminderCreatorKey(invocation.principal)
+    const isAdmin = await this.hasReminderManagePermission(invocation)
+    const activeReminders = await this.getStore().listNonTerminalJobsByHandler(REMINDER_HANDLER_KEY)
+    const visible = activeReminders.filter((job) => {
+      const envelope = parsePersistedJobEnvelope(job.payload)
+      if (envelope.createdByUserId === callerKey) return true
+      if (!isAdmin) return false
+      if (invocation.args.all) return true
+      return (
+        job.target !== null &&
+        job.target.platform === invocation.target.platform &&
+        job.target.channelId === invocation.target.channelId
+      )
+    })
+
+    if (invocation.source === InvocationSource.TOOL) {
+      return {
+        reminders: visible.map((job) => {
+          const envelope = parsePersistedJobEnvelope(job.payload)
+          return {
+            jobId: job.id,
+            status: job.status,
+            scheduleType: job.scheduleType,
+            nextRunAt: job.nextRunAt,
+            content: typeof envelope.data.content === 'string' ? envelope.data.content : job.name,
+            createdByUserId: envelope.createdByUserId,
+          }
+        }),
+      }
+    }
+    if (visible.length === 0) return invocation.t('runtime.scheduler.reminderListEmpty')
+    const lines = visible.map((job) =>
+      formatReminderSummaryLine(job, parsePersistedJobEnvelope(job.payload)),
+    )
+    return `${invocation.t('runtime.scheduler.reminderListHeader')}\n${lines.join('\n')}`
+  }
+
+  private async handleRemindCancelCommand(
+    invocation: CommandInvocationContext<CancelReminderArgs>,
+  ): Promise<string | Record<string, unknown>> {
+    const job = await this.getJob(invocation.args.jobId)
+    const envelope = job !== null ? parsePersistedJobEnvelope(job.payload) : null
+    if (job === null || envelope === null || envelope.handlerKey !== REMINDER_HANDLER_KEY) {
+      throw createReminderUserError(
+        SchedulerErrorCode.JOB_NOT_FOUND,
+        `Reminder job "${invocation.args.jobId}" not found`,
+        'runtime.scheduler.reminderNotFound',
+        { jobId: invocation.args.jobId },
+        HTTP_STATUS_NOT_FOUND,
+      )
+    }
+
+    const callerKey = resolveReminderCreatorKey(invocation.principal)
+    const isOwner = envelope.createdByUserId !== null && envelope.createdByUserId === callerKey
+    if (!isOwner && !(await this.hasReminderManagePermission(invocation))) {
+      throw new SessionUserError({
+        code: PermissionErrorCode.DENIED,
+        domain: ErrorDomain.PERM,
+        message: `Caller "${callerKey}" cannot cancel reminder "${job.id}" owned by "${String(envelope.createdByUserId)}"`,
+        userMessageKey: 'runtime.scheduler.reminderCancelForbidden',
+        httpStatus: HTTP_STATUS_FORBIDDEN,
+        details: { jobId: job.id },
+      })
+    }
+
+    const isCancelled = await this.cancel(job.id)
+    if (!isCancelled) {
+      throw createReminderUserError(
+        SchedulerErrorCode.INVALID_SCHEDULE,
+        `Reminder job "${job.id}" is already inactive`,
+        'runtime.scheduler.reminderAlreadyInactive',
+        { jobId: job.id },
+      )
+    }
+
+    if (invocation.source === InvocationSource.TOOL) {
+      return { cancelled: true, jobId: job.id }
+    }
+    return invocation.t('runtime.scheduler.reminderCancelled', { jobId: job.id })
   }
 
   private formatReminderCommandResponse(
@@ -1128,9 +1397,7 @@ export class SchedulerServiceImpl extends Service implements SchedulerService {
     const resolved = resolveReminderSchedule(invocation.args, nowMs)
     this.assertValidReminderTiming(resolved, timezone, nowMs, settings.minReminderCronIntervalMs)
 
-    const creatorKey =
-      invocation.principal.userId ??
-      `${invocation.principal.platform}:${invocation.principal.platformUid}`
+    const creatorKey = resolveReminderCreatorKey(invocation.principal)
     const insertParams = this.buildReminderInsertParams(
       invocation,
       resolved,
@@ -1290,6 +1557,7 @@ export class SchedulerServiceImpl extends Service implements SchedulerService {
   }
 
   private async drainInFlightJobs(): Promise<void> {
+    await this.flushPendingHandlerResumes()
     const activeEntries = [...this.inFlightJobs.values()]
     for (const entry of activeEntries) {
       entry.controller.abort()
