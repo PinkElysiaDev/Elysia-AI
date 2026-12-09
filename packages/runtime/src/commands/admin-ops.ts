@@ -16,6 +16,7 @@ import type { CommandInvocationContext, CommandService } from './service.ts'
 const MS_PER_MINUTE = 60_000
 const MIN_NON_EMPTY_LENGTH = 1
 const HTTP_STATUS_BAD_REQUEST = 400
+const HTTP_STATUS_FORBIDDEN = 403
 const HTTP_STATUS_NOT_FOUND = 404
 const HTTP_STATUS_CONFLICT = 409
 
@@ -92,6 +93,8 @@ const ADMIN_OPS_I18N_ZH: Readonly<Record<string, unknown>> = Object.freeze({
         '一次性跨平台绑定码：{code}（有效期 {ttlMinutes} 分钟，切勿泄露给他人）。请在目标平台发送 /bind {code} 完成绑定。',
       bindSucceeded: '绑定成功！当前 {platform} 账号已关联至统一身份 {userId}。',
       bindCodeInvalid: '绑定码无效、已使用或已过期，请重新获取。',
+      bindDirectOnly:
+        '出于安全保护，/bind 仅允许在与机器人的私聊（直连会话）中执行，请切换至私聊重试。',
       bindRateLimited: '绑定码连续输错次数过多，已临时锁定，请在 {retryAfterSeconds} 秒后再试。',
       bindBlocked: '当前账号处于受限或封禁状态，无法执行跨平台绑定操作。',
       mergeConflict: '出于安全保护，禁止静默吞并高权、多平台或受限账号；请联系管理员处理。',
@@ -120,6 +123,8 @@ const ADMIN_OPS_I18N_EN: Readonly<Record<string, unknown>> = Object.freeze({
       bindSucceeded:
         'Account bound! This {platform} account is now linked to unified identity {userId}.',
       bindCodeInvalid: 'The bind verification code is invalid, already used, or expired.',
+      bindDirectOnly:
+        'For security, /bind can only be used in a direct message with the bot. Please switch to DM and try again.',
       bindRateLimited:
         'Too many failed bind attempts; temporarily locked. Try again in {retryAfterSeconds}s.',
       bindBlocked: 'Restricted or banned accounts cannot perform cross-platform binding.',
@@ -168,10 +173,24 @@ function createPlatformNotBoundError(platform: string): SessionUserError {
   })
 }
 
+function createBindDirectOnlyError(platform: string, channelId: string): SessionUserError {
+  return new SessionUserError({
+    code: IdentityErrorCode.BIND_DIRECT_ONLY,
+    domain: ErrorDomain.PERM,
+    message: '/bind is restricted to direct messages to prevent bind code exposure',
+    httpStatus: HTTP_STATUS_FORBIDDEN,
+    userMessageKey: 'runtime.identity.bindDirectOnly',
+    details: { platform, channelId },
+  })
+}
+
 async function handleBindCommand(
   identity: IdentityService,
   inv: CommandInvocationContext<z.infer<typeof BindCommandArgsSchema>>,
 ): Promise<string> {
+  if (!inv.target.isDirect) {
+    throw createBindDirectOnlyError(inv.target.platform, inv.target.channelId)
+  }
   if (inv.args.code !== undefined) {
     const result = await identity.redeemBindCode({
       code: inv.args.code,

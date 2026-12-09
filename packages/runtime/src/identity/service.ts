@@ -19,6 +19,7 @@ import {
 } from '@elysia-ai/kernel'
 import type { InboundMessageEvent } from '@elysia-ai/protocol'
 import {
+  type AcquiredBindCode,
   BindCodeErrorCode,
   BindCodeStore,
   type BindCodeTicket,
@@ -36,7 +37,7 @@ const DEFAULT_GUEST_RANK = 0
 const DEFAULT_CACHE_MAX_SIZE = 10_000
 const DEFAULT_CACHE_TTL_MS = 60_000
 const DEFAULT_PROFILE_REFRESH_INTERVAL_MS = 3_600_000
-const BIND_SWEEP_INTERVAL_MS = 60_000
+const IDENTITY_SWEEP_INTERVAL_MS = 60_000
 const HTTP_STATUS_BAD_REQUEST = 400
 const HTTP_STATUS_FORBIDDEN = 403
 const HTTP_STATUS_NOT_FOUND = 404
@@ -52,6 +53,7 @@ export const IdentityErrorCode = {
   MERGE_CONFLICT: 'PERM_IDENTITY_MERGE_CONFLICT',
   BIND_CODE_INVALID: BindCodeErrorCode.INVALID,
   BIND_RATE_LIMITED: BindCodeErrorCode.RATE_LIMITED,
+  BIND_DIRECT_ONLY: 'PERM_IDENTITY_BIND_DIRECT_ONLY',
   SELF_BIND: 'PERM_IDENTITY_SELF_BIND',
   DUPLICATE_PLATFORM: 'PERM_IDENTITY_DUPLICATE_PLATFORM',
   UNLINK_LAST_PRIVILEGED: 'PERM_IDENTITY_UNLINK_LAST_PRIVILEGED',
@@ -336,13 +338,16 @@ export class IdentityServiceImpl extends Service implements IdentityService {
   }
 
   /**
-   * Start periodic expired-bind-code cleanup and subscribe to cross-instance cache invalidation.
+   * Start periodic expired-bind-code and profile-refresh cleanup and subscribe to
+   * cross-instance cache invalidation.
    */
   async [Service.init](): Promise<void> {
     await this.ctx.effect(() => {
       const sweepTimer = setInterval(() => {
-        this.bindCodeStore.sweepExpired(this.now())
-      }, BIND_SWEEP_INTERVAL_MS)
+        const now = this.now()
+        this.bindCodeStore.sweepExpired(now)
+        this.sweepExpiredProfileRefreshEntries(now)
+      }, IDENTITY_SWEEP_INTERVAL_MS)
       sweepTimer.unref?.()
 
       const unsubBus = this.ctx.db.invalidation.subscribe((message) => {
@@ -506,20 +511,27 @@ export class IdentityServiceImpl extends Service implements IdentityService {
   /** @inheritdoc */
   async redeemBindCode(input: RedeemBindCodeInput): Promise<RedeemBindCodeResult> {
     const attemptKey = buildAccountCacheKey(input.platform, input.platformUid)
-    // Consume synchronously before any await so concurrent callers cannot double-spend.
-    const consumed = this.bindCodeStore.consume({ code: input.code, attemptKey })
+    // Reserve synchronously before any await so concurrent callers cannot double-spend.
+    const acquired = this.bindCodeStore.acquirePending({ code: input.code, attemptKey })
     const now = this.now()
 
-    const mergedShadowUserId = await this.applyBindRedemptionInTx(consumed, input, now)
+    let mergedShadowUserId: UserId | null
+    try {
+      mergedShadowUserId = await this.applyBindRedemptionInTx(acquired, input, now)
+    } catch (error: unknown) {
+      this.handleFailedBindRedemption(acquired, error)
+      throw error
+    }
 
+    this.bindCodeStore.commitPending(acquired.digest)
     this.evictAccountKey(attemptKey)
-    this.evictUserCache(consumed.initiatorUserId)
+    this.evictUserCache(acquired.initiatorUserId)
     if (mergedShadowUserId !== null) {
       this.bindCodeStore.revokeForUser(mergedShadowUserId)
       this.evictUserCache(mergedShadowUserId)
     }
     await this.publishIdentityInvalidation(attemptKey, now)
-    return Object.freeze({ userId: consumed.initiatorUserId, mergedShadowUserId })
+    return Object.freeze({ userId: acquired.initiatorUserId, mergedShadowUserId })
   }
 
   /** @inheritdoc */
@@ -718,7 +730,7 @@ export class IdentityServiceImpl extends Service implements IdentityService {
     })
 
     this.setCachedAccount(cacheKey, user, now)
-    this.lastProfileRefreshAt.set(cacheKey, now)
+    this.recordProfileRefresh(cacheKey, now)
     return user
   }
 
@@ -855,6 +867,16 @@ export class IdentityServiceImpl extends Service implements IdentityService {
         .execute()
       return asUserId(existing.user_id)
     })
+  }
+
+  private handleFailedBindRedemption(acquired: AcquiredBindCode, error: unknown): void {
+    const isInitiatorDeleted =
+      error instanceof SessionUserError && error.code === IdentityErrorCode.BIND_CODE_INVALID
+    if (isInitiatorDeleted) {
+      this.bindCodeStore.revokeForUser(acquired.initiatorUserId)
+      return
+    }
+    this.bindCodeStore.releasePending(acquired.digest)
   }
 
   private async selectActiveInitiatorInTx(
@@ -1114,10 +1136,14 @@ export class IdentityServiceImpl extends Service implements IdentityService {
   ): void {
     const nextName = input.displayName
     if (nextName === undefined || nextName === cached.displayName) return
-    const minInterval = this.options.profileRefreshIntervalMs ?? DEFAULT_PROFILE_REFRESH_INTERVAL_MS
-    const lastRefresh = this.lastProfileRefreshAt.get(cacheKey) ?? 0
-    if (now - lastRefresh < minInterval) return
-    this.lastProfileRefreshAt.set(cacheKey, now)
+    const minInterval = this.resolveProfileRefreshIntervalMs()
+    const lastRefresh = this.lastProfileRefreshAt.get(cacheKey)
+    if (lastRefresh !== undefined && now - lastRefresh < minInterval) {
+      this.lastProfileRefreshAt.delete(cacheKey)
+      this.lastProfileRefreshAt.set(cacheKey, lastRefresh)
+      return
+    }
+    this.recordProfileRefresh(cacheKey, now)
 
     void this.ctx.db
       .transaction(async (trx) => {
@@ -1133,6 +1159,29 @@ export class IdentityServiceImpl extends Service implements IdentityService {
           .logger(IDENTITY_LOGGER_SCOPE)
           .debug({ err: error, cacheKey }, 'throttled identity profile refresh failed')
       })
+  }
+
+  private recordProfileRefresh(cacheKey: string, now: number): void {
+    const maxSize = this.resolveCacheMaxSize()
+    this.lastProfileRefreshAt.delete(cacheKey)
+    if (this.lastProfileRefreshAt.size >= maxSize) {
+      this.sweepExpiredProfileRefreshEntries(now)
+    }
+    while (this.lastProfileRefreshAt.size >= maxSize) {
+      const oldestKey = this.lastProfileRefreshAt.keys().next().value
+      if (oldestKey === undefined) break
+      this.lastProfileRefreshAt.delete(oldestKey)
+    }
+    this.lastProfileRefreshAt.set(cacheKey, now)
+  }
+
+  private sweepExpiredProfileRefreshEntries(now: number): void {
+    const minInterval = this.resolveProfileRefreshIntervalMs()
+    for (const [cacheKey, refreshedAt] of this.lastProfileRefreshAt) {
+      if (now - refreshedAt >= minInterval) {
+        this.lastProfileRefreshAt.delete(cacheKey)
+      }
+    }
   }
 
   private getCachedAccount(cacheKey: string, now: number): UserRecord | null {
@@ -1167,6 +1216,7 @@ export class IdentityServiceImpl extends Service implements IdentityService {
   }
 
   private evictAccountKey(cacheKey: string): void {
+    this.lastProfileRefreshAt.delete(cacheKey)
     const existing = this.accountCache.get(cacheKey)
     if (existing === undefined) return
     this.accountCache.delete(cacheKey)
@@ -1182,6 +1232,7 @@ export class IdentityServiceImpl extends Service implements IdentityService {
     if (keys === undefined) return
     for (const cacheKey of [...keys]) {
       this.accountCache.delete(cacheKey)
+      this.lastProfileRefreshAt.delete(cacheKey)
     }
     this.userCacheKeys.delete(userId)
   }
@@ -1190,10 +1241,11 @@ export class IdentityServiceImpl extends Service implements IdentityService {
     if (key === '*') {
       this.accountCache.clear()
       this.userCacheKeys.clear()
+      this.lastProfileRefreshAt.clear()
       return
     }
     if (key.trim().length === 0) return
-    if (this.accountCache.has(key)) {
+    if (this.accountCache.has(key) || this.lastProfileRefreshAt.has(key)) {
       this.evictAccountKey(key)
       return
     }
@@ -1234,6 +1286,13 @@ export class IdentityServiceImpl extends Service implements IdentityService {
     return resolvePositiveInteger(
       this.readRuntimeIdentityConfig()?.bindCodeTtlMs ?? this.options.bindCodeTtlMs,
       DEFAULT_BIND_CODE_TTL_MS,
+    )
+  }
+
+  private resolveProfileRefreshIntervalMs(): number {
+    return resolvePositiveInteger(
+      this.options.profileRefreshIntervalMs,
+      DEFAULT_PROFILE_REFRESH_INTERVAL_MS,
     )
   }
 

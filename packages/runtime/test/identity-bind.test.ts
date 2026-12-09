@@ -1,4 +1,4 @@
-import { DatabaseService, SQLITE_MEMORY_PATH } from '@elysia-ai/database'
+import { CacheInvalidationEntity, DatabaseService, SQLITE_MEMORY_PATH } from '@elysia-ai/database'
 import {
   asUserId,
   type ConfigService,
@@ -28,7 +28,7 @@ import {
   ProtocolService,
   type SendOptions,
 } from '@elysia-ai/protocol'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   ADMIN_OPS_CAPABILITY,
   BIND_CODE_ALPHABET,
@@ -45,6 +45,7 @@ import {
   I18nServiceImpl,
   IdentityErrorCode,
   IdentityServiceImpl,
+  type IdentityServiceOptions,
   normalizeBindCode,
   PermissionErrorCode,
   PermissionServiceImpl,
@@ -79,6 +80,15 @@ const DEFAULT_TEMPERATURE = 0.7
 const DEFAULT_APPROVAL_TIMEOUT_MS = 300_000
 const PENDING_OVERFLOW_COUNT = 7
 const MAX_PENDING_PER_USER = 5
+const SHORT_BIND_TTL_MS = 1_000
+const SMALL_CACHE_MAX_SIZE = 3
+const LONG_CACHE_TTL_MS = 600_000
+const SHORT_PROFILE_REFRESH_MS = 10_000
+const HALF_REFRESH_STEP_MS = 5_000
+const PROFILE_SWEEP_TICK_MS = 60_000
+const PROFILE_REFRESH_POLL_MS = 10
+const LRU_OVERFLOW_ACCOUNT_COUNT = 5
+const REMOTE_INVALIDATION_ORIGIN = 'remote-instance-peer'
 
 const TEST_BOT_CAPS: BotCapabilities = Object.freeze({
   streamingEdit: false,
@@ -312,19 +322,26 @@ async function mountRuntimeStack(
   handle: KernelHandle,
   routing: DefaultChannelRoutingConfig,
   getNow: () => number,
+  identityOptions?: Omit<IdentityServiceOptions, 'now'>,
 ): Promise<void> {
   await handle.mountRootChild(RootChildGroup.CONTROL_PLANE, StubOpsConfigService, routing)
   await handle.mountRootChild(RootChildGroup.DATABASE, DatabaseService)
   await handle.mountRootChild(RootChildGroup.BUSINESS, ProtocolService)
   await handle.mountRootChild(RootChildGroup.BUSINESS, FilterServiceImpl)
   await handle.mountRootChild(RootChildGroup.BUSINESS, I18nServiceImpl)
-  await handle.mountRootChild(RootChildGroup.BUSINESS, IdentityServiceImpl, { now: getNow })
+  await handle.mountRootChild(RootChildGroup.BUSINESS, IdentityServiceImpl, {
+    ...identityOptions,
+    now: getNow,
+  })
   await handle.mountRootChild(RootChildGroup.BUSINESS, PermissionServiceImpl)
   await handle.mountRootChild(RootChildGroup.BUSINESS, RuntimeServiceImpl, { now: getNow })
   await handle.mountRootChild(RootChildGroup.BUSINESS, CommandServiceImpl)
 }
 
-async function createOpsHarness(routing: DefaultChannelRoutingConfig = DEFAULT_SHARED_ROUTING) {
+async function createOpsHarness(
+  routing: DefaultChannelRoutingConfig = DEFAULT_SHARED_ROUTING,
+  identityOptions?: Omit<IdentityServiceOptions, 'now'>,
+) {
   let currentNow = INITIAL_CLOCK_MS
   const rawLogs: string[] = []
   const handle = createKernel({
@@ -338,7 +355,7 @@ async function createOpsHarness(routing: DefaultChannelRoutingConfig = DEFAULT_S
     },
   })
   activeHandles.push(handle)
-  await mountRuntimeStack(handle, routing, () => currentNow)
+  await mountRuntimeStack(handle, routing, () => currentNow, identityOptions)
 
   const ctx = handle.root
   const tgBot = new OpsTestBot(ctx, 'telegram', 'tg-bot-1')
@@ -405,6 +422,43 @@ async function readPersistedChannelRouting(ctx: Context, platform: string, chann
     .where('platform', '=', platform)
     .where('channel_id', '=', channelId)
     .executeTakeFirst()
+}
+
+function readPendingBindCodeCount(ctx: Context): number {
+  const internal = ctx.identity as unknown as { readonly bindCodeStore: BindCodeStore }
+  return internal.bindCodeStore.pendingCount
+}
+
+function readProfileRefreshMap(ctx: Context): Map<string, number> {
+  const internal = ctx.identity as unknown as {
+    readonly lastProfileRefreshAt: Map<string, number>
+  }
+  return internal.lastProfileRefreshAt
+}
+
+async function waitForIdentityUsername(
+  ctx: Context,
+  platform: string,
+  platformUid: string,
+  expectedUsername: string,
+): Promise<string | undefined> {
+  for (let attempt = 0; attempt < CONCURRENT_RACE_COUNT; attempt += 1) {
+    const row = await ctx.db.kysely
+      .selectFrom('identities')
+      .select('username')
+      .where('platform', '=', platform)
+      .where('platform_uid', '=', platformUid)
+      .executeTakeFirst()
+    if (row?.username === expectedUsername) return row.username
+    await new Promise((resolve) => setTimeout(resolve, PROFILE_REFRESH_POLL_MS))
+  }
+  const latest = await ctx.db.kysely
+    .selectFrom('identities')
+    .select('username')
+    .where('platform', '=', platform)
+    .where('platform_uid', '=', platformUid)
+    .executeTakeFirst()
+  return latest?.username
 }
 
 afterEach(async () => {
@@ -508,6 +562,42 @@ describe('BindCodeStore generation, expiry, hashed storage, and brute-force lock
     })
     const consumed = store.consume({ code: freshTicket.code, attemptKey: 'onebot:attacker' })
     expect(consumed.initiatorUserId).toBe(asUserId('user-admin-1'))
+  })
+
+  it('supports two-stage acquirePending/releasePending/commitPending without double-spend or stale resurrection', () => {
+    let nowMs = INITIAL_CLOCK_MS
+    const store = new BindCodeStore({ now: () => nowMs, ttlMs: SHORT_BIND_TTL_MS })
+    const userId = asUserId('user-two-phase-1')
+    const ticket = store.issue({ initiatorUserId: userId, initiatorPlatform: 'telegram' })
+
+    const first = store.acquirePending({ code: ticket.code, attemptKey: 'onebot:u1' })
+    expect(store.pendingCount).toBe(1)
+    expect(() => store.acquirePending({ code: ticket.code, attemptKey: 'onebot:u2' })).toThrowError(
+      expect.objectContaining({ code: BindCodeErrorCode.INVALID }),
+    )
+    expect(store.pendingCount).toBe(1)
+
+    expect(store.releasePending(first.digest)).toBe(true)
+    const retried = store.acquirePending({ code: ticket.code, attemptKey: 'onebot:u3' })
+    expect(store.commitPending(retried.digest)).toBe(true)
+    expect(store.pendingCount).toBe(0)
+    expect(() => store.acquirePending({ code: ticket.code, attemptKey: 'onebot:u4' })).toThrowError(
+      expect.objectContaining({ code: BindCodeErrorCode.INVALID }),
+    )
+
+    const expiringTicket = store.issue({ initiatorUserId: userId, initiatorPlatform: 'telegram' })
+    const expiringHeld = store.acquirePending({ code: expiringTicket.code, attemptKey: 'lark:u1' })
+    nowMs += SHORT_BIND_TTL_MS
+    store.sweepExpired(nowMs)
+    expect(store.pendingCount).toBe(1)
+    expect(store.releasePending(expiringHeld.digest)).toBe(false)
+    expect(store.pendingCount).toBe(0)
+
+    const revokedTicket = store.issue({ initiatorUserId: userId, initiatorPlatform: 'telegram' })
+    const revokedHeld = store.acquirePending({ code: revokedTicket.code, attemptKey: 'lark:u2' })
+    expect(store.revokeForUser(userId)).toBe(1)
+    expect(store.releasePending(revokedHeld.digest)).toBe(false)
+    expect(store.pendingCount).toBe(0)
   })
 })
 
@@ -693,6 +783,175 @@ describe('IdentityService anti-hijack bind, double-spend guard, and safe unlink'
     expect((refusedReason as SessionUserError).code).toBe(IdentityErrorCode.UNLINK_LAST_IDENTITY)
     expect(await ctx.identity.listIdentities(member.id)).toHaveLength(1)
   })
+
+  it('preserves valid bind codes after SELF_BIND, DUPLICATE_PLATFORM, and MERGE_CONFLICT rejections', async () => {
+    const { ctx } = await createOpsHarness()
+    const member = await ctx.identity.resolveOrCreateAccount({
+      platform: 'telegram',
+      platformUid: 'tg-initiator',
+    })
+    await createAdminUser(ctx, 'discord', 'dc-high-admin')
+    const ticket = await ctx.identity.createBindCode(member.id, 'telegram')
+
+    const selfErr = await captureRejectedError(() =>
+      ctx.identity.redeemBindCode({
+        code: ticket.code,
+        platform: 'telegram',
+        platformUid: 'tg-initiator',
+      }),
+    )
+    expect((selfErr as SessionUserError).code).toBe(IdentityErrorCode.SELF_BIND)
+
+    const dupErr = await captureRejectedError(() =>
+      ctx.identity.redeemBindCode({
+        code: ticket.code,
+        platform: 'telegram',
+        platformUid: 'tg-other',
+      }),
+    )
+    expect((dupErr as SessionUserError).code).toBe(IdentityErrorCode.DUPLICATE_PLATFORM)
+
+    const conflictErr = await captureRejectedError(() =>
+      ctx.identity.redeemBindCode({
+        code: ticket.code,
+        platform: 'discord',
+        platformUid: 'dc-high-admin',
+      }),
+    )
+    expect((conflictErr as SessionUserError).code).toBe(IdentityErrorCode.MERGE_CONFLICT)
+    expect(readPendingBindCodeCount(ctx)).toBe(1)
+
+    const redeemed = await ctx.identity.redeemBindCode({
+      code: ticket.code,
+      platform: 'onebot',
+      platformUid: 'qq-valid-target',
+    })
+    expect(redeemed.userId).toBe(member.id)
+    expect(readPendingBindCodeCount(ctx)).toBe(0)
+  })
+
+  it('permanently revokes pending bind code when initiator is soft-deleted out-of-band', async () => {
+    const { ctx } = await createOpsHarness()
+    const doomed = await ctx.identity.resolveOrCreateAccount({
+      platform: 'telegram',
+      platformUid: 'tg-doomed-initiator',
+    })
+    const doomedTicket = await ctx.identity.createBindCode(doomed.id, 'telegram')
+    await ctx.db.kysely
+      .updateTable('users')
+      .set({ deleted_at: INITIAL_CLOCK_MS })
+      .where('id', '=', doomed.id)
+      .execute()
+
+    const deletedErr = await captureRejectedError(() =>
+      ctx.identity.redeemBindCode({
+        code: doomedTicket.code,
+        platform: 'onebot',
+        platformUid: 'qq-target-2',
+      }),
+    )
+    expect((deletedErr as SessionUserError).code).toBe(IdentityErrorCode.BIND_CODE_INVALID)
+    expect(readPendingBindCodeCount(ctx)).toBe(0)
+
+    await ctx.db.kysely
+      .updateTable('users')
+      .set({ deleted_at: null })
+      .where('id', '=', doomed.id)
+      .execute()
+    const retryAfterRevokeErr = await captureRejectedError(() =>
+      ctx.identity.redeemBindCode({
+        code: doomedTicket.code,
+        platform: 'onebot',
+        platformUid: 'qq-target-2',
+      }),
+    )
+    expect((retryAfterRevokeErr as SessionUserError).code).toBe(IdentityErrorCode.BIND_CODE_INVALID)
+  })
+
+  it('bounds lastProfileRefreshAt by cacheMaxSize and clears entries on eviction and invalidation', async () => {
+    const { ctx } = await createOpsHarness(DEFAULT_SHARED_ROUTING, {
+      cacheMaxSize: SMALL_CACHE_MAX_SIZE,
+      cacheTtlMs: LONG_CACHE_TTL_MS,
+      profileRefreshIntervalMs: SHORT_PROFILE_REFRESH_MS,
+    })
+    const refreshMap = readProfileRefreshMap(ctx)
+    const users: UserId[] = []
+    for (let idx = 0; idx < LRU_OVERFLOW_ACCOUNT_COUNT; idx += 1) {
+      const created = await ctx.identity.resolveOrCreateAccount({
+        platform: 'onebot',
+        platformUid: `qq-lru-${String(idx)}`,
+        displayName: `User ${String(idx)}`,
+      })
+      users.push(created.id)
+    }
+    expect(refreshMap.size).toBe(SMALL_CACHE_MAX_SIZE)
+    expect(refreshMap.has('onebot:qq-lru-0')).toBe(false)
+    expect(refreshMap.has('onebot:qq-lru-1')).toBe(false)
+    expect(refreshMap.has('onebot:qq-lru-4')).toBe(true)
+
+    await ctx.identity.setUserLevel(users[4] as UserId, ADMIN_RANK)
+    expect(refreshMap.has('onebot:qq-lru-4')).toBe(false)
+
+    await ctx.db.invalidation.publish({
+      entity: CacheInvalidationEntity.IDENTITY,
+      key: 'onebot:qq-lru-3',
+      originId: REMOTE_INVALIDATION_ORIGIN,
+      timestamp: INITIAL_CLOCK_MS,
+    })
+    expect(refreshMap.has('onebot:qq-lru-3')).toBe(false)
+    expect(refreshMap.size).toBe(1)
+
+    await ctx.db.invalidation.publish({
+      entity: CacheInvalidationEntity.IDENTITY,
+      key: '*',
+      originId: REMOTE_INVALIDATION_ORIGIN,
+      timestamp: INITIAL_CLOCK_MS,
+    })
+    expect(refreshMap.size).toBe(0)
+  })
+
+  it('sweeps expired lastProfileRefreshAt timestamps on periodic sweepTimer', async () => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+    try {
+      const { ctx, advanceNow } = await createOpsHarness(DEFAULT_SHARED_ROUTING, {
+        cacheMaxSize: SMALL_CACHE_MAX_SIZE,
+        cacheTtlMs: LONG_CACHE_TTL_MS,
+        profileRefreshIntervalMs: SHORT_PROFILE_REFRESH_MS,
+      })
+      const refreshMap = readProfileRefreshMap(ctx)
+      await ctx.identity.resolveOrCreateAccount({
+        platform: 'onebot',
+        platformUid: 'qq-sweep-1',
+        displayName: 'Initial Name',
+      })
+      await ctx.identity.resolveOrCreateAccount({
+        platform: 'onebot',
+        platformUid: 'qq-sweep-2',
+        displayName: 'Second Name',
+      })
+      expect(refreshMap.size).toBe(2)
+
+      advanceNow(HALF_REFRESH_STEP_MS)
+      vi.advanceTimersByTime(PROFILE_SWEEP_TICK_MS)
+      expect(refreshMap.size).toBe(2)
+
+      advanceNow(HALF_REFRESH_STEP_MS)
+      vi.advanceTimersByTime(PROFILE_SWEEP_TICK_MS)
+      expect(refreshMap.size).toBe(0)
+
+      await ctx.identity.resolveOrCreateAccount({
+        platform: 'onebot',
+        platformUid: 'qq-sweep-1',
+        displayName: 'Renamed After Sweep',
+      })
+      expect(
+        await waitForIdentityUsername(ctx, 'onebot', 'qq-sweep-1', 'Renamed After Sweep'),
+      ).toBe('Renamed After Sweep')
+      expect(refreshMap.size).toBe(1)
+    } finally {
+      vi.useRealTimers()
+    }
+  })
 })
 
 describe('Operational commands (/bind, /unbind, /claim, /unclaim) and permission parity', () => {
@@ -746,6 +1005,77 @@ describe('Operational commands (/bind, /unbind, /claim, /unclaim) and permission
     await dispatchDmCommand(ctx, 'onebot', 'qq-bot-1', 'qq-admin', '/unbind discord')
     expect(qqBot1.sent[1]?.text).toContain('discord')
     expect(countErrorLogs(handle)).toBe(0)
+  })
+
+  it('rejects /bind and /bind <code> in group channels with zero code generation or burn', async () => {
+    const { ctx, handle, tgBot, qqBot1 } = await createOpsHarness()
+    const admin = await createAdminUser(ctx, 'telegram', 'tg-group-admin')
+
+    await dispatchGroupCommand(ctx, 'qq-bot-1', 'qq-group-user', 'grp-bind-deny', '/bind')
+    expect(qqBot1.sent[0]?.text).toContain('私聊')
+    expect(EXTRACT_BIND_CODE_PATTERN.test(qqBot1.sent[0]?.text ?? '')).toBe(false)
+    expect(readPendingBindCodeCount(ctx)).toBe(0)
+
+    qqBot1.sent.length = 0
+    await dispatchGroupCommand(ctx, 'qq-bot-1', 'qq-group-user', 'grp-bind-deny', '/绑定')
+    expect(qqBot1.sent[0]?.text).toContain('私聊')
+    expect(readPendingBindCodeCount(ctx)).toBe(0)
+
+    await dispatchDmCommand(ctx, 'telegram', 'tg-bot-1', 'tg-group-admin', '/bind')
+    const validCode = EXTRACT_BIND_CODE_PATTERN.exec(tgBot.sent[0]?.text ?? '')?.[0] ?? ''
+    expect(validCode).toMatch(BIND_CODE_FORMAT_PATTERN)
+
+    qqBot1.sent.length = 0
+    await dispatchGroupCommand(
+      ctx,
+      'qq-bot-1',
+      'qq-group-snatcher',
+      'grp-bind-deny',
+      `/bind ${validCode}`,
+    )
+    expect(qqBot1.sent[0]?.text).toContain('私聊')
+    expect(readPendingBindCodeCount(ctx)).toBe(1)
+    expect((await ctx.identity.resolveAccount('onebot', 'qq-group-snatcher'))?.id).not.toBe(
+      admin.id,
+    )
+    expect(ctx.identity.getBindLockoutStatus('onebot', 'qq-group-snatcher').failedAttempts).toBe(0)
+
+    qqBot1.sent.length = 0
+    await dispatchDmCommand(ctx, 'onebot', 'qq-bot-1', 'qq-legit-dm', `/bind ${validCode}`)
+    expect(qqBot1.sent[0]?.text).toContain(admin.id)
+    expect((await ctx.identity.resolveAccount('onebot', 'qq-legit-dm'))?.id).toBe(admin.id)
+    expect(countErrorLogs(handle)).toBe(0)
+  })
+
+  it('rejects programmatic non-direct /bind invocations with BIND_DIRECT_ONLY', async () => {
+    const { ctx } = await createOpsHarness()
+    const admin = await createAdminUser(ctx, 'onebot', 'qq-group-prog')
+    const groupTarget = {
+      platform: 'onebot',
+      botId: 'qq-bot-1',
+      channelId: 'grp-bind-deny',
+      guildId: 'guild-1',
+      isDirect: false,
+    }
+    const principal = buildAdminPrincipal(admin.id, 'onebot', 'qq-group-prog')
+
+    const issueRes = await ctx.commands.invokeProgrammatic({
+      commandName: 'bind',
+      rawArgs: {},
+      target: groupTarget,
+      principal,
+    })
+    const redeemRes = await ctx.commands.invokeProgrammatic({
+      commandName: 'bind',
+      rawArgs: { code: 'ABCD-2345' },
+      target: groupTarget,
+      principal,
+    })
+    expect(issueRes.ok).toBe(false)
+    expect(issueRes.errorCode).toBe(IdentityErrorCode.BIND_DIRECT_ONLY)
+    expect(redeemRes.ok).toBe(false)
+    expect(redeemRes.errorCode).toBe(IdentityErrorCode.BIND_DIRECT_ONLY)
+    expect(readPendingBindCodeCount(ctx)).toBe(0)
   })
 
   it('rejects /claim and /unclaim for regular members and honors explicit ctx.permissions deny', async () => {

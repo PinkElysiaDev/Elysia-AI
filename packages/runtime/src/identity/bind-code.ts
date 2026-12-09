@@ -75,6 +75,11 @@ export interface ConsumedBindCode {
   readonly expiresAt: number
 }
 
+/** Metadata returned when a one-time bind code is reserved pending redemption commit. */
+export interface AcquiredBindCode extends ConsumedBindCode {
+  readonly digest: string
+}
+
 /** Audit payload emitted when an attempt subject hits the brute-force lockout threshold. */
 export interface BindLockoutEvent {
   readonly attemptKey: string
@@ -110,6 +115,7 @@ interface StoredBindCodeEntry {
   readonly initiatorPlatform: string
   readonly createdAt: number
   readonly expiresAt: number
+  isInFlight: boolean
 }
 
 interface FailedBindAttemptState {
@@ -269,6 +275,7 @@ export class BindCodeStore {
       initiatorPlatform: input.initiatorPlatform,
       createdAt: now,
       expiresAt,
+      isInFlight: false,
     })
 
     return Object.freeze({
@@ -277,6 +284,73 @@ export class BindCodeStore {
       ttlMs,
       initiatorUserId: input.initiatorUserId,
     })
+  }
+
+  /**
+   * Synchronously validate and reserve a one-time bind verification code as in-flight.
+   *
+   * Because lookup and reservation execute synchronously without yielding, concurrent
+   * redemption attempts for the same code are rejected immediately to prevent double-spend.
+   * Call {@link commitPending} once the redemption transaction commits, or
+   * {@link releasePending} if business policy rejects the redemption.
+   *
+   * @param input - Candidate bind code and rate-limit attempt subject key.
+   * @returns Frozen {@link AcquiredBindCode} metadata including the keyed HMAC digest.
+   * @throws {SessionUserError} With `PERM_IDENTITY_BIND_RATE_LIMITED` when locked out,
+   *   or `PERM_IDENTITY_BIND_CODE_INVALID` when unknown, expired, or already in-flight.
+   */
+  acquirePending(input: ConsumeBindCodeInput): AcquiredBindCode {
+    const now = this.#now()
+    this.#assertNotLocked(input.attemptKey, now)
+
+    const digest = this.#hashCode(normalizeBindCode(input.code))
+    const entry = this.#pendingByDigest.get(digest)
+    if (entry === undefined || entry.isInFlight || entry.expiresAt <= now) {
+      if (entry !== undefined && !entry.isInFlight) {
+        this.#pendingByDigest.delete(digest)
+      }
+      const state = this.#recordFailedAttempt(input.attemptKey, now)
+      throw createInvalidBindCodeError(state, this.#maxFailedAttempts)
+    }
+
+    // Reserve synchronously before returning so concurrent callers cannot double-spend.
+    entry.isInFlight = true
+    this.#failedAttempts.delete(input.attemptKey)
+    return Object.freeze({
+      digest,
+      initiatorUserId: entry.initiatorUserId,
+      initiatorPlatform: entry.initiatorPlatform,
+      createdAt: entry.createdAt,
+      expiresAt: entry.expiresAt,
+    })
+  }
+
+  /**
+   * Permanently delete a reserved bind verification code after its redemption commits.
+   *
+   * @param digest - Keyed HMAC digest returned by {@link acquirePending}.
+   * @returns `true` if the digest was present and deleted, `false` otherwise.
+   */
+  commitPending(digest: string): boolean {
+    return this.#pendingByDigest.delete(digest)
+  }
+
+  /**
+   * Release an in-flight bind code reservation after a rejected redemption attempt,
+   * restoring the code only when it has not expired or been revoked.
+   *
+   * @param digest - Keyed HMAC digest returned by {@link acquirePending}.
+   * @returns `true` if the code was restored for retry, `false` if expired, revoked, or idle.
+   */
+  releasePending(digest: string): boolean {
+    const entry = this.#pendingByDigest.get(digest)
+    if (entry === undefined || !entry.isInFlight) return false
+    if (entry.expiresAt <= this.#now()) {
+      this.#pendingByDigest.delete(digest)
+      return false
+    }
+    entry.isInFlight = false
+    return true
   }
 
   /**
@@ -291,21 +365,14 @@ export class BindCodeStore {
    *   or `PERM_IDENTITY_BIND_CODE_INVALID` when unknown, expired, or already consumed.
    */
   consume(input: ConsumeBindCodeInput): ConsumedBindCode {
-    const now = this.#now()
-    this.#assertNotLocked(input.attemptKey, now)
-
-    const digest = this.#hashCode(normalizeBindCode(input.code))
-    const entry = this.#pendingByDigest.get(digest)
-    if (entry === undefined || entry.expiresAt <= now) {
-      if (entry !== undefined) this.#pendingByDigest.delete(digest)
-      const state = this.#recordFailedAttempt(input.attemptKey, now)
-      throw createInvalidBindCodeError(state, this.#maxFailedAttempts)
-    }
-
-    // Delete synchronously before returning so concurrent callers cannot double-spend.
-    this.#pendingByDigest.delete(digest)
-    this.#failedAttempts.delete(input.attemptKey)
-    return Object.freeze({ ...entry })
+    const acquired = this.acquirePending(input)
+    this.commitPending(acquired.digest)
+    return Object.freeze({
+      initiatorUserId: acquired.initiatorUserId,
+      initiatorPlatform: acquired.initiatorPlatform,
+      createdAt: acquired.createdAt,
+      expiresAt: acquired.expiresAt,
+    })
   }
 
   /**
@@ -364,7 +431,7 @@ export class BindCodeStore {
   sweepExpired(referenceNow?: number): void {
     const now = referenceNow ?? this.#now()
     for (const [digest, entry] of this.#pendingByDigest) {
-      if (entry.expiresAt <= now) this.#pendingByDigest.delete(digest)
+      if (!entry.isInFlight && entry.expiresAt <= now) this.#pendingByDigest.delete(digest)
     }
     for (const [attemptKey, state] of this.#failedAttempts) {
       if (state.lockedUntil > 0 && state.lockedUntil <= now) {
@@ -394,21 +461,28 @@ export class BindCodeStore {
   }
 
   #evictExcessPendingForUser(userId: UserId): void {
-    const userDigests: string[] = []
+    const idleDigests: string[] = []
+    let totalForUser = 0
     for (const [digest, entry] of this.#pendingByDigest) {
-      if (entry.initiatorUserId === userId) userDigests.push(digest)
+      if (entry.initiatorUserId !== userId) continue
+      totalForUser += 1
+      if (!entry.isInFlight) idleDigests.push(digest)
     }
-    const overflowCount = userDigests.length - (MAX_PENDING_BIND_CODES_PER_USER - 1)
+    const overflowCount = totalForUser - (MAX_PENDING_BIND_CODES_PER_USER - 1)
     if (overflowCount <= 0) return
-    for (const oldestDigest of userDigests.slice(0, overflowCount)) {
+    for (const oldestDigest of idleDigests.slice(0, overflowCount)) {
       this.#pendingByDigest.delete(oldestDigest)
     }
   }
 
   #evictOldestPendingIfFull(): void {
     if (this.#pendingByDigest.size < MAX_PENDING_BIND_CODES) return
-    const oldestDigest = this.#pendingByDigest.keys().next().value
-    if (oldestDigest !== undefined) this.#pendingByDigest.delete(oldestDigest)
+    for (const [digest, entry] of this.#pendingByDigest) {
+      if (!entry.isInFlight) {
+        this.#pendingByDigest.delete(digest)
+        return
+      }
+    }
   }
 
   #assertNotLocked(attemptKey: string, now: number): void {
