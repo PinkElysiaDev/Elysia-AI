@@ -1287,6 +1287,14 @@ async function collectActiveTurnIds(
   return [...turnIds]
 }
 
+function isTurnAwaitingApproval(agent: AgentService, turnId: string): boolean {
+  try {
+    return agent.approvals.hasActiveWaiterForTurn(turnId)
+  } catch {
+    return false
+  }
+}
+
 async function drainActiveAgentWork(
   kernel: KernelHandle,
   drainState: WorkerDrainState,
@@ -1297,13 +1305,11 @@ async function drainActiveAgentWork(
   if (agent === undefined) return 0
 
   const logger = kernel.root.logger(WORKER_LOGGER_SCOPE)
-  try {
-    agent.approvals.detachAllWaiters(SHUTDOWN_DRAIN_CANCEL_REASON)
-  } catch (error: unknown) {
-    logger.warn({ err: error }, 'failed to detach approval waiters during shutdown drain')
-  }
-
-  const turnIds = await collectActiveTurnIds(kernel, agent, drainState)
+  // Preserve G3 WAITING_APPROVAL turns during onDrain so AgentService teardown closes
+  // EventAppender before detaching approval waiters (keeping unexpired approvals resumable).
+  const turnIds = (await collectActiveTurnIds(kernel, agent, drainState)).filter(
+    (turnId) => !isTurnAwaitingApproval(agent, turnId),
+  )
   const drainTasks: Promise<unknown>[] = turnIds.map((turnId) =>
     agent.cancelTurn(turnId, SHUTDOWN_DRAIN_CANCEL_REASON).catch((error: unknown) => {
       logger.warn({ err: error, turnId }, 'failed to cancel active turn during shutdown drain')
