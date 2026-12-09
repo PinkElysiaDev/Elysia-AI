@@ -22,6 +22,7 @@ import {
   type ToolStepExecutionOptions,
 } from './pipeline-shared.ts'
 import type { ToolRegistry } from './registry.ts'
+import { DEFAULT_SANDBOX_DENIED_PATHS } from './sandbox/shared.ts'
 import {
   type SandboxBackend,
   SandboxBackendId,
@@ -69,7 +70,6 @@ const MIN_CONFIG_APPROVAL_TIMEOUT_MS = 10_000
 const MAX_CONFIG_APPROVAL_TIMEOUT_MS = 3_600_000
 const MIN_CONFIG_SWEEP_INTERVAL_MS = 1_000
 const MAX_CONFIG_SWEEP_INTERVAL_MS = 60_000
-const DEFAULT_DENIED_SANDBOX_PATHS = ['data/secrets.json', 'data/webui-auth.json'] as const
 
 const HTTP_STATUS_BAD_REQUEST = 400
 const HTTP_STATUS_INTERNAL_ERROR = 500
@@ -128,7 +128,7 @@ export const ToolsSecurityConfigSchema = z
         workspaceRoot: z.string().optional(),
         allowNetwork: z.boolean().default(false),
         allowEscalationApproval: z.boolean().default(true),
-        deniedPaths: z.array(z.string()).default([...DEFAULT_DENIED_SANDBOX_PATHS]),
+        deniedPaths: z.array(z.string()).default([...DEFAULT_SANDBOX_DENIED_PATHS]),
       })
       .prefault({}),
   })
@@ -319,6 +319,13 @@ type Gate3Outcome =
 interface ResolvedStepEscalation {
   readonly isSandboxEscalation: boolean
   readonly justification: string | undefined
+  readonly isNonKernelSandbox: boolean
+}
+
+interface SandboxReadinessOutcome {
+  readonly isReady: boolean
+  readonly hasKernelIsolation: boolean | undefined
+  readonly reason?: string
 }
 
 type StepEscalationOutcome =
@@ -353,7 +360,7 @@ function resolveEffectiveSandboxPolicy(
     workspaceRoot: policy?.workspaceRoot ?? options?.workspaceRoot,
     isNetworkAllowed: policy?.isNetworkAllowed ?? false,
     isEscalationApprovalAllowed: policy?.isEscalationApprovalAllowed ?? true,
-    deniedPaths: Object.freeze([...(policy?.deniedPaths ?? DEFAULT_DENIED_SANDBOX_PATHS)]),
+    deniedPaths: Object.freeze([...(policy?.deniedPaths ?? DEFAULT_SANDBOX_DENIED_PATHS)]),
   })
 }
 
@@ -381,13 +388,17 @@ function resolveStepEscalation(
         ),
       }
     }
-    return { isOk: true, escalation: { isSandboxEscalation: true, justification: trimmed } }
+    return {
+      isOk: true,
+      escalation: { isSandboxEscalation: true, justification: trimmed, isNonKernelSandbox: false },
+    }
   }
   return {
     isOk: true,
     escalation: {
       isSandboxEscalation: false,
       justification: stepOptions.escalationJustification,
+      isNonKernelSandbox: false,
     },
   }
 }
@@ -695,7 +706,6 @@ export class FiveGateToolPipeline {
     stepOptions: FiveGateStepOptions,
   ): Promise<ToolBatchExecutionItem> {
     stepOptions.signal.throwIfAborted()
-
     const entry = this.registry.get(call.toolName)
     const entryMetadata = this.registry.getMetadata(call.toolName)
     if (!entry || !entryMetadata) {
@@ -706,25 +716,19 @@ export class FiveGateToolPipeline {
     }
 
     const escalationCheck = resolveStepEscalation(stepOptions, this.sandboxPolicy)
-    if (!escalationCheck.isOk) {
-      return buildShortCircuitedItem(call, escalationCheck.errorResult)
-    }
+    if (!escalationCheck.isOk) return buildShortCircuitedItem(call, escalationCheck.errorResult)
 
     const g1 = await this.runGate1Prepare(entry, entryMetadata, call, stepOptions)
-    if (!g1.isOk) {
-      return buildShortCircuitedItem(call, g1.errorResult)
-    }
+    if (!g1.isOk) return buildShortCircuitedItem(call, g1.errorResult)
 
-    const g2Result = await this.runGate2WithFailureBoundary(
-      entry,
-      g1.execution,
+    const { escalation, readiness } = await this.resolveCallSandboxState(
       escalationCheck.escalation,
+      stepOptions.signal,
     )
-    if (!g2Result.isOk) {
-      return buildShortCircuitedItem(call, g2Result.errorResult)
-    }
-    if (g2Result.decision.action === ToolGuardAction.DENY) {
-      return buildShortCircuitedItem(call, this.buildDeniedResult(entry.name, g2Result.decision))
+    const g2 = await this.runGate2WithFailureBoundary(entry, g1.execution, escalation)
+    if (!g2.isOk) return buildShortCircuitedItem(call, g2.errorResult)
+    if (g2.decision.action === ToolGuardAction.DENY) {
+      return buildShortCircuitedItem(call, this.buildDeniedResult(entry.name, g2.decision))
     }
 
     return this.continueFromGate2Decision(
@@ -732,10 +736,26 @@ export class FiveGateToolPipeline {
       entryMetadata,
       call,
       g1.execution,
-      g2Result.decision,
+      g2.decision,
       stepOptions,
-      escalationCheck.escalation,
+      escalation,
+      readiness,
     )
+  }
+
+  private async resolveCallSandboxState(
+    escalation: ResolvedStepEscalation,
+    signal: AbortSignal,
+  ): Promise<{
+    readonly escalation: ResolvedStepEscalation
+    readonly readiness: SandboxReadinessOutcome | undefined
+  }> {
+    const readiness = await this.resolveCallSandboxReadiness(escalation, signal)
+    const isNonKernelSandbox = readiness?.isReady === true && readiness.hasKernelIsolation === false
+    return {
+      escalation: isNonKernelSandbox ? { ...escalation, isNonKernelSandbox: true } : escalation,
+      readiness,
+    }
   }
 
   private async continueFromGate2Decision(
@@ -746,11 +766,13 @@ export class FiveGateToolPipeline {
     decision: ToolPreExecuteDecision,
     stepOptions: FiveGateStepOptions,
     escalation: ResolvedStepEscalation,
+    sandboxReadiness: SandboxReadinessOutcome | undefined,
   ): Promise<ToolBatchExecutionItem> {
     if (!escalation.isSandboxEscalation) {
       const sandboxFailure = await this.ensureSandboxAvailableForCall(
         entry.name,
         stepOptions.signal,
+        sandboxReadiness,
       )
       if (sandboxFailure !== null) {
         return buildShortCircuitedItem(call, sandboxFailure)
@@ -779,35 +801,53 @@ export class FiveGateToolPipeline {
     return this.executeGate4AndGate5(entry, call, execution, stepOptions.signal, approvalAudit)
   }
 
+  private async resolveCallSandboxReadiness(
+    escalation: ResolvedStepEscalation,
+    signal: AbortSignal,
+  ): Promise<SandboxReadinessOutcome | undefined> {
+    if (this.sandboxPolicy.mode === SandboxMode.OFF || escalation.isSandboxEscalation) {
+      return undefined
+    }
+    if (!this.sandboxBackend || this.sandboxBackend.id === SandboxBackendId.OFF) {
+      return undefined
+    }
+    return this.probeSandboxBackendReadiness(this.sandboxBackend, signal)
+  }
+
   private async probeSandboxBackendReadiness(
     backend: SandboxBackend,
     signal: AbortSignal,
-  ): Promise<{ readonly isReady: boolean; readonly reason?: string }> {
+  ): Promise<SandboxReadinessOutcome> {
     try {
       const isAvailable = await raceWithAbortSignal(backend.isAvailable(), signal)
       signal.throwIfAborted()
       if (!backend.probe) {
-        return { isReady: isAvailable }
+        return { isReady: isAvailable, hasKernelIsolation: undefined }
       }
       const probeResult = await raceWithAbortSignal(backend.probe(), signal)
       signal.throwIfAborted()
       const isModeSupported = probeResult.supportedModes.includes(this.sandboxPolicy.mode)
       if (isAvailable && probeResult.isAvailable && isModeSupported) {
-        return { isReady: true }
+        return { isReady: true, hasKernelIsolation: probeResult.hasKernelIsolation }
       }
       const modeReason = !isModeSupported
         ? `backend "${backend.id}" does not support mode "${this.sandboxPolicy.mode}"`
         : undefined
-      return { isReady: false, reason: probeResult.reason ?? modeReason }
+      return {
+        isReady: false,
+        hasKernelIsolation: probeResult.hasKernelIsolation,
+        reason: probeResult.reason ?? modeReason,
+      }
     } catch (error: unknown) {
       signal.throwIfAborted()
-      return { isReady: false, reason: formatErrorMessage(error) }
+      return { isReady: false, hasKernelIsolation: undefined, reason: formatErrorMessage(error) }
     }
   }
 
   private async ensureSandboxAvailableForCall(
     toolName: string,
     signal: AbortSignal,
+    prefetchedReadiness?: SandboxReadinessOutcome,
   ): Promise<ToolExecutionResult | null> {
     if (this.sandboxPolicy.mode === SandboxMode.OFF) return null
     if (!this.sandboxBackend || this.sandboxBackend.id === SandboxBackendId.OFF) {
@@ -823,7 +863,8 @@ export class FiveGateToolPipeline {
       )
     }
 
-    const readiness = await this.probeSandboxBackendReadiness(this.sandboxBackend, signal)
+    const readiness =
+      prefetchedReadiness ?? (await this.probeSandboxBackendReadiness(this.sandboxBackend, signal))
     if (readiness.isReady) return null
     const suffix = readiness.reason ? ` (${readiness.reason})` : ''
     return createTextErrorResult(
@@ -1065,6 +1106,13 @@ export class FiveGateToolPipeline {
       return {
         action: ToolGuardAction.REQUIRE_APPROVAL,
         reason: `Tool "${entry.name}" requested escalated execution requiring human approval`,
+      }
+    }
+    if (this.sandboxMode !== SandboxMode.OFF && escalation.isNonKernelSandbox) {
+      const backendId = this.sandboxBackend?.id ?? SandboxBackendId.UNSUPPORTED
+      return {
+        action: ToolGuardAction.REQUIRE_APPROVAL,
+        reason: `Tool "${entry.name}" requires human approval because sandbox backend "${backendId}" lacks OS kernel isolation`,
       }
     }
     if (!this.isAutoApproveLowRiskReadOnly && entry.needsApproval === ToolApprovalPolicy.AUTO) {

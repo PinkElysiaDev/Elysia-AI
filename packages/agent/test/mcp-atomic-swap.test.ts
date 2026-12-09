@@ -1,3 +1,6 @@
+import type { ChildProcess } from 'node:child_process'
+import { EventEmitter } from 'node:events'
+import { PassThrough } from 'node:stream'
 import { createRootContext, type Disposable } from '@elysia-ai/kernel'
 import { afterEach, describe, expect, it } from 'vitest'
 import { z } from 'zod'
@@ -652,6 +655,147 @@ describe('StdioMcpTransport child process protocol, env allowlist, timeout, and 
     expect(transport.isConnected).toBe(false)
     expect(closeReason?.message).toContain('exceeded line buffer limit')
   })
+
+  it('uses taskkill /PID <pid> /T /F on Windows timeout and terminates child on stdin error to prevent orphans', async () => {
+    const createMockStdioChild = (
+      pid: number,
+      onKill: (signal: NodeJS.Signals | number | undefined) => void,
+    ): {
+      readonly child: ChildProcess
+      readonly stdin: PassThrough
+      readonly stdout: PassThrough
+    } => {
+      const child = new EventEmitter() as ChildProcess
+      const stdin = new PassThrough()
+      const stdout = new PassThrough()
+      const stderr = new PassThrough()
+      stdin.on('data', (chunk: Buffer) => {
+        for (const line of chunk.toString('utf8').split('\n')) {
+          if (!line.trim()) continue
+          const msg = JSON.parse(line) as { readonly id?: number; readonly method?: string }
+          if (msg.method === McpMethod.INITIALIZE) {
+            stdout.write(
+              `${JSON.stringify({ jsonrpc: '2.0', id: msg.id, result: { protocolVersion: '2025-03-26' } })}\n`,
+            )
+          }
+        }
+      })
+      Object.assign(child, {
+        pid,
+        stdin,
+        stdout,
+        stderr,
+        exitCode: null,
+        signalCode: null,
+        kill: (sig?: NodeJS.Signals | number) => {
+          onKill(sig)
+          Object.assign(child, { signalCode: 'SIGKILL' })
+          queueMicrotask(() => {
+            child.emit('exit', null, 'SIGKILL')
+            child.emit('close', null, 'SIGKILL')
+          })
+          return true
+        },
+      })
+      return { child, stdin, stdout }
+    }
+
+    // 1) Win32 graceful timeout escalates to taskkill /PID <pid> /T /F with shell:false, windowsHide:true.
+    const taskkillCalls: Array<{
+      readonly command: string
+      readonly args: readonly string[]
+      readonly options: {
+        readonly stdio: 'ignore'
+        readonly shell: false
+        readonly windowsHide: true
+      }
+    }> = []
+    let winChildRef!: ChildProcess
+    const winTransport = new StdioMcpTransport({
+      config: createGithubConfig({ id: 'win-tree-cleanup', command: 'mock-mcp' }),
+      platform: 'win32',
+      spawnFn: () => {
+        const mock = createMockStdioChild(42424, () => {})
+        winChildRef = mock.child
+        return mock.child
+      },
+      taskkillSpawnFn: (command, args, options) => {
+        taskkillCalls.push({ command, args: [...args], options })
+        const killer = new EventEmitter() as ChildProcess
+        Object.assign(killer, { unref: () => killer })
+        queueMicrotask(() => {
+          Object.assign(winChildRef, { exitCode: 1 })
+          winChildRef.emit('exit', 1, null)
+          winChildRef.emit('close', 1, null)
+          killer.emit('exit', 0, null)
+        })
+        return killer
+      },
+      logger: NOOP_LOGGER,
+    })
+
+    await winTransport.connect()
+    await winTransport.close({ graceMs: 20 })
+    expect(taskkillCalls).toEqual([
+      {
+        command: 'taskkill',
+        args: ['/PID', '42424', '/T', '/F'],
+        options: { stdio: 'ignore', shell: false, windowsHide: true },
+      },
+    ])
+
+    // 2) child.stdin error on Windows actively terminates the child process tree (no orphan leak).
+    const stdinErrTaskkills: Array<{ readonly command: string; readonly args: readonly string[] }> =
+      []
+    let stdinRef!: PassThrough
+    let stdinCloseReason: Error | undefined
+    const winStdinErrTransport = new StdioMcpTransport({
+      config: createGithubConfig({ id: 'win-stdin-err', command: 'mock-mcp' }),
+      platform: 'win32',
+      spawnFn: () => {
+        const mock = createMockStdioChild(51515, () => {})
+        stdinRef = mock.stdin
+        return mock.child
+      },
+      taskkillSpawnFn: (command, args) => {
+        stdinErrTaskkills.push({ command, args: [...args] })
+        const killer = new EventEmitter() as ChildProcess
+        Object.assign(killer, { unref: () => killer })
+        queueMicrotask(() => killer.emit('exit', 0, null))
+        return killer
+      },
+      logger: NOOP_LOGGER,
+    })
+    winStdinErrTransport.onClose((reason) => {
+      stdinCloseReason = reason
+    })
+    await winStdinErrTransport.connect()
+    stdinRef.emit('error', new Error('EPIPE broken pipe'))
+    expect(winStdinErrTransport.isConnected).toBe(false)
+    expect(stdinCloseReason?.message).toContain('EPIPE broken pipe')
+    expect(stdinErrTaskkills).toEqual([
+      { command: 'taskkill', args: ['/PID', '51515', '/T', '/F'] },
+    ])
+
+    // 3) child.stdin error on POSIX actively signals child termination (SIGTERM).
+    const posixKillSignals: Array<NodeJS.Signals | number | undefined> = []
+    let posixStdin!: PassThrough
+    const posixStdinErrTransport = new StdioMcpTransport({
+      config: createGithubConfig({ id: 'posix-stdin-err', command: 'mock-mcp' }),
+      platform: 'linux',
+      spawnFn: () => {
+        const mock = createMockStdioChild(0, (sig) => posixKillSignals.push(sig))
+        Object.assign(mock.child, { pid: undefined })
+        posixStdin = mock.stdin
+        return mock.child
+      },
+      logger: NOOP_LOGGER,
+    })
+    await posixStdinErrTransport.connect()
+    posixStdin.emit('error', new Error('EPIPE posix'))
+    expect(posixStdinErrTransport.isConnected).toBe(false)
+    expect(posixKillSignals).toEqual(['SIGTERM'])
+  })
 })
 
 describe('HttpMcpTransport Streamable HTTP JSON/SSE, session ID, and SSRF defenses', () => {
@@ -994,6 +1138,92 @@ describe('HttpMcpTransport Streamable HTTP JSON/SSE, session ID, and SSRF defens
       code: McpErrorCode.TOOL_CALL_FAILED,
     })
   })
+
+  it('strips custom credential headers like x-api-key on cross-origin 302 redirects and blocks obfuscated IPs via kernel L0 SSRF', async () => {
+    const capturedByUrl = new Map<string, Record<string, string>>()
+
+    const transport = new HttpMcpTransport({
+      config: createGithubConfig({
+        id: 'cross-origin-redirect',
+        transport: McpTransportType.STREAMABLE_HTTP,
+        url: 'https://mcp.example.com/v1',
+        headers: {
+          'x-api-key': 'sk-secret-api-key',
+          'x-auth-token': 'tok-custom-secret',
+          'x-custom-secret': 'do-not-leak',
+          cookie: 'session=topsecret',
+          'user-agent': 'elysia-mcp-test/1.0',
+          'last-event-id': 'evt-99',
+        },
+      }),
+      resolveHeaders: () => ({ authorization: 'Bearer super-secret-token' }),
+      fetchFn: async (url, init) => {
+        const headers = (init.headers ?? {}) as Record<string, string>
+        capturedByUrl.set(url, { ...headers })
+        if (url === 'https://mcp.example.com/v1') {
+          return new Response(null, {
+            status: HTTP_STATUS_MOVED,
+            headers: { location: 'https://cdn.other-origin.example/mcp' },
+          })
+        }
+        const payload = JSON.parse(String(init.body ?? '{}')) as {
+          readonly id?: number
+          readonly method: string
+        }
+        if (payload.method === McpMethod.INITIALIZED_NOTIFICATION) {
+          return new Response(null, { status: HTTP_STATUS_ACCEPTED })
+        }
+        return new Response(
+          JSON.stringify({
+            jsonrpc: '2.0',
+            id: payload.id,
+            result: { protocolVersion: '2025-03-26' },
+          }),
+          { status: HTTP_STATUS_OK, headers: { 'content-type': 'application/json' } },
+        )
+      },
+      dnsLookup: async () => PUBLIC_IPV4_RECORD,
+    })
+
+    await transport.connect()
+
+    const initialHeaders = capturedByUrl.get('https://mcp.example.com/v1') ?? {}
+    expect(initialHeaders['x-api-key']).toBe('sk-secret-api-key')
+    expect(initialHeaders.authorization).toBe('Bearer super-secret-token')
+
+    const redirectedHeaders = capturedByUrl.get('https://cdn.other-origin.example/mcp') ?? {}
+    const redirectedKeysLower = new Set(Object.keys(redirectedHeaders).map((k) => k.toLowerCase()))
+    expect(redirectedKeysLower.has('x-api-key')).toBe(false)
+    expect(redirectedKeysLower.has('x-auth-token')).toBe(false)
+    expect(redirectedKeysLower.has('x-custom-secret')).toBe(false)
+    expect(redirectedKeysLower.has('authorization')).toBe(false)
+    expect(redirectedKeysLower.has('cookie')).toBe(false)
+    expect(redirectedKeysLower.has('mcp-session-id')).toBe(false)
+    expect(redirectedHeaders.accept).toBe('application/json, text/event-stream')
+    expect(redirectedHeaders['content-type']).toBe('application/json')
+    expect(redirectedHeaders['mcp-protocol-version']).toBe('2025-03-26')
+    expect(redirectedHeaders['user-agent']).toBe('elysia-mcp-test/1.0')
+    expect(redirectedHeaders['last-event-id']).toBe('evt-99')
+
+    // Verify kernel L0 SSRF guard blocks deformed IPv4 and .home.arpa hostnames too.
+    for (const ssrfUrl of ['http://0x7f000001/mcp', 'http://router.home.arpa/mcp']) {
+      const blocked = new HttpMcpTransport({
+        config: createGithubConfig({
+          id: 'ssrf-l0',
+          transport: McpTransportType.STREAMABLE_HTTP,
+          url: ssrfUrl,
+        }),
+        fetchFn: async () => {
+          throw new Error('must never fetch SSRF target')
+        },
+        dnsLookup: async () => PUBLIC_IPV4_RECORD,
+      })
+      await expect(blocked.connect()).rejects.toMatchObject({
+        code: McpErrorCode.SSRF_BLOCKED,
+        httpStatus: HTTP_STATUS_FORBIDDEN,
+      })
+    }
+  })
 })
 
 describe('McpManager workspace pooling, turn-boundary refresh, reconnect backoff, and ctx.effect', () => {
@@ -1120,6 +1350,58 @@ describe('McpManager workspace pooling, turn-boundary refresh, reconnect backoff
     releaseTurn2()
     expect(registry.size).toBe(GEN_2_TOOL_COUNT)
     expect(manager.listServers()[0]?.generation).toBe(2)
+  })
+
+  it('defers reloadServer commit until active turn ends and commits immediately when idle', async () => {
+    const registry = createToolRegistry()
+    const mockTransport = new MockMcpTransport('github', createValidDescriptors())
+
+    const manager = await createMcpManager({
+      config: { servers: [createGithubConfig({ id: 'github' })] },
+      toolRegistry: registry,
+      transportFactory: () => mockTransport,
+      logger: NOOP_LOGGER,
+    })
+    cleanupCallbacks.push(() => manager.shutdownAll())
+
+    expect(registry.size).toBe(GEN_1_TOOL_COUNT)
+    expect(manager.listServers()[0]?.generation).toBe(1)
+
+    // 1) Active turn: reloadServer stages Gen 2 in pendingStaged without mutating ToolRegistry.
+    const releaseTurn = manager.beginTurn()
+    mockTransport.descriptors = [
+      ...createValidDescriptors(),
+      { name: 'merge_pr', description: 'Merge PR', inputSchema: { type: 'object' } },
+    ]
+    const deferredSwap = await manager.reloadServer('github')
+    expect(deferredSwap.ok).toBe(true)
+    expect(manager.hasPendingSwap('github')).toBe(true)
+    expect(registry.size).toBe(GEN_1_TOOL_COUNT)
+    expect(registry.has('mcp__github__merge_pr')).toBe(false)
+    expect(manager.listServers()[0]?.generation).toBe(1)
+
+    // Invalid schema reload mid-turn rolls back without discarding valid pendingStaged or Gen 1.
+    mockTransport.descriptors = [{ name: 'bad_schema', inputSchema: { type: 'string' } }]
+    const failedReload = await manager.reloadServer('github')
+    expect(failedReload.ok).toBe(false)
+    expect(manager.hasPendingSwap('github')).toBe(true)
+    expect(registry.size).toBe(GEN_1_TOOL_COUNT)
+
+    // Releasing the active turn commits the staged Gen 2 atomically at the turn boundary.
+    releaseTurn()
+    expect(manager.hasPendingSwap('github')).toBe(false)
+    expect(registry.size).toBe(GEN_2_TOOL_COUNT)
+    expect(registry.has('mcp__github__merge_pr')).toBe(true)
+    expect(manager.listServers()[0]?.generation).toBe(2)
+
+    // 2) Idle (no active turn): reloadServer commits Gen 3 immediately.
+    mockTransport.descriptors = createValidDescriptors()
+    const immediateSwap = await manager.reloadServer('github')
+    expect(immediateSwap.ok).toBe(true)
+    expect(manager.hasPendingSwap('github')).toBe(false)
+    expect(registry.size).toBe(GEN_1_TOOL_COUNT)
+    expect(registry.has('mcp__github__merge_pr')).toBe(false)
+    expect(manager.listServers()[0]?.generation).toBe(3)
   })
 
   it('reconnects with exponential backoff and enters degraded state after exceeding maxReconnectAttempts', async () => {

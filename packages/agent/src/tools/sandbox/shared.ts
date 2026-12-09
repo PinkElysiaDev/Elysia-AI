@@ -1,5 +1,6 @@
 import { type ChildProcess, spawn } from 'node:child_process'
 import fs from 'node:fs/promises'
+import os from 'node:os'
 import path from 'node:path'
 import { ElysiaError, ErrorDomain } from '@elysia-ai/kernel'
 import {
@@ -17,6 +18,14 @@ import {
 
 /** Default sensitive host paths blocked inside every sandbox tier. */
 export const DEFAULT_SANDBOX_DENIED_PATHS: readonly string[] = Object.freeze([
+  '~/.ssh',
+  '~/.aws',
+  '~/.gnupg',
+  '~/.kube',
+  '~/.docker',
+  '~/.npmrc',
+  '~/.netrc',
+  '~/.git-credentials',
   'data/secrets.json',
   'data/webui-auth.json',
 ])
@@ -77,6 +86,11 @@ const CARRIAGE_RETURN_CHAR = '\r'
 const NEWLINE_CHAR = '\n'
 const COLON_CHAR = ':'
 const PARENT_SEGMENT = '..'
+const TILDE_CHAR = '~'
+const TILDE_POSIX_PREFIX = '~/'
+const TILDE_WIN32_PREFIX = '~\\'
+const FALLBACK_POSIX_HOME_DIR = '/home/user'
+const FALLBACK_WINDOWS_HOME_DIR = 'C:\\Users\\default'
 const WINDOWS_PLATFORM: NodeJS.Platform = 'win32'
 const ABORT_EVENT_NAME = 'abort' as const
 const SIGTERM_SIGNAL: NodeJS.Signals = 'SIGTERM'
@@ -402,6 +416,55 @@ export async function resolvePathThroughDeepestAncestor(
   }
 }
 
+function resolveSandboxHomeDir(platform: NodeJS.Platform): string {
+  const pathMod = getSandboxPathModule(platform)
+  if (platform === process.platform) {
+    const hostHome = os.homedir()
+    if (hostHome.length > 0 && pathMod.isAbsolute(hostHome)) {
+      return hostHome
+    }
+  }
+  if (platform === WINDOWS_PLATFORM) {
+    const envProfile = process.env.USERPROFILE?.trim()
+    return envProfile && path.win32.isAbsolute(envProfile) ? envProfile : FALLBACK_WINDOWS_HOME_DIR
+  }
+  const envHome = process.env.HOME?.trim()
+  return envHome && path.posix.isAbsolute(envHome) ? envHome : FALLBACK_POSIX_HOME_DIR
+}
+
+function expandDeniedHomePath(trimmed: string, platform: NodeJS.Platform): string {
+  if (trimmed === TILDE_CHAR) {
+    return resolveSandboxHomeDir(platform)
+  }
+  if (trimmed.startsWith(TILDE_POSIX_PREFIX) || trimmed.startsWith(TILDE_WIN32_PREFIX)) {
+    const pathMod = getSandboxPathModule(platform)
+    const relativePart = trimmed.slice(TILDE_POSIX_PREFIX.length)
+    return pathMod.join(resolveSandboxHomeDir(platform), relativePart)
+  }
+  return trimmed
+}
+
+function isFilesystemRootPath(targetPath: string, platform: NodeJS.Platform): boolean {
+  const pathMod = getSandboxPathModule(platform)
+  const normalized = pathMod.normalize(targetPath)
+  const parsedRoot = pathMod.parse(normalized).root
+  if (parsedRoot.length === 0) return false
+  return normalized === pathMod.normalize(parsedRoot)
+}
+
+function assertWorkspaceRootNotFilesystemRoot(
+  rawWorkspaceRoot: string,
+  candidatePath: string,
+  platform: NodeJS.Platform,
+): void {
+  if (!isFilesystemRootPath(candidatePath, platform)) return
+  throw createSandboxError(
+    SandboxErrorCode.PATH_VIOLATION,
+    `Sandbox workspaceRoot must not be filesystem root "${candidatePath}"`,
+    { details: { workspaceRoot: rawWorkspaceRoot, resolvedWorkspaceRoot: candidatePath } },
+  )
+}
+
 async function resolveDeniedPathList(
   deniedPaths: readonly string[],
   resolvedWorkspaceRoot: string,
@@ -414,10 +477,11 @@ async function resolveDeniedPathList(
   for (const rawDenied of deniedPaths) {
     const trimmed = rawDenied.trim()
     if (trimmed.length === 0) continue
-    assertSafeRawPath(trimmed, 'deniedPath', platform)
-    const logical = pathMod.isAbsolute(trimmed)
-      ? pathMod.normalize(trimmed)
-      : pathMod.resolve(resolvedWorkspaceRoot, trimmed)
+    const expanded = expandDeniedHomePath(trimmed, platform)
+    assertSafeRawPath(expanded, 'deniedPath', platform)
+    const logical = pathMod.isAbsolute(expanded)
+      ? pathMod.normalize(expanded)
+      : pathMod.resolve(resolvedWorkspaceRoot, expanded)
     resolvedSet.add(logical)
     try {
       const canonical = await resolvePathThroughDeepestAncestor(logical, fsAdapter, platform)
@@ -484,12 +548,14 @@ export async function resolveValidatedSandboxPaths(params: {
   const pathMod = getSandboxPathModule(platform)
   assertSafeRawPath(workspaceRoot, 'workspaceRoot', platform)
   assertSafeRawPath(cwd, 'cwd', platform)
+  assertWorkspaceRootNotFilesystemRoot(workspaceRoot, workspaceRoot.trim(), platform)
 
   const resolvedWorkspaceRoot = await resolveCanonicalPathOrThrow(
     workspaceRoot,
     'workspaceRoot',
     fsAdapter,
   )
+  assertWorkspaceRootNotFilesystemRoot(workspaceRoot, resolvedWorkspaceRoot, platform)
   const candidateCwd = pathMod.isAbsolute(cwd)
     ? pathMod.normalize(cwd)
     : pathMod.resolve(resolvedWorkspaceRoot, cwd)

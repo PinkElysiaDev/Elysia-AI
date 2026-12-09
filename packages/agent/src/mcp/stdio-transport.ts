@@ -30,7 +30,12 @@ const MAX_STDIO_LINE_BUFFER_BYTES = 4_194_304
 const MAX_STDERR_LOG_CHARS = 512
 const MAX_LIST_TOOLS_PAGES = 32
 const FORCE_KILL_SETTLE_TIMEOUT_MS = 1_000
+const CLEAN_EXIT_CODE = 0
 const WINDOWS_PLATFORM = 'win32'
+const TASKKILL_BINARY = 'taskkill'
+const TASKKILL_PID_FLAG = '/PID'
+const TASKKILL_TREE_FLAG = '/T'
+const TASKKILL_FORCE_FLAG = '/F'
 const NUL_CHAR = '\0'
 const NEWLINE_CHAR = '\n'
 const ABORT_EVENT_NAME = 'abort' as const
@@ -99,7 +104,21 @@ export interface StdioMcpTransportOptions {
   readonly logger?: McpLogger
   /** Optional injectable spawn function replacing `node:child_process.spawn`. */
   readonly spawnFn?: StdioSpawnFn
+  /** Optional OS platform override for deterministic cross-platform cleanup tests. */
+  readonly platform?: NodeJS.Platform
+  /** Optional injectable `taskkill` spawn factory for deterministic Win32 process-tree cleanup tests. */
+  readonly taskkillSpawnFn?: (
+    command: string,
+    args: readonly string[],
+    options: {
+      readonly stdio: 'ignore'
+      readonly shell: false
+      readonly windowsHide: true
+    },
+  ) => ChildProcess
 }
+
+type TaskkillSpawnFn = NonNullable<StdioMcpTransportOptions['taskkillSpawnFn']>
 
 interface PendingRpcRequest {
   readonly method: string
@@ -161,13 +180,62 @@ function defaultSpawnChild(
   })
 }
 
+function defaultTaskkillSpawn(
+  command: string,
+  args: readonly string[],
+  options: Parameters<TaskkillSpawnFn>[2],
+): ChildProcess {
+  return spawn(command, [...args], {
+    stdio: options.stdio,
+    shell: options.shell,
+    windowsHide: options.windowsHide,
+  })
+}
+
+function killDirectChildSafely(child: ChildProcess, signal: NodeJS.Signals): void {
+  if (child.exitCode !== null || child.signalCode !== null) return
+  try {
+    child.kill(signal)
+  } catch {
+    // Child exited concurrently.
+  }
+}
+
+function killWindowsProcessTree(child: ChildProcess, taskkillSpawnFn: TaskkillSpawnFn): void {
+  const pid = child.pid
+  if (pid === undefined || !Number.isInteger(pid) || pid <= 0) {
+    killDirectChildSafely(child, SIGKILL_SIGNAL)
+    return
+  }
+  try {
+    const killer = taskkillSpawnFn(
+      TASKKILL_BINARY,
+      [TASKKILL_PID_FLAG, String(pid), TASKKILL_TREE_FLAG, TASKKILL_FORCE_FLAG],
+      { stdio: 'ignore', shell: false, windowsHide: true },
+    )
+    killer.once('error', () => killDirectChildSafely(child, SIGKILL_SIGNAL))
+    killer.once('exit', (code) => {
+      if (code !== CLEAN_EXIT_CODE) killDirectChildSafely(child, SIGKILL_SIGNAL)
+    })
+    killer.unref?.()
+  } catch {
+    killDirectChildSafely(child, SIGKILL_SIGNAL)
+  }
+}
+
 function signalChildProcess(
   child: ChildProcess,
   signal: NodeJS.Signals,
   isDetached: boolean,
+  platform: NodeJS.Platform,
+  taskkillSpawnFn: TaskkillSpawnFn,
 ): void {
   if (child.exitCode !== null || child.signalCode !== null) return
-  if (isDetached && process.platform !== WINDOWS_PLATFORM && child.pid !== undefined) {
+  if (platform === WINDOWS_PLATFORM && signal === SIGKILL_SIGNAL) {
+    killWindowsProcessTree(child, taskkillSpawnFn)
+    return
+  }
+  if (isDetached && platform !== WINDOWS_PLATFORM && child.pid !== undefined) {
     try {
       process.kill(-child.pid, signal)
       return
@@ -175,11 +243,7 @@ function signalChildProcess(
       // Process group may already have exited; fall back to direct child signal.
     }
   }
-  try {
-    child.kill(signal)
-  } catch {
-    // Child exited concurrently.
-  }
+  killDirectChildSafely(child, signal)
 }
 
 function waitForChildExit(child: ChildProcess, timeoutMs: number): Promise<boolean> {
@@ -217,6 +281,8 @@ export class StdioMcpTransport implements McpTransport {
   readonly #baseEnv: Readonly<Record<string, string | undefined>>
   readonly #logger: McpLogger | undefined
   readonly #spawnFn: StdioSpawnFn
+  readonly #platform: NodeJS.Platform
+  readonly #taskkillSpawnFn: TaskkillSpawnFn
 
   #child: ChildProcess | null = null
   #isDetached = false
@@ -250,6 +316,8 @@ export class StdioMcpTransport implements McpTransport {
     this.#baseEnv = options.baseEnv ?? process.env
     this.#logger = options.logger
     this.#spawnFn = options.spawnFn ?? defaultSpawnChild
+    this.#platform = options.platform ?? process.platform
+    this.#taskkillSpawnFn = options.taskkillSpawnFn ?? defaultTaskkillSpawn
   }
 
   /** Whether the stdio child process is alive and initialized. */
@@ -270,7 +338,7 @@ export class StdioMcpTransport implements McpTransport {
     this.#isClosing = false
     this.#stdoutBuffer = ''
     const safeEnv = buildSafeStdioEnv(this.#baseEnv, this.#config.env, this.#envAllowlist)
-    this.#isDetached = process.platform !== WINDOWS_PLATFORM
+    this.#isDetached = this.#platform !== WINDOWS_PLATFORM
 
     const child = this.#spawnFn(this.#command, this.#config.args ?? [], {
       cwd: this.#config.cwd,
@@ -406,15 +474,36 @@ export class StdioMcpTransport implements McpTransport {
     } catch {
       // Stdin may already be destroyed.
     }
-    if (process.platform !== WINDOWS_PLATFORM) {
-      signalChildProcess(child, SIGTERM_SIGNAL, this.#isDetached)
+    if (this.#platform !== WINDOWS_PLATFORM) {
+      this.#signalChild(child, SIGTERM_SIGNAL)
     }
 
     const hasExitedGracefully = await waitForChildExit(child, graceMs)
     if (!hasExitedGracefully) {
-      signalChildProcess(child, SIGKILL_SIGNAL, this.#isDetached)
-      await waitForChildExit(child, FORCE_KILL_SETTLE_TIMEOUT_MS)
+      this.#signalChild(child, SIGKILL_SIGNAL)
+      const hasExitedAfterKill = await waitForChildExit(child, FORCE_KILL_SETTLE_TIMEOUT_MS)
+      if (!hasExitedAfterKill) {
+        killDirectChildSafely(child, SIGKILL_SIGNAL)
+      }
     }
+  }
+
+  #signalChild(child: ChildProcess, signal: NodeJS.Signals): void {
+    signalChildProcess(child, signal, this.#isDetached, this.#platform, this.#taskkillSpawnFn)
+  }
+
+  #terminateChildOnError(child: ChildProcess): void {
+    if (child.exitCode !== null || child.signalCode !== null) return
+    if (this.#platform === WINDOWS_PLATFORM) {
+      this.#signalChild(child, SIGKILL_SIGNAL)
+      return
+    }
+    this.#signalChild(child, SIGTERM_SIGNAL)
+    const escalateTimer = setTimeout(() => {
+      this.#signalChild(child, SIGKILL_SIGNAL)
+    }, FORCE_KILL_SETTLE_TIMEOUT_MS)
+    escalateTimer.unref?.()
+    child.once('exit', () => clearTimeout(escalateTimer))
   }
 
   #assertConnected(): void {
@@ -430,6 +519,7 @@ export class StdioMcpTransport implements McpTransport {
   #attachChildListeners(child: ChildProcess): void {
     child.stdin?.on('error', (error: Error) => {
       if (this.#isClosing) return
+      this.#terminateChildOnError(child)
       this.#handleUnexpectedExit(
         createMcpError(
           McpErrorCode.TRANSPORT_ERROR,
@@ -479,7 +569,7 @@ export class StdioMcpTransport implements McpTransport {
       this.#stdoutBuffer = ''
       const runawayChild = this.#child
       if (runawayChild) {
-        signalChildProcess(runawayChild, SIGKILL_SIGNAL, this.#isDetached)
+        this.#signalChild(runawayChild, SIGKILL_SIGNAL)
       }
       const overflowError = createMcpError(
         McpErrorCode.PROTOCOL_ERROR,

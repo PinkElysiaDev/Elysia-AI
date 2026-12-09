@@ -7,6 +7,8 @@ import {
   ContentBlockType,
   createSessionDbHandle,
   EventAppender,
+  SandboxBackendId,
+  SandboxMode,
 } from '@elysia-ai/agent'
 import {
   createSqliteConnection,
@@ -316,7 +318,116 @@ describe('elysia doctor Offline & Online Diagnostics', () => {
     expect(result.report.ok).toBe(true)
     const parsedJson = JSON.parse(output.stdout[0] ?? '{}') as DoctorReport
     expect(parsedJson.ok).toBe(true)
-    expect(parsedJson.items.every((item) => item.severity === DoctorSeverity.PASS)).toBe(true)
+    const sandboxItem = parsedJson.items.find((item) => item.id === 'host-sandbox')
+    expect(sandboxItem).toBeDefined()
+    expect(sandboxItem?.detail).toContain('backend=')
+    expect([DoctorSeverity.PASS, DoctorSeverity.WARN]).toContain(sandboxItem?.severity)
+    expect(
+      parsedJson.items
+        .filter((item) => item.id !== 'host-sandbox')
+        .every((item) => item.severity === DoctorSeverity.PASS),
+    ).toBe(true)
+  })
+
+  it('reports host sandbox availability and kernel isolation level in doctor output', async () => {
+    const workspace = await initMigratedWorkspace('doctor-sandbox-probe')
+    const rawConfig = await fs.readFile(workspace.configPath, 'utf8')
+    await fs.writeFile(
+      workspace.configPath,
+      rawConfig.replace('"webui": {\n    "enabled": true', '"webui": {\n    "enabled": false'),
+      'utf8',
+    )
+
+    // 1) Kernel-isolated backend (e.g. linux-bwrap) -> PASS.
+    const kernelResult = await runDoctorCommand({
+      configPath: workspace.configPath,
+      isJsonOutput: true,
+      nodeVersion: CURRENT_NODE_VERSION,
+      probeSandbox: async () => ({
+        backend: null,
+        probe: {
+          backendId: SandboxBackendId.LINUX_BWRAP,
+          platform: 'linux',
+          isAvailable: true,
+          hasKernelIsolation: true,
+          supportedModes: [SandboxMode.OFF, SandboxMode.READ_ONLY, SandboxMode.WORKSPACE_WRITE],
+          limitations: [],
+        },
+      }),
+      writeStdout: () => {},
+    })
+    const kernelItem = kernelResult.report.items.find((item) => item.id === 'host-sandbox')
+    expect(kernelItem?.severity).toBe(DoctorSeverity.PASS)
+    expect(kernelItem?.detail).toContain('linux-bwrap')
+    expect(kernelItem?.detail).toContain('内核级隔离')
+
+    // 2) Non-kernel guard backend (e.g. windows-guard) -> WARN with non-kernel explanation.
+    const winResult = await runDoctorCommand({
+      configPath: workspace.configPath,
+      isJsonOutput: true,
+      nodeVersion: CURRENT_NODE_VERSION,
+      platform: WINDOWS_PLATFORM,
+      writeStdout: () => {},
+    })
+    const winItem = winResult.report.items.find((item) => item.id === 'host-sandbox')
+    expect(winResult.exitCode).toBe(ExitCode.OK)
+    expect(winItem?.severity).toBe(DoctorSeverity.WARN)
+    expect(winItem?.detail).toContain('windows-guard')
+    expect(winItem?.detail).toContain('无内核隔离')
+    expect(winItem?.suggestion).toContain('人工审批')
+
+    // 3) Unavailable sandbox when sandbox mode is active -> FAIL (exit 1); when off -> WARN (exit 0).
+    const unavailableProbe = async () => ({
+      backend: null,
+      probe: {
+        backendId: SandboxBackendId.LINUX_BWRAP,
+        platform: 'linux' as const,
+        isAvailable: false,
+        hasKernelIsolation: false,
+        supportedModes: [],
+        limitations: [],
+        reason: 'unprivileged userns disabled',
+      },
+    })
+    const unavailOff = await runDoctorCommand({
+      configPath: workspace.configPath,
+      isJsonOutput: true,
+      nodeVersion: CURRENT_NODE_VERSION,
+      probeSandbox: unavailableProbe,
+      writeStdout: () => {},
+    })
+    expect(unavailOff.exitCode).toBe(ExitCode.OK)
+    const unavailOffItem = unavailOff.report.items.find((item) => item.id === 'host-sandbox')
+    expect(unavailOffItem?.severity).toBe(DoctorSeverity.WARN)
+    expect(unavailOffItem?.detail).toContain('unprivileged userns disabled')
+
+    const activeSandboxConfigPath = path.join(workspace.deployDir, 'elysia-sandbox.config.json')
+    await fs.writeFile(
+      activeSandboxConfigPath,
+      JSON.stringify(
+        {
+          schemaVersion: 1,
+          database: { dialect: 'sqlite', url: 'file:./data/elysia.db' },
+          webui: { enabled: false },
+          agent: { toolsSecurity: { sandbox: { mode: 'read-only' } } },
+        },
+        null,
+        JSON_INDENT_SPACES,
+      ),
+      'utf8',
+    )
+    const unavailRequired = await runDoctorCommand({
+      configPath: activeSandboxConfigPath,
+      isJsonOutput: true,
+      nodeVersion: CURRENT_NODE_VERSION,
+      probeSandbox: unavailableProbe,
+      writeStdout: () => {},
+    })
+    expect(unavailRequired.exitCode).toBe(ExitCode.FATAL_STARTUP)
+    const unavailRequiredItem = unavailRequired.report.items.find(
+      (item) => item.id === 'host-sandbox',
+    )
+    expect(unavailRequiredItem?.severity).toBe(DoctorSeverity.FAIL)
   })
 
   it('reports fail items and exits 1 on low Node version, plaintext secrets, port conflict, and corrupt SQLite', async () => {

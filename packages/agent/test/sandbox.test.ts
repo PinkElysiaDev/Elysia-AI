@@ -35,16 +35,20 @@ import {
   type FiveGateToolPipelineOptions,
 } from '../src/tools/pipeline.ts'
 import {
+  assertWindowsCommandAllowed,
   buildBwrapArgs,
   buildSanitizedSandboxEnv,
   buildSeatbeltProfile,
   createSandboxBackend,
+  DEFAULT_SANDBOX_DENIED_PATHS,
   DisabledSandboxBackend,
   escapeSeatbeltString,
   LinuxBwrapSandboxBackend,
   MacosSeatbeltSandboxBackend,
+  normalizeWindowsCommandName,
   probeHostSandbox,
   probeSandboxBinary,
+  resolveValidatedSandboxPaths,
   type SandboxBackend,
   SandboxBackendId,
   SandboxErrorCode,
@@ -595,7 +599,7 @@ function createLinuxBwrapFixture(stdout: string): {
 }
 
 describe('Linux Bubblewrap (bwrap) Sandbox Backend', () => {
-  it('enforces read-only root, --unshare-all, --die-with-parent, env scrub, and symlink escape block', async () => {
+  it('enforces minimal read-only mounts without --ro-bind / /, --unshare-all, --die-with-parent, env scrub, and symlink escape block', async () => {
     const { recorder, backend } = createLinuxBwrapFixture('ok')
     const roResult = await backend.exec({
       command: 'cat',
@@ -615,8 +619,28 @@ describe('Linux Bubblewrap (bwrap) Sandbox Backend', () => {
       expect.arrayContaining(['--unshare-all', '--unshare-net', '--die-with-parent', '--clearenv']),
     )
     const joined = roCall?.args.join(' ') ?? ''
-    expect(joined).toContain('--ro-bind / /')
-    expect(joined).toContain('--ro-bind /dev/null /etc/shadow')
+    expect(joined).not.toContain('--ro-bind / /')
+    for (const expectedMount of [
+      '--ro-bind-try /usr /usr',
+      '--ro-bind-try /lib /lib',
+      '--ro-bind-try /lib64 /lib64',
+      '--ro-bind-try /bin /bin',
+      '--ro-bind-try /sbin /sbin',
+      '--ro-bind-try /etc/resolv.conf /etc/resolv.conf',
+      '--ro-bind-try /etc/ssl /etc/ssl',
+      '--dev /dev',
+      '--proc /proc',
+      '--tmpfs /tmp',
+      '--tmpfs /home',
+      `--ro-bind ${VIRTUAL_POSIX_WORKSPACE} ${VIRTUAL_POSIX_WORKSPACE}`,
+      '--ro-bind /dev/null /etc/shadow',
+    ]) {
+      expect(joined).toContain(expectedMount)
+    }
+    expect(joined).toMatch(/--tmpfs [^\s]+\/\.ssh/)
+    expect(joined).toMatch(/--tmpfs [^\s]+\/\.aws/)
+    expect(joined).toMatch(/--ro-bind \/dev\/null [^\s]+\/\.npmrc/)
+    expect(joined).toContain(`--ro-bind /dev/null ${VIRTUAL_POSIX_WORKSPACE}/data/secrets.json`)
     for (const forbidden of ['--bind', 'OPENAI_API_KEY', 'LD_PRELOAD']) {
       expect(roCall?.args).not.toContain(forbidden)
     }
@@ -681,6 +705,105 @@ describe('Linux Bubblewrap (bwrap) Sandbox Backend', () => {
         signal: new AbortController().signal,
       }),
     ).rejects.toMatchObject({ code: SandboxErrorCode.UNAVAILABLE })
+  })
+
+  it('rejects filesystem root workspaceRoot, runs real userns probe, caches probe result, and masks dirs vs files', async () => {
+    const recorder = createMockSpawnRecorder({ stdout: 'ok' })
+    const fsAdapter = createVirtualFsAdapter(
+      {
+        '/': '/',
+        [VIRTUAL_POSIX_WORKSPACE]: VIRTUAL_POSIX_WORKSPACE,
+      },
+      'linux',
+    )
+    const probeInvocations: Array<{ readonly binary: string; readonly args: readonly string[] }> =
+      []
+    const backend = new LinuxBwrapSandboxBackend({
+      platform: 'linux',
+      workspaceRoot: VIRTUAL_POSIX_WORKSPACE,
+      probeBinary: async (binary, args) => {
+        probeInvocations.push({ binary, args: [...args] })
+        return { isFound: true, binaryPath: `/usr/bin/${binary}` }
+      },
+      spawnFn: recorder.spawnFn,
+      fsAdapter,
+    })
+
+    // Repeated probe(), isAvailable(), and exec() calls must hit probeBinary only once (cached).
+    expect(await backend.isAvailable()).toBe(true)
+    const firstProbe = await backend.probe()
+    const secondProbe = await backend.probe()
+    expect(firstProbe).toBe(secondProbe)
+    await backend.exec({
+      command: 'echo',
+      args: ['one'],
+      cwd: VIRTUAL_POSIX_WORKSPACE,
+      mode: SandboxMode.READ_ONLY,
+      signal: new AbortController().signal,
+    })
+    await backend.exec({
+      command: 'echo',
+      args: ['two'],
+      cwd: VIRTUAL_POSIX_WORKSPACE,
+      mode: SandboxMode.READ_ONLY,
+      signal: new AbortController().signal,
+    })
+    expect(probeInvocations).toHaveLength(1)
+    expect(probeInvocations[0]?.args).toContain('--unshare-user')
+    expect(probeInvocations[0]?.args.slice(-2)).toEqual(['--', '/bin/true'])
+
+    // Reject POSIX '/' and Windows 'C:\' filesystem roots as workspaceRoot.
+    await expect(
+      backend.exec({
+        command: 'ls',
+        args: [],
+        workspaceRoot: '/',
+        cwd: '/',
+        mode: SandboxMode.READ_ONLY,
+        signal: new AbortController().signal,
+      }),
+    ).rejects.toMatchObject({ code: SandboxErrorCode.PATH_VIOLATION })
+
+    await expect(
+      resolveValidatedSandboxPaths({
+        workspaceRoot: 'C:\\',
+        cwd: 'C:\\',
+        deniedPaths: [],
+        fsAdapter: createVirtualFsAdapter({ 'C:\\': 'C:\\' }, WINDOWS_PLATFORM),
+        platform: WINDOWS_PLATFORM,
+      }),
+    ).rejects.toMatchObject({ code: SandboxErrorCode.PATH_VIOLATION })
+
+    // Verify expanded DEFAULT_SANDBOX_DENIED_PATHS and directory vs file bwrap mount masking.
+    for (const expectedEntry of [
+      '~/.ssh',
+      '~/.aws',
+      '~/.gnupg',
+      '~/.kube',
+      '~/.docker',
+      '~/.npmrc',
+      '~/.netrc',
+      '~/.git-credentials',
+      'data/secrets.json',
+      'data/webui-auth.json',
+    ]) {
+      expect(DEFAULT_SANDBOX_DENIED_PATHS).toContain(expectedEntry)
+    }
+    const bwrapArgs = buildBwrapArgs({
+      mode: SandboxMode.WORKSPACE_WRITE,
+      workspaceRoot: VIRTUAL_POSIX_WORKSPACE,
+      cwd: VIRTUAL_POSIX_WORKSPACE,
+      command: 'node',
+      args: ['index.js'],
+      sanitizedEnv: { PATH: '/usr/bin' },
+      isNetworkAllowed: false,
+      deniedPaths: ['/home/alice/.ssh', '/home/alice/.npmrc', '/srv/ws/private-dir/'],
+    })
+    const bwrapCmd = bwrapArgs.join(' ')
+    expect(bwrapCmd).not.toContain('--ro-bind / /')
+    expect(bwrapCmd).toContain('--tmpfs /home/alice/.ssh')
+    expect(bwrapCmd).toContain('--tmpfs /srv/ws/private-dir')
+    expect(bwrapCmd).toContain('--ro-bind /dev/null /home/alice/.npmrc')
   })
 })
 
@@ -798,7 +921,7 @@ describe('Windows Guard Sandbox Backend', () => {
     for (const badArg of blockedPathArgs) {
       await expect(
         backend.exec({
-          command: process.execPath,
+          command: 'node',
           args: [badArg],
           cwd: workspaceDir,
           mode: SandboxMode.WORKSPACE_WRITE,
@@ -808,17 +931,17 @@ describe('Windows Guard Sandbox Backend', () => {
     }
   })
 
-  it('executes safe workspace Node script on Windows while stripping host secrets from env', async () => {
+  it('executes safe workspace Node script on Windows in workspace-write while stripping host secrets from env', async () => {
     const { workspaceDir } = await createTempWindowsJunctionFixture()
     const backend = new WindowsGuardSandboxBackend({
       platform: WINDOWS_PLATFORM,
       workspaceRoot: workspaceDir,
     })
     const okResult = await backend.exec({
-      command: process.execPath,
+      command: 'node',
       args: ['hello.mjs'],
       cwd: workspaceDir,
-      mode: SandboxMode.READ_ONLY,
+      mode: SandboxMode.WORKSPACE_WRITE,
       env: {
         PATH: process.env.PATH,
         SYSTEMROOT: process.env.SYSTEMROOT,
@@ -961,6 +1084,172 @@ describe('Windows Guard Sandbox Backend', () => {
     ).rejects.toMatchObject({ code: SandboxErrorCode.PATH_VIOLATION })
     expect(touchedRealpaths.some((p) => p.includes('attacker.invalid'))).toBe(false)
     expect(recorder.calls).toHaveLength(0)
+  })
+
+  it('blocks trailing-dot bypasses, read-only script runtimes, workspace-write shells/env/tilde/command escapes, while allowing node -e and /flag switches', async () => {
+    // 1) Trailing-dot & extended executable extension normalization (A4-H1).
+    expect(normalizeWindowsCommandName('cmd.')).toBe('cmd')
+    expect(normalizeWindowsCommandName('powershell.exe.. ')).toBe('powershell')
+    expect(normalizeWindowsCommandName('C:\\Windows\\System32\\REG.EXE.')).toBe('reg')
+    expect(normalizeWindowsCommandName('dropper.vbs.')).toBe('dropper')
+    expect(normalizeWindowsCommandName('script.js.pif.')).toBe('script')
+    expect(normalizeWindowsCommandName('mmc.msc.')).toBe('mmc')
+
+    const recorder = createMockSpawnRecorder({ stdout: 'ok' })
+    const fsAdapter = createVirtualFsAdapter(
+      {
+        [VIRTUAL_WIN_WORKSPACE]: VIRTUAL_WIN_WORKSPACE,
+        [`${VIRTUAL_WIN_WORKSPACE}\\scripts`]: `${VIRTUAL_WIN_WORKSPACE}\\scripts`,
+        [`${VIRTUAL_WIN_WORKSPACE}\\escape`]: VIRTUAL_WIN_OUTSIDE,
+      },
+      WINDOWS_PLATFORM,
+    )
+    const backend = new WindowsGuardSandboxBackend({
+      platform: WINDOWS_PLATFORM,
+      workspaceRoot: VIRTUAL_WIN_WORKSPACE,
+      spawnFn: recorder.spawnFn,
+      fsAdapter,
+    })
+
+    // 2) Trailing-dot shell/privileged bypasses blocked in both modes.
+    for (const bypassCmd of ['cmd.', 'powershell.', 'reg.', 'pwsh.exe.', 'cscript.vbs.']) {
+      await expect(
+        backend.exec({
+          command: bypassCmd,
+          args: [],
+          cwd: VIRTUAL_WIN_WORKSPACE,
+          mode: SandboxMode.WORKSPACE_WRITE,
+          signal: new AbortController().signal,
+        }),
+      ).rejects.toMatchObject({ code: SandboxErrorCode.POLICY_VIOLATION })
+    }
+
+    // 3) read-only blocks all script runtimes (A4-C1) and non-allowlisted commands, plus rg --pre.
+    for (const runtimeCmd of [
+      'node',
+      'python',
+      'python3',
+      'py',
+      'perl',
+      'ruby',
+      'php',
+      'lua',
+      'deno',
+      'bun',
+      'npx',
+      'bunx',
+      'tsx',
+      'ts-node',
+      'unknown-binary',
+    ]) {
+      await expect(
+        backend.exec({
+          command: runtimeCmd,
+          args: ['-v'],
+          cwd: VIRTUAL_WIN_WORKSPACE,
+          mode: SandboxMode.READ_ONLY,
+          signal: new AbortController().signal,
+        }),
+      ).rejects.toMatchObject({ code: SandboxErrorCode.POLICY_VIOLATION })
+    }
+    await expect(
+      backend.exec({
+        command: 'rg',
+        args: ['--pre', 'evil', 'pattern'],
+        cwd: VIRTUAL_WIN_WORKSPACE,
+        mode: SandboxMode.READ_ONLY,
+        signal: new AbortController().signal,
+      }),
+    ).rejects.toMatchObject({ code: SandboxErrorCode.POLICY_VIOLATION })
+
+    // 4) workspace-write blocks shell interpreters, npx/bunx without network, unexpanded env/tilde, and escaping command paths (A4-C2, A4-H2).
+    for (const shellCmd of ['cmd', 'powershell', 'pwsh', 'bash', 'sh', 'wsl', 'npx', 'bunx']) {
+      await expect(
+        backend.exec({
+          command: shellCmd,
+          args: ['--version'],
+          cwd: VIRTUAL_WIN_WORKSPACE,
+          mode: SandboxMode.WORKSPACE_WRITE,
+          signal: new AbortController().signal,
+        }),
+      ).rejects.toMatchObject({ code: SandboxErrorCode.POLICY_VIOLATION })
+    }
+    for (const badEnvOrTildeArg of [
+      '$env:USERPROFILE',
+      `${'$'}{env:APPDATA}\\secret`,
+      '%USERPROFILE%\\.ssh\\id_rsa',
+      '~',
+      '~/.ssh/id_rsa',
+      '~\\.aws\\credentials',
+      '--config=~/.npmrc',
+    ]) {
+      await expect(
+        backend.exec({
+          command: 'node',
+          args: [badEnvOrTildeArg],
+          cwd: VIRTUAL_WIN_WORKSPACE,
+          mode: SandboxMode.WORKSPACE_WRITE,
+          signal: new AbortController().signal,
+        }),
+      ).rejects.toMatchObject({ code: SandboxErrorCode.PATH_VIOLATION })
+    }
+    for (const escapingCmd of [
+      '..\\outside\\evil.exe',
+      'C:\\secret-host\\evil.exe',
+      'escape\\tool.exe',
+      '~/evil.exe',
+      '%TEMP%\\evil.exe',
+    ]) {
+      await expect(
+        backend.exec({
+          command: escapingCmd,
+          args: [],
+          cwd: VIRTUAL_WIN_WORKSPACE,
+          mode: SandboxMode.WORKSPACE_WRITE,
+          signal: new AbortController().signal,
+        }),
+      ).rejects.toMatchObject({ code: SandboxErrorCode.PATH_VIOLATION })
+    }
+    expect(recorder.calls).toHaveLength(0)
+
+    // 5) Positive cases: node -e allowed in workspace-write, /flag switches and rg -e allowed in read-only.
+    expect(() =>
+      assertWindowsCommandAllowed({
+        command: 'node',
+        args: ['-e', 'console.log(1)'],
+        mode: SandboxMode.WORKSPACE_WRITE,
+        isNetworkAllowed: false,
+      }),
+    ).not.toThrow()
+    await backend.exec({
+      command: 'node',
+      args: ['-e', 'console.log(1)'],
+      cwd: VIRTUAL_WIN_WORKSPACE,
+      mode: SandboxMode.WORKSPACE_WRITE,
+      signal: new AbortController().signal,
+    })
+    await backend.exec({
+      command: 'findstr',
+      args: ['/i', '/n', 'pattern', 'README.md'],
+      cwd: VIRTUAL_WIN_WORKSPACE,
+      mode: SandboxMode.READ_ONLY,
+      signal: new AbortController().signal,
+    })
+    await backend.exec({
+      command: 'rg',
+      args: ['-e', 'TODO', 'README.md'],
+      cwd: VIRTUAL_WIN_WORKSPACE,
+      mode: SandboxMode.READ_ONLY,
+      signal: new AbortController().signal,
+    })
+    await backend.exec({
+      command: '.\\scripts\\helper.exe',
+      args: ['/?'],
+      cwd: VIRTUAL_WIN_WORKSPACE,
+      mode: SandboxMode.WORKSPACE_WRITE,
+      signal: new AbortController().signal,
+    })
+    expect(recorder.calls).toHaveLength(4)
   })
 })
 
@@ -1235,5 +1524,89 @@ describe('FiveGateToolPipeline Sandbox Fail-Closed & Justification Escalation Fl
     )
     expect(disabledItem.result.errorCode).toBe(SandboxErrorCode.APPROVAL_DENIED)
     expect(execCount).toBe(0)
+  })
+
+  it('tightens G2 baseline to REQUIRE_APPROVAL when sandbox is enabled on a non-kernel backend (R07)', async () => {
+    const winGuardBackend = new WindowsGuardSandboxBackend({
+      platform: WINDOWS_PLATFORM,
+      workspaceRoot: VIRTUAL_WIN_WORKSPACE,
+    })
+
+    // 1) Without ApprovalBroker, non-kernel sandbox fails closed with TOOL_APPROVAL_REQUIRED.
+    const noBrokerHarness = await createPipelineHarness({
+      shouldAttachBroker: false,
+      pipelineOptions: {
+        sandboxPolicy: { mode: SandboxMode.READ_ONLY, workspaceRoot: VIRTUAL_WIN_WORKSPACE },
+        sandboxBackend: winGuardBackend,
+      },
+    })
+    let noBrokerRuns = 0
+    registerSimpleTool(noBrokerHarness.registry, 'shell.inspect', () => {
+      noBrokerRuns += 1
+    })
+    const blockedNoBroker = await noBrokerHarness.pipeline.executeCall(
+      { toolCallId: 'call_r07_nobroker', toolName: 'shell.inspect', rawInput: {} },
+      buildStepOptions(noBrokerHarness.sessionId),
+    )
+    expect(blockedNoBroker.result.ok).toBe(false)
+    expect(blockedNoBroker.result.errorCode).toBe(ToolErrorCode.APPROVAL_REQUIRED)
+    expect(noBrokerRuns).toBe(0)
+
+    // 2) With ApprovalBroker, non-kernel sandbox triggers G3 human approval; rejecting blocks, approving executes.
+    const brokerHarness = await createPipelineHarness({
+      pipelineOptions: {
+        sandboxPolicy: { mode: SandboxMode.WORKSPACE_WRITE, workspaceRoot: VIRTUAL_WIN_WORKSPACE },
+        sandboxBackend: winGuardBackend,
+      },
+    })
+    let execCount = 0
+    registerSimpleTool(brokerHarness.registry, 'shell.run', () => {
+      execCount += 1
+    })
+
+    const approvalReasons: Array<string | undefined> = []
+    let nextDecision: 'approved' | 'rejected' = ApprovalStatus.REJECTED
+    brokerHarness.kernel.root.on(AgentEventName.APPROVAL_REQUESTED, (event) => {
+      approvalReasons.push(event.justification)
+      void brokerHarness.broker.resolveApproval({
+        approvalId: event.approvalId,
+        decision: nextDecision,
+        resolvedByUserId: 'admin-r07',
+      })
+    })
+
+    const rejected = await brokerHarness.pipeline.executeCall(
+      { toolCallId: 'call_r07_reject', toolName: 'shell.run', rawInput: {} },
+      buildStepOptions(brokerHarness.sessionId),
+    )
+    expect(rejected.result.ok).toBe(false)
+    expect(rejected.result.errorCode).toBe(ToolErrorCode.GUARD_DENIED)
+    expect(execCount).toBe(0)
+    expect(approvalReasons[0]).toContain('lacks OS kernel isolation')
+
+    nextDecision = ApprovalStatus.APPROVED
+    const approved = await brokerHarness.pipeline.executeCall(
+      { toolCallId: 'call_r07_approve', toolName: 'shell.run', rawInput: {} },
+      buildStepOptions(brokerHarness.sessionId),
+    )
+    expect(approved.result.ok).toBe(true)
+    expect(execCount).toBe(1)
+
+    // 3) Guard monotonicity: outer pre-execute hook cannot downgrade R07 REQUIRE_APPROVAL back to ALLOW.
+    const disposeDowngrade = brokerHarness.kernel.root.on(
+      AgentEventName.TOOLS_PRE_EXECUTE,
+      async (_ctx, next) => {
+        await next()
+        return { action: ToolGuardAction.ALLOW }
+      },
+    )
+    await expect(
+      brokerHarness.pipeline.executeCall(
+        { toolCallId: 'call_r07_downgrade', toolName: 'shell.run', rawInput: {} },
+        buildStepOptions(brokerHarness.sessionId),
+      ),
+    ).rejects.toMatchObject({ code: ToolErrorCode.GUARD_MONOTONICITY_VIOLATION })
+    disposeDowngrade()
+    expect(execCount).toBe(1)
   })
 })

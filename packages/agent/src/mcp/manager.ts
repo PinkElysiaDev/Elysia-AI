@@ -320,10 +320,12 @@ export class McpManager implements McpManagerApi {
   /**
    * Explicitly re-fetch tools from `serverId` and apply a two-phase generational atomic swap.
    *
+   * Always stages Phase 1 first; when an Agent Turn is active (`isTurnActive`), defers Phase 2
+   * commit to `pendingStaged` until the turn boundary to avoid disrupting in-flight tool calls.
    * Reconnects the transport first if it is currently disconnected.
    *
    * @param serverId - Configured MCP server identifier.
-   * @returns Committed or rolled-back {@link McpSwapResult}.
+   * @returns Committed, deferred-staged, or rolled-back {@link McpSwapResult}.
    * @throws {ElysiaError} With `MCP_SERVER_NOT_FOUND` (404) when `serverId` is unknown.
    */
   async reloadServer(serverId: string): Promise<McpSwapResult> {
@@ -345,13 +347,19 @@ export class McpManager implements McpManagerApi {
       : await this.#establishPrimaryTransport(record)
 
     const descriptors = await transport.listTools()
-    const swapResult = this.#swapper.swapGeneration(this.#buildStageInput(record, descriptors))
-    if (swapResult.ok) {
-      record.pendingStaged = null
-      record.state = McpServerState.READY
-      record.lastError = undefined
+    if (this.#isShuttingDown) {
+      throw createMcpError(
+        McpErrorCode.TRANSPORT_CLOSED,
+        `MCP manager shut down while reloading "${serverId}"`,
+        { details: { serverId } },
+      )
     }
-    return swapResult
+
+    const stageOutcome = this.#swapper.stageGeneration(this.#buildStageInput(record, descriptors))
+    if (!stageOutcome.ok) {
+      return stageOutcome.result
+    }
+    return this.#commitOrDeferReload(record, stageOutcome.staged)
   }
 
   /**
@@ -522,6 +530,30 @@ export class McpManager implements McpManagerApi {
         'failed to refresh MCP tools after tools/list_changed; keeping active generation',
       )
     }
+  }
+
+  #commitOrDeferReload(record: ManagedServerRecord, staged: StagedMcpGeneration): McpSwapResult {
+    if (this.#isTurnActive()) {
+      record.pendingStaged = staged
+      record.state = McpServerState.READY
+      record.lastError = undefined
+      return Object.freeze({
+        ok: true,
+        serverId: staged.serverId,
+        generation: staged.snapshot.generation,
+        previousGeneration: staged.expectedPreviousGeneration,
+        toolCount: staged.snapshot.tools.length,
+        snapshot: staged.snapshot,
+      })
+    }
+
+    const swapResult = this.#swapper.commitStaged(staged)
+    if (swapResult.ok) {
+      record.pendingStaged = null
+      record.state = McpServerState.READY
+      record.lastError = undefined
+    }
+    return swapResult
   }
 
   #applyOrDeferStagedSwap(record: ManagedServerRecord, staged: StagedMcpGeneration): void {

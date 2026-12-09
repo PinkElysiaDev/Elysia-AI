@@ -1,3 +1,5 @@
+import fs from 'node:fs/promises'
+import path from 'node:path'
 import {
   assertSandboxProbeAvailable,
   buildSanitizedSandboxEnv,
@@ -27,13 +29,14 @@ import {
 export const DEFAULT_BWRAP_BINARY = 'bwrap'
 
 const LINUX_PLATFORM: NodeJS.Platform = 'linux'
-const BWRAP_VERSION_ARG = '--version'
 const BWRAP_UNSHARE_ALL_FLAG = '--unshare-all'
+const BWRAP_UNSHARE_USER_FLAG = '--unshare-user'
 const BWRAP_UNSHARE_NET_FLAG = '--unshare-net'
 const BWRAP_SHARE_NET_FLAG = '--share-net'
 const BWRAP_DIE_WITH_PARENT_FLAG = '--die-with-parent'
 const BWRAP_NEW_SESSION_FLAG = '--new-session'
 const BWRAP_RO_BIND_FLAG = '--ro-bind'
+const BWRAP_RO_BIND_TRY_FLAG = '--ro-bind-try'
 const BWRAP_BIND_FLAG = '--bind'
 const BWRAP_DEV_FLAG = '--dev'
 const BWRAP_PROC_FLAG = '--proc'
@@ -43,11 +46,58 @@ const BWRAP_SETENV_FLAG = '--setenv'
 const BWRAP_CHDIR_FLAG = '--chdir'
 const BWRAP_COMMAND_SEPARATOR = '--'
 
-const POSIX_ROOT_PATH = '/'
+const POSIX_SLASH = '/'
 const POSIX_DEV_PATH = '/dev'
 const POSIX_DEV_NULL_PATH = '/dev/null'
 const POSIX_PROC_PATH = '/proc'
 const POSIX_TMP_PATH = '/tmp'
+const POSIX_HOME_PATH = '/home'
+const POSIX_TRUE_BINARY = '/bin/true'
+
+const BWRAP_SYSTEM_RO_MOUNT_PATHS: readonly string[] = Object.freeze([
+  '/usr',
+  '/lib',
+  '/lib64',
+  '/bin',
+  '/sbin',
+  '/etc/resolv.conf',
+  '/etc/ssl',
+  '/etc/ca-certificates',
+  '/etc/alternatives',
+  '/etc/ld.so.cache',
+  '/etc/ld.so.conf',
+  '/etc/ld.so.conf.d',
+])
+
+const BWRAP_USERNS_PROBE_ARGS: readonly string[] = Object.freeze([
+  BWRAP_UNSHARE_USER_FLAG,
+  BWRAP_RO_BIND_TRY_FLAG,
+  '/usr',
+  '/usr',
+  BWRAP_RO_BIND_TRY_FLAG,
+  '/bin',
+  '/bin',
+  BWRAP_RO_BIND_TRY_FLAG,
+  '/lib',
+  '/lib',
+  BWRAP_RO_BIND_TRY_FLAG,
+  '/lib64',
+  '/lib64',
+  BWRAP_DEV_FLAG,
+  POSIX_DEV_PATH,
+  BWRAP_PROC_FLAG,
+  POSIX_PROC_PATH,
+  BWRAP_COMMAND_SEPARATOR,
+  POSIX_TRUE_BINARY,
+])
+
+const KNOWN_DENIED_DIRECTORY_BASENAMES: ReadonlySet<string> = new Set([
+  '.ssh',
+  '.aws',
+  '.gnupg',
+  '.kube',
+  '.docker',
+])
 
 const SUPPORTED_LINUX_MODES: readonly SandboxMode[] = Object.freeze([
   SandboxMode.OFF,
@@ -75,8 +125,10 @@ export interface LinuxBwrapArgsInput {
   readonly sanitizedEnv: NodeJS.ProcessEnv
   /** Whether outbound network access is enabled (`--share-net` vs `--unshare-net`). */
   readonly isNetworkAllowed: boolean
-  /** Canonical denied host paths masked over the mount namespace with `/dev/null`. */
+  /** Canonical denied host paths masked over the mount namespace (`--tmpfs` for dirs, `/dev/null` for files). */
   readonly deniedPaths: readonly string[]
+  /** Optional subset of `deniedPaths` verified as directories on the host so they mask via `--tmpfs`. */
+  readonly deniedDirectories?: readonly string[]
 }
 
 /**
@@ -103,9 +155,71 @@ export interface LinuxBwrapSandboxOptions {
   readonly fsAdapter?: SandboxFsAdapter
 }
 
+function stripTrailingPosixSlashes(rawPath: string): string {
+  let end = rawPath.length
+  while (end > 1 && rawPath[end - 1] === POSIX_SLASH) {
+    end -= 1
+  }
+  return end === rawPath.length ? rawPath : rawPath.slice(0, end)
+}
+
+function isDeniedDirectoryPath(
+  rawPath: string,
+  normalizedTarget: string,
+  explicitDirectories: ReadonlySet<string>,
+): boolean {
+  if (rawPath.length > 1 && rawPath.endsWith(POSIX_SLASH)) return true
+  if (explicitDirectories.has(rawPath) || explicitDirectories.has(normalizedTarget)) return true
+  return KNOWN_DENIED_DIRECTORY_BASENAMES.has(path.posix.basename(normalizedTarget))
+}
+
+function appendDeniedPathMounts(
+  argv: string[],
+  deniedPaths: readonly string[],
+  deniedDirectories?: readonly string[],
+): void {
+  const explicitDirectories = new Set(
+    (deniedDirectories ?? []).map((entry) => stripTrailingPosixSlashes(entry)),
+  )
+  const seenTargets = new Set<string>()
+
+  for (const rawDenied of deniedPaths) {
+    const target = stripTrailingPosixSlashes(rawDenied)
+    if (target.length === 0 || target === POSIX_SLASH || seenTargets.has(target)) continue
+    seenTargets.add(target)
+    if (isDeniedDirectoryPath(rawDenied, target, explicitDirectories)) {
+      argv.push(BWRAP_TMPFS_FLAG, target)
+    } else {
+      argv.push(BWRAP_RO_BIND_FLAG, POSIX_DEV_NULL_PATH, target)
+    }
+  }
+}
+
+async function detectDeniedHostDirectories(
+  deniedPaths: readonly string[],
+  fsAdapter: SandboxFsAdapter,
+): Promise<readonly string[]> {
+  if (fsAdapter !== DEFAULT_SANDBOX_FS_ADAPTER) {
+    return Object.freeze([])
+  }
+  const directories: string[] = []
+  for (const deniedPath of deniedPaths) {
+    try {
+      const stats = await fs.stat(deniedPath)
+      if (stats.isDirectory()) {
+        directories.push(deniedPath)
+      }
+    } catch {
+      // Non-existent host paths fall back to basename/trailing-slash classification.
+    }
+  }
+  return Object.freeze(directories)
+}
+
 /**
  * Build a complete Bubblewrap (`bwrap`) isolation argument vector with namespace isolation,
- * read-only root mount, workspace-only write binding, denied-path masking, and sanitized env.
+ * minimal read-only system whitelist mounts, ephemeral `/home` & `/tmp`, workspace-only
+ * binding, directory/file-aware denied-path masking, and sanitized env.
  *
  * @param input - Validated paths, isolation tier, network policy, env, and command vector.
  * @returns Frozen argument array suitable for `spawn('bwrap', args, { shell: false })`.
@@ -116,23 +230,27 @@ export function buildBwrapArgs(input: LinuxBwrapArgsInput): readonly string[] {
     input.isNetworkAllowed ? BWRAP_SHARE_NET_FLAG : BWRAP_UNSHARE_NET_FLAG,
     BWRAP_DIE_WITH_PARENT_FLAG,
     BWRAP_NEW_SESSION_FLAG,
-    BWRAP_RO_BIND_FLAG,
-    POSIX_ROOT_PATH,
-    POSIX_ROOT_PATH,
+  ]
+
+  for (const systemPath of BWRAP_SYSTEM_RO_MOUNT_PATHS) {
+    argv.push(BWRAP_RO_BIND_TRY_FLAG, systemPath, systemPath)
+  }
+
+  argv.push(
     BWRAP_DEV_FLAG,
     POSIX_DEV_PATH,
     BWRAP_PROC_FLAG,
     POSIX_PROC_PATH,
     BWRAP_TMPFS_FLAG,
     POSIX_TMP_PATH,
+    BWRAP_TMPFS_FLAG,
+    POSIX_HOME_PATH,
     input.mode === SandboxMode.WORKSPACE_WRITE ? BWRAP_BIND_FLAG : BWRAP_RO_BIND_FLAG,
     input.workspaceRoot,
     input.workspaceRoot,
-  ]
+  )
 
-  for (const deniedPath of input.deniedPaths) {
-    argv.push(BWRAP_RO_BIND_FLAG, POSIX_DEV_NULL_PATH, deniedPath)
-  }
+  appendDeniedPathMounts(argv, input.deniedPaths, input.deniedDirectories)
 
   argv.push(BWRAP_CLEARENV_FLAG)
   for (const key of Object.keys(input.sanitizedEnv).sort()) {
@@ -166,6 +284,7 @@ export class LinuxBwrapSandboxBackend implements SandboxBackend {
   readonly #probeBinary: SandboxBinaryProbeFn
   readonly #fsAdapter: SandboxFsAdapter
   readonly #tracker: SandboxProcessTracker
+  #cachedProbePromise: Promise<SandboxProbeResult> | null = null
 
   /**
    * Construct a {@link LinuxBwrapSandboxBackend}.
@@ -194,11 +313,24 @@ export class LinuxBwrapSandboxBackend implements SandboxBackend {
   }
 
   /**
-   * Probe host Linux platform compatibility and `bwrap` binary availability.
+   * Probe host Linux platform compatibility and real `bwrap --unshare-user` user namespace
+   * availability, caching the resulting {@link SandboxProbeResult} for this backend instance.
    *
    * @returns Detailed {@link SandboxProbeResult}.
    */
   async probe(): Promise<SandboxProbeResult> {
+    if (this.#cachedProbePromise !== null) {
+      return this.#cachedProbePromise
+    }
+    const pending = this.#executeProbe().catch((error: unknown) => {
+      this.#cachedProbePromise = null
+      throw error
+    })
+    this.#cachedProbePromise = pending
+    return pending
+  }
+
+  async #executeProbe(): Promise<SandboxProbeResult> {
     if (this.#platform !== LINUX_PLATFORM) {
       return Object.freeze({
         backendId: this.id,
@@ -211,7 +343,7 @@ export class LinuxBwrapSandboxBackend implements SandboxBackend {
       })
     }
 
-    const binaryProbe = await this.#probeBinary(this.#binary, [BWRAP_VERSION_ARG])
+    const binaryProbe = await this.#probeBinary(this.#binary, BWRAP_USERNS_PROBE_ARGS)
     if (!binaryProbe.isFound) {
       return Object.freeze({
         backendId: this.id,
@@ -223,7 +355,7 @@ export class LinuxBwrapSandboxBackend implements SandboxBackend {
         binaryPath: binaryProbe.binaryPath,
         reason:
           binaryProbe.reason ??
-          `bubblewrap (${this.#binary}) binary is not installed or not executable`,
+          `bubblewrap (${this.#binary}) user namespace probe failed or binary is not executable`,
       })
     }
 
@@ -284,6 +416,10 @@ export class LinuxBwrapSandboxBackend implements SandboxBackend {
       platform: LINUX_PLATFORM,
     })
 
+    const deniedDirectories = await detectDeniedHostDirectories(
+      validatedPaths.resolvedDeniedPaths,
+      this.#fsAdapter,
+    )
     const bwrapArgs = buildBwrapArgs({
       mode,
       workspaceRoot: validatedPaths.resolvedWorkspaceRoot,
@@ -293,6 +429,7 @@ export class LinuxBwrapSandboxBackend implements SandboxBackend {
       sanitizedEnv,
       isNetworkAllowed: request.isNetworkAllowed ?? this.#isNetworkAllowed,
       deniedPaths: validatedPaths.resolvedDeniedPaths,
+      deniedDirectories,
     })
 
     return this.#tracker.runProcess({

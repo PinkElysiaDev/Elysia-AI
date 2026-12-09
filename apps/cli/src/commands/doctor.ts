@@ -2,6 +2,7 @@ import { randomBytes } from 'node:crypto'
 import fs from 'node:fs/promises'
 import net from 'node:net'
 import path from 'node:path'
+import { probeHostSandbox, type SandboxDetectionResult, SandboxMode } from '@elysia-ai/agent'
 import {
   CORE_MIGRATION_SCOPE,
   CORE_MIGRATIONS,
@@ -87,8 +88,10 @@ export interface DoctorCommandOptions extends CliOutputOptions {
   readonly env?: Readonly<Record<string, string | undefined>>
   /** Optional Node version string override for deterministic testing. */
   readonly nodeVersion?: string
-  /** Optional OS platform override for deterministic POSIX permission testing. */
+  /** Optional OS platform override for deterministic POSIX permission and sandbox testing. */
   readonly platform?: NodeJS.Platform
+  /** Optional custom host sandbox probe overriding {@link probeHostSandbox} for testing. */
+  readonly probeSandbox?: () => Promise<SandboxDetectionResult>
 }
 
 /** Outcome returned by {@link runDoctorCommand}. */
@@ -122,6 +125,8 @@ const CHECK_ID_PERMS = 'secret-permissions'
 const CHECK_ID_DATA_DIR = 'data-dir-access'
 const CHECK_ID_WEBUI_PORT = 'webui-port'
 const CHECK_ID_DATABASE = 'database-health'
+const CHECK_ID_SANDBOX = 'host-sandbox'
+const SANDBOX_CHECK_TITLE = '宿主机 OS 沙箱能力'
 
 function parseNodeVersionTuple(rawVersion: string): {
   readonly major: number
@@ -598,6 +603,66 @@ async function checkDatabaseHealth(
   return checkPostgresDatabaseUrl(config.database.url, urlSecrets)
 }
 
+function isSandboxIsolationConfigured(config: ElysiaRootConfig | null): boolean {
+  const mode = config?.agent.toolsSecurity?.sandbox?.mode
+  return mode !== undefined && mode !== SandboxMode.OFF
+}
+
+function buildHostSandboxCheckItem(
+  detection: SandboxDetectionResult,
+  isSandboxRequired: boolean,
+): DoctorCheckItem {
+  const { probe } = detection
+  const modesText = probe.supportedModes.length > 0 ? probe.supportedModes.join('/') : 'none'
+  if (probe.isAvailable && probe.hasKernelIsolation) {
+    return {
+      id: CHECK_ID_SANDBOX,
+      title: SANDBOX_CHECK_TITLE,
+      severity: DoctorSeverity.PASS,
+      detail: `宿主机沙箱可用（backend=${probe.backendId}，隔离等级：内核级隔离，支持模式：${modesText}）`,
+    }
+  }
+  if (probe.isAvailable) {
+    return {
+      id: CHECK_ID_SANDBOX,
+      title: SANDBOX_CHECK_TITLE,
+      severity: DoctorSeverity.WARN,
+      detail: `宿主机沙箱仅提供非内核级守卫（backend=${probe.backendId}，隔离等级：应用层守卫/无内核隔离，支持模式：${modesText}）`,
+      suggestion:
+        '启用沙箱模式时将在 G2/G3 自动升级为人工审批；如需完整内核级隔离，请运行于支持 Bubblewrap 的 Linux 或 Seatbelt 的 macOS。',
+    }
+  }
+  const reasonSuffix = probe.reason ? `，原因：${probe.reason}` : ''
+  return {
+    id: CHECK_ID_SANDBOX,
+    title: SANDBOX_CHECK_TITLE,
+    severity: isSandboxRequired ? DoctorSeverity.FAIL : DoctorSeverity.WARN,
+    detail: `宿主机沙箱不可用（backend=${probe.backendId}，隔离等级：无隔离${reasonSuffix}）`,
+    suggestion:
+      'Linux 请安装 bubblewrap 并启用非特权 user namespace；macOS 请确认 /usr/bin/sandbox-exec 可用。',
+  }
+}
+
+async function checkHostSandbox(
+  config: ElysiaRootConfig | null,
+  platform: NodeJS.Platform,
+  probeSandbox?: () => Promise<SandboxDetectionResult>,
+): Promise<DoctorCheckItem> {
+  const isSandboxRequired = isSandboxIsolationConfigured(config)
+  try {
+    const detection = probeSandbox ? await probeSandbox() : await probeHostSandbox({ platform })
+    return buildHostSandboxCheckItem(detection, isSandboxRequired)
+  } catch (error: unknown) {
+    return {
+      id: CHECK_ID_SANDBOX,
+      title: SANDBOX_CHECK_TITLE,
+      severity: isSandboxRequired ? DoctorSeverity.FAIL : DoctorSeverity.WARN,
+      detail: `宿主机沙箱探测异常：${formatCliError(error)}`,
+      suggestion: '请检查宿主机沙箱运行时权限与二进制路径配置。',
+    }
+  }
+}
+
 function formatDoctorHumanReport(report: DoctorReport): string {
   const lines = [
     `Elysia-AI Doctor 体检报告（Node v${report.nodeVersion}，状态：${report.ok ? 'OK' : 'FAILED'}）`,
@@ -653,10 +718,52 @@ export function parseDoctorArgs(
   return { configPath, secretsPath, isJsonOutput, shouldFixPerms }
 }
 
+async function collectDoctorCheckItems(params: {
+  readonly configPath: string
+  readonly rootDir: string
+  readonly secretsPath: string
+  readonly env: Readonly<Record<string, string | undefined>>
+  readonly nodeVersion: string
+  readonly platform: NodeJS.Platform
+  readonly shouldFixPerms: boolean
+  readonly probeSandbox?: () => Promise<SandboxDetectionResult>
+}): Promise<readonly DoctorCheckItem[]> {
+  const nodeItem = checkNodeRuntime(params.nodeVersion)
+  const configOutcome = await checkConfigAndSecrets(
+    params.configPath,
+    params.secretsPath,
+    params.env,
+  )
+  const permsItem = await checkSecretFilePermissions(
+    params.secretsPath,
+    params.rootDir,
+    params.platform,
+    params.shouldFixPerms,
+  )
+  const dataDirItem = await checkDataDirectoryAccess(params.rootDir)
+  const portItem = await checkWebuiPort(configOutcome.config)
+  const dbItem = await checkDatabaseHealth(configOutcome.config, params.rootDir)
+  const sandboxItem = await checkHostSandbox(
+    configOutcome.config,
+    params.platform,
+    params.probeSandbox,
+  )
+  return Object.freeze([
+    nodeItem,
+    configOutcome.item,
+    permsItem,
+    dataDirItem,
+    portItem,
+    dbItem,
+    sandboxItem,
+  ])
+}
+
 /**
  * Execute `elysia doctor` full-stack offline & online diagnostics:
  * Node >= 24.9 version, JSONC/Zod/secret validation, secret file `0600` permissions,
- * `data/` read-write probe, WebUI port availability, and SQLite connectivity/integrity/migrations.
+ * `data/` read-write probe, WebUI port availability, SQLite connectivity/integrity/migrations,
+ * and host OS sandbox capability & kernel isolation level.
  *
  * @param options - Configuration path, `--json`, `--fix-perms`, and injectable overrides.
  * @returns Frozen {@link DoctorCommandResult} with exit code `0` (healthy) or `1` (any `fail`).
@@ -671,27 +778,19 @@ export async function runDoctorCommand(
     options?.secretsPath !== undefined
       ? path.resolve(cwd, options.secretsPath)
       : resolveDefaultSecretsPath(configPath)
-  const env = options?.env ?? process.env
   const nodeVersion = options?.nodeVersion ?? process.versions.node
-  const platform = options?.platform ?? process.platform
-  const shouldFixPerms = options?.shouldFixPerms ?? false
   const { writeStdout } = resolveCliOutputWriters(options)
 
-  const nodeItem = checkNodeRuntime(nodeVersion)
-  const configOutcome = await checkConfigAndSecrets(configPath, secretsPath, env)
-  const permsItem = await checkSecretFilePermissions(secretsPath, rootDir, platform, shouldFixPerms)
-  const dataDirItem = await checkDataDirectoryAccess(rootDir)
-  const portItem = await checkWebuiPort(configOutcome.config)
-  const dbItem = await checkDatabaseHealth(configOutcome.config, rootDir)
-
-  const items: readonly DoctorCheckItem[] = Object.freeze([
-    nodeItem,
-    configOutcome.item,
-    permsItem,
-    dataDirItem,
-    portItem,
-    dbItem,
-  ])
+  const items = await collectDoctorCheckItems({
+    configPath,
+    rootDir,
+    secretsPath,
+    env: options?.env ?? process.env,
+    nodeVersion,
+    platform: options?.platform ?? process.platform,
+    shouldFixPerms: options?.shouldFixPerms ?? false,
+    probeSandbox: options?.probeSandbox,
+  })
   const ok = items.every((item) => item.severity !== DoctorSeverity.FAIL)
   const report: DoctorReport = Object.freeze({
     checkedAt: new Date().toISOString(),
