@@ -111,7 +111,9 @@ interface ActiveBlockAccumulator {
   readonly blockType: 'text' | 'thinking' | 'tool_use'
   readonly toolUseId?: string
   readonly toolName?: string
+  readonly redactedData?: string
   readonly parts: string[]
+  readonly signatureParts: string[]
 }
 
 /**
@@ -432,13 +434,26 @@ function parseToolInputJson(rawJson: string, toolName: string): Readonly<Record<
   return parsed
 }
 
+function finalizeThinkingBlock(accumulator: ActiveBlockAccumulator): ContentBlock {
+  const thinking = accumulator.parts.join('')
+  const signature = accumulator.signatureParts.join('')
+  return {
+    type: ContentBlockType.THINKING,
+    thinking,
+    ...(signature.length > 0 ? { signature } : {}),
+    ...(accumulator.redactedData !== undefined && accumulator.redactedData.length > 0
+      ? { redactedData: accumulator.redactedData }
+      : {}),
+  }
+}
+
 function finalizeAccumulatedBlock(accumulator: ActiveBlockAccumulator): ContentBlock {
   const joined = accumulator.parts.join('')
   if (accumulator.blockType === 'text') {
     return { type: ContentBlockType.TEXT, text: joined }
   }
   if (accumulator.blockType === 'thinking') {
-    return { type: ContentBlockType.THINKING, thinking: joined }
+    return finalizeThinkingBlock(accumulator)
   }
   const toolName = accumulator.toolName ?? ''
   return {
@@ -458,7 +473,9 @@ function applyStreamChunkToAccumulators(
       blockType: chunk.blockType,
       toolUseId: chunk.toolUseId,
       toolName: chunk.toolName,
+      redactedData: chunk.redactedData,
       parts: [],
+      signatureParts: [],
     })
     return
   }
@@ -468,6 +485,10 @@ function applyStreamChunkToAccumulators(
   }
   if (chunk.type === 'thinking_delta') {
     blocks.get(chunk.index)?.parts.push(chunk.thinking)
+    return
+  }
+  if (chunk.type === 'thinking_signature_delta') {
+    blocks.get(chunk.index)?.signatureParts.push(chunk.signature)
     return
   }
   if (chunk.type === 'tool_input_delta') {

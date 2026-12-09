@@ -453,21 +453,30 @@ export class OpenAIProvider implements LlmProvider {
         timeoutGuard.signal,
       )
       const mapper = this.createWireMapper(req.modelId)
-      for await (const frame of parseSseStream(responseBody, {
-        signal: timeoutGuard.signal,
-        maxEventBytes: this.maxSseEventBytes,
-      })) {
-        for (const chunk of mapper.handleEvent(frame.event, frame.data)) {
-          yield chunk
-        }
-      }
-      for (const chunk of mapper.flush()) {
-        yield chunk
-      }
+      yield* this.streamMappedFrames(responseBody, mapper, timeoutGuard.signal)
     } catch (error: unknown) {
       throw sanitizeThrownError(error, redactor, req.signal, timeoutGuard, req.modelId)
     } finally {
       timeoutGuard.cleanup()
+    }
+  }
+
+  private async *streamMappedFrames(
+    responseBody: ReadableStream<Uint8Array>,
+    mapper: OpenAIStreamMapper,
+    signal: AbortSignal,
+  ): AsyncGenerator<LlmStreamChunk> {
+    for await (const frame of parseSseStream(responseBody, {
+      signal,
+      maxEventBytes: this.maxSseEventBytes,
+    })) {
+      for (const chunk of mapper.handleEvent(frame.event, frame.data)) {
+        yield chunk
+        if (chunk.type === 'message_stop') return
+      }
+    }
+    for (const chunk of mapper.flush()) {
+      yield chunk
     }
   }
 

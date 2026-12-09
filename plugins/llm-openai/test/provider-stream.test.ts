@@ -882,4 +882,114 @@ describe('@elysia-ai/llm-openai end-to-end streaming, secrets, errors & lifecycl
       { type: ContentBlockType.TEXT, text: 'Truncated output' },
     ])
   })
+
+  it('breaks out of SSE stream immediately on message_stop for both Responses and Chat Completions without waiting for keep-alive EOF', async () => {
+    let responsesReaderCanceled = false
+    const responsesProvider = createOpenAIProvider({
+      config: {
+        apiKey: 'sk-keepalive-resp',
+        wireApi: OpenAIWireApi.RESPONSES,
+        requestTimeoutMs: 250,
+        models: ['gpt-5'],
+      },
+      fetchFn: async (_input, init) => {
+        const body = JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>
+        expect('temperature' in body).toBe(false)
+        const payload = [
+          formatSseEvent(
+            'response.output_text.delta',
+            JSON.stringify({ type: 'response.output_text.delta', delta: 'Keep-alive ok' }),
+          ),
+          formatSseEvent(
+            'response.completed',
+            JSON.stringify({
+              type: 'response.completed',
+              response: { id: 'resp_ka', usage: { input_tokens: 10, output_tokens: 4 } },
+            }),
+          ),
+        ].join('')
+        const keepAliveStream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(ENCODER.encode(payload))
+          },
+          cancel() {
+            responsesReaderCanceled = true
+          },
+        })
+        return new Response(keepAliveStream, {
+          status: HTTP_STATUS_OK,
+          headers: { 'content-type': 'text/event-stream' },
+        })
+      },
+    })
+
+    const responsesChunks: LlmStreamChunk[] = []
+    for await (const chunk of responsesProvider.stream({
+      ...createSimpleUserRequest('openai/gpt-5', new AbortController().signal),
+      temperature: 0.7,
+      maxOutputTokens: 256,
+    })) {
+      responsesChunks.push(chunk)
+    }
+    expect(responsesChunks.at(-1)).toEqual({
+      type: 'message_stop',
+      finishReason: FinishReason.STOP,
+    })
+    expect(responsesReaderCanceled).toBe(true)
+
+    let chatReaderCanceled = false
+    const chatCapturedBodies: Array<Record<string, unknown>> = []
+    const chatProvider = createOpenAIProvider({
+      config: {
+        apiKey: 'sk-keepalive-chat',
+        wireApi: OpenAIWireApi.CHAT_COMPLETIONS,
+        requestTimeoutMs: 250,
+        models: ['o3-mini'],
+      },
+      fetchFn: async (_input, init) => {
+        chatCapturedBodies.push(JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>)
+        const payload = [
+          formatSseEvent(
+            null,
+            JSON.stringify({
+              id: 'cmpl_ka',
+              choices: [
+                { index: 0, delta: { content: 'Chat keep-alive ok' }, finish_reason: 'stop' },
+              ],
+            }),
+          ),
+          formatSseEvent(null, '[DONE]'),
+        ].join('')
+        const keepAliveStream = new ReadableStream<Uint8Array>({
+          start(controller) {
+            controller.enqueue(ENCODER.encode(payload))
+          },
+          cancel() {
+            chatReaderCanceled = true
+          },
+        })
+        return new Response(keepAliveStream, {
+          status: HTTP_STATUS_OK,
+          headers: { 'content-type': 'text/event-stream' },
+        })
+      },
+    })
+
+    const chatChunks: LlmStreamChunk[] = []
+    for await (const chunk of chatProvider.stream({
+      ...createSimpleUserRequest('openai/o3-mini', new AbortController().signal),
+      temperature: 0.5,
+      maxOutputTokens: 512,
+    })) {
+      chatChunks.push(chunk)
+    }
+    expect(chatCapturedBodies[0]?.max_completion_tokens).toBe(512)
+    expect('max_tokens' in (chatCapturedBodies[0] ?? {})).toBe(false)
+    expect('temperature' in (chatCapturedBodies[0] ?? {})).toBe(false)
+    expect(chatChunks.at(-1)).toEqual({
+      type: 'message_stop',
+      finishReason: FinishReason.STOP,
+    })
+    expect(chatReaderCanceled).toBe(true)
+  })
 })

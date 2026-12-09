@@ -12,6 +12,7 @@ import {
   type LlmStreamChunk,
   type LlmStreamRequest,
   type LlmToolDefinition,
+  type ThinkingContentBlock,
   type TokenUsageBuckets,
 } from '../llm/types.ts'
 import type { McpManager } from '../mcp/manager.ts'
@@ -140,7 +141,9 @@ interface StreamBlockDraft {
   readonly blockType: 'text' | 'thinking' | 'tool_use'
   readonly toolUseId?: string
   readonly toolName?: string
+  readonly redactedData?: string
   readonly parts: string[]
+  readonly signatureParts: string[]
 }
 
 interface StreamCollectionState {
@@ -262,7 +265,9 @@ function applyChunkToCollection(chunk: LlmStreamChunk, state: StreamCollectionSt
       blockType: chunk.blockType,
       toolUseId: chunk.toolUseId,
       toolName: chunk.toolName,
+      redactedData: chunk.redactedData,
       parts: [],
+      signatureParts: [],
     })
     return
   }
@@ -272,6 +277,10 @@ function applyChunkToCollection(chunk: LlmStreamChunk, state: StreamCollectionSt
   }
   if (chunk.type === 'thinking_delta') {
     state.blocks.get(chunk.index)?.parts.push(chunk.thinking)
+    return
+  }
+  if (chunk.type === 'thinking_signature_delta') {
+    state.blocks.get(chunk.index)?.signatureParts.push(chunk.signature)
     return
   }
   if (chunk.type === 'tool_input_delta') {
@@ -314,6 +323,22 @@ function parseSingleToolDraftInput(
   }
 }
 
+function buildThinkingContentBlock(draft: StreamBlockDraft): ThinkingContentBlock | null {
+  const thinking = draft.parts.join('')
+  const signature = draft.signatureParts.join('')
+  const hasSignature = signature.length > 0
+  const hasRedactedData = draft.redactedData !== undefined && draft.redactedData.length > 0
+  if (thinking.length === 0 && !hasSignature && !hasRedactedData) {
+    return null
+  }
+  return {
+    type: ContentBlockType.THINKING,
+    thinking,
+    ...(hasSignature ? { signature } : {}),
+    ...(hasRedactedData ? { redactedData: draft.redactedData } : {}),
+  }
+}
+
 function parseCollectedStreamBlocks(blocks: Map<number, StreamBlockDraft>): ParsedStreamBlocks {
   const assistantBlocks: ContentBlock[] = []
   const textParts: string[] = []
@@ -330,8 +355,9 @@ function parseCollectedStreamBlocks(blocks: Map<number, StreamBlockDraft>): Pars
       continue
     }
     if (draft.blockType === 'thinking') {
-      if (joined.length > 0) {
-        assistantBlocks.push({ type: ContentBlockType.THINKING, thinking: joined })
+      const thinkingBlock = buildThinkingContentBlock(draft)
+      if (thinkingBlock !== null) {
+        assistantBlocks.push(thinkingBlock)
       }
       continue
     }

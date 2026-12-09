@@ -34,6 +34,7 @@ const CONTEXT_OVERFLOW_CODE = 'context_length_exceeded'
 const RATE_LIMIT_CODE = 'rate_limit_exceeded'
 const CONTEXT_OVERFLOW_MESSAGE_PATTERN =
   /context[_ ]length|maximum context length|too many tokens|context window/i
+const OPENAI_REASONING_MODEL_PATTERN = /^(?:gpt-5|o1|o3|o4)(?:$|-)/i
 
 /**
  * Stateful translator converting OpenAI SSE JSON payloads into provider-neutral {@link LlmStreamChunk} frames.
@@ -61,7 +62,9 @@ interface ChatToolCallDraft {
   toolUseId: string
   toolName: string
   hasEmittedStart: boolean
+  isClosed: boolean
   readonly pendingArgs: string[]
+  readonly accumulatedArgs: string[]
 }
 
 interface ResponsesToolItemSlot {
@@ -70,6 +73,28 @@ interface ResponsesToolItemSlot {
   readonly name: string
   hasReceivedDelta: boolean
   isClosed: boolean
+}
+
+/**
+ * Determine whether an OpenAI model identifier belongs to the reasoning model family
+ * (`gpt-5`, `o1`, `o3`, `o4` and their hyphenated variants) that uses
+ * `max_completion_tokens` in Chat Completions and disallows custom `temperature`.
+ *
+ * @param modelName - Provider-local model name (without `<providerId>/` prefix).
+ * @returns `true` when `modelName` matches an OpenAI reasoning model family.
+ */
+export function isOpenAIReasoningModel(modelName: string): boolean {
+  return OPENAI_REASONING_MODEL_PATTERN.test(modelName.trim())
+}
+
+function isCompleteJsonObject(rawJson: string): boolean {
+  const trimmed = rawJson.trim()
+  if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) return false
+  try {
+    return isPlainRecord(JSON.parse(trimmed))
+  } catch {
+    return false
+  }
 }
 
 function inferModelCapabilities(modelName: string): LlmModelCapabilities {
@@ -412,8 +437,17 @@ export function mapRequestToChatCompletionsPayload(
       function: { name: tool.name, description: tool.description, parameters: tool.inputSchema },
     }))
   }
-  if (req.maxOutputTokens !== undefined) payload.max_tokens = req.maxOutputTokens
-  if (req.temperature !== undefined) payload.temperature = req.temperature
+  const isReasoningModel = isOpenAIReasoningModel(modelName)
+  if (req.maxOutputTokens !== undefined) {
+    if (isReasoningModel) {
+      payload.max_completion_tokens = req.maxOutputTokens
+    } else {
+      payload.max_tokens = req.maxOutputTokens
+    }
+  }
+  if (req.temperature !== undefined && !isReasoningModel) {
+    payload.temperature = req.temperature
+  }
   if (req.reasoningEffort && req.reasoningEffort !== REASONING_EFFORT_OFF) {
     payload.reasoning_effort = req.reasoningEffort
   }
@@ -523,8 +557,11 @@ export function mapRequestToResponsesPayload(req: LlmStreamRequest): Record<stri
       parameters: tool.inputSchema,
     }))
   }
+  const isReasoningModel = isOpenAIReasoningModel(modelName)
   if (req.maxOutputTokens !== undefined) payload.max_output_tokens = req.maxOutputTokens
-  if (req.temperature !== undefined) payload.temperature = req.temperature
+  if (req.temperature !== undefined && !isReasoningModel) {
+    payload.temperature = req.temperature
+  }
   if (req.reasoningEffort && req.reasoningEffort !== REASONING_EFFORT_OFF) {
     payload.reasoning = { effort: req.reasoningEffort }
   }
@@ -669,6 +706,9 @@ class ChatCompletionsStreamMapperImpl implements OpenAIStreamMapper {
     }
     if (typeof firstChoice.finish_reason === 'string') {
       this.pendingFinishReason = mapChatFinishReason(firstChoice.finish_reason)
+      if (this.pendingFinishReason === FinishReason.TOOL_USE) {
+        this.closeAllToolDrafts(chunks)
+      }
     }
   }
 
@@ -728,18 +768,18 @@ class ChatCompletionsStreamMapperImpl implements OpenAIStreamMapper {
     }
   }
 
-  private applySingleToolDelta(
+  private resolveToolCallIndex(rawItem: Readonly<Record<string, unknown>>): number {
+    if (typeof rawItem.index === 'number') return rawItem.index
+    if (typeof rawItem.id === 'string' && rawItem.id.length > 0) {
+      return this.toolDrafts.size
+    }
+    return Math.max(0, this.toolDrafts.size - 1)
+  }
+
+  private mergeToolDeltaMetadata(
+    draft: ChatToolCallDraft,
     rawItem: Readonly<Record<string, unknown>>,
-    chunks: LlmStreamChunk[],
   ): void {
-    const callIndex =
-      typeof rawItem.index === 'number'
-        ? rawItem.index
-        : typeof rawItem.id === 'string' && rawItem.id.length > 0
-          ? this.toolDrafts.size
-          : Math.max(0, this.toolDrafts.size - 1)
-    this.flushOtherUnstartedToolDrafts(callIndex, chunks)
-    const draft = this.getOrCreateToolDraft(callIndex)
     if (typeof rawItem.id === 'string' && rawItem.id.length > 0) {
       draft.toolUseId = rawItem.id
     }
@@ -747,8 +787,25 @@ class ChatCompletionsStreamMapperImpl implements OpenAIStreamMapper {
     if (typeof fnRecord?.name === 'string' && fnRecord.name.length > 0) {
       draft.toolName = `${draft.toolName}${fnRecord.name}`
     }
+  }
+
+  private applySingleToolDelta(
+    rawItem: Readonly<Record<string, unknown>>,
+    chunks: LlmStreamChunk[],
+  ): void {
+    const callIndex = this.resolveToolCallIndex(rawItem)
+    const isNewCallIndex = !this.toolDrafts.has(callIndex)
+    this.flushOtherUnstartedToolDrafts(callIndex, chunks)
+    if (isNewCallIndex) {
+      this.closeCompletedPrecedingToolDrafts(callIndex, chunks)
+    }
+    const draft = this.getOrCreateToolDraft(callIndex)
+    if (draft.isClosed) return
+    this.mergeToolDeltaMetadata(draft, rawItem)
+    const fnRecord = isPlainRecord(rawItem.function) ? rawItem.function : undefined
     const partialArgs = typeof fnRecord?.arguments === 'string' ? fnRecord.arguments : ''
     if (partialArgs.length === 0) return
+    draft.accumulatedArgs.push(partialArgs)
     if (!draft.hasEmittedStart && draft.toolName.length > 0) {
       this.emitToolStartAndFlushBuffer(draft, callIndex, chunks)
     }
@@ -767,6 +824,38 @@ class ChatCompletionsStreamMapperImpl implements OpenAIStreamMapper {
     }
   }
 
+  private closeCompletedPrecedingToolDrafts(
+    activeCallIndex: number,
+    chunks: LlmStreamChunk[],
+  ): void {
+    const ordered = [...this.toolDrafts.entries()].sort(([left], [right]) => left - right)
+    for (const [prevCallIndex, draft] of ordered) {
+      if (prevCallIndex >= activeCallIndex || draft.isClosed || !draft.hasEmittedStart) {
+        continue
+      }
+      if (isCompleteJsonObject(draft.accumulatedArgs.join(''))) {
+        this.closeToolDraft(draft, chunks)
+      }
+    }
+  }
+
+  private closeAllToolDrafts(chunks: LlmStreamChunk[]): void {
+    const ordered = [...this.toolDrafts.entries()].sort(([left], [right]) => left - right)
+    for (const [callIndex, draft] of ordered) {
+      if (draft.isClosed) continue
+      if (!draft.hasEmittedStart) {
+        this.emitToolStartAndFlushBuffer(draft, callIndex, chunks)
+      }
+      this.closeToolDraft(draft, chunks)
+    }
+  }
+
+  private closeToolDraft(draft: ChatToolCallDraft, chunks: LlmStreamChunk[]): void {
+    if (draft.isClosed) return
+    draft.isClosed = true
+    this.closeOpenBlock(draft.blockIndex, chunks)
+  }
+
   private getOrCreateToolDraft(callIndex: number): ChatToolCallDraft {
     let draft = this.toolDrafts.get(callIndex)
     if (!draft) {
@@ -775,7 +864,9 @@ class ChatCompletionsStreamMapperImpl implements OpenAIStreamMapper {
         toolUseId: '',
         toolName: '',
         hasEmittedStart: false,
+        isClosed: false,
         pendingArgs: [],
+        accumulatedArgs: [],
       }
       this.nextBlockIndex += 1
       this.toolDrafts.set(callIndex, draft)
@@ -805,11 +896,7 @@ class ChatCompletionsStreamMapperImpl implements OpenAIStreamMapper {
   private finalizeStream(): readonly LlmStreamChunk[] {
     if (this.hasEmittedStop) return []
     const chunks: LlmStreamChunk[] = []
-    for (const [callIndex, draft] of this.toolDrafts.entries()) {
-      if (!draft.hasEmittedStart) {
-        this.emitToolStartAndFlushBuffer(draft, callIndex, chunks)
-      }
-    }
+    this.closeAllToolDrafts(chunks)
     for (const blockIndex of [...this.openBlockIndices].sort((left, right) => left - right)) {
       chunks.push({ type: 'block_stop', index: blockIndex })
     }

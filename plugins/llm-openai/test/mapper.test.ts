@@ -1,13 +1,19 @@
 import {
   ContentBlockType,
+  createStreamingToolCoordinator,
+  createToolRegistry,
   FinishReason,
   LlmErrorCode,
   LlmMessageRole,
   type LlmStreamChunk,
   type LlmStreamRequest,
+  StreamingToolAdmissionStatus,
+  ToolApprovalPolicy,
+  ToolRiskLevel,
 } from '@elysia-ai/agent'
 import { ConfigErrorCode, ElysiaError } from '@elysia-ai/kernel'
 import { describe, expect, it } from 'vitest'
+import { z } from 'zod'
 import {
   buildOpenAIEndpointUrl,
   buildOpenAIModelList,
@@ -29,6 +35,7 @@ import {
   type SseFrame,
   sanitizeEndpointUrlForLog,
 } from '../src/index.ts'
+import { isOpenAIReasoningModel } from '../src/mapper.ts'
 
 const ENCODER = new TextEncoder()
 const SAMPLE_TEMPERATURE = 0.2
@@ -308,12 +315,13 @@ describe('Model descriptors & 4-bucket mutually exclusive TokenUsageBuckets', ()
 
 describe('Request payload mapping for Chat Completions & Responses APIs', () => {
   it('maps multimodal, tool_use, tool_result, and options to Chat Completions payload', () => {
-    const req = createSampleLlmRequest()
+    const req = createSampleLlmRequest({ modelId: 'openai/gpt-4.1' })
     const payload = mapRequestToChatCompletionsPayload(req)
-    expect(payload.model).toBe('gpt-5')
+    expect(payload.model).toBe('gpt-4.1')
     expect(payload.stream).toBe(true)
     expect(payload.stream_options).toEqual({ include_usage: true })
     expect(payload.max_tokens).toBe(SAMPLE_MAX_TOKENS)
+    expect(payload.max_completion_tokens).toBeUndefined()
     expect(payload.temperature).toBe(SAMPLE_TEMPERATURE)
     expect(payload.reasoning_effort).toBe('high')
     expect(payload.tools).toEqual([
@@ -363,12 +371,51 @@ describe('Request payload mapping for Chat Completions & Responses APIs', () => 
     expect(ollamaPayload.model).toBe('qwen2.5')
     expect(ollamaPayload.stream_options).toBeUndefined()
     expect(ollamaPayload.reasoning_effort).toBeUndefined()
+    expect(ollamaPayload.max_tokens).toBe(SAMPLE_MAX_TOKENS)
+    expect(ollamaPayload.temperature).toBe(SAMPLE_TEMPERATURE)
+  })
+
+  it('sends max_completion_tokens without temperature for gpt-5 and o-series reasoning models', () => {
+    for (const reasoningName of [
+      'gpt-5',
+      'gpt-5-mini',
+      'o1',
+      'o1-mini',
+      'o3',
+      'o3-mini',
+      'o4-mini',
+    ]) {
+      expect(isOpenAIReasoningModel(reasoningName)).toBe(true)
+    }
+    for (const standardName of [
+      'gpt-4o',
+      'gpt-4.1',
+      'gpt-4.1-mini',
+      'qwen2.5',
+      'o300',
+      'my-gpt-5',
+    ]) {
+      expect(isOpenAIReasoningModel(standardName)).toBe(false)
+    }
+
+    for (const modelId of ['openai/gpt-5', 'openai/o3-mini', 'openai/o4-mini']) {
+      const chatPayload = mapRequestToChatCompletionsPayload(createSampleLlmRequest({ modelId }))
+      expect(chatPayload.max_completion_tokens).toBe(SAMPLE_MAX_TOKENS)
+      expect('max_tokens' in chatPayload).toBe(false)
+      expect('temperature' in chatPayload).toBe(false)
+      expect(chatPayload.reasoning_effort).toBe('high')
+
+      const responsesPayload = mapRequestToResponsesPayload(createSampleLlmRequest({ modelId }))
+      expect(responsesPayload.max_output_tokens).toBe(SAMPLE_MAX_TOKENS)
+      expect('temperature' in responsesPayload).toBe(false)
+      expect(responsesPayload.reasoning).toEqual({ effort: 'high' })
+    }
   })
 
   it('maps system instructions, multimodal items, function_call, and function_call_output to Responses payload', () => {
-    const req = createSampleLlmRequest()
+    const req = createSampleLlmRequest({ modelId: 'openai/gpt-4.1' })
     const payload = mapRequestToResponsesPayload(req)
-    expect(payload.model).toBe('gpt-5')
+    expect(payload.model).toBe('gpt-4.1')
     expect(payload.stream).toBe(true)
     expect(payload.instructions).toBe('You are Elysia.\n\nBe concise.')
     expect(payload.max_output_tokens).toBe(SAMPLE_MAX_TOKENS)
@@ -644,6 +691,168 @@ describe('Chat Completions SSE stream mapper', () => {
         retryable: true,
       }),
     )
+  })
+
+  it('emits early block_stop on callIndex transition and finish_reason=tool_calls before [DONE] to unlock mid-stream tool prefetch', async () => {
+    const mapper = createChatCompletionsStreamMapper('openai/gpt-4.1')
+    const registry = createToolRegistry()
+    registry.register({
+      name: 'read_file',
+      description: 'Read file content',
+      inputSchema: z.object({ path: z.string() }),
+      riskLevel: ToolRiskLevel.LOW,
+      requiredCapabilities: [],
+      needsApproval: ToolApprovalPolicy.NEVER,
+      readOnly: true,
+      destructive: false,
+      concurrencySafe: true,
+      execute: async () => ({ ok: true, content: [{ type: ContentBlockType.TEXT, text: 'ok' }] }),
+    })
+
+    const launchedCallIds: string[] = []
+    const coordinator = createStreamingToolCoordinator({
+      registry,
+      pipeline: {
+        executeCall: async (call) => {
+          launchedCallIds.push(call.toolCallId)
+          return {
+            toolCallId: call.toolCallId,
+            toolName: call.toolName,
+            result: { ok: true, content: [{ type: ContentBlockType.TEXT, text: 'content' }] },
+            shouldStopTurn: false,
+          }
+        },
+        executeBatch: async () => [],
+      },
+      stepOptions: {
+        sessionId: 'sess_early',
+        turnId: 'turn_early',
+        stepId: 'step_early',
+        principal: { userId: 'u1', displayName: 'Alice', role: 'member', isAdmin: false },
+        signal: new AbortController().signal,
+      },
+    })
+
+    const feedChunks = (chunks: readonly LlmStreamChunk[]): readonly string[] => {
+      const admitted: string[] = []
+      for (const chunk of chunks) {
+        const decision = coordinator.onChunk(chunk)
+        if (decision?.status === StreamingToolAdmissionStatus.PREFETCHED) {
+          admitted.push(decision.toolCallId)
+        }
+      }
+      return admitted
+    }
+
+    // Tool 0 streams valid complete JSON across two frames.
+    const frame1 = mapper.handleEvent(
+      null,
+      JSON.stringify({
+        id: 'cmpl_early',
+        choices: [
+          {
+            index: 0,
+            delta: {
+              tool_calls: [
+                {
+                  index: 0,
+                  id: 'call_early_1',
+                  function: { name: 'read_file', arguments: '{"path":' },
+                },
+              ],
+            },
+            finish_reason: null,
+          },
+        ],
+      }),
+    )
+    expect(feedChunks(frame1)).toEqual([])
+
+    const frame2 = mapper.handleEvent(
+      null,
+      JSON.stringify({
+        id: 'cmpl_early',
+        choices: [
+          {
+            index: 0,
+            delta: { tool_calls: [{ index: 0, function: { arguments: '"a.ts"}' } }] },
+            finish_reason: null,
+          },
+        ],
+      }),
+    )
+    expect(frame2.some((chunk) => chunk.type === 'block_stop')).toBe(false)
+    expect(feedChunks(frame2)).toEqual([])
+
+    // Transition to higher callIndex=1 must immediately emit block_stop(0) and prefetch call_early_1 mid-stream!
+    const frame3 = mapper.handleEvent(
+      null,
+      JSON.stringify({
+        id: 'cmpl_early',
+        choices: [
+          {
+            index: 0,
+            delta: {
+              tool_calls: [
+                {
+                  index: 1,
+                  id: 'call_early_2',
+                  function: { name: 'read_file', arguments: '{"path":"b.ts"}' },
+                },
+              ],
+            },
+            finish_reason: null,
+          },
+        ],
+      }),
+    )
+    expect(frame3).toEqual([
+      { type: 'block_stop', index: 0 },
+      {
+        type: 'block_start',
+        index: 1,
+        blockType: 'tool_use',
+        toolUseId: 'call_early_2',
+        toolName: 'read_file',
+      },
+      { type: 'tool_input_delta', index: 1, partialJson: '{"path":"b.ts"}' },
+    ])
+    expect(feedChunks(frame3)).toEqual(['call_early_1'])
+    expect(launchedCallIds).toEqual(['call_early_1'])
+
+    // finish_reason='tool_calls' must immediately emit block_stop(1) BEFORE trailing usage frame or [DONE]!
+    const frame4 = mapper.handleEvent(
+      null,
+      JSON.stringify({
+        id: 'cmpl_early',
+        choices: [{ index: 0, delta: {}, finish_reason: 'tool_calls' }],
+      }),
+    )
+    expect(frame4).toEqual([{ type: 'block_stop', index: 1 }])
+    expect(feedChunks(frame4)).toEqual(['call_early_2'])
+    expect(launchedCallIds).toEqual(['call_early_1', 'call_early_2'])
+
+    // Trailing usage frame and [DONE] must emit usage + message_stop with zero duplicate block_stop chunks.
+    const frame5 = mapper.handleEvent(
+      null,
+      JSON.stringify({
+        id: 'cmpl_early',
+        choices: [],
+        usage: { prompt_tokens: 50, completion_tokens: 20 },
+      }),
+    )
+    expect(frame5).toEqual([])
+
+    const doneChunks = mapper.handleEvent(null, '[DONE]')
+    expect(doneChunks).toEqual([
+      {
+        type: 'usage',
+        usage: { uncachedInput: 50, cacheRead: 0, cacheWrite: 0, output: 20, reasoning: 0 },
+      },
+      { type: 'message_stop', finishReason: FinishReason.TOOL_USE },
+    ])
+
+    await coordinator.discard('test_cleanup')
   })
 })
 

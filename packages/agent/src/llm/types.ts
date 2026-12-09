@@ -53,11 +53,12 @@ export interface TextContentBlock {
   readonly text: string
 }
 
-/** Model reasoning / chain-of-thought block with optional vendor signature. */
+/** Model reasoning / chain-of-thought block with optional vendor signature or redacted payload. */
 export interface ThinkingContentBlock {
   readonly type: 'thinking'
   readonly thinking: string
   readonly signature?: string
+  readonly redactedData?: string
 }
 
 /** Image block referencing either a URL or inline base64 payload. */
@@ -191,9 +192,15 @@ export type LlmStreamChunk =
       readonly blockType: 'text' | 'thinking' | 'tool_use'
       readonly toolUseId?: string
       readonly toolName?: string
+      readonly redactedData?: string
     }
   | { readonly type: 'text_delta'; readonly index: number; readonly text: string }
   | { readonly type: 'thinking_delta'; readonly index: number; readonly thinking: string }
+  | {
+      readonly type: 'thinking_signature_delta'
+      readonly index: number
+      readonly signature: string
+    }
   | { readonly type: 'tool_input_delta'; readonly index: number; readonly partialJson: string }
   | { readonly type: 'block_stop'; readonly index: number }
   | { readonly type: 'usage'; readonly usage: TokenUsageBuckets }
@@ -327,6 +334,7 @@ export const ContentBlockSchema: z.ZodType<ContentBlock> = z.lazy(() =>
         type: z.literal(ContentBlockType.THINKING),
         thinking: z.string(),
         signature: z.string().optional(),
+        redactedData: z.string().optional(),
       })
       .strict(),
     z

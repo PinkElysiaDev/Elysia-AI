@@ -54,6 +54,7 @@ export interface AnthropicSystemTextBlock {
 export type AnthropicContentBlock =
   | { readonly type: 'text'; readonly text: string }
   | { readonly type: 'thinking'; readonly thinking: string; readonly signature: string }
+  | { readonly type: 'redacted_thinking'; readonly data: string }
   | {
       readonly type: 'image'
       readonly source:
@@ -209,6 +210,9 @@ function mapContentBlockToAnthropic(block: ContentBlock): AnthropicContentBlock 
     case ContentBlockType.TEXT:
       return { type: 'text', text: block.text }
     case ContentBlockType.THINKING:
+      if (block.redactedData !== undefined && block.redactedData.length > 0) {
+        return { type: 'redacted_thinking', data: block.redactedData }
+      }
       if (!block.signature) return null
       return { type: 'thinking', thinking: block.thinking, signature: block.signature }
     case ContentBlockType.IMAGE:
@@ -446,6 +450,52 @@ function buildUsageChunkFromState(state: AnthropicStreamMapperState): LlmStreamC
   }
 }
 
+function mapThinkingBlockStart(
+  index: number,
+  block: Readonly<Record<string, unknown>>,
+  state: AnthropicStreamMapperState,
+): readonly LlmStreamChunk[] {
+  state.activeBlockTypes.set(index, 'thinking')
+  const chunks: LlmStreamChunk[] = [{ type: 'block_start', index, blockType: 'thinking' }]
+  if (typeof block.thinking === 'string' && block.thinking.length > 0) {
+    chunks.push({ type: 'thinking_delta', index, thinking: block.thinking })
+  }
+  if (typeof block.signature === 'string' && block.signature.length > 0) {
+    chunks.push({ type: 'thinking_signature_delta', index, signature: block.signature })
+  }
+  return chunks
+}
+
+function mapRedactedThinkingBlockStart(
+  index: number,
+  block: Readonly<Record<string, unknown>>,
+  state: AnthropicStreamMapperState,
+): readonly LlmStreamChunk[] {
+  if (typeof block.data !== 'string' || block.data.length === 0) return []
+  state.activeBlockTypes.set(index, 'thinking')
+  return [{ type: 'block_start', index, blockType: 'thinking', redactedData: block.data }]
+}
+
+function mapToolUseBlockStart(
+  index: number,
+  block: Readonly<Record<string, unknown>>,
+  state: AnthropicStreamMapperState,
+): readonly LlmStreamChunk[] {
+  state.activeBlockTypes.set(index, 'tool_use')
+  if (isPlainRecord(block.input) && Object.keys(block.input).length > 0) {
+    state.pendingToolInitialInputs.set(index, block.input)
+  }
+  return [
+    {
+      type: 'block_start',
+      index,
+      blockType: 'tool_use',
+      toolUseId: typeof block.id === 'string' ? block.id : '',
+      toolName: typeof block.name === 'string' ? block.name : '',
+    },
+  ]
+}
+
 function mapContentBlockStartEvent(
   payload: Record<string, unknown>,
   state: AnthropicStreamMapperState,
@@ -463,27 +513,13 @@ function mapContentBlockStartEvent(
     return chunks
   }
   if (block.type === 'thinking') {
-    state.activeBlockTypes.set(index, 'thinking')
-    const chunks: LlmStreamChunk[] = [{ type: 'block_start', index, blockType: 'thinking' }]
-    if (typeof block.thinking === 'string' && block.thinking.length > 0) {
-      chunks.push({ type: 'thinking_delta', index, thinking: block.thinking })
-    }
-    return chunks
+    return mapThinkingBlockStart(index, block, state)
+  }
+  if (block.type === 'redacted_thinking') {
+    return mapRedactedThinkingBlockStart(index, block, state)
   }
   if (block.type === 'tool_use') {
-    state.activeBlockTypes.set(index, 'tool_use')
-    if (isPlainRecord(block.input) && Object.keys(block.input).length > 0) {
-      state.pendingToolInitialInputs.set(index, block.input)
-    }
-    return [
-      {
-        type: 'block_start',
-        index,
-        blockType: 'tool_use',
-        toolUseId: typeof block.id === 'string' ? block.id : '',
-        toolName: typeof block.name === 'string' ? block.name : '',
-      },
-    ]
+    return mapToolUseBlockStart(index, block, state)
   }
   return []
 }
@@ -501,6 +537,13 @@ function mapContentBlockDeltaEvent(
   }
   if (delta.type === 'thinking_delta' && typeof delta.thinking === 'string') {
     return [{ type: 'thinking_delta', index, thinking: delta.thinking }]
+  }
+  if (
+    delta.type === 'signature_delta' &&
+    typeof delta.signature === 'string' &&
+    delta.signature.length > 0
+  ) {
+    return [{ type: 'thinking_signature_delta', index, signature: delta.signature }]
   }
   if (delta.type === 'input_json_delta' && typeof delta.partial_json === 'string') {
     state.toolDeltaReceivedIndices.add(index)

@@ -1,4 +1,6 @@
 import {
+  type ContentBlock,
+  ContentBlockSchema,
   ContentBlockType,
   FinishReason,
   LlmErrorCode,
@@ -169,6 +171,11 @@ describe('buildAnthropicMessagesRequest wire mapping', () => {
               signature: 'sig_abc123',
             },
             {
+              type: ContentBlockType.THINKING,
+              thinking: '',
+              redactedData: 'EqoBCgIYAhIM_opaque_redacted',
+            },
+            {
               type: ContentBlockType.TOOL_USE,
               id: 'toolu_1',
               name: 'core.get_time',
@@ -229,6 +236,7 @@ describe('buildAnthropicMessagesRequest wire mapping', () => {
     ])
     expect(body.messages[1]?.content).toEqual([
       { type: 'thinking', thinking: 'signed reasoning', signature: 'sig_abc123' },
+      { type: 'redacted_thinking', data: 'EqoBCgIYAhIM_opaque_redacted' },
       { type: 'tool_use', id: 'toolu_1', name: 'core.get_time', input: { tz: 'UTC' } },
     ])
     expect(body.messages[2]).toEqual({
@@ -340,7 +348,7 @@ describe('mapAnthropicSseEventToChunks streaming translation and 4-bucket usage'
         payload: {
           type: 'content_block_delta',
           index: 0,
-          delta: { type: 'signature_delta', signature: 'sig_ignored_safely' },
+          delta: { type: 'signature_delta', signature: 'sig_verified_01' },
         },
       },
       { event: 'content_block_stop', payload: { type: 'content_block_stop', index: 0 } },
@@ -420,6 +428,7 @@ describe('mapAnthropicSseEventToChunks streaming translation and 4-bucket usage'
       { type: 'message_start', model: 'claude-sonnet-4-5-20250929', requestId: 'msg_01' },
       { type: 'block_start', index: 0, blockType: 'thinking' },
       { type: 'thinking_delta', index: 0, thinking: 'Checking clock' },
+      { type: 'thinking_signature_delta', index: 0, signature: 'sig_verified_01' },
       { type: 'block_stop', index: 0 },
       { type: 'block_start', index: 1, blockType: 'text' },
       { type: 'text_delta', index: 1, text: 'Let me ' },
@@ -600,6 +609,203 @@ describe('mapAnthropicSseEventToChunks streaming translation and 4-bucket usage'
         output: FINAL_OUTPUT_TOKENS,
         reasoning: 0,
       },
+    })
+  })
+
+  it('preserves initial signature, multi-delta signature_delta, and redacted_thinking across SSE -> accumulator -> replay round-trip', () => {
+    const state = createAnthropicStreamMapperState('anthropic/claude-sonnet-4-5')
+    const sseEvents: ReadonlyArray<{ readonly event: string; readonly payload: unknown }> = [
+      {
+        event: 'message_start',
+        payload: {
+          type: 'message_start',
+          message: { id: 'msg_rt_1', model: 'claude-sonnet-4-5' },
+        },
+      },
+      {
+        event: 'content_block_start',
+        payload: {
+          type: 'content_block_start',
+          index: 0,
+          content_block: {
+            type: 'thinking',
+            thinking: 'Initial ',
+            signature: 'sig_init_',
+          },
+        },
+      },
+      {
+        event: 'content_block_delta',
+        payload: {
+          type: 'content_block_delta',
+          index: 0,
+          delta: { type: 'thinking_delta', thinking: 'reasoning.' },
+        },
+      },
+      {
+        event: 'content_block_delta',
+        payload: {
+          type: 'content_block_delta',
+          index: 0,
+          delta: { type: 'signature_delta', signature: 'partA_' },
+        },
+      },
+      {
+        event: 'content_block_delta',
+        payload: {
+          type: 'content_block_delta',
+          index: 0,
+          delta: { type: 'signature_delta', signature: 'partB' },
+        },
+      },
+      { event: 'content_block_stop', payload: { type: 'content_block_stop', index: 0 } },
+      {
+        event: 'content_block_start',
+        payload: {
+          type: 'content_block_start',
+          index: 1,
+          content_block: {
+            type: 'redacted_thinking',
+            data: 'EqoBCgIYAhIM_redacted_ciphertext_123',
+          },
+        },
+      },
+      { event: 'content_block_stop', payload: { type: 'content_block_stop', index: 1 } },
+      {
+        event: 'content_block_start',
+        payload: {
+          type: 'content_block_start',
+          index: 2,
+          content_block: {
+            type: 'tool_use',
+            id: 'toolu_rt_1',
+            name: 'core.get_time',
+            input: { tz: 'UTC' },
+          },
+        },
+      },
+      { event: 'content_block_stop', payload: { type: 'content_block_stop', index: 2 } },
+      {
+        event: 'message_delta',
+        payload: { type: 'message_delta', delta: { stop_reason: 'tool_use' } },
+      },
+      { event: 'message_stop', payload: { type: 'message_stop' } },
+    ]
+
+    const chunks: LlmStreamChunk[] = []
+    for (const item of sseEvents) {
+      chunks.push(...mapAnthropicSseEventToChunks(item.event, JSON.stringify(item.payload), state))
+    }
+
+    expect(chunks).toEqual([
+      { type: 'message_start', model: 'claude-sonnet-4-5', requestId: 'msg_rt_1' },
+      { type: 'block_start', index: 0, blockType: 'thinking' },
+      { type: 'thinking_delta', index: 0, thinking: 'Initial ' },
+      { type: 'thinking_signature_delta', index: 0, signature: 'sig_init_' },
+      { type: 'thinking_delta', index: 0, thinking: 'reasoning.' },
+      { type: 'thinking_signature_delta', index: 0, signature: 'partA_' },
+      { type: 'thinking_signature_delta', index: 0, signature: 'partB' },
+      { type: 'block_stop', index: 0 },
+      {
+        type: 'block_start',
+        index: 1,
+        blockType: 'thinking',
+        redactedData: 'EqoBCgIYAhIM_redacted_ciphertext_123',
+      },
+      { type: 'block_stop', index: 1 },
+      {
+        type: 'block_start',
+        index: 2,
+        blockType: 'tool_use',
+        toolUseId: 'toolu_rt_1',
+        toolName: 'core.get_time',
+      },
+      { type: 'tool_input_delta', index: 2, partialJson: '{"tz":"UTC"}' },
+      { type: 'block_stop', index: 2 },
+      { type: 'message_stop', finishReason: FinishReason.TOOL_USE },
+    ])
+
+    // Accumulate emitted stream chunks into provider-neutral ContentBlocks and validate via Zod schema.
+    const drafts = new Map<
+      number,
+      {
+        readonly blockType: 'text' | 'thinking' | 'tool_use'
+        readonly toolUseId?: string
+        readonly toolName?: string
+        readonly redactedData?: string
+        readonly parts: string[]
+        readonly signatureParts: string[]
+      }
+    >()
+    for (const chunk of chunks) {
+      if (chunk.type === 'block_start') {
+        drafts.set(chunk.index, {
+          blockType: chunk.blockType,
+          toolUseId: chunk.toolUseId,
+          toolName: chunk.toolName,
+          redactedData: chunk.redactedData,
+          parts: [],
+          signatureParts: [],
+        })
+      } else if (chunk.type === 'thinking_delta') {
+        drafts.get(chunk.index)?.parts.push(chunk.thinking)
+      } else if (chunk.type === 'thinking_signature_delta') {
+        drafts.get(chunk.index)?.signatureParts.push(chunk.signature)
+      } else if (chunk.type === 'tool_input_delta') {
+        drafts.get(chunk.index)?.parts.push(chunk.partialJson)
+      }
+    }
+
+    const assistantBlocks: ContentBlock[] = [...drafts.entries()]
+      .sort(([left], [right]) => left - right)
+      .map(([, draft]) => {
+        if (draft.blockType === 'thinking') {
+          const signature = draft.signatureParts.join('')
+          return ContentBlockSchema.parse({
+            type: ContentBlockType.THINKING,
+            thinking: draft.parts.join(''),
+            ...(signature.length > 0 ? { signature } : {}),
+            ...(draft.redactedData ? { redactedData: draft.redactedData } : {}),
+          })
+        }
+        return ContentBlockSchema.parse({
+          type: ContentBlockType.TOOL_USE,
+          id: draft.toolUseId ?? '',
+          name: draft.toolName ?? '',
+          input: JSON.parse(draft.parts.join('')) as Record<string, unknown>,
+        })
+      })
+
+    const replayed = buildAnthropicMessagesRequest(
+      createBaseRequest({
+        messages: [
+          {
+            role: LlmMessageRole.USER,
+            content: [{ type: ContentBlockType.TEXT, text: 'Check current time' }],
+          },
+          { role: LlmMessageRole.ASSISTANT, content: assistantBlocks },
+          {
+            role: LlmMessageRole.USER,
+            content: [
+              {
+                type: ContentBlockType.TOOL_RESULT,
+                toolUseId: 'toolu_rt_1',
+                isError: false,
+                content: [{ type: ContentBlockType.TEXT, text: '2026-12-10T00:00:00Z' }],
+              },
+            ],
+          },
+        ],
+      }),
+    )
+
+    expect(replayed.messages[1]).toEqual({
+      role: 'assistant',
+      content: [
+        { type: 'thinking', thinking: 'Initial reasoning.', signature: 'sig_init_partA_partB' },
+        { type: 'redacted_thinking', data: 'EqoBCgIYAhIM_redacted_ciphertext_123' },
+        { type: 'tool_use', id: 'toolu_rt_1', name: 'core.get_time', input: { tz: 'UTC' } },
+      ],
     })
   })
 })

@@ -1,10 +1,23 @@
 import {
+  type AgentEventRecord,
+  AgentLoopConfigSchema,
+  type AppendEventInput,
   ContentBlockType,
+  createToolRegistry,
+  type DurableInbox,
+  type EventAppender,
   FinishReason,
   LlmErrorCode,
   LlmMessageRole,
   LlmService,
+  type LlmStreamChunk,
   type LlmStreamRequest,
+  PromptComposer,
+  type StreamingToolPipelineExecutor,
+  ToolApprovalPolicy,
+  ToolRiskLevel,
+  TurnMachine,
+  TurnPhase,
 } from '@elysia-ai/agent'
 import {
   type Context,
@@ -17,6 +30,7 @@ import {
   ShutdownReason,
 } from '@elysia-ai/kernel'
 import { afterEach, describe, expect, it } from 'vitest'
+import { z } from 'zod'
 import { anthropicLlmPlugin } from '../src/index.ts'
 import { AnthropicLlmProvider, type FetchLike } from '../src/provider.ts'
 import { parseSseStream } from '../src/sse.ts'
@@ -668,5 +682,337 @@ describe('AnthropicLlmProvider end-to-end streaming, dynamic secrets, retries, a
     }, 10)
     await expect(errorStreamPromise).rejects.toThrow('error-body-abort-with-hanging-cancel')
     expect(isErrorBodyCancelInvoked).toBe(true)
+  })
+
+  it('preserves thinking signature_delta and redacted_thinking end-to-end across TurnMachine multi-step tool round-trip and LlmService.complete()', async () => {
+    const { kernel } = createSilentKernel()
+    await kernel
+      .mountRootChild(RootChildGroup.CONTROL_PLANE, (ctx) => {
+        new MutableSecretConfigService(ctx, { 'anthropic.apiKey': INITIAL_API_KEY })
+      })
+      .await()
+    await kernel.mountRootChild(RootChildGroup.BUSINESS, LlmService, {}).await()
+
+    const step1Frames: ReadonlyArray<readonly [string, unknown]> = [
+      [
+        'message_start',
+        {
+          type: 'message_start',
+          message: { id: 'msg_turn_1', model: 'claude-sonnet-4-5', usage: { input_tokens: 120 } },
+        },
+      ],
+      [
+        'content_block_start',
+        {
+          type: 'content_block_start',
+          index: 0,
+          content_block: { type: 'thinking', thinking: '' },
+        },
+      ],
+      [
+        'content_block_delta',
+        {
+          type: 'content_block_delta',
+          index: 0,
+          delta: { type: 'thinking_delta', thinking: 'Need UTC clock.' },
+        },
+      ],
+      [
+        'content_block_delta',
+        {
+          type: 'content_block_delta',
+          index: 0,
+          delta: { type: 'signature_delta', signature: 'sig_turn_alpha_' },
+        },
+      ],
+      [
+        'content_block_delta',
+        {
+          type: 'content_block_delta',
+          index: 0,
+          delta: { type: 'signature_delta', signature: 'beta_99' },
+        },
+      ],
+      ['content_block_stop', { type: 'content_block_stop', index: 0 }],
+      [
+        'content_block_start',
+        {
+          type: 'content_block_start',
+          index: 1,
+          content_block: {
+            type: 'redacted_thinking',
+            data: 'EqoBCgIYAhIM_redacted_turn_payload',
+          },
+        },
+      ],
+      ['content_block_stop', { type: 'content_block_stop', index: 1 }],
+      [
+        'content_block_start',
+        {
+          type: 'content_block_start',
+          index: 2,
+          content_block: {
+            type: 'tool_use',
+            id: 'toolu_clock_1',
+            name: 'core.get_time',
+            input: {},
+          },
+        },
+      ],
+      [
+        'content_block_delta',
+        {
+          type: 'content_block_delta',
+          index: 2,
+          delta: { type: 'input_json_delta', partial_json: '{"tz":"UTC"}' },
+        },
+      ],
+      ['content_block_stop', { type: 'content_block_stop', index: 2 }],
+      [
+        'message_delta',
+        {
+          type: 'message_delta',
+          delta: { stop_reason: 'tool_use' },
+          usage: { output_tokens: 45 },
+        },
+      ],
+      ['message_stop', { type: 'message_stop' }],
+    ]
+    const step2Frames: ReadonlyArray<readonly [string, unknown]> = [
+      [
+        'message_start',
+        {
+          type: 'message_start',
+          message: { id: 'msg_turn_2', model: 'claude-sonnet-4-5', usage: { input_tokens: 180 } },
+        },
+      ],
+      [
+        'content_block_start',
+        { type: 'content_block_start', index: 0, content_block: { type: 'text', text: '' } },
+      ],
+      [
+        'content_block_delta',
+        {
+          type: 'content_block_delta',
+          index: 0,
+          delta: { type: 'text_delta', text: 'Current UTC time is 2026-12-10T00:00:00Z.' },
+        },
+      ],
+      ['content_block_stop', { type: 'content_block_stop', index: 0 }],
+      [
+        'message_delta',
+        {
+          type: 'message_delta',
+          delta: { stop_reason: 'end_turn' },
+          usage: { output_tokens: 20 },
+        },
+      ],
+      ['message_stop', { type: 'message_stop' }],
+    ]
+    const encodeFrames = (frames: ReadonlyArray<readonly [string, unknown]>): string =>
+      frames
+        .map(([eventName, payload]) => `event: ${eventName}\ndata: ${JSON.stringify(payload)}\n\n`)
+        .join('')
+
+    const capturedRequestBodies: Array<Record<string, unknown>> = []
+    let fetchCount = 0
+    const provider = new AnthropicLlmProvider({
+      config: { apiKey: INITIAL_API_KEY },
+      fetchFn: async (_input, init) => {
+        fetchCount += 1
+        capturedRequestBodies.push(
+          JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>,
+        )
+        // Call 1: LlmService.complete(); Call 2: TurnMachine step 1; Call 3: TurnMachine step 2.
+        const sse = fetchCount <= 2 ? encodeFrames(step1Frames) : encodeFrames(step2Frames)
+        return createChunkedSseResponse(sse, SMALL_CHUNK_BYTES)
+      },
+    })
+
+    const llm = kernel.root.get('llm', true) as LlmService
+    llm.registerProvider(provider)
+
+    // 1) Verify LlmService.complete() preserves both signature and redactedData.
+    const directComplete = await llm.complete(createSampleRequest())
+    expect(directComplete.content).toEqual([
+      {
+        type: ContentBlockType.THINKING,
+        thinking: 'Need UTC clock.',
+        signature: 'sig_turn_alpha_beta_99',
+      },
+      {
+        type: ContentBlockType.THINKING,
+        thinking: '',
+        redactedData: 'EqoBCgIYAhIM_redacted_turn_payload',
+      },
+      {
+        type: ContentBlockType.TOOL_USE,
+        id: 'toolu_clock_1',
+        name: 'core.get_time',
+        input: { tz: 'UTC' },
+      },
+    ])
+
+    // 2) Verify TurnMachine commits signed + redacted thinking blocks and replays them identically in step 2.
+    const storedEvents: AgentEventRecord[] = []
+    let nextSeq = 1
+    const pushEvent = (input: AppendEventInput): AgentEventRecord => {
+      const record: AgentEventRecord = {
+        sessionId: input.sessionId,
+        seq: nextSeq,
+        turnId: input.turnId,
+        stepId: input.stepId ?? null,
+        type: input.type,
+        surface: input.surface ?? 'append',
+        ignorable: input.ignorable ?? 0,
+        payload: input.payload,
+        createdAt: input.createdAt ?? Date.now(),
+      }
+      nextSeq += 1
+      storedEvents.push(record)
+      return record
+    }
+    const stubAppender = {
+      isClosed: false,
+      append: async (input: AppendEventInput) => pushEvent(input),
+      appendBatchInSession: async (_sessionId: string, inputs: readonly AppendEventInput[]) =>
+        inputs.map((item) => pushEvent(item)),
+      loadEventsFromLatestReplace: async () => [...storedEvents],
+      addSessionTokenUsage: async () => {},
+    } as unknown as EventAppender
+    const stubInbox = {
+      listPending: async () => ({ steer: [], followup: [] }),
+      dequeueAllSteer: async () => [],
+    } as unknown as DurableInbox
+    const registry = createToolRegistry()
+    registry.register({
+      name: 'core.get_time',
+      description: 'Read current UTC clock',
+      inputSchema: z.object({ tz: z.string() }),
+      riskLevel: ToolRiskLevel.LOW,
+      requiredCapabilities: [],
+      needsApproval: ToolApprovalPolicy.NEVER,
+      readOnly: true,
+      destructive: false,
+      concurrencySafe: true,
+      execute: async () => ({
+        ok: true,
+        content: [{ type: ContentBlockType.TEXT, text: '2026-12-10T00:00:00Z' }],
+      }),
+    })
+    const stubPipeline: StreamingToolPipelineExecutor = {
+      executeCall: async (call) => ({
+        toolCallId: call.toolCallId,
+        toolName: call.toolName,
+        result: {
+          ok: true,
+          content: [{ type: ContentBlockType.TEXT, text: '2026-12-10T00:00:00Z' }],
+        },
+        shouldStopTurn: false,
+      }),
+      executeBatch: async (calls) =>
+        calls.map((call) => ({
+          toolCallId: call.toolCallId,
+          toolName: call.toolName,
+          result: {
+            ok: true,
+            content: [{ type: ContentBlockType.TEXT, text: '2026-12-10T00:00:00Z' }],
+          },
+          shouldStopTurn: false,
+        })),
+    }
+
+    const machine = new TurnMachine({
+      ctx: kernel.root,
+      llm,
+      appender: stubAppender,
+      inbox: stubInbox,
+      registry,
+      pipeline: stubPipeline,
+      promptComposer: new PromptComposer(),
+      config: AgentLoopConfigSchema.parse({ enableStreamingToolPrefetch: false }),
+      sessionId: 'sess_thinking_rt',
+      turnId: 'turn_thinking_rt',
+      modelId: 'anthropic/claude-sonnet-4-5',
+      initialContent: [{ type: ContentBlockType.TEXT, text: 'What time is it in UTC?' }],
+      principal: { userId: 'u_test', displayName: 'Tester', role: 'member', isAdmin: false },
+      signal: new AbortController().signal,
+    })
+
+    const outcome = await machine.run()
+    expect(outcome.finalPhase).toBe(TurnPhase.COMPLETED)
+    expect(outcome.stepCount).toBe(2)
+    expect(outcome.finalText).toBe('Current UTC time is 2026-12-10T00:00:00Z.')
+
+    // Step 2 outbound payload (3rd fetch call) must replay exact thinking signature and redacted_thinking before tool_use.
+    const step2Payload = capturedRequestBodies[2]
+    const replayedMessages = step2Payload?.messages as Array<{
+      readonly role: string
+      readonly content: readonly Record<string, unknown>[]
+    }>
+    expect(replayedMessages[1]).toEqual({
+      role: 'assistant',
+      content: [
+        {
+          type: 'thinking',
+          thinking: 'Need UTC clock.',
+          signature: 'sig_turn_alpha_beta_99',
+        },
+        {
+          type: 'redacted_thinking',
+          data: 'EqoBCgIYAhIM_redacted_turn_payload',
+        },
+        {
+          type: 'tool_use',
+          id: 'toolu_clock_1',
+          name: 'core.get_time',
+          input: { tz: 'UTC' },
+        },
+      ],
+    })
+  })
+
+  it('breaks out of SSE loop and cancels reader immediately on message_stop without waiting for keep-alive EOF', async () => {
+    let isReaderCanceled = false
+    const ssePayload = [
+      'event: message_start\ndata: {"type":"message_start","message":{"id":"msg_ka","model":"claude-sonnet-4-5"}}\n\n',
+      'event: content_block_start\ndata: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}\n\n',
+      'event: content_block_delta\ndata: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Done."}}\n\n',
+      'event: content_block_stop\ndata: {"type":"content_block_stop","index":0}\n\n',
+      'event: message_delta\ndata: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5}}\n\n',
+      'event: message_stop\ndata: {"type":"message_stop"}\n\n',
+    ].join('')
+
+    // Keep-alive stream: delivers message_stop then leaves socket open forever unless cancelled.
+    const keepAliveBody = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(new TextEncoder().encode(ssePayload))
+      },
+      cancel() {
+        isReaderCanceled = true
+      },
+    })
+
+    const provider = new AnthropicLlmProvider({
+      config: { apiKey: INITIAL_API_KEY, requestTimeoutMs: 1_000 },
+      fetchFn: async () =>
+        new Response(keepAliveBody, {
+          status: HTTP_STATUS_OK,
+          headers: { 'content-type': 'text/event-stream' },
+        }),
+    })
+
+    const startedAt = Date.now()
+    const receivedChunks: LlmStreamChunk[] = []
+    for await (const chunk of provider.stream(createSampleRequest())) {
+      receivedChunks.push(chunk)
+    }
+
+    expect(Date.now() - startedAt).toBeLessThan(500)
+    expect(receivedChunks.at(-1)).toEqual({
+      type: 'message_stop',
+      finishReason: FinishReason.STOP,
+    })
+    expect(isReaderCanceled).toBe(true)
   })
 })

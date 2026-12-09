@@ -25,6 +25,7 @@ import {
   resolveAnthropicModelCatalog,
 } from './config.ts'
 import {
+  type AnthropicStreamMapperState,
   buildAnthropicMessagesRequest,
   createAnthropicStreamMapperState,
   isAnthropicContextOverflowMessage,
@@ -549,13 +550,7 @@ export class AnthropicLlmProvider implements LlmProvider {
 
     const mapperState = createAnthropicStreamMapperState(req.modelId)
     try {
-      for await (const frame of parseSseStream(response.body, { signal: combinedSignal })) {
-        const chunks = mapAnthropicSseEventToChunks(frame.event, frame.data, mapperState)
-        for (const chunk of chunks) {
-          combinedSignal.throwIfAborted()
-          yield chunk
-        }
-      }
+      yield* this.#streamSseFrames(response.body, combinedSignal, mapperState)
     } catch (error: unknown) {
       throw mapTransportFailure(
         error,
@@ -574,6 +569,21 @@ export class AnthropicLlmProvider implements LlmProvider {
         httpStatus: HTTP_STATUS_BAD_GATEWAY,
         retryable: true,
       })
+    }
+  }
+
+  async *#streamSseFrames(
+    body: ReadableStream<Uint8Array>,
+    signal: AbortSignal,
+    mapperState: AnthropicStreamMapperState,
+  ): AsyncGenerator<LlmStreamChunk> {
+    for await (const frame of parseSseStream(body, { signal })) {
+      const chunks = mapAnthropicSseEventToChunks(frame.event, frame.data, mapperState)
+      for (const chunk of chunks) {
+        signal.throwIfAborted()
+        yield chunk
+        if (chunk.type === 'message_stop') return
+      }
     }
   }
 }
