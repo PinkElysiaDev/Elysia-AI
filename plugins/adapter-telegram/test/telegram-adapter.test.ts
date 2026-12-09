@@ -14,6 +14,7 @@ import {
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import {
   createTelegramAdapter,
+  DEFAULT_CALLBACK_ANSWER_FALLBACK_DELAY_MS,
   escapeTelegramHtml,
   filterTelegramCommands,
   renderMarkdownToTelegramHtml,
@@ -21,6 +22,8 @@ import {
   TELEGRAM_CAPABILITIES,
   TELEGRAM_MAX_TEXT_LENGTH,
   TELEGRAM_PLATFORM,
+  TELEGRAM_PLUGIN_ID,
+  TELEGRAM_WEBUI_PUBLIC_BASE_PATH,
   type TelegramBot,
   TelegramCommandSkipReason,
   TelegramConfigSchema,
@@ -28,7 +31,8 @@ import {
   type TelegramPollingAdapter,
   TelegramWebhookAdapter,
   type TelegramWebuiHostSeam,
-  type TelegramWebuiHttpRequest,
+  type TelegramWebuiPublicApp,
+  type TelegramWebuiPublicAppOptions,
   telegramAdapterPlugin,
   verifyTelegramWebhookSecret,
 } from '../src/index.ts'
@@ -50,6 +54,11 @@ const CONDITION_TIMEOUT_MS = 2_000
 const FAST_BACKOFF_BASE_MS = 20
 const FAST_BACKOFF_MAX_MS = 200
 const FAST_EDIT_INTERVAL_MS = 50
+const FAST_CALLBACK_FALLBACK_DELAY_MS = 40
+const ASYNC_APPROVAL_LISTENER_DELAY_MS = 50
+const ASYNC_APPROVAL_FALLBACK_DELAY_MS = 140
+const POST_FALLBACK_SETTLE_DELAY_MS = 180
+const DISPOSE_FALLBACK_SETTLE_DELAY_MS = 90
 const LARGE_MESSAGE_LENGTH = 9_000
 const RETRY_AFTER_THREE_SEC = 3
 const RETRY_AFTER_THREE_MS = 3_000
@@ -171,6 +180,102 @@ function createGetMeResponse(): Response {
       username: 'elysia_test_bot',
     },
   })
+}
+
+function delayMs(durationMs: number): Promise<void> {
+  return new Promise((resolve) => {
+    setTimeout(resolve, durationMs)
+  })
+}
+
+interface MountedPublicAppEntry {
+  readonly basePath: string
+  readonly subApp: TelegramWebuiPublicApp
+  readonly options: TelegramWebuiPublicAppOptions | undefined
+}
+
+/**
+ * Minimal test harness matching `@elysia-ai/webui`'s `WebuiService.registerPublicApp`
+ * path validation, admin-credential stripping, and prefix-rewritten `subApp.fetch` dispatch.
+ */
+function createWebuiPublicAppHost(): {
+  readonly host: TelegramWebuiHostSeam
+  readonly getMounted: () => MountedPublicAppEntry | null
+  readonly dispatch: (
+    rawPath: string,
+    init?: RequestInit & { duplex?: 'half' },
+  ) => Promise<Response>
+} {
+  let mounted: MountedPublicAppEntry | null = null
+
+  const host: TelegramWebuiHostSeam = {
+    registerPublicApp(basePath, subApp, options) {
+      const expectedPrefix = `/public/${options?.pluginId ?? ''}`
+      if (
+        options?.pluginId === undefined ||
+        (basePath !== expectedPrefix && !basePath.startsWith(`${expectedPrefix}/`))
+      ) {
+        throw new Error(`Forbidden public app path "${basePath}" for plugin "${options?.pluginId}"`)
+      }
+      const entry: MountedPublicAppEntry = { basePath, subApp, options }
+      mounted = entry
+      return () => {
+        if (mounted === entry) mounted = null
+      }
+    },
+  }
+
+  const dispatch = async (
+    rawPath: string,
+    init: RequestInit & { duplex?: 'half' } = {},
+  ): Promise<Response> => {
+    if (mounted === null) {
+      return new Response('Not Found', { status: 404 })
+    }
+    const incomingUrl = new URL(rawPath, 'http://127.0.0.1:8080')
+    const { basePath, subApp } = mounted
+    const isMatched =
+      incomingUrl.pathname === basePath || incomingUrl.pathname.startsWith(`${basePath}/`)
+    if (!isMatched) {
+      return new Response('Not Found', { status: 404 })
+    }
+
+    const remainder = incomingUrl.pathname.slice(basePath.length)
+    incomingUrl.pathname =
+      remainder.length === 0 ? '/' : remainder.startsWith('/') ? remainder : `/${remainder}`
+
+    const sanitizedHeaders = new Headers(init.headers)
+    sanitizedHeaders.delete('authorization')
+    const rawCookie = sanitizedHeaders.get('cookie')
+    if (rawCookie !== null) {
+      const filteredCookie = rawCookie
+        .split(';')
+        .map((part) => part.trim())
+        .filter((part) => !part.startsWith('elysia_session='))
+        .join('; ')
+      if (filteredCookie.length > 0) {
+        sanitizedHeaders.set('cookie', filteredCookie)
+      } else {
+        sanitizedHeaders.delete('cookie')
+      }
+    }
+
+    const requestInit: RequestInit & { duplex?: 'half' } = {
+      method: init.method ?? 'GET',
+      headers: sanitizedHeaders,
+    }
+    if (init.body !== undefined) {
+      requestInit.body = init.body
+      if (init.duplex !== undefined) requestInit.duplex = init.duplex
+    }
+    return subApp.fetch(new Request(incomingUrl.toString(), requestInit))
+  }
+
+  return {
+    host,
+    getMounted: () => mounted,
+    dispatch,
+  }
 }
 
 describe('Telegram Bot API adapter (@elysia-ai/adapter-telegram)', () => {
@@ -475,19 +580,9 @@ describe('Telegram Bot API adapter (@elysia-ai/adapter-telegram)', () => {
 
     await adapter.stop()
 
-    // Verify optional soft-probed WebUI HTTP mount seam
-    let mountedHandler:
-      | ((req: TelegramWebuiHttpRequest) => Promise<{ readonly status: number }>)
-      | null = null
-    const webuiHost: TelegramWebuiHostSeam = {
-      registerHttpRoute: (_path, handler) => {
-        mountedHandler = handler
-        return () => {
-          mountedHandler = null
-        }
-      },
-    }
-    kernel.root.provide('webui' as never, webuiHost)
+    // Verify optional soft-probed WebUI registerPublicApp mount seam (matches real WebuiService)
+    const webuiHarness = createWebuiPublicAppHost()
+    kernel.root.provide('webui' as never, webuiHarness.host)
 
     const webuiConfig = TelegramConfigSchema.parse({
       mode: TelegramMode.WEBHOOK,
@@ -496,41 +591,160 @@ describe('Telegram Bot API adapter (@elysia-ai/adapter-telegram)', () => {
       webhook: {
         path: '/hooks/telegram-webui',
         secretToken: TEST_WEBHOOK_SECRET,
+        maxBodyBytes: SMALL_WEBHOOK_LIMIT_BYTES,
         mountOnWebui: true,
       },
     })
     const webuiAdapter = new TelegramWebhookAdapter(kernel.root, webuiConfig, { fetchFn })
     await webuiAdapter.start(new AbortController().signal)
     expect(webuiAdapter.listeningPort).toBeNull()
-    expect(mountedHandler).not.toBeNull()
-    if (mountedHandler === null) throw new Error('expected WebUI handler to mount')
+    expect(webuiHarness.getMounted()?.basePath).toBe(TELEGRAM_WEBUI_PUBLIC_BASE_PATH)
+    expect(webuiHarness.getMounted()?.options).toEqual({ pluginId: TELEGRAM_PLUGIN_ID })
 
-    const invokeMountedHandler = mountedHandler as (
-      request: TelegramWebuiHttpRequest,
-    ) => Promise<{ readonly status: number }>
-    const webuiResult = await invokeMountedHandler({
-      method: 'POST',
-      headers: { 'X-Telegram-Bot-Api-Secret-Token': TEST_WEBHOOK_SECRET },
-      rawBody: Buffer.from(
-        JSON.stringify({
-          update_id: 501,
-          message: {
-            message_id: 22,
-            date: BASE_UNIX_TIME,
-            from: { id: TEST_HUMAN_USER_ID, is_bot: false, first_name: 'Dave' },
-            chat: { id: TEST_DIRECT_USER_ID, type: 'private' },
-            text: 'via webui route',
-          },
-        }),
-        'utf8',
-      ),
+    const webuiUpdatePayload = JSON.stringify({
+      update_id: 501,
+      message: {
+        message_id: 22,
+        date: BASE_UNIX_TIME,
+        from: { id: TEST_HUMAN_USER_ID, is_bot: false, first_name: 'Dave' },
+        chat: { id: TEST_DIRECT_USER_ID, type: 'private' },
+        text: 'via webui route',
+      },
     })
-    expect(webuiResult.status).toBe(200)
+
+    // Missing or forged secret token -> 401
+    expect(
+      (
+        await webuiHarness.dispatch(TELEGRAM_WEBUI_PUBLIC_BASE_PATH, {
+          method: 'POST',
+          body: webuiUpdatePayload,
+        })
+      ).status,
+    ).toBe(401)
+    expect(
+      (
+        await webuiHarness.dispatch(TELEGRAM_WEBUI_PUBLIC_BASE_PATH, {
+          method: 'POST',
+          headers: { 'X-Telegram-Bot-Api-Secret-Token': TEST_FORGED_SECRET },
+          body: webuiUpdatePayload,
+        })
+      ).status,
+    ).toBe(401)
+
+    // Wrong HTTP method -> 405; unknown subpath -> 404
+    expect(
+      (await webuiHarness.dispatch(TELEGRAM_WEBUI_PUBLIC_BASE_PATH, { method: 'GET' })).status,
+    ).toBe(405)
+    expect(
+      (
+        await webuiHarness.dispatch(`${TELEGRAM_WEBUI_PUBLIC_BASE_PATH}/unknown`, {
+          method: 'POST',
+          headers: { 'X-Telegram-Bot-Api-Secret-Token': TEST_WEBHOOK_SECRET },
+          body: webuiUpdatePayload,
+        })
+      ).status,
+    ).toBe(404)
+
+    // Oversized body with Content-Length & streamed body without Content-Length -> 413
+    expect(
+      (
+        await webuiHarness.dispatch(TELEGRAM_WEBUI_PUBLIC_BASE_PATH, {
+          method: 'POST',
+          headers: {
+            'X-Telegram-Bot-Api-Secret-Token': TEST_WEBHOOK_SECRET,
+            'Content-Length': String(OVERSIZED_BODY_BYTES),
+          },
+          body: 'x'.repeat(OVERSIZED_BODY_BYTES),
+        })
+      ).status,
+    ).toBe(413)
+    const oversizedStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        const encoder = new TextEncoder()
+        for (let index = 0; index < CHUNKED_OVERSIZED_PART_COUNT; index += 1) {
+          controller.enqueue(encoder.encode('c'.repeat(CHUNKED_OVERSIZED_PART_BYTES)))
+        }
+        controller.close()
+      },
+    })
+    expect(
+      (
+        await webuiHarness.dispatch(TELEGRAM_WEBUI_PUBLIC_BASE_PATH, {
+          method: 'POST',
+          headers: { 'X-Telegram-Bot-Api-Secret-Token': TEST_WEBHOOK_SECRET },
+          body: oversizedStream,
+          duplex: 'half',
+        })
+      ).status,
+    ).toBe(413)
+
+    // Valid POST to /public/adapter-telegram (with admin credentials stripped by WebUI) -> 200
+    const webuiRootResult = await webuiHarness.dispatch(TELEGRAM_WEBUI_PUBLIC_BASE_PATH, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer admin-should-be-stripped',
+        Cookie: 'elysia_session=admin-cookie-stripped',
+        'X-Telegram-Bot-Api-Secret-Token': TEST_WEBHOOK_SECRET,
+      },
+      body: webuiUpdatePayload,
+    })
+    expect(webuiRootResult.status).toBe(200)
+    expect(await webuiRootResult.text()).toBe('{"ok":true}')
     expect(received).toHaveLength(2)
     expect(received[1]?.message.text).toBe('via webui route')
 
+    // Valid POST to /public/adapter-telegram/hooks/telegram-webui (configured subpath) -> 200
+    const webuiSubpathResult = await webuiHarness.dispatch(
+      `${TELEGRAM_WEBUI_PUBLIC_BASE_PATH}/hooks/telegram-webui`,
+      {
+        method: 'POST',
+        headers: { 'X-Telegram-Bot-Api-Secret-Token': TEST_WEBHOOK_SECRET },
+        body: JSON.stringify({
+          update_id: 502,
+          message: {
+            message_id: 23,
+            date: BASE_UNIX_TIME + 1,
+            from: { id: TEST_HUMAN_USER_ID, is_bot: false, first_name: 'Eve' },
+            chat: { id: TEST_DIRECT_USER_ID, type: 'private' },
+            text: 'via webui subpath',
+          },
+        }),
+      },
+    )
+    expect(webuiSubpathResult.status).toBe(200)
+    expect(received).toHaveLength(3)
+    expect(received[2]?.message.text).toBe('via webui subpath')
+
     await webuiAdapter.stop()
-    expect(mountedHandler).toBeNull()
+    expect(webuiHarness.getMounted()).toBeNull()
+
+    // Fallback to standalone HTTP server when webui service does not expose registerPublicApp
+    const fallbackConfig = TelegramConfigSchema.parse({
+      mode: TelegramMode.WEBHOOK,
+      botToken: TEST_BOT_TOKEN,
+      selfId: TEST_BOT_ID_STR,
+      webhook: {
+        host: '127.0.0.1',
+        port: 0,
+        secretToken: TEST_WEBHOOK_SECRET,
+        mountOnWebui: true,
+      },
+    })
+    const noWebuiKernel = createKernel({
+      rootDir: process.cwd(),
+      logDestination: SILENT_LOG_DESTINATION,
+    })
+    await noWebuiKernel.mountRootChild(RootChildGroup.BUSINESS, ProtocolService)
+    try {
+      const fallbackAdapter = new TelegramWebhookAdapter(noWebuiKernel.root, fallbackConfig, {
+        fetchFn,
+      })
+      await fallbackAdapter.start(new AbortController().signal)
+      expect(fallbackAdapter.listeningPort ?? 0).toBeGreaterThan(0)
+      await fallbackAdapter.stop()
+    } finally {
+      await noWebuiKernel.shutdown()
+    }
   })
 
   it('escapes HTML injection, splits 4096+ text, encodes inline_keyboard buttons, handles callback_query + answerCallbackQuery, and uploads internal media', async () => {
@@ -555,6 +769,7 @@ describe('Telegram Bot API adapter (@elysia-ai/adapter-telegram)', () => {
       mode: TelegramMode.WEBHOOK,
       botToken: TEST_BOT_TOKEN,
       selfId: TEST_BOT_ID_STR,
+      callbackAnswerFallbackDelayMs: FAST_CALLBACK_FALLBACK_DELAY_MS,
       webhook: {
         host: '127.0.0.1',
         port: 0,
@@ -678,6 +893,9 @@ describe('Telegram Bot API adapter (@elysia-ai/adapter-telegram)', () => {
     )
     expect(cbStatus2).toBe(200)
 
+    await waitForCondition(
+      () => calls.filter((entry) => entry.method === 'answerCallbackQuery').length === 2,
+    )
     const answerCalls = calls.filter((entry) => entry.method === 'answerCallbackQuery')
     expect(answerCalls).toHaveLength(2)
     expect(answerCalls[0]?.body).toEqual({
@@ -1067,5 +1285,327 @@ describe('Telegram Bot API adapter (@elysia-ai/adapter-telegram)', () => {
     expect(telegramAdapterPlugin.inject).toEqual(['protocol'])
 
     await adapter.stop()
+  })
+
+  it('unconditionally calls deleteWebhook before polling even when shouldDropPendingUpdates is false, eliminating 409 Conflict', async () => {
+    const inbound: InboundMessageEvent[] = []
+    kernel.root.on('protocol/message', (event) => inbound.push(event))
+
+    let isWebhookActive = true
+    let conflictCount = 0
+    let pollCount = 0
+
+    const { calls, fetchFn } = createRecordedFetch((call, init) => {
+      if (call.method === 'deleteWebhook') {
+        isWebhookActive = false
+        return createJsonResponse({ ok: true, result: true })
+      }
+      if (call.method === 'getMe') return createGetMeResponse()
+      if (call.method === 'getUpdates') {
+        pollCount += 1
+        if (isWebhookActive) {
+          conflictCount += 1
+          return createJsonResponse(
+            {
+              ok: false,
+              error_code: 409,
+              description: "Conflict: can't use getUpdates method while webhook is active",
+            },
+            409,
+          )
+        }
+        if (pollCount === 1) {
+          return createJsonResponse({
+            ok: true,
+            result: [
+              {
+                update_id: 900,
+                message: {
+                  message_id: 91,
+                  date: BASE_UNIX_TIME,
+                  from: { id: TEST_HUMAN_USER_ID, is_bot: false, first_name: 'Alice' },
+                  chat: { id: TEST_DIRECT_USER_ID, type: 'private' },
+                  text: 'recovered after deleteWebhook',
+                },
+              },
+            ],
+          })
+        }
+        return new Promise<Response>((_resolve, reject) => {
+          init?.signal?.addEventListener(
+            'abort',
+            () => reject(new DOMException('Aborted', 'AbortError')),
+            { once: true },
+          )
+        })
+      }
+      return createJsonResponse({ ok: true, result: true })
+    })
+
+    const config = TelegramConfigSchema.parse({
+      mode: TelegramMode.POLLING,
+      botToken: TEST_BOT_TOKEN,
+      selfId: TEST_BOT_ID_STR,
+      polling: {
+        timeoutSec: 1,
+        shouldDropPendingUpdates: false,
+        backoffBaseMs: FAST_BACKOFF_BASE_MS,
+        backoffMaxMs: FAST_BACKOFF_MAX_MS,
+      },
+    })
+    const adapter = createTelegramAdapter(kernel.root, config, {
+      fetchFn,
+      sleepFn: async () => {},
+    }) as TelegramPollingAdapter
+
+    const controller = new AbortController()
+    await adapter.start(controller.signal)
+    await waitForCondition(() => inbound.length === 1)
+
+    const deleteIndex = calls.findIndex((entry) => entry.method === 'deleteWebhook')
+    const firstPollIndex = calls.findIndex((entry) => entry.method === 'getUpdates')
+    expect(deleteIndex).toBeGreaterThanOrEqual(0)
+    expect(firstPollIndex).toBeGreaterThan(deleteIndex)
+    expect(calls[deleteIndex]?.body).toEqual({ drop_pending_updates: false })
+    expect(conflictCount).toBe(0)
+    expect(inbound[0]?.message.text).toBe('recovered after deleteWebhook')
+
+    controller.abort()
+    await adapter.stop()
+
+    // Also verify shouldDropPendingUpdates: true forwards drop_pending_updates: true
+    const dropCalls: RecordedApiCall[] = []
+    const dropConfig = TelegramConfigSchema.parse({
+      mode: TelegramMode.POLLING,
+      botToken: TEST_BOT_TOKEN,
+      selfId: TEST_BOT_ID_STR,
+      polling: { timeoutSec: 1, shouldDropPendingUpdates: true },
+    })
+    const dropAdapter = createTelegramAdapter(kernel.root, dropConfig, {
+      fetchFn: async (input, init) => {
+        const url = typeof input === 'string' ? input : input.toString()
+        const method = parseApiMethodFromUrl(url)
+        const body =
+          typeof init?.body === 'string' && init.body.length > 0
+            ? (JSON.parse(init.body) as Record<string, unknown>)
+            : {}
+        dropCalls.push({ url, method, body })
+        if (method === 'getUpdates') {
+          return new Promise<Response>((_resolve, reject) => {
+            init?.signal?.addEventListener(
+              'abort',
+              () => reject(new DOMException('Aborted', 'AbortError')),
+              { once: true },
+            )
+          })
+        }
+        return createJsonResponse({ ok: true, result: true })
+      },
+    })
+    const dropController = new AbortController()
+    await dropAdapter.start(dropController.signal)
+    expect(dropCalls.find((entry) => entry.method === 'deleteWebhook')?.body).toEqual({
+      drop_pending_updates: true,
+    })
+    dropController.abort()
+    await dropAdapter.stop()
+  })
+
+  it('lets async 50ms ApprovalRouter replyInteraction deliver toast text without fallback race or duplicate answer', async () => {
+    const defaultParsed = TelegramConfigSchema.parse({
+      mode: TelegramMode.POLLING,
+      botToken: TEST_BOT_TOKEN,
+    })
+    expect(defaultParsed.callbackAnswerFallbackDelayMs).toBe(
+      DEFAULT_CALLBACK_ANSWER_FALLBACK_DELAY_MS,
+    )
+
+    const { calls, fetchFn } = createRecordedFetch(() =>
+      createJsonResponse({ ok: true, result: true }),
+    )
+    const config = TelegramConfigSchema.parse({
+      mode: TelegramMode.WEBHOOK,
+      botToken: TEST_BOT_TOKEN,
+      selfId: TEST_BOT_ID_STR,
+      callbackAnswerFallbackDelayMs: ASYNC_APPROVAL_FALLBACK_DELAY_MS,
+      webhook: { host: '127.0.0.1', port: 0, secretToken: TEST_WEBHOOK_SECRET },
+    })
+    const adapter = new TelegramWebhookAdapter(kernel.root, config, { fetchFn })
+    await adapter.start(new AbortController().signal)
+
+    const bot = kernel.root.protocol.getBot(TELEGRAM_PLATFORM, TEST_BOT_ID_STR) as TelegramBot
+    let asyncReplyFinished = false
+    kernel.root.on('protocol/interaction', (event) => {
+      void (async () => {
+        await delayMs(ASYNC_APPROVAL_LISTENER_DELAY_MS)
+        await bot.replyInteraction(event.interactionId, '已批准')
+        asyncReplyFinished = true
+      })()
+    })
+
+    const status = await adapter.handleWebhookPayload(
+      Buffer.from(
+        JSON.stringify({
+          update_id: 950,
+          callback_query: {
+            id: 'cq_async_approval',
+            from: { id: TEST_HUMAN_USER_ID, is_bot: false, first_name: 'Admin' },
+            message: {
+              message_id: 401,
+              date: BASE_UNIX_TIME,
+              chat: { id: TEST_GROUP_CHAT_ID, type: 'supergroup' },
+            },
+            data: 'fusion:approval:approve:appr_async',
+          },
+        }),
+        'utf8',
+      ),
+      TEST_WEBHOOK_SECRET,
+    )
+    expect(status).toBe(200)
+
+    // Immediately after webhook returns, fallback must NOT have stolen the claim synchronously.
+    expect(calls.filter((entry) => entry.method === 'answerCallbackQuery')).toHaveLength(0)
+
+    await waitForCondition(() => asyncReplyFinished)
+    // Wait past the fallback grace period to confirm the cancelled timer never emits a second empty answer.
+    await delayMs(POST_FALLBACK_SETTLE_DELAY_MS)
+
+    const answerCalls = calls.filter((entry) => entry.method === 'answerCallbackQuery')
+    expect(answerCalls).toHaveLength(1)
+    expect(answerCalls[0]?.body).toEqual({
+      callback_query_id: 'cq_async_approval',
+      text: '已批准',
+    })
+
+    await adapter.stop()
+  })
+
+  it('sends empty fallback answer when unhandled, releases callbackQueryId on HTTP error for retry, and clears timers on dispose', async () => {
+    const failedOnceIds = new Set<string>(['cq_fallback_error', 'cq_reply_error'])
+    const { calls, fetchFn } = createRecordedFetch((call) => {
+      if (call.method === 'answerCallbackQuery') {
+        const callbackId = String((call.body as Record<string, unknown>).callback_query_id)
+        if (failedOnceIds.has(callbackId)) {
+          failedOnceIds.delete(callbackId)
+          return createJsonResponse(
+            { ok: false, error_code: 500, description: 'temporary telegram upstream error' },
+            500,
+          )
+        }
+      }
+      return createJsonResponse({ ok: true, result: true })
+    })
+
+    const config = TelegramConfigSchema.parse({
+      mode: TelegramMode.WEBHOOK,
+      botToken: TEST_BOT_TOKEN,
+      selfId: TEST_BOT_ID_STR,
+      callbackAnswerFallbackDelayMs: FAST_CALLBACK_FALLBACK_DELAY_MS,
+      webhook: { host: '127.0.0.1', port: 0, secretToken: TEST_WEBHOOK_SECRET },
+    })
+    const adapter = new TelegramWebhookAdapter(kernel.root, config, { fetchFn })
+    await adapter.start(new AbortController().signal)
+    const bot = kernel.root.protocol.getBot(TELEGRAM_PLATFORM, TEST_BOT_ID_STR) as TelegramBot
+
+    // 1. Unhandled callback_query -> empty fallback fires after grace period
+    await adapter.handleWebhookPayload(
+      Buffer.from(
+        JSON.stringify({
+          update_id: 960,
+          callback_query: {
+            id: 'cq_fallback_ok',
+            from: { id: TEST_HUMAN_USER_ID, is_bot: false, first_name: 'Alice' },
+            data: 'noop',
+          },
+        }),
+        'utf8',
+      ),
+      TEST_WEBHOOK_SECRET,
+    )
+    expect(calls.filter((entry) => entry.method === 'answerCallbackQuery')).toHaveLength(0)
+    await waitForCondition(() =>
+      calls.some(
+        (entry) =>
+          entry.method === 'answerCallbackQuery' &&
+          (entry.body as Record<string, unknown>).callback_query_id === 'cq_fallback_ok',
+      ),
+    )
+    expect(
+      calls.find(
+        (entry) =>
+          entry.method === 'answerCallbackQuery' &&
+          (entry.body as Record<string, unknown>).callback_query_id === 'cq_fallback_ok',
+      )?.body,
+    ).toEqual({ callback_query_id: 'cq_fallback_ok' })
+
+    // 2. Fallback HTTP failure releases callbackQueryId so subsequent retry/recovery succeeds
+    await adapter.handleWebhookPayload(
+      Buffer.from(
+        JSON.stringify({
+          update_id: 961,
+          callback_query: {
+            id: 'cq_fallback_error',
+            from: { id: TEST_HUMAN_USER_ID, is_bot: false, first_name: 'Alice' },
+            data: 'retry_after_fallback_err',
+          },
+        }),
+        'utf8',
+      ),
+      TEST_WEBHOOK_SECRET,
+    )
+    await waitForCondition(() => !failedOnceIds.has('cq_fallback_error'))
+    // Let the failed catch block finish releasing the claim before retrying.
+    await delayMs(FAST_CALLBACK_FALLBACK_DELAY_MS)
+    await bot.replyInteraction('cq_fallback_error', '恢复成功')
+
+    const recoveredCalls = calls.filter(
+      (entry) =>
+        entry.method === 'answerCallbackQuery' &&
+        (entry.body as Record<string, unknown>).callback_query_id === 'cq_fallback_error',
+    )
+    expect(recoveredCalls).toHaveLength(2)
+    expect(recoveredCalls[0]?.body).toEqual({ callback_query_id: 'cq_fallback_error' })
+    expect(recoveredCalls[1]?.body).toEqual({
+      callback_query_id: 'cq_fallback_error',
+      text: '恢复成功',
+    })
+
+    // 3. Explicit replyInteraction HTTP failure also releases claim so retry succeeds
+    await expect(bot.replyInteraction('cq_reply_error', '重试反馈')).rejects.toThrow()
+    await expect(bot.replyInteraction('cq_reply_error', '重试反馈')).resolves.toBeUndefined()
+    expect(
+      calls.filter(
+        (entry) =>
+          entry.method === 'answerCallbackQuery' &&
+          (entry.body as Record<string, unknown>).callback_query_id === 'cq_reply_error',
+      ),
+    ).toHaveLength(2)
+
+    // 4. Disposing bot (via adapter.stop) cancels pending fallback timers cleanly
+    await adapter.handleWebhookPayload(
+      Buffer.from(
+        JSON.stringify({
+          update_id: 962,
+          callback_query: {
+            id: 'cq_disposed_before_fallback',
+            from: { id: TEST_HUMAN_USER_ID, is_bot: false, first_name: 'Alice' },
+            data: 'cancelled',
+          },
+        }),
+        'utf8',
+      ),
+      TEST_WEBHOOK_SECRET,
+    )
+    await adapter.stop()
+    await delayMs(DISPOSE_FALLBACK_SETTLE_DELAY_MS)
+    expect(
+      calls.some(
+        (entry) =>
+          entry.method === 'answerCallbackQuery' &&
+          (entry.body as Record<string, unknown>).callback_query_id ===
+            'cq_disposed_before_fallback',
+      ),
+    ).toBe(false)
   })
 })

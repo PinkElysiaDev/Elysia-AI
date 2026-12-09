@@ -109,6 +109,11 @@ interface TelegramRawApiPayload {
   readonly params?: Readonly<Record<string, unknown>>
 }
 
+interface PendingCallbackFallback {
+  readonly timer: ReturnType<typeof setTimeout>
+  readonly detachAbort: () => void
+}
+
 function toTelegramChatId(channelId: string): number | string {
   return NUMERIC_CHAT_ID_PATTERN.test(channelId) ? Number(channelId) : channelId
 }
@@ -538,8 +543,11 @@ export class TelegramBot extends Bot implements TelegramNormalizerBotSeam {
 
   private readonly client: TelegramApiClient
   private readonly editThrottler: TelegramEditThrottler
+  private readonly callbackAnswerFallbackDelayMs: number
   private readonly callbackActionByToken = new Map<string, string>()
   private readonly answeredCallbackIds = new Set<string>()
+  private readonly pendingCallbackFallbacks = new Map<string, PendingCallbackFallback>()
+  private isDisposed = false
 
   /**
    * Construct a {@link TelegramBot} bound to a plugin {@link Context} and bot account ID.
@@ -552,6 +560,7 @@ export class TelegramBot extends Bot implements TelegramNormalizerBotSeam {
     super(ctx)
     this.botId = selfId
     this.client = options.client
+    this.callbackAnswerFallbackDelayMs = options.config.callbackAnswerFallbackDelayMs
     this.capabilities = Object.freeze({
       ...TELEGRAM_CAPABILITIES,
       minEditIntervalMs: options.config.streamingEditMinIntervalMs,
@@ -795,6 +804,7 @@ export class TelegramBot extends Bot implements TelegramNormalizerBotSeam {
     content: string,
     options?: TelegramReplyInteractionOptions,
   ): Promise<void> {
+    this.cancelCallbackAnswerFallback(interactionId)
     if (!this.claimCallbackAnswer(interactionId)) return
     const trimmed = content.trim()
     const params: Record<string, unknown> = { callback_query_id: interactionId }
@@ -804,7 +814,12 @@ export class TelegramBot extends Bot implements TelegramNormalizerBotSeam {
     if (options?.shouldShowAlert === true) {
       params.show_alert = true
     }
-    await this.callTelegramApi('answerCallbackQuery', params, options)
+    try {
+      await this.callTelegramApi('answerCallbackQuery', params, options)
+    } catch (error: unknown) {
+      this.answeredCallbackIds.delete(interactionId)
+      throw error
+    }
   }
 
   /**
@@ -874,14 +889,48 @@ export class TelegramBot extends Bot implements TelegramNormalizerBotSeam {
   }
 
   /**
+   * Schedule an unref'd fallback `answerCallbackQuery` timer so async `protocol/interaction`
+   * listeners (such as `ApprovalRouter`) can invoke {@link replyInteraction} with user-facing
+   * toast text before an empty acknowledgement clears Telegram's client spinner.
+   *
+   * @param callbackQueryId - Telegram `callback_query.id`.
+   * @param signal - Optional cancellation signal cancelling the pending fallback timer.
+   */
+  scheduleCallbackAnswerFallback(callbackQueryId: string, signal?: AbortSignal): void {
+    if (
+      this.isDisposed ||
+      signal?.aborted ||
+      this.answeredCallbackIds.has(callbackQueryId) ||
+      this.pendingCallbackFallbacks.has(callbackQueryId)
+    ) {
+      return
+    }
+    const onAbort = (): void => {
+      this.cancelCallbackAnswerFallback(callbackQueryId)
+    }
+    const timer = setTimeout(() => {
+      this.detachCallbackFallbackEntry(callbackQueryId)
+      void this.answerCallbackQueryIfPending(callbackQueryId, signal)
+    }, this.callbackAnswerFallbackDelayMs)
+    timer.unref?.()
+    signal?.addEventListener('abort', onAbort, { once: true })
+    this.pendingCallbackFallbacks.set(callbackQueryId, {
+      timer,
+      detachAbort: () => signal?.removeEventListener('abort', onAbort),
+    })
+  }
+
+  /**
    * Ensure a `callback_query` is timely acknowledged even when no `protocol/interaction`
    * listener invokes {@link replyInteraction}, preventing Telegram's client spinner stall.
+   * Releases the idempotency claim on HTTP failure so retries or fallback recovery succeed.
    *
    * @param callbackQueryId - Telegram `callback_query.id`.
    * @param signal - Optional cancellation signal.
    */
   async answerCallbackQueryIfPending(callbackQueryId: string, signal?: AbortSignal): Promise<void> {
-    if (!this.claimCallbackAnswer(callbackQueryId)) return
+    this.cancelCallbackAnswerFallback(callbackQueryId)
+    if (this.isDisposed || signal?.aborted || !this.claimCallbackAnswer(callbackQueryId)) return
     try {
       await this.callTelegramApi(
         'answerCallbackQuery',
@@ -889,6 +938,7 @@ export class TelegramBot extends Bot implements TelegramNormalizerBotSeam {
         { signal },
       )
     } catch (error: unknown) {
+      this.answeredCallbackIds.delete(callbackQueryId)
       this.ctx
         .logger(LOGGER_SCOPE)
         .warn({ err: error, botId: this.botId }, 'auto answerCallbackQuery failed')
@@ -896,12 +946,36 @@ export class TelegramBot extends Bot implements TelegramNormalizerBotSeam {
   }
 
   /**
-   * Release pending streaming edit timers and internal caches during adapter shutdown.
+   * Release pending streaming edit timers, callback fallback timers, and internal caches
+   * during adapter shutdown.
    */
   dispose(): void {
+    this.isDisposed = true
+    for (const fallback of this.pendingCallbackFallbacks.values()) {
+      clearTimeout(fallback.timer)
+      fallback.detachAbort()
+    }
+    this.pendingCallbackFallbacks.clear()
     this.editThrottler.dispose()
     this.callbackActionByToken.clear()
     this.answeredCallbackIds.clear()
+  }
+
+  private cancelCallbackAnswerFallback(callbackQueryId: string): void {
+    const fallback = this.detachCallbackFallbackEntry(callbackQueryId)
+    if (fallback !== undefined) {
+      clearTimeout(fallback.timer)
+    }
+  }
+
+  private detachCallbackFallbackEntry(
+    callbackQueryId: string,
+  ): PendingCallbackFallback | undefined {
+    const fallback = this.pendingCallbackFallbacks.get(callbackQueryId)
+    if (fallback === undefined) return undefined
+    this.pendingCallbackFallbacks.delete(callbackQueryId)
+    fallback.detachAbort()
+    return fallback
   }
 
   private storeCallbackToken(token: string, actionId: string): void {

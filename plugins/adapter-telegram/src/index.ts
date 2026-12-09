@@ -11,12 +11,15 @@ import { TELEGRAM_PLATFORM, type TelegramConfig, TelegramConfigSchema } from './
 
 export {
   createTelegramAdapter,
+  TELEGRAM_PLUGIN_ID,
+  TELEGRAM_WEBUI_PUBLIC_BASE_PATH,
   type TelegramAdapter,
   type TelegramAdapterOptions,
   TelegramPollingAdapter,
   TelegramWebhookAdapter,
   type TelegramWebuiHostSeam,
-  type TelegramWebuiHttpRequest,
+  type TelegramWebuiPublicApp,
+  type TelegramWebuiPublicAppOptions,
   verifyTelegramWebhookSecret,
 } from './adapter.ts'
 export {
@@ -35,6 +38,7 @@ export {
 export {
   createConfigSecretLookup,
   DEFAULT_ALLOWED_UPDATES,
+  DEFAULT_CALLBACK_ANSWER_FALLBACK_DELAY_MS,
   DEFAULT_MAX_RETRIES,
   DEFAULT_MAX_RETRY_AFTER_MS,
   DEFAULT_POLLING_BACKOFF_BASE_MS,

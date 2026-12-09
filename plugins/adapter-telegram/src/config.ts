@@ -44,6 +44,9 @@ export const DEFAULT_TELEGRAM_API_BASE_URL = 'https://api.telegram.org'
 /** Default HTTP request timeout in milliseconds (`15s`). */
 export const DEFAULT_REQUEST_TIMEOUT_MS = 15_000
 
+/** Default grace period before sending an empty fallback `answerCallbackQuery` (`2500ms`). */
+export const DEFAULT_CALLBACK_ANSWER_FALLBACK_DELAY_MS = 2_500
+
 /** Default minimum interval between streaming `editMessageText` calls (`900ms`, within `413` 800-1000ms). */
 export const TELEGRAM_MIN_EDIT_INTERVAL_MS = 900
 
@@ -187,6 +190,11 @@ export const TelegramConfigSchema = z
       .min(MIN_REQUEST_TIMEOUT_MS)
       .default(DEFAULT_REQUEST_TIMEOUT_MS),
     streamingEditMinIntervalMs: z.number().int().min(0).default(TELEGRAM_MIN_EDIT_INTERVAL_MS),
+    callbackAnswerFallbackDelayMs: z
+      .number()
+      .int()
+      .min(0)
+      .default(DEFAULT_CALLBACK_ANSWER_FALLBACK_DELAY_MS),
     maxRetries: z.number().int().min(0).max(MAX_CONFIGURED_RETRIES).default(DEFAULT_MAX_RETRIES),
     maxRetryAfterMs: z
       .number()

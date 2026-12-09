@@ -29,6 +29,7 @@ const LOGGER_SCOPE = `adapter:${TELEGRAM_PLATFORM}`
 const CONFIG_SERVICE_KEY = 'config'
 const WEBUI_SERVICE_KEY = 'webui'
 const TELEGRAM_SECRET_TOKEN_HEADER = 'x-telegram-bot-api-secret-token'
+const HTTP_METHOD_POST = 'POST'
 const HTTP_STATUS_OK = 200
 const HTTP_STATUS_BAD_REQUEST = 400
 const HTTP_STATUS_UNAUTHORIZED = 401
@@ -41,24 +42,41 @@ const MAX_SEEN_WEBHOOK_UPDATES = 1_024
 const POLLING_TIMEOUT_BUFFER_MS = 5_000
 const SECONDS_TO_MS = 1_000
 const WEBHOOK_OK_BODY = '{"ok":true}'
+const WEBHOOK_JSON_CONTENT_TYPE = 'application/json; charset=utf-8'
+const WEBUI_ROOT_PATH = '/'
+
+/** Owning plugin ID passed to `WebuiService.registerPublicApp` for namespace verification. */
+export const TELEGRAM_PLUGIN_ID = 'adapter-telegram' as const
+
+/** Canonical public mount base path registered on `ctx.webui.registerPublicApp`. */
+export const TELEGRAM_WEBUI_PUBLIC_BASE_PATH = `/public/${TELEGRAM_PLUGIN_ID}` as const
 
 /**
- * Minimal HTTP request DTO passed by an optional WebUI host route mount.
+ * Minimal Web-standard Fetch sub-app surface consumed by `WebuiService.registerPublicApp`.
  */
-export interface TelegramWebuiHttpRequest {
-  readonly method: string
-  readonly headers: Readonly<Record<string, string | string[] | undefined>>
-  readonly rawBody: Buffer
+export interface TelegramWebuiPublicApp {
+  /** Handle a rewritten Web-standard HTTP `Request` under `/public/adapter-telegram`. */
+  fetch(request: Request): Promise<Response> | Response
 }
 
 /**
- * Optional soft-probed WebUI HTTP route registrar seam (`ctx.get('webui', true)`).
+ * Structural options matching `WebuiService.registerPublicApp(basePath, subApp, options)`.
+ */
+export interface TelegramWebuiPublicAppOptions {
+  /** Owning plugin identifier enforcing `/public/<pluginId>` namespace ownership. */
+  readonly pluginId: string
+}
+
+/**
+ * Optional soft-probed WebUI public app registrar seam (`ctx.get('webui', true)`),
+ * structurally matching `@elysia-ai/webui`'s `WebuiService.registerPublicApp`.
  */
 export interface TelegramWebuiHostSeam {
-  /** Mount a POST webhook handler onto the persistent WebUI server. */
-  registerHttpRoute?(
-    routePath: string,
-    handler: (request: TelegramWebuiHttpRequest) => Promise<{ readonly status: number }>,
+  /** Mount a credential-stripped public sub-app under `/public/adapter-telegram`. */
+  registerPublicApp?(
+    basePath: string,
+    subApp: TelegramWebuiPublicApp,
+    options?: TelegramWebuiPublicAppOptions,
   ): Disposable
 }
 
@@ -124,6 +142,27 @@ function normalizeRoutePath(rawPath: string): string {
   return rawPath.startsWith('/') ? rawPath : `/${rawPath}`
 }
 
+function resolveWebuiSubPath(routePath: string): string {
+  if (routePath === TELEGRAM_WEBUI_PUBLIC_BASE_PATH) return WEBUI_ROOT_PATH
+  const prefixWithSlash = `${TELEGRAM_WEBUI_PUBLIC_BASE_PATH}/`
+  if (routePath.startsWith(prefixWithSlash)) {
+    return routePath.slice(TELEGRAM_WEBUI_PUBLIC_BASE_PATH.length)
+  }
+  return routePath
+}
+
+function createPayloadTooLargeError(maxBytes: number, declaredLength?: number): Error {
+  const message =
+    declaredLength !== undefined
+      ? `Telegram webhook payload (${declaredLength} bytes) exceeds limit (${maxBytes} bytes)`
+      : `Telegram webhook payload exceeds limit (${maxBytes} bytes)`
+  return createProtocolError({
+    code: ProtocolErrorCode.MEDIA_TOO_LARGE,
+    message,
+    httpStatus: HTTP_STATUS_PAYLOAD_TOO_LARGE,
+  })
+}
+
 function readHeaderValue(
   headers: Readonly<Record<string, string | string[] | undefined>>,
   name: string,
@@ -169,13 +208,7 @@ function readBoundedHttpBody(request: IncomingMessage, maxBytes: number): Promis
   const declaredLength = Number(readHeaderValue(request.headers, 'content-length'))
   if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
     request.pause()
-    return Promise.reject(
-      createProtocolError({
-        code: ProtocolErrorCode.MEDIA_TOO_LARGE,
-        message: `Telegram webhook payload (${declaredLength} bytes) exceeds limit (${maxBytes} bytes)`,
-        httpStatus: HTTP_STATUS_PAYLOAD_TOO_LARGE,
-      }),
-    )
+    return Promise.reject(createPayloadTooLargeError(maxBytes, declaredLength))
   }
 
   return new Promise<Buffer>((resolve, reject) => {
@@ -196,13 +229,7 @@ function readBoundedHttpBody(request: IncomingMessage, maxBytes: number): Promis
         // Pause intake without destroying the socket so HTTP 413 flushes cleanly before close.
         chunks.length = 0
         request.pause()
-        fail(
-          createProtocolError({
-            code: ProtocolErrorCode.MEDIA_TOO_LARGE,
-            message: `Telegram webhook payload exceeds limit (${maxBytes} bytes)`,
-            httpStatus: HTTP_STATUS_PAYLOAD_TOO_LARGE,
-          }),
-        )
+        fail(createPayloadTooLargeError(maxBytes))
         return
       }
       chunks.push(chunk)
@@ -214,6 +241,33 @@ function readBoundedHttpBody(request: IncomingMessage, maxBytes: number): Promis
     })
     request.on('error', (error) => fail(error))
   })
+}
+
+async function readBoundedWebRequestBody(request: Request, maxBytes: number): Promise<Buffer> {
+  const declaredLength = Number(request.headers.get('content-length'))
+  if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
+    throw createPayloadTooLargeError(maxBytes, declaredLength)
+  }
+  if (request.body === null) return Buffer.alloc(0)
+
+  const reader = request.body.getReader()
+  const chunks: Uint8Array[] = []
+  let totalBytes = 0
+  try {
+    while (true) {
+      const { done, value } = await reader.read()
+      if (done) break
+      totalBytes += value.byteLength
+      if (totalBytes > maxBytes) {
+        await reader.cancel().catch(() => undefined)
+        throw createPayloadTooLargeError(maxBytes)
+      }
+      chunks.push(value)
+    }
+  } finally {
+    reader.releaseLock()
+  }
+  return Buffer.concat(chunks, totalBytes)
 }
 
 function computePollingErrorDelayMs(
@@ -294,13 +348,12 @@ export class TelegramPollingAdapter extends Adapter {
 
     let bot: TelegramBot
     try {
-      if (this.config.polling.shouldDropPendingUpdates) {
-        await this.client.callMethod(
-          'deleteWebhook',
-          { drop_pending_updates: true },
-          { signal: loopController.signal },
-        )
-      }
+      // Unconditionally clear any stale webhook before polling to prevent infinite 409 Conflict loops.
+      await this.client.callMethod(
+        'deleteWebhook',
+        { drop_pending_updates: this.config.polling.shouldDropPendingUpdates },
+        { signal: loopController.signal },
+      )
       bot = await resolveInitialTelegramBot(
         this.ctx,
         this.config,
@@ -622,26 +675,53 @@ export class TelegramWebhookAdapter extends Adapter {
     const webui = this.ctx.get(WEBUI_SERVICE_KEY as never, true) as
       | TelegramWebuiHostSeam
       | undefined
-    if (webui === undefined || typeof webui.registerHttpRoute !== 'function') {
+    if (webui === undefined || typeof webui.registerPublicApp !== 'function') {
       this.ctx
         .logger(LOGGER_SCOPE)
         .warn(
-          { path: routePath },
+          { path: routePath, publicBasePath: TELEGRAM_WEBUI_PUBLIC_BASE_PATH },
           'webui service unavailable for telegram webhook mount; falling back to standalone server',
         )
       return false
     }
-    this.detachWebuiRoute = webui.registerHttpRoute(routePath, async (request) => {
-      if (request.method !== 'POST') {
-        return { status: HTTP_STATUS_METHOD_NOT_ALLOWED }
-      }
-      const status = await this.handleWebhookPayload(
-        request.rawBody,
-        readHeaderValue(request.headers, TELEGRAM_SECRET_TOKEN_HEADER),
-      )
-      return { status }
+    const expectedSubPath = resolveWebuiSubPath(routePath)
+    const subApp: TelegramWebuiPublicApp = {
+      fetch: (request) => this.handleWebuiRequest(request, expectedSubPath),
+    }
+    this.detachWebuiRoute = webui.registerPublicApp(TELEGRAM_WEBUI_PUBLIC_BASE_PATH, subApp, {
+      pluginId: TELEGRAM_PLUGIN_ID,
     })
     return true
+  }
+
+  private async handleWebuiRequest(request: Request, expectedSubPath: string): Promise<Response> {
+    const requestPath = new URL(request.url).pathname
+    if (requestPath !== WEBUI_ROOT_PATH && requestPath !== expectedSubPath) {
+      return new Response(null, { status: HTTP_STATUS_NOT_FOUND })
+    }
+    if (request.method.toUpperCase() !== HTTP_METHOD_POST) {
+      return new Response(null, { status: HTTP_STATUS_METHOD_NOT_ALLOWED })
+    }
+
+    const secretHeader = request.headers.get(TELEGRAM_SECRET_TOKEN_HEADER) ?? undefined
+    if (!this.isAuthorizedSecretToken(secretHeader)) {
+      return new Response(null, { status: HTTP_STATUS_UNAUTHORIZED })
+    }
+
+    try {
+      const rawBody = await readBoundedWebRequestBody(request, this.config.webhook.maxBodyBytes)
+      const status = await this.processAuthorizedWebhookBody(rawBody)
+      if (status === HTTP_STATUS_OK) {
+        return new Response(WEBHOOK_OK_BODY, {
+          status: HTTP_STATUS_OK,
+          headers: { 'content-type': WEBHOOK_JSON_CONTENT_TYPE },
+        })
+      }
+      return new Response(null, { status })
+    } catch (error: unknown) {
+      const status = ElysiaError.is(error) ? error.httpStatus : HTTP_STATUS_BAD_REQUEST
+      return new Response(null, { status })
+    }
   }
 
   private async startStandaloneServer(
@@ -687,7 +767,7 @@ export class TelegramWebhookAdapter extends Adapter {
       response.end()
       return
     }
-    if (request.method !== 'POST') {
+    if (request.method !== HTTP_METHOD_POST) {
       response.statusCode = HTTP_STATUS_METHOD_NOT_ALLOWED
       response.end()
       return
@@ -713,7 +793,7 @@ export class TelegramWebhookAdapter extends Adapter {
       const status = await this.processAuthorizedWebhookBody(rawBody)
       response.statusCode = status
       if (status === HTTP_STATUS_OK) {
-        response.setHeader('content-type', 'application/json; charset=utf-8')
+        response.setHeader('content-type', WEBHOOK_JSON_CONTENT_TYPE)
         response.end(WEBHOOK_OK_BODY)
         return
       }

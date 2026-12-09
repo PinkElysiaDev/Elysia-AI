@@ -50,8 +50,11 @@ export interface TelegramNormalizerBotSeam {
   readonly botId: string
   /** Resolve a Telegram `callback_data` token back into the original `actionId`. */
   resolveCallbackData(rawData: string): string
-  /** Acknowledge a `callback_query` via `answerCallbackQuery` if no listener has done so yet. */
-  answerCallbackQueryIfPending(callbackQueryId: string, signal?: AbortSignal): Promise<void>
+  /**
+   * Schedule a delayed fallback `answerCallbackQuery` so async `protocol/interaction`
+   * listeners can reply with toast text before an empty acknowledgement clears the spinner.
+   */
+  scheduleCallbackAnswerFallback(callbackQueryId: string, signal?: AbortSignal): void
 }
 
 function formatTelegramDisplayName(user: TelegramUser): string {
@@ -325,12 +328,12 @@ function buildCallbackTarget(botId: string, callbackQuery: TelegramCallbackQuery
   }
 }
 
-async function emitCallbackInteraction(
+function emitCallbackInteraction(
   ctx: Context,
   bot: TelegramNormalizerBotSeam,
   callbackQuery: TelegramCallbackQuery,
   signal?: AbortSignal,
-): Promise<void> {
+): void {
   const target = buildCallbackTarget(bot.botId, callbackQuery)
   const chat: TelegramChat = callbackQuery.message?.chat ?? {
     id: callbackQuery.from.id,
@@ -360,7 +363,7 @@ async function emitCallbackInteraction(
   }
 
   ctx.emit('protocol/interaction', event)
-  await bot.answerCallbackQueryIfPending(callbackQuery.id, signal)
+  bot.scheduleCallbackAnswerFallback(callbackQuery.id, signal)
 }
 
 function emitInboundMessage(
@@ -417,12 +420,12 @@ function emitUpdatedMessage(
 /**
  * Normalize a raw Telegram Bot API {@link TelegramUpdate} and emit the corresponding
  * authoritative `protocol/*` event (`protocol/message`, `protocol/message-updated`, or
- * `protocol/interaction` with timely `answerCallbackQuery`).
+ * `protocol/interaction` with a delayed fallback `answerCallbackQuery` timer).
  *
  * @param ctx - Owning adapter plugin {@link Context}.
- * @param bot - Receiving bot seam implementing callback decoding and acknowledgement.
+ * @param bot - Receiving bot seam implementing callback decoding and fallback scheduling.
  * @param update - Raw Telegram update object.
- * @param signal - Optional cancellation signal forwarded to `answerCallbackQuery`.
+ * @param signal - Optional cancellation signal forwarded to the fallback `answerCallbackQuery`.
  */
 export async function normalizeAndEmitTelegramUpdate(
   ctx: Context,
@@ -439,6 +442,6 @@ export async function normalizeAndEmitTelegramUpdate(
     return
   }
   if (update.callback_query !== undefined) {
-    await emitCallbackInteraction(ctx, bot, update.callback_query, signal)
+    emitCallbackInteraction(ctx, bot, update.callback_query, signal)
   }
 }
