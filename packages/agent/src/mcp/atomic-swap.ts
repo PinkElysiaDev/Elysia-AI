@@ -1,7 +1,7 @@
 import { type Disposable, isPlainRecord } from '@elysia-ai/kernel'
 import { z } from 'zod'
 import { type ContentBlock, ContentBlockType } from '../llm/types.ts'
-import type { ToolRegistry } from '../tools/registry.ts'
+import { createToolNamespaceGrant, type ToolRegistry } from '../tools/registry.ts'
 import {
   ToolApprovalPolicy,
   type ToolEntry,
@@ -27,6 +27,8 @@ import {
 
 /** Canonical prefix applied to all registered MCP tools (`mcp__<server>__<tool>`). */
 export const MCP_TOOL_NAME_PREFIX = 'mcp__' as const
+
+const MCP_NAMESPACE_GRANT = createToolNamespaceGrant([MCP_TOOL_NAME_PREFIX])
 
 const MAX_QUALIFIED_TOOL_NAME_LENGTH = 128
 const MAX_SCHEMA_DEPTH = 16
@@ -823,7 +825,9 @@ export class McpAtomicSwapper {
     const nextDisposables: Disposable[] = []
     try {
       for (const tool of nextTools) {
-        nextDisposables.push(this.#registry.register(tool.entry))
+        nextDisposables.push(
+          this.#registry.register(tool.entry, undefined, { namespaceGrant: MCP_NAMESPACE_GRANT }),
+        )
       }
       return { ok: true, disposables: Object.freeze(nextDisposables) }
     } catch (error: unknown) {
@@ -849,7 +853,9 @@ export class McpAtomicSwapper {
     if (!previous) return
     const restoredDisposables: Disposable[] = []
     for (const tool of previous.snapshot.tools) {
-      restoredDisposables.push(this.#registry.register(tool.entry))
+      restoredDisposables.push(
+        this.#registry.register(tool.entry, undefined, { namespaceGrant: MCP_NAMESPACE_GRANT }),
+      )
     }
     this.#activeByServer.set(serverId, {
       snapshot: previous.snapshot,

@@ -2,7 +2,9 @@ import { randomUUID } from 'node:crypto'
 import {
   Context,
   CordisError,
+  type Events,
   Fiber,
+  type Hook,
   type Logger,
   type LoggerService,
   type Plugin,
@@ -249,6 +251,67 @@ interface CordisEventsInternals {
     type: 'emit',
     args: unknown[],
   ): readonly [thisArg: unknown, callbacks: readonly CordisEventCallback[], eventName: unknown]
+}
+
+interface ContextFilterTarget {
+  readonly [Context.filter]?: (targetCtx: Context) => boolean
+}
+
+function resolveContextFilter(
+  filterTarget: unknown,
+): ((targetCtx: Context) => boolean) | undefined {
+  if (
+    filterTarget === null ||
+    (typeof filterTarget !== 'object' && typeof filterTarget !== 'function')
+  ) {
+    return undefined
+  }
+  const candidate = (filterTarget as ContextFilterTarget)[Context.filter]
+  return typeof candidate === 'function' ? candidate : undefined
+}
+
+function isEventHookMatched(
+  hook: Hook,
+  filterTarget: unknown,
+  filter: ((targetCtx: Context) => boolean) | undefined,
+): boolean {
+  if (hook.ctx.fiber.uid === null) return false
+  if (hook.global || !filter) return true
+  return Boolean(filter.call(filterTarget, hook.ctx))
+}
+
+/**
+ * Collect active event listener callbacks registered for `eventName` on `ctx` in exact
+ * dispatch order while respecting Cordis fiber liveness, `global: true` listeners, and
+ * `[Context.filter]` scope isolation.
+ *
+ * Encapsulates Cordis `events._hooks` access strictly inside L0 `@elysia-ai/kernel` so
+ * higher layers never reflect on private Cordis internals (Red Line 1).
+ *
+ * @typeParam K - Event key declared on Cordis {@link Events}.
+ * @param ctx - Active Cordis {@link Context} hosting the event registry.
+ * @param eventName - Target event key to resolve active callbacks for.
+ * @param thisArg - Optional dispatch receiver carrying `[Context.filter]` (defaults to `ctx`).
+ * @returns Frozen ordered snapshot of matching event listener callbacks.
+ */
+export function collectEventCallbacks<K extends keyof Events>(
+  ctx: Context,
+  eventName: K,
+  thisArg?: unknown,
+): readonly Events[K][] {
+  const hooks = ctx.events._hooks[eventName]
+  if (!hooks || hooks.length === 0) {
+    return Object.freeze([])
+  }
+  const filterTarget = thisArg ?? ctx
+  const filter = resolveContextFilter(filterTarget)
+  const callbacks: Events[K][] = []
+  for (const hook of hooks) {
+    if (isEventHookMatched(hook, filterTarget, filter)) {
+      callbacks.push(hook.callback as Events[K])
+    }
+  }
+  return Object.freeze(callbacks)
 }
 
 function isPromiseLike(value: unknown): value is PromiseLike<unknown> {

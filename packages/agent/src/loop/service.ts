@@ -5,7 +5,6 @@ import {
   type Disposable,
   ElysiaError,
   ErrorDomain,
-  isPlainRecord,
   type PageResult,
   type SecretRedactor,
   Service,
@@ -117,11 +116,10 @@ import {
   type ToolOutputSpillContext,
 } from '../tools/pipeline.ts'
 import {
-  type CanonicalFrozenValue,
-  canonicalizeAndFreezeValue,
-  evaluateBaselineGuardDecision,
-} from '../tools/pipeline-shared.ts'
-import { createToolRegistry, type ToolRegistry } from '../tools/registry.ts'
+  createToolNamespaceGrant,
+  createToolRegistry,
+  type ToolRegistry,
+} from '../tools/registry.ts'
 import type { SandboxBackend, SandboxPolicy } from '../tools/sandbox/index.ts'
 import { createToolSearch, type ToolSearch, type ToolSearchOptions } from '../tools/tool-search.ts'
 import {
@@ -132,18 +130,14 @@ import {
   type ToolEntry,
   type ToolEntryMetadata,
   ToolErrorCode,
-  type ToolExecutionContext,
   type ToolExecutionResult,
-  ToolGuardAction,
   type ToolListFilter,
-  type ToolPreExecuteDecision,
 } from '../tools/types.ts'
 import { createDurableInbox, type DurableInbox, KeyedSerialLock } from './inbox.ts'
 import { TurnMachine } from './turn-machine.ts'
 import {
   type ActiveTurnSnapshot,
   AgentErrorCode,
-  AgentEventName,
   type AgentLoopConfig,
   AgentLoopConfigSchema,
   type AgentServiceApi,
@@ -178,6 +172,10 @@ const HTTP_STATUS_TOO_MANY_REQUESTS = 429
 const HTTP_STATUS_CLIENT_CLOSED = 499
 const HTTP_STATUS_SERVICE_UNAVAILABLE = 503
 const REMAINING_PENDING_CHECK_LIMIT = 1
+
+const BUILTIN_TOOL_SEARCH_GRANT = createToolNamespaceGrant(['tool_search'])
+const BUILTIN_SKILL_GRANT = createToolNamespaceGrant(['skill.'])
+const BUILTIN_SUBAGENT_GRANT = createToolNamespaceGrant(['subagent.'])
 
 /**
  * Optional configuration overrides accepted by {@link AgentService}.
@@ -351,25 +349,6 @@ function resolveDefaultSpillDir(
     return path.resolve(overrideSpillDir)
   }
   return path.resolve(workspaceRoot ?? process.cwd(), DATA_DIR_SEGMENT, SPILLS_DIR_SEGMENT)
-}
-
-function checkRehydratedSkillPrecondition(
-  entry: ToolEntry,
-  approval: PendingApprovalView,
-  loadedSkills: ReadonlySet<string>,
-): EditedArgsValidationResult | null {
-  if (!entry.requiredSkills || entry.requiredSkills.length === 0) {
-    return null
-  }
-  const skillCheck = checkLoadedSkillsAgainstGate({
-    toolName: entry.name,
-    requiredSkills: entry.requiredSkills,
-    loadedSkills,
-    sessionId: approval.sessionId,
-    turnId: approval.turnId,
-  })
-  if (skillCheck.isAllowed) return null
-  return { isValid: false, errorCode: skillCheck.errorCode, reason: skillCheck.message }
 }
 
 function checkLoadedSkillsAgainstGate(request: SkillGateCheckRequest): SkillGateCheckResult {
@@ -569,7 +548,7 @@ export class AgentService extends Service implements AgentServiceApi {
     this.serviceCtx = ctx
     this.options = options ?? {}
     this.now = options?.now ?? Date.now
-    this.toolRegistry = createToolRegistry()
+    this.toolRegistry = createToolRegistry({ shouldEnforceReservedNamespaces: true })
     this.composer = options?.promptComposer ?? new PromptComposer()
   }
 
@@ -1078,7 +1057,7 @@ export class AgentService extends Service implements AgentServiceApi {
       now: this.now,
     })
     const memory = this.createMemorySubsystems(appender, logger)
-    const toolsAndMcp = this.createToolsAndMcpSubsystems(memory.spillStore, logger)
+    const toolsAndMcp = this.createToolsAndMcpSubsystems(appender, memory.spillStore, logger)
     const subagentManager = this.createSubagentSubsystem(
       appender,
       inbox,
@@ -1158,6 +1137,7 @@ export class AgentService extends Service implements AgentServiceApi {
   }
 
   private createToolsAndMcpSubsystems(
+    appender: EventAppender,
     spillStore: SpillStore,
     logger: ReturnType<Context['logger']>,
   ): Pick<
@@ -1198,6 +1178,9 @@ export class AgentService extends Service implements AgentServiceApi {
       checkSkillGate: parsedSkills.enforceSkillGate428 ? checkLoadedSkillsAgainstGate : undefined,
       spillToolOutput: (context) => spillOversizedToolResult(spillStore, context),
     })
+    approvalBroker.setDefaultEditedArgsValidator((request) =>
+      this.validateStandaloneEditedArgs(appender, pipeline, request),
+    )
     return { approvalBroker, skillRegistry, mcpManager, toolSearch, pipeline }
   }
 
@@ -1349,17 +1332,24 @@ export class AgentService extends Service implements AgentServiceApi {
     await runtime.mcpManager.start()
 
     const builtinToolDisposables: Disposable[] = [
-      runtime.toolSearch.registerTool(this.serviceCtx),
+      this.toolRegistry.register(runtime.toolSearch.createToolEntry(), this.serviceCtx, {
+        namespaceGrant: BUILTIN_TOOL_SEARCH_GRANT,
+      }),
       this.toolRegistry.register(
         createSkillReadTool(runtime.skillRegistry, {
           onSkillLoaded: (info) => recordSkillLoadedAudit(runtime.appender, info, logger, this.now),
         }),
         this.serviceCtx,
+        { namespaceGrant: BUILTIN_SKILL_GRANT },
       ),
     ]
     if (runtime.subagentManager.config.isEnabled) {
       for (const tool of runtime.subagentManager.createTools()) {
-        builtinToolDisposables.push(this.toolRegistry.register(tool, this.serviceCtx))
+        builtinToolDisposables.push(
+          this.toolRegistry.register(tool, this.serviceCtx, {
+            namespaceGrant: BUILTIN_SUBAGENT_GRANT,
+          }),
+        )
       }
     }
     const stopApprovalSweeper = runtime.approvalBroker.startExpirySweeper()
@@ -1841,7 +1831,6 @@ export class AgentService extends Service implements AgentServiceApi {
         approvalId,
         (resolution, ticket) => this.trackRehydratedApprovalExecution(runtime, ticket, resolution),
         {
-          validateEditedArgs: (request) => this.validateRehydratedEditedArgs(runtime, request),
           shouldReemitRequest: true,
           shouldPreservePendingOnAbort: true,
         },
@@ -2087,51 +2076,12 @@ export class AgentService extends Service implements AgentServiceApi {
     return pending.length > 0
   }
 
-  private async validateRehydratedEditedArgs(
-    runtime: ActiveAgentRuntime,
+  private async validateStandaloneEditedArgs(
+    appender: EventAppender,
+    pipeline: FiveGateToolPipeline,
     request: EditedArgsValidationRequest,
   ): Promise<EditedArgsValidationResult> {
-    const entry = this.toolRegistry.get(request.approval.toolName)
-    const entryMetadata = this.toolRegistry.getMetadata(request.approval.toolName)
-    if (!entry || !entryMetadata) {
-      return {
-        isValid: false,
-        errorCode: ToolErrorCode.NOT_FOUND,
-        reason: `Tool "${request.approval.toolName}" is not registered`,
-      }
-    }
-
-    const parsed = entry.inputSchema.safeParse(request.editedArgs)
-    if (!parsed.success) {
-      const summary = parsed.error.issues
-        .map((issue) => `${issue.path.map(String).join('.') || '<root>'}: ${issue.message}`)
-        .join('; ')
-      return {
-        isValid: false,
-        errorCode: ToolErrorCode.INVALID_INPUT,
-        reason: `Invalid edited arguments for tool "${entry.name}": ${summary}`,
-      }
-    }
-
-    return this.validateNormalizedEditedArgsWithGate2(
-      runtime,
-      entry,
-      entryMetadata,
-      parsed.data,
-      request,
-    )
-  }
-
-  private async validateNormalizedEditedArgsWithGate2(
-    runtime: ActiveAgentRuntime,
-    entry: ToolEntry,
-    entryMetadata: ToolEntryMetadata,
-    validatedInput: unknown,
-    request: EditedArgsValidationRequest,
-  ): Promise<EditedArgsValidationResult> {
-    const activeEvents = await runtime.appender.loadEventsFromLatestReplace(
-      request.approval.sessionId,
-    )
+    const activeEvents = await appender.loadEventsFromLatestReplace(request.approval.sessionId)
     const origin = extractRecoveredApprovalOriginContext(activeEvents, {
       turnId: request.approval.turnId,
       toolCallId: request.approval.toolCallId,
@@ -2139,80 +2089,18 @@ export class AgentService extends Service implements AgentServiceApi {
       fallbackArgs: request.approval.normalizedArgs,
     })
     const loadedSkills = extractLoadedSkillsFromMessages(deriveMessages(activeEvents))
-    const skillFailure = checkRehydratedSkillPrecondition(entry, request.approval, loadedSkills)
-    if (skillFailure !== null) return skillFailure
-
-    try {
-      const resolved = entry.resolveInput
-        ? await entry.resolveInput(validatedInput, {
-            sessionId: request.approval.sessionId,
-            turnId: request.approval.turnId,
-            principal: origin.principal,
-            loadedSkills,
-            workspaceRoot: runtime.pipeline.activeSandboxPolicy.workspaceRoot,
-          })
-        : validatedInput
-      const canonical = canonicalizeAndFreezeValue(resolved)
-      return await this.runRehydratedGate2Check(
-        runtime,
-        entry,
-        entryMetadata,
-        origin,
-        request,
-        canonical,
-      )
-    } catch (error: unknown) {
-      const errorCode = ElysiaError.is(error) ? error.code : ToolErrorCode.INVALID_INPUT
-      const reason = error instanceof Error ? error.message : String(error)
-      return { isValid: false, errorCode, reason }
-    }
-  }
-
-  private async runRehydratedGate2Check(
-    runtime: ActiveAgentRuntime,
-    entry: ToolEntry,
-    entryMetadata: ToolEntryMetadata,
-    origin: RecoveredApprovalOriginContext,
-    request: EditedArgsValidationRequest,
-    canonical: CanonicalFrozenValue,
-  ): Promise<EditedArgsValidationResult> {
-    const toolCtx: ToolExecutionContext = Object.freeze({
-      sessionId: request.approval.sessionId,
-      turnId: request.approval.turnId,
-      stepId: origin.stepId ?? generateUuidV7(this.now()),
-      toolCallId: request.approval.toolCallId,
-      toolName: entry.name,
-      entry: entryMetadata,
-      principal: origin.principal,
-      resolvedInput: canonical.frozen,
-      normalizedArgsJson: canonical.canonicalJson,
-      signal: this.rehydrationAbortController.signal,
-      sandboxMode: runtime.pipeline.activeSandboxPolicy.mode,
-      isEscalated: false,
-      timeoutMs: entry.timeoutMs ?? this.readLoopConfig().defaultToolTimeoutMs,
-      metadata: origin.metadata,
-    })
-
-    const decision: ToolPreExecuteDecision = await this.serviceCtx.waterfall(
-      AgentEventName.TOOLS_PRE_EXECUTE,
-      toolCtx,
-      async () => evaluateBaselineGuardDecision(entry),
+    return pipeline.revalidateEditedArgsStandalone(
+      request.approval,
+      request.editedArgs,
+      request.resolvedByUserId,
+      {
+        principal: origin.principal,
+        loadedSkills,
+        stepId: origin.stepId ?? undefined,
+        signal: this.rehydrationAbortController.signal,
+        metadata: origin.metadata,
+      },
     )
-    if (decision.action === ToolGuardAction.DENY) {
-      return {
-        isValid: false,
-        errorCode: decision.errorCode ?? ToolErrorCode.GUARD_DENIED,
-        reason: decision.reason ?? `Tool "${entry.name}" was denied by security guard`,
-      }
-    }
-    const normalizedArgs = isPlainRecord(canonical.frozen)
-      ? canonical.frozen
-      : Object.freeze({ value: canonical.frozen })
-    return {
-      isValid: true,
-      normalizedArgs,
-      normalizedArgsJson: canonical.canonicalJson,
-    }
   }
 
   private async scheduleStartupInboxDrains(runtime: ActiveAgentRuntime): Promise<void> {

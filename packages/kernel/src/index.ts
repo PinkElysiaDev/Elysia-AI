@@ -213,6 +213,7 @@ export {
   Context,
   CordisError,
   type CreateKernelOptions,
+  collectEventCallbacks,
   createKernel,
   type Disposable,
   definePlugin,

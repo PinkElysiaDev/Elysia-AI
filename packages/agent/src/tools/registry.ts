@@ -14,11 +14,100 @@ const TOOL_NAME_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/
 /** HTTP status for malformed tool registration names or schemas. */
 const HTTP_STATUS_BAD_REQUEST = 400
 
+/** HTTP status for unauthorized reserved-namespace tool registrations. */
+const HTTP_STATUS_FORBIDDEN = 403
+
 /** HTTP status for duplicate tool name conflicts. */
 const HTTP_STATUS_CONFLICT = 409
 
 /** Cordis effect label prefix attached to caller-scoped tool registrations. */
 const TOOL_EFFECT_LABEL_PREFIX = 'agent:tool:'
+
+/** Canonical prefix reserved for official `@elysia-ai/tools-core` built-in tools. */
+const CORE_TOOL_NAMESPACE_PREFIX = 'core.' as const
+
+/** Canonical plugin name declared by `@elysia-ai/tools-core`. */
+const TRUSTED_CORE_TOOLS_PLUGIN_NAME = 'tools-core'
+
+/** Required Cordis service key declared by `@elysia-ai/tools-core`. */
+const AGENT_SERVICE_INJECT_KEY = 'agent'
+
+/** Reserved tool name prefixes restricted to trusted built-in subsystems. */
+export const RESERVED_TOOL_NAMESPACE_PREFIXES = Object.freeze([
+  CORE_TOOL_NAMESPACE_PREFIX,
+  'mcp__',
+  'skill.',
+  'subagent.',
+] as const)
+
+/** Reserved exact built-in tool names restricted to trusted agent subsystems. */
+export const RESERVED_TOOL_EXACT_NAMES = Object.freeze(['tool_search'] as const)
+
+/** Union of all reserved tool namespace prefixes and exact names guarded by {@link ToolRegistry}. */
+export type ReservedToolNamespace =
+  | (typeof RESERVED_TOOL_NAMESPACE_PREFIXES)[number]
+  | (typeof RESERVED_TOOL_EXACT_NAMES)[number]
+
+/** Canonical built-in `core.*` tool names authorized for `@elysia-ai/tools-core`. */
+const TRUSTED_CORE_TOOL_NAMES: ReadonlySet<string> = new Set([
+  'core.get_time',
+  'core.web_fetch',
+  'core.runtime_status',
+  'core.memory_recall',
+  'core.memory_save',
+  'core.spill_read',
+])
+
+/** Unforgeable private symbol backing internal reserved-namespace registration grants. */
+const INTERNAL_NAMESPACE_GRANT_SYMBOL: unique symbol = Symbol(
+  'elysia.agent.internalToolNamespaceGrant',
+)
+
+/**
+ * Unforgeable internal capability grant authorizing registration under specific reserved tool
+ * namespaces (`core.`, `mcp__`, `skill.`, `subagent.`, `tool_search`).
+ *
+ * Intentionally omitted from the `@elysia-ai/agent` root export surface so external packages
+ * and third-party plugins cannot import or forge reserved-namespace credentials (Red Line 5).
+ */
+export interface ToolNamespaceGrant {
+  /** Authorized reserved namespaces granted to the holding internal subsystem. */
+  readonly [INTERNAL_NAMESPACE_GRANT_SYMBOL]: ReadonlySet<ReservedToolNamespace>
+}
+
+/**
+ * Configuration options accepted by {@link ToolRegistry} and {@link createToolRegistry}.
+ */
+export interface ToolRegistryOptions {
+  /**
+   * When `true` (used by `AgentService`), enforces reserved namespace authorization even when
+   * `ownerCtx` is omitted so no caller can register reserved names without an explicit grant.
+   */
+  readonly shouldEnforceReservedNamespaces?: boolean
+}
+
+/**
+ * Optional internal registration options accepted by {@link ToolRegistry.register}.
+ */
+export interface ToolRegisterOptions {
+  /** Unforgeable internal capability grant minted via {@link createToolNamespaceGrant}. */
+  readonly namespaceGrant?: ToolNamespaceGrant
+}
+
+/**
+ * Mint an unforgeable internal capability grant authorizing registration under the specified
+ * reserved tool namespaces.
+ *
+ * @param namespaces - Reserved namespace prefixes or exact names granted to the caller.
+ * @returns Frozen {@link ToolNamespaceGrant}.
+ */
+export function createToolNamespaceGrant(
+  namespaces: readonly ReservedToolNamespace[],
+): ToolNamespaceGrant {
+  return Object.freeze({
+    [INTERNAL_NAMESPACE_GRANT_SYMBOL]: new Set<ReservedToolNamespace>(namespaces),
+  })
+}
 
 /** Zod v4 `toJSONSchema` fallback mode for non-JSON-native schema nodes. */
 const JSON_SCHEMA_UNREPRESENTABLE_MODE = 'any' as const
@@ -45,6 +134,28 @@ function assertValidToolName(name: string): void {
     httpStatus: HTTP_STATUS_BAD_REQUEST,
     details: { toolName: name },
   })
+}
+
+function matchReservedToolNamespace(toolName: string): ReservedToolNamespace | null {
+  const lowerName = toolName.toLowerCase()
+  for (const exactName of RESERVED_TOOL_EXACT_NAMES) {
+    if (lowerName === exactName) return exactName
+  }
+  for (const prefix of RESERVED_TOOL_NAMESPACE_PREFIXES) {
+    if (lowerName.startsWith(prefix)) return prefix
+  }
+  return null
+}
+
+function isTrustedCoreToolsContext(toolName: string, ownerCtx: Context): boolean {
+  if (!TRUSTED_CORE_TOOL_NAMES.has(toolName)) {
+    return false
+  }
+  const runtime = ownerCtx.fiber.runtime
+  if (runtime?.name !== TRUSTED_CORE_TOOLS_PLUGIN_NAME || runtime.Config === undefined) {
+    return false
+  }
+  return AGENT_SERVICE_INJECT_KEY in ownerCtx.fiber.inject
 }
 
 function assertValidOptionalTimeout(timeoutMs: number | undefined, toolName: string): void {
@@ -106,6 +217,16 @@ function isToolVisibleForFilter(entry: ToolEntry, filter?: ToolListFilter): bool
  */
 export class ToolRegistry {
   private readonly records = new Map<string, RegisteredToolRecord>()
+  private readonly shouldEnforceReservedNamespaces: boolean
+
+  /**
+   * Construct a {@link ToolRegistry}.
+   *
+   * @param options - Optional strict reserved-namespace enforcement flag.
+   */
+  constructor(options?: ToolRegistryOptions) {
+    this.shouldEnforceReservedNamespaces = options?.shouldEnforceReservedNamespaces === true
+  }
 
   /** Total number of currently registered tools. */
   get size(): number {
@@ -115,19 +236,24 @@ export class ToolRegistry {
   /**
    * Register a tool entry and optionally bind its unregistration to a Cordis caller context.
    *
-   * Rejects duplicate names rather than silently overwriting existing tools.
+   * Enforces reserved namespace protection (`core.`, `mcp__`, `skill.`, `subagent.`,
+   * `tool_search`) before rejecting duplicate names so unauthorized hijacking fails with `403`.
    *
    * @param entry - Tool specification including Zod schema and execution handler.
    * @param ownerCtx - Optional caller Cordis {@link Context}; when provided, unloads auto-dispose the tool.
+   * @param options - Optional internal registration options carrying a {@link ToolNamespaceGrant}.
    * @returns Idempotent {@link Disposable} unregistering the tool immediately.
+   * @throws {ElysiaError} With `TOOL_GUARD_DENIED` (403) when registering a reserved namespace without authority.
    * @throws {ElysiaError} With `TOOL_DUPLICATE_NAME` (409) when `entry.name` is already registered.
    */
   register<TInput, TResolved = TInput>(
     entry: ToolEntry<TInput, TResolved>,
     ownerCtx?: Context,
+    options?: ToolRegisterOptions,
   ): Disposable {
     assertValidToolName(entry.name)
     assertValidOptionalTimeout(entry.timeoutMs, entry.name)
+    this.assertReservedNamespaceAllowed(entry.name, ownerCtx, options)
     if (this.records.has(entry.name)) {
       throw new ElysiaError({
         code: ToolErrorCode.DUPLICATE_NAME,
@@ -221,6 +347,39 @@ export class ToolRegistry {
     this.records.clear()
   }
 
+  private assertReservedNamespaceAllowed(
+    toolName: string,
+    ownerCtx?: Context,
+    options?: ToolRegisterOptions,
+  ): void {
+    const matchedNamespace = matchReservedToolNamespace(toolName)
+    if (matchedNamespace === null) return
+
+    const grantedNamespaces = options?.namespaceGrant?.[INTERNAL_NAMESPACE_GRANT_SYMBOL]
+    if (grantedNamespaces?.has(matchedNamespace)) return
+
+    if (
+      matchedNamespace === CORE_TOOL_NAMESPACE_PREFIX &&
+      ownerCtx !== undefined &&
+      isTrustedCoreToolsContext(toolName, ownerCtx)
+    ) {
+      return
+    }
+
+    if (ownerCtx === undefined && !this.shouldEnforceReservedNamespaces) {
+      return
+    }
+
+    throw new ElysiaError({
+      code: ToolErrorCode.GUARD_DENIED,
+      domain: ErrorDomain.TOOL,
+      message: `Tool "${toolName}" uses reserved namespace "${matchedNamespace}" without trusted registration authority`,
+      httpStatus: HTTP_STATUS_FORBIDDEN,
+      retryable: false,
+      details: { toolName, reservedNamespace: matchedNamespace },
+    })
+  }
+
   private createScopedDisposeHandle(
     toolName: string,
     record: RegisteredToolRecord,
@@ -254,8 +413,9 @@ export class ToolRegistry {
 /**
  * Create a fresh {@link ToolRegistry} instance.
  *
+ * @param options - Optional registry configuration such as strict reserved-namespace enforcement.
  * @returns Newly initialized {@link ToolRegistry}.
  */
-export function createToolRegistry(): ToolRegistry {
-  return new ToolRegistry()
+export function createToolRegistry(options?: ToolRegistryOptions): ToolRegistry {
+  return new ToolRegistry(options)
 }

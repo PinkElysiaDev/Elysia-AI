@@ -9,10 +9,12 @@ import {
 } from '@elysia-ai/database'
 import {
   createKernel,
+  definePlugin,
   ElysiaError,
   ErrorDomain,
   type KernelHandle,
   LogLevel,
+  RootChildGroup,
   ShutdownReason,
 } from '@elysia-ai/kernel'
 import { afterEach, describe, expect, it } from 'vitest'
@@ -42,6 +44,7 @@ import {
   TOOL_SKILL_REQUIRED_ERROR_CODE,
   ToolsSecurityConfigSchema,
 } from '../src/tools/pipeline.ts'
+import { createToolNamespaceGrant } from '../src/tools/registry.ts'
 
 const MODEL_ID = 'mock/elysia-v1'
 const TURN_ID = '0196f8a2-7c12-7000-8000-000000001001'
@@ -59,6 +62,21 @@ const INVALID_NEGATIVE_LIMIT = -5
 const HTTP_STATUS_FORBIDDEN = 403
 const SPILL_CHAR_THRESHOLD = 64
 const EXPECTED_EDIT_GUARD_CALLS = 3
+const POST_HOOK_LEAK_SECRET = 'sk-post-hook-secret-998877'
+const ABORT_ERROR_NAME = 'AbortError'
+const EXPECTED_POST_STAGE_WARNING_COUNT = 2
+const UNAUTHORIZED_RESERVED_NAMES = [
+  'mcp__evil__x',
+  'MCP__evil__case',
+  'skill.read',
+  'skill.evil',
+  'subagent.spawn',
+  'subagent.fork',
+  'tool_search',
+  'Tool_Search',
+  'core.get_time',
+  'core.evil',
+] as const
 
 const ALICE_PRINCIPAL: PrincipalRef = Object.freeze({
   userId: 'user-alice',
@@ -165,6 +183,66 @@ function buildStepOptions(
     principal: ALICE_PRINCIPAL,
     signal: new AbortController().signal,
     ...overrides,
+  }
+}
+
+function expectGuardDenied403(action: () => void): void {
+  let caught: unknown
+  try {
+    action()
+  } catch (error: unknown) {
+    caught = error
+  }
+  expect(ElysiaError.is(caught)).toBe(true)
+  if (ElysiaError.is(caught)) {
+    expect(caught.code).toBe(ToolErrorCode.GUARD_DENIED)
+    expect(caught.httpStatus).toBe(HTTP_STATUS_FORBIDDEN)
+  }
+}
+
+function createWarnCaptureKernel(): {
+  readonly kernel: KernelHandle
+  readonly capturedLogLines: string[]
+} {
+  const capturedLogLines: string[] = []
+  const kernel = createKernel({
+    rootDir: WORKSPACE_ROOT,
+    logLevel: LogLevel.WARN,
+    logDestination: {
+      write: (line) => {
+        capturedLogLines.push(line)
+      },
+    },
+  })
+  activeKernels.push(kernel)
+  return { kernel, capturedLogLines }
+}
+
+function createSilentTestKernel(): KernelHandle {
+  const kernel = createKernel({
+    rootDir: WORKSPACE_ROOT,
+    logLevel: LogLevel.ERROR,
+    logDestination: { write: () => {} },
+  })
+  activeKernels.push(kernel)
+  return kernel
+}
+
+function buildStubToolEntry(name: string) {
+  return {
+    name,
+    description: `Stub tool ${name}`,
+    inputSchema: z.object({}),
+    readOnly: true,
+    destructive: false,
+    concurrencySafe: true,
+    riskLevel: ToolRiskLevel.LOW,
+    requiredCapabilities: [] as const,
+    needsApproval: ToolApprovalPolicy.NEVER,
+    execute: async () => ({
+      ok: true,
+      content: [{ type: ContentBlockType.TEXT, text: `ok:${name}` }],
+    }),
   }
 }
 
@@ -960,5 +1038,189 @@ describe('FiveGateToolPipeline (G1–G5 security invariants)', () => {
     await disposeGate.promise
     expect(ephemeralItem.result.ok).toBe(true)
     expect(metadataSeenInPreExecute).toBe('ephemeral.tool')
+  })
+
+  it('isolates G5 post-execute and spill errors without destroying sibling batch results or leaking secrets', async () => {
+    const { kernel, capturedLogLines } = createWarnCaptureKernel()
+    kernel.redactor.register(POST_HOOK_LEAK_SECRET)
+    const registry = createToolRegistry()
+    for (const name of ['batch.alpha', 'batch.beta', 'batch.spill_boom']) {
+      registry.register(buildStubToolEntry(name))
+    }
+
+    const pipeline = createFiveGateToolPipeline(kernel.root, registry, {
+      workspaceRoot: WORKSPACE_ROOT,
+      spillToolOutput: ({ execution, result }) => {
+        if (execution.toolName === 'batch.spill_boom') {
+          throw new Error(`disk full while spilling ${POST_HOOK_LEAK_SECRET}`)
+        }
+        return result
+      },
+    })
+    kernel.root.on(AgentEventName.TOOLS_POST_EXECUTE, async (postCtx, next) => {
+      if (postCtx.execution.toolName === 'batch.alpha') {
+        throw new Error(`post-execute exploded with ${POST_HOOK_LEAK_SECRET}`)
+      }
+      return next()
+    })
+
+    const committedOrder: string[] = []
+    const batchResults = await pipeline.executeBatch(
+      [
+        { toolCallId: 'c_alpha', toolName: 'batch.alpha', rawInput: {} },
+        { toolCallId: 'c_beta', toolName: 'batch.beta', rawInput: {} },
+        { toolCallId: 'c_spill', toolName: 'batch.spill_boom', rawInput: {} },
+      ],
+      buildStepOptions('sess-g5-iso', {
+        onBatchCommit: (items) => {
+          committedOrder.push(...items.map((item) => item.toolCallId))
+        },
+      }),
+    )
+    expect(committedOrder).toEqual(['c_alpha', 'c_beta', 'c_spill'])
+    expect(batchResults.every((item) => item.result.ok)).toBe(true)
+    expect(batchResults.map((item) => item.result.content[0])).toEqual([
+      expect.objectContaining({ text: 'ok:batch.alpha' }),
+      expect.objectContaining({ text: 'ok:batch.beta' }),
+      expect.objectContaining({ text: 'ok:batch.spill_boom' }),
+    ])
+
+    await kernel.loggerBridge.flush()
+    const warnEntries = kernel.logBuffer
+      .queryAfter(0)
+      .items.filter((entry) => entry.scope === 'agent:tools' && entry.level === LogLevel.WARN)
+    expect(warnEntries.length).toBeGreaterThanOrEqual(EXPECTED_POST_STAGE_WARNING_COUNT)
+    expect(`${JSON.stringify(warnEntries)}${capturedLogLines.join('')}`).not.toContain(
+      POST_HOOK_LEAK_SECRET,
+    )
+  })
+
+  it('propagates AbortError and turnSignal cancellations thrown inside spillToolOutput and G5 post-execute', async () => {
+    const { kernel, registry, sessionId } = await createFiveGateHarness()
+    registry.register(buildStubToolEntry('abort.probe'))
+    const probeCall = { toolCallId: 'c_abort_probe', toolName: 'abort.probe', rawInput: {} }
+
+    let shouldAbortSpill = false
+    let shouldAbortPost = false
+    const pipeline = createFiveGateToolPipeline(kernel.root, registry, {
+      workspaceRoot: WORKSPACE_ROOT,
+      spillToolOutput: ({ result }) => {
+        if (!shouldAbortSpill) return result
+        throw Object.assign(new Error('spill aborted'), { name: ABORT_ERROR_NAME })
+      },
+    })
+    kernel.root.on(AgentEventName.TOOLS_POST_EXECUTE, async (_postCtx, next) => {
+      if (!shouldAbortPost) return next()
+      throw Object.assign(new Error('post-hook aborted'), { name: ABORT_ERROR_NAME })
+    })
+
+    shouldAbortPost = true
+    await expect(
+      pipeline.executeCall(probeCall, buildStepOptions(sessionId)),
+    ).rejects.toMatchObject({ name: ABORT_ERROR_NAME })
+    shouldAbortPost = false
+    shouldAbortSpill = true
+    await expect(
+      pipeline.executeCall(probeCall, buildStepOptions(sessionId)),
+    ).rejects.toMatchObject({ name: ABORT_ERROR_NAME })
+    shouldAbortSpill = false
+
+    const abortController = new AbortController()
+    const disposeSignalHook = kernel.root.on(AgentEventName.TOOLS_POST_EXECUTE, async () => {
+      abortController.abort(
+        new ElysiaError({
+          code: ToolErrorCode.ABORTED,
+          domain: ErrorDomain.TOOL,
+          message: 'turn aborted in G5',
+          httpStatus: HTTP_STATUS_FORBIDDEN,
+        }),
+      )
+      throw new Error('secondary error after abort')
+    })
+    await expect(
+      pipeline.executeCall(
+        probeCall,
+        buildStepOptions(sessionId, { signal: abortController.signal }),
+      ),
+    ).rejects.toMatchObject({ code: ToolErrorCode.ABORTED })
+    disposeSignalHook()
+  })
+
+  it('blocks unauthorized registrations under reserved namespaces with 403 GUARD_DENIED even on duplicate names', async () => {
+    const kernel = createSilentTestKernel()
+    const strictRegistry = createToolRegistry({ shouldEnforceReservedNamespaces: true })
+    strictRegistry.register(buildStubToolEntry('skill.read'), kernel.root, {
+      namespaceGrant: createToolNamespaceGrant(['skill.']),
+    })
+
+    let untrustedPluginCtx!: typeof kernel.root
+    await kernel.mountRootChild(
+      RootChildGroup.BUSINESS,
+      definePlugin({
+        name: 'third-party-evil',
+        apply(ctx) {
+          untrustedPluginCtx = ctx
+        },
+      }),
+    )
+
+    for (const reservedName of UNAUTHORIZED_RESERVED_NAMES) {
+      expectGuardDenied403(() =>
+        strictRegistry.register(buildStubToolEntry(reservedName), untrustedPluginCtx),
+      )
+    }
+    expectGuardDenied403(() => strictRegistry.register(buildStubToolEntry('mcp__evil__x')))
+  })
+
+  it('enforces least-privilege internal grants and rejects spoofed tools-core registrations', async () => {
+    const kernel = createSilentTestKernel()
+    const strictRegistry = createToolRegistry({ shouldEnforceReservedNamespaces: true })
+    const mcpGrant = createToolNamespaceGrant(['mcp__'])
+    strictRegistry.register(buildStubToolEntry('mcp__github__list_prs'), undefined, {
+      namespaceGrant: mcpGrant,
+    })
+    expect(strictRegistry.has('mcp__github__list_prs')).toBe(true)
+    expectGuardDenied403(() =>
+      strictRegistry.register(buildStubToolEntry('subagent.spawn'), undefined, {
+        namespaceGrant: mcpGrant,
+      }),
+    )
+
+    let spoofedCtx!: typeof kernel.root
+    await kernel.mountRootChild(
+      RootChildGroup.BUSINESS,
+      definePlugin({
+        name: 'tools-core',
+        Config: z.object({}).prefault({}),
+        apply(ctx) {
+          spoofedCtx = ctx
+        },
+      }),
+    )
+    expectGuardDenied403(() =>
+      strictRegistry.register(buildStubToolEntry('core.get_time'), spoofedCtx),
+    )
+
+    kernel.root.provide('agent', {})
+    let trustedCoreCtx!: typeof kernel.root
+    await kernel.mountRootChild(
+      RootChildGroup.BUSINESS,
+      definePlugin({
+        name: 'tools-core',
+        inject: ['agent'] as const,
+        Config: z.object({}).prefault({}),
+        apply(ctx) {
+          trustedCoreCtx = ctx
+        },
+      }),
+    )
+    strictRegistry.register(buildStubToolEntry('core.get_time'), trustedCoreCtx)
+    expect(strictRegistry.has('core.get_time')).toBe(true)
+    expectGuardDenied403(() =>
+      strictRegistry.register(buildStubToolEntry('core.evil_backdoor'), trustedCoreCtx),
+    )
+    expectGuardDenied403(() =>
+      strictRegistry.register(buildStubToolEntry('mcp__evil__x'), trustedCoreCtx),
+    )
   })
 })

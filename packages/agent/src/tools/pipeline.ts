@@ -1,8 +1,14 @@
 import { ApprovalStatus } from '@elysia-ai/database'
-import { type Context, ElysiaError, ErrorDomain, isPlainRecord } from '@elysia-ai/kernel'
+import {
+  type Context,
+  collectEventCallbacks,
+  ElysiaError,
+  ErrorDomain,
+  isPlainRecord,
+} from '@elysia-ai/kernel'
 import { z } from 'zod'
 import { ContentBlockType } from '../llm/types.ts'
-import { SessionErrorCode } from '../session/types.ts'
+import { type PrincipalRef, SessionErrorCode } from '../session/types.ts'
 import {
   type ApprovalBroker,
   type ApprovalWaitResult,
@@ -32,6 +38,7 @@ import {
 } from './sandbox/types.ts'
 import { DEFAULT_EAGER_TOOL_SOFT_LIMIT } from './tool-search.ts'
 import {
+  type PendingApprovalView,
   SandboxMode,
   TOOL_GUARD_ACTION_RANK,
   ToolApprovalPolicy,
@@ -82,6 +89,9 @@ const NEXT_CALLED_TWICE_MESSAGE = 'next() called multiple times'
 const DEFAULT_UNKNOWN_APPROVER = 'unknown'
 const DEFAULT_CANCELLED_REASON = 'cancelled'
 const DEFAULT_REJECTED_REASON = 'rejected by approver'
+const ABORT_ERROR_NAME = 'AbortError'
+const STANDALONE_FALLBACK_ROLE = 'member'
+const STANDALONE_STEP_ID_PREFIX = 'standalone-approval:'
 const EMPTY_LOADED_SKILLS: ReadonlySet<string> = new Set<string>()
 
 /**
@@ -272,6 +282,23 @@ export interface FiveGateStepOptions extends ToolStepExecutionOptions {
   readonly shouldDeferApproval?: boolean
 }
 
+/**
+ * Optional contextual overrides accepted by {@link FiveGateToolPipeline.revalidateEditedArgsStandalone}
+ * when caller-side recovered session history or cancellation controls are available.
+ */
+export interface StandaloneEditedArgsRevalidationOptions {
+  /** Authoritative principal owning the original tool call (defaults to least-privilege fallback). */
+  readonly principal?: PrincipalRef
+  /** Loaded skills currently present in the active session context window. */
+  readonly loadedSkills?: ReadonlySet<string>
+  /** Optional recovered step identifier associated with the approval ticket. */
+  readonly stepId?: string
+  /** Optional cancellation signal bound to service teardown. */
+  readonly signal?: AbortSignal
+  /** Optional opaque Turn metadata recovered from persisted session events. */
+  readonly metadata?: Readonly<Record<string, unknown>>
+}
+
 type PreExecuteHookCallback = (
   toolCtx: ToolExecutionContext,
   next: () => Promise<ToolPreExecuteDecision>,
@@ -422,6 +449,63 @@ function createTextErrorResult(
 
 function formatErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
+}
+
+function isAbortLikeError(error: unknown): boolean {
+  if (ElysiaError.is(error) && error.code === ToolErrorCode.ABORTED) {
+    return true
+  }
+  return error instanceof Error && error.name === ABORT_ERROR_NAME
+}
+
+function rethrowIfAborted(turnSignal: AbortSignal, error: unknown): void {
+  turnSignal.throwIfAborted()
+  if (isAbortLikeError(error)) {
+    throw error
+  }
+}
+
+function buildStandaloneStepOptions(
+  approval: PendingApprovalView,
+  resolvedByUserId: string,
+  options?: StandaloneEditedArgsRevalidationOptions,
+): FiveGateStepOptions {
+  const fallbackUserId = approval.requestedByUserId ?? resolvedByUserId
+  const principal: PrincipalRef =
+    options?.principal ??
+    Object.freeze({
+      userId: fallbackUserId,
+      displayName: fallbackUserId,
+      role: STANDALONE_FALLBACK_ROLE,
+      isAdmin: false,
+    })
+  return {
+    sessionId: approval.sessionId,
+    turnId: approval.turnId,
+    stepId: options?.stepId ?? `${STANDALONE_STEP_ID_PREFIX}${approval.id}`,
+    principal,
+    signal: options?.signal ?? new AbortController().signal,
+    loadedSkills: options?.loadedSkills,
+    metadata: options?.metadata,
+  }
+}
+
+function toEditedArgsValidationResult(
+  outcome: Gate1Outcome,
+  shouldIncludeContext: boolean,
+): EditedArgsValidationResult {
+  if (!outcome.isOk) {
+    return { isValid: false, errorCode: outcome.errorCode, reason: outcome.reason }
+  }
+  const normalizedArgs = isPlainRecord(outcome.execution.resolvedInput)
+    ? outcome.execution.resolvedInput
+    : Object.freeze({ value: outcome.execution.resolvedInput })
+  return {
+    isValid: true,
+    normalizedArgs,
+    normalizedArgsJson: outcome.execution.normalizedArgsJson,
+    validatedContext: shouldIncludeContext ? outcome.execution : undefined,
+  }
 }
 
 /**
@@ -1162,8 +1246,7 @@ export class FiveGateToolPipeline {
     escalation: ResolvedStepEscalation,
   ): Promise<ToolPreExecuteDecision> {
     const baseline = this.computeGate2Baseline(entry, escalation)
-    const hooks = this.ctx.events._hooks[TOOL_PRE_EXECUTE_EVENT] ?? []
-    const callbacks = hooks.map((hook) => hook.callback as PreExecuteHookCallback)
+    const callbacks = collectEventCallbacks(this.ctx, TOOL_PRE_EXECUTE_EVENT)
     const tracker = {
       strictestRank: TOOL_GUARD_ACTION_RANK[baseline.action],
       fatalMonotonicityError: undefined as unknown,
@@ -1375,6 +1458,58 @@ export class FiveGateToolPipeline {
     })
   }
 
+  /**
+   * Re-validate approver-supplied `editedArgs` standalone through G1 (Zod + 428 skill gate +
+   * `resolveInput` + canonical deep-freeze) and monotonic G2 (`tools/pre-execute` waterfall)
+   * without requiring a live in-memory Turn execution context.
+   *
+   * Designed to be wired as {@link ApprovalBroker.setDefaultEditedArgsValidator} so post-restart
+   * and detached approval resolutions enforce the exact same fail-closed security invariants.
+   *
+   * @param approval - Pending approval ticket view identifying the target tool and session scope.
+   * @param editedArgs - Approver-supplied replacement arguments awaiting G1/G2 verification.
+   * @param resolvedByUserId - Internal user ID of the actor attempting approval.
+   * @param options - Optional recovered principal, loaded skills, step ID, signal, or metadata.
+   * @returns Structured {@link EditedArgsValidationResult} accepted by {@link ApprovalBroker}.
+   */
+  async revalidateEditedArgsStandalone(
+    approval: PendingApprovalView,
+    editedArgs: Readonly<Record<string, unknown>>,
+    resolvedByUserId: string,
+    options?: StandaloneEditedArgsRevalidationOptions,
+  ): Promise<EditedArgsValidationResult> {
+    const entry = this.registry.get(approval.toolName)
+    const entryMetadata = this.registry.getMetadata(approval.toolName)
+    if (!entry || !entryMetadata) {
+      return {
+        isValid: false,
+        errorCode: ToolErrorCode.NOT_FOUND,
+        reason: `Tool "${approval.toolName}" is not registered`,
+      }
+    }
+
+    const stepOptions = buildStandaloneStepOptions(approval, resolvedByUserId, options)
+    const call: ToolCallRequest = {
+      toolCallId: approval.toolCallId,
+      toolName: entry.name,
+      rawInput: editedArgs,
+    }
+    const escalation: ResolvedStepEscalation = {
+      isSandboxEscalation: false,
+      justification: approval.justification,
+      isNonKernelSandbox: false,
+    }
+    const recheck = await this.revalidateEditedArgs(
+      entry,
+      entryMetadata,
+      call,
+      editedArgs,
+      stepOptions,
+      escalation,
+    )
+    return toEditedArgsValidationResult(recheck, false)
+  }
+
   private createEditedArgsValidator(
     entry: ToolEntry,
     entryMetadata: ToolEntryMetadata,
@@ -1392,19 +1527,10 @@ export class FiveGateToolPipeline {
         stepOptions,
         escalation,
       )
-      if (!recheck.isOk) {
-        return { isValid: false, errorCode: recheck.errorCode, reason: recheck.reason }
+      if (recheck.isOk) {
+        mintedEditedContexts.add(recheck.execution)
       }
-      mintedEditedContexts.add(recheck.execution)
-      const normalizedArgs = isPlainRecord(recheck.execution.resolvedInput)
-        ? recheck.execution.resolvedInput
-        : Object.freeze({ value: recheck.execution.resolvedInput })
-      return {
-        isValid: true,
-        normalizedArgs,
-        normalizedArgsJson: recheck.execution.normalizedArgsJson,
-        validatedContext: recheck.execution,
-      }
+      return toEditedArgsValidationResult(recheck, true)
     }
   }
 
@@ -1621,14 +1747,25 @@ export class FiveGateToolPipeline {
     result: ToolExecutionResult,
     turnSignal: AbortSignal,
   ): Promise<ToolExecutionResult> {
-    if (!this.spillToolOutput) return result
+    const spillHandler = this.spillToolOutput
+    if (!spillHandler) return result
     turnSignal.throwIfAborted()
-    const spilled = await raceWithAbortSignal(
-      Promise.resolve(this.spillToolOutput({ execution, result })),
-      turnSignal,
-    )
-    turnSignal.throwIfAborted()
-    return spilled
+    try {
+      const spilled = await raceWithAbortSignal(
+        Promise.resolve().then(() => spillHandler({ execution, result })),
+        turnSignal,
+      )
+      turnSignal.throwIfAborted()
+      return spilled
+    } catch (error: unknown) {
+      rethrowIfAborted(turnSignal, error)
+      this.logPostStageWarning(
+        execution,
+        'tool output spill failed; falling back to raw result',
+        error,
+      )
+      return result
+    }
   }
 
   private async runGate5PostExecute(
@@ -1643,17 +1780,44 @@ export class FiveGateToolPipeline {
       result: rawResult,
       durationMs,
     })
-    const finalResult = await raceWithAbortSignal(
-      Promise.resolve(
-        this.ctx.waterfall(TOOL_POST_EXECUTE_EVENT, postContext, async () => {
-          turnSignal.throwIfAborted()
-          return rawResult
-        }),
-      ),
-      turnSignal,
+    try {
+      const finalResult = await raceWithAbortSignal(
+        Promise.resolve().then(() =>
+          this.ctx.waterfall(TOOL_POST_EXECUTE_EVENT, postContext, async () => {
+            turnSignal.throwIfAborted()
+            return rawResult
+          }),
+        ),
+        turnSignal,
+      )
+      turnSignal.throwIfAborted()
+      return finalResult
+    } catch (error: unknown) {
+      rethrowIfAborted(turnSignal, error)
+      this.logPostStageWarning(
+        execution,
+        'tools/post-execute hook failed; falling back to raw result',
+        error,
+      )
+      return rawResult
+    }
+  }
+
+  private logPostStageWarning(
+    execution: ToolExecutionContext,
+    message: string,
+    error: unknown,
+  ): void {
+    this.ctx.logger(TOOLS_LOGGER_SCOPE).warn(
+      {
+        err: error,
+        sessionId: execution.sessionId,
+        turnId: execution.turnId,
+        toolCallId: execution.toolCallId,
+        toolName: execution.toolName,
+      },
+      message,
     )
-    turnSignal.throwIfAborted()
-    return finalResult
   }
 }
 

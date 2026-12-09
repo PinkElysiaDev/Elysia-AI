@@ -21,7 +21,8 @@ import {
   type ConfigReconciledEvent,
   type ConfigService,
   ConfigServiceImpl,
-  type Context,
+  Context,
+  collectEventCallbacks,
   createKernel,
   definePlugin,
   ElysiaError,
@@ -337,6 +338,80 @@ describe('Kernel broadcast event listener exception isolation', () => {
     expect(config.getSnapshot().data.runtime.prefixes).toEqual(['/', '!'])
     expect(deliveredEvents).toHaveLength(1)
     expect(deliveredEvents[0]?.status).toBe('applied')
+  })
+
+  it('collectEventCallbacks preserves registration/prepend order and excludes disposed or unloaded fibers', async () => {
+    const kernel = createTrackedKernel('/virtual/elysia-collect-order')
+    expect(collectEventCallbacks(kernel.root, 'custom/event')).toEqual([])
+
+    const invocationOrder: string[] = []
+    const disposeFirst = kernel.root.on('custom/event', (payload) => {
+      invocationOrder.push(`first:${payload}`)
+    })
+    kernel.root.on('custom/event', (payload) => {
+      invocationOrder.push(`second:${payload}`)
+    })
+    kernel.root.on(
+      'custom/event',
+      (payload) => {
+        invocationOrder.push(`prepended:${payload}`)
+      },
+      { prepend: true },
+    )
+    const childFiber = await kernel.mountRootChild(
+      RootChildGroup.BUSINESS,
+      definePlugin({
+        name: 'transient-callback-plugin',
+        apply(ctx) {
+          ctx.on('custom/event', (payload) => {
+            invocationOrder.push(`child:${payload}`)
+          })
+        },
+      }),
+    )
+
+    const initialCallbacks = collectEventCallbacks(kernel.root, 'custom/event')
+    expect(Object.isFrozen(initialCallbacks)).toBe(true)
+    for (const callback of initialCallbacks) callback('v1')
+    expect(invocationOrder).toEqual(['prepended:v1', 'first:v1', 'second:v1', 'child:v1'])
+
+    disposeFirst()
+    await childFiber.dispose()
+    invocationOrder.length = 0
+    for (const callback of collectEventCallbacks(kernel.root, 'custom/event')) callback('v2')
+    expect(invocationOrder).toEqual(['prepended:v2', 'second:v2'])
+  })
+
+  it('collectEventCallbacks respects Context.filter on ctx and explicit thisArg while honoring global hooks', () => {
+    const kernel = createTrackedKernel('/virtual/elysia-collect-filter')
+    const allowedTag = Symbol('allowedScope')
+    const deniedTag = Symbol('deniedScope')
+    const allowedCtx = kernel.root.extend({ [allowedTag]: true })
+    const deniedCtx = kernel.root.extend({ [deniedTag]: true })
+    const seen: string[] = []
+
+    allowedCtx.on('custom/event', (payload) => seen.push(`allowed:${payload}`))
+    deniedCtx.on('custom/event', (payload) => seen.push(`denied:${payload}`))
+    deniedCtx.on('custom/event', (payload) => seen.push(`global:${payload}`), { global: true })
+
+    const scopedFilterCtx = kernel.root.extend({
+      [Context.filter](targetCtx: Context): boolean {
+        return Boolean((targetCtx as unknown as Record<symbol, unknown>)[allowedTag])
+      },
+    })
+    for (const callback of collectEventCallbacks(scopedFilterCtx, 'custom/event')) callback('ctx')
+    expect(seen).toEqual(['allowed:ctx', 'global:ctx'])
+
+    seen.length = 0
+    const filterThisArg = {
+      [Context.filter](targetCtx: Context): boolean {
+        return Boolean((targetCtx as unknown as Record<symbol, unknown>)[deniedTag])
+      },
+    }
+    for (const callback of collectEventCallbacks(kernel.root, 'custom/event', filterThisArg)) {
+      callback('arg')
+    }
+    expect(seen).toEqual(['denied:arg', 'global:arg'])
   })
 })
 

@@ -681,7 +681,7 @@ export class ApprovalBroker {
   private readonly approvalTimeoutMs: number
   private readonly approvalSweepIntervalMs: number
   private readonly redactor: SecretRedactor
-  private readonly defaultEditedArgsValidator: EditedArgsValidator | undefined
+  private defaultEditedArgsValidator: EditedArgsValidator | undefined
   private readonly onApprovalRequested: ((event: ApprovalRequestEvent) => void) | undefined
   private readonly onApprovalResolved: ((event: ApprovalResolvedEvent) => void) | undefined
   private readonly now: () => number
@@ -718,6 +718,17 @@ export class ApprovalBroker {
   /** Number of currently attached in-memory waiters suspended on pending approvals. */
   get activeWaiterCount(): number {
     return this.waiters.size
+  }
+
+  /**
+   * Register or clear the broker-wide fallback {@link EditedArgsValidator} invoked whenever an
+   * approval with `editedArgs` is resolved without an active per-waiter validator (for example
+   * after process restart or detached resolution).
+   *
+   * @param validator - Standalone G1/G2 `editedArgs` validator, or `undefined` to clear.
+   */
+  setDefaultEditedArgsValidator(validator: EditedArgsValidator | undefined): void {
+    this.defaultEditedArgsValidator = validator
   }
 
   /**
@@ -1425,14 +1436,14 @@ export class ApprovalBroker {
     const validator =
       this.waiters.get(row.id)?.validateEditedArgs ?? this.defaultEditedArgsValidator
     if (!validator) {
-      return {
-        rawEditedArgs: sanitizedEdit.frozen,
-        validation: {
-          isValid: true,
-          normalizedArgs: sanitizedEdit.frozen,
-          normalizedArgsJson: sanitizedEdit.canonicalJson,
-        },
-      }
+      throw new ElysiaError({
+        code: ToolErrorCode.GUARD_DENIED,
+        domain: ErrorDomain.TOOL,
+        message: `Approver editedArgs for tool "${row.tool_name}" rejected fail-closed: no G1/G2 editedArgs validator is registered`,
+        httpStatus: HTTP_STATUS_FORBIDDEN,
+        retryable: false,
+        details: { approvalId: row.id, toolName: row.tool_name },
+      })
     }
 
     const validation = await validator({

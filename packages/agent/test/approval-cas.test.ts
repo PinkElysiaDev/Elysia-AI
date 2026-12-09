@@ -10,26 +10,34 @@ import {
 import {
   createKernel,
   createSecretRedactor,
+  ElysiaError,
   type KernelHandle,
   LogLevel,
   ShutdownReason,
 } from '@elysia-ai/kernel'
 import { afterEach, describe, expect, it } from 'vitest'
+import { z } from 'zod'
 import {
   AgentErrorCode,
   AgentEventName,
   AgentEventType,
   type ApprovalRequestEvent,
   type ApprovalResolvedEvent,
+  ContentBlockType,
+  createFiveGateToolPipeline,
   createSessionDbHandle,
+  createToolRegistry,
   EventAppender,
+  ToolApprovalPolicy,
   ToolErrorCode,
+  ToolGuardAction,
   ToolRiskLevel,
 } from '../src/index.ts'
 import {
   type ApprovalBroker,
   ApprovalResolutionSource,
   createApprovalBroker,
+  type EditedArgsValidator,
 } from '../src/tools/approvals.ts'
 
 const MODEL_ID = 'mock/elysia-v1'
@@ -47,6 +55,53 @@ const FORBIDDEN_HIGH_LIMIT = 500
 const SAFE_EDITED_LIMIT = 25
 const LIST_LIMIT_ONE = 1
 const EXPECTED_EDIT_VALIDATOR_CALLS = 2
+const HTTP_STATUS_FORBIDDEN = 403
+const HTTP_STATUS_BAD_REQUEST = 400
+const INVALID_NEGATIVE_ROWS = -10
+
+const PASSTHROUGH_TEST_VALIDATOR: EditedArgsValidator = ({ editedArgs }) => ({
+  isValid: true,
+  normalizedArgs: editedArgs,
+  normalizedArgsJson: JSON.stringify(editedArgs),
+})
+
+function wireStandaloneExportValidator(kernel: KernelHandle, broker: ApprovalBroker): void {
+  const registry = createToolRegistry()
+  registry.register({
+    name: 'db.export_rows',
+    description: 'Export bounded table rows',
+    inputSchema: z.object({
+      table: z.string().min(1),
+      limit: z.number().int().positive(),
+    }),
+    readOnly: true,
+    destructive: false,
+    concurrencySafe: true,
+    riskLevel: ToolRiskLevel.HIGH,
+    requiredCapabilities: ['tool:db.export_rows'],
+    needsApproval: ToolApprovalPolicy.ALWAYS,
+    resolveInput: (input) => ({ table: input.table.trim().toLowerCase(), limit: input.limit }),
+    execute: async () => ({
+      ok: true,
+      content: [{ type: ContentBlockType.TEXT, text: 'exported' }],
+    }),
+  })
+  kernel.root.on(AgentEventName.TOOLS_PRE_EXECUTE, async (toolCtx, next) => {
+    const resolved = toolCtx.resolvedInput as { readonly table: string; readonly limit: number }
+    if (resolved.table === 'secrets' || resolved.limit > MAX_ALLOWED_LIMIT) {
+      return {
+        action: ToolGuardAction.DENY,
+        errorCode: ToolErrorCode.GUARD_DENIED,
+        reason: 'Standalone G2 policy denied editedArgs',
+      }
+    }
+    return next()
+  })
+  const pipeline = createFiveGateToolPipeline(kernel.root, registry, { approvalBroker: broker })
+  broker.setDefaultEditedArgsValidator(({ approval, editedArgs, resolvedByUserId }) =>
+    pipeline.revalidateEditedArgsStandalone(approval, editedArgs, resolvedByUserId),
+  )
+}
 
 interface ApprovalHarness {
   readonly kernel: KernelHandle
@@ -460,6 +515,7 @@ describe('ApprovalBroker atomic CAS & fail-closed lifecycle', () => {
       normalizedArgs: { url: 'https://api.example.com', apiKey: editedSecret },
       riskLevel: ToolRiskLevel.HIGH,
       requestedByUserId: 'u1',
+      validateEditedArgs: PASSTHROUGH_TEST_VALIDATOR,
     })
     await new Promise<void>((resolve) => setImmediate(resolve))
 
@@ -550,6 +606,7 @@ describe('ApprovalBroker atomic CAS & fail-closed lifecycle', () => {
     // Explicitly omit secretValue so createApprovalBroker receives redactor: undefined.
     const { connection, broker, sessionId, requestedEvents, resolvedEvents } =
       await createApprovalHarness()
+    broker.setDefaultEditedArgsValidator(PASSTHROUGH_TEST_VALIDATOR)
 
     const ticket = await broker.createApproval({
       sessionId,
@@ -618,5 +675,97 @@ describe('ApprovalBroker atomic CAS & fail-closed lifecycle', () => {
     expect(rawApproval?.normalized_args_json).toContain('postgres://u:***@db.internal:5432/elysia')
     expect(rawApproval?.resolution_json).toContain('Bearer ***')
     expect(rawApproval?.resolution_json).toContain('postgres://admin:***@db.internal:5432/app')
+  })
+
+  it('fails closed with 403 GUARD_DENIED when editedArgs is supplied without any validator', async () => {
+    const { broker, sessionId } = await createApprovalHarness()
+    const ticket = await broker.createApproval({
+      sessionId,
+      turnId: TURN_ID,
+      stepId: STEP_ID,
+      toolCallId: 'call_fail_closed_edit',
+      toolName: 'db.export_rows',
+      normalizedArgs: { table: 'orders', limit: FORBIDDEN_HIGH_LIMIT },
+      riskLevel: ToolRiskLevel.HIGH,
+      requestedByUserId: 'user-requester',
+    })
+
+    let caughtError: unknown
+    try {
+      await broker.resolveApproval({
+        approvalId: ticket.id,
+        decision: ApprovalStatus.APPROVED,
+        resolvedByUserId: 'admin-1',
+        editedArgs: { table: 'orders', limit: SAFE_EDITED_LIMIT },
+      })
+    } catch (error: unknown) {
+      caughtError = error
+    }
+    expect(ElysiaError.is(caughtError)).toBe(true)
+    if (ElysiaError.is(caughtError)) {
+      expect(caughtError.code).toBe(ToolErrorCode.GUARD_DENIED)
+      expect(caughtError.httpStatus).toBe(HTTP_STATUS_FORBIDDEN)
+    }
+    expect((await broker.getApproval(ticket.id))?.status).toBe(ApprovalStatus.PENDING)
+  })
+
+  it('enforces full standalone G1/G2 re-validation once default editedArgs validator is wired', async () => {
+    const { kernel, broker, sessionId } = await createApprovalHarness()
+    wireStandaloneExportValidator(kernel, broker)
+    const ticket = await broker.createApproval({
+      sessionId,
+      turnId: TURN_ID,
+      stepId: STEP_ID,
+      toolCallId: 'call_wired_standalone_edit',
+      toolName: 'db.export_rows',
+      normalizedArgs: { table: 'orders', limit: FORBIDDEN_HIGH_LIMIT },
+      riskLevel: ToolRiskLevel.HIGH,
+      requestedByUserId: 'user-requester',
+    })
+    const resolveWithArgs = (approvalId: string, editedArgs: Readonly<Record<string, unknown>>) =>
+      broker.resolveApproval({
+        approvalId,
+        decision: ApprovalStatus.APPROVED,
+        resolvedByUserId: 'admin-1',
+        editedArgs,
+      })
+
+    await expect(
+      resolveWithArgs(ticket.id, { table: 'orders', limit: INVALID_NEGATIVE_ROWS }),
+    ).rejects.toMatchObject({
+      code: ToolErrorCode.INVALID_INPUT,
+      httpStatus: HTTP_STATUS_BAD_REQUEST,
+    })
+    await expect(
+      resolveWithArgs(ticket.id, { table: '  SECRETS  ', limit: SAFE_EDITED_LIMIT }),
+    ).rejects.toMatchObject({
+      code: ToolErrorCode.GUARD_DENIED,
+      httpStatus: HTTP_STATUS_FORBIDDEN,
+    })
+    expect((await broker.getApproval(ticket.id))?.status).toBe(ApprovalStatus.PENDING)
+
+    const approved = await resolveWithArgs(ticket.id, {
+      table: '  Orders  ',
+      limit: SAFE_EDITED_LIMIT,
+    })
+    expect(approved.status).toBe('resolved')
+    expect((await broker.getApproval(ticket.id))?.resolution?.normalizedEditedArgs).toEqual({
+      table: 'orders',
+      limit: SAFE_EDITED_LIMIT,
+    })
+
+    const unknownTicket = await broker.createApproval({
+      sessionId,
+      turnId: TURN_ID,
+      stepId: STEP_ID,
+      toolCallId: 'call_unknown_tool_edit',
+      toolName: 'ghost.unregistered',
+      normalizedArgs: {},
+      riskLevel: ToolRiskLevel.HIGH,
+      requestedByUserId: 'user-requester',
+    })
+    await expect(resolveWithArgs(unknownTicket.id, { force: true })).rejects.toMatchObject({
+      code: ToolErrorCode.NOT_FOUND,
+    })
   })
 })
