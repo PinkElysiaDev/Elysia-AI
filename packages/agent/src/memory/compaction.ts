@@ -53,6 +53,9 @@ export const DEFAULT_MAX_CONSECUTIVE_RAPID_REFILLS = 3
 /** Default summary token ceiling requested from the summarization LLM. */
 export const DEFAULT_SUMMARY_MAX_OUTPUT_TOKENS = 1_024
 
+/** Default maximum number of per-turn circuit breaker states retained in LRU order. */
+export const DEFAULT_MAX_CIRCUIT_BREAKER_TURNS = 2_048
+
 const MIN_KEEP_RECENT_TOOLS = 1
 const MAX_KEEP_RECENT_TOOLS = 32
 const MIN_INLINE_CHAR_LIMIT = 256
@@ -260,6 +263,8 @@ export interface RapidRefillCircuitBreakerOptions {
   readonly minReclaimRatio?: number
   /** Maximum consecutive rapid-refill compactions across adjacent steps (defaults to `3`). */
   readonly maxConsecutiveRapidRefills?: number
+  /** Maximum distinct Turn states retained in LRU order (defaults to `2_048`). */
+  readonly maxTrackedTurns?: number
 }
 
 /**
@@ -483,7 +488,8 @@ function collectProtectedToolResultSeqs(
       seenTurns.add(event.turnId)
       distinctTurns.push(event.turnId)
     }
-    const protectedTurns = new Set(distinctTurns.slice(-Math.max(0, options.keepRecentTurns)))
+    const keepTurns = Math.max(0, options.keepRecentTurns)
+    const protectedTurns = new Set(keepTurns > 0 ? distinctTurns.slice(-keepTurns) : [])
     const protectedSeqs = new Set<number>()
     for (const event of visibleEvents) {
       if (event.type === AgentEventType.TOOL_RESULT && protectedTurns.has(event.turnId)) {
@@ -503,7 +509,7 @@ function collectProtectedToolResultSeqs(
     0,
     options.keepRecentToolResults ?? DEFAULT_MICROCOMPACT_KEEP_RECENT_TOOLS,
   )
-  return new Set(toolResultSeqs.slice(-keepCount))
+  return new Set(keepCount > 0 ? toolResultSeqs.slice(-keepCount) : [])
 }
 
 function buildFoldedToolResultEvent(
@@ -853,10 +859,56 @@ export function findSafeCompactionBoundary(
   })
 }
 
+interface TurnCircuitState {
+  attempts: number
+  consecutiveRapidRefills: number
+  lastCompactionStep: number | null
+  lastReclaimRatio: number | null
+  isTripped: boolean
+  tripReason: CircuitBreakerTripReason | null
+}
+
+const EMPTY_CIRCUIT_BREAKER_SNAPSHOT: CircuitBreakerSnapshot = Object.freeze({
+  isTripped: false,
+  tripReason: null,
+  consecutiveRapidRefills: 0,
+  lastReclaimRatio: null,
+})
+
+function normalizeMaxTrackedTurns(rawLimit: number | undefined): number {
+  if (rawLimit === undefined || !Number.isFinite(rawLimit) || rawLimit < 1) {
+    return DEFAULT_MAX_CIRCUIT_BREAKER_TURNS
+  }
+  return Math.trunc(rawLimit)
+}
+
+function createInitialTurnCircuitState(): TurnCircuitState {
+  return {
+    attempts: 0,
+    consecutiveRapidRefills: 0,
+    lastCompactionStep: null,
+    lastReclaimRatio: null,
+    isTripped: false,
+    tripReason: null,
+  }
+}
+
+function toCircuitBreakerSnapshot(state: TurnCircuitState | undefined): CircuitBreakerSnapshot {
+  if (!state) return EMPTY_CIRCUIT_BREAKER_SNAPSHOT
+  return Object.freeze({
+    isTripped: state.isTripped,
+    tripReason: state.tripReason,
+    consecutiveRapidRefills: state.consecutiveRapidRefills,
+    lastReclaimRatio: state.lastReclaimRatio,
+  })
+}
+
 /**
- * Circuit breaker guarding L3 `reactiveCompact` against infinite overflow / rapid-refill loops.
+ * Per-turn circuit breaker guarding L3 `reactiveCompact` against infinite overflow / rapid-refill loops.
  *
- * Trips and throws `AGENT_CONTEXT_OVERFLOW_UNRECOVERABLE` whenever:
+ * All trip latches and counters are strictly isolated per `turnId` inside a bounded LRU map so a
+ * tripped turn never poisons concurrent or subsequent turns/sessions. Trips and throws
+ * `AGENT_CONTEXT_OVERFLOW_UNRECOVERABLE` whenever:
  * - A single Turn exceeds `maxAttemptsPerTurn` (default `2`),
  * - Net reclaimed tokens fall below `minReclaimRatio` (default `15%`),
  * - Consecutive rapid-refill compactions exceed `maxConsecutiveRapidRefills`, or
@@ -866,45 +918,65 @@ export class RapidRefillCircuitBreaker {
   readonly #maxAttemptsPerTurn: number
   readonly #minReclaimRatio: number
   readonly #maxConsecutiveRapidRefills: number
-  readonly #attemptsByTurn = new Map<string, number>()
-  #consecutiveRapidRefills = 0
-  #lastCompactionStep: number | null = null
-  #lastReclaimRatio: number | null = null
-  #isTripped = false
-  #tripReason: CircuitBreakerTripReason | null = null
+  readonly #maxTrackedTurns: number
+  readonly #statesByTurn = new Map<string, TurnCircuitState>()
+  #lastUpdatedTurnId: string | null = null
 
   /**
    * Construct a {@link RapidRefillCircuitBreaker}.
    *
-   * @param options - Attempt cap, minimum reclaim ratio, and consecutive refill ceiling.
+   * @param options - Attempt cap, minimum reclaim ratio, consecutive refill ceiling, and turn cap.
    */
   constructor(options: RapidRefillCircuitBreakerOptions = {}) {
     this.#maxAttemptsPerTurn = options.maxAttemptsPerTurn ?? DEFAULT_MAX_REACTIVE_COMPACTS_PER_TURN
     this.#minReclaimRatio = options.minReclaimRatio ?? DEFAULT_MIN_RECLAIM_RATIO
     this.#maxConsecutiveRapidRefills =
       options.maxConsecutiveRapidRefills ?? DEFAULT_MAX_CONSECUTIVE_RAPID_REFILLS
+    this.#maxTrackedTurns = normalizeMaxTrackedTurns(options.maxTrackedTurns)
   }
 
-  /** Whether the circuit breaker is currently open (tripped). */
+  /** Whether any currently tracked Turn is in the tripped state. */
   get isTripped(): boolean {
-    return this.#isTripped
+    for (const state of this.#statesByTurn.values()) {
+      if (state.isTripped) return true
+    }
+    return false
   }
 
-  /** Machine-readable reason why the breaker tripped, or `null` when healthy. */
+  /** Machine-readable reason why the most recent tripped Turn opened, or `null` when healthy. */
   get tripReason(): CircuitBreakerTripReason | null {
-    return this.#tripReason
+    if (this.#lastUpdatedTurnId !== null) {
+      const latest = this.#statesByTurn.get(this.#lastUpdatedTurnId)
+      if (latest?.isTripped) return latest.tripReason
+    }
+    return this.#findLatestTripReason()
+  }
+
+  /** Number of distinct Turns currently tracked in per-turn circuit breaker state. */
+  get trackedTurnCount(): number {
+    return this.#statesByTurn.size
   }
 
   /**
-   * Return an immutable diagnostic snapshot of the breaker's current counters and state.
+   * Check whether a specific Turn has tripped the circuit breaker.
+   *
+   * @param turnId - Target Turn identifier.
+   * @returns `true` if `turnId` is tripped.
    */
-  getSnapshot(): CircuitBreakerSnapshot {
-    return Object.freeze({
-      isTripped: this.#isTripped,
-      tripReason: this.#tripReason,
-      consecutiveRapidRefills: this.#consecutiveRapidRefills,
-      lastReclaimRatio: this.#lastReclaimRatio,
-    })
+  isTurnTripped(turnId: string): boolean {
+    return this.#statesByTurn.get(turnId)?.isTripped ?? false
+  }
+
+  /**
+   * Return an immutable diagnostic snapshot for `turnId` (or the most recently updated Turn).
+   *
+   * @param turnId - Optional Turn identifier to inspect.
+   * @returns Frozen {@link CircuitBreakerSnapshot}.
+   */
+  getSnapshot(turnId?: string): CircuitBreakerSnapshot {
+    const resolvedTurnId = turnId ?? this.#lastUpdatedTurnId
+    if (resolvedTurnId === null) return EMPTY_CIRCUIT_BREAKER_SNAPSHOT
+    return toCircuitBreakerSnapshot(this.#statesByTurn.get(resolvedTurnId))
   }
 
   /**
@@ -914,30 +986,32 @@ export class RapidRefillCircuitBreaker {
    * @returns Non-negative attempt count.
    */
   getTurnAttemptCount(turnId: string): number {
-    return this.#attemptsByTurn.get(turnId) ?? 0
+    return this.#statesByTurn.get(turnId)?.attempts ?? 0
   }
 
   /**
    * Verify whether another reactive compaction attempt is permitted for `turnId`.
    *
-   * Throws `AGENT_CONTEXT_OVERFLOW_UNRECOVERABLE` immediately when already tripped or when
-   * `turnId` has exhausted `maxAttemptsPerTurn`.
+   * Checks strictly `turnId`'s own isolated circuit state; other tripped Turns never block `turnId`.
+   * Throws `AGENT_CONTEXT_OVERFLOW_UNRECOVERABLE` immediately when `turnId` is already tripped or
+   * has exhausted `maxAttemptsPerTurn`.
    *
    * @param turnId - Active Turn identifier.
    * @returns Next 1-based attempt number for `turnId`.
    */
   assertCanAttempt(turnId: string): number {
-    if (this.#isTripped) {
+    const state = this.#statesByTurn.get(turnId)
+    if (state?.isTripped) {
       throw createOverflowUnrecoverableError(
-        this.#tripReason ?? CircuitBreakerTripReason.MAX_TURN_ATTEMPTS_EXCEEDED,
+        state.tripReason ?? CircuitBreakerTripReason.MAX_TURN_ATTEMPTS_EXCEEDED,
         'Rapid-refill circuit breaker is tripped; refusing further reactive compaction',
-        { turnId, consecutiveRapidRefills: this.#consecutiveRapidRefills },
+        { turnId, consecutiveRapidRefills: state.consecutiveRapidRefills },
       )
     }
 
-    const previousAttempts = this.#attemptsByTurn.get(turnId) ?? 0
+    const previousAttempts = state?.attempts ?? 0
     if (previousAttempts >= this.#maxAttemptsPerTurn) {
-      this.#trip(CircuitBreakerTripReason.MAX_TURN_ATTEMPTS_EXCEEDED)
+      this.#tripTurn(turnId, CircuitBreakerTripReason.MAX_TURN_ATTEMPTS_EXCEEDED)
       throw createOverflowUnrecoverableError(
         CircuitBreakerTripReason.MAX_TURN_ATTEMPTS_EXCEEDED,
         `Reactive compaction exceeded maxAttemptsPerTurn (${String(this.#maxAttemptsPerTurn)})`,
@@ -953,12 +1027,12 @@ export class RapidRefillCircuitBreaker {
   }
 
   /**
-   * Trip the breaker explicitly when no compactable history boundary exists during overflow.
+   * Trip the breaker strictly for `turnId` when no compactable history boundary exists during overflow.
    *
    * @param turnId - Active Turn identifier.
    */
   tripNoCompactableHistory(turnId: string): never {
-    this.#trip(CircuitBreakerTripReason.NO_COMPACTABLE_HISTORY)
+    this.#tripTurn(turnId, CircuitBreakerTripReason.NO_COMPACTABLE_HISTORY)
     throw createOverflowUnrecoverableError(
       CircuitBreakerTripReason.NO_COMPACTABLE_HISTORY,
       'Context overflow cannot be recovered because no safe compaction boundary remains',
@@ -967,8 +1041,8 @@ export class RapidRefillCircuitBreaker {
   }
 
   /**
-   * Record the outcome of a completed reactive compaction attempt and enforce both the
-   * minimum net reclaim ratio and consecutive rapid-refill limits.
+   * Record the outcome of a completed reactive compaction attempt for `outcome.turnId` and
+   * enforce both the minimum net reclaim ratio and consecutive rapid-refill limits.
    *
    * @param outcome - Turn identifier, pre/post token counts, and optional step index.
    * @returns Computed reclaim ratio in `[-Infinity, 1]`.
@@ -979,23 +1053,23 @@ export class RapidRefillCircuitBreaker {
     readonly tokensAfter: number
     readonly stepNumber?: number
   }): number {
-    const attemptNumber = (this.#attemptsByTurn.get(outcome.turnId) ?? 0) + 1
-    this.#attemptsByTurn.set(outcome.turnId, attemptNumber)
+    const state = this.#getOrCreateTurnState(outcome.turnId)
+    state.attempts += 1
 
     const reclaimRatio =
       outcome.tokensBefore > 0
         ? (outcome.tokensBefore - outcome.tokensAfter) / outcome.tokensBefore
         : 0
-    this.#lastReclaimRatio = reclaimRatio
+    state.lastReclaimRatio = reclaimRatio
 
     const isAdjacentRapidRefill =
       outcome.stepNumber === undefined ||
-      this.#lastCompactionStep === null ||
-      outcome.stepNumber - this.#lastCompactionStep <= 1
-    this.#consecutiveRapidRefills = isAdjacentRapidRefill ? this.#consecutiveRapidRefills + 1 : 1
-    this.#lastCompactionStep = outcome.stepNumber ?? this.#lastCompactionStep
+      state.lastCompactionStep === null ||
+      outcome.stepNumber - state.lastCompactionStep <= 1
+    state.consecutiveRapidRefills = isAdjacentRapidRefill ? state.consecutiveRapidRefills + 1 : 1
+    state.lastCompactionStep = outcome.stepNumber ?? state.lastCompactionStep
 
-    this.#assertOutcomeWithinLimits(outcome, reclaimRatio)
+    this.#assertOutcomeWithinLimits(outcome, state, reclaimRatio)
     return reclaimRatio
   }
 
@@ -1005,10 +1079,11 @@ export class RapidRefillCircuitBreaker {
       readonly tokensBefore: number
       readonly tokensAfter: number
     },
+    state: TurnCircuitState,
     reclaimRatio: number,
   ): void {
     if (reclaimRatio < this.#minReclaimRatio) {
-      this.#trip(CircuitBreakerTripReason.INSUFFICIENT_RECLAIM_RATIO)
+      this.#tripState(outcome.turnId, state, CircuitBreakerTripReason.INSUFFICIENT_RECLAIM_RATIO)
       const actualPct = (reclaimRatio * PERCENT_MULTIPLIER).toFixed(PERCENT_DECIMAL_PLACES)
       const requiredPct = (this.#minReclaimRatio * PERCENT_MULTIPLIER).toFixed(
         PERCENT_DECIMAL_PLACES,
@@ -1026,14 +1101,14 @@ export class RapidRefillCircuitBreaker {
       )
     }
 
-    if (this.#consecutiveRapidRefills >= this.#maxConsecutiveRapidRefills) {
-      this.#trip(CircuitBreakerTripReason.CONSECUTIVE_RAPID_REFILLS)
+    if (state.consecutiveRapidRefills >= this.#maxConsecutiveRapidRefills) {
+      this.#tripState(outcome.turnId, state, CircuitBreakerTripReason.CONSECUTIVE_RAPID_REFILLS)
       throw createOverflowUnrecoverableError(
         CircuitBreakerTripReason.CONSECUTIVE_RAPID_REFILLS,
-        `Reactive compaction tripped after ${String(this.#consecutiveRapidRefills)} consecutive rapid refills`,
+        `Reactive compaction tripped after ${String(state.consecutiveRapidRefills)} consecutive rapid refills`,
         {
           turnId: outcome.turnId,
-          consecutiveRapidRefills: this.#consecutiveRapidRefills,
+          consecutiveRapidRefills: state.consecutiveRapidRefills,
           maxConsecutiveRapidRefills: this.#maxConsecutiveRapidRefills,
         },
       )
@@ -1041,34 +1116,100 @@ export class RapidRefillCircuitBreaker {
   }
 
   /**
-   * Notify the breaker that a normal inference step completed without overflow, clearing
-   * consecutive rapid-refill pressure.
+   * Notify the breaker that a normal inference step completed without overflow inside `turnId`,
+   * clearing consecutive rapid-refill pressure while preserving `attempts` until turn completion.
+   *
+   * @param turnId - Active Turn identifier.
+   */
+  recordHealthyStep(turnId: string): void {
+    const state = this.#statesByTurn.get(turnId)
+    if (!state || state.isTripped) return
+    state.consecutiveRapidRefills = 0
+    state.lastCompactionStep = null
+  }
+
+  /**
+   * Notify the breaker of healthy progress: when `turnId` is provided, releases all per-turn
+   * tracking state for that completed Turn; when omitted, clears rapid-refill pressure on the
+   * most recently updated Turn.
    *
    * @param turnId - Completed Turn identifier to clear from per-turn tracking (optional).
    */
   recordHealthyProgress(turnId?: string): void {
-    this.#consecutiveRapidRefills = 0
-    this.#lastCompactionStep = null
     if (turnId !== undefined) {
-      this.#attemptsByTurn.delete(turnId)
+      this.reset(turnId)
+      return
+    }
+    if (this.#lastUpdatedTurnId !== null) {
+      this.recordHealthyStep(this.#lastUpdatedTurnId)
     }
   }
 
   /**
-   * Reset all circuit breaker counters and re-close the breaker.
+   * Reset either one specific Turn's circuit breaker state (`turnId` provided) or clear all
+   * tracked Turns (`turnId` omitted).
+   *
+   * @param turnId - Optional Turn identifier to remove; clears all tracked Turns when omitted.
    */
-  reset(): void {
-    this.#attemptsByTurn.clear()
-    this.#consecutiveRapidRefills = 0
-    this.#lastCompactionStep = null
-    this.#lastReclaimRatio = null
-    this.#isTripped = false
-    this.#tripReason = null
+  reset(turnId?: string): void {
+    if (turnId !== undefined) {
+      this.#statesByTurn.delete(turnId)
+      if (this.#lastUpdatedTurnId === turnId) {
+        this.#lastUpdatedTurnId = this.#findLatestTrackedTurnId()
+      }
+      return
+    }
+    this.#statesByTurn.clear()
+    this.#lastUpdatedTurnId = null
   }
 
-  #trip(reason: CircuitBreakerTripReason): void {
-    this.#isTripped = true
-    this.#tripReason = reason
+  #getOrCreateTurnState(turnId: string): TurnCircuitState {
+    const existing = this.#statesByTurn.get(turnId)
+    if (existing !== undefined) {
+      this.#statesByTurn.delete(turnId)
+      this.#statesByTurn.set(turnId, existing)
+      this.#lastUpdatedTurnId = turnId
+      return existing
+    }
+
+    const created = createInitialTurnCircuitState()
+    this.#statesByTurn.set(turnId, created)
+    this.#lastUpdatedTurnId = turnId
+    while (this.#statesByTurn.size > this.#maxTrackedTurns) {
+      const oldestTurnId = this.#statesByTurn.keys().next().value
+      if (oldestTurnId === undefined) break
+      this.#statesByTurn.delete(oldestTurnId)
+    }
+    return created
+  }
+
+  #tripTurn(turnId: string, reason: CircuitBreakerTripReason): void {
+    const state = this.#getOrCreateTurnState(turnId)
+    this.#tripState(turnId, state, reason)
+  }
+
+  #tripState(turnId: string, state: TurnCircuitState, reason: CircuitBreakerTripReason): void {
+    state.isTripped = true
+    state.tripReason = reason
+    this.#lastUpdatedTurnId = turnId
+  }
+
+  #findLatestTrackedTurnId(): string | null {
+    let latest: string | null = null
+    for (const key of this.#statesByTurn.keys()) {
+      latest = key
+    }
+    return latest
+  }
+
+  #findLatestTripReason(): CircuitBreakerTripReason | null {
+    let latestReason: CircuitBreakerTripReason | null = null
+    for (const state of this.#statesByTurn.values()) {
+      if (state.isTripped) {
+        latestReason = state.tripReason
+      }
+    }
+    return latestReason
   }
 }
 
@@ -1259,6 +1400,23 @@ export class CompactionEngine {
     return this.#circuitBreaker
   }
 
+  /** Shared {@link TokenMeter} tracking per-session usage anchors for this engine. */
+  get tokenMeter(): TokenMeter {
+    return this.#tokenMeter
+  }
+
+  /**
+   * Release all per-turn reactive-compaction circuit breaker state tracked for `turnId`.
+   *
+   * Must be called on every terminal Turn convergence (`completed`, `aborted`, `error`) so a
+   * tripped or aborted Turn never leaks memory or poisons subsequent Turns.
+   *
+   * @param turnId - Terminal Turn identifier to evict from breaker tracking.
+   */
+  clearTurnState(turnId: string): void {
+    this.#circuitBreaker.reset(turnId)
+  }
+
   /**
    * Run pure local L1 `microcompact` over `events` using configured retention limits.
    *
@@ -1292,7 +1450,11 @@ export class CompactionEngine {
   async autoCompact(input: AutoCompactInput): Promise<AutoCompactResult> {
     const activeEvents = await this.#appender.loadEventsFromLatestReplace(input.sessionId)
     const systemPromptTokens = input.systemPromptTokens ?? 0
-    const estimate = this.#tokenMeter.measureContextTokens(activeEvents, systemPromptTokens)
+    const estimate = this.#tokenMeter.measureContextTokens(
+      activeEvents,
+      systemPromptTokens,
+      input.sessionId,
+    )
     const shouldCompact = this.#tokenMeter.shouldTriggerAutoCompact(
       estimate.totalTokens,
       input.contextWindow,
@@ -1381,6 +1543,7 @@ export class CompactionEngine {
     const tokensBefore = this.#tokenMeter.measureContextTokens(
       activeEvents,
       systemPromptTokens,
+      input.sessionId,
     ).totalTokens
 
     const keepTailTurns = attemptNumber === 1 ? this.#config.reactiveCompact.keepTailTurns : 0
@@ -1466,10 +1629,11 @@ export class CompactionEngine {
     })
 
     const committedBatch = await this.#appender.appendBatchInSession(params.sessionId, batch)
-    this.#tokenMeter.resetAnchor()
+    this.#tokenMeter.resetAnchor(params.sessionId)
     const tokensAfter = this.#tokenMeter.measureContextTokens(
       committedBatch,
       params.systemPromptTokens,
+      params.sessionId,
     ).totalTokens
     const reclaimRatio =
       params.tokensBefore > 0 ? (params.tokensBefore - tokensAfter) / params.tokensBefore : 0

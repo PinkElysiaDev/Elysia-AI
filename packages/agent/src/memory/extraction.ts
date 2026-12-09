@@ -8,7 +8,7 @@ import {
   type LlmServiceApi,
 } from '../llm/types.ts'
 import { KeyedSerialLock } from '../loop/inbox.ts'
-import type { EventAppender } from '../session/store.ts'
+import type { EventAppender, SessionDbHandle } from '../session/store.ts'
 import { type AgentEventRecord, AgentEventType } from '../session/types.ts'
 import {
   type AgentMemoryEntry,
@@ -40,6 +40,12 @@ export const DEFAULT_EXTRACTION_DRAIN_TIMEOUT_MS = 5_000
 /** Default output token cap for the LLM memory extraction prompt. */
 export const DEFAULT_EXTRACTION_MAX_OUTPUT_TOKENS = 1_024
 
+/** Ephemeral `agent_events.type` used by {@link createEventBackedCursorStore} to persist extraction cursors. */
+export const MEMORY_EXTRACTION_CURSOR_EVENT_TYPE = 'memory.extraction_cursor' as const
+
+/** Default maximum number of session cursors cached in memory by {@link createEventBackedCursorStore}. */
+export const DEFAULT_MAX_CACHED_CURSOR_SESSIONS = 2_048
+
 const MIN_COALESCE_MS = 50
 const MAX_COALESCE_MS = 60_000
 const MIN_CONFIDENCE_BOUND = 0
@@ -48,6 +54,8 @@ const MIN_BATCH_CANDIDATES = 1
 const MAX_BATCH_CANDIDATES = 32
 const MAX_DIALOGUE_LINE_CHARS = 1_500
 const HTTP_STATUS_SERVICE_UNAVAILABLE = 503
+const EXTRACTION_CURSOR_TURN_ID = 'system:memory-extraction-cursor'
+const CURSOR_SCAN_PAGE_SIZE = 500
 
 /** Error code thrown when extraction is invoked or dequeued after {@link MemoryExtractor.abortAndDrain}. */
 export const EXTRACTOR_CLOSED_ERROR_CODE = 'AGENT_MEMORY_EXTRACTOR_CLOSED' as const
@@ -230,6 +238,16 @@ interface PendingDebounceEntry {
   coalescedCount: number
 }
 
+/**
+ * Optional configuration for {@link createEventBackedCursorStore}.
+ */
+export interface EventBackedCursorStoreOptions {
+  /** Optional database handle enabling O(1) indexed descending cursor lookup on `agent_events`. */
+  readonly db?: SessionDbHandle
+  /** Maximum number of session cursors cached in memory in LRU order (defaults to `2_048`). */
+  readonly maxCachedSessions?: number
+}
+
 function createInMemoryCursorStore(): ExtractionCursorStore {
   const cursors = new Map<string, number>()
   return {
@@ -243,6 +261,171 @@ function createInMemoryCursorStore(): ExtractionCursorStore {
       cursors.clear()
     },
   }
+}
+
+function normalizeCursorSeq(rawSeq: number): number {
+  if (!Number.isFinite(rawSeq) || rawSeq < 0) return 0
+  return Math.trunc(rawSeq)
+}
+
+function normalizeMaxCachedCursorSessions(rawLimit: number | undefined): number {
+  if (rawLimit === undefined || !Number.isFinite(rawLimit) || rawLimit < 1) {
+    return DEFAULT_MAX_CACHED_CURSOR_SESSIONS
+  }
+  return Math.trunc(rawLimit)
+}
+
+function parseCursorPayloadSeq(payload: unknown): number | null {
+  if (!isPlainRecord(payload)) return null
+  const rawSeq = payload.lastExtractedSeq
+  if (typeof rawSeq !== 'number' || !Number.isFinite(rawSeq) || rawSeq < 0) {
+    return null
+  }
+  return Math.trunc(rawSeq)
+}
+
+function readCursorSeqFromEvent(event: AgentEventRecord): number | null {
+  if (
+    event.type !== MEMORY_EXTRACTION_CURSOR_EVENT_TYPE ||
+    event.surface !== EventSurface.EPHEMERAL ||
+    event.ignorable !== 1
+  ) {
+    return null
+  }
+  return parseCursorPayloadSeq(event.payload)
+}
+
+function parseCursorPayloadJson(rawJson: string): number {
+  try {
+    return parseCursorPayloadSeq(JSON.parse(rawJson)) ?? 0
+  } catch {
+    return 0
+  }
+}
+
+async function queryLatestCursorFromDb(db: SessionDbHandle, sessionId: string): Promise<number> {
+  const row = await db.kysely
+    .selectFrom('agent_events')
+    .select(['payload_json'])
+    .where('session_id', '=', sessionId)
+    .where('type', '=', MEMORY_EXTRACTION_CURSOR_EVENT_TYPE)
+    .where('surface', '=', EventSurface.EPHEMERAL)
+    .where('ignorable', '=', 1)
+    .orderBy('seq', 'desc')
+    .limit(1)
+    .executeTakeFirst()
+  if (!row) return 0
+  return parseCursorPayloadJson(row.payload_json)
+}
+
+async function scanLatestCursorFromAppender(
+  appender: EventAppender,
+  sessionId: string,
+): Promise<number> {
+  let latestSeq = 0
+  let afterSeq = 0
+  while (true) {
+    const page = await appender.listEvents(sessionId, {
+      afterSeq,
+      limit: CURSOR_SCAN_PAGE_SIZE,
+    })
+    for (const event of page.items) {
+      const extractedSeq = readCursorSeqFromEvent(event)
+      if (extractedSeq !== null && extractedSeq > latestSeq) {
+        latestSeq = extractedSeq
+      }
+    }
+    if (page.nextCursor === null) break
+    afterSeq = Number(page.nextCursor)
+  }
+  return latestSeq
+}
+
+class EventBackedCursorStore implements ExtractionCursorStore {
+  readonly #appender: EventAppender
+  readonly #db: SessionDbHandle | undefined
+  readonly #maxCachedSessions: number
+  readonly #cachedCursors = new Map<string, number>()
+
+  constructor(appender: EventAppender, options?: EventBackedCursorStoreOptions) {
+    this.#appender = appender
+    this.#db = options?.db
+    this.#maxCachedSessions = normalizeMaxCachedCursorSessions(options?.maxCachedSessions)
+  }
+
+  async get(sessionId: string): Promise<number> {
+    const cached = this.#touchCachedCursor(sessionId)
+    if (cached !== undefined) return cached
+    const persisted = await this.#loadPersistedCursor(sessionId)
+    this.#setCachedCursor(sessionId, persisted)
+    return persisted
+  }
+
+  async set(sessionId: string, seq: number): Promise<void> {
+    const targetSeq = normalizeCursorSeq(seq)
+    const currentSeq =
+      this.#touchCachedCursor(sessionId) ?? (await this.#loadPersistedCursor(sessionId))
+    if (targetSeq <= currentSeq) {
+      this.#setCachedCursor(sessionId, currentSeq)
+      return
+    }
+    await this.#appender.append({
+      sessionId,
+      turnId: EXTRACTION_CURSOR_TURN_ID,
+      stepId: null,
+      type: MEMORY_EXTRACTION_CURSOR_EVENT_TYPE,
+      surface: EventSurface.EPHEMERAL,
+      ignorable: 1,
+      payload: { lastExtractedSeq: targetSeq },
+    })
+    this.#setCachedCursor(sessionId, targetSeq)
+  }
+
+  clear(): void {
+    this.#cachedCursors.clear()
+  }
+
+  #loadPersistedCursor(sessionId: string): Promise<number> {
+    return this.#db
+      ? queryLatestCursorFromDb(this.#db, sessionId)
+      : scanLatestCursorFromAppender(this.#appender, sessionId)
+  }
+
+  #touchCachedCursor(sessionId: string): number | undefined {
+    const existing = this.#cachedCursors.get(sessionId)
+    if (existing === undefined) return undefined
+    this.#cachedCursors.delete(sessionId)
+    this.#cachedCursors.set(sessionId, existing)
+    return existing
+  }
+
+  #setCachedCursor(sessionId: string, seq: number): void {
+    this.#cachedCursors.delete(sessionId)
+    this.#cachedCursors.set(sessionId, seq)
+    while (this.#cachedCursors.size > this.#maxCachedSessions) {
+      const oldestSessionId = this.#cachedCursors.keys().next().value
+      if (oldestSessionId === undefined) break
+      this.#cachedCursors.delete(oldestSessionId)
+    }
+  }
+}
+
+/**
+ * Create a durable {@link ExtractionCursorStore} backed by ephemeral, ignorable checkpoint rows
+ * (`type = 'memory.extraction_cursor'`, `surface = 'ephemeral'`, `ignorable = 1`) in `agent_events`.
+ *
+ * Ensures process restarts resume from the last persisted extraction sequence instead of re-extracting
+ * from `seq = 0`, while keeping cursor checkpoints invisible to model message projection and compaction.
+ *
+ * @param appender - Append-only event store used to persist and scan cursor events.
+ * @param options - Optional direct DB handle for indexed lookup and LRU cache capacity override.
+ * @returns Durable {@link ExtractionCursorStore}.
+ */
+export function createEventBackedCursorStore(
+  appender: EventAppender,
+  options?: EventBackedCursorStoreOptions,
+): ExtractionCursorStore {
+  return new EventBackedCursorStore(appender, options)
 }
 
 function isExtractableDialogueEvent(event: AgentEventRecord): boolean {
@@ -397,15 +580,12 @@ function resolveCandidateVisibility(
       ? MemoryVisibility.PRIVATE
       : MemoryVisibility.PUBLIC
   }
-  if (context.scene === MemoryScene.DIRECT) {
-    const canExposePublicFromDirect =
-      candidateVisibility === MemoryVisibility.PUBLIC &&
-      context.shouldAllowPublicUserMemoryFromDirect === true
-    return canExposePublicFromDirect ? MemoryVisibility.PUBLIC : MemoryVisibility.PRIVATE
-  }
-  return candidateVisibility === MemoryVisibility.PRIVATE
-    ? MemoryVisibility.PRIVATE
-    : MemoryVisibility.PUBLIC
+  const isExplicitPublic = candidateVisibility === MemoryVisibility.PUBLIC
+  const isBlockedDirectPublic =
+    context.scene === MemoryScene.DIRECT && context.shouldAllowPublicUserMemoryFromDirect !== true
+  return isExplicitPublic && !isBlockedDirectPublic
+    ? MemoryVisibility.PUBLIC
+    : MemoryVisibility.PRIVATE
 }
 
 function clampCandidateConfidence(

@@ -1,10 +1,33 @@
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { EventSurface } from '@elysia-ai/database'
-import { ElysiaError } from '@elysia-ai/kernel'
+import { DatabaseService, EventSurface, SQLITE_MEMORY_PATH } from '@elysia-ai/database'
+import {
+  type Context,
+  createKernel,
+  ElysiaError,
+  ElysiaRootConfigSchema,
+  type KernelHandle,
+  LogLevel,
+  RootChildGroup,
+  Service,
+  ShutdownReason,
+} from '@elysia-ai/kernel'
 import { afterEach, describe, expect, it } from 'vitest'
-import { ContentBlockType, type LlmMessage, LlmMessageRole } from '../src/llm/types.ts'
+import { z } from 'zod'
+import { LlmService } from '../src/llm/service.ts'
+import {
+  ContentBlockType,
+  FinishReason,
+  type LlmMessage,
+  LlmMessageRole,
+  type LlmModelInfo,
+  type LlmStreamChunk,
+} from '../src/llm/types.ts'
+import { AgentService } from '../src/loop/service.ts'
+import { TurnPhase } from '../src/loop/types.ts'
+import { microcompactEvents } from '../src/memory/compaction.ts'
+import { DEFAULT_SPILL_THRESHOLD_BYTES } from '../src/memory/spill.ts'
 import { PromptComposer } from '../src/prompt/composer.ts'
 import {
   assertSkillGate428,
@@ -25,7 +48,13 @@ import {
 } from '../src/prompt/skills.ts'
 import { deriveMessages } from '../src/session/projection.ts'
 import { type AgentEventRecord, AgentEventType, type PrincipalRef } from '../src/session/types.ts'
-import { SandboxMode, type ToolLogger, type ToolRunContext } from '../src/tools/types.ts'
+import {
+  SandboxMode,
+  ToolApprovalPolicy,
+  type ToolLogger,
+  ToolRiskLevel,
+  type ToolRunContext,
+} from '../src/tools/types.ts'
 
 const SESSION_ID = '0196f8b0-0001-7000-8000-000000000001'
 const TURN_ID_1 = '0196f8b0-0002-7000-8000-000000000001'
@@ -41,6 +70,37 @@ const EXPECTED_LOADED_MULTI_ROOT = 3
 const EXPECTED_SKIPPED_MULTI_ROOT = 2
 const SPILL_TEST_BYTE_SIZE = 32_768
 const SPILL_TEST_SHA256 = 'a'.repeat(64)
+const LARGE_SKILL_BODY_CHARS = DEFAULT_SPILL_THRESHOLD_BYTES + 8_192
+const SKILL_GATE_TEST_MODEL_ID = 'skill-mock/v1'
+const SKILL_GATE_CONTEXT_WINDOW = 128_000
+const SKILL_GATE_MAX_OUTPUT_TOKENS = 4_096
+
+class InMemorySkillTestConfigService extends Service {
+  static readonly provide = 'config' as const
+  private readonly snapshotData: ReturnType<typeof ElysiaRootConfigSchema.parse>
+
+  constructor(ctx: Context) {
+    super(ctx, 'config')
+    this.snapshotData = ElysiaRootConfigSchema.parse({
+      database: { url: SQLITE_MEMORY_PATH },
+      agent: { defaultModel: SKILL_GATE_TEST_MODEL_ID },
+    })
+  }
+
+  getSnapshot(): { readonly data: ReturnType<typeof ElysiaRootConfigSchema.parse> } {
+    return { data: this.snapshotData }
+  }
+
+  listSecretKeys(): readonly string[] {
+    return []
+  }
+
+  getSecret(_key: string): string | undefined {
+    return undefined
+  }
+}
+
+const activeKernels: KernelHandle[] = []
 
 const TEST_PRINCIPAL: PrincipalRef = Object.freeze({
   userId: 'user-ops-1',
@@ -114,6 +174,9 @@ async function createDirLink(targetDir: string, linkPath: string): Promise<void>
 }
 
 afterEach(async () => {
+  while (activeKernels.length > 0) {
+    await activeKernels.pop()?.shutdown({ reason: ShutdownReason.MANUAL, exitCode: 0 })
+  }
   for (const dir of tempDirs.splice(0)) {
     await fs.rm(dir, { recursive: true, force: true })
   }
@@ -633,7 +696,7 @@ describe('skill.read tool and dynamic HTTP 428 skill gate lifecycle', () => {
       checkSkillGate428(['spill-troubleshooting'], deriveMessages(proseEvents)).isAllowed,
     ).toBe(true)
 
-    // Genuine spilled skill.read output projected by deriveMessages MUST keep the 428 gate closed.
+    // Historical or manually spilled skill.read output projected by deriveMessages MUST still keep the 428 gate closed.
     const spilledEvents: AgentEventRecord[] = [
       createEvent(1, {
         type: AgentEventType.TOOL_CALL,
@@ -663,6 +726,15 @@ describe('skill.read tool and dynamic HTTP 428 skill gate lifecycle', () => {
       checkSkillGate428(['spill-troubleshooting'], deriveMessages(spilledEvents)).isAllowed,
     ).toBe(false)
 
+    // Historical microcompacted skill.read output MUST also keep the 428 gate closed.
+    const microcompactedProse = microcompactEvents(proseEvents, {
+      keepRecentToolResults: MICROCOMPACT_KEEP_NONE,
+      inlineCharLimit: MICROCOMPACT_INLINE_LIMIT_CHARS,
+    })
+    expect(
+      checkSkillGate428(['spill-troubleshooting'], microcompactedProse.messages).isAllowed,
+    ).toBe(false)
+
     // Role enforcement: swapped user/assistant roles MUST NOT unlock the 428 gate.
     const forgedRoleMessages: readonly LlmMessage[] = [
       {
@@ -689,5 +761,192 @@ describe('skill.read tool and dynamic HTTP 428 skill gate lifecycle', () => {
       },
     ]
     expect(checkSkillGate428(['spill-troubleshooting'], forgedRoleMessages).isAllowed).toBe(false)
+  })
+
+  it('keeps >16 KiB skill.read output inline through AgentService pipeline to unlock 428 gate while still spilling other tools', async () => {
+    const workspace = await createTempDir('elysia-skill-large-inline-')
+    const spillDir = await createTempDir('elysia-skill-large-spills-')
+    const oversizedBody = `# Large Runbook\n${'STEP_LINE_'.repeat(Math.ceil(LARGE_SKILL_BODY_CHARS / 10))}`
+    await writeSkillFile(
+      workspace,
+      'skills',
+      'large-runbook',
+      [
+        '---',
+        'name: large-runbook',
+        'description: Comprehensive runbook exceeding the 16 KiB tool-output spill threshold.',
+        '---',
+        oversizedBody,
+      ].join('\n'),
+    )
+
+    const kernel = createKernel({
+      rootDir: workspace,
+      logLevel: LogLevel.ERROR,
+      logDestination: { write: () => {} },
+    })
+    activeKernels.push(kernel)
+
+    await kernel.mountRootChild(RootChildGroup.CONTROL_PLANE, InMemorySkillTestConfigService)
+    await kernel.mountRootChild(RootChildGroup.DATABASE, DatabaseService)
+    await kernel.mountRootChild(RootChildGroup.BUSINESS, LlmService, { defaultMaxRetries: 0 })
+    await kernel.mountRootChild(RootChildGroup.BUSINESS, AgentService, {
+      workspaceRoot: workspace,
+      spillDir,
+      skillsConfig: { enforceSkillGate428: true },
+      loopConfig: { defaultModel: SKILL_GATE_TEST_MODEL_ID },
+    })
+
+    let deployExecCount = 0
+    kernel.root.agent.registerTool({
+      name: 'ops.large_deploy',
+      description: 'Protected deployment requiring the >16 KiB runbook skill',
+      inputSchema: z.object({ env: z.string() }),
+      readOnly: false,
+      destructive: false,
+      concurrencySafe: false,
+      riskLevel: ToolRiskLevel.LOW,
+      requiredCapabilities: [],
+      requiredSkills: ['large-runbook'],
+      needsApproval: ToolApprovalPolicy.NEVER,
+      async execute(input) {
+        deployExecCount += 1
+        return {
+          ok: true,
+          content: [{ type: ContentBlockType.TEXT, text: `deployed:${input.env}` }],
+        }
+      },
+    })
+    kernel.root.agent.registerTool({
+      name: 'ops.verbose_dump',
+      description: 'Emits >16 KiB non-skill output to verify spill still applies normally',
+      inputSchema: z.object({}),
+      readOnly: true,
+      destructive: false,
+      concurrencySafe: true,
+      riskLevel: ToolRiskLevel.LOW,
+      requiredCapabilities: [],
+      needsApproval: ToolApprovalPolicy.NEVER,
+      async execute() {
+        return {
+          ok: true,
+          content: [{ type: ContentBlockType.TEXT, text: 'DUMP_'.repeat(5_000) }],
+        }
+      },
+    })
+
+    const mockModel: LlmModelInfo = {
+      id: SKILL_GATE_TEST_MODEL_ID,
+      providerId: 'skill-mock',
+      displayName: 'Skill Mock',
+      capabilities: {
+        contextWindow: SKILL_GATE_CONTEXT_WINDOW,
+        maxOutputTokens: SKILL_GATE_MAX_OUTPUT_TOKENS,
+        supportsVision: false,
+        supportsTools: true,
+        supportsThinking: false,
+        supportsPromptCache: false,
+      },
+    }
+    let stepIndex = 0
+    kernel.root.llm.registerProvider({
+      id: 'skill-mock',
+      displayName: 'Skill Mock',
+      listModels: () => [mockModel],
+      async *stream(): AsyncIterable<LlmStreamChunk> {
+        stepIndex += 1
+        yield { type: 'message_start', model: SKILL_GATE_TEST_MODEL_ID }
+        if (stepIndex === 1) {
+          yield {
+            type: 'block_start',
+            index: 0,
+            blockType: 'tool_use',
+            toolUseId: 'call-blocked',
+            toolName: 'ops.large_deploy',
+          }
+          yield { type: 'tool_input_delta', index: 0, partialJson: '{"env":"prod"}' }
+          yield { type: 'block_stop', index: 0 }
+          yield { type: 'message_stop', finishReason: FinishReason.TOOL_USE }
+          return
+        }
+        if (stepIndex === 2) {
+          yield {
+            type: 'block_start',
+            index: 0,
+            blockType: 'tool_use',
+            toolUseId: 'call-skill-read',
+            toolName: SKILL_READ_TOOL_NAME,
+          }
+          yield { type: 'tool_input_delta', index: 0, partialJson: '{"name":"large-runbook"}' }
+          yield { type: 'block_stop', index: 0 }
+          yield {
+            type: 'block_start',
+            index: 1,
+            blockType: 'tool_use',
+            toolUseId: 'call-verbose-dump',
+            toolName: 'ops.verbose_dump',
+          }
+          yield { type: 'tool_input_delta', index: 1, partialJson: '{}' }
+          yield { type: 'block_stop', index: 1 }
+          yield { type: 'message_stop', finishReason: FinishReason.TOOL_USE }
+          return
+        }
+        if (stepIndex === 3) {
+          yield {
+            type: 'block_start',
+            index: 0,
+            blockType: 'tool_use',
+            toolUseId: 'call-unlocked',
+            toolName: 'ops.large_deploy',
+          }
+          yield { type: 'tool_input_delta', index: 0, partialJson: '{"env":"prod"}' }
+          yield { type: 'block_stop', index: 0 }
+          yield { type: 'message_stop', finishReason: FinishReason.TOOL_USE }
+          return
+        }
+        yield { type: 'block_start', index: 0, blockType: 'text' }
+        yield { type: 'text_delta', index: 0, text: 'Large skill deployment complete.' }
+        yield { type: 'block_stop', index: 0 }
+        yield { type: 'message_stop', finishReason: FinishReason.STOP }
+      },
+    })
+
+    const session = await kernel.root.agent.createSession({
+      conversationKey: 'cli:local:large-skill-gate',
+      platform: 'cli',
+      botId: 'local',
+      channelId: 'large-skill',
+      ownerUserId: TEST_PRINCIPAL.userId,
+    })
+    const handle = await kernel.root.agent.submitTurn({
+      sessionId: session.id,
+      content: [{ type: ContentBlockType.TEXT, text: 'Deploy using the large runbook.' }],
+      principal: TEST_PRINCIPAL,
+    })
+    const outcome = await handle.done
+    expect(outcome.finalPhase).toBe(TurnPhase.COMPLETED)
+    expect(outcome.finalText).toBe('Large skill deployment complete.')
+    expect(deployExecCount).toBe(1)
+
+    const page = await kernel.root.agent.listEvents(session.id, { limit: 100 })
+    const resultsByCallId = new Map(
+      page.items
+        .filter((event) => event.type === AgentEventType.TOOL_RESULT)
+        .map((event) => [String(event.payload.toolCallId), event]),
+    )
+    expect(resultsByCallId.get('call-blocked')?.payload.errorCode).toBe(
+      SkillErrorCode.SKILL_REQUIRED,
+    )
+    expect(resultsByCallId.get('call-skill-read')?.payload.spill).toBeUndefined()
+    expect(resultsByCallId.get('call-skill-read')?.payload.ok).toBe(true)
+    expect(resultsByCallId.get('call-verbose-dump')?.payload.spill).toBeDefined()
+    expect(resultsByCallId.get('call-unlocked')?.payload.ok).toBe(true)
+
+    // Folding historical skill.read via microcompact still re-closes the 428 gate cleanly.
+    const folded = microcompactEvents(page.items, {
+      keepRecentToolResults: MICROCOMPACT_KEEP_NONE,
+      inlineCharLimit: MICROCOMPACT_INLINE_LIMIT_CHARS,
+    })
+    expect(checkSkillGate428(['large-runbook'], folded.messages).isAllowed).toBe(false)
   })
 })

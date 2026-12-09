@@ -23,6 +23,7 @@ import {
   ShutdownReason,
 } from '@elysia-ai/kernel'
 import { afterEach, describe, expect, it } from 'vitest'
+import { z } from 'zod'
 import { computeRetryDelayMs, LlmService, parseRetryAfterMs } from '../src/llm/service.ts'
 import {
   addTokenUsageBuckets,
@@ -43,6 +44,10 @@ import {
   type LlmStreamRequest,
   type TokenUsageBuckets,
 } from '../src/llm/types.ts'
+import { createDurableInbox } from '../src/loop/inbox.ts'
+import { TurnMachine } from '../src/loop/turn-machine.ts'
+import { AgentLoopConfigSchema, TurnPhase } from '../src/loop/types.ts'
+import { PromptComposer } from '../src/prompt/composer.ts'
 import { deriveMessages } from '../src/session/projection.ts'
 import { createSessionDbHandle, EventAppender, readSessionJsonl } from '../src/session/store.ts'
 import {
@@ -50,8 +55,12 @@ import {
   type AgentEventRecord,
   AgentEventType,
   createDeliveryRoute,
+  type PrincipalRef,
   SessionErrorCode,
 } from '../src/session/types.ts'
+import { createFiveGateToolPipeline } from '../src/tools/pipeline.ts'
+import { createToolRegistry } from '../src/tools/registry.ts'
+import { ToolApprovalPolicy, ToolRiskLevel } from '../src/tools/types.ts'
 
 const CONCURRENT_WRITE_COUNT = 30
 const EXPORT_BATCH_SIZE = 2
@@ -77,6 +86,22 @@ const OPENAI_REASONING = 400
 const HTTP_STATUS_RATE_LIMITED = 429
 const HTTP_STATUS_BAD_GATEWAY = 502
 const HTTP_STATUS_BAD_REQUEST = 400
+const SMALL_LRU_ANCHOR_CAPACITY = 2
+const SESSION_A_PROMPT_UNCACHED = 1_000
+const SESSION_A_CACHE_READ = 3_000
+const SESSION_A_CACHE_WRITE = 200
+const SESSION_A_OUTPUT = 300
+const SESSION_A_REASONING = 150
+const SESSION_B_STEP1_INPUT = 600
+const SESSION_B_STEP1_OUTPUT = 80
+const SESSION_B_STEP2_INPUT = 950
+const SESSION_B_STEP2_OUTPUT = 120
+const TEST_PRINCIPAL: PrincipalRef = Object.freeze({
+  userId: 'user-meter-test',
+  displayName: 'Meter Tester',
+  role: 'member',
+  isAdmin: false,
+})
 
 const activeConnections: SqliteConnectionHandle[] = []
 const activeKernels: KernelHandle[] = []
@@ -623,6 +648,333 @@ describe('TokenMeter mutually exclusive 4-bucket accounting and replay-aware anc
     expect(postCompactEstimate.totalTokens).toBeLessThan(1_000)
     // Cumulative billing totals remain preserved even after anchor reset.
     expect(getTotalTokens(meter.getCumulativeUsage())).toBe(HIGH_WATERMARK_TOKENS)
+  })
+
+  it('isolates per-session anchors concurrently on a shared TokenMeter with bounded LRU eviction', async () => {
+    const { appender } = await createMemoryStoreHarness()
+    const sessionA = await appender.createSession({
+      conversationKey: 'cli:local:meter-a',
+      platform: 'cli',
+      botId: 'local',
+      channelId: 'meter-a',
+      modelId: 'anthropic/claude-sonnet-4-5',
+    })
+    const sessionB = await appender.createSession({
+      conversationKey: 'cli:local:meter-b',
+      platform: 'cli',
+      botId: 'local',
+      channelId: 'meter-b',
+      modelId: 'anthropic/claude-sonnet-4-5',
+    })
+
+    const [aUser, aAssistant] = await appender.appendBatchInSession(sessionA.id, [
+      {
+        sessionId: sessionA.id,
+        turnId: 'ta-1',
+        type: AgentEventType.USER_MESSAGE,
+        payload: { content: [{ type: ContentBlockType.TEXT, text: 'Session A prompt' }] },
+      },
+      {
+        sessionId: sessionA.id,
+        turnId: 'ta-1',
+        type: AgentEventType.ASSISTANT_MESSAGE,
+        payload: { content: [{ type: ContentBlockType.TEXT, text: 'Session A reply' }] },
+      },
+    ])
+    const [, bAssistant] = await appender.appendBatchInSession(sessionB.id, [
+      {
+        sessionId: sessionB.id,
+        turnId: 'tb-1',
+        type: AgentEventType.USER_MESSAGE,
+        payload: { content: [{ type: ContentBlockType.TEXT, text: 'Session B prompt' }] },
+      },
+      {
+        sessionId: sessionB.id,
+        turnId: 'tb-1',
+        type: AgentEventType.ASSISTANT_MESSAGE,
+        payload: { content: [{ type: ContentBlockType.TEXT, text: 'Session B reply' }] },
+      },
+    ])
+
+    const sharedMeter = new TokenMeter({ maxAnchorSessions: SMALL_LRU_ANCHOR_CAPACITY })
+    const usageA: TokenUsageBuckets = {
+      uncachedInput: SESSION_A_PROMPT_UNCACHED,
+      cacheRead: SESSION_A_CACHE_READ,
+      cacheWrite: SESSION_A_CACHE_WRITE,
+      output: SESSION_A_OUTPUT,
+      reasoning: SESSION_A_REASONING,
+    }
+    const usageB: TokenUsageBuckets = {
+      uncachedInput: SESSION_B_STEP1_INPUT,
+      cacheRead: 0,
+      cacheWrite: 0,
+      output: SESSION_B_STEP1_OUTPUT,
+      reasoning: 0,
+    }
+
+    sharedMeter.recordUsage((aAssistant as AgentEventRecord).seq, usageA, FIXED_NOW_MS, sessionA.id)
+    sharedMeter.recordUsage((bAssistant as AgentEventRecord).seq, usageB, FIXED_NOW_MS, sessionB.id)
+
+    const estimateA = sharedMeter.measureContextTokens(
+      await appender.loadAllEvents(sessionA.id),
+      0,
+      sessionA.id,
+    )
+    const estimateB = sharedMeter.measureContextTokens(
+      await appender.loadAllEvents(sessionB.id),
+      0,
+      sessionB.id,
+    )
+    expect(estimateA.isAnchored).toBe(true)
+    expect(estimateB.isAnchored).toBe(true)
+    expect(estimateA.anchorTokens).toBe(getTotalTokens(usageA))
+    expect(estimateB.anchorTokens).toBe(getTotalTokens(usageB))
+    expect(sharedMeter.getAnchor()).toBeNull()
+
+    // Compaction replace anchor in sessionA invalidates only sessionA, leaving sessionB intact.
+    await appender.append({
+      sessionId: sessionA.id,
+      turnId: 'ta-2',
+      type: AgentEventType.COMPACTION_APPLIED,
+      surface: EventSurface.REPLACE,
+      ignorable: 0,
+      payload: {
+        kind: 'auto',
+        replacesThroughSeq: (aUser as AgentEventRecord).seq + 1,
+        summary: 'Session A compacted.',
+        reclaimedEstimatedTokens: 4_000,
+        compactedEventCount: 2,
+      },
+    })
+    const postCompactA = sharedMeter.measureContextTokens(
+      await appender.loadAllEvents(sessionA.id),
+      0,
+      sessionA.id,
+    )
+    const stillAnchoredB = sharedMeter.measureContextTokens(
+      await appender.loadAllEvents(sessionB.id),
+      0,
+      sessionB.id,
+    )
+    expect(postCompactA.isAnchored).toBe(false)
+    expect(stillAnchoredB.isAnchored).toBe(true)
+    expect(stillAnchoredB.anchorTokens).toBe(getTotalTokens(usageB))
+
+    // Bounded LRU capacity (2): touch sessionB, add sessionC + sessionD -> sessionC evicted after B is refreshed.
+    sharedMeter.recordUsage(1, usageA, FIXED_NOW_MS, 'sess-c')
+    sharedMeter.measureContextTokens(await appender.loadAllEvents(sessionB.id), 0, sessionB.id)
+    sharedMeter.recordUsage(1, usageA, FIXED_NOW_MS, 'sess-d')
+    expect(sharedMeter.getAnchor(sessionB.id)).not.toBeNull()
+    expect(sharedMeter.getAnchor('sess-d')).not.toBeNull()
+    expect(sharedMeter.getAnchor('sess-c')).toBeNull()
+
+    // Explicit resetAnchor(sessionId) only removes the targeted session slot.
+    sharedMeter.resetAnchor(sessionB.id)
+    expect(sharedMeter.getAnchor(sessionB.id)).toBeNull()
+    expect(sharedMeter.getAnchor('sess-d')).not.toBeNull()
+  })
+
+  it('wires TurnMachine to record exact per-session API usage anchors on both text and pure tool-call steps', async () => {
+    const { kernel } = createSilentKernel()
+    await kernel
+      .mountRootChild(RootChildGroup.CONTROL_PLANE, (ctx) => {
+        new StubSecretConfigService(ctx, {})
+      })
+      .await()
+    await kernel
+      .mountRootChild(RootChildGroup.BUSINESS, LlmService, {
+        defaultMaxRetries: 0,
+        sleep: async () => {},
+      })
+      .await()
+
+    const llm = kernel.root.get('llm', true) as LlmService
+    const { appender } = await createMemoryStoreHarness({ ctx: kernel.root })
+    const inbox = createDurableInbox({ appender })
+    const registry = createToolRegistry()
+    const pipeline = createFiveGateToolPipeline(kernel.root, registry)
+    const promptComposer = new PromptComposer()
+    const sharedMeter = new TokenMeter()
+
+    registry.register({
+      name: 'meter.ping',
+      description: 'Return pong for anchor test',
+      inputSchema: z.object({}),
+      readOnly: true,
+      destructive: false,
+      concurrencySafe: true,
+      riskLevel: ToolRiskLevel.LOW,
+      requiredCapabilities: [],
+      needsApproval: ToolApprovalPolicy.NEVER,
+      async execute() {
+        return { ok: true, content: [{ type: ContentBlockType.TEXT, text: 'pong' }] }
+      },
+    })
+
+    const sessionA = await appender.createSession({
+      conversationKey: 'cli:local:turn-meter-a',
+      platform: 'cli',
+      botId: 'local',
+      channelId: 'tm-a',
+      modelId: 'meter/v1',
+    })
+    const sessionB = await appender.createSession({
+      conversationKey: 'cli:local:turn-meter-b',
+      platform: 'cli',
+      botId: 'local',
+      channelId: 'tm-b',
+      modelId: 'meter/v1',
+    })
+
+    let sessionBCalls = 0
+    let observedMidTurnToolAnchorSeq: number | null = null
+    let observedMidTurnToolAnchorPrompt = 0
+    llm.registerProvider({
+      id: 'meter',
+      displayName: 'Meter Provider',
+      listModels: () => [createModelInfo('meter', 'v1')],
+      async *stream(req: LlmStreamRequest): AsyncIterable<LlmStreamChunk> {
+        if (req.metadata?.sessionId === sessionA.id) {
+          yield { type: 'message_start', model: req.modelId }
+          yield { type: 'block_start', index: 0, blockType: 'text' }
+          yield { type: 'text_delta', index: 0, text: 'Anchored answer A' }
+          yield { type: 'block_stop', index: 0 }
+          yield {
+            type: 'usage',
+            usage: {
+              uncachedInput: SESSION_A_PROMPT_UNCACHED,
+              cacheRead: SESSION_A_CACHE_READ,
+              cacheWrite: SESSION_A_CACHE_WRITE,
+              output: SESSION_A_OUTPUT,
+              reasoning: SESSION_A_REASONING,
+            },
+          }
+          yield { type: 'message_stop', finishReason: FinishReason.STOP }
+          return
+        }
+
+        sessionBCalls += 1
+        if (sessionBCalls === 1) {
+          yield { type: 'message_start', model: req.modelId }
+          yield {
+            type: 'block_start',
+            index: 0,
+            blockType: 'tool_use',
+            toolUseId: 'call_meter_1',
+            toolName: 'meter.ping',
+          }
+          yield { type: 'tool_input_delta', index: 0, partialJson: '{}' }
+          yield { type: 'block_stop', index: 0 }
+          yield {
+            type: 'usage',
+            usage: {
+              uncachedInput: SESSION_B_STEP1_INPUT,
+              cacheRead: 0,
+              cacheWrite: 0,
+              output: SESSION_B_STEP1_OUTPUT,
+              reasoning: 0,
+            },
+          }
+          yield { type: 'message_stop', finishReason: FinishReason.TOOL_USE }
+          return
+        }
+
+        const step1Anchor = sharedMeter.getAnchor(sessionB.id)
+        observedMidTurnToolAnchorSeq = step1Anchor?.anchorSeq ?? null
+        observedMidTurnToolAnchorPrompt = step1Anchor?.exactPromptTokens ?? 0
+
+        yield { type: 'message_start', model: req.modelId }
+        yield { type: 'block_start', index: 0, blockType: 'text' }
+        yield { type: 'text_delta', index: 0, text: 'Anchored answer B' }
+        yield { type: 'block_stop', index: 0 }
+        yield {
+          type: 'usage',
+          usage: {
+            uncachedInput: SESSION_B_STEP2_INPUT,
+            cacheRead: 0,
+            cacheWrite: 0,
+            output: SESSION_B_STEP2_OUTPUT,
+            reasoning: 0,
+          },
+        }
+        yield { type: 'message_stop', finishReason: FinishReason.STOP }
+      },
+    })
+
+    const loopConfig = AgentLoopConfigSchema.parse({ defaultModel: 'meter/v1' })
+    const machineA = new TurnMachine({
+      ctx: kernel.root,
+      llm,
+      appender,
+      inbox,
+      registry,
+      pipeline,
+      promptComposer,
+      config: loopConfig,
+      tokenMeter: sharedMeter,
+      sessionId: sessionA.id,
+      turnId: 'turn-meter-a',
+      modelId: 'meter/v1',
+      initialContent: [{ type: ContentBlockType.TEXT, text: 'Question A' }],
+      principal: TEST_PRINCIPAL,
+      signal: new AbortController().signal,
+      now: () => FIXED_NOW_MS,
+    })
+    const machineB = new TurnMachine({
+      ctx: kernel.root,
+      llm,
+      appender,
+      inbox,
+      registry,
+      pipeline,
+      promptComposer,
+      config: loopConfig,
+      tokenMeter: sharedMeter,
+      sessionId: sessionB.id,
+      turnId: 'turn-meter-b',
+      modelId: 'meter/v1',
+      initialContent: [{ type: ContentBlockType.TEXT, text: 'Question B' }],
+      principal: TEST_PRINCIPAL,
+      signal: new AbortController().signal,
+      now: () => FIXED_NOW_MS,
+    })
+
+    const [outcomeA, outcomeB] = await Promise.all([machineA.run(), machineB.run()])
+    expect(outcomeA.finalPhase).toBe(TurnPhase.COMPLETED)
+    expect(outcomeB.finalPhase).toBe(TurnPhase.COMPLETED)
+
+    const eventsA = await appender.loadAllEvents(sessionA.id)
+    const assistantA = eventsA.find((ev) => ev.type === AgentEventType.ASSISTANT_MESSAGE)
+    const anchorA = sharedMeter.getAnchor(sessionA.id)
+    expect(anchorA).toEqual({
+      anchorSeq: assistantA?.seq,
+      exactPromptTokens: SESSION_A_PROMPT_UNCACHED + SESSION_A_CACHE_READ + SESSION_A_CACHE_WRITE,
+      exactOutputTokens: SESSION_A_OUTPUT + SESSION_A_REASONING,
+      recordedAt: FIXED_NOW_MS,
+    })
+    const measuredA = sharedMeter.measureContextTokens(eventsA, 0, sessionA.id)
+    expect(measuredA.isAnchored).toBe(true)
+    expect(measuredA.anchorTokens).toBe(
+      SESSION_A_PROMPT_UNCACHED +
+        SESSION_A_CACHE_READ +
+        SESSION_A_CACHE_WRITE +
+        SESSION_A_OUTPUT +
+        SESSION_A_REASONING,
+    )
+
+    const eventsB = await appender.loadAllEvents(sessionB.id)
+    const toolCallB = eventsB.find((ev) => ev.type === AgentEventType.TOOL_CALL)
+    const assistantB = eventsB.find((ev) => ev.type === AgentEventType.ASSISTANT_MESSAGE)
+    expect(observedMidTurnToolAnchorSeq).toBe(toolCallB?.seq)
+    expect(observedMidTurnToolAnchorPrompt).toBe(SESSION_B_STEP1_INPUT)
+
+    const anchorB = sharedMeter.getAnchor(sessionB.id)
+    expect(anchorB).toEqual({
+      anchorSeq: assistantB?.seq,
+      exactPromptTokens: SESSION_B_STEP2_INPUT,
+      exactOutputTokens: SESSION_B_STEP2_OUTPUT,
+      recordedAt: FIXED_NOW_MS,
+    })
   })
 })
 

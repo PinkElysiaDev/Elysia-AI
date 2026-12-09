@@ -11,11 +11,28 @@ import {
   SQLITE_MEMORY_PATH,
   type SqliteConnectionHandle,
 } from '@elysia-ai/database'
-import { ElysiaError, ErrorDomain } from '@elysia-ai/kernel'
+import {
+  createKernel,
+  ElysiaError,
+  ErrorDomain,
+  type KernelHandle,
+  LogLevel,
+  ShutdownReason,
+} from '@elysia-ai/kernel'
 import { afterEach, describe, expect, it } from 'vitest'
+import { LlmService } from '../src/llm/service.ts'
 import { TokenMeter } from '../src/llm/token-meter.ts'
-import { ContentBlockType, LlmErrorCode, type LlmMessage } from '../src/llm/types.ts'
-import { AgentErrorCode } from '../src/loop/types.ts'
+import {
+  ContentBlockType,
+  FinishReason,
+  LlmErrorCode,
+  type LlmMessage,
+  type LlmStreamChunk,
+  type LlmStreamRequest,
+} from '../src/llm/types.ts'
+import { createDurableInbox } from '../src/loop/inbox.ts'
+import { TurnMachine } from '../src/loop/turn-machine.ts'
+import { AgentErrorCode, AgentLoopConfigSchema, TurnPhase } from '../src/loop/types.ts'
 import {
   CircuitBreakerTripReason,
   CompactionEngine,
@@ -34,9 +51,12 @@ import {
   SpillErrorCode,
   SpillStore,
 } from '../src/memory/spill.ts'
+import { PromptComposer } from '../src/prompt/composer.ts'
 import { deriveMessages } from '../src/session/projection.ts'
 import { createSessionDbHandle, EventAppender } from '../src/session/store.ts'
-import { type AgentEventRecord, AgentEventType } from '../src/session/types.ts'
+import { type AgentEventRecord, AgentEventType, type PrincipalRef } from '../src/session/types.ts'
+import { createFiveGateToolPipeline } from '../src/tools/pipeline.ts'
+import { createToolRegistry } from '../src/tools/registry.ts'
 
 const FIXED_NOW_MS = Date.UTC(2026, 11, 8, 12, 0, 0)
 const ONE_DAY_MS = 24 * 60 * 60 * 1_000
@@ -57,8 +77,19 @@ const WRITABLE_MODE = 0o600
 const HTTP_STATUS_UNPROCESSABLE = 422
 const FAKE_SYMLINK_UUID = '0196f8b1-3a00-7000-8000-000000000099'
 const TEST_MODEL_ID = 'anthropic/claude-sonnet-4-5'
+const ISOLATION_MODEL_ID = 'compact-mock/m1'
+const ISOLATION_CONTEXT_WINDOW = 100_000
+const ISOLATION_MAX_OUTPUT_TOKENS = 4_096
+const SMALL_BREAKER_TURN_LIMIT = 2
+const COMPACT_TEST_PRINCIPAL: PrincipalRef = Object.freeze({
+  userId: 'user-compact-test',
+  displayName: 'Compact Tester',
+  role: 'member',
+  isAdmin: false,
+})
 
 const activeConnections: SqliteConnectionHandle[] = []
+const activeKernels: KernelHandle[] = []
 const tempDirs: string[] = []
 
 async function makeTreeWritable(dirPath: string): Promise<void> {
@@ -247,6 +278,9 @@ async function appendLongDialogueTurn(params: {
 }
 
 afterEach(async () => {
+  while (activeKernels.length > 0) {
+    await activeKernels.pop()?.shutdown({ reason: ShutdownReason.MANUAL, exitCode: 0 })
+  }
   while (activeConnections.length > 0) {
     await activeConnections.pop()?.close()
   }
@@ -807,5 +841,290 @@ describe('Three-tier CompactionEngine (microcompact, autoCompact, reactiveCompac
     expect(latestSlice.length).toBeLessThan(fullHistory.length / 4)
     expect(latestSlice[0]?.surface).toBe(EventSurface.REPLACE)
     expect(deriveMessages(latestSlice)).toEqual(deriveMessages(fullHistory))
+  })
+
+  it('isolates RapidRefillCircuitBreaker trips per turn without poisoning other turns/sessions and isolates TokenMeter anchors', async () => {
+    const { appender, sessionId: sessionA } = await createStoreHarness()
+    const sessionBRecord = await appender.createSession({
+      conversationKey: 'cli:local:compaction-isolation-b',
+      platform: 'cli',
+      botId: 'local',
+      channelId: 'compact-b',
+      modelId: TEST_MODEL_ID,
+    })
+    const sessionB = sessionBRecord.id
+
+    for (let idx = 1; idx <= 4; idx += 1) {
+      await appender.append({
+        sessionId: sessionA,
+        turnId: `a_hist_${String(idx)}`,
+        type: AgentEventType.USER_MESSAGE,
+        payload: { content: [{ type: ContentBlockType.TEXT, text: 'A'.repeat(1_000) }] },
+      })
+      await appender.append({
+        sessionId: sessionB,
+        turnId: `b_hist_${String(idx)}`,
+        type: AgentEventType.USER_MESSAGE,
+        payload: { content: [{ type: ContentBlockType.TEXT, text: 'B'.repeat(1_000) }] },
+      })
+    }
+
+    const sharedMeter = new TokenMeter()
+    sharedMeter.recordUsage(
+      4,
+      { uncachedInput: 5_000, cacheRead: 0, cacheWrite: 0, output: 200, reasoning: 0 },
+      FIXED_NOW_MS,
+      sessionB,
+    )
+    const sharedBreaker = new RapidRefillCircuitBreaker({
+      maxAttemptsPerTurn: 2,
+      minReclaimRatio: 0.15,
+      maxTrackedTurns: SMALL_BREAKER_TURN_LIMIT,
+    })
+    let summarizeCalls = 0
+    const sharedEngine = new CompactionEngine({
+      appender,
+      tokenMeter: sharedMeter,
+      circuitBreaker: sharedBreaker,
+      summarize: async (request: CompactionSummaryRequest) => {
+        summarizeCalls += 1
+        if (request.sessionId === sessionA) {
+          return 'BLOATED_POISON_SUMMARY_'.repeat(300)
+        }
+        return 'Concise Session B working summary.'
+      },
+    })
+
+    // Turn A on Session A trips the circuit breaker due to insufficient reclaim ratio.
+    await expect(
+      sharedEngine.reactiveCompact({ sessionId: sessionA, turnId: 'turn_poison_a' }),
+    ).rejects.toMatchObject({
+      code: AgentErrorCode.CONTEXT_OVERFLOW_UNRECOVERABLE,
+      details: { reason: CircuitBreakerTripReason.INSUFFICIENT_RECLAIM_RATIO },
+    })
+    expect(sharedBreaker.isTurnTripped('turn_poison_a')).toBe(true)
+    expect(sharedBreaker.isTripped).toBe(true)
+    expect(summarizeCalls).toBe(1)
+
+    // Repeated attempt on the SAME tripped turn still refuses immediately with 0 summarizer calls.
+    await expect(
+      sharedEngine.reactiveCompact({ sessionId: sessionA, turnId: 'turn_poison_a' }),
+    ).rejects.toMatchObject({ code: AgentErrorCode.CONTEXT_OVERFLOW_UNRECOVERABLE })
+    expect(summarizeCalls).toBe(1)
+
+    // Session A compaction resetAnchor(sessionA) MUST NOT erase Session B's usage anchor.
+    expect(sharedMeter.getAnchor(sessionB)?.exactPromptTokens).toBe(5_000)
+
+    // Turn B on Session B sharing the EXACT SAME engine/breaker recovers cleanly without poisoning!
+    expect(sharedBreaker.isTurnTripped('turn_healthy_b')).toBe(false)
+    const recoveryB = await sharedEngine.reactiveCompact({
+      sessionId: sessionB,
+      turnId: 'turn_healthy_b',
+    })
+    expect(recoveryB.status).toBe('compacted')
+    expect(recoveryB.attemptNumber).toBe(1)
+    expect(recoveryB.reclaimRatio).toBeGreaterThanOrEqual(0.15)
+    expect(sharedBreaker.isTurnTripped('turn_healthy_b')).toBe(false)
+    // After Session B's replace anchor commit, Session B's stale anchor is cleared.
+    expect(sharedMeter.getAnchor(sessionB)).toBeNull()
+
+    // Clearing Turn A via clearTurnState removes its trip latch cleanly.
+    sharedEngine.clearTurnState('turn_poison_a')
+    expect(sharedBreaker.isTurnTripped('turn_poison_a')).toBe(false)
+    expect(sharedBreaker.isTripped).toBe(false)
+    expect(sharedBreaker.getTurnAttemptCount('turn_poison_a')).toBe(0)
+
+    // Bounded LRU cap (maxTrackedTurns=2) evicts oldest turn states when exceeded.
+    sharedBreaker.recordAttemptOutcome({ turnId: 'lru_1', tokensBefore: 1_000, tokensAfter: 200 })
+    sharedBreaker.recordAttemptOutcome({ turnId: 'lru_2', tokensBefore: 1_000, tokensAfter: 200 })
+    sharedBreaker.recordAttemptOutcome({ turnId: 'lru_3', tokensBefore: 1_000, tokensAfter: 200 })
+    expect(sharedBreaker.trackedTurnCount).toBe(SMALL_BREAKER_TURN_LIMIT)
+    expect(sharedBreaker.getTurnAttemptCount('lru_1')).toBe(0)
+    expect(sharedBreaker.getTurnAttemptCount('lru_3')).toBe(1)
+  })
+
+  it('releases per-turn circuit breaker state on ALL TurnMachine terminal outcomes (ERROR, ABORTED, COMPLETED)', async () => {
+    const kernel = createKernel({
+      rootDir: '/virtual/compaction-turn-cleanup-test',
+      logLevel: LogLevel.ERROR,
+      logDestination: { write: () => {} },
+    })
+    activeKernels.push(kernel)
+
+    const llm = new LlmService(kernel.root, { defaultMaxRetries: 0, sleep: async () => {} })
+    const { appender, sessionId: errorSessionId } = await createStoreHarness()
+    const abortSession = await appender.createSession({
+      conversationKey: 'cli:local:turn-cleanup-abort',
+      platform: 'cli',
+      botId: 'local',
+      channelId: 'cleanup-abort',
+      modelId: ISOLATION_MODEL_ID,
+    })
+    const okSession = await appender.createSession({
+      conversationKey: 'cli:local:turn-cleanup-ok',
+      platform: 'cli',
+      botId: 'local',
+      channelId: 'cleanup-ok',
+      modelId: ISOLATION_MODEL_ID,
+    })
+
+    for (const targetSessionId of [errorSessionId, abortSession.id, okSession.id]) {
+      for (let idx = 1; idx <= 4; idx += 1) {
+        await appender.append({
+          sessionId: targetSessionId,
+          turnId: `seed_${String(idx)}`,
+          type: AgentEventType.USER_MESSAGE,
+          payload: { content: [{ type: ContentBlockType.TEXT, text: 'H'.repeat(1_000) }] },
+        })
+      }
+    }
+
+    const sharedBreaker = new RapidRefillCircuitBreaker({
+      maxAttemptsPerTurn: 2,
+      minReclaimRatio: 0.15,
+    })
+    const sharedEngine = new CompactionEngine({
+      appender,
+      tokenMeter: new TokenMeter(),
+      circuitBreaker: sharedBreaker,
+      config: { autoCompact: { autoCompactRatio: 0.95, keepTailTurns: 2 } },
+      summarize: async (request: CompactionSummaryRequest) => {
+        if (request.sessionId === errorSessionId) {
+          return 'OVERSIZED_SUMMARY_'.repeat(300)
+        }
+        return 'Short clean summary.'
+      },
+    })
+
+    const abortController = new AbortController()
+    const callsBySession = new Map<string, number>()
+    llm.registerProvider({
+      id: 'compact-mock',
+      displayName: 'Compact Mock',
+      listModels: () => [
+        {
+          id: ISOLATION_MODEL_ID,
+          providerId: 'compact-mock',
+          displayName: 'm1',
+          capabilities: {
+            contextWindow: ISOLATION_CONTEXT_WINDOW,
+            maxOutputTokens: ISOLATION_MAX_OUTPUT_TOKENS,
+            supportsVision: false,
+            supportsTools: true,
+            supportsThinking: false,
+            supportsPromptCache: false,
+          },
+        },
+      ],
+      stream(req: LlmStreamRequest): AsyncIterable<LlmStreamChunk> {
+        const sid = req.metadata?.sessionId ?? ''
+        const nextCount = (callsBySession.get(sid) ?? 0) + 1
+        callsBySession.set(sid, nextCount)
+        return {
+          async *[Symbol.asyncIterator]() {
+            if (nextCount === 1) {
+              throw new ElysiaError({
+                code: LlmErrorCode.CONTEXT_OVERFLOW,
+                domain: ErrorDomain.AGENT,
+                message: 'context window exceeded',
+                httpStatus: HTTP_STATUS_UNPROCESSABLE,
+                retryable: false,
+              })
+            }
+            if (sid === abortSession.id) {
+              abortController.abort('caller_cancelled_after_reactive_compact')
+              req.signal.throwIfAborted()
+            }
+            yield { type: 'message_start', model: req.modelId }
+            yield { type: 'block_start', index: 0, blockType: 'text' }
+            yield { type: 'text_delta', index: 0, text: 'Recovered successfully!' }
+            yield { type: 'block_stop', index: 0 }
+            yield {
+              type: 'usage',
+              usage: { uncachedInput: 400, cacheRead: 0, cacheWrite: 0, output: 50, reasoning: 0 },
+            }
+            yield { type: 'message_stop', finishReason: FinishReason.STOP }
+          },
+        }
+      },
+    })
+
+    const inbox = createDurableInbox({ appender })
+    const registry = createToolRegistry()
+    const pipeline = createFiveGateToolPipeline(kernel.root, registry)
+    const promptComposer = new PromptComposer()
+    const loopConfig = AgentLoopConfigSchema.parse({ defaultModel: ISOLATION_MODEL_ID })
+
+    // 1. ERROR turn (reactiveCompact trips low-reclaim breaker): terminal convergence clears state.
+    const errorMachine = new TurnMachine({
+      ctx: kernel.root,
+      llm,
+      appender,
+      inbox,
+      registry,
+      pipeline,
+      promptComposer,
+      config: loopConfig,
+      compaction: sharedEngine,
+      sessionId: errorSessionId,
+      turnId: 'turn-terminal-error',
+      modelId: ISOLATION_MODEL_ID,
+      initialContent: [{ type: ContentBlockType.TEXT, text: 'Trigger overflow error' }],
+      principal: COMPACT_TEST_PRINCIPAL,
+      signal: new AbortController().signal,
+    })
+    const errorOutcome = await errorMachine.run()
+    expect(errorOutcome.finalPhase).toBe(TurnPhase.ERROR)
+    expect(errorOutcome.errorCode).toBe(AgentErrorCode.CONTEXT_OVERFLOW_UNRECOVERABLE)
+    expect(sharedBreaker.getTurnAttemptCount('turn-terminal-error')).toBe(0)
+    expect(sharedBreaker.isTurnTripped('turn-terminal-error')).toBe(false)
+    expect(sharedBreaker.trackedTurnCount).toBe(0)
+
+    // 2. ABORTED turn (reactiveCompact succeeds, then retry aborts): terminal convergence clears state.
+    const abortMachine = new TurnMachine({
+      ctx: kernel.root,
+      llm,
+      appender,
+      inbox,
+      registry,
+      pipeline,
+      promptComposer,
+      config: loopConfig,
+      compaction: sharedEngine,
+      sessionId: abortSession.id,
+      turnId: 'turn-terminal-aborted',
+      modelId: ISOLATION_MODEL_ID,
+      initialContent: [{ type: ContentBlockType.TEXT, text: 'Trigger overflow then abort' }],
+      principal: COMPACT_TEST_PRINCIPAL,
+      signal: abortController.signal,
+    })
+    const abortOutcome = await abortMachine.run()
+    expect(abortOutcome.finalPhase).toBe(TurnPhase.ABORTED)
+    expect(sharedBreaker.getTurnAttemptCount('turn-terminal-aborted')).toBe(0)
+    expect(sharedBreaker.trackedTurnCount).toBe(0)
+
+    // 3. COMPLETED turn (same shared engine recovers cleanly after ERROR & ABORTED turns and cleans up).
+    const okMachine = new TurnMachine({
+      ctx: kernel.root,
+      llm,
+      appender,
+      inbox,
+      registry,
+      pipeline,
+      promptComposer,
+      config: loopConfig,
+      compaction: sharedEngine,
+      sessionId: okSession.id,
+      turnId: 'turn-terminal-completed',
+      modelId: ISOLATION_MODEL_ID,
+      initialContent: [{ type: ContentBlockType.TEXT, text: 'Recover and finish' }],
+      principal: COMPACT_TEST_PRINCIPAL,
+      signal: new AbortController().signal,
+    })
+    const okOutcome = await okMachine.run()
+    expect(okOutcome.finalPhase).toBe(TurnPhase.COMPLETED)
+    expect(okOutcome.finalText).toBe('Recovered successfully!')
+    expect(sharedBreaker.getTurnAttemptCount('turn-terminal-completed')).toBe(0)
+    expect(sharedBreaker.trackedTurnCount).toBe(0)
   })
 })

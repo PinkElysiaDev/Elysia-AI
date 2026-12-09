@@ -16,6 +16,18 @@ const TOOL_CALL_OVERHEAD_TOKENS = 12
 const IMAGE_ESTIMATE_TOKENS = 256
 const FILE_ESTIMATE_TOKENS = 64
 const DEFAULT_AUTO_COMPACT_RATIO = 0.75
+const DEFAULT_ANCHOR_SESSION_SLOT = '__default__'
+
+/** Default maximum number of per-session exact usage anchors retained in LRU order. */
+export const DEFAULT_MAX_ANCHOR_SESSIONS = 2_048
+
+/**
+ * Optional configuration for {@link TokenMeter}.
+ */
+export interface TokenMeterOptions {
+  /** Maximum distinct session anchors retained in LRU order (defaults to `2_048`). */
+  readonly maxAnchorSessions?: number
+}
 
 /**
  * Exact API usage anchor captured after a completed LLM inference step.
@@ -320,47 +332,75 @@ function sumEstimatedTokensFromSeq(
   return total
 }
 
+function resolveSessionSlotKey(sessionId: string | undefined): string {
+  return sessionId !== undefined && sessionId.length > 0 ? sessionId : DEFAULT_ANCHOR_SESSION_SLOT
+}
+
+function normalizeMaxAnchorSessions(rawLimit: number | undefined): number {
+  if (rawLimit === undefined || !Number.isFinite(rawLimit) || rawLimit < 1) {
+    return DEFAULT_MAX_ANCHOR_SESSIONS
+  }
+  return Math.trunc(rawLimit)
+}
+
 /**
- * Replay-aware token meter combining exact provider usage anchors, post-anchor incremental
- * estimation, compaction-aware anchor resets, and strictly mutually exclusive usage buckets.
+ * Replay-aware token meter combining per-session exact provider usage anchors (bounded LRU),
+ * post-anchor incremental estimation, compaction-aware anchor resets, and strictly mutually
+ * exclusive usage buckets.
  */
 export class TokenMeter {
-  #anchor: TokenUsageAnchor | null = null
+  readonly #maxAnchorSessions: number
+  readonly #anchorsBySession = new Map<string, TokenUsageAnchor>()
   #cumulativeUsage: TokenUsageBuckets = EMPTY_TOKEN_USAGE_BUCKETS
   #lastStepUsage: TokenUsageBuckets | null = null
 
   /**
+   * Construct a {@link TokenMeter}.
+   *
+   * @param options - Optional LRU session anchor capacity override.
+   */
+  constructor(options?: TokenMeterOptions) {
+    this.#maxAnchorSessions = normalizeMaxAnchorSessions(options?.maxAnchorSessions)
+  }
+
+  /**
    * Record exact provider usage returned for a step ending at `anchorSeq`.
    *
-   * Accumulates into cumulative billing totals and updates the exact context watermark anchor.
+   * Accumulates into cumulative billing totals and updates the exact context watermark anchor
+   * for `sessionId` (falling back to the default slot when omitted).
    *
    * @param anchorSeq - Latest committed event sequence covered by the model response.
    * @param usage - Mutually exclusive provider usage buckets for this step.
    * @param recordedAt - Optional UTC millisecond timestamp (defaults to `Date.now()`).
+   * @param sessionId - Optional session identifier isolating this usage anchor from other sessions.
    * @returns Frozen normalized usage buckets recorded for this step.
    */
   recordUsage(
     anchorSeq: number,
     usage: TokenUsageBuckets,
     recordedAt: number = Date.now(),
+    sessionId?: string,
   ): TokenUsageBuckets {
     const normalized = normalizeTokenUsageBuckets(usage)
     this.#cumulativeUsage = addTokenUsageBuckets(this.#cumulativeUsage, normalized)
     this.#lastStepUsage = normalized
-    this.#anchor = Object.freeze({
+    const anchor: TokenUsageAnchor = Object.freeze({
       anchorSeq,
       exactPromptTokens: getPromptInputTokens(normalized),
       exactOutputTokens: getTotalOutputTokens(normalized),
       recordedAt,
     })
+    this.#setSessionAnchor(resolveSessionSlotKey(sessionId), anchor)
     return normalized
   }
 
   /**
-   * Return the active exact API usage anchor, or `null` if none is currently valid.
+   * Return the active exact API usage anchor for `sessionId`, or `null` if none is currently valid.
+   *
+   * @param sessionId - Optional session identifier (defaults to the legacy shared slot).
    */
-  getAnchor(): TokenUsageAnchor | null {
-    return this.#anchor
+  getAnchor(sessionId?: string): TokenUsageAnchor | null {
+    return this.#anchorsBySession.get(resolveSessionSlotKey(sessionId)) ?? null
   }
 
   /**
@@ -378,44 +418,50 @@ export class TokenMeter {
   }
 
   /**
-   * Clear the context estimation anchor (for example after compaction) while keeping
-   * cumulative billing totals intact.
+   * Clear the context estimation anchor for `sessionId` (for example after compaction) while
+   * keeping cumulative billing totals and other sessions' anchors intact.
+   *
+   * @param sessionId - Optional session identifier (defaults to the legacy shared slot).
    */
-  resetAnchor(): void {
-    this.#anchor = null
+  resetAnchor(sessionId?: string): void {
+    this.#anchorsBySession.delete(resolveSessionSlotKey(sessionId))
   }
 
   /**
    * Measure current model-visible context occupancy from persisted events.
    *
-   * Automatically invalidates a stale anchor when a newer `surface = 'replace'` compaction
-   * event appears after `anchor.anchorSeq`, recomputing cleanly from the compaction summary.
+   * Automatically invalidates a stale anchor for `sessionId` when a newer `surface = 'replace'`
+   * compaction event appears after `anchor.anchorSeq`, recomputing cleanly from the compaction summary.
    *
    * @param events - Persisted session events covering the active projection window.
    * @param systemPromptTokens - Estimated token count of the current system prompt (used when unanchored).
+   * @param sessionId - Optional session identifier selecting the per-session usage anchor slot.
    * @returns Detailed {@link ContextTokenEstimate}.
    */
   measureContextTokens(
     events: readonly AgentEventRecord[],
     systemPromptTokens: number = 0,
+    sessionId?: string,
   ): ContextTokenEstimate {
+    const slotKey = resolveSessionSlotKey(sessionId)
     const replaceAnchorSeq = findLatestVisibleReplaceSeq(events)
+    let anchor = this.#touchSessionAnchor(slotKey)
+
     const isAnchorInvalidated =
-      this.#anchor !== null &&
-      replaceAnchorSeq !== null &&
-      replaceAnchorSeq > this.#anchor.anchorSeq
+      anchor !== null && replaceAnchorSeq !== null && replaceAnchorSeq > anchor.anchorSeq
     if (isAnchorInvalidated) {
-      this.#anchor = null
+      this.#anchorsBySession.delete(slotKey)
+      anchor = null
     }
 
-    if (this.#anchor !== null) {
-      const anchorTokens = this.#anchor.exactPromptTokens + this.#anchor.exactOutputTokens
-      const deltaEstimatedTokens = sumEstimatedTokensFromSeq(events, this.#anchor.anchorSeq, false)
+    if (anchor !== null) {
+      const anchorTokens = anchor.exactPromptTokens + anchor.exactOutputTokens
+      const deltaEstimatedTokens = sumEstimatedTokensFromSeq(events, anchor.anchorSeq, false)
       return Object.freeze({
         totalTokens: anchorTokens + deltaEstimatedTokens,
         anchorTokens,
         deltaEstimatedTokens,
-        anchorSeq: this.#anchor.anchorSeq,
+        anchorSeq: anchor.anchorSeq,
         isAnchored: true,
         replaceAnchorSeq,
       })
@@ -432,6 +478,24 @@ export class TokenMeter {
       isAnchored: false,
       replaceAnchorSeq,
     })
+  }
+
+  #setSessionAnchor(slotKey: string, anchor: TokenUsageAnchor): void {
+    this.#anchorsBySession.delete(slotKey)
+    this.#anchorsBySession.set(slotKey, anchor)
+    while (this.#anchorsBySession.size > this.#maxAnchorSessions) {
+      const oldestKey = this.#anchorsBySession.keys().next().value
+      if (oldestKey === undefined) break
+      this.#anchorsBySession.delete(oldestKey)
+    }
+  }
+
+  #touchSessionAnchor(slotKey: string): TokenUsageAnchor | null {
+    const anchor = this.#anchorsBySession.get(slotKey)
+    if (anchor === undefined) return null
+    this.#anchorsBySession.delete(slotKey)
+    this.#anchorsBySession.set(slotKey, anchor)
+    return anchor
   }
 
   /**

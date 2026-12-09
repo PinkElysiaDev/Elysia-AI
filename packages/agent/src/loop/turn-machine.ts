@@ -1,6 +1,11 @@
 import { AgentSessionStatus, EventSurface } from '@elysia-ai/database'
 import { type Context, ElysiaError, ErrorDomain, isPlainRecord } from '@elysia-ai/kernel'
-import { addTokenUsageBuckets, estimateTextTokens, getTotalTokens } from '../llm/token-meter.ts'
+import {
+  addTokenUsageBuckets,
+  estimateTextTokens,
+  getTotalTokens,
+  type TokenMeter,
+} from '../llm/token-meter.ts'
 import {
   type ContentBlock,
   ContentBlockType,
@@ -27,6 +32,7 @@ import { extractLoadedSkillsFromMessages, type SkillRegistry } from '../prompt/s
 import { deriveMessages } from '../session/projection.ts'
 import { type EventAppender, generateUuidV7 } from '../session/store.ts'
 import {
+  type AgentEventRecord,
   AgentEventType,
   type AppendEventInput,
   type PrincipalRef,
@@ -109,6 +115,8 @@ export interface TurnMachineOptions {
   readonly toolSearch?: ToolSearch
   /** Optional M4 three-tier progressive compaction engine (L1/L2/L3 reactive compact). */
   readonly compaction?: CompactionEngine
+  /** Optional replay-aware token meter recording exact per-session API usage anchors. */
+  readonly tokenMeter?: TokenMeter
   /** Optional M4 `SKILL.md` registry contributing `<skills-catalog>` prompt index items. */
   readonly skillRegistry?: SkillRegistry
   /** Optional M4 MCP lifecycle manager deferring generational swaps until safe turn boundaries. */
@@ -819,7 +827,12 @@ export class TurnMachine {
     }
 
     this.turnUsage = addTokenUsageBuckets(this.turnUsage, streamState.usage)
-    await this.commitAssistantMessage(stepCtx, parsed.assistantBlocks, streamState)
+    const committedSeq = await this.commitAssistantMessage(
+      stepCtx,
+      parsed.assistantBlocks,
+      streamState,
+    )
+    this.recordStepUsageAnchor(committedSeq, streamState.usage)
     this.updateFinalText(parsed.assistantText, parsed.toolCalls.length)
 
     if (parsed.toolCalls.length > 0) {
@@ -828,6 +841,7 @@ export class TurnMachine {
         parsed.toolCalls,
         loadedSkills,
         coordinator,
+        committedSeq === null ? streamState.usage : null,
       )
       return buildStepResult(stepCtx, streamState, parsed.assistantText, parsed.toolCalls.length, {
         shouldContinue: !shouldStopTurn,
@@ -848,6 +862,7 @@ export class TurnMachine {
     readonly coordinator: StreamingToolCoordinator | null
     readonly loadedSkills: ReadonlySet<string>
   }> {
+    let hasReactiveCompactedInStep = false
     while (true) {
       this.options.signal.throwIfAborted()
       this.setPhase(TurnPhase.AWAITING_MODEL)
@@ -856,7 +871,9 @@ export class TurnMachine {
 
       try {
         const streamState = await this.consumeModelStream(stepCtx, coordinator)
-        this.options.compaction?.circuitBreaker.recordHealthyProgress()
+        if (!hasReactiveCompactedInStep) {
+          this.options.compaction?.circuitBreaker.recordHealthyStep(this.options.turnId)
+        }
         return { streamState, coordinator, loadedSkills }
       } catch (error: unknown) {
         await coordinator?.discard(STREAM_DISCARD_REASON_ERROR)
@@ -867,6 +884,7 @@ export class TurnMachine {
         if (!canReactiveCompact) {
           throw error
         }
+        hasReactiveCompactedInStep = true
         await this.applyReactiveCompaction(stepCtx)
       }
     }
@@ -1101,9 +1119,9 @@ export class TurnMachine {
     stepCtx: AgentStepContext,
     blocks: readonly ContentBlock[],
     streamState: StreamCollectionState,
-  ): Promise<void> {
-    if (blocks.length === 0) return
-    await this.options.appender.append({
+  ): Promise<AgentEventRecord['seq'] | null> {
+    if (blocks.length === 0) return null
+    const committed = await this.options.appender.append({
       sessionId: this.options.sessionId,
       turnId: this.options.turnId,
       stepId: stepCtx.stepId,
@@ -1117,6 +1135,16 @@ export class TurnMachine {
       },
       createdAt: this.now(),
     })
+    return committed.seq
+  }
+
+  private recordStepUsageAnchor(
+    anchorSeq: AgentEventRecord['seq'] | null,
+    usage: TokenUsageBuckets,
+  ): void {
+    if (anchorSeq === null || getTotalTokens(usage) === 0) return
+    const meter = this.options.tokenMeter ?? this.options.compaction?.tokenMeter
+    meter?.recordUsage(anchorSeq, usage, this.now(), this.options.sessionId)
   }
 
   private updateFinalText(stepText: string, toolCallCount: number): void {
@@ -1135,13 +1163,17 @@ export class TurnMachine {
     toolCalls: readonly ToolCallRequest[],
     loadedSkills: ReadonlySet<string>,
     coordinator: StreamingToolCoordinator | null,
+    unanchoredUsage: TokenUsageBuckets | null,
   ): Promise<boolean> {
     this.setPhase(TurnPhase.SCHEDULING_TOOLS)
     this.options.signal.throwIfAborted()
 
     let batchItems: readonly ToolBatchExecutionItem[]
     try {
-      await this.commitToolCallEvents(stepId, toolCalls)
+      const lastToolCallSeq = await this.commitToolCallEvents(stepId, toolCalls)
+      if (unanchoredUsage !== null) {
+        this.recordStepUsageAnchor(lastToolCallSeq, unanchoredUsage)
+      }
       this.setPhase(TurnPhase.EXECUTING_TOOLS)
       batchItems = coordinator
         ? await coordinator.finalizeBatch(toolCalls)
@@ -1162,7 +1194,7 @@ export class TurnMachine {
   private async commitToolCallEvents(
     stepId: string,
     toolCalls: readonly ToolCallRequest[],
-  ): Promise<void> {
+  ): Promise<AgentEventRecord['seq'] | null> {
     const timestamp = this.now()
     const inputs: AppendEventInput[] = toolCalls.map((call) => ({
       sessionId: this.options.sessionId,
@@ -1174,9 +1206,13 @@ export class TurnMachine {
       payload: { toolCallId: call.toolCallId, toolName: call.toolName, input: call.rawInput },
       createdAt: timestamp,
     }))
-    await this.options.appender.appendBatchInSession(this.options.sessionId, inputs)
+    const committed = await this.options.appender.appendBatchInSession(
+      this.options.sessionId,
+      inputs,
+    )
     this.pendingCommittedToolCalls = toolCalls
     this.settledToolsByIndex.clear()
+    return committed[committed.length - 1]?.seq ?? null
   }
 
   private async commitToolResultEvents(
@@ -1245,9 +1281,7 @@ export class TurnMachine {
     readonly errorMessage?: string
   }): Promise<TurnOutcome> {
     this.setPhase(params.phase)
-    if (params.phase === TurnPhase.COMPLETED) {
-      this.options.compaction?.circuitBreaker.recordHealthyProgress(this.options.turnId)
-    }
+    this.options.compaction?.clearTurnState(this.options.turnId)
     const endedAt = this.now()
     const durationMs = Math.max(0, endedAt - params.startedAt)
 
