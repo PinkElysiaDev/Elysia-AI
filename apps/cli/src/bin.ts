@@ -2,12 +2,27 @@
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { isDirectModuleExecution, parseWorkerArgs, runWorkerProcess } from './bootstrap.ts'
+import { parseBackupArgs, runBackupCommand } from './commands/backup.ts'
+import {
+  parseConfigDiffArgs,
+  parseConfigMigrateArgs,
+  parseConfigRollbackArgs,
+  runConfigDiffCommand,
+  runConfigMigrateCommand,
+  runConfigRollbackCommand,
+} from './commands/config-ops.ts'
 import { runConfigValidateCommand } from './commands/config-validate.ts'
 import { runDevCommand } from './commands/dev.ts'
 import { parseDoctorArgs, runDoctorCommand } from './commands/doctor.ts'
 import { parseExportSessionArgs, runExportSessionCommand } from './commands/export-session.ts'
 import { runInitCommand } from './commands/init.ts'
-import { runWebCommand } from './commands/web.ts'
+import {
+  parseSecretMigrateArgs,
+  parseSecretSetArgs,
+  runSecretMigrateCommand,
+  runSecretSetCommand,
+} from './commands/secret.ts'
+import { type BrowserOpenFn, runWebCommand } from './commands/web.ts'
 import {
   type CliOutputOptions,
   ExitCode,
@@ -39,8 +54,20 @@ const HELP_TEXT = `Elysia-AI CLI (${CLI_VERSION})
   dev [--config <path>] [--watch <dir>] [--no-supervisor]
                                         开发模式启动，挂载 DevWatcher 热开发循环与受控 L2 重启
   web [--config <path>] [--host <host>] [--port <port>] [--safe-mode] [--no-supervisor]
-                                        启动 WebUI 控制平面（支持 --port 0 及 url / auth-reset / token-create）
+                                        启动 WebUI 控制平面（支持 --port 0）
+  web open [--no-open] | url | auth-reset | token-create
+                                        打开/查询 WebUI 地址、离线重置管理员鉴权或签发 API 令牌
   config validate [path]                离线校验 JSONC 语法、Zod Schema 与密钥引用
+  config diff [--against <file> | --latest-backup]
+                                        对比当前配置与目标文件/最新备份，输出脱敏 RFC 6902 差异
+  config rollback [--to <file>] [--list] [--yes]
+                                        列出或离线预检并原子回滚至 data/backups/config/ 备份
+  config migrate [--dry-run | --apply]  检测 schemaVersion 并保注释预览/原子应用配置迁移
+  secret set <key> [value] [--from-env <VAR> | --stdin]
+                                        校验密钥名并以 0600 权限原子写入 data/secrets.json（不回显明文）
+  secret migrate [--dry-run | --apply]  扫描明文密钥迁移至 SecretStore 并保注释替换为 \${secret:<key>}
+  backup [--output <dir>] [--include-secrets]
+                                        创建时间戳备份（配置 + SQLite VACUUM INTO 快照，默认排除密钥库）
   doctor [--config <path>] [--json] [--fix-perms]
                                         全链路环境体检（Node 版本、配置/密钥、目录权限、端口与 SQLite 完整性）
   export-session <sessionId> [--out <path>] [--config <path>]
@@ -56,8 +83,24 @@ const HELP_TEXT = `Elysia-AI CLI (${CLI_VERSION})
 export interface RunCliOptions extends CliOutputOptions {
   /** Base working directory (defaults to `process.cwd()`). */
   readonly cwd?: string
-  /** Optional environment map forwarded to offline config validation and doctor checks. */
+  /** Optional environment map forwarded to offline config validation, secret, backup, and doctor checks. */
   readonly env?: Readonly<Record<string, string | undefined>>
+  /** Optional OS platform override forwarded to platform-aware commands (`web open`, `secret`, `backup`). */
+  readonly platform?: NodeJS.Platform
+  /** Optional browser opener hook forwarded to `elysia web open`. */
+  readonly openBrowser?: BrowserOpenFn
+  /** Optional stdin reader hook forwarded to `elysia secret set`. */
+  readonly readStdin?: () => Promise<string>
+}
+
+interface CliDispatchContext {
+  readonly cwd: string
+  readonly env?: Readonly<Record<string, string | undefined>>
+  readonly platform?: NodeJS.Platform
+  readonly openBrowser?: BrowserOpenFn
+  readonly readStdin?: () => Promise<string>
+  readonly writeStdout: (line: string) => void
+  readonly writeStderr: (line: string) => void
 }
 
 function parseInitArgs(
@@ -115,93 +158,132 @@ function parseConfigValidateArgs(args: readonly string[]): {
 
 async function routeConfigSubcommand(
   subArgs: readonly string[],
-  cwd: string,
-  env: Readonly<Record<string, string | undefined>> | undefined,
-  writeStdout: (line: string) => void,
-  writeStderr: (line: string) => void,
+  ctx: CliDispatchContext,
 ): Promise<ExitCode> {
   const [action, ...rest] = subArgs
-  if (action !== 'validate') {
-    writeStderr(`未知 config 子命令："${action ?? ''}"（当前支持：elysia config validate [path]）`)
-    return ExitCode.FATAL_STARTUP
+  const io = { cwd: ctx.cwd, writeStdout: ctx.writeStdout, writeStderr: ctx.writeStderr }
+  if (action === 'validate') {
+    const parsed = parseConfigValidateArgs(rest)
+    const result = await runConfigValidateCommand({ ...parsed, ...io, env: ctx.env })
+    return result.exitCode
   }
-  const parsed = parseConfigValidateArgs(rest)
-  const result = await runConfigValidateCommand({
-    configPath: parsed.configPath,
-    secretsPath: parsed.secretsPath,
-    cwd,
-    env,
-    writeStdout,
-    writeStderr,
-  })
-  return result.exitCode
+  if (action === 'diff') {
+    const result = await runConfigDiffCommand({ ...parseConfigDiffArgs(rest), ...io })
+    return result.exitCode
+  }
+  if (action === 'rollback') {
+    const result = await runConfigRollbackCommand({ ...parseConfigRollbackArgs(rest), ...io })
+    return result.exitCode
+  }
+  if (action === 'migrate') {
+    const result = await runConfigMigrateCommand({ ...parseConfigMigrateArgs(rest), ...io })
+    return result.exitCode
+  }
+  ctx.writeStderr(
+    `未知 config 子命令："${action ?? ''}"（支持：validate | diff | rollback | migrate）`,
+  )
+  return ExitCode.FATAL_STARTUP
+}
+
+async function routeSecretSubcommand(
+  subArgs: readonly string[],
+  ctx: CliDispatchContext,
+): Promise<ExitCode> {
+  const [action, ...rest] = subArgs
+  const common = {
+    cwd: ctx.cwd,
+    env: ctx.env,
+    platform: ctx.platform,
+    writeStdout: ctx.writeStdout,
+    writeStderr: ctx.writeStderr,
+  }
+  if (action === 'set') {
+    const result = await runSecretSetCommand({
+      ...parseSecretSetArgs(rest),
+      ...common,
+      readStdin: ctx.readStdin,
+    })
+    return result.exitCode
+  }
+  if (action === 'migrate') {
+    const result = await runSecretMigrateCommand({ ...parseSecretMigrateArgs(rest), ...common })
+    return result.exitCode
+  }
+  ctx.writeStderr(`未知 secret 子命令："${action ?? ''}"（支持：set | migrate）`)
+  return ExitCode.FATAL_STARTUP
 }
 
 async function routeStartCommand(
   args: readonly string[],
-  cwd: string,
-  writeStdout: (line: string) => void,
-  writeStderr: (line: string) => void,
+  ctx: CliDispatchContext,
 ): Promise<ExitCode> {
   const parsed = parseWorkerArgs(args)
   if (parsed.isSupervisorDisabled) {
-    return runWorkerProcess(args, { cwd, writeStdout, writeStderr })
+    return runWorkerProcess(args, {
+      cwd: ctx.cwd,
+      writeStdout: ctx.writeStdout,
+      writeStderr: ctx.writeStderr,
+    })
   }
   const supervisor = new ProcessSupervisor({
     entryScript: CURRENT_CLI_ENTRY_SCRIPT,
     workerArgs: [START_SUBCOMMAND_NAME, NO_SUPERVISOR_FLAG, ...args],
     mode: 'production',
-    cwd,
-    writeStdout,
-    writeStderr,
+    cwd: ctx.cwd,
+    writeStdout: ctx.writeStdout,
+    writeStderr: ctx.writeStderr,
   })
   return supervisor.run()
+}
+
+async function dispatchRuntimeCommand(
+  command: string,
+  rest: readonly string[],
+  ctx: CliDispatchContext,
+): Promise<ExitCode | null> {
+  const io = { cwd: ctx.cwd, writeStdout: ctx.writeStdout, writeStderr: ctx.writeStderr }
+  if (command === 'init') {
+    return (await runInitCommand({ ...parseInitArgs(rest, ctx.cwd), ...io })).exitCode
+  }
+  if (command === 'start') return routeStartCommand(rest, ctx)
+  if (command === 'dev') {
+    return runDevCommand(rest, { ...io, supervisorEntryScript: CURRENT_CLI_ENTRY_SCRIPT })
+  }
+  if (command === 'web') {
+    return runWebCommand(rest, {
+      ...io,
+      supervisorEntryScript: CURRENT_CLI_ENTRY_SCRIPT,
+      openBrowser: ctx.openBrowser,
+      platform: ctx.platform,
+    })
+  }
+  return null
 }
 
 async function dispatchSubcommand(
   command: string,
   rest: readonly string[],
-  cwd: string,
-  env: Readonly<Record<string, string | undefined>> | undefined,
-  writeStdout: (line: string) => void,
-  writeStderr: (line: string) => void,
+  ctx: CliDispatchContext,
 ): Promise<ExitCode | null> {
-  if (command === 'init') {
-    const parsed = parseInitArgs(rest, cwd)
-    const result = await runInitCommand({ ...parsed, writeStdout, writeStderr })
-    return result.exitCode
+  const runtimeExit = await dispatchRuntimeCommand(command, rest, ctx)
+  if (runtimeExit !== null) return runtimeExit
+  const common = {
+    cwd: ctx.cwd,
+    env: ctx.env,
+    writeStdout: ctx.writeStdout,
+    writeStderr: ctx.writeStderr,
   }
-  if (command === 'config') {
-    return routeConfigSubcommand(rest, cwd, env, writeStdout, writeStderr)
-  }
-  if (command === 'start') {
-    return routeStartCommand(rest, cwd, writeStdout, writeStderr)
-  }
-  if (command === 'dev') {
-    return runDevCommand(rest, {
-      cwd,
-      supervisorEntryScript: CURRENT_CLI_ENTRY_SCRIPT,
-      writeStdout,
-      writeStderr,
-    })
-  }
-  if (command === 'web') {
-    return runWebCommand(rest, {
-      cwd,
-      supervisorEntryScript: CURRENT_CLI_ENTRY_SCRIPT,
-      writeStdout,
-      writeStderr,
-    })
+  if (command === 'config') return routeConfigSubcommand(rest, ctx)
+  if (command === 'secret') return routeSecretSubcommand(rest, ctx)
+  if (command === 'backup') {
+    return (await runBackupCommand({ ...parseBackupArgs(rest), ...common, platform: ctx.platform }))
+      .exitCode
   }
   if (command === 'doctor') {
-    const parsed = parseDoctorArgs(rest)
-    const result = await runDoctorCommand({ ...parsed, cwd, env, writeStdout, writeStderr })
-    return result.exitCode
+    return (await runDoctorCommand({ ...parseDoctorArgs(rest), ...common })).exitCode
   }
   if (command === 'export-session') {
-    const parsed = parseExportSessionArgs(rest)
-    const result = await runExportSessionCommand({ ...parsed, cwd, env, writeStdout, writeStderr })
-    return result.exitCode
+    return (await runExportSessionCommand({ ...parseExportSessionArgs(rest), ...common })).exitCode
   }
   return null
 }
@@ -216,11 +298,11 @@ export function formatCliHelp(): string {
 }
 
 /**
- * Dispatch an Elysia-AI CLI invocation (`init`, `start`, `dev`, `web`, `config validate`,
- * `doctor`, `export-session`, `--help`, `--version`).
+ * Dispatch an Elysia-AI CLI invocation (`init`, `start`, `dev`, `web`, `config`, `secret`,
+ * `backup`, `doctor`, `export-session`, `--help`, `--version`).
  *
  * @param argv - Raw argument array excluding `node` and script path.
- * @param options - Optional working directory, environment map, and output writers.
+ * @param options - Optional working directory, environment map, platform, and output writers.
  * @returns Deterministic {@link ExitCode}.
  */
 export async function runCli(argv: readonly string[], options?: RunCliOptions): Promise<ExitCode> {
@@ -238,14 +320,15 @@ export async function runCli(argv: readonly string[], options?: RunCliOptions): 
   }
 
   try {
-    const exitCode = await dispatchSubcommand(
-      command,
-      rest,
+    const exitCode = await dispatchSubcommand(command, rest, {
       cwd,
-      options?.env,
+      env: options?.env,
+      platform: options?.platform,
+      openBrowser: options?.openBrowser,
+      readStdin: options?.readStdin,
       writeStdout,
       writeStderr,
-    )
+    })
     if (exitCode !== null) return exitCode
   } catch (error: unknown) {
     writeStderr(formatCliError(error))
@@ -265,6 +348,32 @@ export {
   type WorkerBootstrapOptions,
   type WorkerRuntimeHandle,
 } from './bootstrap.ts'
+export {
+  type BackupCommandOptions,
+  type BackupCommandResult,
+  parseBackupArgs,
+  runBackupCommand,
+} from './commands/backup.ts'
+export {
+  type ConfigBackupEntry,
+  type ConfigDiffCommandOptions,
+  type ConfigDiffCommandResult,
+  type ConfigMigrateCommandOptions,
+  type ConfigMigrateCommandResult,
+  ConfigMigrateStatus,
+  type ConfigMigrationAction,
+  type ConfigRollbackCommandOptions,
+  type ConfigRollbackCommandResult,
+  CURRENT_CONFIG_SCHEMA_VERSION,
+  isConfigBackupFilename,
+  listConfigBackups,
+  parseConfigDiffArgs,
+  parseConfigMigrateArgs,
+  parseConfigRollbackArgs,
+  runConfigDiffCommand,
+  runConfigMigrateCommand,
+  runConfigRollbackCommand,
+} from './commands/config-ops.ts'
 export {
   type ConfigValidateOptions,
   type ConfigValidateResult,
@@ -304,11 +413,33 @@ export {
   type SessionExportMetaLine,
 } from './commands/export-session.ts'
 export {
+  isValidSecretKey,
+  parseSecretMigrateArgs,
+  parseSecretSetArgs,
+  runSecretMigrateCommand,
+  runSecretSetCommand,
+  SECRET_KEY_PATTERN,
+  type SecretMigrateCommandOptions,
+  type SecretMigrateCommandResult,
+  type SecretMigrationEntry,
+  type SecretSetCommandOptions,
+  type SecretSetCommandResult,
+} from './commands/secret.ts'
+export {
+  assertSafeHttpBrowserUrl,
+  type BrowserOpenCommand,
+  type BrowserOpenFn,
+  openUrlWithSystemBrowser,
+  parseWebOpenArgs,
+  resolveBrowserOpenCommand,
   runWebCommand,
+  runWebOpenCommand,
   type StartWebControlPlaneOptions,
   startWebControlPlane,
   type WebCommandOptions,
   type WebControlPlaneHandle,
+  type WebOpenOptions,
+  type WebOpenResult,
 } from './commands/web.ts'
 export { ExitCode } from './exit-codes.ts'
 export {
