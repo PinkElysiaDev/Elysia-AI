@@ -6,22 +6,43 @@ import {
   MAX_SPILL_READ_BYTES,
   MemoryScene,
 } from '@elysia-ai/agent'
-import { type Context, definePlugin, type PluginDefinition } from '@elysia-ai/kernel'
+import {
+  type Context,
+  type Disposable,
+  definePlugin,
+  orderedEffect,
+  type PluginDefinition,
+} from '@elysia-ai/kernel'
 import { z } from 'zod'
 import {
   createMemoryRecallTool,
   createMemorySaveTool,
   MAX_MEMORY_RECALL_ITEMS,
   MAX_MEMORY_RECALL_TOKENS,
+  MEMORY_RECALL_CAPABILITY,
+  MEMORY_SAVE_CAPABILITY,
   type MemorySessionScopeResolver,
   type MemoryToolServiceFacade,
   type MemoryToolSessionScope,
   MIN_MEMORY_RECALL_ITEMS,
   MIN_MEMORY_RECALL_TOKENS,
 } from './memory.ts'
-import { createSpillReadTool, type SpillReadStoreFacade } from './spill-read.ts'
-import { createRuntimeStatusTool, type RuntimeProcessMetrics } from './status.ts'
-import { createGetTimeTool, isValidTimeZone, MAX_TIMEZONE_LENGTH } from './time.ts'
+import {
+  createSpillReadTool,
+  SPILL_READ_CAPABILITY,
+  type SpillReadStoreFacade,
+} from './spill-read.ts'
+import {
+  createRuntimeStatusTool,
+  RUNTIME_STATUS_CAPABILITY,
+  type RuntimeProcessMetrics,
+} from './status.ts'
+import {
+  createGetTimeTool,
+  GET_TIME_CAPABILITY,
+  isValidTimeZone,
+  MAX_TIMEZONE_LENGTH,
+} from './time.ts'
 import {
   createWebFetchTool,
   DEFAULT_WEB_FETCH_MAX_BYTES,
@@ -38,6 +59,7 @@ import {
   MIN_REDIRECT_HOPS,
   MIN_RESPONSE_BYTES,
   MIN_SUMMARY_CHARS,
+  WEB_FETCH_CAPABILITY,
   type WebFetchFn,
 } from './web-fetch.ts'
 
@@ -49,6 +71,79 @@ export const TOOLS_CORE_PLUGIN_NAME = 'tools-core' as const
 
 const MIN_CONFIG_STRING_LENGTH = 1
 const DIRECT_CONVERSATION_KEY_PREFIX = 'dm:'
+const PERMISSIONS_SERVICE_KEY = 'permissions' as const
+const TOOLS_CORE_PERMISSIONS_ADDON_NAME = 'tools-core:permissions' as const
+const TOOLS_CORE_CAPABILITIES_EFFECT_LABEL = 'tools-core:capabilities'
+const DEFAULT_TOOL_CAPABILITY_TIER: PermissionsCapabilityDefaultTier = 'member'
+
+/** Semantic default authorization tier accepted by {@link PermissionsCapabilitySpec}. */
+export type PermissionsCapabilityDefaultTier =
+  | 'guest'
+  | 'member'
+  | 'moderator'
+  | 'admin'
+  | 'owner'
+  | 'deny'
+
+/**
+ * Lightweight structural capability registration descriptor aligned with
+ * `ctx.permissions.registerCapability` without coupling `@elysia-ai/tools-core`
+ * to `@elysia-ai/runtime`.
+ */
+export interface PermissionsCapabilitySpec {
+  /** Stable capability identifier (e.g. `tool:core.get_time`). */
+  readonly id: string
+  /** Clear human-readable capability description displayed in permission views. */
+  readonly description: string
+  /** Semantic default role tier required when no explicit policy matches. */
+  readonly defaultTier: PermissionsCapabilityDefaultTier
+}
+
+/**
+ * Lightweight structural seam satisfied by the optional `ctx.permissions` service
+ * for dynamic capability registration without adding an `@elysia-ai/runtime` dependency.
+ */
+export interface PermissionsCapabilityRegistrar {
+  /** Register a capability point and return a {@link Disposable} to unregister it. */
+  registerCapability(spec: PermissionsCapabilitySpec): Disposable
+}
+
+const GET_TIME_CAPABILITY_SPEC: PermissionsCapabilitySpec = Object.freeze({
+  id: GET_TIME_CAPABILITY,
+  description: 'Query current date and time in UTC or a specified IANA time zone via core.get_time',
+  defaultTier: DEFAULT_TOOL_CAPABILITY_TIER,
+})
+
+const RUNTIME_STATUS_CAPABILITY_SPEC: PermissionsCapabilitySpec = Object.freeze({
+  id: RUNTIME_STATUS_CAPABILITY,
+  description:
+    'Read sanitized Node.js runtime health and registered tool counts via core.runtime_status',
+  defaultTier: DEFAULT_TOOL_CAPABILITY_TIER,
+})
+
+const WEB_FETCH_CAPABILITY_SPEC: PermissionsCapabilitySpec = Object.freeze({
+  id: WEB_FETCH_CAPABILITY,
+  description: 'Fetch read-only public web page summaries with SSRF protection via core.web_fetch',
+  defaultTier: DEFAULT_TOOL_CAPABILITY_TIER,
+})
+
+const MEMORY_RECALL_CAPABILITY_SPEC: PermissionsCapabilitySpec = Object.freeze({
+  id: MEMORY_RECALL_CAPABILITY,
+  description: 'Search and recall scoped long-term memories via core.memory_recall',
+  defaultTier: DEFAULT_TOOL_CAPABILITY_TIER,
+})
+
+const MEMORY_SAVE_CAPABILITY_SPEC: PermissionsCapabilitySpec = Object.freeze({
+  id: MEMORY_SAVE_CAPABILITY,
+  description: 'Persist scoped long-term memories via core.memory_save',
+  defaultTier: DEFAULT_TOOL_CAPABILITY_TIER,
+})
+
+const SPILL_READ_CAPABILITY_SPEC: PermissionsCapabilitySpec = Object.freeze({
+  id: SPILL_READ_CAPABILITY,
+  description: 'Read paginated UTF-8 slices from spilled tool output files via core.spill_read',
+  defaultTier: DEFAULT_TOOL_CAPABILITY_TIER,
+})
 
 /**
  * Zod v4 configuration schema for the `@elysia-ai/tools-core` plugin.
@@ -245,40 +340,135 @@ function readAgentSpillFacade(agent: unknown): SpillReadStoreFacade | null {
   }
 }
 
-function registerOptionalMemoryAndSpillTools(
+function isPermissionsCapabilityRegistrar(
+  candidate: unknown,
+): candidate is PermissionsCapabilityRegistrar {
+  return (
+    candidate !== null &&
+    typeof candidate === 'object' &&
+    typeof (candidate as { readonly registerCapability?: unknown }).registerCapability ===
+      'function'
+  )
+}
+
+function* registerToolCapabilitiesGenerator(
+  registrar: PermissionsCapabilityRegistrar,
+  specs: readonly PermissionsCapabilitySpec[],
+): Generator<Disposable, void, void> {
+  for (const spec of specs) {
+    yield registrar.registerCapability(spec)
+  }
+}
+
+function applyPermissionsCapabilitiesAddon(
+  permCtx: Context,
+  specs: readonly PermissionsCapabilitySpec[],
+): void {
+  const candidate: unknown = permCtx.get(PERMISSIONS_SERVICE_KEY, true)
+  if (!isPermissionsCapabilityRegistrar(candidate)) return
+  orderedEffect(
+    permCtx,
+    () => registerToolCapabilitiesGenerator(candidate, specs),
+    TOOLS_CORE_CAPABILITIES_EFFECT_LABEL,
+  )
+}
+
+function createPermissionsCapabilitiesAddon(
+  specs: readonly PermissionsCapabilitySpec[],
+): PluginDefinition {
+  return definePlugin({
+    name: TOOLS_CORE_PERMISSIONS_ADDON_NAME,
+    inject: [PERMISSIONS_SERVICE_KEY] as const,
+    apply(permCtx: Context): void {
+      applyPermissionsCapabilitiesAddon(permCtx, specs)
+    },
+  })
+}
+
+function registerOptionalMemoryTools(
   ctx: Context,
   config: ToolsCoreConfig,
   runtimeOptions?: ToolsCoreRuntimeOptions,
-): void {
-  if (config.memory.isEnabled) {
-    const memoryService = runtimeOptions?.memoryService ?? readAgentMemoryFacade(ctx.agent)
-    if (memoryService !== null) {
-      const resolveSessionScope =
-        runtimeOptions?.resolveSessionScope ?? createAgentSessionScopeResolver(ctx.agent)
-      ctx.agent.registerTool(
-        createMemoryRecallTool({
-          memoryService,
-          resolveSessionScope,
-          defaultMaxItems: config.memory.defaultMaxItems,
-          defaultMaxTokens: config.memory.defaultMaxTokens,
-        }),
-      )
-      ctx.agent.registerTool(createMemorySaveTool({ memoryService, resolveSessionScope }))
-    }
+): readonly PermissionsCapabilitySpec[] {
+  if (!config.memory.isEnabled) return []
+  const memoryService = runtimeOptions?.memoryService ?? readAgentMemoryFacade(ctx.agent)
+  if (memoryService === null) return []
+
+  const resolveSessionScope =
+    runtimeOptions?.resolveSessionScope ?? createAgentSessionScopeResolver(ctx.agent)
+  ctx.agent.registerTool(
+    createMemoryRecallTool({
+      memoryService,
+      resolveSessionScope,
+      defaultMaxItems: config.memory.defaultMaxItems,
+      defaultMaxTokens: config.memory.defaultMaxTokens,
+    }),
+  )
+  ctx.agent.registerTool(createMemorySaveTool({ memoryService, resolveSessionScope }))
+  return [MEMORY_RECALL_CAPABILITY_SPEC, MEMORY_SAVE_CAPABILITY_SPEC]
+}
+
+function registerOptionalSpillTool(
+  ctx: Context,
+  config: ToolsCoreConfig,
+  runtimeOptions?: ToolsCoreRuntimeOptions,
+): readonly PermissionsCapabilitySpec[] {
+  if (!config.spillRead.isEnabled) return []
+  const spillStore = runtimeOptions?.spillStore ?? readAgentSpillFacade(ctx.agent)
+  if (spillStore === null) return []
+
+  ctx.agent.registerTool(
+    createSpillReadTool({
+      spillStore,
+      defaultMaxBytes: config.spillRead.defaultMaxBytes,
+      maxBytesLimit: config.spillRead.maxBytesLimit,
+    }),
+  )
+  return [SPILL_READ_CAPABILITY_SPEC]
+}
+
+function registerCoreTools(
+  ctx: Context,
+  config: ToolsCoreConfig,
+  runtimeOptions?: ToolsCoreRuntimeOptions,
+): readonly PermissionsCapabilitySpec[] {
+  const capabilitySpecs: PermissionsCapabilitySpec[] = [GET_TIME_CAPABILITY_SPEC]
+  ctx.agent.registerTool(
+    createGetTimeTool({
+      defaultTimeZone: config.defaultTimeZone,
+      now: runtimeOptions?.now,
+    }),
+  )
+
+  if (config.webFetch.isEnabled) {
+    ctx.agent.registerTool(
+      createWebFetchTool({
+        maxBytes: config.webFetch.maxBytes,
+        maxChars: config.webFetch.maxChars,
+        timeoutMs: config.webFetch.timeoutMs,
+        maxRedirects: config.webFetch.maxRedirects,
+        userAgent: config.webFetch.userAgent,
+        fetchFn: runtimeOptions?.fetchFn,
+        dnsLookup: runtimeOptions?.dnsLookup,
+        createBoundaryNonce: runtimeOptions?.createBoundaryNonce,
+      }),
+    )
+    capabilitySpecs.push(WEB_FETCH_CAPABILITY_SPEC)
   }
 
-  if (config.spillRead.isEnabled) {
-    const spillStore = runtimeOptions?.spillStore ?? readAgentSpillFacade(ctx.agent)
-    if (spillStore !== null) {
-      ctx.agent.registerTool(
-        createSpillReadTool({
-          spillStore,
-          defaultMaxBytes: config.spillRead.defaultMaxBytes,
-          maxBytesLimit: config.spillRead.maxBytesLimit,
-        }),
-      )
-    }
-  }
+  ctx.agent.registerTool(
+    createRuntimeStatusTool({
+      listTools: (filter) => ctx.agent.listTools(filter),
+      readProcessMetrics: runtimeOptions?.readProcessMetrics,
+    }),
+  )
+  capabilitySpecs.push(RUNTIME_STATUS_CAPABILITY_SPEC)
+
+  capabilitySpecs.push(
+    ...registerOptionalMemoryTools(ctx, config, runtimeOptions),
+    ...registerOptionalSpillTool(ctx, config, runtimeOptions),
+  )
+  return Object.freeze(capabilitySpecs)
 }
 
 /**
@@ -286,6 +476,10 @@ function registerOptionalMemoryAndSpillTools(
  * and registering `core.get_time`, `core.web_fetch`, `core.runtime_status`, plus
  * `core.memory_recall`, `core.memory_save`, and `core.spill_read` when backed by `ctx.agent`
  * (automatically scoped to the plugin's `ctx.effect` lifecycle).
+ *
+ * When the optional `permissions` service is active (mounted before, after, or remounted),
+ * an isolated child plugin registers every enabled tool's capability point at `member` tier
+ * and automatically unregisters all capabilities on plugin or service disposal.
  *
  * @param runtimeOptions - Optional injectable clock, DNS, fetch, metrics, memory, and spill hooks.
  * @returns Strongly typed {@link PluginDefinition} for `@elysia-ai/tools-core`.
@@ -299,36 +493,8 @@ export function createToolsCorePlugin(
     Config: ToolsCoreConfigSchema,
 
     apply(ctx: Context, config: ToolsCoreConfig): void {
-      ctx.agent.registerTool(
-        createGetTimeTool({
-          defaultTimeZone: config.defaultTimeZone,
-          now: runtimeOptions?.now,
-        }),
-      )
-
-      if (config.webFetch.isEnabled) {
-        ctx.agent.registerTool(
-          createWebFetchTool({
-            maxBytes: config.webFetch.maxBytes,
-            maxChars: config.webFetch.maxChars,
-            timeoutMs: config.webFetch.timeoutMs,
-            maxRedirects: config.webFetch.maxRedirects,
-            userAgent: config.webFetch.userAgent,
-            fetchFn: runtimeOptions?.fetchFn,
-            dnsLookup: runtimeOptions?.dnsLookup,
-            createBoundaryNonce: runtimeOptions?.createBoundaryNonce,
-          }),
-        )
-      }
-
-      ctx.agent.registerTool(
-        createRuntimeStatusTool({
-          listTools: (filter) => ctx.agent.listTools(filter),
-          readProcessMetrics: runtimeOptions?.readProcessMetrics,
-        }),
-      )
-
-      registerOptionalMemoryAndSpillTools(ctx, config, runtimeOptions)
+      const capabilitySpecs = registerCoreTools(ctx, config, runtimeOptions)
+      ctx.plugin(createPermissionsCapabilitiesAddon(capabilitySpecs))
     },
   })
 }
