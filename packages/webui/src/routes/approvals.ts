@@ -753,9 +753,9 @@ function registerAgentListSessionsRpc(deps: BuiltinRpcRegistrationDeps): Disposa
   return deps.registerRpc({
     namespace: 'agent',
     method: 'listSessions',
-    summary: 'List persisted Agent sessions with cursor pagination via optional ctx.agent/ctx.db',
+    summary: 'List persisted Agent sessions with cursor pagination via optional ctx.db/ctx.agent',
     access: RpcAccessLevel.OBSERVER,
-    requiresServices: ['agent'],
+    requiresServices: ['db'],
     input: AgentListSessionsInputSchema,
     output: AgentListSessionsOutputSchema,
     handler: async (input) => {

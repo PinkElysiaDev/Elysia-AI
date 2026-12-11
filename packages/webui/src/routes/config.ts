@@ -10,16 +10,13 @@
 import { readdir, readFile, stat } from 'node:fs/promises'
 import path from 'node:path'
 import {
-  AsyncSerialMutex,
   applyJsoncEdits,
-  atomicWriteFile,
   ConfigErrorCode,
   ConfigParseError,
   type ConfigValidationIssue,
   collectChangedJsonPaths,
   computeConfigDiff,
   computeContentHash,
-  createConfigBackup,
   type Disposable,
   ElysiaError,
   ErrorDomain,
@@ -59,6 +56,7 @@ import {
 } from '../webui-errors.ts'
 import { registerPermissionsRpcRoutes } from './permissions.ts'
 import {
+  addScopedTargetValidationIssue,
   type BuiltinRpcRegistrationDeps,
   ChannelRuleOutputSchema,
   ConfigValidationIssueOutputSchema,
@@ -316,6 +314,9 @@ const FiltersSaveChannelRuleInputSchema = z
     filter: z.record(z.string(), z.unknown()).nullable().optional(),
   })
   .strict()
+  .superRefine((value, issueCtx) => {
+    addScopedTargetValidationIssue(value, issueCtx)
+  })
 
 const FiltersSaveChannelRuleOutputSchema = z.object({ rule: ChannelRuleOutputSchema }).strict()
 
@@ -855,31 +856,6 @@ function parseAndAuditRawJsonc(
     : rawJsonc
 }
 
-async function persistValidatedRawJsonc(
-  deps: BuiltinRpcRegistrationDeps,
-  diskConfig: { readonly configPath: string; readonly diskText: string },
-  effectiveRawJsonc: string,
-  actor: string,
-): Promise<z.infer<typeof ConfigPatchOutputSchema>> {
-  await createConfigBackup(diskConfig.configPath, { backupDir: deps.backupDir })
-  await atomicWriteFile(diskConfig.configPath, effectiveRawJsonc)
-  const event = await deps.ctx.config.reloadFromDisk(actor)
-  if (event.status === 'rejected') {
-    await atomicWriteFile(diskConfig.configPath, diskConfig.diskText)
-    throwSecretValidationFailure(event.issues ?? [])
-  }
-  return {
-    rev: event.rev,
-    snapshotHash: event.snapshotHash,
-    level: event.level,
-    restartRequired: event.restartRequired,
-    changedPointers: [...event.changedPointers],
-    affectedEntryIds: [...event.affectedEntryIds],
-    redactedPatch: [...event.redactedPatch],
-    reconciledAt: event.timestamp,
-  }
-}
-
 function validateAndDiffRawJsonc(
   deps: BuiltinRpcRegistrationDeps,
   effectiveRawJsonc: string,
@@ -939,6 +915,24 @@ async function applyRawJsoncPatch(
     maskedSnapshot.data,
     diskParsed?.value,
   )
+
+  // Unify rawJsonc writes under the kernel ConfigService writeMutex so edits and rawJsonc never race.
+  if (typeof deps.ctx.config.replaceRawJsonc === 'function') {
+    const outcome = await deps.ctx.config.replaceRawJsonc({
+      expectedRev: input.expectedRev,
+      rawJsonc: effectiveRawJsonc,
+      actor,
+      summary: input.summary,
+      dryRun: input.dryRun,
+    })
+    return {
+      ...outcome,
+      changedPointers: [...outcome.changedPointers],
+      affectedEntryIds: [...outcome.affectedEntryIds],
+      redactedPatch: [...outcome.redactedPatch],
+    }
+  }
+
   const diff = validateAndDiffRawJsonc(deps, effectiveRawJsonc, filePath, previousSnapshot.data)
   if (input.dryRun === true) {
     return {
@@ -951,9 +945,6 @@ async function applyRawJsoncPatch(
       redactedPatch: [...diff.redactedPatch],
       reconciledAt: Date.now(),
     }
-  }
-  if (diskConfig !== null) {
-    return persistValidatedRawJsonc(deps, diskConfig, effectiveRawJsonc, actor)
   }
 
   const edits = buildFallbackDiffEdits(
@@ -1535,7 +1526,6 @@ function registerConfigReadRpcs(deps: BuiltinRpcRegistrationDeps): readonly Disp
 }
 
 function registerConfigPatchRpc(deps: BuiltinRpcRegistrationDeps): Disposable {
-  const rawPatchMutex = new AsyncSerialMutex()
   return deps.registerRpc({
     namespace: 'config',
     method: 'patch',
@@ -1548,7 +1538,7 @@ function registerConfigPatchRpc(deps: BuiltinRpcRegistrationDeps): Disposable {
       const actor = `webui:${rpcCtx.principal.username}`
       try {
         if ('rawJsonc' in input) {
-          return await rawPatchMutex.runExclusive(() => applyRawJsoncPatch(deps, input, actor))
+          return await applyRawJsoncPatch(deps, input, actor)
         }
         assertNoMaskedSecretEdits(input.edits, deps.ctx.config.getMaskedSnapshot().data)
         const outcome = await deps.ctx.config.patch({

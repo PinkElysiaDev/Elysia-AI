@@ -13,6 +13,7 @@ import {
   ShutdownReason,
 } from '@elysia-ai/kernel'
 import { afterEach, describe, expect, it } from 'vitest'
+import { z } from 'zod'
 import {
   type ControlPlaneAgentEventItem,
   type ControlPlaneAgentMemoryItem,
@@ -21,6 +22,7 @@ import {
   type ControlPlaneRoutingDiagnostic,
   type FilterAst,
   type FilterEvalInput,
+  RpcAccessLevel,
   WebuiErrorCode,
   WebuiRole,
 } from '../src/contracts/index.ts'
@@ -172,7 +174,11 @@ class MockFilterService extends Service {
   }
 
   async dryRunPlugin(pluginId: string, staticAst: FilterAst | null, input: FilterEvalInput) {
-    const channelRule = this.rules.get(`channel:${input.channelId ?? ''}:${pluginId}`) ?? null
+    const qualifiedChannel =
+      input.platform && input.channelId
+        ? `${input.platform}:${input.channelId}`
+        : (input.channelId ?? '')
+    const channelRule = this.rules.get(`channel:${qualifiedChannel}:${pluginId}`) ?? null
     const matched = channelRule?.enabled ?? true
     return {
       matched,
@@ -898,9 +904,12 @@ describe('WebUI control-plane RPCs (Phase 6 C33)', () => {
       ['filters/listChannelRules', {}],
       [
         'filters/saveChannelRule',
-        { scopeType: 'channel', scopeId: 'ch-1', pluginId: 'demo', enabled: true },
+        { scopeType: 'channel', scopeId: 'onebot:ch-1', pluginId: 'demo', enabled: true },
       ],
-      ['filters/deleteChannelRule', { scopeType: 'channel', scopeId: 'ch-1', pluginId: 'demo' }],
+      [
+        'filters/deleteChannelRule',
+        { scopeType: 'channel', scopeId: 'onebot:ch-1', pluginId: 'demo' },
+      ],
       ['filters/dryRunPlugin', { pluginId: 'demo', input: { platform: 'onebot' } }],
       ['permissions/listPolicies', {}],
       [
@@ -1262,7 +1271,7 @@ describe('WebUI control-plane RPCs (Phase 6 C33)', () => {
       'filters/saveChannelRule',
       {
         scopeType: 'channel',
-        scopeId: 'ch-100',
+        scopeId: 'onebot:ch-100',
         pluginId: 'demo-plugin',
         enabled: true,
         filter: { op: 'eq', field: 'platform', value: 'onebot' },
@@ -1296,7 +1305,7 @@ describe('WebUI control-plane RPCs (Phase 6 C33)', () => {
 
     const deletedRule = await harness.callRpc<{ readonly isDeleted: boolean }>(
       'filters/deleteChannelRule',
-      { scopeType: 'channel', scopeId: 'ch-100', pluginId: 'demo-plugin' },
+      { scopeType: 'channel', scopeId: 'onebot:ch-100', pluginId: 'demo-plugin' },
     )
     expect(deletedRule.status).toBe(HTTP_OK)
     expect(deletedRule.body.isDeleted).toBe(true)
@@ -1310,7 +1319,7 @@ describe('WebUI control-plane RPCs (Phase 6 C33)', () => {
         capability: 'agent.run',
         effect: 'allow',
         scopeType: 'channel',
-        scopeId: 'ch-100',
+        scopeId: 'onebot:ch-100',
         reason: 'Trusted operator',
       },
     )
@@ -1540,9 +1549,12 @@ describe('WebUI control-plane RPCs (Phase 6 C33)', () => {
       ],
       [
         'filters/saveChannelRule',
-        { scopeType: 'channel', scopeId: 'ch-100', pluginId: 'demo', enabled: true },
+        { scopeType: 'channel', scopeId: 'onebot:ch-100', pluginId: 'demo', enabled: true },
       ],
-      ['filters/deleteChannelRule', { scopeType: 'channel', scopeId: 'ch-100', pluginId: 'demo' }],
+      [
+        'filters/deleteChannelRule',
+        { scopeType: 'channel', scopeId: 'onebot:ch-100', pluginId: 'demo' },
+      ],
       [
         'permissions/saveLevels',
         { expectedRev: masked.body.rev, levels: [{ id: 'owner', rank: 1000, label: 'Owner' }] },
@@ -1585,6 +1597,90 @@ describe('WebUI control-plane RPCs (Phase 6 C33)', () => {
       )
       expect(res.status, `observer must receive 403 for ${methodPath}`).toBe(HTTP_FORBIDDEN)
       expect(res.body.error.code).toBe(WebuiErrorCode.FORBIDDEN)
+    }
+  })
+
+  it('W1-N1/L5/R1-N1: rejects unqualified scopeIds, unifies rawJsonc under kernel replaceRawJsonc mutex, and redacts unexpected 500 messages', async () => {
+    const harness = await createControlPlaneHarness()
+    await mountAllMockControlServices(harness.kernel)
+
+    // Unqualified channel/guild scopeId rejected at RPC validation boundary with 400
+    const badFilterRule = await harness.callRpc<RpcErrorEnvelope>('filters/saveChannelRule', {
+      scopeType: 'channel',
+      scopeId: '10086',
+      pluginId: 'demo-plugin',
+      enabled: false,
+    })
+    expect(badFilterRule.status).toBe(HTTP_BAD_REQUEST)
+
+    const badPermissionPolicy = await harness.callRpc<RpcErrorEnvelope>(
+      'permissions/upsertPolicy',
+      {
+        subjectType: 'user',
+        subjectId: 'usr_1',
+        scopeType: 'guild',
+        scopeId: '10086',
+        capability: 'agent.run',
+        effect: 'deny',
+      },
+    )
+    expect(badPermissionPolicy.status).toBe(HTTP_BAD_REQUEST)
+
+    // Concurrent config/patch edits vs rawJsonc share kernel writeMutex: one wins, the other gets 409 StaleWriteError
+    const masked = await harness.callRpc<{
+      readonly rev: number
+      readonly rawJsonc: string
+    }>('config/getMasked', {})
+    const updatedRawJsonc = masked.body.rawJsonc.replace(
+      '"defaultLocale": "zh-CN"',
+      '"defaultLocale": "en-US"',
+    )
+
+    const [editsResult, rawResult] = await Promise.all([
+      harness.callRpc<{ readonly rev?: number; readonly error?: { readonly code: string } }>(
+        'config/patch',
+        {
+          expectedRev: masked.body.rev,
+          summary: 'concurrent edits write',
+          edits: [{ path: ['runtime', 'defaultLocale'], value: 'ja-JP' }],
+        },
+      ),
+      harness.callRpc<{ readonly rev?: number; readonly error?: { readonly code: string } }>(
+        'config/patch',
+        {
+          expectedRev: masked.body.rev,
+          summary: 'concurrent rawJsonc write',
+          rawJsonc: updatedRawJsonc,
+        },
+      ),
+    ])
+    const statuses = [editsResult.status, rawResult.status].sort((a, b) => a - b)
+    expect(statuses).toEqual([HTTP_OK, HTTP_CONFLICT])
+
+    // Unexpected 500 error never leaks internal Error.message details
+    const disposeThrowRpc = harness.webui.registerRpc({
+      namespace: 'diagnostics',
+      method: 'testInternalBoom',
+      summary: 'Test unexpected internal 500 sanitization',
+      access: RpcAccessLevel.OBSERVER,
+      input: z.object({}).prefault({}),
+      output: z.object({ ok: z.boolean() }),
+      handler: () => {
+        throw new Error('SQLITE_CORRUPT: /var/secret/internal.db rowid 42')
+      },
+    })
+    try {
+      const boomRes = await harness.callRpc<RpcErrorEnvelope>(
+        'diagnostics/testInternalBoom',
+        {},
+        harness.observerCookie,
+      )
+      expect(boomRes.status).toBe(500)
+      expect(boomRes.body.error.message).toBe('Control plane internal error')
+      expect(boomRes.body.error.message).not.toContain('SQLITE_CORRUPT')
+      expect(boomRes.body.error.message).not.toContain('/var/secret')
+    } finally {
+      disposeThrowRpc()
     }
   })
 })

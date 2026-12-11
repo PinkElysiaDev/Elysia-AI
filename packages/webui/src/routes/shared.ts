@@ -31,6 +31,78 @@ export const MIN_NON_EMPTY_LENGTH = 1
 
 const DECIMAL_RADIX = 10
 const MAX_FILTER_PATTERN_LENGTH = 256
+const SCOPE_WILDCARD_ID = '*'
+const SCOPE_COLON = ':'
+const WHITESPACE_PATTERN = /\s/
+
+/**
+ * Validate a `(scopeType, scopeId)` pair for dynamic `channel_rules` and `permission_policies`.
+ *
+ * - `global`: must equal `"*"`
+ * - `platform`: bare platform name without whitespace, `"*"`, or `":"`
+ * - `guild` / `channel`: qualified `"<platform>:<id>"` format matching runtime lookup keys
+ *
+ * @param scopeType - Hierarchical scope tier.
+ * @param scopeId - Candidate scope identifier.
+ * @returns Validation error message, or `null` when valid.
+ */
+export function validateControlPlaneScopeId(
+  scopeType: 'global' | 'platform' | 'guild' | 'channel',
+  scopeId: string,
+): string | null {
+  if (scopeType === 'global') {
+    return scopeId === SCOPE_WILDCARD_ID
+      ? null
+      : `Global scope must use scopeId "${SCOPE_WILDCARD_ID}"`
+  }
+  if (scopeId.trim().length === 0) {
+    return `Scope "${scopeType}" requires a non-empty scopeId`
+  }
+  if (scopeType === 'platform') {
+    if (
+      scopeId !== scopeId.trim() ||
+      WHITESPACE_PATTERN.test(scopeId) ||
+      scopeId === SCOPE_WILDCARD_ID ||
+      scopeId.includes(SCOPE_COLON)
+    ) {
+      return `Platform scopeId must be a bare platform name (e.g. "onebot"), received "${scopeId}"`
+    }
+    return null
+  }
+  const colonIdx = scopeId.indexOf(SCOPE_COLON)
+  if (colonIdx <= 0) {
+    return `Scope "${scopeType}" requires "<platform>:<id>" format (e.g. "onebot:10086"), received "${scopeId}"`
+  }
+  const platformPart = scopeId.slice(0, colonIdx)
+  const entityPart = scopeId.slice(colonIdx + 1)
+  if (
+    platformPart !== platformPart.trim() ||
+    WHITESPACE_PATTERN.test(platformPart) ||
+    entityPart.length === 0 ||
+    entityPart !== entityPart.trim()
+  ) {
+    return `Scope "${scopeType}" requires "<platform>:<id>" format (e.g. "onebot:10086"), received "${scopeId}"`
+  }
+  return null
+}
+
+/** Attach a Zod custom validation issue on `scopeId` when `(scopeType, scopeId)` is malformed. */
+export function addScopedTargetValidationIssue(
+  value: {
+    readonly scopeType: 'global' | 'platform' | 'guild' | 'channel'
+    readonly scopeId: string
+  },
+  issueCtx: z.RefinementCtx,
+): void {
+  const errorMessage = validateControlPlaneScopeId(value.scopeType, value.scopeId)
+  if (errorMessage !== null) {
+    issueCtx.addIssue({
+      code: 'custom',
+      path: ['scopeId'],
+      message: errorMessage,
+    })
+  }
+}
 
 /** Shared strict empty-object input schema accepted by zero-argument RPC methods. */
 export const EmptyInputSchema = z.object({}).strict().prefault({})

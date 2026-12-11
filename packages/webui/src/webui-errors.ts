@@ -209,12 +209,12 @@ export function mapErrorToWebuiPayload(
     }
   }
 
-  const rawMessage = error instanceof Error ? error.message : INTERNAL_ERROR_MESSAGE
+  // Return a generic message on unexpected 500s so internal paths/SQL details never leak to clients.
   return {
     httpStatus: WebuiHttpStatus.INTERNAL_ERROR,
     payload: {
       code: INTERNAL_ERROR_CODE,
-      message: redactor.redactString(rawMessage),
+      message: INTERNAL_ERROR_MESSAGE,
       retryable: false,
       requestId,
     },

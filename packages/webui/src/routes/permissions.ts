@@ -22,6 +22,7 @@ import {
   WebuiHttpStatus,
 } from '../webui-errors.ts'
 import {
+  addScopedTargetValidationIssue,
   type BuiltinRpcRegistrationDeps,
   EmptyInputSchema,
   enrichStaleWriteError,
@@ -115,6 +116,9 @@ const PermissionsUpsertPolicyInputSchema = z
     reason: z.string().optional(),
   })
   .strict()
+  .superRefine((value, issueCtx) => {
+    addScopedTargetValidationIssue(value, issueCtx)
+  })
 
 const PermissionsUpsertPolicyOutputSchema = z
   .object({

@@ -64,6 +64,12 @@ const SHA256_HASH_PREFIX = 'sha256'
 const RATE_LIMIT_WINDOW_MS = 5 * 60 * 1_000
 const RATE_LIMIT_LOCKOUT_MS = 15 * 60 * 1_000
 const RATE_LIMIT_MAX_FAILURES = 5
+const MAX_LOGIN_FAILURE_ENTRIES = 10_000
+const MAX_REVOKED_SESSION_ENTRIES = 10_000
+const MAX_ACTIVE_SESSION_ENTRIES = 10_000
+// Valid scrypt digest evaluated when a login username does not exist to equalize verification latency.
+const DUMMY_UNKNOWN_USER_SCRYPT_HASH =
+  'scrypt$N=16384,r=8,p=1$AAAAAAAAAAAAAAAAAAAAAA==$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=='
 const MS_PER_SECOND = 1_000
 const BEARER_PREFIX = 'bearer '
 const IPV4_MAPPED_PREFIX = '::ffff:'
@@ -972,7 +978,7 @@ export class WebuiAuthManager {
       const payload = this.decodeVerifiedCookiePayload(rawCookie)
       if (payload !== null) {
         this.sessions.delete(payload.sid)
-        this.revokedSessions.set(payload.sid, payload.exp)
+        this.recordRevokedSession(payload.sid, payload.exp)
       }
     }
     return this.formatSessionCookieHeader('', 0, isSecure)
@@ -1117,7 +1123,7 @@ export class WebuiAuthManager {
     for (const [sessionId, record] of this.sessions.entries()) {
       if (record.principal.id === principalId) {
         this.sessions.delete(sessionId)
-        this.revokedSessions.set(sessionId, record.expiresAt)
+        this.recordRevokedSession(sessionId, record.expiresAt)
       }
     }
   }
@@ -1193,7 +1199,11 @@ export class WebuiAuthManager {
   ): Promise<WebuiPrincipal | null> {
     const store = this.requireStore()
     const user = store.users.find((entry) => entry.username === username && !entry.disabled)
-    if (user === undefined) return null
+    if (user === undefined) {
+      // Constant-work dummy scrypt closes the username-enumeration timing oracle.
+      await verifyScryptHash(password, DUMMY_UNKNOWN_USER_SCRYPT_HASH)
+      return null
+    }
     const isValid = await verifyScryptHash(password, user.passwordHash)
     if (!isValid) return null
     return {
@@ -1219,7 +1229,7 @@ export class WebuiAuthManager {
         credentialFingerprint = this.computeAdminTokenFingerprint(staticAdminToken)
       }
     }
-    this.sessions.set(sessionId, {
+    this.storeActiveSession({
       sessionId,
       principal: cookiePrincipal,
       expiresAt,
@@ -1416,6 +1426,52 @@ export class WebuiAuthManager {
       existing.lockedUntil = nowMs + RATE_LIMIT_LOCKOUT_MS
       existing.failedAttempts = []
     }
+    this.loginFailures.delete(rateKey)
     this.loginFailures.set(rateKey, existing)
+    this.pruneLoginFailuresIfOversized(nowMs, cutoff)
+  }
+
+  private pruneLoginFailuresIfOversized(nowMs: number, cutoff: number): void {
+    if (this.loginFailures.size <= MAX_LOGIN_FAILURE_ENTRIES) return
+    for (const [key, entry] of this.loginFailures) {
+      if (entry.lockedUntil <= nowMs && entry.failedAttempts.every((ts) => ts < cutoff)) {
+        this.loginFailures.delete(key)
+      }
+    }
+    while (this.loginFailures.size > MAX_LOGIN_FAILURE_ENTRIES) {
+      const oldestKey = this.loginFailures.keys().next().value
+      if (oldestKey === undefined) break
+      this.loginFailures.delete(oldestKey)
+    }
+  }
+
+  private recordRevokedSession(sessionId: string, expiresAt: number): void {
+    const nowMs = this.now()
+    this.revokedSessions.delete(sessionId)
+    this.revokedSessions.set(sessionId, expiresAt)
+    if (this.revokedSessions.size <= MAX_REVOKED_SESSION_ENTRIES) return
+    for (const [id, exp] of this.revokedSessions) {
+      if (exp <= nowMs) this.revokedSessions.delete(id)
+    }
+    while (this.revokedSessions.size > MAX_REVOKED_SESSION_ENTRIES) {
+      const oldestId = this.revokedSessions.keys().next().value
+      if (oldestId === undefined) break
+      this.revokedSessions.delete(oldestId)
+    }
+  }
+
+  private storeActiveSession(record: ActiveSessionRecord): void {
+    const nowMs = this.now()
+    this.sessions.delete(record.sessionId)
+    this.sessions.set(record.sessionId, record)
+    if (this.sessions.size <= MAX_ACTIVE_SESSION_ENTRIES) return
+    for (const [id, entry] of this.sessions) {
+      if (entry.expiresAt <= nowMs) this.sessions.delete(id)
+    }
+    while (this.sessions.size > MAX_ACTIVE_SESSION_ENTRIES) {
+      const oldestId = this.sessions.keys().next().value
+      if (oldestId === undefined) break
+      this.sessions.delete(oldestId)
+    }
   }
 }
