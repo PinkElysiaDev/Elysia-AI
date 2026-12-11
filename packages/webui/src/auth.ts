@@ -8,10 +8,15 @@
  */
 
 import { createHash, createHmac, randomBytes, scrypt, timingSafeEqual } from 'node:crypto'
-import { access, chmod, mkdir, readFile, stat } from 'node:fs/promises'
+import { access, mkdir, readFile } from 'node:fs/promises'
 import net from 'node:net'
 import path from 'node:path'
-import { atomicWriteFile, type SecretRedactor } from '@elysia-ai/kernel'
+import {
+  atomicWriteFile,
+  inspectOwnerOnlyFilePermissions,
+  type SecretRedactor,
+  tightenOwnerOnlyFilePermissions,
+} from '@elysia-ai/kernel'
 import { z } from 'zod'
 import { RpcAccessLevel } from './contracts/rpc.ts'
 import { WebuiAuthMode, WebuiErrorCode, type WebuiPrincipal, WebuiRole } from './contracts/types.ts'
@@ -28,7 +33,6 @@ export const DEFAULT_SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1_000
 
 const AUTH_FILE_VERSION = 1
 const AUTH_FILE_MODE = 0o600
-const POSIX_GROUP_OTHER_PERM_MASK = 0o077
 const MIN_COOKIE_SIGNING_KEY_LENGTH = 16
 const COOKIE_SIGNING_KEY_BYTES = 32
 const BOOTSTRAP_TOKEN_BYTES = 24
@@ -1045,20 +1049,20 @@ export class WebuiAuthManager {
       fileMode: AUTH_FILE_MODE,
     })
     const activePlatform = this.options.platform ?? process.platform
-    if (activePlatform !== 'win32') {
-      await chmod(this.options.authFilePath, AUTH_FILE_MODE)
-    }
+    await tightenOwnerOnlyFilePermissions(this.options.authFilePath, { platform: activePlatform })
     this.store = nextStore
   }
 
   private async checkFilePermissions(): Promise<void> {
     const activePlatform = this.options.platform ?? process.platform
-    if (activePlatform === 'win32') return
-    const fileStat = await stat(this.options.authFilePath)
-    if ((fileStat.mode & POSIX_GROUP_OTHER_PERM_MASK) !== 0) {
+    const inspection = await inspectOwnerOnlyFilePermissions(this.options.authFilePath, {
+      platform: activePlatform,
+    })
+    if (inspection.status === 'loose') {
       this.options.onPermissionWarning?.(
-        `WebUI auth file "${this.options.authFilePath}" has overly permissive mode; expected 0600`,
+        `WebUI auth file "${this.options.authFilePath}" has overly permissive permissions (${inspection.detail}); tightening to owner-only`,
       )
+      await tightenOwnerOnlyFilePermissions(this.options.authFilePath, { platform: activePlatform })
     }
   }
 

@@ -20,6 +20,7 @@ import {
   resolveConfigSecrets,
   resolveDefaultSecretsPath,
   SecretStore,
+  tightenOwnerOnlyFilePermissions,
   validateConfigDocument,
 } from '@elysia-ai/kernel'
 import {
@@ -33,7 +34,6 @@ import { DEFAULT_CONFIG_FILENAME } from './init.ts'
 
 const UTF8_ENCODING = 'utf8'
 const ENOENT_ERRNO = 'ENOENT'
-const WIN32_PLATFORM = 'win32'
 const POSIX_OWNER_ONLY_MODE = 0o600
 const DEFAULT_BACKUP_SUBDIR_SEGMENTS: readonly string[] = ['data', 'backups']
 const BACKUP_DIR_PREFIX = 'backup-'
@@ -302,9 +302,7 @@ async function handleSecretsBackup(params: {
 
   const targetPath = path.join(params.backupDir, SECRETS_BACKUP_FILENAME)
   await atomicWriteFile(targetPath, rawSecrets, { fileMode: POSIX_OWNER_ONLY_MODE })
-  if (params.platform !== WIN32_PLATFORM) {
-    await fs.chmod(targetPath, POSIX_OWNER_ONLY_MODE)
-  }
+  await tightenOwnerOnlyFilePermissions(targetPath, { platform: params.platform })
   params.writeStderr(
     `[WARN] 安全警示：备份已包含明文密钥库 ${targetPath}（权限 0600），请务必离线加密保存且严禁提交至 Git！`,
   )
@@ -354,6 +352,7 @@ async function executeBackupSnapshot(params: BackupExecutionParams): Promise<Bac
   await fs.mkdir(params.backupDir, { recursive: true })
   const configBackupPath = path.join(params.backupDir, DEFAULT_CONFIG_FILENAME)
   await fs.copyFile(params.configPath, configBackupPath)
+  await tightenOwnerOnlyFilePermissions(configBackupPath, { platform: params.platform })
 
   const dbOutcome = await snapshotDatabaseForBackup(
     params.resolved,

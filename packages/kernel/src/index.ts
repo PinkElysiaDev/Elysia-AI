@@ -68,6 +68,14 @@ export {
   resolvePointerReloadTier,
 } from './config/diff-tier.ts'
 export {
+  type FilePermissionExecFn,
+  type FilePermissionInspection,
+  type FilePermissionOptions,
+  inspectOwnerOnlyFilePermissions,
+  OWNER_ONLY_POSIX_MODE,
+  tightenOwnerOnlyFilePermissions,
+} from './config/file-permissions.ts'
+export {
   buildLineStartOffsets,
   type ConfigParseOutcome,
   DEFAULT_CONFIG_FILE_PATH,

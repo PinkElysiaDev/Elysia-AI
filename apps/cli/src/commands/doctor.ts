@@ -19,11 +19,13 @@ import {
 import {
   type ElysiaRootConfig,
   formatValidationIssues,
+  inspectOwnerOnlyFilePermissions,
   isStrictSecretModeEnabled,
   readErrnoCode,
   resolveConfigSecrets,
   resolveDefaultSecretsPath,
   SecretStore,
+  tightenOwnerOnlyFilePermissions,
   validateConfigDocument,
 } from '@elysia-ai/kernel'
 import { DEFAULT_WEBUI_AUTH_RELATIVE_PATH } from '@elysia-ai/webui'
@@ -108,12 +110,6 @@ const DECIMAL_RADIX = 10
 const UTF8_ENCODING = 'utf8'
 const ENOENT_ERRNO = 'ENOENT'
 const WINDOWS_PLATFORM = 'win32'
-const POSIX_GROUP_OTHER_MASK = 0o077
-const POSIX_OWNER_ONLY_MODE = 0o600
-const POSIX_MODE_MASK = 0o777
-const POSIX_MODE_OCTAL_WIDTH = 4
-const OCTAL_PAD_CHAR = '0'
-const OCTAL_RADIX = 8
 const DATA_DIR_NAME = 'data'
 const PROBE_RANDOM_BYTES = 6
 const JSON_INDENT_SPACES = 2
@@ -299,24 +295,18 @@ async function checkConfigAndSecrets(
 
 async function inspectSingleSecretFileMode(
   filePath: string,
+  platform: NodeJS.Platform,
   shouldFixPerms: boolean,
-): Promise<{ readonly status: 'missing' | 'ok' | 'fixed' | 'loose'; readonly modeOctal?: string }> {
-  let stats: Awaited<ReturnType<typeof fs.stat>>
-  try {
-    stats = await fs.stat(filePath)
-  } catch (error: unknown) {
-    if (readErrnoCode(error) === ENOENT_ERRNO) return { status: 'missing' }
-    throw error
+): Promise<{ readonly status: 'missing' | 'ok' | 'fixed' | 'loose'; readonly detail?: string }> {
+  const inspection = await inspectOwnerOnlyFilePermissions(filePath, { platform })
+  if (inspection.status !== 'loose') {
+    return { status: inspection.status, detail: inspection.detail }
   }
-  if ((stats.mode & POSIX_GROUP_OTHER_MASK) === 0) return { status: 'ok' }
-  const modeOctal = (stats.mode & POSIX_MODE_MASK)
-    .toString(OCTAL_RADIX)
-    .padStart(POSIX_MODE_OCTAL_WIDTH, OCTAL_PAD_CHAR)
   if (shouldFixPerms) {
-    await fs.chmod(filePath, POSIX_OWNER_ONLY_MODE)
-    return { status: 'fixed', modeOctal }
+    await tightenOwnerOnlyFilePermissions(filePath, { platform })
+    return { status: 'fixed', detail: inspection.detail }
   }
-  return { status: 'loose', modeOctal }
+  return { status: 'loose', detail: inspection.detail }
 }
 
 async function checkSecretFilePermissions(
@@ -325,23 +315,14 @@ async function checkSecretFilePermissions(
   platform: NodeJS.Platform,
   shouldFixPerms: boolean,
 ): Promise<DoctorCheckItem> {
-  if (platform === WINDOWS_PLATFORM) {
-    return {
-      id: CHECK_ID_PERMS,
-      title: '密钥与鉴权文件权限',
-      severity: DoctorSeverity.PASS,
-      detail: 'Windows 平台由 NTFS ACL 控制权限，跳过 POSIX 0600 位检查',
-    }
-  }
-
   const targets = [secretsPath, path.join(rootDir, DEFAULT_WEBUI_AUTH_RELATIVE_PATH)]
   const looseFiles: string[] = []
   const fixedFiles: string[] = []
 
   for (const targetPath of targets) {
-    const inspection = await inspectSingleSecretFileMode(targetPath, shouldFixPerms)
+    const inspection = await inspectSingleSecretFileMode(targetPath, platform, shouldFixPerms)
     if (inspection.status === 'loose') {
-      looseFiles.push(`${targetPath} (mode=${inspection.modeOctal ?? 'unknown'})`)
+      looseFiles.push(`${targetPath} (${inspection.detail ?? 'overly broad'})`)
     } else if (inspection.status === 'fixed') {
       fixedFiles.push(targetPath)
     }
@@ -353,16 +334,21 @@ async function checkSecretFilePermissions(
       title: '密钥与鉴权文件权限',
       severity: DoctorSeverity.WARN,
       detail: `敏感文件权限过宽：${looseFiles.join(', ')}`,
-      suggestion: '请执行 `elysia doctor --fix-perms` 或 `chmod 600` 收紧文件权限。',
+      suggestion:
+        platform === WINDOWS_PLATFORM
+          ? '请执行 `elysia doctor --fix-perms` 或使用 `icacls /inheritance:r` 收紧为仅当前用户与 SYSTEM 可访问。'
+          : '请执行 `elysia doctor --fix-perms` 或 `chmod 600` 收紧文件权限。',
     }
   }
 
-  const fixedNote = fixedFiles.length > 0 ? `（已自动收紧至 0600：${fixedFiles.join(', ')}）` : ''
+  const baselineLabel =
+    platform === WINDOWS_PLATFORM ? '仅当前用户与 SYSTEM 可访问（NTFS ACL）' : '0600 安全基线'
+  const fixedNote = fixedFiles.length > 0 ? `（已自动收紧：${fixedFiles.join(', ')}）` : ''
   return {
     id: CHECK_ID_PERMS,
     title: '密钥与鉴权文件权限',
     severity: DoctorSeverity.PASS,
-    detail: `密钥与鉴权文件权限符合 0600 安全基线${fixedNote}`,
+    detail: `密钥与鉴权文件权限符合${baselineLabel}${fixedNote}`,
   }
 }
 

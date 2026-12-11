@@ -1,4 +1,4 @@
-import { chmod, readFile, stat } from 'node:fs/promises'
+import { readFile } from 'node:fs/promises'
 import path from 'node:path'
 import {
   applyEdits,
@@ -13,6 +13,10 @@ import { ElysiaError, ErrorDomain } from '../errors.ts'
 import { isSensitiveFieldName, scrubInlineCredentials } from '../logging/redactor.ts'
 import type { SecretRedactor } from '../logging/types.ts'
 import { isPlainRecord } from './diff-tier.ts'
+import {
+  inspectOwnerOnlyFilePermissions,
+  tightenOwnerOnlyFilePermissions,
+} from './file-permissions.ts'
 import {
   buildLineStartOffsets,
   DEFAULT_CONFIG_FILE_PATH,
@@ -38,8 +42,6 @@ export const DEFAULT_SECRETS_RELATIVE_PATH: readonly string[] = ['data', 'secret
 
 const SECRETS_STORE_VERSION = 1
 const SECRETS_FILE_MODE_OWNER_ONLY = 0o600
-const POSIX_GROUP_OTHER_MASK = 0o077
-const WIN32_PLATFORM = 'win32'
 const PRODUCTION_NODE_ENV = 'production'
 const FILE_ENCODING = 'utf8'
 const ENOENT_ERRNO = 'ENOENT'
@@ -392,20 +394,19 @@ export class SecretStore {
       JSON_INDENT_SPACES,
     )}\n`
     await atomicWriteFile(this.#filePath, serialized, this.#atomicOptions)
-    if (this.#platform !== WIN32_PLATFORM) {
-      await chmod(this.#filePath, SECRETS_FILE_MODE_OWNER_ONLY)
-    }
+    await tightenOwnerOnlyFilePermissions(this.#filePath, { platform: this.#platform })
   }
 
   async #enforcePosixPermissions(): Promise<void> {
-    if (this.#platform === WIN32_PLATFORM) return
-    const fileStats = await stat(this.#filePath)
-    if ((fileStats.mode & POSIX_GROUP_OTHER_MASK) === 0) return
+    const inspection = await inspectOwnerOnlyFilePermissions(this.#filePath, {
+      platform: this.#platform,
+    })
+    if (inspection.status !== 'loose') return
 
     this.#onPermissionWarning?.(
-      `Secrets file "${this.#filePath}" has overly broad permissions; tightening to 0600`,
+      `Secrets file "${this.#filePath}" has overly broad permissions (${inspection.detail}); tightening to owner-only`,
     )
-    await chmod(this.#filePath, SECRETS_FILE_MODE_OWNER_ONLY)
+    await tightenOwnerOnlyFilePermissions(this.#filePath, { platform: this.#platform })
   }
 }
 
