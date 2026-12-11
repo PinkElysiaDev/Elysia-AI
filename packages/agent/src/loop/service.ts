@@ -1397,6 +1397,7 @@ export class AgentService extends Service implements AgentServiceApi {
       workspaceRoot: this.options.workspaceRoot,
       isAutoApproveLowRiskReadOnly: this.options.isAutoApproveLowRiskReadOnly,
       checkSkillGate,
+      redactor: this.options.redactor,
       spillToolOutput: (context) => spillOversizedToolResult(spillStore, context),
     })
     approvalBroker.setDefaultEditedArgsValidator((request) =>

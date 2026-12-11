@@ -2,9 +2,11 @@ import { ApprovalStatus } from '@elysia-ai/database'
 import {
   type Context,
   collectEventCallbacks,
+  createSecretRedactor,
   ElysiaError,
   ErrorDomain,
   isPlainRecord,
+  type SecretRedactor,
 } from '@elysia-ai/kernel'
 import { z } from 'zod'
 import { ContentBlockType } from '../llm/types.ts'
@@ -254,6 +256,8 @@ export interface FiveGateToolPipelineOptions {
   readonly sandboxPolicy?: SandboxPolicy
   /** Optional OS sandbox backend verified fail-closed before G4 when sandbox mode is active. */
   readonly sandboxBackend?: SandboxBackend
+  /** Secret redactor applied before spill persistence and after G5 post-execute hooks. */
+  readonly redactor?: SecretRedactor
 }
 
 /**
@@ -727,6 +731,31 @@ function annotateEditedApprovalResult(
  * - **G4**: `tools/execute` waterfall + unswallowable `AbortSignal` fuse + per-tool timeout + optional output Spill callback
  * - **G5**: `tools/post-execute` waterfall + strict model-order batch aggregation and commit hook
  */
+function redactToolExecutionResult(
+  result: ToolExecutionResult,
+  redactor: SecretRedactor,
+): ToolExecutionResult {
+  const redactedContent = Object.freeze(
+    result.content.map((block) => {
+      if (block.type === ContentBlockType.TEXT) {
+        const scrubbed = redactor.redactString(block.text)
+        return scrubbed === block.text ? block : Object.freeze({ ...block, text: scrubbed })
+      }
+      return block
+    }),
+  )
+  const rawRedactedMetadata =
+    result.metadata !== undefined ? redactor.redactValue(result.metadata) : undefined
+  const redactedMetadata = isPlainRecord(rawRedactedMetadata)
+    ? Object.freeze({ ...rawRedactedMetadata })
+    : undefined
+  return Object.freeze({
+    ...result,
+    content: redactedContent,
+    ...(redactedMetadata !== undefined ? { metadata: redactedMetadata } : {}),
+  })
+}
+
 export class FiveGateToolPipeline {
   private readonly ctx: Context
   private readonly registry: ToolRegistry
@@ -740,6 +769,7 @@ export class FiveGateToolPipeline {
   private readonly isAutoApproveLowRiskReadOnly: boolean
   private readonly checkSkillGate: SkillGateValidator | undefined
   private readonly spillToolOutput: ToolOutputSpillHandler | undefined
+  private readonly redactor: SecretRedactor
 
   /**
    * Construct a {@link FiveGateToolPipeline}.
@@ -765,6 +795,7 @@ export class FiveGateToolPipeline {
     this.isAutoApproveLowRiskReadOnly = options?.isAutoApproveLowRiskReadOnly ?? true
     this.checkSkillGate = options?.checkSkillGate
     this.spillToolOutput = options?.spillToolOutput
+    this.redactor = options?.redactor ?? createSecretRedactor()
   }
 
   /** Effective normalized sandbox policy enforced by this pipeline. */
@@ -1682,14 +1713,17 @@ export class FiveGateToolPipeline {
     const startedAt = performance.now()
     const rawResult = await this.runGate4Execute(entry, execution, turnSignal)
     const annotatedResult = annotateEditedApprovalResult(rawResult, approvalAudit)
-    const spilledResult = await this.applyOptionalSpill(execution, annotatedResult, turnSignal)
+    // Mandatory redaction BEFORE spill guarantees raw secrets never hit disk under data/spills/.
+    const preSpillRedacted = redactToolExecutionResult(annotatedResult, this.redactor)
+    const spilledResult = await this.applyOptionalSpill(execution, preSpillRedacted, turnSignal)
     const durationMs = Math.max(0, Math.round(performance.now() - startedAt))
-    const finalResult = await this.runGate5PostExecute(
+    const postHookResult = await this.runGate5PostExecute(
       execution,
       spilledResult,
       durationMs,
       turnSignal,
     )
+    const finalResult = redactToolExecutionResult(postHookResult, this.redactor)
     return Object.freeze({
       toolCallId: call.toolCallId,
       toolName: call.toolName,

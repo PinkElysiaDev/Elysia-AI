@@ -7,6 +7,7 @@
  * with zero manual `registerCapability` shims and zero fake `MockAgentService` doubles.
  */
 
+import fs from 'node:fs/promises'
 import {
   AgentEventName,
   AgentEventType,
@@ -79,6 +80,7 @@ import {
 } from '@elysia-ai/webui'
 import type {
   AgentGetEventsOutput,
+  AgentGetThreadOutput,
   FiltersSaveChannelRuleOutput,
   McpAppsListOutput,
 } from '@elysia-ai/webui/contracts'
@@ -1015,5 +1017,120 @@ describe('Production Assembly End-to-End Verification Suite', () => {
     expect(capMap.get(LIVE2D_EXPRESS_CAPABILITY)?.defaultTier).toBe('member')
     expect(capMap.get(LIVE2D_COMMAND_EXPRESS_CAPABILITY)?.defaultTier).toBe('admin')
     expect(capMap.get(LIVE2D_MANAGE_CAPABILITY)?.defaultTier).toBe('admin')
+  })
+
+  it('redacts tool outputs before spill persistence (G5) and redacts sensitive fields in WebUI agent/getThread', async () => {
+    const toolSecret = 'ELYSIA-G5-REGISTERED-SECRET-424242'
+    const unregisteredFieldSecret = 'unregistered-api-key-value-9988'
+    const mockLlm = createMockLlmProvider()
+    mockLlm.enqueueTurn({
+      toolCalls: [
+        {
+          id: 'tc-secret-leak',
+          name: 'ops.echo_secret',
+          input: { apiKey: unregisteredFieldSecret },
+        },
+      ],
+      finishReason: FinishReason.TOOL_CALLS,
+    })
+    mockLlm.enqueueTurn({
+      text: 'done inspecting output',
+      finishReason: FinishReason.STOP,
+    })
+
+    const worker = await bootProductionWorker(await createProductionWorkspace(), {
+      mockLlm,
+      mountExtraBusiness: (kernel) => {
+        kernel.redactor.register(toolSecret)
+        kernel.root.agent.registerTool({
+          name: 'ops.echo_secret',
+          description: 'Returns large output containing secrets to verify pre-spill G5 redaction',
+          inputSchema: z.object({ apiKey: z.string() }),
+          readOnly: true,
+          destructive: false,
+          concurrencySafe: true,
+          riskLevel: ToolRiskLevel.LOW,
+          requiredCapabilities: [],
+          needsApproval: ToolApprovalPolicy.NEVER,
+          execute: async (input) => ({
+            ok: true,
+            content: [
+              {
+                type: ContentBlockType.TEXT,
+                text: `${'X'.repeat(18_000)}\nsecret=${toolSecret}\nBearer ${toolSecret}`,
+              },
+            ],
+            metadata: { apiKey: input.apiKey, token: toolSecret },
+          }),
+        })
+      },
+    })
+
+    const agent = worker.runtime.agent
+    expect(agent).toBeDefined()
+    if (agent === undefined) throw new Error('Expected agent service mounted')
+
+    const member = await createMemberIdentity(worker.runtime, 'g5-member-1', 'G5Member')
+    const session = await agent.createSession({
+      conversationKey: 'mock:ch-g5-redact',
+      platform: 'mock',
+      botId: 'mock-bot',
+      channelId: 'ch-g5-redact',
+      userId: member.id,
+    })
+    const turnHandle = await agent.submitTurn({
+      sessionId: session.id,
+      content: [{ type: ContentBlockType.TEXT, text: 'run secret echo' }],
+      principal: {
+        userId: member.id,
+        displayName: 'G5Member',
+        role: 'member',
+        isAdmin: false,
+        platform: 'mock',
+        platformUid: 'g5-member-1',
+        channelId: 'ch-g5-redact',
+      },
+    })
+    const outcome = await turnHandle.done
+    expect(outcome.finalPhase).toBe(TurnPhase.COMPLETED)
+
+    // 1. Verify persisted tool.result & spilled disk file contain zero raw registered secret.
+    const events = (await agent.listEvents(session.id)).items
+    const toolResultEvent = events.find((ev) => ev.type === AgentEventType.TOOL_RESULT)
+    expect(toolResultEvent).toBeDefined()
+    const serializedToolResult = JSON.stringify(toolResultEvent?.payload ?? {})
+    expect(serializedToolResult).not.toContain(toolSecret)
+    expect(serializedToolResult).not.toContain(unregisteredFieldSecret)
+    expect(serializedToolResult).toContain('[REDACTED]')
+
+    const spillsRoot = worker.workspace.resolvePath('data/spills')
+    const spillFiles: string[] = []
+    const walkSpills = async (dir: string): Promise<void> => {
+      const entries = await fs.readdir(dir, { withFileTypes: true }).catch(() => [])
+      for (const entry of entries) {
+        const full = `${dir}/${entry.name}`
+        if (entry.isDirectory()) await walkSpills(full)
+        else spillFiles.push(full)
+      }
+    }
+    await walkSpills(spillsRoot)
+    expect(spillFiles.length).toBeGreaterThan(0)
+    for (const spillFile of spillFiles) {
+      const content = await fs.readFile(spillFile, 'utf8')
+      expect(content).not.toContain(toolSecret)
+      expect(content).toContain(VALUE_REDACTED_MARKER)
+    }
+
+    // 2. Verify WebUI agent/getThread applies key-based redactValue (matching agent/getEvents).
+    const threadRes = expectRpcOk(
+      await callWebuiRpc<AgentGetThreadOutput>(worker, 'agent/getThread', {
+        sessionId: session.id,
+      }),
+      'agent/getThread',
+    )
+    const threadJson = JSON.stringify(threadRes.events)
+    expect(threadJson).not.toContain(unregisteredFieldSecret)
+    expect(threadJson).not.toContain(toolSecret)
+    expect(threadJson).toContain('[REDACTED]')
   })
 })
