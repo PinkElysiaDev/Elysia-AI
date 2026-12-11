@@ -19,7 +19,10 @@ import {
   computeContentHash,
   type Disposable,
   ElysiaError,
+  ElysiaRootConfigSchema,
+  type EntryRuntimeRecord,
   ErrorDomain,
+  FiberStatus,
   isPlainRecord,
   isSecretConfigPath,
   isSensitiveFieldName,
@@ -36,29 +39,34 @@ import {
 } from '@elysia-ai/kernel'
 import { z } from 'zod'
 import { RpcAccessLevel } from '../contracts/rpc.ts'
-import type {
-  ControlPlaneChannelRule,
-  ControlPlaneConfigRevision,
-  ControlPlaneFilterValidationIssue,
-  ControlPlanePluginDryRunResult,
-  ControlPlaneRedactedPatchItem,
-  ControlPlaneRuleScopeType,
-  FilterAst,
-  FilterEvalInput,
-  FilterExplainNode,
-  FilterExplainResponse,
-  FilterField,
+import {
+  type ControlPlaneChannelRule,
+  type ControlPlaneConfigRevision,
+  type ControlPlaneFilterValidationIssue,
+  type ControlPlanePluginDryRunResult,
+  type ControlPlaneRedactedPatchItem,
+  type ControlPlaneRuleScopeType,
+  type FilterAst,
+  type FilterEvalInput,
+  type FilterExplainNode,
+  type FilterExplainResponse,
+  type FilterField,
+  WebuiErrorCode,
 } from '../contracts/types.ts'
 import {
   createServiceUnavailableError,
+  createWebuiError,
+  isPathInsideDirectory,
   probeOptionalService,
   requireOptionalService,
+  WebuiHttpStatus,
 } from '../webui-errors.ts'
 import { registerPermissionsRpcRoutes } from './permissions.ts'
 import {
   addScopedTargetValidationIssue,
   type BuiltinRpcRegistrationDeps,
   ChannelRuleOutputSchema,
+  ConfigMaskedOutputSchema,
   ConfigValidationIssueOutputSchema,
   EmptyInputSchema,
   EntryRecordOutputSchema,
@@ -73,6 +81,8 @@ import {
 
 const DEFAULT_REVISIONS_LIMIT = 30
 const MAX_REVISIONS_LIMIT = 200
+const MAX_RETRY_FAILED_ENTRIES = 500
+const CONFIG_SCHEMA_VERSION = '1'
 const BACKUP_FILE_PREFIX = 'elysia.config.'
 const BACKUP_FILE_SUFFIX = '.json'
 const LEGACY_BACKUP_FILE_SUFFIX = '.bak'
@@ -131,13 +141,10 @@ const PREDICATE_OPS_REQUIRING_FIELD: ReadonlySet<string> = new Set([
 const NUMERIC_COMPARE_OPS: ReadonlySet<string> = new Set(['gt', 'gte', 'lt', 'lte'])
 const STRING_MATCH_OPS: ReadonlySet<string> = new Set(['starts_with', 'contains', 'glob', 'regex'])
 
-const ConfigMaskedOutputSchema = z
+const ConfigGetSchemasOutputSchema = z
   .object({
-    rev: z.number().int().min(1),
-    snapshotHash: z.string(),
-    rawJsonc: z.string(),
-    data: z.record(z.string(), z.unknown()),
-    secretKeys: z.array(z.string()),
+    rootSchema: z.record(z.string(), z.unknown()),
+    schemaVersion: z.string(),
   })
   .strict()
 
@@ -222,6 +229,29 @@ const ConfigRevisionsOutputSchema = z
   })
   .strict()
 
+const ConfigRollbackInputSchema = z
+  .object({
+    expectedRev: z.number().int().min(1),
+    backupFilename: z.string().min(MIN_NON_EMPTY_LENGTH).optional(),
+    targetRev: z.number().int().min(1).optional(),
+    targetSnapshotHash: z.string().min(MIN_NON_EMPTY_LENGTH).optional(),
+    summary: z.string().min(MIN_NON_EMPTY_LENGTH).optional(),
+  })
+  .strict()
+  .refine(
+    (input) =>
+      input.backupFilename !== undefined ||
+      input.targetRev !== undefined ||
+      input.targetSnapshotHash !== undefined,
+    {
+      message: 'One of backupFilename, targetRev, or targetSnapshotHash must be provided',
+    },
+  )
+
+const ConfigRollbackOutputSchema = ConfigPatchOutputSchema.extend({
+  restoredFrom: z.string(),
+}).strict()
+
 const SecretsListKeysOutputSchema = z.object({ keys: z.array(z.string()) }).strict()
 
 const SecretsSetKeyInputSchema = z
@@ -255,6 +285,28 @@ const PluginsToggleOutputSchema = z
 const PluginsReloadInputSchema = z.object({ id: z.string().min(MIN_NON_EMPTY_LENGTH) }).strict()
 
 const PluginsReloadOutputSchema = z.object({ record: EntryRecordOutputSchema }).strict()
+
+const PluginsRetryFailedInputSchema = z
+  .object({
+    id: z.string().min(MIN_NON_EMPTY_LENGTH).optional(),
+  })
+  .strict()
+  .prefault({})
+
+const PluginsRetryFailedOutputSchema = z
+  .object({
+    attempted: z.array(z.string()),
+    succeeded: z.array(EntryRecordOutputSchema),
+    failed: z.array(
+      z
+        .object({
+          id: z.string(),
+          message: z.string(),
+        })
+        .strict(),
+    ),
+  })
+  .strict()
 
 const FiltersExplainInputSchema = z
   .object({
@@ -1490,6 +1542,166 @@ function validateFilterAstOffline(
   return { valid: true, ast: parsed.data, nodeCount: inspectState.count, issues: [] }
 }
 
+let cachedRootConfigJsonSchema: Readonly<Record<string, unknown>> | null = null
+
+function getCachedRootConfigJsonSchema(): Readonly<Record<string, unknown>> {
+  if (cachedRootConfigJsonSchema === null) {
+    cachedRootConfigJsonSchema = z.toJSONSchema(ElysiaRootConfigSchema, {
+      unrepresentable: 'any',
+    }) as Readonly<Record<string, unknown>>
+  }
+  return cachedRootConfigJsonSchema
+}
+
+async function readConfinedBackupFile(
+  backupDir: string,
+  filename: string,
+): Promise<{ readonly restoredFrom: string; readonly rawJsonc: string }> {
+  const isUnsafeName =
+    filename !== path.basename(filename) ||
+    filename.includes('/') ||
+    filename.includes('\\') ||
+    !isBackupRevisionFilename(filename)
+  if (isUnsafeName) {
+    throw createWebuiError({
+      code: WebuiErrorCode.RPC_INVALID_INPUT,
+      message: `Invalid config backup filename "${filename}"`,
+      httpStatus: WebuiHttpStatus.BAD_REQUEST,
+      details: { backupFilename: filename },
+    })
+  }
+  const candidatePath = path.resolve(backupDir, filename)
+  if (!isPathInsideDirectory(candidatePath, backupDir)) {
+    throw createWebuiError({
+      code: WebuiErrorCode.RPC_INVALID_INPUT,
+      message: `Config backup path "${filename}" escapes backup directory`,
+      httpStatus: WebuiHttpStatus.BAD_REQUEST,
+      details: { backupFilename: filename },
+    })
+  }
+  try {
+    const rawJsonc = await readFile(candidatePath, 'utf8')
+    return { restoredFrom: filename, rawJsonc }
+  } catch {
+    throw createWebuiError({
+      code: WebuiErrorCode.NOT_FOUND,
+      message: `Config backup "${filename}" was not found`,
+      httpStatus: WebuiHttpStatus.NOT_FOUND,
+      details: { backupFilename: filename },
+    })
+  }
+}
+
+async function findLocalBackupByHash(
+  backupDir: string,
+  targetHash: string,
+): Promise<{ readonly restoredFrom: string; readonly rawJsonc: string } | null> {
+  let names: string[]
+  try {
+    names = (await readdir(backupDir)).filter(isBackupRevisionFilename).sort().reverse()
+  } catch {
+    return null
+  }
+  for (const filename of names) {
+    const fullPath = path.resolve(backupDir, filename)
+    if (!isPathInsideDirectory(fullPath, backupDir)) continue
+    try {
+      const rawJsonc = await readFile(fullPath, 'utf8')
+      if (computeContentHash(rawJsonc) === targetHash) {
+        return { restoredFrom: filename, rawJsonc }
+      }
+    } catch {
+      // Skip unreadable candidate backup file and continue searching.
+    }
+  }
+  return null
+}
+
+async function resolveRollbackTargetBackup(
+  deps: BuiltinRpcRegistrationDeps,
+  input: z.infer<typeof ConfigRollbackInputSchema>,
+): Promise<{ readonly restoredFrom: string; readonly rawJsonc: string }> {
+  if (deps.backupDir === undefined) {
+    throw createWebuiError({
+      code: WebuiErrorCode.NOT_FOUND,
+      message: 'No local config backup directory is configured for rollback',
+      httpStatus: WebuiHttpStatus.NOT_FOUND,
+    })
+  }
+  if (input.backupFilename !== undefined) {
+    return readConfinedBackupFile(deps.backupDir, input.backupFilename)
+  }
+  if (input.targetSnapshotHash !== undefined) {
+    const matched = await findLocalBackupByHash(deps.backupDir, input.targetSnapshotHash)
+    if (matched !== null) return matched
+    throw createWebuiError({
+      code: WebuiErrorCode.NOT_FOUND,
+      message: `No local config backup matched snapshotHash "${input.targetSnapshotHash}"`,
+      httpStatus: WebuiHttpStatus.NOT_FOUND,
+      details: { targetSnapshotHash: input.targetSnapshotHash },
+    })
+  }
+  const targetRev = input.targetRev
+  if (targetRev !== undefined) {
+    const optionalDb = probeOptionalService<OptionalDbForRevisionsLike>(deps.ctx, 'db')
+    if (optionalDb !== undefined) {
+      try {
+        const dbRevisions = await queryDbConfigRevisions(optionalDb, MAX_REVISIONS_LIMIT)
+        const dbMatch = dbRevisions.find((row) => row.rev === targetRev)
+        if (dbMatch !== undefined && dbMatch.snapshotHash.length > 0) {
+          const matched = await findLocalBackupByHash(deps.backupDir, dbMatch.snapshotHash)
+          if (matched !== null) return matched
+        }
+      } catch {
+        // Fall through to local backup revision index when DB lookup is unavailable.
+      }
+    }
+    const localRevisions = await listLocalBackupRevisions(deps.backupDir, MAX_REVISIONS_LIMIT)
+    const localMatch = localRevisions.find((item) => item.rev === targetRev)
+    if (localMatch !== undefined) {
+      return readConfinedBackupFile(deps.backupDir, localMatch.summary)
+    }
+  }
+  throw createWebuiError({
+    code: WebuiErrorCode.NOT_FOUND,
+    message: `Config backup for targetRev ${String(targetRev ?? 'unknown')} was not found`,
+    httpStatus: WebuiHttpStatus.NOT_FOUND,
+    details: { targetRev },
+  })
+}
+
+async function executeConfigPatch(
+  deps: BuiltinRpcRegistrationDeps,
+  input: z.infer<typeof ConfigPatchInputSchema>,
+  actor: string,
+  forceDryRun: boolean,
+): Promise<z.infer<typeof ConfigPatchOutputSchema>> {
+  const effectiveDryRun = forceDryRun ? true : input.dryRun
+  try {
+    if ('rawJsonc' in input) {
+      return await applyRawJsoncPatch(deps, { ...input, dryRun: effectiveDryRun }, actor)
+    }
+    assertNoMaskedSecretEdits(input.edits, deps.ctx.config.getMaskedSnapshot().data)
+    const outcome = await deps.ctx.config.patch({
+      expectedRev: input.expectedRev,
+      actor,
+      summary: input.summary,
+      edits: input.edits,
+      dryRun: effectiveDryRun,
+      allowThreeWayMerge: input.allowThreeWayMerge,
+    })
+    return {
+      ...outcome,
+      changedPointers: [...outcome.changedPointers],
+      affectedEntryIds: [...outcome.affectedEntryIds],
+      redactedPatch: [...outcome.redactedPatch],
+    }
+  } catch (error: unknown) {
+    if (error instanceof StaleWriteError) throw enrichStaleWriteError(error, deps)
+    throw error
+  }
+}
+
 function registerConfigReadRpcs(deps: BuiltinRpcRegistrationDeps): readonly Disposable[] {
   return [
     deps.registerRpc({
@@ -1512,6 +1724,18 @@ function registerConfigReadRpcs(deps: BuiltinRpcRegistrationDeps): readonly Disp
     }),
     deps.registerRpc({
       namespace: 'config',
+      method: 'getSchemas',
+      summary: 'Export Zod v4 JSON Schema for elysia.config.json validation and form rendering',
+      access: RpcAccessLevel.OBSERVER,
+      input: EmptyInputSchema,
+      output: ConfigGetSchemasOutputSchema,
+      handler: () => ({
+        rootSchema: { ...getCachedRootConfigJsonSchema() },
+        schemaVersion: CONFIG_SCHEMA_VERSION,
+      }),
+    }),
+    deps.registerRpc({
+      namespace: 'config',
       method: 'validate',
       summary: 'Validate raw JSONC text without mutating disk or live runtime state',
       access: RpcAccessLevel.OBSERVER,
@@ -1521,6 +1745,17 @@ function registerConfigReadRpcs(deps: BuiltinRpcRegistrationDeps): readonly Disp
         const result = deps.ctx.config.validate(input.rawJsonc)
         return { ok: result.ok, issues: [...result.issues] }
       },
+    }),
+    deps.registerRpc({
+      namespace: 'config',
+      method: 'previewPatch',
+      summary:
+        'Dry-run preview L0/L1/L2 reload impact for config edits or rawJsonc without writing',
+      access: RpcAccessLevel.OBSERVER,
+      input: ConfigPatchInputSchema,
+      output: ConfigPatchOutputSchema,
+      handler: (input, rpcCtx) =>
+        executeConfigPatch(deps, input, `webui:${rpcCtx.principal.username}`, true),
     }),
   ]
 }
@@ -1534,26 +1769,56 @@ function registerConfigPatchRpc(deps: BuiltinRpcRegistrationDeps): Disposable {
     access: RpcAccessLevel.OWNER,
     input: ConfigPatchInputSchema,
     output: ConfigPatchOutputSchema,
+    handler: (input, rpcCtx) =>
+      executeConfigPatch(deps, input, `webui:${rpcCtx.principal.username}`, false),
+  })
+}
+
+function registerConfigRollbackRpc(deps: BuiltinRpcRegistrationDeps): Disposable {
+  return deps.registerRpc({
+    namespace: 'config',
+    method: 'rollback',
+    summary: 'Atomically restore elysia.config.json from a verified local backup snapshot',
+    access: RpcAccessLevel.OWNER,
+    input: ConfigRollbackInputSchema,
+    output: ConfigRollbackOutputSchema,
     handler: async (input, rpcCtx) => {
+      const target = await resolveRollbackTargetBackup(deps, input)
       const actor = `webui:${rpcCtx.principal.username}`
+      const summary = input.summary ?? `Rollback configuration to ${target.restoredFrom}`
       try {
-        if ('rawJsonc' in input) {
-          return await applyRawJsoncPatch(deps, input, actor)
+        if (typeof deps.ctx.config.replaceRawJsonc === 'function') {
+          const outcome = await deps.ctx.config.replaceRawJsonc({
+            expectedRev: input.expectedRev,
+            rawJsonc: target.rawJsonc,
+            actor,
+            summary,
+          })
+          return {
+            ...outcome,
+            changedPointers: [...outcome.changedPointers],
+            affectedEntryIds: [...outcome.affectedEntryIds],
+            redactedPatch: [...outcome.redactedPatch],
+            restoredFrom: target.restoredFrom,
+          }
         }
-        assertNoMaskedSecretEdits(input.edits, deps.ctx.config.getMaskedSnapshot().data)
+        const maskedSnapshot = deps.ctx.config.getMaskedSnapshot()
+        const edits = buildFallbackDiffEdits(
+          parseJsoncDocument(maskedSnapshot.rawJsonc, DEFAULT_CONFIG_FILENAME),
+          parseJsoncDocument(target.rawJsonc, DEFAULT_CONFIG_FILENAME),
+        )
         const outcome = await deps.ctx.config.patch({
           expectedRev: input.expectedRev,
           actor,
-          summary: input.summary,
-          edits: input.edits,
-          dryRun: input.dryRun,
-          allowThreeWayMerge: input.allowThreeWayMerge,
+          summary,
+          edits,
         })
         return {
           ...outcome,
           changedPointers: [...outcome.changedPointers],
           affectedEntryIds: [...outcome.affectedEntryIds],
           redactedPatch: [...outcome.redactedPatch],
+          restoredFrom: target.restoredFrom,
         }
       } catch (error: unknown) {
         if (error instanceof StaleWriteError) throw enrichStaleWriteError(error, deps)
@@ -1654,6 +1919,56 @@ function registerPluginControlRpcs(deps: BuiltinRpcRegistrationDeps): readonly D
       input: PluginsReloadInputSchema,
       output: PluginsReloadOutputSchema,
       handler: async (input) => ({ record: await deps.ctx.loader.reloadEntry(input.id) }),
+    }),
+    deps.registerRpc({
+      namespace: 'plugins',
+      method: 'retryFailed',
+      summary: 'Retry a specific entry or all entries currently in FAILED fiber status',
+      access: RpcAccessLevel.OWNER,
+      input: PluginsRetryFailedInputSchema,
+      output: PluginsRetryFailedOutputSchema,
+      handler: async (input) => {
+        let targetIds: string[]
+        if (input.id !== undefined) {
+          if (deps.ctx.loader.getEntryStatus(input.id) === undefined) {
+            throw createWebuiError({
+              code: WebuiErrorCode.NOT_FOUND,
+              message: `Plugin entry "${input.id}" was not found`,
+              httpStatus: WebuiHttpStatus.NOT_FOUND,
+              details: { id: input.id },
+            })
+          }
+          targetIds = [input.id]
+        } else {
+          const failedPage = deps.ctx.loader.listEntries({
+            status: FiberStatus.FAILED,
+            limit: MAX_RETRY_FAILED_ENTRIES,
+          })
+          targetIds = failedPage.items.map((entry) => entry.id)
+        }
+
+        const succeeded: EntryRuntimeRecord[] = []
+        const failed: Array<{ readonly id: string; readonly message: string }> = []
+        for (const entryId of targetIds) {
+          try {
+            const reloaded = await deps.ctx.loader.reloadEntry(entryId)
+            if (reloaded.status === FiberStatus.FAILED) {
+              failed.push({
+                id: entryId,
+                message: reloaded.diagnostic?.message ?? 'Entry remained in failed status',
+              })
+            } else {
+              succeeded.push(reloaded)
+            }
+          } catch (error: unknown) {
+            failed.push({
+              id: entryId,
+              message: error instanceof Error ? error.message : String(error),
+            })
+          }
+        }
+        return { attempted: targetIds, succeeded, failed }
+      },
     }),
   ]
 }
@@ -1866,6 +2181,7 @@ export function registerConfigRpcRoutes(deps: BuiltinRpcRegistrationDeps): reado
     ...registerConfigReadRpcs(deps),
     registerConfigPatchRpc(deps),
     registerConfigRevisionsRpc(deps),
+    registerConfigRollbackRpc(deps),
     ...registerSecretsRpcs(deps),
     ...registerPluginControlRpcs(deps),
     ...registerFilterRpcs(deps),

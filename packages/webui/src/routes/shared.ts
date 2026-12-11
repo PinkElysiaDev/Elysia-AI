@@ -260,6 +260,17 @@ export const ConfigValidationIssueOutputSchema = z
   })
   .strict()
 
+/** Shared Zod v4 output schema for a secret-masked configuration snapshot. */
+export const ConfigMaskedOutputSchema = z
+  .object({
+    rev: z.number().int().min(1),
+    snapshotHash: z.string(),
+    rawJsonc: z.string(),
+    data: z.record(z.string(), z.unknown()),
+    secretKeys: z.array(z.string()),
+  })
+  .strict()
+
 /** Shared Zod v4 output schema for hot-reload classification tiers. */
 export const HotReloadLevelOutputSchema = z.enum([
   HotReloadLevel.L0_HOT_READ,

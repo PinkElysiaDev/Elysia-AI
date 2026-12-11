@@ -205,6 +205,103 @@ export interface DiagnosticsPluginsOutput {
   readonly nextCursor: string | null
 }
 
+/** Input payload for `diagnostics/fibers`. */
+export interface DiagnosticsFibersInput {
+  readonly group?: string
+  readonly status?: ControlPlaneFiberStatus
+}
+
+/** Lifecycle status breakdown counters returned by `diagnostics/fibers`. */
+export interface DiagnosticsFiberCounts {
+  readonly total: number
+  readonly active: number
+  readonly pending: number
+  readonly loading: number
+  readonly failed: number
+  readonly unloading: number
+  readonly disposed: number
+}
+
+/** Output payload for `diagnostics/fibers`. */
+export interface DiagnosticsFibersOutput {
+  readonly items: readonly ControlPlaneEntryRecord[]
+  readonly counts: DiagnosticsFiberCounts
+}
+
+/** Single entry missing-dependency or startup failure record returned by `diagnostics/missingDeps`. */
+export interface DiagnosticsMissingDepItem {
+  readonly entryId: string
+  readonly plugin: string
+  readonly group?: string
+  readonly status: ControlPlaneFiberStatus
+  readonly missingServices: readonly string[]
+  readonly code?: string
+  readonly message?: string
+  readonly occurredAt?: number
+}
+
+/** Output payload for `diagnostics/missingDeps`. */
+export interface DiagnosticsMissingDepsOutput {
+  readonly items: readonly DiagnosticsMissingDepItem[]
+  readonly missingServiceNames: readonly string[]
+}
+
+/** Input payload for `diagnostics/exportBundle`. */
+export interface DiagnosticsExportBundleInput {
+  readonly logLimit?: number
+}
+
+/** Secret-redacted diagnostics bundle exported by `diagnostics/exportBundle`. */
+export interface DiagnosticsExportBundleOutput {
+  readonly generatedAt: number
+  readonly health: ControlPlaneHealthSnapshot
+  readonly config: ControlPlaneMaskedConfigSnapshot
+  readonly plugins: readonly ControlPlaneEntryRecord[]
+  readonly missingDeps: readonly DiagnosticsMissingDepItem[]
+  readonly recentLogs: readonly ControlPlaneLogEntry[]
+}
+
+/** Output payload for `config/getSchemas`. */
+export interface ConfigGetSchemasOutput {
+  readonly rootSchema: Readonly<Record<string, unknown>>
+  readonly schemaVersion: string
+}
+
+/** Input payload for `config/previewPatch` (always executed with `dryRun: true`). */
+export type ConfigPreviewPatchInput = ConfigPatchInput
+
+/** Input payload for `config/rollback` targeting a local backup filename, snapshot hash, or revision number. */
+export interface ConfigRollbackInput {
+  readonly expectedRev: number
+  readonly backupFilename?: string
+  readonly targetRev?: number
+  readonly targetSnapshotHash?: string
+  readonly summary?: string
+}
+
+/** Output payload for `config/rollback`. */
+export interface ConfigRollbackOutput extends ControlPlaneConfigPatchResult {
+  readonly restoredFrom: string
+}
+
+/** Input payload for `plugins/retryFailed`. */
+export interface PluginsRetryFailedInput {
+  readonly id?: string
+}
+
+/** Single failure outcome inside `plugins/retryFailed`. */
+export interface PluginsRetryFailedFailure {
+  readonly id: string
+  readonly message: string
+}
+
+/** Output payload for `plugins/retryFailed`. */
+export interface PluginsRetryFailedOutput {
+  readonly attempted: readonly string[]
+  readonly succeeded: readonly ControlPlaneEntryRecord[]
+  readonly failed: readonly PluginsRetryFailedFailure[]
+}
+
 /** Input payload for `config.validate`. */
 export interface ConfigValidateInput {
   readonly rawJsonc: string
@@ -752,13 +849,33 @@ export interface BuiltinRpcContractMap {
     readonly input: DiagnosticsPluginsInput
     readonly output: DiagnosticsPluginsOutput
   }
+  readonly 'diagnostics/fibers': {
+    readonly input: DiagnosticsFibersInput
+    readonly output: DiagnosticsFibersOutput
+  }
+  readonly 'diagnostics/missingDeps': {
+    readonly input: EmptyRpcInput
+    readonly output: DiagnosticsMissingDepsOutput
+  }
+  readonly 'diagnostics/exportBundle': {
+    readonly input: DiagnosticsExportBundleInput
+    readonly output: DiagnosticsExportBundleOutput
+  }
   readonly 'config/getMasked': {
     readonly input: EmptyRpcInput
     readonly output: ControlPlaneMaskedConfigSnapshot
   }
+  readonly 'config/getSchemas': {
+    readonly input: EmptyRpcInput
+    readonly output: ConfigGetSchemasOutput
+  }
   readonly 'config/validate': {
     readonly input: ConfigValidateInput
     readonly output: ConfigValidateOutput
+  }
+  readonly 'config/previewPatch': {
+    readonly input: ConfigPreviewPatchInput
+    readonly output: ControlPlaneConfigPatchResult
   }
   readonly 'config/patch': {
     readonly input: ConfigPatchInput
@@ -767,6 +884,10 @@ export interface BuiltinRpcContractMap {
   readonly 'config/revisions': {
     readonly input: ConfigRevisionsInput
     readonly output: ConfigRevisionsOutput
+  }
+  readonly 'config/rollback': {
+    readonly input: ConfigRollbackInput
+    readonly output: ConfigRollbackOutput
   }
   readonly 'secrets/listKeys': {
     readonly input: EmptyRpcInput
@@ -787,6 +908,10 @@ export interface BuiltinRpcContractMap {
   readonly 'plugins/reload': {
     readonly input: PluginsReloadInput
     readonly output: PluginsReloadOutput
+  }
+  readonly 'plugins/retryFailed': {
+    readonly input: PluginsRetryFailedInput
+    readonly output: PluginsRetryFailedOutput
   }
   readonly 'filters/explain': {
     readonly input: FiltersExplainInput

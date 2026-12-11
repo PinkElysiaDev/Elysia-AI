@@ -1587,6 +1587,9 @@ describe('WebUI control-plane RPCs (Phase 6 C33)', () => {
         },
       ],
       ['system/requestL2Restart', { reason: 'observer cannot restart' }],
+      ['diagnostics/exportBundle', { logLimit: 10 }],
+      ['config/rollback', { expectedRev: 1, backupFilename: 'elysia.config.2026.json' }],
+      ['plugins/retryFailed', {}],
     ]
 
     for (const [methodPath, payload] of ownerOnlyCalls) {
@@ -1682,5 +1685,177 @@ describe('WebUI control-plane RPCs (Phase 6 C33)', () => {
     } finally {
       disposeThrowRpc()
     }
+  })
+
+  it('W1-H2: serves diagnostics/{fibers,missingDeps,exportBundle}, config/{getSchemas,previewPatch,rollback}, and plugins/retryFailed', async () => {
+    const harness = await createControlPlaneHarness()
+
+    // 1. config/getSchemas returns valid JSON Schema for ElysiaRootConfigSchema
+    const schemasRes = await harness.callRpc<{
+      readonly rootSchema: Readonly<Record<string, unknown>>
+      readonly schemaVersion: string
+    }>('config/getSchemas', {}, harness.observerCookie)
+    expect(schemasRes.status).toBe(HTTP_OK)
+    expect(schemasRes.body.schemaVersion).toBe('1')
+    expect(schemasRes.body.rootSchema.type).toBe('object')
+    expect(schemasRes.body.rootSchema.properties).toBeDefined()
+
+    // 2. config/previewPatch previews edits & rawJsonc without mutating live rev or disk
+    const initialMasked = await harness.callRpc<{
+      readonly rev: number
+      readonly rawJsonc: string
+      readonly data: { readonly runtime: { readonly defaultLocale: string } }
+    }>('config/getMasked', {}, harness.observerCookie)
+    expect(initialMasked.status).toBe(HTTP_OK)
+
+    const previewRes = await harness.callRpc<{
+      readonly rev: number
+      readonly level: string
+      readonly changedPointers: readonly string[]
+    }>(
+      'config/previewPatch',
+      {
+        expectedRev: initialMasked.body.rev,
+        summary: 'observer dry-run preview',
+        edits: [{ path: ['runtime', 'defaultLocale'], value: 'en-US' }],
+      },
+      harness.observerCookie,
+    )
+    expect(previewRes.status).toBe(HTTP_OK)
+    expect(previewRes.body.changedPointers).toContain('/runtime/defaultLocale')
+    expect(harness.kernel.root.config.getSnapshot().rev).toBe(initialMasked.body.rev)
+    expect(harness.kernel.root.config.getSnapshot().data.runtime.defaultLocale).toBe('zh-CN')
+
+    // 3. Apply a real config patch (which writes a rolling backup), then rollback to previous backup
+    const patchRes = await harness.callRpc<{ readonly rev: number }>('config/patch', {
+      expectedRev: initialMasked.body.rev,
+      summary: 'change locale before rollback',
+      edits: [{ path: ['runtime', 'defaultLocale'], value: 'ja-JP' }],
+    })
+    expect(patchRes.status).toBe(HTTP_OK)
+    expect(harness.kernel.root.config.getSnapshot().data.runtime.defaultLocale).toBe('ja-JP')
+
+    const revisionsRes = await harness.callRpc<{
+      readonly items: ReadonlyArray<{
+        readonly rev: number
+        readonly summary: string
+        readonly snapshotHash: string
+      }>
+      readonly source: string
+    }>('config/revisions', { limit: 10 }, harness.observerCookie)
+    expect(revisionsRes.status).toBe(HTTP_OK)
+    expect(revisionsRes.body.source).toBe('backup')
+    expect(revisionsRes.body.items.length).toBeGreaterThanOrEqual(1)
+    const backupFilename = revisionsRes.body.items[0]?.summary ?? ''
+
+    // Reject path traversal in backupFilename with 400
+    const badRollback = await harness.callRpc<RpcErrorEnvelope>('config/rollback', {
+      expectedRev: patchRes.body.rev,
+      backupFilename: '../secrets.json',
+    })
+    expect(badRollback.status).toBe(HTTP_BAD_REQUEST)
+
+    // Rollback atomically restores zh-CN and bumps rev
+    const rollbackRes = await harness.callRpc<{
+      readonly rev: number
+      readonly restoredFrom: string
+    }>('config/rollback', {
+      expectedRev: patchRes.body.rev,
+      backupFilename,
+    })
+    expect(rollbackRes.status).toBe(HTTP_OK)
+    expect(rollbackRes.body.restoredFrom).toBe(backupFilename)
+    expect(rollbackRes.body.rev).toBe(patchRes.body.rev + 1)
+    expect(harness.kernel.root.config.getSnapshot().data.runtime.defaultLocale).toBe('zh-CN')
+
+    // 4. diagnostics/fibers, diagnostics/missingDeps, and plugins/retryFailed with a real failing/recoverable local plugin
+    const togglePluginPath = path.join(harness.rootDir, 'recoverable-plugin.mjs')
+    await writeFile(
+      togglePluginPath,
+      'let attempts = 0\nexport default { name: "recoverable-test", apply() { attempts += 1; if (attempts === 1) throw new Error("boom-initial-load") } }\n',
+      'utf8',
+    )
+    const pendingPluginPath = path.join(harness.rootDir, 'pending-dep-plugin.mjs')
+    await writeFile(
+      pendingPluginPath,
+      'export default { name: "pending-dep-test", inject: ["nonexistentService"], apply() {} }\n',
+      'utf8',
+    )
+    await harness.kernel.root.loader.reconcile([
+      {
+        id: 'recoverable-entry',
+        plugin: './recoverable-plugin.mjs',
+        group: 'diag-test',
+        enabled: true,
+        config: {},
+      },
+      {
+        id: 'pending-dep-entry',
+        plugin: './pending-dep-plugin.mjs',
+        group: 'diag-test',
+        enabled: true,
+        config: {},
+      },
+    ])
+
+    const fibersRes = await harness.callRpc<{
+      readonly items: ReadonlyArray<{ readonly id: string; readonly status: string }>
+      readonly counts: {
+        readonly total: number
+        readonly failed: number
+        readonly pending: number
+      }
+    }>('diagnostics/fibers', { group: 'diag-test' }, harness.observerCookie)
+    expect(fibersRes.status).toBe(HTTP_OK)
+    expect(fibersRes.body.counts.total).toBe(2)
+    expect(fibersRes.body.counts.failed).toBe(1)
+    expect(fibersRes.body.counts.pending).toBe(1)
+
+    const missingDepsRes = await harness.callRpc<{
+      readonly items: ReadonlyArray<{
+        readonly entryId: string
+        readonly status: string
+        readonly missingServices: readonly string[]
+      }>
+      readonly missingServiceNames: readonly string[]
+    }>('diagnostics/missingDeps', {}, harness.observerCookie)
+    expect(missingDepsRes.status).toBe(HTTP_OK)
+    expect(missingDepsRes.body.items.map((item) => item.entryId)).toEqual(
+      expect.arrayContaining(['recoverable-entry', 'pending-dep-entry']),
+    )
+
+    // 5. diagnostics/exportBundle returns full redacted snapshot with zero secret plaintext
+    const bundleRes = await harness.callRpc<{
+      readonly generatedAt: number
+      readonly health: { readonly status: string }
+      readonly config: { readonly rawJsonc: string; readonly secretKeys: readonly string[] }
+      readonly plugins: readonly unknown[]
+      readonly missingDeps: readonly unknown[]
+      readonly recentLogs: readonly unknown[]
+    }>('diagnostics/exportBundle', { logLimit: 50 })
+    expect(bundleRes.status).toBe(HTTP_OK)
+    expect(bundleRes.body.generatedAt).toBeGreaterThan(0)
+    expect(bundleRes.body.config.secretKeys).toContain(ADMIN_SECRET_KEY)
+    const serializedBundle = JSON.stringify(bundleRes.body)
+    expect(serializedBundle).not.toContain(ADMIN_SECRET_VALUE)
+    expect(serializedBundle).not.toContain(INLINE_HOOK_SECRET_VALUE)
+
+    // 6. plugins/retryFailed rejects unknown ID with 404, then revives failed entry to ACTIVE
+    const unknownRetry = await harness.callRpc<RpcErrorEnvelope>('plugins/retryFailed', {
+      id: 'does-not-exist',
+    })
+    expect(unknownRetry.status).toBe(404)
+
+    const retryRes = await harness.callRpc<{
+      readonly attempted: readonly string[]
+      readonly succeeded: ReadonlyArray<{ readonly id: string; readonly status: string }>
+      readonly failed: ReadonlyArray<{ readonly id: string; readonly message: string }>
+    }>('plugins/retryFailed', {})
+    expect(retryRes.status).toBe(HTTP_OK)
+    expect(retryRes.body.attempted).toEqual(['recoverable-entry'])
+    expect(retryRes.body.succeeded).toHaveLength(1)
+    expect(retryRes.body.succeeded[0]?.id).toBe('recoverable-entry')
+    expect(retryRes.body.succeeded[0]?.status).toBe('active')
+    expect(retryRes.body.failed).toEqual([])
   })
 })
