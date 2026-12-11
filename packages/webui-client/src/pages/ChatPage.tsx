@@ -35,6 +35,7 @@ const EMPTY_STREAMING_DRAFTS: readonly StreamingAgentDraft[] = []
 const PERSISTED_TERMINAL_TYPES: ReadonlySet<string> = new Set([
   'assistant.message',
   'turn.end',
+  'turn.completed',
   'turn.error',
   'turn.aborted',
 ])
@@ -345,6 +346,11 @@ function AgentTimeline(props: {
       PERSISTED_TERMINAL_TYPES.has(record.type)
     ) {
       settledTurnIds.add(record.turnId)
+    }
+  }
+  for (const liveEvent of props.liveEvents) {
+    if (typeof liveEvent.turnId === 'string' && PERSISTED_TERMINAL_TYPES.has(liveEvent.type)) {
+      settledTurnIds.add(liveEvent.turnId)
     }
   }
   const dedupedLiveEvents = props.liveEvents.filter(

@@ -18,6 +18,7 @@ const SIDEBAR_STORAGE_KEY = 'elysia:ui:sidebarCollapsed'
 const DRAFT_CLEARING_EVENT_TYPES: ReadonlySet<string> = new Set([
   'assistant.message',
   'turn.end',
+  'turn.completed',
   'turn.error',
   'turn.aborted',
 ])

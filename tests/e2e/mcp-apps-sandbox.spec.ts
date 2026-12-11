@@ -49,6 +49,8 @@ interface SandboxProbeReport {
   readonly unauthorizedRpcErrorCode: number | null
   readonly credentialProbeErrorCode: number | null
   readonly unauthorizedMethodErrorCode: number | null
+  readonly externalFetchOutcome: string
+  readonly cspViolatedDirectives: readonly string[]
 }
 
 interface ManagedMcpSandboxServer {
@@ -101,6 +103,22 @@ function probeLocalStorage() {
   }
 }
 
+const cspViolations = []
+window.addEventListener('securitypolicyviolation', (ev) => {
+  cspViolations.push(String(ev.effectiveDirective || ev.violatedDirective || 'unknown'))
+})
+
+async function probeExternalNetwork() {
+  try {
+    await fetch('https://example.com/elysia-csp-probe')
+    return 'leaked'
+  } catch (err) {
+    // Yield briefly so Chromium delivers the async securitypolicyviolation event before snapshot.
+    await new Promise((resolve) => setTimeout(resolve, 60))
+    return err instanceof Error ? err.name : 'BlockedError'
+  }
+}
+
 function sendBridgeRequest(port, request) {
   return new Promise((resolve) => {
     const handler = (event) => {
@@ -148,6 +166,8 @@ window.addEventListener('message', async (event) => {
     params: {},
   })
 
+  const externalFetchOutcome = await probeExternalNetwork()
+
   const report = {
     origin: window.origin,
     parentDocOutcome: probeParentDoc(),
@@ -160,6 +180,8 @@ window.addEventListener('message', async (event) => {
     unauthorizedRpcErrorCode: unauthorizedRpcResp.error?.code ?? null,
     credentialProbeErrorCode: credentialResp.error?.code ?? null,
     unauthorizedMethodErrorCode: unauthorizedMethodResp.error?.code ?? null,
+    externalFetchOutcome,
+    cspViolatedDirectives: cspViolations,
   }
   reportEl.textContent = JSON.stringify(report)
   statusEl.textContent = 'done'
@@ -294,11 +316,18 @@ test.describe('MCP Apps Browser Sandbox Isolation (Mode B ESM)', () => {
   }) => {
     server = await startMcpSandboxServer()
 
-    // Verify Mode B static ESM CSP carries zero 'unsafe-inline'.
+    // Verify Mode B static ESM CSP carries zero 'unsafe-inline' and blocks all outbound network (connect-src 'none').
     const appDocResponse = await fetch(`${server.baseUrl}/apps/${DEMO_PLUGIN_ID}/index.html`)
     expect(appDocResponse.status).toBe(HTTP_STATUS_OK)
     const cspHeader = appDocResponse.headers.get('content-security-policy') ?? ''
     expect(cspHeader).not.toContain('unsafe-inline')
+    expect(cspHeader).toContain("connect-src 'none'")
+
+    let interceptedExternalRequests = 0
+    await page.route('https://example.com/**', async (route) => {
+      interceptedExternalRequests += 1
+      await route.abort()
+    })
 
     await signInAndOpenExtensions(page, server)
 
@@ -328,6 +357,9 @@ test.describe('MCP Apps Browser Sandbox Isolation (Mode B ESM)', () => {
     expect(report.unauthorizedRpcErrorCode).toBe(JSONRPC_FORBIDDEN_CODE)
     expect(report.credentialProbeErrorCode).toBe(JSONRPC_FORBIDDEN_CODE)
     expect(report.unauthorizedMethodErrorCode).toBe(JSONRPC_FORBIDDEN_CODE)
+    expect(report.externalFetchOutcome).not.toBe('leaked')
+    expect(report.cspViolatedDirectives.some((d) => d.includes('connect-src'))).toBe(true)
+    expect(interceptedExternalRequests).toBe(0)
     await expect(page.getByText(/沙箱安全拦截/)).toBeVisible()
   })
 })

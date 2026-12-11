@@ -55,6 +55,7 @@ const MAX_MEMORY_CONFIDENCE = 1
 const WEBUI_PLATFORM_ID = 'webui'
 const WEBUI_BOT_ID = 'control-plane'
 const WEBUI_CHANNEL_ID = 'console'
+const WEBUI_OWNER_ADMIN_LEVEL = 100
 const PENDING_APPROVAL_STATUS = 'pending'
 const APPROVED_APPROVAL_STATUS = 'approved'
 const REJECTED_APPROVAL_STATUS = 'rejected'
@@ -633,6 +634,36 @@ function registerApprovalsResolveRpc(deps: BuiltinRpcRegistrationDeps): Disposab
   })
 }
 
+interface OptionalIdentityServiceLike {
+  resolveOrCreateAccount?(input: {
+    readonly platform: string
+    readonly platformUid: string
+    readonly displayName: string
+    readonly isBot?: boolean
+  }): Promise<{ readonly id: string; readonly level: number }>
+  setUserLevel?(userId: string, level: number): Promise<void>
+}
+
+async function resolveWebuiOwnerUserId(
+  ctx: Context,
+  principal: { readonly id: string; readonly username: string },
+): Promise<string> {
+  const identity = probeOptionalService<OptionalIdentityServiceLike>(ctx, 'identity')
+  if (identity === undefined || typeof identity.resolveOrCreateAccount !== 'function') {
+    return principal.id
+  }
+  const account = await identity.resolveOrCreateAccount({
+    platform: WEBUI_PLATFORM_ID,
+    platformUid: principal.id,
+    displayName: principal.username,
+    isBot: false,
+  })
+  if (account.level < WEBUI_OWNER_ADMIN_LEVEL && typeof identity.setUserLevel === 'function') {
+    await identity.setUserLevel(account.id, WEBUI_OWNER_ADMIN_LEVEL)
+  }
+  return account.id
+}
+
 function registerAgentSubmitMessageRpc(deps: BuiltinRpcRegistrationDeps): Disposable {
   return deps.registerRpc({
     namespace: 'agent',
@@ -644,6 +675,7 @@ function registerAgentSubmitMessageRpc(deps: BuiltinRpcRegistrationDeps): Dispos
     output: AgentSubmitMessageOutputSchema,
     handler: async (input, rpcCtx) => {
       const agent = requireOptionalService<OptionalAgentServiceLike>(deps.ctx, 'agent')
+      const resolvedUserId = await resolveWebuiOwnerUserId(deps.ctx, rpcCtx.principal)
       const sessionId =
         input.sessionId ??
         (
@@ -652,7 +684,7 @@ function registerAgentSubmitMessageRpc(deps: BuiltinRpcRegistrationDeps): Dispos
             platform: WEBUI_PLATFORM_ID,
             botId: WEBUI_BOT_ID,
             channelId: WEBUI_CHANNEL_ID,
-            ownerUserId: rpcCtx.principal.id,
+            ownerUserId: resolvedUserId,
             modelId: input.modelId,
           })
         ).id
@@ -660,7 +692,7 @@ function registerAgentSubmitMessageRpc(deps: BuiltinRpcRegistrationDeps): Dispos
         sessionId,
         content: [{ type: 'text', text: input.text }],
         principal: {
-          userId: rpcCtx.principal.id,
+          userId: resolvedUserId,
           displayName: rpcCtx.principal.username,
           role: rpcCtx.principal.role,
           isAdmin: true,

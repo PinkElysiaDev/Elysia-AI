@@ -1,7 +1,21 @@
+import {
+  ContentBlockType,
+  FinishReason,
+  type LlmStreamChunk,
+  ToolApprovalPolicy,
+  ToolRiskLevel,
+} from '@elysia-ai/agent'
 import { startWorkerBootstrap, type WorkerRuntimeHandle } from '@elysia-ai/cli'
-import { LogLevel } from '@elysia-ai/kernel'
+import { LogLevel, RootChildGroup } from '@elysia-ai/kernel'
+import {
+  createLiveStudioServiceClass,
+  type LiveStudioService,
+  OverlayViewKind,
+} from '@elysia-ai/plugin-live-studio'
+import { createLive2dPlugin, type Live2dService } from '@elysia-ai/plugin-live2d'
 import { createTempWorkspace, type TempWorkspace } from '@elysia-ai/test-utils'
 import { expect, type Page, test, type WebSocketRoute } from '@playwright/test'
+import { z } from 'zod'
 
 const CONFIG_FILENAME = 'elysia.config.json'
 const LOOPBACK_HOST = '127.0.0.1'
@@ -14,7 +28,7 @@ const INITIAL_SQLITE_URL = 'file:./data/e2e-webui.db'
 const FIFTY_RULE_COUNT = 50
 const MIDDLE_RULE_INDEX = 24
 const MIDDLE_RULE_TYPED_SUFFIX = '-live-focus'
-const PERSISTED_GUILD_SCOPE_ID = 'guild_e2e_50'
+const PERSISTED_GUILD_SCOPE_ID = 'onebot:guild_e2e_50'
 const PERSISTED_PLUGIN_ID = 'e2e-jukebox'
 const REDOS_MALICIOUS_PATTERN = '(a+)+$'
 const REDOS_ATTACK_INPUT = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaa!'
@@ -22,6 +36,9 @@ const MAX_REDOS_RESPONSE_MS = 1_000
 const UNSAVED_DRAFT_DB_URL = 'file:./data/unsaved-browser-draft.db'
 const WS_SIMULATED_RESTART_CODE = 1012
 const WS_SIMULATED_RESTART_REASON = 'Simulated control-plane WS reset'
+const E2E_MOCK_MODEL_ID = 'e2e/mock-stream-model'
+const E2E_APPROVAL_TOOL_NAME = 'e2e.deploy_release'
+const STREAM_DELTA_PAUSE_MS = 120
 const SILENT_LOG_DESTINATION = {
   write(): void {},
 }
@@ -60,6 +77,9 @@ function buildWorkerConfigJson(): string {
       host: LOOPBACK_HOST,
       port: DEFAULT_CONFIG_PORT,
       auth: { mode: 'both', adminToken: E2E_ADMIN_TOKEN },
+    },
+    agent: {
+      defaultModel: E2E_MOCK_MODEL_ID,
     },
     entries: [],
   }
@@ -274,5 +294,207 @@ test.describe('WebUI Studio Playwright E2E (E2E-01 ~ E2E-03)', () => {
     expect(windowMetrics.sentinel).toBe('alive')
     expect(windowMetrics.navigationEntries).toBe(1)
     await expect(dbUrlInput).toHaveValue(UNSAVED_DRAFT_DB_URL)
+  })
+
+  test('E2E-04: streams live agent.turnDelta in ChatPage and resolves a real Approval end-to-end', async ({
+    page,
+  }) => {
+    server = await startLiveWebuiServer()
+    const executedReleases: string[] = []
+    let llmCallIndex = 0
+
+    server.runtime.kernel.root.llm.registerProvider({
+      id: 'e2e',
+      displayName: 'E2E Scripted Streaming LLM',
+      listModels: () => [
+        {
+          id: E2E_MOCK_MODEL_ID,
+          providerId: 'e2e',
+          displayName: 'E2E Stream Model',
+          capabilities: {
+            contextWindow: 32_000,
+            maxOutputTokens: 1_024,
+            supportsVision: false,
+            supportsTools: true,
+            supportsThinking: true,
+            supportsPromptCache: false,
+          },
+        },
+      ],
+      stream: async function* (): AsyncIterable<LlmStreamChunk> {
+        llmCallIndex += 1
+        if (llmCallIndex === 1) {
+          yield { type: 'block_start', index: 0, blockType: 'thinking' }
+          yield { type: 'thinking_delta', index: 0, thinking: '正在检查发布版本并申请审批…' }
+          await new Promise((resolve) => setTimeout(resolve, STREAM_DELTA_PAUSE_MS))
+          yield { type: 'block_stop', index: 0 }
+          yield {
+            type: 'block_start',
+            index: 1,
+            blockType: 'tool_use',
+            toolUseId: 'tc-e2e-deploy-1',
+            toolName: E2E_APPROVAL_TOOL_NAME,
+          }
+          yield {
+            type: 'tool_input_delta',
+            index: 1,
+            partialJson: JSON.stringify({ version: 'v2.4.0' }),
+          }
+          yield { type: 'block_stop', index: 1 }
+          yield { type: 'message_stop', finishReason: FinishReason.TOOL_USE }
+          return
+        }
+        yield { type: 'block_start', index: 0, blockType: 'text' }
+        yield { type: 'text_delta', index: 0, text: '部署 ' }
+        await new Promise((resolve) => setTimeout(resolve, STREAM_DELTA_PAUSE_MS))
+        yield { type: 'text_delta', index: 0, text: 'v2.4.0 已通过审批并完成！' }
+        yield { type: 'block_stop', index: 0 }
+        yield { type: 'message_stop', finishReason: FinishReason.STOP }
+      },
+    })
+
+    server.runtime.agent?.registerTool({
+      name: E2E_APPROVAL_TOOL_NAME,
+      description: 'High-risk E2E deployment tool requiring explicit WebUI approval',
+      inputSchema: z.object({ version: z.string() }),
+      readOnly: false,
+      destructive: true,
+      concurrencySafe: false,
+      riskLevel: ToolRiskLevel.HIGH,
+      requiredCapabilities: [],
+      needsApproval: ToolApprovalPolicy.ALWAYS,
+      execute: async (input) => {
+        executedReleases.push(input.version)
+        return {
+          ok: true,
+          content: [{ type: ContentBlockType.TEXT, text: `deployed:${input.version}` }],
+        }
+      },
+    })
+
+    await signInWorkbench(page, server.baseUrl)
+    await page.getByRole('button', { name: '对话与审批' }).click()
+
+    await page.getByLabel('对话输入框').fill('请部署 v2.4.0 版本')
+    await page.getByRole('button', { name: '发送' }).click()
+
+    // Approval card renders live in the ChatPage approval center with countdown badge
+    await expect(page.getByText('跨端同步审批中心 (1 项待裁决)')).toBeVisible()
+    const approvalCard = page.locator('[data-testid^="approval-card-"]').first()
+    await expect(approvalCard).toContainText(E2E_APPROVAL_TOOL_NAME)
+    await expect(approvalCard).toContainText('v2.4.0')
+    expect(executedReleases).toHaveLength(0)
+
+    await approvalCard.getByRole('button', { name: '批准' }).click()
+
+    // Tool executes and final streaming response renders in timeline
+    await expect(page.getByText('部署 v2.4.0 已通过审批并完成！')).toBeVisible()
+    expect(executedReleases).toEqual(['v2.4.0'])
+    await expect(page.getByText('跨端同步审批中心')).toHaveCount(0)
+
+    // Reload and verify persisted assistant message remains visible in session thread
+    await page.reload({ waitUntil: 'domcontentloaded' })
+    await expect(page.getByTestId('ws-status-indicator')).toContainText('connected')
+    await page.getByRole('button', { name: '对话与审批' }).click()
+    await page.getByRole('button', { name: /^webui:cfg_admin_token:/ }).click()
+    await expect(page.getByText('部署 v2.4.0 已通过审批并完成！')).toBeVisible()
+  })
+
+  test('E2E-05: performs full 4-dimension MemoryPage CRUD, privacy filtering, and reload persistence', async ({
+    page,
+  }) => {
+    server = await startLiveWebuiServer()
+    await signInWorkbench(page, server.baseUrl)
+    await page.getByRole('button', { name: '记忆浏览器' }).click()
+
+    // Create a private user-scoped preference memory
+    await page.getByTestId('memory-create-button').click()
+    const editorDialog = page.getByTestId('memory-editor-dialog')
+    await expect(editorDialog).toBeVisible()
+    await editorDialog.getByLabel('记忆维度', { exact: true }).selectOption('user')
+    await editorDialog.getByLabel('记忆命名空间 ID', { exact: true }).fill('u-e2e-42')
+    await editorDialog.getByLabel('记忆分类', { exact: true }).selectOption('preference')
+    await editorDialog.getByLabel('记忆可见性', { exact: true }).selectOption('private')
+    await editorDialog.getByLabel('记忆标题', { exact: true }).fill('喜欢抹茶拿铁')
+    await editorDialog.getByLabel('记忆正文', { exact: true }).fill('用户偏好无糖冰抹茶拿铁')
+    await editorDialog.getByTestId('memory-save-button').click()
+
+    await expect(page.getByText('喜欢抹茶拿铁')).toBeVisible()
+    await expect(page.getByText('user:u-e2e-42')).toBeVisible()
+
+    // Privacy filter hides and restores private memory accurately
+    await page.getByLabel('包含私密记忆').uncheck()
+    await expect(page.getByText('喜欢抹茶拿铁')).toHaveCount(0)
+    await page.getByLabel('包含私密记忆').check()
+    await expect(page.getByText('喜欢抹茶拿铁')).toBeVisible()
+
+    // Edit memory title and verify persistence across reload + tab filter
+    await page.getByLabel('编辑记忆 喜欢抹茶拿铁').click()
+    await page.getByLabel('记忆标题').fill('喜欢宇治抹茶')
+    await page.getByTestId('memory-save-button').click()
+    await expect(page.getByText('喜欢宇治抹茶')).toBeVisible()
+
+    await page.reload({ waitUntil: 'domcontentloaded' })
+    await expect(page.getByTestId('ws-status-indicator')).toContainText('connected')
+    await page.getByRole('button', { name: '记忆浏览器' }).click()
+    await page.getByRole('tab', { name: '用户 (user)' }).click()
+    await expect(page.getByText('喜欢宇治抹茶')).toBeVisible()
+
+    // Delete memory via ConfirmDialog and confirm empty state
+    await page.getByLabel('删除记忆 喜欢宇治抹茶').click()
+    await page.getByRole('button', { name: '确认删除' }).click()
+    await expect(page.getByText('喜欢宇治抹茶')).toHaveCount(0)
+  })
+
+  test('E2E-06: renders OBS /overlay/live2d WebGL canvas and streams live lip-sync and subtitles over WS', async ({
+    page,
+  }) => {
+    server = await startLiveWebuiServer()
+    const kernel = server.runtime.kernel
+    await kernel.mountRootChild(
+      RootChildGroup.BUSINESS,
+      createLive2dPlugin({ rootDir: server.workspace.rootDir }),
+      { standaloneEnabled: false, token: 'e2e-live2d-internal-token' },
+    )
+    await kernel.mountRootChild(
+      RootChildGroup.BUSINESS,
+      createLiveStudioServiceClass({ danmakuPacingMs: 0 }),
+    )
+
+    const live2d = kernel.root.get('live2d', true) as Live2dService
+    const liveStudio = kernel.root.get('liveStudio', true) as LiveStudioService
+    const issued = await liveStudio.issueOverlayToken({
+      label: 'E2E OBS Live2D Overlay',
+      views: [OverlayViewKind.LIVE2D],
+    })
+
+    const pageErrors: string[] = []
+    page.on('pageerror', (err) => pageErrors.push(err.message))
+
+    await page.goto(
+      `${server.baseUrl}/overlay/live2d?token=${encodeURIComponent(issued.rawToken)}`,
+      {
+        waitUntil: 'domcontentloaded',
+      },
+    )
+
+    const canvas = page.locator('#live2d-canvas')
+    await expect(canvas).toBeVisible()
+    const box = await canvas.boundingBox()
+    expect(box?.width ?? 0).toBeGreaterThan(0)
+    expect(box?.height ?? 0).toBeGreaterThan(0)
+    await expect(page.locator('#backend-badge')).toHaveText('webgl-preview')
+
+    // Wait for overlay WebSocket to connect, then push live lip-sync + subtitle frames
+    await expect
+      .poll(() => liveStudio.getRuntimeStats().connectedOverlays, { timeout: 5_000 })
+      .toBeGreaterThanOrEqual(1)
+
+    live2d.sendLipSync(0.85)
+    await live2d.showDisplay({ text: 'Live2D WebGL 实时联调成功！', durationMs: 10_000 })
+
+    await expect(page.locator('#mouth-value')).toHaveText('85%')
+    await expect(page.locator('#subtitle')).toHaveText('Live2D WebGL 实时联调成功！')
+    expect(pageErrors).toEqual([])
   })
 })
