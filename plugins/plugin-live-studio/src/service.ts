@@ -113,6 +113,7 @@ const DEFAULT_GUEST_ROLE = 'guest'
 const DEFAULT_LIVE_PRINCIPAL_NAME = '直播间观众'
 const LIVE_AUDIENCE_PLATFORM = 'live-studio'
 const LIVE_AUDIENCE_UID_PREFIX = 'audience:'
+const SYNTHETIC_BOT_ID_PREFIX = 'live-studio:'
 const MAX_MEMORY_RECALL_VIEWERS = 5
 const DEFAULT_MEMORY_RECALL_QUERY = 'live room audience'
 const SERVICE_KEY_IDENTITY = 'identity'
@@ -384,6 +385,7 @@ export class LiveStudioService extends Service implements LiveStudioServiceApi {
   private readonly liveRoomBySessionId = new Map<string, string>()
   private readonly botIdByRoomId = new Map<string, string>()
   private readonly delegatedFusionTargets = new Map<string, Disposable>()
+  private readonly warnedSyntheticBotRooms = new Set<string>()
 
   private isAiPaused = false
   private isServiceActive = false
@@ -391,6 +393,7 @@ export class LiveStudioService extends Service implements LiveStudioServiceApi {
   private disposeAgentAddon: Disposable | null = null
   private disposeWebuiAddon: Disposable | null = null
   private disposeAudioAddon: Disposable | null = null
+  private disposeLive2dAddon: Disposable | null = null
 
   /**
    * Construct a {@link LiveStudioService} bound to a Cordis {@link Context}.
@@ -410,7 +413,11 @@ export class LiveStudioService extends Service implements LiveStudioServiceApi {
     const scheduler = deps.scheduler
     this.now = deps.now ?? (scheduler !== undefined ? () => scheduler.now() : () => Date.now())
 
-    this.overlayServer = new OverlayServer({ db: ctx.db, now: this.now })
+    this.overlayServer = new OverlayServer({
+      db: ctx.db,
+      now: this.now,
+      readLive2dAsset: (routePath) => this.readLive2dWebglAsset(routePath),
+    })
     this.instantRules = new InstantRuleEngine({
       now: this.now,
       onWarning: (message, details) =>
@@ -463,6 +470,7 @@ export class LiveStudioService extends Service implements LiveStudioServiceApi {
           self.overlayServer.closeAll()
           self.liveRoomBySessionId.clear()
           self.botIdByRoomId.clear()
+          self.warnedSyntheticBotRooms.clear()
         }
 
         const offInbound = self.mountPipelineAndExactListeners()
@@ -837,8 +845,20 @@ export class LiveStudioService extends Service implements LiveStudioServiceApi {
     const agent = this.probeOptional<AgentServiceApi>(SERVICE_KEY_AGENT)
     if (agent === undefined) return
 
-    const effectiveBotId =
+    let effectiveBotId =
       batch.botId.length > 0 ? batch.botId : (this.resolveBotIdForRoom(batch.roomId) ?? '')
+    if (effectiveBotId.length === 0) {
+      effectiveBotId = `${SYNTHETIC_BOT_ID_PREFIX}${batch.roomId}`
+      if (!this.warnedSyntheticBotRooms.has(batch.roomId)) {
+        this.warnedSyntheticBotRooms.add(batch.roomId)
+        this.serviceCtx
+          .logger(LOGGER_SCOPE)
+          .warn(
+            { roomId: batch.roomId, syntheticBotId: effectiveBotId },
+            'adapter-bililive botId unavailable for live room; falling back to synthetic botId',
+          )
+      }
+    }
     const resolvedBatch: LiveEventBatch =
       effectiveBotId === batch.botId ? batch : Object.freeze({ ...batch, botId: effectiveBotId })
 
@@ -976,6 +996,7 @@ export class LiveStudioService extends Service implements LiveStudioServiceApi {
     this.syncAgentAddon()
     this.syncWebuiAddon()
     this.syncAudioAddon()
+    this.syncLive2dAddon()
     this.syncBililiveDelegation()
     this.syncJukeboxSnapshot()
   }
@@ -985,6 +1006,7 @@ export class LiveStudioService extends Service implements LiveStudioServiceApi {
     if (serviceName === SERVICE_KEY_AGENT) this.syncAgentAddon()
     else if (serviceName === SERVICE_KEY_WEBUI) this.syncWebuiAddon()
     else if (serviceName === SERVICE_KEY_AUDIO) this.syncAudioAddon()
+    else if (serviceName === SERVICE_KEY_LIVE2D) this.syncLive2dAddon()
     else if (serviceName === SERVICE_KEY_FUSION || serviceName === SERVICE_KEY_BILILIVE) {
       this.syncBililiveDelegation()
     } else if (serviceName === SERVICE_KEY_JUKEBOX) {
@@ -1067,6 +1089,38 @@ export class LiveStudioService extends Service implements LiveStudioServiceApi {
         audioLevels: { musicRms: frame.music.rms, voiceRms: frame.voice.rms },
       })
     })
+  }
+
+  private syncLive2dAddon(): void {
+    const live2d = this.probeOptional<Live2dServiceSeam>(SERVICE_KEY_LIVE2D)
+    if (live2d === undefined) {
+      this.disposeLive2dAddon?.()
+      this.disposeLive2dAddon = null
+      this.overlayServer.updateLive2dState(null)
+      return
+    }
+    if (this.disposeLive2dAddon !== null) return
+    if (typeof live2d.getWebglState === 'function') {
+      this.overlayServer.updateLive2dState(live2d.getWebglState())
+    }
+    if (typeof live2d.subscribeState === 'function') {
+      this.disposeLive2dAddon = live2d.subscribeState((frame) => {
+        this.overlayServer.pushLive2dFrame(frame)
+      })
+    } else {
+      this.disposeLive2dAddon = () => {}
+    }
+  }
+
+  private async readLive2dWebglAsset(routePath: string): Promise<Response> {
+    const live2d = this.probeOptional<Live2dServiceSeam>(SERVICE_KEY_LIVE2D)
+    if (live2d === undefined || typeof live2d.serveWebglAsset !== 'function') {
+      return new Response('Live2D renderer service offline', {
+        status: 503,
+        headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' },
+      })
+    }
+    return live2d.serveWebglAsset(routePath)
   }
 
   private syncBililiveDelegation(): void {
@@ -1168,6 +1222,8 @@ export class LiveStudioService extends Service implements LiveStudioServiceApi {
     this.disposeWebuiAddon = null
     this.disposeAudioAddon?.()
     this.disposeAudioAddon = null
+    this.disposeLive2dAddon?.()
+    this.disposeLive2dAddon = null
     this.disposeAllFusionDelegations()
   }
 

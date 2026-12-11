@@ -53,11 +53,17 @@ import {
   LIVE_STUDIO_MIGRATIONS,
   LIVE_STUDIO_PLUGIN_ID,
   LIVE_STUDIO_PLUGIN_SHORT_NAME,
+  type Live2dOverlayPushFrameSeam,
+  type Live2dOverlayStateSeam,
+  type Live2dServiceSeam,
   type LiveEventBatch,
   LiveStudioPluginConfig,
   type LiveStudioService,
   OVERLAY_CLIENT_SCRIPT_PATH,
   OVERLAY_CSP_HEADER,
+  OVERLAY_LIVE2D_CSP_HEADER,
+  OVERLAY_LIVE2D_SCRIPT_PATH,
+  OVERLAY_WS_CLOSE_REVOKED,
   OVERLAY_WS_PATHNAME,
   OverlayServer,
   OverlayViewKind,
@@ -699,7 +705,7 @@ describe('Phase 7 hardening: botId resolution, batcher.enabled=false, guest prin
       expect(viewScriptDirective).not.toContain("'unsafe-inline'")
       const html = await htmlRes.text()
       expect(html).toContain(`<script src="${OVERLAY_CLIENT_SCRIPT_PATH}" defer></script>`)
-      expect(html).not.toMatch(/<script(?:\s+[^>]*)?>[\s\S]+?<\/script>/)
+      expect(html).not.toMatch(/<script\b[^>]*>[^<]+<\/script>/)
     }
 
     // 3. Enforce per-token limit (2) and global limit (4) across WS & SSE with HTTP 429
@@ -1048,6 +1054,8 @@ describe('Phase 7 hardening: botId resolution, batcher.enabled=false, guest prin
     expect(bridgeJs).toContain('elysia:mcp-app:ready')
     expect(bridgeJs).toContain('elysia:mcp-app:init')
     expect(bridgeJs).toContain('rpc/call')
+    expect(bridgeJs).toContain('MCP App sandbox MessagePort is not established')
+    expect(bridgeJs).not.toContain("window.parent.postMessage(frame, '*')")
     expect(bridgeJs).not.toMatch(/innerHTML|outerHTML|insertAdjacentHTML/)
     expect(studioCss.length).toBeGreaterThan(0)
 
@@ -1057,5 +1065,341 @@ describe('Phase 7 hardening: botId resolution, batcher.enabled=false, guest prin
     expect(registeredSlots).toHaveLength(0)
     expect(registeredRpcs.size).toBe(0)
     expect(mountedPublicPaths).toHaveLength(0)
+  })
+
+  it('wires /overlay/live2d WebGL view with token-gated asset proxy, WS live frames, and WASM CSP', async () => {
+    kernel = createKernel({ rootDir: process.cwd(), logDestination: SILENT_LOG_DESTINATION })
+    await kernel.mountRootChild(RootChildGroup.CONTROL_PLANE, StubConfigService)
+    await kernel.mountRootChild(RootChildGroup.DATABASE, DatabaseService)
+    await kernel.mountRootChild(RootChildGroup.BUSINESS, ProtocolService)
+    await kernel.mountRootChild(RootChildGroup.BUSINESS, IdentityServiceImpl)
+    await kernel.mountRootChild(RootChildGroup.BUSINESS, FilterServiceImpl)
+    await kernel.mountRootChild(RootChildGroup.BUSINESS, PermissionServiceImpl)
+    await kernel.mountRootChild(RootChildGroup.BUSINESS, I18nServiceImpl)
+    await kernel.mountRootChild(RootChildGroup.BUSINESS, RuntimeServiceImpl)
+
+    let pushListener: ((frame: Live2dOverlayPushFrameSeam) => void) | null = null
+    const sampleState: Live2dOverlayStateSeam = {
+      backend: 'webgl-preview',
+      sdkAvailable: false,
+      connected: true,
+      clientCount: 0,
+      model: {
+        loaded: true,
+        backend: 'webgl-preview',
+        path: 'haru/haru.model3.json',
+        expressions: ['smile'],
+        motions: ['wave'],
+        currentExpression: null,
+        fps: 60,
+        features: ['webgl2', 'lip-sync'],
+        diagnostics: [],
+      },
+      assets: {
+        relativeModelPath: 'haru/haru.model3.json',
+        moc3RelPath: 'haru/haru.moc3',
+        textureRelPaths: ['haru/tex.png'],
+        expressionFiles: { smile: 'haru/smile.exp3.json' },
+        motionFiles: {},
+      },
+      activeMotion: '',
+      mouthOpenY: 0.2,
+      transform: { scale: 1, offsetX: 0, offsetY: 0, rotationDeg: 0 },
+      stage: {
+        bgMode: 'transparent',
+        bgColor: '#000000',
+        bgAlpha: 0,
+        bgImage: '',
+        fpsOverlay: false,
+        gravity: 1,
+        windX: 0,
+        windY: 0,
+      },
+      window: {
+        width: 800,
+        height: 900,
+        transparent: true,
+        alwaysOnTop: true,
+        clickThrough: false,
+        locked: true,
+      },
+      subtitle: null,
+      updatedAt: BASE_TIME_MS,
+    }
+
+    class MockLive2dService extends Service implements Live2dServiceSeam {
+      static readonly provide = 'live2d' as const
+      readonly connected = true
+      constructor(ctx: Context) {
+        super(ctx, MockLive2dService.provide)
+      }
+      async applyEmotion(): Promise<void> {}
+      async playMotion(): Promise<void> {}
+      async showDisplay(): Promise<void> {}
+      getWebglState(): Live2dOverlayStateSeam {
+        return sampleState
+      }
+      subscribeState(listener: (frame: Live2dOverlayPushFrameSeam) => void) {
+        pushListener = listener
+        return () => {
+          pushListener = null
+        }
+      }
+      async serveWebglAsset(routePath: string): Promise<Response> {
+        if (routePath === '/renderer.js') {
+          return new Response('/* mock live2d renderer */', {
+            status: 200,
+            headers: { 'Content-Type': 'text/javascript; charset=utf-8' },
+          })
+        }
+        if (routePath === '/assets/model/haru/tex.png') {
+          return new Response(new Uint8Array([0x89, 0x50, 0x4e, 0x47]), {
+            status: 200,
+            headers: { 'Content-Type': 'image/png' },
+          })
+        }
+        return new Response('Not Found', { status: 404 })
+      }
+    }
+
+    await kernel.mountRootChild(RootChildGroup.BUSINESS, MockLive2dService)
+    const ConfiguredStudio = createLiveStudioServiceClass({
+      now: () => BASE_TIME_MS,
+      danmakuPacingMs: 0,
+    })
+    await kernel.mountRootChild(RootChildGroup.BUSINESS, ConfiguredStudio)
+    const studio = kernel.root.get('liveStudio') as LiveStudioService
+    const overlayServer = studio.getOverlayServer()
+    const app = overlayServer.honoApp
+
+    const live2dToken = await studio.issueOverlayToken({
+      label: 'OBS Live2D Avatar',
+      views: [OverlayViewKind.LIVE2D],
+    })
+    const danmakuOnlyToken = await studio.issueOverlayToken({
+      label: 'OBS Danmaku Only',
+      views: [OverlayViewKind.DANMAKU],
+    })
+
+    // HTML document uses Live2D WASM-capable CSP and loads renderer.js + client.js with zero inline JS
+    const htmlRes = await app.request(`http://127.0.0.1/live2d?token=${live2dToken.rawToken}`)
+    expect(htmlRes.status).toBe(200)
+    expect(htmlRes.headers.get('Content-Security-Policy')).toBe(OVERLAY_LIVE2D_CSP_HEADER)
+    const html = await htmlRes.text()
+    expect(html).toContain('<canvas id="live2d-canvas"')
+    expect(html).toContain('data-base-path="/overlay/live2d" data-embed="1"')
+    expect(html).toContain(`<script src="${OVERLAY_LIVE2D_SCRIPT_PATH}" defer></script>`)
+    expect(html).toContain(`<script src="${OVERLAY_CLIENT_SCRIPT_PATH}" defer></script>`)
+    expect(html).not.toMatch(/<script\b[^>]*>[^<]+<\/script>/)
+
+    // Renderer script is served cleanly; protected assets require live2d token & reject traversal
+    const rendererRes = await app.request('http://127.0.0.1/live2d/renderer.js')
+    expect(rendererRes.status).toBe(200)
+    expect(await rendererRes.text()).toContain('mock live2d renderer')
+
+    const noTokenAsset = await app.request('http://127.0.0.1/live2d/assets/model/haru/tex.png')
+    expect(noTokenAsset.status).toBe(401)
+    const wrongViewAsset = await app.request(
+      `http://127.0.0.1/live2d/assets/model/haru/tex.png?token=${danmakuOnlyToken.rawToken}`,
+    )
+    expect(wrongViewAsset.status).toBe(403)
+    const traversalAsset = await app.request(
+      `http://127.0.0.1/live2d/assets/model/haru/..%2f..%2fsecret.png?token=${live2dToken.rawToken}`,
+    )
+    expect(traversalAsset.status).toBe(403)
+    const okAsset = await app.request(
+      `http://127.0.0.1/live2d/assets/model/haru/tex.png?token=${live2dToken.rawToken}`,
+    )
+    expect(okAsset.status).toBe(200)
+    expect(okAsset.headers.get('Content-Type')).toBe('image/png')
+
+    // Live WS stream receives initial snapshot + incremental lipSync push frames
+    const started = await startUpgradeTestServer(overlayServer)
+    activeHttpServer = started.server
+    const ws = await connectOverlayWs(started.port, OverlayViewKind.LIVE2D, live2dToken.rawToken)
+    const receivedFrames: Array<Record<string, unknown>> = []
+    ws.on('message', (raw) => {
+      receivedFrames.push(JSON.parse(String(raw)) as Record<string, unknown>)
+    })
+    expect(pushListener).not.toBeNull()
+    pushListener?.({ type: 'lipSync', mouthOpenY: 0.78, ts: BASE_TIME_MS + 50 })
+    await waitForCondition(() => receivedFrames.some((frame) => frame.type === 'live2d.lipSync'))
+    const lipFrame = receivedFrames.find((frame) => frame.type === 'live2d.lipSync')
+    expect(lipFrame?.payload).toMatchObject({ type: 'lipSync', mouthOpenY: 0.78 })
+    ws.close()
+  })
+
+  it('sweeps expired overlay WS and SSE sessions (WS 4001 + SSE revoked) and stops client reconnects', async () => {
+    kernel = createKernel({ rootDir: process.cwd(), logDestination: SILENT_LOG_DESTINATION })
+    await kernel.mountRootChild(RootChildGroup.CONTROL_PLANE, StubConfigService)
+    await kernel.mountRootChild(RootChildGroup.DATABASE, DatabaseService)
+    await kernel.root.db.registerPluginMigrations(
+      LIVE_STUDIO_PLUGIN_SHORT_NAME,
+      LIVE_STUDIO_MIGRATIONS,
+    )
+
+    let currentNowMs = BASE_TIME_MS
+    activeOverlayServer = new OverlayServer({
+      db: kernel.root.db,
+      now: () => currentNowMs,
+      expirySweepIntervalMs: 0,
+    })
+
+    // Client script contains 401/403 probe & SSE revoked termination guard
+    const clientJsRes = await activeOverlayServer.honoApp.request('http://127.0.0.1/client.js')
+    const clientJs = await clientJsRes.text()
+    expect(clientJs).toContain('probeOverlayAuthStatus')
+    expect(clientJs).toContain("source.addEventListener('revoked'")
+    expect(clientJs).toContain('res.status === 401 || res.status === 403')
+
+    const expiring = await issueOverlayTokenRecord(
+      kernel.root.db,
+      {
+        label: 'Short-Lived Token',
+        views: [OverlayViewKind.STATUS],
+        expiresAt: BASE_TIME_MS + 5_000,
+      },
+      BASE_TIME_MS,
+    )
+
+    const started = await startUpgradeTestServer(activeOverlayServer)
+    activeHttpServer = started.server
+    const ws = await connectOverlayWs(started.port, OverlayViewKind.STATUS, expiring.rawToken)
+    const wsClosePromise = new Promise<number>((resolve) => {
+      ws.once('close', (code) => resolve(code))
+    })
+
+    const sseRes = await activeOverlayServer.honoApp.request(
+      `http://127.0.0.1/events?view=status&token=${expiring.rawToken}`,
+    )
+    expect(sseRes.status).toBe(200)
+    const reader = sseRes.body?.getReader()
+    expect(reader).toBeDefined()
+    const firstChunk = await reader?.read()
+    expect(new TextDecoder().decode(firstChunk?.value)).toContain('event: hello')
+    expect(activeOverlayServer.connectedOverlays).toBe(2)
+
+    // Before expiry: sweep closes 0 connections
+    currentNowMs = BASE_TIME_MS + 4_999
+    expect(activeOverlayServer.sweepExpiredConnections()).toBe(0)
+    expect(activeOverlayServer.connectedOverlays).toBe(2)
+
+    // At expiry: sweep closes both WS (code 4001) and SSE (event: revoked)
+    currentNowMs = BASE_TIME_MS + 5_000
+    expect(activeOverlayServer.sweepExpiredConnections()).toBe(2)
+    expect(await wsClosePromise).toBe(OVERLAY_WS_CLOSE_REVOKED)
+    const revokedChunk = await reader?.read()
+    expect(new TextDecoder().decode(revokedChunk?.value)).toContain('event: revoked')
+    expect(activeOverlayServer.connectedOverlays).toBe(0)
+  })
+
+  it('synthesizes fallback botId when adapter-bililive is absent and scopes interruptRoom TTS to active room', async () => {
+    // 1. Room-scoped interruptRoom preserves another room's active TTS
+    const scheduler = new DeterministicTestScheduler(BASE_TIME_MS)
+    let stopTtsCalls = 0
+    const spokenTexts: string[] = []
+    const sinks: TriChannelSinks = {
+      sendDanmaku: async () => {},
+      applyEmotion: async () => {},
+      showLive2dDisplay: async () => {},
+      showSubtitleOverlay: () => {},
+      clearSubtitleOverlay: () => {},
+      speakTts: async ({ text }) => {
+        spokenTexts.push(text)
+      },
+      stopTts: async () => {
+        stopTtsCalls += 1
+      },
+    }
+    const dispatcher = new TriChannelOutputDispatcher({
+      outputConfig: LiveStudioPluginConfig.parse({}).output,
+      sinks,
+      danmakuPacingMs: 0,
+      scheduler,
+    })
+
+    await dispatcher.dispatchDirect({ roomId: 'room-B', text: 'B房间正在播报。' })
+    expect(spokenTexts).toEqual(['B房间正在播报。'])
+    dispatcher.interruptRoom('room-A')
+    expect(stopTtsCalls).toBe(0)
+    dispatcher.interruptRoom('room-B')
+    expect(stopTtsCalls).toBe(1)
+    dispatcher.dispose()
+
+    // 2. Synthetic botId fallback when adapter-bililive is unmounted
+    kernel = createKernel({ rootDir: process.cwd(), logDestination: SILENT_LOG_DESTINATION })
+    await kernel.mountRootChild(RootChildGroup.CONTROL_PLANE, StubConfigService)
+    await kernel.mountRootChild(RootChildGroup.DATABASE, DatabaseService)
+    await kernel.mountRootChild(RootChildGroup.BUSINESS, ProtocolService)
+    await kernel.mountRootChild(RootChildGroup.BUSINESS, I18nServiceImpl)
+    await kernel.mountRootChild(RootChildGroup.BUSINESS, IdentityServiceImpl)
+    await kernel.mountRootChild(RootChildGroup.BUSINESS, PermissionServiceImpl)
+    await kernel.mountRootChild(RootChildGroup.BUSINESS, FilterServiceImpl)
+    await kernel.mountRootChild(RootChildGroup.BUSINESS, RuntimeServiceImpl)
+    await kernel.mountRootChild(RootChildGroup.BUSINESS, LlmService)
+    await kernel.mountRootChild(RootChildGroup.BUSINESS, AgentService, {
+      loopConfig: { defaultModel: TEST_MODEL_ID },
+    })
+
+    const seenSessions: string[] = []
+    kernel.root.llm.registerProvider({
+      id: 'mock',
+      displayName: 'Mock Provider',
+      listModels: () => [
+        {
+          id: TEST_MODEL_ID,
+          providerId: 'mock',
+          displayName: 'Mock',
+          capabilities: {
+            contextWindow: 8192,
+            maxOutputTokens: 1024,
+            supportsVision: false,
+            supportsTools: true,
+            supportsThinking: false,
+            supportsPromptCache: false,
+          },
+        },
+      ],
+      stream: (req: LlmStreamRequest): AsyncIterable<LlmStreamChunk> => {
+        if (typeof req.metadata?.sessionId === 'string') {
+          seenSessions.push(req.metadata.sessionId)
+        }
+        return (async function* () {
+          yield { type: 'block_start', index: 0, blockType: 'text' }
+          yield { type: 'text_delta', index: 0, text: '无适配器也能回复！' }
+          yield { type: 'block_stop', index: 0 }
+          yield { type: 'message_stop', finishReason: FinishReason.STOP }
+        })()
+      },
+    })
+
+    const ConfiguredStudio = createLiveStudioServiceClass({
+      scheduler,
+      danmakuPacingMs: 0,
+    })
+    await kernel.mountRootChild(RootChildGroup.BUSINESS, ConfiguredStudio, {
+      persona: { agentModelId: TEST_MODEL_ID },
+      batcher: { enabled: true, quietMs: 300, maxWaitMs: 1_000 },
+    })
+
+    // Emit a non-danmaku event with NO adapter-bililive mounted and NO botId field
+    ;(kernel.root.emit as (name: string, payload: unknown) => void)('bililive/superchat', {
+      eventId: 'sc-no-adapter-1',
+      roomId: '777888',
+      message: '测试无适配器兜底',
+      priceFen: 3000,
+      viewer: {
+        userId: 'u-sc-1',
+        viewerNo: 1,
+        name: 'SC观众',
+        guardLevel: 0,
+        isAdmin: false,
+        isAnchor: false,
+      },
+    })
+    await waitForCondition(() => seenSessions.length >= 1)
+    const createdSession = await kernel.root.agent.findLatestSession('live:bililive:777888:idle')
+    expect(createdSession).not.toBeNull()
+    expect(createdSession?.botId).toBe('live-studio:777888')
   })
 })

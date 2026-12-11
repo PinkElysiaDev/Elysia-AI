@@ -556,6 +556,8 @@ export interface Live2dServiceApi {
   getWebglState(): Live2dWebglStatePayload
   /** Return the active tokenized WebGL renderer URL, or `null` when offline. */
   getRendererUrl(): string | null
+  /** Serve a confined WebGL renderer script, model/background asset, or optional SDK file. */
+  serveWebglAsset(routePath: string): Promise<Response>
   /** Subscribe to in-process live WebGL state & 30Hz lip-sync frames (e.g. for `/overlay/live2d`). */
   subscribeState(listener: (frame: Live2dWebglPushFrame) => void): Disposable
   /** Validate and load a `.model3.json` model package relative to `modelsDir`. */

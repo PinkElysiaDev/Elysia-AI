@@ -128,6 +128,7 @@ export const OverlayViewKind = {
   SUBTITLE: 'subtitle',
   JUKEBOX: 'jukebox',
   STATUS: 'status',
+  LIVE2D: 'live2d',
 } as const
 
 /** Union of all valid {@link OverlayViewKind} string literals. */
@@ -139,6 +140,7 @@ export const ALL_OVERLAY_VIEWS: readonly OverlayViewKind[] = Object.freeze([
   OverlayViewKind.SUBTITLE,
   OverlayViewKind.JUKEBOX,
   OverlayViewKind.STATUS,
+  OverlayViewKind.LIVE2D,
 ])
 
 /**
@@ -398,6 +400,90 @@ export interface AudioServiceSeam {
   subscribeLevels(listener: (frame: AudioLevelsFrameSeam) => void): Disposable
 }
 
+/** Structural WebGL Live2D state snapshot matching `plugin-live2d` `Live2dWebglStatePayload`. */
+export interface Live2dOverlayStateSeam {
+  readonly backend: 'webgl-cubism' | 'webgl-preview'
+  readonly sdkAvailable: boolean
+  readonly connected: boolean
+  readonly clientCount: number
+  readonly model: {
+    readonly loaded: boolean
+    readonly backend: 'webgl-cubism' | 'webgl-preview'
+    readonly path: string
+    readonly expressions: readonly string[]
+    readonly motions: readonly string[]
+    readonly currentExpression: string | null
+    readonly fps: number
+    readonly features: readonly string[]
+    readonly diagnostics: readonly string[]
+  }
+  readonly assets: {
+    readonly relativeModelPath: string
+    readonly moc3RelPath: string
+    readonly textureRelPaths: readonly string[]
+    readonly expressionFiles: Readonly<Record<string, string>>
+    readonly motionFiles: Readonly<Record<string, string>>
+  } | null
+  readonly activeMotion: string
+  readonly mouthOpenY: number
+  readonly transform: {
+    readonly scale: number
+    readonly offsetX: number
+    readonly offsetY: number
+    readonly rotationDeg: number
+  }
+  readonly stage: {
+    readonly bgMode: 'transparent' | 'color' | 'image'
+    readonly bgColor: string
+    readonly bgAlpha: number
+    readonly bgImage: string
+    readonly fpsOverlay: boolean
+    readonly gravity: number
+    readonly windX: number
+    readonly windY: number
+  }
+  readonly window: {
+    readonly width: number
+    readonly height: number
+    readonly x?: number
+    readonly y?: number
+    readonly transparent: boolean
+    readonly alwaysOnTop: boolean
+    readonly clickThrough: boolean
+    readonly locked: boolean
+  }
+  readonly subtitle: {
+    readonly text: string
+    readonly style: string
+    readonly emotion: string | null
+    readonly expiresAt: number | null
+    readonly updatedAt: number
+  } | null
+  readonly updatedAt: number
+}
+
+/** Structural incremental push frame matching `plugin-live2d` `Live2dWebglPushFrame`. */
+export type Live2dOverlayPushFrameSeam =
+  | { readonly type: 'snapshot'; readonly state: Live2dOverlayStateSeam }
+  | { readonly type: 'lipSync'; readonly mouthOpenY: number; readonly ts: number }
+  | {
+      readonly type: 'expression'
+      readonly currentExpression: string | null
+      readonly updatedAt: number
+    }
+  | { readonly type: 'motion'; readonly activeMotion: string; readonly updatedAt: number }
+  | {
+      readonly type: 'subtitle'
+      readonly subtitle: Live2dOverlayStateSeam['subtitle']
+    }
+  | {
+      readonly type: 'stage'
+      readonly stage: Live2dOverlayStateSeam['stage']
+      readonly transform: Live2dOverlayStateSeam['transform']
+      readonly window: Live2dOverlayStateSeam['window']
+      readonly updatedAt: number
+    }
+
 /** Structural seam matching `ctx.live2d` (`Live2dServiceApi`). */
 export interface Live2dServiceSeam {
   readonly connected: boolean
@@ -410,6 +496,9 @@ export interface Live2dServiceSeam {
     readonly emotion?: string
     readonly durationMs?: number
   }): Promise<void>
+  getWebglState?(): Live2dOverlayStateSeam
+  subscribeState?(listener: (frame: Live2dOverlayPushFrameSeam) => void): Disposable
+  serveWebglAsset?(routePath: string): Promise<Response>
 }
 
 /** Structural seam matching `ctx.tts` (`TtsServiceApi`). */

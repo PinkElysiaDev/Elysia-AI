@@ -86,45 +86,69 @@ export function createStudioBridge(appId, onInit) {
     waiter.resolve(data.result)
   }
 
-  function sendFrame(frame) {
-    if (activePort !== null) {
-      activePort.postMessage(frame)
-      return
+  function resolveReadyTargetOrigin() {
+    try {
+      if (document.referrer) {
+        const parsed = new URL(document.referrer)
+        if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+          return parsed.origin
+        }
+      }
+    } catch {
+      // Referrer omitted under Referrer-Policy: no-referrer inside opaque sandbox iframe.
     }
-    window.parent.postMessage(frame, '*')
+    return '*'
+  }
+
+  function sendFrame(frame) {
+    if (activePort === null) {
+      throw new Error('MCP App sandbox MessagePort is not established')
+    }
+    activePort.postMessage(frame)
   }
 
   function invokeBridge(method, params) {
     const id = nextId
     nextId += 1
     return new Promise((resolve, reject) => {
+      if (activePort === null) {
+        reject(new Error('MCP App sandbox MessagePort is not established'))
+        return
+      }
       const timer = window.setTimeout(() => {
         pending.delete(id)
         reject(new Error(`Bridge call "${method}" timed out`))
       }, DEFAULT_CALL_TIMEOUT_MS)
       pending.set(id, { resolve, reject, timer })
-      sendFrame({ jsonrpc: JSONRPC_VERSION, id, method, params })
+      try {
+        sendFrame({ jsonrpc: JSONRPC_VERSION, id, method, params })
+      } catch (error) {
+        pending.delete(id)
+        window.clearTimeout(timer)
+        reject(error)
+      }
     })
   }
 
   function waitUntilReady() {
-    if (isReady) return Promise.resolve()
+    if (isReady && activePort !== null) return Promise.resolve()
     return new Promise((resolve) => {
       readyWaiters.push(resolve)
     })
   }
 
   function onWindowMessage(event) {
+    if (event.source !== window.parent) return
     const data = event.data
     if (!data || typeof data !== 'object') return
     if (data.type === INIT_EVENT_TYPE && data.appId === appId) {
+      const transferredPort = event.ports?.[0]
+      if (!transferredPort) return
       applyThemeFromHandshake(data.theme)
       allowedRpcs = Array.isArray(data.allowedRpcs) ? [...data.allowedRpcs] : []
-      if (event.ports?.[0]) {
-        activePort = event.ports[0]
-        activePort.onmessage = (portEvent) => resolveMessageFrame(portEvent.data)
-        activePort.start()
-      }
+      activePort = transferredPort
+      activePort.onmessage = (portEvent) => resolveMessageFrame(portEvent.data)
+      activePort.start()
       isReady = true
       while (readyWaiters.length > 0) {
         const resolve = readyWaiters.shift()
@@ -134,13 +158,11 @@ export function createStudioBridge(appId, onInit) {
         onInit({ allowedRpcs, scope: data.scope || {} })
       }
       notifyResize()
-      return
     }
-    resolveMessageFrame(data)
   }
 
   function notifyResize() {
-    if (!isReady) return
+    if (!isReady || activePort === null) return
     const measured = Math.max(
       MIN_RESIZE_HEIGHT_PX,
       (document.body?.scrollHeight || MIN_RESIZE_HEIGHT_PX) + RESIZE_PADDING_PX,
@@ -149,7 +171,7 @@ export function createStudioBridge(appId, onInit) {
   }
 
   window.addEventListener('message', onWindowMessage)
-  window.parent.postMessage({ type: READY_EVENT_TYPE, appId }, '*')
+  window.parent.postMessage({ type: READY_EVENT_TYPE, appId }, resolveReadyTargetOrigin())
 
   return {
     appId,

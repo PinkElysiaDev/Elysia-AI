@@ -18,6 +18,8 @@ import {
   formatGuardLevelName,
   InstantRuleEventType,
   type JukeboxSnapshotSeam,
+  type Live2dOverlayPushFrameSeam,
+  type Live2dOverlayStateSeam,
   type LiveNormalizedEvent,
   OverlayViewKind,
   type WebuiPublicAppUpgradeContextSeam,
@@ -38,6 +40,12 @@ export const OVERLAY_WS_PATHNAME = '/overlay/ws' as const
 
 /** Same-origin read-only overlay client script path served under `/overlay`. */
 export const OVERLAY_CLIENT_SCRIPT_PATH = '/overlay/client.js' as const
+
+/** Same-origin WebGL Live2D renderer script path served under `/overlay/live2d`. */
+export const OVERLAY_LIVE2D_SCRIPT_PATH = '/overlay/live2d/renderer.js' as const
+
+/** Default periodic sweep interval in milliseconds disconnecting expired overlay WS/SSE clients. */
+export const DEFAULT_TOKEN_EXPIRY_SWEEP_MS = 15_000
 
 /** Custom WebSocket close code sent when an overlay token is revoked. */
 export const OVERLAY_WS_CLOSE_REVOKED = 4001
@@ -64,6 +72,10 @@ export const DEFAULT_OVERLAY_WS_MAX_BUFFERED_BYTES = 256 * 1024
 export const OVERLAY_CSP_HEADER =
   "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data: https:; frame-ancestors 'self' obs:; base-uri 'none'; form-action 'none'"
 
+/** Hardened Content-Security-Policy header for `/overlay/live2d` (allows Cubism Core WASM only). */
+export const OVERLAY_LIVE2D_CSP_HEADER =
+  "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; connect-src 'self' ws: wss:; img-src 'self' data: blob: https:; frame-ancestors 'self' obs:; base-uri 'none'; form-action 'none'"
+
 const HTTP_STATUS_OK = 200
 const HTTP_STATUS_BAD_REQUEST = 400
 const HTTP_STATUS_UNAUTHORIZED = 401
@@ -71,6 +83,7 @@ const HTTP_STATUS_FORBIDDEN = 403
 const HTTP_STATUS_NOT_FOUND = 404
 const HTTP_STATUS_METHOD_NOT_ALLOWED = 405
 const HTTP_STATUS_TOO_MANY_REQUESTS = 429
+const HTTP_STATUS_SERVICE_UNAVAILABLE = 503
 const MAX_DANMAKU_RING_SIZE = 50
 const MAX_JUKEBOX_QUEUE_PREVIEW = 10
 const MAX_CONSECUTIVE_SLOW_DROPS = 3
@@ -82,6 +95,9 @@ const OVERLAY_WS_PROTOCOL_PREFIX = 'elysia-overlay.'
 const OVERLAY_WS_SUBPROTOCOL_NAME = 'elysia-overlay'
 const SAFE_CSS_VALUE_PATTERN = /^[a-zA-Z0-9\s#(),.%_-]{1,64}$/
 const DANGEROUS_CSS_PATTERN = /(?:url\s*\(|expression\s*\(|javascript:|import|@)/i
+const RAW_TRAVERSAL_SEGMENT_PATTERN =
+  /(?:^|\/|%2f|%5c|\\)(?:\.\.|%2e%2e|%2e\.|\.%2e)(?:\/|%2f|%5c|\\|$|\?)/i
+const OFFLINE_LIVE2D_RENDERER_FALLBACK_JS = '/* Elysia Live2D WebGL service offline */\n'
 
 const VIEW_SET: ReadonlySet<string> = new Set(ALL_OVERLAY_VIEWS)
 const VIEW_TITLES: Readonly<Record<OverlayViewKind, string>> = {
@@ -89,6 +105,7 @@ const VIEW_TITLES: Readonly<Record<OverlayViewKind, string>> = {
   [OverlayViewKind.SUBTITLE]: 'Elysia Live · Subtitle Overlay',
   [OverlayViewKind.JUKEBOX]: 'Elysia Live · Jukebox Overlay',
   [OverlayViewKind.STATUS]: 'Elysia Live · Status Overlay',
+  [OverlayViewKind.LIVE2D]: 'Elysia Live · Live2D Overlay',
 }
 const HTTP_STATUS_TEXT: Readonly<Record<number, string>> = {
   [HTTP_STATUS_BAD_REQUEST]: 'Bad Request',
@@ -181,11 +198,16 @@ export interface OverlayServerOptions {
   readonly wsMaxPayloadBytes?: number
   /** Maximum per-socket `bufferedAmount` bytes before dropping/disconnecting (defaults to `256 KiB`). */
   readonly wsMaxBufferedBytes?: number
+  /** Periodic sweep interval (ms) terminating expired WS/SSE sessions (`0` disables timer). */
+  readonly expirySweepIntervalMs?: number
+  /** Optional confined asset reader wired from `ctx.live2d` for `/overlay/live2d` assets & SDK. */
+  readonly readLive2dAsset?: (routePath: string) => Promise<Response>
 }
 
 interface OverlaySseClient {
   readonly tokenId: string
   readonly view: OverlayViewKind
+  readonly expiresAt: number | null
   readonly sendChunk: (chunk: string) => void
   readonly close: () => void
 }
@@ -193,6 +215,7 @@ interface OverlaySseClient {
 interface OverlayWsClient {
   readonly tokenId: string
   readonly view: OverlayViewKind
+  readonly expiresAt: number | null
   readonly socket: WebSocket
   slowDropCount: number
 }
@@ -344,6 +367,50 @@ function sanitizeJukeboxTrack(
   })
 }
 
+function createOfflineLive2dSnapshot(nowMs: number): Live2dOverlayStateSeam {
+  return Object.freeze({
+    backend: 'webgl-preview',
+    sdkAvailable: false,
+    connected: false,
+    clientCount: 0,
+    model: Object.freeze({
+      loaded: false,
+      backend: 'webgl-preview',
+      path: '',
+      expressions: Object.freeze([]),
+      motions: Object.freeze([]),
+      currentExpression: null,
+      fps: 0,
+      features: Object.freeze([]),
+      diagnostics: Object.freeze([]),
+    }),
+    assets: null,
+    activeMotion: '',
+    mouthOpenY: 0,
+    transform: Object.freeze({ scale: 1, offsetX: 0, offsetY: 0, rotationDeg: 0 }),
+    stage: Object.freeze({
+      bgMode: 'transparent',
+      bgColor: '#000000',
+      bgAlpha: 0,
+      bgImage: '',
+      fpsOverlay: false,
+      gravity: 1,
+      windX: 0,
+      windY: 0,
+    }),
+    window: Object.freeze({
+      width: 800,
+      height: 900,
+      transparent: true,
+      alwaysOnTop: true,
+      clickThrough: false,
+      locked: true,
+    }),
+    subtitle: null,
+    updatedAt: nowMs,
+  })
+}
+
 function renderOverlayBodyHtml(view: OverlayViewKind, snapshot: unknown): string {
   switch (view) {
     case OverlayViewKind.DANMAKU: {
@@ -371,8 +438,35 @@ function renderOverlayBodyHtml(view: OverlayViewKind, snapshot: unknown): string
       const status = snapshot as OverlayStatusSnapshot
       return `<div id="overlay-status" data-live="${String(status.isLive)}"><span class="st-online">${String(status.onlineCount)}</span><span class="st-emotion">${escapeHtml(status.emotion ?? '')}</span></div>`
     }
+    case OverlayViewKind.LIVE2D: {
+      const live2d = snapshot as Live2dOverlayStateSeam
+      const backend = escapeHtml(live2d.backend)
+      const modelLabel = live2d.model.loaded
+        ? `model: ${escapeHtml(live2d.model.path)}`
+        : 'model: idle'
+      const mouthPct = Math.round(Math.max(0, Math.min(1, live2d.mouthOpenY)) * 100)
+      return [
+        `<main id="stage" data-backend="${backend}">`,
+        '<canvas id="live2d-canvas" aria-label="Elysia Live2D WebGL Canvas"></canvas>',
+        '<div id="hud">',
+        `<span id="backend-badge" class="badge">${backend}</span>`,
+        `<span id="model-badge" class="badge">${modelLabel}</span>`,
+        '<span id="expr-badge" class="badge" hidden></span>',
+        '<span id="fps-badge" class="badge" hidden>0 fps</span>',
+        '</div>',
+        '<div id="mouth-meter-wrap" aria-label="Lip Sync Meter">',
+        `<div>Mouth <span id="mouth-value">${String(mouthPct)}%</span></div>`,
+        '<div id="mouth-bar-track"><div id="mouth-bar-fill"></div></div>',
+        '</div>',
+        '<div id="subtitle" role="status" aria-live="polite"></div>',
+        '</main>',
+      ].join('')
+    }
   }
 }
+
+const LIVE2D_OVERLAY_EXTRA_CSS =
+  '#stage{position:relative;width:100vw;height:100vh;overflow:hidden;background-size:cover;background-position:center}#live2d-canvas{display:block;width:100%;height:100%}#hud{position:absolute;top:10px;left:10px;display:flex;gap:6px;align-items:center;flex-wrap:wrap;pointer-events:none;font-size:12px}.badge{padding:3px 8px;border-radius:999px;background:rgba(15,23,42,.72);border:1px solid rgba(148,163,184,.35);white-space:nowrap}#mouth-meter-wrap{position:absolute;right:12px;bottom:12px;width:110px;padding:6px 8px;border-radius:8px;background:rgba(15,23,42,.72);border:1px solid rgba(148,163,184,.3);pointer-events:none;font-size:11px}#mouth-bar-track{margin-top:4px;width:100%;height:6px;border-radius:999px;background:rgba(148,163,184,.25);overflow:hidden}#mouth-bar-fill{width:0;height:100%;background:linear-gradient(90deg,#38bdf8,#a78bfa);transition:width 30ms linear}#subtitle{position:absolute;left:50%;bottom:48px;transform:translateX(-50%);max-width:82vw;padding:8px 16px;border-radius:12px;background:rgba(15,23,42,.84);border:1px solid rgba(196,181,253,.45);font-size:18px;font-weight:600;line-height:1.4;text-align:center;pointer-events:none;opacity:0;transition:opacity 160ms ease}#subtitle.visible{opacity:1}'
 
 function renderOverlayDocumentHtml(
   view: OverlayViewKind,
@@ -385,6 +479,14 @@ function renderOverlayDocumentHtml(
   const title = escapeHtml(VIEW_TITLES[view])
   const label = escapeHtml(token.label)
   const bodyHtml = renderOverlayBodyHtml(view, snapshot)
+  const isLive2d = view === OverlayViewKind.LIVE2D
+  const bodyAttrs = isLive2d
+    ? ` data-base-path="${OVERLAY_PUBLIC_BASE_PATH}/live2d" data-embed="1"`
+    : ''
+  const extraCss = isLive2d ? LIVE2D_OVERLAY_EXTRA_CSS : ''
+  const scriptsHtml = isLive2d
+    ? `<script src="${OVERLAY_LIVE2D_SCRIPT_PATH}" defer></script><script src="${OVERLAY_CLIENT_SCRIPT_PATH}" defer></script>`
+    : `<script src="${OVERLAY_CLIENT_SCRIPT_PATH}" defer></script>`
 
   return [
     '<!doctype html>',
@@ -392,9 +494,9 @@ function renderOverlayDocumentHtml(
     '<head>',
     '<meta charset="utf-8">',
     `<title>${title}</title>`,
-    `<style>:root{--overlay-font:${fontFamily};--overlay-size:${fontSize};--overlay-color:${textColor}}html,body{margin:0;padding:0;background:transparent;color:var(--overlay-color);font-family:var(--overlay-font);font-size:var(--overlay-size);overflow:hidden}#overlay-subtitle{transition:opacity .24s ease}#overlay-subtitle[data-visible="false"]{opacity:0}.overlay-list{list-style:none;margin:0;padding:8px;display:flex;flex-direction:column;gap:6px}.dm-item{display:flex;align-items:baseline;gap:6px}.jb-progress{height:4px;background:rgba(255,255,255,.2);border-radius:999px;overflow:hidden}.jb-progress-fill{height:100%;width:0;background:currentColor}.st-meters{display:flex;gap:6px}.st-meter-bar{width:48px;height:6px;background:rgba(255,255,255,.2);border-radius:999px;overflow:hidden}.st-meter-fill{height:100%;width:0;background:currentColor}</style>`,
+    `<style>:root{--overlay-font:${fontFamily};--overlay-size:${fontSize};--overlay-color:${textColor}}html,body{margin:0;padding:0;background:transparent;color:var(--overlay-color);font-family:var(--overlay-font);font-size:var(--overlay-size);overflow:hidden}#overlay-subtitle{transition:opacity .24s ease}#overlay-subtitle[data-visible="false"]{opacity:0}.overlay-list{list-style:none;margin:0;padding:8px;display:flex;flex-direction:column;gap:6px}.dm-item{display:flex;align-items:baseline;gap:6px}.jb-progress{height:4px;background:rgba(255,255,255,.2);border-radius:999px;overflow:hidden}.jb-progress-fill{height:100%;width:0;background:currentColor}.st-meters{display:flex;gap:6px}.st-meter-bar{width:48px;height:6px;background:rgba(255,255,255,.2);border-radius:999px;overflow:hidden}.st-meter-fill{height:100%;width:0;background:currentColor}${extraCss}</style>`,
     '</head>',
-    `<body>${bodyHtml}<script src="${OVERLAY_CLIENT_SCRIPT_PATH}" defer></script></body>`,
+    `<body${bodyAttrs}>${bodyHtml}${scriptsHtml}</body>`,
     '</html>',
   ].join('')
 }
@@ -408,6 +510,7 @@ export class OverlayServer {
   private readonly maxTotalConnections: number
   private readonly maxConnectionsPerToken: number
   private readonly wsMaxBufferedBytes: number
+  private readonly readLive2dAsset: OverlayServerOptions['readLive2dAsset']
   private readonly app: Hono
   private readonly wsServer: WebSocketServer
   private readonly wsClients = new Set<OverlayWsClient>()
@@ -416,6 +519,8 @@ export class OverlayServer {
   private subtitleState: OverlaySubtitleSnapshot
   private jukeboxState: OverlayJukeboxSnapshot
   private statusState: OverlayStatusSnapshot
+  private live2dState: Live2dOverlayStateSeam
+  private expirySweepTimer: ReturnType<typeof setInterval> | null = null
 
   /**
    * Construct an {@link OverlayServer}.
@@ -425,6 +530,7 @@ export class OverlayServer {
   constructor(options: OverlayServerOptions) {
     this.db = options.db
     this.now = options.now ?? (() => Date.now())
+    this.readLive2dAsset = options.readLive2dAsset
     this.maxTotalConnections = Math.max(
       1,
       Math.trunc(options.maxTotalConnections ?? DEFAULT_MAX_OVERLAY_CONNECTIONS),
@@ -463,6 +569,7 @@ export class OverlayServer {
       aiPaused: false,
       updatedAt: initialTs,
     })
+    this.live2dState = createOfflineLive2dSnapshot(initialTs)
     this.wsServer = new WebSocketServer({
       noServer: true,
       maxPayload: wsMaxPayloadBytes,
@@ -480,6 +587,17 @@ export class OverlayServer {
       },
     })
     this.app = this.createHonoApp()
+
+    const sweepIntervalMs = Math.max(
+      0,
+      Math.trunc(options.expirySweepIntervalMs ?? DEFAULT_TOKEN_EXPIRY_SWEEP_MS),
+    )
+    if (sweepIntervalMs > 0) {
+      this.expirySweepTimer = setInterval(() => {
+        this.sweepExpiredConnections()
+      }, sweepIntervalMs)
+      this.expirySweepTimer.unref?.()
+    }
   }
 
   /** Underlying Hono sub-app mounted at `/overlay` via `ctx.webui.registerPublicApp`. */
@@ -599,6 +717,73 @@ export class OverlayServer {
   }
 
   /**
+   * Replace the latest Live2D WebGL stage snapshot and fan out `live2d.snapshot` to `/overlay/live2d`.
+   *
+   * @param state - Live2D WebGL state snapshot, or `null` when `ctx.live2d` is unmounted.
+   */
+  updateLive2dState(state: Live2dOverlayStateSeam | null): void {
+    this.live2dState = state ?? createOfflineLive2dSnapshot(this.now())
+    this.broadcastViewFrame(OverlayViewKind.LIVE2D, 'live2d.snapshot', {
+      type: 'snapshot',
+      state: this.live2dState,
+    })
+  }
+
+  /**
+   * Apply and forward an incremental Live2D WebGL state/lip-sync frame strictly to `/overlay/live2d`.
+   *
+   * @param frame - Push frame emitted by `ctx.live2d.subscribeState`.
+   */
+  pushLive2dFrame(frame: Live2dOverlayPushFrameSeam): void {
+    switch (frame.type) {
+      case 'snapshot':
+        this.live2dState = frame.state
+        break
+      case 'lipSync':
+        this.live2dState = Object.freeze({
+          ...this.live2dState,
+          mouthOpenY: frame.mouthOpenY,
+          updatedAt: frame.ts,
+        })
+        break
+      case 'expression':
+        this.live2dState = Object.freeze({
+          ...this.live2dState,
+          model: Object.freeze({
+            ...this.live2dState.model,
+            currentExpression: frame.currentExpression,
+          }),
+          updatedAt: frame.updatedAt,
+        })
+        break
+      case 'motion':
+        this.live2dState = Object.freeze({
+          ...this.live2dState,
+          activeMotion: frame.activeMotion,
+          updatedAt: frame.updatedAt,
+        })
+        break
+      case 'subtitle':
+        this.live2dState = Object.freeze({
+          ...this.live2dState,
+          subtitle: frame.subtitle,
+          updatedAt: this.now(),
+        })
+        break
+      case 'stage':
+        this.live2dState = Object.freeze({
+          ...this.live2dState,
+          stage: frame.stage,
+          transform: frame.transform,
+          window: frame.window,
+          updatedAt: frame.updatedAt,
+        })
+        break
+    }
+    this.broadcastViewFrame(OverlayViewKind.LIVE2D, `live2d.${frame.type}`, frame)
+  }
+
+  /**
    * Return the view-clipped sanitized snapshot for a single authorized {@link OverlayViewKind}.
    *
    * @param view - Target authorized overlay view.
@@ -614,6 +799,8 @@ export class OverlayServer {
         return this.jukeboxState
       case OverlayViewKind.STATUS:
         return this.statusState
+      case OverlayViewKind.LIVE2D:
+        return this.live2dState
     }
   }
 
@@ -631,9 +818,37 @@ export class OverlayServer {
       client.socket.close(OVERLAY_WS_CLOSE_REVOKED, 'Overlay token revoked')
       closedCount += 1
     }
+    const revokedFrame = 'event: revoked\ndata: {"type":"revoked","reason":"revoked"}\n\n'
     for (const sseClient of [...this.sseClients]) {
       if (sseClient.tokenId !== tokenId) continue
       this.sseClients.delete(sseClient)
+      sseClient.sendChunk(revokedFrame)
+      sseClient.close()
+      closedCount += 1
+    }
+    return closedCount
+  }
+
+  /**
+   * Sweep all active WebSocket and SSE connections whose overlay token has passed `expiresAt`,
+   * disconnecting WS with close code `4001` and notifying SSE clients with `event: revoked`.
+   *
+   * @returns Number of expired overlay connections terminated.
+   */
+  sweepExpiredConnections(): number {
+    const nowMs = this.now()
+    let closedCount = 0
+    for (const client of [...this.wsClients]) {
+      if (client.expiresAt === null || nowMs < client.expiresAt) continue
+      this.wsClients.delete(client)
+      client.socket.close(OVERLAY_WS_CLOSE_REVOKED, 'Overlay token expired')
+      closedCount += 1
+    }
+    const expiredFrame = 'event: revoked\ndata: {"type":"revoked","reason":"expired"}\n\n'
+    for (const sseClient of [...this.sseClients]) {
+      if (sseClient.expiresAt === null || nowMs < sseClient.expiresAt) continue
+      this.sseClients.delete(sseClient)
+      sseClient.sendChunk(expiredFrame)
       sseClient.close()
       closedCount += 1
     }
@@ -667,7 +882,12 @@ export class OverlayServer {
       return
     }
 
-    this.completeReadOnlyWsUpgrade(upgradeCtx, auth.token.id, auth.effectiveView)
+    this.completeReadOnlyWsUpgrade(
+      upgradeCtx,
+      auth.token.id,
+      auth.effectiveView,
+      auth.token.expiresAt,
+    )
   }
 
   private parseUpgradeRequestOrReject(upgradeCtx: WebuiPublicAppUpgradeContextSeam): {
@@ -715,6 +935,10 @@ export class OverlayServer {
    * Close all active overlay WebSocket and SSE connections during plugin teardown.
    */
   closeAll(): void {
+    if (this.expirySweepTimer !== null) {
+      clearInterval(this.expirySweepTimer)
+      this.expirySweepTimer = null
+    }
     for (const client of [...this.wsClients]) {
       client.socket.close(OVERLAY_WS_CLOSE_GOING_AWAY, 'Overlay server shutting down')
     }
@@ -740,10 +964,54 @@ export class OverlayServer {
     })
 
     app.get('/client.js', () => this.handleClientScriptRequest())
+    app.get('/live2d/renderer.js', () => this.handleLive2dRendererScriptRequest())
+    app.get('/live2d/assets/*', (c) => this.handleLive2dProtectedAssetRequest(c))
+    app.get('/live2d/sdk/*', (c) => this.handleLive2dProtectedAssetRequest(c))
     app.get('/events', (c) => this.handleSseRequest(c))
     app.get('/snapshot/:view', (c) => this.handleSnapshotRequest(c))
     app.get('/:view', (c) => this.handleViewHtmlRequest(c))
     return app
+  }
+
+  private async handleLive2dRendererScriptRequest(): Promise<Response> {
+    if (this.readLive2dAsset !== undefined) {
+      const response = await this.readLive2dAsset('/renderer.js')
+      if (response.status === HTTP_STATUS_OK) return response
+    }
+    return new Response(OFFLINE_LIVE2D_RENDERER_FALLBACK_JS, {
+      status: HTTP_STATUS_OK,
+      headers: {
+        'Content-Type': 'text/javascript; charset=utf-8',
+        'Cache-Control': 'no-store',
+        'X-Content-Type-Options': 'nosniff',
+        'Referrer-Policy': 'no-referrer',
+      },
+    })
+  }
+
+  private async handleLive2dProtectedAssetRequest(c: HonoContext): Promise<Response> {
+    if (RAW_TRAVERSAL_SEGMENT_PATTERN.test(c.req.url)) {
+      return c.json({ ok: false, error: 'Forbidden path traversal' }, HTTP_STATUS_FORBIDDEN)
+    }
+    const tokenCandidate = extractOverlayToken(c.req.url, c.req.raw.headers)
+    const auth = await this.authenticateOverlayRequest(tokenCandidate, OverlayViewKind.LIVE2D)
+    if (!auth.isAuthorized) {
+      return c.json({ ok: false, error: auth.reason }, auth.status)
+    }
+    if (this.readLive2dAsset === undefined) {
+      return c.json(
+        { ok: false, error: 'Live2D renderer service is not mounted' },
+        HTTP_STATUS_SERVICE_UNAVAILABLE,
+      )
+    }
+    const pathname = new URL(c.req.url, DUMMY_URL_BASE).pathname
+    const live2dMarker = '/live2d/'
+    const markerIndex = pathname.indexOf(live2dMarker)
+    const subRoute = markerIndex >= 0 ? `/${pathname.slice(markerIndex + live2dMarker.length)}` : ''
+    if (!subRoute.startsWith('/assets/') && !subRoute.startsWith('/sdk/')) {
+      return c.json({ ok: false, error: 'Not Found' }, HTTP_STATUS_NOT_FOUND)
+    }
+    return this.readLive2dAsset(subRoute)
   }
 
   private handleClientScriptRequest(): Response {
@@ -837,11 +1105,13 @@ export class OverlayServer {
     }
 
     const html = renderOverlayDocumentHtml(viewParam, auth.token, this.getViewSnapshot(viewParam))
+    const cspHeader =
+      viewParam === OverlayViewKind.LIVE2D ? OVERLAY_LIVE2D_CSP_HEADER : OVERLAY_CSP_HEADER
     return new Response(html, {
       status: HTTP_STATUS_OK,
       headers: {
         'Content-Type': 'text/html; charset=utf-8',
-        'Content-Security-Policy': OVERLAY_CSP_HEADER,
+        'Content-Security-Policy': cspHeader,
         'X-Content-Type-Options': 'nosniff',
         'Referrer-Policy': 'no-referrer',
         'Cache-Control': 'no-store',
@@ -888,7 +1158,12 @@ export class OverlayServer {
       return c.json({ ok: false, error: limitError }, HTTP_STATUS_TOO_MANY_REQUESTS)
     }
 
-    const stream = this.createSseReadableStream(auth.token.id, viewParam, c.req.raw.signal)
+    const stream = this.createSseReadableStream(
+      auth.token.id,
+      viewParam,
+      auth.token.expiresAt,
+      c.req.raw.signal,
+    )
     return new Response(stream, {
       status: HTTP_STATUS_OK,
       headers: {
@@ -903,6 +1178,7 @@ export class OverlayServer {
   private createSseReadableStream(
     tokenId: string,
     view: OverlayViewKind,
+    expiresAt: number | null,
     signal: AbortSignal,
   ): ReadableStream<Uint8Array> {
     const encoder = new TextEncoder()
@@ -925,6 +1201,7 @@ export class OverlayServer {
         registeredClient = {
           tokenId,
           view,
+          expiresAt,
           sendChunk: (chunk: string) => {
             if (isClosed) return
             if (controller.desiredSize !== null && controller.desiredSize <= 0) {
@@ -962,13 +1239,14 @@ export class OverlayServer {
     upgradeCtx: WebuiPublicAppUpgradeContextSeam,
     tokenId: string,
     view: OverlayViewKind,
+    expiresAt: number | null,
   ): void {
     const incomingReq = upgradeCtx.request as unknown as IncomingMessage
     const duplexSocket = upgradeCtx.socket as unknown as Duplex
     const headBuffer = Buffer.from(upgradeCtx.head)
 
     this.wsServer.handleUpgrade(incomingReq, duplexSocket, headBuffer, (ws) => {
-      const client: OverlayWsClient = { tokenId, view, socket: ws, slowDropCount: 0 }
+      const client: OverlayWsClient = { tokenId, view, expiresAt, socket: ws, slowDropCount: 0 }
       this.wsClients.add(client)
 
       const cleanup = (): void => {

@@ -709,7 +709,14 @@ export const LIVE2D_WEBGL_RENDERER_SCRIPT = `(() => {
 
   // Expose deterministic test/embed hook for /overlay/live2d integration.
   window.__ELYSIA_LIVE2D_APPLY_FRAME__ = handlePushMessage;
-  if (queryParams.get('embed') !== '1') {
+  if (Array.isArray(window.__ELYSIA_LIVE2D_PENDING_FRAMES__)) {
+    const queued = window.__ELYSIA_LIVE2D_PENDING_FRAMES__.splice(0);
+    for (const pendingFrame of queued) {
+      handlePushMessage(pendingFrame);
+    }
+  }
+  const isEmbedded = queryParams.get('embed') === '1' || document.body.dataset.embed === '1';
+  if (!isEmbedded) {
     connectWs();
   }
 })();

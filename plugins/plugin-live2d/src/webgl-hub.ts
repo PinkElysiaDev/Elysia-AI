@@ -73,7 +73,8 @@ const LIVE2D_TOKEN_HEADER = 'x-live2d-token'
 const WS_PROTOCOL_NAME = 'elysia-live2d'
 const WS_PROTOCOL_PREFIX = 'elysia-live2d.'
 const DUMMY_LOOPBACK_ORIGIN = 'http://127.0.0.1'
-const RAW_TRAVERSAL_SEGMENT_PATTERN = /(?:^|\/)(?:\.\.|%2e%2e|%2e\.|\.%2e)(?:\/|$|\?)/i
+const RAW_TRAVERSAL_SEGMENT_PATTERN =
+  /(?:^|\/|%2f|%5c|\\)(?:\.\.|%2e%2e|%2e\.|\.%2e)(?:\/|%2f|%5c|\\|$|\?)/i
 
 const STATIC_MIME_AND_CAP_BY_EXT: Readonly<
   Record<string, { readonly mime: string; readonly maxBytes: number }>
@@ -279,6 +280,49 @@ export class Live2dWebglHub {
   }
 
   /**
+   * Serve a confined static Live2D renderer script, model/background asset, or optional Cubism SDK
+   * file by sub-route path for pre-authenticated in-process callers (such as `/overlay/live2d`).
+   *
+   * Enforces identical path-traversal blocking, MIME whitelisting, and `fstat`-confined bounded
+   * reads as direct `/public/plugin-live2d` requests.
+   *
+   * @param routePath - Sub-route path (`/renderer.js`, `/assets/model/*`, `/assets/bg/*`, `/sdk/*`).
+   * @returns Fetch-standard {@link Response}.
+   */
+  async serveAssetByRoutePath(routePath: string): Promise<Response> {
+    if (RAW_TRAVERSAL_SEGMENT_PATTERN.test(routePath)) {
+      return buildTextResponse(HTTP_STATUS_FORBIDDEN, 'Forbidden', 'text/plain')
+    }
+    const normalizedPath = routePath.startsWith('/') ? routePath : `/${routePath}`
+    if (normalizedPath === '/renderer.js') {
+      return new Response(LIVE2D_WEBGL_RENDERER_SCRIPT, {
+        status: HTTP_STATUS_OK,
+        headers: {
+          'Content-Type': 'text/javascript; charset=utf-8',
+          'Cache-Control': 'no-cache',
+          'X-Content-Type-Options': 'nosniff',
+        },
+      })
+    }
+    if (normalizedPath.startsWith('/assets/model/')) {
+      return this.serveConfinedStaticAsset(
+        this.options.modelsDir,
+        normalizedPath.slice('/assets/model/'.length),
+      )
+    }
+    if (normalizedPath.startsWith('/assets/bg/')) {
+      return this.serveConfinedStaticAsset(
+        this.options.stageBackgroundDir,
+        normalizedPath.slice('/assets/bg/'.length),
+      )
+    }
+    if (normalizedPath === `/sdk/${CUBISM_CORE_JS_FILENAME}`) {
+      return this.serveConfinedStaticAsset(this.options.sdkDir, CUBISM_CORE_JS_FILENAME)
+    }
+    return buildTextResponse(HTTP_STATUS_NOT_FOUND, 'Not Found', 'text/plain')
+  }
+
+  /**
    * Handle an incoming HTTP WebSocket upgrade request from either `ctx.webui` `onUpgrade`
    * or the standalone loopback HTTP server.
    */
@@ -475,14 +519,7 @@ export class Live2dWebglHub {
     const pathname = url.pathname
 
     if (pathname === '/renderer.js') {
-      return new Response(LIVE2D_WEBGL_RENDERER_SCRIPT, {
-        status: HTTP_STATUS_OK,
-        headers: {
-          'Content-Type': 'text/javascript; charset=utf-8',
-          'Cache-Control': 'no-cache',
-          'X-Content-Type-Options': 'nosniff',
-        },
-      })
+      return this.serveAssetByRoutePath(pathname)
     }
 
     const candidateToken = extractTokenFromRequest(url, request.headers)
@@ -513,22 +550,12 @@ export class Live2dWebglHub {
       )
     }
 
-    if (pathname.startsWith('/assets/model/')) {
-      return this.serveConfinedStaticAsset(
-        this.options.modelsDir,
-        pathname.slice('/assets/model/'.length),
-      )
-    }
-
-    if (pathname.startsWith('/assets/bg/')) {
-      return this.serveConfinedStaticAsset(
-        this.options.stageBackgroundDir,
-        pathname.slice('/assets/bg/'.length),
-      )
-    }
-
-    if (pathname === `/sdk/${CUBISM_CORE_JS_FILENAME}`) {
-      return this.serveConfinedStaticAsset(this.options.sdkDir, CUBISM_CORE_JS_FILENAME)
+    if (
+      pathname.startsWith('/assets/model/') ||
+      pathname.startsWith('/assets/bg/') ||
+      pathname === `/sdk/${CUBISM_CORE_JS_FILENAME}`
+    ) {
+      return this.serveAssetByRoutePath(pathname)
     }
 
     return buildTextResponse(HTTP_STATUS_NOT_FOUND, 'Not Found', 'text/plain')

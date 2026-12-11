@@ -358,6 +358,7 @@ export class TriChannelOutputDispatcher {
   }>()
   private subtitleClearTimer: unknown | null = null
   private subtitleRoomId: string | null = null
+  private activeTtsRoomId: string | null = null
   private isDisposed = false
 
   /**
@@ -522,7 +523,10 @@ export class TriChannelOutputDispatcher {
     } else {
       this.clearAllDanmakuQueues()
     }
-    this.triggerStopTts(roomId)
+    if (roomId.length === 0 || this.activeTtsRoomId === null || this.activeTtsRoomId === roomId) {
+      this.activeTtsRoomId = null
+      this.triggerStopTts(roomId)
+    }
   }
 
   /**
@@ -535,6 +539,7 @@ export class TriChannelOutputDispatcher {
     }
     this.clearSubtitleStateAndOverlay()
     this.clearAllDanmakuQueues()
+    this.activeTtsRoomId = null
     this.triggerStopTts('*')
   }
 
@@ -583,6 +588,7 @@ export class TriChannelOutputDispatcher {
       this.subtitleClearTimer = null
     }
     this.subtitleRoomId = null
+    this.activeTtsRoomId = null
     for (const queue of this.danmakuQueues.values()) {
       queue.generation += 1
       queue.tail = Promise.resolve()
@@ -685,13 +691,15 @@ export class TriChannelOutputDispatcher {
     if (this.outputConfig.enableTts) {
       tasks.push({
         channel: 'tts.speak',
-        run: () =>
-          this.sinks.speakTts({
+        run: () => {
+          this.activeTtsRoomId = roomId.length > 0 ? roomId : null
+          return this.sinks.speakTts({
             text: cleanText,
             emotion: emotion ?? undefined,
             channelId: this.ttsChannelOverride ?? undefined,
             ...(shouldInterruptTts ? { interrupt: true } : {}),
-          }),
+          })
+        },
       })
     }
     return tasks

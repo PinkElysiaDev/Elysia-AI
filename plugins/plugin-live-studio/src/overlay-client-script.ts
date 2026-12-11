@@ -214,11 +214,40 @@ export const OVERLAY_CLIENT_SCRIPT = `(() => {
     box.replaceChildren(badge, online, emotion, meters);
   }
 
+  function forwardLive2dFrame(frame) {
+    if (!frame || typeof frame !== 'object') return;
+    if (typeof window.__ELYSIA_LIVE2D_APPLY_FRAME__ === 'function') {
+      window.__ELYSIA_LIVE2D_APPLY_FRAME__(frame);
+      return;
+    }
+    if (!Array.isArray(window.__ELYSIA_LIVE2D_PENDING_FRAMES__)) {
+      window.__ELYSIA_LIVE2D_PENDING_FRAMES__ = [];
+    }
+    window.__ELYSIA_LIVE2D_PENDING_FRAMES__.push(frame);
+    if (frame.type === 'snapshot' && frame.state) {
+      const badge = document.getElementById('backend-badge');
+      const modelBadge = document.getElementById('model-badge');
+      if (badge && frame.state.backend) badge.textContent = String(frame.state.backend);
+      if (modelBadge && frame.state.model) {
+        modelBadge.textContent = frame.state.model.loaded
+          ? 'model: ' + String(frame.state.model.path || '')
+          : 'model: idle';
+      }
+    } else if (frame.type === 'lipSync' && typeof frame.mouthOpenY === 'number') {
+      const pct = Math.round(Math.max(0, Math.min(1, frame.mouthOpenY)) * 100);
+      const valEl = document.getElementById('mouth-value');
+      const fillEl = document.getElementById('mouth-bar-fill');
+      if (valEl) valEl.textContent = String(pct) + '%';
+      if (fillEl) fillEl.style.width = String(pct) + '%';
+    }
+  }
+
   function applySnapshot(snapshot) {
     if (view === 'danmaku') renderDanmakuSnapshot(snapshot);
     else if (view === 'subtitle') renderSubtitle(snapshot);
     else if (view === 'jukebox') renderJukebox(snapshot);
     else if (view === 'status') renderStatus(snapshot);
+    else if (view === 'live2d') forwardLive2dFrame({ type: 'snapshot', state: snapshot });
   }
 
   function handleEnvelope(msg) {
@@ -227,10 +256,37 @@ export const OVERLAY_CLIENT_SCRIPT = `(() => {
       applySnapshot(msg.snapshot);
       return;
     }
+    if (msg.type === 'revoked') {
+      stopped = true;
+      return;
+    }
     if (msg.type === 'danmaku.item') appendDanmakuItem(msg.payload);
     else if (msg.type === 'subtitle.show' || msg.type === 'subtitle.clear') renderSubtitle(msg.payload);
     else if (msg.type === 'jukebox.snapshot') renderJukebox(msg.payload);
     else if (msg.type === 'status.update') renderStatus(msg.payload);
+    else if (typeof msg.type === 'string' && msg.type.startsWith('live2d.')) {
+      forwardLive2dFrame(msg.payload);
+    }
+  }
+
+  function probeOverlayAuthStatus() {
+    if (typeof window.fetch !== 'function') return Promise.resolve(true);
+    const probeUrl =
+      overlayBase +
+      '/snapshot/' +
+      encodeURIComponent(view) +
+      '?token=' +
+      encodeURIComponent(token);
+    return window
+      .fetch(probeUrl, { method: 'GET', cache: 'no-store' })
+      .then((res) => {
+        if (res.status === 401 || res.status === 403) {
+          stopped = true;
+          return false;
+        }
+        return true;
+      })
+      .catch(() => true);
   }
 
   function scheduleReconnect() {
@@ -268,10 +324,24 @@ export const OVERLAY_CLIENT_SCRIPT = `(() => {
     source.addEventListener('subtitle.clear', onEvent);
     source.addEventListener('jukebox.snapshot', onEvent);
     source.addEventListener('status.update', onEvent);
+    source.addEventListener('live2d.snapshot', onEvent);
+    source.addEventListener('live2d.lipSync', onEvent);
+    source.addEventListener('live2d.expression', onEvent);
+    source.addEventListener('live2d.motion', onEvent);
+    source.addEventListener('live2d.subtitle', onEvent);
+    source.addEventListener('live2d.stage', onEvent);
+    source.addEventListener('revoked', () => {
+      stopped = true;
+      source.close();
+      if (sse === source) sse = null;
+    });
     source.onerror = () => {
       source.close();
       if (sse === source) sse = null;
-      scheduleReconnect();
+      if (stopped) return;
+      void probeOverlayAuthStatus().then((isStillValid) => {
+        if (isStillValid && !stopped) scheduleReconnect();
+      });
     };
   }
 
@@ -306,12 +376,15 @@ export const OVERLAY_CLIENT_SCRIPT = `(() => {
         stopped = true;
         return;
       }
-      if (!wsEverOpened) {
-        useSseFallback = true;
-        connectSse();
-        return;
-      }
-      scheduleReconnect();
+      void probeOverlayAuthStatus().then((isStillValid) => {
+        if (!isStillValid || stopped) return;
+        if (!wsEverOpened) {
+          useSseFallback = true;
+          connectSse();
+          return;
+        }
+        scheduleReconnect();
+      });
     };
     socket.onerror = () => {
       if (socket.readyState === window.WebSocket.OPEN || socket.readyState === window.WebSocket.CONNECTING) {

@@ -284,6 +284,17 @@ export class Live2dService extends Service implements Live2dServiceApi {
     return this.webglHub
   }
 
+  /** @inheritdoc */
+  async serveWebglAsset(routePath: string): Promise<Response> {
+    if (this.webglHub === null) {
+      return new Response('Live2D WebGL renderer offline', {
+        status: 503,
+        headers: { 'Content-Type': 'text/plain; charset=utf-8', 'Cache-Control': 'no-store' },
+      })
+    }
+    return this.webglHub.serveAssetByRoutePath(routePath)
+  }
+
   /** Initialize SDK availability detection, start WebGL hub, mount addons, and load initial model. */
   async [Service.init](): Promise<void> {
     await this.serviceCtx.effect(async () => {
