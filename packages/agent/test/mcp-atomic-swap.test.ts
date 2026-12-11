@@ -810,6 +810,9 @@ describe('HttpMcpTransport Streamable HTTP JSON/SSE, session ID, and SSRF defens
       if (init.method === 'DELETE') {
         return new Response(null, { status: HTTP_STATUS_ACCEPTED })
       }
+      if (init.method === 'GET') {
+        return new Response(null, { status: 405 })
+      }
       const payload = JSON.parse(String(init.body ?? '{}')) as {
         readonly id?: number
         readonly method: string
@@ -897,9 +900,10 @@ describe('HttpMcpTransport Streamable HTTP JSON/SSE, session ID, and SSRF defens
     secretToken = 'token-v2'
     const tools = await transport.listTools()
     expect(tools).toHaveLength(1)
-    expect(seenRequests[2]?.headers['mcp-session-id']).toBe('mcp-sess-abc')
-    expect(seenRequests[2]?.headers.authorization).toBe('Bearer token-v2')
-    expect(seenRequests[2]?.headers['x-client-tag']).toBe('elysia')
+    const postRequests = seenRequests.filter((req) => req.method === 'POST')
+    expect(postRequests[2]?.headers['mcp-session-id']).toBe('mcp-sess-abc')
+    expect(postRequests[2]?.headers.authorization).toBe('Bearer token-v2')
+    expect(postRequests[2]?.headers['x-client-tag']).toBe('elysia')
 
     const callResult = await transport.callTool('remote_echo', { text: 'hello' })
     expect(callResult.content[0]?.text).toBe('sse-ok')
@@ -1485,5 +1489,151 @@ describe('McpManager workspace pooling, turn-boundary refresh, reconnect backoff
     await fiber.dispose()
     expect(mockTransport.closeCalls).toBe(1)
     expect(registry.size).toBe(0)
+  })
+
+  it('A4-D7: opens standalone GET SSE notification stream, reconnects with Last-Event-ID, handles 405 gracefully, and aborts on close', async () => {
+    const getRequests: { readonly headers: Record<string, string> }[] = []
+    let isSecondStreamCancelled = false
+
+    const transport = new HttpMcpTransport({
+      config: createGithubConfig({
+        id: 'standalone-sse',
+        transport: McpTransportType.STREAMABLE_HTTP,
+        url: 'https://mcp.example.com/v1',
+      }),
+      notificationReconnectBaseMs: 20,
+      notificationReconnectMaxMs: 50,
+      fetchFn: async (_url, init) => {
+        const headers = (init.headers ?? {}) as Record<string, string>
+        if (init.method === 'DELETE') {
+          return new Response(null, { status: HTTP_STATUS_ACCEPTED })
+        }
+        if (init.method === 'GET') {
+          getRequests.push({ headers: { ...headers } })
+          const attempt = getRequests.length
+          if (attempt === 1) {
+            const firstPayload = [
+              'id: evt-101',
+              'retry: 25',
+              `data: ${JSON.stringify({ jsonrpc: '2.0', method: McpMethod.TOOLS_LIST_CHANGED })}`,
+              '',
+              '',
+            ].join('\n')
+            const stream = new ReadableStream<Uint8Array>({
+              start(controller) {
+                controller.enqueue(new TextEncoder().encode(firstPayload))
+                controller.close()
+              },
+            })
+            return new Response(stream, {
+              status: HTTP_STATUS_OK,
+              headers: { 'content-type': 'text/event-stream; charset=utf-8' },
+            })
+          }
+          const secondPayload = [
+            'id: evt-102',
+            `data: ${JSON.stringify({ jsonrpc: '2.0', method: 'notifications/resources/updated', params: { uri: 'memo://1' } })}`,
+            '',
+            '',
+          ].join('\n')
+          const stream = new ReadableStream<Uint8Array>({
+            start(controller) {
+              controller.enqueue(new TextEncoder().encode(secondPayload))
+            },
+            cancel() {
+              isSecondStreamCancelled = true
+            },
+          })
+          return new Response(stream, {
+            status: HTTP_STATUS_OK,
+            headers: { 'content-type': 'text/event-stream' },
+          })
+        }
+        const payload = JSON.parse(String(init.body ?? '{}')) as {
+          readonly id?: number
+          readonly method: string
+        }
+        if (payload.method === McpMethod.INITIALIZE) {
+          return new Response(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: payload.id,
+              result: { protocolVersion: '2025-03-26' },
+            }),
+            {
+              status: HTTP_STATUS_OK,
+              headers: { 'content-type': 'application/json', 'mcp-session-id': 'sse-sess-1' },
+            },
+          )
+        }
+        return new Response(null, { status: HTTP_STATUS_ACCEPTED })
+      },
+      dnsLookup: async () => PUBLIC_IPV4_RECORD,
+      logger: NOOP_LOGGER,
+    })
+
+    const received: McpNotification[] = []
+    transport.onNotification((item) => received.push(item))
+
+    await transport.connect()
+    await waitForCondition(() => received.length >= 2)
+
+    expect(received.map((n) => n.method)).toEqual([
+      McpMethod.TOOLS_LIST_CHANGED,
+      'notifications/resources/updated',
+    ])
+    expect(getRequests[0]?.headers.accept).toBe('text/event-stream')
+    expect(getRequests[0]?.headers['mcp-session-id']).toBe('sse-sess-1')
+    expect(getRequests[0]?.headers['last-event-id']).toBeUndefined()
+    expect(getRequests[1]?.headers['last-event-id']).toBe('evt-101')
+
+    await transport.close()
+    await waitForCondition(() => isSecondStreamCancelled)
+
+    // Verify 405 Method Not Allowed gracefully disables GET SSE without retrying
+    let get405Count = 0
+    const noSseTransport = new HttpMcpTransport({
+      config: createGithubConfig({
+        id: 'no-get-sse',
+        transport: McpTransportType.STREAMABLE_HTTP,
+        url: 'https://mcp.example.com/v1',
+      }),
+      notificationReconnectBaseMs: 10,
+      fetchFn: async (_url, init) => {
+        if (init.method === 'GET') {
+          get405Count += 1
+          return new Response(null, { status: 405 })
+        }
+        const payload = JSON.parse(String(init.body ?? '{}')) as {
+          readonly id?: number
+          readonly method: string
+        }
+        if (payload.method === McpMethod.INITIALIZE) {
+          return new Response(
+            JSON.stringify({
+              jsonrpc: '2.0',
+              id: payload.id,
+              result: { protocolVersion: '2025-03-26' },
+            }),
+            { status: HTTP_STATUS_OK, headers: { 'content-type': 'application/json' } },
+          )
+        }
+        if (payload.method === McpMethod.TOOLS_LIST) {
+          return new Response(
+            JSON.stringify({ jsonrpc: '2.0', id: payload.id, result: { tools: [] } }),
+            { status: HTTP_STATUS_OK, headers: { 'content-type': 'application/json' } },
+          )
+        }
+        return new Response(null, { status: HTTP_STATUS_ACCEPTED })
+      },
+      dnsLookup: async () => PUBLIC_IPV4_RECORD,
+      logger: NOOP_LOGGER,
+    })
+
+    await noSseTransport.connect()
+    await new Promise((resolve) => setTimeout(resolve, 60))
+    expect(get405Count).toBe(1)
+    expect(await noSseTransport.listTools()).toEqual([])
+    await noSseTransport.close()
   })
 })

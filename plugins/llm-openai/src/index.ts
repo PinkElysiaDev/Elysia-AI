@@ -36,6 +36,7 @@ export {
   buildOpenAIModelList,
   createChatCompletionsStreamMapper,
   createResponsesStreamMapper,
+  isOpenAIReasoningModel,
   mapChatFinishReason,
   mapRequestToChatCompletionsPayload,
   mapRequestToResponsesPayload,

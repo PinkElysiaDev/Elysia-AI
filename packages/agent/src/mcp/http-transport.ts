@@ -54,14 +54,20 @@ const HTTP_STATUS_NOT_MODIFIED = 304
 const HTTP_STATUS_BAD_REQUEST = 400
 const HTTP_STATUS_FORBIDDEN = 403
 const HTTP_STATUS_NOT_FOUND = 404
+const HTTP_STATUS_METHOD_NOT_ALLOWED = 405
 const HTTP_STATUS_TOO_MANY_REQUESTS = 429
 const HTTP_STATUS_SERVER_ERROR_MIN = 500
+const HTTP_STATUS_NOT_IMPLEMENTED = 501
 const HTTP_STATUS_GATEWAY_TIMEOUT = 504
 
 const MAX_HTTP_RESPONSE_BYTES = 4_194_304
 const MAX_HTTP_REDIRECTS = 3
 const MAX_LIST_TOOLS_PAGES = 32
 const SESSION_DELETE_TIMEOUT_MS = 2_000
+const DEFAULT_NOTIFICATION_RECONNECT_BASE_MS = 1_000
+const DEFAULT_NOTIFICATION_RECONNECT_MAX_MS = 30_000
+const MIN_SERVER_SSE_RETRY_MS = 100
+const MAX_BACKOFF_EXPONENT = 6
 const SSE_EVENT_DELIMITER = '\n\n'
 
 const HTTP_PROTOCOL = 'http:'
@@ -72,6 +78,7 @@ const DECIMAL_RADIX = 10
 const MAX_ASCII_CONTROL_CODE = 0x1f
 const ASCII_DEL_CODE = 0x7f
 const ABORT_EVENT_NAME = 'abort' as const
+const HTTP_METHOD_GET = 'GET'
 const HTTP_METHOD_POST = 'POST'
 const HTTP_METHOD_DELETE = 'DELETE'
 const REDIRECT_MODE_MANUAL = 'manual' as const
@@ -88,10 +95,13 @@ const JSON_CONTENT_TYPE = 'application/json'
 const SSE_CONTENT_TYPE = 'text/event-stream'
 const UTF8_ENCODING = 'utf-8'
 const SSE_DATA_PREFIX = 'data:'
+const SSE_ID_PREFIX = 'id:'
+const SSE_RETRY_PREFIX = 'retry:'
 const SSE_COMMENT_PREFIX = ':'
 const CARRIAGE_RETURN_CHAR = '\r'
 const CRLF_NORMALIZE_PATTERN = /\r\n?/g
 const ENCODED_NULL_PATTERN = /%00/i
+const DECIMAL_DIGITS_PATTERN = /^\d+$/
 
 const ALLOWED_PROTOCOLS: readonly string[] = Object.freeze([HTTP_PROTOCOL, HTTPS_PROTOCOL])
 const ALLOWED_PROTOCOL_SET: ReadonlySet<string> = new Set(ALLOWED_PROTOCOLS)
@@ -168,6 +178,15 @@ export interface HttpMcpTransportOptions {
   readonly fetchFn?: McpFetchFn
   /** Injectable DNS resolver for SSRF checks (defaults to `@elysia-ai/kernel` lookup). */
   readonly dnsLookup?: McpDnsLookupFn
+  /**
+   * Whether to open a standalone `GET` SSE server-notification stream after `initialize`
+   * per MCP Streamable HTTP 2025-03-26 (defaults to `true`; gracefully disables on HTTP 405).
+   */
+  readonly enableNotificationStream?: boolean
+  /** Initial reconnect delay for the standalone `GET` SSE stream in milliseconds (defaults to `1000`). */
+  readonly notificationReconnectBaseMs?: number
+  /** Maximum reconnect delay for the standalone `GET` SSE stream in milliseconds (defaults to `30000`). */
+  readonly notificationReconnectMaxMs?: number
 }
 
 function stripIpv6Brackets(hostname: string): string {
@@ -576,15 +595,77 @@ function processJsonRpcPayload(
   return { matchedResult, notifications }
 }
 
-function extractSseEventData(rawBlock: string): string | null {
+interface ParsedSseEventFrame {
+  readonly data: string | null
+  readonly id: string | null
+  readonly retryMs: number | null
+}
+
+function stripLeadingSseSpace(value: string): string {
+  return value.startsWith(' ') ? value.slice(1) : value
+}
+
+function extractSseEventFrame(rawBlock: string): ParsedSseEventFrame {
   const dataLines: string[] = []
+  let id: string | null = null
+  let retryMs: number | null = null
+
   for (const rawLine of rawBlock.split('\n')) {
     if (rawLine.length === 0 || rawLine.startsWith(SSE_COMMENT_PREFIX)) continue
-    if (!rawLine.startsWith(SSE_DATA_PREFIX)) continue
-    const afterColon = rawLine.slice(SSE_DATA_PREFIX.length)
-    dataLines.push(afterColon.startsWith(' ') ? afterColon.slice(1) : afterColon)
+    if (rawLine.startsWith(SSE_DATA_PREFIX)) {
+      dataLines.push(stripLeadingSseSpace(rawLine.slice(SSE_DATA_PREFIX.length)))
+    } else if (rawLine.startsWith(SSE_ID_PREFIX)) {
+      const candidateId = stripLeadingSseSpace(rawLine.slice(SSE_ID_PREFIX.length))
+      if (!candidateId.includes('\0')) id = candidateId
+    } else if (rawLine.startsWith(SSE_RETRY_PREFIX)) {
+      const rawRetry = stripLeadingSseSpace(rawLine.slice(SSE_RETRY_PREFIX.length)).trim()
+      if (DECIMAL_DIGITS_PATTERN.test(rawRetry)) {
+        const parsed = Number.parseInt(rawRetry, DECIMAL_RADIX)
+        if (Number.isSafeInteger(parsed) && parsed >= 0) retryMs = parsed
+      }
+    }
   }
-  return dataLines.length > 0 ? dataLines.join('\n') : null
+  return {
+    data: dataLines.length > 0 ? dataLines.join('\n') : null,
+    id,
+    retryMs,
+  }
+}
+
+function parseJsonRpcNotificationsOnly(rawJson: string): readonly McpNotification[] | null {
+  let parsed: unknown
+  try {
+    parsed = JSON.parse(rawJson)
+  } catch {
+    return null
+  }
+  const frames = Array.isArray(parsed) ? parsed : [parsed]
+  const notifications: McpNotification[] = []
+  for (const frame of frames) {
+    if (isPlainRecord(frame) && frame.id === undefined && typeof frame.method === 'string') {
+      notifications.push({
+        method: frame.method,
+        params: isPlainRecord(frame.params) ? frame.params : undefined,
+      })
+    }
+  }
+  return notifications
+}
+
+function sleepAbortable(delayMs: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.reject(signal.reason)
+  return new Promise<void>((resolve, reject) => {
+    const onAbort = (): void => {
+      clearTimeout(timer)
+      reject(signal.reason)
+    }
+    const timer = setTimeout(() => {
+      signal.removeEventListener(ABORT_EVENT_NAME, onAbort)
+      resolve()
+    }, delayMs)
+    timer.unref?.()
+    signal.addEventListener(ABORT_EVENT_NAME, onAbort, { once: true })
+  })
 }
 
 /**
@@ -603,9 +684,14 @@ export class HttpMcpTransport implements McpTransport {
   readonly #logger: McpLogger | undefined
   readonly #customFetchFn: McpFetchFn | undefined
   readonly #dnsLookup: McpDnsLookupFn | undefined
+  readonly #isNotificationStreamEnabled: boolean
+  readonly #notificationReconnectBaseMs: number
+  readonly #notificationReconnectMaxMs: number
 
   #isConnected = false
   #sessionId: string | null = null
+  #lastNotificationEventId: string | null = null
+  #notificationStreamTask: Promise<void> | null = null
   #nextRequestId = 1
   #closeController = new AbortController()
   readonly #notificationHandlers = new Set<(notification: McpNotification) => void>()
@@ -634,6 +720,15 @@ export class HttpMcpTransport implements McpTransport {
     this.#logger = options.logger
     this.#customFetchFn = options.fetchFn
     this.#dnsLookup = options.dnsLookup
+    this.#isNotificationStreamEnabled = options.enableNotificationStream !== false
+    this.#notificationReconnectBaseMs = Math.max(
+      1,
+      options.notificationReconnectBaseMs ?? DEFAULT_NOTIFICATION_RECONNECT_BASE_MS,
+    )
+    this.#notificationReconnectMaxMs = Math.max(
+      this.#notificationReconnectBaseMs,
+      options.notificationReconnectMaxMs ?? DEFAULT_NOTIFICATION_RECONNECT_MAX_MS,
+    )
   }
 
   /** Whether the HTTP MCP session has completed initialization. */
@@ -659,6 +754,7 @@ export class HttpMcpTransport implements McpTransport {
       this.#closeController = new AbortController()
     }
     this.#sessionId = null
+    this.#lastNotificationEventId = null
 
     await this.#sendRpcRequest(McpMethod.INITIALIZE, buildMcpInitializeParams(), {
       signal,
@@ -669,6 +765,9 @@ export class HttpMcpTransport implements McpTransport {
       timeoutMs: this.#defaultTimeoutMs,
     })
     this.#isConnected = true
+    if (this.#isNotificationStreamEnabled) {
+      this.#startNotificationStream(this.#closeController.signal)
+    }
   }
 
   /**
@@ -763,8 +862,11 @@ export class HttpMcpTransport implements McpTransport {
    */
   async close(options?: { readonly graceMs?: number }): Promise<void> {
     const activeSessionId = this.#sessionId
+    const activeStreamTask = this.#notificationStreamTask
     this.#isConnected = false
     this.#sessionId = null
+    this.#lastNotificationEventId = null
+    this.#notificationStreamTask = null
     this.#closeController.abort(
       createMcpError(
         McpErrorCode.TRANSPORT_CLOSED,
@@ -772,6 +874,9 @@ export class HttpMcpTransport implements McpTransport {
         { details: { serverId: this.serverId } },
       ),
     )
+    if (activeStreamTask !== null) {
+      await activeStreamTask.catch(() => {})
+    }
 
     if (!activeSessionId) return
     const deleteBudgetMs = Math.min(
@@ -893,10 +998,221 @@ export class HttpMcpTransport implements McpTransport {
     }
   }
 
+  async #buildNotificationStreamHeaders(): Promise<Record<string, string>> {
+    const dynamicHeaders = this.#resolveHeaders ? await this.#resolveHeaders() : undefined
+    const headers: Record<string, string> = {
+      ...this.#config.headers,
+      ...dynamicHeaders,
+      [ACCEPT_HEADER]: SSE_CONTENT_TYPE,
+      [MCP_PROTOCOL_HEADER]: MCP_PROTOCOL_VERSION,
+    }
+    if (this.#sessionId) {
+      headers[MCP_SESSION_HEADER] = this.#sessionId
+    }
+    if (this.#lastNotificationEventId !== null) {
+      headers[LAST_EVENT_ID_HEADER] = this.#lastNotificationEventId
+    }
+    return headers
+  }
+
+  #startNotificationStream(signal: AbortSignal): void {
+    const task = this.#runNotificationStreamLoop(signal).catch((error: unknown) => {
+      if (signal.aborted || !this.#isConnected) return
+      this.#logger?.warn(
+        { serverId: this.serverId, err: error },
+        'mcp standalone GET notification stream terminated unexpectedly',
+      )
+    })
+    this.#notificationStreamTask = task
+  }
+
+  async #runNotificationStreamLoop(signal: AbortSignal): Promise<void> {
+    let hasEstablishedOnce = false
+    let reconnectAttempt = 0
+    let serverRetryMs: number | null = null
+
+    while (this.#isConnected && !signal.aborted) {
+      try {
+        const headers = await this.#buildNotificationStreamHeaders()
+        const response = await this.#fetchWithSsrfRedirects(HTTP_METHOD_GET, headers, signal)
+        this.#captureSessionIdHeader(response)
+
+        if (
+          response.status === HTTP_STATUS_METHOD_NOT_ALLOWED ||
+          response.status === HTTP_STATUS_NOT_IMPLEMENTED
+        ) {
+          void response.body?.cancel().catch(() => {})
+          this.#logger?.debug(
+            { serverId: this.serverId, status: response.status },
+            'mcp server does not advertise standalone GET SSE stream; disabling listener',
+          )
+          return
+        }
+
+        if (response.status === HTTP_STATUS_NOT_FOUND) {
+          void response.body?.cancel().catch(() => {})
+          if (hasEstablishedOnce && this.#sessionId !== null) {
+            this.#handleSessionExpired(
+              createMcpError(
+                McpErrorCode.TRANSPORT_CLOSED,
+                `MCP HTTP session "${this.#sessionId}" expired on "${this.serverId}" (GET 404)`,
+                {
+                  httpStatus: HTTP_STATUS_NOT_FOUND,
+                  retryable: true,
+                  details: { serverId: this.serverId },
+                },
+              ),
+            )
+          }
+          return
+        }
+
+        if (response.status < HTTP_STATUS_OK_MIN || response.status > HTTP_STATUS_OK_MAX) {
+          void response.body?.cancel().catch(() => {})
+          if (!isRetryableHttpStatus(response.status)) {
+            this.#logger?.debug(
+              { serverId: this.serverId, status: response.status },
+              'mcp standalone GET SSE stream returned non-retryable status; disabling listener',
+            )
+            return
+          }
+        } else {
+          const mediaType = normalizeMediaType(response.headers.get(CONTENT_TYPE_HEADER))
+          if (mediaType !== SSE_CONTENT_TYPE || !response.body) {
+            void response.body?.cancel().catch(() => {})
+            return
+          }
+          hasEstablishedOnce = true
+          reconnectAttempt = 0
+          const updatedRetry = await this.#consumeNotificationSseStream(response.body, signal)
+          if (updatedRetry !== null) serverRetryMs = updatedRetry
+        }
+      } catch (error: unknown) {
+        if (signal.aborted || !this.#isConnected) return
+        if (ElysiaError.is(error) && error.code === McpErrorCode.SSRF_BLOCKED) {
+          this.#logger?.warn(
+            { serverId: this.serverId, err: error },
+            'mcp standalone GET SSE stream blocked by SSRF guard; disabling listener',
+          )
+          return
+        }
+        this.#logger?.debug(
+          { serverId: this.serverId, err: error },
+          'mcp standalone GET SSE stream disconnected; scheduling reconnect',
+        )
+      }
+
+      if (signal.aborted || !this.#isConnected) return
+      const delayMs = this.#computeNotificationReconnectDelay(reconnectAttempt, serverRetryMs)
+      reconnectAttempt += 1
+      try {
+        await sleepAbortable(delayMs, signal)
+      } catch {
+        return
+      }
+    }
+  }
+
+  #computeNotificationReconnectDelay(attempt: number, serverRetryMs: number | null): number {
+    if (serverRetryMs !== null) {
+      return Math.min(
+        this.#notificationReconnectMaxMs,
+        Math.max(MIN_SERVER_SSE_RETRY_MS, serverRetryMs),
+      )
+    }
+    const factor = 2 ** Math.min(attempt, MAX_BACKOFF_EXPONENT)
+    return Math.min(this.#notificationReconnectMaxMs, this.#notificationReconnectBaseMs * factor)
+  }
+
+  async #consumeNotificationSseStream(
+    body: ReadableStream<Uint8Array>,
+    signal: AbortSignal,
+  ): Promise<number | null> {
+    const reader = body.getReader()
+    const decoder = new TextDecoder(UTF8_ENCODING, { fatal: false })
+    let buffer = ''
+    let hasTrailingCr = false
+    let pendingEventBytes = 0
+    let latestRetryMs: number | null = null
+
+    try {
+      while (true) {
+        signal.throwIfAborted()
+        const { done, value } = await raceWithAbortSignal(reader.read(), signal)
+        if (done) break
+        pendingEventBytes += value.byteLength
+        if (pendingEventBytes > MAX_HTTP_RESPONSE_BYTES) {
+          throw createMcpError(
+            McpErrorCode.PROTOCOL_ERROR,
+            `MCP notification SSE event from "${this.serverId}" exceeded byte limit`,
+            { details: { serverId: this.serverId, maxBytes: MAX_HTTP_RESPONSE_BYTES } },
+          )
+        }
+        const rawChunk: string =
+          (hasTrailingCr ? CARRIAGE_RETURN_CHAR : '') + decoder.decode(value, { stream: true })
+        hasTrailingCr = rawChunk.endsWith(CARRIAGE_RETURN_CHAR)
+        const readyText = hasTrailingCr ? rawChunk.slice(0, -1) : rawChunk
+        buffer += readyText.replace(CRLF_NORMALIZE_PATTERN, '\n')
+        const drained = this.#drainNotificationSseBuffer(buffer)
+        buffer = drained.remaining
+        if (drained.retryMs !== null) latestRetryMs = drained.retryMs
+        // Reset per-event byte budget once completed events are drained so long streams never hit a lifetime cap.
+        pendingEventBytes = Buffer.byteLength(buffer, 'utf8')
+      }
+
+      const finalText = (hasTrailingCr ? CARRIAGE_RETURN_CHAR : '') + decoder.decode()
+      const tail = (buffer + finalText.replace(CRLF_NORMALIZE_PATTERN, '\n')).trim()
+      if (tail.length > 0) {
+        const tailRetry = this.#processNotificationSseBlock(tail)
+        if (tailRetry !== null) latestRetryMs = tailRetry
+      }
+      return latestRetryMs
+    } finally {
+      cancelReaderQuietly(reader)
+    }
+  }
+
+  #drainNotificationSseBuffer(buffer: string): {
+    readonly remaining: string
+    readonly retryMs: number | null
+  } {
+    let remaining = buffer
+    let retryMs: number | null = null
+    let separatorIndex = remaining.indexOf(SSE_EVENT_DELIMITER)
+    while (separatorIndex >= 0) {
+      const rawBlock = remaining.slice(0, separatorIndex)
+      remaining = remaining.slice(separatorIndex + SSE_EVENT_DELIMITER.length)
+      const blockRetry = this.#processNotificationSseBlock(rawBlock)
+      if (blockRetry !== null) retryMs = blockRetry
+      separatorIndex = remaining.indexOf(SSE_EVENT_DELIMITER)
+    }
+    return { remaining, retryMs }
+  }
+
+  #processNotificationSseBlock(rawBlock: string): number | null {
+    const frame = extractSseEventFrame(rawBlock)
+    if (frame.id !== null) {
+      this.#lastNotificationEventId = frame.id
+    }
+    if (frame.data !== null && frame.data.trim().length > 0) {
+      const notifications = parseJsonRpcNotificationsOnly(frame.data)
+      if (notifications === null) {
+        this.#logger?.warn(
+          { serverId: this.serverId },
+          'ignoring malformed JSON payload on standalone MCP GET SSE stream',
+        )
+      } else {
+        this.#emitNotifications(notifications)
+      }
+    }
+    return frame.retryMs
+  }
+
   async #fetchWithSsrfRedirects(
-    bodyJson: string,
+    method: string,
     headers: Readonly<Record<string, string>>,
     signal: AbortSignal,
+    bodyJson?: string,
   ): Promise<Response> {
     let currentUrl = this.#endpointUrl
     let currentHeaders: Record<string, string> = { ...headers }
@@ -909,7 +1225,9 @@ export class HttpMcpTransport implements McpTransport {
       })
       const response = await this.#dispatchValidatedRequest(
         target,
-        { method: HTTP_METHOD_POST, headers: currentHeaders, body: bodyJson },
+        bodyJson !== undefined
+          ? { method, headers: currentHeaders, body: bodyJson }
+          : { method, headers: currentHeaders },
         signal,
       )
       if (!REDIRECT_STATUS_CODES.has(response.status)) {
@@ -1013,9 +1331,10 @@ export class HttpMcpTransport implements McpTransport {
     await this.#executeWithCombinedSignal(method, options, async (combinedSignal) => {
       const headers = await this.#buildRequestHeaders()
       const response = await this.#fetchWithSsrfRedirects(
-        JSON.stringify(notification),
+        HTTP_METHOD_POST,
         headers,
         combinedSignal,
+        JSON.stringify(notification),
       )
       this.#captureSessionIdHeader(response)
       if (response.status === HTTP_STATUS_ACCEPTED || response.status === HTTP_STATUS_NO_CONTENT) {
@@ -1042,9 +1361,10 @@ export class HttpMcpTransport implements McpTransport {
     return this.#executeWithCombinedSignal(method, options, async (combinedSignal) => {
       const headers = await this.#buildRequestHeaders()
       const response = await this.#fetchWithSsrfRedirects(
-        JSON.stringify(request),
+        HTTP_METHOD_POST,
         headers,
         combinedSignal,
+        JSON.stringify(request),
       )
       this.#captureSessionIdHeader(response)
       this.#assertHttpOk(response, method)
@@ -1115,14 +1435,14 @@ export class HttpMcpTransport implements McpTransport {
     const decoder = new TextDecoder(UTF8_ENCODING, { fatal: false })
     let buffer = ''
     let hasTrailingCr = false
-    let totalBytes = 0
+    let pendingEventBytes = 0
 
     while (true) {
       signal.throwIfAborted()
       const { done, value } = await raceWithAbortSignal(reader.read(), signal)
       if (done) break
-      totalBytes += value.byteLength
-      if (totalBytes > MAX_HTTP_RESPONSE_BYTES) {
+      pendingEventBytes += value.byteLength
+      if (pendingEventBytes > MAX_HTTP_RESPONSE_BYTES) {
         throw createMcpError(
           McpErrorCode.PROTOCOL_ERROR,
           `MCP SSE stream from "${this.serverId}" exceeded byte limit`,
@@ -1137,6 +1457,7 @@ export class HttpMcpTransport implements McpTransport {
       const step = this.#drainSseBuffer(buffer, expectedId, method)
       buffer = step.remaining
       if (step.matchedResult.isFound) return step.matchedResult
+      pendingEventBytes = Buffer.byteLength(buffer, 'utf8')
     }
 
     const finalText = (hasTrailingCr ? CARRIAGE_RETURN_CHAR : '') + decoder.decode()
@@ -1171,11 +1492,14 @@ export class HttpMcpTransport implements McpTransport {
     expectedId: JsonRpcId,
     method: string,
   ): MatchedJsonRpcResult {
-    const data = extractSseEventData(rawBlock)
-    if (data === null || data.trim().length === 0) {
+    const frame = extractSseEventFrame(rawBlock)
+    if (frame.id !== null) {
+      this.#lastNotificationEventId = frame.id
+    }
+    if (frame.data === null || frame.data.trim().length === 0) {
       return { isFound: false }
     }
-    const envelope = processJsonRpcPayload(data, expectedId, this.serverId, method)
+    const envelope = processJsonRpcPayload(frame.data, expectedId, this.serverId, method)
     this.#emitNotifications(envelope.notifications)
     return envelope.matchedResult
   }

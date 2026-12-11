@@ -34,7 +34,8 @@ const CONTEXT_OVERFLOW_CODE = 'context_length_exceeded'
 const RATE_LIMIT_CODE = 'rate_limit_exceeded'
 const CONTEXT_OVERFLOW_MESSAGE_PATTERN =
   /context[_ ]length|maximum context length|too many tokens|context window/i
-const OPENAI_REASONING_MODEL_PATTERN = /^(?:gpt-5|o1|o3|o4)(?:$|-)/i
+const OPENAI_REASONING_MODEL_PATTERN = /^(?:gpt-5|o1|o3|o4)(?:$|[.-])/i
+const OPENAI_CHAT_VARIANT_PATTERN = /(?:^|-)chat(?:$|-)/i
 
 /**
  * Stateful translator converting OpenAI SSE JSON payloads into provider-neutral {@link LlmStreamChunk} frames.
@@ -77,14 +78,17 @@ interface ResponsesToolItemSlot {
 
 /**
  * Determine whether an OpenAI model identifier belongs to the reasoning model family
- * (`gpt-5`, `o1`, `o3`, `o4` and their hyphenated variants) that uses
- * `max_completion_tokens` in Chat Completions and disallows custom `temperature`.
+ * (`gpt-5`, `gpt-5.1`, `o1`, `o3`, `o4` and their dotted/hyphenated variants, excluding
+ * `*-chat*` chat-tuned variants) that uses `max_completion_tokens` in Chat Completions
+ * and disallows custom `temperature`.
  *
  * @param modelName - Provider-local model name (without `<providerId>/` prefix).
  * @returns `true` when `modelName` matches an OpenAI reasoning model family.
  */
 export function isOpenAIReasoningModel(modelName: string): boolean {
-  return OPENAI_REASONING_MODEL_PATTERN.test(modelName.trim())
+  const normalized = modelName.trim()
+  if (OPENAI_CHAT_VARIANT_PATTERN.test(normalized)) return false
+  return OPENAI_REASONING_MODEL_PATTERN.test(normalized)
 }
 
 function isCompleteJsonObject(rawJson: string): boolean {
@@ -100,12 +104,7 @@ function isCompleteJsonObject(rawJson: string): boolean {
 function inferModelCapabilities(modelName: string): LlmModelCapabilities {
   const lower = modelName.toLowerCase()
   const isReasoningFamily =
-    lower.startsWith('o1') ||
-    lower.startsWith('o3') ||
-    lower.startsWith('o4') ||
-    lower.startsWith('gpt-5') ||
-    lower.includes('reasoner') ||
-    lower.includes('deepseek-r1')
+    isOpenAIReasoningModel(modelName) || lower.includes('reasoner') || lower.includes('deepseek-r1')
   const isGpt41Family = lower.startsWith('gpt-4.1')
   const supportsVision =
     lower.startsWith('gpt-4o') ||

@@ -23,6 +23,7 @@ import {
   DEFAULT_OPENAI_MODELS,
   DEFAULT_OPENAI_PROVIDER_ID,
   DEFAULT_OPENAI_REQUEST_TIMEOUT_MS,
+  isOpenAIReasoningModel,
   mapChatFinishReason,
   mapRequestToChatCompletionsPayload,
   mapRequestToResponsesPayload,
@@ -35,7 +36,6 @@ import {
   type SseFrame,
   sanitizeEndpointUrlForLog,
 } from '../src/index.ts'
-import { isOpenAIReasoningModel } from '../src/mapper.ts'
 
 const ENCODER = new TextEncoder()
 const SAMPLE_TEMPERATURE = 0.2
@@ -1069,5 +1069,50 @@ describe('parseSseStream incremental UTF-8, line endings & buffer bounds', () =>
         httpStatus: HTTP_STATUS_BAD_REQUEST,
       })
     }
+  })
+
+  it('L1-N1/N3: detects dotted gpt-5.1 reasoning variants while excluding *-chat* variants consistently across payload & capabilities', () => {
+    for (const reasoningModel of [
+      'gpt-5',
+      'gpt-5-mini',
+      'gpt-5.1',
+      'gpt-5.1-mini',
+      'o3',
+      'o4-mini',
+    ]) {
+      expect(isOpenAIReasoningModel(reasoningModel), reasoningModel).toBe(true)
+      const payload = mapRequestToChatCompletionsPayload({
+        modelId: `openai/${reasoningModel}`,
+        system: [],
+        messages: [],
+        maxOutputTokens: 512,
+        temperature: 0.3,
+      })
+      expect(payload.max_completion_tokens).toBe(512)
+      expect(payload.max_tokens).toBeUndefined()
+      expect(payload.temperature).toBeUndefined()
+    }
+
+    for (const chatModel of ['gpt-5-chat-latest', 'gpt-5.1-chat-latest', 'gpt-4.1', 'gpt-4o']) {
+      expect(isOpenAIReasoningModel(chatModel), chatModel).toBe(false)
+      const payload = mapRequestToChatCompletionsPayload({
+        modelId: `openai/${chatModel}`,
+        system: [],
+        messages: [],
+        maxOutputTokens: 512,
+        temperature: 0.3,
+      })
+      expect(payload.max_tokens).toBe(512)
+      expect(payload.max_completion_tokens).toBeUndefined()
+      expect(payload.temperature).toBe(0.3)
+    }
+
+    const models = buildOpenAIModelList('openai', ['gpt-5.1', 'gpt-5-chat-latest'])
+    expect(models.find((m) => m.displayName === 'gpt-5.1')?.capabilities.supportsThinking).toBe(
+      true,
+    )
+    expect(
+      models.find((m) => m.displayName === 'gpt-5-chat-latest')?.capabilities.supportsThinking,
+    ).toBe(false)
   })
 })
