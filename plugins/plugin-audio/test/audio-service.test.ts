@@ -116,6 +116,7 @@ interface MockAudioExecutorOptions {
   readonly shouldSupportPlayerDevice?: boolean
   readonly shouldWrapDevicesObject?: boolean
   readonly shouldIgnoreShutdown?: boolean
+  readonly isFallbackNull?: boolean
   readonly onPlay?: (ws: WebSocket, frame: IncomingRpcFrame) => boolean
 }
 
@@ -158,6 +159,8 @@ function handleMockExecutorRpc(
       role: EXPECTED_EXECUTOR_ROLE,
       platform: process.platform,
       backend: 'mock-wasapi',
+      driver: options.isFallbackNull ? 'Null' : 'WASAPI',
+      isFallbackNull: options.isFallbackNull ?? false,
     })
     return
   }
@@ -1250,5 +1253,92 @@ describe('AudioService (ctx.audio) full-chain integration, security, and process
     await executor.close()
     executors.pop()
     expect(await isTcpPortListening(DEFAULT_EXECUTOR_HOST, closedPort)).toBe(false)
+  })
+
+  it('V1-N2/N5: warns on null-audio fallback and correlates playbackId to drop late stop events on same-URL replay', async () => {
+    let nextPlaybackId = 0
+    const executor = await startMockAudioExecutor({
+      token: SECRET_TOKEN_VALUE,
+      isFallbackNull: true,
+      onPlay: (ws, frame) => {
+        nextPlaybackId += 1
+        sendMockRpcReply(ws, frame.id, {
+          ok: true,
+          channel: frame.params?.channel ?? 'music',
+          durationMs: TEST_DURATION_MS,
+          playbackId: nextPlaybackId,
+        })
+        return true
+      },
+    })
+    executors.push(executor)
+
+    const { dir, kernel } = await createTestWorkspaceWithConfig()
+    tempDirs.push(dir)
+    kernels.push(kernel)
+
+    const warnings: string[] = []
+    const unsubscribeLogs = kernel.logBuffer.subscribe((entry) => {
+      if (entry.level === 'warn') warnings.push(entry.message)
+    })
+
+    const sampleDir = path.join(dir, 'data', 'music')
+    await mkdir(sampleDir, { recursive: true })
+    const songFile = path.join(sampleDir, 'repeat.wav')
+    await writeFile(songFile, Buffer.from('RIFF0000WAVE'))
+    const songUrl = pathToFileURL(songFile).href
+
+    const audioFiber = kernel.mountRootChild(
+      RootChildGroup.BUSINESS,
+      createAudioPlugin({ rootDir: dir }),
+      {
+        mode: AudioExecutorMode.ATTACH,
+        port: executor.port,
+        token: SECRET_TOKEN_VALUE,
+      },
+    )
+    await audioFiber
+    expect(warnings.some((msg) => msg.includes('silent null output device'))).toBe(true)
+
+    const endedEvents: AudioEndedEvent[] = []
+    kernel.root.on(AUDIO_EVENT_ENDED, (event) => {
+      endedEvents.push(event)
+    })
+
+    // Play #1 (playbackId=1) -> stop -> immediate replay #2 of exact same URL (playbackId=2)
+    await kernel.root.audio.play({ channel: AudioChannel.VOICE, url: songUrl, title: 'Repeat' })
+    await kernel.root.audio.stop(AudioChannel.VOICE)
+    await kernel.root.audio.play({ channel: AudioChannel.VOICE, url: songUrl, title: 'Repeat' })
+
+    // Late player.ended(stopped) for playbackId=1 arrives AFTER play #2 is active
+    executor.emitNotification(ExecutorNotificationMethod.PLAYER_ENDED, {
+      channel: AudioChannel.VOICE,
+      url: songUrl,
+      reason: AudioEndedReason.STOPPED,
+      playbackId: 1,
+    })
+    await new Promise((resolve) => setTimeout(resolve, 40))
+
+    // Playback #2 must remain active and un-ended!
+    expect(kernel.root.audio.getState().voice.playing).toBe(true)
+    expect(endedEvents).toHaveLength(0)
+
+    // Matching playbackId=2 completed ends playback #2 cleanly
+    executor.emitNotification(ExecutorNotificationMethod.PLAYER_ENDED, {
+      channel: AudioChannel.VOICE,
+      url: songUrl,
+      reason: AudioEndedReason.COMPLETED,
+      playbackId: 2,
+    })
+    await waitUntil(() => endedEvents.length === 1)
+    expect(kernel.root.audio.getState().voice.playing).toBe(false)
+    expect(endedEvents[0]).toMatchObject({
+      channel: AudioChannel.VOICE,
+      reason: AudioEndedReason.COMPLETED,
+      playbackId: 2,
+    })
+
+    unsubscribeLogs()
+    await audioFiber.dispose()
   })
 })

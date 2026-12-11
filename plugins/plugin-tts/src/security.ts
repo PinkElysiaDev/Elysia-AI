@@ -222,12 +222,13 @@ export interface OriginChangeCheckParams {
 }
 
 /**
- * Validated outbound TTS endpoint target with optional DNS-pinned IP record.
+ * Validated outbound TTS endpoint target with optional DNS-pinned IP records.
  */
 export interface ValidatedTtsEndpointTarget {
   readonly url: URL
   readonly pinnedAddress?: string
   readonly family?: typeof IPV4_ADDRESS_FAMILY | typeof IPV6_ADDRESS_FAMILY
+  readonly resolvedAddresses?: readonly ResolvedIpAddress[]
 }
 
 /**
@@ -872,7 +873,7 @@ async function resolvePrivateAllowedDnsTarget(
   protocol: string,
   policy: TtsSsrfPolicy,
   options: ValidateEndpointOptions,
-): Promise<ResolvedIpAddress> {
+): Promise<readonly ResolvedIpAddress[]> {
   const dnsLookup = options.dnsLookup ?? defaultDnsLookup
   const resolved = await dnsLookup(hostname, options.signal)
   if (resolved.length === 0) {
@@ -884,7 +885,7 @@ async function resolvePrivateAllowedDnsTarget(
   for (const entry of resolved) {
     assertHostClassAllowed(classifyHostAddress(entry.address), protocol, policy, entry.address)
   }
-  return resolved[0] as ResolvedIpAddress
+  return resolved
 }
 
 function parseRawEndpointUrl(rawUrl: string): URL {
@@ -926,7 +927,12 @@ async function validateEndpointWithKernelGuard(
       signal: options?.signal,
     })
     return shouldPinAddress
-      ? { url: validated.url, pinnedAddress: validated.pinnedAddress, family: validated.family }
+      ? {
+          url: validated.url,
+          pinnedAddress: validated.pinnedAddress,
+          family: validated.family,
+          resolvedAddresses: validated.resolvedAddresses,
+        }
       : { url: validated.url }
   } catch (error: unknown) {
     throw mapKernelSsrfErrorToTtsError(error, {
@@ -989,13 +995,19 @@ export async function validateTtsEndpointTarget(
     const dnsPolicy: TtsSsrfPolicy = isEffectiveLoopbackAllowed
       ? policy
       : { ...policy, isLoopbackAllowed: false }
-    const pinned = await resolvePrivateAllowedDnsTarget(
+    const resolved = await resolvePrivateAllowedDnsTarget(
       hostname,
       parsedUrl.protocol,
       dnsPolicy,
       options,
     )
-    return { url: parsedUrl, pinnedAddress: pinned.address, family: pinned.family }
+    const primary = resolved[0] as ResolvedIpAddress
+    return {
+      url: parsedUrl,
+      pinnedAddress: primary.address,
+      family: primary.family,
+      resolvedAddresses: resolved,
+    }
   }
   return { url: parsedUrl }
 }

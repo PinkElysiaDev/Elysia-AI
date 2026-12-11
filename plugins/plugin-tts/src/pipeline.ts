@@ -4,6 +4,7 @@
  */
 
 import { randomUUID } from 'node:crypto'
+import { realpath } from 'node:fs/promises'
 import { pathToFileURL } from 'node:url'
 import { computeExponentialBackoffMs, ElysiaError, sleepWithAbort } from '@elysia-ai/kernel'
 import { computeTtsCacheKey, type TtsDiskCache } from './cache.ts'
@@ -62,6 +63,7 @@ export interface AudioEndedEventSeam {
   readonly channel: 'music' | 'voice'
   readonly url: string
   readonly reason: 'completed' | 'stopped' | 'error'
+  readonly playbackId?: number
   readonly error?: string
 }
 
@@ -235,10 +237,12 @@ export class TtsPlaybackPipeline {
   private readonly options: TtsPlaybackPipelineOptions
   private readonly queue: QueuedUtterance[] = []
   private readonly idleWaiters: Array<() => void> = []
+  private readonly inFlightSyntheses = new Map<string, Promise<string>>()
 
   private activeEpoch = 0
   private activeUtterance: QueuedUtterance | null = null
   private activeWaiter: ActivePlaybackWaiter | null = null
+  private lastEndedPlaybackId = 0
   private stopInFlight: Promise<void> = Promise.resolve()
   private isDraining = false
   private isDisposed = false
@@ -356,7 +360,13 @@ export class TtsPlaybackPipeline {
    */
   handleAudioEnded(event: AudioEndedEventSeam): void {
     if (event.channel !== AUDIO_VOICE_BUS || this.activeWaiter === null) return
+    if (event.playbackId !== undefined && event.playbackId <= this.lastEndedPlaybackId) {
+      return
+    }
     if (event.url.length > 0 && event.url !== this.activeWaiter.expectedUrl) return
+    if (event.playbackId !== undefined) {
+      this.lastEndedPlaybackId = Math.max(this.lastEndedPlaybackId, event.playbackId)
+    }
     const waiter = this.activeWaiter
     this.activeWaiter = null
     waiter.resolve(event)
@@ -608,15 +618,37 @@ export class TtsPlaybackPipeline {
     const cachedPath = await this.options.cache.get(cacheKey, format)
     if (cachedPath !== null) return cachedPath
 
-    const result = await this.synthesizeSegmentWithRetry(utterance, sentenceIndex, sentence, format)
-
-    if (this.isUtteranceCancelled(utterance)) {
-      throw createTtsError({
-        code: TtsErrorCode.SYNTHESIS_ABORTED,
-        message: 'TTS utterance was interrupted before caching audio',
-      })
+    const dedupeKey = `${utterance.utteranceId}:${cacheKey}.${format}`
+    const existingInFlight = this.inFlightSyntheses.get(dedupeKey)
+    if (existingInFlight !== undefined) {
+      return existingInFlight
     }
-    return this.options.cache.put(cacheKey, result.format, result.audioBytes)
+
+    const synthesisTask = (async (): Promise<string> => {
+      const result = await this.synthesizeSegmentWithRetry(
+        utterance,
+        sentenceIndex,
+        sentence,
+        format,
+      )
+
+      if (this.isUtteranceCancelled(utterance)) {
+        throw createTtsError({
+          code: TtsErrorCode.SYNTHESIS_ABORTED,
+          message: 'TTS utterance was interrupted before caching audio',
+        })
+      }
+      return this.options.cache.put(cacheKey, result.format, result.audioBytes)
+    })()
+
+    this.inFlightSyntheses.set(dedupeKey, synthesisTask)
+    try {
+      return await synthesisTask
+    } finally {
+      if (this.inFlightSyntheses.get(dedupeKey) === synthesisTask) {
+        this.inFlightSyntheses.delete(dedupeKey)
+      }
+    }
   }
 
   private async synthesizeSegmentWithRetry(
@@ -710,38 +742,44 @@ export class TtsPlaybackPipeline {
     await this.stopInFlight
     if (this.isUtteranceCancelled(utterance)) return SegmentPlaybackOutcome.INTERRUPTED
 
-    const fileUrl = pathToFileURL(filePath).href
+    const canonicalFilePath = await realpath(filePath).catch(() => filePath)
+    const releasePin = this.options.cache.pin(canonicalFilePath)
+    const fileUrl = pathToFileURL(canonicalFilePath).href
     const endedPromise = this.registerPlaybackWaiter(utterance.utteranceId, fileUrl)
 
     try {
-      await this.options.audio.play({
-        channel: AUDIO_VOICE_BUS,
-        url: fileUrl,
-        format: utterance.channel.format,
-        title: sentenceText,
-      })
-    } catch (error: unknown) {
-      this.clearWaiterIfMatching(utterance.utteranceId, fileUrl)
-      throw createTtsError({
-        code: TtsErrorCode.AUDIO_PLAYBACK_FAILED,
-        message: 'Failed to dispatch synthesized TTS segment to ctx.audio voice bus',
-        cause: error,
-      })
-    }
+      try {
+        await this.options.audio.play({
+          channel: AUDIO_VOICE_BUS,
+          url: fileUrl,
+          format: utterance.channel.format,
+          title: sentenceText,
+        })
+      } catch (error: unknown) {
+        this.clearWaiterIfMatching(utterance.utteranceId, fileUrl)
+        throw createTtsError({
+          code: TtsErrorCode.AUDIO_PLAYBACK_FAILED,
+          message: 'Failed to dispatch synthesized TTS segment to ctx.audio voice bus',
+          cause: error,
+        })
+      }
 
-    const watchdogMs = resolveSegmentWatchdogMs(
-      sentenceText,
-      utterance.speed,
-      this.options.maxSegmentPlaybackMs,
-    )
-    const waitOutcome = await awaitPlaybackWithWatchdog(endedPromise, watchdogMs)
-    return this.resolveSegmentPlaybackOutcome(
-      utterance,
-      waitOutcome,
-      fileUrl,
-      sentenceIndex,
-      watchdogMs,
-    )
+      const watchdogMs = resolveSegmentWatchdogMs(
+        sentenceText,
+        utterance.speed,
+        this.options.maxSegmentPlaybackMs,
+      )
+      const waitOutcome = await awaitPlaybackWithWatchdog(endedPromise, watchdogMs)
+      return await this.resolveSegmentPlaybackOutcome(
+        utterance,
+        waitOutcome,
+        fileUrl,
+        sentenceIndex,
+        watchdogMs,
+      )
+    } finally {
+      releasePin()
+    }
   }
 
   private async resolveSegmentPlaybackOutcome(

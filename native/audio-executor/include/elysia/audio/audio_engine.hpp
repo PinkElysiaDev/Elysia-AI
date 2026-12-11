@@ -73,6 +73,7 @@ struct PlayOutcome {
   PlayErrorKind errorKind = PlayErrorKind::None;
   std::string errorMessage;
   std::uint64_t durationMs = 0;
+  std::uint64_t playbackId = 0;
 
   /** Returns true iff playback was successfully loaded and started. */
   bool isOk() const noexcept { return errorKind == PlayErrorKind::None; }
@@ -149,6 +150,12 @@ class AudioEngine {
   /** Returns the canonical name of the active audio output backend. */
   std::string getBackendName() const;
 
+  /** Returns the active OS audio driver name (e.g. "WASAPI", "Core Audio", "Null"). */
+  std::string getActiveDriverName() const;
+
+  /** Returns true when hardware audio initialization failed and silent null fallback is active. */
+  bool isUsingFallbackNullDevice() const noexcept;
+
  private:
   AudioBus& selectBusLocked(AudioBusId busId) noexcept;
   void renderMixedBlock(float* interleavedStereo, std::size_t frameCount);
@@ -171,6 +178,7 @@ class AudioEngine {
   std::deque<BusEndedNotice> pendingEndedNotices_;
 
   std::atomic<bool> isRunning_{false};
+  std::atomic<std::uint64_t> nextPlaybackId_{1};
   std::mutex telemetryMutex_;
   std::condition_variable telemetryCv_;
   std::thread telemetryThread_;

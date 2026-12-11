@@ -23,6 +23,7 @@ class NullAudioBackend final : public IAudioOutputBackend {
   ~NullAudioBackend() override;
 
   std::string getBackendName() const override;
+  std::string getActiveDriverName() const override { return "Null"; }
   std::vector<AudioDeviceDescriptor> listDevices() const override;
   std::string selectDevice(std::string_view deviceId) override;
   std::string start(AudioRenderCallback callback) override;

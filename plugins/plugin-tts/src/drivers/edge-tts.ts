@@ -7,6 +7,7 @@
 
 import { createHash, randomBytes, randomUUID } from 'node:crypto'
 import type { LookupFunction } from 'node:net'
+import { createPinnedLookup } from '@elysia-ai/kernel'
 import { type RawData, WebSocket } from 'ws'
 import {
   createTtsError,
@@ -45,6 +46,8 @@ const DEFAULT_EDGE_TRUSTED_HOST = 'speech.platform.bing.com'
 const EDGE_SEC_MS_GEC_QUERY_KEY = 'Sec-MS-GEC'
 const EDGE_SEC_MS_GEC_VERSION_QUERY_KEY = 'Sec-MS-GEC-Version'
 const EDGE_MS_PER_SECOND = 1_000
+const EDGE_CLOCK_SKEW_RETRY_OFFSET_MS = 5_000
+const EDGE_AUTH_RETRY_PATTERN = /\b(?:401|403|forbidden|unauthorized)\b/i
 const WINDOWS_EPOCH_OFFSET_SECONDS = 11_644_473_600
 const EDGE_GEC_WINDOW_SECONDS = 300
 const WINDOWS_FILETIME_TICKS_PER_SECOND = 10_000_000n
@@ -127,18 +130,18 @@ function generateEdgeMuidCookieHeader(): string {
   return `muid=${muidHex}`
 }
 
-function createPinnedWsLookup(pinnedAddress: string, family: 4 | 6): LookupFunction {
-  return (_hostname, lookupOptions, callback) => {
-    const isAllRequested =
-      typeof lookupOptions === 'object' && lookupOptions !== null && Boolean(lookupOptions.all)
-    process.nextTick(() => {
-      if (isAllRequested) {
-        callback(null, [{ address: pinnedAddress, family }])
-        return
-      }
-      callback(null, pinnedAddress, family)
-    })
+function resolvePinnedWsLookup(
+  pinnedTarget?: ValidatedTtsEndpointTarget,
+): LookupFunction | undefined {
+  if (pinnedTarget?.resolvedAddresses && pinnedTarget.resolvedAddresses.length > 0) {
+    return createPinnedLookup(pinnedTarget.resolvedAddresses)
   }
+  if (pinnedTarget?.pinnedAddress !== undefined && pinnedTarget.family !== undefined) {
+    return createPinnedLookup([
+      { address: pinnedTarget.pinnedAddress, family: pinnedTarget.family },
+    ])
+  }
+  return undefined
 }
 
 /**
@@ -291,14 +294,11 @@ function createDefaultEdgeWebSocket(
     readonly pinnedTarget?: ValidatedTtsEndpointTarget
   },
 ): TtsWebSocketLike {
-  const pinnedLookup =
-    options.pinnedTarget?.pinnedAddress !== undefined && options.pinnedTarget.family !== undefined
-      ? createPinnedWsLookup(options.pinnedTarget.pinnedAddress, options.pinnedTarget.family)
-      : undefined
+  const pinnedLookup = resolvePinnedWsLookup(options.pinnedTarget)
   const socket = new WebSocket(url, {
     headers: options.headers ? { ...options.headers } : undefined,
     followRedirects: false,
-    ...(pinnedLookup !== undefined ? { lookup: pinnedLookup } : {}),
+    ...(pinnedLookup !== undefined ? { lookup: pinnedLookup, autoSelectFamily: true } : {}),
   })
   return {
     send: (data) => socket.send(data),
@@ -496,6 +496,60 @@ async function resolveValidatedEdgeTarget(
   )
 }
 
+function isEdgeAuthRejectionError(error: unknown): boolean {
+  const message = formatTtsErrorMessage(error)
+  return EDGE_AUTH_RETRY_PATTERN.test(message)
+}
+
+function shouldAttachGecForTarget(validatedUrl: URL, explicitToggle: boolean | undefined): boolean {
+  return explicitToggle ?? validatedUrl.hostname.toLowerCase() === DEFAULT_EDGE_TRUSTED_HOST
+}
+
+async function runEdgeTtsAttempt(params: {
+  readonly validatedTarget: ValidatedTtsEndpointTarget
+  readonly config: ReturnType<typeof EdgeTtsChannelConfigSchema.parse>
+  readonly request: TtsSynthesisRequest
+  readonly runtime: TtsDriverRuntimeContext
+  readonly nowMs: number
+  readonly voice: string
+}): Promise<Uint8Array> {
+  const handshakeUrl = buildEdgeTtsHandshakeUrl(params.validatedTarget.url, {
+    nowMs: params.nowMs,
+    shouldAttachSecMsGec: params.config.shouldAttachSecMsGec,
+  })
+  const frames = buildEdgeTtsFrames({
+    requestId: randomUUID().replaceAll('-', ''),
+    timestampUtc: new Date(params.nowMs).toUTCString(),
+    voice: params.voice,
+    rate: params.config.rate ?? formatEdgeRateFromSpeed(params.request.speed),
+    pitch: params.config.pitch ?? DEFAULT_EDGE_PITCH,
+    volume: params.config.volume ?? DEFAULT_EDGE_VOLUME,
+    outputFormat:
+      params.config.outputFormat ?? EDGE_OUTPUT_FORMAT_BY_AUDIO_FORMAT[params.request.format],
+    text: params.request.text,
+  })
+  const handshakeHeaders = {
+    Origin: DEFAULT_EDGE_ORIGIN,
+    'User-Agent': DEFAULT_EDGE_USER_AGENT,
+    Cookie: generateEdgeMuidCookieHeader(),
+  }
+  const socket =
+    params.runtime.createWebSocket !== undefined
+      ? params.runtime.createWebSocket(handshakeUrl, { headers: handshakeHeaders })
+      : createDefaultEdgeWebSocket(handshakeUrl, {
+          headers: handshakeHeaders,
+          pinnedTarget: params.validatedTarget,
+        })
+
+  return streamEdgeTtsAudio({
+    socket,
+    frames,
+    callerSignal: params.request.signal,
+    timeoutMs: params.request.timeoutMs,
+    runtime: params.runtime,
+  })
+}
+
 /**
  * Standardized built-in Microsoft Edge neural speech (`edge-tts`) driver implementation.
  */
@@ -518,43 +572,34 @@ export const edgeTtsDriver: TtsDriver = {
       request.signal,
     )
     const nowMs = runtime.now !== undefined ? runtime.now() : Date.now()
-    const handshakeUrl = buildEdgeTtsHandshakeUrl(validatedTarget.url, {
-      nowMs,
-      shouldAttachSecMsGec: config.shouldAttachSecMsGec,
-    })
-
     const voice = request.voice || config.voice
-    const frames = buildEdgeTtsFrames({
-      requestId: randomUUID().replaceAll('-', ''),
-      timestampUtc: new Date(nowMs).toUTCString(),
-      voice,
-      rate: config.rate ?? formatEdgeRateFromSpeed(request.speed),
-      pitch: config.pitch ?? DEFAULT_EDGE_PITCH,
-      volume: config.volume ?? DEFAULT_EDGE_VOLUME,
-      outputFormat: config.outputFormat ?? EDGE_OUTPUT_FORMAT_BY_AUDIO_FORMAT[request.format],
-      text: request.text,
-    })
 
-    const handshakeHeaders = {
-      Origin: DEFAULT_EDGE_ORIGIN,
-      'User-Agent': DEFAULT_EDGE_USER_AGENT,
-      Cookie: generateEdgeMuidCookieHeader(),
+    try {
+      const audioBytes = await runEdgeTtsAttempt({
+        validatedTarget,
+        config,
+        request,
+        runtime,
+        nowMs,
+        voice,
+      })
+      return { audioBytes, format: request.format, voice }
+    } catch (error: unknown) {
+      const canRetryClockSkew =
+        !request.signal.aborted &&
+        shouldAttachGecForTarget(validatedTarget.url, config.shouldAttachSecMsGec) &&
+        isEdgeAuthRejectionError(error)
+      if (!canRetryClockSkew) throw error
+
+      const audioBytes = await runEdgeTtsAttempt({
+        validatedTarget,
+        config,
+        request,
+        runtime,
+        nowMs: nowMs + EDGE_CLOCK_SKEW_RETRY_OFFSET_MS,
+        voice,
+      })
+      return { audioBytes, format: request.format, voice }
     }
-    const socket =
-      runtime.createWebSocket !== undefined
-        ? runtime.createWebSocket(handshakeUrl, { headers: handshakeHeaders })
-        : createDefaultEdgeWebSocket(handshakeUrl, {
-            headers: handshakeHeaders,
-            pinnedTarget: validatedTarget,
-          })
-
-    const audioBytes = await streamEdgeTtsAudio({
-      socket,
-      frames,
-      callerSignal: request.signal,
-      timeoutMs: request.timeoutMs,
-      runtime,
-    })
-    return { audioBytes, format: request.format, voice }
   },
 }

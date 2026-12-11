@@ -34,10 +34,10 @@ class MiniaudioBackend final : public IAudioOutputBackend {
   void stop() override;
 
   /** Returns the underlying miniaudio driver name (e.g. "WASAPI", "Core Audio", "PulseAudio"). */
-  std::string getActiveDriverName() const;
+  std::string getActiveDriverName() const override;
 
   /** Returns true when no hardware playback endpoint was available and null fallback is active. */
-  bool isUsingFallbackNullDevice() const noexcept;
+  bool isUsingFallbackNullDevice() const noexcept override;
 
   /** Requests asynchronous fallback recovery to the system default playback device. */
   void requestFallbackRecovery() noexcept;

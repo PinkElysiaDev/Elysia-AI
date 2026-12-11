@@ -334,6 +334,8 @@ export interface AudioEndedEvent {
   readonly url: string
   /** Reason playback ended (`completed`, `stopped`, or `error`). */
   readonly reason: AudioEndedReason
+  /** Optional executor-assigned monotonic playback identifier correlating `play` and `ended`. */
+  readonly playbackId?: number
   /** Optional diagnostic error string when `reason === 'error'`. */
   readonly error?: string
 }

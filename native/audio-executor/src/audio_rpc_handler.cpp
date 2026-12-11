@@ -45,6 +45,7 @@ common::JsonValue serializeBusStatus(const BusStatusSnapshot& snapshot) {
   statusMap.emplace("channel", common::JsonValue(formatAudioBusId(snapshot.busId)));
   statusMap.emplace("playing", common::JsonValue(snapshot.isPlaying));
   statusMap.emplace("paused", common::JsonValue(snapshot.isPaused));
+  statusMap.emplace("playbackId", common::JsonValue(snapshot.playbackId));
   statusMap.emplace("title", common::JsonValue(snapshot.title));
   statusMap.emplace("url", common::JsonValue(snapshot.url));
   statusMap.emplace("volume", common::JsonValue(snapshot.volumePercent));
@@ -211,6 +212,7 @@ std::string AudioRpcHandler::serializeEndedNotification(const BusEndedNotice& no
   params.emplace("channel", common::JsonValue(formatAudioBusId(notice.busId)));
   params.emplace("url", common::JsonValue(notice.url));
   params.emplace("reason", common::JsonValue(notice.reason));
+  params.emplace("playbackId", common::JsonValue(notice.playbackId));
   return common::buildJsonRpcNotification("player.ended", common::JsonValue(std::move(params)));
 }
 
@@ -264,6 +266,8 @@ common::WsMessageResponse AudioRpcHandler::handleHello(const common::JsonRpcRequ
   payload.emplace("role", common::JsonValue(AUDIO_EXECUTOR_ROLE));
   payload.emplace("platform", common::JsonValue(getPlatformTag()));
   payload.emplace("backend", common::JsonValue(engine_.getBackendName()));
+  payload.emplace("driver", common::JsonValue(engine_.getActiveDriverName()));
+  payload.emplace("isFallbackNull", common::JsonValue(engine_.isUsingFallbackNullDevice()));
   payload.emplace("features", common::JsonValue(std::move(features)));
   return buildReply(req, common::JsonValue(std::move(payload)));
 }
@@ -303,6 +307,7 @@ common::WsMessageResponse AudioRpcHandler::handlePlay(const common::JsonRpcReque
   payload.emplace("ok", common::JsonValue(true));
   payload.emplace("channel", common::JsonValue(formatAudioBusId(*busId)));
   payload.emplace("durationMs", common::JsonValue(outcome.durationMs));
+  payload.emplace("playbackId", common::JsonValue(outcome.playbackId));
   return buildReply(req, common::JsonValue(std::move(payload)));
 }
 
@@ -391,6 +396,8 @@ common::WsMessageResponse AudioRpcHandler::handleStatus(const common::JsonRpcReq
   common::JsonObject payload;
   payload.emplace("music", serializeBusStatus(status.music));
   payload.emplace("voice", serializeBusStatus(status.voice));
+  payload.emplace("driver", common::JsonValue(engine_.getActiveDriverName()));
+  payload.emplace("isFallbackNull", common::JsonValue(engine_.isUsingFallbackNullDevice()));
   return buildReply(req, common::JsonValue(std::move(payload)));
 }
 

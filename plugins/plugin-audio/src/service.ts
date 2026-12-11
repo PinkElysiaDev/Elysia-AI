@@ -213,6 +213,8 @@ interface MutableAudioChannelState {
   readonly channel: AudioChannel
   playGeneration: number
   pendingPlaySequence: number
+  playbackId: number
+  lastStoppedPlaybackId: number
   playing: boolean
   paused: boolean
   title: string
@@ -262,6 +264,8 @@ function createInitialChannelState(
     channel,
     playGeneration: 0,
     pendingPlaySequence: 0,
+    playbackId: 0,
+    lastStoppedPlaybackId: 0,
     playing: false,
     paused: false,
     title: '',
@@ -290,6 +294,7 @@ function freezeChannelState(state: MutableAudioChannelState): AudioChannelState 
 function resetChannelPlayback(state: MutableAudioChannelState): void {
   state.playing = false
   state.paused = false
+  state.playbackId = 0
   state.title = ''
   state.url = ''
   state.executorUrl = ''
@@ -349,12 +354,24 @@ function validateBase64Payload(rawBase64: string): string {
 
 function doesEndedEventMatchActiveBus(
   bus: MutableAudioChannelState,
-  rawEventUrl: string,
+  event: AudioEndedEvent,
   resolvedEventUrl: string,
 ): boolean {
-  if (rawEventUrl.length === 0) return true
+  if (event.playbackId !== undefined) {
+    if (bus.playbackId > 0) {
+      return event.playbackId === bus.playbackId
+    }
+    if (
+      event.reason === AudioEndedReason.STOPPED &&
+      bus.lastStoppedPlaybackId > 0 &&
+      event.playbackId <= bus.lastStoppedPlaybackId
+    ) {
+      return false
+    }
+  }
+  if (event.url.length === 0) return true
   if (bus.executorUrl.length === 0 && bus.url.length === 0) return false
-  return rawEventUrl === bus.executorUrl || rawEventUrl === bus.url || resolvedEventUrl === bus.url
+  return event.url === bus.executorUrl || event.url === bus.url || resolvedEventUrl === bus.url
 }
 
 /**
@@ -538,6 +555,7 @@ export class AudioService extends Service implements AudioServiceApi {
     const generation = ++bus.playGeneration
     bus.playing = true
     bus.paused = false
+    bus.playbackId = 0
     bus.title = req.title ?? ''
     bus.url = prepared.logicalUrl
     bus.executorUrl = prepared.executorUrl
@@ -555,15 +573,21 @@ export class AudioService extends Service implements AudioServiceApi {
 
     try {
       const rawResult = await rpcClient.call(ExecutorRpcMethod.PLAYER_PLAY, params)
-      if (
-        bus.playGeneration === generation &&
-        bus.playing &&
-        isPlainRecord(rawResult) &&
-        typeof rawResult.durationMs === 'number' &&
-        Number.isFinite(rawResult.durationMs) &&
-        rawResult.durationMs > 0
-      ) {
-        bus.durationMs = Math.round(rawResult.durationMs)
+      if (bus.playGeneration === generation && bus.playing && isPlainRecord(rawResult)) {
+        if (
+          typeof rawResult.durationMs === 'number' &&
+          Number.isFinite(rawResult.durationMs) &&
+          rawResult.durationMs > 0
+        ) {
+          bus.durationMs = Math.round(rawResult.durationMs)
+        }
+        if (
+          typeof rawResult.playbackId === 'number' &&
+          Number.isInteger(rawResult.playbackId) &&
+          rawResult.playbackId > 0
+        ) {
+          bus.playbackId = rawResult.playbackId
+        }
       }
       if (
         previousBridgedFilePath !== null &&
@@ -598,6 +622,9 @@ export class AudioService extends Service implements AudioServiceApi {
     this.cancelPendingHttpBridge(normalizedChannel)
     const stopGeneration = ++bus.playGeneration
     const activeBridgedFilePath = bus.bridgedFilePath
+    if (bus.playbackId > 0) {
+      bus.lastStoppedPlaybackId = Math.max(bus.lastStoppedPlaybackId, bus.playbackId)
+    }
 
     await this.requireRpcClient().call(ExecutorRpcMethod.PLAYER_STOP, {
       channel: normalizedChannel,
@@ -993,7 +1020,7 @@ export class AudioService extends Service implements AudioServiceApi {
     const resolvedEventUrl = alias !== undefined ? alias.originalUrl : event.url
 
     if (bus.playing) {
-      if (!doesEndedEventMatchActiveBus(bus, event.url, resolvedEventUrl)) {
+      if (!doesEndedEventMatchActiveBus(bus, event, resolvedEventUrl)) {
         if (alias !== undefined && bus.bridgedFilePath !== alias.filePath) {
           void this.httpBridge.cleanupFile(alias.filePath)
         }
@@ -1005,6 +1032,7 @@ export class AudioService extends Service implements AudioServiceApi {
       bus.playGeneration += 1
       bus.playing = false
       bus.paused = false
+      bus.playbackId = 0
       bus.positionMs = 0
       bus.executorUrl = ''
       bus.bridgedFilePath = null
@@ -1022,6 +1050,7 @@ export class AudioService extends Service implements AudioServiceApi {
           channel: event.channel,
           url: emittedUrl,
           reason: event.reason,
+          ...(event.playbackId !== undefined ? { playbackId: event.playbackId } : {}),
           ...(event.error !== undefined ? { error: event.error } : {}),
         }),
       )
@@ -1038,6 +1067,7 @@ export class AudioService extends Service implements AudioServiceApi {
           channel: event.channel,
           url: resolvedEventUrl,
           reason: event.reason,
+          ...(event.playbackId !== undefined ? { playbackId: event.playbackId } : {}),
           ...(event.error !== undefined ? { error: event.error } : {}),
         }),
       )
@@ -1077,6 +1107,20 @@ export class AudioService extends Service implements AudioServiceApi {
       readonly url: string
       readonly bridgedFilePath: string | null
     }> = []
+
+    if (event.state === AudioExecutorState.ONLINE) {
+      const helloInfo = this.rpcClient?.helloInfo
+      if (helloInfo?.isFallbackNull === true) {
+        this.serviceCtx.logger(AUDIO_LOGGER_SCOPE).warn(
+          {
+            backend: helloInfo.backend,
+            driver: helloInfo.driver,
+            isFallbackNull: true,
+          },
+          'audio executor fell back to silent null output device because no hardware audio endpoint was available',
+        )
+      }
+    }
 
     if (
       event.state === AudioExecutorState.ERROR ||

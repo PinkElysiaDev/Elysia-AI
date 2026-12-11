@@ -38,6 +38,12 @@ class IAudioOutputBackend {
   /** Returns the canonical backend identifier reported in system.hello. */
   virtual std::string getBackendName() const = 0;
 
+  /** Returns the active OS audio driver name (e.g. "WASAPI", "Core Audio", "Null"). */
+  virtual std::string getActiveDriverName() const { return getBackendName(); }
+
+  /** Returns true when hardware audio initialization failed and silent null fallback is active. */
+  virtual bool isUsingFallbackNullDevice() const noexcept { return false; }
+
   /** Enumerates available playback output devices on the current backend. */
   virtual std::vector<AudioDeviceDescriptor> listDevices() const = 0;
 

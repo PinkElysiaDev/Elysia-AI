@@ -108,6 +108,10 @@ export interface ExecutorHelloInfo {
   readonly platform?: string
   /** Optional audio backend name reported by the executor (e.g. `wasapi`, `miniaudio`). */
   readonly backend?: string
+  /** Optional active OS audio driver name reported by the executor (e.g. `WASAPI`, `Core Audio`, `Null`). */
+  readonly driver?: string
+  /** `true` when hardware audio initialization failed and the executor fell back to silent null output. */
+  readonly isFallbackNull?: boolean
 }
 
 /**
@@ -244,11 +248,16 @@ export function parseExecutorHelloResult(payload: unknown): ExecutorHelloInfo {
 
   const platform = typeof payload.platform === 'string' ? payload.platform : undefined
   const backend = typeof payload.backend === 'string' ? payload.backend : undefined
+  const driver = typeof payload.driver === 'string' ? payload.driver : undefined
+  const isFallbackNull =
+    typeof payload.isFallbackNull === 'boolean' ? payload.isFallbackNull : undefined
   return Object.freeze({
     protocolVersion: EXPECTED_PROTOCOL_VERSION,
     role: EXPECTED_EXECUTOR_ROLE,
     ...(platform !== undefined ? { platform } : {}),
     ...(backend !== undefined ? { backend } : {}),
+    ...(driver !== undefined ? { driver } : {}),
+    ...(isFallbackNull !== undefined ? { isFallbackNull } : {}),
   })
 }
 
@@ -737,11 +746,18 @@ export class AudioRpcClient {
       const channel = normalizeAudioChannel(rawChannel)
       const url = typeof params.url === 'string' ? params.url : ''
       const errorText = typeof params.error === 'string' ? params.error : undefined
+      const playbackId =
+        typeof params.playbackId === 'number' &&
+        Number.isInteger(params.playbackId) &&
+        params.playbackId > 0
+          ? params.playbackId
+          : undefined
       this.handlers.onEnded?.(
         Object.freeze({
           channel,
           url,
           reason,
+          ...(playbackId !== undefined ? { playbackId } : {}),
           ...(errorText !== undefined ? { error: errorText } : {}),
         }),
       )

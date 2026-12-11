@@ -254,6 +254,7 @@ export class TtsDiskCache {
   private readonly now: () => number
   private readonly writeMutex = new AsyncSerialMutex()
   private readonly entries = new Map<string, CacheIndexEntry>()
+  private readonly pinnedFilePaths = new Map<string, number>()
   private totalBytes = 0
   private isInitialized = false
 
@@ -436,6 +437,29 @@ export class TtsDiskCache {
   }
 
   /**
+   * Pin a cached file path in memory while active playback is reading it so concurrent
+   * LRU eviction cannot unlink the file before the audio executor finishes decoding it.
+   *
+   * @param filePath - Absolute path of the cached audio file to protect.
+   * @returns Idempotent release callback decrementing the pin count.
+   */
+  pin(filePath: string): () => void {
+    const canonical = path.resolve(filePath)
+    this.pinnedFilePaths.set(canonical, (this.pinnedFilePaths.get(canonical) ?? 0) + 1)
+    let isReleased = false
+    return () => {
+      if (isReleased) return
+      isReleased = true
+      const current = this.pinnedFilePaths.get(canonical) ?? 0
+      if (current <= 1) {
+        this.pinnedFilePaths.delete(canonical)
+      } else {
+        this.pinnedFilePaths.set(canonical, current - 1)
+      }
+    }
+  }
+
+  /**
    * Return an immutable snapshot of cache occupancy and configured limits.
    *
    * @returns Frozen {@link TtsDiskCacheStats}.
@@ -492,6 +516,7 @@ export class TtsDiskCache {
         break
       }
       if (key === protectedKey) continue
+      if (this.pinnedFilePaths.has(path.resolve(entry.filePath))) continue
       this.removeEntryFromIndex(entry)
       await unlinkIfExists(entry.filePath).catch(() => {})
     }

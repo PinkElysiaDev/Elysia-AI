@@ -98,15 +98,17 @@ PlayOutcome AudioEngine::play(const PlayCommand& command) {
   }
 
   const std::uint64_t durationMs = decodedBuffer.durationMs;
+  const std::uint64_t playbackId = nextPlaybackId_.fetch_add(1, std::memory_order_relaxed);
   {
     std::lock_guard<std::mutex> lock(mixerMutex_);
     AudioBus& bus = selectBusLocked(command.busId);
     if (command.volumePercent.has_value()) {
       bus.setVolumePercent(*command.volumePercent);
     }
-    bus.startTrack(std::move(decodedBuffer), command.title, command.url, command.startPositionMs);
+    bus.startTrack(std::move(decodedBuffer), command.title, command.url, command.startPositionMs,
+                   playbackId);
   }
-  return {PlayErrorKind::None, {}, durationMs};
+  return {PlayErrorKind::None, {}, durationMs, playbackId};
 }
 
 void AudioEngine::stopBus(AudioBusId busId) {
@@ -155,6 +157,14 @@ DualBusStatus AudioEngine::getStatus() const {
 
 std::string AudioEngine::getBackendName() const {
   return backend_->getBackendName();
+}
+
+std::string AudioEngine::getActiveDriverName() const {
+  return backend_->getActiveDriverName();
+}
+
+bool AudioEngine::isUsingFallbackNullDevice() const noexcept {
+  return backend_->isUsingFallbackNullDevice();
 }
 
 AudioBus& AudioEngine::selectBusLocked(AudioBusId busId) noexcept {

@@ -31,6 +31,7 @@ struct BusStatusSnapshot {
   AudioBusId busId = AudioBusId::Music;
   bool isPlaying = false;
   bool isPaused = false;
+  std::uint64_t playbackId = 0;
   std::string title;
   std::string url;
   int volumePercent = MAX_VOLUME_PERCENT;
@@ -43,6 +44,7 @@ struct BusEndedNotice {
   AudioBusId busId = AudioBusId::Music;
   std::string url;
   std::string reason;
+  std::uint64_t playbackId = 0;
 };
 
 /**
@@ -84,7 +86,8 @@ class AudioBus {
   void startTrack(DecodedAudioBuffer track,
                   std::string title,
                   std::string url,
-                  std::uint64_t startPositionMs);
+                  std::uint64_t startPositionMs,
+                  std::uint64_t playbackId = 0);
 
   /**
    * Stops playback on this bus and resets cursor/levels.
@@ -138,6 +141,7 @@ class AudioBus {
   std::size_t frameCursor_ = 0;
   bool isPlaying_ = false;
   bool isPaused_ = false;
+  std::uint64_t playbackId_ = 0;
   std::string title_;
   std::string url_;
   int targetVolumePercent_ = MAX_VOLUME_PERCENT;

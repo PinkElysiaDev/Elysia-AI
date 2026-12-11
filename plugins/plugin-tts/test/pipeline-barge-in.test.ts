@@ -1465,4 +1465,134 @@ describe('Disconnect recovery, playback watchdog, Edge Sec-MS-GEC, and retry/ski
       { utteranceId: abortedUtterance.utteranceId, reason: TtsUtteranceEndReason.INTERRUPTED },
     ])
   })
+
+  it('V4-L1/L2/N4: deduplicates identical in-flight sentences, pins active cache files from LRU eviction, and retries Edge TTS on clock-skew 403', async () => {
+    // 1. In-flight synthesis deduplication for identical repeated sentences in one utterance
+    let synthCount = 0
+    const dedupeHarness = await createTtsHarness({
+      isAudioAutoComplete: true,
+      runtimeOptions: {
+        driverOverrides: {
+          [TtsChannelKind.OPENAI_SPEECH]: {
+            kind: TtsChannelKind.OPENAI_SPEECH,
+            resolveVoice: () => 'alloy',
+            async synthesize() {
+              synthCount += 1
+              await new Promise((resolve) => setTimeout(resolve, 35))
+              return {
+                audioBytes: new Uint8Array([0x52, 0x49, 0x46, 0x46, 1, 2, 3, 4]),
+                format: TtsAudioFormat.WAV,
+                voice: 'alloy',
+              }
+            },
+          },
+        },
+      },
+    })
+    await dedupeHarness.tts.createChannel(
+      {
+        id: 'dedupe-ch',
+        name: 'Dedupe Channel',
+        kind: TtsChannelKind.OPENAI_SPEECH,
+        format: TtsAudioFormat.WAV,
+      },
+      OWNER_ACTOR,
+    )
+    await dedupeHarness.tts.setActiveChannel('dedupe-ch', OWNER_ACTOR)
+
+    await dedupeHarness.tts.speak({ text: '重复句子。重复句子。' })
+    await dedupeHarness.tts.waitForIdle()
+    expect(synthCount).toBe(1)
+    expect(dedupeHarness.audio.played).toHaveLength(2)
+
+    // 2. Cache pin prevents LRU eviction of an actively playing file
+    const { TtsDiskCache } = await import('../src/cache.ts')
+    const pinCacheDir = await mkdtemp(path.join(os.tmpdir(), 'elysia-tts-pin-'))
+    const pinCache = new TtsDiskCache({
+      cacheDir: pinCacheDir,
+      maxCacheEntries: 1,
+      maxCacheBytes: 1024,
+    })
+    await pinCache.init()
+    const keyA = 'a'.repeat(64)
+    const keyB = 'b'.repeat(64)
+    const pathA = await pinCache.put(keyA, TtsAudioFormat.WAV, new Uint8Array([1, 2, 3, 4]))
+    const unpinA = pinCache.pin(pathA)
+    await pinCache.put(keyB, TtsAudioFormat.WAV, new Uint8Array([5, 6, 7, 8]))
+    // Key A must survive despite maxCacheEntries=1 because it is pinned!
+    expect(await pinCache.get(keyA, TtsAudioFormat.WAV)).toBe(pathA)
+    unpinA()
+    await rm(pinCacheDir, { recursive: true, force: true })
+
+    // 3. Edge TTS retries once with +5s Sec-MS-GEC timestamp on 403 handshake failure
+    const { edgeTtsDriver } = await import('../src/drivers/edge-tts.ts')
+    const seenUrls: string[] = []
+    const baseTimeMs = 1_760_000_098_000 // 2 seconds before a 300s GEC bucket boundary (mod 300 = 298)
+    const result = await edgeTtsDriver.synthesize(
+      {
+        channel: {
+          id: 'edge-skew',
+          name: 'Edge Skew',
+          kind: TtsChannelKind.EDGE_TTS,
+          endpoint: 'wss://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1',
+          format: TtsAudioFormat.MP3,
+          configJson: '{}',
+          revision: 1,
+          isActive: true,
+          createdAt: baseTimeMs,
+          updatedAt: baseTimeMs,
+        },
+        parsedConfig: { voice: 'zh-CN-XiaoxiaoNeural', shouldAttachSecMsGec: true },
+        text: '测试时钟偏移',
+        voice: 'zh-CN-XiaoxiaoNeural',
+        speed: 1,
+        format: TtsAudioFormat.MP3,
+        signal: new AbortController().signal,
+        timeoutMs: 5_000,
+      },
+      {
+        resolveSecret: () => undefined,
+        redactor: { register: () => {}, redactString: (s) => s, redactValue: (v) => v },
+        ssrfPolicy: {
+          isLoopbackAllowed: true,
+          isPrivateNetworkAllowed: true,
+          isInsecureHttpAllowed: false,
+        },
+        dnsLookup: async () => [{ address: '204.79.197.200', family: 4 }],
+        now: () => baseTimeMs,
+        createWebSocket: (url) => {
+          seenUrls.push(url)
+          const handlers = new Map<string, (...args: unknown[]) => void>()
+          const attempt = seenUrls.length
+          queueMicrotask(() => {
+            if (attempt === 1) {
+              handlers.get('error')?.(new Error('Unexpected server response: 403'))
+              return
+            }
+            handlers.get('open')?.()
+            const audioHeader = new TextEncoder().encode('Path:audio\r\n')
+            const binFrame = new Uint8Array(2 + audioHeader.length + 4)
+            new DataView(binFrame.buffer).setUint16(0, audioHeader.length, false)
+            binFrame.set(audioHeader, 2)
+            binFrame.set([0xff, 0xfb, 0x90, 0x00], 2 + audioHeader.length)
+            handlers.get('message')?.(binFrame, true)
+            handlers.get('message')?.('Path:turn.end\r\n\r\n', false)
+          })
+          return {
+            send: () => {},
+            close: () => {},
+            on: ((event: string, listener: (...args: unknown[]) => void) => {
+              handlers.set(event, listener)
+            }) as never,
+            removeAllListeners: () => {
+              handlers.clear()
+            },
+          }
+        },
+      },
+    )
+    expect(seenUrls).toHaveLength(2)
+    expect(seenUrls[0]).not.toBe(seenUrls[1])
+    expect(result.audioBytes.byteLength).toBe(4)
+  })
 })

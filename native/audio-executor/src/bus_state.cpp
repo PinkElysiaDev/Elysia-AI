@@ -40,10 +40,12 @@ std::string_view formatAudioBusId(AudioBusId busId) noexcept {
 void AudioBus::startTrack(DecodedAudioBuffer track,
                           std::string title,
                           std::string url,
-                          std::uint64_t startPositionMs) {
+                          std::uint64_t startPositionMs,
+                          std::uint64_t playbackId) {
   track_ = std::move(track);
   title_ = std::move(title);
   url_ = std::move(url);
+  playbackId_ = playbackId;
   isPlaying_ = track_.getFrameCount() > 0;
   isPaused_ = false;
   latestLevel_ = {};
@@ -52,9 +54,11 @@ void AudioBus::startTrack(DecodedAudioBuffer track,
 
 std::optional<BusEndedNotice> AudioBus::stopTrack() {
   const bool isPreviouslyActive = isPlaying_;
+  const std::uint64_t endedPlaybackId = playbackId_;
   std::string endedUrl = url_;
   isPlaying_ = false;
   isPaused_ = false;
+  playbackId_ = 0;
   frameCursor_ = 0;
   latestLevel_ = {};
   track_ = {};
@@ -64,7 +68,7 @@ std::optional<BusEndedNotice> AudioBus::stopTrack() {
   if (!isPreviouslyActive) {
     return std::nullopt;
   }
-  return BusEndedNotice{busId_, std::move(endedUrl), "stopped"};
+  return BusEndedNotice{busId_, std::move(endedUrl), "stopped", endedPlaybackId};
 }
 
 void AudioBus::pauseTrack() noexcept {
@@ -134,9 +138,10 @@ std::optional<BusEndedNotice> AudioBus::mixIntoBuffer(float* interleavedStereo,
   }
 
   if (frameCursor_ >= totalFrames) {
-    BusEndedNotice notice{busId_, url_, "completed"};
+    BusEndedNotice notice{busId_, url_, "completed", playbackId_};
     isPlaying_ = false;
     isPaused_ = false;
+    playbackId_ = 0;
     frameCursor_ = totalFrames;
     return notice;
   }
@@ -148,6 +153,7 @@ BusStatusSnapshot AudioBus::getStatusSnapshot() const {
       busId_,
       isPlaying_,
       isPaused_,
+      playbackId_,
       title_,
       url_,
       targetVolumePercent_,

@@ -1,5 +1,7 @@
 #include "elysia/audio/audio_backend.hpp"
 #include "elysia/audio/audio_decoder.hpp"
+#include "elysia/audio/audio_engine.hpp"
+#include "elysia/audio/audio_rpc_handler.hpp"
 #include "elysia/audio/bus_state.hpp"
 #include "elysia/audio/cli_options.hpp"
 #ifdef ELYSIA_HAS_MINIAUDIO
@@ -774,6 +776,83 @@ void testWsServerConcurrencyLimitAndIdleTimeout() {
   }
 }
 
+void testHelloDriverStatusAndMonotonicPlaybackIds() {
+  std::vector<elysia::audio::BusEndedNotice> endedNotices;
+  elysia::audio::AudioNotificationSink sink{};
+  sink.onEnded = [&endedNotices](const elysia::audio::BusEndedNotice& notice) {
+    endedNotices.push_back(notice);
+  };
+
+  auto backend = elysia::audio::createAudioOutputBackend(true);
+  elysia::audio::AudioEngine engine(std::move(backend), {}, std::move(sink));
+  assertCondition(engine.start().empty(), "AudioEngine starts with NullAudioBackend");
+
+  elysia::audio::AudioRpcHandler handler(engine, []() {});
+  const auto helloResp = handler.handleTextMessage(
+      1, R"({"jsonrpc":"2.0","id":1,"method":"system.hello","params":{}})");
+  assertCondition(helloResp.replyText.has_value(), "system.hello produces JSON-RPC reply");
+  if (helloResp.replyText.has_value()) {
+    const auto parsed = elysia::common::parseJson(*helloResp.replyText);
+    const auto* result = parsed.hasValue() ? parsed.value->findField("result") : nullptr;
+    const auto* driverField = result != nullptr ? result->findField("driver") : nullptr;
+    const auto* fallbackField = result != nullptr ? result->findField("isFallbackNull") : nullptr;
+    assertCondition(driverField != nullptr && driverField->asString() == "Null",
+                    "system.hello exposes active driver name");
+    assertCondition(fallbackField != nullptr && fallbackField->asBool() == false,
+                    "system.hello exposes isFallbackNull=false for explicit null-audio");
+  }
+
+  const auto wavBytes = synthesizeMonoSineWav(TEST_WAV_FRAMES, TEST_TONE_AMPLITUDE);
+  const std::string wavB64 = elysia::common::encodeBase64(wavBytes);
+
+  const auto play1Resp = handler.handleTextMessage(
+      1,
+      std::string(R"({"jsonrpc":"2.0","id":2,"method":"player.play","params":{"channel":"voice","format":"wav","audioBase64":")") +
+          wavB64 + R"("}})");
+  const auto stopResp = handler.handleTextMessage(
+      1, R"({"jsonrpc":"2.0","id":3,"method":"player.stop","params":{"channel":"voice"}})");
+  const auto play2Resp = handler.handleTextMessage(
+      1,
+      std::string(R"({"jsonrpc":"2.0","id":4,"method":"player.play","params":{"channel":"voice","format":"wav","audioBase64":")") +
+          wavB64 + R"("}})");
+  (void)stopResp;
+
+  std::int64_t id1 = 0;
+  std::int64_t id2 = 0;
+  if (play1Resp.replyText.has_value()) {
+    const auto parsed = elysia::common::parseJson(*play1Resp.replyText);
+    const auto* result = parsed.hasValue() ? parsed.value->findField("result") : nullptr;
+    const auto* pb = result != nullptr ? result->findField("playbackId") : nullptr;
+    if (pb != nullptr && pb->asNumber().has_value()) id1 = static_cast<std::int64_t>(*pb->asNumber());
+  }
+  if (play2Resp.replyText.has_value()) {
+    const auto parsed = elysia::common::parseJson(*play2Resp.replyText);
+    const auto* result = parsed.hasValue() ? parsed.value->findField("result") : nullptr;
+    const auto* pb = result != nullptr ? result->findField("playbackId") : nullptr;
+    if (pb != nullptr && pb->asNumber().has_value()) id2 = static_cast<std::int64_t>(*pb->asNumber());
+  }
+  assertCondition(id1 >= 1 && id2 == id1 + 1,
+                  "player.play allocates strictly monotonic playbackId across consecutive plays");
+
+  for (int waitIdx = 0; waitIdx < 30 && endedNotices.empty(); ++waitIdx) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
+  assertCondition(!endedNotices.empty() && endedNotices.front().playbackId == static_cast<std::uint64_t>(id1),
+                  "player.ended(stopped) carries the exact playbackId of the stopped track");
+
+  const auto statusResp = handler.handleTextMessage(
+      1, R"({"jsonrpc":"2.0","id":5,"method":"player.status","params":{}})");
+  if (statusResp.replyText.has_value()) {
+    const auto parsed = elysia::common::parseJson(*statusResp.replyText);
+    const auto* result = parsed.hasValue() ? parsed.value->findField("result") : nullptr;
+    const auto* driverField = result != nullptr ? result->findField("driver") : nullptr;
+    assertCondition(driverField != nullptr && driverField->asString() == "Null",
+                    "player.status exposes active driver status");
+  }
+
+  engine.stop();
+}
+
 }  // namespace
 
 int main() {
@@ -786,6 +865,7 @@ int main() {
   testMultiFormatDecodersAndMalformedInputs();
   testAudioBackendsAndNullAudio();
   testWsServerConcurrencyLimitAndIdleTimeout();
+  testHelloDriverStatusAndMonotonicPlaybackIds();
 
   if (g_failureCount > 0) {
     std::cerr << "[elysia-audio-unit-tests] FAILED with " << g_failureCount << " error(s).\n";
