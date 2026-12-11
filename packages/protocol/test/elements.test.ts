@@ -337,6 +337,41 @@ describe('XML serialization, single-pass unescaping, and injection safety', () =
     expect(() => h.stringify(h.raw('onebot', 1n))).toThrowError(ElysiaError)
     expect(() => h.stringify(h.raw('onebot', () => undefined))).toThrowError(ElysiaError)
   })
+
+  it('P1-M3: enforces XML attribute whitelist, rejects bare non-boolean attributes, and validates enums', () => {
+    // Unknown attributes rejected with PROTO_INVALID_ELEMENT
+    for (const invalidXml of [
+      '<image src="https://x/a.png" onerror="alert(1)"/>',
+      '<card mode="modal"/>',
+      '<button id="b1" type="action" onclick="evil()"/>',
+      // Bare non-boolean attributes rejected
+      '<button id="b1" type/>',
+      '<image src/>',
+      // Invalid enum values rejected
+      '<button id="b1" type="submit"/>',
+      '<button id="b1" type="action" style="neon"/>',
+      '<at id="u1" type="channel"/>',
+      '<markdown content="hi" flavor="asciidoc"/>',
+    ]) {
+      expect(() => h.parse(invalidXml), `expected rejection: ${invalidXml}`).toThrowError(
+        expect.objectContaining({ code: ProtocolErrorCode.INVALID_ELEMENT }),
+      )
+    }
+
+    // Valid bare boolean attributes and valid enum values remain accepted
+    const parsed = h.parse(
+      '<card collapsible><button id="b1" type="action" style="danger" disabled/><markdown content="hi" flavor="gfm"/><at type="all"/></card>',
+    )
+    expect(parsed).toHaveLength(1)
+    expect((parsed[0] as Element<'card'>).attrs.collapsible).toBe(true)
+    const button = (parsed[0] as Element<'card'>).children[0] as Element<'button'>
+    expect(button.attrs).toMatchObject({
+      id: 'b1',
+      type: 'action',
+      style: 'danger',
+      disabled: true,
+    })
+  })
 })
 
 describe('toPlainText and deterministic capability degradation', () => {

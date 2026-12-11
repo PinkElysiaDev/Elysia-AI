@@ -83,6 +83,41 @@ const REQUIRED_ATTRS_BY_TYPE: Readonly<Record<ElementType, readonly string[]>> =
   raw: ['platform'],
 }
 
+const ALLOWED_ATTRS_BY_TYPE: Readonly<Record<ElementType, ReadonlySet<string>>> = {
+  text: new Set(['content']),
+  at: new Set(['id', 'name', 'role', 'type']),
+  sharp: new Set(['id', 'name']),
+  quote: new Set(['id', 'authorId', 'channelId']),
+  image: new Set(['src', 'alt', 'width', 'height', 'mime', 'cache', 'timeoutMs']),
+  audio: new Set(['src', 'durationMs', 'title', 'mime']),
+  video: new Set(['src', 'poster', 'durationMs', 'width', 'height', 'mime']),
+  file: new Set(['src', 'filename', 'size', 'mime']),
+  button: new Set(['id', 'type', 'label', 'text', 'href', 'style', 'disabled']),
+  markdown: new Set(['content', 'flavor']),
+  card: new Set(['title', 'subtitle', 'footer', 'color', 'collapsible']),
+  raw: new Set(['platform', 'payload', 'fallbackText']),
+}
+
+const ENUM_ATTR_VALUES_BY_TYPE: Readonly<
+  Partial<Record<ElementType, Readonly<Record<string, ReadonlySet<string>>>>>
+> = {
+  at: {
+    type: new Set(['user', 'all', 'here', 'role']),
+  },
+  button: {
+    type: new Set(['action', 'link', 'input']),
+    style: new Set(['primary', 'secondary', 'danger']),
+  },
+  markdown: {
+    flavor: new Set(['commonmark', 'gfm', 'telegram-v2']),
+  },
+}
+
+interface ParsedRawAttribute {
+  readonly value: string
+  readonly isBare: boolean
+}
+
 /**
  * Typed attribute contract for each of the 12 standard {@link ElementType} nodes.
  */
@@ -603,8 +638,8 @@ function skipWhitespace(input: string, startCursor: number): number {
   return cursor
 }
 
-function parseRawAttributes(attrSlice: string): Record<string, string> {
-  const attrs: Record<string, string> = {}
+function parseRawAttributes(attrSlice: string): Record<string, ParsedRawAttribute> {
+  const attrs: Record<string, ParsedRawAttribute> = {}
   let cursor = skipWhitespace(attrSlice, 0)
   while (cursor < attrSlice.length) {
     const parsed = readSingleAttribute(attrSlice, cursor)
@@ -612,7 +647,7 @@ function parseRawAttributes(attrSlice: string): Record<string, string> {
       const snippet = attrSlice.slice(cursor, cursor + ERROR_SNIPPET_LENGTH)
       throwInvalidElement(`Malformed XML attribute near "${snippet}"`)
     }
-    attrs[parsed.name] = parsed.value
+    attrs[parsed.name] = { value: parsed.value, isBare: parsed.isBare }
     cursor = skipWhitespace(attrSlice, parsed.nextCursor)
   }
   return attrs
@@ -621,7 +656,12 @@ function parseRawAttributes(attrSlice: string): Record<string, string> {
 function readSingleAttribute(
   attrSlice: string,
   startCursor: number,
-): { readonly name: string; readonly value: string; readonly nextCursor: number } | null {
+): {
+  readonly name: string
+  readonly value: string
+  readonly isBare: boolean
+  readonly nextCursor: number
+} | null {
   let cursor = startCursor
   while (cursor < attrSlice.length && ATTR_NAME_CHAR_PATTERN.test(attrSlice[cursor] ?? '')) {
     cursor += 1
@@ -631,7 +671,7 @@ function readSingleAttribute(
 
   cursor = skipWhitespace(attrSlice, cursor)
   if (attrSlice[cursor] !== '=') {
-    return { name, value: 'true', nextCursor: cursor }
+    return { name, value: 'true', isBare: true, nextCursor: cursor }
   }
   cursor = skipWhitespace(attrSlice, cursor + 1)
   const quote = attrSlice[cursor]
@@ -640,10 +680,28 @@ function readSingleAttribute(
   const closeQuoteIndex = attrSlice.indexOf(quote, cursor + 1)
   if (closeQuoteIndex < 0) return null
   const rawValue = attrSlice.slice(cursor + 1, closeQuoteIndex)
-  return { name, value: unescapeXml(rawValue), nextCursor: closeQuoteIndex + 1 }
+  return { name, value: unescapeXml(rawValue), isBare: false, nextCursor: closeQuoteIndex + 1 }
 }
 
-function coerceParsedAttrValue(type: ElementType, key: string, rawValue: string): unknown {
+function coerceParsedAttrValue(
+  type: ElementType,
+  key: string,
+  rawAttr: ParsedRawAttribute,
+): unknown {
+  if (!ALLOWED_ATTRS_BY_TYPE[type].has(key)) {
+    throwInvalidElement(`Attribute "${key}" is not allowed on <${type}>`, {
+      type,
+      attribute: key,
+    })
+  }
+  if (rawAttr.isBare && !BOOLEAN_ATTR_KEYS.has(key)) {
+    throwInvalidElement(`Non-boolean attribute "${key}" on <${type}> requires an explicit value`, {
+      type,
+      attribute: key,
+    })
+  }
+
+  const rawValue = rawAttr.value
   if (type === ElementType.RAW && key === 'payload') {
     try {
       return JSON.parse(rawValue) as unknown
@@ -664,16 +722,26 @@ function coerceParsedAttrValue(type: ElementType, key: string, rawValue: string)
     }
     return parsedNumber
   }
+
+  const allowedEnumValues = ENUM_ATTR_VALUES_BY_TYPE[type]?.[key]
+  if (allowedEnumValues !== undefined && !allowedEnumValues.has(rawValue)) {
+    throwInvalidElement(`Invalid value "${rawValue}" for attribute "${key}" on <${type}>`, {
+      type,
+      attribute: key,
+      value: rawValue,
+      allowedValues: [...allowedEnumValues],
+    })
+  }
   return rawValue
 }
 
 function buildTypedAttrs(
   type: ElementType,
-  rawAttrs: Record<string, string>,
+  rawAttrs: Record<string, ParsedRawAttribute>,
 ): Record<string, unknown> {
   const coerced: Record<string, unknown> = {}
-  for (const [key, rawValue] of Object.entries(rawAttrs)) {
-    coerced[key] = coerceParsedAttrValue(type, key, rawValue)
+  for (const [key, rawAttr] of Object.entries(rawAttrs)) {
+    coerced[key] = coerceParsedAttrValue(type, key, rawAttr)
   }
   for (const requiredKey of REQUIRED_ATTRS_BY_TYPE[type]) {
     if (coerced[requiredKey] === undefined) {

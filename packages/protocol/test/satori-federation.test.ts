@@ -1404,4 +1404,57 @@ describe('Satori replay ring window, SSRF proxy defenses, and ctx.effect cleanup
       await serverKernel.shutdown()
     }
   })
+
+  it('P2-N1: catches synchronous throws in WS message/IDENTIFY path and closes socket with 1011 without crashing process', async () => {
+    const serverKernel = await mountKernelWithProtocol()
+    const errorTrap = installProcessErrorTrap()
+    let shouldThrowTokenError = false
+    const satoriServer = new SatoriServer(serverKernel.root, {
+      host: '127.0.0.1',
+      port: 0,
+      resolveToken: () => {
+        if (shouldThrowTokenError) {
+          throw new Error('simulated secret store failure')
+        }
+        return TEST_TOKEN
+      },
+    })
+
+    let clientSocket: WebSocket | null = null
+    try {
+      await satoriServer.start()
+      const endpoint = satoriServer.endpointUrl
+      expect(endpoint).not.toBeNull()
+      const wsUrl = (endpoint as string).replace(/^http:/, 'ws:')
+
+      shouldThrowTokenError = true
+      clientSocket = new WebSocket(`${wsUrl}/v1/events`)
+      const closeCode = await new Promise<number>((resolve, reject) => {
+        clientSocket?.once('open', () => {
+          clientSocket?.send(
+            JSON.stringify({ op: SatoriOpcode.IDENTIFY, body: { token: TEST_TOKEN } }),
+          )
+        })
+        clientSocket?.once('close', (code) => resolve(code))
+        clientSocket?.once('error', (err) => reject(err))
+      })
+
+      expect(closeCode).toBe(1011)
+      expect(errorTrap.uncaught).toEqual([])
+      expect(errorTrap.unhandled).toEqual([])
+      const serverErrors = serverKernel.logBuffer
+        .queryAfter(0)
+        .items.filter((entry) => entry.level === 'error')
+      expect(
+        serverErrors.some((entry) =>
+          entry.message.includes('unexpected error in satori server websocket message handler'),
+        ),
+      ).toBe(true)
+    } finally {
+      clientSocket?.terminate()
+      errorTrap.dispose()
+      await satoriServer.stop()
+      await serverKernel.shutdown()
+    }
+  })
 })

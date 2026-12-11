@@ -111,6 +111,7 @@ const HTTP_STATUS_BAD_GATEWAY = 502
 const HTTP_STATUS_SERVICE_UNAVAILABLE = 503
 const HTTP_UPGRADE_BAD_REQUEST = 'HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n'
 const HTTP_UPGRADE_NOT_FOUND = 'HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n'
+const WS_CLOSE_INTERNAL_ERROR = 1011
 
 type DirectHandledMethodName =
   | 'login.get'
@@ -1495,7 +1496,14 @@ export class SatoriServer {
     this.clients.add(session)
 
     socket.on('message', (rawData) => {
-      this.handleWsClientMessage(session, rawData)
+      try {
+        this.handleWsClientMessage(session, rawData)
+      } catch (error: unknown) {
+        this.ctx
+          .logger(LOGGER_SCOPE)
+          .error({ err: error }, 'unexpected error in satori server websocket message handler')
+        this.closeClientSession(session, WS_CLOSE_INTERNAL_ERROR, 'internal error')
+      }
     })
     socket.on('close', () => {
       if (session.identifyTimer !== null) clearTimeout(session.identifyTimer)
@@ -1611,7 +1619,11 @@ export class SatoriServer {
     }
     this.clients.delete(session)
     if (session.socket.readyState === WebSocket.OPEN) {
-      session.socket.close(code, reason)
+      try {
+        session.socket.close(code, reason)
+      } catch {
+        session.socket.terminate()
+      }
     } else if (session.socket.readyState === WebSocket.CONNECTING) {
       session.socket.terminate()
     }
