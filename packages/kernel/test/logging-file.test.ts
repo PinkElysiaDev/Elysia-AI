@@ -419,4 +419,64 @@ describe('runtime.log.file daily NDJSON sink, L1 hot toggle, and prettyLogs', ()
       await bridge.dispose()
     }
   })
+
+  it('hot-resizes ringBufferSize via L0 config watch and wires runtime.otel bridge on bootstrap', async () => {
+    const workspaceDir = await createTempWorkspaceDir()
+    const configPath = path.join(workspaceDir, CONFIG_FILENAME)
+    await writeFile(
+      configPath,
+      JSON.stringify({
+        schemaVersion: 1,
+        runtime: {
+          log: { level: 'info', ringBufferSize: 120, file: { enabled: false } },
+          otel: {
+            enabled: true,
+            serviceName: 'elysia-boot-otel',
+            otlpEndpoint: 'http://127.0.0.1:4318',
+          },
+        },
+      }),
+      UTF8_ENCODING,
+    )
+
+    const capture = createCaptureDestination()
+    const booted = await bootstrapKernel({
+      kernelOptions: {
+        rootDir: workspaceDir,
+        configPath,
+        logDestination: capture.stream,
+      },
+      configOptions: { configPath },
+      auditGraceMs: AUDIT_GRACE_ZERO,
+    })
+
+    try {
+      expect(booted.kernel.logBuffer.capacity).toBe(120)
+      expect(booted.kernel.otelBridge.isEnabled).toBe(true)
+
+      for (let i = 1; i <= 150; i += 1) {
+        booted.kernel.root.logger('ring').info(`msg-${String(i)}`)
+      }
+      await booted.config.patch({
+        expectedRev: booted.config.getSnapshot().rev,
+        actor: 'test:admin',
+        summary: 'shrink ring buffer',
+        edits: [{ path: ['runtime', 'log', 'ringBufferSize'], value: 100 }],
+      })
+      expect(booted.kernel.logBuffer.capacity).toBe(100)
+      const afterShrink = booted.kernel.logBuffer.queryAfter(0)
+      expect(afterShrink.items).toHaveLength(100)
+      expect(afterShrink.items.at(-1)?.message).toBe('msg-150')
+
+      await booted.config.patch({
+        expectedRev: booted.config.getSnapshot().rev,
+        actor: 'test:admin',
+        summary: 'disable otel',
+        edits: [{ path: ['runtime', 'otel', 'enabled'], value: false }],
+      })
+      expect(booted.kernel.otelBridge.isEnabled).toBe(false)
+    } finally {
+      await booted.kernel.shutdown({ reason: ShutdownReason.NORMAL, exitCode: 0 })
+    }
+  })
 })

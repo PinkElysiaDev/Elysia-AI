@@ -2529,6 +2529,7 @@ export class AgentService extends Service implements AgentServiceApi {
     const globalAgent = this.serviceCtx.config.getSnapshot().data.agent
     return AgentLoopConfigSchema.parse({
       defaultModel: globalAgent.defaultModel,
+      defaultTemperature: globalAgent.defaultTemperature,
       maxStepsPerTurn: globalAgent.maxStepsPerTurn,
       maxConcurrentTurns: globalAgent.maxConcurrentTurns,
       ...this.options.loopConfig,

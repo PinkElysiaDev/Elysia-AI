@@ -17,14 +17,17 @@ const FIRST_LOG_SEQUENCE = 1
  * with globally monotonic sequence numbers (`seq`) for gapless cursor replay.
  */
 export class DefaultLogRingBuffer implements LogRingBuffer {
-  /** Maximum number of retained entries. */
-  readonly capacity: number
-
-  readonly #slots: Array<LogEntry | undefined>
+  #capacity: number
+  #slots: Array<LogEntry | undefined>
   readonly #listeners = new Set<(entry: LogEntry) => void>()
   #head = 0
   #count = 0
   #nextSeq = FIRST_LOG_SEQUENCE
+
+  /** Maximum number of retained entries. */
+  get capacity(): number {
+    return this.#capacity
+  }
 
   /**
    * Construct a fixed-size circular log buffer.
@@ -33,17 +36,35 @@ export class DefaultLogRingBuffer implements LogRingBuffer {
    * @throws {RangeError} When `capacity` is not an integer between `1` and `20000`.
    */
   constructor(capacity: number = DEFAULT_RING_BUFFER_CAPACITY) {
-    if (
-      !Number.isInteger(capacity) ||
-      capacity < MIN_RING_BUFFER_CAPACITY ||
-      capacity > MAX_RING_BUFFER_CAPACITY
-    ) {
-      throw new RangeError(
-        `LogRingBuffer capacity must be an integer between ${String(MIN_RING_BUFFER_CAPACITY)} and ${String(MAX_RING_BUFFER_CAPACITY)}, received ${String(capacity)}`,
-      )
-    }
-    this.capacity = capacity
+    assertValidRingBufferCapacity(capacity)
+    this.#capacity = capacity
     this.#slots = new Array<LogEntry | undefined>(capacity)
+  }
+
+  /**
+   * Resize the circular buffer capacity in place while preserving the newest retained
+   * entries and maintaining monotonic `seq` numbering.
+   *
+   * @param nextCapacity - Target capacity between `1` and `20000`.
+   * @throws {RangeError} When `nextCapacity` is outside the valid range.
+   */
+  resize(nextCapacity: number): void {
+    assertValidRingBufferCapacity(nextCapacity)
+    if (nextCapacity === this.#capacity) return
+
+    const retained = this.#collectChronologicalEntries()
+    const keepStart = Math.max(0, retained.length - nextCapacity)
+    const nextSlots = new Array<LogEntry | undefined>(nextCapacity)
+    let keptCount = 0
+    for (let index = keepStart; index < retained.length; index += 1) {
+      nextSlots[keptCount] = retained[index]
+      keptCount += 1
+    }
+
+    this.#capacity = nextCapacity
+    this.#slots = nextSlots
+    this.#count = keptCount
+    this.#head = keptCount % nextCapacity
   }
 
   /**
@@ -115,12 +136,23 @@ export class DefaultLogRingBuffer implements LogRingBuffer {
     }
   }
 
+  #collectChronologicalEntries(): LogEntry[] {
+    if (this.#count === 0) return []
+    const oldestSlotIndex = (this.#head - this.#count + this.#capacity) % this.#capacity
+    const entries: LogEntry[] = []
+    for (let index = 0; index < this.#count; index += 1) {
+      const record = this.#slots[(oldestSlotIndex + index) % this.#capacity]
+      if (record !== undefined) entries.push(record)
+    }
+    return entries
+  }
+
   #sliceEntries(oldestSeq: number, startSeq: number, takeCount: number): LogEntry[] {
-    const oldestSlotIndex = (this.#head - this.#count + this.capacity) % this.capacity
+    const oldestSlotIndex = (this.#head - this.#count + this.#capacity) % this.#capacity
     const startOffset = startSeq - oldestSeq
     const items: LogEntry[] = []
     for (let index = 0; index < takeCount; index += 1) {
-      const slotIndex = (oldestSlotIndex + startOffset + index) % this.capacity
+      const slotIndex = (oldestSlotIndex + startOffset + index) % this.#capacity
       const record = this.#slots[slotIndex]
       if (record !== undefined) {
         items.push(record)
@@ -137,6 +169,18 @@ export class DefaultLogRingBuffer implements LogRingBuffer {
         // Isolate misbehaving diagnostic listeners so logging never crashes the process.
       }
     }
+  }
+}
+
+function assertValidRingBufferCapacity(capacity: number): void {
+  if (
+    !Number.isInteger(capacity) ||
+    capacity < MIN_RING_BUFFER_CAPACITY ||
+    capacity > MAX_RING_BUFFER_CAPACITY
+  ) {
+    throw new RangeError(
+      `LogRingBuffer capacity must be an integer between ${String(MIN_RING_BUFFER_CAPACITY)} and ${String(MAX_RING_BUFFER_CAPACITY)}, received ${String(capacity)}`,
+    )
   }
 }
 

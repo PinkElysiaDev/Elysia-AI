@@ -353,6 +353,7 @@ describe('CLI dev HMR Matching, Service-Provider Redline & Version Passthrough',
       })
 
       try {
+        expect(devHandle.runtime.kernel.loggerBridge.isPrettyLogs()).toBe(true)
         expect(await fs.readFile(markerPath, UTF8_ENCODING)).toBe('v1')
 
         // Update leaf plugin file on disk and trigger DevWatcher HMR reload.

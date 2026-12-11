@@ -1212,7 +1212,9 @@ export class RuntimeServiceImpl extends Service implements RuntimeService {
       observeOnly: gate.isSelfObserveOnly || gate.isUnrouted,
       echoHop: gate.echoHop,
       signal: this.serviceAbortController.signal,
-      isStrictDisposedGuard: this.options.isStrictDisposedGuard === true,
+      isStrictDisposedGuard:
+        this.options.isStrictDisposedGuard ??
+        this.getRuntimeConfig().strictSessionDisposedGuard === true,
       sendViaRuntime: (target, content, sendOptions) => this.send(target, content, sendOptions),
       renderLocalized: (key, params, loc) => deps.i18n.renderElements(key, params, loc),
       waitForPrompt: (session, promptOptions) => this.registerPromptWaiter(session, promptOptions),

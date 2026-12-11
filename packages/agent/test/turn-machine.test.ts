@@ -1413,4 +1413,82 @@ describe('TurnMachine 8-phase lifecycle', () => {
       }),
     ).rejects.toMatchObject({ code: SessionErrorCode.SESSION_NOT_FOUND })
   })
+
+  it('forwards defaultTemperature to standard models and omits it for thinking-capable models', async () => {
+    const capturedRequests: LlmStreamRequest[] = []
+    const harness = await createTurnHarness()
+    await harness.kernel.mountRootChild(RootChildGroup.BUSINESS, AgentService, {
+      loopConfig: { defaultModel: 'temp/standard-chat', defaultTemperature: 0.35 },
+    })
+
+    harness.kernel.root.llm.registerProvider({
+      id: 'temp',
+      listModels: () => [
+        {
+          id: 'temp/standard-chat',
+          providerId: 'temp',
+          modelName: 'standard-chat',
+          capabilities: {
+            contextWindow: 32_000,
+            maxOutputTokens: 4_096,
+            supportsTools: true,
+            supportsVision: false,
+            supportsThinking: false,
+            supportsPromptCache: false,
+          },
+        },
+        {
+          id: 'temp/reasoning-o3',
+          providerId: 'temp',
+          modelName: 'reasoning-o3',
+          capabilities: {
+            contextWindow: 32_000,
+            maxOutputTokens: 4_096,
+            supportsTools: true,
+            supportsVision: false,
+            supportsThinking: true,
+            supportsPromptCache: false,
+          },
+        },
+      ],
+      stream(req) {
+        capturedRequests.push(req)
+        return {
+          async *[Symbol.asyncIterator]() {
+            yield { type: 'message_start', model: req.modelId }
+            yield { type: 'block_start', index: 0, blockType: 'text' }
+            yield { type: 'text_delta', index: 0, text: 'ok' }
+            yield { type: 'block_stop', index: 0 }
+            yield { type: 'message_stop', finishReason: FinishReason.STOP }
+          },
+        }
+      },
+    })
+
+    const session = await harness.kernel.root.agent.createSession({
+      conversationKey: 'dm:mock:temp-check',
+      platform: 'mock',
+      botId: 'bot-1',
+      channelId: 'ch-temp',
+      modelId: 'temp/standard-chat',
+    })
+    const stdTurn = await harness.kernel.root.agent.submitTurn({
+      sessionId: session.id,
+      content: [{ type: ContentBlockType.TEXT, text: 'hi std' }],
+      principal: ALICE_PRINCIPAL,
+      modelId: 'temp/standard-chat',
+    })
+    await stdTurn.done
+
+    const thinkTurn = await harness.kernel.root.agent.submitTurn({
+      sessionId: session.id,
+      content: [{ type: ContentBlockType.TEXT, text: 'hi think' }],
+      principal: ALICE_PRINCIPAL,
+      modelId: 'temp/reasoning-o3',
+    })
+    await thinkTurn.done
+
+    expect(capturedRequests[0]?.temperature).toBe(0.35)
+    expect(capturedRequests[1]?.temperature).toBeUndefined()
+  })
 })

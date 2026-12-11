@@ -106,6 +106,8 @@ export interface DevCommandOptions extends CliOutputOptions {
   readonly devWatcherOptions?: DevWatcherAttachmentOptions
   /** Optional custom Pino destination stream forwarded to direct dev workers. */
   readonly logDestination?: WorkerBootstrapOptions['logDestination']
+  /** Whether human-readable pretty terminal logs are enabled (defaults to `true` in dev mode). */
+  readonly prettyLogs?: boolean
 }
 
 /** Parsed CLI arguments produced by {@link parseDevCommandArgs}. */
@@ -473,6 +475,7 @@ export async function startDevWorker(
 }> {
   const runtime = await startWorkerBootstrap({
     ...options,
+    prettyLogs: options?.prettyLogs ?? true,
     shouldWatchConfig: options?.shouldWatchConfig ?? true,
   })
   const devWatcher = attachDevWatcherToWorker(runtime, options?.devWatcherOptions)
@@ -515,6 +518,7 @@ function runDirectDevWorker(
 
   return runWorkerProcess(parsed.workerArgs, {
     cwd: options?.cwd,
+    prettyLogs: options?.prettyLogs ?? true,
     logDestination: options?.logDestination,
     shouldWatchConfig: true,
     writeStdout,

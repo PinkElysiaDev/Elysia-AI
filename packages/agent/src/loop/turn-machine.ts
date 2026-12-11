@@ -981,11 +981,16 @@ export class TurnMachine {
     timeoutHandle.unref?.()
 
     const combinedSignal = AbortSignal.any([this.options.signal, timeoutController.signal])
+    const configuredTemperature = this.options.config.defaultTemperature
+    const modelInfo = this.options.llm.getModelInfo(stepCtx.modelId)
+    const shouldIncludeTemperature =
+      configuredTemperature !== undefined && modelInfo?.capabilities.supportsThinking !== true
     const request: LlmStreamRequest = {
       modelId: stepCtx.modelId,
       system: stepCtx.systemSections,
       messages: stepCtx.messages,
       tools: stepCtx.tools.length > 0 ? stepCtx.tools : undefined,
+      ...(shouldIncludeTemperature ? { temperature: configuredTemperature } : {}),
       signal: combinedSignal,
       metadata: {
         sessionId: stepCtx.sessionId,

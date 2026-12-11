@@ -1142,4 +1142,21 @@ describe('RuntimeService built-in runtime/before-send outbound guard', () => {
     expect(bot.sent).toHaveLength(1)
     expect(capturedBlockReason).toBe('outbound_moderation_blocked')
   })
+
+  it('reads runtime.strictSessionDisposedGuard dynamically from L0 config snapshot', async () => {
+    const { ctx, configSvc } = await createRuntimeHarness()
+    configSvc.setRuntimeConfig({ strictSessionDisposedGuard: true })
+
+    let capturedSession: InboundSession | undefined
+    ctx.runtime.middleware(async (session) => {
+      capturedSession = session
+      return handled()
+    })
+
+    await ctx.runtime.dispatchInbound(makeInboundEvent({ text: 'capture-session' }))
+    expect(capturedSession).toBeDefined()
+    await expect(capturedSession?.send([h.text('late write')])).rejects.toMatchObject({
+      code: RUNTIME_SESSION_DISPOSED_CODE,
+    })
+  })
 })

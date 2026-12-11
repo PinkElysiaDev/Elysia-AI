@@ -156,6 +156,8 @@ export interface WorkerBootstrapOptions {
   readonly env?: Readonly<Record<string, string | undefined>>
   /** Initial log level applied before `P1_CONFIG` loads `runtime.log.level`. */
   readonly logLevel?: LogLevel
+  /** Whether human-readable pretty terminal formatting is enabled (default `true` for `elysia dev`). */
+  readonly prettyLogs?: boolean
   /** Optional custom Pino destination stream for silent or captured tests. */
   readonly logDestination?: LogDestinationStream
   /** Optional P2 control-plane mount hook invoked after default `WebuiServiceImpl` startup. */
@@ -264,6 +266,8 @@ export interface RunWorkerProcessOptions extends CliOutputOptions {
   readonly cwd?: string
   /** Optional custom Pino destination stream. */
   readonly logDestination?: LogDestinationStream
+  /** Whether human-readable pretty terminal formatting is enabled. */
+  readonly prettyLogs?: boolean
   /** Optional override forcing the P2 WebUI control plane enabled (used by `elysia web`). */
   readonly isWebuiEnabled?: boolean
   /** Whether `ctx.config` should watch `configPath` for external disk edits. */
@@ -763,6 +767,7 @@ function buildAgentLoopConfig(
   // Enumerable getters keep snapshot.agent fields wired while preserving L0_HOT_READ updates.
   Object.defineProperties(loopConfig, {
     defaultModel: { enumerable: true, get: () => readLiveAgent().defaultModel },
+    defaultTemperature: { enumerable: true, get: () => readLiveAgent().defaultTemperature },
     maxStepsPerTurn: { enumerable: true, get: () => readLiveAgent().maxStepsPerTurn },
     maxConcurrentTurns: { enumerable: true, get: () => readLiveAgent().maxConcurrentTurns },
   })
@@ -1693,6 +1698,7 @@ export async function startWorkerBootstrap(
       rootDir,
       configPath,
       logLevel: options?.logLevel,
+      prettyLogs: options?.prettyLogs,
       logDestination: options?.logDestination,
     },
     configOptions: {
@@ -1969,6 +1975,7 @@ async function startWorkerForProcess(
       webuiHost: parsedArgs.webuiHost,
       webuiPort: parsedArgs.webuiPort,
       shouldWatchConfig: processOptions?.shouldWatchConfig,
+      prettyLogs: processOptions?.prettyLogs,
       logDestination: processOptions?.logDestination,
       mountControlPlane: (kernel) => {
         callbacks.onKernelObserved(kernel)

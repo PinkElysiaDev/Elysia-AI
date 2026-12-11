@@ -1,5 +1,5 @@
 import { ConfigServiceImpl, type ConfigServiceOptions } from './config/service.ts'
-import type { ConfigService, LogFileConfig } from './config/types.ts'
+import type { ConfigService, LogFileConfig, RuntimeOtelConfig } from './config/types.ts'
 import {
   type Awaitable,
   type CreateKernelOptions,
@@ -11,6 +11,7 @@ import { ElysiaError, ErrorDomain, KernelErrorCode } from './errors.ts'
 import { FiberStatus } from './fiber-status.ts'
 import { LoaderServiceImpl, type LoaderServiceOptions } from './loader/service.ts'
 import type { EntryRuntimeRecord, LoaderService } from './loader/types.ts'
+import { createOtelBridge, createOtlpOtelBridge } from './logging/otel-bridge.ts'
 import type { LogLevel } from './logging/types.ts'
 import { RootChildGroup, ShutdownReason } from './shutdown.ts'
 
@@ -21,7 +22,9 @@ const BOOTSTRAP_LOGGER_SCOPE = 'bootstrap'
 const CONFIG_SERVICE_KEY = 'config' as const
 const LOADER_SERVICE_KEY = 'loader' as const
 const LOG_LEVEL_POINTER = '/runtime/log/level'
+const LOG_RING_BUFFER_SIZE_POINTER = '/runtime/log/ringBufferSize'
 const LOG_FILE_POINTER = '/runtime/log/file'
+const OTEL_CONFIG_POINTER = '/runtime/otel'
 const BOOTSTRAP_RECONCILE_REASON = 'bootstrap:P4'
 const DATABASE_AUDIT_FIBER_NAME = 'database'
 const LOADER_BUSINESS_SHUTDOWN_PLUGIN_NAME = 'loader:business-entries-shutdown'
@@ -209,18 +212,56 @@ function syncLogFileSink(kernel: KernelHandle, rootDir: string, fileConfig: LogF
   })
 }
 
+function isRuntimeOtelConfig(value: unknown): value is RuntimeOtelConfig {
+  return (
+    value !== null &&
+    typeof value === 'object' &&
+    typeof (value as { readonly enabled?: unknown }).enabled === 'boolean'
+  )
+}
+
+function syncOtelBridge(kernel: KernelHandle, otelConfig: RuntimeOtelConfig | undefined): void {
+  if (kernel.configureOtelBridge === undefined) return
+  const nextBridge =
+    otelConfig?.enabled && otelConfig.otlpEndpoint !== undefined
+      ? createOtlpOtelBridge({
+          enabled: true,
+          otlpEndpoint: otelConfig.otlpEndpoint,
+          serviceName: otelConfig.serviceName,
+          headers: otelConfig.headers,
+          redactor: kernel.redactor,
+        })
+      : createOtelBridge()
+  void kernel.configureOtelBridge(nextBridge).catch((error: unknown) => {
+    kernel.root
+      .logger(BOOTSTRAP_LOGGER_SCOPE)
+      .warn({ err: error }, 'failed to reconfigure OpenTelemetry bridge')
+  })
+}
+
 function wireKernelLoggingConfig(
   kernel: KernelHandle,
   config: ConfigService,
   rootDir: string,
+  hasExplicitOtelBridge: boolean,
 ): void {
-  const initialLogConfig = config.getSnapshot().data.runtime.log
+  const initialRuntime = config.getSnapshot().data.runtime
+  const initialLogConfig = initialRuntime.log
   kernel.loggerBridge.setLevel(initialLogConfig.level)
+  kernel.logBuffer.resize?.(initialLogConfig.ringBufferSize)
   syncLogFileSink(kernel, rootDir, initialLogConfig.file)
+  if (!hasExplicitOtelBridge) {
+    syncOtelBridge(kernel, initialRuntime.otel)
+  }
 
   config.watch(LOG_LEVEL_POINTER, (nextLevel) => {
     if (typeof nextLevel === 'string') {
       kernel.loggerBridge.setLevel(nextLevel as LogLevel)
+    }
+  })
+  config.watch(LOG_RING_BUFFER_SIZE_POINTER, (nextSize) => {
+    if (typeof nextSize === 'number' && Number.isInteger(nextSize)) {
+      kernel.logBuffer.resize?.(nextSize)
     }
   })
   config.watch(LOG_FILE_POINTER, (nextFileConfig) => {
@@ -228,6 +269,13 @@ function wireKernelLoggingConfig(
       syncLogFileSink(kernel, rootDir, nextFileConfig)
     }
   })
+  if (!hasExplicitOtelBridge) {
+    config.watch(OTEL_CONFIG_POINTER, (nextOtelConfig) => {
+      if (isRuntimeOtelConfig(nextOtelConfig)) {
+        syncOtelBridge(kernel, nextOtelConfig)
+      }
+    })
+  }
 }
 
 async function mountFoundationServices(
@@ -241,7 +289,12 @@ async function mountFoundationServices(
   await Promise.resolve(configFiber)
 
   const config = kernel.root.get(CONFIG_SERVICE_KEY, true) as ConfigService
-  wireKernelLoggingConfig(kernel, config, options.kernelOptions.rootDir)
+  wireKernelLoggingConfig(
+    kernel,
+    config,
+    options.kernelOptions.rootDir,
+    options.kernelOptions.otelBridge !== undefined,
+  )
 
   const loaderFiber = kernel.mountRootChild(RootChildGroup.CONTROL_PLANE, LoaderServiceImpl, {
     rootDir: options.loaderOptions?.rootDir ?? options.kernelOptions.rootDir,

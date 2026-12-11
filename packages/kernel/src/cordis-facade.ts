@@ -214,6 +214,11 @@ export interface KernelHandle {
   /** OpenTelemetry tracing seam wired to logging and shutdown flush. */
   readonly otelBridge: OtelBridge
   /**
+   * Hot-swap the active {@link OtelBridge} backend (for example from `runtime.otel` config),
+   * gracefully shutting down the previously active bridge when replaced.
+   */
+  configureOtelBridge?(bridge: OtelBridge): Promise<void>
+  /**
    * Mount a controlled root child fiber under a deterministic shutdown teardown group.
    *
    * @param group - Lifecycle group (`business`, `database`, or `control-plane`).
@@ -567,10 +572,43 @@ export function orderedEffect(
   return ctx.effect(generatorFn, label)
 }
 
+interface SwitchableOtelBridge extends OtelBridge {
+  replace(nextBridge: OtelBridge): Promise<void>
+}
+
+function createSwitchableOtelBridge(initial: OtelBridge): SwitchableOtelBridge {
+  let current = initial
+  return {
+    get isEnabled(): boolean {
+      return current.isEnabled
+    },
+    get tracer() {
+      return current.tracer
+    },
+    getActiveSpanContext() {
+      return current.getActiveSpanContext()
+    },
+    flush(): Promise<void> {
+      return current.flush()
+    },
+    shutdown(): Promise<void> {
+      return current.shutdown()
+    },
+    async replace(nextBridge: OtelBridge): Promise<void> {
+      if (nextBridge === current) return
+      const previous = current
+      current = nextBridge
+      if (previous.isEnabled) {
+        await previous.shutdown().catch(() => undefined)
+      }
+    },
+  }
+}
+
 interface KernelObservability {
   readonly redactor: SecretRedactor
   readonly logBuffer: LogRingBuffer
-  readonly otelBridge: OtelBridge
+  readonly otelBridge: SwitchableOtelBridge
   readonly loggerBridge: PinoLogBridge
 }
 
@@ -598,12 +636,13 @@ function reportLogSinkExportError(error: unknown, redactor: SecretRedactor): voi
 function createKernelObservability(options: CreateKernelOptions): KernelObservability {
   const redactor = createSecretRedactor()
   const logBuffer = createLogRingBuffer(options.ringBufferSize)
-  const otelBridge = options.otelBridge ?? createOtelBridge()
+  const otelBridge = createSwitchableOtelBridge(options.otelBridge ?? createOtelBridge())
   const loggerBridge = createPinoLogBridge({
     level: options.logLevel,
     redactor,
     ringBuffer: logBuffer,
     otelBridge,
+    prettyLogs: options.prettyLogs,
     destination: options.logDestination,
     onExportError: (error) => reportLogSinkExportError(error, redactor),
   })
@@ -622,6 +661,8 @@ function buildKernelHandle(deps: KernelHandleDeps): KernelHandle {
     logBuffer: deps.observability.logBuffer,
     loggerBridge: deps.observability.loggerBridge,
     otelBridge: deps.observability.otelBridge,
+    configureOtelBridge: (nextBridge: OtelBridge) =>
+      deps.observability.otelBridge.replace(nextBridge),
     mountRootChild: <TConfig = unknown>(
       group: RootChildGroup,
       plugin: KernelPlugin<TConfig>,
@@ -659,7 +700,10 @@ export function createKernel(options: CreateKernelOptions): KernelHandle {
       isShuttingDownFlag = true
     },
     takeGroupFibers: (group: RootChildGroup) => tracker.takeGroup(group),
-    flushObservability: () => observability.loggerBridge.flush(),
+    flushObservability: async () => {
+      await observability.loggerBridge.flush()
+      await observability.otelBridge.shutdown()
+    },
   })
 
   return buildKernelHandle({ root, options, observability, isShuttingDown, tracker, shutdown })

@@ -27,6 +27,8 @@ import type {
 
 const MIN_NON_EMPTY_LENGTH = 1
 const MIN_POSITIVE_INT = 1
+const MIN_DEFAULT_TEMPERATURE = 0
+const MAX_DEFAULT_TEMPERATURE = 2
 const MIN_ZERO_INT = 0
 const DEFAULT_MODEL_ID = 'anthropic/claude-sonnet-4-5'
 const DEFAULT_MAX_STEPS_PER_TURN = 24
@@ -412,6 +414,11 @@ export interface AgentEventMap {
 export const AgentLoopConfigSchema = z
   .object({
     defaultModel: z.string().min(MIN_NON_EMPTY_LENGTH).default(DEFAULT_MODEL_ID),
+    defaultTemperature: z
+      .number()
+      .min(MIN_DEFAULT_TEMPERATURE)
+      .max(MAX_DEFAULT_TEMPERATURE)
+      .optional(),
     maxStepsPerTurn: z
       .number()
       .int()

@@ -158,6 +158,13 @@ export interface LogRingBuffer {
    * @returns Idempotent unsubscribe callback.
    */
   subscribe(listener: (entry: LogEntry) => void): () => void
+  /**
+   * Resize the retained circular buffer capacity dynamically (L0 hot reload),
+   * preserving the most recent entries and maintaining strictly monotonic `seq`.
+   *
+   * @param nextCapacity - New maximum number of retained entries (`1..20000`).
+   */
+  resize?(nextCapacity: number): void
 }
 
 /** Callable log method accepting message strings, printf arguments, structured objects, or errors. */
