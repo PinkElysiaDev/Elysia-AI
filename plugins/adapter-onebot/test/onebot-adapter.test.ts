@@ -25,11 +25,13 @@ import WebSocket, { WebSocketServer } from 'ws'
 import {
   MediaCachePolicy,
   ONEBOT_ASYNC_RETCODE,
+  ONEBOT_PLATFORM,
   ONEBOT_RISK_RETCODE,
   OneBotBot,
   type OneBotConfig,
   OneBotConfigSchema,
   OneBotForwardWsAdapter,
+  OneBotGuildRateLimiter,
   OneBotHttpAdapter,
   OneBotMode,
   OneBotReverseWsAdapter,
@@ -1291,6 +1293,124 @@ describe('OneBot 11 Forward WS, Reverse WS, HTTP modes, and media caching', () =
     expect(manifest.description).not.toContain('v12')
     expect(manifest.elysia.description).toContain('OneBot v11')
     expect(manifest.elysia.description).not.toContain('v12')
+  })
+  it('O1-M6/M7/M8: enforces reverse-WS ping/pong watchdog, preserves per-channel eager-small message order, and supports on-demand resolveInboundMedia', async () => {
+    // 1. Reverse-WS ping/pong half-open watchdog closes silent clients with 4000
+    const watchdogAdapter = new OneBotReverseWsAdapter(
+      kernel.root,
+      OneBotConfigSchema.parse({
+        mode: OneBotMode.WS_REVERSE,
+        accessToken: 'watchdog-secret',
+        listen: { host: '127.0.0.1', port: 0, path: '/onebot/watchdog', mountOnWebui: false },
+      }),
+      { reverseHeartbeatIntervalMs: 40, reverseHeartbeatTimeoutMs: 60 },
+    )
+    await watchdogAdapter.start(new AbortController().signal)
+    let silentClient: WebSocket | null = null
+    try {
+      silentClient = new WebSocket(
+        `ws://127.0.0.1:${String(watchdogAdapter.listeningPort)}/onebot/watchdog`,
+        {
+          headers: { authorization: 'Bearer watchdog-secret', 'x-self-id': '777001' },
+          autoPong: false,
+        },
+      )
+      const closeInfo = await waitForWsClose(silentClient)
+      expect(closeInfo.code).toBe(4000)
+      await waitForCondition(
+        () =>
+          kernel.root.protocol.getBot(ONEBOT_PLATFORM, '777001')?.status === LoginStatus.OFFLINE,
+      )
+    } finally {
+      silentClient?.terminate()
+      await watchdogAdapter.stop()
+    }
+
+    // 2. Per-channel serialization keeps message order intact under eager-small slow download
+    const orderedIds: string[] = []
+    kernel.root.on('protocol/message', (event) => {
+      if (event.botId === '777002') orderedIds.push(event.message.id)
+    })
+
+    const eagerAdapter = new OneBotReverseWsAdapter(
+      kernel.root,
+      OneBotConfigSchema.parse({
+        mode: OneBotMode.WS_REVERSE,
+        accessToken: 'order-secret',
+        listen: { host: '127.0.0.1', port: 0, path: '/onebot/order', mountOnWebui: false },
+        mediaCache: {
+          policy: 'eager-small',
+          allowedHosts: ['multimedia.nt.qq.com.cn'],
+        },
+      }),
+      {
+        reverseHeartbeatIntervalMs: 0,
+        fetchFn: async () => {
+          await new Promise((resolve) => setTimeout(resolve, 70))
+          return new Response(new Uint8Array([1, 2, 3, 4]), {
+            status: 200,
+            headers: { 'content-type': 'image/png' },
+          })
+        },
+      },
+    )
+    await eagerAdapter.start(new AbortController().signal)
+    const orderClient = new WebSocket(
+      `ws://127.0.0.1:${String(eagerAdapter.listeningPort)}/onebot/order`,
+      { headers: { authorization: 'Bearer order-secret', 'x-self-id': '777002' } },
+    )
+    try {
+      await new Promise<void>((resolve) => orderClient.once('open', () => resolve()))
+      // Frame 1 has slow eager image download; Frame 2 is plain text right after in same group
+      orderClient.send(
+        JSON.stringify({
+          post_type: 'message',
+          message_type: 'group',
+          self_id: 777002,
+          group_id: 9001,
+          user_id: 1001,
+          message_id: 101,
+          message: '[CQ:image,url=https://multimedia.nt.qq.com.cn/slow.png]',
+        }),
+      )
+      orderClient.send(
+        JSON.stringify({
+          post_type: 'message',
+          message_type: 'group',
+          self_id: 777002,
+          group_id: 9001,
+          user_id: 1001,
+          message_id: 102,
+          message: 'second plain message',
+        }),
+      )
+      await waitForCondition(() => orderedIds.length === 2)
+      expect(orderedIds).toEqual(['101', '102'])
+
+      // 3. On-demand resolveInboundMedia caches whitelisted QQ CDN URL into internal:media/
+      const onDemandBot = new OneBotBot(kernel.root, '777003', {
+        rateLimiter: new OneBotGuildRateLimiter({}),
+        config: OneBotConfigSchema.parse({
+          mode: OneBotMode.WS_FORWARD,
+          endpoint: 'ws://127.0.0.1:3001',
+          mediaCache: { policy: 'on-demand', allowedHosts: ['multimedia.nt.qq.com.cn'] },
+        }),
+        fetchFn: async () =>
+          new Response(new Uint8Array([9, 8, 7]), {
+            status: 200,
+            headers: { 'content-type': 'image/png' },
+          }),
+      })
+      const resolved = await onDemandBot.resolveInboundMedia([
+        h.image('https://multimedia.nt.qq.com.cn/pic.png'),
+      ])
+      expect((resolved[0] as { readonly attrs: { readonly src: string } }).attrs.src).toMatch(
+        /^internal:media\//,
+      )
+    } finally {
+      orderClient.terminate()
+      await eagerAdapter.stop()
+    }
   })
 })
 

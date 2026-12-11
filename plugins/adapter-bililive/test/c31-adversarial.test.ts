@@ -16,6 +16,7 @@ import {
   type BililiveService,
   type BililiveSuperchatEvent,
   createBililiveServiceClass,
+  migrateLegacyBililiveOpenIdentities,
 } from '../src/index.ts'
 import {
   createJsonResponse,
@@ -844,5 +845,108 @@ describe('Phase 5 C31 adversarial checks: identityPlatform alignment, burst batc
       reasonCode: BililiveReasonCode.COOKIE_EXPIRED,
       canSendDanmaku: false,
     })
+  })
+
+  it('B1-N1: idempotently migrates legacy non-numeric bililive open_id identities to bililive-open while merging split-brain conflicts and preserving numeric web UIDs', async () => {
+    kernel = createKernel({
+      rootDir: process.cwd(),
+      logDestination: SILENT_LOG_DESTINATION,
+    })
+    await mountBililiveCoreServices(kernel)
+    const db = kernel.root.db
+
+    // 1. Genuine numeric web UID under 'bililive' (MUST NOT be touched)
+    const webUser = await kernel.root.identity.resolveOrCreateAccount({
+      platform: BILILIVE_PLATFORM,
+      platformUid: '12345678',
+      displayName: 'NumericWebUser',
+    })
+
+    // 2. Legacy non-numeric open_id under 'bililive' with no conflict (migrated in-place)
+    const legacyClean = await kernel.root.identity.resolveOrCreateAccount({
+      platform: BILILIVE_PLATFORM,
+      platformUid: 'open_legacy_clean_01',
+      displayName: 'LegacyClean',
+    })
+    await kernel.root.identity.setUserLevel(legacyClean.id, 50)
+
+    // 3. Split-brain conflict: legacy 'bililive' has higher level=80 + bound onebot identity,
+    //    while newer 'bililive-open' has default level=10
+    const legacySplit = await kernel.root.identity.resolveOrCreateAccount({
+      platform: BILILIVE_PLATFORM,
+      platformUid: 'open_split_conflict_02',
+      displayName: 'LegacyAdmin',
+    })
+    await kernel.root.identity.setUserLevel(legacySplit.id, 80)
+    await kernel.root.identity.setUserLocale(legacySplit.id, 'ja-JP')
+    await kernel.root.identity.linkPlatform({
+      userId: legacySplit.id,
+      platform: 'onebot',
+      platformUid: 'qq-bound-999',
+    })
+
+    const openSplit = await kernel.root.identity.resolveOrCreateAccount({
+      platform: BILILIVE_OPEN_IDENTITY_PLATFORM,
+      platformUid: 'open_split_conflict_02',
+      displayName: 'NewOpenUser',
+    })
+    expect(openSplit.id).not.toBe(legacySplit.id)
+
+    // First run migrates 1 in-place and merges 1 conflict
+    const firstReport = await migrateLegacyBililiveOpenIdentities(
+      kernel.root.identity,
+      1_700_000_000_000,
+    )
+    expect(firstReport).toEqual({ migratedCount: 1, mergedCount: 1 })
+
+    // Second run is strictly a no-op (idempotent)
+    const secondReport = await migrateLegacyBililiveOpenIdentities(
+      kernel.root.identity,
+      1_700_000_000_100,
+    )
+    expect(secondReport).toEqual({ migratedCount: 0, mergedCount: 0 })
+
+    // Verify numeric web UID stayed untouched on 'bililive'
+    const webRow = await db.kysely
+      .selectFrom('identities')
+      .selectAll()
+      .where('platform', '=', BILILIVE_PLATFORM)
+      .where('platform_uid', '=', '12345678')
+      .executeTakeFirst()
+    expect(webRow?.user_id).toBe(webUser.id)
+
+    // Verify clean legacy open_id moved to 'bililive-open' keeping userId & level=50
+    const cleanRow = await db.kysely
+      .selectFrom('identities')
+      .selectAll()
+      .where('platform', '=', BILILIVE_OPEN_IDENTITY_PLATFORM)
+      .where('platform_uid', '=', 'open_legacy_clean_01')
+      .executeTakeFirst()
+    expect(cleanRow?.user_id).toBe(legacyClean.id)
+
+    // Verify split-brain conflict merged higher level (80), locale, and bound onebot card onto openSplit.id
+    const mergedUser = await db.kysely
+      .selectFrom('users')
+      .selectAll()
+      .where('id', '=', openSplit.id)
+      .executeTakeFirst()
+    expect(mergedUser?.level).toBe(80)
+    expect(mergedUser?.locale).toBe('ja-JP')
+
+    const reboundOneBot = await db.kysely
+      .selectFrom('identities')
+      .selectAll()
+      .where('platform', '=', 'onebot')
+      .where('platform_uid', '=', 'qq-bound-999')
+      .executeTakeFirst()
+    expect(reboundOneBot?.user_id).toBe(openSplit.id)
+
+    // Orphan legacy user row soft-deleted
+    const orphanRow = await db.kysely
+      .selectFrom('users')
+      .select(['deleted_at'])
+      .where('id', '=', legacySplit.id)
+      .executeTakeFirst()
+    expect(orphanRow?.deleted_at).not.toBeNull()
   })
 })

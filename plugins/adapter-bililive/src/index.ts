@@ -93,6 +93,11 @@ export {
   trackGiftCombo,
 } from './gift-combo.ts'
 export {
+  type BililiveIdentityMigrationReport,
+  isLegacyBililiveOpenId,
+  migrateLegacyBililiveOpenIdentities,
+} from './identity-migration.ts'
+export {
   type AppendBililiveEventLogInput,
   appendBililiveEventLog,
   asBililiveDb,

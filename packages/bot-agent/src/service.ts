@@ -261,6 +261,14 @@ interface PendingFusionMessage {
   readonly message: EnvelopeMessage
   readonly locale: string
   readonly hasMedia: boolean
+  readonly mediaElements: readonly Element[]
+}
+
+interface InboundMediaResolverBot {
+  resolveInboundMedia?(
+    elements: readonly Element[],
+    signal?: AbortSignal,
+  ): Promise<readonly Element[]>
 }
 
 interface I18nOptionalService {
@@ -1078,6 +1086,9 @@ export class BotAgentFusionService extends Service implements BotAgentFusionApi 
       }),
       locale: session.locale,
       hasMedia: hasMediaElement(session.elements),
+      mediaElements: Object.freeze(
+        session.elements.filter((element) => MEDIA_ELEMENT_TYPES.has(element.type)),
+      ),
     })
   }
 
@@ -1122,10 +1133,26 @@ export class BotAgentFusionService extends Service implements BotAgentFusionApi 
       ambientMessages,
     })
 
-    const turnMetadata = this.buildTurnMetadata(envelope.metadata, latest)
+    const resolvedMediaUris = await this.resolveOnDemandMediaUris(latest.target, items)
+    const turnMetadata = this.buildTurnMetadata(envelope.metadata, latest, resolvedMediaUris)
+    const contentBlocks =
+      resolvedMediaUris.length > 0
+        ? Object.freeze([
+            ...envelope.contentBlocks,
+            ...resolvedMediaUris.map((entry) =>
+              Object.freeze({
+                type: ContentBlockType.FILE,
+                ref: entry.uri,
+                name: entry.name,
+                mimeType: entry.mimeType,
+              }),
+            ),
+          ])
+        : envelope.contentBlocks
+
     await this.serviceCtx.agent.submitTurn({
       sessionId: sessionRecord.id,
-      content: envelope.contentBlocks,
+      content: contentBlocks,
       principal: latest.principalRef,
       inboxMode,
       modelId: latest.profile.modelId,
@@ -1133,9 +1160,57 @@ export class BotAgentFusionService extends Service implements BotAgentFusionApi 
     })
   }
 
+  private async resolveOnDemandMediaUris(
+    target: ChannelTarget,
+    items: readonly PendingFusionMessage[],
+  ): Promise<
+    readonly { readonly uri: string; readonly name: string; readonly mimeType: string }[]
+  > {
+    const allMedia = items.flatMap((item) => item.mediaElements)
+    if (allMedia.length === 0) return Object.freeze([])
+
+    const bot = this.serviceCtx.protocol.getBot(target.platform, target.botId) as
+      | InboundMediaResolverBot
+      | undefined
+    let resolvedElements: readonly Element[] = allMedia
+    if (typeof bot?.resolveInboundMedia === 'function') {
+      try {
+        resolvedElements = await bot.resolveInboundMedia(allMedia)
+      } catch (error: unknown) {
+        this.serviceCtx
+          .logger(FUSION_LOGGER_SCOPE)
+          .debug(
+            { err: error, platform: target.platform, botId: target.botId },
+            'on-demand inbound media resolution failed; continuing without cached media URI',
+          )
+      }
+    }
+
+    const mediaRefs: { readonly uri: string; readonly name: string; readonly mimeType: string }[] =
+      []
+    for (const element of resolvedElements) {
+      const attrs = element.attrs as {
+        readonly src?: string
+        readonly filename?: string
+        readonly alt?: string
+        readonly mime?: string
+      }
+      if (typeof attrs.src !== 'string' || !attrs.src.startsWith('internal:media/')) continue
+      mediaRefs.push({
+        uri: attrs.src,
+        name: attrs.filename ?? attrs.alt ?? element.type,
+        mimeType:
+          attrs.mime ??
+          (element.type === ElementType.IMAGE ? 'image/png' : 'application/octet-stream'),
+      })
+    }
+    return Object.freeze(mediaRefs)
+  }
+
   private buildTurnMetadata(
     envelopeMetadata: Readonly<Record<string, unknown>>,
     latest: PendingFusionMessage,
+    resolvedMediaUris: readonly { readonly uri: string }[],
   ): Readonly<Record<string, unknown>> {
     const turnMetadata: Record<string, unknown> = {
       ...envelopeMetadata,
@@ -1145,6 +1220,9 @@ export class BotAgentFusionService extends Service implements BotAgentFusionApi 
     }
     if (latest.profile.allowedTools !== undefined) {
       turnMetadata.fusionAllowedTools = latest.profile.allowedTools
+    }
+    if (resolvedMediaUris.length > 0) {
+      turnMetadata.resolvedMediaUris = Object.freeze(resolvedMediaUris.map((item) => item.uri))
     }
     return Object.freeze(turnMetadata)
   }

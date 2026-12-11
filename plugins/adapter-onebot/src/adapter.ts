@@ -70,12 +70,16 @@ const WS_INTERNAL_ERROR_CLOSE_CODE = 1011
 const WS_UNAUTHORIZED_CLOSE_CODE = 4001
 const WS_MISSING_SELF_ID_CLOSE_CODE = 4003
 const WS_BOT_CONFLICT_CLOSE_CODE = 4009
+const WS_HEARTBEAT_TIMEOUT_CLOSE_CODE = 4000
 const WS_ADAPTER_STOPPED_REASON = 'adapter stopped'
 const WS_UNAUTHORIZED_REASON = 'unauthorized'
 const WS_MISSING_SELF_ID_REASON = 'missing X-Self-ID header'
 const WS_BOT_CONFLICT_CLOSE_REASON = 'bot registration conflict'
+const WS_HEARTBEAT_TIMEOUT_CLOSE_REASON = 'reverse ws heartbeat timeout'
 const WS_INTERNAL_ERROR_CLOSE_REASON = 'reverse ws connection error'
 const WS_LOGIN_INFO_FAILED_REASON = 'get_login_info failed'
+const DEFAULT_REVERSE_WS_HEARTBEAT_INTERVAL_MS = 15_000
+const DEFAULT_REVERSE_WS_HEARTBEAT_TIMEOUT_MS = 10_000
 const SECONDS_TO_MS = 1_000
 const BEARER_HEADER_PREFIX = 'bearer '
 const TOKEN_HEADER_PREFIX = 'token '
@@ -159,6 +163,10 @@ export interface OneBotAdapterOptions {
   readonly fetchFn?: FetchLike
   /** Optional custom clock forwarded to {@link OneBotGuildRateLimiter}. */
   readonly now?: () => number
+  /** Reverse-WS server ping interval in milliseconds (`<= 0` disables watchdog; defaults to `15000`). */
+  readonly reverseHeartbeatIntervalMs?: number
+  /** Reverse-WS server pong timeout in milliseconds before closing half-open socket (defaults to `10000`). */
+  readonly reverseHeartbeatTimeoutMs?: number
 }
 
 interface RawOneBotEvent {
@@ -195,6 +203,36 @@ interface ReverseBotSlot {
   connectionId: number
   socket: WebSocket | null
   broker: OneBotEchoBroker
+  heartbeatIntervalTimer: ReturnType<typeof setInterval> | null
+  heartbeatTimeoutTimer: ReturnType<typeof setTimeout> | null
+  isAwaitingPong: boolean
+}
+
+class KeyedChannelSerialQueue {
+  private readonly tails = new Map<string, Promise<void>>()
+
+  enqueue(key: string, task: () => Promise<void>): Promise<void> {
+    const previous = this.tails.get(key) ?? Promise.resolve()
+    const current = previous.catch(() => {}).then(task)
+    const cleanup = current.finally(() => {
+      if (this.tails.get(key) === cleanup) {
+        this.tails.delete(key)
+      }
+    })
+    this.tails.set(key, cleanup)
+    return current
+  }
+}
+
+const inboundChannelQueues = new WeakMap<OneBotBot, KeyedChannelSerialQueue>()
+
+function getInboundChannelQueue(bot: OneBotBot): KeyedChannelSerialQueue {
+  let queue = inboundChannelQueues.get(bot)
+  if (queue === undefined) {
+    queue = new KeyedChannelSerialQueue()
+    inboundChannelQueues.set(bot, queue)
+  }
+  return queue
 }
 
 function readSingleHeader(
@@ -459,11 +497,15 @@ async function emitInboundMessage(
   const target = buildMessageEventTarget(frame, bot.botId)
   if (target === null) return
 
-  const parsedElements = oneBotMessageToElements(frame.message ?? '', {
-    cardSecurity: config.cardSecurity,
+  // Serialize inbound dispatch per (bot, channel) so slow eager-small media downloads never reorder messages.
+  const channelKey = `${target.isDirect ? 'dm' : 'grp'}:${target.channelId}`
+  await getInboundChannelQueue(bot).enqueue(channelKey, async () => {
+    const parsedElements = oneBotMessageToElements(frame.message ?? '', {
+      cardSecurity: config.cardSecurity,
+    })
+    const elements = await bot.cacheInboundMediaIfEager(parsedElements)
+    ctx.emit('protocol/message', buildInboundMessageEvent(bot.botId, target, frame, elements))
   })
-  const elements = await bot.cacheInboundMediaIfEager(parsedElements)
-  ctx.emit('protocol/message', buildInboundMessageEvent(bot.botId, target, frame, elements))
 }
 
 function emitNoticeEvent(ctx: Context, bot: OneBotBot, frame: RawOneBotEvent): void {
@@ -756,6 +798,8 @@ export class OneBotReverseWsAdapter extends Adapter {
   private readonly config: OneBotConfig
   private readonly rateLimiter: OneBotGuildRateLimiter
   private readonly fetchFn: FetchLike | undefined
+  private readonly heartbeatIntervalMs: number
+  private readonly heartbeatTimeoutMs: number
   private readonly slots = new Map<string, ReverseBotSlot>()
   private wss: WebSocketServer | null = null
   private webuiWss: WebSocketServer | null = null
@@ -769,12 +813,16 @@ export class OneBotReverseWsAdapter extends Adapter {
    *
    * @param ctx - Owning plugin context with `protocol` injected.
    * @param config - Validated OneBot configuration (`mode: 'ws-reverse'`).
-   * @param options - Optional `fetchFn` and clock overrides.
+   * @param options - Optional `fetchFn`, heartbeat watchdog, and clock overrides.
    */
   constructor(ctx: Context, config: OneBotConfig, options: OneBotAdapterOptions = {}) {
     super(ctx)
     this.config = config
     this.fetchFn = options.fetchFn
+    this.heartbeatIntervalMs =
+      options.reverseHeartbeatIntervalMs ?? DEFAULT_REVERSE_WS_HEARTBEAT_INTERVAL_MS
+    this.heartbeatTimeoutMs =
+      options.reverseHeartbeatTimeoutMs ?? DEFAULT_REVERSE_WS_HEARTBEAT_TIMEOUT_MS
     this.rateLimiter = new OneBotGuildRateLimiter({ ...config.rateLimit, now: options.now })
   }
 
@@ -832,6 +880,7 @@ export class OneBotReverseWsAdapter extends Adapter {
 
     for (const slot of this.slots.values()) {
       slot.connectionId += 1
+      this.clearSlotHeartbeat(slot)
       slot.broker.rejectAll(createOfflineError(slot.bot.botId, 'reverse ws adapter stopping'))
       slot.bot.setTransport(null)
       closeWsSocket(slot.socket, 'adapter stopping')
@@ -1025,10 +1074,12 @@ export class OneBotReverseWsAdapter extends Adapter {
 
     // Increment connectionId atomically before closing the prior socket so its delayed close is ignored.
     const connId = ++slot.connectionId
+    this.clearSlotHeartbeat(slot)
     slot.socket = socket
     slot.broker = broker
     slot.bot.setTransport(createWsTransport(socket, broker, selfId))
     this.bindSlotSocketListeners(slot, socket, broker, connId)
+    this.startSlotHeartbeat(slot, socket, connId)
     slot.bot.setStatus(LoginStatus.ONLINE, 'reverse websocket connected')
 
     if (previousSocket !== null && previousSocket !== socket) {
@@ -1056,6 +1107,9 @@ export class OneBotReverseWsAdapter extends Adapter {
       connectionId: 0,
       socket: null,
       broker: initialBroker,
+      heartbeatIntervalTimer: null,
+      heartbeatTimeoutTimer: null,
+      isAwaitingPong: false,
     }
     this.slots.set(selfId, created)
     return created
@@ -1069,6 +1123,7 @@ export class OneBotReverseWsAdapter extends Adapter {
   ): void {
     socket.addEventListener('message', (event) => {
       if (connId !== slot.connectionId || this.isStopped) return
+      this.markSlotHeartbeatAlive(slot)
       void this.handleSlotMessage(slot, broker, event.data).catch((error: unknown) => {
         this.ctx
           .logger(LOGGER_SCOPE)
@@ -1076,9 +1131,15 @@ export class OneBotReverseWsAdapter extends Adapter {
       })
     })
 
+    socket.on('pong', () => {
+      if (connId !== slot.connectionId || this.isStopped) return
+      this.markSlotHeartbeatAlive(slot)
+    })
+
     socket.addEventListener('close', (event) => {
       // Takeover fence: stale socket close MUST NOT drop the newly active connection offline.
       if (connId !== slot.connectionId) return
+      this.clearSlotHeartbeat(slot)
       slot.socket = null
       slot.bot.setTransport(null)
       broker.rejectAll(createOfflineError(slot.bot.botId, `closed (${event.code})`))
@@ -1093,6 +1154,69 @@ export class OneBotReverseWsAdapter extends Adapter {
         .logger(LOGGER_SCOPE)
         .warn({ botId: slot.bot.botId, connectionId: connId }, 'reverse ws transport error')
     })
+  }
+
+  private startSlotHeartbeat(slot: ReverseBotSlot, socket: WebSocket, connId: number): void {
+    if (this.heartbeatIntervalMs <= 0 || this.heartbeatTimeoutMs <= 0) return
+    slot.heartbeatIntervalTimer = setInterval(() => {
+      if (connId !== slot.connectionId || this.isStopped || socket.readyState !== WebSocket.OPEN) {
+        this.clearSlotHeartbeat(slot)
+        return
+      }
+      if (slot.isAwaitingPong) return
+      slot.isAwaitingPong = true
+      try {
+        socket.ping()
+      } catch {
+        this.handleSlotHeartbeatTimeout(slot, socket, connId)
+        return
+      }
+      slot.heartbeatTimeoutTimer = setTimeout(() => {
+        this.handleSlotHeartbeatTimeout(slot, socket, connId)
+      }, this.heartbeatTimeoutMs)
+      slot.heartbeatTimeoutTimer.unref?.()
+    }, this.heartbeatIntervalMs)
+    slot.heartbeatIntervalTimer.unref?.()
+  }
+
+  private markSlotHeartbeatAlive(slot: ReverseBotSlot): void {
+    slot.isAwaitingPong = false
+    if (slot.heartbeatTimeoutTimer !== null) {
+      clearTimeout(slot.heartbeatTimeoutTimer)
+      slot.heartbeatTimeoutTimer = null
+    }
+  }
+
+  private handleSlotHeartbeatTimeout(
+    slot: ReverseBotSlot,
+    socket: WebSocket,
+    connId: number,
+  ): void {
+    if (connId !== slot.connectionId || this.isStopped) return
+    this.clearSlotHeartbeat(slot)
+    this.ctx
+      .logger(LOGGER_SCOPE)
+      .warn(
+        { botId: slot.bot.botId, connectionId: connId, timeoutMs: this.heartbeatTimeoutMs },
+        'reverse ws client heartbeat pong timed out; closing half-open connection',
+      )
+    if (socket.readyState === WebSocket.OPEN) {
+      socket.close(WS_HEARTBEAT_TIMEOUT_CLOSE_CODE, WS_HEARTBEAT_TIMEOUT_CLOSE_REASON)
+    } else {
+      socket.terminate()
+    }
+  }
+
+  private clearSlotHeartbeat(slot: ReverseBotSlot): void {
+    slot.isAwaitingPong = false
+    if (slot.heartbeatIntervalTimer !== null) {
+      clearInterval(slot.heartbeatIntervalTimer)
+      slot.heartbeatIntervalTimer = null
+    }
+    if (slot.heartbeatTimeoutTimer !== null) {
+      clearTimeout(slot.heartbeatTimeoutTimer)
+      slot.heartbeatTimeoutTimer = null
+    }
   }
 
   private async handleSlotMessage(

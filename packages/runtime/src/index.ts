@@ -159,6 +159,8 @@ export {
   IdentityServiceImpl,
   type IdentityServiceOptions,
   type LinkPlatformInput,
+  type MigratePlatformDomainInput,
+  type MigratePlatformDomainResult,
   type Principal,
   type RedeemBindCodeInput,
   type RedeemBindCodeResult,

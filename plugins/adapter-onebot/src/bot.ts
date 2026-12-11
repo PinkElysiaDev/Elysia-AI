@@ -706,6 +706,29 @@ export class OneBotBot extends Bot {
     return Object.freeze(updated)
   }
 
+  /**
+   * Resolve whitelisted inbound `image` and `audio` URLs into durable `internal:media/<token>`
+   * URIs on demand when a downstream consumer (such as `BotAgentFusionService`) actually ingests
+   * the message, preventing QQ CDN link expiration without downloading ignored ambient chatter.
+   *
+   * @param elements - Inbound message elements (typically filtered to media nodes).
+   * @param signal - Optional cancellation signal.
+   * @returns Elements with resolved `internal:media/` URIs substituted where permitted.
+   */
+  async resolveInboundMedia(
+    elements: readonly Element[],
+    signal?: AbortSignal,
+  ): Promise<readonly Element[]> {
+    if (this.config.mediaCache.policy === MediaCachePolicy.OFF || elements.length === 0) {
+      return elements
+    }
+    const maxBytes = this.config.mediaCache.maxBytes
+    const updated = await Promise.all(
+      elements.map((element) => this.tryCacheMediaElement(element, maxBytes, signal)),
+    )
+    return Object.freeze(updated)
+  }
+
   private parseAndValidateMediaUrl(rawUrl: string): URL {
     let parsedUrl: URL
     try {

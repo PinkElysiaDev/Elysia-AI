@@ -3,6 +3,7 @@ import {
   CacheInvalidationEntity,
   createBitwiseToggleExpression,
   hasBitFlag,
+  PolicySubjectType,
   UserFlag,
 } from '@elysia-ai/database'
 import {
@@ -165,6 +166,26 @@ export interface IdentityServiceOptions {
   readonly now?: () => number
 }
 
+/** Input payload for {@link IdentityService.migratePlatformDomain}. */
+export interface MigratePlatformDomainInput {
+  /** Legacy source platform key (e.g. `'bililive'`). */
+  readonly fromPlatform: string
+  /** Target platform domain key (e.g. `'bililive-open'`). */
+  readonly toPlatform: string
+  /** Predicate selecting which `platform_uid` values under `fromPlatform` belong to `toPlatform`. */
+  readonly shouldMigrateUid: (platformUid: string) => boolean
+  /** Optional UTC epoch milliseconds override for `updated_at` / `deleted_at`. */
+  readonly nowMs?: number
+}
+
+/** Summary returned by {@link IdentityService.migratePlatformDomain}. */
+export interface MigratePlatformDomainResult {
+  /** Legacy rows re-pointed in place from `fromPlatform` to `toPlatform`. */
+  readonly migratedCount: number
+  /** Legacy rows merged into an existing `toPlatform` account on split-brain conflict. */
+  readonly mergedCount: number
+}
+
 /** Authoritative contract for the `ctx.identity` cross-platform unified identity service. */
 export interface IdentityService extends Service {
   /** Hot-path principal resolution with LRU caching and single-flight provisioning. */
@@ -204,6 +225,12 @@ export interface IdentityService extends Service {
   setUserFlag(userId: UserId, mask: number, enabled: boolean): Promise<void>
   /** Physically delete `identities`, soft-delete `users`, and emit `onUserRemoved` hooks. */
   removeUser(userId: UserId): Promise<void>
+  /**
+   * Idempotently migrate selected `identities` rows from `fromPlatform` to `toPlatform`,
+   * merging higher permission level, unioned flags, locale, secondary identities, and
+   * user-scoped permission policies when a split-brain target identity already exists.
+   */
+  migratePlatformDomain(input: MigratePlatformDomainInput): Promise<MigratePlatformDomainResult>
   /** Subscribe to post-commit user removal notifications for owning-service cleanup. */
   onUserRemoved(listener: (userId: UserId) => Awaitable<void>): Disposable
 }
@@ -1353,5 +1380,145 @@ export class IdentityServiceImpl extends Service implements IdentityService {
       originId: this.ctx.db.invalidation.originId,
       timestamp,
     })
+  }
+
+  /** @inheritdoc */
+  async migratePlatformDomain(
+    input: MigratePlatformDomainInput,
+  ): Promise<MigratePlatformDomainResult> {
+    const fromPlatform = input.fromPlatform.trim()
+    const toPlatform = input.toPlatform.trim()
+    if (fromPlatform.length === 0 || toPlatform.length === 0 || fromPlatform === toPlatform) {
+      return Object.freeze({ migratedCount: 0, mergedCount: 0 })
+    }
+
+    const nowMs = input.nowMs ?? this.now()
+    let migratedCount = 0
+    let mergedCount = 0
+
+    await this.ctx.db.transaction(async (trx) => {
+      const legacyRows = await trx
+        .selectFrom('identities')
+        .select(['platform', 'platform_uid', 'user_id'])
+        .where('platform', '=', fromPlatform)
+        .execute()
+
+      const candidates = legacyRows.filter((row) => input.shouldMigrateUid(row.platform_uid))
+      for (const legacy of candidates) {
+        const existingTarget = await trx
+          .selectFrom('identities')
+          .select(['user_id'])
+          .where('platform', '=', toPlatform)
+          .where('platform_uid', '=', legacy.platform_uid)
+          .executeTakeFirst()
+
+        if (existingTarget === undefined) {
+          await trx
+            .updateTable('identities')
+            .set({ platform: toPlatform })
+            .where('platform', '=', fromPlatform)
+            .where('platform_uid', '=', legacy.platform_uid)
+            .execute()
+          migratedCount += 1
+          continue
+        }
+
+        if (existingTarget.user_id !== legacy.user_id) {
+          await this.mergeSplitUserRowInTrx(
+            trx,
+            legacy.user_id,
+            existingTarget.user_id,
+            fromPlatform,
+            nowMs,
+          )
+        }
+
+        await trx
+          .deleteFrom('identities')
+          .where('platform', '=', fromPlatform)
+          .where('platform_uid', '=', legacy.platform_uid)
+          .execute()
+
+        if (existingTarget.user_id !== legacy.user_id) {
+          const remaining = await trx
+            .selectFrom('identities')
+            .select('platform_uid')
+            .where('user_id', '=', legacy.user_id)
+            .executeTakeFirst()
+          if (remaining === undefined) {
+            await trx
+              .updateTable('users')
+              .set({ deleted_at: nowMs, updated_at: nowMs })
+              .where('id', '=', legacy.user_id)
+              .where('deleted_at', 'is', null)
+              .execute()
+          }
+        }
+        mergedCount += 1
+      }
+    })
+
+    if (migratedCount > 0 || mergedCount > 0) {
+      this.evictByInvalidationKey('*')
+      await this.publishIdentityInvalidation('*', nowMs)
+      if (mergedCount > 0) {
+        await this.ctx.db.invalidation.publish({
+          entity: CacheInvalidationEntity.PERMISSION_POLICIES,
+          key: '*',
+          originId: this.ctx.db.invalidation.originId,
+          timestamp: nowMs,
+        })
+      }
+    }
+
+    return Object.freeze({ migratedCount, mergedCount })
+  }
+
+  private async mergeSplitUserRowInTrx(
+    trx: Parameters<Parameters<typeof this.ctx.db.transaction>[0]>[0],
+    legacyUserId: string,
+    targetUserId: string,
+    fromPlatform: string,
+    nowMs: number,
+  ): Promise<void> {
+    const [legacyUser, targetUser] = await Promise.all([
+      trx
+        .selectFrom('users')
+        .select(['id', 'level', 'flags', 'locale'])
+        .where('id', '=', legacyUserId)
+        .executeTakeFirst(),
+      trx
+        .selectFrom('users')
+        .select(['id', 'level', 'flags', 'locale'])
+        .where('id', '=', targetUserId)
+        .executeTakeFirst(),
+    ])
+
+    if (legacyUser !== undefined && targetUser !== undefined) {
+      await trx
+        .updateTable('users')
+        .set({
+          level: Math.max(Number(legacyUser.level), Number(targetUser.level)),
+          flags: Number(legacyUser.flags) | Number(targetUser.flags),
+          locale: targetUser.locale ?? legacyUser.locale,
+          updated_at: nowMs,
+        })
+        .where('id', '=', targetUserId)
+        .execute()
+    }
+
+    await trx
+      .updateTable('identities')
+      .set({ user_id: targetUserId })
+      .where('user_id', '=', legacyUserId)
+      .where('platform', '!=', fromPlatform)
+      .execute()
+
+    await trx
+      .updateTable('permission_policies')
+      .set({ subject_id: targetUserId })
+      .where('subject_type', '=', PolicySubjectType.USER)
+      .where('subject_id', '=', legacyUserId)
+      .execute()
   }
 }
