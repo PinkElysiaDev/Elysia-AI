@@ -39,6 +39,7 @@ export {
 } from './auth.ts'
 
 export {
+  AGENT_TURN_DELTA_VOLATILE_TOPIC,
   type AgentGetThreadInput,
   type AgentGetThreadOutput,
   type AgentSubmitMessageInput,

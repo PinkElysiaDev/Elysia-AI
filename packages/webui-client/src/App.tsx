@@ -10,7 +10,7 @@ import {
   useQuery,
 } from '@tanstack/react-query'
 import { KeyRound } from 'lucide-react'
-import { type JSX, useCallback, useEffect, useMemo, useState } from 'react'
+import { type JSX, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useShallow } from 'zustand/react/shallow'
 import { CommandPalette, type CommandPaletteAction } from './components/CommandPalette.tsx'
 import { McpAppWorkspace } from './components/McpAppWorkspace.tsx'
@@ -28,7 +28,12 @@ import {
   STUDIO_QUERY_KEYS,
 } from './lib/rpc-client.ts'
 import { type StudioInspectorRecord, useStudioStore } from './lib/store.ts'
-import { type ControlPlaneWsOptions, createControlPlaneWsClient } from './lib/ws-client.ts'
+import {
+  AGENT_TURN_DELTA_TOPIC,
+  type ControlPlaneWsManager,
+  type ControlPlaneWsOptions,
+  createControlPlaneWsClient,
+} from './lib/ws-client.ts'
 import { ChannelsPage } from './pages/ChannelsPage.tsx'
 import { ChatPage } from './pages/ChatPage.tsx'
 import { ConfigPage } from './pages/ConfigPage.tsx'
@@ -341,15 +346,38 @@ function useExternalQueryClient401Recovery(
   }, [isExternalClient, queryClient])
 }
 
+function mergeVolatileTopics(
+  baseTopics: readonly string[] | undefined,
+  shouldIncludeTurnDelta: boolean,
+): readonly string[] {
+  const merged = new Set(baseTopics ?? [])
+  if (shouldIncludeTurnDelta) {
+    merged.add(AGENT_TURN_DELTA_TOPIC)
+  } else {
+    merged.delete(AGENT_TURN_DELTA_TOPIC)
+  }
+  return Array.from(merged)
+}
+
 function useWorkbenchLifecycle(params: {
   readonly rpcClient: ControlPlaneRpcClient
   readonly queryClient: QueryClient
   readonly isExternalQueryClient: boolean
   readonly shouldAutoConnectWs: boolean
+  readonly activePage: StudioPage
   readonly wsOptions?: Omit<ControlPlaneWsOptions, 'queryClient'>
 }) {
-  const { rpcClient, queryClient, isExternalQueryClient, shouldAutoConnectWs, wsOptions } = params
+  const {
+    rpcClient,
+    queryClient,
+    isExternalQueryClient,
+    shouldAutoConnectWs,
+    activePage,
+    wsOptions,
+  } = params
   const theme = useStudioStore((state) => state.theme)
+  const wsClientRef = useRef<ControlPlaneWsManager | null>(null)
+  const shouldSubscribeTurnDelta = activePage === StudioPage.CHAT
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme)
   }, [theme])
@@ -374,15 +402,29 @@ function useWorkbenchLifecycle(params: {
     const customOnUnauthorized = wsOptions?.onUnauthorized
     const wsClient = createControlPlaneWsClient({
       ...wsOptions,
+      volatileTopics: mergeVolatileTopics(
+        wsOptions?.volatileTopics,
+        useStudioStore.getState().activePage === StudioPage.CHAT,
+      ),
       queryClient,
       onUnauthorized: (reason) => {
         recoverFromUnauthorizedSession(queryClient, true)
         customOnUnauthorized?.(reason)
       },
     })
+    wsClientRef.current = wsClient
     wsClient.connect()
-    return () => wsClient.disconnect()
+    return () => {
+      wsClientRef.current = null
+      wsClient.disconnect()
+    }
   }, [isAuthenticated, queryClient, shouldAutoConnectWs, wsOptions])
+
+  useEffect(() => {
+    wsClientRef.current?.setVolatileTopics(
+      mergeVolatileTopics(wsOptions?.volatileTopics, shouldSubscribeTurnDelta),
+    )
+  }, [shouldSubscribeTurnDelta, wsOptions?.volatileTopics])
 
   const loginMutation = useMutation({
     mutationFn: (payload: AuthLoginRequest) => rpcClient.login(payload),
@@ -515,6 +557,7 @@ function StudioWorkbench(props: {
     queryClient: props.queryClient,
     isExternalQueryClient: props.isExternalQueryClient,
     shouldAutoConnectWs: props.shouldAutoConnectWs,
+    activePage: ui.activePage,
     wsOptions: props.wsOptions,
   })
   const paletteActions = useMemo(

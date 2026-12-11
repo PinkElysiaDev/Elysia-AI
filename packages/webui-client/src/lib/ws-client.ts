@@ -8,7 +8,12 @@ import type {
 } from '@elysia-ai/webui/contracts'
 import type { QueryClient } from '@tanstack/react-query'
 import { resolveRuntimeBasePath, STUDIO_QUERY_KEYS } from './rpc-client.ts'
-import { type LiveAgentStreamEvent, type StudioStoreState, useStudioStore } from './store.ts'
+import {
+  type AgentTurnDeltaInput,
+  type LiveAgentStreamEvent,
+  type StudioStoreState,
+  useStudioStore,
+} from './store.ts'
 
 declare const __ELYSIA_CLIENT_BUILD_HASH__: string | undefined
 
@@ -24,6 +29,9 @@ const WS_CLOSE_POLICY_VIOLATION = 1008
 const DEFAULT_WS_ORIGIN = 'ws://127.0.0.1'
 const WS_ENDPOINT_PATH = '/api/ws'
 const DEFAULT_WS_UNAUTHORIZED_REASON = 'WebSocket authentication expired'
+
+/** High-frequency volatile WS topic carrying ephemeral `agent/turn-delta` chunks. */
+export const AGENT_TURN_DELTA_TOPIC = 'agent.turnDelta' as const
 
 const WS_CLOSE_UNAUTHORIZED_CODES: ReadonlySet<number> = new Set([4001, 4401])
 const WS_UNAUTHORIZED_ERROR_CODES: ReadonlySet<string> = new Set([
@@ -152,23 +160,139 @@ function parseServerFrame(rawMessage: string): WsServerFrame | null {
   }
 }
 
+function extractContentBlockTexts(content: unknown): {
+  readonly text?: string
+  readonly thinking?: string
+  readonly toolName?: string
+} {
+  if (!Array.isArray(content)) return {}
+  const textParts: string[] = []
+  const thinkingParts: string[] = []
+  let toolName: string | undefined
+
+  for (const block of content) {
+    if (!isRecord(block) || typeof block.type !== 'string') continue
+    if (block.type === 'text' && typeof block.text === 'string') {
+      textParts.push(block.text)
+    } else if (block.type === 'thinking' && typeof block.thinking === 'string') {
+      thinkingParts.push(block.thinking)
+    } else if (
+      block.type === 'tool_use' &&
+      typeof block.name === 'string' &&
+      toolName === undefined
+    ) {
+      toolName = block.name
+    }
+  }
+
+  return {
+    ...(textParts.length > 0 ? { text: textParts.join('') } : {}),
+    ...(thinkingParts.length > 0 ? { thinking: thinkingParts.join('') } : {}),
+    ...(toolName !== undefined ? { toolName } : {}),
+  }
+}
+
+function readOptionalString(
+  primary: Readonly<Record<string, unknown>> | null,
+  fallback: Readonly<Record<string, unknown>>,
+  key: string,
+): string | undefined {
+  const fromPrimary = primary?.[key]
+  if (typeof fromPrimary === 'string') return fromPrimary
+  const fromFallback = fallback[key]
+  return typeof fromFallback === 'string' ? fromFallback : undefined
+}
+
 function toAgentStreamEvent(
   payload: unknown,
   fallbackSeq: number,
   ts: number,
 ): LiveAgentStreamEvent | null {
   if (!isRecord(payload) || typeof payload.sessionId !== 'string') return null
+  const nested = isRecord(payload.payload) ? payload.payload : null
+  const extracted = extractContentBlockTexts(nested?.content ?? payload.content)
+  const text =
+    readOptionalString(nested, payload, 'text') ??
+    readOptionalString(nested, payload, 'preview') ??
+    readOptionalString(nested, payload, 'reason') ??
+    extracted.text
+  const thinking = readOptionalString(nested, payload, 'thinking') ?? extracted.thinking
+  const toolName = readOptionalString(nested, payload, 'toolName') ?? extracted.toolName
+  const status = readOptionalString(nested, payload, 'status')
+  const timestamp =
+    typeof payload.timestamp === 'number'
+      ? payload.timestamp
+      : typeof payload.createdAt === 'number'
+        ? payload.createdAt
+        : ts
+
   return {
     seq: typeof payload.seq === 'number' ? payload.seq : fallbackSeq,
     sessionId: payload.sessionId,
+    ...(typeof payload.turnId === 'string' ? { turnId: payload.turnId } : {}),
     type: typeof payload.type === 'string' ? payload.type : 'agent.event',
-    text: typeof payload.text === 'string' ? payload.text : undefined,
-    thinking: typeof payload.thinking === 'string' ? payload.thinking : undefined,
-    toolName: typeof payload.toolName === 'string' ? payload.toolName : undefined,
-    status: typeof payload.status === 'string' ? payload.status : undefined,
-    timestamp: typeof payload.timestamp === 'number' ? payload.timestamp : ts,
+    ...(text !== undefined ? { text } : {}),
+    ...(thinking !== undefined ? { thinking } : {}),
+    ...(toolName !== undefined ? { toolName } : {}),
+    ...(status !== undefined ? { status } : {}),
+    timestamp,
     payload,
   }
+}
+
+function toAgentTurnDelta(payload: unknown, ts: number): AgentTurnDeltaInput | null {
+  if (
+    !isRecord(payload) ||
+    typeof payload.sessionId !== 'string' ||
+    typeof payload.turnId !== 'string' ||
+    !isRecord(payload.chunk) ||
+    typeof payload.chunk.type !== 'string'
+  ) {
+    return null
+  }
+  const stepId = typeof payload.stepId === 'string' ? payload.stepId : ''
+  const chunk = payload.chunk
+  if (chunk.type === 'text_delta' && typeof chunk.text === 'string') {
+    return {
+      sessionId: payload.sessionId,
+      turnId: payload.turnId,
+      stepId,
+      textDelta: chunk.text,
+      timestamp: ts,
+    }
+  }
+  if (chunk.type === 'thinking_delta' && typeof chunk.thinking === 'string') {
+    return {
+      sessionId: payload.sessionId,
+      turnId: payload.turnId,
+      stepId,
+      thinkingDelta: chunk.thinking,
+      timestamp: ts,
+    }
+  }
+  if (
+    chunk.type === 'block_start' &&
+    chunk.blockType === 'tool_use' &&
+    typeof chunk.toolName === 'string'
+  ) {
+    return {
+      sessionId: payload.sessionId,
+      turnId: payload.turnId,
+      stepId,
+      toolName: chunk.toolName,
+      timestamp: ts,
+    }
+  }
+  if (chunk.type === 'message_stop') {
+    return {
+      sessionId: payload.sessionId,
+      turnId: payload.turnId,
+      stepId,
+      isComplete: true,
+      timestamp: ts,
+    }
+  }
+  return null
 }
 
 function invalidateQueriesAfterBaseline(queryClient: QueryClient | undefined): void {
@@ -228,6 +352,7 @@ class ControlPlaneWsClient implements ControlPlaneWsManager {
   #rafId: number | null = null
   #pendingLogQueue: ControlPlaneLogEntry[] = []
   #pendingAgentQueue: LiveAgentStreamEvent[] = []
+  #pendingTurnDeltaQueue: AgentTurnDeltaInput[] = []
   #isManuallyDisconnected = false
 
   constructor(options: ControlPlaneWsOptions) {
@@ -261,6 +386,11 @@ class ControlPlaneWsClient implements ControlPlaneWsManager {
         const agentBatch = this.#pendingAgentQueue
         this.#pendingAgentQueue = []
         state.appendAgentStreamBatch(agentBatch)
+      }
+      if (this.#pendingTurnDeltaQueue.length > 0) {
+        const deltaBatch = this.#pendingTurnDeltaQueue
+        this.#pendingTurnDeltaQueue = []
+        state.appendAgentTurnDeltaBatch(deltaBatch)
       }
     }
 
@@ -396,6 +526,14 @@ class ControlPlaneWsClient implements ControlPlaneWsManager {
       return
     }
     if (frame.type === 'volatile' && isRecord(frame.payload)) {
+      if (frame.topic === AGENT_TURN_DELTA_TOPIC) {
+        const delta = toAgentTurnDelta(frame.payload, frame.ts)
+        if (delta !== null) {
+          this.#pendingTurnDeltaQueue.push(delta)
+          this.#scheduleBatchFlush()
+        }
+        return
+      }
       const rms = typeof frame.payload.rms === 'number' ? frame.payload.rms : 0
       const peak = typeof frame.payload.peak === 'number' ? frame.payload.peak : 0
       state.recordVolatileLevel(frame.topic, { topic: frame.topic, rms, peak, updatedAt: frame.ts })

@@ -12,6 +12,7 @@ import {
 import { afterEach, describe, expect, it } from 'vitest'
 import { WebSocket } from 'ws'
 import {
+  AGENT_TURN_DELTA_VOLATILE_TOPIC,
   ALL_WS_TOPICS,
   EventSeqRingBuffer,
   WebuiServiceImpl,
@@ -556,5 +557,61 @@ describe('EventSeqRingBuffer & /api/ws Incremental Sync / Volatile Backpressure'
       expect(notice.payload).toMatchObject({ kind: 'shutting_down' })
     }
     expect(await closePromise).toBe(1001)
+  })
+
+  it('forwards agent/turn-delta over volatile agent.turnDelta without consuming ordered seq', async () => {
+    const harness = await createWsHarness({ replayBufferSize: 20 })
+    const headers = { Cookie: harness.cookiePair, Origin: harness.baseUrl }
+
+    const chatSubscriber = await openAuthenticatedWs(harness.wsUrl, headers)
+    chatSubscriber.send({
+      type: 'hello',
+      lastSeq: null,
+      topics: ALL_WS_TOPICS,
+      volatileTopics: [AGENT_TURN_DELTA_VOLATILE_TOPIC],
+    })
+    await chatSubscriber.waitForFrame((frame) => frame.type === 'baseline')
+
+    const nonChatSubscriber = await openAuthenticatedWs(harness.wsUrl, headers)
+    nonChatSubscriber.send({
+      type: 'hello',
+      lastSeq: null,
+      topics: ALL_WS_TOPICS,
+    })
+    await nonChatSubscriber.waitForFrame((frame) => frame.type === 'baseline')
+
+    const seqBefore = harness.webui.wsGateway.getStats().currentSeq
+    const emitRaw = harness.kernel.root.events.emit.bind(harness.kernel.root.events) as (
+      eventName: string,
+      payload: unknown,
+    ) => void
+    emitRaw('agent/turn-delta', {
+      sessionId: 'ses-stream-1',
+      turnId: 'turn-stream-1',
+      stepId: 'step-1',
+      chunk: { type: 'text_delta', index: 0, text: 'Hello streaming' },
+    })
+
+    const volatileFrame = await chatSubscriber.waitForFrame(
+      (frame) => frame.type === 'volatile' && frame.topic === AGENT_TURN_DELTA_VOLATILE_TOPIC,
+    )
+    expect(volatileFrame.type).toBe('volatile')
+    if (volatileFrame.type === 'volatile') {
+      expect(volatileFrame.payload).toMatchObject({
+        sessionId: 'ses-stream-1',
+        turnId: 'turn-stream-1',
+        chunk: { type: 'text_delta', text: 'Hello streaming' },
+      })
+    }
+
+    // Zero seq consumption and non-subscribed client does not receive volatile delta.
+    expect(harness.webui.wsGateway.getStats().currentSeq).toBe(seqBefore)
+    const nonChatVolatile = nonChatSubscriber.receivedFrames.filter(
+      (frame) => frame.type === 'volatile' && frame.topic === AGENT_TURN_DELTA_VOLATILE_TOPIC,
+    )
+    expect(nonChatVolatile).toHaveLength(0)
+
+    await chatSubscriber.close()
+    await nonChatSubscriber.close()
   })
 })

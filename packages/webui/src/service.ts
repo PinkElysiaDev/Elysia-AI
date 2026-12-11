@@ -60,7 +60,7 @@ import {
   WebuiRole,
   type WebuiSlotRegistration,
 } from './contracts/types.ts'
-import { type WsBaselinePayload, WsTopic } from './contracts/ws.ts'
+import { AGENT_TURN_DELTA_VOLATILE_TOPIC, type WsBaselinePayload, WsTopic } from './contracts/ws.ts'
 import { listPendingApprovalsSoft, registerApprovalsRpcRoutes } from './routes/approvals.ts'
 import { registerConfigRpcRoutes } from './routes/config.ts'
 import { registerDataExplorerRpcRoutes } from './routes/data-explorer.ts'
@@ -182,6 +182,7 @@ type DynamicExactEventRegistrar = (
   eventName:
     | 'protocol/bot-status'
     | 'agent/event-appended'
+    | 'agent/turn-delta'
     | 'agent/approval-requested'
     | 'agent/approval-resolved',
   listener: (payload: unknown) => void,
@@ -395,18 +396,23 @@ function countEntryFiberStatuses(entries: readonly { readonly status: FiberStatu
 }
 
 /**
- * Subscribe strictly to the 6 authoritative exact Cordis event names (zero wildcards)
+ * Subscribe strictly to the 7 authoritative exact Cordis event names (zero wildcards)
  * and forward each transition into the control plane WebSocket gateway.
+ *
+ * Ephemeral `agent/turn-delta` chunks are forwarded strictly over `broadcastVolatile`
+ * (`agent.turnDelta`) so token-level streaming never consumes `seq` or pollutes the replay ring.
  *
  * @param ctx - Active Cordis {@link Context}.
  * @param broadcast - Ordered broadcast callback returning the assigned `seq`.
  * @param onConfigReconciled - Optional side-effect callback triggered after `config/reconciled`.
- * @returns Single {@link Disposable} detaching all 6 listeners.
+ * @param broadcastVolatile - Optional volatile frame broadcaster for ephemeral streaming deltas.
+ * @returns Single {@link Disposable} detaching all listeners.
  */
 export function bindAuthoritativeControlPlaneEvents(
   ctx: Context,
   broadcast: (topic: WsTopic, payload: unknown) => number,
   onConfigReconciled?: (event: ConfigReconciledEvent) => void,
+  broadcastVolatile?: (topic: string, payload: unknown) => void,
 ): Disposable {
   const registerCrossLayer = ctx.on.bind(ctx) as unknown as DynamicExactEventRegistrar
   const unsubscribers: Array<() => void> = [
@@ -429,6 +435,13 @@ export function bindAuthoritativeControlPlaneEvents(
       broadcast(WsTopic.APPROVAL_UPDATE, { kind: 'resolved', event })
     }),
   ]
+  if (broadcastVolatile !== undefined) {
+    unsubscribers.push(
+      registerCrossLayer('agent/turn-delta', (deltaEvent) => {
+        broadcastVolatile(AGENT_TURN_DELTA_VOLATILE_TOPIC, deltaEvent)
+      }),
+    )
+  }
   return () => {
     for (const unsubscribe of unsubscribers) {
       unsubscribe()
@@ -830,6 +843,7 @@ export class WebuiServiceImpl extends Service implements WebuiService {
           this.syncConfigSecretsToRedactor()
           this.wsGatewayInstance.refreshHeartbeatInterval()
         },
+        (topic, payload) => this.broadcastVolatile(topic, payload),
       )
       const unsubscribeLogs = this.options.logBuffer?.subscribe((entry) => {
         this.broadcast(WsTopic.LOG_TAIL, entry)

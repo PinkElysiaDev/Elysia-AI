@@ -11,8 +11,16 @@ import { StudioPage, type StudioWsStatus } from '../components/StudioShell.tsx'
 const MAX_LIVE_LOG_ENTRIES = 1000
 
 const MAX_AGENT_EVENTS_PER_SESSION = 500
+const MAX_STREAMING_DRAFTS_PER_SESSION = 20
 const THEME_STORAGE_KEY = 'elysia:ui:theme'
 const SIDEBAR_STORAGE_KEY = 'elysia:ui:sidebarCollapsed'
+
+const DRAFT_CLEARING_EVENT_TYPES: ReadonlySet<string> = new Set([
+  'assistant.message',
+  'turn.end',
+  'turn.error',
+  'turn.aborted',
+])
 
 /** Supported Studio color theme identifiers. */
 export type StudioTheme = 'light' | 'dark'
@@ -29,6 +37,7 @@ export interface VolatileLevelSample {
 export interface LiveAgentStreamEvent {
   readonly seq: number
   readonly sessionId: string
+  readonly turnId?: string
   readonly type: string
   readonly text?: string
   readonly thinking?: string
@@ -36,6 +45,30 @@ export interface LiveAgentStreamEvent {
   readonly status?: string
   readonly timestamp: number
   readonly payload?: Readonly<Record<string, unknown>>
+}
+
+/** Single normalized ephemeral `agent.turnDelta` chunk ready for store accumulation. */
+export interface AgentTurnDeltaInput {
+  readonly sessionId: string
+  readonly turnId: string
+  readonly stepId: string
+  readonly textDelta?: string
+  readonly thinkingDelta?: string
+  readonly toolName?: string
+  readonly isComplete?: boolean
+  readonly timestamp: number
+}
+
+/** In-flight streaming draft accumulated from volatile `agent.turnDelta` chunks. */
+export interface StreamingAgentDraft {
+  readonly sessionId: string
+  readonly turnId: string
+  readonly stepId: string
+  readonly text: string
+  readonly thinking: string
+  readonly toolName?: string
+  readonly isComplete: boolean
+  readonly updatedAt: number
 }
 
 /** Structured detail record shown inside the slide-over Inspector drawer. */
@@ -67,6 +100,7 @@ export interface StudioStoreState {
   readonly pendingApprovals: readonly ControlPlaneApprovalItem[]
   readonly liveBots: Readonly<Record<string, ControlPlaneBotSummary>>
   readonly liveAgentEventsBySession: Readonly<Record<string, readonly LiveAgentStreamEvent[]>>
+  readonly streamingDraftsBySession: Readonly<Record<string, readonly StreamingAgentDraft[]>>
   readonly volatileLevels: Readonly<Record<string, VolatileLevelSample>>
 
   // --- Client UI preferences & transient drawers ---
@@ -94,6 +128,7 @@ export interface StudioStoreState {
   readonly upsertApprovalItem: (item: ControlPlaneApprovalItem) => void
   readonly resolveApprovalItem: (approvalId: string) => void
   readonly appendAgentStreamBatch: (events: readonly LiveAgentStreamEvent[]) => void
+  readonly appendAgentTurnDeltaBatch: (deltas: readonly AgentTurnDeltaInput[]) => void
   readonly recordVolatileLevel: (topic: string, sample: VolatileLevelSample) => void
   readonly setActivePage: (page: StudioPage) => void
   readonly toggleTheme: () => void
@@ -163,11 +198,67 @@ function mergeAgentEventBatch(
   const nextMap: Record<string, readonly LiveAgentStreamEvent[]> = { ...existing }
   for (const event of incoming) {
     const currentList = nextMap[event.sessionId] ?? []
-    const combined = [...currentList, event]
+    const existingIndex =
+      event.seq > 0 ? currentList.findIndex((item) => item.seq === event.seq) : -1
+    const combined =
+      existingIndex >= 0
+        ? currentList.map((item, idx) => (idx === existingIndex ? event : item))
+        : [...currentList, event]
     nextMap[event.sessionId] =
       combined.length > MAX_AGENT_EVENTS_PER_SESSION
         ? combined.slice(combined.length - MAX_AGENT_EVENTS_PER_SESSION)
         : combined
+  }
+  return nextMap
+}
+
+function pruneSettledStreamingDrafts(
+  existing: Readonly<Record<string, readonly StreamingAgentDraft[]>>,
+  incoming: readonly LiveAgentStreamEvent[],
+): Readonly<Record<string, readonly StreamingAgentDraft[]>> {
+  let nextMap: Record<string, readonly StreamingAgentDraft[]> | null = null
+  for (const event of incoming) {
+    if (!event.turnId || !DRAFT_CLEARING_EVENT_TYPES.has(event.type)) continue
+    const source = nextMap ?? existing
+    const drafts = source[event.sessionId]
+    if (!drafts || drafts.length === 0) continue
+    const remaining = drafts.filter((draft) => draft.turnId !== event.turnId)
+    if (remaining.length === drafts.length) continue
+    if (nextMap === null) nextMap = { ...existing }
+    nextMap[event.sessionId] = remaining
+  }
+  return nextMap ?? existing
+}
+
+function mergeStreamingTurnDeltaBatch(
+  existing: Readonly<Record<string, readonly StreamingAgentDraft[]>>,
+  incoming: readonly AgentTurnDeltaInput[],
+): Readonly<Record<string, readonly StreamingAgentDraft[]>> {
+  if (incoming.length === 0) return existing
+  const nextMap: Record<string, readonly StreamingAgentDraft[]> = { ...existing }
+  for (const delta of incoming) {
+    const currentDrafts = [...(nextMap[delta.sessionId] ?? [])]
+    const existingIdx = currentDrafts.findIndex((item) => item.turnId === delta.turnId)
+    const previous = existingIdx >= 0 ? currentDrafts[existingIdx] : undefined
+    const updated: StreamingAgentDraft = {
+      sessionId: delta.sessionId,
+      turnId: delta.turnId,
+      stepId: delta.stepId || previous?.stepId || '',
+      text: `${previous?.text ?? ''}${delta.textDelta ?? ''}`,
+      thinking: `${previous?.thinking ?? ''}${delta.thinkingDelta ?? ''}`,
+      toolName: delta.toolName ?? previous?.toolName,
+      isComplete: delta.isComplete === true ? true : (previous?.isComplete ?? false),
+      updatedAt: delta.timestamp,
+    }
+    if (existingIdx >= 0) {
+      currentDrafts[existingIdx] = updated
+    } else {
+      currentDrafts.push(updated)
+    }
+    nextMap[delta.sessionId] =
+      currentDrafts.length > MAX_STREAMING_DRAFTS_PER_SESSION
+        ? currentDrafts.slice(currentDrafts.length - MAX_STREAMING_DRAFTS_PER_SESSION)
+        : currentDrafts
   }
   return nextMap
 }
@@ -220,6 +311,7 @@ function buildLiveStreamSlice(set: StoreSetter) {
     pendingApprovals: [] as readonly ControlPlaneApprovalItem[],
     liveBots: {} as Readonly<Record<string, ControlPlaneBotSummary>>,
     liveAgentEventsBySession: {} as Readonly<Record<string, readonly LiveAgentStreamEvent[]>>,
+    streamingDraftsBySession: {} as Readonly<Record<string, readonly StreamingAgentDraft[]>>,
     volatileLevels: {} as Readonly<Record<string, VolatileLevelSample>>,
     applyWsBaseline: (baseline: WsBaselinePayload) =>
       set((state) => ({
@@ -244,6 +336,17 @@ function buildLiveStreamSlice(set: StoreSetter) {
     appendAgentStreamBatch: (events: readonly LiveAgentStreamEvent[]) =>
       set((state) => ({
         liveAgentEventsBySession: mergeAgentEventBatch(state.liveAgentEventsBySession, events),
+        streamingDraftsBySession: pruneSettledStreamingDrafts(
+          state.streamingDraftsBySession,
+          events,
+        ),
+      })),
+    appendAgentTurnDeltaBatch: (deltas: readonly AgentTurnDeltaInput[]) =>
+      set((state) => ({
+        streamingDraftsBySession: mergeStreamingTurnDeltaBatch(
+          state.streamingDraftsBySession,
+          deltas,
+        ),
       })),
     recordVolatileLevel: (topic: string, sample: VolatileLevelSample) =>
       set((state) => ({ volatileLevels: { ...state.volatileLevels, [topic]: sample } })),

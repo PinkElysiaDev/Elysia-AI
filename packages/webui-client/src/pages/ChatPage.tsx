@@ -10,7 +10,11 @@ import {
   isServiceUnavailableError,
   STUDIO_QUERY_KEYS,
 } from '../lib/rpc-client.ts'
-import { type LiveAgentStreamEvent, useStudioStore } from '../lib/store.ts'
+import {
+  type LiveAgentStreamEvent,
+  type StreamingAgentDraft,
+  useStudioStore,
+} from '../lib/store.ts'
 import {
   defaultSlotRegistry,
   SlotHost,
@@ -27,6 +31,13 @@ const MS_PER_SECOND = 1_000
 const SECONDS_PER_MINUTE = 60
 const URGENT_APPROVAL_THRESHOLD_MS = 15_000
 const EMPTY_LIVE_AGENT_EVENTS: readonly LiveAgentStreamEvent[] = []
+const EMPTY_STREAMING_DRAFTS: readonly StreamingAgentDraft[] = []
+const PERSISTED_TERMINAL_TYPES: ReadonlySet<string> = new Set([
+  'assistant.message',
+  'turn.end',
+  'turn.error',
+  'turn.aborted',
+])
 
 /** Props accepted by `ChatPage`. */
 export interface ChatPageProps {
@@ -274,11 +285,78 @@ function SessionListRail(props: {
   )
 }
 
+function extractPersistedEventSummary(eventRecord: Readonly<Record<string, unknown>>): {
+  readonly text?: string
+  readonly thinking?: string
+  readonly toolName?: string
+} {
+  const payload =
+    eventRecord.payload !== null &&
+    typeof eventRecord.payload === 'object' &&
+    !Array.isArray(eventRecord.payload)
+      ? (eventRecord.payload as Readonly<Record<string, unknown>>)
+      : null
+  const content = payload?.content
+  const textParts: string[] = []
+  const thinkingParts: string[] = []
+  if (Array.isArray(content)) {
+    for (const block of content) {
+      if (block === null || typeof block !== 'object' || Array.isArray(block)) continue
+      const record = block as Readonly<Record<string, unknown>>
+      if (record.type === 'text' && typeof record.text === 'string') {
+        textParts.push(record.text)
+      } else if (record.type === 'thinking' && typeof record.thinking === 'string') {
+        thinkingParts.push(record.thinking)
+      }
+    }
+  }
+  const text =
+    typeof payload?.text === 'string'
+      ? payload.text
+      : textParts.length > 0
+        ? textParts.join('')
+        : undefined
+  const thinking =
+    typeof payload?.thinking === 'string'
+      ? payload.thinking
+      : thinkingParts.length > 0
+        ? thinkingParts.join('')
+        : undefined
+  const toolName = typeof payload?.toolName === 'string' ? payload.toolName : undefined
+  return {
+    ...(text !== undefined ? { text } : {}),
+    ...(thinking !== undefined ? { thinking } : {}),
+    ...(toolName !== undefined ? { toolName } : {}),
+  }
+}
+
 function AgentTimeline(props: {
   readonly persistedEvents: readonly Readonly<Record<string, unknown>>[]
   readonly liveEvents: readonly LiveAgentStreamEvent[]
+  readonly streamingDrafts: readonly StreamingAgentDraft[]
 }): JSX.Element {
-  if (props.persistedEvents.length === 0 && props.liveEvents.length === 0) {
+  const persistedSeqs = new Set<number>()
+  const settledTurnIds = new Set<string>()
+  for (const record of props.persistedEvents) {
+    if (typeof record.seq === 'number') persistedSeqs.add(record.seq)
+    if (
+      typeof record.turnId === 'string' &&
+      typeof record.type === 'string' &&
+      PERSISTED_TERMINAL_TYPES.has(record.type)
+    ) {
+      settledTurnIds.add(record.turnId)
+    }
+  }
+  const dedupedLiveEvents = props.liveEvents.filter(
+    (event) => event.seq <= 0 || !persistedSeqs.has(event.seq),
+  )
+  const visibleDrafts = props.streamingDrafts.filter((draft) => !settledTurnIds.has(draft.turnId))
+
+  if (
+    props.persistedEvents.length === 0 &&
+    dedupedLiveEvents.length === 0 &&
+    visibleDrafts.length === 0
+  ) {
     return (
       <div className="py-12 text-center text-xs text-[var(--studio-ink-muted)]">
         选择左侧会话或在下方发起测试对话，实时观测思维链与工具调用轨迹。
@@ -287,26 +365,54 @@ function AgentTimeline(props: {
   }
   return (
     <div className="space-y-3">
-      {props.persistedEvents.map((eventRecord, index) => (
-        <div
-          key={`persisted-${String(eventRecord.seq ?? index)}`}
-          className="p-3 rounded border border-[var(--studio-hairline)] bg-[var(--studio-surface)] text-xs space-y-1"
-        >
-          <div className="studio-mono text-[11px] text-[var(--studio-ink-muted)]">
-            {String(eventRecord.type ?? 'event')} #{String(eventRecord.seq ?? index)}
+      {props.persistedEvents.map((eventRecord, index) => {
+        const summary = extractPersistedEventSummary(eventRecord)
+        return (
+          <div
+            key={`persisted-${String(eventRecord.seq ?? index)}`}
+            className="p-3 rounded border border-[var(--studio-hairline)] bg-[var(--studio-surface)] text-xs space-y-1.5"
+          >
+            <div className="flex items-center gap-2 studio-mono text-[11px] text-[var(--studio-ink-muted)]">
+              <span>
+                {String(eventRecord.type ?? 'event')} #{String(eventRecord.seq ?? index)}
+              </span>
+              {summary.toolName && (
+                <span className="px-1.5 py-0.5 rounded bg-[var(--studio-accent-soft)] text-[var(--studio-accent-ink)]">
+                  {summary.toolName}
+                </span>
+              )}
+            </div>
+            {summary.thinking && (
+              <details className="text-[11px] text-[var(--studio-ink-secondary)]">
+                <summary className="cursor-pointer">展开思维链 (thinking)</summary>
+                <p className="mt-1 whitespace-pre-wrap">{summary.thinking}</p>
+              </details>
+            )}
+            {summary.text ? (
+              <p className="whitespace-pre-wrap text-[var(--studio-ink-primary)]">{summary.text}</p>
+            ) : (
+              <pre className="whitespace-pre-wrap studio-mono text-[var(--studio-ink-primary)]">
+                {JSON.stringify(eventRecord.payload ?? eventRecord, null, JSON_INDENT_SPACES)}
+              </pre>
+            )}
           </div>
-          <pre className="whitespace-pre-wrap studio-mono text-[var(--studio-ink-primary)]">
-            {JSON.stringify(eventRecord.payload ?? eventRecord, null, JSON_INDENT_SPACES)}
-          </pre>
-        </div>
-      ))}
-      {props.liveEvents.map((event) => (
+        )
+      })}
+      {dedupedLiveEvents.map((event) => (
         <div
           key={`live-${event.seq}-${event.timestamp}`}
+          data-testid={`agent-live-event-${String(event.seq)}`}
           className="p-3 rounded border border-[var(--studio-accent)] bg-[var(--studio-surface)] text-xs space-y-1"
         >
-          <div className="studio-mono text-[11px] text-[var(--studio-accent-ink)]">
-            [LIVE] {event.type} #{event.seq}
+          <div className="flex items-center gap-2 studio-mono text-[11px] text-[var(--studio-accent-ink)]">
+            <span>
+              [LIVE] {event.type} #{event.seq}
+            </span>
+            {event.toolName && (
+              <span className="px-1.5 py-0.5 rounded bg-[var(--studio-accent-soft)]">
+                {event.toolName}
+              </span>
+            )}
           </div>
           {event.thinking && (
             <details className="text-[11px] text-[var(--studio-ink-secondary)]">
@@ -315,6 +421,29 @@ function AgentTimeline(props: {
             </details>
           )}
           {event.text && <p className="whitespace-pre-wrap">{event.text}</p>}
+        </div>
+      ))}
+      {visibleDrafts.map((draft) => (
+        <div
+          key={`streaming-${draft.turnId}`}
+          data-testid={`agent-streaming-draft-${draft.turnId}`}
+          className="p-3 rounded border border-dashed border-[var(--studio-accent)] bg-[var(--studio-surface)] text-xs space-y-1.5"
+        >
+          <div className="flex items-center gap-2 studio-mono text-[11px] text-[var(--studio-accent-ink)]">
+            <span>[STREAMING] {draft.turnId}</span>
+            {draft.toolName && (
+              <span className="px-1.5 py-0.5 rounded bg-[var(--studio-accent-soft)]">
+                调用工具：{draft.toolName}
+              </span>
+            )}
+          </div>
+          {draft.thinking && (
+            <details open className="text-[11px] text-[var(--studio-ink-secondary)]">
+              <summary className="cursor-pointer">实时思维链 (thinking)</summary>
+              <p className="mt-1 whitespace-pre-wrap">{draft.thinking}</p>
+            </details>
+          )}
+          {draft.text && <p className="whitespace-pre-wrap">{draft.text}</p>}
         </div>
       ))}
     </div>
@@ -418,6 +547,11 @@ export function ChatPage(props: ChatPageProps): JSX.Element {
       ? (state.liveAgentEventsBySession[activeSessionId] ?? EMPTY_LIVE_AGENT_EVENTS)
       : EMPTY_LIVE_AGENT_EVENTS,
   )
+  const streamingDrafts = useStudioStore((state) =>
+    activeSessionId !== null
+      ? (state.streamingDraftsBySession[activeSessionId] ?? EMPTY_STREAMING_DRAFTS)
+      : EMPTY_STREAMING_DRAFTS,
+  )
   useBuiltinComposerSlotRegistration()
   const { sessionsQuery, approvalsQuery, threadQuery, sendMutation, approvalMutation } =
     useChatSessionData(rpcClient, activeSessionId, setActiveSessionId)
@@ -452,7 +586,11 @@ export function ChatPage(props: ChatPageProps): JSX.Element {
           onResolve={(approvalId, decision) => approvalMutation.mutate({ approvalId, decision })}
         />
         <div className="flex-1 overflow-y-auto p-5">
-          <AgentTimeline persistedEvents={threadQuery.data?.events ?? []} liveEvents={liveEvents} />
+          <AgentTimeline
+            persistedEvents={threadQuery.data?.events ?? []}
+            liveEvents={liveEvents}
+            streamingDrafts={streamingDrafts}
+          />
         </div>
         <SlotHost<ComposerSlotPayload>
           targetSlot="chat.composer"

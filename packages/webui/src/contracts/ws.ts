@@ -35,6 +35,9 @@ export const ALL_WS_TOPICS: readonly WsTopic[] = [
   WsTopic.SYSTEM_NOTICE,
 ]
 
+/** High-frequency volatile WS topic carrying ephemeral `agent/turn-delta` chunks (zero seq). */
+export const AGENT_TURN_DELTA_VOLATILE_TOPIC = 'agent.turnDelta' as const
+
 /** Reasons why the server asks a reconnecting client to absorb a fresh baseline snapshot. */
 export type WsBaselineRequiredReason = 'cursor_expired' | 'epoch_changed'
 

@@ -189,6 +189,7 @@ export {
   type WebuiSlotRegistration,
 } from './types.ts'
 export {
+  AGENT_TURN_DELTA_VOLATILE_TOPIC,
   ALL_WS_TOPICS,
   type WsBaselinePayload,
   type WsBaselineRequiredReason,

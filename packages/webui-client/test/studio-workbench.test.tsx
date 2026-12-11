@@ -123,6 +123,7 @@ function resetGlobalStudioStore(): void {
     pendingApprovals: [],
     liveBots: {},
     liveAgentEventsBySession: {},
+    streamingDraftsBySession: {},
     volatileLevels: {},
     activePage: StudioPage.DASHBOARD,
     isCommandPaletteOpen: false,
@@ -985,5 +986,173 @@ describe('ChatPage approval countdown and action button feedback', () => {
     expect(screen.getByTestId('approval-resolve-error').textContent).toContain(
       'Approval already resolved on Telegram',
     )
+  })
+
+  it('streams volatile agent.turnDelta chunks, parses nested AgentEventRecord payloads, and deduplicates once persisted', async () => {
+    const store = createStudioStore()
+    let socket: FakeWebSocket | null = null
+    const wsClient = createControlPlaneWsClient({
+      store,
+      volatileTopics: ['agent.turnDelta'],
+      socketFactory: () => {
+        socket = new FakeWebSocket()
+        return socket
+      },
+    })
+    wsClient.connect()
+    socket?.emitOpen()
+
+    // 1. Stream thinking_delta + text_delta + tool_use block_start over volatile agent.turnDelta
+    socket?.emitServerFrame({
+      type: 'volatile',
+      ts: 1000,
+      topic: 'agent.turnDelta',
+      payload: {
+        sessionId: 'sess-live',
+        turnId: 'turn-42',
+        stepId: 'step-1',
+        chunk: { type: 'thinking_delta', index: 0, thinking: 'Analyzing ' },
+      },
+    })
+    socket?.emitServerFrame({
+      type: 'volatile',
+      ts: 1001,
+      topic: 'agent.turnDelta',
+      payload: {
+        sessionId: 'sess-live',
+        turnId: 'turn-42',
+        stepId: 'step-1',
+        chunk: { type: 'thinking_delta', index: 0, thinking: 'request' },
+      },
+    })
+    socket?.emitServerFrame({
+      type: 'volatile',
+      ts: 1002,
+      topic: 'agent.turnDelta',
+      payload: {
+        sessionId: 'sess-live',
+        turnId: 'turn-42',
+        stepId: 'step-1',
+        chunk: { type: 'text_delta', index: 1, text: 'Hello ' },
+      },
+    })
+    socket?.emitServerFrame({
+      type: 'volatile',
+      ts: 1003,
+      topic: 'agent.turnDelta',
+      payload: {
+        sessionId: 'sess-live',
+        turnId: 'turn-42',
+        stepId: 'step-1',
+        chunk: { type: 'text_delta', index: 1, text: 'Elysia!' },
+      },
+    })
+    socket?.emitServerFrame({
+      type: 'volatile',
+      ts: 1004,
+      topic: 'agent.turnDelta',
+      payload: {
+        sessionId: 'sess-live',
+        turnId: 'turn-42',
+        stepId: 'step-1',
+        chunk: { type: 'block_start', index: 2, blockType: 'tool_use', toolName: 'core.time' },
+      },
+    })
+
+    await waitFor(() => {
+      const drafts = store.getState().streamingDraftsBySession['sess-live'] ?? []
+      expect(drafts).toHaveLength(1)
+    })
+    const draft = store.getState().streamingDraftsBySession['sess-live']?.[0]
+    expect(draft?.thinking).toBe('Analyzing request')
+    expect(draft?.text).toBe('Hello Elysia!')
+    expect(draft?.toolName).toBe('core.time')
+
+    // 2. Render ChatPage bound to singleton store with an active draft + nested persisted live event
+    useStudioStore.setState({
+      streamingDraftsBySession: { 'sess-live': draft ? [draft] : [] },
+      liveAgentEventsBySession: {},
+    })
+    const rpcClient = createStubRpcClient({
+      onCall: async <TKey extends BuiltinRpcKey>(
+        rpcKey: TKey,
+      ): Promise<BuiltinRpcContractMap[TKey]['output']> => {
+        if (rpcKey === 'explorer/sessions') {
+          return {
+            items: [
+              {
+                id: 'sess-live',
+                conversationKey: 'webui:console',
+                platform: 'webui',
+                botId: 'control-plane',
+                channelId: 'console',
+                threadId: null,
+                ownerUserId: 'usr-1',
+                modelId: 'openai/gpt-4o',
+                status: 'active',
+                lastSeq: 1,
+                createdAt: 1000,
+                updatedAt: 1005,
+              },
+            ],
+            nextCursor: null,
+          } as unknown as BuiltinRpcContractMap[TKey]['output']
+        }
+        if (rpcKey === 'agent/getThread') {
+          return {
+            session: { id: 'sess-live' },
+            events: [],
+            nextCursor: null,
+          } as unknown as BuiltinRpcContractMap[TKey]['output']
+        }
+        return { items: [], nextCursor: null } as unknown as BuiltinRpcContractMap[TKey]['output']
+      },
+    })
+
+    render(
+      <QueryClientProvider client={createTestQueryClient()}>
+        <ChatPage rpcClient={rpcClient} />
+      </QueryClientProvider>,
+    )
+
+    fireEvent.click(await screen.findByText('webui:console'))
+    expect(await screen.findByTestId('agent-streaming-draft-turn-42')).toBeTruthy()
+    expect(screen.getByTestId('agent-streaming-draft-turn-42').textContent).toContain(
+      'Hello Elysia!',
+    )
+    expect(screen.getByTestId('agent-streaming-draft-turn-42').textContent).toContain('core.time')
+
+    // 3. Emit real nested AgentEventRecord on agent.stream -> parses nested payload.content & clears draft
+    socket?.emitServerFrame({
+      type: 'event',
+      seq: 10,
+      ts: 1010,
+      topic: 'agent.stream',
+      payload: {
+        sessionId: 'sess-live',
+        seq: 10,
+        turnId: 'turn-42',
+        stepId: 'step-1',
+        type: 'assistant.message',
+        createdAt: 1010,
+        payload: {
+          content: [
+            { type: 'thinking', thinking: 'Final thought' },
+            { type: 'text', text: 'Final persisted reply' },
+          ],
+        },
+      },
+    })
+
+    await waitFor(() => {
+      const liveEvents = store.getState().liveAgentEventsBySession['sess-live'] ?? []
+      expect(liveEvents).toHaveLength(1)
+    })
+    const liveRecord = store.getState().liveAgentEventsBySession['sess-live']?.[0]
+    expect(liveRecord?.thinking).toBe('Final thought')
+    expect(liveRecord?.text).toBe('Final persisted reply')
+    expect(store.getState().streamingDraftsBySession['sess-live']).toEqual([])
+
+    wsClient.disconnect()
   })
 })
