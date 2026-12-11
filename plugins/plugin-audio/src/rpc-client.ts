@@ -112,6 +112,8 @@ export interface ExecutorHelloInfo {
   readonly driver?: string
   /** `true` when hardware audio initialization failed and the executor fell back to silent null output. */
   readonly isFallbackNull?: boolean
+  /** Optional list of capability tags advertised by the executor (e.g. `'aac-m4a'`). */
+  readonly features?: readonly string[]
 }
 
 /**
@@ -251,6 +253,9 @@ export function parseExecutorHelloResult(payload: unknown): ExecutorHelloInfo {
   const driver = typeof payload.driver === 'string' ? payload.driver : undefined
   const isFallbackNull =
     typeof payload.isFallbackNull === 'boolean' ? payload.isFallbackNull : undefined
+  const features = Array.isArray(payload.features)
+    ? Object.freeze(payload.features.filter((entry): entry is string => typeof entry === 'string'))
+    : undefined
   return Object.freeze({
     protocolVersion: EXPECTED_PROTOCOL_VERSION,
     role: EXPECTED_EXECUTOR_ROLE,
@@ -258,6 +263,7 @@ export function parseExecutorHelloResult(payload: unknown): ExecutorHelloInfo {
     ...(backend !== undefined ? { backend } : {}),
     ...(driver !== undefined ? { driver } : {}),
     ...(isFallbackNull !== undefined ? { isFallbackNull } : {}),
+    ...(features !== undefined ? { features } : {}),
   })
 }
 

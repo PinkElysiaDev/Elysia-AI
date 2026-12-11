@@ -74,6 +74,16 @@ export {
   type DuckingVolumeEmitter,
 } from './ducking.ts'
 export {
+  DEFAULT_FFMPEG_TRANSCODE_TIMEOUT_MS,
+  EXECUTOR_FEATURE_AAC_M4A,
+  type FfmpegExecFileFn,
+  isAacContainerFormat,
+  needsFfmpegTranscode,
+  type TranscodeAudioToWavOptions,
+  type TranscodedAudioFile,
+  transcodeAudioFileToWav,
+} from './ffmpeg-transcoder.ts'
+export {
   type BridgedHttpAudioFile,
   type BridgeHttpAudioRequestOptions,
   DEFAULT_HTTP_AUDIO_MAX_BYTES,
@@ -83,6 +93,7 @@ export {
   HTTP_AUDIO_TEMP_FILE_PREFIX,
   HttpAudioBridge,
   type HttpAudioBridgeOptions,
+  inferAudioFormatFromUrl,
   inferBridgedAudioType,
   isHttpAudioUrl,
   type PinnedSsrfFetchFn,

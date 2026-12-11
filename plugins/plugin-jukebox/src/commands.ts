@@ -168,6 +168,11 @@ const ManagePlaylistArgsSchema = z.object({
     .optional()
     .meta({ short: 'e' })
     .describe('Optional enabled status when creating a playlist.'),
+  confirm: z
+    .boolean()
+    .optional()
+    .meta({ short: 'y' })
+    .describe('Explicit confirmation flag required before deleting an entire playlist.'),
 })
 
 type ManagePlaylistArgs = z.infer<typeof ManagePlaylistArgsSchema>
@@ -481,7 +486,8 @@ async function executeManagePlaylistAction(
   }
 
   const itemQuery = args.query?.trim() ?? ''
-  if (itemQuery.length > 0) {
+  const isConfirmKeyword = itemQuery === '确认' || itemQuery.toLowerCase() === 'confirm'
+  if (itemQuery.length > 0 && !isConfirmKeyword) {
     const removedItem = await jukebox.removePlaylistItem(playlist.id, itemQuery)
     if (!removedItem) {
       throw createJukeboxError({
@@ -491,6 +497,14 @@ async function executeManagePlaylistAction(
       })
     }
     return `已从歌单「${playlist.name}」移除曲目（ID: ${itemQuery}）。`
+  }
+
+  if (args.confirm !== true && !isConfirmKeyword) {
+    throw createJukeboxError({
+      code: JukeboxErrorCode.INVALID_INPUT,
+      message: `删除整张歌单「${playlist.name}」（共 ${String(playlist.itemCount)} 首）需要明确确认：请附加 --confirm（或输入「确认」），或指定曲目 ID 仅移除单首曲目。`,
+      details: { playlistId: playlist.id, requiresConfirm: true },
+    })
   }
 
   await jukebox.deletePlaylist(playlist.id)

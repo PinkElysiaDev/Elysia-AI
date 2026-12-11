@@ -32,6 +32,12 @@
 #ifdef _WIN32
 #include <winsock2.h>
 #include <ws2tcpip.h>
+#ifdef ELYSIA_HAS_OS_AAC_DECODER
+#include <mfapi.h>
+#include <mfidl.h>
+#include <mfreadwrite.h>
+#include <objbase.h>
+#endif
 #else
 #include <arpa/inet.h>
 #include <netinet/in.h>
@@ -853,6 +859,170 @@ void testHelloDriverStatusAndMonotonicPlaybackIds() {
   engine.stop();
 }
 
+#if defined(_WIN32) && defined(ELYSIA_HAS_OS_AAC_DECODER)
+bool synthesizeRealAacM4aWithMediaFoundation(const std::filesystem::path& outputM4aPath) {
+  const HRESULT comHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+  const bool shouldUninitCom = (comHr == S_OK || comHr == S_FALSE);
+  if (FAILED(comHr) && comHr != RPC_E_CHANGED_MODE) {
+    return false;
+  }
+  if (FAILED(MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET))) {
+    if (shouldUninitCom) CoUninitialize();
+    return false;
+  }
+
+  bool isOk = false;
+  IMFSinkWriter* writer = nullptr;
+  IMFMediaType* outType = nullptr;
+  IMFMediaType* inType = nullptr;
+  IMFSample* sample = nullptr;
+  IMFMediaBuffer* mediaBuffer = nullptr;
+
+  do {
+    if (FAILED(MFCreateSinkWriterFromURL(outputM4aPath.c_str(), nullptr, nullptr, &writer)) ||
+        writer == nullptr) {
+      break;
+    }
+
+    if (FAILED(MFCreateMediaType(&outType)) || outType == nullptr) break;
+    outType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
+    outType->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_AAC);
+    outType->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
+    outType->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, TEST_WAV_SAMPLE_RATE);
+    outType->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, 2);
+    outType->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, 16000);
+    outType->SetUINT32(MF_MT_AAC_PAYLOAD_TYPE, 0);
+
+    DWORD streamIndex = 0;
+    if (FAILED(writer->AddStream(outType, &streamIndex))) break;
+
+    if (FAILED(MFCreateMediaType(&inType)) || inType == nullptr) break;
+    inType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
+    inType->SetGUID(MF_MT_SUBTYPE, MFAudioFormat_PCM);
+    inType->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, 16);
+    inType->SetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, TEST_WAV_SAMPLE_RATE);
+    inType->SetUINT32(MF_MT_AUDIO_NUM_CHANNELS, 2);
+    inType->SetUINT32(MF_MT_AUDIO_BLOCK_ALIGNMENT, 4);
+    inType->SetUINT32(MF_MT_AUDIO_AVG_BYTES_PER_SECOND, TEST_WAV_SAMPLE_RATE * 4);
+
+    if (FAILED(writer->SetInputMediaType(streamIndex, inType, nullptr))) break;
+    if (FAILED(writer->BeginWriting())) break;
+
+    constexpr std::size_t AAC_TEST_FRAMES = 9600;  // 200 ms at 48 kHz
+    const DWORD pcmByteLength = static_cast<DWORD>(AAC_TEST_FRAMES * 2 * sizeof(std::int16_t));
+    if (FAILED(MFCreateMemoryBuffer(pcmByteLength, &mediaBuffer)) || mediaBuffer == nullptr) break;
+
+    BYTE* rawPtr = nullptr;
+    if (FAILED(mediaBuffer->Lock(&rawPtr, nullptr, nullptr)) || rawPtr == nullptr) break;
+    auto* pcmOut = reinterpret_cast<std::int16_t*>(rawPtr);
+    for (std::size_t idx = 0; idx < AAC_TEST_FRAMES; ++idx) {
+      const double phase = (2.0 * PI_DOUBLE * TEST_TONE_HZ * static_cast<double>(idx)) /
+                           static_cast<double>(TEST_WAV_SAMPLE_RATE);
+      const auto val = static_cast<std::int16_t>(
+          std::lrint(std::sin(phase) * TEST_TONE_AMPLITUDE * INT16_SCALE_FLOAT));
+      pcmOut[idx * 2] = val;
+      pcmOut[(idx * 2) + 1] = val;
+    }
+    mediaBuffer->Unlock();
+    mediaBuffer->SetCurrentLength(pcmByteLength);
+
+    if (FAILED(MFCreateSample(&sample)) || sample == nullptr) break;
+    sample->AddBuffer(mediaBuffer);
+    sample->SetSampleTime(0);
+    sample->SetSampleDuration(2000000LL);  // 200 ms in 100-ns units
+
+    if (FAILED(writer->WriteSample(streamIndex, sample))) break;
+    if (FAILED(writer->Finalize())) break;
+    isOk = true;
+  } while (false);
+
+  if (sample != nullptr) sample->Release();
+  if (mediaBuffer != nullptr) mediaBuffer->Release();
+  if (inType != nullptr) inType->Release();
+  if (outType != nullptr) outType->Release();
+  if (writer != nullptr) writer->Release();
+  MFShutdown();
+  if (shouldUninitCom) CoUninitialize();
+  return isOk;
+}
+#endif
+
+void testOsAacM4aAndDashM4sDecoding() {
+  auto backend = elysia::audio::createAudioOutputBackend(true);
+  elysia::audio::AudioEngine engine(std::move(backend), {}, {});
+  assertCondition(engine.start().empty(), "AudioEngine starts for OS AAC feature check");
+  elysia::audio::AudioRpcHandler handler(engine, []() {});
+  const auto helloResp = handler.handleTextMessage(
+      1, R"({"jsonrpc":"2.0","id":11,"method":"system.hello","params":{}})");
+  assertCondition(helloResp.replyText.has_value(), "system.hello returns reply for feature check");
+#ifdef ELYSIA_HAS_OS_AAC_DECODER
+  if (helloResp.replyText.has_value()) {
+    assertCondition(helloResp.replyText->find("\"aac-m4a\"") != std::string::npos,
+                    "system.hello advertises aac-m4a feature when OS AAC decoder is compiled in");
+  }
+#endif
+  engine.stop();
+
+#if defined(_WIN32) && defined(ELYSIA_HAS_OS_AAC_DECODER)
+  const auto tempDir = std::filesystem::temp_directory_path() / "elysia_mf_aac_m4s_test";
+  std::error_code ec;
+  std::filesystem::remove_all(tempDir, ec);
+  std::filesystem::create_directories(tempDir, ec);
+
+  const auto m4aPath = tempDir / "bilibili_track.m4a";
+  const auto m4sPath = tempDir / "bilibili_dash_audio.m4s";
+  const auto chineseM4sPath = tempDir / std::filesystem::path(u8"B站音频测试.m4s");
+
+  const bool encoded = synthesizeRealAacM4aWithMediaFoundation(m4aPath);
+  assertCondition(encoded, "Windows Media Foundation encodes synthetic AAC-LC .m4a test fixture");
+  if (encoded) {
+    std::filesystem::copy_file(m4aPath, m4sPath, std::filesystem::copy_options::overwrite_existing,
+                               ec);
+    std::filesystem::copy_file(m4aPath, chineseM4sPath,
+                               std::filesystem::copy_options::overwrite_existing, ec);
+
+    const auto m4aDecoded = elysia::audio::decodeAudioFile(m4aPath, "m4a", 48000, 2);
+    assertCondition(m4aDecoded.hasAudio(), "decodeAudioFile decodes real .m4a via Media Foundation");
+    if (m4aDecoded.hasAudio()) {
+      const auto stats = measureWaveform(*m4aDecoded.audio);
+      assertCondition(m4aDecoded.audio->sampleRateHz == elysia::audio::MIX_SAMPLE_RATE_HZ &&
+                          m4aDecoded.audio->durationMs >= 150 && stats.rms > 0.15f &&
+                          stats.peak > 0.30f,
+                      "Decoded .m4a preserves canonical 48kHz stereo waveform and duration");
+    }
+
+    const auto m4sExplicit = elysia::audio::decodeAudioFile(m4sPath, "m4s", 48000, 2);
+    assertCondition(m4sExplicit.hasAudio() && m4sExplicit.audio->durationMs >= 150,
+                    "decodeAudioFile decodes Bilibili DASH .m4s with explicit m4s hint");
+
+    const auto m4sAuto = elysia::audio::decodeAudioFile(m4sPath, "", 48000, 2);
+    assertCondition(m4sAuto.hasAudio() && m4sAuto.audio->durationMs >= 150,
+                    "decodeAudioFile auto-detects and decodes .m4s via ISO BMFF ftyp sniffing");
+
+    const auto chineseM4s = elysia::audio::decodeAudioFile(chineseM4sPath, "", 48000, 2);
+    assertCondition(chineseM4s.hasAudio() && chineseM4s.audio->durationMs >= 150,
+                    "decodeAudioFile decodes non-ASCII Chinese filename .m4s on Windows");
+
+    std::string ioErr;
+    const auto rawBytes = elysia::audio::readBoundedAudioFile(m4aPath, ioErr);
+    assertCondition(rawBytes.has_value(), "Read .m4a fixture bytes for in-memory decode");
+    if (rawBytes.has_value()) {
+      const auto memAuto = elysia::audio::decodeAudioPayload(*rawBytes, "", 48000, 2);
+      assertCondition(memAuto.hasAudio() && memAuto.audio->durationMs >= 150 &&
+                          measureWaveform(*memAuto.audio).rms > 0.15f,
+                      "decodeAudioPayload decodes in-memory AAC/MP4 bytes via Media Foundation");
+    }
+  }
+
+  const std::vector<std::uint8_t> corruptMp4{
+      0x00U, 0x00U, 0x00U, 0x10U, 'f', 't', 'y', 'p', 'M', '4', 'A', ' ', 0xDEU, 0xADU, 0xBEU, 0xEFU};
+  assertCondition(!elysia::audio::decodeAudioPayload(corruptMp4, "m4s", 48000, 2).hasAudio(),
+                  "Corrupt ISO BMFF ftyp payload fails closed without crashing");
+
+  std::filesystem::remove_all(tempDir, ec);
+#endif
+}
+
 }  // namespace
 
 int main() {
@@ -866,6 +1036,7 @@ int main() {
   testAudioBackendsAndNullAudio();
   testWsServerConcurrencyLimitAndIdleTimeout();
   testHelloDriverStatusAndMonotonicPlaybackIds();
+  testOsAacM4aAndDashM4sDecoding();
 
   if (g_failureCount > 0) {
     std::cerr << "[elysia-audio-unit-tests] FAILED with " << g_failureCount << " error(s).\n";

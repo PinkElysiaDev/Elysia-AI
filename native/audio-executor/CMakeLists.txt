@@ -10,7 +10,16 @@ add_library(elysia_audio_core STATIC
 
 if(WIN32)
   target_sources(elysia_audio_core PRIVATE src/winmm_audio_backend.cpp)
-  target_link_libraries(elysia_audio_core PUBLIC winmm)
+  target_link_libraries(elysia_audio_core PUBLIC winmm ole32 shlwapi mfplat mfreadwrite mfuuid)
+  target_compile_definitions(elysia_audio_core PUBLIC ELYSIA_HAS_OS_AAC_DECODER=1)
+elseif(APPLE)
+  find_library(ELYSIA_AUDIOTOOLBOX_FRAMEWORK AudioToolbox REQUIRED)
+  find_library(ELYSIA_COREFOUNDATION_FRAMEWORK CoreFoundation REQUIRED)
+  target_link_libraries(elysia_audio_core PUBLIC
+    ${ELYSIA_AUDIOTOOLBOX_FRAMEWORK}
+    ${ELYSIA_COREFOUNDATION_FRAMEWORK}
+  )
+  target_compile_definitions(elysia_audio_core PUBLIC ELYSIA_HAS_OS_AAC_DECODER=1)
 endif()
 
 if(ELYSIA_USE_MINIAUDIO)
@@ -67,12 +76,8 @@ if(ELYSIA_USE_MINIAUDIO)
     target_link_libraries(elysia_audio_core PUBLIC ole32 winmm)
   elseif(APPLE)
     find_library(ELYSIA_COREAUDIO_FRAMEWORK CoreAudio REQUIRED)
-    find_library(ELYSIA_AUDIOTOOLBOX_FRAMEWORK AudioToolbox REQUIRED)
-    find_library(ELYSIA_COREFOUNDATION_FRAMEWORK CoreFoundation REQUIRED)
     target_link_libraries(elysia_audio_core PUBLIC
       ${ELYSIA_COREAUDIO_FRAMEWORK}
-      ${ELYSIA_AUDIOTOOLBOX_FRAMEWORK}
-      ${ELYSIA_COREFOUNDATION_FRAMEWORK}
       m
     )
   elseif(UNIX)

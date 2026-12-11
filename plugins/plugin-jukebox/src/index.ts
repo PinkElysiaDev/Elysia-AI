@@ -54,6 +54,8 @@ export {
   DEFAULT_LOCAL_MUSIC_DIR,
   DEFAULT_MAX_DURATION_SEC,
   DEFAULT_MAX_PER_USER,
+  DEFAULT_MAX_PLAYLIST_ITEMS,
+  DEFAULT_MAX_PLAYLISTS,
   DEFAULT_MAX_QUEUE_LENGTH,
   DEFAULT_NOW_PLAYING_FILE,
   DEFAULT_PAID_CUT_IN_MIN_FEN,
@@ -96,10 +98,14 @@ export {
   type JukeboxVoteSkipResult,
   MASKED_SECRET_VALUE,
   MAX_PER_USER_LIMIT,
+  MAX_PLAYLIST_ITEMS_LIMIT,
+  MAX_PLAYLISTS_LIMIT,
   MAX_QUEUE_LENGTH_LIMIT,
   MAX_SEARCH_LIMIT,
   MAX_TRACK_DURATION_SEC,
   MAX_VOTE_SKIP_THRESHOLD,
+  MIN_MAX_PLAYLIST_ITEMS,
+  MIN_MAX_PLAYLISTS,
   MIN_PER_USER_LIMIT,
   MIN_QUEUE_LENGTH,
   MIN_TRACK_DURATION_SEC,
@@ -117,6 +123,8 @@ export {
   JUKEBOX_INIT_MIGRATION_VERSION,
   JUKEBOX_MIGRATION_SCOPE,
   JUKEBOX_MIGRATIONS,
+  JUKEBOX_PLAYLIST_UNIQUE_POS_MIGRATION,
+  JUKEBOX_PLAYLIST_UNIQUE_POS_MIGRATION_VERSION,
   JUKEBOX_TABLE_NAMES,
   type JukeboxBlocksTable,
   type JukeboxDatabaseSchema,
@@ -139,7 +147,7 @@ export {
   resolveNowPlayingJsonPath,
   sanitizeNowPlayingField,
 } from './now-playing.ts'
-export { JukeboxPlaylistStore } from './playlists.ts'
+export { JukeboxPlaylistStore, type JukeboxPlaylistStoreOptions } from './playlists.ts'
 export {
   computeQueuePriority,
   JukeboxQueueEngine,

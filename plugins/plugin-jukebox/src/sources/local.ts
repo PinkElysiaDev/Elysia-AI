@@ -20,6 +20,11 @@ const AUDIO_FORMAT_BY_EXT: Readonly<Record<string, ResolvedAudioStream['format']
   '.wav': 'wav',
   '.flac': 'flac',
   '.ogg': 'ogg',
+  '.m4a': 'm4a',
+  '.m4s': 'm4s',
+  '.mp4': 'mp4',
+  '.aac': 'aac',
+  '.opus': 'opus',
 })
 
 function parseFilenameMetadata(fileName: string): {

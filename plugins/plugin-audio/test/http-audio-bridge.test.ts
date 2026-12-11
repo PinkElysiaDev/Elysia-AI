@@ -25,6 +25,7 @@ import {
   createAudioPlugin,
   DEFAULT_EXECUTOR_HOST,
   DEFAULT_HTTP_AUDIO_CACHE_DIR,
+  EXECUTOR_FEATURE_AAC_M4A,
   EXPECTED_EXECUTOR_ROLE,
   EXPECTED_PROTOCOL_VERSION,
   ExecutorNotificationMethod,
@@ -33,6 +34,7 @@ import {
   HttpAudioBridge,
   isHttpAudioUrl,
   JSONRPC_VERSION,
+  needsFfmpegTranscode,
 } from '../src/index.ts'
 
 const TEST_TOKEN = 'http-bridge-test-secret-token'
@@ -56,6 +58,15 @@ const SAMPLE_WAV_BYTES = Buffer.concat([
 ])
 const SAMPLE_FLAC_BYTES = Buffer.concat([Buffer.from('fLaC'), Buffer.alloc(24, 0x22)])
 const SAMPLE_OGG_BYTES = Buffer.concat([Buffer.from('OggS'), Buffer.alloc(24, 0x33)])
+const SAMPLE_M4S_BYTES = Buffer.concat([
+  Buffer.from([0x00, 0x00, 0x00, 0x18]),
+  Buffer.from('ftypiso5'),
+  Buffer.alloc(20, 0x44),
+])
+const SAMPLE_ADTS_BYTES = Buffer.concat([
+  Buffer.from([0xff, 0xf1, 0x4c, 0x80]),
+  Buffer.alloc(20, 0x55),
+])
 
 interface RecordedRpcCall {
   readonly method: string
@@ -115,6 +126,21 @@ async function startLocalAudioHttpServer(): Promise<HttpAudioTestServer> {
       res.end(SAMPLE_OGG_BYTES)
       return
     }
+    if (reqUrl.startsWith('/dash-track.m4s')) {
+      res.writeHead(HTTP_STATUS_OK, { 'Content-Type': 'application/octet-stream' })
+      res.end(SAMPLE_M4S_BYTES)
+      return
+    }
+    if (reqUrl.startsWith('/magic-ftyp')) {
+      res.writeHead(HTTP_STATUS_OK, { 'Content-Type': 'application/octet-stream' })
+      res.end(SAMPLE_M4S_BYTES)
+      return
+    }
+    if (reqUrl.startsWith('/magic-adts')) {
+      res.writeHead(HTTP_STATUS_OK, { 'Content-Type': 'application/octet-stream' })
+      res.end(SAMPLE_ADTS_BYTES)
+      return
+    }
     if (reqUrl.startsWith('/oversized.mp3')) {
       res.writeHead(HTTP_STATUS_OK, { 'Content-Type': 'audio/mpeg' })
       res.end(Buffer.alloc(OVERSIZED_BYTES, 0x55))
@@ -156,7 +182,10 @@ async function startLocalAudioHttpServer(): Promise<HttpAudioTestServer> {
   }
 }
 
-async function startMockExecutor(token: string): Promise<MockExecutorHarness> {
+async function startMockExecutor(
+  token: string,
+  features?: readonly string[],
+): Promise<MockExecutorHarness> {
   const httpServer = createServer()
   const wsServer = new WebSocketServer({ noServer: true })
   const calls: RecordedRpcCall[] = []
@@ -192,6 +221,7 @@ async function startMockExecutor(token: string): Promise<MockExecutorHarness> {
               role: EXPECTED_EXECUTOR_ROLE,
               platform: process.platform,
               backend: 'mock-null-audio',
+              ...(features !== undefined ? { features } : {}),
             },
           }),
         )
@@ -501,5 +531,129 @@ describe('HttpAudioBridge DNS-pinning SSRF guard and AudioService HTTP(S) -> fil
     await audioFiber.dispose()
     expect(existsSync(disposeWavPath)).toBe(false)
     expect(await readdir(path.join(dir, DEFAULT_HTTP_AUDIO_CACHE_DIR))).toEqual([])
+  })
+
+  it('infers Bilibili DASH .m4s / ftyp / ADTS magic bytes, bypasses ffmpeg when executor advertises aac-m4a, and falls back to ffmpegPath when absent', async () => {
+    const httpServer = await startLocalAudioHttpServer()
+    httpServers.push(httpServer)
+
+    expect(needsFfmpegTranscode(AudioFormat.M4S, [EXECUTOR_FEATURE_AAC_M4A])).toBe(false)
+    expect(needsFfmpegTranscode(AudioFormat.M4S, ['dual-bus'])).toBe(true)
+    expect(needsFfmpegTranscode(AudioFormat.OPUS, [EXECUTOR_FEATURE_AAC_M4A])).toBe(true)
+    expect(needsFfmpegTranscode(AudioFormat.MP3, ['dual-bus'])).toBe(false)
+
+    // 1. Sniffing check on .m4s URL, extensionless ftyp, and extensionless ADTS sync bytes
+    const tempDir = await mkdtemp(path.join(os.tmpdir(), 'elysia-http-m4s-'))
+    tempDirs.push(tempDir)
+    const bridge = new HttpAudioBridge({
+      cacheDir: path.join(tempDir, DEFAULT_HTTP_AUDIO_CACHE_DIR),
+      allowLoopback: true,
+    })
+    bridges.push(bridge)
+
+    const dashM4s = await bridge.bridgeUrl(`${httpServer.baseUrl}/dash-track.m4s?deadline=123`)
+    expect(dashM4s.format).toBe(AudioFormat.M4S)
+    expect(dashM4s.extension).toBe('.m4s')
+
+    const magicFtyp = await bridge.bridgeUrl(`${httpServer.baseUrl}/magic-ftyp`)
+    expect(magicFtyp.format).toBe(AudioFormat.M4A)
+    expect(magicFtyp.extension).toBe('.m4a')
+
+    const magicAdts = await bridge.bridgeUrl(`${httpServer.baseUrl}/magic-adts`)
+    expect(magicAdts.format).toBe(AudioFormat.AAC)
+    expect(magicAdts.extension).toBe('.aac')
+
+    // 2. Executor WITHOUT aac-m4a feature + configured ffmpegPath -> transcodes to canonical WAV
+    const linuxMockExecutor = await startMockExecutor(TEST_TOKEN, ['dual-bus'])
+    executors.push(linuxMockExecutor)
+    const linuxWorkspace = await createTestWorkspace()
+    tempDirs.push(linuxWorkspace.dir)
+    kernels.push(linuxWorkspace.kernel)
+
+    const ffmpegCalls: Array<{ readonly file: string; readonly args: readonly string[] }> = []
+    const linuxFiber = linuxWorkspace.kernel.mountRootChild(
+      RootChildGroup.BUSINESS,
+      createAudioPlugin({
+        rootDir: linuxWorkspace.dir,
+        allowHttpLoopback: true,
+        attackFadeMs: 0,
+        releaseFadeMs: 0,
+        ffmpegExecFile: async (file, args) => {
+          ffmpegCalls.push({ file, args })
+          const outPath = args[args.length - 1] as string
+          await writeFile(outPath, SAMPLE_WAV_BYTES)
+        },
+      }),
+      {
+        mode: AudioExecutorMode.ATTACH,
+        port: linuxMockExecutor.port,
+        token: TEST_TOKEN,
+        ffmpegPath: '/usr/bin/ffmpeg',
+      },
+    )
+    await linuxFiber
+
+    await linuxWorkspace.kernel.root.audio.play({
+      channel: AudioChannel.MUSIC,
+      url: `${httpServer.baseUrl}/dash-track.m4s`,
+      format: AudioFormat.M4S,
+    })
+    expect(ffmpegCalls).toHaveLength(1)
+    expect(ffmpegCalls[0]?.file).toBe('/usr/bin/ffmpeg')
+    expect(ffmpegCalls[0]?.args).toContain('pcm_s16le')
+
+    const transcodedPlayCall = linuxMockExecutor.calls.at(-1)
+    expect(transcodedPlayCall?.method).toBe(ExecutorRpcMethod.PLAYER_PLAY)
+    expect(transcodedPlayCall?.params?.format).toBe(AudioFormat.WAV)
+    const transcodedUrl = transcodedPlayCall?.params?.url as string
+    expect(transcodedUrl.endsWith('.wav')).toBe(true)
+    const transcodedPath = fileURLToPath(transcodedUrl)
+    expect(existsSync(transcodedPath)).toBe(true)
+
+    // Stopping cleans up the transcoded WAV file cleanly.
+    await linuxWorkspace.kernel.root.audio.stop(AudioChannel.MUSIC)
+    expect(existsSync(transcodedPath)).toBe(false)
+
+    // 3. Executor WITH aac-m4a feature -> forwards native .m4s directly without invoking ffmpeg
+    const winMockExecutor = await startMockExecutor(TEST_TOKEN, [
+      'dual-bus',
+      EXECUTOR_FEATURE_AAC_M4A,
+    ])
+    executors.push(winMockExecutor)
+    const winWorkspace = await createTestWorkspace()
+    tempDirs.push(winWorkspace.dir)
+    kernels.push(winWorkspace.kernel)
+
+    let nativeFfmpegInvocations = 0
+    const winFiber = winWorkspace.kernel.mountRootChild(
+      RootChildGroup.BUSINESS,
+      createAudioPlugin({
+        rootDir: winWorkspace.dir,
+        allowHttpLoopback: true,
+        attackFadeMs: 0,
+        releaseFadeMs: 0,
+        ffmpegExecFile: async () => {
+          nativeFfmpegInvocations += 1
+        },
+      }),
+      {
+        mode: AudioExecutorMode.ATTACH,
+        port: winMockExecutor.port,
+        token: TEST_TOKEN,
+        ffmpegPath: '/usr/bin/ffmpeg',
+      },
+    )
+    await winFiber
+
+    await winWorkspace.kernel.root.audio.play({
+      channel: AudioChannel.MUSIC,
+      url: `${httpServer.baseUrl}/dash-track.m4s`,
+      format: AudioFormat.M4S,
+    })
+    expect(nativeFfmpegInvocations).toBe(0)
+    const directPlayCall = winMockExecutor.calls.at(-1)
+    expect(directPlayCall?.params?.format).toBe(AudioFormat.M4S)
+    const directPlayUrl = String(directPlayCall?.params?.url ?? '')
+    expect(directPlayUrl.endsWith('.m4s')).toBe(true)
   })
 })

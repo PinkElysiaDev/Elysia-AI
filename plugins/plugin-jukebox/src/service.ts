@@ -509,7 +509,10 @@ export class JukeboxService extends Service implements JukeboxServiceApi {
       await this.loadPersistedStandaloneSourceConfig()
 
       const blacklistStore = new JukeboxBlacklistStore(db, this.runtimeOptions.now)
-      const playlistStore = new JukeboxPlaylistStore(db, this.runtimeOptions.now)
+      const playlistStore = new JukeboxPlaylistStore(db, this.runtimeOptions.now, {
+        maxPlaylists: this.config.maxPlaylists,
+        maxPlaylistItems: this.config.maxPlaylistItems,
+      })
       const queueEngine = this.createQueueEngine(db, blacklistStore)
       this.blacklistStore = blacklistStore
       this.playlistStore = playlistStore

@@ -11,6 +11,7 @@
 
 import { randomBytes } from 'node:crypto'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import {
   type Context,
   type Disposable,
@@ -57,7 +58,12 @@ import {
   validatePositionMs,
 } from './config.ts'
 import { AutoDuckingController } from './ducking.ts'
-import { HttpAudioBridge, isHttpAudioUrl } from './http-audio-bridge.ts'
+import {
+  type FfmpegExecFileFn,
+  needsFfmpegTranscode,
+  transcodeAudioFileToWav,
+} from './ffmpeg-transcoder.ts'
+import { HttpAudioBridge, inferAudioFormatFromUrl, isHttpAudioUrl } from './http-audio-bridge.ts'
 import { ExecutorProcessManager, type PortProbeFn, type ProcessSpawnFn } from './process-manager.ts'
 import { AudioRpcClient, ExecutorRpcMethod, JSONRPC_METHOD_NOT_FOUND_CODE } from './rpc-client.ts'
 
@@ -205,6 +211,10 @@ export interface AudioServiceRuntimeOptions {
   readonly probePort?: PortProbeFn
   /** Injectable child-process spawn hook. */
   readonly spawnProcess?: ProcessSpawnFn
+  /** Optional injectable `ffmpeg` execFile hook for deterministic transcoding tests. */
+  readonly ffmpegExecFile?: FfmpegExecFileFn
+  /** Optional `ffmpeg` transcode timeout override in milliseconds. */
+  readonly ffmpegTranscodeTimeoutMs?: number
   /** Injectable wall-clock function returning UTC milliseconds. */
   readonly now?: () => number
 }
@@ -900,14 +910,17 @@ export class AudioService extends Service implements AudioServiceApi {
       return this.bridgeHttpSourceForChannel(channel, bus, playSequence, validatedUrl, req)
     }
 
-    return {
+    const basePrepared: PreparedPlaySource = {
       logicalUrl: validatedUrl ?? '',
       executorUrl: validatedUrl ?? '',
       bridgedFilePath: null,
       validatedBase64,
-      format: req.format,
+      format:
+        req.format ??
+        (validatedUrl !== undefined ? inferAudioFormatFromUrl(validatedUrl) : undefined),
       shouldForwardHeaders: req.headers !== undefined,
     }
+    return this.maybeTranscodeFileSource(channel, bus, playSequence, basePrepared)
   }
 
   private async bridgeHttpSourceForChannel(
@@ -935,8 +948,7 @@ export class AudioService extends Service implements AudioServiceApi {
         })
       }
 
-      this.recordBridgedUrlAlias(bridged.fileUrl, validatedUrl, bridged.filePath)
-      return {
+      const initialPrepared: PreparedPlaySource = {
         logicalUrl: validatedUrl,
         executorUrl: bridged.fileUrl,
         bridgedFilePath: bridged.filePath,
@@ -944,10 +956,110 @@ export class AudioService extends Service implements AudioServiceApi {
         format: req.format ?? bridged.format,
         shouldForwardHeaders: false,
       }
+      const finalPrepared = await this.transcodeIfRequiredWithSignal(
+        bus,
+        playSequence,
+        initialPrepared,
+        bridgeController.signal,
+      )
+      if (finalPrepared.bridgedFilePath !== null) {
+        this.recordBridgedUrlAlias(
+          finalPrepared.executorUrl,
+          validatedUrl,
+          finalPrepared.bridgedFilePath,
+        )
+      }
+      return finalPrepared
     } finally {
       if (this.pendingBridgeControllers[channel] === bridgeController) {
         this.pendingBridgeControllers[channel] = null
       }
+    }
+  }
+
+  private async maybeTranscodeFileSource(
+    channel: AudioChannel,
+    bus: MutableAudioChannelState,
+    playSequence: number,
+    prepared: PreparedPlaySource,
+  ): Promise<PreparedPlaySource> {
+    if (
+      prepared.validatedBase64 !== undefined ||
+      !prepared.executorUrl.startsWith('file:') ||
+      this.config.ffmpegPath.trim().length === 0 ||
+      !needsFfmpegTranscode(prepared.format, this.rpcClient?.helloInfo?.features)
+    ) {
+      return prepared
+    }
+
+    const controller = new AbortController()
+    this.pendingBridgeControllers[channel] = controller
+    try {
+      const transcoded = await this.transcodeIfRequiredWithSignal(
+        bus,
+        playSequence,
+        prepared,
+        controller.signal,
+      )
+      if (transcoded.bridgedFilePath !== null) {
+        this.recordBridgedUrlAlias(
+          transcoded.executorUrl,
+          prepared.logicalUrl,
+          transcoded.bridgedFilePath,
+        )
+      }
+      return transcoded
+    } finally {
+      if (this.pendingBridgeControllers[channel] === controller) {
+        this.pendingBridgeControllers[channel] = null
+      }
+    }
+  }
+
+  private async transcodeIfRequiredWithSignal(
+    bus: MutableAudioChannelState,
+    playSequence: number,
+    prepared: PreparedPlaySource,
+    signal: AbortSignal,
+  ): Promise<PreparedPlaySource> {
+    const ffmpegBinary = this.config.ffmpegPath.trim()
+    if (
+      ffmpegBinary.length === 0 ||
+      !prepared.executorUrl.startsWith('file:') ||
+      !needsFfmpegTranscode(prepared.format, this.rpcClient?.helloInfo?.features)
+    ) {
+      return prepared
+    }
+
+    const outputDir = await this.httpBridge.ensureCacheDir()
+    const inputPath = fileURLToPath(prepared.executorUrl)
+    const transcoded = await transcodeAudioFileToWav({
+      ffmpegPath: ffmpegBinary,
+      inputPath,
+      outputDir,
+      timeoutMs: this.runtimeOptions.ffmpegTranscodeTimeoutMs,
+      signal,
+      execFileFn: this.runtimeOptions.ffmpegExecFile,
+    })
+
+    if (prepared.bridgedFilePath !== null) {
+      await this.httpBridge.cleanupFile(prepared.bridgedFilePath)
+    }
+    if (bus.pendingPlaySequence !== playSequence || signal.aborted) {
+      await this.httpBridge.cleanupFile(transcoded.filePath)
+      throw createAudioError({
+        code: AudioErrorCode.RPC_ABORTED,
+        message: 'Audio transcode play request was superseded before playback started',
+      })
+    }
+
+    return {
+      logicalUrl: prepared.logicalUrl,
+      executorUrl: transcoded.fileUrl,
+      bridgedFilePath: transcoded.filePath,
+      validatedBase64: undefined,
+      format: transcoded.format,
+      shouldForwardHeaders: false,
     }
   }
 

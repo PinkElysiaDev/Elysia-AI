@@ -49,9 +49,14 @@ const UNLINK_MAX_ATTEMPTS = 2
 const FALLBACK_AUDIO_EXTENSION = '.mp3'
 
 const MIN_WAV_MAGIC_BYTES = 12
+const MIN_ISO_BMFF_MAGIC_BYTES = 8
+const ISO_BMFF_FTYP_OFFSET = 4
 const MIN_FOURCC_MAGIC_BYTES = 4
 const MIN_MP3_ID3_MAGIC_BYTES = 3
+const MIN_ADTS_SYNC_MAGIC_BYTES = 2
 const MIN_MP3_SYNC_MAGIC_BYTES = 2
+const ADTS_SYNC_SECOND_MASK = 0xf6
+const ADTS_SYNC_SECOND_VALUE = 0xf0
 const MP3_SYNC_FIRST_BYTE = 0xff
 const MP3_SYNC_SECOND_MASK = 0xe0
 const MP3_SYNC_SECOND_VALUE = 0xe0
@@ -71,6 +76,9 @@ const BYTE_g = 0x67
 const BYTE_S = 0x53
 const BYTE_D = 0x44
 const BYTE_3 = 0x33
+const BYTE_t = 0x74
+const BYTE_y = 0x79
+const BYTE_p = 0x70
 
 interface ResolvedAudioType {
   readonly format: AudioFormat | undefined
@@ -82,6 +90,11 @@ const EXTENSION_BY_AUDIO_FORMAT: Readonly<Partial<Record<AudioFormat, string>>> 
   [AudioFormat.FLAC]: '.flac',
   [AudioFormat.OGG]: '.ogg',
   [AudioFormat.WAV]: '.wav',
+  [AudioFormat.M4A]: '.m4a',
+  [AudioFormat.M4S]: '.m4s',
+  [AudioFormat.MP4]: '.mp4',
+  [AudioFormat.AAC]: '.aac',
+  [AudioFormat.OPUS]: '.opus',
 })
 
 const FORMAT_BY_CONTENT_TYPE: Readonly<Record<string, AudioFormat>> = Object.freeze({
@@ -94,11 +107,19 @@ const FORMAT_BY_CONTENT_TYPE: Readonly<Record<string, AudioFormat>> = Object.fre
   'audio/ogg': AudioFormat.OGG,
   'application/ogg': AudioFormat.OGG,
   'audio/vorbis': AudioFormat.OGG,
-  'audio/opus': AudioFormat.OGG,
+  'audio/opus': AudioFormat.OPUS,
   'audio/wav': AudioFormat.WAV,
   'audio/wave': AudioFormat.WAV,
   'audio/x-wav': AudioFormat.WAV,
   'audio/vnd.wave': AudioFormat.WAV,
+  'audio/mp4': AudioFormat.M4A,
+  'audio/m4a': AudioFormat.M4A,
+  'audio/x-m4a': AudioFormat.M4A,
+  'video/mp4': AudioFormat.MP4,
+  'audio/aac': AudioFormat.AAC,
+  'audio/aacp': AudioFormat.AAC,
+  'audio/x-aac': AudioFormat.AAC,
+  'audio/mpeg4-generic': AudioFormat.AAC,
 })
 
 const FORMAT_BY_EXTENSION: Readonly<Record<string, AudioFormat>> = Object.freeze({
@@ -108,6 +129,11 @@ const FORMAT_BY_EXTENSION: Readonly<Record<string, AudioFormat>> = Object.freeze
   '.oga': AudioFormat.OGG,
   '.wav': AudioFormat.WAV,
   '.wave': AudioFormat.WAV,
+  '.m4a': AudioFormat.M4A,
+  '.m4s': AudioFormat.M4S,
+  '.mp4': AudioFormat.MP4,
+  '.aac': AudioFormat.AAC,
+  '.opus': AudioFormat.OPUS,
 })
 
 const RETRYABLE_UNLINK_ERRNO = new Set(['EBUSY', 'EPERM', 'EACCES'])
@@ -225,12 +251,28 @@ function sniffFormatFromBytes(bytes: Uint8Array): AudioFormat | undefined {
     return AudioFormat.OGG
   }
   if (
+    bytes.byteLength >= MIN_ISO_BMFF_MAGIC_BYTES &&
+    bytes[ISO_BMFF_FTYP_OFFSET] === BYTE_f &&
+    bytes[ISO_BMFF_FTYP_OFFSET + 1] === BYTE_t &&
+    bytes[ISO_BMFF_FTYP_OFFSET + 2] === BYTE_y &&
+    bytes[ISO_BMFF_FTYP_OFFSET + 3] === BYTE_p
+  ) {
+    return AudioFormat.M4A
+  }
+  if (
     bytes.byteLength >= MIN_MP3_ID3_MAGIC_BYTES &&
     bytes[0] === BYTE_I &&
     bytes[1] === BYTE_D &&
     bytes[2] === BYTE_3
   ) {
     return AudioFormat.MP3
+  }
+  if (
+    bytes.byteLength >= MIN_ADTS_SYNC_MAGIC_BYTES &&
+    bytes[0] === MP3_SYNC_FIRST_BYTE &&
+    ((bytes[1] ?? 0) & ADTS_SYNC_SECOND_MASK) === ADTS_SYNC_SECOND_VALUE
+  ) {
+    return AudioFormat.AAC
   }
   if (
     bytes.byteLength >= MIN_MP3_SYNC_MAGIC_BYTES &&
@@ -248,7 +290,13 @@ function inferFormatFromContentType(contentType: string | undefined): AudioForma
   return FORMAT_BY_CONTENT_TYPE[mimeType]
 }
 
-function inferFormatFromUrl(url: URL | string): AudioFormat | undefined {
+/**
+ * Infer a canonical {@link AudioFormat} from a URL pathname extension, or `undefined`.
+ *
+ * @param url - Parsed or raw URL string (`http:`, `https:`, or `file:`).
+ * @returns Matching {@link AudioFormat}, if recognized.
+ */
+export function inferAudioFormatFromUrl(url: URL | string): AudioFormat | undefined {
   try {
     const parsed = typeof url === 'string' ? new URL(url) : url
     const ext = path.extname(parsed.pathname).toLowerCase()
@@ -281,8 +329,8 @@ export function inferBridgedAudioType(params: {
 
   const inferredFormat =
     inferFormatFromContentType(params.contentType) ??
-    inferFormatFromUrl(params.finalUrl) ??
-    inferFormatFromUrl(params.initialUrl) ??
+    inferAudioFormatFromUrl(params.finalUrl) ??
+    inferAudioFormatFromUrl(params.initialUrl) ??
     sniffFormatFromBytes(params.body)
 
   if (inferredFormat !== undefined) {

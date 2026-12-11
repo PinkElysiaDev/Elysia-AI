@@ -42,6 +42,7 @@ export const ALLOWED_LOCAL_AUDIO_EXTENSIONS: ReadonlySet<string> = new Set([
   '.flac',
   '.ogg',
   '.m4a',
+  '.m4s',
   '.aac',
   '.opus',
 ])

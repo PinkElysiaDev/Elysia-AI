@@ -138,6 +138,11 @@ export const AudioFormat = {
   OGG: 'ogg',
   FLAC: 'flac',
   PCM: 'pcm',
+  M4A: 'm4a',
+  M4S: 'm4s',
+  MP4: 'mp4',
+  AAC: 'aac',
+  OPUS: 'opus',
 } as const
 
 /** Union of supported {@link AudioFormat} literals. */
@@ -185,6 +190,7 @@ export const AudioErrorCode = {
   EXECUTOR_UNAVAILABLE: 'RUNTIME_AUDIO_EXECUTOR_UNAVAILABLE',
   EXECUTOR_START_FAILED: 'RUNTIME_AUDIO_EXECUTOR_START_FAILED',
   HTTP_BRIDGE_FAILED: 'RUNTIME_AUDIO_HTTP_BRIDGE_FAILED',
+  TRANSCODE_FAILED: 'RUNTIME_AUDIO_TRANSCODE_FAILED',
 } as const
 
 /** Union of all {@link AudioErrorCode} values. */
@@ -249,6 +255,11 @@ export const AudioPluginConfig = z.object({
   ducking: AudioDuckingConfigSchema.prefault({}),
   /** Whitelisted directories permitted for local `file://` audio playback. */
   allowedFileRoots: z.array(z.string().min(1)).default([...DEFAULT_ALLOWED_FILE_ROOTS]),
+  /**
+   * Optional local `ffmpeg` binary path used as a CLI WAV-transcoding fallback on platforms
+   * without an OS AAC/MP4 decoder (e.g. Linux) or for `.opus` streams (`""` disables CLI fallback).
+   */
+  ffmpegPath: z.string().default(''),
 })
 
 /** Resolved validated Auto-Ducking configuration shape. */
@@ -433,6 +444,7 @@ const DEFAULT_HTTP_STATUS_BY_CODE: Readonly<Record<AudioErrorCode, number>> = {
   [AudioErrorCode.EXECUTOR_UNAVAILABLE]: HTTP_STATUS_SERVICE_UNAVAILABLE,
   [AudioErrorCode.EXECUTOR_START_FAILED]: HTTP_STATUS_SERVICE_UNAVAILABLE,
   [AudioErrorCode.HTTP_BRIDGE_FAILED]: HTTP_STATUS_BAD_GATEWAY,
+  [AudioErrorCode.TRANSCODE_FAILED]: HTTP_STATUS_BAD_GATEWAY,
 }
 
 const DEFAULT_RETRYABLE_BY_CODE: Readonly<Record<AudioErrorCode, boolean>> = {
@@ -448,6 +460,7 @@ const DEFAULT_RETRYABLE_BY_CODE: Readonly<Record<AudioErrorCode, boolean>> = {
   [AudioErrorCode.EXECUTOR_UNAVAILABLE]: true,
   [AudioErrorCode.EXECUTOR_START_FAILED]: true,
   [AudioErrorCode.HTTP_BRIDGE_FAILED]: false,
+  [AudioErrorCode.TRANSCODE_FAILED]: false,
 }
 
 /**

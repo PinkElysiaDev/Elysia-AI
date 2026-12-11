@@ -259,6 +259,9 @@ common::WsMessageResponse AudioRpcHandler::handleHello(const common::JsonRpcRequ
       common::JsonValue("progress-1hz"),
       common::JsonValue("seek"),
       common::JsonValue("device-switch"),
+#ifdef ELYSIA_HAS_OS_AAC_DECODER
+      common::JsonValue("aac-m4a"),
+#endif
   };
 
   common::JsonObject payload;

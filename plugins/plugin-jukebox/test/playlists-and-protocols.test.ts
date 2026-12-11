@@ -1,5 +1,5 @@
 import { createHash } from 'node:crypto'
-import { mkdtemp, readFile, rm } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { DatabaseService, SQLITE_MEMORY_PATH } from '@elysia-ai/database'
@@ -40,6 +40,7 @@ import {
   createJukeboxPlugin,
   createKugouSourceAdapter,
   createKuwoSourceAdapter,
+  createLocalSourceAdapter,
   createNeteaseSourceAdapter,
   createQqMusicSourceAdapter,
   DEFAULT_SOURCE_ENDPOINTS,
@@ -612,10 +613,20 @@ describe('C40: playlist CRUD, /歌单 command, non-repeating shuffle, protocol f
     expect((await kernel.root.jukebox.listPlaylistItems(playlistId)).length).toBe(3)
     expect((await kernel.root.jukebox.listPlaylists())[0]?.itemCount).toBe(3)
 
-    // 6. Delete playlist via `/歌单 删除` -> cascades deleting items and stops future idle rotation.
+    // 6. Delete playlist via `/歌单 删除` requires explicit confirmation before destructive wipe.
+    await expect(
+      kernel.root.commands.invokeProgrammatic({
+        commandName: '歌单',
+        rawArgs: { action: '删除', target: '深夜电台' },
+        target: chatTarget,
+        principal: adminPrincipal,
+      }),
+    ).rejects.toMatchObject({ code: JukeboxErrorCode.INVALID_INPUT })
+    expect(await kernel.root.jukebox.listPlaylists()).toHaveLength(1)
+
     const deleteRes = await kernel.root.commands.invokeProgrammatic({
       commandName: '歌单',
-      rawArgs: { action: '删除', target: '深夜电台' },
+      rawArgs: { action: '删除', target: '深夜电台', confirm: true },
       target: chatTarget,
       principal: adminPrincipal,
     })
@@ -1248,5 +1259,152 @@ describe('C40: playlist CRUD, /歌单 command, non-repeating shuffle, protocol f
         rules,
       )?.id,
     ).toBe('r-2')
+  })
+
+  it('resolves bilibili DASH m4s format, au audio-zone tracks/streams, local m4a/aac/opus formats, and enforces playlist capacity limits', async () => {
+    const workspaceRoot = await mkdtemp(path.join(os.tmpdir(), TEMP_PREFIX))
+    tempDirs.push(workspaceRoot)
+
+    // 1. Bilibili au<sid> audio-zone + BV DASH m4s format mapping
+    const bilibiliAdapter = createBilibiliSourceAdapter()
+    expect(bilibiliAdapter.parseUrl?.('https://www.bilibili.com/audio/au123456')).toBe('au123456')
+
+    const seenUrls: string[] = []
+    const mockCtx: MusicSourceContext = {
+      rootDir: workspaceRoot,
+      localMusicDir: 'data/music',
+      endpoints: DEFAULT_SOURCE_ENDPOINTS,
+      requestTimeoutMs: DEFAULT_SOURCE_REQUEST_TIMEOUT_MS,
+      dnsLookup: async () => [{ address: '93.184.216.34', family: 4 }],
+      resolveCookie: () => undefined,
+      fetchFn: async (input) => {
+        seenUrls.push(input)
+        if (input.includes('/audio/music-service-c/web/song/info')) {
+          return new Response(
+            JSON.stringify({
+              code: 0,
+              data: {
+                id: 123456,
+                title: '星茶会',
+                author: '灰澈',
+                duration: 215,
+                cover: '//i0.hdslb.com/bfs/music/cover.jpg',
+              },
+            }),
+            { status: 200 },
+          )
+        }
+        if (input.includes('/audio/music-service-c/web/url')) {
+          return new Response(
+            JSON.stringify({
+              code: 0,
+              data: {
+                cdns: ['https://upos-sz-mirrorcos.bilivideo.com/ugaxcode/au123456.m4a?deadline=1'],
+              },
+            }),
+            { status: 200 },
+          )
+        }
+        if (input.includes('/x/web-interface/view')) {
+          return new Response(
+            JSON.stringify({
+              code: 0,
+              data: { bvid: 'BV1xx411c7mD', cid: 98765, title: 'BV Song' },
+            }),
+            { status: 200 },
+          )
+        }
+        if (input.includes('/x/player/playurl')) {
+          return new Response(
+            JSON.stringify({
+              code: 0,
+              data: {
+                dash: {
+                  audio: [
+                    { baseUrl: 'https://upos-sz-mirrorcos.bilivideo.com/upgcxcode/30280.m4s?e=1' },
+                  ],
+                },
+              },
+            }),
+            { status: 200 },
+          )
+        }
+        return new Response('{}', { status: 404 })
+      },
+    }
+
+    const auTrack = await bilibiliAdapter.resolveTrack('au123456', mockCtx)
+    expect(auTrack).toMatchObject({
+      source: MusicSourceKind.BILIBILI,
+      songId: 'au123456',
+      title: '星茶会',
+      artist: '灰澈',
+      durationMs: 215_000,
+      coverUrl: 'https://i0.hdslb.com/bfs/music/cover.jpg',
+    })
+    const auStream = await bilibiliAdapter.resolveStream(auTrack as JukeboxTrack, mockCtx)
+    expect(auStream.format).toBe('m4a')
+    expect(
+      seenUrls.some((url) => url.includes('/audio/music-service-c/web/song/info?sid=123456')),
+    ).toBe(true)
+    expect(seenUrls.some((url) => url.includes('/audio/music-service-c/web/url?sid=123456'))).toBe(
+      true,
+    )
+
+    const dashStream = await bilibiliAdapter.resolveStream(
+      {
+        source: MusicSourceKind.BILIBILI,
+        songId: 'BV1xx411c7mD',
+        title: 'BV Song',
+        artist: 'UP',
+        album: '',
+        durationMs: 180_000,
+        coverUrl: '',
+      },
+      mockCtx,
+    )
+    expect(dashStream.format).toBe('m4s')
+
+    // 2. Local source adapter resolves .m4a / .m4s / .aac / .opus formats
+    const musicDir = path.join(workspaceRoot, 'data/music')
+    await mkdir(musicDir, { recursive: true })
+    await writeFile(path.join(musicDir, 'Artist - Song.m4a'), Buffer.from('ftyp'))
+    await writeFile(path.join(musicDir, 'Dash - Track.m4s'), Buffer.from('ftyp'))
+    await writeFile(path.join(musicDir, 'Voice - Clip.opus'), Buffer.from('OggS'))
+
+    const localAdapter = createLocalSourceAdapter()
+    const m4aTrack = await localAdapter.resolveTrack('Artist - Song.m4a', mockCtx)
+    const m4sTrack = await localAdapter.resolveTrack('Dash - Track.m4s', mockCtx)
+    const opusTrack = await localAdapter.resolveTrack('Voice - Clip.opus', mockCtx)
+    expect((await localAdapter.resolveStream(m4aTrack as JukeboxTrack, mockCtx)).format).toBe('m4a')
+    expect((await localAdapter.resolveStream(m4sTrack as JukeboxTrack, mockCtx)).format).toBe('m4s')
+    expect((await localAdapter.resolveStream(opusTrack as JukeboxTrack, mockCtx)).format).toBe(
+      'opus',
+    )
+
+    // 3. Playlist capacity limits (maxPlaylists & maxPlaylistItems)
+    const { kernel } = await mountTestHarness({
+      rootDir: workspaceRoot,
+      jukeboxConfig: {
+        enabledSources: [MusicSourceKind.NETEASE],
+        defaultSource: MusicSourceKind.NETEASE,
+        idleEnabled: false,
+        userCooldownSec: 0,
+        maxPlaylists: 1,
+        maxPlaylistItems: 2,
+      },
+    })
+    activeKernel = kernel
+
+    const pl1 = await kernel.root.jukebox.createPlaylist({ name: '唯一歌单', enabled: false })
+    await expect(
+      kernel.root.jukebox.createPlaylist({ name: '超出上限歌单', enabled: false }),
+    ).rejects.toMatchObject({ code: JukeboxErrorCode.PLAYLIST_LIMIT_EXCEEDED })
+
+    await kernel.root.jukebox.addPlaylistItem(pl1.id, '稻香')
+    await kernel.root.jukebox.addPlaylistItem(pl1.id, '晴天')
+    await expect(kernel.root.jukebox.addPlaylistItem(pl1.id, '七里香')).rejects.toMatchObject({
+      code: JukeboxErrorCode.PLAYLIST_LIMIT_EXCEEDED,
+    })
   })
 })

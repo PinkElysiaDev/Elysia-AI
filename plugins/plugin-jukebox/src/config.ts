@@ -98,6 +98,24 @@ export const DEFAULT_SEARCH_LIMIT = 10
 /** Maximum search result limit accepted by `search()`. */
 export const MAX_SEARCH_LIMIT = 50
 
+/** Minimum configurable total playlist count cap (`1`). */
+export const MIN_MAX_PLAYLISTS = 1
+
+/** Maximum configurable total playlist count cap (`500`). */
+export const MAX_PLAYLISTS_LIMIT = 500
+
+/** Default maximum persisted playlist count (`50`). */
+export const DEFAULT_MAX_PLAYLISTS = 50
+
+/** Minimum configurable per-playlist track item cap (`1`). */
+export const MIN_MAX_PLAYLIST_ITEMS = 1
+
+/** Maximum configurable per-playlist track item cap (`5000`). */
+export const MAX_PLAYLIST_ITEMS_LIMIT = 5_000
+
+/** Default maximum track items per playlist (`500`). */
+export const DEFAULT_MAX_PLAYLIST_ITEMS = 500
+
 /** Masked secret placeholder returned by RPC and control-plane inspection APIs. */
 export const MASKED_SECRET_VALUE = '***' as const
 
@@ -221,6 +239,7 @@ export const JukeboxErrorCode = {
   TRACK_NOT_FOUND: 'RUNTIME_JUKEBOX_TRACK_NOT_FOUND',
   BLOCKED: 'RUNTIME_JUKEBOX_BLOCKED',
   QUEUE_FULL: 'RUNTIME_JUKEBOX_QUEUE_FULL',
+  PLAYLIST_LIMIT_EXCEEDED: 'RUNTIME_JUKEBOX_PLAYLIST_LIMIT_EXCEEDED',
   USER_LIMIT_EXCEEDED: 'RUNTIME_JUKEBOX_USER_LIMIT_EXCEEDED',
   COOLDOWN_ACTIVE: 'RUNTIME_JUKEBOX_COOLDOWN_ACTIVE',
   DURATION_EXCEEDED: 'RUNTIME_JUKEBOX_DURATION_EXCEEDED',
@@ -319,6 +338,18 @@ export const JukeboxPluginConfig = z.object({
     .min(MIN_VOTE_SKIP_THRESHOLD)
     .max(MAX_VOTE_SKIP_THRESHOLD)
     .default(DEFAULT_VOTE_SKIP_THRESHOLD),
+  maxPlaylists: z
+    .number()
+    .int()
+    .min(MIN_MAX_PLAYLISTS)
+    .max(MAX_PLAYLISTS_LIMIT)
+    .default(DEFAULT_MAX_PLAYLISTS),
+  maxPlaylistItems: z
+    .number()
+    .int()
+    .min(MIN_MAX_PLAYLIST_ITEMS)
+    .max(MAX_PLAYLIST_ITEMS_LIMIT)
+    .default(DEFAULT_MAX_PLAYLIST_ITEMS),
   idleEnabled: z.boolean().default(true),
   nowPlayingFile: z.string().min(1).default(DEFAULT_NOW_PLAYING_FILE),
   localMusicDir: z.string().min(1).default(DEFAULT_LOCAL_MUSIC_DIR),
@@ -593,7 +624,7 @@ export interface AudioPlayRequestLike {
   readonly channel: 'music' | 'voice' | 'tts'
   readonly url?: string
   readonly audioBase64?: string
-  readonly format?: 'mp3' | 'wav' | 'ogg' | 'flac' | 'pcm'
+  readonly format?: 'mp3' | 'wav' | 'ogg' | 'flac' | 'pcm' | 'm4a' | 'm4s' | 'mp4' | 'aac' | 'opus'
   readonly title?: string
   readonly headers?: Readonly<Record<string, string>>
   readonly positionMs?: number
@@ -723,6 +754,7 @@ const DEFAULT_HTTP_STATUS_BY_CODE: Readonly<Record<JukeboxErrorCode, number>> = 
   [JukeboxErrorCode.TRACK_NOT_FOUND]: HTTP_STATUS_NOT_FOUND,
   [JukeboxErrorCode.BLOCKED]: HTTP_STATUS_FORBIDDEN,
   [JukeboxErrorCode.QUEUE_FULL]: HTTP_STATUS_CONFLICT,
+  [JukeboxErrorCode.PLAYLIST_LIMIT_EXCEEDED]: HTTP_STATUS_CONFLICT,
   [JukeboxErrorCode.USER_LIMIT_EXCEEDED]: HTTP_STATUS_TOO_MANY_REQUESTS,
   [JukeboxErrorCode.COOLDOWN_ACTIVE]: HTTP_STATUS_TOO_MANY_REQUESTS,
   [JukeboxErrorCode.DURATION_EXCEEDED]: HTTP_STATUS_BAD_REQUEST,
@@ -741,6 +773,7 @@ const DEFAULT_RETRYABLE_BY_CODE: Readonly<Record<JukeboxErrorCode, boolean>> = {
   [JukeboxErrorCode.TRACK_NOT_FOUND]: false,
   [JukeboxErrorCode.BLOCKED]: false,
   [JukeboxErrorCode.QUEUE_FULL]: false,
+  [JukeboxErrorCode.PLAYLIST_LIMIT_EXCEEDED]: false,
   [JukeboxErrorCode.USER_LIMIT_EXCEEDED]: false,
   [JukeboxErrorCode.COOLDOWN_ACTIVE]: true,
   [JukeboxErrorCode.DURATION_EXCEEDED]: false,

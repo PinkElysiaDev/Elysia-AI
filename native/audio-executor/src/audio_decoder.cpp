@@ -4,7 +4,26 @@
 #include <miniaudio.h>
 #endif
 
+#if defined(_WIN32) && defined(ELYSIA_HAS_OS_AAC_DECODER)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <mfapi.h>
+#include <mferror.h>
+#include <mfidl.h>
+#include <mfreadwrite.h>
+#include <objbase.h>
+#include <shlwapi.h>
+#elif defined(__APPLE__) && defined(ELYSIA_HAS_OS_AAC_DECODER)
+#include <AudioToolbox/AudioToolbox.h>
+#endif
+
 #include <algorithm>
+#include <array>
 #include <cctype>
 #include <cmath>
 #include <cstring>
@@ -48,9 +67,533 @@ constexpr std::uint32_t SHIFT_8 = 8;
 constexpr std::uint32_t SHIFT_16 = 16;
 constexpr std::uint32_t SHIFT_24 = 24;
 constexpr std::uint64_t MILLIS_PER_SECOND = 1000;
+constexpr std::size_t HEADER_PEEK_BYTES = 16;
+constexpr std::size_t ISO_BMFF_FTYP_OFFSET = 4;
+constexpr std::size_t MIN_ISO_BMFF_BYTES = 12;
+constexpr std::size_t MIN_ADTS_BYTES = 7;
+constexpr std::uint8_t ADTS_SYNC_FIRST_BYTE = 0xFFU;
+constexpr std::uint8_t ADTS_SYNC_SECOND_MASK = 0xF6U;
+constexpr std::uint8_t ADTS_SYNC_SECOND_VALUE = 0xF0U;
+constexpr std::uint16_t MAX_OS_DECODER_CHANNELS = 8;
 #ifdef ELYSIA_HAS_MINIAUDIO
 constexpr ma_uint64 DECODE_CHUNK_FRAMES = 4096;
 constexpr std::size_t MAX_INITIAL_RESERVE_FRAMES = static_cast<std::size_t>(MIX_SAMPLE_RATE_HZ) * 60;
+#endif
+#if defined(__APPLE__) && defined(ELYSIA_HAS_OS_AAC_DECODER)
+constexpr UInt32 APPLE_DECODE_CHUNK_FRAMES = 4096;
+#endif
+
+enum class OsAudioContainerKind {
+  None,
+  Mp4M4a,
+  AdtsAac,
+};
+
+AudioDecodeResult resampleToCanonicalStereo(const std::vector<float>& sourceStereo,
+                                            std::uint32_t sourceSampleRateHz);
+bool hasFourCc(const std::uint8_t* ptr, const char tag[FOURCC_BYTES]) noexcept;
+
+OsAudioContainerKind resolveOsContainerFromHint(std::string_view normalizedHint) noexcept {
+  if (normalizedHint == "m4a" || normalizedHint == "m4s" || normalizedHint == "mp4") {
+    return OsAudioContainerKind::Mp4M4a;
+  }
+  if (normalizedHint == "aac" || normalizedHint == "adts") {
+    return OsAudioContainerKind::AdtsAac;
+  }
+  return OsAudioContainerKind::None;
+}
+
+OsAudioContainerKind sniffOsAudioContainer(std::span<const std::uint8_t> headerBytes) noexcept {
+  if (headerBytes.size() >= MIN_ISO_BMFF_BYTES &&
+      hasFourCc(headerBytes.data() + ISO_BMFF_FTYP_OFFSET, "ftyp")) {
+    return OsAudioContainerKind::Mp4M4a;
+  }
+  // ADTS syncword is 12 bits of 1s followed by layer bits == 00 (MP3 has layer != 00).
+  if (headerBytes.size() >= MIN_ADTS_BYTES && headerBytes[0] == ADTS_SYNC_FIRST_BYTE &&
+      (headerBytes[1] & ADTS_SYNC_SECOND_MASK) == ADTS_SYNC_SECOND_VALUE) {
+    return OsAudioContainerKind::AdtsAac;
+  }
+  return OsAudioContainerKind::None;
+}
+
+OsAudioContainerKind resolveOsAudioContainerKind(
+    std::string_view normalizedHint, std::span<const std::uint8_t> headerBytes) noexcept {
+  const auto fromHint = resolveOsContainerFromHint(normalizedHint);
+  if (fromHint != OsAudioContainerKind::None) {
+    return fromHint;
+  }
+  if (!normalizedHint.empty()) {
+    return OsAudioContainerKind::None;
+  }
+  return sniffOsAudioContainer(headerBytes);
+}
+
+std::size_t peekFileHeaderBytes(const std::filesystem::path& filePath,
+                                std::array<std::uint8_t, HEADER_PEEK_BYTES>& outHeader) {
+  std::ifstream stream(filePath, std::ios::binary);
+  if (!stream.is_open()) {
+    return 0;
+  }
+  stream.read(reinterpret_cast<char*>(outHeader.data()),
+              static_cast<std::streamsize>(outHeader.size()));
+  return static_cast<std::size_t>(std::max<std::streamsize>(0, stream.gcount()));
+}
+
+#if defined(_WIN32) && defined(ELYSIA_HAS_OS_AAC_DECODER)
+template <typename T>
+class ComPtr {
+ public:
+  ComPtr() = default;
+  ~ComPtr() { reset(); }
+  ComPtr(const ComPtr&) = delete;
+  ComPtr& operator=(const ComPtr&) = delete;
+  ComPtr(ComPtr&& other) noexcept : ptr_(other.ptr_) { other.ptr_ = nullptr; }
+  ComPtr& operator=(ComPtr&& other) noexcept {
+    if (this != &other) {
+      reset();
+      ptr_ = other.ptr_;
+      other.ptr_ = nullptr;
+    }
+    return *this;
+  }
+
+  T* get() const noexcept { return ptr_; }
+  T* operator->() const noexcept { return ptr_; }
+  explicit operator bool() const noexcept { return ptr_ != nullptr; }
+  T** put() noexcept {
+    reset();
+    return &ptr_;
+  }
+  void attach(T* raw) noexcept {
+    reset();
+    ptr_ = raw;
+  }
+  void reset() noexcept {
+    if (ptr_ != nullptr) {
+      ptr_->Release();
+      ptr_ = nullptr;
+    }
+  }
+
+ private:
+  T* ptr_ = nullptr;
+};
+
+struct ScopedComAndMf {
+  bool shouldUninitCom = false;
+  bool isMfStarted = false;
+
+  bool init(std::string& errorOut) {
+    const HRESULT comHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    if (comHr == S_OK || comHr == S_FALSE) {
+      shouldUninitCom = true;
+    } else if (comHr != RPC_E_CHANGED_MODE) {
+      errorOut = "Windows COM initialization failed for Media Foundation audio decoder";
+      return false;
+    }
+    const HRESULT mfHr = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET);
+    if (FAILED(mfHr)) {
+      errorOut = "Windows Media Foundation startup failed";
+      return false;
+    }
+    isMfStarted = true;
+    return true;
+  }
+
+  ~ScopedComAndMf() {
+    if (isMfStarted) {
+      MFShutdown();
+    }
+    if (shouldUninitCom) {
+      CoUninitialize();
+    }
+  }
+};
+
+struct MfDecodedFormat {
+  std::uint32_t sampleRateHz = 0;
+  std::uint16_t channels = 0;
+  bool isFloat32 = true;
+};
+
+bool applyMfByteStreamContainerHints(IMFByteStream* byteStream,
+                                     OsAudioContainerKind containerKind) {
+  ComPtr<IMFAttributes> attrs;
+  if (FAILED(byteStream->QueryInterface(IID_PPV_ARGS(attrs.put()))) || !attrs) {
+    return false;
+  }
+  const wchar_t* mime =
+      containerKind == OsAudioContainerKind::AdtsAac ? L"audio/aac" : L"audio/mp4";
+  const wchar_t* originName =
+      containerKind == OsAudioContainerKind::AdtsAac ? L"track.aac" : L"track.m4a";
+  attrs->SetString(MF_BYTESTREAM_CONTENT_TYPE, mime);
+  attrs->SetString(MF_BYTESTREAM_ORIGIN_NAME, originName);
+  return true;
+}
+
+bool readMfCurrentAudioFormat(IMFSourceReader* reader,
+                              MfDecodedFormat& formatOut,
+                              std::string& errorOut) {
+  ComPtr<IMFMediaType> actualType;
+  if (FAILED(reader->GetCurrentMediaType(
+          static_cast<DWORD>(MF_SOURCE_READER_FIRST_AUDIO_STREAM), actualType.put())) ||
+      !actualType) {
+    errorOut = "Unable to inspect Media Foundation decoded audio format";
+    return false;
+  }
+
+  GUID subtype{};
+  UINT32 sampleRate = 0;
+  UINT32 channels = 0;
+  if (FAILED(actualType->GetGUID(MF_MT_SUBTYPE, &subtype)) ||
+      FAILED(actualType->GetUINT32(MF_MT_AUDIO_SAMPLES_PER_SECOND, &sampleRate)) ||
+      FAILED(actualType->GetUINT32(MF_MT_AUDIO_NUM_CHANNELS, &channels))) {
+    errorOut = "Media Foundation output type missing sample rate or channel count";
+    return false;
+  }
+  if (sampleRate < MIN_SAMPLE_RATE_HZ || sampleRate > MAX_SAMPLE_RATE_HZ || channels == 0 ||
+      channels > MAX_OS_DECODER_CHANNELS) {
+    errorOut = "Media Foundation decoded audio sample rate or channel count is unsupported";
+    return false;
+  }
+  if (subtype == MFAudioFormat_Float) {
+    formatOut = {sampleRate, static_cast<std::uint16_t>(channels), true};
+    return true;
+  }
+  if (subtype == MFAudioFormat_PCM) {
+    UINT32 bitsPerSample = BITS_16;
+    actualType->GetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, &bitsPerSample);
+    if (bitsPerSample != BITS_16) {
+      errorOut = "Unsupported Media Foundation PCM bit depth";
+      return false;
+    }
+    formatOut = {sampleRate, static_cast<std::uint16_t>(channels), false};
+    return true;
+  }
+  errorOut = "Unsupported Media Foundation output subtype";
+  return false;
+}
+
+bool configureMfSourceReaderOutput(IMFSourceReader* reader,
+                                   MfDecodedFormat& formatOut,
+                                   std::string& errorOut) {
+  reader->SetStreamSelection(static_cast<DWORD>(MF_SOURCE_READER_ALL_STREAMS), FALSE);
+  if (FAILED(reader->SetStreamSelection(
+          static_cast<DWORD>(MF_SOURCE_READER_FIRST_AUDIO_STREAM), TRUE))) {
+    errorOut = "Media container contains no selectable audio stream";
+    return false;
+  }
+
+  const std::array<GUID, 2> preferredSubtypes{MFAudioFormat_Float, MFAudioFormat_PCM};
+  bool isOutputConfigured = false;
+  for (const GUID& subtype : preferredSubtypes) {
+    ComPtr<IMFMediaType> partialType;
+    if (FAILED(MFCreateMediaType(partialType.put())) || !partialType) {
+      continue;
+    }
+    partialType->SetGUID(MF_MT_MAJOR_TYPE, MFMediaType_Audio);
+    partialType->SetGUID(MF_MT_SUBTYPE, subtype);
+    if (subtype == MFAudioFormat_PCM) {
+      partialType->SetUINT32(MF_MT_AUDIO_BITS_PER_SAMPLE, BITS_16);
+    }
+    if (SUCCEEDED(reader->SetCurrentMediaType(
+            static_cast<DWORD>(MF_SOURCE_READER_FIRST_AUDIO_STREAM), nullptr,
+            partialType.get()))) {
+      isOutputConfigured = true;
+      break;
+    }
+  }
+  if (!isOutputConfigured) {
+    errorOut = "Media Foundation could not configure PCM/Float audio decoding for this stream";
+    return false;
+  }
+  return readMfCurrentAudioFormat(reader, formatOut, errorOut);
+}
+
+bool appendMfBufferFrames(const std::uint8_t* rawBytes,
+                          std::size_t byteLength,
+                          const MfDecodedFormat& fmt,
+                          std::size_t maxSourceFrames,
+                          std::vector<float>& stereoOut,
+                          std::string& errorOut) {
+  const std::size_t sampleBytes = fmt.isFloat32 ? BYTES_PER_PCM32_SAMPLE : BYTES_PER_PCM16_SAMPLE;
+  const std::size_t frameStride = sampleBytes * fmt.channels;
+  if (frameStride == 0) {
+    return true;
+  }
+  const std::size_t chunkFrames = byteLength / frameStride;
+  const std::size_t existingFrames = stereoOut.size() / MIX_CHANNEL_COUNT;
+  if (chunkFrames > maxSourceFrames || existingFrames > maxSourceFrames - chunkFrames) {
+    errorOut = "Decoded audio exceeds maximum permitted duration";
+    return false;
+  }
+
+  const std::size_t baseOffset = stereoOut.size();
+  stereoOut.resize(baseOffset + (chunkFrames * MIX_CHANNEL_COUNT));
+  for (std::size_t frameIdx = 0; frameIdx < chunkFrames; ++frameIdx) {
+    const std::uint8_t* framePtr = rawBytes + (frameIdx * frameStride);
+    float left = 0.0f;
+    float right = 0.0f;
+    if (fmt.isFloat32) {
+      std::memcpy(&left, framePtr, sizeof(float));
+      left = std::isfinite(left) ? std::clamp(left, -1.0f, 1.0f) : 0.0f;
+      if (fmt.channels >= STEREO_CHANNELS) {
+        std::memcpy(&right, framePtr + sizeof(float), sizeof(float));
+        right = std::isfinite(right) ? std::clamp(right, -1.0f, 1.0f) : 0.0f;
+      } else {
+        right = left;
+      }
+    } else {
+      std::int16_t rawL = 0;
+      std::memcpy(&rawL, framePtr, sizeof(std::int16_t));
+      left = std::clamp(static_cast<float>(rawL) / PCM16_SCALE, -1.0f, 1.0f);
+      if (fmt.channels >= STEREO_CHANNELS) {
+        std::int16_t rawR = 0;
+        std::memcpy(&rawR, framePtr + sizeof(std::int16_t), sizeof(std::int16_t));
+        right = std::clamp(static_cast<float>(rawR) / PCM16_SCALE, -1.0f, 1.0f);
+      } else {
+        right = left;
+      }
+    }
+    stereoOut[baseOffset + (frameIdx * MIX_CHANNEL_COUNT)] = left;
+    stereoOut[baseOffset + (frameIdx * MIX_CHANNEL_COUNT) + 1] = right;
+  }
+  return true;
+}
+
+AudioDecodeResult decodeFromMediaFoundationByteStream(IMFByteStream* byteStream,
+                                                      OsAudioContainerKind containerKind) {
+  applyMfByteStreamContainerHints(byteStream, containerKind);
+
+  ComPtr<IMFSourceReader> reader;
+  const HRESULT readerHr = MFCreateSourceReaderFromByteStream(byteStream, nullptr, reader.put());
+  if (FAILED(readerHr) || !reader) {
+    return {std::nullopt, "Windows Media Foundation failed to open AAC/MP4/M4S audio container"};
+  }
+
+  MfDecodedFormat fmt{};
+  std::string formatError;
+  if (!configureMfSourceReaderOutput(reader.get(), fmt, formatError)) {
+    return {std::nullopt, std::move(formatError)};
+  }
+
+  const double rateScale =
+      static_cast<double>(fmt.sampleRateHz) / static_cast<double>(MIX_SAMPLE_RATE_HZ);
+  const auto maxSourceFrames = static_cast<std::size_t>(
+      std::ceil(static_cast<double>(MAX_DECODED_TRACK_FRAMES) * std::max(1.0, rateScale)));
+
+  std::vector<float> stereoSamples;
+  while (true) {
+    DWORD streamFlags = 0;
+    ComPtr<IMFSample> sample;
+    const HRESULT readHr = reader->ReadSample(
+        static_cast<DWORD>(MF_SOURCE_READER_FIRST_AUDIO_STREAM), 0, nullptr, &streamFlags,
+        nullptr, sample.put());
+    if (FAILED(readHr)) {
+      return {std::nullopt, "Windows Media Foundation failed while decoding audio samples"};
+    }
+    if ((streamFlags & MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED) != 0) {
+      if (!readMfCurrentAudioFormat(reader.get(), fmt, formatError)) {
+        return {std::nullopt, std::move(formatError)};
+      }
+    }
+    if ((streamFlags & MF_SOURCE_READERF_ENDOFSTREAM) != 0) {
+      break;
+    }
+    if (!sample) {
+      continue;
+    }
+
+    ComPtr<IMFMediaBuffer> buffer;
+    if (FAILED(sample->ConvertToContiguousBuffer(buffer.put())) || !buffer) {
+      return {std::nullopt, "Windows Media Foundation failed to extract decoded audio buffer"};
+    }
+
+    BYTE* rawPtr = nullptr;
+    DWORD byteLen = 0;
+    if (FAILED(buffer->Lock(&rawPtr, nullptr, &byteLen)) || rawPtr == nullptr) {
+      return {std::nullopt, "Windows Media Foundation failed to lock decoded audio buffer"};
+    }
+    std::string appendError;
+    const bool isAppended =
+        appendMfBufferFrames(rawPtr, byteLen, fmt, maxSourceFrames, stereoSamples, appendError);
+    buffer->Unlock();
+    if (!isAppended) {
+      return {std::nullopt, std::move(appendError)};
+    }
+  }
+
+  if (stereoSamples.empty()) {
+    return {std::nullopt, "AAC/MP4 audio payload contains zero decodable frames"};
+  }
+  return resampleToCanonicalStereo(stereoSamples, fmt.sampleRateHz);
+}
+
+AudioDecodeResult decodeOsAacPayload(std::span<const std::uint8_t> payloadBytes,
+                                     OsAudioContainerKind containerKind) {
+  ScopedComAndMf mfScope;
+  std::string initError;
+  if (!mfScope.init(initError)) {
+    return {std::nullopt, std::move(initError)};
+  }
+
+  ComPtr<IStream> memStream;
+  memStream.attach(
+      SHCreateMemStream(payloadBytes.data(), static_cast<UINT>(payloadBytes.size())));
+  if (!memStream) {
+    return {std::nullopt, "Failed to create in-memory stream for AAC/MP4 audio payload"};
+  }
+
+  ComPtr<IMFByteStream> byteStream;
+  if (FAILED(MFCreateMFByteStreamOnStream(memStream.get(), byteStream.put())) || !byteStream) {
+    return {std::nullopt, "Failed to wrap in-memory AAC/MP4 payload as Media Foundation stream"};
+  }
+  return decodeFromMediaFoundationByteStream(byteStream.get(), containerKind);
+}
+
+AudioDecodeResult decodeOsAacFile(const std::filesystem::path& validatedPath,
+                                  OsAudioContainerKind containerKind) {
+  ScopedComAndMf mfScope;
+  std::string initError;
+  if (!mfScope.init(initError)) {
+    return {std::nullopt, std::move(initError)};
+  }
+
+  ComPtr<IMFByteStream> byteStream;
+  const HRESULT openHr = MFCreateFile(MF_ACCESSMODE_READ, MF_OPENMODE_FAIL_IF_NOT_EXIST,
+                                      MF_FILEFLAGS_NONE, validatedPath.c_str(), byteStream.put());
+  if (FAILED(openHr) || !byteStream) {
+    return {std::nullopt, "Windows Media Foundation failed to open local audio file"};
+  }
+  return decodeFromMediaFoundationByteStream(byteStream.get(), containerKind);
+}
+#elif defined(__APPLE__) && defined(ELYSIA_HAS_OS_AAC_DECODER)
+struct AppleMemoryAudioContext {
+  std::span<const std::uint8_t> bytes;
+};
+
+OSStatus appleReadAudioCallback(void* clientData,
+                                SInt64 inPosition,
+                                UInt32 requestCount,
+                                void* buffer,
+                                UInt32* actualCount) {
+  const auto* ctx = static_cast<const AppleMemoryAudioContext*>(clientData);
+  if (inPosition < 0 || static_cast<std::size_t>(inPosition) >= ctx->bytes.size()) {
+    *actualCount = 0;
+    return noErr;
+  }
+  const std::size_t start = static_cast<std::size_t>(inPosition);
+  const std::size_t available = ctx->bytes.size() - start;
+  const std::size_t toCopy = std::min<std::size_t>(requestCount, available);
+  std::memcpy(buffer, ctx->bytes.data() + start, toCopy);
+  *actualCount = static_cast<UInt32>(toCopy);
+  return noErr;
+}
+
+SInt64 appleGetAudioSizeCallback(void* clientData) {
+  const auto* ctx = static_cast<const AppleMemoryAudioContext*>(clientData);
+  return static_cast<SInt64>(ctx->bytes.size());
+}
+
+AudioDecodeResult decodeOsAacPayload(std::span<const std::uint8_t> payloadBytes,
+                                     OsAudioContainerKind containerKind) {
+  AppleMemoryAudioContext memCtx{payloadBytes};
+  AudioFileID audioFileId = nullptr;
+  const AudioFileTypeID typeHint = containerKind == OsAudioContainerKind::AdtsAac
+                                       ? kAudioFileAAC_ADTSType
+                                       : kAudioFileM4AType;
+  if (AudioFileOpenWithCallbacks(&memCtx, appleReadAudioCallback, nullptr,
+                                 appleGetAudioSizeCallback, nullptr, typeHint,
+                                 &audioFileId) != noErr ||
+      audioFileId == nullptr) {
+    return {std::nullopt, "macOS AudioToolbox failed to open AAC/MP4/M4S audio container"};
+  }
+
+  ExtAudioFileRef extFile = nullptr;
+  const OSStatus wrapStatus = ExtAudioFileWrapAudioFileID(audioFileId, false, &extFile);
+  if (wrapStatus != noErr || extFile == nullptr) {
+    AudioFileClose(audioFileId);
+    return {std::nullopt, "macOS AudioToolbox failed to wrap AAC/MP4 audio stream"};
+  }
+
+  AudioStreamBasicDescription clientFormat{};
+  clientFormat.mSampleRate = static_cast<Float64>(MIX_SAMPLE_RATE_HZ);
+  clientFormat.mFormatID = kAudioFormatLinearPCM;
+  clientFormat.mFormatFlags = kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked;
+  clientFormat.mBitsPerChannel = BITS_32;
+  clientFormat.mChannelsPerFrame = MIX_CHANNEL_COUNT;
+  clientFormat.mBytesPerFrame = MIX_CHANNEL_COUNT * sizeof(float);
+  clientFormat.mFramesPerPacket = 1;
+  clientFormat.mBytesPerPacket = clientFormat.mBytesPerFrame;
+
+  if (ExtAudioFileSetProperty(extFile, kExtAudioFileProperty_ClientDataFormat,
+                              sizeof(clientFormat), &clientFormat) != noErr) {
+    ExtAudioFileDispose(extFile);
+    AudioFileClose(audioFileId);
+    return {std::nullopt, "macOS AudioToolbox failed to configure canonical 48kHz stereo output"};
+  }
+
+  std::vector<float> outputSamples;
+  std::vector<float> chunkBuffer(static_cast<std::size_t>(APPLE_DECODE_CHUNK_FRAMES) *
+                                 MIX_CHANNEL_COUNT);
+  std::size_t totalFrames = 0;
+
+  while (true) {
+    AudioBufferList bufferList{};
+    bufferList.mNumberBuffers = 1;
+    bufferList.mBuffers[0].mNumberChannels = MIX_CHANNEL_COUNT;
+    bufferList.mBuffers[0].mDataByteSize = static_cast<UInt32>(chunkBuffer.size() * sizeof(float));
+    bufferList.mBuffers[0].mData = chunkBuffer.data();
+
+    UInt32 frameCount = APPLE_DECODE_CHUNK_FRAMES;
+    if (ExtAudioFileRead(extFile, &frameCount, &bufferList) != noErr) {
+      ExtAudioFileDispose(extFile);
+      AudioFileClose(audioFileId);
+      return {std::nullopt, "macOS AudioToolbox failed while decoding audio frames"};
+    }
+    if (frameCount == 0) {
+      break;
+    }
+
+    const auto chunkFrames = static_cast<std::size_t>(frameCount);
+    if (chunkFrames > MAX_DECODED_TRACK_FRAMES ||
+        totalFrames > MAX_DECODED_TRACK_FRAMES - chunkFrames) {
+      ExtAudioFileDispose(extFile);
+      AudioFileClose(audioFileId);
+      return {std::nullopt, "Decoded audio exceeds maximum permitted duration"};
+    }
+
+    const std::size_t sampleCount = chunkFrames * MIX_CHANNEL_COUNT;
+    const std::size_t baseOffset = outputSamples.size();
+    outputSamples.resize(baseOffset + sampleCount);
+    for (std::size_t idx = 0; idx < sampleCount; ++idx) {
+      const float sample = chunkBuffer[idx];
+      outputSamples[baseOffset + idx] =
+          std::isfinite(sample) ? std::clamp(sample, -1.0f, 1.0f) : 0.0f;
+    }
+    totalFrames += chunkFrames;
+  }
+
+  ExtAudioFileDispose(extFile);
+  AudioFileClose(audioFileId);
+
+  if (totalFrames == 0) {
+    return {std::nullopt, "AAC/MP4 audio payload contains zero decodable frames"};
+  }
+  const std::uint64_t durationMs =
+      (static_cast<std::uint64_t>(totalFrames) * MILLIS_PER_SECOND) / MIX_SAMPLE_RATE_HZ;
+  return {DecodedAudioBuffer{std::move(outputSamples), MIX_SAMPLE_RATE_HZ, durationMs}, {}};
+}
+
+AudioDecodeResult decodeOsAacFile(const std::filesystem::path& validatedPath,
+                                  OsAudioContainerKind containerKind) {
+  std::string ioError;
+  const auto fileBytes = readBoundedAudioFile(validatedPath, ioError);
+  if (!fileBytes.has_value()) {
+    return {std::nullopt, std::move(ioError)};
+  }
+  return decodeOsAacPayload(*fileBytes, containerKind);
+}
 #endif
 
 std::string normalizeFormatHint(std::string_view rawHint) {
@@ -380,11 +923,21 @@ AudioDecodeResult decodeAudioPayload(std::span<const std::uint8_t> payloadBytes,
     return decodeRawPcm16Bytes(payloadBytes, pcmSampleRateHz, pcmChannels);
   }
 
+  const auto osContainer = resolveOsAudioContainerKind(normalizedHint, payloadBytes);
+  if (osContainer != OsAudioContainerKind::None) {
+#ifdef ELYSIA_HAS_OS_AAC_DECODER
+    return decodeOsAacPayload(payloadBytes, osContainer);
+#else
+    return {std::nullopt,
+            "Audio format requires an OS AAC/MP4 decoder or configured ffmpegPath transcoding"};
+#endif
+  }
+
 #ifdef ELYSIA_HAS_MINIAUDIO
   const auto encodingFormat = resolveMiniaudioEncodingFormat(normalizedHint);
   if (!encodingFormat.has_value()) {
     return {std::nullopt, "Unsupported audio format '" + std::string(formatHint) +
-                              "' (supported: wav, mp3, flac, ogg, pcm)"};
+                              "' (supported: wav, mp3, flac, ogg, m4a, m4s, mp4, aac, pcm)"};
   }
 
   ma_decoder_config config =
@@ -434,13 +987,30 @@ AudioDecodeResult decodeAudioFile(const std::filesystem::path& validatedPath,
     return decodeRawPcm16Bytes(*fileBytes, pcmSampleRateHz, pcmChannels);
   }
 
+  std::array<std::uint8_t, HEADER_PEEK_BYTES> headerBuf{};
+  const std::size_t headerRead = peekFileHeaderBytes(validatedPath, headerBuf);
+  const std::span<const std::uint8_t> headerSpan(headerBuf.data(), headerRead);
+  const auto osContainer =
+      resolveOsAudioContainerKind(extHint, headerSpan) != OsAudioContainerKind::None
+          ? resolveOsAudioContainerKind(extHint, headerSpan)
+          : (normalizedHint.empty() ? sniffOsAudioContainer(headerSpan)
+                                    : OsAudioContainerKind::None);
+  if (osContainer != OsAudioContainerKind::None) {
+#ifdef ELYSIA_HAS_OS_AAC_DECODER
+    return decodeOsAacFile(validatedPath, osContainer);
+#else
+    return {std::nullopt,
+            "Audio format requires an OS AAC/MP4 decoder or configured ffmpegPath transcoding"};
+#endif
+  }
+
 #ifdef ELYSIA_HAS_MINIAUDIO
   ma_encoding_format encodingFormat = ma_encoding_format_unknown;
   if (!normalizedHint.empty()) {
     const auto resolved = resolveMiniaudioEncodingFormat(normalizedHint);
     if (!resolved.has_value()) {
       return {std::nullopt, "Unsupported audio format '" + std::string(formatHint) +
-                                "' (supported: wav, mp3, flac, ogg, pcm)"};
+                                "' (supported: wav, mp3, flac, ogg, m4a, m4s, mp4, aac, pcm)"};
     }
     encodingFormat = *resolved;
   }

@@ -31,6 +31,10 @@ import {
 /** Canonical initial migration version creating all 5 `jukebox__*` tables. */
 export const JUKEBOX_INIT_MIGRATION_VERSION = '0001_init_jukebox' as const
 
+/** Forward-only migration enforcing unique `(playlist_id, position)` on `jukebox__playlist_items`. */
+export const JUKEBOX_PLAYLIST_UNIQUE_POS_MIGRATION_VERSION =
+  '0002_jukebox_playlist_items_unique_pos' as const
+
 /** Canonical plugin migration scope recorded in `schema_migrations.scope`. */
 export const JUKEBOX_MIGRATION_SCOPE = `plugin:${JUKEBOX_PLUGIN_SHORT_NAME}` as const
 
@@ -45,6 +49,10 @@ export const JUKEBOX_TABLE_NAMES = Object.freeze([
 
 const JUKEBOX_INIT_MIGRATION_NAME =
   'Initialize jukebox queue, playlists, playlist_items, play_history, and blocks'
+const JUKEBOX_PLAYLIST_UNIQUE_POS_MIGRATION_NAME =
+  'Enforce unique (playlist_id, position) ordering on jukebox__playlist_items'
+const PLAYLIST_ITEMS_UNIQUE_POS_DDL = `CREATE UNIQUE INDEX IF NOT EXISTS idx_jukebox__playlist_items_unique_pos
+  ON jukebox__playlist_items(playlist_id, position)`
 const RESTART_INTERRUPT_REASON = 'restart'
 
 /**
@@ -329,9 +337,25 @@ export const JUKEBOX_INIT_MIGRATION: PluginMigrationDefinition = {
 }
 
 /**
+ * Forward-only migration (`0002_jukebox_playlist_items_unique_pos`) preventing duplicate
+ * positions under concurrent PostgreSQL `READ COMMITTED` inserts.
+ */
+export const JUKEBOX_PLAYLIST_UNIQUE_POS_MIGRATION: PluginMigrationDefinition = {
+  version: JUKEBOX_PLAYLIST_UNIQUE_POS_MIGRATION_VERSION,
+  name: JUKEBOX_PLAYLIST_UNIQUE_POS_MIGRATION_NAME,
+  checksumSource: PLAYLIST_ITEMS_UNIQUE_POS_DDL,
+  async up(context: PluginMigrationContext): Promise<void> {
+    await context.executeSql(PLAYLIST_ITEMS_UNIQUE_POS_DDL)
+  },
+}
+
+/**
  * Authoritative ordered migration list registered via `ctx.db.registerPluginMigrations('jukebox', ...)`.
  */
-export const JUKEBOX_MIGRATIONS: readonly PluginMigrationDefinition[] = [JUKEBOX_INIT_MIGRATION]
+export const JUKEBOX_MIGRATIONS: readonly PluginMigrationDefinition[] = [
+  JUKEBOX_INIT_MIGRATION,
+  JUKEBOX_PLAYLIST_UNIQUE_POS_MIGRATION,
+]
 
 /**
  * Narrow a core {@link Kysely} handle to the plugin-owned {@link JukeboxDatabaseSchema}.

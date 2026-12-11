@@ -61,6 +61,8 @@ const REASON_MAX_DURATION = 'maxDuration'
 const REASON_BLOCKED = 'blocked'
 const REASON_AUDIO_ERROR = 'audioError'
 const MAX_CONSECUTIVE_PLAY_FAILURES = 5
+const MAX_TRACKED_COOLDOWN_USERS = 1_000
+const MAX_SUPPRESSED_STOP_URLS = 64
 const PAID_CUT_IN_BASE_PRIORITY = 1_000
 const MAX_PAID_PRIORITY_BONUS = 100_000
 const GUARD_GOVERNOR_LEVEL = 1
@@ -283,7 +285,7 @@ export class JukeboxQueueEngine {
         state: JukeboxQueueItemState.PENDING,
       })
       this.nextPosition += 1
-      this.lastRequestAtByUser.set(params.userId, nowMs)
+      this.recordUserRequestTimestamp(params.userId, nowMs)
 
       this.pendingItems.push(createdItem)
       this.pendingItems.sort(compareQueueOrder)
@@ -1119,6 +1121,31 @@ export class JukeboxQueueEngine {
     return latestIndex
   }
 
+  private recordUserRequestTimestamp(userId: string, nowMs: number): void {
+    const cooldownMs = this.deps.config.userCooldownSec * MS_PER_SECOND
+    if (cooldownMs > 0) {
+      for (const [trackedUserId, timestamp] of this.lastRequestAtByUser) {
+        if (nowMs - timestamp >= cooldownMs) {
+          this.lastRequestAtByUser.delete(trackedUserId)
+        }
+      }
+    }
+    this.lastRequestAtByUser.delete(userId)
+    this.lastRequestAtByUser.set(userId, nowMs)
+    while (this.lastRequestAtByUser.size > MAX_TRACKED_COOLDOWN_USERS) {
+      const oldestUserId = this.lastRequestAtByUser.keys().next().value
+      if (oldestUserId === undefined) break
+      this.lastRequestAtByUser.delete(oldestUserId)
+    }
+  }
+
+  private recordSuppressedStopUrl(url: string): void {
+    this.suppressedStopUrls.push(url)
+    if (this.suppressedStopUrls.length > MAX_SUPPRESSED_STOP_URLS) {
+      this.suppressedStopUrls.splice(0, this.suppressedStopUrls.length - MAX_SUPPRESSED_STOP_URLS)
+    }
+  }
+
   private shouldSuppressStoppedUrl(url: string): boolean {
     if (this.suppressedStopUrls.length === 0) return false
     const matchIndex = url.length > 0 ? this.suppressedStopUrls.indexOf(url) : 0
@@ -1142,7 +1169,7 @@ export class JukeboxQueueEngine {
 
   private async stopCurrentLocked(status: JukeboxPlayStatus, reason: string): Promise<void> {
     if (this.currentItem === null) return
-    this.suppressedStopUrls.push(this.activeStreamUrl)
+    this.recordSuppressedStopUrl(this.activeStreamUrl)
     this.interruptedState = null
     this.clearMaxDurationTimer()
     if (this.deps.audio.connected) {

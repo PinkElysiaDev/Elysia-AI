@@ -5,8 +5,11 @@
 
 import { randomUUID } from 'node:crypto'
 import type { DatabaseService } from '@elysia-ai/database'
+import { isPlainRecord } from '@elysia-ai/kernel'
 import {
   createJukeboxError,
+  DEFAULT_MAX_PLAYLIST_ITEMS,
+  DEFAULT_MAX_PLAYLISTS,
   type JukeboxCreatePlaylistInput,
   JukeboxErrorCode,
   type JukeboxPlaylistItemRecord,
@@ -19,6 +22,33 @@ import {
 import { asJukeboxDb, mapPlaylistItemRow, mapPlaylistRow } from './migrations.ts'
 
 const EMPTY_STRING = ''
+const MAX_POSITION_CONFLICT_RETRIES = 3
+const POSTGRES_UNIQUE_VIOLATION_CODE = '23505'
+const SQLITE_UNIQUE_CONSTRAINT_CODE = 'SQLITE_CONSTRAINT_UNIQUE'
+
+/**
+ * Capacity options enforced by {@link JukeboxPlaylistStore}.
+ */
+export interface JukeboxPlaylistStoreOptions {
+  /** Maximum total persisted playlists permitted (defaults to `50`). */
+  readonly maxPlaylists?: number
+  /** Maximum track items permitted inside a single playlist (defaults to `500`). */
+  readonly maxPlaylistItems?: number
+}
+
+function isUniqueConstraintViolation(error: unknown): boolean {
+  if (isPlainRecord(error)) {
+    const code = error.code
+    if (code === POSTGRES_UNIQUE_VIOLATION_CODE || code === SQLITE_UNIQUE_CONSTRAINT_CODE) {
+      return true
+    }
+  }
+  const message = error instanceof Error ? error.message : String(error)
+  return (
+    message.includes('UNIQUE constraint failed') ||
+    message.includes('duplicate key value violates unique constraint')
+  )
+}
 
 function assertNonEmptyName(rawName: string): string {
   const trimmed = rawName.trim()
@@ -48,16 +78,25 @@ function normalizeSortOrder(value: number | undefined, fallback: number): number
 export class JukeboxPlaylistStore {
   private readonly db: DatabaseService
   private readonly now: () => number
+  private readonly maxPlaylists: number
+  private readonly maxPlaylistItems: number
 
   /**
    * Construct a {@link JukeboxPlaylistStore} backed by `ctx.db`.
    *
    * @param db - Active `DatabaseService` owning `jukebox__playlists` and `jukebox__playlist_items`.
    * @param now - Optional clock function returning UTC milliseconds.
+   * @param options - Optional playlist and per-playlist item capacity limits.
    */
-  constructor(db: DatabaseService, now: () => number = Date.now) {
+  constructor(
+    db: DatabaseService,
+    now: () => number = Date.now,
+    options: JukeboxPlaylistStoreOptions = {},
+  ) {
     this.db = db
     this.now = now
+    this.maxPlaylists = options.maxPlaylists ?? DEFAULT_MAX_PLAYLISTS
+    this.maxPlaylistItems = options.maxPlaylistItems ?? DEFAULT_MAX_PLAYLIST_ITEMS
   }
 
   /**
@@ -116,25 +155,37 @@ export class JukeboxPlaylistStore {
   async createPlaylist(input: JukeboxCreatePlaylistInput): Promise<JukeboxPlaylistRecord> {
     const name = assertNonEmptyName(input.name)
     const sortOrder = normalizeSortOrder(input.sortOrder, 0)
-    const timestamp = this.now()
 
-    const row = {
-      id: randomUUID(),
-      name,
-      kind: input.kind ?? JukeboxPlaylistKind.IDLE,
-      enabled: input.enabled === false ? 0 : 1,
-      loop_mode: input.loopMode ?? JukeboxPlaylistLoopMode.CYCLE,
-      sort_order: sortOrder,
-      source: (input.source ?? EMPTY_STRING).trim(),
-      ref: (input.ref ?? EMPTY_STRING).trim(),
-      item_count: 0,
-      last_resolved_at: null,
-      created_at: timestamp,
-      updated_at: timestamp,
-    }
+    return this.db.transaction(async (rawTrx) => {
+      const trx = asJukeboxDb(rawTrx)
+      const existing = await trx.selectFrom('jukebox__playlists').select('id').execute()
+      if (existing.length >= this.maxPlaylists) {
+        throw createJukeboxError({
+          code: JukeboxErrorCode.PLAYLIST_LIMIT_EXCEEDED,
+          message: `Maximum playlist count reached (${String(this.maxPlaylists)})`,
+          details: { maxPlaylists: this.maxPlaylists },
+        })
+      }
 
-    await asJukeboxDb(this.db.kysely).insertInto('jukebox__playlists').values(row).execute()
-    return mapPlaylistRow(row)
+      const timestamp = this.now()
+      const row = {
+        id: randomUUID(),
+        name,
+        kind: input.kind ?? JukeboxPlaylistKind.IDLE,
+        enabled: input.enabled === false ? 0 : 1,
+        loop_mode: input.loopMode ?? JukeboxPlaylistLoopMode.CYCLE,
+        sort_order: sortOrder,
+        source: (input.source ?? EMPTY_STRING).trim(),
+        ref: (input.ref ?? EMPTY_STRING).trim(),
+        item_count: 0,
+        last_resolved_at: null,
+        created_at: timestamp,
+        updated_at: timestamp,
+      }
+
+      await trx.insertInto('jukebox__playlists').values(row).execute()
+      return mapPlaylistRow(row)
+    })
   }
 
   /**
@@ -236,56 +287,77 @@ export class JukeboxPlaylistStore {
       })
     }
 
-    return this.db.transaction(async (rawTrx) => {
-      const trx = asJukeboxDb(rawTrx)
-      const playlist = await trx
-        .selectFrom('jukebox__playlists')
-        .select(['id', 'last_resolved_at'])
-        .where('id', '=', playlistId)
-        .executeTakeFirst()
-      if (playlist === undefined) {
-        throw createJukeboxError({
-          code: JukeboxErrorCode.ITEM_NOT_FOUND,
-          message: `Playlist "${playlistId}" not found`,
-          details: { playlistId },
+    for (let attempt = 1; attempt <= MAX_POSITION_CONFLICT_RETRIES; attempt += 1) {
+      try {
+        return await this.db.transaction(async (rawTrx) => {
+          const trx = asJukeboxDb(rawTrx)
+          const playlist = await trx
+            .selectFrom('jukebox__playlists')
+            .select(['id', 'last_resolved_at'])
+            .where('id', '=', playlistId)
+            .executeTakeFirst()
+          if (playlist === undefined) {
+            throw createJukeboxError({
+              code: JukeboxErrorCode.ITEM_NOT_FOUND,
+              message: `Playlist "${playlistId}" not found`,
+              details: { playlistId },
+            })
+          }
+
+          const existingItems = await trx
+            .selectFrom('jukebox__playlist_items')
+            .select(['position'])
+            .where('playlist_id', '=', playlistId)
+            .orderBy('position', 'asc')
+            .execute()
+
+          if (existingItems.length >= this.maxPlaylistItems) {
+            throw createJukeboxError({
+              code: JukeboxErrorCode.PLAYLIST_LIMIT_EXCEEDED,
+              message: `Playlist "${playlistId}" reached maximum item limit (${String(this.maxPlaylistItems)})`,
+              details: { playlistId, maxPlaylistItems: this.maxPlaylistItems },
+            })
+          }
+
+          const maxPosition = existingItems.reduce((acc, row) => Math.max(acc, row.position), 0)
+          const timestamp = this.now()
+          const insertedRow = {
+            id: randomUUID(),
+            playlist_id: playlistId,
+            position: maxPosition + 1,
+            source: track.source,
+            song_id: track.songId.trim(),
+            title: track.title.trim(),
+            artist: track.artist.trim(),
+            album: track.album.trim(),
+            duration_ms: Math.max(0, Math.trunc(track.durationMs)),
+            cover_url: track.coverUrl.trim(),
+            added_at: timestamp,
+          }
+
+          await trx.insertInto('jukebox__playlist_items').values(insertedRow).execute()
+          await trx
+            .updateTable('jukebox__playlists')
+            .set({
+              item_count: existingItems.length + 1,
+              last_resolved_at: resolvedAt !== undefined ? resolvedAt : playlist.last_resolved_at,
+              updated_at: timestamp,
+            })
+            .where('id', '=', playlistId)
+            .execute()
+
+          return mapPlaylistItemRow(insertedRow)
         })
+      } catch (error: unknown) {
+        if (attempt < MAX_POSITION_CONFLICT_RETRIES && isUniqueConstraintViolation(error)) {
+          continue
+        }
+        throw error
       }
-
-      const existingItems = await trx
-        .selectFrom('jukebox__playlist_items')
-        .select(['position'])
-        .where('playlist_id', '=', playlistId)
-        .orderBy('position', 'asc')
-        .execute()
-
-      const maxPosition = existingItems.reduce((acc, row) => Math.max(acc, row.position), 0)
-      const timestamp = this.now()
-      const insertedRow = {
-        id: randomUUID(),
-        playlist_id: playlistId,
-        position: maxPosition + 1,
-        source: track.source,
-        song_id: track.songId.trim(),
-        title: track.title.trim(),
-        artist: track.artist.trim(),
-        album: track.album.trim(),
-        duration_ms: Math.max(0, Math.trunc(track.durationMs)),
-        cover_url: track.coverUrl.trim(),
-        added_at: timestamp,
-      }
-
-      await trx.insertInto('jukebox__playlist_items').values(insertedRow).execute()
-      await trx
-        .updateTable('jukebox__playlists')
-        .set({
-          item_count: existingItems.length + 1,
-          last_resolved_at: resolvedAt !== undefined ? resolvedAt : playlist.last_resolved_at,
-          updated_at: timestamp,
-        })
-        .where('id', '=', playlistId)
-        .execute()
-
-      return mapPlaylistItemRow(insertedRow)
+    }
+    throw createJukeboxError({
+      code: JukeboxErrorCode.INVALID_INPUT,
+      message: `Failed to assign unique playlist position for "${playlistId}" after retries`,
     })
   }
 
@@ -390,16 +462,29 @@ export class JukeboxPlaylistStore {
       }
 
       const updatedRecords: JukeboxPlaylistItemRecord[] = []
+      const rowsToShift: Array<{ readonly id: string; readonly nextPosition: number }> = []
       for (const [index, row] of reordered.entries()) {
         const nextPosition = index + 1
         if (row.position !== nextPosition) {
-          await trx
-            .updateTable('jukebox__playlist_items')
-            .set({ position: nextPosition })
-            .where('id', '=', row.id)
-            .execute()
+          rowsToShift.push({ id: row.id, nextPosition })
         }
         updatedRecords.push(mapPlaylistItemRow({ ...row, position: nextPosition }))
+      }
+
+      // Two-pass negative shift avoids UNIQUE(playlist_id, position) collisions during swaps.
+      for (const item of rowsToShift) {
+        await trx
+          .updateTable('jukebox__playlist_items')
+          .set({ position: -item.nextPosition })
+          .where('id', '=', item.id)
+          .execute()
+      }
+      for (const item of rowsToShift) {
+        await trx
+          .updateTable('jukebox__playlist_items')
+          .set({ position: item.nextPosition })
+          .where('id', '=', item.id)
+          .execute()
       }
 
       await trx

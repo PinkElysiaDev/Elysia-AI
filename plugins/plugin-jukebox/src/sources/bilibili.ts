@@ -23,7 +23,10 @@ import type { MusicSourceAdapter, MusicSourceContext, ResolvedAudioStream } from
 const BILIBILI_REFERER = 'https://www.bilibili.com/'
 const BILIBILI_BVID_PATTERN = /(BV[0-9A-Za-z]{10})/
 const BILIBILI_AUDIO_ID_PATTERN = /\bau(\d{3,16})\b/i
+const BILIBILI_EXACT_AUDIO_ID_PATTERN = /^au(\d{3,16})$/i
 const BILIBILI_EXACT_ID_PATTERN = /^(?:BV[0-9A-Za-z]{10}|au\d{3,16})$/i
+const BILIBILI_AUDIO_URL_PRIVILEGE = '2'
+const BILIBILI_AUDIO_URL_QUALITY = '2'
 const HTML_EM_TAG_PATTERN = /<\/?em[^>]*>/gi
 const DURATION_SPLIT_PATTERN = ':'
 const SECONDS_PER_MINUTE = 60
@@ -222,20 +225,91 @@ function parseBilibiliUrl(rawUrl: string): string | null {
   return null
 }
 
-function extractBilibiliAudioStreamUrl(payload: unknown): string {
-  if (!isPlainRecord(payload) || !isPlainRecord(payload.data)) return ''
+function extractBilibiliAudioSid(songId: string): string | null {
+  const match = BILIBILI_EXACT_AUDIO_ID_PATTERN.exec(songId.trim())
+  return match?.[1] ?? null
+}
+
+function inferBilibiliStreamFormat(
+  rawUrl: string,
+  fallbackFormat: ResolvedAudioStream['format'],
+): ResolvedAudioStream['format'] {
+  try {
+    const pathname = new URL(rawUrl).pathname.toLowerCase()
+    if (pathname.endsWith('.m4s')) return 'm4s'
+    if (pathname.endsWith('.m4a')) return 'm4a'
+    if (pathname.endsWith('.mp4')) return 'mp4'
+    if (pathname.endsWith('.aac')) return 'aac'
+    if (pathname.endsWith('.mp3')) return 'mp3'
+    if (pathname.endsWith('.flac')) return 'flac'
+    if (pathname.endsWith('.ogg')) return 'ogg'
+  } catch {
+    // Fall through to caller-supplied fallback format.
+  }
+  return fallbackFormat
+}
+
+function extractBilibiliAudioStream(payload: unknown): {
+  readonly url: string
+  readonly format: ResolvedAudioStream['format']
+} {
+  if (!isPlainRecord(payload) || !isPlainRecord(payload.data)) {
+    return { url: '', format: undefined }
+  }
   const dataObj = payload.data
   if (isPlainRecord(dataObj.dash) && Array.isArray(dataObj.dash.audio)) {
     const firstAudio = dataObj.dash.audio.find(isPlainRecord)
     if (firstAudio !== undefined) {
-      return readJsonString(firstAudio, 'baseUrl') || readJsonString(firstAudio, 'base_url')
+      const dashUrl =
+        readJsonString(firstAudio, 'baseUrl') || readJsonString(firstAudio, 'base_url')
+      if (dashUrl.length > 0) {
+        return { url: dashUrl, format: inferBilibiliStreamFormat(dashUrl, 'm4s') }
+      }
     }
   }
   if (Array.isArray(dataObj.durl)) {
     const firstDurl = dataObj.durl.find(isPlainRecord)
-    if (firstDurl !== undefined) return readJsonString(firstDurl, 'url')
+    if (firstDurl !== undefined) {
+      const durl = readJsonString(firstDurl, 'url')
+      if (durl.length > 0) {
+        return { url: durl, format: inferBilibiliStreamFormat(durl, 'mp4') }
+      }
+    }
   }
-  return ''
+  return { url: '', format: undefined }
+}
+
+function mapBilibiliAudioZoneInfoToTrack(
+  sid: string,
+  rawData: Record<string, unknown>,
+): JukeboxTrack | null {
+  const title = stripSearchHighlightTags(readJsonString(rawData, 'title'))
+  if (title.length === 0) return null
+  const artist = readJsonString(rawData, 'author') || readJsonString(rawData, 'uname')
+  const rawCover = readJsonString(rawData, 'cover') || readJsonString(rawData, 'pic')
+  const coverUrl = rawCover.startsWith('//') ? `https:${rawCover}` : rawCover
+  return Object.freeze({
+    source: MusicSourceKind.BILIBILI,
+    songId: `au${sid}`,
+    title,
+    artist,
+    album: '',
+    durationMs: parseBilibiliDurationMs(rawData.duration),
+    coverUrl,
+  })
+}
+
+function extractBilibiliAudioZoneUrl(payload: unknown): string {
+  if (!isPlainRecord(payload) || !isPlainRecord(payload.data)) return ''
+  const dataObj = payload.data
+  if (Array.isArray(dataObj.cdns)) {
+    for (const candidate of dataObj.cdns) {
+      if (typeof candidate === 'string' && candidate.trim().length > 0) {
+        return candidate.trim()
+      }
+    }
+  }
+  return readJsonString(dataObj, 'url')
 }
 
 function extractWbiKeysFromNavPayload(payload: unknown): BilibiliWbiKeys {
@@ -264,6 +338,21 @@ async function resolveBilibiliTrackById(
   if (!BILIBILI_EXACT_ID_PATTERN.test(normalizedId)) return null
 
   const base = ctx.endpoints[MusicSourceKind.BILIBILI]
+  const audioSid = extractBilibiliAudioSid(normalizedId)
+  if (audioSid !== null) {
+    const infoUrl = new URL('/audio/music-service-c/web/song/info', base)
+    infoUrl.searchParams.set('sid', audioSid)
+    const payload = await safeSourceFetchJson({
+      source: MusicSourceKind.BILIBILI,
+      url: infoUrl.href,
+      ctx,
+      headers: { Referer: BILIBILI_REFERER },
+      signal,
+    })
+    const dataObj = isPlainRecord(payload) && isPlainRecord(payload.data) ? payload.data : null
+    return dataObj !== null ? mapBilibiliAudioZoneInfoToTrack(audioSid, dataObj) : null
+  }
+
   const viewUrl = new URL('/x/web-interface/view', base)
   viewUrl.searchParams.set('bvid', normalizedId)
 
@@ -279,11 +368,58 @@ async function resolveBilibiliTrackById(
   return dataObj !== null ? mapBilibiliItemToTrack(dataObj) : null
 }
 
+async function resolveBilibiliAudioZoneStreamUrl(
+  sid: string,
+  songId: string,
+  ctx: MusicSourceContext,
+  signal?: AbortSignal,
+): Promise<ResolvedAudioStream> {
+  const base = ctx.endpoints[MusicSourceKind.BILIBILI]
+  const streamApiUrl = new URL('/audio/music-service-c/web/url', base)
+  streamApiUrl.searchParams.set('sid', sid)
+  streamApiUrl.searchParams.set('privilege', BILIBILI_AUDIO_URL_PRIVILEGE)
+  streamApiUrl.searchParams.set('quality', BILIBILI_AUDIO_URL_QUALITY)
+
+  const payload = await safeSourceFetchJson({
+    source: MusicSourceKind.BILIBILI,
+    url: streamApiUrl.href,
+    ctx,
+    headers: { Referer: BILIBILI_REFERER },
+    signal,
+  })
+
+  const rawAudioUrl = extractBilibiliAudioZoneUrl(payload)
+  if (rawAudioUrl.length === 0) {
+    throw createJukeboxError({
+      code: JukeboxErrorCode.TRACK_NOT_FOUND,
+      message: `Bilibili audio zone returned no playable stream for "${songId}"`,
+      details: { source: MusicSourceKind.BILIBILI, songId },
+    })
+  }
+
+  const verifiedUrl = await validateResolvedStreamUrl(
+    rawAudioUrl,
+    MusicSourceKind.BILIBILI,
+    ctx,
+    signal,
+  )
+  return {
+    url: verifiedUrl,
+    format: inferBilibiliStreamFormat(verifiedUrl, 'm4a'),
+    headers: { Referer: BILIBILI_REFERER },
+  }
+}
+
 async function resolveBilibiliStreamUrl(
   track: JukeboxTrack,
   ctx: MusicSourceContext,
   signal?: AbortSignal,
 ): Promise<ResolvedAudioStream> {
+  const audioSid = extractBilibiliAudioSid(track.songId)
+  if (audioSid !== null) {
+    return resolveBilibiliAudioZoneStreamUrl(audioSid, track.songId, ctx, signal)
+  }
+
   const base = ctx.endpoints[MusicSourceKind.BILIBILI]
   const viewUrl = new URL('/x/web-interface/view', base)
   viewUrl.searchParams.set('bvid', track.songId)
@@ -312,8 +448,8 @@ async function resolveBilibiliStreamUrl(
     signal,
   })
 
-  const rawAudioUrl = extractBilibiliAudioStreamUrl(playPayload)
-  if (rawAudioUrl.length === 0) {
+  const extracted = extractBilibiliAudioStream(playPayload)
+  if (extracted.url.length === 0) {
     throw createJukeboxError({
       code: JukeboxErrorCode.TRACK_NOT_FOUND,
       message: `Bilibili returned no playable audio stream for "${track.songId}"`,
@@ -322,12 +458,16 @@ async function resolveBilibiliStreamUrl(
   }
 
   const verifiedUrl = await validateResolvedStreamUrl(
-    rawAudioUrl,
+    extracted.url,
     MusicSourceKind.BILIBILI,
     ctx,
     signal,
   )
-  return { url: verifiedUrl, headers: { Referer: BILIBILI_REFERER } }
+  return {
+    url: verifiedUrl,
+    ...(extracted.format !== undefined ? { format: extracted.format } : {}),
+    headers: { Referer: BILIBILI_REFERER },
+  }
 }
 
 /**

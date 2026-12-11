@@ -22,6 +22,7 @@ import {
   JUKEBOX_INIT_MIGRATION_VERSION,
   JUKEBOX_MIGRATION_SCOPE,
   JUKEBOX_MIGRATIONS,
+  JUKEBOX_PLAYLIST_UNIQUE_POS_MIGRATION_VERSION,
   JUKEBOX_PLUGIN_SHORT_NAME,
   JUKEBOX_TABLE_NAMES,
   JukeboxBlockMatchMode,
@@ -46,6 +47,7 @@ const EXPECTED_JUKEBOX_INDEXES = [
   'idx_jukebox__play_history_user',
   'idx_jukebox__playlist_items_pos',
   'idx_jukebox__playlist_items_song',
+  'idx_jukebox__playlist_items_unique_pos',
   'idx_jukebox__playlists_kind_order',
   'idx_jukebox__queue_order',
   'idx_jukebox__queue_playing',
@@ -128,7 +130,7 @@ describe('plugin:jukebox 5-table isolated migrations, constraints, and startup r
     expect(firstReport).toEqual({
       scope: JUKEBOX_MIGRATION_SCOPE,
       backupPath: null,
-      applied: [JUKEBOX_INIT_MIGRATION_VERSION],
+      applied: [JUKEBOX_INIT_MIGRATION_VERSION, JUKEBOX_PLAYLIST_UNIQUE_POS_MIGRATION_VERSION],
       skipped: [],
     })
 
@@ -137,7 +139,10 @@ describe('plugin:jukebox 5-table isolated migrations, constraints, and startup r
       JUKEBOX_MIGRATIONS,
     )
     expect(secondReport.applied).toEqual([])
-    expect(secondReport.skipped).toEqual([JUKEBOX_INIT_MIGRATION_VERSION])
+    expect(secondReport.skipped).toEqual([
+      JUKEBOX_INIT_MIGRATION_VERSION,
+      JUKEBOX_PLAYLIST_UNIQUE_POS_MIGRATION_VERSION,
+    ])
 
     const tableRows = await sql<{ readonly name: string }>`
       SELECT name FROM sqlite_master WHERE type = 'table' AND name LIKE 'jukebox__%' ORDER BY name ASC
@@ -268,6 +273,25 @@ describe('plugin:jukebox 5-table isolated migrations, constraints, and startup r
         added_at: BASE_NOW_MS,
       })
       .execute()
+
+    await expect(
+      db
+        .insertInto('jukebox__playlist_items')
+        .values({
+          id: 'pli-dup-pos',
+          playlist_id: 'pl-idle-1',
+          position: 1,
+          source: MusicSourceKind.NETEASE,
+          song_id: '889',
+          title: 'Duplicate Pos',
+          artist: 'DJ',
+          album: '',
+          duration_ms: 200_000,
+          cover_url: '',
+          added_at: BASE_NOW_MS,
+        })
+        .execute(),
+    ).rejects.toThrow()
 
     await db.deleteFrom('jukebox__playlists').where('id', '=', 'pl-idle-1').execute()
     const remainingItems = await db.selectFrom('jukebox__playlist_items').selectAll().execute()
