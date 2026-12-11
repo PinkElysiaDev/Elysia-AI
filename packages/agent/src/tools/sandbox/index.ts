@@ -44,7 +44,10 @@ export {
   probeSandboxBinary,
   resolvePathThroughDeepestAncestor,
   resolveValidatedSandboxPaths,
+  type SandboxProcessGroupKillFn,
   SandboxProcessTracker,
+  type SandboxProcessTrackerOptions,
+  type SandboxTaskkillSpawnFn,
   type ValidatedSandboxPaths,
   validateSandboxExecRequest,
 } from './shared.ts'

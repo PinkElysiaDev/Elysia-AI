@@ -92,6 +92,11 @@ const TILDE_WIN32_PREFIX = '~\\'
 const FALLBACK_POSIX_HOME_DIR = '/home/user'
 const FALLBACK_WINDOWS_HOME_DIR = 'C:\\Users\\default'
 const WINDOWS_PLATFORM: NodeJS.Platform = 'win32'
+const TASKKILL_BINARY = 'taskkill'
+const TASKKILL_PID_FLAG = '/PID'
+const TASKKILL_TREE_FLAG = '/T'
+const TASKKILL_FORCE_FLAG = '/F'
+const CLEAN_EXIT_CODE = 0
 const ABORT_EVENT_NAME = 'abort' as const
 const SIGTERM_SIGNAL: NodeJS.Signals = 'SIGTERM'
 const SIGKILL_SIGNAL: NodeJS.Signals = 'SIGKILL'
@@ -594,6 +599,43 @@ export async function resolveValidatedSandboxPaths(params: {
  * @param options - Strict spawn options with `shell: false`.
  * @returns Spawned {@link ChildProcess}.
  */
+/** Injectable Windows `taskkill` spawn factory for deterministic process-tree cleanup tests. */
+export type SandboxTaskkillSpawnFn = (
+  command: string,
+  args: readonly string[],
+  options: {
+    readonly stdio: 'ignore'
+    readonly shell: false
+    readonly windowsHide: true
+  },
+) => ChildProcess
+
+/** Injectable process-group killer (`process.kill(-pgid, signal)`) for POSIX tree cleanup tests. */
+export type SandboxProcessGroupKillFn = (pid: number, signal: NodeJS.Signals) => void
+
+/** Optional platform and process-tree cleanup hooks for {@link SandboxProcessTracker}. */
+export interface SandboxProcessTrackerOptions {
+  readonly platform?: NodeJS.Platform
+  readonly taskkillSpawnFn?: SandboxTaskkillSpawnFn
+  readonly processGroupKillFn?: SandboxProcessGroupKillFn
+}
+
+function defaultTaskkillSpawn(
+  command: string,
+  args: readonly string[],
+  options: Parameters<SandboxTaskkillSpawnFn>[2],
+): ChildProcess {
+  return spawn(command, [...args], {
+    stdio: options.stdio,
+    shell: options.shell,
+    windowsHide: options.windowsHide,
+  })
+}
+
+function defaultProcessGroupKill(pid: number, signal: NodeJS.Signals): void {
+  process.kill(pid, signal)
+}
+
 export function defaultSandboxSpawn(
   command: string,
   args: readonly string[],
@@ -605,16 +647,68 @@ export function defaultSandboxSpawn(
     stdio: options.stdio,
     shell: false,
     windowsHide: true,
+    detached: options.detached ?? process.platform !== WINDOWS_PLATFORM,
   })
 }
 
-function signalProcessSafely(child: ChildProcess, signal: NodeJS.Signals): void {
+function signalDirectChildSafely(child: ChildProcess, signal: NodeJS.Signals): void {
   if (child.exitCode !== null || child.signalCode !== null) return
   try {
     child.kill(signal)
   } catch {
     // Process already terminated concurrently.
   }
+}
+
+function killWindowsProcessTree(
+  child: ChildProcess,
+  signal: NodeJS.Signals,
+  taskkillSpawnFn: SandboxTaskkillSpawnFn,
+): void {
+  const pid = child.pid
+  if (pid === undefined || !Number.isInteger(pid) || pid <= 0) {
+    signalDirectChildSafely(child, signal)
+    return
+  }
+  try {
+    const killer = taskkillSpawnFn(
+      TASKKILL_BINARY,
+      [TASKKILL_PID_FLAG, String(pid), TASKKILL_TREE_FLAG, TASKKILL_FORCE_FLAG],
+      { stdio: 'ignore', shell: false, windowsHide: true },
+    )
+    killer.once('error', () => signalDirectChildSafely(child, signal))
+    killer.once('exit', (code) => {
+      if (code !== CLEAN_EXIT_CODE) signalDirectChildSafely(child, signal)
+    })
+    killer.unref?.()
+  } catch {
+    signalDirectChildSafely(child, signal)
+  }
+}
+
+function signalProcessTreeSafely(
+  child: ChildProcess,
+  signal: NodeJS.Signals,
+  isDetached: boolean,
+  platform: NodeJS.Platform,
+  taskkillSpawnFn: SandboxTaskkillSpawnFn,
+  processGroupKillFn: SandboxProcessGroupKillFn,
+): void {
+  if (child.exitCode !== null || child.signalCode !== null) return
+  if (platform === WINDOWS_PLATFORM) {
+    killWindowsProcessTree(child, signal, taskkillSpawnFn)
+    return
+  }
+  const pid = child.pid
+  if (isDetached && pid !== undefined && Number.isInteger(pid) && pid > 0) {
+    try {
+      processGroupKillFn(-pid, signal)
+      return
+    } catch {
+      // Process group already exited or inaccessible; fall back to direct child signal.
+    }
+  }
+  signalDirectChildSafely(child, signal)
 }
 
 function waitForProcessExit(child: ChildProcess, timeoutMs: number): Promise<boolean> {
@@ -747,20 +841,30 @@ function buildSandboxExecResult(
  */
 export class SandboxProcessTracker {
   readonly #spawnFn: SandboxSpawnFn
-  readonly #activeChildren = new Set<ChildProcess>()
+  readonly #platform: NodeJS.Platform
+  readonly #taskkillSpawnFn: SandboxTaskkillSpawnFn
+  readonly #processGroupKillFn: SandboxProcessGroupKillFn
+  readonly #activeChildren = new Map<ChildProcess, boolean>()
 
   /**
    * Construct a {@link SandboxProcessTracker}.
    *
    * @param spawnFn - Child process spawn factory (defaults to {@link defaultSandboxSpawn}).
+   * @param options - Optional OS platform and process-tree termination overrides.
    */
-  constructor(spawnFn: SandboxSpawnFn = defaultSandboxSpawn) {
+  constructor(
+    spawnFn: SandboxSpawnFn = defaultSandboxSpawn,
+    options: SandboxProcessTrackerOptions = {},
+  ) {
     this.#spawnFn = spawnFn
+    this.#platform = options.platform ?? process.platform
+    this.#taskkillSpawnFn = options.taskkillSpawnFn ?? defaultTaskkillSpawn
+    this.#processGroupKillFn = options.processGroupKillFn ?? defaultProcessGroupKill
   }
 
   /**
    * Spawn and await a single child process with `shell: false`, bounded stdio capture,
-   * and unswallowable `AbortSignal` termination.
+   * and unswallowable `AbortSignal` process-tree termination.
    *
    * @param params - Executable, argument vector, cwd, sanitized env, signal, and output cap.
    * @returns Captured {@link SandboxExecResult}.
@@ -774,31 +878,33 @@ export class SandboxProcessTracker {
     readonly maxOutputBytes: number
   }): Promise<SandboxExecResult> {
     params.signal.throwIfAborted()
+    const isDetached = this.#platform !== WINDOWS_PLATFORM
     const child = this.#spawnFn(params.command, params.args, {
       cwd: params.cwd,
       env: params.env,
       stdio: ['ignore', 'pipe', 'pipe'],
       shell: false,
       windowsHide: true,
+      detached: isDetached,
     })
-    this.#activeChildren.add(child)
+    this.#activeChildren.set(child, isDetached)
     return this.#awaitChildCompletion(child, params.command, params.signal, params.maxOutputBytes)
   }
 
   /**
-   * Gracefully terminate all active child processes via `SIGTERM`, escalating survivors
-   * to `SIGKILL` after `graceMs`.
+   * Gracefully terminate all active child process trees (`SIGTERM` on POSIX process group,
+   * `taskkill /PID /T /F` on Windows), escalating survivors to `SIGKILL` after `graceMs`.
    *
    * @param graceMs - Graceful exit wait window in milliseconds (default `3000`).
    */
   async killAllActiveProcesses(graceMs: number = DEFAULT_SANDBOX_KILL_GRACE_MS): Promise<void> {
-    const children = [...this.#activeChildren]
+    const children = [...this.#activeChildren.entries()]
     await Promise.all(
-      children.map(async (child) => {
-        signalProcessSafely(child, SIGTERM_SIGNAL)
+      children.map(async ([child, isDetached]) => {
+        this.#signalChildTree(child, SIGTERM_SIGNAL, isDetached)
         const hasExited = await waitForProcessExit(child, graceMs)
         if (!hasExited) {
-          signalProcessSafely(child, SIGKILL_SIGNAL)
+          this.#signalChildTree(child, SIGKILL_SIGNAL, isDetached)
           await waitForProcessExit(child, FORCE_KILL_SETTLE_MS)
         }
         this.#activeChildren.delete(child)
@@ -806,10 +912,22 @@ export class SandboxProcessTracker {
     )
   }
 
+  #signalChildTree(child: ChildProcess, signal: NodeJS.Signals, isDetached: boolean): void {
+    signalProcessTreeSafely(
+      child,
+      signal,
+      isDetached,
+      this.#platform,
+      this.#taskkillSpawnFn,
+      this.#processGroupKillFn,
+    )
+  }
+
   #scheduleAbortKill(child: ChildProcess): ReturnType<typeof setTimeout> {
-    signalProcessSafely(child, SIGTERM_SIGNAL)
+    const isDetached = this.#activeChildren.get(child) ?? false
+    this.#signalChildTree(child, SIGTERM_SIGNAL, isDetached)
     const timer = setTimeout(() => {
-      signalProcessSafely(child, SIGKILL_SIGNAL)
+      this.#signalChildTree(child, SIGKILL_SIGNAL, isDetached)
     }, FORCE_KILL_SETTLE_MS)
     timer.unref?.()
     return timer

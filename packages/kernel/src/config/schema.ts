@@ -195,6 +195,14 @@ const MAX_AGENT_APPROVAL_SWEEP_MS = 60_000
 
 const DEFAULT_SANDBOX_MODE = 'off' as const
 const DEFAULT_SANDBOX_DENIED_PATHS: readonly string[] = [
+  '~/.ssh',
+  '~/.aws',
+  '~/.gnupg',
+  '~/.kube',
+  '~/.docker',
+  '~/.npmrc',
+  '~/.netrc',
+  '~/.git-credentials',
   'data/secrets.json',
   'data/webui-auth.json',
 ]
@@ -885,6 +893,14 @@ export const AgentSandboxConfigSchema = z
     deniedPaths: z
       .array(z.string())
       .default(() => [...DEFAULT_SANDBOX_DENIED_PATHS])
+      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+    envAllowlist: z
+      .array(z.string().min(MIN_NON_EMPTY_LENGTH))
+      .optional()
+      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+    isStrictKernelIsolationRequired: z
+      .boolean()
+      .default(false)
       .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
   })
   .strict()

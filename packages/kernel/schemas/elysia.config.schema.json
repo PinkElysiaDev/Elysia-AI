@@ -748,10 +748,31 @@
             "allowNetwork": { "default": false, "reloadTier": "L0", "type": "boolean" },
             "allowEscalationApproval": { "default": true, "reloadTier": "L0", "type": "boolean" },
             "deniedPaths": {
-              "default": ["data/secrets.json", "data/webui-auth.json"],
+              "default": [
+                "~/.ssh",
+                "~/.aws",
+                "~/.gnupg",
+                "~/.kube",
+                "~/.docker",
+                "~/.npmrc",
+                "~/.netrc",
+                "~/.git-credentials",
+                "data/secrets.json",
+                "data/webui-auth.json"
+              ],
               "reloadTier": "L0",
               "type": "array",
               "items": { "type": "string" }
+            },
+            "envAllowlist": {
+              "reloadTier": "L0",
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 }
+            },
+            "isStrictKernelIsolationRequired": {
+              "default": false,
+              "reloadTier": "L0",
+              "type": "boolean"
             }
           },
           "additionalProperties": false,
@@ -810,10 +831,31 @@
                   "type": "boolean"
                 },
                 "deniedPaths": {
-                  "default": ["data/secrets.json", "data/webui-auth.json"],
+                  "default": [
+                    "~/.ssh",
+                    "~/.aws",
+                    "~/.gnupg",
+                    "~/.kube",
+                    "~/.docker",
+                    "~/.npmrc",
+                    "~/.netrc",
+                    "~/.git-credentials",
+                    "data/secrets.json",
+                    "data/webui-auth.json"
+                  ],
                   "reloadTier": "L0",
                   "type": "array",
                   "items": { "type": "string" }
+                },
+                "envAllowlist": {
+                  "reloadTier": "L0",
+                  "type": "array",
+                  "items": { "type": "string", "minLength": 1 }
+                },
+                "isStrictKernelIsolationRequired": {
+                  "default": false,
+                  "reloadTier": "L0",
+                  "type": "boolean"
                 }
               },
               "additionalProperties": false,

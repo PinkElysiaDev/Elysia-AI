@@ -1609,4 +1609,96 @@ describe('FiveGateToolPipeline Sandbox Fail-Closed & Justification Escalation Fl
     disposeDowngrade()
     expect(execCount).toBe(1)
   })
+
+  it('kills entire Windows process trees with taskkill /PID /T /F and POSIX process groups via -pgid', async () => {
+    const taskkillCalls: Array<{ readonly command: string; readonly args: readonly string[] }> = []
+    const winChild = new EventEmitter() as ChildProcess
+    Object.assign(winChild, {
+      pid: 4242,
+      stdout: new PassThrough(),
+      stderr: new PassThrough(),
+      exitCode: null,
+      signalCode: null,
+      kill: () => true,
+    })
+
+    const winTracker = new SandboxProcessTracker(() => winChild, {
+      platform: 'win32',
+      taskkillSpawnFn: (command, args) => {
+        taskkillCalls.push({ command, args })
+        const killer = new EventEmitter() as ChildProcess
+        queueMicrotask(() => {
+          Object.assign(winChild, { exitCode: 1 })
+          winChild.emit('exit', 1, null)
+          winChild.emit('close', 1, null)
+          killer.emit('exit', 0, null)
+        })
+        return killer
+      },
+    })
+
+    const winAbort = new AbortController()
+    const winRun = winTracker.runProcess({
+      command: 'node',
+      args: ['-e', 'setInterval(() => {}, 1000)'],
+      cwd: VIRTUAL_WIN_WORKSPACE,
+      env: {},
+      signal: winAbort.signal,
+      maxOutputBytes: TINY_MAX_OUTPUT_BYTES,
+    })
+    winAbort.abort(new Error('win_abort'))
+    await expect(winRun).rejects.toThrowError('win_abort')
+    expect(taskkillCalls).toEqual([{ command: 'taskkill', args: ['/PID', '4242', '/T', '/F'] }])
+
+    const posixGroupKills: Array<{ readonly pid: number; readonly signal: NodeJS.Signals }> = []
+    let receivedDetached: boolean | undefined
+    const posixChild = new EventEmitter() as ChildProcess
+    Object.assign(posixChild, {
+      pid: 7777,
+      stdout: new PassThrough(),
+      stderr: new PassThrough(),
+      exitCode: null,
+      signalCode: null,
+      kill: () => true,
+    })
+
+    const posixTracker = new SandboxProcessTracker(
+      (_cmd, _args, opts) => {
+        receivedDetached = opts.detached
+        return posixChild
+      },
+      {
+        platform: 'linux',
+        processGroupKillFn: (pid, signal) => {
+          posixGroupKills.push({ pid, signal })
+          if (signal === 'SIGKILL') {
+            Object.assign(posixChild, { signalCode: 'SIGKILL' })
+            queueMicrotask(() => {
+              posixChild.emit('exit', null, 'SIGKILL')
+              posixChild.emit('close', null, 'SIGKILL')
+            })
+          }
+        },
+      },
+    )
+
+    const posixAbort = new AbortController()
+    const posixRun = posixTracker.runProcess({
+      command: 'sleep',
+      args: ['60'],
+      cwd: VIRTUAL_POSIX_WORKSPACE,
+      env: {},
+      signal: posixAbort.signal,
+      maxOutputBytes: TINY_MAX_OUTPUT_BYTES,
+    })
+    expect(receivedDetached).toBe(true)
+    posixAbort.abort(new Error('posix_abort'))
+    await expect(posixRun).rejects.toThrowError('posix_abort')
+    await posixTracker.killAllActiveProcesses(SHORT_KILL_GRACE_MS)
+    expect(posixGroupKills).toEqual([
+      { pid: -7777, signal: 'SIGTERM' },
+      { pid: -7777, signal: 'SIGTERM' },
+      { pid: -7777, signal: 'SIGKILL' },
+    ])
+  })
 })

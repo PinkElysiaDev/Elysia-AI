@@ -1006,4 +1006,37 @@ describe('Plugin .meta({ secret: true }) wiring, dynamic index shift, and URL cr
     expect(expanded.has('/entries/0/config/items/0/nested')).toBe(true)
     expect(expanded.has('/entries/0/config/items/0/nested/key')).toBe(true)
   })
+
+  it('defaults sandbox deniedPaths to all 10 sensitive paths and accepts envAllowlist & isStrictKernelIsolationRequired', () => {
+    const parsedDefault = ElysiaRootConfigSchema.parse({
+      agent: { toolsSecurity: { sandbox: {} } },
+    })
+    expect(parsedDefault.agent.toolsSecurity?.sandbox?.deniedPaths).toEqual([
+      '~/.ssh',
+      '~/.aws',
+      '~/.gnupg',
+      '~/.kube',
+      '~/.docker',
+      '~/.npmrc',
+      '~/.netrc',
+      '~/.git-credentials',
+      'data/secrets.json',
+      'data/webui-auth.json',
+    ])
+    expect(parsedDefault.agent.toolsSecurity?.sandbox?.isStrictKernelIsolationRequired).toBe(false)
+
+    const parsedCustom = ElysiaRootConfigSchema.parse({
+      agent: {
+        toolsSecurity: {
+          sandbox: {
+            mode: 'workspace-write',
+            envAllowlist: ['PATH', 'NODE_ENV'],
+            isStrictKernelIsolationRequired: true,
+          },
+        },
+      },
+    })
+    expect(parsedCustom.agent.toolsSecurity?.sandbox?.envAllowlist).toEqual(['PATH', 'NODE_ENV'])
+    expect(parsedCustom.agent.toolsSecurity?.sandbox?.isStrictKernelIsolationRequired).toBe(true)
+  })
 })

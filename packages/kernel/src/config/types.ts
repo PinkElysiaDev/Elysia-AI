@@ -278,6 +278,8 @@ export interface AgentSandboxConfig {
   readonly allowNetwork?: boolean
   readonly allowEscalationApproval?: boolean
   readonly deniedPaths?: readonly string[]
+  readonly envAllowlist?: readonly string[]
+  readonly isStrictKernelIsolationRequired?: boolean
 }
 
 /** Tool execution, approval, and sandbox settings under `agent.toolsSecurity`. */

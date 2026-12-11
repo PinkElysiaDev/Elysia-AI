@@ -144,6 +144,8 @@ export interface SandboxSpawnOptions {
   readonly shell: false
   /** Always `true` to hide console windows on Windows hosts. */
   readonly windowsHide: true
+  /** Spawns child into its own POSIX process group so `-pgid` kills entire process trees. */
+  readonly detached?: boolean
 }
 
 /** Injectable child process spawn factory enabling deterministic cross-platform tests. */
