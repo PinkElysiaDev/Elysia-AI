@@ -10,6 +10,13 @@ import {
   type ToolExecutionResult,
   ToolRiskLevel,
 } from '@elysia-ai/agent'
+import {
+  ElysiaError,
+  fetchWithPinnedSsrfGuard,
+  type OutboundDnsLookupFn,
+  type PinnedSsrfFetchResponse,
+  SsrfErrorCode,
+} from '@elysia-ai/kernel'
 import { z } from 'zod'
 
 /** Canonical registered tool name for the read-only web fetch tool. */
@@ -287,10 +294,12 @@ export interface WebFetchToolOptions {
   readonly maxRedirects?: number
   /** Custom `User-Agent` header value sent on outbound GET requests. */
   readonly userAgent?: string
-  /** Injectable HTTP fetch implementation (defaults to `globalThis.fetch`). */
+  /** Injectable HTTP fetch implementation for tests; production defaults to DNS-pinned SSRF guard. */
   readonly fetchFn?: WebFetchFn
   /** Injectable DNS resolver for SSRF validation (defaults to `node:dns/promises.lookup`). */
   readonly dnsLookup?: DnsLookupFn
+  /** Opt-in permitting loopback addresses for local integration tests (defaults to `false`). */
+  readonly allowLoopback?: boolean
   /** Optional injectable boundary nonce generator for deterministic anti-injection tests. */
   readonly createBoundaryNonce?: () => string
 }
@@ -342,8 +351,9 @@ interface ResolvedWebFetchSettings {
   readonly timeoutMs: number
   readonly maxRedirects: number
   readonly userAgent: string
-  readonly fetchFn: WebFetchFn
+  readonly customFetchFn: WebFetchFn | undefined
   readonly dnsLookup: DnsLookupFn
+  readonly allowLoopback: boolean
   readonly createBoundaryNonce: () => string
 }
 
@@ -1058,11 +1068,12 @@ function resolveNextRedirectUrl(
 
 function issueSingleManualGet(
   targetUrl: URL,
+  fetchFn: WebFetchFn,
   settings: ResolvedWebFetchSettings,
   signal: AbortSignal,
 ): Promise<Response> {
   return raceWithAbortSignal(
-    settings.fetchFn(targetUrl.href, {
+    fetchFn(targetUrl.href, {
       method: HTTP_METHOD_GET,
       redirect: REDIRECT_MODE_MANUAL,
       headers: {
@@ -1077,6 +1088,7 @@ function issueSingleManualGet(
 
 async function fetchWithValidatedRedirects(
   initialUrl: string,
+  fetchFn: WebFetchFn,
   settings: ResolvedWebFetchSettings,
   signal: AbortSignal,
 ): Promise<
@@ -1104,7 +1116,7 @@ async function fetchWithValidatedRedirects(
       }
     }
 
-    const response = await issueSingleManualGet(validation.url, settings, signal)
+    const response = await issueSingleManualGet(validation.url, fetchFn, settings, signal)
     if (!REDIRECT_STATUS_CODES.has(response.status)) {
       return { isOk: true, response, finalUrl: validation.url, redirectCount }
     }
@@ -1255,6 +1267,94 @@ function resolveEffectiveRequestBudgets(
   }
 }
 
+function mapSsrfErrorToWebFetchResult(
+  error: ElysiaError,
+  url: string,
+): ToolExecutionResult {
+  const codeMap: Readonly<Record<string, string>> = {
+    [SsrfErrorCode.INVALID_URL]: WebFetchErrorCode.INVALID_URL,
+    [SsrfErrorCode.DISALLOWED_PROTOCOL]: WebFetchErrorCode.INVALID_URL,
+    [SsrfErrorCode.CREDENTIALS_FORBIDDEN]: WebFetchErrorCode.INVALID_URL,
+    [SsrfErrorCode.BLOCKED_HOST]: WebFetchErrorCode.SSRF_BLOCKED,
+    [SsrfErrorCode.BLOCKED_IP]: WebFetchErrorCode.SSRF_BLOCKED,
+    [SsrfErrorCode.HOST_NOT_ALLOWED]: WebFetchErrorCode.SSRF_BLOCKED,
+    [SsrfErrorCode.DNS_FAILED]: WebFetchErrorCode.DNS_FAILED,
+    [SsrfErrorCode.TOO_MANY_REDIRECTS]: WebFetchErrorCode.TOO_MANY_REDIRECTS,
+    [SsrfErrorCode.INVALID_REDIRECT]: WebFetchErrorCode.INVALID_REDIRECT,
+    [SsrfErrorCode.REQUEST_TIMEOUT]: ToolErrorCode.EXECUTION_TIMEOUT,
+  }
+  const mappedCode = codeMap[error.code] ?? WebFetchErrorCode.NETWORK_ERROR
+  const isRetryable =
+    mappedCode === WebFetchErrorCode.NETWORK_ERROR ||
+    mappedCode === ToolErrorCode.EXECUTION_TIMEOUT ||
+    mappedCode === WebFetchErrorCode.DNS_FAILED
+  return createFetchErrorResult(mappedCode, error.message, isRetryable, { url })
+}
+
+function consumePinnedSsrfResponse(
+  pinned: PinnedSsrfFetchResponse,
+  settings: ResolvedWebFetchSettings,
+): ToolExecutionResult {
+  if (pinned.status < HTTP_STATUS_OK_MIN || pinned.status > HTTP_STATUS_OK_MAX) {
+    return createFetchErrorResult(
+      WebFetchErrorCode.HTTP_ERROR,
+      `HTTP ${String(pinned.status)} returned by "${pinned.finalUrl.href}".`,
+      isRetryableHttpStatus(pinned.status),
+      { url: pinned.finalUrl.href, status: pinned.status, redirectCount: pinned.redirectCount },
+    )
+  }
+
+  const rawContentType = pinned.headers[CONTENT_TYPE_HEADER_NAME] ?? null
+  if (!isSupportedContentType(rawContentType)) {
+    const mediaType = normalizeMediaType(rawContentType)
+    return createFetchErrorResult(
+      WebFetchErrorCode.UNSUPPORTED_CONTENT_TYPE,
+      `Unsupported non-text content-type "${mediaType}" from "${pinned.finalUrl.href}".`,
+      false,
+      { url: pinned.finalUrl.href, contentType: mediaType },
+    )
+  }
+
+  return formatSuccessWebFetchResult({
+    finalUrl: pinned.finalUrl,
+    status: pinned.status,
+    contentType: normalizeMediaType(rawContentType),
+    rawText: Buffer.from(pinned.body).toString('utf8'),
+    bytesRead: pinned.body.byteLength,
+    isByteTruncated: pinned.isTruncated,
+    redirectCount: pinned.redirectCount,
+    maxChars: settings.maxChars,
+    boundaryNonce: settings.createBoundaryNonce(),
+  })
+}
+
+async function executePinnedWebFetch(
+  input: Readonly<WebFetchInput>,
+  settings: ResolvedWebFetchSettings,
+  effectiveMaxBytes: number,
+  effectiveTimeoutMs: number,
+  signal: AbortSignal,
+): Promise<ToolExecutionResult> {
+  const lookupAdapter: OutboundDnsLookupFn = (hostname, lookupSignal) =>
+    settings.dnsLookup(hostname, lookupSignal ?? signal)
+  const pinned = await fetchWithPinnedSsrfGuard(input.url, {
+    method: HTTP_METHOD_GET,
+    headers: {
+      accept: ACCEPT_HEADER_VALUE,
+      'user-agent': settings.userAgent,
+    },
+    allowedProtocols: ['http:', 'https:'],
+    allowLoopback: settings.allowLoopback,
+    maxRedirects: settings.maxRedirects,
+    maxResponseBytes: effectiveMaxBytes,
+    truncateOnMaxBytes: true,
+    timeoutMs: effectiveTimeoutMs,
+    lookupFn: lookupAdapter,
+    signal,
+  })
+  return consumePinnedSsrfResponse(pinned, settings)
+}
+
 async function executeWebFetchOperation(
   input: Readonly<WebFetchInput>,
   settings: ResolvedWebFetchSettings,
@@ -1275,7 +1375,22 @@ async function executeWebFetchOperation(
   const combinedSignal = AbortSignal.any([callerSignal, timeoutController.signal])
 
   try {
-    const fetchOutcome = await fetchWithValidatedRedirects(input.url, settings, combinedSignal)
+    if (settings.customFetchFn === undefined) {
+      return await executePinnedWebFetch(
+        input,
+        settings,
+        effectiveMaxBytes,
+        effectiveTimeoutMs,
+        combinedSignal,
+      )
+    }
+
+    const fetchOutcome = await fetchWithValidatedRedirects(
+      input.url,
+      settings.customFetchFn,
+      settings,
+      combinedSignal,
+    )
     if (!fetchOutcome.isOk) return fetchOutcome.errorResult
 
     return await consumeValidatedResponse({
@@ -1287,6 +1402,9 @@ async function executeWebFetchOperation(
       signal: combinedSignal,
     })
   } catch (error: unknown) {
+    if (error instanceof ElysiaError && error.code.startsWith('KERNEL_SSRF_')) {
+      return mapSsrfErrorToWebFetchResult(error, input.url)
+    }
     return classifyFetchFailure(
       error,
       callerSignal,
@@ -1340,8 +1458,9 @@ function resolveWebFetchSettings(options?: WebFetchToolOptions): ResolvedWebFetc
       'maxRedirects',
     ),
     userAgent: options?.userAgent ?? DEFAULT_USER_AGENT,
-    fetchFn: options?.fetchFn ?? globalThis.fetch,
+    customFetchFn: options?.fetchFn,
     dnsLookup: options?.dnsLookup ?? defaultDnsLookup,
+    allowLoopback: options?.allowLoopback === true,
     createBoundaryNonce: options?.createBoundaryNonce ?? defaultBoundaryNonce,
   }
 }

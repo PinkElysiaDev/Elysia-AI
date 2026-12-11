@@ -1,3 +1,4 @@
+import http from 'node:http'
 import {
   ContentBlockType,
   type PrincipalRef,
@@ -809,5 +810,52 @@ describe('core.web_fetch streaming byte truncation, anti-injection wrapping, and
     expect(timeoutResult.errorCode).toBe(ToolErrorCode.EXECUTION_TIMEOUT)
     expect(timeoutResult.isRetryable).toBe(true)
     expect(timeoutHangingFetch.hasAborted()).toBe(true)
+  })
+
+  it('uses single-lookup DNS-pinned SSRF transport in production mode (defeating DNS rebinding TOCTOU and preserving graceful truncation)', async () => {
+    const server = http.createServer((_req, res) => {
+      res.writeHead(HTTP_STATUS_OK, { 'content-type': 'text/plain; charset=utf-8' })
+      res.end('A'.repeat(1_024))
+    })
+    await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve))
+    const address = server.address()
+    const port = typeof address === 'object' && address !== null ? address.port : 0
+
+    try {
+      let lookupCalls = 0
+      const pinnedTool = createWebFetchTool({
+        maxBytes: 256,
+        allowLoopback: true,
+        dnsLookup: async () => {
+          lookupCalls += 1
+          if (lookupCalls === 1) {
+            return [{ address: '127.0.0.1', family: 4 }]
+          }
+          return [{ address: '169.254.169.254', family: 4 }]
+        },
+      })
+
+      const result = await pinnedTool.execute(
+        { url: `http://rebind.example.test:${String(port)}/article` },
+        createTestRunContext(),
+      )
+      expect(result.ok).toBe(true)
+      expect(lookupCalls).toBe(1)
+      expect(result.metadata).toMatchObject({
+        status: HTTP_STATUS_OK,
+        bytesRead: 256,
+        isTruncated: true,
+      })
+
+      const strictTool = createWebFetchTool()
+      const blocked = await strictTool.execute(
+        { url: `http://127.0.0.1:${String(port)}/secret` },
+        createTestRunContext(),
+      )
+      expect(blocked.ok).toBe(false)
+      expect(blocked.errorCode).toBe(WebFetchErrorCode.SSRF_BLOCKED)
+    } finally {
+      await new Promise<void>((resolve) => server.close(() => resolve()))
+    }
   })
 })

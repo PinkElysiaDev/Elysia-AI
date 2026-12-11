@@ -6,7 +6,13 @@
 
 import { randomUUID } from 'node:crypto'
 import path from 'node:path'
-import { type CancellableOptions, type Context, ElysiaError } from '@elysia-ai/kernel'
+import {
+  type CancellableOptions,
+  type Context,
+  ElysiaError,
+  fetchWithPinnedSsrfGuard,
+  SsrfErrorCode,
+} from '@elysia-ai/kernel'
 import {
   Bot,
   type ChannelTarget,
@@ -476,7 +482,7 @@ export class OneBotBot extends Bot {
 
   private readonly rateLimiter: OneBotGuildRateLimiter
   private readonly config: OneBotConfig
-  private readonly fetchFn: FetchLike
+  private readonly customFetchFn: FetchLike | undefined
   private transport: OneBotActionTransport | null
 
   /**
@@ -492,7 +498,7 @@ export class OneBotBot extends Bot {
     this.rateLimiter = options.rateLimiter
     this.config = options.config
     this.transport = options.transport ?? null
-    this.fetchFn = options.fetchFn ?? ((input, init) => fetch(input, init))
+    this.customFetchFn = options.fetchFn
   }
 
   /**
@@ -650,12 +656,18 @@ export class OneBotBot extends Bot {
         : this.config.mediaCache.fetchTimeoutMs
     const signal = combineDownloadSignals(options.signal, timeoutMs)
 
-    const response = await this.fetchWhitelistedMedia(parsedUrl, signal)
-    const bytes = await readBoundedResponseBytes(response, maxBytes, signal)
-    const mime =
-      options.mime ??
-      response.headers.get('content-type')?.split(';')[0]?.trim() ??
-      DEFAULT_MEDIA_MIME
+    let bytes: Uint8Array
+    let detectedContentType: string | undefined
+    if (this.customFetchFn !== undefined) {
+      const response = await this.fetchWhitelistedMedia(this.customFetchFn, parsedUrl, signal)
+      bytes = await readBoundedResponseBytes(response, maxBytes, signal)
+      detectedContentType = response.headers.get('content-type')?.split(';')[0]?.trim()
+    } else {
+      const pinned = await this.fetchPinnedWhitelistedMedia(parsedUrl, maxBytes, timeoutMs, signal)
+      bytes = pinned.body
+      detectedContentType = pinned.headers['content-type']?.split(';')[0]?.trim()
+    }
+    const mime = options.mime ?? detectedContentType ?? DEFAULT_MEDIA_MIME
     const filename = options.filename ?? this.extractFilename(parsedUrl)
 
     const handle = await this.ctx.protocol.registerMedia(bytes, {
@@ -722,10 +734,76 @@ export class OneBotBot extends Bot {
     return parsedUrl
   }
 
-  private async fetchWhitelistedMedia(parsedUrl: URL, signal: AbortSignal): Promise<Response> {
+  private async fetchPinnedWhitelistedMedia(
+    parsedUrl: URL,
+    maxBytes: number,
+    timeoutMs: number,
+    signal: AbortSignal,
+  ) {
+    try {
+      const response = await fetchWithPinnedSsrfGuard(parsedUrl.href, {
+        method: 'GET',
+        allowedProtocols: ['http:', 'https:'],
+        allowLoopback: false,
+        maxRedirects: 0,
+        maxResponseBytes: maxBytes,
+        timeoutMs,
+        signal,
+      })
+      if (response.status < 200 || response.status >= 300) {
+        throw createProtocolError({
+          code: ProtocolErrorCode.UPSTREAM_FAILED,
+          message: `OneBot media download returned HTTP ${response.status}`,
+          httpStatus: HTTP_STATUS_BAD_GATEWAY,
+          retryable: response.status >= HTTP_STATUS_SERVER_ERROR_MIN,
+          details: { status: response.status },
+        })
+      }
+      return response
+    } catch (error: unknown) {
+      if (signal.aborted) throw error
+      if (error instanceof ElysiaError && error.code === ProtocolErrorCode.UPSTREAM_FAILED) {
+        throw error
+      }
+      if (error instanceof ElysiaError && error.code === SsrfErrorCode.RESPONSE_TOO_LARGE) {
+        throw createProtocolError({
+          code: ProtocolErrorCode.MEDIA_TOO_LARGE,
+          message: `OneBot media payload exceeded limit (${String(maxBytes)} bytes)`,
+          httpStatus: HTTP_STATUS_PAYLOAD_TOO_LARGE,
+        })
+      }
+      if (
+        error instanceof ElysiaError &&
+        (error.code === SsrfErrorCode.BLOCKED_IP ||
+          error.code === SsrfErrorCode.BLOCKED_HOST ||
+          error.code === SsrfErrorCode.INVALID_URL ||
+          error.code === SsrfErrorCode.DISALLOWED_PROTOCOL)
+      ) {
+        throw createProtocolError({
+          code: ProtocolErrorCode.INVALID_MEDIA_URI,
+          message: `Blocked OneBot media target "${parsedUrl.hostname}": ${error.message}`,
+          httpStatus: HTTP_STATUS_BAD_REQUEST,
+          cause: error,
+        })
+      }
+      throw createProtocolError({
+        code: ProtocolErrorCode.UPSTREAM_FAILED,
+        message: `Failed to download OneBot media from ${parsedUrl.hostname}`,
+        httpStatus: HTTP_STATUS_BAD_GATEWAY,
+        retryable: true,
+        cause: error,
+      })
+    }
+  }
+
+  private async fetchWhitelistedMedia(
+    fetchFn: FetchLike,
+    parsedUrl: URL,
+    signal: AbortSignal,
+  ): Promise<Response> {
     let response: Response
     try {
-      response = await this.fetchFn(parsedUrl, { signal, redirect: 'error' })
+      response = await fetchFn(parsedUrl, { signal, redirect: 'error' })
     } catch (error: unknown) {
       if (signal.aborted) throw error
       throw createProtocolError({

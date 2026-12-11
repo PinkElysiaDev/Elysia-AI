@@ -7,6 +7,7 @@
  *   and performs zero direct database writes.
  */
 
+import { isIP } from 'node:net'
 import {
   AgentEventName,
   ToolApprovalPolicy,
@@ -19,8 +20,21 @@ import {
   ToolRiskLevel,
   type ToolRunContext,
 } from '@elysia-ai/agent'
-import { type Context, type Disposable, isPlainRecord } from '@elysia-ai/kernel'
-import { type Bot, type ChannelTarget, type Element, h, type Message } from '@elysia-ai/protocol'
+import {
+  type Context,
+  type Disposable,
+  isBlockedHostname,
+  isPlainRecord,
+  isPrivateOrReservedIp,
+} from '@elysia-ai/kernel'
+import {
+  type Bot,
+  type ChannelTarget,
+  type Element,
+  h,
+  INTERNAL_MEDIA_URI_PREFIX,
+  type Message,
+} from '@elysia-ai/protocol'
 import { DefaultTier } from '@elysia-ai/runtime'
 import { z } from 'zod'
 import type { AmbientBuffer } from './ambient-buffer.ts'
@@ -244,6 +258,41 @@ async function sendMediaThroughRuntime(params: {
   )
 }
 
+const INTERNAL_MEDIA_TOKEN_PATTERN = /^[A-Za-z0-9._-]+$/
+const ALLOWED_BOT_MEDIA_PROTOCOLS: ReadonlySet<string> = new Set(['http:', 'https:'])
+
+function validateBotMediaSourceUri(rawSrc: string): string | null {
+  const trimmed = rawSrc.trim()
+  if (trimmed.startsWith(INTERNAL_MEDIA_URI_PREFIX)) {
+    const token = trimmed.slice(INTERNAL_MEDIA_URI_PREFIX.length)
+    return INTERNAL_MEDIA_TOKEN_PATTERN.test(token)
+      ? null
+      : `Invalid internal media URI "${trimmed}"`
+  }
+  let parsed: URL
+  try {
+    parsed = new URL(trimmed)
+  } catch {
+    return `Media source "${trimmed}" must be an internal:media/ handle or a valid http(s) URL`
+  }
+  if (!ALLOWED_BOT_MEDIA_PROTOCOLS.has(parsed.protocol)) {
+    return `Disallowed media URI protocol "${parsed.protocol}"; only internal:media/, http:, and https: are permitted`
+  }
+  if (parsed.username.length > 0 || parsed.password.length > 0) {
+    return 'Credentials embedded in media source URLs are forbidden'
+  }
+  const bareHost = parsed.hostname.replace(/^\[|\]$/g, '').toLowerCase()
+  if (isIP(bareHost) !== 0) {
+    return isPrivateOrReservedIp(bareHost)
+      ? `Blocked private or reserved IP literal "${bareHost}" in media source URL`
+      : null
+  }
+  if (isBlockedHostname(bareHost)) {
+    return `Blocked non-public hostname "${bareHost}" in media source URL`
+  }
+  return null
+}
+
 function createSendImageTool(
   options: BotControlToolsOptions,
   callMetadata: ActiveCallMetadataMap,
@@ -272,6 +321,10 @@ function createSendImageTool(
             errorCode: ToolErrorCode.EXECUTION_FAILED,
           },
         )
+      }
+      const uriError = validateBotMediaSourceUri(input.src)
+      if (uriError !== null) {
+        return buildTextToolResult(false, uriError, { errorCode: ToolErrorCode.GUARD_DENIED })
       }
       const elements: Element[] = [h.image(input.src, { alt: input.alt })]
       if (input.caption && input.caption.trim().length > 0) {
@@ -317,6 +370,10 @@ function createSendFileTool(
             errorCode: ToolErrorCode.EXECUTION_FAILED,
           },
         )
+      }
+      const uriError = validateBotMediaSourceUri(input.src)
+      if (uriError !== null) {
+        return buildTextToolResult(false, uriError, { errorCode: ToolErrorCode.GUARD_DENIED })
       }
       const elements: Element[] = [h.file(input.src, input.filename, { mime: input.mime })]
       if (input.caption && input.caption.trim().length > 0) {

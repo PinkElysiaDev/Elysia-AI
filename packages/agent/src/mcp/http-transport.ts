@@ -4,12 +4,12 @@ import http, {
   type IncomingMessage,
 } from 'node:http'
 import https, { type RequestOptions as HttpsRequestOptions } from 'node:https'
-import { isIP, type LookupFunction } from 'node:net'
+import { isIP } from 'node:net'
 import { Readable } from 'node:stream'
 import {
+  createPinnedLookup,
   type Disposable,
   ElysiaError,
-  type IpAddressFamily,
   isBlockedHostname,
   isPrivateOrReservedIp as isKernelPrivateOrReservedIp,
   isPlainRecord,
@@ -325,25 +325,11 @@ export async function validateMcpHttpUrl(
   return target.url
 }
 
-function createPinnedLookup(pinnedAddress: string, family: IpAddressFamily): LookupFunction {
-  return (_hostname, lookupOptions, callback) => {
-    const isAllRequested =
-      typeof lookupOptions === 'object' && lookupOptions !== null && Boolean(lookupOptions.all)
-    process.nextTick(() => {
-      if (isAllRequested) {
-        callback(null, [{ address: pinnedAddress, family }])
-        return
-      }
-      callback(null, pinnedAddress, family)
-    })
-  }
-}
-
 function buildPinnedRequestOptions(
   target: ValidatedOutboundUrl,
   init: PinnedStreamRequestInit,
 ): HttpRequestOptions | HttpsRequestOptions {
-  const { url, pinnedAddress, family } = target
+  const { url, resolvedAddresses } = target
   const isHttps = url.protocol === HTTPS_PROTOCOL
   const defaultPort = isHttps ? DEFAULT_HTTPS_PORT : DEFAULT_HTTP_PORT
   const port = url.port.length > 0 ? Number.parseInt(url.port, DECIMAL_RADIX) : defaultPort
@@ -365,7 +351,8 @@ function buildPinnedRequestOptions(
     path: `${url.pathname}${url.search}`,
     headers: outboundHeaders,
     agent: false,
-    lookup: createPinnedLookup(pinnedAddress, family),
+    autoSelectFamily: true,
+    lookup: createPinnedLookup(resolvedAddresses),
   }
   if (!isHttps) return baseOptions
   return {
