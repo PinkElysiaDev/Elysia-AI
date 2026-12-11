@@ -207,6 +207,14 @@ export {
   SELF_PASSTHROUGH_BURST_HEADROOM,
 } from './runtime/anti-echo.ts'
 export {
+  DEFAULT_DEGRADED_ACTIONS_CAPACITY,
+  DEFAULT_DEGRADED_ACTIONS_TTL_MS,
+  DegradedActionStore,
+  type DegradedActionStoreOptions,
+  parseDegradedActionIndex,
+  type ResolvedDegradedAction,
+} from './runtime/degraded-actions.ts'
+export {
   applyOutboundModeration,
   OUTBOUND_MODERATION_BLOCKED_REASON,
   type OutboundModerationOutcome,

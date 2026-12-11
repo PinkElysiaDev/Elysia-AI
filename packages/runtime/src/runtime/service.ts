@@ -29,6 +29,8 @@ import {
   type Fragment,
   h,
   type InboundMessageEvent,
+  type InteractionEvent,
+  InteractionKind,
   type OutboundFilterContext,
   type OutboundSendContext,
   type OutboundSentRecord,
@@ -48,6 +50,7 @@ import {
   DEFAULT_MAX_SELF_ECHO_HOPS,
   isEchoHopExceeded,
 } from './anti-echo.ts'
+import { DegradedActionStore, parseDegradedActionIndex } from './degraded-actions.ts'
 import { applyOutboundModeration } from './outbound-guard.ts'
 import {
   type ChannelRecord,
@@ -70,6 +73,7 @@ const RUNTIME_SERVICE_KEY = 'runtime' as const
 const RUNTIME_LOGGER_SCOPE = 'runtime'
 const RUNTIME_EFFECT_LABEL = 'runtime:lifecycle'
 const PROTOCOL_MESSAGE_EVENT = 'protocol/message' as const
+const PROTOCOL_INTERACTION_EVENT = 'protocol/interaction' as const
 const PROTOCOL_BOT_STATUS_EVENT = 'protocol/bot-status' as const
 const RUNTIME_AFTER_SEND_EVENT = 'runtime/after-send' as const
 const RUNTIME_SESSION_CREATED_EVENT = 'runtime/session-created' as const
@@ -527,6 +531,7 @@ export class RuntimeServiceImpl extends Service implements RuntimeService {
   private readonly options: RuntimeServiceOptions
   private readonly redactor: SecretRedactor
   private readonly antiEcho: AntiEchoGuard
+  private readonly degradedActions: DegradedActionStore
   private readonly router: ChannelRouter
   private readonly channelCache: BoundedChannelCache
   private readonly routingDiagnostics: BoundedRoutingDiagnosticRing
@@ -552,6 +557,7 @@ export class RuntimeServiceImpl extends Service implements RuntimeService {
       capacity: options.antiEchoCapacity ?? DEFAULT_ANTI_ECHO_CAPACITY,
       ttlMs: options.echoWindowMs ?? DEFAULT_ANTI_ECHO_TTL_MS,
     })
+    this.degradedActions = new DegradedActionStore()
     this.channelCache = new BoundedChannelCache(
       options.channelCacheMaxSize ?? DEFAULT_CHANNEL_CACHE_MAX_SIZE,
       options.channelCacheTtlMs ?? DEFAULT_CHANNEL_CACHE_TTL_MS,
@@ -580,7 +586,9 @@ export class RuntimeServiceImpl extends Service implements RuntimeService {
     this.serviceCtx.effect(() => {
       const disposers = this.bindRuntimeSubscriptions()
       const sweepTimer = setInterval(() => {
-        this.antiEcho.sweepExpired(this.now())
+        const now = this.now()
+        this.antiEcho.sweepExpired(now)
+        this.degradedActions.sweepExpired(now)
       }, DEFAULT_ANTI_ECHO_SWEEP_INTERVAL_MS)
       sweepTimer.unref?.()
 
@@ -591,6 +599,7 @@ export class RuntimeServiceImpl extends Service implements RuntimeService {
         this.cancelAllPromptWaiters()
         this.middlewares.length = 0
         this.antiEcho.clear()
+        this.degradedActions.clear()
         this.channelCache.clear()
         this.routingDiagnostics.clear()
         this.router.clear()
@@ -876,6 +885,9 @@ export class RuntimeServiceImpl extends Service implements RuntimeService {
           echoHop: record.echoHop,
           now: record.timestamp,
         })
+        if (record.degradedActions !== undefined && record.degradedActions.length > 0) {
+          this.degradedActions.record(record, record.timestamp)
+        }
       },
     )
     return [unsubMessage, unsubBotStatus, unsubBeforeSend, unsubAfterSend]
@@ -1263,7 +1275,7 @@ export class RuntimeServiceImpl extends Service implements RuntimeService {
 
       if (!promptState.hasAttempted && mw.order >= MiddlewareOrder.COMMANDS) {
         promptState.hasAttempted = true
-        if (this.tryConsumePromptWaiter(session)) return HANDLED
+        if (this.tryInterceptBeforeCommands(session)) return HANDLED
       }
       if (!this.shouldRunMiddleware(mw, session, isSelfObserveOnly, isUnrouted)) continue
 
@@ -1287,9 +1299,47 @@ export class RuntimeServiceImpl extends Service implements RuntimeService {
 
     if (!promptState.hasAttempted) {
       promptState.hasAttempted = true
-      if (this.tryConsumePromptWaiter(session)) return HANDLED
+      if (this.tryInterceptBeforeCommands(session)) return HANDLED
     }
     return undefined
+  }
+
+  private tryInterceptBeforeCommands(session: InboundSession): boolean {
+    if (this.tryConsumePromptWaiter(session)) return true
+    return this.tryDispatchDegradedAction(session)
+  }
+
+  private tryDispatchDegradedAction(session: InboundSession): boolean {
+    if (session.observeOnly || session.isSelf || session.isBot) return false
+    const textWithoutMentions = h.toPlainText(session.elements, { includeAt: false })
+    const actionIndex = parseDegradedActionIndex(textWithoutMentions)
+    if (actionIndex === null) return false
+
+    const resolved = this.degradedActions.resolve({
+      platform: session.platform,
+      botId: session.botId,
+      channelId: session.channelId,
+      actionIndex,
+      nowMs: this.now(),
+      quotedMessageId: session.rawEvent.message.quote?.id,
+    })
+    if (resolved === null) return false
+
+    const interactionEvent: InteractionEvent = {
+      eventId: randomUUID(),
+      type: 'interaction',
+      kind: InteractionKind.BUTTON,
+      platform: session.platform,
+      botId: session.botId,
+      timestamp: this.now(),
+      interactionId: `degraded-act:${session.messageId}:${resolved.action.index}`,
+      target: session.target,
+      author: session.rawEvent.author,
+      actionId: resolved.action.id,
+      messageId: resolved.messageId,
+    }
+    this.serviceCtx.emit(PROTOCOL_INTERACTION_EVENT, interactionEvent)
+    return true
   }
 
   private shouldRunMiddleware(

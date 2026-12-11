@@ -83,6 +83,7 @@ const APPROVE_TEXT_KEYWORDS: ReadonlySet<string> = new Set([
   'approve',
   'approved',
   'yes',
+  '/act 1',
 ])
 const REJECT_TEXT_KEYWORDS: ReadonlySet<string> = new Set([
   '拒绝',
@@ -91,6 +92,7 @@ const REJECT_TEXT_KEYWORDS: ReadonlySet<string> = new Set([
   'reject',
   'rejected',
   'no',
+  '/act 2',
 ])
 
 /**
@@ -346,7 +348,7 @@ function formatTerminalApprovalText(
 }
 
 function parseReplyApprovalDecision(rawText: string): 'approved' | 'rejected' | null {
-  const normalized = rawText.trim().toLowerCase()
+  const normalized = rawText.trim().replace(/\s+/g, ' ').toLowerCase()
   if (APPROVE_TEXT_KEYWORDS.has(normalized)) return 'approved'
   if (REJECT_TEXT_KEYWORDS.has(normalized)) return 'rejected'
   return null
@@ -447,9 +449,11 @@ export class ApprovalRouter {
     const matchedCard = this.findTrackedCardByMessageId(session.target, quotedId)
     if (matchedCard === null) return false
 
-    const decision = parseReplyApprovalDecision(
-      session.strippedText.length > 0 ? session.strippedText : session.text,
-    )
+    const decision =
+      parseReplyApprovalDecision(h.toPlainText(session.elements, { includeAt: false })) ??
+      parseReplyApprovalDecision(
+        session.strippedText.length > 0 ? session.strippedText : session.text,
+      )
     if (decision === null) return false
 
     const scope = await this.resolveApprovalPermissionScope(matchedCard.approvalId, session.target)

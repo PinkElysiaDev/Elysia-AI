@@ -5,7 +5,7 @@
 
 import type { CancellableOptions, Context } from '@elysia-ai/kernel'
 import type { Bot } from './adapter.ts'
-import type { Element } from './elements.ts'
+import type { DegradedButtonAction, Element } from './elements.ts'
 import type { ChannelTarget } from './target.ts'
 import type {
   Guild,
@@ -256,6 +256,8 @@ export interface OutboundSentRecord {
   readonly traceId?: string
   /** Optional originating inbound session ID. */
   readonly sessionId?: string
+  /** Optional degraded `/act <index>` button action mappings emitted on non-button platforms. */
+  readonly degradedActions?: readonly DegradedButtonAction[]
   /** UTC epoch milliseconds when delivery completed. */
   readonly timestamp: number
 }

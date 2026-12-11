@@ -195,11 +195,26 @@ export interface PlainTextOptions {
 }
 
 /**
+ * Action mapping recorded when an interactive `button` degrades to a `/act <index>` hint
+ * on platforms without native button support (`capabilities.nativeButtons === false`).
+ */
+export interface DegradedButtonAction {
+  /** 1-based command index rendered in the degraded text hint (e.g. `/act 1`). */
+  readonly index: number
+  /** Original button action identifier (`button.attrs.id`). */
+  readonly id: string
+  /** Display label rendered for this button. */
+  readonly label: string
+}
+
+/**
  * Options controlling {@link ElementFactory.degradeButtonsToFallback}.
  */
 export interface DegradeButtonsOptions {
   /** Command prefix printed in fallback action hints (defaults to `'/act'`). */
   readonly commandPrefix?: string
+  /** Optional mutable collector capturing degraded action index-to-ID mappings. */
+  readonly degradedActions?: DegradedButtonAction[]
 }
 
 /**
@@ -210,6 +225,8 @@ export interface DegradeElementsOptions {
   readonly platform?: string
   /** Command prefix forwarded to button fallback degradation. */
   readonly commandPrefix?: string
+  /** Optional mutable collector capturing degraded action index-to-ID mappings across cards/groups. */
+  readonly degradedActions?: DegradedButtonAction[]
 }
 
 /**
@@ -983,7 +1000,7 @@ function degradeButtonsToFallback(
   const commandPrefix = options.commandPrefix ?? DEFAULT_BUTTON_COMMAND_PREFIX
   const linkLines: string[] = []
   const actionTokens: string[] = []
-  let actionIndex = 0
+  let actionIndex = options.degradedActions?.length ?? 0
 
   for (const button of buttons) {
     const label = resolveButtonLabel(button, {})
@@ -997,6 +1014,13 @@ function degradeButtonsToFallback(
     }
     actionIndex += 1
     actionTokens.push(`[${actionIndex}] ${label}（回复 ${commandPrefix} ${actionIndex}）`)
+    options.degradedActions?.push(
+      Object.freeze({
+        index: actionIndex,
+        id: button.attrs.id,
+        label,
+      }),
+    )
   }
 
   const lines = [...linkLines]
@@ -1060,7 +1084,10 @@ export function degradeElementsForCapabilities(
       output.push(...pendingButtons)
     } else {
       output.push(
-        ...degradeButtonsToFallback(pendingButtons, { commandPrefix: options.commandPrefix }),
+        ...degradeButtonsToFallback(pendingButtons, {
+          commandPrefix: options.commandPrefix,
+          degradedActions: options.degradedActions,
+        }),
       )
     }
     pendingButtons.length = 0

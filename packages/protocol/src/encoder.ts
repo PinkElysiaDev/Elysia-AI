@@ -8,6 +8,7 @@
 
 import type { Bot } from './adapter.ts'
 import {
+  type DegradedButtonAction,
   degradeElementsForCapabilities,
   type Element,
   ElementType,
@@ -78,6 +79,7 @@ export abstract class MessageEncoder {
   protected readonly effectiveSignal: AbortSignal | undefined
   protected readonly results: string[] = []
   protected readonly errors: unknown[] = []
+  private degradedActions: DegradedButtonAction[] = []
   private hasEmittedAfterSend = false
 
   /**
@@ -185,9 +187,11 @@ export abstract class MessageEncoder {
     if (this.options.quoteMessageId !== undefined && !hasExistingQuote) {
       normalized.unshift(h.quote(this.options.quoteMessageId))
     }
+    this.degradedActions = []
     if (this.options.skipDegrade) return normalized
     return degradeElementsForCapabilities(normalized, this.bot.capabilities, {
       platform: this.bot.platform,
+      degradedActions: this.degradedActions,
     })
   }
 
@@ -312,6 +316,9 @@ export abstract class MessageEncoder {
       echoHop,
       traceId: this.options.traceId,
       sessionId: this.options.sessionId,
+      ...(this.degradedActions.length > 0
+        ? { degradedActions: Object.freeze([...this.degradedActions]) }
+        : {}),
       timestamp: Date.now(),
     }
     if (filterContext !== undefined) {

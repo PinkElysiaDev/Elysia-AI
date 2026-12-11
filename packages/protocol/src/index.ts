@@ -18,6 +18,7 @@ export {
 } from './adapter.ts'
 export {
   type DegradeButtonsOptions,
+  type DegradedButtonAction,
   type DegradeElementsOptions,
   degradeElementsForCapabilities,
   type Element,

@@ -23,11 +23,11 @@ import {
   type MemoryService,
   type PrincipalRef,
   SKILL_READ_CAPABILITY,
+  type StepResult,
   SUBAGENT_CANCEL_CAPABILITY,
   SUBAGENT_FORK_CAPABILITY,
   SUBAGENT_SPAWN_CAPABILITY,
   SUBAGENT_STATUS_CAPABILITY,
-  type StepResult,
   type ToolEntryMetadata,
   ToolErrorCode,
   type ToolExecutionContext,
@@ -779,8 +779,10 @@ export class BotAgentFusionService extends Service implements BotAgentFusionApi 
       }
     }
 
-    for (const toolMetadata of this.serviceCtx.agent.listTools({ includeDeferred: true })) {
-      registerMcpToolCapabilities(toolMetadata)
+    if (typeof this.serviceCtx.agent.listTools === 'function') {
+      for (const toolMetadata of this.serviceCtx.agent.listTools({ includeDeferred: true })) {
+        registerMcpToolCapabilities(toolMetadata)
+      }
     }
 
     const detachRegistryListener = this.serviceCtx.agent.onToolsChanged?.(
