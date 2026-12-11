@@ -498,6 +498,7 @@ export class LarkBot extends Bot {
   private readonly editThrottler: StreamingEditThrottler
   private readonly now: () => number
   private readonly chatRoleCache = new Map<string, EnterpriseChatRoleSnapshot>()
+  private readonly inFlightRoleSyncs = new Map<string, Promise<EnterpriseChatRoleSnapshot | null>>()
   private readonly interactions = new Map<string, PendingCardCallbackContext>()
 
   /**
@@ -856,16 +857,50 @@ export class LarkBot extends Bot {
     return snapshot
   }
 
-  /** Return cached enterprise group roles, optionally refreshing when `enterprise.syncChatRoles` is enabled. */
-  async resolveEnterpriseChatRoles(chatId: string): Promise<EnterpriseChatRoleSnapshot | null> {
+  /**
+   * Return cached enterprise group roles, optionally refreshing when `enterprise.syncChatRoles` is enabled.
+   *
+   * When `options.maxWaitMs` is set (e.g. webhook 1.5s budget), returns `null` immediately on timeout
+   * while keeping the single-flight refresh running in the background to warm the cache for subsequent events.
+   */
+  async resolveEnterpriseChatRoles(
+    chatId: string,
+    options?: { readonly maxWaitMs?: number },
+  ): Promise<EnterpriseChatRoleSnapshot | null> {
     const cached = this.chatRoleCache.get(chatId)
     if (cached !== undefined && this.now() < cached.expiresAt) return cached
     if (!this.shouldSyncEnterpriseChatRoles) return null
-    try {
-      return await this.refreshEnterpriseChatRoles(chatId)
-    } catch {
-      return null
+
+    const pending = this.getOrStartRoleSync(chatId)
+    const maxWaitMs = options?.maxWaitMs
+    if (maxWaitMs === undefined || !Number.isFinite(maxWaitMs) || maxWaitMs <= 0) {
+      return pending
     }
+
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const budgetExceeded = new Promise<null>((resolve) => {
+      timer = setTimeout(() => resolve(null), maxWaitMs)
+      timer.unref?.()
+    })
+    try {
+      return await Promise.race([pending, budgetExceeded])
+    } finally {
+      if (timer !== undefined) clearTimeout(timer)
+    }
+  }
+
+  private getOrStartRoleSync(chatId: string): Promise<EnterpriseChatRoleSnapshot | null> {
+    const existing = this.inFlightRoleSyncs.get(chatId)
+    if (existing !== undefined) return existing
+    const task = this.refreshEnterpriseChatRoles(chatId)
+      .catch(() => null)
+      .finally(() => {
+        if (this.inFlightRoleSyncs.get(chatId) === task) {
+          this.inFlightRoleSyncs.delete(chatId)
+        }
+      })
+    this.inFlightRoleSyncs.set(chatId, task)
+    return task
   }
 
   /** Release throttler timers, pending card responders, and caches on shutdown. */
@@ -873,6 +908,7 @@ export class LarkBot extends Bot {
     this.editThrottler.dispose(this.botId)
     this.interactions.clear()
     this.chatRoleCache.clear()
+    this.inFlightRoleSyncs.clear()
   }
 }
 

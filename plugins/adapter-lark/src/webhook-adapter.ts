@@ -51,8 +51,10 @@ const HEADER_SIGNATURE = 'x-lark-signature'
 const URL_VERIFICATION_TYPE = 'url_verification'
 const WEBHOOK_CREDENTIALS_UNCONFIGURED_ERROR = 'webhook_credentials_unconfigured'
 const WEBUI_SERVICE_KEY = 'webui'
+const CONFIG_SERVICE_KEY = 'config'
 const LARK_WEBUI_PLUGIN_ID = 'adapter-lark'
 const LARK_WEBUI_PUBLIC_BASE_PATH = '/public/adapter-lark'
+const DEFAULT_WEBHOOK_ROLE_SYNC_BUDGET_MS = 1_500
 const TRAILING_SLASHES_PATTERN = /\/+$/
 const JSON_CONTENT_TYPE = 'application/json; charset=utf-8'
 
@@ -97,6 +99,10 @@ export interface LarkWebhookAdapterOptions {
   readonly getSecret?: LarkSecretLookupFn
   /** Optional injectable wall-clock returning UTC epoch milliseconds. */
   readonly now?: () => number
+  /** Optional override for the WebUI host bind address when testing `mountOnWebui` security checks. */
+  readonly webuiHost?: string
+  /** Maximum foreground wait in milliseconds for cold `enterprise.syncChatRoles` lookup on webhook events (defaults to `1500`). */
+  readonly roleSyncBudgetMs?: number
 }
 
 interface HttpJsonReply {
@@ -276,10 +282,13 @@ export class LarkWebhookAdapter extends Adapter {
   private readonly apiClient: LarkApiClient
   private readonly deduplicator: BoundedEventDeduplicator
   private readonly now: () => number
+  private readonly webuiHostOverride: string | undefined
+  private readonly roleSyncBudgetMs: number
   private activeBot: LarkBot | null = null
   private disposeBot: Disposable | null = null
   private server: Server | null = null
   private detachWebuiRoute: Disposable | null = null
+  private isMountedOnWebui = false
   private detachAbort: (() => void) | null = null
   private stopPromise: Promise<void> | null = null
   private isStopped = false
@@ -295,6 +304,8 @@ export class LarkWebhookAdapter extends Adapter {
     super(ctx)
     this.config = config
     this.now = options.now ?? Date.now
+    this.webuiHostOverride = options.webuiHost
+    this.roleSyncBudgetMs = options.roleSyncBudgetMs ?? DEFAULT_WEBHOOK_ROLE_SYNC_BUDGET_MS
     this.getSecret = options.getSecret ?? createLarkSecretLookup(ctx)
     this.tokenManager = new LarkTokenManager({
       config,
@@ -403,6 +414,15 @@ export class LarkWebhookAdapter extends Adapter {
       },
       { pluginId: LARK_WEBUI_PLUGIN_ID },
     )
+    this.isMountedOnWebui = true
+    if (this.config.allowInsecureLocalOnly && !this.isEffectiveHostLoopback()) {
+      this.ctx
+        .logger(LOGGER_SCOPE)
+        .warn(
+          { webuiHost: this.resolveWebuiBindHost() ?? 'unknown' },
+          'allowInsecureLocalOnly is disabled while mountOnWebui is active because WebUI host is not verified as loopback',
+        )
+    }
     return true
   }
 
@@ -541,6 +561,7 @@ export class LarkWebhookAdapter extends Adapter {
         this.activeBot,
         verified.payload,
         this.config.webhook.cardAckWaitMs,
+        { roleSyncBudgetMs: this.roleSyncBudgetMs },
       )
       if (eventId !== undefined && !this.isStopped) {
         this.deduplicator.commit(eventId)
@@ -600,9 +621,30 @@ export class LarkWebhookAdapter extends Adapter {
   }
 
   private isInsecureLocalBypassAllowed(): boolean {
-    return (
-      this.config.allowInsecureLocalOnly === true && isLoopbackBindHost(this.config.webhook.host)
-    )
+    return this.config.allowInsecureLocalOnly === true && this.isEffectiveHostLoopback()
+  }
+
+  private isEffectiveHostLoopback(): boolean {
+    if (!this.isMountedOnWebui) {
+      return isLoopbackBindHost(this.config.webhook.host)
+    }
+    const webuiHost = this.resolveWebuiBindHost()
+    return webuiHost !== undefined && isLoopbackBindHost(webuiHost)
+  }
+
+  private resolveWebuiBindHost(): string | undefined {
+    if (this.webuiHostOverride !== undefined) return this.webuiHostOverride
+    const configService = this.ctx.get(CONFIG_SERVICE_KEY as never, true) as
+      | {
+          readonly getSnapshot?: () => {
+            readonly data?: { readonly webui?: { readonly host?: string } }
+          }
+        }
+      | undefined
+    const configuredHost = configService?.getSnapshot?.()?.data?.webui?.host
+    return typeof configuredHost === 'string' && configuredHost.trim().length > 0
+      ? configuredHost
+      : undefined
   }
 
   private checkRequestSignature(
@@ -680,6 +722,7 @@ export class LarkWebhookAdapter extends Adapter {
     this.detachAbort = null
     this.detachWebuiRoute?.()
     this.detachWebuiRoute = null
+    this.isMountedOnWebui = false
 
     this.activeBot?.disposeResources()
     this.disposeBot?.()

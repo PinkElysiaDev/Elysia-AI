@@ -186,6 +186,7 @@ export class DiscordGatewayAdapter extends WsClientAdapter {
   private invalidSessionTimer: ReturnType<typeof setTimeout> | null = null
   private zombieTerminateTimer: ReturnType<typeof setTimeout> | null = null
   private isAwaitingHeartbeatAck = false
+  private hasWarnedEmptyGuildContent = false
 
   /**
    * Construct a {@link DiscordGatewayAdapter}.
@@ -197,6 +198,8 @@ export class DiscordGatewayAdapter extends WsClientAdapter {
   constructor(ctx: Context, config: DiscordConfig, options: DiscordGatewayAdapterOptions = {}) {
     const mergedPolicy: Partial<WsReconnectPolicy> = {
       fatalCloseCodes: DISCORD_FATAL_GATEWAY_CLOSE_CODES,
+      // Discord Gateway uses application-level OP 1/OP 11 heartbeats rather than RFC 6455 ws.ping/pong.
+      heartbeatIntervalMs: 0,
       ...options.reconnectPolicy,
     }
     super(ctx, mergedPolicy)
@@ -300,6 +303,7 @@ export class DiscordGatewayAdapter extends WsClientAdapter {
     this.channelCache.clear()
     this.restClient.clearBuckets()
     this.clearSessionState()
+    this.hasWarnedEmptyGuildContent = false
   }
 
   private async routeGatewayPayload(
@@ -588,12 +592,16 @@ export class DiscordGatewayAdapter extends WsClientAdapter {
   ): Promise<void> {
     switch (eventName) {
       case 'MESSAGE_CREATE': {
+        const rawMessage = eventPayload as DiscordMessageWire
         const event = buildDiscordInboundMessageEvent(
           activeBot.botId,
-          eventPayload as DiscordMessageWire,
+          rawMessage,
           this.channelCache,
         )
-        if (event !== null) this.ctx.emit('protocol/message', event)
+        if (event !== null) {
+          this.maybeWarnMissingMessageContentIntent(rawMessage, event)
+          this.ctx.emit('protocol/message', event)
+        }
         return
       }
       case 'MESSAGE_UPDATE': {
@@ -629,6 +637,37 @@ export class DiscordGatewayAdapter extends WsClientAdapter {
       default:
         return
     }
+  }
+
+  private maybeWarnMissingMessageContentIntent(
+    rawMessage: DiscordMessageWire,
+    event: {
+      readonly target: {
+        readonly isDirect: boolean
+        readonly guildId?: string
+        readonly channelId: string
+      }
+      readonly author: { readonly isSelf: boolean }
+    },
+  ): void {
+    if (this.hasWarnedEmptyGuildContent || event.target.isDirect || event.author.isSelf) return
+    const effectiveIntents = resolveDiscordGatewayIntents(this.config.gateway)
+    if ((effectiveIntents & DiscordGatewayIntent.MESSAGE_CONTENT) !== 0) return
+
+    const hasNoPayloadContent =
+      (rawMessage.content ?? '').trim().length === 0 &&
+      (rawMessage.attachments?.length ?? 0) === 0 &&
+      (rawMessage.embeds?.length ?? 0) === 0 &&
+      (rawMessage.sticker_items?.length ?? 0) === 0
+    if (!hasNoPayloadContent) return
+
+    this.hasWarnedEmptyGuildContent = true
+    this.ctx
+      .logger(LOGGER_SCOPE)
+      .warn(
+        { guildId: event.target.guildId, channelId: event.target.channelId },
+        'Received an empty guild message while MESSAGE_CONTENT intent is not enabled. Enable gateway.privilegedIntents.messageContent (and Message Content Intent in Discord Developer Portal) if the bot must read non-mention guild messages.',
+      )
   }
 
   private async handleInteractionDispatch(

@@ -279,6 +279,12 @@ function buildMessageAuthor(
   }
 }
 
+/** Optional dispatch tuning flags forwarded by webhook/WS transports. */
+export interface DispatchLarkInboundOptions {
+  /** Maximum foreground wait for cold enterprise chat role lookup before returning and backfilling asynchronously. */
+  readonly roleSyncBudgetMs?: number
+}
+
 function buildInboundMessageMetadata(
   rawMessage: RawLarkMessageBody,
   threadId: string | undefined,
@@ -290,6 +296,7 @@ function buildInboundMessageMetadata(
     ...(rawMessage.root_id !== undefined ? { rootId: rawMessage.root_id } : {}),
     ...(rawMessage.parent_id !== undefined ? { parentId: rawMessage.parent_id } : {}),
     ...(threadId !== undefined ? { threadId } : {}),
+    ...(rawMessage.thread_id !== undefined ? { larkThreadId: rawMessage.thread_id } : {}),
     enterprise,
   })
 }
@@ -343,6 +350,7 @@ async function emitMessageReceiveEvent(
   ctx: Context,
   bot: LarkBot,
   payload: RawLarkInboundPayload,
+  roleSyncBudgetMs?: number,
 ): Promise<void> {
   const event = (payload.event ?? {}) as RawLarkMessageEvent
   const rawMessage = event.message
@@ -353,10 +361,13 @@ async function emitMessageReceiveEvent(
     botId: bot.botId,
     chatId: rawMessage.chat_id,
     isDirect,
-    threadId: rawMessage.thread_id ?? rawMessage.root_id,
+    // Prefer root_id (`om_*`) so outbound replyMessage(..., reply_in_thread: true) stays inside the topic thread.
+    threadId: rawMessage.root_id ?? rawMessage.thread_id,
   })
   const senderId = resolveUserIdFromBag(event.sender?.sender_id)
-  const cachedChat = isDirect ? null : await bot.resolveEnterpriseChatRoles(rawMessage.chat_id)
+  const cachedChat = isDirect
+    ? null
+    : await bot.resolveEnterpriseChatRoles(rawMessage.chat_id, { maxWaitMs: roleSyncBudgetMs })
   const enterprise = resolveEnterpriseRoles({
     isDirect,
     senderId,
@@ -519,6 +530,7 @@ async function emitCardInteractionAndAwaitResponse(
   bot: LarkBot,
   payload: RawLarkInboundPayload,
   cardAckWaitMs: number,
+  roleSyncBudgetMs?: number,
 ): Promise<LarkCardActionCallbackResponse> {
   const cardAction = extractCardActionEventData(payload)
   const target = buildLarkChannelTarget({
@@ -529,7 +541,7 @@ async function emitCardInteractionAndAwaitResponse(
   })
   const cachedChat = cardAction.isDirect
     ? null
-    : await bot.resolveEnterpriseChatRoles(cardAction.chatId)
+    : await bot.resolveEnterpriseChatRoles(cardAction.chatId, { maxWaitMs: roleSyncBudgetMs })
   const enterprise = resolveEnterpriseRoles({
     isDirect: cardAction.isDirect,
     senderId: cardAction.operatorId,
@@ -628,15 +640,22 @@ export async function dispatchLarkInboundPayload(
   bot: LarkBot,
   payload: RawLarkInboundPayload,
   cardAckWaitMs: number,
+  options?: DispatchLarkInboundOptions,
 ): Promise<LarkDispatchResult> {
   if (isCardActionPayload(payload)) {
-    const cardResponse = await emitCardInteractionAndAwaitResponse(ctx, bot, payload, cardAckWaitMs)
+    const cardResponse = await emitCardInteractionAndAwaitResponse(
+      ctx,
+      bot,
+      payload,
+      cardAckWaitMs,
+      options?.roleSyncBudgetMs,
+    )
     return { isHandled: true, cardResponse }
   }
 
   const eventType = payload.header?.event_type
   if (eventType === EVENT_TYPE_MESSAGE_RECEIVE) {
-    await emitMessageReceiveEvent(ctx, bot, payload)
+    await emitMessageReceiveEvent(ctx, bot, payload, options?.roleSyncBudgetMs)
     return { isHandled: true }
   }
   if (eventType === EVENT_TYPE_MESSAGE_RECALLED) {

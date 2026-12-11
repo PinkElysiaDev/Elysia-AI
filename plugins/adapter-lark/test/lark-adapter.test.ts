@@ -887,7 +887,8 @@ describe('Lark Open Platform adapter (@elysia-ai/adapter-lark)', () => {
       })
 
       const [ownerEv, otherBotEv, selfBotEv, dmEv] = inboundEvents
-      expect(ownerEv?.target.threadId).toBe('omt_topic_30')
+      expect(ownerEv?.target.threadId).toBe('om_root_10')
+      expect(ownerEv?.message.metadata?.larkThreadId).toBe('omt_topic_30')
       expect(ownerEv?.message.quote?.id).toBe('om_parent_20')
       expect(ownerEv?.author.member?.roles).toEqual(['owner', 'admin', 'member'])
       expect(ownerEv?.message.metadata?.enterprise).toMatchObject({
@@ -1827,6 +1828,267 @@ describe('Lark Open Platform adapter (@elysia-ai/adapter-lark)', () => {
     } finally {
       await adapter.stop()
       expect(isDisposed).toBe(true)
+    }
+  })
+
+  it('O3-N1: checks actual WebUI bind host for allowInsecureLocalOnly and rejects tokenless forged requests in token-only mode', async () => {
+    // 1. Token-only mode rejects missing or wrong token for both p2p and group events
+    const inboundEvents: InboundMessageEvent[] = []
+    kernel.root.on('protocol/message', (event) => inboundEvents.push(event))
+
+    const tokenOnlyConfig = LarkConfigSchema.parse({
+      mode: LarkMode.WEBHOOK,
+      appId: TEST_APP_ID,
+      botId: TEST_BOT_OPEN_ID,
+      appSecret: TEST_APP_SECRET,
+      verificationToken: TEST_VERIFY_TOKEN,
+      apiBaseUrl: 'https://open.feishu.invalid',
+      webhook: { host: '127.0.0.1', port: 0, path: '/lark/webhook' },
+    })
+    const tokenOnlyAdapter = new LarkWebhookAdapter(kernel.root, tokenOnlyConfig, {
+      fetchFn: buildDefaultLarkMockFetch().fetchFn,
+      getSecret: () => undefined,
+    })
+    await tokenOnlyAdapter.start(new AbortController().signal)
+    try {
+      const url = `http://127.0.0.1:${String(tokenOnlyAdapter.listeningPort)}/lark/webhook`
+      for (const payload of [
+        {
+          schema: '2.0',
+          header: { event_id: 'evt_no_tok_p2p', event_type: 'im.message.receive_v1' },
+          event: {
+            sender: { sender_id: { open_id: 'ou_evil' }, sender_type: 'user' },
+            message: {
+              message_id: 'om_forged_1',
+              chat_id: TEST_DM_CHAT_ID,
+              chat_type: 'p2p',
+              message_type: 'text',
+              content: JSON.stringify({ text: 'forged' }),
+            },
+          },
+        },
+        {
+          schema: '2.0',
+          header: {
+            event_id: 'evt_bad_tok_grp',
+            event_type: 'im.message.receive_v1',
+            token: 'wrong_token',
+          },
+          event: {
+            sender: { sender_id: { open_id: 'ou_evil' }, sender_type: 'user' },
+            message: {
+              message_id: 'om_forged_2',
+              chat_id: TEST_GROUP_CHAT_ID,
+              chat_type: 'group',
+              message_type: 'text',
+              content: JSON.stringify({ text: 'forged' }),
+            },
+          },
+        },
+      ]) {
+        const res = await fetch(url, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify(payload),
+        })
+        expect(res.status).toBe(HTTP_STATUS_UNAUTHORIZED)
+      }
+      expect(inboundEvents).toHaveLength(0)
+    } finally {
+      await tokenOnlyAdapter.stop()
+    }
+
+    // 2. mountOnWebui + allowInsecureLocalOnly MUST fail closed when WebUI host is non-loopback (0.0.0.0)
+    let mountedSubApp: LarkWebuiFetchApp | null = null
+    kernel.root.provide('webui' as never, {
+      registerPublicApp(_basePath, subApp) {
+        mountedSubApp = subApp
+        return () => {
+          mountedSubApp = null
+        }
+      },
+    } satisfies LarkWebuiHttpHostSeam)
+
+    const insecureWebuiConfig = LarkConfigSchema.parse({
+      mode: LarkMode.WEBHOOK,
+      appId: TEST_APP_ID,
+      botId: TEST_BOT_OPEN_ID,
+      appSecret: TEST_APP_SECRET,
+      allowInsecureLocalOnly: true,
+      apiBaseUrl: 'https://open.feishu.invalid',
+      webhook: { host: '127.0.0.1', port: 0, path: '/lark/webhook', mountOnWebui: true },
+    })
+
+    const nonLoopbackAdapter = new LarkWebhookAdapter(kernel.root, insecureWebuiConfig, {
+      fetchFn: buildDefaultLarkMockFetch().fetchFn,
+      getSecret: () => undefined,
+      webuiHost: '0.0.0.0',
+    })
+    await nonLoopbackAdapter.start(new AbortController().signal)
+    try {
+      const blocked = await invokeMountedLarkWebhook(
+        mountedSubApp,
+        JSON.stringify(
+          buildLarkMessageWebhookPayload({
+            eventId: 'evt_webui_0000',
+            messageId: 'om_0000',
+            chatId: TEST_DM_CHAT_ID,
+            chatType: 'p2p',
+            senderId: TEST_MEMBER_ID,
+            text: 'should be blocked on 0.0.0.0',
+          }),
+        ),
+      )
+      expect(blocked.statusCode).toBe(HTTP_STATUS_UNAUTHORIZED)
+      expect(inboundEvents).toHaveLength(0)
+    } finally {
+      await nonLoopbackAdapter.stop()
+    }
+
+    const loopbackAdapter = new LarkWebhookAdapter(kernel.root, insecureWebuiConfig, {
+      fetchFn: buildDefaultLarkMockFetch().fetchFn,
+      getSecret: () => undefined,
+      webuiHost: '127.0.0.1',
+    })
+    await loopbackAdapter.start(new AbortController().signal)
+    try {
+      const allowed = await invokeMountedLarkWebhook(
+        mountedSubApp,
+        JSON.stringify(
+          buildLarkMessageWebhookPayload({
+            eventId: 'evt_webui_loopback',
+            messageId: 'om_loopback',
+            chatId: TEST_DM_CHAT_ID,
+            chatType: 'p2p',
+            senderId: TEST_MEMBER_ID,
+            text: 'allowed on 127.0.0.1',
+          }),
+        ),
+      )
+      expect(allowed.statusCode).toBe(HTTP_STATUS_OK)
+      expect(inboundEvents).toHaveLength(1)
+    } finally {
+      await loopbackAdapter.stop()
+    }
+  })
+
+  it('O3-M3/M4: prefers om_* root_id for topic thread replies and caps cold webhook role-sync with async backfill', async () => {
+    const inboundEvents: InboundMessageEvent[] = []
+    kernel.root.on('protocol/message', (event) => inboundEvents.push(event))
+
+    const replyCalls: { readonly url: string; readonly body: Record<string, unknown> }[] = []
+    let chatInfoFetchCount = 0
+    let resolveDelayedChatInfo!: () => void
+    const delayedChatInfoGate = new Promise<void>((resolve) => {
+      resolveDelayedChatInfo = resolve
+    })
+
+    const baseMock = buildDefaultLarkMockFetch()
+    const customFetch: FetchLike = async (input, init) => {
+      const url = String(input)
+      if (url.includes('/open-apis/im/v1/messages/') && url.endsWith('/reply')) {
+        replyCalls.push({
+          url,
+          body: JSON.parse(String(init?.body ?? '{}')) as Record<string, unknown>,
+        })
+        return new Response(
+          JSON.stringify({ code: 0, msg: 'ok', data: { message_id: 'om_thread_reply_1' } }),
+          { status: HTTP_STATUS_OK, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      if (url.includes('/open-apis/im/v1/chats/') && !url.endsWith('/managers')) {
+        chatInfoFetchCount += 1
+        await delayedChatInfoGate
+        return new Response(
+          JSON.stringify({
+            code: 0,
+            msg: 'ok',
+            data: {
+              chat_id: TEST_GROUP_CHAT_ID,
+              name: 'Topic Group',
+              owner_id: TEST_OWNER_ID,
+              chat_mode: 'topic',
+              tenant_key: 'tenant_1',
+              user_count: '5',
+            },
+          }),
+          { status: HTTP_STATUS_OK, headers: { 'content-type': 'application/json' } },
+        )
+      }
+      return baseMock.fetchFn(input, init)
+    }
+
+    const adapter = new LarkWebhookAdapter(
+      kernel.root,
+      createBaseLarkConfig({ enterprise: { syncChatRoles: true } }),
+      { fetchFn: customFetch, roleSyncBudgetMs: 40 },
+    )
+    await adapter.start(new AbortController().signal)
+    try {
+      const webhookUrl = `http://127.0.0.1:${String(adapter.listeningPort)}/lark/webhook`
+      const topicSigned = buildSignedEncryptedWebhookRequest(
+        buildLarkMessageWebhookPayload({
+          eventId: 'evt_topic_1',
+          messageId: 'om_topic_child_1',
+          chatId: TEST_GROUP_CHAT_ID,
+          chatType: 'group',
+          senderId: TEST_OWNER_ID,
+          text: 'reply inside topic',
+          rootId: 'om_topic_root_99',
+          threadId: 'omt_topic_opaque_99',
+        }),
+      )
+
+      const startedAt = performance.now()
+      const firstRes = await fetch(webhookUrl, {
+        method: 'POST',
+        headers: topicSigned.headers,
+        body: topicSigned.body,
+      })
+      const elapsedMs = performance.now() - startedAt
+      expect(firstRes.status).toBe(HTTP_STATUS_OK)
+      // Bounded by roleSyncBudgetMs=40ms even though upstream chat-info is still blocked!
+      expect(elapsedMs).toBeLessThan(300)
+      expect(chatInfoFetchCount).toBe(1)
+
+      const topicEvent = inboundEvents[0]
+      expect(topicEvent?.target.threadId).toBe('om_topic_root_99')
+      expect(
+        (topicEvent?.message.metadata as { readonly larkThreadId?: string })?.larkThreadId,
+      ).toBe('omt_topic_opaque_99')
+
+      // Replying to topicEvent.target must call replyMessage on om_topic_root_99 with reply_in_thread=true
+      if (topicEvent === undefined) throw new Error('expected topic inbound event')
+      await kernel.root.protocol.send(topicEvent.target, 'thread answer')
+      expect(replyCalls).toHaveLength(1)
+      expect(replyCalls[0]?.url).toContain('/open-apis/im/v1/messages/om_topic_root_99/reply')
+      expect(replyCalls[0]?.body.reply_in_thread).toBe(true)
+
+      // Release background role sync -> next webhook hits warmed cache immediately with owner role!
+      resolveDelayedChatInfo()
+      await new Promise((resolve) => setTimeout(resolve, 30))
+
+      const secondSigned = buildSignedEncryptedWebhookRequest(
+        buildLarkMessageWebhookPayload({
+          eventId: 'evt_topic_2',
+          messageId: 'om_topic_child_2',
+          chatId: TEST_GROUP_CHAT_ID,
+          chatType: 'group',
+          senderId: TEST_OWNER_ID,
+          text: 'second message with cached roles',
+        }),
+      )
+      const secondRes = await fetch(webhookUrl, {
+        method: 'POST',
+        headers: secondSigned.headers,
+        body: secondSigned.body,
+      })
+      expect(secondRes.status).toBe(HTTP_STATUS_OK)
+      expect(chatInfoFetchCount).toBe(1)
+      expect(inboundEvents[1]?.author.member?.roles).toContain('owner')
+    } finally {
+      resolveDelayedChatInfo()
+      await adapter.stop()
     }
   })
 })

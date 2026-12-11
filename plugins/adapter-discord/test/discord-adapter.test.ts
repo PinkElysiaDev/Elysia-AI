@@ -1811,4 +1811,92 @@ describe('Discord Gateway v10 & REST API v10 adapter', () => {
       await gateway.close()
     }
   })
+
+  it('O2-N1/N2: disables redundant RFC ws.ping watchdog and logs one-shot warning for empty guild messages without MESSAGE_CONTENT', async () => {
+    const restMock = createRecordingFetch(() => createJsonResponse({ id: 'msg-noop' }))
+    const gateway = await startMockDiscordGateway(
+      (conn) => {
+        sendGatewayJson(conn.socket, {
+          op: DiscordGatewayOpcode.HELLO,
+          d: { heartbeat_interval: 30_000 },
+        })
+      },
+      (conn, frame) => {
+        if (frame.op === DiscordGatewayOpcode.IDENTIFY) {
+          sendGatewayJson(conn.socket, {
+            op: DiscordGatewayOpcode.DISPATCH,
+            s: 1,
+            t: 'READY',
+            d: {
+              v: 10,
+              session_id: 'intent-warn-sess',
+              user: { id: BOT_SNOWFLAKE_ID, username: 'ElysiaIntentWarn', bot: true },
+              application: { id: APP_SNOWFLAKE_ID },
+            },
+          })
+        }
+      },
+    )
+    const inboundEvents: InboundMessageEvent[] = []
+    kernel.root.on('protocol/message', (event) => inboundEvents.push(event))
+
+    const adapter = new DiscordGatewayAdapter(
+      kernel.root,
+      DiscordConfigSchema.parse({
+        token: SECRET_BOT_TOKEN,
+        apiBaseUrl: 'https://discord.mock.local/api/v10',
+        gateway: {
+          url: `ws://127.0.0.1:${gateway.port}/gateway`,
+        },
+      }),
+      { fetchFn: restMock.fetchFn, random: () => 0.5 },
+    )
+    kernel.root.protocol.registerAdapter(adapter)
+
+    // Base WsClientAdapter heartbeatIntervalMs must be disabled (0) so Discord relies solely on OP1/OP11.
+    expect(
+      (adapter as unknown as { readonly policy: { readonly heartbeatIntervalMs: number } }).policy
+        .heartbeatIntervalMs,
+    ).toBe(0)
+
+    const ctrl = new AbortController()
+    try {
+      await adapter.start(ctrl.signal)
+      await waitForCondition(() => adapter.activeBot?.status === LoginStatus.ONLINE)
+
+      const conn = gateway.connections[0]
+      if (conn === undefined) throw new Error('expected active gateway connection')
+
+      // Two consecutive empty guild messages with default intents (MESSAGE_CONTENT disabled)
+      for (const msgId of ['empty-1', 'empty-2']) {
+        sendGatewayJson(conn.socket, {
+          op: DiscordGatewayOpcode.DISPATCH,
+          s: msgId === 'empty-1' ? 2 : 3,
+          t: 'MESSAGE_CREATE',
+          d: {
+            id: msgId,
+            channel_id: PARENT_CHANNEL_ID,
+            guild_id: GUILD_SNOWFLAKE_ID,
+            content: '',
+            author: { id: HUMAN_SNOWFLAKE_ID, username: 'Alice', bot: false },
+            timestamp: '2026-01-01T00:00:00.000Z',
+          },
+        })
+      }
+      await waitForCondition(() => inboundEvents.length === 2)
+
+      const intentWarns = kernel.logBuffer
+        .queryAfter(0)
+        .items.filter(
+          (entry) =>
+            entry.level === 'warn' &&
+            entry.message.includes('gateway.privilegedIntents.messageContent'),
+        )
+      expect(intentWarns).toHaveLength(1)
+    } finally {
+      ctrl.abort()
+      await adapter.stop()
+      await gateway.close()
+    }
+  })
 })
