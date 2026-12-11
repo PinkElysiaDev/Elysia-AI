@@ -1,9 +1,16 @@
-import { DatabaseService, SQLITE_MEMORY_PATH, UserFlag } from '@elysia-ai/database'
 import {
+  CacheInvalidationEntity,
+  DatabaseService,
+  SQLITE_MEMORY_PATH,
+  UserFlag,
+} from '@elysia-ai/database'
+import {
+  type Awaitable,
   type ConfigService,
   type ConfigSnapshot,
   type Context,
   createKernel,
+  type Disposable,
   ElysiaError,
   type ElysiaRootConfig,
   HotReloadLevel,
@@ -13,7 +20,7 @@ import {
   Service,
   ShutdownReason,
 } from '@elysia-ai/kernel'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { expandCapabilitiesSafely, hasCapabilityCycle } from '../src/permissions/cycle.ts'
 import {
   DefaultTier,
@@ -39,6 +46,14 @@ const DEFAULT_MAX_STEPS = 24
 const DEFAULT_MAX_TURNS = 8
 const DEFAULT_TEMPERATURE = 0.7
 const DEFAULT_APPROVAL_TIMEOUT_MS = 300_000
+const SMALL_CACHE_SHARDS = 1
+const SMALL_CACHE_CAPACITY = 2
+const SHORT_CACHE_TTL_MS = 50
+const PAGE_LIMIT_TWO = 2
+const PRIORITY_TIE_BASE = 150
+const PRIORITY_TIE_HIGHER = 180
+const CLOCK_ADVANCE_MS = 100
+const NON_POSITIVE_CACHE_VALUE = 0
 
 function createBaseLevels(): readonly PermissionLevelConfig[] {
   return [
@@ -217,6 +232,9 @@ describe('PermissionService two-layer engine, explicit deny veto, and fail-close
   async function setupPermissionStack(options?: {
     readonly levels?: readonly PermissionLevelConfig[]
     readonly getCapabilityParents?: (capability: string) => readonly string[]
+    readonly cacheShardCount?: number
+    readonly cacheMaxSize?: number
+    readonly cacheTtlMs?: number
   }) {
     const capturedLogs: string[] = []
     const kernel = createKernel({
@@ -236,6 +254,9 @@ describe('PermissionService two-layer engine, explicit deny veto, and fail-close
     await kernel.mountRootChild(RootChildGroup.DATABASE, DatabaseService)
     await kernel.mountRootChild(RootChildGroup.BUSINESS, PermissionServiceImpl, {
       getCapabilityParents: options?.getCapabilityParents,
+      cacheShardCount: options?.cacheShardCount,
+      cacheMaxSize: options?.cacheMaxSize,
+      cacheTtlMs: options?.cacheTtlMs,
     })
     const config = kernel.root.get('config', true) as MutableStubConfigService
     const permissions = kernel.root.get('permissions', true) as PermissionServiceImpl
@@ -604,5 +625,280 @@ describe('PermissionService two-layer engine, explicit deny veto, and fail-close
         capability: 'cmd:ping',
       }),
     ).rejects.toThrow(ElysiaError)
+
+    await expect(
+      permissions.grant({
+        subjectType: PolicySubjectType.EVERYONE,
+        subjectId: 'not-wildcard',
+        scopeType: PolicyScopeType.GLOBAL,
+        scopeId: '*',
+        capability: 'cmd:ping',
+      }),
+    ).rejects.toThrow(ElysiaError)
+
+    await expect(
+      permissions.grant({
+        subjectType: PolicySubjectType.USER,
+        subjectId: 'u_blank_cap',
+        scopeType: PolicyScopeType.GLOBAL,
+        scopeId: '*',
+        capability: '   ',
+      }),
+    ).rejects.toThrow(ElysiaError)
+  })
+
+  it('handles capability overwrite warnings, cycle rollback, disposal, and defaultTier deny/unmapped tiers', async () => {
+    const levelsWithoutAlias: readonly PermissionLevelConfig[] = [
+      { id: 'blocked', label: 'Blocked', rank: 0 },
+      { id: 'member', label: 'Member', rank: MEMBER_RANK },
+    ]
+    expect(resolveDefaultTierRank(DefaultTier.MEMBER, levelsWithoutAlias)).toBe(MEMBER_RANK)
+    expect(resolveDefaultTierRank('unknown-tier' as DefaultTier, levelsWithoutAlias)).toBeNull()
+
+    const { permissions, capturedLogs } = await setupPermissionStack({ levels: levelsWithoutAlias })
+    const disposeBase = permissions.registerCapability({
+      id: 'cap.base',
+      description: 'Base',
+      defaultTier: DefaultTier.DENY,
+    })
+    const disposeOwner = permissions.registerCapability({
+      id: 'cap.owner_only',
+      description: 'Owner only',
+      defaultTier: DefaultTier.OWNER,
+    })
+    expect(
+      permissions
+        .listCapabilities()
+        .map((item) => item.id)
+        .sort(),
+    ).toEqual(['cap.base', 'cap.owner_only'])
+
+    const member = makePrincipal({ userId: 'u_m', level: MEMBER_RANK, levelId: 'member' })
+    const denyVerdict = await permissions.explain(member, 'cap.base')
+    expect(denyVerdict.allowed).toBe(false)
+    expect(denyVerdict.code).toBe('DEFAULT_TIER_DENY')
+
+    const missingOwnerVerdict = await permissions.explain(member, 'cap.owner_only')
+    expect(missingOwnerVerdict.allowed).toBe(false)
+    expect(missingOwnerVerdict.code).toBe('LEVEL_INSUFFICIENT')
+    expect(missingOwnerVerdict.summary).toContain('required rank: none')
+
+    // Identical re-registration should not emit conflict warning
+    const disposeSame = permissions.registerCapability({
+      id: 'cap.base',
+      description: 'Base',
+      defaultTier: DefaultTier.DENY,
+    })
+    expect(capturedLogs.some((line) => line.includes('conflicting tier or inheritance'))).toBe(
+      false,
+    )
+
+    // Conflicting tier or inherits length/members logs warning and supersedes previous registration
+    const disposeTierConflict = permissions.registerCapability({
+      id: 'cap.base',
+      description: 'Base upgraded',
+      defaultTier: DefaultTier.MEMBER,
+      inherits: ['cap.owner_only'],
+    })
+    const disposeLenConflict = permissions.registerCapability({
+      id: 'cap.base',
+      description: 'Base multi-inherit',
+      defaultTier: DefaultTier.MEMBER,
+      inherits: ['cap.owner_only', 'cap.extra'],
+    })
+    const disposeElementConflict = permissions.registerCapability({
+      id: 'cap.base',
+      description: 'Base element-swap',
+      defaultTier: DefaultTier.MEMBER,
+      inherits: ['cap.owner_only', 'cap.other'],
+    })
+    expect(capturedLogs.some((line) => line.includes('conflicting tier or inheritance'))).toBe(true)
+
+    // Disposing a superseded registration leaves the active registration intact
+    disposeBase()
+    disposeSame()
+    disposeTierConflict()
+    disposeLenConflict()
+    expect(permissions.listCapabilities().some((item) => item.id === 'cap.base')).toBe(true)
+
+    // Overwriting an existing capability with a cycle rolls back to the previous definition
+    expect(() =>
+      permissions.registerCapability({
+        id: 'cap.base',
+        description: 'Self cycle',
+        defaultTier: DefaultTier.MEMBER,
+        inherits: ['cap.base'],
+      }),
+    ).toThrow(ElysiaError)
+    expect(permissions.listCapabilities().some((item) => item.id === 'cap.base')).toBe(true)
+
+    // Disposing the active registration removes it cleanly
+    disposeElementConflict()
+    disposeOwner()
+    expect(permissions.listCapabilities()).toEqual([])
+  })
+
+  it('supports cursor pagination, capability filters, priority/recency tiebreakers, and anonymous subjects', async () => {
+    const { permissions } = await setupPermissionStack()
+    permissions.registerCapability({
+      id: 'cap.paginated',
+      description: 'Paginated capability',
+      defaultTier: DefaultTier.DENY,
+    })
+
+    const firstAllow = await permissions.grant({
+      subjectType: PolicySubjectType.EVERYONE,
+      subjectId: '*',
+      scopeType: PolicyScopeType.GLOBAL,
+      scopeId: '*',
+      capability: 'cap.paginated',
+      priority: PRIORITY_TIE_BASE,
+    })
+    const higherPriorityAllow = await permissions.grant({
+      subjectType: PolicySubjectType.EVERYONE,
+      subjectId: '*',
+      scopeType: PolicyScopeType.GLOBAL,
+      scopeId: '*',
+      capability: 'cap.paginated',
+      priority: PRIORITY_TIE_HIGHER,
+    })
+    // Same scope and same priority -> newer createdAt wins tiebreaker
+    const nowSpy = vi.spyOn(Date, 'now').mockReturnValue(Date.now() + CLOCK_ADVANCE_MS)
+    try {
+      const newerSamePriority = await permissions.grant({
+        subjectType: PolicySubjectType.EVERYONE,
+        subjectId: '*',
+        scopeType: PolicyScopeType.GLOBAL,
+        scopeId: '*',
+        capability: 'cap.paginated',
+        priority: PRIORITY_TIE_HIGHER,
+      })
+
+      const anonymousPrincipal = makePrincipal({
+        userId: null,
+        level: MEMBER_RANK,
+        levelId: '',
+        roles: ['', 'guest-role'],
+      })
+      const verdict = await permissions.explain(anonymousPrincipal, 'cap.paginated')
+      expect(verdict.allowed).toBe(true)
+      expect(verdict.winningPolicy?.id).toBe(newerSamePriority.id)
+
+      const page1 = await permissions.listPolicies({
+        capability: 'cap.paginated',
+        limit: PAGE_LIMIT_TWO,
+      })
+      expect(page1.items.length).toBe(PAGE_LIMIT_TWO)
+      expect(page1.nextCursor).not.toBeNull()
+
+      const page2 = await permissions.listPolicies({
+        capability: 'cap.paginated',
+        cursor: page1.nextCursor ?? undefined,
+        limit: PAGE_LIMIT_TWO,
+      })
+      expect(page2.items.length).toBe(1)
+      expect(page2.nextCursor).toBeNull()
+
+      // Revoking a non-existent policy and non-existent user returns false / 0
+      expect(await permissions.revoke('missing-policy-id')).toBe(false)
+      expect(await permissions.revokeAllForUser('missing-user-id')).toBe(0)
+      expect(await permissions.revoke(firstAllow.id)).toBe(true)
+      expect(await permissions.revoke(higherPriorityAllow.id)).toBe(true)
+    } finally {
+      nowSpy.mockRestore()
+    }
+  })
+
+  it('evicts sharded LRU entries on capacity and TTL expiry, and handles bus/identity invalidation', async () => {
+    // Verify non-positive cache constructor inputs fall back safely
+    const { permissions: fallbackPermissions } = await setupPermissionStack({
+      cacheShardCount: NON_POSITIVE_CACHE_VALUE,
+      cacheMaxSize: NON_POSITIVE_CACHE_VALUE,
+      cacheTtlMs: NON_POSITIVE_CACHE_VALUE,
+    })
+    fallbackPermissions.registerCapability({
+      id: 'cap.safe',
+      description: 'Safe cache fallback',
+      defaultTier: DefaultTier.MEMBER,
+    })
+    expect(await fallbackPermissions.check(makePrincipal(), 'cap.safe')).toBe(true)
+
+    const { kernel, permissions } = await setupPermissionStack({
+      cacheShardCount: SMALL_CACHE_SHARDS,
+      cacheMaxSize: SMALL_CACHE_CAPACITY,
+      cacheTtlMs: SHORT_CACHE_TTL_MS,
+    })
+    permissions.registerCapability({
+      id: 'cap.cached',
+      description: 'Cached capability',
+      defaultTier: DefaultTier.DENY,
+    })
+
+    const baseTime = 1_700_000_000_000
+    let currentTime = baseTime
+    const nowSpy = vi.spyOn(Date, 'now').mockImplementation(() => currentTime)
+    try {
+      const p1 = makePrincipal({ userId: 'u_cache_1' })
+      const p2 = makePrincipal({ userId: 'u_cache_2' })
+      const p3 = makePrincipal({ userId: 'u_cache_3' })
+
+      // Fill capacity (2) then insert a 3rd entry to trigger LRU eviction
+      expect(await permissions.check(p1, 'cap.cached')).toBe(false)
+      expect(await permissions.check(p2, 'cap.cached')).toBe(false)
+      // Cache hit refreshes recency of p1
+      expect(await permissions.check(p1, 'cap.cached')).toBe(false)
+      expect(await permissions.check(p3, 'cap.cached')).toBe(false)
+
+      // Advance time past TTL to hit expired-entry eviction branch
+      currentTime = baseTime + SHORT_CACHE_TTL_MS + CLOCK_ADVANCE_MS
+      expect(await permissions.check(p1, 'cap.cached')).toBe(false)
+    } finally {
+      nowSpy.mockRestore()
+    }
+
+    // Publish unrelated and relevant cache invalidation events through DB bus
+    await kernel.root.db.invalidation.publish({
+      entity: CacheInvalidationEntity.IDENTITY,
+      key: 'ignored',
+      originId: 'remote-node',
+      timestamp: Date.now(),
+    })
+    await kernel.root.db.invalidation.publish({
+      entity: CacheInvalidationEntity.CONFIG,
+      key: 'runtime.permissionLevels',
+      originId: 'remote-node',
+      timestamp: Date.now(),
+    })
+
+    // Dynamically register an identity service after permissions init to test late internal/service binding
+    const removalListeners = new Set<(userId: string) => Awaitable<void>>()
+    class StubIdentityService extends Service {
+      static readonly provide = 'identity' as const
+      constructor(ctx: Context) {
+        super(ctx, StubIdentityService.provide)
+      }
+      onUserRemoved(listener: (userId: string) => Awaitable<void>): Disposable {
+        removalListeners.add(listener)
+        return () => {
+          removalListeners.delete(listener)
+        }
+      }
+    }
+
+    await kernel.mountRootChild(RootChildGroup.BUSINESS, StubIdentityService)
+    await permissions.grant({
+      subjectType: PolicySubjectType.USER,
+      subjectId: 'u_removed',
+      scopeType: PolicyScopeType.GLOBAL,
+      scopeId: '*',
+      capability: 'cap.cached',
+    })
+    const removedPrincipal = makePrincipal({ userId: 'u_removed' })
+    expect(await permissions.check(removedPrincipal, 'cap.cached')).toBe(true)
+
+    for (const listener of removalListeners) {
+      await listener('u_removed')
+    }
+    expect(await permissions.check(removedPrincipal, 'cap.cached')).toBe(false)
   })
 })
