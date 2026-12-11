@@ -23,8 +23,8 @@ import {
   describePreMigrationBackupStrategy,
   type PreMigrationBackupGuidance,
   runDialectWriteTransaction,
-  stripSqlCommentsAndLiterals,
 } from './pg-compat.ts'
+import { assertTokenizedPluginSqlAllowed } from './sql-guard.ts'
 import {
   type AppliedMigrationRecord,
   DbDialect,
@@ -98,89 +98,16 @@ const LOCK_UNLINK_RETRY_DELAY_MS = 10
 const RETRYABLE_FS_LOCK_ERROR_CODES: ReadonlySet<string> = new Set(['EBUSY', 'EPERM', 'EACCES'])
 const FS_ERROR_EXISTS = 'EEXIST'
 const FS_ERROR_NOT_FOUND = 'ENOENT'
-
-const FORBIDDEN_PLUGIN_STATEMENT_PATTERN =
-  /^\s*(?:(?:PRAGMA|ATTACH|DETACH|VACUUM|BEGIN|COMMIT|END|ROLLBACK|SAVEPOINT|RELEASE|REINDEX|COPY|GRANT|REVOKE|LOCK|CLUSTER|ANALYZE|DO|SET|RESET|DISCARD|LISTEN|UNLISTEN|NOTIFY|PREPARE|EXECUTE|DEALLOCATE|COMMENT)\b|(?:CREATE|ALTER|DROP)\s+(?:SCHEMA|EXTENSION|ROLE|USER|DATABASE|TABLESPACE|FUNCTION|PROCEDURE|SYSTEM)\b)/i
-
-const IDENT_TOKEN =
-  '(?:"[^"]+"|`[^`]+`|\\[[^\\]]+\\]|[A-Za-z_][A-Za-z0-9_]*)(?:\\s*\\.\\s*(?:"[^"]+"|`[^`]+`|\\[[^\\]]+\\]|[A-Za-z_][A-Za-z0-9_]*))?'
-const IDENT_LIST_TOKEN = `${IDENT_TOKEN}(?:\\s*,\\s*${IDENT_TOKEN})*`
-
-const TABLE_MUTATION_PATTERNS: readonly RegExp[] = [
-  new RegExp(
-    `\\bCREATE\\s+(?:(?:TEMP|TEMPORARY|UNLOGGED)\\s+)?(?:VIRTUAL\\s+)?TABLE\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?(${IDENT_TOKEN})`,
-    'gi',
-  ),
-  new RegExp(`\\bALTER\\s+TABLE\\s+(?:IF\\s+EXISTS\\s+)?(?:ONLY\\s+)?(${IDENT_TOKEN})`, 'gi'),
-  new RegExp(
-    `\\bALTER\\s+TABLE\\s+(?:IF\\s+EXISTS\\s+)?(?:ONLY\\s+)?${IDENT_TOKEN}\\s+RENAME\\s+TO\\s+(${IDENT_TOKEN})`,
-    'gi',
-  ),
-  new RegExp(
-    `\\bCREATE\\s+(?:OR\\s+REPLACE\\s+)?(?:(?:TEMP|TEMPORARY|MATERIALIZED)\\s+)?VIEW\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?(${IDENT_TOKEN})`,
-    'gi',
-  ),
-  new RegExp(
-    `\\bALTER\\s+(?:MATERIALIZED\\s+)?VIEW\\s+(?:IF\\s+EXISTS\\s+)?(${IDENT_TOKEN})`,
-    'gi',
-  ),
-  new RegExp(
-    `\\bALTER\\s+(?:MATERIALIZED\\s+)?VIEW\\s+(?:IF\\s+EXISTS\\s+)?${IDENT_TOKEN}\\s+RENAME\\s+TO\\s+(${IDENT_TOKEN})`,
-    'gi',
-  ),
-  new RegExp(`\\bREFRESH\\s+MATERIALIZED\\s+VIEW\\s+(?:CONCURRENTLY\\s+)?(${IDENT_TOKEN})`, 'gi'),
-  new RegExp(`\\bMERGE\\s+INTO\\s+(?:ONLY\\s+)?(${IDENT_TOKEN})`, 'gi'),
-  new RegExp(
-    `\\bINSERT\\s+(?:OR\\s+(?:ABORT|FAIL|IGNORE|REPLACE|ROLLBACK)\\s+)?INTO\\s+(${IDENT_TOKEN})`,
-    'gi',
-  ),
-  new RegExp(`\\bREPLACE\\s+INTO\\s+(${IDENT_TOKEN})`, 'gi'),
-  new RegExp(
-    `(?<!\\b(?:ON|DO|BEFORE|AFTER|OF|FOR)\\s+)\\bUPDATE\\s+(?:OR\\s+(?:ABORT|FAIL|IGNORE|REPLACE|ROLLBACK)\\s+)?(?:ONLY\\s+)?(${IDENT_TOKEN})`,
-    'gi',
-  ),
-  new RegExp(`\\bDELETE\\s+FROM\\s+(?:ONLY\\s+)?(${IDENT_TOKEN})`, 'gi'),
-  new RegExp(`\\bPARTITION\\s+OF\\s+(${IDENT_TOKEN})`, 'gi'),
-  new RegExp(`\\b(?:ATTACH|DETACH)\\s+PARTITION\\s+(${IDENT_TOKEN})`, 'gi'),
-]
-
-const TABLE_LIST_MUTATION_PATTERNS: readonly RegExp[] = [
-  new RegExp(`\\bDROP\\s+TABLE\\s+(?:IF\\s+EXISTS\\s+)?(${IDENT_LIST_TOKEN})`, 'gi'),
-  new RegExp(
-    `\\bDROP\\s+(?:MATERIALIZED\\s+)?VIEW\\s+(?:IF\\s+EXISTS\\s+)?(${IDENT_LIST_TOKEN})`,
-    'gi',
-  ),
-  new RegExp(`\\bTRUNCATE\\s+(?:TABLE\\s+)?(?:ONLY\\s+)?(${IDENT_LIST_TOKEN})`, 'gi'),
-  new RegExp(`\\bINHERITS\\s*\\(\\s*(${IDENT_LIST_TOKEN})\\s*\\)`, 'gi'),
-]
-
-const ALTER_TABLE_START_PATTERN = /^\s*ALTER\s+TABLE\b/i
-const ALTER_TABLE_INHERIT_PATTERN = new RegExp(
-  `(?<!\\b(?:ADD|DROP|ALTER|RENAME|COLUMN)\\s+)\\b(?:NO\\s+)?INHERIT\\s+(${IDENT_TOKEN})`,
-  'gi',
-)
-
-const CREATE_INDEX_PATTERN = new RegExp(
-  `\\bCREATE\\s+(?:UNIQUE\\s+)?INDEX\\s+(?:CONCURRENTLY\\s+)?(?:IF\\s+NOT\\s+EXISTS\\s+)?(${IDENT_TOKEN})\\s+ON\\s+(?:ONLY\\s+)?(${IDENT_TOKEN})`,
-  'gi',
-)
-const DROP_INDEX_PATTERN = new RegExp(
-  `\\bDROP\\s+INDEX\\s+(?:CONCURRENTLY\\s+)?(?:IF\\s+EXISTS\\s+)?(${IDENT_LIST_TOKEN})`,
-  'gi',
-)
-const ALTER_INDEX_PATTERN = new RegExp(
-  `\\bALTER\\s+INDEX\\s+(?:IF\\s+EXISTS\\s+)?(${IDENT_TOKEN})(?:\\s+RENAME\\s+TO\\s+(${IDENT_TOKEN}))?`,
-  'gi',
-)
-const CREATE_TRIGGER_PATTERN = new RegExp(
-  `\\bCREATE\\s+(?:TEMP\\s+|TEMPORARY\\s+)?TRIGGER\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?(${IDENT_TOKEN})[\\s\\S]+?\\bON\\s+(${IDENT_TOKEN})`,
-  'gi',
-)
-const DROP_TRIGGER_PATTERN = new RegExp(
-  `\\bDROP\\s+TRIGGER\\s+(?:IF\\s+EXISTS\\s+)?(${IDENT_TOKEN})`,
-  'gi',
-)
-const FOREIGN_KEY_REFERENCES_PATTERN = new RegExp(`\\bREFERENCES\\s+(${IDENT_TOKEN})`, 'gi')
+const DEFAULT_PG_LOCK_TIMEOUT_MS = 30_000
+const PG_CONNECTION_CLOSED_CODES: ReadonlySet<string> = new Set([
+  'ECONNRESET',
+  'EPIPE',
+  '57P01',
+  '57P02',
+  '57P03',
+  '08006',
+  '08003',
+])
 
 let nextBackupSequence = 0
 
@@ -352,95 +279,10 @@ export function assertPluginIndexName(indexName: string, pluginShortName: string
   return normalized
 }
 
-function assertForeignKeyTargetsInStatement(statement: string, pluginShortName: string): void {
-  const requiredPrefix = `${pluginShortName}${PLUGIN_TABLE_SEPARATOR}`
-  for (const match of statement.matchAll(FOREIGN_KEY_REFERENCES_PATTERN)) {
-    const rawTarget = match[FIRST_CAPTURE_GROUP]
-    if (!rawTarget) continue
-    const normalizedTarget = unquoteSqlIdentifier(rawTarget, pluginShortName)
-    if (CORE_TABLE_NAME_SET.has(normalizedTarget) || !normalizedTarget.startsWith(requiredPrefix)) {
-      throw new MigrationError({
-        code: MigrationErrorCode.FORBIDDEN_CROSS_DOMAIN_FK,
-        message: `Plugin "${pluginShortName}" cannot declare physical foreign key referencing "${normalizedTarget}"; cross-domain foreign keys are forbidden`,
-        httpStatus: HTTP_STATUS_BAD_REQUEST,
-        details: { pluginShortName, referencedTable: normalizedTarget },
-      })
-    }
-  }
-}
-
-function assertPatternGroupValid(
-  statement: string,
-  pattern: RegExp,
-  groupIndex: number,
-  validateIdentifier: (identifier: string) => void,
-): void {
-  for (const match of statement.matchAll(pattern)) {
-    const captured = match[groupIndex]
-    if (captured) {
-      validateIdentifier(captured)
-    }
-  }
-}
-
-function assertIdentifierListPatternValid(
-  statement: string,
-  pattern: RegExp,
-  validateIdentifier: (identifier: string) => void,
-): void {
-  assertPatternGroupValid(statement, pattern, FIRST_CAPTURE_GROUP, (identifierList) => {
-    for (const rawItem of identifierList.split(',')) {
-      validateIdentifier(rawItem)
-    }
-  })
-}
-
-function assertSinglePluginStatementAllowed(statement: string, pluginShortName: string): void {
-  if (FORBIDDEN_PLUGIN_STATEMENT_PATTERN.test(statement)) {
-    throw new MigrationError({
-      code: MigrationErrorCode.FORBIDDEN_TABLE_ACCESS,
-      message: `Plugin "${pluginShortName}" migration attempted a forbidden SQL control command`,
-      httpStatus: HTTP_STATUS_BAD_REQUEST,
-      details: { pluginShortName },
-    })
-  }
-
-  const assertTable = (identifier: string): void => {
-    assertPluginTableName(identifier, pluginShortName)
-  }
-  const assertIndex = (identifier: string): void => {
-    assertPluginIndexName(identifier, pluginShortName)
-  }
-
-  for (const pattern of TABLE_MUTATION_PATTERNS) {
-    assertPatternGroupValid(statement, pattern, FIRST_CAPTURE_GROUP, assertTable)
-  }
-  for (const pattern of TABLE_LIST_MUTATION_PATTERNS) {
-    assertIdentifierListPatternValid(statement, pattern, assertTable)
-  }
-  assertPatternGroupValid(statement, CREATE_INDEX_PATTERN, FIRST_CAPTURE_GROUP, assertIndex)
-  assertPatternGroupValid(statement, CREATE_INDEX_PATTERN, SECOND_CAPTURE_GROUP, assertTable)
-  assertIdentifierListPatternValid(statement, DROP_INDEX_PATTERN, assertIndex)
-  assertPatternGroupValid(statement, ALTER_INDEX_PATTERN, FIRST_CAPTURE_GROUP, assertIndex)
-  assertPatternGroupValid(statement, ALTER_INDEX_PATTERN, SECOND_CAPTURE_GROUP, assertIndex)
-  assertPatternGroupValid(statement, CREATE_TRIGGER_PATTERN, FIRST_CAPTURE_GROUP, assertTable)
-  assertPatternGroupValid(statement, CREATE_TRIGGER_PATTERN, SECOND_CAPTURE_GROUP, assertTable)
-  assertPatternGroupValid(statement, DROP_TRIGGER_PATTERN, FIRST_CAPTURE_GROUP, assertTable)
-  if (ALTER_TABLE_START_PATTERN.test(statement)) {
-    assertPatternGroupValid(
-      statement,
-      ALTER_TABLE_INHERIT_PATTERN,
-      FIRST_CAPTURE_GROUP,
-      assertTable,
-    )
-  }
-  assertForeignKeyTargetsInStatement(statement, pluginShortName)
-}
-
 /**
- * Inspect raw SQL executed during a plugin migration and reject any DDL/DML statement touching
- * core tables, other plugins' tables, invalid index prefixes, control commands, or cross-domain
- * physical foreign keys.
+ * Inspect raw SQL executed during a plugin migration via a fail-closed SQL tokenizer and reject
+ * any DDL/DML statement touching core tables, other plugins' tables, invalid index prefixes,
+ * cross-table reads/CTAS, control commands, restricted admin functions, or cross-domain physical FKs.
  *
  * @param rawSql - SQL text about to be executed inside a plugin migration.
  * @param pluginShortName - Validated owning plugin short name.
@@ -448,15 +290,11 @@ function assertSinglePluginStatementAllowed(statement: string, pluginShortName: 
  */
 export function assertPluginSqlAllowed(rawSql: string, pluginShortName: string): void {
   assertValidPluginShortName(pluginShortName)
-  const sanitized = stripSqlCommentsAndLiterals(rawSql)
-  const statements = sanitized
-    .split(';')
-    .map((segment) => segment.trim())
-    .filter((segment) => segment.length > 0)
-
-  for (const statement of statements) {
-    assertSinglePluginStatementAllowed(statement, pluginShortName)
-  }
+  assertTokenizedPluginSqlAllowed(rawSql, {
+    pluginShortName,
+    assertTable: (identifier) => assertPluginTableName(identifier, pluginShortName),
+    assertIndex: (identifier) => assertPluginIndexName(identifier, pluginShortName),
+  })
 }
 
 function createGuardedDialect(dialect: DbDialect, guardedDriver: Driver): Dialect {
@@ -688,6 +526,50 @@ async function withSqliteScopeLock<TResult>(
   }
 }
 
+function isPostgresConnectionDropError(error: unknown): boolean {
+  if (typeof error !== 'object' || error === null) return false
+  const candidate = error as { readonly code?: unknown; readonly message?: unknown }
+  if (typeof candidate.code === 'string' && PG_CONNECTION_CLOSED_CODES.has(candidate.code)) {
+    return true
+  }
+  return (
+    typeof candidate.message === 'string' &&
+    /connection terminated|client was closed|socket hang up/i.test(candidate.message)
+  )
+}
+
+async function acquirePostgresAdvisoryLock(
+  pinnedDb: Kysely<DatabaseSchema>,
+  scope: string,
+  lockKey: number,
+  timeoutMs: number,
+): Promise<void> {
+  const deadlineMs = Date.now() + Math.max(0, timeoutMs)
+  let retryDelayMs = LOCK_RETRY_INITIAL_DELAY_MS
+
+  while (true) {
+    const result = await sql<{ readonly acquired: boolean }>`
+      SELECT pg_try_advisory_lock(${sql.lit(lockKey)}) AS acquired
+    `.execute(pinnedDb)
+    if (result.rows[0]?.acquired === true) {
+      return
+    }
+    const remainingMs = deadlineMs - Date.now()
+    if (remainingMs <= 0) {
+      throw new MigrationError({
+        code: MigrationErrorCode.EXECUTION_FAILED,
+        message: `Timed out after ${String(timeoutMs)}ms waiting for PostgreSQL advisory lock on scope "${scope}"`,
+        httpStatus: HTTP_STATUS_SERVICE_UNAVAILABLE,
+        retryable: true,
+        details: { scope, lockKey, timeoutMs },
+      })
+    }
+    const jitterMs = Math.floor(Math.random() * LOCK_RETRY_JITTER_MAX_MS)
+    await sleepMs(Math.min(remainingMs, retryDelayMs + jitterMs))
+    retryDelayMs = Math.min(LOCK_RETRY_MAX_DELAY_MS, retryDelayMs * LOCK_RETRY_BACKOFF_FACTOR)
+  }
+}
+
 async function unlockPostgresAdvisoryLock(
   pinnedDb: Kysely<DatabaseSchema>,
   lockKey: number,
@@ -696,7 +578,7 @@ async function unlockPostgresAdvisoryLock(
   try {
     await sql`SELECT pg_advisory_unlock(${sql.lit(lockKey)})`.execute(pinnedDb)
   } catch (unlockError) {
-    if (!shouldSuppressError) {
+    if (!shouldSuppressError && !isPostgresConnectionDropError(unlockError)) {
       throw unlockError
     }
   }
@@ -705,11 +587,12 @@ async function unlockPostgresAdvisoryLock(
 async function withPostgresScopeLock<TResult>(
   db: Kysely<DatabaseSchema>,
   scope: string,
+  timeoutMs: number,
   work: (pinnedDb: Kysely<DatabaseSchema>) => Promise<TResult>,
 ): Promise<TResult> {
   const lockKey = computeMigrationScopeLockKey(scope)
   return db.connection().execute(async (pinnedDb) => {
-    await sql`SELECT pg_advisory_lock(${sql.lit(lockKey)})`.execute(pinnedDb)
+    await acquirePostgresAdvisoryLock(pinnedDb, scope, lockKey, timeoutMs)
     let hasPrimaryError = false
     try {
       return await work(pinnedDb)
@@ -1068,7 +951,12 @@ export class MigrationRunner {
     work: (lockedDb: Kysely<DatabaseSchema>) => Promise<TResult>,
   ): Promise<TResult> {
     if (this.#dialect === DbDialect.POSTGRES) {
-      return withPostgresScopeLock(this.#db, scope, work)
+      return withPostgresScopeLock(
+        this.#db,
+        scope,
+        this.#busyTimeoutMs ?? DEFAULT_PG_LOCK_TIMEOUT_MS,
+        work,
+      )
     }
     const lockPath = this.#resolveSqliteLockPath()
     if (!lockPath) {

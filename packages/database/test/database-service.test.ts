@@ -218,6 +218,9 @@ function createInMemoryServicePgPool(): {
       return {
         query: (async (sqlText: string, parameters: readonly unknown[]) => {
           executedSql.push(sqlText)
+          if (sqlText.includes('pg_try_advisory_lock(')) {
+            return { command: 'SELECT', rowCount: 1, rows: [{ acquired: true }] }
+          }
           if (sqlText.includes('from "schema_migrations"')) {
             return { command: 'SELECT', rowCount: migrationRows.length, rows: migrationRows }
           }

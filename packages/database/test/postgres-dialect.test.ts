@@ -613,6 +613,9 @@ describe('PostgreSQL Compatibility Helpers (pg-compat.ts) & MigrationRunner PG M
     const appliedMigrations: Record<string, unknown>[] = []
     const { factory, getCreatedPool } = createFakePoolFactory({
       async onQuery(sqlText, parameters) {
+        if (sqlText.includes('pg_try_advisory_lock(')) {
+          return { command: 'SELECT', rowCount: 1, rows: [{ acquired: true }] }
+        }
         if (sqlText.includes('from "schema_migrations"')) {
           return { command: 'SELECT', rowCount: appliedMigrations.length, rows: appliedMigrations }
         }
@@ -708,10 +711,13 @@ describe('PostgreSQL Compatibility Helpers (pg-compat.ts) & MigrationRunner PG M
     }
   })
 
-  it('acquires and releases session-scoped pg_advisory_lock on the same pinned connection during PG migrations', async () => {
+  it('acquires and releases session-scoped pg_try_advisory_lock on the same pinned connection with bounded timeout', async () => {
     const appliedMigrations: Record<string, unknown>[] = []
     const { factory, getCreatedPool } = createFakePoolFactory({
       async onQuery(sqlText, parameters) {
+        if (sqlText.includes('pg_try_advisory_lock(')) {
+          return { command: 'SELECT', rowCount: 1, rows: [{ acquired: true }] }
+        }
         if (sqlText.includes('from "schema_migrations"')) {
           return { command: 'SELECT', rowCount: appliedMigrations.length, rows: appliedMigrations }
         }
@@ -742,7 +748,7 @@ describe('PostgreSQL Compatibility Helpers (pg-compat.ts) & MigrationRunner PG M
 
     const queries = getCreatedPool().executedQueries
     const lockIndex = queries.findIndex((entry) =>
-      entry.sql.includes(`pg_advisory_lock(${expectedLockKey})`),
+      entry.sql.includes(`pg_try_advisory_lock(${expectedLockKey})`),
     )
     const selectAppliedIndex = queries.findIndex((entry) =>
       entry.sql.includes('from "schema_migrations"'),
@@ -778,7 +784,7 @@ describe('PostgreSQL Compatibility Helpers (pg-compat.ts) & MigrationRunner PG M
 
     const failureQueries = queries.slice(queryCountBeforeFailure)
     const failLock = failureQueries.find((entry) =>
-      entry.sql.includes(`pg_advisory_lock(${expectedLockKey})`),
+      entry.sql.includes(`pg_try_advisory_lock(${expectedLockKey})`),
     )
     const failUnlock = failureQueries.find((entry) =>
       entry.sql.includes(`pg_advisory_unlock(${expectedLockKey})`),
@@ -787,6 +793,30 @@ describe('PostgreSQL Compatibility Helpers (pg-compat.ts) & MigrationRunner PG M
     expect(failUnlock).toBeDefined()
     expect(failLock?.clientId).toBe(failUnlock?.clientId)
     await handle.destroy()
+
+    // Verify bounded timeout fails closed with retryable HTTP 503 MigrationError when lock stays busy.
+    const busyFactory = createFakePoolFactory({
+      async onQuery(sqlText) {
+        if (sqlText.includes('pg_try_advisory_lock(')) {
+          return { command: 'SELECT', rowCount: 1, rows: [{ acquired: false }] }
+        }
+        return { command: 'SELECT', rowCount: 0, rows: [] }
+      },
+    })
+    const busyHandle = createPostgresConnection({
+      connectionString: PG_TEST_URL,
+      poolFactory: busyFactory.factory,
+    })
+    const busyRunner = new MigrationRunner({
+      db: busyHandle.kysely,
+      dialect: DbDialect.POSTGRES,
+      busyTimeoutMs: 60,
+    })
+    await expect(busyRunner.runCoreMigrations()).rejects.toMatchObject({
+      httpStatus: 503,
+      retryable: true,
+    })
+    await busyHandle.destroy()
   })
 
   it('executes pg_advisory_xact_lock before SELECT MAX(rev) inside PostgreSQL config_revisions audit transactions', async () => {
@@ -794,6 +824,9 @@ describe('PostgreSQL Compatibility Helpers (pg-compat.ts) & MigrationRunner PG M
     const appliedMigrations: Record<string, unknown>[] = []
     const { factory, getCreatedPool } = createFakePoolFactory({
       async onQuery(sqlText, parameters) {
+        if (sqlText.includes('pg_try_advisory_lock(')) {
+          return { command: 'SELECT', rowCount: 1, rows: [{ acquired: true }] }
+        }
         if (sqlText.includes('from "schema_migrations"')) {
           return { command: 'SELECT', rowCount: appliedMigrations.length, rows: appliedMigrations }
         }

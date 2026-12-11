@@ -1163,4 +1163,44 @@ describe('Plugin Migration Prefix Whitelist, Reserved Names & Runtime SQL Guardr
     )
     expect(await runner.listAppliedMigrations('plugin:foo')).toHaveLength(0)
   })
+
+  it('blocks all R2-N9 lexical bypasses (no-space quotes/brackets/single-quotes, Unicode/CJK names, CTAS, SELECT INTO, pg_advisory_lock)', () => {
+    const r2N9BypassStatements = [
+      'DROP TABLE"users"',
+      'UPDATE"users" SET level=999',
+      'DELETE FROM"users"',
+      'INSERT INTO"users"(id) VALUES (\'x\')',
+      "DELETE FROM'users'",
+      'DELETE FROM[users]',
+      'CREATE INDEX 中文索引 ON users(id)',
+      'CREATE TABLE 中文表 (id TEXT PRIMARY KEY)',
+      'CREATE TABLE rss__copy AS SELECT * FROM users',
+      'CREATE VIEW rss__v AS SELECT * FROM users',
+      'SELECT * INTO rss__stolen FROM users',
+      'SELECT pg_advisory_lock(12345)',
+      'SELECT pg_try_advisory_lock(12345)',
+      'SELECT pg_advisory_unlock(12345)',
+      'SELECT set_config(\'search_path\', \'pg_catalog\', false)',
+      '/* outer /* nested */ comment */ DROP TABLE"users"',
+    ]
+
+    for (const statement of r2N9BypassStatements) {
+      expectSyncMigrationError(
+        () => assertPluginSqlAllowed(statement, 'rss'),
+        MigrationErrorCode.FORBIDDEN_TABLE_ACCESS,
+        HTTP_STATUS_BAD_REQUEST,
+      )
+    }
+
+    // Valid plugin CTE + self-table CTAS/SELECT/INSERT remain permitted.
+    const legitimateStatements = [
+      'WITH recent AS (SELECT id FROM rss__items) INSERT INTO rss__archive SELECT id FROM recent',
+      'CREATE TABLE rss__snapshot AS SELECT id, EXTRACT(EPOCH FROM created_at) AS ts FROM rss__items',
+      'DELETE FROM"rss__items" WHERE id = 1',
+      'CREATE INDEX idx_rss__items_created ON rss__items(created_at)',
+    ]
+    for (const statement of legitimateStatements) {
+      expect(() => assertPluginSqlAllowed(statement, 'rss')).not.toThrow()
+    }
+  })
 })
