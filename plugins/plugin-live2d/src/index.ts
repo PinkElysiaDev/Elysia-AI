@@ -1,10 +1,11 @@
 /**
- * Public entrypoint for `@elysia-ai/plugin-live2d` (L6 database-free Live2D avatar plugin).
+ * Public entrypoint for `@elysia-ai/plugin-live2d` (L6 database-free cross-platform WebGL
+ * Live2D avatar plugin).
  *
- * Exposes `Live2dService` (`ctx.live2d`), `Live2dPluginConfig`, untrusted model package
- * security validator, WS JSON-RPC 2.0 client & managed/attach process manager, 30Hz
- * audio-driven lip-sync smoother, echo-suppressed L0 config writeback coordinator, and
- * the four isolated optional addons (`audio`, `commands`, `agent`, `webui`).
+ * Exposes `Live2dService` (`ctx.live2d`), `Live2dPluginConfig`, TOCTOU-free untrusted model
+ * package validator, cross-platform `Live2dWebglHub` & WebGL2 renderer assets (`webgl-cubism`
+ * / `webgl-preview`), 30Hz audio-driven lip-sync smoother, echo-suppressed L0 config writeback
+ * coordinator, and isolated optional addons (`audio`, `permissions`, `commands`, `agent`, `webui`).
  */
 
 import { Live2dPluginConfig } from './config.ts'
@@ -44,12 +45,14 @@ export {
   LIVE2D_WEBUI_SLOT_ASSET_HASH,
   LIVE2D_WEBUI_SLOT_ID,
   LIVE2D_WEBUI_TARGET_SLOT,
+  type WebuiLive2dPublicAppOptionsLike,
   type WebuiLive2dRpcSpecLike,
   type WebuiLive2dSeam,
   type WebuiLive2dSlotLike,
 } from './addons/webui-addon.ts'
 export {
   type CreateLive2dErrorOptions,
+  CUBISM_CORE_JS_FILENAME,
   createLive2dError,
   DEFAULT_BG_ALPHA,
   DEFAULT_BG_COLOR,
@@ -57,12 +60,14 @@ export {
   DEFAULT_LIP_SYNC_GAIN,
   DEFAULT_LIVE2D_HOST,
   DEFAULT_LIVE2D_PORT,
+  DEFAULT_LIVE2D_SDK_DIR,
   DEFAULT_MODELS_DIR,
   DEFAULT_PHYSICS_SPEED,
   DEFAULT_SCALE_FACTOR,
   DEFAULT_STAGE_BG_DIR,
   DEFAULT_WINDOW_HEIGHT,
   DEFAULT_WINDOW_WIDTH,
+  DYNAMIC_LIVE2D_PORT,
   formatLive2dErrorMessage,
   HEX_COLOR_PATTERN,
   LIVE2D_EVENT_EXECUTOR_ERROR,
@@ -71,6 +76,7 @@ export {
   LIVE2D_EVENT_STAGE_CHANGED,
   LIVE2D_EVENT_WINDOW_MOVED,
   LIVE2D_PACKAGE_NAME,
+  LIVE2D_PUBLIC_BASE_PATH,
   LIVE2D_SERVICE_KEY,
   Live2dBgMode,
   type Live2dDisplayPayload,
@@ -78,7 +84,6 @@ export {
   Live2dEmotionMappingSchema,
   Live2dErrorCode,
   type Live2dExecutorErrorEvent,
-  Live2dExecutorMode,
   Live2dExecutorState,
   type Live2dExecutorStateEvent,
   type Live2dExtraAssetConfig,
@@ -91,10 +96,15 @@ export {
   type Live2dPlayMotionOptions,
   Live2dPluginConfig,
   type Live2dPluginConfigInput,
+  Live2dRenderBackend,
   type Live2dServiceApi,
   type Live2dStageChangedEvent,
   Live2dStageConfig,
+  type Live2dSubtitleState,
   Live2dTransformConfig,
+  type Live2dWebglModelAssets,
+  type Live2dWebglPushFrame,
+  type Live2dWebglStatePayload,
   Live2dWindowConfig,
   type Live2dWindowMovedEvent,
   MAX_BG_ALPHA,
@@ -168,6 +178,7 @@ export {
   type ModelValidationResult,
   type ParsedImageDimensions,
   parseImageHeaderBytes,
+  readConfinedFileBounded,
   scanModelsDirectory,
   type ValidatedExpressionAsset,
   type ValidatedModelPackage,
@@ -179,44 +190,28 @@ export {
   validateStageBackgroundImage,
 } from './model-validator.ts'
 export {
-  computeReconnectBackoffMs,
-  DEFAULT_LIVE2D_PORT_PROBE_TIMEOUT_MS,
-  DEFAULT_LIVE2D_PROBE_INTERVAL_MS,
-  DEFAULT_LIVE2D_RECONNECT_BASE_MS,
-  DEFAULT_LIVE2D_RECONNECT_MAX_MS,
-  DEFAULT_LIVE2D_STARTUP_TIMEOUT_MS,
-  isLoopbackPortListening,
-  LIVE2D_TOKEN_ENV_VAR,
-  type Live2dPortProbeFn,
-  Live2dProcessManager,
-  type Live2dProcessManagerOptions,
-  type Live2dProcessSpawnFn,
-  type Live2dProcessSpawnOptions,
-  type ManagedLive2dChildProcess,
-} from './process-manager.ts'
-export {
-  DEFAULT_LIVE2D_HANDSHAKE_TIMEOUT_MS,
-  DEFAULT_LIVE2D_HEARTBEAT_INTERVAL_MS,
-  DEFAULT_LIVE2D_HEARTBEAT_TIMEOUT_MS,
-  DEFAULT_LIVE2D_RPC_TIMEOUT_MS,
-  DEFAULT_LIVE2D_SHUTDOWN_TIMEOUT_MS,
-  JSONRPC_VERSION,
-  LIVE2D_EXPECTED_EXECUTOR_ROLE,
-  LIVE2D_EXPECTED_PROTOCOL_VERSION,
-  type Live2dHelloInfo,
-  Live2dNotificationMethod,
-  Live2dRpcClient,
-  type Live2dRpcClientOptions,
-  Live2dRpcMethod,
-  type Live2dRpcNotificationHandlers,
-  MAX_LIVE2D_PING_FAILURES,
-  parseLive2dHelloResult,
-} from './rpc-client.ts'
-export {
   createLive2dPlugin,
   Live2dService,
   type Live2dServiceRuntimeOptions,
 } from './service.ts'
+export {
+  LIVE2D_WS_CLOSE_GOING_AWAY,
+  LIVE2D_WS_CLOSE_SLOW_CONSUMER,
+  LIVE2D_WS_CLOSE_UNAUTHORIZED,
+  type Live2dPublicFetchApp,
+  Live2dWebglHub,
+  type Live2dWebglHubOptions,
+  type Live2dWsUpgradeContext,
+  MAX_CUBISM_CORE_JS_BYTES,
+  MAX_LIVE2D_WS_BUFFERED_BYTES,
+  MAX_LIVE2D_WS_CLIENTS,
+  MAX_LIVE2D_WS_INBOUND_BYTES,
+} from './webgl-hub.ts'
+export {
+  buildLive2dWebglHtml,
+  LIVE2D_WEBGL_CSP_HEADER,
+  LIVE2D_WEBGL_RENDERER_SCRIPT,
+} from './webgl-renderer-assets.ts'
 
 /** Standard Cordis config schema export alias for loader introspection. */
 export const Config = Live2dPluginConfig

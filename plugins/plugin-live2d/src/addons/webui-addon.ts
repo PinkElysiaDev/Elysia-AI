@@ -14,12 +14,15 @@ import {
 } from '@elysia-ai/kernel'
 import { z } from 'zod'
 import {
+  LIVE2D_PUBLIC_BASE_PATH,
   LIVE2D_SERVICE_KEY,
+  Live2dRenderBackend,
   type Live2dServiceApi,
   Live2dStageConfig,
   Live2dTransformConfig,
   Live2dWindowConfig,
 } from '../config.ts'
+import type { Live2dPublicFetchApp, Live2dWebglHub, Live2dWsUpgradeContext } from '../webgl-hub.ts'
 
 /** Canonical sub-plugin identifier for the Live2D WebUI RPC & slot extension. */
 export const LIVE2D_WEBUI_ADDON_NAME = 'plugin-live2d:webui' as const
@@ -49,6 +52,7 @@ const OkOutputSchema = z.object({ ok: z.literal(true) }).strict()
 
 const ModelSnapshotOutputSchema = z.object({
   loaded: z.boolean(),
+  backend: z.enum([Live2dRenderBackend.WEBGL_CUBISM, Live2dRenderBackend.WEBGL_PREVIEW]),
   path: z.string(),
   expressions: z.array(z.string()),
   motions: z.array(z.string()),
@@ -56,6 +60,13 @@ const ModelSnapshotOutputSchema = z.object({
   fps: z.number(),
   features: z.array(z.string()),
   diagnostics: z.array(z.string()),
+})
+
+const RendererUrlOutputSchema = z.object({
+  url: z.string().nullable(),
+  backend: z.enum([Live2dRenderBackend.WEBGL_CUBISM, Live2dRenderBackend.WEBGL_PREVIEW]),
+  sdkAvailable: z.boolean(),
+  clientCount: z.number(),
 })
 
 const ParametersSnapshotOutputSchema = z.object({
@@ -122,12 +133,23 @@ export interface WebuiLive2dSlotLike {
   readonly mcpAppId?: string
 }
 
+export interface WebuiLive2dPublicAppOptionsLike {
+  readonly pluginId: string
+  readonly onUpgrade?: (upgradeCtx: Live2dWsUpgradeContext) => void | Promise<void>
+  readonly frameAncestors?: readonly string[]
+}
+
 /**
  * Minimal structural seam probed from `ctx.get('webui', true)`.
  */
 export interface WebuiLive2dSeam {
   registerRpc?<TInput, TOutput>(spec: WebuiLive2dRpcSpecLike<TInput, TOutput>): Disposable
   registerSlot?(slot: WebuiLive2dSlotLike): Disposable
+  registerPublicApp?(
+    basePath: string,
+    subApp: Live2dPublicFetchApp,
+    options?: WebuiLive2dPublicAppOptionsLike,
+  ): Disposable
 }
 
 function registerReadRpcs(
@@ -167,6 +189,24 @@ function registerReadRpcs(
       input: EmptyInputSchema,
       output: ListModelsOutputSchema,
       handler: async () => ({ models: [...(await live2d.listModels())] }),
+    }),
+    registerRpc({
+      namespace: LIVE2D_WEBUI_RPC_NAMESPACE,
+      method: 'rendererUrl',
+      summary: 'Return the tokenized cross-platform WebGL Live2D renderer URL and backend status',
+      access: ACCESS_OBSERVER,
+      requiresServices: [LIVE2D_SERVICE_KEY],
+      input: EmptyInputSchema,
+      output: RendererUrlOutputSchema,
+      handler: () => {
+        const webglState = live2d.getWebglState()
+        return {
+          url: live2d.getRendererUrl(),
+          backend: webglState.backend,
+          sdkAvailable: webglState.sdkAvailable,
+          clientCount: webglState.clientCount,
+        }
+      },
     }),
   ]
 }
@@ -338,6 +378,23 @@ function collectLive2dWebuiDisposables(
         assetHash: LIVE2D_WEBUI_SLOT_ASSET_HASH,
         kind: 'schema-widget',
       }),
+    )
+  }
+  const hubProvider = live2d as Live2dServiceApi & {
+    getWebglHub?: () => Live2dWebglHub | null
+  }
+  const hub = typeof hubProvider.getWebglHub === 'function' ? hubProvider.getWebglHub() : null
+  if (typeof webui.registerPublicApp === 'function' && hub !== null) {
+    disposables.push(
+      webui.registerPublicApp(
+        LIVE2D_PUBLIC_BASE_PATH,
+        hub.createPublicFetchApp(LIVE2D_PUBLIC_BASE_PATH),
+        {
+          pluginId: WEBUI_PLUGIN_ID,
+          onUpgrade: (upgradeCtx) => hub.handleUpgrade(upgradeCtx),
+          frameAncestors: ["'self'", 'obs:'],
+        },
+      ),
     )
   }
   return disposables

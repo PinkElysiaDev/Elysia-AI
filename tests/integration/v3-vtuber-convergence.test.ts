@@ -62,11 +62,9 @@ import {
 } from '@elysia-ai/plugin-live-studio'
 import {
   createLive2dPlugin,
-  LIVE2D_EXPECTED_EXECUTOR_ROLE,
-  LIVE2D_EXPECTED_PROTOCOL_VERSION,
-  Live2dExecutorMode,
-  Live2dRpcMethod,
+  LIVE2D_PUBLIC_BASE_PATH,
   type Live2dService,
+  type Live2dWebglPushFrame,
 } from '@elysia-ai/plugin-live2d'
 import {
   createTtsPlugin,
@@ -243,12 +241,6 @@ interface MockAudioExecutorHandle {
   emitNotification(method: string, params: Readonly<Record<string, unknown>>): void
   kill(): Promise<void>
   restartOnSamePort(): Promise<void>
-  close(): Promise<void>
-}
-
-interface MockLive2dExecutorHandle {
-  readonly port: number
-  readonly calls: RecordedRpcCall[]
   close(): Promise<void>
 }
 
@@ -536,58 +528,6 @@ async function startMockAudioExecutor(token: string): Promise<MockAudioExecutorH
       if (activeServer === null) activeServer = await openServer(boundPort)
     },
     close: () => stopActiveServer(false),
-  }
-  activeCleanupTasks.push(() => handle.close())
-  return handle
-}
-
-function buildLive2dRpcReply(
-  method: string,
-  params: Readonly<Record<string, unknown>> | undefined,
-): unknown {
-  if (method === Live2dRpcMethod.SYSTEM_HELLO) {
-    return {
-      protocolVersion: LIVE2D_EXPECTED_PROTOCOL_VERSION,
-      role: LIVE2D_EXPECTED_EXECUTOR_ROLE,
-      platform: process.platform,
-      backend: 'stub-headless',
-      features: ['lip-sync'],
-    }
-  }
-  if (method === Live2dRpcMethod.SYSTEM_PING) return { pong: true, ts: Date.now() }
-  if (method === Live2dRpcMethod.LIVE2D_MOTION) {
-    return { ok: true, motion: String(params?.name ?? 'wave') }
-  }
-  return { ok: true }
-}
-
-async function startMockLive2dExecutor(token: string): Promise<MockLive2dExecutorHandle> {
-  const calls: RecordedRpcCall[] = []
-  const wsServer = await createMinimalWsServer({
-    expectedBearerToken: token,
-    onMessage: (conn, _opcode, payload) => {
-      const frame = JSON.parse(payload.toString('utf8')) as {
-        readonly id?: number
-        readonly method: string
-        readonly params?: Readonly<Record<string, unknown>>
-      }
-      calls.push({ method: frame.method, id: frame.id, params: frame.params })
-      if (frame.id !== undefined) {
-        conn.sendText(
-          JSON.stringify({
-            jsonrpc: JSONRPC_VERSION,
-            id: frame.id,
-            result: buildLive2dRpcReply(frame.method, frame.params),
-          }),
-        )
-      }
-    },
-  })
-
-  const handle: MockLive2dExecutorHandle = {
-    port: wsServer.port,
-    calls,
-    close: () => wsServer.close(),
   }
   activeCleanupTasks.push(() => handle.close())
   return handle
@@ -1201,7 +1141,6 @@ describe('V2 + V3 VTuber Workstation end-to-end multi-package convergence', () =
     async () => {
       const workspace = await createVtuberTempWorkspace()
       const audioExec = await startMockAudioExecutor(AUDIO_EXECUTOR_TOKEN)
-      const live2dExec = await startMockLive2dExecutor(LIVE2D_EXECUTOR_TOKEN)
       const biliWs = await startMockBililiveOpenWs()
       const ttsHttp = await startMockLocalTtsHttpServer()
       const kernel = await bootCoreKernel(workspace)
@@ -1243,8 +1182,7 @@ describe('V2 + V3 VTuber Workstation end-to-end multi-package convergence', () =
           lipSyncMinIntervalMs: LIP_SYNC_MIN_INTERVAL_MS,
         }),
         {
-          mode: Live2dExecutorMode.ATTACH,
-          port: live2dExec.port,
+          standaloneEnabled: false,
           token: LIVE2D_EXECUTOR_TOKEN,
           lipSyncEnabled: true,
           emotionMap: {
@@ -1254,7 +1192,23 @@ describe('V2 + V3 VTuber Workstation end-to-end multi-package convergence', () =
       )
       const live2d = kernel.root.get('live2d', true) as Live2dService
       const webui = kernel.root.get('webui', true) as WebuiServiceImpl
-      await waitForCondition(() => live2d.connected, 'live2d executor connected')
+      await waitForCondition(() => live2d.connected, 'live2d webgl hub connected')
+
+      const live2dFrames: Live2dWebglPushFrame[] = []
+      live2d.subscribeState((frame) => {
+        live2dFrames.push(frame)
+      })
+
+      // Verify /public/plugin-live2d WebGL stage is live on WebUI and enforces token auth
+      const webuiOrigin = String(webui.baseUrl)
+      expect((await fetch(`${webuiOrigin}${LIVE2D_PUBLIC_BASE_PATH}/`)).status).toBe(
+        HTTP_STATUS_UNAUTHORIZED,
+      )
+      const live2dPageRes = await fetch(
+        `${webuiOrigin}${LIVE2D_PUBLIC_BASE_PATH}/?token=${encodeURIComponent(LIVE2D_EXECUTOR_TOKEN)}`,
+      )
+      expect(live2dPageRes.status).toBe(HTTP_STATUS_OK)
+      expect(await live2dPageRes.text()).toContain('live2d-canvas')
 
       // Audio 30Hz voice level -> Live2D lipSync pipeline check
       audioExec.emitNotification(AudioNotificationMethod.PLAYER_LEVELS, {
@@ -1263,15 +1217,8 @@ describe('V2 + V3 VTuber Workstation end-to-end multi-package convergence', () =
         ts: Date.now(),
       })
       await waitForCondition(
-        () =>
-          live2dExec.calls.some(
-            (call) =>
-              call.method === Live2dRpcMethod.LIVE2D_LIP_SYNC &&
-              call.id === undefined &&
-              typeof call.params?.mouthOpenY === 'number' &&
-              call.params.mouthOpenY > 0,
-          ),
-        'audio voice level drove live2d.lipSync one-way notification',
+        () => live2dFrames.some((frame) => frame.type === 'lipSync' && frame.mouthOpenY > 0),
+        'audio voice level drove live2d WebGL lipSync frame',
       )
 
       // V3-1: Zero-Token <50ms instant gift rule -> tri-channel fires & LLM calls = 0!
@@ -1316,9 +1263,8 @@ describe('V2 + V3 VTuber Workstation end-to-end multi-package convergence', () =
             (call) =>
               call.method === AudioRpcMethod.PLAYER_PLAY && call.params?.channel === 'voice',
           ) &&
-          live2dExec.calls.some(
-            (call) =>
-              call.method === Live2dRpcMethod.LIVE2D_EXPRESSION && call.params?.name === 'happy',
+          live2dFrames.some(
+            (frame) => frame.type === 'expression' && frame.currentExpression === 'happy',
           ),
         'instant gift rule fired TTS and Live2D expression',
       )
@@ -1331,8 +1277,8 @@ describe('V2 + V3 VTuber Workstation end-to-end multi-package convergence', () =
       })
 
       // V3-2: 490-slot handled() + Delegated zero double-trigger + real streaming tri-channel!
-      const expressionCountBeforeTurn = live2dExec.calls.filter(
-        (call) => call.method === Live2dRpcMethod.LIVE2D_EXPRESSION,
+      const expressionCountBeforeTurn = live2dFrames.filter(
+        (frame) => frame.type === 'expression',
       ).length
       biliWs.sendCommand({
         cmd: 'LIVE_OPEN_PLATFORM_DM',
@@ -1354,12 +1300,10 @@ describe('V2 + V3 VTuber Workstation end-to-end multi-package convergence', () =
         () =>
           sentDanmaku.includes('今天玩星穹铁道！') &&
           ttsHttp.requestedTexts.includes('今天玩星穹铁道！') &&
-          live2dExec.calls.filter((call) => call.method === Live2dRpcMethod.LIVE2D_EXPRESSION)
-            .length > expressionCountBeforeTurn &&
-          live2dExec.calls.some(
-            (call) =>
-              call.method === Live2dRpcMethod.DISPLAY_SHOW &&
-              call.params?.text === '今天玩星穹铁道！',
+          live2dFrames.filter((frame) => frame.type === 'expression').length >
+            expressionCountBeforeTurn &&
+          live2dFrames.some(
+            (frame) => frame.type === 'subtitle' && frame.subtitle?.text === '今天玩星穹铁道！',
           ),
         'tri-channel output fired across danmaku, Live2D, and TTS',
         DEFAULT_WAIT_TIMEOUT_MS,
@@ -1368,7 +1312,7 @@ describe('V2 + V3 VTuber Workstation end-to-end multi-package convergence', () =
             sentDanmaku,
             ttsRequested: ttsHttp.requestedTexts,
             llmCount: llmRequests.length,
-            live2dMethods: live2dExec.calls.map((c) => ({ m: c.method, p: c.params })),
+            live2dFrames: live2dFrames.map((f) => f.type),
           }),
       )
       // Strictly 1 LLM invocation — 0 ctx.fusion double-trigger despite '!' trigger prefix!

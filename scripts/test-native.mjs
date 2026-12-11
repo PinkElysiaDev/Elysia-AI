@@ -2,10 +2,10 @@
 /**
  * Out-of-tree C++20 native build, CTest, and protocol E2E verification runner.
  *
- * Builds `native/` into a unique temporary directory under `os.tmpdir()`, runs CTest unit
- * suites (`elysia_audio_unit_tests`, `elysia_live2d_unit_tests`), executes both compiled
- * daemon binaries against their Node.js WebSocket JSON-RPC protocol E2E suites, and removes
- * the temporary build directory in `finally` so zero build artifacts remain in the repository.
+ * Builds `native/` into a unique temporary directory under `os.tmpdir()`, runs the CTest unit
+ * suite (`elysia_audio_unit_tests`), executes the compiled `elysia-audio-executor` daemon binary
+ * against its Node.js WebSocket JSON-RPC protocol E2E suite, and removes the temporary build
+ * directory in `finally` so zero build artifacts remain in the repository.
  *
  * Usage:
  *   node scripts/test-native.mjs
@@ -57,12 +57,6 @@ const EXECUTOR_SUITES = [
     subdir: 'audio-executor',
     binaryBaseName: 'elysia-audio-executor',
     e2eScriptRelPath: path.join('native', 'audio-executor', 'tests', 'protocol.e2e.mjs'),
-  },
-  {
-    name: 'live2d-executor',
-    subdir: 'live2d-executor',
-    binaryBaseName: 'elysia-live2d-executor',
-    e2eScriptRelPath: path.join('native', 'live2d-executor', 'tests', 'protocol.e2e.mjs'),
   },
 ]
 
@@ -224,7 +218,7 @@ export function runNativeTestSuite(options = {}) {
 
   try {
     executeNativePipeline(rootDir, buildDir, toolchain, env)
-    console.log('[test:native] PASS: native build, CTest suites, and both protocol E2E passed.')
+    console.log('[test:native] PASS: native audio build, CTest suite, and protocol E2E passed.')
     return toolchain
   } finally {
     fs.rmSync(buildDir, {

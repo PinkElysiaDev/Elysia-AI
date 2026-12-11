@@ -4,7 +4,7 @@
  */
 
 import path from 'node:path'
-import { ElysiaError, ErrorDomain } from '@elysia-ai/kernel'
+import { type Disposable, ElysiaError, ErrorDomain } from '@elysia-ai/kernel'
 import { z } from 'zod'
 
 /** Canonical workspace package identifier for `@elysia-ai/plugin-live2d`. */
@@ -13,11 +13,17 @@ export const LIVE2D_PACKAGE_NAME = '@elysia-ai/plugin-live2d' as const
 /** Authoritative Cordis service key exposed on `ctx.live2d`. */
 export const LIVE2D_SERVICE_KEY = 'live2d' as const
 
-/** Default loopback host bound by `elysia-live2d-executor`. */
+/** Public base path registered on `ctx.webui.registerPublicApp` for the WebGL Live2D renderer. */
+export const LIVE2D_PUBLIC_BASE_PATH = '/public/plugin-live2d' as const
+
+/** Default loopback host bound by the standalone WebGL Live2D fallback server. */
 export const DEFAULT_LIVE2D_HOST = '127.0.0.1'
 
-/** Default loopback TCP port bound by `elysia-live2d-executor`. */
+/** Default loopback TCP port bound by the standalone WebGL Live2D fallback server (`0` for ephemeral). */
 export const DEFAULT_LIVE2D_PORT = 19_276
+
+/** Dynamic loopback TCP port (`0`) requesting an OS-assigned ephemeral port. */
+export const DYNAMIC_LIVE2D_PORT = 0
 
 /** Minimum valid non-privileged TCP port accepted by {@link Live2dPluginConfig}. */
 export const MIN_LIVE2D_PORT = 1_024
@@ -30,6 +36,12 @@ export const DEFAULT_MODELS_DIR = 'data/models'
 
 /** Default workspace-relative whitelist directory for stage background images. */
 export const DEFAULT_STAGE_BG_DIR = 'data/live2d_bg'
+
+/** Default workspace-relative directory where users may optionally place `live2dcubismcore.min.js`. */
+export const DEFAULT_LIVE2D_SDK_DIR = 'data/live2d_sdk'
+
+/** Canonical filename of the optional user-provided Cubism Core WebGL JS runtime. */
+export const CUBISM_CORE_JS_FILENAME = 'live2dcubismcore.min.js' as const
 
 /** Minimum supported lip-sync gain multiplier (`0.2`). */
 export const MIN_LIP_SYNC_GAIN = 0.2
@@ -120,17 +132,21 @@ const HTTP_STATUS_SERVICE_UNAVAILABLE = 503
 const HTTP_STATUS_GATEWAY_TIMEOUT = 504
 
 /**
- * Native Live2D executor hosting modes (`as const`).
+ * Honest WebGL Live2D rendering backend modes (`as const`).
+ *
+ * Reports `webgl-cubism` strictly when user-supplied `live2dcubismcore.min.js` is present
+ * inside `sdkDir`; otherwise reports `webgl-preview` (textured WebGL2 preview + mouth meter
+ * + subtitles) without claiming full Cubism mesh deformation.
  */
-export const Live2dExecutorMode = {
-  /** Probe port, spawn local binary if needed, and restart with exponential backoff on crash. */
-  MANAGED: 'managed',
-  /** Connect to an externally started executor without spawning or terminating OS processes. */
-  ATTACH: 'attach',
+export const Live2dRenderBackend = {
+  /** Full WebGL2 Cubism mesh rendering driven by user-provided `sdkDir/live2dcubismcore.min.js`. */
+  WEBGL_CUBISM: 'webgl-cubism',
+  /** Built-in WebGL2 texture preview + 30Hz mouth meter + subtitle overlay (no Cubism SDK installed). */
+  WEBGL_PREVIEW: 'webgl-preview',
 } as const
 
-/** Union of supported {@link Live2dExecutorMode} values. */
-export type Live2dExecutorMode = (typeof Live2dExecutorMode)[keyof typeof Live2dExecutorMode]
+/** Union of supported {@link Live2dRenderBackend} values. */
+export type Live2dRenderBackend = (typeof Live2dRenderBackend)[keyof typeof Live2dRenderBackend]
 
 /**
  * Lifecycle states emitted on `live2d/executor-state` (`as const`).
@@ -285,20 +301,25 @@ export type Live2dExtraAssetConfig = z.infer<typeof Live2dExtraAssetConfigSchema
  * with `.meta({ secret: true })` so control-plane snapshots always mask it.
  */
 export const Live2dPluginConfig = z.object({
-  /** Executor hosting mode: `managed` (default) or `attach`. */
-  mode: z
-    .enum([Live2dExecutorMode.MANAGED, Live2dExecutorMode.ATTACH])
-    .default(Live2dExecutorMode.MANAGED),
-  /** Path to the native `elysia-live2d-executor` binary used in `managed` mode. */
-  executablePath: z.string().default(''),
-  /** Loopback TCP port where `elysia-live2d-executor` listens (defaults to `19276`). */
-  port: z.number().int().min(MIN_LIVE2D_PORT).max(MAX_LIVE2D_PORT).default(DEFAULT_LIVE2D_PORT),
-  /** Optional Bearer authentication token (masked via `.meta({ secret: true })`). */
+  /** Loopback host bound by the standalone WebGL fallback server when `ctx.webui` is absent. */
+  host: z.string().default(DEFAULT_LIVE2D_HOST),
+  /** Loopback TCP port for the standalone WebGL fallback server (`0` for ephemeral, default `19276`). */
+  port: z
+    .union([
+      z.literal(DYNAMIC_LIVE2D_PORT),
+      z.number().int().min(MIN_LIVE2D_PORT).max(MAX_LIVE2D_PORT),
+    ])
+    .default(DEFAULT_LIVE2D_PORT),
+  /** Whether to spin up a standalone loopback HTTP/WS WebGL server when `ctx.webui` is absent. */
+  standaloneEnabled: z.boolean().default(true),
+  /** Optional read-only access token for `/public/plugin-live2d` and standalone WebGL views. */
   token: z.string().optional().meta({ secret: true }),
   /** Whitelisted root directory containing untrusted `.model3.json` model packages. */
   modelsDir: z.string().default(DEFAULT_MODELS_DIR),
   /** Whitelisted root directory containing stage background image files. */
   stageBackgroundDir: z.string().default(DEFAULT_STAGE_BG_DIR),
+  /** Optional user-provided directory containing `live2dcubismcore.min.js` (never committed to repo). */
+  sdkDir: z.string().default(DEFAULT_LIVE2D_SDK_DIR),
   /** Relative path to the active `.model3.json` under `modelsDir`. */
   activeModelPath: z.string().default(''),
   /** Optional extra expressions/motions re-injected after model load or reconnect. */
@@ -334,6 +355,8 @@ export type Live2dPluginConfigInput = z.input<typeof Live2dPluginConfig>
 export interface Live2dModelSnapshot {
   /** Whether a Live2D model is currently loaded on the renderer. */
   readonly loaded: boolean
+  /** Honest active WebGL render backend (`'webgl-cubism'` or `'webgl-preview'`). */
+  readonly backend: Live2dRenderBackend
   /** Relative path of the loaded or configured `.model3.json` package. */
   readonly path: string
   /** Available expression identifiers registered on the active model. */
@@ -344,11 +367,65 @@ export interface Live2dModelSnapshot {
   readonly currentExpression: string | null
   /** Latest reported renderer frame rate in FPS. */
   readonly fps: number
-  /** Capability feature flags negotiated via `system.hello`. */
+  /** Capability feature flags honestly advertised by the active WebGL renderer. */
   readonly features: readonly string[]
   /** Tolerable non-fatal diagnostics collected during model loading. */
   readonly diagnostics: readonly string[]
 }
+
+/** Active subtitle state rendered over the WebGL Live2D viewport. */
+export interface Live2dSubtitleState {
+  readonly text: string
+  readonly style: string
+  readonly emotion: string | null
+  readonly expiresAt: number | null
+  readonly updatedAt: number
+}
+
+/** Validated model asset manifest paths exposed to WebGL clients via confined asset URLs. */
+export interface Live2dWebglModelAssets {
+  readonly relativeModelPath: string
+  readonly moc3RelPath: string
+  readonly textureRelPaths: readonly string[]
+  readonly expressionFiles: Readonly<Record<string, string>>
+  readonly motionFiles: Readonly<Record<string, string>>
+}
+
+/** Full render-ready WebGL Live2D state snapshot pushed on initial connect and `/snapshot`. */
+export interface Live2dWebglStatePayload {
+  readonly backend: Live2dRenderBackend
+  readonly sdkAvailable: boolean
+  readonly connected: boolean
+  readonly clientCount: number
+  readonly model: Live2dModelSnapshot
+  readonly assets: Live2dWebglModelAssets | null
+  readonly activeMotion: string
+  readonly mouthOpenY: number
+  readonly transform: Live2dTransformConfig
+  readonly stage: Live2dStageConfig
+  readonly window: Live2dWindowConfig
+  readonly subtitle: Live2dSubtitleState | null
+  readonly updatedAt: number
+}
+
+/** Incremental WebSocket / in-process push frame emitted by {@link Live2dServiceApi.subscribeState}. */
+export type Live2dWebglPushFrame =
+  | { readonly type: 'snapshot'; readonly state: Live2dWebglStatePayload }
+  | { readonly type: 'lipSync'; readonly mouthOpenY: number; readonly ts: number }
+  | {
+      readonly type: 'expression'
+      readonly currentExpression: string | null
+      readonly updatedAt: number
+    }
+  | { readonly type: 'motion'; readonly activeMotion: string; readonly updatedAt: number }
+  | { readonly type: 'subtitle'; readonly subtitle: Live2dSubtitleState | null }
+  | {
+      readonly type: 'stage'
+      readonly stage: Live2dStageConfig
+      readonly transform: Live2dTransformConfig
+      readonly window: Live2dWindowConfig
+      readonly updatedAt: number
+    }
 
 /**
  * Detailed parameter snapshot combining model, transform, stage, and window state
@@ -469,12 +546,18 @@ export interface Live2dExecutorErrorEvent {
  * Public service contract exposed on `ctx.live2d` by `@elysia-ai/plugin-live2d`.
  */
 export interface Live2dServiceApi {
-  /** Whether the WS JSON-RPC 2.0 session with `elysia-live2d-executor` is currently online. */
+  /** Whether the cross-platform WebGL Live2D hub is initialized and ready. */
   readonly connected: boolean
-  /** Return an immutable snapshot of the active Live2D model and negotiated capabilities. */
+  /** Return an immutable snapshot of the active Live2D model and honest WebGL capabilities. */
   getStatus(): Live2dModelSnapshot
   /** Return a detailed immutable snapshot of model, transform, stage, and window parameters. */
   getParametersSnapshot(): Live2dParametersSnapshot
+  /** Return the complete render-ready WebGL Live2D state payload (assets, mouth, stage, subtitle). */
+  getWebglState(): Live2dWebglStatePayload
+  /** Return the active tokenized WebGL renderer URL, or `null` when offline. */
+  getRendererUrl(): string | null
+  /** Subscribe to in-process live WebGL state & 30Hz lip-sync frames (e.g. for `/overlay/live2d`). */
+  subscribeState(listener: (frame: Live2dWebglPushFrame) => void): Disposable
   /** Validate and load a `.model3.json` model package relative to `modelsDir`. */
   loadModel(relativePath: string): Promise<Live2dLoadModelResult>
   /** Reload the currently active model package (if one is configured/loaded). */

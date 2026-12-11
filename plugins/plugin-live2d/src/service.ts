@@ -1,19 +1,22 @@
 /**
- * Database-free Live2D avatar renderer and interaction service (`Live2dService` / `ctx.live2d`).
+ * Database-free cross-platform WebGL Live2D avatar renderer and interaction service
+ * (`Live2dService` / `ctx.live2d`).
  *
- * Coordinates the managed/attached native `elysia-live2d-executor`, untrusted model package
- * security validation, fixed-order reconnect resynchronization, four isolated optional
- * sub-plugins (`audio`, `commands`, `agent`, `webui`), and debounced L0 silent configuration
- * writeback with strict echo suppression.
+ * Coordinates untrusted `.model3.json` security validation (TOCTOU-free `FileHandle`
+ * confinement), {@link Live2dWebglHub} (`/public/plugin-live2d` + optional standalone
+ * loopback HTTP/WS server), honest `webgl-cubism` vs. `webgl-preview` backend reporting,
+ * isolated optional sub-plugins (`audio`, `permissions`, `commands`, `agent`, `webui`),
+ * and debounced L0 silent configuration writeback with strict echo suppression.
  */
 
 import { randomBytes } from 'node:crypto'
+import path from 'node:path'
 import {
   type ConfigReconciledEvent,
   type Context,
+  type Disposable,
   definePlugin,
   isJsonValueEqual,
-  isPlainRecord,
   type PluginDefinition,
   Service,
 } from '@elysia-ai/kernel'
@@ -23,31 +26,35 @@ import { createLive2dCommandsAddon } from './addons/commands-addon.ts'
 import { createLive2dPermissionsAddon } from './addons/permissions-addon.ts'
 import { createLive2dWebuiAddon } from './addons/webui-addon.ts'
 import {
+  CUBISM_CORE_JS_FILENAME,
   createLive2dError,
-  formatLive2dErrorMessage,
-  LIVE2D_EVENT_EXECUTOR_ERROR,
   LIVE2D_EVENT_EXECUTOR_STATE,
   LIVE2D_EVENT_MODEL_LOADED,
   LIVE2D_EVENT_STAGE_CHANGED,
   LIVE2D_EVENT_WINDOW_MOVED,
+  LIVE2D_PUBLIC_BASE_PATH,
   LIVE2D_SERVICE_KEY,
   Live2dBgMode,
   type Live2dDisplayPayload,
   Live2dErrorCode,
-  type Live2dExecutorErrorEvent,
   Live2dExecutorState,
-  type Live2dExecutorStateEvent,
   type Live2dExtraAssetConfig,
+  Live2dExtraAssetType,
   type Live2dLoadModelResult,
   type Live2dModelSnapshot,
   type Live2dParametersSnapshot,
   type Live2dPlayMotionOptions,
   Live2dPluginConfig,
   type Live2dPluginConfigInput,
+  Live2dRenderBackend,
   type Live2dServiceApi,
   type Live2dStageChangedEvent,
   type Live2dStageConfig,
+  type Live2dSubtitleState,
   type Live2dTransformConfig,
+  type Live2dWebglModelAssets,
+  type Live2dWebglPushFrame,
+  type Live2dWebglStatePayload,
   type Live2dWindowConfig,
   type Live2dWindowMovedEvent,
   parseStagePatch,
@@ -63,26 +70,24 @@ import {
 } from './config-writeback.ts'
 import {
   type ModelValidationLimits,
+  readConfinedFileBounded,
   scanModelsDirectory,
+  type ValidatedModelPackage,
   validateExtraModelAsset,
   validateModelPackage,
   validateStageBackgroundImage,
 } from './model-validator.ts'
-import {
-  type Live2dPortProbeFn,
-  Live2dProcessManager,
-  type Live2dProcessSpawnFn,
-} from './process-manager.ts'
-import { type Live2dHelloInfo, Live2dRpcClient, Live2dRpcMethod } from './rpc-client.ts'
+import { Live2dWebglHub, MAX_CUBISM_CORE_JS_BYTES } from './webgl-hub.ts'
 
 const LIVE2D_LOGGER_SCOPE = 'plugin-live2d'
 const LIVE2D_SERVICE_EFFECT_LABEL = 'plugin-live2d:service'
-const LIVE2D_EXECUTOR_SECRET_KEY = 'live2d.executor_token'
+const LIVE2D_STATE_SUB_EFFECT_LABEL = 'plugin-live2d:state-subscriber'
+const LIVE2D_TOKEN_SECRET_KEY = 'live2d.renderer_token'
+const LEGACY_LIVE2D_TOKEN_SECRET_KEY = 'live2d.executor_token'
 const CONFIG_RECONCILED_EVENT = 'config/reconciled' as const
 const GENERATED_TOKEN_BYTES = 24
 const MIN_MOUTH_OPEN_Y = 0
 const MAX_MOUTH_OPEN_Y = 1
-const EXECUTOR_OFFLINE_ERROR = 'executor-offline'
 const HTTP_URL_SCHEME = 'http://'
 const HTTPS_URL_SCHEME = 'https://'
 const ENTRIES_POINTER_ROOT = '/entries'
@@ -90,40 +95,19 @@ const CONFIG_POINTER_SEGMENT = 'config'
 const WINDOW_SECTION_KEY = 'window'
 const STAGE_SECTION_KEY = 'stage'
 const TRANSFORM_SECTION_KEY = 'transform'
+const DEFAULT_SUBTITLE_STYLE = 'default'
+
+const BASE_WEBGL_FEATURES = ['webgl2', 'lip-sync', 'subtitle', 'stage', 'transform'] as const
 
 /**
  * Optional runtime overrides accepted by {@link Live2dService} and {@link createLive2dPlugin}
- * for deterministic tests, custom workspace paths, or headless native execution.
+ * for deterministic tests or custom workspace roots.
  */
 export interface Live2dServiceRuntimeOptions {
-  /** Workspace root directory used to resolve relative `modelsDir` and `stageBackgroundDir`. */
+  /** Workspace root directory used to resolve relative `modelsDir`, `stageBackgroundDir`, and `sdkDir`. */
   readonly rootDir?: string
   /** Optional explicit `entries[i].id` for targeted silent L0 config writebacks. */
   readonly entryId?: string
-  /** Loopback host override (defaults to `'127.0.0.1'`). */
-  readonly host?: string
-  /** When `true`, passes `--headless` when spawning `elysia-live2d-executor`. */
-  readonly isHeadless?: boolean
-  /** Per-call RPC timeout override in milliseconds. */
-  readonly rpcTimeoutMs?: number
-  /** Handshake timeout override in milliseconds. */
-  readonly handshakeTimeoutMs?: number
-  /** Periodic `system.ping` heartbeat interval override in milliseconds. */
-  readonly heartbeatIntervalMs?: number
-  /** Per-ping timeout override in milliseconds. */
-  readonly heartbeatTimeoutMs?: number
-  /** Consecutive ping failure threshold override. */
-  readonly maxConsecutivePingFailures?: number
-  /** Managed startup port probe interval override in milliseconds. */
-  readonly probeIntervalMs?: number
-  /** Managed startup timeout override in milliseconds. */
-  readonly startupTimeoutMs?: number
-  /** Graceful shutdown timeout override in milliseconds. */
-  readonly shutdownTimeoutMs?: number
-  /** Crash recovery initial backoff delay override in milliseconds. */
-  readonly reconnectBaseDelayMs?: number
-  /** Crash recovery maximum backoff ceiling override in milliseconds. */
-  readonly reconnectMaxDelayMs?: number
   /** Silent config writeback debounce window override in milliseconds. */
   readonly writebackDebounceMs?: number
   /** Lip-sync minimum dispatch interval override in milliseconds. */
@@ -134,42 +118,33 @@ export interface Live2dServiceRuntimeOptions {
   readonly lipSyncSilenceHoldMs?: number
   /** Optional custom model package resource caps. */
   readonly modelValidationLimits?: Partial<ModelValidationLimits>
-  /** Injectable TCP port probe hook. */
-  readonly probePort?: Live2dPortProbeFn
-  /** Injectable child-process spawn hook. */
-  readonly spawnProcess?: Live2dProcessSpawnFn
   /** Injectable wall-clock function returning UTC milliseconds. */
   readonly now?: () => number
 }
 
 interface MutableLive2dModelState {
   isLoaded: boolean
+  backend: Live2dRenderBackend
+  sdkAvailable: boolean
   path: string
-  expressions: readonly string[]
-  motions: readonly string[]
+  expressions: string[]
+  motions: string[]
   currentExpression: string | null
   activeMotion: string
   mouthOpenY: number
   fps: number
-  features: readonly string[]
   diagnostics: readonly string[]
-}
-
-function toStringList(rawValue: unknown): readonly string[] {
-  if (!Array.isArray(rawValue)) return Object.freeze([])
-  return Object.freeze(rawValue.filter((entry): entry is string => typeof entry === 'string'))
-}
-
-function mergeUniqueStrings(
-  first: readonly string[],
-  second: readonly string[],
-): readonly string[] {
-  return Object.freeze([...new Set([...first, ...second])])
+  assets: Live2dWebglModelAssets | null
+  subtitle: Live2dSubtitleState | null
 }
 
 function clampMouthOpenY(value: number): number {
   if (!Number.isFinite(value)) return MIN_MOUTH_OPEN_Y
   return Math.max(MIN_MOUTH_OPEN_Y, Math.min(MAX_MOUTH_OPEN_Y, value))
+}
+
+function toPosixRelative(rootDir: string, targetPath: string): string {
+  return path.relative(rootDir, targetPath).split(path.sep).join('/')
 }
 
 function hasPointerTargetingSection(
@@ -192,42 +167,49 @@ function hasPointerTargetingSection(
   )
 }
 
-function buildWebuiUrlFromSnapshot(ctx: Context): string {
+function buildWebuiOriginFromSnapshot(ctx: Context): string | null {
   const webui = ctx.config.getSnapshot().data.webui
-  if (!webui.enabled) return ''
+  if (!webui.enabled) return null
+  const webuiService = ctx.get('webui', true) as { readonly baseUrl?: string | null } | undefined
+  if (typeof webuiService?.baseUrl === 'string' && webuiService.baseUrl.length > 0) {
+    return webuiService.baseUrl.replace(/\/$/, '')
+  }
   const scheme = webui.tls !== undefined ? HTTPS_URL_SCHEME : HTTP_URL_SCHEME
   return `${scheme}${webui.host}:${String(webui.port)}`
 }
 
-function applyExecutorSnapshotFields(
-  target: MutableLive2dModelState,
-  rawSnapshot: unknown,
-  extraDiagnostics: readonly string[],
-): void {
-  if (!isPlainRecord(rawSnapshot)) return
-  if (typeof rawSnapshot.loaded === 'boolean') target.isLoaded = rawSnapshot.loaded
-  if (typeof rawSnapshot.path === 'string') target.path = rawSnapshot.path
-  if (Array.isArray(rawSnapshot.expressions))
-    target.expressions = toStringList(rawSnapshot.expressions)
-  if (Array.isArray(rawSnapshot.motions)) target.motions = toStringList(rawSnapshot.motions)
-  if (typeof rawSnapshot.currentExpression === 'string' || rawSnapshot.currentExpression === null) {
-    target.currentExpression = rawSnapshot.currentExpression
+function buildWebglAssetsFromValidatedPackage(
+  canonicalModelsRoot: string,
+  pkg: ValidatedModelPackage,
+): Live2dWebglModelAssets {
+  const expressionFiles: Record<string, string> = {}
+  for (const expr of pkg.expressions) {
+    expressionFiles[expr.name] = toPosixRelative(canonicalModelsRoot, expr.canonicalPath)
   }
-  if (typeof rawSnapshot.activeMotion === 'string') target.activeMotion = rawSnapshot.activeMotion
-  if (typeof rawSnapshot.fps === 'number' && Number.isFinite(rawSnapshot.fps)) {
-    target.fps = rawSnapshot.fps
+  const motionFiles: Record<string, string> = {}
+  for (const motion of pkg.motions) {
+    motionFiles[motion.name] = toPosixRelative(canonicalModelsRoot, motion.canonicalPath)
   }
-  if (Array.isArray(rawSnapshot.features)) target.features = toStringList(rawSnapshot.features)
-  const remoteDiagnostics = toStringList(rawSnapshot.diagnostics)
-  target.diagnostics = mergeUniqueStrings(extraDiagnostics, remoteDiagnostics)
+  return Object.freeze({
+    relativeModelPath: pkg.relativeModelPath,
+    moc3RelPath: toPosixRelative(canonicalModelsRoot, pkg.canonicalMoc3Path),
+    textureRelPaths: Object.freeze(
+      pkg.textures.map((tex) => toPosixRelative(canonicalModelsRoot, tex.canonicalPath)),
+    ),
+    expressionFiles: Object.freeze(expressionFiles),
+    motionFiles: Object.freeze(motionFiles),
+  })
+}
+
+function computeHonestFeatures(sdkAvailable: boolean): readonly string[] {
+  return Object.freeze([
+    ...BASE_WEBGL_FEATURES,
+    sdkAvailable ? 'cubism-core-js' : 'texture-preview',
+  ])
 }
 
 /**
- * Authoritative L6 database-free Live2D avatar service registered on `ctx.live2d`.
- *
- * Strong dependency is strictly `['config']` with zero database tables and zero hard
- * coupling to `audio`, `commands`, `agent`, or `webui` (each mounts independently as an
- * isolated optional Cordis child plugin).
+ * Authoritative L6 database-free cross-platform WebGL Live2D service registered on `ctx.live2d`.
  */
 export class Live2dService extends Service implements Live2dServiceApi {
   /** Authoritative Cordis service key mounted at `ctx.live2d`. */
@@ -237,11 +219,13 @@ export class Live2dService extends Service implements Live2dServiceApi {
   /** Synchronous Zod v4 plugin configuration schema. */
   static readonly Config = Live2dPluginConfig
 
-  // Cordis wraps Service instances in a caller-tracking Proxy; TS `private` fields stay Proxy-safe.
   private readonly serviceCtx: Context
   private readonly runtimeOptions: Live2dServiceRuntimeOptions
   private readonly resolvedModelsDir: string
   private readonly resolvedStageBgDir: string
+  private readonly resolvedSdkDir: string
+  private readonly now: () => number
+  private readonly stateSubscribers = new Set<(frame: Live2dWebglPushFrame) => void>()
 
   private config: Live2dPluginConfig
   private activeCanonicalModelRoot: string | null = null
@@ -249,18 +233,12 @@ export class Live2dService extends Service implements Live2dServiceApi {
   private transformState: Live2dTransformConfig
   private stageState: Live2dStageConfig
   private windowState: Live2dWindowConfig
-  private rpcClient: Live2dRpcClient | null = null
-  private processManager: Live2dProcessManager | null = null
+  private webglHub: Live2dWebglHub | null = null
+  private activeToken = ''
   private writebackCoordinator: Live2dConfigWritebackCoordinator | null = null
   private cachedResolvedEntryId: string | undefined = undefined
+  private isOnline = false
 
-  /**
-   * Construct a new {@link Live2dService} bound to the owning Cordis {@link Context}.
-   *
-   * @param ctx - Owning service context with `config` injected.
-   * @param rawConfig - Plugin configuration validated via {@link Live2dPluginConfig}.
-   * @param runtimeOptions - Optional workspace path, timer, and process hook overrides.
-   */
   constructor(
     ctx: Context,
     rawConfig?: Live2dPluginConfigInput,
@@ -269,87 +247,140 @@ export class Live2dService extends Service implements Live2dServiceApi {
     super(ctx, Live2dService.provide)
     this.serviceCtx = ctx
     this.runtimeOptions = runtimeOptions ?? {}
+    this.now = this.runtimeOptions.now ?? Date.now
     this.config = Live2dPluginConfig.parse(rawConfig ?? {})
 
     const rootDir = this.runtimeOptions.rootDir ?? process.cwd()
     this.resolvedModelsDir = resolveConfiguredDirectory(this.config.modelsDir, rootDir)
     this.resolvedStageBgDir = resolveConfiguredDirectory(this.config.stageBackgroundDir, rootDir)
+    this.resolvedSdkDir = resolveConfiguredDirectory(this.config.sdkDir, rootDir)
     this.transformState = { ...this.config.transform }
     this.stageState = { ...this.config.stage }
     this.windowState = { ...this.config.window }
     this.modelState = {
       isLoaded: false,
+      backend: Live2dRenderBackend.WEBGL_PREVIEW,
+      sdkAvailable: false,
       path: this.config.activeModelPath,
-      expressions: Object.freeze([]),
-      motions: Object.freeze([]),
+      expressions: [],
+      motions: [],
       currentExpression: null,
       activeMotion: '',
       mouthOpenY: MIN_MOUTH_OPEN_Y,
       fps: 0,
-      features: Object.freeze([]),
       diagnostics: Object.freeze([]),
+      assets: null,
+      subtitle: null,
     }
   }
 
-  /** Whether the WS JSON-RPC 2.0 session with `elysia-live2d-executor` is currently online. */
+  /** Whether the WebGL Live2D hub is initialized and ready. */
   get connected(): boolean {
-    return this.rpcClient?.isConnected ?? false
+    return this.isOnline && this.webglHub !== null
   }
 
-  /**
-   * Start the managed/attached Live2D executor, mount the 4 isolated optional sub-plugins,
-   * subscribe to echo-guarded config reconciliation, and register cleanup on `serviceCtx.effect`.
-   */
+  /** Internal helper exposing the active {@link Live2dWebglHub} to `addons/webui-addon.ts`. */
+  getWebglHub(): Live2dWebglHub | null {
+    return this.webglHub
+  }
+
+  /** Initialize SDK availability detection, start WebGL hub, mount addons, and load initial model. */
   async [Service.init](): Promise<void> {
     await this.serviceCtx.effect(async () => {
-      const token = this.resolveExecutorToken()
-      const writeback = this.createWritebackCoordinator()
-      const rpcClient = this.createRpcClient(token)
-      const processManager = this.createProcessManager(token, rpcClient)
-      this.writebackCoordinator = writeback
-      this.rpcClient = rpcClient
-      this.processManager = processManager
+      const token = this.resolveRendererToken()
+      this.activeToken = token
+      await this.detectOptionalCubismSdk()
 
-      try {
-        await processManager.start()
-      } catch (error: unknown) {
-        writeback.dispose()
-        this.writebackCoordinator = null
-        this.rpcClient = null
-        this.processManager = null
-        throw error
+      const writeback = this.createWritebackCoordinator()
+      const hub = new Live2dWebglHub({
+        token,
+        modelsDir: this.resolvedModelsDir,
+        stageBackgroundDir: this.resolvedStageBgDir,
+        sdkDir: this.resolvedSdkDir,
+        getState: () => this.getWebglState(),
+        onClientTelemetry: (fps, backend) => {
+          this.modelState.fps = fps
+          if (backend === Live2dRenderBackend.WEBGL_CUBISM && this.modelState.sdkAvailable) {
+            this.modelState.backend = Live2dRenderBackend.WEBGL_CUBISM
+          }
+        },
+        onClientWindowMoved: (event) => this.applyRemoteWindowMoved(event),
+        onClientStageChanged: (event) => this.applyRemoteStageChanged(event),
+      })
+
+      this.writebackCoordinator = writeback
+      this.webglHub = hub
+
+      const hasWebui = this.serviceCtx.get('webui', true) !== undefined
+      if (this.config.standaloneEnabled && !hasWebui) {
+        try {
+          await hub.startStandalone(this.config.host, this.config.port)
+        } catch (error: unknown) {
+          writeback.dispose()
+          await hub.close()
+          this.writebackCoordinator = null
+          this.webglHub = null
+          throw createLive2dError({
+            code: Live2dErrorCode.EXECUTOR_START_FAILED,
+            message: `Failed to start standalone WebGL Live2D server on ${this.config.host}:${String(this.config.port)}`,
+            cause: error,
+          })
+        }
       }
+
+      this.isOnline = true
+      this.serviceCtx.emit(
+        LIVE2D_EVENT_EXECUTOR_STATE,
+        Object.freeze({ state: Live2dExecutorState.ONLINE }),
+      )
 
       const detachConfigListener = this.serviceCtx.on(CONFIG_RECONCILED_EVENT, (event) => {
         void this.reconcileExternalConfigChange(event)
       })
       this.mountOptionalAddons()
-      this.serviceCtx
-        .logger(LIVE2D_LOGGER_SCOPE)
-        .info({ port: this.config.port, mode: this.config.mode }, 'live2d executor service online')
+
+      if (this.config.activeModelPath.trim().length > 0) {
+        const loadOutcome = await this.loadModel(this.config.activeModelPath)
+        if (loadOutcome.ok) await this.replayConfiguredExtraAssets()
+      }
+
+      this.serviceCtx.logger(LIVE2D_LOGGER_SCOPE).info(
+        {
+          backend: this.modelState.backend,
+          sdkAvailable: this.modelState.sdkAvailable,
+          standalonePort: hub.boundPort,
+        },
+        'live2d webgl renderer service online',
+      )
 
       return async () => {
         detachConfigListener()
         writeback.dispose()
-        await processManager.stop()
-        this.resetRuntimeConnectionState()
+        this.isOnline = false
+        this.stateSubscribers.clear()
+        await hub.close()
+        this.resetRuntimeState()
         this.writebackCoordinator = null
-        this.rpcClient = null
-        this.processManager = null
+        this.webglHub = null
+        this.serviceCtx.emit(
+          LIVE2D_EVENT_EXECUTOR_STATE,
+          Object.freeze({ state: Live2dExecutorState.STOPPED }),
+        )
       }
     }, LIVE2D_SERVICE_EFFECT_LABEL)
   }
 
-  /** Return an immutable snapshot of the active Live2D model and negotiated capabilities. */
+  /** Return an immutable snapshot of the active Live2D model and honest WebGL capabilities. */
   getStatus(): Live2dModelSnapshot {
     return Object.freeze({
       loaded: this.modelState.isLoaded,
+      backend: this.modelState.backend,
       path: this.modelState.path,
-      expressions: this.modelState.expressions,
-      motions: this.modelState.motions,
+      expressions: Object.freeze([...this.modelState.expressions]),
+      motions: Object.freeze([...this.modelState.motions]),
       currentExpression: this.modelState.currentExpression,
       fps: this.modelState.fps,
-      features: this.modelState.features,
+      features: computeHonestFeatures(this.modelState.sdkAvailable),
       diagnostics: this.modelState.diagnostics,
     })
   }
@@ -368,13 +399,56 @@ export class Live2dService extends Service implements Live2dServiceApi {
     })
   }
 
-  /**
-   * Validate an untrusted `.model3.json` package locally for path/resource safety, then load it
-   * on the native executor.
-   *
-   * @param relativePath - Relative path to `.model3.json` inside `modelsDir`.
-   * @returns Structured outcome containing `ok`, tolerable `diagnostics`, and optional `error`.
-   */
+  /** Return the complete render-ready WebGL Live2D state payload. */
+  getWebglState(): Live2dWebglStatePayload {
+    return Object.freeze({
+      backend: this.modelState.backend,
+      sdkAvailable: this.modelState.sdkAvailable,
+      connected: this.connected,
+      clientCount: this.webglHub?.clientCount ?? 0,
+      model: this.getStatus(),
+      assets: this.modelState.assets,
+      activeMotion: this.modelState.activeMotion,
+      mouthOpenY: this.modelState.mouthOpenY,
+      transform: Object.freeze({ ...this.transformState }),
+      stage: Object.freeze({ ...this.stageState }),
+      window: Object.freeze({ ...this.windowState }),
+      subtitle: this.modelState.subtitle,
+      updatedAt: this.now(),
+    })
+  }
+
+  /** Return the tokenized WebGL renderer URL (`/public/plugin-live2d` or standalone loopback). */
+  getRendererUrl(): string | null {
+    if (!this.connected) return null
+    const webuiOrigin = buildWebuiOriginFromSnapshot(this.serviceCtx)
+    if (webuiOrigin !== null && this.serviceCtx.get('webui', true) !== undefined) {
+      return `${webuiOrigin}${LIVE2D_PUBLIC_BASE_PATH}/?token=${encodeURIComponent(this.activeToken)}`
+    }
+    return this.webglHub?.standaloneUrl ?? null
+  }
+
+  /** Subscribe to in-process live WebGL state & 30Hz lip-sync frames; auto-disposes with caller `ctx.effect`. */
+  subscribeState(listener: (frame: Live2dWebglPushFrame) => void): Disposable {
+    let isDisposed = false
+    const disposeEffect = this.ctx.effect(() => {
+      this.stateSubscribers.add(listener)
+      return () => {
+        if (isDisposed) return
+        isDisposed = true
+        this.stateSubscribers.delete(listener)
+      }
+    }, LIVE2D_STATE_SUB_EFFECT_LABEL)
+
+    return () => {
+      if (isDisposed) return
+      isDisposed = true
+      this.stateSubscribers.delete(listener)
+      disposeEffect()
+    }
+  }
+
+  /** Validate an untrusted `.model3.json` package and publish it to WebGL renderer clients. */
   async loadModel(relativePath: string): Promise<Live2dLoadModelResult> {
     const validation = await validateModelPackage(
       this.resolvedModelsDir,
@@ -395,33 +469,36 @@ export class Live2dService extends Service implements Live2dServiceApi {
       })
     }
 
-    const rpcClient = this.rpcClient
-    if (rpcClient === null || !rpcClient.isConnected) {
+    if (!this.connected) {
       return Object.freeze({
         ok: false,
         diagnostics: validation.package.diagnostics,
-        error: EXECUTOR_OFFLINE_ERROR,
+        error: 'live2d-offline',
       })
     }
 
-    try {
-      const rawReply = await rpcClient.call(Live2dRpcMethod.LIVE2D_LOAD, {
-        path: validation.package.relativeModelPath,
-      })
-      this.commitLoadedModel(
-        validation.package.canonicalModelRoot,
-        validation.package.relativeModelPath,
-        validation.package.diagnostics,
-        rawReply,
-      )
-      return Object.freeze({ ok: true, diagnostics: this.modelState.diagnostics })
-    } catch (error: unknown) {
-      return Object.freeze({
-        ok: false,
-        diagnostics: validation.package.diagnostics,
-        error: formatLive2dErrorMessage(error),
-      })
-    }
+    await this.detectOptionalCubismSdk()
+    const pkg = validation.package
+    const canonicalModelsRoot = path.resolve(
+      pkg.canonicalModel3Path,
+      ...pkg.relativeModelPath.split('/').map(() => '..'),
+    )
+    this.activeCanonicalModelRoot = pkg.canonicalModelRoot
+    this.modelState.isLoaded = true
+    this.modelState.path = pkg.relativeModelPath
+    this.modelState.expressions = pkg.expressions.map((item) => item.name)
+    this.modelState.motions = pkg.motions.map((item) => item.name)
+    this.modelState.currentExpression = null
+    this.modelState.activeMotion = ''
+    this.modelState.diagnostics = pkg.diagnostics
+    this.modelState.assets = buildWebglAssetsFromValidatedPackage(canonicalModelsRoot, pkg)
+
+    this.pushFrame({ type: 'snapshot', state: this.getWebglState() })
+    this.serviceCtx.emit(
+      LIVE2D_EVENT_MODEL_LOADED,
+      Object.freeze({ path: this.modelState.path, snapshot: this.getStatus() }),
+    )
+    return Object.freeze({ ok: true, diagnostics: this.modelState.diagnostics })
   }
 
   /** Reload the currently active model package and replay configured extra assets. */
@@ -443,23 +520,13 @@ export class Live2dService extends Service implements Live2dServiceApi {
 
   /** List all safe `.model3.json` packages inside `modelsDir`. */
   async listModels(): Promise<readonly string[]> {
-    const rpcClient = this.rpcClient
-    if (rpcClient?.isConnected) {
-      const reply = await rpcClient.call(Live2dRpcMethod.LIVE2D_LIST, {})
-      if (isPlainRecord(reply) && Array.isArray(reply.models)) {
-        return toStringList(reply.models)
-      }
-    }
     return scanModelsDirectory(this.resolvedModelsDir)
   }
 
-  /**
-   * Inject an extra expression or motion JSON file relative to the active model directory.
-   *
-   * @param asset - Extra resource descriptor specifying `type`, `file`, and optional `name`/`group`.
-   */
+  /** Inject an extra expression or motion JSON file relative to the active model directory. */
   async loadExtra(asset: Live2dExtraAssetConfig): Promise<void> {
-    if (this.activeCanonicalModelRoot === null) {
+    this.assertOnline()
+    if (this.activeCanonicalModelRoot === null || this.modelState.assets === null) {
       throw createLive2dError({
         code: Live2dErrorCode.INVALID_MODEL,
         message: 'Cannot load extra Live2D resource before a model is loaded',
@@ -475,23 +542,48 @@ export class Live2dService extends Service implements Live2dServiceApi {
       })
     }
 
-    const params: Record<string, unknown> = { type: asset.type, file: asset.file }
-    if (asset.name !== undefined) params.name = asset.name
-    if (asset.group !== undefined) params.group = asset.group
+    const modelsRoot = path.resolve(
+      this.activeCanonicalModelRoot,
+      ...path
+        .dirname(this.modelState.path)
+        .split('/')
+        .filter(Boolean)
+        .map(() => '..'),
+    )
+    const relFromModels = toPosixRelative(modelsRoot, check.canonicalPath)
+    const label = asset.name ?? path.basename(asset.file, path.extname(asset.file))
 
-    const reply = await this.requireRpcClient().call(Live2dRpcMethod.LIVE2D_LOAD_EXTRA, params)
-    if (isPlainRecord(reply)) {
-      if (Array.isArray(reply.expressions)) {
-        this.modelState.expressions = toStringList(reply.expressions)
+    if (asset.type === Live2dExtraAssetType.EXPRESSION) {
+      if (!this.modelState.expressions.includes(label)) {
+        this.modelState.expressions = [...this.modelState.expressions, label]
       }
-      if (Array.isArray(reply.motions)) {
-        this.modelState.motions = toStringList(reply.motions)
+      this.modelState.assets = Object.freeze({
+        ...this.modelState.assets,
+        expressionFiles: Object.freeze({
+          ...this.modelState.assets.expressionFiles,
+          [label]: relFromModels,
+        }),
+      })
+    } else {
+      const motionKey = asset.group !== undefined ? `${asset.group}/${label}` : label
+      if (!this.modelState.motions.includes(motionKey)) {
+        this.modelState.motions = [...this.modelState.motions, motionKey]
       }
+      this.modelState.assets = Object.freeze({
+        ...this.modelState.assets,
+        motionFiles: Object.freeze({
+          ...this.modelState.assets.motionFiles,
+          [motionKey]: relFromModels,
+        }),
+      })
     }
+
+    this.pushFrame({ type: 'snapshot', state: this.getWebglState() })
   }
 
   /** Activate a loaded Live2D expression by name. */
   async setExpression(name: string): Promise<void> {
+    this.assertOnline()
     const trimmed = name.trim()
     if (trimmed.length === 0) {
       throw createLive2dError({
@@ -499,18 +591,28 @@ export class Live2dService extends Service implements Live2dServiceApi {
         message: 'Expression name must be a non-empty string',
       })
     }
-    await this.requireRpcClient().call(Live2dRpcMethod.LIVE2D_EXPRESSION, { name: trimmed })
     this.modelState.currentExpression = trimmed
+    this.pushFrame({
+      type: 'expression',
+      currentExpression: trimmed,
+      updatedAt: this.now(),
+    })
   }
 
   /** Reset the active Live2D expression back to neutral default. */
   async resetExpression(): Promise<void> {
-    await this.requireRpcClient().call(Live2dRpcMethod.LIVE2D_RESET_EXPRESSION, {})
+    this.assertOnline()
     this.modelState.currentExpression = null
+    this.pushFrame({
+      type: 'expression',
+      currentExpression: null,
+      updatedAt: this.now(),
+    })
   }
 
   /** Trigger a loaded Live2D motion preferring `name`, with optional `group`/`index` fallback. */
   async playMotion(name: string, options?: Live2dPlayMotionOptions): Promise<void> {
+    this.assertOnline()
     const trimmedName = name.trim()
     const trimmedGroup = options?.group?.trim() ?? ''
     if (trimmedName.length === 0 && trimmedGroup.length === 0) {
@@ -519,25 +621,21 @@ export class Live2dService extends Service implements Live2dServiceApi {
         message: 'playMotion requires a non-empty motion name or group',
       })
     }
-
-    const params: Record<string, unknown> = {}
-    if (trimmedName.length > 0) params.name = trimmedName
-    if (trimmedGroup.length > 0) params.group = trimmedGroup
-    if (options?.index !== undefined) params.index = options.index
-
-    const reply = await this.requireRpcClient().call(Live2dRpcMethod.LIVE2D_MOTION, params)
-    this.modelState.activeMotion =
-      isPlainRecord(reply) && typeof reply.motion === 'string'
-        ? reply.motion
-        : trimmedName || trimmedGroup
+    const resolvedMotion =
+      trimmedName.length > 0
+        ? trimmedName
+        : options?.index !== undefined
+          ? `${trimmedGroup}/${String(options.index)}`
+          : trimmedGroup
+    this.modelState.activeMotion = resolvedMotion
+    this.pushFrame({
+      type: 'motion',
+      activeMotion: resolvedMotion,
+      updatedAt: this.now(),
+    })
   }
 
-  /**
-   * Apply a semantic emotion key through `config.emotionMap`, falling back to a direct
-   * expression match when the loaded model exposes an expression with the same name.
-   *
-   * @param emotionKey - Semantic emotion key (e.g. `'happy'`, `'blush'`).
-   */
+  /** Apply a semantic emotion key through `config.emotionMap`, falling back to a direct expression match. */
   async applyEmotion(emotionKey: string): Promise<void> {
     const trimmedKey = emotionKey.trim()
     if (trimmedKey.length === 0) return
@@ -558,8 +656,9 @@ export class Live2dService extends Service implements Live2dServiceApi {
     await this.setExpression(expressionName)
   }
 
-  /** Render lightweight subtitle text over the Live2D renderer window. */
+  /** Render lightweight subtitle text over the Live2D WebGL viewport. */
   async showDisplay(payload: Live2dDisplayPayload): Promise<void> {
+    this.assertOnline()
     if (
       payload.durationMs !== undefined &&
       (!Number.isInteger(payload.durationMs) || payload.durationMs < 0)
@@ -569,22 +668,34 @@ export class Live2dService extends Service implements Live2dServiceApi {
         message: 'display.show durationMs must be a non-negative integer',
       })
     }
-
-    const params: Record<string, unknown> = { text: payload.text }
-    if (payload.style !== undefined) params.style = payload.style
-    if (payload.emotion !== undefined) params.emotion = payload.emotion
-    if (payload.durationMs !== undefined) params.durationMs = payload.durationMs
-    await this.requireRpcClient().call(Live2dRpcMethod.DISPLAY_SHOW, params)
+    const nowMs = this.now()
+    const subtitle: Live2dSubtitleState | null =
+      payload.text.length === 0
+        ? null
+        : Object.freeze({
+            text: payload.text,
+            style: payload.style ?? DEFAULT_SUBTITLE_STYLE,
+            emotion: payload.emotion ?? null,
+            expiresAt:
+              payload.durationMs !== undefined && payload.durationMs > 0
+                ? nowMs + payload.durationMs
+                : null,
+            updatedAt: nowMs,
+          })
+    this.modelState.subtitle = subtitle
+    this.pushFrame({ type: 'subtitle', subtitle })
   }
 
-  /** Lock or unlock desktop window interaction and stage dragging. */
+  /** Lock or unlock interactive viewport dragging. */
   async setLocked(isLocked: boolean): Promise<void> {
-    await this.requireRpcClient().call(Live2dRpcMethod.LIVE2D_LOCK, { locked: isLocked })
+    this.assertOnline()
     this.windowState = { ...this.windowState, locked: isLocked }
+    this.pushStageFrame()
   }
 
-  /** Apply a partial stage physics and background patch to the executor. */
+  /** Apply a partial stage physics and background patch to WebGL clients. */
   async applyStage(patch: Partial<Live2dStageConfig>): Promise<void> {
+    this.assertOnline()
     const validated = parseStagePatch(patch)
     if (Object.keys(validated).length === 0) return
 
@@ -602,54 +713,94 @@ export class Live2dService extends Service implements Live2dServiceApi {
       }
     }
 
-    await this.requireRpcClient().call(Live2dRpcMethod.LIVE2D_SET_STAGE, validated)
     this.stageState = { ...this.stageState, ...validated }
+    this.pushStageFrame()
   }
 
-  /** Apply a partial 2D affine scale/offset model transform patch to the executor. */
+  /** Apply a partial 2D affine scale/offset model transform patch. */
   async applyTransform(patch: Partial<Live2dTransformConfig>): Promise<void> {
+    this.assertOnline()
     const validated = parseTransformPatch(patch)
     if (Object.keys(validated).length === 0) return
 
-    await this.requireRpcClient().call(Live2dRpcMethod.LIVE2D_TRANSFORM, validated)
     this.transformState = { ...this.transformState, ...validated }
+    this.pushStageFrame()
   }
 
-  /** Apply a partial desktop window geometry/compositor patch to the executor. */
+  /** Apply a partial viewport geometry/compositor patch. */
   async applyWindow(patch: Partial<Live2dWindowConfig>): Promise<void> {
+    this.assertOnline()
     const validated = parseWindowPatch(patch)
     if (Object.keys(validated).length === 0) return
 
-    await this.requireRpcClient().call(Live2dRpcMethod.WINDOW_APPLY, validated)
     this.windowState = { ...this.windowState, ...validated }
+    this.pushStageFrame()
   }
 
-  /**
-   * Dispatch a lightweight one-way `live2d.lipSync` mouth openness notification (`0..1`).
-   *
-   * @param mouthOpenY - Normalized mouth openness value clamped to `[0, 1]`.
-   */
+  /** Dispatch a lightweight 30Hz `lipSync` mouth openness update (`0..1`). */
   sendLipSync(mouthOpenY: number): void {
     const clamped = clampMouthOpenY(mouthOpenY)
     this.modelState.mouthOpenY = clamped
-    this.rpcClient?.sendNotification(Live2dRpcMethod.LIVE2D_LIP_SYNC, { mouthOpenY: clamped })
+    if (!this.connected) return
+    this.pushFrame({ type: 'lipSync', mouthOpenY: clamped, ts: this.now() })
   }
 
-  /**
-   * Flush any buffered debounced silent config writeback edits immediately.
-   *
-   * @returns Outcome describing whether edits were committed to `ctx.config`.
-   */
+  /** Flush any buffered debounced silent config writeback edits immediately. */
   async flushSilentWriteback(): Promise<ConfigWritebackFlushResult> {
     if (this.writebackCoordinator === null) return { isWritten: false, editCount: 0 }
     return this.writebackCoordinator.flushNow()
   }
 
-  private resolveExecutorToken(): string {
+  /** Notify the service of an interactive viewport drag or stage adjustment (with echo-suppressed writeback). */
+  reportClientWindowMoved(event: Live2dWindowMovedEvent): void {
+    this.applyRemoteWindowMoved(event)
+  }
+
+  /** Notify the service of an interactive stage/transform change (with echo-suppressed writeback). */
+  reportClientStageChanged(event: Live2dStageChangedEvent): void {
+    this.applyRemoteStageChanged(event)
+  }
+
+  private async detectOptionalCubismSdk(): Promise<void> {
+    const sdkProbe = await readConfinedFileBounded(
+      this.resolvedSdkDir,
+      CUBISM_CORE_JS_FILENAME,
+      MAX_CUBISM_CORE_JS_BYTES,
+    )
+    this.modelState.sdkAvailable = sdkProbe.isOk
+    this.modelState.backend = sdkProbe.isOk
+      ? Live2dRenderBackend.WEBGL_CUBISM
+      : Live2dRenderBackend.WEBGL_PREVIEW
+  }
+
+  private pushStageFrame(): void {
+    this.pushFrame({
+      type: 'stage',
+      stage: Object.freeze({ ...this.stageState }),
+      transform: Object.freeze({ ...this.transformState }),
+      window: Object.freeze({ ...this.windowState }),
+      updatedAt: this.now(),
+    })
+  }
+
+  private pushFrame(frame: Live2dWebglPushFrame): void {
+    this.webglHub?.broadcastFrame(frame)
+    for (const subscriber of this.stateSubscribers) {
+      try {
+        subscriber(frame)
+      } catch {
+        // Isolate faulty state subscribers from Live2D broadcast fan-out.
+      }
+    }
+  }
+
+  private resolveRendererToken(): string {
     if (this.config.token !== undefined && this.config.token.length > 0) {
       return this.config.token
     }
-    const secretToken = this.serviceCtx.config.getSecret(LIVE2D_EXECUTOR_SECRET_KEY)
+    const secretToken =
+      this.serviceCtx.config.getSecret(LIVE2D_TOKEN_SECRET_KEY) ??
+      this.serviceCtx.config.getSecret(LEGACY_LIVE2D_TOKEN_SECRET_KEY)
     if (secretToken !== undefined && secretToken.length > 0) {
       return secretToken
     }
@@ -704,57 +855,7 @@ export class Live2dService extends Service implements Live2dServiceApi {
     return undefined
   }
 
-  private createRpcClient(token: string): Live2dRpcClient {
-    return new Live2dRpcClient({
-      host: this.runtimeOptions.host,
-      port: this.config.port,
-      token,
-      rpcTimeoutMs: this.runtimeOptions.rpcTimeoutMs,
-      handshakeTimeoutMs: this.runtimeOptions.handshakeTimeoutMs,
-      heartbeatIntervalMs: this.runtimeOptions.heartbeatIntervalMs,
-      heartbeatTimeoutMs: this.runtimeOptions.heartbeatTimeoutMs,
-      maxConsecutivePingFailures: this.runtimeOptions.maxConsecutivePingFailures,
-      handlers: {
-        onWindowMoved: (event) => this.applyRemoteWindowMoved(event),
-        onStageChanged: (event) => this.applyRemoteStageChanged(event),
-        onExecutorError: (event) => this.processExecutorError(event),
-        onDisconnect: (reason) => {
-          this.processManager?.notifyTransportDisconnected(reason)
-        },
-        onProtocolWarning: (message, details) => {
-          this.serviceCtx.logger(LIVE2D_LOGGER_SCOPE).warn(details ?? {}, message)
-        },
-      },
-    })
-  }
-
-  private createProcessManager(token: string, rpcClient: Live2dRpcClient): Live2dProcessManager {
-    return new Live2dProcessManager({
-      mode: this.config.mode,
-      executablePath: this.config.executablePath,
-      host: this.runtimeOptions.host,
-      port: this.config.port,
-      token,
-      modelsDir: this.resolvedModelsDir,
-      stageBackgroundDir: this.resolvedStageBgDir,
-      isHeadless: this.runtimeOptions.isHeadless,
-      rpcClient,
-      probeIntervalMs: this.runtimeOptions.probeIntervalMs,
-      startupTimeoutMs: this.runtimeOptions.startupTimeoutMs,
-      shutdownTimeoutMs: this.runtimeOptions.shutdownTimeoutMs,
-      reconnectBaseDelayMs: this.runtimeOptions.reconnectBaseDelayMs,
-      reconnectMaxDelayMs: this.runtimeOptions.reconnectMaxDelayMs,
-      probePort: this.runtimeOptions.probePort,
-      spawnProcess: this.runtimeOptions.spawnProcess,
-      now: this.runtimeOptions.now,
-      onStateChange: (event) => this.processExecutorStateChange(event),
-      onOnline: (hello) => this.resyncAfterConnect(hello),
-    })
-  }
-
   private mountOptionalAddons(): void {
-    // Mount child sub-plugins without awaiting so Live2dService publishes `ctx.live2d` immediately
-    // and each addon activates/disposes independently as its optional peer arrives or leaves.
     this.serviceCtx.plugin(
       createLive2dAudioAddon({
         isEnabled: () => this.config.lipSyncEnabled,
@@ -771,37 +872,6 @@ export class Live2dService extends Service implements Live2dServiceApi {
     this.serviceCtx.plugin(createLive2dWebuiAddon())
   }
 
-  private async resyncAfterConnect(hello: Live2dHelloInfo): Promise<void> {
-    this.modelState.features = hello.features
-    const rpcClient = this.rpcClient
-    if (rpcClient === null || !rpcClient.isConnected) return
-
-    // Fixed resynchronization order per 63-plugin-live2d.md §5.1:
-    // setEnv -> load -> loadExtra -> transform -> setStage -> window.apply
-    try {
-      await rpcClient.call(Live2dRpcMethod.LIVE2D_SET_ENV, {
-        webuiUrl: buildWebuiUrlFromSnapshot(this.serviceCtx),
-        bgDir: this.resolvedStageBgDir,
-        modelsDir: this.resolvedModelsDir,
-      })
-
-      const targetModelPath =
-        this.modelState.path.length > 0 ? this.modelState.path : this.config.activeModelPath
-      if (targetModelPath.length > 0) {
-        const loadOutcome = await this.loadModel(targetModelPath)
-        if (loadOutcome.ok) await this.replayConfiguredExtraAssets()
-      }
-
-      await rpcClient.call(Live2dRpcMethod.LIVE2D_TRANSFORM, { ...this.transformState })
-      await rpcClient.call(Live2dRpcMethod.LIVE2D_SET_STAGE, { ...this.stageState })
-      await rpcClient.call(Live2dRpcMethod.WINDOW_APPLY, { ...this.windowState })
-    } catch (error: unknown) {
-      this.serviceCtx
-        .logger(LIVE2D_LOGGER_SCOPE)
-        .warn({ err: error }, 'failed during full Live2D state resynchronization after connect')
-    }
-  }
-
   private async replayConfiguredExtraAssets(): Promise<void> {
     for (const extraAsset of this.config.extraAssets) {
       try {
@@ -814,28 +884,8 @@ export class Live2dService extends Service implements Live2dServiceApi {
     }
   }
 
-  private commitLoadedModel(
-    canonicalModelRoot: string,
-    relativePath: string,
-    localDiagnostics: readonly string[],
-    rawReply: unknown,
-  ): void {
-    this.activeCanonicalModelRoot = canonicalModelRoot
-    this.modelState.isLoaded = true
-    this.modelState.path = relativePath
-    this.modelState.diagnostics = localDiagnostics
-    if (isPlainRecord(rawReply)) {
-      const extraDiag = mergeUniqueStrings(localDiagnostics, toStringList(rawReply.diagnostics))
-      applyExecutorSnapshotFields(this.modelState, rawReply.live2d, extraDiag)
-    }
-    this.serviceCtx.emit(
-      LIVE2D_EVENT_MODEL_LOADED,
-      Object.freeze({ path: this.modelState.path, snapshot: this.getStatus() }),
-    )
-  }
-
   private applyRemoteWindowMoved(event: Live2dWindowMovedEvent): void {
-    // Update local state & queue silent L0 writeback; strictly NEVER echo window.apply back.
+    // Update local state & queue silent L0 writeback; strictly NEVER echo stage push back.
     this.windowState = {
       ...this.windowState,
       ...(event.x !== undefined ? { x: event.x } : {}),
@@ -848,7 +898,7 @@ export class Live2dService extends Service implements Live2dServiceApi {
   }
 
   private applyRemoteStageChanged(event: Live2dStageChangedEvent): void {
-    // Update local state & queue silent L0 writeback; strictly NEVER echo setStage/transform back.
+    // Update local state & queue silent L0 writeback; strictly NEVER echo stage push back.
     if (event.stage !== undefined) {
       this.stageState = { ...this.stageState, ...event.stage }
     }
@@ -857,24 +907,6 @@ export class Live2dService extends Service implements Live2dServiceApi {
     }
     this.serviceCtx.emit(LIVE2D_EVENT_STAGE_CHANGED, event)
     this.writebackCoordinator?.queueStageChanged(event)
-  }
-
-  private processExecutorError(event: Live2dExecutorErrorEvent): void {
-    this.serviceCtx
-      .logger(LIVE2D_LOGGER_SCOPE)
-      .warn({ code: event.code, isFatal: event.isFatal }, event.message)
-    this.serviceCtx.emit(LIVE2D_EVENT_EXECUTOR_ERROR, event)
-  }
-
-  private processExecutorStateChange(event: Live2dExecutorStateEvent): void {
-    if (
-      event.state === Live2dExecutorState.ERROR ||
-      event.state === Live2dExecutorState.RECONNECTING ||
-      event.state === Live2dExecutorState.STOPPED
-    ) {
-      this.resetRuntimeConnectionState()
-    }
-    this.serviceCtx.emit(LIVE2D_EVENT_EXECUTOR_STATE, event)
   }
 
   private async reconcileExternalConfigChange(event: ConfigReconciledEvent): Promise<void> {
@@ -931,35 +963,36 @@ export class Live2dService extends Service implements Live2dServiceApi {
     } catch (error: unknown) {
       this.serviceCtx
         .logger(LIVE2D_LOGGER_SCOPE)
-        .warn({ err: error }, 'failed to apply external Live2D config changes to executor')
+        .warn({ err: error }, 'failed to apply external Live2D config changes')
     }
   }
 
-  private resetRuntimeConnectionState(): void {
+  private resetRuntimeState(): void {
     this.modelState.isLoaded = false
     this.modelState.fps = 0
     this.modelState.mouthOpenY = MIN_MOUTH_OPEN_Y
     this.modelState.currentExpression = null
     this.modelState.activeMotion = ''
+    this.modelState.assets = null
+    this.modelState.subtitle = null
     this.activeCanonicalModelRoot = null
   }
 
-  private requireRpcClient(): Live2dRpcClient {
-    if (this.rpcClient === null || !this.rpcClient.isConnected) {
+  private assertOnline(): void {
+    if (!this.connected) {
       throw createLive2dError({
         code: Live2dErrorCode.EXECUTOR_UNAVAILABLE,
-        message: 'Live2D executor is not connected',
+        message: 'Live2D WebGL hub is not online',
       })
     }
-    return this.rpcClient
   }
 }
 
 /**
  * Create a declarative Cordis {@link PluginDefinition} mounting {@link Live2dService}
- * with custom runtime options (workspace paths, headless mode, or deterministic test hooks).
+ * with custom runtime options.
  *
- * @param runtimeOptions - Optional workspace path, timer, and process hook overrides.
+ * @param runtimeOptions - Optional workspace path, timer, and validation limit overrides.
  * @returns Strongly typed {@link PluginDefinition} for `@elysia-ai/plugin-live2d`.
  */
 export function createLive2dPlugin(

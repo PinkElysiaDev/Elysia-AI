@@ -8,7 +8,7 @@
  * (fatal security/core-asset rejection vs. tolerable optional-asset warnings).
  */
 
-import { lstat, open, readdir, readFile, realpath, stat } from 'node:fs/promises'
+import { type FileHandle, lstat, open, readdir, realpath, stat } from 'node:fs/promises'
 import path from 'node:path'
 import { isPlainRecord } from '@elysia-ai/kernel'
 import { Live2dErrorCode } from './config.ts'
@@ -541,6 +541,137 @@ export function parseImageHeaderBytes(bytes: Uint8Array): ImageHeaderInspectionR
   }
 }
 
+async function readBoundedBytesFromHandle(
+  fileHandle: FileHandle,
+  maxBytes: number,
+  label: string,
+): Promise<
+  | { readonly isOk: true; readonly bytes: Buffer }
+  | {
+      readonly isOk: false
+      readonly errorKind: ModelValidationErrorKind
+      readonly errorMessage: string
+    }
+> {
+  const fileStat = await fileHandle.stat()
+  if (!fileStat.isFile()) {
+    return {
+      isOk: false,
+      errorKind: ModelValidationErrorKind.INVALID_MODEL,
+      errorMessage: `${label} is not a regular file`,
+    }
+  }
+  if (fileStat.size === 0) {
+    return {
+      isOk: false,
+      errorKind: ModelValidationErrorKind.INVALID_MODEL,
+      errorMessage: `${label} is empty`,
+    }
+  }
+  if (fileStat.size > maxBytes) {
+    return {
+      isOk: false,
+      errorKind: ModelValidationErrorKind.RESOURCE_LIMIT,
+      errorMessage: `${label} exceeds hard byte limit (${String(maxBytes)} bytes)`,
+    }
+  }
+
+  // Read directly from the already-opened FileHandle with a +1 sentinel byte to prevent
+  // TOCTOU growth races between fstat() and reading payload bytes.
+  const buffer = Buffer.allocUnsafe(maxBytes + 1)
+  let totalRead = 0
+  while (totalRead <= maxBytes) {
+    const { bytesRead } = await fileHandle.read(
+      buffer,
+      totalRead,
+      buffer.byteLength - totalRead,
+      totalRead,
+    )
+    if (bytesRead === 0) break
+    totalRead += bytesRead
+  }
+  if (totalRead === 0) {
+    return {
+      isOk: false,
+      errorKind: ModelValidationErrorKind.INVALID_MODEL,
+      errorMessage: `${label} is empty`,
+    }
+  }
+  if (totalRead > maxBytes) {
+    return {
+      isOk: false,
+      errorKind: ModelValidationErrorKind.RESOURCE_LIMIT,
+      errorMessage: `${label} exceeds hard byte limit (${String(maxBytes)} bytes)`,
+    }
+  }
+  return { isOk: true, bytes: buffer.subarray(0, totalRead) }
+}
+
+/**
+ * Safely resolve and read a regular file strictly confined inside `rootDir` using a single
+ * opened `FileHandle` (`realpath` -> `open` -> `fstat` -> bounded read), eliminating TOCTOU
+ * windows between size checks and file reads.
+ *
+ * @param rootDir - Whitelisted root directory.
+ * @param relativePath - Untrusted relative file path inside `rootDir`.
+ * @param maxBytes - Maximum permitted payload size in bytes.
+ * @returns Confined file bytes and canonical path, or a structured failure.
+ */
+export async function readConfinedFileBounded(
+  rootDir: string,
+  relativePath: string,
+  maxBytes: number,
+): Promise<
+  | { readonly isOk: true; readonly canonicalPath: string; readonly bytes: Buffer }
+  | {
+      readonly isOk: false
+      readonly errorKind: ModelValidationErrorKind
+      readonly errorCode: Live2dErrorCode
+      readonly errorMessage: string
+    }
+> {
+  const canonicalRoot = await resolveCanonicalDirectory(rootDir)
+  if (canonicalRoot === null) {
+    return buildAssetFailure(
+      ModelValidationErrorKind.PATH_ESCAPE,
+      'Configured asset root directory does not exist',
+    )
+  }
+  const resolved = await resolveConfinedFile(canonicalRoot, relativePath)
+  if (!resolved.isOk) return resolved
+
+  let fileHandle: FileHandle
+  try {
+    fileHandle = await open(resolved.canonicalPath, 'r')
+  } catch {
+    return buildAssetFailure(
+      ModelValidationErrorKind.INVALID_MODEL,
+      `Unable to open referenced file: ${relativePath}`,
+    )
+  }
+
+  try {
+    const readOutcome = await readBoundedBytesFromHandle(fileHandle, maxBytes, relativePath)
+    if (!readOutcome.isOk) {
+      return buildAssetFailure(readOutcome.errorKind, readOutcome.errorMessage)
+    }
+    return { isOk: true, canonicalPath: resolved.canonicalPath, bytes: readOutcome.bytes }
+  } finally {
+    await fileHandle.close()
+  }
+}
+
+async function inspectImageHeaderHandle(
+  fileHandle: FileHandle,
+): Promise<ImageHeaderInspectionResult> {
+  const buffer = Buffer.allocUnsafe(MAX_IMAGE_HEADER_READ_BYTES)
+  const { bytesRead } = await fileHandle.read(buffer, 0, MAX_IMAGE_HEADER_READ_BYTES, 0)
+  if (bytesRead === 0) {
+    return { isOk: false, errorMessage: 'Texture image file is empty' }
+  }
+  return parseImageHeaderBytes(buffer.subarray(0, bytesRead))
+}
+
 /**
  * Inspect the PNG or JPEG image header of a file on disk using a bounded prefix read.
  *
@@ -552,12 +683,7 @@ export async function inspectImageHeaderFile(
 ): Promise<ImageHeaderInspectionResult> {
   const fileHandle = await open(filePath, 'r')
   try {
-    const buffer = Buffer.allocUnsafe(MAX_IMAGE_HEADER_READ_BYTES)
-    const { bytesRead } = await fileHandle.read(buffer, 0, MAX_IMAGE_HEADER_READ_BYTES, 0)
-    if (bytesRead === 0) {
-      return { isOk: false, errorMessage: 'Texture image file is empty' }
-    }
-    return parseImageHeaderBytes(buffer.subarray(0, bytesRead))
+    return await inspectImageHeaderHandle(fileHandle)
   } finally {
     await fileHandle.close()
   }
@@ -575,26 +701,19 @@ async function readBoundedJsonObject(
       readonly errorMessage: string
     }
 > {
-  const fileStat = await stat(canonicalPath)
-  if (fileStat.size === 0) {
-    return {
-      isOk: false,
-      errorKind: ModelValidationErrorKind.INVALID_MODEL,
-      errorMessage: `${label} is empty`,
-    }
-  }
-  if (fileStat.size > maxBytes) {
-    return {
-      isOk: false,
-      errorKind: ModelValidationErrorKind.RESOURCE_LIMIT,
-      errorMessage: `${label} exceeds hard byte limit (${String(maxBytes)} bytes)`,
-    }
+  const fileHandle = await open(canonicalPath, 'r')
+  let rawBytes: Buffer
+  try {
+    const readOutcome = await readBoundedBytesFromHandle(fileHandle, maxBytes, label)
+    if (!readOutcome.isOk) return readOutcome
+    rawBytes = readOutcome.bytes
+  } finally {
+    await fileHandle.close()
   }
 
-  const rawText = await readFile(canonicalPath, UTF8_ENCODING)
   let parsed: unknown
   try {
-    parsed = JSON.parse(rawText)
+    parsed = JSON.parse(rawBytes.toString(UTF8_ENCODING))
   } catch {
     return {
       isOk: false,
@@ -631,30 +750,36 @@ async function validateMocAsset(
     return { errorKind: resolved.errorKind, errorMessage: resolved.errorMessage }
   }
 
-  const mocStat = await stat(resolved.canonicalPath)
-  if (mocStat.size === 0) {
-    return {
-      errorKind: ModelValidationErrorKind.INVALID_MODEL,
-      errorMessage: 'Referenced .moc3 file is empty',
+  const fileHandle = await open(resolved.canonicalPath, 'r')
+  try {
+    const mocStat = await fileHandle.stat()
+    if (!mocStat.isFile() || mocStat.size === 0) {
+      return {
+        errorKind: ModelValidationErrorKind.INVALID_MODEL,
+        errorMessage: 'Referenced .moc3 file is empty or not a regular file',
+      }
     }
-  }
-  if (mocStat.size > limits.maxMoc3Bytes) {
-    return {
-      errorKind: ModelValidationErrorKind.RESOURCE_LIMIT,
-      errorMessage: `Referenced .moc3 file exceeds ${String(limits.maxMoc3Bytes)} byte hard limit`,
+    if (mocStat.size > limits.maxMoc3Bytes) {
+      return {
+        errorKind: ModelValidationErrorKind.RESOURCE_LIMIT,
+        errorMessage: `Referenced .moc3 file exceeds ${String(limits.maxMoc3Bytes)} byte hard limit`,
+      }
     }
+    return { isOk: true, canonicalMoc3Path: resolved.canonicalPath }
+  } finally {
+    await fileHandle.close()
   }
-  return { isOk: true, canonicalMoc3Path: resolved.canonicalPath }
 }
 
-async function checkTextureImageLimits(
+async function checkTextureImageLimitsFromHandle(
+  fileHandle: FileHandle,
   canonicalPath: string,
   texRel: string,
   texBytes: number,
   state: MutablePackageState,
   limits: ModelValidationLimits,
 ): Promise<FatalValidationFailure | null> {
-  const header = await inspectImageHeaderFile(canonicalPath)
+  const header = await inspectImageHeaderHandle(fileHandle)
   if (!header.isOk) {
     return {
       errorKind: ModelValidationErrorKind.INVALID_MODEL,
@@ -701,29 +826,41 @@ async function validateSingleTextureAsset(
     return { errorKind: resolved.errorKind, errorMessage: resolved.errorMessage }
   }
 
-  const texStat = await stat(resolved.canonicalPath)
-  if (texStat.size === 0) {
-    return {
-      errorKind: ModelValidationErrorKind.INVALID_MODEL,
-      errorMessage: `Texture file is empty: ${texRel}`,
+  const fileHandle = await open(resolved.canonicalPath, 'r')
+  try {
+    const texStat = await fileHandle.stat()
+    if (!texStat.isFile() || texStat.size === 0) {
+      return {
+        errorKind: ModelValidationErrorKind.INVALID_MODEL,
+        errorMessage: `Texture file is empty: ${texRel}`,
+      }
     }
-  }
-  if (texStat.size > limits.maxTextureFileBytes) {
-    return {
-      errorKind: ModelValidationErrorKind.RESOURCE_LIMIT,
-      errorMessage: `Texture file exceeds single-texture byte limit: ${texRel}`,
+    if (texStat.size > limits.maxTextureFileBytes) {
+      return {
+        errorKind: ModelValidationErrorKind.RESOURCE_LIMIT,
+        errorMessage: `Texture file exceeds single-texture byte limit: ${texRel}`,
+      }
     }
-  }
 
-  state.totalTextureBytes += texStat.size
-  if (state.totalTextureBytes > limits.maxTotalTextureBytes) {
-    return {
-      errorKind: ModelValidationErrorKind.RESOURCE_LIMIT,
-      errorMessage: 'Cumulative texture file size exceeds hard limit',
+    state.totalTextureBytes += texStat.size
+    if (state.totalTextureBytes > limits.maxTotalTextureBytes) {
+      return {
+        errorKind: ModelValidationErrorKind.RESOURCE_LIMIT,
+        errorMessage: 'Cumulative texture file size exceeds hard limit',
+      }
     }
-  }
 
-  return checkTextureImageLimits(resolved.canonicalPath, texRel, texStat.size, state, limits)
+    return await checkTextureImageLimitsFromHandle(
+      fileHandle,
+      resolved.canonicalPath,
+      texRel,
+      texStat.size,
+      state,
+      limits,
+    )
+  } finally {
+    await fileHandle.close()
+  }
 }
 
 async function validateTextureAssets(
@@ -1279,31 +1416,36 @@ export async function validateStageBackgroundImage(
   const resolved = await resolveConfinedFile(canonicalRoot, relativeImagePath)
   if (!resolved.isOk) return resolved
 
-  const fileStat = await stat(resolved.canonicalPath)
-  if (fileStat.size === 0 || fileStat.size > MAX_TEXTURE_FILE_BYTES) {
-    return buildAssetFailure(
-      ModelValidationErrorKind.RESOURCE_LIMIT,
-      'Stage background image is empty or exceeds 64 MiB limit',
-    )
-  }
+  const fileHandle = await open(resolved.canonicalPath, 'r')
+  try {
+    const fileStat = await fileHandle.stat()
+    if (!fileStat.isFile() || fileStat.size === 0 || fileStat.size > MAX_TEXTURE_FILE_BYTES) {
+      return buildAssetFailure(
+        ModelValidationErrorKind.RESOURCE_LIMIT,
+        'Stage background image is empty or exceeds 64 MiB limit',
+      )
+    }
 
-  const header = await inspectImageHeaderFile(resolved.canonicalPath)
-  if (!header.isOk) {
-    return buildAssetFailure(ModelValidationErrorKind.INVALID_MODEL, header.errorMessage)
-  }
+    const header = await inspectImageHeaderHandle(fileHandle)
+    if (!header.isOk) {
+      return buildAssetFailure(ModelValidationErrorKind.INVALID_MODEL, header.errorMessage)
+    }
 
-  const { width, height } = header.dimensions
-  if (
-    width > MAX_TEXTURE_EDGE_PX ||
-    height > MAX_TEXTURE_EDGE_PX ||
-    width * height > MAX_TOTAL_TEXTURE_PIXELS
-  ) {
-    return buildAssetFailure(
-      ModelValidationErrorKind.RESOURCE_LIMIT,
-      'Stage background image exceeds maximum dimensions',
-    )
+    const { width, height } = header.dimensions
+    if (
+      width > MAX_TEXTURE_EDGE_PX ||
+      height > MAX_TEXTURE_EDGE_PX ||
+      width * height > MAX_TOTAL_TEXTURE_PIXELS
+    ) {
+      return buildAssetFailure(
+        ModelValidationErrorKind.RESOURCE_LIMIT,
+        'Stage background image exceeds maximum dimensions',
+      )
+    }
+    return resolved
+  } finally {
+    await fileHandle.close()
   }
-  return resolved
 }
 
 async function scanDirectoryRecursive(

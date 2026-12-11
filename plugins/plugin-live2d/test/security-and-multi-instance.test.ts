@@ -1,7 +1,4 @@
-import { EventEmitter } from 'node:events'
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
-import { createServer, type IncomingMessage, type Server } from 'node:http'
-import type { AddressInfo } from 'node:net'
+import { mkdir, mkdtemp, rm, symlink, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import {
@@ -13,41 +10,41 @@ import {
   Service,
 } from '@elysia-ai/kernel'
 import { afterEach, describe, expect, it } from 'vitest'
-import { type RawData, type WebSocket, WebSocketServer } from 'ws'
+import WebSocket from 'ws'
 import {
+  CUBISM_CORE_JS_FILENAME,
   createLive2dPlugin,
-  DEFAULT_LIVE2D_HOST,
   DEFAULT_WINDOW_HEIGHT,
   DEFAULT_WINDOW_WIDTH,
   findLive2dEntryIndex,
-  JSONRPC_VERSION,
-  LIVE2D_EXPECTED_EXECUTOR_ROLE,
-  LIVE2D_EXPECTED_PROTOCOL_VERSION,
   LIVE2D_PACKAGE_NAME,
-  LIVE2D_TOKEN_ENV_VAR,
   Live2dConfigWritebackCoordinator,
-  Live2dErrorCode,
-  Live2dExecutorMode,
-  Live2dNotificationMethod,
-  type Live2dProcessSpawnOptions,
-  Live2dRpcMethod,
-  type ManagedLive2dChildProcess,
+  Live2dRenderBackend,
+  type Live2dService,
 } from '../src/index.ts'
 
-const AUTH_TOKEN = 'live2d-super-secret-env-only-token'
-const HTTP_STATUS_UNAUTHORIZED = 401
+const AUTH_TOKEN = 'live2d-webgl-secret-token-42'
 const POLL_INTERVAL_MS = 10
 const DEFAULT_WAIT_MS = 2_000
-const FAST_PROBE_INTERVAL_MS = 15
-const FAST_STARTUP_TIMEOUT_MS = 400
-const FAST_SHUTDOWN_TIMEOUT_MS = 80
 const WRITEBACK_DEBOUNCE_MS = 30
-const SIGKILL_EXIT_CODE = 137
+const PNG_SIGNATURE_BYTES = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]
 
 const PRIMARY_ENTRY_ID = 'live2d-primary'
 const SECONDARY_ENTRY_ID = 'live2d-secondary'
 
 const cleanupCallbacks: Array<() => Promise<void>> = []
+
+function buildMinimalPng(width: number, height: number): Buffer {
+  const buffer = Buffer.alloc(29)
+  Buffer.from(PNG_SIGNATURE_BYTES).copy(buffer, 0)
+  buffer.writeUInt32BE(13, 8)
+  buffer.write('IHDR', 12, 'ascii')
+  buffer.writeUInt32BE(width, 16)
+  buffer.writeUInt32BE(height, 20)
+  buffer[24] = 8
+  buffer[25] = 6
+  return buffer
+}
 
 async function waitForCondition(
   predicate: () => boolean,
@@ -61,108 +58,36 @@ async function waitForCondition(
   throw new Error(`Condition not met within ${String(timeoutMs)}ms`)
 }
 
-function decodeRawFrame(raw: RawData): string {
-  if (typeof raw === 'string') return raw
-  if (Buffer.isBuffer(raw)) return raw.toString('utf8')
-  if (Array.isArray(raw)) return Buffer.concat(raw).toString('utf8')
-  return Buffer.from(raw).toString('utf8')
-}
-
-interface MockExecutorHandle {
-  readonly port: number
-  emitNotification(method: string, params: Readonly<Record<string, unknown>>): void
-  close(): Promise<void>
-}
-
-async function createMockExecutor(token: string): Promise<MockExecutorHandle> {
-  const sockets = new Set<WebSocket>()
-  const httpServer: Server = createServer()
-  const wsServer = new WebSocketServer({ noServer: true })
-
-  httpServer.on('upgrade', (request: IncomingMessage, socket, head) => {
-    if (request.headers.authorization !== `Bearer ${token}`) {
-      socket.write(
-        `HTTP/1.1 ${String(HTTP_STATUS_UNAUTHORIZED)} Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n`,
-      )
-      socket.destroy()
-      return
-    }
-    wsServer.handleUpgrade(request, socket, head, (ws) => {
-      wsServer.emit('connection', ws, request)
-    })
-  })
-
-  wsServer.on('connection', (ws) => {
-    sockets.add(ws)
-    ws.on('close', () => sockets.delete(ws))
-    ws.on('message', (raw) => {
-      const frame = JSON.parse(decodeRawFrame(raw)) as {
-        readonly id?: number
-        readonly method: string
-      }
-      if (frame.id === undefined) return
-      let result: unknown = { ok: true }
-      if (frame.method === Live2dRpcMethod.SYSTEM_HELLO) {
-        result = {
-          protocolVersion: LIVE2D_EXPECTED_PROTOCOL_VERSION,
-          role: LIVE2D_EXPECTED_EXECUTOR_ROLE,
-          platform: process.platform,
-          backend: 'stub-headless',
-          features: ['headless-stub'],
-        }
-      } else if (frame.method === Live2dRpcMethod.SYSTEM_PING) {
-        result = { pong: true, ts: Date.now() }
-      }
-      ws.send(JSON.stringify({ jsonrpc: JSONRPC_VERSION, id: frame.id, result }))
-      if (frame.method === Live2dRpcMethod.SYSTEM_SHUTDOWN) ws.close()
-    })
-  })
-
-  await new Promise<void>((resolve) => httpServer.listen(0, DEFAULT_LIVE2D_HOST, resolve))
-  const port = (httpServer.address() as AddressInfo).port
-
-  return {
-    port,
-    emitNotification(method, params) {
-      const payload = JSON.stringify({ jsonrpc: JSONRPC_VERSION, method, params })
-      for (const ws of sockets) {
-        if (ws.readyState === ws.OPEN) ws.send(payload)
-      }
-    },
-    async close() {
-      for (const ws of sockets) ws.terminate()
-      await new Promise<void>((resolve) => wsServer.close(() => resolve()))
-      await new Promise<void>((resolve) => httpServer.close(() => resolve()))
-    },
-  }
-}
-
-class FakeChildProcess extends EventEmitter implements ManagedLive2dChildProcess {
-  readonly pid = 51_510
-  exitCode: number | null = null
-  killed = false
-
-  kill(signal?: NodeJS.Signals | number): boolean {
-    this.killed = true
-    if (signal === 'SIGKILL' && this.exitCode === null) {
-      this.exitCode = SIGKILL_EXIT_CODE
-      this.emit('exit', this.exitCode, 'SIGKILL')
-    }
-    return true
-  }
-}
-
 async function createMultiInstanceWorkspace(
   port1: number,
   port2: number,
 ): Promise<{
   readonly rootDir: string
+  readonly outsideDir: string
   readonly configPath: string
   readonly kernel: KernelHandle
 }> {
-  const rootDir = await mkdtemp(path.join(os.tmpdir(), 'elysia-live2d-multi-'))
-  await mkdir(path.join(rootDir, 'data', 'models'), { recursive: true })
+  const rootDir = await mkdtemp(path.join(os.tmpdir(), 'elysia-live2d-sec-'))
+  const outsideDir = await mkdtemp(path.join(os.tmpdir(), 'elysia-live2d-outside-'))
+  const haruDir = path.join(rootDir, 'data', 'models', 'haru')
+  await mkdir(path.join(haruDir, 'textures'), { recursive: true })
   await mkdir(path.join(rootDir, 'data', 'live2d_bg'), { recursive: true })
+  await mkdir(path.join(rootDir, 'data', 'live2d_sdk'), { recursive: true })
+
+  await writeFile(path.join(haruDir, 'haru.moc3'), 'MOC3_BINARY')
+  await writeFile(path.join(haruDir, 'textures', 'body.png'), buildMinimalPng(128, 128))
+  await writeFile(
+    path.join(haruDir, 'haru.model3.json'),
+    JSON.stringify({
+      Version: 3,
+      FileReferences: { Moc: 'haru.moc3', Textures: ['textures/body.png'] },
+    }),
+  )
+  await writeFile(path.join(outsideDir, 'secret.png'), buildMinimalPng(64, 64))
+  await writeFile(path.join(outsideDir, 'secret.txt'), 'TOP_SECRET')
+
+  const linkKind = process.platform === 'win32' ? 'junction' : 'dir'
+  await symlink(outsideDir, path.join(rootDir, 'data', 'models', 'escape-junction'), linkKind)
 
   const configPath = path.join(rootDir, 'elysia.config.json')
   const configDoc = {
@@ -173,8 +98,8 @@ async function createMultiInstanceWorkspace(
         plugin: LIVE2D_PACKAGE_NAME,
         enabled: true,
         config: {
-          mode: Live2dExecutorMode.ATTACH,
           port: port1,
+          standaloneEnabled: false,
           window: {
             x: 10,
             y: 20,
@@ -191,8 +116,8 @@ async function createMultiInstanceWorkspace(
         plugin: LIVE2D_PACKAGE_NAME,
         enabled: true,
         config: {
-          mode: Live2dExecutorMode.ATTACH,
           port: port2,
+          standaloneEnabled: false,
           window: {
             x: 300,
             y: 400,
@@ -217,9 +142,10 @@ async function createMultiInstanceWorkspace(
   cleanupCallbacks.push(async () => {
     await kernel.shutdown()
     await rm(rootDir, { recursive: true, force: true })
+    await rm(outsideDir, { recursive: true, force: true })
   })
 
-  return { rootDir, configPath, kernel }
+  return { rootDir, outsideDir, configPath, kernel }
 }
 
 afterEach(async () => {
@@ -229,118 +155,109 @@ afterEach(async () => {
   }
 })
 
-describe('plugin-live2d security hardening & multi-instance writeback', () => {
-  it('passes Bearer token exclusively via ELYSIA_LIVE2D_TOKEN env var with zero --token in CLI argv', async () => {
-    const executor = await createMockExecutor(AUTH_TOKEN)
-    cleanupCallbacks.push(() => executor.close())
-    const workspace = await createMultiInstanceWorkspace(executor.port, executor.port + 1)
-
-    let capturedArgs: readonly string[] = []
-    let capturedOptions: Live2dProcessSpawnOptions | undefined
-    let probeCalls = 0
-    const fakeChild = new FakeChildProcess()
+describe('plugin-live2d WebGL hub security, honest backend detection & multi-instance writeback', () => {
+  it('enforces token auth, hardened CSP, fstat-confined asset serving (blocking traversal/junctions), and honest webgl-preview vs webgl-cubism detection', async () => {
+    const workspace = await createMultiInstanceWorkspace(19_301, 19_302)
 
     await workspace.kernel.mountRootChild(
       RootChildGroup.BUSINESS,
-      createLive2dPlugin({
-        rootDir: workspace.rootDir,
-        entryId: PRIMARY_ENTRY_ID,
-        isHeadless: true,
-        probeIntervalMs: FAST_PROBE_INTERVAL_MS,
-        startupTimeoutMs: FAST_STARTUP_TIMEOUT_MS,
-        shutdownTimeoutMs: FAST_SHUTDOWN_TIMEOUT_MS,
-        probePort: async () => {
-          probeCalls += 1
-          return probeCalls >= 2
-        },
-        spawnProcess: (_binaryPath, args, options) => {
-          capturedArgs = args
-          capturedOptions = options
-          return fakeChild
-        },
-      }),
+      createLive2dPlugin({ rootDir: workspace.rootDir }),
       {
-        mode: Live2dExecutorMode.MANAGED,
-        executablePath: '/mock/elysia-live2d-executor',
-        port: executor.port,
+        port: 0,
+        standaloneEnabled: true,
         token: AUTH_TOKEN,
+        activeModelPath: 'haru/haru.model3.json',
       },
     )
 
-    expect(capturedArgs).not.toContain('--token')
-    expect(capturedArgs.some((arg) => arg.includes('--token'))).toBe(false)
-    expect(capturedArgs.some((arg) => arg.includes(AUTH_TOKEN))).toBe(false)
-    expect(capturedOptions?.env[LIVE2D_TOKEN_ENV_VAR]).toBe(AUTH_TOKEN)
-  })
+    const live2d = workspace.kernel.root.live2d as Live2dService
+    const rendererUrl = live2d.getRendererUrl()
+    expect(rendererUrl).not.toBeNull()
+    const origin = new URL(rendererUrl as string).origin
 
-  it('refuses to connect or leak Bearer token in managed mode when an unmanaged listener already occupies the port', async () => {
-    // Rogue third-party local listener squatting on the loopback port
-    const leakedAuthHeaders: Array<string | undefined> = []
-    let rogueUpgradeCount = 0
-    const rogueServer = createServer((_req, res) => {
-      res.writeHead(200)
-      res.end()
+    // 1. Honest backend without Cubism Core JS SDK -> webgl-preview
+    expect(live2d.getStatus().backend).toBe(Live2dRenderBackend.WEBGL_PREVIEW)
+    expect(live2d.getStatus().features).toContain('texture-preview')
+    expect(live2d.getStatus().features).not.toContain('cubism-core-js')
+
+    // 2. Unauthorized HTTP & WS requests strictly rejected with 401
+    expect((await fetch(`${origin}/`)).status).toBe(401)
+    expect((await fetch(`${origin}/snapshot`)).status).toBe(401)
+    expect((await fetch(`${origin}/assets/model/haru/textures/body.png`)).status).toBe(401)
+
+    const badWsStatus = await new Promise<number>((resolve) => {
+      const ws = new WebSocket(`${origin.replace('http:', 'ws:')}/ws`, [
+        'elysia-live2d',
+        'elysia-live2d.wrong-token',
+      ])
+      ws.once('unexpected-response', (_req, res) => resolve(res.statusCode ?? 0))
+      ws.once('error', () => {})
     })
-    rogueServer.on('upgrade', (request, socket) => {
-      rogueUpgradeCount += 1
-      leakedAuthHeaders.push(request.headers.authorization)
-      socket.destroy()
-    })
-    await new Promise<void>((resolve) => rogueServer.listen(0, DEFAULT_LIVE2D_HOST, resolve))
-    const hijackedPort = (rogueServer.address() as AddressInfo).port
-    cleanupCallbacks.push(() => new Promise<void>((resolve) => rogueServer.close(() => resolve())))
+    expect(badWsStatus).toBe(401)
 
-    const workspace = await createMultiInstanceWorkspace(hijackedPort, hijackedPort + 1)
-    let spawnCount = 0
+    // 3. Authorized HTML & JS served with hardened CSP & zero inline scripts
+    const htmlResp = await fetch(`${origin}/?token=${encodeURIComponent(AUTH_TOKEN)}`)
+    expect(htmlResp.status).toBe(200)
+    expect(htmlResp.headers.get('content-security-policy')).toContain(
+      "script-src 'self' 'wasm-unsafe-eval'",
+    )
+    const htmlBody = await htmlResp.text()
+    expect(htmlBody).toContain('<canvas id="live2d-canvas"')
+    expect(htmlBody).toContain('/renderer.js')
 
-    await expect(
-      workspace.kernel.mountRootChild(
-        RootChildGroup.BUSINESS,
-        createLive2dPlugin({
-          rootDir: workspace.rootDir,
-          entryId: PRIMARY_ENTRY_ID,
-          probeIntervalMs: FAST_PROBE_INTERVAL_MS,
-          startupTimeoutMs: FAST_STARTUP_TIMEOUT_MS,
-          spawnProcess: () => {
-            spawnCount += 1
-            return new FakeChildProcess()
-          },
-        }),
-        {
-          mode: Live2dExecutorMode.MANAGED,
-          executablePath: '/mock/elysia-live2d-executor',
-          port: hijackedPort,
-          token: AUTH_TOKEN,
-        },
-      ),
-    ).rejects.toMatchObject({
-      code: Live2dErrorCode.EXECUTOR_START_FAILED,
-    })
+    const jsResp = await fetch(`${origin}/renderer.js`)
+    expect(jsResp.status).toBe(200)
+    expect(await jsResp.text()).toContain('webgl2')
 
-    expect(spawnCount).toBe(0)
-    expect(rogueUpgradeCount).toBe(0)
-    expect(leakedAuthHeaders).toEqual([])
+    // 4. Confined model texture loads cleanly; traversal, junction escape, and disallowed ext return 403
+    const texResp = await fetch(
+      `${origin}/assets/model/haru/textures/body.png?token=${encodeURIComponent(AUTH_TOKEN)}`,
+    )
+    expect(texResp.status).toBe(200)
+    expect(texResp.headers.get('content-type')).toBe('image/png')
+
+    const traversalResp = await fetch(
+      `${origin}/assets/model/haru/..%2f..%2flive2d_bg/secret.png?token=${encodeURIComponent(AUTH_TOKEN)}`,
+    )
+    expect(traversalResp.status).toBe(403)
+
+    const junctionResp = await fetch(
+      `${origin}/assets/model/escape-junction/secret.png?token=${encodeURIComponent(AUTH_TOKEN)}`,
+    )
+    expect(junctionResp.status).toBe(403)
+
+    const disallowedExtResp = await fetch(
+      `${origin}/assets/model/escape-junction/secret.txt?token=${encodeURIComponent(AUTH_TOKEN)}`,
+    )
+    expect(disallowedExtResp.status).toBe(403)
+
+    // 5. Placing user-provided live2dcubismcore.min.js inside sdkDir upgrades honest backend to webgl-cubism on reload
+    await writeFile(
+      path.join(workspace.rootDir, 'data', 'live2d_sdk', CUBISM_CORE_JS_FILENAME),
+      'window.Live2DCubismCore = { Moc: {}, Model: {} };',
+      'utf8',
+    )
+    await live2d.reloadModel()
+    expect(live2d.getStatus().backend).toBe(Live2dRenderBackend.WEBGL_CUBISM)
+    expect(live2d.getStatus().features).toContain('cubism-core-js')
+
+    const sdkResp = await fetch(
+      `${origin}/sdk/${CUBISM_CORE_JS_FILENAME}?token=${encodeURIComponent(AUTH_TOKEN)}`,
+    )
+    expect(sdkResp.status).toBe(200)
+    expect(await sdkResp.text()).toContain('Live2DCubismCore')
   })
 
   it('targets exact entries[] index by entryId / loader fiber UID / port disambiguation and refuses ambiguous multi-instance writeback', async () => {
-    const executor1 = await createMockExecutor(AUTH_TOKEN)
-    const executor2 = await createMockExecutor(AUTH_TOKEN)
-    cleanupCallbacks.push(
-      () => executor1.close(),
-      () => executor2.close(),
-    )
-
-    const workspace = await createMultiInstanceWorkspace(executor1.port, executor2.port)
+    const workspace = await createMultiInstanceWorkspace(19_401, 19_402)
     const entries = workspace.kernel.root.config.getSnapshot().data.entries
 
-    // 1. Direct index resolution rules: explicit entryId > unique port > refuse ambiguous (-1)
     expect(findLive2dEntryIndex(entries, SECONDARY_ENTRY_ID)).toBe(1)
     expect(findLive2dEntryIndex(entries, PRIMARY_ENTRY_ID)).toBe(0)
-    expect(findLive2dEntryIndex(entries, undefined, { port: executor2.port })).toBe(1)
+    expect(findLive2dEntryIndex(entries, undefined, { port: 19_402 })).toBe(1)
     expect(findLive2dEntryIndex(entries, undefined, { port: 60_999 })).toBe(-1)
     expect(findLive2dEntryIndex(entries, undefined)).toBe(-1)
 
-    // 2. Explicit entryId writes ONLY to entries[1] leaving entries[0] untouched
     const coordinator = new Live2dConfigWritebackCoordinator({
       configService: workspace.kernel.root.config,
       entryId: SECONDARY_ENTRY_ID,
@@ -361,7 +278,6 @@ describe('plugin-live2d security hardening & multi-instance writeback', () => {
     expect(secondWin?.x).toBe(910)
     expect(secondWin?.y).toBe(920)
 
-    // 3. Auto-resolution via ctx.loader.getEntryFiberUid when runtimeOptions.entryId is omitted
     let secondaryFiberUid: number | null = null
     class StubLoaderService extends Service {
       static readonly provide = 'loader' as const
@@ -386,14 +302,15 @@ describe('plugin-live2d security hardening & multi-instance writeback', () => {
         writebackDebounceMs: WRITEBACK_DEBOUNCE_MS,
       }),
       {
-        mode: Live2dExecutorMode.ATTACH,
-        port: executor2.port,
+        port: 19_402,
+        standaloneEnabled: false,
         token: AUTH_TOKEN,
       },
     )
     secondaryFiberUid = secondaryFiber.uid
 
-    executor2.emitNotification(Live2dNotificationMethod.WINDOW_MOVED, { x: 777, y: 666 })
+    const live2d = workspace.kernel.root.live2d as Live2dService
+    live2d.reportClientWindowMoved({ x: 777, y: 666 })
     await waitForCondition(() => {
       const latest = workspace.kernel.root.config.getSnapshot().data.entries
       const w = (latest[1]?.config as { readonly window?: Record<string, unknown> })?.window
