@@ -78,9 +78,10 @@ flowchart TD
 
 | 变更路径模式 | 判定级别 | 实际执行动作 | 是否影响 `ctx.webui` |
 |---|---|---|---|
-| `/runtime/prefixes`、`/runtime/nicknames`、`/runtime/defaultLocale`、`/runtime/selfMessagePolicy`、`/runtime/permissionLevels`、`/runtime/defaultChannelRouting`、`/runtime/log/level`、`/runtime/log/ringBufferSize` | **L0** | 替换内存快照 + 触发 `watch` | 完全无影响 |
-| `/agent/defaultModel`、`/agent/maxStepsPerTurn`、`/agent/maxConcurrentTurns`、`/agent/defaultTemperature`、`/agent/approvalTimeoutMs` | **L0** | 替换内存快照，下一次 Step/Turn 即时生效 | 完全无影响 |
+| `/runtime/prefixes`、`/runtime/nicknames`、`/runtime/defaultLocale`、`/runtime/selfMessagePolicy`、`/runtime/strictSessionDisposedGuard`、`/runtime/permissionLevels`、`/runtime/defaultChannelRouting`、`/runtime/log/level`、`/runtime/log/ringBufferSize` | **L0** | 替换内存快照 + 触发 `watch`（`ringBufferSize` 原地动态扩缩容） | 完全无影响 |
+| `/agent/defaultModel`、`/agent/maxStepsPerTurn`、`/agent/maxConcurrentTurns`、`/agent/defaultTemperature`、`/agent/approvalTimeoutMs` | **L0** | 替换内存快照，下一次 Step/Turn 即时生效（`defaultTemperature` 直连 LLM 请求） | 完全无影响 |
 | `/runtime/log/file/enabled` | **L1** | 重建日志落盘输出流，不影响业务与控制面 | 零影响，不断连 |
+| `/runtime/log/file/dir`、`/runtime/log/file/maxFileSizeMb`、`/runtime/log/file/maxDays`、`/runtime/otel/*` | **L2** | 变更日志轮转目录/配额或 OTel 导出器配置，落盘后触发受控退出码 `51` 重启 | 预告后 1–2s 自动重连补洞 |
 | `/entries/<idx>/*`（新增/删除/启停/修改单条目 `config`/`when`/`filter`/`group`） | **L1** | `ctx.loader.reconcile()` 按 `id` 仅更新受影响 Fiber | **零影响，不断连** |
 | `/database/url`、`/database/pool/*`（同方言变更） | **L1** | 仅卸载并重建 `database` 根子 Fiber 及依赖 `ctx.db` 的业务子树 | **零影响，不断连**（因 `webui` 不强依赖 `db`） |
 | `/webui/auth/*` | **L0** | 内存刷新鉴权配置 | 零中断 |

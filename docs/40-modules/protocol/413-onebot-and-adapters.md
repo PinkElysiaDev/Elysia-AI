@@ -309,11 +309,13 @@ export function unescapeCQ(input: string): string {
 |---|---|---|---|---|---|---|
 | **OneBot 11** (`@elysia-ai/adapter-onebot`) | **不支持**（`false`）<br>投影策略：分段节流发送 | **原生支持**（`reply` 段置顶） | **不支持**（普通 QQ 群无 Thread） | **无原生按钮**（自动降级为编号指令文本 + 文本摘要卡片） | 硬限约 4,500 字（长文本极易触发风控吞消息）<br>**推荐分片：1,500 字** | **极严格**：默认单群 **3 msg/s**（burst 5），超频易被静默吞包或临时冻结，必须启用群级令牌桶 + 退避 |
 | **Telegram** (`@elysia-ai/adapter-telegram`) | **原生支持**（`editMessageText`）<br>最小间隔：**800 ~ 1,000 ms** | **原生支持**（`reply_parameters`） | **原生支持**（超级群 Forum `message_thread_id`） | **原生支持**（`InlineKeyboardMarkup` 按钮 + `callback_query` 审批） | 硬限 **4,096 字符**（带图 Caption 1,024）<br>**推荐分片：3,200 字** | 单私聊 1 msg/s；**单群 20 msg/min**；全局 30 msg/s；超限明确返回 HTTP `429` + `retry_after` |
-| **Discord** (`@elysia-ai/adapter-discord`) | **原生支持**（`PATCH /messages/:id`）<br>最小间隔：**500 ~ 800 ms** | **原生支持**（`message_reference`） | **原生一等支持**（频道内可动态创建 `Thread` 承载长对话） | **原生支持**（`ActionRow` 按钮、下拉菜单、`Embed` 卡片、斜杠交互） | 普通消息硬限 **2,000 字符**（Embed 描述 4,096）<br>**推荐分片：1,800 字** | 动态路由桶（`X-RateLimit-Remaining/Reset-After`），常见约 **5 msg / 5s per channel**，全局 50 req/s |
+| **Discord** (`@elysia-ai/adapter-discord`) | **原生支持**（`PATCH /messages/:id`）<br>最小间隔：**500 ~ 800 ms** | **原生支持**（`message_reference`） | **原生一等支持**（频道内可动态创建 `Thread` 承载长对话） | **原生支持**（`ActionRow` 按钮、下拉菜单、`Embed` 卡片、斜杠交互） | 普通消息硬限 **2,000 字符**（Embed 描述 4,096）<br>**推荐分片：1,800 字** | 动态路由桶（`X-RateLimit-Remaining/Reset-After`），常见约 **5 msg / 5s per channel**，全局 50 req/s；Gateway `MESSAGE_CONTENT` 为特权 Intent，需按需在 `intents` 中显式开启（见下方迁移说明） |
 | **飞书 Lark** (`@elysia-ai/adapter-lark`) | **原生支持**（更新交互卡片 `PATCH /im/v1/messages/:id` 或流式卡片）<br>最小间隔：**300 ~ 500 ms** | **原生支持**（`reply` API） | **原生支持**（话题群 / 回复串 `root_id`） | **极强原生支持**（Interactive Card v2 JSON + 按钮表单 + 回调验签） | 文本约 4,000~10,000 字，卡片 JSON 上限约 30 KB<br>**推荐分片：3,500 字** | 企业应用级 QPS 限流（常见 **5 msg/s per chat**，租户总频控约 50~100 QPS），超限返回错误码 `99991400` |
 | **企业微信 WeCom** (`@elysia-ai/adapter-wecom`) | **有限/不支持**（传统应用消息不可编辑；智能机器人长连接模式另计）<br>投影策略：分段发送 | **有限支持**（视接入形态：自建应用多数仅文本模拟引用） | **不支持** | **有限原生支持**（模板卡片 `template_card`，需公网回调验证） | 文本上限 **2,048 字节（UTF-8）**，Markdown 4,096 字节<br>**推荐分片：1,600 字节** | 单应用单群/单人频率受严控（典型 **20 msg/min per chat**），且按 UTF-8 字节而非字符数截断 |
 | **B 站直播** (`@elysia-ai/adapter-bililive`，详见 [61-adapter-bililive.md](../../60-vtuber-plugins/61-adapter-bililive.md)) | **不支持**（`false`）<br>`open` 模式只读不支持发弹幕；`hybrid` / `web` 模式分段短弹幕回发 | **不支持**（`false`）<br>原生无回复串，以 `@昵称` 文本模拟 | **不支持**（`false`） | **不支持**（`false`）<br>直播间仅纯文本弹幕，富交互走 OBS Overlay 或 WebUI | 硬限 **20–40 字**（随账号等级变化）<br>**推荐分片：20–30 字** | **严控**：默认 `sendIntervalMs >= 1200ms`（约 **0.8 msg/s**），含三层防回声守卫与 `7007` / `7008` 开放平台错误熔断 |
 
+> **Discord `MESSAGE_CONTENT` 特权 Intent 迁移说明**：`@elysia-ai/adapter-discord` 默认不强行请求 Discord 特权 `MESSAGE_CONTENT` Intent（避免未在 Discord Developer Portal 开通该特权的新建应用在 Gateway `IDENTIFY` 握手时直接报 `4014 Disallowed intent(s)` 断连）。若需在服务器频道中读取未 `@Bot` 的普通消息正文（如群聊旁听缓冲或前缀指令），请先在 Discord Developer Portal 勾选 **Message Content Intent**，再在适配器配置中显式配置 `intents.messageContent: true`（或自定义整数位掩码）。
+>
 > **如何联动 `435-bot-agent-fusion.md`？**
 > - 当 `bot.capabilities.streamingEdit === true`（Telegram / Discord / 飞书）：`StreamHub` 启动“占位消息 + 节流原位编辑”打字机模式，按 `minEditIntervalMs` 合并 Token 增量，超出 `safeChunkLength` 时自动封口当前消息并开启下一条续写；
 > - 当 `bot.capabilities.streamingEdit === false`（OneBot 11 / 传统企业微信 / B 站直播）：`StreamHub` 自动切换为“语义段落缓冲 + 节流分段发送”模式，待段落闭合或达到等待窗口时发出一整段干净文本，既避免刷屏风控又保障阅读体验；对于 B 站直播等超高密度短弹幕场景，还可启用 `435` 的 **Delegated Mode** 交由专用直播编排插件（如 [66-plugin-live-studio.md](../../60-vtuber-plugins/66-plugin-live-studio.md)）接管自适应攒批与三通道输出。
@@ -402,6 +404,12 @@ export const OneBotConfigSchema = z.object({
   accessToken: z.string().min(1).optional().meta({ secret: true }),
   /** HTTP Post Webhook HMAC-SHA1 验签密钥 */
   webhookSecret: z.string().min(1).optional().meta({ secret: true }),
+  /**
+   * 仅限本地开发回环调试的显式免鉴权开关（默认 false）：
+   * 生产环境在 mode='ws-reverse'/'http' 且未配置 accessToken/webhookSecret 时一律拒绝入站；
+   * 仅当显式设置 allowInsecureLocalOnly: true 且监听地址为本地回环（127.0.0.1 / ::1 / localhost）时才允许放行。
+   */
+  allowInsecureLocalOnly: z.boolean().default(false),
   /** 可选固定 selfId；留空时自动从 get_login_info / X-Self-ID 获取 */
   selfId: z.string().optional(),
   rateLimit: z

@@ -271,16 +271,16 @@ Elysia-AI 需要一套经过生产级验证的插件生命周期与依赖注入�
 
 ---
 
-## 9. 可选原生执行器技术栈（`native/`，仅实时音视频/Live2D 套件使用）
+## 9. 可选原生音频执行器与 Live2D WebGL2 技术栈（仅直播套件使用）
 
-> **零负担前提**：普通 IM Bot / Agent 用户（仅运行 L0–L5 核心与常规协议/LLM 插件）**完全不需要 C++ 编译器、图形 SDK 或原生二进制，零编译、零安装负担**。本节技术栈仅在按需启用 [B 站直播 Vtuber 套件](../60-vtuber-plugins/60-vtuber-suite-overview.md) 中的音频播放（[62-plugin-audio.md](../60-vtuber-plugins/62-plugin-audio.md)）或桌面 Live2D 渲染（[63-plugin-live2d.md](../60-vtuber-plugins/63-plugin-live2d.md)）插件时介入。
+> **零负担前提**：普通 IM Bot / Agent 用户（仅运行 L0–L5 核心与常规协议/LLM 插件）**完全不需要 C++ 编译器、图形 SDK 或原生二进制，零编译、零安装负担**。本节技术栈仅在按需启用 [B 站直播 Vtuber 套件](../60-vtuber-plugins/60-vtuber-suite-overview.md) 中的本地音频播放（[62-plugin-audio.md](../60-vtuber-plugins/62-plugin-audio.md)）或跨平台 WebGL2 Live2D 渲染（[63-plugin-live2d.md](../60-vtuber-plugins/63-plugin-live2d.md)）插件时介入。
 
 | 维度 | 选型与约束 | 核心职责与隔离边界 |
 |---|---|---|
-| **跨平台构建基线** | **C++20 + CMake + CTest**（共享 `native/common/` WS JSON-RPC 2.0、路径防逃逸与恒定时间鉴权基座） | 由 `scripts/test-native.mjs` 在临时目录异地构建并跑通 Windows / macOS / Linux 三端 CTest 与 WS 协议 E2E，与主仓 pnpm TypeScript 构建解耦、仓库零构建产物残留。 |
-| **双总线音频引擎** | **`miniaudio.h` + `stb_vorbis.c`**（内置于 `native/third_party/`，对接 Windows WASAPI / macOS CoreAudio / Linux PulseAudio/ALSA，支持 `--null-audio` 无头测试） | `native/audio-executor` 实现 `music` / `voice` 隔离双总线混音、WAV/PCM/MP3/FLAC/OGG Vorbis 多格式本地解码、自动语音闪避与 30Hz 电平输出；`http(s)://` 网络音频流由 Node 侧 `@elysia-ai/plugin-audio` 经 DNS-Pinning SSRF 安全桥下载落盘至受控临时目录后转白名单 `file://` 投喂。 |
-| **Live2D 窗口壳与渲染** | **Win32 DirectComposition / D3D11 透明窗口壳 + `--headless` 诚实无头桩 + 可选 `-DCUBISM_SDK_PATH`** | Windows 已落地无边框透明置顶、点击穿透与拖窗坐标回传窗口壳；非 Windows 平台或显式 `--headless` 下运行无头桩后端并诚实报告能力集；Cubism Native SDK 仅通过本地构建期 `-DCUBISM_SDK_PATH`（或环境变量 `CUBISM_SDK_PATH`）按需注入，**仓库零专有 SDK 源码或二进制提交**。 |
-| **进程与安全 IPC 边界** | **本地 WS JSON-RPC 2.0 + `Authorization: Bearer <token>`（环境变量注入）** | 两个执行器均为**无状态独立子进程**（不直连数据库、不持业务规则），仅监听回环地址 **`127.0.0.1`**（默认端口 `19277` / `19276`，支持 `--port 0` 动态端口）；托管模式通过 `ELYSIA_AUDIO_TOKEN` / `ELYSIA_LIVE2D_TOKEN` 环境变量传递令牌（避免命令行暴露）并校验端口防劫持。 |
+| **跨平台原生音频构建基线** | **C++20 + CMake + CTest**（共享 `native/common/` WS JSON-RPC 2.0、路径防逃逸与恒定时间鉴权基座） | 由 `scripts/test-native.mjs` 在临时目录异地构建 `native/audio-executor` 并跑通 Windows / macOS / Linux 三端 CTest 与 WS 协议 E2E，与主仓 pnpm TypeScript 构建解耦、仓库零构建产物残留。 |
+| **双总线音频与 AAC/M4S 解码** | **`miniaudio.h` + `stb_vorbis.c` + OS 原生解码（Windows Media Foundation / macOS AudioToolbox）+ 可选 `ffmpegPath` CLI 兜底** | `native/audio-executor` 实现 `music` / `voice` 隔离双总线混音、WAV/PCM/MP3/FLAC/OGG Vorbis 与 B 站 DASH `.m4a`/`.m4s`/`.mp4`/`.aac` 原生解码（`aac-m4a`）、自动语音闪避、单调 `playbackId` 隔离与 30Hz 电平输出；Linux 与 `.opus` 场景可选配置 `ffmpegPath` 离线转码；`http(s)://` 网络音频流由 Node 侧 `@elysia-ai/plugin-audio` 经 DNS-Pinning SSRF 安全桥下载落盘至受控目录后转白名单 `file://` 投喂。 |
+| **跨平台 Live2D 渲染（零 C++ 图形执行器）** | **浏览器 / OBS WebGL2 渲染器（`Live2dWebglHub`）+ 可选用户自备 `sdkDir/live2dcubismcore.min.js`** | 已彻底退役早期 C++ `live2d-executor`，统一采用跨平台 WebGL2 渲染（支持 Windows / macOS / Linux 浏览器与 OBS Browser Source `/overlay/live2d`）：检测到用户本地 `sdkDir/live2dcubismcore.min.js` 时以 `webgl-cubism` 全网格模式运行，未安装 SDK 时诚实降级为 `webgl-preview`（WebGL2 贴图预览 + 30Hz 口型仪 + 字幕），**仓库零专有 Cubism SDK 提交**。 |
+| **进程与安全 IPC 边界** | **本地 WS JSON-RPC 2.0 + `Authorization: Bearer <token>`（环境变量注入）** | `elysia-audio-executor` 为**无状态独立子进程**（不直连数据库、不持业务规则），仅监听回环地址 **`127.0.0.1`**（默认端口 `19277`，支持 `--port 0` 动态端口）；托管模式通过 `ELYSIA_AUDIO_TOKEN` 环境变量传递令牌（避免命令行暴露）并校验端口防劫持。 |
 
 ---
 

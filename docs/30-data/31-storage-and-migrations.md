@@ -185,9 +185,9 @@ export interface MigrationRunReport {
 SQLite 的默认参数是为几十年前的嵌入式单线程设备设计的，直接拿默认配置跑多群并发 Bot + Agent 几乎必然遇到 `SQLITE_BUSY` 锁死与写入慢。Elysia-AI 在打开每个 SQLite 连接后，**第一时间按顺序执行以下 PRAGMA 黄金组合**：
 
 ```sql
+PRAGMA busy_timeout = 5000;         -- 必须最先设置！确保紧随其后的 WAL 切换在多连接并发启动时也受 5000ms 重试保护
 PRAGMA journal_mode = WAL;          -- 开启预写日志：读不阻塞写，写不阻塞读，并发吞吐质变
 PRAGMA synchronous = NORMAL;        -- WAL 模式下官方推荐平衡点：兼顾断电安全与数倍写入性能
-PRAGMA busy_timeout = 5000;         -- 遇到短写锁最多耐心重试等待 5000ms，而非立刻抛 SQLITE_BUSY
 PRAGMA foreign_keys = ON;           -- 显式启用外键约束检查（SQLite 每个连接默认关闭！）
 PRAGMA cache_size = -32000;         -- 分配约 32 MiB 内存页缓存（负值单位为 KiB），加速热点表扫描
 PRAGMA temp_store = MEMORY;         -- 临时排序/索引表驻留内存，减少磁盘 I/O

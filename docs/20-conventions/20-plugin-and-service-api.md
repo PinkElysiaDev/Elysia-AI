@@ -304,10 +304,10 @@ export default definePlugin({
 |---|---|---|---|---|---|
 | 1 | `ctx.bililive` | `@elysia-ai/adapter-bililive` | `['protocol', 'identity', 'db']` | B 站直播 `open` / `hybrid` / `web` 三模协议接入、连击合并、三层防回声与直播领域事件派发 | [61-adapter-bililive.md](../60-vtuber-plugins/61-adapter-bililive.md) |
 | 2 | `ctx.audio` | `@elysia-ai/plugin-audio` | `['config']` | 托管无状态 `audio-executor` 的 `music` / `voice` 双总线播放、自动闪避（Auto-Ducking）与 30Hz 实时电平流 | [62-plugin-audio.md](../60-vtuber-plugins/62-plugin-audio.md) |
-| 3 | `ctx.live2d` | `@elysia-ai/plugin-live2d` | `['config']` | 托管 `live2d-executor` 的模型防逃逸加载、表情/动作/换装/舞台参数控制与音频口型同步 | [63-plugin-live2d.md](../60-vtuber-plugins/63-plugin-live2d.md) |
+| 3 | `ctx.live2d` | `@elysia-ai/plugin-live2d` | `['config']` | 跨平台 WebGL2 模型渲染中心（`fstat` 限域校验、表情/动作/换装/舞台、30Hz 音频口型同步、`/public/plugin-live2d` 与 OBS `/overlay/live2d`） | [63-plugin-live2d.md](../60-vtuber-plugins/63-plugin-live2d.md) |
 | 4 | `ctx.jukebox` | `@elysia-ai/plugin-jukebox` | `['audio', 'commands', 'permissions', 'identity', 'db']` | 6 音源多平台点歌台、舰长/SC 插队、双重黑名单、空闲歌单轮播与持久化播放队列 | [64-plugin-jukebox.md](../60-vtuber-plugins/64-plugin-jukebox.md) |
 | 5 | `ctx.tts` | `@elysia-ai/plugin-tts` | `['audio', 'db']` | 多通道 HTTP/流式 TTS 语音合成、句级并行预合成队列、打断播报与本地 LRU 音频缓存 | [65-plugin-tts.md](../60-vtuber-plugins/65-plugin-tts.md) |
-| 6 | `ctx.liveStudio` | `@elysia-ai/plugin-live-studio` | `['runtime', 'db']` | 零 Token 即时规则、高密度弹幕自适应攒批认知（`AdaptiveBatcher`）、OBS 4 路只读叠加层与导播台扩展 | [66-plugin-live-studio.md](../60-vtuber-plugins/66-plugin-live-studio.md) |
+| 6 | `ctx.liveStudio` | `@elysia-ai/plugin-live-studio` | `['runtime', 'db']` | 零 Token 即时规则、高密度弹幕自适应攒批认知（`AdaptiveBatcher`）、OBS 5 路只读叠加层（含 `/overlay/live2d`）与导播台扩展 | [66-plugin-live-studio.md](../60-vtuber-plugins/66-plugin-live-studio.md) |
 
 ---
 

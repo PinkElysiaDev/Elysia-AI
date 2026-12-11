@@ -24,7 +24,7 @@
 | **所属核心包** | `@elysia-ai/bot-agent`（L4 原生融合层） |
 | **暴露服务键** | `ctx.fusion`（`BotAgentFusionService`） |
 | **强依赖（`inject`）** | `['config', 'protocol', 'runtime', 'commands', 'permissions', 'identity', 'filters', 'i18n', 'scheduler', 'agent'] as const` |
-| **可选软探测** | 仅通过 `ctx.get('db', true)` 做极少数只读元数据辅助（**严禁写任何表**）；WebUI 通过订阅 `agent/event-appended` 与 `StreamHub` 对接，融合层不反向依赖 `webui`。 |
+| **可选软探测** | 仅通过 `ctx.get('db', true)` 做极少数只读元数据辅助（**严禁写任何表**）；WebUI 直接订阅 `agent/event-appended`（落盘轨迹 `agent.stream`）与 `agent/turn-delta`（易失逐 token 流 `agent.turnDelta`），融合层不反向依赖 `webui`。 |
 | **架构边界** | 融合层**不是**另一个状态机，也**不复制**数据库表；它把全部持久化状态托付给 `ctx.agent`（`agent_sessions` / `agent_events` / `agent_approvals` / `agent_memories`）与 `ctx.runtime`，自身专注“多平台 × 多人群聊 × 实时投影”的胶水与编排逻辑。 |
 | **写入属主表** | **0 张核心表**（100% 遵守红线 6：所有写入经由 `ctx.agent` / `ctx.runtime` / `ctx.scheduler` 公开 API 完成） |
 
@@ -134,9 +134,11 @@ Bot 生态积累了大量确定性传统指令，而 Agent 也需要主动操作
 
 ```mermaid
 flowchart TB
-    EVT["单一事件源\nagent/event-appended"] --> HUB["StreamHub\n(Promise.allSettled 独立扇出，互不阻塞)"]
+    DELTA["易失 token 流\nagent/turn-delta (emit, 0 DB)"] --> WUI_V["@elysia-ai/webui\nbroadcastVolatile('agent.turnDelta')\nWebUI ChatPage 逐 token 实时打字机"]
+    DELTA --> HUB["StreamHub (ctx.fusion)\nPromise.allSettled 独立扇出"]
+    EVT["持久事件源\nagent/event-appended (emit, 已落盘 seq)"] --> HUB
+    EVT --> WUI_D["@elysia-ai/webui\nbroadcast('agent.stream')\n可靠历史与工具/审批轨迹"]
 
-    HUB --> WUI["WebUI WS 订阅者\n逐 token / 工具步骤 / 审批实时推送"]
     HUB --> PROJ["平台自适应投影器\n(按 BotCapabilities 分流)"]
 
     PROJ -->|"streamingEdit = true\n(Telegram / Discord / 飞书)"| EDIT["节流原地编辑投影\n• 单向秩状态机 waiting(0)<working(1)<done(2)\n• 500~1000ms 节流编辑\n• 可折叠工具执行摘要"]
@@ -147,9 +149,10 @@ flowchart TB
     RL --> OUT["ctx.runtime / ctx.protocol\n(经 runtime/before-send 审核后出站)"]
 ```
 
-1. **单源多端 `StreamHub`**：
-   - `StreamHub` 是消费 `agent/event-appended` 的唯一枢纽，将同一份流式事件通过 **`Promise.allSettled`** 扇出给所有已订阅端（聊天平台投影器 + WebUI WebSocket 观察者 + 第三方观测插件）；
-   - 任何一个消费端网络超时或抛错，绝不影响其他端实时接收，也绝不反过来拖慢 `TurnMachine` 推理速度。
+1. **单源双轨流式分发（`StreamHub` + WebUI 直连）**：
+   - `@elysia-ai/agent` 同时派发两类精确事件：**`agent/turn-delta`**（易失 token 级流式增量，零落盘、零 `seq` 占用）与 **`agent/event-appended`**（权威落盘事件，带单调 `seq`）；
+   - **`StreamHub`（融合层 IM 投影枢纽）**同时订阅 `agent/turn-delta` 与 `agent/event-appended`，经 **`Promise.allSettled`** 扇出给各聊天平台投影器及自定义观测订阅者，单个平台超时或抛错绝不阻塞其他端或拖慢 `TurnMachine`；
+   - **`@elysia-ai/webui`（常驻控制平面）**直接订阅 `agent/turn-delta` 经 `broadcastVolatile('agent.turnDelta', ...)` 驱动浏览器 `ChatPage` 逐 token 实时流式展示，同时订阅 `agent/event-appended` 经可靠主题 `agent.stream` 持久化落盘轨迹并在 `turn.completed` / `turn.aborted` / `turn.error` 到达时收敛清空草稿态——既不让高频 token 冲刷控制面 2000 帧补洞环，又保证 WebUI 无需强依赖融合层。
 2. **单向排队秩（Monotonic Status Rank）防乱序覆盖**：
    - 高并发网络下，“正在思考”的编辑请求可能比“最终回复”晚 200ms 到达平台 API，导致用户看到最终答案又突然变回“思考中…”。
    - 融合层为每条回复锚点消息维护严格单调状态秩：

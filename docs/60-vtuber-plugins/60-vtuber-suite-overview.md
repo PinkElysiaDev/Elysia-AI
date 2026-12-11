@@ -1,6 +1,6 @@
 # 60 · B 站直播 Vtuber 官方插件套件总览（Bilibili Live Plugin Suite）
 
-> **一句话定位**：本套件不是另一套独立框架，而是建立在 **Elysia-AI（L0–L5 统一底座）** 之上的 **6 个标准 L6 官方插件 + 2 个 C++ 原生执行器**——把 B 站直播接入、双通道混音播放、Live2D 桌面渲染、多音源点歌台、多通道 TTS 与高密度直播认知/OBS 叠加层拆解为可按需自由拼装的乐高积木。
+> **一句话定位**：本套件不是另一套独立框架，而是建立在 **Elysia-AI（L0–L5 统一底座）** 之上的 **6 个标准 L6 官方插件 + 1 个 C++20 原生音频执行器**（`native/audio-executor`；Live2D 全面采用跨平台 WebGL2 渲染，零 C++ 图形执行器依赖）——把 B 站直播接入、双通道混音播放、跨平台 WebGL2 Live2D、多音源点歌台、多通道 TTS 与高密度直播认知/OBS 5 路叠加层拆解为可按需自由拼装的乐高积木。
 
 ---
 
@@ -19,22 +19,21 @@
 
 ---
 
-## 二、套件组成与分层拓扑（6 个 L6 插件 + 2 个原生执行器）
+## 二、套件组成与分层拓扑（6 个 L6 插件 + 1 个原生音频执行器）
 
 ```mermaid
 flowchart TB
-  subgraph NATIVE["native/ · C++20 跨平台原生执行器（仅执行、无状态）"]
-    EX_A["native/audio-executor\n(elysia-audio-executor :19277)\nminiaudio.h + stb_vorbis.c 双总线混音 + 30Hz 电平"]
-    EX_L["native/live2d-executor\n(elysia-live2d-executor :19276)\nWin32 DirectComposition/D3D11 窗口壳 · --headless · 可选 -DCUBISM_SDK_PATH"]
+  subgraph NATIVE["native/ · C++20 跨平台原生音频执行器（仅执行、无状态）"]
+    EX_A["native/audio-executor\n(elysia-audio-executor :19277)\nminiaudio.h + stb_vorbis.c + OS 原生 AAC/M4S 双总线混音 + 30Hz 电平"]
   end
 
   subgraph L6_VTUBER["plugins/ · L6 B 站直播官方插件套件（全部零侵入核心）"]
     P_BILI["@elysia-ai/adapter-bililive\n服务键: ctx.bililive\nopen/hybrid/web 三模 + 直播事件"]
-    P_AUD["@elysia-ai/plugin-audio\n服务键: ctx.audio\n双总线播放/闪避 + 30Hz 电平 + SSRF HTTP 音频桥"]
-    P_L2D["@elysia-ai/plugin-live2d\n服务键: ctx.live2d\n模型校验/表情动作/口型同步/窗口联动"]
-    P_TTS["@elysia-ai/plugin-tts\n服务键: ctx.tts\n多通道 HTTP/流式合成 + 语音队列"]
-    P_JUK["@elysia-ai/plugin-jukebox\n服务键: ctx.jukebox\n6 音源(含自建代理端点)/歌单 CRUD/历史/黑名单"]
-    P_STU["@elysia-ai/plugin-live-studio\n服务键: ctx.liveStudio\n即时规则 · 攒批认知 · 实时 OBS Overlay · 5 大 MCP Apps"]
+    P_AUD["@elysia-ai/plugin-audio\n服务键: ctx.audio\n双总线播放/闪避 + 30Hz 电平 + SSRF HTTP 音频桥 + 可选 ffmpegPath"]
+    P_L2D["@elysia-ai/plugin-live2d\n服务键: ctx.live2d\n跨平台 WebGL2 渲染中心 (fstat 限域校验 / 表情动作 / 30Hz 口型)"]
+    P_TTS["@elysia-ai/plugin-tts\n服务键: ctx.tts\n多通道 HTTP/流式合成 + 在途去重 + 语音队列"]
+    P_JUK["@elysia-ai/plugin-jukebox\n服务键: ctx.jukebox\n6 音源(含 B 站 au 音频区/DASH m4s)/歌单 CRUD/历史/黑名单"]
+    P_STU["@elysia-ai/plugin-live-studio\n服务键: ctx.liveStudio\n即时规则 · 攒批认知 · 5 路 OBS Overlay(含 /overlay/live2d) · 5 大 MCP Apps"]
   end
 
   subgraph CORE["L0–L5 Elysia-AI 核心底座（零修改）"]
@@ -45,12 +44,12 @@ flowchart TB
   end
 
   P_AUD <-->|"WS JSON-RPC 2.0"| EX_A
-  P_L2D <-->|"WS JSON-RPC 2.0"| EX_L
   P_L2D -.->|"可选订阅 30Hz 电平口型同步"| P_AUD
+  P_L2D -.->|"挂载 /public/plugin-live2d"| C_UI
   P_TTS -->|"voice 总线"| P_AUD
   P_JUK -->|"music 总线"| P_AUD
   P_STU -.->|"可选编排"| P_BILI
-  P_STU -.->|"可选表达"| P_L2D
+  P_STU -.->|"可选表达 & /overlay/live2d 资产复用"| P_L2D
   P_STU -.->|"可选播报"| P_TTS
   P_STU -.->|"可选联动"| P_JUK
 
@@ -86,8 +85,8 @@ flowchart TB
 | **纯 B 站弹幕机器人 / 场控** | `adapter-bililive` | 可选 | 不需要 |
 | **独立 B 站直播点歌台** | `adapter-bililive` + `plugin-audio` + `plugin-jukebox` | 不需要 | 仅 `audio-executor` |
 | **多平台语音播报（QQ/TG/B 站通用）** | `plugin-audio` + `plugin-tts`（+ 任意平台适配器） | 可选 | 仅 `audio-executor` |
-| **纯桌面 Live2D 形象 + 音频口型** | `plugin-audio` + `plugin-live2d` | 不需要 | 两个执行器 |
-| **完整 AI Vtuber 直播工作站** | 全部 6 个插件 + LLM Provider 插件 | 需要（`ctx.agent`） | 两个执行器 |
+| **跨平台 WebGL2 Live2D 形象 + 音频口型** | `plugin-audio` + `plugin-live2d` | 不需要 | 仅 `audio-executor`（Live2D 纯 WebGL2，无需 C++） |
+| **完整 AI Vtuber 直播工作站** | 全部 6 个插件 + LLM Provider 插件 | 需要（`ctx.agent`） | 仅 `audio-executor`（Live2D 纯 WebGL2，无需 C++） |
 
 ---
 
@@ -117,10 +116,10 @@ flowchart TB
 - 控制台扩展全部运行在 `@elysia-ai/webui-client`（**React 19 + Vite 7 + TanStack Query + Zustand + Tailwind CSS v4 + Base UI/Radix + `motion/react`**）之上；
 - 简单配置与指标面板走 **Zod v4 → JSON Schema + UI Hints**（零前端代码）；
 - 富交互工作区（实时弹幕流、点歌台拖拽队列、Live2D 舞台控制、TTS 试听与 30Hz 音频电平条）由 `plugin-live-studio` 注册为 **5 大 Mode B MCP Apps 沙箱 `iframe`** 配合 `SlotCore` 锚点承载（详见 [442-frontend-and-extensions.md](../40-modules/webui/442-frontend-and-extensions.md)）；
-- OBS 浏览器源（弹幕/字幕/点歌/状态 4 个 Overlay）由 `plugin-live-studio` 经 **`ctx.webui.registerPublicApp('/overlay', ...)`** 托管为轻量 HTML + 同源 `/overlay/client.js`（严格 CSP 零 `'unsafe-inline'` 脚本）+ `/overlay/ws` 只读令牌实时推送（对齐 [441-control-plane-and-rpc.md](../40-modules/webui/441-control-plane-and-rpc.md) 的公开/自鉴权渲染端点规范，严守管理端 `/api/ext/<pluginId>` 路由隔离红线并彻底隔离管理会话 Cookie）；
-- **原生执行器真实实现边界**：
-  - `native/audio-executor` 内置 `native/third_party/{miniaudio.h,stb_vorbis.c}` 实现跨平台 WASAPI / CoreAudio / PulseAudio/ALSA 输出后端、WAV/PCM/MP3/FLAC/OGG Vorbis 多格式本地解码与 `--null-audio` 无头测试后端；`http(s)://` 网络音频不直连于原生 C++ 内，而由 Node 侧 `@elysia-ai/plugin-audio` 经 DNS-Pinning SSRF 安全桥下载落盘至受控临时缓存目录（`data/cache/audio-http/`）再转白名单 `file://` 投喂执行器；
-  - `native/live2d-executor` 在 Windows 上已实现 Win32 DirectComposition / D3D11 无边框透明置顶窗口壳（含点击穿透与拖窗坐标回传），并提供 `--headless` 诚实无头桩后端（非 Windows 平台默认回落并如实汇报能力集）；Cubism Native SDK 仅通过本地构建期可选 `-DCUBISM_SDK_PATH`（或环境变量 `CUBISM_SDK_PATH`）注入，**仓库零专有 SDK 提交**。
+- OBS 浏览器源（弹幕 `danmaku` / 字幕 `subtitle` / 点歌 `jukebox` / 状态 `status` / **Live2D `live2d`** 共 5 个 Overlay）由 `plugin-live-studio` 经 **`ctx.webui.registerPublicApp('/overlay', ...)`** 托管为轻量 HTML + 同源静态脚本（4 个 DOM 视图使用零 `'unsafe-inline'` 严格 CSP；`/overlay/live2d` 使用支持 WebGL2/WASM 的专用 CSP `script-src 'self' 'wasm-unsafe-eval'` 并代理只读模型/SDK 资产）+ `/overlay/ws` 与 `/overlay/events` 只读令牌实时推送（对齐 [441-control-plane-and-rpc.md](../40-modules/webui/441-control-plane-and-rpc.md) 的公开渲染端点规范，严守管理端路由与 Cookie 隔离红线）；
+- **原生音频执行器与 WebGL2 Live2D 真实实现边界**：
+  - `native/audio-executor` 内置 `native/third_party/{miniaudio.h,stb_vorbis.c}` 并接入 **Windows Media Foundation + macOS AudioToolbox 原生解码（`aac-m4a`）**，实现跨平台 WASAPI / CoreAudio / PulseAudio/ALSA 输出后端、WAV/PCM/MP3/FLAC/OGG Vorbis 及 B 站 DASH `.m4a`/`.m4s`/`.mp4`/`.aac` 多格式本地解码与 `--null-audio` 无头测试后端（Linux 与 `.opus` 场景可选配置 `ffmpegPath` 离线转码兜底）；`http(s)://` 网络音频不直连于原生 C++ 内，而由 Node 侧 `@elysia-ai/plugin-audio` 经 DNS-Pinning SSRF 安全桥下载落盘至受控目录（`data/cache/audio-http/`）再转白名单 `file://` 投喂执行器；
+  - `@elysia-ai/plugin-live2d` 已彻底退役早期 C++ `live2d-executor`，统一由 Node 侧 **`Live2dWebglHub`** 提供跨平台 WebGL2 渲染页（挂载 `/public/plugin-live2d`、可选独立回环回退服务以及经 `plugin-live-studio` 暴露 OBS `/overlay/live2d`）：当用户在本地 `sdkDir`（默认 `data/live2d_sdk/`）提供 `live2dcubismcore.min.js` 时如实汇报 `backend: 'webgl-cubism'` 并启用完整 Cubism 网格驱动；未提供 SDK 时诚实降级为 `backend: 'webgl-preview'`（WebGL2 贴图预览 + 30Hz 口型仪 + 字幕），**仓库零专有 Cubism SDK 提交**。
 
 ### 4.3 架构红线一致性
 

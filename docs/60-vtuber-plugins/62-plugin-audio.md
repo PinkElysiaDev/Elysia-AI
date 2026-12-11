@@ -6,7 +6,7 @@
 
 ## 一、一句话职责与通俗类比
 
-**一句话职责**：将无窗口 C++20 原生双通道音频执行器（`elysia-audio-executor`，基于 `native/third_party/{miniaudio.h,stb_vorbis.c}` 跨平台后端与多格式本地解码）托管为 Elysia-AI 的标准 `ctx.audio` 服务，向上游提供**相互隔离的 `music`（音乐）与 `voice`（语音/TTS）双总线**、**语音播报自动闪避背景音乐（Auto-Ducking）**、**Node 侧 DNS-Pinning SSRF HTTP(S) 音频桥**，以及 **30Hz 实时 RMS/Peak 电平流**（直供 Live2D 口型同步与控制台频谱条）。
+**一句话职责**：将无窗口 C++20 原生双通道音频执行器（`elysia-audio-executor`，基于 `native/third_party/{miniaudio.h,stb_vorbis.c}` 跨平台后端、**Windows Media Foundation + macOS AudioToolbox 原生 AAC/M4S 解码**与可选 `ffmpegPath` 离线转码兜底）托管为 Elysia-AI 的标准 `ctx.audio` 服务，向上游提供**相互隔离的 `music`（音乐）与 `voice`（语音/TTS）双总线**、**语音播报自动闪避背景音乐（Auto-Ducking）**、**Node 侧 DNS-Pinning SSRF HTTP(S) 音频桥**，以及 **30Hz 实时 RMS/Peak 电平流**（直供 WebGL2 Live2D 口型同步与控制台频谱条）。
 
 **通俗类比**：把它想象成**直播间里的专业双推子数字调音台**：
 - 左推子（`music`）接点歌台，右推子（`voice`）接 TTS 语音；
@@ -21,7 +21,7 @@
 | 维度 | 规范定义 |
 |---|---|
 | **npm 包与路径** | `@elysia-ai/plugin-audio`（`plugins/plugin-audio/`，L6） |
-| **原生执行器路径** | `native/audio-executor/`（基于 `native/third_party/{miniaudio.h,stb_vorbis.c}` 提供跨平台音频输出后端与 WAV/PCM/MP3/FLAC/OGG Vorbis 多格式本地解码，复用 `native/common/` 的 WS JSON-RPC 2.0、路径防逃逸与恒定时间鉴权；外网 `http(s)://` 拉流由 Node 侧 `HttpAudioBridge` 完成） |
+| **原生执行器路径** | `native/audio-executor/`（基于 `native/third_party/{miniaudio.h,stb_vorbis.c}` 提供跨平台音频输出后端与 WAV/PCM/MP3/FLAC/OGG Vorbis 解码，并通过 **Windows Media Foundation / macOS AudioToolbox 原生解码 B 站 DASH `.m4a`/`.m4s`/`.mp4`/`.aac`**，附 Windows UTF-8 应用清单与单调 `playbackId` 隔离；复用 `native/common/` 的 WS JSON-RPC 2.0、路径防逃逸与恒定时间鉴权；外网 `http(s)://` 拉流与可选 `ffmpegPath` CLI 转码由 Node 侧 `HttpAudioBridge` 完成） |
 | **对外服务键** | `ctx.audio`（`AudioService`） |
 | **强依赖（`inject`）** | `['config'] as const`（**零数据库依赖、零平台适配器依赖**，可被任意插件复用） |
 | **可选软探测** | `ctx.get('webui', true)`（注册音量/设备切换 RPC 与电平监控主题） |
@@ -35,22 +35,22 @@
 
 - **进程角色与目录白名单透传**：`elysia-audio-executor` 为无窗口后台进程，仅监听 `127.0.0.1:<port>`（默认 `19277`，托管模式支持 `--port 0` 动态端口并从子进程 stderr 解析实际监听端口）；插件启动执行器时通过可重复 `--allow-dir` 透传全部受控本地目录（默认包含 `data/cache/tts`、`data/cache/audio-http`、`data/jukebox`、`data/music`），并支持 `--null-audio` 无头静音后端用于无声卡 CI / 集成测试；
 - **环境变量鉴权与端口防劫持**：握手请求头使用 `Authorization: Bearer <token>`（来自 `${secret:audio.executor_token}` 或运行期自动生成的一次性随机令牌）；托管模式通过子进程环境变量 **`ELYSIA_AUDIO_TOKEN`** 注入令牌（**绝不通过 `--token` CLI 参数暴露给同机进程列表**），并在启动前检测目标端口是否已被未知外部进程占用——若已被占用则直接拒绝，绝不向陌生监听器发送 Bearer 令牌；
-- **Node 侧 DNS-Pinning SSRF HTTP(S) 音频桥（`HttpAudioBridge`）**：原生执行器不直接发起外网 HTTP 请求；当 `ctx.audio.play()` 收到 `http(s)://` 音频 URL 时，Node 侧插件先经 `@elysia-ai/kernel` `fetchWithPinnedSsrfGuard` 完成公网 DNS 固定解析、私网/云元数据拦截、逐跳重定向复检、跨域敏感头剥离与 64 MiB 响应上限校验，按格式/魔数原子落盘至受控 `data/cache/audio-http/` 目录后转为白名单 `file://` URL 交由原生 `miniaudio.h` + `stb_vorbis.c` 解码播放；`audio/ended` 回译原始 URL，并在播放结束、停止、断连或释放时自动清理临时文件；`file://` 与 `audioBase64` 直通兼容；
+- **Node 侧 DNS-Pinning SSRF HTTP(S) 音频桥与可选 `ffmpegPath` 兜底（`HttpAudioBridge`）**：原生执行器不直接发起外网 HTTP 请求；当 `ctx.audio.play()` 收到 `http(s)://` 音频 URL 时，Node 侧插件先经 `@elysia-ai/kernel` `fetchWithPinnedSsrfGuard` 完成公网 DNS 固定解析、私网/云元数据拦截、逐跳重定向复检、跨域敏感头剥离与 64 MiB 响应上限校验，按格式/魔数原子落盘至受控 `data/cache/audio-http/` 目录后转为白名单 `file://` URL 交由原生执行器解码播放；Windows 与 macOS 原生支持 `.m4a`/`.m4s`/`.mp4`/`.aac`（握手 `features` 报告 `'aac-m4a'`），在 Linux 无原生 AAC 解码器或遇到 `.opus` 时，如配置了受控 `ffmpegPath` 则在 Node 侧离线转码为受控 WAV 再投喂执行器；`audio/ended` 携带单调 `playbackId` 并回译原始 URL，播放结束/停止/断连时自动清理临时文件；`file://` 与 `audioBase64` 直通兼容；
 - **启动与附着双模式**：
   - `managed`（默认）：校验端口未被外部进程占用后 `spawn` 本地二进制并每 300ms 探活（15s 超时）；进程崩溃时按指数退避（5s → 10s → … → 60s）拉起；
   - `attach`：连接用户手动启动的外部执行器，仅重连不拉起进程；
-- **握手与心跳**：建立连接后首包必调 `system.hello` 校验 `protocolVersion === 1` 与 `role === 'audio-executor'`；运行期每 30s 调 `system.ping`，连续失败 2 次判定断连并触发重连。
+- **握手与诚实驱动回报**：建立连接后首包必调 `system.hello` 校验 `protocolVersion === 1` 与 `role === 'audio-executor'`，并如实读取 `driver`、`isFallbackNull`（如无声卡退化到 `--null-audio`）与 `features`（含 `'aac-m4a'` 等）；运行期每 30s 调 `system.ping`，连续失败 2 次判定断连并触发重连。
 
 ### 3.2 执行器 RPC 方法与通知契约
 
 | 方向 | Method | 核心参数 / 载荷 | 说明 |
 |---|---|---|---|
-| **请求 → 执行器** | `player.play` | `{ channel: 'music' \| 'voice', url?, audioBase64?, format?, title?, volume?, device?, headers?, positionMs? }` | 在指定总线播放；原生执行器接受受控白名单 `file://` 与 `audioBase64`（MP3/FLAC/OGG Vorbis/WAV/PCM），外网 `http(s)://` 由 Node 侧 `HttpAudioBridge` 经 DNS-Pinning SSRF 安全桥转受控本地 `file://`；兼容原生编码 `tts` 别名映射至 `voice` |
+| **请求 → 执行器** | `player.play` | `{ channel: 'music' \| 'voice', url?, audioBase64?, format?, title?, volume?, device?, headers?, positionMs? }` | 在指定总线播放并返回单调 `playbackId`；原生执行器接受受控白名单 `file://` 与 `audioBase64`（MP3/FLAC/OGG Vorbis/WAV/PCM 及 Win/macOS 原生 M4A/M4S/MP4/AAC），外网 `http(s)://` 与 Linux/`.opus` 可选转码由 Node 侧 `HttpAudioBridge` 处理；兼容原生编码 `tts` 别名映射至 `voice` |
 | **请求 → 执行器** | `player.stop` / `pause` / `resume` | `{ channel }` | 仅影响单条总线，互不干扰 |
 | **请求 → 执行器** | `player.seek` | `{ channel, positionMs }` | 原地进度跳转 |
 | **请求 → 执行器** | `player.volume` | `{ channel, volume }` | 0–100 音量控制（支持闪避目标音量平滑插值） |
-| **请求 → 执行器** | `player.status` / `player.devices` | 无 | 读取双总线状态（含 `positionMs` / `durationMs`）与本机 WASAPI / CoreAudio / PulseAudio 设备列表 |
-| **通知 ← 执行器** | `player.ended` | `{ channel, url, reason: 'completed' \| 'stopped' \| 'error', error? }` | 单段播放结束，驱动点歌台切下一首或 TTS 播下一句 |
+| **请求 → 执行器** | `player.status` / `player.devices` | 无 | 读取双总线状态（含 `positionMs` / `durationMs` / `driver` / `isFallbackNull`）与本机 WASAPI / CoreAudio / PulseAudio 设备列表 |
+| **通知 ← 执行器** | `player.ended` | `{ channel, url, playbackId?, reason: 'completed' \| 'stopped' \| 'error', error? }` | 单段播放结束（按 `playbackId` 严格屏蔽过时旧曲目通知），驱动点歌台切下一首或 TTS 播下一句 |
 | **通知 ← 执行器** | `player.levels` | `{ music: { rms, peak }, voice: { rms, peak } }` | 约 **30Hz** 实时电平（`0..1`），进程内经 `subscribeLevels` 纯内存扇出；向 WebUI 推送时统一使用 `ctx.webui.broadcastVolatile('audio.levels', frame)`（不分配 `seq`、不进 `EventSeqRingBuffer`、客户端背压自动 Drop-Oldest） |
 | **通知 ← 执行器** | `player.progress` | `{ channel, positionMs, durationMs? }` | 约 **1Hz** 进度更新，供控制台进度条与歌词同步 |
 
@@ -100,6 +100,8 @@ export const AudioPluginConfig = z.object({
   allowedFileRoots: z
     .array(z.string().min(1))
     .default(['data/cache/tts', 'data/cache/audio-http', 'data/jukebox', 'data/music']),
+  /** 可选本地 ffmpeg 可执行文件路径：用于在 Linux 缺原生 AAC 解码器或播放 .opus 时离线转码为受控 WAV */
+  ffmpegPath: z.string().default(''),
 })
 
 export type AudioPluginConfig = z.infer<typeof AudioPluginConfig>
@@ -108,7 +110,7 @@ export interface AudioPlayRequest {
   readonly channel: AudioChannel
   readonly url?: string
   readonly audioBase64?: string
-  readonly format?: 'mp3' | 'wav' | 'ogg' | 'flac' | 'pcm'
+  readonly format?: 'mp3' | 'wav' | 'ogg' | 'flac' | 'pcm' | 'm4a' | 'm4s' | 'mp4' | 'aac' | 'opus'
   readonly title?: string
   readonly headers?: Readonly<Record<string, string>>
   readonly positionMs?: number
@@ -230,4 +232,4 @@ export class AudioService extends Service implements AudioServiceApi {
 
 1. **双总线互不干扰**：音乐播放中触发语音播报，音乐平滑闪避至 30%，语音完毕 350ms 后平滑恢复 100%；期间调用 `stop('voice')` 不中断音乐；
 2. **执行器崩溃自愈**：强杀 `elysia-audio-executor` 进程后 5 秒内自动拉起并重连成功，不导致主进程崩溃或事件监听泄漏；
-3. **跨平台构建基线**：Windows（WASAPI）、macOS（CoreAudio）、Linux（PulseAudio/ALSA）共享同一套 `miniaudio.h` + `stb_vorbis.c` 后端/多格式解码器（WAV/PCM/MP3/FLAC/OGG Vorbis）与 JSON-RPC 契约，并可通过 `--null-audio` 在无声卡 CI 环境完成完整联调。
+3. **跨平台构建与解码基线**：Windows（WASAPI + Media Foundation AAC/M4S + UTF-8 manifest）、macOS（CoreAudio + AudioToolbox AAC/M4S）、Linux（PulseAudio/ALSA + 可选 `ffmpegPath` 兜底）共享同一套 `miniaudio.h` + `stb_vorbis.c` 后端与 JSON-RPC 契约，并可通过 `--null-audio` 在无声卡 CI 环境完成完整联调。

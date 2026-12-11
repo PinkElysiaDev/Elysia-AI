@@ -9,7 +9,7 @@
 **一句话职责**：作为连接 `adapter-bililive`、`plugin-live2d`、`plugin-tts`、`plugin-jukebox` 与 Elysia-AI 核心 `ctx.agent` / `ctx.webui` 的**可选高级编排胶水插件**，负责直播间特有的 4 项能力：
 1. **零 Token 即时规则引擎**（进房欢迎、礼物/SC/上舰毫秒级模板答谢、音效与表情联动）；
 2. **高密度直播间自适应攒批与认知驱动**（`AdaptiveBatcher` + `live.stay_silent` + 三通道同步表达输出）；
-3. **OBS 4 路只读浏览器源叠加层**（弹幕流、AI 字幕、点歌台状态、直播状态栏，独立只读令牌鉴权）；
+3. **OBS 5 路只读浏览器源叠加层**（弹幕流、AI 字幕、点歌台状态、直播状态栏、**跨平台 WebGL2 Live2D `/overlay/live2d`**，独立只读令牌鉴权与过期自动踢线）；
 4. **React 19 无卡片 Studio 导播台扩展**（通过 `ctx.webui` `SlotCore` 与 MCP Apps 沙箱注入现代导播工作区）。
 
 **通俗类比**：如果前 5 个插件是灯光师、音响师、提线师、DJ 和配音员，那 `plugin-live-studio` 就是**直播间导播台上的总导演**：
@@ -69,11 +69,12 @@ flowchart LR
 ```
 
 - **主动闭嘴工具 `live.stay_silent`**：向 `ctx.agent` 注册专属工具 `live.stay_silent({ reason })`——当一批弹幕全是刷屏“666”“草”或观众彼此闲聊无需主播插话时，模型显式调用该工具结束本轮，避免“每批必强行搭话”的尴尬感；
+- **合成路由与房间级隔离**：当房间尚未绑定具体平台 Bot 时，攒批器统一使用确定性合成标识 `live-studio:<roomId>` 作为回退 `botId` 保证路由键稳定；三通道语音播报按房间作用域调用 `interruptRoom` 隔离打断，多房间并行开播互不误掐语音；
 - **流式句级三通道并发**：订阅 `agent/event-appended` 实时消费 `text_delta`，每攒满一个自然句末标点就立即推给 `ctx.tts.speak` 与 OBS 字幕流，首字发声延迟比“等整段生成完再合成”降低 **60%+**。
 
-### 3.3 OBS 浏览器源 Overlay 与独立只读鉴权
+### 3.3 OBS 浏览器源 Overlay（5 路视图，含 `/overlay/live2d`）与独立只读鉴权
 
-通过 [441-control-plane-and-rpc.md](../40-modules/webui/441-control-plane-and-rpc.md) 正式定义的公开/自鉴权渲染端点 API **`ctx.webui.registerPublicApp('/overlay', overlayApp, { wsPath: '/overlay/ws' })`** 挂载 4 个面向 OBS Browser Source 的轻量 React 19 页面及其独立只读 WebSocket 推送通道（严守管理端 `/api/ext/<pluginId>` 路由隔离红线；彻底透明背景、60fps `motion/react` 弹簧入场动画、支持自定义字体/字号/主题 CSS 变量）：
+通过 [441-control-plane-and-rpc.md](../40-modules/webui/441-control-plane-and-rpc.md) 正式定义的公开/自鉴权渲染端点 API **`ctx.webui.registerPublicApp('/overlay', overlayApp, { onUpgrade })`** 挂载 **5 个**面向 OBS Browser Source 的轻量页面及其独立只读 WebSocket（`/overlay/ws`）与 SSE（`/overlay/events`）推送通道（严守管理端 `/api/ext/<pluginId>` 路由隔离红线；彻底透明背景、支持自定义字体/字号/主题 CSS 变量）：
 
 | 路由 | 视图用途 | 接收的隔离快照与实时帧 |
 |---|---|---|
@@ -81,11 +82,13 @@ flowchart LR
 | `/overlay/subtitle` | AI 主播实时字幕（与 TTS 播报节奏同步淡入淡出） | `subtitle.show` / `subtitle.clear` |
 | `/overlay/jukebox` | 点歌台当前播放 + 下一首队列精致悬浮条（含封面进度条） | 仅 `jukebox.snapshot` 脱敏曲目信息 |
 | `/overlay/status` | 直播状态微条（在线人数、Live2D 情绪标签、音频频谱微动效） | 仅公开直播状态摘要 |
+| `/overlay/live2d` | **跨平台 WebGL2 Live2D 叠加层**（复用 `ctx.live2d.serveWebglAsset` 受控代理模型与可选 SDK 资产，独立 CSP 允许 `script-src 'self' 'wasm-unsafe-eval'`） | 仅 `live2d.snapshot` / 30Hz 口型 / 表情动作 / 同步字幕帧 |
 
 **安全隔离铁律**：
-1. OBS 叠加层**严禁使用管理员 `elysia_session` Cookie**，全部通过独立签发的只读令牌（`live_studio__overlay_tokens`，数据库仅存 SHA-256 哈希）经 `?token=<otk_...>` 或 `Sec-WebSocket-Protocol` 鉴权；
-2. 每个令牌绑定 `allowedViews`（如仅允许 `['danmaku', 'subtitle']`），WebSocket `hello` 快照按视图严格裁剪，**绝不泄露**配置、密钥、观众隐私备注、Agent 内部工具日志或管理接口；
-3. 主播在导播台可随时一键吊销/轮换任意 Overlay 令牌（防止录屏直播意外暴露 OBS 链接）。
+1. OBS 叠加层**严禁使用管理员 `elysia_session` Cookie**，全部通过独立签发的只读令牌（`live_studio__overlay_tokens`，数据库仅存 SHA-256 哈希）经 `?token=<otk_...>` 或 `Sec-WebSocket-Protocol` 鉴权，并严格拒绝含 `..` / `..%2f` / `..%5c` 的编码路径穿越请求；
+2. 每个令牌绑定 `allowedViews`（如仅允许 `['danmaku', 'subtitle', 'live2d']`），WebSocket / SSE 快照以及 `/overlay/live2d/assets/*`、`/overlay/live2d/sdk/*` 代理均按视图严格鉴权裁剪，**绝不泄露**配置、密钥、观众隐私备注、Agent 内部工具日志或管理接口；
+3. 主播在导播台可随时一键吊销/轮换任意 Overlay 令牌；服务端同时运行周期性过期清扫（`sweepExpiredConnections()`），对已吊销或到期的活跃连接立刻以 **WS `4001`** 或 **SSE `event: revoked`** 主动踢线，客户端检测到 `401`/`403` 时立即停止重连循环；
+4. Mode B MCP Apps 沙箱桥接脚本（`bridge.js`）严格校验初始化移交的唯一 `MessagePort` 与白名单 RPC，拒绝任何未受权跨帧消息。
 
 ### 3.4 React 19 无卡片 Studio 导播台扩展
 
@@ -142,6 +145,7 @@ export const OverlayViewKind = {
   SUBTITLE: 'subtitle',
   JUKEBOX: 'jukebox',
   STATUS: 'status',
+  LIVE2D: 'live2d',
 } as const
 
 export type OverlayViewKind = (typeof OverlayViewKind)[keyof typeof OverlayViewKind]

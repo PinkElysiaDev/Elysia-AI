@@ -21,7 +21,7 @@
 | **npm 包与路径** | `@elysia-ai/plugin-tts`（`plugins/plugin-tts/`，L6） |
 | **对外服务键** | `ctx.tts`（`TtsService`） |
 | **强依赖（`inject`）** | `['audio', 'db'] as const` |
-| **可选软探测** | `ctx.get('commands', true)`（`/朗读` 管理员测试指令）、`ctx.get('agent', true)`（注册 `tts.speak` 工具）、`ctx.get('webui', true)`（通道 CRUD、激活切换与试听 RPC） |
+| **可选软探测** | `ctx.get('commands', true)`（`/朗读` **`admin`** 级管理指令）、`ctx.get('agent', true)`（注册 `tts.speak` **`member`** 级 AI 语音播报工具）、`ctx.get('webui', true)`（通道 CRUD、激活切换与试听 RPC） |
 | **写入属主表（1 张）** | `tts__channels`（迁移 Scope：`plugin:tts`） |
 | **安全铁律** | `tts__channels` 中**严禁落盘明文 API Key**——所有鉴权 Header/字段只保存 `${secret:tts.<id>}` 引用，且通道配置修改与试听必须限定 `owner` 权限。 |
 
@@ -38,7 +38,7 @@
 | `openai-speech` | OpenAI `/v1/audio/speech` 标准 JSON 协议 | OpenAI TTS、One-API、Fish Audio OpenAI 兼容端点 |
 | `gpt-sovits` | GPT-SoVITS v2/v3 HTTP 接口（支持参考音频/文本/情绪切换） | 本地或局域网自建 GPT-SoVITS |
 | `http-template` | 声明式 HTTP 模板（`method`、`url`、`headers`、`bodyTemplate` 支持 `{{text}}`、`{{voice}}`、`{{speed}}`、`{{emotion}}` 占位符，以及 JSON 响应音频字段提取） | CosyVoice、VITS-Simple-API、Azure、任意自研 HTTP TTS |
-| `edge-tts` | 内置微软 Edge 免费神经语音驱动（零配置开箱体验） | 开箱默认/降级兜底通道 |
+| `edge-tts` | 内置微软 Edge 免费神经语音驱动（支持 DNS-Pinning SSRF 防护与时钟偏差 `Sec-MS-GEC` 自动重试，零配置开箱体验） | 开箱默认/降级兜底通道 |
 
 ### 3.2 句级流水线与文本预处理
 
@@ -53,7 +53,8 @@ flowchart LR
   PLAYQ -->|"audio/ended(voice)"| NEXT["无缝衔接下一句"]
 ```
 
-- **高优先级与打断（Barge-in）**：传入 `interrupt: true` 时，立即中止在途预合成 `AbortController`、清空等待队列并调用 `ctx.audio.stop('voice')`，随后立即合成播放最新插播语句；
+- **在途去重与播放期缓存钉固（Pinning）**：相同缓存键的并发预合成请求自动复用同一在途 Promise（避免高并发重复请求上游计费）；句子落盘入队或播放期间自动通过 `TtsDiskCache.pin()` 钉固对应音频文件，禁止 LRU 淘汰正在排播的音频，播放结束或中止后立即解钉释放；
+- **房间级/标签级打断（Barge-in）**：传入 `interrupt: true`（可选附带 `ownerTag` / 房间标识）时，支持精准中止指定房间/标签或全局的在途预合成 `AbortController`、清空等待队列并调用 `ctx.audio.stop('voice')`，避免多房间场景互相误掐语音；
 - **单通道激活路由设计**：切换当前默认激活通道使用独立 RPC `tts/setActiveChannel`（传 `{ channelId: string | null }`，避免 REST 空路径段歧义），允许传入 `null` 临时静音停用全局 TTS。
 
 ### 3.3 严苛安全护栏（上游配置 CRUD）

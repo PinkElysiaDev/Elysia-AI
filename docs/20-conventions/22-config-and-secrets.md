@@ -230,9 +230,9 @@ export const AdapterConfig = z.object({
 
 | 级别 | 名称 | 重启范围 | WebUI 连接 | 典型覆盖配置项 |
 |---|---|---|---|---|
-| **L0** | **热读生效** | **0 重启**（仅原子替换内存快照 + 派发 `config/reconciled`） | 完全不断连 | 全局前缀 `runtime.prefixes`、昵称 `runtime.nicknames`、默认语言 `runtime.defaultLocale`、自发消息策略 `runtime.selfMessagePolicy`、默认频道路由 `runtime.defaultChannelRouting`、权限等级表 `runtime.permissionLevels`、动态频道规则、日志级别 `runtime.log.level` 与内存环形缓冲容量 `runtime.log.ringBufferSize`（100–20000，L0）、Agent 默认温度 / 最大步数 / 并发限额 / 审批超时 |
+| **L0** | **热读生效** | **0 重启**（仅原子替换内存快照 + 派发 `config/reconciled`） | 完全不断连 | 全局前缀 `runtime.prefixes`、昵称 `runtime.nicknames`、默认语言 `runtime.defaultLocale`、自发消息策略 `runtime.selfMessagePolicy`、严格已销毁会话守卫 `runtime.strictSessionDisposedGuard`、默认频道路由 `runtime.defaultChannelRouting`、权限等级表 `runtime.permissionLevels`、动态频道规则、日志级别 `runtime.log.level` 与内存环形缓冲容量 `runtime.log.ringBufferSize`（100–20000，L0 动态扩缩容）、Agent 默认温度 `agent.defaultTemperature`（直连 LLM 请求）/ 最大步数 / 并发限额 / 审批超时 |
 | **L1** | **精确子树热重载** | **仅重载受影响的插件 Fiber 及其下游依赖子树** | **完全不断连** | 修改任意 `entries[i].config`、增删或启停 `entries`、变更 `entries[i].filter` / `when`、变更 LLM Provider 密钥、开关文件日志 `runtime.log.file.enabled`（L1）、**同方言修改 `database.url` / `database.pool.*`** |
-| **L2** | **受控进程重启** | 由守护进程（Supervisor）优雅排水并拉起新主进程（退出码 `51`） | 自动重连 + 事件序号补洞零刷新恢复 | 修改 `webui.host` / `webui.port` / TLS 证书、**跨方言切换 `database.dialect`（SQLite ↔ PostgreSQL）**、升级已加载的底层 npm 包版本（ESM 模块图不可卸载）、更换 Node 运行时启动参数 |
+| **L2** | **受控进程重启** | 由守护进程（Supervisor）优雅排水并拉起新主进程（退出码 `51`） | 自动重连 + 事件序号补洞零刷新恢复 | 修改 `webui.host` / `webui.port` / TLS 证书、日志轮转目录/配额 `runtime.log.file.{dir,maxFileSizeMb,maxDays}`、OpenTelemetry 导出配置 `runtime.otel.*`、**跨方言切换 `database.dialect`（SQLite ↔ PostgreSQL）**、升级已加载的底层 npm 包版本（ESM 模块图不可卸载）、更换 Node 运行时启动参数 |
 
 ### 为什么同方言修改 `database.url` 可走 L1 热重载，而跨方言切换 `database.dialect` 走 L2？
 

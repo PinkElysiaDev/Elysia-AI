@@ -32,7 +32,7 @@
 
 ### 3.1 六大音源、自建代理端点与 SSRF / 凭据防护
 
-- **支持音源（6 类）**：`netease`（网易云）、`qqmusic`（QQ 音乐）、`bilibili`（B 站视频/音频，内置标准 **WBI 请求签名** `mixinKey` 置换 + `wts` + MD5 `w_rid`）、`kugou`（酷狗）、`kuwo`（酷我）、`local`（白名单本地目录）；
+- **支持音源（6 类）**：`netease`（网易云）、`qqmusic`（QQ 音乐）、`bilibili`（B 站视频 BV/av 与音频区 `au\d+`，内置标准 **WBI 请求签名** `mixinKey` 置换 + `wts` + MD5 `w_rid`，DASH 音轨以 `format: 'm4s'` 直送 `plugin-audio` 由 Windows Media Foundation / macOS AudioToolbox 原生解码或可选 `ffmpegPath` 兜底）、`kugou`（酷狗）、`kuwo`（酷我）、`local`（白名单本地目录）；
 - **自建 HTTPS 代理端点支持**：针对部分在线音乐平台上游风控或加密签名接口，配置提供按音源覆写基址的 **`endpoints` / `sourceEndpoints`**（支持网易云、QQ 音乐、B 站、酷狗、酷我 5 个在线音源独立指向自托管 HTTPS 代理网关）；所有自定义端点同样强制要求 `https://` 并走统一的 DNS-Pinning SSRF 校验；
 - **音源凭据安全**：会员 Cookie 强制经 `${secret:...}` 或 `${env:...}` 注入（**直接写入明文 Cookie 时直接拒绝并抛 `RUNTIME_JUKEBOX_PLAINTEXT_SECRET_FORBIDDEN`**），RPC 返回配置时统一掩码；修改配置时采用**反掩码外泄校验**（若提交值仍为占位掩码且目标上游域名变更，直接拒绝覆盖，防止攻击者诱导后端把旧 Cookie 发往恶意主机）；
 - **链接识别与 DNS-Pinning SSRF 防护**：统一委托 `@elysia-ai/kernel` `fetchWithPinnedSsrfGuard` 与精确官方域名白名单（拒绝宽泛共享 CDN 通配域名如 `.akamaized.net`，仅精确放行 B 站官方镜像主机名），禁止解析内网/回环/云元数据 IP 与非 HTTPS Scheme，重定向目标逐跳二次校验；
@@ -54,7 +54,8 @@ flowchart LR
 
 - **重启恢复一致性**：进程重启加载 `jukebox__queue` 时，先将残留的 `state = 'playing'` 条目归档至 `jukebox__play_history`（`status = 'interrupted'`, `reason = 'restart'`），其余 `pending` 项按 `position` 恢复；
 - **单首歌上限保护**：支持配置 `maxDurationSec`（默认 `600s`），超长曲目可在入队时拒绝或在播至上限时由定时器优雅切歌（`reason = 'maxDuration'`）；
-- **Now-Playing 原子导出**：导出前清洗标题与用户名中的换行与控制字符（防 OBS 文本源注入），并采用 `.tmp` → `rename` 原子替换 `data/jukebox/now-playing.txt` 与 `now-playing.json`，防止 OBS 读到半截空文本闪烁。
+- **Now-Playing 原子导出与合并重试**：导出前清洗标题与用户名中的换行与控制字符（防 OBS 文本源注入），采用 `.tmp` → `rename` 原子替换 `data/jukebox/now-playing.txt` 与 `now-playing.json`；当磁盘瞬时锁定（如 Windows OBS 独占读锁）写入失败时，`NowPlayingWriter` 按脏态合并策略执行有界指数退避重试（默认最多 3 次，100ms 起步），并在队列引擎 `dispose()` 时干净取消挂起定时器；
+- **歌单容量与破坏性操作护栏**：歌单总数与单歌单曲目数受容量上限保护，`0002` 迁移为 `jukebox__playlist_items` 补充 `UNIQUE(playlist_id, position)` 约束防并发位置冲突；`/歌单 删除` 指令强制要求显式 `--confirm` 确认标志防误删。
 
 ### 3.3 标准指令集（同步投影为 Agent 工具）
 
@@ -64,7 +65,7 @@ flowchart LR
 | `/切歌` | `jukebox.skip`（点歌本人或房管/主播） | `true`（`jukebox.skip_current`） | 跳过当前播放曲目（非本人/管理员参与投票切歌） |
 | `/撤回点歌` | `jukebox.cancel_own` | `true`（`jukebox.cancel_own_song`） | 撤回自己最近点播且未播放的歌曲 |
 | `/队列` / `/当前播放` | 公开只读 | `true`（`jukebox.get_queue`） | 查看当前播放与待播列表 |
-| `/歌单 <创建\|添加\|删除\|列表\|启用\|停用>` | `jukebox.manage`（管理员） | `true`（`jukebox.manage_playlist`） | 完整管理普通/空闲歌单 CRUD 与曲目编排（同步对应 `jukebox__playlists` / `jukebox__playlist_items`） |
+| `/歌单 <创建\|添加\|删除 --confirm\|列表\|启用\|停用>` | `jukebox.manage`（管理员） | `true`（`jukebox.manage_playlist`） | 完整管理普通/空闲歌单 CRUD 与曲目编排（删除操作强制 `--confirm` 二次确认，同步对应 `jukebox__playlists` / `jukebox__playlist_items`） |
 | `/拉黑歌曲 <关键词或ID>` | `jukebox.manage`（管理员） | `false`（仅管理） | 新增黑名单并自动剔除队列中的命中项 |
 
 ---

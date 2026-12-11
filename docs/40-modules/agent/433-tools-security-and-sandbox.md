@@ -106,16 +106,17 @@ flowchart TB
 
 针对执行本地命令、脚本或文件写入的高危工具，提供分层隔离的沙箱抽象 `SandboxBackend`：
 
-| 沙箱档位 | 允许行为 | 适用场景 |
+| 沙箱档位 | 约束策略（Linux / macOS 内核隔离；Windows 进程/路径守卫） | 适用场景 |
 |---|---|---|
-| **`off`** | 不启用 OS 沙箱（仍完整受五闸管道、路径边界检查与审批约束） | 无本地 shell 工具的纯对话/API 型 Bot |
-| **`read-only`** | 仅允许读取授权工作区与白名单目录，禁止任何写盘与非白名单出网 | 代码审计、日志排查、只读运维助手 |
-| **`workspace-write`** | 仅允许在指定 `workspaceRoot` 内读写与创建临时文件，禁止触碰宿主密钥目录（`data/secrets.json`、`~/.ssh` 等）与系统关键路径 | 自动化研发、文档处理、受限脚本执行 |
+| **`off`** | 不启用沙箱后端（仍完整受五闸管道、路径边界检查、`core.exec` 默认关闭与审批约束） | 无本地 shell 工具的纯对话/API 型 Bot |
+| **`read-only`** | 仅允许读取授权工作区与白名单目录，禁止任何写盘与非白名单出网（Linux `bwrap` / macOS `sandbox-exec` 强制 OS 级拦截；Windows 经 `WindowsGuardSandboxBackend` 实施白名单只读命令与参数/路径守卫并配 G3 审批） | 代码审计、日志排查、只读运维助手 |
+| **`workspace-write`** | 仅允许在指定 `workspaceRoot` 内读写与创建临时文件，禁止触碰 `DEFAULT_SANDBOX_DENIED_PATHS` 敏感路径（`data/secrets.json`、`data/webui-auth.json`、`.env*`、`~/.ssh` 等）；Linux/macOS 由 OS 沙箱内核态强制拦截，Windows 由受控路径/命令守卫 + G3 人工审批纵深兜底 | 自动化研发、文档处理、受限脚本执行 |
 
-**跨平台务实实现路线**：
-- **Linux**：优先使用 `bwrap`（Bubblewrap）挂载只读根文件系统 + 绑定授权工作区 + 屏蔽敏感路径，结合可选 Landlock LSM 与无网络命名空间（`--unshare-net`）；
-- **macOS**：使用原生 `sandbox-exec`（Seatbelt Profile 动态生成策略）限制文件读写域与外网访问；
-- **Windows**：采用**受限工作区边界检查 + 独立低权子进程环境（剥离敏感 env）+ 命令静态只读/危险 AST 分析器**（识别重定向 `>`、管道破坏命令、提权调用等，并在后续阶段平滑演进至 AppContainer / Job Object 强限制）。
+**跨平台诚实实现边界与 `core.exec` Opt-In 铁律**：
+- **Linux（`LinuxBwrapSandboxBackend`）**：使用 `bwrap`（Bubblewrap）挂载只读根文件系统 + 绑定授权工作区 + 屏蔽敏感路径 + 可选无网络命名空间（`--unshare-net`），属于 OS 命名空间级隔离；
+- **macOS（`MacosSeatbeltSandboxBackend`）**：使用原生 `sandbox-exec`（Seatbelt Profile 动态生成策略）限制文件读写域与外网访问，属于 OS 沙箱级隔离；
+- **Windows（`WindowsGuardSandboxBackend`）**：**诚实声明为进程/参数/路径级静态与运行时守卫（非 OS 内核命名空间隔离）**——通过强制 `shell: false`、剥离敏感环境变量、工作区路径与 `deniedPaths` 规范化越界拦截、只读命令白名单检查及进程树强杀（`taskkill /T /F`）提供纵深防线，并与 G3 人工审批协同兜底；
+- **`core.exec` 工具默认关闭（Opt-In）且锁定 `admin` 档位**：`@elysia-ai/tools-core` 默认 `enableExec: false`（不暴露任意命令执行工具）；仅当管理员显式启用并完成沙箱配置后才注册 `core.exec`（需要 `tool:exec` 能力点，默认仅 `admin` 及以上可用，且强制走 G3 审批与当前 `SandboxBackend`）。
 
 **两条沙箱安全底线**：
 1. **环境不可用严格 Fail-Closed**：如果管理员在配置里开启了 `sandbox.mode = 'read-only'` 或 `'workspace-write'`，但启动检测或执行时发现当前系统缺少必需后端（例如 Linux 宿主未安装 `bwrap` 且未配置降级许可），工具执行**必须立即拒绝并报错（`TOOL_SANDBOX_UNAVAILABLE`），绝对禁止静默退回裸奔执行**！
@@ -301,7 +302,20 @@ export const ToolsSecurityConfigSchema = z.object({
     workspaceRoot: z.string().optional(),
     allowNetwork: z.boolean().default(false),
     allowEscalationApproval: z.boolean().default(true),
-    deniedPaths: z.array(z.string()).default(['data/secrets.json', 'data/webui-auth.json']),
+    deniedPaths: z
+      .array(z.string())
+      .default([
+        'data/secrets.json',
+        'data/webui-auth.json',
+        '.env',
+        '.env.local',
+        '.env.production',
+        '.git/config',
+        '.ssh',
+        '.aws',
+        '.gnupg',
+        '.npmrc',
+      ]),
   }).prefault({}),
 })
 ```
@@ -316,11 +330,13 @@ export const ToolsSecurityConfigSchema = z.object({
 
 ```ts
 await this.ctx.effect(async function* () {
-  // 1. 初始化工具注册表与沙箱后端自检（Fail-Closed 检查）
+  // 1. 初始化工具注册表与沙箱后端自检（Fail-Closed 检查，对应 packages/agent/src/tools/sandbox/factory.ts）
   const registry = createToolRegistry()
-  const sandbox = await createSandboxManager(config.sandbox, logger)
+  const probe = await probeHostSandbox({ workspaceRoot: config.sandbox.workspaceRoot })
+  const sandbox = createSandboxBackend(config.sandbox)
+  logger.info({ backend: probe.backendId, available: probe.isAvailable }, 'sandbox backend probed')
   yield async () => {
-    await sandbox.killAllActiveProcesses(3000)
+    await sandbox.dispose?.()
     registry.clear()
   }
 

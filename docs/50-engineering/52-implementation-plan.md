@@ -2,7 +2,7 @@
 
 > **文档定位**：本文件是将设计蓝图转化为代码的**唯一施工总图**，面向 Swarm 多代理并行协作编写——直接规定 **7 条全局代码风格铁律**、**8 步分阶段实施拓扑（Step 0 → Step 7）**、每个并行工作单元的**精确文件所有权、公开导出契约、必写测试与止步门禁**。
 >
-> **权威前置**：[12-仓库结构与 6 条红线](../10-architecture/12-repo-and-file-structure.md) · [20-插件与 15 核心服务](../20-conventions/20-plugin-and-service-api.md) · [21-23 权威事件](../20-conventions/21-events-and-pipeline.md) · [23-错误日志与 TS 红线](../20-conventions/23-errors-logging-and-style.md) · [30-12 表 DDL](../30-data/30-database-schema.md) · [50-测试与 G1–G6 门禁](./50-testing-and-quality.md) · [51-路线图与风险](./51-roadmap-and-risks.md) · [60-B 站直播套件总览](../60-vtuber-plugins/60-vtuber-suite-overview.md)
+> **权威前置**：[12-仓库结构与 6 条红线](../10-architecture/12-repo-and-file-structure.md) · [20-插件与 15 核心服务](../20-conventions/20-plugin-and-service-api.md) · [21-24 权威事件](../20-conventions/21-events-and-pipeline.md) · [23-错误日志与 TS 红线](../20-conventions/23-errors-logging-and-style.md) · [30-12 表 DDL](../30-data/30-database-schema.md) · [50-测试与 G1–G6 门禁](./50-testing-and-quality.md) · [51-路线图与风险](./51-roadmap-and-risks.md) · [60-B 站直播套件总览](../60-vtuber-plugins/60-vtuber-suite-overview.md)
 
 ---
 
@@ -69,7 +69,7 @@ flowchart LR
     direction TB
     S4A["Step 4A [M4]\n五闸/CAS 审批 · 三级压缩\n四维记忆 · SKILL/428 · MCP\nCommand↔Tool · scheduler"]
     S4B["Step 4B [V1]\nadapter-bililive\n+ plugin-audio"]
-    S4C["Step 4C [Native C++]\nnative/common\n+ audio-executor\n+ live2d-executor"]
+    S4C["Step 4C [Native C++]\nnative/common\n+ audio-executor\n(Live2D 改走 WebGL2)"]
   end
 
   S5B["Step 5B [V2]\nplugin-jukebox + plugin-tts\n(零 LLM 即可开播)"]
@@ -98,10 +98,10 @@ flowchart LR
 | **Step 3** | **M3** | Step 2 | 3（2 波） | `webui` + `webui-client` + `starter` | **IT-04（改 `database.url` WebUI WS 0 断连）** + IT-05 + E2E-01~03 |
 | **Step 4A** | **M4** | Step 3 | 4（1 波） | Agent 全能力（五闸/CAS/压缩/记忆/SKILL428/MCP）+ 双向桥 + `scheduler` | 双端 CAS 单胜出 + 100 轮压缩稳态 + MCP 无损原子交换 + IT-03 |
 | **Step 4B** | **V1** | Step 3 | 2（1 波） | `adapter-bililive`（3 表）+ `plugin-audio`（0 表） | `7007`/`7008` 精准止损 + 双总线闪避 + 30Hz 电平内存扇出 |
-| **Step 4C** | **Native** | Step 0（可与 M3/V1 并行） | 2（1 波） | `native/common` + `native/audio-executor` + `native/live2d-executor` | CMake 三端构建通过；WS JSON-RPC 2.0 协议契约自测通过；0 SDK 入库 |
+| **Step 4C** | **Native** | Step 0（可与 M3/V1 并行） | 1（1 波） | `native/common` + `native/audio-executor`（支持 Media Foundation / AudioToolbox AAC/M4S；Live2D 统一采用跨平台 WebGL2） | CMake 三端构建通过；`elysia_audio_unit_tests` 与 WS JSON-RPC 2.0 协议 E2E 通过 |
 | **Step 5B** | **V2** | Step 4B + `audio-executor` | 2（1 波） | `plugin-jukebox`（5 表）+ `plugin-tts`（1 表） | 零 LLM 点歌 + 多通道预合成播报；强杀执行器 5s 内自愈恢复 |
-| **Step 6** | **V3** | Step 4A + Step 5B + `live2d-executor` | 2（1 波） | `plugin-live2d`（0 表）+ `plugin-live-studio`（2 表） | 490 槽位防双触发 + 0 Token 即时规则 + OBS 令牌隔离 + QQ×B 站记忆互通 |
-| **Step 7** | **M5 → M6** | Step 4A | 10（2 波） | M5: Satori + TG/Discord/飞书 + 多 Bot 运营；M6: Subagent + 沙箱 + PG16 + MCP Apps + Supervisor/OTel | Satori 即插即用 + SQLite/PG16 双绿 + L4 72h 混沌压测通过 + `v1.0.0` |
+| **Step 6** | **V3** | Step 4A + Step 5B | 2（1 波） | 跨平台 WebGL2 `plugin-live2d`（0 表）+ `plugin-live-studio`（2 表，含 5 路 OBS Overlay） | 490 槽位防双触发 + 0 Token 即时规则 + OBS `/overlay/live2d` WebGL 渲染与令牌隔离 + QQ×B 站记忆互通 |
+| **Step 7** | **M5 → M6** | Step 4A | 10（2 波） | M5: Satori + TG/Discord/飞书 + 多 Bot 运营；M6: Subagent + 沙箱 + PG16 + MCP Apps + Supervisor/OTel | Satori 即插即用 + SQLite/PG16 双绿 + CI/Nightly L4 混沌全绿 + `v1.0.0` |
 
 ---
 
@@ -412,7 +412,7 @@ pnpm.cmd run test; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 pnpm.cmd run build
 ```
 
-- **止步门禁（M2 Exit Gate）**：① `@elysia-ai/agent` 独立无头测试通过（红线 4）；② Filter AST / Permissions / Tokenizer / TurnMachine / Recovery / Projection 六大核心引擎单测全绿且覆盖率 ≥ 90%；③ IT-01、IT-02 与崩溃恢复闭环全绿；④ 真机或本地 Mock OneBot 11 联调跑通 `/help`（P99 `< 20ms`）+ `@Bot` 旁听带工具分段回复。
+- **止步门禁（M2 Exit Gate）**：① `@elysia-ai/agent` 独立无头测试通过（红线 4）；② Filter AST / Permissions / Tokenizer / TurnMachine / Recovery / Projection 六大核心引擎单测全绿，且 `vitest.config.ts` 中 `filters`、`permissions`、`turn-machine`、`agent/tools`、`recovery`、`projection` 全部锁定 lines/statements/functions **≥ 90%**（branches ≥ 80%）；③ IT-01、IT-02 与崩溃恢复闭环全绿；④ 本地 Mock / 真机 OneBot 11 联调跑通指令快路径 + `@Bot` 旁听带工具分段回复。
 
 ---
 
@@ -465,12 +465,11 @@ pnpm.cmd run test:e2e
 | **W4B-1** (`adapter-bililive`) | `plugins/adapter-bililive/{package.json,tsconfig.json,src/{config.ts,packet.ts,open-client.ts,web-client.ts,echo-guard.ts,gift-combo.ts,migrations.ts,bot.ts,service.ts,index.ts}}` | `ctx.bililive`（`inject: ['protocol', 'identity', 'db']`）；`open`/`hybrid`/`web` 判别联合配置；`zlib`/`brotli` 二进制帧解包；价格统一整数 `priceFen`；`trackGiftCombo` 连击聚合；三层防回声；`7007`/`7008`/`8002` 精确分类止损与 `ctx.effect` LIFO 调 `appEnd`；协议事件统一 `platform='bililive'`、身份按 `bililive-open`/`bililive` 凭据域调 `ctx.identity.resolveOrCreateAccount`；`plugin:bililive` 3 张表（`bililive__sessions`/`viewer_stats`/`event_log`）+ 2s 节流批量落库 | `plugins/adapter-bililive/test/{packet-combo.test.ts,echo-guard.test.ts,error-codes.test.ts,migrations.test.ts}` |
 | **W4B-2** (`plugin-audio`) | `plugins/plugin-audio/{package.json,tsconfig.json,src/{config.ts,rpc-client.ts,process-manager.ts,ducking.ts,service.ts,index.ts}}` | `ctx.audio`（`inject: ['config']`，**0 张表**）；`managed`/`attach` 执行器托管与 5s→60s 指数重拉；WS JSON-RPC 2.0 + Bearer 鉴权 + `system.hello`/30s `system.ping`；`music`/`voice` 双总线完全隔离；Auto-Ducking 平滑闪避与手动调音量联动；30Hz 电平 `subscribeLevels` 内存扇出 + `ctx.webui.broadcastVolatile('audio.levels', ...)` | `plugins/plugin-audio/test/{ducking.test.ts,rpc-client.test.ts,audio-service.test.ts}`（Mock WS 执行器全链路验证） |
 
-#### 轨道 4C [Native C++] · 跨平台 C++20 无状态原生执行器（2 个 Worker 并行，与 TS 仓独立构建）
+#### 轨道 4C [Native C++] · 跨平台 C++20 无状态原生音频执行器（与 TS 仓独立构建）
 
 | Unit ID | 目录与文件所有权 | 核心交付契约 | 必写测试与构建验证 |
 |---|---|---|---|
-| **W4C-1** (`native-audio`) | `native/CMakeLists.txt`、`native/common/**`、`native/audio-executor/**` | 共享 `127.0.0.1` WS JSON-RPC 2.0 + Bearer 令牌鉴权基座；无窗口 `elysia-audio-executor`（默认 `:19277`），基于 `miniaudio` 实现 `music`/`voice` 双总线播放/暂停/跳转/音量、30Hz RMS/Peak 电平通知、WASAPI/CoreAudio/PulseAudio 设备枚举与热切换 | `cmake --build` 编译通过；`native/audio-executor/tests/` 协议握手/鉴权拒连/双总线隔离集成验证 |
-| **W4C-2** (`native-live2d`) | `native/live2d-executor/**` | 无状态透明渲染执行器 `elysia-live2d-executor`（默认 `:19276`）；构建期通过 `CUBISM_SDK_PATH` 注入 Cubism Native SDK（**严禁将 SDK 源码或二进制提交入库**）；D3D11/Metal/OpenGL 3.3 渲染与点击穿透；路径防逃逸与模型资源尺寸硬上限校验；`system.hello` 能力协商 | `cmake --build`（含无 SDK 桩测试模式）通过；CI 校验仓库 0 Cubism 专有文件残留 |
+| **W4C-1** (`native-audio`) | `native/CMakeLists.txt`、`native/common/**`、`native/audio-executor/**` | 共享 `127.0.0.1` WS JSON-RPC 2.0 + Bearer 令牌鉴权基座；无窗口 `elysia-audio-executor`（默认 `:19277`），基于 `miniaudio` + `stb_vorbis` + Windows Media Foundation / macOS AudioToolbox 原生 AAC/M4S 解码实现 `music`/`voice` 双总线播放/暂停/跳转/音量、30Hz RMS/Peak 电平通知、单调 `playbackId` 隔离与 WASAPI/CoreAudio/PulseAudio 设备枚举（Live2D 已在第二轮审计演进中退役 C++ 执行器，统一采用跨平台 WebGL2 渲染） | `node scripts/test-native.mjs` 异地 CMake Release 编译通过；CTest `elysia_audio_unit_tests` 与 `audio-executor` WS 协议 E2E 全绿 |
 
 #### Step 4 验收命令与止步门禁
 
@@ -502,14 +501,14 @@ pnpm.cmd run build
 
 ---
 
-### Step 6 [V3] · 桌面 Live2D 与 AI Vtuber 工作站合流
+### Step 6 [V3] · 跨平台 WebGL2 Live2D 与 AI Vtuber 工作站合流
 
-> **设计依据**：[63-Live2D 插件](../60-vtuber-plugins/63-plugin-live2d.md)、[66-导播台与 OBS](../60-vtuber-plugins/66-plugin-live-studio.md)。**前置依赖：Step 4A [M4] + Step 5B [V2] + `live2d-executor`**。
+> **设计依据**：[63-Live2D 插件](../60-vtuber-plugins/63-plugin-live2d.md)、[66-导播台与 OBS](../60-vtuber-plugins/66-plugin-live-studio.md)。**前置依赖：Step 4A [M4] + Step 5B [V2]**（Live2D 已全面迁移至浏览器 / OBS WebGL2 渲染，不再依赖 C++ 执行器）。
 
 | Unit ID | 包与文件所有权 | 核心导出与实现契约 | 必写测试 |
 |---|---|---|---|
-| **W6-1** (`plugin-live2d`) | `plugins/plugin-live2d/{package.json,tsconfig.json,src/{config.ts,model-validator.ts,rpc-client.ts,lip-sync.ts,addons/*,service.ts,index.ts}}` | `ctx.live2d`（`inject: ['config']`，**0 张表**）；模型包 `realpath` 防逃逸与硬资源上限校验（`model3 <= 1MiB`、`.moc3 <= 128MiB`、纹理 ≤ 16 等）及两级错误分级；子插件隔离按需挂载 `audio`（30Hz 口型同步）、`commands`、`agent`（`live2d.*` 工具）、`webui`；窗口拖动 L0 静默写回且禁止回传防回声 | `plugins/plugin-live2d/test/{model-validator.test.ts,lip-sync-echo.test.ts}` |
-| **W6-2** (`plugin-live-studio`) | `plugins/plugin-live-studio/{package.json,tsconfig.json,src/{config.ts,instant-rules.ts,adaptive-batcher.ts,tri-channel.ts,overlay-server.ts,migrations.ts,ui/*,service.ts,index.ts}}` + `tests/integration/v3-vtuber-convergence.test.ts` | `ctx.liveStudio`（`inject: ['runtime', 'db']`，其余全部子插件/可选软探测）；**`490` 槽位（`MiddlewareOrder.FUSION - 10`）单点接管 `platform='bililive'` 非指令弹幕并 `return handled()` 彻底阻断与 `ctx.fusion` 双触发**；零 Token `InstantRuleEngine`（含全局/单人冷却）；高密度 `AdaptiveBatcher` + `live.stay_silent` 工具；流式句级三通道表达（弹幕 + Live2D/OBS 字幕 + TTS）；`ctx.webui.registerPublicApp('/overlay', ...)` 4 路只读令牌 OBS 叠加层（`allowedViews` 裁剪、禁管理 Cookie）；5 大无卡片 Studio 工作区 Slot；`plugin:live_studio` 2 张表迁移 | `plugins/plugin-live-studio/test/{instant-rules.test.ts,batcher-and-routing.test.ts,overlay-auth.test.ts}` + `tests/integration/v3-vtuber-convergence.test.ts` |
+| **W6-1** (`plugin-live2d`) | `plugins/plugin-live2d/{package.json,tsconfig.json,src/{config.ts,model-validator.ts,webgl-hub.ts,webgl-renderer-assets.ts,lip-sync.ts,addons/*,service.ts,index.ts}}` | `ctx.live2d`（`inject: ['config']`，**0 张表**）；基于 `fstat` 同句柄限域的模型包防逃逸与硬资源上限校验及两级错误分级；内置跨平台 WebGL2 渲染中心（`Live2dWebglHub`：`/public/plugin-live2d` + 独立回环回退服务 + `serveWebglAsset` 供 `/overlay/live2d` 复用；有 `sdkDir/live2dcubismcore.min.js` 时报 `webgl-cubism`，否则诚实报 `webgl-preview`）；子插件隔离按需挂载 `audio`（30Hz 口型同步）、`commands`（`admin`）、`agent`（`live2d:read` / `live2d:express` 默认 `member`）、`webui` | `plugins/plugin-live2d/test/{model-validator.test.ts,lip-sync-echo.test.ts,webgl-hub.test.ts}` |
+| **W6-2** (`plugin-live-studio`) | `plugins/plugin-live-studio/{package.json,tsconfig.json,src/{config.ts,instant-rules.ts,adaptive-batcher.ts,tri-channel.ts,overlay-server.ts,migrations.ts,ui/*,service.ts,index.ts}}` + `tests/integration/v3-vtuber-convergence.test.ts` | `ctx.liveStudio`（`inject: ['runtime', 'db']`，其余全部子插件/可选软探测）；**`490` 槽位（`MiddlewareOrder.FUSION - 10`）单点接管 `platform='bililive'` 非指令弹幕并 `return handled()` 彻底阻断与 `ctx.fusion` 双触发**；零 Token `InstantRuleEngine`（含全局/单人冷却）；高密度 `AdaptiveBatcher` + `live.stay_silent` 工具；流式句级三通道表达（弹幕 + Live2D/OBS 字幕 + 房间级隔离 TTS）；`ctx.webui.registerPublicApp('/overlay', ...)` 5 路只读令牌 OBS 叠加层（含 `/overlay/live2d` WebGL 视图 + 过期令牌周期清扫 WS `4001`/SSE `revoked`）；5 大无卡片 Studio 工作区与严格 `MessagePort` 门禁 `bridge.js`；`plugin:live_studio` 2 张表迁移 | `plugins/plugin-live-studio/test/{instant-rules.test.ts,batcher-and-routing.test.ts,overlay-auth.test.ts,adversarial-hardening.test.ts}` + `tests/integration/v3-vtuber-convergence.test.ts` |
 
 #### Step 6 [V3] 验收命令与止步门禁
 
@@ -554,7 +553,7 @@ pnpm.cmd run test:e2e; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 node scripts/docs-check.mjs --strict-modules
 ```
 
-- **止步门禁（v1.0.0 Release Gate）**：G1–G6 全部绿灯；SQLite 与 PostgreSQL 16 双库契约全绿；L4 混沌压测（高并发 WAL 0 未捕获 `SQLITE_BUSY`、100% `AbortSignal` `< 1s` 收敛、`SIGKILL` 500ms 内恢复、长跑 72h 内存/Fiber 无泄漏）通过；第三方示例插件仅凭公开 `"exports"` 与 `"elysia"` 清单独立构建、热重载与挂载 WebUI Slot。
+- **止步门禁（v1.0.0 Release Gate）**：G1–G6 与 `check:capabilities` 全部绿灯；SQLite 与 PostgreSQL 16 双库契约全绿；CI/Nightly L4 混沌套件（`burst-soak` WAL 0 未捕获 `SQLITE_BUSY` + P99/RSS 断言、`abort-storm` 含 L1 热卸载 `< 1s` 收敛、`sigkill-recovery` 500ms 内恢复）全绿，正式发版前于预发环境完成人工长周期浸泡复验；`apps/starter` 与全部 L6 插件仅凭公开 `"exports"` 与 `"elysia"` 清单通过 `verify-exports` 与 `check:deps` 独立构建、热重载与挂载 WebUI Slot / MCP App。
 
 ---
 

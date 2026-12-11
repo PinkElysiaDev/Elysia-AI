@@ -1,16 +1,16 @@
-# 63 · Live2D 模型渲染与互动插件（`@elysia-ai/plugin-live2d`）
+# 63 · 跨平台 WebGL2 Live2D 模型渲染与互动插件（`@elysia-ai/plugin-live2d`）
 
-> **所属层**：L6 官方插件（桌面虚拟形象）｜**npm 包**：`@elysia-ai/plugin-live2d`（`plugins/plugin-live2d/`）｜**暴露服务键**：`ctx.live2d`｜**配套原生执行器**：`native/live2d-executor/`（`elysia-live2d-executor`）
+> **所属层**：L6 官方插件（跨平台虚拟形象）｜**npm 包**：`@elysia-ai/plugin-live2d`（`plugins/plugin-live2d/`）｜**暴露服务键**：`ctx.live2d`｜**渲染架构**：纯跨平台 WebGL2（零 C++ 原生图形执行器，支持浏览器与 OBS `/overlay/live2d`）
 
 ---
 
 ## 一、一句话职责与通俗类比
 
-**一句话职责**：托管 C++20 Live2D 原生执行器进程（`elysia-live2d-executor`：Windows 已落地 **DirectComposition / D3D11 无边框透明置顶窗口壳**，提供 **`--headless` 诚实无头模式**，支持本地构建期可选 **`-DCUBISM_SDK_PATH`** 注入 Cubism Native SDK，仓库零专有 SDK 提交），将模型加载、不可信模型资源防逃逸校验、表情/动作/换装控制、舞台物理参数、窗口透明置顶/点击穿透与拖窗写回以及 **音频驱动口型同步（Lip-Sync）** 封装为可热插拔的 `ctx.live2d` 服务，并按需向 `ctx.commands` 和 `ctx.agent` 暴露标准动作/表情工具。
+**一句话职责**：彻底退役早期仅覆盖 Win32 的 C++ 渲染壳，由内置 **`Live2dWebglHub`** 提供**全平台（Windows / macOS / Linux）一致的 WebGL2 Live2D 渲染宿主**——支持挂载至控制平面公开端点 `/public/plugin-live2d`、无 WebUI 时的独立本地回环 HTTP/WS 回退服务，以及无缝接入 `plugin-live-studio` 的 OBS Browser Source 视图 **`/overlay/live2d`**；同时负责不可信第三方 `.model3.json` 模型包的 **`fstat` 同句柄防逃逸校验**、表情/动作/换装控制、舞台物理与缩放参数、**30Hz 音频驱动口型同步（Lip-Sync）**，并按需向 `ctx.commands`（`admin`）与 `ctx.agent`（`live2d:read` / `live2d:express` 默认 `member`）暴露标准互动能力。
 
-**通俗类比**：把它想象成**虚拟主播的“人偶操纵师 + 舞台灯光师”**：
-- `native/live2d-executor` 是**舞台上的提线人偶和渲染幕布**——只管把每一帧漂亮地画在透明窗口上给 OBS 捕获，不操心业务规则；
-- `@elysia-ai/plugin-live2d` 是**后台提线师**——检查新导入的模型包安不安全、听到语音音量就实时牵动嘴唇开合、收到 AI 大脑发来的“开心/脸红/挥手”指令就立刻切换对应表情与动作。
+**通俗类比**：把它想象成**自带跨平台 WebGL 舞台幕布的“人偶操纵师”**：
+- **WebGL2 舞台幕布（浏览器 / OBS Browser Source）** 负责把模型、透明背景、实时口型与轻量字幕直接画在 OBS 或任意平台浏览器里，**零 C++ 编译、零平台显卡 API 碎片化**；
+- **`@elysia-ai/plugin-live2d`（`ctx.live2d`）** 则是后台提线师——先用严格的文件句柄安检筛查新导入的模型包防止软链接越界，再监听 `ctx.audio` 的 30Hz 语音电平平滑驱动口型开合，收到 AI 大脑发来的情绪/表情/动作指令时实时推送给全部已连接的舞台视口。
 
 ---
 
@@ -19,49 +19,48 @@
 | 维度 | 规范定义 |
 |---|---|
 | **npm 包与路径** | `@elysia-ai/plugin-live2d`（`plugins/plugin-live2d/`，L6） |
-| **原生执行器路径** | `native/live2d-executor/`（Windows 内置 DirectComposition/D3D11 无边框透明窗口壳 + 跨平台 `--headless` 诚实无头桩后端；可选通过本地构建参数 `-DCUBISM_SDK_PATH` 或环境变量 `CUBISM_SDK_PATH` 启用 Cubism Native SDK，**严禁将任何专有 SDK 源码或二进制入库**） |
+| **渲染与托管载体** | 零 C++ 图形执行器；内置 `Live2dWebglHub`（`src/webgl-hub.ts`、`src/webgl-renderer-assets.ts`），优先经 `ctx.webui.registerPublicApp('/public/plugin-live2d', ...)` 挂载，未装 WebUI 时可选启动独立 `127.0.0.1:<port>` 回环服务，同时向 `plugin-live-studio` 暴露 `serveWebglAsset(routePath)` 接缝供 OBS `/overlay/live2d` 令牌受控复用 |
+| **可选 Cubism WebGL SDK** | 用户可按需将官方 `live2dcubismcore.min.js` 放入本地 `sdkDir`（默认 `data/live2d_sdk/`）；**仓库严禁提交任何专有 Cubism SDK 源码或二进制** |
 | **对外服务键** | `ctx.live2d`（`Live2dService`） |
-| **强依赖（`inject`）** | `['config'] as const`（独立可用，不绑死 B 站或 LLM） |
-| **可选软探测（子插件隔离）** | `audio`（订阅 30Hz `voice` 电平驱动口型同步）、`commands`（注册 `/表情`、`/动作`、`/换装` 管理员指令）、`agent`（注册 `live2d.*` Agent 表达工具）、`webui`（挂载模型/舞台/窗口控制 RPC 与预览 Slot） |
-| **数据库表** | **0 张表**（模型目录、当前模型路径、表情映射 `emotionMap`、舞台与窗口参数统一存于 `elysia.config.json`） |
+| **强依赖（`inject`）** | `['config'] as const`（独立可用，不绑死 B 站、数据库或 LLM） |
+| **可选软探测（子插件隔离）** | `audio`（订阅 30Hz `voice` 电平驱动口型同步）、`commands`（注册 `/表情`、`/动作`、`/换装` 等 **`admin`** 级管理指令）、`agent`（注册 `live2d.get_status` [`live2d:read`, `member`] 与 `live2d.express` [`live2d:express`, `member`] 工具）、`webui`（挂载 `/public/plugin-live2d` 与控制面 RPC） |
+| **数据库表** | **0 张表**（模型目录、当前模型路径、表情映射 `emotionMap`、舞台与视口参数统一存于 `elysia.config.json`） |
 
 ---
 
-## 三、核心机制：执行器协议、模型安全校验与音频口型联动
+## 三、核心机制：WebGL2 舞台协议、`fstat` 防逃逸校验与诚实渲染能力
 
-### 3.1 执行器 RPC 方法与双向防回声同步
+### 3.1 `Live2dWebglHub` 公开端点与实时推流契约
 
-执行器监听 `127.0.0.1:19276`（WS JSON-RPC 2.0 + Bearer 令牌；托管模式经子进程环境变量 **`ELYSIA_LIVE2D_TOKEN`** 传递令牌而非命令行参数，同时检测目标端口防陌生进程劫持并支持 `--models-dir` / `--bg-dir` / `--headless`），全部触碰图形设备与模型的 RPC 由 IPC 线程投递到主渲染线程执行（单次超时 5s）：
+`Live2dWebglHub` 统一托管前端 WebGL2 渲染页、受控静态模型/背景/SDK 资产以及实时状态推送通道（严格执行编码路径穿越拦截 `..` / `..%2f` / `..%5c`、恒定时间只读令牌校验及只读上下文隔离）：
 
-| 类别 | Method | 参数与语义 |
-|---|---|---|
-| **模型控制** | `live2d.load` / `live2d.status` / `live2d.list` | 加载白名单目录下的 `.model3.json`，返回 `{ ok, live2d, diagnostics[] }` |
-| **扩展资源** | `live2d.loadExtra` | 注入 `model3.json` 未显式声明的额外表情/动作 JSON（相对模型目录安全解析） |
-| **形象表达** | `live2d.expression` / `live2d.resetExpression` / `live2d.motion` | 切换表情（含换装表情）与播放动作（`name` 优先，兼容 `group/index`） |
-| **实时口型** | `live2d.lipSync` | 轻量单向通知 `{ mouthOpenY: 0..1 }`，由插件订阅 `ctx.audio.subscribeLevels` 经平滑滤波后下发 |
-| **舞台与窗口** | `live2d.transform` / `live2d.setStage` / `window.apply` / `live2d.lock` | 缩放位移、风力/重力/物理速率/背景模式、透明/置顶/点击穿透与锁定 |
-| **字幕与环境** | `display.show` / `live2d.setEnv` | 在模型窗口叠加轻量字幕，注入 `webuiUrl` 与舞台背景图白名单目录 `data/live2d_bg/` |
-| **回传通知** | `live2d.stageChanged` / `window.moved` / `executor.error` | 用户拖动窗口或编辑悬浮面板时回传插件，插件以 L0 静默写回配置且**禁止再下发回执行器**防回声 |
+| 端点 / 通道 | 作用与安全边界 |
+|---|---|
+| `GET /public/plugin-live2d/` | WebGL2 Live2D 舞台渲染页（透明背景，支持 `?embed=1` 嵌入模式与 OBS Browser Source 捕获；CSP 明确放行 `script-src 'self' 'wasm-unsafe-eval'` 供可选 Cubism WASM 运行） |
+| `GET /public/plugin-live2d/renderer.js` | 同源无内联 WebGL2 渲染脚本（缓冲早期 `lipSync` / `display` 帧直至场景就绪） |
+| `GET /public/plugin-live2d/assets/*` | 经白名单与 `realpath` / `fstat` 严格限域的当前模型贴图、`.model3.json`、`.moc3` 与舞台背景图只读流式分发 |
+| `GET /public/plugin-live2d/sdk/live2dcubismcore.min.js` | 仅当本地 `sdkDir/live2dcubismcore.min.js` 存在时提供只读访问，缺失时返回 `404` 并由客户端自动运行 `webgl-preview` |
+| `WS /public/plugin-live2d/ws` & `GET /public/plugin-live2d/events` | 实时状态推流（首帧下发完整快照 `live2d.snapshot`，增量推送 `live2d.expression`、`live2d.motion`、`live2d.lipSync`、`live2d.stage`、`live2d.transform`、`live2d.display`）；客户端窗口几何/拖拽回传经防回声守卫静默写回 L0 配置 |
+| `ctx.live2d.serveWebglAsset(routePath)` | 面向 `plugin-live-studio` 的内部资产复用接缝，使 OBS `/overlay/live2d` 能在自身只读令牌与 `allowedViews` 门禁之后安全复用同一套 WebGL2 脚本与受控模型/SDK 文件 |
 
-### 3.2 不可信第三方模型资源安全校验
+### 3.2 不可信第三方模型资源安全校验（`fstat` 同句柄防 TOCTOU）
 
-第三方 Live2D 模型包往往存在路径穿越、恶意巨型纹理或畸形 JSON，插件与执行器联合实施纵深校验：
+第三方 Live2D 模型包往往存在路径穿越、符号链接替换（TOCTOU）或恶意巨型纹理，`src/model-validator.ts` 实施纵深校验：
 
-1. **路径防逃逸**：所有模型主路径必须位于配置的 `modelsDir`（默认 `data/models/`）内；`model3.json` 内所有引用文件拒绝 `..`、UNC/盘符绝对路径，经 `realpath` 解析后必须严格落在模型根目录内（防软链接逃逸）；
+1. **同句柄 `fstat` 限域防逃逸**：所有模型主路径必须位于 `modelsDir`（默认 `data/models/`）内；`model3.json` 内所有引用文件拒绝 `..`、编码穿越段及 UNC/盘符绝对路径；校验期间先以只读文件描述符打开目标文件并结合 `realpath` 与 `handle.stat()`（`fstat`）在同一打开句柄上核验文件类型（拒绝目录/管道/设备）与字节大小，防止校验后、读取前的符号链接替换竞态；
 2. **硬资源上限**：`model3.json <= 1 MiB`、`.moc3 <= 128 MiB`、纹理数量 `<= 16`、单张纹理 `<= 64 MiB` 且单边 `<= 8192px`、总像素 `<= 6400 万`、动作 `<= 256`、表情 `<= 128`、目录扫描深度 `<= 16`；
 3. **两级错误分级**：
-   - **致命错误**（清单/`.moc3`/主纹理损坏或越界）：拒绝加载并返回结构化错误；
+   - **致命错误**（清单/`.moc3`/主纹理损坏、越界或超限）：拒绝加载并返回结构化错误；
    - **可容忍诊断**（个别动作/表情/HitArea 缺失）：允许模型正常渲染，并在 `diagnostics[]` 中回报给 WebUI 展示修复提示。
 
-### 3.3 当前真实渲染实现与跨平台能力矩阵
+### 3.3 诚实 WebGL2 渲染能力矩阵（`Live2dRenderBackend`）
 
-`native/live2d-executor` 坚持**诚实能力声明**——`system.hello` 按实际编译与启动模式如实返回 `backend` 与 `features[]`，绝不虚标未实现的图形管线：
+`ctx.live2d.getStatus()` 坚持**诚实能力声明**——依据用户是否在 `sdkDir` 放置了 `live2dcubismcore.min.js` 如实返回 `backend` 与 `features[]`，绝不虚标未安装的 Cubism 骨骼变形管线：
 
-| 平台 / 模式 | 当前真实实现状态 | 窗口与渲染行为 | `system.hello` 能力回报 |
+| 渲染模式（`Live2dRenderBackend`） | 触发条件 | 实际渲染与交互行为 | `getStatus()` 能力回报 |
 |---|---|---|---|
-| **Windows（默认桌面模式）** | **已落地**（`win32_d3d11_render_backend.cpp`） | Win32 + `WS_EX_NOREDIRECTIONBITMAP` + **DirectComposition / D3D11** 无边框透明置顶窗口壳，支持透明/纯色预乘清屏帧、置顶、点击穿透（`WS_EX_TRANSPARENT`）、实时 FPS 测量及用户拖窗 `window.moved` 双向回传 | `backend: "d3d11-win32"`，`features: ["transparent", "always-on-top", "click-through", "position", "lip-sync", "stage", "subtitle"]` |
-| **Windows + `-DCUBISM_SDK_PATH`** | **构建期可选钩子**（仓库零专有 SDK 提交） | 本地提供 Live2D Cubism Native SDK（含 `Core/include` 与 `Framework/src`）时以 `ELYSIA_HAS_CUBISM_SDK=1` 接入 Cubism 渲染调用点；未提供 SDK 时窗口壳与全部 RPC/校验/口型状态机照常运行 | `backend: "d3d11-cubism"`，额外追加 `"cubism-sdk"` 能力标识 |
-| **`--headless` 模式 / macOS & Linux** | **已落地诚实无头桩**（`stub_render_backend.cpp`） | 无窗口无头运行，完整执行 `.model3.json` 安全防逃逸校验、表情/动作/舞台/口型状态机与全部 WS JSON-RPC 2.0 协议（用于无桌面服务器、CI 与 E2E 测试）；macOS Metal / Linux OpenGL 3.3 桌面窗口作为后续跨端扩展预留 | `backend: "stub-headless"`，`features: ["headless-stub"]`（前端据此诚实展示无头模式提示，不伪装 GPU 渲染） |
+| **`webgl-cubism`** | 用户本地 `sdkDir/live2dcubismcore.min.js` 存在且可读 | 加载官方 Cubism WebGL2 WASM 核心，执行完整 `.moc3` 骨骼/物理/网格变形、表情混合、动作回放、30Hz 口型 `ParamMouthOpenY` 与透明背景字幕叠加 | `backend: "webgl-cubism"`，`features: ["webgl2", "cubism-sdk", "transparent", "lip-sync", "stage", "subtitle", "obs-overlay"]` |
+| **`webgl-preview`** | 未安装专有 Cubism Core JS（开箱默认） | 使用内置 WebGL2 渲染器呈现校验后的模型主贴图、舞台背景/缩放变换、30Hz 实时口型开合指示仪与同步字幕叠加，全部控制面 RPC / 表情状态机 / OBS `/overlay/live2d` 均 100% 正常工作 | `backend: "webgl-preview"`，`features: ["webgl2", "preview-fallback", "transparent", "lip-sync", "stage", "subtitle", "obs-overlay"]` |
 
 ---
 
@@ -71,28 +70,37 @@
 import { z } from 'zod'
 import { Context, Service, definePlugin } from '@elysia-ai/kernel'
 
+export const Live2dRenderBackend = {
+  WEBGL_CUBISM: 'webgl-cubism',
+  WEBGL_PREVIEW: 'webgl-preview',
+} as const
+
+export type Live2dRenderBackend = (typeof Live2dRenderBackend)[keyof typeof Live2dRenderBackend]
+
 export const Live2dStageConfig = z.object({
-  windX: z.number().default(0),
-  windY: z.number().default(0),
-  gravityX: z.number().default(0),
-  gravityY: z.number().default(-1),
-  physicsSpeed: z.number().min(0.1).max(3).default(1),
+  windX: z.number().finite().default(0),
+  windY: z.number().finite().default(0),
+  gravityX: z.number().finite().default(0),
+  gravityY: z.number().finite().default(-1),
+  physicsSpeed: z.number().finite().min(0.1).max(3).default(1),
   bgMode: z.enum(['transparent', 'color', 'image']).default('transparent'),
   bgColor: z.string().regex(/^#[0-9a-fA-F]{6}$/).default('#000000'),
-  bgAlpha: z.number().min(0).max(1).default(0),
+  bgAlpha: z.number().finite().min(0).max(1).default(0),
   bgImage: z.string().default(''),
   fpsOverlay: z.boolean().default(false),
 })
 
 export const Live2dPluginConfig = z.object({
-  mode: z.enum(['managed', 'attach']).default('managed'),
-  executablePath: z.string().default(''),
-  port: z.number().int().min(1024).max(65535).default(19276),
+  host: z.string().default('127.0.0.1'),
+  port: z.union([z.literal(0), z.number().int().min(1024).max(65535)]).default(19276),
+  standaloneEnabled: z.boolean().default(true),
   token: z.string().optional().meta({ secret: true }),
   modelsDir: z.string().default('data/models'),
+  stageBackgroundDir: z.string().default('data/live2d_bg'),
+  sdkDir: z.string().default('data/live2d_sdk'),
   activeModelPath: z.string().default(''),
   lipSyncEnabled: z.boolean().default(true),
-  lipSyncGain: z.number().min(0.2).max(4).default(1.8),
+  lipSyncGain: z.number().finite().min(0.2).max(4).default(1.8),
   /** 语义情绪 → 模型表情/动作映射表（供 Agent 与即时规则复用） */
   emotionMap: z.record(
     z.string(),
@@ -108,6 +116,7 @@ export const Live2dPluginConfig = z.object({
       height: z.number().int().min(200).max(2160).default(960),
       transparent: z.boolean().default(true),
       alwaysOnTop: z.boolean().default(true),
+      clickThrough: z.boolean().default(false),
       locked: z.boolean().default(false),
     })
     .prefault({}),
@@ -117,6 +126,7 @@ export type Live2dPluginConfig = z.infer<typeof Live2dPluginConfig>
 
 export interface Live2dModelSnapshot {
   readonly loaded: boolean
+  readonly backend: Live2dRenderBackend
   readonly path: string
   readonly expressions: readonly string[]
   readonly motions: readonly string[]
@@ -139,6 +149,8 @@ export interface Live2dServiceApi {
   showDisplay(payload: { readonly text: string; readonly style?: string; readonly emotion?: string; readonly durationMs?: number }): Promise<void>
   setLocked(locked: boolean): Promise<void>
   applyStage(patch: Partial<z.infer<typeof Live2dStageConfig>>): Promise<void>
+  /** 供 OBS /overlay/live2d 令牌受控复用的只读 WebGL 静态资源与模型/SDK 资产读取接缝 */
+  serveWebglAsset?(routePath: string): Promise<Response | null>
 }
 
 declare module '@elysia-ai/kernel' {
@@ -147,7 +159,7 @@ declare module '@elysia-ai/kernel' {
   }
 }
 
-/** 可选子插件：仅当 ctx.agent 上线时自动挂载 Live2D 表达工具，严格对齐 433 ToolEntry 契约 */
+/** 可选子插件：仅当 ctx.agent 上线时自动挂载 Live2D 表达工具（live2d:read / live2d:express 默认 member 档位） */
 const Live2dAgentToolsAddon = definePlugin({
   name: 'plugin-live2d:agent-tools',
   inject: ['live2d', 'agent'] as const,
@@ -185,7 +197,7 @@ export class Live2dService extends Service implements Live2dServiceApi {
   static readonly Config = Live2dPluginConfig
 
   #config: Live2dPluginConfig
-  #connected = false
+  #connected = true
 
   constructor(ctx: Context, config: Live2dPluginConfig) {
     super(ctx, Live2dService.provide)
@@ -208,18 +220,19 @@ export class Live2dService extends Service implements Live2dServiceApi {
   getStatus(): Live2dModelSnapshot {
     return {
       loaded: false,
+      backend: Live2dRenderBackend.WEBGL_PREVIEW,
       path: this.#config.activeModelPath,
       expressions: [],
       motions: [],
       currentExpression: null,
       fps: 0,
-      features: [],
+      features: ['webgl2', 'preview-fallback'],
       diagnostics: [],
     }
   }
 
   async loadModel(_relativePath: string): Promise<{ readonly ok: boolean; readonly diagnostics: readonly string[]; readonly error?: string }> {
-    return { ok: false, diagnostics: [], error: 'executor-offline' }
+    return { ok: false, diagnostics: [], error: 'model-not-found' }
   }
 
   async reloadModel(): Promise<void> {}
@@ -236,8 +249,9 @@ export class Live2dService extends Service implements Live2dServiceApi {
 
 ---
 
-## 五、重同步与验收场景
+## 五、能力档位、重同步与验收场景
 
-1. **执行器重启全量重同步**：执行器断开重连后，插件按固定顺序下发 `live2d.setEnv` → `live2d.load` → `live2d.loadExtra` → `live2d.transform` → `live2d.setStage` → `window.apply`，确保画面瞬时恢复；
-2. **模型目录逃逸拦截**：构造包含 `../../etc/passwd` 或符号链接指向目录外的 `.model3.json`，`loadModel` 必须直接拒绝并记安全告警；
-3. **可选依赖解耦验收**：不启用 `plugin-audio` 和 `agent` 时，`plugin-live2d` 独立启动渲染并接受 WebUI 表情/动作调试；动态启用 `plugin-audio` 后自动开始口型同步，停用 `plugin-audio` 后零报错退回静音闭嘴态。
+1. **权限档位矩阵（对齐 `check:capabilities`）**：AI 工具 `live2d.get_status`（`live2d:read`）与 `live2d.express`（`live2d:express`）默认归属 **`member`** 档位，允许普通对话与直播认知安全驱动形象表达；聊天管理指令（`/表情`、`/动作`、`/换装`）与模型加载/舞台写操作 RPC 均锁定 **`admin` / `owner`** 档位；
+2. **浏览器 / OBS 断线重连瞬时同步**：任意 WebGL2 舞台视口（`/public/plugin-live2d`、独立回环端或 OBS `/overlay/live2d`）建立 WS/SSE 连接后首帧立刻获得完整 `live2d.snapshot`（当前模型、表情、变换、舞台与字幕），无需手动重启即可无缝恢复；
+3. **模型目录逃逸与 `fstat` TOCTOU 拦截**：构造包含 `../../etc/passwd`、`..%2f` 或符号链接指向 `modelsDir` 外的 `.model3.json`，`loadModel` 与静态资产端点均直接拒绝并记安全告警；
+4. **跨平台真机浏览器验收（Playwright E2E-06）**：在真实无头 Chromium 中挂载模型并通过 OBS `/overlay/live2d` 验证 WebGL2 Canvas 渲染、85% 口型同步实时推送与字幕展示，零页面异常、零 C++ 图形依赖。

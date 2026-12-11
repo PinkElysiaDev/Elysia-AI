@@ -1,6 +1,6 @@
 # 权威事件登记表与洋葱管线约定
 
-> 本文档定义 Elysia-AI 的事件派发语义、全仓 **23 个权威核心事件**的精确契约、`Context.filter` 会话过滤焊接边界，以及 Bot 入站中间件和 Agent 五闸洋葱管线的工程规则。
+> 本文档定义 Elysia-AI 的事件派发语义、全仓 **24 个权威核心事件**的精确契约、`Context.filter` 会话过滤焊接边界，以及 Bot 入站中间件和 Agent 五闸洋葱管线的工程规则。
 
 ---
 
@@ -75,9 +75,9 @@ for (const eventName of PROTOCOL_LIFECYCLE_EVENTS) {
 
 ---
 
-## 三、全仓权威核心事件总登记表（23 个）
+## 三、全仓权威核心事件总登记表（24 个）
 
-以下 **23 个精确字符串事件名**是全仓唯一权威约定。新增核心事件必须先在本表登记并在对应包的 `declare module '@elysia-ai/kernel'` 中补充类型定义。
+以下 **24 个精确字符串事件名**是全仓唯一权威约定。新增核心事件必须先在本表登记并在对应包的 `declare module '@elysia-ai/kernel'` 中补充类型定义（Cordis 内置生命周期元事件如 `internal/service` 属底座内部信号，不计入业务核心事件表）。
 
 ### 3.1 协议层事件（`@elysia-ai/protocol`，7 个）
 
@@ -101,7 +101,7 @@ for (const eventName of PROTOCOL_LIFECYCLE_EVENTS) {
 
 > **单一派发者防重约定**：`runtime/before-send` 与 `runtime/after-send` 虽属运行时出站契约命名空间，但全仓有且仅有一个派发点——`@elysia-ai/protocol` 的 `MessageEncoder`（由 `ctx.runtime` 透传可选 `OutboundFilterContext`，严禁 `ctx.runtime` 与 `ctx.protocol` 双重派发），确保无论走 `ctx.runtime.send` 还是 Agent 异步经 `ChannelTarget` 出站，每条消息都精确触发一次出站拦截与审计。
 
-### 3.3 Agent 层事件（`@elysia-ai/agent`，11 个）
+### 3.3 Agent 层事件（`@elysia-ai/agent`，12 个）
 
 | 精确事件名 | 派发模式 | 发布者 | 载荷类型 | 支持 `Context.filter` | 典型消费者 |
 |---|---|---|---|---|---|
@@ -113,7 +113,8 @@ for (const eventName of PROTOCOL_LIFECYCLE_EVENTS) {
 | `tools/pre-execute` | `waterfall` | `@elysia-ai/agent` | `(toolCtx: ToolExecutionContext, next)` | 否 | 参数预处理、G2 权限与安全策略守卫（`guard`）、G3 人工审批拦截 |
 | `tools/execute` | `waterfall` | `@elysia-ai/agent` | `(toolCtx: ToolExecutionContext, next)` | 否 | 沙箱包装器、超时/重试装饰、Mock 测试替身 |
 | `tools/post-execute` | `waterfall` | `@elysia-ai/agent` | `(postCtx: ToolPostExecuteContext, next)` | 否 | 工具输出脱敏、超大结果裁剪与落盘摘要、调用耗时统计 |
-| `agent/event-appended` | `emit` | `@elysia-ai/agent` | `AgentEventRecord` | 否 | `@elysia-ai/bot-agent`（StreamHub 扇出投影）、`@elysia-ai/webui`（实时轨迹流） |
+| `agent/turn-delta` | `emit` | `@elysia-ai/agent` | `AgentTurnDeltaEvent` | 否 | `@elysia-ai/bot-agent`（StreamHub IM 流式增量投影）、`@elysia-ai/webui`（经 `broadcastVolatile('agent.turnDelta', ...)` 逐 token 推送 ChatPage，零 DB 写入与零 `seq` 占用） |
+| `agent/event-appended` | `emit` | `@elysia-ai/agent` | `AgentEventRecord` | 否 | `@elysia-ai/bot-agent`（StreamHub 扇出投影）、`@elysia-ai/webui`（已落盘持久化轨迹流 `agent.stream`） |
 | `agent/approval-requested` | `emit` | `@elysia-ai/agent` | `ApprovalRequestEvent` | 否 | `@elysia-ai/bot-agent`（向聊天频道发送交互审批卡片）、`@elysia-ai/webui`（弹窗提醒） |
 | `agent/approval-resolved` | `emit` | `@elysia-ai/agent` | `ApprovalResolvedEvent` | 否 | 审批卡片状态回写（已批准/已拒绝）、安全审计日志 |
 
@@ -173,6 +174,7 @@ declare module '@elysia-ai/kernel' {
       postCtx: ToolPostExecuteContext,
       next: () => Promise<ToolExecutionResult>,
     ): Promise<ToolExecutionResult>
+    'agent/turn-delta'(event: AgentTurnDeltaEvent): void
     'agent/event-appended'(record: AgentEventRecord): void
     'agent/approval-requested'(event: ApprovalRequestEvent): void
     'agent/approval-resolved'(event: ApprovalResolvedEvent): void

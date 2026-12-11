@@ -1,6 +1,6 @@
 # 12 · Monorepo 仓库结构、文件树与依赖规则（Repo & Dependency Boundaries）
 
-> **一句话总结**：Elysia-AI 采用**克制而清晰的 pnpm 10 Monorepo**（**25 个 TypeScript Workspace 包**：9 个 `packages/` 核心包含私有测试夹具 `_test-utils` + 14 个 `plugins/` 官方 L6 插件 + 2 个 `apps/` 应用，外加 2 个可选 C++20 原生执行器 `native/`），用物理目录划分边界、用 `package.json` `exports` 封死私有路径、用 **6 条 CI 强制依赖红线**确保架构在长期迭代中永不腐化。
+> **一句话总结**：Elysia-AI 采用**克制而清晰的 pnpm 10 Monorepo**（**25 个 TypeScript Workspace 包**：9 个 `packages/` 核心包含私有测试夹具 `_test-utils` + 14 个 `plugins/` 官方 L6 插件 + 2 个 `apps/` 应用，外加 1 个可选 C++20 原生音频执行器 `native/audio-executor`），用物理目录划分边界、用 `package.json` `exports` 封死私有路径、用 **6 条 CI 强制依赖红线**确保架构在长期迭代中永不腐化。
 >
 > **生活化类比**：如果把代码仓库比作一座现代化精装大楼，**目录结构就是承重墙与功能分区图，依赖红线就是建筑消防规范**——水电井（`kernel`）、地下管网（`database`/`protocol`）、业务楼层（`runtime`/`agent`/`bot-agent`）和顶楼独立塔台（`webui`）各归其位；谁也不能私自敲墙打洞接飞线（跨包引用内部文件或反向循环依赖），消防验收脚本（CI 门禁）每天巡检，发现违建当场拒收 PR。
 
@@ -8,7 +8,7 @@
 
 ## 1. 完整 Monorepo 目录树
 
-整个仓库划分为 `packages/`（9 个核心包，含 8 个 L0–L5 核心包与 1 个私有测试夹具包 `_test-utils`）、`plugins/`（14 个官方 L6 插件）、`apps/`（2 个用户应用）、`native/`（2 个可选 C++20 原生执行器）、`tests/`（集成 / Playwright E2E / L4 混沌脚本）、`patches/`（底座最小补丁）、`scripts/`（工程与架构门禁）、`.github/workflows/`（CI 与 Nightly 流水线）与 `docs/`（设计文档）九大顶层目录。
+整个仓库划分为 `packages/`（9 个核心包，含 8 个 L0–L5 核心包与 1 个私有测试夹具包 `_test-utils`）、`plugins/`（14 个官方 L6 插件）、`apps/`（2 个用户应用）、`native/`（1 个可选 C++20 原生音频执行器）、`tests/`（集成 / Playwright E2E / L4 混沌脚本）、`patches/`（底座最小补丁）、`scripts/`（工程与架构门禁）、`.github/workflows/`（CI 与 Nightly 流水线）与 `docs/`（设计文档）九大顶层目录。
 
 ```text
 Elysia-AI/
@@ -28,9 +28,10 @@ Elysia-AI/
 ├── scripts/
 │   ├── check-deps.mjs                    # 基于 TS Compiler API AST 的 6 条红线、23 表属主与禁语法门禁
 │   ├── check-arch.mjs                    # check-deps.mjs 的 CLI 薄入口包装 (与文档命令保持兼容)
-│   ├── ensure-built.mjs                  # pretest 全新克隆/过旧 dist 自动构建守卫
+│   ├── check-capabilities.mjs            # 全仓工具/指令能力点声明与默认权限档位一致性门禁
+│   ├── ensure-built.mjs                  # pretypecheck / precheck / pretest* 自动构建守卫
 │   ├── verify-exports.mjs                # 逐包 exports 产物完整性与 webui-client 零 Node 内置模块校验
-│   ├── test-native.mjs                   # 异地 CMake Release 编译 + CTest + 双执行器 WS 协议 E2E
+│   ├── test-native.mjs                   # 异地 CMake Release 编译 + CTest + audio-executor WS 协议 E2E
 │   └── docs-check.mjs                    # 全仓 44 份文档相对链接、19 模块页与术语红线巡检
 ├── tests/                                # 跨包集成测试 (integration/)、Playwright E2E (e2e/)、L4 混沌 (chaos/)
 ├── docs/                                 # 完整架构、契约、数据、19 模块规范与直播套件文档
@@ -200,8 +201,8 @@ Elysia-AI/
 │   │       ├── main.tsx                  # React 19 入口
 │   │       ├── lib/                      # TanStack Query、Zustand 切片 Store、WS 断线续传与 401 恢复
 │   │       ├── slots/                    # 轻量自研 SlotCore 注册表、ErrorBoundary 与渲染锚点
-│   │       ├── components/               # Radix/Base UI 封装、Zod 动态表单、可视化过滤器、McpAppSandbox iframe
-│   │       └── pages/                    # Dashboard / Chat / Config / Filters / Permissions / Channels / Logs
+│   │       ├── components/               # Radix/Base UI 封装、ConfirmDialog、Zod 动态表单、可视化过滤器、McpAppSandbox iframe
+│   │       └── pages/                    # Dashboard / Chat / Config / Filters / Permissions / Channels / Memory / Logs
 │   │
 │   └── _test-utils/                      # 私有测试夹具包 (@elysia-ai/test-utils，private: true 不发布)
 │       ├── package.json
@@ -218,17 +219,16 @@ Elysia-AI/
 │   ├── llm-openai/                       # @elysia-ai/llm-openai（OpenAI Responses / Chat 兼容网关）
 │   ├── tools-core/                       # @elysia-ai/tools-core（6 个官方安全基础工具集：时间/状态/记忆/Spill/Web抓取）
 │   ├── plugin-audio/                     # @elysia-ai/plugin-audio（双总线音频混音 + 30Hz 电平 + SSRF HTTP 音频桥）
-│   ├── plugin-live2d/                    # @elysia-ai/plugin-live2d（Live2D 模型校验、表情动作、口型同步与窗口联动）
+│   ├── plugin-live2d/                    # @elysia-ai/plugin-live2d（跨平台 WebGL2 渲染中心、fstat 限域校验、表情动作与 30Hz 口型同步）
 │   ├── plugin-jukebox/                   # @elysia-ai/plugin-jukebox（6 音源点歌台、歌单 CRUD、历史与黑名单）
 │   ├── plugin-tts/                       # @elysia-ai/plugin-tts（多通道 HTTP/流式语音合成，含 Edge TTS Sec-MS-GEC）
 │   └── plugin-live-studio/               # @elysia-ai/plugin-live-studio（即时规则、攒批认知、实时 OBS 叠加层与 5 大 MCP Apps）
 │
-├── native/                               # ═══ 可选 C++20 跨平台原生执行器（仅直播音频/Live2D 插件使用） ═══
-│   ├── CMakeLists.txt                    # C++20 + CTest 根工程（零专有 Cubism SDK 提交，支持 -DCUBISM_SDK_PATH）
+├── native/                               # ═══ 可选 C++20 跨平台原生音频执行器（仅 plugin-audio 本地播放使用） ═══
+│   ├── CMakeLists.txt                    # C++20 + CTest 根工程（音频执行器，支持 Media Foundation / AudioToolbox 原生 AAC/M4S）
 │   ├── third_party/                      # miniaudio.h + stb_vorbis.c + THIRD_PARTY_NOTICES.md
 │   ├── common/                           # 共享 WS JSON-RPC 2.0、路径防逃逸、恒定时间鉴权与优雅停机基座
-│   ├── audio-executor/                   # elysia-audio-executor（miniaudio + stb_vorbis 双总线播放器，默认 :19277）
-│   └── live2d-executor/                  # elysia-live2d-executor（Win32 D3D11/DirectComposition 窗口壳 + --headless 桩，默认 :19276）
+│   └── audio-executor/                   # elysia-audio-executor（miniaudio + stb_vorbis + OS 原生 AAC/M4S 双总线播放器，默认 :19277）
 │
 └── apps/                                 # ═══ L6 · 2 个用户应用 ═══
     ├── cli/                              # @elysia-ai/cli（唯一 CLI 入口 + 双进程轻量守护，处理退出码 51）
@@ -248,7 +248,7 @@ Elysia-AI/
 
 ## 2. 核心包、官方插件与应用职责速查表
 
-全仓共包含 **25 个 TypeScript Workspace 包**（9 个 `packages/` 核心包含私有测试夹具 + 14 个 `plugins/` 官方 L6 插件 + 2 个 `apps/` 应用），另附 `native/` 下 2 个可选 C++20 原生执行器，命名与职责单一真相如下：
+全仓共包含 **25 个 TypeScript Workspace 包**（9 个 `packages/` 核心包含私有测试夹具 + 14 个 `plugins/` 官方 L6 插件 + 2 个 `apps/` 应用），另附 `native/audio-executor` 1 个可选 C++20 原生音频执行器，命名与职责单一真相如下：
 
 | 分类 | 目录 | npm 包名 | 层级 | 核心职责与对外服务 |
 |---|---|---|---|---|
@@ -271,14 +271,14 @@ Elysia-AI/
 | **官方插件 (8/14)** | `plugins/llm-openai` | `@elysia-ai/llm-openai` | L6 | OpenAI Responses / Chat Completions 协议适配器（覆盖 OpenAI 及 OpenAI-compatible 推理网关） |
 | **官方插件 (9/14)** | `plugins/tools-core` | `@elysia-ai/tools-core` | L6 | 6 个官方安全内置工具（时间/运行状态/记忆召回/记忆保存/Spill 分片读取/SSRF 安全网页抓取），自动注册对应能力点 |
 | **官方插件 (10/14)** | `plugins/plugin-audio` | `@elysia-ai/plugin-audio` | L6 | 双总线音频混音服务（`ctx.audio`）、托管 `elysia-audio-executor`、自动闪避、30Hz 电平与 DNS-Pinning SSRF HTTP(S) 音频桥 |
-| **官方插件 (11/14)** | `plugins/plugin-live2d` | `@elysia-ai/plugin-live2d` | L6 | Live2D 虚拟形象服务（`ctx.live2d`）、模型包安全校验、表情动作、口型同步与 `elysia-live2d-executor` 窗口联动 |
+| **官方插件 (11/14)** | `plugins/plugin-live2d` | `@elysia-ai/plugin-live2d` | L6 | 跨平台 WebGL2 Live2D 虚拟形象服务（`ctx.live2d`）、`fstat` 限域模型校验、表情动作、30Hz 口型同步与 `/public/plugin-live2d` / OBS `/overlay/live2d` 联动 |
 | **官方插件 (12/14)** | `plugins/plugin-jukebox` | `@elysia-ai/plugin-jukebox` | L6 | 6 音源点歌台（`ctx.jukebox`）、歌单 CRUD 与 `/歌单` 指令、双重黑名单、空闲轮播与 5 张插件表 |
 | **官方插件 (13/14)** | `plugins/plugin-tts` | `@elysia-ai/plugin-tts` | L6 | 多通道 HTTP/流式语音合成（`ctx.tts`，含 Edge TTS `Sec-MS-GEC`）、句级容错重试、断连恢复与 `tts__channels` 表 |
 | **官方插件 (14/14)** | `plugins/plugin-live-studio` | `@elysia-ai/plugin-live-studio` | L6 | 直播导播台（`ctx.liveStudio`）：零 Token 即时规则、高密度攒批认知、三通道表达、OBS 实时叠加层与 5 大 Mode B MCP Apps |
 | **应用 (1/2)** | `apps/cli` | `@elysia-ai/cli` | L6 | 全仓唯一可执行入口（`elysia` 命令）与双进程轻量守护进程，编排 P0→P4 冷启动、退出码 51 重启与全套运维子命令 |
 | **应用 (2/2)** | `apps/starter` | `@elysia-ai/starter` | L6 | 开箱即用零代码模板工程，内置带注释 `elysia.config.json` 与示例 `skills/`，快速启动完整 Bot+Agent |
 
-> **垂直套件说明**：B 站直播 Vtuber 官方插件套件（上述 6 个 L6 插件 + `native/` 2 个无状态 C++20 原生执行器）全部通过 `<plugin>__<table>` 独立迁移（共 11 张插件表）与 `ctx.webui` 扩展挂载，零侵入 L0–L5 核心包，详见 [60-vtuber-suite-overview.md](../60-vtuber-plugins/60-vtuber-suite-overview.md)。
+> **垂直套件说明**：B 站直播 Vtuber 官方插件套件（上述 6 个 L6 插件 + `native/audio-executor` 1 个无状态 C++20 原生音频执行器，Live2D 采用跨平台 WebGL2 渲染）全部通过 `<plugin>__<table>` 独立迁移（共 11 张插件表）与 `ctx.webui` 扩展挂载，零侵入 L0–L5 核心包，详见 [60-vtuber-suite-overview.md](../60-vtuber-plugins/60-vtuber-suite-overview.md)。
 
 ---
 

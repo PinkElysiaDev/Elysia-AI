@@ -6,7 +6,7 @@
 
 ## 一、一句话职责与通俗类比
 
-**一句话职责**：`@elysia-ai/cli` 是 Elysia-AI 全仓**唯一的应用可执行入口**，统一承接项目脚手架、开发态热监控（`DevWatcher`）、配置校验回滚、一键环境体检（`doctor`）、会话 `.jsonl` 导出，以及基于 IPC 心跳与确定性退出码（`0` / `1` / `51` / `52`）的**轻量双进程守护协议**；同时与内核 Pino/环形缓冲/可选 OTel 观测体系、`/healthz` & `/readyz` 探针和容器/反代部署模板共同构成开箱即用的生产运维基线。
+**一句话职责**：`@elysia-ai/cli` 是 Elysia-AI 全仓**唯一的应用可执行入口**，统一承接项目脚手架、开发态热监控（`DevWatcher`）、配置校验回滚、一键环境体检（`doctor`）、会话 `.jsonl` 导出，以及基于 IPC 心跳与确定性退出码（`0` / `1` / `2` / `51` / `52`）的**轻量双进程守护协议**；同时与内核 Pino/环形缓冲/可选 OTel 观测体系、`/healthz` & `/readyz` 探针和容器/反代部署模板共同构成开箱即用的生产运维基线。
 
 **通俗类比**：把 Elysia-AI 的运维体系想象成**一艘现代远洋货轮的单一驾驶台与轻量化机舱值守系统**：
 - **唯一入口（`elysia` CLI）**：启航（`start`）、试航调试（`dev`）、船体体检（`doctor`）、查海图核对（`config validate`）、打捞黑匣子录像（`export-session`）全在同一个驾驶台完成，绝不让船员满甲板找七八个零散脚本；
@@ -46,8 +46,8 @@ Elysia-AI 借鉴 `dsh` 的单一应用入口纪律：
 | **`elysia start`** | `elysia start [--config path] [--safe-mode]` | 生产模式启动（默认拉起轻量 Supervisor → Worker） | `--safe-mode`：单个业务插件配置报错时仅标记该条 `FAILED` 而不阻断 P2 控制面启动；`--no-supervisor`：单进程直跑（仅适合外部调试器附加） |
 | **`elysia dev`** | `elysia dev [--config path]` | 开发模式启动，启用 **`DevWatcher`** 与彩色 `pino-pretty` | 监听 `elysia.config.json`、`skills/**/*.md` 及本地工作区插件构建产物变更：自动按 L0/L1 通知运行中 Worker 局部重载；若检测到核心底座或源码结构变更，通过 IPC 触发优雅 L2（退出码 `51`）拉起新 Worker，兼顾极速体验与零僵尸句柄 |
 | **`elysia web`** | `elysia web [open \| url \| auth-reset \| token-create]` | 控制平面快捷管理 | 打印/在默认浏览器打开 WebUI 地址；`auth-reset` 可在忘记管理员密码时本地离线重置 `data/webui-auth.json`；`token-create --role observer` 签发只读自动化令牌 |
-| **`elysia config`** | `elysia config validate \| diff \| rollback [rev]` | 配置全生命周期离线/在线治理 | `validate`：执行 JSONC + Zod + 密钥引用 + 严控明文校验，输出 `file:line:column` 与修复建议；`diff`：对比当前配置与最近备份/修订版；`rollback`：保原子写回滚到指定备份或 `config_revisions` 版本 |
-| **`elysia doctor`** | `elysia doctor [--json] [--fix-perms]` | 一键全栈环境体检 | 逐项检查：① Node ≥ 24.9 运行时；② `elysia.config.json` JSONC/Schema/密钥引用；③ `data/secrets.json` 与 `data/webui-auth.json` POSIX `0600` 权限；④ `webui.port` 端口占用；⑤ `database` 连通性与未执行迁移数；⑥ 磁盘剩余空间与 `data/spills` 占用 |
+| **`elysia config`** | `elysia config validate \| diff \| rollback [backupFile]` | 配置全生命周期离线/在线治理 | `validate`：执行 JSONC + Zod + 密钥引用 + 严控明文校验，输出 `file:line:column` 与修复建议；`diff`：对比当前配置与最近备份；`rollback`：以原子 `.tmp + rename` 写回滚至 `data/backups/config/` 中的指定本地滚动备份（或最新备份） |
+| **`elysia doctor`** | `elysia doctor [--json] [--fix-perms]` | 一键全栈环境体检 | 逐项检查：① Node ≥ 24.9 运行时；② `elysia.config.json` JSONC/Schema/密钥引用；③ `data/secrets.json` 与 `data/webui-auth.json` POSIX `0600` 权限；④ `webui.port` 端口占用；⑤ `database` 连通性与未执行迁移数；⑥ 磁盘可用空间、目标目录可写性（含只读父目录检测）与 `data/spills` 占用 |
 | **`elysia export-session`** | `elysia export-session <sessionId> [--out file.jsonl]` | 导出标准 `.jsonl` 会话档案 | 从 `agent_sessions` 与 `agent_events` 按 `seq` 顺序导出完整 Event-Sourced 轨迹（首行为会话头元信息，后续每行一条事件 JSON），**强制经过 Secret Redactor 二次脱敏**，用于离线评测、Bug 复现或跨实例迁移 |
 
 ### 3.2 轻量双进程守护协议（Supervisor ↔ Worker）
@@ -69,8 +69,8 @@ stateDiagram-v2
   READY --> FATAL_EXIT: 退出码 == 52（强制停机）
   FATAL_EXIT --> [*]: 拒绝盲目重启！输出诊断并原码退出 (1 / 52)
 
-  RUNNING --> CRASH_BACKOFF: 非预期异常崩溃 / OOM / 心跳假死强杀
-  READY --> CRASH_BACKOFF: 非预期异常崩溃 / OOM / 心跳假死强杀
+  RUNNING --> CRASH_BACKOFF: 退出码 == 2 (RUNTIME_CRASH) / 其他非零 / OOM / 心跳假死强杀
+  READY --> CRASH_BACKOFF: 退出码 == 2 (RUNTIME_CRASH) / 其他非零 / OOM / 心跳假死强杀
   CRASH_BACKOFF --> SPAWNING: 60s 内崩溃 < 5 次，指数退避 1s→2s→4s→8s→16s 后拉起
   CRASH_BACKOFF --> BREAKER_OPEN: 60s 内崩溃 ≥ 5 次（触发熔断器）
   BREAKER_OPEN --> [*]: 停止重启防风暴，输出崩溃摘要并以码 1 退出
@@ -79,15 +79,16 @@ stateDiagram-v2
   DRAINING --> [*]: Worker 完成 6 步 shutdownKernel 退出码 0 → Supervisor 退出 0
 ```
 
-#### 四项确定性退出码铁律（绝不混淆）
+#### 五项确定性退出码铁律（启动致命错与运行期崩溃严格分离）
 
 | 退出码 | 常量名 | 触发语义 | Supervisor 行为 | 为什么这样定？ |
 |---|---|---|---|---|
 | **`0`** | `ExitCode.OK` | 正常优雅退出（完成 `shutdownKernel`） | 立即退出 `0`，**不重启** | 正常停机或容器缩容 |
 | **`1`** | `ExitCode.FATAL_STARTUP` | 启动/配置致命错误（如顶层 JSONC 语法损坏、严格模式明文密钥、端口已被占用、数据库迁移校验和不匹配） | 打印清晰诊断摘要，**绝不重启**，原样退出 `1` | 彻底杜绝“配置少写个括号，守护进程每秒重启一次疯狂把磁盘日志打满”的事故 |
+| **`2`** | `ExitCode.RUNTIME_CRASH` | Worker 就绪后的运行期未捕获异常 / 未处理 Promise 拒绝 | 触发**指数退避（1s → 2s → 4s → 8s → 16s）+ 熔断上限（60s 内最多 5 次）** | 将“启动期致命配置错（`1`，绝不重启）”与“运行期偶发崩溃（`2`，退避自愈）”彻底分流，消除 Node 默认异常码 1 与 `FATAL_STARTUP` 的冲突 |
 | **`51`** | `ExitCode.CONTROLLED_RELOAD` | 受控 **L2 重载**（修改 `webui.port`/`database.dialect`、升级插件包、或 `DevWatcher` 触发） | **零退避**立即拉起全新 Worker | 延续双进程平滑替换的经典约定，且只在真正的 L2 变更时触发（L0/L1 永不退出进程！） |
 | **`52`** | `ExitCode.FORCED_HALT` | 管理员紧急熔断停机或严重安全隔离锁定 | 立即停止守护并原样退出 `52`，**不重启** | 防止紧急止血后被守护进程偷偷拉起 |
-| **其他非零 / 信号** | 未捕获异常 / `SIGKILL` / 心跳假死 | 运行期意外崩溃 | 触发**指数退避（1s → 2s → 4s → 8s → 16s）+ 熔断上限（60s 内最多 5 次）** | 既能从偶发底层抖动自愈，又保证坏掉的 Worker 不会引发无限重启风暴 |
+| **其他非零 / 信号** | `SIGKILL` / OOM / 心跳假死 | 进程被 OS 强杀或事件循环假死 | 同退出码 `2` 触发**指数退避 + 60s 内 5 次熔断** | 既能从偶发底层抖动自愈，又保证坏掉的 Worker 不会引发无限重启风暴 |
 
 ### 3.3 可观测性全景：Pino + 1000 条环形缓冲 + 探针 + 可选 OTel
 
@@ -134,6 +135,7 @@ flowchart LR
 export const ExitCode = {
   OK: 0,
   FATAL_STARTUP: 1,
+  RUNTIME_CRASH: 2,
   CONTROLLED_RELOAD: 51,
   FORCED_HALT: 52,
 } as const
@@ -430,6 +432,7 @@ server {
 
     # 真实源信息透传（需在 elysia.config.json 将 127.0.0.1/32 列入 webui.trustedProxies）
     proxy_set_header Host $host;
+    proxy_set_header X-Forwarded-Host $host;
     proxy_set_header X-Real-IP $remote_addr;
     proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
     proxy_set_header X-Forwarded-Proto $scheme;
@@ -497,7 +500,7 @@ bot.example.com {
 |---|---|---|---|
 | **T-451-01** | **退出码 `51` L2 受控重启零退避** | 在双进程守护模式下触发 Worker 优雅退出码 `51` | Supervisor 在 `< 200ms` 内立即拉起新 Worker，崩溃退避计数保持为 `0`；新 Worker 上报 `worker:ready`。 |
 | **T-451-02** | **退出码 `1` 与 `52` 拒绝盲目重启** | 分别传入语法损坏的 `elysia.config.json`（退出码 `1`）与模拟安全停机（退出码 `52`） | Supervisor 启动 Worker 次数严格为 `1`，打印精确 `file:line:column` 诊断后以原退出码（`1` / `52`）立刻结束，无死循环刷屏。 |
-| **T-451-03** | **崩溃退避与熔断器** | 注入一个启动 100ms 后即抛未捕获异常的故障 Worker | Supervisor 按 `1s → 2s → 4s → 8s` 退避重试，第 5 次崩溃后触发熔断停止拉起并以码 `1` 退出。 |
+| **T-451-03** | **崩溃退避与熔断器** | 注入一个就绪后 100ms 触发未捕获异常并以 `ExitCode.RUNTIME_CRASH (2)` 退出的故障 Worker | Supervisor 按 `1s → 2s → 4s → 8s` 退避重试，第 5 次崩溃后触发熔断停止拉起并以码 `1` 退出。 |
 | **T-451-04** | **IPC 心跳假死回收** | 测试脚本在 Worker 中执行 `while (true) {}` 阻塞事件循环（缩小心跳间隔至 500ms） | 连续丢失 3 次心跳后 Supervisor 自动判定假死、强杀旧 Worker 并按退避策略拉起健康新 Worker。 |
 | **T-451-05** | **优雅关机与 SQLite WAL 检查点** | 在活跃消息与 Agent Turn 状态下向 Supervisor 发 `SIGTERM`（Windows 测 IPC shutdown） | 15s 内完成 6 步关机、SQLite 执行 `wal_checkpoint(TRUNCATE)`、`shutdownKernel` 未调用 `root.fiber.dispose()`，父子进程均退出码 `0`。 |
 | **T-451-06** | **`elysia doctor` 五维诊断** | 构造含明文密钥、`0644` 权限 `secrets.json`、端口冲突的测试目录并运行 `elysia doctor --json` | JSON 报告准确输出全部 `fail`/`warn` 条目及可执行修复建议，进程退出码为 `1`；修复后再次运行返回全 `pass` 且退出码 `0`。 |

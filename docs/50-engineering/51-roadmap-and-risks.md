@@ -133,9 +133,9 @@ flowchart LR
   5. **双进程守护与可观测性**：完善 `@elysia-ai/cli` 的 `supervisor.ts`（精准识别 L2 重启退出码 `51` 无缝拉起、异常崩溃指数退避与连续崩溃熔断、热升级交接）；完善 `@elysia-ai/kernel` 的 OpenTelemetry Trace/Span 导出桥（串联入站消息 → 中间件 → LLM 流 → 工具调用全链路耗时）；配套 `elysia doctor` 深度体检命令。
   6. **插件生态模板与发布文档**：提供官方插件/适配器/工具脚手架模板、`"elysia"` 清单静态校验 CLI、完整 `v1.0.0` 升级与部署运维手册。
 - **验收标准（Exit Criteria）**：
-  - 完成 72 小时高并发混沌压测（L4）无内存泄漏、无未恢复死锁；
+  - 自动化 CI/Nightly L4 混沌套件（`burst-soak` WAL + P99/RSS 断言、`abort-storm` 含 L1 热卸载、`sigkill-recovery` 500ms 内恢复）全绿，并在正式发布前由预发环境完成人工长周期浸泡演练；
   - SQLite 与 PostgreSQL 16 双库通过全部 G1~G6 门禁；
-  - 第三方示例插件仅依赖公开 `"exports"` 与 `"elysia"` 清单即可独立构建、加载、热重载并挂接 WebUI Slot。
+  - `apps/starter` 与 L6 官方插件均仅依赖公开 `"exports"` 与 `"elysia"` 清单即可独立构建、加载、热重载并挂接 WebUI Slot / MCP App（经 `scripts/verify-exports.mjs` 与 `scripts/check-deps.mjs` 强制校验）。
 
 ---
 
@@ -148,8 +148,8 @@ flowchart LR
 | **Phase 1** | **M3 常驻 WebUI MVP** | `webui` + `webui-client` + `starter` | M1, M2 | **改 `database.url` WebUI WS 0 断连** + 50 项规则编辑器 |
 | **Phase 2** | **M4 完整 Agent 工程能力** | 五闸/CAS 审批 + 三级压缩 + 四维记忆 + `SKILL.md`/428 + MCP 原子换 + 双向桥 | M2, M3 | 双端 CAS 竞争单胜出 + 100 轮压缩稳态 + MCP 无损热换 |
 | **Phase 2** | **M5 多平台与 Satori 联邦** | `protocol/satori` 双向桥 + TG/Discord/飞书 + 多 Bot 路由 | M2, M3 | 跨平台统一身份共享记忆 + Satori 社区适配器即插即用 |
-| **Phase 3** | **M6 生产加固与生态** | 子代理 + OS 沙箱 + MCP Apps + PG 16 + 双进程守护/OTel + 插件模板 | M4, M5 | 72h 混沌压测通过 + SQLite/PG 双绿 + `v1.0.0` 发布 |
-| **并行扩展轨道** | **Vtuber 直播套件（V1→V2→V3）** | V1 `adapter-bililive` + `audio-executor` + `plugin-audio`；V2 `plugin-jukebox` + `plugin-tts`；V3 `live2d-executor` + `plugin-live2d` + `plugin-live-studio`（详见 [60-vtuber-suite-overview.md](../60-vtuber-plugins/60-vtuber-suite-overview.md)） | V1/V2 仅需 M2+M3；V3 合流 M4（**无需苦等 M5/M6**） | V2 产出零 LLM 独立点歌/语音播报台；V3 达成完整 AI Vtuber 工作站 + QQ/B 站跨平台身份记忆互通 |
+| **Phase 3** | **M6 生产加固与生态** | 子代理 + OS 沙箱 + MCP Apps + PG 16 + 双进程守护/OTel + 模板工程 | M4, M5 | CI/Nightly L4 混沌全绿 + SQLite/PG 双绿 + `v1.0.0` 发布 |
+| **并行扩展轨道** | **Vtuber 直播套件（V1→V2→V3）** | V1 `adapter-bililive` + `audio-executor` + `plugin-audio`；V2 `plugin-jukebox` + `plugin-tts`；V3 跨平台 WebGL2 `plugin-live2d` + `plugin-live-studio`（详见 [60-vtuber-suite-overview.md](../60-vtuber-plugins/60-vtuber-suite-overview.md)） | V1/V2 仅需 M2+M3；V3 合流 M4（**无需苦等 M5/M6**） | V2 产出零 LLM 独立点歌/语音播报台；V3 达成完整 AI Vtuber 工作站 + OBS `/overlay/live2d` + QQ/B 站跨平台身份记忆互通 |
 
 ---
 
@@ -176,7 +176,7 @@ flowchart LR
     direction LR
     V1["V1 直播接入与双总线音频\nadapter-bililive + native/audio-executor\n+ plugin-audio"]
     V2["V2 独立点歌台与语音播报\nplugin-jukebox + plugin-tts\n(无需 LLM 即可上线开播)"]
-    V3["V3 完整 AI Vtuber 工作站\nnative/live2d-executor + plugin-live2d\n+ plugin-live-studio (OBS/导播台)"]
+    V3["V3 完整 AI Vtuber 工作站\nWebGL2 plugin-live2d\n+ plugin-live-studio (OBS 5路叠加层/导播台)"]
     V1 --> V2 --> V3
   end
 
@@ -190,7 +190,7 @@ flowchart LR
 |---|---|---|---|---|
 | **V1 · 直播协议与双总线音频基座** | **M1 + M2 + M3** 验收通过 | `@elysia-ai/adapter-bililive`（`ctx.bililive`）、`native/audio-executor`、`@elysia-ai/plugin-audio`（`ctx.audio`） | B 站 `open` / `hybrid` / `web` 三模弹幕接入、礼物连击聚合、三层防回声与观众短号；`miniaudio` `music`/`voice` 双总线混音、自动闪避与 30Hz 电平流 | `7007`/`7008` 错误码精准止损不循环轰炸；语音播报时音乐平滑闪避至 30% 且互不打断；修改房间模式仅 L1 重载、WebUI 零断连 |
 | **V2 · 独立点歌台与多通道语音播报台** | **V1** 完成（**不依赖 M4**） | `@elysia-ai/plugin-jukebox`（`ctx.jukebox`）、`@elysia-ai/plugin-tts`（`ctx.tts`） | **零 LLM 即可投入实战**：6 音源点歌台（舰长/SC 插队、解析前后双重黑名单、空闲歌单垫场、原子写 `data/jukebox/now-playing.txt`）+ 多通道句级预合成 TTS（GPT-SoVITS / Fish Speech / OpenAI / Edge-TTS + 磁盘 LRU 缓存） | 同一套点歌与 TTS 服务同时可供 B 站弹幕与 QQ 群指令调用；强杀 `audio-executor` 后 5 秒内自愈恢复队列；密钥零明文落库 |
-| **V3 · 桌面 Live2D 与 AI Vtuber 工作站合流** | **V2 + M4** 双双完成 | `native/live2d-executor`、`@elysia-ai/plugin-live2d`（`ctx.live2d`）、`@elysia-ai/plugin-live-studio`（`ctx.liveStudio`） | **完整 AI Vtuber 直播工作站**：无边框透明 Live2D + 30Hz 音频口型同步、零 Token 即时规则、高密度 `AdaptiveBatcher` + `live.stay_silent`、三通道流式表达（弹幕 + Live2D/OBS 字幕 + TTS）、OBS 4 路只读令牌 Overlay 与 React 19 无卡片 Studio 导播台；**正式打通 QQ 粉丝群（OneBot）× B 站直播间的跨平台身份权限与四维长期记忆互通** | 命中零 Token 规则时 50ms 内答谢且 `ctx.llm` 调用数为 `0`；粉丝通过 `ctx.identity` 绑定 QQ 与 B 站后，QQ 群聊过的称呼与记忆在直播间弹幕中无感召回；Overlay 令牌越权访问管理接口严格返回 `401`/`403` |
+| **V3 · 跨平台 WebGL2 Live2D 与 AI Vtuber 工作站合流** | **V2 + M4** 双双完成 | `@elysia-ai/plugin-live2d`（`ctx.live2d`，纯 WebGL2 渲染）、`@elysia-ai/plugin-live-studio`（`ctx.liveStudio`） | **完整 AI Vtuber 直播工作站**：跨平台 WebGL2 Live2D（`/public/plugin-live2d` + OBS `/overlay/live2d`，含 30Hz 音频口型同步）、零 Token 即时规则、高密度 `AdaptiveBatcher` + `live.stay_silent`、三通道流式表达（弹幕 + Live2D/OBS 字幕 + TTS）、OBS 5 路只读令牌 Overlay 与 React 19 无卡片 Studio 导播台；**正式打通 QQ 粉丝群（OneBot）× B 站直播间的跨平台身份权限与四维长期记忆互通** | 命中零 Token 规则时 50ms 内答谢且 `ctx.llm` 调用数为 `0`；粉丝通过 `ctx.identity` 绑定 QQ 与 B 站后，QQ 群聊过的称呼与记忆在直播间弹幕中无感召回；Overlay 令牌越权访问管理接口严格返回 `401`/`403`；Playwright E2E-06 验证 `/overlay/live2d` WebGL 渲染与实时口型推流 |
 
 ---
 
@@ -211,7 +211,7 @@ flowchart LR
 | **R09** | **配置热更写盘损坏（含 Windows 锁句柄）与误配锁死** | 中 / 高 | 直接覆盖写配置在断电或 Windows 杀毒软件短暂锁文件时易产生 0 字节损坏文件；管理员误填非法配置也可能导致下次启动反复失败。 | `CONFIG_WRITE_LOCKED` 错误、`CONFIG_SYNTAX_ERROR` 阻断启动、备份目录出现异常写入失败。 | ① 强制走“备份 → 同目录 `.tmp` → `fsync` → 原子 `rename` + 10 次线性退避 Windows 重试”；<br>② 写入前先过 Zod 全量预校验；<br>③ WebUI 独立于 DB 与业务插件运行。 | 写入失败自动回滚保留原文件；若文件被外部手工改坏，支持 `elysia start --safe-mode` 仅拉起常驻 WebUI，让管理员在线对照 `data/backups/config/` 一键还原历史版本。 |
 | **R10** | **第三方插件质量参差导致的进程拖垮或越权写表** | 高 / 中 | 社区插件可能抛出未捕获异步异常、在插件内死循环或企图越权修改框架核心 12 张表，危及整个 Bot 实例稳定性与数据完整性。 | 单插件频繁进入 `FAILED`、出现 `unhandledRejection`、插件迁移校验抛出前缀越权错误。 | ① Cordis Fiber `FAILED` 单向阀门杜绝崩溃重启死循环；<br>② 第三方建表迁移强制 `<plugin_short_name>__` 双下划线前缀运行时白名单校验；<br>③ 中间件与工具统一包在 `try/catch` + `MAX_DEPTH` + 超时熔断内。 | 故障插件自动局部隔离并推送诊断堆栈到 WebUI，其余插件与核心聊天不受影响；管理员可直接在 WebUI 禁用该 `entry`（L1 毫秒级卸载）并一键回滚配置。 |
 | **R11** | **B 站开放平台协议/风控变更与 `7007`/`7008` 场次冲突** | 高 / 高 | B 站开放平台长链鉴权、Web WBI 签名或发弹幕风控策略存在不定期变更；主播刷新身份码触发 `7007` 失效，进程强杀未及时调 `appEnd` 或多端同连单房间则引发 `7008` 重复开启冲突。 | 建连返回 `7007`（身份码失效）、`7008`（插件重复开启）或 `8002`（项目无权限），发射 `bililive/code-expired`；`hybrid`/`web` 出站弹幕连续返回风控限流或 WBI 握手失败。 | ① `adapter-bililive` 严格按错误码分类处置：`7007`/`8002` 立即停止重试并标 `needsAction: true`，杜绝无效轰炸 `appStart` 致封号；<br>② 插件停用/重载/关机经 `ctx.effect` LIFO 强制调用 `appEnd` 释放 `game_id`，根治遗留场次冲突；<br>③ 出站实施 `sendIntervalMs` 限流与三层防回声守卫，并支持 `open`/`hybrid`/`web` 三模 L1 热切。 | 遇 `7007`/`7008` 暂停自动重连并在导播台明确提示更新身份码或关闭主播中心冲突场次；Web 发弹幕风控时将 `hybrid` 一键降级为 `open` 合规只读（保留 TTS/Live2D/OBS 字幕输出）；`web` Cookie 失效时自动降级为匿名只读 `degraded` 态。 |
-| **R12** | **C++20 原生执行器跨平台构建、Cubism SDK 许可隔离与音频设备热拔插断流** | 中 / 高 | `native/audio-executor` 与 `native/live2d-executor` 横跨 Win（WASAPI/D3D11）、macOS（CoreAudio/Metal）、Linux（PulseAudio/OpenGL 3.3 + X11/Wayland）三端构建差异显著；Cubism Native SDK 受商业许可限制严禁入库；直播中拔插声卡/耳机或图形驱动重置易引起音频断流或渲染进程崩溃。 | CMake 报缺 `CUBISM_SDK_PATH` 或三端编译失败；执行器 `system.ping` 连续 2 次超时触发 `audio/executor-state = error`；播放突发 `player.ended(reason='error')` 或 Live2D 窗口失联。 | ① `native/` 构建与核心 TS 仓解耦，CI 加入 Cubism SDK 源码/二进制防误提交扫描；<br>② 执行器严格无状态且仅绑 `127.0.0.1` + Bearer 令牌，由插件以独立子进程托管并做指数退避重拉（5s→60s）；<br>③ `miniaudio` 暴露设备枚举与热切换，`live2d-executor` 经 `system.hello` 协商平台能力并在重连后全量重同步舞台/模型状态。 | 任一原生执行器崩溃或宿主无原生编译环境时仅局部降级该 L6 插件，绝不影响主进程与 WebUI；`plugin-live-studio` 按可选依赖优雅退化（无 Live2D 仍跑弹幕+TTS+OBS 字幕，音频设备拔除后自动切回系统默认设备并恢复点歌/TTS 队列）。 |
+| **R12** | **C++20 音频执行器跨平台解码、Cubism WebGL SDK 许可隔离与音频设备热拔插断流** | 中 / 高 | `native/audio-executor` 横跨 Windows（WASAPI + Media Foundation）、macOS（CoreAudio + AudioToolbox）、Linux（PulseAudio/ALSA + 可选 `ffmpegPath`）三端音频后端与 AAC/M4S 解码差异；Live2D Cubism WebGL Core（`live2dcubismcore.min.js`）受专有许可限制严禁入库；直播中拔插声卡/耳机易引起音频断流。 | CMake 三端编译失败或缺失解码器；执行器 `system.ping` 连续 2 次超时触发 `audio/executor-state = error`；播放突发 `player.ended(reason='error')`；或用户未放置 `sdkDir/live2dcubismcore.min.js`。 | ① `native/audio-executor` 构建与核心 TS 仓解耦，内置 OS 原生 AAC/M4S 解码并配可选 `ffmpegPath` 兜底；<br>② 音频执行器严格无状态且仅绑 `127.0.0.1` + 环境变量 `ELYSIA_AUDIO_TOKEN`，崩溃按 5s→60s 指数退避重拉；<br>③ `plugin-live2d` 改用跨平台 WebGL2 渲染（零 C++ 图形执行器），通过本地 `sdkDir` 按需加载 `live2dcubismcore.min.js` 并在缺失时诚实回退 `webgl-preview`（仓库零专有 SDK 提交）。 | 音频执行器崩溃或宿主无原生编译环境时仅局部降级 `plugin-audio`，绝不影响主进程与 WebUI；`plugin-live-studio` 按可选依赖优雅退化（无 Live2D 仍跑弹幕+TTS+OBS 字幕，音频设备拔除后自动切回系统默认设备并恢复点歌/TTS 队列）。 |
 | **R13** | **直播高密度弹幕洪峰触发 SQLite 写锁或误与常规 `ctx.fusion` 双重触发 LLM** | 高 / 高 | 直播高峰期每秒涌入数十条弹幕/点赞/进房事件：逐条同步落库会瞬间打满 SQLite 写锁拖慢全站；同时直播弹幕经 `protocol/message` 进入 `ctx.runtime`，若未与常规群聊 `ctx.fusion` 做好通道归属互斥，会造成同一批弹幕同时被 `ctx.fusion` 与 `plugin-live-studio` 的 `AdaptiveBatcher` **双重触发 LLM**，引发 Token 翻倍与自抢话。 | 日志出现 `SQLITE_BUSY` 或写事务 P99 `> 100ms`；同一直播间短时间内产生常规会话与 `live:bililive:<roomId>:<sessionId>` 两条并发 `Turn`，LLM 调用量翻倍。 | ① `adapter-bililive` 对观众统计与事件归档实施 **2 秒节流批量落库**，30Hz 音频电平与在线人数纯内存扇出，绝不落库亦不入 WebUI 环形缓冲；<br>② `plugin-live-studio` 纳管直播间时强制与 `ctx.fusion` 互斥（将对应 `bililive` 频道的常规聊天唤醒置为托管/关闭），确保认知只走 `InstantRuleEngine`（零 Token 截断）→ `AdaptiveBatcher` 单通道；<br>③ 启用 `highDensityThresholdPerMin` 自降频与 `live.stay_silent` 主动闭嘴工具。 | 洪峰超限时自动切入高密度节流档（拉长攒批间隔、仅保留 SC/上舰/房管与抽样弹幕），并支持导播台一键 `pauseAiAutoReply(true)` 降级为纯零 Token 即时规则 + 点歌模式；长期多直播间高并发场景无缝切换 `database.dialect = "postgres"` 至 PostgreSQL 16+。 |
 
 ---

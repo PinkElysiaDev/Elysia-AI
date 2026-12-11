@@ -95,10 +95,10 @@ flowchart TD
    - `'ignore'`：遇到 `author.isSelf === true` 直接丢弃，不创建 `InboundSession`，不触发任何中间件；
    - `'observe-only'`（**默认推荐**）：创建 `InboundSession`（`session.isSelf = true`、`session.observeOnly = true`），**跳过**所有未声明 `includeSelf: true` 的常规中间件与指令，但投递给显式声明 `{ includeSelf: true }` 的观测型中间件（如消息审计、群聊旁听缓冲 `AmbientContext`），让 Agent 能完整看到“自己刚才用别的插件在群里发了什么”；
    - `'passthrough'`：允许进入完整中间件与指令链（用于自动化自测、特定双号联动场景），但强制受 **Anti-Echo Guard** 约束。
-3. **防回声跳数保护（Anti-Echo Guard）**：
-   - `ctx.runtime` 维护一个固定容量的短窗口出站指纹环（默认 TTL `15_000ms`、最大 `4096` 条，键为 `(platform, botId, channelId, messageId | contentHash)`），记录每条本框架发出消息的 `echoHop`（源自触发它的 `InboundSession.echoHop + 1`，主动推送从 `0` 起计）；
-   - 当入站消息命中 `author.isSelf === true` 时，通过 `messageId`（优先）或短窗口内容指纹还原其 `echoHop`；
-   - 若 `echoHop > runtime.maxSelfEchoHops`（默认 `2`），无论处于何种策略，**立刻熔断丢弃**并打印 `WARN` 日志（含 `echoHop`、`channelId`、`traceId`），从算法上保证 `passthrough` 模式下永不发生“自己回复自己”的刷屏雪崩。
+3. **防回声跳数保护与突发熔断（Anti-Echo Guard）**：
+   - `ctx.runtime` 维护一个固定容量的短窗口出站指纹环（默认窗口 `echoWindowMs = 15_000ms`、最大 `4096` 条，键为 `(platform, botId, channelId, messageId | contentHash)`），记录每条本框架发出消息的 `echoHop`（源自触发它的 `InboundSession.echoHop + 1`，主动推送从 `0` 起计），并在同一滑动窗口内统计单频道自发回声触发频次；
+   - 当入站消息命中 `author.isSelf === true` 时，通过 `messageId`（优先）或窗口内内容指纹还原其 `echoHop`；
+   - 若 `echoHop > runtime.maxSelfEchoHops`（默认 `2`）或单频道在 `echoWindowMs` 内触发突发回声熔断阈值，无论处于何种策略，**立刻熔断丢弃**并打印 `WARN` 日志（含 `echoHop`、`channelId`、`traceId`），从算法上保证 `passthrough` 模式下永不发生“自己回复自己”的刷屏雪崩。
 
 ### 3.3 核心机制二：彻底解决 `InboundSession` vs `ChannelTarget` 生命周期冲突
 
@@ -441,8 +441,9 @@ export type ChannelFlag = (typeof ChannelFlag)[keyof typeof ChannelFlag]
 |---|---|---|---|---|
 | `runtime.selfMessagePolicy` | `'ignore' \| 'observe-only' \| 'passthrough'` | `'observe-only'` | **L0 热读** | 全局自发消息处理策略（依据 `author.isSelf`） |
 | `runtime.maxSelfEchoHops` | `integer` (`0..16`) | `2` | **L0 热读** | 防回声最大跳数；超过立刻熔断丢弃 |
-| `runtime.echoWindowMs` | `integer` (`1000..120000`) | `15000` | **L0 热读** | 出站消息指纹追踪窗口时长 |
+| `runtime.echoWindowMs` | `integer` (`1000..120000`) | `15000` | **L0 热读** | 防回声出站指纹追踪与单频道突发回声熔断的滑动时间窗口时长 |
 | `runtime.promptDefaultTimeoutMs` | `integer` (`5000..600000`) | `60000` | **L0 热读** | `session.prompt()` 默认等待超时 |
+| `runtime.strictSessionDisposedGuard` | `boolean` | `false` | **L0 热读** | 已销毁 `InboundSession` 被复用时的行为：`false` 记 `WARN` 退化转调 `target`，`true` 直接抛 `RUNTIME_SESSION_DISPOSED` |
 | `runtime.prefixes` | `string[]` | `['/', '.']` | **L0 热读** | 全局指令前缀（与 `ctx.commands` 共享） |
 | `runtime.nicknames` | `string[]` | `[]` | **L0 热读** | 机器人昵称唤醒词（自动剥离进 `strippedText`） |
 | `runtime.emitUserErrorFallback` | `boolean` | `true` | **L0 热读** | 捕获非 `SessionUserError` 未知异常时是否向聊天发送脱敏兜底提示 |

@@ -38,7 +38,7 @@
 |---|---|---|---|
 | **服务端持久化/查询态** | **TanStack Query** | 配置快照、Zod Schema、插件条目详情、`config_revisions`、频道与权限策略表、Agent 历史会话与记忆分页、DB 只读表浏览 | **严禁复制到 Zustand！** 收到 WS `config.patch` 或 `plugin.delta` 时，直接通过 `queryClient.setQueryData()` 精准打补丁或按精确 `queryKey` 标记失效。 |
 | **高频 WS 实时流与纯客户端 UI 态** | **Zustand**（按域细粒度切片） | WS 连接状态、`localLastSeq`、`clientBuildHash` 更新提示、实时日志环形缓冲（1000 行）、在线 Bot 瞬时心跳、Agent 活跃 Turn 文本/思维链流式缓冲、未决审批提醒队列、侧边栏折叠/主题 | 仅保存瞬时实时帧与轻量 UI 偏好，组件一律使用原子 selector（如 `useLiveStore((s) => s.bots[botId])`）防止全页级联重渲染。 |
-| **未提交的表单编辑草稿** | **局部受控状态 / React Hook Form** | 正在编辑的配置表单、过滤器规则草稿树、聊天输入框未发文本 | **绝不随 WS 断线重连或后台 `resync_required` 自动清空！** 仅在用户显式点击“保存”或“放弃更改”时提交/重置。 |
+| **未提交的表单编辑草稿** | **局部受控状态 / React Hook Form** | 正在编辑的配置表单、过滤器规则草稿树、聊天输入框未发文本 | **绝不随 WS 断线重连或后台 `baseline_required` 自动清空！** 仅在用户显式点击“保存”或“放弃更改”时提交/重置。 |
 
 ---
 
@@ -53,7 +53,7 @@
    - WS 断开时，仅在页面顶部滑出一条**高度 32px 的非阻塞重连提示条**（“与控制平面断开，2 秒后重连…”），**当前路由、滚动条位置、配置编辑器光标、过滤器草稿与聊天输入框文字 100% 原地保留**；
    - 重连成功后自动携带 `lastSeq` 与 `serverEpoch` 完成增量补洞（或静默局部合并 `baseline`），顶部横幅自动收回。
 2. **基于 `clientBuildHash` 的显式温和版本更新提示**：
-   - 仅当服务端在 WS `welcome` / `replay_end` / `resync_required` 帧中返回的 `clientBuildHash` 与当前浏览器运行的前端静态资源构建哈希（`__ELYSIA_CLIENT_BUILD_HASH__`）不一致时（意味着用户升级了 `@elysia-ai/webui-client` 新版本），才在角落弹出非阻塞 Toast：**“检测到控制台新版本，点击刷新应用更新”**，由用户自主决定刷新时机，绝不抢夺用户正在编辑的表单。
+   - 仅当服务端在 WS `baseline` / `replay_end` / `baseline_required` 帧中返回的 `clientBuildHash` 与当前浏览器运行的前端静态资源构建哈希（`__ELYSIA_CLIENT_BUILD_HASH__`）不一致时（意味着用户升级了 `@elysia-ai/webui-client` 新版本），才在角落弹出非阻塞 Toast：**“检测到控制台新版本，点击刷新应用更新”**，由用户自主决定刷新时机，绝不抢夺用户正在编辑的表单。
 3. **确定性前端扩展槽位 ID（`pluginId:slotId:versionHash`）**：
    - 彻底告别 Koishi `Entry` 每次重载随机生成 `Math.random().toString(36).slice(2)` 的设计；
    - 每个插件扩展槽位的唯一标识由 **`pluginId:slotId:versionHash`**（其中 `versionHash` 为前端资产内容哈希）确定性生成；
@@ -177,15 +177,15 @@ flowchart TB
    - 当单个静态规则中的群号 Chips 超过 100 个时，顶部给出友好建议卡：“高频变动的大规模群开关建议转入数据库 `channel_rules` 频道规则矩阵管理”，两者均可共用同一套可视化编辑器。
 
 #### 视图 4：Agent 实时观测与审批中心（Agent Live Observer & Approval Center）
-- **实时对话轨迹流**：直连 WS `agent.stream` 主题，流畅渲染 Markdown、代码高亮、可折叠的思维链（`thinking_delta`）与结构化工具调用卡片（清晰标注五闸管道状态 `G1 校验 → G2 守卫 → G3 审批 → G4 执行 → G5 裁剪` 及溢出落盘文件 `data/spills/` 的按需查看链接）；
+- **实时对话轨迹流**：同时订阅可靠主题 `agent.stream`（持久事件）与易失主题 `agent.turnDelta`（逐 token 实时流，零 `seq` 占用），流畅渲染实时打字机草稿、Markdown、代码高亮、可折叠思维链与结构化工具调用卡片（在 `turn.completed` / `turn.aborted` / `turn.error` 到达时立即收敛清空 `[STREAMING]` 草稿态）；
 - **Token 与成本实时仪表**：按 Turn / Session 展示输入、输出、缓存命中 Token 数与估算费用，以及上下文多级压缩标记；
 - **跨端同步审批中心**：集中列示所有 `pending` 审批单（显示触发用户、目标频道、工具名、冻结入参 JSON 与 Fail-Closed 剩余倒计时）；管理员可在 WebUI 点击“批准/拒绝”，或通过 `SlotCore` `chain + overlay: true` 在会话页直接审批；若聊天群里已先有人批准，WS `approval.update (resolved)` 瞬间将卡片同步更新为“已由 @xxx 在 Telegram 批准”。
 
-#### 视图 5：多平台通道与动态权限矩阵（Channels, Permissions & Memory）
+#### 视图 5：多平台通道、动态权限矩阵与四维记忆浏览器（Channels, Permissions & Memory）
 - **动态稀疏权重等级编辑器**：默认清晰展示 `blocked(0)` / `member(10)` / `admin(100)`，管理员可自由插入中间等级（如 `moderator(50)`）或更高层级（如 `owner(1000)`），保存即走 **L0 热生效**，零数据迁移；
 - **语义化能力策略矩阵**：左侧列出所有插件注册的语义能力点（如 `agent.shell.exec`、`command.ban`），`permission_policies` 矩阵单元格严格配置 `allow` / `deny`（高危工具人工审批由 Agent 工具策略与五闸管道独立治理，不混入权限策略表），后端若检测到权限继承环路，前端立即标红拒绝保存（Fail-Closed）；
 - **多 Bot 频道路由覆写**：按频道配置 `shared` / `mention-only` / `primary-bot` / `exclusive-auto` 四种模式（彻底告别 Koishi `assignee` 暗箱锁死）；
-- **四维记忆浏览器**：按 `global` / `guild` / `channel` / `user` 四维过滤浏览、检索、手工修订或删除 `agent_memories`（支持游标分页，DB 离线时自动降级提示）。
+- **四维记忆浏览器（`MemoryPage.tsx`）**：独立 `/memory` 工作台视图，按 `global` / `guild` / `channel` / `user` 四维过滤浏览、检索、新建、编辑、切换 `isPrivate` 私密标记及经无障碍 `ConfirmDialog` 二次确认删除 `agent_memories`（支持游标分页，DB 离线时自动降级提示）。
 
 ### 3.5 双层安全 UI 扩展：90% 声明式 Schema + 10% 可真正运行的 MCP Apps 沙箱 iframe
 
@@ -603,7 +603,7 @@ Vite 7 构建 `@elysia-ai/webui-client` 时，自动生成 `dist/client-manifest
 ### 6.1 WS 断线重连状态机与表单保护
 
 1. **连接状态机**：`CONNECTING` → `CONNECTED` →（网络抖动或 L2 重启）→ `RECONNECTING`（指数退避 `500ms → 1s → 2s → 4s → 最大 10s` + 随机抖动）→ `CATCHING_UP`（`lastSeq` 补洞）→ `CONNECTED`。
-2. **后台静默重同步不破坏编辑草稿**：即便因 L2 重启触发 `resync_required`，客户端只更新 TanStack Query 服务端基线缓存与 Zustand 实时切片，**处于编辑态的表单保留用户本地修改**；若检测到服务端 `configRevision` 已被他人改动，弹出清晰的行内提示条“远端配置已更新至修订版 #42，点击对比合并或继续覆盖”，绝不默默把用户输入清空。
+2. **后台静默重同步不破坏编辑草稿**：即便因 L2 重启触发 `baseline_required`，客户端只更新 TanStack Query 服务端基线缓存与 Zustand 实时切片，**处于编辑态的表单保留用户本地修改**；若检测到服务端 `configRevision` 已被他人改动，弹出清晰的行内提示条“远端配置已更新至修订版 #42，点击对比合并或继续覆盖”，绝不默默把用户输入清空。
 
 ### 6.2 高频 Agent 流式输出渲染节流
 

@@ -132,9 +132,9 @@ stateDiagram-v2
 flowchart TD
   RAW["外部平台原始报文<br/>(OneBot / Telegram / Discord / Satori)"] --> AD["Adapter 归一化<br/>构建 InboundMessageEvent"]
   AD --> SES["构造瞬时 InboundSession<br/>绑定不可变 author (含 isSelf) + 持久 ChannelTarget"]
-  SES --> SELF{"Step 1: author.isSelf 检查<br/>(可配置策略，默认拦截防自激)"}
-  SELF -->|默认策略丢弃| DROP1["结束并释放 InboundSession<br/>(记 trace 诊断)"]
-  SELF -->|放行 / 显式允许自发触发| ROUTE{"Step 2: channelRouting 频道路由<br/>(多 Bot 协作策略，替代粗暴 assignee)"}
+  SES --> SELF{"Step 1: author.isSelf 检查<br/>(默认 observe-only：跳过常规中间件<br/>仅投递 includeSelf=true 观测器)"}
+  SELF -->|ignore 策略或超防回声跳数| DROP1["结束并释放 InboundSession<br/>(记 trace/warn 诊断)"]
+  SELF -->|observe-only / passthrough / 非自发| ROUTE{"Step 2: channelRouting 频道路由<br/>(多 Bot 协作策略，替代粗暴 assignee)"}
   ROUTE -->|本 Bot 非目标路由| DROP2["结束并释放 InboundSession"]
   ROUTE -->|命中本 Bot| ID["Step 3: ctx.identity 装配统一用户<br/>(users ↔ identities)"]
   ID --> FLT{"Step 4: ctx.filters AST 过滤器<br/>(channel_rules 强校验求值)"}
@@ -187,7 +187,7 @@ stateDiagram-v2
   scheduling_tools --> executing_tools: 全部工具获批或免审放行
   scheduling_tools --> aggregating_results: 全部工具被 G1/G2 拒绝
 
-  awaiting_permission --> executing_tools: 审批通过（CAS approved）
+  awaiting_permission --> executing_tools: 审批通过（CAS approved → onApprovalResumed 恢复）
   awaiting_permission --> aggregating_results: 审批拒绝或超时 Fail-Closed
   awaiting_permission --> aborted: AbortSignal 触发
 
@@ -200,7 +200,7 @@ stateDiagram-v2
 
   completed --> [*]: 落盘 turn.completed 并扇出终态帧
   aborted --> [*]: 为在途 tool.call 补合成结果并落盘 turn.aborted
-  error --> [*]: 为在途 tool.call 补合成结果并落盘 turn.aborted（error）
+  error --> [*]: 为在途 tool.call 补合成结果并落盘 turn.error
 ```
 
 ### 4.1 10 态 `TurnPhase` 职责与关键机制
@@ -214,7 +214,7 @@ stateDiagram-v2
 | 5 | `awaiting_permission` | 针对需审批的工具写入 `agent_approvals (status = pending)`，经 `ctx.fusion` 向 WebUI 与聊天端同步派发审批卡片，挂起等待结果或超时。 | **Fail-Closed 铁律**：若系统无审批通道或审批超时未决，默认**拒绝执行**并将原因如实返回给模型。 |
 | 6 | `executing_tools` | 并发安全工具并行执行，有副作用/写操作工具严格串行执行；大输出超过阈值自动落盘 `data/spills/` 并在结果中附引用句柄。 | 每个工具调用受独立超时与取消熔断保护，工具异常被转化为结构化错误结果交回模型，不炸毁整轮循环。 |
 | 7 | `aggregating_results` | 经 `tools/post-execute` 脱敏/拦截后，按模型原始调用顺序落盘所有 `tool.result`；同时检查 **Durable Inbox** 是否有用户运行中追加的 Steering 消息，若有则一并吸收进日志。 | 严格保证**每一个 `tool.call` 都有唯一配对的 `tool.result`**。 |
-| 8–10 | `completed` / `aborted` / `error` | 落盘终态事件（`turn.completed` 或 `turn.aborted`，附精确 token usage 与终态原因），经 `StreamHub` 广播终态并驱动 IM 端输出收尾段落；随后检查 Inbox 是否还有排队任务以决定回到 `idle` 还是自动续跑。 | 即使被强行中止（`aborted`）或失败（`error`），也必须为在途工具补全合成错误结果，保持事件流结构永远闭合完整。 |
+| 8–10 | `completed` / `aborted` / `error` | 落盘终态事件（`completed` 写 `turn.completed`、`aborted` 写 `turn.aborted`、`error` 写 `turn.error`，附精确 token usage 与终态原因），经 `StreamHub` / WebUI 广播终态并驱动 IM 端输出收尾段落；随后检查 Inbox 是否还有排队任务以决定回到 `idle` 还是自动续跑。 | 即使被强行中止（`aborted`）或失败（`error`），也必须为在途工具补全合成错误结果，保持事件流结构永远闭合完整。 |
 
 ---
 
@@ -263,15 +263,16 @@ flowchart LR
   S2 --> S3["③ 优雅排水 (Drain, 宽限 5~10s)<br/>等待在途快路径指令完成<br/>给在途 Agent Turn 发 AbortSignal<br/>并等待落盘 turn.aborted (shutdown)"]
   S3 --> S4["④ 显式卸载根下全部子 Fiber<br/>(绝不调 root.fiber.dispose!)<br/>先拆业务子树，最后拆 ctx.webui"]
   S4 --> S5["⑤ 刷盘关闭基础设施<br/>SQLite wal_checkpoint(TRUNCATE)<br/>db.close() · Pino/OTel flush"]
-  S5 --> S6["⑥ 干净退出<br/>退出码 0 正常 / 1 致命启动错 / 51 L2 重载 / 52 强制安全停机<br/>(15s 总超时保险丝兜底强退)"]
+  S5 --> S6["⑥ 干净退出<br/>退出码 0 正常 / 1 启动致命错 / 2 运行期崩溃 / 51 L2 重载 / 52 强制安全停机<br/>(15s 总超时保险丝兜底强退)"]
 ```
 
-- **双进程信号协同与 4 退出码语义**：在 `@elysia-ai/cli` 守护模式下，守护进程捕获 `SIGINT`/`SIGTERM` 后转发给 Worker 并等待其完成上述 6 步；守护进程严格按 4 个约定退出码决策：
-  - **`0`（正常退出）**：Worker 正常关机，守护进程随之正常退出；
-  - **`1`（致命启动错误）**：顶层配置损坏、端口冲突、迁移校验失败等不可自愈错误，守护进程**绝不重启**并透传退出码 `1`；
-  - **`51`（L2 受控重载）**：计划内配置/依赖重启，守护进程立即拉起新 Worker；
-  - **`52`（强制安全停机）**：触发安全策略熔断或管理员要求强制停机，守护进程**绝不重启**并立即收口退出；
-  - 其他非零异常崩溃：守护进程执行指数退避拉起并在连续崩溃达到阈值（如 1 分钟内 5 次）时熔断停止，避免无限刷屏。
+- **双进程信号协同与 5 退出码语义**：在 `@elysia-ai/cli` 守护模式下，守护进程捕获 `SIGINT`/`SIGTERM` 后转发给 Worker 并等待其完成上述 6 步；守护进程严格按 5 个确定性退出码决策：
+  - **`0`（`OK` 正常退出）**：Worker 正常关机，守护进程随之正常退出；
+  - **`1`（`FATAL_STARTUP` 致命启动错误）**：顶层配置损坏、端口冲突、迁移校验失败等不可自愈启动错误，守护进程**绝不重启**并透传退出码 `1`；
+  - **`2`（`RUNTIME_CRASH` 运行期意外崩溃）**：Worker 进入就绪后因未捕获异常/拒绝触发退出，守护进程执行指数退避拉起（1s→2s→4s→8s→16s）并在 60s 内连续崩溃 ≥ 5 次时熔断停止；
+  - **`51`（`CONTROLLED_RELOAD` L2 受控重载）**：计划内配置/依赖重启，守护进程零退避立即拉起新 Worker；
+  - **`52`（`FORCED_HALT` 强制安全停机）**：触发安全策略熔断或管理员要求强制停机，守护进程**绝不重启**并立即收口退出；
+  - 其他非零异常崩溃 / OS 信号（如 `SIGKILL`、OOM、心跳假死强杀）：同退出码 `2` 进入指数退避与熔断器。
 
 ### 6.2 冷启动崩溃恢复（应对 `SIGKILL` / OOM / 宿主机断电）
 

@@ -66,8 +66,8 @@ flowchart LR
 外部 MCP（Model Context Protocol）服务器为 Agent 提供海量扩展工具，但也是最容易引发命名冲突、半初始化崩溃和内存爆炸的外部边界。
 
 #### 1. 统一命名空间与传输协议
-- 所有 MCP 工具强制注册为 **`mcp__<serverId>__<toolName>`**（双下划线分段），从根源上与内置工具和插件指令零冲突，默认标记 `deferred: true` 接入 `ToolSearch` 延迟加载防上下文爆炸；
-- 同时支持 **`stdio`**（本地子进程，强绑 `ctx.effect` 与进程树清理）和 **`Streamable HTTP`**（远程 MCP 服务，支持标准 Bearer/自定义头，凭据一律从 `ctx.config.getSecret()` 动态读取）。
+- 所有 MCP 工具强制注册为 **`mcp__<serverId>__<toolName>`**（双下划线分段），从根源上与内置工具和插件指令零冲突，默认标记 `deferred: true` 接入 `ToolSearch` 延迟加载防上下文爆炸；对应动态能力点 `mcp:<serverId>` 默认权限档位为 **`admin`**；
+- 同时支持 **`stdio`**（本地子进程，强绑 `ctx.effect` 与进程树清理）和 **`Streamable HTTP`**（远程 MCP 服务，支持标准 Bearer/自定义头与独立的 `GET` SSE 服务端通知通道监听 `notifications/tools/list_changed`，`${secret:...}` / `${env:...}` 凭据一律经 `ctx.config.getSecret()` 动态解析，不落盘明文）。
 
 #### 2. 两阶段代际原子交换（Two-Phase Generational Atomic Swap）
 每当某个 MCP Server 首次连接、断线重连或发来 `notifications/tools/list_changed` 通知时，绝不一边删旧工具一边零散注册新工具，而是执行严格的**两阶段代际交换**：
@@ -96,9 +96,10 @@ flowchart TB
    - **`spawn`（干净空白会话）**：新建 `agent_sessions` 行（`parent_session_id = parent.id`），零历史包袱，强制注入裁剪后的**工具白名单（Tool Allowlist）**与**不高于父会话的权限模式（单调收窄）**，最适合独立检索、总结、代码审查；
    - **`fork`（前缀快照分叉）**：新建 `agent_sessions` 行，并将父会话截至最近已完成 Turn 边界的规范投影前缀写入种子事件（仅复制已完成轮次，绝不复制父会话正在执行中的半残 Step），让子代理天然继承上下文背景而不污染父会话主线。
 2. **声明式 Markdown Profile**：支持在 `.elysia/agents/<name>.md` 或 `.agents/agents/<name>.md` 中用 Frontmatter + Markdown 正文声明子代理档案（`name`、`description`、`mode: spawn | fork`、`model`、`allowedTools`、`maxSteps`、系统指令正文），开箱即用、可纳入 Git 版本管理。
-3. **硬资源护栏**：
+3. **硬资源护栏与默认能力档位**：
    - 全局并发子代理上限 `maxConcurrentSubagents`（默认 **`8`**）；
    - 递归派生最大深度 `maxSubagentDepth`（默认 **`1`**，即默认只允许主代理派一层子代理，防止子代理套娃生孙代理耗尽预算与 Token）；
+   - 子代理派生工具（`subagent.*`）默认能力档位为 **`member`**，但子代理实际有效工具集与权限始终受父会话触发主体 `Principal` 与白名单的**单调收窄**约束（绝不允许提权）；
    - 取消级联：父会话或父 Turn 触发 `AbortSignal` 时，自动级联中止其名下全部活跃子代理（后台脱离模式按配置决定是否随会话归档中止）。
 4. **审批镜像与结果回流**：
    - 子代理命中 G3 审批时，审批单自动携带 `parentSessionId` 元数据，由融合层和 WebUI **无缝镜像回父会话所在频道/界面**展示给原发起人或管理员；
@@ -309,7 +310,7 @@ await this.ctx.effect(async function* () {
 |---|---|
 | **MCP `tools/list_changed` 在 Turn 中途到达** | 立即在后台完成 Phase 1 暂存与校验；Phase 2 原子切换推迟至当前活跃 Step/Turn 边界执行，绝不中途抽走正在使用的工具定义。 |
 | **MCP 新代际含重名工具或非法 Schema** | Phase 1 校验失败直接抛弃新代际，**整代回滚**（保留旧代际工具继续可用），防止外部 MCP 服务升级故障把本地正常工具一起拖垮。 |
-| **MCP `stdio` 子进程僵尸泄漏** | 每个子进程启动时独立进程组管理，关闭时先关 `stdin` + 发 `SIGTERM`，宽限期满仍存活则强杀进程树；异常崩溃按带抖动指数退避重连。 |
+| **MCP `stdio` 子进程僵尸泄漏** | 关闭时先关闭 `stdin` 给予优雅退出宽限期；宽限期满仍存活时，POSIX 对进程组发 `SIGTERM` 后升级 `SIGKILL`，Windows 直接调用 `taskkill /T /F` 强制清理整棵子进程树；异常崩溃按带抖动指数退避重连。 |
 | **子代理超深度递归或并发打满** | `depth >= maxDepth` 时直接向父模型返回结构化错误（`AGENT_SUBAGENT_DEPTH_EXCEEDED`），禁止再派生；并发达 `maxConcurrent` 时返回可重试退避或排队。 |
 | **子代理权限越界** | 子代理的有效工具集强制取 `父会话允许工具集 ∩ Profile allowedTools`，绝不允许父会话通过派生子代理实现“权限提权”。 |
 | **`SKILL.md` Frontmatter 损坏或路径穿越** | 单个坏技能文件只跳过该条目并记 `warn` 日志，绝不阻断其他正常技能加载；`${SKILL_DIR}` 仅做规范路径拼接且后续文件读取受工作区边界校验。 |

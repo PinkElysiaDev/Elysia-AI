@@ -40,16 +40,17 @@
 
 ### 2.3 权威事件订阅白名单（严禁通配符！）
 
-根据 [21 · 权威事件登记表](../../20-conventions/21-events-and-pipeline.md)，Cordis v4 事件总线为精确字符串哈希表，**全仓严禁 `ctx.on('config/*')`、`ctx.on('agent/*')` 等任何星号通配符写法**。`@elysia-ai/webui` 只能订阅以下**6 个精确权威事件白名单**（另通过 `@elysia-ai/kernel` 暴露的日志环形缓冲订阅器接收实时日志流）：
+根据 [21 · 权威事件登记表](../../20-conventions/21-events-and-pipeline.md)，Cordis v4 事件总线为精确字符串哈希表，**全仓严禁 `ctx.on('config/*')`、`ctx.on('agent/*')` 等任何星号通配符写法**。`@elysia-ai/webui` 只能订阅以下**7 个精确权威事件白名单**（6 个进环形补洞缓冲的可靠控制面事件 + 1 个走易失通道的 `agent/turn-delta` 逐 token 流；另通过 `@elysia-ai/kernel` 暴露的日志环形缓冲订阅器接收实时日志流）：
 
-| 精确事件名 | 来源包 | 转换为 WS 增量主题 | 说明 |
+| 精确事件名 | 来源包 | 转换为 WS 主题（通道） | 说明 |
 |---|---|---|---|
-| `config/reconciled` | `@elysia-ai/kernel` | `config.patch` | 推送配置快照版本号、RFC 6902 JSON Patch 增量与校验结果（所有密钥字段已脱敏） |
-| `plugin/status-changed` | `@elysia-ai/kernel` | `plugin.delta` | 推送单个 Fiber 状态迁移（`PENDING`/`LOADING`/`ACTIVE`/`FAILED`/`UNLOADING`/`DISPOSED`）与精确报错 |
-| `protocol/bot-status` | `@elysia-ai/protocol` | `bot.status` | 推送各平台 Bot 在线状态、延迟与断线原因 |
-| `agent/event-appended` | `@elysia-ai/agent` | `agent.stream` | 转发已落盘拿 `seq` 的 Agent 思维链、文本分片、工具调用与 Turn 终态帧 |
-| `agent/approval-requested` | `@elysia-ai/agent` | `approval.update` | 实时弹出待审批工具卡片与倒计时 |
-| `agent/approval-resolved` | `@elysia-ai/agent` | `approval.update` | 广播跨端审批结果（无论在群聊还是另一浏览器标签页点过批准，所有 WebUI 卡片瞬间同步收起） |
+| `config/reconciled` | `@elysia-ai/kernel` | `config.patch`（可靠 `seq`） | 推送配置快照版本号、RFC 6902 JSON Patch 增量与校验结果（所有密钥字段已脱敏） |
+| `plugin/status-changed` | `@elysia-ai/kernel` | `plugin.delta`（可靠 `seq`） | 推送单个 Fiber 状态迁移（`PENDING`/`LOADING`/`ACTIVE`/`FAILED`/`UNLOADING`/`DISPOSED`）与精确报错 |
+| `protocol/bot-status` | `@elysia-ai/protocol` | `bot.status`（可靠 `seq`） | 推送各平台 Bot 在线状态、延迟与断线原因 |
+| `agent/turn-delta` | `@elysia-ai/agent` | `agent.turnDelta`（易失 `volatile`，零 `seq`） | 经 `broadcastVolatile` 推送逐 token 流式文本与思维链草稿，不占用 2000 帧补洞环 |
+| `agent/event-appended` | `@elysia-ai/agent` | `agent.stream`（可靠 `seq`） | 转发已落盘拿 `seq` 的 Agent 消息、工具调用与 Turn 终态帧 |
+| `agent/approval-requested` | `@elysia-ai/agent` | `approval.update`（可靠 `seq`） | 实时弹出待审批工具卡片与倒计时 |
+| `agent/approval-resolved` | `@elysia-ai/agent` | `approval.update`（可靠 `seq`） | 广播跨端审批结果（无论在群聊还是另一浏览器标签页点过批准，所有 WebUI 卡片瞬间同步收起） |
 
 ---
 
@@ -96,7 +97,7 @@ flowchart TB
   subgraph KERNEL["L0 内核 (唯一强依赖)"]
     K_CFG["ctx.config (JSONC + Secret Redactor)"]
     K_LDR["ctx.loader (Fiber 树与诊断)"]
-    K_EVT["ctx.events (6 个精确白名单事件)"]
+    K_EVT["ctx.events (7 个精确白名单事件)"]
   end
 
   subgraph DP["L1~L4 数据平面 (可随时 L1 热重载，零影响控制面)"]
@@ -165,17 +166,17 @@ sequenceDiagram
   Note over C,GW: ── 1. 首次建立连接（无游标） ──
   C->>GW: WS Upgrade (携带 HttpOnly Cookie + 校验 Origin)
   GW-->>C: 101 Switching Protocols
-  C->>GW: hello { lastSeq: null, topics: ['config.patch','plugin.delta','log.tail','agent.stream','approval.update'] }
-  GW-->>C: welcome { serverEpoch, clientBuildHash, currentSeq: 1050, baseline: { configSummary, fibers, bots, pendingApprovals, recentLogs } }
+  C->>GW: hello { lastSeq: null, topics: ['config.patch','plugin.delta','log.tail','agent.stream','approval.update'], volatileTopics: ['agent.turnDelta'] }
+  GW-->>C: baseline { serverEpoch, clientBuildHash, currentSeq: 1050, baseline: { configRevision, fibers, bots, pendingApprovals, recentLogs } }
 
   Note over C,GW: ── 2. 正常运行期：逐帧增量推送 + 心跳 ──
   K->>RB: 收到 plugin/status-changed → 分配 seq=1051 并入环
-  RB-->>GW: 广播 delta { seq: 1051, topic: 'plugin.delta', payload: { id: 'adapter-onebot', status: 'ACTIVE' } }
-  GW-->>C: delta (seq=1051)
+  RB-->>GW: 广播 event { seq: 1051, topic: 'plugin.delta', payload: { id: 'adapter-onebot', status: 'ACTIVE' } }
+  GW-->>C: event (seq=1051)
   C->>C: 仅更新对应 Fiber 切片，localLastSeq = 1051
 
   loop 每 20s 心跳保活
-    GW-->>C: ping { ts }
+    GW-->>C: heartbeat { ts, serverEpoch }
     C->>GW: pong { ts }
   end
 
@@ -187,11 +188,11 @@ sequenceDiagram
   alt 同一次 serverEpoch 且 1051 仍在 2000 帧环形窗口内
     GW->>RB: 查询 seq > 1051 的全部增量帧
     RB-->>GW: 返回 [1052, 1053, 1054]
-    GW-->>C: delta (1052), delta (1053), delta (1054)
-    GW-->>C: replay_end { currentSeq: 1054, clientBuildHash }
+    GW-->>C: event (1052), event (1053), event (1054)
+    GW-->>C: replay_end { currentSeq: 1054, clientBuildHash, replayedCount: 3 }
     Note over C: 零丢帧追平！无白屏、无全量覆盖！
   else serverEpoch 变更 (发生过 L2 重启) 或 lastSeq 已滑出窗口
-    GW-->>C: resync_required { reason: 'cursor_expired' | 'epoch_changed', serverEpoch, clientBuildHash, currentSeq, baseline }
+    GW-->>C: baseline_required { reason: 'cursor_expired' | 'epoch_changed', serverEpoch, clientBuildHash, currentSeq, baseline }
     Note over C: 前端静默按域合并新 baseline（不刷新页面、不清空未提交草稿！）
   end
 ```
@@ -407,8 +408,9 @@ import { WsTopic } from './contracts.ts'
 export function bindAuthoritativeControlPlaneEvents(
   ctx: Context,
   broadcast: (topic: WsTopic, payload: unknown) => number,
+  broadcastVolatile: (topic: string, payload: unknown) => void,
 ): void {
-  // 严禁使用任何星号通配符订阅；必须逐项显式订阅 6 个精确权威事件白名单
+  // 严禁使用任何星号通配符订阅；必须逐项显式订阅 7 个精确权威事件白名单
   ctx.on('config/reconciled', (event) => {
     broadcast(WsTopic.CONFIG_PATCH, {
       rev: event.rev,
@@ -441,6 +443,10 @@ export function bindAuthoritativeControlPlaneEvents(
 
   ctx.on('protocol/bot-status', (event) => {
     broadcast(WsTopic.BOT_STATUS, event)
+  })
+
+  ctx.on('agent/turn-delta', (delta) => {
+    broadcastVolatile('agent.turnDelta', delta)
   })
 
   ctx.on('agent/event-appended', (record) => {
@@ -491,6 +497,10 @@ export type WsClientFrame =
       readonly volatileTopics?: readonly string[]
     }
   | {
+      readonly type: 'heartbeat'
+      readonly ts: number
+    }
+  | {
       readonly type: 'pong'
       readonly ts: number
     }
@@ -505,33 +515,14 @@ export interface WsBaselinePayload {
 
 export type WsServerFrame =
   | {
-      readonly type: 'welcome'
+      readonly type: 'baseline'
       readonly serverEpoch: string
       readonly clientBuildHash: string
       readonly currentSeq: number
       readonly baseline: WsBaselinePayload
     }
   | {
-      readonly type: 'delta'
-      readonly seq: number
-      readonly ts: number
-      readonly topic: WsTopic
-      readonly payload: unknown
-    }
-  | {
-      /** 高频易失帧：无 seq、不入环形缓冲、不参与补洞重放 */
-      readonly type: 'volatile'
-      readonly ts: number
-      readonly topic: string
-      readonly payload: unknown
-    }
-  | {
-      readonly type: 'replay_end'
-      readonly currentSeq: number
-      readonly clientBuildHash: string
-    }
-  | {
-      readonly type: 'resync_required'
+      readonly type: 'baseline_required'
       readonly reason: 'cursor_expired' | 'epoch_changed'
       readonly serverEpoch: string
       readonly clientBuildHash: string
@@ -539,8 +530,36 @@ export type WsServerFrame =
       readonly baseline: WsBaselinePayload
     }
   | {
-      readonly type: 'ping'
+      readonly type: 'event'
+      readonly seq: number
       readonly ts: number
+      readonly topic: WsTopic
+      readonly payload: unknown
+    }
+  | {
+      readonly type: 'replay_end'
+      readonly currentSeq: number
+      readonly clientBuildHash: string
+      readonly replayedCount: number
+    }
+  | {
+      /** 高频易失帧：无 seq、不入环形缓冲、不参与补洞重放（如 'agent.turnDelta'、'audio.levels'） */
+      readonly type: 'volatile'
+      readonly ts: number
+      readonly topic: string
+      readonly payload: unknown
+    }
+  | {
+      readonly type: 'system.notice'
+      readonly seq: number
+      readonly ts: number
+      readonly topic: typeof WsTopic.SYSTEM_NOTICE
+      readonly payload: unknown
+    }
+  | {
+      readonly type: 'heartbeat'
+      readonly ts: number
+      readonly serverEpoch: string
     }
   | {
       readonly type: 'error'
@@ -603,7 +622,7 @@ export type WsServerFrame =
 - **结构**：固定容量循环数组（默认 `2000` 条，由 `webui.ws.replayBufferSize` 配置），维护单调递增 `currentSeq` 与最早存活序号 `oldestSeq`。
 - **补洞判定**：当客户端重连提交 `{ lastSeq, serverEpoch }`：
   - 若 `serverEpoch === currentEpoch && lastSeq >= oldestSeq - 1 && lastSeq <= currentSeq`：截取 `(lastSeq, currentSeq]` 区间内且匹配客户端订阅 `topics` 的全部帧，顺序下发并附 `replay_end`；
-  - 否则（发生过 L2 进程重启，或断线太久导致 `lastSeq < oldestSeq - 1`）：直接下发 `resync_required` 携带精简 `baseline` 快照，绝不触发 `location.reload()`。
+  - 否则（发生过 L2 进程重启，或断线太久导致 `lastSeq < oldestSeq - 1`）：直接下发 `baseline_required` 携带精简 `baseline` 快照，绝不触发 `location.reload()`。
 
 ### 5.3 `elysia.config.json` 中 `webui` 配置段（Zod Schema）
 
@@ -657,7 +676,7 @@ export type WebuiConfig = z.infer<typeof WebuiConfigSchema>
 
 | 风险场景 | 防护机制与确定性行为 |
 |---|---|
-| **慢速浏览器标签页拖垮服务端内存（WS 背压）** | 每次向某客户端发送帧前检查 `socket.bufferedAmount`：超过 `maxBufferedBytes / 2`（默认 2MB）时优先丢弃该连接的低优先级 `log.tail` 帧；若超过 `maxBufferedBytes`（默认 4MB）仍持续积压，服务端以自定义关闭码 `4008 Slow Consumer` 断开该单个连接，客户端重连后自动通过 `resync_required` 恢复，**绝不导致 Node 进程 OOM**。 |
+| **慢速浏览器标签页拖垮服务端内存（WS 背压）** | 每次向某客户端发送帧前检查 `socket.bufferedAmount`：超过 `maxBufferedBytes / 2`（默认 2MB）时优先丢弃该连接的低优先级 `log.tail` 帧；若超过 `maxBufferedBytes`（默认 4MB）仍持续积压，服务端以自定义关闭码 `4008 Slow Consumer` 断开该单个连接，客户端重连后自动通过 `baseline_required` 恢复，**绝不导致 Node 进程 OOM**。 |
 | **登录暴力破解** | `/api/auth/login` 按 `(remoteIp, username)` 维护内存滑动窗口限流（5 分钟内连续失败 5 次锁定 15 分钟，返回 `429 WEBUI_RATE_LIMITED`）；密码比对统一使用 `crypto.timingSafeEqual` 防时序侧信道攻击。 |
 | **RPC 长耗时取消与超时** | 每个 HTTP RPC 均将 Web Standard `c.req.raw.signal` 与默认 30s 超时信号经 `AbortSignal.any(...)` 合成后传入 `rpcCtx.signal`；浏览器切换页面取消请求时，后端长查询立即中止释放资源。 |
 | **DB 热切瞬间并发访问 `explorer.*`** | `explorer` RPC 在执行前通过 `ctx.get('db', true)` 做严格模式探测；若 `ctx.db` 处于 `UNLOADING` / `LOADING` / `FAILED`，立刻返回 HTTP `503` 与 `KERNEL_SERVICE_UNAVAILABLE`（`retryable: true`），绝不触碰半初始化连接池。 |
@@ -676,7 +695,7 @@ export type WebuiConfig = z.infer<typeof WebuiConfigSchema>
 | `WEBUI_ORIGIN_REJECTED` | 403 | 否 | 跨站请求或 WS 握手的 `Origin` / `Host` 未命中白名单，拦截 CSRF / CSWSH |
 | `WEBUI_PUBLIC_PATH_FORBIDDEN` | 403 | 否 | 插件调用 `registerPublicApp` 越出 `/overlay` 或 `/public/<pluginId>` 白名单，或试图劫持 `/api/*`、`/apps/*`、`/healthz`、`/readyz` |
 | `WEBUI_RPC_METHOD_NOT_FOUND` | 404 | 否 | 请求的 `:namespace/:method` 未注册或对应插件已卸载 |
-| `WEBUI_REPLAY_CURSOR_EXPIRED` | 410 | 否 | 请求的 `lastSeq` 超出环形缓冲窗口（WS 场景下以 `resync_required` 帧静默自愈） |
+| `WEBUI_REPLAY_CURSOR_EXPIRED` | 410 | 否 | 请求的 `lastSeq` 超出环形缓冲窗口（WS 场景下以 `baseline_required` 帧静默自愈） |
 | `WEBUI_PAYLOAD_TOO_LARGE` | 413 | 否 | JSON RPC 请求体或二进制上传超过 `maxUploadBytes` 限额 |
 | `WEBUI_RATE_LIMITED` | 429 | 是 | 触发登录防爆破或高频写接口限流 |
 | `KERNEL_SERVICE_UNAVAILABLE` | 503 | 是 | 该 RPC 可选依赖的数据平面服务（如 `db` / `agent`）正离线或 L1 重载中 |
@@ -690,7 +709,7 @@ export type WebuiConfig = z.infer<typeof WebuiConfigSchema>
 | **T-441-01** | **无数据库冷启动可用性** | 故意将 `database.url` 设为非法不可达地址启动系统 | P2 阶段 `ctx.webui` 正常监听端口；管理员可登录、调用 `diagnostics.logsTail` 与 `config.getSnapshot`；`explorer.tables` 返回 `503 KERNEL_SERVICE_UNAVAILABLE` 而非崩溃。 |
 | **T-441-02** | **修改 `database.url` 零断连压测** | 保持 3 个活跃 WS 客户端与登录态，通过 `config.applyPatch` 将 SQLite 路径切换到新库触发 L1 重载 | 全程 3 条 WS 连接 `close` 事件计数为 `0`；鉴权 Cookie 持续有效；WS 实时收到 `plugin.delta` 展示 `db` 卸载→重建→就绪全过程。 |
 | **T-441-03** | **Observer 只读角色 Fail-Closed 拦截** | 使用 `observer` 凭据遍历调用 `config.applyPatch`、`secrets.setKey`、`approvals.resolve`、`plugins.reloadEntry` | 100% 在网关中间件层被拒（HTTP `403 WEBUI_FORBIDDEN`），业务 Handler 执行计数严格为 `0`；所有 `observer` 只读 RPC 正常返回 `200`。 |
-| **T-441-04** | **WS 断线 `lastSeq` 补洞与窗口溢出自愈** | 客户端记录 `seq=100` 后人为断开连接，期间服务端广播 15 帧后重连；再测试断线期间广播 2500 帧（超出 2000 窗口）后重连 | 前者精确补回 `101..115` + `replay_end` 且零重复；后者下发 `resync_required` 携带新 `baseline`，不触发前端整页刷新。 |
+| **T-441-04** | **WS 断线 `lastSeq` 补洞与窗口溢出自愈** | 客户端记录 `seq=100` 后人为断开连接，期间服务端广播 15 帧后重连；再测试断线期间广播 2500 帧（超出 2000 窗口）后重连 | 前者精确补回 `101..115` + `replay_end` 且零重复；后者下发 `baseline_required` 携带新 `baseline`，不触发前端整页刷新。 |
 | **T-441-05** | **CSWSH 与 DNS Rebinding 阻断** | 使用合法管理员 Cookie，但伪造 `Origin: https://evil.example` 发起 `/api/ws` 升级与 `POST /api/rpc/config/applyPatch` | 两类请求均被立即拦截返回 `403 WEBUI_ORIGIN_REJECTED`，WS 握手未建立。 |
 | **T-441-06** | **全出口密钥自动掩码** | 在 `data/secrets.json` 写入测试密钥 `sk-test-998877`，调用 `config.getSnapshot` 并故意制造一条含该密钥字符串的错误日志 | RPC 响应仅见 `{ masked: true, display: '***' }`；日志流与异常详情中 `sk-test-998877` 出现次数为 `0`。 |
 | **T-441-07** | **慢消费端 WS 背压隔离** | 构造一个停止读取 socket 缓冲区的恶意客户端，同时向系统灌入高频日志流 | 仅该慢连接在达到 `maxBufferedBytes` 后被以 `4008` 切断，其余正常客户端延迟不受影响，服务端 RSS 内存稳定有界。 |

@@ -2,7 +2,7 @@
 
 **以 Agent 为一等公民的新时代通用 Bot 框架**——以 **Cordis v4** 为插件与可逆副作用底座，自研跨平台协议交换层（原生支持 Satori v1 双向联邦），重构现代化 Bot 插件运行时并从根源消灭 Koishi 六大痛点，将 **Agent 内核与聊天平台深度原生融合**，配合**控制面常驻、全程不重启的 WebUI**。
 
-> 当前仓库状态：**已落地并经全面代码审计与安全加固的 Monorepo 实现**——包含 **25 个 TypeScript Workspace 包**（9 个 `packages/` 核心包含私有测试夹具 `@elysia-ai/test-utils` + 14 个 `plugins/` 官方 L6 插件 + 2 个 `apps/` 应用 `@elysia-ai/cli` / `@elysia-ai/starter`）与 **2 个可选原生 C++20 执行器**（`native/audio-executor`、`native/live2d-executor`），配套完整 6 道 CI 门禁、真实 PostgreSQL 16 契约测试、Playwright 浏览器 E2E 与 L4 混沌演练套件。
+> 当前仓库状态：**已落地并经全面代码审计与安全加固的 Monorepo 实现**——包含 **25 个 TypeScript Workspace 包**（9 个 `packages/` 核心包含私有测试夹具 `@elysia-ai/test-utils` + 14 个 `plugins/` 官方 L6 插件 + 2 个 `apps/` 应用 `@elysia-ai/cli` / `@elysia-ai/starter`）与 **1 个可选原生 C++20 音频执行器**（`native/audio-executor`，Live2D 采用跨平台 WebGL2 渲染，零 C++ 图形执行器依赖），配套完整 6 道 CI 门禁、真实 PostgreSQL 16 契约测试、Playwright 浏览器 E2E 与 L4 混沌演练套件。
 
 ---
 
@@ -39,14 +39,14 @@
                                                     └───────────────────┘
   ═══════════════════════════════════════════════════════════════════════
   底座：@elysia-ai/kernel（Cordis v4 精确锁版 + V6 补丁 · JSONC 热协调）
-  扩展：14 个 L6 官方插件 + 可选 C++20 原生执行器（audio-executor / live2d-executor）
+  扩展：14 个 L6 官方插件 + 可选 C++20 原生音频执行器（audio-executor）
 ```
 
 ---
 
 ## 快速开始
 
-环境要求：**Node.js ≥ 24.9.0**、**pnpm 10**（原生 C++20 执行器仅在按需启用音频/Live2D 直播插件时需要 CMake + C++20 编译器）。
+环境要求：**Node.js ≥ 24.9.0**、**pnpm 10**（原生 C++20 音频执行器仅在按需启用本地音频播放插件 `@elysia-ai/plugin-audio` 时需要 CMake + C++20 编译器；Live2D 使用跨平台 WebGL2 渲染，无需 C++ 编译）。
 
 ```bash
 # 1. 安装工作区依赖（自动应用 patches/cordis@4.0.0-rc.12.patch）
@@ -82,11 +82,11 @@ pnpm run test:smoke          # G6: 包 exports 完整性、前端零 Node 泄漏
 
 # 浏览器 E2E、原生 C++20 与真实 PostgreSQL 16 验证
 pnpm run test:e2e            # L3: Playwright 真 Chromium WebUI 与 MCP Apps 沙箱 E2E
-pnpm run test:native         # Native: 异地 CMake Release 编译 + CTest + 双执行器 WS 协议 E2E
+pnpm run test:native         # Native: 异地 CMake Release 编译 + CTest + audio-executor WS 协议 E2E
 pnpm run test:pg             # G4/PG: 配合 docker-compose.test.yml + ELYSIA_TEST_PG_URL 实跑 23 表 PG 16 契约
 ```
 
-> **一键本地常规巡检**：`pnpm run check` 依次执行 `typecheck`、`lint`、`test`（含 `pretest` 自动构建校验 `scripts/ensure-built.mjs`）、`check:deps` 与 `check:docs`。
+> **一键本地常规巡检**：`pnpm run check` 依次执行 `typecheck`、`lint`、`test`、`check:deps`、`check:capabilities` 与 `check:docs`（并由 `pretypecheck` / `precheck` / `pretest*` 统一挂载 `scripts/ensure-built.mjs` 保障全新克隆自动构建）。
 
 ---
 
@@ -100,7 +100,7 @@ pnpm run test:pg             # G4/PG: 配合 docker-compose.test.yml + ELYSIA_TE
 | **数据** | `docs/30-data/` | 12 张核心数据库表全量 DDL（SQLite/PG）、四分存储模型、迁移与一致性策略 | [数据库表结构 DDL](docs/30-data/30-database-schema.md) |
 | **子模块分页** | `docs/40-modules/` | **19 份独立子模块规范**，覆盖 `kernel / protocol / runtime / agent / webui / ops` 六大域 | [子模块分页总索引](docs/40-modules/40-index.md) |
 | **工程与路线** | `docs/50-engineering/` | 分层测试策略、质量门禁、垂直切片路线图（Phase 1→3）与核心风险登记 | [测试策略与质量门禁](docs/50-engineering/50-testing-and-quality.md) |
-| **B 站直播套件** | `docs/60-vtuber-plugins/` | 6 个官方 L6 直播插件（B 站三模适配器、双总线音频、Live2D、点歌台、TTS、导播台/OBS）+ 2 个 C++ 原生执行器 | [B 站直播插件套件总览](docs/60-vtuber-plugins/60-vtuber-suite-overview.md) |
+| **B 站直播套件** | `docs/60-vtuber-plugins/` | 6 个官方 L6 直播插件（B 站三模适配器、双总线音频、跨平台 WebGL2 Live2D、点歌台、TTS、导播台/OBS）+ 1 个 C++20 原生音频执行器 | [B 站直播插件套件总览](docs/60-vtuber-plugins/60-vtuber-suite-overview.md) |
 
 ---
 

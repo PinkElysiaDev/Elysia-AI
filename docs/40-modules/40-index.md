@@ -189,7 +189,7 @@ flowchart TB
 
 本目录（`docs/40-modules/`）的 **19 份子模块分页**专指 Elysia-AI 的 **L0–L5 核心架构**（及 `451` 标准 CLI 运维入口），旨在保持核心底座规范的边界清晰与低熵。基于 L0–L5 统一底座构建的大型 L6 垂直领域官方插件套件均独立成章沉淀于专属目录，按需查阅、按需启用，绝不反向侵入核心包：
 
-- **B 站直播 Vtuber 官方插件套件（`docs/60-vtuber-plugins/`）**：详见总览 [60-vtuber-suite-overview.md](../60-vtuber-plugins/60-vtuber-suite-overview.md)——包含 `adapter-bililive`、`plugin-audio`、`plugin-live2d`、`plugin-jukebox`、`plugin-tts`、`plugin-live-studio` 6 个零侵入 L6 官方插件、11 张双下划线物理隔离插件表，以及 2 个无状态 C++20 原生执行器（`native/`）。
+- **B 站直播 Vtuber 官方插件套件（`docs/60-vtuber-plugins/`）**：详见总览 [60-vtuber-suite-overview.md](../60-vtuber-plugins/60-vtuber-suite-overview.md)——包含 `adapter-bililive`、`plugin-audio`、`plugin-live2d`、`plugin-jukebox`、`plugin-tts`、`plugin-live-studio` 6 个零侵入 L6 官方插件、11 张双下划线物理隔离插件表，以及 1 个无状态 C++20 原生音频执行器（`native/audio-executor`，Live2D 采用跨平台 WebGL2 渲染）。
 
 ---
 
