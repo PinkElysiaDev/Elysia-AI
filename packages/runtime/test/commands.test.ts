@@ -898,12 +898,17 @@ describe('CommandService (ctx.commands)', () => {
     expect(fallbackTexts).toEqual(chatMessages)
     expect(bot.sent).toEqual([])
 
-    // Matched command with unclosed quote STILL reports syntax error (RUNTIME_COMMAND_INVALID_ARGS)
+    // Matched command with unclosed quote STILL reports localized syntax error (never raw i18n key)
     expect(() => ctx.commands.resolve([h.text('/kick "unterminated')])).toThrowError(
       expect.objectContaining({ code: CommandErrorCode.INVALID_ARGS }),
     )
     await ctx.runtime.dispatchInbound(makeCommandEvent({ text: '/kick "unterminated' }))
     expect(bot.sent).toHaveLength(1)
+    expect(bot.sent[0]).not.toContain('runtime.command.unclosedQuote')
+    expect(bot.sent[0]).toContain('未闭合的引号')
+    expect(ctx.i18n.t('runtime.command.unclosedQuote', { quote: '"', offset: 6 }, 'en')).toContain(
+      'Unclosed quote',
+    )
 
     // Fuzzy typo candidate for 'help' ('halp') with unclosed quote ALSO reports syntax error
     expect(() => ctx.commands.resolve([h.text('/halp "unterminated')])).toThrowError(

@@ -304,6 +304,8 @@ export {
   ScheduleType,
 } from './scheduler/service.ts'
 
+export { isQualifiedScopeId, validateScopedTarget } from './shared/scope-id.ts'
+
 /** Canonical package identifier for `@elysia-ai/runtime`. */
 export const RUNTIME_PACKAGE_NAME = '@elysia-ai/runtime' as const
 

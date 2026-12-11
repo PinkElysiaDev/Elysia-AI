@@ -12,6 +12,7 @@ import {
   type FilterScopeProvider,
   Service,
 } from '@elysia-ai/kernel'
+import { validateScopedTarget } from '../shared/scope-id.ts'
 import {
   type CompiledFilter,
   type CompileFilterOptions,
@@ -238,20 +239,21 @@ function createDryRunFromDynamic(
 }
 
 function assertValidRuleScope(scopeType: RuleScopeType, scopeId: string, pluginId: string): void {
-  if (scopeType === RuleScopeType.GLOBAL && scopeId !== WILDCARD_KEY) {
+  const scopeError = validateScopedTarget(scopeType, scopeId)
+  if (scopeError !== null) {
     throw new ElysiaError({
       code: FilterErrorCode.SYNTAX_ERROR,
       domain: ErrorDomain.FILTER,
-      message: 'Global channel_rules entries must use scopeId "*"',
+      message: scopeError,
       httpStatus: HTTP_STATUS_BAD_REQUEST,
       details: { scopeType, scopeId },
     })
   }
-  if (scopeId.trim().length === 0 || pluginId.trim().length === 0) {
+  if (pluginId.trim().length === 0) {
     throw new ElysiaError({
       code: FilterErrorCode.SYNTAX_ERROR,
       domain: ErrorDomain.FILTER,
-      message: 'channel_rules scopeId and pluginId must be non-empty strings',
+      message: 'channel_rules pluginId must be a non-empty string',
       httpStatus: HTTP_STATUS_BAD_REQUEST,
       details: { scopeType, scopeId, pluginId },
     })

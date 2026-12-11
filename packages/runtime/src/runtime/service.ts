@@ -556,6 +556,7 @@ export class RuntimeServiceImpl extends Service implements RuntimeService {
     this.antiEcho = new AntiEchoGuard({
       capacity: options.antiEchoCapacity ?? DEFAULT_ANTI_ECHO_CAPACITY,
       ttlMs: options.echoWindowMs ?? DEFAULT_ANTI_ECHO_TTL_MS,
+      getTtlMs: () => this.resolveEchoWindowMs(),
     })
     this.degradedActions = new DegradedActionStore()
     this.channelCache = new BoundedChannelCache(
@@ -678,13 +679,19 @@ export class RuntimeServiceImpl extends Service implements RuntimeService {
     const gate = await this.evaluateSelfMessageGate(event, traceId)
     if (gate.shouldDrop) return
 
-    const session = await this.assembleInboundSession(event, traceId, gate)
+    const sessionAbortController = new AbortController()
+    const sessionSignal = AbortSignal.any([
+      this.serviceAbortController.signal,
+      sessionAbortController.signal,
+    ])
+    const session = await this.assembleInboundSession(event, traceId, gate, sessionSignal)
     this.serviceCtx.emit(session, RUNTIME_SESSION_CREATED_EVENT, session)
 
     try {
       await this.executePipeline(session, gate.isSelfObserveOnly, gate.isUnrouted, currentDepth)
     } finally {
       session.markDisposed()
+      sessionAbortController.abort()
     }
   }
 
@@ -901,6 +908,13 @@ export class RuntimeServiceImpl extends Service implements RuntimeService {
     return this.getDeps().config.getSnapshot().data.runtime as ExtendedRuntimeConfig
   }
 
+  private resolveEchoWindowMs(): number {
+    return resolvePositiveInt(
+      this.options.echoWindowMs ?? this.getRuntimeConfig().echoWindowMs,
+      DEFAULT_ANTI_ECHO_TTL_MS,
+    )
+  }
+
   private now(): number {
     return this.options.now?.() ?? Date.now()
   }
@@ -1004,10 +1018,7 @@ export class RuntimeServiceImpl extends Service implements RuntimeService {
       this.options.maxSelfEchoHops ?? runtimeCfg.maxSelfEchoHops,
       DEFAULT_MAX_SELF_ECHO_HOPS,
     )
-    const echoWindowMs = resolvePositiveInt(
-      this.options.echoWindowMs ?? runtimeCfg.echoWindowMs,
-      DEFAULT_ANTI_ECHO_TTL_MS,
-    )
+    const echoWindowMs = this.resolveEchoWindowMs()
     const echoHop = this.antiEcho.resolveEchoHop({
       platform: event.platform,
       botId: event.botId,
@@ -1183,6 +1194,7 @@ export class RuntimeServiceImpl extends Service implements RuntimeService {
       readonly echoHop: number
       readonly channel: ChannelRecord | null
     },
+    signal: AbortSignal,
   ): Promise<InboundSessionImpl> {
     const deps = this.getDeps()
     const identityPlatform = resolveEventIdentityPlatform(event)
@@ -1211,7 +1223,7 @@ export class RuntimeServiceImpl extends Service implements RuntimeService {
       isMentionedSelf: isBotMentionedInEvent(event),
       observeOnly: gate.isSelfObserveOnly || gate.isUnrouted,
       echoHop: gate.echoHop,
-      signal: this.serviceAbortController.signal,
+      signal,
       isStrictDisposedGuard:
         this.options.isStrictDisposedGuard ??
         this.getRuntimeConfig().strictSessionDisposedGuard === true,

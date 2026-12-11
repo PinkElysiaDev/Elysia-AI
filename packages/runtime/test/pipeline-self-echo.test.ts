@@ -940,6 +940,93 @@ describe('RuntimeService inbound pipeline & self-message governance', () => {
     expect(outboundFilterFn?.(fakeScopedDetached)).toBe(false)
     expect(outboundFilterFn?.(detachedKernel.root)).toBe(false)
   })
+
+  it('R2-D6: aborts each session.signal on pipeline exit without affecting other sessions', async () => {
+    const { ctx } = await createRuntimeHarness()
+    const capturedSignals: AbortSignal[] = []
+    let observedActiveDuringPipeline = false
+
+    ctx.runtime.middleware(async (session) => {
+      capturedSignals.push(session.signal)
+      observedActiveDuringPipeline = !session.signal.aborted
+      return handled()
+    })
+
+    await ctx.runtime.dispatchInbound(makeInboundEvent({ messageId: 'sig-1', text: 'first' }))
+    expect(observedActiveDuringPipeline).toBe(true)
+    expect(capturedSignals[0]?.aborted).toBe(true)
+
+    observedActiveDuringPipeline = false
+    await ctx.runtime.dispatchInbound(makeInboundEvent({ messageId: 'sig-2', text: 'second' }))
+    expect(observedActiveDuringPipeline).toBe(true)
+    expect(capturedSignals[1]?.aborted).toBe(true)
+    expect(capturedSignals[0]).not.toBe(capturedSignals[1])
+  })
+
+  it('R2-N3: applies hot-reloaded runtime.echoWindowMs dynamically to anti-echo fingerprint TTL', async () => {
+    let dynamicTtlMs = 15_000
+    const guard = new AntiEchoGuard({
+      capacity: 16,
+      getTtlMs: () => dynamicTtlMs,
+    })
+
+    guard.recordOutbound({
+      platform: 'onebot',
+      botId: 'bot-1',
+      channelId: 'ch-ttl',
+      messageIds: ['msg-ttl-1'],
+      text: 'hello dynamic ttl',
+      echoHop: 1,
+      now: 1_000,
+    })
+
+    // Still live at t=5_000 under 15s window
+    expect(
+      guard.resolveEchoHop({
+        platform: 'onebot',
+        botId: 'bot-1',
+        channelId: 'ch-ttl',
+        messageId: 'msg-ttl-1',
+        text: 'hello dynamic ttl',
+        now: 5_000,
+      }),
+    ).toBe(1)
+
+    // Shrinking window to 2_000 expires the tracked entry immediately at t=5_000
+    dynamicTtlMs = 2_000
+    expect(
+      guard.resolveEchoHop({
+        platform: 'onebot',
+        botId: 'bot-1',
+        channelId: 'ch-ttl',
+        messageId: 'msg-ttl-1',
+        text: 'hello dynamic ttl',
+        now: 5_000,
+      }),
+    ).toBe(0)
+
+    // Expanding window to 30_000 retains newly recorded entry past legacy 15s default
+    dynamicTtlMs = 30_000
+    guard.recordOutbound({
+      platform: 'onebot',
+      botId: 'bot-1',
+      channelId: 'ch-ttl',
+      messageIds: ['msg-ttl-2'],
+      text: 'long window entry',
+      echoHop: 2,
+      now: 10_000,
+    })
+    expect(
+      guard.resolveEchoHop({
+        platform: 'onebot',
+        botId: 'bot-1',
+        channelId: 'ch-ttl',
+        messageId: 'msg-ttl-2',
+        text: 'long window entry',
+        now: 30_000,
+      }),
+    ).toBe(2)
+  })
 })
 
 describe('SchedulerService (M2 baseline)', () => {

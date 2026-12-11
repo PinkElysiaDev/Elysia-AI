@@ -24,6 +24,8 @@ export interface AntiEchoGuardOptions {
   readonly capacity?: number
   /** Entry retention window in milliseconds (defaults to `15000`). */
   readonly ttlMs?: number
+  /** Optional dynamic TTL provider queried on record, lookup, and sweep for L0 config hot reload. */
+  readonly getTtlMs?: () => number | undefined
 }
 
 /** Outbound message metadata recorded after delivery to detect self-echo loops. */
@@ -34,6 +36,7 @@ export interface AntiEchoRecordInput {
   readonly messageIds: readonly string[]
   readonly text: string
   readonly echoHop: number
+  readonly ttlMs?: number
   readonly now?: number
 }
 
@@ -67,7 +70,8 @@ export interface AntiEchoPassthroughBurstVerdict {
 
 interface TrackedEchoEntry {
   readonly echoHop: number
-  readonly expiresAt: number
+  readonly recordedAt: number
+  readonly pinnedTtlMs?: number
 }
 
 function resolvePositiveInt(value: number | undefined, fallback: number): number {
@@ -155,18 +159,20 @@ export function isEchoHopExceeded(
  */
 export class AntiEchoGuard {
   readonly #capacity: number
-  readonly #ttlMs: number
+  readonly #defaultTtlMs: number
+  readonly #getTtlMs: (() => number | undefined) | undefined
   readonly #entries = new Map<string, TrackedEchoEntry>()
   readonly #passthroughWindows = new Map<string, number[]>()
 
   /**
    * Construct a bounded {@link AntiEchoGuard}.
    *
-   * @param options - Optional capacity and TTL overrides.
+   * @param options - Optional capacity, static TTL, and dynamic TTL provider overrides.
    */
   constructor(options?: AntiEchoGuardOptions) {
     this.#capacity = resolvePositiveInt(options?.capacity, DEFAULT_ANTI_ECHO_CAPACITY)
-    this.#ttlMs = resolvePositiveInt(options?.ttlMs, DEFAULT_ANTI_ECHO_TTL_MS)
+    this.#defaultTtlMs = resolvePositiveInt(options?.ttlMs, DEFAULT_ANTI_ECHO_TTL_MS)
+    this.#getTtlMs = options?.getTtlMs
   }
 
   /** Number of currently retained fingerprint entries. */
@@ -181,8 +187,10 @@ export class AntiEchoGuard {
    */
   recordOutbound(input: AntiEchoRecordInput): void {
     const now = resolveTimestampMs(input.now)
-    const expiresAt = now + this.#ttlMs
+    const pinnedTtlMs =
+      input.ttlMs !== undefined ? resolvePositiveInt(input.ttlMs, this.#resolveTtlMs()) : undefined
     const hop = Math.max(1, normalizeHopCount(input.echoHop))
+    const entry: TrackedEchoEntry = { echoHop: hop, recordedAt: now, pinnedTtlMs }
 
     for (const messageId of input.messageIds) {
       if (messageId.length === 0) continue
@@ -193,7 +201,7 @@ export class AntiEchoGuard {
         input.channelId,
         messageId,
       )
-      this.#setBounded(idKey, { echoHop: hop, expiresAt })
+      this.#setBounded(idKey, entry)
     }
 
     const trimmedText = input.text.trim()
@@ -205,7 +213,7 @@ export class AntiEchoGuard {
         input.channelId,
         computeEchoContentFingerprint(trimmedText),
       )
-      this.#setBounded(hashKey, { echoHop: hop, expiresAt })
+      this.#setBounded(hashKey, entry)
     }
   }
 
@@ -261,7 +269,7 @@ export class AntiEchoGuard {
    */
   tryConsumePassthroughSlot(input: AntiEchoPassthroughBurstInput): AntiEchoPassthroughBurstVerdict {
     const now = resolveTimestampMs(input.now)
-    const windowMs = resolvePositiveInt(input.windowMs, this.#ttlMs)
+    const windowMs = resolvePositiveInt(input.windowMs, this.#resolveTtlMs())
     const limit = resolvePassthroughBurstLimit(input.maxSelfEchoHops)
     if (limit === null) {
       return Object.freeze({ isAllowed: false, currentCount: 0, limit: 0, windowMs })
@@ -290,14 +298,15 @@ export class AntiEchoGuard {
    */
   sweepExpired(now: number = Date.now()): number {
     const safeNow = resolveTimestampMs(now)
+    const currentTtlMs = this.#resolveTtlMs()
     let evicted = 0
     for (const [key, entry] of this.#entries) {
-      if (entry.expiresAt <= safeNow) {
+      if (this.#isEntryExpired(entry, safeNow, currentTtlMs)) {
         this.#entries.delete(key)
         evicted += 1
       }
     }
-    this.#sweepExpiredWindows(safeNow - this.#ttlMs)
+    this.#sweepExpiredWindows(safeNow - currentTtlMs)
     return evicted
   }
 
@@ -307,10 +316,20 @@ export class AntiEchoGuard {
     this.#passthroughWindows.clear()
   }
 
+  #resolveTtlMs(): number {
+    const dynamicTtl = this.#getTtlMs?.()
+    return resolvePositiveInt(dynamicTtl, this.#defaultTtlMs)
+  }
+
+  #isEntryExpired(entry: TrackedEchoEntry, now: number, currentTtlMs: number): boolean {
+    const effectiveTtlMs = entry.pinnedTtlMs ?? currentTtlMs
+    return entry.recordedAt + effectiveTtlMs <= now
+  }
+
   #readLiveEntry(key: string, now: number): TrackedEchoEntry | null {
     const entry = this.#entries.get(key)
     if (entry === undefined) return null
-    if (entry.expiresAt <= now) {
+    if (this.#isEntryExpired(entry, now, this.#resolveTtlMs())) {
       this.#entries.delete(key)
       return null
     }

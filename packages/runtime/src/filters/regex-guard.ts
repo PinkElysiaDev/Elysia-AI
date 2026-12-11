@@ -73,6 +73,7 @@ interface ExprAnalysis {
   readonly hasVariableQuantifier: boolean
   readonly hasAnyQuantifier: boolean
   readonly isAssertionOnly: boolean
+  readonly isStartAnchor: boolean
   readonly maxExpansion: number
   readonly ambiguityFactor: number
   readonly firstSet: CharDomain
@@ -338,6 +339,7 @@ class LinearRegexAnalyzer {
       hasVariableQuantifier: hasVariableQuantifier || isNullableAlternation,
       hasAnyQuantifier,
       isAssertionOnly,
+      isStartAnchor: false,
       maxExpansion,
       ambiguityFactor,
       firstSet,
@@ -357,28 +359,60 @@ class LinearRegexAnalyzer {
   }
 
   #assertNoOverlappingSequentialQuantifiers(items: readonly ExprAnalysis[]): void {
+    const isTopLevelStartAnchored = this.#groupDepth === 0 && items[0]?.isStartAnchor === true
     let activeVariableDomain: CharDomain | null = null
+    let interveningFixedSeparator: CharDomain | null = null
+    let hasUsedSeparatorBypass = false
+
     for (const item of items) {
-      if (activeVariableDomain !== null && item.hasVariableQuantifier) {
-        if (hasDomainOverlap(activeVariableDomain, item.firstSet)) {
-          throw new UnsafeRegexSyntaxError(
-            'Sequential overlapping variable quantifiers can cause superlinear backtracking',
-          )
-        }
-      }
       if (item.hasVariableQuantifier) {
+        if (
+          activeVariableDomain !== null &&
+          hasDomainOverlap(activeVariableDomain, item.firstSet)
+        ) {
+          // A start-anchored `A+ S B+` chain stays O(N) when fixed separator `S` is strictly
+          // disjoint from non-nullable `B` (e.g. email `^[\w.-]+@[\w.-]+\.\w+$`), because `B`
+          // cannot cross another `S`. Allow at most one such pair per active variable chain.
+          const isLinearDisjointSeparatorPair =
+            isTopLevelStartAnchored &&
+            !hasUsedSeparatorBypass &&
+            !item.isNullable &&
+            interveningFixedSeparator !== null &&
+            !hasDomainOverlap(interveningFixedSeparator, item.fullSet)
+          if (!isLinearDisjointSeparatorPair) {
+            throw new UnsafeRegexSyntaxError(
+              'Sequential overlapping variable quantifiers can cause superlinear backtracking',
+            )
+          }
+          hasUsedSeparatorBypass = true
+          interveningFixedSeparator = null
+          activeVariableDomain = mergeDomains(activeVariableDomain, item.fullSet)
+          continue
+        }
+
+        interveningFixedSeparator = null
         activeVariableDomain =
           activeVariableDomain !== null &&
           (item.isNullable || hasDomainOverlap(activeVariableDomain, item.fullSet))
             ? mergeDomains(activeVariableDomain, item.fullSet)
             : item.fullSet
-      } else if (
-        activeVariableDomain !== null &&
-        !item.isNullable &&
-        !hasDomainOverlap(activeVariableDomain, item.fullSet)
-      ) {
-        // Only a strictly disjoint non-nullable separator can break an overlapping backtrack chain.
+        continue
+      }
+
+      if (activeVariableDomain === null || item.isAssertionOnly) continue
+
+      if (!item.isNullable && !hasDomainOverlap(activeVariableDomain, item.fullSet)) {
+        // A strictly disjoint non-nullable separator fully resets the backtracking chain.
         activeVariableDomain = null
+        interveningFixedSeparator = null
+        hasUsedSeparatorBypass = false
+      } else if (!item.isNullable && item.maxExpansion === 1) {
+        interveningFixedSeparator =
+          interveningFixedSeparator === null
+            ? item.fullSet
+            : mergeDomains(interveningFixedSeparator, item.fullSet)
+      } else {
+        interveningFixedSeparator = null
       }
     }
   }
@@ -418,6 +452,7 @@ class LinearRegexAnalyzer {
       hasVariableQuantifier,
       hasAnyQuantifier,
       isAssertionOnly,
+      isStartAnchor: false,
       maxExpansion,
       ambiguityFactor,
       firstSet,
@@ -460,6 +495,7 @@ class LinearRegexAnalyzer {
       hasVariableQuantifier: atom.hasVariableQuantifier || quantifier.isVariable,
       hasAnyQuantifier: true,
       isAssertionOnly: false,
+      isStartAnchor: false,
       maxExpansion: Math.min(MAX_REGEX_QUANTIFIER_BOUND + 1, effectiveMax),
       ambiguityFactor: atom.ambiguityFactor,
       firstSet: atom.firstSet,
@@ -492,7 +528,7 @@ class LinearRegexAnalyzer {
     const ch = this.#pattern[this.#pos]
     if (ch === '^' || ch === '$') {
       this.#pos += 1
-      return { atom: this.#createAssertionAnalysis(), branches: null }
+      return { atom: this.#createAssertionAnalysis(ch === '^'), branches: null }
     }
     if (ch === '.') {
       this.#pos += 1
@@ -776,6 +812,7 @@ class LinearRegexAnalyzer {
       hasVariableQuantifier: false,
       hasAnyQuantifier: false,
       isAssertionOnly: false,
+      isStartAnchor: false,
       maxExpansion: 1,
       ambiguityFactor: 1,
       firstSet: domain,
@@ -783,12 +820,13 @@ class LinearRegexAnalyzer {
     }
   }
 
-  #createAssertionAnalysis(): ExprAnalysis {
+  #createAssertionAnalysis(isStartAnchor = false): ExprAnalysis {
     return {
       isNullable: true,
       hasVariableQuantifier: false,
       hasAnyQuantifier: false,
       isAssertionOnly: true,
+      isStartAnchor,
       maxExpansion: 0,
       ambiguityFactor: 1,
       firstSet: createEmptyDomain(),

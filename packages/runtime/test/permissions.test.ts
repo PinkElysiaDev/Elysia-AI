@@ -571,4 +571,38 @@ describe('PermissionService two-layer engine, explicit deny veto, and fail-close
     expect(await permissions.revokeAllForUser('u_normal')).toBe(1)
     expect(await permissions.check(member, 'cmd:special')).toBe(false)
   })
+
+  it('R1-N1: rejects unqualified guild/channel scopeIds and malformed platform scopeIds on grant/deny', async () => {
+    const { permissions } = await setupPermissionStack()
+
+    await expect(
+      permissions.grant({
+        subjectType: PolicySubjectType.USER,
+        subjectId: 'u_bad_scope',
+        scopeType: PolicyScopeType.CHANNEL,
+        scopeId: 'ch-100',
+        capability: 'cmd:ping',
+      }),
+    ).rejects.toThrow(ElysiaError)
+
+    await expect(
+      permissions.deny({
+        subjectType: PolicySubjectType.USER,
+        subjectId: 'u_bad_scope',
+        scopeType: PolicyScopeType.GUILD,
+        scopeId: '10086',
+        capability: 'cmd:ping',
+      }),
+    ).rejects.toThrow(ElysiaError)
+
+    await expect(
+      permissions.grant({
+        subjectType: PolicySubjectType.USER,
+        subjectId: 'u_bad_scope',
+        scopeType: PolicyScopeType.PLATFORM,
+        scopeId: 'onebot:ch-1',
+        capability: 'cmd:ping',
+      }),
+    ).rejects.toThrow(ElysiaError)
+  })
 })

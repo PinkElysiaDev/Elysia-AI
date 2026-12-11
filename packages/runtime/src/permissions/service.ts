@@ -18,6 +18,7 @@ import {
   type PermissionTierAlias,
   Service,
 } from '@elysia-ai/kernel'
+import { validateScopedTarget } from '../shared/scope-id.ts'
 import { expandCapabilitiesSafely } from './cycle.ts'
 
 const PERMISSIONS_SERVICE_KEY = 'permissions' as const
@@ -456,12 +457,14 @@ function isPrincipalBlocked(principal: PermissionPrincipal): boolean {
 }
 
 function assertValidPolicyInput(input: PolicyMutationInput): void {
-  if (input.scopeType === PolicyScopeType.GLOBAL && input.scopeId !== WILDCARD_KEY) {
+  const scopeError = validateScopedTarget(input.scopeType, input.scopeId)
+  if (scopeError !== null) {
     throw new ElysiaError({
       code: PermissionErrorCode.CAPABILITY_UNKNOWN,
       domain: ErrorDomain.PERM,
-      message: 'Global permission policies must use scopeId "*"',
+      message: scopeError,
       httpStatus: HTTP_STATUS_BAD_REQUEST,
+      details: { scopeType: input.scopeType, scopeId: input.scopeId },
     })
   }
   if (input.subjectType === PolicySubjectType.EVERYONE && input.subjectId !== WILDCARD_KEY) {
@@ -490,10 +493,7 @@ function assertValidPolicyInput(input: PolicyMutationInput): void {
   }
 }
 
-function isSameCapabilityDefinition(
-  existing: CapabilitySpec,
-  incoming: CapabilitySpec,
-): boolean {
+function isSameCapabilityDefinition(existing: CapabilitySpec, incoming: CapabilitySpec): boolean {
   if (existing.defaultTier !== incoming.defaultTier) return false
   const existingParents = existing.inherits ?? []
   const incomingParents = incoming.inherits ?? []

@@ -77,6 +77,7 @@ const BUILTIN_I18N_ZH: Readonly<Record<string, unknown>> = Object.freeze({
     command: {
       notFound: '未找到指令：{commandName}',
       invalidArgs: '参数错误：{errors}\n{usage}',
+      unclosedQuote: '参数中存在未闭合的引号 {quote}（位置 {offset}），请补全引号后重试。',
       promptCancelled: '已取消本次指令操作。',
       fuzzySuggestion: '未找到指令 {input}，你是不是想输入：{suggestions}',
       helpEmpty: '当前没有可用的指令。',
@@ -96,6 +97,7 @@ const BUILTIN_I18N_EN: Readonly<Record<string, unknown>> = Object.freeze({
     command: {
       notFound: 'Unknown command: {commandName}',
       invalidArgs: 'Invalid arguments: {errors}\n{usage}',
+      unclosedQuote: 'Unclosed quote {quote} at offset {offset}. Please close the quote and retry.',
       promptCancelled: 'Command cancelled.',
       fuzzySuggestion: 'Unknown command {input}. Did you mean: {suggestions}',
       helpEmpty: 'No commands are available.',

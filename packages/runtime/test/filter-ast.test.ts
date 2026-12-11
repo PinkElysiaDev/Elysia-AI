@@ -632,4 +632,72 @@ describe('FilterService static + four-tier dynamic channel_rules', () => {
       matchesContextFailClosed(kernel.root, { platform: 'onebot', channelId: 'ch-other' }),
     ).toBe(false)
   })
+
+  it('R1-N1: rejects unqualified guild/channel scopeIds and invalid platform scopeIds on setChannelRule', async () => {
+    const { filters } = await setupFilterService()
+
+    for (const badChannelScope of ['ch-1', '10086', ':10086', 'onebot:', ' onebot:1', '*']) {
+      await expect(
+        filters.setChannelRule({
+          scopeType: RuleScopeType.CHANNEL,
+          scopeId: badChannelScope,
+          pluginId: 'demo-plugin',
+          enabled: false,
+          updatedBy: 'admin-1',
+        }),
+      ).rejects.toThrow(ElysiaError)
+    }
+
+    await expect(
+      filters.setChannelRule({
+        scopeType: RuleScopeType.GUILD,
+        scopeId: '10086',
+        pluginId: 'demo-plugin',
+        enabled: false,
+        updatedBy: 'admin-1',
+      }),
+    ).rejects.toThrow(ElysiaError)
+
+    await expect(
+      filters.setChannelRule({
+        scopeType: RuleScopeType.PLATFORM,
+        scopeId: 'onebot:10086',
+        pluginId: 'demo-plugin',
+        enabled: false,
+        updatedBy: 'admin-1',
+      }),
+    ).rejects.toThrow(ElysiaError)
+
+    // Qualified scopeIds (including internal colons like Matrix room IDs) succeed
+    const saved = await filters.setChannelRule({
+      scopeType: RuleScopeType.CHANNEL,
+      scopeId: 'matrix:!room:example.org',
+      pluginId: 'demo-plugin',
+      enabled: false,
+      updatedBy: 'admin-1',
+    })
+    expect(saved.scopeId).toBe('matrix:!room:example.org')
+  })
+
+  it('R1-N5: permits anchored disjoint-separator email patterns while keeping ReDoS patterns blocked', () => {
+    expect(validateLinearRegex('^[\\w.-]+@[\\w.-]+\\.\\w+$')).toEqual({ isSafe: true })
+    expect(validateLinearRegex('^[\\w.-]+@[\\w.-]+\\.[a-z]{2,10}$', 'i')).toEqual({ isSafe: true })
+    expect(validateLinearRegex('^v?\\d+\\.\\d+$')).toEqual({ isSafe: true })
+
+    const stillBlocked = [
+      '(a+)+$',
+      '(a|aa)+$',
+      '(a*)*b',
+      '(.*a){20}',
+      '(\\w+\\s?)*$',
+      '^(\\w+\\s?)*\\w+$',
+      '^(([a-z])+.)+[A-Z]([a-z])+$',
+      '^[\\w.-]+\\.[\\w.-]+$',
+      '^[\\w.-]+\\.\\w+\\.[\\w.-]+$',
+      '[\\w.-]+\\.\\w+!',
+    ]
+    for (const pattern of stillBlocked) {
+      expect(validateLinearRegex(pattern).isSafe, `expected blocked: ${pattern}`).toBe(false)
+    }
+  })
 })
