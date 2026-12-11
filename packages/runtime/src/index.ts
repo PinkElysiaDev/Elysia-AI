@@ -207,6 +207,11 @@ export {
   SELF_PASSTHROUGH_BURST_HEADROOM,
 } from './runtime/anti-echo.ts'
 export {
+  applyOutboundModeration,
+  OUTBOUND_MODERATION_BLOCKED_REASON,
+  type OutboundModerationOutcome,
+} from './runtime/outbound-guard.ts'
+export {
   type BroadcastBotSelection,
   type BroadcastOptions,
   type BroadcastResult,

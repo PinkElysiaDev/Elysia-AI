@@ -1097,7 +1097,10 @@ export async function buildCoreBusinessMountPlan(
     { plugin: I18nServiceImpl as KernelPlugin<Record<string, unknown>> },
     { plugin: FilterServiceImpl as KernelPlugin<Record<string, unknown>> },
     { plugin: PermissionServiceImpl as KernelPlugin<Record<string, unknown>> },
-    { plugin: RuntimeServiceImpl as KernelPlugin<Record<string, unknown>> },
+    {
+      plugin: RuntimeServiceImpl as KernelPlugin<Record<string, unknown>>,
+      config: { redactor: kernel.redactor } as Record<string, unknown>,
+    },
     { plugin: CommandServiceImpl as KernelPlugin<Record<string, unknown>> },
     { plugin: SchedulerServiceImpl as KernelPlugin<Record<string, unknown>> },
     {

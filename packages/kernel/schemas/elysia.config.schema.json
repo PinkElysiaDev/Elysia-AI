@@ -175,6 +175,41 @@
           "additionalProperties": false,
           "reloadTier": "L0"
         },
+        "outbound": {
+          "default": {},
+          "type": "object",
+          "properties": {
+            "redactSecrets": { "default": true, "reloadTier": "L0", "type": "boolean" },
+            "blockedKeywords": {
+              "default": [],
+              "reloadTier": "L0",
+              "maxItems": 256,
+              "type": "array",
+              "items": { "type": "string", "minLength": 1, "maxLength": 512 }
+            },
+            "blockedPatterns": {
+              "default": [],
+              "reloadTier": "L0",
+              "maxItems": 256,
+              "type": "array",
+              "items": { "type": "string", "minLength": 1, "maxLength": 512 }
+            },
+            "moderationAction": {
+              "default": "redact",
+              "reloadTier": "L0",
+              "type": "string",
+              "enum": ["redact", "block"]
+            },
+            "replacementText": {
+              "default": "[已过滤]",
+              "reloadTier": "L0",
+              "type": "string",
+              "maxLength": 512
+            }
+          },
+          "additionalProperties": false,
+          "reloadTier": "L0"
+        },
         "identity": {
           "default": {},
           "type": "object",

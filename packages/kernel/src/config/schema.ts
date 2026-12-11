@@ -43,6 +43,11 @@ const DEFAULT_FILTER_MAX_REGEX_INPUT_LENGTH = 4_096
 const MIN_FILTER_MAX_REGEX_INPUT_LENGTH = 256
 const MAX_FILTER_MAX_REGEX_INPUT_LENGTH = 16_384
 
+const DEFAULT_OUTBOUND_MODERATION_ACTION = 'redact' as const
+const DEFAULT_OUTBOUND_REPLACEMENT_TEXT = '[已过滤]'
+const MAX_OUTBOUND_RULES = 256
+const MAX_OUTBOUND_RULE_LENGTH = 512
+
 const DEFAULT_IDENTITY_CACHE_MAX_SIZE = 10_000
 const MIN_IDENTITY_CACHE_MAX_SIZE = 256
 const MAX_IDENTITY_CACHE_MAX_SIZE = 100_000
@@ -514,6 +519,33 @@ export const RuntimeSchedulerConfigSchema = z
   .strict()
   .meta({ reloadTier: HotReloadLevel.L0_HOT_READ })
 
+/** Zod v4 schema for built-in outbound redaction and moderation (`runtime.outbound`, L0 hot-read). */
+export const RuntimeOutboundConfigSchema = z
+  .object({
+    redactSecrets: z.boolean().default(true).meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+    blockedKeywords: z
+      .array(z.string().min(MIN_NON_EMPTY_LENGTH).max(MAX_OUTBOUND_RULE_LENGTH))
+      .max(MAX_OUTBOUND_RULES)
+      .default(() => [])
+      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+    blockedPatterns: z
+      .array(z.string().min(MIN_NON_EMPTY_LENGTH).max(MAX_OUTBOUND_RULE_LENGTH))
+      .max(MAX_OUTBOUND_RULES)
+      .default(() => [])
+      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+    moderationAction: z
+      .enum(['redact', 'block'])
+      .default(DEFAULT_OUTBOUND_MODERATION_ACTION)
+      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+    replacementText: z
+      .string()
+      .max(MAX_OUTBOUND_RULE_LENGTH)
+      .default(DEFAULT_OUTBOUND_REPLACEMENT_TEXT)
+      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+  })
+  .strict()
+  .meta({ reloadTier: HotReloadLevel.L0_HOT_READ })
+
 /** Zod v4 schema for global runtime settings (`elysia.config.json#runtime`). */
 export const RuntimeConfigSchema = z
   .object({
@@ -581,6 +613,7 @@ export const RuntimeConfigSchema = z
       .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
     defaultChannelRouting: DefaultChannelRoutingSchema.prefault({}),
     filters: RuntimeFiltersConfigSchema.prefault({}),
+    outbound: RuntimeOutboundConfigSchema.prefault({}),
     identity: RuntimeIdentityConfigSchema.prefault({}),
     scheduler: RuntimeSchedulerConfigSchema.prefault({}),
     log: RuntimeLogConfigSchema.prefault({}),

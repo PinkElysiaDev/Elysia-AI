@@ -12,10 +12,12 @@ import {
   type Awaitable,
   type ConfigService,
   Context,
+  createSecretRedactor,
   type Disposable,
   ElysiaError,
   ErrorDomain,
   type RuntimeConfig,
+  type SecretRedactor,
   Service,
   SessionUserError,
 } from '@elysia-ai/kernel'
@@ -28,9 +30,11 @@ import {
   h,
   type InboundMessageEvent,
   type OutboundFilterContext,
+  type OutboundSendContext,
   type OutboundSentRecord,
   type ProtocolService,
   type SendOptions,
+  type SendOutcome,
 } from '@elysia-ai/protocol'
 import type { FilterEvalInput } from '../filters/ast.ts'
 import { type FilterService, matchesContextFailClosed } from '../filters/service.ts'
@@ -44,6 +48,7 @@ import {
   DEFAULT_MAX_SELF_ECHO_HOPS,
   isEchoHopExceeded,
 } from './anti-echo.ts'
+import { applyOutboundModeration } from './outbound-guard.ts'
 import {
   type ChannelRecord,
   ChannelRouter,
@@ -196,6 +201,7 @@ export interface RuntimeServiceOptions {
   readonly promptDefaultTimeoutMs?: number
   readonly isStrictDisposedGuard?: boolean
   readonly emitUserErrorFallback?: boolean
+  readonly redactor?: SecretRedactor
   readonly now?: () => number
 }
 
@@ -519,6 +525,7 @@ export class RuntimeServiceImpl extends Service implements RuntimeService {
 
   private readonly serviceCtx: Context
   private readonly options: RuntimeServiceOptions
+  private readonly redactor: SecretRedactor
   private readonly antiEcho: AntiEchoGuard
   private readonly router: ChannelRouter
   private readonly channelCache: BoundedChannelCache
@@ -540,6 +547,7 @@ export class RuntimeServiceImpl extends Service implements RuntimeService {
     super(ctx, RuntimeServiceImpl.provide)
     this.serviceCtx = ctx
     this.options = options
+    this.redactor = options.redactor ?? createSecretRedactor()
     this.antiEcho = new AntiEchoGuard({
       capacity: options.antiEchoCapacity ?? DEFAULT_ANTI_ECHO_CAPACITY,
       ttlMs: options.echoWindowMs ?? DEFAULT_ANTI_ECHO_TTL_MS,
@@ -834,6 +842,28 @@ export class RuntimeServiceImpl extends Service implements RuntimeService {
         this.router.recordBotStatus(event.platform, event.botId, event.status)
       },
     )
+    const unsubBeforeSend = this.serviceCtx.on(
+      'runtime/before-send',
+      async (sendCtx: OutboundSendContext, next: () => Promise<SendOutcome>) => {
+        const outcome = applyOutboundModeration(
+          sendCtx.elements,
+          this.getRuntimeConfig().outbound,
+          this.redactor,
+          (pattern, reason) => {
+            this.serviceCtx
+              .logger(RUNTIME_LOGGER_SCOPE)
+              .warn({ pattern, reason }, 'skipping unsafe runtime.outbound blockedPattern regex')
+          },
+        )
+        if (outcome.isBlocked) {
+          return { cancelled: true, reason: outcome.reason }
+        }
+        if (outcome.didModify) {
+          sendCtx.elements = outcome.elements
+        }
+        return next()
+      },
+    )
     const unsubAfterSend = this.serviceCtx.on(
       RUNTIME_AFTER_SEND_EVENT,
       (record: OutboundSentRecord) => {
@@ -848,7 +878,7 @@ export class RuntimeServiceImpl extends Service implements RuntimeService {
         })
       },
     )
-    return [unsubMessage, unsubBotStatus, unsubAfterSend]
+    return [unsubMessage, unsubBotStatus, unsubBeforeSend, unsubAfterSend]
   }
 
   private getDeps(): RuntimeDependencyServices {

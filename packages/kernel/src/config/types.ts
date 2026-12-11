@@ -182,8 +182,18 @@ export interface RuntimeConfig {
   readonly fallbackLocale?: string
   readonly i18nOverrides?: Readonly<Record<string, Readonly<Record<string, string>>>>
   readonly filters?: RuntimeFiltersConfig
+  readonly outbound?: RuntimeOutboundConfig
   readonly identity?: RuntimeIdentityConfig
   readonly scheduler?: RuntimeSchedulerConfig
+}
+
+/** Outbound redaction and keyword/regex moderation policy under `runtime.outbound`. */
+export interface RuntimeOutboundConfig {
+  readonly redactSecrets?: boolean
+  readonly blockedKeywords?: readonly string[]
+  readonly blockedPatterns?: readonly string[]
+  readonly moderationAction?: 'redact' | 'block'
+  readonly replacementText?: string
 }
 
 /** Connection pool sizing parameters under `database.pool`. */

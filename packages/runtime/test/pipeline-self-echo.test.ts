@@ -4,6 +4,7 @@ import {
   type ConfigSnapshot,
   Context,
   createKernel,
+  createSecretRedactor,
   ElysiaError,
   type ElysiaRootConfig,
   ErrorDomain,
@@ -155,12 +156,16 @@ class MutableTestConfigService extends Service implements ConfigService {
   }
 
   setSelfMessagePolicy(policy: SelfMessagePolicy): void {
+    this.setRuntimeConfig({ selfMessagePolicy: policy })
+  }
+
+  setRuntimeConfig(patch: Partial<ElysiaRootConfig['runtime']>): void {
     this.snapshot = Object.freeze({
       ...this.snapshot,
       rev: this.snapshot.rev + 1,
       data: {
         ...this.snapshot.data,
-        runtime: { ...this.snapshot.data.runtime, selfMessagePolicy: policy },
+        runtime: { ...this.snapshot.data.runtime, ...patch },
       },
     })
   }
@@ -1083,5 +1088,58 @@ describe('SchedulerService (M2 baseline)', () => {
     } finally {
       process.off('uncaughtException', onUncaught)
     }
+  })
+})
+
+describe('RuntimeService built-in runtime/before-send outbound guard', () => {
+  it('scrubs registered secrets and enforces runtime.outbound redact/block rules on session.send', async () => {
+    const redactor = createSecretRedactor()
+    const secret = 'ELYSIA-LIVE-OUTBOUND-SECRET-404'
+    redactor.register(secret)
+
+    const { ctx, configSvc, bot } = await createRuntimeHarness({
+      runtimeOptions: { redactor },
+    })
+
+    let capturedBlockReason: string | undefined
+    ctx.runtime.middleware(async (session) => {
+      if (session.text === 'leak') {
+        await session.send([h.text(`token=${secret} and forbidden-phrase`)])
+        return handled()
+      }
+      if (session.text === 'block-me') {
+        const outcome = await session.send([h.text('forbidden-phrase')])
+        capturedBlockReason = outcome.cancelled ? outcome.reason : undefined
+        return handled()
+      }
+      return undefined
+    })
+
+    configSvc.setRuntimeConfig({
+      outbound: {
+        redactSecrets: true,
+        blockedKeywords: ['forbidden-phrase'],
+        moderationAction: 'redact',
+        replacementText: '[MASKED]',
+      },
+    })
+
+    await ctx.runtime.dispatchInbound(makeInboundEvent({ text: 'leak' }))
+    expect(bot.sent).toHaveLength(1)
+    expect(bot.sent[0]?.text).not.toContain(secret)
+    expect(bot.sent[0]?.text).not.toContain('forbidden-phrase')
+    expect(bot.sent[0]?.text).toContain('[MASKED]')
+
+    configSvc.setRuntimeConfig({
+      outbound: {
+        redactSecrets: true,
+        blockedKeywords: ['forbidden-phrase'],
+        moderationAction: 'block',
+      },
+    })
+
+    await ctx.runtime.dispatchInbound(makeInboundEvent({ text: 'block-me' }))
+    expect(bot.sent).toHaveLength(1)
+    expect(capturedBlockReason).toBe('outbound_moderation_blocked')
   })
 })
