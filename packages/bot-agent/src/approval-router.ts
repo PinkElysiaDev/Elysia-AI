@@ -560,8 +560,17 @@ export class ApprovalRouter {
 
     const shouldSendAdminDm =
       this.notifyMode === ApprovalNotifyMode.ADMIN_DM || this.notifyMode === ApprovalNotifyMode.BOTH
-    if (shouldSendAdminDm && this.resolveAdminTargets !== undefined) {
-      tasks.push(this.dispatchAdminDmCards(event, originTarget, elements))
+    if (shouldSendAdminDm) {
+      if (this.resolveAdminTargets !== undefined) {
+        tasks.push(this.dispatchAdminDmCards(event, originTarget, elements))
+      } else {
+        this.ctx
+          .logger(APPROVAL_ROUTER_LOGGER_SCOPE)
+          .warn(
+            { approvalId: event.approvalId, notifyMode: this.notifyMode, toolName: event.toolName },
+            'admin_dm approval notification skipped: no resolveAdminTargets resolver configured',
+          )
+      }
     }
 
     await Promise.allSettled(tasks)
@@ -618,6 +627,15 @@ export class ApprovalRouter {
   ): Promise<void> {
     if (this.resolveAdminTargets === undefined) return
     const adminTargets = await this.resolveAdminTargets(event, originTarget)
+    if (adminTargets.length === 0) {
+      this.ctx
+        .logger(APPROVAL_ROUTER_LOGGER_SCOPE)
+        .warn(
+          { approvalId: event.approvalId, notifyMode: this.notifyMode, toolName: event.toolName },
+          'admin_dm approval notification resolved zero reachable admin targets',
+        )
+      return
+    }
     const originKey = originTarget ? buildChannelDedupeKey(originTarget) : event.sessionId
     const nowMs = this.now()
 

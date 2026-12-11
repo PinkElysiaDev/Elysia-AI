@@ -40,6 +40,12 @@ import {
   VALUE_REDACTED_MARKER,
 } from '@elysia-ai/kernel'
 import {
+  LiveStudioService,
+  OVERLAY_CLIENT_SCRIPT_PATH,
+  OverlayViewKind,
+  STUDIO_WORKSPACE_DESCRIPTORS,
+} from '@elysia-ai/plugin-live-studio'
+import {
   createLive2dPermissionsAddon,
   LIVE2D_COMMAND_EXPRESS_CAPABILITY,
   LIVE2D_EXPRESS_CAPABILITY,
@@ -47,11 +53,15 @@ import {
   LIVE2D_READ_CAPABILITY,
 } from '@elysia-ai/plugin-live2d'
 import {
-  LiveStudioService,
-  OVERLAY_CLIENT_SCRIPT_PATH,
-  OverlayViewKind,
-  STUDIO_WORKSPACE_DESCRIPTORS,
-} from '@elysia-ai/plugin-live-studio'
+  Bot,
+  type BotCapabilities,
+  type ChannelTarget,
+  type Element,
+  h,
+  LoginStatus,
+  MessageEncoder,
+  type SendOptions,
+} from '@elysia-ai/protocol'
 import { PolicyScopeType, PolicySubjectType, RuleScopeType } from '@elysia-ai/runtime'
 import {
   createMockAdapter,
@@ -154,6 +164,7 @@ interface ProductionWorkspaceOptions {
   readonly extractionCoalesceMs?: number
   readonly entries?: readonly ConfigEntrySpec[]
   readonly extraFiles?: Readonly<Record<string, string>>
+  readonly fusion?: Readonly<Record<string, unknown>>
 }
 
 interface BootProductionOptions {
@@ -232,6 +243,7 @@ function buildProductionConfigJson(options?: ProductionWorkspaceOptions): string
       },
     },
     entries: options?.entries ?? [],
+    ...(options?.fusion !== undefined ? { fusion: options.fusion } : {}),
   }
   return `${JSON.stringify(payload, null, JSON_INDENT_SPACES)}\n`
 }
@@ -963,9 +975,10 @@ describe('Production Assembly End-to-End Verification Suite', () => {
     const registeredCapIds = new Set(permissions.listCapabilities().map((cap) => cap.id))
     for (const tool of agent.listTools({ includeDeferred: true })) {
       for (const requiredCap of tool.requiredCapabilities) {
-        expect(registeredCapIds.has(requiredCap), `missing capability ${requiredCap} for ${tool.name}`).toBe(
-          true,
-        )
+        expect(
+          registeredCapIds.has(requiredCap),
+          `missing capability ${requiredCap} for ${tool.name}`,
+        ).toBe(true)
       }
     }
     expect(registeredCapIds.has(SUBAGENT_SPAWN_CAPABILITY)).toBe(true)
@@ -1132,5 +1145,89 @@ describe('Production Assembly End-to-End Verification Suite', () => {
     expect(threadJson).not.toContain(unregisteredFieldSecret)
     expect(threadJson).not.toContain(toolSecret)
     expect(threadJson).toContain('[REDACTED]')
+  })
+
+  it('delivers admin_dm approval cards to bound online admin identities via bootstrap resolveAdminTargets', async () => {
+    const sentDms: Array<{ readonly target: ChannelTarget; readonly text: string }> = []
+    class RecordingDmEncoder extends MessageEncoder {
+      private readonly parts: string[] = []
+      protected async visit(element: Element): Promise<void> {
+        this.parts.push(h.toPlainText([element]))
+      }
+      protected async flush(): Promise<void> {
+        const text = this.parts.join('')
+        this.parts.length = 0
+        if (text.length === 0) return
+        sentDms.push({ target: this.target, text })
+        this.results.push(`dm-${String(sentDms.length)}`)
+      }
+    }
+    class RecordingDmBot extends Bot {
+      readonly platform = 'mock'
+      readonly botId = 'bot-admin-dm'
+      readonly capabilities: BotCapabilities = Object.freeze({
+        streamingEdit: false,
+        minEditIntervalMs: null,
+        nativeQuote: true,
+        nativeThread: false,
+        nativeButtons: false,
+        nativeMarkdown: false,
+        maxTextLength: 4000,
+        safeChunkLength: 3500,
+        recommendedRatePerSec: 5,
+      })
+      protected createEncoder(target: ChannelTarget, options?: SendOptions): MessageEncoder {
+        return new RecordingDmEncoder(this, target, options ?? {})
+      }
+    }
+
+    const executions: DeployExecutionRecord[] = []
+    const workspace = await createProductionWorkspace({
+      fusion: { approvalRelay: { notifyMode: 'admin_dm' } },
+    })
+    const worker = await bootProductionWorker(workspace, {
+      mockLlm: buildDeployScriptedLlm(
+        'tc-admin-dm-1',
+        DEPLOY_TOOL_NAME,
+        'v5.0.0',
+        'admin dm check',
+        'Rejected.',
+      ),
+      mountExtraBusiness: (kernel) => registerHighRiskTool(kernel, DEPLOY_TOOL_NAME, executions),
+    })
+
+    const bot = new RecordingDmBot(worker.runtime.kernel.root)
+    bot.setStatus(LoginStatus.ONLINE)
+    worker.runtime.protocol?.registerBot(bot)
+
+    const adminUser = await worker.runtime.identity?.resolveOrCreateAccount({
+      platform: 'mock',
+      platformUid: 'admin-dm-uid-1',
+      displayName: 'DM Admin',
+    })
+    expect(adminUser).toBeDefined()
+    if (adminUser !== undefined) {
+      await worker.runtime.identity?.setUserLevel(adminUser.id, 100)
+    }
+
+    const requester = await createMemberIdentity(worker.runtime, 'u-req-dm', 'Requester')
+    const { approvalEvent, turnHandle } = await triggerPendingApproval(
+      worker,
+      buildMemberTurnSpec('mock:ch-dm-test', requester.id, 'Requester', 'Deploy now.'),
+    )
+    await waitForCondition(() => sentDms.length > 0, 'admin_dm approval card delivery')
+    expect(sentDms[0]?.target).toMatchObject({
+      platform: 'mock',
+      botId: 'bot-admin-dm',
+      channelId: 'admin-dm-uid-1',
+      isDirect: true,
+    })
+
+    await callWebuiRpc<ApprovalsResolveOutput>(worker, 'approvals/resolve', {
+      approvalId: approvalEvent.approvalId,
+      decision: 'rejected',
+      reason: 'test cleanup',
+    })
+    await turnHandle.done
   })
 })

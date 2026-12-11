@@ -869,4 +869,51 @@ describe('ApprovalRouter & BotAgentFusionService approval card redaction', () =>
       0,
     )
   })
+
+  it('logs explicit warn when admin_dm resolves zero targets or has no resolver configured', async () => {
+    const warnings: string[] = []
+    const root = createRootContext()
+    const origLogger = root.logger.bind(root)
+    root.logger = (scope?: string) => {
+      const base = origLogger(scope)
+      return {
+        ...base,
+        warn: (_details: unknown, message?: string) => {
+          if (typeof message === 'string') warnings.push(message)
+        },
+      }
+    }
+    const harness = await mountApprovalServices(root)
+    const rateLimiter = createChannelRateLimiter({
+      minIntervalMsPerChannel: RATE_INTERVAL_MS,
+      burstSize: BULK_RATE_BURST_SIZE,
+    })
+
+    const noResolverRouter = createApprovalRouter({
+      ctx: root,
+      rateLimiter,
+      config: { notifyMode: ApprovalNotifyMode.ADMIN_DM },
+      now: () => BASE_TIME_MS,
+    })
+    const emptyTargetsRouter = createApprovalRouter({
+      ctx: root,
+      rateLimiter,
+      config: { notifyMode: ApprovalNotifyMode.ADMIN_DM },
+      resolveAdminTargets: async () => [],
+      now: () => BASE_TIME_MS,
+    })
+    activeDisposers.push(async () => {
+      noResolverRouter.dispose()
+      emptyTargetsRouter.dispose()
+      rateLimiter.clear()
+    })
+
+    const req = buildSensitiveApprovalRequest(harness.sessionId, 'appr-admin-dm-warn')
+    root.events.emit(AgentEventName.APPROVAL_REQUESTED, req)
+    await noResolverRouter.flushPendingTasks()
+    await emptyTargetsRouter.flushPendingTasks()
+
+    expect(warnings.some((msg) => msg.includes('no resolveAdminTargets resolver'))).toBe(true)
+    expect(warnings.some((msg) => msg.includes('zero reachable admin targets'))).toBe(true)
+  })
 })

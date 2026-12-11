@@ -514,4 +514,51 @@ describe('IdentityService single-flight provisioning, golden removal, atomic fla
     const usersCount = await kernel.root.db.kysely.selectFrom('users').selectAll().execute()
     expect(usersCount.length).toBe(0)
   })
+
+  it('lists active non-banned privileged identities via listAdminIdentities(minRank)', async () => {
+    const { kernel, identity } = await setupIdentityStack()
+    const member = await identity.resolveOrCreateAccount({
+      platform: 'onebot',
+      platformUid: 'qq-member',
+      displayName: 'Member',
+    })
+    const admin = await identity.resolveOrCreateAccount({
+      platform: 'onebot',
+      platformUid: 'qq-admin',
+      displayName: 'Admin',
+    })
+    const owner = await identity.resolveOrCreateAccount({
+      platform: 'discord',
+      platformUid: 'dc-owner',
+      displayName: 'Owner',
+    })
+    const bannedAdmin = await identity.resolveOrCreateAccount({
+      platform: 'onebot',
+      platformUid: 'qq-banned',
+      displayName: 'BannedAdmin',
+    })
+    const deletedAdmin = await identity.resolveOrCreateAccount({
+      platform: 'onebot',
+      platformUid: 'qq-deleted',
+      displayName: 'DeletedAdmin',
+    })
+
+    await identity.setUserLevel(member.id, MEMBER_RANK)
+    await identity.setUserLevel(admin.id, ADMIN_RANK)
+    await identity.setUserLevel(owner.id, ADMIN_RANK + 100)
+    await identity.setUserLevel(bannedAdmin.id, ADMIN_RANK)
+    await identity.setUserFlag(bannedAdmin.id, UserFlag.BANNED, true)
+    await identity.setUserLevel(deletedAdmin.id, ADMIN_RANK)
+    await kernel.root.db.kysely
+      .updateTable('users')
+      .set({ deleted_at: Date.now() })
+      .where('id', '=', deletedAdmin.id)
+      .execute()
+
+    const admins = await identity.listAdminIdentities(ADMIN_RANK)
+    expect(admins.map((item) => ({ userId: item.userId, platformUid: item.platformUid }))).toEqual([
+      { userId: owner.id, platformUid: 'dc-owner' },
+      { userId: admin.id, platformUid: 'qq-admin' },
+    ])
+  })
 })

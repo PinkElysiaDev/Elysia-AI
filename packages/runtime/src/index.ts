@@ -152,6 +152,7 @@ export {
   normalizeBindCode,
 } from './identity/bind-code.ts'
 export {
+  type AdminIdentityRecord,
   IdentityErrorCode,
   type IdentityLinkRecord,
   type IdentityService,

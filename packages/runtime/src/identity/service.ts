@@ -105,6 +105,15 @@ export interface IdentityLinkRecord {
   readonly boundAt: number
 }
 
+/** Active (non-deleted, non-banned) privileged user joined with a bound platform identity. */
+export interface AdminIdentityRecord {
+  readonly userId: UserId
+  readonly displayName: string
+  readonly level: number
+  readonly platform: string
+  readonly platformUid: string
+}
+
 /** Input payload for non-message platform account resolution or lazy provisioning. */
 export interface ResolveOrCreateAccountInput {
   readonly platform: string
@@ -168,6 +177,11 @@ export interface IdentityService extends Service {
   getUser(userId: UserId): Promise<UserRecord | null>
   /** List all platform identity cards bound to `userId`. */
   listIdentities(userId: UserId): Promise<readonly IdentityLinkRecord[]>
+  /**
+   * List all active (non-deleted, non-banned) users whose permission rank is `>= minRank`
+   * joined with their bound platform identities, ordered highest rank first.
+   */
+  listAdminIdentities(minRank: number): Promise<readonly AdminIdentityRecord[]>
   /** Issue a high-entropy single-use cross-platform bind verification code. */
   createBindCode(initiatorUserId: UserId, initiatorPlatform: string): Promise<BindCodeTicket>
   /** Redeem a bind verification code with brute-force lockout and privilege-merge protection. */
@@ -483,6 +497,42 @@ export class IdentityServiceImpl extends Service implements IdentityService {
         }),
       ),
     )
+  }
+
+  /** @inheritdoc */
+  async listAdminIdentities(minRank: number): Promise<readonly AdminIdentityRecord[]> {
+    const safeMinRank = Number.isFinite(minRank) ? Math.trunc(minRank) : 0
+    const rows = await this.ctx.db.kysely
+      .selectFrom('users')
+      .innerJoin('identities', 'identities.user_id', 'users.id')
+      .select([
+        'users.id as user_id',
+        'users.display_name as display_name',
+        'users.level as level',
+        'users.flags as flags',
+        'identities.platform as platform',
+        'identities.platform_uid as platform_uid',
+      ])
+      .where('users.deleted_at', 'is', null)
+      .where('users.level', '>=', safeMinRank)
+      .orderBy('users.level', 'desc')
+      .orderBy('identities.bound_at', 'asc')
+      .execute()
+
+    const activeAdmins: AdminIdentityRecord[] = []
+    for (const row of rows) {
+      if (hasBitFlag(row.flags, UserFlag.BANNED)) continue
+      activeAdmins.push(
+        Object.freeze({
+          userId: asUserId(row.user_id),
+          displayName: row.display_name,
+          level: row.level,
+          platform: row.platform,
+          platformUid: row.platform_uid,
+        }),
+      )
+    }
+    return Object.freeze(activeAdmins)
   }
 
   /** @inheritdoc */

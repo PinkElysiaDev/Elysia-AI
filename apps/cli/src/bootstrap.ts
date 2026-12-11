@@ -13,6 +13,8 @@ import {
   type SandboxPolicy,
 } from '@elysia-ai/agent'
 import {
+  type AdminApprovalTarget,
+  type AdminApprovalTargetResolver,
   type BotAgentFusionConfigInput,
   BotAgentFusionService,
   type BotAgentFusionServiceOptions,
@@ -42,8 +44,9 @@ import {
   shutdownKernel,
   VALUE_REDACTED_MARKER,
 } from '@elysia-ai/kernel'
-import { ProtocolService } from '@elysia-ai/protocol'
+import { type ChannelTarget, LoginStatus, ProtocolService } from '@elysia-ai/protocol'
 import {
+  type AdminIdentityRecord,
   type CommandService,
   CommandServiceImpl,
   type FilterService,
@@ -1061,6 +1064,96 @@ async function buildAgentServiceOptions(
   return options as AgentServiceOptions
 }
 
+const DEFAULT_ADMIN_APPROVAL_MIN_RANK = 100
+
+function resolveAdminMinimumRank(permissions: PermissionService | undefined): number {
+  if (permissions === undefined || typeof permissions.listLevels !== 'function') {
+    return DEFAULT_ADMIN_APPROVAL_MIN_RANK
+  }
+  let minAdminRank: number | undefined
+  for (const level of permissions.listLevels()) {
+    if (level.tierAlias === 'admin' || level.tierAlias === 'owner') {
+      minAdminRank = minAdminRank === undefined ? level.rank : Math.min(minAdminRank, level.rank)
+    }
+  }
+  return minAdminRank ?? DEFAULT_ADMIN_APPROVAL_MIN_RANK
+}
+
+function selectPreferredAdminTarget(
+  identities: readonly AdminIdentityRecord[],
+  onlineBotIdsByPlatform: ReadonlyMap<string, readonly string[]>,
+  originTarget: ChannelTarget | null,
+): AdminApprovalTarget | null {
+  const ordered =
+    originTarget !== null
+      ? [
+          ...identities.filter((item) => item.platform === originTarget.platform),
+          ...identities.filter((item) => item.platform !== originTarget.platform),
+        ]
+      : identities
+
+  for (const identity of ordered) {
+    const botIds = onlineBotIdsByPlatform.get(identity.platform)
+    if (botIds === undefined || botIds.length === 0) continue
+    const preferredBotId =
+      originTarget !== null &&
+      originTarget.platform === identity.platform &&
+      botIds.includes(originTarget.botId)
+        ? originTarget.botId
+        : botIds[0]
+    if (preferredBotId === undefined) continue
+    return Object.freeze({
+      adminUserId: identity.userId,
+      target: Object.freeze({
+        platform: identity.platform,
+        botId: preferredBotId,
+        channelId: identity.platformUid,
+        isDirect: true,
+      }),
+    })
+  }
+  return null
+}
+
+function createAdminApprovalTargetResolver(kernel: KernelHandle): AdminApprovalTargetResolver {
+  return async (_event, originTarget) => {
+    const identitySvc = readOptionalService<IdentityService>(kernel, IDENTITY_SERVICE_KEY)
+    const protocolSvc = readOptionalService<ProtocolService>(kernel, PROTOCOL_SERVICE_KEY)
+    const permissionsSvc = readOptionalService<PermissionService>(kernel, PERMISSIONS_SERVICE_KEY)
+    if (identitySvc === undefined || protocolSvc === undefined) return Object.freeze([])
+
+    const onlineBots = protocolSvc.listBots({ status: LoginStatus.ONLINE })
+    if (onlineBots.length === 0) return Object.freeze([])
+
+    const onlineBotIdsByPlatform = new Map<string, string[]>()
+    for (const bot of onlineBots) {
+      const list = onlineBotIdsByPlatform.get(bot.platform) ?? []
+      list.push(bot.botId)
+      onlineBotIdsByPlatform.set(bot.platform, list)
+    }
+
+    const minRank = resolveAdminMinimumRank(permissionsSvc)
+    const adminIdentities = await identitySvc.listAdminIdentities(minRank)
+    const identitiesByUser = new Map<string, AdminIdentityRecord[]>()
+    for (const record of adminIdentities) {
+      const list = identitiesByUser.get(record.userId) ?? []
+      list.push(record)
+      identitiesByUser.set(record.userId, list)
+    }
+
+    const targets: AdminApprovalTarget[] = []
+    for (const userIdentities of identitiesByUser.values()) {
+      const selected = selectPreferredAdminTarget(
+        userIdentities,
+        onlineBotIdsByPlatform,
+        originTarget,
+      )
+      if (selected !== null) targets.push(selected)
+    }
+    return Object.freeze(targets)
+  }
+}
+
 function buildFusionServiceOptions(
   kernel: KernelHandle,
   snapshot: ElysiaRootConfig,
@@ -1070,6 +1163,7 @@ function buildFusionServiceOptions(
     readNestedRecord(snapshot, 'fusion') ?? readNestedRecord(agentRecord, 'fusion')
   return {
     redactor: kernel.redactor,
+    resolveAdminTargets: createAdminApprovalTargetResolver(kernel),
     ...(fusionSection !== undefined ? { config: fusionSection as BotAgentFusionConfigInput } : {}),
   }
 }
