@@ -10,6 +10,7 @@
   },
   "scripts": {
     "build": "pnpm -r --if-present run build",
+    "pretypecheck": "node scripts/ensure-built.mjs",
     "typecheck": "tsc --noEmit && pnpm -r --if-present run typecheck",
     "lint": "biome check .",
     "lint:format": "biome check .",
@@ -17,15 +18,20 @@
     "lint:fix": "biome check --write .",
     "pretest": "node scripts/ensure-built.mjs",
     "test": "vitest run",
+    "pretest:ci": "node scripts/ensure-built.mjs",
     "test:ci": "vitest run --coverage",
     "test:e2e": "playwright test",
+    "pretest:db-migrations": "node scripts/ensure-built.mjs",
     "test:db-migrations": "vitest run packages/database/test/migrations.test.ts packages/database/test/sqlite-concurrency.test.ts tests/integration/pg-contract.test.ts",
+    "pretest:smoke": "node scripts/ensure-built.mjs",
     "test:smoke": "node scripts/verify-exports.mjs && vitest run packages/kernel/test/smoke.test.ts",
     "test:native": "node scripts/test-native.mjs",
+    "pretest:pg": "node scripts/ensure-built.mjs",
     "test:pg": "vitest run tests/integration/pg-contract.test.ts",
     "check:capabilities": "node scripts/check-capabilities.mjs",
     "check:deps": "node scripts/check-deps.mjs && node scripts/check-capabilities.mjs",
     "check:docs": "node scripts/docs-check.mjs --strict-modules",
+    "precheck": "node scripts/ensure-built.mjs",
     "check": "pnpm run typecheck && pnpm run lint && pnpm run test && pnpm run check:deps && pnpm run check:docs"
   },
   "devDependencies": {

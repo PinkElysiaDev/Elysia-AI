@@ -997,7 +997,7 @@ describe('Production Assembly End-to-End Verification Suite', () => {
       platform: 'mock',
       botId: 'mock-bot',
       channelId: 'ch-subagent',
-      userId: member.id,
+      ownerUserId: member.id,
     })
     const spawnItem = await agent.executeTool(
       {
@@ -1014,9 +1014,6 @@ describe('Production Assembly End-to-End Verification Suite', () => {
           displayName: 'MemberAlice',
           role: 'member',
           isAdmin: false,
-          platform: 'mock',
-          platformUid: 'subagent-member-1',
-          channelId: 'ch-subagent',
         },
         signal: new AbortController().signal,
       },
@@ -1044,7 +1041,7 @@ describe('Production Assembly End-to-End Verification Suite', () => {
           input: { apiKey: unregisteredFieldSecret },
         },
       ],
-      finishReason: FinishReason.TOOL_CALLS,
+      finishReason: FinishReason.TOOL_USE,
     })
     mockLlm.enqueueTurn({
       text: 'done inspecting output',
@@ -1089,7 +1086,7 @@ describe('Production Assembly End-to-End Verification Suite', () => {
       platform: 'mock',
       botId: 'mock-bot',
       channelId: 'ch-g5-redact',
-      userId: member.id,
+      ownerUserId: member.id,
     })
     const turnHandle = await agent.submitTurn({
       sessionId: session.id,
@@ -1099,9 +1096,6 @@ describe('Production Assembly End-to-End Verification Suite', () => {
         displayName: 'G5Member',
         role: 'member',
         isAdmin: false,
-        platform: 'mock',
-        platformUid: 'g5-member-1',
-        channelId: 'ch-g5-redact',
       },
     })
     const outcome = await turnHandle.done
@@ -1176,7 +1170,7 @@ describe('Production Assembly End-to-End Verification Suite', () => {
         safeChunkLength: 3500,
         recommendedRatePerSec: 5,
       })
-      protected createEncoder(target: ChannelTarget, options?: SendOptions): MessageEncoder {
+      createEncoder(target: ChannelTarget, options?: SendOptions): MessageEncoder {
         return new RecordingDmEncoder(this, target, options ?? {})
       }
     }
@@ -1215,7 +1209,7 @@ describe('Production Assembly End-to-End Verification Suite', () => {
       worker,
       buildMemberTurnSpec('mock:ch-dm-test', requester.id, 'Requester', 'Deploy now.'),
     )
-    await waitForCondition(() => sentDms.length > 0, 'admin_dm approval card delivery')
+    await waitForCondition(async () => sentDms.length > 0, 'admin_dm approval card delivery')
     expect(sentDms[0]?.target).toMatchObject({
       platform: 'mock',
       botId: 'bot-admin-dm',

@@ -32,6 +32,9 @@ const SCALE_PRESETS = Object.freeze({
   [SCALE_FULL]: Object.freeze({ groupCount: 50, messagesPerGroup: 100, readerProbes: 100 }),
 })
 const MAX_ALLOWED_HEAP_DELTA_MIB = 128
+const DEFAULT_MAX_P99_MS = 50
+const DEFAULT_MAX_RSS_DELTA_PCT = 50
+const WARMUP_EVENT_COUNT = 20
 const BYTES_PER_MIB = 1024 * 1024
 const PERCENT_MULTIPLIER = 100
 const METRIC_DECIMAL_PLACES = 2
@@ -93,6 +96,8 @@ function parseBurstArgs(argv) {
   let groupCount
   let messagesPerGroup
   let readerProbes
+  let maxP99Ms = DEFAULT_MAX_P99_MS
+  let maxRssDeltaPct = DEFAULT_MAX_RSS_DELTA_PCT
   let isJsonOutput = false
 
   for (let index = 0; index < argv.length; index += 1) {
@@ -111,6 +116,10 @@ function parseBurstArgs(argv) {
       messagesPerGroup = parsePositiveIntValue(rawValue, flag)
     } else if (flag === '--reader-probes') {
       readerProbes = parsePositiveIntValue(rawValue, flag)
+    } else if (flag === '--max-p99-ms') {
+      maxP99Ms = parsePositiveIntValue(rawValue, flag)
+    } else if (flag === '--max-rss-delta-pct') {
+      maxRssDeltaPct = parsePositiveIntValue(rawValue, flag)
     } else {
       throw new Error(`Unknown burst-soak option: "${flag}"`)
     }
@@ -122,6 +131,8 @@ function parseBurstArgs(argv) {
     groupCount: groupCount ?? preset.groupCount,
     messagesPerGroup: messagesPerGroup ?? preset.messagesPerGroup,
     readerProbes: readerProbes ?? preset.readerProbes,
+    maxP99Ms,
+    maxRssDeltaPct,
     isJsonOutput,
   }
 }
@@ -250,13 +261,17 @@ function measureMemoryMetrics(baselineUsage, finalUsage) {
 
 function buildBurstSoakReport(params) {
   const expectedTotalEvents = params.groupCount * params.messagesPerGroup
-  const isMemoryStable = params.memory.heapDeltaMiB < MAX_ALLOWED_HEAP_DELTA_MIB
+  const isLatencyWithinBudget = params.percentiles.p99Ms < params.maxP99Ms
+  const isRssWithinBudget = params.memory.rssDeltaPct <= params.maxRssDeltaPct
+  const isMemoryStable =
+    params.memory.heapDeltaMiB < MAX_ALLOWED_HEAP_DELTA_MIB && isRssWithinBudget
   const isPassed =
     params.counters.sqliteBusyErrors === 0 &&
     params.counters.unexpectedErrors === 0 &&
     params.verification.verifiedEvents === expectedTotalEvents &&
     params.verification.isFifoOrderIntact &&
     params.verification.isIntegrityOk &&
+    isLatencyWithinBudget &&
     isMemoryStable
 
   return {
@@ -277,11 +292,15 @@ function buildBurstSoakReport(params) {
     p50Ms: params.percentiles.p50Ms,
     p95Ms: params.percentiles.p95Ms,
     p99Ms: params.percentiles.p99Ms,
+    maxP99Ms: params.maxP99Ms,
+    isLatencyWithinBudget,
     heapDeltaMb: params.memory.heapDeltaMiB,
     heapDeltaMiB: params.memory.heapDeltaMiB,
     rssBaselineMiB: params.memory.rssBaselineMiB,
     rssFinalMiB: params.memory.rssFinalMiB,
     rssDeltaPct: params.memory.rssDeltaPct,
+    maxRssDeltaPct: params.maxRssDeltaPct,
+    isRssWithinBudget,
     isMemoryStable,
     durationMs: params.durationMs,
   }
@@ -332,6 +351,8 @@ export async function runBurstSoakChaos(options = {}) {
   const groupCount = options.groupCount ?? preset.groupCount
   const messagesPerGroup = options.messagesPerGroup ?? preset.messagesPerGroup
   const readerProbes = options.readerProbes ?? preset.readerProbes
+  const maxP99Ms = options.maxP99Ms ?? DEFAULT_MAX_P99_MS
+  const maxRssDeltaPct = options.maxRssDeltaPct ?? DEFAULT_MAX_RSS_DELTA_PCT
   const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), TEMP_DIR_PREFIX))
   const { writerConn, readerConn } = await openMigratedBurstDatabase(
     path.join(tempDir, 'burst-soak.db'),
@@ -339,6 +360,24 @@ export async function runBurstSoakChaos(options = {}) {
 
   try {
     const appender = new EventAppender({ db: createSessionDbHandle(writerConn.kysely) })
+    // Warm up SQLite WAL page cache on a dedicated warmup session before capturing baseline RSS.
+    const warmupSession = await appender.createSession({
+      conversationKey: 'chaos:bot1:warmup',
+      platform: 'chaos',
+      botId: 'bot1',
+      channelId: 'warmup',
+      modelId: 'mock/chaos-v1',
+    })
+    for (let idx = 0; idx < WARMUP_EVENT_COUNT; idx += 1) {
+      await appender.append({
+        sessionId: warmupSession.id,
+        turnId: `warmup-${String(idx)}`,
+        type: AgentEventType.USER_MESSAGE,
+        surface: EventSurface.APPEND,
+        ignorable: 0,
+        payload: { warmup: idx },
+      })
+    }
     const sessionIds = await createGroupSessions(appender, groupCount)
     const baselineUsage = process.memoryUsage()
     const workload = await executeBurstWorkload(appender, readerConn, sessionIds, {
@@ -358,6 +397,8 @@ export async function runBurstSoakChaos(options = {}) {
       scale,
       groupCount,
       messagesPerGroup,
+      maxP99Ms,
+      maxRssDeltaPct,
       counters: workload.counters,
       verification,
       memory,

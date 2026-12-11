@@ -262,6 +262,52 @@ function registerChaosTools(registry, handleTracker) {
   })
 }
 
+function createHotUnloadChaosPlugin(registry, handleTracker, unloadTracker) {
+  return {
+    name: 'chaos-hot-unload-plugin',
+    apply(ctx) {
+      const pluginController = new AbortController()
+      const disposeTool = registry.register({
+        name: 'chaos.hot_unload_tool',
+        description: 'Cancellable tool owned by an L1 hot-unloadable Cordis plugin fiber',
+        inputSchema: z.object({ idx: z.number() }),
+        readOnly: true,
+        destructive: false,
+        concurrencySafe: true,
+        riskLevel: ToolRiskLevel.LOW,
+        requiredCapabilities: [],
+        needsApproval: ToolApprovalPolicy.NEVER,
+        execute: async (_input, runCtx) => {
+          handleTracker.activeCount += 1
+          try {
+            const combinedSignal = AbortSignal.any([runCtx.signal, pluginController.signal])
+            await new Promise((resolve, reject) => {
+              if (combinedSignal.aborted) {
+                reject(combinedSignal.reason)
+                return
+              }
+              const timerId = setTimeout(resolve, SIMULATED_LONG_TOOL_SLEEP_MS)
+              const onAbort = () => {
+                clearTimeout(timerId)
+                reject(combinedSignal.reason)
+              }
+              combinedSignal.addEventListener('abort', onAbort, { once: true })
+            })
+            return { ok: true, content: [{ type: ContentBlockType.TEXT, text: 'completed' }] }
+          } finally {
+            handleTracker.activeCount -= 1
+          }
+        },
+      })
+      ctx.effect(() => () => {
+        unloadTracker.hotUnloadInjectedCount += 1
+        pluginController.abort(new Error('L1 plugin hot-unloaded mid-turn'))
+        disposeTool()
+      })
+    },
+  }
+}
+
 function buildChaosModelInfo() {
   return {
     id: TEST_MODEL_ID,
@@ -294,7 +340,10 @@ function createChaosLlmProvider() {
             throw request.signal.reason ?? new Error('stream aborted')
           }
           const tools = [
-            { id: `call-r-${String(batchId)}`, name: 'chaos.slow_read' },
+            {
+              id: `call-r-${String(batchId)}`,
+              name: batchId % 4 === 0 ? 'chaos.hot_unload_tool' : 'chaos.slow_read',
+            },
             { id: `call-w-${String(batchId)}`, name: 'chaos.slow_write' },
           ]
           for (const [idx, tool] of tools.entries()) {
@@ -400,7 +449,7 @@ async function createStormSessions(appender, turnCount) {
   return sessionIds
 }
 
-async function mountAbortStormHarness(tempDir, dbPath, handleTracker) {
+async function mountAbortStormHarness(tempDir, dbPath, handleTracker, unloadTracker) {
   const kernel = createKernel({
     rootDir: tempDir,
     logLevel: LogLevel.ERROR,
@@ -422,11 +471,15 @@ async function mountAbortStormHarness(tempDir, dbPath, handleTracker) {
   const inbox = createDurableInbox({ appender })
   const registry = createToolRegistry()
   registerChaosTools(registry, handleTracker)
+  const hotUnloadFiber = await kernel.mountRootChild(
+    RootChildGroup.BUSINESS,
+    createHotUnloadChaosPlugin(registry, handleTracker, unloadTracker),
+  )
   const pipeline = createFiveGateToolPipeline(kernel.root, registry, {
     defaultToolTimeoutMs: DEFAULT_TOOL_TIMEOUT_MS,
   })
   const promptComposer = new PromptComposer()
-  return { kernel, appender, inbox, registry, pipeline, promptComposer }
+  return { kernel, appender, inbox, registry, pipeline, promptComposer, hotUnloadFiber }
 }
 
 function buildAbortStormReport(params) {
@@ -437,7 +490,8 @@ function buildAbortStormReport(params) {
     isAllConvergedInTime &&
     params.closure.orphanToolCallCount === 0 &&
     params.closure.stuckRunningSessionCount === 0 &&
-    params.leakedHandleCount === 0
+    params.leakedHandleCount === 0 &&
+    params.hotUnloadInjectedCount >= 1
 
   return {
     scenario: 'abort-storm',
@@ -456,6 +510,7 @@ function buildAbortStormReport(params) {
     stuckRunningSessionCount: params.closure.stuckRunningSessionCount,
     leakedHandleCount: params.leakedHandleCount,
     leakedHandles: params.leakedHandleCount,
+    hotUnloadInjectedCount: params.hotUnloadInjectedCount,
     durationMs: params.durationMs,
   }
 }
@@ -477,17 +532,30 @@ export async function runAbortStormChaos(options = {}) {
   const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), TEMP_DIR_PREFIX))
   const dbPath = path.join(tempDir, 'abort-storm.db')
   const handleTracker = { activeCount: 0 }
-  const harness = await mountAbortStormHarness(tempDir, dbPath, handleTracker)
+  const unloadTracker = { hotUnloadInjectedCount: 0 }
+  const harness = await mountAbortStormHarness(tempDir, dbPath, handleTracker, unloadTracker)
 
   try {
     const startedAt = performance.now()
     const sessionIds = await createStormSessions(harness.appender, turnCount)
-    const turnResults = await Promise.all(
-      sessionIds.map((sessionId, idx) => {
-        const delayMs = minAbortMs + Math.floor(nextRand() * (maxAbortMs - minAbortMs + 1))
-        return executeAbortedTurn(harness, sessionId, idx, delayMs)
-      }),
+    const hotUnloadDelayMs = Math.max(
+      STREAM_CHUNK_DELAY_MS + 5,
+      Math.floor((minAbortMs + maxAbortMs) / 2),
     )
+    const hotUnloadTask = new Promise((resolve) => {
+      setTimeout(() => {
+        void harness.hotUnloadFiber.dispose().finally(resolve)
+      }, hotUnloadDelayMs)
+    })
+    const [turnResults] = await Promise.all([
+      Promise.all(
+        sessionIds.map((sessionId, idx) => {
+          const delayMs = minAbortMs + Math.floor(nextRand() * (maxAbortMs - minAbortMs + 1))
+          return executeAbortedTurn(harness, sessionId, idx, delayMs)
+        }),
+      ),
+      hotUnloadTask,
+    ])
 
     const convergence = computeConvergenceStats(turnResults)
     const closure = await auditSessionEventClosure(harness.appender, sessionIds)
@@ -502,6 +570,7 @@ export async function runAbortStormChaos(options = {}) {
       convergence,
       closure,
       leakedHandleCount: handleTracker.activeCount,
+      hotUnloadInjectedCount: unloadTracker.hotUnloadInjectedCount,
       durationMs,
     })
   } finally {

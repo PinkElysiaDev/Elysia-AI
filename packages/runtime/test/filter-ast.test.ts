@@ -700,4 +700,335 @@ describe('FilterService static + four-tier dynamic channel_rules', () => {
       expect(validateLinearRegex(pattern).isSafe, `expected blocked: ${pattern}`).toBe(false)
     }
   })
+
+  it('covers Filter AST type-mismatch diagnostics, allowRegex=false, strict-null explain, and all DSL operators/errors', () => {
+    // Numeric ops on string field, string ops on number field, set ops on boolean/mixed types, allowRegex=false
+    const semanticInvalidAsts: readonly {
+      readonly ast: unknown
+      readonly expectedCode: FilterErrorCode
+    }[] = [
+      {
+        ast: { op: 'gt', field: FilterField.PLATFORM, value: 1 },
+        expectedCode: FilterErrorCode.TYPE_MISMATCH,
+      },
+      {
+        ast: { op: 'contains', field: FilterField.USER_LEVEL, value: '10' },
+        expectedCode: FilterErrorCode.TYPE_MISMATCH,
+      },
+      {
+        ast: { op: 'in', field: FilterField.IS_DIRECT, values: ['true'] },
+        expectedCode: FilterErrorCode.TYPE_MISMATCH,
+      },
+      {
+        ast: { op: 'in', field: FilterField.GUILD_ID, values: ['g1', 42] },
+        expectedCode: FilterErrorCode.TYPE_MISMATCH,
+      },
+      {
+        ast: { op: 'regex', field: FilterField.TEXT, pattern: '(a+)+$' },
+        expectedCode: FilterErrorCode.UNSAFE_REGEX,
+      },
+    ]
+    for (const entry of semanticInvalidAsts) {
+      const verdict = validateFilterAst(entry.ast)
+      expect(verdict.valid).toBe(false)
+      if (!verdict.valid) {
+        expect(verdict.issues.some((issue) => issue.code === entry.expectedCode)).toBe(true)
+      }
+    }
+
+    const regexDisabled = validateFilterAst(
+      { op: 'regex', field: FilterField.TEXT, pattern: '^ok$' },
+      { allowRegex: false },
+    )
+    expect(regexDisabled.valid).toBe(false)
+    if (!regexDisabled.valid) {
+      expect(regexDisabled.issues[0]?.code).toBe(FilterErrorCode.UNSAFE_REGEX)
+    }
+
+    // Explain coverage for not, is_null, not_null, strict nullish predicate, and non-null evaluation of all leaf ops
+    const notExplain = explainFilter(
+      { op: 'not', child: { op: 'eq', field: FilterField.PLATFORM, value: 'discord' } },
+      { platform: 'onebot' },
+    )
+    expect(notExplain.matched).toBe(true)
+    expect(notExplain.children?.[0]?.matched).toBe(false)
+
+    expect(
+      explainFilter({ op: 'is_null', field: FilterField.GUILD_ID }, { guildId: 'g1' }).matched,
+    ).toBe(false)
+    expect(explainFilter({ op: 'is_null', field: FilterField.GUILD_ID }, {}).matched).toBe(true)
+    expect(
+      explainFilter({ op: 'not_null', field: FilterField.GUILD_ID }, { guildId: 'g1' }).matched,
+    ).toBe(true)
+    expect(explainFilter({ op: 'not_null', field: FilterField.GUILD_ID }, {}).matched).toBe(false)
+    expect(explainFilter({ op: 'eq', field: FilterField.GUILD_ID, value: 'g1' }, {}).matched).toBe(
+      false,
+    )
+
+    const sampleInput = {
+      platform: 'onebot',
+      guildId: 'g_1',
+      text: 'Hello World',
+      isDirect: false,
+      principal: { level: 25 },
+    }
+    expect(
+      evaluateFilter(
+        compileFilterAst({
+          op: 'starts_with',
+          field: FilterField.TEXT,
+          value: 'hello',
+          ignoreCase: true,
+        }),
+        sampleInput,
+      ),
+    ).toBe(true)
+    expect(
+      evaluateFilter(
+        compileFilterAst({ op: 'contains', field: FilterField.TEXT, value: 'World' }),
+        sampleInput,
+      ),
+    ).toBe(true)
+    expect(
+      evaluateFilter(
+        compileFilterAst({
+          op: 'glob',
+          field: FilterField.TEXT,
+          pattern: '*world',
+          ignoreCase: true,
+        }),
+        sampleInput,
+      ),
+    ).toBe(true)
+    expect(
+      evaluateFilter(
+        compileFilterAst({
+          op: 'regex',
+          field: FilterField.TEXT,
+          pattern: '^hello\\s+world$',
+          flags: 'i',
+        }),
+        sampleInput,
+      ),
+    ).toBe(true)
+    expect(
+      evaluateFilter(
+        compileFilterAst({ op: 'lt', field: FilterField.USER_LEVEL, value: 30 }),
+        sampleInput,
+      ),
+    ).toBe(true)
+    expect(
+      evaluateFilter(
+        compileFilterAst({ op: 'lte', field: FilterField.USER_LEVEL, value: 25 }),
+        sampleInput,
+      ),
+    ).toBe(true)
+    expect(
+      evaluateFilter(
+        compileFilterAst({ op: 'gt', field: FilterField.USER_LEVEL, value: 20 }),
+        sampleInput,
+      ),
+    ).toBe(true)
+    expect(
+      evaluateFilter(
+        compileFilterAst({ op: 'neq', field: FilterField.PLATFORM, value: 'discord' }),
+        sampleInput,
+      ),
+    ).toBe(true)
+    expect(
+      evaluateFilter(
+        compileFilterAst({ op: 'nin', field: FilterField.GUILD_ID, values: ['g_9'] }),
+        sampleInput,
+      ),
+    ).toBe(true)
+
+    // DSL parser full operator coverage (escapes, is null, is not null, not in, <, <=, >, starts_with, contains, glob, regex, numbers/booleans)
+    expect(parseFilterExpression("text contains 'line1\\n\\tline2'")).toEqual({
+      op: 'contains',
+      field: FilterField.TEXT,
+      value: 'line1\n\tline2',
+    })
+    expect(parseFilterExpression('guildId is null')).toEqual({
+      op: 'is_null',
+      field: FilterField.GUILD_ID,
+    })
+    expect(parseFilterExpression('guildId is not null')).toEqual({
+      op: 'not_null',
+      field: FilterField.GUILD_ID,
+    })
+    expect(parseFilterExpression("guildId not in ['g1', 'g2']")).toEqual({
+      op: 'nin',
+      field: FilterField.GUILD_ID,
+      values: ['g1', 'g2'],
+    })
+    expect(parseFilterExpression('principal.level in [10, 20]')).toEqual({
+      op: 'in',
+      field: FilterField.USER_LEVEL,
+      values: [10, 20],
+    })
+    expect(
+      parseFilterExpression("text starts_with '/' && text glob '*ok*' && text regex '^/ok$'"),
+    ).toMatchObject({
+      op: 'and',
+    })
+    expect(
+      parseFilterExpression(
+        'principal.level > 1 && principal.level < 99 && principal.level <= 50 && isDirect == false && isDirect != true',
+      ),
+    ).toMatchObject({
+      op: 'and',
+    })
+    expect(parseFilterExpression('principal.level == 10')).toEqual({
+      op: 'eq',
+      field: FilterField.USER_LEVEL,
+      value: 10,
+    })
+
+    // DSL parser syntax & unknown-field error paths
+    const badDslInputs = [
+      '',
+      "platform == 'unterminated",
+      "platform == 'onebot' extra",
+      'platform ==',
+      "(platform == 'onebot'",
+      '123 == 1',
+      "guild_id == '1'",
+      'platform 123',
+      'principal.level ! 10',
+      'guildId is bad',
+      'guildId not bad',
+      'text contains 123',
+      "text bogusop 'abc'",
+      'platform == [',
+      "principal.level > 'abc'",
+      'guildId in 123',
+      'guildId in []',
+      'guildId in [true]',
+      "guildId in ['a' 'b']",
+    ]
+    for (const badExpr of badDslInputs) {
+      expect(
+        () => parseFilterExpression(badExpr),
+        `expected syntax/field error for: ${badExpr}`,
+      ).toThrow(ElysiaError)
+    }
+  })
+
+  it('covers regex-guard escapes, character classes, quantifiers, and invalid syntax rejections', () => {
+    // Valid escapes, word boundaries, char-class escapes, lazy quantifiers
+    expect(validateLinearRegex('^\\b[\\n\\r\\t\\f\\v\\0\\x41\\u0042\\u{43}]+?\\B$').isSafe).toBe(
+      true,
+    )
+    expect(validateLinearRegex('^[\\w\\d\\s-]+$').isSafe).toBe(true)
+    expect(validateLinearRegex('^(?<name>[a-z]{2,4})$').isSafe).toBe(true)
+
+    // Invalid regex syntax & safety errors
+    const invalidPatterns = [
+      '*abc',
+      '+abc',
+      '?abc',
+      '{1,2}abc',
+      `${'('.repeat(20)}a${')'.repeat(20)}`,
+      '(abc',
+      '(?<unclosed',
+      '(?P<py>a)',
+      'abc\\',
+      '\\xZZ',
+      '\\u{123',
+      '\\u{ZZZZ}',
+      '[abc',
+      '[a-\\d]',
+      '[a\\',
+      'a{}',
+      'a{1,2',
+      'a{5,2}',
+    ]
+    for (const pattern of invalidPatterns) {
+      expect(validateLinearRegex(pattern).isSafe, `expected rejected: ${pattern}`).toBe(false)
+    }
+    expect(validateLinearRegex('^ok$', 'g').isSafe).toBe(false)
+  })
+
+  it('covers FilterService compile/evaluate/validate, query filters, wildcard rules, and dryRunPlugin paths', async () => {
+    const { kernel, filters } = await setupFilterService()
+
+    const compiled = filters.compile({ op: 'eq', field: FilterField.PLATFORM, value: 'onebot' })
+    expect(filters.evaluate(compiled, { platform: 'onebot' })).toBe(true)
+    expect(filters.validate({ op: 'eq', field: FilterField.PLATFORM, value: 'onebot' }).valid).toBe(
+      true,
+    )
+
+    // Wildcard plugin ('*') deny blocks every plugin and surfaces in dryRunPlugin
+    await filters.setChannelRule({
+      scopeType: RuleScopeType.PLATFORM,
+      scopeId: 'discord',
+      pluginId: '*',
+      enabled: false,
+      updatedBy: 'admin',
+    })
+    expect(filters.matchesContext(kernel.root, { platform: 'discord' })).toBe(false)
+
+    const dryGlobalDeny = await filters.dryRunPlugin('plugin-x', null, { platform: 'discord' })
+    expect(dryGlobalDeny.matched).toBe(false)
+    expect(dryGlobalDeny.matchedDynamicRule?.pluginId).toBe('*')
+
+    // Static filter mismatch short-circuits dryRunPlugin
+    const dryStaticBlock = await filters.dryRunPlugin(
+      'plugin-x',
+      { op: 'eq', field: FilterField.PLATFORM, value: 'telegram' },
+      { platform: 'onebot' },
+    )
+    expect(dryStaticBlock.matched).toBe(false)
+    expect(dryStaticBlock.reason).toContain('static')
+
+    // Allowed default path (no blocking rules) and predicate-based dynamic rule in dryRunPlugin
+    const dryDefaultAllow = await filters.dryRunPlugin('plugin-x', null, { platform: 'onebot' })
+    expect(dryDefaultAllow.matched).toBe(true)
+
+    await filters.setChannelRule({
+      scopeType: RuleScopeType.GLOBAL,
+      scopeId: '*',
+      pluginId: 'plugin-x',
+      enabled: true,
+      updatedBy: 'admin',
+    })
+    const dryRuleAllow = await filters.dryRunPlugin('plugin-x', null, { platform: 'onebot' })
+    expect(dryRuleAllow.matched).toBe(true)
+    expect(dryRuleAllow.matchedDynamicRule?.scopeType).toBe(RuleScopeType.GLOBAL)
+
+    await filters.setChannelRule({
+      scopeType: RuleScopeType.CHANNEL,
+      scopeId: 'onebot:ch_pred',
+      pluginId: 'plugin-x',
+      enabled: true,
+      filter: { op: 'gte', field: FilterField.USER_LEVEL, value: 50 },
+      updatedBy: 'admin',
+    })
+    expect(
+      (
+        await filters.dryRunPlugin('plugin-x', null, {
+          platform: 'onebot',
+          channelId: 'ch_pred',
+          principal: { level: 10 },
+        })
+      ).matched,
+    ).toBe(false)
+    expect(
+      (
+        await filters.dryRunPlugin('plugin-x', null, {
+          platform: 'onebot',
+          channelId: 'ch_pred',
+          principal: { level: 50 },
+        })
+      ).matched,
+    ).toBe(true)
+
+    // listChannelRules query filtering by scopeType and scopeId
+    const byScope = await filters.listChannelRules({
+      scopeType: RuleScopeType.CHANNEL,
+      scopeId: 'onebot:ch_pred',
+    })
+    expect(byScope).toHaveLength(1)
+    expect(byScope[0]?.pluginId).toBe('plugin-x')
+  })
 })

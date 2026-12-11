@@ -3,7 +3,7 @@
   "compilerOptions": {
     "noEmit": true
   },
-  "include": ["vitest.config.ts", "tests/**/*.ts"],
+  "include": ["vitest.config.ts", "playwright.config.ts", "tests/**/*.ts"],
   "references": [
     { "path": "./packages/kernel" },
     { "path": "./packages/database" },

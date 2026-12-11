@@ -24,7 +24,7 @@ const COVERAGE_EXCLUDE_PATTERNS = [
 
 // Tiered coverage gates aligned with docs/50-engineering/50-testing-and-quality.md (G3):
 // - Global core business logic floor >= 75% (lines/statements/functions)
-// - Security & invariant paths >= 90% (or current measured floor for filters/turn-machine statements)
+// - Security & invariant paths (including filters & turn-machine) >= 90% (lines/statements/functions)
 const GLOBAL_COVERAGE_THRESHOLDS = {
   lines: 75,
   statements: 75,
@@ -34,10 +34,10 @@ const GLOBAL_COVERAGE_THRESHOLDS = {
 
 const CORE_SECURITY_COVERAGE_THRESHOLDS = {
   'packages/runtime/src/filters/**/*.ts': {
-    lines: 83,
-    statements: 80,
+    lines: 90,
+    statements: 90,
     functions: 90,
-    branches: 70,
+    branches: 80,
   },
   'packages/runtime/src/permissions/**/*.ts': {
     lines: 90,
@@ -53,9 +53,9 @@ const CORE_SECURITY_COVERAGE_THRESHOLDS = {
   },
   'packages/agent/src/loop/turn-machine.ts': {
     lines: 90,
-    statements: 89,
+    statements: 90,
     functions: 90,
-    branches: 74,
+    branches: 80,
   },
   'packages/agent/src/session/recovery.ts': {
     lines: 90,

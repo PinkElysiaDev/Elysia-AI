@@ -37,7 +37,9 @@ interface BurstSoakReport {
   readonly p50Ms: number
   readonly p95Ms: number
   readonly p99Ms: number
+  readonly isLatencyWithinBudget: boolean
   readonly rssDeltaPct: number
+  readonly isRssWithinBudget: boolean
   readonly heapDeltaMiB: number
   readonly isMemoryStable: boolean
 }
@@ -55,6 +57,7 @@ interface AbortStormReport {
   readonly stuckRunningSessionCount: number
   readonly leakedHandleCount: number
   readonly leakedHandles: number
+  readonly hotUnloadInjectedCount: number
 }
 
 interface SigkillRecoveryReport {
@@ -109,7 +112,9 @@ describe('M6 L4 Chaos & Load Verification Suite', () => {
     expect(report.p50Ms).toBeGreaterThanOrEqual(0)
     expect(report.p95Ms).toBeGreaterThanOrEqual(report.p50Ms)
     expect(report.p99Ms).toBeGreaterThanOrEqual(report.p95Ms)
+    expect(report.isLatencyWithinBudget).toBe(true)
     expect(Number.isFinite(report.rssDeltaPct)).toBe(true)
+    expect(report.isRssWithinBudget).toBe(true)
     expect(Number.isFinite(report.heapDeltaMiB)).toBe(true)
     expect(report.isMemoryStable).toBe(true)
   })
@@ -139,6 +144,7 @@ describe('M6 L4 Chaos & Load Verification Suite', () => {
     expect(report.stuckRunningSessionCount).toBe(0)
     expect(report.leakedHandleCount).toBe(0)
     expect(report.leakedHandles).toBe(0)
+    expect(report.hotUnloadInjectedCount).toBeGreaterThanOrEqual(1)
   })
 
   it('recovers real SIGKILL-terminated running sessions and expired approvals idempotently in < 500ms', async () => {
