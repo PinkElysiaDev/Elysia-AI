@@ -65,6 +65,9 @@ const SIXTY_FOUR_KIB_CHARS = 65_536
 const MAX_INLINE_EVENT_PAYLOAD_BYTES = 4_096
 const PAGE_READ_BYTES = 4_096
 const SMALL_PAGE_READ_BYTES = 17
+const LARGE_PRIME_PAGE_BYTES = 509
+const UTF8_BOUNDARY_REPEAT = 40
+const OVERSIZED_UTF8_REPEAT = 400
 const LONG_DIALOGUE_TURNS = 100
 const LONG_DIALOGUE_CONTEXT_WINDOW = 2_400
 const TOOL_EVERY_N_TURNS = 3
@@ -341,7 +344,8 @@ describe('SpillStore (16 KiB immutable spills, pagination, traversal defense, TT
   it('paginates multi-byte UTF-8 spill files cleanly by offset without splitting characters', async () => {
     const rootDir = await createTempDir('elysia-spill-utf8-')
     const store = new SpillStore({ rootDir, now: () => FIXED_NOW_MS })
-    const originalText = '爱莉希雅内存溢存分页测试-Elysia-🚀-'.repeat(700)
+    const unitPattern = '爱莉希雅内存溢存分页测试-Elysia-🚀-'
+    const originalText = unitPattern.repeat(UTF8_BOUNDARY_REPEAT)
     const written = await store.writeSpill(originalText)
 
     const collectedChunks: string[] = []
@@ -359,6 +363,21 @@ describe('SpillStore (16 KiB immutable spills, pagination, traversal defense, TT
 
     expect(pageCount).toBeGreaterThan(10)
     expect(collectedChunks.join('')).toBe(originalText)
+
+    // Verify > 16 KiB spill pagination across prime-sized pages preserves exact UTF-8 payload.
+    const oversizedText = unitPattern.repeat(OVERSIZED_UTF8_REPEAT)
+    const oversizedWritten = await store.writeSpill(oversizedText)
+    const oversizedChunks: string[] = []
+    let oversizedOffset: number | null = 0
+    while (oversizedOffset !== null) {
+      const page = await store.readSlice(
+        { spillId: oversizedWritten.spillId },
+        { offsetBytes: oversizedOffset, maxBytes: LARGE_PRIME_PAGE_BYTES },
+      )
+      oversizedChunks.push(page.content)
+      oversizedOffset = page.nextOffsetBytes
+    }
+    expect(oversizedChunks.join('')).toBe(oversizedText)
 
     // Verify tiny page sizes (3 bytes on 3-byte CJK, 4 bytes on 4-byte emoji) never corrupt characters.
     const cjkSpill = await store.writeSpill('a爱bc')
