@@ -3,12 +3,14 @@
  *
  * - `0` (`OK`): clean graceful shutdown via `shutdownKernel`.
  * - `1` (`FATAL_STARTUP`): unrecoverable startup/config error (never auto-restarted).
+ * - `2` (`RUNTIME_CRASH`): unrecoverable post-ready runtime crash (restarted with crash backoff).
  * - `51` (`CONTROLLED_RELOAD`): planned L2 reload (restarted immediately with zero backoff).
  * - `52` (`FORCED_HALT`): emergency safety halt (never auto-restarted).
  */
 export const ExitCode = {
   OK: 0,
   FATAL_STARTUP: 1,
+  RUNTIME_CRASH: 2,
   CONTROLLED_RELOAD: 51,
   FORCED_HALT: 52,
 } as const
@@ -42,7 +44,7 @@ export interface CliOutputOptions {
  * Narrow an arbitrary numeric status code to an authoritative {@link ExitCode}.
  *
  * @param code - Numeric process or shutdown exit code.
- * @returns `true` when `code` is one of `0`, `1`, `51`, or `52`.
+ * @returns `true` when `code` is one of `0`, `1`, `2`, `51`, or `52`.
  */
 export function isExitCode(code: number): code is ExitCode {
   return VALID_EXIT_CODES.has(code)

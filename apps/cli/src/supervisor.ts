@@ -1,5 +1,11 @@
 import { type ChildProcess, type ForkOptions, fork } from 'node:child_process'
-import { type CliOutputOptions, ExitCode, resolveCliOutputWriters } from './exit-codes.ts'
+import { createSecretRedactor } from '@elysia-ai/kernel'
+import {
+  type CliOutputOptions,
+  ExitCode,
+  formatCliError,
+  resolveCliOutputWriters,
+} from './exit-codes.ts'
 import {
   isWorkerIpcMessage,
   type ShutdownSignalName,
@@ -52,6 +58,8 @@ const SIGNAL_SIGKILL = 'SIGKILL' as const
 const CHILD_EVENT_MESSAGE = 'message' as const
 const CHILD_EVENT_EXIT = 'exit' as const
 const CHILD_EVENT_ERROR = 'error' as const
+const PROCESS_UNCAUGHT_EXCEPTION_EVENT = 'uncaughtException' as const
+const PROCESS_UNHANDLED_REJECTION_EVENT = 'unhandledRejection' as const
 
 const ReapReason = {
   NONE: 'none',
@@ -174,6 +182,8 @@ export interface SupervisorOptions extends CliOutputOptions {
   readonly backoffMaxMs?: number
   /** Whether to bind `process.on('SIGINT'|'SIGTERM')` automatically (defaults to `true`). */
   readonly shouldAttachProcessSignals?: boolean
+  /** Whether to bind Supervisor process-level `uncaughtException`/`unhandledRejection` safety guards (defaults to `shouldAttachProcessSignals`). */
+  readonly shouldAttachProcessErrorHandlers?: boolean
   /** Optional injectable wall-clock function returning UTC milliseconds. */
   readonly now?: () => number
   /** Optional custom `fork` implementation for unit tests. */
@@ -214,6 +224,7 @@ interface ResolvedSupervisorConfig {
   readonly backoffBaseMs: number
   readonly backoffMaxMs: number
   readonly shouldAttachProcessSignals: boolean
+  readonly shouldAttachProcessErrorHandlers: boolean
   readonly now: () => number
   readonly forkFn: SupervisorForkFn
 }
@@ -261,6 +272,8 @@ function resolveSupervisorConfig(options: SupervisorOptions): ResolvedSupervisor
     backoffBaseMs: options.backoffBaseMs ?? DEFAULT_BACKOFF_BASE_MS,
     backoffMaxMs: options.backoffMaxMs ?? DEFAULT_BACKOFF_MAX_MS,
     shouldAttachProcessSignals: options.shouldAttachProcessSignals ?? true,
+    shouldAttachProcessErrorHandlers:
+      options.shouldAttachProcessErrorHandlers ?? options.shouldAttachProcessSignals ?? true,
     now: options.now ?? Date.now,
     forkFn: options.forkFn ?? fork,
   }
@@ -326,6 +339,7 @@ export class ProcessSupervisor {
   #consecutiveCrashCount = 0
   #missedHeartbeats = 0
   #isAwaitingPong = false
+  #hasReachedReady = false
   #reapReason: ReapReason = ReapReason.NONE
   #lastFatalSummary: WorkerFatalSummaryIpcMessage | null = null
   #lastRssBytes: number | null = null
@@ -334,6 +348,7 @@ export class ProcessSupervisor {
   #runPromise: Promise<ExitCode> | null = null
   #resolveRun: ((code: ExitCode) => void) | null = null
   #hasAttachedSignals = false
+  #hasAttachedErrorHandlers = false
 
   readonly #onProcessSigint = (): void => {
     this.#handleProcessSignal(SIGNAL_SIGINT)
@@ -341,6 +356,14 @@ export class ProcessSupervisor {
 
   readonly #onProcessSigterm = (): void => {
     this.#handleProcessSignal(SIGNAL_SIGTERM)
+  }
+
+  readonly #onProcessUncaughtException = (error: Error): void => {
+    this.#handleSupervisorFatalError(PROCESS_UNCAUGHT_EXCEPTION_EVENT, error)
+  }
+
+  readonly #onProcessUnhandledRejection = (reason: unknown): void => {
+    this.#handleSupervisorFatalError(PROCESS_UNHANDLED_REJECTION_EVENT, reason)
   }
 
   /**
@@ -389,6 +412,9 @@ export class ProcessSupervisor {
     if (this.#config.shouldAttachProcessSignals) {
       this.#attachProcessSignals()
     }
+    if (this.#config.shouldAttachProcessErrorHandlers) {
+      this.#attachProcessErrorHandlers()
+    }
     this.#spawnWorker()
     return this.#runPromise
   }
@@ -432,6 +458,27 @@ export class ProcessSupervisor {
     this.#hasAttachedSignals = false
     process.off(SIGNAL_SIGINT, this.#onProcessSigint)
     process.off(SIGNAL_SIGTERM, this.#onProcessSigterm)
+  }
+
+  #attachProcessErrorHandlers(): void {
+    if (this.#hasAttachedErrorHandlers) return
+    this.#hasAttachedErrorHandlers = true
+    process.on(PROCESS_UNCAUGHT_EXCEPTION_EVENT, this.#onProcessUncaughtException)
+    process.on(PROCESS_UNHANDLED_REJECTION_EVENT, this.#onProcessUnhandledRejection)
+  }
+
+  #detachProcessErrorHandlers(): void {
+    if (!this.#hasAttachedErrorHandlers) return
+    this.#hasAttachedErrorHandlers = false
+    process.off(PROCESS_UNCAUGHT_EXCEPTION_EVENT, this.#onProcessUncaughtException)
+    process.off(PROCESS_UNHANDLED_REJECTION_EVENT, this.#onProcessUnhandledRejection)
+  }
+
+  #handleSupervisorFatalError(source: string, error: unknown): void {
+    const redactedMessage = createSecretRedactor().redactString(formatCliError(error))
+    this.#writeStderr(`Supervisor 致命未捕获异常 [${source}]：${redactedMessage}`)
+    this.#forceKillActiveChild()
+    this.#finishRun(ExitCode.FATAL_STARTUP)
   }
 
   #handleProcessSignal(signal: ShutdownSignalName): void {
@@ -526,6 +573,7 @@ export class ProcessSupervisor {
   #resetWorkerTracking(): void {
     this.#missedHeartbeats = 0
     this.#isAwaitingPong = false
+    this.#hasReachedReady = false
     this.#reapReason = ReapReason.NONE
     this.#lastFatalSummary = null
     this.#lastRssBytes = null
@@ -541,6 +589,9 @@ export class ProcessSupervisor {
     child.once(CHILD_EVENT_ERROR, (error: Error) => {
       if (this.#activeChild !== child) return
       this.#writeStderr(`Worker 进程通道异常：${error.message}`)
+      if (child.pid === undefined) {
+        this.#handleWorkerExit(child, ExitCode.FATAL_STARTUP, null)
+      }
     })
 
     child.once(CHILD_EVENT_EXIT, (code: number | null, signal: NodeJS.Signals | null) => {
@@ -554,6 +605,7 @@ export class ProcessSupervisor {
       case WorkerIpcMessageType.READY:
         if (this.#state !== SupervisorState.RUNNING) return
         this.#state = SupervisorState.READY
+        this.#hasReachedReady = true
         this.#clearTimer('startupGrace')
         this.#isAwaitingPong = false
         this.#missedHeartbeats = 0
@@ -710,7 +762,11 @@ export class ProcessSupervisor {
       this.#finishRun(ExitCode.FORCED_HALT)
       return
     }
-    if (!isReaped && code === ExitCode.FATAL_STARTUP) {
+    const isFatalStartupExit =
+      !isReaped &&
+      code === ExitCode.FATAL_STARTUP &&
+      (!this.#hasReachedReady || fatalSummary !== null)
+    if (isFatalStartupExit) {
       const diagnostic =
         fatalSummary !== null
           ? `Worker 启动致命错误 [${fatalSummary.code}]：${fatalSummary.message}`
@@ -797,6 +853,7 @@ export class ProcessSupervisor {
   #finishRun(exitCode: ExitCode): void {
     this.#clearAllTimers()
     this.#detachProcessSignals()
+    this.#detachProcessErrorHandlers()
     this.#state = SupervisorState.STOPPED
     const resolve = this.#resolveRun
     this.#resolveRun = null

@@ -290,6 +290,7 @@ describe('CLI Exit Codes, Init Scaffold, Config Validate & Router', () => {
   it('validates deterministic ExitCode constants and CLI help/version/error routing', async () => {
     expect(isExitCode(ExitCode.OK)).toBe(true)
     expect(isExitCode(ExitCode.FATAL_STARTUP)).toBe(true)
+    expect(isExitCode(ExitCode.RUNTIME_CRASH)).toBe(true)
     expect(isExitCode(ExitCode.CONTROLLED_RELOAD)).toBe(true)
     expect(isExitCode(ExitCode.FORCED_HALT)).toBe(true)
     expect(isExitCode(INVALID_EXIT_CODE)).toBe(false)
@@ -1107,7 +1108,7 @@ describe('M1 Worker Bootstrap, Comment-Preserving Patch Audit & Node 24 Direct R
     expect(process.listenerCount('uncaughtException')).toBe(initialUncaughtCount)
     expect(process.listenerCount('unhandledRejection')).toBe(initialRejectionCount)
 
-    // Verify fatal unhandledRejection inside runWorkerProcess redacts logs, shuts down, returns 1, and cleans up.
+    // Verify fatal unhandledRejection after ready redacts logs, shuts down, returns RUNTIME_CRASH (2), and cleans up.
     const fatalLogChunks: string[] = []
     const fatalExitCode = await runWorkerProcess(
       [
@@ -1129,18 +1130,18 @@ describe('M1 Worker Bootstrap, Comment-Preserving Patch Audit & Node 24 Direct R
         writeStderr: () => {},
         onRuntimeReady(liveRuntime) {
           liveRuntime.kernel.redactor.register(CUSTOM_PROD_SECRET)
-          queueMicrotask(() => {
+          setTimeout(() => {
             const currentListeners = process.listeners('unhandledRejection')
             const guard = currentListeners[currentListeners.length - 1] as
               | ((reason: unknown, promise: Promise<unknown>) => void)
               | undefined
             guard?.(new Error(`Fatal worker boom ${CUSTOM_PROD_SECRET}`), Promise.resolve())
-          })
+          }, 0)
           return undefined
         },
       },
     )
-    expect(fatalExitCode).toBe(ExitCode.FATAL_STARTUP)
+    expect(fatalExitCode).toBe(ExitCode.RUNTIME_CRASH)
     const workerFatalLogs = fatalLogChunks.join('\n')
     expect(workerFatalLogs).not.toContain(CUSTOM_PROD_SECRET)
     expect(workerFatalLogs).toContain('***')

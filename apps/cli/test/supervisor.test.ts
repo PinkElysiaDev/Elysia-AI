@@ -1,3 +1,4 @@
+import { EventEmitter } from 'node:events'
 import fs from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
@@ -564,4 +565,148 @@ setInterval(() => {}, 10_000)
     },
     SUBPROCESS_TEST_TIMEOUT_MS,
   )
+
+  it(
+    'restarts with crash backoff on post-ready exit code 1 without fatal summary (Windows TerminateProcess) and on RUNTIME_CRASH (2)',
+    async () => {
+      const tempDir = await createTempDir()
+      const postReadyKillScript = await writeFixtureWorkerScript(
+        tempDir,
+        'post-ready-kill-1.mjs',
+        `process.send?.({ type: 'worker:ready', pid: process.pid, webuiUrl: null, bootMs: 3, degradedServices: [] })
+setTimeout(() => process.exit(1), 15)
+`,
+      )
+      const breakerEvents: CircuitBreakerSnapshot[] = []
+      const exitSnapshots: WorkerExitSnapshot[] = []
+
+      const supervisor = new ProcessSupervisor({
+        entryScript: postReadyKillScript,
+        stdio: 'pipe',
+        heartbeatIntervalMs: 0,
+        backoffBaseMs: FAST_BACKOFF_BASE_MS,
+        backoffMaxMs: FAST_BACKOFF_MAX_MS,
+        crashWindowMs: DEFAULT_BREAKER_WINDOW_MS,
+        maxCrashesInWindow: 3,
+        shouldAttachProcessSignals: false,
+        writeStdout: () => {},
+        writeStderr: () => {},
+        onWorkerExit: (snapshot) => {
+          exitSnapshots.push(snapshot)
+        },
+        onCircuitBreakerOpen: (snapshot) => {
+          breakerEvents.push(snapshot)
+        },
+      })
+
+      expect(await supervisor.run()).toBe(ExitCode.FATAL_STARTUP)
+      expect(supervisor.spawnCount).toBe(3)
+      expect(exitSnapshots.map((item) => item.code)).toEqual([1, 1, 1])
+      expect(breakerEvents).toHaveLength(1)
+    },
+    SUBPROCESS_TEST_TIMEOUT_MS,
+  )
+
+  it(
+    'restarts a real Elysia bootstrap Worker after post-ready uncaughtException until circuit breaker trips',
+    async () => {
+      const tempDir = await createTempDir()
+      const deployDir = path.join(tempDir, 'runtime-crash-worker')
+      const initResult = await runInitCommand({
+        targetDir: deployDir,
+        writeStdout: () => {},
+        writeStderr: () => {},
+      })
+      expect(initResult.exitCode).toBe(ExitCode.OK)
+
+      const crashWrapperScript = await writeFixtureWorkerScript(
+        tempDir,
+        'crash-wrapper.mjs',
+        `import { pathToFileURL } from 'node:url'
+const mod = await import(pathToFileURL(${JSON.stringify(BOOTSTRAP_SCRIPT_PATH)}).href)
+await mod.runWorkerProcess(process.argv.slice(2), {
+  cwd: ${JSON.stringify(deployDir)},
+  shouldExitOnFatalError: true,
+  onRuntimeReady() {
+    setTimeout(() => {
+      throw new Error('simulated post-ready plugin timer crash')
+    }, 40)
+    return undefined
+  },
+})
+`,
+      )
+      const exitCodes: Array<number | null> = []
+      const breakerEvents: CircuitBreakerSnapshot[] = []
+
+      const supervisor = new ProcessSupervisor({
+        entryScript: crashWrapperScript,
+        workerArgs: [
+          '--config',
+          initResult.configPath,
+          '--port',
+          String(EPHEMERAL_PORT),
+          '--audit-grace-ms',
+          String(ZERO_GRACE_MS),
+        ],
+        cwd: deployDir,
+        stdio: 'pipe',
+        heartbeatIntervalMs: 0,
+        backoffBaseMs: FAST_BACKOFF_BASE_MS,
+        backoffMaxMs: FAST_BACKOFF_MAX_MS,
+        crashWindowMs: DEFAULT_BREAKER_WINDOW_MS,
+        maxCrashesInWindow: 2,
+        shouldAttachProcessSignals: false,
+        writeStdout: () => {},
+        writeStderr: () => {},
+        onWorkerExit: (snapshot) => {
+          exitCodes.push(snapshot.code)
+        },
+        onCircuitBreakerOpen: (snapshot) => {
+          breakerEvents.push(snapshot)
+        },
+      })
+
+      expect(await supervisor.run()).toBe(ExitCode.FATAL_STARTUP)
+      expect(supervisor.spawnCount).toBe(2)
+      expect(exitCodes).toEqual([ExitCode.RUNTIME_CRASH, ExitCode.RUNTIME_CRASH])
+      expect(breakerEvents).toHaveLength(1)
+    },
+    SUBPROCESS_TEST_TIMEOUT_MS,
+  )
+
+  it('converges cleanly when fork emits error without PID and attaches supervisor error guards', async () => {
+    const fakeChild = Object.assign(new EventEmitter(), {
+      pid: undefined,
+      exitCode: null,
+      signalCode: null,
+      connected: false,
+      stdout: null,
+      stderr: null,
+      kill: () => true,
+      send: () => false,
+    })
+    const stderrLines: string[] = []
+    const beforeRejectionListeners = process.listenerCount('unhandledRejection')
+
+    const supervisor = new ProcessSupervisor({
+      entryScript: '/nonexistent/worker.mjs',
+      stdio: 'pipe',
+      heartbeatIntervalMs: 0,
+      shouldAttachProcessSignals: false,
+      shouldAttachProcessErrorHandlers: true,
+      writeStdout: () => {},
+      writeStderr: (line) => stderrLines.push(line),
+      forkFn: () => {
+        queueMicrotask(() => {
+          fakeChild.emit('error', new Error('spawn ENOENT'))
+        })
+        return fakeChild as unknown as ReturnType<typeof import('node:child_process').fork>
+      },
+    })
+
+    expect(await supervisor.run()).toBe(ExitCode.FATAL_STARTUP)
+    expect(stderrLines.join('\n')).toContain('spawn ENOENT')
+    expect(process.listenerCount('unhandledRejection')).toBe(beforeRejectionListeners)
+  })
 })

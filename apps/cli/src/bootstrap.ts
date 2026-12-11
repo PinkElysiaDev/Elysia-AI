@@ -1670,6 +1670,9 @@ export function attachProcessShutdownHandlers(
         detach()
         options?.onShutdownComplete?.(report)
       })
+      .catch(() => {
+        detach()
+      })
   }
 
   const handleSignal = (signal: NodeJS.Signals): void => triggerGracefulShutdown(signal)
@@ -1784,50 +1787,55 @@ function isTestRunnerEnvironment(): boolean {
 function triggerControlledFatalExit(params: {
   readonly getKernel: () => KernelHandle | null
   readonly getRuntime: () => WorkerRuntimeHandle | null
+  readonly isReady: () => boolean
+  readonly redactedMessage: string
   readonly detachActiveHooks: () => void
   readonly resolveExit: (code: ExitCode) => void
   readonly shouldForceProcessExit: boolean
 }): void {
-  params.detachActiveHooks()
+  const isPostReadyCrash = params.isReady()
+  const exitCode: ExitCode = isPostReadyCrash ? ExitCode.RUNTIME_CRASH : ExitCode.FATAL_STARTUP
   let hasFinalized = false
+  let forceTimer: ReturnType<typeof setTimeout> | undefined
   const finalize = (): void => {
     if (hasFinalized) return
     hasFinalized = true
-    params.resolveExit(ExitCode.FATAL_STARTUP)
+    if (forceTimer !== undefined) clearTimeout(forceTimer)
+    params.resolveExit(exitCode)
     if (params.shouldForceProcessExit) {
-      process.exitCode = ExitCode.FATAL_STARTUP
-      process.exit(ExitCode.FATAL_STARTUP)
+      process.exitCode = exitCode
+      process.exit(exitCode)
     }
   }
 
-  const liveRuntime = params.getRuntime()
-  const liveKernel = liveRuntime?.kernel ?? params.getKernel()
-  if (liveKernel === null || liveKernel.isShuttingDown()) {
-    finalize()
-    return
+  if (params.shouldForceProcessExit) {
+    forceTimer = setTimeout(finalize, FATAL_EXIT_FORCE_TIMEOUT_MS)
+    forceTimer.unref?.()
   }
 
-  const forceTimer = params.shouldForceProcessExit
-    ? setTimeout(finalize, FATAL_EXIT_FORCE_TIMEOUT_MS)
-    : undefined
-  forceTimer?.unref?.()
-
-  const shutdownPromise =
-    liveRuntime !== null
-      ? liveRuntime.shutdown({
-          reason: ShutdownReason.FATAL_ERROR,
-          exitCode: ExitCode.FATAL_STARTUP,
-        })
-      : shutdownKernel(liveKernel, {
-          reason: ShutdownReason.FATAL_ERROR,
-          exitCode: ExitCode.FATAL_STARTUP,
-        })
-  void shutdownPromise
-    .catch(() => undefined)
-    .finally(() => {
-      if (forceTimer !== undefined) clearTimeout(forceTimer)
+  try {
+    if (!isPostReadyCrash) {
+      sendIpcMessageToParent({
+        type: WorkerIpcMessageType.FATAL_SUMMARY,
+        code: FATAL_STARTUP_CODE,
+        message: params.redactedMessage,
+      })
+    }
+    params.detachActiveHooks()
+    const liveRuntime = params.getRuntime()
+    const liveKernel = liveRuntime?.kernel ?? params.getKernel()
+    if (liveKernel === null || liveKernel.isShuttingDown()) {
       finalize()
-    })
+      return
+    }
+    const shutdownPromise =
+      liveRuntime !== null
+        ? liveRuntime.shutdown({ reason: ShutdownReason.FATAL_ERROR, exitCode })
+        : shutdownKernel(liveKernel, { reason: ShutdownReason.FATAL_ERROR, exitCode })
+    void shutdownPromise.catch(() => undefined).finally(finalize)
+  } catch {
+    finalize()
+  }
 }
 
 function parseWorkerArgsOrReport(
@@ -1911,6 +1919,7 @@ interface WorkerProcessState {
   detachHandlers: (() => void) | undefined
   detachReadyHook: (() => void) | undefined
   hasDetachedReadyHook: boolean
+  hasNotifiedReady: boolean
 }
 
 interface WorkerProcessLifecycle {
@@ -1929,6 +1938,7 @@ function createInitialWorkerState(): WorkerProcessState {
     detachHandlers: undefined,
     detachReadyHook: undefined,
     hasDetachedReadyHook: false,
+    hasNotifiedReady: false,
   }
 }
 
@@ -1938,7 +1948,7 @@ function createWorkerProcessLifecycle(
 ): WorkerProcessLifecycle {
   const fallbackRedactor = createSecretRedactor()
   const state = createInitialWorkerState()
-  let resolveExit!: (code: ExitCode) => void
+  let resolveExit: (code: ExitCode) => void = () => undefined
   const exitPromise = new Promise<ExitCode>((resolve) => {
     resolveExit = resolve
   })
@@ -1955,10 +1965,12 @@ function createWorkerProcessLifecycle(
     getKernel: () => state.kernel,
     fallbackRedactor,
     writeStderr,
-    onFatalError: () =>
+    onFatalError: (event) =>
       triggerControlledFatalExit({
         getKernel: () => state.kernel,
         getRuntime: () => state.runtime,
+        isReady: () => state.hasNotifiedReady,
+        redactedMessage: event.redactedMessage,
         detachActiveHooks,
         resolveExit,
         shouldForceProcessExit,
@@ -1999,6 +2011,7 @@ async function attachRunningWorkerHooks(params: {
   lifecycle.state.detachReadyHook = await options?.onRuntimeReady?.(runtime, (reason) =>
     onReload(runtime, reason),
   )
+  lifecycle.state.hasNotifiedReady = true
   notifyWorkerReady(runtime, configPath, startedAtMs, writeStdout)
 }
 
@@ -2055,15 +2068,31 @@ export async function runWorkerProcess(
       writeStderr,
     )
     if (runtime === null) return ExitCode.FATAL_STARTUP
-    await attachRunningWorkerHooks({
-      runtime,
-      lifecycle,
-      configPath,
-      startedAtMs,
-      options,
-      onReload,
-      writeStdout,
-    })
+    try {
+      await attachRunningWorkerHooks({
+        runtime,
+        lifecycle,
+        configPath,
+        startedAtMs,
+        options,
+        onReload,
+        writeStdout,
+      })
+    } catch (error: unknown) {
+      const message = scrubInlineFatalSecrets(
+        lifecycle.getRedactor().redactString(formatCliError(error)),
+      )
+      sendIpcMessageToParent({
+        type: WorkerIpcMessageType.FATAL_SUMMARY,
+        code: FATAL_STARTUP_CODE,
+        message,
+      })
+      writeStderr(`启动就绪钩子失败：${message}`)
+      await runtime
+        .shutdown({ reason: ShutdownReason.FATAL_ERROR, exitCode: ExitCode.FATAL_STARTUP })
+        .catch(() => undefined)
+      return ExitCode.FATAL_STARTUP
+    }
     return await lifecycle.exitPromise
   } finally {
     lifecycle.detachAll()
@@ -2071,7 +2100,11 @@ export async function runWorkerProcess(
 }
 
 if (isDirectModuleExecution(import.meta.url, BOOTSTRAP_ENTRY_BASENAMES)) {
-  void runWorkerProcess(process.argv.slice(CLI_ARG_OFFSET)).then((exitCode) => {
-    process.exitCode = exitCode
-  })
+  void runWorkerProcess(process.argv.slice(CLI_ARG_OFFSET))
+    .then((exitCode) => {
+      process.exitCode = exitCode
+    })
+    .catch(() => {
+      process.exitCode = ExitCode.FATAL_STARTUP
+    })
 }
