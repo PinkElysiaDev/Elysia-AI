@@ -186,43 +186,86 @@ const PARAM_PROPERTY_MODIFIER_KINDS = new Set([
   ts.SyntaxKind.OverrideKeyword,
 ])
 
-const SQL_SCHEMA_PREFIX = '(?:(?:"[^"]+"|`[^`]+`|[A-Za-z_][\\w$]*)\\s*\\.\\s*)?'
-const SQL_IDENT_PATTERN = `${SQL_SCHEMA_PREFIX}(?:"([^"]+)"|\`([^\`]+)\`|([A-Za-z_][\\w$]*))`
+const SQL_SCHEMA_PREFIX = '(?:(?:"[^"]+"|`[^`]+`|\\[[^\\]]+\\]|[A-Za-z_][\\w$]*)\\s*\\.\\s*)?'
+const SQL_IDENT_GAP = '(?:\\s+|(?=["\'`\\[]))'
+const SQL_IDENT_PATTERN = `${SQL_SCHEMA_PREFIX}(?:"([^"]+)"|\`([^\`]+)\`|\\[([^\\]]+)\\]|'([^']+)'|([A-Za-z_][\\w$]*))`
 const SQL_SINGLE_TABLE_WRITE_PATTERNS = [
   {
     label: 'INSERT INTO',
     regex: new RegExp(
-      `\\bINSERT\\s+(?:OR\\s+(?:ABORT|FAIL|IGNORE|REPLACE|ROLLBACK)\\s+)?INTO\\s+${SQL_IDENT_PATTERN}`,
+      `\\bINSERT\\s+(?:OR\\s+(?:ABORT|FAIL|IGNORE|REPLACE|ROLLBACK)\\s+)?INTO${SQL_IDENT_GAP}${SQL_IDENT_PATTERN}`,
       'gi',
     ),
     skipPrecedingKeywords: null,
   },
   {
+    label: 'REPLACE INTO',
+    regex: new RegExp(`\\bREPLACE\\s+INTO${SQL_IDENT_GAP}${SQL_IDENT_PATTERN}`, 'gi'),
+    skipPrecedingKeywords: null,
+  },
+  {
     label: 'UPDATE',
     regex: new RegExp(
-      `\\bUPDATE\\s+(?:OR\\s+(?:ABORT|FAIL|IGNORE|REPLACE|ROLLBACK)\\s+)?(?:ONLY\\s+)?${SQL_IDENT_PATTERN}\\s+(?:(?:AS\\s+)?[A-Za-z_][\\w$]*\\s+)?SET\\b`,
+      `\\bUPDATE${SQL_IDENT_GAP}(?:OR\\s+(?:ABORT|FAIL|IGNORE|REPLACE|ROLLBACK)${SQL_IDENT_GAP})?(?:ONLY${SQL_IDENT_GAP})?${SQL_IDENT_PATTERN}\\s+(?:(?:AS\\s+)?[A-Za-z_][\\w$]*\\s+)?SET\\b`,
       'gi',
     ),
     skipPrecedingKeywords: new Set(['on', 'do', 'before', 'after', 'of', 'for']),
   },
   {
     label: 'DELETE FROM',
-    regex: new RegExp(`\\bDELETE\\s+FROM\\s+(?:ONLY\\s+)?${SQL_IDENT_PATTERN}`, 'gi'),
+    regex: new RegExp(
+      `\\bDELETE\\s+FROM${SQL_IDENT_GAP}(?:ONLY${SQL_IDENT_GAP})?${SQL_IDENT_PATTERN}`,
+      'gi',
+    ),
     skipPrecedingKeywords: null,
   },
   {
     label: 'ALTER TABLE',
     regex: new RegExp(
-      `\\bALTER\\s+TABLE\\s+(?:IF\\s+EXISTS\\s+)?(?:ONLY\\s+)?${SQL_IDENT_PATTERN}`,
+      `\\bALTER\\s+TABLE${SQL_IDENT_GAP}(?:IF\\s+EXISTS${SQL_IDENT_GAP})?(?:ONLY${SQL_IDENT_GAP})?${SQL_IDENT_PATTERN}`,
       'gi',
     ),
     skipPrecedingKeywords: null,
   },
+  {
+    label: 'TRUNCATE TABLE',
+    regex: new RegExp(
+      `\\bTRUNCATE(?:\\s+TABLE)?${SQL_IDENT_GAP}(?:ONLY${SQL_IDENT_GAP})?${SQL_IDENT_PATTERN}`,
+      'gi',
+    ),
+    skipPrecedingKeywords: null,
+  },
+  {
+    label: 'MERGE INTO',
+    regex: new RegExp(`\\bMERGE\\s+INTO${SQL_IDENT_GAP}${SQL_IDENT_PATTERN}`, 'gi'),
+    skipPrecedingKeywords: null,
+  },
 ]
-const SQL_DROP_TABLE_PATTERN = /\bDROP\s+TABLE\s+(?:IF\s+EXISTS\s+)?([^\n;]+)/gi
+const SQL_DROP_TABLE_PATTERN = new RegExp(
+  `\\bDROP\\s+TABLE${SQL_IDENT_GAP}(?:IF\\s+EXISTS${SQL_IDENT_GAP})?([^\\n;]+)`,
+  'gi',
+)
 const SQL_DROP_TABLE_ITEM_PATTERN = new RegExp(`^\\s*${SQL_IDENT_PATTERN}`)
 const SQL_TRAILING_WORD_PATTERN = /([A-Za-z_]+)\s*$/
 const SQL_QUOTE_TRIM_PATTERN = /^["'`[]|["'`\]]$/g
+const NON_SQL_LOG_METHODS = new Set(['trace', 'debug', 'info', 'warn', 'error', 'fatal', 'log'])
+const NON_SQL_DIAGNOSTIC_FUNCTIONS = new Set(['writeStdout', 'writeStderr'])
+const NON_SQL_DIAGNOSTIC_PROP_KEYS = new Set([
+  'message',
+  'detail',
+  'suggestion',
+  'description',
+  'reason',
+  'title',
+  'label',
+  'summary',
+])
+const CREATE_REQUIRE_IDENT = 'createRequire'
+const BIND_METHOD_NAME = 'bind'
+const DEFINE_PROPERTY_METHOD = 'defineProperty'
+const DEFINE_PROPERTIES_METHOD = 'defineProperties'
+const OBJECT_GLOBAL_IDENT = 'Object'
+const REFLECT_GLOBAL_IDENT = 'Reflect'
 
 /** Stable machine-readable violation codes for all architecture and syntax red lines. */
 export const RULE_CODES = {
@@ -304,11 +347,29 @@ function bindPatternShadow(env, nameNode) {
   }
 }
 
+function registerObjectDestructuringBindings(env, pattern) {
+  for (const element of pattern.elements) {
+    if (!ts.isBindingElement(element)) continue
+    if (ts.isIdentifier(element.name)) {
+      const propName = element.propertyName
+        ? getStaticPropertyName(element.propertyName, env)
+        : element.name.text
+      env.bindings.set(element.name.text, propName ? { memberName: propName, env } : null)
+      continue
+    }
+    bindPatternShadow(env, element.name)
+  }
+}
+
 function registerVariableListBindings(env, declarationList) {
   const isConst = (declarationList.flags & ts.NodeFlags.Const) !== 0
   for (const decl of declarationList.declarations) {
     if (isConst && ts.isIdentifier(decl.name) && decl.initializer) {
       env.bindings.set(decl.name.text, { node: decl.initializer, env })
+      continue
+    }
+    if (isConst && ts.isObjectBindingPattern(decl.name) && decl.initializer) {
+      registerObjectDestructuringBindings(env, decl.name)
       continue
     }
     bindPatternShadow(env, decl.name)
@@ -417,7 +478,7 @@ function resolveArrayLiteralNode(expr, constEnv, visited) {
   if (ts.isArrayLiteralExpression(node)) return { arrayNode: node, arrayEnv: constEnv }
   if (!ts.isIdentifier(node)) return null
   const binding = lookupConstBinding(constEnv, node.text)
-  if (!binding || !ts.isExpression(binding.node) || visited.has(binding.node)) return null
+  if (!binding?.node || !ts.isExpression(binding.node) || visited.has(binding.node)) return null
   const nextVisited = new Set(visited)
   nextVisited.add(binding.node)
   return resolveArrayLiteralNode(binding.node, binding.env, nextVisited)
@@ -470,7 +531,7 @@ function evalTemplateExpression(templateNode, constEnv, visited) {
 
 function evalIdentifierString(identNode, constEnv, visited) {
   const binding = lookupConstBinding(constEnv, identNode.text)
-  if (!binding || !ts.isExpression(binding.node) || visited.has(binding.node)) return null
+  if (!binding?.node || !ts.isExpression(binding.node) || visited.has(binding.node)) return null
   const nextVisited = new Set(visited)
   nextVisited.add(binding.node)
   return tryEvalStaticString(binding.node, binding.env, nextVisited)
@@ -518,13 +579,32 @@ function getStaticPropertyName(nameNode, constEnv) {
   return null
 }
 
-function resolveCalleeMethodName(callee, constEnv) {
+function resolveCalleeMethodName(callee, constEnv, visited = new Set()) {
   const target = unwrapExpression(callee)
   if (ts.isPropertyAccessExpression(target)) {
     return target.name.text
   }
   if (ts.isElementAccessExpression(target)) {
     return tryEvalStaticString(target.argumentExpression, constEnv)
+  }
+  if (ts.isCallExpression(target)) {
+    const innerMethod = resolveCalleeMethodName(target.expression, constEnv, visited)
+    if (innerMethod === BIND_METHOD_NAME) {
+      const boundExpr = unwrapExpression(target.expression)
+      if (ts.isPropertyAccessExpression(boundExpr) || ts.isElementAccessExpression(boundExpr)) {
+        return resolveCalleeMethodName(boundExpr.expression, constEnv, visited)
+      }
+    }
+    return null
+  }
+  if (ts.isIdentifier(target)) {
+    const binding = lookupConstBinding(constEnv, target.text)
+    if (!binding) return null
+    if (binding.memberName) return binding.memberName
+    if (!binding.node || !ts.isExpression(binding.node) || visited.has(binding.node)) return null
+    const nextVisited = new Set(visited)
+    nextVisited.add(binding.node)
+    return resolveCalleeMethodName(binding.node, binding.env, nextVisited)
   }
   return null
 }
@@ -609,6 +689,18 @@ function extractAstImports(sourceFile, relFile, violations) {
       if (specifier !== null) {
         imports.push({ specifier, line: getNodeLine(sourceFile, node), isTypeOnly: true })
       }
+      return
+    }
+    if (
+      ts.isImportEqualsDeclaration(node) &&
+      ts.isExternalModuleReference(node.moduleReference) &&
+      ts.isStringLiteral(node.moduleReference.expression)
+    ) {
+      imports.push({
+        specifier: node.moduleReference.expression.text,
+        line: getNodeLine(sourceFile, node),
+        isTypeOnly: node.isTypeOnly === true,
+      })
     }
   })
   return imports
@@ -1113,7 +1205,7 @@ function findDbInCallExpression(callNode, env, visited) {
   }
   if (ts.isIdentifier(callee)) {
     const binding = lookupConstBinding(env, callee.text)
-    if (binding && ts.isFunctionLike(binding.node)) {
+    if (binding?.node && ts.isFunctionLike(binding.node)) {
       return findDbInFunctionLike(binding.node, binding.env, visited)
     }
     return null
@@ -1138,7 +1230,7 @@ function findDbInInjectExpr(expr, env, visited = new Set()) {
   if (ts.isCallExpression(node)) return findDbInCallExpression(node, env, visited)
   if (ts.isIdentifier(node)) {
     const binding = lookupConstBinding(env, node.text)
-    if (!binding || !ts.isExpression(binding.node) || visited.has(binding.node)) return null
+    if (!binding?.node || !ts.isExpression(binding.node) || visited.has(binding.node)) return null
     const nextVisited = new Set(visited)
     nextVisited.add(binding.node)
     return findDbInInjectExpr(binding.node, binding.env, nextVisited)
@@ -1153,6 +1245,64 @@ function isInjectAssignmentTarget(left, env) {
     return tryEvalStaticString(target.argumentExpression, env) === INJECT_MEMBER_NAME
   }
   return false
+}
+
+function findDbInPropertyDescriptor(descriptorExpr, env) {
+  const descriptor = unwrapExpression(descriptorExpr)
+  if (!ts.isObjectLiteralExpression(descriptor)) return null
+  for (const prop of descriptor.properties) {
+    if (ts.isPropertyAssignment(prop)) {
+      const key = getStaticPropertyName(prop.name, env)
+      if (key === 'value') {
+        const hit = findDbInInjectExpr(prop.initializer, env)
+        if (hit) return hit
+      }
+      if (key === 'get') {
+        const getter = unwrapExpression(prop.initializer)
+        if (ts.isFunctionExpression(getter) || ts.isArrowFunction(getter)) {
+          const hit = findDbInFunctionLike(getter, env, new Set())
+          if (hit) return hit
+        }
+      }
+    } else if (ts.isMethodDeclaration(prop) && getStaticPropertyName(prop.name, env) === 'get') {
+      const hit = findDbInFunctionLike(prop, env, new Set())
+      if (hit) return hit
+    }
+  }
+  return null
+}
+
+function findDbInDefinePropertyCall(node, env) {
+  const callee = unwrapExpression(node.expression)
+  if (!ts.isPropertyAccessExpression(callee)) return null
+  const receiver = unwrapExpression(callee.expression)
+  if (!ts.isIdentifier(receiver)) return null
+  const isObjectOrReflect =
+    receiver.text === OBJECT_GLOBAL_IDENT || receiver.text === REFLECT_GLOBAL_IDENT
+  if (!isObjectOrReflect) return null
+
+  if (callee.name.text === DEFINE_PROPERTY_METHOD && node.arguments.length >= 3) {
+    if (tryEvalStaticString(node.arguments[1], env) !== INJECT_MEMBER_NAME) return null
+    return findDbInPropertyDescriptor(node.arguments[2], env)
+  }
+  if (
+    receiver.text === OBJECT_GLOBAL_IDENT &&
+    callee.name.text === DEFINE_PROPERTIES_METHOD &&
+    node.arguments.length >= 2
+  ) {
+    const propsObj = unwrapExpression(node.arguments[1])
+    if (!ts.isObjectLiteralExpression(propsObj)) return null
+    for (const prop of propsObj.properties) {
+      if (
+        ts.isPropertyAssignment(prop) &&
+        getStaticPropertyName(prop.name, env) === INJECT_MEMBER_NAME
+      ) {
+        const hit = findDbInPropertyDescriptor(prop.initializer, env)
+        if (hit) return hit
+      }
+    }
+  }
+  return null
 }
 
 function resolveWebuiInjectViolationLabel(node, env) {
@@ -1187,12 +1337,12 @@ function resolveWebuiInjectViolationLabel(node, env) {
   ) {
     return findDbInInjectExpr(node.right, env)
   }
-  if (
-    ts.isCallExpression(node) &&
-    resolveCalleeMethodName(node.expression, env) === INJECT_MEMBER_NAME &&
-    node.arguments[0]
-  ) {
-    return findDbInInjectExpr(node.arguments[0], env)
+  if (ts.isCallExpression(node)) {
+    const definePropHit = findDbInDefinePropertyCall(node, env)
+    if (definePropHit) return definePropHit
+    if (resolveCalleeMethodName(node.expression, env) === INJECT_MEMBER_NAME && node.arguments[0]) {
+      return findDbInInjectExpr(node.arguments[0], env)
+    }
   }
   return null
 }
@@ -1231,7 +1381,7 @@ function normalizeSqlTableName(rawTable) {
 }
 
 function extractCapturedSqlTable(match) {
-  return match[1] ?? match[2] ?? match[3] ?? null
+  return match[1] ?? match[2] ?? match[3] ?? match[4] ?? match[5] ?? null
 }
 
 function reportTableWriteIfViolation(tableCtx, line, rawTable, contextLabel) {
@@ -1315,7 +1465,7 @@ function reconstructSqlExpr(expr, env, visited = new Set()) {
   }
   if (ts.isIdentifier(node)) {
     const binding = lookupConstBinding(env, node.text)
-    if (!binding || !ts.isExpression(binding.node) || visited.has(binding.node)) return null
+    if (!binding?.node || !ts.isExpression(binding.node) || visited.has(binding.node)) return null
     const nextVisited = new Set(visited)
     nextVisited.add(binding.node)
     return reconstructSqlExpr(binding.node, binding.env, nextVisited)
@@ -1385,6 +1535,51 @@ function isStringTransformCall(node) {
   return methodName === JOIN_METHOD_NAME || methodName === CONCAT_METHOD_NAME
 }
 
+function isNonSqlDiagnosticSink(node) {
+  let cursor = node
+  while (
+    cursor.parent &&
+    (ts.isParenthesizedExpression(cursor.parent) ||
+      ts.isAsExpression(cursor.parent) ||
+      ts.isSatisfiesExpression(cursor.parent))
+  ) {
+    cursor = cursor.parent
+  }
+  const parent = cursor.parent
+  if (!parent) return false
+
+  if (ts.isNewExpression(parent)) {
+    const ctor = unwrapExpression(parent.expression)
+    if (ts.isIdentifier(ctor) && ctor.text.endsWith('Error')) return true
+  }
+  if (ts.isCallExpression(parent) && parent.arguments.includes(cursor)) {
+    const callee = unwrapExpression(parent.expression)
+    if (ts.isIdentifier(callee) && NON_SQL_DIAGNOSTIC_FUNCTIONS.has(callee.text)) {
+      return true
+    }
+    if (ts.isPropertyAccessExpression(callee) && NON_SQL_LOG_METHODS.has(callee.name.text)) {
+      const receiver = unwrapExpression(callee.expression)
+      if (ts.isIdentifier(receiver) && (receiver.text === 'console' || /logger/i.test(receiver.text))) {
+        return true
+      }
+      if (ts.isCallExpression(receiver) && ts.isPropertyAccessExpression(receiver.expression)) {
+        if (receiver.expression.name.text === 'logger') return true
+      }
+    }
+  }
+  if (ts.isPropertyAssignment(parent) && parent.initializer === cursor) {
+    const keyName = ts.isIdentifier(parent.name)
+      ? parent.name.text
+      : ts.isStringLiteral(parent.name)
+        ? parent.name.text
+        : null
+    if (keyName !== null && NON_SQL_DIAGNOSTIC_PROP_KEYS.has(keyName)) {
+      return true
+    }
+  }
+  return false
+}
+
 function isStandaloneSqlStringRoot(node) {
   const isCandidate =
     ts.isStringLiteral(node) ||
@@ -1407,7 +1602,8 @@ function isStandaloneSqlStringRoot(node) {
   ) {
     return false
   }
-  return !isRegExpConstructorArg(node)
+  if (isRegExpConstructorArg(node) || isNonSqlDiagnosticSink(node)) return false
+  return true
 }
 
 function checkSqlRawCall(tableCtx, node, env) {
@@ -1475,7 +1671,7 @@ function isZodObjectSchemaExpr(expr, env, visited = new Set()) {
   }
   if (ts.isIdentifier(node)) {
     const binding = lookupConstBinding(env, node.text)
-    if (!binding || !ts.isExpression(binding.node) || visited.has(binding.node)) return false
+    if (!binding?.node || !ts.isExpression(binding.node) || visited.has(binding.node)) return false
     const nextVisited = new Set(visited)
     nextVisited.add(binding.node)
     return isZodObjectSchemaExpr(binding.node, binding.env, nextVisited)
@@ -1488,18 +1684,27 @@ function isEmptyObjectLiteral(expr, env, visited = new Set()) {
   if (ts.isObjectLiteralExpression(node)) return node.properties.length === 0
   if (!ts.isIdentifier(node)) return false
   const binding = lookupConstBinding(env, node.text)
-  if (!binding || !ts.isExpression(binding.node) || visited.has(binding.node)) return false
+  if (!binding?.node || !ts.isExpression(binding.node) || visited.has(binding.node)) return false
   const nextVisited = new Set(visited)
   nextVisited.add(binding.node)
   return isEmptyObjectLiteral(binding.node, binding.env, nextVisited)
 }
 
+function isCreateRequireCall(expr, env) {
+  const node = unwrapExpression(expr)
+  if (!ts.isCallExpression(node)) return false
+  const callee = unwrapExpression(node.expression)
+  if (ts.isIdentifier(callee) && callee.text === CREATE_REQUIRE_IDENT) return true
+  return resolveCalleeMethodName(callee, env) === CREATE_REQUIRE_IDENT
+}
+
 function isRequireReference(expr, env, visited = new Set()) {
   const node = unwrapExpression(expr)
+  if (isCreateRequireCall(node, env)) return true
   if (!ts.isIdentifier(node)) return false
   if (node.text === REQUIRE_IDENT_NAME) return true
   const binding = lookupConstBinding(env, node.text)
-  if (!binding || !ts.isExpression(binding.node) || visited.has(binding.node)) return false
+  if (!binding?.node || !ts.isExpression(binding.node) || visited.has(binding.node)) return false
   const nextVisited = new Set(visited)
   nextVisited.add(binding.node)
   return isRequireReference(binding.node, binding.env, nextVisited)
@@ -1605,6 +1810,15 @@ function checkTsOnlySyntaxNode(node, relFile, sourceFile, violations) {
       RULE_CODES.FORBIDDEN_SYNTAX,
       `${relFile}:${getNodeLine(sourceFile, node)}`,
       'Forbidden constructor parameter property (violates erasableSyntaxOnly)',
+    )
+    return
+  }
+  if (ts.isImportEqualsDeclaration(node)) {
+    addViolation(
+      violations,
+      RULE_CODES.FORBIDDEN_SYNTAX,
+      `${relFile}:${getNodeLine(sourceFile, node)}`,
+      'Forbidden TypeScript import = require(...) syntax; pure ESM is required',
     )
   }
 }

@@ -839,4 +839,68 @@ describe('scripts/check-deps.mjs Dependency & Syntax Gate Verification', () => {
 
     expect(runCheckDepsCli(cleanWorkspace, CHECK_ARCH_SCRIPT).status).toBe(EXIT_OK)
   })
+
+  it('bypass vector 6: blocks createRequire, destructured/bound Kysely writes, import=require, defineProperty inject, no-space SQL writes, and ignores diagnostic log strings', () => {
+    const blockedWorkspace = createTempWorkspace({
+      'packages/webui/package.json': createValidPackageManifest('@elysia-ai/webui'),
+      'packages/webui/src/bypass.ts': [
+        `import { createRequire } from 'node:module'`,
+        `import legacy = require('node:fs')`,
+        `const req = createRequire(import.meta.url)`,
+        `export const cjsLoad = () => req('cordis')`,
+        `export class SneakyWebui {}`,
+        `Object.defineProperty(SneakyWebui, 'inject', { value: ['db'] })`,
+        `export const boundWrite = (db: { insertInto: (t: string) => void }) => {`,
+        `  const { insertInto: ins } = db`,
+        `  ins('users')`,
+        `  const bound = db.insertInto.bind(db)`,
+        `  bound('users')`,
+        `}`,
+        `export const compactSql = () => 'DELETE FROM"users" WHERE id=1'`,
+        `export const keepLegacy = legacy`,
+      ].join('\n'),
+    })
+
+    const blockedOutput = runCheckDepsCli(blockedWorkspace)
+    expect(blockedOutput.status).toBe(EXIT_FAIL)
+    expect(blockedOutput.stderr).toContain('Forbidden CommonJS syntax "require("')
+    expect(blockedOutput.stderr).toContain('Forbidden TypeScript import = require(...)')
+    expect(blockedOutput.stderr).toContain(RULE_CODES.WEBUI_NO_DB)
+    expect(blockedOutput.stderr).toContain('packages/webui/src/bypass.ts:9')
+    expect(blockedOutput.stderr).toContain('packages/webui/src/bypass.ts:11')
+    expect(blockedOutput.stderr).toContain('packages/webui/src/bypass.ts:13')
+
+    const benignLogWorkspace = createTempWorkspace({
+      'packages/bot-agent/package.json': createValidPackageManifest('@elysia-ai/bot-agent'),
+      'packages/bot-agent/src/logger-only.ts': [
+        `export function logSqlRejection(logger: { warn: (msg: string) => void }) {`,
+        `  logger.warn('DROP TABLE users requested by untrusted plugin')`,
+        `  console.error('DELETE FROM users failed validation')`,
+        `  throw new Error('ALTER TABLE users is forbidden')`,
+        `}`,
+      ].join('\n'),
+    })
+
+    const benignOutput = runCheckDepsCli(benignLogWorkspace)
+    expect(benignOutput.status).toBe(EXIT_OK)
+  })
+
+  it('check-capabilities.mjs rejects unregistered static requiredCapabilities and passes on live repo', () => {
+    const CHECK_CAPABILITIES_SCRIPT = path.resolve(REPO_ROOT, 'scripts/check-capabilities.mjs')
+    const missingCapWorkspace = createTempWorkspace({
+      'plugins/plugin-demo/package.json': createValidPackageManifest('@elysia-ai/plugin-demo'),
+      'plugins/plugin-demo/src/tool.ts': [
+        `const SECRET_CAP = 'demo:unregistered' as const`,
+        `export const tool = { name: 'demo.run', requiredCapabilities: [SECRET_CAP] }`,
+      ].join('\n'),
+    })
+
+    const missingResult = runCheckDepsCli(missingCapWorkspace, CHECK_CAPABILITIES_SCRIPT)
+    expect(missingResult.status).toBe(EXIT_FAIL)
+    expect(missingResult.stderr).toContain('CAPABILITY/unregistered')
+    expect(missingResult.stderr).toContain('demo:unregistered')
+
+    const liveResult = runCheckDepsCli(REPO_ROOT, CHECK_CAPABILITIES_SCRIPT)
+    expect(liveResult.status).toBe(EXIT_OK)
+  })
 })
