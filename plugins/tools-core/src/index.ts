@@ -15,6 +15,16 @@ import {
 } from '@elysia-ai/kernel'
 import { z } from 'zod'
 import {
+  createExecTool,
+  DEFAULT_EXEC_MAX_OUTPUT_BYTES,
+  DEFAULT_EXEC_TIMEOUT_MS,
+  EXEC_CAPABILITY,
+  MAX_EXEC_MAX_OUTPUT_BYTES,
+  MAX_EXEC_TIMEOUT_MS,
+  MIN_EXEC_MAX_OUTPUT_BYTES,
+  MIN_EXEC_TIMEOUT_MS,
+} from './exec.ts'
+import {
   createMemoryRecallTool,
   createMemorySaveTool,
   MAX_MEMORY_RECALL_ITEMS,
@@ -75,6 +85,7 @@ const PERMISSIONS_SERVICE_KEY = 'permissions' as const
 const TOOLS_CORE_PERMISSIONS_ADDON_NAME = 'tools-core:permissions' as const
 const TOOLS_CORE_CAPABILITIES_EFFECT_LABEL = 'tools-core:capabilities'
 const DEFAULT_TOOL_CAPABILITY_TIER: PermissionsCapabilityDefaultTier = 'member'
+const ADMIN_TOOL_CAPABILITY_TIER: PermissionsCapabilityDefaultTier = 'admin'
 
 /** Semantic default authorization tier accepted by {@link PermissionsCapabilitySpec}. */
 export type PermissionsCapabilityDefaultTier =
@@ -143,6 +154,12 @@ const SPILL_READ_CAPABILITY_SPEC: PermissionsCapabilitySpec = Object.freeze({
   id: SPILL_READ_CAPABILITY,
   description: 'Read paginated UTF-8 slices from spilled tool output files via core.spill_read',
   defaultTier: DEFAULT_TOOL_CAPABILITY_TIER,
+})
+
+const EXEC_CAPABILITY_SPEC: PermissionsCapabilitySpec = Object.freeze({
+  id: EXEC_CAPABILITY,
+  description: 'Execute sandboxed OS commands via opt-in core.exec (shell=false, admin approval)',
+  defaultTier: ADMIN_TOOL_CAPABILITY_TIER,
 })
 
 /**
@@ -240,6 +257,27 @@ export const ToolsCoreConfigSchema = z
           .min(1)
           .max(MAX_SPILL_READ_BYTES)
           .default(MAX_SPILL_READ_BYTES),
+      })
+      .prefault({}),
+    /** Configuration governing the opt-in sandboxed `core.exec` tool (disabled by default). */
+    exec: z
+      .object({
+        /** Whether to register `core.exec` on `ctx.agent` (defaults to `false`). */
+        isEnabled: z.boolean().default(false),
+        /** Per-call execution timeout in milliseconds (defaults to 30,000ms). */
+        timeoutMs: z
+          .number()
+          .int()
+          .min(MIN_EXEC_TIMEOUT_MS)
+          .max(MAX_EXEC_TIMEOUT_MS)
+          .default(DEFAULT_EXEC_TIMEOUT_MS),
+        /** Per-stream stdout/stderr capture ceiling in UTF-8 bytes (defaults to 65,536). */
+        maxOutputBytes: z
+          .number()
+          .int()
+          .min(MIN_EXEC_MAX_OUTPUT_BYTES)
+          .max(MAX_EXEC_MAX_OUTPUT_BYTES)
+          .default(DEFAULT_EXEC_MAX_OUTPUT_BYTES),
       })
       .prefault({}),
   })
@@ -468,6 +506,15 @@ function registerCoreTools(
     ...registerOptionalMemoryTools(ctx, config, runtimeOptions),
     ...registerOptionalSpillTool(ctx, config, runtimeOptions),
   )
+  if (config.exec.isEnabled) {
+    ctx.agent.registerTool(
+      createExecTool({
+        timeoutMs: config.exec.timeoutMs,
+        maxOutputBytes: config.exec.maxOutputBytes,
+      }),
+    )
+    capabilitySpecs.push(EXEC_CAPABILITY_SPEC)
+  }
   return Object.freeze(capabilitySpecs)
 }
 
@@ -504,6 +551,20 @@ export const toolsCorePlugin: PluginDefinition<ToolsCoreConfig> = createToolsCor
 
 export default toolsCorePlugin
 
+export {
+  createExecTool,
+  DEFAULT_EXEC_MAX_OUTPUT_BYTES,
+  DEFAULT_EXEC_TIMEOUT_MS,
+  EXEC_CAPABILITY,
+  EXEC_TOOL_NAME,
+  type ExecToolInput,
+  ExecToolInputSchema,
+  type ExecToolOptions,
+  MAX_EXEC_MAX_OUTPUT_BYTES,
+  MAX_EXEC_TIMEOUT_MS,
+  MIN_EXEC_MAX_OUTPUT_BYTES,
+  MIN_EXEC_TIMEOUT_MS,
+} from './exec.ts'
 export {
   createMemoryRecallTool,
   createMemorySaveTool,

@@ -58,6 +58,7 @@ const TRUSTED_CORE_TOOL_NAMES: ReadonlySet<string> = new Set([
   'core.memory_recall',
   'core.memory_save',
   'core.spill_read',
+  'core.exec',
 ])
 
 /** Unforgeable private symbol backing internal reserved-namespace registration grants. */

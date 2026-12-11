@@ -3,6 +3,7 @@ import type { Disposable } from '@elysia-ai/kernel'
 import type { z } from 'zod'
 import type { ContentBlock, LlmToolDefinition } from '../llm/types.ts'
 import type { PrincipalRef } from '../session/types.ts'
+import type { SandboxBackend } from './sandbox/types.ts'
 
 /**
  * Static risk classification for a registered Agent tool.
@@ -127,6 +128,10 @@ export interface ToolRunContext {
   readonly signal: AbortSignal
   /** Active sandbox mode for this execution. */
   readonly sandboxMode: SandboxMode
+  /** Optional active OS sandbox backend configured on the Agent tool pipeline. */
+  readonly sandbox?: SandboxBackend
+  /** Optional canonical workspace root bound to the Agent tool pipeline. */
+  readonly workspaceRoot?: string
   /** Whether this invocation is running under a one-shot approved escalation. */
   readonly escalated: boolean
   /** Scoped structured logger for tool diagnostics. */
@@ -176,6 +181,12 @@ export interface ToolEntry<TInput = unknown, TResolved = TInput> {
   readonly requiredSkills?: readonly string[]
   /** Static approval policy hint evaluated as the G2 baseline. */
   readonly needsApproval: ToolApprovalPolicy
+  /**
+   * When `true`, this tool executes local OS processes/commands and must run inside an active
+   * OS sandbox backend (failing closed when sandbox is disabled, and enforcing human approval
+   * under non-kernel sandboxes such as `windows-guard`).
+   */
+  readonly requiresSandbox?: boolean
   /** When `true` and execution succeeds, TurnMachine converges directly to `completed`. */
   readonly stopTurnOnSuccess?: boolean
   /** When `true`, tool schema is deferred and activated on demand via `tool_search`. */

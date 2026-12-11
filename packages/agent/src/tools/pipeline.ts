@@ -397,10 +397,13 @@ function resolveEffectiveSandboxPolicy(
 
 function resolveStepEscalation(
   stepOptions: FiveGateStepOptions,
+  rawInput: unknown,
   policy: ResolvedSandboxPolicy,
 ): StepEscalationOutcome {
-  if (stepOptions.sandboxEscalation !== undefined) {
-    const trimmed = stepOptions.sandboxEscalation.justification.trim()
+  const inputEscalation = extractInputEscalation(rawInput)
+  const effectiveSandboxEscalation = stepOptions.sandboxEscalation ?? inputEscalation
+  if (effectiveSandboxEscalation !== undefined) {
+    const trimmed = effectiveSandboxEscalation.justification.trim()
     if (trimmed.length === 0) {
       return {
         isOk: false,
@@ -607,7 +610,19 @@ function buildToolLogger(ctx: Context, execution: ToolExecutionContext): ToolLog
   return child ?? baseLogger
 }
 
-function buildToolRunContext(ctx: Context, execution: ToolExecutionContext): ToolRunContext {
+function extractInputEscalation(rawInput: unknown): SandboxEscalationJustification | undefined {
+  if (!isPlainRecord(rawInput)) return undefined
+  const value = rawInput.escalationJustification
+  if (typeof value !== 'string') return undefined
+  return { justification: value }
+}
+
+function buildToolRunContext(
+  ctx: Context,
+  execution: ToolExecutionContext,
+  sandbox: SandboxBackend | undefined,
+  workspaceRoot: string | undefined,
+): ToolRunContext {
   return Object.freeze({
     sessionId: execution.sessionId,
     turnId: execution.turnId,
@@ -616,6 +631,8 @@ function buildToolRunContext(ctx: Context, execution: ToolExecutionContext): Too
     principal: execution.principal,
     signal: execution.signal,
     sandboxMode: execution.sandboxMode,
+    ...(sandbox !== undefined ? { sandbox } : {}),
+    ...(workspaceRoot !== undefined ? { workspaceRoot } : {}),
     escalated: execution.isEscalated,
     logger: buildToolLogger(ctx, execution),
   })
@@ -830,7 +847,7 @@ export class FiveGateToolPipeline {
       )
     }
 
-    const escalationCheck = resolveStepEscalation(stepOptions, this.sandboxPolicy)
+    const escalationCheck = resolveStepEscalation(stepOptions, call.rawInput, this.sandboxPolicy)
     if (!escalationCheck.isOk) return buildShortCircuitedItem(call, escalationCheck.errorResult)
 
     const g1 = await this.runGate1Prepare(entry, entryMetadata, call, stepOptions)
@@ -885,7 +902,7 @@ export class FiveGateToolPipeline {
   ): Promise<ToolBatchExecutionItem> {
     if (!escalation.isSandboxEscalation) {
       const sandboxFailure = await this.ensureSandboxAvailableForCall(
-        entry.name,
+        entry,
         stepOptions.signal,
         sandboxReadiness,
       )
@@ -960,11 +977,19 @@ export class FiveGateToolPipeline {
   }
 
   private async ensureSandboxAvailableForCall(
-    toolName: string,
+    entry: ToolEntry,
     signal: AbortSignal,
     prefetchedReadiness?: SandboxReadinessOutcome,
   ): Promise<ToolExecutionResult | null> {
-    if (this.sandboxPolicy.mode === SandboxMode.OFF) return null
+    const toolName = entry.name
+    if (this.sandboxPolicy.mode === SandboxMode.OFF) {
+      if (entry.requiresSandbox !== true) return null
+      return createTextErrorResult(
+        SandboxErrorCode.UNAVAILABLE,
+        `Tool "${toolName}" requires an active OS sandbox (current mode is "off"); enable agent.toolsSecurity.sandbox or supply an approved escalationJustification`,
+        { metadata: Object.freeze({ sandboxMode: this.sandboxPolicy.mode }) },
+      )
+    }
     if (!this.sandboxBackend || this.sandboxBackend.id === SandboxBackendId.OFF) {
       return createTextErrorResult(
         SandboxErrorCode.UNAVAILABLE,
@@ -1223,7 +1248,11 @@ export class FiveGateToolPipeline {
         reason: `Tool "${entry.name}" requested escalated execution requiring human approval`,
       }
     }
-    if (this.sandboxMode !== SandboxMode.OFF && escalation.isNonKernelSandbox) {
+    if (
+      this.sandboxMode !== SandboxMode.OFF &&
+      escalation.isNonKernelSandbox &&
+      entry.requiresSandbox === true
+    ) {
       const backendId = this.sandboxBackend?.id ?? SandboxBackendId.UNSUPPORTED
       return {
         action: ToolGuardAction.REQUIRE_APPROVAL,
@@ -1746,7 +1775,12 @@ export class FiveGateToolPipeline {
 
     const combinedSignal = AbortSignal.any([turnSignal, timeoutController.signal])
     const gatedContext = Object.freeze({ ...execution, signal: combinedSignal })
-    const runContext = buildToolRunContext(this.ctx, gatedContext)
+    const runContext = buildToolRunContext(
+      this.ctx,
+      gatedContext,
+      this.sandboxBackend,
+      this.workspaceRoot,
+    )
 
     try {
       const result = await raceWithAbortSignal(

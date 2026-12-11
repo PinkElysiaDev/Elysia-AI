@@ -393,17 +393,22 @@ function registerSimpleTool(
   registry: ReturnType<typeof createToolRegistry>,
   name: string,
   onExecute: (meta: { readonly sandboxMode: SandboxMode; readonly isEscalated: boolean }) => void,
+  options?: { readonly requiresSandbox?: boolean },
 ): void {
   registry.register({
     name,
     description: `Test tool ${name}`,
-    inputSchema: z.object({ cmd: z.string().default('noop') }),
+    inputSchema: z.object({
+      cmd: z.string().default('noop'),
+      escalationJustification: z.string().optional(),
+    }),
     readOnly: true,
     destructive: false,
     concurrencySafe: true,
     riskLevel: ToolRiskLevel.LOW,
     requiredCapabilities: [],
     needsApproval: ToolApprovalPolicy.NEVER,
+    requiresSandbox: options?.requiresSandbox ?? true,
     execute: async (_input, runCtx) => {
       onExecute({ sandboxMode: runCtx.sandboxMode, isEscalated: runCtx.escalated })
       return { ok: true, content: [{ type: ContentBlockType.TEXT, text: 'ok' }] }
@@ -1700,5 +1705,75 @@ describe('FiveGateToolPipeline Sandbox Fail-Closed & Justification Escalation Fl
       { pid: -7777, signal: 'SIGTERM' },
       { pid: -7777, signal: 'SIGKILL' },
     ])
+  })
+
+  it('does not block pure non-sandbox tools on Windows non-kernel sandbox and persists escalationJustification across broker restart', async () => {
+    const winGuardBackend = new WindowsGuardSandboxBackend({
+      platform: WINDOWS_PLATFORM,
+      workspaceRoot: VIRTUAL_WIN_WORKSPACE,
+    })
+    const harness = await createPipelineHarness({
+      shouldAttachBroker: false,
+      pipelineOptions: {
+        sandboxPolicy: { mode: SandboxMode.WORKSPACE_WRITE, workspaceRoot: VIRTUAL_WIN_WORKSPACE },
+        sandboxBackend: winGuardBackend,
+      },
+    })
+    let pureToolRuns = 0
+    registerSimpleTool(
+      harness.registry,
+      'memory.read',
+      () => {
+        pureToolRuns += 1
+      },
+      { requiresSandbox: false },
+    )
+    const pureOutcome = await harness.pipeline.executeCall(
+      { toolCallId: 'call_pure_ro', toolName: 'memory.read', rawInput: {} },
+      buildStepOptions(harness.sessionId),
+    )
+    expect(pureOutcome.result.ok).toBe(true)
+    expect(pureToolRuns).toBe(1)
+
+    // Verify rawInput.escalationJustification triggers G3 and survives ApprovalBroker restart via agent_events
+    const restartHarness = await createPipelineHarness({
+      pipelineOptions: {
+        sandboxPolicy: { mode: SandboxMode.READ_ONLY, workspaceRoot: VIRTUAL_POSIX_WORKSPACE },
+        sandboxBackend: createMockBackend({ id: 'mock-missing', isAvailable: false }),
+      },
+    })
+    registerSimpleTool(restartHarness.registry, 'shell.run', () => {})
+
+    let capturedApprovalId = ''
+    restartHarness.kernel.root.on(AgentEventName.APPROVAL_REQUESTED, (event) => {
+      capturedApprovalId = event.approvalId
+      void restartHarness.broker.resolveApproval({
+        approvalId: event.approvalId,
+        decision: ApprovalStatus.APPROVED,
+        resolvedByUserId: 'admin-restart-check',
+      })
+    })
+
+    const escalated = await restartHarness.pipeline.executeCall(
+      {
+        toolCallId: 'call_input_esc',
+        toolName: 'shell.run',
+        rawInput: { cmd: 'npm', escalationJustification: 'Need host network for install' },
+      },
+      buildStepOptions(restartHarness.sessionId),
+    )
+    expect(escalated.result.ok).toBe(true)
+    expect(capturedApprovalId.length).toBeGreaterThan(0)
+
+    // Construct a fresh ApprovalBroker over the SAME SQLite database (zero in-memory cache!)
+    const freshBroker = createApprovalBroker({
+      db: {
+        dialect: 'sqlite',
+        kysely: restartHarness.connection.kysely,
+        transaction: (fn) => restartHarness.connection.transaction(fn),
+      },
+    })
+    const persisted = await freshBroker.getApproval(capturedApprovalId)
+    expect(persisted?.justification).toBe('Need host network for install')
   })
 })

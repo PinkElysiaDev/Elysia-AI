@@ -625,6 +625,23 @@ interface ResolutionCasTxParams {
   readonly resolvedAt: number
 }
 
+function parseOptionalJustificationEvent(
+  payloadJson: string,
+): { readonly approvalId: string; readonly justification: string } | null {
+  try {
+    const parsed: unknown = JSON.parse(payloadJson)
+    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return null
+    const record = parsed as Record<string, unknown>
+    if (typeof record.approvalId !== 'string' || typeof record.justification !== 'string') {
+      return null
+    }
+    if (record.approvalId.length === 0 || record.justification.length === 0) return null
+    return { approvalId: record.approvalId, justification: record.justification }
+  } catch {
+    return null
+  }
+}
+
 function buildApprovalRequestedPayload(params: InsertApprovalParams): Record<string, unknown> {
   const payload: Record<string, unknown> = {
     approvalId: params.approvalId,
@@ -879,7 +896,8 @@ export class ApprovalBroker {
     if (!row || this.detachGeneration !== startGeneration) {
       return Object.freeze({ isRehydrated: false, ticket: null, settled: null })
     }
-    const ticket = mapRowToPendingView(row, this.justificationsById.get(row.id))
+    const justifications = await this.resolvePersistedJustifications([row])
+    const ticket = mapRowToPendingView(row, justifications.get(row.id))
     if (row.status !== ApprovalStatus.PENDING) {
       return Object.freeze({
         isRehydrated: false,
@@ -993,9 +1011,8 @@ export class ApprovalBroker {
       query = query.where('session_id', '=', filter.sessionId)
     }
     const rows = await query.orderBy('created_at', 'asc').limit(safeLimit).execute()
-    return Object.freeze(
-      rows.map((row) => mapRowToPendingView(row, this.justificationsById.get(row.id))),
-    )
+    const justifications = await this.resolvePersistedJustifications(rows)
+    return Object.freeze(rows.map((row) => mapRowToPendingView(row, justifications.get(row.id))))
   }
 
   /**
@@ -1006,7 +1023,33 @@ export class ApprovalBroker {
    */
   async getApproval(approvalId: string): Promise<ApprovalRecordView | null> {
     const row = await this.selectApprovalRow(approvalId)
-    return row ? mapRowToRecordView(row, this.justificationsById.get(row.id)) : null
+    if (!row) return null
+    const justifications = await this.resolvePersistedJustifications([row])
+    return mapRowToRecordView(row, justifications.get(row.id))
+  }
+
+  private async resolvePersistedJustifications(
+    rows: readonly ApprovalDbRow[],
+  ): Promise<ReadonlyMap<string, string>> {
+    const missingRows = rows.filter((row) => !this.justificationsById.has(row.id))
+    if (missingRows.length === 0) return this.justificationsById
+
+    const sessionIds = [...new Set(missingRows.map((row) => row.session_id))]
+    const missingIds = new Set(missingRows.map((row) => row.id))
+    const eventRows = await this.db.kysely
+      .selectFrom('agent_events')
+      .select(['payload_json'])
+      .where('session_id', 'in', sessionIds)
+      .where('type', '=', AgentEventType.TOOL_APPROVAL_REQUESTED)
+      .execute()
+
+    for (const eventRow of eventRows) {
+      const parsed = parseOptionalJustificationEvent(eventRow.payload_json)
+      if (parsed !== null && missingIds.has(parsed.approvalId)) {
+        this.justificationsById.set(parsed.approvalId, parsed.justification)
+      }
+    }
+    return this.justificationsById
   }
 
   /**
