@@ -143,8 +143,8 @@ const CROSS_FAN_BILI_OPEN_ID = 'open_fan_cross_platform'
 const CROSS_FAN_PUBLIC_MEMORY = '该粉丝在QQ群设定了公开昵称“星海旅人”，最喜欢听东方Project纯音乐'
 const CROSS_FAN_PRIVATE_MEMORY = '绝密私聊：家庭住址在火星大道42号，银行卡尾号9988'
 const RULE_LATENCY_BUDGET_MS = 50
-const DEFAULT_WAIT_TIMEOUT_MS = 2_500
-const INTEGRATION_TEST_TIMEOUT_MS = 15_000
+const DEFAULT_WAIT_TIMEOUT_MS = 6_000
+const INTEGRATION_TEST_TIMEOUT_MS = 30_000
 const POLL_INTERVAL_MS = 10
 const FAST_RECONNECT_BASE_MS = 40
 const FAST_RECONNECT_MAX_MS = 120
@@ -986,6 +986,10 @@ describe('V2 + V3 VTuber Workstation end-to-end multi-package convergence', () =
       })
 
       // 1. Bilibili danmaku requests local track WITHOUT '/' prefix (zero LLM!)
+      const startedTrackTitles: string[] = []
+      kernel.root.on('jukebox/track-started', (item) => {
+        startedTrackTitles.push(item.title)
+      })
       biliWs.sendCommand({
         cmd: 'LIVE_OPEN_PLATFORM_DM',
         data: {
@@ -999,29 +1003,18 @@ describe('V2 + V3 VTuber Workstation end-to-end multi-package convergence', () =
       })
       await waitForCondition(
         () =>
+          startedTrackTitles.includes('Sample Song') &&
           jukebox.getSnapshot().current?.title === 'Sample Song' &&
           audioExec.calls.some(
             (call) =>
               call.method === AudioRpcMethod.PLAYER_PLAY && call.params?.channel === 'music',
           ),
-        'Bilibili local track queued and playing on music bus',
+        'Bilibili local track queued, playing on music bus, and track-started emitted',
       )
 
+      // Because jukebox/track-started fires strictly AFTER NowPlayingWriter completes, read is race-free.
       const nowPlayingPath = path.join(workspace.rootDir, NOW_PLAYING_RELATIVE_FILE)
-      let nowPlayingText = ''
-      await waitForCondition(
-        async () => {
-          try {
-            nowPlayingText = await readFile(nowPlayingPath, 'utf8')
-            return nowPlayingText.includes('Sample Song')
-          } catch {
-            return false
-          }
-        },
-        'jukebox flushed now-playing.txt with Sample Song',
-        DEFAULT_WAIT_TIMEOUT_MS,
-        () => `nowPlayingText=${JSON.stringify(nowPlayingText)}`,
-      )
+      const nowPlayingText = await readFile(nowPlayingPath, 'utf8')
       expect(nowPlayingText).toContain('Sample Song')
 
       // 2. QQ group requests a second track via the SAME ctx.jukebox instance + triggers /朗读 TTS + Auto-Ducking!

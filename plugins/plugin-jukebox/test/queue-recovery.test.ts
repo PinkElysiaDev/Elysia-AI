@@ -61,10 +61,12 @@ import {
   JukeboxPlaylistLoopMode,
   JukeboxPlayStatus,
   type JukeboxPluginConfigInput,
+  JukeboxQueueItemState,
   JukeboxService,
   type JukeboxTrack,
   type MusicSourceAdapter,
   MusicSourceKind,
+  NowPlayingWriter,
   type WebuiJukeboxSeam,
   type WebuiRpcMethodSpecLike,
 } from '../src/index.ts'
@@ -1057,6 +1059,76 @@ describe('plugin-jukebox queue state machine, priority, idle rotation, crash rec
       ).rejects.toSatisfy(
         (err: unknown) => ElysiaError.is(err) && err.code === JukeboxErrorCode.BLOCKED,
       )
+    }
+  })
+
+  it('retries failed NowPlayingWriter atomic writes with coalesced latest state and cleans up on dispose', async () => {
+    const tempDir = await mkdtemp(path.join(os.tmpdir(), 'elysia-now-playing-retry-'))
+    try {
+      let remainingFailures = 2
+      const writtenContents = new Map<string, string>()
+      const retryErrors: number[] = []
+      const writer = new NowPlayingWriter('data/now-playing.txt', tempDir, {
+        now: () => 1_750_000_000_000,
+        maxRetryAttempts: 3,
+        retryBaseDelayMs: 15,
+        onRetryError: (_err, attempt) => {
+          retryErrors.push(attempt)
+        },
+        writeFileFn: async (filePath, content) => {
+          if (remainingFailures > 0) {
+            remainingFailures -= 1
+            throw new Error('EBUSY: simulated OBS reader file lock')
+          }
+          writtenContents.set(filePath, content)
+        },
+      })
+
+      const trackA = {
+        id: 'item-a',
+        position: 1,
+        source: MusicSourceKind.LOCAL,
+        songId: 'a.mp3',
+        title: 'Track Alpha',
+        artist: 'Artist A',
+        album: '',
+        durationMs: 120_000,
+        coverUrl: '',
+        userId: 'u1',
+        viewerNo: 1,
+        userName: 'FanA',
+        isIdle: false,
+        priority: 0,
+        requestedAt: 1_750_000_000_000,
+        state: JukeboxQueueItemState.PLAYING,
+      }
+      const trackB = { ...trackA, id: 'item-b', songId: 'b.mp3', title: 'Track Beta' }
+
+      // First write fails transiently -> arms retry timer
+      await expect(writer.writeState(trackA, false)).rejects.toThrow('EBUSY')
+      expect(writer.hasPendingRetry).toBe(true)
+
+      // Second write fails once too -> coalesces desired state to Track Beta
+      await expect(writer.writeState(trackB, false)).rejects.toThrow('EBUSY')
+      expect(writer.hasPendingRetry).toBe(true)
+
+      // Background retry fires and converges strictly to the latest Track Beta state
+      const deadline = Date.now() + 1_000
+      while (!writtenContents.has(writer.companionJsonPath) && Date.now() < deadline) {
+        await new Promise((resolve) => setTimeout(resolve, 10))
+      }
+      expect(writtenContents.get(writer.filePath)).toContain('Track Beta')
+      expect(writtenContents.get(writer.companionJsonPath)).toContain('"title": "Track Beta"')
+      expect(retryErrors).toHaveLength(0)
+
+      // Dispose cancels any armed retry cleanly
+      remainingFailures = 5
+      await expect(writer.writeState(trackA, true)).rejects.toThrow('EBUSY')
+      expect(writer.hasPendingRetry).toBe(true)
+      writer.dispose()
+      expect(writer.hasPendingRetry).toBe(false)
+    } finally {
+      await rm(tempDir, { recursive: true, force: true })
     }
   })
 })

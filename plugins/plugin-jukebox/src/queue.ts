@@ -666,6 +666,7 @@ export class JukeboxQueueEngine {
   dispose(): void {
     this.isDisposed = true
     this.clearMaxDurationTimer()
+    this.deps.nowPlayingWriter.dispose()
     this.voteSkipVoters.clear()
     this.idleRound = null
   }

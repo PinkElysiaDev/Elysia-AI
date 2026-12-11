@@ -141,9 +141,12 @@ export {
   recoverInterruptedQueueOnStartup,
 } from './migrations.ts'
 export {
+  DEFAULT_NOW_PLAYING_MAX_RETRIES,
+  DEFAULT_NOW_PLAYING_RETRY_BASE_MS,
   formatNowPlayingText,
   type NowPlayingJsonPayload,
   NowPlayingWriter,
+  type NowPlayingWriterOptions,
   resolveNowPlayingJsonPath,
   sanitizeNowPlayingField,
 } from './now-playing.ts'
