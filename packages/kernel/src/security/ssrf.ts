@@ -265,7 +265,7 @@ export interface ValidateOutboundUrlOptions {
 }
 
 /**
- * Validated outbound target returned by {@link validateOutboundUrl} with its pinned IP.
+ * Validated outbound target returned by {@link validateOutboundUrl} with all verified pinned IPs.
  */
 export interface ValidatedOutboundUrl {
   /** Parsed and validated destination URL. */
@@ -274,6 +274,8 @@ export interface ValidatedOutboundUrl {
   readonly pinnedAddress: string
   /** IP address family (`4` or `6`) matching {@link pinnedAddress}. */
   readonly family: IpAddressFamily
+  /** Ordered deduplicated list of all verified IP literals returned by the single DNS lookup. */
+  readonly resolvedAddresses: readonly ResolvedIpRecord[]
 }
 
 /**
@@ -288,8 +290,13 @@ export interface PinnedSsrfFetchOptions extends ValidateOutboundUrlOptions {
   readonly body?: string | Uint8Array
   /** Maximum manual redirect hops re-validated per hop (defaults to `3`). */
   readonly maxRedirects?: number
-  /** Maximum response bytes buffered before aborting the stream (defaults to `1 MiB`). */
+  /** Maximum response bytes buffered before aborting or truncating the stream (defaults to `1 MiB`). */
   readonly maxResponseBytes?: number
+  /**
+   * When `true`, truncates oversized responses cleanly at `maxResponseBytes` and sets
+   * `response.isTruncated = true` instead of rejecting with `KERNEL_SSRF_RESPONSE_TOO_LARGE`.
+   */
+  readonly truncateOnMaxBytes?: boolean
   /** Overall request timeout across all hops in milliseconds (defaults to `15_000`). */
   readonly timeoutMs?: number
   /**
@@ -309,6 +316,8 @@ export interface PinnedSsrfFetchResponse {
   readonly headers: Readonly<Record<string, string>>
   /** Buffered response bytes (guaranteed `byteLength <= maxResponseBytes`). */
   readonly body: Uint8Array
+  /** `true` when `truncateOnMaxBytes` was enabled and payload exceeded `maxResponseBytes`. */
+  readonly isTruncated: boolean
   /** Final validated URL after following all redirect hops. */
   readonly finalUrl: URL
   /** Pinned IP address actually dialed on the final hop. */
@@ -327,6 +336,7 @@ interface HopExecutionParams {
   readonly headers: Readonly<Record<string, string>>
   readonly body: Uint8Array | undefined
   readonly maxResponseBytes: number
+  readonly shouldTruncateOnMaxBytes: boolean
   readonly signal: AbortSignal
 }
 
@@ -341,6 +351,8 @@ type HopExecutionOutcome =
       readonly status: number
       readonly headers: Readonly<Record<string, string>>
       readonly body: Uint8Array
+      readonly isTruncated: boolean
+      readonly dialedAddress: string | undefined
     }
 
 interface CombinedRequestSignal {
@@ -359,6 +371,7 @@ interface PinnedFetchLoopParams {
   readonly initialState: RedirectRequestState
   readonly maxRedirects: number
   readonly maxResponseBytes: number
+  readonly shouldTruncateOnMaxBytes: boolean
   readonly validationOptions: ValidateOutboundUrlOptions
   readonly signal: AbortSignal
   readonly extraSafeRedirectHeaders: readonly string[] | undefined
@@ -771,7 +784,7 @@ function assertAllResolvedIpsAllowed(
   bareHost: string,
   records: readonly ResolvedIpRecord[],
   isLoopbackAllowed: boolean,
-): ResolvedIpRecord {
+): readonly ResolvedIpRecord[] {
   if (records.length === 0) {
     throw createSsrfError(
       SsrfErrorCode.DNS_FAILED,
@@ -781,6 +794,8 @@ function assertAllResolvedIpsAllowed(
       { hostname: bareHost },
     )
   }
+  const verified: ResolvedIpRecord[] = []
+  const seenAddresses = new Set<string>()
   for (const record of records) {
     if (!isAllowedResolvedIp(record.address, isLoopbackAllowed)) {
       throw createSsrfError(
@@ -791,17 +806,20 @@ function assertAllResolvedIpsAllowed(
         { hostname: bareHost, address: record.address },
       )
     }
+    if (seenAddresses.has(record.address)) continue
+    seenAddresses.add(record.address)
+    const detectedFamily: IpAddressFamily =
+      isIP(record.address) === IPV6_FAMILY ? IPV6_FAMILY : IPV4_FAMILY
+    verified.push(Object.freeze({ address: record.address, family: detectedFamily }))
   }
-  const firstRecord = records[0] as ResolvedIpRecord
-  const detectedFamily = isIP(firstRecord.address) === IPV6_FAMILY ? IPV6_FAMILY : IPV4_FAMILY
-  return Object.freeze({ address: firstRecord.address, family: detectedFamily })
+  return Object.freeze(verified)
 }
 
 async function resolveAndVerifyHostRecords(
   bareHost: string,
   options: ValidateOutboundUrlOptions,
   isLoopbackAllowed: boolean,
-): Promise<ResolvedIpRecord> {
+): Promise<readonly ResolvedIpRecord[]> {
   const lookupFn = options.lookupFn ?? defaultOutboundDnsLookup
   let records: readonly ResolvedIpRecord[]
   try {
@@ -853,7 +871,16 @@ export async function validateOutboundUrl(
         { address: bareHost },
       )
     }
-    return Object.freeze({ url, pinnedAddress: bareHost, family: literalFamily })
+    const literalRecord: ResolvedIpRecord = Object.freeze({
+      address: bareHost,
+      family: literalFamily,
+    })
+    return Object.freeze({
+      url,
+      pinnedAddress: bareHost,
+      family: literalFamily,
+      resolvedAddresses: Object.freeze([literalRecord]),
+    })
   }
 
   const isAllowedLoopbackName = isLoopbackAllowed && isLoopbackHostname(bareHost)
@@ -867,11 +894,22 @@ export async function validateOutboundUrl(
     )
   }
 
-  const pinnedRecord = await resolveAndVerifyHostRecords(bareHost, options, isLoopbackAllowed)
+  const resolvedAddresses = await resolveAndVerifyHostRecords(bareHost, options, isLoopbackAllowed)
+  const primaryRecord = resolvedAddresses[0]
+  if (primaryRecord === undefined) {
+    throw createSsrfError(
+      SsrfErrorCode.DNS_FAILED,
+      `DNS lookup returned no verified addresses for "${bareHost}"`,
+      HTTP_STATUS_BAD_GATEWAY,
+      true,
+      { hostname: bareHost },
+    )
+  }
   return Object.freeze({
     url,
-    pinnedAddress: pinnedRecord.address,
-    family: pinnedRecord.family,
+    pinnedAddress: primaryRecord.address,
+    family: primaryRecord.family,
+    resolvedAddresses,
   })
 }
 
@@ -978,16 +1016,32 @@ function normalizeIncomingHeaders(
   return Object.freeze(normalized)
 }
 
-function createPinnedLookup(pinnedAddress: string, family: IpAddressFamily): LookupFunction {
+/**
+ * Create a Node `net.LookupFunction` pinned exclusively to a pre-validated list of
+ * {@link ResolvedIpRecord} entries so outbound `http(s).request` supports dual-stack
+ * (`autoSelectFamily: true`) and multi-record fallback with zero secondary DNS lookups.
+ *
+ * @param records - Non-empty pre-validated IP records from {@link validateOutboundUrl}.
+ * @returns Node-compatible `LookupFunction`.
+ */
+export function createPinnedLookup(records: readonly ResolvedIpRecord[]): LookupFunction {
+  const firstRecord = records[0]
+  if (firstRecord === undefined) {
+    throw new RangeError('createPinnedLookup requires at least one verified IP record')
+  }
+  const allEntries = records.map((record) => ({
+    address: record.address,
+    family: record.family,
+  }))
   return (_hostname, lookupOptions, callback) => {
     const isAllRequested =
       typeof lookupOptions === 'object' && lookupOptions !== null && Boolean(lookupOptions.all)
     process.nextTick(() => {
       if (isAllRequested) {
-        callback(null, [{ address: pinnedAddress, family }])
+        callback(null, allEntries.map((entry) => ({ ...entry })))
         return
       }
-      callback(null, pinnedAddress, family)
+      callback(null, firstRecord.address, firstRecord.family)
     })
   }
 }
@@ -995,7 +1049,7 @@ function createPinnedLookup(pinnedAddress: string, family: IpAddressFamily): Loo
 function buildPinnedRequestOptions(
   params: HopExecutionParams,
 ): HttpRequestOptions | HttpsRequestOptions {
-  const { url, pinnedAddress, family } = params.validated
+  const { url, resolvedAddresses } = params.validated
   const isHttps = url.protocol === HTTPS_PROTOCOL
   const defaultPort = isHttps ? DEFAULT_HTTPS_PORT : DEFAULT_HTTP_PORT
   const port = url.port.length > 0 ? Number.parseInt(url.port, DECIMAL_RADIX) : defaultPort
@@ -1009,7 +1063,8 @@ function buildPinnedRequestOptions(
     path: `${url.pathname}${url.search}`,
     headers: { ...params.headers, [HOST_HEADER_NAME]: url.host },
     agent: false,
-    lookup: createPinnedLookup(pinnedAddress, family),
+    autoSelectFamily: true,
+    lookup: createPinnedLookup(resolvedAddresses),
   }
   if (!isHttps) return baseOptions
   return {
@@ -1057,10 +1112,14 @@ function attachResponseFailureListeners(
 function collectBoundedResponseBody(
   response: IncomingMessage,
   maxResponseBytes: number,
-  onSuccess: (body: Uint8Array) => void,
+  shouldTruncateOnMaxBytes: boolean,
+  onSuccess: (body: Uint8Array, isTruncated: boolean) => void,
   onFailure: (error: unknown) => void,
 ): void {
-  if (isDeclaredContentLengthOverLimit(response.headers, maxResponseBytes)) {
+  if (
+    !shouldTruncateOnMaxBytes &&
+    isDeclaredContentLengthOverLimit(response.headers, maxResponseBytes)
+  ) {
     onFailure(
       createResponseTooLargeError(
         `Response Content-Length exceeds maxResponseBytes limit (${String(maxResponseBytes)})`,
@@ -1073,30 +1132,51 @@ function collectBoundedResponseBody(
 
   const chunks: Buffer[] = []
   let totalBytes = 0
+  let isCompleted = false
   response.on('data', (chunk: Buffer | string) => {
+    if (isCompleted) return
     const bufferChunk = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)
-    totalBytes += bufferChunk.byteLength
-    if (totalBytes > maxResponseBytes) {
+    const nextTotal = totalBytes + bufferChunk.byteLength
+    if (nextTotal > maxResponseBytes) {
+      if (shouldTruncateOnMaxBytes) {
+        const remaining = maxResponseBytes - totalBytes
+        if (remaining > 0) {
+          chunks.push(bufferChunk.subarray(0, remaining))
+        }
+        isCompleted = true
+        onSuccess(Buffer.concat(chunks), true)
+        response.destroy()
+        return
+      }
+      isCompleted = true
       onFailure(
         createResponseTooLargeError(
           `Streaming response exceeded maxResponseBytes limit (${String(maxResponseBytes)})`,
           maxResponseBytes,
-          totalBytes,
+          nextTotal,
         ),
       )
       response.destroy()
       return
     }
+    totalBytes = nextTotal
     chunks.push(bufferChunk)
   })
-  response.on('end', () => onSuccess(Buffer.concat(chunks)))
-  attachResponseFailureListeners(response, onFailure)
+  response.on('end', () => {
+    if (isCompleted) return
+    isCompleted = true
+    onSuccess(Buffer.concat(chunks), false)
+  })
+  attachResponseFailureListeners(response, (error) => {
+    if (isCompleted) return
+    onFailure(error)
+  })
 }
 
 function handleHopResponse(
   clientRequest: ClientRequest,
   response: IncomingMessage,
-  maxResponseBytes: number,
+  params: HopExecutionParams,
   settleResolve: (outcome: HopExecutionOutcome) => void,
   settleReject: (error: unknown) => void,
 ): void {
@@ -1107,15 +1187,19 @@ function handleHopResponse(
     settleResolve({ isRedirect: true, status, location })
     return
   }
+  const dialedAddress = response.socket?.remoteAddress
   collectBoundedResponseBody(
     response,
-    maxResponseBytes,
-    (body) => {
+    params.maxResponseBytes,
+    params.shouldTruncateOnMaxBytes,
+    (body, isTruncated) => {
       settleResolve({
         isRedirect: false,
         status,
         headers: normalizeIncomingHeaders(response.headers),
         body,
+        isTruncated,
+        dialedAddress,
       })
     },
     (error) => {
@@ -1146,7 +1230,7 @@ function attachHopClientListeners(
     settleReject(createTransportError(`Outbound request transport failed: ${error.message}`))
   })
   clientRequest.on('response', (response: IncomingMessage) => {
-    handleHopResponse(clientRequest, response, params.maxResponseBytes, settleResolve, settleReject)
+    handleHopResponse(clientRequest, response, params, settleResolve, settleReject)
   })
 }
 
@@ -1225,18 +1309,35 @@ function advanceRedirectState(
   return { method: nextMethod, headers: nextHeaders, body: nextBody }
 }
 
+function resolveEffectiveDialedAddress(
+  validated: ValidatedOutboundUrl,
+  dialedAddress: string | undefined,
+): { readonly address: string; readonly family: IpAddressFamily } {
+  if (dialedAddress !== undefined) {
+    const matched = validated.resolvedAddresses.find((entry) => entry.address === dialedAddress)
+    if (matched !== undefined) return matched
+    const detected = isIP(dialedAddress)
+    if (detected === IPV4_FAMILY || detected === IPV6_FAMILY) {
+      return { address: dialedAddress, family: detected }
+    }
+  }
+  return { address: validated.pinnedAddress, family: validated.family }
+}
+
 function freezeFinalFetchResponse(
   validated: ValidatedOutboundUrl,
   outcome: Extract<HopExecutionOutcome, { readonly isRedirect: false }>,
   redirectCount: number,
 ): PinnedSsrfFetchResponse {
+  const effectiveDialed = resolveEffectiveDialedAddress(validated, outcome.dialedAddress)
   return Object.freeze({
     status: outcome.status,
     headers: outcome.headers,
     body: outcome.body,
+    isTruncated: outcome.isTruncated,
     finalUrl: validated.url,
-    pinnedAddress: validated.pinnedAddress,
-    family: validated.family,
+    pinnedAddress: effectiveDialed.address,
+    family: effectiveDialed.family,
     redirectCount,
   })
 }
@@ -1255,6 +1356,7 @@ async function executePinnedFetchLoop(
       headers: currentState.headers,
       body: currentState.body,
       maxResponseBytes: params.maxResponseBytes,
+      shouldTruncateOnMaxBytes: params.shouldTruncateOnMaxBytes,
       signal: params.signal,
     })
 
@@ -1329,6 +1431,7 @@ export async function fetchWithPinnedSsrfGuard(
       initialState,
       maxRedirects,
       maxResponseBytes,
+      shouldTruncateOnMaxBytes: options.truncateOnMaxBytes === true,
       validationOptions: {
         allowedProtocols: options.allowedProtocols,
         allowedHosts: options.allowedHosts,

@@ -379,6 +379,7 @@ export {
   ScopePolicyDecision,
 } from './scope.ts'
 export {
+  createPinnedLookup,
   DEFAULT_SSRF_MAX_REDIRECTS,
   DEFAULT_SSRF_MAX_RESPONSE_BYTES,
   DEFAULT_SSRF_TIMEOUT_MS,

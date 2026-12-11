@@ -709,6 +709,56 @@ describe('fetchWithPinnedSsrfGuard against real local HTTP servers', () => {
       fetchWithPinnedSsrfGuard(`${baseUrl}/exact`, { allowLoopback: true, timeoutMs: 0 }),
     ).rejects.toThrow(RangeError)
   })
+
+  it('falls back across pre-validated dual-stack addresses ([::1 refused, 127.0.0.1 listening]) with a single DNS lookup', async () => {
+    const server = await startLocalHttpServer((_req, res) => {
+      res.writeHead(HTTP_STATUS_OK, { 'Content-Type': 'text/plain' })
+      res.end('dual-stack-ok')
+    })
+
+    let lookupCalls = 0
+    const response = await fetchWithPinnedSsrfGuard(
+      `http://localhost:${String(server.port)}/dual`,
+      {
+        allowLoopback: true,
+        lookupFn: async () => {
+          lookupCalls += 1
+          return [
+            { address: '::1', family: 6 },
+            { address: LOOPBACK_IPV4, family: 4 },
+          ]
+        },
+      },
+    )
+
+    expect(lookupCalls).toBe(1)
+    expect(response.status).toBe(HTTP_STATUS_OK)
+    expect(Buffer.from(response.body).toString('utf8')).toBe('dual-stack-ok')
+    expect(response.pinnedAddress).toBe(LOOPBACK_IPV4)
+    expect(response.family).toBe(4)
+    expect(response.isTruncated).toBe(false)
+  })
+
+  it('supports graceful response truncation when truncateOnMaxBytes is enabled', async () => {
+    const server = await startLocalHttpServer((_req, res) => {
+      res.writeHead(HTTP_STATUS_OK, { 'Content-Type': 'text/plain', 'Content-Length': '64' })
+      res.end('0123456789abcdef'.repeat(4))
+    })
+
+    const truncated = await fetchWithPinnedSsrfGuard(
+      `http://${LOOPBACK_IPV4}:${String(server.port)}/large`,
+      {
+        allowLoopback: true,
+        maxResponseBytes: 16,
+        truncateOnMaxBytes: true,
+      },
+    )
+
+    expect(truncated.status).toBe(HTTP_STATUS_OK)
+    expect(truncated.isTruncated).toBe(true)
+    expect(truncated.body.byteLength).toBe(16)
+    expect(Buffer.from(truncated.body).toString('utf8')).toBe('0123456789abcdef')
+  })
 })
 
 describe('L0 shared primitives: timing-safe compare, async sleep/backoff, UUIDv7, and OTLP exports', () => {
