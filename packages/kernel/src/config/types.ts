@@ -111,6 +111,16 @@ export interface DefaultChannelRoutingConfig {
 export interface LogFileConfig {
   readonly enabled: boolean
   readonly dir?: string
+  readonly maxFileSizeMb?: number
+  readonly maxDays?: number
+}
+
+/** Optional OpenTelemetry OTLP exporter settings under `runtime.otel`. */
+export interface RuntimeOtelConfig {
+  readonly enabled: boolean
+  readonly serviceName?: string
+  readonly otlpEndpoint?: string
+  readonly headers?: Readonly<Record<string, string>>
 }
 
 /** Logging configuration under `runtime.log`. */
@@ -171,6 +181,7 @@ export interface RuntimeConfig {
   readonly permissionLevels: readonly PermissionLevelConfig[]
   readonly defaultChannelRouting: DefaultChannelRoutingConfig
   readonly log: RuntimeLogConfig
+  readonly otel?: RuntimeOtelConfig
   readonly shutdown: RuntimeShutdownConfig
   readonly maxSelfEchoHops?: number
   readonly echoWindowMs?: number

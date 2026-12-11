@@ -324,7 +324,21 @@
               "type": "object",
               "properties": {
                 "enabled": { "default": true, "reloadTier": "L1", "type": "boolean" },
-                "dir": { "reloadTier": "L1", "type": "string", "minLength": 1 }
+                "dir": { "reloadTier": "L1", "type": "string", "minLength": 1 },
+                "maxFileSizeMb": {
+                  "default": 50,
+                  "reloadTier": "L1",
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 1024
+                },
+                "maxDays": {
+                  "default": 14,
+                  "reloadTier": "L1",
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 365
+                }
               },
               "additionalProperties": false,
               "reloadTier": "L1"
@@ -332,6 +346,28 @@
           },
           "additionalProperties": false,
           "reloadTier": "L0"
+        },
+        "otel": {
+          "default": {},
+          "type": "object",
+          "properties": {
+            "enabled": { "default": false, "reloadTier": "L1", "type": "boolean" },
+            "serviceName": {
+              "default": "elysia-ai",
+              "reloadTier": "L1",
+              "type": "string",
+              "minLength": 1
+            },
+            "otlpEndpoint": { "reloadTier": "L1", "type": "string", "format": "uri" },
+            "headers": {
+              "reloadTier": "L1",
+              "type": "object",
+              "propertyNames": { "type": "string", "minLength": 1 },
+              "additionalProperties": { "type": "string", "secret": true, "reloadTier": "L1" }
+            }
+          },
+          "additionalProperties": false,
+          "reloadTier": "L1"
         },
         "shutdown": {
           "default": {},

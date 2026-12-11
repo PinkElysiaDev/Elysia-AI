@@ -204,6 +204,8 @@ function syncLogFileSink(kernel: KernelHandle, rootDir: string, fileConfig: LogF
     rootDir,
     enabled: fileConfig.enabled,
     dir: fileConfig.dir,
+    maxFileSizeMb: fileConfig.maxFileSizeMb,
+    maxDays: fileConfig.maxDays,
   })
 }
 

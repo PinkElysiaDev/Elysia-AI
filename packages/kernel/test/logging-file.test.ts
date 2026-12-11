@@ -1,8 +1,9 @@
-import { mkdtemp, readdir, readFile, rm, unlink, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readdir, readFile, rm, unlink, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it } from 'vitest'
 import { bootstrapKernel } from '../src/bootstrap.ts'
+import { collectSchemaSecretPaths, ElysiaRootConfigSchema } from '../src/config/schema.ts'
 import type { KernelHandle } from '../src/cordis-facade.ts'
 import { ElysiaError, KernelErrorCode } from '../src/errors.ts'
 import { createPinoLogBridge } from '../src/logging/pino-exporter.ts'
@@ -309,6 +310,111 @@ describe('runtime.log.file daily NDJSON sink, L1 hot toggle, and prettyLogs', ()
       await unlink(dayOnePath)
       await bridge.dispose()
       await unlink(dayTwoPath)
+    } finally {
+      await bridge.dispose()
+    }
+  })
+
+  it('rotates by maxFileBytes (.seq.ndjson), prunes files older than maxDays, and validates otel/log schema secrets', async () => {
+    const workspaceDir = await createTempWorkspaceDir()
+    const logsDir = path.join(workspaceDir, DEFAULT_LOGS_REL_DIR)
+    const capture = createCaptureDestination()
+    const bridge = createPinoLogBridge({
+      level: LogLevel.INFO,
+      redactor: createSecretRedactor(),
+      ringBuffer: createLogRingBuffer(),
+      destination: capture.stream,
+      now: () => new Date('2026-06-15T12:00:00.000Z'),
+      fileSink: {
+        rootDir: workspaceDir,
+        enabled: true,
+        maxFileBytes: 180,
+        maxDays: 3,
+      },
+    })
+
+    try {
+      await writeFile(
+        path.join(logsDir, 'elysia-2026-06-10.ndjson'),
+        '{"old":true}\n',
+        UTF8_ENCODING,
+      )
+      await writeFile(
+        path.join(logsDir, 'elysia-2026-06-13.ndjson'),
+        '{"keep":true}\n',
+        UTF8_ENCODING,
+      )
+      await writeFile(path.join(logsDir, 'notes.txt'), 'keep me', UTF8_ENCODING)
+
+      bridge.emit({ level: LogLevel.INFO, scope: 'rot', args: ['record-1 '.repeat(12)] })
+      bridge.emit({ level: LogLevel.INFO, scope: 'rot', args: ['record-2 '.repeat(12)] })
+      bridge.emit({ level: LogLevel.INFO, scope: 'rot', args: ['record-3 '.repeat(12)] })
+      await bridge.flush()
+
+      const files = (await readdir(logsDir)).sort()
+      expect(files).not.toContain('elysia-2026-06-10.ndjson')
+      expect(files).toContain('elysia-2026-06-13.ndjson')
+      expect(files).toContain('notes.txt')
+      expect(files).toContain('elysia-2026-06-15.ndjson')
+      expect(files).toContain('elysia-2026-06-15.1.ndjson')
+    } finally {
+      await bridge.dispose()
+    }
+
+    const parsed = ElysiaRootConfigSchema.parse({
+      runtime: {
+        log: { file: { enabled: true, maxFileSizeMb: 25, maxDays: 7 } },
+        otel: {
+          enabled: true,
+          serviceName: 'elysia-prod',
+          otlpEndpoint: 'https://otel.example.com/v1/traces',
+          headers: { Authorization: 'Bearer top-secret' },
+        },
+      },
+    })
+    expect(parsed.runtime.log.file.maxFileSizeMb).toBe(25)
+    expect(parsed.runtime.log.file.maxDays).toBe(7)
+    expect(parsed.runtime.otel?.serviceName).toBe('elysia-prod')
+
+    const secretPaths = collectSchemaSecretPaths(ElysiaRootConfigSchema).map((p) => p.join('.'))
+    expect(secretPaths).toContain('runtime.otel.headers.*')
+  })
+
+  it('trips file sink circuit breaker after a single write error and recovers on reconfigure', async () => {
+    const workspaceDir = await createTempWorkspaceDir()
+    const logsDir = path.join(workspaceDir, DEFAULT_LOGS_REL_DIR)
+    const capture = createCaptureDestination()
+    const exportErrors: unknown[] = []
+    const bridge = createPinoLogBridge({
+      level: LogLevel.INFO,
+      redactor: createSecretRedactor(),
+      ringBuffer: createLogRingBuffer(),
+      destination: capture.stream,
+      now: () => new Date('2026-06-15T12:00:00.000Z'),
+      onExportError: (err) => exportErrors.push(err),
+      fileSink: { rootDir: workspaceDir, enabled: true },
+    })
+
+    try {
+      await mkdir(path.join(logsDir, 'elysia-2026-06-15.ndjson'), { recursive: true })
+
+      bridge.emit({ level: LogLevel.INFO, scope: 'cb', args: ['first failure triggers breaker'] })
+      bridge.emit({ level: LogLevel.INFO, scope: 'cb', args: ['second write is short-circuited'] })
+      await bridge.flush()
+
+      expect(bridge.isFileSinkCircuitTripped()).toBe(true)
+      expect(exportErrors).toHaveLength(1)
+      expect(capture.chunks.length).toBeGreaterThanOrEqual(2)
+
+      bridge.configureFileSink({ rootDir: workspaceDir, enabled: true, dir: CUSTOM_LOGS_REL_DIR })
+      expect(bridge.isFileSinkCircuitTripped()).toBe(false)
+      bridge.emit({ level: LogLevel.INFO, scope: 'cb', args: ['recovered write'] })
+      await bridge.flush()
+      const recovered = await readFile(
+        path.join(workspaceDir, CUSTOM_LOGS_REL_DIR, 'elysia-2026-06-15.ndjson'),
+        UTF8_ENCODING,
+      )
+      expect(recovered).toContain('recovered write')
     } finally {
       await bridge.dispose()
     }

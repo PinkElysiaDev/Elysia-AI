@@ -1,4 +1,12 @@
-import { closeSync, mkdirSync, openSync, writeSync } from 'node:fs'
+import {
+  closeSync,
+  fstatSync,
+  mkdirSync,
+  openSync,
+  readdirSync,
+  unlinkSync,
+  writeSync,
+} from 'node:fs'
 import path from 'node:path'
 import { type Logger as PinoLogger, type LoggerOptions as PinoLoggerOptions, pino } from 'pino'
 import { ElysiaError, ErrorDomain, KernelErrorCode } from '../errors.ts'
@@ -36,6 +44,11 @@ const DEFAULT_LOG_FILE_DIR = 'data/logs'
 /** Prefix and extension used for daily NDJSON log filenames (`elysia-YYYY-MM-DD.ndjson`). */
 const LOG_FILE_PREFIX = 'elysia-'
 const LOG_FILE_EXTENSION = '.ndjson'
+const LOG_FILE_NAME_PATTERN = /^elysia-(\d{4}-\d{2}-\d{2})(?:\.(\d+))?\.ndjson$/
+const BYTES_PER_MEBIBYTE = 1_048_576
+const DEFAULT_MAX_LOG_FILE_SIZE_MB = 50
+const DEFAULT_MAX_LOG_DAYS = 14
+const MS_PER_DAY = 86_400_000
 const ISO_DATE_PREFIX_LENGTH = 10
 const FILE_APPEND_FLAG = 'a'
 const UTF8_ENCODING = 'utf8'
@@ -125,6 +138,12 @@ export interface LogFileSinkOptions {
   readonly enabled: boolean
   /** Optional relative directory inside `rootDir` (defaults to `'data/logs'`). */
   readonly dir?: string
+  /** Maximum file size in MiB before rolling to `elysia-YYYY-MM-DD.<seq>.ndjson` (defaults to `50`). */
+  readonly maxFileSizeMb?: number
+  /** Maximum retention window in UTC days before pruning older daily log files (defaults to `14`). */
+  readonly maxDays?: number
+  /** Optional exact byte limit override for deterministic rotation tests. */
+  readonly maxFileBytes?: number
 }
 
 /**
@@ -374,11 +393,97 @@ function formatPrettyLogLine(ndjsonChunk: string): string {
   return `${parts.join(' ')}${NEWLINE_CHAR}`
 }
 
+function parseUtcDateKeyEpochMs(dateKey: string): number | null {
+  const epochMs = Date.parse(`${dateKey}T00:00:00.000Z`)
+  return Number.isFinite(epochMs) ? epochMs : null
+}
+
+function buildDailyLogFileName(dateKey: string, seq: number): string {
+  return seq === 0
+    ? `${LOG_FILE_PREFIX}${dateKey}${LOG_FILE_EXTENSION}`
+    : `${LOG_FILE_PREFIX}${dateKey}.${String(seq)}${LOG_FILE_EXTENSION}`
+}
+
+function resolveMaxLogFileBytes(options: LogFileSinkOptions): number {
+  if (
+    options.maxFileBytes !== undefined &&
+    Number.isFinite(options.maxFileBytes) &&
+    options.maxFileBytes >= 1
+  ) {
+    return Math.trunc(options.maxFileBytes)
+  }
+  const sizeMb =
+    options.maxFileSizeMb !== undefined &&
+    Number.isFinite(options.maxFileSizeMb) &&
+    options.maxFileSizeMb >= 1
+      ? Math.trunc(options.maxFileSizeMb)
+      : DEFAULT_MAX_LOG_FILE_SIZE_MB
+  return sizeMb * BYTES_PER_MEBIBYTE
+}
+
+function resolveMaxLogDays(options: LogFileSinkOptions): number {
+  return options.maxDays !== undefined && Number.isFinite(options.maxDays) && options.maxDays >= 1
+    ? Math.trunc(options.maxDays)
+    : DEFAULT_MAX_LOG_DAYS
+}
+
+function pruneExpiredDailyLogFiles(
+  targetDir: string,
+  currentDateKey: string,
+  maxDays: number,
+): void {
+  const currentDayMs = parseUtcDateKeyEpochMs(currentDateKey)
+  if (currentDayMs === null) return
+  const cutoffMs = currentDayMs - (maxDays - 1) * MS_PER_DAY
+
+  let entries: string[]
+  try {
+    entries = readdirSync(targetDir)
+  } catch {
+    return
+  }
+
+  for (const name of entries) {
+    const match = LOG_FILE_NAME_PATTERN.exec(name)
+    const fileDateKey = match?.[1]
+    if (fileDateKey === undefined) continue
+    const fileDayMs = parseUtcDateKeyEpochMs(fileDateKey)
+    if (fileDayMs === null || fileDayMs >= cutoffMs) continue
+    try {
+      unlinkSync(path.join(targetDir, name))
+    } catch {
+      // File may already have been pruned or locked concurrently.
+    }
+  }
+}
+
+function findHighestDailySequence(targetDir: string, dateKey: string): number {
+  let highestSeq = 0
+  try {
+    for (const name of readdirSync(targetDir)) {
+      const match = LOG_FILE_NAME_PATTERN.exec(name)
+      if (match?.[1] !== dateKey) continue
+      const seq = match[2] !== undefined ? Number.parseInt(match[2], 10) : 0
+      if (Number.isSafeInteger(seq) && seq > highestSeq) {
+        highestSeq = seq
+      }
+    }
+  } catch {
+    return 0
+  }
+  return highestSeq
+}
+
 class DailyNdjsonFileSink {
   readonly #now: () => Date
   #dir: string | null = null
   #fd: number | null = null
   #activeDateKey: string | null = null
+  #activeSeq = 0
+  #currentFileBytes = 0
+  #maxFileBytes = DEFAULT_MAX_LOG_FILE_SIZE_MB * BYTES_PER_MEBIBYTE
+  #maxDays = DEFAULT_MAX_LOG_DAYS
+  #isTripped = false
   #activeFilePath: string | undefined = undefined
 
   constructor(now: () => Date) {
@@ -386,7 +491,16 @@ class DailyNdjsonFileSink {
   }
 
   isEnabled(): boolean {
-    return this.#dir !== null
+    return this.#dir !== null && !this.#isTripped
+  }
+
+  isCircuitTripped(): boolean {
+    return this.#isTripped
+  }
+
+  tripCircuitBreaker(): void {
+    this.#isTripped = true
+    this.#closeHandle()
   }
 
   getActiveFilePath(): string | undefined {
@@ -394,6 +508,7 @@ class DailyNdjsonFileSink {
   }
 
   configure(options: LogFileSinkOptions | null): void {
+    this.#isTripped = false
     if (options === null || !options.enabled) {
       this.#dir = null
       this.#closeHandle()
@@ -402,6 +517,8 @@ class DailyNdjsonFileSink {
 
     const resolvedDir = resolveSafeLogDirectory(options.rootDir, options.dir)
     mkdirSync(resolvedDir, { recursive: true })
+    this.#maxFileBytes = resolveMaxLogFileBytes(options)
+    this.#maxDays = resolveMaxLogDays(options)
     if (this.#dir !== resolvedDir) {
       this.#closeHandle()
       this.#dir = resolvedDir
@@ -409,13 +526,12 @@ class DailyNdjsonFileSink {
   }
 
   write(chunk: string): void {
-    if (this.#dir === null) return
+    if (this.#dir === null || this.#isTripped) return
     const dateKey = formatUtcDateKey(this.#now())
-    const fd =
-      this.#fd !== null && this.#activeDateKey === dateKey
-        ? this.#fd
-        : this.#openDailyFile(this.#dir, dateKey)
+    const chunkBytes = Buffer.byteLength(chunk, UTF8_ENCODING)
+    const fd = this.#ensureWritableHandle(this.#dir, dateKey, chunkBytes)
     writeSync(fd, chunk, null, UTF8_ENCODING)
+    this.#currentFileBytes += chunkBytes
   }
 
   dispose(): void {
@@ -423,12 +539,49 @@ class DailyNdjsonFileSink {
     this.#closeHandle()
   }
 
-  #openDailyFile(targetDir: string, dateKey: string): number {
+  #ensureWritableHandle(targetDir: string, dateKey: string, nextChunkBytes: number): number {
+    if (this.#fd === null || this.#activeDateKey !== dateKey) {
+      pruneExpiredDailyLogFiles(targetDir, dateKey, this.#maxDays)
+      const initialSeq = findHighestDailySequence(targetDir, dateKey)
+      return this.#openSequenceFile(targetDir, dateKey, initialSeq, nextChunkBytes)
+    }
+    if (
+      this.#currentFileBytes > 0 &&
+      this.#currentFileBytes + nextChunkBytes > this.#maxFileBytes
+    ) {
+      return this.#openSequenceFile(targetDir, dateKey, this.#activeSeq + 1, 0)
+    }
+    return this.#fd
+  }
+
+  #openSequenceFile(
+    targetDir: string,
+    dateKey: string,
+    initialSeq: number,
+    nextChunkBytes: number,
+  ): number {
     this.#closeHandle()
-    const filePath = path.join(targetDir, `${LOG_FILE_PREFIX}${dateKey}${LOG_FILE_EXTENSION}`)
-    const openedFd = openSync(filePath, FILE_APPEND_FLAG)
+    let seq = initialSeq
+    let filePath = path.join(targetDir, buildDailyLogFileName(dateKey, seq))
+    let openedFd = openSync(filePath, FILE_APPEND_FLAG)
+    let existingBytes = fstatSync(openedFd).size
+
+    if (existingBytes > 0 && existingBytes + nextChunkBytes > this.#maxFileBytes) {
+      try {
+        closeSync(openedFd)
+      } catch {
+        // Ignore close error before advancing sequence.
+      }
+      seq += 1
+      filePath = path.join(targetDir, buildDailyLogFileName(dateKey, seq))
+      openedFd = openSync(filePath, FILE_APPEND_FLAG)
+      existingBytes = fstatSync(openedFd).size
+    }
+
     this.#fd = openedFd
     this.#activeDateKey = dateKey
+    this.#activeSeq = seq
+    this.#currentFileBytes = existingBytes
     this.#activeFilePath = filePath
     return openedFd
   }
@@ -438,8 +591,14 @@ class DailyNdjsonFileSink {
     const fdToClose = this.#fd
     this.#fd = null
     this.#activeDateKey = null
+    this.#activeSeq = 0
+    this.#currentFileBytes = 0
     this.#activeFilePath = undefined
-    closeSync(fdToClose)
+    try {
+      closeSync(fdToClose)
+    } catch {
+      // Ignore already-closed descriptor during teardown or breaker trip.
+    }
   }
 }
 
@@ -455,6 +614,7 @@ function createMultiplexDestination(
         try {
           fileSink.write(chunk)
         } catch (error: unknown) {
+          fileSink.tripCircuitBreaker()
           onFileSinkError?.(error)
         }
       }
@@ -587,6 +747,13 @@ export class PinoLogBridge {
    */
   isFileSinkEnabled(): boolean {
     return this.#fileSink.isEnabled()
+  }
+
+  /**
+   * Return whether the daily NDJSON file sink circuit breaker has tripped due to a write error.
+   */
+  isFileSinkCircuitTripped(): boolean {
+    return this.#fileSink.isCircuitTripped()
   }
 
   /**

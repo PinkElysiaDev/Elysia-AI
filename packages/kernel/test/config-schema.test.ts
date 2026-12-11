@@ -373,7 +373,19 @@ describe('root config schema backward compatibility and prefault hydration', () 
       mode: 'off',
       allowNetwork: false,
       allowEscalationApproval: true,
-      deniedPaths: ['data/secrets.json', 'data/webui-auth.json'],
+      deniedPaths: [
+        '~/.ssh',
+        '~/.aws',
+        '~/.gnupg',
+        '~/.kube',
+        '~/.docker',
+        '~/.npmrc',
+        '~/.netrc',
+        '~/.git-credentials',
+        'data/secrets.json',
+        'data/webui-auth.json',
+      ],
+      isStrictKernelIsolationRequired: false,
     })
     expect(starter.agent.skills).toEqual({
       roots: ['skills', '.elysia/skills', '.agents/skills'],
@@ -418,6 +430,14 @@ describe('root config schema backward compatibility and prefault hydration', () 
     expect(partial.webui.ws?.replayBufferSize).toBe(EXPECTED_DEFAULT_WS_REPLAY_SIZE)
     expect(partial.agent.toolsSecurity?.sandbox?.mode).toBe('read-only')
     expect(partial.agent.toolsSecurity?.sandbox?.deniedPaths).toEqual([
+      '~/.ssh',
+      '~/.aws',
+      '~/.gnupg',
+      '~/.kube',
+      '~/.docker',
+      '~/.npmrc',
+      '~/.netrc',
+      '~/.git-credentials',
       'data/secrets.json',
       'data/webui-auth.json',
     ])

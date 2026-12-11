@@ -583,6 +583,18 @@ interface KernelHandleDeps {
   readonly shutdown: (options?: ShutdownOptions) => Promise<ShutdownReport>
 }
 
+function reportLogSinkExportError(error: unknown, redactor: SecretRedactor): void {
+  const rawMessage = error instanceof Error ? error.message : String(error)
+  const safeMessage = redactor.redactString(rawMessage)
+  try {
+    process.stderr.write(
+      `[elysia:logger] log sink write failed (file sink circuit tripped until reconfigured): ${safeMessage}\n`,
+    )
+  } catch {
+    // Stderr itself is unavailable; ring buffer still retains logs.
+  }
+}
+
 function createKernelObservability(options: CreateKernelOptions): KernelObservability {
   const redactor = createSecretRedactor()
   const logBuffer = createLogRingBuffer(options.ringBufferSize)
@@ -593,6 +605,7 @@ function createKernelObservability(options: CreateKernelOptions): KernelObservab
     ringBuffer: logBuffer,
     otelBridge,
     destination: options.logDestination,
+    onExportError: (error) => reportLogSinkExportError(error, redactor),
   })
   return { redactor, logBuffer, otelBridge, loggerBridge }
 }

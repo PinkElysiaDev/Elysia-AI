@@ -239,7 +239,10 @@ describe('JSONC parser, CST locator, and Zod v4 diagnostics', () => {
   })
 
   it('introspects secret field metadata and exports valid JSON Schema via z.toJSONSchema', () => {
-    expect(collectSchemaSecretPaths()).toEqual([['webui', 'auth', 'adminToken']])
+    expect(collectSchemaSecretPaths()).toEqual([
+      ['runtime', 'otel', 'headers', '*'],
+      ['webui', 'auth', 'adminToken'],
+    ])
     expect(isSecretConfigPath(['webui', 'auth', 'adminToken'])).toBe(true)
     expect(isSecretConfigPath(['webui', 'host'])).toBe(false)
     expect(resolvePointerReloadTier('')).toBe(HotReloadLevel.L2_PROCESS_RESTART)

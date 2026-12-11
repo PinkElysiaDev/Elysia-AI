@@ -82,6 +82,13 @@ const DEFAULT_LOG_LEVEL = 'info' as const
 const DEFAULT_LOG_RING_BUFFER_SIZE = 1_000
 const MIN_LOG_RING_BUFFER_SIZE = 100
 const MAX_LOG_RING_BUFFER_SIZE = 20_000
+const DEFAULT_LOG_MAX_FILE_SIZE_MB = 50
+const MIN_LOG_MAX_FILE_SIZE_MB = 1
+const MAX_LOG_MAX_FILE_SIZE_MB = 1_024
+const DEFAULT_LOG_MAX_DAYS = 14
+const MIN_LOG_MAX_DAYS = 1
+const MAX_LOG_MAX_DAYS = 365
+const DEFAULT_OTEL_SERVICE_NAME = 'elysia-ai'
 
 const DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_MS = 8_000
 const DEFAULT_SHUTDOWN_HARD_TIMEOUT_MS = 15_000
@@ -347,6 +354,45 @@ export const LogFileConfigSchema = z
     dir: z.string().min(MIN_NON_EMPTY_LENGTH).optional().meta({
       reloadTier: HotReloadLevel.L1_SUBTREE_RELOAD,
     }),
+    maxFileSizeMb: z
+      .number()
+      .int()
+      .min(MIN_LOG_MAX_FILE_SIZE_MB)
+      .max(MAX_LOG_MAX_FILE_SIZE_MB)
+      .default(DEFAULT_LOG_MAX_FILE_SIZE_MB)
+      .meta({ reloadTier: HotReloadLevel.L1_SUBTREE_RELOAD }),
+    maxDays: z
+      .number()
+      .int()
+      .min(MIN_LOG_MAX_DAYS)
+      .max(MAX_LOG_MAX_DAYS)
+      .default(DEFAULT_LOG_MAX_DAYS)
+      .meta({ reloadTier: HotReloadLevel.L1_SUBTREE_RELOAD }),
+  })
+  .strict()
+  .meta({ reloadTier: HotReloadLevel.L1_SUBTREE_RELOAD })
+
+/** Zod v4 schema for optional OpenTelemetry OTLP settings (`runtime.otel`, L1 reload tier). */
+export const RuntimeOtelConfigSchema = z
+  .object({
+    enabled: z.boolean().default(false).meta({ reloadTier: HotReloadLevel.L1_SUBTREE_RELOAD }),
+    serviceName: z
+      .string()
+      .min(MIN_NON_EMPTY_LENGTH)
+      .default(DEFAULT_OTEL_SERVICE_NAME)
+      .meta({ reloadTier: HotReloadLevel.L1_SUBTREE_RELOAD }),
+    otlpEndpoint: z
+      .string()
+      .url()
+      .optional()
+      .meta({ reloadTier: HotReloadLevel.L1_SUBTREE_RELOAD }),
+    headers: z
+      .record(
+        z.string().min(MIN_NON_EMPTY_LENGTH),
+        z.string().meta({ secret: true, reloadTier: HotReloadLevel.L1_SUBTREE_RELOAD }),
+      )
+      .optional()
+      .meta({ reloadTier: HotReloadLevel.L1_SUBTREE_RELOAD }),
   })
   .strict()
   .meta({ reloadTier: HotReloadLevel.L1_SUBTREE_RELOAD })
@@ -625,6 +671,7 @@ export const RuntimeConfigSchema = z
     identity: RuntimeIdentityConfigSchema.prefault({}),
     scheduler: RuntimeSchedulerConfigSchema.prefault({}),
     log: RuntimeLogConfigSchema.prefault({}),
+    otel: RuntimeOtelConfigSchema.prefault({}),
     shutdown: RuntimeShutdownConfigSchema.prefault({}),
   })
   .strict()
