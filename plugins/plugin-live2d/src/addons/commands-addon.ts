@@ -14,8 +14,11 @@ import { LIVE2D_SERVICE_KEY, type Live2dServiceApi } from '../config.ts'
 /** Canonical sub-plugin identifier for Live2D chat commands. */
 export const LIVE2D_COMMANDS_ADDON_NAME = 'plugin-live2d:commands' as const
 
-/** Permission capability required to trigger Live2D expressions, motions, or costumes. */
+/** Permission capability required for AI tools to trigger Live2D expressions, motions, or emotions. */
 export const LIVE2D_EXPRESS_CAPABILITY = 'live2d:express' as const
+
+/** Permission capability required for admin chat commands controlling Live2D expressions, motions, or costumes. */
+export const LIVE2D_COMMAND_EXPRESS_CAPABILITY = 'live2d:command.express' as const
 
 /** Permission capability required to switch or reload Live2D model packages. */
 export const LIVE2D_MANAGE_CAPABILITY = 'live2d:manage' as const
@@ -54,7 +57,7 @@ function registerExpressionCommand(commands: CommandService, live2d: Live2dServi
     aliases: ['表情'],
     description: '切换 Live2D 模型表情，留空或传入 reset 可恢复默认表情',
     args: ExpressionArgsSchema,
-    requiredCapabilities: [LIVE2D_EXPRESS_CAPABILITY],
+    requiredCapabilities: [LIVE2D_COMMAND_EXPRESS_CAPABILITY],
     defaultTier: ADMIN_DEFAULT_TIER,
     handler: async ({ args }) => {
       if (args.name === undefined || args.name.toLowerCase() === RESET_KEYWORD) {
@@ -73,7 +76,7 @@ function registerMotionCommand(commands: CommandService, live2d: Live2dServiceAp
     aliases: ['动作'],
     description: '播放指定的 Live2D 模型动作',
     args: MotionArgsSchema,
-    requiredCapabilities: [LIVE2D_EXPRESS_CAPABILITY],
+    requiredCapabilities: [LIVE2D_COMMAND_EXPRESS_CAPABILITY],
     defaultTier: ADMIN_DEFAULT_TIER,
     handler: async ({ args }) => {
       await live2d.playMotion(args.name, { group: args.group, index: args.index })
@@ -88,7 +91,7 @@ function registerCostumeCommand(commands: CommandService, live2d: Live2dServiceA
     aliases: ['换装'],
     description: '通过服装表情切换 Live2D 形象装扮',
     args: CostumeArgsSchema,
-    requiredCapabilities: [LIVE2D_EXPRESS_CAPABILITY],
+    requiredCapabilities: [LIVE2D_COMMAND_EXPRESS_CAPABILITY],
     defaultTier: ADMIN_DEFAULT_TIER,
     handler: async ({ args }) => {
       await live2d.switchCostume(args.name)

@@ -343,6 +343,21 @@ export interface ResolveApprovalOutcome {
 }
 
 /**
+ * Notification emitted by {@link ToolRegistry} when a tool is added or removed.
+ */
+export interface ToolRegistryChangeEvent {
+  /** Lifecycle mutation kind (`'added'` or `'removed'`). */
+  readonly kind: 'added' | 'removed'
+  /** Frozen static metadata snapshot of the affected tool. */
+  readonly metadata: ToolEntryMetadata
+}
+
+/**
+ * Subscriber callback invoked on tool registry mutations.
+ */
+export type ToolRegistryChangeListener = (event: ToolRegistryChangeEvent) => void
+
+/**
  * Public tool registration and inspection contract exposed on `ctx.agent`.
  */
 export interface ToolRegistryApi {
@@ -352,4 +367,6 @@ export interface ToolRegistryApi {
   listTools(filter?: ToolListFilter): readonly ToolEntryMetadata[]
   /** Project registered tools into provider-neutral JSON Schema definitions for `ctx.llm`. */
   listToolDefinitions(filter?: ToolListFilter): readonly LlmToolDefinition[]
+  /** Subscribe to dynamic tool additions and removals (such as MCP atomic swaps). */
+  onToolsChanged?(listener: ToolRegistryChangeListener): Disposable
 }

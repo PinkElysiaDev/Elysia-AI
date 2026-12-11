@@ -6,6 +6,8 @@ import {
   type ToolEntryMetadata,
   ToolErrorCode,
   type ToolListFilter,
+  type ToolRegistryChangeEvent,
+  type ToolRegistryChangeListener,
 } from './types.ts'
 
 /** Valid tool name syntax supporting namespaced core, command, and MCP tools. */
@@ -217,6 +219,7 @@ function isToolVisibleForFilter(entry: ToolEntry, filter?: ToolListFilter): bool
  */
 export class ToolRegistry {
   private readonly records = new Map<string, RegisteredToolRecord>()
+  private readonly changeListeners = new Set<ToolRegistryChangeListener>()
   private readonly shouldEnforceReservedNamespaces: boolean
 
   /**
@@ -341,10 +344,27 @@ export class ToolRegistry {
   }
 
   /**
+   * Subscribe to dynamic tool addition and removal notifications.
+   *
+   * @param listener - Callback invoked whenever a tool is registered or removed.
+   * @returns Idempotent {@link Disposable} detaching the listener.
+   */
+  onChange(listener: ToolRegistryChangeListener): Disposable {
+    this.changeListeners.add(listener)
+    return () => {
+      this.changeListeners.delete(listener)
+    }
+  }
+
+  /**
    * Remove all registered tool entries during service teardown.
    */
   clear(): void {
+    const removed = [...this.records.values()]
     this.records.clear()
+    for (const record of removed) {
+      this.notifyChange({ kind: 'removed', metadata: record.metadata })
+    }
   }
 
   private assertReservedNamespaceAllowed(
@@ -391,21 +411,35 @@ export class ToolRegistry {
       isDisposed = true
       if (this.records.get(toolName) === record) {
         this.records.delete(toolName)
+        this.notifyChange({ kind: 'removed', metadata: record.metadata })
       }
     }
 
     if (!ownerCtx) {
       this.records.set(toolName, record)
+      this.notifyChange({ kind: 'added', metadata: record.metadata })
       return removeRecord
     }
 
     const disposeEffect = ownerCtx.effect(() => {
       this.records.set(toolName, record)
+      this.notifyChange({ kind: 'added', metadata: record.metadata })
       return removeRecord
     }, `${TOOL_EFFECT_LABEL_PREFIX}${toolName}`)
     return () => {
       removeRecord()
       disposeEffect()
+    }
+  }
+
+  private notifyChange(event: ToolRegistryChangeEvent): void {
+    const frozenEvent = Object.freeze(event)
+    for (const listener of [...this.changeListeners]) {
+      try {
+        listener(frozenEvent)
+      } catch {
+        // Isolate observer errors so tool registration/teardown remains atomic.
+      }
     }
   }
 }

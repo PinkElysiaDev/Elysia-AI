@@ -26,10 +26,17 @@ import {
 const MIN_NON_EMPTY_LENGTH = 1
 const MIN_TOOL_MAX_STEPS = 1
 const MAX_TOOL_MAX_STEPS = 50
-const SUBAGENT_SPAWN_CAPABILITY = `tool:${SUBAGENT_SPAWN_TOOL_NAME}` as const
-const SUBAGENT_FORK_CAPABILITY = `tool:${SUBAGENT_FORK_TOOL_NAME}` as const
-const SUBAGENT_STATUS_CAPABILITY = `tool:${SUBAGENT_STATUS_TOOL_NAME}` as const
-const SUBAGENT_CANCEL_CAPABILITY = `tool:${SUBAGENT_CANCEL_TOOL_NAME}` as const
+/** Permission capability required to launch an isolated `subagent.spawn` child run. */
+export const SUBAGENT_SPAWN_CAPABILITY = `tool:${SUBAGENT_SPAWN_TOOL_NAME}` as const
+
+/** Permission capability required to launch a forked `subagent.fork` child run. */
+export const SUBAGENT_FORK_CAPABILITY = `tool:${SUBAGENT_FORK_TOOL_NAME}` as const
+
+/** Permission capability required to inspect subagent run state via `subagent.status`. */
+export const SUBAGENT_STATUS_CAPABILITY = `tool:${SUBAGENT_STATUS_TOOL_NAME}` as const
+
+/** Permission capability required to cancel an active subagent run via `subagent.cancel`. */
+export const SUBAGENT_CANCEL_CAPABILITY = `tool:${SUBAGENT_CANCEL_TOOL_NAME}` as const
 const SUBAGENT_TOOL_TAGS: readonly string[] = Object.freeze(['subagent', 'delegation'])
 
 /**

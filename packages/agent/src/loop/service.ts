@@ -141,6 +141,7 @@ import {
   ToolErrorCode,
   type ToolExecutionResult,
   type ToolListFilter,
+  type ToolRegistryChangeListener,
 } from '../tools/types.ts'
 import { createDurableInbox, type DurableInbox, KeyedSerialLock } from './inbox.ts'
 import { TurnMachine } from './turn-machine.ts'
@@ -1076,6 +1077,16 @@ export class AgentService extends Service implements AgentServiceApi {
    */
   listToolDefinitions(filter?: ToolListFilter): readonly LlmToolDefinition[] {
     return this.toolRegistry.toLlmDefinitions(filter)
+  }
+
+  /**
+   * Subscribe to dynamic tool addition and removal notifications (including MCP atomic swaps).
+   *
+   * @param listener - Callback invoked whenever a tool enters or leaves the registry.
+   * @returns Idempotent {@link Disposable} detaching the listener.
+   */
+  onToolsChanged(listener: ToolRegistryChangeListener): Disposable {
+    return this.toolRegistry.onChange(listener)
   }
 
   /**

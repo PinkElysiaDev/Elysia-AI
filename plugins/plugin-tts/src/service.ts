@@ -25,7 +25,7 @@ import {
   type SecretRedactor,
   Service,
 } from '@elysia-ai/kernel'
-import type { CommandService } from '@elysia-ai/runtime'
+import type { CommandService, PermissionService } from '@elysia-ai/runtime'
 import { z } from 'zod'
 import { TtsDiskCache, type TtsDiskCacheStats } from './cache.ts'
 import {
@@ -104,15 +104,34 @@ const DISCONNECTED_EXECUTOR_STATES: ReadonlySet<AudioExecutorStateEventSeam['sta
 ])
 const CONFIG_SERVICE_KEY = 'config'
 const COMMANDS_SERVICE_KEY = 'commands'
+const PERMISSIONS_SERVICE_KEY = 'permissions' as const
 const AGENT_SERVICE_KEY = 'agent'
 const WEBUI_SERVICE_KEY = 'webui'
 const WEBUI_RPC_NAMESPACE = 'tts'
 const WEBUI_ACCESS_OWNER = 'owner' as const
 const WEBUI_ACCESS_OBSERVER = 'observer' as const
 const TTS_SPEAK_CAPABILITY = 'tts.speak'
+const TTS_COMMAND_SPEAK_CAPABILITY = 'tts.command.speak'
+const TTS_PERMISSIONS_PLUGIN_NAME = 'plugin-tts:permissions' as const
+const TTS_PERMISSIONS_EFFECT_LABEL = 'plugin-tts:permissions'
+const MEMBER_DEFAULT_TIER = 'member' as const
+const ADMIN_DEFAULT_TIER = 'admin' as const
 const TTS_AGENT_TOOL_NAME = 'tts.speak'
 const TTS_COMMAND_NAME = 'tts speak'
 const TTS_COMMAND_ALIAS_ZH = '朗读'
+
+const TTS_CAPABILITY_SPECS = Object.freeze([
+  {
+    id: TTS_SPEAK_CAPABILITY,
+    description: 'Synthesize and speak short natural responses through TTS via Agent tool',
+    defaultTier: MEMBER_DEFAULT_TIER,
+  },
+  {
+    id: TTS_COMMAND_SPEAK_CAPABILITY,
+    description: 'Manually trigger TTS speech playback via /朗读 (/tts speak) chat command',
+    defaultTier: ADMIN_DEFAULT_TIER,
+  },
+] as const)
 const DEFAULT_PRIORITY = 0
 const MAX_SAMPLE_TEXT_LENGTH = 200
 
@@ -883,11 +902,37 @@ export class TtsService extends Service implements TtsServiceApi {
   }
 
   private registerOptionalIntegrations(): readonly Disposable[] {
+    this.mountPermissionsSubPlugin()
     return [
       ...this.registerOptionalCommand(),
       ...this.registerOptionalAgentTool(),
       ...this.registerOptionalWebuiRpcs(),
     ]
+  }
+
+  private mountPermissionsSubPlugin(): void {
+    this.serviceCtx.plugin(
+      definePlugin({
+        name: TTS_PERMISSIONS_PLUGIN_NAME,
+        inject: [PERMISSIONS_SERVICE_KEY] as const,
+        apply(subCtx: Context): void {
+          const permissions = subCtx.get(PERMISSIONS_SERVICE_KEY, true) as
+            | PermissionService
+            | undefined
+          if (typeof permissions?.registerCapability !== 'function') return
+          subCtx.effect(() => {
+            const disposables = TTS_CAPABILITY_SPECS.map((spec) =>
+              permissions.registerCapability(spec),
+            )
+            return () => {
+              for (const dispose of disposables.splice(0).reverse()) {
+                dispose()
+              }
+            }
+          }, TTS_PERMISSIONS_EFFECT_LABEL)
+        },
+      }),
+    )
   }
 
   private registerOptionalCommand(): readonly Disposable[] {
@@ -900,8 +945,8 @@ export class TtsService extends Service implements TtsServiceApi {
         aliases: [TTS_COMMAND_ALIAS_ZH],
         description: '使用当前激活的 TTS 通道朗读指定文本',
         args: SpeakCommandArgsSchema,
-        defaultTier: 'admin',
-        requiredCapabilities: [TTS_SPEAK_CAPABILITY],
+        defaultTier: ADMIN_DEFAULT_TIER,
+        requiredCapabilities: [TTS_COMMAND_SPEAK_CAPABILITY],
         handler: async (invocation) => {
           if (invocation.signal.aborted) {
             return { utteranceId: '', queuedSentences: 0 }

@@ -28,10 +28,15 @@ export {
 } from './addons/audio-addon.ts'
 export {
   createLive2dCommandsAddon,
+  LIVE2D_COMMAND_EXPRESS_CAPABILITY,
   LIVE2D_COMMANDS_ADDON_NAME,
   LIVE2D_EXPRESS_CAPABILITY,
   LIVE2D_MANAGE_CAPABILITY,
 } from './addons/commands-addon.ts'
+export {
+  createLive2dPermissionsAddon,
+  LIVE2D_PERMISSIONS_ADDON_NAME,
+} from './addons/permissions-addon.ts'
 export {
   createLive2dWebuiAddon,
   LIVE2D_WEBUI_ADDON_NAME,

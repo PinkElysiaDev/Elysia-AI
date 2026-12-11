@@ -20,6 +20,7 @@ import {
 import { createLive2dAgentAddon } from './addons/agent-addon.ts'
 import { createLive2dAudioAddon } from './addons/audio-addon.ts'
 import { createLive2dCommandsAddon } from './addons/commands-addon.ts'
+import { createLive2dPermissionsAddon } from './addons/permissions-addon.ts'
 import { createLive2dWebuiAddon } from './addons/webui-addon.ts'
 import {
   createLive2dError,
@@ -764,6 +765,7 @@ export class Live2dService extends Service implements Live2dServiceApi {
         now: this.runtimeOptions.now,
       }),
     )
+    this.serviceCtx.plugin(createLive2dPermissionsAddon())
     this.serviceCtx.plugin(createLive2dCommandsAddon())
     this.serviceCtx.plugin(createLive2dAgentAddon())
     this.serviceCtx.plugin(createLive2dWebuiAddon())

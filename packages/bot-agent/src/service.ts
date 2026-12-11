@@ -23,11 +23,17 @@ import {
   type MemoryService,
   type PrincipalRef,
   SKILL_READ_CAPABILITY,
+  SUBAGENT_CANCEL_CAPABILITY,
+  SUBAGENT_FORK_CAPABILITY,
+  SUBAGENT_SPAWN_CAPABILITY,
+  SUBAGENT_STATUS_CAPABILITY,
   type StepResult,
+  type ToolEntryMetadata,
   ToolErrorCode,
   type ToolExecutionContext,
   ToolGuardAction,
   type ToolPreExecuteDecision,
+  type ToolRegistryChangeEvent,
   toMemoryPromptSlotItems,
 } from '@elysia-ai/agent'
 import {
@@ -147,6 +153,37 @@ const FUSION_DEFAULT_I18N_DICTS: Readonly<Record<string, Readonly<Record<string,
 const BLOCKED_LEVEL_ID = 'blocked'
 const HTTP_STATUS_SERVICE_UNAVAILABLE = 503
 const NICKNAME_SEPARATOR_PATTERN = /^[\s,，:：]+/
+const MCP_TOOL_NAME_PREFIX = 'mcp__'
+const MCP_SERVER_CAPABILITY_PREFIX = 'mcp:'
+const TOOL_CAPABILITY_PREFIX = 'tool:'
+
+const BUILTIN_AGENT_CAPABILITIES = Object.freeze([
+  {
+    id: SKILL_READ_CAPABILITY,
+    description: 'Read SKILL.md operating manuals via skill.read',
+    defaultTier: DefaultTier.GUEST,
+  },
+  {
+    id: SUBAGENT_SPAWN_CAPABILITY,
+    description: 'Spawn an isolated child subagent run with monotonically narrowed tools',
+    defaultTier: DefaultTier.MEMBER,
+  },
+  {
+    id: SUBAGENT_FORK_CAPABILITY,
+    description: 'Fork a child subagent seeded from the parent completed-turn prefix',
+    defaultTier: DefaultTier.MEMBER,
+  },
+  {
+    id: SUBAGENT_STATUS_CAPABILITY,
+    description: 'Inspect running or completed child subagent execution status',
+    defaultTier: DefaultTier.MEMBER,
+  },
+  {
+    id: SUBAGENT_CANCEL_CAPABILITY,
+    description: 'Cancel an active child subagent execution',
+    defaultTier: DefaultTier.MEMBER,
+  },
+] as const)
 
 const MEDIA_ELEMENT_TYPES: ReadonlySet<ElementType> = new Set([
   ElementType.IMAGE,
@@ -643,11 +680,8 @@ export class BotAgentFusionService extends Service implements BotAgentFusionApi 
     const disposers: Disposable[] = []
     if (typeof this.serviceCtx.permissions.registerCapability === 'function') {
       disposers.push(
-        this.serviceCtx.permissions.registerCapability({
-          id: SKILL_READ_CAPABILITY,
-          description: 'Read SKILL.md operating manuals via skill.read',
-          defaultTier: DefaultTier.GUEST,
-        }),
+        ...this.registerBuiltinAgentCapabilities(),
+        this.mountDynamicMcpCapabilityMirror(),
       )
     }
     disposers.push(
@@ -684,6 +718,90 @@ export class BotAgentFusionService extends Service implements BotAgentFusionApi 
       for (const dispose of disposers.splice(0).reverse()) {
         dispose()
       }
+    }
+  }
+
+  private registerBuiltinAgentCapabilities(): readonly Disposable[] {
+    return BUILTIN_AGENT_CAPABILITIES.map((spec) =>
+      this.serviceCtx.permissions.registerCapability(spec),
+    )
+  }
+
+  private mountDynamicMcpCapabilityMirror(): Disposable {
+    const serverRefCounts = new Map<string, { count: number; dispose: Disposable }>()
+    const toolDisposers = new Map<string, { serverCapability: string; dispose: Disposable }>()
+
+    const registerMcpToolCapabilities = (metadata: ToolEntryMetadata): void => {
+      if (!metadata.name.startsWith(MCP_TOOL_NAME_PREFIX) || toolDisposers.has(metadata.name)) {
+        return
+      }
+      const serverCapability = metadata.requiredCapabilities.find((cap) =>
+        cap.startsWith(MCP_SERVER_CAPABILITY_PREFIX),
+      )
+      const toolCapability = metadata.requiredCapabilities.find((cap) =>
+        cap.startsWith(TOOL_CAPABILITY_PREFIX),
+      )
+      if (serverCapability === undefined || toolCapability === undefined) return
+
+      const existingServer = serverRefCounts.get(serverCapability)
+      if (existingServer !== undefined) {
+        existingServer.count += 1
+      } else {
+        const disposeServerCap = this.serviceCtx.permissions.registerCapability({
+          id: serverCapability,
+          description: `Invoke MCP tools provided by server "${serverCapability.slice(MCP_SERVER_CAPABILITY_PREFIX.length)}"`,
+          defaultTier: DefaultTier.ADMIN,
+        })
+        serverRefCounts.set(serverCapability, { count: 1, dispose: disposeServerCap })
+      }
+
+      const disposeToolCap = this.serviceCtx.permissions.registerCapability({
+        id: toolCapability,
+        description: metadata.description,
+        defaultTier: DefaultTier.ADMIN,
+        inherits: [serverCapability],
+      })
+      toolDisposers.set(metadata.name, { serverCapability, dispose: disposeToolCap })
+    }
+
+    const unregisterMcpToolCapabilities = (toolName: string): void => {
+      const record = toolDisposers.get(toolName)
+      if (record === undefined) return
+      toolDisposers.delete(toolName)
+      record.dispose()
+
+      const serverEntry = serverRefCounts.get(record.serverCapability)
+      if (serverEntry === undefined) return
+      serverEntry.count -= 1
+      if (serverEntry.count <= 0) {
+        serverRefCounts.delete(record.serverCapability)
+        serverEntry.dispose()
+      }
+    }
+
+    for (const toolMetadata of this.serviceCtx.agent.listTools({ includeDeferred: true })) {
+      registerMcpToolCapabilities(toolMetadata)
+    }
+
+    const detachRegistryListener = this.serviceCtx.agent.onToolsChanged?.(
+      (event: ToolRegistryChangeEvent) => {
+        if (event.kind === 'added') {
+          registerMcpToolCapabilities(event.metadata)
+        } else {
+          unregisterMcpToolCapabilities(event.metadata.name)
+        }
+      },
+    )
+
+    return () => {
+      detachRegistryListener?.()
+      for (const toolName of [...toolDisposers.keys()]) {
+        unregisterMcpToolCapabilities(toolName)
+      }
+      for (const serverEntry of serverRefCounts.values()) {
+        serverEntry.dispose()
+      }
+      serverRefCounts.clear()
     }
   }
 

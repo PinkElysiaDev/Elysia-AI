@@ -196,6 +196,8 @@ export interface PermissionServiceOptions {
 export interface PermissionService extends Service {
   /** Register a semantic capability point (validates acyclicity; unregisters on dispose). */
   registerCapability(spec: CapabilitySpec): Disposable
+  /** Return a readonly snapshot of all currently registered capability specifications. */
+  listCapabilities(): readonly CapabilitySpec[]
   /** Evaluate whether `principal` is authorized for `capability` under `scope`. */
   check(
     principal: PermissionPrincipal,
@@ -488,6 +490,17 @@ function assertValidPolicyInput(input: PolicyMutationInput): void {
   }
 }
 
+function isSameCapabilityDefinition(
+  existing: CapabilitySpec,
+  incoming: CapabilitySpec,
+): boolean {
+  if (existing.defaultTier !== incoming.defaultTier) return false
+  const existingParents = existing.inherits ?? []
+  const incomingParents = incoming.inherits ?? []
+  if (existingParents.length !== incomingParents.length) return false
+  return existingParents.every((parent, index) => parent === incomingParents[index])
+}
+
 /**
  * Core L2 two-layer dynamic permission service (`ctx.permissions`), sole writer of
  * `permission_policies`.
@@ -571,6 +584,18 @@ export class PermissionServiceImpl extends Service implements PermissionService 
 
     const disposeEffect = this.ctx.effect(() => {
       const previous = this.capabilities.get(normalized.id)
+      if (previous !== undefined && !isSameCapabilityDefinition(previous, normalized)) {
+        this.ctx.logger(PERMISSIONS_LOGGER_SCOPE).warn(
+          {
+            capabilityId: normalized.id,
+            previousTier: previous.defaultTier,
+            nextTier: normalized.defaultTier,
+            previousInherits: previous.inherits ?? [],
+            nextInherits: normalized.inherits ?? [],
+          },
+          `capability "${normalized.id}" overwritten with conflicting tier or inheritance`,
+        )
+      }
       this.capabilities.set(normalized.id, normalized)
 
       const expansion = expandCapabilitiesSafely(normalized.id, (cap) => this.resolveParents(cap))
@@ -598,6 +623,11 @@ export class PermissionServiceImpl extends Service implements PermissionService 
     return () => {
       disposeEffect()
     }
+  }
+
+  /** @inheritdoc */
+  listCapabilities(): readonly CapabilitySpec[] {
+    return Object.freeze([...this.capabilities.values()])
   }
 
   /** @inheritdoc */

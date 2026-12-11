@@ -15,6 +15,11 @@ import {
   ContentBlockType,
   FinishReason,
   MEMORY_EXTRACTION_CURSOR_EVENT_TYPE,
+  SUBAGENT_CANCEL_CAPABILITY,
+  SUBAGENT_FORK_CAPABILITY,
+  SUBAGENT_SPAWN_CAPABILITY,
+  SUBAGENT_SPAWN_TOOL_NAME,
+  SUBAGENT_STATUS_CAPABILITY,
   ToolApprovalPolicy,
   ToolErrorCode,
   ToolRiskLevel,
@@ -33,6 +38,13 @@ import {
   RootChildGroup,
   VALUE_REDACTED_MARKER,
 } from '@elysia-ai/kernel'
+import {
+  createLive2dPermissionsAddon,
+  LIVE2D_COMMAND_EXPRESS_CAPABILITY,
+  LIVE2D_EXPRESS_CAPABILITY,
+  LIVE2D_MANAGE_CAPABILITY,
+  LIVE2D_READ_CAPABILITY,
+} from '@elysia-ai/plugin-live2d'
 import {
   LiveStudioService,
   OVERLAY_CLIENT_SCRIPT_PATH,
@@ -918,5 +930,90 @@ describe('Production Assembly End-to-End Verification Suite', () => {
       "script-src 'self'",
     )
     expect(await overlayHtmlRes.text()).toContain(OVERLAY_CLIENT_SCRIPT_PATH)
+  })
+
+  it('registers all subagent, dynamic MCP, and Live2D capabilities and executes subagent.spawn for members under BotAgentFusionService', async () => {
+    const mockLlm = createMockLlmProvider()
+    mockLlm.enqueueTurn({
+      text: 'child subagent completed',
+      finishReason: FinishReason.STOP,
+    })
+
+    const worker = await bootProductionWorker(await createProductionWorkspace(), {
+      mockLlm,
+      mountExtraBusiness: async (kernel) => {
+        await Promise.resolve(kernel.mountRootChild(RootChildGroup.BUSINESS, toolsCorePlugin, {}))
+        await Promise.resolve(
+          kernel.mountRootChild(RootChildGroup.BUSINESS, createLive2dPermissionsAddon(), {}),
+        )
+      },
+    })
+
+    const permissions = worker.runtime.permissions
+    const agent = worker.runtime.agent
+    expect(permissions).toBeDefined()
+    expect(agent).toBeDefined()
+    if (permissions === undefined || agent === undefined) {
+      throw new Error('Expected permissions and agent services mounted')
+    }
+
+    // 1. Universal invariant: every registered tool's requiredCapabilities must exist in ctx.permissions.
+    const registeredCapIds = new Set(permissions.listCapabilities().map((cap) => cap.id))
+    for (const tool of agent.listTools({ includeDeferred: true })) {
+      for (const requiredCap of tool.requiredCapabilities) {
+        expect(registeredCapIds.has(requiredCap), `missing capability ${requiredCap} for ${tool.name}`).toBe(
+          true,
+        )
+      }
+    }
+    expect(registeredCapIds.has(SUBAGENT_SPAWN_CAPABILITY)).toBe(true)
+    expect(registeredCapIds.has(SUBAGENT_FORK_CAPABILITY)).toBe(true)
+    expect(registeredCapIds.has(SUBAGENT_STATUS_CAPABILITY)).toBe(true)
+    expect(registeredCapIds.has(SUBAGENT_CANCEL_CAPABILITY)).toBe(true)
+    expect(registeredCapIds.has(LIVE2D_READ_CAPABILITY)).toBe(true)
+    expect(registeredCapIds.has(LIVE2D_EXPRESS_CAPABILITY)).toBe(true)
+    expect(registeredCapIds.has(LIVE2D_COMMAND_EXPRESS_CAPABILITY)).toBe(true)
+    expect(registeredCapIds.has(LIVE2D_MANAGE_CAPABILITY)).toBe(true)
+
+    // 2. Real member principal can execute subagent.spawn through BotAgentFusionService fail-closed guard.
+    const member = await createMemberIdentity(worker.runtime, 'subagent-member-1', 'MemberAlice')
+    const session = await agent.createSession({
+      conversationKey: 'mock:ch-subagent',
+      platform: 'mock',
+      botId: 'mock-bot',
+      channelId: 'ch-subagent',
+      userId: member.id,
+    })
+    const spawnItem = await agent.executeTool(
+      {
+        toolCallId: 'call-subagent-spawn-1',
+        toolName: SUBAGENT_SPAWN_TOOL_NAME,
+        rawInput: { prompt: 'say hello from isolated subagent', maxSteps: 2 },
+      },
+      {
+        sessionId: session.id,
+        turnId: 'turn-subagent-1',
+        stepId: 'step-subagent-1',
+        principal: {
+          userId: member.id,
+          displayName: 'MemberAlice',
+          role: 'member',
+          isAdmin: false,
+          platform: 'mock',
+          platformUid: 'subagent-member-1',
+          channelId: 'ch-subagent',
+        },
+        signal: new AbortController().signal,
+      },
+    )
+    expect(spawnItem.result.ok).toBe(true)
+
+    // 3. Verify default tiers: subagent.*, live2d:read, live2d:express are member; live2d:command.express/manage are admin.
+    const capMap = new Map(permissions.listCapabilities().map((cap) => [cap.id, cap]))
+    expect(capMap.get(SUBAGENT_SPAWN_CAPABILITY)?.defaultTier).toBe('member')
+    expect(capMap.get(LIVE2D_READ_CAPABILITY)?.defaultTier).toBe('member')
+    expect(capMap.get(LIVE2D_EXPRESS_CAPABILITY)?.defaultTier).toBe('member')
+    expect(capMap.get(LIVE2D_COMMAND_EXPRESS_CAPABILITY)?.defaultTier).toBe('admin')
+    expect(capMap.get(LIVE2D_MANAGE_CAPABILITY)?.defaultTier).toBe('admin')
   })
 })
