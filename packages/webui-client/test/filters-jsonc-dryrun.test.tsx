@@ -216,6 +216,9 @@ describe('FiltersPage persisted channel_rules CRUD (W2-H1)', () => {
     expect(await screen.findByText('plugin-tts')).toBeTruthy()
 
     fireEvent.click(screen.getByLabelText('删除规则 plugin-jukebox'))
+    expect(screen.getByTestId('studio-confirm-dialog')).toBeTruthy()
+    expect(deletedCalls).toHaveLength(0)
+    fireEvent.click(screen.getByTestId('studio-confirm-accept'))
     await waitFor(() => expect(deletedCalls).toHaveLength(1))
     expect(deletedCalls[0]).toEqual({
       scopeType: 'guild',
@@ -223,6 +226,61 @@ describe('FiltersPage persisted channel_rules CRUD (W2-H1)', () => {
       pluginId: 'plugin-jukebox',
     })
     await waitFor(() => expect(screen.queryByText('plugin-jukebox')).toBeNull())
+  })
+})
+
+describe('W2-N1 local regex safety guard calibration & 33-case ReDoS suite', () => {
+  it('permits anchored disjoint-separator email/semver patterns while blocking all 33 ReDoS & bypass patterns', () => {
+    expect(filterExplainLocal.validateLocalRegexSafety('^[\\w.-]+@[\\w.-]+\\.\\w+$')).toEqual({
+      isSafe: true,
+    })
+    expect(
+      filterExplainLocal.validateLocalRegexSafety('^[\\w.-]+@[\\w.-]+\\.[a-z]{2,10}$', 'i'),
+    ).toEqual({ isSafe: true })
+    expect(filterExplainLocal.validateLocalRegexSafety('^v?\\d+\\.\\d+$')).toEqual({
+      isSafe: true,
+    })
+
+    const blockedPatterns: readonly string[] = [
+      '(a+)+$',
+      '([a-zA-Z]+)*$',
+      '(a|aa)+$',
+      '(a|a?)+$',
+      '((a+)+)+b',
+      '(a*)*b',
+      '(.*a){20}',
+      '(\\w+\\s?)*$',
+      '^(\\w+\\s?)*\\w+$',
+      '^(([a-z])+.)+[A-Z]([a-z])+$',
+      '(a+){2,10}b',
+      '(a|b|ab)+$',
+      '(?:a+)+!',
+      '(?:\\d+)+x',
+      '(?:\\w+\\w+)+$',
+      '(?:\\s*\\w+)+$',
+      'a+a+b',
+      '\\w+\\w+!',
+      '\\d+\\d+!',
+      '.*.*x',
+      'a*a*a*b',
+      '[a-z]+[a-z]+!',
+      '^[\\w.-]+\\.[\\w.-]+$',
+      '^[\\w.-]+\\.\\w+\\.[\\w.-]+$',
+      '[\\w.-]+\\.\\w+!',
+      '(?=a+)a+',
+      '(?!a)a+',
+      '(?<=a)b',
+      '(?<!a)b',
+      '(a)\\1+',
+      'a{1,1001}',
+      '(((((((((((((((((a)))))))))))))))))',
+      'a'.repeat(257),
+    ]
+    expect(blockedPatterns).toHaveLength(33)
+    for (const pattern of blockedPatterns) {
+      const verdict = filterExplainLocal.validateLocalRegexSafety(pattern)
+      expect(verdict.isSafe, `expected ReDoS/unsafe pattern blocked: ${pattern}`).toBe(false)
+    }
   })
 })
 

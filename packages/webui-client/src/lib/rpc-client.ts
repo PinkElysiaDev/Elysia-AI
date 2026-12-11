@@ -8,6 +8,7 @@ import type {
   RpcResponse,
 } from '@elysia-ai/webui/contracts'
 
+const HTTP_STATUS_BAD_REQUEST = 400
 const HTTP_STATUS_UNAUTHORIZED = 401
 const HTTP_STATUS_FORBIDDEN = 403
 const HTTP_STATUS_CONFLICT = 409
@@ -274,6 +275,14 @@ async function executeJsonRequest<TResult>(
   return parsed as TResult
 }
 
+function resolveStatusFromEnvelopeCode(code: string): number {
+  if (code === ERROR_CODE_UNAUTHORIZED) return HTTP_STATUS_UNAUTHORIZED
+  if (code === ERROR_CODE_FORBIDDEN) return HTTP_STATUS_FORBIDDEN
+  if (code === ERROR_CODE_CONFIG_CONFLICT) return HTTP_STATUS_CONFLICT
+  if (code === ERROR_CODE_SERVICE_UNAVAILABLE) return HTTP_STATUS_SERVICE_UNAVAILABLE
+  return HTTP_STATUS_BAD_REQUEST
+}
+
 async function invokeBuiltinRpc<TKey extends BuiltinRpcKey>(
   fetchImpl: typeof fetch,
   prefix: string,
@@ -289,7 +298,8 @@ async function invokeBuiltinRpc<TKey extends BuiltinRpcKey>(
     signal,
   )
   if (!envelope.ok) {
-    throw extractRpcError(HTTP_STATUS_SERVICE_UNAVAILABLE, envelope, envelope.error.message)
+    const inferredStatus = resolveStatusFromEnvelopeCode(envelope.error.code)
+    throw extractRpcError(inferredStatus, envelope, envelope.error.message)
   }
   return envelope.result
 }

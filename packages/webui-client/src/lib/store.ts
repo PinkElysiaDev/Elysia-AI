@@ -110,6 +110,8 @@ export interface StudioStoreState {
   readonly isCommandPaletteOpen: boolean
   readonly isInspectorOpen: boolean
   readonly inspectorRecord: StudioInspectorRecord | null
+  readonly hasUnsavedDraft: boolean
+  readonly unsavedDraftLabel: string | null
 
   // --- Actions ---
   readonly setWsConnectionState: (patch: {
@@ -136,6 +138,7 @@ export interface StudioStoreState {
   readonly setCommandPaletteOpen: (isOpen: boolean) => void
   readonly openInspector: (record: StudioInspectorRecord) => void
   readonly toggleInspector: () => void
+  readonly setUnsavedDraft: (isDirty: boolean, label?: string | null) => void
 }
 
 function readStoredTheme(): StudioTheme {
@@ -361,6 +364,8 @@ function buildUiSlice(set: StoreSetter) {
     isCommandPaletteOpen: false,
     isInspectorOpen: false,
     inspectorRecord: null as StudioInspectorRecord | null,
+    hasUnsavedDraft: false,
+    unsavedDraftLabel: null as string | null,
     setActivePage: (activePage: StudioPage) => set({ activePage }),
     toggleTheme: () =>
       set((state) => {
@@ -378,6 +383,11 @@ function buildUiSlice(set: StoreSetter) {
     openInspector: (inspectorRecord: StudioInspectorRecord) =>
       set({ isInspectorOpen: true, inspectorRecord }),
     toggleInspector: () => set((state) => ({ isInspectorOpen: !state.isInspectorOpen })),
+    setUnsavedDraft: (hasUnsavedDraft: boolean, label?: string | null) =>
+      set({
+        hasUnsavedDraft,
+        unsavedDraftLabel: hasUnsavedDraft ? (label ?? '当前表单') : null,
+      }),
   }
 }
 

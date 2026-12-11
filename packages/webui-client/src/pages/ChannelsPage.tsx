@@ -8,6 +8,7 @@ import type {
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { AlertTriangle, Bot, Network, Radio, RefreshCw, Save } from 'lucide-react'
 import { type JSX, useEffect, useState } from 'react'
+import { ConfirmDialog } from '../components/ConfirmDialog.tsx'
 import {
   type ControlPlaneRpcClient,
   isServiceUnavailableError,
@@ -350,6 +351,12 @@ function ChannelsRoutingSection(props: {
 }): JSX.Element {
   const [platformFilter, setPlatformFilter] = useState('')
   const [modeFilter, setModeFilter] = useState<ControlPlaneChannelRoutingMode | ''>('')
+  const [pendingRoutingChange, setPendingRoutingChange] = useState<{
+    readonly platform: string
+    readonly channelId: string
+    readonly routingMode: ControlPlaneChannelRoutingMode
+    readonly primaryBotId: string | null
+  } | null>(null)
   const { channelsQuery, updateRoutingMutation, feedback } = useChannelsRoutingData(
     props.rpcClient,
     platformFilter,
@@ -407,7 +414,7 @@ function ChannelsRoutingSection(props: {
                   isReadOnly={props.isReadOnly}
                   isSaving={savingChannelKey === rowKey}
                   onSave={(routingMode, primaryBotId) =>
-                    updateRoutingMutation.mutate({
+                    setPendingRoutingChange({
                       platform: channel.platform,
                       channelId: channel.channelId,
                       routingMode,
@@ -420,6 +427,30 @@ function ChannelsRoutingSection(props: {
           )}
         </div>
       )}
+      <ConfirmDialog
+        isOpen={pendingRoutingChange !== null}
+        title="确认更新频道路由模式"
+        description={
+          pendingRoutingChange !== null
+            ? `确定要将频道 ${pendingRoutingChange.platform}/${pendingRoutingChange.channelId} 的路由模式修改为「${pendingRoutingChange.routingMode}」${
+                pendingRoutingChange.primaryBotId
+                  ? `（主 Bot：${pendingRoutingChange.primaryBotId}）`
+                  : ''
+              }吗？该变更将立即影响线上消息分发。`
+            : ''
+        }
+        confirmLabel="确认应用"
+        tone="primary"
+        isPending={updateRoutingMutation.isPending}
+        onCancel={() => setPendingRoutingChange(null)}
+        onConfirm={() => {
+          if (pendingRoutingChange !== null) {
+            const payload = pendingRoutingChange
+            setPendingRoutingChange(null)
+            updateRoutingMutation.mutate(payload)
+          }
+        }}
+      />
     </section>
   )
 }

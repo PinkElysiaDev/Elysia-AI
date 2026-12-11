@@ -751,6 +751,9 @@ describe('PermissionsPage & ChannelsPage real control-plane RPC integration', ()
     })
 
     fireEvent.click(screen.getByLabelText('撤销策略 pol-deny-2'))
+    expect(screen.getByTestId('studio-confirm-dialog')).toBeTruthy()
+    expect(deletedPolicyIds).toEqual([])
+    fireEvent.click(screen.getByTestId('studio-confirm-accept'))
     await waitFor(() => expect(deletedPolicyIds).toEqual(['pol-deny-2']))
 
     // Verify 503 degradation for ctx.permissions leaves sparse levels editable.
@@ -875,6 +878,9 @@ describe('PermissionsPage & ChannelsPage real control-plane RPC integration', ()
       target: { value: 'bot_alpha' },
     })
     fireEvent.click(screen.getByText('应用路由'))
+    expect(screen.getByTestId('studio-confirm-dialog')).toBeTruthy()
+    expect(routingUpdates).toHaveLength(0)
+    fireEvent.click(screen.getByTestId('studio-confirm-accept'))
 
     await waitFor(() => expect(routingUpdates).toHaveLength(1))
     expect(routingUpdates[0]).toEqual({
@@ -990,20 +996,23 @@ describe('ChatPage approval countdown and action button feedback', () => {
 
   it('streams volatile agent.turnDelta chunks, parses nested AgentEventRecord payloads, and deduplicates once persisted', async () => {
     const store = createStudioStore()
-    let socket: FakeWebSocket | null = null
+    const sockets: FakeWebSocket[] = []
     const wsClient = createControlPlaneWsClient({
       store,
       volatileTopics: ['agent.turnDelta'],
       socketFactory: () => {
-        socket = new FakeWebSocket()
-        return socket
+        const instance = new FakeWebSocket()
+        sockets.push(instance)
+        return instance
       },
     })
     wsClient.connect()
-    socket?.emitOpen()
+    const activeSocket = sockets[0]
+    expect(activeSocket).toBeDefined()
+    activeSocket?.emitOpen()
 
     // 1. Stream thinking_delta + text_delta + tool_use block_start over volatile agent.turnDelta
-    socket?.emitServerFrame({
+    activeSocket?.emitServerFrame({
       type: 'volatile',
       ts: 1000,
       topic: 'agent.turnDelta',
@@ -1014,7 +1023,7 @@ describe('ChatPage approval countdown and action button feedback', () => {
         chunk: { type: 'thinking_delta', index: 0, thinking: 'Analyzing ' },
       },
     })
-    socket?.emitServerFrame({
+    activeSocket?.emitServerFrame({
       type: 'volatile',
       ts: 1001,
       topic: 'agent.turnDelta',
@@ -1025,7 +1034,7 @@ describe('ChatPage approval countdown and action button feedback', () => {
         chunk: { type: 'thinking_delta', index: 0, thinking: 'request' },
       },
     })
-    socket?.emitServerFrame({
+    activeSocket?.emitServerFrame({
       type: 'volatile',
       ts: 1002,
       topic: 'agent.turnDelta',
@@ -1036,7 +1045,7 @@ describe('ChatPage approval countdown and action button feedback', () => {
         chunk: { type: 'text_delta', index: 1, text: 'Hello ' },
       },
     })
-    socket?.emitServerFrame({
+    activeSocket?.emitServerFrame({
       type: 'volatile',
       ts: 1003,
       topic: 'agent.turnDelta',
@@ -1047,7 +1056,7 @@ describe('ChatPage approval countdown and action button feedback', () => {
         chunk: { type: 'text_delta', index: 1, text: 'Elysia!' },
       },
     })
-    socket?.emitServerFrame({
+    activeSocket?.emitServerFrame({
       type: 'volatile',
       ts: 1004,
       topic: 'agent.turnDelta',
@@ -1123,7 +1132,7 @@ describe('ChatPage approval countdown and action button feedback', () => {
     expect(screen.getByTestId('agent-streaming-draft-turn-42').textContent).toContain('core.time')
 
     // 3. Emit real nested AgentEventRecord on agent.stream -> parses nested payload.content & clears draft
-    socket?.emitServerFrame({
+    activeSocket?.emitServerFrame({
       type: 'event',
       seq: 10,
       ts: 1010,

@@ -7,7 +7,8 @@ import type {
 } from '@elysia-ai/webui/contracts'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { AlertTriangle, CheckCircle2, Plus, RefreshCw, Trash2 } from 'lucide-react'
-import { type JSX, useCallback, useMemo, useState } from 'react'
+import { type JSX, useCallback, useEffect, useMemo, useState } from 'react'
+import { ConfirmDialog } from '../components/ConfirmDialog.tsx'
 import { DryRunPanel } from '../components/DryRunPanel.tsx'
 import { RuleBuilder } from '../components/RuleBuilder.tsx'
 import {
@@ -20,6 +21,8 @@ import {
   isServiceUnavailableError,
   RpcClientError,
 } from '../lib/rpc-client.ts'
+import { resolveScopeIdPlaceholder, validateScopeIdInput } from '../lib/scope-id.ts'
+import { useStudioStore } from '../lib/store.ts'
 
 const CHANNEL_RULES_QUERY_KEY = ['webui', 'filters', 'channelRules'] as const
 const GLOBAL_SCOPE_ID = '*'
@@ -118,11 +121,9 @@ function validateAndBuildSavePayload(
       errorMessage: '请填写非空的作用域 ID (scopeId) 与插件条目 ID (pluginId) 后再保存规则。',
     }
   }
-  if (meta.scopeType === 'global' && trimmedScopeId !== GLOBAL_SCOPE_ID) {
-    return {
-      ok: false,
-      errorMessage: `全局作用域 (global) 的作用域 ID 必须为 "${GLOBAL_SCOPE_ID}"。`,
-    }
+  const scopeError = validateScopeIdInput(meta.scopeType, trimmedScopeId)
+  if (scopeError !== null) {
+    return { ok: false, errorMessage: scopeError }
   }
   return {
     ok: true,
@@ -373,7 +374,7 @@ function ChannelRuleMetaForm(props: {
           label="作用域 ID (scopeId)"
           ariaLabel="作用域 ID"
           value={meta.scopeId}
-          placeholder="例如 * / onebot / 10086 / group:10086"
+          placeholder={resolveScopeIdPlaceholder(meta.scopeType)}
           isReadOnly={isReadOnly}
           onChange={(scopeId) => onChangeMeta((prev) => ({ ...prev, scopeId }))}
         />
@@ -512,14 +513,26 @@ function useFiltersPageController(rpcClient: ControlPlaneRpcClient) {
   const [editorTree, setEditorTree] = useState<FilterEditorGroupNode>(() =>
     hydrateEditorTree(INITIAL_SAMPLE_AST),
   )
+  const [isRuleDirty, setIsRuleDirty] = useState(false)
   const [explainTree, setExplainTree] = useState<FilterExplainNode | null>(null)
   const [feedback, setFeedback] = useState<RuleFeedbackBannerState | null>(null)
+  const [pendingDeleteRule, setPendingDeleteRule] = useState<ControlPlaneChannelRule | null>(null)
+
+  useEffect(() => {
+    useStudioStore.getState().setUnsavedDraft(isRuleDirty, isRuleDirty ? '过滤器规则' : null)
+    return () => {
+      useStudioStore.getState().setUnsavedDraft(false)
+    }
+  }, [isRuleDirty])
 
   const { rulesQuery, saveMutation, deleteMutation } = useChannelRulePersistence(
     rpcClient,
     selectedRuleId,
     setSelectedRuleId,
-    setFeedback,
+    (nextFeedback) => {
+      if (nextFeedback?.kind === 'success') setIsRuleDirty(false)
+      setFeedback(nextFeedback)
+    },
   )
   const requestServerExplain = useServerExplainCallback(rpcClient)
   const currentValidAst = useMemo(() => {
@@ -527,10 +540,23 @@ function useFiltersPageController(rpcClient: ControlPlaneRpcClient) {
     return serialized.isValid ? serialized.ast : null
   }, [editorTree])
 
+  const handleMetaChange = (
+    updater: (prev: ChannelRuleDraftMeta) => ChannelRuleDraftMeta,
+  ): void => {
+    setRuleMeta(updater)
+    setIsRuleDirty(true)
+  }
+
+  const handleTreeChange = (nextTree: FilterEditorGroupNode): void => {
+    setEditorTree(nextTree)
+    setIsRuleDirty(true)
+  }
+
   const handleSelectRule = (rule: ControlPlaneChannelRule): void => {
     setSelectedRuleId(rule.id)
     setRuleMeta(toRuleDraftMeta(rule))
     setEditorTree(hydrateEditorTree(rule.filter))
+    setIsRuleDirty(false)
     setFeedback(null)
   }
 
@@ -538,6 +564,7 @@ function useFiltersPageController(rpcClient: ControlPlaneRpcClient) {
     setSelectedRuleId(null)
     setRuleMeta(NEW_RULE_DRAFT_META)
     setEditorTree(hydrateEditorTree(INITIAL_SAMPLE_AST))
+    setIsRuleDirty(false)
     setFeedback(null)
   }
 
@@ -551,15 +578,24 @@ function useFiltersPageController(rpcClient: ControlPlaneRpcClient) {
     saveMutation.mutate(validated.payload)
   }
 
+  const handleConfirmDelete = (): void => {
+    if (pendingDeleteRule === null) return
+    const target = pendingDeleteRule
+    setPendingDeleteRule(null)
+    deleteMutation.mutate(target)
+  }
+
   return {
     selectedRuleId,
     ruleMeta,
-    setRuleMeta,
+    handleMetaChange,
     editorTree,
-    setEditorTree,
+    handleTreeChange,
     explainTree,
     setExplainTree,
     feedback,
+    pendingDeleteRule,
+    setPendingDeleteRule,
     rulesQuery,
     saveMutation,
     deleteMutation,
@@ -568,6 +604,7 @@ function useFiltersPageController(rpcClient: ControlPlaneRpcClient) {
     handleSelectRule,
     handleCreateNewRule,
     handleSaveRule,
+    handleConfirmDelete,
   }
 }
 
@@ -594,19 +631,19 @@ export function FiltersPage(props: FiltersPageProps): JSX.Element {
         onRefresh={() => void controller.rulesQuery.refetch()}
         onCreateNew={controller.handleCreateNewRule}
         onSelectRule={controller.handleSelectRule}
-        onDeleteRule={(rule) => controller.deleteMutation.mutate(rule)}
+        onDeleteRule={(rule) => controller.setPendingDeleteRule(rule)}
       />
       <div className="p-6 xl:studio-hairline-r space-y-4">
         <ChannelRuleMetaForm
           meta={controller.ruleMeta}
           isReadOnly={isReadOnly}
           isSaving={controller.saveMutation.isPending}
-          onChangeMeta={controller.setRuleMeta}
+          onChangeMeta={controller.handleMetaChange}
         />
         <RuleFeedbackBanner feedback={controller.feedback} />
         <RuleBuilder
           tree={controller.editorTree}
-          onChange={controller.setEditorTree}
+          onChange={controller.handleTreeChange}
           explainTree={controller.explainTree}
           isReadOnly={isReadOnly}
           onSave={controller.handleSaveRule}
@@ -619,6 +656,20 @@ export function FiltersPage(props: FiltersPageProps): JSX.Element {
           requestServerExplain={controller.requestServerExplain}
         />
       </div>
+      <ConfirmDialog
+        isOpen={controller.pendingDeleteRule !== null}
+        title="确认删除动态频道规则"
+        description={
+          controller.pendingDeleteRule !== null
+            ? `确定要删除插件「${controller.pendingDeleteRule.pluginId}」在作用域 ${controller.pendingDeleteRule.scopeType}:${controller.pendingDeleteRule.scopeId} 下的动态规则吗？`
+            : ''
+        }
+        confirmLabel="确认删除"
+        tone="danger"
+        isPending={controller.deleteMutation.isPending}
+        onCancel={() => controller.setPendingDeleteRule(null)}
+        onConfirm={controller.handleConfirmDelete}
+      />
     </div>
   )
 }

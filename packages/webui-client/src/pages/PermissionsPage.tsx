@@ -10,12 +10,15 @@ import type {
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { AlertTriangle, Plus, RefreshCw, Save, ShieldCheck, Trash2 } from 'lucide-react'
 import { type JSX, useEffect, useRef, useState } from 'react'
+import { ConfirmDialog } from '../components/ConfirmDialog.tsx'
 import {
   type ControlPlaneRpcClient,
   isConfigConflictError,
   isServiceUnavailableError,
   STUDIO_QUERY_KEYS,
 } from '../lib/rpc-client.ts'
+import { resolveScopeIdPlaceholder, validateScopeIdInput } from '../lib/scope-id.ts'
+import { useStudioStore } from '../lib/store.ts'
 
 const POLICIES_FETCH_LIMIT = 100
 const DEFAULT_NEW_LEVEL_RANK_STEP = 10
@@ -240,6 +243,13 @@ function useSparseLevelsController(rpcClient: ControlPlaneRpcClient) {
     setRows(toDraftLevelRows(levelsQuery.data.levels, seedRef.current))
   }, [levelsQuery.data, isDirty])
 
+  useEffect(() => {
+    useStudioStore.getState().setUnsavedDraft(isDirty, isDirty ? '权限等级表' : null)
+    return () => {
+      useStudioStore.getState().setUnsavedDraft(false)
+    }
+  }, [isDirty])
+
   const saveMutation = useMutation({
     mutationFn: (levels: readonly ControlPlanePermissionLevel[]) =>
       rpcClient.call('permissions/saveLevels', {
@@ -353,6 +363,7 @@ function SparseLevelsSection(props: {
   readonly isReadOnly: boolean
 }): JSX.Element {
   const ctrl = useSparseLevelsController(props.rpcClient)
+  const [pendingRemoveRow, setPendingRemoveRow] = useState<DraftLevelRow | null>(null)
   return (
     <section className="px-6 py-4 space-y-3" data-testid="permissions-levels-section">
       <SparseLevelsHeader
@@ -393,11 +404,29 @@ function SparseLevelsSection(props: {
               row={row}
               isReadOnly={props.isReadOnly}
               onChange={(patch) => ctrl.updateRow(row.rowKey, patch)}
-              onRemove={() => ctrl.removeRow(row.rowKey)}
+              onRemove={() => setPendingRemoveRow(row)}
             />
           ))
         )}
       </div>
+      <ConfirmDialog
+        isOpen={pendingRemoveRow !== null}
+        title="确认删除权限等级行"
+        description={
+          pendingRemoveRow !== null
+            ? `确定要从草稿中移除权限等级「${pendingRemoveRow.id || '未命名'}」（rank=${pendingRemoveRow.rankText}）吗？点击「保存等级表」后将生效。`
+            : ''
+        }
+        confirmLabel="确认移除"
+        tone="danger"
+        onCancel={() => setPendingRemoveRow(null)}
+        onConfirm={() => {
+          if (pendingRemoveRow !== null) {
+            ctrl.removeRow(pendingRemoveRow.rowKey)
+            setPendingRemoveRow(null)
+          }
+        }}
+      />
     </section>
   )
 }
@@ -413,6 +442,10 @@ function validatePolicyDraftForm(
   const priority = Number(form.priorityText.trim() || '0')
   if (subjectId.length === 0 || scopeId.length === 0 || capability.length === 0) {
     return { isValid: false, message: '主体 ID、作用域 ID 与能力标识均不能为空。' }
+  }
+  const scopeError = validateScopeIdInput(form.scopeType, scopeId)
+  if (scopeError !== null) {
+    return { isValid: false, message: scopeError }
   }
   if (!Number.isInteger(priority)) {
     return { isValid: false, message: '策略优先级必须为整数。' }
@@ -487,7 +520,7 @@ function PolicySubjectScopeFields(props: {
       <input
         type="text"
         aria-label="策略作用域 ID"
-        placeholder="作用域 ID（如 * / guild_1）"
+        placeholder={resolveScopeIdPlaceholder(form.scopeType)}
         value={form.scopeType === 'global' ? '*' : form.scopeId}
         disabled={form.scopeType === 'global'}
         onChange={(event) => onPatch({ scopeId: event.target.value })}
@@ -761,12 +794,15 @@ function PoliciesMatrixSection(props: {
 }): JSX.Element {
   const [subjectTypeFilter, setSubjectTypeFilter] = useState<ControlPlanePolicySubjectType | ''>('')
   const [capabilityFilter, setCapabilityFilter] = useState('')
+  const [pendingDeletePolicy, setPendingDeletePolicy] =
+    useState<ControlPlanePermissionPolicy | null>(null)
   const { policiesQuery, upsertMutation, deleteMutation, mutationError } = usePoliciesMatrixData(
     props.rpcClient,
     subjectTypeFilter,
     capabilityFilter,
   )
   const isServiceOffline = isServiceUnavailableError(policiesQuery.error)
+  const policies = policiesQuery.data?.items ?? []
 
   return (
     <section className="px-6 py-4 space-y-3" data-testid="permissions-policies-section">
@@ -807,14 +843,37 @@ function PoliciesMatrixSection(props: {
           )}
           <div className="border border-[var(--studio-hairline)] rounded bg-[var(--studio-surface)]">
             <PolicyMatrixRows
-              policies={policiesQuery.data?.items ?? []}
+              policies={policies}
               isReadOnly={props.isReadOnly}
               deletingPolicyId={
                 deleteMutation.isPending ? (deleteMutation.variables ?? null) : null
               }
-              onDelete={(policyId) => deleteMutation.mutate(policyId)}
+              onDelete={(policyId) => {
+                const target = policies.find((policy) => policy.id === policyId) ?? null
+                setPendingDeletePolicy(target)
+              }}
             />
           </div>
+          <ConfirmDialog
+            isOpen={pendingDeletePolicy !== null}
+            title="确认撤销能力权限策略"
+            description={
+              pendingDeletePolicy !== null
+                ? `确定要撤销对 ${pendingDeletePolicy.subjectType}:${pendingDeletePolicy.subjectId} 的「${pendingDeletePolicy.capability}」(${pendingDeletePolicy.effect.toUpperCase()}) 策略吗？`
+                : ''
+            }
+            confirmLabel="确认撤销"
+            tone="danger"
+            isPending={deleteMutation.isPending}
+            onCancel={() => setPendingDeletePolicy(null)}
+            onConfirm={() => {
+              if (pendingDeletePolicy !== null) {
+                const id = pendingDeletePolicy.id
+                setPendingDeletePolicy(null)
+                deleteMutation.mutate(id)
+              }
+            }}
+          />
         </>
       )}
     </section>

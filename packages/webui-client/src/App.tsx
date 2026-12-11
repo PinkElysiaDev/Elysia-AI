@@ -13,6 +13,7 @@ import { KeyRound } from 'lucide-react'
 import { type JSX, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { useShallow } from 'zustand/react/shallow'
 import { CommandPalette, type CommandPaletteAction } from './components/CommandPalette.tsx'
+import { ConfirmDialog } from './components/ConfirmDialog.tsx'
 import { McpAppWorkspace } from './components/McpAppWorkspace.tsx'
 import { StudioPage, StudioShell } from './components/StudioShell.tsx'
 import {
@@ -525,6 +526,9 @@ function useShellUiSlice() {
       isInspectorOpen: state.isInspectorOpen,
       inspectorRecord: state.inspectorRecord,
       onToggleInspector: state.toggleInspector,
+      hasUnsavedDraft: state.hasUnsavedDraft,
+      unsavedDraftLabel: state.unsavedDraftLabel,
+      setUnsavedDraft: state.setUnsavedDraft,
     })),
   )
 }
@@ -564,6 +568,29 @@ function StudioWorkbench(props: {
   readonly shouldAutoConnectWs: boolean
 }): JSX.Element {
   const ui = useShellUiSlice()
+  const [pendingNextPage, setPendingNextPage] = useState<StudioPage | null>(null)
+  useEffect(() => {
+    if (!ui.hasUnsavedDraft || typeof window === 'undefined') return
+    const handleBeforeUnload = (event: BeforeUnloadEvent): void => {
+      event.preventDefault()
+      event.returnValue = ''
+    }
+    window.addEventListener('beforeunload', handleBeforeUnload)
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload)
+  }, [ui.hasUnsavedDraft])
+
+  const handleSelectPageGuarded = useCallback(
+    (nextPage: StudioPage) => {
+      if (nextPage === ui.activePage) return
+      if (ui.hasUnsavedDraft) {
+        setPendingNextPage(nextPage)
+        return
+      }
+      ui.onSelectPage(nextPage)
+    },
+    [ui.activePage, ui.hasUnsavedDraft, ui.onSelectPage],
+  )
+
   const { authQuery, manifestQuery, loginMutation } = useWorkbenchLifecycle({
     rpcClient: props.rpcClient,
     queryClient: props.queryClient,
@@ -573,16 +600,16 @@ function StudioWorkbench(props: {
     wsOptions: props.wsOptions,
   })
   const paletteActions = useMemo(
-    () => buildPaletteActions(ui.onSelectPage, ui.onToggleTheme, ui.onToggleInspector),
-    [ui.onSelectPage, ui.onToggleInspector, ui.onToggleTheme],
+    () => buildPaletteActions(handleSelectPageGuarded, ui.onToggleTheme, ui.onToggleInspector),
+    [handleSelectPageGuarded, ui.onToggleInspector, ui.onToggleTheme],
   )
   const handleOpenRoute = useCallback(
     (routePath: string) => {
       const normalized = routePath.split('?')[0]?.split('#')[0] ?? '/'
       const targetPage = ROUTE_TO_STUDIO_PAGE[normalized]
-      if (targetPage !== undefined) ui.onSelectPage(targetPage)
+      if (targetPage !== undefined) handleSelectPageGuarded(targetPage)
     },
-    [ui.onSelectPage],
+    [handleSelectPageGuarded],
   )
   const isReadOnly = authQuery.data?.principal?.role === 'observer'
   const isLoginRequired = authQuery.data !== undefined && !authQuery.data.isAuthenticated
@@ -591,14 +618,14 @@ function StudioWorkbench(props: {
     <>
       <StudioShell
         activePage={ui.activePage}
-        onSelectPage={ui.onSelectPage}
+        onSelectPage={handleSelectPageGuarded}
         theme={ui.theme}
         onToggleTheme={ui.onToggleTheme}
         isSidebarCollapsed={ui.isSidebarCollapsed}
         onToggleSidebar={ui.onToggleSidebar}
         wsStatusBadge={<WsStatusBadge />}
         pendingApprovalBadge={
-          <PendingApprovalBadge onOpenApprovals={() => ui.onSelectPage(StudioPage.CHAT)} />
+          <PendingApprovalBadge onOpenApprovals={() => handleSelectPageGuarded(StudioPage.CHAT)} />
         }
         topBanners={<StudioStatusBanners onApplyBuildUpdate={props.onApplyBuildUpdate} />}
         onOpenCommandPalette={() => ui.setCommandPaletteOpen(true)}
@@ -626,6 +653,20 @@ function StudioWorkbench(props: {
         isLoginPending={loginMutation.isPending}
         loginError={loginMutation.error}
         onLoginSubmit={(payload) => loginMutation.mutate(payload)}
+      />
+      <ConfirmDialog
+        isOpen={pendingNextPage !== null}
+        title="存在未保存草稿，确认离开？"
+        description={`「${ui.unsavedDraftLabel ?? '当前表单'}」仍有未保存的修改。切换页面将丢弃本次未提交草稿，确认继续吗？`}
+        confirmLabel="丢弃草稿并切换"
+        tone="danger"
+        onCancel={() => setPendingNextPage(null)}
+        onConfirm={() => {
+          const next = pendingNextPage
+          setPendingNextPage(null)
+          ui.setUnsavedDraft(false)
+          if (next !== null) ui.onSelectPage(next)
+        }}
       />
     </>
   )

@@ -17,6 +17,7 @@ import {
   SlidersHorizontal,
 } from 'lucide-react'
 import { type JSX, useCallback, useEffect, useRef, useState } from 'react'
+import { useStudioStore } from '../lib/store.ts'
 
 const DEFAULT_JSONC_PLACEHOLDER = '{\n  // elysia.config.json\n}'
 const DEFAULT_SUMMARY_TEXT = 'WebUI Studio 配置更新'
@@ -547,6 +548,13 @@ function useDraftPreservingConfig(
     if (isDirty) return
     syncSnapshotToDraft(snapshot)
   }, [snapshot, isDirty, isPendingSelfCommitSync, lastCommittedRev, syncSnapshotToDraft])
+
+  useEffect(() => {
+    useStudioStore.getState().setUnsavedDraft(isDirty, isDirty ? '配置编辑器' : null)
+    return () => {
+      useStudioStore.getState().setUnsavedDraft(false)
+    }
+  }, [isDirty])
 
   const adoptRemoteSnapshot = (): void => {
     if (!snapshot) return
