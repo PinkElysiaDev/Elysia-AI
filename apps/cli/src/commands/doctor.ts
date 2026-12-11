@@ -475,12 +475,8 @@ async function computeDirectoryBytesSafely(dirPath: string): Promise<number> {
   while (stack.length > 0 && scannedEntries < MAX_SPILL_SCAN_ENTRIES) {
     const currentDir = stack.pop()
     if (currentDir === undefined) break
-    let entries: Awaited<ReturnType<typeof fs.readdir>>
-    try {
-      entries = await fs.readdir(currentDir, { withFileTypes: true })
-    } catch {
-      continue
-    }
+    const entries = await fs.readdir(currentDir, { withFileTypes: true }).catch(() => null)
+    if (entries === null) continue
     for (const entry of entries) {
       scannedEntries += 1
       if (scannedEntries > MAX_SPILL_SCAN_ENTRIES) break

@@ -1180,7 +1180,7 @@ describe('Plugin Migration Prefix Whitelist, Reserved Names & Runtime SQL Guardr
       'SELECT pg_advisory_lock(12345)',
       'SELECT pg_try_advisory_lock(12345)',
       'SELECT pg_advisory_unlock(12345)',
-      'SELECT set_config(\'search_path\', \'pg_catalog\', false)',
+      "SELECT set_config('search_path', 'pg_catalog', false)",
       '/* outer /* nested */ comment */ DROP TABLE"users"',
     ]
 

@@ -1767,11 +1767,7 @@ describe('FiveGateToolPipeline Sandbox Fail-Closed & Justification Escalation Fl
 
     // Construct a fresh ApprovalBroker over the SAME SQLite database (zero in-memory cache!)
     const freshBroker = createApprovalBroker({
-      db: {
-        dialect: 'sqlite',
-        kysely: restartHarness.connection.kysely,
-        transaction: (fn) => restartHarness.connection.transaction(fn),
-      },
+      db: createSessionDbHandle(restartHarness.connection.kysely),
     })
     const persisted = await freshBroker.getApproval(capturedApprovalId)
     expect(persisted?.justification).toBe('Need host network for install')

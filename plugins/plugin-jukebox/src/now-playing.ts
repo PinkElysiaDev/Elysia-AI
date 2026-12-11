@@ -182,7 +182,11 @@ export class NowPlayingWriter {
       1,
       Math.trunc(options.retryBaseDelayMs ?? DEFAULT_NOW_PLAYING_RETRY_BASE_MS),
     )
-    this.writeFileFn = options.writeFileFn ?? atomicWriteFile
+    this.writeFileFn =
+      options.writeFileFn ??
+      (async (filePath: string, content: string) => {
+        await atomicWriteFile(filePath, content)
+      })
     this.onRetryError = options.onRetryError
   }
 

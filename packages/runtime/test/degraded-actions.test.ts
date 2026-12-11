@@ -90,7 +90,7 @@ class TextOnlyBot extends Bot {
     this.botId = botId
   }
 
-  protected createEncoder(target: ChannelTarget, options?: SendOptions): MessageEncoder {
+  override createEncoder(target: ChannelTarget, options?: SendOptions): MessageEncoder {
     return new TextOnlyEncoder(this, target, options ?? {}, (text) => {
       this.seq += 1
       const messageId = `sent-${this.seq}`
@@ -181,7 +181,7 @@ const activeHandles: KernelHandle[] = []
 afterEach(async () => {
   while (activeHandles.length > 0) {
     const handle = activeHandles.pop()
-    if (handle !== undefined) await handle.shutdown(ShutdownReason.NORMAL)
+    if (handle !== undefined) await handle.shutdown({ reason: ShutdownReason.MANUAL })
   }
 })
 

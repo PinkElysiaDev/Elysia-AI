@@ -1087,6 +1087,7 @@ describe('parseSseStream incremental UTF-8, line endings & buffer bounds', () =>
         messages: [],
         maxOutputTokens: 512,
         temperature: 0.3,
+        signal: new AbortController().signal,
       })
       expect(payload.max_completion_tokens).toBe(512)
       expect(payload.max_tokens).toBeUndefined()
@@ -1101,6 +1102,7 @@ describe('parseSseStream incremental UTF-8, line endings & buffer bounds', () =>
         messages: [],
         maxOutputTokens: 512,
         temperature: 0.3,
+        signal: new AbortController().signal,
       })
       expect(payload.max_tokens).toBe(512)
       expect(payload.max_completion_tokens).toBeUndefined()

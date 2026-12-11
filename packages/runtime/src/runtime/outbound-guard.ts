@@ -97,16 +97,21 @@ function transformElementNode(
   if (state.isBlocked) return element
 
   if (element.type === ElementType.TEXT || element.type === ElementType.MARKDOWN) {
-    const nextContent = transformText(element.attrs.content)
-    if (state.isBlocked || nextContent === element.attrs.content) return element
+    const textAttrs = element.attrs as { readonly content: string }
+    const nextContent = transformText(textAttrs.content)
+    if (state.isBlocked || nextContent === textAttrs.content) return element
     return {
       ...element,
-      attrs: { ...element.attrs, content: nextContent },
+      attrs: { ...textAttrs, content: nextContent },
     } as Element
   }
 
   if (element.type === ElementType.CARD) {
-    const attrs = element.attrs
+    const attrs = element.attrs as {
+      readonly title?: string
+      readonly subtitle?: string
+      readonly footer?: string
+    }
     const nextTitle = attrs.title !== undefined ? transformText(attrs.title) : undefined
     const nextSubtitle =
       !state.isBlocked && attrs.subtitle !== undefined
@@ -125,7 +130,7 @@ function transformElementNode(
     return {
       ...element,
       attrs: {
-        ...attrs,
+        ...element.attrs,
         ...(nextTitle !== undefined ? { title: nextTitle } : {}),
         ...(nextSubtitle !== undefined ? { subtitle: nextSubtitle } : {}),
         ...(nextFooter !== undefined ? { footer: nextFooter } : {}),

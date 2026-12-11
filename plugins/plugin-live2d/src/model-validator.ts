@@ -360,7 +360,12 @@ async function isMissingCandidateConfined(
 function buildAssetFailure(
   errorKind: ModelValidationErrorKind,
   errorMessage: string,
-): ControlledAssetValidationResult {
+): {
+  readonly isOk: false
+  readonly errorKind: ModelValidationErrorKind
+  readonly errorCode: Live2dErrorCode
+  readonly errorMessage: string
+} {
   return {
     isOk: false,
     errorKind,

@@ -179,7 +179,9 @@ function readDollarQuotedString(
   const closeIdx = sqlText.indexOf(tag, startIndex + tag.length)
   const endIdx = closeIdx === -1 ? sqlText.length : closeIdx + tag.length
   const content =
-    closeIdx === -1 ? sqlText.slice(startIndex + tag.length) : sqlText.slice(startIndex + tag.length, closeIdx)
+    closeIdx === -1
+      ? sqlText.slice(startIndex + tag.length)
+      : sqlText.slice(startIndex + tag.length, closeIdx)
   const raw = sqlText.slice(startIndex, endIdx)
   return {
     token: { kind: TokenKind.STRING, value: content, upper: content.toUpperCase(), raw },
@@ -326,7 +328,9 @@ function isPunct(token: SqlToken | undefined, punct: string): boolean {
 }
 
 function isIdentifierToken(token: SqlToken | undefined): token is SqlToken {
-  return token !== undefined && (token.kind === TokenKind.WORD || token.kind === TokenKind.QUOTED_IDENT)
+  return (
+    token !== undefined && (token.kind === TokenKind.WORD || token.kind === TokenKind.QUOTED_IDENT)
+  )
 }
 
 function readSingleIdentifier(
@@ -336,7 +340,10 @@ function readSingleIdentifier(
   contextLabel: string,
 ): { readonly raw: string; readonly value: string; readonly nextPos: number } {
   const token = tokens[pos]
-  if (!isIdentifierToken(token)) {
+  if (
+    token === undefined ||
+    (token.kind !== TokenKind.WORD && token.kind !== TokenKind.QUOTED_IDENT)
+  ) {
     throwForbiddenSql(
       pluginShortName,
       `Plugin "${pluginShortName}" used invalid or quoted-string identifier "${token?.raw ?? '<eof>'}" in ${contextLabel}`,
@@ -400,10 +407,7 @@ function skipMatchingParens(tokens: readonly SqlToken[], openParenPos: number): 
   return tokens.length
 }
 
-function parseLeadingCteClause(
-  tokens: readonly SqlToken[],
-  cteNames: Set<string>,
-): number {
+function parseLeadingCteClause(tokens: readonly SqlToken[], cteNames: Set<string>): number {
   if (!isWord(tokens[0], 'WITH')) return 0
   let pos = 1
   if (isWord(tokens[pos], 'RECURSIVE')) pos += 1
@@ -516,7 +520,12 @@ function checkDmlAndSelectReferences(
       let pos = i + 1
       if (isWord(tokens[pos], 'OR')) pos += 2
       if (isWord(tokens[pos], 'INTO')) {
-        const target = readSingleIdentifier(tokens, pos + 1, callbacks.pluginShortName, 'INSERT INTO')
+        const target = readSingleIdentifier(
+          tokens,
+          pos + 1,
+          callbacks.pluginShortName,
+          'INSERT INTO',
+        )
         callbacks.assertTable(target.raw)
       }
       continue
@@ -570,7 +579,12 @@ function checkDmlAndSelectReferences(
     }
     if (isWord(tok, 'FROM') || isWord(tok, 'JOIN')) {
       const enclosingFn = parenFuncStack[parenFuncStack.length - 1]
-      if (isWord(tok, 'FROM') && enclosingFn !== null && INLINE_FROM_FUNCTIONS.has(enclosingFn)) {
+      if (
+        isWord(tok, 'FROM') &&
+        enclosingFn !== undefined &&
+        enclosingFn !== null &&
+        INLINE_FROM_FUNCTIONS.has(enclosingFn)
+      ) {
         continue
       }
       // Skip DELETE FROM (already validated above)
@@ -621,7 +635,12 @@ function validateCreateStatement(
 
   if (objTok.upper === 'TABLE' || objTok.upper === 'VIEW') {
     pos = skipOptionalWords(tokens, pos + 1, ['IF', 'NOT', 'EXISTS'])
-    const target = readSingleIdentifier(tokens, pos, callbacks.pluginShortName, `CREATE ${objTok.upper}`)
+    const target = readSingleIdentifier(
+      tokens,
+      pos,
+      callbacks.pluginShortName,
+      `CREATE ${objTok.upper}`,
+    )
     callbacks.assertTable(target.raw)
     return
   }
@@ -654,7 +673,12 @@ function validateCreateStatement(
     if (onPos >= tokens.length) {
       throwForbiddenSql(callbacks.pluginShortName, 'CREATE TRIGGER missing ON target table')
     }
-    const table = readSingleIdentifier(tokens, onPos + 1, callbacks.pluginShortName, 'CREATE TRIGGER ON')
+    const table = readSingleIdentifier(
+      tokens,
+      onPos + 1,
+      callbacks.pluginShortName,
+      'CREATE TRIGGER ON',
+    )
     callbacks.assertTable(table.raw)
     return
   }
@@ -679,7 +703,12 @@ function validateAlterStatement(
   if (objTok.upper === 'TABLE' || objTok.upper === 'VIEW') {
     pos = skipOptionalWords(tokens, pos + 1, ['IF', 'EXISTS'])
     if (isWord(tokens[pos], 'ONLY')) pos += 1
-    const target = readSingleIdentifier(tokens, pos, callbacks.pluginShortName, `ALTER ${objTok.upper}`)
+    const target = readSingleIdentifier(
+      tokens,
+      pos,
+      callbacks.pluginShortName,
+      `ALTER ${objTok.upper}`,
+    )
     callbacks.assertTable(target.raw)
     for (let i = target.nextPos; i < tokens.length; i += 1) {
       if (isWord(tokens[i], 'RENAME') && isWord(tokens[i + 1], 'TO')) {
@@ -695,7 +724,12 @@ function validateAlterStatement(
     callbacks.assertIndex(idx.raw)
     for (let i = idx.nextPos; i < tokens.length; i += 1) {
       if (isWord(tokens[i], 'RENAME') && isWord(tokens[i + 1], 'TO')) {
-        const renamed = readSingleIdentifier(tokens, i + 2, callbacks.pluginShortName, 'ALTER INDEX RENAME TO')
+        const renamed = readSingleIdentifier(
+          tokens,
+          i + 2,
+          callbacks.pluginShortName,
+          'ALTER INDEX RENAME TO',
+        )
         callbacks.assertIndex(renamed.raw)
       }
     }
@@ -762,7 +796,11 @@ function validateSingleTokenizedStatement(
   const cteNames = new Set<string>()
   const mainPos = parseLeadingCteClause(tokens, cteNames)
   const opener = tokens[mainPos]
-  if (opener === undefined || opener.kind !== TokenKind.WORD || !ALLOWED_STATEMENT_OPENERS.has(opener.upper)) {
+  if (
+    opener === undefined ||
+    opener.kind !== TokenKind.WORD ||
+    !ALLOWED_STATEMENT_OPENERS.has(opener.upper)
+  ) {
     throwForbiddenSql(
       callbacks.pluginShortName,
       `Plugin "${callbacks.pluginShortName}" migration attempted a forbidden SQL control command "${opener?.raw ?? ''}"`,
@@ -786,11 +824,19 @@ function validateSingleTokenizedStatement(
     validateIdentifierList(tokens, pos, callbacks, 'table', 'TRUNCATE')
   } else if (opener.upper === 'REFRESH') {
     if (!isWord(tokens[mainPos + 1], 'MATERIALIZED') || !isWord(tokens[mainPos + 2], 'VIEW')) {
-      throwForbiddenSql(callbacks.pluginShortName, 'Malformed REFRESH statement in plugin migration')
+      throwForbiddenSql(
+        callbacks.pluginShortName,
+        'Malformed REFRESH statement in plugin migration',
+      )
     }
     let pos = mainPos + 3
     if (isWord(tokens[pos], 'CONCURRENTLY')) pos += 1
-    const view = readSingleIdentifier(tokens, pos, callbacks.pluginShortName, 'REFRESH MATERIALIZED VIEW')
+    const view = readSingleIdentifier(
+      tokens,
+      pos,
+      callbacks.pluginShortName,
+      'REFRESH MATERIALIZED VIEW',
+    )
     callbacks.assertTable(view.raw)
   }
 }

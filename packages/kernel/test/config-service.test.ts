@@ -28,8 +28,8 @@ import {
   maskJsoncTextForApi,
   RootChildGroup,
   SecretStore,
-  StaleWriteError,
   ShutdownReason,
+  StaleWriteError,
 } from '../src/index.ts'
 
 const TEMP_DIR_PREFIX = 'elysia-config-svc-'

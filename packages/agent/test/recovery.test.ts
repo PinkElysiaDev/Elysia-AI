@@ -799,11 +799,12 @@ describe('rehydrated unexpired approval recovery across AgentService restart', (
     const { kernel: kernel2 } = await bootRestartKernel({ dbUrl })
     kernel2.root.llm.registerProvider({
       id: RESTART_PROVIDER_ID,
+      displayName: 'Restart Provider',
       listModels: () => [
         {
           id: RESTART_MODEL_ID,
           providerId: RESTART_PROVIDER_ID,
-          modelName: 'v1',
+          displayName: 'v1',
           capabilities: {
             contextWindow: CONTEXT_WINDOW_SIZE,
             maxOutputTokens: MAX_OUTPUT_TOKENS,
@@ -836,7 +837,12 @@ describe('rehydrated unexpired approval recovery across AgentService restart', (
     const queuedHandle = await kernel2.root.agent.submitTurn({
       sessionId,
       content: [{ type: ContentBlockType.TEXT, text: 'Status check after deploy' }],
-      principal: { userId: 'u-restart-queued', displayName: 'Tester', role: 'admin', isAdmin: true },
+      principal: {
+        userId: 'u-restart-queued',
+        displayName: 'Tester',
+        role: 'admin',
+        isAdmin: true,
+      },
     })
     expect(queuedHandle.queued).toBe(true)
     expect(observedPrompts).toHaveLength(0)

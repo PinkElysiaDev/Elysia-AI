@@ -476,7 +476,7 @@ describe('runtime.log.file daily NDJSON sink, L1 hot toggle, and prettyLogs', ()
       })
       expect(booted.kernel.otelBridge.isEnabled).toBe(false)
     } finally {
-      await booted.kernel.shutdown({ reason: ShutdownReason.NORMAL, exitCode: 0 })
+      await booted.kernel.shutdown({ reason: ShutdownReason.MANUAL, exitCode: 0 })
     }
   })
 })

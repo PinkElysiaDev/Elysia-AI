@@ -49,7 +49,9 @@ describe('Built-in runtime/before-send outbound redaction & moderation guard', (
       const textEl = redactedOutcome.elements[0]
       expect(textEl?.type).toBe(ElementType.TEXT)
       if (textEl?.type === ElementType.TEXT) {
-        expect(textEl.attrs.content).toBe('please leak [MASKED] and [MASKED] here')
+        expect((textEl.attrs as { readonly content: string }).content).toBe(
+          'please leak [MASKED] and [MASKED] here',
+        )
       }
     }
 

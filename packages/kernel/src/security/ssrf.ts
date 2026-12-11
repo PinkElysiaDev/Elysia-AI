@@ -1038,7 +1038,10 @@ export function createPinnedLookup(records: readonly ResolvedIpRecord[]): Lookup
       typeof lookupOptions === 'object' && lookupOptions !== null && Boolean(lookupOptions.all)
     process.nextTick(() => {
       if (isAllRequested) {
-        callback(null, allEntries.map((entry) => ({ ...entry })))
+        callback(
+          null,
+          allEntries.map((entry) => ({ ...entry })),
+        )
         return
       }
       callback(null, firstRecord.address, firstRecord.family)
@@ -1046,16 +1049,19 @@ export function createPinnedLookup(records: readonly ResolvedIpRecord[]): Lookup
   }
 }
 
+type PinnedHttpRequestOptions = HttpRequestOptions & { readonly autoSelectFamily?: boolean }
+type PinnedHttpsRequestOptions = HttpsRequestOptions & { readonly autoSelectFamily?: boolean }
+
 function buildPinnedRequestOptions(
   params: HopExecutionParams,
-): HttpRequestOptions | HttpsRequestOptions {
+): PinnedHttpRequestOptions | PinnedHttpsRequestOptions {
   const { url, resolvedAddresses } = params.validated
   const isHttps = url.protocol === HTTPS_PROTOCOL
   const defaultPort = isHttps ? DEFAULT_HTTPS_PORT : DEFAULT_HTTP_PORT
   const port = url.port.length > 0 ? Number.parseInt(url.port, DECIMAL_RADIX) : defaultPort
   const bareHost = normalizeHostname(url.hostname)
 
-  const baseOptions: HttpRequestOptions = {
+  const baseOptions: PinnedHttpRequestOptions = {
     protocol: url.protocol,
     hostname: stripIpv6Brackets(url.hostname),
     port,
@@ -1070,7 +1076,7 @@ function buildPinnedRequestOptions(
   return {
     ...baseOptions,
     ...(isIP(bareHost) === 0 ? { servername: bareHost } : {}),
-  } satisfies HttpsRequestOptions
+  } satisfies PinnedHttpsRequestOptions
 }
 
 function readLocationHeader(headers: IncomingMessage['headers']): string | undefined {

@@ -734,9 +734,10 @@ function registerAgentGetThreadRpc(deps: BuiltinRpcRegistrationDeps): Disposable
       }
       return {
         session: { ...thread.session },
-        events: thread.events.map((eventRecord) =>
-          redactAgentEventRecord(eventRecord, deps.redactor),
-        ),
+        events: thread.events.map((eventRecord) => {
+          const redacted = deps.redactor.redactValue(eventRecord)
+          return isPlainRecord(redacted) ? { ...redacted } : {}
+        }),
         nextCursor: thread.nextCursor,
       }
     },

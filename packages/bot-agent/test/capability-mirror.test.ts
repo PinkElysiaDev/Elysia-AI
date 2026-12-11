@@ -11,12 +11,7 @@ import {
   ToolRegistry,
 } from '@elysia-ai/agent'
 import { DatabaseService } from '@elysia-ai/database'
-import {
-  createKernel,
-  LogLevel,
-  ShutdownReason,
-  shutdownKernel,
-} from '@elysia-ai/kernel'
+import { createKernel, LogLevel, ShutdownReason, shutdownKernel } from '@elysia-ai/kernel'
 import { ProtocolService } from '@elysia-ai/protocol'
 import {
   FilterServiceImpl,
@@ -46,6 +41,7 @@ describe('BotAgentFusionService Capability Registration & Dynamic MCP Mirroring'
     cleanups.push(() => fs.rm(tempDir, { recursive: true, force: true }))
 
     const kernel = createKernel({
+      rootDir: tempDir,
       logLevel: LogLevel.WARN,
       logDestination: SILENT_LOG_DESTINATION,
     })
@@ -78,7 +74,7 @@ describe('BotAgentFusionService Capability Registration & Dynamic MCP Mirroring'
     const dbFiber = await kernel.root.plugin(DatabaseService, {})
     cleanups.push(async () => {
       if (!kernel.isShuttingDown()) {
-        await shutdownKernel(kernel, { reason: ShutdownReason.TEST, exitCode: 0 })
+        await shutdownKernel(kernel, { reason: ShutdownReason.MANUAL, exitCode: 0 })
       }
       await dbFiber.dispose()
     })
@@ -93,7 +89,8 @@ describe('BotAgentFusionService Capability Registration & Dynamic MCP Mirroring'
     const toolRegistry = new ToolRegistry({ shouldEnforceReservedNamespaces: true })
     const swapper = new McpAtomicSwapper(toolRegistry)
     const fakeAgent = {
-      registerTool: (entry: Parameters<ToolRegistry['register']>[0]) => toolRegistry.register(entry),
+      registerTool: (entry: Parameters<ToolRegistry['register']>[0]) =>
+        toolRegistry.register(entry),
       listTools: (filter?: Parameters<ToolRegistry['list']>[0]) => toolRegistry.list(filter),
       listToolDefinitions: () => toolRegistry.toLlmDefinitions(),
       onToolsChanged: (listener: Parameters<ToolRegistry['onChange']>[0]) =>
@@ -136,6 +133,7 @@ describe('BotAgentFusionService Capability Registration & Dynamic MCP Mirroring'
         command: 'echo',
         args: [],
         env: {},
+        isolation: 'workspace',
         timeoutMs: 5_000,
         deferredTools: false,
         enabled: true,

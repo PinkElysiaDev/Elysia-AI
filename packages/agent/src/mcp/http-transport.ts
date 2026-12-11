@@ -145,7 +145,7 @@ interface PinnedStreamRequestInit {
  */
 export interface McpResolvedAddress {
   readonly address: string
-  readonly family: IpAddressFamily
+  readonly family: 4 | 6
 }
 
 /** Injectable DNS resolver inspecting A/AAAA records for SSRF checks. */
@@ -362,7 +362,7 @@ function buildPinnedRequestOptions(
   }
   outboundHeaders[HOST_HEADER] = url.host
 
-  const baseOptions: HttpRequestOptions = {
+  const baseOptions: HttpRequestOptions & { readonly autoSelectFamily?: boolean } = {
     protocol: url.protocol,
     hostname: bareHost,
     port,
@@ -377,7 +377,7 @@ function buildPinnedRequestOptions(
   return {
     ...baseOptions,
     ...(isIP(bareHost) === 0 ? { servername: bareHost } : {}),
-  } satisfies HttpsRequestOptions
+  } satisfies HttpsRequestOptions & { readonly autoSelectFamily?: boolean }
 }
 
 function toWebHeaders(rawHeaders: IncomingMessage['headers']): Headers {

@@ -946,7 +946,7 @@ describe('FilterService static + four-tier dynamic channel_rules', () => {
     for (const pattern of invalidPatterns) {
       expect(validateLinearRegex(pattern).isSafe, `expected rejected: ${pattern}`).toBe(false)
     }
-    expect(validateLinearRegex('^ok$', 'g').isSafe).toBe(false)
+    expect(validateLinearRegex('^ok$', 'g' as never).isSafe).toBe(false)
   })
 
   it('covers FilterService compile/evaluate/validate, query filters, wildcard rules, and dryRunPlugin paths', async () => {

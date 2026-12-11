@@ -1391,7 +1391,7 @@ describe('OneBot 11 Forward WS, Reverse WS, HTTP modes, and media caching', () =
       const onDemandBot = new OneBotBot(kernel.root, '777003', {
         rateLimiter: new OneBotGuildRateLimiter({}),
         config: OneBotConfigSchema.parse({
-          mode: OneBotMode.WS_FORWARD,
+          mode: OneBotMode.WS,
           endpoint: 'ws://127.0.0.1:3001',
           mediaCache: { policy: 'on-demand', allowedHosts: ['multimedia.nt.qq.com.cn'] },
         }),

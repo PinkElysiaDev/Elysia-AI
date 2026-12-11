@@ -59,7 +59,7 @@ describe('Opt-in sandboxed core.exec tool', () => {
     })
     const connection = createSqliteConnection({ filename: SQLITE_MEMORY_PATH })
     activeCleanups.push(async () => {
-      await kernel.shutdown(ShutdownReason.NORMAL)
+      await kernel.shutdown({ reason: ShutdownReason.MANUAL })
       await connection.close()
     })
 

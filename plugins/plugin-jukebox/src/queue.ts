@@ -1023,7 +1023,17 @@ export class JukeboxQueueEngine {
     playingItem: JukeboxQueueItem,
     stream: {
       readonly url: string
-      readonly format?: 'mp3' | 'wav' | 'ogg' | 'flac' | 'pcm'
+      readonly format?:
+        | 'mp3'
+        | 'wav'
+        | 'ogg'
+        | 'flac'
+        | 'pcm'
+        | 'm4a'
+        | 'm4s'
+        | 'mp4'
+        | 'aac'
+        | 'opus'
       readonly headers?: Readonly<Record<string, string>>
     },
     positionMs: number,

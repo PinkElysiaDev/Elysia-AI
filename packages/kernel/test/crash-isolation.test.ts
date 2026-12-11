@@ -37,6 +37,8 @@ declare module 'cordis' {
   interface Events {
     'custom/event'(payload: string): void
     'custom/async-event'(payload: string): Promise<void> | void
+    'custom/parallel-event'(payload: string): Promise<void> | void
+    'internal/test-fail-loud'(): Promise<void> | void
     'custom/bail'(payload: string): string | undefined
     'custom/serial'(payload: string): Promise<string | undefined> | string | undefined
     'custom/waterfall'(payload: string, next: () => string): string

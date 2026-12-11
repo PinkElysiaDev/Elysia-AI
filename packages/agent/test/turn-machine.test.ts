@@ -1423,11 +1423,12 @@ describe('TurnMachine 10-state lifecycle', () => {
 
     harness.kernel.root.llm.registerProvider({
       id: 'temp',
+      displayName: 'Temp Provider',
       listModels: () => [
         {
           id: 'temp/standard-chat',
           providerId: 'temp',
-          modelName: 'standard-chat',
+          displayName: 'standard-chat',
           capabilities: {
             contextWindow: 32_000,
             maxOutputTokens: 4_096,
@@ -1440,7 +1441,7 @@ describe('TurnMachine 10-state lifecycle', () => {
         {
           id: 'temp/reasoning-o3',
           providerId: 'temp',
-          modelName: 'reasoning-o3',
+          displayName: 'reasoning-o3',
           capabilities: {
             contextWindow: 32_000,
             maxOutputTokens: 4_096,

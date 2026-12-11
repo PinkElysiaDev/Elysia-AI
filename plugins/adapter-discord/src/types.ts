@@ -98,6 +98,8 @@ export interface DiscordMessageWire {
   readonly mention_everyone?: boolean
   readonly mentions?: readonly DiscordUserWire[]
   readonly attachments?: readonly DiscordAttachmentWire[]
+  readonly embeds?: readonly unknown[]
+  readonly sticker_items?: readonly unknown[]
   readonly message_reference?: DiscordMessageReferenceWire
   readonly referenced_message?: DiscordMessageWire | null
   readonly thread?: DiscordChannelWire

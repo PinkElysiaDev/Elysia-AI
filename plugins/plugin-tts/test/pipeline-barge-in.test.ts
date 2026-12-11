@@ -10,6 +10,7 @@ import {
   type ConfigSnapshot,
   type Context,
   createKernel,
+  createSecretRedactor,
   type Disposable,
   ElysiaRootConfigSchema,
   type KernelHandle,
@@ -1538,8 +1539,7 @@ describe('Disconnect recovery, playback watchdog, Edge Sec-MS-GEC, and retry/ski
           format: TtsAudioFormat.MP3,
           configJson: '{}',
           revision: 1,
-          isActive: true,
-          createdAt: baseTimeMs,
+          enabled: true,
           updatedAt: baseTimeMs,
         },
         parsedConfig: { voice: 'zh-CN-XiaoxiaoNeural', shouldAttachSecMsGec: true },
@@ -1552,7 +1552,7 @@ describe('Disconnect recovery, playback watchdog, Edge Sec-MS-GEC, and retry/ski
       },
       {
         resolveSecret: () => undefined,
-        redactor: { register: () => {}, redactString: (s) => s, redactValue: (v) => v },
+        redactor: createSecretRedactor(),
         ssrfPolicy: {
           isLoopbackAllowed: true,
           isPrivateNetworkAllowed: true,

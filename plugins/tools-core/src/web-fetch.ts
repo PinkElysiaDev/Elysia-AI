@@ -1267,17 +1267,14 @@ function resolveEffectiveRequestBudgets(
   }
 }
 
-function mapSsrfErrorToWebFetchResult(
-  error: ElysiaError,
-  url: string,
-): ToolExecutionResult {
+function mapSsrfErrorToWebFetchResult(error: ElysiaError, url: string): ToolExecutionResult {
   const codeMap: Readonly<Record<string, string>> = {
     [SsrfErrorCode.INVALID_URL]: WebFetchErrorCode.INVALID_URL,
     [SsrfErrorCode.DISALLOWED_PROTOCOL]: WebFetchErrorCode.INVALID_URL,
-    [SsrfErrorCode.CREDENTIALS_FORBIDDEN]: WebFetchErrorCode.INVALID_URL,
+    [SsrfErrorCode.EMBEDDED_CREDENTIALS]: WebFetchErrorCode.INVALID_URL,
     [SsrfErrorCode.BLOCKED_HOST]: WebFetchErrorCode.SSRF_BLOCKED,
     [SsrfErrorCode.BLOCKED_IP]: WebFetchErrorCode.SSRF_BLOCKED,
-    [SsrfErrorCode.HOST_NOT_ALLOWED]: WebFetchErrorCode.SSRF_BLOCKED,
+    [SsrfErrorCode.HOST_NOT_ALLOWLISTED]: WebFetchErrorCode.SSRF_BLOCKED,
     [SsrfErrorCode.DNS_FAILED]: WebFetchErrorCode.DNS_FAILED,
     [SsrfErrorCode.TOO_MANY_REDIRECTS]: WebFetchErrorCode.TOO_MANY_REDIRECTS,
     [SsrfErrorCode.INVALID_REDIRECT]: WebFetchErrorCode.INVALID_REDIRECT,

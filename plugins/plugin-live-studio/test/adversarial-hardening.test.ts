@@ -1078,7 +1078,9 @@ describe('Phase 7 hardening: botId resolution, batcher.enabled=false, guest prin
     await kernel.mountRootChild(RootChildGroup.BUSINESS, I18nServiceImpl)
     await kernel.mountRootChild(RootChildGroup.BUSINESS, RuntimeServiceImpl)
 
-    let pushListener: ((frame: Live2dOverlayPushFrameSeam) => void) | null = null
+    const pushListenerRef: { current: ((frame: Live2dOverlayPushFrameSeam) => void) | null } = {
+      current: null,
+    }
     const sampleState: Live2dOverlayStateSeam = {
       backend: 'webgl-preview',
       sdkAvailable: false,
@@ -1140,9 +1142,9 @@ describe('Phase 7 hardening: botId resolution, batcher.enabled=false, guest prin
         return sampleState
       }
       subscribeState(listener: (frame: Live2dOverlayPushFrameSeam) => void) {
-        pushListener = listener
+        pushListenerRef.current = listener
         return () => {
-          pushListener = null
+          pushListenerRef.current = null
         }
       }
       async serveWebglAsset(routePath: string): Promise<Response> {
@@ -1221,8 +1223,8 @@ describe('Phase 7 hardening: botId resolution, batcher.enabled=false, guest prin
     ws.on('message', (raw) => {
       receivedFrames.push(JSON.parse(String(raw)) as Record<string, unknown>)
     })
-    expect(pushListener).not.toBeNull()
-    pushListener?.({ type: 'lipSync', mouthOpenY: 0.78, ts: BASE_TIME_MS + 50 })
+    expect(pushListenerRef.current).not.toBeNull()
+    pushListenerRef.current?.({ type: 'lipSync', mouthOpenY: 0.78, ts: BASE_TIME_MS + 50 })
     await waitForCondition(() => receivedFrames.some((frame) => frame.type === 'live2d.lipSync'))
     const lipFrame = receivedFrames.find((frame) => frame.type === 'live2d.lipSync')
     expect(lipFrame?.payload).toMatchObject({ type: 'lipSync', mouthOpenY: 0.78 })

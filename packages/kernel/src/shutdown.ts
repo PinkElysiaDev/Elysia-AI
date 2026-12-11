@@ -46,10 +46,11 @@ export type ShutdownReason = (typeof ShutdownReason)[keyof typeof ShutdownReason
  * Deterministic process exit codes recognized by `@elysia-ai/cli` supervisor:
  * - `0`: clean shutdown
  * - `1`: fatal startup error (never auto-restarted)
+ * - `2`: unrecoverable post-ready runtime crash (restarted with crash backoff)
  * - `51`: controlled L2 reload (restarted immediately with zero backoff)
  * - `52`: forced safety halt (never auto-restarted)
  */
-export type ShutdownExitCode = 0 | 1 | 51 | 52
+export type ShutdownExitCode = 0 | 1 | 2 | 51 | 52
 
 /**
  * Options controlling the 6-step graceful kernel shutdown protocol.

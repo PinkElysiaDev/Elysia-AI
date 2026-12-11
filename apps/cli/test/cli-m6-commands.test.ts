@@ -77,8 +77,8 @@ afterEach(async () => {
   }
 })
 
-async function createTempDir(): Promise<string> {
-  const dirPath = await fs.mkdtemp(path.join(os.tmpdir(), TEMP_DIR_PREFIX))
+async function createTempDir(prefix: string = TEMP_DIR_PREFIX): Promise<string> {
+  const dirPath = await fs.mkdtemp(path.join(os.tmpdir(), prefix))
   createdTempDirs.push(dirPath)
   return dirPath
 }

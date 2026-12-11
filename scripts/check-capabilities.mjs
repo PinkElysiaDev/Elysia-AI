@@ -38,7 +38,9 @@ function formatRelPath(rootDir, absPath) {
 }
 
 function getNodeLine(sourceFile, node) {
-  return sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line + FIRST_LINE_OFFSET
+  return (
+    sourceFile.getLineAndCharacterOfPosition(node.getStart(sourceFile)).line + FIRST_LINE_OFFSET
+  )
 }
 
 function unwrapExpression(node) {
@@ -257,7 +259,13 @@ export function auditCapabilities(rootDir = DEFAULT_REPO_ROOT) {
   const files = discoverPackageSourceFiles(rootDir)
   const parsedFiles = files.map((filePath) => {
     const raw = fs.readFileSync(filePath, 'utf8')
-    const sourceFile = ts.createSourceFile(filePath, raw, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS)
+    const sourceFile = ts.createSourceFile(
+      filePath,
+      raw,
+      ts.ScriptTarget.Latest,
+      true,
+      ts.ScriptKind.TS,
+    )
     return {
       filePath,
       relFile: formatRelPath(rootDir, filePath),

@@ -1559,7 +1559,10 @@ function isNonSqlDiagnosticSink(node) {
     }
     if (ts.isPropertyAccessExpression(callee) && NON_SQL_LOG_METHODS.has(callee.name.text)) {
       const receiver = unwrapExpression(callee.expression)
-      if (ts.isIdentifier(receiver) && (receiver.text === 'console' || /logger/i.test(receiver.text))) {
+      if (
+        ts.isIdentifier(receiver) &&
+        (receiver.text === 'console' || /logger/i.test(receiver.text))
+      ) {
         return true
       }
       if (ts.isCallExpression(receiver) && ts.isPropertyAccessExpression(receiver.expression)) {

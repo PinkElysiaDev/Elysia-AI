@@ -873,16 +873,17 @@ describe('ApprovalRouter & BotAgentFusionService approval card redaction', () =>
   it('logs explicit warn when admin_dm resolves zero targets or has no resolver configured', async () => {
     const warnings: string[] = []
     const root = createRootContext()
-    const origLogger = root.logger.bind(root)
-    root.logger = (scope?: string) => {
-      const base = origLogger(scope)
+    const origLogger = root.logger
+    const boundOrigLogger = origLogger.bind(root)
+    root.logger = Object.assign((scope?: string) => {
+      const base = boundOrigLogger(scope)
       return {
         ...base,
         warn: (_details: unknown, message?: string) => {
           if (typeof message === 'string') warnings.push(message)
         },
       }
-    }
+    }, origLogger) as typeof root.logger
     const harness = await mountApprovalServices(root)
     const rateLimiter = createChannelRateLimiter({
       minIntervalMsPerChannel: RATE_INTERVAL_MS,
