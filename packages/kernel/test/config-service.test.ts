@@ -28,6 +28,7 @@ import {
   maskJsoncTextForApi,
   RootChildGroup,
   SecretStore,
+  StaleWriteError,
   ShutdownReason,
 } from '../src/index.ts'
 
@@ -1038,5 +1039,78 @@ describe('Plugin .meta({ secret: true }) wiring, dynamic index shift, and URL cr
     })
     expect(parsedCustom.agent.toolsSecurity?.sandbox?.envAllowlist).toEqual(['PATH', 'NODE_ENV'])
     expect(parsedCustom.agent.toolsSecurity?.sandbox?.isStrictKernelIsolationRequired).toBe(true)
+  })
+
+  it('emits config/reconciled even if L1 hook throws, keeps rev stable on no-op reload, and serializes replaceRawJsonc', async () => {
+    const workspaceDir = await createTempWorkspaceDir()
+    const configPath = path.join(workspaceDir, CONFIG_FILENAME)
+    const secretsPath = path.join(workspaceDir, SECRETS_FILENAME)
+    const initialJson = `${JSON.stringify(
+      {
+        schemaVersion: 1,
+        runtime: { defaultLocale: 'zh-CN', strictSecrets: false },
+        database: { dialect: 'sqlite', url: 'file:./data/a.db' },
+        entries: [],
+      },
+      null,
+      2,
+    )}\n`
+    await writeFile(configPath, initialJson, UTF8_ENCODING)
+
+    let shouldFailDbReload = false
+    const kernel = createSilentKernel(workspaceDir)
+    await Promise.resolve(
+      kernel.mountRootChild(RootChildGroup.CONTROL_PLANE, ConfigServiceImpl, {
+        configPath,
+        secretsPath,
+        redactor: kernel.redactor,
+        onDatabaseReloadRequested: async () => {
+          if (shouldFailDbReload) throw new Error('db reload transient error')
+        },
+      }),
+    )
+    const config = kernel.root.get('config', true) as ConfigServiceImpl
+    const reconciledEvents: ConfigReconciledEvent[] = []
+    kernel.root.on('config/reconciled', (event) => reconciledEvents.push(event))
+
+    // 1. No-op reloadFromDisk must NOT increment rev.
+    const revBeforeNoop = config.getSnapshot().rev
+    const noopEvent = await config.reloadFromDisk('test:noop')
+    expect(noopEvent.rev).toBe(revBeforeNoop)
+    expect(config.getSnapshot().rev).toBe(revBeforeNoop)
+
+    // 2. replaceRawJsonc enforces optimistic expectedRev and writes atomically under writeMutex.
+    await expect(
+      config.replaceRawJsonc({
+        expectedRev: revBeforeNoop + 99,
+        rawJsonc: initialJson,
+        actor: 'test:raw',
+        summary: 'stale replace',
+      }),
+    ).rejects.toBeInstanceOf(StaleWriteError)
+
+    const updatedJson = initialJson.replace('"zh-CN"', '"en-US"')
+    const rawReplaced = await config.replaceRawJsonc({
+      expectedRev: revBeforeNoop,
+      rawJsonc: updatedJson,
+      actor: 'test:raw',
+      summary: 'raw locale switch',
+    })
+    expect(rawReplaced.rev).toBe(revBeforeNoop + 1)
+    expect(config.getSnapshot().data.runtime.defaultLocale).toBe('en-US')
+
+    // 3. Even if an L1 hook throws after disk commit, config/reconciled still emits for audit.
+    shouldFailDbReload = true
+    const countBeforeL1Fail = reconciledEvents.length
+    await expect(
+      config.patch({
+        expectedRev: config.getSnapshot().rev,
+        actor: 'test:l1-fail',
+        summary: 'switch sqlite db url',
+        edits: [{ path: ['database', 'url'], value: 'file:./data/b.db' }],
+      }),
+    ).rejects.toThrow('db reload transient error')
+    expect(reconciledEvents.length).toBe(countBeforeL1Fail + 1)
+    expect(reconciledEvents.at(-1)?.summary).toBe('switch sqlite db url')
   })
 })

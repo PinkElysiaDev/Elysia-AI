@@ -516,7 +516,16 @@ export interface RedactedPatchItem {
   readonly value?: unknown
 }
 
-/** Result returned after a successful `ctx.config.patch()` reconciliation. */
+/** Input contract for optimistic-locked whole-document JSONC replacement (`replaceRawJsonc`). */
+export interface ConfigRawReplaceRequest {
+  readonly expectedRev: number
+  readonly rawJsonc: string
+  readonly actor: string
+  readonly summary: string
+  readonly dryRun?: boolean
+}
+
+/** Result returned after a successful `ctx.config.patch()` or `replaceRawJsonc()` reconciliation. */
 export interface ConfigPatchResult {
   readonly rev: number
   readonly snapshotHash: string
@@ -589,6 +598,11 @@ export interface ConfigService {
   validate(rawText: string): ConfigValidationResult
   /** Apply optimistic-locked, comment-preserving edits and reconcile L0/L1/L2 tiers. */
   patch(request: ConfigPatchRequest): Promise<ConfigPatchResult>
+  /**
+   * Atomically replace the entire raw JSONC config file under `ConfigServiceImpl.writeMutex`
+   * with optimistic revision verification (`expectedRev`), backup, validation, and reconciliation.
+   */
+  replaceRawJsonc?(request: ConfigRawReplaceRequest): Promise<ConfigPatchResult>
   /** Reload and reconcile configuration from disk (manual or watcher triggered). */
   reloadFromDisk(actor?: string): Promise<ConfigReconciledEvent>
   /** Subscribe to L0 changes at an exact RFC 6901 JSON Pointer (wildcards forbidden). */

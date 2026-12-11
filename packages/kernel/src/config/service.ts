@@ -24,6 +24,7 @@ import {
   ConfigParseError,
   type ConfigPatchRequest,
   type ConfigPatchResult,
+  type ConfigRawReplaceRequest,
   type ConfigReconciledEvent,
   type ConfigService,
   type ConfigSnapshot,
@@ -34,6 +35,7 @@ import {
   HotReloadLevel,
   type MaskedConfigSnapshot,
   type RedactedPatchItem,
+  StaleWriteError,
 } from './types.ts'
 import { ConfigFileWatcher, type DirectoryWatchFactory } from './watcher.ts'
 import {
@@ -343,6 +345,14 @@ export class ConfigServiceImpl extends Service implements ConfigService {
   /** Execute the 6-step optimistic-locked, comment-preserving configuration patch protocol. */
   async patch(request: ConfigPatchRequest): Promise<ConfigPatchResult> {
     return this.writeMutex.runExclusive(() => this.executePatch(request))
+  }
+
+  /**
+   * Atomically replace the full raw JSONC document inside `writeMutex` with optimistic
+   * revision checking, secret resolution, backup creation, and full L0/L1/L2 reconciliation.
+   */
+  async replaceRawJsonc(request: ConfigRawReplaceRequest): Promise<ConfigPatchResult> {
+    return this.writeMutex.runExclusive(() => this.executeRawReplace(request))
   }
 
   /** Reload configuration from disk with fail-safe rollback on syntax, schema, or secret errors. */
@@ -682,6 +692,46 @@ export class ConfigServiceImpl extends Service implements ConfigService {
     return this.buildPatchResult(event.rev, event.snapshotHash, diff, event.timestamp)
   }
 
+  private async executeRawReplace(request: ConfigRawReplaceRequest): Promise<ConfigPatchResult> {
+    const previousState = this.requireState()
+    if (request.expectedRev !== previousState.rev) {
+      throw new StaleWriteError({
+        expectedRev: request.expectedRev,
+        currentRev: previousState.rev,
+        conflictPointers: [''],
+      })
+    }
+
+    const evaluated = this.evaluateJsoncText(request.rawJsonc, true)
+    if (!evaluated.ok) {
+      this.emitRejectedEvent(previousState, request.actor, request.summary, evaluated.issues)
+      throw createValidationRejectionError(evaluated.issues)
+    }
+
+    const diff = computeConfigDiff(previousState.resolvedConfig, evaluated.resolvedConfig, {
+      extraSecretPointers: this.buildCombinedExtraSecretPointers(
+        previousState.rawConfig,
+        evaluated.rawConfig,
+      ),
+    })
+    const nextRev = previousState.rev + 1
+    const nextHash = computeContentHash(request.rawJsonc)
+    if (request.dryRun) {
+      return this.buildPatchResult(nextRev, nextHash, diff)
+    }
+
+    await this.persistPatchedConfig(request.rawJsonc, nextHash, previousState.snapshotHash)
+    const committed = this.commitState(nextRev, request.rawJsonc, evaluated)
+    const event = await this.reconcileCommittedDiff(
+      previousState.resolvedConfig,
+      committed,
+      diff,
+      request.actor,
+      request.summary,
+    )
+    return this.buildPatchResult(event.rev, event.snapshotHash, diff, event.timestamp)
+  }
+
   private async readConfigTextForReload(actor: string): Promise<string> {
     try {
       return await readFile(this.options.configPath, FILE_ENCODING)
@@ -719,6 +769,22 @@ export class ConfigServiceImpl extends Service implements ConfigService {
         evaluated.rawConfig,
       ),
     })
+    const nextHash = computeContentHash(diskText)
+    if (nextHash === previousState.snapshotHash && diff.changedPointers.length === 0) {
+      return Object.freeze({
+        status: 'applied',
+        rev: previousState.rev,
+        actor,
+        summary: 'Reload configuration from disk (no-op)',
+        level: HotReloadLevel.L0_HOT_READ,
+        restartRequired: false,
+        snapshotHash: previousState.snapshotHash,
+        redactedPatch: [],
+        changedPointers: [],
+        affectedEntryIds: [],
+        timestamp: Date.now(),
+      })
+    }
     const committed = this.commitState(previousState.rev + 1, diskText, evaluated)
     this.fileWatcher?.recordSelfWriteHash(committed.snapshotHash)
 
@@ -807,10 +873,6 @@ export class ConfigServiceImpl extends Service implements ConfigService {
   ): Promise<ConfigReconciledEvent> {
     this.notifyWatchers(previousConfig, committed.resolvedConfig)
 
-    if (diff.level === HotReloadLevel.L1_SUBTREE_RELOAD) {
-      await this.runL1SubtreeActions(committed, diff, summary, shouldForceLoaderReconcile)
-    }
-
     const event: ConfigReconciledEvent = Object.freeze({
       status: 'applied',
       rev: committed.rev,
@@ -825,7 +887,15 @@ export class ConfigServiceImpl extends Service implements ConfigService {
       timestamp: Date.now(),
     })
 
-    this.ctx.emit(CONFIG_RECONCILED_EVENT, event)
+    // Always emit config/reconciled audit even if an L1 subtree hook throws after disk commit.
+    try {
+      if (diff.level === HotReloadLevel.L1_SUBTREE_RELOAD) {
+        await this.runL1SubtreeActions(committed, diff, summary, shouldForceLoaderReconcile)
+      }
+    } finally {
+      this.ctx.emit(CONFIG_RECONCILED_EVENT, event)
+    }
+
     if (diff.restartRequired) {
       await this.options.onL2RestartRequested?.(event)
     }

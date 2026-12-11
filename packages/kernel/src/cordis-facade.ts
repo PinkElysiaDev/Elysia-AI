@@ -253,7 +253,7 @@ type CordisEventCallback = (...args: readonly unknown[]) => unknown
 
 interface CordisEventsInternals {
   _resolve(
-    type: 'emit',
+    type: 'emit' | 'parallel',
     args: unknown[],
   ): readonly [thisArg: unknown, callbacks: readonly CordisEventCallback[], eventName: unknown]
 }
@@ -357,6 +357,26 @@ function invokeIsolatedListener(
   })
 }
 
+const INTERNAL_EVENT_PREFIX = 'internal/'
+
+function isInternalCordisEvent(eventName: unknown): boolean {
+  return typeof eventName === 'string' && eventName.startsWith(INTERNAL_EVENT_PREFIX)
+}
+
+async function invokeIsolatedParallelListener(
+  root: Context,
+  eventName: unknown,
+  callback: CordisEventCallback,
+  thisArg: unknown,
+  args: readonly unknown[],
+): Promise<void> {
+  try {
+    await Reflect.apply(callback, thisArg, args)
+  } catch (error: unknown) {
+    logEventListenerError(root, eventName, error)
+  }
+}
+
 function installEventEmitIsolation(root: Context): void {
   const isolatedEmit = function (this: CordisEventsInternals, ...args: unknown[]): void {
     const [thisArg, callbacks, eventName] = this._resolve('emit', args)
@@ -371,8 +391,29 @@ function installEventEmitIsolation(root: Context): void {
     }
   }
 
+  const isolatedParallel = async function (
+    this: CordisEventsInternals,
+    ...args: unknown[]
+  ): Promise<void> {
+    const [thisArg, callbacks, eventName] = this._resolve('parallel', args)
+    if (isInternalCordisEvent(eventName)) {
+      await Promise.all(callbacks.map((callback) => Reflect.apply(callback, thisArg, args)))
+      return
+    }
+    await Promise.all(
+      callbacks.map((callback) =>
+        invokeIsolatedParallelListener(root, eventName, callback, thisArg, args),
+      ),
+    )
+  }
+
   Object.defineProperty(root.events, 'emit', {
     value: isolatedEmit,
+    configurable: true,
+    writable: true,
+  })
+  Object.defineProperty(root.events, 'parallel', {
+    value: isolatedParallel,
     configurable: true,
     writable: true,
   })

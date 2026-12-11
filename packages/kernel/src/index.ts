@@ -148,6 +148,7 @@ export {
   type ConfigParseErrorParams,
   type ConfigPatchRequest,
   type ConfigPatchResult,
+  type ConfigRawReplaceRequest,
   type ConfigReconciledEvent,
   type ConfigService,
   type ConfigSnapshot,

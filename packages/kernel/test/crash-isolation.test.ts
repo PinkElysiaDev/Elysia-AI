@@ -284,6 +284,40 @@ describe('Kernel broadcast event listener exception isolation', () => {
     expect(errorEntries[0]?.fields?.event).toBe('custom/async-event')
   })
 
+  it('isolates throwing/rejecting ctx.parallel listeners while keeping internal/* fail-loud', async () => {
+    const kernel = createTrackedKernel('/virtual/elysia-parallel-isolation')
+    const observed: string[] = []
+
+    kernel.root.on('custom/parallel-event', () => {
+      throw new Error('sync parallel boom')
+    })
+    kernel.root.on('custom/parallel-event', async () => {
+      await Promise.resolve()
+      throw new Error('async parallel boom')
+    })
+    kernel.root.on('custom/parallel-event', async (payload) => {
+      await Promise.resolve()
+      observed.push(`healthy:${String(payload)}`)
+    })
+
+    await expect(kernel.root.parallel('custom/parallel-event', 'ok')).resolves.toBeUndefined()
+    expect(observed).toEqual(['healthy:ok'])
+    const parallelErrors = kernel.logBuffer
+      .queryAfter(0)
+      .items.filter(
+        (entry) =>
+          entry.scope === 'kernel:events' && entry.fields?.event === 'custom/parallel-event',
+      )
+    expect(parallelErrors).toHaveLength(2)
+
+    kernel.root.on('internal/test-fail-loud', async () => {
+      throw new Error('internal parallel boom')
+    })
+    await expect(kernel.root.parallel('internal/test-fail-loud')).rejects.toThrow(
+      'internal parallel boom',
+    )
+  })
+
   it('preserves exception propagation for waterfall, bail, and serial control-flow hooks', async () => {
     const kernel = createTrackedKernel('/virtual/elysia-control-flow-hooks')
 
