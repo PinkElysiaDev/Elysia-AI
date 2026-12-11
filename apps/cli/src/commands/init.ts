@@ -1,6 +1,7 @@
 import { randomBytes } from 'node:crypto'
 import fs from 'node:fs/promises'
 import path from 'node:path'
+import { fileURLToPath } from 'node:url'
 import { OWNER_ONLY_POSIX_MODE, tightenOwnerOnlyFilePermissions } from '@elysia-ai/kernel'
 import { type CliOutputOptions, ExitCode, resolveCliOutputWriters } from '../exit-codes.ts'
 
@@ -15,6 +16,11 @@ const SKILLS_DIR_NAME = 'skills'
 const SKILLS_README_RELATIVE_PATH = 'skills/README.md'
 const DATA_LOGS_RELATIVE_PATH = 'data/logs'
 const DATA_BACKUPS_RELATIVE_PATH = 'data/backups/config'
+const NODE_MODULES_SCHEMA_RELATIVE_PATH =
+  'node_modules/@elysia-ai/kernel/schemas/elysia.config.schema.json'
+const STANDALONE_SCHEMA_DIR = '.elysia'
+const STANDALONE_SCHEMA_RELATIVE_PATH = '.elysia/elysia.config.schema.json'
+const KERNEL_SCHEMA_SPECIFIER = '@elysia-ai/kernel/schemas/elysia.config.schema.json'
 const SCAFFOLD_SUBDIRECTORIES = [
   SKILLS_DIR_NAME,
   DATA_LOGS_RELATIVE_PATH,
@@ -184,6 +190,35 @@ async function writeTextIfNeeded(
   createdPaths.push(relativeLabel)
 }
 
+async function resolveBundledConfigSchemaPath(): Promise<string | null> {
+  try {
+    const resolved = fileURLToPath(import.meta.resolve(KERNEL_SCHEMA_SPECIFIER))
+    if (await hasExistingPath(resolved)) return resolved
+  } catch {
+    // Fall through to workspace-relative fallback when invoked from bundled dist.
+  }
+  return null
+}
+
+async function prepareConfigSchemaPointer(
+  targetDir: string,
+  createdPaths: string[],
+): Promise<string> {
+  const workspaceSchemaPath = path.join(targetDir, NODE_MODULES_SCHEMA_RELATIVE_PATH)
+  if (await hasExistingPath(workspaceSchemaPath)) {
+    return `./${NODE_MODULES_SCHEMA_RELATIVE_PATH}`
+  }
+  const bundledSchemaPath = await resolveBundledConfigSchemaPath()
+  if (bundledSchemaPath === null) {
+    return `./${NODE_MODULES_SCHEMA_RELATIVE_PATH}`
+  }
+  const standaloneSchemaPath = path.join(targetDir, STANDALONE_SCHEMA_RELATIVE_PATH)
+  await fs.mkdir(path.join(targetDir, STANDALONE_SCHEMA_DIR), { recursive: true })
+  await fs.copyFile(bundledSchemaPath, standaloneSchemaPath)
+  createdPaths.push(STANDALONE_SCHEMA_RELATIVE_PATH)
+  return `./${STANDALONE_SCHEMA_RELATIVE_PATH}`
+}
+
 async function scaffoldWorkspaceFiles(
   targetDir: string,
   configPath: string,
@@ -195,13 +230,12 @@ async function scaffoldWorkspaceFiles(
   }
 
   const createdPaths: string[] = []
-  await writeTextIfNeeded(
-    configPath,
-    DEFAULT_CONFIG_FILENAME,
-    DEFAULT_CONFIG_JSONC_TEMPLATE,
-    true,
-    createdPaths,
+  const schemaPointer = await prepareConfigSchemaPointer(targetDir, createdPaths)
+  const renderedConfig = DEFAULT_CONFIG_JSONC_TEMPLATE.replace(
+    `./${NODE_MODULES_SCHEMA_RELATIVE_PATH}`,
+    schemaPointer,
   )
+  await writeTextIfNeeded(configPath, DEFAULT_CONFIG_FILENAME, renderedConfig, true, createdPaths)
   await writeSecretsStoreIfMissing(secretsPath, createdPaths)
   await writeTextIfNeeded(
     path.join(targetDir, GITIGNORE_FILENAME),

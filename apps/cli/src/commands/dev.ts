@@ -541,12 +541,17 @@ function runDirectDevWorker(
     },
     onDevChange(message) {
       if (activeRuntime && activeAttachment && activeReloadTrigger) {
+        const runtimeForLog = activeRuntime
         void applyDevChangeMessage(
           activeRuntime,
           activeAttachment.watcher,
           message,
           activeReloadTrigger,
-        )
+        ).catch((error: unknown) => {
+          runtimeForLog.kernel.root
+            .logger(DEV_LOGGER_SCOPE)
+            .error({ err: error }, 'failed to apply supervisor dev-change notification')
+        })
       }
     },
   })

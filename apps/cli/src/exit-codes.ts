@@ -1,3 +1,8 @@
+import { ElysiaError, ErrorDomain } from '@elysia-ai/kernel'
+
+const CLI_INVALID_ARGS_CODE = 'CLI_INVALID_ARGS' as const
+const HTTP_STATUS_BAD_REQUEST = 400
+
 /**
  * Deterministic process exit codes recognized by `@elysia-ai/cli` and its supervisor.
  *
@@ -74,13 +79,29 @@ export function formatCliError(error: unknown): string {
 }
 
 /**
+ * Construct a structured {@link ElysiaError} for CLI flag/argument usage errors.
+ *
+ * @param message - Human-readable CLI usage error description.
+ * @returns Structured {@link ElysiaError} with code `CLI_INVALID_ARGS`.
+ */
+export function createCliUsageError(message: string): ElysiaError {
+  return new ElysiaError({
+    code: CLI_INVALID_ARGS_CODE,
+    domain: ErrorDomain.KERNEL,
+    message,
+    httpStatus: HTTP_STATUS_BAD_REQUEST,
+    retryable: false,
+  })
+}
+
+/**
  * Read the required argument value following a CLI option flag (such as `--config` or `--secrets`).
  *
  * @param argv - Command argument array.
  * @param flagIndex - Index of the option flag token inside `argv`.
  * @param flagName - Flag label included in the error message when missing.
  * @returns Non-flag argument value at `flagIndex + 1`.
- * @throws {Error} When the value is missing or starts with `'-'`.
+ * @throws {ElysiaError} When the value is missing or starts with `'-'`.
  */
 export function readNextFlagValue(
   argv: readonly string[],
@@ -89,7 +110,7 @@ export function readNextFlagValue(
 ): string {
   const value = argv[flagIndex + 1]
   if (value === undefined || value.startsWith('-')) {
-    throw new Error(`选项 ${flagName} 缺少参数值`)
+    throw createCliUsageError(`选项 ${flagName} 缺少参数值`)
   }
   return value
 }

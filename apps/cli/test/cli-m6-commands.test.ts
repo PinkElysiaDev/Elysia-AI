@@ -25,6 +25,7 @@ import {
 import { DEFAULT_WEBUI_AUTH_RELATIVE_PATH, WebuiAuthManager, WebuiRole } from '@elysia-ai/webui'
 import { afterEach, describe, expect, it } from 'vitest'
 import { runCli } from '../src/bin.ts'
+import { runConfigValidateCommand } from '../src/commands/config-validate.ts'
 import {
   parseDevCommandArgs,
   resolveAffectedEntriesForFiles,
@@ -735,5 +736,55 @@ describe('elysia export-session Cursor Streaming & Full Secret Redaction', () =>
     })
     expect(missingResult.exitCode).toBe(ExitCode.FATAL_STARTUP)
     expect(missingOutput.stderr[0]).toContain('找不到会话')
+  })
+
+  it('keeps doctor side-effect-free on missing data/, reports disk-and-spills & EISDIR hints, and bundles standalone init schema', async () => {
+    const emptyDir = await createTempDir('doctor-readonly-probe-')
+    const missingDataPath = path.join(emptyDir, 'data')
+
+    // 1. Running doctor against a directory without data/ must NOT create data/ and must include disk-and-spills
+    const readOnlyDoctor = await runDoctorCommand({
+      configPath: path.join(emptyDir, 'elysia.config.json'),
+      isJsonOutput: true,
+      nodeVersion: CURRENT_NODE_VERSION,
+      ...createOutputCapture(),
+    })
+    await expect(fs.access(missingDataPath)).rejects.toThrow()
+    expect(readOnlyDoctor.report.items.find((i) => i.id === 'data-dir-access')?.severity).toBe(
+      DoctorSeverity.PASS,
+    )
+    expect(readOnlyDoctor.report.items.find((i) => i.id === 'disk-and-spills')?.severity).toBe(
+      DoctorSeverity.PASS,
+    )
+
+    // 2. Passing a directory path to doctor & config validate produces explicit EISDIR hint
+    const dirDoctor = await runDoctorCommand({
+      configPath: emptyDir,
+      isJsonOutput: true,
+      nodeVersion: CURRENT_NODE_VERSION,
+      ...createOutputCapture(),
+    })
+    expect(dirDoctor.report.items.find((i) => i.id === 'config-validation')?.detail).toContain(
+      '目录而非配置文件',
+    )
+    const dirValidate = await runConfigValidateCommand({
+      configPath: emptyDir,
+      ...createOutputCapture(),
+    })
+    expect(dirValidate.exitCode).toBe(ExitCode.FATAL_STARTUP)
+    expect(dirValidate.issues[0]?.message).toContain('目录而非配置文件')
+
+    // 3. Standalone elysia init copies bundled JSON Schema to .elysia/elysia.config.schema.json
+    const standaloneDir = await createTempDir('init-standalone-schema-')
+    const initRes = await runInitCommand({ targetDir: standaloneDir, ...createOutputCapture() })
+    expect(initRes.exitCode).toBe(ExitCode.OK)
+    expect(initRes.createdPaths).toContain('.elysia/elysia.config.schema.json')
+    const copiedSchema = await fs.readFile(
+      path.join(standaloneDir, '.elysia', 'elysia.config.schema.json'),
+      'utf8',
+    )
+    expect(copiedSchema).toContain('"schemaVersion"')
+    const generatedConfig = await fs.readFile(initRes.configPath, 'utf8')
+    expect(generatedConfig).toContain('"$schema": "./.elysia/elysia.config.schema.json"')
   })
 })

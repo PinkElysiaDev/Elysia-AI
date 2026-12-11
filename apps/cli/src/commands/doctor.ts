@@ -1,4 +1,5 @@
 import { randomBytes } from 'node:crypto'
+import { constants as fsConstants } from 'node:fs'
 import fs from 'node:fs/promises'
 import net from 'node:net'
 import path from 'node:path'
@@ -31,6 +32,7 @@ import {
 import { DEFAULT_WEBUI_AUTH_RELATIVE_PATH } from '@elysia-ai/webui'
 import {
   type CliOutputOptions,
+  createCliUsageError,
   ExitCode,
   formatCliError,
   readNextFlagValue,
@@ -109,8 +111,15 @@ const MIN_NODE_MINOR = 9
 const DECIMAL_RADIX = 10
 const UTF8_ENCODING = 'utf8'
 const ENOENT_ERRNO = 'ENOENT'
+const EISDIR_ERRNO = 'EISDIR'
 const WINDOWS_PLATFORM = 'win32'
 const DATA_DIR_NAME = 'data'
+const SPILLS_DIR_NAME = 'spills'
+const BYTES_PER_MEBIBYTE = 1_048_576
+const MIN_FREE_DISK_FAIL_MIB = 256
+const MIN_FREE_DISK_WARN_MIB = 1_024
+const MAX_SPILLS_WARN_MIB = 512
+const MAX_SPILL_SCAN_ENTRIES = 10_000
 const PROBE_RANDOM_BYTES = 6
 const JSON_INDENT_SPACES = 2
 const SQLITE_INTEGRITY_OK = 'ok'
@@ -119,6 +128,7 @@ const CHECK_ID_NODE = 'node-runtime'
 const CHECK_ID_CONFIG = 'config-validation'
 const CHECK_ID_PERMS = 'secret-permissions'
 const CHECK_ID_DATA_DIR = 'data-dir-access'
+const CHECK_ID_DISK_SPILLS = 'disk-and-spills'
 const CHECK_ID_WEBUI_PORT = 'webui-port'
 const CHECK_ID_DATABASE = 'database-health'
 const CHECK_ID_SANDBOX = 'host-sandbox'
@@ -168,7 +178,20 @@ async function readRawConfigOrIssue(
   try {
     return { ok: true, rawJsonc: await fs.readFile(configPath, UTF8_ENCODING) }
   } catch (error: unknown) {
-    const isMissing = readErrnoCode(error) === ENOENT_ERRNO
+    const errnoCode = readErrnoCode(error)
+    if (errnoCode === EISDIR_ERRNO) {
+      return {
+        ok: false,
+        item: {
+          id: CHECK_ID_CONFIG,
+          title: '配置文件与密钥引用',
+          severity: DoctorSeverity.FAIL,
+          detail: `指定路径是一个目录而非配置文件：${configPath}`,
+          suggestion: `请传入具体配置文件路径（例如 ${path.join(configPath, DEFAULT_CONFIG_FILENAME)}）。`,
+        },
+      }
+    }
+    const isMissing = errnoCode === ENOENT_ERRNO
     return {
       ok: false,
       item: {
@@ -352,13 +375,77 @@ async function checkSecretFilePermissions(
   }
 }
 
+async function findDeepestExistingDirectory(targetDir: string): Promise<string | null> {
+  let cursor = path.resolve(targetDir)
+  while (true) {
+    try {
+      const stat = await fs.stat(cursor)
+      if (stat.isDirectory()) return cursor
+      return null
+    } catch (error: unknown) {
+      if (readErrnoCode(error) !== ENOENT_ERRNO) return null
+      const parent = path.dirname(cursor)
+      if (parent === cursor) return null
+      cursor = parent
+    }
+  }
+}
+
 async function checkDataDirectoryAccess(rootDir: string): Promise<DoctorCheckItem> {
   const dataDir = path.join(rootDir, DATA_DIR_NAME)
+  try {
+    const stat = await fs.stat(dataDir)
+    if (!stat.isDirectory()) {
+      return {
+        id: CHECK_ID_DATA_DIR,
+        title: '数据目录读写权限',
+        severity: DoctorSeverity.FAIL,
+        detail: `数据目录路径被非目录文件占用：${dataDir}`,
+        suggestion: '请移走或重命名冲突文件，确保 `data/` 为可读写目录。',
+      }
+    }
+  } catch (error: unknown) {
+    if (readErrnoCode(error) !== ENOENT_ERRNO) {
+      return {
+        id: CHECK_ID_DATA_DIR,
+        title: '数据目录读写权限',
+        severity: DoctorSeverity.FAIL,
+        detail: `无法检查数据目录（${dataDir}）：${formatCliError(error)}`,
+        suggestion: '请检查运行用户对部署目录的访问权限。',
+      }
+    }
+    const existingAncestor = await findDeepestExistingDirectory(rootDir)
+    if (existingAncestor === null) {
+      return {
+        id: CHECK_ID_DATA_DIR,
+        title: '数据目录读写权限',
+        severity: DoctorSeverity.FAIL,
+        detail: `部署根目录不可访问：${rootDir}`,
+        suggestion: '请确认部署目录存在且运行用户具备创建 `data/` 目录的权限。',
+      }
+    }
+    try {
+      await fs.access(existingAncestor, fsConstants.R_OK | fsConstants.W_OK)
+      return {
+        id: CHECK_ID_DATA_DIR,
+        title: '数据目录读写权限',
+        severity: DoctorSeverity.PASS,
+        detail: `数据目录尚未创建（只读探测未写入），父目录可读写：${existingAncestor}`,
+      }
+    } catch (accessError: unknown) {
+      return {
+        id: CHECK_ID_DATA_DIR,
+        title: '数据目录读写权限',
+        severity: DoctorSeverity.FAIL,
+        detail: `父目录不可读写（${existingAncestor}）：${formatCliError(accessError)}`,
+        suggestion: '请检查运行用户对部署目录的读写权限。',
+      }
+    }
+  }
+
   const probeName = `.doctor-probe-${String(process.pid)}-${randomBytes(PROBE_RANDOM_BYTES).toString('hex')}`
   const probePath = path.join(dataDir, probeName)
-
   try {
-    await fs.mkdir(dataDir, { recursive: true })
     await fs.writeFile(probePath, 'ok', UTF8_ENCODING)
     await fs.readFile(probePath, UTF8_ENCODING)
     await fs.unlink(probePath)
@@ -377,6 +464,90 @@ async function checkDataDirectoryAccess(rootDir: string): Promise<DoctorCheckIte
       detail: `数据目录不可读写（${dataDir}）：${formatCliError(error)}`,
       suggestion: '请检查运行用户对 `data/` 目录的读写与创建文件权限。',
     }
+  }
+}
+
+async function computeDirectoryBytesSafely(dirPath: string): Promise<number> {
+  let totalBytes = 0
+  let scannedEntries = 0
+  const stack: string[] = [dirPath]
+
+  while (stack.length > 0 && scannedEntries < MAX_SPILL_SCAN_ENTRIES) {
+    const currentDir = stack.pop()
+    if (currentDir === undefined) break
+    let entries: Awaited<ReturnType<typeof fs.readdir>>
+    try {
+      entries = await fs.readdir(currentDir, { withFileTypes: true })
+    } catch {
+      continue
+    }
+    for (const entry of entries) {
+      scannedEntries += 1
+      if (scannedEntries > MAX_SPILL_SCAN_ENTRIES) break
+      const fullPath = path.join(currentDir, String(entry.name))
+      if (entry.isDirectory()) {
+        stack.push(fullPath)
+      } else if (entry.isFile()) {
+        const stat = await fs.stat(fullPath).catch(() => null)
+        if (stat !== null) totalBytes += stat.size
+      }
+    }
+  }
+  return totalBytes
+}
+
+async function checkDiskAndSpills(rootDir: string): Promise<DoctorCheckItem> {
+  const existingDir = await findDeepestExistingDirectory(rootDir)
+  if (existingDir === null) {
+    return {
+      id: CHECK_ID_DISK_SPILLS,
+      title: '磁盘剩余空间与溢写占用',
+      severity: DoctorSeverity.WARN,
+      detail: `跳过磁盘检查：找不到可探测目录（${rootDir}）`,
+    }
+  }
+
+  let freeMiB: number | null = null
+  try {
+    const stats = await fs.statfs(existingDir)
+    freeMiB = Math.floor((Number(stats.bavail) * Number(stats.bsize)) / BYTES_PER_MEBIBYTE)
+  } catch (error: unknown) {
+    return {
+      id: CHECK_ID_DISK_SPILLS,
+      title: '磁盘剩余空间与溢写占用',
+      severity: DoctorSeverity.WARN,
+      detail: `无法读取磁盘空间（${existingDir}）：${formatCliError(error)}`,
+    }
+  }
+
+  const spillsDir = path.join(rootDir, DATA_DIR_NAME, SPILLS_DIR_NAME)
+  const spillBytes = await computeDirectoryBytesSafely(spillsDir)
+  const spillMiB = Math.round((spillBytes / BYTES_PER_MEBIBYTE) * 10) / 10
+  const summary = `磁盘可用约 ${String(freeMiB)} MiB；data/spills 占用 ${String(spillMiB)} MiB`
+
+  if (freeMiB < MIN_FREE_DISK_FAIL_MIB) {
+    return {
+      id: CHECK_ID_DISK_SPILLS,
+      title: '磁盘剩余空间与溢写占用',
+      severity: DoctorSeverity.FAIL,
+      detail: `${summary}（低于 ${String(MIN_FREE_DISK_FAIL_MIB)} MiB 危险阈值）`,
+      suggestion: '请尽快释放宿主机磁盘空间并清理过期的日志、备份或 `data/spills/` 文件。',
+    }
+  }
+  if (freeMiB < MIN_FREE_DISK_WARN_MIB || spillMiB > MAX_SPILLS_WARN_MIB) {
+    return {
+      id: CHECK_ID_DISK_SPILLS,
+      title: '磁盘剩余空间与溢写占用',
+      severity: DoctorSeverity.WARN,
+      detail: summary,
+      suggestion: '建议留意磁盘剩余空间，必要时清理旧日志或 `data/spills/` 溢写缓存。',
+    }
+  }
+  return {
+    id: CHECK_ID_DISK_SPILLS,
+    title: '磁盘剩余空间与溢写占用',
+    severity: DoctorSeverity.PASS,
+    detail: summary,
   }
 }
 
@@ -697,7 +868,7 @@ export function parseDoctorArgs(
         shouldFixPerms = true
         break
       default:
-        throw new Error(`未知 doctor 选项："${token}"`)
+        throw createCliUsageError(`未知 doctor 选项："${token}"`)
     }
   }
 
@@ -727,6 +898,7 @@ async function collectDoctorCheckItems(params: {
     params.shouldFixPerms,
   )
   const dataDirItem = await checkDataDirectoryAccess(params.rootDir)
+  const diskSpillsItem = await checkDiskAndSpills(params.rootDir)
   const portItem = await checkWebuiPort(configOutcome.config)
   const dbItem = await checkDatabaseHealth(configOutcome.config, params.rootDir)
   const sandboxItem = await checkHostSandbox(
@@ -739,6 +911,7 @@ async function collectDoctorCheckItems(params: {
     configOutcome.item,
     permsItem,
     dataDirItem,
+    diskSpillsItem,
     portItem,
     dbItem,
     sandboxItem,

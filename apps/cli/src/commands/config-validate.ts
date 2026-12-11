@@ -21,6 +21,7 @@ import { DEFAULT_CONFIG_FILENAME } from './init.ts'
 
 const UTF8_ENCODING = 'utf8'
 const ENOENT_ERRNO = 'ENOENT'
+const EISDIR_ERRNO = 'EISDIR'
 const FIRST_LINE_OR_COLUMN = 1
 const ROOT_POINTER = ''
 
@@ -55,7 +56,19 @@ export interface ConfigValidateResult {
 }
 
 function createReadFailureIssue(configPath: string, error: unknown): ConfigValidationIssue {
-  const isMissing = readErrnoCode(error) === ENOENT_ERRNO
+  const errnoCode = readErrnoCode(error)
+  if (errnoCode === EISDIR_ERRNO) {
+    return {
+      code: ConfigErrorCode.SYNTAX_ERROR,
+      filePath: configPath,
+      line: FIRST_LINE_OR_COLUMN,
+      column: FIRST_LINE_OR_COLUMN,
+      jsonPointer: ROOT_POINTER,
+      message: `指定路径是一个目录而非配置文件：${configPath}`,
+      suggestion: `请传入具体配置文件路径（例如 ${path.join(configPath, DEFAULT_CONFIG_FILENAME)}）。`,
+    }
+  }
+  const isMissing = errnoCode === ENOENT_ERRNO
   return {
     code: ConfigErrorCode.SYNTAX_ERROR,
     filePath: configPath,

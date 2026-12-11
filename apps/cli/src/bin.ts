@@ -25,6 +25,7 @@ import {
 import { type BrowserOpenFn, runWebCommand } from './commands/web.ts'
 import {
   type CliOutputOptions,
+  createCliUsageError,
   ExitCode,
   formatCliError,
   readNextFlagValue,
@@ -117,10 +118,10 @@ function parseInitArgs(
       continue
     }
     if (token.startsWith('-')) {
-      throw new Error(`未知 init 选项："${token}"`)
+      throw createCliUsageError(`未知 init 选项："${token}"`)
     }
     if (hasTargetDir) {
-      throw new Error(`多余的位置参数："${token}"`)
+      throw createCliUsageError(`多余的位置参数："${token}"`)
     }
     targetDir = path.resolve(cwd, token)
     hasTargetDir = true
@@ -145,10 +146,10 @@ function parseConfigValidateArgs(args: readonly string[]): {
       continue
     }
     if (token.startsWith('-')) {
-      throw new Error(`未知 config validate 选项："${token}"`)
+      throw createCliUsageError(`未知 config validate 选项："${token}"`)
     }
     if (configPath !== undefined) {
-      throw new Error(`多余的位置参数："${token}"`)
+      throw createCliUsageError(`多余的位置参数："${token}"`)
     }
     configPath = token
   }
@@ -485,7 +486,12 @@ export {
 } from './supervisor.ts'
 
 if (isDirectModuleExecution(import.meta.url)) {
-  void runCli(process.argv.slice(CLI_ARG_OFFSET)).then((exitCode) => {
-    process.exitCode = exitCode
-  })
+  void runCli(process.argv.slice(CLI_ARG_OFFSET))
+    .then((exitCode) => {
+      process.exitCode = exitCode
+    })
+    .catch((error: unknown) => {
+      process.stderr.write(`CLI 发生未预期错误：${formatCliError(error)}\n`)
+      process.exitCode = ExitCode.FATAL_STARTUP
+    })
 }
