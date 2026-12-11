@@ -40,6 +40,7 @@ import { ConfigPage } from './pages/ConfigPage.tsx'
 import { DashboardPage } from './pages/DashboardPage.tsx'
 import { FiltersPage } from './pages/FiltersPage.tsx'
 import { LogsPage } from './pages/LogsPage.tsx'
+import { MemoryPage } from './pages/MemoryPage.tsx'
 import { PermissionsPage } from './pages/PermissionsPage.tsx'
 
 const QUERY_STALE_TIME_MS = 10_000
@@ -55,6 +56,8 @@ const ROUTE_TO_STUDIO_PAGE: Readonly<Record<string, StudioPage>> = {
   '/filters': StudioPage.FILTERS,
   '/permissions': StudioPage.PERMISSIONS,
   '/channels': StudioPage.CHANNELS,
+  '/memory': StudioPage.MEMORY,
+  '/memories': StudioPage.MEMORY,
   '/logs': StudioPage.LOGS,
   '/chat': StudioPage.CHAT,
   '/extensions': StudioPage.EXTENSIONS,
@@ -300,6 +303,9 @@ function renderActiveWorkspace(params: ActiveWorkspaceParams): JSX.Element {
   if (activePage === StudioPage.CHANNELS) {
     return <ChannelsPage rpcClient={rpcClient} isReadOnly={isReadOnly} />
   }
+  if (activePage === StudioPage.MEMORY) {
+    return <MemoryPage rpcClient={rpcClient} isReadOnly={isReadOnly} />
+  }
   if (activePage === StudioPage.LOGS) return <LogsPage rpcClient={rpcClient} />
   if (activePage === StudioPage.CHAT) {
     return <ChatPage rpcClient={rpcClient} isReadOnly={isReadOnly} />
@@ -470,6 +476,12 @@ function buildPaletteActions(
       label: '在线 Bot 与频道路由诊断',
       section: '导航',
       onSelect: () => setActivePage(StudioPage.CHANNELS),
+    },
+    {
+      id: 'nav-memory',
+      label: '四维长期记忆浏览器',
+      section: '导航',
+      onSelect: () => setActivePage(StudioPage.MEMORY),
     },
     {
       id: 'nav-logs',
