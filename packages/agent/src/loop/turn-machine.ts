@@ -506,7 +506,7 @@ function createSyntheticInterruptedToolResult(
 }
 
 /**
- * Deterministic 8-phase Agent TurnMachine driving input persistence, `agent/pre-step`,
+ * Deterministic 10-state Agent TurnMachine driving input persistence, `agent/pre-step`,
  * LLM streaming, `finishReason === 'length'` auto-continuation, `assistant.attempt` audit trails,
  * ordered tool execution, `agent/turn-stopping`, and abort convergence with paired synthetic tool results.
  */
@@ -925,6 +925,11 @@ export class TurnMachine {
       metadata: this.options.metadata,
       onAwaitingApproval: () => {
         this.setPhase(TurnPhase.AWAITING_PERMISSION)
+      },
+      onApprovalResumed: () => {
+        if (!this.options.signal.aborted) {
+          this.setPhase(TurnPhase.EXECUTING_TOOLS)
+        }
       },
       onItemSettled: (index, item) => {
         this.settledToolsByIndex.set(index, item)

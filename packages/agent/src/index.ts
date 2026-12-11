@@ -1,7 +1,7 @@
 /**
  * Public entrypoint for `@elysia-ai/agent`: L3 platform-agnostic Agent kernel,
  * LLM streaming gateway (`ctx.llm`), event-sourced session store & projection,
- * conservative crash recovery, Durable Inbox, 8-phase TurnMachine, five-gate tool
+ * conservative crash recovery, Durable Inbox, 10-state TurnMachine, five-gate tool
  * security pipeline & CAS approval broker, optional OS sandbox backends (`linux-bwrap`,
  * `macos-seatbelt`, `windows-guard`), `tool_search` deferred loader, streaming
  * tool prefetching, spill store, three-tier compaction, four-dimensional long-term

@@ -269,6 +269,12 @@ export interface FiveGateStepOptions extends ToolStepExecutionOptions {
     readonly toolCallId: string
     readonly toolName: string
   }) => void
+  /** Optional callback invoked once G3 human approval settles so TurnMachine can restore `EXECUTING_TOOLS`. */
+  readonly onApprovalResumed?: (details: {
+    readonly toolCallId: string
+    readonly toolName: string
+    readonly status: ApprovalStatus
+  }) => void
   /** Optional callback invoked after a full batch settles, receiving results strictly in model order. */
   readonly onBatchCommit?: (orderedItems: readonly ToolBatchExecutionItem[]) => Promise<void> | void
   /** Optional legacy single-use escalation rationale string forcing G3 approval before execution. */
@@ -1469,6 +1475,11 @@ export class FiveGateToolPipeline {
       mintedEditedContexts,
     )
     stepOptions.signal.throwIfAborted()
+    stepOptions.onApprovalResumed?.({
+      toolCallId: call.toolCallId,
+      toolName: entry.name,
+      status: resolution.status,
+    })
     return this.evaluateGate3Resolution(
       entry,
       entryMetadata,

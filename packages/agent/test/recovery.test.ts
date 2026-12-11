@@ -787,6 +787,76 @@ describe('rehydrated unexpired approval recovery across AgentService restart', (
     expect(thread?.events.some((event) => event.type === AgentEventType.TURN_ABORTED)).toBe(true)
   })
 
+  it('queues concurrent submitTurn while session awaits rehydrated approval and drains after tool.result commits', async () => {
+    const dbUrl = await createTempSqliteUrl()
+    const { sessionId, approvalId } = await createPendingApprovalBeforeRestart({
+      dbUrl,
+      toolCallId: 'call_restart_queued_turn',
+      approvalTimeoutMs: FUTURE_EXPIRY_OFFSET_MS,
+    })
+
+    const observedPrompts: unknown[] = []
+    const { kernel: kernel2 } = await bootRestartKernel({ dbUrl })
+    kernel2.root.llm.registerProvider({
+      id: RESTART_PROVIDER_ID,
+      listModels: () => [
+        {
+          id: RESTART_MODEL_ID,
+          providerId: RESTART_PROVIDER_ID,
+          modelName: 'v1',
+          capabilities: {
+            contextWindow: CONTEXT_WINDOW_SIZE,
+            maxOutputTokens: MAX_OUTPUT_TOKENS,
+            supportsTools: true,
+            supportsVision: false,
+            supportsThinking: false,
+            supportsPromptCache: false,
+          },
+        },
+      ],
+      stream(req) {
+        observedPrompts.push(req.messages)
+        return {
+          async *[Symbol.asyncIterator]() {
+            yield { type: 'message_start', model: req.modelId }
+            yield { type: 'block_start', index: 0, blockType: 'text' }
+            yield { type: 'text_delta', index: 0, text: 'Follow-up after approval' }
+            yield { type: 'block_stop', index: 0 }
+            yield { type: 'message_stop', finishReason: FinishReason.STOP }
+          },
+        }
+      },
+    })
+    let executedCount = 0
+    registerDeployTool(kernel2, () => {
+      executedCount += 1
+    })
+
+    // Submitting a new turn while session is still WAITING_APPROVAL must enqueue to Durable Inbox
+    const queuedHandle = await kernel2.root.agent.submitTurn({
+      sessionId,
+      content: [{ type: ContentBlockType.TEXT, text: 'Status check after deploy' }],
+      principal: { userId: 'u-restart-queued', displayName: 'Tester', role: 'admin', isAdmin: true },
+    })
+    expect(queuedHandle.queued).toBe(true)
+    expect(observedPrompts).toHaveLength(0)
+
+    // Approving the rehydrated ticket executes the recovered tool first, then drains the queued turn
+    const resolved = await kernel2.root.agent.resolveApproval({
+      approvalId,
+      decision: 'approved',
+      resolvedByUserId: 'admin-rehydrate',
+    })
+    expect(resolved.status).toBe('resolved')
+
+    const followUpOutcome = await queuedHandle.done
+    expect(followUpOutcome.finalPhase).toBe(TurnPhase.COMPLETED)
+    expect(executedCount).toBe(1)
+    expect(observedPrompts).toHaveLength(1)
+    // The follow-up turn prompt MUST see the recovered tool_result (never stripped as orphan!)
+    expect(JSON.stringify(observedPrompts[0])).toContain('call_restart_queued_turn')
+  })
+
   it('never transitions session status to RUNNING when standalone ApprovalBroker resolves without an active waiter', async () => {
     const { db, appender } = await createRecoveryHarness()
     let clockMs = NOW_TIMESTAMP_MS

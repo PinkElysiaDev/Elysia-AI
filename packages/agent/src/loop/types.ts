@@ -61,7 +61,7 @@ const MIN_SHUTDOWN_GRACE_MS = 100
 const MAX_SHUTDOWN_GRACE_MS = 60_000
 
 /**
- * Authoritative 10-state snake_case phases of the 8-phase deterministic TurnMachine
+ * Authoritative 10-state snake_case phases of the deterministic TurnMachine
  * (7 active execution phases + 3 terminal phases).
  */
 export const TurnPhase = {

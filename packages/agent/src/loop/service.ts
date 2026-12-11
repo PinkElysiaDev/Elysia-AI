@@ -655,7 +655,7 @@ function startUnrefIntervalTask(
  * Core L3 platform-agnostic Agent service (`ctx.agent`).
  *
  * Manages persisted sessions, startup conservative crash recovery, Durable Inbox queuing,
- * concurrent 8-phase {@link TurnMachine} execution, and caller-scoped Zod tool registration.
+ * concurrent 10-state {@link TurnMachine} execution, and caller-scoped Zod tool registration.
  * Strictly zero dependencies on `@elysia-ai/protocol` or `@elysia-ai/runtime`.
  */
 export class AgentService extends Service implements AgentServiceApi {
@@ -1699,6 +1699,11 @@ export class AgentService extends Service implements AgentServiceApi {
       return this.enqueueWhileSessionBusy(input, activeTurn)
     }
 
+    const runtime = this.requireActiveRuntime()
+    if (await this.isSessionAwaitingRehydratedApproval(runtime, session)) {
+      return this.enqueueWhileAwaitingRehydratedApproval(input)
+    }
+
     const loopConfig = this.readLoopConfig()
     if (this.activeTurnsBySession.size >= loopConfig.maxConcurrentTurns) {
       return this.enqueueForConcurrencyLimit(input, loopConfig)
@@ -1772,6 +1777,31 @@ export class AgentService extends Service implements AgentServiceApi {
       })
     }
 
+    return this.registerFollowupWaiterHandle(input.sessionId, enqueued.item, input.signal)
+  }
+
+  private async isSessionAwaitingRehydratedApproval(
+    runtime: ActiveAgentRuntime,
+    session: AgentSessionRecord,
+  ): Promise<boolean> {
+    if (session.status === AgentSessionStatus.WAITING_APPROVAL) return true
+    return this.hasRemainingPendingApprovals(runtime, session.id)
+  }
+
+  private async enqueueWhileAwaitingRehydratedApproval(
+    input: SubmitTurnInput,
+  ): Promise<TurnHandle> {
+    const { inbox } = this.requireActiveRuntime()
+    const enqueued = await inbox.enqueue({
+      sessionId: input.sessionId,
+      content: input.content,
+      principal: input.principal,
+      requestedMode: InboxMode.FOLLOWUP,
+      activeTurnPrincipal: null,
+      modelId: input.modelId,
+      systemSections: input.systemSections,
+      metadata: input.metadata,
+    })
     return this.registerFollowupWaiterHandle(input.sessionId, enqueued.item, input.signal)
   }
 
@@ -2055,6 +2085,7 @@ export class AgentService extends Service implements AgentServiceApi {
     if (!runtime || runtime.appender.isClosed) return null
     const session = await runtime.appender.getSession(sessionId)
     if (!session || session.status === AgentSessionStatus.ARCHIVED) return null
+    if (await this.isSessionAwaitingRehydratedApproval(runtime, session)) return null
 
     return this.dequeueAndLaunchQueuedTurn(session, runtime.inbox)
   }

@@ -249,7 +249,7 @@ export function createNarrowedChildToolRegistry(
  *
  * Runs each subagent on its own dedicated persisted `agent_sessions` row using an isolated
  * narrowed {@link ToolRegistry}, a child {@link FiveGateToolPipeline}, and a deterministic
- * 8-phase {@link TurnMachine} wired to parent cancellation signals and shared {@link ApprovalBroker}.
+ * 10-state {@link TurnMachine} wired to parent cancellation signals and shared {@link ApprovalBroker}.
  */
 export class InProcessAgentBackend implements AgentExecutionBackend {
   /** Authoritative backend identifier for built-in in-process execution. */

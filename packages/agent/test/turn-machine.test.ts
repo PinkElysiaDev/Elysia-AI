@@ -269,7 +269,7 @@ async function* yieldToolCallsResponse(
   yield { type: 'message_stop', finishReason: FinishReason.TOOL_USE }
 }
 
-describe('TurnMachine 8-phase lifecycle', () => {
+describe('TurnMachine 10-state lifecycle', () => {
   it('completes a plain text turn with contiguous event seq, lifecycle events, and token totals', async () => {
     const harness = await createTurnHarness()
     harness.registerScriptedProvider(() => yieldTextResponse('Hello from Elysia!'))
