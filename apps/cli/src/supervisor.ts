@@ -39,6 +39,12 @@ export const DEFAULT_CRASH_WINDOW_MS = 60_000
 /** Default unexpected crashes inside {@link DEFAULT_CRASH_WINDOW_MS} before opening the circuit breaker. */
 export const DEFAULT_MAX_CRASHES_IN_WINDOW = 5
 
+/** Default rolling window in milliseconds for counting controlled exit-51 reloads (60 seconds). */
+export const DEFAULT_RELOAD_WINDOW_MS = 60_000
+
+/** Default maximum controlled reloads (exit 51) allowed inside {@link DEFAULT_RELOAD_WINDOW_MS} before halting reload loops. */
+export const DEFAULT_MAX_RELOADS_IN_WINDOW = 5
+
 /** Default continuous ready uptime in milliseconds after which crash backoff counters reset (30 seconds). */
 export const DEFAULT_STABLE_UPTIME_MS = 30_000
 
@@ -174,6 +180,10 @@ export interface SupervisorOptions extends CliOutputOptions {
   readonly crashWindowMs?: number
   /** Maximum unexpected crashes allowed within `crashWindowMs` before tripping breaker (defaults to `5`). */
   readonly maxCrashesInWindow?: number
+  /** Rolling window in milliseconds for counting controlled exit-51 reloads (defaults to `60_000`). */
+  readonly reloadWindowMs?: number
+  /** Maximum controlled exit-51 reloads allowed within `reloadWindowMs` before halting runaway loops (defaults to `5`). */
+  readonly maxReloadsInWindow?: number
   /** Continuous ready uptime in milliseconds required to reset backoff counters (defaults to `30_000`). */
   readonly stableUptimeMs?: number
   /** Initial exponential backoff delay in milliseconds (defaults to `1_000`). */
@@ -220,6 +230,8 @@ interface ResolvedSupervisorConfig {
   readonly forceKillGraceMs: number
   readonly crashWindowMs: number
   readonly maxCrashesInWindow: number
+  readonly reloadWindowMs: number
+  readonly maxReloadsInWindow: number
   readonly stableUptimeMs: number
   readonly backoffBaseMs: number
   readonly backoffMaxMs: number
@@ -268,6 +280,8 @@ function resolveSupervisorConfig(options: SupervisorOptions): ResolvedSupervisor
     forceKillGraceMs: options.forceKillGraceMs ?? DEFAULT_FORCE_KILL_GRACE_MS,
     crashWindowMs: options.crashWindowMs ?? DEFAULT_CRASH_WINDOW_MS,
     maxCrashesInWindow: Math.max(1, options.maxCrashesInWindow ?? DEFAULT_MAX_CRASHES_IN_WINDOW),
+    reloadWindowMs: options.reloadWindowMs ?? DEFAULT_RELOAD_WINDOW_MS,
+    maxReloadsInWindow: Math.max(1, options.maxReloadsInWindow ?? DEFAULT_MAX_RELOADS_IN_WINDOW),
     stableUptimeMs: options.stableUptimeMs ?? DEFAULT_STABLE_UPTIME_MS,
     backoffBaseMs: options.backoffBaseMs ?? DEFAULT_BACKOFF_BASE_MS,
     backoffMaxMs: options.backoffMaxMs ?? DEFAULT_BACKOFF_MAX_MS,
@@ -324,6 +338,7 @@ export class ProcessSupervisor {
   readonly #writeStdout: (line: string) => void
   readonly #writeStderr: (line: string) => void
   readonly #crashTimestamps: number[] = []
+  readonly #reloadTimestamps: number[] = []
   readonly #timers: WorkerTimers = {
     startupGrace: undefined,
     heartbeat: undefined,
@@ -780,6 +795,25 @@ export class ProcessSupervisor {
   }
 
   #handleControlledReload(): void {
+    const nowMs = this.#config.now()
+    const cutoffMs = nowMs - this.#config.reloadWindowMs
+    while (this.#reloadTimestamps.length > 0 && (this.#reloadTimestamps[0] ?? 0) < cutoffMs) {
+      this.#reloadTimestamps.shift()
+    }
+    this.#reloadTimestamps.push(nowMs)
+    if (this.#reloadTimestamps.length > this.#config.maxReloadsInWindow) {
+      const snapshot: CircuitBreakerSnapshot = Object.freeze({
+        crashesInWindow: this.#reloadTimestamps.length,
+        windowMs: this.#config.reloadWindowMs,
+      })
+      this.#writeStderr(
+        `Worker 在 ${String(snapshot.windowMs)}ms 内连续触发控制重载（退出码 51）${String(snapshot.crashesInWindow)} 次，超出上限 ${String(this.#config.maxReloadsInWindow)}，触发重载熔断并停止重启。`,
+      )
+      this.#options.onCircuitBreakerOpen?.(snapshot)
+      this.#finishRun(ExitCode.FATAL_STARTUP)
+      return
+    }
+
     this.#state = SupervisorState.CONTROLLED_RELOAD
     this.#consecutiveCrashCount = 0
     this.#crashTimestamps.length = 0

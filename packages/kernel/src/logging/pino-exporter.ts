@@ -474,6 +474,25 @@ function findHighestDailySequence(targetDir: string, dateKey: string): number {
   return highestSeq
 }
 
+const DEFAULT_FILE_SINK_BREAKER_COOLDOWN_MS = 60_000
+
+function openAndStatAppendFd(filePath: string): {
+  readonly fd: number
+  readonly size: number
+} {
+  const openedFd = openSync(filePath, FILE_APPEND_FLAG)
+  try {
+    return { fd: openedFd, size: fstatSync(openedFd).size }
+  } catch (error: unknown) {
+    try {
+      closeSync(openedFd)
+    } catch {
+      // Preserve original fstat error after closing descriptor.
+    }
+    throw error
+  }
+}
+
 class DailyNdjsonFileSink {
   readonly #now: () => Date
   #dir: string | null = null
@@ -484,10 +503,17 @@ class DailyNdjsonFileSink {
   #maxFileBytes = DEFAULT_MAX_LOG_FILE_SIZE_MB * BYTES_PER_MEBIBYTE
   #maxDays = DEFAULT_MAX_LOG_DAYS
   #isTripped = false
+  #trippedAtMs: number | null = null
+  #droppedCount = 0
+  #breakerCooldownMs = DEFAULT_FILE_SINK_BREAKER_COOLDOWN_MS
   #activeFilePath: string | undefined = undefined
 
   constructor(now: () => Date) {
     this.#now = now
+  }
+
+  isConfigured(): boolean {
+    return this.#dir !== null
   }
 
   isEnabled(): boolean {
@@ -498,8 +524,14 @@ class DailyNdjsonFileSink {
     return this.#isTripped
   }
 
+  getDroppedCount(): number {
+    return this.#droppedCount
+  }
+
   tripCircuitBreaker(): void {
     this.#isTripped = true
+    this.#trippedAtMs = this.#now().getTime()
+    this.#droppedCount += 1
     this.#closeHandle()
   }
 
@@ -509,6 +541,8 @@ class DailyNdjsonFileSink {
 
   configure(options: LogFileSinkOptions | null): void {
     this.#isTripped = false
+    this.#trippedAtMs = null
+    this.#droppedCount = 0
     if (options === null || !options.enabled) {
       this.#dir = null
       this.#closeHandle()
@@ -526,12 +560,24 @@ class DailyNdjsonFileSink {
   }
 
   write(chunk: string): void {
-    if (this.#dir === null || this.#isTripped) return
-    const dateKey = formatUtcDateKey(this.#now())
+    if (this.#dir === null) return
+    const nowDate = this.#now()
+    if (this.#isTripped) {
+      const elapsedMs = nowDate.getTime() - (this.#trippedAtMs ?? 0)
+      if (elapsedMs < this.#breakerCooldownMs) {
+        this.#droppedCount += 1
+        return
+      }
+    }
+    const dateKey = formatUtcDateKey(nowDate)
     const chunkBytes = Buffer.byteLength(chunk, UTF8_ENCODING)
     const fd = this.#ensureWritableHandle(this.#dir, dateKey, chunkBytes)
     writeSync(fd, chunk, null, UTF8_ENCODING)
     this.#currentFileBytes += chunkBytes
+    if (this.#isTripped) {
+      this.#isTripped = false
+      this.#trippedAtMs = null
+    }
   }
 
   dispose(): void {
@@ -563,27 +609,25 @@ class DailyNdjsonFileSink {
     this.#closeHandle()
     let seq = initialSeq
     let filePath = path.join(targetDir, buildDailyLogFileName(dateKey, seq))
-    let openedFd = openSync(filePath, FILE_APPEND_FLAG)
-    let existingBytes = fstatSync(openedFd).size
+    let opened = openAndStatAppendFd(filePath)
 
-    if (existingBytes > 0 && existingBytes + nextChunkBytes > this.#maxFileBytes) {
+    if (opened.size > 0 && opened.size + nextChunkBytes > this.#maxFileBytes) {
       try {
-        closeSync(openedFd)
+        closeSync(opened.fd)
       } catch {
         // Ignore close error before advancing sequence.
       }
       seq += 1
       filePath = path.join(targetDir, buildDailyLogFileName(dateKey, seq))
-      openedFd = openSync(filePath, FILE_APPEND_FLAG)
-      existingBytes = fstatSync(openedFd).size
+      opened = openAndStatAppendFd(filePath)
     }
 
-    this.#fd = openedFd
+    this.#fd = opened.fd
     this.#activeDateKey = dateKey
     this.#activeSeq = seq
-    this.#currentFileBytes = existingBytes
+    this.#currentFileBytes = opened.size
     this.#activeFilePath = filePath
-    return openedFd
+    return opened.fd
   }
 
   #closeHandle(): void {
@@ -610,7 +654,7 @@ function createMultiplexDestination(
 ): LogDestinationStream {
   return {
     write(chunk: string): void {
-      if (fileSink.isEnabled()) {
+      if (fileSink.isConfigured()) {
         try {
           fileSink.write(chunk)
         } catch (error: unknown) {
@@ -754,6 +798,13 @@ export class PinoLogBridge {
    */
   isFileSinkCircuitTripped(): boolean {
     return this.#fileSink.isCircuitTripped()
+  }
+
+  /**
+   * Return the count of log records dropped while the file sink circuit breaker was tripped.
+   */
+  getFileSinkDroppedCount(): number {
+    return this.#fileSink.getDroppedCount()
   }
 
   /**

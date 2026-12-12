@@ -385,6 +385,31 @@ function isElementNode(value: unknown): value is Element {
   )
 }
 
+const ALLOWED_BUTTON_HREF_PROTOCOLS: ReadonlySet<string> = new Set(['http:', 'https:'])
+
+function validateButtonHref(href: string): void {
+  let parsed: URL
+  try {
+    parsed = new URL(href)
+  } catch {
+    throwInvalidElement(`Attribute "href" on <button> must be a valid http(s) URL`, {
+      type: ElementType.BUTTON,
+      attribute: 'href',
+      value: href,
+    })
+  }
+  if (!ALLOWED_BUTTON_HREF_PROTOCOLS.has(parsed.protocol)) {
+    throwInvalidElement(
+      `Attribute "href" on <button> only permits http: or https: URLs, received "${parsed.protocol}"`,
+      {
+        type: ElementType.BUTTON,
+        attribute: 'href',
+        protocol: parsed.protocol,
+      },
+    )
+  }
+}
+
 function createFrozenElement<T extends ElementType>(
   type: T,
   attrs: ElementAttrsMap[T],
@@ -392,6 +417,12 @@ function createFrozenElement<T extends ElementType>(
 ): Element<T> {
   if (!isValidElementType(type)) {
     throwInvalidElement(`Unknown element type "${String(type)}"`, { type })
+  }
+  if (type === ElementType.BUTTON) {
+    const buttonAttrs = attrs as ElementAttrsMap['button']
+    if (buttonAttrs.href !== undefined) {
+      validateButtonHref(buttonAttrs.href)
+    }
   }
   const frozenAttrs = Object.freeze({ ...attrs }) as ElementAttrsMap[T]
   const frozenChildren = Object.freeze([...children])
@@ -731,6 +762,9 @@ function coerceParsedAttrValue(
       value: rawValue,
       allowedValues: [...allowedEnumValues],
     })
+  }
+  if (type === ElementType.BUTTON && key === 'href') {
+    validateButtonHref(rawValue)
   }
   return rawValue
 }

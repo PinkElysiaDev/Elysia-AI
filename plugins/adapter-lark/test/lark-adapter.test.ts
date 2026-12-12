@@ -107,6 +107,7 @@ interface DefaultMockFetchOptions {
 class MockSecretConfigService extends Service {
   static readonly provide = 'config' as const
   private readonly secrets: ReadonlyMap<string, string>
+  webuiHost: string | undefined = undefined
 
   constructor(ctx: KernelHandle['root'], secrets: Readonly<Record<string, string>>) {
     super(ctx, MockSecretConfigService.provide)
@@ -115,6 +116,10 @@ class MockSecretConfigService extends Service {
 
   getSecret(key: string): string | undefined {
     return this.secrets.get(key)
+  }
+
+  getSnapshot(): { readonly data: { readonly webui?: { readonly host?: string } } } {
+    return { data: this.webuiHost !== undefined ? { webui: { host: this.webuiHost } } : {} }
   }
 }
 
@@ -1064,9 +1069,12 @@ describe('Lark Open Platform adapter (@elysia-ai/adapter-lark)', () => {
   })
 
   it('hardens chunked oversized webhook bodies (413), blocks javascript: link buttons, and scrubs caller-aborted errors', async () => {
-    const safeCard = buildLarkInteractiveCard([
-      h.button({ id: 'xss_btn', type: 'link', label: 'Bad', href: 'javascript:alert(1)' }),
-    ])
+    const forgedJavascriptButton = {
+      type: ElementType.BUTTON,
+      attrs: { id: 'xss_btn', type: 'link', label: 'Bad', href: 'javascript:alert(1)' },
+      children: [],
+    } as unknown as ReturnType<typeof h.button>
+    const safeCard = buildLarkInteractiveCard([forgedJavascriptButton])
     expect(JSON.stringify(safeCard)).not.toContain('javascript:')
     expect(JSON.stringify(safeCard)).toContain('xss_btn')
 
@@ -1898,7 +1906,20 @@ describe('Lark Open Platform adapter (@elysia-ai/adapter-lark)', () => {
       await tokenOnlyAdapter.stop()
     }
 
-    // 2. mountOnWebui + allowInsecureLocalOnly MUST fail closed when WebUI host is non-loopback (0.0.0.0)
+    // 2. Config layer MUST reject mountOnWebui + allowInsecureLocalOnly upfront, and runtime defense-in-depth
+    // MUST also resolve actual WebUI bind host from real ctx.config (failing closed on 0.0.0.0).
+    expect(() =>
+      LarkConfigSchema.parse({
+        mode: LarkMode.WEBHOOK,
+        appId: TEST_APP_ID,
+        botId: TEST_BOT_OPEN_ID,
+        appSecret: TEST_APP_SECRET,
+        allowInsecureLocalOnly: true,
+        apiBaseUrl: 'https://open.feishu.invalid',
+        webhook: { host: '127.0.0.1', port: 0, path: '/lark/webhook', mountOnWebui: true },
+      }),
+    ).toThrow(/mountOnWebui/)
+
     let mountedSubApp: LarkWebuiFetchApp | null = null
     kernel.root.provide('webui' as never, {
       registerPublicApp(_basePath, subApp) {
@@ -1909,20 +1930,23 @@ describe('Lark Open Platform adapter (@elysia-ai/adapter-lark)', () => {
       },
     } satisfies LarkWebuiHttpHostSeam)
 
-    const insecureWebuiConfig = LarkConfigSchema.parse({
-      mode: LarkMode.WEBHOOK,
-      appId: TEST_APP_ID,
-      botId: TEST_BOT_OPEN_ID,
-      appSecret: TEST_APP_SECRET,
+    const insecureWebuiConfig: LarkConfig = {
+      ...createBaseLarkConfig(),
+      encryptKey: undefined,
+      encryptKeySecretKey: undefined,
+      verificationToken: undefined,
+      verificationTokenSecretKey: undefined,
       allowInsecureLocalOnly: true,
-      apiBaseUrl: 'https://open.feishu.invalid',
-      webhook: { host: '127.0.0.1', port: 0, path: '/lark/webhook', mountOnWebui: true },
-    })
+      webhook: { ...createBaseLarkConfig().webhook, host: '127.0.0.1', mountOnWebui: true },
+    }
+
+    // Exercise real ctx.config resolution path (without injecting webuiHost override)
+    const configService = kernel.root.get('config' as never, true) as MockSecretConfigService
+    configService.webuiHost = '0.0.0.0'
 
     const nonLoopbackAdapter = new LarkWebhookAdapter(kernel.root, insecureWebuiConfig, {
       fetchFn: buildDefaultLarkMockFetch().fetchFn,
       getSecret: () => undefined,
-      webuiHost: '0.0.0.0',
     })
     await nonLoopbackAdapter.start(new AbortController().signal)
     try {
@@ -1945,10 +1969,10 @@ describe('Lark Open Platform adapter (@elysia-ai/adapter-lark)', () => {
       await nonLoopbackAdapter.stop()
     }
 
+    configService.webuiHost = '127.0.0.1'
     const loopbackAdapter = new LarkWebhookAdapter(kernel.root, insecureWebuiConfig, {
       fetchFn: buildDefaultLarkMockFetch().fetchFn,
       getSecret: () => undefined,
-      webuiHost: '127.0.0.1',
     })
     await loopbackAdapter.start(new AbortController().signal)
     try {

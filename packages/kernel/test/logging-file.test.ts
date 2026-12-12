@@ -479,4 +479,54 @@ describe('runtime.log.file daily NDJSON sink, L1 hot toggle, and prettyLogs', ()
       await booted.kernel.shutdown({ reason: ShutdownReason.MANUAL, exitCode: 0 })
     }
   })
+
+  it('tracks droppedCount when file sink circuit trips and auto-recovers via half-open probe after 60s cooldown', async () => {
+    const workspaceDir = await createTempWorkspaceDir()
+    const logsDir = path.join(workspaceDir, DEFAULT_LOGS_REL_DIR)
+    const redactor = createSecretRedactor()
+    const ringBuffer = createLogRingBuffer()
+    const capture = createCaptureDestination()
+    let currentTimeMs = Date.parse(DAY_ONE_ISO)
+
+    const bridge = createPinoLogBridge({
+      level: LogLevel.INFO,
+      redactor,
+      ringBuffer,
+      destination: capture.stream,
+      now: () => new Date(currentTimeMs),
+      fileSink: { rootDir: workspaceDir, enabled: true },
+    })
+
+    try {
+      // Remove logsDir and replace with a regular file so openSync fails and trips the circuit breaker.
+      await rm(logsDir, { recursive: true, force: true })
+      await writeFile(logsDir, 'blocking-file', UTF8_ENCODING)
+
+      bridge.emit({ level: LogLevel.INFO, scope: 'breaker', args: ['fail-write-1'] })
+      expect(bridge.isFileSinkCircuitTripped()).toBe(true)
+      expect(bridge.getFileSinkDroppedCount()).toBe(1)
+
+      // Within 60s cooldown, writes are counted as dropped without throwing or retrying disk I/O.
+      currentTimeMs += 10_000
+      bridge.emit({ level: LogLevel.INFO, scope: 'breaker', args: ['dropped-during-cooldown'] })
+      expect(bridge.isFileSinkCircuitTripped()).toBe(true)
+      expect(bridge.getFileSinkDroppedCount()).toBe(2)
+
+      // Restore directory and advance past 60s cooldown -> half-open probe succeeds and clears breaker!
+      await unlink(logsDir)
+      await mkdir(logsDir, { recursive: true })
+      currentTimeMs += 60_000
+      bridge.emit({ level: LogLevel.INFO, scope: 'breaker', args: ['recovered-after-cooldown'] })
+      await bridge.flush()
+
+      expect(bridge.isFileSinkCircuitTripped()).toBe(false)
+      expect(bridge.getFileSinkDroppedCount()).toBe(2)
+      const recoveredPath = bridge.getActiveLogFilePath()
+      expect(recoveredPath).toBeDefined()
+      const records = parseNdjsonRecords(await readFile(recoveredPath as string, UTF8_ENCODING))
+      expect(records.some((item) => item.msg === 'recovered-after-cooldown')).toBe(true)
+    } finally {
+      await bridge.dispose()
+    }
+  })
 })

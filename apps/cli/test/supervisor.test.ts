@@ -709,4 +709,44 @@ await mod.runWorkerProcess(process.argv.slice(2), {
     expect(stderrLines.join('\n')).toContain('spawn ENOENT')
     expect(process.listenerCount('unhandledRejection')).toBe(beforeRejectionListeners)
   })
+
+  it('halts runaway exit-51 controlled reload loops once exceeding maxReloadsInWindow', async () => {
+    let spawnCount = 0
+    const breakerEvents: CircuitBreakerSnapshot[] = []
+    const stderrLines: string[] = []
+    const supervisor = new ProcessSupervisor({
+      entryScript: '/virtual/reload-loop.mjs',
+      stdio: 'pipe',
+      heartbeatIntervalMs: 0,
+      reloadWindowMs: 60_000,
+      maxReloadsInWindow: 3,
+      shouldAttachProcessSignals: false,
+      writeStdout: () => {},
+      writeStderr: (line) => stderrLines.push(line),
+      onCircuitBreakerOpen: (snapshot) => breakerEvents.push(snapshot),
+      forkFn: () => {
+        spawnCount += 1
+        const fakeChild = Object.assign(new EventEmitter(), {
+          pid: 1000 + spawnCount,
+          exitCode: null as number | null,
+          signalCode: null,
+          connected: false,
+          stdout: null,
+          stderr: null,
+          kill: () => true,
+          send: () => false,
+        })
+        queueMicrotask(() => {
+          fakeChild.exitCode = ExitCode.CONTROLLED_RELOAD
+          fakeChild.emit('exit', ExitCode.CONTROLLED_RELOAD, null)
+        })
+        return fakeChild as unknown as ReturnType<typeof import('node:child_process').fork>
+      },
+    })
+
+    expect(await supervisor.run()).toBe(ExitCode.FATAL_STARTUP)
+    expect(spawnCount).toBe(4)
+    expect(breakerEvents).toHaveLength(1)
+    expect(stderrLines.join('\n')).toContain('退出码 51')
+  })
 })

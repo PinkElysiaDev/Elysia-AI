@@ -7,6 +7,7 @@ import {
   type DatabaseService,
   ChannelType as DbChannelType,
   hasBitFlag,
+  UserFlag,
 } from '@elysia-ai/database'
 import {
   type Awaitable,
@@ -704,17 +705,15 @@ export class RuntimeServiceImpl extends Service implements RuntimeService {
       },
     )
     if (outcome.isBlocked) {
-      this.serviceCtx
-        .logger(RUNTIME_LOGGER_SCOPE)
-        .warn(
-          {
-            platform: target.platform,
-            channelId: target.channelId,
-            messageId,
-            reason: outcome.reason,
-          },
-          'outbound streaming edit blocked by runtime.outbound moderation policy',
-        )
+      this.serviceCtx.logger(RUNTIME_LOGGER_SCOPE).warn(
+        {
+          platform: target.platform,
+          channelId: target.channelId,
+          messageId,
+          reason: outcome.reason,
+        },
+        'outbound streaming edit blocked by runtime.outbound moderation policy',
+      )
       return Object.freeze({ edited: false, cancelled: true, reason: outcome.reason })
     }
 
@@ -1420,7 +1419,15 @@ export class RuntimeServiceImpl extends Service implements RuntimeService {
   }
 
   private tryDispatchDegradedAction(session: InboundSession): boolean {
-    if (session.observeOnly || session.isSelf || session.isBot) return false
+    if (
+      session.observeOnly ||
+      session.isSelf ||
+      session.isBot ||
+      hasBitFlag(session.principal.flags, UserFlag.BANNED) ||
+      session.principal.level <= 0
+    ) {
+      return false
+    }
     const textWithoutMentions = h.toPlainText(session.elements, { includeAt: false })
     const actionIndex = parseDegradedActionIndex(textWithoutMentions)
     if (actionIndex === null) return false

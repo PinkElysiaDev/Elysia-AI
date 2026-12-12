@@ -1,4 +1,4 @@
-import { DatabaseService, SQLITE_MEMORY_PATH } from '@elysia-ai/database'
+import { DatabaseService, SQLITE_MEMORY_PATH, UserFlag } from '@elysia-ai/database'
 import {
   type ConfigService,
   type ConfigSnapshot,
@@ -339,5 +339,32 @@ describe('Degraded button /act <N> tracking and synthetic protocol/interaction d
     await ctx.runtime.dispatchInbound(makeActInbound('/act 9'))
     expect(interactions).toHaveLength(2)
     expect(businessMiddlewareInvocations).toBe(1)
+
+    // Banned or level <= 0 principals MUST be blocked before emitting protocol/interaction
+    const bannedUser = await ctx.identity.resolveOrCreateAccount({
+      platform: 'onebot',
+      platformUid: 'banned-1',
+      displayName: 'Banned',
+    })
+    await ctx.identity.setUserFlag(bannedUser.id, UserFlag.BANNED, true)
+
+    const zeroLevelUser = await ctx.identity.resolveOrCreateAccount({
+      platform: 'onebot',
+      platformUid: 'blocked-level-1',
+      displayName: 'ZeroLevel',
+    })
+    await ctx.identity.setUserLevel(zeroLevelUser.id, 0)
+
+    const makeActAs = (uid: string): InboundMessageEvent => ({
+      ...makeActInbound('/act 1'),
+      author: { user: { id: uid, name: uid, isBot: false }, isSelf: false },
+      message: {
+        ...makeActInbound('/act 1').message,
+        author: { user: { id: uid, name: uid, isBot: false }, isSelf: false },
+      },
+    })
+    await ctx.runtime.dispatchInbound(makeActAs('banned-1'))
+    await ctx.runtime.dispatchInbound(makeActAs('blocked-level-1'))
+    expect(interactions).toHaveLength(2)
   })
 })

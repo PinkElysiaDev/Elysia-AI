@@ -143,12 +143,20 @@ function validateLarkWebhookSecurity(
     readonly verificationToken?: string
     readonly verificationTokenSecretKey?: string
     readonly allowInsecureLocalOnly: boolean
-    readonly webhook: { readonly host: string }
+    readonly webhook: { readonly host: string; readonly mountOnWebui: boolean }
   },
   issueCtx: z.RefinementCtx,
 ): void {
   const isLoopbackHost = isLoopbackBindHost(value.webhook.host)
-  if (value.allowInsecureLocalOnly && !isLoopbackHost) {
+  if (value.allowInsecureLocalOnly && value.webhook.mountOnWebui) {
+    issueCtx.addIssue({
+      code: 'custom',
+      path: ['allowInsecureLocalOnly'],
+      message:
+        'allowInsecureLocalOnly cannot be enabled when webhook.mountOnWebui is true because WebUI controls the bind host; configure encryptKey/verificationToken or disable mountOnWebui on loopback',
+    })
+  }
+  if (value.allowInsecureLocalOnly && !value.webhook.mountOnWebui && !isLoopbackHost) {
     issueCtx.addIssue({
       code: 'custom',
       path: ['allowInsecureLocalOnly'],
@@ -162,12 +170,14 @@ function validateLarkWebhookSecurity(
     value.encryptKeySecretKey !== undefined ||
     hasNonEmptyCredential(value.verificationToken) ||
     value.verificationTokenSecretKey !== undefined
-  if (!hasWebhookCredential && !(value.allowInsecureLocalOnly && isLoopbackHost)) {
+  const isStandaloneLoopbackInsecure =
+    value.allowInsecureLocalOnly && !value.webhook.mountOnWebui && isLoopbackHost
+  if (!hasWebhookCredential && !isStandaloneLoopbackInsecure) {
     issueCtx.addIssue({
       code: 'custom',
       path: ['encryptKey'],
       message:
-        'Lark webhook mode requires encryptKey/encryptKeySecretKey or verificationToken/verificationTokenSecretKey (or explicit allowInsecureLocalOnly: true on a loopback webhook.host)',
+        'Lark webhook mode requires encryptKey/encryptKeySecretKey or verificationToken/verificationTokenSecretKey (or explicit allowInsecureLocalOnly: true on a standalone loopback webhook.host)',
     })
   }
 }

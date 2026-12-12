@@ -352,11 +352,25 @@ describe('XML serialization, single-pass unescaping, and injection safety', () =
       '<button id="b1" type="action" style="neon"/>',
       '<at id="u1" type="channel"/>',
       '<markdown content="hi" flavor="asciidoc"/>',
+      // Disallowed button href schemes rejected (javascript:, data:, file:, relative)
+      '<button id="b1" type="link" href="javascript:alert(1)"/>',
+      '<button id="b1" type="link" href="data:text/html,hi"/>',
+      '<button id="b1" type="link" href="file:///etc/passwd"/>',
     ]) {
       expect(() => h.parse(invalidXml), `expected rejection: ${invalidXml}`).toThrowError(
         expect.objectContaining({ code: ProtocolErrorCode.INVALID_ELEMENT }),
       )
     }
+
+    // Programmatic h.button also enforces http(s) href protocol whitelist
+    expect(() => h.button({ id: 'b-xss', type: 'link', href: 'javascript:alert(1)' })).toThrowError(
+      expect.objectContaining({ code: ProtocolErrorCode.INVALID_ELEMENT }),
+    )
+    expect(() => h.button({ id: 'b-data', type: 'link', href: 'data:text/html,1' })).toThrowError(
+      expect.objectContaining({ code: ProtocolErrorCode.INVALID_ELEMENT }),
+    )
+    const safeLinkBtn = h.button({ id: 'b-ok', type: 'link', href: 'https://example.com/docs' })
+    expect(safeLinkBtn.attrs.href).toBe('https://example.com/docs')
 
     // Valid bare boolean attributes and valid enum values remain accepted
     const parsed = h.parse(
