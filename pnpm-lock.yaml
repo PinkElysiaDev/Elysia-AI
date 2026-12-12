@@ -17,31 +17,31 @@ importers:
         specifier: ^2.6.10
         version: 2.6.10
       '@elysia-ai/agent':
-        specifier: file:./packages/agent
+        specifier: workspace:*
         version: link:packages/agent
       '@elysia-ai/bot-agent':
-        specifier: file:./packages/bot-agent
+        specifier: workspace:*
         version: link:packages/bot-agent
       '@elysia-ai/cli':
-        specifier: file:./apps/cli
-        version: file:apps/cli
+        specifier: workspace:*
+        version: link:apps/cli
       '@elysia-ai/database':
-        specifier: file:./packages/database
+        specifier: workspace:*
         version: link:packages/database
       '@elysia-ai/kernel':
-        specifier: file:./packages/kernel
+        specifier: workspace:*
         version: link:packages/kernel
       '@elysia-ai/protocol':
-        specifier: file:./packages/protocol
+        specifier: workspace:*
         version: link:packages/protocol
       '@elysia-ai/runtime':
-        specifier: file:./packages/runtime
+        specifier: workspace:*
         version: link:packages/runtime
       '@elysia-ai/test-utils':
-        specifier: file:./packages/_test-utils
+        specifier: workspace:*
         version: link:packages/_test-utils
       '@elysia-ai/webui':
-        specifier: file:./packages/webui
+        specifier: workspace:*
         version: link:packages/webui
       '@playwright/test':
         specifier: ^1.65.2
@@ -459,43 +459,6 @@ packages:
     engines: {node: '>=14.21.3'}
     cpu: [x64]
     os: [win32]
-
-  '@elysia-ai/agent@file:packages/agent':
-    resolution: {directory: packages/agent, type: directory}
-    engines: {node: '>=24.9.0'}
-
-  '@elysia-ai/bot-agent@file:packages/bot-agent':
-    resolution: {directory: packages/bot-agent, type: directory}
-    engines: {node: '>=24.9.0'}
-
-  '@elysia-ai/cli@file:apps/cli':
-    resolution: {directory: apps/cli, type: directory}
-    engines: {node: '>=24.9.0'}
-    hasBin: true
-
-  '@elysia-ai/database@file:packages/database':
-    resolution: {directory: packages/database, type: directory}
-    engines: {node: '>=24.9.0'}
-
-  '@elysia-ai/kernel@file:packages/kernel':
-    resolution: {directory: packages/kernel, type: directory}
-    engines: {node: '>=24.9.0'}
-
-  '@elysia-ai/protocol@file:packages/protocol':
-    resolution: {directory: packages/protocol, type: directory}
-    engines: {node: '>=24.9.0'}
-
-  '@elysia-ai/runtime@file:packages/runtime':
-    resolution: {directory: packages/runtime, type: directory}
-    engines: {node: '>=24.9.0'}
-
-  '@elysia-ai/webui-client@file:packages/webui-client':
-    resolution: {directory: packages/webui-client, type: directory}
-    engines: {node: '>=24.9.0'}
-
-  '@elysia-ai/webui@file:packages/webui':
-    resolution: {directory: packages/webui, type: directory}
-    engines: {node: '>=24.9.0'}
 
   '@esbuild/aix-ppc64@0.28.2':
     resolution: {integrity: sha512-XExcO+dvLKvVtNTibSTBej1NCAbaGhWn9Ww1ZPx80qsahhPFe/8jgWP0IchNe0F3HwkU7n8ejhH8bjonqht8mQ==}
@@ -2669,111 +2632,6 @@ snapshots:
 
   '@biomejs/cli-win32-x64@2.6.10':
     optional: true
-
-  '@elysia-ai/agent@file:packages/agent':
-    dependencies:
-      '@elysia-ai/database': file:packages/database
-      '@elysia-ai/kernel': file:packages/kernel
-      zod: 4.6.7
-    transitivePeerDependencies:
-      - pg-native
-
-  '@elysia-ai/bot-agent@file:packages/bot-agent':
-    dependencies:
-      '@elysia-ai/agent': file:packages/agent
-      '@elysia-ai/kernel': file:packages/kernel
-      '@elysia-ai/protocol': file:packages/protocol
-      '@elysia-ai/runtime': file:packages/runtime
-      zod: 4.6.7
-    transitivePeerDependencies:
-      - bufferutil
-      - pg-native
-      - utf-8-validate
-
-  '@elysia-ai/cli@file:apps/cli':
-    dependencies:
-      '@elysia-ai/agent': file:packages/agent
-      '@elysia-ai/bot-agent': file:packages/bot-agent
-      '@elysia-ai/database': file:packages/database
-      '@elysia-ai/kernel': file:packages/kernel
-      '@elysia-ai/protocol': file:packages/protocol
-      '@elysia-ai/runtime': file:packages/runtime
-      '@elysia-ai/webui': file:packages/webui
-      '@elysia-ai/webui-client': file:packages/webui-client(@types/react-dom@19.3.0(@types/react@19.3.3))(@types/react@19.3.3)
-    transitivePeerDependencies:
-      - '@types/react'
-      - '@types/react-dom'
-      - bufferutil
-      - immer
-      - pg-native
-      - remix
-      - use-sync-external-store
-      - utf-8-validate
-
-  '@elysia-ai/database@file:packages/database':
-    dependencies:
-      '@elysia-ai/kernel': file:packages/kernel
-      better-sqlite3: 13.2.0
-      kysely: 0.29.9
-      pg: 8.23.1
-    transitivePeerDependencies:
-      - pg-native
-
-  '@elysia-ai/kernel@file:packages/kernel':
-    dependencies:
-      jsonc-parser: 3.3.1
-      pino: 10.4.0
-      zod: 4.6.7
-
-  '@elysia-ai/protocol@file:packages/protocol':
-    dependencies:
-      '@elysia-ai/kernel': file:packages/kernel
-      ws: 8.23.1
-      zod: 4.6.7
-    transitivePeerDependencies:
-      - bufferutil
-      - utf-8-validate
-
-  '@elysia-ai/runtime@file:packages/runtime':
-    dependencies:
-      '@elysia-ai/database': file:packages/database
-      '@elysia-ai/kernel': file:packages/kernel
-      '@elysia-ai/protocol': file:packages/protocol
-      zod: 4.6.7
-    transitivePeerDependencies:
-      - bufferutil
-      - pg-native
-      - utf-8-validate
-
-  '@elysia-ai/webui-client@file:packages/webui-client(@types/react-dom@19.3.0(@types/react@19.3.3))(@types/react@19.3.3)':
-    dependencies:
-      '@radix-ui/react-dialog': 1.3.4(@types/react-dom@19.3.0(@types/react@19.3.3))(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
-      '@radix-ui/react-tabs': 1.2.4(@types/react-dom@19.3.0(@types/react@19.3.3))(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
-      '@radix-ui/react-tooltip': 1.4.4(@types/react-dom@19.3.0(@types/react@19.3.3))(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
-      '@tanstack/react-query': 5.108.7(@types/react@19.3.3)(react@19.3.1)
-      '@tanstack/react-virtual': 3.14.32(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
-      lucide-react: 1.89.0(@types/react@19.3.3)(react@19.3.1)
-      motion: 15.0.2(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
-      react: 19.3.1
-      react-dom: 19.3.1(react@19.3.1)
-      zustand: 5.1.0(@types/react@19.3.3)(react@19.3.1)
-    transitivePeerDependencies:
-      - '@types/react'
-      - '@types/react-dom'
-      - immer
-      - remix
-      - use-sync-external-store
-
-  '@elysia-ai/webui@file:packages/webui':
-    dependencies:
-      '@elysia-ai/kernel': file:packages/kernel
-      '@hono/node-server': 1.19.19(hono@4.13.24)
-      hono: 4.13.24
-      ws: 8.23.1
-      zod: 4.6.7
-    transitivePeerDependencies:
-      - bufferutil
-      - utf-8-validate
 
   '@esbuild/aix-ppc64@0.28.2':
     optional: true
