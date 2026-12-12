@@ -32,7 +32,8 @@
     "@elysia-ai/kernel": "workspace:*",
     "@elysia-ai/protocol": "workspace:*",
     "@elysia-ai/runtime": "workspace:*",
-    "@elysia-ai/webui": "workspace:*"
+    "@elysia-ai/webui": "workspace:*",
+    "@elysia-ai/webui-client": "workspace:*"
   },
   "license": "MIT"
 }

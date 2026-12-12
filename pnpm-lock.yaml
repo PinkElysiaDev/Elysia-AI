@@ -133,6 +133,9 @@ importers:
       '@elysia-ai/webui':
         specifier: workspace:*
         version: link:../../packages/webui
+      '@elysia-ai/webui-client':
+        specifier: workspace:*
+        version: link:../../packages/webui-client
 
   apps/starter:
     dependencies:

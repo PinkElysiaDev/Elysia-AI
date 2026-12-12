@@ -104,6 +104,7 @@ const DECIMAL_RADIX = 10
 const DEFAULT_RPC_TIMEOUT_MS = 30_000
 const SHUTDOWN_NOTICE_FLUSH_WAIT_MS = 30
 const DEFAULT_CLIENT_BUILD_HASH = 'dev-local'
+const WEBUI_CLIENT_PACKAGE_NAME = '@elysia-ai/webui-client'
 const DEFAULT_SPA_ENTRY_HTML = 'index.html'
 const DEFAULT_BACKUP_RELATIVE_DIR = 'data/backups/config'
 const DEFAULT_BASELINE_LOGS_LIMIT = 200
@@ -513,11 +514,18 @@ async function resolveDefaultClientDistDir(
       return null
     }
   }
+  const candidateDirs: string[] = []
+  try {
+    const resolvedEntryUrl = import.meta.resolve(WEBUI_CLIENT_PACKAGE_NAME)
+    candidateDirs.push(path.dirname(fileURLToPath(resolvedEntryUrl)))
+  } catch {
+    // @elysia-ai/webui-client package export not directly resolvable; probe workspace siblings.
+  }
   const moduleDir = path.dirname(fileURLToPath(import.meta.url))
-  const candidateDirs = [
+  candidateDirs.push(
     path.resolve(moduleDir, '../../webui-client/dist'),
     path.resolve(moduleDir, '../../../webui-client/dist'),
-  ]
+  )
   for (const candidate of candidateDirs) {
     try {
       await access(path.join(candidate, DEFAULT_SPA_ENTRY_HTML))

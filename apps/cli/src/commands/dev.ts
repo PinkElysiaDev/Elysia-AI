@@ -38,7 +38,11 @@ export const DEFAULT_DEV_WATCH_SUBDIRS: readonly string[] = Object.freeze([
   'plugins',
   'skills',
   'packages',
+  'src',
 ])
+
+const WORKSPACE_MANIFEST_FILENAME = 'pnpm-workspace.yaml'
+const OPTIONAL_DYNAMIC_RESTART_DIRS: readonly string[] = Object.freeze(['native'])
 
 const PLUGINS_DIR_NAME = 'plugins'
 const PLUGINS_PREFIX = 'plugins/'
@@ -286,20 +290,79 @@ function isServiceProviderManifest(manifest: unknown): boolean {
 }
 
 /**
- * Filter candidate watch directories down to existing filesystem directories.
+ * Resolve workspace-relative path prefixes under `rootDir` that require an L2 exit-51 restart
+ * when edited, combining core defaults with dynamically detected workspace manifests and
+ * optional directories (`pnpm-workspace.yaml`, `native/`).
+ *
+ * @param rootDir - Base deployment or workspace root directory.
+ * @param explicitPrefixes - Optional caller override taking precedence over auto-detection.
+ * @returns Frozen list of normalized workspace-relative restart prefixes.
+ */
+export function resolveCoreRestartPrefixes(
+  rootDir: string,
+  explicitPrefixes?: readonly string[],
+): readonly string[] {
+  if (explicitPrefixes !== undefined) {
+    return Object.freeze([...explicitPrefixes])
+  }
+  const resolvedRoot = path.resolve(rootDir)
+  const detected: string[] = [...DEFAULT_DEV_CORE_RESTART_PREFIXES]
+  if (fs.existsSync(path.join(resolvedRoot, WORKSPACE_MANIFEST_FILENAME))) {
+    detected.push(WORKSPACE_MANIFEST_FILENAME)
+  }
+  for (const dirRel of OPTIONAL_DYNAMIC_RESTART_DIRS) {
+    const absDir = path.join(resolvedRoot, dirRel)
+    if (fs.existsSync(absDir) && fs.statSync(absDir).isDirectory()) {
+      detected.push(`${dirRel}${SLASH_CHAR}`)
+    }
+  }
+  return Object.freeze(detected)
+}
+
+function collectLocalEntryWatchDirs(
+  resolvedRoot: string,
+  entries: readonly ConfigEntry[] | undefined,
+): readonly string[] {
+  if (entries === undefined || entries.length === 0) return []
+  const localDirs: string[] = []
+  for (const entry of entries) {
+    if (!entry.plugin.startsWith(LEADING_DOT_SLASH)) continue
+    const normalized = stripLeadingDotSlash(normalizePosixPath(entry.plugin))
+    const resolvedTarget = path.resolve(resolvedRoot, normalized)
+    if (!isPathInsideRoot(resolvedTarget, resolvedRoot)) continue
+    const watchDir =
+      fs.existsSync(resolvedTarget) && fs.statSync(resolvedTarget).isDirectory()
+        ? resolvedTarget
+        : path.dirname(resolvedTarget)
+    if (watchDir !== resolvedRoot && isPathInsideRoot(watchDir, resolvedRoot)) {
+      localDirs.push(watchDir)
+    }
+  }
+  return localDirs
+}
+
+/**
+ * Filter candidate watch directories down to existing filesystem directories, including
+ * workspace-detected default directories and any local relative plugin paths declared in entries.
  *
  * @param rootDir - Base deployment or workspace root directory.
  * @param explicitWatchDirs - Optional explicit directory overrides.
+ * @param entries - Optional configured plugin entries used to discover local relative plugin roots.
  * @returns Deduplicated list of existing absolute directory paths.
  */
 export function resolveExistingWatchRoots(
   rootDir: string,
   explicitWatchDirs?: readonly string[],
+  entries?: readonly ConfigEntry[],
 ): readonly string[] {
+  const resolvedRoot = path.resolve(rootDir)
   const candidates =
     explicitWatchDirs !== undefined && explicitWatchDirs.length > 0
-      ? explicitWatchDirs.map((dir) => path.resolve(rootDir, dir))
-      : DEFAULT_DEV_WATCH_SUBDIRS.map((subdir) => path.join(rootDir, subdir))
+      ? explicitWatchDirs.map((dir) => path.resolve(resolvedRoot, dir))
+      : [
+          ...DEFAULT_DEV_WATCH_SUBDIRS.map((subdir) => path.join(resolvedRoot, subdir)),
+          ...collectLocalEntryWatchDirs(resolvedRoot, entries),
+        ]
 
   const existing: string[] = []
   const seen = new Set<string>()
@@ -416,14 +479,16 @@ export function attachDevWatcherToWorker(
   options?: DevWatcherAttachmentOptions,
 ): DevWatcherAttachment {
   const rootDir = path.resolve(options?.rootDir ?? runtime.kernel.rootDir)
-  const watchRoots = resolveExistingWatchRoots(rootDir, options?.watchRoots)
+  const currentEntries = runtime.config.getSnapshot().data.entries
+  const watchRoots = resolveExistingWatchRoots(rootDir, options?.watchRoots, currentEntries)
+  const coreRestartPrefixes = resolveCoreRestartPrefixes(rootDir, options?.coreRestartPrefixes)
   const logger = runtime.kernel.root.logger(DEV_LOGGER_SCOPE)
 
   const watcher = new DevWatcher({
     enabled: true,
     rootDir,
     watchRoots,
-    coreRestartPrefixes: options?.coreRestartPrefixes ?? DEFAULT_DEV_CORE_RESTART_PREFIXES,
+    coreRestartPrefixes,
     debounceMs: options?.debounceMs,
     maxLocalReloads: options?.maxLocalReloads,
     disposeTimeoutMs: options?.disposeTimeoutMs,

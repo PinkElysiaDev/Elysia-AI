@@ -13,6 +13,8 @@ import {
   attachDevWatcherToWorker,
   isServiceProviderEntry,
   resolveAffectedEntriesForFiles,
+  resolveCoreRestartPrefixes,
+  resolveExistingWatchRoots,
   startDevWorker,
 } from '../src/commands/dev.ts'
 
@@ -378,4 +380,36 @@ describe('CLI dev HMR Matching, Service-Provider Redline & Version Passthrough',
     },
     SUBPROCESS_INTEGRATION_TIMEOUT_MS,
   )
+
+  it('dynamically detects workspace restart prefixes and local plugin watch roots without hardcoding monorepo layout', async () => {
+    const standaloneRoot = await createTempDir()
+    await fs.mkdir(path.join(standaloneRoot, 'custom-plugin'), { recursive: true })
+    await fs.mkdir(path.join(standaloneRoot, 'src'), { recursive: true })
+
+    expect(resolveCoreRestartPrefixes(standaloneRoot)).toContain('package.json')
+    expect(resolveCoreRestartPrefixes(standaloneRoot)).not.toContain('pnpm-workspace.yaml')
+    expect(resolveCoreRestartPrefixes(standaloneRoot)).not.toContain('native/')
+
+    const entries: ConfigEntry[] = [
+      {
+        id: 'custom-local',
+        plugin: './custom-plugin/index.mjs',
+        enabled: true,
+        config: {},
+      },
+    ]
+    const watchRoots = resolveExistingWatchRoots(standaloneRoot, undefined, entries)
+    expect(watchRoots).toContain(path.join(standaloneRoot, 'src'))
+    expect(watchRoots).toContain(path.join(standaloneRoot, 'custom-plugin'))
+    expect(watchRoots).not.toContain(path.join(standaloneRoot, 'packages'))
+
+    await fs.mkdir(path.join(standaloneRoot, 'native'), { recursive: true })
+    await fs.writeFile(
+      path.join(standaloneRoot, 'pnpm-workspace.yaml'),
+      'packages:\n  - plugins/*\n',
+    )
+    const detected = resolveCoreRestartPrefixes(standaloneRoot)
+    expect(detected).toContain('pnpm-workspace.yaml')
+    expect(detected).toContain('native/')
+  })
 })

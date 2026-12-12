@@ -390,6 +390,7 @@ export {
   type ParsedDevCommandArgs,
   parseDevCommandArgs,
   resolveAffectedEntriesForFiles,
+  resolveCoreRestartPrefixes,
   resolveExistingWatchRoots,
   runDevCommand,
   startDevWorker,

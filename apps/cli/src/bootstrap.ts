@@ -124,6 +124,7 @@ const INLINE_KEY_VALUE_SECRET_PATTERN =
   /\b((?:api[-_]?key|access[-_]?token|auth[-_]?token|secret|password|passwd|token)\s*[:=]\s*)(?:"[^"\r\n]*"|'[^'\r\n]*'|[^\s,;'"<>]+)/gi
 const SK_TOKEN_PATTERN = /\bsk-[A-Za-z0-9_-]{8,}(?![A-Za-z0-9_-])/g
 const BOOTSTRAP_ENTRY_BASENAMES: ReadonlySet<string> = new Set(['bootstrap.ts', 'bootstrap.js'])
+const WEBUI_CLIENT_PACKAGE_NAME = '@elysia-ai/webui-client'
 const WEBUI_CLIENT_INDEX_FILENAME = 'index.html'
 const WORKSPACE_WEBUI_CLIENT_DIST_RELATIVE_PATH = '../../../packages/webui-client/dist'
 const AGENT_LOOP_NON_NEG_INT_KEYS = [
@@ -482,6 +483,15 @@ export function parseWorkerArgs(argv: readonly string[]): ParsedWorkerArgs {
 
 function resolveWebuiClientDistDir(explicitDir: string | undefined): string | undefined {
   if (explicitDir !== undefined) return path.resolve(explicitDir)
+  try {
+    const resolvedEntryPath = fileURLToPath(import.meta.resolve(WEBUI_CLIENT_PACKAGE_NAME))
+    const packageDistDir = path.dirname(resolvedEntryPath)
+    if (fs.existsSync(path.join(packageDistDir, WEBUI_CLIENT_INDEX_FILENAME))) {
+      return packageDistDir
+    }
+  } catch {
+    // Package export unresolvable from current module location; fall back to monorepo layout.
+  }
   const moduleDir = path.dirname(fileURLToPath(import.meta.url))
   const candidateDir = path.resolve(moduleDir, WORKSPACE_WEBUI_CLIENT_DIST_RELATIVE_PATH)
   return fs.existsSync(path.join(candidateDir, WEBUI_CLIENT_INDEX_FILENAME))
