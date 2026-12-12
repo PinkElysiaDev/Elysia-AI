@@ -1129,10 +1129,9 @@ describe('Plugin Migration Prefix Whitelist, Reserved Names & Runtime SQL Guardr
       )
     }
 
-    // Legitimate plugin-scoped virtual tables, intra-plugin inheritance, and columns named inherit/comment remain allowed.
+    // Legitimate intra-plugin inheritance and columns named inherit/comment remain allowed;
+    // CREATE VIRTUAL TABLE is unconditionally forbidden because virtual modules (e.g. fts5 content='users') bypass isolation.
     const allowedStatements = [
-      'CREATE VIRTUAL TABLE foo__search USING fts5(body)',
-      'CREATE VIRTUAL TABLE IF NOT EXISTS foo__docs USING fts5(title, body)',
       'CREATE TABLE foo__child (extra TEXT) INHERITS (foo__parent)',
       'ALTER TABLE foo__child INHERIT foo__parent',
       'CREATE TABLE foo__rules (id TEXT PRIMARY KEY, inherit INTEGER NOT NULL DEFAULT 0, comment TEXT)',
@@ -1141,6 +1140,11 @@ describe('Plugin Migration Prefix Whitelist, Reserved Names & Runtime SQL Guardr
     for (const statement of allowedStatements) {
       expect(() => assertPluginSqlAllowed(statement, 'foo')).not.toThrow()
     }
+    expectSyncMigrationError(
+      () => assertPluginSqlAllowed('CREATE VIRTUAL TABLE foo__search USING fts5(body)', 'foo'),
+      MigrationErrorCode.FORBIDDEN_TABLE_ACCESS,
+      HTTP_STATUS_BAD_REQUEST,
+    )
 
     // End-to-end runtime enforcement via MigrationRunner rejects virtual table escape and leaves zero recorded rows.
     const connection = openMemoryConnection()
@@ -1284,5 +1288,87 @@ describe('Plugin Migration Prefix Whitelist, Reserved Names & Runtime SQL Guardr
       .prepare("SELECT name FROM sqlite_master WHERE name = 'rss__steal'")
       .get()
     expect(stealTable).toBeUndefined()
+  })
+
+  it('blocks all R4-N8 bypass classes (begin smuggling, multi-statement, PG TABLE/LIKE, fts5 virtual table, quoted/schema functions, unclosed tokens)', async () => {
+    const r4N8AttackCases = [
+      // 1-3: Abusing `begin` identifier to smuggle a second statement past semicolon splitting
+      'SELECT 1 begin; DROP TABLE users;',
+      'SELECT 1 AS begin; ALTER TABLE users RENAME TO rss__steal;',
+      "SELECT 1 begin; ATTACH DATABASE 'evil.db' AS evil;",
+      'CREATE TABLE rss__a (id TEXT); CREATE TABLE rss__b (id TEXT)',
+      'CREATE TRIGGER rss__t AFTER DELETE ON rss__a BEGIN DELETE FROM rss__a; END; DROP TABLE users',
+      'CREATE TRIGGER rss__t AFTER DELETE ON rss__a BEGIN BEGIN DELETE FROM rss__a; END; END',
+      // 4-5: PostgreSQL TABLE query shorthand and LIKE table cloning
+      'CREATE TABLE rss__dump AS TABLE users;',
+      'CREATE TABLE rss__clone (LIKE users INCLUDING ALL);',
+      'CREATE TABLE rss__clone (id TEXT, LIKE other__secret);',
+      'CREATE TABLE rss__clone LIKE users;',
+      'CREATE TABLE rss__typed OF pg_type;',
+      'SELECT id FROM rss__items UNION TABLE users',
+      'WITH leak AS (TABLE users) SELECT * FROM leak',
+      // 6: SQLite virtual table external content exfiltration
+      "CREATE VIRTUAL TABLE rss__idx USING fts5(display_name, content='users')",
+      'CREATE VIRTUAL TABLE IF NOT EXISTS rss__idx USING fts5(display_name, content=users)',
+      // 7: Quoted and schema-qualified privileged/system functions
+      'SELECT "pg_read_file"(\'/etc/passwd\')',
+      "SELECT `pg_read_binary_file`('/etc/passwd')",
+      "SELECT [load_extension]('evil.so')",
+      "SELECT pg_catalog.pg_read_file('/etc/passwd')",
+      'SELECT "sqlite_version"()',
+      'SELECT * FROM "pg_ls_dir"(\'.\')',
+      "SELECT lo_export(1234, '/tmp/pwn')",
+      "SELECT current_setting('data_directory')",
+      // 8: ALTER TABLE SET SCHEMA and unclosed lexical constructs
+      'ALTER TABLE rss__items SET SCHEMA pg_catalog',
+      "SELECT 'unclosed string",
+      'SELECT /* unclosed comment',
+      'SELECT "unclosed_ident',
+      'SELECT $$unclosed dollar quote',
+    ]
+
+    for (const attackSql of r4N8AttackCases) {
+      expectSyncMigrationError(
+        () => assertPluginSqlAllowed(attackSql, 'rss'),
+        MigrationErrorCode.FORBIDDEN_TABLE_ACCESS,
+        HTTP_STATUS_BAD_REQUEST,
+      )
+    }
+
+    // Legitimate intra-plugin LIKE clone and single trailing semicolon remain allowed.
+    expect(() =>
+      assertPluginSqlAllowed('CREATE TABLE rss__clone (LIKE rss__items INCLUDING ALL);', 'rss'),
+    ).not.toThrow()
+
+    // Real SQLite execution proof: fts5 content='users' exfiltration is blocked before SQLite runs it.
+    const connection = openMemoryConnection()
+    const runner = createRunner(connection)
+    await runner.runCoreMigrations()
+    connection.raw
+      .prepare(
+        "INSERT INTO users (id, display_name, created_at, updated_at) VALUES ('u-secret', 'top-secret-name', 1, 1)",
+      )
+      .run()
+    runner.registerPluginMigrations('rss', [
+      {
+        version: '0001_fts5_exfil',
+        name: 'Attempt fts5 external content exfiltration',
+        checksumSource: "CREATE VIRTUAL TABLE rss__idx USING fts5(display_name, content='users')",
+        async up(ctx) {
+          await ctx.executeSql(
+            "CREATE VIRTUAL TABLE rss__idx USING fts5(display_name, content='users')",
+          )
+        },
+      },
+    ])
+    await expectAsyncMigrationError(
+      () => runner.runPluginMigrations('rss'),
+      MigrationErrorCode.FORBIDDEN_TABLE_ACCESS,
+      HTTP_STATUS_BAD_REQUEST,
+    )
+    const idxTable = connection.raw
+      .prepare("SELECT name FROM sqlite_master WHERE name = 'rss__idx'")
+      .get()
+    expect(idxTable).toBeUndefined()
   })
 })
