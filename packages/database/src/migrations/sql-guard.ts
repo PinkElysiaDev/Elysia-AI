@@ -74,7 +74,63 @@ const NON_INHERIT_DDL_PREFIXES: ReadonlySet<string> = new Set([
   'COLUMN',
 ])
 
-const INLINE_FROM_FUNCTIONS: ReadonlySet<string> = new Set(['EXTRACT', 'TRIM', 'SUBSTRING'])
+const INLINE_FROM_FUNCTIONS: ReadonlySet<string> = new Set([
+  'EXTRACT',
+  'TRIM',
+  'SUBSTRING',
+  'OVERLAY',
+])
+
+const SAFE_TABLE_VALUED_FUNCTIONS: ReadonlySet<string> = new Set([
+  'JSON_EACH',
+  'JSON_TREE',
+  'JSONB_EACH',
+  'JSONB_EACH_TEXT',
+  'JSONB_ARRAY_ELEMENTS',
+  'JSONB_ARRAY_ELEMENTS_TEXT',
+  'UNNEST',
+  'GENERATE_SERIES',
+  'REGEXP_SPLIT_TO_TABLE',
+  'STRING_TO_TABLE',
+  'VALUES',
+])
+
+const SUBQUERY_OPENER_WORDS: ReadonlySet<string> = new Set(['SELECT', 'WITH', 'VALUES'])
+
+const JOIN_MODIFIER_WORDS: ReadonlySet<string> = new Set([
+  'CROSS',
+  'INNER',
+  'LEFT',
+  'RIGHT',
+  'FULL',
+  'OUTER',
+  'NATURAL',
+  'STRAIGHT_JOIN',
+  'JOIN',
+])
+
+const TABLE_SOURCE_TERMINATORS: ReadonlySet<string> = new Set([
+  'WHERE',
+  'GROUP',
+  'HAVING',
+  'ORDER',
+  'LIMIT',
+  'OFFSET',
+  'UNION',
+  'INTERSECT',
+  'EXCEPT',
+  'SET',
+  'RETURNING',
+  'WINDOW',
+  'FOR',
+  'FETCH',
+  'VALUES',
+  'INTO',
+  'WHEN',
+  'ON',
+  'END',
+  'BEGIN',
+])
 
 const TokenKind = {
   WORD: 'word',
@@ -407,14 +463,25 @@ function skipMatchingParens(tokens: readonly SqlToken[], openParenPos: number): 
   return tokens.length
 }
 
-function parseLeadingCteClause(tokens: readonly SqlToken[], cteNames: Set<string>): number {
+function parseLeadingCteClause(
+  tokens: readonly SqlToken[],
+  cteNames: Set<string>,
+  callbacks: PluginSqlGuardCallbacks,
+): number {
   if (!isWord(tokens[0], 'WITH')) return 0
   let pos = 1
   if (isWord(tokens[pos], 'RECURSIVE')) pos += 1
   while (pos < tokens.length) {
     const nameToken = tokens[pos]
     if (!isIdentifierToken(nameToken)) break
-    cteNames.add(nameToken.value.toLowerCase())
+    const lowerCteName = nameToken.value.toLowerCase()
+    if (CORE_TABLE_NAME_SET.has(lowerCteName)) {
+      throwForbiddenSql(
+        callbacks.pluginShortName,
+        `Plugin "${callbacks.pluginShortName}" cannot declare CTE "${nameToken.raw}" shadowing core table`,
+      )
+    }
+    cteNames.add(lowerCteName)
     pos += 1
     if (isPunct(tokens[pos], '(')) pos = skipMatchingParens(tokens, pos)
     if (isWord(tokens[pos], 'AS')) pos += 1
@@ -497,12 +564,157 @@ function checkGlobalTableKeywords(
   }
 }
 
+function skipTableAliasAndIndexHints(tokens: readonly SqlToken[], startPos: number): number {
+  let pos = startPos
+  if (isWord(tokens[pos], 'AS')) {
+    pos += 1
+    if (isIdentifierToken(tokens[pos])) pos += 1
+    if (isPunct(tokens[pos], '(')) pos = skipMatchingParens(tokens, pos)
+  } else {
+    const candidate = tokens[pos]
+    if (
+      isIdentifierToken(candidate) &&
+      (candidate.kind === TokenKind.QUOTED_IDENT ||
+        (!TABLE_SOURCE_TERMINATORS.has(candidate.upper) &&
+          !JOIN_MODIFIER_WORDS.has(candidate.upper) &&
+          candidate.upper !== 'USING' &&
+          candidate.upper !== 'INDEXED' &&
+          candidate.upper !== 'NOT'))
+    ) {
+      pos += 1
+      if (isPunct(tokens[pos], '(')) pos = skipMatchingParens(tokens, pos)
+    }
+  }
+  if (isWord(tokens[pos], 'INDEXED') && isWord(tokens[pos + 1], 'BY')) {
+    pos += 3
+  } else if (isWord(tokens[pos], 'NOT') && isWord(tokens[pos + 1], 'INDEXED')) {
+    pos += 2
+  }
+  return pos
+}
+
+function skipJoinOnExpression(tokens: readonly SqlToken[], startPos: number): number {
+  let pos = startPos
+  let depth = 0
+  while (pos < tokens.length) {
+    const tok = tokens[pos]
+    if (isPunct(tok, '(')) {
+      depth += 1
+      pos += 1
+      continue
+    }
+    if (isPunct(tok, ')')) {
+      if (depth === 0) break
+      depth -= 1
+      pos += 1
+      continue
+    }
+    if (depth === 0) {
+      if (isPunct(tok, ',') || isPunct(tok, ';')) break
+      if (
+        tok?.kind === TokenKind.WORD &&
+        (JOIN_MODIFIER_WORDS.has(tok.upper) ||
+          TABLE_SOURCE_TERMINATORS.has(tok.upper) ||
+          tok.upper === 'USING')
+      ) {
+        break
+      }
+    }
+    pos += 1
+  }
+  return pos
+}
+
+function validateTableSourceList(
+  tokens: readonly SqlToken[],
+  startPos: number,
+  cteNames: ReadonlySet<string>,
+  callbacks: PluginSqlGuardCallbacks,
+  contextLabel: string,
+): number {
+  let pos = startPos
+  while (pos < tokens.length) {
+    if (isWord(tokens[pos], 'ONLY')) pos += 1
+    if (isWord(tokens[pos], 'LATERAL')) pos += 1
+    const nextTok = tokens[pos]
+    if (nextTok === undefined || isPunct(nextTok, ';') || isPunct(nextTok, ')')) break
+    if (nextTok.kind === TokenKind.WORD && TABLE_SOURCE_TERMINATORS.has(nextTok.upper)) break
+
+    if (isPunct(nextTok, '(')) {
+      const closeAfter = skipMatchingParens(tokens, pos)
+      const innerStart = pos + 1
+      const innerEnd = Math.max(innerStart, closeAfter - 1)
+      const firstInner = tokens[innerStart]
+      const isSubquery =
+        firstInner !== undefined &&
+        firstInner.kind === TokenKind.WORD &&
+        SUBQUERY_OPENER_WORDS.has(firstInner.upper)
+      if (!isSubquery) {
+        // Parenthesized table or join expression: e.g. `FROM (users)` or `FROM ((a JOIN users))`.
+        const innerSlice = tokens.slice(innerStart, innerEnd)
+        validateTableSourceList(innerSlice, 0, cteNames, callbacks, `${contextLabel} (...)`)
+      }
+      pos = skipTableAliasAndIndexHints(tokens, closeAfter)
+    } else if (nextTok.kind === TokenKind.WORD && isPunct(tokens[pos + 1], '(')) {
+      if (!SAFE_TABLE_VALUED_FUNCTIONS.has(nextTok.upper)) {
+        throwForbiddenSql(
+          callbacks.pluginShortName,
+          `Plugin "${callbacks.pluginShortName}" cannot invoke unapproved table-valued function "${nextTok.raw}()" in ${contextLabel}`,
+        )
+      }
+      const afterFn = skipMatchingParens(tokens, pos + 1)
+      pos = skipTableAliasAndIndexHints(tokens, afterFn)
+    } else {
+      const target = readSingleIdentifier(tokens, pos, callbacks.pluginShortName, contextLabel)
+      if (!cteNames.has(target.value.toLowerCase())) {
+        callbacks.assertTable(target.raw)
+      }
+      pos = skipTableAliasAndIndexHints(tokens, target.nextPos)
+    }
+
+    // Consume trailing join predicates (ON ... / USING (...)) and advance across commas/JOINs.
+    while (pos < tokens.length) {
+      if (isWord(tokens[pos], 'ON')) {
+        pos = skipJoinOnExpression(tokens, pos + 1)
+        continue
+      }
+      if (isWord(tokens[pos], 'USING') && isPunct(tokens[pos + 1], '(')) {
+        pos = skipMatchingParens(tokens, pos + 1)
+        continue
+      }
+      break
+    }
+
+    if (isPunct(tokens[pos], ',')) {
+      pos += 1
+      continue
+    }
+    if (tokens[pos]?.kind === TokenKind.WORD && JOIN_MODIFIER_WORDS.has(tokens[pos]?.upper ?? '')) {
+      while (
+        pos < tokens.length &&
+        tokens[pos]?.kind === TokenKind.WORD &&
+        JOIN_MODIFIER_WORDS.has(tokens[pos]?.upper ?? '')
+      ) {
+        const isTerminalJoin =
+          tokens[pos]?.upper === 'JOIN' || tokens[pos]?.upper === 'STRAIGHT_JOIN'
+        pos += 1
+        if (isTerminalJoin) break
+      }
+      continue
+    }
+    break
+  }
+  return pos
+}
+
 function checkDmlAndSelectReferences(
   tokens: readonly SqlToken[],
   cteNames: ReadonlySet<string>,
   callbacks: PluginSqlGuardCallbacks,
 ): void {
   const parenFuncStack: Array<string | null> = []
+  let activeDmlClause: 'DELETE' | 'MERGE' | 'OTHER' = 'OTHER'
+
   for (let i = 0; i < tokens.length; i += 1) {
     const tok = tokens[i]
     if (tok === undefined) continue
@@ -517,6 +729,7 @@ function checkDmlAndSelectReferences(
     }
 
     if (isWord(tok, 'INSERT')) {
+      activeDmlClause = 'OTHER'
       let pos = i + 1
       if (isWord(tokens[pos], 'OR')) pos += 2
       if (isWord(tokens[pos], 'INTO')) {
@@ -531,11 +744,13 @@ function checkDmlAndSelectReferences(
       continue
     }
     if (isWord(tok, 'REPLACE') && isWord(tokens[i + 1], 'INTO')) {
+      activeDmlClause = 'OTHER'
       const target = readSingleIdentifier(tokens, i + 2, callbacks.pluginShortName, 'REPLACE INTO')
       callbacks.assertTable(target.raw)
       continue
     }
     if (isWord(tok, 'MERGE') && isWord(tokens[i + 1], 'INTO')) {
+      activeDmlClause = 'MERGE'
       let pos = i + 2
       if (isWord(tokens[pos], 'ONLY')) pos += 1
       const target = readSingleIdentifier(tokens, pos, callbacks.pluginShortName, 'MERGE INTO')
@@ -545,6 +760,7 @@ function checkDmlAndSelectReferences(
     if (isWord(tok, 'UPDATE')) {
       const prev = tokens[i - 1]
       if (prev !== undefined && NON_TABLE_UPDATE_PREFIXES.has(prev.upper)) continue
+      activeDmlClause = 'OTHER'
       let pos = i + 1
       if (isWord(tokens[pos], 'OR')) pos += 2
       if (isWord(tokens[pos], 'ONLY')) pos += 1
@@ -553,6 +769,7 @@ function checkDmlAndSelectReferences(
       continue
     }
     if (isWord(tok, 'DELETE') && isWord(tokens[i + 1], 'FROM')) {
+      activeDmlClause = 'DELETE'
       let pos = i + 2
       if (isWord(tokens[pos], 'ONLY')) pos += 1
       const target = readSingleIdentifier(tokens, pos, callbacks.pluginShortName, 'DELETE FROM')
@@ -560,6 +777,7 @@ function checkDmlAndSelectReferences(
       continue
     }
     if (isWord(tok, 'SELECT')) {
+      activeDmlClause = 'OTHER'
       // Forbid PostgreSQL SELECT ... INTO <table> (creates unguarded table).
       let scan = i + 1
       let depth = 0
@@ -577,6 +795,13 @@ function checkDmlAndSelectReferences(
       }
       continue
     }
+    if (isWord(tok, 'USING')) {
+      // Only DELETE ... USING and MERGE ... USING introduce table sources (not CREATE INDEX/VIRTUAL TABLE or JOIN USING).
+      if (activeDmlClause === 'DELETE' || activeDmlClause === 'MERGE') {
+        validateTableSourceList(tokens, i + 1, cteNames, callbacks, 'USING')
+      }
+      continue
+    }
     if (isWord(tok, 'FROM') || isWord(tok, 'JOIN')) {
       const enclosingFn = parenFuncStack[parenFuncStack.length - 1]
       if (
@@ -589,17 +814,7 @@ function checkDmlAndSelectReferences(
       }
       // Skip DELETE FROM (already validated above)
       if (isWord(tok, 'FROM') && isWord(tokens[i - 1], 'DELETE')) continue
-      let pos = i + 1
-      if (isWord(tokens[pos], 'ONLY')) pos += 1
-      if (isWord(tokens[pos], 'LATERAL')) pos += 1
-      const nextTok = tokens[pos]
-      if (nextTok === undefined || isPunct(nextTok, '(')) continue
-      // Skip table-valued function calls like json_each(...)
-      if (nextTok.kind === TokenKind.WORD && isPunct(tokens[pos + 1], '(')) continue
-      const target = readSingleIdentifier(tokens, pos, callbacks.pluginShortName, tok.upper)
-      if (!cteNames.has(target.value.toLowerCase())) {
-        callbacks.assertTable(target.raw)
-      }
+      validateTableSourceList(tokens, i + 1, cteNames, callbacks, tok.upper)
     }
   }
 }
@@ -680,6 +895,22 @@ function validateCreateStatement(
       'CREATE TRIGGER ON',
     )
     callbacks.assertTable(table.raw)
+
+    // Recursively validate every statement inside a trigger's `BEGIN ... END` body.
+    let beginPos = table.nextPos
+    while (beginPos < tokens.length && !isWord(tokens[beginPos], 'BEGIN')) {
+      beginPos += 1
+    }
+    if (beginPos < tokens.length) {
+      let endPos = tokens.length - 1
+      while (endPos > beginPos && !isWord(tokens[endPos], 'END')) {
+        endPos -= 1
+      }
+      const bodyTokens = tokens.slice(beginPos + 1, endPos > beginPos ? endPos : tokens.length)
+      for (const bodyStmt of splitStatements(bodyTokens)) {
+        validateSingleTokenizedStatement(bodyStmt, callbacks)
+      }
+    }
     return
   }
 
@@ -794,7 +1025,7 @@ function validateSingleTokenizedStatement(
   checkForbiddenCallsAndForeignKeys(tokens, callbacks)
 
   const cteNames = new Set<string>()
-  const mainPos = parseLeadingCteClause(tokens, cteNames)
+  const mainPos = parseLeadingCteClause(tokens, cteNames, callbacks)
   const opener = tokens[mainPos]
   if (
     opener === undefined ||

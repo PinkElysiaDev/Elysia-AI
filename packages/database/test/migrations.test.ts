@@ -1203,4 +1203,86 @@ describe('Plugin Migration Prefix Whitelist, Reserved Names & Runtime SQL Guardr
       expect(() => assertPluginSqlAllowed(statement, 'rss')).not.toThrow()
     }
   })
+
+  it('blocks all R3-N5 recursive table-source bypasses (parenthesized tables, comma lists, USING, trigger body DDL, CTE shadowing)', async () => {
+    const r3N5BypassStatements = [
+      'SELECT * FROM (users)',
+      'SELECT * FROM ((users))',
+      'SELECT * FROM (rss__items JOIN users ON rss__items.id = users.id)',
+      'SELECT * FROM rss__items, users',
+      'CREATE TABLE rss__steal AS SELECT * FROM (users)',
+      'CREATE TABLE rss__steal AS SELECT * FROM rss__items, users',
+      'CREATE VIEW rss__v AS SELECT * FROM (users)',
+      'INSERT INTO rss__steal SELECT id, display_name FROM (users)',
+      'INSERT INTO rss__steal SELECT users.id, users.display_name FROM rss__items, users',
+      'UPDATE rss__items SET note = users.display_name FROM (SELECT 1) a, users',
+      'DELETE FROM rss__items USING users WHERE rss__items.id = users.id',
+      'DELETE FROM rss__items USING (users) WHERE rss__items.id = users.id',
+      'MERGE INTO rss__items USING users ON (rss__items.id = users.id) WHEN NOT MATCHED THEN INSERT (id) VALUES (users.id)',
+      'WITH users AS (SELECT 1) SELECT * FROM users',
+      'CREATE TRIGGER rss__tg BEFORE DELETE ON rss__items BEGIN DELETE FROM users; END',
+      'CREATE TRIGGER rss__tg2 BEFORE DELETE ON rss__items BEGIN DROP TABLE users; END',
+      'SELECT * FROM sqlite_master',
+      'SELECT * FROM information_schema.tables',
+      'SELECT * FROM unknown_srf(1)',
+    ]
+
+    for (const statement of r3N5BypassStatements) {
+      expectSyncMigrationError(
+        () => assertPluginSqlAllowed(statement, 'rss'),
+        MigrationErrorCode.FORBIDDEN_TABLE_ACCESS,
+        HTTP_STATUS_BAD_REQUEST,
+      )
+    }
+
+    // Legitimate recursive table expressions, self-joins, comma lists over own tables, and safe SRFs pass.
+    const validStatements = [
+      'SELECT a.id FROM (rss__items AS a JOIN rss__archive AS b ON a.id = b.id)',
+      'SELECT a.id FROM rss__items a, rss__archive b WHERE a.id = b.id',
+      'SELECT value FROM rss__items, json_each(rss__items.tags)',
+      'DELETE FROM rss__items USING rss__archive WHERE rss__items.id = rss__archive.id',
+      'CREATE TRIGGER rss__tg_clean AFTER DELETE ON rss__items BEGIN DELETE FROM rss__archive WHERE id = OLD.id; END',
+      `UPDATE rss__items SET position = (SELECT COUNT(*) FROM rss__items AS prior WHERE prior.id < rss__items.id)`,
+    ]
+    for (const statement of validStatements) {
+      expect(() => assertPluginSqlAllowed(statement, 'rss')).not.toThrow()
+    }
+
+    // Real SQLite MigrationRunner end-to-end check confirms parenthesized/comma CTAS cannot copy users.
+    const connection = openMemoryConnection()
+    const runner = createRunner(connection)
+    await runner.runCoreMigrations()
+    connection.raw
+      .prepare(
+        "INSERT INTO users (id, display_name, created_at, updated_at) VALUES ('u1', 'secret', 1, 1)",
+      )
+      .run()
+    runner.registerPluginMigrations('rss', [
+      {
+        version: '0001_host',
+        name: 'Create host table',
+        checksumSource: 'CREATE TABLE rss__items (id TEXT PRIMARY KEY)',
+        async up(ctx) {
+          await ctx.executeSql('CREATE TABLE rss__items (id TEXT PRIMARY KEY)')
+        },
+      },
+      {
+        version: '0002_exfil',
+        name: 'Attempt comma-list exfil',
+        checksumSource: 'CREATE TABLE rss__steal AS SELECT users.id FROM rss__items, users',
+        async up(ctx) {
+          await ctx.executeSql('CREATE TABLE rss__steal AS SELECT users.id FROM rss__items, users')
+        },
+      },
+    ])
+    await expectAsyncMigrationError(
+      () => runner.runPluginMigrations('rss'),
+      MigrationErrorCode.FORBIDDEN_TABLE_ACCESS,
+      HTTP_STATUS_BAD_REQUEST,
+    )
+    const stealTable = connection.raw
+      .prepare("SELECT name FROM sqlite_master WHERE name = 'rss__steal'")
+      .get()
+    expect(stealTable).toBeUndefined()
+  })
 })
