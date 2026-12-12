@@ -30,6 +30,11 @@
     "description": "B 站直播开放平台（open）、混合（hybrid）与 Web 三模协议适配器",
     "category": "adapter",
     "minEngineVersion": ">=0.1.0",
+    "ownedTables": [
+      "bililive__sessions",
+      "bililive__viewer_stats",
+      "bililive__event_log"
+    ],
     "services": {
       "provide": [
         "bililive"

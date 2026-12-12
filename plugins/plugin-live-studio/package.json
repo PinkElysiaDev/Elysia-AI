@@ -31,6 +31,10 @@
     "description": "零 Token 即时规则引擎、高密度弹幕自适应攒批、三通道同步表达、OBS 只读叠加层与 Studio 导播工作区",
     "category": "streaming",
     "minEngineVersion": ">=0.1.0",
+    "ownedTables": [
+      "live_studio__instant_rules",
+      "live_studio__overlay_tokens"
+    ],
     "services": {
       "provide": [
         "liveStudio"

@@ -896,7 +896,46 @@ function checkManifestExportsRule(pkg, relManifest, violations) {
   }
 }
 
+function buildTableWriterOwners(packages, rootDir, violations) {
+  const owners = new Map(TABLE_WRITER_OWNERS)
+  for (const pkg of packages) {
+    const ownedTables = pkg.manifest.elysia?.ownedTables
+    if (!Array.isArray(ownedTables)) continue
+    const relManifest = formatRelPath(rootDir, pkg.manifestPath)
+    for (const rawTable of ownedTables) {
+      if (typeof rawTable !== 'string') continue
+      const tableName = normalizeSqlTableName(rawTable)
+      if (!tableName) continue
+      const existingOwner = owners.get(tableName)
+      if (existingOwner && existingOwner !== pkg.name) {
+        addViolation(
+          violations,
+          RULE_CODES.TABLE_SINGLE_WRITER,
+          relManifest,
+          `${pkg.name} declares elysia.ownedTables entry "${tableName}" already owned by ${existingOwner}`,
+        )
+        continue
+      }
+      owners.set(tableName, pkg.name)
+    }
+  }
+  return owners
+}
+
 function checkManifestBoundaryRules(pkg, relManifest, violations) {
+  if (pkg.containerDir === PLUGINS_DIR) {
+    forEachDeclaredDependency(pkg.manifest, ALL_DEPENDENCY_FIELDS, (depName, field) => {
+      if (!PLUGIN_FORBIDDEN_TARGETS.has(depName)) return
+      addViolation(
+        violations,
+        RULE_CODES.LAYER_CYCLE,
+        relManifest,
+        `${pkg.name} (L6 plugin) must not depend on ${depName} in ${field}`,
+      )
+    })
+    return
+  }
+
   if (pkg.name === WEBUI_PACKAGE) {
     forEachDeclaredDependency(pkg.manifest, ALL_DEPENDENCY_FIELDS, (depName, field) => {
       if (depName !== DATABASE_PACKAGE) return
@@ -997,6 +1036,14 @@ function checkPackageImportTargetRules(
   violations,
 ) {
   const { packageName: targetName, subpath } = parsed
+  if (pkg.containerDir === PLUGINS_DIR && PLUGIN_FORBIDDEN_TARGETS.has(targetName)) {
+    addViolation(
+      violations,
+      RULE_CODES.LAYER_CYCLE,
+      `${relFile}:${line}`,
+      `${pkg.name} (L6 plugin) must not import "${specifier}"`,
+    )
+  }
   if (pkg.name === AGENT_PACKAGE && AGENT_FORBIDDEN_TARGETS.has(targetName)) {
     addViolation(
       violations,
@@ -1413,7 +1460,7 @@ function reportTableWriteIfViolation(tableCtx, line, rawTable, contextLabel) {
     return
   }
 
-  const owner = TABLE_WRITER_OWNERS.get(tableName)
+  const owner = tableCtx.tableWriterOwners.get(tableName)
   if (!owner || owner === pkg.name) return
   seenKeys.add(dedupeKey)
   addViolation(
@@ -1649,11 +1696,12 @@ function inspectTableWriteNode(tableCtx, node, env) {
   }
 }
 
-function checkTableOwnership(pkg, relFile, sourceFile, violations) {
+function checkTableOwnership(pkg, relFile, sourceFile, tableWriterOwners, violations) {
   const tableCtx = {
     pkg,
     relFile,
     sourceFile,
+    tableWriterOwners,
     isMigrationFile: relFile.startsWith(DYNAMIC_TABLE_WRITE_WHITELIST_PREFIX),
     seenKeys: new Set(),
     violations,
@@ -1929,7 +1977,7 @@ function detectDependencyCycles(graph, violations) {
 // Orchestration & CLI entrypoint
 // ═══════════════════════════════════════════════════════════════════════════
 
-function auditPackageSources(pkg, rootDir, packageByName, graph, violations) {
+function auditPackageSources(pkg, rootDir, packageByName, tableWriterOwners, graph, violations) {
   const sourceFiles = collectSourceFiles(pkg.dir)
   for (const filePath of sourceFiles) {
     const relFile = formatRelPath(rootDir, filePath)
@@ -1954,7 +2002,7 @@ function auditPackageSources(pkg, rootDir, packageByName, graph, violations) {
 
     if (!isTestFile) {
       checkWebuiInjectDb(pkg, relFile, sourceFile, violations)
-      checkTableOwnership(pkg, relFile, sourceFile, violations)
+      checkTableOwnership(pkg, relFile, sourceFile, tableWriterOwners, violations)
     }
     checkForbiddenSyntax(filePath, relFile, sourceFile, violations)
   }
@@ -2005,13 +2053,21 @@ export function auditRepository(rootDir = DEFAULT_REPO_ROOT) {
   const packageByName = new Map(packages.map((pkg) => [pkg.name, pkg]))
   const graph = new Map(packages.map((pkg) => [pkg.name, new Map()]))
   const violations = []
+  const tableWriterOwners = buildTableWriterOwners(packages, rootDir, violations)
   let fileCount = 0
 
   for (const pkg of packages) {
     const relManifest = formatRelPath(rootDir, pkg.manifestPath)
     checkPackageManifest(pkg, rootDir, violations)
     recordManifestEdges(pkg, relManifest, packageByName, graph, violations)
-    fileCount += auditPackageSources(pkg, rootDir, packageByName, graph, violations)
+    fileCount += auditPackageSources(
+      pkg,
+      rootDir,
+      packageByName,
+      tableWriterOwners,
+      graph,
+      violations,
+    )
   }
 
   fileCount += auditExtraRootDirs(rootDir, packages, packageByName, violations)

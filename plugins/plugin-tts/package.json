@@ -30,6 +30,9 @@
     "description": "统一抽象 OpenAI Speech、GPT-SoVITS、Edge-TTS 与自定义 HTTP 模板通道，提供句级预合成与磁盘 LRU 缓存",
     "category": "media",
     "minEngineVersion": ">=0.1.0",
+    "ownedTables": [
+      "tts__channels"
+    ],
     "services": {
       "provide": [
         "tts"

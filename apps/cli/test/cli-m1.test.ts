@@ -993,9 +993,6 @@ describe('M1 Worker Bootstrap, Comment-Preserving Patch Audit & Node 24 Direct R
             summaryModelId: 'openai/gpt-5-nano',
           },
         },
-        memoryConfig: { recallMaxItems: 8, recallTokenBudget: 1_500 },
-        extractionConfig: { coalesceMs: 12_000 },
-        dreamConfig: { dreamTriggerCount: 15 },
         subagentsConfig: {
           isEnabled: false,
           profileRoots: ['./agents'],
@@ -1004,6 +1001,9 @@ describe('M1 Worker Bootstrap, Comment-Preserving Patch Audit & Node 24 Direct R
           defaultMaxSteps: 8,
         },
       })
+      expect(
+        (canonicalAgentSpec?.config as Readonly<Record<string, unknown>> | undefined)?.memoryConfig,
+      ).toBeUndefined()
     } finally {
       await kernel.shutdown()
     }

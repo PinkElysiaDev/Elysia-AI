@@ -1,8 +1,7 @@
 {
   "name": "@elysia-ai/test-utils",
   "version": "0.1.0",
-  "private": true,
-  "description": "Internal Elysia-AI shared test fixtures for isolated kernels, memory DBs, and temp workspaces",
+  "description": "Elysia-AI shared test fixtures for isolated kernels, memory DBs, and temp workspaces",
   "type": "module",
   "sideEffects": false,
   "exports": {
@@ -11,6 +10,9 @@
       "default": "./dist/index.js"
     }
   },
+  "files": [
+    "dist"
+  ],
   "engines": {
     "node": ">=24.9.0"
   },
