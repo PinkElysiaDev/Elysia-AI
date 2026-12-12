@@ -888,4 +888,26 @@ describe('Control Plane Zero-DB Resilience, L1 Reload Stability & Optional Probe
     expect(pendingItems).toHaveLength(1)
     expect(pendingItems[0]?.id).toBe('apr_pend_01')
   })
+
+  it('R3-N10: uses shared calibrated kernel linear regex analyzer in offline filters/validate', async () => {
+    const { baseUrl, cookiePair } = await createNoDbKernel()
+
+    const emailRes = await callRpc(baseUrl, cookiePair, 'filters/validate', {
+      ast: { op: 'regex', field: 'text', pattern: '^[\\w.-]+@[\\w.-]+\\.\\w+$', flags: 'i' },
+    })
+    expect(emailRes.status).toBe(HTTP_STATUS_OK)
+    expect((emailRes.json.result as { readonly valid: boolean }).valid).toBe(true)
+
+    const semverRes = await callRpc(baseUrl, cookiePair, 'filters/validate', {
+      ast: { op: 'regex', field: 'text', pattern: '^v?\\d+\\.\\d+\\.\\d+$', flags: '' },
+    })
+    expect(semverRes.status).toBe(HTTP_STATUS_OK)
+    expect((semverRes.json.result as { readonly valid: boolean }).valid).toBe(true)
+
+    const redosRes = await callRpc(baseUrl, cookiePair, 'filters/validate', {
+      ast: { op: 'regex', field: 'text', pattern: '(a+)+$', flags: '' },
+    })
+    expect(redosRes.status).toBe(HTTP_STATUS_OK)
+    expect((redosRes.json.result as { readonly valid: boolean }).valid).toBe(false)
+  })
 })

@@ -36,6 +36,7 @@ import {
   StaleWriteError,
   toJsonPointer,
   validateConfigDocument,
+  validateLinearRegex,
 } from '@elysia-ai/kernel'
 import { z } from 'zod'
 import { RpcAccessLevel } from '../contracts/rpc.ts'
@@ -94,10 +95,6 @@ const HTTP_STATUS_INTERNAL_ERROR = 500
 const DEFAULT_FILTER_MAX_DEPTH = 16
 const DEFAULT_FILTER_MAX_NODES = 1_024
 const DEFAULT_FILTER_MAX_SET_SIZE = 50_000
-const MAX_REGEX_PATTERN_LENGTH = 256
-const MAX_REGEX_QUANTIFIER_BOUND = 1_000
-const MAX_REGEX_GROUP_DEPTH = 16
-const DECIMAL_RADIX = 10
 const ROOT_AST_PATH = '$'
 const FIRST_LINE_COLUMN = 1
 const INLINE_PLACEHOLDER_PATTERN = /\$\{(secret|env):([A-Za-z0-9._-]+)\}/g
@@ -483,22 +480,6 @@ interface OfflineFilterLimits {
   readonly maxDepth: number
   readonly maxNodes: number
   readonly maxSetSize: number
-}
-
-interface RegexGroupSummary {
-  readonly isNullable: boolean
-  readonly hasQuantifier: boolean
-  readonly hasVariableQuantifier: boolean
-  readonly hasAmbiguousAlternation: boolean
-  readonly firstIsWildcard: boolean
-  readonly firstChars: ReadonlySet<string>
-}
-
-interface ParsedBraceQuantifier {
-  readonly isRepeating: boolean
-  readonly isVariable: boolean
-  readonly isOptional: boolean
-  readonly nextCursor: number
 }
 
 function isBackupRevisionFilename(filename: string): boolean {
@@ -1029,304 +1010,6 @@ function readOfflineFilterLimits(deps: BuiltinRpcRegistrationDeps): OfflineFilte
   }
 }
 
-function parseBraceMaxBound(rawMax: string | undefined, min: number): number {
-  if (rawMax === undefined) return min
-  if (rawMax.length === 0) return Number.POSITIVE_INFINITY
-  if (!/^\d+$/.test(rawMax)) return -1
-  return Number.parseInt(rawMax, DECIMAL_RADIX)
-}
-
-function parseBraceQuantifierBounds(
-  pattern: string,
-  start: number,
-): { readonly min: number; readonly max: number; readonly nextCursor: number } {
-  const closeIdx = pattern.indexOf('}', start + 1)
-  if (closeIdx < 0) throw new Error('Unclosed brace quantifier')
-  const parts = pattern.slice(start + 1, closeIdx).split(',')
-  if (parts.length > 2) throw new Error('Malformed brace quantifier')
-  const [rawMin, rawMax] = parts
-  if (!rawMin || !/^\d+$/.test(rawMin)) throw new Error('Malformed brace quantifier')
-
-  const min = Number.parseInt(rawMin, DECIMAL_RADIX)
-  const max = parseBraceMaxBound(rawMax, min)
-  if (max < min) throw new Error('Invalid quantifier bounds')
-  const exceedsMax =
-    min > MAX_REGEX_QUANTIFIER_BOUND || (Number.isFinite(max) && max > MAX_REGEX_QUANTIFIER_BOUND)
-  if (exceedsMax) {
-    throw new Error(`Quantifier bound exceeds maximum ${String(MAX_REGEX_QUANTIFIER_BOUND)}`)
-  }
-  return { min, max, nextCursor: closeIdx + 1 }
-}
-
-function parseRegexQuantifierAt(pattern: string, start: number): ParsedBraceQuantifier | null {
-  const ch = pattern[start]
-  let bounds: { readonly min: number; readonly max: number; readonly nextCursor: number }
-  if (ch === '*') {
-    bounds = { min: 0, max: Number.POSITIVE_INFINITY, nextCursor: start + 1 }
-  } else if (ch === '+') {
-    bounds = { min: 1, max: Number.POSITIVE_INFINITY, nextCursor: start + 1 }
-  } else if (ch === '?') {
-    bounds = { min: 0, max: 1, nextCursor: start + 1 }
-  } else if (ch === '{') {
-    bounds = parseBraceQuantifierBounds(pattern, start)
-  } else {
-    return null
-  }
-  const nextCursor = pattern[bounds.nextCursor] === '?' ? bounds.nextCursor + 1 : bounds.nextCursor
-  return {
-    isRepeating: !Number.isFinite(bounds.max) || bounds.max > 1,
-    isVariable: bounds.min !== bounds.max,
-    isOptional: bounds.min === 0,
-    nextCursor,
-  }
-}
-
-function skipRegexCharClass(pattern: string, start: number): number {
-  let cursor = start + 1
-  if (pattern[cursor] === '^') cursor += 1
-  while (cursor < pattern.length) {
-    const ch = pattern[cursor]
-    if (ch === '\\') {
-      cursor += 2
-      continue
-    }
-    cursor += 1
-    if (ch === ']') return cursor
-  }
-  throw new Error('Unclosed character class in regular expression')
-}
-
-function advanceGroupHeader(pattern: string, start: number): number {
-  if (pattern[start] !== '?') return start
-  const next = pattern[start + 1]
-  if (next === ':') return start + 2
-  if (next === '=' || next === '!') {
-    throw new Error('Lookahead assertions are forbidden in linear regex mode')
-  }
-  if (next === '<') {
-    const third = pattern[start + 2]
-    if (third === '=' || third === '!') {
-      throw new Error('Lookbehind assertions are forbidden in linear regex mode')
-    }
-    const nameEnd = pattern.indexOf('>', start + 2)
-    if (nameEnd < 0) throw new Error('Unterminated named capture group')
-    return nameEnd + 1
-  }
-  throw new Error(`Unsupported group construct "(?${next ?? ''}"`)
-}
-
-function hasOverlappingRegexBranches(branches: readonly RegexGroupSummary[]): boolean {
-  for (const [leftIndex, left] of branches.entries()) {
-    for (const right of branches.slice(leftIndex + 1)) {
-      if (left.firstIsWildcard || right.firstIsWildcard) return true
-      for (const ch of left.firstChars) {
-        if (right.firstChars.has(ch)) return true
-      }
-    }
-  }
-  return false
-}
-
-function mergeFirstChars(
-  target: Set<string>,
-  source: ReadonlySet<string>,
-  isIgnoreCase: boolean,
-): void {
-  for (const ch of source) {
-    target.add(isIgnoreCase ? ch.toLowerCase() : ch)
-  }
-}
-
-interface OfflineRegexParserState {
-  readonly pattern: string
-  readonly isIgnoreCase: boolean
-  cursor: number
-  groupDepth: number
-}
-
-function makeRegexAtomSummary(
-  firstChars: readonly string[],
-  firstIsWildcard: boolean,
-  isIgnoreCase: boolean,
-  isNullable = false,
-): RegexGroupSummary {
-  return {
-    isNullable,
-    hasQuantifier: false,
-    hasVariableQuantifier: false,
-    hasAmbiguousAlternation: false,
-    firstIsWildcard,
-    firstChars: new Set(firstChars.map((ch) => (isIgnoreCase ? ch.toLowerCase() : ch))),
-  }
-}
-
-function parseRegexEscapeAtom(state: OfflineRegexParserState): RegexGroupSummary {
-  state.cursor += 1
-  const escaped = state.pattern[state.cursor]
-  if (escaped === undefined) throw new Error('Trailing backslash')
-  if ((escaped >= '1' && escaped <= '9') || escaped === 'k') {
-    throw new Error('Backreferences are forbidden in linear regex mode')
-  }
-  state.cursor += 1
-  const isAssertion = escaped === 'b' || escaped === 'B'
-  const isClassShorthand = 'dDwWsS'.includes(escaped)
-  return makeRegexAtomSummary(
-    isAssertion || isClassShorthand ? [] : [escaped],
-    isClassShorthand,
-    state.isIgnoreCase,
-    isAssertion,
-  )
-}
-
-function parseRegexAtom(state: OfflineRegexParserState): RegexGroupSummary {
-  const ch = state.pattern[state.cursor]
-  if (ch === '(') {
-    state.cursor = advanceGroupHeader(state.pattern, state.cursor + 1)
-    state.groupDepth += 1
-    if (state.groupDepth > MAX_REGEX_GROUP_DEPTH) {
-      throw new Error(`Group nesting depth exceeds limit ${String(MAX_REGEX_GROUP_DEPTH)}`)
-    }
-    const groupSummary = parseRegexDisjunction(state)
-    if (state.pattern[state.cursor] !== ')') throw new Error('Unclosed group in regular expression')
-    state.cursor += 1
-    state.groupDepth -= 1
-    return groupSummary
-  }
-  if (ch === '[') {
-    state.cursor = skipRegexCharClass(state.pattern, state.cursor)
-    return makeRegexAtomSummary([], true, state.isIgnoreCase)
-  }
-  if (ch === '\\') return parseRegexEscapeAtom(state)
-  if (ch === '^' || ch === '$') {
-    state.cursor += 1
-    return makeRegexAtomSummary([], false, state.isIgnoreCase, true)
-  }
-  state.cursor += 1
-  return ch === '.'
-    ? makeRegexAtomSummary([], true, state.isIgnoreCase)
-    : makeRegexAtomSummary(ch ? [ch] : [], false, state.isIgnoreCase)
-}
-
-function assertSafeRegexRepetition(
-  atom: RegexGroupSummary,
-  quant: ParsedBraceQuantifier | null,
-): void {
-  if (!quant?.isRepeating) return
-  if (atom.isNullable) {
-    throw new Error('Quantifier over nullable sub-expression can cause catastrophic backtracking')
-  }
-  if (atom.hasQuantifier) {
-    throw new Error('Nested quantifier detected inside repetition (ReDoS risk)')
-  }
-  if (atom.hasAmbiguousAlternation) {
-    throw new Error('Overlapping alternation inside repetition can cause exponential backtracking')
-  }
-}
-
-function parseRegexSequence(state: OfflineRegexParserState): RegexGroupSummary {
-  let isNullable = true
-  let hasQuantifier = false
-  let hasVariableQuantifier = false
-  let hasAmbiguousAlternation = false
-  let firstIsWildcard = false
-  const firstChars = new Set<string>()
-  let prevWasVariable = false
-
-  while (
-    state.cursor < state.pattern.length &&
-    state.pattern[state.cursor] !== '|' &&
-    state.pattern[state.cursor] !== ')'
-  ) {
-    const atom = parseRegexAtom(state)
-    const quant = parseRegexQuantifierAt(state.pattern, state.cursor)
-    if (quant !== null) state.cursor = quant.nextCursor
-    assertSafeRegexRepetition(atom, quant)
-    const termHasVariable = atom.hasVariableQuantifier || quant?.isVariable === true
-    if (prevWasVariable && termHasVariable) {
-      throw new Error('Adjacent variable quantifiers can cause superlinear backtracking')
-    }
-    if (isNullable) {
-      firstIsWildcard = firstIsWildcard || atom.firstIsWildcard
-      mergeFirstChars(firstChars, atom.firstChars, state.isIgnoreCase)
-    }
-    isNullable = isNullable && (atom.isNullable || quant?.isOptional === true)
-    hasQuantifier = hasQuantifier || atom.hasQuantifier || quant !== null
-    hasVariableQuantifier = hasVariableQuantifier || termHasVariable
-    hasAmbiguousAlternation = hasAmbiguousAlternation || atom.hasAmbiguousAlternation
-    prevWasVariable = termHasVariable
-  }
-  return {
-    isNullable,
-    hasQuantifier,
-    hasVariableQuantifier,
-    hasAmbiguousAlternation,
-    firstIsWildcard,
-    firstChars,
-  }
-}
-
-function parseRegexDisjunction(state: OfflineRegexParserState): RegexGroupSummary {
-  const branches: RegexGroupSummary[] = [parseRegexSequence(state)]
-  while (state.pattern[state.cursor] === '|') {
-    state.cursor += 1
-    branches.push(parseRegexSequence(state))
-  }
-  const isNullable = branches.some((branch) => branch.isNullable)
-  const firstChars = new Set<string>()
-  let firstIsWildcard = false
-  for (const branch of branches) {
-    firstIsWildcard = firstIsWildcard || branch.firstIsWildcard
-    mergeFirstChars(firstChars, branch.firstChars, state.isIgnoreCase)
-  }
-  const isAmbiguous = branches.length > 1 && (isNullable || hasOverlappingRegexBranches(branches))
-  return {
-    isNullable,
-    hasQuantifier: branches.some((branch) => branch.hasQuantifier),
-    hasVariableQuantifier:
-      branches.some((branch) => branch.hasVariableQuantifier) ||
-      (branches.length > 1 && isNullable),
-    hasAmbiguousAlternation:
-      isAmbiguous || branches.some((branch) => branch.hasAmbiguousAlternation),
-    firstIsWildcard,
-    firstChars,
-  }
-}
-
-function analyzeRegexSafetyOffline(
-  pattern: string,
-  flags: '' | 'i',
-): { readonly isSafe: true } | { readonly isSafe: false; readonly reason: string } {
-  if (pattern.length === 0 || pattern.length > MAX_REGEX_PATTERN_LENGTH) {
-    return {
-      isSafe: false,
-      reason: `Regex pattern length must be between 1 and ${String(MAX_REGEX_PATTERN_LENGTH)}`,
-    }
-  }
-  try {
-    new RegExp(pattern, flags)
-  } catch (error: unknown) {
-    return {
-      isSafe: false,
-      reason: error instanceof Error ? error.message : 'Invalid regular expression syntax',
-    }
-  }
-  const state: OfflineRegexParserState = {
-    pattern,
-    isIgnoreCase: flags === 'i',
-    cursor: 0,
-    groupDepth: 0,
-  }
-  try {
-    parseRegexDisjunction(state)
-    return { isSafe: true }
-  } catch (error: unknown) {
-    return {
-      isSafe: false,
-      reason: error instanceof Error ? error.message : 'Unsafe regular expression',
-    }
-  }
-}
-
 function formatAstChildPath(parentPath: string, key: string | number): string {
   if (typeof key === 'number') return `${parentPath}[${String(key)}]`
   return parentPath === ROOT_AST_PATH ? key : `${parentPath}.${key}`
@@ -1446,7 +1129,7 @@ function validateOfflineRegexSemantics(
     })
     return
   }
-  const safety = analyzeRegexSafetyOffline(pattern, flags ?? '')
+  const safety = validateLinearRegex(pattern, flags ?? '')
   if (!safety.isSafe) {
     issues.push({
       path: formatAstChildPath(astPath, 'pattern'),

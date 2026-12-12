@@ -392,6 +392,15 @@ export {
   ScopePolicyDecision,
 } from './scope.ts'
 export {
+  MAX_REGEX_AMBIGUITY_FACTOR,
+  MAX_REGEX_GROUP_DEPTH,
+  MAX_REGEX_PATTERN_LENGTH,
+  MAX_REGEX_QUANTIFIER_BOUND,
+  type RegexSafetyResult,
+  type SafeRegexFlags,
+  validateLinearRegex,
+} from './security/linear-regex.ts'
+export {
   createPinnedLookup,
   DEFAULT_SSRF_MAX_REDIRECTS,
   DEFAULT_SSRF_MAX_RESPONSE_BYTES,
