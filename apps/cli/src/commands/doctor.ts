@@ -3,7 +3,12 @@ import { constants as fsConstants } from 'node:fs'
 import fs from 'node:fs/promises'
 import net from 'node:net'
 import path from 'node:path'
-import { probeHostSandbox, type SandboxDetectionResult, SandboxMode } from '@elysia-ai/agent'
+import {
+  probeHostSandbox,
+  type SandboxDetectionResult,
+  SandboxMode,
+  type UnregisteredToolCapabilityReport,
+} from '@elysia-ai/agent'
 import {
   CORE_MIGRATION_SCOPE,
   CORE_MIGRATIONS,
@@ -98,6 +103,10 @@ export interface DoctorCommandOptions extends CliOutputOptions {
   readonly platform?: NodeJS.Platform
   /** Optional custom host sandbox probe overriding {@link probeHostSandbox} for testing. */
   readonly probeSandbox?: () => Promise<SandboxDetectionResult>
+  /** Optional runtime capability consistency probe returning tools with unregistered capabilities. */
+  readonly auditToolCapabilities?: () =>
+    | Promise<readonly UnregisteredToolCapabilityReport[]>
+    | readonly UnregisteredToolCapabilityReport[]
 }
 
 /** Outcome returned by {@link runDoctorCommand}. */
@@ -134,7 +143,9 @@ const CHECK_ID_DISK_SPILLS = 'disk-and-spills'
 const CHECK_ID_WEBUI_PORT = 'webui-port'
 const CHECK_ID_DATABASE = 'database-health'
 const CHECK_ID_SANDBOX = 'host-sandbox'
+const CHECK_ID_CAPABILITIES = 'capability-consistency'
 const SANDBOX_CHECK_TITLE = '宿主机 OS 沙箱能力'
+const CAPABILITIES_CHECK_TITLE = '工具与权限能力点一致性'
 
 function parseNodeVersionTuple(rawVersion: string): {
   readonly major: number
@@ -848,6 +859,32 @@ async function checkHostSandbox(
   }
 }
 
+async function checkToolCapabilities(
+  auditToolCapabilities?: DoctorCommandOptions['auditToolCapabilities'],
+): Promise<DoctorCheckItem | null> {
+  if (auditToolCapabilities === undefined) return null
+  const findings = await auditToolCapabilities()
+  if (findings.length === 0) {
+    return {
+      id: CHECK_ID_CAPABILITIES,
+      title: CAPABILITIES_CHECK_TITLE,
+      severity: DoctorSeverity.PASS,
+      detail: '所有已注册工具声明的 requiredCapabilities 均已在权限目录登记',
+    }
+  }
+  const summary = findings
+    .map((item) => `${item.toolName}[${item.missingCapabilities.join(', ')}]`)
+    .join('; ')
+  return {
+    id: CHECK_ID_CAPABILITIES,
+    title: CAPABILITIES_CHECK_TITLE,
+    severity: DoctorSeverity.WARN,
+    detail: `发现 ${String(findings.length)} 个工具引用了未登记的权限能力点：${summary}`,
+    suggestion:
+      '请在对应插件初始化阶段通过 ctx.permissions.registerCapability() 登记上述能力点，避免执行期触发 Fail-Closed 拒绝。',
+  }
+}
+
 function formatDoctorHumanReport(report: DoctorReport): string {
   const lines = [
     `Elysia-AI Doctor 体检报告（Node v${report.nodeVersion}，状态：${report.ok ? 'OK' : 'FAILED'}）`,
@@ -912,6 +949,7 @@ async function collectDoctorCheckItems(params: {
   readonly platform: NodeJS.Platform
   readonly shouldFixPerms: boolean
   readonly probeSandbox?: () => Promise<SandboxDetectionResult>
+  readonly auditToolCapabilities?: DoctorCommandOptions['auditToolCapabilities']
 }): Promise<readonly DoctorCheckItem[]> {
   const nodeItem = checkNodeRuntime(params.nodeVersion)
   const configOutcome = await checkConfigAndSecrets(
@@ -934,7 +972,8 @@ async function collectDoctorCheckItems(params: {
     params.platform,
     params.probeSandbox,
   )
-  return Object.freeze([
+  const capabilityItem = await checkToolCapabilities(params.auditToolCapabilities)
+  const items: DoctorCheckItem[] = [
     nodeItem,
     configOutcome.item,
     permsItem,
@@ -943,7 +982,9 @@ async function collectDoctorCheckItems(params: {
     portItem,
     dbItem,
     sandboxItem,
-  ])
+  ]
+  if (capabilityItem !== null) items.push(capabilityItem)
+  return Object.freeze(items)
 }
 
 /**
@@ -977,6 +1018,7 @@ export async function runDoctorCommand(
     platform: options?.platform ?? process.platform,
     shouldFixPerms: options?.shouldFixPerms ?? false,
     probeSandbox: options?.probeSandbox,
+    auditToolCapabilities: options?.auditToolCapabilities,
   })
   const ok = items.every((item) => item.severity !== DoctorSeverity.FAIL)
   const report: DoctorReport = Object.freeze({

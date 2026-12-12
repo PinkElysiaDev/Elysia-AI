@@ -130,6 +130,7 @@ export {
   type TurnOutcome,
   TurnPhase,
   type TurnStopDecision,
+  type UnregisteredToolCapabilityReport,
 } from './loop/types.ts'
 export {
   buildMcpCallToolParams,

@@ -542,6 +542,15 @@ export interface ListSessionEventsQuery extends PageQuery {
 }
 
 /**
+ * Diagnostic report entry identifying a registered tool whose declared capability IDs are missing
+ * from the active `ctx.permissions` registry.
+ */
+export interface UnregisteredToolCapabilityReport {
+  readonly toolName: string
+  readonly missingCapabilities: readonly string[]
+}
+
+/**
  * Complete public service contract exposed on `ctx.agent`.
  */
 export interface AgentServiceApi extends ToolRegistryApi {
@@ -579,4 +588,12 @@ export interface AgentServiceApi extends ToolRegistryApi {
   getToolRegistry?(): ToolRegistry
   /** Return the effective default LLM model identifier configured for Agent turns. */
   getDefaultModel?(): string
+  /**
+   * Audit all registered tools (including deferred tools) against registered permission capabilities.
+   *
+   * When `registeredCapabilityIds` is omitted, softly probes `ctx.get('permissions', true)`.
+   */
+  auditToolCapabilities?(
+    registeredCapabilityIds?: ReadonlySet<string>,
+  ): readonly UnregisteredToolCapabilityReport[]
 }

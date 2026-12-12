@@ -145,9 +145,11 @@ import {
   type TurnHandle,
   type TurnOutcome,
   TurnPhase,
+  type UnregisteredToolCapabilityReport,
 } from './types.ts'
 
 const AGENT_SERVICE_KEY = 'agent' as const
+const PERMISSIONS_SERVICE_KEY = 'permissions' as const
 const AGENT_LOGGER_SCOPE = 'agent'
 const AGENT_LIFECYCLE_EFFECT_LABEL = 'agent:loop-lifecycle'
 const DEFAULT_CONTEXT_CONTRIBUTOR_PRIORITY = 100
@@ -678,6 +680,43 @@ export class AgentService extends Service implements AgentServiceApi {
   /** Return the effective default LLM model identifier configured for Agent turns. */
   getDefaultModel(): string {
     return this.readLoopConfig().defaultModel
+  }
+
+  /**
+   * Audit every registered tool (including deferred tools) against active permission capabilities.
+   *
+   * Uses a zero-import structural seam (`ctx.get('permissions', true)`) when explicit IDs are not
+   * supplied, preserving Architecture Redline 2 (no static L3 -> L2 dependency).
+   */
+  auditToolCapabilities(
+    registeredCapabilityIds?: ReadonlySet<string>,
+  ): readonly UnregisteredToolCapabilityReport[] {
+    const knownCapabilities = registeredCapabilityIds ?? this.readRegisteredPermissionCapabilities()
+    if (knownCapabilities === null) return Object.freeze([])
+
+    const findings: UnregisteredToolCapabilityReport[] = []
+    for (const metadata of this.toolRegistry.list({ includeDeferred: true })) {
+      const missing = metadata.requiredCapabilities.filter((cap) => !knownCapabilities.has(cap))
+      if (missing.length > 0) {
+        findings.push(
+          Object.freeze({
+            toolName: metadata.name,
+            missingCapabilities: Object.freeze(missing),
+          }),
+        )
+      }
+    }
+    return Object.freeze(findings)
+  }
+
+  private readRegisteredPermissionCapabilities(): ReadonlySet<string> | null {
+    const permissions = this.serviceCtx.get(PERMISSIONS_SERVICE_KEY, true) as
+      | { listCapabilities?(): readonly { readonly id: string }[] }
+      | undefined
+    if (permissions === undefined || typeof permissions.listCapabilities !== 'function') {
+      return null
+    }
+    return new Set(permissions.listCapabilities().map((spec) => spec.id))
   }
 
   /** Multi-agent `spawn`/`fork` orchestrator, Markdown profile registry, and ACP backend seam. */
@@ -1434,6 +1473,18 @@ export class AgentService extends Service implements AgentServiceApi {
     const stopIdentityMergeHook = this.serviceCtx.on('identity/users-merged', (event) =>
       this.handleIdentityUsersMerged(event),
     )
+    const stopToolCapabilityAuditHook = this.toolRegistry.onChange((event) => {
+      if (event.kind !== 'added' || event.metadata.requiredCapabilities.length === 0) return
+      const known = this.readRegisteredPermissionCapabilities()
+      if (known === null) return
+      const missing = event.metadata.requiredCapabilities.filter((cap) => !known.has(cap))
+      if (missing.length > 0) {
+        logger.warn(
+          { toolName: event.metadata.name, missingCapabilities: missing },
+          'registered agent tool requires unregistered permission capabilities (will fail closed at execution)',
+        )
+      }
+    })
     const stopContextContributorsHook = this.serviceCtx.on(
       AgentEventName.PRE_STEP,
       async (stepCtx, next) => {
@@ -1445,6 +1496,7 @@ export class AgentService extends Service implements AgentServiceApi {
       stopApprovalSweeper,
       stopIdentityMergeHook: () => {
         stopContextContributorsHook()
+        stopToolCapabilityAuditHook()
         stopIdentityMergeHook()
       },
       stopMaintenanceTimers,
