@@ -19,17 +19,38 @@
     "node": ">=24.9.0"
   },
   "scripts": {
-    "build": "tsdown src/index.ts --dts --format esm --clean && node scripts/generate-schema.mjs",
+    "build": "tsdown src/index.ts --dts --format esm --clean && node scripts/inline-dts-augmentations.mjs && node scripts/generate-schema.mjs",
     "typecheck": "tsc --noEmit"
   },
   "tsdown": {
-    "fixedExtension": false
+    "fixedExtension": false,
+    "deps": {
+      "alwaysBundle": [
+        "cordis",
+        "cosmokit",
+        "@standard-schema/spec"
+      ],
+      "onlyBundle": [
+        "cordis",
+        "cosmokit",
+        "@standard-schema/spec"
+      ]
+    },
+    "dts": {
+      "resolve": [
+        "cordis",
+        "cosmokit",
+        "@standard-schema/spec"
+      ]
+    }
   },
   "dependencies": {
-    "cordis": "4.0.0-rc.12",
     "jsonc-parser": "^3.3.1",
     "pino": "^10.4.0",
     "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "cordis": "4.0.0-rc.12"
   },
   "license": "MIT"
 }

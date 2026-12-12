@@ -822,13 +822,21 @@ function checkPackageManifest(pkg, rootDir, violations) {
 
 function checkManifestCordisRule(pkg, relManifest, violations) {
   if (pkg.name === KERNEL_PACKAGE) {
-    const pinnedVersion = pkg.manifest.dependencies?.[CORDIS_PACKAGE]
+    if (pkg.manifest.dependencies?.[CORDIS_PACKAGE] !== undefined) {
+      addViolation(
+        violations,
+        RULE_CODES.CORDIS_ISOLATION,
+        relManifest,
+        `${KERNEL_PACKAGE} must keep "${CORDIS_PACKAGE}" in devDependencies (bundled in dist) rather than runtime dependencies`,
+      )
+    }
+    const pinnedVersion = pkg.manifest.devDependencies?.[CORDIS_PACKAGE]
     if (pinnedVersion !== CORDIS_EXACT_VERSION) {
       addViolation(
         violations,
         RULE_CODES.CORDIS_ISOLATION,
         relManifest,
-        `${KERNEL_PACKAGE} must pin "${CORDIS_PACKAGE}" to exact "${CORDIS_EXACT_VERSION}"`,
+        `${KERNEL_PACKAGE} must pin "${CORDIS_PACKAGE}" to exact "${CORDIS_EXACT_VERSION}" in devDependencies`,
       )
     }
     return

@@ -516,7 +516,7 @@ describe('scripts/check-deps.mjs Dependency & Syntax Gate Verification', () => {
   it('passes on a clean multi-layer workspace including valid constructor types and member require()', () => {
     const workspaceDir = createTempWorkspace({
       'packages/kernel/package.json': createValidPackageManifest('@elysia-ai/kernel', {
-        dependencies: { cordis: '4.0.0-rc.12' },
+        devDependencies: { cordis: '4.0.0-rc.12' },
       }),
       'packages/kernel/src/index.ts': [
         `import { Context } from 'cordis'`,
@@ -633,7 +633,7 @@ describe('scripts/check-deps.mjs Dependency & Syntax Gate Verification', () => {
         version: '0.1.0',
         type: 'module',
         exports: { './*': './src/*' },
-        dependencies: { cordis: '4.0.0-rc.12' },
+        devDependencies: { cordis: '4.0.0-rc.12' },
       }),
       'packages/kernel/src/index.ts': `export const ok = true\n`,
       'packages/bot-agent/package.json': createValidPackageManifest('@elysia-ai/bot-agent'),
@@ -699,7 +699,7 @@ describe('scripts/check-deps.mjs Dependency & Syntax Gate Verification', () => {
 
     const whitelistedWorkspace = createTempWorkspace({
       'packages/kernel/package.json': createValidPackageManifest('@elysia-ai/kernel', {
-        dependencies: { cordis: '4.0.0-rc.12' },
+        devDependencies: { cordis: '4.0.0-rc.12' },
       }),
       'packages/kernel/src/loader/module-resolver.ts': `export const load = (moduleSpecifier: string) => import(moduleSpecifier)\n`,
     })
@@ -793,7 +793,7 @@ describe('scripts/check-deps.mjs Dependency & Syntax Gate Verification', () => {
   it('bypass vector 5: scans root tests/ and scripts/ for /dist/ private imports, cordis, Zod .default({}), and matches check-arch.mjs CLI', () => {
     const blockedWorkspace = createTempWorkspace({
       'packages/kernel/package.json': createValidPackageManifest('@elysia-ai/kernel', {
-        dependencies: { cordis: '4.0.0-rc.12' },
+        devDependencies: { cordis: '4.0.0-rc.12' },
       }),
       'packages/kernel/src/index.ts': `export const ok = true\n`,
       'tests/integration/private-leak.test.ts': [
@@ -825,7 +825,7 @@ describe('scripts/check-deps.mjs Dependency & Syntax Gate Verification', () => {
 
     const cleanWorkspace = createTempWorkspace({
       'packages/kernel/package.json': createValidPackageManifest('@elysia-ai/kernel', {
-        dependencies: { cordis: '4.0.0-rc.12' },
+        devDependencies: { cordis: '4.0.0-rc.12' },
       }),
       'packages/kernel/src/index.ts': `export const ok = true\n`,
       'tests/integration/clean.test.ts': [

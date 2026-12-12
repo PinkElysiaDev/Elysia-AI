@@ -1,7 +1,6 @@
 import { request as httpRequest } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import {
-  type ConfigService,
   createKernel,
   ElysiaError,
   type KernelHandle,
@@ -182,8 +181,8 @@ function parseJsonBody(raw: RequestInit['body']): unknown {
 }
 
 function getKernelSecret(kernel: KernelHandle, key: string): string | undefined {
-  const cfg = kernel.root.get('config' as never, true) as Pick<ConfigService, 'getSecret'>
-  return cfg.getSecret(key)
+  const cfg = kernel.root.get('config', true)
+  return cfg?.getSecret(key)
 }
 
 function formatSecretRef(key: string): string {
@@ -1941,7 +1940,7 @@ describe('Lark Open Platform adapter (@elysia-ai/adapter-lark)', () => {
     }
 
     // Exercise real ctx.config resolution path (without injecting webuiHost override)
-    const configService = kernel.root.get('config' as never, true) as MockSecretConfigService
+    const configService = kernel.root.get('config', true) as unknown as MockSecretConfigService
     configService.webuiHost = '0.0.0.0'
 
     const nonLoopbackAdapter = new LarkWebhookAdapter(kernel.root, insecureWebuiConfig, {

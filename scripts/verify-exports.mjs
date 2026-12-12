@@ -29,6 +29,7 @@ const EXIT_FAIL = 1
 const ROOT_FLAG = '--root'
 const FAILURE_SCOPE_EXPORTS = 'exports'
 const FAILURE_SCOPE_WEBUI_CLIENT = 'webui-client'
+const FAILURE_SCOPE_KERNEL_BUNDLE = 'kernel-bundle'
 
 const PACKAGES_DIR = 'packages'
 const PLUGINS_DIR = 'plugins'
@@ -38,6 +39,12 @@ const LIBRARY_CONTAINER_DIRS = new Set([PACKAGES_DIR, PLUGINS_DIR])
 const MANIFEST_FILENAME = 'package.json'
 const ROOT_EXPORT_KEY = '.'
 const DIRECT_CONDITION_LABEL = 'default'
+const KERNEL_REL_DIR = path.join(PACKAGES_DIR, 'kernel')
+const KERNEL_DIST_JS = path.join('dist', 'index.js')
+const KERNEL_DIST_DTS = path.join('dist', 'index.d.ts')
+const BUNDLED_INTERNAL_SPECIFIERS = new Set(['cordis', 'cosmokit', '@standard-schema/spec'])
+const FORBIDDEN_KERNEL_DTS_AUGMENTATIONS = new Set(['cordis', './context.ts'])
+const DECLARE_MODULE_PATTERN = /\bdeclare\s+module\s+(['"])([^'"\n]+)\1/g
 const WEBUI_CLIENT_REL_DIR = path.join(PACKAGES_DIR, 'webui-client')
 const DIST_DIRNAME = 'dist'
 const JS_EXTENSIONS = new Set(['.js', '.mjs'])
@@ -205,20 +212,74 @@ function collectJsFilesRecursively(dirPath, collected = []) {
   return collected
 }
 
-function findNodeBuiltinLeaksInSource(source) {
+function findSpecifiersInSource(source, predicate) {
   const leaks = new Set()
   for (const pattern of SPECIFIER_PATTERNS) {
     for (const match of source.matchAll(pattern)) {
       const specifier = match[SPECIFIER_CAPTURE_GROUP]
-      if (specifier !== undefined && isNodeBuiltinSpecifier(specifier)) {
+      if (specifier !== undefined && predicate(specifier)) {
         leaks.add(specifier)
       }
     }
   }
+  return Array.from(leaks)
+}
+
+function findNodeBuiltinLeaksInSource(source) {
+  const leaks = new Set(findSpecifiersInSource(source, isNodeBuiltinSpecifier))
   for (const match of source.matchAll(VITE_BROWSER_EXTERNAL_PATTERN)) {
     leaks.add(match[0])
   }
   return Array.from(leaks)
+}
+
+function isBundledInternalSpecifier(specifier) {
+  if (BUNDLED_INTERNAL_SPECIFIERS.has(specifier)) return true
+  for (const forbidden of BUNDLED_INTERNAL_SPECIFIERS) {
+    if (specifier.startsWith(`${forbidden}/`)) return true
+  }
+  return false
+}
+
+function verifyKernelBundledOutputs(rootDir, failures) {
+  const kernelDir = path.join(rootDir, KERNEL_REL_DIR)
+  if (!fs.existsSync(kernelDir)) return
+
+  const jsPath = path.join(kernelDir, KERNEL_DIST_JS)
+  if (fs.existsSync(jsPath)) {
+    const jsSource = fs.readFileSync(jsPath, 'utf8')
+    const relJs = formatRelPath(rootDir, jsPath)
+    for (const leakedSpecifier of findSpecifiersInSource(jsSource, isBundledInternalSpecifier)) {
+      failures.push({
+        scope: FAILURE_SCOPE_KERNEL_BUNDLE,
+        file: relJs,
+        message: `Kernel bundle leaks external import "${leakedSpecifier}" (must be bundled in-package)`,
+      })
+    }
+  }
+
+  const dtsPath = path.join(kernelDir, KERNEL_DIST_DTS)
+  if (fs.existsSync(dtsPath)) {
+    const dtsSource = fs.readFileSync(dtsPath, 'utf8')
+    const relDts = formatRelPath(rootDir, dtsPath)
+    for (const leakedSpecifier of findSpecifiersInSource(dtsSource, isBundledInternalSpecifier)) {
+      failures.push({
+        scope: FAILURE_SCOPE_KERNEL_BUNDLE,
+        file: relDts,
+        message: `Kernel declaration file leaks external import "${leakedSpecifier}"`,
+      })
+    }
+    for (const match of dtsSource.matchAll(DECLARE_MODULE_PATTERN)) {
+      const targetModule = match[SPECIFIER_CAPTURE_GROUP]
+      if (targetModule !== undefined && FORBIDDEN_KERNEL_DTS_AUGMENTATIONS.has(targetModule)) {
+        failures.push({
+          scope: FAILURE_SCOPE_KERNEL_BUNDLE,
+          file: relDts,
+          message: `Kernel declaration file retains un-inlined "declare module '${targetModule}'" block`,
+        })
+      }
+    }
+  }
 }
 
 function verifyWebuiClientBundle(rootDir, failures) {
@@ -274,6 +335,7 @@ export function verifyWorkspaceExports(rootDir = DEFAULT_REPO_ROOT) {
   for (const pkg of packages) {
     exportTargetCount += verifyPackageExports(pkg, rootDir, failures)
   }
+  verifyKernelBundledOutputs(rootDir, failures)
   const clientJsCount = verifyWebuiClientBundle(rootDir, failures)
   return {
     packageCount: packages.length,

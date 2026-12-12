@@ -227,9 +227,6 @@ importers:
 
   packages/kernel:
     dependencies:
-      cordis:
-        specifier: 4.0.0-rc.12
-        version: 4.0.0-rc.12(patch_hash=642e901b4969c8d68fb1e1f3a36d074ce538415c4bd8b39aac8a223f24736ec4)
       jsonc-parser:
         specifier: ^3.3.1
         version: 3.3.1
@@ -239,6 +236,10 @@ importers:
       zod:
         specifier: ^4.6.7
         version: 4.6.7
+    devDependencies:
+      cordis:
+        specifier: 4.0.0-rc.12
+        version: 4.0.0-rc.12(patch_hash=642e901b4969c8d68fb1e1f3a36d074ce538415c4bd8b39aac8a223f24736ec4)
 
   packages/protocol:
     dependencies:
