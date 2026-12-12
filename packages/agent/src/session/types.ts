@@ -331,12 +331,24 @@ export interface RecoveredSessionItem {
 }
 
 /**
+ * Minimal descriptor for a stale approval ticket expired during startup crash recovery.
+ */
+export interface ExpiredApprovalSummary {
+  readonly id: string
+  readonly sessionId: string
+  readonly turnId: string
+  readonly toolCallId: string
+  readonly toolName: string
+}
+
+/**
  * Aggregate report returned by `recoverCrashedSessions()`.
  */
 export interface CrashRecoveryReport {
   readonly scannedSessions: number
   readonly recoveredSessions: readonly RecoveredSessionItem[]
   readonly expiredApprovalIds: readonly string[]
+  readonly expiredApprovals: readonly ExpiredApprovalSummary[]
   readonly pendingApprovalIds: readonly string[]
   readonly recoveredToolCallCount: number
 }

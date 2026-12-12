@@ -7,6 +7,7 @@ import {
 } from '@elysia-ai/database'
 import {
   type Context,
+  createSecretRedactor,
   type Disposable,
   ElysiaError,
   ErrorDomain,
@@ -120,6 +121,7 @@ import {
   type FiveGateStepOptions,
   type FiveGateToolPipeline,
   type ResolvedSandboxPolicy,
+  redactToolExecutionResult,
   type SkillGateCheckRequest,
   type SkillGateCheckResult,
   type SkillGateValidator,
@@ -222,6 +224,8 @@ export interface AgentServiceOptions {
   readonly approvalSweepIntervalMs?: number
   /** Whether `needsApproval: 'auto'` low/medium non-destructive tools auto-approve (default `true`). */
   readonly isAutoApproveLowRiskReadOnly?: boolean
+  /** Override `agent.toolsSecurity.allowSelfApproval` (defaults to config value / `true`). */
+  readonly allowSelfApproval?: boolean
   /** Optional `ToolSearch` limit overrides (excluding `registry`). */
   readonly toolSearch?: Omit<ToolSearchOptions, 'registry'>
   /** Optional directory path overriding `data/spills/` for {@link SpillStore}. */
@@ -806,6 +810,7 @@ export class AgentService extends Service implements AgentServiceApi {
         logger: self.serviceCtx.logger(AGENT_LOGGER_SCOPE),
         now: self.now,
       })
+      self.emitStartupExpiredApprovalEvents(self.recoveryReport)
       await runtime.approvalBroker.sweepExpired()
 
       yield async () => {
@@ -1404,6 +1409,10 @@ export class AgentService extends Service implements AgentServiceApi {
       ctx: this.serviceCtx,
       approvalTimeoutMs: this.options.approvalTimeoutMs ?? globalAgent.approvalTimeoutMs,
       approvalSweepIntervalMs: this.options.approvalSweepIntervalMs,
+      allowSelfApproval: () =>
+        this.options.allowSelfApproval ??
+        this.serviceCtx.config.getSnapshot().data.agent.toolsSecurity?.allowSelfApproval ??
+        true,
       redactor: this.options.redactor,
       now: this.now,
     })
@@ -1827,12 +1836,16 @@ export class AgentService extends Service implements AgentServiceApi {
     input: SubmitTurnInput,
     activeTurn: ActiveTurnEntry,
   ): Promise<TurnHandle> {
+    const requestedMode = input.inboxMode ?? InboxMode.FOLLOWUP
+    if (requestedMode === InboxMode.FOLLOWUP) {
+      this.assertPerSessionQueueCapacity(input.sessionId, this.readLoopConfig())
+    }
     const { inbox } = this.requireActiveRuntime()
     const enqueued = await inbox.enqueue({
       sessionId: input.sessionId,
       content: input.content,
       principal: input.principal,
-      requestedMode: input.inboxMode ?? InboxMode.FOLLOWUP,
+      requestedMode,
       activeTurnPrincipal: activeTurn.principal,
       turnId: activeTurn.turnId,
       modelId: input.modelId,
@@ -1867,6 +1880,7 @@ export class AgentService extends Service implements AgentServiceApi {
   private async enqueueWhileAwaitingRehydratedApproval(
     input: SubmitTurnInput,
   ): Promise<TurnHandle> {
+    this.assertPerSessionQueueCapacity(input.sessionId, this.readLoopConfig())
     const { inbox } = this.requireActiveRuntime()
     const enqueued = await inbox.enqueue({
       sessionId: input.sessionId,
@@ -1885,6 +1899,7 @@ export class AgentService extends Service implements AgentServiceApi {
     input: SubmitTurnInput,
     loopConfig: AgentLoopConfig,
   ): Promise<TurnHandle> {
+    this.assertPerSessionQueueCapacity(input.sessionId, loopConfig)
     // Reserve the waiting slot synchronously BEFORE awaiting inbox persistence to prevent
     // concurrent cross-session Promise.all admissions from overshooting maxQueuedSessions.
     const didReserveSlot = this.reserveWaitingSessionSlot(
@@ -2439,7 +2454,7 @@ export class AgentService extends Service implements AgentServiceApi {
       if (signal.aborted) return null
       const errorCode = ElysiaError.is(error) ? error.code : ToolErrorCode.EXECUTION_FAILED
       const message = error instanceof Error ? error.message : String(error)
-      return Object.freeze({
+      const rawFailure: ToolExecutionResult = Object.freeze({
         ok: false,
         errorCode,
         isRetryable: false,
@@ -2450,6 +2465,7 @@ export class AgentService extends Service implements AgentServiceApi {
           }),
         ]),
       })
+      return redactToolExecutionResult(rawFailure, this.options.redactor ?? createSecretRedactor())
     }
   }
 
@@ -2636,6 +2652,49 @@ export class AgentService extends Service implements AgentServiceApi {
     }
   }
 
+  private assertPerSessionQueueCapacity(sessionId: string, loopConfig: AgentLoopConfig): void {
+    let queuedCount = 0
+    for (const waiter of this.followupWaiters.values()) {
+      if (waiter.sessionId === sessionId && !waiter.isCancelled) {
+        queuedCount += 1
+      }
+    }
+    if (queuedCount >= loopConfig.maxQueuedTurnsPerSession) {
+      throw new ElysiaError({
+        code: AgentErrorCode.CONCURRENCY_LIMIT,
+        domain: ErrorDomain.AGENT,
+        message: `Session "${sessionId}" reached maxQueuedTurnsPerSession (${String(loopConfig.maxQueuedTurnsPerSession)})`,
+        httpStatus: HTTP_STATUS_TOO_MANY_REQUESTS,
+        retryable: true,
+        details: {
+          sessionId,
+          queuedTurns: queuedCount,
+          maxQueuedTurnsPerSession: loopConfig.maxQueuedTurnsPerSession,
+        },
+      })
+    }
+  }
+
+  private emitStartupExpiredApprovalEvents(report: CrashRecoveryReport): void {
+    const resolvedAt = this.now()
+    for (const expired of report.expiredApprovals) {
+      this.serviceCtx.emit(
+        AgentEventName.APPROVAL_RESOLVED,
+        Object.freeze({
+          approvalId: expired.id,
+          sessionId: expired.sessionId,
+          turnId: expired.turnId,
+          toolCallId: expired.toolCallId,
+          toolName: expired.toolName,
+          status: ApprovalStatus.EXPIRED,
+          resolvedByUserId: null,
+          reason: 'approval_expired_during_recovery',
+          resolvedAt,
+        }),
+      )
+    }
+  }
+
   private readLoopConfig(): AgentLoopConfig {
     const globalAgent = this.serviceCtx.config.getSnapshot().data.agent
     return AgentLoopConfigSchema.parse({
@@ -2643,6 +2702,8 @@ export class AgentService extends Service implements AgentServiceApi {
       defaultTemperature: globalAgent.defaultTemperature,
       maxStepsPerTurn: globalAgent.maxStepsPerTurn,
       maxConcurrentTurns: globalAgent.maxConcurrentTurns,
+      maxQueuedSessions: globalAgent.maxQueuedSessions,
+      maxQueuedTurnsPerSession: globalAgent.maxQueuedTurnsPerSession,
       ...this.options.loopConfig,
     })
   }

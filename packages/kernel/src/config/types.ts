@@ -301,6 +301,7 @@ export interface AgentToolsSecurityConfig {
   readonly approvalTimeoutMs?: number
   readonly approvalSweepIntervalMs?: number
   readonly autoApproveLowRiskReadOnly?: boolean
+  readonly allowSelfApproval?: boolean
   readonly sandbox?: AgentSandboxConfig
 }
 
@@ -359,6 +360,7 @@ export interface AgentGlobalConfig {
   readonly llmRequestTimeoutMs?: number
   readonly llmTransientMaxRetries?: number
   readonly maxQueuedSessions?: number
+  readonly maxQueuedTurnsPerSession?: number
   readonly shutdownGraceMs?: number
   readonly spillThresholdBytes?: number
   readonly spillPreviewChars?: number
@@ -370,6 +372,7 @@ export interface AgentGlobalConfig {
   readonly eagerToolSoftLimit?: number
   readonly approvalSweepIntervalMs?: number
   readonly autoApproveLowRiskReadOnly?: boolean
+  readonly allowSelfApproval?: boolean
   readonly sandbox?: AgentSandboxConfig
   readonly toolsSecurity?: AgentToolsSecurityConfig
   readonly skills?: AgentSkillsConfig

@@ -2,6 +2,7 @@ import { readFile } from 'node:fs/promises'
 import path from 'node:path'
 import {
   AgentSessionStatus,
+  ApprovalStatus,
   DatabaseService,
   EventSurface,
   MemoryNamespaceType,
@@ -23,6 +24,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import { z } from 'zod'
 import {
   AgentErrorCode,
+  AgentEventName,
   AgentEventType,
   AgentService,
   ContentBlockType,
@@ -456,5 +458,113 @@ describe('AgentService headless execution (Red Line 4 zero protocol/runtime isol
       namespaceId: 'bililive:room-1',
     })
     expect(channelMemories).toHaveLength(1)
+  })
+
+  it('enforces maxQueuedTurnsPerSession and emits approval-resolved for startup-expired approvals', async () => {
+    const kernel = await createBaseHeadlessKernel()
+
+    // Seed an already-expired pending approval before mounting AgentService
+    const now = Date.now()
+    const seedAppender = new EventAppender({ db: createSessionDbHandle(kernel.root.db.kysely) })
+    const expiredSession = await seedAppender.createSession({
+      conversationKey: 'cli:startup-expired-approval',
+      platform: 'cli',
+      botId: 'local',
+      channelId: 'ch-expired',
+      modelId: HEADLESS_MODEL_ID,
+    })
+    await kernel.root.db.kysely
+      .updateTable('agent_sessions')
+      .set({ status: AgentSessionStatus.WAITING_APPROVAL })
+      .where('id', '=', expiredSession.id)
+      .execute()
+    await kernel.root.db.kysely
+      .insertInto('agent_approvals')
+      .values({
+        id: 'apr-startup-expired-1',
+        session_id: expiredSession.id,
+        turn_id: 'turn-exp-1',
+        tool_call_id: 'tc-exp-1',
+        tool_name: 'ops.wipe',
+        normalized_args_json: '{}',
+        risk_level: 'high',
+        requested_by_user_id: 'cli-owner',
+        status: ApprovalStatus.PENDING,
+        resolved_by_user_id: null,
+        resolution_json: null,
+        expires_at: now - 5_000,
+        created_at: now - 10_000,
+        resolved_at: null,
+      })
+      .execute()
+
+    const expiredEvents: unknown[] = []
+    kernel.root.on(AgentEventName.APPROVAL_RESOLVED, (event) => {
+      expiredEvents.push(event)
+    })
+
+    await kernel.mountRootChild(RootChildGroup.BUSINESS, AgentService, {
+      loopConfig: { maxQueuedTurnsPerSession: 2 },
+    })
+
+    expect(expiredEvents).toEqual([
+      expect.objectContaining({
+        approvalId: 'apr-startup-expired-1',
+        sessionId: expiredSession.id,
+        status: ApprovalStatus.EXPIRED,
+      }),
+    ])
+
+    const streamStarted = createDeferred()
+    kernel.root.llm.registerProvider({
+      id: HEADLESS_PROVIDER_ID,
+      displayName: 'Hold Stream Mock',
+      listModels: () => [buildHeadlessModelInfo()],
+      stream(req) {
+        return {
+          async *[Symbol.asyncIterator](): AsyncIterator<LlmStreamChunk> {
+            yield { type: 'message_start', model: HEADLESS_MODEL_ID }
+            streamStarted.resolve()
+            await new Promise<never>((_resolve, reject) => {
+              req.signal.addEventListener('abort', () => reject(req.signal.reason), { once: true })
+            })
+          },
+        }
+      },
+    })
+
+    const session = await kernel.root.agent.createSession({
+      conversationKey: 'cli:queue-cap',
+      platform: 'cli',
+      botId: 'local',
+      channelId: 'ch-cap',
+    })
+    const activeHandle = await kernel.root.agent.submitTurn({
+      sessionId: session.id,
+      content: [{ type: ContentBlockType.TEXT, text: 'active turn' }],
+      principal: CLI_PRINCIPAL,
+    })
+    await streamStarted.promise
+
+    const q1 = await kernel.root.agent.submitTurn({
+      sessionId: session.id,
+      content: [{ type: ContentBlockType.TEXT, text: 'queued 1' }],
+      principal: CLI_PRINCIPAL,
+    })
+    const q2 = await kernel.root.agent.submitTurn({
+      sessionId: session.id,
+      content: [{ type: ContentBlockType.TEXT, text: 'queued 2' }],
+      principal: CLI_PRINCIPAL,
+    })
+    await expect(
+      kernel.root.agent.submitTurn({
+        sessionId: session.id,
+        content: [{ type: ContentBlockType.TEXT, text: 'queued 3 overflows cap' }],
+        principal: CLI_PRINCIPAL,
+      }),
+    ).rejects.toMatchObject({ code: AgentErrorCode.CONCURRENCY_LIMIT })
+
+    await kernel.root.agent.cancelSession(session.id, 'test_cleanup')
+    await Promise.all([activeHandle.done, q1.done, q2.done])
   })
 })

@@ -994,6 +994,7 @@ export const AgentToolsSecurityConfigSchema = z
       .boolean()
       .optional()
       .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+    allowSelfApproval: z.boolean().default(true).meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
     sandbox: AgentSandboxConfigSchema.prefault({}),
   })
   .strict()
@@ -1215,6 +1216,13 @@ export const AgentGlobalConfigSchema = z
       .min(MIN_AGENT_MAX_QUEUED_SESSIONS)
       .max(MAX_AGENT_MAX_QUEUED_SESSIONS)
       .default(DEFAULT_AGENT_MAX_QUEUED_SESSIONS)
+      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+    maxQueuedTurnsPerSession: z
+      .number()
+      .int()
+      .min(1)
+      .max(256)
+      .default(16)
       .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
     shutdownGraceMs: z
       .number()

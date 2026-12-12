@@ -637,6 +637,13 @@
           "minimum": 1,
           "maximum": 4096
         },
+        "maxQueuedTurnsPerSession": {
+          "default": 16,
+          "reloadTier": "L0",
+          "type": "integer",
+          "minimum": 1,
+          "maximum": 256
+        },
         "shutdownGraceMs": {
           "default": 10000,
           "reloadTier": "L0",
@@ -849,6 +856,7 @@
               "maximum": 60000
             },
             "autoApproveLowRiskReadOnly": { "reloadTier": "L0", "type": "boolean" },
+            "allowSelfApproval": { "default": true, "reloadTier": "L0", "type": "boolean" },
             "sandbox": {
               "default": {},
               "type": "object",

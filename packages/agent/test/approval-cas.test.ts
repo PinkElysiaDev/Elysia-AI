@@ -768,4 +768,42 @@ describe('ApprovalBroker atomic CAS & fail-closed lifecycle', () => {
       code: ToolErrorCode.NOT_FOUND,
     })
   })
+
+  it('enforces dual-control approval when allowSelfApproval is false while permitting distinct approvers', async () => {
+    const { connection, kernel, sessionId } = await createApprovalHarness()
+    const strictBroker = createApprovalBroker({
+      db: createSessionDbHandle(connection.kysely),
+      ctx: kernel.root,
+      approvalTimeoutMs: APPROVAL_WINDOW_MS,
+      allowSelfApproval: false,
+    })
+    const ticket = await strictBroker.createApproval({
+      sessionId,
+      turnId: TURN_ID,
+      stepId: STEP_ID,
+      toolCallId: 'call_dual_control',
+      toolName: 'ops.deploy',
+      normalizedArgs: { env: 'prod' },
+      riskLevel: ToolRiskLevel.HIGH,
+      requestedByUserId: 'admin-requester',
+    })
+
+    await expect(
+      strictBroker.resolveApproval({
+        approvalId: ticket.id,
+        decision: ApprovalStatus.APPROVED,
+        resolvedByUserId: 'admin-requester',
+      }),
+    ).rejects.toMatchObject({
+      code: ToolErrorCode.GUARD_DENIED,
+      httpStatus: HTTP_STATUS_FORBIDDEN,
+    })
+
+    const peerResult = await strictBroker.resolveApproval({
+      approvalId: ticket.id,
+      decision: ApprovalStatus.APPROVED,
+      resolvedByUserId: 'admin-peer',
+    })
+    expect(peerResult.status).toBe('resolved')
+  })
 })

@@ -794,6 +794,17 @@ export async function recoverCrashedSessions(
     scannedSessions: interruptedSessions.length,
     recoveredSessions: Object.freeze(recoveredSessions),
     expiredApprovalIds: Object.freeze(expiredRows.map((row) => row.id)),
+    expiredApprovals: Object.freeze(
+      expiredRows.map((row) =>
+        Object.freeze({
+          id: row.id,
+          sessionId: row.session_id,
+          turnId: row.turn_id,
+          toolCallId: row.tool_call_id,
+          toolName: row.tool_name,
+        }),
+      ),
+    ),
     pendingApprovalIds: Object.freeze(activePendingRows.map((row) => row.id)),
     recoveredToolCallCount,
   })

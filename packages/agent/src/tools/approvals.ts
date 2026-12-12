@@ -61,6 +61,7 @@ const HTTP_STATUS_NOT_FOUND = 404
 const HTTP_STATUS_CONFLICT = 409
 const HTTP_STATUS_CLIENT_CLOSED = 499
 const MIN_POSITIVE_INT = 1
+const MAX_JUSTIFICATION_CACHE_ENTRIES = 1_024
 
 // Linear single-pass patterns (zero nested quantifiers) supplementing kernel SecretRedactor.
 const INLINE_KEY_VALUE_SECRET_PATTERN =
@@ -139,6 +140,11 @@ export interface ApprovalBrokerOptions {
   readonly onApprovalRequested?: (event: ApprovalRequestEvent) => void
   /** Optional synchronous callback invoked after emitting `agent/approval-resolved`. */
   readonly onApprovalResolved?: (event: ApprovalResolvedEvent) => void
+  /**
+   * Whether the requester of an approval may approve their own ticket (defaults to `true` for
+   * single-operator deployments; set `false` or return `false` to enforce dual-control approval).
+   */
+  readonly allowSelfApproval?: boolean | (() => boolean)
   /** Optional injectable wall-clock returning UTC milliseconds. */
   readonly now?: () => number
 }
@@ -701,6 +707,7 @@ export class ApprovalBroker {
   private defaultEditedArgsValidator: EditedArgsValidator | undefined
   private readonly onApprovalRequested: ((event: ApprovalRequestEvent) => void) | undefined
   private readonly onApprovalResolved: ((event: ApprovalResolvedEvent) => void) | undefined
+  private readonly allowSelfApproval: boolean | (() => boolean)
   private readonly now: () => number
 
   private readonly waiters = new Map<string, PendingWaiterEntry>()
@@ -729,6 +736,7 @@ export class ApprovalBroker {
     this.defaultEditedArgsValidator = options.validateEditedArgs
     this.onApprovalRequested = options.onApprovalRequested
     this.onApprovalResolved = options.onApprovalResolved
+    this.allowSelfApproval = options.allowSelfApproval ?? true
     this.now = options.now ?? Date.now
   }
 
@@ -960,6 +968,24 @@ export class ApprovalBroker {
         finalStatus: ApprovalStatus.EXPIRED,
       })
     }
+    if (
+      input.decision === ApprovalStatus.APPROVED &&
+      !this.isSelfApprovalAllowed() &&
+      existingRow.requested_by_user_id !== null &&
+      existingRow.requested_by_user_id === input.resolvedByUserId.trim()
+    ) {
+      throw new ElysiaError({
+        code: ToolErrorCode.GUARD_DENIED,
+        domain: ErrorDomain.PERM,
+        message: 'Self-approval is disabled by agent.toolsSecurity.allowSelfApproval policy',
+        httpStatus: HTTP_STATUS_FORBIDDEN,
+        retryable: false,
+        details: {
+          approvalId: input.approvalId,
+          requestedByUserId: existingRow.requested_by_user_id,
+        },
+      })
+    }
 
     const editedBundle = await this.validateEditedArgsIfPresent(existingRow, input)
     return this.commitApprovalResolutionCas(existingRow, input, editedBundle)
@@ -1046,10 +1072,27 @@ export class ApprovalBroker {
     for (const eventRow of eventRows) {
       const parsed = parseOptionalJustificationEvent(eventRow.payload_json)
       if (parsed !== null && missingIds.has(parsed.approvalId)) {
-        this.justificationsById.set(parsed.approvalId, parsed.justification)
+        this.rememberJustification(parsed.approvalId, parsed.justification)
       }
     }
     return this.justificationsById
+  }
+
+  private isSelfApprovalAllowed(): boolean {
+    return typeof this.allowSelfApproval === 'function'
+      ? this.allowSelfApproval()
+      : this.allowSelfApproval
+  }
+
+  private rememberJustification(approvalId: string, justification: string): void {
+    this.justificationsById.delete(approvalId)
+    if (this.justificationsById.size >= MAX_JUSTIFICATION_CACHE_ENTRIES) {
+      const oldestKey = this.justificationsById.keys().next().value
+      if (oldestKey !== undefined) {
+        this.justificationsById.delete(oldestKey)
+      }
+    }
+    this.justificationsById.set(approvalId, justification)
   }
 
   /**
@@ -1127,7 +1170,7 @@ export class ApprovalBroker {
 
   private recordPostCommitApprovalEvents(persisted: PersistedApprovalBundle): void {
     if (persisted.ticket.justification !== undefined) {
-      this.justificationsById.set(persisted.ticket.id, persisted.ticket.justification)
+      this.rememberJustification(persisted.ticket.id, persisted.ticket.justification)
     }
     if (persisted.eventRecord !== null) {
       this.emitEventAppended(persisted.eventRecord)

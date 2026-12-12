@@ -754,7 +754,7 @@ function annotateEditedApprovalResult(
  * - **G4**: `tools/execute` waterfall + unswallowable `AbortSignal` fuse + per-tool timeout + optional output Spill callback
  * - **G5**: `tools/post-execute` waterfall + strict model-order batch aggregation and commit hook
  */
-function redactToolExecutionResult(
+export function redactToolExecutionResult(
   result: ToolExecutionResult,
   redactor: SecretRedactor,
 ): ToolExecutionResult {

@@ -43,6 +43,8 @@ const DEFAULT_MIN_RECLAIM_RATIO = 0.15
 const MIN_RECLAIM_RATIO_LOWER = 0.05
 const MIN_RECLAIM_RATIO_UPPER = 0.9
 const DEFAULT_MAX_STOP_HOOK_RETRIES = 2
+const DEFAULT_MAX_QUEUED_TURNS_PER_SESSION = 16
+const MAX_QUEUED_TURNS_PER_SESSION_LIMIT = 256
 const MAX_STOP_HOOK_RETRIES_LIMIT = 5
 const DEFAULT_LLM_REQUEST_TIMEOUT_MS = 120_000
 const MIN_LLM_REQUEST_TIMEOUT_MS = 1_000
@@ -485,6 +487,12 @@ export const AgentLoopConfigSchema = z
       .min(MIN_POSITIVE_INT)
       .max(MAX_QUEUED_SESSIONS_LIMIT)
       .default(DEFAULT_MAX_QUEUED_SESSIONS),
+    maxQueuedTurnsPerSession: z
+      .number()
+      .int()
+      .min(MIN_POSITIVE_INT)
+      .max(MAX_QUEUED_TURNS_PER_SESSION_LIMIT)
+      .default(DEFAULT_MAX_QUEUED_TURNS_PER_SESSION),
     shutdownGraceMs: z
       .number()
       .int()
@@ -533,6 +541,7 @@ export interface AgentServiceApi extends ToolRegistryApi {
   archiveSession(sessionId: string): Promise<void>
   submitTurn(input: SubmitTurnInput): Promise<TurnHandle>
   cancelTurn(turnId: string, reason?: string): Promise<boolean>
+  cancelSession(sessionId: string, reason?: string): Promise<boolean>
   getActiveTurn(sessionId: string): ActiveTurnSnapshot | null
   listEvents(
     sessionId: string,
