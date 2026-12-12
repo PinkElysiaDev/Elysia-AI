@@ -43,6 +43,9 @@ const BEARER_TOKEN_PATTERN =
 /** Matches inline `Basic <base64>` authorization values in free text. */
 const BASIC_AUTH_PATTERN = /\b(Basic\s+)[A-Za-z0-9+/=]{6,}/gi
 
+/** Matches inline OpenAI/Anthropic-style `sk-*` API keys in free text. */
+const SK_API_KEY_PATTERN = /\bsk-[A-Za-z0-9_-]{12,}(?![A-Za-z0-9_-])/g
+
 /** Matches embedded credentials inside URLs (`scheme://user:pass@host` or `scheme://:pass@host`). */
 const URL_CREDENTIAL_PATTERN =
   /([a-z][a-z0-9+.-]*:\/\/[^/\s:@?#'",;)}\]<>]*:)([^/\s?#'",;)}\]<>]+)(@)/gi
@@ -109,6 +112,7 @@ export function scrubInlineCredentials(input: string): string {
     .replace(BEARER_TOKEN_PATTERN, `$1${VALUE_REDACTED_MARKER}`)
     .replace(BASIC_AUTH_PATTERN, `$1${VALUE_REDACTED_MARKER}`)
     .replace(URL_CREDENTIAL_PATTERN, `$1${VALUE_REDACTED_MARKER}$3`)
+    .replace(SK_API_KEY_PATTERN, VALUE_REDACTED_MARKER)
 }
 
 /**

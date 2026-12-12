@@ -904,7 +904,9 @@ export class ApprovalRouter {
     if (canBotEditInPlace(bot)) {
       try {
         await this.rateLimiter.schedule(card.target, () =>
-          bot.editMessage(card.target, card.messageId, terminalText),
+          typeof this.ctx.runtime.editMessage === 'function'
+            ? this.ctx.runtime.editMessage(card.target, card.messageId, terminalText)
+            : bot.editMessage(card.target, card.messageId, terminalText),
         )
         this.recordSyncReceipt(card, event.status, 'edit', terminalText)
         return

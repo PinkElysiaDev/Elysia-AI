@@ -1,8 +1,9 @@
 /**
- * Built-in `runtime/before-send` outbound redaction and moderation pipeline (`高-3`).
+ * Built-in `runtime/before-send` outbound redaction and moderation pipeline (`高-3` / `R4-N9`).
  *
- * Recursively scrubs registered secrets and inline credentials from outbound {@link Element}
- * trees (`text`, `markdown`, `card`, `quote`), then applies configured L0 keyword and
+ * Recursively scrubs registered secrets and inline credentials from all text-carrying outbound
+ * {@link Element} attributes (`text`, `markdown`, `card`, `button`, `at`, `sharp`, `image`,
+ * `audio`, `video`, `file`, `raw`) and child subtrees, then applies configured L0 keyword and
  * linear-safe regex moderation rules (`redact` or `block`).
  */
 
@@ -17,6 +18,21 @@ const DEFAULT_MODERATION_REPLACEMENT = '[已过滤]'
 const REGEX_VALIDATE_FLAGS = 'i' as const
 const REGEX_GLOBAL_INSENSITIVE_FLAGS = 'gi'
 const REGEX_SPECIAL_CHARS_PATTERN = /[.*+?^${}()|[\]\\]/g
+
+/** Declarative table of text-bearing attributes scrubbed per standard {@link ElementType}. */
+const MODERATED_STRING_ATTRS_BY_TYPE: Readonly<Partial<Record<ElementType, readonly string[]>>> = {
+  [ElementType.TEXT]: ['content'],
+  [ElementType.MARKDOWN]: ['content'],
+  [ElementType.CARD]: ['title', 'subtitle', 'footer'],
+  [ElementType.IMAGE]: ['alt'],
+  [ElementType.AUDIO]: ['title'],
+  [ElementType.VIDEO]: ['poster', 'alt', 'title'],
+  [ElementType.FILE]: ['filename'],
+  [ElementType.BUTTON]: ['label', 'text', 'href'],
+  [ElementType.AT]: ['name'],
+  [ElementType.SHARP]: ['name'],
+  [ElementType.RAW]: ['fallbackText'],
+}
 
 /** Outcome returned by {@link applyOutboundModeration}. */
 export type OutboundModerationOutcome =
@@ -94,6 +110,30 @@ function transformOutboundText(
   return current
 }
 
+function transformElementStringAttrs(
+  attrs: Readonly<Record<string, unknown>>,
+  attrKeys: readonly string[] | undefined,
+  transformText: (text: string) => string,
+  state: TextTransformState,
+): { readonly nextAttrs: Readonly<Record<string, unknown>>; readonly didChange: boolean } {
+  if (attrKeys === undefined || attrKeys.length === 0) {
+    return { nextAttrs: attrs, didChange: false }
+  }
+  let mutableAttrs: Record<string, unknown> | null = null
+  for (const key of attrKeys) {
+    if (state.isBlocked) break
+    const rawValue = attrs[key]
+    if (typeof rawValue !== 'string') continue
+    const nextValue = transformText(rawValue)
+    if (state.isBlocked || nextValue === rawValue) continue
+    if (mutableAttrs === null) mutableAttrs = { ...attrs }
+    mutableAttrs[key] = nextValue
+  }
+  return mutableAttrs !== null
+    ? { nextAttrs: mutableAttrs, didChange: true }
+    : { nextAttrs: attrs, didChange: false }
+}
+
 function transformElementNode(
   element: Element,
   transformText: (text: string) => string,
@@ -101,92 +141,31 @@ function transformElementNode(
 ): Element {
   if (state.isBlocked) return element
 
-  if (element.type === ElementType.TEXT || element.type === ElementType.MARKDOWN) {
-    const textAttrs = element.attrs as { readonly content: string }
-    const nextContent = transformText(textAttrs.content)
-    if (state.isBlocked || nextContent === textAttrs.content) return element
-    return {
-      ...element,
-      attrs: { ...textAttrs, content: nextContent },
-    } as Element
-  }
+  const attrKeys = MODERATED_STRING_ATTRS_BY_TYPE[element.type]
+  const attrResult = transformElementStringAttrs(
+    element.attrs as Readonly<Record<string, unknown>>,
+    attrKeys,
+    transformText,
+    state,
+  )
+  if (state.isBlocked) return element
 
-  if (element.type === ElementType.CARD) {
-    const attrs = element.attrs as {
-      readonly title?: string
-      readonly subtitle?: string
-      readonly footer?: string
-    }
-    const nextTitle = attrs.title !== undefined ? transformText(attrs.title) : undefined
-    const nextSubtitle =
-      !state.isBlocked && attrs.subtitle !== undefined
-        ? transformText(attrs.subtitle)
-        : attrs.subtitle
-    const nextFooter =
-      !state.isBlocked && attrs.footer !== undefined ? transformText(attrs.footer) : attrs.footer
-    const nextChildren = element.children.map((child) =>
+  let nextChildren = element.children
+  let didChildrenChange = false
+  if (element.children.length > 0) {
+    nextChildren = element.children.map((child) =>
       transformElementNode(child, transformText, state),
     )
     if (state.isBlocked) return element
-    const didAttrsChange =
-      nextTitle !== attrs.title || nextSubtitle !== attrs.subtitle || nextFooter !== attrs.footer
-    const didChildrenChange = nextChildren.some((child, idx) => child !== element.children[idx])
-    if (!didAttrsChange && !didChildrenChange) return element
-    return {
-      ...element,
-      attrs: {
-        ...element.attrs,
-        ...(nextTitle !== undefined ? { title: nextTitle } : {}),
-        ...(nextSubtitle !== undefined ? { subtitle: nextSubtitle } : {}),
-        ...(nextFooter !== undefined ? { footer: nextFooter } : {}),
-      },
-      children: nextChildren,
-    } as Element
+    didChildrenChange = nextChildren.some((child, idx) => child !== element.children[idx])
   }
 
-  if (element.type === ElementType.IMAGE) {
-    const attrs = element.attrs as { readonly alt?: unknown }
-    if (typeof attrs.alt === 'string') {
-      const nextAlt = transformText(attrs.alt)
-      if (!state.isBlocked && nextAlt !== attrs.alt) {
-        return { ...element, attrs: { ...element.attrs, alt: nextAlt } } as Element
-      }
-    }
-    return element
-  }
-
-  if (element.type === ElementType.AUDIO) {
-    const attrs = element.attrs as { readonly title?: unknown }
-    if (typeof attrs.title === 'string') {
-      const nextTitle = transformText(attrs.title)
-      if (!state.isBlocked && nextTitle !== attrs.title) {
-        return { ...element, attrs: { ...element.attrs, title: nextTitle } } as Element
-      }
-    }
-    return element
-  }
-
-  if (element.type === ElementType.FILE) {
-    const attrs = element.attrs as { readonly filename?: unknown }
-    if (typeof attrs.filename === 'string') {
-      const nextFilename = transformText(attrs.filename)
-      if (!state.isBlocked && nextFilename !== attrs.filename) {
-        return { ...element, attrs: { ...element.attrs, filename: nextFilename } } as Element
-      }
-    }
-    return element
-  }
-
-  if (element.children.length > 0) {
-    const nextChildren = element.children.map((child) =>
-      transformElementNode(child, transformText, state),
-    )
-    const didChildrenChange = nextChildren.some((child, idx) => child !== element.children[idx])
-    if (!didChildrenChange) return element
-    return { ...element, children: nextChildren } as Element
-  }
-
-  return element
+  if (!attrResult.didChange && !didChildrenChange) return element
+  return {
+    ...element,
+    attrs: attrResult.nextAttrs,
+    children: nextChildren,
+  } as Element
 }
 
 /**
