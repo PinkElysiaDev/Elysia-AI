@@ -383,6 +383,7 @@ export class ApprovalRouter {
   private readonly syncedCardKeys = new Map<string, Set<string>>()
   private readonly dispatchedChannelKeys = new Map<string, Set<string>>()
   private readonly notifiedAdminApprovalKeys = new Map<string, Set<string>>()
+  private readonly inFlightAdminApprovalKeys = new Set<string>()
   private readonly adminWindowLastSentAt = new Map<string, number>()
   private readonly pendingTasks = new Set<Promise<void>>()
   private readonly disposers: Disposable[] = []
@@ -500,6 +501,7 @@ export class ApprovalRouter {
     this.syncedCardKeys.clear()
     this.dispatchedChannelKeys.clear()
     this.notifiedAdminApprovalKeys.clear()
+    this.inFlightAdminApprovalKeys.clear()
     this.adminWindowLastSentAt.clear()
   }
 
@@ -634,34 +636,88 @@ export class ApprovalRouter {
           { approvalId: event.approvalId, notifyMode: this.notifyMode, toolName: event.toolName },
           'admin_dm approval notification resolved zero reachable admin targets',
         )
+      if (this.notifyMode === ApprovalNotifyMode.ADMIN_DM && originTarget !== null) {
+        await this.dispatchChannelCard(event, originTarget, elements)
+      }
       return
     }
     const originKey = originTarget ? buildChannelDedupeKey(originTarget) : event.sessionId
     const nowMs = this.now()
+    let deliveredCount = 0
+    let attemptedCount = 0
 
     await Promise.allSettled(
       adminTargets.map(async (adminTarget) => {
         if (!this.canNotifyAdminNow(event.approvalId, originKey, adminTarget.adminUserId, nowMs)) {
           return
         }
-        const result = await this.rateLimiter.schedule(adminTarget.target, () =>
-          this.ctx.runtime.send(adminTarget.target, elements, { sessionId: event.sessionId }),
-        )
-        if (result.cancelled || result.messageIds.length === 0) return
-        for (const messageId of result.messageIds) {
-          const card: DispatchedApprovalCard = Object.freeze({
-            approvalId: event.approvalId,
-            target: adminTarget.target,
-            messageId,
-            kind: 'dm',
-            toolName: event.toolName,
-            riskLevel: event.riskLevel,
-            adminUserId: adminTarget.adminUserId,
-          })
-          await this.registerCardOrSyncIfResolved(card)
+        const inFlightKey = `${event.approvalId}:${adminTarget.adminUserId}`
+        this.inFlightAdminApprovalKeys.add(inFlightKey)
+        attemptedCount += 1
+        try {
+          const result = await this.rateLimiter.schedule(adminTarget.target, () =>
+            this.ctx.runtime.send(adminTarget.target, elements, { sessionId: event.sessionId }),
+          )
+          if (result.cancelled || result.messageIds.length === 0) {
+            this.ctx.logger(APPROVAL_ROUTER_LOGGER_SCOPE).warn(
+              {
+                approvalId: event.approvalId,
+                adminUserId: adminTarget.adminUserId,
+                cancelled: result.cancelled,
+                reason: result.reason,
+              },
+              'admin DM approval card delivery returned cancelled or empty messageIds',
+            )
+            return
+          }
+          deliveredCount += 1
+          this.touchTrackedApproval(event.approvalId)
+          addKeyToApprovalSet(
+            this.notifiedAdminApprovalKeys,
+            event.approvalId,
+            adminTarget.adminUserId,
+          )
+          const windowKey = `${originKey}:${adminTarget.adminUserId}`
+          this.recordAdminWindow(windowKey, this.now())
+          for (const messageId of result.messageIds) {
+            const card: DispatchedApprovalCard = Object.freeze({
+              approvalId: event.approvalId,
+              target: adminTarget.target,
+              messageId,
+              kind: 'dm',
+              toolName: event.toolName,
+              riskLevel: event.riskLevel,
+              adminUserId: adminTarget.adminUserId,
+            })
+            await this.registerCardOrSyncIfResolved(card)
+          }
+        } catch (error: unknown) {
+          this.ctx
+            .logger(APPROVAL_ROUTER_LOGGER_SCOPE)
+            .warn(
+              { err: error, approvalId: event.approvalId, adminUserId: adminTarget.adminUserId },
+              'admin DM approval card delivery failed',
+            )
+        } finally {
+          this.inFlightAdminApprovalKeys.delete(inFlightKey)
         }
       }),
     )
+
+    if (
+      this.notifyMode === ApprovalNotifyMode.ADMIN_DM &&
+      attemptedCount > 0 &&
+      deliveredCount === 0 &&
+      originTarget !== null
+    ) {
+      this.ctx
+        .logger(APPROVAL_ROUTER_LOGGER_SCOPE)
+        .warn(
+          { approvalId: event.approvalId, toolName: event.toolName },
+          'all admin_dm deliveries failed; falling back to origin channel approval card',
+        )
+      await this.dispatchChannelCard(event, originTarget, elements)
+    }
   }
 
   private canNotifyAdminNow(
@@ -671,19 +727,22 @@ export class ApprovalRouter {
     nowMs: number,
   ): boolean {
     this.pruneExpiredAdminWindows(nowMs)
+    const inFlightKey = `${approvalId}:${adminUserId}`
     if (
       this.resolvedEventsByApproval.has(approvalId) ||
+      this.inFlightAdminApprovalKeys.has(inFlightKey) ||
       hasKeyInApprovalSet(this.notifiedAdminApprovalKeys, approvalId, adminUserId)
     ) {
       return false
     }
-    const windowKey = `${originKey}:${adminUserId}`
-    if (this.adminWindowLastSentAt.has(windowKey)) {
-      return false
+    // R3-N7: In `admin_dm` mode there is no channel card, so never suppress distinct approvals
+    // within `adminDedupWindowMs` (window throttling applies only to redundant `both` reminders).
+    if (this.notifyMode === ApprovalNotifyMode.BOTH) {
+      const windowKey = `${originKey}:${adminUserId}`
+      if (this.adminWindowLastSentAt.has(windowKey)) {
+        return false
+      }
     }
-    this.touchTrackedApproval(approvalId)
-    addKeyToApprovalSet(this.notifiedAdminApprovalKeys, approvalId, adminUserId)
-    this.recordAdminWindow(windowKey, nowMs)
     return true
   }
 

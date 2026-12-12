@@ -778,7 +778,7 @@ describe('ApprovalRouter & BotAgentFusionService approval card redaction', () =>
       ctx: root,
       rateLimiter,
       config: {
-        notifyMode: ApprovalNotifyMode.ADMIN_DM,
+        notifyMode: ApprovalNotifyMode.BOTH,
         adminDedupWindowMs: ADMIN_DEDUP_WINDOW_MS,
       },
       resolveSessionTarget: () =>
@@ -810,12 +810,19 @@ describe('ApprovalRouter & BotAgentFusionService approval card redaction', () =>
     const internal = readInternalRouterState(router)
     expect(internal.adminWindowLastSentAt.size).toBe(MAX_APPROVAL_CAPACITY)
 
-    const sentBeforeDup = harness.sentMessages.length
+    const dmSentBeforeDup = harness.sentMessages.filter(
+      (msg) => msg.target.channelId === harness.adminDmTarget.channelId,
+    ).length
     nowMs += WINDOW_HALF_STEP_MS
     const dupReq = buildSensitiveApprovalRequest(harness.sessionId, 'appr-win-dup')
     root.events.emit(AgentEventName.APPROVAL_REQUESTED, dupReq)
     await router.flushPendingTasks()
-    expect(harness.sentMessages).toHaveLength(sentBeforeDup)
+    // In `both` mode, channel card is dispatched while redundant admin DM reminder is deduplicated.
+    expect(
+      harness.sentMessages.filter(
+        (msg) => msg.target.channelId === harness.adminDmTarget.channelId,
+      ),
+    ).toHaveLength(dmSentBeforeDup)
 
     nowMs += WINDOW_EXPIRED_STEP_MS
     root.events.emit(AgentEventName.APPROVAL_RESOLVED, buildResolvedApprovalEvent(dupReq, nowMs))
@@ -916,5 +923,74 @@ describe('ApprovalRouter & BotAgentFusionService approval card redaction', () =>
 
     expect(warnings.some((msg) => msg.includes('no resolveAdminTargets resolver'))).toBe(true)
     expect(warnings.some((msg) => msg.includes('zero reachable admin targets'))).toBe(true)
+  })
+
+  it('R3-N7: delivers consecutive distinct approvals in admin_dm mode without swallowing and falls back on DM failure', async () => {
+    const root = createRootContext()
+    const harness = await mountApprovalServices(root)
+    let nowMs = BASE_TIME_MS
+    const rateLimiter = createChannelRateLimiter({
+      minIntervalMsPerChannel: RATE_INTERVAL_MS,
+      burstSize: BULK_RATE_BURST_SIZE,
+    })
+    const router = createApprovalRouter({
+      ctx: root,
+      rateLimiter,
+      config: {
+        notifyMode: ApprovalNotifyMode.ADMIN_DM,
+        adminDedupWindowMs: ADMIN_DEDUP_WINDOW_MS,
+      },
+      resolveSessionTarget: () => harness.originTarget,
+      resolveAdminTargets: () => [
+        Object.freeze({ adminUserId: 'admin-1', target: harness.adminDmTarget }),
+      ],
+      now: () => nowMs,
+    })
+    activeDisposers.push(async () => {
+      router.dispose()
+      rateLimiter.clear()
+    })
+
+    // Two distinct approvals from the same channel within 30s must BOTH reach the admin DM.
+    const firstReq = buildSensitiveApprovalRequest(harness.sessionId, 'appr-dm-seq-1')
+    const secondReq = buildSensitiveApprovalRequest(harness.sessionId, 'appr-dm-seq-2')
+    root.events.emit(AgentEventName.APPROVAL_REQUESTED, firstReq)
+    await router.flushPendingTasks()
+    nowMs += WINDOW_HALF_STEP_MS
+    root.events.emit(AgentEventName.APPROVAL_REQUESTED, secondReq)
+    await router.flushPendingTasks()
+
+    const dmMessages = harness.sentMessages.filter(
+      (msg) => msg.target.channelId === harness.adminDmTarget.channelId,
+    )
+    expect(dmMessages).toHaveLength(2)
+
+    // Re-emitting the exact same approvalId stays idempotent (still 2 DM cards).
+    root.events.emit(AgentEventName.APPROVAL_REQUESTED, secondReq)
+    await router.flushPendingTasks()
+    expect(
+      harness.sentMessages.filter(
+        (msg) => msg.target.channelId === harness.adminDmTarget.channelId,
+      ),
+    ).toHaveLength(2)
+
+    // When all admin DM deliveries fail in admin_dm mode, fall back to origin channel card.
+    const originalSend = root.runtime.send.bind(root.runtime)
+    root.runtime.send = async (target, content, options) => {
+      if (target.channelId === harness.adminDmTarget.channelId) {
+        return { cancelled: true, reason: 'dm_blocked', messageIds: [] }
+      }
+      return originalSend(target, content, options)
+    }
+    const thirdReq = buildSensitiveApprovalRequest(harness.sessionId, 'appr-dm-fallback-3')
+    root.events.emit(AgentEventName.APPROVAL_REQUESTED, thirdReq)
+    await router.flushPendingTasks()
+
+    const fallbackChannelMessages = harness.sentMessages.filter(
+      (msg) => msg.target.channelId === harness.originTarget.channelId,
+    )
+    expect(fallbackChannelMessages).toHaveLength(1)
+    const internal = readInternalRouterState(router)
+    expect(internal.notifiedAdminApprovalKeys.has('appr-dm-fallback-3')).toBe(false)
   })
 })
