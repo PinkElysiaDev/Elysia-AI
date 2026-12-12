@@ -1,14 +1,18 @@
 /**
- * Cross-platform owner-only file permission enforcement and auditing (`R2-N2`).
+ * Cross-platform owner-only file permission enforcement and auditing (`R2-N2`, `R3-N2`, `R3-N3`).
  *
  * - On POSIX platforms: enforces and verifies mode `0o600` (no group/other permission bits).
- * - On Windows (`win32`): strips inherited ACEs via locale-independent SID-based `icacls`
- *   (`/inheritance:r /grant:r *<userSid>:(F) /grant:r *S-1-5-18:(F)`) and audits live NTFS
- *   ACLs for inherited or non-owner principals (`Everyone`, `Users`, `Authenticated Users`, etc.).
+ * - On Windows (`win32`): resolves absolute `%SystemRoot%\System32\{whoami,icacls}.exe` paths
+ *   (immune to Git Bash/MSYS `PATH` shadowing), strips inherited ACEs via SID-based `icacls`,
+ *   and audits live NTFS ACLs via UTF-16LE SDDL (`icacls <file> /save <tmp>`) so Chinese/Unicode
+ *   paths, spaces, and localized Windows editions never trigger GBK/OEM decoding false positives.
  */
 
 import { execFile as execFileCallback } from 'node:child_process'
-import { chmod, stat } from 'node:fs/promises'
+import { randomBytes } from 'node:crypto'
+import { chmod, readFile, stat, unlink } from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
 import { promisify } from 'node:util'
 
 const execFileAsync = promisify(execFileCallback)
@@ -21,11 +25,24 @@ const POSIX_MODE_BITS_MASK = 0o777
 const OCTAL_RADIX = 8
 const OCTAL_MODE_PAD_LENGTH = 4
 const WIN32_PLATFORM = 'win32'
+const DEFAULT_WINDOWS_ROOT = 'C:\\Windows'
+const WINDOWS_SYSTEM32_DIR = 'System32'
+const WHOAMI_BINARY = 'whoami.exe'
+const ICACLS_BINARY = 'icacls.exe'
 const ENOENT_ERRNO = 'ENOENT'
 const SYSTEM_WELL_KNOWN_SID = 'S-1-5-18'
 const ACL_COMMAND_TIMEOUT_MS = 10_000
-const SID_PATTERN = /^S-\d-\d+(?:-\d+)+$/i
+const SDDL_TEMP_BYTES = 6
+const SDDL_ENCODING = 'utf16le'
+const UTF16_BOM = '\uFEFF'
+const SID_PATTERN = /S-\d-\d+(?:-\d+)+/i
+const STRICT_SID_PATTERN = /^S-\d-\d+(?:-\d+)+$/i
 const INHERITED_ACE_MARKER = '(I)'
+const SDDL_DACL_PREFIX = 'D:'
+const SDDL_PROTECTED_FLAG = 'P'
+const SDDL_INHERITED_ACE_FLAG = 'ID'
+const SDDL_ACE_TUPLE_PATTERN = /\(([^()]*)\)/g
+const SDDL_ACE_FIELD_COUNT = 6
 
 const ALLOWED_WINDOWS_SYSTEM_PRINCIPALS: ReadonlySet<string> = new Set([
   'nt authority\\system',
@@ -33,6 +50,8 @@ const ALLOWED_WINDOWS_SYSTEM_PRINCIPALS: ReadonlySet<string> = new Set([
   's-1-5-18',
   '*s-1-5-18',
 ])
+
+const ALLOWED_SDDL_SYSTEM_TRUSTEES: ReadonlySet<string> = new Set(['SY', 'S-1-5-18', 'OW', 'CO'])
 
 /** Injectable subprocess executor matching `node:child_process.execFile` (promisified). */
 export type FilePermissionExecFn = (
@@ -64,6 +83,17 @@ interface WindowsUserIdentity {
 
 let cachedWindowsIdentityPromise: Promise<WindowsUserIdentity> | null = null
 
+/**
+ * Resolve the absolute `%SystemRoot%\System32\<binary>` executable path so Git Bash / MSYS2
+ * `PATH` entries (such as `/usr/bin/whoami.exe`) never shadow native Windows ACL utilities.
+ */
+export function resolveWindowsSystemBinary(
+  binaryName: typeof WHOAMI_BINARY | typeof ICACLS_BINARY,
+): string {
+  const systemRoot = process.env.SystemRoot ?? process.env.WINDIR ?? DEFAULT_WINDOWS_ROOT
+  return path.win32.join(systemRoot, WINDOWS_SYSTEM32_DIR, binaryName)
+}
+
 function defaultExecFile(
   file: string,
   args: readonly string[],
@@ -88,15 +118,15 @@ function parseWhoamiCsvIdentity(stdout: string): WindowsUserIdentity {
     .map((line) => line.trim())
     .find((line) => line.length > 0)
   if (firstLine === undefined) {
-    throw new Error('whoami /user /fo csv /nh returned empty output')
+    throw new Error('whoami.exe /user /fo csv /nh returned empty output')
   }
   const fields = [...firstLine.matchAll(/"([^"]*)"/g)].map((match) => match[1] ?? '')
   const account = fields[0]?.trim() ?? ''
-  const sid = fields[1]?.trim() ?? ''
-  if (account.length === 0 || !SID_PATTERN.test(sid)) {
+  const candidateSid = fields[1]?.trim() ?? firstLine.match(SID_PATTERN)?.[0] ?? ''
+  if (!STRICT_SID_PATTERN.test(candidateSid)) {
     throw new Error(`Unable to parse Windows user SID from whoami output: ${firstLine}`)
   }
-  return Object.freeze({ account, sid })
+  return Object.freeze({ account: account.length > 0 ? account : candidateSid, sid: candidateSid })
 }
 
 async function resolveCurrentWindowsIdentity(
@@ -106,7 +136,8 @@ async function resolveCurrentWindowsIdentity(
   if (isDefaultExecutor && cachedWindowsIdentityPromise !== null) {
     return cachedWindowsIdentityPromise
   }
-  const lookupPromise = execFn('whoami', ['/user', '/fo', 'csv', '/nh'], {
+  const whoamiBinary = resolveWindowsSystemBinary(WHOAMI_BINARY)
+  const lookupPromise = execFn(whoamiBinary, ['/user', '/fo', 'csv', '/nh'], {
     timeout: ACL_COMMAND_TIMEOUT_MS,
     windowsHide: true,
   }).then((output) => parseWhoamiCsvIdentity(output.stdout))
@@ -119,6 +150,70 @@ async function resolveCurrentWindowsIdentity(
     return cachedWindowsIdentityPromise
   }
   return lookupPromise
+}
+
+function extractSddlDaclLine(rawSddl: string): string | null {
+  const normalized = rawSddl.startsWith(UTF16_BOM) ? rawSddl.slice(1) : rawSddl
+  for (const rawLine of normalized.split(/\r?\n/)) {
+    const trimmed = rawLine.trim()
+    if (trimmed.startsWith(SDDL_DACL_PREFIX)) {
+      return trimmed
+    }
+  }
+  return null
+}
+
+/**
+ * Inspect a locale- and codepage-independent Windows SDDL DACL string (as written by
+ * `icacls.exe <file> /save <sddlFile>`) to verify owner + SYSTEM exclusivity.
+ */
+export function inspectWindowsSddl(rawSddl: string, ownerSid: string): FilePermissionInspection {
+  const daclLine = extractSddlDaclLine(rawSddl)
+  if (daclLine === null) {
+    return { status: 'loose', detail: 'unable to parse Windows SDDL DACL' }
+  }
+
+  const firstParenIdx = daclLine.indexOf('(')
+  const daclFlags = (
+    firstParenIdx >= 0
+      ? daclLine.slice(SDDL_DACL_PREFIX.length, firstParenIdx)
+      : daclLine.slice(SDDL_DACL_PREFIX.length)
+  ).toUpperCase()
+  const isProtectedDacl = daclFlags.includes(SDDL_PROTECTED_FLAG)
+
+  const ownerSidUpper = ownerSid.toUpperCase()
+  const issues: string[] = []
+  let aceCount = 0
+
+  for (const match of daclLine.matchAll(SDDL_ACE_TUPLE_PATTERN)) {
+    const body = match[1]
+    if (body === undefined) continue
+    const parts = body.split(';')
+    if (parts.length < SDDL_ACE_FIELD_COUNT) continue
+    aceCount += 1
+
+    const aceType = (parts[0] ?? '').trim().toUpperCase()
+    const aceFlags = (parts[1] ?? '').trim().toUpperCase()
+    const rights = (parts[2] ?? '').trim().toUpperCase()
+    const trustee = (parts[5] ?? '').trim().toUpperCase()
+
+    const isInherited = aceFlags.includes(SDDL_INHERITED_ACE_FLAG)
+    const isAllowedTrustee = trustee === ownerSidUpper || ALLOWED_SDDL_SYSTEM_TRUSTEES.has(trustee)
+    if (isInherited || !isAllowedTrustee) {
+      issues.push(`${trustee}:${aceType}${isInherited ? '(ID)' : ''}(${rights})`)
+    }
+  }
+
+  if (aceCount === 0) {
+    return { status: 'loose', detail: 'Windows SDDL DACL contains no ACE entries' }
+  }
+  if (!isProtectedDacl && issues.length === 0) {
+    return { status: 'loose', detail: 'Windows SDDL DACL does not disable inheritance (missing P)' }
+  }
+  if (issues.length === 0) {
+    return { status: 'ok', detail: 'Windows NTFS ACL restricted to owner + SYSTEM' }
+  }
+  return { status: 'loose', detail: `Windows ACL (${issues.join('; ')})` }
 }
 
 function extractWindowsAceEntries(
@@ -152,9 +247,30 @@ function isAllowedWindowsPrincipal(principal: string, identity: WindowsUserIdent
   return shortAccount !== undefined && lower === shortAccount
 }
 
+async function inspectWindowsViaSddlFile(
+  filePath: string,
+  icaclsBinary: string,
+  identity: WindowsUserIdentity,
+): Promise<FilePermissionInspection> {
+  const tempSddlPath = path.join(
+    os.tmpdir(),
+    `elysia-acl-${String(process.pid)}-${randomBytes(SDDL_TEMP_BYTES).toString('hex')}.sddl`,
+  )
+  try {
+    await defaultExecFile(icaclsBinary, [filePath, '/save', tempSddlPath], {
+      timeout: ACL_COMMAND_TIMEOUT_MS,
+      windowsHide: true,
+    })
+    const rawSddl = await readFile(tempSddlPath, SDDL_ENCODING)
+    return inspectWindowsSddl(rawSddl, identity.sid)
+  } finally {
+    await unlink(tempSddlPath).catch(() => {})
+  }
+}
+
 /**
  * Tighten a sensitive file so only the current owner (plus `NT AUTHORITY\SYSTEM` on Windows)
- * retains access: `chmod 0600` on POSIX, SID-based `icacls /inheritance:r /grant:r` on Windows.
+ * retains access: `chmod 0600` on POSIX, SID-based `icacls.exe /inheritance:r /grant:r` on Windows.
  *
  * @param filePath - Absolute path to the secret or auth file.
  * @param options - Optional platform and subprocess executor overrides.
@@ -171,8 +287,9 @@ export async function tightenOwnerOnlyFilePermissions(
 
   const execFn = options?.execFileFn ?? defaultExecFile
   const identity = await resolveCurrentWindowsIdentity(execFn, options?.execFileFn === undefined)
+  const icaclsBinary = resolveWindowsSystemBinary(ICACLS_BINARY)
   await execFn(
-    'icacls',
+    icaclsBinary,
     [
       filePath,
       '/inheritance:r',
@@ -218,12 +335,23 @@ export async function inspectOwnerOnlyFilePermissions(
     return { status: 'loose', detail: `mode=${modeOctal}` }
   }
 
+  const isDefaultExecutor = options?.execFileFn === undefined
   const execFn = options?.execFileFn ?? defaultExecFile
-  const identity = await resolveCurrentWindowsIdentity(execFn, options?.execFileFn === undefined)
-  const { stdout } = await execFn('icacls', [filePath], {
+  const identity = await resolveCurrentWindowsIdentity(execFn, isDefaultExecutor)
+  const icaclsBinary = resolveWindowsSystemBinary(ICACLS_BINARY)
+
+  if (isDefaultExecutor) {
+    return inspectWindowsViaSddlFile(filePath, icaclsBinary, identity)
+  }
+
+  const { stdout } = await execFn(icaclsBinary, [filePath], {
     timeout: ACL_COMMAND_TIMEOUT_MS,
     windowsHide: true,
   })
+  if (extractSddlDaclLine(stdout) !== null) {
+    return inspectWindowsSddl(stdout, identity.sid)
+  }
+
   const aceEntries = extractWindowsAceEntries(filePath, stdout)
   if (aceEntries.length === 0) {
     return { status: 'loose', detail: 'unable to verify Windows NTFS ACL entries' }

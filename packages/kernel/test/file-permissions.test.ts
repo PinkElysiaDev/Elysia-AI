@@ -5,6 +5,8 @@ import { afterEach, describe, expect, it } from 'vitest'
 import {
   type FilePermissionExecFn,
   inspectOwnerOnlyFilePermissions,
+  inspectWindowsSddl,
+  resolveWindowsSystemBinary,
   tightenOwnerOnlyFilePermissions,
 } from '../src/config/file-permissions.ts'
 
@@ -12,19 +14,23 @@ const createdTempDirs: string[] = []
 
 afterEach(async () => {
   for (const dirPath of createdTempDirs.splice(0)) {
-    await fs.rm(dirPath, { recursive: true, force: true })
+    await fs.rm(dirPath, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
   }
 })
 
-async function createTempFile(name: string, content = '{}'): Promise<string> {
-  const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'elysia-perms-test-'))
+async function createTempFile(
+  name: string,
+  content = '{}',
+  dirPrefix = 'elysia-perms-test-',
+): Promise<string> {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), dirPrefix))
   createdTempDirs.push(dir)
   const filePath = path.join(dir, name)
   await fs.writeFile(filePath, content, 'utf8')
   return filePath
 }
 
-describe('Cross-platform owner-only file permissions (R2-N2)', () => {
+describe('Cross-platform owner-only file permissions (R2-N2, R3-N2, R3-N3)', () => {
   it('detects missing files cleanly on all platforms', async () => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'elysia-perms-missing-'))
     createdTempDirs.push(dir)
@@ -32,21 +38,23 @@ describe('Cross-platform owner-only file permissions (R2-N2)', () => {
     expect(result.status).toBe('missing')
   })
 
-  it('invokes SID-based icacls and flags inherited/broad Windows ACEs via mocked executor', async () => {
+  it('invokes absolute System32 binaries and audits both SDDL and legacy icacls output', async () => {
     const filePath = await createTempFile('secrets.json')
     const calls: Array<{ readonly file: string; readonly args: readonly string[] }> = []
     let isTightened = false
+    const expectedWhoami = resolveWindowsSystemBinary('whoami.exe')
+    const expectedIcacls = resolveWindowsSystemBinary('icacls.exe')
 
     const mockExec: FilePermissionExecFn = async (file, args) => {
       calls.push({ file, args })
-      if (file === 'whoami') {
+      if (file === expectedWhoami) {
         return { stdout: '"DESKTOP\\alice","S-1-5-21-100-200-300-1001"\r\n', stderr: '' }
       }
-      if (file === 'icacls' && args.includes('/inheritance:r')) {
+      if (file === expectedIcacls && args.includes('/inheritance:r')) {
         isTightened = true
         return { stdout: 'Successfully processed 1 files\r\n', stderr: '' }
       }
-      if (file === 'icacls' && !isTightened) {
+      if (file === expectedIcacls && !isTightened) {
         return {
           stdout: [
             `${filePath} BUILTIN\\Users:(I)(RX)`,
@@ -76,7 +84,7 @@ describe('Cross-platform owner-only file permissions (R2-N2)', () => {
       execFileFn: mockExec,
     })
     const tightenCall = calls.find(
-      (entry) => entry.file === 'icacls' && entry.args.includes('/inheritance:r'),
+      (entry) => entry.file === expectedIcacls && entry.args.includes('/inheritance:r'),
     )
     expect(tightenCall?.args).toEqual([
       filePath,
@@ -94,17 +102,47 @@ describe('Cross-platform owner-only file permissions (R2-N2)', () => {
     expect(after.status).toBe('ok')
   })
 
+  it('parses UTF-16LE SDDL DACLs independently of Windows locale or codepage', () => {
+    const ownerSid = 'S-1-5-21-100-200-300-1001'
+    const broadSddl = `\uFEFF秘密 文件.json\r\nD:AI(A;ID;FA;;;SY)(A;ID;FA;;;BA)(A;ID;FA;;;${ownerSid})`
+    const broadResult = inspectWindowsSddl(broadSddl, ownerSid)
+    expect(broadResult.status).toBe('loose')
+    expect(broadResult.detail).toContain('BA')
+
+    const unprotectedSddl = `secrets.json\r\nD:AI(A;;FA;;;SY)(A;;FA;;;${ownerSid})`
+    expect(inspectWindowsSddl(unprotectedSddl, ownerSid).status).toBe('loose')
+
+    const cleanSddl = `\uFEFF秘密 文件.json\r\nD:PAI(A;;FA;;;SY)(A;;FA;;;${ownerSid})`
+    expect(inspectWindowsSddl(cleanSddl, ownerSid).status).toBe('ok')
+  })
+
   it.runIf(process.platform === 'win32')(
-    'tightens and verifies real Windows NTFS ACL on host filesystem',
+    'tightens and verifies real Windows NTFS ACL on CJK+space paths even when a shadowed whoami leads PATH (R3-N2, R3-N3)',
     async () => {
-      const filePath = await createTempFile('live-secrets.json', '{"secrets":{}}')
-      const before = await inspectOwnerOnlyFilePermissions(filePath)
-      expect(before.status).toBe('loose')
+      // Simulate Git Bash / MSYS2 placing an incompatible `whoami` ahead of System32 in PATH.
+      const shadowDir = await fs.mkdtemp(path.join(os.tmpdir(), 'elysia-shadow-path-'))
+      createdTempDirs.push(shadowDir)
+      await fs.writeFile(path.join(shadowDir, 'whoami.cmd'), '@echo off\r\nexit /b 99\r\n', 'utf8')
+      await fs.writeFile(path.join(shadowDir, 'whoami.exe'), 'not-a-valid-pe', 'utf8')
 
-      await tightenOwnerOnlyFilePermissions(filePath)
+      const originalPath = process.env.PATH
+      process.env.PATH = `${shadowDir}${path.delimiter}${originalPath ?? ''}`
+      try {
+        const cjkFilePath = await createTempFile(
+          '密钥 配置.json',
+          '{"secrets":{}}',
+          'elysia-权限 测试-',
+        )
+        const before = await inspectOwnerOnlyFilePermissions(cjkFilePath)
+        expect(before.status).toBe('loose')
 
-      const after = await inspectOwnerOnlyFilePermissions(filePath)
-      expect(after.status).toBe('ok')
+        await tightenOwnerOnlyFilePermissions(cjkFilePath)
+
+        const after = await inspectOwnerOnlyFilePermissions(cjkFilePath)
+        expect(after.status).toBe('ok')
+      } finally {
+        process.env.PATH = originalPath
+      }
     },
   )
 })
