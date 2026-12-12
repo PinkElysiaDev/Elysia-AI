@@ -12,6 +12,7 @@ import {
   hasWindowsUncOrDevicePrefix,
   isPathInsideDeniedPaths,
   isPathWithinRoot,
+  normalizeWindowsComparablePath,
   resolvePathThroughDeepestAncestor,
   resolveValidatedSandboxPaths,
   SandboxProcessTracker,
@@ -695,23 +696,41 @@ async function validateSingleWindowsArgPath(
     const logicalPath = path.win32.isAbsolute(candidate)
       ? path.win32.normalize(candidate)
       : path.win32.resolve(validatedPaths.resolvedCwd, candidate)
+    // Check both raw logical path and Win32-canonicalized path (stripping trailing dots/spaces per segment)
+    // so directory tricks like `data.\webui-auth.json.` resolve through the real `data` ancestor.
     const canonicalPath = await resolvePathThroughDeepestAncestor(
       logicalPath,
       fsAdapter,
       WINDOWS_PLATFORM,
     )
     assertCanonicalWindowsPathSafe(candidate, canonicalPath, validatedPaths)
+
+    const winCanonicalLogical = normalizeWindowsComparablePath(logicalPath)
+    if (winCanonicalLogical !== logicalPath.toLowerCase()) {
+      const strippedCanonical = await resolvePathThroughDeepestAncestor(
+        winCanonicalLogical,
+        fsAdapter,
+        WINDOWS_PLATFORM,
+      )
+      assertCanonicalWindowsPathSafe(candidate, strippedCanonical, validatedPaths)
+    }
     return
   }
 
-  // Probe bare tokens inside cwd so a symlink or NTFS junction named without separators cannot escape.
+  // Probe bare tokens (and their Win32 trailing-dot/space stripped form) inside cwd so bare filenames
+  // like `webui-auth.json.` or junctions cannot escape workspaceRoot or touch denied files.
+  const bareLogical = path.win32.resolve(validatedPaths.resolvedCwd, candidate)
+  const bareStripped = normalizeWindowsComparablePath(bareLogical)
+  assertCanonicalWindowsPathSafe(candidate, bareStripped, validatedPaths)
   let bareCanonical: string
   try {
-    bareCanonical = await fsAdapter.realpath(
-      path.win32.resolve(validatedPaths.resolvedCwd, candidate),
-    )
+    bareCanonical = await fsAdapter.realpath(bareLogical)
   } catch {
-    return
+    try {
+      bareCanonical = await fsAdapter.realpath(bareStripped)
+    } catch {
+      return
+    }
   }
   assertCanonicalWindowsPathSafe(candidate, bareCanonical, validatedPaths)
 }

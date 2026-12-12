@@ -244,10 +244,55 @@ export function hasWindowsAlternateDataStream(rawPath: string): boolean {
   return withoutDrive.includes(COLON_CHAR)
 }
 
+const WINDOWS_TRAILING_DOT_OR_SPACE_PATTERN = /[. ]+$/
+const CURRENT_SEGMENT = '.'
+
+/**
+ * Normalize a single Windows path segment by stripping NTFS Alternate Data Stream suffixes
+ * (`:stream` / `::$DATA`) and Win32-ignored trailing ASCII dots and spaces (preserving `.` / `..`).
+ *
+ * @param segment - Single path component between separators.
+ * @returns Canonical lowercase-ready Windows path segment.
+ */
+export function normalizeWindowsPathSegment(segment: string): string {
+  if (segment === '' || segment === CURRENT_SEGMENT || segment === PARENT_SEGMENT) {
+    return segment
+  }
+  const colonIdx = segment.indexOf(COLON_CHAR)
+  const withoutAds = colonIdx > 0 ? segment.slice(0, colonIdx) : segment
+  return withoutAds.replace(WINDOWS_TRAILING_DOT_OR_SPACE_PATTERN, '')
+}
+
+/**
+ * Canonicalize a Windows path for security containment comparisons (`R4-N10`).
+ *
+ * Strips Win32-ignored trailing dots/spaces and ADS suffixes from EVERY path segment (not just
+ * the leaf), resolves relative segments, and lowercases for case-insensitive comparison.
+ *
+ * @param targetPath - Raw or normalized Windows path.
+ * @returns Canonicalized lowercase Windows path string.
+ */
+export function normalizeWindowsComparablePath(targetPath: string): string {
+  const normalized = path.win32.normalize(targetPath)
+  const parsed = path.win32.parse(normalized)
+  const remainder = normalized.slice(parsed.root.length)
+  if (remainder.length === 0) {
+    return parsed.root.toLowerCase()
+  }
+  const cleanedSegments = remainder
+    .split(path.win32.sep)
+    .map((segment) => normalizeWindowsPathSegment(segment))
+    .filter((segment) => segment.length > 0)
+  const rebuilt =
+    cleanedSegments.length > 0 ? path.win32.join(parsed.root, ...cleanedSegments) : parsed.root
+  return path.win32.normalize(rebuilt).toLowerCase()
+}
+
 function normalizePathForCompare(targetPath: string, platform: NodeJS.Platform): string {
-  const pathMod = getSandboxPathModule(platform)
-  const normalized = pathMod.normalize(targetPath)
-  return platform === WINDOWS_PLATFORM ? normalized.toLowerCase() : normalized
+  if (platform === WINDOWS_PLATFORM) {
+    return normalizeWindowsComparablePath(targetPath)
+  }
+  return getSandboxPathModule(platform).normalize(targetPath)
 }
 
 /**
