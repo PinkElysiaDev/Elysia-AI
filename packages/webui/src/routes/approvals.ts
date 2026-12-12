@@ -199,6 +199,20 @@ const AgentCancelTurnOutputSchema = z
   })
   .strict()
 
+const AgentCancelSessionInputSchema = z
+  .object({
+    sessionId: z.string().min(MIN_NON_EMPTY_LENGTH),
+    reason: z.string().min(MIN_NON_EMPTY_LENGTH).optional(),
+  })
+  .strict()
+
+const AgentCancelSessionOutputSchema = z
+  .object({
+    sessionId: z.string(),
+    isCancelled: z.boolean(),
+  })
+  .strict()
+
 const AgentMemoryItemOutputSchema = z
   .object({
     id: z.string(),
@@ -365,6 +379,7 @@ interface OptionalAgentServiceLike {
     readonly nextCursor: string | null
   }>
   cancelTurn?(turnId: string, reason?: string): Promise<boolean>
+  cancelSession?(sessionId: string, reason?: string): Promise<boolean>
   readonly memory?: OptionalMemoryServiceLike
   createSession(input: {
     readonly conversationKey: string
@@ -872,6 +887,26 @@ function registerAgentCancelTurnRpc(deps: BuiltinRpcRegistrationDeps): Disposabl
   })
 }
 
+function registerAgentCancelSessionRpc(deps: BuiltinRpcRegistrationDeps): Disposable {
+  return deps.registerRpc({
+    namespace: 'agent',
+    method: 'cancelSession',
+    summary: 'Cancel all active and queued turns plus child subagents on an Agent session',
+    access: RpcAccessLevel.OWNER,
+    requiresServices: ['agent'],
+    input: AgentCancelSessionInputSchema,
+    output: AgentCancelSessionOutputSchema,
+    handler: async (input) => {
+      const agent = requireOptionalService<OptionalAgentServiceLike>(deps.ctx, 'agent')
+      if (typeof agent.cancelSession !== 'function') {
+        throw createServiceUnavailableError('agent', 'Agent session cancellation is not active')
+      }
+      const isCancelled = await agent.cancelSession(input.sessionId, input.reason)
+      return { sessionId: input.sessionId, isCancelled }
+    },
+  })
+}
+
 type AgentMemoryMutationInput = z.infer<
   typeof AgentUpdateMemoryCreateSchema | typeof AgentUpdateMemoryPatchSchema
 >
@@ -1024,6 +1059,7 @@ export function registerApprovalsRpcRoutes(
     registerAgentListSessionsRpc(deps),
     registerAgentGetEventsRpc(deps),
     registerAgentCancelTurnRpc(deps),
+    registerAgentCancelSessionRpc(deps),
     ...registerAgentMemoryRpcs(deps),
     registerAgentSubmitMessageRpc(deps),
     registerAgentGetThreadRpc(deps),

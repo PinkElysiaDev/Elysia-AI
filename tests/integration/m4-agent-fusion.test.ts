@@ -1645,4 +1645,119 @@ describe('M4 Agent x Bot Fusion End-to-End Integration', () => {
     expect(isCrossChannelTarget(requestedVictimGuild, originWithoutGuild)).toBe(true)
     expect(isCrossChannelTarget(requestedVictimGuild, requestedVictimGuild)).toBe(false)
   })
+
+  it('keeps fusion turns alive after InboundSession exit and cancels via /stop without archiving session (P2 #10)', async () => {
+    const holdFirstTurnGate = createDeferredSignal()
+    const mockLlm = createMockLlmProvider({
+      scriptedTurns: [
+        {
+          gate: holdFirstTurnGate.promise,
+          text: 'Should be cancelled before streaming completes.',
+          finishReason: FinishReason.STOP,
+        },
+        {
+          text: 'Fresh turn succeeded after /stop.',
+          finishReason: FinishReason.STOP,
+        },
+      ],
+    })
+
+    const stack = await bootM4Stack({
+      mockLlm,
+      fusionOptions: {
+        config: {
+          coalesce: { enabled: false, windowMs: ZERO_COALESCE_WINDOW_MS },
+          rateLimit: {
+            minIntervalMsPerChannel: FAST_RATE_LIMIT_INTERVAL_MS,
+            burstSize: FAST_RATE_LIMIT_BURST,
+          },
+        },
+      },
+    })
+    const adapter = attachEditableMockAdapter(stack)
+
+    const initiator = await createBoundAccount(stack, {
+      platformUid: 'u-stop-initiator',
+      displayName: 'StopInitiator',
+      level: MEMBER_TIER_RANK,
+    })
+    const bystander = await createBoundAccount(stack, {
+      platformUid: 'u-stop-bystander',
+      displayName: 'StopBystander',
+      level: MEMBER_TIER_RANK,
+    })
+
+    // 1. Trigger a long-running turn; dispatchInbound returns immediately via handled() and
+    // disposes InboundSession.signal, yet the long-lived fusion AbortController MUST keep it running.
+    await adapter.injectMessage({
+      guildId: 'g-stop-test',
+      channelId: 'ch-stop-test',
+      userId: initiator.platformUid,
+      userName: 'StopInitiator',
+      content: [h.at(MOCK_BOT_ID), h.text(' start a long task')],
+    })
+    await waitForCondition(
+      () => mockLlm.capturedRequests.length === 1,
+      'first turn entered LLM stream',
+    )
+    await new Promise((resolve) => setTimeout(resolve, 40))
+
+    const sessionRow = await stack.kernel.root.db.kysely
+      .selectFrom('agent_sessions')
+      .select('id')
+      .where('channel_id', '=', 'ch-stop-test')
+      .executeTakeFirst()
+    expect(sessionRow).toBeDefined()
+    const activeSessionId = sessionRow?.id ?? ''
+    expect(stack.agent.getActiveTurn(activeSessionId)).not.toBeNull()
+
+    // 2. Non-initiator non-admin is forbidden from stopping another user's active turn.
+    await stack.runtime.dispatchInbound(
+      adapter.buildMessageEvent({
+        guildId: 'g-stop-test',
+        channelId: 'ch-stop-test',
+        userId: bystander.platformUid,
+        userName: 'StopBystander',
+        content: '/stop',
+      }),
+    )
+    expect(stack.agent.getActiveTurn(activeSessionId)).not.toBeNull()
+    expect(adapter.sentMessages.some((msg) => msg.text.includes('发起人或管理员'))).toBe(true)
+
+    // 3. Initiator runs /cancel alias -> aborts active turn cleanly WITHOUT archiving the session.
+    await stack.runtime.dispatchInbound(
+      adapter.buildMessageEvent({
+        guildId: 'g-stop-test',
+        channelId: 'ch-stop-test',
+        userId: initiator.platformUid,
+        userName: 'StopInitiator',
+        content: '/cancel',
+      }),
+    )
+    await waitForCondition(
+      () => stack.agent.getActiveTurn(activeSessionId) === null,
+      'active turn aborted by /cancel',
+    )
+    const sessionAfterStop = await stack.agent.getSession(activeSessionId)
+    expect(sessionAfterStop?.status).not.toBe('archived')
+    expect(adapter.sentMessages.some((msg) => msg.text.includes('已停止'))).toBe(true)
+
+    // 4. Subsequent turn on the same session runs and completes cleanly.
+    const turn2EndP = waitForEvent(stack.kernel.root, AgentEventName.TURN_END, {
+      timeoutMs: EVENT_WAIT_TIMEOUT_MS,
+    })
+    await adapter.injectMessage({
+      guildId: 'g-stop-test',
+      channelId: 'ch-stop-test',
+      userId: initiator.platformUid,
+      userName: 'StopInitiator',
+      content: [h.at(MOCK_BOT_ID), h.text(' continue after stop')],
+    })
+    await turn2EndP
+    await waitForCondition(
+      () =>
+        adapter.sentMessages.some((msg) => msg.text.includes('Fresh turn succeeded after /stop.')),
+      'follow-up reply delivered after /stop',
+    )
+  })
 })

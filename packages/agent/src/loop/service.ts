@@ -908,22 +908,51 @@ export class AgentService extends Service implements AgentServiceApi {
    * @param sessionId - Target session identifier.
    */
   async archiveSession(sessionId: string): Promise<void> {
-    const { appender, subagentManager } = this.requireActiveRuntime()
+    const { appender } = this.requireActiveRuntime()
     this.archivingSessions.add(sessionId)
     try {
       await this.sessionAdmissionLocks.runExclusive(sessionId, async () => {
-        await this.cancelSessionQueuedWaitersLocked(sessionId, SESSION_ARCHIVED_CANCEL_REASON)
-        await subagentManager.cancelByParent(sessionId, SESSION_ARCHIVED_CANCEL_REASON)
-        const activeTurn = this.activeTurnsBySession.get(sessionId)
-        if (activeTurn) {
-          activeTurn.abortController.abort(createAbortReasonError(SESSION_ARCHIVED_CANCEL_REASON))
-          await activeTurn.done
-        }
+        await this.cancelSessionWorkLocked(sessionId, SESSION_ARCHIVED_CANCEL_REASON)
         await appender.archiveSession(sessionId)
       })
     } finally {
       this.archivingSessions.delete(sessionId)
     }
+  }
+
+  /**
+   * Cancel all queued followups, active child subagents, and any running Turn on a session
+   * without archiving the session.
+   *
+   * Serializes with turn admission via `sessionAdmissionLocks` so subsequent user turns
+   * can continue cleanly on the same session once cancellation settles.
+   *
+   * @param sessionId - Target session identifier.
+   * @param reason - Optional cancellation rationale recorded in `turn.aborted`.
+   * @returns `true` if at least one active turn, queued followup, or child subagent was cancelled.
+   */
+  async cancelSession(
+    sessionId: string,
+    reason: string = DEFAULT_MANUAL_CANCEL_REASON,
+  ): Promise<boolean> {
+    this.requireActiveRuntime()
+    return this.sessionAdmissionLocks.runExclusive(sessionId, () =>
+      this.cancelSessionWorkLocked(sessionId, reason),
+    )
+  }
+
+  private async cancelSessionWorkLocked(sessionId: string, reason: string): Promise<boolean> {
+    const { subagentManager } = this.requireActiveRuntime()
+    const cancelledWaiters = await this.cancelSessionQueuedWaitersLocked(sessionId, reason)
+    const cancelledSubagents = await subagentManager.cancelByParent(sessionId, reason)
+    const activeTurn = this.activeTurnsBySession.get(sessionId)
+    let cancelledActive = false
+    if (activeTurn) {
+      activeTurn.abortController.abort(createAbortReasonError(reason))
+      await activeTurn.done
+      cancelledActive = true
+    }
+    return cancelledWaiters > 0 || cancelledSubagents > 0 || cancelledActive
   }
 
   /**
@@ -2208,7 +2237,10 @@ export class AgentService extends Service implements AgentServiceApi {
     waiter.resolve(createCancelledOutcome(waiter.sessionId, waiter.inboxId, reason))
   }
 
-  private async cancelSessionQueuedWaitersLocked(sessionId: string, reason: string): Promise<void> {
+  private async cancelSessionQueuedWaitersLocked(
+    sessionId: string,
+    reason: string,
+  ): Promise<number> {
     const sessionWaiters = [...this.followupWaiters.values()].filter(
       (waiter) => waiter.sessionId === sessionId && !waiter.isCancelled,
     )
@@ -2216,6 +2248,7 @@ export class AgentService extends Service implements AgentServiceApi {
       await this.finalizeCancelledWaiterLocked(waiter, reason)
     }
     this.pruneWaitingSessionIfEmpty(sessionId)
+    return sessionWaiters.length
   }
 
   private async rehydratePendingApprovals(

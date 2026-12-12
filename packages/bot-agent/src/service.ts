@@ -57,6 +57,7 @@ import {
   serializeChannelTargetKey,
 } from '@elysia-ai/protocol'
 import {
+  type CommandInvocationContext,
   type CommandService,
   DefaultTier,
   handled,
@@ -65,6 +66,7 @@ import {
   type MiddlewareResult,
   type PermissionPrincipal,
   type PermissionScope,
+  type Principal,
   resolveDefaultTierRank,
   UserFlag,
 } from '@elysia-ai/runtime'
@@ -140,14 +142,32 @@ const DEFAULT_BUSY_NOTICE_TEXT = '当前会话正在处理上一条请求，请�
 const DEFAULT_BUSY_NOTICE_EN_TEXT =
   'This conversation is currently processing your previous request. Please try again shortly.'
 const BUSY_NOTICE_I18N_KEY = 'fusion.busyNotice'
+const STOP_SUCCEEDED_I18N_KEY = 'fusion.stopSucceeded'
+const STOP_NO_ACTIVE_I18N_KEY = 'fusion.stopNoActive'
+const STOP_FORBIDDEN_I18N_KEY = 'fusion.stopForbidden'
+const FUSION_STOP_COMMAND_NAME = 'stop'
+const FUSION_STOP_COMMAND_ALIASES = ['cancel'] as const
+const FUSION_STOP_CAPABILITY = 'cmd:agent.stop'
+const USER_CANCELLED_REASON = 'user_cancelled'
+const FUSION_DISPOSED_ABORT_REASON = 'fusion_disposed'
 const I18N_SERVICE_KEY = 'i18n' as const
 const FUSION_DEFAULT_I18N_DICTS: Readonly<Record<string, Readonly<Record<string, unknown>>>> =
   Object.freeze({
     zh: Object.freeze({
-      fusion: Object.freeze({ busyNotice: DEFAULT_BUSY_NOTICE_TEXT }),
+      fusion: Object.freeze({
+        busyNotice: DEFAULT_BUSY_NOTICE_TEXT,
+        stopSucceeded: '已停止当前会话正在运行的任务。',
+        stopNoActive: '当前会话没有正在运行的任务。',
+        stopForbidden: '只有当前任务的发起人或管理员可以停止该会话。',
+      }),
     }),
     en: Object.freeze({
-      fusion: Object.freeze({ busyNotice: DEFAULT_BUSY_NOTICE_EN_TEXT }),
+      fusion: Object.freeze({
+        busyNotice: DEFAULT_BUSY_NOTICE_EN_TEXT,
+        stopSucceeded: 'Stopped the active task in this conversation.',
+        stopNoActive: 'There is no active task running in this conversation.',
+        stopForbidden: 'Only the initiator of the active task or an admin can stop this session.',
+      }),
     }),
   })
 const BLOCKED_LEVEL_ID = 'blocked'
@@ -181,6 +201,11 @@ const BUILTIN_AGENT_CAPABILITIES = Object.freeze([
   {
     id: SUBAGENT_CANCEL_CAPABILITY,
     description: 'Cancel an active child subagent execution',
+    defaultTier: DefaultTier.MEMBER,
+  },
+  {
+    id: FUSION_STOP_CAPABILITY,
+    description: 'Stop the currently running Agent turn in a chat conversation',
     defaultTier: DefaultTier.MEMBER,
   },
 ] as const)
@@ -451,6 +476,7 @@ export class BotAgentFusionService extends Service implements BotAgentFusionApi 
   private readonly exactOverrides = new Map<string, ChannelFusionProfileInput>()
   private readonly channelOverrides = new Map<string, ChannelFusionProfileInput>()
   private readonly sessionTargets = new Map<string, ChannelTarget>()
+  private readonly sessionAbortControllers = new Map<string, AbortController>()
   private readonly projectors = new Map<
     string,
     { readonly projector: ChannelStreamProjector; readonly dispose: Disposable }
@@ -463,6 +489,8 @@ export class BotAgentFusionService extends Service implements BotAgentFusionApi 
   private coalescer: MessageCoalescer<PendingFusionMessage> | null = null
   private approvalRouter: ApprovalRouter | null = null
   private commandBridge: CommandToolBridge | null = null
+  private stopCommandDisposer: Disposable | null = null
+  private disposeAbortController = new AbortController()
   private registeredI18nService: I18nOptionalService | null = null
   private readonly i18nDisposers: Disposable[] = []
   private isFusionActive = false
@@ -514,10 +542,12 @@ export class BotAgentFusionService extends Service implements BotAgentFusionApi 
     const self = this
     await this.serviceCtx.effect(async function* () {
       self.isFusionActive = true
+      self.disposeAbortController = new AbortController()
       // Layer 1 (torn down last): guards, group-safe memory recall, bot.* tools, command bridge.
       const offCoreLayer = self.mountGuardToolsAndBridgeLayer()
       yield () => {
         self.isFusionActive = false
+        self.abortAllSessionControllers(FUSION_DISPOSED_ABORT_REASON)
         offCoreLayer()
       }
 
@@ -821,22 +851,119 @@ export class BotAgentFusionService extends Service implements BotAgentFusionApi 
       this.disposeCommandBridge()
       return
     }
-    if (this.commandBridge !== null || typeof this.serviceCtx.agent.registerTool !== 'function') {
-      return
+    if (this.commandBridge === null && typeof this.serviceCtx.agent.registerTool === 'function') {
+      this.commandBridge = createCommandToolBridge({
+        ctx: this.serviceCtx,
+        commands,
+        onSessionTargetResolved: (sessionId, target) => {
+          this.recordSessionTarget(sessionId, target)
+        },
+        now: this.now,
+      })
     }
-    this.commandBridge = createCommandToolBridge({
-      ctx: this.serviceCtx,
-      commands,
-      onSessionTargetResolved: (sessionId, target) => {
-        this.recordSessionTarget(sessionId, target)
-      },
-      now: this.now,
-    })
+    if (this.stopCommandDisposer === null && typeof commands.register === 'function') {
+      this.stopCommandDisposer = commands.register({
+        name: FUSION_STOP_COMMAND_NAME,
+        aliases: FUSION_STOP_COMMAND_ALIASES,
+        description: 'Stop the currently running Agent turn in this conversation',
+        requiredCapabilities: [FUSION_STOP_CAPABILITY],
+        handler: (invocation) => this.handleStopCommand(invocation),
+      })
+    }
   }
 
   private disposeCommandBridge(): void {
+    this.stopCommandDisposer?.()
+    this.stopCommandDisposer = null
     this.commandBridge?.dispose()
     this.commandBridge = null
+  }
+
+  private async handleStopCommand(invocation: CommandInvocationContext<unknown>): Promise<string> {
+    const resolved =
+      invocation.session !== null
+        ? await this.resolveConversationKey(invocation.session)
+        : resolveConversationKey(
+            {
+              target: invocation.target,
+              userId: invocation.principal.userId,
+              platformUid: invocation.principal.platformUid,
+              messageId: '',
+            },
+            {
+              routingMode: this.resolveProfileForTarget(invocation.target).routingMode,
+              autoForkOnQuote: false,
+            },
+          )
+    const agentSession = await this.serviceCtx.agent.findLatestSession(resolved.conversationKey)
+    if (agentSession === null) {
+      return invocation.t(STOP_NO_ACTIVE_I18N_KEY)
+    }
+
+    const activeTurn = this.serviceCtx.agent.getActiveTurn(agentSession.id)
+    const isAdmin = this.isAdminPrincipal(invocation.principal)
+    const isAuthorized =
+      isAdmin ||
+      (activeTurn !== null
+        ? activeTurn.principal.userId === invocation.principal.userId
+        : agentSession.ownerUserId === null ||
+          agentSession.ownerUserId === invocation.principal.userId)
+    if (!isAuthorized) {
+      return invocation.t(STOP_FORBIDDEN_I18N_KEY)
+    }
+
+    const isCancelled = await this.serviceCtx.agent.cancelSession(
+      agentSession.id,
+      USER_CANCELLED_REASON,
+    )
+    this.resetSessionAbortController(agentSession.id, USER_CANCELLED_REASON)
+    return invocation.t(isCancelled ? STOP_SUCCEEDED_I18N_KEY : STOP_NO_ACTIVE_I18N_KEY)
+  }
+
+  private isAdminPrincipal(principal: Pick<Principal, 'level' | 'flags'>): boolean {
+    const levels = this.serviceCtx.permissions.listLevels()
+    const adminMinRank = resolveDefaultTierRank(DefaultTier.ADMIN, levels)
+    return (
+      adminMinRank !== null &&
+      principal.level >= adminMinRank &&
+      (principal.flags & UserFlag.BANNED) === 0
+    )
+  }
+
+  private acquireSessionTurnSignal(sessionId: string): AbortSignal {
+    let controller = this.sessionAbortControllers.get(sessionId)
+    if (controller === undefined || controller.signal.aborted) {
+      if (this.sessionAbortControllers.size >= MAX_TRACKED_SESSIONS) {
+        const oldestKey = this.sessionAbortControllers.keys().next().value
+        if (oldestKey !== undefined && oldestKey !== sessionId) {
+          this.sessionAbortControllers.delete(oldestKey)
+        }
+      }
+      controller = new AbortController()
+      this.sessionAbortControllers.set(sessionId, controller)
+    }
+    return AbortSignal.any([controller.signal, this.disposeAbortController.signal])
+  }
+
+  private resetSessionAbortController(sessionId: string, reason: string): void {
+    const controller = this.sessionAbortControllers.get(sessionId)
+    this.sessionAbortControllers.delete(sessionId)
+    if (controller !== undefined && !controller.signal.aborted) {
+      controller.abort(new Error(reason))
+    }
+  }
+
+  private abortAllSessionControllers(reason: string): void {
+    const abortError = new Error(reason)
+    if (!this.disposeAbortController.signal.aborted) {
+      this.disposeAbortController.abort(abortError)
+    }
+    for (const controller of this.sessionAbortControllers.values()) {
+      if (!controller.signal.aborted) {
+        controller.abort(abortError)
+      }
+    }
+    this.sessionAbortControllers.clear()
   }
 
   private syncDefaultI18nDictionaries(): void {
@@ -1061,12 +1188,7 @@ export class BotAgentFusionService extends Service implements BotAgentFusionApi 
     resolvedKey: ResolvedConversationKey,
     profile: ChannelFusionProfile,
   ): PendingFusionMessage {
-    const levels = this.serviceCtx.permissions.listLevels()
-    const adminMinRank = resolveDefaultTierRank(DefaultTier.ADMIN, levels)
-    const isAdmin =
-      adminMinRank !== null &&
-      session.principal.level >= adminMinRank &&
-      (session.principal.flags & UserFlag.BANNED) === 0
+    const isAdmin = this.isAdminPrincipal(session.principal)
 
     return Object.freeze({
       target: buildJsonSafeTarget(session.target),
@@ -1156,6 +1278,7 @@ export class BotAgentFusionService extends Service implements BotAgentFusionApi 
       principal: latest.principalRef,
       inboxMode,
       modelId: latest.profile.modelId,
+      signal: this.acquireSessionTurnSignal(sessionRecord.id),
       metadata: turnMetadata,
     })
   }

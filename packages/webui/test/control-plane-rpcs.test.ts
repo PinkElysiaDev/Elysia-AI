@@ -426,6 +426,7 @@ class MockAgentService extends Service {
   static readonly inject = ['config'] as const
 
   readonly cancelledTurns: Array<{ readonly turnId: string; readonly reason?: string }> = []
+  readonly cancelledSessions: Array<{ readonly sessionId: string; readonly reason?: string }> = []
   private readonly events: readonly ControlPlaneAgentEventItem[] = [
     {
       sessionId: 'ses_01',
@@ -557,6 +558,11 @@ class MockAgentService extends Service {
   cancelTurn(turnId: string, reason?: string): boolean {
     this.cancelledTurns.push({ turnId, reason })
     return turnId === 'trn_active_01'
+  }
+
+  cancelSession(sessionId: string, reason?: string): boolean {
+    this.cancelledSessions.push({ sessionId, reason })
+    return sessionId === 'ses_01'
   }
 }
 
@@ -931,6 +937,7 @@ describe('WebUI control-plane RPCs (Phase 6 C33)', () => {
       ['agent/listSessions', {}],
       ['agent/getEvents', { sessionId: 'ses_01' }],
       ['agent/cancelTurn', { turnId: 'trn_01' }],
+      ['agent/cancelSession', { sessionId: 'ses_01' }],
       ['agent/listMemories', {}],
       [
         'agent/updateMemory',
@@ -1416,6 +1423,17 @@ describe('WebUI control-plane RPCs (Phase 6 C33)', () => {
     expect(cancelRes.body.isCancelled).toBe(true)
     expect(agent.cancelledTurns[0]?.turnId).toBe('trn_active_01')
 
+    const cancelSessionRes = await harness.callRpc<{
+      readonly sessionId: string
+      readonly isCancelled: boolean
+    }>('agent/cancelSession', {
+      sessionId: 'ses_01',
+      reason: 'operator stop session',
+    })
+    expect(cancelSessionRes.status).toBe(HTTP_OK)
+    expect(cancelSessionRes.body).toEqual({ sessionId: 'ses_01', isCancelled: true })
+    expect(agent.cancelledSessions[0]?.sessionId).toBe('ses_01')
+
     const memoriesRes = await harness.callRpc<{
       readonly items: readonly ControlPlaneAgentMemoryItem[]
     }>('agent/listMemories', { namespaceType: 'user' }, harness.observerCookie)
@@ -1576,6 +1594,7 @@ describe('WebUI control-plane RPCs (Phase 6 C33)', () => {
         { platform: 'onebot', channelId: 'ch-100', routingMode: 'shared' },
       ],
       ['agent/cancelTurn', { turnId: 'trn_active_01' }],
+      ['agent/cancelSession', { sessionId: 'ses_01' }],
       [
         'agent/updateMemory',
         {
