@@ -104,7 +104,7 @@ jobs:
       - name: Build all workspace packages
         run: pnpm run build
 
-      - name: Run 12-table live PostgreSQL 16 core contract suite (0 skipped)
+      - name: Run 11-table live PostgreSQL 16 core contract suite (0 skipped)
         env:
           ELYSIA_TEST_PG_URL: postgres://elysia:elysia_test@127.0.0.1:5432/elysia_test
         run: |
@@ -207,5 +207,8 @@ jobs:
       - name: Build all workspace packages
         run: pnpm -r --workspace-concurrency=1 run build
 
-      - name: Run Windows ACL, CLI, DB, and WebUI auth tests
-        run: pnpm exec vitest run packages/kernel/test/file-permissions.test.ts packages/kernel/test/config-writer.test.ts packages/kernel/test/config-service.test.ts packages/webui/test/auth.test.ts apps/cli/test/cli-m1.test.ts
+      - name: Check formatting and lint on Windows checkout
+        run: pnpm run lint:format
+
+      - name: Run Windows ACL, sandbox guard, CLI, DB, and WebUI auth tests
+        run: pnpm exec vitest run packages/kernel/test/file-permissions.test.ts packages/kernel/test/config-writer.test.ts packages/kernel/test/config-service.test.ts packages/agent/test/sandbox-windows-guard.test.ts packages/webui/test/auth.test.ts apps/cli/test/cli-m1.test.ts
