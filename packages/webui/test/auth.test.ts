@@ -49,7 +49,11 @@ const activeCleanups: Array<() => Promise<void>> = []
 afterEach(async () => {
   while (activeCleanups.length > 0) {
     const fn = activeCleanups.pop()
-    await fn?.()
+    try {
+      await fn?.()
+    } catch {
+      // Ensure remaining temp dirs and kernels still tear down cleanly.
+    }
   }
 })
 
@@ -60,6 +64,9 @@ async function createAuthHarness(options?: {
   readonly now?: () => number
 }): Promise<TestWebuiHarness> {
   const rootDir = await mkdtemp(path.join(os.tmpdir(), 'elysia-webui-auth-'))
+  activeCleanups.push(() =>
+    rm(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }),
+  )
   const configPath = path.join(rootDir, 'elysia.config.json')
   const secretsPath = path.join(rootDir, 'data', 'secrets.json')
   await mkdir(path.dirname(secretsPath), { recursive: true })
@@ -91,6 +98,11 @@ async function createAuthHarness(options?: {
     rootDir,
     configPath,
     logDestination: { write: () => undefined },
+  })
+  activeCleanups.push(async () => {
+    if (!kernel.isShuttingDown()) {
+      await kernel.shutdown({ reason: ShutdownReason.MANUAL, exitCode: 0 })
+    }
   })
   await Promise.resolve(
     kernel.mountRootChild(RootChildGroup.CONTROL_PLANE, ConfigServiceImpl, {
@@ -125,10 +137,11 @@ async function createAuthHarness(options?: {
   }
 
   const cleanup = async (): Promise<void> => {
-    await kernel.shutdown({ reason: ShutdownReason.MANUAL, exitCode: 0 })
-    await rm(rootDir, { recursive: true, force: true })
+    if (!kernel.isShuttingDown()) {
+      await kernel.shutdown({ reason: ShutdownReason.MANUAL, exitCode: 0 })
+    }
+    await rm(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
   }
-  activeCleanups.push(cleanup)
   return { rootDir, kernel, webui, baseUrl, bootstrapToken, cleanup }
 }
 

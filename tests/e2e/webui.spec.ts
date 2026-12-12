@@ -93,31 +93,38 @@ async function startLiveWebuiServer(): Promise<ManagedWebuiServer> {
     prefix: 'elysia-pw-webui-',
     files: { [CONFIG_FILENAME]: buildWorkerConfigJson() },
   })
-  const runtime = await startWorkerBootstrap({
-    configPath: workspace.resolvePath(CONFIG_FILENAME),
-    webuiPort: EPHEMERAL_PORT,
-    isWebuiEnabled: true,
-    isSafeMode: false,
-    auditGraceMs: ZERO_GRACE_MS,
-    logLevel: LogLevel.INFO,
-    logDestination: SILENT_LOG_DESTINATION,
-  })
-  const baseUrl = runtime.webui?.baseUrl
-  if (!baseUrl) {
-    await runtime.shutdown()
-    await workspace.cleanup()
-    throw new Error('Expected live WebuiServiceImpl to expose a bound baseUrl')
-  }
-  return {
-    baseUrl,
-    runtime,
-    workspace,
-    async stop(): Promise<void> {
-      if (!runtime.kernel.isShuttingDown()) {
-        await runtime.shutdown()
-      }
-      await workspace.cleanup()
-    },
+  try {
+    const runtime = await startWorkerBootstrap({
+      configPath: workspace.resolvePath(CONFIG_FILENAME),
+      webuiPort: EPHEMERAL_PORT,
+      isWebuiEnabled: true,
+      isSafeMode: false,
+      auditGraceMs: ZERO_GRACE_MS,
+      logLevel: LogLevel.INFO,
+      logDestination: SILENT_LOG_DESTINATION,
+    })
+    const baseUrl = runtime.webui?.baseUrl
+    if (!baseUrl) {
+      await runtime.shutdown()
+      throw new Error('Expected live WebuiServiceImpl to expose a bound baseUrl')
+    }
+    return {
+      baseUrl,
+      runtime,
+      workspace,
+      async stop(): Promise<void> {
+        try {
+          if (!runtime.kernel.isShuttingDown()) {
+            await runtime.shutdown()
+          }
+        } finally {
+          await workspace.cleanup()
+        }
+      },
+    }
+  } catch (error: unknown) {
+    await workspace.cleanup().catch(() => {})
+    throw error
   }
 }
 

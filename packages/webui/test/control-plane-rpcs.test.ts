@@ -89,7 +89,11 @@ const activeCleanups: Array<() => Promise<void>> = []
 afterEach(async () => {
   while (activeCleanups.length > 0) {
     const fn = activeCleanups.pop()
-    await fn?.()
+    try {
+      await fn?.()
+    } catch {
+      // Ensure remaining temp dirs and kernels still tear down cleanly.
+    }
   }
 })
 
@@ -753,6 +757,9 @@ async function createControlPlaneHarness(options?: {
   readonly withL2RestartHook?: boolean
 }): Promise<ControlPlaneTestHarness> {
   const rootDir = await mkdtemp(path.join(os.tmpdir(), 'elysia-webui-cp-rpcs-'))
+  activeCleanups.push(() =>
+    rm(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }),
+  )
   const configPath = path.join(rootDir, 'elysia.config.json')
   const secretsPath = path.join(rootDir, 'data', 'secrets.json')
   const backupDir = path.join(rootDir, 'data', 'backups', 'config')
@@ -807,6 +814,11 @@ async function createControlPlaneHarness(options?: {
     configPath,
     logDestination: { write: () => undefined },
   })
+  activeCleanups.push(async () => {
+    if (!kernel.isShuttingDown()) {
+      await kernel.shutdown({ reason: ShutdownReason.MANUAL })
+    }
+  })
   await Promise.resolve(
     kernel.mountRootChild(RootChildGroup.CONTROL_PLANE, ConfigServiceImpl, {
       configPath,
@@ -849,10 +861,11 @@ async function createControlPlaneHarness(options?: {
   const observerCookie = await loginWithPassword(baseUrl, OBSERVER_USERNAME, OBSERVER_PASSWORD)
 
   const cleanup = async (): Promise<void> => {
-    await kernel.shutdown({ reason: ShutdownReason.MANUAL })
-    await rm(rootDir, { recursive: true, force: true })
+    if (!kernel.isShuttingDown()) {
+      await kernel.shutdown({ reason: ShutdownReason.MANUAL })
+    }
+    await rm(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 })
   }
-  activeCleanups.push(cleanup)
 
   return {
     rootDir,

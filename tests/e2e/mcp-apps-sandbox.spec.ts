@@ -215,11 +215,16 @@ async function prepareMcpWorkspace(): Promise<{
       [SECRETS_REL_PATH]: JSON.stringify({ version: 1, secrets: {} }, null, JSON_INDENT_SPACES),
     },
   })
-  const assetDir = workspace.resolvePath(APP_ASSETS_REL_DIR)
-  await mkdir(assetDir, { recursive: true })
-  await writeFile(path.join(assetDir, 'index.html'), buildModeBIndexHtml(), 'utf8')
-  await writeFile(path.join(assetDir, 'app.js'), buildModeBAppScript(), 'utf8')
-  return { workspace, assetDir }
+  try {
+    const assetDir = workspace.resolvePath(APP_ASSETS_REL_DIR)
+    await mkdir(assetDir, { recursive: true })
+    await writeFile(path.join(assetDir, 'index.html'), buildModeBIndexHtml(), 'utf8')
+    await writeFile(path.join(assetDir, 'app.js'), buildModeBAppScript(), 'utf8')
+    return { workspace, assetDir }
+  } catch (error: unknown) {
+    await workspace.cleanup().catch(() => {})
+    throw error
+  }
 }
 
 function registerDemoModeBApp(webui: WebuiServiceImpl, assetDir: string): void {
@@ -253,43 +258,54 @@ async function startMcpSandboxServer(): Promise<ManagedMcpSandboxServer> {
     configPath,
     logDestination: SILENT_LOG_DESTINATION,
   })
-  await Promise.resolve(
-    kernel.mountRootChild(RootChildGroup.CONTROL_PLANE, ConfigServiceImpl, {
-      configPath,
-      secretsPath: workspace.resolvePath(SECRETS_REL_PATH),
-      redactor: kernel.redactor,
-    }),
-  )
-  await Promise.resolve(
-    kernel.mountRootChild(RootChildGroup.CONTROL_PLANE, LoaderServiceImpl, {
-      rootDir: workspace.rootDir,
-    }),
-  )
-  await Promise.resolve(
-    kernel.mountRootChild(RootChildGroup.CONTROL_PLANE, WebuiServiceImpl, {
-      rootDir: workspace.rootDir,
-      host: LOOPBACK_HOST,
-      port: EPHEMERAL_PORT,
-      logBuffer: kernel.logBuffer,
-      redactor: kernel.redactor,
-    }),
-  )
-  const webui = kernel.root.get('webui', true) as WebuiServiceImpl
-  registerDemoModeBApp(webui, assetDir)
-  const baseUrl = webui.baseUrl
-  const bootstrapToken = webui.auth.getGeneratedBootstrapToken()
-  if (baseUrl === null || bootstrapToken === null) {
-    await kernel.shutdown({ reason: ShutdownReason.MANUAL, exitCode: 0 })
-    await workspace.cleanup()
-    throw new Error('Expected WebuiServiceImpl to bind baseUrl and bootstrapToken')
-  }
-  return {
-    baseUrl,
-    bootstrapToken,
-    async stop(): Promise<void> {
-      await kernel.shutdown({ reason: ShutdownReason.MANUAL, exitCode: 0 })
-      await workspace.cleanup()
-    },
+  try {
+    await Promise.resolve(
+      kernel.mountRootChild(RootChildGroup.CONTROL_PLANE, ConfigServiceImpl, {
+        configPath,
+        secretsPath: workspace.resolvePath(SECRETS_REL_PATH),
+        redactor: kernel.redactor,
+      }),
+    )
+    await Promise.resolve(
+      kernel.mountRootChild(RootChildGroup.CONTROL_PLANE, LoaderServiceImpl, {
+        rootDir: workspace.rootDir,
+      }),
+    )
+    await Promise.resolve(
+      kernel.mountRootChild(RootChildGroup.CONTROL_PLANE, WebuiServiceImpl, {
+        rootDir: workspace.rootDir,
+        host: LOOPBACK_HOST,
+        port: EPHEMERAL_PORT,
+        logBuffer: kernel.logBuffer,
+        redactor: kernel.redactor,
+      }),
+    )
+    const webui = kernel.root.get('webui', true) as WebuiServiceImpl
+    registerDemoModeBApp(webui, assetDir)
+    const baseUrl = webui.baseUrl
+    const bootstrapToken = webui.auth.getGeneratedBootstrapToken()
+    if (baseUrl === null || bootstrapToken === null) {
+      throw new Error('Expected WebuiServiceImpl to bind baseUrl and bootstrapToken')
+    }
+    return {
+      baseUrl,
+      bootstrapToken,
+      async stop(): Promise<void> {
+        try {
+          if (!kernel.isShuttingDown()) {
+            await kernel.shutdown({ reason: ShutdownReason.MANUAL, exitCode: 0 })
+          }
+        } finally {
+          await workspace.cleanup()
+        }
+      },
+    }
+  } catch (error: unknown) {
+    if (!kernel.isShuttingDown()) {
+      await kernel.shutdown({ reason: ShutdownReason.MANUAL, exitCode: 0 }).catch(() => {})
+    }
+    await workspace.cleanup().catch(() => {})
+    throw error
   }
 }
 

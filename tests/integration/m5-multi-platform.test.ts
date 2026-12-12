@@ -522,6 +522,7 @@ async function createM5Stack(options?: {
     prefix: 'elysia-m5-',
     files: { [CONFIG_FILENAME]: buildConfigJson(options?.routing ?? DEFAULT_SHARED_ROUTING) },
   })
+  activeCleanups.push(() => workspace.cleanup())
   const configPath = path.join(workspace.rootDir, CONFIG_FILENAME)
   const bootstrap: BootstrapResult = await bootstrapKernel({
     kernelOptions: {

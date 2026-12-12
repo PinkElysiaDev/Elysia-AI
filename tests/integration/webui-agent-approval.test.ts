@@ -82,11 +82,24 @@ interface DeployToolTracker {
 }
 
 const activeStacks: ApprovalIntegrationStack[] = []
+const activeWorkspaces: TempWorkspace[] = []
 
 afterEach(async () => {
   while (activeStacks.length > 0) {
     const stack = activeStacks.pop()
-    await stack?.shutdown()
+    try {
+      await stack?.shutdown()
+    } catch {
+      // Ensure remaining stacks and workspaces still tear down cleanly.
+    }
+  }
+  while (activeWorkspaces.length > 0) {
+    const workspace = activeWorkspaces.pop()
+    try {
+      await workspace?.cleanup()
+    } catch {
+      // Best-effort temp directory removal.
+    }
   }
 })
 
@@ -223,6 +236,7 @@ async function bootRealApprovalStack(mockLlm: MockLlmProvider): Promise<Approval
     prefix: 'elysia-webui-agent-approval-',
     files: { [CONFIG_FILENAME]: buildIntegrationConfigJson() },
   })
+  activeWorkspaces.push(workspace)
   const configPath = workspace.resolvePath(CONFIG_FILENAME)
   const { kernel, agentFiber } = await mountIntegrationServices(workspace, configPath, mockLlm)
   const webui = kernel.root.get('webui', true) as WebuiServiceImpl

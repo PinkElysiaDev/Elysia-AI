@@ -701,11 +701,11 @@ async function createVtuberTempWorkspace(): Promise<TempWorkspace> {
     prefix: 'elysia-vtuber-convergence-',
     files: { [CONFIG_FILENAME]: buildRootConfigJson() },
   })
+  activeCleanupTasks.push(() => workspace.cleanup())
   const musicDir = path.join(workspace.rootDir, LOCAL_MUSIC_RELATIVE_DIR)
   await mkdir(musicDir, { recursive: true })
   await writeFile(path.join(musicDir, BILI_SONG_FILENAME), Buffer.from('ID3-mock-song-1'))
   await writeFile(path.join(musicDir, QQ_SONG_FILENAME), Buffer.from('ID3-mock-song-2'))
-  activeCleanupTasks.push(() => workspace.cleanup())
   return workspace
 }
 

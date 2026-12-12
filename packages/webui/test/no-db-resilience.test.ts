@@ -76,7 +76,11 @@ const activeCleanups: Array<() => Promise<void>> = []
 afterEach(async () => {
   while (activeCleanups.length > 0) {
     const fn = activeCleanups.pop()
-    await fn?.()
+    try {
+      await fn?.()
+    } catch {
+      // Ensure remaining temp dirs and kernels still tear down cleanly.
+    }
   }
 })
 
@@ -323,6 +327,9 @@ async function createNoDbKernel(options?: {
   readonly cookiePair: string
 }> {
   const rootDir = await mkdtemp(path.join(os.tmpdir(), 'elysia-webui-nodb-'))
+  activeCleanups.push(() =>
+    rm(rootDir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }),
+  )
   const configPath = path.join(rootDir, 'elysia.config.json')
   await writeFile(
     configPath,
@@ -348,6 +355,11 @@ async function createNoDbKernel(options?: {
     rootDir,
     configPath,
     logDestination: { write: () => undefined },
+  })
+  activeCleanups.push(async () => {
+    if (!kernel.isShuttingDown()) {
+      await kernel.shutdown({ reason: ShutdownReason.MANUAL, exitCode: 0 })
+    }
   })
   await Promise.resolve(
     kernel.mountRootChild(RootChildGroup.CONTROL_PLANE, ConfigServiceImpl, {
@@ -385,11 +397,6 @@ async function createNoDbKernel(options?: {
     body: JSON.stringify({ token: bootstrapToken }),
   })
   const cookiePair = (loginRes.headers.get('set-cookie') ?? '').split(';')[0] ?? ''
-
-  activeCleanups.push(async () => {
-    await kernel.shutdown({ reason: ShutdownReason.MANUAL, exitCode: 0 })
-    await rm(rootDir, { recursive: true, force: true })
-  })
 
   return { rootDir, kernel, webui, baseUrl, cookiePair }
 }

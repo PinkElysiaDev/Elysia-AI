@@ -11,6 +11,10 @@ const UTF8_ENCODING = 'utf8'
 /** Indentation spaces used when serializing JSON fixture files. */
 const JSON_INDENT_SPACES = 2
 
+/** Retry bounds for Windows transient EBUSY/ENOTEMPTY directory removal. */
+const CLEANUP_MAX_RETRIES = 5
+const CLEANUP_RETRY_DELAY_MS = 50
+
 /**
  * Options accepted by {@link createTempWorkspace}.
  */
@@ -96,7 +100,12 @@ function buildTempWorkspaceHandle(rootDir: string): TempWorkspace {
     fs.readFile(resolvePath(relativePath), UTF8_ENCODING)
 
   const cleanup = async (): Promise<void> => {
-    await fs.rm(rootDir, { recursive: true, force: true })
+    await fs.rm(rootDir, {
+      recursive: true,
+      force: true,
+      maxRetries: CLEANUP_MAX_RETRIES,
+      retryDelay: CLEANUP_RETRY_DELAY_MS,
+    })
   }
 
   return Object.freeze({
