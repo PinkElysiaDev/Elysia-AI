@@ -911,6 +911,7 @@ export class CommandServiceImpl extends Service implements CommandService {
           aliases: entry.aliases,
           description: entry.description,
           exposeAsTool: entry.exposedTool !== null,
+          /* check-capabilities: dynamic */
           requiredCapabilities: entry.requiredCapabilities,
         }),
       )
@@ -1194,6 +1195,7 @@ export class CommandServiceImpl extends Service implements CommandService {
       httpStatus: HTTP_STATUS_FORBIDDEN,
       details: {
         commandName: entry.name,
+        /* check-capabilities: dynamic */
         requiredCapabilities: entry.requiredCapabilities,
       },
     })

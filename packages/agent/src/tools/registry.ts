@@ -196,6 +196,7 @@ function toToolEntryMetadata(entry: ToolEntry): ToolEntryMetadata {
   const { execute: _execute, resolveInput: _resolveInput, ...metadata } = entry
   return Object.freeze({
     ...metadata,
+    /* check-capabilities: dynamic */
     requiredCapabilities: Object.freeze([...metadata.requiredCapabilities]),
     requiredSkills: metadata.requiredSkills
       ? Object.freeze([...metadata.requiredSkills])

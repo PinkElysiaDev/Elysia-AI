@@ -500,6 +500,7 @@ export class CommandToolBridge {
       aliases: options.aliases,
       description: options.description ?? toolMeta.description,
       args: argsSchema,
+      /* check-capabilities: dynamic */
       requiredCapabilities: toolMeta.requiredCapabilities,
       hidden: options.hidden,
       exposeAsTool: false,
@@ -635,6 +636,7 @@ export class CommandToolBridge {
       destructive: isDestructiveRiskLevel(descriptor.riskLevel),
       concurrencySafe: false,
       riskLevel: descriptor.riskLevel,
+      /* check-capabilities: dynamic */
       requiredCapabilities: descriptor.requiredCapabilities,
       needsApproval: override?.needsApproval ?? ToolApprovalPolicy.AUTO,
       deferred: override?.deferred ?? true,
