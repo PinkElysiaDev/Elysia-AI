@@ -95,6 +95,8 @@ export {
   type TtsServiceApi,
   type TtsSpeakOptions,
   type TtsSpeakResult,
+  type TtsSynthesizeOptions,
+  type TtsSynthesizeResult,
   type TtsTestChannelResult,
   type TtsUtteranceEndedEvent,
   TtsUtteranceEndReason,

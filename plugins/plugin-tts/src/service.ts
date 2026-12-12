@@ -1,12 +1,13 @@
 /**
  * Multi-channel text-to-speech service (`TtsService` / `ctx.tts`) for `@elysia-ai/plugin-tts`.
  *
- * Exposes `provide = 'tts'`, `inject = ['audio', 'db']`, manages `tts__channels` via isolated
- * `plugin:tts` migrations, runs sentence-level parallel pre-synthesis + SHA-256 disk LRU cache +
- * ordered `voice` bus playback, enforces owner RBAC / anti-masked exfiltration / SSRF guards,
- * and soft-probes optional `commands`, `agent`, and `webui` services.
+ * Exposes `provide = 'tts'`, `inject = ['db']`, manages `tts__channels` via isolated
+ * `plugin:tts` migrations, provides headless `synthesize()` backed by SHA-256 disk LRU cache,
+ * and soft-probes optional `audio` (local `voice` bus playback + Auto-Ducking), `commands`,
+ * `agent`, and `webui` services.
  */
 
+import { readFile } from 'node:fs/promises'
 import path from 'node:path'
 import {
   type AgentServiceApi,
@@ -27,7 +28,7 @@ import {
 } from '@elysia-ai/kernel'
 import type { CommandService, PermissionService } from '@elysia-ai/runtime'
 import { z } from 'zod'
-import { TtsDiskCache, type TtsDiskCacheStats } from './cache.ts'
+import { computeTtsCacheKey, TtsDiskCache, type TtsDiskCacheStats } from './cache.ts'
 import {
   createTtsError,
   DEFAULT_SPEECH_SPEED,
@@ -55,6 +56,8 @@ import {
   type TtsServiceApi,
   type TtsSpeakOptions,
   type TtsSpeakResult,
+  type TtsSynthesizeOptions,
+  type TtsSynthesizeResult,
   type TtsTestChannelResult,
   type TtsUtteranceEndedEvent,
   type TtsUtteranceStartedEvent,
@@ -90,7 +93,7 @@ import {
   validateTtsEndpointUrl,
   WEBSOCKET_ALLOWED_PROTOCOLS,
 } from './security.ts'
-import { splitTtsSentences } from './text-splitter.ts'
+import { sanitizeTtsText, splitTtsSentences } from './text-splitter.ts'
 
 const TTS_LOGGER_SCOPE = 'plugin-tts'
 const TTS_SERVICE_EFFECT_LABEL = 'plugin-tts:service'
@@ -269,6 +272,11 @@ export interface TtsServiceRuntimeOptions {
   readonly synthesisRetryBaseMs?: number
   /** Optional max exponential backoff delay in milliseconds for synthesis retries. */
   readonly synthesisRetryMaxMs?: number
+  /**
+   * Optional custom local audio sink used by `speak()` when `ctx.audio` is not mounted.
+   * When omitted, `TtsService` softly tracks `ctx.audio` via `internal/service`.
+   */
+  readonly audioSink?: AudioServiceSeam
 }
 
 interface AudioEventBusSeam {
@@ -332,6 +340,15 @@ function validateSpeedValue(speed: number | undefined): number {
   return effectiveSpeed
 }
 
+function isAudioServiceSeam(value: unknown): value is AudioServiceSeam {
+  return (
+    value !== null &&
+    typeof value === 'object' &&
+    typeof (value as AudioServiceSeam).play === 'function' &&
+    typeof (value as AudioServiceSeam).stop === 'function'
+  )
+}
+
 function isUniqueConstraintError(error: unknown): boolean {
   const message = formatTtsErrorMessage(error).toLowerCase()
   return message.includes('unique constraint') || message.includes('duplicate key')
@@ -340,14 +357,14 @@ function isUniqueConstraintError(error: unknown): boolean {
 /**
  * Authoritative L6 multi-channel TTS service mounted at `ctx.tts`.
  *
- * Strong dependencies are strictly `['audio', 'db']`; optional integrations with
- * `commands`, `agent`, and `webui` are soft-probed via `ctx.get(..., true)`.
+ * Strong dependency is strictly `['db']`; local playback (`audio`) and optional
+ * integrations (`commands`, `agent`, `webui`) are soft-probed via `ctx.get(..., true)`.
  */
 export class TtsService extends Service implements TtsServiceApi {
   /** Authoritative Cordis service key mounted at `ctx.tts`. */
   static readonly provide = TTS_SERVICE_KEY
   /** Strong Cordis service dependencies required before initialization. */
-  static readonly inject = ['audio', 'db'] as const
+  static readonly inject = ['db'] as const
   /** Synchronous Zod v4 plugin configuration schema. */
   static readonly Config = TtsPluginConfig
 
@@ -362,6 +379,8 @@ export class TtsService extends Service implements TtsServiceApi {
   private readonly ssrfPolicy: TtsSsrfPolicy
 
   private activeChannelId: string | null
+  private isInitialized = false
+  private rawAudioTarget: unknown = null
   private pipeline: TtsPlaybackPipeline | null = null
 
   /**
@@ -404,32 +423,43 @@ export class TtsService extends Service implements TtsServiceApi {
   }
 
   /**
-   * Run `plugin:tts` database migration, initialize the disk LRU cache, start the
-   * prefetch playback pipeline, subscribe to `audio/ended`, and mount optional extensions.
+   * Run `plugin:tts` database migration, initialize the disk LRU cache, attach the optional
+   * local audio playback pipeline (watching `internal/service` for late `ctx.audio` mounts),
+   * and register optional extensions.
    */
   async [Service.init](): Promise<void> {
     await this.serviceCtx.effect(async () => {
       await this.serviceCtx.db.registerPluginMigrations(TTS_PLUGIN_SHORT_NAME, TTS_MIGRATIONS)
       await this.cache.init()
+      this.isInitialized = true
+      this.attachInitialAudioSeam()
 
-      const audioSeam = this.resolveAudioSeam()
-      const pipeline = this.createPlaybackPipeline(audioSeam)
-      this.pipeline = pipeline
+      const unsubscribeAudioService = this.serviceCtx.on(
+        'internal/service',
+        (serviceName, value) => {
+          if (serviceName === AUDIO_SERVICE_KEY) {
+            this.handleAudioServiceChanged(value)
+          }
+        },
+      )
 
       const audioBus = this.serviceCtx as unknown as AudioEventBusSeam
       const unsubscribeAudioEnded = audioBus.on(AUDIO_ENDED_EVENT, (event) => {
-        pipeline.handleAudioEnded(event)
+        this.pipeline?.handleAudioEnded(event)
       })
       const unsubscribeExecutorState = audioBus.on(AUDIO_EXECUTOR_STATE_EVENT, (event) => {
         if (DISCONNECTED_EXECUTOR_STATES.has(event.state)) {
-          pipeline.handleExecutorDisconnected(event.message)
+          this.pipeline?.handleExecutorDisconnected(event.message)
         }
       })
 
       const optionalDisposables = this.registerOptionalIntegrations()
       this.serviceCtx
         .logger(TTS_LOGGER_SCOPE)
-        .info({ cacheDir: this.cache.directory }, 'tts plugin initialized')
+        .info(
+          { cacheDir: this.cache.directory, hasLocalAudio: this.pipeline !== null },
+          'tts plugin initialized',
+        )
 
       return async () => {
         for (const dispose of optionalDisposables) {
@@ -437,21 +467,116 @@ export class TtsService extends Service implements TtsServiceApi {
         }
         unsubscribeExecutorState()
         unsubscribeAudioEnded()
-        await pipeline.dispose()
+        unsubscribeAudioService()
+        this.isInitialized = false
+        this.rawAudioTarget = null
+        const activePipeline = this.pipeline
         this.pipeline = null
+        if (activePipeline !== null) {
+          await activePipeline.dispose()
+        }
       }
     }, TTS_SERVICE_EFFECT_LABEL)
   }
 
   /**
+   * Return whether a local `voice` playback bus (`ctx.audio` or custom `audioSink`) is currently bound.
+   */
+  hasLocalAudioPlayback(): boolean {
+    return this.pipeline !== null
+  }
+
+  /**
+   * Moderate, sanitize, and synthesize text directly into a cached audio file and Buffer
+   * without requiring a local `ctx.audio` playback bus.
+   *
+   * @param options - Raw input text and optional channel, emotion, speed, and abort overrides.
+   * @returns Synthesized {@link TtsSynthesizeResult} with `audioBuffer`, `filePath`, and `cacheHit`.
+   */
+  async synthesize(options: TtsSynthesizeOptions): Promise<TtsSynthesizeResult> {
+    this.assertInitialized()
+    const moderatedText = this.moderateSpokenText(options.text)
+    if (moderatedText === null) {
+      throw createTtsError({
+        code: TtsErrorCode.INVALID_ARGUMENT,
+        message: 'TTS input text was blocked by outbound moderation',
+      })
+    }
+    const sanitizedText = sanitizeTtsText(moderatedText, this.config.maxTextLength)
+    if (sanitizedText.length === 0) {
+      throw createTtsError({
+        code: TtsErrorCode.INVALID_ARGUMENT,
+        message: 'TTS input text is empty after sanitization',
+      })
+    }
+
+    const { channel, parsedConfig, speed, voice } = await this.resolveSynthesisPlan(
+      options.channelId,
+      options.speed,
+    )
+    const cacheKey = computeTtsCacheKey({
+      channelId: channel.id,
+      revision: channel.revision,
+      voice,
+      format: channel.format,
+      speed,
+      emotion: options.emotion,
+      text: sanitizedText,
+    })
+
+    const cachedPath = await this.cache.get(cacheKey, channel.format)
+    if (cachedPath !== null) {
+      const releasePin = this.cache.pin(cachedPath)
+      try {
+        const audioBuffer = await readFile(cachedPath)
+        return {
+          audioBuffer,
+          filePath: cachedPath,
+          format: channel.format,
+          channelId: channel.id,
+          text: sanitizedText,
+          cacheHit: true,
+        }
+      } finally {
+        releasePin()
+      }
+    }
+
+    const driver = this.drivers[channel.kind]
+    const synthesis = await driver.synthesize(
+      {
+        channel,
+        parsedConfig,
+        text: sanitizedText,
+        voice,
+        emotion: options.emotion,
+        speed,
+        format: channel.format,
+        signal: options.signal ?? new AbortController().signal,
+        timeoutMs: this.config.requestTimeoutMs,
+      },
+      this.buildDriverRuntimeContext(),
+    )
+    const filePath = await this.cache.put(cacheKey, channel.format, synthesis.audioBytes)
+    return {
+      audioBuffer: Buffer.from(synthesis.audioBytes),
+      filePath,
+      format: channel.format,
+      channelId: channel.id,
+      text: sanitizedText,
+      cacheHit: false,
+    }
+  }
+
+  /**
    * Sanitize, split into sentences, prefetch in parallel, and enqueue spoken playback
-   * onto `ctx.audio` (`voice` bus).
+   * onto `ctx.audio` (`voice` bus) or a configured custom `audioSink`.
    *
    * @param options - Spoken text, optional channel/emotion/speed overrides, and barge-in flag.
    * @returns Assigned utterance ID and count of enqueued sentences.
    */
   async speak(options: TtsSpeakOptions): Promise<TtsSpeakResult> {
-    const pipeline = this.requirePipeline()
+    const pipeline = this.requirePlaybackPipeline()
     const isInterrupt = options.interrupt === true
     const moderatedText = this.moderateSpokenText(options.text)
     if (moderatedText === null) {
@@ -464,13 +589,10 @@ export class TtsService extends Service implements TtsServiceApi {
       return { utteranceId: '', queuedSentences: 0 }
     }
 
-    const channel = await this.resolveTargetChannel(options.channelId)
-    const parsedConfig = parseDriverConfigForKind(
-      channel.kind,
-      parseStoredConfigJson(channel.configJson),
+    const { channel, parsedConfig, speed, voice } = await this.resolveSynthesisPlan(
+      options.channelId,
+      options.speed,
     )
-    const speed = validateSpeedValue(options.speed)
-    const voice = this.drivers[channel.kind].resolveVoice(parsedConfig)
 
     return pipeline.enqueue({
       channel,
@@ -488,16 +610,22 @@ export class TtsService extends Service implements TtsServiceApi {
 
   /**
    * Stop only the currently playing utterance while preserving queued items.
+   * Safe no-op when no local audio bus is mounted.
    */
   async stopCurrent(): Promise<void> {
-    await this.requirePipeline().stopCurrent()
+    this.assertInitialized()
+    if (this.pipeline === null) return
+    await this.pipeline.stopCurrent()
   }
 
   /**
    * Immediately abort all in-flight syntheses, empty the queue, and stop `voice` playback.
+   * Safe no-op when no local audio bus is mounted.
    */
   async clearQueue(): Promise<void> {
-    await this.requirePipeline().clearQueue()
+    this.assertInitialized()
+    if (this.pipeline === null) return
+    await this.pipeline.clearQueue()
   }
 
   /**
@@ -780,19 +908,57 @@ export class TtsService extends Service implements TtsServiceApi {
     }
   }
 
-  private resolveAudioSeam(): AudioServiceSeam {
-    const audio = this.serviceCtx.get(AUDIO_SERVICE_KEY) as AudioServiceSeam | undefined
-    if (
-      audio === undefined ||
-      typeof audio.play !== 'function' ||
-      typeof audio.stop !== 'function'
-    ) {
-      throw createTtsError({
-        code: TtsErrorCode.AUDIO_PLAYBACK_FAILED,
-        message: 'Required service ctx.audio is unavailable',
+  private attachInitialAudioSeam(): void {
+    if (this.runtimeOptions.audioSink !== undefined) {
+      this.rawAudioTarget = this.runtimeOptions.audioSink
+      this.pipeline = this.createPlaybackPipeline(this.runtimeOptions.audioSink)
+      return
+    }
+    const audio = this.serviceCtx.get(AUDIO_SERVICE_KEY, true)
+    if (isAudioServiceSeam(audio)) {
+      this.pipeline = this.createPlaybackPipeline(audio)
+    }
+  }
+
+  private handleAudioServiceChanged(rawValue: unknown): void {
+    if (!this.isInitialized || this.runtimeOptions.audioSink !== undefined) return
+    const nextSeam = isAudioServiceSeam(rawValue) ? rawValue : null
+    if (nextSeam !== null && this.pipeline !== null && rawValue === this.rawAudioTarget) {
+      return
+    }
+    const previousPipeline = this.pipeline
+    this.rawAudioTarget = nextSeam
+    this.pipeline = nextSeam !== null ? this.createPlaybackPipeline(nextSeam) : null
+
+    if (previousPipeline !== null) {
+      void previousPipeline.dispose().catch((error: unknown) => {
+        this.serviceCtx
+          .logger(TTS_LOGGER_SCOPE)
+          .warn(
+            { error: this.redactor.redactString(formatTtsErrorMessage(error)) },
+            'failed to dispose detached tts playback pipeline',
+          )
       })
     }
-    return audio
+  }
+
+  private async resolveSynthesisPlan(
+    requestedChannelId: string | undefined,
+    requestedSpeed: number | undefined,
+  ): Promise<{
+    readonly channel: TtsChannelRecord
+    readonly parsedConfig: Readonly<Record<string, unknown>>
+    readonly speed: number
+    readonly voice: string
+  }> {
+    const channel = await this.resolveTargetChannel(requestedChannelId)
+    const parsedConfig = parseDriverConfigForKind(
+      channel.kind,
+      parseStoredConfigJson(channel.configJson),
+    )
+    const speed = validateSpeedValue(requestedSpeed)
+    const voice = this.drivers[channel.kind].resolveVoice(parsedConfig)
+    return { channel, parsedConfig, speed, voice }
   }
 
   private resolveSecretValue(key: string): string | undefined {
@@ -896,11 +1062,22 @@ export class TtsService extends Service implements TtsServiceApi {
     await validateTtsEndpointUrl(previewEndpoint, this.ssrfPolicy)
   }
 
-  private requirePipeline(): TtsPlaybackPipeline {
-    if (this.pipeline === null) {
+  private assertInitialized(): void {
+    if (!this.isInitialized) {
       throw createTtsError({
         code: TtsErrorCode.INVALID_CONFIG,
         message: 'TtsService has not been initialized yet',
+      })
+    }
+  }
+
+  private requirePlaybackPipeline(): TtsPlaybackPipeline {
+    this.assertInitialized()
+    if (this.pipeline === null) {
+      throw createTtsError({
+        code: TtsErrorCode.AUDIO_UNAVAILABLE,
+        message:
+          'Local TTS playback requires ctx.audio (@elysia-ai/plugin-audio) or a custom audioSink; use ctx.tts.synthesize() for headless audio generation',
       })
     }
     return this.pipeline

@@ -217,6 +217,7 @@ export const TtsErrorCode = {
   SYNTHESIS_ABORTED: 'TTS_SYNTHESIS_ABORTED',
   CACHE_IO_ERROR: 'TTS_CACHE_IO_ERROR',
   CACHE_PATH_FORBIDDEN: 'TTS_CACHE_PATH_FORBIDDEN',
+  AUDIO_UNAVAILABLE: 'TTS_AUDIO_UNAVAILABLE',
   AUDIO_PLAYBACK_FAILED: 'TTS_AUDIO_PLAYBACK_FAILED',
 } as const
 
@@ -510,6 +511,41 @@ export interface TtsSpeakOptions {
 }
 
 /**
+ * Options accepted by {@link TtsServiceApi.synthesize} for headless audio generation
+ * without requiring a local `ctx.audio` playback bus.
+ */
+export interface TtsSynthesizeOptions {
+  /** Raw input text to moderate, sanitize, and synthesize into a single audio payload. */
+  readonly text: string
+  /** Optional channel override (defaults to active configured channel). */
+  readonly channelId?: string
+  /** Optional emotion preset or instruction hint forwarded to the channel driver. */
+  readonly emotion?: string
+  /** Optional speech rate multiplier in `[0.25, 4.0]`. */
+  readonly speed?: number
+  /** Optional external abort signal canceling upstream synthesis if triggered. */
+  readonly signal?: AbortSignal
+}
+
+/**
+ * Synthesized audio artifact returned by {@link TtsServiceApi.synthesize}.
+ */
+export interface TtsSynthesizeResult {
+  /** Raw synthesized audio bytes ready for IM voice messages or custom sinks. */
+  readonly audioBuffer: Buffer
+  /** Canonical path to the cached audio file inside the TTS disk LRU cache. */
+  readonly filePath: string
+  /** Audio container format (`mp3`, `wav`, or `ogg`). */
+  readonly format: TtsAudioFormat
+  /** Channel identifier that produced this synthesis result. */
+  readonly channelId: string
+  /** Moderated and sanitized text actually synthesized. */
+  readonly text: string
+  /** Whether the audio payload was served directly from the SHA-256 disk LRU cache. */
+  readonly cacheHit: boolean
+}
+
+/**
  * Result returned by {@link TtsServiceApi.speak}.
  */
 export interface TtsSpeakResult {
@@ -564,6 +600,13 @@ export interface TtsUtteranceEndedEvent {
  * Public service contract exposed on `ctx.tts` by `@elysia-ai/plugin-tts`.
  */
 export interface TtsServiceApi {
+  /**
+   * Moderate, sanitize, and synthesize text directly into a cached audio file and Buffer
+   * without requiring a local `ctx.audio` playback bus.
+   */
+  synthesize(options: TtsSynthesizeOptions): Promise<TtsSynthesizeResult>
+  /** Return whether local `voice` bus playback (`ctx.audio` or custom `audioSink`) is active. */
+  hasLocalAudioPlayback(): boolean
   /** Sanitize, split, prefetch, and enqueue spoken text on the `voice` audio bus. */
   speak(options: TtsSpeakOptions): Promise<TtsSpeakResult>
   /** Immediately interrupt only the currently playing utterance while preserving queued items. */
@@ -629,6 +672,7 @@ const DEFAULT_HTTP_STATUS_BY_CODE: Readonly<Record<TtsErrorCode, number>> = {
   [TtsErrorCode.SYNTHESIS_ABORTED]: HTTP_STATUS_BAD_REQUEST,
   [TtsErrorCode.CACHE_IO_ERROR]: HTTP_STATUS_INTERNAL_ERROR,
   [TtsErrorCode.CACHE_PATH_FORBIDDEN]: HTTP_STATUS_FORBIDDEN,
+  [TtsErrorCode.AUDIO_UNAVAILABLE]: HTTP_STATUS_SERVICE_UNAVAILABLE,
   [TtsErrorCode.AUDIO_PLAYBACK_FAILED]: HTTP_STATUS_BAD_GATEWAY,
 }
 
@@ -653,6 +697,7 @@ const DEFAULT_RETRYABLE_BY_CODE: Readonly<Record<TtsErrorCode, boolean>> = {
   [TtsErrorCode.SYNTHESIS_ABORTED]: false,
   [TtsErrorCode.CACHE_IO_ERROR]: true,
   [TtsErrorCode.CACHE_PATH_FORBIDDEN]: false,
+  [TtsErrorCode.AUDIO_UNAVAILABLE]: false,
   [TtsErrorCode.AUDIO_PLAYBACK_FAILED]: true,
 }
 

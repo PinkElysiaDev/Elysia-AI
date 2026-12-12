@@ -35,10 +35,10 @@
         "tts"
       ],
       "inject": [
-        "audio",
         "db"
       ],
       "optional": [
+        "audio",
         "commands",
         "agent",
         "webui"
