@@ -20,7 +20,7 @@ import {
   type LlmMessage,
   LlmMessageRole,
   MemoryScene,
-  type MemoryService,
+  type MemoryServiceApi,
   type PrincipalRef,
   SKILL_READ_CAPABILITY,
   type StepResult,
@@ -1472,9 +1472,15 @@ export class BotAgentFusionService extends Service implements BotAgentFusionApi 
     await this.rateLimiter.schedule(target, () => this.serviceCtx.runtime.send(target, noticeText))
   }
 
-  private tryGetMemoryService(): MemoryService | null {
-    const agentLike = this.serviceCtx.agent as unknown as { readonly memory?: MemoryService }
-    if (agentLike.memory !== undefined && typeof agentLike.memory.recall === 'function') {
+  private tryGetMemoryService(): MemoryServiceApi | null {
+    const agentLike = this.serviceCtx.agent as unknown as {
+      readonly memory?: MemoryServiceApi | null
+    }
+    if (
+      agentLike.memory !== undefined &&
+      agentLike.memory !== null &&
+      typeof agentLike.memory.recall === 'function'
+    ) {
       return agentLike.memory
     }
     return null
@@ -1490,7 +1496,7 @@ export class BotAgentFusionService extends Service implements BotAgentFusionApi 
 
   private async recallMemorySectionForStep(
     stepCtx: AgentStepContext,
-    memoryService: MemoryService,
+    memoryService: MemoryServiceApi,
   ): Promise<string> {
     const target = await this.resolveStepTarget(stepCtx)
     if (target === null) return ''

@@ -1,24 +1,8 @@
 import type { ChildProcess } from 'node:child_process'
 import { EventEmitter } from 'node:events'
 import { PassThrough } from 'node:stream'
-import { createRootContext, type Disposable } from '@elysia-ai/kernel'
-import { afterEach, describe, expect, it } from 'vitest'
-import { z } from 'zod'
 import {
-  formatMcpToolName,
-  McpAtomicSwapper,
-  parseMcpToolName,
-  validateMcpInputSchema,
-} from '../src/mcp/atomic-swap.ts'
-import {
-  HttpMcpTransport,
-  isPrivateOrReservedIp,
-  type McpFetchFn,
-  type McpResolvedAddress,
-} from '../src/mcp/http-transport.ts'
-import { computeMcpReconnectDelayMs, createMcpManager, McpManager } from '../src/mcp/manager.ts'
-import { buildSafeStdioEnv, StdioMcpTransport } from '../src/mcp/stdio-transport.ts'
-import {
+  createToolRegistry,
   McpErrorCode,
   McpIsolationMode,
   McpMethod,
@@ -31,17 +15,32 @@ import {
   type McpToolDescriptor,
   type McpTransport,
   McpTransportType,
-} from '../src/mcp/types.ts'
-import type { PrincipalRef } from '../src/session/types.ts'
-import { createToolRegistry } from '../src/tools/registry.ts'
-import {
+  type PrincipalRef,
   SandboxMode,
   ToolApprovalPolicy,
   type ToolEntry,
   type ToolLogger,
   ToolRiskLevel,
   type ToolRunContext,
-} from '../src/tools/types.ts'
+} from '@elysia-ai/agent'
+import { createRootContext, type Disposable } from '@elysia-ai/kernel'
+import { afterEach, describe, expect, it } from 'vitest'
+import { z } from 'zod'
+import {
+  buildSafeStdioEnv,
+  computeMcpReconnectDelayMs,
+  createMcpManager,
+  formatMcpToolName,
+  HttpMcpTransport,
+  isPrivateOrReservedIp,
+  McpAtomicSwapper,
+  type McpFetchFn,
+  McpManager,
+  type McpResolvedAddress,
+  parseMcpToolName,
+  StdioMcpTransport,
+  validateMcpInputSchema,
+} from '../src/index.ts'
 
 const HTTP_STATUS_OK = 200
 const HTTP_STATUS_ACCEPTED = 202

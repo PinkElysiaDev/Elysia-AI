@@ -1,10 +1,5 @@
 import path from 'node:path'
-import {
-  AgentSessionStatus,
-  ApprovalStatus,
-  EventSurface,
-  MemoryNamespaceType,
-} from '@elysia-ai/database'
+import { AgentSessionStatus, ApprovalStatus, EventSurface } from '@elysia-ai/database'
 import {
   type Context,
   createSecretRedactor,
@@ -23,8 +18,6 @@ import {
   EMPTY_TOKEN_USAGE_BUCKETS,
   type LlmToolDefinition,
 } from '../llm/types.ts'
-import type { McpHeaderResolver } from '../mcp/http-transport.ts'
-import { McpManager, type McpManagerConfigInput, type McpTransportFactory } from '../mcp/manager.ts'
 import type { McpManagerApi, McpProvider } from '../mcp/types.ts'
 import {
   type CompactionConfig,
@@ -34,28 +27,6 @@ import {
   createCompactionEngine,
   createLlmCompactionSummarizer,
 } from '../memory/compaction.ts'
-import {
-  createDreamConsolidator,
-  type DreamConfig,
-  type DreamConsolidator,
-} from '../memory/dream.ts'
-import {
-  createEventBackedCursorStore,
-  createLlmMemoryExtractor,
-  createMemoryExtractor,
-  type ExtractionConfig,
-  type ExtractionSessionContext,
-  type MemoryCandidateExtractorFn,
-  type MemoryExtractor,
-} from '../memory/extraction.ts'
-import {
-  createMemoryService,
-  formatScopedNamespaceId,
-  type MemoryNamespaceCoordinate,
-  MemoryScene,
-  type MemoryService,
-  type MemoryServiceConfig,
-} from '../memory/service.ts'
 import type {
   AgentContextContributor,
   DreamConsolidatorApi,
@@ -166,7 +137,6 @@ import {
   type AgentServiceApi,
   type AgentStepContext,
   type AgentThreadView,
-  type AgentTurnEndEvent,
   type CreateAgentSessionInput,
   InboxMode,
   type ListSessionEventsQuery,
@@ -188,14 +158,7 @@ const ABORT_EVENT_NAME = 'abort' as const
 const DATA_DIR_SEGMENT = 'data'
 const SPILLS_DIR_SEGMENT = 'spills'
 const EMPTY_LOADED_TEXT_SEPARATOR = '\n'
-const DIRECT_KEY_PREFIX = 'dm:'
-const DIRECT_KEY_SEGMENT = ':dm:'
-const GROUP_KEY_SEGMENT = ':group:'
-const CLI_PLATFORM_NAME = 'cli'
-const FUSION_TARGET_METADATA_KEY = 'fusionTarget'
-const FUSION_SCOPE_METADATA_KEY = 'fusionScope'
 const FUSION_ALLOWED_TOOLS_METADATA_KEY = 'fusionAllowedTools'
-const DEFAULT_DREAM_SWEEP_INTERVAL_MS = 6 * 60 * 60 * 1_000
 const DEFAULT_SPILL_CLEANUP_INTERVAL_MS = 6 * 60 * 60 * 1_000
 const MIN_MAINTENANCE_INTERVAL_MS = 10
 
@@ -247,28 +210,12 @@ export interface AgentServiceOptions {
   readonly compactionConfig?: Partial<CompactionConfig>
   /** Optional custom summarization callback overriding `ctx.llm.complete()` during compaction. */
   readonly compactionSummarizer?: CompactionSummarizerFn
-  /** Optional {@link MemoryService} recall budget overrides. */
-  readonly memoryConfig?: Partial<MemoryServiceConfig>
-  /** Optional {@link MemoryExtractor} debouncing and trust-boundary overrides. */
-  readonly extractionConfig?: Partial<ExtractionConfig>
-  /** Optional custom candidate extractor overriding `ctx.llm.complete()` during extraction. */
-  readonly memoryCandidateExtractor?: MemoryCandidateExtractorFn
-  /** Optional {@link DreamConsolidator} deduplication and pruning overrides. */
-  readonly dreamConfig?: Partial<DreamConfig>
-  /** Optional periodic interval (ms) for background `DreamConsolidator.runDream()` sweeps (defaults to 6h). */
-  readonly dreamSweepIntervalMs?: number
   /** Optional periodic interval (ms) for background `SpillStore.cleanupExpired()` sweeps (defaults to 6h). */
   readonly spillCleanupIntervalMs?: number
   /** Optional `SKILL.md` discovery, catalog token budget, and 428 gate overrides. */
   readonly skillsConfig?: Partial<SkillsConfig>
   /** Optional explicit ordered skill scan roots overriding `skillsConfig.roots`. */
   readonly skillRoots?: readonly (string | SkillRootDescriptor)[]
-  /** Optional MCP server declarations and reconnect/timeout settings. */
-  readonly mcpConfig?: Partial<McpManagerConfigInput>
-  /** Optional custom MCP transport factory overriding built-in `stdio`/HTTP transports. */
-  readonly mcpTransportFactory?: McpTransportFactory
-  /** Optional dynamic HTTP header resolver for Streamable HTTP MCP servers. */
-  readonly mcpResolveHeaders?: (serverId: string) => McpHeaderResolver | undefined
   /** Optional subagent concurrency, depth, step-budget, and profile-root overrides. */
   readonly subagentsConfig?: Partial<SubagentsConfig>
   /** Optional explicit ordered subagent Markdown profile scan roots overriding `subagentsConfig.profileRoots`. */
@@ -294,11 +241,7 @@ interface ActiveAgentRuntime {
   readonly spillStore: SpillStore
   readonly tokenMeter: TokenMeter
   readonly compaction: CompactionEngine
-  readonly memoryService: MemoryService
-  readonly memoryExtractor: MemoryExtractor
-  readonly dreamConsolidator: DreamConsolidator
   readonly skillRegistry: SkillRegistry
-  readonly mcpManager: McpManager
   readonly toolSearch: ToolSearch
   readonly pipeline: FiveGateToolPipeline
   readonly subagentManager: SubagentManager
@@ -319,7 +262,6 @@ interface SubagentSubsystemDeps {
 
 interface StartedSubsystemsHandle {
   readonly stopApprovalSweeper: Disposable
-  readonly stopTurnEndMemoryHook: Disposable
   readonly stopIdentityMergeHook: Disposable
   readonly stopMaintenanceTimers: Disposable
   readonly builtinToolDisposables: readonly Disposable[]
@@ -516,21 +458,6 @@ async function recordSkillLoadedAudit(
   }
 }
 
-function readNonEmptyString(value: unknown): string | null {
-  if (typeof value !== 'string') return null
-  const trimmed = value.trim()
-  return trimmed.length > 0 ? trimmed : null
-}
-
-function extractMetadataRecord(
-  metadata: Readonly<Record<string, unknown>> | undefined,
-  key: string,
-): Readonly<Record<string, unknown>> | null {
-  if (!metadata) return null
-  const candidate = metadata[key]
-  return isPlainRecord(candidate) ? candidate : null
-}
-
 function extractStringListMetadata(
   metadata: Readonly<Record<string, unknown>> | undefined,
   key: string,
@@ -541,94 +468,6 @@ function extractStringListMetadata(
     .filter((item): item is string => typeof item === 'string')
     .map((item) => item.trim())
     .filter((item) => item.length > 0)
-}
-
-function extractGuildIdFromMetadata(
-  metadata: Readonly<Record<string, unknown>> | undefined,
-): string | null {
-  const fusionTarget = extractMetadataRecord(metadata, FUSION_TARGET_METADATA_KEY)
-  const fusionScope = extractMetadataRecord(metadata, FUSION_SCOPE_METADATA_KEY)
-  return (
-    readNonEmptyString(fusionTarget?.guildId) ??
-    readNonEmptyString(fusionScope?.guildId) ??
-    readNonEmptyString(metadata?.guildId)
-  )
-}
-
-function resolveSessionMemoryScene(
-  session: AgentSessionRecord,
-  metadata: Readonly<Record<string, unknown>> | undefined,
-  guildId: string | null,
-): MemoryScene {
-  const fusionTarget = extractMetadataRecord(metadata, FUSION_TARGET_METADATA_KEY)
-  if (fusionTarget !== null && typeof fusionTarget.isDirect === 'boolean') {
-    return fusionTarget.isDirect
-      ? MemoryScene.DIRECT
-      : guildId !== null
-        ? MemoryScene.GROUP
-        : MemoryScene.CHANNEL
-  }
-  const explicitScene = metadata?.scene
-  if (
-    explicitScene === MemoryScene.DIRECT ||
-    explicitScene === MemoryScene.GROUP ||
-    explicitScene === MemoryScene.CHANNEL
-  ) {
-    return explicitScene
-  }
-  const isDirectConversationKey =
-    session.conversationKey.startsWith(DIRECT_KEY_PREFIX) ||
-    session.conversationKey.includes(DIRECT_KEY_SEGMENT) ||
-    (session.platform === CLI_PLATFORM_NAME && session.ownerUserId !== null)
-  if (isDirectConversationKey) return MemoryScene.DIRECT
-  return guildId !== null || session.conversationKey.includes(GROUP_KEY_SEGMENT)
-    ? MemoryScene.GROUP
-    : MemoryScene.CHANNEL
-}
-
-function buildExtractionContextFromSession(
-  session: AgentSessionRecord,
-  activeTurn: ActiveTurnEntry | undefined,
-): ExtractionSessionContext {
-  const metadata = activeTurn?.metadata
-  const guildId = extractGuildIdFromMetadata(metadata)
-  const scene = resolveSessionMemoryScene(session, metadata, guildId)
-  const userId =
-    readNonEmptyString(activeTurn?.principal.userId) ?? readNonEmptyString(session.ownerUserId)
-  return Object.freeze({
-    sessionId: session.id,
-    scene,
-    platform: session.platform,
-    guildId,
-    channelId: session.channelId,
-    userId,
-    isAdminSession: activeTurn?.principal.isAdmin === true,
-  })
-}
-
-function collectSessionMemoryNamespaces(
-  context: ExtractionSessionContext,
-): readonly MemoryNamespaceCoordinate[] {
-  const namespaces: MemoryNamespaceCoordinate[] = []
-  if (context.userId && context.userId.trim().length > 0) {
-    namespaces.push({ type: MemoryNamespaceType.USER, id: context.userId.trim() })
-  }
-  if (context.scene === MemoryScene.DIRECT) {
-    return namespaces
-  }
-  if (context.guildId && context.guildId.trim().length > 0) {
-    namespaces.push({
-      type: MemoryNamespaceType.GUILD,
-      id: formatScopedNamespaceId(context.platform, context.guildId),
-    })
-  }
-  if (context.channelId && context.channelId.trim().length > 0) {
-    namespaces.push({
-      type: MemoryNamespaceType.CHANNEL,
-      id: formatScopedNamespaceId(context.platform, context.channelId),
-    })
-  }
-  return namespaces
 }
 
 function extractSpillIdsFromEvents(events: readonly AgentEventRecord[], target: Set<string>): void {
@@ -752,19 +591,19 @@ export class AgentService extends Service implements AgentServiceApi {
     return this.requireActiveRuntime().compaction
   }
 
-  /** Four-dimensional layered long-term memory provider (`@elysia-ai/plugin-memory`). */
-  get memory(): MemoryServiceApi {
-    return this.attachedMemoryBundle?.memory ?? this.requireActiveRuntime().memoryService
+  /** Attached long-term memory provider (`null` when `@elysia-ai/plugin-memory` is not loaded). */
+  get memory(): MemoryServiceApi | null {
+    return this.attachedMemoryBundle?.memory ?? null
   }
 
-  /** Post-turn coalescing background memory extractor with per-session cursors. */
-  get memoryExtractor(): MemoryExtractorApi {
-    return this.attachedMemoryBundle?.extractor ?? this.requireActiveRuntime().memoryExtractor
+  /** Attached post-turn memory extractor (`null` when unavailable). */
+  get memoryExtractor(): MemoryExtractorApi | null {
+    return this.attachedMemoryBundle?.extractor ?? null
   }
 
-  /** Periodic per-namespace Dream memory consolidator and date normalizer. */
-  get dream(): DreamConsolidatorApi {
-    return this.attachedMemoryBundle?.dream ?? this.requireActiveRuntime().dreamConsolidator
+  /** Attached periodic Dream consolidator (`null` when unavailable). */
+  get dream(): DreamConsolidatorApi | null {
+    return this.attachedMemoryBundle?.dream ?? null
   }
 
   /** Multi-root `SKILL.md` discovery registry and safe body loader. */
@@ -772,9 +611,9 @@ export class AgentService extends Service implements AgentServiceApi {
     return this.requireActiveRuntime().skillRegistry
   }
 
-  /** Multi-server MCP lifecycle coordinator with two-phase generational atomic swaps. */
-  get mcp(): McpManagerApi {
-    return this.attachedMcpProvider ?? this.requireActiveRuntime().mcpManager
+  /** Attached MCP lifecycle coordinator (`null` when `@elysia-ai/plugin-mcp` is not loaded). */
+  get mcp(): McpManagerApi | null {
+    return this.attachedMcpProvider
   }
 
   /**
@@ -1373,14 +1212,14 @@ export class AgentService extends Service implements AgentServiceApi {
       logger,
       now: this.now,
     })
-    const memory = this.createMemorySubsystems(appender, logger)
+    const contextSubsystems = this.createContextSubsystems(appender, logger)
     const parsedSkills = SkillsConfigSchema.parse(this.options.skillsConfig ?? {})
     const checkSkillGate = parsedSkills.enforceSkillGate428
       ? checkLoadedSkillsAgainstGate
       : undefined
-    const toolsAndMcp = this.createToolsAndMcpSubsystems(
+    const tools = this.createToolsSubsystems(
       appender,
-      memory.spillStore,
+      contextSubsystems.spillStore,
       parsedSkills,
       checkSkillGate,
       logger,
@@ -1388,30 +1227,22 @@ export class AgentService extends Service implements AgentServiceApi {
     const subagentManager = this.createSubagentSubsystem({
       appender,
       inbox,
-      spillStore: memory.spillStore,
-      tokenMeter: memory.tokenMeter,
-      compaction: memory.compaction,
-      approvalBroker: toolsAndMcp.approvalBroker,
-      skillRegistry: toolsAndMcp.skillRegistry,
-      toolSearch: toolsAndMcp.toolSearch,
+      spillStore: contextSubsystems.spillStore,
+      tokenMeter: contextSubsystems.tokenMeter,
+      compaction: contextSubsystems.compaction,
+      approvalBroker: tools.approvalBroker,
+      skillRegistry: tools.skillRegistry,
+      toolSearch: tools.toolSearch,
       checkSkillGate,
       logger,
     })
-    return { appender, inbox, ...memory, ...toolsAndMcp, subagentManager }
+    return { appender, inbox, ...contextSubsystems, ...tools, subagentManager }
   }
 
-  private createMemorySubsystems(
+  private createContextSubsystems(
     appender: EventAppender,
     logger: ReturnType<Context['logger']>,
-  ): Pick<
-    ActiveAgentRuntime,
-    | 'spillStore'
-    | 'tokenMeter'
-    | 'compaction'
-    | 'memoryService'
-    | 'memoryExtractor'
-    | 'dreamConsolidator'
-  > {
+  ): Pick<ActiveAgentRuntime, 'spillStore' | 'tokenMeter' | 'compaction'> {
     const spillStore = createSpillStore({
       rootDir: resolveDefaultSpillDir(this.options.workspaceRoot, this.options.spillDir),
       thresholdBytes: this.options.spillConfig?.spillThresholdBytes,
@@ -1421,29 +1252,7 @@ export class AgentService extends Service implements AgentServiceApi {
       now: this.now,
     })
     const { tokenMeter, compaction } = this.createCompactionSubsystem(appender, logger)
-    const memoryService = createMemoryService({
-      db: this.serviceCtx.db,
-      config: this.options.memoryConfig,
-      now: this.now,
-    })
-    const extractCandidates: MemoryCandidateExtractorFn =
-      this.options.memoryCandidateExtractor ??
-      ((input) =>
-        createLlmMemoryExtractor(this.serviceCtx.llm, this.readLoopConfig().defaultModel)(input))
-    const memoryExtractor = createMemoryExtractor({
-      appender,
-      memoryService,
-      extractCandidates,
-      cursorStore: createEventBackedCursorStore(appender, { db: this.serviceCtx.db }),
-      config: this.options.extractionConfig,
-      logger,
-    })
-    const dreamConsolidator = createDreamConsolidator({
-      db: this.serviceCtx.db,
-      config: this.options.dreamConfig,
-      now: this.now,
-    })
-    return { spillStore, tokenMeter, compaction, memoryService, memoryExtractor, dreamConsolidator }
+    return { spillStore, tokenMeter, compaction }
   }
 
   private createCompactionSubsystem(
@@ -1470,16 +1279,13 @@ export class AgentService extends Service implements AgentServiceApi {
     return { tokenMeter, compaction }
   }
 
-  private createToolsAndMcpSubsystems(
+  private createToolsSubsystems(
     appender: EventAppender,
     spillStore: SpillStore,
     parsedSkills: SkillsConfig,
     checkSkillGate: SkillGateValidator | undefined,
     logger: ReturnType<Context['logger']>,
-  ): Pick<
-    ActiveAgentRuntime,
-    'approvalBroker' | 'skillRegistry' | 'mcpManager' | 'toolSearch' | 'pipeline'
-  > {
+  ): Pick<ActiveAgentRuntime, 'approvalBroker' | 'skillRegistry' | 'toolSearch' | 'pipeline'> {
     const loopConfig = this.readLoopConfig()
     const globalAgent = this.serviceCtx.config.getSnapshot().data.agent
     const approvalBroker = createApprovalBroker({
@@ -1500,7 +1306,6 @@ export class AgentService extends Service implements AgentServiceApi {
       indexTokenBudget: parsedSkills.indexTokenBudget,
       logger,
     })
-    const mcpManager = this.createMcpSubsystem(logger)
     const toolSearch = createToolSearch({
       registry: this.toolRegistry,
       ...this.options.toolSearch,
@@ -1521,7 +1326,7 @@ export class AgentService extends Service implements AgentServiceApi {
     approvalBroker.setDefaultEditedArgsValidator((request) =>
       this.validateStandaloneEditedArgs(appender, pipeline, request),
     )
-    return { approvalBroker, skillRegistry, mcpManager, toolSearch, pipeline }
+    return { approvalBroker, skillRegistry, toolSearch, pipeline }
   }
 
   private createSubagentSubsystem(deps: SubagentSubsystemDeps): SubagentManager {
@@ -1596,28 +1401,12 @@ export class AgentService extends Service implements AgentServiceApi {
     return visibleToolNames.filter((toolName) => fusionAllowedSet.has(toolName))
   }
 
-  private createMcpSubsystem(logger: ReturnType<Context['logger']>): McpManager {
-    return new McpManager({
-      config: {
-        servers: this.options.mcpConfig?.servers ?? [],
-        callTimeoutMs: this.options.mcpConfig?.callTimeoutMs,
-        maxReconnectAttempts: this.options.mcpConfig?.maxReconnectAttempts,
-      },
-      toolRegistry: this.toolRegistry,
-      logger,
-      transportFactory: this.options.mcpTransportFactory,
-      resolveHeaders: this.options.mcpResolveHeaders,
-      isInActiveTurn: () => this.activeTurnsBySession.size > 0,
-    })
-  }
-
   private async startRuntimeSubsystems(
     runtime: ActiveAgentRuntime,
   ): Promise<StartedSubsystemsHandle> {
     const logger = this.serviceCtx.logger(AGENT_LOGGER_SCOPE)
     await runtime.skillRegistry.reload()
     await runtime.subagentManager.reloadProfiles()
-    await runtime.mcpManager.start()
 
     const builtinToolDisposables: Disposable[] = [
       this.toolRegistry.register(runtime.toolSearch.createToolEntry(), this.serviceCtx, {
@@ -1641,7 +1430,7 @@ export class AgentService extends Service implements AgentServiceApi {
       }
     }
     const stopApprovalSweeper = runtime.approvalBroker.startExpirySweeper()
-    const maintenance = this.startMemoryAndSpillMaintenance(runtime, logger)
+    const stopMaintenanceTimers = this.startSpillMaintenance(runtime, logger)
     const stopIdentityMergeHook = this.serviceCtx.on('identity/users-merged', (event) =>
       this.handleIdentityUsersMerged(event),
     )
@@ -1654,12 +1443,11 @@ export class AgentService extends Service implements AgentServiceApi {
     )
     return {
       stopApprovalSweeper,
-      stopTurnEndMemoryHook: maintenance.stopTurnEndMemoryHook,
       stopIdentityMergeHook: () => {
         stopContextContributorsHook()
         stopIdentityMergeHook()
       },
-      stopMaintenanceTimers: maintenance.stopMaintenanceTimers,
+      stopMaintenanceTimers,
       builtinToolDisposables: Object.freeze(builtinToolDisposables),
     }
   }
@@ -1700,7 +1488,6 @@ export class AgentService extends Service implements AgentServiceApi {
     if (event.mergedPairs.length === 0) return
     const now = this.now()
     let migratedSessions = 0
-    let migratedMemories = 0
 
     await this.serviceCtx.db.transaction(async (trx) => {
       for (const pair of event.mergedPairs) {
@@ -1711,84 +1498,50 @@ export class AgentService extends Service implements AgentServiceApi {
           .where('owner_user_id', '=', pair.fromUserId)
           .executeTakeFirst()
         migratedSessions += Number(sessionUpdate.numUpdatedRows)
-
-        const memoryUpdate = await trx
-          .updateTable('agent_memories')
-          .set({ namespace_id: pair.toUserId, updated_at: now })
-          .where('namespace_type', '=', MemoryNamespaceType.USER)
-          .where('namespace_id', '=', pair.fromUserId)
-          .executeTakeFirst()
-        migratedMemories += Number(memoryUpdate.numUpdatedRows)
       }
     })
 
-    if (migratedSessions > 0 || migratedMemories > 0) {
+    if (migratedSessions > 0) {
       this.serviceCtx.logger(AGENT_LOGGER_SCOPE).info(
         {
           fromPlatform: event.fromPlatform,
           toPlatform: event.toPlatform,
           pairCount: event.mergedPairs.length,
           migratedSessions,
-          migratedMemories,
         },
-        'rebound agent sessions and user memories after identity merge',
+        'rebound agent sessions after identity merge',
       )
     }
   }
 
   private async stopRuntimeSubsystems(
-    runtime: ActiveAgentRuntime,
+    _runtime: ActiveAgentRuntime,
     started: StartedSubsystemsHandle,
   ): Promise<void> {
     started.stopIdentityMergeHook()
-    started.stopTurnEndMemoryHook()
     started.stopMaintenanceTimers()
     started.stopApprovalSweeper()
     for (const disposeTool of [...started.builtinToolDisposables].reverse()) {
       disposeTool()
     }
     const graceMs = this.readLoopConfig().shutdownGraceMs
-    await runtime.mcpManager.shutdownAll({ graceMs })
-    await runtime.memoryExtractor.abortAndDrain(graceMs)
     await waitWithGraceTimeout([...this.activeMaintenanceTasks], graceMs)
     await this.options.sandboxBackend?.killAllActiveProcesses?.(graceMs)
   }
 
-  private startMemoryAndSpillMaintenance(
+  private startSpillMaintenance(
     runtime: ActiveAgentRuntime,
     logger: ReturnType<Context['logger']>,
-  ): {
-    readonly stopTurnEndMemoryHook: Disposable
-    readonly stopMaintenanceTimers: Disposable
-  } {
-    const stopTurnEndMemoryHook = this.serviceCtx.on(AgentEventName.TURN_END, (event) =>
-      this.handleCompletedTurnMemoryMaintenance(runtime, event, logger),
-    )
-    const dreamIntervalMs = normalizeMaintenanceIntervalMs(
-      this.options.dreamSweepIntervalMs,
-      DEFAULT_DREAM_SWEEP_INTERVAL_MS,
-    )
+  ): Disposable {
     const spillIntervalMs = normalizeMaintenanceIntervalMs(
       this.options.spillCleanupIntervalMs,
       DEFAULT_SPILL_CLEANUP_INTERVAL_MS,
     )
-    const stopDreamTimer = startUnrefIntervalTask(
-      dreamIntervalMs,
-      () => this.runScheduledDreamSweep(runtime, logger),
-      (task) => this.trackMaintenanceTask(task),
-    )
-    const stopSpillTimer = startUnrefIntervalTask(
+    return startUnrefIntervalTask(
       spillIntervalMs,
       () => this.runScheduledSpillCleanup(runtime, logger),
       (task) => this.trackMaintenanceTask(task),
     )
-    return {
-      stopTurnEndMemoryHook,
-      stopMaintenanceTimers: () => {
-        stopDreamTimer()
-        stopSpillTimer()
-      },
-    }
   }
 
   private trackMaintenanceTask(task: Promise<void>): void {
@@ -1796,70 +1549,6 @@ export class AgentService extends Service implements AgentServiceApi {
       this.activeMaintenanceTasks.delete(tracked)
     })
     this.activeMaintenanceTasks.add(tracked)
-  }
-
-  private async handleCompletedTurnMemoryMaintenance(
-    runtime: ActiveAgentRuntime,
-    event: AgentTurnEndEvent,
-    logger: ReturnType<Context['logger']>,
-  ): Promise<void> {
-    if (
-      event.outcome.finalPhase !== TurnPhase.COMPLETED ||
-      this.activeRuntime !== runtime ||
-      runtime.appender.isClosed ||
-      runtime.memoryExtractor.isClosed
-    ) {
-      return
-    }
-    const activeTurn = this.activeTurnsById.get(event.turnId)
-    try {
-      const session = await runtime.appender.getSession(event.sessionId)
-      if (!session || session.parentSessionId !== null || runtime.memoryExtractor.isClosed) {
-        return
-      }
-      const extractionCtx = buildExtractionContextFromSession(session, activeTurn)
-      runtime.memoryExtractor.schedule(extractionCtx)
-      await this.runDreamCheckForSession(runtime, extractionCtx, logger)
-    } catch (error: unknown) {
-      logger.warn(
-        { err: error, sessionId: event.sessionId, turnId: event.turnId },
-        'post-turn memory extraction or dream trigger check failed',
-      )
-    }
-  }
-
-  private async runDreamCheckForSession(
-    runtime: ActiveAgentRuntime,
-    context: ExtractionSessionContext,
-    logger: ReturnType<Context['logger']>,
-  ): Promise<void> {
-    for (const namespace of collectSessionMemoryNamespaces(context)) {
-      if (this.activeRuntime !== runtime || runtime.appender.isClosed) return
-      const shouldTrigger = await runtime.dreamConsolidator.shouldTriggerForNamespace(namespace)
-      if (!shouldTrigger) continue
-      const task = runtime.dreamConsolidator.runForNamespace(namespace).then(
-        () => undefined,
-        (error: unknown) => {
-          logger.warn(
-            { err: error, namespaceType: namespace.type, namespaceId: namespace.id },
-            'post-turn dream consolidation failed',
-          )
-        },
-      )
-      this.trackMaintenanceTask(task)
-    }
-  }
-
-  private async runScheduledDreamSweep(
-    runtime: ActiveAgentRuntime,
-    logger: ReturnType<Context['logger']>,
-  ): Promise<void> {
-    if (this.activeRuntime !== runtime || runtime.appender.isClosed) return
-    try {
-      await runtime.dreamConsolidator.runDream()
-    } catch (error: unknown) {
-      logger.warn({ err: error }, 'periodic dream consolidation sweep failed')
-    }
   }
 
   private async runScheduledSpillCleanup(
@@ -2150,8 +1839,8 @@ export class AgentService extends Service implements AgentServiceApi {
     void machine.run().then(async (outcome) => {
       this.activeTurnsBySession.delete(params.session.id)
       this.activeTurnsById.delete(params.turnId)
-      if (this.activeTurnsBySession.size === 0 && this.activeRuntime !== null) {
-        await this.activeRuntime.mcpManager.notifyTurnBoundary().catch(() => {})
+      if (this.activeTurnsBySession.size === 0 && this.attachedMcpProvider !== null) {
+        await this.attachedMcpProvider.notifyTurnBoundary().catch(() => {})
       }
       resolveDone(outcome)
       params.waiter?.resolve(outcome)
@@ -2229,7 +1918,7 @@ export class AgentService extends Service implements AgentServiceApi {
       compaction: runtime.compaction,
       tokenMeter: runtime.tokenMeter,
       skillRegistry: runtime.skillRegistry,
-      mcpManager: runtime.mcpManager,
+      mcpManager: this.attachedMcpProvider ?? undefined,
       defaultContextWindow: this.options.defaultContextWindow,
       sessionId: params.session.id,
       turnId: params.turnId,

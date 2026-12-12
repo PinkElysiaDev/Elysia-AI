@@ -140,7 +140,6 @@ const AGENT_LOOP_POS_INT_KEYS = [
 ] as const
 const AGENT_DIRECT_SUBCONFIG_ALIASES: readonly (readonly [string, string])[] = [
   ['skillsConfig', 'skills'],
-  ['mcpConfig', 'mcp'],
 ]
 
 /**
@@ -946,48 +945,6 @@ function buildCompactionSubconfig(
   return nonEmptyRecordOrUndefined(mapped)
 }
 
-function buildMemorySubconfig(
-  agentRecord: Readonly<Record<string, unknown>> | undefined,
-): Readonly<Record<string, unknown>> | undefined {
-  const rawMemory =
-    readNestedRecord(agentRecord, 'memoryConfig') ?? readNestedRecord(agentRecord, 'memory')
-  if (rawMemory === undefined) return undefined
-  const mapped: Record<string, unknown> = {}
-  setDefinedProperty(mapped, 'recallMaxItems', readOptionalPositiveInt(rawMemory, 'recallMaxItems'))
-  setDefinedProperty(
-    mapped,
-    'recallTokenBudget',
-    readOptionalPositiveInt(rawMemory, 'recallTokenBudget'),
-  )
-  return nonEmptyRecordOrUndefined(mapped)
-}
-
-function buildExtractionSubconfig(
-  agentRecord: Readonly<Record<string, unknown>> | undefined,
-): Readonly<Record<string, unknown>> | undefined {
-  const explicit =
-    readNestedRecord(agentRecord, 'extractionConfig') ?? readNestedRecord(agentRecord, 'extraction')
-  if (explicit !== undefined) return explicit
-  const coalesceMs = readOptionalPositiveInt(
-    readNestedRecord(agentRecord, 'memory'),
-    'extractionCoalesceMs',
-  )
-  return coalesceMs !== undefined ? { coalesceMs } : undefined
-}
-
-function buildDreamSubconfig(
-  agentRecord: Readonly<Record<string, unknown>> | undefined,
-): Readonly<Record<string, unknown>> | undefined {
-  const explicit =
-    readNestedRecord(agentRecord, 'dreamConfig') ?? readNestedRecord(agentRecord, 'dream')
-  if (explicit !== undefined) return explicit
-  const dreamTriggerCount = readOptionalPositiveInt(
-    readNestedRecord(agentRecord, 'memory'),
-    'dreamTriggerCount',
-  )
-  return dreamTriggerCount !== undefined ? { dreamTriggerCount } : undefined
-}
-
 function buildSubagentsSubconfig(
   agentRecord: Readonly<Record<string, unknown>> | undefined,
 ): Readonly<Record<string, unknown>> | undefined {
@@ -1025,9 +982,6 @@ function assignOptionalAgentSubconfigs(
 ): void {
   setDefinedProperty(target, 'spillConfig', buildSpillSubconfig(agentRecord))
   setDefinedProperty(target, 'compactionConfig', buildCompactionSubconfig(agentRecord))
-  setDefinedProperty(target, 'memoryConfig', buildMemorySubconfig(agentRecord))
-  setDefinedProperty(target, 'extractionConfig', buildExtractionSubconfig(agentRecord))
-  setDefinedProperty(target, 'dreamConfig', buildDreamSubconfig(agentRecord))
   setDefinedProperty(target, 'subagentsConfig', buildSubagentsSubconfig(agentRecord))
   for (const [optionKey, shortKey] of AGENT_DIRECT_SUBCONFIG_ALIASES) {
     setDefinedProperty(

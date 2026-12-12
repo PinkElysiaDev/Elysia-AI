@@ -53,6 +53,8 @@ import {
   ShutdownReason,
   type ShutdownReport,
 } from '@elysia-ai/kernel'
+import { createMcpPlugin } from '@elysia-ai/plugin-mcp'
+import { createMemoryPlugin } from '@elysia-ai/plugin-memory'
 import {
   type ChannelTarget,
   ElementType,
@@ -247,6 +249,10 @@ async function mountM4BusinessCore(
     {
       plugin: AgentService as KernelPlugin<Record<string, unknown>>,
       config: { workspaceRoot: rootDir, ...agentOptions } as Record<string, unknown>,
+    },
+    {
+      plugin: createMemoryPlugin() as unknown as KernelPlugin<Record<string, unknown>>,
+      config: {},
     },
     {
       plugin: BotAgentFusionService as KernelPlugin<Record<string, unknown>>,
@@ -874,7 +880,9 @@ describe('M4 Agent x Bot Fusion End-to-End Integration', () => {
     })
 
     // Seed private user memory, explicit public user memory, and guild memory.
-    await stack.agent.memory.upsert({
+    const memory = stack.agent.memory
+    if (memory === null) throw new Error('Expected plugin-memory to attach ctx.agent.memory')
+    await memory.upsert({
       namespaceType: MemoryNamespaceType.USER,
       namespaceId: alice.userId,
       category: MemoryCategory.FACT,
@@ -882,7 +890,7 @@ describe('M4 Agent x Bot Fusion End-to-End Integration', () => {
       content: 'Alice secret address is 42 Private Vault Lane',
       visibility: MemoryVisibility.PRIVATE,
     })
-    await stack.agent.memory.upsert({
+    await memory.upsert({
       namespaceType: MemoryNamespaceType.USER,
       namespaceId: alice.userId,
       category: MemoryCategory.PREFERENCE,
@@ -890,7 +898,7 @@ describe('M4 Agent x Bot Fusion End-to-End Integration', () => {
       content: 'Alice prefers strict TypeScript with zero enum',
       visibility: MemoryVisibility.PUBLIC,
     })
-    await stack.agent.memory.upsert({
+    await memory.upsert({
       namespaceType: MemoryNamespaceType.GUILD,
       namespaceId: `${MOCK_PLATFORM}:g-mem`,
       category: MemoryCategory.RULE,
@@ -1121,16 +1129,18 @@ describe('M4 Agent x Bot Fusion End-to-End Integration', () => {
       ],
     })
 
-    const stack = await bootM4Stack({
-      mockLlm,
-      agentOptions: {
-        mcpConfig: { servers: [mcpServerConfig] },
-        mcpTransportFactory: () => transport,
-      },
-    })
+    const stack = await bootM4Stack({ mockLlm })
+    await stack.kernel.mountRootChild(
+      RootChildGroup.BUSINESS,
+      createMcpPlugin({ transportFactory: () => transport }) as unknown as KernelPlugin<
+        Record<string, unknown>
+      >,
+      { servers: [mcpServerConfig] },
+    )
+    const mcp = stack.agent.mcp
+    if (mcp === null) throw new Error('Expected plugin-mcp to attach ctx.agent.mcp')
 
-    const getDocsStatus = () =>
-      stack.agent.mcp.listServers().find((server) => server.id === 'docs-mcp')
+    const getDocsStatus = () => mcp.listServers().find((server) => server.id === 'docs-mcp')
 
     // 1) Gen 1 mounted cleanly on startup.
     const statusGen1 = getDocsStatus()
@@ -1141,7 +1151,7 @@ describe('M4 Agent x Bot Fusion End-to-End Integration', () => {
 
     // 2) Invalid Gen 2 rolls back cleanly leaving Gen 1 intact.
     transport.descriptors = buildDocsMcpInvalidGen2Descriptors()
-    const failedSwap = await stack.agent.mcp.reloadServer('docs-mcp')
+    const failedSwap = await mcp.reloadServer('docs-mcp')
     expect(failedSwap.ok).toBe(false)
     expect(getDocsStatus()?.generation).toBe(EXPECTED_GEN_1)
     expect(stack.agent.listTools().some((tool) => tool.name === 'mcp__docs-mcp__search_docs')).toBe(
@@ -1180,7 +1190,7 @@ describe('M4 Agent x Bot Fusion End-to-End Integration', () => {
     transport.descriptors = buildDocsMcpValidGen2Descriptors()
     transport.emitToolsListChanged()
     await waitForCondition(
-      () => stack.agent.mcp.hasPendingSwap('docs-mcp'),
+      () => mcp.hasPendingSwap?.('docs-mcp') === true,
       'MCP swap queued as pending mid-turn',
     )
     expect(getDocsStatus()?.generation).toBe(EXPECTED_GEN_1)
@@ -1195,8 +1205,7 @@ describe('M4 Agent x Bot Fusion End-to-End Integration', () => {
 
     await waitForCondition(
       () =>
-        getDocsStatus()?.generation === EXPECTED_GEN_2 &&
-        !stack.agent.mcp.hasPendingSwap('docs-mcp'),
+        getDocsStatus()?.generation === EXPECTED_GEN_2 && mcp.hasPendingSwap?.('docs-mcp') !== true,
       'MCP Gen 2 committed at turn boundary',
     )
     expect(

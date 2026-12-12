@@ -15,7 +15,6 @@ import {
   type ApprovalRequestEvent,
   ContentBlockType,
   FinishReason,
-  MEMORY_EXTRACTION_CURSOR_EVENT_TYPE,
   SUBAGENT_CANCEL_CAPABILITY,
   SUBAGENT_FORK_CAPABILITY,
   SUBAGENT_SPAWN_CAPABILITY,
@@ -27,12 +26,7 @@ import {
   TurnPhase,
 } from '@elysia-ai/agent'
 import { startWorkerBootstrap, type WorkerRuntimeHandle } from '@elysia-ai/cli'
-import {
-  AgentSessionStatus,
-  ApprovalStatus,
-  EventSurface,
-  MemoryNamespaceType,
-} from '@elysia-ai/database'
+import { AgentSessionStatus, ApprovalStatus, MemoryNamespaceType } from '@elysia-ai/database'
 import {
   type KernelHandle,
   LogLevel,
@@ -52,6 +46,7 @@ import {
   LIVE2D_MANAGE_CAPABILITY,
   LIVE2D_READ_CAPABILITY,
 } from '@elysia-ai/plugin-live2d'
+import { asMemoryDb, createMemoryPlugin } from '@elysia-ai/plugin-memory'
 import {
   Bot,
   type BotCapabilities,
@@ -700,6 +695,7 @@ describe('Production Assembly End-to-End Verification Suite', () => {
       mockLlm: buildToolsCoreScenarioLlm(),
       mountExtraBusiness: async (kernel) => {
         await Promise.resolve(kernel.mountRootChild(RootChildGroup.BUSINESS, toolsCorePlugin))
+        await Promise.resolve(kernel.mountRootChild(RootChildGroup.BUSINESS, createMemoryPlugin()))
       },
     })
     assertAllCoreBusinessServicesMounted(worker.runtime)
@@ -817,14 +813,22 @@ describe('Production Assembly End-to-End Verification Suite', () => {
     expect(recoveredResult?.payload.isError).toBe(false)
   })
 
-  it('automatically schedules MemoryExtractor on COMPLETED turn and persists memory.extraction_cursor', async () => {
+  it('automatically schedules MemoryExtractor on COMPLETED turn and persists memory__extraction_cursors via plugin-memory', async () => {
     const workspace = await createProductionWorkspace({
       extractionCoalesceMs: EXTRACTION_COALESCE_MS,
     })
     const worker = await bootProductionWorker(workspace, {
       mockLlm: buildMemoryExtractionScenarioLlm(),
     })
+    await worker.runtime.kernel.mountRootChild(RootChildGroup.BUSINESS, createMemoryPlugin(), {
+      extraction: { coalesceMs: EXTRACTION_COALESCE_MS },
+    })
     const agent = requireAgentService(worker.runtime)
+    const memory = agent.memory
+    const extractor = agent.memoryExtractor
+    if (memory === null || extractor === null) {
+      throw new Error('Expected plugin-memory to attach memory & extractor onto ctx.agent')
+    }
     const member = await createMemberIdentity(worker.runtime, 'u-memory-1', 'Memory Tester')
 
     const { sessionId, turnHandle } = await runSessionTurn(agent, {
@@ -838,20 +842,17 @@ describe('Production Assembly End-to-End Verification Suite', () => {
     })
     expect((await turnHandle.done).finalPhase).toBe(TurnPhase.COMPLETED)
     await waitForCondition(
-      async () =>
-        (await agent.listEvents(sessionId)).items.some(
-          (e) => e.type === MEMORY_EXTRACTION_CURSOR_EVENT_TYPE,
-        ),
-      'persisted memory.extraction_cursor event',
+      async () => (await extractor.getCursor(sessionId)) > 0,
+      'persisted memory__extraction_cursors row',
     )
 
-    const cursorEvent = (await agent.listEvents(sessionId)).items.find(
-      (evt) => evt.type === MEMORY_EXTRACTION_CURSOR_EVENT_TYPE,
-    )
-    expect(cursorEvent?.surface).toBe(EventSurface.EPHEMERAL)
-    expect(cursorEvent?.ignorable).toBe(1)
-    expect(Number(cursorEvent?.payload.lastExtractedSeq ?? 0)).toBeGreaterThan(0)
-    const saved = await agent.memory.list({
+    const cursorRow = await asMemoryDb(worker.runtime.kernel.root.db.kysely)
+      .selectFrom('memory__extraction_cursors')
+      .selectAll()
+      .where('session_id', '=', sessionId)
+      .executeTakeFirst()
+    expect(Number(cursorRow?.last_extracted_seq ?? 0)).toBeGreaterThan(0)
+    const saved = await memory.list({
       namespaceType: MemoryNamespaceType.USER,
       namespaceId: member.id,
       allowPrivate: true,

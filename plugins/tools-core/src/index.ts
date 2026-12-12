@@ -423,18 +423,20 @@ function createPermissionsCapabilitiesAddon(
   })
 }
 
-function registerOptionalMemoryTools(
-  ctx: Context,
-  config: ToolsCoreConfig,
-  runtimeOptions?: ToolsCoreRuntimeOptions,
-): readonly PermissionsCapabilitySpec[] {
-  if (!config.memory.isEnabled) return []
-  const memoryService = runtimeOptions?.memoryService ?? readAgentMemoryFacade(ctx.agent)
-  if (memoryService === null) return []
+const MEMORY_TOOL_CAPABILITY_SPECS: readonly PermissionsCapabilitySpec[] = Object.freeze([
+  MEMORY_RECALL_CAPABILITY_SPEC,
+  MEMORY_SAVE_CAPABILITY_SPEC,
+])
 
+function registerMemoryToolsOnContext(
+  ownerCtx: Context,
+  config: ToolsCoreConfig,
+  memoryService: MemoryToolServiceFacade,
+  runtimeOptions?: ToolsCoreRuntimeOptions,
+): Disposable {
   const resolveSessionScope =
-    runtimeOptions?.resolveSessionScope ?? createAgentSessionScopeResolver(ctx.agent)
-  ctx.agent.registerTool(
+    runtimeOptions?.resolveSessionScope ?? createAgentSessionScopeResolver(ownerCtx.agent)
+  const disposeRecall = ownerCtx.agent.registerTool(
     createMemoryRecallTool({
       memoryService,
       resolveSessionScope,
@@ -442,8 +444,46 @@ function registerOptionalMemoryTools(
       defaultMaxTokens: config.memory.defaultMaxTokens,
     }),
   )
-  ctx.agent.registerTool(createMemorySaveTool({ memoryService, resolveSessionScope }))
-  return [MEMORY_RECALL_CAPABILITY_SPEC, MEMORY_SAVE_CAPABILITY_SPEC]
+  const disposeSave = ownerCtx.agent.registerTool(
+    createMemorySaveTool({ memoryService, resolveSessionScope }),
+  )
+  return () => {
+    disposeSave()
+    disposeRecall()
+  }
+}
+
+function registerOptionalMemoryTools(
+  ctx: Context,
+  config: ToolsCoreConfig,
+  runtimeOptions?: ToolsCoreRuntimeOptions,
+): readonly PermissionsCapabilitySpec[] {
+  if (!config.memory.isEnabled) return []
+  const immediateMemory = runtimeOptions?.memoryService ?? readAgentMemoryFacade(ctx.agent)
+  if (immediateMemory !== null) {
+    registerMemoryToolsOnContext(ctx, config, immediateMemory, runtimeOptions)
+    return MEMORY_TOOL_CAPABILITY_SPECS
+  }
+
+  // Defer memory tool registration until optional `@elysia-ai/plugin-memory` mounts `ctx.memory`.
+  ctx.plugin(
+    definePlugin({
+      name: 'tools-core:memory-addon',
+      inject: ['agent', 'memory'] as const,
+      apply(subCtx: Context): void {
+        const attached = readAgentMemoryFacade(subCtx.agent)
+        if (attached === null) return
+        // Register through parent `tools-core` context so ToolRegistry's reserved `core.*` check
+        // preserves Red Line 5, while binding disposal to `subCtx.effect` for plugin-memory unloads.
+        subCtx.effect(
+          () => registerMemoryToolsOnContext(ctx, config, attached, runtimeOptions),
+          'tools-core:memory-tools',
+        )
+        subCtx.plugin(createPermissionsCapabilitiesAddon(MEMORY_TOOL_CAPABILITY_SPECS))
+      },
+    }),
+  )
+  return []
 }
 
 function registerOptionalSpillTool(

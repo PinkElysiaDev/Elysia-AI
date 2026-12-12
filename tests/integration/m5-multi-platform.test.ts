@@ -57,6 +57,7 @@ import {
   ShutdownReason,
   type UserId,
 } from '@elysia-ai/kernel'
+import { createMemoryPlugin } from '@elysia-ai/plugin-memory'
 import {
   Bot,
   type BotCapabilities,
@@ -490,6 +491,10 @@ async function mountM5BusinessServices(
       {
         plugin: AgentService as KernelPlugin<Record<string, unknown>>,
         config: { workspaceRoot: rootDir },
+      },
+      {
+        plugin: createMemoryPlugin() as unknown as KernelPlugin<Record<string, unknown>>,
+        config: {},
       },
       {
         plugin: BotAgentFusionService as KernelPlugin<Record<string, unknown>>,
@@ -1437,7 +1442,9 @@ async function verifyCrossPlatformMemoryRecall(
   mockLlm: MockLlmHandle,
   unifiedUserId: string,
 ): Promise<void> {
-  await ctx.agent.memory.upsert({
+  const memory = ctx.agent.memory
+  if (memory === null) throw new Error('Expected plugin-memory to attach ctx.agent.memory')
+  await memory.upsert({
     namespaceType: MemoryNamespaceType.USER,
     namespaceId: unifiedUserId,
     category: MemoryCategory.PREFERENCE,
@@ -1445,7 +1452,7 @@ async function verifyCrossPlatformMemoryRecall(
     content: 'Alice always drinks iced matcha latte',
     visibility: MemoryVisibility.PUBLIC,
   })
-  await ctx.agent.memory.upsert({
+  await memory.upsert({
     namespaceType: MemoryNamespaceType.USER,
     namespaceId: unifiedUserId,
     category: MemoryCategory.FACT,

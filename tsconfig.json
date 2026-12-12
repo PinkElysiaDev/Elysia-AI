@@ -26,6 +26,8 @@
     { "path": "./plugins/plugin-jukebox" },
     { "path": "./plugins/plugin-live-studio" },
     { "path": "./plugins/plugin-live2d" },
+    { "path": "./plugins/plugin-mcp" },
+    { "path": "./plugins/plugin-memory" },
     { "path": "./plugins/plugin-tts" },
     { "path": "./plugins/tools-core" },
     { "path": "./apps/cli" }

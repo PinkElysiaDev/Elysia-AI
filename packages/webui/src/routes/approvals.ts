@@ -1022,7 +1022,7 @@ function registerAgentUpdateMemoryRpc(deps: BuiltinRpcRegistrationDeps): Disposa
     handler: async (input) => {
       const agent = requireOptionalService<OptionalAgentServiceLike>(deps.ctx, 'agent')
       const memoryService = agent.memory
-      if (memoryService === undefined) {
+      if (memoryService === undefined || memoryService === null) {
         throw createServiceUnavailableError('agent', 'Agent memory subsystem is not active')
       }
       if (input.delete === true) {

@@ -1,12 +1,3 @@
-import { type Context, type Disposable, orderedEffect } from '@elysia-ai/kernel'
-import type { ToolRegistry } from '../tools/registry.ts'
-import {
-  McpAtomicSwapper,
-  type StagedMcpGeneration,
-  type StageMcpGenerationInput,
-} from './atomic-swap.ts'
-import { HttpMcpTransport, type McpHeaderResolver } from './http-transport.ts'
-import { StdioMcpTransport } from './stdio-transport.ts'
 import {
   createMcpError,
   DEFAULT_MCP_CALL_TIMEOUT_MS,
@@ -27,7 +18,16 @@ import {
   type McpToolDescriptor,
   type McpTransport,
   McpTransportType,
-} from './types.ts'
+  type ToolRegistry,
+} from '@elysia-ai/agent'
+import { type Context, type Disposable, orderedEffect } from '@elysia-ai/kernel'
+import {
+  McpAtomicSwapper,
+  type StagedMcpGeneration,
+  type StageMcpGenerationInput,
+} from './atomic-swap.ts'
+import { HttpMcpTransport, type McpHeaderResolver } from './http-transport.ts'
+import { StdioMcpTransport } from './stdio-transport.ts'
 
 /** Initial reconnect backoff delay in milliseconds (1 second). */
 export const DEFAULT_MCP_INITIAL_RECONNECT_DELAY_MS = 1_000
@@ -87,6 +87,8 @@ export interface McpManagerOptions {
   readonly toolRegistry: ToolRegistry
   /** Optional Cordis {@link Context}; when provided, shutdown binds automatically to `ctx.effect`. */
   readonly ctx?: Context
+  /** Optional trusted MCP plugin {@link Context} passed to `ToolRegistry` for `mcp__*` namespace authority. */
+  readonly ownerCtx?: Context
   /** Optional structured logger for lifecycle, reconnect, and swap diagnostics. */
   readonly logger?: McpLogger
   /** Optional custom transport factory overriding built-in `stdio` / Streamable HTTP transports. */
@@ -207,7 +209,7 @@ export class McpManager implements McpManagerApi {
   constructor(options: McpManagerOptions) {
     this.#maxReconnectAttempts =
       options.config.maxReconnectAttempts ?? DEFAULT_MCP_MAX_RECONNECT_ATTEMPTS
-    this.#swapper = new McpAtomicSwapper(options.toolRegistry, options.logger)
+    this.#swapper = new McpAtomicSwapper(options.toolRegistry, options.logger, options.ownerCtx)
     this.#logger = options.logger
     const defaultTimeoutMs = options.config.callTimeoutMs ?? DEFAULT_MCP_CALL_TIMEOUT_MS
     this.#transportFactory =

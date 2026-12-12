@@ -28,16 +28,22 @@ const TOOL_EFFECT_LABEL_PREFIX = 'agent:tool:'
 /** Canonical prefix reserved for official `@elysia-ai/tools-core` built-in tools. */
 const CORE_TOOL_NAMESPACE_PREFIX = 'core.' as const
 
+/** Canonical prefix reserved for official `@elysia-ai/plugin-mcp` tools. */
+const MCP_TOOL_NAMESPACE_PREFIX = 'mcp__' as const
+
 /** Canonical plugin name declared by `@elysia-ai/tools-core`. */
 const TRUSTED_CORE_TOOLS_PLUGIN_NAME = 'tools-core'
 
-/** Required Cordis service key declared by `@elysia-ai/tools-core`. */
+/** Canonical runtime names declared by `@elysia-ai/plugin-mcp`. */
+const TRUSTED_MCP_PLUGIN_NAMES: ReadonlySet<string> = new Set(['mcp', 'McpPluginService'])
+
+/** Required Cordis service key declared by `@elysia-ai/tools-core` and `@elysia-ai/plugin-mcp`. */
 const AGENT_SERVICE_INJECT_KEY = 'agent'
 
 /** Reserved tool name prefixes restricted to trusted built-in subsystems. */
 export const RESERVED_TOOL_NAMESPACE_PREFIXES = Object.freeze([
   CORE_TOOL_NAMESPACE_PREFIX,
-  'mcp__',
+  MCP_TOOL_NAMESPACE_PREFIX,
   'skill.',
   'subagent.',
 ] as const)
@@ -156,6 +162,18 @@ function isTrustedCoreToolsContext(toolName: string, ownerCtx: Context): boolean
   }
   const runtime = ownerCtx.fiber.runtime
   if (runtime?.name !== TRUSTED_CORE_TOOLS_PLUGIN_NAME || runtime.Config === undefined) {
+    return false
+  }
+  return AGENT_SERVICE_INJECT_KEY in ownerCtx.fiber.inject
+}
+
+function isTrustedMcpPluginContext(ownerCtx: Context): boolean {
+  const runtime = ownerCtx.fiber.runtime
+  if (
+    runtime?.name === undefined ||
+    !TRUSTED_MCP_PLUGIN_NAMES.has(runtime.name) ||
+    runtime.Config === undefined
+  ) {
     return false
   }
   return AGENT_SERVICE_INJECT_KEY in ownerCtx.fiber.inject
@@ -380,9 +398,10 @@ export class ToolRegistry {
     if (grantedNamespaces?.has(matchedNamespace)) return
 
     if (
-      matchedNamespace === CORE_TOOL_NAMESPACE_PREFIX &&
       ownerCtx !== undefined &&
-      isTrustedCoreToolsContext(toolName, ownerCtx)
+      ((matchedNamespace === CORE_TOOL_NAMESPACE_PREFIX &&
+        isTrustedCoreToolsContext(toolName, ownerCtx)) ||
+        (matchedNamespace === MCP_TOOL_NAMESPACE_PREFIX && isTrustedMcpPluginContext(ownerCtx)))
     ) {
       return
     }

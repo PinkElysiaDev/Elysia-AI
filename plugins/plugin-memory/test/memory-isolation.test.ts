@@ -2,6 +2,34 @@ import { chmod, mkdtemp, readdir, rm } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
 import {
+  AgentEventType,
+  AgentService,
+  buildMemoryScopeQuery,
+  ContentBlockType,
+  createSessionDbHandle,
+  deriveMessages,
+  EventAppender,
+  FinishReason,
+  formatMemoryContextSection,
+  GLOBAL_NAMESPACE_ID,
+  type LlmModelInfo,
+  LlmService,
+  type LlmStreamChunk,
+  type LlmStreamRequest,
+  MemoryCategory,
+  MemoryErrorCode,
+  MemoryScene,
+  MemoryVisibility,
+  type PrincipalRef,
+  PUBLIC_VISIBILITY_PREFIX,
+  type SessionDbHandle,
+  SpillErrorCode,
+  ToolApprovalPolicy,
+  ToolRiskLevel,
+  TurnPhase,
+  toMemoryPromptSlotItems,
+} from '@elysia-ai/agent'
+import {
   createSqliteConnection,
   DatabaseService,
   DbDialect,
@@ -12,6 +40,7 @@ import {
   type SqliteConnectionHandle,
 } from '@elysia-ai/database'
 import {
+  asUserId,
   type Context,
   createKernel,
   ElysiaRootConfigSchema,
@@ -23,43 +52,22 @@ import {
 } from '@elysia-ai/kernel'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { z } from 'zod'
-import { LlmService } from '../src/llm/service.ts'
 import {
-  ContentBlockType,
-  FinishReason,
-  type LlmModelInfo,
-  type LlmStreamChunk,
-  type LlmStreamRequest,
-} from '../src/llm/types.ts'
-import { AgentService } from '../src/loop/service.ts'
-import { TurnPhase } from '../src/loop/types.ts'
-import { DreamConsolidator, normalizeRelativeDates } from '../src/memory/dream.ts'
-import {
+  asMemoryDb,
   createEventBackedCursorStore,
+  createMemoryPlugin,
   DEFAULT_MAX_GROUP_CHATTER_CONFIDENCE,
+  DreamConsolidator,
   EXTRACTOR_CLOSED_ERROR_CODE,
   type ExtractedMemoryCandidate,
   ExtractionRejectionReason,
   MEMORY_EXTRACTION_CURSOR_EVENT_TYPE,
+  MEMORY_MIGRATIONS,
+  MEMORY_PLUGIN_SHORT_NAME,
   MemoryExtractor,
-} from '../src/memory/extraction.ts'
-import {
-  buildMemoryScopeQuery,
-  GLOBAL_NAMESPACE_ID,
-  MemoryCategory,
-  MemoryErrorCode,
-  MemoryScene,
   MemoryService,
-  MemoryVisibility,
-  PUBLIC_VISIBILITY_PREFIX,
-  toMemoryPromptSlotItems,
-} from '../src/memory/service.ts'
-import { SpillErrorCode } from '../src/memory/spill.ts'
-import { formatMemoryContextSection } from '../src/prompt/composer.ts'
-import { deriveMessages } from '../src/session/projection.ts'
-import { createSessionDbHandle, EventAppender, type SessionDbHandle } from '../src/session/store.ts'
-import { AgentEventType, type PrincipalRef } from '../src/session/types.ts'
-import { ToolApprovalPolicy, ToolRiskLevel } from '../src/tools/types.ts'
+  normalizeRelativeDates,
+} from '../src/index.ts'
 
 const ANCHOR_2026_12_08_UTC = Date.UTC(2026, 11, 8, 9, 0, 0)
 const ONE_DAY_MS = 24 * 60 * 60 * 1_000
@@ -154,6 +162,7 @@ async function createMemoryTestDb(): Promise<{
     dialect: DbDialect.SQLITE,
     sqliteDb: connection.raw,
   })
+  runner.registerPluginMigrations(MEMORY_PLUGIN_SHORT_NAME, MEMORY_MIGRATIONS)
   await runner.migrateToLatest()
 
   const db = createSessionDbHandle(connection.kysely)
@@ -281,8 +290,8 @@ describe('MemoryService 4D namespace isolation, cross-platform sharing, and zero
     })
 
     // Raw SQL user row inserted without prefix must fail-closed as private!
-    await db.kysely
-      .insertInto('agent_memories')
+    await asMemoryDb(db.kysely)
+      .insertInto('memory__entries')
       .values({
         id: '0196f8a2-7c00-7000-8000-000000000999',
         namespace_type: MemoryNamespaceType.USER,
@@ -326,7 +335,7 @@ describe('MemoryService 4D namespace isolation, cross-platform sharing, and zero
     expect(dmTitles).not.toContain('Group Etiquette')
     expect(dmTitles).not.toContain('Other Guild Secret')
 
-    // Verify last_recalled_at was refreshed in agent_memories.
+    // Verify last_recalled_at was refreshed in memory__entries.
     const refreshed = await memoryService.get(dmPrivateMemory.id)
     expect(refreshed?.lastRecalledAt).toBe(recallTimeDm)
 
@@ -432,8 +441,8 @@ describe('MemoryService 4D namespace isolation, cross-platform sharing, and zero
       visibility: MemoryVisibility.PUBLIC,
       createdAt: ANCHOR_2026_12_08_UTC,
     })
-    await bobDb.kysely
-      .insertInto('agent_memories')
+    await asMemoryDb(bobDb.kysely)
+      .insertInto('memory__entries')
       .values({
         id: '0196f8a2-7c00-7000-8000-000000000888',
         namespace_type: MemoryNamespaceType.USER,
@@ -1013,8 +1022,8 @@ describe('DreamConsolidator relative date anchoring, idempotent dedup/conflict r
     const { db, memoryService } = await createMemoryTestDb()
 
     // Insert 2 near-duplicate facts directly via DB so both exist before Dream runs.
-    await db.kysely
-      .insertInto('agent_memories')
+    await asMemoryDb(db.kysely)
+      .insertInto('memory__entries')
       .values([
         {
           id: '0196f8a2-7c01-7000-8000-000000000001',
@@ -1234,29 +1243,46 @@ describe('AgentService E2E TURN_END extraction, periodic Dream/Spill maintenance
     await kernel.mountRootChild(RootChildGroup.BUSINESS, AgentService, {
       spillDir,
       spillConfig: { ttlMs: E2E_SPILL_TTL_MS },
-      extractionConfig: { coalesceMs: E2E_COALESCE_MS },
-      dreamConfig: { dreamTriggerCount: 2, maxEntriesPerNamespace: 50 },
-      dreamSweepIntervalMs: E2E_MAINTENANCE_INTERVAL_MS,
       spillCleanupIntervalMs: E2E_MAINTENANCE_INTERVAL_MS,
       loopConfig: { defaultModel: E2E_MODEL_ID },
       now: () => currentClockMs,
-      memoryCandidateExtractor: async () => {
-        extractorInvocations += 1
-        return [
-          {
-            namespaceType: MemoryNamespaceType.USER,
-            category: MemoryCategory.PREFERENCE,
-            title: 'Auto Extracted Preference',
-            content: 'Alice prefers dark mode editors.',
-            confidence: 0.9,
-          },
-        ]
-      },
     })
+    await kernel.mountRootChild(
+      RootChildGroup.BUSINESS,
+      createMemoryPlugin({
+        dreamSweepIntervalMs: E2E_MAINTENANCE_INTERVAL_MS,
+        now: () => currentClockMs,
+        memoryCandidateExtractor: async () => {
+          extractorInvocations += 1
+          return [
+            {
+              namespaceType: MemoryNamespaceType.USER,
+              category: MemoryCategory.PREFERENCE,
+              title: 'Auto Extracted Preference',
+              content: 'Alice prefers dark mode editors.',
+              confidence: 0.9,
+            },
+          ]
+        },
+      }),
+      {
+        extraction: { coalesceMs: E2E_COALESCE_MS },
+        dream: { dreamTriggerCount: 2, maxEntriesPerNamespace: 50 },
+      },
+    )
 
     const agent = kernel.root.agent
-    const shouldTriggerSpy = vi.spyOn(agent.dream, 'shouldTriggerForNamespace')
-    const runDreamSpy = vi.spyOn(agent.dream, 'runDream')
+    const attachedMemory = agent.memory
+    const attachedDream = agent.dream
+    const attachedExtractor = agent.memoryExtractor
+    expect(attachedMemory).not.toBeNull()
+    expect(attachedDream).not.toBeNull()
+    expect(attachedExtractor).not.toBeNull()
+    if (attachedMemory === null || attachedDream === null || attachedExtractor === null) {
+      throw new Error('Expected MemoryPluginService to attach memory provider to ctx.agent')
+    }
+    const shouldTriggerSpy = vi.spyOn(attachedDream, 'shouldTriggerForNamespace')
+    const runDreamSpy = vi.spyOn(attachedDream, 'runDream')
     const cleanupExpiredSpy = vi.spyOn(agent.spills, 'cleanupExpired')
 
     // Seed an expired unreferenced spill and an active-turn tool generating a spill to protect.
@@ -1341,7 +1367,7 @@ describe('AgentService E2E TURN_END extraction, periodic Dream/Spill maintenance
     })
 
     // Seed duplicate user memories meeting dreamTriggerCount=2 to verify post-turn & periodic Dream.
-    await agent.memory.upsert({
+    await attachedMemory.upsert({
       namespaceType: MemoryNamespaceType.USER,
       namespaceId: USER_ALICE_ID,
       category: MemoryCategory.EPISODE,
@@ -1350,7 +1376,7 @@ describe('AgentService E2E TURN_END extraction, periodic Dream/Spill maintenance
       confidence: 0.85,
       createdAt: ANCHOR_2026_12_08_UTC,
     })
-    await agent.memory.upsert({
+    await attachedMemory.upsert({
       namespaceType: MemoryNamespaceType.USER,
       namespaceId: USER_ALICE_ID,
       category: MemoryCategory.FACT,
@@ -1397,23 +1423,21 @@ describe('AgentService E2E TURN_END extraction, periodic Dream/Spill maintenance
       id: USER_ALICE_ID,
     })
 
-    const savedMemories = await agent.memory.list({
+    const savedMemories = await attachedMemory.list({
       namespaceType: MemoryNamespaceType.USER,
       namespaceId: USER_ALICE_ID,
       allowPrivate: true,
     })
     expect(savedMemories.some((entry) => entry.title === 'Auto Extracted Preference')).toBe(true)
 
-    // Verify persistent event-backed cursor was persisted in agent_events.
-    const dmEvents = await agent.listEvents(dmSession.id, { limit: 50 })
-    expect(
-      dmEvents.items.some(
-        (event) =>
-          event.type === MEMORY_EXTRACTION_CURSOR_EVENT_TYPE &&
-          event.surface === EventSurface.EPHEMERAL &&
-          event.ignorable === 1,
-      ),
-    ).toBe(true)
+    // Verify persistent DB-backed cursor was persisted in memory__extraction_cursors.
+    expect(await attachedExtractor.getCursor(dmSession.id)).toBeGreaterThan(0)
+    const cursorRow = await asMemoryDb(kernel.root.db.kysely)
+      .selectFrom('memory__extraction_cursors')
+      .selectAll()
+      .where('session_id', '=', dmSession.id)
+      .executeTakeFirst()
+    expect(cursorRow?.last_extracted_seq).toBeGreaterThan(0)
 
     // 3. Advance clock beyond spill TTL and wait for periodic Dream + Spill cleanup sweeps.
     currentClockMs = Date.now() + ONE_DAY_MS
@@ -1437,7 +1461,7 @@ describe('AgentService E2E TURN_END extraction, periodic Dream/Spill maintenance
     expect(protectedSlice.bytesRead).toBeGreaterThan(0)
 
     // Relative-date entry was normalized by Dream consolidation.
-    const dreamNormalized = await agent.memory.list({
+    const dreamNormalized = await attachedMemory.list({
       namespaceType: MemoryNamespaceType.USER,
       namespaceId: USER_ALICE_ID,
       allowPrivate: true,
@@ -1459,5 +1483,90 @@ describe('AgentService E2E TURN_END extraction, periodic Dream/Spill maintenance
     expect(runDreamSpy.mock.calls.length).toBe(runDreamCountAtShutdown)
     expect(cleanupExpiredSpy.mock.calls.length).toBe(cleanupCountAtShutdown)
     expect(extractorInvocations).toBe(extractorCountAtShutdown)
+  })
+
+  it('rebinds user-scoped memory__entries on identity/users-merged and registers explorer tables on optional webui', async () => {
+    const tempDir = await mkdtemp(path.join(os.tmpdir(), 'elysia-mem-merge-'))
+    tempDirs.push(tempDir)
+    const kernel = createKernel({
+      rootDir: tempDir,
+      logLevel: LogLevel.ERROR,
+      logDestination: { write: () => {} },
+    })
+    activeKernels.push(kernel)
+
+    const registeredExplorerTables: string[] = []
+    class StubWebuiExplorerService extends Service {
+      static readonly provide = 'webui' as const
+      constructor(ctx: Context) {
+        super(ctx, StubWebuiExplorerService.provide)
+      }
+      registerExplorerTable(spec: { readonly table: string }): () => void {
+        registeredExplorerTables.push(spec.table)
+        return () => {
+          const idx = registeredExplorerTables.indexOf(spec.table)
+          if (idx >= 0) registeredExplorerTables.splice(idx, 1)
+        }
+      }
+    }
+
+    await kernel.mountRootChild(RootChildGroup.CONTROL_PLANE, InMemoryE2eConfigService)
+    await kernel.mountRootChild(RootChildGroup.CONTROL_PLANE, StubWebuiExplorerService)
+    await kernel.mountRootChild(RootChildGroup.DATABASE, DatabaseService)
+    await kernel.mountRootChild(RootChildGroup.BUSINESS, LlmService, { defaultMaxRetries: 0 })
+    await kernel.mountRootChild(RootChildGroup.BUSINESS, AgentService)
+    await kernel.mountRootChild(RootChildGroup.BUSINESS, createMemoryPlugin())
+
+    expect(registeredExplorerTables).toEqual(['memory__entries', 'memory__extraction_cursors'])
+    const memory = kernel.root.agent.memory
+    expect(memory).not.toBeNull()
+    if (memory === null) throw new Error('Expected attached memory service')
+
+    const legacyUserId = asUserId('user-legacy-split')
+    const targetUserId = asUserId('user-target-surviving')
+    await memory.upsert({
+      namespaceType: MemoryNamespaceType.USER,
+      namespaceId: legacyUserId,
+      category: MemoryCategory.PREFERENCE,
+      title: 'Favorite song',
+      content: 'Prefers acoustic ballads',
+    })
+    await memory.upsert({
+      namespaceType: MemoryNamespaceType.CHANNEL,
+      namespaceId: 'bililive:room-1',
+      category: MemoryCategory.FACT,
+      title: 'Channel topic',
+      content: 'Unrelated channel memory stays put',
+    })
+
+    await kernel.root.parallel('identity/users-merged', {
+      fromPlatform: 'bililive',
+      toPlatform: 'bililive-open',
+      mergedPairs: [
+        { fromUserId: legacyUserId, toUserId: targetUserId, platformUid: 'open_split' },
+      ],
+      timestamp: Date.now(),
+    })
+
+    const targetMemories = await memory.list({
+      namespaceType: MemoryNamespaceType.USER,
+      namespaceId: targetUserId,
+      allowPrivate: true,
+    })
+    expect(targetMemories).toHaveLength(1)
+    expect(targetMemories[0]?.title).toBe('Favorite song')
+    expect(
+      await memory.list({
+        namespaceType: MemoryNamespaceType.USER,
+        namespaceId: legacyUserId,
+        allowPrivate: true,
+      }),
+    ).toHaveLength(0)
+    expect(
+      await memory.list({
+        namespaceType: MemoryNamespaceType.CHANNEL,
+        namespaceId: 'bililive:room-1',
+      }),
+    ).toHaveLength(1)
   })
 })

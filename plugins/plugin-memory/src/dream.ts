@@ -1,43 +1,40 @@
-import type { MemoryNamespaceType } from '@elysia-ai/database'
-import { z } from 'zod'
-import { KeyedSerialLock } from '../loop/inbox.ts'
-import type { SessionDbHandle } from '../session/store.ts'
 import {
   type AgentMemoryEntry,
   computeTokenJaccardSimilarity,
+  DEFAULT_COLD_PRUNE_AGE_MS,
+  DEFAULT_COLD_PRUNE_CONFIDENCE,
+  DEFAULT_DEDUPE_SIMILARITY_THRESHOLD,
+  DEFAULT_DREAM_TRIGGER_COUNT,
+  DEFAULT_MAX_ENTRIES_PER_NAMESPACE,
+  type DreamConfig,
+  DreamConfigSchema,
+  type DreamConsolidatorApi,
   encodeMemoryContent,
   extractSearchTokens,
+  KeyedSerialLock,
   MemoryCategory,
   type MemoryNamespaceCoordinate,
   mapMemoryRow,
   normalizeMemoryKeyText,
+  type SessionDbHandle,
   validateNamespaceCoordinate,
-} from './service.ts'
+} from '@elysia-ai/agent'
+import type { MemoryNamespaceType } from '@elysia-ai/database'
+import { asMemoryDb } from './migrations.ts'
 
-/** Default per-namespace memory count threshold triggering Dream consolidation. */
-export const DEFAULT_DREAM_TRIGGER_COUNT = 100
+export {
+  DEFAULT_COLD_PRUNE_AGE_MS,
+  DEFAULT_COLD_PRUNE_CONFIDENCE,
+  DEFAULT_DEDUPE_SIMILARITY_THRESHOLD,
+  DEFAULT_DREAM_TRIGGER_COUNT,
+  DEFAULT_MAX_ENTRIES_PER_NAMESPACE,
+  type DreamConfig,
+  DreamConfigSchema,
+}
 
-/** Default hard capacity ceiling enforced per namespace by {@link DreamConsolidator}. */
-export const DEFAULT_MAX_ENTRIES_PER_NAMESPACE = 100
-
-/** Default Jaccard token similarity threshold used to cluster duplicate memories. */
-export const DEFAULT_DEDUPE_SIMILARITY_THRESHOLD = 0.65
-
-/** Default confidence threshold below which stale `episode` memories are cold-pruned. */
-export const DEFAULT_COLD_PRUNE_CONFIDENCE = 0.3
-
-/** Default inactivity age (30 days) after which low-confidence episodes are cold-pruned. */
-export const DEFAULT_COLD_PRUNE_AGE_MS = 30 * 24 * 60 * 60 * 1_000
-
-const MIN_TRIGGER_COUNT = 1
-const MAX_TRIGGER_COUNT = 1_000
-const MIN_MAX_ENTRIES = 1
-const MAX_MAX_ENTRIES = 2_000
-const MIN_SIMILARITY = 0.3
-const MAX_SIMILARITY = 1.0
+const DECIMAL_RADIX = 10
 const MIN_CONFIDENCE = 0
 const MAX_CONFIDENCE = 1
-const DECIMAL_RADIX = 10
 const CONFIDENCE_REINFORCEMENT_BONUS = 0.05
 const MILLISECONDS_PER_MINUTE = 60_000
 const MILLISECONDS_PER_DAY = 86_400_000
@@ -127,42 +124,6 @@ const OFFSET_TODAY = 0
 const OFFSET_TOMORROW = 1
 const OFFSET_DAY_AFTER_TOMORROW = 2
 const MAX_RELATIVE_DAY_OFFSET = 36_500
-
-/**
- * Zod v4 configuration schema governing {@link DreamConsolidator} deduplication,
- * relative date anchoring, cold pruning, and per-namespace capacity limits.
- */
-export const DreamConfigSchema = z
-  .object({
-    dreamTriggerCount: z
-      .number()
-      .int()
-      .min(MIN_TRIGGER_COUNT)
-      .max(MAX_TRIGGER_COUNT)
-      .default(DEFAULT_DREAM_TRIGGER_COUNT),
-    maxEntriesPerNamespace: z
-      .number()
-      .int()
-      .min(MIN_MAX_ENTRIES)
-      .max(MAX_MAX_ENTRIES)
-      .default(DEFAULT_MAX_ENTRIES_PER_NAMESPACE),
-    similarityThreshold: z
-      .number()
-      .min(MIN_SIMILARITY)
-      .max(MAX_SIMILARITY)
-      .default(DEFAULT_DEDUPE_SIMILARITY_THRESHOLD),
-    coldPruneConfidenceThreshold: z
-      .number()
-      .min(MIN_CONFIDENCE)
-      .max(MAX_CONFIDENCE)
-      .default(DEFAULT_COLD_PRUNE_CONFIDENCE),
-    coldPruneMaxAgeMs: z.number().int().min(0).default(DEFAULT_COLD_PRUNE_AGE_MS),
-    utcOffsetMinutes: z.number().int().default(0),
-  })
-  .strict()
-
-/** Parsed Dream configuration inferred from {@link DreamConfigSchema}. */
-export type DreamConfig = z.infer<typeof DreamConfigSchema>
 
 /**
  * Result returned by {@link normalizeRelativeDates}.
@@ -663,7 +624,7 @@ function applyColdAndCapacityPruning(
  * Strictly partitions `private` vs `public` entries inside `user` namespaces so consolidation
  * can never merge a private DM memory into a public entry.
  */
-export class DreamConsolidator {
+export class DreamConsolidator implements DreamConsolidatorApi {
   readonly #db: SessionDbHandle
   readonly #config: DreamConfig
   readonly #resolveCluster: DreamClusterResolverFn | undefined
@@ -690,8 +651,8 @@ export class DreamConsolidator {
    */
   async shouldTriggerForNamespace(namespace: MemoryNamespaceCoordinate): Promise<boolean> {
     const coord = validateNamespaceCoordinate(namespace.type, namespace.id)
-    const rows = await this.#db.kysely
-      .selectFrom('agent_memories')
+    const rows = await asMemoryDb(this.#db.kysely)
+      .selectFrom('memory__entries')
       .select(['id'])
       .where('namespace_type', '=', coord.type)
       .where('namespace_id', '=', coord.id)
@@ -750,8 +711,8 @@ export class DreamConsolidator {
   }
 
   async #listDistinctNamespaces(): Promise<readonly MemoryNamespaceCoordinate[]> {
-    const rows = await this.#db.kysely
-      .selectFrom('agent_memories')
+    const rows = await asMemoryDb(this.#db.kysely)
+      .selectFrom('memory__entries')
       .select(['namespace_type', 'namespace_id'])
       .distinct()
       .orderBy('namespace_type', 'asc')
@@ -764,8 +725,8 @@ export class DreamConsolidator {
     coord: MemoryNamespaceCoordinate,
   ): Promise<NamespaceDreamReport> {
     const nowMs = this.#now()
-    const rawRows = await this.#db.kysely
-      .selectFrom('agent_memories')
+    const rawRows = await asMemoryDb(this.#db.kysely)
+      .selectFrom('memory__entries')
       .selectAll()
       .where('namespace_type', '=', coord.type)
       .where('namespace_id', '=', coord.id)
@@ -893,9 +854,10 @@ export class DreamConsolidator {
     if (dirtyUpdates.length === 0 && deleteIds.length === 0) return
 
     await this.#db.transaction(async (trx) => {
+      const memoryTrx = asMemoryDb(trx)
       for (const entry of dirtyUpdates) {
-        await trx
-          .updateTable('agent_memories')
+        await memoryTrx
+          .updateTable('memory__entries')
           .set({
             title: entry.title,
             content: encodeMemoryContent(entry.content, entry.namespaceType, entry.visibility),
@@ -909,8 +871,8 @@ export class DreamConsolidator {
       }
 
       if (deleteIds.length > 0) {
-        await trx
-          .deleteFrom('agent_memories')
+        await memoryTrx
+          .deleteFrom('memory__entries')
           .where('id', 'in', [...deleteIds])
           .execute()
       }

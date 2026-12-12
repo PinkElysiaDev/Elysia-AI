@@ -67,6 +67,12 @@ importers:
       '@elysia-ai/plugin-live2d':
         specifier: workspace:*
         version: link:plugins/plugin-live2d
+      '@elysia-ai/plugin-mcp':
+        specifier: workspace:*
+        version: link:plugins/plugin-mcp
+      '@elysia-ai/plugin-memory':
+        specifier: workspace:*
+        version: link:plugins/plugin-memory
       '@elysia-ai/plugin-tts':
         specifier: workspace:*
         version: link:plugins/plugin-tts
@@ -593,6 +599,36 @@ importers:
       '@types/ws':
         specifier: ^8.18.2
         version: 8.18.2
+
+  plugins/plugin-mcp:
+    dependencies:
+      '@elysia-ai/agent':
+        specifier: workspace:*
+        version: link:../../packages/agent
+      '@elysia-ai/kernel':
+        specifier: workspace:*
+        version: link:../../packages/kernel
+      zod:
+        specifier: ^4.6.7
+        version: 4.6.7
+
+  plugins/plugin-memory:
+    dependencies:
+      '@elysia-ai/agent':
+        specifier: workspace:*
+        version: link:../../packages/agent
+      '@elysia-ai/database':
+        specifier: workspace:*
+        version: link:../../packages/database
+      '@elysia-ai/kernel':
+        specifier: workspace:*
+        version: link:../../packages/kernel
+      kysely:
+        specifier: ^0.29.9
+        version: 0.29.9
+      zod:
+        specifier: ^4.6.7
+        version: 4.6.7
 
   plugins/plugin-tts:
     dependencies:

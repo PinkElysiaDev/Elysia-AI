@@ -66,6 +66,7 @@ import {
   type Live2dService,
   type Live2dWebglPushFrame,
 } from '@elysia-ai/plugin-live2d'
+import { createMemoryPlugin } from '@elysia-ai/plugin-memory'
 import {
   createTtsPlugin,
   TtsAccessRole,
@@ -1143,6 +1144,7 @@ describe('V2 + V3 VTuber Workstation end-to-end multi-package convergence', () =
       await kernel.mountRootChild(RootChildGroup.BUSINESS, AgentService, {
         loopConfig: { defaultModel: TEST_MODEL_ID },
       })
+      await kernel.mountRootChild(RootChildGroup.BUSINESS, createMemoryPlugin())
       await kernel.mountRootChild(RootChildGroup.BUSINESS, BotAgentFusionService, {
         config: {
           coalesce: { enabled: false },
@@ -1383,7 +1385,9 @@ describe('V2 + V3 VTuber Workstation end-to-end multi-package convergence', () =
       })
 
       const agent = kernel.root.get('agent', true) as AgentService
-      await agent.memory.upsert({
+      const memory = agent.memory
+      if (memory === null) throw new Error('Expected plugin-memory to attach ctx.agent.memory')
+      await memory.upsert({
         namespaceType: MemoryNamespaceType.USER,
         namespaceId: qqFanAccount.id,
         category: MemoryCategory.PREFERENCE,
@@ -1392,7 +1396,7 @@ describe('V2 + V3 VTuber Workstation end-to-end multi-package convergence', () =
         visibility: MemoryVisibility.PUBLIC,
         confidence: 1,
       })
-      await agent.memory.upsert({
+      await memory.upsert({
         namespaceType: MemoryNamespaceType.USER,
         namespaceId: qqFanAccount.id,
         category: MemoryCategory.FACT,

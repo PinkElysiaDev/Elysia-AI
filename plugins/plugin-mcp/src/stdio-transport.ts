@@ -1,5 +1,4 @@
 import { type ChildProcess, spawn } from 'node:child_process'
-import { type Disposable, isPlainRecord } from '@elysia-ai/kernel'
 import {
   buildMcpCallToolParams,
   buildMcpInitializeParams,
@@ -22,7 +21,8 @@ import {
   type McpTransport,
   parseMcpToolCallResult,
   parseMcpToolsListPage,
-} from './types.ts'
+} from '@elysia-ai/agent'
+import { type Disposable, isPlainRecord } from '@elysia-ai/kernel'
 
 const HTTP_STATUS_BAD_REQUEST = 400
 const HTTP_STATUS_GATEWAY_TIMEOUT = 504

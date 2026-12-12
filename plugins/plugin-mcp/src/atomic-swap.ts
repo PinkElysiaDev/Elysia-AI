@@ -1,15 +1,6 @@
-import { type Disposable, isPlainRecord } from '@elysia-ai/kernel'
-import { z } from 'zod'
-import { type ContentBlock, ContentBlockType } from '../llm/types.ts'
-import { createToolNamespaceGrant, type ToolRegistry } from '../tools/registry.ts'
 import {
-  ToolApprovalPolicy,
-  type ToolEntry,
-  type ToolExecutionResult,
-  ToolRiskLevel,
-  type ToolRunContext,
-} from '../tools/types.ts'
-import {
+  type ContentBlock,
+  ContentBlockType,
   MCP_NAMESPACE_SEPARATOR,
   MCP_SERVER_ID_PATTERN,
   McpErrorCode,
@@ -23,12 +14,18 @@ import {
   type McpToolCallMeta,
   type McpToolCallResult,
   type McpToolDescriptor,
-} from './types.ts'
+  ToolApprovalPolicy,
+  type ToolEntry,
+  type ToolExecutionResult,
+  type ToolRegistry,
+  ToolRiskLevel,
+  type ToolRunContext,
+} from '@elysia-ai/agent'
+import { type Context, type Disposable, isPlainRecord } from '@elysia-ai/kernel'
+import { z } from 'zod'
 
 /** Canonical prefix applied to all registered MCP tools (`mcp__<server>__<tool>`). */
 export const MCP_TOOL_NAME_PREFIX = 'mcp__' as const
-
-const MCP_NAMESPACE_GRANT = createToolNamespaceGrant([MCP_TOOL_NAME_PREFIX])
 
 const MAX_QUALIFIED_TOOL_NAME_LENGTH = 128
 const MAX_SCHEMA_DEPTH = 16
@@ -479,6 +476,7 @@ function buildMcpToolEntry(
 export class McpAtomicSwapper {
   readonly #registry: ToolRegistry
   readonly #logger: McpLogger | undefined
+  readonly #ownerCtx: Context | undefined
   readonly #activeByServer = new Map<string, ActiveServerGeneration>()
 
   /**
@@ -486,10 +484,12 @@ export class McpAtomicSwapper {
    *
    * @param registry - Authoritative agent {@link ToolRegistry}.
    * @param logger - Optional structured logger for rollback warnings.
+   * @param ownerCtx - Optional trusted Cordis {@link Context} for reserved `mcp__*` registration.
    */
-  constructor(registry: ToolRegistry, logger?: McpLogger) {
+  constructor(registry: ToolRegistry, logger?: McpLogger, ownerCtx?: Context) {
     this.#registry = registry
     this.#logger = logger
+    this.#ownerCtx = ownerCtx
   }
 
   /**
@@ -826,9 +826,7 @@ export class McpAtomicSwapper {
     const nextDisposables: Disposable[] = []
     try {
       for (const tool of nextTools) {
-        nextDisposables.push(
-          this.#registry.register(tool.entry, undefined, { namespaceGrant: MCP_NAMESPACE_GRANT }),
-        )
+        nextDisposables.push(this.#registry.register(tool.entry, this.#ownerCtx))
       }
       return { ok: true, disposables: Object.freeze(nextDisposables) }
     } catch (error: unknown) {
@@ -854,9 +852,7 @@ export class McpAtomicSwapper {
     if (!previous) return
     const restoredDisposables: Disposable[] = []
     for (const tool of previous.snapshot.tools) {
-      restoredDisposables.push(
-        this.#registry.register(tool.entry, undefined, { namespaceGrant: MCP_NAMESPACE_GRANT }),
-      )
+      restoredDisposables.push(this.#registry.register(tool.entry, this.#ownerCtx))
     }
     this.#activeByServer.set(serverId, {
       snapshot: previous.snapshot,

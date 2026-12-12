@@ -3,12 +3,13 @@ import os from 'node:os'
 import path from 'node:path'
 import {
   type AgentService,
-  McpAtomicSwapper,
   SUBAGENT_CANCEL_CAPABILITY,
   SUBAGENT_FORK_CAPABILITY,
   SUBAGENT_SPAWN_CAPABILITY,
   SUBAGENT_STATUS_CAPABILITY,
+  ToolApprovalPolicy,
   ToolRegistry,
+  ToolRiskLevel,
 } from '@elysia-ai/agent'
 import { DatabaseService } from '@elysia-ai/database'
 import { createKernel, LogLevel, ShutdownReason, shutdownKernel } from '@elysia-ai/kernel'
@@ -21,6 +22,7 @@ import {
   RuntimeServiceImpl,
 } from '@elysia-ai/runtime'
 import { afterEach, describe, expect, it } from 'vitest'
+import { z } from 'zod'
 import { BotAgentFusionService } from '../src/index.ts'
 
 const SILENT_LOG_DESTINATION = { write(): void {} }
@@ -86,8 +88,7 @@ describe('BotAgentFusionService Capability Registration & Dynamic MCP Mirroring'
     await kernel.root.plugin(RuntimeServiceImpl, {})
 
     // Mount lightweight tool registry + fake AgentService exposing onToolsChanged + listTools
-    const toolRegistry = new ToolRegistry({ shouldEnforceReservedNamespaces: true })
-    const swapper = new McpAtomicSwapper(toolRegistry)
+    const toolRegistry = new ToolRegistry()
     const fakeAgent = {
       registerTool: (entry: Parameters<ToolRegistry['register']>[0]) =>
         toolRegistry.register(entry),
@@ -125,38 +126,31 @@ describe('BotAgentFusionService Capability Registration & Dynamic MCP Mirroring'
     expect(initialMap.get(SUBAGENT_STATUS_CAPABILITY)?.defaultTier).toBe('member')
     expect(initialMap.get(SUBAGENT_CANCEL_CAPABILITY)?.defaultTier).toBe('member')
 
-    // Stage and commit two MCP tools from the same server via McpAtomicSwapper.
-    const staged = swapper.stageGeneration({
-      serverConfig: {
-        id: 'weather_srv',
-        transport: 'stdio',
-        command: 'echo',
-        args: [],
-        env: {},
-        isolation: 'workspace',
-        timeoutMs: 5_000,
-        deferredTools: false,
-        enabled: true,
-      },
-      descriptors: [
-        {
-          name: 'forecast',
-          description: 'Forecast weather',
-          inputSchema: { type: 'object', properties: {} },
-          annotations: { readOnlyHint: true },
-        },
-        {
-          name: 'alerts',
-          description: 'Weather alerts',
-          inputSchema: { type: 'object', properties: {} },
-          annotations: { readOnlyHint: true },
-        },
-      ],
-      invokeTool: async () => ({ content: [{ type: 'text', text: 'sunny' }] }),
+    // Register two synthetic MCP tools from the same server directly in ToolRegistry.
+    const disposeForecast = toolRegistry.register({
+      name: 'mcp__weather_srv__forecast',
+      description: 'Forecast weather',
+      inputSchema: z.object({}).strict(),
+      readOnly: true,
+      destructive: false,
+      concurrencySafe: true,
+      riskLevel: ToolRiskLevel.LOW,
+      needsApproval: ToolApprovalPolicy.NEVER,
+      requiredCapabilities: ['mcp:weather_srv', 'tool:mcp__weather_srv__forecast'],
+      execute: async () => ({ ok: true, content: [{ type: 'text', text: 'sunny' }] }),
     })
-    expect(staged.ok).toBe(true)
-    if (!staged.ok) throw new Error('expected staged generation')
-    expect(swapper.commitStaged(staged.staged).ok).toBe(true)
+    const disposeAlerts = toolRegistry.register({
+      name: 'mcp__weather_srv__alerts',
+      description: 'Weather alerts',
+      inputSchema: z.object({}).strict(),
+      readOnly: true,
+      destructive: false,
+      concurrencySafe: true,
+      riskLevel: ToolRiskLevel.LOW,
+      needsApproval: ToolApprovalPolicy.NEVER,
+      requiredCapabilities: ['mcp:weather_srv', 'tool:mcp__weather_srv__alerts'],
+      execute: async () => ({ ok: true, content: [{ type: 'text', text: 'clear' }] }),
+    })
 
     const afterMcp = new Map(permissions.listCapabilities().map((cap) => [cap.id, cap]))
     expect(afterMcp.get('mcp:weather_srv')?.defaultTier).toBe('admin')
@@ -177,8 +171,9 @@ describe('BotAgentFusionService Capability Registration & Dynamic MCP Mirroring'
       ),
     ).toBe(true)
 
-    // Remove all server tools via clearAll -> both tool caps and ref-counted server cap dispose.
-    swapper.clearAll()
+    // Remove all server tools -> both tool caps and ref-counted server cap dispose.
+    disposeForecast()
+    disposeAlerts()
     const afterUnload = new Set(permissions.listCapabilities().map((cap) => cap.id))
     expect(afterUnload.has('mcp:weather_srv')).toBe(false)
     expect(afterUnload.has('tool:mcp__weather_srv__forecast')).toBe(false)

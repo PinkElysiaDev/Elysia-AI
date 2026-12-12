@@ -7,19 +7,6 @@ import https, { type RequestOptions as HttpsRequestOptions } from 'node:https'
 import { isIP } from 'node:net'
 import { Readable } from 'node:stream'
 import {
-  createPinnedLookup,
-  type Disposable,
-  ElysiaError,
-  isBlockedHostname,
-  isPrivateOrReservedIp as isKernelPrivateOrReservedIp,
-  isPlainRecord,
-  type OutboundDnsLookupFn,
-  SsrfErrorCode,
-  type ValidatedOutboundUrl,
-  validateOutboundUrl,
-} from '@elysia-ai/kernel'
-import { raceWithAbortSignal } from '../tools/pipeline-shared.ts'
-import {
   buildMcpCallToolParams,
   buildMcpInitializeParams,
   createMcpError,
@@ -42,7 +29,20 @@ import {
   type McpTransport,
   parseMcpToolCallResult,
   parseMcpToolsListPage,
-} from './types.ts'
+  raceWithAbortSignal,
+} from '@elysia-ai/agent'
+import {
+  createPinnedLookup,
+  type Disposable,
+  ElysiaError,
+  isBlockedHostname,
+  isPrivateOrReservedIp as isKernelPrivateOrReservedIp,
+  isPlainRecord,
+  type OutboundDnsLookupFn,
+  SsrfErrorCode,
+  type ValidatedOutboundUrl,
+  validateOutboundUrl,
+} from '@elysia-ai/kernel'
 
 const HTTP_STATUS_SWITCHING_PROTOCOLS = 101
 const HTTP_STATUS_OK_MIN = 200

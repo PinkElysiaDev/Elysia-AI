@@ -1,38 +1,53 @@
+import {
+  type AgentEventRecord,
+  AgentEventType,
+  type AgentMemoryEntry,
+  type ContentBlock,
+  ContentBlockType,
+  DEFAULT_EXTRACTION_COALESCE_MS,
+  DEFAULT_EXTRACTION_MIN_CONFIDENCE,
+  DEFAULT_MAX_CANDIDATES_PER_BATCH,
+  DEFAULT_MAX_GROUP_CHATTER_CONFIDENCE,
+  type EventAppender,
+  type ExtractedMemoryCandidate,
+  type ExtractionConfig,
+  ExtractionConfigSchema,
+  type ExtractionSessionContext,
+  formatScopedNamespaceId,
+  GLOBAL_NAMESPACE_ID,
+  KeyedSerialLock,
+  LlmMessageRole,
+  type LlmServiceApi,
+  MEMORY_EXTRACTION_CURSOR_EVENT_TYPE,
+  type MemoryCandidateExtractorFn,
+  type MemoryCandidateExtractorInput,
+  MemoryCategory,
+  type MemoryExtractorApi,
+  MemoryScene,
+  type MemoryServiceApi,
+  MemoryVisibility,
+  normalizeMemoryKeyText,
+  type SessionDbHandle,
+  type UpsertMemoryInput,
+} from '@elysia-ai/agent'
 import { EventSurface, MemoryNamespaceType } from '@elysia-ai/database'
 import { ElysiaError, ErrorDomain, isPlainRecord } from '@elysia-ai/kernel'
 import { z } from 'zod'
-import {
-  type ContentBlock,
-  ContentBlockType,
-  LlmMessageRole,
-  type LlmServiceApi,
-} from '../llm/types.ts'
-import { KeyedSerialLock } from '../loop/inbox.ts'
-import type { EventAppender, SessionDbHandle } from '../session/store.ts'
-import { type AgentEventRecord, AgentEventType } from '../session/types.ts'
-import {
-  type AgentMemoryEntry,
-  formatScopedNamespaceId,
-  GLOBAL_NAMESPACE_ID,
-  MemoryCategory,
-  MemoryScene,
-  type MemoryService,
-  MemoryVisibility,
-  normalizeMemoryKeyText,
-  type UpsertMemoryInput,
-} from './service.ts'
+import { asMemoryDb } from './migrations.ts'
 
-/** Default debounce coalescing window merging rapid consecutive turns (5 seconds). */
-export const DEFAULT_EXTRACTION_COALESCE_MS = 5_000
-
-/** Minimum confidence required to persist an extracted candidate memory. */
-export const DEFAULT_EXTRACTION_MIN_CONFIDENCE = 0.4
-
-/** Maximum confidence permitted for memories extracted from low-trust group/channel chatter. */
-export const DEFAULT_MAX_GROUP_CHATTER_CONFIDENCE = 0.65
-
-/** Default maximum number of memories persisted from a single extraction batch. */
-export const DEFAULT_MAX_CANDIDATES_PER_BATCH = 8
+export {
+  DEFAULT_EXTRACTION_COALESCE_MS,
+  DEFAULT_EXTRACTION_MIN_CONFIDENCE,
+  DEFAULT_MAX_CANDIDATES_PER_BATCH,
+  DEFAULT_MAX_GROUP_CHATTER_CONFIDENCE,
+  type ExtractedMemoryCandidate,
+  type ExtractionConfig,
+  ExtractionConfigSchema,
+  type ExtractionSessionContext,
+  MEMORY_EXTRACTION_CURSOR_EVENT_TYPE,
+  type MemoryCandidateExtractorFn,
+  type MemoryCandidateExtractorInput,
+}
 
 /** Default timeout waiting for in-flight extractions during teardown (5 seconds). */
 export const DEFAULT_EXTRACTION_DRAIN_TIMEOUT_MS = 5_000
@@ -40,19 +55,12 @@ export const DEFAULT_EXTRACTION_DRAIN_TIMEOUT_MS = 5_000
 /** Default output token cap for the LLM memory extraction prompt. */
 export const DEFAULT_EXTRACTION_MAX_OUTPUT_TOKENS = 1_024
 
-/** Ephemeral `agent_events.type` used by {@link createEventBackedCursorStore} to persist extraction cursors. */
-export const MEMORY_EXTRACTION_CURSOR_EVENT_TYPE = 'memory.extraction_cursor' as const
-
-/** Default maximum number of session cursors cached in memory by {@link createEventBackedCursorStore}. */
+/** Default maximum number of session cursors cached in memory by cursor stores. */
 export const DEFAULT_MAX_CACHED_CURSOR_SESSIONS = 2_048
 
-const MIN_COALESCE_MS = 50
-const MAX_COALESCE_MS = 60_000
+const MAX_DIALOGUE_LINE_CHARS = 1_500
 const MIN_CONFIDENCE_BOUND = 0
 const MAX_CONFIDENCE_BOUND = 1
-const MIN_BATCH_CANDIDATES = 1
-const MAX_BATCH_CANDIDATES = 32
-const MAX_DIALOGUE_LINE_CHARS = 1_500
 const HTTP_STATUS_SERVICE_UNAVAILABLE = 503
 const EXTRACTION_CURSOR_TURN_ID = 'system:memory-extraction-cursor'
 const CURSOR_SCAN_PAGE_SIZE = 500
@@ -80,39 +88,6 @@ export const ExtractionRejectionReason = {
 /** Union of all valid {@link ExtractionRejectionReason} values. */
 export type ExtractionRejectionReason =
   (typeof ExtractionRejectionReason)[keyof typeof ExtractionRejectionReason]
-
-/**
- * Zod v4 configuration schema governing {@link MemoryExtractor} debouncing and trust boundaries.
- */
-export const ExtractionConfigSchema = z
-  .object({
-    coalesceMs: z
-      .number()
-      .int()
-      .min(MIN_COALESCE_MS)
-      .max(MAX_COALESCE_MS)
-      .default(DEFAULT_EXTRACTION_COALESCE_MS),
-    minConfidence: z
-      .number()
-      .min(MIN_CONFIDENCE_BOUND)
-      .max(MAX_CONFIDENCE_BOUND)
-      .default(DEFAULT_EXTRACTION_MIN_CONFIDENCE),
-    maxGroupChatterConfidence: z
-      .number()
-      .min(MIN_CONFIDENCE_BOUND)
-      .max(MAX_CONFIDENCE_BOUND)
-      .default(DEFAULT_MAX_GROUP_CHATTER_CONFIDENCE),
-    maxCandidatesPerBatch: z
-      .number()
-      .int()
-      .min(MIN_BATCH_CANDIDATES)
-      .max(MAX_BATCH_CANDIDATES)
-      .default(DEFAULT_MAX_CANDIDATES_PER_BATCH),
-  })
-  .strict()
-
-/** Parsed extraction configuration inferred from {@link ExtractionConfigSchema}. */
-export type ExtractionConfig = z.infer<typeof ExtractionConfigSchema>
 
 const ExtractedCandidateSchema = z
   .object({
@@ -147,48 +122,15 @@ export interface ExtractionLogger {
 }
 
 /**
- * Explicit session provenance attached to every extraction trigger for namespace routing.
+ * Read-only session event reader satisfied by both `EventAppender` and `ctx.agent` (`AgentServiceApi`).
  */
-export interface ExtractionSessionContext {
-  readonly sessionId: string
-  readonly scene: MemoryScene
-  readonly platform: string
-  readonly guildId?: string | null
-  readonly channelId?: string | null
-  readonly userId?: string | null
-  /** Only privileged/admin sessions may promote memories into the `global` namespace. */
-  readonly isAdminSession?: boolean
-  /** Allow explicit `visibility: 'public'` user memories when extracted from a DM (`false` default). */
-  readonly shouldAllowPublicUserMemoryFromDirect?: boolean
+export interface SessionEventReader {
+  loadAllEvents?(sessionId: string, afterSeq?: number): Promise<readonly AgentEventRecord[]>
+  listEvents?(
+    sessionId: string,
+    query?: { readonly afterSeq?: number; readonly limit?: number },
+  ): Promise<{ readonly items: readonly AgentEventRecord[]; readonly nextCursor: string | null }>
 }
-
-/**
- * Candidate memory emitted by a {@link MemoryCandidateExtractorFn} prior to guardrail enforcement.
- */
-export interface ExtractedMemoryCandidate {
-  readonly namespaceType: MemoryNamespaceType
-  readonly category: MemoryCategory
-  readonly title: string
-  readonly content: string
-  readonly confidence: number
-  readonly visibility?: MemoryVisibility
-}
-
-/**
- * Input passed to a {@link MemoryCandidateExtractorFn} containing only unextracted dialogue events.
- */
-export interface MemoryCandidateExtractorInput {
-  readonly context: ExtractionSessionContext
-  readonly events: readonly AgentEventRecord[]
-  readonly signal: AbortSignal
-}
-
-/**
- * Injectable asynchronous candidate extractor callback (LLM-backed or deterministic in tests).
- */
-export type MemoryCandidateExtractorFn = (
-  input: MemoryCandidateExtractorInput,
-) => Promise<readonly ExtractedMemoryCandidate[]>
 
 /**
  * Optional persistence seam for per-session `lastExtractedSeq` cursors.
@@ -224,8 +166,8 @@ export interface ExtractionRunResult {
  * Construction options for {@link MemoryExtractor}.
  */
 export interface MemoryExtractorOptions {
-  readonly appender: EventAppender
-  readonly memoryService: MemoryService
+  readonly appender: SessionEventReader
+  readonly memoryService: MemoryServiceApi
   readonly extractCandidates: MemoryCandidateExtractorFn
   readonly config?: Partial<ExtractionConfig>
   readonly cursorStore?: ExtractionCursorStore
@@ -426,6 +368,132 @@ export function createEventBackedCursorStore(
   options?: EventBackedCursorStoreOptions,
 ): ExtractionCursorStore {
   return new EventBackedCursorStore(appender, options)
+}
+
+/**
+ * Options accepted by {@link createDbBackedCursorStore}.
+ */
+export interface DbBackedCursorStoreOptions {
+  /** Maximum number of session cursors cached in memory in LRU order (defaults to `2_048`). */
+  readonly maxCachedSessions?: number
+  /** Optional wall-clock returning UTC epoch milliseconds. */
+  readonly now?: () => number
+}
+
+/**
+ * Create a durable {@link ExtractionCursorStore} backed exclusively by `@elysia-ai/plugin-memory`'s
+ * own `memory__extraction_cursors` table (100% Single-Writer Redline 6 compliant on SQLite + PG16).
+ */
+export function createDbBackedCursorStore(
+  db: SessionDbHandle,
+  options?: DbBackedCursorStoreOptions,
+): ExtractionCursorStore {
+  const maxCachedSessions = normalizeMaxCachedCursorSessions(options?.maxCachedSessions)
+  const now = options?.now ?? Date.now
+  const cachedCursors = new Map<string, number>()
+
+  function touchCache(sessionId: string): number | undefined {
+    const existing = cachedCursors.get(sessionId)
+    if (existing === undefined) return undefined
+    cachedCursors.delete(sessionId)
+    cachedCursors.set(sessionId, existing)
+    return existing
+  }
+
+  function setCache(sessionId: string, seq: number): void {
+    cachedCursors.delete(sessionId)
+    cachedCursors.set(sessionId, seq)
+    while (cachedCursors.size > maxCachedSessions) {
+      const oldest = cachedCursors.keys().next().value
+      if (oldest === undefined) break
+      cachedCursors.delete(oldest)
+    }
+  }
+
+  async function loadFromDb(sessionId: string): Promise<number> {
+    const row = await asMemoryDb(db.kysely)
+      .selectFrom('memory__extraction_cursors')
+      .select(['last_extracted_seq'])
+      .where('session_id', '=', sessionId)
+      .executeTakeFirst()
+    return row ? normalizeCursorSeq(Number(row.last_extracted_seq)) : 0
+  }
+
+  return {
+    async get(sessionId: string): Promise<number> {
+      const cached = touchCache(sessionId)
+      if (cached !== undefined) return cached
+      const persisted = await loadFromDb(sessionId)
+      setCache(sessionId, persisted)
+      return persisted
+    },
+    async set(sessionId: string, seq: number): Promise<void> {
+      const targetSeq = normalizeCursorSeq(seq)
+      const currentSeq = touchCache(sessionId) ?? (await loadFromDb(sessionId))
+      if (targetSeq <= currentSeq) {
+        setCache(sessionId, currentSeq)
+        return
+      }
+      const updatedAt = now()
+      await db.transaction(async (trx) => {
+        const memoryTrx = asMemoryDb(trx)
+        const existing = await memoryTrx
+          .selectFrom('memory__extraction_cursors')
+          .select(['last_extracted_seq'])
+          .where('session_id', '=', sessionId)
+          .executeTakeFirst()
+        if (existing) {
+          if (Number(existing.last_extracted_seq) < targetSeq) {
+            await memoryTrx
+              .updateTable('memory__extraction_cursors')
+              .set({ last_extracted_seq: targetSeq, updated_at: updatedAt })
+              .where('session_id', '=', sessionId)
+              .execute()
+          }
+          return
+        }
+        await memoryTrx
+          .insertInto('memory__extraction_cursors')
+          .values({
+            session_id: sessionId,
+            last_extracted_seq: targetSeq,
+            updated_at: updatedAt,
+          })
+          .execute()
+      })
+      setCache(sessionId, targetSeq)
+    },
+    clear(): void {
+      cachedCursors.clear()
+    },
+  }
+}
+
+async function loadSessionEventsAfterSeq(
+  reader: SessionEventReader,
+  sessionId: string,
+  afterSeq: number,
+): Promise<readonly AgentEventRecord[]> {
+  if (typeof reader.loadAllEvents === 'function') {
+    return reader.loadAllEvents(sessionId, afterSeq)
+  }
+  if (typeof reader.listEvents !== 'function') {
+    return []
+  }
+  const collected: AgentEventRecord[] = []
+  let cursor = afterSeq
+  while (true) {
+    const page = await reader.listEvents(sessionId, {
+      afterSeq: cursor,
+      limit: CURSOR_SCAN_PAGE_SIZE,
+    })
+    for (const item of page.items) {
+      collected.push(item)
+    }
+    if (page.nextCursor === null || page.items.length === 0) break
+    cursor = Number(page.nextCursor)
+  }
+  return collected
 }
 
 function isExtractableDialogueEvent(event: AgentEventRecord): boolean {
@@ -691,9 +759,9 @@ export function routeExtractedCandidates(
  * Advances `lastExtractedSeq` strictly after all accepted memories persist cleanly to
  * `agent_memories`, ensuring failed runs retry idempotently without losing dialogue history.
  */
-export class MemoryExtractor {
-  readonly #appender: EventAppender
-  readonly #memoryService: MemoryService
+export class MemoryExtractor implements MemoryExtractorApi {
+  readonly #appender: SessionEventReader
+  readonly #memoryService: MemoryServiceApi
   readonly #extractCandidates: MemoryCandidateExtractorFn
   readonly #config: ExtractionConfig
   readonly #cursorStore: ExtractionCursorStore
@@ -893,7 +961,7 @@ export class MemoryExtractor {
   ): Promise<ExtractionRunResult> {
     this.#assertOpen(context.sessionId)
     const cursorSeq = await this.#cursorStore.get(context.sessionId)
-    const rawEvents = await this.#appender.loadAllEvents(context.sessionId, cursorSeq)
+    const rawEvents = await loadSessionEventsAfterSeq(this.#appender, context.sessionId, cursorSeq)
     const dialogueEvents = rawEvents.filter(isExtractableDialogueEvent)
     if (dialogueEvents.length === 0) {
       return buildSkippedExtractionResult(context.sessionId, cursorSeq)

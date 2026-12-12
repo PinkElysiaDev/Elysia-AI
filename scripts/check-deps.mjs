@@ -84,6 +84,7 @@ const WEBUI_CLIENT_PACKAGE = '@elysia-ai/webui-client'
 const STARTER_PACKAGE = '@elysia-ai/starter'
 const ADAPTER_BILILIVE_PACKAGE = '@elysia-ai/adapter-bililive'
 const PLUGIN_JUKEBOX_PACKAGE = '@elysia-ai/plugin-jukebox'
+const PLUGIN_MEMORY_PACKAGE = '@elysia-ai/plugin-memory'
 const PLUGIN_TTS_PACKAGE = '@elysia-ai/plugin-tts'
 const PLUGIN_LIVE_STUDIO_PACKAGE = '@elysia-ai/plugin-live-studio'
 const CORDIS_PACKAGE = 'cordis'
@@ -133,6 +134,8 @@ const TABLE_WRITER_OWNERS = new Map([
   ['jukebox__play_history', PLUGIN_JUKEBOX_PACKAGE],
   ['jukebox__blocks', PLUGIN_JUKEBOX_PACKAGE],
   ['tts__channels', PLUGIN_TTS_PACKAGE],
+  ['memory__entries', PLUGIN_MEMORY_PACKAGE],
+  ['memory__extraction_cursors', PLUGIN_MEMORY_PACKAGE],
   ['live_studio__instant_rules', PLUGIN_LIVE_STUDIO_PACKAGE],
   ['live_studio__overlay_tokens', PLUGIN_LIVE_STUDIO_PACKAGE],
 ])

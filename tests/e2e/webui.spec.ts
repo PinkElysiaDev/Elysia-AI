@@ -15,6 +15,7 @@ import {
   OverlayViewKind,
 } from '@elysia-ai/plugin-live-studio'
 import { createLive2dPlugin, type Live2dService } from '@elysia-ai/plugin-live2d'
+import { createMemoryPlugin } from '@elysia-ai/plugin-memory'
 import { createTempWorkspace, type TempWorkspace } from '@elysia-ai/test-utils'
 import { expect, type Page, test, type WebSocketRoute } from '@playwright/test'
 import { z } from 'zod'
@@ -413,6 +414,7 @@ test.describe('WebUI Studio Playwright E2E (E2E-01 ~ E2E-03)', () => {
     page,
   }) => {
     server = await startLiveWebuiServer()
+    await server.runtime.kernel.mountRootChild(RootChildGroup.BUSINESS, createMemoryPlugin())
     await signInWorkbench(page, server.baseUrl)
     await page.getByRole('button', { name: '记忆浏览器' }).click()
 

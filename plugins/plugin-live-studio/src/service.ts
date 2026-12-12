@@ -21,7 +21,7 @@ import {
   type LlmStreamChunk,
   type MemoryNamespaceSelector,
   MemoryScene,
-  type MemoryService,
+  type MemoryServiceApi,
   type PrincipalRef,
   toMemoryPromptSlotItems,
 } from '@elysia-ai/agent'
@@ -924,9 +924,10 @@ export class LiveStudioService extends Service implements LiveStudioServiceApi {
     agent: AgentServiceApi,
     batch: LiveEventBatch,
   ): Promise<string> {
-    const agentWithMemory = agent as unknown as { readonly memory?: MemoryService }
+    const agentWithMemory = agent as unknown as { readonly memory?: MemoryServiceApi | null }
     if (
       agentWithMemory.memory === undefined ||
+      agentWithMemory.memory === null ||
       typeof agentWithMemory.memory.recall !== 'function'
     ) {
       return ''
