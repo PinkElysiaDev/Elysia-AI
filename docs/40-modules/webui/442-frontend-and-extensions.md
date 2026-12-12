@@ -185,7 +185,7 @@ flowchart TB
 - **动态稀疏权重等级编辑器**：默认清晰展示 `blocked(0)` / `member(10)` / `admin(100)`，管理员可自由插入中间等级（如 `moderator(50)`）或更高层级（如 `owner(1000)`），保存即走 **L0 热生效**，零数据迁移；
 - **语义化能力策略矩阵**：左侧列出所有插件注册的语义能力点（如 `agent.shell.exec`、`command.ban`），`permission_policies` 矩阵单元格严格配置 `allow` / `deny`（高危工具人工审批由 Agent 工具策略与五闸管道独立治理，不混入权限策略表），后端若检测到权限继承环路，前端立即标红拒绝保存（Fail-Closed）；
 - **多 Bot 频道路由覆写**：按频道配置 `shared` / `mention-only` / `primary-bot` / `exclusive-auto` 四种模式（彻底告别 Koishi `assignee` 暗箱锁死）；
-- **四维记忆浏览器（`MemoryPage.tsx`）**：独立 `/memory` 工作台视图，按 `global` / `guild` / `channel` / `user` 四维过滤浏览、检索、新建、编辑、切换 `isPrivate` 私密标记及经无障碍 `ConfirmDialog` 二次确认删除 `agent_memories`（支持游标分页，DB 离线时自动降级提示）。
+- **四维记忆浏览器（`MemoryPage.tsx`）**：独立 `/memory` 工作台视图，按 `global` / `guild` / `channel` / `user` 四维过滤浏览、检索、新建、编辑、切换 `isPrivate` 私密标记及经无障碍 `ConfirmDialog` 二次确认删除 `memory__entries`（由 `Elysia-Plugins/@elysia-ai/plugin-memory` 提供，支持游标分页，DB 或记忆插件离线时自动降级提示）。
 
 ### 3.5 双层安全 UI 扩展：90% 声明式 Schema + 10% 可真正运行的 MCP Apps 沙箱 iframe
 

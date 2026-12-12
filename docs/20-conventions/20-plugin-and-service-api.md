@@ -296,18 +296,20 @@ export default definePlugin({
 | 14 | `ctx.fusion` | `@elysia-ai/bot-agent` | Bot×Agent 原生双向融合桥：群聊旁听缓冲、防抖合批、Command↔Tool 双向桥接、StreamHub 多端流式投影与跨端交互审批 | `bridgeCommandAsTool()`、`exposeToolAsCommand()`、`attachChannel(config)`、`projectStream()` | [总体系统架构](../10-architecture/10-system-architecture.md) |
 | 15 | `ctx.webui` | `@elysia-ai/webui` | 常驻控制平面（基于 Hono），**不强依赖 `ctx.db`**，L1 热重载全程零断连；提供管理控制台、RPC/WS、UI Slot 与 MCP App 承载 | `registerRoute()`、`registerRpc()`、`registerSlot()`、`registerMcpApp()`、`broadcast()` | [总体系统架构](../10-architecture/10-system-architecture.md) |
 
-### 5.3 官方 L6 垂直扩展插件服务键（与核心服务严格分账）
+### 5.3 官方 L6 扩展插件服务键（与核心服务严格分账）
 
-以下 6 个服务键属于官方 B 站直播 Vtuber 插件套件 (`Elysia-Vtuber/docs/60-vtuber-plugins/60-vtuber-suite-overview.md`)，**与上方 4+15 个核心服务严格分账**：它们均为按需启用的 L6 插件，通过标准 `Service` 类与 `declare module '@elysia-ai/kernel'` 扩充注册。**架构单向红线：L0–L5 任意核心包严禁反向依赖或硬引用下述扩展服务键**；上层插件之间的可选联动一律通过 `ctx.get('<key>', true)` 严格探测或子插件隔离接入。
+以下 8 个服务键属于官方通用能力仓 `Elysia-Plugins`（`Elysia-Plugins/docs/README.md`）与 B 站直播 Vtuber 套件 `Elysia-Vtuber`（`Elysia-Vtuber/docs/60-vtuber-plugins/60-vtuber-suite-overview.md`），**与上方 4+15 个核心服务严格分账**：它们均为按需启用的 L6 插件，通过标准 `Service` 类与 `declare module '@elysia-ai/kernel'` 扩充注册。**架构单向红线：L0–L5 任意核心包严禁反向依赖或硬引用下述扩展服务键**；上层插件之间的可选联动一律通过 `ctx.get('<key>', true)` 严格探测或子插件隔离接入。
 
-| # | 服务键 | 所属 L6 包 | 强依赖（`inject`） | 主要职责 | 专属规范 |
+| # | 服务键 | 所属仓库与 L6 包 | 强依赖（`inject`） | 主要职责 | 专属规范 |
 |---|---|---|---|---|---|
-| 1 | `ctx.bililive` | `@elysia-ai/adapter-bililive` | `['protocol', 'identity', 'db']` | B 站直播 `open` / `hybrid` / `web` 三模协议接入、连击合并、三层防回声与直播领域事件派发 | 61-adapter-bililive.md (`Elysia-Vtuber/docs/60-vtuber-plugins/61-adapter-bililive.md`) |
-| 2 | `ctx.audio` | `@elysia-ai/plugin-audio` | `['config']` | 托管无状态 `audio-executor` 的 `music` / `voice` 双总线播放、自动闪避（Auto-Ducking）与 30Hz 实时电平流 | 62-plugin-audio.md (`Elysia-Vtuber/docs/60-vtuber-plugins/62-plugin-audio.md`) |
-| 3 | `ctx.live2d` | `@elysia-ai/plugin-live2d` | `['config']` | 跨平台 WebGL2 模型渲染中心（`fstat` 限域校验、表情/动作/换装/舞台、30Hz 音频口型同步、`/public/plugin-live2d` 与 OBS `/overlay/live2d`） | 63-plugin-live2d.md (`Elysia-Vtuber/docs/60-vtuber-plugins/63-plugin-live2d.md`) |
-| 4 | `ctx.jukebox` | `@elysia-ai/plugin-jukebox` | `['audio', 'commands', 'permissions', 'identity', 'db']` | 6 音源多平台点歌台、舰长/SC 插队、双重黑名单、空闲歌单轮播与持久化播放队列 | 64-plugin-jukebox.md (`Elysia-Vtuber/docs/60-vtuber-plugins/64-plugin-jukebox.md`) |
-| 5 | `ctx.tts` | `@elysia-ai/plugin-tts` | `['audio', 'db']` | 多通道 HTTP/流式 TTS 语音合成、句级并行预合成队列、打断播报与本地 LRU 音频缓存 | 65-plugin-tts.md (`Elysia-Vtuber/docs/60-vtuber-plugins/65-plugin-tts.md`) |
-| 6 | `ctx.liveStudio` | `@elysia-ai/plugin-live-studio` | `['runtime', 'db']` | 零 Token 即时规则、高密度弹幕自适应攒批认知（`AdaptiveBatcher`）、OBS 5 路只读叠加层（含 `/overlay/live2d`）与导播台扩展 | 66-plugin-live-studio.md (`Elysia-Vtuber/docs/60-vtuber-plugins/66-plugin-live-studio.md`) |
+| 1 | `ctx.memory` | `Elysia-Plugins` · `@elysia-ai/plugin-memory` | `['db']` | 四维长期记忆（`global`/`guild`/`channel`/`user`）、回合后增量提炼、Dream 整合与身份合并重绑 | `Elysia-Plugins/docs/61-plugin-memory.md` |
+| 2 | `ctx.mcp` | `Elysia-Plugins` · `@elysia-ai/plugin-mcp` | `['agent']` | MCP `stdio` / `streamable_http` 客户端生命周期与两阶段代际原子工具替换 | `Elysia-Plugins/docs/62-plugin-mcp.md` |
+| 3 | `ctx.tts` | `Elysia-Plugins` · `@elysia-ai/plugin-tts` | `['db']` | 多通道语音合成（支持无头 `synthesize()`、出站内容审查与可选 `ctx.audio` 播报及本地 LRU 缓存） | `Elysia-Plugins/docs/65-plugin-tts.md` |
+| 4 | `ctx.bililive` | `Elysia-Vtuber` · `@elysia-ai/adapter-bililive` | `['protocol', 'identity', 'db']` | B 站直播 `open` / `hybrid` / `web` 三模协议接入、连击合并、三层防回声与直播领域事件派发 | `Elysia-Vtuber/docs/60-vtuber-plugins/61-adapter-bililive.md` |
+| 5 | `ctx.audio` | `Elysia-Vtuber` · `@elysia-ai/plugin-audio` | `['config']` | 托管无状态 `audio-executor` 的 `music` / `voice` 双总线播放、自动闪避（Auto-Ducking）与 30Hz 实时电平流 | `Elysia-Vtuber/docs/60-vtuber-plugins/62-plugin-audio.md` |
+| 6 | `ctx.live2d` | `Elysia-Vtuber` · `@elysia-ai/plugin-live2d` | `['config']` | 跨平台 WebGL2 模型渲染中心（`fstat` 限域校验、表情/动作/换装/舞台、WS 限流、30Hz 口型同步与 `/overlay/live2d`） | `Elysia-Vtuber/docs/60-vtuber-plugins/63-plugin-live2d.md` |
+| 7 | `ctx.jukebox` | `Elysia-Vtuber` · `@elysia-ai/plugin-jukebox` | `['audio', 'commands', 'permissions', 'identity', 'db']` | 6 音源多平台点歌台、舰长/SC 插队、双重黑名单、空闲歌单轮播与持久化播放队列 | `Elysia-Vtuber/docs/60-vtuber-plugins/64-plugin-jukebox.md` |
+| 8 | `ctx.liveStudio` | `Elysia-Vtuber` · `@elysia-ai/plugin-live-studio` | `['runtime', 'db']` | 零 Token 即时规则、高密度弹幕自适应攒批认知（`AdaptiveBatcher`）、OBS 5 路只读叠加层与导播台扩展 | `Elysia-Vtuber/docs/60-vtuber-plugins/66-plugin-live-studio.md` |
 
 ---
 

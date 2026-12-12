@@ -1,6 +1,6 @@
 # 40 · 子模块设计总索引（Module Specifications Index）
 
-> **一句话定位**：本页是 Elysia-AI **6 大业务域、19 份子模块详细设计规范**的总导航地图，同时作为全仓「核心包 × 19 个服务键 × 12 张核心表 × 所属设计页」以及「跨模块核心类型唯一归属」的单一真相索引。
+> **一句话定位**：本页是 Elysia-AI **6 大业务域、19 份子模块详细设计规范**的总导航地图，同时作为全仓「核心包 × 19 个服务键 × 11 张核心表 × 所属设计页」以及「跨模块核心类型唯一归属」的单一真相索引。
 
 ---
 
@@ -70,7 +70,7 @@ flowchart TB
 | 编号 | 模块规范文档 | 对应源码包 | 一句话职责 |
 |---|---|---|---|
 | **411** | [跨平台协议模型、Universal 实体与 Element(h) 消息 AST](./protocol/411-protocol-and-elements.md) | `@elysia-ai/protocol` | `ctx.protocol`：统一入站事件、持久 `ChannelTarget`、标准消息元素 AST（Text/At/Image/Card/Button）与能力画像 |
-| **412** | [Adapter / Bot 基类、分段编码器与 Satori 联邦](./protocol/412-adapter-and-encoder.md) | `@elysia-ai/protocol` | `Adapter` / `Bot` 抽象基类、重连退避、限流器、多段消息编码器以及 `@elysia-ai/protocol/satori` 双向联邦 |
+| **412** | [Adapter / Bot 基类、分段编码器与 Satori 联邦](./protocol/412-adapter-and-encoder.md) | `@elysia-ai/protocol` / `Elysia-Plugins` | `Adapter` / `Bot` 抽象基类、重连退避、限流器、多段消息编码器以及 `@elysia-ai/adapter-satori` 双向联邦 |
 | **413** | [OneBot v11 与多平台官方适配器规范](./protocol/413-onebot-and-adapters.md) | `@elysia-ai/adapter-onebot` 等 | 首批 OneBot v11 协议适配实现规范与 Telegram / Discord / 飞书等官方适配器的统一契约测试标准 |
 
 ### 1.3 `runtime/` — L2 确定性机器人运行时域（5 份）
@@ -112,7 +112,7 @@ flowchart TB
 
 ## 二、全景映射矩阵（核心包 × 服务键 × 写入表 × 所属模块页）
 
-本表完整覆盖全仓 **4 个 Cordis 底座服务 + 15 个核心业务服务 = 19 个服务键**，以及 **全部 12 张核心数据库表的唯一写入属主（Single-Writer Ownership）**，确保零遗漏、零越权。
+本表完整覆盖全仓 **4 个 Cordis 底座服务 + 15 个核心业务服务 = 19 个服务键**，以及 **全部 11 张核心数据库表的唯一写入属主（Single-Writer Ownership）**，确保零遗漏、零越权。
 
 ### 2.1 Cordis 内置底座服务（4 个，均由 `@elysia-ai/kernel` 统一重导出）
 
@@ -123,9 +123,9 @@ flowchart TB
 | `ctx.reflect` | `@elysia-ai/kernel`（封装 `cordis`） | 无（纯内存服务表） | 服务注册、严格/宽松探测 `ctx.get(k, true)`、`isolate` 隔离域与调用方追踪器 | [401](./kernel/401-kernel-and-cordis.md)、[20-plugin-api](../20-conventions/20-plugin-and-service-api.md) |
 | `ctx.registry` | `@elysia-ai/kernel`（封装 `cordis`） | 无（纯内存 Fiber 树） | 插件 Fiber 树拓扑调度、依赖序销毁、`epoch` 版本化与 `inertia` 并发收敛 | [401](./kernel/401-kernel-and-cordis.md)、[13-lifecycle](../10-architecture/13-lifecycle.md) |
 
-### 2.2 Elysia-AI 核心业务服务（15 个）与 12 张核心表归属总表
+### 2.2 Elysia-AI 核心业务服务（15 个）与 11 张核心表归属总表
 
-| # | 层级 | 核心包 | 服务键 | 唯一写入的数据库表（共 12 张） | 非 DB 专属写入载体 | 所属模块页 |
+| # | 层级 | 核心包 | 服务键 | 唯一写入的数据库表（共 11 张） | 非 DB 专属写入载体 | 所属模块页 |
 |---|---|---|---|---|---|---|
 | 1 | L0 | `@elysia-ai/kernel` | `ctx.config` | 无（**零 DB 依赖**；发射 `config/reconciled` 交由 `ctx.db` 异步留档） | `elysia.config.json`、`data/secrets.json`、`data/backups/config/*` | [402-config-reconciler.md](./kernel/402-config-reconciler.md) |
 | 2 | L0 | `@elysia-ai/kernel` | `ctx.loader` | 无 | 无（托管内存 Fiber 树） | [403-loader-and-dev-hmr.md](./kernel/403-loader-and-dev-hmr.md) |
@@ -139,13 +139,13 @@ flowchart TB
 | 10 | L2 | `@elysia-ai/runtime` | `ctx.i18n` | 无 | 无（语言包注册表） | [422-commands-and-i18n.md](./runtime/422-commands-and-i18n.md) |
 | 11 | L2 | `@elysia-ai/runtime` | `ctx.scheduler` | **`scheduled_jobs`** | 无 | [425-identity-and-scheduler.md](./runtime/425-identity-and-scheduler.md) |
 | 12 | L3 | `@elysia-ai/agent` | `ctx.llm` | 无 | 无（模型 Provider 注册表） | [431-agent-loop-and-llm.md](./agent/431-agent-loop-and-llm.md) |
-| 13 | L3 | `@elysia-ai/agent` | `ctx.agent` | **`agent_sessions`**、**`agent_events`**、**`agent_approvals`**、**`agent_memories`** | `data/spills/*`、`data/exports/*` | [431](./agent/431-agent-loop-and-llm.md)、[432](./agent/432-session-log-and-memory.md)、[433](./agent/433-tools-security-and-sandbox.md)、[434](./agent/434-skills-mcp-and-subagents.md) |
+| 13 | L3 | `@elysia-ai/agent` | `ctx.agent` | **`agent_sessions`**、**`agent_events`**、**`agent_approvals`** | `data/spills/*`、`data/exports/*`（长期记忆表 `memory__*` 由 `Elysia-Plugins` 的 `ctx.memory` 独占管理） | [431](./agent/431-agent-loop-and-llm.md)、[432](./agent/432-session-log-and-memory.md)、[433](./agent/433-tools-security-and-sandbox.md)、[434](./agent/434-skills-mcp-and-subagents.md) |
 | 14 | L4 | `@elysia-ai/bot-agent` | `ctx.fusion` | 无（只读或调用 `ctx.agent` / `ctx.runtime` API） | 纯内存 Ambient Buffer 与 StreamHub | [435-bot-agent-fusion.md](./agent/435-bot-agent-fusion.md) |
 | 15 | L5 | `@elysia-ai/webui` | `ctx.webui` | 无（**严禁硬依赖 `ctx.db`**；仅经 `ctx.get('db', true)` 可选只读浏览） | `data/webui-auth.json` | [441](./webui/441-control-plane-and-rpc.md)、[442](./webui/442-frontend-and-extensions.md) |
 
 > **核对清单**：
 > - **15 个业务服务键**：`config`、`loader`、`db`、`protocol`、`runtime`、`commands`、`permissions`、`filters`、`identity`、`i18n`、`scheduler`、`llm`、`agent`、`fusion`、`webui`（全部到位，无别名分裂）。
-> - **12 张核心表**：`schema_migrations`（1）、`config_revisions`（2）、`users`（3）、`identities`（4）、`channels`（5）、`channel_rules`（6）、`permission_policies`（7）、`scheduled_jobs`（8）、`agent_sessions`（9）、`agent_events`（10）、`agent_approvals`（11）、`agent_memories`（12）（每张表严格对应单一写入属主）。
+> - **11 张核心表**：`schema_migrations`（1）、`config_revisions`（2）、`users`（3）、`identities`（4）、`channels`（5）、`channel_rules`（6）、`permission_policies`（7）、`scheduled_jobs`（8）、`agent_sessions`（9）、`agent_events`（10）、`agent_approvals`（11）（每张表严格对应单一写入属主；长期记忆表 `memory__entries` / `memory__extraction_cursors` 归属 `Elysia-Plugins/@elysia-ai/plugin-memory`）。
 
 ---
 
@@ -161,7 +161,7 @@ flowchart TB
 | `ScopePath`、`Disposable`、`AsyncDisposableFn`、`PageQuery`、`PageResult` | `@elysia-ai/kernel` | 四层作用域路径坐标、统一释放函数与游标分页标准契约 | 全仓所有包与插件 | [401](./kernel/401-kernel-and-cordis.md)、[20-plugin-api](../20-conventions/20-plugin-and-service-api.md) |
 | `ElysiaRootConfig`、`ConfigEntry`、`HotReloadLevel`、`ConfigValidationIssue`、`StaleWriteError`、`ConfigReconciledEvent` | `@elysia-ai/kernel` | 7 键根配置模型、L0/L1/L2 热更级别、行列错误载体与权威配置协调事件 | `database`、`webui`、`cli` 及各核心服务 | [402](./kernel/402-config-reconciler.md) |
 | `PluginStatusChangedEvent`、`EntryRuntimeRecord`、`ElysiaPluginManifest`、`PluginKind` | `@elysia-ai/kernel` | 插件条目运行快照、聚合状态变更事件与 `package.json#elysia` 清单契约 | `webui`、`cli`、插件生态 | [403](./kernel/403-loader-and-dev-hmr.md)、[20-plugin-api](../20-conventions/20-plugin-and-service-api.md) |
-| `DatabaseSchema`、`DbDialect`、`MigrationDefinition`、`CacheInvalidationBus` | `@elysia-ai/database` | 12 张核心表的 Kysely 强类型表定义、迁移接口与单/多实例失效总线 | `runtime`、`agent`、`webui`（仅类型/只读） | [30-database-schema.md](../30-data/30-database-schema.md) |
+| `DatabaseSchema`、`DbDialect`、`MigrationDefinition`、`CacheInvalidationBus` | `@elysia-ai/database` | 11 张核心表的 Kysely 强类型表定义、迁移接口与单/多实例失效总线 | `runtime`、`agent`、`webui`（仅类型/只读） | [30-database-schema.md](../30-data/30-database-schema.md) |
 | `InboundMessageEvent`、`InteractionEvent`、`BotStatusEvent`、`RequestEvent` | `@elysia-ai/protocol` | 协议层原始不可变入站 DTO（**不焊 `[Context.filter]`**） | `runtime`、`bot-agent`、适配器插件 | [411](./protocol/411-protocol-and-elements.md) |
 | `ChannelTarget`、`BotCapabilities` | `@elysia-ai/protocol` | **持久可序列化**的频道投递地址值对象与平台能力画像（跨 Turn/跨重启安全） | `runtime`、`bot-agent`、适配器插件（注：`agent` 内仅存不透明路由 JSON，不 import `protocol`） | [411](./protocol/411-protocol-and-elements.md) |
 | `Element`（`MessageElement`）、`h`、`UniversalUser`、`UniversalChannel`、`Adapter`、`Bot` | `@elysia-ai/protocol` | 跨平台富消息元素 AST 与构造器、通用实体与适配器/Bot 基类 | `runtime`、`bot-agent`、适配器插件 | [411](./protocol/411-protocol-and-elements.md)、[412](./protocol/412-adapter-and-encoder.md) |

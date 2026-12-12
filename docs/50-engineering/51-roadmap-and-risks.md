@@ -12,7 +12,7 @@
 
 本路线图严格遵循以下 **3 条排期铁律**：
 
-1. **物理依赖先行（DAG 拓扑单调推进）**：把 `@elysia-ai/kernel` 与 `@elysia-ai/database` 放在同一个 **M1** 里程碑一次性闭环，让 12 张核心表在 M1 就绪，后续 `config_revisions`、身份绑定、频道规则、`agent_events` 全部从第一行代码起直接落真表，零临时假数据返工。
+1. **物理依赖先行（DAG 拓扑单调推进）**：把 `@elysia-ai/kernel` 与 `@elysia-ai/database` 放在同一个 **M1** 里程碑一次性闭环，让 11 张核心表在 M1 就绪，后续 `config_revisions`、身份绑定、频道规则、`agent_events` 全部从第一行代码起直接落真表，零临时假数据返工。
 2. **真机反馈前置**：在 **M2** 结束时就必须连上真实 QQ 群（OneBot 11）跑通“指令快路径 + 群聊旁听 + Agent 工具慢路径”，在 **M3** 结束时就必须跑通“改配置/改 `database.url` 而 WebUI WS 全程不断线”的核心招牌体验。
 3. **里程碑硬闸门（Exit Gate）**：每一个里程碑结束必须通过 [50-testing-and-quality.md](./50-testing-and-quality.md) 中对应的 G1~G6 门禁及本里程碑专属验收项，**禁止带着未收尾的技术债提前开启下一里程碑**。
 
@@ -55,11 +55,11 @@ flowchart LR
 - **交付包**：`@elysia-ai/kernel`、`@elysia-ai/database`、`@elysia-ai/cli`（基础启动与关机）、`scripts/check-arch.mjs`
 - **核心交付项**：
   1. **`@elysia-ai/kernel`**：精确锁定 `cordis@4.0.0-rc.12` 并打上最小化 V6 补丁（`patches/cordis@4.0.0-rc.12.patch`，清理期禁注册新 effect + 诊断快照）；实现 `ctx.config`（`jsonc-parser` 保注释增量编辑 + 原子 `.tmp`/`rename` + Windows 锁重试 + `${secret:*}`/`${env:*}` 内存解析 + L0/L1/L2 分级分流）；实现 `ctx.loader` 声明式 `entries` 对账器；装配 Pino Exporter + 1000 条内存环形缓冲与双保险脱敏。
-  2. **`@elysia-ai/database`**：实现 `ctx.db`（Kysely + `better-sqlite3` WAL 黄金参数）；落地显式迁移引擎（SHA-256 防篡改校验和 + 迁移前 `VACUUM INTO` 自动备份）；编写 `0001_init_core.ts` 一次性建齐全部 **12 张核心表**；接入 `config/reconciled` 异步落账 `config_revisions`（消除 L0→L1 反向依赖）。
+  2. **`@elysia-ai/database`**：实现 `ctx.db`（Kysely + `better-sqlite3` WAL 黄金参数）；落地显式迁移引擎（SHA-256 防篡改校验和 + 迁移前 `VACUUM INTO` 自动备份 + 严格单语句插件 SQL 守卫）；编写 `0001_init_core.ts` 一次性建齐全部 **11 张核心表**；接入 `config/reconciled` 异步落账 `config_revisions`（消除 L0→L1 反向依赖）。
   3. **`@elysia-ai/cli`（基础版）**：`elysia init` / `elysia start` / `elysia config validate`；编排 P0→P3 冷启动与专用的 6 步 `shutdownKernel`（明确规避 Cordis 根 `root.fiber.dispose()` 重启陷阱）。
   4. **工程基建**：Monorepo 工作区、`tsconfig.base.json`（`erasableSyntaxOnly: true`）、G1/G2/G4/G5 门禁跑通。
 - **验收标准（Exit Criteria）**：
-  - `elysia start` 可用 Node ≥ 24.9 原生直跑启动并完成 12 张核心表迁移；
+  - `elysia start` 可用 Node ≥ 24.9 原生直跑启动并完成 11 张核心表迁移；
   - 修改 `elysia.config.json` 后原注释 100% 保留，`config_revisions` 自动记账且敏感密钥字段全部脱敏；
   - `SIGINT` 触发优雅关机，全部子 Fiber 按依赖逆序释放，退出码严格为 `0`。
 
@@ -97,7 +97,7 @@ flowchart LR
 - **交付包**：`@elysia-ai/agent`（全功能完备）、`@elysia-ai/bot-agent`（双向桥接与跨端审批）、`@elysia-ai/tools-core`（扩展工具集）、`@elysia-ai/runtime`（`ctx.scheduler` 完整持久化调度）
 - **核心交付项**：
   1. **五闸工具管道与跨端异步审批**：完整落齐 G1~G5 五闸管道，强化 `tools/pre-execute` 的 **`guard` 单调否决不可翻案断言** 与 `AbortSignal` 不可吞错熔断；落地 `agent_approvals` 原子 CAS 裁决，经 `ctx.fusion` 向聊天群交互卡片与 WebUI 审批中心同步分发、任一端裁决后立即反向更新/撤回另一端卡片，超时严格 Fail-Closed。
-  2. **三级上下文压缩与四维分层记忆**：落地大输出自动落盘 `data/spills/`、微裁剪、摘要遮蔽（`agent_events` 写 `surface = 'replace'` 锚点，永不删历史行）；落地 `agent_memories` 四维隔离（`global / guild / channel / user`）的 **Recall（按作用域与热度召回） / Extraction（Turn 结束后异步提炼） / Dream（空闲期去重合并与过期衰减）** 完整记忆管线。
+  2. **三级上下文压缩与四维分层记忆**：落地大输出自动落盘 `data/spills/`、微裁剪、摘要遮蔽（`agent_events` 写 `surface = 'replace'` 锚点，永不删历史行）；通过 `AgentMemoryStore` SPI 挂接 `Elysia-Plugins/@elysia-ai/plugin-memory`（`memory__entries` / `memory__extraction_cursors`）实现四维隔离（`global / guild / channel / user`）的 **Recall / Extraction / Dream** 完整记忆管线。
   3. **`SKILL.md` 生态与 428 技能门控**：实现约定目录 `skills/*/SKILL.md` 的按需目录索引加载与热刷新，配合 **428 技能门控（Skill Gate）** 机制（在模型尚未正式读取目标技能说明前，拦截受技能保护的高风险操作并返回结构化引导，确保模型先读规范再动手）。
   4. **MCP 两代原子交换**：内置 MCP Client 管理器，支持 stdio / Streamable HTTP 传输；当配置增删 MCP Server 时，在后台构建新一代连接并握手成功后通过**两代原子交换（Two-Generation Atomic Swap）**无缝切换工具注册表，旧一代待在途工具调用排空后再回收，绝不打断正在进行的对话。
   5. **Command ↔ Tool 双向原生桥接**：完善 `ctx.fusion` 的 `bridgeCommandAsTool()` 与 `exposeToolAsCommand()`，实现指令元数据自动投影为工具 JSON Schema，并严格透传触发用户的 `userId` 进行 `ctx.permissions` 统一鉴权。
@@ -108,9 +108,9 @@ flowchart LR
 
 #### M5 · 多平台生态与联邦扩展
 
-- **交付包**：`@elysia-ai/protocol/satori`、`@elysia-ai/adapter-satori`、`@elysia-ai/adapter-telegram`、`@elysia-ai/adapter-discord`、`@elysia-ai/adapter-lark`、`@elysia-ai/runtime`（完整频道路由与动态规则运营）
+- **交付包**：`Elysia-Plugins` 中的 `@elysia-ai/adapter-satori`、`@elysia-ai/adapter-telegram`、`@elysia-ai/adapter-discord`、`@elysia-ai/adapter-lark`，以及 `@elysia-ai/runtime`（完整频道路由与动态规则运营）
 - **核心交付项**：
-  1. **Satori v1 双向联邦桥**：在 `@elysia-ai/protocol/satori` 内置可开关的 **Satori Client**（直接接入现有海量社区 Satori 适配器，瞬间补齐长尾平台覆盖）与 **Satori Server**（将本地托管的 Bot 能力按标准 Satori 协议对外联邦暴露，供外部工具或跨实例编排消费），并提供轻量包装插件 `@elysia-ai/adapter-satori`。
+  1. **Satori v1 双向联邦桥**：在 `Elysia-Plugins/@elysia-ai/adapter-satori` 中实现可开关的 **Satori Client**（直接接入现有海量社区 Satori 适配器，瞬间补齐长尾平台覆盖）与 **Satori Server**（将本地托管的 Bot 能力按标准 Satori 协议对外联邦暴露，供外部工具或跨实例编排消费）。
   2. **主流跨国与办公平台官方适配器**：交付 `@elysia-ai/adapter-telegram`（支持流式消息编辑 `editMessageText` 与 Inline 审批按钮）、`@elysia-ai/adapter-discord`（支持 Slash Command 映射、Thread 线程会话与组件交互）、`@elysia-ai/adapter-lark`（飞书卡片流式更新与企业群权限对接）。
   3. **多 Bot 频道路由与跨平台运营完善**：完善 `channels.routing_mode`（`inherit` / `shared` / `mention-only` / `primary-bot` / `exclusive-auto` / `disabled`）与 WebUI 群管理抽屉；落地跨平台账号自助绑定码流程（用户可在 QQ 与 Telegram 间一键合并至同一 `users.id`，共享权限等级与 `user` 维记忆）；完善动态频道级 `channel_rules` 与批量配置下发。
 - **验收标准（Exit Criteria）**：
@@ -135,7 +135,7 @@ flowchart LR
 - **验收标准（Exit Criteria）**：
   - 自动化 CI/Nightly L4 混沌套件（`burst-soak` WAL + P99/RSS 断言、`abort-storm` 含 L1 热卸载、`sigkill-recovery` 500ms 内恢复）全绿，并在正式发布前由预发环境完成人工长周期浸泡演练；
   - SQLite 与 PostgreSQL 16 双库通过全部 G1~G6 门禁；
-  - `apps/starter` 与 L6 官方插件均仅依赖公开 `"exports"` 与 `"elysia"` 清单即可独立构建、加载、热重载并挂接 WebUI Slot / MCP App（经 `scripts/verify-exports.mjs` 与 `scripts/check-deps.mjs` 强制校验）。
+  - `Elysia-Plugins/apps/starter` 与全部 L6 官方插件均仅依赖公开 `"exports"` 与 `"elysia"` 清单即可独立构建、加载、热重载并挂接 WebUI Slot / MCP App（经 `scripts/verify-exports.mjs` 与 `scripts/check-deps.mjs` 强制校验）。
 
 ---
 
@@ -147,7 +147,7 @@ flowchart LR
 | **Phase 1** | **M2 协议与首个真机闭环** | `protocol` + `adapter-onebot` + `runtime` + `agent` 最小内核 + `bot-agent` | M1 | 真机 QQ 群指令 + 旁听注入 + Agent 工具流式回复 |
 | **Phase 1** | **M3 常驻 WebUI MVP** | `webui` + `webui-client` + `starter` | M1, M2 | **改 `database.url` WebUI WS 0 断连** + 50 项规则编辑器 |
 | **Phase 2** | **M4 完整 Agent 工程能力** | 五闸/CAS 审批 + 三级压缩 + 四维记忆 + `SKILL.md`/428 + MCP 原子换 + 双向桥 | M2, M3 | 双端 CAS 竞争单胜出 + 100 轮压缩稳态 + MCP 无损热换 |
-| **Phase 2** | **M5 多平台与 Satori 联邦** | `protocol/satori` 双向桥 + TG/Discord/飞书 + 多 Bot 路由 | M2, M3 | 跨平台统一身份共享记忆 + Satori 社区适配器即插即用 |
+| **Phase 2** | **M5 多平台与 Satori 联邦** | `adapter-satori` 双向桥 + TG/Discord/飞书 + 多 Bot 路由 | M2, M3 | 跨平台统一身份共享记忆 + Satori 社区适配器即插即用 |
 | **Phase 3** | **M6 生产加固与生态** | 子代理 + OS 沙箱 + MCP Apps + PG 16 + 双进程守护/OTel + 模板工程 | M4, M5 | CI/Nightly L4 混沌全绿 + SQLite/PG 双绿 + `v1.0.0` 发布 |
 | **并行扩展轨道** | **Vtuber 直播套件（V1→V2→V3）** | V1 `adapter-bililive` + `audio-executor` + `plugin-audio`；V2 `plugin-jukebox` + `plugin-tts`；V3 跨平台 WebGL2 `plugin-live2d` + `plugin-live-studio`（详见 60-vtuber-suite-overview.md (`Elysia-Vtuber/docs/60-vtuber-plugins/60-vtuber-suite-overview.md`)） | V1/V2 仅需 M2+M3；V3 合流 M4（**无需苦等 M5/M6**） | V2 产出零 LLM 独立点歌/语音播报台；V3 达成完整 AI Vtuber 工作站 + OBS `/overlay/live2d` + QQ/B 站跨平台身份记忆互通 |
 
@@ -209,7 +209,7 @@ flowchart LR
 | **R07** | **OS 级工具沙箱的跨平台差异（Win / macOS / Linux）** | 中 / 中 | Linux（`bubblewrap`/namespace）、macOS（`sandbox-exec`）与 Windows（Job Object/AppContainer）的底层隔离原语完全不统一，强行追求三端一致的原生沙箱极易拖垮 M6 进度或引入环境兼容灾难。 | 某平台本地安装缺少系统依赖（如无 userns 权限的容器宿主机）、沙箱启动报错导致工具全面瘫痪。 | ① 抽象统一 `SandboxBackend` 策略接口，按宿主能力在启动体检（`elysia doctor`）中探测并明确汇报隔离级别；<br>② 优先支持 Linux `bubblewrap` 与跨平台可选 Docker 容器后端。 | 当宿主无法提供 OS 级沙箱时，**绝不静默裸跑**：自动降级为“严格工作目录白名单 + 禁执行类工具或全部强制人工审批（Fail-Closed）”，并在 WebUI 醒目标示当前隔离等级。 |
 | **R08** | **多端审批并发与流式投影状态分裂** | 中 / 高 | 聊天群卡片与 WebUI 同时展示同一张待审批单，管理员可能在毫秒内双端同时点击；或弱网环境下 IM 平台重推同一条按钮回调，若无幂等与原子锁会触发工具重复执行。 | 同一 `tool_call_id` 出现两次执行记录、群内卡片状态与 WebUI 列表状态长期不一致。 | ① `agent_approvals` 设 `UNIQUE(session_id, turn_id, tool_call_id)` 幂等键；<br>② 审批更新强制走单条原子 CAS（`WHERE id = ? AND status = 'pending'`）；<br>③ StreamHub 统一单源广播 `agent/approval-resolved` 同步双端并支持 `lastSeq` 补洞。 | 回调重复投递直接返回幂等已决提示；若某端卡片因平台限制无法编辑撤回，补发一条简洁文本回执（“该审批已由管理员 X 批准/拒绝”）消除歧义。 |
 | **R09** | **配置热更写盘损坏（含 Windows 锁句柄）与误配锁死** | 中 / 高 | 直接覆盖写配置在断电或 Windows 杀毒软件短暂锁文件时易产生 0 字节损坏文件；管理员误填非法配置也可能导致下次启动反复失败。 | `CONFIG_WRITE_LOCKED` 错误、`CONFIG_SYNTAX_ERROR` 阻断启动、备份目录出现异常写入失败。 | ① 强制走“备份 → 同目录 `.tmp` → `fsync` → 原子 `rename` + 10 次线性退避 Windows 重试”；<br>② 写入前先过 Zod 全量预校验；<br>③ WebUI 独立于 DB 与业务插件运行。 | 写入失败自动回滚保留原文件；若文件被外部手工改坏，支持 `elysia start --safe-mode` 仅拉起常驻 WebUI，让管理员在线对照 `data/backups/config/` 一键还原历史版本。 |
-| **R10** | **第三方插件质量参差导致的进程拖垮或越权写表** | 高 / 中 | 社区插件可能抛出未捕获异步异常、在插件内死循环或企图越权修改框架核心 12 张表，危及整个 Bot 实例稳定性与数据完整性。 | 单插件频繁进入 `FAILED`、出现 `unhandledRejection`、插件迁移校验抛出前缀越权错误。 | ① Cordis Fiber `FAILED` 单向阀门杜绝崩溃重启死循环；<br>② 第三方建表迁移强制 `<plugin_short_name>__` 双下划线前缀运行时白名单校验；<br>③ 中间件与工具统一包在 `try/catch` + `MAX_DEPTH` + 超时熔断内。 | 故障插件自动局部隔离并推送诊断堆栈到 WebUI，其余插件与核心聊天不受影响；管理员可直接在 WebUI 禁用该 `entry`（L1 毫秒级卸载）并一键回滚配置。 |
+| **R10** | **第三方插件质量参差导致的进程拖垮或越权写表** | 高 / 中 | 社区插件可能抛出未捕获异步异常、在插件内死循环或企图越权修改框架核心 11 张表，危及整个 Bot 实例稳定性与数据完整性。 | 单插件频繁进入 `FAILED`、出现 `unhandledRejection`、插件迁移校验抛出前缀越权错误。 | ① Cordis Fiber `FAILED` 单向阀门杜绝崩溃重启死循环；<br>② 第三方建表迁移强制 `<plugin_short_name>__` 双下划线前缀与严格单语句 SQL 守卫校验；<br>③ 中间件与工具统一包在 `try/catch` + `MAX_DEPTH` + 超时熔断内。 | 故障插件自动局部隔离并推送诊断堆栈到 WebUI，其余插件与核心聊天不受影响；管理员可直接在 WebUI 禁用该 `entry`（L1 毫秒级卸载）并一键回滚配置。 |
 | **R11** | **B 站开放平台协议/风控变更与 `7007`/`7008` 场次冲突** | 高 / 高 | B 站开放平台长链鉴权、Web WBI 签名或发弹幕风控策略存在不定期变更；主播刷新身份码触发 `7007` 失效，进程强杀未及时调 `appEnd` 或多端同连单房间则引发 `7008` 重复开启冲突。 | 建连返回 `7007`（身份码失效）、`7008`（插件重复开启）或 `8002`（项目无权限），发射 `bililive/code-expired`；`hybrid`/`web` 出站弹幕连续返回风控限流或 WBI 握手失败。 | ① `adapter-bililive` 严格按错误码分类处置：`7007`/`8002` 立即停止重试并标 `needsAction: true`，杜绝无效轰炸 `appStart` 致封号；<br>② 插件停用/重载/关机经 `ctx.effect` LIFO 强制调用 `appEnd` 释放 `game_id`，根治遗留场次冲突；<br>③ 出站实施 `sendIntervalMs` 限流与三层防回声守卫，并支持 `open`/`hybrid`/`web` 三模 L1 热切。 | 遇 `7007`/`7008` 暂停自动重连并在导播台明确提示更新身份码或关闭主播中心冲突场次；Web 发弹幕风控时将 `hybrid` 一键降级为 `open` 合规只读（保留 TTS/Live2D/OBS 字幕输出）；`web` Cookie 失效时自动降级为匿名只读 `degraded` 态。 |
 | **R12** | **C++20 音频执行器跨平台解码、Cubism WebGL SDK 许可隔离与音频设备热拔插断流** | 中 / 高 | `native/audio-executor` 横跨 Windows（WASAPI + Media Foundation）、macOS（CoreAudio + AudioToolbox）、Linux（PulseAudio/ALSA + 可选 `ffmpegPath`）三端音频后端与 AAC/M4S 解码差异；Live2D Cubism WebGL Core（`live2dcubismcore.min.js`）受专有许可限制严禁入库；直播中拔插声卡/耳机易引起音频断流。 | CMake 三端编译失败或缺失解码器；执行器 `system.ping` 连续 2 次超时触发 `audio/executor-state = error`；播放突发 `player.ended(reason='error')`；或用户未放置 `sdkDir/live2dcubismcore.min.js`。 | ① `native/audio-executor` 构建与核心 TS 仓解耦，内置 OS 原生 AAC/M4S 解码并配可选 `ffmpegPath` 兜底；<br>② 音频执行器严格无状态且仅绑 `127.0.0.1` + 环境变量 `ELYSIA_AUDIO_TOKEN`，崩溃按 5s→60s 指数退避重拉；<br>③ `plugin-live2d` 改用跨平台 WebGL2 渲染（零 C++ 图形执行器），通过本地 `sdkDir` 按需加载 `live2dcubismcore.min.js` 并在缺失时诚实回退 `webgl-preview`（仓库零专有 SDK 提交）。 | 音频执行器崩溃或宿主无原生编译环境时仅局部降级 `plugin-audio`，绝不影响主进程与 WebUI；`plugin-live-studio` 按可选依赖优雅退化（无 Live2D 仍跑弹幕+TTS+OBS 字幕，音频设备拔除后自动切回系统默认设备并恢复点歌/TTS 队列）。 |
 | **R13** | **直播高密度弹幕洪峰触发 SQLite 写锁或误与常规 `ctx.fusion` 双重触发 LLM** | 高 / 高 | 直播高峰期每秒涌入数十条弹幕/点赞/进房事件：逐条同步落库会瞬间打满 SQLite 写锁拖慢全站；同时直播弹幕经 `protocol/message` 进入 `ctx.runtime`，若未与常规群聊 `ctx.fusion` 做好通道归属互斥，会造成同一批弹幕同时被 `ctx.fusion` 与 `plugin-live-studio` 的 `AdaptiveBatcher` **双重触发 LLM**，引发 Token 翻倍与自抢话。 | 日志出现 `SQLITE_BUSY` 或写事务 P99 `> 100ms`；同一直播间短时间内产生常规会话与 `live:bililive:<roomId>:<sessionId>` 两条并发 `Turn`，LLM 调用量翻倍。 | ① `adapter-bililive` 对观众统计与事件归档实施 **2 秒节流批量落库**，30Hz 音频电平与在线人数纯内存扇出，绝不落库亦不入 WebUI 环形缓冲；<br>② `plugin-live-studio` 纳管直播间时强制与 `ctx.fusion` 互斥（将对应 `bililive` 频道的常规聊天唤醒置为托管/关闭），确保认知只走 `InstantRuleEngine`（零 Token 截断）→ `AdaptiveBatcher` 单通道；<br>③ 启用 `highDensityThresholdPerMin` 自降频与 `live.stay_silent` 主动闭嘴工具。 | 洪峰超限时自动切入高密度节流档（拉长攒批间隔、仅保留 SC/上舰/房管与抽样弹幕），并支持导播台一键 `pauseAiAutoReply(true)` 降级为纯零 Token 即时规则 + 点歌模式；长期多直播间高并发场景无缝切换 `database.dialect = "postgres"` 至 PostgreSQL 16+。 |
@@ -222,5 +222,5 @@ flowchart LR
 - 总体系统架构与 Bot×Agent 融合全景：[10-system-architecture.md](../10-architecture/10-system-architecture.md)
 - Monorepo 仓库结构与 6 条硬依赖红线：[12-repo-and-file-structure.md](../10-architecture/12-repo-and-file-structure.md)
 - 全链路生命周期与崩溃恢复细节：[13-lifecycle.md](../10-architecture/13-lifecycle.md)
-- 数据库 12 张核心表与四分存储迁移引擎：[30-database-schema.md](../30-data/30-database-schema.md)、[31-storage-and-migrations.md](../30-data/31-storage-and-migrations.md)
+- 数据库 11 张核心表与四分存储迁移引擎：[30-database-schema.md](../30-data/30-database-schema.md)、[31-storage-and-migrations.md](../30-data/31-storage-and-migrations.md)
 - B 站直播 Vtuber 官方插件套件总览：60-vtuber-suite-overview.md (`Elysia-Vtuber/docs/60-vtuber-plugins/60-vtuber-suite-overview.md`)

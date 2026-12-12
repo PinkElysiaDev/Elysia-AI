@@ -134,7 +134,7 @@ Elysia-AI 需要一套经过生产级验证的插件生命周期与依赖注入�
 ## 4. 数据库与查询构建器：Kysely + `better-sqlite3`（默认）+ 可选 `pg`
 
 ### 4.1 要解决什么问题
-1. 个人与中小团队需要**零外部服务依赖、开箱即用**的嵌入式持久化存储（12 张核心表，涵盖用户身份、频道路由、权限策略、定时任务、Agent 事件溯源日志与审批记录）；
+1. 个人与中小团队需要**零外部服务依赖、开箱即用**的嵌入式持久化存储（11 张核心表，涵盖用户身份、频道路由、权限策略、定时任务、Agent 事件溯源日志与审批记录；插件表按需隔离扩展）；
 2. 中大型团队或多节点/重负载场景需要平滑升级到 **PostgreSQL**；
 3. 必须告别动态 ORM 的隐式自动建表和运行时魔法，做到**类型安全、SQL 透明、迁移显式可回滚**。
 
@@ -148,13 +148,13 @@ Elysia-AI 需要一套经过生产级验证的插件生命周期与依赖注入�
 | **Kysely + `better-sqlite3` / `pg`** | **原生一流（WAL 模式极致并发读）** | **原生一流** | **极高（纯 TS 类型安全 SQL 构建器，所写即所发 SQL）** | **极高（标准显式版本迁移 `schema_migrations`）** | **极轻（纯 TS 零二进制引擎、零代码生成）** |
 
 ### 4.3 最终选型
-- **查询构建器**：**Kysely**（纯 TypeScript 类型安全 SQL Query Builder），配合严格定义的 `DatabaseSchema` 类型覆盖 12 张核心表（详见 [30-database-schema.md](../30-data/30-database-schema.md)）。
+- **查询构建器**：**Kysely**（纯 TypeScript 类型安全 SQL Query Builder），配合严格定义的 `DatabaseSchema` 类型覆盖 11 张核心表（详见 [30-database-schema.md](../30-data/30-database-schema.md)）。
 - **默认驱动**：`better-sqlite3`（同步 C++ 绑定，开启 `WAL`、`busy_timeout = 5000`、`foreign_keys = ON`，单文件 `data/elysia.db` 零配置即可支撑高频 `agent_events` 写入）。
 - **可选生产驱动**：`pg`（PostgreSQL 连接池），通过 `elysia.config.json` 的 `database.dialect: "postgres"` 无缝切换。
 
 ### 4.4 明确代价与应对
 - **代价**：`better-sqlite3` 包含原生 C++ 模块（在冷门平台/新 Node 版本下需预编译二进制或构建工具）；Kysely 不自动生成关系对象嵌套 hydration。
-- **应对**：发布与文档明确锁死 Node 24 LTS（`prebuild-install` 覆盖全主流 OS/Arch），同时预留 `node:sqlite`（Node 24 内置稳定后）作为零原生编译降级驱动适配点；12 张核心表的仓储层封装在各自所属模块内部，屏蔽 SQL 方言差异（如 `JSONB` vs `TEXT JSON`、自增 ID 与时间格式，详见 [31-storage-and-migrations.md](../30-data/31-storage-and-migrations.md)）。
+- **应对**：发布与文档明确锁死 Node 24 LTS（`prebuild-install` 覆盖全主流 OS/Arch），同时预留 `node:sqlite`（Node 24 内置稳定后）作为零原生编译降级驱动适配点；11 张核心表的仓储层封装在各自所属模块内部，屏蔽 SQL 方言差异（如 `JSONB` vs `TEXT JSON`、自增 ID 与时间格式，详见 [31-storage-and-migrations.md](../30-data/31-storage-and-migrations.md)）。
 
 ---
 
@@ -263,7 +263,7 @@ Elysia-AI 需要一套经过生产级验证的插件生命周期与依赖注入�
 - **包管理与工作区**：**pnpm 10**（`packageManager: "pnpm@10.34.9"`），利用 `workspace:*` 协议与原生 `patchedDependencies` 管理 `cordis` 最小补丁。
 - **构建器**：**`tsdown`**（统一为 8 个核心包及 14 个官方插件输出纯净 ESM 产物与 `.d.ts` 类型声明；开发期依靠 Node 24 原生 type-stripping 直接指向 `.ts` 源码入口，并由 `scripts/ensure-built.mjs` 保障全新克隆自动构建）。
 - **测试框架**：**`vitest`**（支持单元测试、SQLite/PG 契约集成测试、Adapter 契约测试与 WebUI 组件测试，配合 `@vitest/coverage-v8` 与 Playwright E2E，详见 [50-testing-and-quality.md](../50-engineering/50-testing-and-quality.md)）。
-- **规范与门禁**：全仓统一采用 **Biome**（`biome.json`，执行 `pnpm run lint:format`）负责格式化与常规静态检查，**不引入 ESLint**；跨包架构边界与语法红线由纯 ESM + TypeScript Compiler API AST 门禁脚本 **`scripts/check-deps.mjs`**（含兼容入口 `scripts/check-arch.mjs`，对应 `pnpm run lint:arch`）统一强校验（6 条依赖红线、23 张核心/插件表写入属主、禁止 `enum`/装饰器/参数属性/CJS/通配事件/Zod v4 `.default({})`），配合 `scripts/verify-exports.mjs` 与 `scripts/docs-check.mjs` 构成完整闭环。
+- **规范与门禁**：全仓统一采用 **Biome**（`biome.json`，执行 `pnpm run lint:format`）负责格式化与常规静态检查，**不引入 ESLint**；跨包架构边界与语法红线由纯 ESM + TypeScript Compiler API AST 门禁脚本 **`scripts/check-deps.mjs`**（含兼容入口 `scripts/check-arch.mjs`，对应 `pnpm run lint:arch`）统一强校验（6 条依赖红线、三仓 24 张核心/插件表写入属主、禁止 `enum`/装饰器/参数属性/CJS/通配事件/Zod v4 `.default({})`），配合 `scripts/check-capabilities.mjs`、`scripts/verify-exports.mjs` 与 `scripts/docs-check.mjs` 构成完整闭环。
 
 ### 8.4 明确代价与应对
 - **代价**：`tsdown` 相对 Rollup 较新；Biome 不内置自定义跨包架构边界规则。

@@ -108,7 +108,7 @@ Elysia-AI 并非拍脑袋空想的产物，而是建立在对四个一线开源�
 - **Elysia-AI 落地机制**：
   - **静态骨架文件 `elysia.config.json`**：原生支持 **JSONC**（允许 `//` / `/* */` 注释与尾逗号），内置 `$schema` 强类型校验与**保留注释的原子写回**，结构严格收敛为顶层元信息与功能段（`$schema`、`schemaVersion`、`runtime`、`database`、`webui`、`agent`、`entries`），插件元信息（开关/过滤器/分组）与业务 `config` 彻底分离；
   - **密钥物理分离**：敏感字段在 `elysia.config.json` 中只写 `${secret:openai.apiKey}` 或 `${env:TELEGRAM_BOT_TOKEN}` 占位符，真实密钥落盘在受限权限的 `data/secrets.json`（不入版本库）或系统环境变量；
-  - **动态状态入库**：使用 Kysely 驱动 SQLite（开箱默认）与 PostgreSQL（生产扩展），清晰管理 **12 张核心数据库表**（`schema_migrations`、`users`、`identities`、`channels`、`channel_rules`、`permission_policies`、`scheduled_jobs`、`agent_sessions`、`agent_events`、`agent_approvals`、`agent_memories`、`config_revisions`），每次配置修改同步记入 `config_revisions` 支持一键回滚。
+  - **动态状态入库**：使用 Kysely 驱动 SQLite（开箱默认）与 PostgreSQL（生产扩展），清晰管理 **11 张核心数据库表**（`schema_migrations`、`users`、`identities`、`channels`、`channel_rules`、`permission_policies`、`scheduled_jobs`、`agent_sessions`、`agent_events`、`agent_approvals`、`config_revisions`），每次配置修改同步记入 `config_revisions` 支持一键回滚；四维长期记忆表由官方插件 `@elysia-ai/plugin-memory`（`Elysia-Plugins`）按 `memory__entries` / `memory__extraction_cursors` 独立迁移管理。
 
 ### 理念六：务实工程、拒绝低收益造轮子
 
@@ -147,8 +147,8 @@ Elysia-AI 并非拍脑袋空想的产物，而是建立在对四个一线开源�
 1. **一次绑定，全平台认人**：王工通过一次安全验证码流程，经 `ctx.identity` 将自己的飞书账号和 Telegram 账号分别写入 `identities` 表，指向 `users` 表中的同一个内部 `userId`。从此无论从哪个平台发消息，他的动态权限等级、语言偏好（`ctx.i18n`）和审批身份完全一致。
 2. **跨平台用户记忆接力**：
    - 下午 3 点，王工在飞书对机器人说：“帮我记一下，下周三下午两点和后端团队评审协议文档，提醒我提前一小时看 PR #42。”
-   - Agent 一边调用 `ctx.scheduler` 在 `scheduled_jobs` 表里落盘一条持久定时任务（绑定 `ChannelTarget`，可配置“优先投递到最近活跃平台”），一边将“协议文档评审与 PR #42”提炼写入 `agent_memories`（作用域 `user`，归属统一 `userId`）。
-3. **无缝切换频道续聊**：晚上 9 点，王工在 Telegram 问：“下周三那个评审我要提前看哪个 PR 来着？”Agent 根据统一 `userId` 检索 `agent_memories` 精准召回答案；哪怕他想接着下午飞书那场未完的讨论，也可以选择继续同一条 `AgentSession`——历史事件全在 `agent_events` 里，与聊天平台解耦。
+   - Agent 一边调用 `ctx.scheduler` 在 `scheduled_jobs` 表里落盘一条持久定时任务（绑定 `ChannelTarget`，可配置“优先投递到最近活跃平台”），一边经 `ctx.memory`（`@elysia-ai/plugin-memory`）将“协议文档评审与 PR #42”提炼写入 `memory__entries`（作用域 `user`，归属统一 `userId`）。
+3. **无缝切换频道续聊**：晚上 9 点，王工在 Telegram 问：“下周三那个评审我要提前看哪个 PR 来着？”Agent 根据统一 `userId` 检索 `memory__entries` 精准召回答案；哪怕他想接着下午飞书那场未完的讨论，也可以选择继续同一条 `AgentSession`——历史事件全在 `agent_events` 里，与聊天平台解耦。
 
 ### 场景三：多 Bot 共存与精细运营群（可覆盖频道路由 + 动态群规则）
 
@@ -173,7 +173,7 @@ Elysia-AI 并非拍脑袋空想的产物，而是建立在对四个一线开源�
 
 | 非目标项 | 为什么不做 | 我们的替代方案 |
 |---|---|---|
-| **1. 不做 Koishi v3 插件的二进制/直接兼容** | Koishi 依赖 Cordis v3、minato ORM、旧版 `Schema` 与 `koishi.yml` 元属性语义；若强行在 v4 上做 100% 兼容垫片，会把 v3 的所有历史包袱和六大痛点重新引回新框架。 | 提供清晰的概念对照与迁移指南；在协议层原生支持 **Satori 双向联邦**，允许旧 Koishi 实例与新 Elysia-AI 实例作为联邦节点长期协同过渡。 |
+| **1. 不做 Koishi v3 插件的二进制/直接兼容** | Koishi 依赖 Cordis v3、minato ORM、旧版 `Schema` 与 `koishi.yml` 元属性语义；若强行在 v4 上做 100% 兼容垫片，会把 v3 的所有历史包袱和六大痛点重新引回新框架。 | 提供清晰的概念对照与迁移指南；由官方插件 `@elysia-ai/adapter-satori`（`Elysia-Plugins`）基于协议层 `ProtocolMethods` 元表提供 **Satori 双向联邦**，允许旧 Koishi 实例与新 Elysia-AI 实例作为联邦节点长期协同过渡。 |
 | **2. 不做通用 IDE 或代码编辑器替代品** | ZCode / Cursor 的战场是本地文件树、LSP 补全、Git Diff 审查与终端编码；聊天 Bot 框架的主战场是多平台高并发群聊、跨平台身份、路由治理、异步审批与轻量 Agent 服务。 | Agent 工具体系预留标准插件与 MCP 接入点，有代码或自动化需求的用户可通过受控工具/MCP 接入，但内核与 WebUI 绝不膨胀为重型 IDE。 |
 | **3. 不做无上限造轮子与过度拆包** | 自研 ORM 表达式引擎、自研 Web 框架、把能力拆成 360 个微包，都会让前期研发与后期维护陷入泥潭。 | 核心基建直选 Hono / Kysely / Zod / pino / React 19；架构严格收口在 **8 个核心包 + 首批官方插件 + 2 个应用**，保持单一清晰依赖图。 |
 | **4. 不追求“零约束全自动自治”的失控 Agent** | 聊天群是高度不可信的多人输入环境，让 Agent 不经授权随意执行写操作、外发消息或修改自身权限，在生产中是不可接受的安全事故源。 | 坚持 Fail-Closed、能力声明权限、确认与执行同字节、高危操作强制跨端人工审批，把可控性置于炫技之上。 |

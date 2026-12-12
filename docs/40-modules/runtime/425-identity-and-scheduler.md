@@ -411,7 +411,7 @@ export interface SchedulerService extends Service {
 ### 8.1 关键设计权衡
 
 1. **为什么跨平台绑定验证码放内存 `PendingBindStore` 而不另建一张数据库表？**
-   - 绑定验证码生命周期仅 5 分钟，属于纯瞬态安全凭证；如果落库反而增加了清理负担与表膨胀风险，重启时让用户重新 `/bind` 获取一次新码即可，既安全又让核心表结构克制在 12 张。
+   - 绑定验证码生命周期仅 5 分钟，属于纯瞬态安全凭证；如果落库反而增加了清理负担与表膨胀风险，重启时让用户重新 `/bind` 获取一次新码即可，既安全又让核心表结构克制在 11 张。
 2. **为什么提醒工具选择“在 `ctx.scheduler` 里通过 `ctx.commands.register({ exposeAsTool: true })` 暴露”，而不是直接 `ctx.agent.registerTool`？**
    - 这严格守住了 **Monorepo 红线 2（L2 `@elysia-ai/runtime` 零反向依赖 L3 `@elysia-ai/agent`）**！同时带来了额外红利：人类既可以手敲 `/remind 9:00 开会` 零 Token 秒建提醒，也可以直接对 AI 说“明早 9 点提醒大家开会”，两条路径 100% 复用同一份 Zod 校验、同一份配额限流与同一套 `ctx.permissions` 权限检查。
 

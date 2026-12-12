@@ -1,17 +1,17 @@
 # 数据库表结构全量 DDL（Database Schema）
 
-> **一句话定位**：`ctx.db` 中的 **12 张核心表**是 Elysia-AI 结构化业务状态与 Agent 事件溯源的**唯一事实来源（Single Source of Truth）**，通过 Kysely 统一承载，默认运行在零运维的 SQLite（WAL 模式），并原生兼容 PostgreSQL 16+。
+> **一句话定位**：`ctx.db` 中的 **11 张核心表**（共 21 条核心索引）是 Elysia-AI 结构化业务状态与 Agent 事件溯源的**唯一事实来源（Single Source of Truth）**，通过 Kysely 统一承载，默认运行在零运维的 SQLite（WAL 模式），并原生兼容 PostgreSQL 16+。四维长期记忆表已拆分至官方通用插件仓 `Elysia-Plugins`（`@elysia-ai/plugin-memory`：`memory__entries`、`memory__extraction_cursors`），按插件迁移隔离管理。
 
-## 1. 先用大白话讲明白：为什么拆成这 12 张表？
+## 1. 先用大白话讲明白：为什么拆成这 11 张核心表？
 
-你可以把这 12 张核心表想象成**一栋图书馆里的 12 个分类档案柜**：
+你可以把这 11 张核心表想象成**一栋图书馆里的 11 个核心分类档案柜**：
 
 - **“人”的柜子**（`users`、`identities`）：自然人与各平台账号分开放，一个真人可以同时绑定 QQ、Telegram、Discord 多个马甲，换号或解绑也不会丢掉这个人的权限与记忆。
 - **“群和规矩”的柜子**（`channels`、`channel_rules`、`permission_policies`、`config_revisions`）：群的路由模式、插件过滤器规则、两层动态权限、配置变更审计各自独立建账，改一条群规则不需要动整份配置文件，也不会牵连其他群。
 - **“闹钟”的柜子**（`scheduled_jobs`）：Cron 周期任务和一次性延迟提醒统一持久化，进程重启后不会忘事，也不会重复狂发。
 - **“对话剧本与审批”的柜子**（`agent_sessions`、`agent_events`、`agent_approvals`）：会话索引、不可变事件流、跨端人工审批挂起单拆开存放——会话头负责秒级检索，事件流只追加不改写，审批单支持群聊和 WebUI 双端并发抢答且不撞车。
-- **“记忆笔记本”的柜子**（`agent_memories`）：按全局 / 服务器（群组）/ 频道 / 个人四维命名空间分层保存长期记忆，避免把群聊里的梗串台到私聊里。
-- **“馆藏目录变更册”的柜子**（`schema_migrations`）：记录每一次表结构演进的版本号与校验和，防止代码和数据库版本对不上号。
+- **“馆藏目录变更册”的柜子**（`schema_migrations`）：记录每一次核心与插件表结构演进的版本号与校验和，防止代码和数据库版本对不上号。
+- **插件扩展档案柜（按需启用，双下划线物理隔离）**：例如四维长期记忆表 `memory__entries` / `memory__extraction_cursors`（`Elysia-Plugins/docs/61-plugin-memory.md`）、多通道 TTS `tts__channels`（`Elysia-Plugins/docs/65-plugin-tts.md`）与直播套件 10 张表（`Elysia-Vtuber/docs/60-vtuber-plugins/60-vtuber-suite-overview.md`），零污染核心 11 表。
 
 > **核心拆表原则**：什么数据由谁负责写，就进谁的柜子；高频检索的元数据与高频追加的大流水拆表；绝不把不同生命周期、不同写入频率的数据混塞在同一张“万能大表”里。
 >
@@ -35,8 +35,9 @@
 | 8 | `agent_sessions` | Agent 会话元数据与路由索引 | `@elysia-ai/agent`（`ctx.agent`） | `ctx.fusion`（`@elysia-ai/bot-agent`）、`ctx.webui` | 经 `ctx.agent` 会话服务创建/归档/更新 |
 | 9 | `agent_events` | Agent 事件溯源核心流水 | `@elysia-ai/agent`（`ctx.agent` 事件追加器） | `ctx.fusion`（回放/投影）、`ctx.webui` | 严格 append-only，仅由 Turn 执行器追加 |
 | 10 | `agent_approvals` | 跨端异步人工审批挂起表 | `@elysia-ai/agent`（`ctx.agent` 审批协调器） | `ctx.fusion`（群聊审批卡片）、`ctx.webui` | 群聊/WebUI 均调用 `ctx.agent.resolveApproval()` |
-| 11 | `agent_memories` | 四维分层长期记忆表 | `@elysia-ai/agent`（`ctx.agent` 记忆服务） | `ctx.fusion`（上下文注入）、`ctx.webui` | 经记忆服务写入、召回与人工修订 |
-| 12 | `config_revisions` | 配置变更审计与回滚历史 | `@elysia-ai/database` 审计桥接器（监听配置协调事件） | `ctx.webui`（DB 在线时读历史，离线自动降级） | 监听 `config/reconciled` 异步落账，不反向阻塞 WebUI |
+| 11 | `config_revisions` | 配置变更审计与回滚历史 | `@elysia-ai/database` 审计桥接器（监听配置协调事件） | `ctx.webui`（DB 在线时读历史，离线自动降级） | 监听 `config/reconciled` 异步落账，不反向阻塞 WebUI |
+
+> **长期记忆表归属**：四维长期记忆表 `memory__entries` 与提炼游标表 `memory__extraction_cursors` 由 `Elysia-Plugins` 中的 `@elysia-ai/plugin-memory`（`ctx.memory`）通过 `plugin:memory` 迁移独立拥有（详见 `Elysia-Plugins/docs/61-plugin-memory.md`），核心库不保留闲置空表。
 
 ### 为什么死守“单一写入属主”？以 `removeUser` 为例
 
@@ -48,7 +49,7 @@
 
 ## 3. 全局 ER 关系图
 
-下图展示 12 张核心表之间的实体关系。其中**实线（`||--o{`）**代表同一写入域内的强物理外键关联，**虚线（`||..o{`）**代表跨写入域的逻辑引用（有意不加物理外键级联删除，以遵守单一写入属主原则并支持 `users` 软删除与异步归档）。
+下图展示 11 张核心表之间的实体关系。其中**实线（`||--o{`）**代表同一写入域内的强物理外键关联，**虚线（`||..o{`）**代表跨写入域的逻辑引用（有意不加物理外键级联删除，以遵守单一写入属主原则并支持 `users` 软删除与异步归档）。
 
 ```mermaid
 erDiagram
@@ -183,20 +184,6 @@ erDiagram
         integer resolved_at
     }
 
-    agent_memories {
-        text id PK
-        text namespace_type
-        text namespace_id
-        text category
-        text title
-        text content
-        real confidence
-        text source_session_id
-        integer last_recalled_at
-        integer created_at
-        integer updated_at
-    }
-
     config_revisions {
         integer rev PK
         text actor
@@ -216,7 +203,6 @@ erDiagram
     users ||..o{ permission_policies : "subject_id when user (逻辑引用)"
     channels ||..o{ channel_rules : "scope_id when channel (逻辑引用)"
     channels ||..o{ agent_sessions : "platform + channel_id (逻辑引用)"
-    agent_sessions ||..o{ agent_memories : "source_session_id (逻辑引用)"
 ```
 
 ---
@@ -233,7 +219,7 @@ Elysia-AI 的业务查询全部通过 **Kysely** 构建。为了让一套查询�
 | **主键 ID** | `TEXT` | `TEXT` | 单列业务主键一律使用 **UUIDv7**（标准 36 字符小写文本，由应用层生成）。原因：自带毫秒单调序，对 B-Tree 索引极其友好（几乎无页分裂），无需自增锁即可分布式生成，且在 SQLite/PG 间无缝迁移。 |
 | **自然复合主键** | `PRIMARY KEY (a, b)` | `PRIMARY KEY (a, b)` | `identities(platform, platform_uid)`、`channels(platform, channel_id)`、`agent_events(session_id, seq)` 直接使用自然复合主键，零多余代理键、天然去重、范围扫描极快。 |
 | **位标志（`flags`）** | `INTEGER` | `BIGINT` | 仅使用低 31 位安全整数位（`0` ~ `30` 位），防止 JS 位运算符号位溢出，**强制使用 SQL 原子位运算更新**（见第 7.2 节）。 |
-| **浮点置信度** | `REAL` | `DOUBLE PRECISION` | 仅用于 `agent_memories.confidence`（`0.0` ~ `1.0`），附 `CHECK` 约束。 |
+| **浮点置信度** | `REAL` | `DOUBLE PRECISION` | 供插件扩展表（如 `memory__entries.confidence`，`0.0` ~ `1.0`）附 `CHECK` 约束使用。 |
 
 ### Kysely 数据库类型定义规范（严格遵循 Node 24 + `erasableSyntaxOnly: true`）
 
@@ -313,7 +299,7 @@ export interface ConfigRevisionsTable {
 
 ---
 
-## 5. 全部 12 张核心表全量 DDL 与字段语义
+## 5. 全部 11 张核心表全量 DDL 与字段语义
 
 以下所有 DDL 均以 **SQLite 3.45+ 可直接执行语句**为基准，每张表紧跟 **PostgreSQL 16+ 方言差异注解**、字段业务语义说明及针对真实查询路径设计的索引。
 
@@ -342,7 +328,7 @@ CREATE INDEX idx_schema_migrations_applied
 
 | 字段 | 语义与约束 |
 |---|---|
-| `scope` | 迁移命名空间。核心 12 张表固定为 `'core'`；第三方插件建表迁移固定为 `'plugin:<plugin_short_name>'`，彼此完全隔离。 |
+| `scope` | 迁移命名空间。核心 11 张表固定为 `'core'`；官方及第三方插件建表迁移固定为 `'plugin:<plugin_short_name>'`，彼此完全隔离。 |
 | `version` | 严格递增的迁移编号前缀，如 `'0001_init_core'`。 |
 | `checksum` | 64 位小写 SHA-256 摘要。若启动时发现已跑脚本被事后篡改，迁移引擎直接拒绝启动。 |
 | `applied_at` / `execution_ms` | 迁移完成时刻与耗时，用于排错与审计。 |
@@ -707,48 +693,11 @@ CREATE INDEX idx_agent_approvals_session
 
 ---
 
-### 5.11 `agent_memories` — 四维分层长期记忆表
-
-**职责与属主**：以清晰可控的结构化条目保存 Agent 的长期记忆，按 **`global`（全局）/ `guild`（群组）/ `channel`（频道）/ `user`（个人）** 四个维度严格隔离，杜绝隐私越权与跨群串台。唯一写入属主：`@elysia-ai/agent`（`ctx.agent` 记忆服务）。
-
-```sql
-CREATE TABLE agent_memories (
-  id                TEXT    NOT NULL PRIMARY KEY,    -- UUIDv7
-  namespace_type    TEXT    NOT NULL
-                    CHECK (namespace_type IN ('global', 'guild', 'channel', 'user')),
-  namespace_id      TEXT    NOT NULL,                -- global 为 '*'；user 为 users.id；guild/channel 为 '<platform>:<id>'
-  category          TEXT    NOT NULL DEFAULT 'fact', -- 如 'fact' / 'preference' / 'rule' / 'summary' / 'episode'
-  title             TEXT    NOT NULL,                -- 简短标题（用于快速目录索引与去重提示）
-  content           TEXT    NOT NULL,                -- 记忆正文
-  confidence        REAL    NOT NULL DEFAULT 0.8
-                    CHECK (confidence >= 0.0 AND confidence <= 1.0),
-  source_session_id TEXT,                            -- 逻辑引用 agent_sessions(id)，记录来源会话（人工录入时可为 NULL）
-  last_recalled_at  INTEGER,                         -- 最近一次被召回注入上下文的时间（UTC ms），用于热度衰减
-  created_at        INTEGER NOT NULL,
-  updated_at        INTEGER NOT NULL
-);
-
--- 四维分层记忆召回核心索引：按命名空间取最近更新记忆
-CREATE INDEX idx_agent_memories_ns_updated
-  ON agent_memories (namespace_type, namespace_id, updated_at DESC);
-
--- 按命名空间 + 分类过滤（例如只加载该群的 'rule' 类约定或用户的 'preference'）
-CREATE INDEX idx_agent_memories_ns_category
-  ON agent_memories (namespace_type, namespace_id, category, confidence DESC);
-
--- 追溯某会话产生了哪些记忆（便于纠错或会话删除后的溯源清理）
-CREATE INDEX idx_agent_memories_source_session
-  ON agent_memories (source_session_id)
-  WHERE source_session_id IS NOT NULL;
-```
-
-> **PostgreSQL 差异**：`confidence` 改为 `DOUBLE PRECISION`；`last_recalled_at`、`created_at`、`updated_at` 改为 `BIGINT`。如需在 PG 端接入全文检索或向量召回，可在后续演进迁移中以扩展表或可选列（Expand 模式）挂接，不破坏核心表结构。
-
----
-
-### 5.12 `config_revisions` — 配置变更审计日志与一键回滚历史
+### 5.11 `config_revisions` — 配置变更审计日志与一键回滚历史
 
 **职责与属主**：每次通过 WebUI、CLI 或 API 修改 `elysia.config.json` 并热协调成功后，记录一条严格单调递增的脱敏审计日志，支持按版本号比对差异和一键回滚。唯一写入属主：`@elysia-ai/database` 配置审计桥接器。
+
+> **关于长期记忆表**：四维分层长期记忆已演进为官方 L6 插件 `@elysia-ai/plugin-memory`（`Elysia-Plugins`），采用独立迁移 Scope `plugin:memory` 管理 `memory__entries` 与 `memory__extraction_cursors`，完整 DDL 与隔离策略见 `Elysia-Plugins/docs/61-plugin-memory.md`。
 
 ```sql
 CREATE TABLE config_revisions (
@@ -791,7 +740,6 @@ CREATE INDEX idx_config_revisions_created
 | `agent_events` | `idx_agent_events_turn` | `(session_id, turn_id, seq ASC)` | 单轮执行链回放与失败恢复 |
 | `agent_events` | `idx_agent_events_replace_anchor` | `(session_id, surface, seq DESC) WHERE surface = 'replace'` | 毫秒级找到最近一次上下文压缩点，无需扫描十万条老事件 |
 | `agent_approvals` | `idx_agent_approvals_status_expires` | `(status, expires_at ASC)` | 定时扫描超时审批单、WebUI 列出全部 `pending` 审批 |
-| `agent_memories` | `idx_agent_memories_ns_updated` | `(namespace_type, namespace_id, updated_at DESC)` | 四维分层长期记忆召回 |
 | `config_revisions` | `idx_config_revisions_created` | `(created_at DESC)` | WebUI 配置审计时间线倒序分页 |
 
 ---

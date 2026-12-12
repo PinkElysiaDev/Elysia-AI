@@ -20,7 +20,7 @@
 
 | 维度 | 规范定义 |
 |---|---|
-| **所属 npm 包** | `@elysia-ai/protocol`（主入口 `packages/protocol/src/index.ts`）与 `@elysia-ai/protocol/satori`（内置子入口 `packages/protocol/src/satori/index.ts`，层级：**L1**） |
+| **所属 npm 包** | `@elysia-ai/protocol`（核心协议层 `packages/protocol/src/index.ts`，层级：**L1**）；Satori v1 双向联邦引擎独立承载于 `Elysia-Plugins` 中的 `@elysia-ai/adapter-satori`（层级：**L6**） |
 | **核心服务键** | `ctx.protocol`（`ProtocolService`，`static readonly provide = 'protocol' as const`） |
 | **强依赖** | 仅强依赖 `@elysia-ai/kernel`（L0，使用 `Service`、`Context`、`ctx.effect`、`ctx.logger`、`ElysiaError`） |
 | **可选软探测** | 需对外暴露 HTTP/WS 端点的适配器（如 `@elysia-ai/adapter-satori`、`adapter-onebot`、`adapter-telegram`、`adapter-lark`）默认支持独立端口监听；当 `mountOnWebui: true` 时，通过 `ctx.get('webui', true)` 可选探测并调用 **`ctx.webui.registerPublicApp('/public/<pluginId>', subApp, { pluginId, onUpgrade? })`**（例如 `/public/adapter-satori`、`/public/adapter-onebot`、`/public/adapter-telegram`、`/public/adapter-lark`）与常驻 Hono 宿主共端口挂载（自动隔离管理员 Cookie、插件卸载原子摘除，若 `ctx.webui` 不可用则自动降级为独立监听；**严禁把 `webui` 写进 `inject` 或 `dependencies`**） |
@@ -92,7 +92,7 @@
 ```text
   ┌──────────────────────────────┐        HTTP POST /v1/:method        ┌──────────────────────────────┐
   │   外部 Satori 客户端 / 工具   │ ──────────────────────────────────► │       Satori Server          │
-  │  (其他 Bot / 外部 Agent 进程) │ ◄────────────────────────────────── │  (@elysia-ai/protocol/satori)│
+  │  (其他 Bot / 外部 Agent 进程) │ ◄────────────────────────────────── │  (@elysia-ai/adapter-satori) │
   └──────────────────────────────┘   WS /v1/events (IDENTIFY + sn重放) │  • 读取 ProtocolMethods 元表  │
                                      GET /v1/proxy/:url (白名单代理)    │  • 5 分钟环形事件重放缓冲     │
                                                                        └──────────────▲───────────────┘
@@ -869,9 +869,9 @@ export abstract class MessageEncoder {
 
 ---
 
-### 4.4 Satori v1 双向联邦桥（`@elysia-ai/protocol/satori` 与 `@elysia-ai/adapter-satori`）
+### 4.4 Satori v1 双向联邦桥（`Elysia-Plugins` · `@elysia-ai/adapter-satori`）
 
-Satori v1 联邦核心引擎（`SatoriServer`、`SatoriClientAdapter`、`SatoriOpcode` 与 `proxyUrls` SSRF 校验器）内置于 **`@elysia-ai/protocol/satori`** 子入口；官方 L6 包装插件 **`@elysia-ai/adapter-satori`**（单一主入口 `"."`，不拆分子路径导出）以 `mode: 'client' | 'server' | 'both'` 统一封装其配置、密钥解析与生命周期，方便用户在 `elysia.config.json` 的 `entries` 中按插件独立启停，并支持 `server.mountOnWebui: true` 经 `ctx.webui.registerPublicApp('/public/adapter-satori', ...)` 共端口复用常驻 WebUI 宿主（含 `onUpgrade` 接管 WebSocket 事件流）。
+Satori v1 联邦核心引擎（`SatoriServer`、`SatoriClientAdapter`、`SatoriOpcode` 与 `proxyUrls` SSRF 校验器）基于 `ProtocolMethods` 元表独立实现于 `Elysia-Plugins` 官方 L6 插件 **`@elysia-ai/adapter-satori`**（保持 `@elysia-ai/protocol` L1 核心包极简零 HTTP/WS 协议栈膨胀），以 `mode: 'client' | 'server' | 'both'` 统一封装其配置、密钥解析与生命周期，方便用户在 `elysia.config.json` 的 `entries` 中按插件独立启停，并支持 `server.mountOnWebui: true` 经 `ctx.webui.registerPublicApp('/public/adapter-satori', ...)` 共端口复用常驻 WebUI 宿主（含 `onUpgrade` 接管 WebSocket 事件流）。
 
 #### 1. Satori Server 契约
 
@@ -1051,8 +1051,8 @@ export const SatoriAdapterConfigSchema = z.object({
 
 1. **为什么统一强制使用 `ctx.protocol.send(target, content)`，而不是让业务代码直接拿原生 SDK 客户端发消息？**
    - **取舍**：收口到 `MessageEncoder` 后，敏感词审核、全局出站审计、防回声 `echoHop` 计数、平台字数分片、`markdown`/`button` 自动降级全部一次生效；否则只要有一个插件绕过管线直接调平台 API，整套风控与审批机制就会出现旁路漏洞。
-2. **为什么把 Satori 双向联邦做进 `@elysia-ai/protocol/satori` 子入口而不是完全丢给第三方插件？**
-   - **取舍**：Satori 协议与 `ProtocolMethods` 元表、`Element` AST、`Login` 模型高度同构。内置为独立子入口既能保证与元表 0 漂移、开箱零重写接入庞大的现有社区 Satori 生态，又通过独立导出路径确保不启用联邦的用户承担零运行时开销。
+2. **为什么将 Satori 双向联邦基于 `ProtocolMethods` 元表独立拆至 `Elysia-Plugins/@elysia-ai/adapter-satori` 而非塞进 `@elysia-ai/protocol` 核心包？**
+   - **取舍**：Satori 协议与 `ProtocolMethods` 元表、`Element` AST、`Login` 模型高度同构，因此由元表驱动路由生成可保证与协议层 0 漂移；同时将其拆为 L6 官方插件 `@elysia-ai/adapter-satori`（位于 `Elysia-Plugins`）可让不启用 Satori 联邦的用户保持 `Elysia-AI` 核心仓极简零额外依赖。
 3. **为什么 `WsClientAdapter` 同时需要 `connectionId` 而不只是 `if (this.ws === ws)`？**
    - **取舍**：在异步 `prepareSocket`（例如先请求 HTTP 换取动态 WS Gateway 地址）阶段，还没来得及创建 `WebSocket` 实例就可能发生 `stop()` 或二次触发。`connectionId` 覆盖了从“发起拨号前”到“彻底关闭后”的全异步窗口，是更完备的世代栅栏（Epoch Fence）。
 

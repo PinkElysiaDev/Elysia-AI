@@ -47,8 +47,8 @@ flowchart TB
 
   subgraph L1["L1 · 基础设施层 (Infrastructure)"]
     direction LR
-    PROTO["@elysia-ai/protocol<br/>ctx.protocol<br/>MessageElement · InboundEvent<br/>ChannelTarget · Satori 联邦子入口"]
-    DB["@elysia-ai/database<br/>ctx.db<br/>Kysely + SQLite(默认)/PG · 12 张核心表"]
+    PROTO["@elysia-ai/protocol<br/>ctx.protocol<br/>MessageElement · InboundEvent<br/>ChannelTarget · ProtocolMethods"]
+    DB["@elysia-ai/database<br/>ctx.db<br/>Kysely + SQLite(默认)/PG · 11 张核心表"]
   end
 
   subgraph L0["L0 · 插件底座与配置外观 (Kernel Facade)"]
@@ -87,12 +87,12 @@ flowchart TB
 | 层级 | 包含包 | 提供的核心服务键 | 一句话边界红线 |
 |---|---|---|---|
 | **L0 底座外观** | `@elysia-ai/kernel` | Cordis 内置 4 键（`events` / `logger` / `reflect` / `registry`）+ `ctx.config`、`ctx.loader` | **全仓唯一允许 `import 'cordis'` 的包**；对外收口 Fiber 生命周期、JSONC/Zod 配置管线、Pino 日志桥与作用域树原语。 |
-| **L1 基础设施** | `@elysia-ai/protocol`<br/>`@elysia-ai/database` | `ctx.protocol`<br/>`ctx.db` | `protocol` 只做跨平台消息/事件/账户标准契约与 Satori 联邦协议，不含业务逻辑；`database` 只提供类型安全 Kysely 句柄与显式迁移引擎，不强绑定领域行为。 |
+| **L1 基础设施** | `@elysia-ai/protocol`<br/>`@elysia-ai/database` | `ctx.protocol`<br/>`ctx.db` | `protocol` 只做跨平台消息/事件/账户标准契约与 `ProtocolMethods` 元表（Satori 双向联邦独立承载于 `Elysia-Plugins/@elysia-ai/adapter-satori`），不含业务逻辑；`database` 只提供类型安全 Kysely 句柄与显式迁移引擎，不强绑定领域行为。 |
 | **L2 机器人运行时** | `@elysia-ai/runtime` | `ctx.runtime`、`ctx.commands`、`ctx.permissions`、`ctx.filters`、`ctx.identity`、`ctx.i18n`、`ctx.scheduler` | 纯粹的确定性机器人管线：消息进入 → 过滤/鉴权/路由 → 中间件/指令执行。**不依赖任何 LLM 或 Agent 包**，可独立作为高性能传统 Bot 运行。 |
 | **L3 智能体内核** | `@elysia-ai/agent` | `ctx.llm`、`ctx.agent` | **纯粹的 Headless Agent 内核**，不依赖 `@elysia-ai/protocol` 或任何群聊/平台概念；可直接嵌入 CLI、SDK 或无头批处理任务。 |
 | **L4 原生融合层** | `@elysia-ai/bot-agent` | `ctx.fusion` | 唯一同时站在 `runtime`、`protocol` 与 `agent` 交汇处的桥梁：把聊天世界与智能体世界焊成有机整体。 |
 | **L5 控制平面** | `@elysia-ai/webui`<br/>`@elysia-ai/webui-client` | `ctx.webui` | **严禁硬依赖 `ctx.db`**；使用本地 `data/webui-auth.json` 自主鉴权；数据库重启、适配器断连或业务插件崩溃时，控制平面保持常驻在线。 |
-| **L6 插件与应用** | `plugins/*`<br/>`apps/*`<br/>（可选 `native/*`） | 按需提供具体适配器、模型提供方、工具集与垂直扩展服务 | 全部通过公开服务契约与 `definePlugin` / `Service` 接入，无特权后门；除基础协议与 LLM 插件外，还承载大型垂直官方插件套件（如 B 站直播 Vtuber 套件 (`Elysia-Vtuber/docs/60-vtuber-plugins/60-vtuber-suite-overview.md`) 的 6 个 L6 插件及配套无状态 `native/` C++20 原生执行器），完全复用 L0–L5 底座、零侵入核心。 |
+| **L6 插件与应用** | `Elysia-AI/apps/cli`<br/>`Elysia-Plugins/*`<br/>`Elysia-Vtuber/*` | 按需提供通用能力（Memory/MCP/TTS/Tools）、IM 适配器、LLM Provider 与直播垂直套件 | 全部通过公开服务契约与 `definePlugin` / `Service` 接入，无特权后门；通用插件仓 `Elysia-Plugins`（`Elysia-Plugins/docs/README.md`）与 B 站直播 Vtuber 套件（`Elysia-Vtuber/docs/60-vtuber-plugins/60-vtuber-suite-overview.md` 的 5 个 L6 插件及配套 `native/audio-executor` C++20 原生音频执行器）完全复用 L0–L5 核心底座、零侵入核心。 |
 
 ### 1.2 核心服务总览（4 内置 + 15 业务服务）
 

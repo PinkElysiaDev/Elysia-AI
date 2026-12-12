@@ -6,7 +6,7 @@
 
 ## 一、一句话职责与通俗类比
 
-**一句话职责**：以关系表 `agent_events` 为唯一事件源（支持无损 `.jsonl` 归档导出），通过纯函数 `deriveMessages(events)` 严格投影模型上下文；在进程异常重启时执行保守教学式恢复；在上下文膨胀时运行三级压缩 + 大对象 Spill；并通过 `agent_memories` 实现四维命名空间严格隔离的长期记忆（Recall / Extraction / Dream）。
+**一句话职责**：以关系表 `agent_events` 为唯一事件源（支持无损 `.jsonl` 归档导出），通过纯函数 `deriveMessages(events)` 严格投影模型上下文；在进程异常重启时执行保守教学式恢复；在上下文膨胀时运行三级压缩 + 大对象 Spill；并通过 `AgentMemoryStore` SPI 对接 `Elysia-Plugins` 中的 `@elysia-ai/plugin-memory`（`memory__entries` / `memory__extraction_cursors`），实现四维命名空间严格隔离的长期记忆（Recall / Extraction / Dream）。
 
 **通俗类比**：
 可以把这一整套机制想象成**一位严谨律所合伙人的工作档案体系**：
@@ -23,9 +23,9 @@
 |---|---|
 | **所属核心包** | `@elysia-ai/agent`（L3 层） |
 | **所属服务键** | 挂载在 `ctx.agent` 内部子模块（`session/store.ts`、`session/projection.ts`、`session/recovery.ts`、`memory/compaction.ts`、`memory/service.ts`） |
-| **强依赖** | `ctx.db`（读写 `agent_sessions`、`agent_events`、`agent_memories`）、`ctx.config`、`ctx.llm`（仅 `autoCompact` / `reactiveCompact` / `extraction` / `dream` 摘要与提炼阶段按需调用） |
+| **强依赖** | `ctx.db`（读写 `agent_sessions`、`agent_events`）、`ctx.config`、`ctx.llm`（仅 `autoCompact` / `reactiveCompact` 摘要阶段按需调用）；长期记忆插件 `@elysia-ai/plugin-memory` 可选经 `attachMemoryProvider()` 挂载 |
 | **禁止依赖（红线 4）** | 严禁依赖 `@elysia-ai/protocol`、`@elysia-ai/runtime`、`@elysia-ai/bot-agent`。四维记忆中的 `guild` / `channel` / `user` 命名空间 ID 均由调用方以标准规范字符串传入，内核只执行强校验与严格隔离策略。 |
-| **写入属主表与目录** | 独占写入 `agent_sessions`、`agent_events`、`agent_memories` 表；独占写入 `data/spills/` 与 `data/exports/` 归档文件（见 [四分存储模型](../../30-data/31-storage-and-migrations.md)） |
+| **写入属主表与目录** | 独占写入 `agent_sessions`、`agent_events` 表与 `data/spills/`、`data/exports/` 归档文件（见 [四分存储模型](../../30-data/31-storage-and-migrations.md)）；长期记忆表 `memory__entries` / `memory__extraction_cursors` 由 `Elysia-Plugins/@elysia-ai/plugin-memory`（`ctx.memory`）独占写入（见 `Elysia-Plugins/docs/61-plugin-memory.md`） |
 
 ---
 
@@ -82,9 +82,9 @@ flowchart TB
 
 > **切分边界铁律**：无论是 `autoCompact` 还是 `reactiveCompact`，计算 `replacesThroughSeq` 时必须向前或向后对齐到**完整的 Turn/Step 边界**，绝对禁止把一条 `tool.call` 留在压缩区而把它的 `tool.result` 留在活跃区（或反之）。
 
-### 3.4 四维分层长期记忆（`agent_memories` + Recall / Extraction / Dream）
+### 3.4 四维分层长期记忆（`AgentMemoryStore` SPI + `memory__entries` Recall / Extraction / Dream）
 
-长期记忆独立于单次会话的 `agent_events`，存储在 `agent_memories` 表中，围绕**四维严格隔离的命名空间**运转：
+长期记忆独立于单次会话的 `agent_events`，由官方插件 `@elysia-ai/plugin-memory`（`Elysia-Plugins/docs/61-plugin-memory.md`）存储在 `memory__entries` 与 `memory__extraction_cursors` 表中，并通过 `ctx.agent.attachMemoryProvider()` 注入核心 Agent 回合，围绕**四维严格隔离的命名空间**运转：
 
 ```mermaid
 flowchart LR
@@ -265,7 +265,7 @@ export interface MemoryServiceApi {
    - 再用主键范围扫描 `WHERE session_id = ? AND seq >= :anchorSeq ORDER BY seq ASC` 拉取后续全部事件交由 `deriveMessages` 投影；即使单会话已累积 50,000 条历史，热路径查询只需读最近几十条。
 2. **`data/spills/` 文件契约**：
    - 路径：`data/spills/<yyyy-mm>/<uuidv7>.txt`；写完即只读（immutable），严禁原地修改；默认保留 14 天 TTL，清理任务自动跳过仍被活跃 Turn 引用的文件。
-3. **`agent_memories` 四维键格式规范**：
+3. **`memory__entries` 四维键格式规范**：
    - `global` → `namespace_id = '*'`
    - `guild` → `namespace_id = '<platform>:<guildId>'`
    - `channel` → `namespace_id = '<platform>:<channelId>'`

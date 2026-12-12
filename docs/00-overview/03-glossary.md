@@ -34,7 +34,7 @@
 | `MessageEncoder` | 出站消息编码器 | 各平台适配器内部将标准 `Element[]` AST 翻译为平台原生 API 载荷（含分片、图片上传、长文折行或流式编辑）的专用组件。 | [40-子模块分页总索引](../40-modules/40-index.md) |
 | `InboundSession` | 瞬时入站会话 | **仅活在单次入站消息管线执行期内**的临时上下文对象，携带本次消息内容、触发主体、快捷回复方法与追踪 ID，**严禁跨轮或落库长期持有**。 | [21-事件与管线](../20-conventions/21-events-and-pipeline.md) |
 | `ChannelTarget` | 持久投递目标 | 纯数据、可序列化、可落库的出站地址 `{ platform, botId, channelId, guildId?, threadId? }`，供定时播报、异步审批卡片与长任务结果回传使用。 | [21-事件与管线](../20-conventions/21-events-and-pipeline.md) |
-| `Satori Federation` | Satori 双向联邦 | 协议层原生支持的双角色互通能力：Elysia-AI 既可作为 Satori 客户端连入外部机器人网关，也可作为 Satori 服务端对外暴露自身账号，实现与旧生态平滑联邦。 | [10-总体系统架构](../10-architecture/10-system-architecture.md) |
+| `Satori Federation` | Satori 双向联邦 | 由官方插件 `@elysia-ai/adapter-satori`（`Elysia-Plugins`）基于 `ProtocolMethods` 元表实现的双角色互通能力：Elysia-AI 既可作为 Satori 客户端连入外部机器人网关，也可作为 Satori 服务端对外暴露自身账号，实现与旧生态平滑联邦。 | [10-总体系统架构](../10-architecture/10-system-architecture.md) |
 
 ---
 
@@ -72,7 +72,7 @@
 | `Principal` | 触发主体 | 直接触发本次请求并承担授权责任的真实身份（归属于统一 `userId` 与当前频道上下文）；权限引擎只认 `Principal`，绝不因旁听内容提权。 | [01-项目定位与设计理念](01-vision-and-positioning.md) |
 | `AmbientContext` | 低信任旁听上下文 | 群聊中未点名激活时由旁听缓冲采集的周边对话记录；喂给大模型时用显式结构化边界隔离并标记为低信任参考，防范群聊间接 Prompt 注入。 | [01-项目定位与设计理念](01-vision-and-positioning.md) |
 | `Context Compaction` | 三级上下文压缩 | 当对话接近模型窗口上限时依次触发的三层治理：L1 裁剪冗余工具大输出 → L2 滚动摘要压缩早期轮次 → L3 关键事实归档至长期记忆，防止爆窗。 | [40-子模块分页总索引](../40-modules/40-index.md) |
-| `Layered Memory` (`agent_memories`) | 四维分层记忆 | 按作用域隔离的持久化长期记忆（全局 `global` / 群组 `guild` / 频道 `channel` / 跨平台个人 `user`），避免私人隐私串到公共群聊。 | [30-数据库表结构](../30-data/30-database-schema.md) |
+| `Layered Memory` (`memory__entries`) | 四维分层记忆 | 由 `@elysia-ai/plugin-memory`（`Elysia-Plugins`）提供的按作用域隔离持久化长期记忆（全局 `global` / 群组 `guild` / 频道 `channel` / 跨平台个人 `user`），避免私人隐私串到公共群聊。 | `Elysia-Plugins/docs/61-plugin-memory.md` |
 | `SKILL.md` & `Skill Gate (428)` | 技能手册与 428 技能门 | 放在约定目录中的 Markdown 操作手册；按需加载简介，涉及高风险工作流时遵循前置“428 技能门”防呆规则——模型必须先全文读取对应技能规范才能解锁受控工具。 | [10-总体系统架构](../10-architecture/10-system-architecture.md) |
 | `MCP` (Model Context Protocol) | 模型上下文协议 | 通过隔离的子进程或受控端点接入外部工具与数据源的开放标准，不让不可信第三方工具代码直接侵入框架主进程。 | [10-总体系统架构](../10-architecture/10-system-architecture.md) |
 | `Subagent` | 子代理 | 主 Agent 在独立隔离的上下文窗口中派生出的专用协助代理（如长文档调研、并行检索），受父级权限上限严格约束，结果收敛后回传主会话。 | [40-子模块分页总索引](../40-modules/40-index.md) |
@@ -147,4 +147,4 @@
 - [01-项目定位与设计理念](01-vision-and-positioning.md) —— 查看上述术语背后的设计理念与真实场景故事
 - [02-Koishi 六大痛点源码级复盘与根治方案](02-koishi-pain-points.md) —— 了解各核心概念如何逐条解决历史痛点
 - [20-插件契约与核心服务 API](../20-conventions/20-plugin-and-service-api.md) —— 查阅 15 个核心服务键的 TypeScript 契约签名
-- [30-数据库表结构 DDL](../30-data/30-database-schema.md) —— 查阅 12 张核心表的完整字段与索引定义
+- [30-数据库表结构 DDL](../30-data/30-database-schema.md) —— 查阅 11 张核心表的完整字段与索引定义

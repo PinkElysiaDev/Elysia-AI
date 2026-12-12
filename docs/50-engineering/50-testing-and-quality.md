@@ -32,7 +32,7 @@ Elysia-AI 的测试体系按“**执行速度从毫秒到分钟、隔离度从�
 | 层级 | 名称 | 核心工具 | 单次全量耗时预算 | 触发时机 | 核心验证目标 |
 |---|---|---|---|---|---|
 | **L1** | 单元测试（Unit） | Vitest 4（原生 ESM） | `< 10s` | 本地实时 watch / 每次 PR | 纯算法、状态机、边界条件、安全不变量与性能基准 |
-| **L2** | 契约与集成测试（Contract & Integration） | Vitest 4 + SQLite `:memory:` + Mock Adapter / Mock LLM | `< 30s` | 每次 PR / 合并前必过 | 跨包协作、12 表迁移与 CAS 并发、L1 热更不断连 |
+| **L2** | 契约与集成测试（Contract & Integration） | Vitest 4 + SQLite `:memory:` + Mock Adapter / Mock LLM | `< 30s` | 每次 PR / 合并前必过 | 跨包协作、11 核心表迁移与 CAS 并发、L1 热更不断连 |
 | **L3** | 前端与 E2E 测试（Frontend E2E） | Playwright + 真实 `@elysia-ai/webui` | `< 90s` | PR（涉 WebUI/协议）/ 主干合入 | 复杂表单长列表稳定性、Dry-Run 可视化、WS 断连保草稿 |
 | **L4** | 压力与混沌测试（Load & Chaos） | Node 24 压测驱动 + `@elysia-ai/cli` Worker | `5 ~ 15 min` | 每日 Nightly / 版本发布前 | 高并发 WAL 稳定性、强杀恢复、内存与 Fiber 泄漏审计 |
 
@@ -108,7 +108,7 @@ describe('Filter AST Engine (ctx.filters)', () => {
 #### A. 数据库迁移、单写入与并发 CAS 集成测试
 
 1. **全量迁移与防篡改测试**：
-   - 在空白 SQLite 库执行 `ctx.db.migrateToLatest()`，断言 12 张核心表（`schema_migrations`、`users`、`identities`、`channels`、`channel_rules`、`permission_policies`、`scheduled_jobs`、`agent_sessions`、`agent_events`、`agent_approvals`、`agent_memories`、`config_revisions`）及其核心索引、CHECK 约束全部生效；
+   - 在空白 SQLite 库执行 `ctx.db.migrateToLatest()`，断言 **11 张核心表**（`schema_migrations`、`users`、`identities`、`channels`、`channel_rules`、`permission_policies`、`scheduled_jobs`、`agent_sessions`、`agent_events`、`agent_approvals`、`config_revisions`）及其 21 条核心索引、CHECK 约束全部生效；同时验证插件 SQL 迁移安全守卫（`sql-guard.ts`）对多语句拼接、虚拟表与越权函数 Fail-Closed 拦截；
    - 人工修改已执行迁移的 `checksumSource` 后重启迁移器，断言立即 Fail-Fast 报错拒绝启动；
    - 验证 `removeUser` 事务：**`users` 软删保留审计外键引用 + `identities` 物理删立即释放 `(platform, platform_uid)` 槽位**；
    - 并发执行 20 组 `channels.flags` 置位/清位操作，验证 SQL 原子位运算（`flags | mask` / `flags & ~mask`）零更新丢失。
@@ -145,8 +145,8 @@ describe('Filter AST Engine (ctx.filters)', () => {
 | **E2E-02** | **Filter Dry-Run 实时求值高亮** | 在 Rule Builder 右侧 Dry-Run 面板填入测试 `InboundSession` JSON（如指定 `platform: "onebot"`、`channelId: "group:999"`、`userId: "u1"`），点击运行演练。断言：① 命中分支渲染绿色高亮标识；② 未命中分支渲染红色标识；③ 因逻辑短路未求值的兄弟分支渲染中性跳过标识；④ 修改输入后结果实时刷新且无控制台报错。 |
 | **E2E-03** | **WS 断连重连保草稿无刷新** | ① 用户打开配置编辑页和对话输入栏，键入未保存的草稿文本（含 JSONC 注释修改）；<br>② 测试脚本向后端发送模拟网络中断（或触发退出码 `51` 的 L2 优雅重启，使 WS 断开 1.5 秒后恢复）；<br>③ 断言：`window.performance.navigation` / 页面加载计数未发生整页刷新（Reload 次数 = 0）、顶部显示非阻塞“正在重连…”状态条、两个输入框里的草稿内容逐字保留；<br>④ 后端恢复后，断言 WS 自动携 `lastSeq` 补洞拉回断线期间缺失的日志与状态帧，状态条自动消失。 |
 | **E2E-04** | **WebUI 实时流式对话与审批闭环** | 在 `ChatPage` 发起会触发 G3 人工审批的对话；断言：① 浏览器实时接收 `agent.turnDelta` 易失流式草稿并展示审批卡片；② 管理员点击批准后工具实际执行、`turn.completed` 到达时 `[STREAMING]` 草稿立即收敛；③ 刷新页面后完整会话与工具结果仍从持久化后端恢复。 |
-| **E2E-05** | **四维记忆浏览器 CRUD 与二次确认** | 打开 `/memory` 视图（`MemoryPage`），新建、编辑、切换 `isPrivate` 私密标记并按 `global`/`guild`/`channel`/`user` 维度筛选 `agent_memories`，经无障碍 `ConfirmDialog` 确认删除，断言刷新页面后持久化状态 100% 一致。 |
-| **E2E-06** | **OBS `/overlay/live2d` WebGL 叠加层与 MCP 沙箱外网阻断** | ① 携带只读令牌打开 `/overlay/live2d`，断言真实 WebGL2 Canvas 渲染成功、接收实时 85% 口型同步与字幕推送且页面零异常；② 在 `mcp-apps-sandbox.spec.ts` 中断言沙箱 `iframe` 发起 `fetch('https://example.com/...')` 被 `connect-src 'none'` CSP 阻断且真实外网请求数严格为 `0`（对齐 T-442-08）。 |
+| **E2E-05** | **四维记忆浏览器 CRUD 与二次确认（`Elysia-Plugins`）** | 在 `Elysia-Plugins/tests/e2e/memory-page.spec.ts` 打开 `/memory` 视图（`MemoryPage`），新建、编辑、切换 `isPrivate` 私密标记并按 `global`/`guild`/`channel`/`user` 维度筛选 `memory__entries`，经无障碍 `ConfirmDialog` 确认删除，断言刷新页面后持久化状态 100% 一致。 |
+| **E2E-06** | **OBS `/overlay/live2d` WebGL2 叠加层（`Elysia-Vtuber`）与 MCP 沙箱外网阻断（`Elysia-AI`）** | ① 在 `Elysia-Vtuber/tests/e2e/vtuber-overlay.spec.ts` 中携带只读令牌打开 `/overlay/live2d`，以多资源结构化 Live2D v3 夹具（64×64 PNG 贴图 + `.moc3` + `.physics3.json` + `.exp3.json` + `.motion3.json` + `.cdi3.json`）断言多点 WebGL2 `readPixels` 渲染、表情/动作切换、85% 口型同步与字幕推送且页面零异常（并支持通过 `ELYSIA_CUBISM_CORE_PATH` + `ELYSIA_LIVE2D_MODEL_DIR` 可选实测完整 `webgl-cubism`）；② 在 `Elysia-AI/tests/e2e/mcp-apps-sandbox.spec.ts` 中断言沙箱 `iframe` 发起 `fetch('https://example.com/...')` 被 `connect-src 'none'` CSP 阻断且真实外网请求数严格为 `0`（对齐 T-442-08）。 |
 
 ---
 
@@ -183,43 +183,41 @@ describe('Filter AST Engine (ctx.filters)', () => {
 
 ```mermaid
 flowchart LR
-  PR["PR / Push 触发\n(.github/workflows/ci.yml)"] --> BUILD["构建全仓 25 包\npnpm run build"]
+  PR["PR / Push 触发\n(.github/workflows/ci.yml)"] --> BUILD["构建核心 10 包\npnpm run build"]
   BUILD --> G1["G1 类型与风格\ntypecheck + lint:format"]
-  BUILD --> G2["G2 依赖与红线\nlint:arch (TS AST)"]
+  BUILD --> G2["G2 依赖与红线\nlint:arch (TS AST + Capabilities)"]
   BUILD --> G5["G5 文档一致性\ncheck:docs (--strict-modules)"]
 
-  G1 --> G3["G3 单元集成与覆盖率\ntest:ci (Vitest v8)"]
+  G1 --> G3["G3 单元集成与覆盖率\ntest:ci (Vitest v8 75/75/75/65)"]
   G2 --> G3
-  G3 --> G4["G4 迁移与双库契约\ntest:db-migrations + test:pg"]
+  G3 --> G4["G4 迁移与双库契约\ntest:db-migrations + test:pg (11 表)"]
   G3 --> G6["G6 导出与烟雾\ntest:smoke (Node 24)"]
 
   BUILD --> E2E["L3 浏览器 E2E\ntest:e2e (Playwright)"]
-  PR --> NATIVE["三端 C++20 原生门禁\ntest:native (CTest + E2E)"]
   BUILD --> CHAOS["L4 混沌冒烟\nburst-soak / abort-storm / sigkill"]
 
   G4 --> PASS["✅ 允许合并 / 发布"]
   G5 --> PASS
   G6 --> PASS
   E2E --> PASS
-  NATIVE --> PASS
   CHAOS --> PASS
 ```
 
-### G1 ~ G6 门禁与扩展验证脚本明细表（对齐根 `package.json`）
+### G1 ~ G6 门禁与三仓扩展验证脚本明细表
 
-> **全新克隆自动构建保障**：根 `package.json` 在 `pretypecheck`、`precheck`、`pretest`、`pretest:ci`、`pretest:pg`、`pretest:db-migrations`、`pretest:smoke` 统一注册了 `node scripts/ensure-built.mjs`，在运行检查或测试前自动核查 `packages/*`、`plugins/*`、`apps/*` 的 `dist/` 产物是否缺失或过期并按需触发 `pnpm run build`，避免全新克隆直接跑类型检查或测试失败。
+> **全新克隆与跨仓新鲜度自动保障**：三仓根 `package.json` 均在 `pretypecheck`、`precheck`、`pretest*` 统一注册 `node scripts/ensure-built.mjs`，除自动构建当前仓外，还校验 `link:../...` 兄弟仓产物是否新鲜（发现兄弟仓源码新于 `dist/` 时即时报错阻断）。
 
-| 门禁 / 维度 | 名称 | 根 `package.json` 真实命令 | CI Job / 本地载体 | 强制校验项（红灯条件） |
+| 门禁 / 维度 | 名称 | 根 `package.json` 真实命令 | CI Job / 归属仓库 | 强制校验项（红灯条件） |
 |---|---|---|---|---|
-| **G1** | **类型与风格门禁** | `pnpm run typecheck`<br>（`tsc --noEmit && pnpm -r --if-present run typecheck`）<br>`pnpm run lint:format`<br>（`biome check .`） | `ci.yml` → `gates-ts` | ① 全仓通过 TypeScript 5.9 严格检查（`strict`、`noUncheckedIndexedAccess`、`verbatimModuleSyntax`）；<br>② **`erasableSyntaxOnly: true` 强约束**：任何文件出现 TypeScript `enum`、`const enum`、装饰器、构造函数参数属性立即失败；<br>③ Biome（`biome.json`）格式与静态规则零错误、零告警（全仓不使用 ESLint）。 |
-| **G2** | **依赖边界、能力档位与语法红线门禁** | `pnpm run check:deps`（顺序执行 `node scripts/check-deps.mjs && node scripts/check-capabilities.mjs`，等价于 `pnpm run lint:arch`） | `ci.yml` → `gates-ts` & `gates-windows` | 基于 **TypeScript Compiler API AST** 扫描全仓（含 `packages/`、`plugins/`、`apps/`、`tests/`、`scripts/`），100% 强制校验 [12-repo-and-file-structure.md](../10-architecture/12-repo-and-file-structure.md) 的 **6 条硬依赖红线**、能力点静态完备性（Fail-Closed 多值分析）与语法红线：<br>① 除 `packages/kernel` 外严禁引入 `cordis` / `@cordisjs/*`；<br>② 包间依赖图（含 `import type`）严格无环且遵循 L0→L6 方向；<br>③ `@elysia-ai/webui` 严禁硬依赖 `@elysia-ai/database` 且 `inject` 禁含 `'db'`；<br>④ `@elysia-ai/agent` 严禁依赖 `@elysia-ai/protocol` / `@elysia-ai/runtime` 等平台层包；<br>⑤ 严禁越过 `"exports"` 白名单导入他包私有内部路径；<br>⑥ 12 张核心表 + 11 张插件表（共 23 张表）的写操作归属唯一合法属主包；<br>⑦ 禁 `enum` / 装饰器 / 参数属性 / CJS `require` / 通配符事件 / Zod v4 `z.object(...).default({})`；<br>⑧ `check-capabilities.mjs` 静态校验所有工具/指令声明的 `requiredCapabilities` 均实际经 `registerCapability` / `commands.register` 注册且与权限档位矩阵一致（如 `core.exec` / `mcp:*` / `/朗读` 为 `admin`，`subagent.*` / `tts.speak` / `live2d:read` / `live2d:express` 为 `member`），对无法静态求值且未显式标注 `/* check-capabilities: dynamic */` 的表达式 Fail-Closed 拦截。 |
-| **G3** | **单元集成测试与分级覆盖率门禁** | `pnpm run test:ci`<br>（`vitest run --coverage`） | `ci.yml` → `gates-ts`（上传 `coverage-v8` 产物） | ① 全部 L1 单元测试与 L2 契约/生产装配集成测试 100% 通过；<br>② `@vitest/coverage-v8` 在 `vitest.config.ts` 中硬性执行**分级覆盖率门禁**：<br>• 全局核心业务底线：lines / statements / functions `≥ 75%`，branches `≥ 65%`；<br>• 全部核心安全与不变量路径（`filters`、`permissions`、`turn-machine`、`agent/tools`、`session/recovery`、`session/projection`、`kernel/config`、`logging/redactor`、`loader/when-evaluator`）：lines / statements / functions **`≥ 90%`**、branches `≥ 80%`；<br>• `packages/_test-utils`、`packages/webui-client` 与纯类型文件排除出覆盖率统计，前端由 Playwright E2E 兜底。 |
-| **G4** | **数据库 Schema、迁移与真实 PG16 契约门禁** | `pnpm run test:db-migrations`<br>`pnpm run test:pg` | `ci.yml` → `gates-ts` + `postgres-contract`<br>本地：`docker-compose.test.yml` | ① `test:db-migrations` 跑通 SQLite 全量迁移、SHA-256 防篡改、WAL 并发读写与双库契约；<br>② `test:pg` 在 `ci.yml` 的 `postgres:16-alpine` 服务容器（或本地 `docker compose -f docker-compose.test.yml up -d --wait` 暴露端口 `55432` + `ELYSIA_TEST_PG_URL`）下以 **0 跳过**实跑全套 23 表真实 PostgreSQL 16 迁移与事务契约。 |
-| **G5** | **文档一致性自动校验门禁** | `pnpm run check:docs`<br>（`node scripts/docs-check.mjs --strict-modules`） | `ci.yml` → `gates-ts` | ① 全仓 44 份文档所有相对 Markdown 链接零断链；<br>② `docs/40-modules/*/*.md` 全部 19/19 份子模块页深度与核心结构达标；<br>③ 文档内 TS 代码块零 `enum` / `@Inject(` / 构造函数参数属性 / Zod v4 `.default({})` / `require.cache` / `ctx.on('...*')`；<br>④ 15/15 核心业务服务键与 12/12 核心表名完整覆盖、零非法别名；<br>⑤ 零遗留半成品占位词（`TODO`、`TBD`、`FIXME`、`待定`、`待补充`）。 |
-| **G6** | **构建、导出完整性与 Node 24 烟雾门禁** | `pnpm run build`<br>`pnpm run test:smoke`<br>（`node scripts/verify-exports.mjs && vitest run packages/kernel/test/smoke.test.ts`） | `ci.yml` → `gates-ts` | ① `pnpm run build` 成功构建全部 25 个 Workspace 包（`tsdown` ESM + `.d.ts` 与 `webui-client` Vite 7 静态资产）；<br>② `scripts/verify-exports.mjs` 逐包核验 `package.json#exports` 目标文件存在，且 `packages/webui-client/dist` 零 Node 内置模块引用泄漏；<br>③ **Node ≥ 24.9 原生直跑烟雾**：直接运行未转译 TS 内核完成健康检查并优雅关机退出码 `0`。 |
-| **L3 E2E** | **WebUI 浏览器端到端与 MCP Apps 沙箱门禁** | `pnpm run test:e2e`<br>（`playwright test`） | `ci.yml` → `e2e-webui`（真 Chromium） | 在真实无头 Chromium 中启动构建后前端与真实 `@elysia-ai/webui` 后端，端到端验收 E2E-01~06（50 条规则、Dry-Run 高亮、WS 断连零刷新、实时流式对话与审批闭环、四维记忆 CRUD、OBS `/overlay/live2d` WebGL 渲染）及 MCP Apps `iframe` 沙箱隔离与 `connect-src 'none'` 外网请求阻断。 |
-| **Native** | **三端 C++20 原生音频执行器构建与协议 E2E 门禁** | `pnpm run test:native`<br>（`node scripts/test-native.mjs`） | `ci.yml` → `native-cpp`（`ubuntu-latest` / `windows-latest` / `macos-latest`） | 在 `os.tmpdir()` 临时目录执行异地 CMake Release 编译（仓库零构建产物残留），跑通 CTest `elysia_audio_unit_tests`（含 Windows Media Foundation / macOS AudioToolbox 原生 AAC/M4S 解码检测）及 `audio-executor` WS JSON-RPC 2.0 `protocol.e2e.mjs` 实测后自动清理临时目录（Live2D 已转为跨平台 WebGL2 渲染，无 C++ 图形执行器）。 |
-| **L4 Chaos** | **压力与混沌韧性演练** | `node tests/chaos/burst-soak.mjs --json`<br>`node tests/chaos/abort-storm.mjs --json`<br>`node tests/chaos/sigkill-recovery.mjs --json` | `ci.yml` → `chaos-smoke`<br>`nightly-chaos.yml` → `extended-chaos-soak` | PR 流水线跑 CI 规模冒烟校验 WAL 并发（含 P99 与 RSS 断言）、并发中止（含 L1 插件热卸载）与真实 OS `SIGKILL` 恢复；Nightly 流水线按扩展参数执行高强度浸泡压测并归档 JSON 指标报告。 |
+| **G1** | **类型与风格门禁** | `pnpm run typecheck`<br>`pnpm run lint:format`（`biome check .`） | 三仓 `ci.yml` → `gates-ts` & `gates-windows` | ① TypeScript 5.9 严格检查（`strict`、`noUncheckedIndexedAccess`、`verbatimModuleSyntax`、`erasableSyntaxOnly: true`）；<br>② Biome 零错误零告警，配合 `.gitattributes` 跨平台强制 LF 行尾。 |
+| **G2** | **依赖边界、能力档位与语法红线门禁** | `pnpm run check:deps`（`check-deps.mjs && check-capabilities.mjs`） | 三仓 `ci.yml` → `gates-ts` & `gates-windows` | 基于 **TypeScript Compiler API AST** 校验 6 条硬依赖红线、**24 表分仓写入属主**（Core 11 + Plugins 3 + Vtuber 10）、禁语法红线，以及跨仓 `--manifest` 能力闭环校验（防 passthrough 参数透传与跨文件目录冲突，配合 `AgentService.auditToolCapabilities()` 运行期自检与 `elysia doctor`）。 |
+| **G3** | **单元集成测试与分级覆盖率门禁** | `pnpm run test:ci`（`vitest run --coverage`） | 三仓 `ci.yml` → `gates-ts` | ① 全部 L1/L2 测试 100% 通过；<br>② 三仓均硬性执行 `75%` lines/functions/statements、`65%` branches 全局覆盖率底线；Core 关键安全路径维持 `90%/80%` 高线，Plugins 与 Vtuber 关键安全模块（`security.ts` / `web-fetch.ts` / `model-validator.ts` / `ssrf-guard.ts` 等）维持 `80%/70%` 专项底线。 |
+| **G4** | **数据库 Schema、迁移与真实 PG16 契约门禁** | `pnpm run test:db-migrations`<br>`pnpm run test:pg` | 三仓 `ci.yml` → `postgres-contract`（`postgres:16-alpine`） | ① `test:db-migrations` 验证 SQLite 迁移、单语句 SQL 守卫、SHA-256 防篡改与 WAL 并发；<br>② 三仓 `postgres-contract` 均以 **0 跳过**在真实 PostgreSQL 16 分别验收 Core 11 表、Plugins 3 表与 Vtuber 10 表（总计 24 表）。 |
+| **G5** | **文档一致性与跨仓链接门禁** | `pnpm run check:docs`（Core 带 `--strict-modules`） | 三仓 `ci.yml` → `gates-ts` | ① 相对与跨仓路径零断链；② Core 19/19 份子模块页深度达标；③ TS 代码块零红线违规；④ 15 核心服务键与 11 核心表名完整覆盖、零非法别名；⑤ 零半成品占位词。 |
+| **G6** | **构建、导出完整性与 Node 24 烟雾门禁** | `pnpm run build`<br>`pnpm run test:smoke` | 三仓 `ci.yml` → `gates-ts` | ① 逐仓构建全部 Workspace 包（`Elysia-AI` 10 包、`Elysia-Plugins` 12 包、`Elysia-Vtuber` 5 包）；<br>② `verify-exports.mjs` 核验 `package.json#exports` 与 `webui-client` 零 Node 泄漏；<br>③ Core 通过 Node ≥ 24.9 原生直跑烟雾测试。 |
+| **L3 E2E** | **WebUI / Memory / Live2D WebGL2 浏览器 E2E** | `pnpm run test:e2e`（`playwright test`） | `Elysia-AI`（E2E-01~04 + MCP 沙箱）<br>`Elysia-Plugins`（E2E-05 MemoryPage）<br>`Elysia-Vtuber`（E2E-06 OBS WebGL2 Live2D） | 真无头 Chromium 按仓解耦验收，完整覆盖 WebUI 规则构建器、断连续传、审批闭环、MCP Apps CSP 沙箱、MemoryPage CRUD 与 Live2D WebGL2 叠加层。 |
+| **Native** | **三端 C++20 原生音频执行器门禁** | `pnpm run test:native`（`Elysia-Vtuber`） | `Elysia-Vtuber/.github/workflows/ci.yml` → `native-cpp`（Ubuntu / Windows / macOS） | 异地 CMake Release 编译 + CTest `elysia_audio_unit_tests`（含 Windows Media Foundation / macOS AudioToolbox 原生 AAC/M4S）+ `audio-executor` WS JSON-RPC 2.0 实测，仓库零构建残留。 |
+| **L4 Chaos** | **压力与混沌韧性演练** | `node tests/chaos/*.mjs --json` | `Elysia-AI` `ci.yml` → `chaos-smoke`<br>`nightly-chaos.yml` → `extended-chaos-soak` | 验证 WAL 并发（P99 / RSS）、并发中止（含 L1 插件热卸载）与真实 OS `SIGKILL` 恢复。 |
 
 > **本地便捷组合命令**：`pnpm run check` 一键顺序执行 `typecheck && lint && test && check:deps && check:capabilities && check:docs`；本地验证真实 PostgreSQL 16 契约时可执行 `docker compose -f docker-compose.test.yml up -d --wait`，设置 `ELYSIA_TEST_PG_URL="postgres://elysia:elysia_test@127.0.0.1:55432/elysia_test"` 后运行 `pnpm run test:pg`。
 
@@ -251,7 +249,7 @@ flowchart LR
 
 以下 5 类接口属于受 SemVer 保护的公开契约，其余未在 `"exports"` 暴露的内部文件均视为私有实现（可随时在 Patch/Minor 中调整）：
 
-1. 各 `@elysia-ai/*` 包 `package.json` `"exports"` 中声明的公开函数、类、类型与子入口（如 `@elysia-ai/protocol/satori`）；
+1. 各 `@elysia-ai/*` 包 `package.json` `"exports"` 中声明的公开函数、类、类型与子入口（如 `@elysia-ai/webui/contracts`）；
 2. [20-plugin-and-service-api.md](../20-conventions/20-plugin-and-service-api.md) 登记的 **15 个核心业务服务**的方法签名与语义；
 3. [21-events-and-pipeline.md](../20-conventions/21-events-and-pipeline.md) 登记的 **24 个权威核心事件**的名称、派发模式与载荷结构；
 4. `elysia.config.json` 的 7 个权威顶层键与官方字段语义（受 `schemaVersion` 保护）；
@@ -290,4 +288,4 @@ flowchart LR
 - 全链路生命周期与崩溃恢复细节：[13-lifecycle.md](../10-architecture/13-lifecycle.md)
 - 插件契约与 15 个核心业务服务：[20-plugin-and-service-api.md](../20-conventions/20-plugin-and-service-api.md)
 - 权威 24 事件与五闸工具管道：[21-events-and-pipeline.md](../20-conventions/21-events-and-pipeline.md)
-- 12 张核心数据库表与显式迁移引擎：[30-database-schema.md](../30-data/30-database-schema.md)、[31-storage-and-migrations.md](../30-data/31-storage-and-migrations.md)
+- 11 张核心数据库表与显式迁移引擎：[30-database-schema.md](../30-data/30-database-schema.md)、[31-storage-and-migrations.md](../30-data/31-storage-and-migrations.md)

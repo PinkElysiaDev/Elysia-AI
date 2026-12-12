@@ -20,8 +20,8 @@
 
 | 维度 | 规范定义 |
 |---|---|
-| **OneBot 11 包名与路径** | `@elysia-ai/adapter-onebot`（`plugins/adapter-onebot/`，架构层级：**L6 官方首批插件**） |
-| **后续官方适配器规划** | `@elysia-ai/adapter-telegram`、`@elysia-ai/adapter-discord`、`@elysia-ai/adapter-lark`、`@elysia-ai/adapter-wecom`、`@elysia-ai/adapter-bililive`（见 61-adapter-bililive.md (`Elysia-Vtuber/docs/60-vtuber-plugins/61-adapter-bililive.md`)）（全部为 L6 插件，零侵入修改 L0~L5 核心包） |
+| **OneBot 11 包名与路径** | `@elysia-ai/adapter-onebot`（`Elysia-Plugins/plugins/adapter-onebot/`，架构层级：**L6 官方插件**） |
+| **已落地的官方多平台适配器** | `Elysia-Plugins`：`@elysia-ai/adapter-telegram`、`@elysia-ai/adapter-discord`、`@elysia-ai/adapter-lark`、`@elysia-ai/adapter-satori`（双向联邦）；`Elysia-Vtuber`：`@elysia-ai/adapter-bililive`（`Elysia-Vtuber/docs/60-vtuber-plugins/61-adapter-bililive.md`）；未来按需扩展企业微信等长尾平台（全部为 L6 插件，零侵入修改 L0~L5 核心包） |
 | **强依赖服务键** | `inject: ['protocol'] as const` |
 | **可选软探测服务** | 反向 WS 模式支持通过 `ctx.get('webui', true)` 可选挂载到常驻 Hono WebSocket 路由，也支持监听独立端口（**严禁把 `webui` 或 `db` 写进 `inject`**） |
 | **严禁边界** | 严禁直接写入业务数据库（红线 6）；严禁定义或构造 `InboundSession`（仅产出标准 `InboundMessageEvent` 等 7 个协议层事件）；严禁在配置中明文存放 `accessToken`。 |

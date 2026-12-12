@@ -25,7 +25,7 @@
 | **暴露服务键** | `ctx.fusion`（`BotAgentFusionService`） |
 | **强依赖（`inject`）** | `['config', 'protocol', 'runtime', 'commands', 'permissions', 'identity', 'filters', 'i18n', 'scheduler', 'agent'] as const` |
 | **可选软探测** | 仅通过 `ctx.get('db', true)` 做极少数只读元数据辅助（**严禁写任何表**）；WebUI 直接订阅 `agent/event-appended`（落盘轨迹 `agent.stream`）与 `agent/turn-delta`（易失逐 token 流 `agent.turnDelta`），融合层不反向依赖 `webui`。 |
-| **架构边界** | 融合层**不是**另一个状态机，也**不复制**数据库表；它把全部持久化状态托付给 `ctx.agent`（`agent_sessions` / `agent_events` / `agent_approvals` / `agent_memories`）与 `ctx.runtime`，自身专注“多平台 × 多人群聊 × 实时投影”的胶水与编排逻辑。 |
+| **架构边界** | 融合层**不是**另一个状态机，也**不复制**数据库表；它把全部持久化状态托付给 `ctx.agent`（`agent_sessions` / `agent_events` / `agent_approvals`）、可选 `ctx.memory`（`memory__entries`）与 `ctx.runtime`，自身专注“多平台 × 多人群聊 × 实时投影”的胶水与编排逻辑。 |
 | **写入属主表** | **0 张核心表**（100% 遵守红线 6：所有写入经由 `ctx.agent` / `ctx.runtime` / `ctx.scheduler` 公开 API 完成） |
 
 ---
@@ -277,7 +277,7 @@ export interface BotAgentFusionApi {
 - **Ambient Context 环形缓冲**：纯内存有界结构（`Map<string, RingBuffer<AmbientMessageEntry>>`，键为 `${platform}:${channelId}`），受最大频道数 LRU 与条数/TTL 双重约束，重启自动清零，不写数据库；
 - **防抖合批暂存器**：纯内存短周期定时器（`800ms ~ 1500ms`），触发后立即一次性提交至 `ctx.agent.submitTurn` 落盘 `agent_events`；
 - **审批卡片投递索引**：内存映射 `approvalId → Array<{ target: ChannelTarget; messageId: string; kind: 'channel' | 'dm' }>`，用于收到 `agent/approval-resolved` 时精准同步更新/撤回全部关联端的交互卡片；
-- **会话与审计持久化**：全部复用 `agent_sessions`、`agent_events`、`agent_approvals`、`agent_memories` 与 `channels`（只读 `channels.flags` 判断是否开启 `ChannelFlag.AMBIENT_BUFFER` 等开关）。
+- **会话与审计持久化**：全部复用 `agent_sessions`、`agent_events`、`agent_approvals`、可选 `memory__entries`（`ctx.memory`）与 `channels`（只读 `channels.flags` 判断是否开启 `ChannelFlag.AMBIENT_BUFFER` 等开关）。
 
 ### 5.2 配置项 Schema
 

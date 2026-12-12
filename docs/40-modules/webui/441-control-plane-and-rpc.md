@@ -477,7 +477,7 @@ export function bindAuthoritativeControlPlaneEvents(
 | `channels` | `listBots`、`listChannels`、`updateRouting` | 读为 `observer`，写为 `owner` | `ctx.protocol`、`ctx.runtime`（可选） | 多平台 Bot 状态查询、频道 `channelRouting` 模式覆写 |
 | `agent` | `listSessions`、`getEvents`、`submitMessage`、`cancelTurn`、`listMemories`、`updateMemory` | 读为 `observer`，写为 `owner` | `ctx.agent`、`ctx.fusion`（可选） | 会话游标分页查询、事件回放、WebUI 发起测试对话、中止 Turn、四维记忆管理 |
 | `approvals` | `listPending`、`resolve` | 读为 `observer`，审批为 `owner` | `ctx.agent`（可选） | 待审工具列表与 CAS 跨端批准/拒绝 |
-| `explorer` | `tables`、`queryTable` | `observer` | **`ctx.db`（可选只读 `ctx.get('db', true)`）** | 只读分页浏览 12 张核心表（白名单表名 + 游标分页 + 严禁执行任意原始 SQL） |
+| `explorer` | `tables`、`queryTable` | `observer` | **`ctx.db`（可选只读 `ctx.get('db', true)`）** | 只读分页浏览 11 张核心表及插件经 `registerExplorerTable()` 动态注册的白名单表（游标分页 + 严禁执行任意原始 SQL） |
 
 ### 4.4 WebSocket 增量协议帧契约
 

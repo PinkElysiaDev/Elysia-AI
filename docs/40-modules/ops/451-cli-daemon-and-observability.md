@@ -22,7 +22,7 @@
 | 职责模块 | 所属包与路径 | 定位与边界说明 |
 |---|---|---|
 | **CLI 唯一入口与双进程守护** | `@elysia-ai/cli`（`apps/cli/`，二进制名 `elysia`） | 位于架构最顶层 L6，负责编排 `P0 → P4` 冷启动（`bootstrap.ts`）与轻量双进程守护（`supervisor.ts`）。**严禁任何 L0~L5 核心包或插件反向依赖 `@elysia-ai/cli`！** |
-| **开箱零代码模板** | `@elysia-ai/starter`（`apps/starter/`） | 仅依赖 `@elysia-ai/cli` 与首批官方插件，通过 `elysia init` 生成结构一致的部署目录。 |
+| **开箱零代码模板** | `@elysia-ai/starter`（`Elysia-Plugins/apps/starter/`） | 仅依赖 `@elysia-ai/cli` 与官方插件仓基础插件，通过 `elysia init` 生成结构一致的部署目录。 |
 | **结构化日志与 OTel 桥** | `@elysia-ai/kernel`（`src/logging/pino-exporter.ts`、`src/logging/otel-bridge.ts`） | P0 阶段装配：Cordis `ctx.logger` → 密钥双保险脱敏 → Pino NDJSON + 1000 条内存环形缓冲 + 可选 `@opentelemetry/api` OTLP 导出。零数据库依赖。 |
 | **健康与指标 HTTP 端点** | `@elysia-ai/webui`（`routes/diagnostics.ts`） | 在 P2 阶段随控制平面单端口一并开放 `/healthz`、`/readyz` 与轻量指标端点，即使 P3 数据库宕机仍可正常应答探针。 |
 
