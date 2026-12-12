@@ -206,6 +206,7 @@ export {
   type McpManagerApi,
   McpMethod,
   type McpNotification,
+  type McpProvider,
   type McpServerConfig,
   McpServerConfigSchema,
   McpServerState,
@@ -346,6 +347,22 @@ export {
   type UpsertMemoryInput,
   validateNamespaceCoordinate,
 } from './memory/service.ts'
+export {
+  type AgentContextContributor,
+  computeMemoryRecallScore,
+  createMemoryError,
+  type DreamConsolidatorApi,
+  isGroupLikeMemoryScene,
+  type MemoryExtractorApi,
+  type MemoryProvider,
+  type MemoryProviderBundle,
+  type MemoryServiceApi,
+  resolveEffectiveMemoryAllowPrivate,
+  selectMemoriesWithinBudgets,
+  validateMemoryCategory,
+  validateMemoryConfidence,
+  validateMemoryRequiredText,
+} from './memory/spi.ts'
 export {
   createSpillStore,
   DEFAULT_SPILL_PREVIEW_CHARS,

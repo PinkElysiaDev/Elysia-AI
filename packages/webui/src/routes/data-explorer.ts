@@ -12,9 +12,10 @@ import { type Disposable, isPlainRecord, type SecretRedactor } from '@elysia-ai/
 import { z } from 'zod'
 import { RpcAccessLevel } from '../contracts/rpc.ts'
 import {
-  type ControlPlaneExplorerTableName,
+  type ControlPlaneCoreExplorerTableName,
   type ControlPlaneExplorerTableSummary,
   WebuiErrorCode,
+  type WebuiExplorerTableRegistration,
 } from '../contracts/types.ts'
 import { createWebuiError, requireOptionalService, WebuiHttpStatus } from '../webui-errors.ts'
 import {
@@ -47,7 +48,7 @@ const EXPLORER_CORE_TABLE_SET: ReadonlySet<string> = new Set<string>(EXPLORER_CO
 
 const EXPLORER_TABLE_DEFAULT_SORT: Readonly<
   Record<
-    ControlPlaneExplorerTableName,
+    ControlPlaneCoreExplorerTableName,
     { readonly column: string; readonly direction: 'asc' | 'desc' }
   >
 > = {
@@ -102,7 +103,61 @@ const ExplorerSessionsOutputSchema = z
   })
   .strict()
 
-const ExplorerTableNameSchema = z.enum(EXPLORER_CORE_TABLE_NAMES)
+const EXPLORER_SQL_IDENTIFIER_PATTERN = /^[a-z][a-z0-9_]{0,63}$/
+const DEFAULT_SORT_DIRECTION = 'desc' as const
+
+const ExplorerTableNameSchema = z.string().min(MIN_NON_EMPTY_LENGTH)
+
+/**
+ * Validate a plugin-supplied {@link WebuiExplorerTableRegistration} identifier pair against
+ * strict lowercase SQL identifier syntax so no untrusted fragments can reach Kysely.
+ */
+export function validateExplorerTableRegistration(
+  spec: WebuiExplorerTableRegistration,
+): WebuiExplorerTableRegistration {
+  if (!EXPLORER_SQL_IDENTIFIER_PATTERN.test(spec.table)) {
+    throw createWebuiError({
+      code: WebuiErrorCode.RPC_INVALID_INPUT,
+      message: `Invalid explorer table identifier "${spec.table}"`,
+      httpStatus: WebuiHttpStatus.BAD_REQUEST,
+    })
+  }
+  if (!EXPLORER_SQL_IDENTIFIER_PATTERN.test(spec.defaultSortColumn)) {
+    throw createWebuiError({
+      code: WebuiErrorCode.RPC_INVALID_INPUT,
+      message: `Invalid explorer defaultSortColumn "${spec.defaultSortColumn}"`,
+      httpStatus: WebuiHttpStatus.BAD_REQUEST,
+    })
+  }
+  return Object.freeze({
+    table: spec.table,
+    defaultSortColumn: spec.defaultSortColumn,
+    defaultSortDirection: spec.defaultSortDirection ?? DEFAULT_SORT_DIRECTION,
+  })
+}
+
+function buildEffectiveExplorerTableMap(
+  extraTables: readonly WebuiExplorerTableRegistration[] | undefined,
+): Map<string, { readonly column: string; readonly direction: 'asc' | 'desc' }> {
+  const tableMap = new Map<
+    string,
+    { readonly column: string; readonly direction: 'asc' | 'desc' }
+  >()
+  for (const coreName of EXPLORER_CORE_TABLE_NAMES) {
+    tableMap.set(coreName, EXPLORER_TABLE_DEFAULT_SORT[coreName])
+  }
+  if (extraTables !== undefined) {
+    for (const extra of extraTables) {
+      if (!EXPLORER_CORE_TABLE_SET.has(extra.table)) {
+        tableMap.set(extra.table, {
+          column: extra.defaultSortColumn,
+          direction: extra.defaultSortDirection ?? DEFAULT_SORT_DIRECTION,
+        })
+      }
+    }
+  }
+  return tableMap
+}
 
 const ExplorerQueryTableInputSchema = z
   .object({
@@ -203,8 +258,9 @@ function registerExplorerTablesRpc(deps: BuiltinRpcRegistrationDeps): Disposable
     handler: () => {
       const db = requireOptionalService<OptionalReadOnlyDbLike>(deps.ctx, 'db')
       return runWithDbUnavailableTranslation(async () => {
+        const tableMap = buildEffectiveExplorerTableMap(deps.listExtraExplorerTables?.())
         const tables: ControlPlaneExplorerTableSummary[] = []
-        for (const tableName of EXPLORER_CORE_TABLE_NAMES) {
+        for (const tableName of tableMap.keys()) {
           tables.push(await countSingleCoreTable(db, tableName))
         }
         return { dialect: db.dialect ?? 'sqlite', tables }
@@ -257,17 +313,18 @@ function registerExplorerQueryTableRpc(deps: BuiltinRpcRegistrationDeps): Dispos
     input: ExplorerQueryTableInputSchema,
     output: ExplorerQueryTableOutputSchema,
     handler: (input) => {
-      if (!EXPLORER_CORE_TABLE_SET.has(input.table)) {
+      const tableMap = buildEffectiveExplorerTableMap(deps.listExtraExplorerTables?.())
+      const sortSpec = tableMap.get(input.table)
+      if (sortSpec === undefined) {
         throw createWebuiError({
           code: WebuiErrorCode.RPC_INVALID_INPUT,
-          message: `Table "${String(input.table)}" is not in the core explorer whitelist`,
+          message: `Table "${String(input.table)}" is not in the explorer whitelist`,
           httpStatus: WebuiHttpStatus.BAD_REQUEST,
         })
       }
       const db = requireOptionalService<OptionalReadOnlyDbLike>(deps.ctx, 'db')
       return runWithDbUnavailableTranslation(async () => {
         const effectiveOffset = input.offset ?? parseOffsetCursor(input.cursor)
-        const sortSpec = EXPLORER_TABLE_DEFAULT_SORT[input.table]
         const direction = input.sortDirection ?? sortSpec.direction
         const [rows, totalSummary] = await Promise.all([
           db.kysely

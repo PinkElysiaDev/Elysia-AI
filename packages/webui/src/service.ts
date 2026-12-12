@@ -56,6 +56,7 @@ import {
   type PublicAppOptions,
   type PublicAppWsUpgradeContext,
   WebuiErrorCode,
+  type WebuiExplorerTableRegistration,
   type WebuiPrincipal,
   WebuiRole,
   type WebuiSlotRegistration,
@@ -63,7 +64,10 @@ import {
 import { AGENT_TURN_DELTA_VOLATILE_TOPIC, type WsBaselinePayload, WsTopic } from './contracts/ws.ts'
 import { listPendingApprovalsSoft, registerApprovalsRpcRoutes } from './routes/approvals.ts'
 import { registerConfigRpcRoutes } from './routes/config.ts'
-import { registerDataExplorerRpcRoutes } from './routes/data-explorer.ts'
+import {
+  registerDataExplorerRpcRoutes,
+  validateExplorerTableRegistration,
+} from './routes/data-explorer.ts'
 import { registerDiagnosticsRpcRoutes } from './routes/diagnostics.ts'
 import {
   buildMcpAppForbiddenResponse,
@@ -290,6 +294,8 @@ export interface WebuiService {
    * @returns `true` if a host restart callback handled the request, or `false` when unavailable.
    */
   requestL2Restart(reason: string): Promise<boolean>
+  /** Register a plugin-owned read-only table into the WebUI Data Explorer whitelist. */
+  registerExplorerTable(spec: WebuiExplorerTableRegistration): Disposable
   /** Generate a role-scoped capability and extension manifest snapshot. */
   getManifest(role: WebuiRole): RpcManifest
   /** Compute a live control plane health snapshot reusable by `/readyz` and diagnostics. */
@@ -659,6 +665,7 @@ export class WebuiServiceImpl extends Service implements WebuiService {
   private readonly extRoutes = new Map<string, RegisteredExtRoute>()
   private readonly publicApps = new Map<string, RegisteredPublicApp>()
   private readonly slots = new Map<string, WebuiSlotRegistration>()
+  private readonly extraExplorerTables = new Map<string, WebuiExplorerTableRegistration>()
   private readonly mcpAppsRegistry: McpAppsRegistry
 
   private httpServer: ServerType | null = null
@@ -1053,6 +1060,33 @@ export class WebuiServiceImpl extends Service implements WebuiService {
   }
 
   /** @inheritdoc */
+  registerExplorerTable(spec: WebuiExplorerTableRegistration): Disposable {
+    const validated = validateExplorerTableRegistration(spec)
+    return this.attachCallerEffect(`webui:explorer-table:${validated.table}`, () => {
+      this.extraExplorerTables.set(validated.table, validated)
+      return () => {
+        if (this.extraExplorerTables.get(validated.table) === validated) {
+          this.extraExplorerTables.delete(validated.table)
+        }
+      }
+    })
+  }
+
+  private resolveDynamicCapabilities(): { readonly hasMemory: boolean; readonly hasMcp: boolean } {
+    const agent = probeOptionalService<{
+      readonly memory?: unknown
+      readonly mcp?: unknown
+    }>(this.serviceCtx, 'agent')
+    const hasMemory =
+      (agent?.memory !== null && agent?.memory !== undefined) ||
+      probeOptionalService(this.serviceCtx, 'memory') !== undefined
+    const hasMcp =
+      (agent?.mcp !== null && agent?.mcp !== undefined) ||
+      probeOptionalService(this.serviceCtx, 'mcp') !== undefined
+    return { hasMemory, hasMcp }
+  }
+
+  /** @inheritdoc */
   getManifest(role: WebuiRole): RpcManifest {
     const methods: RpcManifestEntry[] = []
     for (const spec of this.rpcMethods.values()) {
@@ -1077,6 +1111,7 @@ export class WebuiServiceImpl extends Service implements WebuiService {
       methods,
       slots: [...this.slots.values()],
       mcpApps: [...this.mcpAppsRegistry.listManifestEntries()],
+      capabilities: this.resolveDynamicCapabilities(),
     }
   }
 
@@ -1155,6 +1190,7 @@ export class WebuiServiceImpl extends Service implements WebuiService {
       logBuffer: this.options.logBuffer,
       redactor: this.redactor,
       backupDir: this.options.backupDir ?? path.join(rootDir, DEFAULT_BACKUP_RELATIVE_DIR),
+      listExtraExplorerTables: () => [...this.extraExplorerTables.values()],
     }
     return [
       ...registerDiagnosticsRpcRoutes(deps),

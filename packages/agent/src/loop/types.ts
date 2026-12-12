@@ -1,5 +1,5 @@
 import type { ApprovalStatus } from '@elysia-ai/database'
-import type { Awaitable, PageQuery, PageResult } from '@elysia-ai/kernel'
+import type { Awaitable, Disposable, PageQuery, PageResult } from '@elysia-ai/kernel'
 import { z } from 'zod'
 import type {
   ContentBlock,
@@ -10,12 +10,21 @@ import type {
   LlmToolDefinition,
   TokenUsageBuckets,
 } from '../llm/types.ts'
+import type { McpProvider } from '../mcp/types.ts'
+import type {
+  AgentContextContributor,
+  DreamConsolidatorApi,
+  MemoryExtractorApi,
+  MemoryProvider,
+  MemoryProviderBundle,
+} from '../memory/spi.ts'
 import type {
   AgentEventRecord,
   AgentSessionRecord,
   CreateSessionInput,
   PrincipalRef,
 } from '../session/types.ts'
+import type { ToolRegistry } from '../tools/registry.ts'
 import type {
   ToolExecutionContext,
   ToolExecutionResult,
@@ -287,6 +296,8 @@ export interface AgentTurnEndEvent {
   readonly outcome: TurnOutcome
   readonly durationMs: number
   readonly endedAt: number
+  readonly principal?: PrincipalRef
+  readonly metadata?: Readonly<Record<string, unknown>>
 }
 
 /**
@@ -548,4 +559,24 @@ export interface AgentServiceApi extends ToolRegistryApi {
     query?: ListSessionEventsQuery,
   ): Promise<PageResult<AgentEventRecord>>
   getThread(sessionId: string, query?: ListSessionEventsQuery): Promise<AgentThreadView | null>
+  /** Attached long-term memory provider (`null` when `@elysia-ai/plugin-memory` is not loaded). */
+  readonly memory?: MemoryProvider | null
+  /** Attached post-turn memory extractor (`null` when unavailable). */
+  readonly memoryExtractor?: MemoryExtractorApi | null
+  /** Attached periodic Dream consolidator (`null` when unavailable). */
+  readonly dream?: DreamConsolidatorApi | null
+  /** Attached MCP lifecycle provider (`null` when `@elysia-ai/plugin-mcp` is not loaded). */
+  readonly mcp?: McpProvider | null
+  /** Attach a pluggable long-term memory provider bundle (`@elysia-ai/plugin-memory`). */
+  attachMemoryProvider?(provider: MemoryProvider | MemoryProviderBundle): Disposable
+  /** Attach a pluggable MCP server lifecycle provider (`@elysia-ai/plugin-mcp`). */
+  attachMcpProvider?(provider: McpProvider): Disposable
+  /** Register a pre-step system-context contributor (memory recall, RAG, domain context). */
+  registerContextContributor?(contributor: AgentContextContributor): Disposable
+  /** Return whether any Agent turn is currently active (used by MCP turn-boundary swaps). */
+  isInActiveTurn?(): boolean
+  /** Return the authoritative {@link ToolRegistry} backing `ctx.agent` (for generational MCP swaps). */
+  getToolRegistry?(): ToolRegistry
+  /** Return the effective default LLM model identifier configured for Agent turns. */
+  getDefaultModel?(): string
 }

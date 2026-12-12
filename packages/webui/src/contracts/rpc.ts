@@ -125,6 +125,14 @@ export interface RpcManifestEntry {
   readonly missingServices: readonly string[]
 }
 
+/** Dynamic capability availability flags surfaced inside {@link RpcManifest}. */
+export interface RpcManifestCapabilities {
+  /** Whether a long-term memory provider (`@elysia-ai/plugin-memory`) is active. */
+  readonly hasMemory: boolean
+  /** Whether an MCP server provider (`@elysia-ai/plugin-mcp`) is active. */
+  readonly hasMcp: boolean
+}
+
 /** Capability self-awareness manifest exposed by `GET /api/manifest` and `system.manifest`. */
 export interface RpcManifest {
   readonly apiVersion: 1
@@ -134,6 +142,7 @@ export interface RpcManifest {
   readonly methods: readonly RpcManifestEntry[]
   readonly slots: readonly WebuiSlotRegistration[]
   readonly mcpApps: readonly McpAppManifestEntry[]
+  readonly capabilities?: RpcManifestCapabilities
 }
 
 /** Successful HTTP RPC JSON envelope. */

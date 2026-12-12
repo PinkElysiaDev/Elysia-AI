@@ -446,6 +446,7 @@ function buildPaletteActions(
   setActivePage: (page: StudioPage) => void,
   toggleTheme: () => void,
   toggleInspector: () => void,
+  hasMemory: boolean,
 ): readonly CommandPaletteAction[] {
   return [
     {
@@ -478,12 +479,16 @@ function buildPaletteActions(
       section: '导航',
       onSelect: () => setActivePage(StudioPage.CHANNELS),
     },
-    {
-      id: 'nav-memory',
-      label: '四维长期记忆浏览器',
-      section: '导航',
-      onSelect: () => setActivePage(StudioPage.MEMORY),
-    },
+    ...(hasMemory
+      ? [
+          {
+            id: 'nav-memory',
+            label: '四维长期记忆浏览器',
+            section: '导航',
+            onSelect: () => setActivePage(StudioPage.MEMORY),
+          },
+        ]
+      : []),
     {
       id: 'nav-logs',
       label: '实时虚拟滚动日志台',
@@ -599,9 +604,16 @@ function StudioWorkbench(props: {
     activePage: ui.activePage,
     wsOptions: props.wsOptions,
   })
+  const hasMemory = manifestQuery.data?.capabilities?.hasMemory ?? true
   const paletteActions = useMemo(
-    () => buildPaletteActions(handleSelectPageGuarded, ui.onToggleTheme, ui.onToggleInspector),
-    [handleSelectPageGuarded, ui.onToggleInspector, ui.onToggleTheme],
+    () =>
+      buildPaletteActions(
+        handleSelectPageGuarded,
+        ui.onToggleTheme,
+        ui.onToggleInspector,
+        hasMemory,
+      ),
+    [handleSelectPageGuarded, hasMemory, ui.onToggleInspector, ui.onToggleTheme],
   )
   const handleOpenRoute = useCallback(
     (routePath: string) => {
@@ -633,6 +645,7 @@ function StudioWorkbench(props: {
         inspectorTitle={ui.inspectorRecord?.title ?? DEFAULT_INSPECTOR_TITLE}
         inspectorContent={renderInspectorDetails(ui.inspectorRecord)}
         onToggleInspector={ui.onToggleInspector}
+        hasMemory={hasMemory}
       >
         {renderActiveWorkspace({
           activePage: ui.activePage,

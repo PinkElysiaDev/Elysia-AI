@@ -20,7 +20,7 @@ import {
   type ThinkingContentBlock,
   type TokenUsageBuckets,
 } from '../llm/types.ts'
-import type { McpManager } from '../mcp/manager.ts'
+import type { McpProvider } from '../mcp/types.ts'
 import { type CompactionEngine, isContextOverflowError } from '../memory/compaction.ts'
 import {
   type PromptComposeInput,
@@ -121,7 +121,7 @@ export interface TurnMachineOptions {
   /** Optional M4 `SKILL.md` registry contributing `<skills-catalog>` prompt index items. */
   readonly skillRegistry?: SkillRegistry
   /** Optional M4 MCP lifecycle manager deferring generational swaps until safe turn boundaries. */
-  readonly mcpManager?: McpManager
+  readonly mcpManager?: McpProvider
   /** Optional fallback context window token ceiling when `llm.getModelInfo` omits metadata. */
   readonly defaultContextWindow?: number
   /** Target Agent session identifier. */
@@ -556,7 +556,7 @@ export class TurnMachine {
    */
   async run(): Promise<TurnOutcome> {
     const startedAt = this.now()
-    const releaseMcpTurn = this.options.mcpManager?.beginTurn()
+    const releaseMcpTurn = this.options.mcpManager?.beginTurn?.()
     try {
       this.options.signal.throwIfAborted()
       await this.initializeTurn(startedAt)
@@ -1319,6 +1319,8 @@ export class TurnMachine {
       outcome,
       durationMs,
       endedAt,
+      principal: this.options.principal,
+      metadata: this.options.metadata,
     })
     return outcome
   }

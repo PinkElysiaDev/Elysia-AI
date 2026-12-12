@@ -22,6 +22,7 @@ import {
   type ControlPlaneHealthSnapshot,
   type FilterAst,
   type FilterExplainNode,
+  type WebuiExplorerTableRegistration,
   WebuiRole,
 } from '../contracts/types.ts'
 import { createServiceUnavailableError } from '../webui-errors.ts'
@@ -235,6 +236,13 @@ export const RpcManifestOutputSchema = z
     methods: z.array(RpcManifestEntryOutputSchema),
     slots: z.array(WebuiSlotOutputSchema),
     mcpApps: z.array(McpAppManifestEntryOutputSchema),
+    capabilities: z
+      .object({
+        hasMemory: z.boolean(),
+        hasMcp: z.boolean(),
+      })
+      .strict()
+      .optional(),
   })
   .strict()
 
@@ -507,6 +515,7 @@ export interface BuiltinRpcRegistrationDeps {
   readonly redactor: SecretRedactor
   readonly backupDir: string | undefined
   readonly webui?: OptionalWebuiControlTargetLike
+  readonly listExtraExplorerTables?: () => readonly WebuiExplorerTableRegistration[]
 }
 
 /**

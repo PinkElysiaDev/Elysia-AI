@@ -87,6 +87,8 @@ export interface StudioShellProps {
   readonly inspectorTitle: string
   readonly inspectorContent?: ReactNode
   readonly onToggleInspector: () => void
+  /** Whether the long-term memory capability is available (defaults to `true` when omitted). */
+  readonly hasMemory?: boolean
   readonly children: ReactNode
 }
 
@@ -256,10 +258,14 @@ function SidebarRail(props: {
   readonly activePage: StudioPage
   readonly isSidebarCollapsed: boolean
   readonly isReducedMotion: boolean
+  readonly hasMemory: boolean
   readonly onSelectPage: (page: StudioPage) => void
   readonly onToggleSidebar: () => void
 }): JSX.Element {
   const widthClass = props.isSidebarCollapsed ? 'w-14' : 'w-52'
+  const visibleItems = props.hasMemory
+    ? NAV_ITEMS
+    : NAV_ITEMS.filter((item) => item.id !== StudioPage.MEMORY)
   return (
     <aside
       aria-label="主导航栏"
@@ -270,7 +276,7 @@ function SidebarRail(props: {
         onToggleSidebar={props.onToggleSidebar}
       />
       <nav className="flex-1 py-2 px-2 space-y-0.5">
-        {NAV_ITEMS.map((item) => (
+        {visibleItems.map((item) => (
           <SidebarNavButton
             key={item.id}
             item={item}
@@ -498,6 +504,7 @@ export function StudioShell(props: StudioShellProps): JSX.Element {
           activePage={props.activePage}
           isSidebarCollapsed={props.isSidebarCollapsed}
           isReducedMotion={isReducedMotion}
+          hasMemory={props.hasMemory ?? true}
           onSelectPage={props.onSelectPage}
           onToggleSidebar={props.onToggleSidebar}
         />

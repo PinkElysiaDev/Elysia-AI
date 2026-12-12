@@ -450,13 +450,20 @@ export type McpSwapResult =
 export interface McpManagerApi {
   /** List diagnostic status snapshots for all configured MCP servers. */
   listServers(): readonly McpServerStatus[]
+  /** Return whether `serverId` currently has a staged generation awaiting a turn boundary. */
+  hasPendingSwap?(serverId: string): boolean
   /** Re-fetch tools from `serverId` and apply a two-phase generational atomic swap. */
   reloadServer(serverId: string): Promise<McpSwapResult>
+  /** Mark entry into an active Agent turn; returns an idempotent release hook flushing staged swaps. */
+  beginTurn?(): () => void
   /** Commit any staged `tools/list_changed` generations queued during active turns. */
   notifyTurnBoundary(): Promise<readonly McpSwapResult[]>
   /** Gracefully disconnect all transports, cancel reconnect timers, and unregister all MCP tools. */
   shutdownAll(options?: { readonly graceMs?: number }): Promise<void>
 }
+
+/** Canonical SPI alias for {@link McpManagerApi} attached via `ctx.agent.attachMcpProvider()`. */
+export type McpProvider = McpManagerApi
 
 /**
  * Construct a structured {@link ElysiaError} in the `tool` domain for MCP subsystem failures.

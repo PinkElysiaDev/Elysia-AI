@@ -25,6 +25,7 @@ import {
 } from '../llm/types.ts'
 import type { McpHeaderResolver } from '../mcp/http-transport.ts'
 import { McpManager, type McpManagerConfigInput, type McpTransportFactory } from '../mcp/manager.ts'
+import type { McpManagerApi, McpProvider } from '../mcp/types.ts'
 import {
   type CompactionConfig,
   CompactionConfigSchema,
@@ -55,6 +56,14 @@ import {
   type MemoryService,
   type MemoryServiceConfig,
 } from '../memory/service.ts'
+import type {
+  AgentContextContributor,
+  DreamConsolidatorApi,
+  MemoryExtractorApi,
+  MemoryProvider,
+  MemoryProviderBundle,
+  MemoryServiceApi,
+} from '../memory/spi.ts'
 import { createSpillStore, type SpillConfig, type SpillStore } from '../memory/spill.ts'
 import { PromptComposer } from '../prompt/composer.ts'
 import {
@@ -155,6 +164,7 @@ import {
   type AgentLoopConfig,
   AgentLoopConfigSchema,
   type AgentServiceApi,
+  type AgentStepContext,
   type AgentThreadView,
   type AgentTurnEndEvent,
   type CreateAgentSessionInput,
@@ -170,6 +180,7 @@ import {
 const AGENT_SERVICE_KEY = 'agent' as const
 const AGENT_LOGGER_SCOPE = 'agent'
 const AGENT_LIFECYCLE_EFFECT_LABEL = 'agent:loop-lifecycle'
+const DEFAULT_CONTEXT_CONTRIBUTOR_PRIORITY = 100
 const DEFAULT_SHUTDOWN_ABORT_REASON = 'service_shutdown'
 const DEFAULT_MANUAL_CANCEL_REASON = 'turn_cancelled'
 const SESSION_ARCHIVED_CANCEL_REASON = 'session_archived'
@@ -677,6 +688,9 @@ export class AgentService extends Service implements AgentServiceApi {
   private readonly composer: PromptComposer
 
   private activeRuntime: ActiveAgentRuntime | null = null
+  private attachedMemoryBundle: MemoryProviderBundle | null = null
+  private attachedMcpProvider: McpProvider | null = null
+  private readonly contextContributors = new Map<string, AgentContextContributor>()
   private recoveryReport: CrashRecoveryReport | null = null
   private isAcceptingTurns = false
 
@@ -738,19 +752,19 @@ export class AgentService extends Service implements AgentServiceApi {
     return this.requireActiveRuntime().compaction
   }
 
-  /** Four-dimensional layered long-term memory service (`agent_memories`). */
-  get memory(): MemoryService {
-    return this.requireActiveRuntime().memoryService
+  /** Four-dimensional layered long-term memory provider (`@elysia-ai/plugin-memory`). */
+  get memory(): MemoryServiceApi {
+    return this.attachedMemoryBundle?.memory ?? this.requireActiveRuntime().memoryService
   }
 
   /** Post-turn coalescing background memory extractor with per-session cursors. */
-  get memoryExtractor(): MemoryExtractor {
-    return this.requireActiveRuntime().memoryExtractor
+  get memoryExtractor(): MemoryExtractorApi {
+    return this.attachedMemoryBundle?.extractor ?? this.requireActiveRuntime().memoryExtractor
   }
 
   /** Periodic per-namespace Dream memory consolidator and date normalizer. */
-  get dream(): DreamConsolidator {
-    return this.requireActiveRuntime().dreamConsolidator
+  get dream(): DreamConsolidatorApi {
+    return this.attachedMemoryBundle?.dream ?? this.requireActiveRuntime().dreamConsolidator
   }
 
   /** Multi-root `SKILL.md` discovery registry and safe body loader. */
@@ -759,8 +773,72 @@ export class AgentService extends Service implements AgentServiceApi {
   }
 
   /** Multi-server MCP lifecycle coordinator with two-phase generational atomic swaps. */
-  get mcp(): McpManager {
-    return this.requireActiveRuntime().mcpManager
+  get mcp(): McpManagerApi {
+    return this.attachedMcpProvider ?? this.requireActiveRuntime().mcpManager
+  }
+
+  /**
+   * Attach a pluggable long-term memory provider bundle (`@elysia-ai/plugin-memory`) onto `ctx.agent`.
+   *
+   * @param provider - Standalone {@link MemoryProvider} or full {@link MemoryProviderBundle}.
+   * @returns Idempotent cleanup {@link Disposable} detaching this provider.
+   */
+  attachMemoryProvider(provider: MemoryProvider | MemoryProviderBundle): Disposable {
+    const bundle: MemoryProviderBundle =
+      'memory' in provider ? provider : Object.freeze({ memory: provider })
+    this.attachedMemoryBundle = bundle
+    return () => {
+      if (this.attachedMemoryBundle === bundle) {
+        this.attachedMemoryBundle = null
+      }
+    }
+  }
+
+  /**
+   * Attach a pluggable MCP server lifecycle provider (`@elysia-ai/plugin-mcp`) onto `ctx.agent`.
+   *
+   * @param provider - Active {@link McpProvider} implementation.
+   * @returns Idempotent cleanup {@link Disposable} detaching this provider.
+   */
+  attachMcpProvider(provider: McpProvider): Disposable {
+    this.attachedMcpProvider = provider
+    return () => {
+      if (this.attachedMcpProvider === provider) {
+        this.attachedMcpProvider = null
+      }
+    }
+  }
+
+  /**
+   * Register a generic pre-step system-context contributor (memory recall, RAG, domain context).
+   *
+   * Contributors execute in ascending `priority` order during every `agent/pre-step` waterfall.
+   *
+   * @param contributor - Named contributor producing optional system prompt sections.
+   * @returns Idempotent cleanup {@link Disposable}.
+   */
+  registerContextContributor(contributor: AgentContextContributor): Disposable {
+    this.contextContributors.set(contributor.id, contributor)
+    return () => {
+      if (this.contextContributors.get(contributor.id) === contributor) {
+        this.contextContributors.delete(contributor.id)
+      }
+    }
+  }
+
+  /** Return whether any Agent turn is currently active (used for MCP turn-boundary swaps). */
+  isInActiveTurn(): boolean {
+    return this.activeTurnsBySession.size > 0
+  }
+
+  /** Return the authoritative {@link ToolRegistry} backing `ctx.agent` (for generational MCP swaps). */
+  getToolRegistry(): ToolRegistry {
+    return this.toolRegistry
+  }
+
+  /** Return the effective default LLM model identifier configured for Agent turns. */
+  getDefaultModel(): string {
+    return this.readLoopConfig().defaultModel
   }
 
   /** Multi-agent `spawn`/`fork` orchestrator, Markdown profile registry, and ACP backend seam. */
@@ -1567,12 +1645,54 @@ export class AgentService extends Service implements AgentServiceApi {
     const stopIdentityMergeHook = this.serviceCtx.on('identity/users-merged', (event) =>
       this.handleIdentityUsersMerged(event),
     )
+    const stopContextContributorsHook = this.serviceCtx.on(
+      AgentEventName.PRE_STEP,
+      async (stepCtx, next) => {
+        await this.applyContextContributors(stepCtx, logger)
+        return next()
+      },
+    )
     return {
       stopApprovalSweeper,
       stopTurnEndMemoryHook: maintenance.stopTurnEndMemoryHook,
-      stopIdentityMergeHook,
+      stopIdentityMergeHook: () => {
+        stopContextContributorsHook()
+        stopIdentityMergeHook()
+      },
       stopMaintenanceTimers: maintenance.stopMaintenanceTimers,
       builtinToolDisposables: Object.freeze(builtinToolDisposables),
+    }
+  }
+
+  private async applyContextContributors(
+    stepCtx: AgentStepContext,
+    logger: ReturnType<Context['logger']>,
+  ): Promise<void> {
+    if (this.contextContributors.size === 0) return
+    const ordered = [...this.contextContributors.values()].sort(
+      (left, right) =>
+        (left.priority ?? DEFAULT_CONTEXT_CONTRIBUTOR_PRIORITY) -
+        (right.priority ?? DEFAULT_CONTEXT_CONTRIBUTOR_PRIORITY),
+    )
+    for (const contributor of ordered) {
+      if (stepCtx.signal.aborted) return
+      try {
+        const result = await contributor.contribute(stepCtx)
+        if (typeof result === 'string' && result.trim().length > 0) {
+          stepCtx.systemSections.push(result)
+        } else if (Array.isArray(result)) {
+          for (const section of result) {
+            if (typeof section === 'string' && section.trim().length > 0) {
+              stepCtx.systemSections.push(section)
+            }
+          }
+        }
+      } catch (error: unknown) {
+        logger.warn(
+          { err: error, contributorId: contributor.id, sessionId: stepCtx.sessionId },
+          'agent context contributor failed',
+        )
+      }
     }
   }
 

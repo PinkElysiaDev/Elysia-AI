@@ -771,7 +771,7 @@ export interface ControlPlaneAgentMemoryItem {
 }
 
 /** Strict whitelist union of the 12 core database table names accessible to `explorer/queryTable`. */
-export type ControlPlaneExplorerTableName =
+export type ControlPlaneCoreExplorerTableName =
   | 'schema_migrations'
   | 'users'
   | 'identities'
@@ -784,3 +784,21 @@ export type ControlPlaneExplorerTableName =
   | 'agent_approvals'
   | 'agent_memories'
   | 'config_revisions'
+
+/**
+ * Core or plugin-registered read-only database explorer table name accessible to `explorer/queryTable`.
+ */
+export type ControlPlaneExplorerTableName = ControlPlaneCoreExplorerTableName | (string & {})
+
+/**
+ * Registration specification accepted by `ctx.webui.registerExplorerTable()` so plugins can
+ * expose their owned `<plugin>__*` tables read-only in the WebUI Data Explorer.
+ */
+export interface WebuiExplorerTableRegistration {
+  /** Exact SQL table identifier (`^[a-z][a-z0-9_]{0,63}$`). */
+  readonly table: string
+  /** Default ORDER BY column identifier (`^[a-z][a-z0-9_]{0,63}$`). */
+  readonly defaultSortColumn: string
+  /** Optional default sort direction (`'desc'` default). */
+  readonly defaultSortDirection?: 'asc' | 'desc'
+}
