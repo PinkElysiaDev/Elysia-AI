@@ -14,6 +14,7 @@ import { isSensitiveFieldName, scrubInlineCredentials } from '../logging/redacto
 import type { SecretRedactor } from '../logging/types.ts'
 import { isPlainRecord } from './diff-tier.ts'
 import {
+  type FilePermissionExecFn,
   inspectOwnerOnlyFilePermissions,
   tightenOwnerOnlyFilePermissions,
 } from './file-permissions.ts'
@@ -83,6 +84,8 @@ export interface SecretStoreOptions extends AtomicWriteOptions {
   readonly filePath: string
   /** Optional platform override used for deterministic POSIX permission tests. */
   readonly platform?: NodeJS.Platform
+  /** Optional custom subprocess executor for deterministic Windows ACL tests. */
+  readonly execFileFn?: FilePermissionExecFn
   /** Optional callback invoked when overly permissive POSIX permissions are observed. */
   readonly onPermissionWarning?: (message: string) => void
 }
@@ -231,6 +234,7 @@ export function resolveDefaultSecretsPath(configPath: string): string {
 export class SecretStore {
   readonly #filePath: string
   readonly #platform: NodeJS.Platform
+  readonly #execFileFn: FilePermissionExecFn | undefined
   readonly #atomicOptions: AtomicWriteOptions
   readonly #onPermissionWarning: ((message: string) => void) | undefined
   readonly #entries = new Map<string, string>()
@@ -243,6 +247,7 @@ export class SecretStore {
   constructor(options: SecretStoreOptions) {
     this.#filePath = options.filePath
     this.#platform = options.platform ?? process.platform
+    this.#execFileFn = options.execFileFn
     this.#onPermissionWarning = options.onPermissionWarning
     this.#atomicOptions = {
       renameFn: options.renameFn,
@@ -250,6 +255,13 @@ export class SecretStore {
       maxAttempts: options.maxAttempts,
       backoffStepMs: options.backoffStepMs,
       fileMode: SECRETS_FILE_MODE_OWNER_ONLY,
+      beforeRename: async (tempPath) => {
+        await options.beforeRename?.(tempPath)
+        await tightenOwnerOnlyFilePermissions(tempPath, {
+          platform: this.#platform,
+          execFileFn: this.#execFileFn,
+        })
+      },
     }
   }
 
@@ -394,19 +406,22 @@ export class SecretStore {
       JSON_INDENT_SPACES,
     )}\n`
     await atomicWriteFile(this.#filePath, serialized, this.#atomicOptions)
-    await tightenOwnerOnlyFilePermissions(this.#filePath, { platform: this.#platform })
   }
 
   async #enforcePosixPermissions(): Promise<void> {
     const inspection = await inspectOwnerOnlyFilePermissions(this.#filePath, {
       platform: this.#platform,
+      execFileFn: this.#execFileFn,
     })
     if (inspection.status !== 'loose') return
 
     this.#onPermissionWarning?.(
       `Secrets file "${this.#filePath}" has overly broad permissions (${inspection.detail}); tightening to owner-only`,
     )
-    await tightenOwnerOnlyFilePermissions(this.#filePath, { platform: this.#platform })
+    await tightenOwnerOnlyFilePermissions(this.#filePath, {
+      platform: this.#platform,
+      execFileFn: this.#execFileFn,
+    })
   }
 }
 

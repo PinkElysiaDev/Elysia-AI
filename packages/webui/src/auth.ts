@@ -1051,11 +1051,12 @@ export class WebuiAuthManager {
 
   private async persistStore(nextStore: WebuiAuthStoreFile): Promise<void> {
     const serialized = `${JSON.stringify(nextStore, null, JSON_INDENT_SPACES)}\n`
+    const activePlatform = this.options.platform ?? process.platform
     await atomicWriteFile(this.options.authFilePath, serialized, {
       fileMode: AUTH_FILE_MODE,
+      beforeRename: (tempPath) =>
+        tightenOwnerOnlyFilePermissions(tempPath, { platform: activePlatform }),
     })
-    const activePlatform = this.options.platform ?? process.platform
-    await tightenOwnerOnlyFilePermissions(this.options.authFilePath, { platform: activePlatform })
     this.store = nextStore
   }
 

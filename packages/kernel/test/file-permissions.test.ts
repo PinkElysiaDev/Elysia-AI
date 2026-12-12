@@ -9,6 +9,7 @@ import {
   resolveWindowsSystemBinary,
   tightenOwnerOnlyFilePermissions,
 } from '../src/config/file-permissions.ts'
+import { SecretStore } from '../src/config/secrets.ts'
 
 const createdTempDirs: string[] = []
 
@@ -145,4 +146,27 @@ describe('Cross-platform owner-only file permissions (R2-N2, R3-N2, R3-N3)', () 
       }
     },
   )
+
+  it('preserves disk and memory consistency when permission tightening fails before rename (R3-N4)', async () => {
+    const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'elysia-secret-atomic-'))
+    createdTempDirs.push(dir)
+    const secretsPath = path.join(dir, 'secrets.json')
+    const failingExec: FilePermissionExecFn = async () => {
+      throw new Error('simulated icacls failure')
+    }
+
+    const store = new SecretStore({
+      filePath: secretsPath,
+      platform: 'win32',
+      execFileFn: failingExec,
+    })
+
+    await expect(store.set('api_key', 'top-secret-value')).rejects.toThrow(
+      'simulated icacls failure',
+    )
+    expect(store.get('api_key')).toBeUndefined()
+    // Target secrets file must NOT exist on disk, and no orphan .tmp file may remain
+    const remainingFiles = await fs.readdir(dir)
+    expect(remainingFiles).toEqual([])
+  })
 })

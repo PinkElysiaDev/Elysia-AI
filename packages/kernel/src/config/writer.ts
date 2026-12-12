@@ -94,6 +94,11 @@ export interface AtomicWriteOptions {
   readonly maxAttempts?: number
   readonly backoffStepMs?: number
   readonly fileMode?: number
+  /**
+   * Optional staging hook invoked after `fsync`/`close` and strictly **before** `rename`.
+   * If this hook throws, the temporary file is removed and `targetPath` remains untouched.
+   */
+  readonly beforeRename?: (tempFilePath: string) => Promise<void>
 }
 
 /** Telemetry returned after a successful {@link atomicWriteFile}. */
@@ -482,6 +487,9 @@ export async function atomicWriteFile(
   await mkdir(targetDir, { recursive: true })
   try {
     await writeTempFileAndSync(tempFilePath, content, options?.fileMode)
+    if (options?.beforeRename !== undefined) {
+      await options.beforeRename(tempFilePath)
+    }
   } catch (error: unknown) {
     await removeTempFileQuietly(tempFilePath)
     throw error

@@ -301,8 +301,11 @@ async function handleSecretsBackup(params: {
   }
 
   const targetPath = path.join(params.backupDir, SECRETS_BACKUP_FILENAME)
-  await atomicWriteFile(targetPath, rawSecrets, { fileMode: POSIX_OWNER_ONLY_MODE })
-  await tightenOwnerOnlyFilePermissions(targetPath, { platform: params.platform })
+  await atomicWriteFile(targetPath, rawSecrets, {
+    fileMode: POSIX_OWNER_ONLY_MODE,
+    beforeRename: (tempPath) =>
+      tightenOwnerOnlyFilePermissions(tempPath, { platform: params.platform }),
+  })
   params.writeStderr(
     `[WARN] 安全警示：备份已包含明文密钥库 ${targetPath}（权限 0600），请务必离线加密保存且严禁提交至 Git！`,
   )
@@ -351,8 +354,12 @@ interface BackupExecutionParams {
 async function executeBackupSnapshot(params: BackupExecutionParams): Promise<BackupCommandResult> {
   await fs.mkdir(params.backupDir, { recursive: true })
   const configBackupPath = path.join(params.backupDir, DEFAULT_CONFIG_FILENAME)
-  await fs.copyFile(params.configPath, configBackupPath)
-  await tightenOwnerOnlyFilePermissions(configBackupPath, { platform: params.platform })
+  const rawConfig = await fs.readFile(params.configPath, 'utf8')
+  await atomicWriteFile(configBackupPath, rawConfig, {
+    fileMode: POSIX_OWNER_ONLY_MODE,
+    beforeRename: (tempPath) =>
+      tightenOwnerOnlyFilePermissions(tempPath, { platform: params.platform }),
+  })
 
   const dbOutcome = await snapshotDatabaseForBackup(
     params.resolved,
