@@ -1287,11 +1287,7 @@ export class BotAgentFusionService extends Service implements BotAgentFusionApi 
       sendOutbound: (dest, content, options) =>
         this.serviceCtx.runtime.send(dest, content, options),
       editOutbound: async (dest, messageId, content) => {
-        const bot = this.serviceCtx.protocol.getBot(dest.platform, dest.botId)
-        if (bot === undefined) {
-          throw new Error(`Bot ${dest.platform}:${dest.botId} is offline`)
-        }
-        await bot.editMessage(dest, messageId, content)
+        await this.serviceCtx.runtime.editMessage(dest, messageId, content)
       },
       editThrottleMs: this.config.streaming.editThrottleMs,
       chunkMaxChars: this.config.streaming.chunkMaxChars,

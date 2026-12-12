@@ -453,7 +453,12 @@ export class TtsService extends Service implements TtsServiceApi {
   async speak(options: TtsSpeakOptions): Promise<TtsSpeakResult> {
     const pipeline = this.requirePipeline()
     const isInterrupt = options.interrupt === true
-    const sentences = splitTtsSentences(options.text, { maxTextLength: this.config.maxTextLength })
+    const moderatedText = this.moderateSpokenText(options.text)
+    if (moderatedText === null) {
+      if (isInterrupt) await pipeline.clearQueue()
+      return { utteranceId: '', queuedSentences: 0 }
+    }
+    const sentences = splitTtsSentences(moderatedText, { maxTextLength: this.config.maxTextLength })
     if (sentences.length === 0) {
       if (isInterrupt) await pipeline.clearQueue()
       return { utteranceId: '', queuedSentences: 0 }
@@ -1190,6 +1195,24 @@ export class TtsService extends Service implements TtsServiceApi {
         },
       }),
     ]
+  }
+
+  private moderateSpokenText(rawText: string): string | null {
+    if (rawText.length === 0) return rawText
+    const runtimeModerator = this.serviceCtx.get('runtime', true) as
+      | {
+          readonly moderateOutboundText?: (
+            text: string,
+          ) =>
+            | { readonly isBlocked: true; readonly reason: string }
+            | { readonly isBlocked: false; readonly text: string }
+        }
+      | undefined
+    if (typeof runtimeModerator?.moderateOutboundText === 'function') {
+      const outcome = runtimeModerator.moderateOutboundText(rawText)
+      return outcome.isBlocked ? null : outcome.text
+    }
+    return this.redactor.redactString(rawText)
   }
 }
 

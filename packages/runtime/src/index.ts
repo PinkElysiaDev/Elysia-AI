@@ -219,8 +219,10 @@ export {
 } from './runtime/degraded-actions.ts'
 export {
   applyOutboundModeration,
+  applyOutboundTextModeration,
   OUTBOUND_MODERATION_BLOCKED_REASON,
   type OutboundModerationOutcome,
+  type OutboundTextModerationOutcome,
 } from './runtime/outbound-guard.ts'
 export {
   type BroadcastBotSelection,
@@ -248,6 +250,7 @@ export {
   MiddlewareOrder,
   type MiddlewareResult,
   type RoutingDiagnosticEntry,
+  type RuntimeEditOutcome,
   RuntimeErrorCode,
   type RuntimeService,
   RuntimeServiceImpl,

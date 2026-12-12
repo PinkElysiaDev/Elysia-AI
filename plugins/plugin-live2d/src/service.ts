@@ -19,6 +19,7 @@ import {
   isJsonValueEqual,
   type PluginDefinition,
   Service,
+  scrubInlineCredentials,
 } from '@elysia-ai/kernel'
 import { createLive2dAgentAddon } from './addons/agent-addon.ts'
 import { createLive2dAudioAddon } from './addons/audio-addon.ts'
@@ -679,12 +680,35 @@ export class Live2dService extends Service implements Live2dServiceApi {
         message: 'display.show durationMs must be a non-negative integer',
       })
     }
+    const runtimeModerator = this.serviceCtx.get('runtime', true) as
+      | {
+          readonly moderateOutboundText?: (
+            text: string,
+          ) =>
+            | { readonly isBlocked: true; readonly reason: string }
+            | { readonly isBlocked: false; readonly text: string }
+        }
+      | undefined
+    let displayText = payload.text
+    if (displayText.length > 0) {
+      if (typeof runtimeModerator?.moderateOutboundText === 'function') {
+        const moderated = runtimeModerator.moderateOutboundText(displayText)
+        if (moderated.isBlocked) {
+          this.modelState.subtitle = null
+          this.pushFrame({ type: 'subtitle', subtitle: null })
+          return
+        }
+        displayText = moderated.text
+      } else {
+        displayText = scrubInlineCredentials(displayText)
+      }
+    }
     const nowMs = this.now()
     const subtitle: Live2dSubtitleState | null =
-      payload.text.length === 0
+      displayText.length === 0
         ? null
         : Object.freeze({
-            text: payload.text,
+            text: displayText,
             style: payload.style ?? DEFAULT_SUBTITLE_STYLE,
             emotion: payload.emotion ?? null,
             expiresAt:

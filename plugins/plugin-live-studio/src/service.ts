@@ -1302,7 +1302,12 @@ export class LiveStudioService extends Service implements LiveStudioServiceApi {
         readonly emotion: string | null
         readonly durationMs: number
       }) => {
-        this.overlayServer.showSubtitle(payload.text, payload.emotion)
+        const moderated = this.serviceCtx.runtime.moderateOutboundText(payload.text)
+        if (moderated.isBlocked) {
+          this.overlayServer.clearSubtitle()
+          return
+        }
+        this.overlayServer.showSubtitle(moderated.text, payload.emotion)
       },
       clearSubtitleOverlay: () => {
         this.overlayServer.clearSubtitle()

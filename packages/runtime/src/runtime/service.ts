@@ -51,7 +51,11 @@ import {
   isEchoHopExceeded,
 } from './anti-echo.ts'
 import { DegradedActionStore, parseDegradedActionIndex } from './degraded-actions.ts'
-import { applyOutboundModeration } from './outbound-guard.ts'
+import {
+  applyOutboundModeration,
+  applyOutboundTextModeration,
+  type OutboundTextModerationOutcome,
+} from './outbound-guard.ts'
 import {
   type ChannelRecord,
   ChannelRouter,
@@ -209,6 +213,13 @@ export interface RuntimeServiceOptions {
   readonly now?: () => number
 }
 
+/** Outcome returned by {@link RuntimeService.editMessage}. */
+export interface RuntimeEditOutcome {
+  readonly edited: boolean
+  readonly cancelled: boolean
+  readonly reason?: string
+}
+
 /** Authoritative contract for the `ctx.runtime` L2 inbound/outbound pipeline service. */
 export interface RuntimeService extends Service {
   /** Multi-bot channel routing engine exposed at `ctx.runtime.routing`. */
@@ -220,6 +231,20 @@ export interface RuntimeService extends Service {
    * {@link OutboundFilterContext} (`options.filterContext`) and zero duplicate event dispatch.
    */
   send(target: ChannelTarget, content: Fragment, options?: SendOptions): Promise<RuntimeSendOutcome>
+  /**
+   * Moderate and edit a previously sent outbound message via the owning platform bot,
+   * ensuring streaming edits pass the same secret redaction and moderation guard (`R3-N9`).
+   */
+  editMessage(
+    target: ChannelTarget,
+    messageId: string,
+    content: Fragment,
+  ): Promise<RuntimeEditOutcome>
+  /**
+   * Moderate plain outbound text (e.g. TTS audio or Live2D/OBS overlay subtitles) using the
+   * shared secret redactor and L0 `runtime.outbound` moderation rules (`R3-N9`).
+   */
+  moderateOutboundText(text: string): OutboundTextModerationOutcome
   /** Run a normalized inbound protocol event through the complete 7-stage runtime pipeline. */
   dispatchInbound(event: InboundMessageEvent): Promise<void>
   /**
@@ -662,6 +687,69 @@ export class RuntimeServiceImpl extends Service implements RuntimeService {
   }
 
   /** @inheritdoc */
+  async editMessage(
+    target: ChannelTarget,
+    messageId: string,
+    content: Fragment,
+  ): Promise<RuntimeEditOutcome> {
+    const normalized = h.normalize(content)
+    const outcome = applyOutboundModeration(
+      normalized,
+      this.getRuntimeConfig().outbound,
+      this.redactor,
+      (pattern, reason) => {
+        this.serviceCtx
+          .logger(RUNTIME_LOGGER_SCOPE)
+          .warn({ pattern, reason }, 'skipping unsafe runtime.outbound blockedPattern regex')
+      },
+    )
+    if (outcome.isBlocked) {
+      this.serviceCtx
+        .logger(RUNTIME_LOGGER_SCOPE)
+        .warn(
+          {
+            platform: target.platform,
+            channelId: target.channelId,
+            messageId,
+            reason: outcome.reason,
+          },
+          'outbound streaming edit blocked by runtime.outbound moderation policy',
+        )
+      return Object.freeze({ edited: false, cancelled: true, reason: outcome.reason })
+    }
+
+    const bot = this.getDeps().protocol.getBot(target.platform, target.botId)
+    if (bot === undefined) {
+      throw new Error(`Bot ${target.platform}:${target.botId} is offline`)
+    }
+    await bot.editMessage(target, messageId, outcome.elements)
+    return Object.freeze({ edited: true, cancelled: false })
+  }
+
+  /** @inheritdoc */
+  moderateOutboundText(text: string): OutboundTextModerationOutcome {
+    const outcome = applyOutboundTextModeration(
+      text,
+      this.getRuntimeConfig().outbound,
+      this.redactor,
+      (pattern, reason) => {
+        this.serviceCtx
+          .logger(RUNTIME_LOGGER_SCOPE)
+          .warn({ pattern, reason }, 'skipping unsafe runtime.outbound blockedPattern regex')
+      },
+    )
+    if (outcome.isBlocked) {
+      this.serviceCtx
+        .logger(RUNTIME_LOGGER_SCOPE)
+        .warn(
+          { reason: outcome.reason },
+          'non-IM outbound text blocked by runtime.outbound moderation policy',
+        )
+    }
+    return outcome
+  }
+
+  /** @inheritdoc */
   async dispatchInbound(event: InboundMessageEvent): Promise<void> {
     const currentDepth = this.depthAls.getStore() ?? 0
     if (currentDepth >= MAX_MIDDLEWARE_DEPTH) {
@@ -872,6 +960,14 @@ export class RuntimeServiceImpl extends Service implements RuntimeService {
           },
         )
         if (outcome.isBlocked) {
+          this.serviceCtx.logger(RUNTIME_LOGGER_SCOPE).warn(
+            {
+              platform: sendCtx.target.platform,
+              channelId: sendCtx.target.channelId,
+              reason: outcome.reason,
+            },
+            'outbound message blocked by runtime.outbound moderation policy',
+          )
           return { cancelled: true, reason: outcome.reason }
         }
         if (outcome.didModify) {

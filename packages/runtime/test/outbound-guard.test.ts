@@ -3,6 +3,7 @@ import { ElementType, h } from '@elysia-ai/protocol'
 import { describe, expect, it } from 'vitest'
 import {
   applyOutboundModeration,
+  applyOutboundTextModeration,
   OUTBOUND_MODERATION_BLOCKED_REASON,
 } from '../src/runtime/outbound-guard.ts'
 
@@ -65,6 +66,52 @@ describe('Built-in runtime/before-send outbound redaction & moderation guard', (
       redactor,
     )
     expect(blockedOutcome).toEqual({
+      isBlocked: true,
+      reason: OUTBOUND_MODERATION_BLOCKED_REASON,
+    })
+  })
+
+  it('R3-N9: scrubs media attributes, moderates plain non-IM text, and preserves natural Bearer prose', () => {
+    const redactor = createSecretRedactor()
+    const secret = 'ELYSIA-MEDIA-SECRET-777'
+    redactor.register(secret)
+
+    const mediaOutcome = applyOutboundModeration(
+      [
+        h.image('https://example.com/a.png', { alt: `Alt ${secret}` }),
+        h.audio('https://example.com/a.mp3', { title: `Title ${secret}` }),
+        h.file('https://example.com/a.txt', `file-${secret}.txt`),
+      ],
+      { redactSecrets: true },
+      redactor,
+    )
+    expect(mediaOutcome.isBlocked).toBe(false)
+    if (!mediaOutcome.isBlocked) {
+      const serialized = JSON.stringify(mediaOutcome.elements)
+      expect(serialized).not.toContain(secret)
+      expect(serialized).toContain(VALUE_REDACTED_MARKER)
+    }
+
+    const proseOutcome = applyOutboundTextModeration(
+      'We use Bearer authentication with token Bearer sk-abc123456789',
+      { redactSecrets: true },
+      redactor,
+    )
+    expect(proseOutcome.isBlocked).toBe(false)
+    if (!proseOutcome.isBlocked) {
+      expect(proseOutcome.text).toBe('We use Bearer authentication with token Bearer ***')
+    }
+
+    const blockedText = applyOutboundTextModeration(
+      'secret leak forbidden-phrase',
+      {
+        redactSecrets: true,
+        blockedKeywords: ['forbidden-phrase'],
+        moderationAction: 'block',
+      },
+      redactor,
+    )
+    expect(blockedText).toEqual({
       isBlocked: true,
       reason: OUTBOUND_MODERATION_BLOCKED_REASON,
     })

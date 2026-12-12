@@ -23,6 +23,11 @@ export type OutboundModerationOutcome =
   | { readonly isBlocked: true; readonly reason: string }
   | { readonly isBlocked: false; readonly elements: Element[]; readonly didModify: boolean }
 
+/** Outcome returned by {@link applyOutboundTextModeration} for non-IM text sinks (TTS, subtitles). */
+export type OutboundTextModerationOutcome =
+  | { readonly isBlocked: true; readonly reason: string }
+  | { readonly isBlocked: false; readonly text: string; readonly didModify: boolean }
+
 function escapeLiteralRegex(text: string): string {
   return text.replace(REGEX_SPECIAL_CHARS_PATTERN, '\\$&')
 }
@@ -139,6 +144,39 @@ function transformElementNode(
     } as Element
   }
 
+  if (element.type === ElementType.IMAGE) {
+    const attrs = element.attrs as { readonly alt?: unknown }
+    if (typeof attrs.alt === 'string') {
+      const nextAlt = transformText(attrs.alt)
+      if (!state.isBlocked && nextAlt !== attrs.alt) {
+        return { ...element, attrs: { ...element.attrs, alt: nextAlt } } as Element
+      }
+    }
+    return element
+  }
+
+  if (element.type === ElementType.AUDIO) {
+    const attrs = element.attrs as { readonly title?: unknown }
+    if (typeof attrs.title === 'string') {
+      const nextTitle = transformText(attrs.title)
+      if (!state.isBlocked && nextTitle !== attrs.title) {
+        return { ...element, attrs: { ...element.attrs, title: nextTitle } } as Element
+      }
+    }
+    return element
+  }
+
+  if (element.type === ElementType.FILE) {
+    const attrs = element.attrs as { readonly filename?: unknown }
+    if (typeof attrs.filename === 'string') {
+      const nextFilename = transformText(attrs.filename)
+      if (!state.isBlocked && nextFilename !== attrs.filename) {
+        return { ...element, attrs: { ...element.attrs, filename: nextFilename } } as Element
+      }
+    }
+    return element
+  }
+
   if (element.children.length > 0) {
     const nextChildren = element.children.map((child) =>
       transformElementNode(child, transformText, state),
@@ -193,4 +231,48 @@ export function applyOutboundModeration(
     return { isBlocked: true, reason: OUTBOUND_MODERATION_BLOCKED_REASON }
   }
   return { isBlocked: false, elements: rewritten, didModify: state.didModify }
+}
+
+/**
+ * Evaluate and transform plain outbound text (e.g. TTS speech or Live2D/OBS subtitles)
+ * against the same secret redaction and L0 moderation rules as IM messages (`R3-N9`).
+ *
+ * @param text - Raw outbound text string.
+ * @param config - Active `runtime.outbound` L0 configuration snapshot.
+ * @param redactor - Active {@link SecretRedactor}.
+ * @param onInvalidPattern - Optional logger callback invoked if a configured regex is rejected.
+ * @returns Either `{ isBlocked: true, reason }` or rewritten `{ isBlocked: false, text, didModify }`.
+ */
+export function applyOutboundTextModeration(
+  text: string,
+  config: RuntimeOutboundConfig | undefined,
+  redactor: SecretRedactor,
+  onInvalidPattern?: (pattern: string, reason: string) => void,
+): OutboundTextModerationOutcome {
+  if (text.length === 0) {
+    return { isBlocked: false, text, didModify: false }
+  }
+  const shouldRedactSecrets = config?.redactSecrets !== false
+  const moderationAction = config?.moderationAction ?? 'redact'
+  const replacementText = config?.replacementText ?? DEFAULT_MODERATION_REPLACEMENT
+  const matchers = compileSafeModerationMatchers(config, onInvalidPattern)
+
+  if (!shouldRedactSecrets && matchers.length === 0) {
+    return { isBlocked: false, text, didModify: false }
+  }
+
+  const state: TextTransformState = { isBlocked: false, didModify: false }
+  const rewritten = transformOutboundText(
+    text,
+    redactor,
+    shouldRedactSecrets,
+    matchers,
+    moderationAction,
+    replacementText,
+    state,
+  )
+  if (state.isBlocked) {
+    return { isBlocked: true, reason: OUTBOUND_MODERATION_BLOCKED_REASON }
+  }
+  return { isBlocked: false, text: rewritten, didModify: state.didModify }
 }

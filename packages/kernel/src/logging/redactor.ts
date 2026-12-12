@@ -31,8 +31,14 @@ const MAX_REDACT_DEPTH = 16
 const SENSITIVE_KEY_PATTERN =
   /(?:password|passwd|secret|token|api[-_]?key|authorization|cookie|private[-_]?key|credential)/i
 
-/** Matches inline `Bearer <token>` authorization values in free text. */
-const BEARER_TOKEN_PATTERN = /\b(Bearer\s+)[^\s'",;)}\]]+/gi
+/**
+ * Matches inline `Bearer <token>` authorization values in free text while avoiding
+ * false positives on plain English prose such as `"Bearer authentication"`.
+ * Requires either token-like non-letter characters (digits, dots, dashes, slashes, etc.)
+ * or at least 20 contiguous token characters.
+ */
+const BEARER_TOKEN_PATTERN =
+  /\b(Bearer\s+)(?=(?:[A-Za-z0-9._~+/=-]*[0-9._+/=-]|[A-Za-z0-9._~+/=-]{20,}))[^\s'",;)}\]]+/gi
 
 /** Matches inline `Basic <base64>` authorization values in free text. */
 const BASIC_AUTH_PATTERN = /\b(Basic\s+)[A-Za-z0-9+/=]{6,}/gi
