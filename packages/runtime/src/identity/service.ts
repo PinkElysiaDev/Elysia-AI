@@ -13,6 +13,8 @@ import {
   type Disposable,
   ElysiaError,
   ErrorDomain,
+  type IdentityUsersMergedEvent,
+  type MergedUserPair,
   type PermissionLevelConfig,
   Service,
   SessionUserError,
@@ -176,14 +178,22 @@ export interface MigratePlatformDomainInput {
   readonly shouldMigrateUid: (platformUid: string) => boolean
   /** Optional UTC epoch milliseconds override for `updated_at` / `deleted_at`. */
   readonly nowMs?: number
+  /** When `true`, compute migration/merge counts and pairs without mutating any DB rows or emitting events. */
+  readonly dryRun?: boolean
 }
 
 /** Summary returned by {@link IdentityService.migratePlatformDomain}. */
 export interface MigratePlatformDomainResult {
+  /** Whether the call ran in read-only dry-run mode. */
+  readonly dryRun: boolean
   /** Legacy rows re-pointed in place from `fromPlatform` to `toPlatform`. */
   readonly migratedCount: number
   /** Legacy rows merged into an existing `toPlatform` account on split-brain conflict. */
   readonly mergedCount: number
+  /** Platform UIDs re-pointed in place from `fromPlatform` to `toPlatform`. */
+  readonly migratedUids: readonly string[]
+  /** Split-brain `(fromUserId -> toUserId)` pairs merged during conflict resolution. */
+  readonly mergedPairs: readonly MergedUserPair[]
 }
 
 /** Authoritative contract for the `ctx.identity` cross-platform unified identity service. */
@@ -1388,12 +1398,133 @@ export class IdentityServiceImpl extends Service implements IdentityService {
   ): Promise<MigratePlatformDomainResult> {
     const fromPlatform = input.fromPlatform.trim()
     const toPlatform = input.toPlatform.trim()
+    const dryRun = input.dryRun === true
     if (fromPlatform.length === 0 || toPlatform.length === 0 || fromPlatform === toPlatform) {
-      return Object.freeze({ migratedCount: 0, mergedCount: 0 })
+      return Object.freeze({
+        dryRun,
+        migratedCount: 0,
+        mergedCount: 0,
+        migratedUids: Object.freeze([]),
+        mergedPairs: Object.freeze([]),
+      })
     }
 
     const nowMs = input.nowMs ?? this.now()
-    let migratedCount = 0
+    if (dryRun) {
+      return this.previewPlatformDomainMigration(fromPlatform, toPlatform, input.shouldMigrateUid)
+    }
+
+    const { migratedUids, mergedPairs, mergedCount } = await this.applyPlatformDomainMigration(
+      fromPlatform,
+      toPlatform,
+      input.shouldMigrateUid,
+      nowMs,
+    )
+    const migratedCount = migratedUids.length
+
+    if (migratedCount > 0 || mergedCount > 0) {
+      this.evictByInvalidationKey('*')
+      await this.publishIdentityInvalidation('*', nowMs)
+      if (mergedCount > 0) {
+        await this.ctx.db.invalidation.publish({
+          entity: CacheInvalidationEntity.PERMISSION_POLICIES,
+          key: '*',
+          originId: this.ctx.db.invalidation.originId,
+          timestamp: nowMs,
+        })
+      }
+      this.ctx.logger(IDENTITY_LOGGER_SCOPE).info(
+        {
+          fromPlatform,
+          toPlatform,
+          migratedCount,
+          mergedCount,
+          migratedUids,
+          mergedPairs,
+        },
+        'platform identity domain migration applied',
+      )
+      if (mergedPairs.length > 0) {
+        const event: IdentityUsersMergedEvent = Object.freeze({
+          fromPlatform,
+          toPlatform,
+          mergedPairs: Object.freeze([...mergedPairs]),
+          timestamp: nowMs,
+        })
+        await this.ctx.parallel('identity/users-merged', event)
+      }
+    }
+
+    return Object.freeze({
+      dryRun: false,
+      migratedCount,
+      mergedCount,
+      migratedUids: Object.freeze(migratedUids),
+      mergedPairs: Object.freeze(mergedPairs),
+    })
+  }
+
+  private async previewPlatformDomainMigration(
+    fromPlatform: string,
+    toPlatform: string,
+    shouldMigrateUid: (platformUid: string) => boolean,
+  ): Promise<MigratePlatformDomainResult> {
+    const legacyRows = await this.ctx.db.kysely
+      .selectFrom('identities')
+      .select(['platform', 'platform_uid', 'user_id'])
+      .where('platform', '=', fromPlatform)
+      .execute()
+
+    const migratedUids: string[] = []
+    const mergedPairs: MergedUserPair[] = []
+    let mergedCount = 0
+
+    for (const legacy of legacyRows) {
+      if (!shouldMigrateUid(legacy.platform_uid)) continue
+      const existingTarget = await this.ctx.db.kysely
+        .selectFrom('identities')
+        .select(['user_id'])
+        .where('platform', '=', toPlatform)
+        .where('platform_uid', '=', legacy.platform_uid)
+        .executeTakeFirst()
+
+      if (existingTarget === undefined) {
+        migratedUids.push(legacy.platform_uid)
+        continue
+      }
+      if (existingTarget.user_id !== legacy.user_id) {
+        mergedPairs.push(
+          Object.freeze({
+            fromUserId: asUserId(legacy.user_id),
+            toUserId: asUserId(existingTarget.user_id),
+            platformUid: legacy.platform_uid,
+          }),
+        )
+      }
+      mergedCount += 1
+    }
+
+    return Object.freeze({
+      dryRun: true,
+      migratedCount: migratedUids.length,
+      mergedCount,
+      migratedUids: Object.freeze(migratedUids),
+      mergedPairs: Object.freeze(mergedPairs),
+    })
+  }
+
+  private async applyPlatformDomainMigration(
+    fromPlatform: string,
+    toPlatform: string,
+    shouldMigrateUid: (platformUid: string) => boolean,
+    nowMs: number,
+  ): Promise<{
+    readonly migratedUids: string[]
+    readonly mergedPairs: MergedUserPair[]
+    readonly mergedCount: number
+  }> {
+    const migratedUids: string[] = []
+    const mergedPairs: MergedUserPair[] = []
     let mergedCount = 0
 
     await this.ctx.db.transaction(async (trx) => {
@@ -1403,7 +1534,7 @@ export class IdentityServiceImpl extends Service implements IdentityService {
         .where('platform', '=', fromPlatform)
         .execute()
 
-      const candidates = legacyRows.filter((row) => input.shouldMigrateUid(row.platform_uid))
+      const candidates = legacyRows.filter((row) => shouldMigrateUid(row.platform_uid))
       for (const legacy of candidates) {
         const existingTarget = await trx
           .selectFrom('identities')
@@ -1419,7 +1550,7 @@ export class IdentityServiceImpl extends Service implements IdentityService {
             .where('platform', '=', fromPlatform)
             .where('platform_uid', '=', legacy.platform_uid)
             .execute()
-          migratedCount += 1
+          migratedUids.push(legacy.platform_uid)
           continue
         }
 
@@ -1430,6 +1561,13 @@ export class IdentityServiceImpl extends Service implements IdentityService {
             existingTarget.user_id,
             fromPlatform,
             nowMs,
+          )
+          mergedPairs.push(
+            Object.freeze({
+              fromUserId: asUserId(legacy.user_id),
+              toUserId: asUserId(existingTarget.user_id),
+              platformUid: legacy.platform_uid,
+            }),
           )
         }
 
@@ -1458,20 +1596,7 @@ export class IdentityServiceImpl extends Service implements IdentityService {
       }
     })
 
-    if (migratedCount > 0 || mergedCount > 0) {
-      this.evictByInvalidationKey('*')
-      await this.publishIdentityInvalidation('*', nowMs)
-      if (mergedCount > 0) {
-        await this.ctx.db.invalidation.publish({
-          entity: CacheInvalidationEntity.PERMISSION_POLICIES,
-          key: '*',
-          originId: this.ctx.db.invalidation.originId,
-          timestamp: nowMs,
-        })
-      }
-    }
-
-    return Object.freeze({ migratedCount, mergedCount })
+    return { migratedUids, mergedPairs, mergedCount }
   }
 
   private async mergeSplitUserRowInTrx(

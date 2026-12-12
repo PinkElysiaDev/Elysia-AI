@@ -270,6 +270,7 @@ export const BililivePluginConfig = z.object({
     .max(MAX_EVENT_RETENTION_DAYS)
     .default(DEFAULT_EVENT_RETENTION_DAYS),
   sendIntervalMs: z.number().int().min(MIN_SEND_INTERVAL_MS).default(DEFAULT_SEND_INTERVAL_MS),
+  autoMigrateLegacyOpenIdentities: z.boolean().default(true),
   reconnect: BililiveReconnectConfigSchema.prefault({}),
 })
 

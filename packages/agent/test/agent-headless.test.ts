@@ -4,9 +4,11 @@ import {
   AgentSessionStatus,
   DatabaseService,
   EventSurface,
+  MemoryNamespaceType,
   SQLITE_MEMORY_PATH,
 } from '@elysia-ai/database'
 import {
+  asUserId,
   type Context,
   createKernel,
   definePlugin,
@@ -391,5 +393,68 @@ describe('AgentService headless execution (Red Line 4 zero protocol/runtime isol
       .orderBy('seq', 'asc')
       .execute()
     expect(rows.map((row) => row.type)).toContain(AgentEventType.TURN_ABORTED)
+  })
+
+  it('rebinds agent_sessions.owner_user_id and user-scoped agent_memories on identity/users-merged (R3-N12)', async () => {
+    const kernel = await createBaseHeadlessKernel()
+    await kernel.mountRootChild(RootChildGroup.BUSINESS, AgentService)
+
+    const legacyUserId = asUserId('user-legacy-split')
+    const targetUserId = asUserId('user-target-surviving')
+    const session = await kernel.root.agent.createSession({
+      conversationKey: 'dm:bililive:open_split',
+      platform: 'bililive',
+      botId: 'room-1',
+      channelId: 'room-1',
+      ownerUserId: legacyUserId,
+    })
+
+    await kernel.root.agent.memory.upsert({
+      namespaceType: MemoryNamespaceType.USER,
+      namespaceId: legacyUserId,
+      category: 'preference',
+      title: 'Favorite song',
+      content: 'Prefers acoustic ballads',
+    })
+    await kernel.root.agent.memory.upsert({
+      namespaceType: MemoryNamespaceType.CHANNEL,
+      namespaceId: 'bililive:room-1',
+      category: 'fact',
+      title: 'Channel topic',
+      content: 'Unrelated channel memory stays put',
+    })
+
+    await kernel.root.parallel('identity/users-merged', {
+      fromPlatform: 'bililive',
+      toPlatform: 'bililive-open',
+      mergedPairs: [
+        { fromUserId: legacyUserId, toUserId: targetUserId, platformUid: 'open_split' },
+      ],
+      timestamp: Date.now(),
+    })
+
+    const updatedSession = await kernel.root.agent.getSession(session.id)
+    expect(updatedSession?.ownerUserId).toBe(targetUserId)
+
+    const targetMemories = await kernel.root.agent.memory.list({
+      namespaceType: MemoryNamespaceType.USER,
+      namespaceId: targetUserId,
+      allowPrivate: true,
+    })
+    expect(targetMemories).toHaveLength(1)
+    expect(targetMemories[0]?.title).toBe('Favorite song')
+
+    const legacyMemories = await kernel.root.agent.memory.list({
+      namespaceType: MemoryNamespaceType.USER,
+      namespaceId: legacyUserId,
+      allowPrivate: true,
+    })
+    expect(legacyMemories).toHaveLength(0)
+
+    const channelMemories = await kernel.root.agent.memory.list({
+      namespaceType: MemoryNamespaceType.CHANNEL,
+      namespaceId: 'bililive:room-1',
+    })
+    expect(channelMemories).toHaveLength(1)
   })
 })

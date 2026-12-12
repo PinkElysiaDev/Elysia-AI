@@ -892,19 +892,57 @@ describe('Phase 5 C31 adversarial checks: identityPlatform alignment, burst batc
     })
     expect(openSplit.id).not.toBe(legacySplit.id)
 
+    // Dry-run previews 1 in-place migration and 1 conflict merge without mutating DB
+    const dryRunReport = await migrateLegacyBililiveOpenIdentities(
+      kernel.root.identity,
+      1_699_999_999_900,
+      { dryRun: true },
+    )
+    expect(dryRunReport).toEqual({
+      dryRun: true,
+      migratedCount: 1,
+      mergedCount: 1,
+      migratedUids: ['open_legacy_clean_01'],
+      mergedPairs: [
+        {
+          fromUserId: legacySplit.id,
+          toUserId: openSplit.id,
+          platformUid: 'open_split_conflict_02',
+        },
+      ],
+    })
+
     // First run migrates 1 in-place and merges 1 conflict
     const firstReport = await migrateLegacyBililiveOpenIdentities(
       kernel.root.identity,
       1_700_000_000_000,
     )
-    expect(firstReport).toEqual({ migratedCount: 1, mergedCount: 1 })
+    expect(firstReport).toEqual({
+      dryRun: false,
+      migratedCount: 1,
+      mergedCount: 1,
+      migratedUids: ['open_legacy_clean_01'],
+      mergedPairs: [
+        {
+          fromUserId: legacySplit.id,
+          toUserId: openSplit.id,
+          platformUid: 'open_split_conflict_02',
+        },
+      ],
+    })
 
     // Second run is strictly a no-op (idempotent)
     const secondReport = await migrateLegacyBililiveOpenIdentities(
       kernel.root.identity,
       1_700_000_000_100,
     )
-    expect(secondReport).toEqual({ migratedCount: 0, mergedCount: 0 })
+    expect(secondReport).toEqual({
+      dryRun: false,
+      migratedCount: 0,
+      mergedCount: 0,
+      migratedUids: [],
+      mergedPairs: [],
+    })
 
     // Verify numeric web UID stayed untouched on 'bililive'
     const webRow = await db.kysely

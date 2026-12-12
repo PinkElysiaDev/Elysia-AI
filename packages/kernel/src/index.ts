@@ -1,6 +1,29 @@
+import type { UserId } from './brands.ts'
 import type { ConfigReconciledEvent, ConfigService } from './config/types.ts'
-import { Context } from './cordis-facade.ts'
+import { type Awaitable, Context } from './cordis-facade.ts'
 import type { LoaderService, PluginStatusChangedEvent } from './loader/types.ts'
+
+/** Pair of unified user IDs merged when migrating split-brain platform identities. */
+export interface MergedUserPair {
+  /** Legacy unified user ID folded into {@link toUserId}. */
+  readonly fromUserId: UserId
+  /** Surviving unified user ID that retains merged privileges and linked identities. */
+  readonly toUserId: UserId
+  /** Platform UID whose collision triggered the merge. */
+  readonly platformUid: string
+}
+
+/**
+ * Strongly-typed Cordis event emitted by `ctx.identity.migratePlatformDomain` after
+ * committing split-brain user merges so owning services can rebind their own tables
+ * without violating Single-Writer Redline 6.
+ */
+export interface IdentityUsersMergedEvent {
+  readonly fromPlatform: string
+  readonly toPlatform: string
+  readonly mergedPairs: readonly MergedUserPair[]
+  readonly timestamp: number
+}
 
 declare module 'cordis' {
   interface Context {
@@ -15,6 +38,11 @@ declare module 'cordis' {
     'config/reconciled'(event: ConfigReconciledEvent): void
     /** Debounced control-plane plugin lifecycle transitions translated to pure string status. */
     'plugin/status-changed'(event: PluginStatusChangedEvent): void
+    /**
+     * Emitted after `ctx.identity.migratePlatformDomain` merges split-brain user rows so
+     * owning services (`ctx.agent`, `plugin-memory`, etc.) can rebind their own tables.
+     */
+    'identity/users-merged'(event: IdentityUsersMergedEvent): Awaitable<void>
   }
 }
 

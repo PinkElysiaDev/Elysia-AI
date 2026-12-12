@@ -387,17 +387,19 @@ export class BililiveService extends Service implements BililiveServiceApi {
       BILILIVE_PLUGIN_SHORT_NAME,
       BILILIVE_MIGRATIONS,
     )
-    const identityMigration = await migrateLegacyBililiveOpenIdentities(
-      this.serviceCtx.identity,
-      this.now(),
-    )
-    if (identityMigration.migratedCount > 0 || identityMigration.mergedCount > 0) {
-      this.serviceCtx
-        .logger(LOGGER_SCOPE)
-        .info(
-          identityMigration,
-          'migrated legacy bililive open_id identities to bililive-open domain',
-        )
+    if (this.config.autoMigrateLegacyOpenIdentities) {
+      const identityMigration = await migrateLegacyBililiveOpenIdentities(
+        this.serviceCtx.identity,
+        this.now(),
+      )
+      if (identityMigration.migratedCount > 0 || identityMigration.mergedCount > 0) {
+        this.serviceCtx
+          .logger(LOGGER_SCOPE)
+          .info(
+            identityMigration,
+            'migrated legacy bililive open_id identities to bililive-open domain',
+          )
+      }
     }
     const closedOrphans = await recoverOrphanedSessions(this.serviceCtx.db, this.now())
     await pruneExpiredEventLogs(this.serviceCtx.db, this.config.eventRetentionDays, this.now())

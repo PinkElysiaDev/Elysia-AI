@@ -15,6 +15,7 @@ import type { RuntimeService } from './runtime/service.ts'
 import type { InboundSession } from './runtime/session.ts'
 import type { SchedulerService } from './scheduler/service.ts'
 
+export type { IdentityUsersMergedEvent, MergedUserPair } from '@elysia-ai/kernel'
 export {
   ADMIN_OPS_CAPABILITY,
   ADMIN_OPS_COMMAND_NAME,

@@ -10,6 +10,7 @@ import {
   type Disposable,
   ElysiaError,
   ErrorDomain,
+  type IdentityUsersMergedEvent,
   isPlainRecord,
   type PageResult,
   type SecretRedactor,
@@ -304,6 +305,7 @@ interface SubagentSubsystemDeps {
 interface StartedSubsystemsHandle {
   readonly stopApprovalSweeper: Disposable
   readonly stopTurnEndMemoryHook: Disposable
+  readonly stopIdentityMergeHook: Disposable
   readonly stopMaintenanceTimers: Disposable
   readonly builtinToolDisposables: readonly Disposable[]
 }
@@ -1524,11 +1526,55 @@ export class AgentService extends Service implements AgentServiceApi {
     }
     const stopApprovalSweeper = runtime.approvalBroker.startExpirySweeper()
     const maintenance = this.startMemoryAndSpillMaintenance(runtime, logger)
+    const stopIdentityMergeHook = this.serviceCtx.on('identity/users-merged', (event) =>
+      this.handleIdentityUsersMerged(event),
+    )
     return {
       stopApprovalSweeper,
       stopTurnEndMemoryHook: maintenance.stopTurnEndMemoryHook,
+      stopIdentityMergeHook,
       stopMaintenanceTimers: maintenance.stopMaintenanceTimers,
       builtinToolDisposables: Object.freeze(builtinToolDisposables),
+    }
+  }
+
+  private async handleIdentityUsersMerged(event: IdentityUsersMergedEvent): Promise<void> {
+    if (event.mergedPairs.length === 0) return
+    const now = this.now()
+    let migratedSessions = 0
+    let migratedMemories = 0
+
+    await this.serviceCtx.db.transaction(async (trx) => {
+      for (const pair of event.mergedPairs) {
+        if (pair.fromUserId === pair.toUserId) continue
+        const sessionUpdate = await trx
+          .updateTable('agent_sessions')
+          .set({ owner_user_id: pair.toUserId, updated_at: now })
+          .where('owner_user_id', '=', pair.fromUserId)
+          .executeTakeFirst()
+        migratedSessions += Number(sessionUpdate.numUpdatedRows)
+
+        const memoryUpdate = await trx
+          .updateTable('agent_memories')
+          .set({ namespace_id: pair.toUserId, updated_at: now })
+          .where('namespace_type', '=', MemoryNamespaceType.USER)
+          .where('namespace_id', '=', pair.fromUserId)
+          .executeTakeFirst()
+        migratedMemories += Number(memoryUpdate.numUpdatedRows)
+      }
+    })
+
+    if (migratedSessions > 0 || migratedMemories > 0) {
+      this.serviceCtx.logger(AGENT_LOGGER_SCOPE).info(
+        {
+          fromPlatform: event.fromPlatform,
+          toPlatform: event.toPlatform,
+          pairCount: event.mergedPairs.length,
+          migratedSessions,
+          migratedMemories,
+        },
+        'rebound agent sessions and user memories after identity merge',
+      )
     }
   }
 
@@ -1536,6 +1582,7 @@ export class AgentService extends Service implements AgentServiceApi {
     runtime: ActiveAgentRuntime,
     started: StartedSubsystemsHandle,
   ): Promise<void> {
+    started.stopIdentityMergeHook()
     started.stopTurnEndMemoryHook()
     started.stopMaintenanceTimers()
     started.stopApprovalSweeper()

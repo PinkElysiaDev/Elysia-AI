@@ -561,4 +561,101 @@ describe('IdentityService single-flight provisioning, golden removal, atomic fla
       { userId: admin.id, platformUid: 'qq-admin' },
     ])
   })
+
+  it('supports dryRun, conflict merging, idempotency, and identity/users-merged event emission in migratePlatformDomain (R3-N12)', async () => {
+    const { kernel, identity } = await setupIdentityStack()
+
+    const webUser = await identity.resolveOrCreateAccount({
+      platform: 'bililive',
+      platformUid: '998877',
+      displayName: 'WebUidUser',
+    })
+    const cleanLegacy = await identity.resolveOrCreateAccount({
+      platform: 'bililive',
+      platformUid: 'open_clean_1',
+      displayName: 'CleanLegacy',
+    })
+    const splitLegacy = await identity.resolveOrCreateAccount({
+      platform: 'bililive',
+      platformUid: 'open_conflict_2',
+      displayName: 'SplitLegacy',
+    })
+    await identity.setUserLevel(splitLegacy.id, ADMIN_RANK)
+    await identity.setUserFlag(splitLegacy.id, UserFlag.BYPASS_RATE_LIMIT, true)
+    await identity.setUserLocale(splitLegacy.id, 'ja-JP')
+
+    const splitTarget = await identity.resolveOrCreateAccount({
+      platform: 'bililive-open',
+      platformUid: 'open_conflict_2',
+      displayName: 'SplitTarget',
+    })
+    await identity.setUserFlag(splitTarget.id, UserFlag.BETA_TESTER, true)
+
+    const emittedEvents: unknown[] = []
+    kernel.root.on('identity/users-merged', (event) => {
+      emittedEvents.push(event)
+    })
+
+    const isOpenId = (uid: string) => !/^\d+$/.test(uid)
+    const preview = await identity.migratePlatformDomain({
+      fromPlatform: 'bililive',
+      toPlatform: 'bililive-open',
+      shouldMigrateUid: isOpenId,
+      dryRun: true,
+    })
+    expect(preview).toEqual({
+      dryRun: true,
+      migratedCount: 1,
+      mergedCount: 1,
+      migratedUids: ['open_clean_1'],
+      mergedPairs: [
+        { fromUserId: splitLegacy.id, toUserId: splitTarget.id, platformUid: 'open_conflict_2' },
+      ],
+    })
+    expect(emittedEvents).toHaveLength(0)
+
+    // Verify dryRun left DB untouched
+    expect((await identity.resolveAccount('bililive', 'open_clean_1'))?.id).toBe(cleanLegacy.id)
+
+    const applied = await identity.migratePlatformDomain({
+      fromPlatform: 'bililive',
+      toPlatform: 'bililive-open',
+      shouldMigrateUid: isOpenId,
+      nowMs: 1_700_000_500_000,
+    })
+    expect(applied.dryRun).toBe(false)
+    expect(applied.migratedCount).toBe(1)
+    expect(applied.mergedCount).toBe(1)
+    expect(applied.mergedPairs).toEqual([
+      { fromUserId: splitLegacy.id, toUserId: splitTarget.id, platformUid: 'open_conflict_2' },
+    ])
+    expect(emittedEvents).toEqual([
+      {
+        fromPlatform: 'bililive',
+        toPlatform: 'bililive-open',
+        mergedPairs: [
+          { fromUserId: splitLegacy.id, toUserId: splitTarget.id, platformUid: 'open_conflict_2' },
+        ],
+        timestamp: 1_700_000_500_000,
+      },
+    ])
+
+    // Surviving user gets max level, OR flags, preserved locale; legacy split user is soft-deleted
+    const surviving = await identity.getUser(splitTarget.id)
+    expect(surviving?.level).toBe(ADMIN_RANK)
+    expect(surviving?.flags).toBe(UserFlag.BYPASS_RATE_LIMIT | UserFlag.BETA_TESTER)
+    expect(surviving?.locale).toBe('ja-JP')
+    expect(await identity.getUser(splitLegacy.id)).toBeNull()
+    expect((await identity.resolveAccount('bililive', '998877'))?.id).toBe(webUser.id)
+
+    // Second live run is strictly idempotent and emits no duplicate events
+    const second = await identity.migratePlatformDomain({
+      fromPlatform: 'bililive',
+      toPlatform: 'bililive-open',
+      shouldMigrateUid: isOpenId,
+    })
+    expect(second.migratedCount).toBe(0)
+    expect(second.mergedCount).toBe(0)
+    expect(emittedEvents).toHaveLength(1)
+  })
 })
