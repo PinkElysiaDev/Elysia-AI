@@ -1,4 +1,4 @@
-import { type Context, type Disposable, ElysiaError, ErrorDomain } from '@elysia-ai/kernel'
+import { type Context, type Disposable, ElysiaError, ErrorDomain, Service } from '@elysia-ai/kernel'
 import { z } from 'zod'
 import type { LlmToolDefinition } from '../llm/types.ts'
 import {
@@ -31,11 +31,21 @@ const CORE_TOOL_NAMESPACE_PREFIX = 'core.' as const
 /** Canonical prefix reserved for official `@elysia-ai/plugin-mcp` tools. */
 const MCP_TOOL_NAMESPACE_PREFIX = 'mcp__' as const
 
+/** Strict two-segment MCP tool identifier shape (`mcp__<serverId>__<toolName>`). */
+const MCP_QUALIFIED_TOOL_NAME_PATTERN = /^mcp__[a-z0-9][a-z0-9_-]*__[a-zA-Z0-9._-]+$/
+
+/** Canonical Cordis service key exclusively provided by `@elysia-ai/plugin-mcp`. */
+const MCP_SERVICE_PROVIDE_KEY = 'mcp' as const
+
 /** Canonical plugin name declared by `@elysia-ai/tools-core`. */
 const TRUSTED_CORE_TOOLS_PLUGIN_NAME = 'tools-core'
 
 /** Canonical runtime names declared by `@elysia-ai/plugin-mcp`. */
-const TRUSTED_MCP_PLUGIN_NAMES: ReadonlySet<string> = new Set(['mcp', 'McpPluginService'])
+const TRUSTED_MCP_PLUGIN_NAMES: ReadonlySet<string> = new Set([
+  'mcp',
+  'McpPluginService',
+  'ConfiguredMcpPluginService',
+])
 
 /** Required Cordis service key declared by `@elysia-ai/tools-core` and `@elysia-ai/plugin-mcp`. */
 const AGENT_SERVICE_INJECT_KEY = 'agent'
@@ -167,8 +177,21 @@ function isTrustedCoreToolsContext(toolName: string, ownerCtx: Context): boolean
   return AGENT_SERVICE_INJECT_KEY in ownerCtx.fiber.inject
 }
 
-function isTrustedMcpPluginContext(ownerCtx: Context): boolean {
-  const runtime = ownerCtx.fiber.runtime
+function isTrustedMcpPluginContext(toolName: string, ownerCtx: Context): boolean {
+  if (!MCP_QUALIFIED_TOOL_NAME_PATTERN.test(toolName)) {
+    return false
+  }
+  const runtime = ownerCtx.fiber.runtime as
+    | {
+        readonly name?: string
+        readonly Config?: unknown
+        readonly callback?: (abstract new (
+          ...args: never[]
+        ) => unknown) & {
+          readonly provide?: unknown
+        }
+      }
+    | undefined
   if (
     runtime?.name === undefined ||
     !TRUSTED_MCP_PLUGIN_NAMES.has(runtime.name) ||
@@ -176,7 +199,17 @@ function isTrustedMcpPluginContext(ownerCtx: Context): boolean {
   ) {
     return false
   }
-  return AGENT_SERVICE_INJECT_KEY in ownerCtx.fiber.inject
+  if (!(AGENT_SERVICE_INJECT_KEY in ownerCtx.fiber.inject)) {
+    return false
+  }
+  // Require the caller to be a genuine Cordis `Service` class providing `ctx.mcp`
+  // (Cordis enforces unique service providers, blocking plain third-party plugins named 'mcp').
+  const ctor = runtime.callback
+  return (
+    typeof ctor === 'function' &&
+    ctor.prototype instanceof Service &&
+    ctor.provide === MCP_SERVICE_PROVIDE_KEY
+  )
 }
 
 function assertValidOptionalTimeout(timeoutMs: number | undefined, toolName: string): void {
@@ -402,7 +435,8 @@ export class ToolRegistry {
       ownerCtx !== undefined &&
       ((matchedNamespace === CORE_TOOL_NAMESPACE_PREFIX &&
         isTrustedCoreToolsContext(toolName, ownerCtx)) ||
-        (matchedNamespace === MCP_TOOL_NAMESPACE_PREFIX && isTrustedMcpPluginContext(ownerCtx)))
+        (matchedNamespace === MCP_TOOL_NAMESPACE_PREFIX &&
+          isTrustedMcpPluginContext(toolName, ownerCtx)))
     ) {
       return
     }

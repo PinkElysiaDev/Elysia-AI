@@ -476,6 +476,7 @@ export class BotAgentFusionService extends Service implements BotAgentFusionApi 
   private readonly exactOverrides = new Map<string, ChannelFusionProfileInput>()
   private readonly channelOverrides = new Map<string, ChannelFusionProfileInput>()
   private readonly sessionTargets = new Map<string, ChannelTarget>()
+  private readonly sessionLastInitiatorUserId = new Map<string, string | null>()
   private readonly sessionAbortControllers = new Map<string, AbortController>()
   private readonly projectors = new Map<
     string,
@@ -582,6 +583,7 @@ export class BotAgentFusionService extends Service implements BotAgentFusionApi 
         self.exactOverrides.clear()
         self.channelOverrides.clear()
         self.sessionTargets.clear()
+        self.sessionLastInitiatorUserId.clear()
       }
     }, FUSION_LIFECYCLE_EFFECT_LABEL)
   }
@@ -902,12 +904,15 @@ export class BotAgentFusionService extends Service implements BotAgentFusionApi 
 
     const activeTurn = this.serviceCtx.agent.getActiveTurn(agentSession.id)
     const isAdmin = this.isAdminPrincipal(invocation.principal)
+    const lastInitiatorUserId = this.sessionLastInitiatorUserId.get(agentSession.id) ?? null
+    const callerUserId = invocation.principal.userId
     const isAuthorized =
       isAdmin ||
       (activeTurn !== null
-        ? activeTurn.principal.userId === invocation.principal.userId
-        : agentSession.ownerUserId === null ||
-          agentSession.ownerUserId === invocation.principal.userId)
+        ? activeTurn.principal.userId !== null && activeTurn.principal.userId === callerUserId
+        : agentSession.ownerUserId !== null
+          ? agentSession.ownerUserId === callerUserId
+          : lastInitiatorUserId !== null && lastInitiatorUserId === callerUserId)
     if (!isAuthorized) {
       return invocation.t(STOP_FORBIDDEN_I18N_KEY)
     }
@@ -1272,15 +1277,25 @@ export class BotAgentFusionService extends Service implements BotAgentFusionApi 
           ])
         : envelope.contentBlocks
 
-    await this.serviceCtx.agent.submitTurn({
-      sessionId: sessionRecord.id,
-      content: contentBlocks,
-      principal: latest.principalRef,
-      inboxMode,
-      modelId: latest.profile.modelId,
-      signal: this.acquireSessionTurnSignal(sessionRecord.id),
-      metadata: turnMetadata,
-    })
+    this.sessionLastInitiatorUserId.delete(sessionRecord.id)
+    this.sessionLastInitiatorUserId.set(sessionRecord.id, latest.principalRef.userId)
+    try {
+      await this.serviceCtx.agent.submitTurn({
+        sessionId: sessionRecord.id,
+        content: contentBlocks,
+        principal: latest.principalRef,
+        inboxMode,
+        modelId: latest.profile.modelId,
+        signal: this.acquireSessionTurnSignal(sessionRecord.id),
+        metadata: turnMetadata,
+      })
+    } catch (error: unknown) {
+      if (error instanceof ElysiaError && error.code === AgentErrorCode.CONCURRENCY_LIMIT) {
+        await this.sendBusyNotice(latest.target, latest.locale)
+        return
+      }
+      throw error
+    }
   }
 
   private async resolveOnDemandMediaUris(
