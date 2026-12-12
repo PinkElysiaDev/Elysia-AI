@@ -14,7 +14,7 @@
     "typecheck": "tsc --noEmit && pnpm -r --if-present run typecheck",
     "lint": "biome check .",
     "lint:format": "biome check .",
-    "lint:arch": "node scripts/check-deps.mjs",
+    "lint:arch": "node scripts/check-deps.mjs && node scripts/check-capabilities.mjs",
     "lint:fix": "biome check --write .",
     "pretest": "node scripts/ensure-built.mjs",
     "test": "vitest run",

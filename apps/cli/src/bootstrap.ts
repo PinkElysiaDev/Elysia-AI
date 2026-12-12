@@ -1657,6 +1657,78 @@ function createBootstrapPhaseHooks(params: BootstrapPhaseHooksParams) {
   }
 }
 
+/** Missing capability entry detected during runtime startup audit (`R3-N6`). */
+export interface UnregisteredRuntimeCapabilityFinding {
+  readonly source: 'tool' | 'command'
+  readonly name: string
+  readonly missingCapabilities: readonly string[]
+}
+
+/**
+ * Audit all currently registered Agent tools and Runtime commands against
+ * `ctx.permissions.listCapabilities()`, emitting structured warnings for any
+ * declared capability that is unregistered (which would fail closed at runtime).
+ *
+ * @param kernel - Booted {@link KernelHandle}.
+ * @returns List of tools/commands declaring one or more unregistered capabilities.
+ */
+export function auditRuntimeCapabilities(
+  kernel: KernelHandle,
+): readonly UnregisteredRuntimeCapabilityFinding[] {
+  const permissions = readOptionalService<{
+    readonly listCapabilities?: () => readonly { readonly id: string }[]
+  }>(kernel, 'permissions')
+  if (typeof permissions?.listCapabilities !== 'function') return []
+
+  const registeredIds = new Set(permissions.listCapabilities().map((spec) => spec.id))
+  const findings: UnregisteredRuntimeCapabilityFinding[] = []
+
+  const agent = readOptionalService<{
+    readonly listTools?: () => readonly {
+      readonly name: string
+      readonly requiredCapabilities: readonly string[]
+    }[]
+  }>(kernel, 'agent')
+  if (typeof agent?.listTools === 'function') {
+    for (const tool of agent.listTools()) {
+      const missing = tool.requiredCapabilities.filter((cap) => !registeredIds.has(cap))
+      if (missing.length > 0) {
+        findings.push(
+          Object.freeze({ source: 'tool', name: tool.name, missingCapabilities: missing }),
+        )
+      }
+    }
+  }
+
+  const commands = readOptionalService<{
+    readonly list?: (filter?: { readonly includeHidden?: boolean }) => readonly {
+      readonly name: string
+      readonly requiredCapabilities?: readonly string[]
+    }[]
+  }>(kernel, 'commands')
+  if (typeof commands?.list === 'function') {
+    for (const command of commands.list({ includeHidden: true })) {
+      const caps = command.requiredCapabilities ?? []
+      const missing = caps.filter((cap) => !registeredIds.has(cap))
+      if (missing.length > 0) {
+        findings.push(
+          Object.freeze({ source: 'command', name: command.name, missingCapabilities: missing }),
+        )
+      }
+    }
+  }
+
+  if (findings.length > 0) {
+    kernel.root
+      .logger('bootstrap')
+      .warn(
+        { unregisteredCapabilities: findings },
+        `Detected ${String(findings.length)} tool/command(s) declaring unregistered requiredCapabilities (calls will fail closed until registered)`,
+      )
+  }
+  return Object.freeze(findings)
+}
+
 /**
  * Orchestrate Worker cold start (`P0_KERNEL -> P1_CONFIG -> P2_CONTROL_PLANE -> P3_DATABASE -> P4_BUSINESS`):
  * loads JSONC configuration and secrets, mounts the database-independent P2 WebUI control plane
@@ -1718,6 +1790,7 @@ export async function startWorkerBootstrap(
   })
 
   await ensureDatabaseAvailableOrThrow(bootstrap, options?.isSafeMode ?? false)
+  auditRuntimeCapabilities(bootstrap.kernel)
   return buildWorkerRuntimeHandle(bootstrap, drainState)
 }
 

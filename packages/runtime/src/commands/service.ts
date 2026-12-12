@@ -246,6 +246,7 @@ export interface CommandListItem {
   readonly aliases: readonly string[]
   readonly description: string
   readonly exposeAsTool: boolean
+  readonly requiredCapabilities: readonly string[]
 }
 
 /** Descriptor payload passed to platform bots supporting native slash command sync. */
@@ -910,6 +911,7 @@ export class CommandServiceImpl extends Service implements CommandService {
           aliases: entry.aliases,
           description: entry.description,
           exposeAsTool: entry.exposedTool !== null,
+          requiredCapabilities: entry.requiredCapabilities,
         }),
       )
     }

@@ -900,6 +900,78 @@ describe('scripts/check-deps.mjs Dependency & Syntax Gate Verification', () => {
     expect(missingResult.stderr).toContain('CAPABILITY/unregistered')
     expect(missingResult.stderr).toContain('demo:unregistered')
 
+    // R3-N6 Mutation 1: Ternary branch in requiredCapabilities must evaluate BOTH branches.
+    const ternaryMissingWorkspace = createTempWorkspace({
+      'plugins/plugin-demo/package.json': createValidPackageManifest('@elysia-ai/plugin-demo'),
+      'plugins/plugin-demo/src/tool.ts': [
+        `const CAP_FORK = 'demo:fork' as const`,
+        `const CAP_SPAWN = 'demo:spawn' as const`,
+        `export function buildTool(isFork: boolean) {`,
+        `  return { name: 'demo.run', requiredCapabilities: [isFork ? CAP_FORK : CAP_SPAWN] }`,
+        `}`,
+        `export function apply(p: { registerCapability: (s: unknown) => void }) {`,
+        `  p.registerCapability({ id: CAP_FORK, defaultTier: 'member' })`,
+        `}`,
+      ].join('\n'),
+    })
+    const ternaryRes = runCheckDepsCli(ternaryMissingWorkspace, CHECK_CAPABILITIES_SCRIPT)
+    expect(ternaryRes.status).toBe(EXIT_FAIL)
+    expect(ternaryRes.stderr).toContain('demo:spawn')
+
+    // R3-N6 Mutation 2: Keeping catalog array while deleting registerCapability() call must FAIL.
+    const deletedCallWorkspace = createTempWorkspace({
+      'plugins/plugin-demo/package.json': createValidPackageManifest('@elysia-ai/plugin-demo'),
+      'plugins/plugin-demo/src/tool.ts': [
+        `const CAP = 'demo:orphan_catalog' as const`,
+        `const CATALOG = [{ id: CAP, defaultTier: 'member' }] as const`,
+        `export const tool = { name: 'demo.run', requiredCapabilities: [CAP] }`,
+        `export function unusedCatalog() { return CATALOG.length }`,
+      ].join('\n'),
+    })
+    const deletedCallRes = runCheckDepsCli(deletedCallWorkspace, CHECK_CAPABILITIES_SCRIPT)
+    expect(deletedCallRes.status).toBe(EXIT_FAIL)
+    expect(deletedCallRes.stderr).toContain('demo:orphan_catalog')
+
+    // R3-N6 Mutation 3: Changing `const` to `let` must still resolve and catch missing caps.
+    const letBindingWorkspace = createTempWorkspace({
+      'plugins/plugin-demo/package.json': createValidPackageManifest('@elysia-ai/plugin-demo'),
+      'plugins/plugin-demo/src/tool.ts': [
+        `let DYNAMIC_LET_CAP = 'demo:let_cap'`,
+        `export const tool = { name: 'demo.run', requiredCapabilities: [DYNAMIC_LET_CAP] }`,
+      ].join('\n'),
+    })
+    const letRes = runCheckDepsCli(letBindingWorkspace, CHECK_CAPABILITIES_SCRIPT)
+    expect(letRes.status).toBe(EXIT_FAIL)
+    expect(letRes.stderr).toContain('demo:let_cap')
+
+    // R3-N6 Mutation 4: Registration inside an unreferenced dead helper function must NOT count.
+    const deadFnWorkspace = createTempWorkspace({
+      'plugins/plugin-demo/package.json': createValidPackageManifest('@elysia-ai/plugin-demo'),
+      'plugins/plugin-demo/src/tool.ts': [
+        `const DEAD_CAP = 'demo:dead_register' as const`,
+        `function neverCalledRegister(p: { registerCapability: (s: unknown) => void }) {`,
+        `  p.registerCapability({ id: DEAD_CAP, defaultTier: 'member' })`,
+        `}`,
+        `export const tool = { name: 'demo.run', requiredCapabilities: [DEAD_CAP] }`,
+      ].join('\n'),
+    })
+    const deadFnRes = runCheckDepsCli(deadFnWorkspace, CHECK_CAPABILITIES_SCRIPT)
+    expect(deadFnRes.status).toBe(EXIT_FAIL)
+    expect(deadFnRes.stderr).toContain('demo:dead_register')
+
+    // R3-N6 Mutation 5: Unanalyzable expression without explicit dynamic annotation fails closed.
+    const unanalyzableWorkspace = createTempWorkspace({
+      'plugins/plugin-demo/package.json': createValidPackageManifest('@elysia-ai/plugin-demo'),
+      'plugins/plugin-demo/src/tool.ts': [
+        `export function makeTool(name: string) {`,
+        `  return { name, requiredCapabilities: ['tool:' + name] }`,
+        `}`,
+      ].join('\n'),
+    })
+    const unanalyzableRes = runCheckDepsCli(unanalyzableWorkspace, CHECK_CAPABILITIES_SCRIPT)
+    expect(unanalyzableRes.status).toBe(EXIT_FAIL)
+    expect(unanalyzableRes.stderr).toContain('CAPABILITY/unanalyzable')
+
     const liveResult = runCheckDepsCli(REPO_ROOT, CHECK_CAPABILITIES_SCRIPT)
     expect(liveResult.status).toBe(EXIT_OK)
   })

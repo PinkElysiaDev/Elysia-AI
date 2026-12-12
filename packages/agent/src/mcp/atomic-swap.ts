@@ -447,6 +447,7 @@ function buildMcpToolEntry(
     destructive: isDestructive,
     concurrencySafe: isReadOnly && !isDestructive,
     riskLevel,
+    /* check-capabilities: dynamic */
     requiredCapabilities: Object.freeze([`mcp:${serverConfig.id}`, `tool:${qualifiedName}`]),
     needsApproval,
     deferred: serverConfig.deferredTools,

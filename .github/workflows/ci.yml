@@ -44,8 +44,8 @@ jobs:
       - name: Check formatting and lint (G1)
         run: pnpm run lint:format
 
-      - name: Check 6 architecture red lines (G2)
-        run: pnpm run lint:arch
+      - name: Check 6 architecture red lines and capability consistency (G2)
+        run: pnpm run check:deps
 
       - name: Check docs consistency (G5)
         run: pnpm run check:docs
@@ -206,3 +206,29 @@ jobs:
 
       - name: Run Playwright WebUI E2E & MCP Apps sandbox suite
         run: pnpm run test:e2e
+
+  gates-windows:
+    name: Windows Compatibility & ACL Suite
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v4
+
+      - name: Setup Node.js 24
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: pnpm
+
+      - name: Install workspace dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build all workspace packages
+        run: pnpm -r --workspace-concurrency=1 run build
+
+      - name: Run Windows ACL, CLI, DB, and WebUI auth tests
+        run: pnpm exec vitest run packages/kernel/test/file-permissions.test.ts packages/kernel/test/config-writer.test.ts packages/kernel/test/config-service.test.ts packages/webui/test/auth.test.ts apps/cli/test/cli-m1.test.ts
