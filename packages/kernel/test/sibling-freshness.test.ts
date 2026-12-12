@@ -1,0 +1,200 @@
+import fs from 'node:fs'
+import os from 'node:os'
+import path from 'node:path'
+import { afterEach, describe, expect, it } from 'vitest'
+import {
+  ensureWorkspaceBuilt,
+  findStaleSiblingDependencies,
+} from '../../../scripts/ensure-built.mjs'
+import {
+  EXIT_DRIFT,
+  EXIT_ERROR,
+  EXIT_OK,
+  MODE_FILE,
+  MODE_LINK,
+  MODE_SEMVER,
+  runSwitchDepModeCli,
+  switchDependencyMode,
+} from '../../../scripts/switch-dep-mode.mjs'
+
+const tempRoots: string[] = []
+
+function makeTempDir(prefix: string): string {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix))
+  tempRoots.push(dir)
+  return dir
+}
+
+function writeJson(filePath: string, value: unknown, mtimeMs?: number): void {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true })
+  fs.writeFileSync(filePath, `${JSON.stringify(value, null, 2)}\n`, 'utf8')
+  if (mtimeMs !== undefined) {
+    const dt = new Date(mtimeMs)
+    fs.utimesSync(filePath, dt, dt)
+  }
+}
+
+function writeFile(filePath: string, content: string, mtimeMs?: number): void {
+  fs.mkdirSync(path.dirname(filePath), { recursive: true })
+  fs.writeFileSync(filePath, content, 'utf8')
+  if (mtimeMs !== undefined) {
+    const dt = new Date(mtimeMs)
+    fs.utimesSync(filePath, dt, dt)
+  }
+}
+
+afterEach(() => {
+  while (tempRoots.length > 0) {
+    const dir = tempRoots.pop()
+    if (dir && fs.existsSync(dir)) {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+  }
+})
+
+describe('switch-dep-mode multi-repo specifier switcher', () => {
+  it('supports link, file, and semver modes and distinguishes drift exit code from usage error', () => {
+    const ecosystemRoot = makeTempDir('elysia-switch-mode-')
+    const pluginsRoot = path.join(ecosystemRoot, 'Elysia-Plugins')
+
+    writeJson(path.join(pluginsRoot, 'package.json'), {
+      name: '@elysia-ai/plugins-root',
+      private: true,
+      devDependencies: {
+        '@elysia-ai/kernel': 'file:../Elysia-AI/packages/kernel',
+        '@elysia-ai/plugin-tts': 'workspace:*',
+      },
+    })
+    writeJson(path.join(pluginsRoot, 'plugins', 'plugin-tts', 'package.json'), {
+      name: '@elysia-ai/plugin-tts',
+      dependencies: {
+        '@elysia-ai/kernel': 'file:../../../Elysia-AI/packages/kernel',
+      },
+    })
+    writeJson(path.join(pluginsRoot, 'apps', 'starter', 'package.json'), {
+      name: '@elysia-ai/starter',
+      dependencies: {
+        '@elysia-ai/plugin-tts': 'file:../../plugins/plugin-tts',
+        '@elysia-ai/cli': 'file:../../../Elysia-AI/apps/cli',
+      },
+    })
+
+    expect(runSwitchDepModeCli(['--mode=bogus', '--root', pluginsRoot])).toBe(EXIT_ERROR)
+    expect(runSwitchDepModeCli(['--mode=link', '--check', '--root', pluginsRoot])).toBe(EXIT_DRIFT)
+
+    const linkResult = switchDependencyMode({ rootDir: pluginsRoot, mode: MODE_LINK })
+    expect(linkResult.changedFiles).toHaveLength(3)
+    expect(runSwitchDepModeCli(['--mode=link', '--check', '--root', pluginsRoot])).toBe(EXIT_OK)
+
+    const rootManifest = JSON.parse(
+      fs.readFileSync(path.join(pluginsRoot, 'package.json'), 'utf8'),
+    ) as { devDependencies: Record<string, string> }
+    expect(rootManifest.devDependencies['@elysia-ai/kernel']).toBe(
+      'link:../Elysia-AI/packages/kernel',
+    )
+    expect(rootManifest.devDependencies['@elysia-ai/plugin-tts']).toBe('workspace:*')
+
+    const starterManifest = JSON.parse(
+      fs.readFileSync(path.join(pluginsRoot, 'apps', 'starter', 'package.json'), 'utf8'),
+    ) as { dependencies: Record<string, string> }
+    expect(starterManifest.dependencies['@elysia-ai/plugin-tts']).toBe('workspace:*')
+    expect(starterManifest.dependencies['@elysia-ai/cli']).toBe('link:../../../Elysia-AI/apps/cli')
+
+    switchDependencyMode({ rootDir: pluginsRoot, mode: MODE_SEMVER, semverRange: '^0.2.0' })
+    const semverStarter = JSON.parse(
+      fs.readFileSync(path.join(pluginsRoot, 'apps', 'starter', 'package.json'), 'utf8'),
+    ) as { dependencies: Record<string, string> }
+    expect(semverStarter.dependencies['@elysia-ai/cli']).toBe('^0.2.0')
+
+    switchDependencyMode({ rootDir: pluginsRoot, mode: MODE_FILE })
+    expect(runSwitchDepModeCli(['--mode=file', '--check', '--root', pluginsRoot])).toBe(EXIT_OK)
+  })
+})
+
+describe('ensure-built cross-repo sibling freshness & snapshot integrity guard', () => {
+  it('fails closed when sibling dist is older than src and when file: snapshot drifts from sibling dist', () => {
+    const ecosystemRoot = makeTempDir('elysia-sibling-fresh-')
+    const coreRoot = path.join(ecosystemRoot, 'Elysia-AI')
+    const pluginsRoot = path.join(ecosystemRoot, 'Elysia-Plugins')
+    const kernelDir = path.join(coreRoot, 'packages', 'kernel')
+
+    writeFile(path.join(coreRoot, 'pnpm-workspace.yaml'), 'packages:\n  - packages/*\n')
+    const olderTime = Date.now() - 10_000
+    const newerTime = Date.now()
+    writeJson(
+      path.join(kernelDir, 'package.json'),
+      {
+        name: '@elysia-ai/kernel',
+        exports: { '.': './dist/index.js' },
+        scripts: { build: 'tsdown' },
+      },
+      olderTime,
+    )
+    writeFile(path.join(kernelDir, 'src', 'index.ts'), 'export const v = 1\n', olderTime)
+    writeFile(path.join(kernelDir, 'dist', 'index.js'), 'export const v = 1;\n', newerTime)
+
+    writeFile(path.join(pluginsRoot, 'pnpm-workspace.yaml'), 'packages:\n  - plugins/*\n')
+    writeJson(path.join(pluginsRoot, 'package.json'), {
+      name: '@elysia-ai/plugins-root',
+      devDependencies: {
+        '@elysia-ai/kernel': 'file:../Elysia-AI/packages/kernel',
+      },
+    })
+
+    // Simulate stale file: snapshot inside node_modules (different bytes than sibling dist)
+    const installedKernelDir = path.join(pluginsRoot, 'node_modules', '@elysia-ai', 'kernel')
+    writeFile(path.join(installedKernelDir, 'dist', 'index.js'), 'export const v = 0;\n', olderTime)
+
+    const driftIssues = findStaleSiblingDependencies(pluginsRoot)
+    expect(driftIssues).toHaveLength(1)
+    expect(driftIssues[0]?.kind).toBe('stale-file-snapshot')
+
+    const guardOutcome = ensureWorkspaceBuilt({ rootDir: pluginsRoot, env: {} })
+    expect(guardOutcome.status).toBe('sibling-stale')
+    expect(guardOutcome.exitCode).toBe(1)
+
+    // Matching file: snapshot passes cleanly
+    writeFile(path.join(installedKernelDir, 'dist', 'index.js'), 'export const v = 1;\n', newerTime)
+    expect(findStaleSiblingDependencies(pluginsRoot)).toHaveLength(0)
+
+    // Touching sibling src newer than sibling dist triggers stale-sibling-dist fail-closed
+    writeFile(path.join(kernelDir, 'src', 'index.ts'), 'export const v = 2\n', newerTime + 5_000)
+    const staleDistIssues = findStaleSiblingDependencies(pluginsRoot)
+    expect(staleDistIssues).toHaveLength(1)
+    expect(staleDistIssues[0]?.kind).toBe('stale-sibling-dist')
+  })
+
+  it('passes cleanly when sibling dependency is a live symlink/junction pointing to built sibling', () => {
+    const ecosystemRoot = makeTempDir('elysia-sibling-link-')
+    const coreRoot = path.join(ecosystemRoot, 'Elysia-AI')
+    const pluginsRoot = path.join(ecosystemRoot, 'Elysia-Plugins')
+    const kernelDir = path.join(coreRoot, 'packages', 'kernel')
+
+    writeFile(path.join(coreRoot, 'pnpm-workspace.yaml'), 'packages:\n  - packages/*\n')
+    const olderTime = Date.now() - 10_000
+    const newerTime = Date.now()
+    writeJson(
+      path.join(kernelDir, 'package.json'),
+      {
+        name: '@elysia-ai/kernel',
+        exports: { '.': './dist/index.js' },
+        scripts: { build: 'tsdown' },
+      },
+      olderTime,
+    )
+    writeFile(path.join(kernelDir, 'src', 'index.ts'), 'export const v = 1\n', olderTime)
+    writeFile(path.join(kernelDir, 'dist', 'index.js'), 'export const v = 1;\n', newerTime)
+
+    writeJson(path.join(pluginsRoot, 'package.json'), {
+      name: '@elysia-ai/plugins-root',
+      devDependencies: {
+        '@elysia-ai/kernel': 'link:../Elysia-AI/packages/kernel',
+      },
+    })
+    const scopeDir = path.join(pluginsRoot, 'node_modules', '@elysia-ai')
+    fs.mkdirSync(scopeDir, { recursive: true })
+    fs.symlinkSync(kernelDir, path.join(scopeDir, 'kernel'), 'junction')
+
+    expect(findStaleSiblingDependencies(pluginsRoot)).toHaveLength(0)
+  })
+})
