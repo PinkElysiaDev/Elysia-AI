@@ -54,6 +54,7 @@ describe('AgentService runtime tool capability audit hook (R4-N3)', () => {
 
     const logLines: string[] = []
     const kernel = await createKernel({
+      rootDir: process.cwd(),
       logLevel: LogLevel.WARN,
       logDestination: {
         write(line: string) {
@@ -71,44 +72,38 @@ describe('AgentService runtime tool capability audit hook (R4-N3)', () => {
       const ctx = kernel.root
       logLines.length = 0
 
-      const disposeValid = ctx.agent.registerTool(
-        {
-          name: 'demo.valid',
-          description: 'valid tool',
-          inputSchema: z.object({}),
-          readOnly: true,
-          destructive: false,
-          concurrencySafe: true,
-          riskLevel: ToolRiskLevel.LOW,
-          requiredCapabilities: ['demo:registered'],
-          needsApproval: ToolApprovalPolicy.NEVER,
-          async execute() {
-            return { output: 'ok' }
-          },
+      const disposeValid = ctx.agent.registerTool({
+        name: 'demo.valid',
+        description: 'valid tool',
+        inputSchema: z.object({}),
+        readOnly: true,
+        destructive: false,
+        concurrencySafe: true,
+        riskLevel: ToolRiskLevel.LOW,
+        requiredCapabilities: ['demo:registered'],
+        needsApproval: ToolApprovalPolicy.NEVER,
+        async execute() {
+          return { ok: true, content: [] }
         },
-        ctx,
-      )
+      })
       expect(ctx.agent.auditToolCapabilities?.()).toEqual([])
       expect(logLines).toEqual([])
 
       // Late-mounted tool with unregistered capability triggers immediate warning + audit report.
-      const disposeMissing = ctx.agent.registerTool(
-        {
-          name: 'demo.unregistered',
-          description: 'missing cap tool',
-          inputSchema: z.object({}),
-          readOnly: true,
-          destructive: false,
-          concurrencySafe: true,
-          riskLevel: ToolRiskLevel.LOW,
-          requiredCapabilities: ['demo:ghost'],
-          needsApproval: ToolApprovalPolicy.NEVER,
-          async execute() {
-            return { output: 'ok' }
-          },
+      const disposeMissing = ctx.agent.registerTool({
+        name: 'demo.unregistered',
+        description: 'missing cap tool',
+        inputSchema: z.object({}),
+        readOnly: true,
+        destructive: false,
+        concurrencySafe: true,
+        riskLevel: ToolRiskLevel.LOW,
+        requiredCapabilities: ['demo:ghost'],
+        needsApproval: ToolApprovalPolicy.NEVER,
+        async execute() {
+          return { ok: true, content: [] }
         },
-        ctx,
-      )
+      })
 
       expect(ctx.agent.auditToolCapabilities?.()).toEqual([
         { toolName: 'demo.unregistered', missingCapabilities: ['demo:ghost'] },
@@ -129,7 +124,7 @@ describe('AgentService runtime tool capability audit hook (R4-N3)', () => {
       disposeMissing()
       disposeValid()
     } finally {
-      await kernel.shutdown(ShutdownReason.MANUAL)
+      await kernel.shutdown({ reason: ShutdownReason.MANUAL })
     }
   })
 })

@@ -1,12 +1,47 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
-import {
-  ensureWorkspaceBuilt,
-  findStaleSiblingDependencies,
-} from '../../../scripts/ensure-built.mjs'
-import {
+
+interface EnsureBuiltModule {
+  findStaleSiblingDependencies(rootDir?: string): Array<{
+    readonly name: string
+    readonly kind: string
+    readonly siblingRepoRoot: string
+    readonly reason: string
+  }>
+  ensureWorkspaceBuilt(options?: {
+    readonly rootDir?: string
+    readonly isForce?: boolean
+    readonly env?: NodeJS.ProcessEnv
+  }): {
+    readonly status: string
+    readonly exitCode: number
+  }
+}
+
+interface SwitchDepModeModule {
+  readonly EXIT_OK: number
+  readonly EXIT_ERROR: number
+  readonly EXIT_DRIFT: number
+  readonly MODE_LINK: 'link'
+  readonly MODE_FILE: 'file'
+  readonly MODE_SEMVER: 'semver'
+  switchDependencyMode(options: {
+    readonly rootDir?: string
+    readonly mode: 'link' | 'file' | 'semver'
+    readonly semverRange?: string
+    readonly dryRun?: boolean
+  }): { readonly changedFiles: string[] }
+  runSwitchDepModeCli(argv?: readonly string[]): number
+}
+
+const REPO_ROOT = path.resolve(import.meta.dirname, '..', '..', '..')
+const { ensureWorkspaceBuilt, findStaleSiblingDependencies } = (await import(
+  pathToFileURL(path.join(REPO_ROOT, 'scripts', 'ensure-built.mjs')).href
+)) as EnsureBuiltModule
+const {
   EXIT_DRIFT,
   EXIT_ERROR,
   EXIT_OK,
@@ -15,7 +50,9 @@ import {
   MODE_SEMVER,
   runSwitchDepModeCli,
   switchDependencyMode,
-} from '../../../scripts/switch-dep-mode.mjs'
+} = (await import(
+  pathToFileURL(path.join(REPO_ROOT, 'scripts', 'switch-dep-mode.mjs')).href
+)) as SwitchDepModeModule
 
 const tempRoots: string[] = []
 

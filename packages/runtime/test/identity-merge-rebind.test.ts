@@ -31,6 +31,7 @@ describe('IdentityService merge rebind failure surfacing and idempotent retry (R
     }
 
     const kernel = await createKernel({
+      rootDir: process.cwd(),
       logLevel: LogLevel.ERROR,
       logDestination: { write() {} },
     })
@@ -117,7 +118,7 @@ describe('IdentityService merge rebind failure surfacing and idempotent retry (R
 
       disposeListener()
     } finally {
-      await kernel.shutdown(ShutdownReason.MANUAL)
+      await kernel.shutdown({ reason: ShutdownReason.MANUAL })
     }
   })
 })

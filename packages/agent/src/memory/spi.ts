@@ -354,7 +354,7 @@ export interface ListMemoriesQuery {
   readonly offset?: number
 }
 
-/** Selected database row shape shared by `memory__entries` and legacy `agent_memories` rows. */
+/** Selected database row shape used by `memory__entries` rows in `@elysia-ai/plugin-memory`. */
 export interface AgentMemoryRow {
   readonly id: string
   readonly namespace_type: MemoryNamespaceType

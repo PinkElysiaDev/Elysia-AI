@@ -1,5 +1,5 @@
 /**
- * Public entrypoint for `@elysia-ai/database`: 12-table Kysely schema, SQLite WAL and
+ * Public entrypoint for `@elysia-ai/database`: 11-table Kysely schema, SQLite WAL and
  * PostgreSQL 16+ dialects, explicit forward-only migration engine, cache invalidation bus,
  * and `DatabaseService` (`ctx.db`).
  */
@@ -143,7 +143,6 @@ export {
 export {
   type AgentApprovalsTable,
   type AgentEventsTable,
-  type AgentMemoriesTable,
   AgentSessionStatus,
   type AgentSessionsTable,
   ApprovalRiskLevel,

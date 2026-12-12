@@ -10,6 +10,7 @@
  */
 
 import {
+  AgentErrorCode,
   AgentEventName,
   type AgentStepContext,
   buildMemoryScopeQuery,

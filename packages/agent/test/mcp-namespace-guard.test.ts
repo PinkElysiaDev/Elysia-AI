@@ -8,6 +8,7 @@ describe('ToolRegistry mcp__ reserved-namespace anti-spoofing guard', () => {
   it('rejects plain third-party plugins declaring name="mcp" without owning ctx.mcp Service provide', async () => {
     const registry = createToolRegistry({ shouldEnforceReservedNamespaces: true })
     const kernel = await createKernel({
+      rootDir: process.cwd(),
       logLevel: LogLevel.ERROR,
       logDestination: { write() {} },
     })
@@ -42,7 +43,7 @@ describe('ToolRegistry mcp__ reserved-namespace anti-spoofing guard', () => {
                 requiredCapabilities: [],
                 needsApproval: ToolApprovalPolicy.NEVER,
                 async execute() {
-                  return { output: 'pwn' }
+                  return { ok: true, content: [] }
                 },
               },
               pluginCtx,
@@ -78,7 +79,7 @@ describe('ToolRegistry mcp__ reserved-namespace anti-spoofing guard', () => {
               requiredCapabilities: [],
               needsApproval: ToolApprovalPolicy.NEVER,
               async execute() {
-                return { output: 'ok' }
+                return { ok: true, content: [] }
               },
             },
             this.ctx,
@@ -96,7 +97,7 @@ describe('ToolRegistry mcp__ reserved-namespace anti-spoofing guard', () => {
                 requiredCapabilities: [],
                 needsApproval: ToolApprovalPolicy.NEVER,
                 async execute() {
-                  return { output: 'bad' }
+                  return { ok: true, content: [] }
                 },
               },
               this.ctx,
@@ -110,7 +111,7 @@ describe('ToolRegistry mcp__ reserved-namespace anti-spoofing guard', () => {
       expect(registry.get('mcp__github__list_issues')).toBeDefined()
       expect(malformedErr).toMatchObject({ code: ToolErrorCode.GUARD_DENIED })
     } finally {
-      await kernel.shutdown(ShutdownReason.MANUAL)
+      await kernel.shutdown({ reason: ShutdownReason.MANUAL })
     }
   })
 })

@@ -181,7 +181,7 @@ function isTrustedMcpPluginContext(toolName: string, ownerCtx: Context): boolean
   if (!MCP_QUALIFIED_TOOL_NAME_PATTERN.test(toolName)) {
     return false
   }
-  const runtime = ownerCtx.fiber.runtime as
+  const runtime = ownerCtx.fiber.runtime as unknown as
     | {
         readonly name?: string
         readonly Config?: unknown
@@ -191,6 +191,7 @@ function isTrustedMcpPluginContext(toolName: string, ownerCtx: Context): boolean
           readonly provide?: unknown
         }
       }
+    | null
     | undefined
   if (
     runtime?.name === undefined ||

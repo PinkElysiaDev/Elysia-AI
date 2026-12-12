@@ -1,13 +1,35 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
-import {
+
+interface CheckCapabilitiesModule {
+  readonly CAPABILITY_RULE_CODE: string
+  readonly CAPABILITY_UNANALYZABLE_CODE: string
+  readonly CAPABILITY_MISSING_MANIFEST_CODE: string
+  auditCapabilities(
+    rootDir?: string,
+    options?: { readonly manifestPaths?: readonly string[] },
+  ): {
+    readonly registeredCapabilities: string[]
+    readonly violations: Array<{
+      readonly rule: string
+      readonly file: string
+      readonly message: string
+    }>
+  }
+}
+
+const REPO_ROOT = path.resolve(import.meta.dirname, '..', '..', '..')
+const {
   auditCapabilities,
   CAPABILITY_MISSING_MANIFEST_CODE,
   CAPABILITY_RULE_CODE,
   CAPABILITY_UNANALYZABLE_CODE,
-} from '../../../scripts/check-capabilities.mjs'
+} = (await import(
+  pathToFileURL(path.join(REPO_ROOT, 'scripts', 'check-capabilities.mjs')).href
+)) as CheckCapabilitiesModule
 
 const tempRoots: string[] = []
 

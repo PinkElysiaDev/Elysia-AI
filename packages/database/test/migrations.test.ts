@@ -35,7 +35,6 @@ import {
   CORE_TABLE_NAMES,
   type DatabaseSchema,
   EventSurface,
-  MemoryNamespaceType,
   PolicyEffect,
   PolicySubjectType,
   ScheduledJobStatus,
@@ -45,11 +44,10 @@ import {
 
 const TEMP_DIR_PREFIX = 'elysia-db-migrations-'
 const DB_FILENAME = 'elysia.db'
-const EXPECTED_CORE_TABLE_COUNT = 12
-const EXPECTED_CORE_INDEX_COUNT = 24
+const EXPECTED_CORE_TABLE_COUNT = 11
+const EXPECTED_CORE_INDEX_COUNT = 21
 const EXPECTED_DEFAULT_USER_LEVEL = 10
 const EXPECTED_DEFAULT_POLICY_PRIORITY = 100
-const EXPECTED_DEFAULT_MEMORY_CONFIDENCE = 0.8
 const EXPECTED_DEFAULT_FILTER_JSON = '{"op":"and","children":[]}'
 const EXPECTED_DEFAULT_TOKEN_USAGE_JSON = '{"input":0,"output":0,"cacheRead":0,"cacheWrite":0}'
 const SECOND_MIGRATION_NUMBER = 2
@@ -62,8 +60,6 @@ const HTTP_STATUS_BAD_REQUEST = 400
 const HTTP_STATUS_CONFLICT = 409
 const INVALID_NEGATIVE_LEVEL = -1
 const INVALID_INT_BOOL = 2
-const INVALID_HIGH_CONFIDENCE = 1.5
-const INVALID_LOW_CONFIDENCE = -0.1
 const MIN_VALID_SEQ = 1
 const INVALID_ZERO_SEQ = 0
 const INVALID_MAX_BACKUPS = 0
@@ -97,9 +93,6 @@ const EXPECTED_CORE_INDEX_NAMES = [
   'idx_agent_events_replace_anchor',
   'idx_agent_approvals_status_expires',
   'idx_agent_approvals_session',
-  'idx_agent_memories_ns_updated',
-  'idx_agent_memories_ns_category',
-  'idx_agent_memories_source_session',
   'idx_config_revisions_created',
 ] as const
 
@@ -310,18 +303,6 @@ describe('Core 0001_init_core Migration & 12-Table Schema Constraints', () => {
         created_at: FIXED_TIMESTAMP_MS,
       })
       .execute()
-    await db
-      .insertInto('agent_memories')
-      .values({
-        id: 'mem-1',
-        namespace_type: MemoryNamespaceType.USER,
-        namespace_id: 'user-1',
-        title: 'Preference',
-        content: 'Prefers concise replies',
-        created_at: FIXED_TIMESTAMP_MS,
-        updated_at: FIXED_TIMESTAMP_MS,
-      })
-      .execute()
 
     const user = await db
       .selectFrom('users')
@@ -364,14 +345,6 @@ describe('Core 0001_init_core Migration & 12-Table Schema Constraints', () => {
     expect(session.status).toBe('idle')
     expect(session.last_seq).toBe(0)
     expect(session.token_usage_json).toBe(EXPECTED_DEFAULT_TOKEN_USAGE_JSON)
-
-    const memory = await db
-      .selectFrom('agent_memories')
-      .selectAll()
-      .where('id', '=', 'mem-1')
-      .executeTakeFirstOrThrow()
-    expect(memory.category).toBe('fact')
-    expect(memory.confidence).toBe(EXPECTED_DEFAULT_MEMORY_CONFIDENCE)
   })
 
   it('enforces CHECK, UNIQUE, and FK constraints for users, identities, channels, rules, and policies', async () => {
@@ -555,38 +528,6 @@ describe('Core 0001_init_core Migration & 12-Table Schema Constraints', () => {
         .execute(),
     ).rejects.toThrow(/UNIQUE constraint failed/)
 
-    await expect(
-      db
-        .insertInto('agent_memories')
-        .values({
-          id: 'mem-high',
-          namespace_type: MemoryNamespaceType.GLOBAL,
-          namespace_id: '*',
-          title: 'too confident',
-          content: 'invalid',
-          confidence: INVALID_HIGH_CONFIDENCE,
-          created_at: FIXED_TIMESTAMP_MS,
-          updated_at: FIXED_TIMESTAMP_MS,
-        })
-        .execute(),
-    ).rejects.toThrow(/CHECK constraint failed/)
-
-    await expect(
-      db
-        .insertInto('agent_memories')
-        .values({
-          id: 'mem-low',
-          namespace_type: MemoryNamespaceType.GLOBAL,
-          namespace_id: '*',
-          title: 'negative confidence',
-          content: 'invalid',
-          confidence: INVALID_LOW_CONFIDENCE,
-          created_at: FIXED_TIMESTAMP_MS,
-          updated_at: FIXED_TIMESTAMP_MS,
-        })
-        .execute(),
-    ).rejects.toThrow(/CHECK constraint failed/)
-
     // Deleting agent_sessions cascades to agent_events and agent_approvals via physical FKs.
     await db.deleteFrom('agent_sessions').where('id', '=', 'session-1').execute()
     expect(await db.selectFrom('agent_events').selectAll().execute()).toHaveLength(0)
@@ -598,7 +539,6 @@ describe('Core 0001_init_core Migration & 12-Table Schema Constraints', () => {
     expect(postgresDdl).toContain('BIGINT')
     expect(postgresDdl).toContain('SMALLINT')
     expect(postgresDdl).toContain('JSONB')
-    expect(postgresDdl).toContain('DOUBLE PRECISION')
     expect(postgresDdl).toContain('::jsonb')
   })
 })

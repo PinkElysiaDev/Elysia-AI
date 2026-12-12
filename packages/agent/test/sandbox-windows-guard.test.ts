@@ -3,10 +3,9 @@ import {
   isPathInsideDeniedPaths,
   normalizeWindowsComparablePath,
   normalizeWindowsPathSegment,
-  type SandboxFsAdapter,
   type ValidatedSandboxPaths,
 } from '../src/tools/sandbox/shared.ts'
-import { SandboxErrorCode } from '../src/tools/sandbox/types.ts'
+import { SandboxErrorCode, type SandboxFsAdapter } from '../src/tools/sandbox/types.ts'
 import { validateWindowsArgumentPaths } from '../src/tools/sandbox/windows-guard.ts'
 
 const WIN_WORKSPACE = 'C:\\workspace'
@@ -30,9 +29,6 @@ function createMockWinFsAdapter(): SandboxFsAdapter {
         throw err
       }
       return canonical
-    },
-    async lstat() {
-      throw new Error('not needed')
     },
   }
 }

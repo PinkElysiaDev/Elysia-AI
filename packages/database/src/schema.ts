@@ -1,7 +1,7 @@
 import type { ColumnType, Generated } from 'kysely'
 
 /**
- * Authoritative list of all 12 core table names owned by the Elysia-AI schema.
+ * Authoritative list of all 11 core table names owned by the Elysia-AI schema.
  */
 export const CORE_TABLE_NAMES = [
   'schema_migrations',
@@ -14,14 +14,13 @@ export const CORE_TABLE_NAMES = [
   'agent_sessions',
   'agent_events',
   'agent_approvals',
-  'agent_memories',
   'config_revisions',
 ] as const
 
-/** Union of all 12 core table names. */
+/** Union of all 11 core table names. */
 export type CoreTableName = (typeof CORE_TABLE_NAMES)[number]
 
-/** Fast lookup set containing all 12 core table names for runtime migration guardrails. */
+/** Fast lookup set containing all 11 core table names for runtime migration guardrails. */
 export const CORE_TABLE_NAME_SET: ReadonlySet<string> = new Set<string>(CORE_TABLE_NAMES)
 
 /**
@@ -380,23 +379,6 @@ export interface AgentApprovalsTable {
 }
 
 /**
- * Kysely row definition for `agent_memories` (sole writer: `@elysia-ai/agent`).
- */
-export interface AgentMemoriesTable {
-  id: string
-  namespace_type: MemoryNamespaceType
-  namespace_id: string
-  category: Generated<string>
-  title: string
-  content: string
-  confidence: Generated<number>
-  source_session_id: string | null
-  last_recalled_at: TimestampMs | null
-  created_at: TimestampMs
-  updated_at: TimestampMs
-}
-
-/**
  * Kysely row definition for `config_revisions` (sole writer: `@elysia-ai/database`).
  */
 export interface ConfigRevisionsTable {
@@ -409,7 +391,7 @@ export interface ConfigRevisionsTable {
 }
 
 /**
- * Root Kysely database schema mapping all 12 core Elysia-AI tables.
+ * Root Kysely database schema mapping all 11 core Elysia-AI tables.
  */
 export interface DatabaseSchema {
   schema_migrations: SchemaMigrationsTable
@@ -422,6 +404,5 @@ export interface DatabaseSchema {
   agent_sessions: AgentSessionsTable
   agent_events: AgentEventsTable
   agent_approvals: AgentApprovalsTable
-  agent_memories: AgentMemoriesTable
   config_revisions: ConfigRevisionsTable
 }

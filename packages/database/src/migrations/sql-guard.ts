@@ -429,9 +429,10 @@ function readSingleIdentifier(
 ): { readonly raw: string; readonly value: string; readonly nextPos: number } {
   const token = tokens[pos]
   if (!isIdentifierToken(token)) {
+    const rawDisplay = tokens[pos]?.raw ?? '<eof>'
     throwForbiddenSql(
       pluginShortName,
-      `Plugin "${pluginShortName}" used invalid or quoted-string identifier "${token?.raw ?? '<eof>'}" in ${contextLabel}`,
+      `Plugin "${pluginShortName}" used invalid or quoted-string identifier "${rawDisplay}" in ${contextLabel}`,
     )
   }
   if (isPunct(tokens[pos + 1], '.')) {

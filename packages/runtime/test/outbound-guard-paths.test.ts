@@ -59,7 +59,7 @@ class RecordingEditBot extends Bot {
     readonly elements: readonly Element[]
   }> = []
 
-  createEncoder() {
+  createEncoder(): never {
     throw new Error('not used in editMessage test')
   }
 
@@ -163,6 +163,7 @@ describe('Outbound moderation element coverage and RuntimeService.editMessage pa
     }
 
     const kernel = await createKernel({
+      rootDir: process.cwd(),
       logLevel: LogLevel.ERROR,
       logDestination: { write() {} },
     })
@@ -204,7 +205,7 @@ describe('Outbound moderation element coverage and RuntimeService.editMessage pa
       })
       expect(bot.editedCalls).toHaveLength(1)
     } finally {
-      await kernel.shutdown(ShutdownReason.MANUAL)
+      await kernel.shutdown({ reason: ShutdownReason.MANUAL })
     }
   })
 })

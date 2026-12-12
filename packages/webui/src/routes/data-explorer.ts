@@ -28,7 +28,7 @@ import {
   runWithDbUnavailableTranslation,
 } from './shared.ts'
 
-/** Whitelisted 12 core table names permitted for read-only explorer inspection (no raw SQL). */
+/** Whitelisted 11 core table names permitted for read-only explorer inspection (no raw SQL). */
 export const EXPLORER_CORE_TABLE_NAMES = [
   'schema_migrations',
   'users',
@@ -40,7 +40,6 @@ export const EXPLORER_CORE_TABLE_NAMES = [
   'agent_sessions',
   'agent_events',
   'agent_approvals',
-  'agent_memories',
   'config_revisions',
 ] as const
 
@@ -62,7 +61,6 @@ const EXPLORER_TABLE_DEFAULT_SORT: Readonly<
   agent_sessions: { column: 'updated_at', direction: 'desc' },
   agent_events: { column: 'created_at', direction: 'desc' },
   agent_approvals: { column: 'created_at', direction: 'desc' },
-  agent_memories: { column: 'updated_at', direction: 'desc' },
   config_revisions: { column: 'rev', direction: 'desc' },
 }
 

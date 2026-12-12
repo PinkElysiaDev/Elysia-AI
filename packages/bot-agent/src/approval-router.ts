@@ -903,11 +903,13 @@ export class ApprovalRouter {
 
     if (canBotEditInPlace(bot)) {
       try {
-        await this.rateLimiter.schedule(card.target, () =>
-          typeof this.ctx.runtime.editMessage === 'function'
-            ? this.ctx.runtime.editMessage(card.target, card.messageId, terminalText)
-            : bot.editMessage(card.target, card.messageId, terminalText),
-        )
+        await this.rateLimiter.schedule(card.target, async () => {
+          if (typeof this.ctx.runtime.editMessage === 'function') {
+            await this.ctx.runtime.editMessage(card.target, card.messageId, terminalText)
+          } else {
+            await bot.editMessage(card.target, card.messageId, terminalText)
+          }
+        })
         this.recordSyncReceipt(card, event.status, 'edit', terminalText)
         return
       } catch (error: unknown) {

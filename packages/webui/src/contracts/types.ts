@@ -745,10 +745,10 @@ export interface ControlPlaneAgentEventItem {
   readonly createdAt: number
 }
 
-/** Four-dimensional memory isolation namespace types stored in `agent_memories`. */
+/** Four-dimensional memory isolation namespace types stored in `memory__entries`. */
 export type ControlPlaneMemoryNamespaceType = 'global' | 'guild' | 'channel' | 'user'
 
-/** Authoritative memory categories stored in `agent_memories.category`. */
+/** Authoritative memory categories stored in `memory__entries.category`. */
 export type ControlPlaneMemoryCategory = 'fact' | 'preference' | 'rule' | 'summary' | 'episode'
 
 /** Privacy classification controlling cross-scene memory recall visibility. */
@@ -770,7 +770,7 @@ export interface ControlPlaneAgentMemoryItem {
   readonly updatedAt: number
 }
 
-/** Strict whitelist union of the 12 core database table names accessible to `explorer/queryTable`. */
+/** Strict whitelist union of the 11 core database table names accessible to `explorer/queryTable`. */
 export type ControlPlaneCoreExplorerTableName =
   | 'schema_migrations'
   | 'users'
@@ -782,7 +782,6 @@ export type ControlPlaneCoreExplorerTableName =
   | 'agent_sessions'
   | 'agent_events'
   | 'agent_approvals'
-  | 'agent_memories'
   | 'config_revisions'
 
 /**

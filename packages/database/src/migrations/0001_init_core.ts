@@ -6,7 +6,6 @@ import {
   ChannelRoutingMode,
   ChannelType,
   EventSurface,
-  MemoryNamespaceType,
   PolicyEffect,
   PolicySubjectType,
   ScheduledJobStatus,
@@ -21,7 +20,7 @@ import {
 import { DbDialect, type MigrationDefinition } from './types.ts'
 
 const CORE_INIT_VERSION = '0001_init_core'
-const CORE_INIT_NAME = 'Initialize 12 core tables'
+const CORE_INIT_NAME = 'Initialize 11 core tables'
 
 const DEFAULT_MIGRATION_SCOPE = 'core'
 const DEFAULT_USER_LEVEL = 10
@@ -31,8 +30,6 @@ const DEFAULT_POLICY_PRIORITY = 100
 const DEFAULT_TIMEZONE = 'UTC'
 const DEFAULT_EMPTY_JSON_OBJECT = '{}'
 const DEFAULT_TOKEN_USAGE_JSON = '{"input":0,"output":0,"cacheRead":0,"cacheWrite":0}'
-const DEFAULT_MEMORY_CATEGORY = 'fact'
-const DEFAULT_MEMORY_CONFIDENCE = 0.8
 
 function formatSqlStringList(values: readonly string[]): string {
   return values.map((value) => `'${value}'`).join(', ')
@@ -49,7 +46,6 @@ const AGENT_SESSION_STATUS_CHECK_VALUES = formatSqlStringList(Object.values(Agen
 const EVENT_SURFACE_CHECK_VALUES = formatSqlStringList(Object.values(EventSurface))
 const APPROVAL_RISK_LEVEL_CHECK_VALUES = formatSqlStringList(Object.values(ApprovalRiskLevel))
 const APPROVAL_STATUS_CHECK_VALUES = formatSqlStringList(Object.values(ApprovalStatus))
-const MEMORY_NAMESPACE_TYPE_CHECK_VALUES = formatSqlStringList(Object.values(MemoryNamespaceType))
 
 /**
  * Build idempotent bootstrap DDL statements for the `schema_migrations` tracking table and index.
@@ -296,27 +292,6 @@ function buildAgentApprovalAndMemoryStatements(types: DialectColumnTypes): reado
       ON agent_approvals (status, expires_at ASC)`,
     `CREATE INDEX idx_agent_approvals_session
       ON agent_approvals (session_id, created_at DESC)`,
-    `CREATE TABLE agent_memories (
-      id                TEXT    NOT NULL PRIMARY KEY,
-      namespace_type    TEXT    NOT NULL CHECK (namespace_type IN (${MEMORY_NAMESPACE_TYPE_CHECK_VALUES})),
-      namespace_id      TEXT    NOT NULL,
-      category          TEXT    NOT NULL DEFAULT '${DEFAULT_MEMORY_CATEGORY}',
-      title             TEXT    NOT NULL,
-      content           TEXT    NOT NULL,
-      confidence        ${types.float64} NOT NULL DEFAULT ${DEFAULT_MEMORY_CONFIDENCE}
-                        CHECK (confidence >= 0.0 AND confidence <= 1.0),
-      source_session_id TEXT,
-      last_recalled_at  ${types.bigInt},
-      created_at        ${types.bigInt} NOT NULL,
-      updated_at        ${types.bigInt} NOT NULL
-    )`,
-    `CREATE INDEX idx_agent_memories_ns_updated
-      ON agent_memories (namespace_type, namespace_id, updated_at DESC)`,
-    `CREATE INDEX idx_agent_memories_ns_category
-      ON agent_memories (namespace_type, namespace_id, category, confidence DESC)`,
-    `CREATE INDEX idx_agent_memories_source_session
-      ON agent_memories (source_session_id)
-      WHERE source_session_id IS NOT NULL`,
   ]
 }
 
@@ -336,7 +311,7 @@ function buildConfigAuditStatements(types: DialectColumnTypes): readonly string[
 }
 
 /**
- * Build the complete ordered DDL statement list for all 12 core tables and 24 core indexes.
+ * Build the complete ordered DDL statement list for all 11 core tables and 21 core indexes.
  *
  * @param dialect - Target SQL dialect (`sqlite` or `postgres`).
  * @returns Ordered DDL statements ready for sequential execution inside a transaction.

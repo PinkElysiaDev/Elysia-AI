@@ -32,7 +32,6 @@ import {
   decodeJsonbColumn,
   EventSurface,
   encodeJsonbParameter,
-  MemoryNamespaceType,
   MigrationErrorCode,
   MigrationRunner,
   PG_OID_INT8,
@@ -54,7 +53,7 @@ import {
 import { ElysiaError } from '@elysia-ai/kernel'
 import { afterEach, describe, expect, it } from 'vitest'
 
-const EXPECTED_CORE_TABLE_COUNT = 12
+const EXPECTED_CORE_TABLE_COUNT = 11
 const SIMULATED_PG_URL = 'postgres://contract_user:contractSecret99@localhost:5432/elysia_contract'
 const FIXED_TIMESTAMP_MS = 1_765_173_600_123
 const APPROVAL_EXPIRES_AT_MS = 1_765_174_200_123
@@ -85,7 +84,6 @@ const WRITER_DOMAIN_BY_TABLE: Readonly<Record<string, string>> = {
   agent_sessions: 'agent',
   agent_events: 'agent',
   agent_approvals: 'agent',
-  agent_memories: 'agent',
 }
 
 const EXPECTED_INTRA_DOMAIN_FKS: readonly string[] = [
@@ -663,18 +661,6 @@ async function seedCoreAgentAndAuditRows(
     })
     .execute()
   await db
-    .insertInto('agent_memories')
-    .values({
-      id: 'mem-rt-1',
-      namespace_type: MemoryNamespaceType.USER,
-      namespace_id: 'cas-user-1',
-      title: 'Dialect Parity',
-      content: 'Both SQLite and PostgreSQL preserve INT8 and JSONB.',
-      created_at: FIXED_TIMESTAMP_MS,
-      updated_at: FIXED_TIMESTAMP_MS,
-    })
-    .execute()
-  await db
     .insertInto('config_revisions')
     .values({
       rev: 1,
@@ -788,8 +774,8 @@ async function verifyPgInt8WireOverflowRejects(): Promise<void> {
   expect((overflowError as ElysiaError).code).toBe(PostgresErrorCode.INT8_OUT_OF_SAFE_RANGE)
 }
 
-describe('12-Table Core Dual-DB Schema DDL & Cross-Domain FK Invariants', () => {
-  it('verifies all 12 core tables generate valid PG 16 DDL with zero SQLite-only leaks', () => {
+describe('11-Table Core Dual-DB Schema DDL & Cross-Domain FK Invariants', () => {
+  it('verifies all 11 core tables generate valid PG 16 DDL with zero SQLite-only leaks', () => {
     expect(CORE_TABLE_NAMES).toHaveLength(EXPECTED_CORE_TABLE_COUNT)
 
     const allPgDdl: string[] = [...buildCoreDdlStatements(DbDialect.POSTGRES)]
@@ -800,13 +786,12 @@ describe('12-Table Core Dual-DB Schema DDL & Cross-Domain FK Invariants', () => 
     const joinedPgDdl = allPgDdl.join('\n')
     expect(joinedPgDdl).toContain('JSONB')
     expect(joinedPgDdl).toContain('::jsonb')
-    expect(joinedPgDdl).toContain('DOUBLE PRECISION')
     expect(joinedPgDdl).toContain('BIGINT')
     expect(joinedPgDdl).not.toMatch(/\bAUTOINCREMENT\b/i)
     expect(joinedPgDdl).not.toMatch(/\bINSERT\s+OR\s+IGNORE\b/i)
   })
 
-  it('proves zero cross-writer-domain physical foreign keys across all 12 core tables in both dialects', () => {
+  it('proves zero cross-writer-domain physical foreign keys across all 11 core tables in both dialects', () => {
     for (const dialect of [DbDialect.SQLITE, DbDialect.POSTGRES]) {
       const statements: string[] = [...buildCoreDdlStatements(dialect)]
       const foreignKeys = extractForeignKeysFromDdl(statements)
