@@ -24,12 +24,12 @@
     "fixedExtension": false
   },
   "dependencies": {
-    "@elysia-ai/agent": "workspace:*",
-    "@elysia-ai/bot-agent": "workspace:*",
-    "@elysia-ai/database": "workspace:*",
-    "@elysia-ai/kernel": "workspace:*",
-    "@elysia-ai/protocol": "workspace:*",
-    "@elysia-ai/runtime": "workspace:*"
+    "@elysia-ai/agent": "file:../agent",
+    "@elysia-ai/bot-agent": "file:../bot-agent",
+    "@elysia-ai/database": "file:../database",
+    "@elysia-ai/kernel": "file:../kernel",
+    "@elysia-ai/protocol": "file:../protocol",
+    "@elysia-ai/runtime": "file:../runtime"
   },
   "license": "MIT"
 }

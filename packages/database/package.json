@@ -24,7 +24,7 @@
     "fixedExtension": false
   },
   "dependencies": {
-    "@elysia-ai/kernel": "workspace:*",
+    "@elysia-ai/kernel": "file:../kernel",
     "better-sqlite3": "^13.2.0",
     "kysely": "^0.29.9",
     "pg": "^8.23.1"

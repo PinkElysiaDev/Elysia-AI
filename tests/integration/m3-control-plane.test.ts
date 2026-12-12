@@ -1,6 +1,4 @@
 import fs from 'node:fs/promises'
-import path from 'node:path'
-import { fileURLToPath } from 'node:url'
 import {
   ExitCode,
   formatCliHelp,
@@ -30,14 +28,6 @@ import {
   WsTopic,
 } from '@elysia-ai/webui'
 import { afterEach, describe, expect, it } from 'vitest'
-
-const THIS_DIR = path.dirname(fileURLToPath(import.meta.url))
-const REPO_ROOT = path.resolve(THIS_DIR, '../..')
-const STARTER_DIR = path.join(REPO_ROOT, 'apps', 'starter')
-const STARTER_CONFIG_PATH = path.join(STARTER_DIR, 'elysia.config.json')
-const STARTER_README_PATH = path.join(STARTER_DIR, 'README.md')
-const STARTER_GITIGNORE_PATH = path.join(STARTER_DIR, '.gitignore')
-const STARTER_GREETING_SKILL_PATH = path.join(STARTER_DIR, 'skills', 'greeting', 'SKILL.md')
 
 const CONFIG_FILENAME = 'elysia.config.json'
 const EPHEMERAL_PORT = 0
@@ -844,24 +834,29 @@ describe('Step 3 [M3] Control Plane Integration Tests (IT-04, IT-05, Security & 
     await assertOverlayCookieStripping(webui, baseUrl, ownerCookie)
   })
 
-  it('validates apps/starter zero-code template with 0 errors and verifies elysia web CLI flags', async () => {
-    const validateResult = await runConfigValidateCommand({
-      configPath: STARTER_CONFIG_PATH,
-      writeStdout: () => {},
-      writeStderr: () => {},
-    })
-    expect(validateResult.exitCode).toBe(ExitCode.OK)
-    expect(validateResult.isValid).toBe(true)
-    expect(validateResult.issues).toEqual([])
+  it('validates freshly initialized workspace config with 0 errors and verifies elysia web CLI flags', async () => {
+    const initWorkspace = await createTempWorkspace({ prefix: 'elysia-m3-init-' })
+    try {
+      const initExit = await runCli(['init', initWorkspace.rootDir], {
+        writeStdout: () => {},
+        writeStderr: () => {},
+      })
+      expect(initExit).toBe(ExitCode.OK)
 
-    const [readmeText, gitignoreText, skillText] = await Promise.all([
-      fs.readFile(STARTER_README_PATH, 'utf8'),
-      fs.readFile(STARTER_GITIGNORE_PATH, 'utf8'),
-      fs.readFile(STARTER_GREETING_SKILL_PATH, 'utf8'),
-    ])
-    expect(readmeText).toContain('elysia web')
-    expect(gitignoreText).toContain('data/')
-    expect(skillText).toContain('name: greeting')
+      const validateResult = await runConfigValidateCommand({
+        configPath: initWorkspace.resolvePath(CONFIG_FILENAME),
+        writeStdout: () => {},
+        writeStderr: () => {},
+      })
+      expect(validateResult.exitCode).toBe(ExitCode.OK)
+      expect(validateResult.isValid).toBe(true)
+      expect(validateResult.issues).toEqual([])
+
+      const gitignoreText = await fs.readFile(initWorkspace.resolvePath('.gitignore'), 'utf8')
+      expect(gitignoreText).toContain('data/')
+    } finally {
+      await initWorkspace.cleanup()
+    }
 
     expect(formatCliHelp()).toContain('web [--config <path>] [--host <host>] [--port <port>]')
     expect(

@@ -202,13 +202,13 @@ sequenceDiagram
 除受管理员会话保护的 `/api/*` 控制面通道外，控制平面宿主额外提供两项面向实时多媒体、直播叠加层与外部平台回调的受控扩展原语，各自附带严苛的安全与背压铁律：
 
 1. **受限公开应用挂载（`registerPublicApp`）**：
-   - **定位**：专门用于挂载不需要管理员 Cookie、改由插件自有只读令牌或平台回调验签鉴权的公开前端/渲染/Webhook 端点（典型如 [66-plugin-live-studio.md](../../60-vtuber-plugins/66-plugin-live-studio.md) 的 OBS Browser Source 叠加层 `/overlay/*`，或第三方平台回调入口 `/public/<pluginId>/*`）。
+   - **定位**：专门用于挂载不需要管理员 Cookie、改由插件自有只读令牌或平台回调验签鉴权的公开前端/渲染/Webhook 端点（典型如 66-plugin-live-studio.md (`Elysia-Vtuber/docs/60-vtuber-plugins/66-plugin-live-studio.md`) 的 OBS Browser Source 叠加层 `/overlay/*`，或第三方平台回调入口 `/public/<pluginId>/*`）。
    - **强制路由白名单（Fail-Closed）**：宿主在注册前对 `basePath` 做严格路径归一化与白名单校验——**仅允许挂载在 `/overlay`（含 `/overlay/*`）或 `/public/<pluginId>` 命名空间下**（其中 `<pluginId>` 必须与调用方插件标识匹配且禁止 `..` 路径穿越）；**严禁劫持 `/api/*`、`/apps/*`、`/healthz`、`/readyz` 与根路径 `/`**，越界注册一律同步拒绝并抛出 `WEBUI_PUBLIC_PATH_FORBIDDEN`。
    - **剥离管理员上下文铁律**：请求进入公开子应用（或其附属只读 WS 升级处理器）之前，网关**强制剥离 `elysia_session` / `Authorization` 管理员会话上下文且永不注入 `RpcRequestContext.principal`**，从结构上杜绝 OBS 链接或公开页面通过浏览器 Cookie 越权触碰管理员能力。
    - **插件自担令牌校验与自动摘除**：插件必须在公开子应用内自行实施独立最小权限校验（如 `live_studio__overlay_tokens` 的 SHA-256 哈希 + `allowedViews` 视图白名单、或平台 HMAC 签名校验）；同时可通过 `options.onUpgrade` 挂载该命名空间专属的只读 WS 升级处理器。HTTP 子路由与附属 WS 处理器统一挂入调用方 `ctx.effect`，插件卸载或 L1 热重载时**原子摘除并主动关闭该公开命名空间下的全部活跃只读 WS 连接**。
 
 2. **高频易失实时流广播（`broadcastVolatile`）**：
-   - **定位**：专门面向高帧率、掉帧无害、只关心最新快照的实时遥测流（典型如 [62-plugin-audio.md](../../60-vtuber-plugins/62-plugin-audio.md) 的 **30Hz 音频 RMS/Peak 电平流**、Live2D 舞台 FPS / 口型遥测）。
+   - **定位**：专门面向高帧率、掉帧无害、只关心最新快照的实时遥测流（典型如 62-plugin-audio.md (`Elysia-Vtuber/docs/60-vtuber-plugins/62-plugin-audio.md`) 的 **30Hz 音频 RMS/Peak 电平流**、Live2D 舞台 FPS / 口型遥测）。
    - **零 `seq`、不入 `EventSeqRingBuffer`**：调用 `broadcastVolatile(topic, payload)` **绝不分配全局单调 `seq`，也绝不写入 `EventSeqRingBuffer`**——防止 30Hz 遥测流在 1 分钟内冲刷掉 2000 帧控制面增量缓冲，确保配置补丁、插件状态、Agent 流与审批事件的 `lastSeq` 断线补洞历史始终干净完整。
    - **显式订阅定向推送**：服务端仅将易失帧推送给在 `hello` / `subscribe` 帧中显式声明 `volatileTopics` 包含该 `topic` 的在线客户端，未订阅标签页零额外带宽与 JSON 序列化开销。
    - **单连接 Drop-Oldest 背压保护**：当某个连接的 `socket.bufferedAmount` 超过 `webui.ws.volatileMaxBufferedBytes`（默认 `256 KiB`）或同 `topic` 上一帧尚未刷出时，网关对该连接**直接丢弃旧帧、只保留最新一帧（Drop-Oldest）**，既不阻塞核心控制面增量帧，也不会拖垮控制面 WS 或误触发慢消费端断连。
@@ -751,5 +751,5 @@ export type WebuiConfig = z.infer<typeof WebuiConfigSchema>
 - 运维与部署：[451 · CLI 唯一入口、轻量双进程守护、可观测性与部署](../ops/451-cli-daemon-and-observability.md)
 - 痛点溯源：[02 · Koishi 六大痛点源码级复盘与根治方案](../../00-overview/02-koishi-pain-points.md)
 - 配置与密钥：[22 · JSONC 配置契约、热更分级与密钥管理](../../20-conventions/22-config-and-secrets.md)
-- OBS 叠加层与导播台实践：[66 · 直播间认知编排、OBS 叠加层与导播台插件](../../60-vtuber-plugins/66-plugin-live-studio.md)
-- 30Hz 易失电平流消费者：[62 · 双总线音频播放器插件](../../60-vtuber-plugins/62-plugin-audio.md)
+- OBS 叠加层与导播台实践：66 · 直播间认知编排、OBS 叠加层与导播台插件 (`Elysia-Vtuber/docs/60-vtuber-plugins/66-plugin-live-studio.md`)
+- 30Hz 易失电平流消费者：62 · 双总线音频播放器插件 (`Elysia-Vtuber/docs/60-vtuber-plugins/62-plugin-audio.md`)

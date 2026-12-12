@@ -123,7 +123,7 @@ Elysia-AI **明确拒绝** ORM 式的隐式 `auto-sync`（根据代码模型自�
 
 #### 官方标杆范例：B 站直播 Vtuber 套件（4 个迁移 Scope，共 11 张表）
 
-官方 [B 站直播 Vtuber 插件套件](../60-vtuber-plugins/60-vtuber-suite-overview.md) 是双下划线物理隔离与“严禁跨写入域建物理外键”的标准落地示范——**0 修改核心 12 表**，全部 11 张直播专属表兼顾 SQLite WAL 与 PostgreSQL 16+ 双库兼容：
+官方 B 站直播 Vtuber 插件套件 (`Elysia-Vtuber/docs/60-vtuber-plugins/60-vtuber-suite-overview.md`) 是双下划线物理隔离与“严禁跨写入域建物理外键”的标准落地示范——**0 修改核心 12 表**，全部 11 张直播专属表兼顾 SQLite WAL 与 PostgreSQL 16+ 双库兼容：
 
 | 迁移 Scope | 唯一写入属主插件 | 专属表清单 | 表数 | 跨写入域隔离要点 |
 |---|---|---|---|---|
@@ -328,4 +328,4 @@ export interface CacheInvalidationBus {
   - [错误、日志与编码规范](../20-conventions/23-errors-logging-and-style.md)
   - [子模块分页总索引](../40-modules/40-index.md)
   - [测试策略与质量门禁](../50-engineering/50-testing-and-quality.md)
-  - [B 站直播 Vtuber 官方插件套件总览](../60-vtuber-plugins/60-vtuber-suite-overview.md)
+  - B 站直播 Vtuber 官方插件套件总览 (`Elysia-Vtuber/docs/60-vtuber-plugins/60-vtuber-suite-overview.md`)

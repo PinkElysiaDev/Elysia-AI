@@ -1,27 +1,19 @@
 /**
- * Dual-database contract test suite verifying all 12 core tables + all 11 official VTuber
- * plugin tables (23 tables total) across SQLite 3.45+ and PostgreSQL 16+.
+ * Dual-database contract test suite verifying all 12 core tables across SQLite 3.45+ and
+ * PostgreSQL 16+.
  *
  * Always verifies:
  * - Zero SQLite-exclusive syntax leakage in PG 16 DDL & DML (`AUTOINCREMENT`, `INSERT OR IGNORE`, etc.)
- * - Zero cross-writer-domain physical foreign keys across all 23 tables
- * - Full 23-table migrations, idempotent re-run, SHA-256 tamper detection, and plugin guardrails
+ * - Zero cross-writer-domain physical foreign keys across all 12 core tables
+ * - Full 12-table migrations, idempotent re-run, SHA-256 tamper detection, and plugin guardrails
  * - Concurrent CAS updates (`agent_approvals` & `scheduled_jobs`), atomic bitwise flags,
  *   and `INT8` / `JSONB` round-trip parity (plus overflow rejection)
  *
- * When `ELYSIA_TEST_PG_URL` is set, executes the exact same 23-table contract suite directly
+ * When `ELYSIA_TEST_PG_URL` is set, executes the exact same 12-table contract suite directly
  * against the live PostgreSQL 16+ server in an isolated temporary schema.
  */
 
 import { randomBytes } from 'node:crypto'
-import {
-  asBililiveDb,
-  BILILIVE_MIGRATIONS,
-  BILILIVE_PLUGIN_SHORT_NAME,
-  BILILIVE_TABLE_NAMES,
-  BililiveCloseReason,
-  buildBililiveDdlStatements,
-} from '@elysia-ai/adapter-bililive'
 import {
   ApprovalRiskLevel,
   ApprovalStatus,
@@ -45,7 +37,6 @@ import {
   MigrationRunner,
   PG_OID_INT8,
   PG_OID_JSONB,
-  type PluginMigrationDefinition,
   PolicyEffect,
   PolicySubjectType,
   type PostgresConnectionHandle,
@@ -61,108 +52,26 @@ import {
   UserFlag,
 } from '@elysia-ai/database'
 import { ElysiaError } from '@elysia-ai/kernel'
-import {
-  asJukeboxDb,
-  buildJukeboxDdlStatements,
-  JUKEBOX_MIGRATIONS,
-  JUKEBOX_PLUGIN_SHORT_NAME,
-  JUKEBOX_TABLE_NAMES,
-  JukeboxBlockMatchMode,
-  JukeboxBlockTarget,
-  JukeboxPlaylistKind,
-  JukeboxPlaylistLoopMode,
-  JukeboxPlayStatus,
-  JukeboxQueueItemState,
-  MusicSourceKind,
-} from '@elysia-ai/plugin-jukebox'
-import {
-  asLiveStudioDb,
-  buildLiveStudioDdlStatements,
-  InstantRuleEventType,
-  LIVE_STUDIO_MIGRATIONS,
-  LIVE_STUDIO_PLUGIN_SHORT_NAME,
-  LIVE_STUDIO_TABLE_NAMES,
-} from '@elysia-ai/plugin-live-studio'
-import {
-  asTtsDb,
-  buildTtsDdlStatements,
-  TTS_MIGRATIONS,
-  TTS_PLUGIN_SHORT_NAME,
-  TTS_TABLE_NAMES,
-  TtsAudioFormat,
-  TtsChannelKind,
-} from '@elysia-ai/plugin-tts'
 import { afterEach, describe, expect, it } from 'vitest'
 
 const EXPECTED_CORE_TABLE_COUNT = 12
-const EXPECTED_PLUGIN_TABLE_COUNT = 11
-const EXPECTED_TOTAL_TABLE_COUNT = EXPECTED_CORE_TABLE_COUNT + EXPECTED_PLUGIN_TABLE_COUNT
 const SIMULATED_PG_URL = 'postgres://contract_user:contractSecret99@localhost:5432/elysia_contract'
 const FIXED_TIMESTAMP_MS = 1_765_173_600_123
 const APPROVAL_EXPIRES_AT_MS = 1_765_174_200_123
 const OVERFLOW_INT8_WIRE_VALUE = '9007199254740992'
 const EXPECTED_BITWISE_FINAL_MASK = 0b101
 const EXPECTED_DEFAULT_USER_FLAGS_MASK = UserFlag.BANNED | UserFlag.BETA_TESTER
-const EXPECTED_PLUGIN_SCOPE_COUNT = 4
-const EXPECTED_TOTAL_MIGRATION_SCOPES = EXPECTED_PLUGIN_SCOPE_COUNT + 1
 const SCHEMA_RANDOM_BYTES = 6
 const SIMULATOR_POOL_TOTAL = 4
 const SIMULATOR_POOL_IDLE = 3
 const SIMULATOR_POOL_WAITING = 0
-const SAMPLE_DURATION_MS = 215_000
-const SAMPLE_PRICE_FEN = 19_800
-const SAMPLE_PEAK_ONLINE = 320
-const SAMPLE_PRIORITY = 50
 const SAMPLE_TOKEN_INPUT = 420
 const SAMPLE_TOKEN_OUTPUT = 128
-const SAMPLE_DANMAKU_COUNT = 12
-const SAMPLE_OVERLAY_FONT_SIZE = 18
 const SHA256_HEX_LENGTH = 64
 const DECIMAL_RADIX = 10
 const PG_PRETTY_JSON_INDENT = 2
 const FIRST_CAPTURE_GROUP = 1
 const SECOND_CAPTURE_GROUP = 2
-const TTS_SECRET_PLACEHOLDER = `${'$'}{secret:tts.main}`
-
-const ALL_23_TABLE_NAMES: readonly string[] = [
-  ...CORE_TABLE_NAMES,
-  ...BILILIVE_TABLE_NAMES,
-  ...JUKEBOX_TABLE_NAMES,
-  ...TTS_TABLE_NAMES,
-  ...LIVE_STUDIO_TABLE_NAMES,
-]
-
-const PLUGIN_MIGRATION_SUITES: ReadonlyArray<{
-  readonly shortName: string
-  readonly tableNames: readonly string[]
-  readonly migrations: readonly PluginMigrationDefinition[]
-  readonly buildDdl: (dialect: DbDialect) => readonly string[]
-}> = [
-  {
-    shortName: BILILIVE_PLUGIN_SHORT_NAME,
-    tableNames: BILILIVE_TABLE_NAMES,
-    migrations: BILILIVE_MIGRATIONS,
-    buildDdl: buildBililiveDdlStatements,
-  },
-  {
-    shortName: JUKEBOX_PLUGIN_SHORT_NAME,
-    tableNames: JUKEBOX_TABLE_NAMES,
-    migrations: JUKEBOX_MIGRATIONS,
-    buildDdl: buildJukeboxDdlStatements,
-  },
-  {
-    shortName: TTS_PLUGIN_SHORT_NAME,
-    tableNames: TTS_TABLE_NAMES,
-    migrations: TTS_MIGRATIONS,
-    buildDdl: buildTtsDdlStatements,
-  },
-  {
-    shortName: LIVE_STUDIO_PLUGIN_SHORT_NAME,
-    tableNames: LIVE_STUDIO_TABLE_NAMES,
-    migrations: LIVE_STUDIO_MIGRATIONS,
-    buildDdl: buildLiveStudioDdlStatements,
-  },
-]
 
 const WRITER_DOMAIN_BY_TABLE: Readonly<Record<string, string>> = {
   schema_migrations: 'database',
@@ -177,26 +86,13 @@ const WRITER_DOMAIN_BY_TABLE: Readonly<Record<string, string>> = {
   agent_events: 'agent',
   agent_approvals: 'agent',
   agent_memories: 'agent',
-  bililive__sessions: 'plugin:bililive',
-  bililive__viewer_stats: 'plugin:bililive',
-  bililive__event_log: 'plugin:bililive',
-  jukebox__queue: 'plugin:jukebox',
-  jukebox__playlists: 'plugin:jukebox',
-  jukebox__playlist_items: 'plugin:jukebox',
-  jukebox__play_history: 'plugin:jukebox',
-  jukebox__blocks: 'plugin:jukebox',
-  tts__channels: 'plugin:tts',
-  live_studio__instant_rules: 'plugin:live_studio',
-  live_studio__overlay_tokens: 'plugin:live_studio',
 }
 
 const EXPECTED_INTRA_DOMAIN_FKS: readonly string[] = [
   'agent_approvals->agent_sessions',
   'agent_events->agent_sessions',
   'agent_sessions->agent_sessions',
-  'bililive__event_log->bililive__sessions',
   'identities->users',
-  'jukebox__playlist_items->jukebox__playlists',
 ]
 
 const BIGINT_COLUMN_NAMES = new Set<string>([
@@ -513,12 +409,9 @@ async function createLivePostgresBackend(pgUrl: string): Promise<ContractBackend
   return backend
 }
 
-async function migrateAll23Tables(backend: ContractBackend): Promise<void> {
-  for (const suite of PLUGIN_MIGRATION_SUITES) {
-    backend.runner.registerPluginMigrations(suite.shortName, suite.migrations)
-  }
+async function migrateAll12CoreTables(backend: ContractBackend): Promise<void> {
   const firstRunReports = await backend.runner.migrateToLatest()
-  expect(firstRunReports).toHaveLength(EXPECTED_TOTAL_MIGRATION_SCOPES)
+  expect(firstRunReports).toHaveLength(1)
   expect(firstRunReports[0]?.scope).toBe(CORE_MIGRATION_SCOPE)
   expect(firstRunReports[0]?.applied).toEqual(['0001_init_core'])
 
@@ -528,8 +421,8 @@ async function migrateAll23Tables(backend: ContractBackend): Promise<void> {
   }
 
   const tableNames = await backend.listTableNames()
-  expect(tableNames).toHaveLength(EXPECTED_TOTAL_TABLE_COUNT)
-  expect(tableNames).toEqual([...ALL_23_TABLE_NAMES].sort())
+  expect(tableNames).toHaveLength(EXPECTED_CORE_TABLE_COUNT)
+  expect(tableNames).toEqual([...CORE_TABLE_NAMES].sort())
 
   const secondRunReports = await backend.runner.migrateToLatest()
   expect(secondRunReports.every((report) => report.applied.length === 0)).toBe(true)
@@ -831,276 +724,32 @@ async function verifyInt8AndJsonbRoundTrip(backend: ContractBackend): Promise<vo
   expect(eventRow.created_at).toBe(FIXED_TIMESTAMP_MS)
 }
 
-async function seedBililiveSession(backend: ContractBackend): Promise<void> {
-  await asBililiveDb(backend.kysely)
-    .insertInto('bililive__sessions')
-    .values({
-      id: 'live-sess-1',
-      room_id: '21452505',
-      started_at: FIXED_TIMESTAMP_MS,
-      ended_at: null,
-      title: 'PG 16 Contract Stream',
-      area_name: 'VTuber',
-      first_event_at: FIXED_TIMESTAMP_MS,
-      last_event_at: FIXED_TIMESTAMP_MS,
-      peak_online: SAMPLE_PEAK_ONLINE,
-      stats_json: encodeJsonbParameter({ danmaku: SAMPLE_DANMAKU_COUNT }),
-      close_reason: BililiveCloseReason.MANUAL,
-    })
-    .execute()
-}
-
-async function seedBililiveSessionAndViewer(backend: ContractBackend): Promise<number> {
-  await seedBililiveSession(backend)
-  const bililiveDb = asBililiveDb(backend.kysely)
-  await bililiveDb
-    .insertInto('bililive__viewer_stats')
-    .values({
-      room_id: '21452505',
-      user_id: 'cas-user-1',
-      last_name: 'ViewerOne',
-      avatar_url: null,
-      is_anchor: 0,
-      is_admin: 0,
-      guard_level: 0,
-      top_guard_level: 0,
-      medal_name: null,
-      medal_level: null,
-      medal_wearing: 0,
-      first_seen_at: FIXED_TIMESTAMP_MS,
-      last_seen_at: FIXED_TIMESTAMP_MS,
-      follow_at: null,
-      danmaku_count: 1,
-      gift_count: 1,
-      gift_total_fen: SAMPLE_PRICE_FEN,
-      sc_count: 0,
-      sc_total_fen: 0,
-      guard_count: 0,
-      guard_total_fen: 0,
-      like_count: 0,
-      share_count: 0,
-      enter_count: 1,
-      flag: 'normal',
-      note: '',
-      updated_at: FIXED_TIMESTAMP_MS,
-    })
-    .execute()
-
-  const viewerRow = await bililiveDb
-    .selectFrom('bililive__viewer_stats')
-    .select(['no', 'gift_total_fen'])
-    .where('room_id', '=', '21452505')
-    .where('user_id', '=', 'cas-user-1')
-    .executeTakeFirstOrThrow()
-  expect(viewerRow.no).toBeGreaterThanOrEqual(1)
-  expect(viewerRow.gift_total_fen).toBe(SAMPLE_PRICE_FEN)
-  return viewerRow.no
-}
-
-async function verifyBililiveTablesRoundTrip(backend: ContractBackend): Promise<number> {
-  const viewerNo = await seedBililiveSessionAndViewer(backend)
-  const bililiveDb = asBililiveDb(backend.kysely)
-  const insertEventOnce = () =>
-    bililiveDb
-      .insertInto('bililive__event_log')
+async function verifyChannelsOnConflictIdempotency(backend: ContractBackend): Promise<void> {
+  const insertChannelOnce = () =>
+    backend.kysely
+      .insertInto('channels')
       .values({
-        id: 'evt-1',
-        room_id: '21452505',
-        session_id: 'live-sess-1',
-        event_type: 'danmaku',
-        dedupe_key: 'dedupe-1',
-        user_id: 'cas-user-1',
-        viewer_no: viewerNo,
-        user_name: 'ViewerOne',
-        is_admin: 0,
-        is_anchor: 0,
-        guard_level: 0,
-        medal_wearing: 0,
-        content_text: 'hello pg16',
-        price_fen: 0,
-        payload_json: encodeJsonbParameter({ text: 'hello pg16' }),
-        ts: FIXED_TIMESTAMP_MS,
+        platform: 'mock',
+        channel_id: 'ch-conflict-idempotent',
+        routing_mode: ChannelRoutingMode.SHARED,
+        flags: 0,
+        updated_at: FIXED_TIMESTAMP_MS,
       })
       .onConflict((oc) => oc.doNothing())
       .executeTakeFirst()
 
-  expect(Number((await insertEventOnce()).numInsertedOrUpdatedRows ?? 0)).toBe(1)
-  expect(Number((await insertEventOnce()).numInsertedOrUpdatedRows ?? 0)).toBe(0)
-  return viewerNo
+  expect(Number((await insertChannelOnce()).numInsertedOrUpdatedRows ?? 0)).toBe(1)
+  expect(Number((await insertChannelOnce()).numInsertedOrUpdatedRows ?? 0)).toBe(0)
 }
 
-async function verifyJukeboxPlaylistTables(backend: ContractBackend): Promise<void> {
-  const jukeboxDb = asJukeboxDb(backend.kysely)
-  await jukeboxDb
-    .insertInto('jukebox__playlists')
-    .values({
-      id: 'pl-1',
-      name: 'Idle Loop',
-      kind: JukeboxPlaylistKind.IDLE,
-      enabled: 1,
-      loop_mode: JukeboxPlaylistLoopMode.CYCLE,
-      sort_order: 0,
-      source: 'local',
-      ref: 'default',
-      item_count: 1,
-      last_resolved_at: FIXED_TIMESTAMP_MS,
-      created_at: FIXED_TIMESTAMP_MS,
-      updated_at: FIXED_TIMESTAMP_MS,
-    })
-    .execute()
-  await jukeboxDb
-    .insertInto('jukebox__playlist_items')
-    .values({
-      id: 'pli-1',
-      playlist_id: 'pl-1',
-      position: 0,
-      source: MusicSourceKind.LOCAL,
-      song_id: 'track-1',
-      title: 'Starlight',
-      artist: 'Elysia',
-      album: 'OST',
-      duration_ms: SAMPLE_DURATION_MS,
-      cover_url: '',
-      added_at: FIXED_TIMESTAMP_MS,
-    })
-    .execute()
-}
-
-async function verifyJukeboxQueueAndBlocks(
-  backend: ContractBackend,
-  viewerNo: number,
-): Promise<void> {
-  const jukeboxDb = asJukeboxDb(backend.kysely)
-  await jukeboxDb
-    .insertInto('jukebox__queue')
-    .values({
-      id: 'q-1',
-      position: 0,
-      priority: SAMPLE_PRIORITY,
-      source: MusicSourceKind.LOCAL,
-      song_id: 'track-1',
-      title: 'Starlight',
-      artist: 'Elysia',
-      album: 'OST',
-      duration_ms: SAMPLE_DURATION_MS,
-      cover_url: '',
-      user_id: 'cas-user-1',
-      viewer_no: viewerNo,
-      user_name: 'ViewerOne',
-      requested_at: FIXED_TIMESTAMP_MS,
-      is_idle: 0,
-      state: JukeboxQueueItemState.PENDING,
-    })
-    .execute()
-  await jukeboxDb
-    .insertInto('jukebox__blocks')
-    .values({
-      id: 'blk-1',
-      source: 'local',
-      song_id: 'blocked-track',
-      pattern: '',
-      target: JukeboxBlockTarget.SONG,
-      match_mode: JukeboxBlockMatchMode.EXACT,
-      enabled: 1,
-      reason: 'contract-test',
-      created_by: 'admin',
-      created_at: FIXED_TIMESTAMP_MS,
-      updated_at: FIXED_TIMESTAMP_MS,
-    })
-    .execute()
-}
-
-async function verifyJukeboxPlayHistory(backend: ContractBackend, viewerNo: number): Promise<void> {
-  await asJukeboxDb(backend.kysely)
-    .insertInto('jukebox__play_history')
-    .values({
-      id: 'hist-1',
-      queue_item_id: 'q-1',
-      live_session_id: 'live-sess-1',
-      source: MusicSourceKind.LOCAL,
-      song_id: 'track-1',
-      title: 'Starlight',
-      artist: 'Elysia',
-      album: 'OST',
-      duration_ms: SAMPLE_DURATION_MS,
-      cover_url: '',
-      user_id: 'cas-user-1',
-      viewer_no: viewerNo,
-      user_name: 'ViewerOne',
-      is_idle: 0,
-      requested_at: FIXED_TIMESTAMP_MS,
-      started_at: FIXED_TIMESTAMP_MS,
-      ended_at: FIXED_TIMESTAMP_MS + SAMPLE_DURATION_MS,
-      played_ms: SAMPLE_DURATION_MS,
-      status: JukeboxPlayStatus.COMPLETED,
-      reason: '',
-    })
-    .execute()
-}
-
-async function verifyTtsAndLiveStudioTables(backend: ContractBackend): Promise<void> {
-  const ttsDb = asTtsDb(backend.kysely)
-  await ttsDb
-    .insertInto('tts__channels')
-    .values({
-      id: 'tts-1',
-      name: 'Main Voice',
-      kind: TtsChannelKind.OPENAI_SPEECH,
-      endpoint: 'https://api.openai.com/v1/audio/speech',
-      format: TtsAudioFormat.WAV,
-      enabled: 1,
-      config_json: encodeJsonbParameter({ apiKey: TTS_SECRET_PLACEHOLDER }),
-      revision: 1,
-      created_at: FIXED_TIMESTAMP_MS,
-      updated_at: FIXED_TIMESTAMP_MS,
-    })
-    .execute()
-
-  const studioDb = asLiveStudioDb(backend.kysely)
-  await studioDb
-    .insertInto('live_studio__instant_rules')
-    .values({
-      id: 'ir-1',
-      name: 'Gift Thanks',
-      enabled: 1,
-      priority: SAMPLE_PRIORITY,
-      event_type: InstantRuleEventType.GIFT,
-      match_json: encodeJsonbParameter({ minPriceFen: SAMPLE_PRICE_FEN }),
-      actions_json: encodeJsonbParameter({ danmakuTemplate: 'Thank you!' }),
-      global_cooldown_ms: 0,
-      user_cooldown_ms: 0,
-      created_at: FIXED_TIMESTAMP_MS,
-      updated_at: FIXED_TIMESTAMP_MS,
-    })
-    .execute()
-  await studioDb
-    .insertInto('live_studio__overlay_tokens')
-    .values({
-      id: 'otk-id-1',
-      label: 'OBS Main',
-      token_hash: 'f'.repeat(SHA256_HEX_LENGTH),
-      views_json: encodeJsonbParameter(['danmaku', 'subtitle']),
-      style_json: encodeJsonbParameter({ fontSize: SAMPLE_OVERLAY_FONT_SIZE }),
-      revoked: 0,
-      expires_at: null,
-      last_used_at: null,
-      created_at: FIXED_TIMESTAMP_MS,
-    })
-    .execute()
-}
-
-async function runFull23TableContractSuite(backend: ContractBackend): Promise<void> {
-  await migrateAll23Tables(backend)
+async function runFull12TableCoreContractSuite(backend: ContractBackend): Promise<void> {
+  await migrateAll12CoreTables(backend)
   await verifyTamperAndPluginGuardrails(backend)
   await verifyBitwiseFlagsContract(backend)
+  await verifyChannelsOnConflictIdempotency(backend)
   await verifyApprovalCasContract(backend)
   await verifyScheduledJobCasContract(backend)
   await verifyInt8AndJsonbRoundTrip(backend)
-  const viewerNo = await verifyBililiveTablesRoundTrip(backend)
-  await verifyJukeboxPlaylistTables(backend)
-  await verifyJukeboxQueueAndBlocks(backend, viewerNo)
-  await verifyJukeboxPlayHistory(backend, viewerNo)
-  await verifyTtsAndLiveStudioTables(backend)
 }
 
 async function verifyPgInt8WireOverflowRejects(): Promise<void> {
@@ -1139,42 +788,27 @@ async function verifyPgInt8WireOverflowRejects(): Promise<void> {
   expect((overflowError as ElysiaError).code).toBe(PostgresErrorCode.INT8_OUT_OF_SAFE_RANGE)
 }
 
-describe('23-Table Dual-DB Schema DDL & Cross-Domain FK Invariants', () => {
-  it('verifies all 12 core + 11 plugin tables generate valid PG 16 DDL with zero SQLite-only leaks', () => {
+describe('12-Table Core Dual-DB Schema DDL & Cross-Domain FK Invariants', () => {
+  it('verifies all 12 core tables generate valid PG 16 DDL with zero SQLite-only leaks', () => {
     expect(CORE_TABLE_NAMES).toHaveLength(EXPECTED_CORE_TABLE_COUNT)
-    const pluginTableCount = PLUGIN_MIGRATION_SUITES.reduce(
-      (sum, suite) => sum + suite.tableNames.length,
-      0,
-    )
-    expect(pluginTableCount).toBe(EXPECTED_PLUGIN_TABLE_COUNT)
-    expect(new Set(ALL_23_TABLE_NAMES).size).toBe(EXPECTED_TOTAL_TABLE_COUNT)
 
     const allPgDdl: string[] = [...buildCoreDdlStatements(DbDialect.POSTGRES)]
-    for (const suite of PLUGIN_MIGRATION_SUITES) {
-      allPgDdl.push(...suite.buildDdl(DbDialect.POSTGRES))
-    }
-
     for (const statement of allPgDdl) {
       expect(() => assertPostgresCompatibleSql(statement)).not.toThrow()
     }
 
     const joinedPgDdl = allPgDdl.join('\n')
-    expect(joinedPgDdl).toContain('BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY')
     expect(joinedPgDdl).toContain('JSONB')
     expect(joinedPgDdl).toContain('::jsonb')
     expect(joinedPgDdl).toContain('DOUBLE PRECISION')
-    expect(joinedPgDdl).toContain('SMALLINT')
+    expect(joinedPgDdl).toContain('BIGINT')
     expect(joinedPgDdl).not.toMatch(/\bAUTOINCREMENT\b/i)
     expect(joinedPgDdl).not.toMatch(/\bINSERT\s+OR\s+IGNORE\b/i)
   })
 
-  it('proves zero cross-writer-domain physical foreign keys across all 23 tables in both dialects', () => {
+  it('proves zero cross-writer-domain physical foreign keys across all 12 core tables in both dialects', () => {
     for (const dialect of [DbDialect.SQLITE, DbDialect.POSTGRES]) {
       const statements: string[] = [...buildCoreDdlStatements(dialect)]
-      for (const suite of PLUGIN_MIGRATION_SUITES) {
-        statements.push(...suite.buildDdl(dialect))
-      }
-
       const foreignKeys = extractForeignKeysFromDdl(statements)
       expect(foreignKeys).toEqual(EXPECTED_INTRA_DOMAIN_FKS)
 
@@ -1191,14 +825,14 @@ describe('23-Table Dual-DB Schema DDL & Cross-Domain FK Invariants', () => {
 })
 
 describe('Dual-Database Execution Contract (SQLite + PostgreSQL 16)', () => {
-  it('runs the full 23-table migration, CAS, bitwise, and INT8/JSONB suite on SQLite', async () => {
+  it('runs the full 12-table core migration, CAS, bitwise, and INT8/JSONB suite on SQLite', async () => {
     const backend = createSqliteBackend()
-    await runFull23TableContractSuite(backend)
+    await runFull12TableCoreContractSuite(backend)
   })
 
-  it('runs the full 23-table migration, CAS, bitwise, and INT8/JSONB suite on PostgreSQL 16 simulator', async () => {
+  it('runs the full 12-table core migration, CAS, bitwise, and INT8/JSONB suite on PostgreSQL 16 simulator', async () => {
     const backend = createSimulatedPostgresBackend()
-    await runFull23TableContractSuite(backend)
+    await runFull12TableCoreContractSuite(backend)
 
     expect(backend.recordedPgSql.some((stmt) => stmt.includes('$1'))).toBe(true)
     expect(backend.recordedPgSql.some((stmt) => /ON CONFLICT/i.test(stmt))).toBe(true)
@@ -1212,10 +846,10 @@ describe('Dual-Database Execution Contract (SQLite + PostgreSQL 16)', () => {
   const runLivePgTest = livePgUrl && livePgUrl.length > 0 ? it : it.skip
 
   runLivePgTest(
-    'runs the exact same 23-table contract suite directly against live PostgreSQL 16 (ELYSIA_TEST_PG_URL)',
+    'runs the exact same 12-table core contract suite directly against live PostgreSQL 16 (ELYSIA_TEST_PG_URL)',
     async () => {
       const backend = await createLivePostgresBackend(livePgUrl as string)
-      await runFull23TableContractSuite(backend)
+      await runFull12TableCoreContractSuite(backend)
     },
   )
 })

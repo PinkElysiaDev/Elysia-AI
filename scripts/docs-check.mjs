@@ -86,8 +86,10 @@ const CONTEXT_METHODS = new Set([
   'dispose',
 ])
 
-/** 官方 L6 扩展插件公开服务键（与 15 核心业务服务严格分账，详见 docs/60-vtuber-plugins/） */
+/** 官方 L6 扩展插件公开服务键（与 15 核心业务服务严格分账，分布在 Elysia-Plugins / Elysia-Vtuber） */
 const OFFICIAL_PLUGIN_SERVICES = new Set([
+  'memory',
+  'mcp',
   'bililive',
   'audio',
   'live2d',
@@ -125,8 +127,7 @@ const FORBIDDEN_CTX_ALIASES = new Map([
   ['models', 'llm'],
   ['provider', 'llm'],
   ['providers', 'llm'],
-  ['memory', 'agent'],
-  ['memories', 'agent'],
+  ['memories', 'memory'],
   ['tool', 'agent'],
   ['tools', 'agent'],
   ['session', 'runtime'],
@@ -907,10 +908,11 @@ function appendServiceAndTableWarnings(state) {
     .filter(([, count]) => count === 0)
     .map(([table]) => table)
 
-  if (unreferencedServices.length > 0) {
+  const hasCoreModulesDir = fs.existsSync(path.join(DOCS_DIR, '40-modules'))
+  if (hasCoreModulesDir && unreferencedServices.length > 0) {
     state.warnings.push(`以下权威业务服务尚未在文档中出现引用：${unreferencedServices.join(', ')}`)
   }
-  if (unreferencedTables.length > 0) {
+  if (hasCoreModulesDir && unreferencedTables.length > 0) {
     state.warnings.push(`以下权威数据库表尚未在文档中出现引用：${unreferencedTables.join(', ')}`)
   }
 

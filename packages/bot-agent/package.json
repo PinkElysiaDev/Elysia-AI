@@ -24,10 +24,10 @@
     "fixedExtension": false
   },
   "dependencies": {
-    "@elysia-ai/agent": "workspace:*",
-    "@elysia-ai/kernel": "workspace:*",
-    "@elysia-ai/protocol": "workspace:*",
-    "@elysia-ai/runtime": "workspace:*",
+    "@elysia-ai/agent": "file:../agent",
+    "@elysia-ai/kernel": "file:../kernel",
+    "@elysia-ai/protocol": "file:../protocol",
+    "@elysia-ai/runtime": "file:../runtime",
     "zod": "^4.6.7"
   },
   "license": "MIT"

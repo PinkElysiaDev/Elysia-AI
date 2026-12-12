@@ -278,7 +278,7 @@ Elysia-AI/
 | **应用 (1/2)** | `apps/cli` | `@elysia-ai/cli` | L6 | 全仓唯一可执行入口（`elysia` 命令）与双进程轻量守护进程，编排 P0→P4 冷启动、退出码 51 重启与全套运维子命令 |
 | **应用 (2/2)** | `apps/starter` | `@elysia-ai/starter` | L6 | 开箱即用零代码模板工程，内置带注释 `elysia.config.json` 与示例 `skills/`，快速启动完整 Bot+Agent |
 
-> **垂直套件说明**：B 站直播 Vtuber 官方插件套件（上述 6 个 L6 插件 + `native/audio-executor` 1 个无状态 C++20 原生音频执行器，Live2D 采用跨平台 WebGL2 渲染）全部通过 `<plugin>__<table>` 独立迁移（共 11 张插件表）与 `ctx.webui` 扩展挂载，零侵入 L0–L5 核心包，详见 [60-vtuber-suite-overview.md](../60-vtuber-plugins/60-vtuber-suite-overview.md)。
+> **垂直套件说明**：B 站直播 Vtuber 官方插件套件（上述 6 个 L6 插件 + `native/audio-executor` 1 个无状态 C++20 原生音频执行器，Live2D 采用跨平台 WebGL2 渲染）全部通过 `<plugin>__<table>` 独立迁移（共 11 张插件表）与 `ctx.webui` 扩展挂载，零侵入 L0–L5 核心包，详见 60-vtuber-suite-overview.md (`Elysia-Vtuber/docs/60-vtuber-plugins/60-vtuber-suite-overview.md`)。
 
 ---
 

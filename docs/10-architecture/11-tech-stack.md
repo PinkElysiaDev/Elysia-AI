@@ -273,7 +273,7 @@ Elysia-AI 需要一套经过生产级验证的插件生命周期与依赖注入�
 
 ## 9. 可选原生音频执行器与 Live2D WebGL2 技术栈（仅直播套件使用）
 
-> **零负担前提**：普通 IM Bot / Agent 用户（仅运行 L0–L5 核心与常规协议/LLM 插件）**完全不需要 C++ 编译器、图形 SDK 或原生二进制，零编译、零安装负担**。本节技术栈仅在按需启用 [B 站直播 Vtuber 套件](../60-vtuber-plugins/60-vtuber-suite-overview.md) 中的本地音频播放（[62-plugin-audio.md](../60-vtuber-plugins/62-plugin-audio.md)）或跨平台 WebGL2 Live2D 渲染（[63-plugin-live2d.md](../60-vtuber-plugins/63-plugin-live2d.md)）插件时介入。
+> **零负担前提**：普通 IM Bot / Agent 用户（仅运行 L0–L5 核心与常规协议/LLM 插件）**完全不需要 C++ 编译器、图形 SDK 或原生二进制，零编译、零安装负担**。本节技术栈仅在按需启用 B 站直播 Vtuber 套件 (`Elysia-Vtuber/docs/60-vtuber-plugins/60-vtuber-suite-overview.md`) 中的本地音频播放（62-plugin-audio.md (`Elysia-Vtuber/docs/60-vtuber-plugins/62-plugin-audio.md`)）或跨平台 WebGL2 Live2D 渲染（63-plugin-live2d.md (`Elysia-Vtuber/docs/60-vtuber-plugins/63-plugin-live2d.md`)）插件时介入。
 
 | 维度 | 选型与约束 | 核心职责与隔离边界 |
 |---|---|---|
@@ -293,4 +293,4 @@ Elysia-AI 需要一套经过生产级验证的插件生命周期与依赖注入�
 - 配置、JSONC 与密钥管理规范：[22-config-and-secrets.md](../20-conventions/22-config-and-secrets.md)
 - 数据库表结构与迁移策略：[30-database-schema.md](../30-data/30-database-schema.md)、[31-storage-and-migrations.md](../30-data/31-storage-and-migrations.md)
 - 测试策略与风险路线图：[50-testing-and-quality.md](../50-engineering/50-testing-and-quality.md)、[51-roadmap-and-risks.md](../50-engineering/51-roadmap-and-risks.md)
-- B 站直播 Vtuber 官方插件套件总览：[60-vtuber-suite-overview.md](../60-vtuber-plugins/60-vtuber-suite-overview.md)
+- B 站直播 Vtuber 官方插件套件总览：60-vtuber-suite-overview.md (`Elysia-Vtuber/docs/60-vtuber-plugins/60-vtuber-suite-overview.md`)

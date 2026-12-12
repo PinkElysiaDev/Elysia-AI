@@ -24,7 +24,7 @@
     "fixedExtension": false
   },
   "dependencies": {
-    "@elysia-ai/kernel": "workspace:*",
+    "@elysia-ai/kernel": "file:../kernel",
     "ws": "^8.23.1",
     "zod": "^4.6.7"
   },

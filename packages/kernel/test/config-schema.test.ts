@@ -21,8 +21,25 @@ const execFileAsync = promisify(execFile)
 const TEST_DIR = path.dirname(fileURLToPath(import.meta.url))
 const KERNEL_DIR = path.resolve(TEST_DIR, '..')
 const REPO_ROOT = path.resolve(KERNEL_DIR, '..', '..')
-const STARTER_CONFIG_PATH = path.join(REPO_ROOT, 'apps', 'starter', 'elysia.config.json')
 const GENERATE_SCHEMA_SCRIPT_PATH = path.join(KERNEL_DIR, 'scripts', 'generate-schema.mjs')
+const INLINE_STARTER_JSONC = `{
+  // Starter configuration fixture with comments and minimal sections
+  "schemaVersion": 1,
+  "runtime": {
+    "prefixes": ["/"],
+    "defaultLocale": "zh-CN"
+  },
+  "database": {
+    "dialect": "sqlite",
+    "url": "file:./data/elysia.db"
+  },
+  "webui": {
+    "enabled": true,
+    "host": "127.0.0.1",
+    "port": 5140
+  },
+  "entries": []
+}`
 const SCHEMA_ARTIFACT_PATH = path.join(KERNEL_DIR, 'schemas', 'elysia.config.schema.json')
 const NODE_MODULES_SCHEMA_PATH = path.join(
   REPO_ROOT,
@@ -293,9 +310,8 @@ const FULL_DOCUMENTED_EXTENDED_CONFIG = {
 }
 
 describe('root config schema backward compatibility and prefault hydration', () => {
-  it('parses minimal {} and apps/starter/elysia.config.json with full prefault defaults', async () => {
-    const starterJsonc = await readFile(STARTER_CONFIG_PATH, 'utf8')
-    const starter = parseConfigOrThrow(starterJsonc, { filePath: STARTER_CONFIG_PATH })
+  it('parses minimal {} and starter JSONC config with full prefault defaults', () => {
+    const starter = parseConfigOrThrow(INLINE_STARTER_JSONC, { filePath: 'elysia.config.json' })
 
     expect(starter.schemaVersion).toBe(1)
     expect(starter.runtime.maxSelfEchoHops).toBe(EXPECTED_DEFAULT_ECHO_HOPS)

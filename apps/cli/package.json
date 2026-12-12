@@ -26,14 +26,14 @@
     "fixedExtension": false
   },
   "dependencies": {
-    "@elysia-ai/agent": "workspace:*",
-    "@elysia-ai/bot-agent": "workspace:*",
-    "@elysia-ai/database": "workspace:*",
-    "@elysia-ai/kernel": "workspace:*",
-    "@elysia-ai/protocol": "workspace:*",
-    "@elysia-ai/runtime": "workspace:*",
-    "@elysia-ai/webui": "workspace:*",
-    "@elysia-ai/webui-client": "workspace:*"
+    "@elysia-ai/agent": "file:../../packages/agent",
+    "@elysia-ai/bot-agent": "file:../../packages/bot-agent",
+    "@elysia-ai/database": "file:../../packages/database",
+    "@elysia-ai/kernel": "file:../../packages/kernel",
+    "@elysia-ai/protocol": "file:../../packages/protocol",
+    "@elysia-ai/runtime": "file:../../packages/runtime",
+    "@elysia-ai/webui": "file:../../packages/webui",
+    "@elysia-ai/webui-client": "file:../../packages/webui-client"
   },
   "license": "MIT"
 }

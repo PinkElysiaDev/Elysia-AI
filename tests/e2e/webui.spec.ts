@@ -1,5 +1,3 @@
-import fs from 'node:fs/promises'
-import path from 'node:path'
 import {
   ContentBlockType,
   FinishReason,
@@ -8,14 +6,7 @@ import {
   ToolRiskLevel,
 } from '@elysia-ai/agent'
 import { startWorkerBootstrap, type WorkerRuntimeHandle } from '@elysia-ai/cli'
-import { LogLevel, RootChildGroup } from '@elysia-ai/kernel'
-import {
-  createLiveStudioServiceClass,
-  type LiveStudioService,
-  OverlayViewKind,
-} from '@elysia-ai/plugin-live-studio'
-import { createLive2dPlugin, type Live2dService } from '@elysia-ai/plugin-live2d'
-import { createMemoryPlugin } from '@elysia-ai/plugin-memory'
+import { LogLevel } from '@elysia-ai/kernel'
 import { createTempWorkspace, type TempWorkspace } from '@elysia-ai/test-utils'
 import { expect, type Page, test, type WebSocketRoute } from '@playwright/test'
 import { z } from 'zod'
@@ -410,168 +401,12 @@ test.describe('WebUI Studio Playwright E2E (E2E-01 ~ E2E-03)', () => {
     await expect(page.getByText('部署 v2.4.0 已通过审批并完成！')).toBeVisible()
   })
 
-  test('E2E-05: performs full 4-dimension MemoryPage CRUD, privacy filtering, and reload persistence', async ({
+  test('E2E-04B: hides MemoryPage navigation cleanly when @elysia-ai/plugin-memory is not mounted in Core', async ({
     page,
   }) => {
     server = await startLiveWebuiServer()
-    await server.runtime.kernel.mountRootChild(RootChildGroup.BUSINESS, createMemoryPlugin())
     await signInWorkbench(page, server.baseUrl)
-    await page.getByRole('button', { name: '记忆浏览器' }).click()
-
-    // Create a private user-scoped preference memory
-    await page.getByTestId('memory-create-button').click()
-    const editorDialog = page.getByTestId('memory-editor-dialog')
-    await expect(editorDialog).toBeVisible()
-    await editorDialog.getByLabel('记忆维度', { exact: true }).selectOption('user')
-    await editorDialog.getByLabel('记忆命名空间 ID', { exact: true }).fill('u-e2e-42')
-    await editorDialog.getByLabel('记忆分类', { exact: true }).selectOption('preference')
-    await editorDialog.getByLabel('记忆可见性', { exact: true }).selectOption('private')
-    await editorDialog.getByLabel('记忆标题', { exact: true }).fill('喜欢抹茶拿铁')
-    await editorDialog.getByLabel('记忆正文', { exact: true }).fill('用户偏好无糖冰抹茶拿铁')
-    await editorDialog.getByTestId('memory-save-button').click()
-
-    await expect(page.getByText('喜欢抹茶拿铁')).toBeVisible()
-    await expect(page.getByText('user:u-e2e-42')).toBeVisible()
-
-    // Privacy filter hides and restores private memory accurately
-    await page.getByLabel('包含私密记忆').uncheck()
-    await expect(page.getByText('喜欢抹茶拿铁')).toHaveCount(0)
-    await page.getByLabel('包含私密记忆').check()
-    await expect(page.getByText('喜欢抹茶拿铁')).toBeVisible()
-
-    // Edit memory title and verify persistence across reload + tab filter
-    await page.getByLabel('编辑记忆 喜欢抹茶拿铁').click()
-    await page.getByLabel('记忆标题').fill('喜欢宇治抹茶')
-    await page.getByTestId('memory-save-button').click()
-    await expect(page.getByText('喜欢宇治抹茶')).toBeVisible()
-
-    await page.reload({ waitUntil: 'domcontentloaded' })
-    await expect(page.getByTestId('ws-status-indicator')).toContainText('connected')
-    await page.getByRole('button', { name: '记忆浏览器' }).click()
-    await page.getByRole('tab', { name: '用户 (user)' }).click()
-    await expect(page.getByText('喜欢宇治抹茶')).toBeVisible()
-
-    // Delete memory via ConfirmDialog and confirm empty state
-    await page.getByLabel('删除记忆 喜欢宇治抹茶').click()
-    await page.getByRole('button', { name: '确认删除' }).click()
-    await expect(page.getByText('喜欢宇治抹茶')).toHaveCount(0)
-  })
-
-  test('E2E-06: renders OBS /overlay/live2d WebGL canvas and streams live lip-sync and subtitles over WS', async ({
-    page,
-  }) => {
-    server = await startLiveWebuiServer()
-    const kernel = server.runtime.kernel
-    await kernel.mountRootChild(
-      RootChildGroup.BUSINESS,
-      createLive2dPlugin({ rootDir: server.workspace.rootDir }),
-      { standaloneEnabled: false, token: 'e2e-live2d-internal-token' },
-    )
-    await kernel.mountRootChild(
-      RootChildGroup.BUSINESS,
-      createLiveStudioServiceClass({ danmakuPacingMs: 0 }),
-    )
-
-    const live2d = kernel.root.get('live2d', true) as Live2dService
-    const liveStudio = kernel.root.get('liveStudio', true) as LiveStudioService
-    const issued = await liveStudio.issueOverlayToken({
-      label: 'E2E OBS Live2D Overlay',
-      views: [OverlayViewKind.LIVE2D],
-    })
-
-    const pageErrors: string[] = []
-    page.on('pageerror', (err) => pageErrors.push(err.message))
-
-    await page.goto(
-      `${server.baseUrl}/overlay/live2d?token=${encodeURIComponent(issued.rawToken)}`,
-      {
-        waitUntil: 'domcontentloaded',
-      },
-    )
-
-    const canvas = page.locator('#live2d-canvas')
-    await expect(canvas).toBeVisible()
-    const box = await canvas.boundingBox()
-    expect(box?.width ?? 0).toBeGreaterThan(0)
-    expect(box?.height ?? 0).toBeGreaterThan(0)
-    await expect(page.locator('#backend-badge')).toHaveText('webgl-preview')
-
-    // Wait for overlay WebSocket to connect, then push live lip-sync + subtitle frames
-    await expect
-      .poll(() => liveStudio.getRuntimeStats().connectedOverlays, { timeout: 5_000 })
-      .toBeGreaterThanOrEqual(1)
-
-    // Seed a valid minimal texture model and assert the WebGL2 canvas actually paints non-transparent pixels.
-    const modelDir = path.join(server.workspace.rootDir, 'data', 'models', 'demo')
-    await fs.mkdir(modelDir, { recursive: true })
-    // Valid 1x1 opaque pink PNG (67 bytes)
-    const solidPng = Buffer.from(
-      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==',
-      'base64',
-    )
-    await fs.writeFile(path.join(modelDir, 'tex.png'), solidPng)
-    await fs.writeFile(path.join(modelDir, 'demo.moc3'), Buffer.from('MOC3\0\0\0\x04demo'))
-    await fs.writeFile(
-      path.join(modelDir, 'demo.model3.json'),
-      JSON.stringify({
-        Version: 3,
-        FileReferences: { Moc: 'demo.moc3', Textures: ['tex.png'] },
-      }),
-    )
-    await live2d.loadModel('demo/demo.model3.json')
-    expect(live2d.getWebglState().model.loaded).toBe(true)
-
-    await expect
-      .poll(
-        async () =>
-          page.evaluate(() => {
-            interface BrowserCanvasLike {
-              readonly width: number
-              readonly height: number
-              getContext(kind: string): {
-                readonly RGBA: number
-                readonly UNSIGNED_BYTE: number
-                readPixels(
-                  x: number,
-                  y: number,
-                  w: number,
-                  h: number,
-                  format: number,
-                  type: number,
-                  pixels: Uint8Array,
-                ): void
-              } | null
-            }
-            const doc = (
-              globalThis as unknown as {
-                readonly document?: { getElementById(id: string): BrowserCanvasLike | null }
-              }
-            ).document
-            const el = doc?.getElementById('live2d-canvas') ?? null
-            if (!el || el.width === 0 || el.height === 0) return 0
-            const gl = el.getContext('webgl2') ?? el.getContext('webgl')
-            if (!gl) return 0
-            const px = new Uint8Array(4)
-            gl.readPixels(
-              Math.floor(el.width / 2),
-              Math.floor(el.height / 2),
-              1,
-              1,
-              gl.RGBA,
-              gl.UNSIGNED_BYTE,
-              px,
-            )
-            return px[3] ?? 0
-          }),
-        { timeout: 5_000 },
-      )
-      .toBeGreaterThan(0)
-
-    live2d.sendLipSync(0.85)
-    await live2d.showDisplay({ text: 'Live2D WebGL 实时联调成功！', durationMs: 10_000 })
-
-    await expect(page.locator('#mouth-value')).toHaveText('85%')
-    await expect(page.locator('#subtitle')).toHaveText('Live2D WebGL 实时联调成功！')
-    expect(pageErrors).toEqual([])
+    await expect(page.getByRole('button', { name: '对话与审批' })).toBeVisible()
+    await expect(page.getByRole('button', { name: '记忆浏览器' })).toHaveCount(0)
   })
 })

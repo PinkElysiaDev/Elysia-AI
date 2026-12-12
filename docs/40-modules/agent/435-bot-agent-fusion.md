@@ -96,7 +96,7 @@ flowchart LR
 
 #### 高密度/专用平台编排器接管机制（Delegated Mode · 双保险零双触发）
 
-常规 IM 群聊的“单用户短句防抖 + `@Bot` 唤醒”模式并不适用于弹幕每秒刷屏数十条的高密度直播间等专用场景；若同一入站消息同时被专用编排插件（如 [66-plugin-live-studio.md](../../60-vtuber-plugins/66-plugin-live-studio.md)）和常规 `ctx.fusion` 各自提交一次 `ctx.agent.submitTurn(...)`，就会造成**灾难性的双触发 LLM 回复与翻倍 Token 账单**。为此 `ctx.fusion` 确立**双保险接管契约**：
+常规 IM 群聊的“单用户短句防抖 + `@Bot` 唤醒”模式并不适用于弹幕每秒刷屏数十条的高密度直播间等专用场景；若同一入站消息同时被专用编排插件（如 66-plugin-live-studio.md (`Elysia-Vtuber/docs/60-vtuber-plugins/66-plugin-live-studio.md`)）和常规 `ctx.fusion` 各自提交一次 `ctx.agent.submitTurn(...)`，就会造成**灾难性的双触发 LLM 回复与翻倍 Token 账单**。为此 `ctx.fusion` 确立**双保险接管契约**：
 
 1. **第一道保险：洋葱管线前置槽位拦截（`MiddlewareOrder.FUSION - 10` = `490`）**：
    - `ctx.fusion` 固定挂载于 `MiddlewareOrder.FUSION (500)` 槽位；
@@ -429,5 +429,5 @@ await this.ctx.effect(async function* () {
 - 会话日志与记忆：[432 · 事件溯源会话日志、崩溃恢复、三级压缩与四维记忆](./432-session-log-and-memory.md)
 - 五闸工具与审批：[433 · 五闸工具管道、异步审批经纪与可选 OS 沙箱](./433-tools-security-and-sandbox.md)
 - 事件与管线约定：[21-events-and-pipeline.md](../../20-conventions/21-events-and-pipeline.md)
-- 直播专用编排插件：[66 · 直播间认知编排、OBS 叠加层与导播台插件](../../60-vtuber-plugins/66-plugin-live-studio.md)
+- 直播专用编排插件：66 · 直播间认知编排、OBS 叠加层与导播台插件 (`Elysia-Vtuber/docs/60-vtuber-plugins/66-plugin-live-studio.md`)
 - 总体系统架构：[10-system-architecture.md](../../10-architecture/10-system-architecture.md)

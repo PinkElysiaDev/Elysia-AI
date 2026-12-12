@@ -24,8 +24,8 @@
     "fixedExtension": false
   },
   "dependencies": {
-    "@elysia-ai/database": "workspace:*",
-    "@elysia-ai/kernel": "workspace:*",
+    "@elysia-ai/database": "file:../database",
+    "@elysia-ai/kernel": "file:../kernel",
     "zod": "^4.6.7"
   },
   "license": "MIT"

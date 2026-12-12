@@ -134,7 +134,7 @@ flowchart TB
 
 ### 3.4 统一视觉与交互语言：现代无卡片 Studio 美学
 
-`@elysia-ai/webui-client` 以及全部官方插件工作区（含 [B 站直播套件](../../60-vtuber-plugins/66-plugin-live-studio.md)）统一采用**摒弃传统堆叠卡片（Non-Card / Borderless Studio）**的现代精致交互语言：
+`@elysia-ai/webui-client` 以及全部官方插件工作区（含 B 站直播套件 (`Elysia-Vtuber/docs/60-vtuber-plugins/66-plugin-live-studio.md`)）统一采用**摒弃传统堆叠卡片（Non-Card / Borderless Studio）**的现代精致交互语言：
 
 - **全视口发丝线画布（Zero Card Nesting）**：废除粗重阴影与层层套娃的圆角卡片网格，改用通透的单一画布配合 `1px` 低对比度发丝线（Hairline Divider）与留白层级划分功能区，在高信息密度（实时日志、群规则、直播弹幕流）下依旧轻盈克制；
 - **有物理克制感的动效（`motion/react`）**：标签切换共享 `layoutId` 滑块、列表增删与侧滑 Inspector 抽屉使用阻尼弹簧过渡，尊重系统 `prefers-reduced-motion`；

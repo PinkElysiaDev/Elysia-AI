@@ -68,7 +68,7 @@ sequenceDiagram
      - `autoProvisionUser: false`：返回轻量未绑定 `Principal`（`userId: null, isBound: false, level: guestRank`），需先完成注册/绑定方可调用受限能力；
    - 昵称/头像变化时仅做低频节流异步刷新（同账号 1 小时最多更新 1 次快照，避免每次聊天都触发数据库写操作）。
 2. **非消息类平台事件统一原子建档（`resolveOrCreateAccount`）**：
-   - 面对非普通消息类平台事件（例如 B 站直播的礼物 `bililive/gift`、醒目留言 SC、上舰、进房，见 [61-adapter-bililive.md](../../60-vtuber-plugins/61-adapter-bililive.md)，或 Discord Reaction、好友/加群申请 `protocol/request`），由于上游并未构造 `InboundMessageEvent`，适配器或业务插件应统一调用 `ctx.identity.resolveOrCreateAccount(input)` 按 `(platform, platformUid)` 原子查找或惰性创建 `users` + `identities` 并返回 `UserRecord`；
+   - 面对非普通消息类平台事件（例如 B 站直播的礼物 `bililive/gift`、醒目留言 SC、上舰、进房，见 61-adapter-bililive.md (`Elysia-Vtuber/docs/60-vtuber-plugins/61-adapter-bililive.md`)，或 Discord Reaction、好友/加群申请 `protocol/request`），由于上游并未构造 `InboundMessageEvent`，适配器或业务插件应统一调用 `ctx.identity.resolveOrCreateAccount(input)` 按 `(platform, platformUid)` 原子查找或惰性创建 `users` + `identities` 并返回 `UserRecord`；
    - **完全复用同一套并发与幂等内核**：`resolveOrCreateAccount` 与 `resolvePrincipal` 底层共享同一把同键防并发单飞合并表（In-Flight Promise Coalescing）、`identities(platform, platform_uid)` 唯一约束幂等插入（`ON CONFLICT DO NOTHING` + 重查）、LRU 缓存及低频昵称/头像节流刷新机制；即使同一位观众在同一毫秒内同时触发进房、送礼与发弹幕，也严格只创建 **1 条 `users` + 1 条 `identities`**，零孤儿行、零唯一键冲突；
    - **单一写入属主铁律**：绝不允许任何平台适配器或 L6 插件绕过 `ctx.identity` 直接写入核心 `users` / `identities` 表（红线 6）。
 3. **`removeUser(userId)` 黄金删法（严格遵守单一写入属主红线）**：

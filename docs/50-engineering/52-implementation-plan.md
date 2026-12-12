@@ -2,7 +2,7 @@
 
 > **文档定位**：本文件是将设计蓝图转化为代码的**唯一施工总图**，面向 Swarm 多代理并行协作编写——直接规定 **7 条全局代码风格铁律**、**8 步分阶段实施拓扑（Step 0 → Step 7）**、每个并行工作单元的**精确文件所有权、公开导出契约、必写测试与止步门禁**。
 >
-> **权威前置**：[12-仓库结构与 6 条红线](../10-architecture/12-repo-and-file-structure.md) · [20-插件与 15 核心服务](../20-conventions/20-plugin-and-service-api.md) · [21-24 权威事件](../20-conventions/21-events-and-pipeline.md) · [23-错误日志与 TS 红线](../20-conventions/23-errors-logging-and-style.md) · [30-12 表 DDL](../30-data/30-database-schema.md) · [50-测试与 G1–G6 门禁](./50-testing-and-quality.md) · [51-路线图与风险](./51-roadmap-and-risks.md) · [60-B 站直播套件总览](../60-vtuber-plugins/60-vtuber-suite-overview.md)
+> **权威前置**：[12-仓库结构与 6 条红线](../10-architecture/12-repo-and-file-structure.md) · [20-插件与 15 核心服务](../20-conventions/20-plugin-and-service-api.md) · [21-24 权威事件](../20-conventions/21-events-and-pipeline.md) · [23-错误日志与 TS 红线](../20-conventions/23-errors-logging-and-style.md) · [30-12 表 DDL](../30-data/30-database-schema.md) · [50-测试与 G1–G6 门禁](./50-testing-and-quality.md) · [51-路线图与风险](./51-roadmap-and-risks.md) · 60-B 站直播套件总览 (`Elysia-Vtuber/docs/60-vtuber-plugins/60-vtuber-suite-overview.md`)
 
 ---
 
@@ -458,7 +458,7 @@ pnpm.cmd run test:e2e
 
 #### 轨道 4B [V1] · B 站直播协议与双总线音频插件（2 个 Worker 并行，零侵入核心）
 
-> **设计依据**：[61-B 站三模适配器](../60-vtuber-plugins/61-adapter-bililive.md)、[62-双总线音频插件](../60-vtuber-plugins/62-plugin-audio.md)。
+> **设计依据**：61-B 站三模适配器 (`Elysia-Vtuber/docs/60-vtuber-plugins/61-adapter-bililive.md`)、62-双总线音频插件 (`Elysia-Vtuber/docs/60-vtuber-plugins/62-plugin-audio.md`)。
 
 | Unit ID | 包与文件所有权 | 核心导出与实现契约 | 必写测试 |
 |---|---|---|---|
@@ -487,7 +487,7 @@ pnpm.cmd run build
 
 ### Step 5B [V2] · 独立点歌台与多通道语音播报（零 LLM 即可开播）
 
-> **设计依据**：[64-点歌台插件](../60-vtuber-plugins/64-plugin-jukebox.md)、[65-TTS 插件](../60-vtuber-plugins/65-plugin-tts.md)。**仅依赖 Step 4B + `audio-executor`，无需等待 M4/M5/M6**。
+> **设计依据**：64-点歌台插件 (`Elysia-Vtuber/docs/60-vtuber-plugins/64-plugin-jukebox.md`)、65-TTS 插件 (`Elysia-Vtuber/docs/60-vtuber-plugins/65-plugin-tts.md`)。**仅依赖 Step 4B + `audio-executor`，无需等待 M4/M5/M6**。
 
 | Unit ID | 包与文件所有权 | 核心导出与实现契约 | 必写测试 |
 |---|---|---|---|
@@ -503,7 +503,7 @@ pnpm.cmd run build
 
 ### Step 6 [V3] · 跨平台 WebGL2 Live2D 与 AI Vtuber 工作站合流
 
-> **设计依据**：[63-Live2D 插件](../60-vtuber-plugins/63-plugin-live2d.md)、[66-导播台与 OBS](../60-vtuber-plugins/66-plugin-live-studio.md)。**前置依赖：Step 4A [M4] + Step 5B [V2]**（Live2D 已全面迁移至浏览器 / OBS WebGL2 渲染，不再依赖 C++ 执行器）。
+> **设计依据**：63-Live2D 插件 (`Elysia-Vtuber/docs/60-vtuber-plugins/63-plugin-live2d.md`)、66-导播台与 OBS (`Elysia-Vtuber/docs/60-vtuber-plugins/66-plugin-live-studio.md`)。**前置依赖：Step 4A [M4] + Step 5B [V2]**（Live2D 已全面迁移至浏览器 / OBS WebGL2 渲染，不再依赖 C++ 执行器）。
 
 | Unit ID | 包与文件所有权 | 核心导出与实现契约 | 必写测试 |
 |---|---|---|---|

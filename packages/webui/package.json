@@ -32,7 +32,7 @@
     "fixedExtension": false
   },
   "dependencies": {
-    "@elysia-ai/kernel": "workspace:*",
+    "@elysia-ai/kernel": "file:../kernel",
     "@hono/node-server": "^1.19.19",
     "hono": "^4.13.24",
     "ws": "^8.23.1",

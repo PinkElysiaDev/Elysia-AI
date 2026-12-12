@@ -16,80 +16,32 @@ importers:
       '@biomejs/biome':
         specifier: ^2.6.10
         version: 2.6.10
-      '@elysia-ai/adapter-bililive':
-        specifier: workspace:*
-        version: link:plugins/adapter-bililive
-      '@elysia-ai/adapter-discord':
-        specifier: workspace:*
-        version: link:plugins/adapter-discord
-      '@elysia-ai/adapter-lark':
-        specifier: workspace:*
-        version: link:plugins/adapter-lark
-      '@elysia-ai/adapter-onebot':
-        specifier: workspace:*
-        version: link:plugins/adapter-onebot
-      '@elysia-ai/adapter-satori':
-        specifier: workspace:*
-        version: link:plugins/adapter-satori
-      '@elysia-ai/adapter-telegram':
-        specifier: workspace:*
-        version: link:plugins/adapter-telegram
       '@elysia-ai/agent':
-        specifier: workspace:*
+        specifier: file:./packages/agent
         version: link:packages/agent
       '@elysia-ai/bot-agent':
-        specifier: workspace:*
+        specifier: file:./packages/bot-agent
         version: link:packages/bot-agent
       '@elysia-ai/cli':
-        specifier: workspace:*
-        version: link:apps/cli
+        specifier: file:./apps/cli
+        version: file:apps/cli
       '@elysia-ai/database':
-        specifier: workspace:*
+        specifier: file:./packages/database
         version: link:packages/database
       '@elysia-ai/kernel':
-        specifier: workspace:*
+        specifier: file:./packages/kernel
         version: link:packages/kernel
-      '@elysia-ai/llm-anthropic':
-        specifier: workspace:*
-        version: link:plugins/llm-anthropic
-      '@elysia-ai/llm-openai':
-        specifier: workspace:*
-        version: link:plugins/llm-openai
-      '@elysia-ai/plugin-audio':
-        specifier: workspace:*
-        version: link:plugins/plugin-audio
-      '@elysia-ai/plugin-jukebox':
-        specifier: workspace:*
-        version: link:plugins/plugin-jukebox
-      '@elysia-ai/plugin-live-studio':
-        specifier: workspace:*
-        version: link:plugins/plugin-live-studio
-      '@elysia-ai/plugin-live2d':
-        specifier: workspace:*
-        version: link:plugins/plugin-live2d
-      '@elysia-ai/plugin-mcp':
-        specifier: workspace:*
-        version: link:plugins/plugin-mcp
-      '@elysia-ai/plugin-memory':
-        specifier: workspace:*
-        version: link:plugins/plugin-memory
-      '@elysia-ai/plugin-tts':
-        specifier: workspace:*
-        version: link:plugins/plugin-tts
       '@elysia-ai/protocol':
-        specifier: workspace:*
+        specifier: file:./packages/protocol
         version: link:packages/protocol
       '@elysia-ai/runtime':
-        specifier: workspace:*
+        specifier: file:./packages/runtime
         version: link:packages/runtime
       '@elysia-ai/test-utils':
-        specifier: workspace:*
+        specifier: file:./packages/_test-utils
         version: link:packages/_test-utils
-      '@elysia-ai/tools-core':
-        specifier: workspace:*
-        version: link:plugins/tools-core
       '@elysia-ai/webui':
-        specifier: workspace:*
+        specifier: file:./packages/webui
         version: link:packages/webui
       '@playwright/test':
         specifier: ^1.65.2
@@ -119,76 +71,58 @@ importers:
   apps/cli:
     dependencies:
       '@elysia-ai/agent':
-        specifier: workspace:*
+        specifier: file:../../packages/agent
         version: link:../../packages/agent
       '@elysia-ai/bot-agent':
-        specifier: workspace:*
+        specifier: file:../../packages/bot-agent
         version: link:../../packages/bot-agent
       '@elysia-ai/database':
-        specifier: workspace:*
+        specifier: file:../../packages/database
         version: link:../../packages/database
       '@elysia-ai/kernel':
-        specifier: workspace:*
+        specifier: file:../../packages/kernel
         version: link:../../packages/kernel
       '@elysia-ai/protocol':
-        specifier: workspace:*
+        specifier: file:../../packages/protocol
         version: link:../../packages/protocol
       '@elysia-ai/runtime':
-        specifier: workspace:*
+        specifier: file:../../packages/runtime
         version: link:../../packages/runtime
       '@elysia-ai/webui':
-        specifier: workspace:*
+        specifier: file:../../packages/webui
         version: link:../../packages/webui
       '@elysia-ai/webui-client':
-        specifier: workspace:*
+        specifier: file:../../packages/webui-client
         version: link:../../packages/webui-client
-
-  apps/starter:
-    dependencies:
-      '@elysia-ai/adapter-onebot':
-        specifier: workspace:*
-        version: link:../../plugins/adapter-onebot
-      '@elysia-ai/cli':
-        specifier: workspace:*
-        version: link:../cli
-      '@elysia-ai/llm-anthropic':
-        specifier: workspace:*
-        version: link:../../plugins/llm-anthropic
-      '@elysia-ai/llm-openai':
-        specifier: workspace:*
-        version: link:../../plugins/llm-openai
-      '@elysia-ai/tools-core':
-        specifier: workspace:*
-        version: link:../../plugins/tools-core
 
   packages/_test-utils:
     dependencies:
       '@elysia-ai/agent':
-        specifier: workspace:*
+        specifier: file:../agent
         version: link:../agent
       '@elysia-ai/bot-agent':
-        specifier: workspace:*
+        specifier: file:../bot-agent
         version: link:../bot-agent
       '@elysia-ai/database':
-        specifier: workspace:*
+        specifier: file:../database
         version: link:../database
       '@elysia-ai/kernel':
-        specifier: workspace:*
+        specifier: file:../kernel
         version: link:../kernel
       '@elysia-ai/protocol':
-        specifier: workspace:*
+        specifier: file:../protocol
         version: link:../protocol
       '@elysia-ai/runtime':
-        specifier: workspace:*
+        specifier: file:../runtime
         version: link:../runtime
 
   packages/agent:
     dependencies:
       '@elysia-ai/database':
-        specifier: workspace:*
+        specifier: file:../database
         version: link:../database
       '@elysia-ai/kernel':
-        specifier: workspace:*
+        specifier: file:../kernel
         version: link:../kernel
       zod:
         specifier: ^4.6.7
@@ -197,16 +131,16 @@ importers:
   packages/bot-agent:
     dependencies:
       '@elysia-ai/agent':
-        specifier: workspace:*
+        specifier: file:../agent
         version: link:../agent
       '@elysia-ai/kernel':
-        specifier: workspace:*
+        specifier: file:../kernel
         version: link:../kernel
       '@elysia-ai/protocol':
-        specifier: workspace:*
+        specifier: file:../protocol
         version: link:../protocol
       '@elysia-ai/runtime':
-        specifier: workspace:*
+        specifier: file:../runtime
         version: link:../runtime
       zod:
         specifier: ^4.6.7
@@ -215,7 +149,7 @@ importers:
   packages/database:
     dependencies:
       '@elysia-ai/kernel':
-        specifier: workspace:*
+        specifier: file:../kernel
         version: link:../kernel
       better-sqlite3:
         specifier: ^13.2.0
@@ -253,7 +187,7 @@ importers:
   packages/protocol:
     dependencies:
       '@elysia-ai/kernel':
-        specifier: workspace:*
+        specifier: file:../kernel
         version: link:../kernel
       ws:
         specifier: ^8.23.1
@@ -269,13 +203,13 @@ importers:
   packages/runtime:
     dependencies:
       '@elysia-ai/database':
-        specifier: workspace:*
+        specifier: file:../database
         version: link:../database
       '@elysia-ai/kernel':
-        specifier: workspace:*
+        specifier: file:../kernel
         version: link:../kernel
       '@elysia-ai/protocol':
-        specifier: workspace:*
+        specifier: file:../protocol
         version: link:../protocol
       zod:
         specifier: ^4.6.7
@@ -284,7 +218,7 @@ importers:
   packages/webui:
     dependencies:
       '@elysia-ai/kernel':
-        specifier: workspace:*
+        specifier: file:../kernel
         version: link:../kernel
       '@hono/node-server':
         specifier: ^1.19.19
@@ -337,7 +271,7 @@ importers:
         version: 5.1.0(@types/react@19.3.3)(react@19.3.1)
     devDependencies:
       '@elysia-ai/webui':
-        specifier: workspace:*
+        specifier: file:../webui
         version: link:../webui
       '@tailwindcss/vite':
         specifier: ^4.3.5
@@ -363,312 +297,6 @@ importers:
       vite:
         specifier: ^7.3.8
         version: 7.3.8(@types/node@24.19.4)(jiti@2.7.0)(lightningcss@1.33.0)
-
-  plugins/adapter-bililive:
-    dependencies:
-      '@elysia-ai/database':
-        specifier: workspace:*
-        version: link:../../packages/database
-      '@elysia-ai/kernel':
-        specifier: workspace:*
-        version: link:../../packages/kernel
-      '@elysia-ai/protocol':
-        specifier: workspace:*
-        version: link:../../packages/protocol
-      '@elysia-ai/runtime':
-        specifier: workspace:*
-        version: link:../../packages/runtime
-      kysely:
-        specifier: ^0.29.9
-        version: 0.29.9
-      ws:
-        specifier: ^8.23.1
-        version: 8.23.1
-      zod:
-        specifier: ^4.6.7
-        version: 4.6.7
-    devDependencies:
-      '@types/ws':
-        specifier: ^8.18.2
-        version: 8.18.2
-
-  plugins/adapter-discord:
-    dependencies:
-      '@elysia-ai/kernel':
-        specifier: workspace:*
-        version: link:../../packages/kernel
-      '@elysia-ai/protocol':
-        specifier: workspace:*
-        version: link:../../packages/protocol
-      ws:
-        specifier: ^8.23.1
-        version: 8.23.1
-      zod:
-        specifier: ^4.6.7
-        version: 4.6.7
-    devDependencies:
-      '@types/ws':
-        specifier: ^8.18.2
-        version: 8.18.2
-
-  plugins/adapter-lark:
-    dependencies:
-      '@elysia-ai/kernel':
-        specifier: workspace:*
-        version: link:../../packages/kernel
-      '@elysia-ai/protocol':
-        specifier: workspace:*
-        version: link:../../packages/protocol
-      ws:
-        specifier: ^8.23.1
-        version: 8.23.1
-      zod:
-        specifier: ^4.6.7
-        version: 4.6.7
-    devDependencies:
-      '@types/ws':
-        specifier: ^8.18.2
-        version: 8.18.2
-
-  plugins/adapter-onebot:
-    dependencies:
-      '@elysia-ai/kernel':
-        specifier: workspace:*
-        version: link:../../packages/kernel
-      '@elysia-ai/protocol':
-        specifier: workspace:*
-        version: link:../../packages/protocol
-      ws:
-        specifier: ^8.23.1
-        version: 8.23.1
-      zod:
-        specifier: ^4.6.7
-        version: 4.6.7
-    devDependencies:
-      '@types/ws':
-        specifier: ^8.18.2
-        version: 8.18.2
-
-  plugins/adapter-satori:
-    dependencies:
-      '@elysia-ai/kernel':
-        specifier: workspace:*
-        version: link:../../packages/kernel
-      '@elysia-ai/protocol':
-        specifier: workspace:*
-        version: link:../../packages/protocol
-      ws:
-        specifier: ^8.23.1
-        version: 8.23.1
-      zod:
-        specifier: ^4.6.7
-        version: 4.6.7
-    devDependencies:
-      '@types/ws':
-        specifier: ^8.18.2
-        version: 8.18.2
-
-  plugins/adapter-telegram:
-    dependencies:
-      '@elysia-ai/kernel':
-        specifier: workspace:*
-        version: link:../../packages/kernel
-      '@elysia-ai/protocol':
-        specifier: workspace:*
-        version: link:../../packages/protocol
-      zod:
-        specifier: ^4.6.7
-        version: 4.6.7
-
-  plugins/llm-anthropic:
-    dependencies:
-      '@elysia-ai/agent':
-        specifier: workspace:*
-        version: link:../../packages/agent
-      '@elysia-ai/kernel':
-        specifier: workspace:*
-        version: link:../../packages/kernel
-      zod:
-        specifier: ^4.6.7
-        version: 4.6.7
-
-  plugins/llm-openai:
-    dependencies:
-      '@elysia-ai/agent':
-        specifier: workspace:*
-        version: link:../../packages/agent
-      '@elysia-ai/kernel':
-        specifier: workspace:*
-        version: link:../../packages/kernel
-      zod:
-        specifier: ^4.6.7
-        version: 4.6.7
-
-  plugins/plugin-audio:
-    dependencies:
-      '@elysia-ai/kernel':
-        specifier: workspace:*
-        version: link:../../packages/kernel
-      ws:
-        specifier: ^8.23.1
-        version: 8.23.1
-      zod:
-        specifier: ^4.6.7
-        version: 4.6.7
-    devDependencies:
-      '@types/ws':
-        specifier: ^8.18.2
-        version: 8.18.2
-
-  plugins/plugin-jukebox:
-    dependencies:
-      '@elysia-ai/database':
-        specifier: workspace:*
-        version: link:../../packages/database
-      '@elysia-ai/kernel':
-        specifier: workspace:*
-        version: link:../../packages/kernel
-      '@elysia-ai/protocol':
-        specifier: workspace:*
-        version: link:../../packages/protocol
-      '@elysia-ai/runtime':
-        specifier: workspace:*
-        version: link:../../packages/runtime
-      kysely:
-        specifier: ^0.29.9
-        version: 0.29.9
-      zod:
-        specifier: ^4.6.7
-        version: 4.6.7
-
-  plugins/plugin-live-studio:
-    dependencies:
-      '@elysia-ai/agent':
-        specifier: workspace:*
-        version: link:../../packages/agent
-      '@elysia-ai/bot-agent':
-        specifier: workspace:*
-        version: link:../../packages/bot-agent
-      '@elysia-ai/database':
-        specifier: workspace:*
-        version: link:../../packages/database
-      '@elysia-ai/kernel':
-        specifier: workspace:*
-        version: link:../../packages/kernel
-      '@elysia-ai/protocol':
-        specifier: workspace:*
-        version: link:../../packages/protocol
-      '@elysia-ai/runtime':
-        specifier: workspace:*
-        version: link:../../packages/runtime
-      hono:
-        specifier: ^4.13.24
-        version: 4.13.24
-      kysely:
-        specifier: ^0.29.9
-        version: 0.29.9
-      ws:
-        specifier: ^8.23.1
-        version: 8.23.1
-      zod:
-        specifier: ^4.6.7
-        version: 4.6.7
-    devDependencies:
-      '@types/ws':
-        specifier: ^8.18.2
-        version: 8.18.2
-
-  plugins/plugin-live2d:
-    dependencies:
-      '@elysia-ai/agent':
-        specifier: workspace:*
-        version: link:../../packages/agent
-      '@elysia-ai/kernel':
-        specifier: workspace:*
-        version: link:../../packages/kernel
-      '@elysia-ai/runtime':
-        specifier: workspace:*
-        version: link:../../packages/runtime
-      ws:
-        specifier: ^8.23.1
-        version: 8.23.1
-      zod:
-        specifier: ^4.6.7
-        version: 4.6.7
-    devDependencies:
-      '@types/ws':
-        specifier: ^8.18.2
-        version: 8.18.2
-
-  plugins/plugin-mcp:
-    dependencies:
-      '@elysia-ai/agent':
-        specifier: workspace:*
-        version: link:../../packages/agent
-      '@elysia-ai/kernel':
-        specifier: workspace:*
-        version: link:../../packages/kernel
-      zod:
-        specifier: ^4.6.7
-        version: 4.6.7
-
-  plugins/plugin-memory:
-    dependencies:
-      '@elysia-ai/agent':
-        specifier: workspace:*
-        version: link:../../packages/agent
-      '@elysia-ai/database':
-        specifier: workspace:*
-        version: link:../../packages/database
-      '@elysia-ai/kernel':
-        specifier: workspace:*
-        version: link:../../packages/kernel
-      kysely:
-        specifier: ^0.29.9
-        version: 0.29.9
-      zod:
-        specifier: ^4.6.7
-        version: 4.6.7
-
-  plugins/plugin-tts:
-    dependencies:
-      '@elysia-ai/agent':
-        specifier: workspace:*
-        version: link:../../packages/agent
-      '@elysia-ai/database':
-        specifier: workspace:*
-        version: link:../../packages/database
-      '@elysia-ai/kernel':
-        specifier: workspace:*
-        version: link:../../packages/kernel
-      '@elysia-ai/runtime':
-        specifier: workspace:*
-        version: link:../../packages/runtime
-      kysely:
-        specifier: ^0.29.9
-        version: 0.29.9
-      ws:
-        specifier: ^8.23.1
-        version: 8.23.1
-      zod:
-        specifier: ^4.6.7
-        version: 4.6.7
-    devDependencies:
-      '@types/ws':
-        specifier: ^8.18.2
-        version: 8.18.2
-
-  plugins/tools-core:
-    dependencies:
-      '@elysia-ai/agent':
-        specifier: workspace:*
-        version: link:../../packages/agent
-      '@elysia-ai/kernel':
-        specifier: workspace:*
-        version: link:../../packages/kernel
-      zod:
-        specifier: ^4.6.7
-        version: 4.6.7
 
 packages:
 
@@ -831,6 +459,43 @@ packages:
     engines: {node: '>=14.21.3'}
     cpu: [x64]
     os: [win32]
+
+  '@elysia-ai/agent@file:packages/agent':
+    resolution: {directory: packages/agent, type: directory}
+    engines: {node: '>=24.9.0'}
+
+  '@elysia-ai/bot-agent@file:packages/bot-agent':
+    resolution: {directory: packages/bot-agent, type: directory}
+    engines: {node: '>=24.9.0'}
+
+  '@elysia-ai/cli@file:apps/cli':
+    resolution: {directory: apps/cli, type: directory}
+    engines: {node: '>=24.9.0'}
+    hasBin: true
+
+  '@elysia-ai/database@file:packages/database':
+    resolution: {directory: packages/database, type: directory}
+    engines: {node: '>=24.9.0'}
+
+  '@elysia-ai/kernel@file:packages/kernel':
+    resolution: {directory: packages/kernel, type: directory}
+    engines: {node: '>=24.9.0'}
+
+  '@elysia-ai/protocol@file:packages/protocol':
+    resolution: {directory: packages/protocol, type: directory}
+    engines: {node: '>=24.9.0'}
+
+  '@elysia-ai/runtime@file:packages/runtime':
+    resolution: {directory: packages/runtime, type: directory}
+    engines: {node: '>=24.9.0'}
+
+  '@elysia-ai/webui-client@file:packages/webui-client':
+    resolution: {directory: packages/webui-client, type: directory}
+    engines: {node: '>=24.9.0'}
+
+  '@elysia-ai/webui@file:packages/webui':
+    resolution: {directory: packages/webui, type: directory}
+    engines: {node: '>=24.9.0'}
 
   '@esbuild/aix-ppc64@0.28.2':
     resolution: {integrity: sha512-XExcO+dvLKvVtNTibSTBej1NCAbaGhWn9Ww1ZPx80qsahhPFe/8jgWP0IchNe0F3HwkU7n8ejhH8bjonqht8mQ==}
@@ -3004,6 +2669,111 @@ snapshots:
 
   '@biomejs/cli-win32-x64@2.6.10':
     optional: true
+
+  '@elysia-ai/agent@file:packages/agent':
+    dependencies:
+      '@elysia-ai/database': file:packages/database
+      '@elysia-ai/kernel': file:packages/kernel
+      zod: 4.6.7
+    transitivePeerDependencies:
+      - pg-native
+
+  '@elysia-ai/bot-agent@file:packages/bot-agent':
+    dependencies:
+      '@elysia-ai/agent': file:packages/agent
+      '@elysia-ai/kernel': file:packages/kernel
+      '@elysia-ai/protocol': file:packages/protocol
+      '@elysia-ai/runtime': file:packages/runtime
+      zod: 4.6.7
+    transitivePeerDependencies:
+      - bufferutil
+      - pg-native
+      - utf-8-validate
+
+  '@elysia-ai/cli@file:apps/cli':
+    dependencies:
+      '@elysia-ai/agent': file:packages/agent
+      '@elysia-ai/bot-agent': file:packages/bot-agent
+      '@elysia-ai/database': file:packages/database
+      '@elysia-ai/kernel': file:packages/kernel
+      '@elysia-ai/protocol': file:packages/protocol
+      '@elysia-ai/runtime': file:packages/runtime
+      '@elysia-ai/webui': file:packages/webui
+      '@elysia-ai/webui-client': file:packages/webui-client(@types/react-dom@19.3.0(@types/react@19.3.3))(@types/react@19.3.3)
+    transitivePeerDependencies:
+      - '@types/react'
+      - '@types/react-dom'
+      - bufferutil
+      - immer
+      - pg-native
+      - remix
+      - use-sync-external-store
+      - utf-8-validate
+
+  '@elysia-ai/database@file:packages/database':
+    dependencies:
+      '@elysia-ai/kernel': file:packages/kernel
+      better-sqlite3: 13.2.0
+      kysely: 0.29.9
+      pg: 8.23.1
+    transitivePeerDependencies:
+      - pg-native
+
+  '@elysia-ai/kernel@file:packages/kernel':
+    dependencies:
+      jsonc-parser: 3.3.1
+      pino: 10.4.0
+      zod: 4.6.7
+
+  '@elysia-ai/protocol@file:packages/protocol':
+    dependencies:
+      '@elysia-ai/kernel': file:packages/kernel
+      ws: 8.23.1
+      zod: 4.6.7
+    transitivePeerDependencies:
+      - bufferutil
+      - utf-8-validate
+
+  '@elysia-ai/runtime@file:packages/runtime':
+    dependencies:
+      '@elysia-ai/database': file:packages/database
+      '@elysia-ai/kernel': file:packages/kernel
+      '@elysia-ai/protocol': file:packages/protocol
+      zod: 4.6.7
+    transitivePeerDependencies:
+      - bufferutil
+      - pg-native
+      - utf-8-validate
+
+  '@elysia-ai/webui-client@file:packages/webui-client(@types/react-dom@19.3.0(@types/react@19.3.3))(@types/react@19.3.3)':
+    dependencies:
+      '@radix-ui/react-dialog': 1.3.4(@types/react-dom@19.3.0(@types/react@19.3.3))(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
+      '@radix-ui/react-tabs': 1.2.4(@types/react-dom@19.3.0(@types/react@19.3.3))(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
+      '@radix-ui/react-tooltip': 1.4.4(@types/react-dom@19.3.0(@types/react@19.3.3))(@types/react@19.3.3)(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
+      '@tanstack/react-query': 5.108.7(@types/react@19.3.3)(react@19.3.1)
+      '@tanstack/react-virtual': 3.14.32(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
+      lucide-react: 1.89.0(@types/react@19.3.3)(react@19.3.1)
+      motion: 15.0.2(react-dom@19.3.1(react@19.3.1))(react@19.3.1)
+      react: 19.3.1
+      react-dom: 19.3.1(react@19.3.1)
+      zustand: 5.1.0(@types/react@19.3.3)(react@19.3.1)
+    transitivePeerDependencies:
+      - '@types/react'
+      - '@types/react-dom'
+      - immer
+      - remix
+      - use-sync-external-store
+
+  '@elysia-ai/webui@file:packages/webui':
+    dependencies:
+      '@elysia-ai/kernel': file:packages/kernel
+      '@hono/node-server': 1.19.19(hono@4.13.24)
+      hono: 4.13.24
+      ws: 8.23.1
+      zod: 4.6.7
+    transitivePeerDependencies:
+      - bufferutil
+      - utf-8-validate
 
   '@esbuild/aix-ppc64@0.28.2':
     optional: true

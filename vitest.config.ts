@@ -2,18 +2,13 @@ import { defineConfig } from 'vitest/config'
 
 const TEST_INCLUDE_PATTERNS = [
   'packages/*/test/**/*.test.{ts,tsx}',
-  'plugins/*/test/**/*.test.ts',
   'apps/*/test/**/*.test.ts',
   'tests/integration/**/*.test.ts',
 ]
 
 const COVERAGE_REPORTERS = ['text', 'lcov', 'json-summary']
 
-const COVERAGE_INCLUDE_PATTERNS = [
-  'packages/*/src/**/*.{ts,tsx}',
-  'plugins/*/src/**/*.ts',
-  'apps/cli/src/**/*.ts',
-]
+const COVERAGE_INCLUDE_PATTERNS = ['packages/*/src/**/*.{ts,tsx}', 'apps/cli/src/**/*.ts']
 
 const COVERAGE_EXCLUDE_PATTERNS = [
   '**/types.ts',

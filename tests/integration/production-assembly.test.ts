@@ -21,32 +21,12 @@ import {
   SUBAGENT_SPAWN_TOOL_NAME,
   SUBAGENT_STATUS_CAPABILITY,
   ToolApprovalPolicy,
-  ToolErrorCode,
   ToolRiskLevel,
   TurnPhase,
 } from '@elysia-ai/agent'
 import { startWorkerBootstrap, type WorkerRuntimeHandle } from '@elysia-ai/cli'
-import { AgentSessionStatus, ApprovalStatus, MemoryNamespaceType } from '@elysia-ai/database'
-import {
-  type KernelHandle,
-  LogLevel,
-  RootChildGroup,
-  VALUE_REDACTED_MARKER,
-} from '@elysia-ai/kernel'
-import {
-  LiveStudioService,
-  OVERLAY_CLIENT_SCRIPT_PATH,
-  OverlayViewKind,
-  STUDIO_WORKSPACE_DESCRIPTORS,
-} from '@elysia-ai/plugin-live-studio'
-import {
-  createLive2dPermissionsAddon,
-  LIVE2D_COMMAND_EXPRESS_CAPABILITY,
-  LIVE2D_EXPRESS_CAPABILITY,
-  LIVE2D_MANAGE_CAPABILITY,
-  LIVE2D_READ_CAPABILITY,
-} from '@elysia-ai/plugin-live2d'
-import { asMemoryDb, createMemoryPlugin } from '@elysia-ai/plugin-memory'
+import { AgentSessionStatus, ApprovalStatus } from '@elysia-ai/database'
+import { type KernelHandle, LogLevel, VALUE_REDACTED_MARKER } from '@elysia-ai/kernel'
 import {
   Bot,
   type BotCapabilities,
@@ -57,7 +37,7 @@ import {
   MessageEncoder,
   type SendOptions,
 } from '@elysia-ai/protocol'
-import { PolicyScopeType, PolicySubjectType, RuleScopeType } from '@elysia-ai/runtime'
+import { RuleScopeType } from '@elysia-ai/runtime'
 import {
   createMockAdapter,
   createMockLlmProvider,
@@ -66,16 +46,6 @@ import {
   type TempWorkspace,
   waitForEvent,
 } from '@elysia-ai/test-utils'
-import {
-  GET_TIME_CAPABILITY,
-  GET_TIME_TOOL_NAME,
-  MEMORY_RECALL_TOOL_NAME,
-  MEMORY_SAVE_TOOL_NAME,
-  RUNTIME_STATUS_TOOL_NAME,
-  SPILL_READ_TOOL_NAME,
-  toolsCorePlugin,
-  WEB_FETCH_TOOL_NAME,
-} from '@elysia-ai/tools-core'
 import {
   type ApprovalsListOutput,
   type ApprovalsResolveOutput,
@@ -87,7 +57,6 @@ import type {
   AgentGetEventsOutput,
   AgentGetThreadOutput,
   FiltersSaveChannelRuleOutput,
-  McpAppsListOutput,
 } from '@elysia-ai/webui/contracts'
 import { afterEach, describe, expect, it } from 'vitest'
 import { z } from 'zod'
@@ -117,19 +86,8 @@ const DEPLOY_TOOL_NAME = 'ops.deploy_release'
 const RESTART_TOOL_NAME = 'ops.restart_deploy'
 const CHANNEL_PROBE_ENTRY_ID = 'entry-channel-probe'
 const CHANNEL_PROBE_RELATIVE_PATH = './plugins/channel-probe/index.mjs'
-const LIVE_STUDIO_PLUGIN_ID = 'plugin-live-studio'
-const EXPECTED_STUDIO_APP_COUNT = 5
 const MIN_NON_EMPTY_LEN = 1
 const SILENT_LOG_DESTINATION = { write(): void {} }
-
-const EXPECTED_TOOLS_CORE_NAMES: readonly string[] = [
-  GET_TIME_TOOL_NAME,
-  WEB_FETCH_TOOL_NAME,
-  RUNTIME_STATUS_TOOL_NAME,
-  MEMORY_RECALL_TOOL_NAME,
-  MEMORY_SAVE_TOOL_NAME,
-  SPILL_READ_TOOL_NAME,
-]
 
 const CHANNEL_PROBE_PLUGIN_SOURCE = [
   'export default {',
@@ -490,43 +448,6 @@ async function saveChannelRuleAndAssert(
   })
 }
 
-async function assertModeBStudioAppAssets(baseUrl: string, entryHtml: string): Promise<void> {
-  const appScriptPath = entryHtml.replace(/index\.html$/, 'app.js')
-  const assetUrls = [
-    `${baseUrl}/apps/${LIVE_STUDIO_PLUGIN_ID}/${entryHtml}`,
-    `${baseUrl}/apps/${LIVE_STUDIO_PLUGIN_ID}/${appScriptPath}`,
-  ]
-  for (const url of assetUrls) {
-    const response = await fetch(url)
-    expect(response.status).toBe(HTTP_STATUS_OK)
-    expect(response.headers.get('set-cookie')).toBeNull()
-    expect(response.headers.get('x-content-type-options')).toBe('nosniff')
-    const csp = response.headers.get('content-security-policy') ?? ''
-    expect(csp).toContain("default-src 'none'")
-    expect(csp).toContain("script-src 'self'")
-    expect(csp).not.toContain("'unsafe-inline'")
-    expect((await response.text()).length).toBeGreaterThan(0)
-  }
-}
-
-function buildToolsCoreScenarioLlm(): MockLlmProvider {
-  return createMockLlmProvider({
-    scriptedTurns: [
-      {
-        toolCalls: [
-          { id: 'tc-time-ok', name: GET_TIME_TOOL_NAME, input: { timeZone: 'UTC' } },
-          { id: 'tc-status-ok', name: RUNTIME_STATUS_TOOL_NAME, input: {} },
-        ],
-      },
-      { text: 'Time and runtime status inspected.', finishReason: FinishReason.STOP },
-      {
-        toolCalls: [{ id: 'tc-time-denied', name: GET_TIME_TOOL_NAME, input: { timeZone: 'UTC' } }],
-      },
-      { text: 'Access to core.get_time was denied.', finishReason: FinishReason.STOP },
-    ],
-  })
-}
-
 function buildMemberTurnSpec(
   conversationKey: string,
   userId: string,
@@ -668,74 +589,7 @@ async function seedPendingRestartApproval(workspace: TempWorkspace) {
   return { sessionId: pending.sessionId, approvalId: pending.approvalEvent.approvalId }
 }
 
-function buildMemoryExtractionScenarioLlm(): MockLlmProvider {
-  const extractedPayload = JSON.stringify([
-    {
-      namespaceType: MemoryNamespaceType.USER,
-      category: 'preference',
-      title: 'Interface Preference',
-      content: 'User prefers dark theme and concise technical replies.',
-      confidence: 0.92,
-    },
-  ])
-  return createMockLlmProvider({
-    scriptedTurns: [
-      {
-        text: 'Understood, I will keep responses concise in dark mode.',
-        finishReason: FinishReason.STOP,
-      },
-      { text: extractedPayload, finishReason: FinishReason.STOP },
-    ],
-  })
-}
-
 describe('Production Assembly End-to-End Verification Suite', () => {
-  it('mounts tools-core 6 tools via real production assembly with zero manual registerCapability and enforces member allow vs explicit deny', async () => {
-    const worker = await bootProductionWorker(await createProductionWorkspace(), {
-      mockLlm: buildToolsCoreScenarioLlm(),
-      mountExtraBusiness: async (kernel) => {
-        await Promise.resolve(kernel.mountRootChild(RootChildGroup.BUSINESS, toolsCorePlugin))
-        await Promise.resolve(kernel.mountRootChild(RootChildGroup.BUSINESS, createMemoryPlugin()))
-      },
-    })
-    assertAllCoreBusinessServicesMounted(worker.runtime)
-    const agent = requireAgentService(worker.runtime)
-    const toolNames = agent.listTools().map((tool) => tool.name)
-    for (const expectedName of EXPECTED_TOOLS_CORE_NAMES) {
-      expect(toolNames).toContain(expectedName)
-    }
-
-    const memberUser = await createMemberIdentity(worker.runtime, 'u-member-1', 'Alice Member')
-    const deniedUser = await createMemberIdentity(worker.runtime, 'u-denied-2', 'Bob Denied')
-    await worker.runtime.permissions?.deny({
-      subjectType: PolicySubjectType.USER,
-      subjectId: deniedUser.id,
-      scopeType: PolicyScopeType.GLOBAL,
-      scopeId: '*',
-      capability: GET_TIME_CAPABILITY,
-      reason: 'Explicit user deny policy verification',
-    })
-
-    const allowed = await runSessionTurn(
-      agent,
-      buildMemberTurnSpec('mock:prod:tools-allowed', memberUser.id, 'Alice Member', 'Check time.'),
-    )
-    expect((await allowed.turnHandle.done).finalPhase).toBe(TurnPhase.COMPLETED)
-    const allowedResults = await expectToolResultsInSession(agent, allowed.sessionId, 2)
-    expect(allowedResults.every((evt) => evt.payload.ok === true)).toBe(true)
-
-    const denied = await runSessionTurn(
-      agent,
-      buildMemberTurnSpec('mock:prod:tools-denied', deniedUser.id, 'Bob Denied', 'Check time.'),
-    )
-    expect((await denied.turnHandle.done).finalPhase).toBe(TurnPhase.COMPLETED)
-    const [deniedResult] = await expectToolResultsInSession(agent, denied.sessionId, 1)
-    expect(deniedResult?.payload).toMatchObject({
-      ok: false,
-      errorCode: ToolErrorCode.GUARD_DENIED,
-    })
-  })
-
   it('wires shared kernel.redactor across real AgentService and WebuiServiceImpl for 200/409 approvals and dual-end secret redaction', async () => {
     const executions: DeployExecutionRecord[] = []
     const secretMemo = `release bundle token ${CUSTOM_DEPLOY_SECRET} verified`
@@ -752,6 +606,7 @@ describe('Production Assembly End-to-End Verification Suite', () => {
         registerHighRiskTool(kernel, DEPLOY_TOOL_NAME, executions)
       },
     })
+    assertAllCoreBusinessServicesMounted(worker.runtime)
     const operator = await createMemberIdentity(worker.runtime, 'u-operator-1', 'Release Operator')
     const { sessionId, approvalEvent, turnHandle } = await triggerPendingApproval(
       worker,
@@ -813,53 +668,6 @@ describe('Production Assembly End-to-End Verification Suite', () => {
     expect(recoveredResult?.payload.isError).toBe(false)
   })
 
-  it('automatically schedules MemoryExtractor on COMPLETED turn and persists memory__extraction_cursors via plugin-memory', async () => {
-    const workspace = await createProductionWorkspace({
-      extractionCoalesceMs: EXTRACTION_COALESCE_MS,
-    })
-    const worker = await bootProductionWorker(workspace, {
-      mockLlm: buildMemoryExtractionScenarioLlm(),
-    })
-    await worker.runtime.kernel.mountRootChild(RootChildGroup.BUSINESS, createMemoryPlugin(), {
-      extraction: { coalesceMs: EXTRACTION_COALESCE_MS },
-    })
-    const agent = requireAgentService(worker.runtime)
-    const memory = agent.memory
-    const extractor = agent.memoryExtractor
-    if (memory === null || extractor === null) {
-      throw new Error('Expected plugin-memory to attach memory & extractor onto ctx.agent')
-    }
-    const member = await createMemberIdentity(worker.runtime, 'u-memory-1', 'Memory Tester')
-
-    const { sessionId, turnHandle } = await runSessionTurn(agent, {
-      ...buildMemberTurnSpec(
-        'dm:mock:u-memory-1',
-        member.id,
-        'Memory Tester',
-        'Remember dark theme.',
-      ),
-      channelId: 'dm-u-memory-1',
-    })
-    expect((await turnHandle.done).finalPhase).toBe(TurnPhase.COMPLETED)
-    await waitForCondition(
-      async () => (await extractor.getCursor(sessionId)) > 0,
-      'persisted memory__extraction_cursors row',
-    )
-
-    const cursorRow = await asMemoryDb(worker.runtime.kernel.root.db.kysely)
-      .selectFrom('memory__extraction_cursors')
-      .selectAll()
-      .where('session_id', '=', sessionId)
-      .executeTakeFirst()
-    expect(Number(cursorRow?.last_extracted_seq ?? 0)).toBeGreaterThan(0)
-    const saved = await memory.list({
-      namespaceType: MemoryNamespaceType.USER,
-      namespaceId: member.id,
-      allowPrivate: true,
-    })
-    expect(saved.some((entry) => entry.title === 'Interface Preference')).toBe(true)
-  })
-
   it('enforces dynamic channel_rules saved via WebUI filters/saveChannelRule by entry.id in real time', async () => {
     const workspace = await createProductionWorkspace({
       entries: [
@@ -901,68 +709,14 @@ describe('Production Assembly End-to-End Verification Suite', () => {
     )
   })
 
-  it('serves all 5 LiveStudio Mode B MCP Apps and OBS /overlay/client.js with HTTP 200 and strict zero-unsafe-inline CSP', async () => {
-    const worker = await bootProductionWorker(await createProductionWorkspace(), {
-      mockLlm: createMockLlmProvider(),
-      mountExtraBusiness: async (kernel) => {
-        await Promise.resolve(kernel.mountRootChild(RootChildGroup.BUSINESS, LiveStudioService, {}))
-      },
-    })
-
-    const appList = expectRpcOk(
-      await callWebuiRpc<McpAppsListOutput>(worker, 'mcpApps/list', {
-        pluginId: LIVE_STUDIO_PLUGIN_ID,
-      }),
-      'mcpApps/list',
-    )
-    expect(appList.items).toHaveLength(EXPECTED_STUDIO_APP_COUNT)
-    expect(appList.items.every((app) => app.bundleMode === 'esm')).toBe(true)
-
-    for (const descriptor of STUDIO_WORKSPACE_DESCRIPTORS) {
-      await assertModeBStudioAppAssets(worker.baseUrl, descriptor.entryHtml)
-    }
-
-    const overlayClientRes = await fetch(`${worker.baseUrl}${OVERLAY_CLIENT_SCRIPT_PATH}`)
-    expect(overlayClientRes.status).toBe(HTTP_STATUS_OK)
-    expect(overlayClientRes.headers.get('content-type') ?? '').toContain('text/javascript')
-    expect(await overlayClientRes.text()).toContain('WebSocket')
-
-    const liveStudio = worker.runtime.kernel.root.get('liveStudio', true) as
-      | LiveStudioService
-      | undefined
-    expect(liveStudio).toBeDefined()
-    const issued = await liveStudio?.issueOverlayToken({
-      label: 'prod-assembly-obs',
-      views: [OverlayViewKind.DANMAKU],
-    })
-    expect(issued?.rawToken).toBeTruthy()
-
-    const overlayHtmlRes = await fetch(
-      `${worker.baseUrl}/overlay/${OverlayViewKind.DANMAKU}?token=${encodeURIComponent(issued?.rawToken ?? '')}`,
-    )
-    expect(overlayHtmlRes.status).toBe(HTTP_STATUS_OK)
-    expect(overlayHtmlRes.headers.get('content-security-policy') ?? '').toContain(
-      "script-src 'self'",
-    )
-    expect(await overlayHtmlRes.text()).toContain(OVERLAY_CLIENT_SCRIPT_PATH)
-  })
-
-  it('registers all subagent, dynamic MCP, and Live2D capabilities and executes subagent.spawn for members under BotAgentFusionService', async () => {
+  it('registers all Core subagent capabilities and executes subagent.spawn for members under BotAgentFusionService', async () => {
     const mockLlm = createMockLlmProvider()
     mockLlm.enqueueTurn({
       text: 'child subagent completed',
       finishReason: FinishReason.STOP,
     })
 
-    const worker = await bootProductionWorker(await createProductionWorkspace(), {
-      mockLlm,
-      mountExtraBusiness: async (kernel) => {
-        await Promise.resolve(kernel.mountRootChild(RootChildGroup.BUSINESS, toolsCorePlugin, {}))
-        await Promise.resolve(
-          kernel.mountRootChild(RootChildGroup.BUSINESS, createLive2dPermissionsAddon(), {}),
-        )
-      },
-    })
+    const worker = await bootProductionWorker(await createProductionWorkspace(), { mockLlm })
 
     const permissions = worker.runtime.permissions
     const agent = worker.runtime.agent
@@ -972,7 +726,7 @@ describe('Production Assembly End-to-End Verification Suite', () => {
       throw new Error('Expected permissions and agent services mounted')
     }
 
-    // 1. Universal invariant: every registered tool's requiredCapabilities must exist in ctx.permissions.
+    // 1. Universal invariant: every registered Core tool's requiredCapabilities must exist in ctx.permissions.
     const registeredCapIds = new Set(permissions.listCapabilities().map((cap) => cap.id))
     for (const tool of agent.listTools({ includeDeferred: true })) {
       for (const requiredCap of tool.requiredCapabilities) {
@@ -986,10 +740,6 @@ describe('Production Assembly End-to-End Verification Suite', () => {
     expect(registeredCapIds.has(SUBAGENT_FORK_CAPABILITY)).toBe(true)
     expect(registeredCapIds.has(SUBAGENT_STATUS_CAPABILITY)).toBe(true)
     expect(registeredCapIds.has(SUBAGENT_CANCEL_CAPABILITY)).toBe(true)
-    expect(registeredCapIds.has(LIVE2D_READ_CAPABILITY)).toBe(true)
-    expect(registeredCapIds.has(LIVE2D_EXPRESS_CAPABILITY)).toBe(true)
-    expect(registeredCapIds.has(LIVE2D_COMMAND_EXPRESS_CAPABILITY)).toBe(true)
-    expect(registeredCapIds.has(LIVE2D_MANAGE_CAPABILITY)).toBe(true)
 
     // 2. Real member principal can execute subagent.spawn through BotAgentFusionService fail-closed guard.
     const member = await createMemberIdentity(worker.runtime, 'subagent-member-1', 'MemberAlice')
@@ -1021,13 +771,8 @@ describe('Production Assembly End-to-End Verification Suite', () => {
     )
     expect(spawnItem.result.ok).toBe(true)
 
-    // 3. Verify default tiers: subagent.*, live2d:read, live2d:express are member; live2d:command.express/manage are admin.
     const capMap = new Map(permissions.listCapabilities().map((cap) => [cap.id, cap]))
     expect(capMap.get(SUBAGENT_SPAWN_CAPABILITY)?.defaultTier).toBe('member')
-    expect(capMap.get(LIVE2D_READ_CAPABILITY)?.defaultTier).toBe('member')
-    expect(capMap.get(LIVE2D_EXPRESS_CAPABILITY)?.defaultTier).toBe('member')
-    expect(capMap.get(LIVE2D_COMMAND_EXPRESS_CAPABILITY)?.defaultTier).toBe('admin')
-    expect(capMap.get(LIVE2D_MANAGE_CAPABILITY)?.defaultTier).toBe('admin')
   })
 
   it('redacts tool outputs before spill persistence (G5) and redacts sensitive fields in WebUI agent/getThread', async () => {

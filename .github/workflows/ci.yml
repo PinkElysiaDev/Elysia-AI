@@ -104,12 +104,12 @@ jobs:
       - name: Build all workspace packages
         run: pnpm run build
 
-      - name: Run 23-table live PostgreSQL 16 contract suite (0 skipped)
+      - name: Run 12-table live PostgreSQL 16 core contract suite (0 skipped)
         env:
           ELYSIA_TEST_PG_URL: postgres://elysia:elysia_test@127.0.0.1:5432/elysia_test
         run: |
           REPORT_PATH="${RUNNER_TEMP}/pg-contract-report.json"
-          pnpm run test:pg --reporter=verbose --reporter=json --outputFile="${REPORT_PATH}"
+          pnpm run test:pg -- --reporter=verbose --reporter=json --outputFile="${REPORT_PATH}"
           node --input-type=module -e "
             import fs from 'node:fs'
             const report = JSON.parse(fs.readFileSync(process.argv[1], 'utf8'))
@@ -122,29 +122,6 @@ jobs:
               process.exit(1)
             }
           " "${REPORT_PATH}"
-
-  native-cpp:
-    name: Native C++20 CTest & E2E (${{ matrix.os }})
-    runs-on: ${{ matrix.os }}
-    timeout-minutes: 20
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-latest, windows-latest, macos-latest]
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Setup pnpm
-        uses: pnpm/action-setup@v4
-
-      - name: Setup Node.js 24
-        uses: actions/setup-node@v4
-        with:
-          node-version: "24"
-
-      - name: Build native executors, run CTest, and execute protocol E2E
-        run: pnpm run test:native
 
   chaos-smoke:
     name: L4 Chaos Smoke Suite

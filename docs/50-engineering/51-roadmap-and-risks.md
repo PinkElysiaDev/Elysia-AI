@@ -149,7 +149,7 @@ flowchart LR
 | **Phase 2** | **M4 完整 Agent 工程能力** | 五闸/CAS 审批 + 三级压缩 + 四维记忆 + `SKILL.md`/428 + MCP 原子换 + 双向桥 | M2, M3 | 双端 CAS 竞争单胜出 + 100 轮压缩稳态 + MCP 无损热换 |
 | **Phase 2** | **M5 多平台与 Satori 联邦** | `protocol/satori` 双向桥 + TG/Discord/飞书 + 多 Bot 路由 | M2, M3 | 跨平台统一身份共享记忆 + Satori 社区适配器即插即用 |
 | **Phase 3** | **M6 生产加固与生态** | 子代理 + OS 沙箱 + MCP Apps + PG 16 + 双进程守护/OTel + 模板工程 | M4, M5 | CI/Nightly L4 混沌全绿 + SQLite/PG 双绿 + `v1.0.0` 发布 |
-| **并行扩展轨道** | **Vtuber 直播套件（V1→V2→V3）** | V1 `adapter-bililive` + `audio-executor` + `plugin-audio`；V2 `plugin-jukebox` + `plugin-tts`；V3 跨平台 WebGL2 `plugin-live2d` + `plugin-live-studio`（详见 [60-vtuber-suite-overview.md](../60-vtuber-plugins/60-vtuber-suite-overview.md)） | V1/V2 仅需 M2+M3；V3 合流 M4（**无需苦等 M5/M6**） | V2 产出零 LLM 独立点歌/语音播报台；V3 达成完整 AI Vtuber 工作站 + OBS `/overlay/live2d` + QQ/B 站跨平台身份记忆互通 |
+| **并行扩展轨道** | **Vtuber 直播套件（V1→V2→V3）** | V1 `adapter-bililive` + `audio-executor` + `plugin-audio`；V2 `plugin-jukebox` + `plugin-tts`；V3 跨平台 WebGL2 `plugin-live2d` + `plugin-live-studio`（详见 60-vtuber-suite-overview.md (`Elysia-Vtuber/docs/60-vtuber-plugins/60-vtuber-suite-overview.md`)） | V1/V2 仅需 M2+M3；V3 合流 M4（**无需苦等 M5/M6**） | V2 产出零 LLM 独立点歌/语音播报台；V3 达成完整 AI Vtuber 工作站 + OBS `/overlay/live2d` + QQ/B 站跨平台身份记忆互通 |
 
 ---
 
@@ -223,4 +223,4 @@ flowchart LR
 - Monorepo 仓库结构与 6 条硬依赖红线：[12-repo-and-file-structure.md](../10-architecture/12-repo-and-file-structure.md)
 - 全链路生命周期与崩溃恢复细节：[13-lifecycle.md](../10-architecture/13-lifecycle.md)
 - 数据库 12 张核心表与四分存储迁移引擎：[30-database-schema.md](../30-data/30-database-schema.md)、[31-storage-and-migrations.md](../30-data/31-storage-and-migrations.md)
-- B 站直播 Vtuber 官方插件套件总览：[60-vtuber-suite-overview.md](../60-vtuber-plugins/60-vtuber-suite-overview.md)
+- B 站直播 Vtuber 官方插件套件总览：60-vtuber-suite-overview.md (`Elysia-Vtuber/docs/60-vtuber-plugins/60-vtuber-suite-overview.md`)

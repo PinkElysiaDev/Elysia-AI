@@ -14,22 +14,6 @@
     { "path": "./packages/webui" },
     { "path": "./packages/webui-client" },
     { "path": "./packages/_test-utils" },
-    { "path": "./plugins/adapter-bililive" },
-    { "path": "./plugins/adapter-discord" },
-    { "path": "./plugins/adapter-lark" },
-    { "path": "./plugins/adapter-onebot" },
-    { "path": "./plugins/adapter-satori" },
-    { "path": "./plugins/adapter-telegram" },
-    { "path": "./plugins/llm-anthropic" },
-    { "path": "./plugins/llm-openai" },
-    { "path": "./plugins/plugin-audio" },
-    { "path": "./plugins/plugin-jukebox" },
-    { "path": "./plugins/plugin-live-studio" },
-    { "path": "./plugins/plugin-live2d" },
-    { "path": "./plugins/plugin-mcp" },
-    { "path": "./plugins/plugin-memory" },
-    { "path": "./plugins/plugin-tts" },
-    { "path": "./plugins/tools-core" },
     { "path": "./apps/cli" }
   ]
 }
