@@ -18,7 +18,7 @@
 | 日志与可观测性 | Pino（薄封装挂接 Cordis `LoggerService` exporter）+ 1000 条环形缓冲 + 可选 OTel | 兼得插件级来源归因、WebUI 实时回放、极致吞吐与标准企业级观测出口 |
 | WebUI 前端 | React 19 + Vite 7 + TanStack Query + Zustand + Tailwind CSS v4 + Radix/Base UI + `motion/react` + `@tanstack/react-virtual` + 自研轻量 `SlotCore` + MCP Apps 沙箱 iframe | 高性能局部刷新、物理克制动效、万级日志/弹幕虚拟滚动、无障碍开箱即用、插件 UI 可控扩展且安全隔离 |
 | 工程工具链 | pnpm 10 workspace + `tsdown` + `vitest` + Biome + TS AST 架构门禁 | 严格依赖隔离、极速打包、同构 TS 测试与自动化风格/6 条依赖红线门禁 |
-| 可选原生执行器（`native/`） | C++20 + CMake + `miniaudio.h` / `stb_vorbis.c` + Win32 DirectComposition/D3D11（含 `--headless` 桩与可选 `-DCUBISM_SDK_PATH`）+ 本地 WS JSON-RPC 2.0 | 仅实时音视频 / Live2D 垂直套件按需使用；纯无状态进程隔离，普通 IM Bot 用户零编译零安装负担 |
+| 可选原生音频执行器（`native/`） | C++20 + CMake + `miniaudio.h` / `stb_vorbis.c` + OS 原生解码（Windows Media Foundation / macOS AudioToolbox）+ 可选 `ffmpegPath` CLI 兜底 + 本地 WS JSON-RPC 2.0（Live2D 统一使用跨平台 WebGL2 渲染，零 C++ 图形执行器） | 仅实时音视频 / Live2D 垂直套件按需使用；纯无状态进程隔离，普通 IM Bot 用户零编译零安装负担 |
 
 ---
 

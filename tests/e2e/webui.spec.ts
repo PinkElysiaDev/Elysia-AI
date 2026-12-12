@@ -523,10 +523,31 @@ test.describe('WebUI Studio Playwright E2E (E2E-01 ~ E2E-03)', () => {
       .poll(
         async () =>
           page.evaluate(() => {
-            const el = document.getElementById('live2d-canvas') as HTMLCanvasElement | null
+            interface BrowserCanvasLike {
+              readonly width: number
+              readonly height: number
+              getContext(kind: string): {
+                readonly RGBA: number
+                readonly UNSIGNED_BYTE: number
+                readPixels(
+                  x: number,
+                  y: number,
+                  w: number,
+                  h: number,
+                  format: number,
+                  type: number,
+                  pixels: Uint8Array,
+                ): void
+              } | null
+            }
+            const doc = (
+              globalThis as unknown as {
+                readonly document?: { getElementById(id: string): BrowserCanvasLike | null }
+              }
+            ).document
+            const el = doc?.getElementById('live2d-canvas') ?? null
             if (!el || el.width === 0 || el.height === 0) return 0
-            const gl = (el.getContext('webgl2') ??
-              el.getContext('webgl')) as WebGLRenderingContext | null
+            const gl = el.getContext('webgl2') ?? el.getContext('webgl')
             if (!gl) return 0
             const px = new Uint8Array(4)
             gl.readPixels(

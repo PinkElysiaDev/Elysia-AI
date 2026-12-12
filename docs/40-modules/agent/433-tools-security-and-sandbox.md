@@ -39,7 +39,7 @@
 - `destructive: boolean`：是否涉及删除、覆盖、发外网不可逆操作或执行任意命令；
 - `concurrencySafe: boolean`：是否允许与同批其他 `concurrencySafe: true` 工具并行执行；
 - `riskLevel: 'low' | 'medium' | 'high' | 'critical'`：风险定级，驱动默认审批策略与 UI 警示配色；
-- `requiredCapabilities: readonly string[]`：所需权限能力点（如 `['tool:shell.exec']`），供 `tools/pre-execute` 联动 `ctx.permissions` 鉴权；
+- `requiredCapabilities: readonly string[]`：所需权限能力点（如 `['tool:core.exec']`；`core.exec` 默认 `exec.isEnabled: false` 且锁定 `admin` 档位），供 `tools/pre-execute` 联动 `ctx.permissions` 鉴权；
 - `needsApproval: 'never' | 'auto' | 'always'`：审批策略提示（`auto` 交由策略守卫与风险等级综合决定）；
 - `stopTurnOnSuccess: boolean`：若为 `true`，一旦该工具执行成功，TurnMachine 立即跳过后续 LLM 思考直接收敛为 `completed`（适合“直接向用户移交控制权”或“确认提交表单”类终结工具）。
 
@@ -297,6 +297,7 @@ export const ToolsSecurityConfigSchema = z.object({
   approvalTimeoutMs: z.number().int().min(10_000).max(3_600_000).default(300_000),
   approvalSweepIntervalMs: z.number().int().min(1000).max(60_000).default(5000),
   autoApproveLowRiskReadOnly: z.boolean().default(true),
+  allowSelfApproval: z.boolean().default(true),
   sandbox: z.object({
     mode: z.enum(['off', 'read-only', 'workspace-write']).default('off'),
     workspaceRoot: z.string().optional(),
@@ -305,16 +306,20 @@ export const ToolsSecurityConfigSchema = z.object({
     deniedPaths: z
       .array(z.string())
       .default([
+        '~/.ssh',
+        '~/.aws',
+        '~/.gnupg',
+        '~/.kube',
+        '~/.docker',
+        '~/.npmrc',
+        '~/.netrc',
+        '~/.git-credentials',
         'data/secrets.json',
         'data/webui-auth.json',
         '.env',
         '.env.local',
         '.env.production',
         '.git/config',
-        '.ssh',
-        '.aws',
-        '.gnupg',
-        '.npmrc',
       ]),
   }).prefault({}),
 })

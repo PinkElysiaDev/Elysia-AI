@@ -28,6 +28,10 @@ export const DEFAULT_SANDBOX_DENIED_PATHS: readonly string[] = Object.freeze([
   '~/.git-credentials',
   'data/secrets.json',
   'data/webui-auth.json',
+  '.env',
+  '.env.local',
+  '.env.production',
+  '.git/config',
 ])
 
 /**

@@ -1378,10 +1378,18 @@ describe('Discord Gateway v10 & REST API v10 adapter', () => {
   })
 
   it('guards link button schemes, projects runtime syncSlashCommands descriptors/AbortSignal, and scrubs aborted/interaction errors', async () => {
-    // 1) Unsafe link button protocols degrade to custom_id action buttons; https:// stays LINK.
+    // 1) Unsafe link button protocols (bypassing h.button via raw forged elements) degrade to custom_id action buttons; https:// stays LINK.
     const rows = buildDiscordActionRows([
-      h.button({ id: 'xss', type: 'link', href: 'javascript:alert(1)', label: 'BadLink' }),
-      h.button({ id: 'data-xss', type: 'link', href: 'data:text/html,<script>', label: 'Data' }),
+      {
+        type: ElementType.BUTTON,
+        attrs: { id: 'xss', type: 'link', href: 'javascript:alert(1)', label: 'BadLink' },
+        children: [],
+      } as unknown as ReturnType<typeof h.button>,
+      {
+        type: ElementType.BUTTON,
+        attrs: { id: 'data-xss', type: 'link', href: 'data:text/html,<script>', label: 'Data' },
+        children: [],
+      } as unknown as ReturnType<typeof h.button>,
       h.button({ id: 'good', type: 'link', href: 'https://elysia.example/docs', label: 'Docs' }),
     ])
     expect(rows[0]?.components).toEqual([

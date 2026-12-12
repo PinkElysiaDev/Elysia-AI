@@ -228,9 +228,10 @@ describe('Opt-in sandboxed core.exec tool', () => {
       })
     })
 
-    const hostProbe = await probeHostSandbox()
+    const hostProbe = await probeHostSandbox({ workspaceRoot: tempWorkspace })
     const isIsolatedBackendAvailable =
-      hostProbe.isAvailable && hostProbe.backendId !== SandboxBackendId.OFF
+      hostProbe.probe.isAvailable && hostProbe.probe.backendId !== SandboxBackendId.OFF
+    const needsEscalationForNodeEval = !hostProbe.probe.hasKernelIsolation
     const realBackend = isIsolatedBackendAvailable
       ? await createSandboxBackend({
           mode: SandboxMode.WORKSPACE_WRITE,
@@ -255,9 +256,12 @@ describe('Opt-in sandboxed core.exec tool', () => {
         rawInput: {
           command: process.execPath,
           args: ['-e', "console.log('ok')"],
-          ...(isIsolatedBackendAvailable
-            ? {}
-            : { escalationJustification: 'CI container lacks bwrap; approved real node probe' }),
+          ...(needsEscalationForNodeEval
+            ? {
+                escalationJustification:
+                  'Approved real OS node -e probe on non-kernel sandbox host',
+              }
+            : {}),
         },
       },
       {

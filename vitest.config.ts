@@ -49,7 +49,7 @@ const CORE_SECURITY_COVERAGE_THRESHOLDS = {
     lines: 90,
     statements: 90,
     functions: 90,
-    branches: 75,
+    branches: 80,
   },
   'packages/agent/src/loop/turn-machine.ts': {
     lines: 90,
@@ -67,7 +67,7 @@ const CORE_SECURITY_COVERAGE_THRESHOLDS = {
     lines: 90,
     statements: 90,
     functions: 90,
-    branches: 78,
+    branches: 80,
   },
   'packages/kernel/src/config/**/*.ts': {
     lines: 90,

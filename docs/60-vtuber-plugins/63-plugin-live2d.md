@@ -23,7 +23,7 @@
 | **可选 Cubism WebGL SDK** | 用户可按需将官方 `live2dcubismcore.min.js` 放入本地 `sdkDir`（默认 `data/live2d_sdk/`）；**仓库严禁提交任何专有 Cubism SDK 源码或二进制** |
 | **对外服务键** | `ctx.live2d`（`Live2dService`） |
 | **强依赖（`inject`）** | `['config'] as const`（独立可用，不绑死 B 站、数据库或 LLM） |
-| **可选软探测（子插件隔离）** | `audio`（订阅 30Hz `voice` 电平驱动口型同步）、`commands`（注册 `/表情`、`/动作`、`/换装` 等 **`admin`** 级管理指令）、`agent`（注册 `live2d.get_status` [`live2d:read`, `member`] 与 `live2d.express` [`live2d:express`, `member`] 工具）、`webui`（挂载 `/public/plugin-live2d` 与控制面 RPC） |
+| **可选软探测（子插件隔离）** | `audio`（订阅 30Hz `voice` 电平驱动口型同步）、`commands`（注册 `/表情`、`/动作`、`/换装` 等 **`admin`** 级管理指令）、`agent`（注册 `live2d.status` [`live2d:read`, `member`] 与 `live2d.express` [`live2d:express`, `member`] 工具）、`webui`（挂载 `/public/plugin-live2d` 与控制面 RPC） |
 | **数据库表** | **0 张表**（模型目录、当前模型路径、表情映射 `emotionMap`、舞台与视口参数统一存于 `elysia.config.json`） |
 
 ---
@@ -40,7 +40,7 @@
 | `GET /public/plugin-live2d/renderer.js` | 同源无内联 WebGL2 渲染脚本（缓冲早期 `lipSync` / `display` 帧直至场景就绪） |
 | `GET /public/plugin-live2d/assets/*` | 经白名单与 `realpath` / `fstat` 严格限域的当前模型贴图、`.model3.json`、`.moc3` 与舞台背景图只读流式分发 |
 | `GET /public/plugin-live2d/sdk/live2dcubismcore.min.js` | 仅当本地 `sdkDir/live2dcubismcore.min.js` 存在时提供只读访问，缺失时返回 `404` 并由客户端自动运行 `webgl-preview` |
-| `WS /public/plugin-live2d/ws` & `GET /public/plugin-live2d/events` | 实时状态推流（首帧下发完整快照 `live2d.snapshot`，增量推送 `live2d.expression`、`live2d.motion`、`live2d.lipSync`、`live2d.stage`、`live2d.transform`、`live2d.display`）；客户端窗口几何/拖拽回传经防回声守卫静默写回 L0 配置 |
+| `WS /public/plugin-live2d/ws` | 实时状态双向推流（首帧下发完整快照 `live2d.snapshot`，增量推送 `live2d.expression`、`live2d.motion`、`live2d.lipSync`、`live2d.stage`、`live2d.transform`、`live2d.display`）；客户端通过 `client.telemetry` 实时回传真实后端模式（含 SDK 损坏时的双向降级）、帧率与受 `window.locked` 控制的交互变换并经防回声守卫写回 L0 配置 |
 | `ctx.live2d.serveWebglAsset(routePath)` | 面向 `plugin-live-studio` 的内部资产复用接缝，使 OBS `/overlay/live2d` 能在自身只读令牌与 `allowedViews` 门禁之后安全复用同一套 WebGL2 脚本与受控模型/SDK 文件 |
 
 ### 3.2 不可信第三方模型资源安全校验（`fstat` 同句柄防 TOCTOU）
@@ -59,8 +59,8 @@
 
 | 渲染模式（`Live2dRenderBackend`） | 触发条件 | 实际渲染与交互行为 | `getStatus()` 能力回报 |
 |---|---|---|---|
-| **`webgl-cubism`** | 用户本地 `sdkDir/live2dcubismcore.min.js` 存在且可读 | 加载官方 Cubism WebGL2 WASM 核心，执行完整 `.moc3` 骨骼/物理/网格变形、表情混合、动作回放、30Hz 口型 `ParamMouthOpenY` 与透明背景字幕叠加 | `backend: "webgl-cubism"`，`features: ["webgl2", "cubism-sdk", "transparent", "lip-sync", "stage", "subtitle", "obs-overlay"]` |
-| **`webgl-preview`** | 未安装专有 Cubism Core JS（开箱默认） | 使用内置 WebGL2 渲染器呈现校验后的模型主贴图、舞台背景/缩放变换、30Hz 实时口型开合指示仪与同步字幕叠加，全部控制面 RPC / 表情状态机 / OBS `/overlay/live2d` 均 100% 正常工作 | `backend: "webgl-preview"`，`features: ["webgl2", "preview-fallback", "transparent", "lip-sync", "stage", "subtitle", "obs-overlay"]` |
+| **`webgl-cubism`** | 用户本地 `sdkDir/live2dcubismcore.min.js` 存在且可读，且浏览器成功初始化 Cubism Core WASM | 加载官方 Cubism WebGL2 WASM 核心，执行 `.moc3` 骨骼/网格渲染、`canvasinfo` 归一化投影、`.motion3.json` 曲线动作回放、Stencil 遮罩裁剪、加/乘混合模式、表情混合、30Hz 口型 `ParamMouthOpenY` 与透明背景字幕叠加；若浏览器初始化失败则经 `client.telemetry` 自动双向降级回 `webgl-preview` | `backend: "webgl-cubism"`，`features: ["webgl2", "lip-sync", "subtitle", "stage", "transform", "motion3", "stencil-mask", "cubism-core-js"]` |
+| **`webgl-preview`** | 未安装专有 Cubism Core JS（开箱默认）或客户端遥测上报 SDK 降级 | 使用内置 WebGL2 渲染器呈现校验后的模型主贴图、舞台背景/缩放变换、30Hz 实时口型开合指示仪与同步字幕叠加，全部控制面 RPC / 表情状态机 / OBS `/overlay/live2d` 均 100% 正常工作 | `backend: "webgl-preview"`，`features: ["webgl2", "lip-sync", "subtitle", "stage", "transform", "texture-preview"]` |
 
 ---
 
@@ -115,8 +115,11 @@ export const Live2dPluginConfig = z.object({
       width: z.number().int().min(200).max(3840).default(720),
       height: z.number().int().min(200).max(2160).default(960),
       transparent: z.boolean().default(true),
+      /** @deprecated 早期桌面窗口遗留兼容字段，WebGL2 模式下无操作 */
       alwaysOnTop: z.boolean().default(true),
+      /** @deprecated 早期桌面窗口遗留兼容字段，WebGL2 模式下无操作 */
       clickThrough: z.boolean().default(false),
+      /** 控制浏览器 WebGL 舞台拖拽与滚轮缩放锁定开关 */
       locked: z.boolean().default(false),
     })
     .prefault({}),
@@ -226,7 +229,7 @@ export class Live2dService extends Service implements Live2dServiceApi {
       motions: [],
       currentExpression: null,
       fps: 0,
-      features: ['webgl2', 'preview-fallback'],
+      features: ['webgl2', 'lip-sync', 'subtitle', 'stage', 'transform', 'texture-preview'],
       diagnostics: [],
     }
   }
@@ -251,7 +254,7 @@ export class Live2dService extends Service implements Live2dServiceApi {
 
 ## 五、能力档位、重同步与验收场景
 
-1. **权限档位矩阵（对齐 `check:capabilities`）**：AI 工具 `live2d.get_status`（`live2d:read`）与 `live2d.express`（`live2d:express`）默认归属 **`member`** 档位，允许普通对话与直播认知安全驱动形象表达；聊天管理指令（`/表情`、`/动作`、`/换装`）与模型加载/舞台写操作 RPC 均锁定 **`admin` / `owner`** 档位；
-2. **浏览器 / OBS 断线重连瞬时同步**：任意 WebGL2 舞台视口（`/public/plugin-live2d`、独立回环端或 OBS `/overlay/live2d`）建立 WS/SSE 连接后首帧立刻获得完整 `live2d.snapshot`（当前模型、表情、变换、舞台与字幕），无需手动重启即可无缝恢复；
+1. **权限档位矩阵（对齐 `check:capabilities`）**：AI 工具 `live2d.status`（`live2d:read`）与 `live2d.express`（`live2d:express`）默认归属 **`member`** 档位，允许普通对话与直播认知安全驱动形象表达；聊天管理指令（`/表情`、`/动作`、`/换装`）与模型加载/舞台写操作 RPC 均锁定 **`admin` / `owner`** 档位；
+2. **浏览器 / OBS 断线重连瞬时同步**：任意 WebGL2 舞台视口（`/public/plugin-live2d`、独立回环端或 OBS `/overlay/live2d`）建立 WS 连接后首帧立刻获得完整 `live2d.snapshot`（当前模型、表情、变换、舞台与字幕），无需手动重启即可无缝恢复；
 3. **模型目录逃逸与 `fstat` TOCTOU 拦截**：构造包含 `../../etc/passwd`、`..%2f` 或符号链接指向 `modelsDir` 外的 `.model3.json`，`loadModel` 与静态资产端点均直接拒绝并记安全告警；
 4. **跨平台真机浏览器验收（Playwright E2E-06）**：在真实无头 Chromium 中挂载模型并通过 OBS `/overlay/live2d` 验证 WebGL2 Canvas 渲染、85% 口型同步实时推送与字幕展示，零页面异常、零 C++ 图形依赖。
