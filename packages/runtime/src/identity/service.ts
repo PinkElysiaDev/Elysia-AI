@@ -135,10 +135,32 @@ export interface RedeemBindCodeInput {
   readonly avatarUrl?: string | null
 }
 
+/** Downstream rebind listener failure surfaced after an identity merge (`R4-N12`). */
+export interface IdentityMergeRebindFailure {
+  readonly listenerName: string
+  readonly errorMessage: string
+  readonly mergedPairs: readonly MergedUserPair[]
+}
+
+/** Input accepted by {@link IdentityService.rebindMergedUsers} for idempotent repair retries. */
+export interface RebindMergedUsersInput {
+  readonly mergedPairs: readonly MergedUserPair[]
+  readonly fromPlatform?: string
+  readonly toPlatform?: string
+  readonly timestamp?: number
+}
+
+/** Structured outcome returned by {@link IdentityService.rebindMergedUsers}. */
+export interface RebindMergedUsersResult {
+  readonly attemptedPairs: readonly MergedUserPair[]
+  readonly rebindFailures: readonly IdentityMergeRebindFailure[]
+}
+
 /** Result returned after a successful cross-platform bind code redemption. */
 export interface RedeemBindCodeResult {
   readonly userId: UserId
   readonly mergedShadowUserId: UserId | null
+  readonly rebindFailures: readonly IdentityMergeRebindFailure[]
 }
 
 /** Input payload for administratively linking a platform identity to an existing user. */
@@ -194,6 +216,8 @@ export interface MigratePlatformDomainResult {
   readonly migratedUids: readonly string[]
   /** Split-brain `(fromUserId -> toUserId)` pairs merged during conflict resolution. */
   readonly mergedPairs: readonly MergedUserPair[]
+  /** Any downstream rebind listener failures that require retry via {@link IdentityService.rebindMergedUsers}. */
+  readonly rebindFailures: readonly IdentityMergeRebindFailure[]
 }
 
 /** Authoritative contract for the `ctx.identity` cross-platform unified identity service. */
@@ -243,6 +267,19 @@ export interface IdentityService extends Service {
   migratePlatformDomain(input: MigratePlatformDomainInput): Promise<MigratePlatformDomainResult>
   /** Subscribe to post-commit user removal notifications for owning-service cleanup. */
   onUserRemoved(listener: (userId: UserId) => Awaitable<void>): Disposable
+  /**
+   * Subscribe to post-commit user merge notifications with structured failure propagation
+   * (errors are captured into `rebindFailures` instead of being swallowed by event broadcast).
+   */
+  onUsersMerged(
+    listener: (event: IdentityUsersMergedEvent) => Awaitable<void>,
+    listenerName?: string,
+  ): Disposable
+  /**
+   * Idempotently replay downstream rebind handlers (`agent_sessions`, `memory__entries`, etc.)
+   * for previously merged `(fromUserId -> toUserId)` pairs after transient failures (`R4-N12`).
+   */
+  rebindMergedUsers(input: RebindMergedUsersInput): Promise<RebindMergedUsersResult>
 }
 
 interface RuntimeIdentityConfigExtension {
@@ -365,6 +402,10 @@ export class IdentityServiceImpl extends Service implements IdentityService {
   private readonly lastProfileRefreshAt = new Map<string, number>()
   private readonly bindCodeStore: BindCodeStore
   private readonly userRemovedListeners = new Set<(userId: UserId) => Awaitable<void>>()
+  private readonly usersMergedListeners = new Set<{
+    readonly name: string
+    readonly listener: (event: IdentityUsersMergedEvent) => Awaitable<void>
+  }>()
 
   /**
    * Construct an {@link IdentityServiceImpl} bound to the owning Cordis {@link Context}.
@@ -613,12 +654,30 @@ export class IdentityServiceImpl extends Service implements IdentityService {
     this.bindCodeStore.commitPending(acquired.digest)
     this.evictAccountKey(attemptKey)
     this.evictUserCache(acquired.initiatorUserId)
+    let rebindFailures: readonly IdentityMergeRebindFailure[] = Object.freeze([])
     if (mergedShadowUserId !== null) {
       this.bindCodeStore.revokeForUser(mergedShadowUserId)
       this.evictUserCache(mergedShadowUserId)
+      const mergeEvent: IdentityUsersMergedEvent = Object.freeze({
+        fromPlatform: input.platform,
+        toPlatform: input.platform,
+        mergedPairs: Object.freeze([
+          Object.freeze({
+            fromUserId: mergedShadowUserId,
+            toUserId: acquired.initiatorUserId,
+            platformUid: input.platformUid,
+          }),
+        ]),
+        timestamp: now,
+      })
+      rebindFailures = await this.dispatchUsersMergedListeners(mergeEvent)
     }
     await this.publishIdentityInvalidation(attemptKey, now)
-    return Object.freeze({ userId: acquired.initiatorUserId, mergedShadowUserId })
+    return Object.freeze({
+      userId: acquired.initiatorUserId,
+      mergedShadowUserId,
+      rebindFailures,
+    })
   }
 
   /** @inheritdoc */
@@ -771,6 +830,101 @@ export class IdentityServiceImpl extends Service implements IdentityService {
     return () => {
       disposeEffect()
     }
+  }
+
+  /** @inheritdoc */
+  onUsersMerged(
+    listener: (event: IdentityUsersMergedEvent) => Awaitable<void>,
+    listenerName = 'anonymous',
+  ): Disposable {
+    const entry = Object.freeze({ name: listenerName, listener })
+    const disposeEffect = this.ctx.effect(() => {
+      this.usersMergedListeners.add(entry)
+      return () => {
+        this.usersMergedListeners.delete(entry)
+      }
+    }, `identity:onUsersMerged:${listenerName}`)
+
+    return () => {
+      disposeEffect()
+    }
+  }
+
+  /** @inheritdoc */
+  async rebindMergedUsers(input: RebindMergedUsersInput): Promise<RebindMergedUsersResult> {
+    const normalizedPairs = Object.freeze(
+      input.mergedPairs
+        .filter((pair) => pair.fromUserId !== pair.toUserId)
+        .map((pair) => Object.freeze({ ...pair })),
+    )
+    if (normalizedPairs.length === 0) {
+      return Object.freeze({
+        attemptedPairs: normalizedPairs,
+        rebindFailures: Object.freeze([]),
+      })
+    }
+    const event: IdentityUsersMergedEvent = Object.freeze({
+      fromPlatform: input.fromPlatform ?? 'repair',
+      toPlatform: input.toPlatform ?? 'repair',
+      mergedPairs: normalizedPairs,
+      timestamp: input.timestamp ?? this.now(),
+    })
+    const rebindFailures = await this.dispatchUsersMergedListeners(event)
+    return Object.freeze({ attemptedPairs: normalizedPairs, rebindFailures })
+  }
+
+  private async dispatchUsersMergedListeners(
+    event: IdentityUsersMergedEvent,
+  ): Promise<readonly IdentityMergeRebindFailure[]> {
+    const failures: IdentityMergeRebindFailure[] = []
+    const logger = this.ctx.logger(IDENTITY_LOGGER_SCOPE)
+
+    const snapshots = [...this.usersMergedListeners]
+    if (snapshots.length > 0) {
+      const outcomes = await Promise.allSettled(
+        snapshots.map(async (entry) => {
+          await entry.listener(event)
+        }),
+      )
+      for (let i = 0; i < outcomes.length; i += 1) {
+        const outcome = outcomes[i]
+        const entry = snapshots[i]
+        if (outcome?.status === 'rejected' && entry !== undefined) {
+          const errorMessage =
+            outcome.reason instanceof Error ? outcome.reason.message : String(outcome.reason)
+          logger.error(
+            { err: outcome.reason, listenerName: entry.name, pairCount: event.mergedPairs.length },
+            'identity merge downstream rebind listener failed (retryable via identity.rebindMergedUsers)',
+          )
+          failures.push(
+            Object.freeze({
+              listenerName: entry.name,
+              errorMessage,
+              mergedPairs: event.mergedPairs,
+            }),
+          )
+        }
+      }
+    }
+
+    try {
+      await this.ctx.parallel('identity/users-merged', event)
+    } catch (error: unknown) {
+      const errorMessage = error instanceof Error ? error.message : String(error)
+      logger.error(
+        { err: error, pairCount: event.mergedPairs.length },
+        'identity/users-merged parallel broadcast failed (retryable via identity.rebindMergedUsers)',
+      )
+      failures.push(
+        Object.freeze({
+          listenerName: 'event:identity/users-merged',
+          errorMessage,
+          mergedPairs: event.mergedPairs,
+        }),
+      )
+    }
+
+    return Object.freeze(failures)
   }
 
   private async upsertIdentityLinkRow(record: IdentityLinkRecord): Promise<void> {
@@ -1406,6 +1560,7 @@ export class IdentityServiceImpl extends Service implements IdentityService {
         mergedCount: 0,
         migratedUids: Object.freeze([]),
         mergedPairs: Object.freeze([]),
+        rebindFailures: Object.freeze([]),
       })
     }
 
@@ -1422,6 +1577,7 @@ export class IdentityServiceImpl extends Service implements IdentityService {
     )
     const migratedCount = migratedUids.length
 
+    let rebindFailures: readonly IdentityMergeRebindFailure[] = Object.freeze([])
     if (migratedCount > 0 || mergedCount > 0) {
       this.evictByInvalidationKey('*')
       await this.publishIdentityInvalidation('*', nowMs)
@@ -1451,7 +1607,7 @@ export class IdentityServiceImpl extends Service implements IdentityService {
           mergedPairs: Object.freeze([...mergedPairs]),
           timestamp: nowMs,
         })
-        await this.ctx.parallel('identity/users-merged', event)
+        rebindFailures = await this.dispatchUsersMergedListeners(event)
       }
     }
 
@@ -1461,6 +1617,7 @@ export class IdentityServiceImpl extends Service implements IdentityService {
       mergedCount,
       migratedUids: Object.freeze(migratedUids),
       mergedPairs: Object.freeze(mergedPairs),
+      rebindFailures,
     })
   }
 
@@ -1510,6 +1667,7 @@ export class IdentityServiceImpl extends Service implements IdentityService {
       mergedCount,
       migratedUids: Object.freeze(migratedUids),
       mergedPairs: Object.freeze(mergedPairs),
+      rebindFailures: Object.freeze([]),
     })
   }
 

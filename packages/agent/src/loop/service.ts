@@ -150,6 +150,7 @@ import {
 
 const AGENT_SERVICE_KEY = 'agent' as const
 const PERMISSIONS_SERVICE_KEY = 'permissions' as const
+const IDENTITY_SERVICE_KEY = 'identity' as const
 const AGENT_LOGGER_SCOPE = 'agent'
 const AGENT_LIFECYCLE_EFFECT_LABEL = 'agent:loop-lifecycle'
 const DEFAULT_CONTEXT_CONTRIBUTOR_PRIORITY = 100
@@ -1470,9 +1471,46 @@ export class AgentService extends Service implements AgentServiceApi {
     }
     const stopApprovalSweeper = runtime.approvalBroker.startExpirySweeper()
     const stopMaintenanceTimers = this.startSpillMaintenance(runtime, logger)
-    const stopIdentityMergeHook = this.serviceCtx.on('identity/users-merged', (event) =>
-      this.handleIdentityUsersMerged(event),
+    const handledMergeEvents = new WeakSet<IdentityUsersMergedEvent>()
+    const runDedupedMergeHandler = async (event: IdentityUsersMergedEvent): Promise<void> => {
+      if (handledMergeEvents.has(event)) return
+      handledMergeEvents.add(event)
+      await this.handleIdentityUsersMerged(event)
+    }
+    const stopIdentityEventHook = this.serviceCtx.on('identity/users-merged', (event) =>
+      runDedupedMergeHandler(event),
     )
+    let stopDirectIdentityMergeHook: Disposable | null = null
+    const bindDirectIdentityHook = (identityCandidate: unknown): void => {
+      stopDirectIdentityMergeHook?.()
+      stopDirectIdentityMergeHook = null
+      const seam = identityCandidate as
+        | {
+            onUsersMerged?(
+              listener: (event: IdentityUsersMergedEvent) => Promise<void>,
+              name?: string,
+            ): Disposable
+          }
+        | undefined
+      if (typeof seam?.onUsersMerged === 'function') {
+        stopDirectIdentityMergeHook = seam.onUsersMerged(runDedupedMergeHandler, 'agent:sessions')
+      }
+    }
+    bindDirectIdentityHook(this.serviceCtx.get(IDENTITY_SERVICE_KEY, true))
+    const stopIdentityServiceWatch = this.serviceCtx.on(
+      'internal/service',
+      (serviceName, value) => {
+        if (serviceName === IDENTITY_SERVICE_KEY) {
+          bindDirectIdentityHook(value)
+        }
+      },
+    )
+    const stopIdentityMergeHook: Disposable = () => {
+      stopIdentityServiceWatch()
+      stopDirectIdentityMergeHook?.()
+      stopDirectIdentityMergeHook = null
+      stopIdentityEventHook()
+    }
     const stopToolCapabilityAuditHook = this.toolRegistry.onChange((event) => {
       if (event.kind !== 'added' || event.metadata.requiredCapabilities.length === 0) return
       const known = this.readRegisteredPermissionCapabilities()
