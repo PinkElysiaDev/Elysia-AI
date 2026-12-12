@@ -2,7 +2,13 @@ import { createHash } from 'node:crypto'
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import os from 'node:os'
 import path from 'node:path'
-import { DatabaseService, SQLITE_MEMORY_PATH } from '@elysia-ai/database'
+import {
+  createSqliteConnection,
+  DatabaseService,
+  DbDialect,
+  MigrationRunner,
+  SQLITE_MEMORY_PATH,
+} from '@elysia-ai/database'
 import {
   type ConfigPatchRequest,
   type ConfigPatchResult,
@@ -50,7 +56,9 @@ import {
   findPreResolveBlockMatch,
   formatNowPlayingText,
   isHostAllowedForSource,
+  JUKEBOX_INIT_MIGRATION,
   JUKEBOX_PACKAGE_NAME,
+  JUKEBOX_PLAYLIST_UNIQUE_POS_MIGRATION,
   JUKEBOX_TOOL_MANAGE_PLAYLIST,
   JukeboxBlockMatchMode,
   JukeboxBlockTarget,
@@ -1406,5 +1414,59 @@ describe('C40: playlist CRUD, /歌单 command, non-repeating shuffle, protocol f
     await expect(kernel.root.jukebox.addPlaylistItem(pl1.id, '七里香')).rejects.toMatchObject({
       code: JukeboxErrorCode.PLAYLIST_LIMIT_EXCEEDED,
     })
+  })
+
+  it('compacts legacy duplicate (playlist_id, position) rows cleanly before applying 0002 unique index', async () => {
+    const conn = createSqliteConnection({ filename: SQLITE_MEMORY_PATH })
+    try {
+      const runnerV1 = new MigrationRunner({
+        db: conn.kysely,
+        dialect: DbDialect.SQLITE,
+        sqliteDb: conn.raw,
+      })
+      await runnerV1.runCoreMigrations()
+      runnerV1.registerPluginMigrations('jukebox', [JUKEBOX_INIT_MIGRATION])
+      await runnerV1.runPluginMigrations('jukebox')
+
+      // Seed dirty duplicate (playlist_id, position=0) rows simulating prior concurrent PG inserts.
+      conn.raw
+        .prepare(
+          `INSERT INTO jukebox__playlists (id, name, kind, enabled, loop_mode, sort_order, source, created_at, updated_at)
+           VALUES ('pl-dirty', 'Dirty', 'idle', 1, 'cycle', 0, 'local', 100, 100)`,
+        )
+        .run()
+      const insertItem = conn.raw.prepare(
+        `INSERT INTO jukebox__playlist_items (id, playlist_id, position, source, song_id, title, artist, album, duration_ms, cover_url, added_at)
+         VALUES (?, 'pl-dirty', ?, 'local', ?, ?, 'Artist', '', 1000, '', ?)`,
+      )
+      insertItem.run('item-b', 0, 's2', 'Second', 200)
+      insertItem.run('item-a', 0, 's1', 'First', 100)
+      insertItem.run('item-c', 0, 's3', 'Third', 200)
+
+      const runnerV2 = new MigrationRunner({
+        db: conn.kysely,
+        dialect: DbDialect.SQLITE,
+        sqliteDb: conn.raw,
+      })
+      runnerV2.registerPluginMigrations('jukebox', [
+        JUKEBOX_INIT_MIGRATION,
+        JUKEBOX_PLAYLIST_UNIQUE_POS_MIGRATION,
+      ])
+      const report = await runnerV2.runPluginMigrations('jukebox')
+      expect(report.applied).toEqual(['0002_jukebox_playlist_items_unique_pos'])
+
+      const rows = conn.raw
+        .prepare(
+          `SELECT id, position FROM jukebox__playlist_items WHERE playlist_id = 'pl-dirty' ORDER BY position ASC`,
+        )
+        .all() as Array<{ readonly id: string; readonly position: number }>
+      expect(rows).toEqual([
+        { id: 'item-a', position: 0 },
+        { id: 'item-b', position: 1 },
+        { id: 'item-c', position: 2 },
+      ])
+    } finally {
+      await conn.close()
+    }
   })
 })

@@ -51,6 +51,20 @@ const JUKEBOX_INIT_MIGRATION_NAME =
   'Initialize jukebox queue, playlists, playlist_items, play_history, and blocks'
 const JUKEBOX_PLAYLIST_UNIQUE_POS_MIGRATION_NAME =
   'Enforce unique (playlist_id, position) ordering on jukebox__playlist_items'
+const PLAYLIST_ITEMS_RENUMBER_DUPLICATE_POS_SQL = `WITH ranked AS MATERIALIZED (
+    SELECT id,
+      ROW_NUMBER() OVER (
+        PARTITION BY playlist_id
+        ORDER BY position ASC, added_at ASC, id ASC
+      ) - 1 AS next_position
+    FROM jukebox__playlist_items
+  )
+  UPDATE jukebox__playlist_items
+  SET position = (
+    SELECT ranked.next_position
+    FROM ranked
+    WHERE ranked.id = jukebox__playlist_items.id
+  )`
 const PLAYLIST_ITEMS_UNIQUE_POS_DDL = `CREATE UNIQUE INDEX IF NOT EXISTS idx_jukebox__playlist_items_unique_pos
   ON jukebox__playlist_items(playlist_id, position)`
 const RESTART_INTERRUPT_REASON = 'restart'
@@ -345,6 +359,7 @@ export const JUKEBOX_PLAYLIST_UNIQUE_POS_MIGRATION: PluginMigrationDefinition = 
   name: JUKEBOX_PLAYLIST_UNIQUE_POS_MIGRATION_NAME,
   checksumSource: PLAYLIST_ITEMS_UNIQUE_POS_DDL,
   async up(context: PluginMigrationContext): Promise<void> {
+    await context.executeSql(PLAYLIST_ITEMS_RENUMBER_DUPLICATE_POS_SQL)
     await context.executeSql(PLAYLIST_ITEMS_UNIQUE_POS_DDL)
   },
 }
