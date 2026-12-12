@@ -48,6 +48,7 @@
     "@elysia-ai/runtime": "workspace:*",
     "@elysia-ai/test-utils": "workspace:*",
     "@elysia-ai/webui": "workspace:*",
+    "@elysia-ai/webui-client": "workspace:*",
     "@playwright/test": "^1.65.2",
     "@types/node": "^24.19.4",
     "@vitest/coverage-v8": "4.1.12",

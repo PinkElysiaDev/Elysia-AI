@@ -43,6 +43,9 @@ importers:
       '@elysia-ai/webui':
         specifier: workspace:*
         version: link:packages/webui
+      '@elysia-ai/webui-client':
+        specifier: workspace:*
+        version: link:packages/webui-client
       '@playwright/test':
         specifier: ^1.65.2
         version: 1.65.2

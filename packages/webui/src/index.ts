@@ -172,6 +172,8 @@ export {
 
 export {
   bindAuthoritativeControlPlaneEvents,
+  type ClientDistResolutionSource,
+  resolveDefaultClientDistDirWithSource,
   type WebuiBoundAddress,
   type WebuiService,
   WebuiServiceImpl,

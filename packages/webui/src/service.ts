@@ -13,6 +13,7 @@
 import { randomUUID } from 'node:crypto'
 import { access, readFile, stat } from 'node:fs/promises'
 import type { IncomingMessage } from 'node:http'
+import { createRequire } from 'node:module'
 import type { AddressInfo } from 'node:net'
 import path from 'node:path'
 import type { Duplex } from 'node:stream'
@@ -509,38 +510,81 @@ async function readStaticFileIfRegular(filePath: string): Promise<Buffer | null>
   }
 }
 
-async function resolveDefaultClientDistDir(
-  explicitDir: string | undefined,
-): Promise<string | null> {
+/** Resolution origin reported by {@link resolveDefaultClientDistDirWithSource}. */
+export type ClientDistResolutionSource =
+  | 'explicit'
+  | 'package-esm'
+  | 'host-require'
+  | 'workspace-fallback'
+  | 'none'
+
+/**
+ * Resolve the browser SPA `dist/` directory together with its resolution source (`R4-N6`).
+ *
+ * Probing order:
+ * 1. Explicit `explicitDir` override.
+ * 2. Native ESM package lookup (`import.meta.resolve('@elysia-ai/webui-client')`).
+ * 3. Host workspace `createRequire(process.cwd()/package.json)` lookup.
+ * 4. Monorepo sibling fallback (`../../webui-client/dist`).
+ */
+export async function resolveDefaultClientDistDirWithSource(
+  explicitDir?: string,
+  hostCwd = process.cwd(),
+): Promise<{ readonly dir: string | null; readonly source: ClientDistResolutionSource }> {
   if (explicitDir !== undefined) {
     try {
       await access(explicitDir)
-      return path.resolve(explicitDir)
+      return { dir: path.resolve(explicitDir), source: 'explicit' }
     } catch {
-      return null
+      return { dir: null, source: 'none' }
     }
   }
-  const candidateDirs: string[] = []
+
+  const candidates: Array<{
+    readonly dir: string
+    readonly source: Exclude<ClientDistResolutionSource, 'explicit' | 'none'>
+  }> = []
+
   try {
     const resolvedEntryUrl = import.meta.resolve(WEBUI_CLIENT_PACKAGE_NAME)
-    candidateDirs.push(path.dirname(fileURLToPath(resolvedEntryUrl)))
+    candidates.push({
+      dir: path.dirname(fileURLToPath(resolvedEntryUrl)),
+      source: 'package-esm',
+    })
   } catch {
-    // @elysia-ai/webui-client package export not directly resolvable; probe workspace siblings.
+    // Package not directly resolvable from @elysia-ai/webui; try host workspace next.
   }
+
+  try {
+    const hostRequire = createRequire(path.join(hostCwd, 'package.json'))
+    const resolvedHostEntry = hostRequire.resolve(WEBUI_CLIENT_PACKAGE_NAME)
+    candidates.push({ dir: path.dirname(resolvedHostEntry), source: 'host-require' })
+  } catch {
+    // Host workspace does not declare @elysia-ai/webui-client; fall back to monorepo sibling.
+  }
+
   const moduleDir = path.dirname(fileURLToPath(import.meta.url))
-  candidateDirs.push(
-    path.resolve(moduleDir, '../../webui-client/dist'),
-    path.resolve(moduleDir, '../../../webui-client/dist'),
+  candidates.push(
+    { dir: path.resolve(moduleDir, '../../webui-client/dist'), source: 'workspace-fallback' },
+    { dir: path.resolve(moduleDir, '../../../webui-client/dist'), source: 'workspace-fallback' },
   )
-  for (const candidate of candidateDirs) {
+
+  for (const candidate of candidates) {
     try {
-      await access(path.join(candidate, DEFAULT_SPA_ENTRY_HTML))
+      await access(path.join(candidate.dir, DEFAULT_SPA_ENTRY_HTML))
       return candidate
     } catch {
       // Candidate directory is absent; continue probing.
     }
   }
-  return null
+  return { dir: null, source: 'none' }
+}
+
+async function resolveDefaultClientDistDir(
+  explicitDir: string | undefined,
+): Promise<string | null> {
+  const resolved = await resolveDefaultClientDistDirWithSource(explicitDir)
+  return resolved.dir
 }
 
 async function readClientBuildHashFromDist(distDir: string | null): Promise<string> {
