@@ -74,7 +74,7 @@ export const OVERLAY_CSP_HEADER =
 
 /** Hardened Content-Security-Policy header for `/overlay/live2d` (allows Cubism Core WASM only). */
 export const OVERLAY_LIVE2D_CSP_HEADER =
-  "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; connect-src 'self' ws: wss:; img-src 'self' data: blob: https:; frame-ancestors 'self' obs:; base-uri 'none'; form-action 'none'"
+  "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data: blob: https:; frame-ancestors 'self' obs:; base-uri 'none'; form-action 'none'"
 
 const HTTP_STATUS_OK = 200
 const HTTP_STATUS_BAD_REQUEST = 400

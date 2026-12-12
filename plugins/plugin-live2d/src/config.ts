@@ -249,21 +249,34 @@ export const Live2dTransformConfig = z.object({
 export type Live2dTransformConfig = z.infer<typeof Live2dTransformConfig>
 
 /**
- * Synchronous Zod v4 schema for frameless transparent window geometry and compositor flags.
+ * Synchronous Zod v4 schema for viewport interaction lock and legacy desktop-window fields.
+ *
+ * `locked` controls interactive canvas drag/zoom in the WebGL2 renderer; legacy desktop
+ * compositor fields (`width`, `height`, `x`, `y`, `transparent`, `alwaysOnTop`, `clickThrough`)
+ * are retained strictly as deprecated backward-compatible no-op config fields after retiring
+ * `native/live2d-executor`.
  */
 export const Live2dWindowConfig = z.object({
+  /** @deprecated Legacy desktop-window dimension (no-op in WebGL2 browser/OBS stage). */
   width: z.number().int().min(MIN_WINDOW_SIZE).max(MAX_WINDOW_WIDTH).default(DEFAULT_WINDOW_WIDTH),
+  /** @deprecated Legacy desktop-window dimension (no-op in WebGL2 browser/OBS stage). */
   height: z
     .number()
     .int()
     .min(MIN_WINDOW_SIZE)
     .max(MAX_WINDOW_HEIGHT)
     .default(DEFAULT_WINDOW_HEIGHT),
+  /** @deprecated Legacy desktop-window X coordinate (no-op in WebGL2 browser/OBS stage). */
   x: z.number().int().min(MIN_WINDOW_COORD).max(MAX_WINDOW_COORD).optional(),
+  /** @deprecated Legacy desktop-window Y coordinate (no-op in WebGL2 browser/OBS stage). */
   y: z.number().int().min(MIN_WINDOW_COORD).max(MAX_WINDOW_COORD).optional(),
+  /** @deprecated Legacy desktop transparency flag (WebGL2 stage is always alpha-transparent). */
   transparent: z.boolean().default(true),
+  /** @deprecated Legacy desktop always-on-top flag (no-op in browser/OBS stage). */
   alwaysOnTop: z.boolean().default(true),
+  /** @deprecated Legacy Win32 click-through flag (no-op in browser/OBS stage). */
   clickThrough: z.boolean().default(false),
+  /** Locks interactive pointer drag and wheel zoom in the WebGL2 viewport when `true`. */
   locked: z.boolean().default(false),
 })
 

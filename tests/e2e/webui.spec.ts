@@ -1,3 +1,5 @@
+import fs from 'node:fs/promises'
+import path from 'node:path'
 import {
   ContentBlockType,
   FinishReason,
@@ -489,6 +491,51 @@ test.describe('WebUI Studio Playwright E2E (E2E-01 ~ E2E-03)', () => {
     await expect
       .poll(() => liveStudio.getRuntimeStats().connectedOverlays, { timeout: 5_000 })
       .toBeGreaterThanOrEqual(1)
+
+    // Seed a valid minimal texture model and assert the WebGL2 canvas actually paints non-transparent pixels.
+    const modelDir = path.join(server.workspace.rootDir, 'data', 'models', 'demo')
+    await fs.mkdir(modelDir, { recursive: true })
+    // Valid 1x1 opaque pink PNG (67 bytes)
+    const solidPng = Buffer.from(
+      'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8DwHwAFBQIAX8jx0gAAAABJRU5ErkJggg==',
+      'base64',
+    )
+    await fs.writeFile(path.join(modelDir, 'tex.png'), solidPng)
+    await fs.writeFile(path.join(modelDir, 'demo.moc3'), Buffer.from('MOC3\0\0\0\x04demo'))
+    await fs.writeFile(
+      path.join(modelDir, 'demo.model3.json'),
+      JSON.stringify({
+        Version: 3,
+        FileReferences: { Moc: 'demo.moc3', Textures: ['tex.png'] },
+      }),
+    )
+    await live2d.loadModel('demo/demo.model3.json')
+    expect(live2d.getWebglState().model.loaded).toBe(true)
+
+    await expect
+      .poll(
+        async () =>
+          page.evaluate(() => {
+            const el = document.getElementById('live2d-canvas') as HTMLCanvasElement | null
+            if (!el || el.width === 0 || el.height === 0) return 0
+            const gl = (el.getContext('webgl2') ??
+              el.getContext('webgl')) as WebGLRenderingContext | null
+            if (!gl) return 0
+            const px = new Uint8Array(4)
+            gl.readPixels(
+              Math.floor(el.width / 2),
+              Math.floor(el.height / 2),
+              1,
+              1,
+              gl.RGBA,
+              gl.UNSIGNED_BYTE,
+              px,
+            )
+            return px[3] ?? 0
+          }),
+        { timeout: 5_000 },
+      )
+      .toBeGreaterThan(0)
 
     live2d.sendLipSync(0.85)
     await live2d.showDisplay({ text: 'Live2D WebGL 实时联调成功！', durationMs: 10_000 })

@@ -14,12 +14,12 @@ import path from 'node:path'
 import {
   type ConfigReconciledEvent,
   type Context,
+  createSecretRedactor,
   type Disposable,
   definePlugin,
   isJsonValueEqual,
   type PluginDefinition,
   Service,
-  scrubInlineCredentials,
 } from '@elysia-ai/kernel'
 import { createLive2dAgentAddon } from './addons/agent-addon.ts'
 import { createLive2dAudioAddon } from './addons/audio-addon.ts'
@@ -205,7 +205,7 @@ function buildWebglAssetsFromValidatedPackage(
 function computeHonestFeatures(sdkAvailable: boolean): readonly string[] {
   return Object.freeze([
     ...BASE_WEBGL_FEATURES,
-    sdkAvailable ? 'cubism-core-js' : 'texture-preview',
+    ...(sdkAvailable ? ['motion3', 'stencil-mask', 'cubism-core-js'] : ['texture-preview']),
   ])
 }
 
@@ -223,6 +223,7 @@ export class Live2dService extends Service implements Live2dServiceApi {
   private readonly serviceCtx: Context
   private readonly runtimeOptions: Live2dServiceRuntimeOptions
   private readonly resolvedModelsDir: string
+  private readonly fallbackRedactor = createSecretRedactor()
   private readonly resolvedStageBgDir: string
   private readonly resolvedSdkDir: string
   private readonly now: () => number
@@ -314,6 +315,17 @@ export class Live2dService extends Service implements Live2dServiceApi {
           this.modelState.fps = fps
           if (backend === Live2dRenderBackend.WEBGL_CUBISM && this.modelState.sdkAvailable) {
             this.modelState.backend = Live2dRenderBackend.WEBGL_CUBISM
+          } else if (
+            backend === Live2dRenderBackend.WEBGL_PREVIEW &&
+            this.modelState.backend !== Live2dRenderBackend.WEBGL_PREVIEW
+          ) {
+            this.modelState.backend = Live2dRenderBackend.WEBGL_PREVIEW
+            this.serviceCtx
+              .logger(LIVE2D_LOGGER_SCOPE)
+              .warn(
+                { sdkAvailable: this.modelState.sdkAvailable },
+                'WebGL client downgraded Live2D backend to webgl-preview (Cubism SDK load or moc3 init failed)',
+              )
           }
         },
         onClientWindowMoved: (event) => this.applyRemoteWindowMoved(event),
@@ -392,7 +404,7 @@ export class Live2dService extends Service implements Live2dServiceApi {
       motions: Object.freeze([...this.modelState.motions]),
       currentExpression: this.modelState.currentExpression,
       fps: this.modelState.fps,
-      features: computeHonestFeatures(this.modelState.sdkAvailable),
+      features: computeHonestFeatures(this.modelState.backend === Live2dRenderBackend.WEBGL_CUBISM),
       diagnostics: this.modelState.diagnostics,
     })
   }
@@ -700,7 +712,7 @@ export class Live2dService extends Service implements Live2dServiceApi {
         }
         displayText = moderated.text
       } else {
-        displayText = scrubInlineCredentials(displayText)
+        displayText = this.fallbackRedactor.redactString(displayText)
       }
     }
     const nowMs = this.now()

@@ -18,7 +18,7 @@
 
 /** Hardened Content-Security-Policy header for the WebGL Live2D browser/OBS document. */
 export const LIVE2D_WEBGL_CSP_HEADER =
-  "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; connect-src 'self' ws: wss:; img-src 'self' data: blob:; frame-ancestors 'self' obs:; base-uri 'none'; form-action 'none'"
+  "default-src 'none'; script-src 'self' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; connect-src 'self'; img-src 'self' data: blob:; frame-ancestors 'self' obs:; base-uri 'none'; form-action 'none'"
 
 /**
  * Render the zero-inline-script HTML document for the WebGL Live2D stage.
@@ -193,6 +193,9 @@ export const LIVE2D_WEBGL_RENDERER_SCRIPT = `(() => {
   let previewAspect = 1;
   let activeExpressionParams = null;
   let loadedExpressionKey = '';
+  let activeMotionDoc = null;
+  let activeMotionStartMs = 0;
+  let loadedMotionKey = '';
   let fpsFrameCount = 0;
   let fpsWindowStart = performance.now();
   let lastReportedFps = 0;
@@ -206,7 +209,14 @@ export const LIVE2D_WEBGL_RENDERER_SCRIPT = `(() => {
   let uScaleLoc = null;
   let uOffsetLoc = null;
   let uOpacityLoc = null;
+  let uMultiplyColorLoc = null;
+  let uScreenColorLoc = null;
   let uTexLoc = null;
+  let isDraggingCanvas = false;
+  let dragStartX = 0;
+  let dragStartY = 0;
+  let dragOriginOffsetX = 0;
+  let dragOriginOffsetY = 0;
 
   function withToken(relativePath) {
     const clean = relativePath.startsWith('/') ? relativePath : '/' + relativePath;
@@ -220,8 +230,8 @@ export const LIVE2D_WEBGL_RENDERER_SCRIPT = `(() => {
   }
 
   function initWebgl() {
-    gl = canvas.getContext('webgl2', { alpha: true, premultipliedAlpha: true, antialias: true })
-      || canvas.getContext('webgl', { alpha: true, premultipliedAlpha: true, antialias: true });
+    gl = canvas.getContext('webgl2', { alpha: true, premultipliedAlpha: true, antialias: true, stencil: true, preserveDrawingBuffer: true })
+      || canvas.getContext('webgl', { alpha: true, premultipliedAlpha: true, antialias: true, stencil: true, preserveDrawingBuffer: true });
     if (!gl) return;
 
     const vsSrc = [
@@ -241,9 +251,13 @@ export const LIVE2D_WEBGL_RENDERER_SCRIPT = `(() => {
       'varying vec2 vUv;',
       'uniform sampler2D uTex;',
       'uniform float uOpacity;',
+      'uniform vec4 uMultiplyColor;',
+      'uniform vec4 uScreenColor;',
       'void main() {',
-      '  vec4 c = texture2D(uTex, vUv);',
-      '  gl_FragColor = vec4(c.rgb, c.a * uOpacity);',
+      '  vec4 texColor = texture2D(uTex, vUv);',
+      '  texColor.rgb = texColor.rgb * uMultiplyColor.rgb;',
+      '  texColor.rgb = (texColor.rgb + uScreenColor.rgb * texColor.a) - (texColor.rgb * uScreenColor.rgb);',
+      '  gl_FragColor = vec4(texColor.rgb * uOpacity, texColor.a * uOpacity);',
       '}',
     ].join('\\n');
 
@@ -263,11 +277,119 @@ export const LIVE2D_WEBGL_RENDERER_SCRIPT = `(() => {
     uScaleLoc = gl.getUniformLocation(shaderProgram, 'uScale');
     uOffsetLoc = gl.getUniformLocation(shaderProgram, 'uOffset');
     uOpacityLoc = gl.getUniformLocation(shaderProgram, 'uOpacity');
+    uMultiplyColorLoc = gl.getUniformLocation(shaderProgram, 'uMultiplyColor');
+    uScreenColorLoc = gl.getUniformLocation(shaderProgram, 'uScreenColor');
     uTexLoc = gl.getUniformLocation(shaderProgram, 'uTex');
 
     posBuffer = gl.createBuffer();
     uvBuffer = gl.createBuffer();
     idxBuffer = gl.createBuffer();
+  }
+
+  function sendTelemetryNow() {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+    try {
+      ws.send(JSON.stringify({ type: 'client.telemetry', fps: lastReportedFps, backend: activeBackend }));
+    } catch {}
+  }
+
+  function parseMotion3Json(rawJson) {
+    if (!rawJson || typeof rawJson !== 'object' || !Array.isArray(rawJson.Curves)) return null;
+    const meta = rawJson.Meta || {};
+    const curves = [];
+    for (const item of rawJson.Curves) {
+      if (!item || typeof item.Target !== 'string' || typeof item.Id !== 'string' || !Array.isArray(item.Segments) || item.Segments.length < 2) continue;
+      curves.push({
+        target: item.Target,
+        id: item.Id,
+        fadeInTime: typeof item.FadeInTime === 'number' && item.FadeInTime >= 0 ? item.FadeInTime : null,
+        fadeOutTime: typeof item.FadeOutTime === 'number' && item.FadeOutTime >= 0 ? item.FadeOutTime : null,
+        segments: item.Segments,
+      });
+    }
+    return {
+      duration: typeof meta.Duration === 'number' && meta.Duration > 0 ? meta.Duration : 0,
+      isLoop: meta.Loop === true,
+      fadeInTime: typeof meta.FadeInTime === 'number' && meta.FadeInTime >= 0 ? meta.FadeInTime : 0.25,
+      fadeOutTime: typeof meta.FadeOutTime === 'number' && meta.FadeOutTime >= 0 ? meta.FadeOutTime : 0.25,
+      curves,
+    };
+  }
+
+  function evaluateMotionCurve(segments, timeSec) {
+    const startTime = segments[0] || 0;
+    const startVal = segments[1] || 0;
+    if (segments.length < 4 || timeSec <= startTime) return startVal;
+    let prevTime = startTime;
+    let prevVal = startVal;
+    let i = 2;
+    while (i < segments.length) {
+      const segType = segments[i];
+      if (segType === 1) {
+        if (i + 7 > segments.length) break;
+        const cy1 = segments[i + 2];
+        const cy2 = segments[i + 4];
+        const endTime = segments[i + 5];
+        const endVal = segments[i + 6];
+        if (timeSec <= endTime) {
+          const t = Math.max(0, Math.min(1, (timeSec - prevTime) / Math.max(1e-4, endTime - prevTime)));
+          const u = 1 - t;
+          return u * u * u * prevVal + 3 * u * u * t * cy1 + 3 * u * t * t * cy2 + t * t * t * endVal;
+        }
+        prevTime = endTime;
+        prevVal = endVal;
+        i += 7;
+        continue;
+      }
+      if (i + 3 > segments.length) break;
+      const endTime = segments[i + 1];
+      const endVal = segments[i + 2];
+      if (timeSec <= endTime) {
+        if (segType === 2) return prevVal;
+        if (segType === 3) return endVal;
+        const t = Math.max(0, Math.min(1, (timeSec - prevTime) / Math.max(1e-4, endTime - prevTime)));
+        return prevVal + (endVal - prevVal) * t;
+      }
+      prevTime = endTime;
+      prevVal = endVal;
+      i += 3;
+    }
+    return prevVal;
+  }
+
+  async function syncMotionAsset() {
+    if (!currentState || !currentState.assets) {
+      activeMotionDoc = null;
+      loadedMotionKey = '';
+      return;
+    }
+    const motionName = currentState.activeMotion;
+    if (!motionName) {
+      activeMotionDoc = null;
+      loadedMotionKey = '';
+      return;
+    }
+    const motionFiles = currentState.assets.motionFiles || {};
+    const motionRel = motionFiles[motionName];
+    const key = currentState.assets.relativeModelPath + '::' + motionName;
+    if (!motionRel) {
+      activeMotionDoc = null;
+      loadedMotionKey = '';
+      return;
+    }
+    if (key === loadedMotionKey && activeMotionDoc) {
+      activeMotionStartMs = performance.now();
+      return;
+    }
+    loadedMotionKey = key;
+    try {
+      const resp = await fetch(withToken('/assets/model/' + encodeAssetRelPath(motionRel)));
+      if (!resp.ok) return;
+      activeMotionDoc = parseMotion3Json(await resp.json());
+      activeMotionStartMs = performance.now();
+    } catch {
+      activeMotionDoc = null;
+    }
   }
 
   function resizeCanvas() {
@@ -388,6 +510,7 @@ export const LIVE2D_WEBGL_RENDERER_SCRIPT = `(() => {
         cubismTextures = imgs.map((img) => uploadImageToTexture(img)).filter(Boolean);
         activeBackend = 'webgl-cubism';
         updateDomFromState();
+        sendTelemetryNow();
         return;
       } catch {
         activeBackend = 'webgl-preview';
@@ -407,6 +530,7 @@ export const LIVE2D_WEBGL_RENDERER_SCRIPT = `(() => {
     }
     activeBackend = 'webgl-preview';
     updateDomFromState();
+    sendTelemetryNow();
   }
 
   function applyStageBackground() {
@@ -469,6 +593,34 @@ export const LIVE2D_WEBGL_RENDERER_SCRIPT = `(() => {
     for (let i = 0; i < ids.length; i += 1) {
       values[i] = defaults[i];
     }
+    if (activeMotionDoc && activeMotionDoc.curves.length > 0) {
+      const elapsedSec = Math.max(0, (performance.now() - activeMotionStartMs) / 1000);
+      const dur = activeMotionDoc.duration;
+      const isFinished = !activeMotionDoc.isLoop && dur > 0 && elapsedSec >= dur;
+      if (!isFinished) {
+        const sampleTime = dur > 0
+          ? (activeMotionDoc.isLoop ? (elapsedSec % dur) : Math.min(elapsedSec, dur))
+          : elapsedSec;
+        const partIds = cubismModel.parts ? cubismModel.parts.ids : null;
+        const partOpacities = cubismModel.parts ? cubismModel.parts.opacities : null;
+        for (const curve of activeMotionDoc.curves) {
+          const val = evaluateMotionCurve(curve.segments, sampleTime);
+          const fadeIn = curve.fadeInTime !== null ? curve.fadeInTime : activeMotionDoc.fadeInTime;
+          const fadeOut = curve.fadeOutTime !== null ? curve.fadeOutTime : activeMotionDoc.fadeOutTime;
+          let weight = fadeIn > 0 ? Math.max(0, Math.min(1, elapsedSec / fadeIn)) : 1;
+          if (!activeMotionDoc.isLoop && dur > 0 && fadeOut > 0) {
+            weight = Math.min(weight, Math.max(0, Math.min(1, (dur - elapsedSec) / fadeOut)));
+          }
+          if (curve.target === 'Parameter') {
+            const idx = ids.indexOf(curve.id);
+            if (idx >= 0) values[idx] = values[idx] * (1 - weight) + val * weight;
+          } else if (curve.target === 'PartOpacity' && partIds && partOpacities) {
+            const pidx = partIds.indexOf(curve.id);
+            if (pidx >= 0) partOpacities[pidx] = partOpacities[pidx] * (1 - weight) + val * weight;
+          }
+        }
+      }
+    }
     if (Array.isArray(activeExpressionParams)) {
       for (const item of activeExpressionParams) {
         const idx = ids.indexOf(item.Id);
@@ -489,6 +641,32 @@ export const LIVE2D_WEBGL_RENDERER_SCRIPT = `(() => {
     cubismModel.update();
   }
 
+  function bindDrawableGeometry(drawables, idx) {
+    gl.bindBuffer(gl.ARRAY_BUFFER, posBuffer);
+    gl.bufferData(gl.ARRAY_BUFFER, drawables.vertexPositions[idx], gl.DYNAMIC_DRAW);
+    gl.enableVertexAttribArray(aPosLoc);
+    gl.vertexAttribPointer(aPosLoc, 2, gl.FLOAT, false, 0, 0);
+
+    gl.bindBuffer(gl.ARRAY_BUFFER, uvBuffer);
+    gl.bufferData(gl.ARRAY_BUFFER, drawables.vertexUvs[idx], gl.STATIC_DRAW);
+    gl.enableVertexAttribArray(aUvLoc);
+    gl.vertexAttribPointer(aUvLoc, 2, gl.FLOAT, false, 0, 0);
+
+    gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, idxBuffer);
+    gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, drawables.indices[idx], gl.STATIC_DRAW);
+  }
+
+  function applyDrawableBlendMode(constantFlags) {
+    const flags = constantFlags || 0;
+    if ((flags & 0x01) !== 0) {
+      gl.blendFuncSeparate(gl.ONE, gl.ONE, gl.ZERO, gl.ONE);
+    } else if ((flags & 0x02) !== 0) {
+      gl.blendFuncSeparate(gl.DST_COLOR, gl.ONE_MINUS_SRC_ALPHA, gl.ZERO, gl.ONE);
+    } else {
+      gl.blendFuncSeparate(gl.ONE, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+    }
+  }
+
   function drawCubismFrame(timeSec) {
     applyCubismParameters(timeSec);
     const drawables = cubismModel.drawables;
@@ -498,18 +676,29 @@ export const LIVE2D_WEBGL_RENDERER_SCRIPT = `(() => {
     order.sort((a, b) => drawables.renderOrders[a] - drawables.renderOrders[b]);
 
     const t = currentState.transform;
-    const aspect = canvas.width / Math.max(1, canvas.height);
-    const sx = (t.scale || 1) / Math.max(aspect, 0.25);
-    const sy = t.scale || 1;
-    const ox = (t.offsetX || 0) / Math.max(1, canvas.clientWidth);
-    const oy = -(t.offsetY || 0) / Math.max(1, canvas.clientHeight);
+    const aspect = Math.max(0.25, canvas.width / Math.max(1, canvas.height));
+    const ci = cubismModel.canvasinfo || {};
+    const ppu = Math.max(1e-4, Number(ci.PixelsPerUnit) || 1);
+    const rawW = Number(ci.CanvasWidth) || 0;
+    const rawH = Number(ci.CanvasHeight) || 0;
+    const unitW = rawW > 0 ? rawW / ppu : 2;
+    const unitH = rawH > 0 ? rawH / ppu : 2;
+    const fitScale = 2 / Math.max(unitW / aspect, unitH, 1e-4);
+    const userScale = t.scale || 1;
+    const sx = (fitScale * userScale) / aspect;
+    const sy = fitScale * userScale;
+    const originX = rawW > 0 ? (typeof ci.CanvasOriginX === 'number' ? ci.CanvasOriginX : rawW / 2) : 0;
+    const originY = rawH > 0 ? (typeof ci.CanvasOriginY === 'number' ? ci.CanvasOriginY : rawH / 2) : 0;
+    const centerOx = rawW > 0 ? ((rawW / 2 - originX) / ppu) * sx : 0;
+    const centerOy = rawH > 0 ? ((originY - rawH / 2) / ppu) * sy : 0;
+    const ox = centerOx + (t.offsetX || 0) / Math.max(1, canvas.clientWidth);
+    const oy = centerOy - (t.offsetY || 0) / Math.max(1, canvas.clientHeight);
 
     gl.useProgram(shaderProgram);
     gl.uniform2f(uScaleLoc, sx, sy);
     gl.uniform2f(uOffsetLoc, ox, oy);
     gl.uniform1i(uTexLoc, 0);
     gl.enable(gl.BLEND);
-    gl.blendFunc(gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
 
     for (const idx of order) {
       const opacity = drawables.opacities[idx];
@@ -518,23 +707,68 @@ export const LIVE2D_WEBGL_RENDERER_SCRIPT = `(() => {
       const tex = cubismTextures[texIdx];
       if (!tex) continue;
 
+      const maskCount = drawables.maskCounts ? drawables.maskCounts[idx] : 0;
+      const masks = drawables.masks ? drawables.masks[idx] : null;
+      const hasMasks = maskCount > 0 && masks && masks.length > 0;
+      if (hasMasks) {
+        gl.enable(gl.STENCIL_TEST);
+        gl.clearStencil(0);
+        gl.clear(gl.STENCIL_BUFFER_BIT);
+        gl.colorMask(false, false, false, false);
+        gl.stencilFunc(gl.ALWAYS, 1, 0xff);
+        gl.stencilOp(gl.REPLACE, gl.REPLACE, gl.REPLACE);
+        for (let m = 0; m < maskCount; m += 1) {
+          const maskIdx = masks[m];
+          const maskTex = cubismTextures[drawables.textureIndices[maskIdx]];
+          if (!maskTex || !drawables.indices[maskIdx]) continue;
+          gl.activeTexture(gl.TEXTURE0);
+          gl.bindTexture(gl.TEXTURE_2D, maskTex);
+          gl.uniform1f(uOpacityLoc, 1.0);
+          gl.uniform4f(uMultiplyColorLoc, 1, 1, 1, 1);
+          gl.uniform4f(uScreenColorLoc, 0, 0, 0, 1);
+          bindDrawableGeometry(drawables, maskIdx);
+          gl.drawElements(gl.TRIANGLES, drawables.indices[maskIdx].length, gl.UNSIGNED_SHORT, 0);
+        }
+        gl.colorMask(true, true, true, true);
+        const isInvertedMask = ((drawables.constantFlags ? drawables.constantFlags[idx] : 0) & 0x08) !== 0;
+        gl.stencilFunc(gl.EQUAL, isInvertedMask ? 0 : 1, 0xff);
+        gl.stencilOp(gl.KEEP, gl.KEEP, gl.KEEP);
+      }
+
+      applyDrawableBlendMode(drawables.constantFlags ? drawables.constantFlags[idx] : 0);
       gl.activeTexture(gl.TEXTURE0);
       gl.bindTexture(gl.TEXTURE_2D, tex);
       gl.uniform1f(uOpacityLoc, opacity);
+      const mcOffset = idx * 4;
+      if (drawables.multiplyColors && drawables.multiplyColors.length >= mcOffset + 4) {
+        gl.uniform4f(
+          uMultiplyColorLoc,
+          drawables.multiplyColors[mcOffset],
+          drawables.multiplyColors[mcOffset + 1],
+          drawables.multiplyColors[mcOffset + 2],
+          drawables.multiplyColors[mcOffset + 3],
+        );
+      } else {
+        gl.uniform4f(uMultiplyColorLoc, 1, 1, 1, 1);
+      }
+      if (drawables.screenColors && drawables.screenColors.length >= mcOffset + 4) {
+        gl.uniform4f(
+          uScreenColorLoc,
+          drawables.screenColors[mcOffset],
+          drawables.screenColors[mcOffset + 1],
+          drawables.screenColors[mcOffset + 2],
+          drawables.screenColors[mcOffset + 3],
+        );
+      } else {
+        gl.uniform4f(uScreenColorLoc, 0, 0, 0, 1);
+      }
 
-      gl.bindBuffer(gl.ARRAY_BUFFER, posBuffer);
-      gl.bufferData(gl.ARRAY_BUFFER, drawables.vertexPositions[idx], gl.DYNAMIC_DRAW);
-      gl.enableVertexAttribArray(aPosLoc);
-      gl.vertexAttribPointer(aPosLoc, 2, gl.FLOAT, false, 0, 0);
-
-      gl.bindBuffer(gl.ARRAY_BUFFER, uvBuffer);
-      gl.bufferData(gl.ARRAY_BUFFER, drawables.vertexUvs[idx], gl.STATIC_DRAW);
-      gl.enableVertexAttribArray(aUvLoc);
-      gl.vertexAttribPointer(aUvLoc, 2, gl.FLOAT, false, 0, 0);
-
-      gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, idxBuffer);
-      gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, drawables.indices[idx], gl.STATIC_DRAW);
+      bindDrawableGeometry(drawables, idx);
       gl.drawElements(gl.TRIANGLES, drawables.indices[idx].length, gl.UNSIGNED_SHORT, 0);
+
+      if (hasMasks) {
+        gl.disable(gl.STENCIL_TEST);
+      }
     }
   }
 
@@ -559,6 +793,8 @@ export const LIVE2D_WEBGL_RENDERER_SCRIPT = `(() => {
     gl.uniform2f(uScaleLoc, sx, sy);
     gl.uniform2f(uOffsetLoc, ox, oy);
     gl.uniform1f(uOpacityLoc, 1.0);
+    gl.uniform4f(uMultiplyColorLoc, 1, 1, 1, 1);
+    gl.uniform4f(uScreenColorLoc, 0, 0, 0, 1);
     gl.uniform1i(uTexLoc, 0);
     gl.enable(gl.BLEND);
     gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA);
@@ -623,6 +859,7 @@ export const LIVE2D_WEBGL_RENDERER_SCRIPT = `(() => {
       updateDomFromState();
       void loadModelAssetsIfChanged();
       void syncExpressionAsset();
+      void syncMotionAsset();
       return;
     }
     if (!currentState) return;
@@ -645,6 +882,7 @@ export const LIVE2D_WEBGL_RENDERER_SCRIPT = `(() => {
     if (frame.type === 'motion') {
       currentState = { ...currentState, activeMotion: frame.activeMotion };
       updateDomFromState();
+      void syncMotionAsset();
       return;
     }
     if (frame.type === 'subtitle') {
@@ -700,7 +938,51 @@ export const LIVE2D_WEBGL_RENDERER_SCRIPT = `(() => {
     };
   }
 
+  function bindInteractiveTransform() {
+    if (!canvas) return;
+    canvas.addEventListener('pointerdown', (event) => {
+      if (!currentState || (currentState.window && currentState.window.locked)) return;
+      isDraggingCanvas = true;
+      dragStartX = event.clientX;
+      dragStartY = event.clientY;
+      dragOriginOffsetX = (currentState.transform && currentState.transform.offsetX) || 0;
+      dragOriginOffsetY = (currentState.transform && currentState.transform.offsetY) || 0;
+    });
+    window.addEventListener('pointermove', (event) => {
+      if (!isDraggingCanvas || !currentState) return;
+      const nextTransform = {
+        ...currentState.transform,
+        offsetX: dragOriginOffsetX + (event.clientX - dragStartX),
+        offsetY: dragOriginOffsetY + (event.clientY - dragStartY),
+      };
+      currentState = { ...currentState, transform: nextTransform };
+    });
+    window.addEventListener('pointerup', () => {
+      if (!isDraggingCanvas || !currentState) return;
+      isDraggingCanvas = false;
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        try {
+          ws.send(JSON.stringify({ type: 'stage.changed', transform: currentState.transform }));
+        } catch {}
+      }
+    });
+    canvas.addEventListener('wheel', (event) => {
+      if (!currentState || (currentState.window && currentState.window.locked)) return;
+      event.preventDefault();
+      const baseScale = (currentState.transform && currentState.transform.scale) || 1;
+      const nextScale = Math.max(0.2, Math.min(5.0, baseScale * (event.deltaY < 0 ? 1.05 : 0.95)));
+      const nextTransform = { ...currentState.transform, scale: Number(nextScale.toFixed(3)) };
+      currentState = { ...currentState, transform: nextTransform };
+      if (ws && ws.readyState === WebSocket.OPEN) {
+        try {
+          ws.send(JSON.stringify({ type: 'stage.changed', transform: nextTransform }));
+        } catch {}
+      }
+    }, { passive: false });
+  }
+
   initWebgl();
+  bindInteractiveTransform();
   requestAnimationFrame(renderLoop);
   window.addEventListener('beforeunload', () => {
     if (reconnectTimer) clearTimeout(reconnectTimer);

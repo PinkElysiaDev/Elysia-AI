@@ -139,6 +139,18 @@ export {
   type Live2dEntryMatchHint,
 } from './config-writeback.ts'
 export {
+  type CubismCanvasInfoLike,
+  type CubismCanvasProjection,
+  computeCubismCanvasProjection,
+  computeMotionFadeWeight,
+  evaluateMotion3Curve,
+  evaluateMotion3Frame,
+  Motion3SegmentType,
+  type ParsedMotion3Curve,
+  type ParsedMotion3Document,
+  parseMotion3Document,
+} from './cubism-motion.ts'
+export {
   type AudioLevelSampleLike,
   type AudioLevelsFrameLike,
   computeVoiceMouthTarget,
