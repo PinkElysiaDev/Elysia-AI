@@ -571,6 +571,7 @@ export class PermissionServiceImpl extends Service implements PermissionService 
         this.capabilities.clear()
       }
     }, PERMISSIONS_EFFECT_LABEL)
+    await this.warnOnLegacyUnqualifiedPolicies()
   }
 
   /** @inheritdoc */
@@ -996,5 +997,31 @@ export class PermissionServiceImpl extends Service implements PermissionService 
       originId: this.ctx.db.invalidation.originId,
       timestamp: Date.now(),
     })
+  }
+
+  private async warnOnLegacyUnqualifiedPolicies(): Promise<void> {
+    try {
+      const rows = await this.ctx.db.kysely
+        .selectFrom('permission_policies')
+        .select(['id', 'scope_type', 'scope_id', 'capability'])
+        .execute()
+      for (const row of rows) {
+        const scopeError = validateScopedTarget(row.scope_type, row.scope_id)
+        if (scopeError !== null) {
+          this.ctx.logger(PERMISSIONS_LOGGER_SCOPE).warn(
+            {
+              policyId: row.id,
+              capability: row.capability,
+              scopeType: row.scope_type,
+              scopeId: row.scope_id,
+              reason: scopeError,
+            },
+            'legacy permission_policies row uses non-conforming scope_id and will not match live events; update scope_id to <platform>:<id>',
+          )
+        }
+      }
+    } catch {
+      // Non-fatal startup diagnostic scan; DB errors are surfaced by main queries.
+    }
   }
 }

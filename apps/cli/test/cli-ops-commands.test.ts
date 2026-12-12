@@ -7,6 +7,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import {
   assertSafeHttpBrowserUrl,
   ConfigMigrateStatus,
+  DoctorSeverity,
   ExitCode,
   formatCliHelp,
   resolveBrowserOpenCommand,
@@ -16,6 +17,7 @@ import {
   runConfigMigrateCommand,
   runConfigRollbackCommand,
   runConfigValidateCommand,
+  runDoctorCommand,
   runSecretMigrateCommand,
   runSecretSetCommand,
   runWebOpenCommand,
@@ -739,5 +741,58 @@ describe('elysia backup [--output <dir>] [--include-secrets]', () => {
     )
     expect(manifestText).not.toContain(pgSecret)
     expect(manifestText).toContain('pg_dump')
+  })
+
+  it('warns in elysia doctor when SQLite contains legacy unqualified scope_id rows (R3-N11)', async () => {
+    const workspace = await initWorkspace('doctor-legacy-scope')
+    await seedMigratedSqliteDb(workspace.dbPath, 'Legacy Scope User')
+
+    const conn = createSqliteConnection({ filename: workspace.dbPath })
+    try {
+      const now = Date.now()
+      conn.raw
+        .prepare(
+          'INSERT INTO channel_rules (id, scope_type, scope_id, plugin_id, enabled, filter_json, updated_by, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+        )
+        .run(
+          'rule-legacy',
+          'guild',
+          '10086',
+          'demo.plugin',
+          1,
+          '{"op":"and","children":[]}',
+          'legacy',
+          now,
+        )
+      conn.raw
+        .prepare(
+          'INSERT INTO permission_policies (id, subject_type, subject_id, scope_type, scope_id, capability, effect, priority, reason, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+        )
+        .run(
+          'policy-legacy',
+          'user',
+          'user-backup-1',
+          'channel',
+          'room-99',
+          'cmd:demo',
+          'allow',
+          100,
+          'legacy',
+          now,
+        )
+    } finally {
+      await conn.close()
+    }
+
+    const out = createOutputCapture()
+    const doctorResult = await runDoctorCommand({
+      cwd: workspace.deployDir,
+      configPath: workspace.configPath,
+      ...out,
+    })
+    const dbCheck = doctorResult.report.items.find((item) => item.id === 'database-health')
+    expect(dbCheck?.severity).toBe(DoctorSeverity.WARN)
+    expect(dbCheck?.detail).toContain('channel_rules: 1 条')
+    expect(dbCheck?.detail).toContain('permission_policies: 1 条')
   })
 })

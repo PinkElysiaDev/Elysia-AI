@@ -14,6 +14,7 @@ import {
   redactDatabaseUrl,
   resolveConfiguredDialect,
   resolveSqliteFilename,
+  type ScopeType,
   SQLITE_MEMORY_PATH,
   sanitizeDatabaseErrorMessage,
 } from '@elysia-ai/database'
@@ -29,6 +30,7 @@ import {
   tightenOwnerOnlyFilePermissions,
   validateConfigDocument,
 } from '@elysia-ai/kernel'
+import { validateScopedTarget } from '@elysia-ai/runtime'
 import { DEFAULT_WEBUI_AUTH_RELATIVE_PATH } from '@elysia-ai/webui'
 import {
   type CliOutputOptions,
@@ -614,6 +616,23 @@ function validateSqliteMigrations(
   return null
 }
 
+function countLegacyScopedRows(
+  raw: ReturnType<typeof createSqliteConnection>['raw'],
+  tableName: 'channel_rules' | 'permission_policies',
+): number {
+  const rows = raw.prepare(`SELECT scope_type, scope_id FROM ${tableName}`).all() as readonly {
+    readonly scope_type: ScopeType
+    readonly scope_id: string
+  }[]
+  let legacyCount = 0
+  for (const row of rows) {
+    if (validateScopedTarget(row.scope_type, row.scope_id) !== null) {
+      legacyCount += 1
+    }
+  }
+  return legacyCount
+}
+
 async function inspectSqliteFileIntegrity(filename: string): Promise<DoctorCheckItem> {
   let connection: ReturnType<typeof createSqliteConnection> | undefined
   try {
@@ -643,6 +662,19 @@ async function inspectSqliteFileIntegrity(filename: string): Promise<DoctorCheck
         severity: DoctorSeverity.FAIL,
         detail: migrationProblem,
         suggestion: '请运行 `elysia start` 执行未应用迁移，或核对数据库版本一致性。',
+      }
+    }
+
+    const legacyRuleCount = countLegacyScopedRows(connection.raw, 'channel_rules')
+    const legacyPolicyCount = countLegacyScopedRows(connection.raw, 'permission_policies')
+    if (legacyRuleCount > 0 || legacyPolicyCount > 0) {
+      return {
+        id: CHECK_ID_DATABASE,
+        title: '数据库连通性与完整性',
+        severity: DoctorSeverity.WARN,
+        detail: `SQLite 校验通过，但检测到不合规旧 scope_id 记录（channel_rules: ${String(legacyRuleCount)} 条，permission_policies: ${String(legacyPolicyCount)} 条），这些旧规则将无法命中实时事件`,
+        suggestion:
+          '请通过 WebUI 过滤器/权限管理页重新保存，或将 guild/channel 的 scope_id 迁移为 `<platform>:<id>` 格式。',
       }
     }
 

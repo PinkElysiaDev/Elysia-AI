@@ -634,6 +634,19 @@ export class FilterServiceImpl extends Service implements FilterService {
     const rows = await this.ctx.db.kysely.selectFrom('channel_rules').selectAll().execute()
     const nextCache = new Map<string, Map<string, CompiledDynamicRule>>()
     for (const row of rows) {
+      const scopeError = validateScopedTarget(row.scope_type, row.scope_id)
+      if (scopeError !== null) {
+        this.ctx.logger(FILTERS_LOGGER_SCOPE).warn(
+          {
+            ruleId: row.id,
+            pluginId: row.plugin_id,
+            scopeType: row.scope_type,
+            scopeId: row.scope_id,
+            reason: scopeError,
+          },
+          'legacy channel_rules row uses non-conforming scope_id and will not match live events; update scope_id to <platform>:<id>',
+        )
+      }
       const compiledEntry = this.compileRuleRow(row)
       let bucket = nextCache.get(compiledEntry.record.pluginId)
       if (bucket === undefined) {

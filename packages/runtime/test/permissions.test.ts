@@ -21,6 +21,7 @@ import {
   ShutdownReason,
 } from '@elysia-ai/kernel'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { FilterServiceImpl } from '../src/filters/service.ts'
 import { expandCapabilitiesSafely, hasCapabilityCycle } from '../src/permissions/cycle.ts'
 import {
   DefaultTier,
@@ -900,5 +901,65 @@ describe('PermissionService two-layer engine, explicit deny veto, and fail-close
       await listener('u_removed')
     }
     expect(await permissions.check(removedPrincipal, 'cap.cached')).toBe(false)
+  })
+
+  it('logs structured warnings when loading legacy unqualified scope_id rows in channel_rules and permission_policies (R3-N11)', async () => {
+    const capturedLogs: string[] = []
+    const kernel = createKernel({
+      rootDir: '/virtual/legacy-scope-test',
+      logLevel: 'warn',
+      logDestination: {
+        write(chunk: string): void {
+          capturedLogs.push(chunk)
+        },
+      },
+    })
+    kernels.push(kernel)
+
+    const rootConfig = createRootConfig(createBaseLevels())
+    await kernel.mountRootChild(RootChildGroup.CONTROL_PLANE, MutableStubConfigService, {
+      ...rootConfig,
+      runtime: { ...rootConfig.runtime, log: { ...rootConfig.runtime.log, level: 'warn' } },
+    })
+    await kernel.mountRootChild(RootChildGroup.DATABASE, DatabaseService)
+
+    const now = Date.now()
+    await kernel.root.db.kysely
+      .insertInto('channel_rules')
+      .values({
+        id: 'legacy-rule-1',
+        scope_type: PolicyScopeType.GUILD,
+        scope_id: '10086',
+        plugin_id: 'demo.plugin',
+        enabled: 1,
+        filter_json: '{"op":"and","children":[]}',
+        updated_by: 'legacy',
+        updated_at: now,
+      })
+      .execute()
+    await kernel.root.db.kysely
+      .insertInto('permission_policies')
+      .values({
+        id: 'legacy-policy-1',
+        subject_type: PolicySubjectType.USER,
+        subject_id: 'u_legacy',
+        scope_type: PolicyScopeType.CHANNEL,
+        scope_id: 'room-99',
+        capability: 'cmd:demo',
+        effect: 'allow',
+        priority: 100,
+        reason: 'legacy',
+        created_at: now,
+      })
+      .execute()
+
+    await kernel.mountRootChild(RootChildGroup.BUSINESS, FilterServiceImpl)
+    await kernel.mountRootChild(RootChildGroup.BUSINESS, PermissionServiceImpl)
+
+    const joinedLogs = capturedLogs.join('\n')
+    expect(joinedLogs).toContain('legacy channel_rules row uses non-conforming scope_id')
+    expect(joinedLogs).toContain('legacy-rule-1')
+    expect(joinedLogs).toContain('legacy permission_policies row uses non-conforming scope_id')
+    expect(joinedLogs).toContain('legacy-policy-1')
   })
 })
