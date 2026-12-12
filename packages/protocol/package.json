@@ -8,10 +8,6 @@
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
-    },
-    "./satori": {
-      "types": "./dist/satori/index.d.ts",
-      "default": "./dist/satori/index.js"
     }
   },
   "files": [
@@ -21,14 +17,10 @@
     "node": ">=24.9.0"
   },
   "scripts": {
-    "build": "tsdown --dts --format esm --clean",
+    "build": "tsdown src/index.ts --dts --format esm --clean",
     "typecheck": "tsc --noEmit"
   },
   "tsdown": {
-    "entry": {
-      "index": "src/index.ts",
-      "satori/index": "src/satori/index.ts"
-    },
     "fixedExtension": false
   },
   "dependencies": {

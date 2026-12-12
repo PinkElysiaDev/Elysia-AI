@@ -13,7 +13,7 @@ import {
   SsrfErrorCode,
   validateOutboundUrl,
 } from '@elysia-ai/kernel'
-import { createProtocolError, ProtocolErrorCode } from '../universal.ts'
+import { createProtocolError, ProtocolErrorCode } from '@elysia-ai/protocol'
 
 const ALLOWED_PROXY_PROTOCOLS: ReadonlySet<string> = new Set(['http:', 'https:'])
 const HTTP_STATUS_FORBIDDEN = 403

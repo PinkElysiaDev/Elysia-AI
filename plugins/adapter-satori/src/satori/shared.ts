@@ -4,7 +4,7 @@
  */
 
 import { createHash, timingSafeEqual } from 'node:crypto'
-import { redactUrlCredentials } from '../adapter.ts'
+import { redactUrlCredentials } from '@elysia-ai/protocol'
 
 const BEARER_PREFIX = 'bearer '
 const TRAILING_SLASHES_PATTERN = /\/+$/

@@ -9,21 +9,29 @@ import {
   type Disposable,
   ElysiaError,
 } from '@elysia-ai/kernel'
-import WebSocket from 'ws'
 import {
   Bot,
+  type BotCapabilities,
+  type ChannelTarget,
+  createProtocolError,
+  type Element,
+  encodeJsonForm,
+  type Fragment,
+  isProtocolMethodName,
+  type Login,
+  LoginStatus,
+  MessageEncoder,
   type PreparedSocket,
+  ProtocolErrorCode,
+  type ProtocolMethodName,
+  ProtocolMethods,
+  type ResolvedMedia,
   redactUrlCredentials,
+  type SendOptions,
   WsClientAdapter,
   type WsReconnectPolicy,
-} from '../adapter.ts'
-import type { Element, Fragment } from '../elements.ts'
-import { MessageEncoder } from '../encoder.ts'
-import type { SendOptions } from '../events.ts'
-import { isProtocolMethodName, type ProtocolMethodName, ProtocolMethods } from '../methods.ts'
-import type { BotCapabilities, ChannelTarget } from '../target.ts'
-import { encodeJsonForm, type ResolvedMedia } from '../temp-media.ts'
-import { createProtocolError, type Login, LoginStatus, ProtocolErrorCode } from '../universal.ts'
+} from '@elysia-ai/protocol'
+import WebSocket from 'ws'
 import {
   satoriEventToProtocolDispatch,
   satoriLoginToElysiaLogin,

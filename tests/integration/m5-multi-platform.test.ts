@@ -23,6 +23,7 @@ import {
   createSatoriAdapterRuntime,
   SatoriAdapterConfigSchema,
   SatoriAdapterMode,
+  SatoriRemoteBot,
 } from '@elysia-ai/adapter-satori'
 import {
   TELEGRAM_PLATFORM,
@@ -69,7 +70,6 @@ import {
   ProtocolService,
   type SendOptions,
 } from '@elysia-ai/protocol'
-import { SatoriRemoteBot } from '@elysia-ai/protocol/satori'
 import {
   ChannelRoutingMode,
   CommandServiceImpl,

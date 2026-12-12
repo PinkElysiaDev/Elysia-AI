@@ -8,28 +8,30 @@ import { createServer, type IncomingMessage, type Server, type ServerResponse } 
 import type { AddressInfo } from 'node:net'
 import type { Duplex } from 'node:stream'
 import { type Context, type Disposable, ElysiaError } from '@elysia-ai/kernel'
-import WebSocket, { WebSocketServer } from 'ws'
-import type { Bot } from '../adapter.ts'
-import { ElementType, h } from '../elements.ts'
-import { type BotStatusEvent, PROTOCOL_EVENT_NAMES, type ProtocolEventName } from '../events.ts'
 import {
+  type Bot,
+  type BotStatusEvent,
+  type Channel,
+  type ChannelTarget,
+  createProtocolError,
+  ElementType,
+  type Guild,
+  type GuildMember,
+  h,
   isProtocolMethodName,
+  LoginStatus,
+  type Message,
+  PROTOCOL_EVENT_NAMES,
+  ProtocolErrorCode,
+  type ProtocolEventName,
   type ProtocolMethodName,
   type ProtocolMethodSpec,
   ProtocolMethods,
-} from '../methods.ts'
-import { type ChannelTarget, validateChannelTarget } from '../target.ts'
-import type { ResolvedMedia } from '../temp-media.ts'
-import {
-  type Channel,
-  createProtocolError,
-  type Guild,
-  type GuildMember,
-  LoginStatus,
-  type Message,
-  ProtocolErrorCode,
+  type ResolvedMedia,
   type User,
-} from '../universal.ts'
+  validateChannelTarget,
+} from '@elysia-ai/protocol'
+import WebSocket, { WebSocketServer } from 'ws'
 import {
   elysiaChannelToSatoriChannel,
   elysiaGuildToSatoriGuild,

@@ -12,14 +12,14 @@ import {
   parseExactSecretReference,
 } from '@elysia-ai/kernel'
 import type { WsReconnectPolicy } from '@elysia-ai/protocol'
+import { type SatoriAdapterConfig, SatoriAdapterConfigSchema, SatoriAdapterMode } from './config.ts'
 import {
   SATORI_PROTOCOL_VERSION,
   SatoriClientAdapter,
   type SatoriDnsLookupFn,
   type SatoriFetchLike,
   SatoriServer,
-} from '@elysia-ai/protocol/satori'
-import { type SatoriAdapterConfig, SatoriAdapterConfigSchema, SatoriAdapterMode } from './config.ts'
+} from './satori/index.ts'
 
 export {
   type SatoriAdapterClientConfig,
@@ -31,6 +31,7 @@ export {
   type SatoriAdapterServerConfig,
   SatoriAdapterServerConfigSchema,
 } from './config.ts'
+export * from './satori/index.ts'
 
 /** Canonical workspace package identifier for `@elysia-ai/adapter-satori`. */
 export const SATORI_ADAPTER_PACKAGE_NAME = '@elysia-ai/adapter-satori' as const

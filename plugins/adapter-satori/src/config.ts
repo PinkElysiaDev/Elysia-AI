@@ -3,6 +3,7 @@
  * for `@elysia-ai/adapter-satori`.
  */
 
+import { z } from 'zod'
 import {
   DEFAULT_SATORI_BASE_PATH,
   DEFAULT_SATORI_HEARTBEAT_INTERVAL_MS,
@@ -16,8 +17,7 @@ import {
   DEFAULT_SATORI_PROXY_TIMEOUT_MS,
   DEFAULT_SATORI_REPLAY_WINDOW_MS,
   DEFAULT_SATORI_REQUEST_TIMEOUT_MS,
-} from '@elysia-ai/protocol/satori'
-import { z } from 'zod'
+} from './satori/index.ts'
 
 const KIBIBYTE = 1024
 const MIN_PORT = 0

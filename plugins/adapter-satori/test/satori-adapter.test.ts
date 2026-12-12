@@ -17,12 +17,12 @@ import {
   type SendOptions,
   type User,
 } from '@elysia-ai/protocol'
-import { SatoriRemoteBot } from '@elysia-ai/protocol/satori'
 import { afterEach, describe, expect, it } from 'vitest'
 import satoriAdapterPlugin, {
   createSatoriAdapterRuntime,
   SatoriAdapterConfigSchema,
   SatoriAdapterMode,
+  SatoriRemoteBot,
 } from '../src/index.ts'
 
 const TEST_SERVER_TOKEN = 'adapter-satori-super-secret-token-2026'

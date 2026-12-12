@@ -9,8 +9,6 @@ import {
   type KernelHandle,
   RootChildGroup,
 } from '@elysia-ai/kernel'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import WebSocket from 'ws'
 import {
   Bot,
   type BotCapabilities,
@@ -33,7 +31,9 @@ import {
   type ResolvedMedia,
   type SendOptions,
   type User,
-} from '../src/index.ts'
+} from '@elysia-ai/protocol'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import WebSocket from 'ws'
 import { normalizeSatoriTimestamp } from '../src/satori/codec.ts'
 import {
   filterSafeSatoriProxyUrls,

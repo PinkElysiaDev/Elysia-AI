@@ -5,43 +5,40 @@
 
 import { randomUUID } from 'node:crypto'
 import {
+  type BotStatusEvent,
+  type Channel,
+  type ChannelTarget,
+  ChannelType,
+  createProtocolError,
   type Element,
   type ElementAttrsMap,
   ElementType,
   type Fragment,
-  h,
-  type ParseElementOptions,
-} from '../elements.ts'
-import {
-  type BotStatusEvent,
+  type Guild,
+  type GuildMember,
   GuildMemberChangeAction,
   type GuildMemberChangedEvent,
+  h,
   type InboundMessageEvent,
   type InteractionEvent,
   InteractionKind,
-  type MessageDeletedEvent,
-  type MessageUpdatedEvent,
-  type ProtocolEventName,
-  ProtocolRequestKind,
-  type RequestEvent,
-} from '../events.ts'
-import { isProtocolMethodName, type ProtocolMethodName } from '../methods.ts'
-import type { ChannelTarget } from '../target.ts'
-import {
-  type Channel,
-  ChannelType,
-  createProtocolError,
-  type Guild,
-  type GuildMember,
+  isProtocolMethodName,
   type Login,
   LoginStatus,
   type Message,
   type MessageAuthor,
+  type MessageDeletedEvent,
   type MessageQuoteRef,
+  type MessageUpdatedEvent,
+  type ParseElementOptions,
   ProtocolErrorCode,
+  type ProtocolEventName,
   ProtocolLimits,
+  type ProtocolMethodName,
+  ProtocolRequestKind,
+  type RequestEvent,
   type User,
-} from '../universal.ts'
+} from '@elysia-ai/protocol'
 import { formatFederatedPlatform } from './shared.ts'
 import { filterSafeSatoriProxyUrls } from './ssrf.ts'
 import {
