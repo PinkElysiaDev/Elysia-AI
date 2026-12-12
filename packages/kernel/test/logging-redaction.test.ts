@@ -201,16 +201,19 @@ describe('SecretRedactor & Two-Layer Zero-Leak Pipeline', () => {
   })
 
   it('replaces active secret sets cleanly and safely redacts circular/special values', () => {
-    const redactor = createSecretRedactor([TEST_SECRET])
-    expect(redactor.redactString(`key=${TEST_SECRET}`)).toBe(`key=${VALUE_REDACTED_MARKER}`)
+    const customVaultSecret = 'vault-token-alpha-998877'
+    const redactor = createSecretRedactor([customVaultSecret])
+    expect(redactor.redactString(`key=${customVaultSecret}`)).toBe(`key=${VALUE_REDACTED_MARKER}`)
     expect(isSensitiveFieldName('x_api_key')).toBe(true)
     expect(isSensitiveFieldName('clientCredential')).toBe(true)
     expect(isSensitiveFieldName('displayName')).toBe(false)
 
-    const replacementSecret = 'sk-rotated-new-999111'
+    const replacementSecret = 'vault-token-beta-999111'
     redactor.replaceAll([replacementSecret])
-    expect(redactor.redactString(TEST_SECRET)).toBe(TEST_SECRET)
+    expect(redactor.redactString(customVaultSecret)).toBe(customVaultSecret)
     expect(redactor.redactString(replacementSecret)).toBe(VALUE_REDACTED_MARKER)
+    // Inline provider API keys (sk-*) remain unconditionally redacted even when not registered.
+    expect(redactor.redactString(TEST_SECRET)).toBe(VALUE_REDACTED_MARKER)
 
     const sharedNode = { label: `shared ${replacementSecret}` }
     const circularPayload: Record<string, unknown> = {

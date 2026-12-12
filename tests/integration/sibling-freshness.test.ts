@@ -1,8 +1,11 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { pathToFileURL } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
+// @ts-expect-error Untyped ESM script; narrowed via EnsureBuiltModule below.
+import * as ensureBuiltRaw from '../../scripts/ensure-built.mjs'
+// @ts-expect-error Untyped ESM script; narrowed via SwitchDepModeModule below.
+import * as switchDepModeRaw from '../../scripts/switch-dep-mode.mjs'
 
 interface EnsureBuiltModule {
   findStaleSiblingDependencies(rootDir?: string): Array<{
@@ -37,10 +40,8 @@ interface SwitchDepModeModule {
   runSwitchDepModeCli(argv?: readonly string[]): number
 }
 
-const REPO_ROOT = path.resolve(import.meta.dirname, '..', '..', '..')
-const { ensureWorkspaceBuilt, findStaleSiblingDependencies } = (await import(
-  pathToFileURL(path.join(REPO_ROOT, 'scripts', 'ensure-built.mjs')).href
-)) as EnsureBuiltModule
+const { ensureWorkspaceBuilt, findStaleSiblingDependencies } =
+  ensureBuiltRaw as unknown as EnsureBuiltModule
 const {
   EXIT_DRIFT,
   EXIT_ERROR,
@@ -50,9 +51,7 @@ const {
   MODE_SEMVER,
   runSwitchDepModeCli,
   switchDependencyMode,
-} = (await import(
-  pathToFileURL(path.join(REPO_ROOT, 'scripts', 'switch-dep-mode.mjs')).href
-)) as SwitchDepModeModule
+} = switchDepModeRaw as unknown as SwitchDepModeModule
 
 const tempRoots: string[] = []
 

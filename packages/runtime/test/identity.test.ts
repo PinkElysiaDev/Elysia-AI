@@ -611,6 +611,7 @@ describe('IdentityService single-flight provisioning, golden removal, atomic fla
       mergedPairs: [
         { fromUserId: splitLegacy.id, toUserId: splitTarget.id, platformUid: 'open_conflict_2' },
       ],
+      rebindFailures: [],
     })
     expect(emittedEvents).toHaveLength(0)
 

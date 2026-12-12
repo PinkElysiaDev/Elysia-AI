@@ -11,7 +11,7 @@ import {
   waitForEvent,
 } from '../src/index.ts'
 
-const EXPECTED_CORE_TABLE_COUNT = 12
+const EXPECTED_CORE_TABLE_COUNT = 11
 const SHORT_EVENT_TIMEOUT_MS = 30
 
 describe('@elysia-ai/test-utils Shared Fixtures', () => {
@@ -69,7 +69,7 @@ describe('@elysia-ai/test-utils Shared Fixtures', () => {
     ).rejects.toThrow('manual-cancel')
   })
 
-  it('creates isolated in-memory SQLite databases migrated with all 12 core tables', async () => {
+  it('creates isolated in-memory SQLite databases migrated with all 11 core tables', async () => {
     await using memoryDb = await createMemoryDb()
     expect(memoryDb.migrationReports[0]?.applied).toEqual(['0001_init_core'])
 

@@ -1,8 +1,9 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { pathToFileURL } from 'node:url'
 import { afterEach, describe, expect, it } from 'vitest'
+// @ts-expect-error Untyped ESM gate script; narrowed via CheckCapabilitiesModule below.
+import * as checkCapabilitiesRaw from '../../scripts/check-capabilities.mjs'
 
 interface CheckCapabilitiesModule {
   readonly CAPABILITY_RULE_CODE: string
@@ -21,15 +22,12 @@ interface CheckCapabilitiesModule {
   }
 }
 
-const REPO_ROOT = path.resolve(import.meta.dirname, '..', '..', '..')
 const {
   auditCapabilities,
   CAPABILITY_MISSING_MANIFEST_CODE,
   CAPABILITY_RULE_CODE,
   CAPABILITY_UNANALYZABLE_CODE,
-} = (await import(
-  pathToFileURL(path.join(REPO_ROOT, 'scripts', 'check-capabilities.mjs')).href
-)) as CheckCapabilitiesModule
+} = checkCapabilitiesRaw as unknown as CheckCapabilitiesModule
 
 const tempRoots: string[] = []
 

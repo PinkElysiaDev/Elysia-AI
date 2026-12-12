@@ -67,7 +67,7 @@ const BOOTSTRAP_SCRIPT_PATH = path.resolve(TEST_DIR, '../src/bootstrap.ts')
 const BIN_SCRIPT_PATH = path.resolve(TEST_DIR, '../src/bin.ts')
 
 const TEMP_DIR_PREFIX = 'elysia-cli-m1-'
-const EXPECTED_CORE_TABLE_COUNT = 12
+const EXPECTED_CORE_TABLE_COUNT = 11
 const ADMIN_TOKEN_HEX_LENGTH = 64
 const POSIX_PERMISSION_MASK = 0o777
 const POSIX_OWNER_ONLY_MODE = 0o600
