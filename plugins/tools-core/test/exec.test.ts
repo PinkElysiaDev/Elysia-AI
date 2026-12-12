@@ -1,9 +1,15 @@
+import { mkdtemp, rm } from 'node:fs/promises'
+import os from 'node:os'
+import path from 'node:path'
 import {
   AgentEventName,
   createApprovalBroker,
   createFiveGateToolPipeline,
+  createSandboxBackend,
   createToolRegistry,
+  DisabledSandboxBackend,
   EventAppender,
+  probeHostSandbox,
   type SandboxBackend,
   SandboxBackendId,
   SandboxErrorCode,
@@ -171,5 +177,103 @@ describe('Opt-in sandboxed core.exec tool', () => {
     expect(capturedExecs[0]?.command).toBe('node')
     expect(capturedExecs[0]?.args).toEqual(['-v'])
     expect(capturedExecs[0]?.mode).toBe(SandboxMode.WORKSPACE_WRITE)
+  })
+
+  it('executes a real OS node child process through core.exec without mocking spawn', async () => {
+    const tempWorkspace = await mkdtemp(path.join(os.tmpdir(), 'elysia-core-exec-real-'))
+    activeCleanups.push(() =>
+      rm(tempWorkspace, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 }),
+    )
+
+    const connection = createSqliteConnection({ filename: SQLITE_MEMORY_PATH })
+    activeCleanups.push(() => connection.close())
+    const runner = new MigrationRunner({
+      db: connection.kysely,
+      dialect: DbDialect.SQLITE,
+      sqliteDb: connection.raw,
+    })
+    await runner.migrateToLatest()
+
+    const kernel = createKernel({
+      rootDir: tempWorkspace,
+      logLevel: LogLevel.ERROR,
+      logDestination: { write() {} },
+    })
+    activeCleanups.push(async () => {
+      await kernel.shutdown({ reason: ShutdownReason.MANUAL, exitCode: 0 })
+    })
+
+    const db = {
+      dialect: 'sqlite' as const,
+      kysely: connection.kysely,
+      transaction: <T>(fn: (trx: typeof connection.kysely) => Promise<T>) =>
+        connection.kysely.transaction().execute(fn),
+    }
+    const appender = new EventAppender({ db, ctx: kernel.root })
+    const session = await appender.createSession({
+      conversationKey: 'test:core-exec-real-os',
+      platform: 'cli',
+      botId: 'local',
+      channelId: 'local',
+      modelId: 'mock/test',
+    })
+    const registry = createToolRegistry()
+    registry.register(createExecTool())
+    const broker = createApprovalBroker({ db, ctx: kernel.root })
+    kernel.root.on(AgentEventName.APPROVAL_REQUESTED, (event) => {
+      void broker.resolveApproval({
+        approvalId: event.approvalId,
+        decision: ApprovalStatus.APPROVED,
+        resolvedByUserId: 'admin-real',
+      })
+    })
+
+    const hostProbe = await probeHostSandbox()
+    const isIsolatedBackendAvailable =
+      hostProbe.isAvailable && hostProbe.backendId !== SandboxBackendId.OFF
+    const realBackend = isIsolatedBackendAvailable
+      ? await createSandboxBackend({
+          mode: SandboxMode.WORKSPACE_WRITE,
+          workspaceRoot: tempWorkspace,
+        })
+      : new DisabledSandboxBackend()
+
+    const realPipeline = createFiveGateToolPipeline(kernel.root, registry, {
+      workspaceRoot: tempWorkspace,
+      sandboxPolicy: {
+        mode: isIsolatedBackendAvailable ? SandboxMode.WORKSPACE_WRITE : SandboxMode.OFF,
+        workspaceRoot: tempWorkspace,
+      },
+      sandboxBackend: realBackend,
+      approvalBroker: broker,
+    })
+
+    const resultItem = await realPipeline.executeCall(
+      {
+        toolCallId: 'call_exec_real_node',
+        toolName: EXEC_TOOL_NAME,
+        rawInput: {
+          command: process.execPath,
+          args: ['-e', "console.log('ok')"],
+          ...(isIsolatedBackendAvailable
+            ? {}
+            : { escalationJustification: 'CI container lacks bwrap; approved real node probe' }),
+        },
+      },
+      {
+        sessionId: session.id,
+        turnId: 'turn-real-1',
+        stepId: 'step-real-1',
+        principal: { userId: 'admin-real', displayName: 'Admin', role: 'admin', isAdmin: true },
+        signal: new AbortController().signal,
+      },
+    )
+
+    expect(resultItem.result.ok).toBe(true)
+    const outputText = resultItem.result.content
+      .map((block) => ('text' in block ? block.text : ''))
+      .join('\n')
+    expect(outputText).toContain('exitCode: 0')
+    expect(outputText).toContain('ok')
   })
 })

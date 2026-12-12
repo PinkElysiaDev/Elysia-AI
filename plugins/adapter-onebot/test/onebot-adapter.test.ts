@@ -1412,6 +1412,39 @@ describe('OneBot 11 Forward WS, Reverse WS, HTTP modes, and media caching', () =
       await eagerAdapter.stop()
     }
   })
+
+  it('exercises default un-mocked fetchPinnedWhitelistedMedia SSRF guard against a real loopback HTTP server', async () => {
+    let serverHitCount = 0
+    const mediaServer = createServer((_req, res) => {
+      serverHitCount += 1
+      res.writeHead(200, { 'content-type': 'image/png' })
+      res.end(Buffer.from([0x89, 0x50, 0x4e, 0x47]))
+    })
+    await new Promise<void>((resolve) => mediaServer.listen(0, '127.0.0.1', () => resolve()))
+    const port = (mediaServer.address() as AddressInfo).port
+
+    try {
+      // Omit fetchFn completely so OneBotBot takes the real default fetchPinnedWhitelistedMedia path.
+      const defaultPinnedBot = new OneBotBot(kernel.root, '777004', {
+        rateLimiter: new OneBotGuildRateLimiter({}),
+        config: OneBotConfigSchema.parse({
+          mode: OneBotMode.WS,
+          endpoint: 'ws://127.0.0.1:3001',
+          mediaCache: { policy: 'on-demand', allowedHosts: ['127.0.0.1'] },
+        }),
+      })
+
+      await expect(
+        defaultPinnedBot.resolveOneBotMedia(`http://127.0.0.1:${String(port)}/pic.png`),
+      ).rejects.toMatchObject({
+        code: ProtocolErrorCode.INVALID_MEDIA_URI,
+      })
+      // Pinned SSRF guard MUST block loopback BEFORE sending any HTTP request to the loopback server.
+      expect(serverHitCount).toBe(0)
+    } finally {
+      await new Promise<void>((resolve) => mediaServer.close(() => resolve()))
+    }
+  })
 })
 
 function captureUncaughtExceptions(): {
