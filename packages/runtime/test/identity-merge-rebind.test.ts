@@ -121,4 +121,114 @@ describe('IdentityService merge rebind failure surfacing and idempotent retry (R
       await kernel.shutdown({ reason: ShutdownReason.MANUAL })
     }
   })
+
+  it('captures event-bus ctx.on("identity/users-merged") errors, persists across restart, and converges via retryPendingRebinds() (R5-N5 / R4-N12)', async () => {
+    const fs = await import('node:fs/promises')
+    const os = await import('node:os')
+    const path = await import('node:path')
+    const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'elysia-rebind-persist-'))
+    const dbPath = path.join(tempDir, 'rebind.db')
+
+    const makeConfigPlugin = () =>
+      class FileConfigService extends Service {
+        static readonly provide = 'config' as const
+        private readonly snapshot = Object.freeze({
+          rev: 1,
+          path: 'inline',
+          data: ElysiaRootConfigSchema.parse({
+            database: { dialect: 'sqlite', url: `file:${dbPath}` },
+          }),
+        })
+        constructor(ownerCtx: Context) {
+          super(ownerCtx, 'config')
+        }
+        getSnapshot() {
+          return this.snapshot
+        }
+      }
+
+    try {
+      // Boot #1: event-bus subscriber (NOT direct onUsersMerged hook) throws during merge.
+      const kernel1 = await createKernel({
+        rootDir: tempDir,
+        logLevel: LogLevel.ERROR,
+        logDestination: { write() {} },
+      })
+      let legacyId!: string
+      let targetId!: string
+      try {
+        await kernel1.mountRootChild(RootChildGroup.CONTROL_PLANE, makeConfigPlugin())
+        await kernel1.mountRootChild(RootChildGroup.DATABASE, DatabaseService)
+        await kernel1.mountRootChild(RootChildGroup.BUSINESS, IdentityServiceImpl)
+
+        const legacy = await kernel1.root.identity.resolveOrCreateAccount({
+          platform: 'bililive',
+          platformUid: 'evt-uid-1',
+          displayName: 'EventLegacy',
+        })
+        const target = await kernel1.root.identity.resolveOrCreateAccount({
+          platform: 'bililive-open',
+          platformUid: 'evt-uid-1',
+          displayName: 'EventTarget',
+        })
+        legacyId = legacy.id
+        targetId = target.id
+
+        kernel1.root.on('identity/users-merged', async function failingBusSubscriber() {
+          throw new Error('event bus subscriber transient failure')
+        })
+
+        const report = await kernel1.root.identity.migratePlatformDomain({
+          fromPlatform: 'bililive',
+          toPlatform: 'bililive-open',
+          shouldMigrateUid: () => true,
+        })
+        expect(report.rebindFailures).toHaveLength(1)
+        expect(report.rebindFailures[0]).toMatchObject({
+          listenerName: 'event:identity/users-merged:failingBusSubscriber',
+          errorMessage: 'event bus subscriber transient failure',
+        })
+      } finally {
+        await kernel1.shutdown({ reason: ShutdownReason.MANUAL })
+      }
+
+      // Boot #2 (fresh process/kernel after restart): persisted failure survives and replays cleanly.
+      const kernel2 = await createKernel({
+        rootDir: tempDir,
+        logLevel: LogLevel.ERROR,
+        logDestination: { write() {} },
+      })
+      try {
+        await kernel2.mountRootChild(RootChildGroup.CONTROL_PLANE, makeConfigPlugin())
+        await kernel2.mountRootChild(RootChildGroup.DATABASE, DatabaseService)
+        await kernel2.mountRootChild(RootChildGroup.BUSINESS, IdentityServiceImpl)
+
+        const pendingBefore = await kernel2.root.identity.listPendingRebindFailures()
+        expect(pendingBefore).toHaveLength(1)
+        expect(pendingBefore[0]?.mergedPairs).toEqual([
+          { fromUserId: legacyId, toUserId: targetId, platformUid: 'evt-uid-1' },
+        ])
+
+        const replayed: Array<{ readonly fromUserId: string; readonly toUserId: string }> = []
+        kernel2.root.on('identity/users-merged', async (event) => {
+          for (const pair of event.mergedPairs) {
+            replayed.push({ fromUserId: pair.fromUserId, toUserId: pair.toUserId })
+          }
+        })
+
+        const retryReport = await kernel2.root.identity.retryPendingRebinds()
+        expect(retryReport.attemptedCount).toBe(1)
+        expect(retryReport.resolvedIds).toEqual([pendingBefore[0]?.id])
+        expect(retryReport.remainingFailures).toEqual([])
+        expect(replayed).toEqual([{ fromUserId: legacyId, toUserId: targetId }])
+
+        const pendingAfter = await kernel2.root.identity.listPendingRebindFailures()
+        expect(pendingAfter).toEqual([])
+      } finally {
+        await kernel2.shutdown({ reason: ShutdownReason.MANUAL })
+      }
+    } finally {
+      await fs.rm(tempDir, { recursive: true, force: true })
+    }
+  })
 })

@@ -154,6 +154,7 @@ export {
 } from './identity/bind-code.ts'
 export {
   type AdminIdentityRecord,
+  IDENTITY_REBIND_FAILURE_PLUGIN_ID,
   IdentityErrorCode,
   type IdentityLinkRecord,
   type IdentityMergeRebindFailure,
@@ -163,12 +164,15 @@ export {
   type LinkPlatformInput,
   type MigratePlatformDomainInput,
   type MigratePlatformDomainResult,
+  type PersistedIdentityRebindFailure,
   type Principal,
   type RebindMergedUsersInput,
   type RebindMergedUsersResult,
   type RedeemBindCodeInput,
   type RedeemBindCodeResult,
   type ResolveOrCreateAccountInput,
+  type RetryPendingRebindsOptions,
+  type RetryPendingRebindsResult,
   type UnlinkPlatformOptions,
   UserFlag,
   type UserRecord,

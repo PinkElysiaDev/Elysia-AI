@@ -19,7 +19,11 @@ import {
   RpcAccessLevel,
 } from '../contracts/rpc.ts'
 import { WebuiErrorCode } from '../contracts/types.ts'
-import { probeOptionalService, redactSecretStringsDeep } from '../webui-errors.ts'
+import {
+  probeOptionalService,
+  redactSecretStringsDeep,
+  requireOptionalService,
+} from '../webui-errors.ts'
 import { registerChannelsRpcRoutes } from './channels.ts'
 import {
   type BuiltinRpcRegistrationDeps,
@@ -410,9 +414,137 @@ function registerDiagnosticsQueryRpcs(deps: BuiltinRpcRegistrationDeps): readonl
   ]
 }
 
+const IdentityMergedPairSchema = z
+  .object({
+    fromUserId: z.string(),
+    toUserId: z.string(),
+    platformUid: z.string().optional(),
+  })
+  .strict()
+
+const PersistedIdentityRebindFailureSchema = z
+  .object({
+    id: z.string(),
+    listenerName: z.string(),
+    errorMessage: z.string(),
+    fromPlatform: z.string(),
+    toPlatform: z.string(),
+    mergedPairs: z.array(IdentityMergedPairSchema),
+    retryCount: z.number().int().min(0),
+    createdAt: z.number().int().min(0),
+    updatedAt: z.number().int().min(0),
+  })
+  .strict()
+
+const IdentityListRebindFailuresOutputSchema = z
+  .object({
+    items: z.array(PersistedIdentityRebindFailureSchema),
+  })
+  .strict()
+
+const IdentityRetryRebindFailuresInputSchema = z
+  .object({
+    failureId: z.string().trim().min(MIN_NON_EMPTY_LENGTH).optional(),
+  })
+  .strict()
+  .prefault({})
+
+const IdentityRetryRebindFailuresOutputSchema = z
+  .object({
+    attemptedCount: z.number().int().min(0),
+    resolvedIds: z.array(z.string()),
+    remainingFailures: z.array(PersistedIdentityRebindFailureSchema),
+  })
+  .strict()
+
+interface IdentityRebindServiceSeam {
+  listPendingRebindFailures(): Promise<
+    readonly {
+      readonly id: string
+      readonly listenerName: string
+      readonly errorMessage: string
+      readonly fromPlatform: string
+      readonly toPlatform: string
+      readonly mergedPairs: readonly {
+        readonly fromUserId: string
+        readonly toUserId: string
+        readonly platformUid?: string
+      }[]
+      readonly retryCount: number
+      readonly createdAt: number
+      readonly updatedAt: number
+    }[]
+  >
+  retryPendingRebinds(options?: { readonly failureId?: string }): Promise<{
+    readonly attemptedCount: number
+    readonly resolvedIds: readonly string[]
+    readonly remainingFailures: readonly {
+      readonly id: string
+      readonly listenerName: string
+      readonly errorMessage: string
+      readonly fromPlatform: string
+      readonly toPlatform: string
+      readonly mergedPairs: readonly {
+        readonly fromUserId: string
+        readonly toUserId: string
+        readonly platformUid?: string
+      }[]
+      readonly retryCount: number
+      readonly createdAt: number
+      readonly updatedAt: number
+    }[]
+  }>
+}
+
+function registerIdentityRebindRpcs(deps: BuiltinRpcRegistrationDeps): readonly Disposable[] {
+  return [
+    deps.registerRpc({
+      namespace: 'identity',
+      method: 'listRebindFailures',
+      summary: 'List unresolved persisted identity merge rebind failures (owner only)',
+      access: RpcAccessLevel.OWNER,
+      input: EmptyInputSchema,
+      output: IdentityListRebindFailuresOutputSchema,
+      handler: async () => {
+        const identity = requireOptionalService<IdentityRebindServiceSeam>(deps.ctx, 'identity')
+        const items = await identity.listPendingRebindFailures()
+        return {
+          items: items.map((item) => ({
+            ...item,
+            mergedPairs: item.mergedPairs.map((pair) => ({ ...pair })),
+          })),
+        }
+      },
+    }),
+    deps.registerRpc({
+      namespace: 'identity',
+      method: 'retryRebindFailures',
+      summary:
+        'Idempotently retry unresolved persisted identity merge rebind failures (owner only)',
+      access: RpcAccessLevel.OWNER,
+      input: IdentityRetryRebindFailuresInputSchema,
+      output: IdentityRetryRebindFailuresOutputSchema,
+      handler: async (input) => {
+        const identity = requireOptionalService<IdentityRebindServiceSeam>(deps.ctx, 'identity')
+        const outcome = await identity.retryPendingRebinds(
+          input.failureId !== undefined ? { failureId: input.failureId } : undefined,
+        )
+        return {
+          attemptedCount: outcome.attemptedCount,
+          resolvedIds: [...outcome.resolvedIds],
+          remainingFailures: outcome.remainingFailures.map((item) => ({
+            ...item,
+            mergedPairs: item.mergedPairs.map((pair) => ({ ...pair })),
+          })),
+        }
+      },
+    }),
+  ]
+}
+
 /**
  * Register zero-DB control plane health, manifest, L2 restart, log tail, plugin diagnostics,
- * and multi-bot channels/routing RPCs.
+ * multi-bot channels/routing, and identity rebind repair RPCs.
  *
  * @param deps - Shared control plane route dependencies.
  * @returns Array of cleanup {@link Disposable} handles.
@@ -424,5 +556,6 @@ export function registerDiagnosticsRpcRoutes(
     ...registerSystemRpcs(deps),
     ...registerDiagnosticsQueryRpcs(deps),
     ...registerChannelsRpcRoutes(deps),
+    ...registerIdentityRebindRpcs(deps),
   ]
 }

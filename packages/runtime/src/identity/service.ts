@@ -2,18 +2,24 @@ import { randomUUID } from 'node:crypto'
 import {
   CacheInvalidationEntity,
   createBitwiseToggleExpression,
+  decodeJsonbColumn,
+  encodeJsonbParameter,
   hasBitFlag,
   PolicySubjectType,
+  ScheduledJobStatus,
+  ScheduleType,
   UserFlag,
 } from '@elysia-ai/database'
 import {
   type Awaitable,
   asUserId,
   type Context,
+  collectEventCallbacks,
   type Disposable,
   ElysiaError,
   ErrorDomain,
   type IdentityUsersMergedEvent,
+  isPlainRecord,
   type MergedUserPair,
   type PermissionLevelConfig,
   Service,
@@ -35,6 +41,13 @@ import {
 const IDENTITY_SERVICE_KEY = 'identity' as const
 const IDENTITY_LOGGER_SCOPE = 'identity'
 const IDENTITY_EFFECT_LABEL = 'identity:lifecycle'
+const IDENTITY_USERS_MERGED_EVENT = 'identity/users-merged' as const
+/** Durable `scheduled_jobs.plugin_id` tag storing unresolved identity merge rebind failures across restarts. */
+export const IDENTITY_REBIND_FAILURE_PLUGIN_ID = 'core:identity-rebind' as const
+const REBIND_FAILURE_ID_PREFIX = 'rebind:'
+const REBIND_FAILURE_JOB_NAME_PREFIX = 'identity-rebind:'
+const REBIND_FAILURE_TIMEZONE = 'UTC'
+const EMPTY_TARGET_JSON = '{}'
 const DEFAULT_MEMBER_RANK = 10
 const DEFAULT_GUEST_RANK = 0
 const DEFAULT_CACHE_MAX_SIZE = 10_000
@@ -204,6 +217,44 @@ export interface MigratePlatformDomainInput {
   readonly dryRun?: boolean
 }
 
+/** Persisted unresolved merge rebind failure record stored across restarts (`R4-N12`). */
+export interface PersistedIdentityRebindFailure {
+  /** Stable identifier of the persisted failure record (`rebind:<uuid>`). */
+  readonly id: string
+  /** Name of the failing direct hook or event-bus listener. */
+  readonly listenerName: string
+  /** Most recent error message captured from the failing listener. */
+  readonly errorMessage: string
+  /** Source platform recorded on the merge event. */
+  readonly fromPlatform: string
+  /** Target platform recorded on the merge event. */
+  readonly toPlatform: string
+  /** Exact `(fromUserId -> toUserId)` pairs requiring idempotent replay. */
+  readonly mergedPairs: readonly MergedUserPair[]
+  /** Number of retry attempts performed so far. */
+  readonly retryCount: number
+  /** UTC epoch milliseconds when the failure was first recorded. */
+  readonly createdAt: number
+  /** UTC epoch milliseconds when the record was last updated. */
+  readonly updatedAt: number
+}
+
+/** Optional filter accepted by {@link IdentityService.retryPendingRebinds}. */
+export interface RetryPendingRebindsOptions {
+  /** When provided, retry only the specified persisted failure record ID. */
+  readonly failureId?: string
+}
+
+/** Outcome returned by {@link IdentityService.retryPendingRebinds}. */
+export interface RetryPendingRebindsResult {
+  /** Total persisted failure records attempted during this repair pass. */
+  readonly attemptedCount: number
+  /** Record IDs whose replay succeeded with zero listener failures and were marked completed. */
+  readonly resolvedIds: readonly string[]
+  /** Remaining unresolved persisted failures after the retry pass. */
+  readonly remainingFailures: readonly PersistedIdentityRebindFailure[]
+}
+
 /** Summary returned by {@link IdentityService.migratePlatformDomain}. */
 export interface MigratePlatformDomainResult {
   /** Whether the call ran in read-only dry-run mode. */
@@ -280,6 +331,14 @@ export interface IdentityService extends Service {
    * for previously merged `(fromUserId -> toUserId)` pairs after transient failures (`R4-N12`).
    */
   rebindMergedUsers(input: RebindMergedUsersInput): Promise<RebindMergedUsersResult>
+  /**
+   * List unresolved persisted identity merge rebind failures surviving restarts (`R4-N12`).
+   */
+  listPendingRebindFailures(): Promise<readonly PersistedIdentityRebindFailure[]>
+  /**
+   * Idempotently retry unresolved persisted merge rebind failures and mark resolved records complete.
+   */
+  retryPendingRebinds(options?: RetryPendingRebindsOptions): Promise<RetryPendingRebindsResult>
 }
 
 interface RuntimeIdentityConfigExtension {
@@ -305,6 +364,50 @@ interface RawUserRow {
   readonly deleted_at: number | null
   readonly created_at: number
   readonly updated_at: number
+}
+
+interface RawPersistedRebindRow {
+  readonly id: string
+  readonly payload_json: string
+  readonly last_error: string | null
+  readonly retry_count: number
+  readonly created_at: number
+  readonly updated_at: number
+}
+
+function parsePersistedRebindFailureRow(
+  row: RawPersistedRebindRow,
+): PersistedIdentityRebindFailure {
+  const decoded = decodeJsonbColumn(row.payload_json)
+  const record: Record<string, unknown> = isPlainRecord(decoded) ? decoded : {}
+  const rawPairs = Array.isArray(record.mergedPairs) ? record.mergedPairs : []
+  const mergedPairs: MergedUserPair[] = []
+  for (const item of rawPairs) {
+    if (
+      isPlainRecord(item) &&
+      typeof item.fromUserId === 'string' &&
+      typeof item.toUserId === 'string'
+    ) {
+      mergedPairs.push(
+        Object.freeze({
+          fromUserId: asUserId(item.fromUserId),
+          toUserId: asUserId(item.toUserId),
+          platformUid: typeof item.platformUid === 'string' ? item.platformUid : '',
+        }),
+      )
+    }
+  }
+  return Object.freeze({
+    id: row.id,
+    listenerName: typeof record.listenerName === 'string' ? record.listenerName : 'unknown',
+    errorMessage: row.last_error ?? '',
+    fromPlatform: typeof record.fromPlatform === 'string' ? record.fromPlatform : 'repair',
+    toPlatform: typeof record.toPlatform === 'string' ? record.toPlatform : 'repair',
+    mergedPairs: Object.freeze(mergedPairs),
+    retryCount: row.retry_count,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  })
 }
 
 function buildAccountCacheKey(platform: string, platformUid: string): string {
@@ -869,32 +972,134 @@ export class IdentityServiceImpl extends Service implements IdentityService {
       mergedPairs: normalizedPairs,
       timestamp: input.timestamp ?? this.now(),
     })
-    const rebindFailures = await this.dispatchUsersMergedListeners(event)
+    const rebindFailures = await this.dispatchUsersMergedListeners(event, true)
     return Object.freeze({ attemptedPairs: normalizedPairs, rebindFailures })
+  }
+
+  /** @inheritdoc */
+  async listPendingRebindFailures(): Promise<readonly PersistedIdentityRebindFailure[]> {
+    const rows = await this.ctx.db.kysely
+      .selectFrom('scheduled_jobs')
+      .select(['id', 'payload_json', 'last_error', 'retry_count', 'created_at', 'updated_at'])
+      .where('plugin_id', '=', IDENTITY_REBIND_FAILURE_PLUGIN_ID)
+      .where('status', '=', ScheduledJobStatus.FAILED)
+      .orderBy('created_at', 'asc')
+      .execute()
+    return Object.freeze(rows.map(parsePersistedRebindFailureRow))
+  }
+
+  /** @inheritdoc */
+  async retryPendingRebinds(
+    options?: RetryPendingRebindsOptions,
+  ): Promise<RetryPendingRebindsResult> {
+    const pending = await this.listPendingRebindFailures()
+    const targets =
+      options?.failureId !== undefined
+        ? pending.filter((item) => item.id === options.failureId)
+        : pending
+    const resolvedIds: string[] = []
+    const remainingFailures: PersistedIdentityRebindFailure[] = []
+
+    for (const record of targets) {
+      const now = this.now()
+      const event: IdentityUsersMergedEvent = Object.freeze({
+        fromPlatform: record.fromPlatform,
+        toPlatform: record.toPlatform,
+        mergedPairs: record.mergedPairs,
+        timestamp: now,
+      })
+      const failures = await this.dispatchUsersMergedListeners(event, false)
+      const nextRetryCount = record.retryCount + 1
+      if (failures.length === 0) {
+        await this.ctx.db.kysely
+          .updateTable('scheduled_jobs')
+          .set({
+            status: ScheduledJobStatus.COMPLETED,
+            retry_count: nextRetryCount,
+            last_run_at: now,
+            last_error: null,
+            updated_at: now,
+          })
+          .where('id', '=', record.id)
+          .execute()
+        resolvedIds.push(record.id)
+        continue
+      }
+
+      const combinedError = failures
+        .map((item) => `${item.listenerName}: ${item.errorMessage}`)
+        .join('; ')
+      await this.ctx.db.kysely
+        .updateTable('scheduled_jobs')
+        .set({
+          retry_count: nextRetryCount,
+          last_run_at: now,
+          last_error: combinedError,
+          updated_at: now,
+        })
+        .where('id', '=', record.id)
+        .execute()
+      remainingFailures.push(
+        Object.freeze({
+          ...record,
+          errorMessage: combinedError,
+          retryCount: nextRetryCount,
+          updatedAt: now,
+        }),
+      )
+    }
+
+    return Object.freeze({
+      attemptedCount: targets.length,
+      resolvedIds: Object.freeze(resolvedIds),
+      remainingFailures: Object.freeze(remainingFailures),
+    })
   }
 
   private async dispatchUsersMergedListeners(
     event: IdentityUsersMergedEvent,
+    shouldPersistFailures = true,
   ): Promise<readonly IdentityMergeRebindFailure[]> {
     const failures: IdentityMergeRebindFailure[] = []
     const logger = this.ctx.logger(IDENTITY_LOGGER_SCOPE)
 
-    const snapshots = [...this.usersMergedListeners]
-    if (snapshots.length > 0) {
-      const outcomes = await Promise.allSettled(
-        snapshots.map(async (entry) => {
-          await entry.listener(event)
-        }),
-      )
+    const directEntries = [...this.usersMergedListeners].map((entry) => ({
+      name: entry.name,
+      invoke: async () => {
+        await entry.listener(event)
+      },
+    }))
+
+    // Invoke event-bus subscribers directly via collectEventCallbacks so rejections are captured
+    // in rebindFailures rather than being swallowed by Cordis parallel error isolation (R5-N5).
+    const eventCallbacks = collectEventCallbacks(this.ctx, IDENTITY_USERS_MERGED_EVENT)
+    const eventEntries = eventCallbacks.map((callback, index) => ({
+      name:
+        typeof callback.name === 'string' && callback.name.length > 0
+          ? `event:${IDENTITY_USERS_MERGED_EVENT}:${callback.name}`
+          : `event:${IDENTITY_USERS_MERGED_EVENT}#${String(index)}`,
+      invoke: async () => {
+        await callback(event)
+      },
+    }))
+
+    const allEntries = [...directEntries, ...eventEntries]
+    if (allEntries.length > 0) {
+      const outcomes = await Promise.allSettled(allEntries.map((entry) => entry.invoke()))
       for (let i = 0; i < outcomes.length; i += 1) {
         const outcome = outcomes[i]
-        const entry = snapshots[i]
+        const entry = allEntries[i]
         if (outcome?.status === 'rejected' && entry !== undefined) {
           const errorMessage =
             outcome.reason instanceof Error ? outcome.reason.message : String(outcome.reason)
           logger.error(
-            { err: outcome.reason, listenerName: entry.name, pairCount: event.mergedPairs.length },
-            'identity merge downstream rebind listener failed (retryable via identity.rebindMergedUsers)',
+            {
+              err: outcome.reason,
+              listenerName: entry.name,
+              pairCount: event.mergedPairs.length,
+              mergedPairs: event.mergedPairs,
+            },
+            'identity merge downstream rebind listener failed (persisted for retry via identity.retryPendingRebinds)',
           )
           failures.push(
             Object.freeze({
@@ -907,24 +1112,58 @@ export class IdentityServiceImpl extends Service implements IdentityService {
       }
     }
 
-    try {
-      await this.ctx.parallel('identity/users-merged', event)
-    } catch (error: unknown) {
-      const errorMessage = error instanceof Error ? error.message : String(error)
-      logger.error(
-        { err: error, pairCount: event.mergedPairs.length },
-        'identity/users-merged parallel broadcast failed (retryable via identity.rebindMergedUsers)',
-      )
-      failures.push(
-        Object.freeze({
-          listenerName: 'event:identity/users-merged',
-          errorMessage,
-          mergedPairs: event.mergedPairs,
-        }),
-      )
+    if (shouldPersistFailures && failures.length > 0) {
+      await this.persistRebindFailures(event, failures)
     }
 
     return Object.freeze(failures)
+  }
+
+  private async persistRebindFailures(
+    event: IdentityUsersMergedEvent,
+    failures: readonly IdentityMergeRebindFailure[],
+  ): Promise<void> {
+    const now = this.now()
+    const logger = this.ctx.logger(IDENTITY_LOGGER_SCOPE)
+    for (const failure of failures) {
+      try {
+        await this.ctx.db.kysely
+          .insertInto('scheduled_jobs')
+          .values({
+            id: `${REBIND_FAILURE_ID_PREFIX}${randomUUID()}`,
+            name: `${REBIND_FAILURE_JOB_NAME_PREFIX}${failure.listenerName}`,
+            plugin_id: IDENTITY_REBIND_FAILURE_PLUGIN_ID,
+            schedule_type: ScheduleType.ONCE,
+            cron_expr: null,
+            run_at: event.timestamp,
+            timezone: REBIND_FAILURE_TIMEZONE,
+            target_json: EMPTY_TARGET_JSON,
+            payload_json: encodeJsonbParameter({
+              listenerName: failure.listenerName,
+              fromPlatform: event.fromPlatform,
+              toPlatform: event.toPlatform,
+              mergedPairs: failure.mergedPairs,
+            }),
+            status: ScheduledJobStatus.FAILED,
+            next_run_at: null,
+            last_run_at: now,
+            last_error: failure.errorMessage,
+            retry_count: 0,
+            created_at: now,
+            updated_at: now,
+          })
+          .execute()
+      } catch (persistError: unknown) {
+        logger.error(
+          {
+            err: persistError,
+            listenerName: failure.listenerName,
+            mergedPairs: failure.mergedPairs,
+          },
+          'failed to persist identity merge rebind failure record',
+        )
+      }
+    }
   }
 
   private async upsertIdentityLinkRow(record: IdentityLinkRecord): Promise<void> {

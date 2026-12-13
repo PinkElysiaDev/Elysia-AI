@@ -15,6 +15,7 @@ import { runConfigValidateCommand } from './commands/config-validate.ts'
 import { runDevCommand } from './commands/dev.ts'
 import { parseDoctorArgs, runDoctorCommand } from './commands/doctor.ts'
 import { parseExportSessionArgs, runExportSessionCommand } from './commands/export-session.ts'
+import { parseIdentityRebindArgs, runIdentityRebindCommand } from './commands/identity.ts'
 import { runInitCommand } from './commands/init.ts'
 import {
   parseSecretMigrateArgs,
@@ -71,6 +72,8 @@ const HELP_TEXT = `Elysia-AI CLI (${CLI_VERSION})
                                         创建时间戳备份（配置 + SQLite VACUUM INTO 快照，默认排除密钥库）
   doctor [--config <path>] [--json] [--fix-perms]
                                         全链路环境体检（Node 版本、配置/密钥、目录权限、端口与 SQLite 完整性）
+  identity rebind-failures [--retry] [--id <id>] [--from <uid> --to <uid>] [--json]
+                                        查看或幂等重放持久化的身份合并重绑失败记录
   export-session <sessionId> [--out <path>] [--config <path>]
                                         游标流式导出全脱敏 .jsonl 会话档案（stdout 或原子写文件）
 
@@ -286,6 +289,16 @@ async function dispatchSubcommand(
   if (command === 'export-session') {
     return (await runExportSessionCommand({ ...parseExportSessionArgs(rest), ...common })).exitCode
   }
+  if (command === 'identity') {
+    const [subcommand, ...subRest] = rest
+    if (subcommand === 'rebind-failures') {
+      return (await runIdentityRebindCommand({ ...parseIdentityRebindArgs(subRest), ...common }))
+        .exitCode
+    }
+    throw createCliUsageError(
+      `未知 identity 子命令："${subcommand ?? '<empty>'}"，支持：rebind-failures`,
+    )
+  }
   return null
 }
 
@@ -414,6 +427,12 @@ export {
   type SessionExportLine,
   type SessionExportMetaLine,
 } from './commands/export-session.ts'
+export {
+  type IdentityRebindCommandOptions,
+  type IdentityRebindCommandResult,
+  parseIdentityRebindArgs,
+  runIdentityRebindCommand,
+} from './commands/identity.ts'
 export {
   isValidSecretKey,
   parseSecretMigrateArgs,
