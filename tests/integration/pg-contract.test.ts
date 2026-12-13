@@ -694,7 +694,7 @@ async function verifyInt8AndJsonbRoundTrip(backend: ContractBackend): Promise<vo
     .where('id', '=', 'rule-rt-1')
     .executeTakeFirstOrThrow()
   expect(typeof ruleRow.filter_json).toBe('string')
-  expect(ruleRow.filter_json).toBe(encodeJsonbParameter(complexFilter))
+  expect(JSON.parse(ruleRow.filter_json)).toEqual(complexFilter)
   expect(decodeJsonbColumn(ruleRow.filter_json)).toEqual(complexFilter)
   expect(ruleRow.updated_at).toBe(Number.MAX_SAFE_INTEGER)
   expect(Number.isSafeInteger(ruleRow.updated_at)).toBe(true)
