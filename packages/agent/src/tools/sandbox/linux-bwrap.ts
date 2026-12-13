@@ -129,6 +129,8 @@ export interface LinuxBwrapArgsInput {
   readonly deniedPaths: readonly string[]
   /** Optional subset of `deniedPaths` verified as directories on the host so they mask via `--tmpfs`. */
   readonly deniedDirectories?: readonly string[]
+  /** Optional extra canonical executable paths (e.g. symlink targets outside `/usr`) mounted read-only. */
+  readonly executableMountPaths?: readonly string[]
 }
 
 /**
@@ -163,6 +165,12 @@ function stripTrailingPosixSlashes(rawPath: string): string {
   return end === rawPath.length ? rawPath : rawPath.slice(0, end)
 }
 
+function isPosixPathWithin(candidate: string, parent: string): boolean {
+  const normCandidate = stripTrailingPosixSlashes(path.posix.normalize(candidate))
+  const normParent = stripTrailingPosixSlashes(path.posix.normalize(parent))
+  return normCandidate === normParent || normCandidate.startsWith(`${normParent}${POSIX_SLASH}`)
+}
+
 function isDeniedDirectoryPath(
   rawPath: string,
   normalizedTarget: string,
@@ -171,6 +179,38 @@ function isDeniedDirectoryPath(
   if (rawPath.length > 1 && rawPath.endsWith(POSIX_SLASH)) return true
   if (explicitDirectories.has(rawPath) || explicitDirectories.has(normalizedTarget)) return true
   return KNOWN_DENIED_DIRECTORY_BASENAMES.has(path.posix.basename(normalizedTarget))
+}
+
+function appendExecutableRoMounts(
+  argv: string[],
+  command: string,
+  workspaceRoot: string,
+  deniedPaths: readonly string[],
+  extraMountPaths?: readonly string[],
+): void {
+  const seen = new Set<string>()
+  const candidates = extraMountPaths ? [command, ...extraMountPaths] : [command]
+
+  for (const rawCandidate of candidates) {
+    if (!rawCandidate.startsWith(POSIX_SLASH)) continue
+    const normalized = stripTrailingPosixSlashes(path.posix.normalize(rawCandidate))
+    if (normalized === POSIX_SLASH || seen.has(normalized)) continue
+    seen.add(normalized)
+
+    const isAlreadyMounted =
+      isPosixPathWithin(normalized, workspaceRoot) ||
+      BWRAP_SYSTEM_RO_MOUNT_PATHS.some((sysPath) => isPosixPathWithin(normalized, sysPath))
+    if (isAlreadyMounted) continue
+
+    const overlapsDeniedPath = deniedPaths.some((denied) => {
+      const target = stripTrailingPosixSlashes(denied)
+      if (target.length === 0 || target === POSIX_SLASH) return false
+      return isPosixPathWithin(normalized, target) || isPosixPathWithin(target, normalized)
+    })
+    if (overlapsDeniedPath) continue
+
+    argv.push(BWRAP_RO_BIND_TRY_FLAG, normalized, normalized)
+  }
 }
 
 function appendDeniedPathMounts(
@@ -195,25 +235,54 @@ function appendDeniedPathMounts(
   }
 }
 
-async function detectDeniedHostDirectories(
+async function inspectDeniedHostPaths(
   deniedPaths: readonly string[],
+  workspaceRoot: string,
   fsAdapter: SandboxFsAdapter,
-): Promise<readonly string[]> {
+): Promise<{
+  readonly effectiveDeniedPaths: readonly string[]
+  readonly deniedDirectories: readonly string[]
+}> {
   if (fsAdapter !== DEFAULT_SANDBOX_FS_ADAPTER) {
-    return Object.freeze([])
+    return { effectiveDeniedPaths: deniedPaths, deniedDirectories: Object.freeze([]) }
   }
+  const effectiveDeniedPaths: string[] = []
   const directories: string[] = []
   for (const deniedPath of deniedPaths) {
     try {
       const stats = await fs.stat(deniedPath)
+      effectiveDeniedPaths.push(deniedPath)
       if (stats.isDirectory()) {
         directories.push(deniedPath)
       }
     } catch {
-      // Non-existent host paths fall back to basename/trailing-slash classification.
+      // Skip non-existent workspace paths so read-only mounts never fail with EROFS
+      // and workspace-write never creates empty placeholder files on host disk.
+      if (!isPosixPathWithin(deniedPath, workspaceRoot)) {
+        effectiveDeniedPaths.push(deniedPath)
+      }
     }
   }
-  return Object.freeze(directories)
+  return {
+    effectiveDeniedPaths: Object.freeze(effectiveDeniedPaths),
+    deniedDirectories: Object.freeze(directories),
+  }
+}
+
+async function resolveExecutableMountPaths(
+  command: string,
+  fsAdapter: SandboxFsAdapter,
+): Promise<readonly string[] | undefined> {
+  if (!command.startsWith(POSIX_SLASH)) return undefined
+  try {
+    const resolved = await fsAdapter.realpath(command)
+    if (resolved !== command && resolved.startsWith(POSIX_SLASH)) {
+      return Object.freeze([resolved])
+    }
+  } catch {
+    // Non-existent or virtual command path falls back to the caller-provided absolute path.
+  }
+  return undefined
 }
 
 /**
@@ -250,6 +319,13 @@ export function buildBwrapArgs(input: LinuxBwrapArgsInput): readonly string[] {
     input.workspaceRoot,
   )
 
+  appendExecutableRoMounts(
+    argv,
+    input.command,
+    input.workspaceRoot,
+    input.deniedPaths,
+    input.executableMountPaths,
+  )
   appendDeniedPathMounts(argv, input.deniedPaths, input.deniedDirectories)
 
   argv.push(BWRAP_CLEARENV_FLAG)
@@ -416,10 +492,14 @@ export class LinuxBwrapSandboxBackend implements SandboxBackend {
       platform: LINUX_PLATFORM,
     })
 
-    const deniedDirectories = await detectDeniedHostDirectories(
-      validatedPaths.resolvedDeniedPaths,
-      this.#fsAdapter,
-    )
+    const [{ effectiveDeniedPaths, deniedDirectories }, executableMountPaths] = await Promise.all([
+      inspectDeniedHostPaths(
+        validatedPaths.resolvedDeniedPaths,
+        validatedPaths.resolvedWorkspaceRoot,
+        this.#fsAdapter,
+      ),
+      resolveExecutableMountPaths(request.command, this.#fsAdapter),
+    ])
     const bwrapArgs = buildBwrapArgs({
       mode,
       workspaceRoot: validatedPaths.resolvedWorkspaceRoot,
@@ -428,8 +508,9 @@ export class LinuxBwrapSandboxBackend implements SandboxBackend {
       args: request.args,
       sanitizedEnv,
       isNetworkAllowed: request.isNetworkAllowed ?? this.#isNetworkAllowed,
-      deniedPaths: validatedPaths.resolvedDeniedPaths,
+      deniedPaths: effectiveDeniedPaths,
       deniedDirectories,
+      executableMountPaths,
     })
 
     return this.#tracker.runProcess({

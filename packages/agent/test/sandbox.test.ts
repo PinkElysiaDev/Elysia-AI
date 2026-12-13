@@ -809,6 +809,62 @@ describe('Linux Bubblewrap (bwrap) Sandbox Backend', () => {
     expect(bwrapCmd).toContain('--tmpfs /home/alice/.ssh')
     expect(bwrapCmd).toContain('--tmpfs /srv/ws/private-dir')
     expect(bwrapCmd).toContain('--ro-bind /dev/null /home/alice/.npmrc')
+
+    // Absolute executables outside /usr (e.g. GitHub Actions hostedtoolcache or nvm) mount read-only
+    // as single files without broadening root mounts, while system/workspace/denied paths are skipped.
+    const toolchainNode = '/opt/hostedtoolcache/node/24.22.3/x64/bin/node'
+    const toolchainArgs = buildBwrapArgs({
+      mode: SandboxMode.WORKSPACE_WRITE,
+      workspaceRoot: VIRTUAL_POSIX_WORKSPACE,
+      cwd: VIRTUAL_POSIX_WORKSPACE,
+      command: toolchainNode,
+      args: ['-v'],
+      sanitizedEnv: { PATH: '/usr/bin' },
+      isNetworkAllowed: false,
+      deniedPaths: ['/home/alice/.ssh'],
+    })
+    expect(toolchainArgs.join(' ')).toContain(`--ro-bind-try ${toolchainNode} ${toolchainNode}`)
+    expect(toolchainArgs.join(' ')).not.toContain('--ro-bind-try /opt /opt')
+
+    const deniedExecArgs = buildBwrapArgs({
+      mode: SandboxMode.READ_ONLY,
+      workspaceRoot: VIRTUAL_POSIX_WORKSPACE,
+      cwd: VIRTUAL_POSIX_WORKSPACE,
+      command: '/home/alice/.ssh/evil-bin',
+      args: [],
+      sanitizedEnv: { PATH: '/usr/bin' },
+      isNetworkAllowed: false,
+      deniedPaths: ['/home/alice/.ssh'],
+    })
+    expect(deniedExecArgs.join(' ')).not.toContain('--ro-bind-try /home/alice/.ssh/evil-bin')
+
+    // Symlinked custom toolchain binary mounts both the link path and resolved realpath read-only.
+    const symlinkRecorder = createMockSpawnRecorder({ stdout: 'v24' })
+    const symlinkLink = '/opt/bin/node'
+    const symlinkTarget = '/opt/hostedtoolcache/node/24.22.3/x64/bin/node'
+    const symlinkBackend = new LinuxBwrapSandboxBackend({
+      platform: 'linux',
+      workspaceRoot: VIRTUAL_POSIX_WORKSPACE,
+      probeBinary: async (binary) => ({ isFound: true, binaryPath: `/usr/bin/${binary}` }),
+      spawnFn: symlinkRecorder.spawnFn,
+      fsAdapter: createVirtualFsAdapter(
+        {
+          [VIRTUAL_POSIX_WORKSPACE]: VIRTUAL_POSIX_WORKSPACE,
+          [symlinkLink]: symlinkTarget,
+        },
+        'linux',
+      ),
+    })
+    await symlinkBackend.exec({
+      command: symlinkLink,
+      args: ['-v'],
+      cwd: VIRTUAL_POSIX_WORKSPACE,
+      mode: SandboxMode.WORKSPACE_WRITE,
+      signal: new AbortController().signal,
+    })
+    const symlinkJoined = symlinkRecorder.calls[0]?.args.join(' ') ?? ''
+    expect(symlinkJoined).toContain(`--ro-bind-try ${symlinkLink} ${symlinkLink}`)
+    expect(symlinkJoined).toContain(`--ro-bind-try ${symlinkTarget} ${symlinkTarget}`)
   })
 })
 
