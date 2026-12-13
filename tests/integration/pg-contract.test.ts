@@ -1,15 +1,15 @@
 /**
- * Dual-database contract test suite verifying all 12 core tables across SQLite 3.45+ and
+ * Dual-database contract test suite verifying all 11 core tables across SQLite 3.45+ and
  * PostgreSQL 16+.
  *
  * Always verifies:
  * - Zero SQLite-exclusive syntax leakage in PG 16 DDL & DML (`AUTOINCREMENT`, `INSERT OR IGNORE`, etc.)
- * - Zero cross-writer-domain physical foreign keys across all 12 core tables
- * - Full 12-table migrations, idempotent re-run, SHA-256 tamper detection, and plugin guardrails
+ * - Zero cross-writer-domain physical foreign keys across all 11 core tables
+ * - Full 11-table migrations, idempotent re-run, SHA-256 tamper detection, and plugin guardrails
  * - Concurrent CAS updates (`agent_approvals` & `scheduled_jobs`), atomic bitwise flags,
  *   and `INT8` / `JSONB` round-trip parity (plus overflow rejection)
  *
- * When `ELYSIA_TEST_PG_URL` is set, executes the exact same 12-table contract suite directly
+ * When `ELYSIA_TEST_PG_URL` is set, executes the exact same 11-table contract suite directly
  * against the live PostgreSQL 16+ server in an isolated temporary schema.
  */
 
@@ -728,9 +728,37 @@ async function verifyChannelsOnConflictIdempotency(backend: ContractBackend): Pr
   expect(Number((await insertChannelOnce()).numInsertedOrUpdatedRows ?? 0)).toBe(0)
 }
 
-async function runFull12TableCoreContractSuite(backend: ContractBackend): Promise<void> {
+async function verifyPostgresSqlGuardAttacks(backend: ContractBackend): Promise<void> {
+  if (backend.dialect !== DbDialect.POSTGRES) return
+  const runner = new MigrationRunner({ db: backend.kysely, dialect: DbDialect.POSTGRES })
+  const pgAttackPayloads = [
+    'INSERT INTO rss__pg_guard SELECT (ARRAY[(SELECT id FROM users LIMIT 1)])[1]',
+    "SELECT setval('users_id_seq', 1)",
+    'ALTER TABLE rss__pg_guard OWNER TO postgres',
+  ]
+  for (let i = 0; i < pgAttackPayloads.length; i += 1) {
+    const sqlText = pgAttackPayloads[i] ?? ''
+    const pluginName = `pgatk${String(i)}`
+    runner.registerPluginMigrations(pluginName, [
+      {
+        version: '0001_attack',
+        name: `PG guard attack #${String(i)}`,
+        checksumSource: sqlText,
+        async up(ctx) {
+          await ctx.executeSql(sqlText.replaceAll('rss__pg_guard', `${pluginName}__t`))
+        },
+      },
+    ])
+    await expect(runner.runPluginMigrations(pluginName)).rejects.toMatchObject({
+      code: MigrationErrorCode.FORBIDDEN_TABLE_ACCESS,
+    })
+  }
+}
+
+async function runFull11TableCoreContractSuite(backend: ContractBackend): Promise<void> {
   await migrateAll12CoreTables(backend)
   await verifyTamperAndPluginGuardrails(backend)
+  await verifyPostgresSqlGuardAttacks(backend)
   await verifyBitwiseFlagsContract(backend)
   await verifyChannelsOnConflictIdempotency(backend)
   await verifyApprovalCasContract(backend)
@@ -810,14 +838,14 @@ describe('11-Table Core Dual-DB Schema DDL & Cross-Domain FK Invariants', () => 
 })
 
 describe('Dual-Database Execution Contract (SQLite + PostgreSQL 16)', () => {
-  it('runs the full 12-table core migration, CAS, bitwise, and INT8/JSONB suite on SQLite', async () => {
+  it('runs the full 11-table core migration, CAS, bitwise, and INT8/JSONB suite on SQLite', async () => {
     const backend = createSqliteBackend()
-    await runFull12TableCoreContractSuite(backend)
+    await runFull11TableCoreContractSuite(backend)
   })
 
-  it('runs the full 12-table core migration, CAS, bitwise, and INT8/JSONB suite on PostgreSQL 16 simulator', async () => {
+  it('runs the full 11-table core migration, CAS, bitwise, and INT8/JSONB suite on PostgreSQL 16 simulator', async () => {
     const backend = createSimulatedPostgresBackend()
-    await runFull12TableCoreContractSuite(backend)
+    await runFull11TableCoreContractSuite(backend)
 
     expect(backend.recordedPgSql.some((stmt) => stmt.includes('$1'))).toBe(true)
     expect(backend.recordedPgSql.some((stmt) => /ON CONFLICT/i.test(stmt))).toBe(true)
@@ -831,10 +859,10 @@ describe('Dual-Database Execution Contract (SQLite + PostgreSQL 16)', () => {
   const runLivePgTest = livePgUrl && livePgUrl.length > 0 ? it : it.skip
 
   runLivePgTest(
-    'runs the exact same 12-table core contract suite directly against live PostgreSQL 16 (ELYSIA_TEST_PG_URL)',
+    'runs the exact same 11-table core contract suite directly against live PostgreSQL 16 (ELYSIA_TEST_PG_URL)',
     async () => {
       const backend = await createLivePostgresBackend(livePgUrl as string)
-      await runFull12TableCoreContractSuite(backend)
+      await runFull11TableCoreContractSuite(backend)
     },
   )
 })

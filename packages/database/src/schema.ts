@@ -171,7 +171,7 @@ export const ApprovalStatus = {
 export type ApprovalStatus = (typeof ApprovalStatus)[keyof typeof ApprovalStatus]
 
 /**
- * Four-dimensional memory isolation namespaces stored in `agent_memories.namespace_type`.
+ * Four-dimensional memory isolation namespaces shared with `@elysia-ai/plugin-memory` (`memory__entries.namespace_type`).
  */
 export const MemoryNamespaceType = {
   GLOBAL: 'global',
@@ -180,7 +180,7 @@ export const MemoryNamespaceType = {
   USER: 'user',
 } as const
 
-/** Union of valid `agent_memories.namespace_type` column values. */
+/** Union of valid `MemoryNamespaceType` values. */
 export type MemoryNamespaceType = (typeof MemoryNamespaceType)[keyof typeof MemoryNamespaceType]
 
 /**

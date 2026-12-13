@@ -22,7 +22,11 @@ const WORD_CONTINUE_PATTERN = /^[\p{L}\p{N}_$]$/u
 const DOLLAR_TAG_PATTERN = /^\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$/
 
 const FORBIDDEN_FUNCTION_PATTERN =
-  /^(?:pg_|lo_|sqlite_|dblink|brin_|gin_|gist_|spgist_|txid_|xid_|set_config$|current_setting$|load_extension$|query_to_xml|table_to_xml|database_to_xml|cursor_to_xml|inet_server_)/i
+  /^(?:pg_|lo_|sqlite_|dblink|brin_|gin_|gist_|spgist_|txid_|xid_|set_config$|current_setting$|load_extension$|setval$|nextval$|currval$|lastval$|fts3_tokenizer$|query_to_xml|table_to_xml|database_to_xml|cursor_to_xml|inet_server_)/i
+
+const SIMPLE_BRACKET_IDENT_PATTERN = /^[A-Za-z0-9_.$ -]+$/
+const BRACKET_FORBIDDEN_SQL_KEYWORD_PATTERN =
+  /\b(?:SELECT|FROM|JOIN|WITH|UNION|VALUES|WHERE|INTO)\b/i
 
 const ALLOWED_TOP_LEVEL_OPENERS: ReadonlySet<string> = new Set([
   'CREATE',
@@ -310,6 +314,59 @@ function readNumberToken(
   }
 }
 
+function tryReadSimpleBracketIdentifier(
+  sqlText: string,
+  startIndex: number,
+  previousToken: SqlToken | undefined,
+): { readonly token: SqlToken; readonly nextIndex: number } | null {
+  // PostgreSQL `ARRAY[...]` constructors and `expr[idx]` subscripts must always tokenize their
+  // inner expressions so subqueries and restricted functions cannot hide inside brackets (R5-N1).
+  if (
+    previousToken !== undefined &&
+    (isWord(previousToken, 'ARRAY') ||
+      isPunct(previousToken, ')') ||
+      isPunct(previousToken, ']') ||
+      previousToken.kind === TokenKind.NUMBER ||
+      previousToken.kind === TokenKind.STRING)
+  ) {
+    return null
+  }
+
+  let cursor = startIndex + 1
+  while (cursor < sqlText.length) {
+    const ch = sqlText[cursor]
+    if (ch === ']') {
+      const content = sqlText.slice(startIndex + 1, cursor)
+      const trimmed = content.trim()
+      if (
+        trimmed.length === 0 ||
+        !SIMPLE_BRACKET_IDENT_PATTERN.test(trimmed) ||
+        BRACKET_FORBIDDEN_SQL_KEYWORD_PATTERN.test(trimmed)
+      ) {
+        return null
+      }
+      const raw = sqlText.slice(startIndex, cursor + 1)
+      return {
+        token: { kind: TokenKind.QUOTED_IDENT, value: content, upper: content.toUpperCase(), raw },
+        nextIndex: cursor + 1,
+      }
+    }
+    if (
+      ch === '[' ||
+      ch === '(' ||
+      ch === ')' ||
+      ch === ';' ||
+      ch === ',' ||
+      ch === "'" ||
+      ch === '"'
+    ) {
+      return null
+    }
+    cursor += 1
+  }
+  return null
+}
+
 function tokenizeSql(rawSql: string, pluginShortName: string): readonly SqlToken[] {
   const tokens: SqlToken[] = []
   let cursor = 0
@@ -343,9 +400,15 @@ function tokenizeSql(rawSql: string, pluginShortName: string): readonly SqlToken
       continue
     }
     if (ch === '[') {
-      const res = readDelimitedToken(rawSql, cursor, ']', TokenKind.QUOTED_IDENT, pluginShortName)
-      tokens.push(res.token)
-      cursor = res.nextIndex
+      const prevToken = tokens[tokens.length - 1]
+      const bracketIdent = tryReadSimpleBracketIdentifier(rawSql, cursor, prevToken)
+      if (bracketIdent !== null) {
+        tokens.push(bracketIdent.token)
+        cursor = bracketIdent.nextIndex
+        continue
+      }
+      tokens.push({ kind: TokenKind.PUNCT, value: ch, upper: ch, raw: ch })
+      cursor += 1
       continue
     }
     if (ch === "'") {
@@ -493,13 +556,14 @@ function skipMatchingParens(tokens: readonly SqlToken[], openParenPos: number): 
   return tokens.length
 }
 
-function parseLeadingCteClause(
+function parseCteClauseAt(
   tokens: readonly SqlToken[],
+  startPos: number,
   cteNames: Set<string>,
   callbacks: PluginSqlGuardCallbacks,
 ): number {
-  if (!isWord(tokens[0], 'WITH')) return 0
-  let pos = 1
+  if (!isWord(tokens[startPos], 'WITH')) return startPos
+  let pos = startPos + 1
   if (isWord(tokens[pos], 'RECURSIVE')) pos += 1
   while (pos < tokens.length) {
     const nameToken = tokens[pos]
@@ -527,11 +591,50 @@ function parseLeadingCteClause(
   return pos
 }
 
+function collectInlineCteNames(
+  tokens: readonly SqlToken[],
+  startPos: number,
+  cteNames: Set<string>,
+  callbacks: PluginSqlGuardCallbacks,
+): void {
+  for (let i = startPos; i < tokens.length; i += 1) {
+    if (!isWord(tokens[i], 'WITH')) continue
+    // Recognize inline CTEs such as `INSERT INTO tbl WITH x AS (...) SELECT ...` and `(WITH x AS (...) SELECT ...)`.
+    let probe = i + 1
+    if (isWord(tokens[probe], 'RECURSIVE')) probe += 1
+    if (!isIdentifierToken(tokens[probe])) continue
+    let afterName = probe + 1
+    if (isPunct(tokens[afterName], '(')) afterName = skipMatchingParens(tokens, afterName)
+    if (isWord(tokens[afterName], 'AS')) {
+      parseCteClauseAt(tokens, i, cteNames, callbacks)
+    }
+  }
+}
+
+function findCreateTableColumnListOpenParen(tokens: readonly SqlToken[]): number {
+  if (!isWord(tokens[0], 'CREATE')) return -1
+  let pos = 1
+  if (isWord(tokens[pos], 'OR') && isWord(tokens[pos + 1], 'REPLACE')) pos += 2
+  if (
+    isWord(tokens[pos], 'TEMP') ||
+    isWord(tokens[pos], 'TEMPORARY') ||
+    isWord(tokens[pos], 'UNLOGGED')
+  ) {
+    pos += 1
+  }
+  if (!isWord(tokens[pos], 'TABLE')) return -1
+  pos = skipOptionalWords(tokens, pos + 1, ['IF', 'NOT', 'EXISTS'])
+  if (!isIdentifierToken(tokens[pos])) return -1
+  pos += 1
+  return isPunct(tokens[pos], '(') ? pos : -1
+}
+
 function checkForbiddenFunctionsTableShorthandsAndFks(
   tokens: readonly SqlToken[],
   callbacks: PluginSqlGuardCallbacks,
 ): void {
   const requiredPrefix = `${callbacks.pluginShortName}${PLUGIN_TABLE_SEPARATOR}`
+  const createTableColOpenPos = findCreateTableColumnListOpenParen(tokens)
   for (let i = 0; i < tokens.length; i += 1) {
     const token = tokens[i]
     if (token === undefined) continue
@@ -553,13 +656,16 @@ function checkForbiddenFunctionsTableShorthandsAndFks(
       }
     }
 
-    // Block PostgreSQL `TABLE <ident>` query shorthand (e.g., `AS TABLE users`, `UNION TABLE users`, `(TABLE users)`).
+    // Block PostgreSQL `TABLE <ident>` query shorthand (e.g., `AS TABLE users`, `UNION TABLE users`, `(TABLE users)`),
+    // while permitting a column literally named `table` inside `CREATE TABLE <owned>(table TEXT, ...)`.
     if (isWord(token, 'TABLE')) {
       const prev = tokens[i - 1]
+      const isCreateTableFirstColumn = createTableColOpenPos >= 0 && i === createTableColOpenPos + 1
       const isQueryShorthand =
-        prev === undefined ||
-        isPunct(prev, '(') ||
-        (prev.kind === TokenKind.WORD && TABLE_SHORTHAND_PREDECESSORS.has(prev.upper))
+        !isCreateTableFirstColumn &&
+        (prev === undefined ||
+          isPunct(prev, '(') ||
+          (prev.kind === TokenKind.WORD && TABLE_SHORTHAND_PREDECESSORS.has(prev.upper)))
       if (isQueryShorthand) {
         throwForbiddenSql(
           callbacks.pluginShortName,
@@ -853,7 +959,11 @@ function checkDmlAndSelectReferences(
     }
     if (isWord(tok, 'UPDATE')) {
       const prev = tokens[i - 1]
-      if (prev !== undefined && NON_TABLE_UPDATE_PREFIXES.has(prev.upper)) continue
+      const isForNoKeyUpdate =
+        isWord(prev, 'KEY') && isWord(tokens[i - 2], 'NO') && isWord(tokens[i - 3], 'FOR')
+      if (isForNoKeyUpdate || (prev !== undefined && NON_TABLE_UPDATE_PREFIXES.has(prev.upper))) {
+        continue
+      }
       activeDmlClause = 'OTHER'
       let pos = i + 1
       if (isWord(tokens[pos], 'OR')) pos += 2
@@ -1097,6 +1207,12 @@ function validateAlterStatement(
           `Plugin "${callbacks.pluginShortName}" cannot execute ALTER ${objTok.upper} SET SCHEMA`,
         )
       }
+      if (isWord(tokens[i], 'OWNER') && isWord(tokens[i + 1], 'TO')) {
+        throwForbiddenSql(
+          callbacks.pluginShortName,
+          `Plugin "${callbacks.pluginShortName}" cannot execute ALTER ${objTok.upper} OWNER TO`,
+        )
+      }
     }
     return
   }
@@ -1113,6 +1229,12 @@ function validateAlterStatement(
           'ALTER INDEX RENAME TO',
         )
         callbacks.assertIndex(renamed.raw)
+      }
+      if (isWord(tokens[i], 'OWNER') && isWord(tokens[i + 1], 'TO')) {
+        throwForbiddenSql(
+          callbacks.pluginShortName,
+          `Plugin "${callbacks.pluginShortName}" cannot execute ALTER INDEX OWNER TO`,
+        )
       }
     }
     return
@@ -1177,7 +1299,8 @@ function validateSingleStatement(
   checkForbiddenFunctionsTableShorthandsAndFks(tokens, callbacks)
 
   const cteNames = new Set<string>()
-  const mainPos = parseLeadingCteClause(tokens, cteNames, callbacks)
+  const mainPos = parseCteClauseAt(tokens, 0, cteNames, callbacks)
+  collectInlineCteNames(tokens, mainPos, cteNames, callbacks)
   const opener = tokens[mainPos]
   if (opener === undefined || opener.kind !== TokenKind.WORD || !allowedOpeners.has(opener.upper)) {
     throwForbiddenSql(

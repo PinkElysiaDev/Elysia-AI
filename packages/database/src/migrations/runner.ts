@@ -36,7 +36,7 @@ import {
   type PluginMigrationDefinition,
 } from './types.ts'
 
-/** Migration scope name reserved for the 12 core Elysia-AI tables. */
+/** Migration scope name reserved for the 11 core Elysia-AI tables. */
 export const CORE_MIGRATION_SCOPE = 'core'
 
 /** Default maximum number of SQLite pre-migration `.db.bak` snapshots retained on disk. */
@@ -212,7 +212,7 @@ function unquoteSqlIdentifier(rawIdentifier: string, pluginShortName: string): s
 
 /**
  * Assert that a table identifier belongs exclusively to `<pluginShortName>__` and never targets
- * any of the 12 core tables, SQLite internal tables, or another plugin's namespace.
+ * any of the 11 core tables, SQLite internal tables, or another plugin's namespace.
  *
  * @param tableName - Table identifier (quoted or unquoted).
  * @param pluginShortName - Validated owning plugin short name.

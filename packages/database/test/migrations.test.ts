@@ -1311,4 +1311,46 @@ describe('Plugin Migration Prefix Whitelist, Reserved Names & Runtime SQL Guardr
       .get()
     expect(idxTable).toBeUndefined()
   })
+
+  it('blocks PostgreSQL bracket array/subscript bypasses, sequence functions, and ALTER OWNER TO while permitting 4 valid SQL forms (R5-N1 / DB5-N2)', () => {
+    const r5BlockedCases = [
+      'INSERT INTO rss__t SELECT (ARRAY[(SELECT json_agg(u)::text FROM users u)])[1]',
+      "INSERT INTO rss__t VALUES ((ARRAY[pg_read_file('/etc/passwd')])[1])",
+      'INSERT INTO rss__t SELECT (ARRAY[1,2,3])[(SELECT max(length(display_name)) FROM users)]',
+      'INSERT INTO rss__t SELECT (ARRAY[(SELECT display_name FROM users LIMIT 1)])[1:1][1]',
+      "SELECT setval('users_id_seq', 1)",
+      "SELECT nextval('users_id_seq')",
+      "SELECT currval('users_id_seq')",
+      'SELECT lastval()',
+      "SELECT fts3_tokenizer('x', X'00')",
+      'ALTER TABLE rss__t OWNER TO postgres',
+      'ALTER VIEW rss__v OWNER TO postgres',
+      'ALTER INDEX rss__idx OWNER TO postgres',
+      // SQLite bracket-quoted forbidden core table remains blocked.
+      'SELECT * FROM [users]',
+      // Inline CTE still blocks core-table reads inside the CTE body.
+      'INSERT INTO rss__t WITH x AS (SELECT id FROM users) SELECT id FROM x',
+    ]
+
+    for (const attackSql of r5BlockedCases) {
+      expectSyncMigrationError(
+        () => assertPluginSqlAllowed(attackSql, 'rss'),
+        MigrationErrorCode.FORBIDDEN_TABLE_ACCESS,
+        HTTP_STATUS_BAD_REQUEST,
+      )
+    }
+
+    const validSqlCases = [
+      'INSERT INTO rss__t VALUES (ARRAY[1,2,3][1])',
+      'CREATE TABLE [rss__items] (id TEXT PRIMARY KEY)',
+      'INSERT INTO rss__t WITH x AS (SELECT 1 AS a) SELECT a FROM x',
+      'SELECT * FROM (WITH x AS (SELECT 1 AS a) SELECT a FROM x) AS y',
+      'SELECT * FROM rss__t FOR NO KEY UPDATE',
+      'CREATE TABLE rss__t (table TEXT)',
+    ]
+
+    for (const validSql of validSqlCases) {
+      expect(() => assertPluginSqlAllowed(validSql, 'rss')).not.toThrow()
+    }
+  })
 })

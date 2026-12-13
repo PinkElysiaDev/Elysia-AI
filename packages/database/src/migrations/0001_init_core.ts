@@ -268,7 +268,7 @@ function buildAgentEventStatements(types: DialectColumnTypes): readonly string[]
   ]
 }
 
-function buildAgentApprovalAndMemoryStatements(types: DialectColumnTypes): readonly string[] {
+function buildAgentApprovalStatements(types: DialectColumnTypes): readonly string[] {
   return [
     `CREATE TABLE agent_approvals (
       id                   TEXT    NOT NULL PRIMARY KEY,
@@ -326,7 +326,7 @@ export function buildCoreDdlStatements(dialect: DbDialect): readonly string[] {
     ...buildScheduledJobStatements(dialect, types),
     ...buildAgentSessionStatements(dialect, types),
     ...buildAgentEventStatements(types),
-    ...buildAgentApprovalAndMemoryStatements(types),
+    ...buildAgentApprovalStatements(types),
     ...buildConfigAuditStatements(types),
   ]
 }
@@ -334,7 +334,7 @@ export function buildCoreDdlStatements(dialect: DbDialect): readonly string[] {
 const CANONICAL_CORE_INIT_CHECKSUM_SOURCE = buildCoreDdlStatements(DbDialect.SQLITE).join(';\n')
 
 /**
- * Initial core migration (`0001_init_core`) creating all 12 core tables, foreign keys,
+ * Initial core migration (`0001_init_core`) creating all 11 core tables, foreign keys,
  * `CHECK` constraints, unique constraints, and composite/partial indexes.
  */
 export const CORE_INIT_MIGRATION: MigrationDefinition = {
