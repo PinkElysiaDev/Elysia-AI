@@ -582,7 +582,7 @@ function assertSqlColumnIdentifier(columnName: string): string {
 export function createBitwiseSetExpression(columnName: string, mask: number): RawBuilder<number> {
   const safeColumn = assertSqlColumnIdentifier(columnName)
   const safeMask = assertSafeBitMask(mask)
-  return sql<number>`${sql.ref(safeColumn)} | ${safeMask}`
+  return sql<number>`${sql.ref(safeColumn)} | CAST(${safeMask} AS BIGINT)`
 }
 
 /**
@@ -595,7 +595,7 @@ export function createBitwiseSetExpression(columnName: string, mask: number): Ra
 export function createBitwiseClearExpression(columnName: string, mask: number): RawBuilder<number> {
   const safeColumn = assertSqlColumnIdentifier(columnName)
   const safeMask = assertSafeBitMask(mask)
-  return sql<number>`${sql.ref(safeColumn)} & ~${safeMask}`
+  return sql<number>`${sql.ref(safeColumn)} & ~CAST(${safeMask} AS BIGINT)`
 }
 
 /**
