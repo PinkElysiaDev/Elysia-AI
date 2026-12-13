@@ -34,7 +34,7 @@ const SCALE_PRESETS = Object.freeze({
 const MAX_ALLOWED_HEAP_DELTA_MIB = 128
 const DEFAULT_MAX_P99_MS = 50
 const DEFAULT_MAX_RSS_DELTA_PCT = 50
-const WARMUP_EVENT_COUNT = 20
+const MAX_WARMUP_GROUPS = 100
 const BYTES_PER_MIB = 1024 * 1024
 const PERCENT_MULTIPLIER = 100
 const METRIC_DECIMAL_PLACES = 2
@@ -160,14 +160,14 @@ function computeLatencyPercentiles(latenciesMs) {
   }
 }
 
-async function createGroupSessions(appender, groupCount) {
+async function createGroupSessions(appender, groupCount, keyPrefix = 'chaos:bot1:group') {
   const sessionIds = []
   for (let groupIdx = 0; groupIdx < groupCount; groupIdx += 1) {
     const session = await appender.createSession({
-      conversationKey: `chaos:bot1:group:${String(groupIdx + 1)}`,
+      conversationKey: `${keyPrefix}:${String(groupIdx + 1)}`,
       platform: 'chaos',
       botId: 'bot1',
-      channelId: `group:${String(groupIdx + 1)}`,
+      channelId: `${keyPrefix}:${String(groupIdx + 1)}`,
       modelId: 'mock/chaos-v1',
     })
     sessionIds.push(session.id)
@@ -360,24 +360,17 @@ export async function runBurstSoakChaos(options = {}) {
 
   try {
     const appender = new EventAppender({ db: createSessionDbHandle(writerConn.kysely) })
-    // Warm up SQLite WAL page cache on a dedicated warmup session before capturing baseline RSS.
-    const warmupSession = await appender.createSession({
-      conversationKey: 'chaos:bot1:warmup',
-      platform: 'chaos',
-      botId: 'bot1',
-      channelId: 'warmup',
-      modelId: 'mock/chaos-v1',
+    // Wave 1 (full-scale steady-state warmup): warms V8 JIT, Kysely query builders, and SQLite
+    // WAL page cache at the exact target workload scale before capturing steady-state baseline RSS.
+    // Measuring Wave 1 -> Wave 2 isolates real memory leaks from one-time cold-start cache fill.
+    const warmupGroups = Math.min(groupCount, MAX_WARMUP_GROUPS)
+    const warmupSessionIds = await createGroupSessions(appender, warmupGroups, 'chaos:bot1:warmup')
+    await executeBurstWorkload(appender, readerConn, warmupSessionIds, {
+      messagesPerGroup,
+      readerProbes: Math.min(readerProbes, warmupGroups),
     })
-    for (let idx = 0; idx < WARMUP_EVENT_COUNT; idx += 1) {
-      await appender.append({
-        sessionId: warmupSession.id,
-        turnId: `warmup-${String(idx)}`,
-        type: AgentEventType.USER_MESSAGE,
-        surface: EventSurface.APPEND,
-        ignorable: 0,
-        payload: { warmup: idx },
-      })
-    }
+    writerConn.raw.pragma('wal_checkpoint(TRUNCATE)')
+
     const sessionIds = await createGroupSessions(appender, groupCount)
     const baselineUsage = process.memoryUsage()
     const workload = await executeBurstWorkload(appender, readerConn, sessionIds, {
@@ -391,6 +384,7 @@ export async function runBurstSoakChaos(options = {}) {
       messagesPerGroup,
     )
     await appender.flushAndClose()
+    writerConn.raw.pragma('wal_checkpoint(TRUNCATE)')
     const memory = measureMemoryMetrics(baselineUsage, process.memoryUsage())
     const percentiles = computeLatencyPercentiles(workload.latenciesMs)
     return buildBurstSoakReport({
