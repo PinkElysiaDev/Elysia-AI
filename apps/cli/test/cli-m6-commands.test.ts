@@ -323,11 +323,26 @@ describe('elysia doctor Offline & Online Diagnostics', () => {
     expect(sandboxItem).toBeDefined()
     expect(sandboxItem?.detail).toContain('backend=')
     expect([DoctorSeverity.PASS, DoctorSeverity.WARN]).toContain(sandboxItem?.severity)
+    const capabilityItem = parsedJson.items.find((item) => item.id === 'capability-consistency')
+    expect(capabilityItem).toBeDefined()
+    expect(capabilityItem?.severity).toBe(DoctorSeverity.PASS)
     expect(
       parsedJson.items
         .filter((item) => item.id !== 'host-sandbox')
         .every((item) => item.severity === DoctorSeverity.PASS),
     ).toBe(true)
+
+    // Verify bare CLI dispatch `runCli(['doctor', ...])` wires capability-consistency by default.
+    const cliOut = createOutputCapture()
+    const cliCode = await runCli(['doctor', '--config', workspace.configPath, '--json'], {
+      cwd: workspace.deployDir,
+      ...cliOut,
+    })
+    expect(cliCode).toBe(ExitCode.OK)
+    const cliReport = JSON.parse(cliOut.stdout[0] ?? '{}') as DoctorReport
+    expect(cliReport.items.find((item) => item.id === 'capability-consistency')?.severity).toBe(
+      DoctorSeverity.PASS,
+    )
   })
 
   it('reports host sandbox availability and kernel isolation level in doctor output', async () => {
@@ -786,5 +801,42 @@ describe('elysia export-session Cursor Streaming & Full Secret Redaction', () =>
     expect(copiedSchema).toContain('"schemaVersion"')
     const generatedConfig = await fs.readFile(initRes.configPath, 'utf8')
     expect(generatedConfig).toContain('"$schema": "./.elysia/elysia.config.schema.json"')
+  })
+
+  it('lists and retries persisted identity merge rebind failures via elysia identity rebind-failures (R4-N12)', async () => {
+    const workspace = await initMigratedWorkspace('identity-rebind-cli')
+
+    const listCapture = createOutputCapture()
+    const listExit = await runCli(
+      ['identity', 'rebind-failures', '--config', workspace.configPath, '--json'],
+      { cwd: workspace.deployDir, ...listCapture },
+    )
+    expect(listCapture.stderr).toEqual([])
+    expect(listExit).toBe(ExitCode.OK)
+    const parsedList = JSON.parse(listCapture.stdout.join('\n')) as {
+      readonly pendingFailures: readonly unknown[]
+    }
+    expect(parsedList.pendingFailures).toEqual([])
+
+    const replayCapture = createOutputCapture()
+    const replayExit = await runCli(
+      [
+        'identity',
+        'rebind-failures',
+        '--config',
+        workspace.configPath,
+        '--from',
+        'usr_old_cli',
+        '--to',
+        'usr_new_cli',
+        '--json',
+      ],
+      { cwd: workspace.deployDir, ...replayCapture },
+    )
+    expect(replayExit).toBe(ExitCode.OK)
+    const parsedReplay = JSON.parse(replayCapture.stdout.join('\n')) as {
+      readonly directReplay: { readonly rebindFailures: readonly unknown[] }
+    }
+    expect(parsedReplay.directReplay.rebindFailures).toEqual([])
   })
 })

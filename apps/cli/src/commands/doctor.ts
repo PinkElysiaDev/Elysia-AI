@@ -4,16 +4,20 @@ import fs from 'node:fs/promises'
 import net from 'node:net'
 import path from 'node:path'
 import {
+  AgentService,
+  LlmService,
   probeHostSandbox,
   type SandboxDetectionResult,
   SandboxMode,
   type UnregisteredToolCapabilityReport,
 } from '@elysia-ai/agent'
+import { BotAgentFusionService } from '@elysia-ai/bot-agent'
 import {
   CORE_MIGRATION_SCOPE,
   CORE_MIGRATIONS,
   computeMigrationChecksum,
   createSqliteConnection,
+  DatabaseService,
   DbDialect,
   extractDatabaseUrlSecrets,
   redactDatabaseUrl,
@@ -24,18 +28,33 @@ import {
   sanitizeDatabaseErrorMessage,
 } from '@elysia-ai/database'
 import {
+  createKernel,
   type ElysiaRootConfig,
+  ElysiaRootConfigSchema,
   formatValidationIssues,
   inspectOwnerOnlyFilePermissions,
   isStrictSecretModeEnabled,
+  LogLevel,
+  RootChildGroup,
   readErrnoCode,
   resolveConfigSecrets,
   resolveDefaultSecretsPath,
   SecretStore,
+  ShutdownReason,
   tightenOwnerOnlyFilePermissions,
   validateConfigDocument,
 } from '@elysia-ai/kernel'
-import { validateScopedTarget } from '@elysia-ai/runtime'
+import { ProtocolService } from '@elysia-ai/protocol'
+import {
+  CommandServiceImpl,
+  FilterServiceImpl,
+  I18nServiceImpl,
+  IDENTITY_REBIND_FAILURE_PLUGIN_ID,
+  IdentityServiceImpl,
+  PermissionServiceImpl,
+  RuntimeServiceImpl,
+  validateScopedTarget,
+} from '@elysia-ai/runtime'
 import { DEFAULT_WEBUI_AUTH_RELATIVE_PATH } from '@elysia-ai/webui'
 import {
   type CliOutputOptions,
@@ -144,8 +163,10 @@ const CHECK_ID_WEBUI_PORT = 'webui-port'
 const CHECK_ID_DATABASE = 'database-health'
 const CHECK_ID_SANDBOX = 'host-sandbox'
 const CHECK_ID_CAPABILITIES = 'capability-consistency'
+const CHECK_ID_IDENTITY_REBIND = 'identity-rebind-failures'
 const SANDBOX_CHECK_TITLE = '宿主机 OS 沙箱能力'
 const CAPABILITIES_CHECK_TITLE = '工具与权限能力点一致性'
+const IDENTITY_REBIND_CHECK_TITLE = '身份合并重绑状态'
 
 function parseNodeVersionTuple(rawVersion: string): {
   readonly major: number
@@ -333,16 +354,27 @@ async function inspectSingleSecretFileMode(
   filePath: string,
   platform: NodeJS.Platform,
   shouldFixPerms: boolean,
-): Promise<{ readonly status: 'missing' | 'ok' | 'fixed' | 'loose'; readonly detail?: string }> {
-  const inspection = await inspectOwnerOnlyFilePermissions(filePath, { platform })
-  if (inspection.status !== 'loose') {
-    return { status: inspection.status, detail: inspection.detail }
+): Promise<{
+  readonly status: 'missing' | 'ok' | 'fixed' | 'loose' | 'error'
+  readonly detail?: string
+}> {
+  try {
+    const inspection = await inspectOwnerOnlyFilePermissions(filePath, { platform })
+    if (inspection.status !== 'loose') {
+      return { status: inspection.status, detail: inspection.detail }
+    }
+    if (shouldFixPerms) {
+      await tightenOwnerOnlyFilePermissions(filePath, { platform })
+      const verified = await inspectOwnerOnlyFilePermissions(filePath, { platform })
+      if (verified.status === 'loose') {
+        return { status: 'loose', detail: `收紧后仍过宽：${verified.detail}` }
+      }
+      return { status: 'fixed', detail: inspection.detail }
+    }
+    return { status: 'loose', detail: inspection.detail }
+  } catch (error: unknown) {
+    return { status: 'error', detail: formatCliError(error) }
   }
-  if (shouldFixPerms) {
-    await tightenOwnerOnlyFilePermissions(filePath, { platform })
-    return { status: 'fixed', detail: inspection.detail }
-  }
-  return { status: 'loose', detail: inspection.detail }
 }
 
 async function checkSecretFilePermissions(
@@ -354,6 +386,7 @@ async function checkSecretFilePermissions(
   const targets = [secretsPath, path.join(rootDir, DEFAULT_WEBUI_AUTH_RELATIVE_PATH)]
   const looseFiles: string[] = []
   const fixedFiles: string[] = []
+  const errorFiles: string[] = []
 
   for (const targetPath of targets) {
     const inspection = await inspectSingleSecretFileMode(targetPath, platform, shouldFixPerms)
@@ -361,18 +394,23 @@ async function checkSecretFilePermissions(
       looseFiles.push(`${targetPath} (${inspection.detail ?? 'overly broad'})`)
     } else if (inspection.status === 'fixed') {
       fixedFiles.push(targetPath)
+    } else if (inspection.status === 'error') {
+      errorFiles.push(`${targetPath} (${inspection.detail ?? 'permission audit failed'})`)
     }
   }
 
-  if (looseFiles.length > 0) {
+  if (looseFiles.length > 0 || errorFiles.length > 0) {
+    const parts: string[] = []
+    if (looseFiles.length > 0) parts.push(`敏感文件权限过宽：${looseFiles.join(', ')}`)
+    if (errorFiles.length > 0) parts.push(`权限审计执行异常：${errorFiles.join(', ')}`)
     return {
       id: CHECK_ID_PERMS,
       title: '密钥与鉴权文件权限',
       severity: DoctorSeverity.WARN,
-      detail: `敏感文件权限过宽：${looseFiles.join(', ')}`,
+      detail: parts.join('；'),
       suggestion:
         platform === WINDOWS_PLATFORM
-          ? '请执行 `elysia doctor --fix-perms` 或使用 `icacls /inheritance:r` 收紧为仅当前用户与 SYSTEM 可访问。'
+          ? '请执行 `elysia doctor --fix-perms` 或使用 `icacls /inheritance:r` 手动清理多余显式 ACE，收紧为仅当前用户与 SYSTEM 可访问。'
           : '请执行 `elysia doctor --fix-perms` 或 `chmod 600` 收紧文件权限。',
     }
   }
@@ -859,29 +897,116 @@ async function checkHostSandbox(
   }
 }
 
+async function runDefaultCoreCapabilityAudit(
+  rootDir: string,
+): Promise<readonly UnregisteredToolCapabilityReport[]> {
+  const kernel = createKernel({
+    rootDir,
+    logLevel: LogLevel.ERROR,
+    logDestination: { write(): void {} },
+  })
+  const auditConfig = ElysiaRootConfigSchema.parse({
+    database: { dialect: DbDialect.SQLITE, url: SQLITE_MEMORY_PATH },
+  })
+  kernel.root.provide('config', {
+    getSnapshot: () => Object.freeze({ revision: 1, data: auditConfig, hash: 'doctor-audit' }),
+  } as never)
+  try {
+    await kernel.mountRootChild(RootChildGroup.DATABASE, DatabaseService, { baseDir: rootDir })
+    await kernel.mountRootChild(RootChildGroup.BUSINESS, ProtocolService)
+    await kernel.mountRootChild(RootChildGroup.BUSINESS, IdentityServiceImpl)
+    await kernel.mountRootChild(RootChildGroup.BUSINESS, I18nServiceImpl)
+    await kernel.mountRootChild(RootChildGroup.BUSINESS, FilterServiceImpl)
+    await kernel.mountRootChild(RootChildGroup.BUSINESS, PermissionServiceImpl)
+    await kernel.mountRootChild(RootChildGroup.BUSINESS, RuntimeServiceImpl)
+    await kernel.mountRootChild(RootChildGroup.BUSINESS, CommandServiceImpl)
+    await kernel.mountRootChild(RootChildGroup.BUSINESS, LlmService)
+    await kernel.mountRootChild(RootChildGroup.BUSINESS, AgentService, {
+      workspaceRoot: rootDir,
+      sandboxMode: SandboxMode.OFF,
+    })
+    await kernel.mountRootChild(RootChildGroup.BUSINESS, BotAgentFusionService)
+    const agent = kernel.root.get('agent', true) as AgentService | undefined
+    return agent ? agent.auditToolCapabilities() : Object.freeze([])
+  } finally {
+    await kernel.shutdown({ reason: ShutdownReason.MANUAL, exitCode: ExitCode.OK })
+  }
+}
+
+function checkPendingIdentityRebinds(
+  config: ElysiaRootConfig | null,
+  rootDir: string,
+): DoctorCheckItem | null {
+  if (config === null) return null
+  try {
+    const dialect = resolveConfiguredDialect(config.database.url, config.database.dialect)
+    if (dialect !== DbDialect.SQLITE) return null
+    const filename = resolveSqliteFilename(config.database.url, rootDir)
+    if (filename === SQLITE_MEMORY_PATH) return null
+    const connection = createSqliteConnection({ filename, isReadonly: true })
+    try {
+      const tableExists = connection.raw
+        .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'scheduled_jobs'")
+        .get()
+      if (!tableExists) return null
+      const row = connection.raw
+        .prepare(
+          "SELECT COUNT(*) AS cnt FROM scheduled_jobs WHERE plugin_id = ? AND status = 'failed'",
+        )
+        .get(IDENTITY_REBIND_FAILURE_PLUGIN_ID) as { readonly cnt?: number } | undefined
+      const count = Number(row?.cnt ?? 0)
+      if (count === 0) return null
+      return {
+        id: CHECK_ID_IDENTITY_REBIND,
+        title: IDENTITY_REBIND_CHECK_TITLE,
+        severity: DoctorSeverity.WARN,
+        detail: `检测到 ${String(count)} 条未收敛的身份合并重绑失败记录`,
+        suggestion:
+          '请执行 `elysia identity rebind-failures --retry` 或通过 WebUI 触发幂等重放修复。',
+      }
+    } finally {
+      void connection.close()
+    }
+  } catch {
+    return null
+  }
+}
+
 async function checkToolCapabilities(
+  rootDir: string,
   auditToolCapabilities?: DoctorCommandOptions['auditToolCapabilities'],
-): Promise<DoctorCheckItem | null> {
-  if (auditToolCapabilities === undefined) return null
-  const findings = await auditToolCapabilities()
-  if (findings.length === 0) {
+): Promise<DoctorCheckItem> {
+  try {
+    const findings = auditToolCapabilities
+      ? await auditToolCapabilities()
+      : await runDefaultCoreCapabilityAudit(rootDir)
+    if (findings.length === 0) {
+      return {
+        id: CHECK_ID_CAPABILITIES,
+        title: CAPABILITIES_CHECK_TITLE,
+        severity: DoctorSeverity.PASS,
+        detail: '所有已注册工具声明的 requiredCapabilities 均已在权限目录登记',
+      }
+    }
+    const summary = findings
+      .map((item) => `${item.toolName}[${item.missingCapabilities.join(', ')}]`)
+      .join('; ')
     return {
       id: CHECK_ID_CAPABILITIES,
       title: CAPABILITIES_CHECK_TITLE,
-      severity: DoctorSeverity.PASS,
-      detail: '所有已注册工具声明的 requiredCapabilities 均已在权限目录登记',
+      severity: DoctorSeverity.WARN,
+      detail: `发现 ${String(findings.length)} 个工具引用了未登记的权限能力点：${summary}`,
+      suggestion:
+        '请在对应插件初始化阶段通过 ctx.permissions.registerCapability() 登记上述能力点，避免执行期触发 Fail-Closed 拒绝。',
     }
-  }
-  const summary = findings
-    .map((item) => `${item.toolName}[${item.missingCapabilities.join(', ')}]`)
-    .join('; ')
-  return {
-    id: CHECK_ID_CAPABILITIES,
-    title: CAPABILITIES_CHECK_TITLE,
-    severity: DoctorSeverity.WARN,
-    detail: `发现 ${String(findings.length)} 个工具引用了未登记的权限能力点：${summary}`,
-    suggestion:
-      '请在对应插件初始化阶段通过 ctx.permissions.registerCapability() 登记上述能力点，避免执行期触发 Fail-Closed 拒绝。',
+  } catch (error: unknown) {
+    return {
+      id: CHECK_ID_CAPABILITIES,
+      title: CAPABILITIES_CHECK_TITLE,
+      severity: DoctorSeverity.WARN,
+      detail: `工具权限能力一致性自检执行异常：${formatCliError(error)}`,
+      suggestion: '请检查核心服务与插件依赖装配后重试 `elysia doctor`。',
+    }
   }
 }
 
@@ -974,7 +1099,8 @@ async function collectDoctorCheckItems(params: {
     params.platform,
     params.probeSandbox,
   )
-  const capabilityItem = await checkToolCapabilities(params.auditToolCapabilities)
+  const capabilityItem = await checkToolCapabilities(params.rootDir, params.auditToolCapabilities)
+  const pendingRebindItem = checkPendingIdentityRebinds(configOutcome.config, params.rootDir)
   const items: DoctorCheckItem[] = [
     nodeItem,
     configOutcome.item,
@@ -984,8 +1110,9 @@ async function collectDoctorCheckItems(params: {
     portItem,
     dbItem,
     sandboxItem,
+    capabilityItem,
   ]
-  if (capabilityItem !== null) items.push(capabilityItem)
+  if (pendingRebindItem !== null) items.push(pendingRebindItem)
   return Object.freeze(items)
 }
 
