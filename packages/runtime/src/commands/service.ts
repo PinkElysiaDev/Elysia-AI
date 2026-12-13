@@ -451,6 +451,7 @@ function validateAndBuildExposedTool(
     toolName,
     description,
     argsSchema,
+    /* check-capabilities: dynamic */
     requiredCapabilities,
     riskLevel: spec.riskLevel ?? ToolRiskLevel.LOW,
     ownerPluginId,
@@ -989,6 +990,7 @@ export class CommandServiceImpl extends Service implements CommandService {
       triggerPaths,
       description: spec.description,
       args: spec.args,
+      /* check-capabilities: dynamic */
       requiredCapabilities,
       usage: spec.usage,
       hidden: spec.hidden === true,

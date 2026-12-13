@@ -148,10 +148,13 @@ describe('check-capabilities hardened AST gate (R4-N3)', () => {
     ])
   })
 
-  it('permits genuine enclosing parameter forwarding and explicit dynamic annotations', () => {
+  it('fails closed on uncalled parameter-forwarding wrappers without explicit dynamic annotation (M6c/M6d)', () => {
     const rootDir = makeTempRepo({
       'packages/a/src/wrapper.ts': `
-        export function wrapTool(requiredCapabilities: readonly string[], spec: { requiredCapabilities: readonly string[] }) {
+        export function wrapTool(
+          requiredCapabilities: readonly string[],
+          spec: { requiredCapabilities: readonly string[] },
+        ) {
           return [
             { name: 'w1', requiredCapabilities },
             { name: 'w2', requiredCapabilities: spec.requiredCapabilities },
@@ -164,6 +167,90 @@ describe('check-capabilities hardened AST gate (R4-N3)', () => {
     })
 
     const result = auditCapabilities(rootDir)
-    expect(result.violations).toEqual([])
+    const unanalyzable = result.violations.filter((v) => v.rule === CAPABILITY_UNANALYZABLE_CODE)
+    expect(unanalyzable).toHaveLength(2)
+  })
+
+  it('catches ghost capabilities passed through same-file, cross-file, destructured/spread factories, class fields, computed keys, and post-init assignments (X1-X9)', () => {
+    const rootDir = makeTempRepo({
+      'packages/a/src/factory.ts': `
+        export function makeCrossFileTool(name: string, caps: readonly string[]) {
+          return { name, requiredCapabilities: caps }
+        }
+      `,
+      'packages/a/src/index.ts': `
+        import { makeCrossFileTool } from './factory.ts'
+        function makeLocalTool(name: string, caps: readonly string[]) {
+          return { name, requiredCapabilities: caps }
+        }
+        function makeSpreadTool({ requiredCapabilities }: { requiredCapabilities: readonly string[] }) {
+          return { name: 'spread', ...{ requiredCapabilities } }
+        }
+        const CAP_KEY = 'requiredCapabilities'
+        export class GhostClassTool {
+          name = 'class-tool'
+          requiredCapabilities = ['ghost:class-field']
+        }
+        export function mount(): unknown[] {
+          const postInit: Record<string, unknown> = { name: 'post-init' }
+          postInit.requiredCapabilities = ['ghost:post-assign']
+          return [
+            makeLocalTool('x1', ['ghost:local-factory']),
+            makeCrossFileTool('x2', ['ghost:cross-factory']),
+            { name: 'x6', [CAP_KEY]: ['ghost:computed-key'] },
+            makeSpreadTool({ requiredCapabilities: ['ghost:spread-shorthand'] }),
+            postInit,
+          ]
+        }
+      `,
+    })
+
+    const result = auditCapabilities(rootDir)
+    const missingMessages = result.violations
+      .filter((v) => v.rule === CAPABILITY_RULE_CODE)
+      .map((v) => v.message)
+    for (const expectedCap of [
+      'ghost:local-factory',
+      'ghost:cross-factory',
+      'ghost:class-field',
+      'ghost:computed-key',
+      'ghost:post-assign',
+      'ghost:spread-shorthand',
+    ]) {
+      expect(missingMessages.some((msg) => msg.includes(expectedCap))).toBe(true)
+    }
+  })
+
+  it('blocks same-file block-shadowed catalogs and self-certifying floating tiered objects (CL5-B/CL5-C)', () => {
+    const rootDir = makeTempRepo({
+      'packages/a/src/index.ts': `
+        const TOOL_CAPS = [{ id: 'real:cap', defaultTier: 'member' }]
+        function unusedShadow() {
+          const TOOL_CAPS = [{ id: 'ghost:shadow-cap', defaultTier: 'admin' }]
+          return TOOL_CAPS
+        }
+        export function mount(
+          perms: { registerCapability(spec: unknown): void },
+          agent: { registerTool(spec: unknown): void },
+        ): void {
+          for (const spec of TOOL_CAPS) perms.registerCapability(spec)
+          agent.registerTool({ name: 't1', requiredCapabilities: ['ghost:shadow-cap'] })
+          agent.registerTool({
+            name: 't2',
+            requiredCapabilities: ['ghost:self-certified'],
+            defaultTier: 'admin',
+          })
+          void unusedShadow
+        }
+      `,
+    })
+
+    const result = auditCapabilities(rootDir)
+    expect(result.registeredCapabilities).toEqual(['real:cap'])
+    const missingMessages = result.violations
+      .filter((v) => v.rule === CAPABILITY_RULE_CODE)
+      .map((v) => v.message)
+    expect(missingMessages.some((msg) => msg.includes('ghost:shadow-cap'))).toBe(true)
+    expect(missingMessages.some((msg) => msg.includes('ghost:self-certified'))).toBe(true)
   })
 })
