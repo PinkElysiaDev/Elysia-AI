@@ -580,13 +580,6 @@ export async function resolveDefaultClientDistDirWithSource(
   return { dir: null, source: 'none' }
 }
 
-async function resolveDefaultClientDistDir(
-  explicitDir: string | undefined,
-): Promise<string | null> {
-  const resolved = await resolveDefaultClientDistDirWithSource(explicitDir)
-  return resolved.dir
-}
-
 async function readClientBuildHashFromDist(distDir: string | null): Promise<string> {
   if (distDir === null) return DEFAULT_CLIENT_BUILD_HASH
   try {
@@ -889,7 +882,17 @@ export class WebuiServiceImpl extends Service implements WebuiService {
     await this.serviceCtx.effect(async () => {
       this.syncConfigSecretsToRedactor()
       await this.authManager.loadOrInitialize()
-      this.resolvedClientDistDir = await resolveDefaultClientDistDir(this.options.clientDistDir)
+      const resolvedClientDist = await resolveDefaultClientDistDirWithSource(
+        this.options.clientDistDir,
+      )
+      this.resolvedClientDistDir = resolvedClientDist.dir
+      this.serviceCtx.logger(WEBUI_LOGGER_SCOPE).info(
+        {
+          clientDistSource: resolvedClientDist.source,
+          clientDistDir: resolvedClientDist.dir,
+        },
+        'resolved WebUI client static assets',
+      )
       if (this.options.clientBuildHash === undefined) {
         this.currentClientBuildHash = await readClientBuildHashFromDist(this.resolvedClientDistDir)
       }

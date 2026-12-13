@@ -2,7 +2,7 @@
 
 > **文档定位**：本文件是将设计蓝图转化为代码的**唯一施工总图**，面向 Swarm 多代理并行协作编写——直接规定 **7 条全局代码风格铁律**、**8 步分阶段实施拓扑（Step 0 → Step 7）**、每个并行工作单元的**精确文件所有权、公开导出契约、必写测试与止步门禁**。
 >
-> **权威前置**：[12-仓库结构与 6 条红线](../10-architecture/12-repo-and-file-structure.md) · [20-插件与 15 核心服务](../20-conventions/20-plugin-and-service-api.md) · [21-24 权威事件](../20-conventions/21-events-and-pipeline.md) · [23-错误日志与 TS 红线](../20-conventions/23-errors-logging-and-style.md) · [30-12 表 DDL](../30-data/30-database-schema.md) · [50-测试与 G1–G6 门禁](./50-testing-and-quality.md) · [51-路线图与风险](./51-roadmap-and-risks.md) · 60-B 站直播套件总览 (`Elysia-Vtuber/docs/60-vtuber-plugins/60-vtuber-suite-overview.md`)
+> **权威前置**：[12-仓库结构与 6 条红线](../10-architecture/12-repo-and-file-structure.md) · [20-插件与 15 核心服务](../20-conventions/20-plugin-and-service-api.md) · [21-24 权威事件](../20-conventions/21-events-and-pipeline.md) · [23-错误日志与 TS 红线](../20-conventions/23-errors-logging-and-style.md) · [30-11 表 DDL](../30-data/30-database-schema.md) · [50-测试与 G1–G6 门禁](./50-testing-and-quality.md) · [51-路线图与风险](./51-roadmap-and-risks.md) · 60-B 站直播套件总览 (`Elysia-Vtuber/docs/60-vtuber-plugins/60-vtuber-suite-overview.md`)
 
 ---
 
@@ -10,7 +10,7 @@
 
 ### 1.1 本机工具链约定
 
-- **仓库根目录**：`Elysia-AI/`（纯 ESM Monorepo，工作区包含 `packages/*`、`plugins/*`、`apps/*`）。
+- **三仓根目录结构**：核心框架位于 `Elysia-AI/`（`packages/*`、`apps/cli`），通用插件位于 `Elysia-Plugins/`（`plugins/*`、`apps/starter`），直播套件位于 `Elysia-Vtuber/`（`plugins/*`、`native/*`）；三仓同级平铺并通过 `link:` 协议协同开发。
 - **运行时与包管理**：Node `>= 24.9.0`（本机验证版本 `v24.18.0`，原生 type-stripping）；Windows PowerShell 5.1 下**必须使用 `pnpm.cmd`**（禁止调用 `pnpm.ps1`），命令串联统一用 `;` 并检查 `$LASTEXITCODE`（禁止 `&&` / `||`）。
 - **统一验证命令集**：
 
@@ -61,7 +61,7 @@ node scripts/docs-check.mjs --strict-modules
 ```mermaid
 flowchart LR
   S0["Step 0\n工程骨架 · V6 补丁\n依赖门禁 · 烟雾测试"]
-  S1["Step 1 [M1]\nkernel + database(12表)\n+ cli 基础 + _test-utils"]
+  S1["Step 1 [M1]\nkernel + database(11表)\n+ cli 基础 + _test-utils"]
   S2["Step 2 [M2]\nprotocol + onebot + runtime\n+ agent 最小内核 + llm/tools\n+ bot-agent 基础融合"]
   S3["Step 3 [M3]\nwebui + webui-client\n+ starter\n(改 DB URL 零断连验收)"]
 
@@ -93,7 +93,7 @@ flowchart LR
 | 阶段 | 对应里程碑 | 前置依赖 | 并行工作单元数 | 核心交付范围 | 标志性止步门禁（Exit Gate） |
 |---|---|---|---|---|---|
 | **Step 0** | 工程基建 | 无 | 2 | 根配置、`cordis@4.0.0-rc.12` + V6 补丁、`check-deps.mjs`、实施计划 | V6 3 项并发单测通过；G1/G2/G5 全绿 |
-| **Step 1** | **M1** | Step 0 | 6（2 波） | `kernel` + `database`（12 表）+ `cli` 基础 + `_test-utils` | JSONC 保注释原子写 + `config_revisions` 落库 + 优雅关机码 `0` |
+| **Step 1** | **M1** | Step 0 | 6（2 波） | `kernel` + `database`（11 表）+ `cli` 基础 + `_test-utils` | JSONC 保注释原子写 + `config_revisions` 落库 + 优雅关机码 `0` |
 | **Step 2** | **M2** | Step 1 | 11（3 波） | `protocol` + `adapter-onebot` + `runtime` + `agent` 最小内核 + `llm-*` + `tools-core` + `bot-agent` 基础 | IT-01/IT-02 + 真机/Mock QQ 群指令+旁听+工具闭环 + 崩溃恢复 |
 | **Step 3** | **M3** | Step 2 | 3（2 波） | `webui` + `webui-client` + `starter` | **IT-04（改 `database.url` WebUI WS 0 断连）** + IT-05 + E2E-01~03 |
 | **Step 4A** | **M4** | Step 3 | 4（1 波） | Agent 全能力（五闸/CAS/压缩/记忆/SKILL428/MCP）+ 双向桥 + `scheduler` | 双端 CAS 单胜出 + 100 轮压缩稳态 + MCP 无损原子交换 + IT-03 |
@@ -130,9 +130,9 @@ node scripts/docs-check.mjs --strict-modules
 
 ---
 
-### Step 1 [M1] · 底座、12 表数据库与 CLI 基础闭环（文件级拆分）
+### Step 1 [M1] · 底座、11 表数据库与 CLI 基础闭环（文件级拆分）
 
-> **设计依据**：[401-内核外观](../40-modules/kernel/401-kernel-and-cordis.md)、[402-配置协调器](../40-modules/kernel/402-config-reconciler.md)、[403-插件装载器](../40-modules/kernel/403-loader-and-dev-hmr.md)、[30-12 表 DDL](../30-data/30-database-schema.md)、[31-迁移引擎](../30-data/31-storage-and-migrations.md)、[451-CLI 与守护](../40-modules/ops/451-cli-daemon-and-observability.md)。
+> **设计依据**：[401-内核外观](../40-modules/kernel/401-kernel-and-cordis.md)、[402-配置协调器](../40-modules/kernel/402-config-reconciler.md)、[403-插件装载器](../40-modules/kernel/403-loader-and-dev-hmr.md)、[30-11 表 DDL](../30-data/30-database-schema.md)、[31-迁移引擎](../30-data/31-storage-and-migrations.md)、[451-CLI 与守护](../40-modules/ops/451-cli-daemon-and-observability.md)。
 > **根治依赖倒挂**：`kernel` 与 `database`（11 张核心表全量 DDL）同在 M1 一次闭环，后续所有业务层直接落真表，零内存假库返工。
 
 #### Wave 1A（3 个 Worker 完全并行，0 文件重叠）

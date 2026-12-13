@@ -209,8 +209,8 @@ flowchart LR
 
 | 门禁 / 维度 | 名称 | 根 `package.json` 真实命令 | CI Job / 归属仓库 | 强制校验项（红灯条件） |
 |---|---|---|---|---|
-| **G1** | **类型与风格门禁** | `pnpm run typecheck`<br>`pnpm run lint:format`（`biome check .`） | 三仓 `ci.yml` → `gates-ts` & `gates-windows` | ① TypeScript 5.9 严格检查（`strict`、`noUncheckedIndexedAccess`、`verbatimModuleSyntax`、`erasableSyntaxOnly: true`）；<br>② Biome 零错误零告警，配合 `.gitattributes` 跨平台强制 LF 行尾。 |
-| **G2** | **依赖边界、能力档位与语法红线门禁** | `pnpm run check:deps`（`check-deps.mjs && check-capabilities.mjs`） | 三仓 `ci.yml` → `gates-ts` & `gates-windows` | 基于 **TypeScript Compiler API AST** 校验 6 条硬依赖红线、**24 表分仓写入属主**（Core 11 + Plugins 3 + Vtuber 10）、禁语法红线，以及跨仓 `--manifest` 能力闭环校验（防 passthrough 参数透传与跨文件目录冲突，配合 `AgentService.auditToolCapabilities()` 运行期自检与 `elysia doctor`）。 |
+| **G1** | **类型与风格门禁** | `pnpm run typecheck`<br>`pnpm run lint:format`（`biome check .`） | `Elysia-AI` / `Elysia-Plugins` / `Elysia-Vtuber` → `gates-ts`；`Elysia-AI` & `Elysia-Plugins` → `gates-windows` | ① TypeScript 5.9 严格检查（`strict`、`noUncheckedIndexedAccess`、`verbatimModuleSyntax`、`erasableSyntaxOnly: true`）；<br>② Biome 零错误零告警，配合 `.gitattributes` 跨平台强制 LF 行尾。 |
+| **G2** | **依赖边界、能力档位与语法红线门禁** | `pnpm run check:deps`（`check-deps.mjs && check-capabilities.mjs`） | 三仓 `ci.yml` → `gates-ts`；`Elysia-AI` & `Elysia-Plugins` → `gates-windows` | 基于 **TypeScript Compiler API AST** 校验 6 条硬依赖红线、**24 表分仓写入属主**（Core 11 + Plugins 3 + Vtuber 10）、禁语法红线，以及跨仓 `--manifest` 能力闭环校验（覆盖 5 类写点、跨文件调用点回查与词法作用域解析，配合 `AgentService.auditToolCapabilities()` 与默认接线的 `elysia doctor`）。 |
 | **G3** | **单元集成测试与分级覆盖率门禁** | `pnpm run test:ci`（`vitest run --coverage`） | 三仓 `ci.yml` → `gates-ts` | ① 全部 L1/L2 测试 100% 通过；<br>② 三仓均硬性执行 `75%` lines/functions/statements、`65%` branches 全局覆盖率底线；Core 关键安全路径维持 `90%/80%` 高线，Plugins 与 Vtuber 关键安全模块（`security.ts` / `web-fetch.ts` / `model-validator.ts` / `ssrf-guard.ts` 等）维持 `80%/70%` 专项底线。 |
 | **G4** | **数据库 Schema、迁移与真实 PG16 契约门禁** | `pnpm run test:db-migrations`<br>`pnpm run test:pg` | 三仓 `ci.yml` → `postgres-contract`（`postgres:16-alpine`） | ① `test:db-migrations` 验证 SQLite 迁移、单语句 SQL 守卫、SHA-256 防篡改与 WAL 并发；<br>② 三仓 `postgres-contract` 均以 **0 跳过**在真实 PostgreSQL 16 分别验收 Core 11 表、Plugins 3 表与 Vtuber 10 表（总计 24 表）。 |
 | **G5** | **文档一致性与跨仓链接门禁** | `pnpm run check:docs`（Core 带 `--strict-modules`） | 三仓 `ci.yml` → `gates-ts` | ① 相对与跨仓路径零断链；② Core 19/19 份子模块页深度达标；③ TS 代码块零红线违规；④ 15 核心服务键与 11 核心表名完整覆盖、零非法别名；⑤ 零半成品占位词。 |
@@ -227,7 +227,7 @@ flowchart LR
 
 为了避免“测试难写导致没人写”或“CI 动不动随机红灯导致大家失去信任”，全仓统一遵守以下 4 条测试工程纪律：
 
-1. **统一测试夹具包（`packages/_test-utils`，私有不发布）**：
+1. **统一测试夹具包（`packages/_test-utils` / `@elysia-ai/test-utils`，供三仓作为 `devDependencies` 共享复用）**：
    - 提供 `createTestKernel(overrides?)`、`createMemoryDb()`、`createMockAdapter()`、`createMockLlmProvider(scriptedTurns)` 与 `createTempWorkspace()`；
    - 新写集成测试只需 10 行即可拉起完整闭环，禁止每个测试文件重复手写大段初始化样板。
 2. **禁止裸 `setTimeout` 赌时间（Anti-Flaky 铁律）**：

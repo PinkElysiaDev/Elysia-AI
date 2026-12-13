@@ -23,6 +23,9 @@ import ts from 'typescript'
 const SCRIPT_DIR = path.dirname(fileURLToPath(import.meta.url))
 const KERNEL_PACKAGE_DIR = path.resolve(SCRIPT_DIR, '..')
 const DEFAULT_DTS_PATH = path.join(KERNEL_PACKAGE_DIR, 'dist', 'index.d.ts')
+const DEFAULT_JS_PATH = path.join(KERNEL_PACKAGE_DIR, 'dist', 'index.js')
+const BUNDLED_NOTICE_BANNER =
+  '/*! @elysia-ai/kernel (MIT) | Bundles cordis & cosmokit (MIT, Copyright Shigma) and @standard-schema/spec (MIT). See THIRD_PARTY_NOTICES.md. */\n'
 
 const INLINE_MODULE_SPECIFIERS = new Set(['cordis', './context.ts'])
 const TWO_SPACE_INDENT_PATTERN = /^ {2}/gm
@@ -112,11 +115,26 @@ export function inlineBundledDtsAugmentations(dtsPath = DEFAULT_DTS_PATH) {
   return { unwrappedBlockCount: replacements.length, dtsPath }
 }
 
+/**
+ * Ensure the bundled `@elysia-ai/kernel` ESM artifact retains an explicit MIT third-party license header.
+ *
+ * @param {string} [jsPath] - Path to `@elysia-ai/kernel/dist/index.js`.
+ * @returns {boolean} `true` if the banner was prepended, `false` if already present.
+ */
+export function ensureBundledNoticeBanner(jsPath = DEFAULT_JS_PATH) {
+  if (!fs.existsSync(jsPath)) return false
+  const source = fs.readFileSync(jsPath, UTF8_ENCODING)
+  if (source.startsWith(BUNDLED_NOTICE_BANNER)) return false
+  fs.writeFileSync(jsPath, `${BUNDLED_NOTICE_BANNER}${source}`, UTF8_ENCODING)
+  return true
+}
+
 const isMainModule =
   process.argv[1] !== undefined && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)
 
 if (isMainModule) {
   const result = inlineBundledDtsAugmentations(DEFAULT_DTS_PATH)
+  ensureBundledNoticeBanner(DEFAULT_JS_PATH)
   console.log(
     `[kernel:dts] Unwrapped ${result.unwrappedBlockCount} bundled module augmentation block(s) in ${path.relative(KERNEL_PACKAGE_DIR, result.dtsPath)}`,
   )

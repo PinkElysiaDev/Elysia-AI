@@ -10,9 +10,10 @@
     }
   },
   "bin": {
-    "elysia": "./dist/bin.js"
+    "elysia": "./bin/elysia.mjs"
   },
   "files": [
+    "bin",
     "dist"
   ],
   "engines": {

@@ -6,8 +6,12 @@ import { afterEach, describe, expect, it } from 'vitest'
 import * as ensureBuiltRaw from '../../scripts/ensure-built.mjs'
 // @ts-expect-error Untyped ESM script; narrowed via SwitchDepModeModule below.
 import * as switchDepModeRaw from '../../scripts/switch-dep-mode.mjs'
+// @ts-expect-error Untyped ESM script; narrowed via SyncSiblingRefsModule below.
+import * as syncSiblingRefsRaw from '../../scripts/sync-sibling-refs.mjs'
 
 interface EnsureBuiltModule {
+  findStalePackages(rootDir?: string): Array<{ readonly name: string; readonly reason: string }>
+  writeWorkspaceBuildStamps(rootDir?: string): number
   findStaleSiblingDependencies(rootDir?: string): Array<{
     readonly name: string
     readonly kind: string
@@ -21,6 +25,20 @@ interface EnsureBuiltModule {
   }): {
     readonly status: string
     readonly exitCode: number
+  }
+}
+
+interface SyncSiblingRefsModule {
+  readonly EXIT_OK: number
+  readonly EXIT_DRIFT: number
+  syncSiblingRefs(options?: {
+    readonly rootDir?: string
+    readonly source?: 'auto' | 'local' | 'remote'
+    readonly write?: boolean
+  }): {
+    readonly hasFile: boolean
+    readonly driftedCount: number
+    readonly wroteFile: boolean
   }
 }
 
@@ -40,8 +58,13 @@ interface SwitchDepModeModule {
   runSwitchDepModeCli(argv?: readonly string[]): number
 }
 
-const { ensureWorkspaceBuilt, findStaleSiblingDependencies } =
-  ensureBuiltRaw as unknown as EnsureBuiltModule
+const {
+  ensureWorkspaceBuilt,
+  findStalePackages,
+  findStaleSiblingDependencies,
+  writeWorkspaceBuildStamps,
+} = ensureBuiltRaw as unknown as EnsureBuiltModule
+const { syncSiblingRefs } = syncSiblingRefsRaw as unknown as SyncSiblingRefsModule
 const {
   EXIT_DRIFT,
   EXIT_ERROR,
@@ -193,11 +216,86 @@ describe('ensure-built cross-repo sibling freshness & snapshot integrity guard',
     writeFile(path.join(installedKernelDir, 'dist', 'index.js'), 'export const v = 1;\n', newerTime)
     expect(findStaleSiblingDependencies(pluginsRoot)).toHaveLength(0)
 
+    // Extra stray file inside file: snapshot dist/ is detected as stale-file-snapshot
+    writeFile(
+      path.join(installedKernelDir, 'dist', 'old-chunk.js'),
+      'export const stale = 1;\n',
+      newerTime,
+    )
+    const strayFileIssues = findStaleSiblingDependencies(pluginsRoot)
+    expect(strayFileIssues).toHaveLength(1)
+    expect(strayFileIssues[0]?.kind).toBe('stale-file-snapshot')
+    expect(strayFileIssues[0]?.reason).toContain('old-chunk.js')
+    fs.unlinkSync(path.join(installedKernelDir, 'dist', 'old-chunk.js'))
+
     // Touching sibling src newer than sibling dist triggers stale-sibling-dist fail-closed
     writeFile(path.join(kernelDir, 'src', 'index.ts'), 'export const v = 2\n', newerTime + 5_000)
     const staleDistIssues = findStaleSiblingDependencies(pluginsRoot)
     expect(staleDistIssues).toHaveLength(1)
     expect(staleDistIssues[0]?.kind).toBe('stale-sibling-dist')
+  })
+
+  it('detects timestamp-preserving edits and missing non-entry chunks via build stamps and resolves --root subdirs', () => {
+    const ecosystemRoot = makeTempDir('elysia-build-stamp-')
+    const coreRoot = path.join(ecosystemRoot, 'Elysia-AI')
+    const pluginsRoot = path.join(ecosystemRoot, 'Elysia-Plugins')
+    const kernelDir = path.join(coreRoot, 'packages', 'kernel')
+    const pluginTtsDir = path.join(pluginsRoot, 'plugins', 'plugin-tts')
+    const fixedTime = Date.now() - 20_000
+
+    writeFile(path.join(coreRoot, 'pnpm-workspace.yaml'), 'packages:\n  - packages/*\n')
+    writeJson(
+      path.join(kernelDir, 'package.json'),
+      {
+        name: '@elysia-ai/kernel',
+        exports: { '.': './dist/index.js' },
+        scripts: { build: 'tsdown' },
+      },
+      fixedTime,
+    )
+    writeFile(path.join(kernelDir, 'src', 'index.ts'), 'export const v = 1\n', fixedTime)
+    writeFile(path.join(kernelDir, 'dist', 'index.js'), 'export const v = 1;\n', fixedTime + 5_000)
+    writeFile(
+      path.join(kernelDir, 'dist', 'chunk-abc.js'),
+      'export const c = 1;\n',
+      fixedTime + 5_000,
+    )
+
+    expect(writeWorkspaceBuildStamps(coreRoot)).toBe(1)
+    expect(findStalePackages(coreRoot)).toHaveLength(0)
+
+    // 1. Timestamp-preserving source edit (exact same mtime!) MUST still be detected via content digest.
+    writeFile(path.join(kernelDir, 'src', 'index.ts'), 'export const v = 999\n', fixedTime)
+    const afterPreserveEdit = findStalePackages(coreRoot)
+    expect(afterPreserveEdit).toHaveLength(1)
+    expect(afterPreserveEdit[0]?.reason).toContain('digest')
+
+    // Re-stamp and verify deleting a non-entry chunk in dist/ is detected.
+    expect(writeWorkspaceBuildStamps(coreRoot)).toBe(1)
+    expect(findStalePackages(coreRoot)).toHaveLength(0)
+    fs.unlinkSync(path.join(kernelDir, 'dist', 'chunk-abc.js'))
+    const afterChunkDelete = findStalePackages(coreRoot)
+    expect(afterChunkDelete).toHaveLength(1)
+    expect(afterChunkDelete[0]?.reason).toContain('incomplete or modified')
+
+    // 2. switch-dep-mode with --root pointing to a workspace subdirectory resolves enclosing repo root accurately.
+    writeFile(path.join(pluginsRoot, 'pnpm-workspace.yaml'), 'packages:\n  - plugins/*\n')
+    writeJson(path.join(pluginTtsDir, 'package.json'), {
+      name: '@elysia-ai/plugin-tts',
+      dependencies: {
+        '@elysia-ai/kernel': '^0.1.0',
+      },
+    })
+    switchDependencyMode({ rootDir: pluginTtsDir, mode: MODE_LINK })
+    const updatedPluginPkg = JSON.parse(
+      fs.readFileSync(path.join(pluginTtsDir, 'package.json'), 'utf8'),
+    ) as { dependencies: Record<string, string> }
+    expect(updatedPluginPkg.dependencies['@elysia-ai/kernel']).toBe(
+      'link:../../../Elysia-AI/packages/kernel',
+    )
+
+    // 3. sync-sibling-refs returns hasFile: false cleanly when no sibling-refs.json is present.
+    expect(syncSiblingRefs({ rootDir: coreRoot }).hasFile).toBe(false)
   })
 
   it('passes cleanly when sibling dependency is a live symlink/junction pointing to built sibling', () => {
