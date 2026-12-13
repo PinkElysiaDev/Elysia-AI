@@ -422,6 +422,15 @@ export class SecretStore {
       platform: this.#platform,
       execFileFn: this.#execFileFn,
     })
+    const verified = await inspectOwnerOnlyFilePermissions(this.#filePath, {
+      platform: this.#platform,
+      execFileFn: this.#execFileFn,
+    })
+    if (verified.status === 'loose') {
+      this.#onPermissionWarning?.(
+        `Secrets file "${this.#filePath}" remained overly broad after tightening (${verified.detail}); manual ACL remediation required`,
+      )
+    }
   }
 }
 

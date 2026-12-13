@@ -1,3 +1,4 @@
+import { scrubInlineCredentials } from '../logging/redactor.ts'
 import { fromJsonPointer, toJsonPointer } from './parser.ts'
 import { isSecretConfigPath, resolveConfigFieldMeta } from './schema.ts'
 import {
@@ -19,12 +20,6 @@ const RELOAD_TIER_PRIORITY: Readonly<Record<HotReloadLevel, number>> = {
 
 const SENSITIVE_KEY_PATTERN =
   /(?:password|passwd|secret|token|api[_-]?key|authorization|cookie|private[_-]?key|credential)/i
-
-const URL_CREDENTIAL_PATTERN = /([a-zA-Z][a-zA-Z0-9+.-]*:\/\/)([^/@\s:]+):([^/@\s]+)@/g
-const URL_CREDENTIAL_REPLACEMENT = '$1***@'
-
-const BEARER_TOKEN_PATTERN = /(\bBearer\s+)([^\s'"]+)/gi
-const BEARER_TOKEN_REPLACEMENT = '$1***'
 
 /** Optional parameters customizing diff redaction. */
 export interface ConfigDiffOptions {
@@ -83,12 +78,6 @@ export function isJsonValueEqual(left: unknown, right: unknown): boolean {
 
 function isSensitiveSegmentName(segment: string | number): boolean {
   return typeof segment === 'string' && SENSITIVE_KEY_PATTERN.test(segment)
-}
-
-function scrubInlineCredentials(text: string): string {
-  return text
-    .replace(URL_CREDENTIAL_PATTERN, URL_CREDENTIAL_REPLACEMENT)
-    .replace(BEARER_TOKEN_PATTERN, BEARER_TOKEN_REPLACEMENT)
 }
 
 function shouldRedactPath(segments: JsonPath, extraSecretPointers?: ReadonlySet<string>): boolean {

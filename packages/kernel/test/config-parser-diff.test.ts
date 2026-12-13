@@ -447,7 +447,7 @@ describe('config diff, L0/L1/L2 reload tier classification, and patch redaction'
     expect(serializedPatch).not.toContain('vault-secret-value')
 
     const dbUrlOp = diff.redactedPatch.find((item) => item.path === '/database/url')
-    expect(dbUrlOp?.value).toBe('postgres://***@db.internal:5432/elysia')
+    expect(dbUrlOp?.value).toBe('postgres://admin:***@db.internal:5432/elysia')
 
     const adminTokenOp = diff.redactedPatch.find((item) => item.path === '/webui/auth/adminToken')
     expect(adminTokenOp?.value).toBe('***')

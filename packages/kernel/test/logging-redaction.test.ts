@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { redactConfigValue } from '../src/config/diff-tier.ts'
 import { createKernel, definePlugin } from '../src/cordis-facade.ts'
 import {
   createOtelBridge,
@@ -11,6 +12,7 @@ import {
   createSecretRedactor,
   isSensitiveFieldName,
   KEY_REDACTED_MARKER,
+  scrubInlineCredentials,
   VALUE_REDACTED_MARKER,
 } from '../src/logging/redactor.ts'
 import { createLogRingBuffer, DEFAULT_RING_BUFFER_CAPACITY } from '../src/logging/ring-buffer.ts'
@@ -474,5 +476,21 @@ describe('OtelBridge Seam & Active Span Log Correlation', () => {
 
     await kernel.loggerBridge.flush()
     expect(isFlushed).toBe(true)
+  })
+
+  it('unifies Bearer scrubbing across redactor and config diff-tier and masks 15-char alphabetic tokens (KM4-N9 / DB5-N6)', () => {
+    const alphaToken = 'abcdefghijklmno'
+    const logScrubbed = scrubInlineCredentials(`Header: Bearer ${alphaToken}`)
+    const configScrubbed = redactConfigValue(`Header: Bearer ${alphaToken}`, ['runtime', 'note'])
+    expect(logScrubbed).toBe('Header: Bearer ***')
+    expect(configScrubbed).toBe('Header: Bearer ***')
+
+    // Plain English prose following "Bearer" must remain intact in both paths.
+    expect(scrubInlineCredentials('Supports Bearer authentication header')).toBe(
+      'Supports Bearer authentication header',
+    )
+    expect(redactConfigValue('Supports Bearer authentication header', ['runtime', 'note'])).toBe(
+      'Supports Bearer authentication header',
+    )
   })
 })

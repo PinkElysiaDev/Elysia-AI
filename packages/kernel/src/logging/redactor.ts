@@ -32,13 +32,34 @@ const SENSITIVE_KEY_PATTERN =
   /(?:password|passwd|secret|token|api[-_]?key|authorization|cookie|private[-_]?key|credential)/i
 
 /**
- * Matches inline `Bearer <token>` authorization values in free text while avoiding
- * false positives on plain English prose such as `"Bearer authentication"`.
- * Requires either token-like non-letter characters (digits, dots, dashes, slashes, etc.)
- * or at least 20 contiguous token characters.
+ * Plain English prose words that commonly follow `"Bearer "` in documentation or logs
+ * and must not be mistaken for credential tokens.
  */
-const BEARER_TOKEN_PATTERN =
-  /\b(Bearer\s+)(?=(?:[A-Za-z0-9._~+/=-]*[0-9._+/=-]|[A-Za-z0-9._~+/=-]{20,}))[^\s'",;)}\]]+/gi
+const BEARER_PROSE_WORDS: ReadonlySet<string> = new Set([
+  'authentication',
+  'authorization',
+  'token',
+  'tokens',
+  'header',
+  'headers',
+  'scheme',
+  'credentials',
+  'credential',
+  'prefix',
+  'format',
+  'value',
+  'auth',
+])
+
+const MIN_ALPHA_BEARER_TOKEN_LENGTH = 8
+
+/**
+ * Matches inline `Bearer <token>` authorization values in free text.
+ * Captures any token-like value containing non-letter characters OR any contiguous alphabetic
+ * token of length >= 8 (catching 15-char pure-letter tokens while preserving English prose via
+ * {@link BEARER_PROSE_WORDS}).
+ */
+const BEARER_TOKEN_PATTERN = /\b(Bearer\s+)([^\s'",;)}\]]+)/gi
 
 /** Matches inline `Basic <base64>` authorization values in free text. */
 const BASIC_AUTH_PATTERN = /\b(Basic\s+)[A-Za-z0-9+/=]{6,}/gi
@@ -99,8 +120,20 @@ function toSecretPatternFragment(secret: string): string {
   return escaped
 }
 
+function replaceInlineBearerToken(match: string, prefix: string, candidate: string): string {
+  if (/^[A-Za-z]+$/.test(candidate)) {
+    if (
+      candidate.length < MIN_ALPHA_BEARER_TOKEN_LENGTH ||
+      BEARER_PROSE_WORDS.has(candidate.toLowerCase())
+    ) {
+      return match
+    }
+  }
+  return `${prefix}${VALUE_REDACTED_MARKER}`
+}
+
 /**
- * Scrub inline `Bearer`, `Basic`, and embedded URL (`scheme://user:pass@host`) credentials
+ * Scrub inline `Bearer`, `Basic`, `sk-*`, and embedded URL (`scheme://user:pass@host`) credentials
  * from arbitrary text without altering unrelated content.
  *
  * @param input - Raw string value, config literal, or log line.
@@ -109,7 +142,7 @@ function toSecretPatternFragment(secret: string): string {
 export function scrubInlineCredentials(input: string): string {
   if (input.length === 0) return input
   return input
-    .replace(BEARER_TOKEN_PATTERN, `$1${VALUE_REDACTED_MARKER}`)
+    .replace(BEARER_TOKEN_PATTERN, replaceInlineBearerToken)
     .replace(BASIC_AUTH_PATTERN, `$1${VALUE_REDACTED_MARKER}`)
     .replace(URL_CREDENTIAL_PATTERN, `$1${VALUE_REDACTED_MARKER}$3`)
     .replace(SK_API_KEY_PATTERN, VALUE_REDACTED_MARKER)
