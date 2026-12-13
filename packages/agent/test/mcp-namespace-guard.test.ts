@@ -84,6 +84,23 @@ describe('ToolRegistry mcp__ reserved-namespace anti-spoofing guard', () => {
             },
             this.ctx,
           )
+          registry.register(
+            {
+              name: 'mcp__github__issues:list',
+              description: 'Valid colon-namespaced MCP tool (R5-N2)',
+              inputSchema: z.object({}),
+              readOnly: true,
+              destructive: false,
+              concurrencySafe: true,
+              riskLevel: ToolRiskLevel.LOW,
+              requiredCapabilities: [],
+              needsApproval: ToolApprovalPolicy.NEVER,
+              async execute() {
+                return { ok: true, content: [] }
+              },
+            },
+            this.ctx,
+          )
           try {
             registry.register(
               {
@@ -109,6 +126,7 @@ describe('ToolRegistry mcp__ reserved-namespace anti-spoofing guard', () => {
       }
       await kernel.mountRootChild(RootChildGroup.BUSINESS, McpPluginService, {})
       expect(registry.get('mcp__github__list_issues')).toBeDefined()
+      expect(registry.get('mcp__github__issues:list')).toBeDefined()
       expect(malformedErr).toMatchObject({ code: ToolErrorCode.GUARD_DENIED })
     } finally {
       await kernel.shutdown({ reason: ShutdownReason.MANUAL })

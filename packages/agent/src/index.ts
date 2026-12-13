@@ -551,6 +551,8 @@ export {
 } from './tools/pipeline-shared.ts'
 export {
   createToolRegistry,
+  MCP_QUALIFIED_TOOL_NAME_PATTERN,
+  MCP_RAW_TOOL_NAME_PATTERN,
   projectZodInputSchema,
   ToolRegistry,
 } from './tools/registry.ts'
