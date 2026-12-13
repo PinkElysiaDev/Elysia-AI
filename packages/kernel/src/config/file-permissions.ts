@@ -31,6 +31,12 @@ const WHOAMI_BINARY = 'whoami.exe'
 const ICACLS_BINARY = 'icacls.exe'
 const ENOENT_ERRNO = 'ENOENT'
 const SYSTEM_WELL_KNOWN_SID = 'S-1-5-18'
+const WINDOWS_BROAD_REMOVE_SIDS: readonly string[] = Object.freeze([
+  'S-1-5-32-544', // BUILTIN\Administrators (explicit ACE added on elevated Windows Server runners)
+  'S-1-5-32-545', // BUILTIN\Users
+  'S-1-5-11', // NT AUTHORITY\Authenticated Users
+  'S-1-1-0', // Everyone
+])
 const ACL_COMMAND_TIMEOUT_MS = 10_000
 const SDDL_TEMP_BYTES = 6
 const SDDL_ENCODING = 'utf16le'
@@ -302,18 +308,15 @@ export async function tightenOwnerOnlyFilePermissions(
   const execFn = options?.execFileFn ?? defaultExecFile
   const identity = await resolveCurrentWindowsIdentity(execFn, options?.execFileFn === undefined)
   const icaclsBinary = resolveWindowsSystemBinary(ICACLS_BINARY)
-  await execFn(
-    icaclsBinary,
-    [
-      filePath,
-      '/inheritance:r',
-      '/grant:r',
-      `*${identity.sid}:(F)`,
-      '/grant:r',
-      `*${SYSTEM_WELL_KNOWN_SID}:(F)`,
-    ],
-    { timeout: ACL_COMMAND_TIMEOUT_MS, windowsHide: true },
-  )
+  const ownerSidUpper = identity.sid.toUpperCase()
+  const icaclsArgs: string[] = [filePath, '/inheritance:r']
+  for (const broadSid of WINDOWS_BROAD_REMOVE_SIDS) {
+    if (broadSid !== ownerSidUpper) {
+      icaclsArgs.push('/remove', `*${broadSid}`)
+    }
+  }
+  icaclsArgs.push('/grant:r', `*${identity.sid}:(F)`, '/grant:r', `*${SYSTEM_WELL_KNOWN_SID}:(F)`)
+  await execFn(icaclsBinary, icaclsArgs, { timeout: ACL_COMMAND_TIMEOUT_MS, windowsHide: true })
 }
 
 /**
