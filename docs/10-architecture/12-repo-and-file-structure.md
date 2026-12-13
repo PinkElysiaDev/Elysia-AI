@@ -30,7 +30,7 @@ Elysia-AI/
 ├── vitest.config.ts                      # Vitest 4 + v8 分级覆盖率阈值门禁配置 (75/75/75/65)
 ├── playwright.config.ts                  # Playwright 真 Chromium WebUI E2E 配置
 ├── docker-compose.test.yml               # 本地真实 PostgreSQL 16 契约测试容器编排 (:55432)
-├── LICENSE / THIRD_PARTY_NOTICES.md      # MIT 许可证与第三方组件致谢声明
+├── LICENSE / THIRD_PARTY_NOTICES.md      # Apache-2.0 许可证与第三方组件致谢声明
 ├── .github/workflows/
 │   ├── ci.yml                            # PR / Push 全套 6 门禁 + PG16 + 混沌冒烟 + E2E
 │   └── nightly-chaos.yml                 # 每日扩展规模 L4 混沌与浸泡压测流水线

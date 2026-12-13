@@ -30,5 +30,5 @@
     "@elysia-ai/runtime": "file:../runtime",
     "zod": "^4.6.7"
   },
-  "license": "MIT"
+  "license": "Apache-2.0"
 }

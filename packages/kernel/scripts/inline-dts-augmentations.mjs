@@ -25,7 +25,7 @@ const KERNEL_PACKAGE_DIR = path.resolve(SCRIPT_DIR, '..')
 const DEFAULT_DTS_PATH = path.join(KERNEL_PACKAGE_DIR, 'dist', 'index.d.ts')
 const DEFAULT_JS_PATH = path.join(KERNEL_PACKAGE_DIR, 'dist', 'index.js')
 const BUNDLED_NOTICE_BANNER =
-  '/*! @elysia-ai/kernel (MIT) | Bundles cordis & cosmokit (MIT, Copyright Shigma) and @standard-schema/spec (MIT). See THIRD_PARTY_NOTICES.md. */\n'
+  '/*! @elysia-ai/kernel (Apache-2.0) | Bundles cordis & cosmokit (MIT, Copyright Shigma) and @standard-schema/spec (MIT). See THIRD_PARTY_NOTICES.md. */\n'
 
 const INLINE_MODULE_SPECIFIERS = new Set(['cordis', './context.ts'])
 const TWO_SPACE_INDENT_PATTERN = /^ {2}/gm

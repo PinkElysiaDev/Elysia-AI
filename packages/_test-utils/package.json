@@ -31,5 +31,5 @@
     "@elysia-ai/protocol": "file:../protocol",
     "@elysia-ai/runtime": "file:../runtime"
   },
-  "license": "MIT"
+  "license": "Apache-2.0"
 }

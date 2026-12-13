@@ -36,5 +36,5 @@
     "@elysia-ai/webui": "file:../../packages/webui",
     "@elysia-ai/webui-client": "file:../../packages/webui-client"
   },
-  "license": "MIT"
+  "license": "Apache-2.0"
 }

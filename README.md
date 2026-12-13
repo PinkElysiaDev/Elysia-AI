@@ -138,4 +138,4 @@ pnpm run check:docs
 
 ## 开源许可与第三方声明
 
-本仓库采用 [MIT License](LICENSE) 开源许可；第三方集成组件与致谢详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。
+本仓库采用 [Apache License 2.0](LICENSE) 开源许可；第三方集成组件与致谢详见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。

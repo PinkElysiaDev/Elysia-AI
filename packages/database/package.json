@@ -33,5 +33,5 @@
     "@types/better-sqlite3": "^9.6.0",
     "@types/pg": "^8.23.1"
   },
-  "license": "MIT"
+  "license": "Apache-2.0"
 }

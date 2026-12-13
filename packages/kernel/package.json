@@ -54,5 +54,5 @@
   "devDependencies": {
     "cordis": "4.0.0-rc.12"
   },
-  "license": "MIT"
+  "license": "Apache-2.0"
 }
