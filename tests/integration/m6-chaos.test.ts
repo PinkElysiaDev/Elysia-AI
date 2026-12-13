@@ -15,6 +15,10 @@ const SIGKILL_RECOVERY_SCRIPT = path.join(CHAOS_DIR, 'sigkill-recovery.mjs')
 const SUBPROCESS_TIMEOUT_MS = 20_000
 const BURST_GROUP_COUNT = 25
 const BURST_MESSAGES_PER_GROUP = 20
+// Allow realistic scheduling/RSS headroom when running concurrently under Vitest + V8 coverage
+// on shared 2-vCPU CI runners (standalone `chaos-smoke` CI job enforces strict 50ms / 50% defaults).
+const BURST_VITEST_MAX_P99_MS = 250
+const BURST_VITEST_MAX_RSS_DELTA_PCT = 150
 const ABORT_STORM_TURN_COUNT = 16
 const ABORT_STORM_MIN_MS = 10
 const ABORT_STORM_MAX_MS = 80
@@ -98,6 +102,10 @@ describe('M6 L4 Chaos & Load Verification Suite', () => {
       String(BURST_GROUP_COUNT),
       '--messages-per-group',
       String(BURST_MESSAGES_PER_GROUP),
+      '--max-p99-ms',
+      String(BURST_VITEST_MAX_P99_MS),
+      '--max-rss-delta-pct',
+      String(BURST_VITEST_MAX_RSS_DELTA_PCT),
     ])
 
     expect(report.scenario).toBe('burst-soak')

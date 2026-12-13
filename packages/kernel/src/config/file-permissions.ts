@@ -152,15 +152,29 @@ async function resolveCurrentWindowsIdentity(
   return lookupPromise
 }
 
+const SDDL_LINE_START_PATTERN = /^(?:O:|G:|D:|S:)/i
+const SDDL_SACL_PREFIX = 'S:'
+const BUILTIN_ADMIN_RID_SUFFIX = '-500'
+const SDDL_LOCAL_ADMIN_ALIAS = 'LA'
+
 function extractSddlDaclLine(rawSddl: string): string | null {
   const normalized = rawSddl.startsWith(UTF16_BOM) ? rawSddl.slice(1) : rawSddl
   for (const rawLine of normalized.split(/\r?\n/)) {
     const trimmed = rawLine.trim()
-    if (trimmed.startsWith(SDDL_DACL_PREFIX)) {
-      return trimmed
-    }
+    if (!SDDL_LINE_START_PATTERN.test(trimmed)) continue
+    const daclIdx = trimmed.indexOf(SDDL_DACL_PREFIX)
+    if (daclIdx < 0) continue
+    const saclIdx = trimmed.indexOf(SDDL_SACL_PREFIX, daclIdx + SDDL_DACL_PREFIX.length)
+    return saclIdx >= 0 ? trimmed.slice(daclIdx, saclIdx) : trimmed.slice(daclIdx)
   }
   return null
+}
+
+function isAllowedSddlTrustee(trusteeUpper: string, ownerSidUpper: string): boolean {
+  if (trusteeUpper === ownerSidUpper || ALLOWED_SDDL_SYSTEM_TRUSTEES.has(trusteeUpper)) {
+    return true
+  }
+  return ownerSidUpper.endsWith(BUILTIN_ADMIN_RID_SUFFIX) && trusteeUpper === SDDL_LOCAL_ADMIN_ALIAS
 }
 
 /**
@@ -198,7 +212,7 @@ export function inspectWindowsSddl(rawSddl: string, ownerSid: string): FilePermi
     const trustee = (parts[5] ?? '').trim().toUpperCase()
 
     const isInherited = aceFlags.includes(SDDL_INHERITED_ACE_FLAG)
-    const isAllowedTrustee = trustee === ownerSidUpper || ALLOWED_SDDL_SYSTEM_TRUSTEES.has(trustee)
+    const isAllowedTrustee = isAllowedSddlTrustee(trustee, ownerSidUpper)
     if (isInherited || !isAllowedTrustee) {
       issues.push(`${trustee}:${aceType}${isInherited ? '(ID)' : ''}(${rights})`)
     }

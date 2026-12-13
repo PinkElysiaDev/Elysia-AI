@@ -728,7 +728,7 @@ async function checkSqliteDatabase(url: string, rootDir: string): Promise<Doctor
         title: '数据库连通性与完整性',
         severity: DoctorSeverity.WARN,
         detail: `SQLite 数据库文件尚未创建：${filename}`,
-        suggestion: '首次运行 `elysia start` 时将自动创建数据库并执行全部 12 张核心表迁移。',
+        suggestion: '首次运行 `elysia start` 时将自动创建数据库并执行全部 11 张核心表迁移。',
       }
     }
     return {
@@ -952,16 +952,18 @@ async function collectDoctorCheckItems(params: {
   readonly auditToolCapabilities?: DoctorCommandOptions['auditToolCapabilities']
 }): Promise<readonly DoctorCheckItem[]> {
   const nodeItem = checkNodeRuntime(params.nodeVersion)
+  // Audit secret file permissions BEFORE checkConfigAndSecrets() runs SecretStore.load(),
+  // so read-only `elysia doctor` reports loose permissions instead of silently auto-tightening them.
+  const permsItem = await checkSecretFilePermissions(
+    params.secretsPath,
+    params.rootDir,
+    process.platform,
+    params.shouldFixPerms,
+  )
   const configOutcome = await checkConfigAndSecrets(
     params.configPath,
     params.secretsPath,
     params.env,
-  )
-  const permsItem = await checkSecretFilePermissions(
-    params.secretsPath,
-    params.rootDir,
-    params.platform,
-    params.shouldFixPerms,
   )
   const dataDirItem = await checkDataDirectoryAccess(params.rootDir)
   const diskSpillsItem = await checkDiskAndSpills(params.rootDir)

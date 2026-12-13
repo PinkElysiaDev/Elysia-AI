@@ -115,6 +115,12 @@ describe('Cross-platform owner-only file permissions (R2-N2, R3-N2, R3-N3)', () 
 
     const cleanSddl = `\uFEFF秘密 文件.json\r\nD:PAI(A;;FA;;;SY)(A;;FA;;;${ownerSid})`
     expect(inspectWindowsSddl(cleanSddl, ownerSid).status).toBe('ok')
+
+    // Windows Server often includes O:/G: prefixes and trailing S:(ML;...) SACL labels on the same line,
+    // and abbreviates built-in local Administrator RID -500 as LA in SDDL.
+    const adminOwnerSid = 'S-1-5-21-100-200-300-500'
+    const serverSddl = `secrets.json\r\nO:BAG:SYD:P(A;;FA;;;LA)(A;;FA;;;SY)S:(ML;;NW;;;LW)`
+    expect(inspectWindowsSddl(serverSddl, adminOwnerSid)).toMatchObject({ status: 'ok' })
   })
 
   it.runIf(process.platform === 'win32')(
@@ -140,7 +146,7 @@ describe('Cross-platform owner-only file permissions (R2-N2, R3-N2, R3-N3)', () 
         await tightenOwnerOnlyFilePermissions(cjkFilePath)
 
         const after = await inspectOwnerOnlyFilePermissions(cjkFilePath)
-        expect(after.status).toBe('ok')
+        expect(after).toEqual({ status: 'ok', detail: expect.any(String) })
       } finally {
         process.env.PATH = originalPath
       }

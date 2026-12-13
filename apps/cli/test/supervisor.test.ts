@@ -358,6 +358,7 @@ const runNum = (fs.existsSync(counterFile) ? Number(fs.readFileSync(counterFile,
 fs.writeFileSync(counterFile, String(runNum))
 if (runNum >= 2) {
   process.send?.({ type: 'worker:ready', pid: process.pid, webuiUrl: null, bootMs: 2, degradedServices: [] })
+  process.on('SIGTERM', () => process.exit(0))
   process.on('message', (msg) => {
     if (msg?.type === 'supervisor:shutdown') {
       process.exit(0)
@@ -474,6 +475,9 @@ process.on('message', (msg) => {
     process.exit(0)
   }
 })
+if (runNum >= 2) {
+  process.on('SIGTERM', () => process.exit(0))
+}
 setInterval(() => {}, 10_000)
 `,
       )

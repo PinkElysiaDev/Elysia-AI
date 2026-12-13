@@ -599,7 +599,6 @@ export async function resolveValidatedSandboxPaths(params: {
   readonly platform: NodeJS.Platform
 }): Promise<ValidatedSandboxPaths> {
   const { workspaceRoot, cwd, deniedPaths, fsAdapter, platform } = params
-  const pathMod = getSandboxPathModule(platform)
   assertSafeRawPath(workspaceRoot, 'workspaceRoot', platform)
   assertSafeRawPath(cwd, 'cwd', platform)
   assertWorkspaceRootNotFilesystemRoot(workspaceRoot, workspaceRoot.trim(), platform)
@@ -610,12 +609,19 @@ export async function resolveValidatedSandboxPaths(params: {
     fsAdapter,
   )
   assertWorkspaceRootNotFilesystemRoot(workspaceRoot, resolvedWorkspaceRoot, platform)
-  const candidateCwd = pathMod.isAbsolute(cwd)
-    ? pathMod.normalize(cwd)
-    : pathMod.resolve(resolvedWorkspaceRoot, cwd)
+  const effectivePathPlatform: NodeJS.Platform =
+    platform === WINDOWS_PLATFORM &&
+    process.platform !== WINDOWS_PLATFORM &&
+    resolvedWorkspaceRoot.startsWith('/')
+      ? process.platform
+      : platform
+  const effectivePathMod = getSandboxPathModule(effectivePathPlatform)
+  const candidateCwd = effectivePathMod.isAbsolute(cwd)
+    ? effectivePathMod.normalize(cwd)
+    : effectivePathMod.resolve(resolvedWorkspaceRoot, cwd)
   const resolvedCwd = await resolveCanonicalPathOrThrow(candidateCwd, 'cwd', fsAdapter)
 
-  if (!isPathWithinRoot(resolvedCwd, resolvedWorkspaceRoot, platform)) {
+  if (!isPathWithinRoot(resolvedCwd, resolvedWorkspaceRoot, effectivePathPlatform)) {
     throw createSandboxError(
       SandboxErrorCode.PATH_VIOLATION,
       `Sandbox cwd "${cwd}" resolves outside authorized workspaceRoot "${resolvedWorkspaceRoot}"`,
@@ -627,9 +633,9 @@ export async function resolveValidatedSandboxPaths(params: {
     deniedPaths,
     resolvedWorkspaceRoot,
     fsAdapter,
-    platform,
+    effectivePathPlatform,
   )
-  if (isPathInsideDeniedPaths(resolvedCwd, resolvedDeniedPaths, platform)) {
+  if (isPathInsideDeniedPaths(resolvedCwd, resolvedDeniedPaths, effectivePathPlatform)) {
     throw createSandboxError(
       SandboxErrorCode.PATH_VIOLATION,
       `Sandbox cwd "${cwd}" targets a denied host path`,

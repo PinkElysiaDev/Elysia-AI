@@ -149,6 +149,12 @@ export function resolvePluginModuleUrl(specifier: string, rootDir: string): stri
   }
 
   if (isLocalFileSpecifier(specifier)) {
+    if (WINDOWS_DRIVE_PREFIX_PATTERN.test(specifier) && process.platform !== 'win32') {
+      throw createModuleResolutionError(
+        specifier,
+        `Windows drive path "${specifier}" escapes POSIX workspace root "${rootDir}"`,
+      )
+    }
     const normalizedForResolve = WINDOWS_DRIVE_PREFIX_PATTERN.test(specifier)
       ? specifier
       : specifier.split(BACKSLASH_CHAR).join(FORWARD_SLASH_CHAR)
