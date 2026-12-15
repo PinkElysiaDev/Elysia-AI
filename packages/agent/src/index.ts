@@ -12,8 +12,7 @@
  */
 
 import type { LlmService } from './llm/service.ts'
-import type { AgentService } from './loop/service.ts'
-import type { AgentEventMap } from './loop/types.ts'
+import type { AgentEventMap, AgentServiceApi } from './loop/types.ts'
 
 export {
   computeRetryDelayMs,
@@ -244,12 +243,10 @@ export {
   type DreamConfig,
   DreamConfigSchema,
   type DreamConsolidatorApi,
-  decodeMemoryContent,
   type ExtractedMemoryCandidate,
   type ExtractionConfig,
   ExtractionConfigSchema,
   type ExtractionSessionContext,
-  encodeMemoryContent,
   extractSearchTokens,
   formatScopedNamespaceId,
   GLOBAL_NAMESPACE_ID,
@@ -274,8 +271,6 @@ export {
   MemoryVisibility,
   mapMemoryRow,
   normalizeMemoryKeyText,
-  PRIVATE_VISIBILITY_PREFIX,
-  PUBLIC_VISIBILITY_PREFIX,
   resolveDefaultMemoryVisibility,
   resolveEffectiveMemoryAllowPrivate,
   selectMemoriesWithinBudgets,
@@ -664,7 +659,7 @@ declare module '@elysia-ai/kernel' {
     /** Provider-neutral LLM streaming gateway service (`ctx.llm`). */
     llm: LlmService
     /** Platform-agnostic Agent TurnMachine, Durable Inbox, and tool service (`ctx.agent`). */
-    agent: AgentService
+    agent: AgentServiceApi
   }
 
   interface Events extends AgentEventMap {}

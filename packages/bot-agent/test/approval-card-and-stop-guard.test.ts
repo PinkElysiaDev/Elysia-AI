@@ -285,6 +285,16 @@ describe('bot-agent regression guards: approval terminal card outbound guard, /s
 
       let cancelCount = 0
       let shouldThrowConcurrencyLimit = false
+      let currentActiveTurn: {
+        readonly turnId: string
+        readonly sessionId: string
+        readonly principal: {
+          readonly userId: string | null
+          readonly displayName: string
+          readonly role: string
+          readonly isAdmin: boolean
+        }
+      } | null = null
       const sentNotices: string[] = []
 
       kernel.root.protocol.registerBot({
@@ -311,7 +321,7 @@ describe('bot-agent regression guards: approval terminal card outbound guard, /s
         registerTool: () => () => {},
         findLatestSession: async () => sharedSession,
         createSession: async () => sharedSession,
-        getActiveTurn: () => null,
+        getActiveTurn: () => currentActiveTurn,
         cancelSession: async () => {
           cancelCount += 1
           return true
@@ -333,12 +343,13 @@ describe('bot-agent regression guards: approval terminal card outbound guard, /s
       kernel.root.provide('agent', fakeAgent as never)
 
       await kernel.mountRootChild(RootChildGroup.BUSINESS, BotAgentFusionService, {
-        debounceMs: 0,
-        streaming: { enabled: false },
+        config: {
+          coalesce: { enabled: false },
+          streaming: { enabled: false },
+        },
       })
 
       const fusion = kernel.root.get('fusion', true) as unknown as {
-        readonly sessionLastInitiatorUserId: Map<string, string>
         submitPendingMessages(conversationKey: string, items: readonly unknown[]): Promise<void>
       }
 
@@ -361,9 +372,6 @@ describe('bot-agent regression guards: approval terminal card outbound guard, /s
         kernel.root.permissions.listLevels().find((lvl) => lvl.tierAlias === DefaultTier.ADMIN)
           ?.rank ?? 100
       await kernel.root.identity.setUserLevel(adminUser.id, adminRank)
-
-      // Record initiator as last initiator in ownerless shared session (activeTurn === null).
-      fusion.sessionLastInitiatorUserId.set(sharedSession.id, initiatorUser.id)
 
       const target: ChannelTarget = {
         platform: 'mock',
@@ -388,8 +396,48 @@ describe('bot-agent regression guards: approval terminal card outbound guard, /s
       const bystanderPrincipal = await resolveFor('u-bystander', 'Bystander')
       const initiatorPrincipal = await resolveFor('u-initiator', 'Initiator')
       const adminPrincipal = await resolveFor('u-admin', 'Admin')
+      const unboundGuestMemberPrincipal = {
+        ...bystanderPrincipal,
+        userId: null,
+        platformUid: 'u-unbound-guest',
+        displayName: 'UnboundGuest',
+      }
 
-      // 1) Bystander member cannot cancel someone else's queued turn in ownerless shared channel.
+      // R6-N10b: Populate sessionLastInitiatorUserId through real submitPendingMessages() (no private map poke).
+      await fusion.submitPendingMessages(sharedSession.conversationKey, [
+        {
+          target,
+          locale: 'en-US',
+          resolvedKey: {
+            conversationKey: sharedSession.conversationKey,
+            threadId: null,
+          },
+          principalRef: {
+            userId: initiatorUser.id,
+            displayName: 'Initiator',
+            role: 'member',
+            isAdmin: false,
+          },
+          roles: [],
+          message: {
+            messageId: 'msg-init-1',
+            timestamp: FIXED_TIME_MS,
+            text: 'start queued turn',
+          },
+          hasMedia: false,
+          mediaElements: [],
+          profile: {
+            modelId: 'mock/test',
+            routingMode: 'shared',
+            busyPolicy: 'followup',
+            autoForkOnQuote: false,
+            ambientBufferEnabled: false,
+            ambientMaxMessages: 0,
+          },
+        },
+      ])
+
+      // 1) Idle/queued branch (activeTurn === null): Bystander member cannot cancel someone else's queued turn.
       const bystanderResult = await kernel.root.commands.invokeProgrammatic({
         commandName: 'stop',
         rawArgs: {},
@@ -399,7 +447,7 @@ describe('bot-agent regression guards: approval terminal card outbound guard, /s
       expect(cancelCount).toBe(0)
       expect(bystanderResult.output).toBeDefined()
 
-      // 2) Original initiator CAN cancel their queued turn.
+      // 2) Idle/queued branch (activeTurn === null): Original initiator recorded by submitPendingMessages CAN cancel.
       await kernel.root.commands.invokeProgrammatic({
         commandName: 'stop',
         rawArgs: {},
@@ -408,7 +456,7 @@ describe('bot-agent regression guards: approval terminal card outbound guard, /s
       })
       expect(cancelCount).toBe(1)
 
-      // 3) Admin CAN always cancel.
+      // 3) Idle/queued branch (activeTurn === null): Admin CAN always cancel.
       await kernel.root.commands.invokeProgrammatic({
         commandName: 'stop',
         rawArgs: {},
@@ -417,24 +465,97 @@ describe('bot-agent regression guards: approval terminal card outbound guard, /s
       })
       expect(cancelCount).toBe(2)
 
-      // 4) CONCURRENCY_LIMIT sends a polite busy notice to the user instead of silently dropping.
+      // 4) R6-N10a: Active-turn branch (activeTurn !== null) with bound initiator userId.
+      currentActiveTurn = {
+        turnId: 'turn-active-bound',
+        sessionId: sharedSession.id,
+        principal: {
+          userId: initiatorUser.id,
+          displayName: 'Initiator',
+          role: 'member',
+          isAdmin: false,
+        },
+      }
+
+      const activeBystanderResult = await kernel.root.commands.invokeProgrammatic({
+        commandName: 'stop',
+        rawArgs: {},
+        target,
+        principal: bystanderPrincipal,
+      })
+      expect(cancelCount).toBe(2)
+      expect(activeBystanderResult.output).toBeDefined()
+
+      await kernel.root.commands.invokeProgrammatic({
+        commandName: 'stop',
+        rawArgs: {},
+        target,
+        principal: initiatorPrincipal,
+      })
+      expect(cancelCount).toBe(3)
+
+      await kernel.root.commands.invokeProgrammatic({
+        commandName: 'stop',
+        rawArgs: {},
+        target,
+        principal: adminPrincipal,
+      })
+      expect(cancelCount).toBe(4)
+
+      // 5) R6-N10a: Active-turn branch where activeTurn.principal.userId === null (unbound guest).
+      // Another unbound principal (callerUserId === null) MUST be denied (null !== null match guard),
+      // while an admin can still stop the session.
+      currentActiveTurn = {
+        turnId: 'turn-active-unbound',
+        sessionId: sharedSession.id,
+        principal: {
+          userId: null,
+          displayName: 'AnonymousGuest',
+          role: 'guest',
+          isAdmin: false,
+        },
+      }
+
+      const unboundCallerResult = await kernel.root.commands.invokeProgrammatic({
+        commandName: 'stop',
+        rawArgs: {},
+        target,
+        principal: unboundGuestMemberPrincipal,
+      })
+      expect(cancelCount).toBe(4)
+      expect(String(unboundCallerResult.output ?? '')).toMatch(/发起人|initiator/i)
+
+      await kernel.root.commands.invokeProgrammatic({
+        commandName: 'stop',
+        rawArgs: {},
+        target,
+        principal: adminPrincipal,
+      })
+      expect(cancelCount).toBe(5)
+
+      currentActiveTurn = null
+
+      // 6) CONCURRENCY_LIMIT sends a polite busy notice to the user instead of silently dropping.
       shouldThrowConcurrencyLimit = true
       await fusion.submitPendingMessages(sharedSession.conversationKey, [
         {
           target,
           locale: 'en-US',
-          messageId: 'msg-busy-1',
+          resolvedKey: {
+            conversationKey: sharedSession.conversationKey,
+            threadId: null,
+          },
           principalRef: {
             userId: initiatorUser.id,
             displayName: 'Initiator',
             role: 'member',
             isAdmin: false,
           },
+          roles: [],
           message: {
             messageId: 'msg-busy-1',
             timestamp: FIXED_TIME_MS,
             text: 'hello while busy',
-            hasMedia: false,
           },
           hasMedia: false,
           mediaElements: [],
@@ -443,6 +564,8 @@ describe('bot-agent regression guards: approval terminal card outbound guard, /s
             routingMode: 'shared',
             busyPolicy: 'followup',
             autoForkOnQuote: false,
+            ambientBufferEnabled: false,
+            ambientMaxMessages: 0,
           },
         },
       ])

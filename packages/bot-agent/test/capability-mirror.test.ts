@@ -3,6 +3,7 @@ import os from 'node:os'
 import path from 'node:path'
 import {
   type AgentService,
+  SKILL_READ_CAPABILITY,
   SUBAGENT_CANCEL_CAPABILITY,
   SUBAGENT_FORK_CAPABILITY,
   SUBAGENT_SPAWN_CAPABILITY,
@@ -28,7 +29,7 @@ import { BotAgentFusionService } from '../src/index.ts'
 const SILENT_LOG_DESTINATION = { write(): void {} }
 const TEST_MODEL_ID = 'mock/cap-test'
 
-describe('BotAgentFusionService Capability Registration & Dynamic MCP Mirroring', () => {
+describe('BotAgentFusionService Capability Registration', () => {
   const cleanups: Array<() => Promise<void>> = []
 
   afterEach(async () => {
@@ -38,7 +39,7 @@ describe('BotAgentFusionService Capability Registration & Dynamic MCP Mirroring'
     }
   })
 
-  it('registers subagent capabilities and mirrors dynamic MCP server/tool capabilities with ref-counted teardown', async () => {
+  it('registers built-in agent capabilities without duplicating MCP capability registration owned by plugin-mcp', async () => {
     const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), 'elysia-cap-mirror-'))
     cleanups.push(() => fs.rm(tempDir, { recursive: true, force: true }))
 
@@ -115,18 +116,21 @@ describe('BotAgentFusionService Capability Registration & Dynamic MCP Mirroring'
     }
     kernel.root.provide('agent')
     kernel.root.set('agent', fakeAgent as unknown as AgentService)
-    await kernel.root.plugin(BotAgentFusionService, {
+    const fusionFiber = await kernel.root.plugin(BotAgentFusionService, {
       config: { defaultModel: TEST_MODEL_ID } as never,
     })
 
     const permissions = kernel.root.permissions
     const initialMap = new Map(permissions.listCapabilities().map((cap) => [cap.id, cap]))
+    expect(initialMap.get(SKILL_READ_CAPABILITY)?.defaultTier).toBe('guest')
     expect(initialMap.get(SUBAGENT_SPAWN_CAPABILITY)?.defaultTier).toBe('member')
     expect(initialMap.get(SUBAGENT_FORK_CAPABILITY)?.defaultTier).toBe('member')
     expect(initialMap.get(SUBAGENT_STATUS_CAPABILITY)?.defaultTier).toBe('member')
     expect(initialMap.get(SUBAGENT_CANCEL_CAPABILITY)?.defaultTier).toBe('member')
+    expect(initialMap.get('cmd:agent.stop')?.defaultTier).toBe('member')
 
-    // Register two synthetic MCP tools from the same server directly in ToolRegistry.
+    // Registering synthetic MCP tools directly in ToolRegistry must NOT be mirrored by fusion
+    // because @elysia-ai/plugin-mcp is the sole authority for dynamic mcp:* capabilities.
     const disposeForecast = toolRegistry.register({
       name: 'mcp__weather_srv__forecast',
       description: 'Forecast weather',
@@ -139,44 +143,16 @@ describe('BotAgentFusionService Capability Registration & Dynamic MCP Mirroring'
       requiredCapabilities: ['mcp:weather_srv', 'tool:mcp__weather_srv__forecast'],
       execute: async () => ({ ok: true, content: [{ type: 'text', text: 'sunny' }] }),
     })
-    const disposeAlerts = toolRegistry.register({
-      name: 'mcp__weather_srv__alerts',
-      description: 'Weather alerts',
-      inputSchema: z.object({}).strict(),
-      readOnly: true,
-      destructive: false,
-      concurrencySafe: true,
-      riskLevel: ToolRiskLevel.LOW,
-      needsApproval: ToolApprovalPolicy.NEVER,
-      requiredCapabilities: ['mcp:weather_srv', 'tool:mcp__weather_srv__alerts'],
-      execute: async () => ({ ok: true, content: [{ type: 'text', text: 'clear' }] }),
-    })
 
-    const afterMcp = new Map(permissions.listCapabilities().map((cap) => [cap.id, cap]))
-    expect(afterMcp.get('mcp:weather_srv')?.defaultTier).toBe('admin')
-    expect(afterMcp.get('tool:mcp__weather_srv__forecast')?.inherits).toEqual(['mcp:weather_srv'])
-    expect(afterMcp.get('tool:mcp__weather_srv__alerts')?.inherits).toEqual(['mcp:weather_srv'])
-
-    // Verify member is denied by default while admin is allowed via mcp:weather_srv inheritance.
-    expect(
-      await permissions.checkAll(
-        { userId: 'u-member', level: 10, levelId: 'member', flags: 0, roles: [] },
-        ['mcp:weather_srv', 'tool:mcp__weather_srv__forecast'],
-      ),
-    ).toBe(false)
-    expect(
-      await permissions.checkAll(
-        { userId: 'u-admin', level: 100, levelId: 'admin', flags: 0, roles: [] },
-        ['mcp:weather_srv', 'tool:mcp__weather_srv__forecast'],
-      ),
-    ).toBe(true)
-
-    // Remove all server tools -> both tool caps and ref-counted server cap dispose.
+    const afterMcp = new Set(permissions.listCapabilities().map((cap) => cap.id))
+    expect(afterMcp.has('mcp:weather_srv')).toBe(false)
+    expect(afterMcp.has('tool:mcp__weather_srv__forecast')).toBe(false)
     disposeForecast()
-    disposeAlerts()
-    const afterUnload = new Set(permissions.listCapabilities().map((cap) => cap.id))
-    expect(afterUnload.has('mcp:weather_srv')).toBe(false)
-    expect(afterUnload.has('tool:mcp__weather_srv__forecast')).toBe(false)
-    expect(afterUnload.has('tool:mcp__weather_srv__alerts')).toBe(false)
+
+    // Disposing fusion cleanly removes its built-in capability registrations.
+    await fusionFiber.dispose()
+    const afterDispose = new Set(permissions.listCapabilities().map((cap) => cap.id))
+    expect(afterDispose.has(SUBAGENT_SPAWN_CAPABILITY)).toBe(false)
+    expect(afterDispose.has('cmd:agent.stop')).toBe(false)
   })
 })

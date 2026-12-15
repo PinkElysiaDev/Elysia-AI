@@ -34,9 +34,9 @@ const MCP_TOOL_NAMESPACE_PREFIX = 'mcp__' as const
 /** Canonical regex governing raw MCP tool names (shared with `@elysia-ai/plugin-mcp`). */
 export const MCP_RAW_TOOL_NAME_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,95}$/
 
-/** Strict two-segment MCP tool identifier shape (`mcp__<serverId>__<toolName>`). */
+/** Strict two-segment MCP tool identifier shape (`mcp__<serverId>__<toolName>`), enforcing 1..32 char serverId with no `__` or trailing `_`. */
 export const MCP_QUALIFIED_TOOL_NAME_PATTERN =
-  /^mcp__[a-z0-9][a-z0-9_-]*__[a-zA-Z0-9][a-zA-Z0-9._:-]{0,95}$/
+  /^mcp__[a-z0-9](?:[a-z0-9-]|_(?!_)){0,31}(?<!_)__[a-zA-Z0-9][a-zA-Z0-9._:-]{0,95}$/
 
 /** Canonical Cordis service key exclusively provided by `@elysia-ai/plugin-mcp`. */
 const MCP_SERVICE_PROVIDE_KEY = 'mcp' as const

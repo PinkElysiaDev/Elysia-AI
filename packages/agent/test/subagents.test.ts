@@ -1909,7 +1909,7 @@ describe('AgentService facade: SubagentManager + OS sandbox integration', () => 
       sandboxBackend,
     })
 
-    const agent = kernel.root.agent
+    const agent = kernel.root.agent as unknown as AgentService
     expect(agent.activeSandboxPolicy.mode).toBe(SandboxMode.READ_ONLY)
     expect(agent.activeSandboxBackend).toBe(sandboxBackend)
 
@@ -3289,7 +3289,9 @@ describe('AgentService E2E: unified full-featured subagent pipeline and parent t
     )
 
     // Verify child recorded exact usage anchor onto AgentService's shared TokenMeter.
-    const childAnchor = agent.compaction.tokenMeter.getAnchor(childHandle.subagentSessionId)
+    const childAnchor = (
+      agent as unknown as AgentService
+    ).compaction.tokenMeter.getAnchor(childHandle.subagentSessionId)
     expect(childAnchor?.exactPromptTokens).toBe(TEST_STREAM_INPUT_TOKENS)
     expect(childAnchor?.exactOutputTokens).toBe(TEST_STREAM_OUTPUT_TOKENS)
 

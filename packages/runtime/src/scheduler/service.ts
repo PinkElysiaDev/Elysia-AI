@@ -101,10 +101,10 @@ export const REMIND_CANCEL_COMMAND_NAME = 'remind cancel' as const
 export const REMINDER_TOOL_NAME = 'scheduler.create_reminder' as const
 
 /** Semantic permission capability required to create, list, and cancel own persistent reminders. */
-export const REMINDER_CREATE_CAPABILITY = 'scheduler.reminder.create' as const
+export const REMINDER_CREATE_CAPABILITY = 'scheduler:reminder.create' as const
 
 /** Semantic admin capability permitting inspection and cancellation of other users' reminders. */
-export const REMINDER_MANAGE_CAPABILITY = 'scheduler.reminder.manage' as const
+export const REMINDER_MANAGE_CAPABILITY = 'scheduler:reminder.manage' as const
 
 const SCHEDULER_I18N_ZH: Readonly<Record<string, unknown>> = Object.freeze({
   runtime: {

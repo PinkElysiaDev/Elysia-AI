@@ -33,12 +33,6 @@ export const DEFAULT_LIST_MEMORIES_LIMIT = 100
 /** Hard ceiling for {@link MemoryServiceApi.list} page size. */
 export const MAX_LIST_MEMORIES_LIMIT = 500
 
-/** Canonical prefix encoding explicit public opt-in inside stored memory `content`. */
-export const PUBLIC_VISIBILITY_PREFIX = '[visibility:public]\n'
-
-/** Canonical prefix encoding explicit private classification (and anti-spoofing escape). */
-export const PRIVATE_VISIBILITY_PREFIX = '[visibility:private]\n'
-
 /** Ephemeral event type historically used to record per-session extraction cursors. */
 export const MEMORY_EXTRACTION_CURSOR_EVENT_TYPE = 'memory.extraction_cursor' as const
 
@@ -69,7 +63,6 @@ export const DEFAULT_COLD_PRUNE_CONFIDENCE = 0.3
 /** Default inactivity age (30 days) after which low-confidence episodes are cold-pruned. */
 export const DEFAULT_COLD_PRUNE_AGE_MS = 30 * 24 * 60 * 60 * 1_000
 
-const VISIBILITY_MARKER_PREFIX = '[visibility:'
 const HTTP_STATUS_BAD_REQUEST = 400
 const MIN_CONFIDENCE = 0
 const MAX_CONFIDENCE = 1
@@ -362,6 +355,7 @@ export interface AgentMemoryRow {
   readonly category: string
   readonly title: string
   readonly content: string
+  readonly visibility: string
   readonly confidence: number
   readonly source_session_id: string | null
   readonly last_recalled_at: number | null
@@ -580,69 +574,26 @@ export function formatScopedNamespaceId(platform: string, scopeId: string): stri
 }
 
 /**
- * Encode `content` and `visibility` for storage while preventing untrusted text from spoofing
- * `[visibility:public]` markers.
- */
-export function encodeMemoryContent(
-  rawContent: string,
-  namespaceType: MemoryNamespaceType,
-  visibility: MemoryVisibility,
-): string {
-  const trimmed = rawContent.trim()
-  const hasMarkerPrefix = trimmed.toLowerCase().startsWith(VISIBILITY_MARKER_PREFIX)
-  if (visibility === MemoryVisibility.PUBLIC) {
-    if (namespaceType === MemoryNamespaceType.USER || hasMarkerPrefix) {
-      return `${PUBLIC_VISIBILITY_PREFIX}${trimmed}`
-    }
-    return trimmed
-  }
-  if (namespaceType !== MemoryNamespaceType.USER || hasMarkerPrefix) {
-    return `${PRIVATE_VISIBILITY_PREFIX}${trimmed}`
-  }
-  return trimmed
-}
-
-/**
- * Decode stored memory `content` back into clean text and effective {@link MemoryVisibility}.
- */
-export function decodeMemoryContent(
-  storedContent: string,
-  namespaceType: MemoryNamespaceType,
-): { readonly visibility: MemoryVisibility; readonly content: string } {
-  if (storedContent.startsWith(PUBLIC_VISIBILITY_PREFIX)) {
-    return {
-      visibility: MemoryVisibility.PUBLIC,
-      content: storedContent.slice(PUBLIC_VISIBILITY_PREFIX.length),
-    }
-  }
-  if (storedContent.startsWith(PRIVATE_VISIBILITY_PREFIX)) {
-    return {
-      visibility: MemoryVisibility.PRIVATE,
-      content: storedContent.slice(PRIVATE_VISIBILITY_PREFIX.length),
-    }
-  }
-  return {
-    visibility: resolveDefaultMemoryVisibility(namespaceType),
-    content: storedContent,
-  }
-}
-
-/**
  * Map a persisted memory database row into a frozen {@link AgentMemoryEntry}.
  */
 export function mapMemoryRow(row: AgentMemoryRow): AgentMemoryEntry {
-  const decoded = decodeMemoryContent(row.content, row.namespace_type)
   const category = VALID_MEMORY_CATEGORIES.has(row.category)
     ? (row.category as MemoryCategory)
     : MemoryCategory.FACT
+  const visibility: MemoryVisibility =
+    row.visibility === MemoryVisibility.PUBLIC
+      ? MemoryVisibility.PUBLIC
+      : row.visibility === MemoryVisibility.PRIVATE
+        ? MemoryVisibility.PRIVATE
+        : resolveDefaultMemoryVisibility(row.namespace_type)
   return Object.freeze({
     id: row.id,
     namespaceType: row.namespace_type,
     namespaceId: row.namespace_id,
     category,
     title: row.title,
-    content: decoded.content,
-    visibility: decoded.visibility,
+    content: row.content,
+    visibility,
     confidence: row.confidence,
     sourceSessionId: row.source_session_id,
     lastRecalledAt: row.last_recalled_at,

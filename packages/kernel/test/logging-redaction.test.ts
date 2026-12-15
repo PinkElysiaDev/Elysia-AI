@@ -492,5 +492,19 @@ describe('OtelBridge Seam & Active Span Log Correlation', () => {
     expect(redactConfigValue('Supports Bearer authentication header', ['runtime', 'note'])).toBe(
       'Supports Bearer authentication header',
     )
+
+    // R6-N11: verify 7/8/12-char pure-alpha boundaries and RFC 6750 ASCII charset (CJK prose preserved).
+    expect(scrubInlineCredentials('Bearer abcdefg')).toBe('Bearer abcdefg')
+    expect(scrubInlineCredentials('Bearer abcdefgh')).toBe('Bearer ***')
+    expect(scrubInlineCredentials('Bearer abcdefghijkl')).toBe('Bearer ***')
+    expect(scrubInlineCredentials('需要 Bearer 令牌鉴权才能访问')).toBe(
+      '需要 Bearer 令牌鉴权才能访问',
+    )
+    expect(scrubInlineCredentials('请求失败：Bearer abc12345，已拒绝')).toBe(
+      '请求失败：Bearer ***，已拒绝',
+    )
+    expect(scrubInlineCredentials('Header: Bearer eyJ0eXAi.abc_123~+/= done')).toBe(
+      'Header: Bearer *** done',
+    )
   })
 })

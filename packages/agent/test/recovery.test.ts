@@ -617,8 +617,9 @@ describe('rehydrated unexpired approval recovery across AgentService restart', (
 
     // Boot brand-new AgentService against the exact same SQLite file on disk.
     const { kernel: kernel2, requestedEvents } = await bootRestartKernel({ dbUrl })
-    expect(kernel2.root.agent.lastRecoveryReport?.pendingApprovalIds).toContain(approvalId)
-    expect(kernel2.root.agent.approvals.hasActiveWaiter(approvalId)).toBe(true)
+    const recoveredAgent = kernel2.root.agent as unknown as AgentService
+    expect(recoveredAgent.lastRecoveryReport?.pendingApprovalIds).toContain(approvalId)
+    expect(recoveredAgent.approvals.hasActiveWaiter(approvalId)).toBe(true)
     expect(requestedEvents.map((event) => event.approvalId)).toContain(approvalId)
     expect((await kernel2.root.agent.getSession(sessionId))?.status).toBe(
       AgentSessionStatus.WAITING_APPROVAL,

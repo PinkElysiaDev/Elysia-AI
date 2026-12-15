@@ -2,6 +2,7 @@ import {
   AgentEventName,
   AgentEventType,
   AgentService,
+  type AgentServiceApi,
   type ApprovalRequestEvent,
   ContentBlockType,
   FinishReason,
@@ -70,7 +71,7 @@ interface ApprovalIntegrationStack {
   readonly workspace: TempWorkspace
   readonly kernel: KernelHandle
   readonly webui: WebuiServiceImpl
-  readonly agent: AgentService
+  readonly agent: AgentServiceApi
   readonly agentFiber: FiberHandle
   readonly baseUrl: string
   readonly ownerCookie: string

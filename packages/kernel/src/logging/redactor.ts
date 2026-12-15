@@ -54,12 +54,11 @@ const BEARER_PROSE_WORDS: ReadonlySet<string> = new Set([
 const MIN_ALPHA_BEARER_TOKEN_LENGTH = 8
 
 /**
- * Matches inline `Bearer <token>` authorization values in free text.
- * Captures any token-like value containing non-letter characters OR any contiguous alphabetic
- * token of length >= 8 (catching 15-char pure-letter tokens while preserving English prose via
- * {@link BEARER_PROSE_WORDS}).
+ * Matches inline `Bearer <token>` authorization values in free text using RFC 6750 ASCII `b68`
+ * token characters (`[A-Za-z0-9._~+/=-]+`), stopping cleanly before CJK prose or punctuation.
+ * Pure alphabetic tokens shorter than 8 chars or listed in {@link BEARER_PROSE_WORDS} are preserved.
  */
-const BEARER_TOKEN_PATTERN = /\b(Bearer\s+)([^\s'",;)}\]]+)/gi
+const BEARER_TOKEN_PATTERN = /\b(Bearer\s+)([A-Za-z0-9._~+/=-]+)/gi
 
 /** Matches inline `Basic <base64>` authorization values in free text. */
 const BASIC_AUTH_PATTERN = /\b(Basic\s+)[A-Za-z0-9+/=]{6,}/gi

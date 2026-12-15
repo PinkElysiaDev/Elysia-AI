@@ -319,7 +319,7 @@ describe('AgentService headless execution (Red Line 4 zero protocol/runtime isol
 
     // Mount AgentService -> must automatically recover crashedSession before opening ingress.
     await kernel.mountRootChild(RootChildGroup.BUSINESS, AgentService)
-    const report = kernel.root.agent.lastRecoveryReport
+    const report = (kernel.root.agent as unknown as AgentService).lastRecoveryReport
     expect(report?.recoveredSessions).toHaveLength(1)
     expect(report?.recoveredToolCallCount).toBe(1)
 

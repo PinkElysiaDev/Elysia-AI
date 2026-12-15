@@ -24,13 +24,13 @@ const HTTP_STATUS_CONFLICT = 409
 /** Semantic capability identifiers enforced by the built-in operational command suite. */
 export const ADMIN_OPS_CAPABILITY = {
   /** Issue or redeem one-time cross-platform identity bind codes (`/bind`). */
-  IDENTITY_BIND: 'runtime.identity.bind',
+  IDENTITY_BIND: 'runtime:identity.bind',
   /** Unlink a secondary platform identity from the caller's unified account (`/unbind`). */
-  IDENTITY_UNBIND: 'runtime.identity.unbind',
+  IDENTITY_UNBIND: 'runtime:identity.unbind',
   /** Claim or release exclusive multi-bot channel ownership (`/claim`, `/unclaim`). */
-  CHANNEL_CLAIM: 'runtime.channel.claim',
+  CHANNEL_CLAIM: 'runtime:channel.claim',
   /** Enable or disable a plugin in the current channel via `channel_rules` (`/plugin enable|disable`). */
-  PLUGIN_RULE_MANAGE: 'runtime.plugin.manage',
+  PLUGIN_RULE_MANAGE: 'runtime:plugin.manage',
 } as const
 
 /** Union of canonical {@link ADMIN_OPS_CAPABILITY} string values. */

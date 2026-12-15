@@ -439,7 +439,9 @@ describe('DurableInbox followup, steer authorization, and crash replay', () => {
 
     // AgentService.drainSessionInbox replays the surviving followup to completion once online.
     harness.registerProvider(() => yieldText('Replayed followup completed'))
-    const replayHandle = await harness.kernel.root.agent.drainSessionInbox(session.id)
+    const replayHandle = await (
+      harness.kernel.root.agent as unknown as AgentService
+    ).drainSessionInbox(session.id)
     expect(replayHandle).not.toBeNull()
     const replayOutcome = await replayHandle?.done
     expect(replayOutcome?.finalPhase).toBe(TurnPhase.COMPLETED)
@@ -639,7 +641,9 @@ describe('DurableInbox followup, steer authorization, and crash replay', () => {
       activeTurnPrincipal: ALICE_INITIATOR,
     })
 
-    const drainedHandle = await harness.kernel.root.agent.drainSessionInbox(crashedSession.id)
+    const drainedHandle = await (
+      harness.kernel.root.agent as unknown as AgentService
+    ).drainSessionInbox(crashedSession.id)
     expect(drainedHandle).not.toBeNull()
     const drainedOutcome = await drainedHandle?.done
     expect(drainedOutcome?.finalPhase).toBe(TurnPhase.COMPLETED)

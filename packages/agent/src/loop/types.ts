@@ -24,8 +24,25 @@ import type {
   CreateSessionInput,
   PrincipalRef,
 } from '../session/types.ts'
-import type { ToolRegistry } from '../tools/registry.ts'
 import type {
+  ApprovalBrokerResolveResult,
+  ApprovalRecordView,
+  ListPendingApprovalsFilter,
+  ResolveApprovalWithSourceInput,
+} from '../tools/approvals.ts'
+import type { FiveGateStepOptions } from '../tools/pipeline.ts'
+import type { ToolRegistry } from '../tools/registry.ts'
+import type { SpillStore } from '../memory/spill.ts'
+import type {
+  SubagentForkInput,
+  SubagentHandle,
+  SubagentRunRecord,
+  SubagentSpawnInput,
+} from '../subagents/types.ts'
+import type {
+  PendingApprovalView,
+  ToolBatchExecutionItem,
+  ToolCallRequest,
   ToolExecutionContext,
   ToolExecutionResult,
   ToolPostExecuteContext,
@@ -568,6 +585,30 @@ export interface AgentServiceApi extends ToolRegistryApi {
     query?: ListSessionEventsQuery,
   ): Promise<PageResult<AgentEventRecord>>
   getThread(sessionId: string, query?: ListSessionEventsQuery): Promise<AgentThreadView | null>
+  /** Execute a single registered tool through the five-gate pipeline (G1–G5) without an LLM step. */
+  executeTool(call: ToolCallRequest, options: FiveGateStepOptions): Promise<ToolBatchExecutionItem>
+  /** Resolve a persisted pending human approval atomically via SQL CAS. */
+  resolveApproval(input: ResolveApprovalWithSourceInput): Promise<ApprovalBrokerResolveResult>
+  /** List unexpired pending human approval tickets ordered by creation timestamp. */
+  listPendingApprovals(filter?: ListPendingApprovalsFilter): Promise<readonly PendingApprovalView[]>
+  /** Inspect a single persisted approval record by ID. */
+  getApproval(approvalId: string): Promise<ApprovalRecordView | null>
+  /** Cancel a pending human approval ticket via atomic SQL CAS. */
+  cancelApproval(
+    approvalId: string,
+    resolvedByUserId: string,
+    reason?: string,
+  ): Promise<ApprovalBrokerResolveResult>
+  /** Spawn an isolated child subagent run with monotonically narrowed permissions and tools. */
+  spawnSubagent(input: SubagentSpawnInput): Promise<SubagentHandle>
+  /** Fork a child subagent seeded from the parent session's completed-turn prefix. */
+  forkSubagent(input: SubagentForkInput): Promise<SubagentHandle>
+  /** Cancel a running child subagent execution. */
+  cancelSubagent(subagentId: string, reason?: string): Promise<boolean>
+  /** List tracked subagent runs, optionally filtered by `parentSessionId`. */
+  listSubagents(parentSessionId?: string): readonly SubagentRunRecord[]
+  /** Oversized tool output spill store backing `core.spill_read`. */
+  readonly spills: SpillStore
   /** Attached long-term memory provider (`null` when `@elysia-ai/plugin-memory` is not loaded). */
   readonly memory?: MemoryProvider | null
   /** Attached post-turn memory extractor (`null` when unavailable). */

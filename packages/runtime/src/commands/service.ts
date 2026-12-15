@@ -1093,7 +1093,9 @@ export class CommandServiceImpl extends Service implements CommandService {
     disposers: Disposable[],
   ): void {
     const permissions = this.getDeps().permissions
+    const existingIds = new Set(permissions.listCapabilities().map((cap) => cap.id))
     for (const capId of entry.requiredCapabilities) {
+      if (existingIds.has(capId)) continue
       disposers.push(
         permissions.registerCapability({
           id: capId,
