@@ -68,6 +68,9 @@ jobs:
             --groups "${BURST_GROUPS}" \
             --messages-per-group "${BURST_MESSAGES_PER_GROUP}" \
             --reader-probes 100 \
+            --waves 5 \
+            --max-rss-slope-mib 30 \
+            --max-rss-delta-pct 80 \
             --json | tee chaos-reports/burst-soak.json
 
       - name: Run extended AbortSignal storm
