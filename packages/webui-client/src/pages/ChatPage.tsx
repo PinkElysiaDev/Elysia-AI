@@ -1,4 +1,5 @@
 import type {
+  ControlPlaneAgentEventItem,
   ControlPlaneAgentSessionSummary,
   ControlPlaneApprovalItem,
 } from '@elysia-ai/webui/contracts'
@@ -286,18 +287,13 @@ function SessionListRail(props: {
   )
 }
 
-function extractPersistedEventSummary(eventRecord: Readonly<Record<string, unknown>>): {
+function extractPersistedEventSummary(eventRecord: ControlPlaneAgentEventItem): {
   readonly text?: string
   readonly thinking?: string
   readonly toolName?: string
 } {
-  const payload =
-    eventRecord.payload !== null &&
-    typeof eventRecord.payload === 'object' &&
-    !Array.isArray(eventRecord.payload)
-      ? (eventRecord.payload as Readonly<Record<string, unknown>>)
-      : null
-  const content = payload?.content
+  const payload = eventRecord.payload
+  const content = payload.content
   const textParts: string[] = []
   const thinkingParts: string[] = []
   if (Array.isArray(content)) {
@@ -312,18 +308,18 @@ function extractPersistedEventSummary(eventRecord: Readonly<Record<string, unkno
     }
   }
   const text =
-    typeof payload?.text === 'string'
+    typeof payload.text === 'string'
       ? payload.text
       : textParts.length > 0
         ? textParts.join('')
         : undefined
   const thinking =
-    typeof payload?.thinking === 'string'
+    typeof payload.thinking === 'string'
       ? payload.thinking
       : thinkingParts.length > 0
         ? thinkingParts.join('')
         : undefined
-  const toolName = typeof payload?.toolName === 'string' ? payload.toolName : undefined
+  const toolName = typeof payload.toolName === 'string' ? payload.toolName : undefined
   return {
     ...(text !== undefined ? { text } : {}),
     ...(thinking !== undefined ? { thinking } : {}),
@@ -332,19 +328,15 @@ function extractPersistedEventSummary(eventRecord: Readonly<Record<string, unkno
 }
 
 function AgentTimeline(props: {
-  readonly persistedEvents: readonly Readonly<Record<string, unknown>>[]
+  readonly persistedEvents: readonly ControlPlaneAgentEventItem[]
   readonly liveEvents: readonly LiveAgentStreamEvent[]
   readonly streamingDrafts: readonly StreamingAgentDraft[]
 }): JSX.Element {
   const persistedSeqs = new Set<number>()
   const settledTurnIds = new Set<string>()
   for (const record of props.persistedEvents) {
-    if (typeof record.seq === 'number') persistedSeqs.add(record.seq)
-    if (
-      typeof record.turnId === 'string' &&
-      typeof record.type === 'string' &&
-      PERSISTED_TERMINAL_TYPES.has(record.type)
-    ) {
+    persistedSeqs.add(record.seq)
+    if (PERSISTED_TERMINAL_TYPES.has(record.type)) {
       settledTurnIds.add(record.turnId)
     }
   }
@@ -472,7 +464,7 @@ function useChatMutations(
       ),
     onSuccess: (result) => {
       onSessionChange(result.sessionId)
-      void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.explorerSessions })
+      void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.agentSessions })
       void queryClient.invalidateQueries({
         queryKey: STUDIO_QUERY_KEYS.agentThread(result.sessionId),
       })
@@ -497,9 +489,9 @@ function useChatSessionData(
   onSessionChange: (id: string) => void,
 ) {
   const sessionsQuery = useQuery({
-    queryKey: STUDIO_QUERY_KEYS.explorerSessions,
+    queryKey: STUDIO_QUERY_KEYS.agentSessions,
     queryFn: ({ signal }) =>
-      rpcClient.call('explorer/sessions', { limit: SESSIONS_FETCH_LIMIT }, signal),
+      rpcClient.call('agent/listSessions', { limit: SESSIONS_FETCH_LIMIT }, signal),
     retry: false,
   })
   const approvalsQuery = useQuery({

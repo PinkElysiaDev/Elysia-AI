@@ -40,11 +40,11 @@ const DEFAULT_SLOT_SORT_ORDER = Number.MAX_SAFE_INTEGER
 export interface McpAppWorkspaceProps {
   /** Strongly typed RPC client used to issue one-time MCP App session tokens on demand. */
   readonly rpcClient: ControlPlaneRpcClient
-  /** Latest capability self-awareness manifest fetched from `system/manifest`. */
+  /** Latest capability self-awareness manifest fetched from `GET /api/manifest`. */
   readonly manifest?: RpcManifest
   /** Whether the initial manifest query is still loading. */
   readonly isLoadingManifest?: boolean
-  /** Optional error returned while loading `system/manifest`. */
+  /** Optional error returned while loading `GET /api/manifest`. */
   readonly manifestError?: unknown
   /** Optional callback to refresh the manifest query. */
   readonly onRefreshManifest?: () => void
@@ -412,7 +412,7 @@ function WorkspaceHeaderSection(props: { readonly onRefreshManifest?: () => void
           扩展工作区 · MCP Apps &amp; SlotCore
         </h2>
         <p className="text-xs text-[var(--studio-ink-muted)]">
-          基于 `system/manifest` 按需签发一次性单应用令牌，严格以
+          基于 `GET /api/manifest` 按需签发一次性单应用令牌，严格以
           `sandbox=&quot;allow-scripts&quot;` 不透明隔离源挂载扩展视图。
         </p>
       </div>
@@ -446,7 +446,7 @@ function ActiveMcpAppStage(props: {
     return (
       <div className="px-6 py-10 text-center text-xs text-[var(--studio-ink-muted)]">
         {props.isLoadingManifest
-          ? '正在加载系统能力清单 (system/manifest)…'
+          ? '正在加载系统能力清单 (/api/manifest)…'
           : '当前没有已注册的 MCP App 扩展工作区。安装提供 MCP App 的插件后将自动出现在此标签栏。'}
       </div>
     )
@@ -486,7 +486,7 @@ function ActiveMcpAppStage(props: {
 }
 
 /**
- * Dynamic Extension Studio Workspace consuming `system/manifest`, issuing one-time
+ * Dynamic Extension Studio Workspace consuming `GET /api/manifest`, issuing one-time
  * `mcpApps/issueSessionToken` credentials on demand, and mounting sandboxed `<McpAppSandbox />`
  * iframes through `SlotCore` + `SlotErrorBoundary` isolation.
  *
@@ -528,7 +528,7 @@ export function McpAppWorkspace(props: McpAppWorkspaceProps): JSX.Element {
           role="alert"
           className="px-6 py-3 bg-[var(--studio-danger-soft)] text-[var(--studio-danger)] text-xs"
         >
-          加载 `system/manifest` 失败：
+          加载 `/api/manifest` 失败：
           {props.manifestError instanceof Error ? props.manifestError.message : '未知错误'}
         </div>
       )}

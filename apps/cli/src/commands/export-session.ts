@@ -238,8 +238,14 @@ async function resolveDatabaseAndRedactor(options: {
   readonly env: Readonly<Record<string, string | undefined>>
   readonly extraSecrets?: readonly string[]
   readonly customRedactor?: SecretRedactor
+  readonly writeStderr: (line: string) => void
 }): Promise<ResolvedExportTarget> {
-  const store = new SecretStore({ filePath: options.secretsPath })
+  const store = new SecretStore({
+    filePath: options.secretsPath,
+    onPermissionWarning: (message) => {
+      options.writeStderr(`[security] ${message}`)
+    },
+  })
   await store.load().catch(() => undefined)
   const configTarget = await loadConfigDatabaseTarget(options.configPath, store, options.env)
   const rawTargetUrl = options.explicitDbPath ?? configTarget.dbUrl
@@ -526,6 +532,7 @@ export async function runExportSessionCommand(
       env: options.env ?? process.env,
       extraSecrets: options.extraSecrets,
       customRedactor: options.redactor,
+      writeStderr,
     })
   } catch (error: unknown) {
     writeStderr(`导出会话失败：${sanitizeDatabaseErrorMessage(error)}`)

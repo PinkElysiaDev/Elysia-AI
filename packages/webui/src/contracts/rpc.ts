@@ -34,6 +34,7 @@ import type {
   ControlPlanePolicyEffect,
   ControlPlanePolicySubjectType,
   ControlPlaneRoutingDiagnostic,
+  ControlPlaneRoutingReasonCode,
   ControlPlaneRuleScopeType,
   FilterAst,
   FilterEvalInput,
@@ -133,7 +134,7 @@ export interface RpcManifestCapabilities {
   readonly hasMcp: boolean
 }
 
-/** Capability self-awareness manifest exposed by `GET /api/manifest` and `system.manifest`. */
+/** Capability self-awareness manifest exposed by `GET /api/manifest`. */
 export interface RpcManifest {
   readonly apiVersion: 1
   readonly serverEpoch: string
@@ -208,19 +209,7 @@ export interface DiagnosticsPluginsInput {
   readonly limit?: number
 }
 
-/** Output payload for `diagnostics.plugins`. */
-export interface DiagnosticsPluginsOutput {
-  readonly items: readonly ControlPlaneEntryRecord[]
-  readonly nextCursor: string | null
-}
-
-/** Input payload for `diagnostics/fibers`. */
-export interface DiagnosticsFibersInput {
-  readonly group?: string
-  readonly status?: ControlPlaneFiberStatus
-}
-
-/** Lifecycle status breakdown counters returned by `diagnostics/fibers`. */
+/** Lifecycle status breakdown counters returned by `diagnostics/plugins`. */
 export interface DiagnosticsFiberCounts {
   readonly total: number
   readonly active: number
@@ -231,9 +220,10 @@ export interface DiagnosticsFiberCounts {
   readonly disposed: number
 }
 
-/** Output payload for `diagnostics/fibers`. */
-export interface DiagnosticsFibersOutput {
+/** Output payload for `diagnostics/plugins`. */
+export interface DiagnosticsPluginsOutput {
   readonly items: readonly ControlPlaneEntryRecord[]
+  readonly nextCursor: string | null
   readonly counts: DiagnosticsFiberCounts
 }
 
@@ -329,7 +319,6 @@ export type ConfigPatchInput =
       readonly summary: string
       readonly edits: readonly ControlPlaneJsoncPatchOp[]
       readonly rawJsonc?: undefined
-      readonly dryRun?: boolean
       readonly allowThreeWayMerge?: boolean
     }
   | {
@@ -337,7 +326,6 @@ export type ConfigPatchInput =
       readonly summary: string
       readonly rawJsonc: string
       readonly edits?: undefined
-      readonly dryRun?: boolean
       readonly allowThreeWayMerge?: boolean
     }
 
@@ -584,7 +572,7 @@ export interface ChannelsGetRoutingDiagnosticsInput {
   readonly limit?: number
   readonly platform?: string
   readonly channelId?: string
-  readonly reasonCode?: string
+  readonly reasonCode?: ControlPlaneRoutingReasonCode
 }
 
 /** Output payload for `channels/getRoutingDiagnostics`. */
@@ -639,20 +627,6 @@ export interface ExplorerTablesOutput {
   readonly tables: readonly ControlPlaneExplorerTableSummary[]
 }
 
-/** Input payload for `explorer.sessions`. */
-export interface ExplorerSessionsInput {
-  readonly cursor?: string
-  readonly limit?: number
-  readonly status?: string
-  readonly platform?: string
-}
-
-/** Output payload for `explorer.sessions`. */
-export interface ExplorerSessionsOutput {
-  readonly items: readonly ControlPlaneAgentSessionSummary[]
-  readonly nextCursor: string | null
-}
-
 /** Input payload for `explorer/queryTable` (strictly whitelisted core tables, zero raw SQL). */
 export interface ExplorerQueryTableInput {
   readonly table: ControlPlaneExplorerTableName
@@ -686,20 +660,6 @@ export interface AgentListSessionsOutput {
   readonly nextCursor: string | null
 }
 
-/** Input payload for `agent/getEvents` (redacted event pagination). */
-export interface AgentGetEventsInput {
-  readonly sessionId: string
-  readonly afterSeq?: number
-  readonly cursor?: string
-  readonly limit?: number
-}
-
-/** Output payload for `agent/getEvents`. */
-export interface AgentGetEventsOutput {
-  readonly items: readonly ControlPlaneAgentEventItem[]
-  readonly nextCursor: string | null
-}
-
 /** Input payload for `agent/cancelTurn`. */
 export interface AgentCancelTurnInput {
   readonly turnId: string
@@ -709,6 +669,18 @@ export interface AgentCancelTurnInput {
 /** Output payload for `agent/cancelTurn`. */
 export interface AgentCancelTurnOutput {
   readonly turnId: string
+  readonly isCancelled: boolean
+}
+
+/** Input payload for `agent/cancelSession`. */
+export interface AgentCancelSessionInput {
+  readonly sessionId: string
+  readonly reason?: string
+}
+
+/** Output payload for `agent/cancelSession`. */
+export interface AgentCancelSessionOutput {
+  readonly sessionId: string
   readonly isCancelled: boolean
 }
 
@@ -778,18 +750,57 @@ export interface AgentSubmitMessageOutput {
   readonly isQueued: boolean
 }
 
-/** Input payload for `agent.getThread`. */
+/** Input payload for `agent/getThread`. */
 export interface AgentGetThreadInput {
   readonly sessionId: string
   readonly afterSeq?: number
+  readonly cursor?: string
   readonly limit?: number
 }
 
-/** Output payload for `agent.getThread`. */
+/** Output payload for `agent/getThread`. */
 export interface AgentGetThreadOutput {
   readonly session: ControlPlaneAgentSessionSummary
-  readonly events: readonly Readonly<Record<string, unknown>>[]
+  readonly events: readonly ControlPlaneAgentEventItem[]
   readonly nextCursor: string | null
+}
+
+/** Merged user-ID pair recorded in a persisted identity rebind failure. */
+export interface IdentityMergedPair {
+  readonly fromUserId: string
+  readonly toUserId: string
+  readonly platformUid?: string
+}
+
+/** Persisted unresolved identity merge rebind failure record returned by `identity/*` RPCs. */
+export interface PersistedIdentityRebindFailure {
+  readonly id: string
+  readonly listenerName: string
+  readonly errorMessage: string
+  readonly fromPlatform: string
+  readonly toPlatform: string
+  readonly mergedPairs: readonly IdentityMergedPair[]
+  readonly retryCount: number
+  readonly createdAt: number
+  readonly updatedAt: number
+}
+
+/** Output payload for `identity/listRebindFailures`. */
+export interface IdentityListRebindFailuresOutput {
+  readonly items: readonly PersistedIdentityRebindFailure[]
+}
+
+/** Input payload for `identity/retryRebindFailures`. */
+export interface IdentityRetryRebindFailuresInput {
+  readonly failureId?: string
+}
+
+/** Output payload for `identity/retryRebindFailures`. */
+export interface IdentityRetryRebindFailuresOutput {
+  readonly attemptedCount: number
+  readonly resolvedIds: readonly string[]
+  readonly skippedMissingListenerIds: readonly string[]
+  readonly remainingFailures: readonly PersistedIdentityRebindFailure[]
 }
 
 /** Input payload for `mcpApps/list`. */
@@ -842,10 +853,6 @@ export interface BuiltinRpcContractMap {
     readonly input: EmptyRpcInput
     readonly output: ControlPlaneHealthSnapshot
   }
-  readonly 'system/manifest': {
-    readonly input: EmptyRpcInput
-    readonly output: RpcManifest
-  }
   readonly 'system/requestL2Restart': {
     readonly input: SystemRequestL2RestartInput
     readonly output: SystemRequestL2RestartOutput
@@ -857,10 +864,6 @@ export interface BuiltinRpcContractMap {
   readonly 'diagnostics/plugins': {
     readonly input: DiagnosticsPluginsInput
     readonly output: DiagnosticsPluginsOutput
-  }
-  readonly 'diagnostics/fibers': {
-    readonly input: DiagnosticsFibersInput
-    readonly output: DiagnosticsFibersOutput
   }
   readonly 'diagnostics/missingDeps': {
     readonly input: EmptyRpcInput
@@ -994,10 +997,6 @@ export interface BuiltinRpcContractMap {
     readonly input: EmptyRpcInput
     readonly output: ExplorerTablesOutput
   }
-  readonly 'explorer/sessions': {
-    readonly input: ExplorerSessionsInput
-    readonly output: ExplorerSessionsOutput
-  }
   readonly 'explorer/queryTable': {
     readonly input: ExplorerQueryTableInput
     readonly output: ExplorerQueryTableOutput
@@ -1006,13 +1005,13 @@ export interface BuiltinRpcContractMap {
     readonly input: AgentListSessionsInput
     readonly output: AgentListSessionsOutput
   }
-  readonly 'agent/getEvents': {
-    readonly input: AgentGetEventsInput
-    readonly output: AgentGetEventsOutput
-  }
   readonly 'agent/cancelTurn': {
     readonly input: AgentCancelTurnInput
     readonly output: AgentCancelTurnOutput
+  }
+  readonly 'agent/cancelSession': {
+    readonly input: AgentCancelSessionInput
+    readonly output: AgentCancelSessionOutput
   }
   readonly 'agent/listMemories': {
     readonly input: AgentListMemoriesInput
@@ -1029,6 +1028,14 @@ export interface BuiltinRpcContractMap {
   readonly 'agent/getThread': {
     readonly input: AgentGetThreadInput
     readonly output: AgentGetThreadOutput
+  }
+  readonly 'identity/listRebindFailures': {
+    readonly input: EmptyRpcInput
+    readonly output: IdentityListRebindFailuresOutput
+  }
+  readonly 'identity/retryRebindFailures': {
+    readonly input: IdentityRetryRebindFailuresInput
+    readonly output: IdentityRetryRebindFailuresOutput
   }
   readonly 'mcpApps/list': {
     readonly input: McpAppsListInput

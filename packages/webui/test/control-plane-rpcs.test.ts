@@ -543,18 +543,36 @@ class MockAgentService extends Service {
 
   async [Service.init](): Promise<void> {}
 
-  async listEvents(
+  async getThread(
     sessionId: string,
     query?: { readonly afterSeq?: number; readonly cursor?: string; readonly limit?: number },
   ) {
+    if (sessionId !== 'ses_01') return null
     const minSeq = query?.cursor !== undefined ? Number(query.cursor) || 0 : (query?.afterSeq ?? 0)
     const matched = this.events.filter((item) => item.sessionId === sessionId && item.seq > minSeq)
     const limit = query?.limit ?? 50
-    const items = matched.slice(0, limit)
-    const lastItem = items[items.length - 1]
+    const events = matched.slice(0, limit)
+    const lastItem = events[events.length - 1]
     const nextCursor =
       matched.length > limit && lastItem !== undefined ? String(lastItem.seq) : null
-    return { items, nextCursor }
+    return {
+      session: {
+        id: 'ses_01',
+        conversationKey: 'onebot:ch-1',
+        platform: 'onebot',
+        botId: 'bot-1',
+        channelId: 'ch-1',
+        threadId: null,
+        ownerUserId: 'usr_1',
+        modelId: 'openai/gpt-4o',
+        status: 'active',
+        lastSeq: 2,
+        createdAt: SAMPLE_NOW_MS,
+        updatedAt: SAMPLE_NOW_MS,
+      },
+      events,
+      nextCursor,
+    }
   }
 
   cancelTurn(turnId: string, reason?: string): boolean {
@@ -946,7 +964,7 @@ describe('WebUI control-plane RPCs (Phase 6 C33)', () => {
       ['channels/updateRouting', { platform: 'onebot', channelId: 'ch-1', routingMode: 'shared' }],
       ['channels/getRoutingDiagnostics', {}],
       ['agent/listSessions', {}],
-      ['agent/getEvents', { sessionId: 'ses_01' }],
+      ['agent/getThread', { sessionId: 'ses_01' }],
       ['agent/cancelTurn', { turnId: 'trn_01' }],
       ['agent/cancelSession', { sessionId: 'ses_01' }],
       ['agent/listMemories', {}],
@@ -1045,11 +1063,10 @@ describe('WebUI control-plane RPCs (Phase 6 C33)', () => {
       readonly level: string
       readonly restartRequired: boolean
       readonly changedPointers: readonly string[]
-    }>('config/patch', {
+    }>('config/previewPatch', {
       expectedRev: initial.body.rev,
       summary: 'Preview port update',
       rawJsonc: editedRawJsonc,
-      dryRun: true,
     })
     expect(dryRunRes.status).toBe(HTTP_OK)
     expect(dryRunRes.body.level).toBe('L2')
@@ -1415,14 +1432,16 @@ describe('WebUI control-plane RPCs (Phase 6 C33)', () => {
     expect(sessionsRes.status).toBe(HTTP_OK)
     expect(sessionsRes.body.items.map((item) => item.id)).toEqual(['ses_01'])
 
-    const eventsRes = await harness.callRpc<{
-      readonly items: readonly ControlPlaneAgentEventItem[]
+    const threadRes = await harness.callRpc<{
+      readonly session: { readonly id: string }
+      readonly events: readonly ControlPlaneAgentEventItem[]
       readonly nextCursor: string | null
-    }>('agent/getEvents', { sessionId: 'ses_01', limit: 1 }, harness.observerCookie)
-    expect(eventsRes.status).toBe(HTTP_OK)
-    expect(eventsRes.body.items).toHaveLength(1)
-    expect(eventsRes.body.nextCursor).toBe('1')
-    const serializedEvent = JSON.stringify(eventsRes.body.items[0]?.payload)
+    }>('agent/getThread', { sessionId: 'ses_01', limit: 1 }, harness.observerCookie)
+    expect(threadRes.status).toBe(HTTP_OK)
+    expect(threadRes.body.session.id).toBe('ses_01')
+    expect(threadRes.body.events).toHaveLength(1)
+    expect(threadRes.body.nextCursor).toBe('1')
+    const serializedEvent = JSON.stringify(threadRes.body.events[0]?.payload)
     expect(serializedEvent).not.toContain('plain-api-key-should-be-redacted')
     expect(serializedEvent).not.toContain(ADMIN_SECRET_VALUE)
 
@@ -1828,18 +1847,19 @@ describe('WebUI control-plane RPCs (Phase 6 C33)', () => {
       },
     ])
 
-    const fibersRes = await harness.callRpc<{
+    const pluginsRes = await harness.callRpc<{
       readonly items: ReadonlyArray<{ readonly id: string; readonly status: string }>
+      readonly nextCursor: string | null
       readonly counts: {
         readonly total: number
         readonly failed: number
         readonly pending: number
       }
-    }>('diagnostics/fibers', { group: 'diag-test' }, harness.observerCookie)
-    expect(fibersRes.status).toBe(HTTP_OK)
-    expect(fibersRes.body.counts.total).toBe(2)
-    expect(fibersRes.body.counts.failed).toBe(1)
-    expect(fibersRes.body.counts.pending).toBe(1)
+    }>('diagnostics/plugins', { group: 'diag-test' }, harness.observerCookie)
+    expect(pluginsRes.status).toBe(HTTP_OK)
+    expect(pluginsRes.body.counts.total).toBe(2)
+    expect(pluginsRes.body.counts.failed).toBe(1)
+    expect(pluginsRes.body.counts.pending).toBe(1)
 
     const missingDepsRes = await harness.callRpc<{
       readonly items: ReadonlyArray<{

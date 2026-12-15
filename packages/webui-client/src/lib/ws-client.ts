@@ -302,7 +302,7 @@ function invalidateQueriesAfterBaseline(queryClient: QueryClient | undefined): v
   void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.configMasked })
   void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.configRevisions })
   void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.approvals })
-  void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.explorerSessions })
+  void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.agentSessions })
 }
 
 function normalizeApprovalFromEvent(

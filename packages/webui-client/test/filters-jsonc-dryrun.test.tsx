@@ -589,7 +589,6 @@ describe('JsoncEditor & ConfigPage rawJsonc submission and port validation (W2-M
       expectedRev: 4,
       summary: 'WebUI Studio 配置更新',
       rawJsonc: updatedRaw1,
-      dryRun: false,
     })
 
     // After refetch returns rev 5, baseline syncs cleanly without false remote-drift alert
@@ -606,7 +605,6 @@ describe('JsoncEditor & ConfigPage rawJsonc submission and port validation (W2-M
       expectedRev: 5,
       summary: 'WebUI Studio 配置更新',
       rawJsonc: updatedRaw2,
-      dryRun: false,
     })
     await waitFor(() => expect(screen.getByText('expectedRev #6')).toBeTruthy())
 

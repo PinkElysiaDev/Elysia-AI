@@ -124,20 +124,20 @@ function useConfigMutations(rpcClient: ControlPlaneRpcClient) {
   const [lastCommittedRev, setLastCommittedRev] = useState<number | null>(null)
 
   const patchMutation = useMutation({
-    mutationFn: (request: JsoncEditorPatchRequest) =>
-      'rawJsonc' in request
-        ? rpcClient.call('config/patch', {
+    mutationFn: (request: JsoncEditorPatchRequest) => {
+      const rpcKey = request.isDryRun ? 'config/previewPatch' : 'config/patch'
+      return 'rawJsonc' in request
+        ? rpcClient.call(rpcKey, {
             expectedRev: request.expectedRev,
             summary: request.summary,
             rawJsonc: request.rawJsonc,
-            dryRun: request.isDryRun,
           })
-        : rpcClient.call('config/patch', {
+        : rpcClient.call(rpcKey, {
             expectedRev: request.expectedRev,
             summary: request.summary,
             edits: request.edits,
-            dryRun: request.isDryRun,
-          }),
+          })
+    },
     onSuccess: (result, variables) => {
       setConflictMessage(null)
       setValidationIssues([])

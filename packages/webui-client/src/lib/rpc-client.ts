@@ -39,7 +39,7 @@ export const STUDIO_QUERY_KEYS = {
   secretsKeys: ['webui', 'secrets', 'keys'] as const,
   approvals: ['webui', 'approvals', 'list'] as const,
   explorerTables: ['webui', 'explorer', 'tables'] as const,
-  explorerSessions: ['webui', 'explorer', 'sessions'] as const,
+  agentSessions: ['webui', 'agent', 'sessions'] as const,
   agentThread: (sessionId: string) => ['webui', 'agent', 'thread', sessionId] as const,
   agentMemories: ['webui', 'agent', 'memories'] as const,
   permissionsLevels: ['webui', 'permissions', 'levels'] as const,

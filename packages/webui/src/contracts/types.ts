@@ -43,10 +43,10 @@ export const WebuiErrorCode = {
   NOT_FOUND: 'WEBUI_NOT_FOUND',
   RPC_INVALID_INPUT: 'WEBUI_RPC_INVALID_INPUT',
   RPC_INVALID_OUTPUT: 'WEBUI_RPC_INVALID_OUTPUT',
-  REPLAY_CURSOR_EXPIRED: 'WEBUI_REPLAY_CURSOR_EXPIRED',
   PAYLOAD_TOO_LARGE: 'WEBUI_PAYLOAD_TOO_LARGE',
   RATE_LIMITED: 'WEBUI_RATE_LIMITED',
   CONFIG_CONFLICT: 'CONFIG_CONFLICT',
+  APPROVAL_CONFLICT: 'APPROVAL_CONFLICT',
   SERVICE_UNAVAILABLE: 'KERNEL_SERVICE_UNAVAILABLE',
   NOT_IMPLEMENTED: 'WEBUI_NOT_IMPLEMENTED',
 } as const
@@ -243,6 +243,8 @@ export interface PublicAppUpgradeRequestLike {
 
 /** Structural socket handle kept browser-safe (satisfied by Node `Duplex`). */
 export interface PublicAppUpgradeSocketLike {
+  /** Peer IP address reported by the underlying TCP/TLS socket when available. */
+  readonly remoteAddress?: string
   /** Write raw bytes or status response to the underlying stream. */
   write(chunk: string | Uint8Array): boolean
   /** Half-close the underlying stream. */
@@ -261,6 +263,8 @@ export interface PublicAppWsUpgradeContext {
   readonly head: Uint8Array
   /** Normalized request pathname matched against the registered public base path. */
   readonly pathname: string
+  /** Peer IP address from the underlying transport socket for multi-client rate limiting. */
+  readonly remoteAddress?: string
 }
 
 /** Configuration options accepted by `WebuiService.registerPublicApp()`. */
@@ -394,6 +398,7 @@ export interface ControlPlaneApprovalItem {
   readonly normalizedArgs: Readonly<Record<string, unknown>>
   readonly riskLevel: string
   readonly requestedByUserId: string | null
+  readonly justification?: string
   readonly status: string
   readonly resolvedByUserId: string | null
   readonly expiresAt: number
@@ -415,7 +420,7 @@ export interface ControlPlaneExplorerTableSummary {
   readonly rowCount: number
 }
 
-/** Read-only Agent session summary row returned by `explorer.sessions`. */
+/** Read-only Agent session summary row returned by `agent/listSessions` and `agent/getThread`. */
 export interface ControlPlaneAgentSessionSummary {
   readonly id: string
   readonly conversationKey: string
@@ -732,7 +737,7 @@ export interface ControlPlaneRoutingDiagnostic {
   readonly primaryBotId: string | null
 }
 
-/** Redacted persisted Agent session event returned by `agent/getEvents`. */
+/** Redacted persisted Agent session event returned by `agent/getThread`. */
 export interface ControlPlaneAgentEventItem {
   readonly sessionId: string
   readonly seq: number

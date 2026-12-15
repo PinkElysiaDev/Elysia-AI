@@ -36,7 +36,6 @@ import {
   LogLevelSchema,
   MIN_NON_EMPTY_LENGTH,
   type OptionalWebuiControlTargetLike,
-  RpcManifestOutputSchema,
 } from './shared.ts'
 
 const DEFAULT_LOG_QUERY_LIMIT = 200
@@ -91,21 +90,6 @@ const DiagnosticsPluginsInputSchema = z
   .strict()
   .prefault({})
 
-const DiagnosticsPluginsOutputSchema = z
-  .object({
-    items: z.array(EntryRecordOutputSchema),
-    nextCursor: z.string().nullable(),
-  })
-  .strict()
-
-const DiagnosticsFibersInputSchema = z
-  .object({
-    group: z.string().min(MIN_NON_EMPTY_LENGTH).optional(),
-    status: FiberStatusSchema.optional(),
-  })
-  .strict()
-  .prefault({})
-
 const DiagnosticsFiberCountsOutputSchema = z
   .object({
     total: z.number().int().min(0),
@@ -118,9 +102,10 @@ const DiagnosticsFiberCountsOutputSchema = z
   })
   .strict()
 
-const DiagnosticsFibersOutputSchema = z
+const DiagnosticsPluginsOutputSchema = z
   .object({
     items: z.array(EntryRecordOutputSchema),
+    nextCursor: z.string().nullable(),
     counts: DiagnosticsFiberCountsOutputSchema,
   })
   .strict()
@@ -272,15 +257,6 @@ function registerSystemRpcs(deps: BuiltinRpcRegistrationDeps): readonly Disposab
     }),
     deps.registerRpc({
       namespace: 'system',
-      method: 'manifest',
-      summary: 'Fetch role-scoped RPC capability manifest and registered UI slots',
-      access: RpcAccessLevel.OBSERVER,
-      input: EmptyInputSchema,
-      output: RpcManifestOutputSchema,
-      handler: (_input, rpcCtx) => deps.getManifest(rpcCtx.principal.role),
-    }),
-    deps.registerRpc({
-      namespace: 'system',
       method: 'requestL2Restart',
       summary: 'Request controlled L2 process restart (exit code 51) via attached CLI supervisor',
       access: RpcAccessLevel.OWNER,
@@ -339,7 +315,7 @@ function registerDiagnosticsQueryRpcs(deps: BuiltinRpcRegistrationDeps): readonl
     deps.registerRpc({
       namespace: 'diagnostics',
       method: 'plugins',
-      summary: 'List declarative plugin entry runtime statuses and diagnostics',
+      summary: 'List declarative plugin entry runtime statuses, diagnostics, and lifecycle counts',
       access: RpcAccessLevel.OBSERVER,
       input: DiagnosticsPluginsInputSchema,
       output: DiagnosticsPluginsOutputSchema,
@@ -350,22 +326,15 @@ function registerDiagnosticsQueryRpcs(deps: BuiltinRpcRegistrationDeps): readonl
           cursor: input.cursor,
           limit: input.limit,
         })
-        return { items: [...page.items], nextCursor: page.nextCursor }
-      },
-    }),
-    deps.registerRpc({
-      namespace: 'diagnostics',
-      method: 'fibers',
-      summary: 'Inspect tracked plugin entry fiber states and aggregate lifecycle counts',
-      access: RpcAccessLevel.OBSERVER,
-      input: DiagnosticsFibersInputSchema,
-      output: DiagnosticsFibersOutputSchema,
-      handler: (input) => {
-        const allEntries = listAllTrackedEntries(deps, {
+        const allMatching = listAllTrackedEntries(deps, {
           group: input.group,
           status: input.status,
         })
-        return { items: [...allEntries], counts: summarizeFiberCounts(allEntries) }
+        return {
+          items: [...page.items],
+          nextCursor: page.nextCursor,
+          counts: summarizeFiberCounts(allMatching),
+        }
       },
     }),
     deps.registerRpc({

@@ -13,6 +13,7 @@
 import { randomUUID } from 'node:crypto'
 import { access, readFile, stat } from 'node:fs/promises'
 import type { IncomingMessage } from 'node:http'
+import { createServer as createHttpsServer } from 'node:https'
 import { createRequire } from 'node:module'
 import type { AddressInfo } from 'node:net'
 import path from 'node:path'
@@ -216,6 +217,16 @@ export interface WebuiShutdownNoticeOptions {
   readonly signal?: AbortSignal
 }
 
+/** Optional TLS certificate paths accepted by {@link WebuiServiceOptions}. */
+export interface WebuiTlsRuntimeOptions {
+  /** Path to PEM-encoded TLS server certificate (or fullchain). */
+  readonly certPath: string
+  /** Path to PEM-encoded TLS private key. */
+  readonly keyPath: string
+  /** Optional path to PEM-encoded CA certificate bundle. */
+  readonly caPath?: string
+}
+
 /** Configuration options accepted when mounting {@link WebuiServiceImpl}. */
 export interface WebuiServiceOptions {
   /** Workspace/deployment root directory (defaults to `process.cwd()`). */
@@ -252,6 +263,8 @@ export interface WebuiServiceOptions {
   readonly rpcTimeoutMs?: number
   /** Optional WebSocket replay buffer and backpressure limits overriding `ctx.config.webui.ws`. */
   readonly ws?: WebuiWsRuntimeOptions
+  /** Optional TLS certificate paths overriding `ctx.config.webui.tls` to serve direct HTTPS. */
+  readonly tls?: WebuiTlsRuntimeOptions
   /** Optional host callback invoked when an owner requests an L2 controlled process restart. */
   readonly onRequestL2Restart?: (reason: string) => Promise<void> | void
   /** Override whether to bind a TCP HTTP listener (defaults to `config.webui.enabled`). */
@@ -709,6 +722,7 @@ export class WebuiServiceImpl extends Service implements WebuiService {
   private resolvedBoundAddress: WebuiBoundAddress | null = null
   private resolvedClientDistDir: string | null = null
   private currentClientBuildHash: string
+  private isTlsActive = false
   private isDisposing = false
   private hasNotifiedShutdown = false
 
@@ -827,9 +841,13 @@ export class WebuiServiceImpl extends Service implements WebuiService {
         this.serviceCtx.config.getSnapshot().data.webui.ws?.volatileMaxBufferedBytes ??
         DEFAULT_WS_VOLATILE_MAX_BUFFERED_BYTES,
       maxPayloadBytes: options.ws?.maxPayloadBytes ?? DEFAULT_WS_MAX_PAYLOAD_BYTES,
-      isDirectTls: webuiConfig.tls !== undefined,
+      isDirectTls: this.getEffectiveTlsConfig() !== undefined,
       now: this.now,
     })
+  }
+
+  private getEffectiveTlsConfig(): WebuiTlsRuntimeOptions | undefined {
+    return this.options.tls ?? this.serviceCtx.config.getSnapshot().data.webui.tls
   }
 
   /** Active bound TCP host and port, or `null` when server listening is disabled/stopped. */
@@ -837,7 +855,7 @@ export class WebuiServiceImpl extends Service implements WebuiService {
     return this.resolvedBoundAddress
   }
 
-  /** Base HTTP URL of the bound control plane listener, or `null` when not listening. */
+  /** Base HTTP/HTTPS URL of the bound control plane listener, or `null` when not listening. */
   get baseUrl(): string | null {
     if (this.resolvedBoundAddress === null) return null
     const host = this.resolvedBoundAddress.host.includes(':')
@@ -845,7 +863,8 @@ export class WebuiServiceImpl extends Service implements WebuiService {
       : this.resolvedBoundAddress.host
     const basePath = this.getNormalizedBasePath()
     const suffix = basePath === ROOT_BASE_PATH ? '' : basePath
-    return `http://${host}:${String(this.resolvedBoundAddress.port)}${suffix}`
+    const scheme = this.isTlsActive ? 'https' : 'http'
+    return `${scheme}://${host}:${String(this.resolvedBoundAddress.port)}${suffix}`
   }
 
   /** Unique server boot epoch identifier included in WS handshakes and manifests. */
@@ -1363,7 +1382,7 @@ export class WebuiServiceImpl extends Service implements WebuiService {
 
   private resolveHonoNetworkContext(c: WebuiHonoContext): ClientNetworkContext {
     const remoteAddress = c.env?.incoming?.socket?.remoteAddress
-    const isDirectTls = this.serviceCtx.config.getSnapshot().data.webui.tls !== undefined
+    const isDirectTls = this.isTlsActive || this.getEffectiveTlsConfig() !== undefined
     return this.authManager.resolveNetworkContext(c.req.raw.headers, remoteAddress, isDirectTls)
   }
 
@@ -1720,7 +1739,33 @@ export class WebuiServiceImpl extends Service implements WebuiService {
   }
 
   private async startHttpServer(host: string, port: number): Promise<void> {
-    const server = createAdaptorServer({ fetch: this.app.fetch })
+    const tlsConfig = this.getEffectiveTlsConfig()
+    let server: ServerType
+    let isTlsEnabled = false
+    if (tlsConfig !== undefined) {
+      const rootDir = path.resolve(this.options.rootDir ?? process.cwd())
+      const resolveTlsPath = (filePath: string): string =>
+        path.isAbsolute(filePath) ? filePath : path.resolve(rootDir, filePath)
+      const [cert, key, ca] = await Promise.all([
+        readFile(resolveTlsPath(tlsConfig.certPath)),
+        readFile(resolveTlsPath(tlsConfig.keyPath)),
+        tlsConfig.caPath !== undefined
+          ? readFile(resolveTlsPath(tlsConfig.caPath))
+          : Promise.resolve(undefined),
+      ])
+      server = createAdaptorServer({
+        fetch: this.app.fetch,
+        createServer: createHttpsServer,
+        serverOptions: {
+          cert,
+          key,
+          ...(ca !== undefined ? { ca } : {}),
+        },
+      })
+      isTlsEnabled = true
+    } else {
+      server = createAdaptorServer({ fetch: this.app.fetch })
+    }
     server.on('upgrade', (request: IncomingMessage, socket: Duplex, head: Buffer) => {
       void this.handleHttpUpgrade(request, socket, head)
     })
@@ -1742,6 +1787,7 @@ export class WebuiServiceImpl extends Service implements WebuiService {
     const rawAddress = server.address() as AddressInfo | null
     const boundPort = rawAddress?.port ?? port
     this.httpServer = server
+    this.isTlsActive = isTlsEnabled
     this.resolvedBoundAddress = Object.freeze({ host, port: boundPort })
     this.authManager.setBoundHost(host)
     this.wsGatewayInstance.startHeartbeat()
@@ -1770,6 +1816,7 @@ export class WebuiServiceImpl extends Service implements WebuiService {
     }
     const server = this.httpServer
     this.httpServer = null
+    this.isTlsActive = false
     this.resolvedBoundAddress = null
     if (server === null) return
 
@@ -1833,6 +1880,9 @@ export class WebuiServiceImpl extends Service implements WebuiService {
       entry.activeSockets.delete(socket)
     })
 
+    const remoteAddress =
+      request.socket?.remoteAddress ??
+      (socket as { readonly remoteAddress?: string }).remoteAddress
     const sanitizedRequest = {
       url: request.url,
       method: request.method,
@@ -1844,6 +1894,7 @@ export class WebuiServiceImpl extends Service implements WebuiService {
         socket,
         head,
         pathname,
+        ...(remoteAddress !== undefined ? { remoteAddress } : {}),
       })
     } catch {
       socket.destroy()

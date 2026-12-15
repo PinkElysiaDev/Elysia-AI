@@ -596,7 +596,7 @@ describe('MCP Apps /apps/:pluginId/* Security, Dual-Mode CSP, Tokens & Lifecycle
     // appSessionToken cannot authenticate admin RPC endpoints via Bearer or Cookie.
     const bearerProbe = await callControlPlaneRpc(
       harness.baseUrl,
-      'system/manifest',
+      'system/health',
       {},
       {
         Authorization: `Bearer ${token}`,
@@ -605,7 +605,7 @@ describe('MCP Apps /apps/:pluginId/* Security, Dual-Mode CSP, Tokens & Lifecycle
     expect(bearerProbe.status).toBe(401)
     const cookieProbe = await callControlPlaneRpc(
       harness.baseUrl,
-      'system/manifest',
+      'system/health',
       {},
       {
         Cookie: `${WEBUI_SESSION_COOKIE_NAME}=${token}`,

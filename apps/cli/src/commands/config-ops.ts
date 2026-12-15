@@ -393,8 +393,14 @@ async function readValidatedConfigFile(
 async function scrubPatchWithSecretStore(
   patch: readonly RedactedPatchItem[],
   secretsPath: string,
+  writeStderr: (line: string) => void,
 ): Promise<readonly RedactedPatchItem[]> {
-  const store = new SecretStore({ filePath: secretsPath })
+  const store = new SecretStore({
+    filePath: secretsPath,
+    onPermissionWarning: (message) => {
+      writeStderr(`[security] ${message}`)
+    },
+  })
   await store.load().catch(() => undefined)
   const redactor = createSecretRedactor(store.listValues())
   return patch.map((item) => {
@@ -499,7 +505,11 @@ export async function runConfigDiffCommand(
   }
 
   const rawDiff = computeConfigDiff(baselineConfig, currentConfig)
-  const scrubbedPatch = await scrubPatchWithSecretStore(rawDiff.redactedPatch, secretsPath)
+  const scrubbedPatch = await scrubPatchWithSecretStore(
+    rawDiff.redactedPatch,
+    secretsPath,
+    writeStderr,
+  )
   const finalDiff: ConfigDiffResult = { ...rawDiff, redactedPatch: scrubbedPatch }
   emitConfigDiffOutput(
     configPath,

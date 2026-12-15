@@ -260,6 +260,7 @@ function buildSecretResolutionOutcome(
   configPath: string,
   config: ElysiaRootConfig,
   resolution: ReturnType<typeof resolveConfigSecrets>,
+  permissionWarnings: readonly string[],
 ): { readonly item: DoctorCheckItem; readonly config: ElysiaRootConfig } {
   if (resolution.issues.length > 0) {
     return {
@@ -271,13 +272,19 @@ function buildSecretResolutionOutcome(
       ),
     }
   }
-  if (resolution.warnings.length > 0) {
+  if (resolution.warnings.length > 0 || permissionWarnings.length > 0) {
+    const details = [
+      ...(resolution.warnings.length > 0 ? [formatValidationIssues(resolution.warnings)] : []),
+      ...permissionWarnings,
+    ].join('\n')
     return {
       config,
       item: buildConfigItem(
         DoctorSeverity.WARN,
-        formatValidationIssues(resolution.warnings),
-        `建议改用 \`\${secret:*}\` 或 \`\${env:*}\` 引用并开启 \`runtime.strictSecrets\`。`,
+        details,
+        permissionWarnings.length > 0
+          ? '请检查密钥文件权限（建议执行 `elysia doctor --fix-perms`）并规范敏感配置引用。'
+          : `建议改用 \`\${secret:*}\` 或 \`\${env:*}\` 引用并开启 \`runtime.strictSecrets\`。`,
       ),
     }
   }
@@ -296,7 +303,13 @@ async function resolveSecretsCheckItem(
   env: Readonly<Record<string, string | undefined>>,
   parsedOutcome: Extract<ReturnType<typeof validateConfigDocument>, { readonly ok: true }>,
 ): Promise<{ readonly item: DoctorCheckItem; readonly config: ElysiaRootConfig | null }> {
-  const secretStore = new SecretStore({ filePath: secretsPath })
+  const permissionWarnings: string[] = []
+  const secretStore = new SecretStore({
+    filePath: secretsPath,
+    onPermissionWarning: (message) => {
+      permissionWarnings.push(message)
+    },
+  })
   try {
     await secretStore.load()
   } catch (error: unknown) {
@@ -318,7 +331,12 @@ async function resolveSecretsCheckItem(
     rootNode: parsedOutcome.rootNode,
     lineStartOffsets: parsedOutcome.lineStartOffsets,
   })
-  return buildSecretResolutionOutcome(configPath, resolution.resolvedConfig, resolution)
+  return buildSecretResolutionOutcome(
+    configPath,
+    resolution.resolvedConfig,
+    resolution,
+    permissionWarnings,
+  )
 }
 
 async function checkConfigAndSecrets(

@@ -1,6 +1,5 @@
 /**
- * Built-in read-only database explorer RPC methods (`explorer.tables`, `explorer.sessions`,
- * `explorer.queryTable`).
+ * Built-in read-only database explorer RPC methods (`explorer.tables`, `explorer.queryTable`).
  *
  * Enforces Architecture Redline 3: zero static dependency on `@elysia-ai/database` and
  * zero `db` entry in `inject`. Always probes `ctx.get('db', true)` dynamically and returns
@@ -19,11 +18,9 @@ import {
 } from '../contracts/types.ts'
 import { createWebuiError, requireOptionalService, WebuiHttpStatus } from '../webui-errors.ts'
 import {
-  AgentSessionSummaryOutputSchema,
   type BuiltinRpcRegistrationDeps,
   EmptyInputSchema,
   MIN_NON_EMPTY_LENGTH,
-  mapAgentSessionDbRow,
   parseOffsetCursor,
   runWithDbUnavailableTranslation,
 } from './shared.ts'
@@ -66,8 +63,6 @@ const EXPLORER_TABLE_DEFAULT_SORT: Readonly<
   config_revisions: { column: 'rev', direction: 'desc' },
 }
 
-const DEFAULT_SESSIONS_LIMIT = 50
-const MAX_SESSIONS_LIMIT = 100
 const DEFAULT_TABLE_QUERY_LIMIT = 50
 const MAX_TABLE_QUERY_LIMIT = 200
 const JSON_COLUMN_SUFFIX = '_json'
@@ -83,23 +78,6 @@ const ExplorerTablesOutputSchema = z
         })
         .strict(),
     ),
-  })
-  .strict()
-
-const ExplorerSessionsInputSchema = z
-  .object({
-    cursor: z.string().min(MIN_NON_EMPTY_LENGTH).optional(),
-    limit: z.number().int().min(1).max(MAX_SESSIONS_LIMIT).default(DEFAULT_SESSIONS_LIMIT),
-    status: z.string().min(MIN_NON_EMPTY_LENGTH).optional(),
-    platform: z.string().min(MIN_NON_EMPTY_LENGTH).optional(),
-  })
-  .strict()
-  .prefault({})
-
-const ExplorerSessionsOutputSchema = z
-  .object({
-    items: z.array(AgentSessionSummaryOutputSchema),
-    nextCursor: z.string().nullable(),
   })
   .strict()
 
@@ -269,39 +247,6 @@ function registerExplorerTablesRpc(deps: BuiltinRpcRegistrationDeps): Disposable
   })
 }
 
-function registerExplorerSessionsRpc(deps: BuiltinRpcRegistrationDeps): Disposable {
-  return deps.registerRpc({
-    namespace: 'explorer',
-    method: 'sessions',
-    summary: 'Browse read-only agent_sessions rows with pagination (503 when DB offline)',
-    access: RpcAccessLevel.OBSERVER,
-    requiresServices: ['db'],
-    input: ExplorerSessionsInputSchema,
-    output: ExplorerSessionsOutputSchema,
-    handler: (input) => {
-      const db = requireOptionalService<OptionalReadOnlyDbLike>(deps.ctx, 'db')
-      return runWithDbUnavailableTranslation(async () => {
-        const offset = parseOffsetCursor(input.cursor)
-        let builder = db.kysely.selectFrom('agent_sessions').selectAll()
-        if (input.status !== undefined) builder = builder.where('status', '=', input.status)
-        if (input.platform !== undefined) builder = builder.where('platform', '=', input.platform)
-        const rows = await builder
-          .orderBy('updated_at', 'desc')
-          .limit(input.limit + 1)
-          .offset(offset)
-          .execute()
-
-        const hasMore = rows.length > input.limit
-        const pageRows = hasMore ? rows.slice(0, input.limit) : rows
-        return {
-          items: pageRows.map(mapAgentSessionDbRow),
-          nextCursor: hasMore ? String(offset + pageRows.length) : null,
-        }
-      })
-    },
-  })
-}
-
 function registerExplorerQueryTableRpc(deps: BuiltinRpcRegistrationDeps): Disposable {
   return deps.registerRpc({
     namespace: 'explorer',
@@ -351,8 +296,7 @@ function registerExplorerQueryTableRpc(deps: BuiltinRpcRegistrationDeps): Dispos
 }
 
 /**
- * Register built-in read-only database explorer RPCs (`explorer.tables`, `explorer.sessions`,
- * `explorer.queryTable`).
+ * Register built-in read-only database explorer RPCs (`explorer.tables`, `explorer.queryTable`).
  *
  * @param deps - Shared control plane route dependencies.
  * @returns Array of cleanup {@link Disposable} handles.
@@ -360,9 +304,5 @@ function registerExplorerQueryTableRpc(deps: BuiltinRpcRegistrationDeps): Dispos
 export function registerDataExplorerRpcRoutes(
   deps: BuiltinRpcRegistrationDeps,
 ): readonly Disposable[] {
-  return [
-    registerExplorerTablesRpc(deps),
-    registerExplorerSessionsRpc(deps),
-    registerExplorerQueryTableRpc(deps),
-  ]
+  return [registerExplorerTablesRpc(deps), registerExplorerQueryTableRpc(deps)]
 }

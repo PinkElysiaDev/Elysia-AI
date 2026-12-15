@@ -1065,11 +1065,19 @@ export class WebuiAuthManager {
     const inspection = await inspectOwnerOnlyFilePermissions(this.options.authFilePath, {
       platform: activePlatform,
     })
-    if (inspection.status === 'loose') {
+    if (inspection.status !== 'loose') return
+
+    this.options.onPermissionWarning?.(
+      `WebUI auth file "${this.options.authFilePath}" has overly permissive permissions (${inspection.detail}); tightening to owner-only`,
+    )
+    await tightenOwnerOnlyFilePermissions(this.options.authFilePath, { platform: activePlatform })
+    const verified = await inspectOwnerOnlyFilePermissions(this.options.authFilePath, {
+      platform: activePlatform,
+    })
+    if (verified.status === 'loose') {
       this.options.onPermissionWarning?.(
-        `WebUI auth file "${this.options.authFilePath}" has overly permissive permissions (${inspection.detail}); tightening to owner-only`,
+        `WebUI auth file "${this.options.authFilePath}" remained overly permissive after tightening (${verified.detail}); manual ACL remediation required`,
       )
-      await tightenOwnerOnlyFilePermissions(this.options.authFilePath, { platform: activePlatform })
     }
   }
 

@@ -166,7 +166,6 @@ const ConfigPatchEditsInputSchema = z
     expectedRev: z.number().int().min(1),
     summary: z.string().min(MIN_NON_EMPTY_LENGTH),
     edits: z.array(JsoncPatchOpSchema).min(MIN_NON_EMPTY_LENGTH),
-    dryRun: z.boolean().optional(),
     allowThreeWayMerge: z.boolean().optional(),
   })
   .strict()
@@ -176,7 +175,6 @@ const ConfigPatchRawJsoncInputSchema = z
     expectedRev: z.number().int().min(1),
     summary: z.string().min(MIN_NON_EMPTY_LENGTH),
     rawJsonc: z.string().min(MIN_NON_EMPTY_LENGTH),
-    dryRun: z.boolean().optional(),
     allowThreeWayMerge: z.boolean().optional(),
   })
   .strict()
@@ -376,6 +374,9 @@ const FiltersDeleteChannelRuleInputSchema = z
     pluginId: z.string().min(MIN_NON_EMPTY_LENGTH),
   })
   .strict()
+  .superRefine((value, issueCtx) => {
+    addScopedTargetValidationIssue(value, issueCtx)
+  })
 
 const FiltersDeleteChannelRuleOutputSchema = z
   .object({
@@ -924,6 +925,7 @@ async function applyRawJsoncPatch(
   deps: BuiltinRpcRegistrationDeps,
   input: z.infer<typeof ConfigPatchRawJsoncInputSchema>,
   actor: string,
+  isDryRun: boolean,
 ): Promise<z.infer<typeof ConfigPatchOutputSchema>> {
   const previousSnapshot = deps.ctx.config.getSnapshot()
   if (input.expectedRev !== previousSnapshot.rev) {
@@ -956,7 +958,7 @@ async function applyRawJsoncPatch(
       rawJsonc: effectiveRawJsonc,
       actor,
       summary: input.summary,
-      dryRun: input.dryRun,
+      dryRun: isDryRun,
     })
     return {
       ...outcome,
@@ -967,7 +969,7 @@ async function applyRawJsoncPatch(
   }
 
   const diff = validateAndDiffRawJsonc(deps, effectiveRawJsonc, filePath, previousSnapshot.data)
-  if (input.dryRun === true) {
+  if (isDryRun) {
     return {
       rev: previousSnapshot.rev + 1,
       snapshotHash: computeContentHash(effectiveRawJsonc),
@@ -989,7 +991,7 @@ async function applyRawJsoncPatch(
     actor,
     summary: input.summary,
     edits,
-    dryRun: input.dryRun,
+    dryRun: false,
     allowThreeWayMerge: input.allowThreeWayMerge,
   })
   return {
@@ -1357,12 +1359,11 @@ async function executeConfigPatch(
   deps: BuiltinRpcRegistrationDeps,
   input: z.infer<typeof ConfigPatchInputSchema>,
   actor: string,
-  forceDryRun: boolean,
+  isDryRun: boolean,
 ): Promise<z.infer<typeof ConfigPatchOutputSchema>> {
-  const effectiveDryRun = forceDryRun ? true : input.dryRun
   try {
     if ('rawJsonc' in input) {
-      return await applyRawJsoncPatch(deps, { ...input, dryRun: effectiveDryRun }, actor)
+      return await applyRawJsoncPatch(deps, input, actor, isDryRun)
     }
     assertNoMaskedSecretEdits(input.edits, deps.ctx.config.getMaskedSnapshot().data)
     const outcome = await deps.ctx.config.patch({
@@ -1370,7 +1371,7 @@ async function executeConfigPatch(
       actor,
       summary: input.summary,
       edits: input.edits,
-      dryRun: effectiveDryRun,
+      dryRun: isDryRun,
       allowThreeWayMerge: input.allowThreeWayMerge,
     })
     return {

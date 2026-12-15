@@ -265,8 +265,32 @@ class MockAgentService extends Service {
   async getThread(sessionId: string) {
     if (sessionId !== 'ses_console_01') return null
     return {
-      session: { id: sessionId, status: 'idle' },
-      events: [{ seq: 1, type: 'user.message' }],
+      session: {
+        id: sessionId,
+        conversationKey: 'webui:console:01',
+        platform: 'webui',
+        botId: 'control-plane',
+        channelId: 'console',
+        threadId: null,
+        ownerUserId: 'usr_owner',
+        modelId: 'mock/test',
+        status: 'idle',
+        lastSeq: 1,
+        createdAt: 1000,
+        updatedAt: 1000,
+      },
+      events: [
+        {
+          sessionId,
+          seq: 1,
+          turnId: 'trn_console_01',
+          stepId: null,
+          type: 'user.message',
+          surface: 'conversation',
+          payload: { text: 'Hello' },
+          createdAt: 1000,
+        },
+      ],
       nextCursor: null,
     }
   }
@@ -475,7 +499,7 @@ describe('Control Plane Zero-DB Resilience, L1 Reload Stability & Optional Probe
     ).toBe(KernelErrorCode.SERVICE_UNAVAILABLE)
     expect((tablesRes.json.error as { readonly retryable: boolean }).retryable).toBe(true)
 
-    const sessionsRes = await callRpc(baseUrl, cookiePair, 'explorer/sessions')
+    const sessionsRes = await callRpc(baseUrl, cookiePair, 'agent/listSessions')
     expect(sessionsRes.status).toBe(503)
 
     // Diagnostics logs & plugins work with zero DB.
@@ -633,8 +657,8 @@ describe('Control Plane Zero-DB Resilience, L1 Reload Stability & Optional Probe
     await Promise.all(configPatchPromises)
     expect(closeCounts).toEqual([0, 0, 0])
 
-    // Post-reload explorer.sessions reads the newly mounted DB cleanly.
-    const postReloadSessions = await callRpc(baseUrl, cookiePair, 'explorer/sessions')
+    // Post-reload agent/listSessions reads the newly mounted DB cleanly.
+    const postReloadSessions = await callRpc(baseUrl, cookiePair, 'agent/listSessions')
     expect(postReloadSessions.status).toBe(200)
     const sessionItems = (
       postReloadSessions.json.result as { readonly items: readonly { readonly id: string }[] }

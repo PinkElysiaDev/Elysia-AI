@@ -582,7 +582,7 @@ describe('ControlPlane WS & RPC resilience (E2E-03: draft preservation, zero rel
         rpcKey: TKey,
         input: BuiltinRpcContractMap[TKey]['input'],
       ): Promise<BuiltinRpcContractMap[TKey]['output']> {
-        if (rpcKey === 'explorer/sessions') {
+        if (rpcKey === 'agent/listSessions') {
           return { items: [], nextCursor: null } as BuiltinRpcContractMap[TKey]['output']
         }
         if (rpcKey === 'approvals/list') {

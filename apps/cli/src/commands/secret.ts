@@ -347,7 +347,13 @@ export async function runSecretSetCommand(
   }
 
   try {
-    const store = new SecretStore({ filePath: secretsPath, platform: options.platform })
+    const store = new SecretStore({
+      filePath: secretsPath,
+      platform: options.platform,
+      onPermissionWarning: (message) => {
+        writeStderr(`[security] ${message}`)
+      },
+    })
     await store.load()
     await store.set(options.key, valueOutcome.value)
   } catch (error: unknown) {
@@ -595,7 +601,13 @@ async function loadConfigAndStoreForMigration(
     writeStderr(formatValidationIssues(parsed.issues))
     return null
   }
-  const store = new SecretStore({ filePath: secretsPath, platform })
+  const store = new SecretStore({
+    filePath: secretsPath,
+    platform,
+    onPermissionWarning: (message) => {
+      writeStderr(`[security] ${message}`)
+    },
+  })
   try {
     await store.load()
   } catch (error: unknown) {

@@ -1086,7 +1086,7 @@ describe('ChatPage approval countdown and action button feedback', () => {
       onCall: async <TKey extends BuiltinRpcKey>(
         rpcKey: TKey,
       ): Promise<BuiltinRpcContractMap[TKey]['output']> => {
-        if (rpcKey === 'explorer/sessions') {
+        if (rpcKey === 'agent/listSessions') {
           return {
             items: [
               {

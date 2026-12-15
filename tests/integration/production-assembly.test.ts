@@ -54,7 +54,6 @@ import {
   WebuiRole,
 } from '@elysia-ai/webui'
 import type {
-  AgentGetEventsOutput,
   AgentGetThreadOutput,
   FiltersSaveChannelRuleOutput,
 } from '@elysia-ai/webui/contracts'
@@ -523,11 +522,11 @@ async function assertDualEndRedactedApproval(
   expect(JSON.stringify(listResult.items[0])).not.toContain(secret)
   expect(String(listResult.items[0]?.normalizedArgs.memo ?? '')).toContain(VALUE_REDACTED_MARKER)
 
-  const webuiEvents = expectRpcOk(
-    await callWebuiRpc<AgentGetEventsOutput>(worker, 'agent/getEvents', { sessionId }),
-    'agent/getEvents',
+  const webuiThread = expectRpcOk(
+    await callWebuiRpc<AgentGetThreadOutput>(worker, 'agent/getThread', { sessionId }),
+    'agent/getThread',
   )
-  expect(JSON.stringify(webuiEvents.items)).not.toContain(secret)
+  expect(JSON.stringify(webuiThread.events)).not.toContain(secret)
 }
 
 async function assertApprovalConflict409(

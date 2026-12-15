@@ -60,7 +60,6 @@ const PENDING_APPROVAL_STATUS = 'pending'
 const APPROVED_APPROVAL_STATUS = 'approved'
 const REJECTED_APPROVAL_STATUS = 'rejected'
 const ALREADY_RESOLVED_OUTCOME_STATUS = 'already_resolved_or_expired'
-const APPROVAL_CONFLICT_ERROR_CODE = 'APPROVAL_CONFLICT'
 
 const ApprovalsListInputSchema = z
   .object({
@@ -107,10 +106,24 @@ const AgentSubmitMessageOutputSchema = z
   })
   .strict()
 
+const AgentEventItemOutputSchema = z
+  .object({
+    sessionId: z.string(),
+    seq: z.number().int().min(0),
+    turnId: z.string(),
+    stepId: z.string().nullable(),
+    type: z.string(),
+    surface: z.string(),
+    payload: z.record(z.string(), z.unknown()),
+    createdAt: z.number(),
+  })
+  .strict()
+
 const AgentGetThreadInputSchema = z
   .object({
     sessionId: z.string().min(MIN_NON_EMPTY_LENGTH),
     afterSeq: z.number().int().min(0).optional(),
+    cursor: z.string().min(MIN_NON_EMPTY_LENGTH).optional(),
     limit: z
       .number()
       .int()
@@ -122,8 +135,8 @@ const AgentGetThreadInputSchema = z
 
 const AgentGetThreadOutputSchema = z
   .object({
-    session: z.record(z.string(), z.unknown()),
-    events: z.array(z.record(z.string(), z.unknown())),
+    session: AgentSessionSummaryOutputSchema,
+    events: z.array(AgentEventItemOutputSchema),
     nextCursor: z.string().nullable(),
   })
   .strict()
@@ -146,40 +159,6 @@ const AgentListSessionsInputSchema = z
 const AgentListSessionsOutputSchema = z
   .object({
     items: z.array(AgentSessionSummaryOutputSchema),
-    nextCursor: z.string().nullable(),
-  })
-  .strict()
-
-const AgentGetEventsInputSchema = z
-  .object({
-    sessionId: z.string().min(MIN_NON_EMPTY_LENGTH),
-    afterSeq: z.number().int().min(0).optional(),
-    cursor: z.string().min(MIN_NON_EMPTY_LENGTH).optional(),
-    limit: z
-      .number()
-      .int()
-      .min(1)
-      .max(MAX_THREAD_EVENTS_LIMIT)
-      .default(DEFAULT_THREAD_EVENTS_LIMIT),
-  })
-  .strict()
-
-const AgentEventItemOutputSchema = z
-  .object({
-    sessionId: z.string(),
-    seq: z.number().int().min(0),
-    turnId: z.string(),
-    stepId: z.string().nullable(),
-    type: z.string(),
-    surface: z.string(),
-    payload: z.record(z.string(), z.unknown()),
-    createdAt: z.number(),
-  })
-  .strict()
-
-const AgentGetEventsOutputSchema = z
-  .object({
-    items: z.array(AgentEventItemOutputSchema),
     nextCursor: z.string().nullable(),
   })
   .strict()
@@ -360,23 +339,6 @@ interface OptionalAgentServiceLike {
     readonly editedArgs?: Readonly<Record<string, unknown>>
     readonly source?: 'webui'
   }): Promise<OptionalResolveApprovalResultLike>
-  listSessions?(query?: {
-    readonly cursor?: string
-    readonly limit?: number
-    readonly status?: string
-    readonly platform?: string
-    readonly channelId?: string
-  }): Promise<{
-    readonly items: readonly ControlPlaneAgentSessionSummary[]
-    readonly nextCursor: string | null
-  }>
-  listEvents?(
-    sessionId: string,
-    query?: { readonly afterSeq?: number; readonly cursor?: string; readonly limit?: number },
-  ): Promise<{
-    readonly items: readonly ControlPlaneAgentEventItem[]
-    readonly nextCursor: string | null
-  }>
   cancelTurn?(turnId: string, reason?: string): Promise<boolean>
   cancelSession?(sessionId: string, reason?: string): Promise<boolean>
   readonly memory?: OptionalMemoryServiceLike
@@ -402,10 +364,10 @@ interface OptionalAgentServiceLike {
   }): Promise<{ readonly turnId: string; readonly sessionId: string; readonly queued: boolean }>
   getThread(
     sessionId: string,
-    query?: { readonly afterSeq?: number; readonly limit?: number },
+    query?: { readonly afterSeq?: number; readonly cursor?: string; readonly limit?: number },
   ): Promise<{
     readonly session: Readonly<Record<string, unknown>>
-    readonly events: readonly Readonly<Record<string, unknown>>[]
+    readonly events: readonly ControlPlaneAgentEventItem[]
     readonly nextCursor: string | null
   } | null>
 }
@@ -438,6 +400,10 @@ function parseJsonRecord(rawJson: unknown): Readonly<Record<string, unknown>> {
 }
 
 function mapApprovalDbRow(row: Readonly<Record<string, unknown>>): ControlPlaneApprovalItem {
+  const justification =
+    typeof row.justification === 'string' && row.justification.length > 0
+      ? row.justification
+      : undefined
   return {
     id: String(row.id ?? ''),
     sessionId: String(row.session_id ?? ''),
@@ -448,6 +414,7 @@ function mapApprovalDbRow(row: Readonly<Record<string, unknown>>): ControlPlaneA
     riskLevel: String(row.risk_level ?? 'high'),
     requestedByUserId:
       typeof row.requested_by_user_id === 'string' ? row.requested_by_user_id : null,
+    ...(justification !== undefined ? { justification } : {}),
     status: String(row.status ?? PENDING_APPROVAL_STATUS),
     resolvedByUserId: typeof row.resolved_by_user_id === 'string' ? row.resolved_by_user_id : null,
     expiresAt: typeof row.expires_at === 'number' ? row.expires_at : 0,
@@ -547,7 +514,7 @@ function createApprovalConflictError(
       ? `Approval "${approvalId}" is already resolved or expired (finalStatus: ${finalStatus})`
       : `Approval "${approvalId}" was not found, already resolved, or expired`
   return new ElysiaError({
-    code: APPROVAL_CONFLICT_ERROR_CODE,
+    code: WebuiErrorCode.APPROVAL_CONFLICT,
     domain: ErrorDomain.WEBUI,
     message,
     httpStatus: WebuiHttpStatus.CONFLICT,
@@ -723,11 +690,55 @@ function registerAgentSubmitMessageRpc(deps: BuiltinRpcRegistrationDeps): Dispos
   })
 }
 
+function mapAgentSessionSummaryFromRecord(
+  session: Readonly<Record<string, unknown>>,
+): ControlPlaneAgentSessionSummary {
+  return {
+    id: String(session.id ?? ''),
+    conversationKey: String(session.conversationKey ?? session.conversation_key ?? ''),
+    platform: String(session.platform ?? ''),
+    botId: String(session.botId ?? session.bot_id ?? ''),
+    channelId: String(session.channelId ?? session.channel_id ?? ''),
+    threadId:
+      typeof session.threadId === 'string'
+        ? session.threadId
+        : typeof session.thread_id === 'string'
+          ? session.thread_id
+          : null,
+    ownerUserId:
+      typeof session.ownerUserId === 'string'
+        ? session.ownerUserId
+        : typeof session.owner_user_id === 'string'
+          ? session.owner_user_id
+          : null,
+    modelId: String(session.modelId ?? session.model_id ?? ''),
+    status: String(session.status ?? 'idle'),
+    lastSeq:
+      typeof session.lastSeq === 'number'
+        ? session.lastSeq
+        : typeof session.last_seq === 'number'
+          ? session.last_seq
+          : 0,
+    createdAt:
+      typeof session.createdAt === 'number'
+        ? session.createdAt
+        : typeof session.created_at === 'number'
+          ? session.created_at
+          : 0,
+    updatedAt:
+      typeof session.updatedAt === 'number'
+        ? session.updatedAt
+        : typeof session.updated_at === 'number'
+          ? session.updated_at
+          : 0,
+  }
+}
+
 function registerAgentGetThreadRpc(deps: BuiltinRpcRegistrationDeps): Disposable {
   return deps.registerRpc({
     namespace: 'agent',
     method: 'getThread',
-    summary: 'Load a read-only Agent session event thread via optional ctx.agent probe',
+    summary: 'Load a read-only Agent session thread with cursor-paginated redacted events',
     access: RpcAccessLevel.OBSERVER,
     requiresServices: ['agent'],
     input: AgentGetThreadInputSchema,
@@ -735,23 +746,21 @@ function registerAgentGetThreadRpc(deps: BuiltinRpcRegistrationDeps): Disposable
     handler: async (input) => {
       const agent = requireOptionalService<OptionalAgentServiceLike>(deps.ctx, 'agent')
       const thread = await agent.getThread(input.sessionId, {
-        afterSeq: input.afterSeq,
+        ...(input.afterSeq !== undefined ? { afterSeq: input.afterSeq } : {}),
+        ...(input.cursor !== undefined ? { cursor: input.cursor } : {}),
         limit: input.limit,
       })
       if (thread === null) {
         throw createWebuiError({
-          code: WebuiErrorCode.RPC_METHOD_NOT_FOUND,
+          code: WebuiErrorCode.NOT_FOUND,
           message: `Agent session "${input.sessionId}" not found`,
           httpStatus: WebuiHttpStatus.NOT_FOUND,
           details: { sessionId: input.sessionId },
         })
       }
       return {
-        session: { ...thread.session },
-        events: thread.events.map((eventRecord) => {
-          const redacted = deps.redactor.redactValue(eventRecord)
-          return isPlainRecord(redacted) ? { ...redacted } : {}
-        }),
+        session: mapAgentSessionSummaryFromRecord(thread.session),
+        events: thread.events.map((eventRecord) => redactAgentEventRecord(eventRecord, deps.redactor)),
         nextCursor: thread.nextCursor,
       }
     },
@@ -799,21 +808,13 @@ function registerAgentListSessionsRpc(deps: BuiltinRpcRegistrationDeps): Disposa
   return deps.registerRpc({
     namespace: 'agent',
     method: 'listSessions',
-    summary: 'List persisted Agent sessions with cursor pagination via optional ctx.db/ctx.agent',
+    summary: 'List persisted Agent sessions with cursor pagination via optional ctx.db',
     access: RpcAccessLevel.OBSERVER,
     requiresServices: ['db'],
     input: AgentListSessionsInputSchema,
     output: AgentListSessionsOutputSchema,
     handler: async (input) => {
-      const agent = probeOptionalService<OptionalAgentServiceLike>(deps.ctx, 'agent')
-      if (typeof agent?.listSessions === 'function') {
-        const page = await agent.listSessions(input)
-        return { items: [...page.items], nextCursor: page.nextCursor }
-      }
-      const optionalDb = probeOptionalService<OptionalDbForApprovalsLike>(deps.ctx, 'db')
-      if (optionalDb === undefined) {
-        throw createServiceUnavailableError(agent === undefined ? 'agent' : 'db')
-      }
+      const optionalDb = requireOptionalService<OptionalDbForApprovalsLike>(deps.ctx, 'db')
       return runWithDbUnavailableTranslation(async () => {
         const offset = parseOffsetCursor(input.cursor)
         let builder = optionalDb.kysely.selectFrom('agent_sessions').selectAll()
@@ -834,33 +835,6 @@ function registerAgentListSessionsRpc(deps: BuiltinRpcRegistrationDeps): Disposa
           nextCursor: hasMore ? String(offset + pageRows.length) : null,
         }
       }, 'Agent session listing unavailable')
-    },
-  })
-}
-
-function registerAgentGetEventsRpc(deps: BuiltinRpcRegistrationDeps): Disposable {
-  return deps.registerRpc({
-    namespace: 'agent',
-    method: 'getEvents',
-    summary: 'Paginate secret-redacted Agent session events via optional ctx.agent probe',
-    access: RpcAccessLevel.OBSERVER,
-    requiresServices: ['agent'],
-    input: AgentGetEventsInputSchema,
-    output: AgentGetEventsOutputSchema,
-    handler: async (input) => {
-      const agent = requireOptionalService<OptionalAgentServiceLike>(deps.ctx, 'agent')
-      if (typeof agent.listEvents !== 'function') {
-        throw createServiceUnavailableError('agent', 'Agent event pagination is not active')
-      }
-      const page = await agent.listEvents(input.sessionId, {
-        ...(input.afterSeq !== undefined ? { afterSeq: input.afterSeq } : {}),
-        ...(input.cursor !== undefined ? { cursor: input.cursor } : {}),
-        limit: input.limit,
-      })
-      return {
-        items: page.items.map((event) => redactAgentEventRecord(event, deps.redactor)),
-        nextCursor: page.nextCursor,
-      }
     },
   })
 }
@@ -963,7 +937,7 @@ async function resolveMemoryUpsertPayload(
     existing = await memoryService.get(input.id)
     if (existing === null) {
       throw createWebuiError({
-        code: WebuiErrorCode.RPC_METHOD_NOT_FOUND,
+        code: WebuiErrorCode.NOT_FOUND,
         message: `Agent memory "${input.id}" not found`,
         httpStatus: WebuiHttpStatus.NOT_FOUND,
         details: { memoryId: input.id },
@@ -1055,7 +1029,6 @@ export function registerApprovalsRpcRoutes(
     registerApprovalsListRpc(deps),
     registerApprovalsResolveRpc(deps),
     registerAgentListSessionsRpc(deps),
-    registerAgentGetEventsRpc(deps),
     registerAgentCancelTurnRpc(deps),
     registerAgentCancelSessionRpc(deps),
     ...registerAgentMemoryRpcs(deps),

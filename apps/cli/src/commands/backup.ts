@@ -182,7 +182,12 @@ async function loadAndResolveBackupConfig(
     return null
   }
 
-  const store = new SecretStore({ filePath: secretsPath })
+  const store = new SecretStore({
+    filePath: secretsPath,
+    onPermissionWarning: (message) => {
+      writeStderr(`[security] ${message}`)
+    },
+  })
   await store.load().catch(() => undefined)
   const resolved = resolveConfigSecrets(parsed.config, {
     getSecret: (key) => store.get(key),
