@@ -49,7 +49,6 @@ import {
   CommandServiceImpl,
   FilterServiceImpl,
   I18nServiceImpl,
-  IDENTITY_REBIND_FAILURE_PLUGIN_ID,
   IdentityServiceImpl,
   PermissionServiceImpl,
   RuntimeServiceImpl,
@@ -946,14 +945,14 @@ function checkPendingIdentityRebinds(
     const connection = createSqliteConnection({ filename, isReadonly: true })
     try {
       const tableExists = connection.raw
-        .prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'scheduled_jobs'")
+        .prepare(
+          "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'identity_rebind_failures'",
+        )
         .get()
       if (!tableExists) return null
       const row = connection.raw
-        .prepare(
-          "SELECT COUNT(*) AS cnt FROM scheduled_jobs WHERE plugin_id = ? AND status = 'failed'",
-        )
-        .get(IDENTITY_REBIND_FAILURE_PLUGIN_ID) as { readonly cnt?: number } | undefined
+        .prepare("SELECT COUNT(*) AS cnt FROM identity_rebind_failures WHERE status = 'pending'")
+        .get() as { readonly cnt?: number } | undefined
       const count = Number(row?.cnt ?? 0)
       if (count === 0) return null
       return {
@@ -962,7 +961,7 @@ function checkPendingIdentityRebinds(
         severity: DoctorSeverity.WARN,
         detail: `检测到 ${String(count)} 条未收敛的身份合并重绑失败记录`,
         suggestion:
-          '请执行 `elysia identity rebind-failures --retry` 或通过 WebUI 触发幂等重放修复。',
+          '涉及插件监听（如 plugin-memory / adapter-bililive）的记录请通过运行中守护进程的 WebUI Owner RPC `identity/retryRebindFailures` 触发重放；核心内置监听也可执行 `elysia identity rebind-failures --retry`。',
       }
     } finally {
       void connection.close()
@@ -985,7 +984,7 @@ async function checkToolCapabilities(
         id: CHECK_ID_CAPABILITIES,
         title: CAPABILITIES_CHECK_TITLE,
         severity: DoctorSeverity.PASS,
-        detail: '所有已注册工具声明的 requiredCapabilities 均已在权限目录登记',
+        detail: '所有核心内置工具声明的 requiredCapabilities 均已在权限目录登记（离线诊断不含外部动态插件）',
       }
     }
     const summary = findings

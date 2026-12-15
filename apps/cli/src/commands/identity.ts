@@ -1,10 +1,19 @@
 import fs from 'node:fs/promises'
 import path from 'node:path'
 import { AgentService, LlmService, SandboxMode } from '@elysia-ai/agent'
-import { DatabaseService } from '@elysia-ai/database'
+import {
+  createSqliteConnection,
+  DatabaseService,
+  DbDialect,
+  IdentityRebindFailureStatus,
+  resolveConfiguredDialect,
+  resolveSqliteFilename,
+  SQLITE_MEMORY_PATH,
+} from '@elysia-ai/database'
 import {
   asUserId,
   createKernel,
+  type ElysiaRootConfig,
   LogLevel,
   RootChildGroup,
   resolveConfigSecrets,
@@ -18,6 +27,8 @@ import {
   IdentityServiceImpl,
   PermissionServiceImpl,
   type PersistedIdentityRebindFailure,
+  parsePersistedRebindFailureRow,
+  type RawIdentityRebindFailureRow,
   type RetryPendingRebindsResult,
 } from '@elysia-ai/runtime'
 import {
@@ -42,7 +53,7 @@ export interface IdentityRebindCommandOptions extends CliOutputOptions {
   readonly env?: Readonly<Record<string, string | undefined>>
   /** When `true`, retry persisted pending rebind failure records. */
   readonly shouldRetry?: boolean
-  /** Optional single persisted failure record ID to retry. */
+  /** Optional single persisted failure record ID to retry (requires `shouldRetry`). */
   readonly failureId?: string
   /** Optional explicit source user ID for direct idempotent pair replay. */
   readonly fromUserId?: string
@@ -57,6 +68,32 @@ export interface IdentityRebindCommandResult {
   readonly exitCode: ExitCode
   readonly pendingFailures: readonly PersistedIdentityRebindFailure[]
   readonly retryResult?: RetryPendingRebindsResult
+}
+
+function assertValidIdentityRebindOptionCombination(options: {
+  readonly shouldRetry: boolean
+  readonly failureId: string | undefined
+  readonly fromUserId: string | undefined
+  readonly toUserId: string | undefined
+}): void {
+  const hasFrom = options.fromUserId !== undefined
+  const hasTo = options.toUserId !== undefined
+  if (hasFrom !== hasTo) {
+    throw createCliUsageError('--from 与 --to 必须成对提供')
+  }
+  const hasDirectPair = hasFrom && hasTo
+  if (hasDirectPair && (options.shouldRetry || options.failureId !== undefined)) {
+    throw createCliUsageError('--from/--to 与 --retry/--id 互斥，请仅指定一种修复模式')
+  }
+  if (options.failureId !== undefined && !options.shouldRetry) {
+    throw createCliUsageError('--id 必须与 --retry 搭配使用')
+  }
+  if (options.failureId !== undefined && options.failureId.trim().length === 0) {
+    throw createCliUsageError('--id 不能为空')
+  }
+  if (hasDirectPair && (options.fromUserId?.trim().length === 0 || options.toUserId?.trim().length === 0)) {
+    throw createCliUsageError('--from 与 --to 不能为空')
+  }
 }
 
 /**
@@ -112,10 +149,7 @@ export function parseIdentityRebindArgs(
     }
   }
 
-  if ((fromUserId !== undefined) !== (toUserId !== undefined)) {
-    throw createCliUsageError('--from 与 --to 必须成对提供')
-  }
-
+  assertValidIdentityRebindOptionCombination({ shouldRetry, failureId, fromUserId, toUserId })
   return { configPath, secretsPath, shouldRetry, failureId, fromUserId, toUserId, isJsonOutput }
 }
 
@@ -124,13 +158,19 @@ async function loadResolvedConfigForCli(
   rootDir: string,
   secretsPath: string,
   env: Readonly<Record<string, string | undefined>>,
-) {
+  writeStderr: (line: string) => void,
+): Promise<{ readonly config: ElysiaRootConfig; readonly rootDir: string }> {
   const raw = await fs.readFile(configPath, 'utf8')
   const validated = validateConfigDocument(raw, { filePath: configPath })
   if (!validated.ok || validated.config === undefined) {
     throw new Error(`配置文件校验失败：${configPath}`)
   }
-  const secretStore = new SecretStore({ filePath: secretsPath })
+  const secretStore = new SecretStore({
+    filePath: secretsPath,
+    onPermissionWarning: (message) => {
+      writeStderr(`[security] ${message}`)
+    },
+  })
   await secretStore.load().catch(() => undefined)
   const resolved = resolveConfigSecrets(validated.config, {
     getSecret: (key) => secretStore.get(key),
@@ -145,8 +185,67 @@ async function loadResolvedConfigForCli(
   return { config: resolved.resolvedConfig, rootDir }
 }
 
+async function listPendingRebindFailuresReadonlySqlite(
+  config: ElysiaRootConfig,
+  rootDir: string,
+): Promise<readonly PersistedIdentityRebindFailure[] | null> {
+  const dialect = resolveConfiguredDialect(config.database.url, config.database.dialect)
+  if (dialect !== DbDialect.SQLITE) return null
+  const filename = resolveSqliteFilename(config.database.url, rootDir)
+  if (filename === SQLITE_MEMORY_PATH) return Object.freeze([])
+
+  const connection = createSqliteConnection({ filename, isReadonly: true })
+  try {
+    const tableExists = connection.raw
+      .prepare(
+        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'identity_rebind_failures'",
+      )
+      .get()
+    if (!tableExists) return Object.freeze([])
+    const rows = connection.raw
+      .prepare(
+        'SELECT id, listener_name, from_platform, to_platform, merged_pairs_json, last_error, retry_count, created_at, updated_at ' +
+          'FROM identity_rebind_failures WHERE status = ? ORDER BY created_at ASC',
+      )
+      .all(IdentityRebindFailureStatus.PENDING) as readonly RawIdentityRebindFailureRow[]
+    return Object.freeze(rows.map(parsePersistedRebindFailureRow))
+  } finally {
+    await connection.close()
+  }
+}
+
+function formatPendingListHumanOutput(
+  pendingFailures: readonly PersistedIdentityRebindFailure[],
+): string {
+  if (pendingFailures.length === 0) {
+    return '当前没有未收敛的身份合并重绑失败记录。'
+  }
+  return [
+    `发现 ${String(pendingFailures.length)} 条未收敛的身份合并重绑失败记录：`,
+    ...pendingFailures.map(
+      (item) =>
+        `- ${item.id} [${item.listenerName}] pairs=${String(item.mergedPairs.length)} retries=${String(item.retryCount)} err=${item.errorMessage}`,
+    ),
+    '提示：若失败监听属于外部插件（如 plugin-memory / adapter-bililive），请通过运行中守护进程的 WebUI Owner RPC `identity/retryRebindFailures` 触发重放；核心内置监听可执行 `elysia identity rebind-failures --retry`。',
+  ].join('\n')
+}
+
+function formatRetryHumanOutput(retryResult: RetryPendingRebindsResult): string {
+  const lines = [
+    `身份合并重绑重试完成：尝试 ${String(retryResult.attemptedCount)} 条，成功收敛 ${String(retryResult.resolvedIds.length)} 条，因监听未加载而保留待处理 ${String(retryResult.skippedMissingListenerIds.length)} 条，仍失败 ${String(retryResult.remainingFailures.length)} 条`,
+  ]
+  if (retryResult.skippedMissingListenerIds.length > 0) {
+    lines.push(
+      '注意：离线 CLI 仅装配核心服务监听，未加载的外部插件监听已按 Fail-Closed 策略保留为 pending；请通过运行中守护进程的 WebUI Owner RPC `identity/retryRebindFailures` 执行重放。',
+    )
+  }
+  return lines.join('\n')
+}
+
 /**
- * List or idempotently retry persisted identity merge rebind failures (`R4-N12`).
+ * List or idempotently retry persisted identity merge rebind failures (`R4-N12` / `R6-N2` / `R6-N5`).
+ *
+ * Read-only list mode inspects SQLite directly without booting `AgentService` or `LlmService`.
  *
  * @param options - CLI options controlling config location, retry mode, and output format.
  * @returns Exit code and structured pending/retry report.
@@ -163,91 +262,109 @@ export async function runIdentityRebindCommand(
     : resolveDefaultSecretsPath(rootDir)
   const { writeStdout, writeStderr } = resolveCliOutputWriters(options)
 
-  const kernel = createKernel({
-    rootDir,
-    logLevel: LogLevel.ERROR,
-    logDestination: { write(): void {} },
-  })
-
   try {
-    const { config } = await loadResolvedConfigForCli(configPath, rootDir, secretsPath, env)
-    kernel.root.provide('config', {
-      getSnapshot: () => Object.freeze({ revision: 1, data: config, hash: 'cli-identity-rebind' }),
-    } as never)
-    await kernel.mountRootChild(RootChildGroup.DATABASE, DatabaseService, { baseDir: rootDir })
-    await kernel.mountRootChild(RootChildGroup.BUSINESS, IdentityServiceImpl)
-    await kernel.mountRootChild(RootChildGroup.BUSINESS, PermissionServiceImpl)
-    await kernel.mountRootChild(RootChildGroup.BUSINESS, LlmService)
-    await kernel.mountRootChild(RootChildGroup.BUSINESS, AgentService, {
-      workspaceRoot: rootDir,
-      sandboxMode: SandboxMode.OFF,
+    assertValidIdentityRebindOptionCombination({
+      shouldRetry: options.shouldRetry === true,
+      failureId: options.failureId,
+      fromUserId: options.fromUserId,
+      toUserId: options.toUserId,
     })
 
-    const identity = kernel.root.get('identity', true) as IdentityService
-    if (options.fromUserId !== undefined && options.toUserId !== undefined) {
-      const outcome = await identity.rebindMergedUsers({
-        mergedPairs: [
-          {
-            fromUserId: asUserId(options.fromUserId),
-            toUserId: asUserId(options.toUserId),
-            platformUid: '',
-          },
-        ],
-      })
-      const pendingAfter = await identity.listPendingRebindFailures()
-      const exitCode = outcome.rebindFailures.length === 0 ? ExitCode.OK : ExitCode.FATAL_STARTUP
-      if (options.isJsonOutput) {
+    const { config } = await loadResolvedConfigForCli(
+      configPath,
+      rootDir,
+      secretsPath,
+      env,
+      writeStderr,
+    )
+
+    const isListOnly =
+      options.shouldRetry !== true &&
+      options.fromUserId === undefined &&
+      options.toUserId === undefined
+
+    if (isListOnly) {
+      const readonlySqliteList = await listPendingRebindFailuresReadonlySqlite(config, rootDir)
+      if (readonlySqliteList !== null) {
         writeStdout(
-          JSON.stringify({ directReplay: outcome, pendingFailures: pendingAfter }, null, 2),
+          options.isJsonOutput
+            ? JSON.stringify({ pendingFailures: readonlySqliteList }, null, 2)
+            : formatPendingListHumanOutput(readonlySqliteList),
         )
-      } else {
-        writeStdout(
-          outcome.rebindFailures.length === 0
-            ? `已成功幂等重绑 ${options.fromUserId} -> ${options.toUserId}`
-            : `重绑 ${options.fromUserId} -> ${options.toUserId} 仍有 ${String(outcome.rebindFailures.length)} 处监听失败`,
-        )
+        return { exitCode: ExitCode.OK, pendingFailures: readonlySqliteList }
       }
-      return { exitCode, pendingFailures: pendingAfter }
     }
 
-    if (options.shouldRetry) {
-      const retryResult = await identity.retryPendingRebinds(
-        options.failureId !== undefined ? { failureId: options.failureId } : undefined,
+    const kernel = createKernel({
+      rootDir,
+      logLevel: LogLevel.ERROR,
+      logDestination: { write(): void {} },
+    })
+    try {
+      kernel.root.provide('config', {
+        getSnapshot: () => Object.freeze({ rev: 1, data: config, hash: 'cli-identity-rebind' }),
+      } as never)
+      await kernel.mountRootChild(RootChildGroup.DATABASE, DatabaseService, { baseDir: rootDir })
+      await kernel.mountRootChild(RootChildGroup.BUSINESS, IdentityServiceImpl)
+      if (!isListOnly) {
+        await kernel.mountRootChild(RootChildGroup.BUSINESS, PermissionServiceImpl)
+        await kernel.mountRootChild(RootChildGroup.BUSINESS, LlmService)
+        await kernel.mountRootChild(RootChildGroup.BUSINESS, AgentService, {
+          workspaceRoot: rootDir,
+          sandboxMode: SandboxMode.OFF,
+        })
+      }
+
+      const identity = kernel.root.get('identity', true) as IdentityService
+      if (options.fromUserId !== undefined && options.toUserId !== undefined) {
+        const outcome = await identity.rebindMergedUsers({
+          mergedPairs: [
+            {
+              fromUserId: asUserId(options.fromUserId),
+              toUserId: asUserId(options.toUserId),
+              platformUid: '',
+            },
+          ],
+        })
+        const pendingAfter = await identity.listPendingRebindFailures()
+        const exitCode = outcome.rebindFailures.length === 0 ? ExitCode.OK : ExitCode.FATAL_STARTUP
+        writeStdout(
+          options.isJsonOutput
+            ? JSON.stringify({ directReplay: outcome, pendingFailures: pendingAfter }, null, 2)
+            : outcome.rebindFailures.length === 0
+              ? `已成功幂等重绑 ${options.fromUserId} -> ${options.toUserId}`
+              : `重绑 ${options.fromUserId} -> ${options.toUserId} 仍有 ${String(outcome.rebindFailures.length)} 处监听失败`,
+        )
+        return { exitCode, pendingFailures: pendingAfter }
+      }
+
+      if (options.shouldRetry) {
+        const retryResult = await identity.retryPendingRebinds(
+          options.failureId !== undefined ? { failureId: options.failureId } : undefined,
+        )
+        const pendingAfter = await identity.listPendingRebindFailures()
+        const exitCode =
+          retryResult.remainingFailures.length === 0 ? ExitCode.OK : ExitCode.FATAL_STARTUP
+        writeStdout(
+          options.isJsonOutput
+            ? JSON.stringify({ retryResult, pendingFailures: pendingAfter }, null, 2)
+            : formatRetryHumanOutput(retryResult),
+        )
+        return { exitCode, pendingFailures: pendingAfter, retryResult }
+      }
+
+      const pendingFailures = await identity.listPendingRebindFailures()
+      writeStdout(
+        options.isJsonOutput
+          ? JSON.stringify({ pendingFailures }, null, 2)
+          : formatPendingListHumanOutput(pendingFailures),
       )
-      const pendingAfter = await identity.listPendingRebindFailures()
-      const exitCode =
-        retryResult.remainingFailures.length === 0 ? ExitCode.OK : ExitCode.FATAL_STARTUP
-      if (options.isJsonOutput) {
-        writeStdout(JSON.stringify({ retryResult, pendingFailures: pendingAfter }, null, 2))
-      } else {
-        writeStdout(
-          `身份合并重绑重试完成：尝试 ${String(retryResult.attemptedCount)} 条，成功收敛 ${String(retryResult.resolvedIds.length)} 条，仍失败 ${String(retryResult.remainingFailures.length)} 条`,
-        )
-      }
-      return { exitCode, pendingFailures: pendingAfter, retryResult }
+      return { exitCode: ExitCode.OK, pendingFailures }
+    } finally {
+      await kernel.shutdown({ reason: ShutdownReason.MANUAL, exitCode: ExitCode.OK })
     }
-
-    const pendingFailures = await identity.listPendingRebindFailures()
-    if (options.isJsonOutput) {
-      writeStdout(JSON.stringify({ pendingFailures }, null, 2))
-    } else if (pendingFailures.length === 0) {
-      writeStdout('当前没有未收敛的身份合并重绑失败记录。')
-    } else {
-      const lines = [
-        `发现 ${String(pendingFailures.length)} 条未收敛的身份合并重绑失败记录：`,
-        ...pendingFailures.map(
-          (item) =>
-            `- ${item.id} [${item.listenerName}] pairs=${String(item.mergedPairs.length)} retries=${String(item.retryCount)} err=${item.errorMessage}`,
-        ),
-        '可执行 `elysia identity rebind-failures --retry` 触发幂等重放修复。',
-      ]
-      writeStdout(lines.join('\n'))
-    }
-    return { exitCode: ExitCode.OK, pendingFailures }
   } catch (error: unknown) {
     writeStderr(`identity rebind-failures 执行失败：${formatCliError(error)}`)
     return { exitCode: ExitCode.FATAL_STARTUP, pendingFailures: Object.freeze([]) }
-  } finally {
-    await kernel.shutdown({ reason: ShutdownReason.MANUAL, exitCode: ExitCode.OK })
   }
 }

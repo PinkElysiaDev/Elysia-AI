@@ -1,6 +1,7 @@
 import { randomUUID } from 'node:crypto'
 import {
   CacheInvalidationEntity,
+  type DatabaseService,
   hasBitFlag,
   type PermissionPoliciesTable,
   PolicyEffect,
@@ -14,6 +15,7 @@ import {
   type Disposable,
   ElysiaError,
   ErrorDomain,
+  type IdentityUsersMergedEvent,
   type PermissionLevelConfig,
   type PermissionTierAlias,
   Service,
@@ -225,14 +227,29 @@ export interface PermissionService extends Service {
   revoke(policyId: string): Promise<boolean>
   /** Revoke every user-subject policy belonging to `userId` and invalidate cache. */
   revokeAllForUser(userId: string): Promise<number>
+  /**
+   * Rebind every user-subject policy owned by `fromUserId` to `toUserId` and invalidate cache.
+   *
+   * Optionally accepts an ambient database transaction executor (`trx`) so identity merge
+   * transactions remain atomic while honoring `permission_policies` single-writer ownership.
+   */
+  rebindUserPolicies(
+    fromUserId: string,
+    toUserId: string,
+    trx?: DatabaseService['kysely'],
+  ): Promise<number>
   /** Query `permission_policies` with optional subject/capability filters and cursor pagination. */
   listPolicies(query?: ListPoliciesQuery): Promise<PermissionPolicyPage>
   /** Return a readonly snapshot of the active L0 `runtime.permissionLevels` table. */
   listLevels(): readonly PermissionLevelDef[]
 }
 
-interface IdentityRemovalHook {
-  onUserRemoved(listener: (userId: string) => Awaitable<void>): Disposable
+interface IdentityLifecycleHooks {
+  onUserRemoved?(listener: (userId: string) => Awaitable<void>): Disposable
+  onUsersMerged?(
+    listener: (event: IdentityUsersMergedEvent) => Awaitable<void>,
+    listenerName?: string,
+  ): Disposable
 }
 
 interface CachedDecisionEntry {
@@ -521,6 +538,7 @@ export class PermissionServiceImpl extends Service implements PermissionService 
   private readonly customParentsResolver: ((capability: string) => readonly string[]) | undefined
   private policyVersion = 1
   private unsubscribeIdentityRemoval: Disposable | null = null
+  private unsubscribeIdentityMerge: Disposable | null = null
 
   /**
    * Construct a {@link PermissionServiceImpl} bound to the owning Cordis {@link Context}.
@@ -567,6 +585,8 @@ export class PermissionServiceImpl extends Service implements PermissionService 
         unsubService()
         this.unsubscribeIdentityRemoval?.()
         this.unsubscribeIdentityRemoval = null
+        this.unsubscribeIdentityMerge?.()
+        this.unsubscribeIdentityMerge = null
         this.decisionCache.clear()
         this.capabilities.clear()
       }
@@ -707,6 +727,36 @@ export class PermissionServiceImpl extends Service implements PermissionService 
       await this.publishPolicyInvalidation(userId)
     }
     return removedCount
+  }
+
+  /** @inheritdoc */
+  async rebindUserPolicies(
+    fromUserId: string,
+    toUserId: string,
+    trx?: DatabaseService['kysely'],
+  ): Promise<number> {
+    if (fromUserId === toUserId) return 0
+    const now = Date.now()
+    const runUpdate = async (executor: DatabaseService['kysely']) =>
+      executor
+        .updateTable('permission_policies')
+        .set({ subject_id: toUserId, updated_at: now })
+        .where('subject_type', '=', PolicySubjectType.USER)
+        .where('subject_id', '=', fromUserId)
+        .executeTakeFirst()
+
+    const updated =
+      trx !== undefined
+        ? await runUpdate(trx)
+        : await this.ctx.db.transaction(async (tx) => runUpdate(tx))
+    const reboundCount = Number(updated.numUpdatedRows)
+    if (reboundCount > 0) {
+      this.invalidateCache()
+      if (trx === undefined) {
+        await this.publishPolicyInvalidation(toUserId)
+      }
+    }
+    return reboundCount
   }
 
   /** @inheritdoc */
@@ -983,12 +1033,22 @@ export class PermissionServiceImpl extends Service implements PermissionService 
   }
 
   private tryAttachIdentityHook(): void {
-    const identity = this.ctx.get(IDENTITY_SERVICE_KEY, true) as IdentityRemovalHook | undefined
-    if (identity === undefined || typeof identity.onUserRemoved !== 'function') return
-    this.unsubscribeIdentityRemoval?.()
-    this.unsubscribeIdentityRemoval = identity.onUserRemoved(async (userId) => {
-      await this.revokeAllForUser(userId)
-    })
+    const identity = this.ctx.get(IDENTITY_SERVICE_KEY, true) as IdentityLifecycleHooks | undefined
+    if (identity === undefined) return
+    if (typeof identity.onUserRemoved === 'function') {
+      this.unsubscribeIdentityRemoval?.()
+      this.unsubscribeIdentityRemoval = identity.onUserRemoved(async (userId) => {
+        await this.revokeAllForUser(userId)
+      })
+    }
+    if (typeof identity.onUsersMerged === 'function') {
+      this.unsubscribeIdentityMerge?.()
+      this.unsubscribeIdentityMerge = identity.onUsersMerged(async (event) => {
+        for (const pair of event.mergedPairs) {
+          await this.rebindUserPolicies(pair.fromUserId, pair.toUserId)
+        }
+      }, PERMISSIONS_SERVICE_KEY)
+    }
   }
 
   private async publishPolicyInvalidation(key: string): Promise<void> {

@@ -6,6 +6,8 @@
 
 import type { DatabaseService } from './service.ts'
 
+export { sql } from 'kysely'
+
 export {
   buildPostgresPoolConfig,
   createPgInt8Parser,

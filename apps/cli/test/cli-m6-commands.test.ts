@@ -837,5 +837,110 @@ describe('elysia export-session Cursor Streaming & Full Secret Redaction', () =>
       readonly directReplay: { readonly rebindFailures: readonly unknown[] }
     }
     expect(parsedReplay.directReplay.rebindFailures).toEqual([])
+
+    // R6-N5: Enforce strict mutual exclusion on CLI flags.
+    const conflictCapture = createOutputCapture()
+    const conflictExit = await runCli(
+      [
+        'identity',
+        'rebind-failures',
+        '--config',
+        workspace.configPath,
+        '--retry',
+        '--from',
+        'usr_a',
+        '--to',
+        'usr_b',
+      ],
+      { cwd: workspace.deployDir, ...conflictCapture },
+    )
+    expect(conflictExit).toBe(ExitCode.FATAL_STARTUP)
+    expect(conflictCapture.stderr.join('\n')).toContain('互斥')
+
+    const orphanIdCapture = createOutputCapture()
+    const orphanIdExit = await runCli(
+      ['identity', 'rebind-failures', '--config', workspace.configPath, '--id', 'rebind:abc'],
+      { cwd: workspace.deployDir, ...orphanIdCapture },
+    )
+    expect(orphanIdExit).toBe(ExitCode.FATAL_STARTUP)
+    expect(orphanIdCapture.stderr.join('\n')).toContain('--retry')
+
+    // Seed an unresolved external-plugin rebind failure in identity_rebind_failures with an inline Bearer leak.
+    const conn = createSqliteConnection({ filename: workspace.dbPath })
+    try {
+      await conn.kysely
+        .insertInto('identity_rebind_failures')
+        .values({
+          id: 'rebind:plugin-mem-1',
+          listener_name: 'plugin-memory',
+          from_platform: 'bililive',
+          to_platform: 'bililive-open',
+          merged_pairs_json: JSON.stringify([
+            { fromUserId: 'usr_legacy_1', toUserId: 'usr_target_1', platformUid: 'open_1' },
+          ]),
+          pairs_fingerprint: 'fp-cli-test-1',
+          status: 'pending',
+          retry_count: 0,
+          last_error: 'transient failure with Bearer secretCliToken999888777',
+          created_at: 1_765_000_000_000,
+          updated_at: 1_765_000_000_000,
+          resolved_at: null,
+        })
+        .execute()
+    } finally {
+      await conn.close()
+    }
+
+    // Read-only list mode reads identity_rebind_failures directly and scrubs credentials.
+    const readonlyListCapture = createOutputCapture()
+    const readonlyListExit = await runCli(
+      ['identity', 'rebind-failures', '--config', workspace.configPath, '--json'],
+      { cwd: workspace.deployDir, ...readonlyListCapture },
+    )
+    expect(readonlyListExit).toBe(ExitCode.OK)
+    const listedAfterSeed = JSON.parse(readonlyListCapture.stdout.join('\n')) as {
+      readonly pendingFailures: readonly {
+        readonly id: string
+        readonly listenerName: string
+        readonly errorMessage: string
+      }[]
+    }
+    expect(listedAfterSeed.pendingFailures).toHaveLength(1)
+    expect(listedAfterSeed.pendingFailures[0]?.id).toBe('rebind:plugin-mem-1')
+    expect(listedAfterSeed.pendingFailures[0]?.errorMessage).not.toContain('secretCliToken999888777')
+    expect(listedAfterSeed.pendingFailures[0]?.errorMessage).toContain('Bearer ***')
+
+    // Offline CLI --retry fails closed when plugin-memory is not loaded (does NOT mark resolved!).
+    const retryMissingCapture = createOutputCapture()
+    const retryMissingExit = await runCli(
+      ['identity', 'rebind-failures', '--config', workspace.configPath, '--retry', '--json'],
+      { cwd: workspace.deployDir, ...retryMissingCapture },
+    )
+    expect(retryMissingExit).toBe(ExitCode.FATAL_STARTUP)
+    const parsedRetryMissing = JSON.parse(retryMissingCapture.stdout.join('\n')) as {
+      readonly retryResult: {
+        readonly resolvedIds: readonly string[]
+        readonly skippedMissingListenerIds: readonly string[]
+      }
+      readonly pendingFailures: readonly unknown[]
+    }
+    expect(parsedRetryMissing.retryResult.resolvedIds).toEqual([])
+    expect(parsedRetryMissing.retryResult.skippedMissingListenerIds).toEqual([
+      'rebind:plugin-mem-1',
+    ])
+    expect(parsedRetryMissing.pendingFailures).toHaveLength(1)
+
+    // R6-N6: doctor reads identity_rebind_failures and clarifies core-only tool capability check.
+    const doctorResult = await runDoctorCommand({
+      configPath: workspace.configPath,
+      isJsonOutput: true,
+      nodeVersion: CURRENT_NODE_VERSION,
+      ...createOutputCapture(),
+    })
+    const rebindCheck = doctorResult.report.items.find((i) => i.id === 'identity-rebind-failures')
+    expect(rebindCheck?.severity).toBe(DoctorSeverity.WARN)
+    expect(rebindCheck?.suggestion).toContain('identity/retryRebindFailures')
+    const capCheck = doctorResult.report.items.find((i) => i.id === 'capability-consistency')
+    expect(capCheck?.detail).toContain('核心内置工具')
   })
 })

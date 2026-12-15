@@ -386,6 +386,7 @@ export {
   isSensitiveFieldName,
   KEY_REDACTED_MARKER,
   PINO_REDACT_PATHS,
+  scrubInlineCredentials,
   VALUE_REDACTED_MARKER,
 } from './logging/redactor.ts'
 export {

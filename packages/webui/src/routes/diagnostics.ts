@@ -453,6 +453,7 @@ const IdentityRetryRebindFailuresOutputSchema = z
   .object({
     attemptedCount: z.number().int().min(0),
     resolvedIds: z.array(z.string()),
+    skippedMissingListenerIds: z.array(z.string()),
     remainingFailures: z.array(PersistedIdentityRebindFailureSchema),
   })
   .strict()
@@ -478,6 +479,7 @@ interface IdentityRebindServiceSeam {
   retryPendingRebinds(options?: { readonly failureId?: string }): Promise<{
     readonly attemptedCount: number
     readonly resolvedIds: readonly string[]
+    readonly skippedMissingListenerIds: readonly string[]
     readonly remainingFailures: readonly {
       readonly id: string
       readonly listenerName: string
@@ -503,6 +505,7 @@ function registerIdentityRebindRpcs(deps: BuiltinRpcRegistrationDeps): readonly 
       method: 'listRebindFailures',
       summary: 'List unresolved persisted identity merge rebind failures (owner only)',
       access: RpcAccessLevel.OWNER,
+      requiresServices: ['identity'],
       input: EmptyInputSchema,
       output: IdentityListRebindFailuresOutputSchema,
       handler: async () => {
@@ -522,6 +525,7 @@ function registerIdentityRebindRpcs(deps: BuiltinRpcRegistrationDeps): readonly 
       summary:
         'Idempotently retry unresolved persisted identity merge rebind failures (owner only)',
       access: RpcAccessLevel.OWNER,
+      requiresServices: ['identity'],
       input: IdentityRetryRebindFailuresInputSchema,
       output: IdentityRetryRebindFailuresOutputSchema,
       handler: async (input) => {
@@ -532,6 +536,7 @@ function registerIdentityRebindRpcs(deps: BuiltinRpcRegistrationDeps): readonly 
         return {
           attemptedCount: outcome.attemptedCount,
           resolvedIds: [...outcome.resolvedIds],
+          skippedMissingListenerIds: [...outcome.skippedMissingListenerIds],
           remainingFailures: outcome.remainingFailures.map((item) => ({
             ...item,
             mergedPairs: item.mergedPairs.map((pair) => ({ ...pair })),
