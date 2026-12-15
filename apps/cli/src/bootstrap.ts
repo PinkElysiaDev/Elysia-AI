@@ -721,11 +721,7 @@ function buildCompactionSubconfig(
 
     const reactive: Record<string, unknown> = {}
     setDefinedProperty(reactive, 'maxAttemptsPerTurn', agent.compaction.maxReactiveCompactsPerTurn)
-    setDefinedProperty(
-      reactive,
-      'minReclaimRatio',
-      agent.compaction.reactiveCompactMinReclaimRatio,
-    )
+    setDefinedProperty(reactive, 'minReclaimRatio', agent.compaction.reactiveCompactMinReclaimRatio)
     setDefinedProperty(mapped, 'reactiveCompact', nonEmptyRecordOrUndefined(reactive))
   }
   return nonEmptyRecordOrUndefined(mapped)

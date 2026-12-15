@@ -1002,7 +1002,8 @@ async function checkToolCapabilities(
         id: CHECK_ID_CAPABILITIES,
         title: CAPABILITIES_CHECK_TITLE,
         severity: DoctorSeverity.PASS,
-        detail: '所有核心内置工具声明的 requiredCapabilities 均已在权限目录登记（离线诊断不含外部动态插件）',
+        detail:
+          '所有核心内置工具声明的 requiredCapabilities 均已在权限目录登记（离线诊断不含外部动态插件）',
       }
     }
     const summary = findings

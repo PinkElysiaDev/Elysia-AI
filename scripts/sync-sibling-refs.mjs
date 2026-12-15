@@ -64,7 +64,9 @@ function assertSafeGitSegment(value, label) {
     value === '..' ||
     value.includes('..')
   ) {
-    throw new Error(`Unsafe ${label} "${String(value)}" (must match ${SAFE_GIT_SEGMENT_PATTERN.source})`)
+    throw new Error(
+      `Unsafe ${label} "${String(value)}" (must match ${SAFE_GIT_SEGMENT_PATTERN.source})`,
+    )
   }
 }
 
@@ -72,12 +74,7 @@ function isChildDirectlyInsideDir(childPath, parentDir) {
   const resolvedParent = path.resolve(parentDir)
   const resolvedChild = path.resolve(childPath)
   const rel = path.relative(resolvedParent, resolvedChild)
-  return (
-    rel.length > 0 &&
-    !rel.startsWith('..') &&
-    !path.isAbsolute(rel) &&
-    !rel.includes(path.sep)
-  )
+  return rel.length > 0 && !rel.startsWith('..') && !path.isAbsolute(rel) && !rel.includes(path.sep)
 }
 
 function tryRunGit(args, cwd) {

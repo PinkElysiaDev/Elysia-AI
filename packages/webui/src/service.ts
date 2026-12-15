@@ -1881,8 +1881,7 @@ export class WebuiServiceImpl extends Service implements WebuiService {
     })
 
     const remoteAddress =
-      request.socket?.remoteAddress ??
-      (socket as { readonly remoteAddress?: string }).remoteAddress
+      request.socket?.remoteAddress ?? (socket as { readonly remoteAddress?: string }).remoteAddress
     const sanitizedRequest = {
       url: request.url,
       method: request.method,

@@ -91,7 +91,10 @@ function assertValidIdentityRebindOptionCombination(options: {
   if (options.failureId !== undefined && options.failureId.trim().length === 0) {
     throw createCliUsageError('--id 不能为空')
   }
-  if (hasDirectPair && (options.fromUserId?.trim().length === 0 || options.toUserId?.trim().length === 0)) {
+  if (
+    hasDirectPair &&
+    (options.fromUserId?.trim().length === 0 || options.toUserId?.trim().length === 0)
+  ) {
     throw createCliUsageError('--from 与 --to 不能为空')
   }
 }

@@ -81,17 +81,11 @@ const EXPECTED_DEFAULT_MICROCOMPACT_RECENT = 4
 const EXPECTED_DEFAULT_MICROCOMPACT_INLINE = 2_048
 const EXPECTED_DEFAULT_AUTO_COMPACT_RATIO = 0.75
 const EXPECTED_DEFAULT_KEEP_TAIL_TURNS = 4
-const EXPECTED_DEFAULT_RECALL_ITEMS = 12
-const EXPECTED_DEFAULT_RECALL_BUDGET = 1_500
-const EXPECTED_DEFAULT_EXTRACTION_COALESCE_MS = 5_000
-const EXPECTED_DEFAULT_DREAM_TRIGGER_COUNT = 100
 const EXPECTED_DEFAULT_TOOL_TIMEOUT_MS = 30_000
 const EXPECTED_DEFAULT_MAX_PARALLEL_TOOLS = 6
 const EXPECTED_DEFAULT_EAGER_TOOL_LIMIT = 15
 const EXPECTED_DEFAULT_APPROVAL_SWEEP_MS = 5_000
 const EXPECTED_DEFAULT_SKILL_TOKEN_BUDGET = 800
-const EXPECTED_DEFAULT_MCP_CALL_TIMEOUT_MS = 45_000
-const EXPECTED_DEFAULT_MCP_RECONNECT_ATTEMPTS = 8
 const EXPECTED_DEFAULT_SUBAGENT_MAX_CONCURRENT = 8
 const EXPECTED_DEFAULT_SUBAGENT_MAX_DEPTH = 1
 const EXPECTED_DEFAULT_SUBAGENT_MAX_STEPS = 12
@@ -446,7 +440,9 @@ describe('full documented strict keys, reload tiers, and typo rejection', () => 
     expect(parsed.fusion?.approvalRelay?.notifyMode).toBe('both')
 
     expect(resolvePointerReloadTier('/webui/basePath')).toBe(HotReloadLevel.L2_PROCESS_RESTART)
-    expect(resolvePointerReloadTier('/webui/ws/heartbeatMs')).toBe(HotReloadLevel.L2_PROCESS_RESTART)
+    expect(resolvePointerReloadTier('/webui/ws/heartbeatMs')).toBe(
+      HotReloadLevel.L2_PROCESS_RESTART,
+    )
     expect(resolvePointerReloadTier('/webui/trustedProxies')).toBe(HotReloadLevel.L0_HOT_READ)
     expect(resolvePointerReloadTier('/runtime/filters/allowRegex')).toBe(HotReloadLevel.L0_HOT_READ)
     expect(resolvePointerReloadTier('/agent/toolsSecurity/sandbox/mode')).toBe(

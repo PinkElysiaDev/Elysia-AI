@@ -18,12 +18,19 @@ import type {
   MemoryProvider,
   MemoryProviderBundle,
 } from '../memory/spi.ts'
+import type { SpillStore } from '../memory/spill.ts'
 import type {
   AgentEventRecord,
   AgentSessionRecord,
   CreateSessionInput,
   PrincipalRef,
 } from '../session/types.ts'
+import type {
+  SubagentForkInput,
+  SubagentHandle,
+  SubagentRunRecord,
+  SubagentSpawnInput,
+} from '../subagents/types.ts'
 import type {
   ApprovalBrokerResolveResult,
   ApprovalRecordView,
@@ -32,13 +39,6 @@ import type {
 } from '../tools/approvals.ts'
 import type { FiveGateStepOptions } from '../tools/pipeline.ts'
 import type { ToolRegistry } from '../tools/registry.ts'
-import type { SpillStore } from '../memory/spill.ts'
-import type {
-  SubagentForkInput,
-  SubagentHandle,
-  SubagentRunRecord,
-  SubagentSpawnInput,
-} from '../subagents/types.ts'
 import type {
   PendingApprovalView,
   ToolBatchExecutionItem,

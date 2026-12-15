@@ -410,8 +410,7 @@ export async function runBurstSoakChaos(options = {}) {
   const waves = options.waves ?? DEFAULT_MEASURED_WAVES
   const maxP99Ms = options.maxP99Ms ?? DEFAULT_MAX_P99_MS
   const maxRssDeltaPct = options.maxRssDeltaPct ?? DEFAULT_MAX_RSS_DELTA_PCT
-  const maxRssSlopeMiBPerWave =
-    options.maxRssSlopeMiBPerWave ?? DEFAULT_MAX_RSS_SLOPE_MIB_PER_WAVE
+  const maxRssSlopeMiBPerWave = options.maxRssSlopeMiBPerWave ?? DEFAULT_MAX_RSS_SLOPE_MIB_PER_WAVE
   const maxRssAbsoluteMiB = options.maxRssAbsoluteMiB ?? DEFAULT_MAX_RSS_ABSOLUTE_MIB
   const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), TEMP_DIR_PREFIX))
   const { writerConn, readerConn } = await openMigratedBurstDatabase(

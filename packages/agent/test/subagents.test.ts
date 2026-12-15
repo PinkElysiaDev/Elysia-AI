@@ -3289,9 +3289,9 @@ describe('AgentService E2E: unified full-featured subagent pipeline and parent t
     )
 
     // Verify child recorded exact usage anchor onto AgentService's shared TokenMeter.
-    const childAnchor = (
-      agent as unknown as AgentService
-    ).compaction.tokenMeter.getAnchor(childHandle.subagentSessionId)
+    const childAnchor = (agent as unknown as AgentService).compaction.tokenMeter.getAnchor(
+      childHandle.subagentSessionId,
+    )
     expect(childAnchor?.exactPromptTokens).toBe(TEST_STREAM_INPUT_TOKENS)
     expect(childAnchor?.exactOutputTokens).toBe(TEST_STREAM_OUTPUT_TOKENS)
 

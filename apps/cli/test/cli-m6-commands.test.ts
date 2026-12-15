@@ -907,7 +907,9 @@ describe('elysia export-session Cursor Streaming & Full Secret Redaction', () =>
     }
     expect(listedAfterSeed.pendingFailures).toHaveLength(1)
     expect(listedAfterSeed.pendingFailures[0]?.id).toBe('rebind:plugin-mem-1')
-    expect(listedAfterSeed.pendingFailures[0]?.errorMessage).not.toContain('secretCliToken999888777')
+    expect(listedAfterSeed.pendingFailures[0]?.errorMessage).not.toContain(
+      'secretCliToken999888777',
+    )
     expect(listedAfterSeed.pendingFailures[0]?.errorMessage).toContain('Bearer ***')
 
     // Offline CLI --retry fails closed when plugin-memory is not loaded (does NOT mark resolved!).

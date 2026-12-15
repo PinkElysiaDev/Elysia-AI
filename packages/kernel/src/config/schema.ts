@@ -13,8 +13,19 @@ const SCHEMA_VERSION_CURRENT = 1
 
 const DEFAULT_PREFIXES: readonly string[] = ['/', '.']
 const DEFAULT_NICKNAMES: readonly string[] = ['爱莉希雅', '爱莉', 'Elysia']
-const LOG_DIR_CONTROL_CHAR_PATTERN = /[\u0000-\u001f\u007f]/
 const PATH_TRAVERSAL_SEGMENT_PATTERN = /(^|[\\/])\.\.([\\/]|$)/
+const MAX_ASCII_CONTROL_CODE = 0x1f
+const ASCII_DEL_CODE = 0x7f
+
+function hasControlCharacter(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i)
+    if (code <= MAX_ASCII_CONTROL_CODE || code === ASCII_DEL_CODE) {
+      return true
+    }
+  }
+  return false
+}
 const DEFAULT_LOCALE = 'zh-CN'
 const DEFAULT_SELF_MESSAGE_POLICY = 'observe-only' as const
 const DEFAULT_FAILOVER_GRACE_MS = 30_000
@@ -335,8 +346,7 @@ export const LogFileConfigSchema = z
       .trim()
       .min(MIN_NON_EMPTY_LENGTH)
       .refine(
-        (value) =>
-          !LOG_DIR_CONTROL_CHAR_PATTERN.test(value) && !PATH_TRAVERSAL_SEGMENT_PATTERN.test(value),
+        (value) => !hasControlCharacter(value) && !PATH_TRAVERSAL_SEGMENT_PATTERN.test(value),
         { message: 'Log directory must not contain control characters or ".." path traversal' },
       )
       .optional()

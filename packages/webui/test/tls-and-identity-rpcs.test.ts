@@ -123,7 +123,11 @@ function generateSelfSignedLoopbackCert(): { readonly certPem: string; readonly 
 
   const signature = sign('sha256', tbsCertificate, privateKey)
   const certDer = derSequence([tbsCertificate, sigAlg, derBitString(signature)])
-  const base64Lines = certDer.toString('base64').match(/.{1,64}/g)?.join('\n') ?? ''
+  const base64Lines =
+    certDer
+      .toString('base64')
+      .match(/.{1,64}/g)
+      ?.join('\n') ?? ''
   const certPem = `-----BEGIN CERTIFICATE-----\n${base64Lines}\n-----END CERTIFICATE-----\n`
   return { certPem, keyPem }
 }

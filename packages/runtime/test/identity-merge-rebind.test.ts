@@ -295,9 +295,7 @@ describe('IdentityService merge rebind failure surfacing and idempotent retry (R
       })
 
       const disposeFlaky = identity.onUsersMerged(async () => {
-        throw new Error(
-          `DB rejected Bearer superSecretToken1234567890 ${'x'.repeat(1_200)}`,
-        )
+        throw new Error(`DB rejected Bearer superSecretToken1234567890 ${'x'.repeat(1_200)}`)
       }, 'plugin-memory')
 
       const migrationResult = await identity.migratePlatformDomain({
@@ -356,12 +354,14 @@ describe('IdentityService merge rebind failure surfacing and idempotent retry (R
       ])
       expect(memoryExecutions).toBe(1)
       expect(unrelatedCalls).toBe(0)
-      expect([...firstRace.resolvedIds, ...secondRace.resolvedIds]).toEqual([pendingRows[0]?.id])
+      const firstPendingId = pendingRows[0]?.id ?? ''
+      expect(firstPendingId.length).toBeGreaterThan(0)
+      expect([...firstRace.resolvedIds, ...secondRace.resolvedIds]).toEqual([firstPendingId])
 
       const dbRow = await db.kysely
         .selectFrom('identity_rebind_failures')
         .select(['status', 'resolved_at'])
-        .where('id', '=', pendingRows[0]!.id)
+        .where('id', '=', firstPendingId)
         .executeTakeFirstOrThrow()
       expect(dbRow.status).toBe(IdentityRebindFailureStatus.RESOLVED)
       expect(dbRow.resolved_at).not.toBeNull()

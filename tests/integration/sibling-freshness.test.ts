@@ -302,9 +302,13 @@ describe('ensure-built cross-repo sibling freshness & snapshot integrity guard',
 
     // 3. sync-sibling-refs returns hasFile: false cleanly by default, fails with requireFile, and rejects unsafe repo names.
     expect(syncSiblingRefs({ rootDir: coreRoot }).hasFile).toBe(false)
-    expect(() => syncSiblingRefs({ rootDir: coreRoot, requireFile: true })).toThrow(/sibling-refs\.json/)
+    expect(() => syncSiblingRefs({ rootDir: coreRoot, requireFile: true })).toThrow(
+      /sibling-refs\.json/,
+    )
     writeJson(path.join(coreRoot, 'sibling-refs.json'), { '../escape': 'a'.repeat(40) })
-    expect(() => syncSiblingRefs({ rootDir: coreRoot, source: 'local' })).toThrow(/Unsafe repository name/)
+    expect(() => syncSiblingRefs({ rootDir: coreRoot, source: 'local' })).toThrow(
+      /Unsafe repository name/,
+    )
     fs.unlinkSync(path.join(coreRoot, 'sibling-refs.json'))
 
     // 4. Editing repo-root tsconfig.base.json invalidates workspace build stamps (R6-N13).

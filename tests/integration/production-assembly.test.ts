@@ -53,10 +53,7 @@ import {
   WEBUI_SESSION_COOKIE_NAME,
   WebuiRole,
 } from '@elysia-ai/webui'
-import type {
-  AgentGetThreadOutput,
-  FiltersSaveChannelRuleOutput,
-} from '@elysia-ai/webui/contracts'
+import type { AgentGetThreadOutput, FiltersSaveChannelRuleOutput } from '@elysia-ai/webui/contracts'
 import { afterEach, describe, expect, it } from 'vitest'
 import { z } from 'zod'
 
@@ -73,7 +70,6 @@ const OWNER_USERNAME = 'prod-owner'
 const OWNER_PASSWORD = 'ProdOwnerPassword#2026'
 const TEST_ADMIN_TOKEN = 'prod-assembly-owner-token-2026'
 const APPROVAL_TIMEOUT_MS = 60_000
-const EXTRACTION_COALESCE_MS = 50
 const EVENT_WAIT_TIMEOUT_MS = 5_000
 const POLL_INTERVAL_MS = 25
 const QUIET_WAIT_MS = 120

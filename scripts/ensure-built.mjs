@@ -462,7 +462,10 @@ export function findStaleSiblingDependencies(rootDir = DEFAULT_REPO_ROOT) {
   for (const ref of discoverExternalSiblingRefs(rootDir)) {
     const siblingRepoRoot = findEnclosingRepoRoot(ref.siblingDir)
     const expectedParentDir = path.dirname(path.resolve(rootDir))
-    if (!isPathInsideDir(siblingRepoRoot, expectedParentDir) || path.dirname(siblingRepoRoot) !== expectedParentDir) {
+    if (
+      !isPathInsideDir(siblingRepoRoot, expectedParentDir) ||
+      path.dirname(siblingRepoRoot) !== expectedParentDir
+    ) {
       if (!checkedSiblingBuild.has(ref.siblingDir)) {
         checkedSiblingBuild.set(ref.siblingDir, 'outside-parent')
         issues.push({
