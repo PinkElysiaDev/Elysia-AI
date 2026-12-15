@@ -57,12 +57,6 @@ export type SchedulerMisfirePolicy = 'skip' | 'catch-up-once'
 /** Supported OS sandbox isolation modes under `agent.toolsSecurity.sandbox.mode`. */
 export type AgentSandboxMode = 'off' | 'read-only' | 'workspace-write'
 
-/** Supported MCP transport protocols under `agent.mcp.servers[*].transport`. */
-export type AgentMcpTransportType = 'stdio' | 'streamable_http'
-
-/** Supported MCP connection isolation scopes under `agent.mcp.servers[*].isolation`. */
-export type AgentMcpIsolationMode = 'workspace' | 'per_session'
-
 /** Supported orchestration ownership modes under `fusion.mode`. */
 export type FusionOrchestrationMode = 'standard' | 'delegated'
 
@@ -265,21 +259,13 @@ export interface AgentMicrocompactConfig {
   readonly inlineCharLimit?: number
 }
 
-/** L2 context compaction settings under `agent.compaction`. */
+/** L2/L3 context compaction settings under `agent.compaction`. */
 export interface AgentCompactionConfig {
   readonly autoCompactRatio?: number
   readonly keepTailTurns?: number
   readonly summaryModelId?: string
-}
-
-/** Long-term memory recall, extraction, and Dream settings under `agent.memory`. */
-export interface AgentMemoryConfig {
-  readonly enabled?: boolean
-  readonly recallMaxItems?: number
-  readonly recallTokenBudget?: number
-  readonly extractionCoalesceMs?: number
-  readonly extractionModelId?: string
-  readonly dreamTriggerCount?: number
+  readonly maxReactiveCompactsPerTurn?: number
+  readonly reactiveCompactMinReclaimRatio?: number
 }
 
 /** OS sandbox containment policy under `agent.toolsSecurity.sandbox`. */
@@ -290,7 +276,7 @@ export interface AgentSandboxConfig {
   readonly allowEscalationApproval?: boolean
   readonly deniedPaths?: readonly string[]
   readonly envAllowlist?: readonly string[]
-  readonly isStrictKernelIsolationRequired?: boolean
+  readonly strictKernelIsolation?: boolean
 }
 
 /** Tool execution, approval, and sandbox settings under `agent.toolsSecurity`. */
@@ -312,30 +298,6 @@ export interface AgentSkillsConfig {
   readonly enforceSkillGate428?: boolean
 }
 
-/** Single declarative MCP server entry under `agent.mcp.servers[i]`. */
-export interface AgentMcpServerConfig {
-  readonly id: string
-  readonly transport: AgentMcpTransportType
-  readonly command?: string
-  readonly args?: readonly string[]
-  readonly env?: Readonly<Record<string, string>>
-  readonly cwd?: string
-  readonly url?: string
-  readonly headers?: Readonly<Record<string, string>>
-  readonly isolation?: AgentMcpIsolationMode
-  readonly deferredTools?: boolean
-  readonly enabled?: boolean
-  readonly timeoutMs?: number
-  readonly allowPrivateNetwork?: boolean
-}
-
-/** MCP subsystem connection and timeout settings under `agent.mcp`. */
-export interface AgentMcpConfig {
-  readonly servers?: readonly AgentMcpServerConfig[]
-  readonly callTimeoutMs?: number
-  readonly maxReconnectAttempts?: number
-}
-
 /** Multi-agent `spawn`/`fork` guardrail settings under `agent.subagents`. */
 export interface AgentSubagentsConfig {
   readonly enabled?: boolean
@@ -351,11 +313,8 @@ export interface AgentGlobalConfig {
   readonly maxStepsPerTurn: number
   readonly maxConcurrentTurns: number
   readonly defaultTemperature: number
-  readonly approvalTimeoutMs: number
   readonly maxAutoContinuations?: number
   readonly enableStreamingToolPrefetch?: boolean
-  readonly maxReactiveCompactsPerTurn?: number
-  readonly reactiveCompactMinReclaimRatio?: number
   readonly maxStopHookRetries?: number
   readonly llmRequestTimeoutMs?: number
   readonly llmTransientMaxRetries?: number
@@ -366,17 +325,8 @@ export interface AgentGlobalConfig {
   readonly spillPreviewChars?: number
   readonly microcompact?: AgentMicrocompactConfig
   readonly compaction?: AgentCompactionConfig
-  readonly memory?: AgentMemoryConfig
-  readonly defaultToolTimeoutMs?: number
-  readonly maxParallelToolsPerStep?: number
-  readonly eagerToolSoftLimit?: number
-  readonly approvalSweepIntervalMs?: number
-  readonly autoApproveLowRiskReadOnly?: boolean
-  readonly allowSelfApproval?: boolean
-  readonly sandbox?: AgentSandboxConfig
   readonly toolsSecurity?: AgentToolsSecurityConfig
   readonly skills?: AgentSkillsConfig
-  readonly mcp?: AgentMcpConfig
   readonly subagents?: AgentSubagentsConfig
 }
 

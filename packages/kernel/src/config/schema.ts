@@ -12,7 +12,9 @@ import {
 const SCHEMA_VERSION_CURRENT = 1
 
 const DEFAULT_PREFIXES: readonly string[] = ['/', '.']
-const DEFAULT_NICKNAMES: readonly string[] = ['爱莉', 'Elysia']
+const DEFAULT_NICKNAMES: readonly string[] = ['爱莉希雅', '爱莉', 'Elysia']
+const LOG_DIR_CONTROL_CHAR_PATTERN = /[\u0000-\u001f\u007f]/
+const PATH_TRAVERSAL_SEGMENT_PATTERN = /(^|[\\/])\.\.([\\/]|$)/
 const DEFAULT_LOCALE = 'zh-CN'
 const DEFAULT_SELF_MESSAGE_POLICY = 'observe-only' as const
 const DEFAULT_FAILOVER_GRACE_MS = 30_000
@@ -174,19 +176,6 @@ const MAX_COMPACTION_AUTO_RATIO = 0.95
 const DEFAULT_COMPACTION_KEEP_TAIL_TURNS = 4
 const MAX_COMPACTION_KEEP_TAIL_TURNS = 20
 
-const DEFAULT_MEMORY_RECALL_MAX_ITEMS = 12
-const MIN_MEMORY_RECALL_MAX_ITEMS = 1
-const MAX_MEMORY_RECALL_MAX_ITEMS = 50
-const DEFAULT_MEMORY_RECALL_TOKEN_BUDGET = 1_500
-const MIN_MEMORY_RECALL_TOKEN_BUDGET = 200
-const MAX_MEMORY_RECALL_TOKEN_BUDGET = 8_000
-const DEFAULT_MEMORY_EXTRACTION_COALESCE_MS = 5_000
-const MIN_MEMORY_EXTRACTION_COALESCE_MS = 50
-const MAX_MEMORY_EXTRACTION_COALESCE_MS = 60_000
-const DEFAULT_MEMORY_DREAM_TRIGGER_COUNT = 100
-const MIN_MEMORY_DREAM_TRIGGER_COUNT = 1
-const MAX_MEMORY_DREAM_TRIGGER_COUNT = 1_000
-
 const DEFAULT_AGENT_TOOL_TIMEOUT_MS = 30_000
 const MIN_AGENT_TOOL_TIMEOUT_MS = 50
 const MAX_AGENT_TOOL_TIMEOUT_MS = 300_000
@@ -219,15 +208,6 @@ const DEFAULT_AGENT_SKILL_INDEX_TOKEN_BUDGET = 800
 const MIN_AGENT_SKILL_INDEX_TOKEN_BUDGET = 200
 const MAX_AGENT_SKILL_INDEX_TOKEN_BUDGET = 4_000
 
-const MCP_SERVER_ID_PATTERN = /^[a-z0-9][a-z0-9_-]{0,31}$/
-const MCP_NAMESPACE_SEPARATOR = '__'
-const DEFAULT_MCP_ISOLATION = 'workspace' as const
-const DEFAULT_MCP_CALL_TIMEOUT_MS = 45_000
-const MIN_MCP_CALL_TIMEOUT_MS = 1_000
-const MAX_MCP_CALL_TIMEOUT_MS = 300_000
-const DEFAULT_MCP_MAX_RECONNECT_ATTEMPTS = 8
-const MAX_MCP_MAX_RECONNECT_ATTEMPTS = 20
-
 const DEFAULT_SUBAGENT_PROFILE_ROOTS: readonly string[] = ['.elysia/agents', '.agents/agents']
 const DEFAULT_SUBAGENT_MAX_CONCURRENT = 8
 const MIN_SUBAGENT_MAX_CONCURRENT = 1
@@ -241,7 +221,6 @@ const MAX_SUBAGENT_DEFAULT_MAX_STEPS = 50
 const DEFAULT_FUSION_MODE = 'standard' as const
 const DEFAULT_FUSION_ROUTING_MODE = 'channel_shared' as const
 const DEFAULT_FUSION_BUSY_POLICY = 'steer_or_followup' as const
-const DEFAULT_FUSION_TRIGGER_NICKNAMES: readonly string[] = ['elysia', '爱莉希雅']
 const DEFAULT_FUSION_AMBIENT_MAX_MESSAGES = 20
 const MIN_FUSION_AMBIENT_MAX_MESSAGES = 1
 const MAX_FUSION_AMBIENT_MAX_MESSAGES = 100
@@ -351,9 +330,19 @@ export const DefaultChannelRoutingSchema = z
 export const LogFileConfigSchema = z
   .object({
     enabled: z.boolean().default(true).meta({ reloadTier: HotReloadLevel.L1_SUBTREE_RELOAD }),
-    dir: z.string().min(MIN_NON_EMPTY_LENGTH).optional().meta({
-      reloadTier: HotReloadLevel.L1_SUBTREE_RELOAD,
-    }),
+    dir: z
+      .string()
+      .trim()
+      .min(MIN_NON_EMPTY_LENGTH)
+      .refine(
+        (value) =>
+          !LOG_DIR_CONTROL_CHAR_PATTERN.test(value) && !PATH_TRAVERSAL_SEGMENT_PATTERN.test(value),
+        { message: 'Log directory must not contain control characters or ".." path traversal' },
+      )
+      .optional()
+      .meta({
+        reloadTier: HotReloadLevel.L1_SUBTREE_RELOAD,
+      }),
     maxFileSizeMb: z
       .number()
       .int()
@@ -410,7 +399,7 @@ export const RuntimeLogConfigSchema = z
       .min(MIN_LOG_RING_BUFFER_SIZE)
       .max(MAX_LOG_RING_BUFFER_SIZE)
       .default(DEFAULT_LOG_RING_BUFFER_SIZE)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
     file: LogFileConfigSchema.prefault({}),
   })
   .strict()
@@ -496,21 +485,21 @@ export const RuntimeIdentityConfigSchema = z
       .min(MIN_IDENTITY_CACHE_MAX_SIZE)
       .max(MAX_IDENTITY_CACHE_MAX_SIZE)
       .default(DEFAULT_IDENTITY_CACHE_MAX_SIZE)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
     cacheTtlMs: z
       .number()
       .int()
       .min(MIN_IDENTITY_CACHE_TTL_MS)
       .max(MAX_IDENTITY_CACHE_TTL_MS)
       .default(DEFAULT_IDENTITY_CACHE_TTL_MS)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
     bindCodeTtlMs: z
       .number()
       .int()
       .min(MIN_IDENTITY_BIND_CODE_TTL_MS)
       .max(MAX_IDENTITY_BIND_CODE_TTL_MS)
       .default(DEFAULT_IDENTITY_BIND_CODE_TTL_MS)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
   })
   .strict()
   .meta({ reloadTier: HotReloadLevel.L0_HOT_READ })
@@ -524,7 +513,7 @@ export const RuntimeSchedulerConfigSchema = z
       .min(MIN_SCHEDULER_TICK_INTERVAL_MS)
       .max(MAX_SCHEDULER_TICK_INTERVAL_MS)
       .default(DEFAULT_SCHEDULER_TICK_INTERVAL_MS)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
     defaultTimezone: z
       .string()
       .min(MIN_NON_EMPTY_LENGTH)
@@ -561,14 +550,14 @@ export const RuntimeSchedulerConfigSchema = z
       .min(MIN_SCHEDULER_LEASE_TIMEOUT_MS)
       .max(MAX_SCHEDULER_LEASE_TIMEOUT_MS)
       .default(DEFAULT_SCHEDULER_LEASE_TIMEOUT_MS)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
     batchSize: z
       .number()
       .int()
       .min(MIN_SCHEDULER_BATCH_SIZE)
       .max(MAX_SCHEDULER_BATCH_SIZE)
       .default(DEFAULT_SCHEDULER_BATCH_SIZE)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
   })
   .strict()
   .meta({ reloadTier: HotReloadLevel.L0_HOT_READ })
@@ -766,14 +755,14 @@ export const WebuiWsConfigSchema = z
       .int()
       .min(MIN_WEBUI_WS_HEARTBEAT_MS)
       .default(DEFAULT_WEBUI_WS_HEARTBEAT_MS)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
     replayBufferSize: z
       .number()
       .int()
       .min(MIN_WEBUI_WS_REPLAY_BUFFER_SIZE)
       .max(MAX_WEBUI_WS_REPLAY_BUFFER_SIZE)
       .default(DEFAULT_WEBUI_WS_REPLAY_BUFFER_SIZE)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
     maxBufferedBytes: z
       .number()
       .int()
@@ -854,7 +843,7 @@ export const AgentMicrocompactConfigSchema = z
   .strict()
   .meta({ reloadTier: HotReloadLevel.L0_HOT_READ })
 
-/** Zod v4 schema for Agent L2 compaction settings (`agent.compaction`). */
+/** Zod v4 schema for Agent L2/L3 compaction settings (`agent.compaction`). */
 export const AgentCompactionConfigSchema = z
   .object({
     autoCompactRatio: z
@@ -875,83 +864,58 @@ export const AgentCompactionConfigSchema = z
       .min(MIN_NON_EMPTY_LENGTH)
       .optional()
       .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+    maxReactiveCompactsPerTurn: z
+      .number()
+      .int()
+      .min(MIN_NON_NEGATIVE)
+      .max(MAX_AGENT_MAX_REACTIVE_COMPACTS)
+      .default(DEFAULT_AGENT_MAX_REACTIVE_COMPACTS)
+      .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
+    reactiveCompactMinReclaimRatio: z
+      .number()
+      .min(MIN_AGENT_MIN_RECLAIM_RATIO)
+      .max(MAX_AGENT_MIN_RECLAIM_RATIO)
+      .default(DEFAULT_AGENT_MIN_RECLAIM_RATIO)
+      .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
   })
   .strict()
   .meta({ reloadTier: HotReloadLevel.L0_HOT_READ })
 
-/** Zod v4 schema for Agent long-term memory settings (`agent.memory`). */
-export const AgentMemoryConfigSchema = z
-  .object({
-    enabled: z.boolean().default(true).meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
-    recallMaxItems: z
-      .number()
-      .int()
-      .min(MIN_MEMORY_RECALL_MAX_ITEMS)
-      .max(MAX_MEMORY_RECALL_MAX_ITEMS)
-      .default(DEFAULT_MEMORY_RECALL_MAX_ITEMS)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
-    recallTokenBudget: z
-      .number()
-      .int()
-      .min(MIN_MEMORY_RECALL_TOKEN_BUDGET)
-      .max(MAX_MEMORY_RECALL_TOKEN_BUDGET)
-      .default(DEFAULT_MEMORY_RECALL_TOKEN_BUDGET)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
-    extractionCoalesceMs: z
-      .number()
-      .int()
-      .min(MIN_MEMORY_EXTRACTION_COALESCE_MS)
-      .max(MAX_MEMORY_EXTRACTION_COALESCE_MS)
-      .default(DEFAULT_MEMORY_EXTRACTION_COALESCE_MS)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
-    extractionModelId: z
-      .string()
-      .min(MIN_NON_EMPTY_LENGTH)
-      .optional()
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
-    dreamTriggerCount: z
-      .number()
-      .int()
-      .min(MIN_MEMORY_DREAM_TRIGGER_COUNT)
-      .max(MAX_MEMORY_DREAM_TRIGGER_COUNT)
-      .default(DEFAULT_MEMORY_DREAM_TRIGGER_COUNT)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
-  })
-  .strict()
-  .meta({ reloadTier: HotReloadLevel.L0_HOT_READ })
-
-/** Zod v4 schema for Agent OS sandbox containment settings (`agent.toolsSecurity.sandbox`). */
+/** Zod v4 schema for Agent OS sandbox containment settings (`agent.toolsSecurity.sandbox`, L2). */
 export const AgentSandboxConfigSchema = z
   .object({
     mode: z
       .enum(['off', 'read-only', 'workspace-write'])
       .default(DEFAULT_SANDBOX_MODE)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
     workspaceRoot: z
       .string()
       .min(MIN_NON_EMPTY_LENGTH)
       .optional()
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
-    allowNetwork: z.boolean().default(false).meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
+    allowNetwork: z
+      .boolean()
+      .default(false)
+      .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
     allowEscalationApproval: z
       .boolean()
       .default(true)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
     deniedPaths: z
       .array(z.string())
       .default(() => [...DEFAULT_SANDBOX_DENIED_PATHS])
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
     envAllowlist: z
       .array(z.string().min(MIN_NON_EMPTY_LENGTH))
       .optional()
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
-    isStrictKernelIsolationRequired: z
+      .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
+    strictKernelIsolation: z
       .boolean()
       .default(false)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
   })
   .strict()
-  .meta({ reloadTier: HotReloadLevel.L0_HOT_READ })
+  .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART })
 
 /** Zod v4 schema for Agent tools security and sandbox settings (`agent.toolsSecurity`). */
 export const AgentToolsSecurityConfigSchema = z
@@ -961,39 +925,39 @@ export const AgentToolsSecurityConfigSchema = z
       .int()
       .min(MIN_AGENT_TOOL_TIMEOUT_MS)
       .max(MAX_AGENT_TOOL_TIMEOUT_MS)
-      .optional()
+      .default(DEFAULT_AGENT_TOOL_TIMEOUT_MS)
       .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
     maxParallelToolsPerStep: z
       .number()
       .int()
       .min(MIN_AGENT_MAX_PARALLEL_TOOLS)
       .max(MAX_AGENT_MAX_PARALLEL_TOOLS)
-      .optional()
+      .default(DEFAULT_AGENT_MAX_PARALLEL_TOOLS)
       .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
     eagerToolSoftLimit: z
       .number()
       .int()
       .min(MIN_AGENT_EAGER_TOOL_SOFT_LIMIT)
       .max(MAX_AGENT_EAGER_TOOL_SOFT_LIMIT)
-      .optional()
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .default(DEFAULT_AGENT_EAGER_TOOL_SOFT_LIMIT)
+      .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
     approvalTimeoutMs: z
       .number()
       .int()
       .min(MIN_AGENT_APPROVAL_TIMEOUT_MS)
-      .optional()
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .default(DEFAULT_AGENT_APPROVAL_TIMEOUT_MS)
+      .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
     approvalSweepIntervalMs: z
       .number()
       .int()
       .min(MIN_AGENT_APPROVAL_SWEEP_MS)
       .max(MAX_AGENT_APPROVAL_SWEEP_MS)
-      .optional()
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .default(DEFAULT_AGENT_APPROVAL_SWEEP_MS)
+      .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
     autoApproveLowRiskReadOnly: z
       .boolean()
-      .optional()
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .default(true)
+      .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
     allowSelfApproval: z.boolean().default(true).meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
     sandbox: AgentSandboxConfigSchema.prefault({}),
   })
@@ -1006,130 +970,54 @@ export const AgentSkillsConfigSchema = z
     roots: z
       .array(z.string().min(MIN_NON_EMPTY_LENGTH))
       .default(() => [...DEFAULT_AGENT_SKILL_ROOTS])
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
     indexTokenBudget: z
       .number()
       .int()
       .min(MIN_AGENT_SKILL_INDEX_TOKEN_BUDGET)
       .max(MAX_AGENT_SKILL_INDEX_TOKEN_BUDGET)
       .default(DEFAULT_AGENT_SKILL_INDEX_TOKEN_BUDGET)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
-    enforceSkillGate428: z.boolean().default(true).meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
+    enforceSkillGate428: z
+      .boolean()
+      .default(true)
+      .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
   })
   .strict()
-  .meta({ reloadTier: HotReloadLevel.L0_HOT_READ })
+  .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART })
 
-/** Zod v4 schema for a single declarative MCP server entry (`agent.mcp.servers[i]`). */
-export const AgentMcpServerConfigSchema = z
-  .object({
-    id: z
-      .string()
-      .regex(MCP_SERVER_ID_PATTERN)
-      .refine((id) => !id.includes(MCP_NAMESPACE_SEPARATOR), {
-        message: 'MCP server id must not contain "__"',
-      })
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
-    transport: z
-      .enum(['stdio', 'streamable_http'])
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
-    command: z
-      .string()
-      .min(MIN_NON_EMPTY_LENGTH)
-      .optional()
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
-    args: z
-      .array(z.string())
-      .default(() => [])
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
-    env: z
-      .record(z.string(), z.string())
-      .optional()
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
-    cwd: z
-      .string()
-      .min(MIN_NON_EMPTY_LENGTH)
-      .optional()
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
-    url: z.string().url().optional().meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
-    headers: z
-      .record(z.string(), z.string())
-      .optional()
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
-    isolation: z
-      .enum(['workspace', 'per_session'])
-      .default(DEFAULT_MCP_ISOLATION)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
-    deferredTools: z.boolean().default(true).meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
-    enabled: z.boolean().default(true).meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
-    timeoutMs: z
-      .number()
-      .int()
-      .min(MIN_MCP_CALL_TIMEOUT_MS)
-      .max(MAX_MCP_CALL_TIMEOUT_MS)
-      .optional()
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
-    allowPrivateNetwork: z.boolean().optional().meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
-  })
-  .strict()
-  .meta({ reloadTier: HotReloadLevel.L0_HOT_READ })
-
-/** Zod v4 schema for Agent MCP subsystem settings (`agent.mcp`). */
-export const AgentMcpConfigSchema = z
-  .object({
-    servers: z
-      .array(AgentMcpServerConfigSchema)
-      .default(() => [])
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
-    callTimeoutMs: z
-      .number()
-      .int()
-      .min(MIN_MCP_CALL_TIMEOUT_MS)
-      .max(MAX_MCP_CALL_TIMEOUT_MS)
-      .default(DEFAULT_MCP_CALL_TIMEOUT_MS)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
-    maxReconnectAttempts: z
-      .number()
-      .int()
-      .min(MIN_NON_NEGATIVE)
-      .max(MAX_MCP_MAX_RECONNECT_ATTEMPTS)
-      .default(DEFAULT_MCP_MAX_RECONNECT_ATTEMPTS)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
-  })
-  .strict()
-  .meta({ reloadTier: HotReloadLevel.L0_HOT_READ })
-
-/** Zod v4 schema for Agent subagent orchestration guardrails (`agent.subagents`). */
+/** Zod v4 schema for Agent subagent orchestration guardrails (`agent.subagents`, L2). */
 export const AgentSubagentsConfigSchema = z
   .object({
-    enabled: z.boolean().default(true).meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+    enabled: z.boolean().default(true).meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
     profileRoots: z
       .array(z.string().min(MIN_NON_EMPTY_LENGTH))
       .default(() => [...DEFAULT_SUBAGENT_PROFILE_ROOTS])
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
     maxConcurrent: z
       .number()
       .int()
       .min(MIN_SUBAGENT_MAX_CONCURRENT)
       .max(MAX_SUBAGENT_MAX_CONCURRENT)
       .default(DEFAULT_SUBAGENT_MAX_CONCURRENT)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
     maxDepth: z
       .number()
       .int()
       .min(MIN_NON_NEGATIVE)
       .max(MAX_SUBAGENT_MAX_DEPTH)
       .default(DEFAULT_SUBAGENT_MAX_DEPTH)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
     defaultMaxSteps: z
       .number()
       .int()
       .min(MIN_SUBAGENT_DEFAULT_MAX_STEPS)
       .max(MAX_SUBAGENT_DEFAULT_MAX_STEPS)
       .default(DEFAULT_SUBAGENT_DEFAULT_MAX_STEPS)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
   })
   .strict()
-  .meta({ reloadTier: HotReloadLevel.L0_HOT_READ })
+  .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART })
 
 /** Zod v4 schema for global Agent runtime defaults (`elysia.config.json#agent`). */
 export const AgentGlobalConfigSchema = z
@@ -1159,12 +1047,6 @@ export const AgentGlobalConfigSchema = z
       .max(MAX_AGENT_TEMPERATURE)
       .default(DEFAULT_AGENT_TEMPERATURE)
       .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
-    approvalTimeoutMs: z
-      .number()
-      .int()
-      .min(MIN_AGENT_APPROVAL_TIMEOUT_MS)
-      .default(DEFAULT_AGENT_APPROVAL_TIMEOUT_MS)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
     maxAutoContinuations: z
       .number()
       .int()
@@ -1175,19 +1057,6 @@ export const AgentGlobalConfigSchema = z
     enableStreamingToolPrefetch: z
       .boolean()
       .default(true)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
-    maxReactiveCompactsPerTurn: z
-      .number()
-      .int()
-      .min(MIN_NON_NEGATIVE)
-      .max(MAX_AGENT_MAX_REACTIVE_COMPACTS)
-      .default(DEFAULT_AGENT_MAX_REACTIVE_COMPACTS)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
-    reactiveCompactMinReclaimRatio: z
-      .number()
-      .min(MIN_AGENT_MIN_RECLAIM_RATIO)
-      .max(MAX_AGENT_MIN_RECLAIM_RATIO)
-      .default(DEFAULT_AGENT_MIN_RECLAIM_RATIO)
       .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
     maxStopHookRetries: z
       .number()
@@ -1209,7 +1078,7 @@ export const AgentGlobalConfigSchema = z
       .min(MIN_NON_NEGATIVE)
       .max(MAX_AGENT_LLM_TRANSIENT_RETRIES)
       .default(DEFAULT_AGENT_LLM_TRANSIENT_RETRIES)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
     maxQueuedSessions: z
       .number()
       .int()
@@ -1237,53 +1106,18 @@ export const AgentGlobalConfigSchema = z
       .min(MIN_AGENT_SPILL_THRESHOLD_BYTES)
       .max(MAX_AGENT_SPILL_THRESHOLD_BYTES)
       .default(DEFAULT_AGENT_SPILL_THRESHOLD_BYTES)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
     spillPreviewChars: z
       .number()
       .int()
       .min(MIN_AGENT_SPILL_PREVIEW_CHARS)
       .max(MAX_AGENT_SPILL_PREVIEW_CHARS)
       .default(DEFAULT_AGENT_SPILL_PREVIEW_CHARS)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
     microcompact: AgentMicrocompactConfigSchema.prefault({}),
     compaction: AgentCompactionConfigSchema.prefault({}),
-    memory: AgentMemoryConfigSchema.prefault({}),
-    defaultToolTimeoutMs: z
-      .number()
-      .int()
-      .min(MIN_AGENT_TOOL_TIMEOUT_MS)
-      .max(MAX_AGENT_TOOL_TIMEOUT_MS)
-      .default(DEFAULT_AGENT_TOOL_TIMEOUT_MS)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
-    maxParallelToolsPerStep: z
-      .number()
-      .int()
-      .min(MIN_AGENT_MAX_PARALLEL_TOOLS)
-      .max(MAX_AGENT_MAX_PARALLEL_TOOLS)
-      .default(DEFAULT_AGENT_MAX_PARALLEL_TOOLS)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
-    eagerToolSoftLimit: z
-      .number()
-      .int()
-      .min(MIN_AGENT_EAGER_TOOL_SOFT_LIMIT)
-      .max(MAX_AGENT_EAGER_TOOL_SOFT_LIMIT)
-      .default(DEFAULT_AGENT_EAGER_TOOL_SOFT_LIMIT)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
-    approvalSweepIntervalMs: z
-      .number()
-      .int()
-      .min(MIN_AGENT_APPROVAL_SWEEP_MS)
-      .max(MAX_AGENT_APPROVAL_SWEEP_MS)
-      .default(DEFAULT_AGENT_APPROVAL_SWEEP_MS)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
-    autoApproveLowRiskReadOnly: z
-      .boolean()
-      .default(true)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
-    sandbox: AgentSandboxConfigSchema.optional(),
     toolsSecurity: AgentToolsSecurityConfigSchema.prefault({}),
     skills: AgentSkillsConfigSchema.prefault({}),
-    mcp: AgentMcpConfigSchema.prefault({}),
     subagents: AgentSubagentsConfigSchema.prefault({}),
   })
   .strict()
@@ -1297,7 +1131,7 @@ export const FusionTriggerConfigSchema = z
     replyToBot: z.boolean().default(true).meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
     nicknames: z
       .array(z.string().min(MIN_NON_EMPTY_LENGTH))
-      .default(() => [...DEFAULT_FUSION_TRIGGER_NICKNAMES])
+      .optional()
       .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
     prefixes: z
       .array(z.string().min(MIN_NON_EMPTY_LENGTH))
@@ -1324,21 +1158,21 @@ export const FusionAmbientConfigSchema = z
       .min(MIN_FUSION_AMBIENT_MAX_AGE_MS)
       .max(MAX_FUSION_AMBIENT_MAX_AGE_MS)
       .default(DEFAULT_FUSION_AMBIENT_MAX_AGE_MS)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
     maxCharsPerMessage: z
       .number()
       .int()
       .min(MIN_FUSION_AMBIENT_MAX_CHARS)
       .max(MAX_FUSION_AMBIENT_MAX_CHARS)
       .default(DEFAULT_FUSION_AMBIENT_MAX_CHARS)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
     maxTrackedChannels: z
       .number()
       .int()
       .min(MIN_FUSION_AMBIENT_MAX_CHANNELS)
       .max(MAX_FUSION_AMBIENT_MAX_CHANNELS)
       .default(DEFAULT_FUSION_AMBIENT_MAX_CHANNELS)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
   })
   .strict()
   .meta({ reloadTier: HotReloadLevel.L0_HOT_READ })
@@ -1387,7 +1221,7 @@ export const FusionStreamingConfigSchema = z
   .strict()
   .meta({ reloadTier: HotReloadLevel.L0_HOT_READ })
 
-/** Zod v4 schema for Bot-Agent channel outbound rate limiting (`fusion.rateLimit`). */
+/** Zod v4 schema for Bot-Agent channel outbound rate limiting (`fusion.rateLimit`, L2). */
 export const FusionRateLimitConfigSchema = z
   .object({
     minIntervalMsPerChannel: z
@@ -1396,35 +1230,35 @@ export const FusionRateLimitConfigSchema = z
       .min(MIN_FUSION_RATE_LIMIT_INTERVAL_MS)
       .max(MAX_FUSION_RATE_LIMIT_INTERVAL_MS)
       .default(DEFAULT_FUSION_RATE_LIMIT_INTERVAL_MS)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
     burstSize: z
       .number()
       .int()
       .min(MIN_FUSION_RATE_LIMIT_BURST)
       .max(MAX_FUSION_RATE_LIMIT_BURST)
       .default(DEFAULT_FUSION_RATE_LIMIT_BURST)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
   })
   .strict()
-  .meta({ reloadTier: HotReloadLevel.L0_HOT_READ })
+  .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART })
 
-/** Zod v4 schema for Bot-Agent cross-channel approval relay settings (`fusion.approvalRelay`). */
+/** Zod v4 schema for Bot-Agent cross-channel approval relay settings (`fusion.approvalRelay`, L2). */
 export const FusionApprovalRelayConfigSchema = z
   .object({
     notifyMode: z
       .enum(['channel_card', 'admin_dm', 'both'])
       .default(DEFAULT_FUSION_APPROVAL_NOTIFY_MODE)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
     adminDedupWindowMs: z
       .number()
       .int()
       .min(MIN_FUSION_APPROVAL_DEDUP_MS)
       .max(MAX_FUSION_APPROVAL_DEDUP_MS)
       .default(DEFAULT_FUSION_APPROVAL_DEDUP_MS)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
   })
   .strict()
-  .meta({ reloadTier: HotReloadLevel.L0_HOT_READ })
+  .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART })
 
 /** Zod v4 schema for optional root-level Bot-Agent fusion settings (`elysia.config.json#fusion`). */
 export const FusionConfigSchema = z

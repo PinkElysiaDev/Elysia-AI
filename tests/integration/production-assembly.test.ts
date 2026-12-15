@@ -189,10 +189,8 @@ function buildProductionConfigJson(options?: ProductionWorkspaceOptions): string
     },
     agent: {
       defaultModel: MOCK_MODEL_ID,
-      approvalTimeoutMs: APPROVAL_TIMEOUT_MS,
-      memory: {
-        enabled: true,
-        extractionCoalesceMs: options?.extractionCoalesceMs ?? EXTRACTION_COALESCE_MS,
+      toolsSecurity: {
+        approvalTimeoutMs: APPROVAL_TIMEOUT_MS,
       },
     },
     entries: options?.entries ?? [],

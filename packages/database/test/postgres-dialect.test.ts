@@ -894,7 +894,7 @@ describe('PostgreSQL Compatibility Helpers (pg-compat.ts) & MigrationRunner PG M
             maxStepsPerTurn: AUDIT_DEFAULT_MAX_STEPS,
             maxConcurrentTurns: AUDIT_DEFAULT_MAX_TURNS,
             defaultTemperature: AUDIT_DEFAULT_TEMP,
-            approvalTimeoutMs: AUDIT_DEFAULT_APPROVAL_MS,
+            toolsSecurity: { approvalTimeoutMs: AUDIT_DEFAULT_APPROVAL_MS },
           },
           entries: [],
         }

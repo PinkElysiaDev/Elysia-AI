@@ -1330,8 +1330,10 @@ export class AgentService extends Service implements AgentServiceApi {
     const approvalBroker = createApprovalBroker({
       db: this.serviceCtx.db,
       ctx: this.serviceCtx,
-      approvalTimeoutMs: this.options.approvalTimeoutMs ?? globalAgent.approvalTimeoutMs,
-      approvalSweepIntervalMs: this.options.approvalSweepIntervalMs,
+      approvalTimeoutMs:
+        this.options.approvalTimeoutMs ?? globalAgent.toolsSecurity?.approvalTimeoutMs,
+      approvalSweepIntervalMs:
+        this.options.approvalSweepIntervalMs ?? globalAgent.toolsSecurity?.approvalSweepIntervalMs,
       allowSelfApproval: () =>
         this.options.allowSelfApproval ??
         this.serviceCtx.config.getSnapshot().data.agent.toolsSecurity?.allowSelfApproval ??

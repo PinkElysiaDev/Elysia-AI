@@ -15,7 +15,6 @@ import {
 import {
   type AdminApprovalTarget,
   type AdminApprovalTargetResolver,
-  type BotAgentFusionConfigInput,
   BotAgentFusionService,
   type BotAgentFusionServiceOptions,
 } from '@elysia-ai/bot-agent'
@@ -127,20 +126,6 @@ const BOOTSTRAP_ENTRY_BASENAMES: ReadonlySet<string> = new Set(['bootstrap.ts', 
 const WEBUI_CLIENT_PACKAGE_NAME = '@elysia-ai/webui-client'
 const WEBUI_CLIENT_INDEX_FILENAME = 'index.html'
 const WORKSPACE_WEBUI_CLIENT_DIST_RELATIVE_PATH = '../../../packages/webui-client/dist'
-const AGENT_LOOP_NON_NEG_INT_KEYS = [
-  'maxAutoContinuations',
-  'maxReactiveCompactsPerTurn',
-  'maxStopHookRetries',
-  'llmTransientMaxRetries',
-] as const
-const AGENT_LOOP_POS_INT_KEYS = [
-  'llmRequestTimeoutMs',
-  'maxQueuedSessions',
-  'shutdownGraceMs',
-] as const
-const AGENT_DIRECT_SUBCONFIG_ALIASES: readonly (readonly [string, string])[] = [
-  ['skillsConfig', 'skills'],
-]
 
 /**
  * Options accepted by {@link startWorkerBootstrap}.
@@ -574,81 +559,6 @@ function createDatabaseCoordinator(
   return { mount, reload }
 }
 
-function readNestedRecord(
-  source: object | undefined,
-  key: string,
-): Readonly<Record<string, unknown>> | undefined {
-  if (source === undefined) return undefined
-  const candidate: unknown = Reflect.get(source, key)
-  return isPlainRecord(candidate) ? candidate : undefined
-}
-
-function readOptionalFiniteNumber(
-  source: Readonly<Record<string, unknown>> | undefined,
-  key: string,
-): number | undefined {
-  const value = source?.[key]
-  return typeof value === 'number' && Number.isFinite(value) ? value : undefined
-}
-
-function readOptionalNonNegativeInt(
-  source: Readonly<Record<string, unknown>> | undefined,
-  key: string,
-): number | undefined {
-  const value = readOptionalFiniteNumber(source, key)
-  return value !== undefined && Number.isInteger(value) && value >= 0 ? value : undefined
-}
-
-function readOptionalPositiveInt(
-  source: Readonly<Record<string, unknown>> | undefined,
-  key: string,
-): number | undefined {
-  const value = readOptionalNonNegativeInt(source, key)
-  return value !== undefined && value >= 1 ? value : undefined
-}
-
-function readOptionalBoolean(
-  source: Readonly<Record<string, unknown>> | undefined,
-  key: string,
-): boolean | undefined {
-  const value = source?.[key]
-  return typeof value === 'boolean' ? value : undefined
-}
-
-function readOptionalNonEmptyString(
-  source: Readonly<Record<string, unknown>> | undefined,
-  key: string,
-): string | undefined {
-  const value = source?.[key]
-  return typeof value === 'string' && value.trim().length > 0 ? value : undefined
-}
-
-function readOptionalStringArray(
-  source: Readonly<Record<string, unknown>> | undefined,
-  key: string,
-): readonly string[] | undefined {
-  const value = source?.[key]
-  if (!Array.isArray(value)) return undefined
-  const strings = value.filter((item): item is string => typeof item === 'string')
-  return strings.length === value.length ? strings : undefined
-}
-
-function readOptionalStringArrayMap(
-  source: Readonly<Record<string, unknown>> | undefined,
-  key: string,
-): Readonly<Record<string, readonly string[]>> | undefined {
-  const record = readNestedRecord(source, key)
-  if (record === undefined) return undefined
-  const output: Record<string, readonly string[]> = {}
-  for (const [entryKey, rawList] of Object.entries(record)) {
-    if (!Array.isArray(rawList) || !rawList.every((item) => typeof item === 'string')) {
-      continue
-    }
-    output[entryKey] = rawList
-  }
-  return Object.keys(output).length > 0 ? output : undefined
-}
-
 function parseSandboxMode(raw: unknown): SandboxMode | undefined {
   if (
     raw === SandboxMode.OFF ||
@@ -667,106 +577,15 @@ function setDefinedProperty(target: Record<string, unknown>, key: string, value:
 }
 
 function buildLlmServiceOptions(snapshot: ElysiaRootConfig): LlmServiceOptions {
-  const agentRecord = readNestedRecord(snapshot, 'agent')
-  const llmSection = readNestedRecord(snapshot, 'llm') ?? readNestedRecord(agentRecord, 'llm')
-  const loopSection = readNestedRecord(agentRecord, 'loop')
   const options: Record<string, unknown> = {}
-
-  setDefinedProperty(
-    options,
-    'defaultMaxRetries',
-    readOptionalNonNegativeInt(llmSection, 'defaultMaxRetries') ??
-      readOptionalNonNegativeInt(agentRecord, 'llmTransientMaxRetries') ??
-      readOptionalNonNegativeInt(loopSection, 'llmTransientMaxRetries'),
-  )
-  setDefinedProperty(
-    options,
-    'retryBaseDelayMs',
-    readOptionalPositiveInt(llmSection, 'retryBaseDelayMs') ??
-      readOptionalPositiveInt(agentRecord, 'retryBaseDelayMs'),
-  )
-  setDefinedProperty(
-    options,
-    'maxRetryDelayMs',
-    readOptionalPositiveInt(llmSection, 'maxRetryDelayMs') ??
-      readOptionalPositiveInt(agentRecord, 'maxRetryDelayMs'),
-  )
-  setDefinedProperty(
-    options,
-    'retryJitterRatio',
-    readOptionalFiniteNumber(llmSection, 'retryJitterRatio') ??
-      readOptionalFiniteNumber(agentRecord, 'retryJitterRatio'),
-  )
-  setDefinedProperty(
-    options,
-    'defaultFallbackModels',
-    readOptionalStringArray(llmSection, 'defaultFallbackModels') ??
-      readOptionalStringArray(agentRecord, 'defaultFallbackModels'),
-  )
-  setDefinedProperty(
-    options,
-    'fallbackModelsByModel',
-    readOptionalStringArrayMap(llmSection, 'fallbackModelsByModel') ??
-      readOptionalStringArrayMap(agentRecord, 'fallbackModelsByModel'),
-  )
+  setDefinedProperty(options, 'defaultMaxRetries', snapshot.agent.llmTransientMaxRetries)
   return options as LlmServiceOptions
-}
-
-function assignOptionalAgentLoopFields(
-  target: Record<string, unknown>,
-  loopSection: Readonly<Record<string, unknown>> | undefined,
-  agentRecord: Readonly<Record<string, unknown>> | undefined,
-  toolsSecurity: Readonly<Record<string, unknown>> | undefined,
-): void {
-  for (const key of AGENT_LOOP_NON_NEG_INT_KEYS) {
-    setDefinedProperty(
-      target,
-      key,
-      readOptionalNonNegativeInt(loopSection, key) ?? readOptionalNonNegativeInt(agentRecord, key),
-    )
-  }
-  for (const key of AGENT_LOOP_POS_INT_KEYS) {
-    setDefinedProperty(
-      target,
-      key,
-      readOptionalPositiveInt(loopSection, key) ?? readOptionalPositiveInt(agentRecord, key),
-    )
-  }
-  setDefinedProperty(
-    target,
-    'enableStreamingToolPrefetch',
-    readOptionalBoolean(loopSection, 'enableStreamingToolPrefetch') ??
-      readOptionalBoolean(agentRecord, 'enableStreamingToolPrefetch'),
-  )
-  setDefinedProperty(
-    target,
-    'reactiveCompactMinReclaimRatio',
-    readOptionalFiniteNumber(loopSection, 'reactiveCompactMinReclaimRatio') ??
-      readOptionalFiniteNumber(agentRecord, 'reactiveCompactMinReclaimRatio'),
-  )
-  setDefinedProperty(
-    target,
-    'defaultToolTimeoutMs',
-    readOptionalPositiveInt(toolsSecurity, 'defaultToolTimeoutMs') ??
-      readOptionalPositiveInt(loopSection, 'defaultToolTimeoutMs') ??
-      readOptionalPositiveInt(agentRecord, 'defaultToolTimeoutMs'),
-  )
-  setDefinedProperty(
-    target,
-    'maxParallelToolsPerStep',
-    readOptionalPositiveInt(toolsSecurity, 'maxParallelToolsPerStep') ??
-      readOptionalPositiveInt(loopSection, 'maxParallelToolsPerStep') ??
-      readOptionalPositiveInt(agentRecord, 'maxParallelToolsPerStep'),
-  )
 }
 
 function buildAgentLoopConfig(
   kernel: KernelHandle,
   snapshot: ElysiaRootConfig,
-  agentRecord: Readonly<Record<string, unknown>> | undefined,
-  toolsSecurity: Readonly<Record<string, unknown>> | undefined,
 ): Partial<AgentLoopConfig> {
-  const loopSection = readNestedRecord(agentRecord, 'loop')
   const loopConfig: Record<string, unknown> = {}
   const readLiveAgent = (): ElysiaRootConfig['agent'] => {
     const liveConfig = kernel.root.get(CONFIG_SERVICE_KEY, true) as ConfigService | undefined
@@ -779,8 +598,40 @@ function buildAgentLoopConfig(
     defaultTemperature: { enumerable: true, get: () => readLiveAgent().defaultTemperature },
     maxStepsPerTurn: { enumerable: true, get: () => readLiveAgent().maxStepsPerTurn },
     maxConcurrentTurns: { enumerable: true, get: () => readLiveAgent().maxConcurrentTurns },
+    maxAutoContinuations: { enumerable: true, get: () => readLiveAgent().maxAutoContinuations },
+    enableStreamingToolPrefetch: {
+      enumerable: true,
+      get: () => readLiveAgent().enableStreamingToolPrefetch,
+    },
+    maxStopHookRetries: { enumerable: true, get: () => readLiveAgent().maxStopHookRetries },
+    llmRequestTimeoutMs: { enumerable: true, get: () => readLiveAgent().llmRequestTimeoutMs },
+    llmTransientMaxRetries: {
+      enumerable: true,
+      get: () => readLiveAgent().llmTransientMaxRetries,
+    },
+    maxQueuedSessions: { enumerable: true, get: () => readLiveAgent().maxQueuedSessions },
+    maxQueuedTurnsPerSession: {
+      enumerable: true,
+      get: () => readLiveAgent().maxQueuedTurnsPerSession,
+    },
+    shutdownGraceMs: { enumerable: true, get: () => readLiveAgent().shutdownGraceMs },
+    maxReactiveCompactsPerTurn: {
+      enumerable: true,
+      get: () => readLiveAgent().compaction?.maxReactiveCompactsPerTurn,
+    },
+    reactiveCompactMinReclaimRatio: {
+      enumerable: true,
+      get: () => readLiveAgent().compaction?.reactiveCompactMinReclaimRatio,
+    },
+    defaultToolTimeoutMs: {
+      enumerable: true,
+      get: () => readLiveAgent().toolsSecurity?.defaultToolTimeoutMs,
+    },
+    maxParallelToolsPerStep: {
+      enumerable: true,
+      get: () => readLiveAgent().toolsSecurity?.maxParallelToolsPerStep,
+    },
   })
-  assignOptionalAgentLoopFields(loopConfig, loopSection, agentRecord, toolsSecurity)
   return loopConfig as Partial<AgentLoopConfig>
 }
 
@@ -792,54 +643,38 @@ interface ParsedSandboxConfig {
 
 function buildParsedSandboxConfig(
   mode: SandboxMode,
-  sandboxRecord: Readonly<Record<string, unknown>> | undefined,
+  sandbox: NonNullable<NonNullable<ElysiaRootConfig['agent']['toolsSecurity']>['sandbox']>,
   rootDir: string,
 ): ParsedSandboxConfig {
-  const workspaceRoot = readOptionalNonEmptyString(sandboxRecord, 'workspaceRoot') ?? rootDir
-  const isNetworkAllowed =
-    readOptionalBoolean(sandboxRecord, 'isNetworkAllowed') ??
-    readOptionalBoolean(sandboxRecord, 'allowNetwork')
-  const isEscalationApprovalAllowed =
-    readOptionalBoolean(sandboxRecord, 'isEscalationApprovalAllowed') ??
-    readOptionalBoolean(sandboxRecord, 'allowEscalationApproval')
-  const deniedPaths = readOptionalStringArray(sandboxRecord, 'deniedPaths')
   const policy: SandboxPolicy = {
     mode,
-    workspaceRoot,
-    ...(isNetworkAllowed !== undefined ? { isNetworkAllowed } : {}),
-    ...(isEscalationApprovalAllowed !== undefined ? { isEscalationApprovalAllowed } : {}),
-    ...(deniedPaths !== undefined ? { deniedPaths } : {}),
+    workspaceRoot: sandbox.workspaceRoot ?? rootDir,
+    ...(sandbox.allowNetwork !== undefined ? { isNetworkAllowed: sandbox.allowNetwork } : {}),
+    ...(sandbox.allowEscalationApproval !== undefined
+      ? { isEscalationApprovalAllowed: sandbox.allowEscalationApproval }
+      : {}),
+    ...(sandbox.deniedPaths !== undefined ? { deniedPaths: sandbox.deniedPaths } : {}),
   }
   return {
     policy,
-    envAllowlist: readOptionalStringArray(sandboxRecord, 'envAllowlist'),
-    isStrictKernelIsolationRequired: readOptionalBoolean(
-      sandboxRecord,
-      'isStrictKernelIsolationRequired',
-    ),
+    envAllowlist: sandbox.envAllowlist,
+    isStrictKernelIsolationRequired: sandbox.strictKernelIsolation,
   }
 }
 
 async function resolveAgentSandboxOptions(
-  agentRecord: Readonly<Record<string, unknown>> | undefined,
-  toolsSecurity: Readonly<Record<string, unknown>> | undefined,
+  snapshot: ElysiaRootConfig,
   rootDir: string,
 ): Promise<Pick<AgentServiceOptions, 'sandboxMode' | 'sandboxPolicy' | 'sandboxBackend'>> {
-  const rawSandbox: unknown =
-    (toolsSecurity !== undefined ? Reflect.get(toolsSecurity, 'sandbox') : undefined) ??
-    (agentRecord !== undefined ? Reflect.get(agentRecord, 'sandbox') : undefined)
-  if (rawSandbox === undefined) return {}
+  const sandbox = snapshot.agent.toolsSecurity?.sandbox
+  if (sandbox === undefined) return {}
 
-  const sandboxRecord = isPlainRecord(rawSandbox) ? rawSandbox : undefined
-  const mode =
-    typeof rawSandbox === 'string'
-      ? parseSandboxMode(rawSandbox)
-      : parseSandboxMode(sandboxRecord?.mode)
+  const mode = parseSandboxMode(sandbox.mode)
   if (mode === undefined || mode === SandboxMode.OFF) {
     return mode === SandboxMode.OFF ? { sandboxMode: SandboxMode.OFF } : {}
   }
 
-  const parsed = buildParsedSandboxConfig(mode, sandboxRecord, rootDir)
+  const parsed = buildParsedSandboxConfig(mode, sandbox, rootDir)
   const sandboxBackend = await createSandboxBackend({
     mode,
     workspaceRoot: parsed.policy.workspaceRoot,
@@ -858,144 +693,56 @@ function nonEmptyRecordOrUndefined(
 }
 
 function buildSpillSubconfig(
-  agentRecord: Readonly<Record<string, unknown>> | undefined,
+  agent: ElysiaRootConfig['agent'],
 ): Readonly<Record<string, unknown>> | undefined {
-  const explicit =
-    readNestedRecord(agentRecord, 'spillConfig') ?? readNestedRecord(agentRecord, 'spill')
-  if (explicit !== undefined) return explicit
   const mapped: Record<string, unknown> = {}
-  setDefinedProperty(
-    mapped,
-    'spillThresholdBytes',
-    readOptionalPositiveInt(agentRecord, 'spillThresholdBytes'),
-  )
-  setDefinedProperty(
-    mapped,
-    'spillPreviewChars',
-    readOptionalPositiveInt(agentRecord, 'spillPreviewChars'),
-  )
-  return nonEmptyRecordOrUndefined(mapped)
-}
-
-function buildMicrocompactSection(
-  rawMicrocompact: Readonly<Record<string, unknown>> | undefined,
-): Readonly<Record<string, unknown>> | undefined {
-  if (rawMicrocompact === undefined) return undefined
-  const mapped: Record<string, unknown> = {}
-  setDefinedProperty(mapped, 'enabled', readOptionalBoolean(rawMicrocompact, 'enabled'))
-  setDefinedProperty(
-    mapped,
-    'keepRecentToolResults',
-    readOptionalNonNegativeInt(rawMicrocompact, 'keepRecentToolResults'),
-  )
-  setDefinedProperty(
-    mapped,
-    'inlineCharLimit',
-    readOptionalPositiveInt(rawMicrocompact, 'inlineCharLimit'),
-  )
-  return nonEmptyRecordOrUndefined(mapped)
-}
-
-function buildAutoCompactSection(
-  rawCompaction: Readonly<Record<string, unknown>> | undefined,
-): Readonly<Record<string, unknown>> | undefined {
-  if (rawCompaction === undefined) return undefined
-  const mapped: Record<string, unknown> = {}
-  setDefinedProperty(
-    mapped,
-    'autoCompactRatio',
-    readOptionalFiniteNumber(rawCompaction, 'autoCompactRatio'),
-  )
-  setDefinedProperty(
-    mapped,
-    'keepTailTurns',
-    readOptionalNonNegativeInt(rawCompaction, 'keepTailTurns'),
-  )
-  setDefinedProperty(
-    mapped,
-    'summaryModelId',
-    readOptionalNonEmptyString(rawCompaction, 'summaryModelId'),
-  )
+  setDefinedProperty(mapped, 'spillThresholdBytes', agent.spillThresholdBytes)
+  setDefinedProperty(mapped, 'spillPreviewChars', agent.spillPreviewChars)
   return nonEmptyRecordOrUndefined(mapped)
 }
 
 function buildCompactionSubconfig(
-  agentRecord: Readonly<Record<string, unknown>> | undefined,
+  agent: ElysiaRootConfig['agent'],
 ): Readonly<Record<string, unknown>> | undefined {
-  const explicit = readNestedRecord(agentRecord, 'compactionConfig')
-  if (explicit !== undefined) return explicit
-
-  const rawCompaction = readNestedRecord(agentRecord, 'compaction')
-  const rawMicrocompact = readNestedRecord(agentRecord, 'microcompact')
-  const isNestedCompaction =
-    rawCompaction !== undefined &&
-    ('microcompact' in rawCompaction ||
-      'autoCompact' in rawCompaction ||
-      'reactiveCompact' in rawCompaction)
-  if (isNestedCompaction) {
-    if (rawMicrocompact !== undefined && !('microcompact' in rawCompaction)) {
-      return { ...rawCompaction, microcompact: buildMicrocompactSection(rawMicrocompact) }
-    }
-    return rawCompaction
-  }
-
   const mapped: Record<string, unknown> = {}
-  setDefinedProperty(mapped, 'microcompact', buildMicrocompactSection(rawMicrocompact))
-  setDefinedProperty(mapped, 'autoCompact', buildAutoCompactSection(rawCompaction))
+  if (agent.microcompact !== undefined) {
+    const micro: Record<string, unknown> = {}
+    setDefinedProperty(micro, 'enabled', agent.microcompact.enabled)
+    setDefinedProperty(micro, 'keepRecentToolResults', agent.microcompact.keepRecentToolResults)
+    setDefinedProperty(micro, 'inlineCharLimit', agent.microcompact.inlineCharLimit)
+    setDefinedProperty(mapped, 'microcompact', nonEmptyRecordOrUndefined(micro))
+  }
+  if (agent.compaction !== undefined) {
+    const auto: Record<string, unknown> = {}
+    setDefinedProperty(auto, 'autoCompactRatio', agent.compaction.autoCompactRatio)
+    setDefinedProperty(auto, 'keepTailTurns', agent.compaction.keepTailTurns)
+    setDefinedProperty(auto, 'summaryModelId', agent.compaction.summaryModelId)
+    setDefinedProperty(mapped, 'autoCompact', nonEmptyRecordOrUndefined(auto))
+
+    const reactive: Record<string, unknown> = {}
+    setDefinedProperty(reactive, 'maxAttemptsPerTurn', agent.compaction.maxReactiveCompactsPerTurn)
+    setDefinedProperty(
+      reactive,
+      'minReclaimRatio',
+      agent.compaction.reactiveCompactMinReclaimRatio,
+    )
+    setDefinedProperty(mapped, 'reactiveCompact', nonEmptyRecordOrUndefined(reactive))
+  }
   return nonEmptyRecordOrUndefined(mapped)
 }
 
 function buildSubagentsSubconfig(
-  agentRecord: Readonly<Record<string, unknown>> | undefined,
+  agent: ElysiaRootConfig['agent'],
 ): Readonly<Record<string, unknown>> | undefined {
-  const raw =
-    readNestedRecord(agentRecord, 'subagentsConfig') ?? readNestedRecord(agentRecord, 'subagents')
+  const raw = agent.subagents
   if (raw === undefined) return undefined
   const mapped: Record<string, unknown> = {}
-  setDefinedProperty(
-    mapped,
-    'isEnabled',
-    readOptionalBoolean(raw, 'isEnabled') ?? readOptionalBoolean(raw, 'enabled'),
-  )
-  setDefinedProperty(mapped, 'profileRoots', readOptionalStringArray(raw, 'profileRoots'))
-  setDefinedProperty(
-    mapped,
-    'maxConcurrentSubagents',
-    readOptionalPositiveInt(raw, 'maxConcurrentSubagents') ??
-      readOptionalPositiveInt(raw, 'maxConcurrent'),
-  )
-  setDefinedProperty(
-    mapped,
-    'maxSubagentDepth',
-    readOptionalNonNegativeInt(raw, 'maxSubagentDepth') ??
-      readOptionalNonNegativeInt(raw, 'maxDepth'),
-  )
-  setDefinedProperty(mapped, 'defaultMaxSteps', readOptionalPositiveInt(raw, 'defaultMaxSteps'))
-  setDefinedProperty(mapped, 'shutdownGraceMs', readOptionalPositiveInt(raw, 'shutdownGraceMs'))
+  setDefinedProperty(mapped, 'isEnabled', raw.enabled)
+  setDefinedProperty(mapped, 'profileRoots', raw.profileRoots)
+  setDefinedProperty(mapped, 'maxConcurrentSubagents', raw.maxConcurrent)
+  setDefinedProperty(mapped, 'maxSubagentDepth', raw.maxDepth)
+  setDefinedProperty(mapped, 'defaultMaxSteps', raw.defaultMaxSteps)
   return nonEmptyRecordOrUndefined(mapped)
-}
-
-function assignOptionalAgentSubconfigs(
-  target: Record<string, unknown>,
-  agentRecord: Readonly<Record<string, unknown>> | undefined,
-  toolsSecurity: Readonly<Record<string, unknown>> | undefined,
-): void {
-  setDefinedProperty(target, 'spillConfig', buildSpillSubconfig(agentRecord))
-  setDefinedProperty(target, 'compactionConfig', buildCompactionSubconfig(agentRecord))
-  setDefinedProperty(target, 'subagentsConfig', buildSubagentsSubconfig(agentRecord))
-  for (const [optionKey, shortKey] of AGENT_DIRECT_SUBCONFIG_ALIASES) {
-    setDefinedProperty(
-      target,
-      optionKey,
-      readNestedRecord(agentRecord, optionKey) ?? readNestedRecord(agentRecord, shortKey),
-    )
-  }
-  const eagerToolSoftLimit =
-    readOptionalPositiveInt(toolsSecurity, 'eagerToolSoftLimit') ??
-    readOptionalPositiveInt(agentRecord, 'eagerToolSoftLimit')
-  if (eagerToolSoftLimit !== undefined) {
-    target.toolSearch = { eagerToolSoftLimit }
-  }
 }
 
 async function buildAgentServiceOptions(
@@ -1003,33 +750,29 @@ async function buildAgentServiceOptions(
   snapshot: ElysiaRootConfig,
   rootDir: string,
 ): Promise<AgentServiceOptions> {
-  const agentRecord = readNestedRecord(snapshot, 'agent')
-  const toolsSecurity =
-    readNestedRecord(agentRecord, 'toolsSecurity') ?? readNestedRecord(snapshot, 'toolsSecurity')
-  const sandboxOptions = await resolveAgentSandboxOptions(agentRecord, toolsSecurity, rootDir)
+  const toolsSecurity = snapshot.agent.toolsSecurity
+  const sandboxOptions = await resolveAgentSandboxOptions(snapshot, rootDir)
 
   const options: Record<string, unknown> = {
     workspaceRoot: rootDir,
     redactor: kernel.redactor,
-    loopConfig: buildAgentLoopConfig(kernel, snapshot, agentRecord, toolsSecurity),
-    approvalTimeoutMs:
-      readOptionalPositiveInt(toolsSecurity, 'approvalTimeoutMs') ??
-      snapshot.agent.approvalTimeoutMs,
+    loopConfig: buildAgentLoopConfig(kernel, snapshot),
     ...sandboxOptions,
   }
-  setDefinedProperty(
-    options,
-    'approvalSweepIntervalMs',
-    readOptionalPositiveInt(toolsSecurity, 'approvalSweepIntervalMs') ??
-      readOptionalPositiveInt(agentRecord, 'approvalSweepIntervalMs'),
-  )
+  setDefinedProperty(options, 'approvalTimeoutMs', toolsSecurity?.approvalTimeoutMs)
+  setDefinedProperty(options, 'approvalSweepIntervalMs', toolsSecurity?.approvalSweepIntervalMs)
   setDefinedProperty(
     options,
     'isAutoApproveLowRiskReadOnly',
-    readOptionalBoolean(toolsSecurity, 'autoApproveLowRiskReadOnly') ??
-      readOptionalBoolean(agentRecord, 'autoApproveLowRiskReadOnly'),
+    toolsSecurity?.autoApproveLowRiskReadOnly,
   )
-  assignOptionalAgentSubconfigs(options, agentRecord, toolsSecurity)
+  setDefinedProperty(options, 'spillConfig', buildSpillSubconfig(snapshot.agent))
+  setDefinedProperty(options, 'compactionConfig', buildCompactionSubconfig(snapshot.agent))
+  setDefinedProperty(options, 'subagentsConfig', buildSubagentsSubconfig(snapshot.agent))
+  setDefinedProperty(options, 'skillsConfig', snapshot.agent.skills)
+  if (toolsSecurity?.eagerToolSoftLimit !== undefined) {
+    options.toolSearch = { eagerToolSoftLimit: toolsSecurity.eagerToolSoftLimit }
+  }
   return options as AgentServiceOptions
 }
 
@@ -1123,17 +866,12 @@ function createAdminApprovalTargetResolver(kernel: KernelHandle): AdminApprovalT
   }
 }
 
-function buildFusionServiceOptions(
-  kernel: KernelHandle,
-  snapshot: ElysiaRootConfig,
-): BotAgentFusionServiceOptions {
-  const agentRecord = readNestedRecord(snapshot, 'agent')
-  const fusionSection =
-    readNestedRecord(snapshot, 'fusion') ?? readNestedRecord(agentRecord, 'fusion')
+function buildFusionServiceOptions(kernel: KernelHandle): BotAgentFusionServiceOptions {
+  // Omit static `config` so BotAgentFusionService hot-reads `ctx.config.getSnapshot().data.fusion`
+  // and inherits `runtime.nicknames` on L0 updates.
   return {
     redactor: kernel.redactor,
     resolveAdminTargets: createAdminApprovalTargetResolver(kernel),
-    ...(fusionSection !== undefined ? { config: fusionSection as BotAgentFusionConfigInput } : {}),
   }
 }
 
@@ -1152,7 +890,7 @@ export async function buildCoreBusinessMountPlan(
   const snapshot = kernel.root.config.getSnapshot().data
   const llmOptions = buildLlmServiceOptions(snapshot)
   const agentOptions = await buildAgentServiceOptions(kernel, snapshot, rootDir)
-  const fusionOptions = buildFusionServiceOptions(kernel, snapshot)
+  const fusionOptions = buildFusionServiceOptions(kernel)
 
   return [
     { plugin: ProtocolService as KernelPlugin<Record<string, unknown>> },

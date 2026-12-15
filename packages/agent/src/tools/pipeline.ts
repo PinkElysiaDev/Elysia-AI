@@ -132,6 +132,7 @@ export const ToolsSecurityConfigSchema = z
       .max(MAX_CONFIG_SWEEP_INTERVAL_MS)
       .default(DEFAULT_APPROVAL_SWEEP_INTERVAL_MS),
     autoApproveLowRiskReadOnly: z.boolean().default(true),
+    allowSelfApproval: z.boolean().default(true),
     sandbox: z
       .object({
         mode: z
@@ -141,7 +142,10 @@ export const ToolsSecurityConfigSchema = z
         allowNetwork: z.boolean().default(false),
         allowEscalationApproval: z.boolean().default(true),
         deniedPaths: z.array(z.string()).default([...DEFAULT_SANDBOX_DENIED_PATHS]),
+        envAllowlist: z.array(z.string().min(1)).optional(),
+        strictKernelIsolation: z.boolean().default(false),
       })
+      .strict()
       .prefault({}),
   })
   .strict()

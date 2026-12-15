@@ -87,7 +87,9 @@ const FULL_ANNOTATED_JSONC = `{
     "maxStepsPerTurn": 24,
     "maxConcurrentTurns": 8,
     "defaultTemperature": 0.7,
-    "approvalTimeoutMs": 300000,
+    "toolsSecurity": {
+      "approvalTimeoutMs": 300000,
+    },
   },
   "entries": [
     {
@@ -283,7 +285,6 @@ describe('config diff, L0/L1/L2 reload tier classification, and patch redaction'
         log: {
           ...baseline.runtime.log,
           level: 'debug',
-          ringBufferSize: UPDATED_RING_BUFFER_SIZE,
         },
       },
       agent: {
@@ -307,11 +308,21 @@ describe('config diff, L0/L1/L2 reload tier classification, and patch redaction'
       expect.arrayContaining([
         '/runtime/prefixes',
         '/runtime/log/level',
-        '/runtime/log/ringBufferSize',
         '/agent/maxStepsPerTurn',
         '/webui/auth/mode',
       ]),
     )
+
+    // Boot-frozen ringBufferSize honestly requires L2 process restart.
+    const ringBufferDiff = computeConfigDiff(baseline, {
+      ...baseline,
+      runtime: {
+        ...baseline.runtime,
+        log: { ...baseline.runtime.log, ringBufferSize: UPDATED_RING_BUFFER_SIZE },
+      },
+    })
+    expect(ringBufferDiff.level).toBe(HotReloadLevel.L2_PROCESS_RESTART)
+    expect(ringBufferDiff.restartRequired).toBe(true)
   })
 
   it('classifies same-dialect database.url/pool, log.file.enabled, and entries changes as L1', () => {

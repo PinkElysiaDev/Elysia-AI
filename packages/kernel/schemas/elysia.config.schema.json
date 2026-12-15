@@ -17,7 +17,7 @@
           "items": { "type": "string" }
         },
         "nicknames": {
-          "default": ["爱莉", "Elysia"],
+          "default": ["爱莉希雅", "爱莉", "Elysia"],
           "reloadTier": "L0",
           "type": "array",
           "items": { "type": "string" }
@@ -217,21 +217,21 @@
             "autoProvisionUser": { "default": true, "reloadTier": "L0", "type": "boolean" },
             "cacheMaxSize": {
               "default": 10000,
-              "reloadTier": "L0",
+              "reloadTier": "L2",
               "type": "integer",
               "minimum": 256,
               "maximum": 100000
             },
             "cacheTtlMs": {
               "default": 60000,
-              "reloadTier": "L0",
+              "reloadTier": "L2",
               "type": "integer",
               "minimum": 5000,
               "maximum": 600000
             },
             "bindCodeTtlMs": {
               "default": 300000,
-              "reloadTier": "L0",
+              "reloadTier": "L2",
               "type": "integer",
               "minimum": 30000,
               "maximum": 900000
@@ -246,7 +246,7 @@
           "properties": {
             "tickIntervalMs": {
               "default": 1000,
-              "reloadTier": "L0",
+              "reloadTier": "L2",
               "type": "integer",
               "minimum": 500,
               "maximum": 10000
@@ -286,14 +286,14 @@
             },
             "leaseTimeoutMs": {
               "default": 300000,
-              "reloadTier": "L0",
+              "reloadTier": "L2",
               "type": "integer",
               "minimum": 5000,
               "maximum": 3600000
             },
             "batchSize": {
               "default": 20,
-              "reloadTier": "L0",
+              "reloadTier": "L2",
               "type": "integer",
               "minimum": 1,
               "maximum": 200
@@ -314,7 +314,7 @@
             },
             "ringBufferSize": {
               "default": 1000,
-              "reloadTier": "L0",
+              "reloadTier": "L2",
               "type": "integer",
               "minimum": 100,
               "maximum": 20000
@@ -515,14 +515,14 @@
           "properties": {
             "heartbeatMs": {
               "default": 20000,
-              "reloadTier": "L0",
+              "reloadTier": "L2",
               "type": "integer",
               "minimum": 5000,
               "maximum": 9007199254740991
             },
             "replayBufferSize": {
               "default": 2000,
-              "reloadTier": "L0",
+              "reloadTier": "L2",
               "type": "integer",
               "minimum": 200,
               "maximum": 20000
@@ -580,13 +580,6 @@
           "minimum": 0,
           "maximum": 2
         },
-        "approvalTimeoutMs": {
-          "default": 300000,
-          "reloadTier": "L0",
-          "type": "integer",
-          "minimum": 1000,
-          "maximum": 9007199254740991
-        },
         "maxAutoContinuations": {
           "default": 3,
           "reloadTier": "L0",
@@ -595,20 +588,6 @@
           "maximum": 10
         },
         "enableStreamingToolPrefetch": { "default": true, "reloadTier": "L0", "type": "boolean" },
-        "maxReactiveCompactsPerTurn": {
-          "default": 2,
-          "reloadTier": "L0",
-          "type": "integer",
-          "minimum": 0,
-          "maximum": 5
-        },
-        "reactiveCompactMinReclaimRatio": {
-          "default": 0.15,
-          "reloadTier": "L0",
-          "type": "number",
-          "minimum": 0.05,
-          "maximum": 0.9
-        },
         "maxStopHookRetries": {
           "default": 2,
           "reloadTier": "L0",
@@ -625,7 +604,7 @@
         },
         "llmTransientMaxRetries": {
           "default": 2,
-          "reloadTier": "L0",
+          "reloadTier": "L2",
           "type": "integer",
           "minimum": 0,
           "maximum": 10
@@ -653,14 +632,14 @@
         },
         "spillThresholdBytes": {
           "default": 16384,
-          "reloadTier": "L0",
+          "reloadTier": "L2",
           "type": "integer",
           "minimum": 1024,
           "maximum": 1048576
         },
         "spillPreviewChars": {
           "default": 2000,
-          "reloadTier": "L0",
+          "reloadTier": "L2",
           "type": "integer",
           "minimum": 200,
           "maximum": 8000
@@ -706,116 +685,20 @@
               "minimum": 0,
               "maximum": 20
             },
-            "summaryModelId": { "reloadTier": "L0", "type": "string", "minLength": 1 }
-          },
-          "additionalProperties": false,
-          "reloadTier": "L0"
-        },
-        "memory": {
-          "default": {},
-          "type": "object",
-          "properties": {
-            "enabled": { "default": true, "reloadTier": "L0", "type": "boolean" },
-            "recallMaxItems": {
-              "default": 12,
-              "reloadTier": "L0",
+            "summaryModelId": { "reloadTier": "L0", "type": "string", "minLength": 1 },
+            "maxReactiveCompactsPerTurn": {
+              "default": 2,
+              "reloadTier": "L2",
               "type": "integer",
-              "minimum": 1,
-              "maximum": 50
+              "minimum": 0,
+              "maximum": 5
             },
-            "recallTokenBudget": {
-              "default": 1500,
-              "reloadTier": "L0",
-              "type": "integer",
-              "minimum": 200,
-              "maximum": 8000
-            },
-            "extractionCoalesceMs": {
-              "default": 5000,
-              "reloadTier": "L0",
-              "type": "integer",
-              "minimum": 50,
-              "maximum": 60000
-            },
-            "extractionModelId": { "reloadTier": "L0", "type": "string", "minLength": 1 },
-            "dreamTriggerCount": {
-              "default": 100,
-              "reloadTier": "L0",
-              "type": "integer",
-              "minimum": 1,
-              "maximum": 1000
-            }
-          },
-          "additionalProperties": false,
-          "reloadTier": "L0"
-        },
-        "defaultToolTimeoutMs": {
-          "default": 30000,
-          "reloadTier": "L0",
-          "type": "integer",
-          "minimum": 50,
-          "maximum": 300000
-        },
-        "maxParallelToolsPerStep": {
-          "default": 6,
-          "reloadTier": "L0",
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 32
-        },
-        "eagerToolSoftLimit": {
-          "default": 15,
-          "reloadTier": "L0",
-          "type": "integer",
-          "minimum": 1,
-          "maximum": 50
-        },
-        "approvalSweepIntervalMs": {
-          "default": 5000,
-          "reloadTier": "L0",
-          "type": "integer",
-          "minimum": 1000,
-          "maximum": 60000
-        },
-        "autoApproveLowRiskReadOnly": { "default": true, "reloadTier": "L0", "type": "boolean" },
-        "sandbox": {
-          "type": "object",
-          "properties": {
-            "mode": {
-              "default": "off",
-              "reloadTier": "L0",
-              "type": "string",
-              "enum": ["off", "read-only", "workspace-write"]
-            },
-            "workspaceRoot": { "reloadTier": "L0", "type": "string", "minLength": 1 },
-            "allowNetwork": { "default": false, "reloadTier": "L0", "type": "boolean" },
-            "allowEscalationApproval": { "default": true, "reloadTier": "L0", "type": "boolean" },
-            "deniedPaths": {
-              "default": [
-                "~/.ssh",
-                "~/.aws",
-                "~/.gnupg",
-                "~/.kube",
-                "~/.docker",
-                "~/.npmrc",
-                "~/.netrc",
-                "~/.git-credentials",
-                "data/secrets.json",
-                "data/webui-auth.json"
-              ],
-              "reloadTier": "L0",
-              "type": "array",
-              "items": { "type": "string" }
-            },
-            "envAllowlist": {
-              "reloadTier": "L0",
-              "type": "array",
-              "items": { "type": "string", "minLength": 1 }
-            },
-            "isStrictKernelIsolationRequired": {
-              "default": false,
-              "reloadTier": "L0",
-              "type": "boolean"
+            "reactiveCompactMinReclaimRatio": {
+              "default": 0.15,
+              "reloadTier": "L2",
+              "type": "number",
+              "minimum": 0.05,
+              "maximum": 0.9
             }
           },
           "additionalProperties": false,
@@ -826,36 +709,45 @@
           "type": "object",
           "properties": {
             "defaultToolTimeoutMs": {
+              "default": 30000,
               "reloadTier": "L0",
               "type": "integer",
               "minimum": 50,
               "maximum": 300000
             },
             "maxParallelToolsPerStep": {
+              "default": 6,
               "reloadTier": "L0",
               "type": "integer",
               "minimum": 1,
               "maximum": 32
             },
             "eagerToolSoftLimit": {
-              "reloadTier": "L0",
+              "default": 15,
+              "reloadTier": "L2",
               "type": "integer",
               "minimum": 1,
               "maximum": 50
             },
             "approvalTimeoutMs": {
-              "reloadTier": "L0",
+              "default": 300000,
+              "reloadTier": "L2",
               "type": "integer",
               "minimum": 1000,
               "maximum": 9007199254740991
             },
             "approvalSweepIntervalMs": {
-              "reloadTier": "L0",
+              "default": 5000,
+              "reloadTier": "L2",
               "type": "integer",
               "minimum": 1000,
               "maximum": 60000
             },
-            "autoApproveLowRiskReadOnly": { "reloadTier": "L0", "type": "boolean" },
+            "autoApproveLowRiskReadOnly": {
+              "default": true,
+              "reloadTier": "L2",
+              "type": "boolean"
+            },
             "allowSelfApproval": { "default": true, "reloadTier": "L0", "type": "boolean" },
             "sandbox": {
               "default": {},
@@ -863,15 +755,15 @@
               "properties": {
                 "mode": {
                   "default": "off",
-                  "reloadTier": "L0",
+                  "reloadTier": "L2",
                   "type": "string",
                   "enum": ["off", "read-only", "workspace-write"]
                 },
-                "workspaceRoot": { "reloadTier": "L0", "type": "string", "minLength": 1 },
-                "allowNetwork": { "default": false, "reloadTier": "L0", "type": "boolean" },
+                "workspaceRoot": { "reloadTier": "L2", "type": "string", "minLength": 1 },
+                "allowNetwork": { "default": false, "reloadTier": "L2", "type": "boolean" },
                 "allowEscalationApproval": {
                   "default": true,
-                  "reloadTier": "L0",
+                  "reloadTier": "L2",
                   "type": "boolean"
                 },
                 "deniedPaths": {
@@ -887,23 +779,19 @@
                     "data/secrets.json",
                     "data/webui-auth.json"
                   ],
-                  "reloadTier": "L0",
+                  "reloadTier": "L2",
                   "type": "array",
                   "items": { "type": "string" }
                 },
                 "envAllowlist": {
-                  "reloadTier": "L0",
+                  "reloadTier": "L2",
                   "type": "array",
                   "items": { "type": "string", "minLength": 1 }
                 },
-                "isStrictKernelIsolationRequired": {
-                  "default": false,
-                  "reloadTier": "L0",
-                  "type": "boolean"
-                }
+                "strictKernelIsolation": { "default": false, "reloadTier": "L2", "type": "boolean" }
               },
               "additionalProperties": false,
-              "reloadTier": "L0"
+              "reloadTier": "L2"
             }
           },
           "additionalProperties": false,
@@ -915,138 +803,57 @@
           "properties": {
             "roots": {
               "default": ["skills", ".elysia/skills", ".agents/skills"],
-              "reloadTier": "L0",
+              "reloadTier": "L2",
               "type": "array",
               "items": { "type": "string", "minLength": 1 }
             },
             "indexTokenBudget": {
               "default": 800,
-              "reloadTier": "L0",
+              "reloadTier": "L2",
               "type": "integer",
               "minimum": 200,
               "maximum": 4000
             },
-            "enforceSkillGate428": { "default": true, "reloadTier": "L0", "type": "boolean" }
+            "enforceSkillGate428": { "default": true, "reloadTier": "L2", "type": "boolean" }
           },
           "additionalProperties": false,
-          "reloadTier": "L0"
-        },
-        "mcp": {
-          "default": {},
-          "type": "object",
-          "properties": {
-            "servers": {
-              "default": [],
-              "reloadTier": "L0",
-              "type": "array",
-              "items": {
-                "type": "object",
-                "properties": {
-                  "id": {
-                    "type": "string",
-                    "pattern": "^[a-z0-9][a-z0-9_-]{0,31}$",
-                    "reloadTier": "L0"
-                  },
-                  "transport": {
-                    "type": "string",
-                    "enum": ["stdio", "streamable_http"],
-                    "reloadTier": "L0"
-                  },
-                  "command": { "reloadTier": "L0", "type": "string", "minLength": 1 },
-                  "args": {
-                    "default": [],
-                    "reloadTier": "L0",
-                    "type": "array",
-                    "items": { "type": "string" }
-                  },
-                  "env": {
-                    "reloadTier": "L0",
-                    "type": "object",
-                    "propertyNames": { "type": "string" },
-                    "additionalProperties": { "type": "string" }
-                  },
-                  "cwd": { "reloadTier": "L0", "type": "string", "minLength": 1 },
-                  "url": { "reloadTier": "L0", "type": "string", "format": "uri" },
-                  "headers": {
-                    "reloadTier": "L0",
-                    "type": "object",
-                    "propertyNames": { "type": "string" },
-                    "additionalProperties": { "type": "string" }
-                  },
-                  "isolation": {
-                    "default": "workspace",
-                    "reloadTier": "L0",
-                    "type": "string",
-                    "enum": ["workspace", "per_session"]
-                  },
-                  "deferredTools": { "default": true, "reloadTier": "L0", "type": "boolean" },
-                  "enabled": { "default": true, "reloadTier": "L0", "type": "boolean" },
-                  "timeoutMs": {
-                    "reloadTier": "L0",
-                    "type": "integer",
-                    "minimum": 1000,
-                    "maximum": 300000
-                  },
-                  "allowPrivateNetwork": { "reloadTier": "L0", "type": "boolean" }
-                },
-                "required": ["id", "transport"],
-                "additionalProperties": false,
-                "reloadTier": "L0"
-              }
-            },
-            "callTimeoutMs": {
-              "default": 45000,
-              "reloadTier": "L0",
-              "type": "integer",
-              "minimum": 1000,
-              "maximum": 300000
-            },
-            "maxReconnectAttempts": {
-              "default": 8,
-              "reloadTier": "L0",
-              "type": "integer",
-              "minimum": 0,
-              "maximum": 20
-            }
-          },
-          "additionalProperties": false,
-          "reloadTier": "L0"
+          "reloadTier": "L2"
         },
         "subagents": {
           "default": {},
           "type": "object",
           "properties": {
-            "enabled": { "default": true, "reloadTier": "L0", "type": "boolean" },
+            "enabled": { "default": true, "reloadTier": "L2", "type": "boolean" },
             "profileRoots": {
               "default": [".elysia/agents", ".agents/agents"],
-              "reloadTier": "L0",
+              "reloadTier": "L2",
               "type": "array",
               "items": { "type": "string", "minLength": 1 }
             },
             "maxConcurrent": {
               "default": 8,
-              "reloadTier": "L0",
+              "reloadTier": "L2",
               "type": "integer",
               "minimum": 1,
               "maximum": 64
             },
             "maxDepth": {
               "default": 1,
-              "reloadTier": "L0",
+              "reloadTier": "L2",
               "type": "integer",
               "minimum": 0,
               "maximum": 5
             },
             "defaultMaxSteps": {
               "default": 12,
-              "reloadTier": "L0",
+              "reloadTier": "L2",
               "type": "integer",
               "minimum": 1,
               "maximum": 50
             }
           },
           "additionalProperties": false,
-          "reloadTier": "L0"
+          "reloadTier": "L2"
         }
       },
       "additionalProperties": false,
@@ -1083,7 +890,6 @@
             "mention": { "default": true, "reloadTier": "L0", "type": "boolean" },
             "replyToBot": { "default": true, "reloadTier": "L0", "type": "boolean" },
             "nicknames": {
-              "default": ["elysia", "爱莉希雅"],
               "reloadTier": "L0",
               "type": "array",
               "items": { "type": "string", "minLength": 1 }
@@ -1112,21 +918,21 @@
             },
             "maxAgeMs": {
               "default": 900000,
-              "reloadTier": "L0",
+              "reloadTier": "L2",
               "type": "integer",
               "minimum": 30000,
               "maximum": 3600000
             },
             "maxCharsPerMessage": {
               "default": 300,
-              "reloadTier": "L0",
+              "reloadTier": "L2",
               "type": "integer",
               "minimum": 50,
               "maximum": 2000
             },
             "maxTrackedChannels": {
               "default": 1000,
-              "reloadTier": "L0",
+              "reloadTier": "L2",
               "type": "integer",
               "minimum": 10,
               "maximum": 10000
@@ -1193,21 +999,21 @@
           "properties": {
             "minIntervalMsPerChannel": {
               "default": 1000,
-              "reloadTier": "L0",
+              "reloadTier": "L2",
               "type": "integer",
               "minimum": 100,
               "maximum": 10000
             },
             "burstSize": {
               "default": 3,
-              "reloadTier": "L0",
+              "reloadTier": "L2",
               "type": "integer",
               "minimum": 1,
               "maximum": 10
             }
           },
           "additionalProperties": false,
-          "reloadTier": "L0"
+          "reloadTier": "L2"
         },
         "approvalRelay": {
           "default": {},
@@ -1215,20 +1021,20 @@
           "properties": {
             "notifyMode": {
               "default": "channel_card",
-              "reloadTier": "L0",
+              "reloadTier": "L2",
               "type": "string",
               "enum": ["channel_card", "admin_dm", "both"]
             },
             "adminDedupWindowMs": {
               "default": 30000,
-              "reloadTier": "L0",
+              "reloadTier": "L2",
               "type": "integer",
               "minimum": 5000,
               "maximum": 300000
             }
           },
           "additionalProperties": false,
-          "reloadTier": "L0"
+          "reloadTier": "L2"
         }
       },
       "additionalProperties": false,

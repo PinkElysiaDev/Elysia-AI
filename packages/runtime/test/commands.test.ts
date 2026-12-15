@@ -168,7 +168,7 @@ class StubCommandsConfigService extends Service implements ConfigService {
         maxStepsPerTurn: DEFAULT_MAX_STEPS,
         maxConcurrentTurns: DEFAULT_MAX_TURNS,
         defaultTemperature: DEFAULT_TEMPERATURE,
-        approvalTimeoutMs: DEFAULT_APPROVAL_TIMEOUT_MS,
+        toolsSecurity: { approvalTimeoutMs: DEFAULT_APPROVAL_TIMEOUT_MS },
       },
       entries: [],
     }

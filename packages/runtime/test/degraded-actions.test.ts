@@ -134,7 +134,7 @@ class StaticConfigService extends Service implements ConfigService {
         maxStepsPerTurn: 8,
         maxConcurrentTurns: 4,
         defaultTemperature: 0.7,
-        approvalTimeoutMs: 60_000,
+        toolsSecurity: { approvalTimeoutMs: 60_000 },
       },
       entries: [],
     }

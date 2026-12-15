@@ -8,7 +8,7 @@ import { z } from 'zod'
 
 const MIN_NON_EMPTY_LENGTH = 1
 
-const DEFAULT_TRIGGER_NICKNAMES: readonly string[] = Object.freeze(['elysia', '爱莉希雅'])
+const DEFAULT_TRIGGER_NICKNAMES: readonly string[] = Object.freeze(['爱莉希雅', '爱莉', 'Elysia'])
 
 const MIN_AMBIENT_MAX_MESSAGES = 1
 const MAX_AMBIENT_MAX_MESSAGES = 100

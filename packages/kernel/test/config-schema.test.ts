@@ -181,11 +181,8 @@ const FULL_DOCUMENTED_EXTENDED_CONFIG = {
     maxStepsPerTurn: 32,
     maxConcurrentTurns: 12,
     defaultTemperature: 0.5,
-    approvalTimeoutMs: 180_000,
     maxAutoContinuations: 4,
     enableStreamingToolPrefetch: false,
-    maxReactiveCompactsPerTurn: 3,
-    reactiveCompactMinReclaimRatio: 0.2,
     maxStopHookRetries: 3,
     llmRequestTimeoutMs: 90_000,
     llmTransientMaxRetries: 4,
@@ -202,21 +199,14 @@ const FULL_DOCUMENTED_EXTENDED_CONFIG = {
       autoCompactRatio: 0.8,
       keepTailTurns: 6,
       summaryModelId: 'anthropic/claude-haiku-4-5',
+      maxReactiveCompactsPerTurn: 3,
+      reactiveCompactMinReclaimRatio: 0.2,
     },
-    memory: {
-      enabled: true,
-      recallMaxItems: 16,
-      recallTokenBudget: 2_400,
-      extractionCoalesceMs: 8_000,
-      extractionModelId: 'anthropic/claude-haiku-4-5',
-      dreamTriggerCount: 200,
-    },
-    defaultToolTimeoutMs: 45_000,
-    maxParallelToolsPerStep: 8,
-    eagerToolSoftLimit: 20,
-    approvalSweepIntervalMs: 3_000,
-    autoApproveLowRiskReadOnly: false,
     toolsSecurity: {
+      defaultToolTimeoutMs: 45_000,
+      maxParallelToolsPerStep: 8,
+      eagerToolSoftLimit: 20,
+      approvalTimeoutMs: 180_000,
       approvalSweepIntervalMs: 2_500,
       autoApproveLowRiskReadOnly: false,
       sandbox: {
@@ -231,33 +221,6 @@ const FULL_DOCUMENTED_EXTENDED_CONFIG = {
       roots: ['skills', '.elysia/skills'],
       indexTokenBudget: 1_200,
       enforceSkillGate428: true,
-    },
-    mcp: {
-      servers: [
-        {
-          id: 'github',
-          transport: 'stdio' as const,
-          command: 'npx',
-          args: ['-y', '@modelcontextprotocol/server-github'],
-          env: { GITHUB_LOG_LEVEL: 'info' },
-          isolation: 'workspace' as const,
-          deferredTools: true,
-          enabled: true,
-        },
-        {
-          id: 'docs-http',
-          transport: 'streamable_http' as const,
-          url: 'https://mcp.elysia.example/rpc',
-          headers: { 'X-Client': 'elysia' },
-          isolation: 'per_session' as const,
-          deferredTools: false,
-          enabled: true,
-          timeoutMs: 30_000,
-          allowPrivateNetwork: false,
-        },
-      ],
-      callTimeoutMs: 60_000,
-      maxReconnectAttempts: 10,
     },
     subagents: {
       enabled: true,
@@ -372,19 +335,18 @@ describe('root config schema backward compatibility and prefault hydration', () 
     expect(starter.agent.compaction).toEqual({
       autoCompactRatio: EXPECTED_DEFAULT_AUTO_COMPACT_RATIO,
       keepTailTurns: EXPECTED_DEFAULT_KEEP_TAIL_TURNS,
+      maxReactiveCompactsPerTurn: 2,
+      reactiveCompactMinReclaimRatio: 0.15,
     })
-    expect(starter.agent.memory).toEqual({
-      enabled: true,
-      recallMaxItems: EXPECTED_DEFAULT_RECALL_ITEMS,
-      recallTokenBudget: EXPECTED_DEFAULT_RECALL_BUDGET,
-      extractionCoalesceMs: EXPECTED_DEFAULT_EXTRACTION_COALESCE_MS,
-      dreamTriggerCount: EXPECTED_DEFAULT_DREAM_TRIGGER_COUNT,
-    })
-    expect(starter.agent.defaultToolTimeoutMs).toBe(EXPECTED_DEFAULT_TOOL_TIMEOUT_MS)
-    expect(starter.agent.maxParallelToolsPerStep).toBe(EXPECTED_DEFAULT_MAX_PARALLEL_TOOLS)
-    expect(starter.agent.eagerToolSoftLimit).toBe(EXPECTED_DEFAULT_EAGER_TOOL_LIMIT)
-    expect(starter.agent.approvalSweepIntervalMs).toBe(EXPECTED_DEFAULT_APPROVAL_SWEEP_MS)
-    expect(starter.agent.autoApproveLowRiskReadOnly).toBe(true)
+    expect(starter.agent.toolsSecurity?.defaultToolTimeoutMs).toBe(EXPECTED_DEFAULT_TOOL_TIMEOUT_MS)
+    expect(starter.agent.toolsSecurity?.maxParallelToolsPerStep).toBe(
+      EXPECTED_DEFAULT_MAX_PARALLEL_TOOLS,
+    )
+    expect(starter.agent.toolsSecurity?.eagerToolSoftLimit).toBe(EXPECTED_DEFAULT_EAGER_TOOL_LIMIT)
+    expect(starter.agent.toolsSecurity?.approvalSweepIntervalMs).toBe(
+      EXPECTED_DEFAULT_APPROVAL_SWEEP_MS,
+    )
+    expect(starter.agent.toolsSecurity?.autoApproveLowRiskReadOnly).toBe(true)
     expect(starter.agent.toolsSecurity?.sandbox).toEqual({
       mode: 'off',
       allowNetwork: false,
@@ -401,17 +363,12 @@ describe('root config schema backward compatibility and prefault hydration', () 
         'data/secrets.json',
         'data/webui-auth.json',
       ],
-      isStrictKernelIsolationRequired: false,
+      strictKernelIsolation: false,
     })
     expect(starter.agent.skills).toEqual({
       roots: ['skills', '.elysia/skills', '.agents/skills'],
       indexTokenBudget: EXPECTED_DEFAULT_SKILL_TOKEN_BUDGET,
       enforceSkillGate428: true,
-    })
-    expect(starter.agent.mcp).toEqual({
-      servers: [],
-      callTimeoutMs: EXPECTED_DEFAULT_MCP_CALL_TIMEOUT_MS,
-      maxReconnectAttempts: EXPECTED_DEFAULT_MCP_RECONNECT_ATTEMPTS,
     })
     expect(starter.agent.subagents).toEqual({
       enabled: true,
@@ -463,7 +420,9 @@ describe('root config schema backward compatibility and prefault hydration', () 
     const first = ElysiaRootConfigSchema.parse({})
     const second = ElysiaRootConfigSchema.parse({})
     expect(first.agent.skills?.roots).not.toBe(second.agent.skills?.roots)
-    expect(first.fusion?.trigger?.nicknames).not.toBe(second.fusion?.trigger?.nicknames)
+    expect(first.runtime.nicknames).not.toBe(second.runtime.nicknames)
+    expect(first.runtime.nicknames).toEqual(['爱莉希雅', '爱莉', 'Elysia'])
+    expect(first.fusion?.trigger?.nicknames).toBeUndefined()
   })
 })
 
@@ -480,19 +439,18 @@ describe('full documented strict keys, reload tiers, and typo rejection', () => 
     expect(parsed.webui.basePath).toBe('/elysia')
     expect(parsed.webui.auth.allowObserver).toBe(false)
     expect(parsed.webui.trustedProxies).toEqual(['127.0.0.1/32', '10.0.0.0/8'])
-    expect(parsed.agent.mcp?.servers).toHaveLength(2)
-    expect(parsed.agent.mcp?.servers?.[0]?.id).toBe('github')
-    expect(parsed.agent.mcp?.servers?.[1]?.isolation).toBe('per_session')
+    expect(parsed.agent.compaction?.maxReactiveCompactsPerTurn).toBe(3)
+    expect(parsed.agent.compaction?.reactiveCompactMinReclaimRatio).toBe(0.2)
     expect(parsed.agent.toolsSecurity?.sandbox?.workspaceRoot).toBe('/workspace')
     expect(parsed.fusion?.delegatedPlatforms).toEqual(['bililive', 'bililive-open'])
     expect(parsed.fusion?.approvalRelay?.notifyMode).toBe('both')
 
     expect(resolvePointerReloadTier('/webui/basePath')).toBe(HotReloadLevel.L2_PROCESS_RESTART)
-    expect(resolvePointerReloadTier('/webui/ws/heartbeatMs')).toBe(HotReloadLevel.L0_HOT_READ)
+    expect(resolvePointerReloadTier('/webui/ws/heartbeatMs')).toBe(HotReloadLevel.L2_PROCESS_RESTART)
     expect(resolvePointerReloadTier('/webui/trustedProxies')).toBe(HotReloadLevel.L0_HOT_READ)
     expect(resolvePointerReloadTier('/runtime/filters/allowRegex')).toBe(HotReloadLevel.L0_HOT_READ)
     expect(resolvePointerReloadTier('/agent/toolsSecurity/sandbox/mode')).toBe(
-      HotReloadLevel.L0_HOT_READ,
+      HotReloadLevel.L2_PROCESS_RESTART,
     )
     expect(resolvePointerReloadTier('/fusion/mode')).toBe(HotReloadLevel.L0_HOT_READ)
   })
@@ -510,11 +468,13 @@ describe('full documented strict keys, reload tiers, and typo rejection', () => 
       { agent: { llmTransientMaxRetry: 2 } },
       { agent: { microcompact: { keepRecent: 4 } } },
       { agent: { compaction: { autoCompact: 0.75 } } },
-      { agent: { memory: { dreamTrigger: 100 } } },
+      { runtime: { log: { file: { dir: '../escape' } } } },
+      { agent: { memory: { enabled: true } } },
+      { agent: { mcp: { servers: [] } } },
+      { agent: { approvalTimeoutMs: 60_000 } },
+      { agent: { sandbox: { mode: 'off' } } },
       { agent: { toolsSecurity: { sandbox: { allowNet: true } } } },
       { agent: { skills: { enforceSkillGate: true } } },
-      { agent: { mcp: { servers: [{ id: 'bad__id', transport: 'stdio' }] } } },
-      { agent: { mcp: { servers: [{ id: 'ok-id', transport: 'stdio', extraKey: true }] } } },
       { agent: { subagents: { maxDepths: 2 } } },
       { fusion: { busyPolcy: 'followup' } },
       { fusion: { approvalRelay: { notifyMod: 'both' } } },
@@ -694,10 +654,8 @@ describe('generated Draft 2020-12 JSON Schema artifact', () => {
       llmTransientMaxRetries: expect.any(Object),
       microcompact: expect.any(Object),
       compaction: expect.any(Object),
-      memory: expect.any(Object),
       toolsSecurity: expect.any(Object),
       skills: expect.any(Object),
-      mcp: expect.any(Object),
       subagents: expect.any(Object),
     })
     expect(fusionProps).toMatchObject({

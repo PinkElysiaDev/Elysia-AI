@@ -480,9 +480,11 @@ function computeStrippedText(
 
   let text = h.toPlainText(elements.slice(startIndex)).trim()
   const lowerText = text.toLowerCase()
-  for (const nickname of nicknames) {
-    const trimmedNick = nickname.trim()
-    if (trimmedNick.length === 0) continue
+  const sortedNicknames = nicknames
+    .map((nickname) => nickname.trim())
+    .filter((nickname) => nickname.length > 0)
+    .sort((left, right) => right.length - left.length)
+  for (const trimmedNick of sortedNicknames) {
     if (lowerText.startsWith(trimmedNick.toLowerCase())) {
       text = text.slice(trimmedNick.length).replace(NICKNAME_SEPARATOR_PATTERN, '').trim()
       break

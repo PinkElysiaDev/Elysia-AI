@@ -47,7 +47,7 @@ const DEFAULT_CONFIG_JSONC_TEMPLATE = `{
   // 3. 运行时全局配置（绝大多数为 L0 热读生效）
   "runtime": {
     "prefixes": ["/", "."],
-    "nicknames": ["爱莉", "Elysia"],
+    "nicknames": ["爱莉希雅", "爱莉", "Elysia"],
     "defaultLocale": "zh-CN",
     "selfMessagePolicy": "observe-only",
     // 生产环境强制禁止明文密钥，敏感字段统一引用 \${secret:*} 或 \${env:*}
@@ -102,7 +102,9 @@ const DEFAULT_CONFIG_JSONC_TEMPLATE = `{
     "maxStepsPerTurn": 24,
     "maxConcurrentTurns": 8,
     "defaultTemperature": 0.7,
-    "approvalTimeoutMs": 300000
+    "toolsSecurity": {
+      "approvalTimeoutMs": 300000
+    }
   },
 
   // 7. 声明式插件 / 适配器 / 模型提供方条目列表（按稳定 id 最小化热对账）

@@ -886,10 +886,15 @@ describe('M1 Worker Bootstrap, Comment-Preserving Patch Audit & Node 24 Direct R
           maxStepsPerTurn: CUSTOM_MAX_STEPS,
           maxConcurrentTurns: CUSTOM_MAX_CONCURRENT,
           defaultTemperature: 0.5,
-          approvalTimeoutMs: CUSTOM_APPROVAL_TIMEOUT_MS,
           llmTransientMaxRetries: 4,
-          retryBaseDelayMs: 250,
+          compaction: {
+            autoCompactRatio: 0.8,
+            keepTailTurns: 6,
+            maxReactiveCompactsPerTurn: 3,
+            reactiveCompactMinReclaimRatio: 0.25,
+          },
           toolsSecurity: {
+            approvalTimeoutMs: CUSTOM_APPROVAL_TIMEOUT_MS,
             approvalSweepIntervalMs: 2_500,
             autoApproveLowRiskReadOnly: false,
             sandbox: {
@@ -919,7 +924,6 @@ describe('M1 Worker Bootstrap, Comment-Preserving Patch Audit & Node 24 Direct R
 
       expect(llmSpec?.config).toMatchObject({
         defaultMaxRetries: 4,
-        retryBaseDelayMs: 250,
       })
       expect(agentSpec?.config).toMatchObject({
         workspaceRoot: tempRoot,
@@ -928,6 +932,10 @@ describe('M1 Worker Bootstrap, Comment-Preserving Patch Audit & Node 24 Direct R
         approvalSweepIntervalMs: 2_500,
         isAutoApproveLowRiskReadOnly: false,
         sandboxMode: SandboxMode.WORKSPACE_WRITE,
+        compactionConfig: {
+          autoCompact: { autoCompactRatio: 0.8, keepTailTurns: 6 },
+          reactiveCompact: { maxAttemptsPerTurn: 3, minReclaimRatio: 0.25 },
+        },
       })
       expect(agentSpec?.config?.sandboxBackend).toBeDefined()
       expect(agentSpec?.config?.loopConfig).toMatchObject({
@@ -937,8 +945,8 @@ describe('M1 Worker Bootstrap, Comment-Preserving Patch Audit & Node 24 Direct R
       })
       expect(fusionSpec?.config).toMatchObject({
         redactor: kernel.redactor,
-        config: { coalesce: { enabled: false } },
       })
+      expect(fusionSpec?.config?.config).toBeUndefined()
 
       // When sandbox mode is explicitly 'off', no OS sandbox backend should be instantiated.
       fakeSnapshot.agent.toolsSecurity.sandbox.mode = SandboxMode.OFF
@@ -957,12 +965,8 @@ describe('M1 Worker Bootstrap, Comment-Preserving Patch Audit & Node 24 Direct R
             autoCompactRatio: 0.7,
             keepTailTurns: 3,
             summaryModelId: 'openai/gpt-5-nano',
-          },
-          memory: {
-            recallMaxItems: 8,
-            recallTokenBudget: 1_500,
-            extractionCoalesceMs: 12_000,
-            dreamTriggerCount: 15,
+            maxReactiveCompactsPerTurn: 4,
+            reactiveCompactMinReclaimRatio: 0.2,
           },
           subagents: {
             enabled: false,

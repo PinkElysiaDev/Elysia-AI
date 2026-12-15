@@ -362,9 +362,11 @@ function hasMediaElement(elements: readonly Element[]): boolean {
 function findMatchingLeadingToken(text: string, candidates: readonly string[]): string | null {
   const trimmed = text.trimStart()
   const lower = trimmed.toLowerCase()
-  for (const candidate of candidates) {
-    const token = candidate.trim()
-    if (token.length === 0) continue
+  const sortedTokens = candidates
+    .map((candidate) => candidate.trim())
+    .filter((token) => token.length > 0)
+    .sort((left, right) => right.length - left.length)
+  for (const token of sortedTokens) {
     if (lower.startsWith(token.toLowerCase())) {
       return token
     }
@@ -467,7 +469,9 @@ export class BotAgentFusionService extends Service implements BotAgentFusionApi 
 
   // Cordis wraps Service instances in a caller-tracking Proxy; TS `private` fields stay Proxy-safe.
   private readonly serviceCtx: Context
-  private readonly config: BotAgentFusionConfig
+  private readonly staticConfigOverride: BotAgentFusionConfig | null
+  private cachedLiveConfigRev: number | null = null
+  private cachedLiveConfig: BotAgentFusionConfig
   private readonly now: () => number
   private readonly scheduler: TimerScheduler | undefined
   private readonly redactor: SecretRedactor
@@ -506,7 +510,10 @@ export class BotAgentFusionService extends Service implements BotAgentFusionApi 
   constructor(ctx: Context, options?: BotAgentFusionServiceOptions) {
     super(ctx, BotAgentFusionService.provide)
     this.serviceCtx = ctx
-    this.config = parseBotAgentFusionConfig(options?.config)
+    this.staticConfigOverride =
+      options?.config !== undefined ? parseBotAgentFusionConfig(options.config) : null
+    this.cachedLiveConfig = this.staticConfigOverride ?? this.readLiveFusionConfig()
+    const initialConfig = this.cachedLiveConfig
     this.scheduler = options?.scheduler
     this.now = options?.now ?? options?.scheduler?.now ?? Date.now
     this.redactor = options?.redactor ?? createSecretRedactor()
@@ -515,16 +522,16 @@ export class BotAgentFusionService extends Service implements BotAgentFusionApi 
     this.isMemoryRecallEnabled = options?.isMemoryRecallEnabled !== false
 
     this.ambientBuffer = createAmbientBuffer({
-      maxMessagesPerChannel: this.config.ambient.maxMessagesPerChannel,
-      maxAgeMs: this.config.ambient.maxAgeMs,
-      maxCharsPerMessage: this.config.ambient.maxCharsPerMessage,
-      maxTrackedChannels: this.config.ambient.maxTrackedChannels,
+      maxMessagesPerChannel: initialConfig.ambient.maxMessagesPerChannel,
+      maxAgeMs: initialConfig.ambient.maxAgeMs,
+      maxCharsPerMessage: initialConfig.ambient.maxCharsPerMessage,
+      maxTrackedChannels: initialConfig.ambient.maxTrackedChannels,
       redactor: this.redactor,
       now: this.now,
     })
     this.rateLimiter = createChannelRateLimiter({
-      minIntervalMsPerChannel: this.config.rateLimit.minIntervalMsPerChannel,
-      burstSize: this.config.rateLimit.burstSize,
+      minIntervalMsPerChannel: initialConfig.rateLimit.minIntervalMsPerChannel,
+      burstSize: initialConfig.rateLimit.burstSize,
       scheduler: this.scheduler,
     })
     this.streamHub = createStreamHub({
@@ -604,12 +611,55 @@ export class BotAgentFusionService extends Service implements BotAgentFusionApi 
   }
 
   /**
-   * Return the active parsed {@link BotAgentFusionConfig}.
+   * Return the active parsed {@link BotAgentFusionConfig}, hot-reading `ctx.config`
+   * on L0 revisions unless an explicit constructor override was supplied.
    *
    * @returns Parsed fusion configuration object.
    */
   getConfig(): BotAgentFusionConfig {
-    return this.config
+    if (this.staticConfigOverride !== null) {
+      return this.staticConfigOverride
+    }
+    return this.readLiveFusionConfig()
+  }
+
+  private readLiveFusionConfig(): BotAgentFusionConfig {
+    const configService = this.serviceCtx.get('config', true) as
+      | {
+          getSnapshot(): {
+            readonly rev?: number
+            readonly data?: {
+              readonly runtime?: { readonly nicknames?: readonly string[] }
+              readonly fusion?: BotAgentFusionConfigInput
+            }
+          }
+        }
+      | undefined
+    const snapshot =
+      typeof configService?.getSnapshot === 'function' ? configService.getSnapshot() : undefined
+    if (snapshot === undefined) {
+      return this.cachedLiveConfig ?? parseBotAgentFusionConfig()
+    }
+    if (snapshot.rev !== undefined && this.cachedLiveConfigRev === snapshot.rev) {
+      return this.cachedLiveConfig
+    }
+    const rawFusion = snapshot.data?.fusion
+    const runtimeNicknames = snapshot.data?.runtime?.nicknames
+    const resolvedNicknames = rawFusion?.trigger?.nicknames ?? runtimeNicknames
+    const mergedFusion: BotAgentFusionConfigInput | undefined =
+      rawFusion !== undefined || resolvedNicknames !== undefined
+        ? {
+            ...rawFusion,
+            trigger: {
+              ...rawFusion?.trigger,
+              ...(resolvedNicknames !== undefined ? { nicknames: [...resolvedNicknames] } : {}),
+            },
+          }
+        : undefined
+    const parsed = parseBotAgentFusionConfig(mergedFusion)
+    this.cachedLiveConfigRev = snapshot.rev ?? null
+    this.cachedLiveConfig = parsed
+    return parsed
   }
 
   /**
@@ -1049,10 +1099,11 @@ export class BotAgentFusionService extends Service implements BotAgentFusionApi 
   }
 
   private createActiveApprovalRouter(): ApprovalRouter {
+    const activeConfig = this.getConfig()
     return createApprovalRouter({
       ctx: this.serviceCtx,
       rateLimiter: this.rateLimiter,
-      config: this.config.approvalRelay,
+      config: activeConfig.approvalRelay,
       resolveAdminTargets: this.resolveAdminTargets,
       resolveSessionTarget: (sessionId) => this.sessionTargets.get(sessionId) ?? null,
       redactor: this.redactor,
@@ -1061,10 +1112,11 @@ export class BotAgentFusionService extends Service implements BotAgentFusionApi 
   }
 
   private createActiveCoalescer(): MessageCoalescer<PendingFusionMessage> {
+    const activeConfig = this.getConfig()
     return createMessageCoalescer<PendingFusionMessage>({
-      isEnabled: this.config.coalesce.enabled,
-      windowMs: this.config.coalesce.windowMs,
-      maxCoalesceWaitMs: this.config.coalesce.maxWaitMs,
+      isEnabled: activeConfig.coalesce.enabled,
+      windowMs: activeConfig.coalesce.windowMs,
+      maxCoalesceWaitMs: activeConfig.coalesce.maxWaitMs,
       scheduler: this.scheduler,
       onFlush: (batch) => this.submitCoalescedBatch(batch),
       onError: (error, batch) => {
@@ -1088,7 +1140,7 @@ export class BotAgentFusionService extends Service implements BotAgentFusionApi 
       this.channelOverrides.get(
         buildChannelOverrideKey(target.platform, target.botId, target.channelId),
       )
-    return resolveChannelFusionProfile(target, this.config, fallbackOverride)
+    return resolveChannelFusionProfile(target, this.getConfig(), fallbackOverride)
   }
 
   private handleAmbientPreprocess(
@@ -1148,12 +1200,13 @@ export class BotAgentFusionService extends Service implements BotAgentFusionApi 
 
     const pendingMessage = this.snapshotInboundMessage(session, resolvedKey, profile)
     if (this.shouldCoalesceMessage(pendingMessage)) {
+      const activeConfig = this.getConfig()
       this.coalescer?.enqueue({
         conversationKey: resolvedKey.conversationKey,
         userId: actorKey,
         item: pendingMessage,
         windowMs: profile.coalesceWindowMs,
-        maxCoalesceWaitMs: this.config.coalesce.maxWaitMs,
+        maxCoalesceWaitMs: activeConfig.coalesce.maxWaitMs,
         shouldFlushImmediately: pendingMessage.hasMedia,
       })
       return handled()
@@ -1165,8 +1218,9 @@ export class BotAgentFusionService extends Service implements BotAgentFusionApi 
   }
 
   private shouldTriggerFusion(session: InboundSession, profile: ChannelFusionProfile): boolean {
+    const activeConfig = this.getConfig()
     if (session.isDirect) {
-      return this.config.trigger.directAutoReply
+      return activeConfig.trigger.directAutoReply
     }
     if (profile.triggerOnMention && hasExplicitSelfAtMention(session.elements, session.botId)) {
       return true
@@ -1177,14 +1231,14 @@ export class BotAgentFusionService extends Service implements BotAgentFusionApi 
     const candidateText = session.text.trim()
     return (
       findMatchingLeadingToken(candidateText, profile.triggerNicknames) !== null ||
-      findMatchingLeadingToken(candidateText, this.config.trigger.prefixes) !== null
+      findMatchingLeadingToken(candidateText, activeConfig.trigger.prefixes) !== null
     )
   }
 
   private shouldCoalesceMessage(pending: PendingFusionMessage): boolean {
     return (
       this.coalescer !== null &&
-      this.config.coalesce.enabled &&
+      this.getConfig().coalesce.enabled &&
       pending.profile.coalesceWindowMs > 0
     )
   }
@@ -1195,6 +1249,7 @@ export class BotAgentFusionService extends Service implements BotAgentFusionApi 
     profile: ChannelFusionProfile,
   ): PendingFusionMessage {
     const isAdmin = this.isAdminPrincipal(session.principal)
+    const activeConfig = this.getConfig()
 
     return Object.freeze({
       target: buildJsonSafeTarget(session.target),
@@ -1209,7 +1264,7 @@ export class BotAgentFusionService extends Service implements BotAgentFusionApi 
       roles: Object.freeze([...session.principal.roles]),
       message: Object.freeze({
         messageId: session.messageId,
-        text: extractEffectiveMessageText(session, profile, this.config.trigger.prefixes),
+        text: extractEffectiveMessageText(session, profile, activeConfig.trigger.prefixes),
         timestamp: session.timestamp,
       }),
       locale: session.locale,
@@ -1417,6 +1472,7 @@ export class BotAgentFusionService extends Service implements BotAgentFusionApi 
       return
     }
 
+    const streamingConfig = this.getConfig().streaming
     const projector = createChannelStreamProjector({
       sessionId,
       target,
@@ -1428,9 +1484,9 @@ export class BotAgentFusionService extends Service implements BotAgentFusionApi 
       editOutbound: async (dest, messageId, content) => {
         await this.serviceCtx.runtime.editMessage(dest, messageId, content)
       },
-      editThrottleMs: this.config.streaming.editThrottleMs,
-      chunkMaxChars: this.config.streaming.chunkMaxChars,
-      isToolSummaryEnabled: this.config.streaming.showToolSummary,
+      editThrottleMs: streamingConfig.editThrottleMs,
+      chunkMaxChars: streamingConfig.chunkMaxChars,
+      isToolSummaryEnabled: streamingConfig.showToolSummary,
       now: this.now,
     })
     const dispose = this.streamHub.subscribe(sessionId, projector)
