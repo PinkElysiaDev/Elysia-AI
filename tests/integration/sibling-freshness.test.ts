@@ -30,11 +30,14 @@ interface EnsureBuiltModule {
 
 interface SyncSiblingRefsModule {
   readonly EXIT_OK: number
+  readonly EXIT_ERROR: number
   readonly EXIT_DRIFT: number
   syncSiblingRefs(options?: {
     readonly rootDir?: string
     readonly source?: 'auto' | 'local' | 'remote'
     readonly write?: boolean
+    readonly requireFile?: boolean
+    readonly allowUnpushed?: boolean
   }): {
     readonly hasFile: boolean
     readonly driftedCount: number
@@ -191,6 +194,9 @@ describe('ensure-built cross-repo sibling freshness & snapshot integrity guard',
     )
     writeFile(path.join(kernelDir, 'src', 'index.ts'), 'export const v = 1\n', olderTime)
     writeFile(path.join(kernelDir, 'dist', 'index.js'), 'export const v = 1;\n', newerTime)
+    // Without .elysia-build-stamp.json, sibling dist fails closed (R6-N13).
+    expect(findStalePackages(coreRoot)[0]?.reason).toContain('.elysia-build-stamp.json')
+    expect(writeWorkspaceBuildStamps(coreRoot)).toBe(1)
 
     writeFile(path.join(pluginsRoot, 'pnpm-workspace.yaml'), 'packages:\n  - plugins/*\n')
     writeJson(path.join(pluginsRoot, 'package.json'), {
@@ -294,8 +300,19 @@ describe('ensure-built cross-repo sibling freshness & snapshot integrity guard',
       'link:../../../Elysia-AI/packages/kernel',
     )
 
-    // 3. sync-sibling-refs returns hasFile: false cleanly when no sibling-refs.json is present.
+    // 3. sync-sibling-refs returns hasFile: false cleanly by default, fails with requireFile, and rejects unsafe repo names.
     expect(syncSiblingRefs({ rootDir: coreRoot }).hasFile).toBe(false)
+    expect(() => syncSiblingRefs({ rootDir: coreRoot, requireFile: true })).toThrow(/sibling-refs\.json/)
+    writeJson(path.join(coreRoot, 'sibling-refs.json'), { '../escape': 'a'.repeat(40) })
+    expect(() => syncSiblingRefs({ rootDir: coreRoot, source: 'local' })).toThrow(/Unsafe repository name/)
+    fs.unlinkSync(path.join(coreRoot, 'sibling-refs.json'))
+
+    // 4. Editing repo-root tsconfig.base.json invalidates workspace build stamps (R6-N13).
+    writeFile(path.join(coreRoot, 'tsconfig.base.json'), '{"compilerOptions":{"strict":true}}\n')
+    expect(writeWorkspaceBuildStamps(coreRoot)).toBe(1)
+    expect(findStalePackages(coreRoot)).toHaveLength(0)
+    writeFile(path.join(coreRoot, 'tsconfig.base.json'), '{"compilerOptions":{"strict":false}}\n')
+    expect(findStalePackages(coreRoot)).toHaveLength(1)
   })
 
   it('passes cleanly when sibling dependency is a live symlink/junction pointing to built sibling', () => {
@@ -318,6 +335,7 @@ describe('ensure-built cross-repo sibling freshness & snapshot integrity guard',
     )
     writeFile(path.join(kernelDir, 'src', 'index.ts'), 'export const v = 1\n', olderTime)
     writeFile(path.join(kernelDir, 'dist', 'index.js'), 'export const v = 1;\n', newerTime)
+    expect(writeWorkspaceBuildStamps(coreRoot)).toBe(1)
 
     writeJson(path.join(pluginsRoot, 'package.json'), {
       name: '@elysia-ai/plugins-root',

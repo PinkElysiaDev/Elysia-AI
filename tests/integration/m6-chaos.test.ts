@@ -31,9 +31,12 @@ interface BurstSoakReport {
   readonly scenario: string
   readonly scale: string
   readonly isPassed: boolean
+  readonly waves: number
   readonly expectedTotalEvents: number
   readonly verifiedEvents: number
   readonly readerProbesCompleted: number
+  readonly warmupSqliteBusyErrors: number
+  readonly warmupUnexpectedErrors: number
   readonly sqliteBusyErrors: number
   readonly unexpectedErrors: number
   readonly isFifoOrderIntact: boolean
@@ -43,6 +46,9 @@ interface BurstSoakReport {
   readonly p99Ms: number
   readonly isLatencyWithinBudget: boolean
   readonly rssDeltaPct: number
+  readonly waveRssMiB: readonly number[]
+  readonly rssSlopeMiBPerWave: number
+  readonly rssPeakMiB: number
   readonly isRssWithinBudget: boolean
   readonly heapDeltaMiB: number
   readonly isMemoryStable: boolean
@@ -110,10 +116,13 @@ describe('M6 L4 Chaos & Load Verification Suite', () => {
 
     expect(report.scenario).toBe('burst-soak')
     expect(report.scale).toBe('ci')
+    expect(report.waves).toBe(3)
     expect(report.isPassed).toBe(true)
+    expect(report.warmupSqliteBusyErrors).toBe(0)
+    expect(report.warmupUnexpectedErrors).toBe(0)
     expect(report.sqliteBusyErrors).toBe(0)
     expect(report.unexpectedErrors).toBe(0)
-    expect(report.verifiedEvents).toBe(BURST_GROUP_COUNT * BURST_MESSAGES_PER_GROUP)
+    expect(report.verifiedEvents).toBe(BURST_GROUP_COUNT * BURST_MESSAGES_PER_GROUP * 3)
     expect(report.readerProbesCompleted).toBeGreaterThan(0)
     expect(report.isFifoOrderIntact).toBe(true)
     expect(report.isIntegrityOk).toBe(true)
@@ -122,6 +131,8 @@ describe('M6 L4 Chaos & Load Verification Suite', () => {
     expect(report.p99Ms).toBeGreaterThanOrEqual(report.p95Ms)
     expect(report.isLatencyWithinBudget).toBe(true)
     expect(Number.isFinite(report.rssDeltaPct)).toBe(true)
+    expect(report.waveRssMiB).toHaveLength(3)
+    expect(Number.isFinite(report.rssSlopeMiBPerWave)).toBe(true)
     expect(report.isRssWithinBudget).toBe(true)
     expect(Number.isFinite(report.heapDeltaMiB)).toBe(true)
     expect(report.isMemoryStable).toBe(true)

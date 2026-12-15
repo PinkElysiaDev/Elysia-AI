@@ -67,6 +67,7 @@ jobs:
           node tests/chaos/burst-soak.mjs \
             --groups "${BURST_GROUPS}" \
             --messages-per-group "${BURST_MESSAGES_PER_GROUP}" \
+            --reader-probes 100 \
             --json | tee chaos-reports/burst-soak.json
 
       - name: Run extended AbortSignal storm

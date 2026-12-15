@@ -32,8 +32,11 @@ const SCALE_PRESETS = Object.freeze({
   [SCALE_FULL]: Object.freeze({ groupCount: 50, messagesPerGroup: 100, readerProbes: 100 }),
 })
 const MAX_ALLOWED_HEAP_DELTA_MIB = 128
+const DEFAULT_MEASURED_WAVES = 3
 const DEFAULT_MAX_P99_MS = 50
 const DEFAULT_MAX_RSS_DELTA_PCT = 50
+const DEFAULT_MAX_RSS_SLOPE_MIB_PER_WAVE = 24
+const DEFAULT_MAX_RSS_ABSOLUTE_MIB = 512
 const MAX_WARMUP_GROUPS = 100
 const BYTES_PER_MIB = 1024 * 1024
 const PERCENT_MULTIPLIER = 100
@@ -96,8 +99,11 @@ function parseBurstArgs(argv) {
   let groupCount
   let messagesPerGroup
   let readerProbes
+  let waves = DEFAULT_MEASURED_WAVES
   let maxP99Ms = DEFAULT_MAX_P99_MS
   let maxRssDeltaPct = DEFAULT_MAX_RSS_DELTA_PCT
+  let maxRssSlopeMiBPerWave = DEFAULT_MAX_RSS_SLOPE_MIB_PER_WAVE
+  let maxRssAbsoluteMiB = DEFAULT_MAX_RSS_ABSOLUTE_MIB
   let isJsonOutput = false
 
   for (let index = 0; index < argv.length; index += 1) {
@@ -116,10 +122,16 @@ function parseBurstArgs(argv) {
       messagesPerGroup = parsePositiveIntValue(rawValue, flag)
     } else if (flag === '--reader-probes') {
       readerProbes = parsePositiveIntValue(rawValue, flag)
+    } else if (flag === '--waves') {
+      waves = parsePositiveIntValue(rawValue, flag)
     } else if (flag === '--max-p99-ms') {
       maxP99Ms = parsePositiveIntValue(rawValue, flag)
     } else if (flag === '--max-rss-delta-pct') {
       maxRssDeltaPct = parsePositiveIntValue(rawValue, flag)
+    } else if (flag === '--max-rss-slope-mib') {
+      maxRssSlopeMiBPerWave = parsePositiveIntValue(rawValue, flag)
+    } else if (flag === '--max-rss-mib') {
+      maxRssAbsoluteMiB = parsePositiveIntValue(rawValue, flag)
     } else {
       throw new Error(`Unknown burst-soak option: "${flag}"`)
     }
@@ -131,8 +143,11 @@ function parseBurstArgs(argv) {
     groupCount: groupCount ?? preset.groupCount,
     messagesPerGroup: messagesPerGroup ?? preset.messagesPerGroup,
     readerProbes: readerProbes ?? preset.readerProbes,
+    waves,
     maxP99Ms,
     maxRssDeltaPct,
+    maxRssSlopeMiBPerWave,
+    maxRssAbsoluteMiB,
     isJsonOutput,
   }
 }
@@ -248,23 +263,57 @@ async function verifySessionIntegrity(appender, conn, sessionIds, messagesPerGro
   return { verifiedEvents, isFifoOrderIntact, isIntegrityOk }
 }
 
-function measureMemoryMetrics(baselineUsage, finalUsage) {
+function computeLinearSlope(samples) {
+  const n = samples.length
+  if (n < 2) return 0
+  let sumX = 0
+  let sumY = 0
+  let sumXY = 0
+  let sumXX = 0
+  for (let i = 0; i < n; i += 1) {
+    const y = samples[i]
+    sumX += i
+    sumY += y
+    sumXY += i * y
+    sumXX += i * i
+  }
+  const denom = n * sumXX - sumX * sumX
+  return denom === 0 ? 0 : roundMetric((n * sumXY - sumX * sumY) / denom)
+}
+
+function measureMemoryMetrics(baselineUsage, finalUsage, waveRssMiB) {
   const heapDeltaMiB = roundMetric((finalUsage.heapUsed - baselineUsage.heapUsed) / BYTES_PER_MIB)
   const rssBaselineMiB = roundMetric(baselineUsage.rss / BYTES_PER_MIB)
   const rssFinalMiB = roundMetric(finalUsage.rss / BYTES_PER_MIB)
   const rssDeltaPct = roundMetric(
     ((finalUsage.rss - baselineUsage.rss) / Math.max(1, baselineUsage.rss)) * PERCENT_MULTIPLIER,
   )
-  return { heapDeltaMiB, rssBaselineMiB, rssFinalMiB, rssDeltaPct }
+  const rssPeakMiB = roundMetric(Math.max(rssBaselineMiB, rssFinalMiB, ...waveRssMiB))
+  const rssSlopeMiBPerWave = computeLinearSlope(waveRssMiB)
+  return {
+    heapDeltaMiB,
+    rssBaselineMiB,
+    rssFinalMiB,
+    rssDeltaPct,
+    waveRssMiB,
+    rssPeakMiB,
+    rssSlopeMiBPerWave,
+  }
 }
 
 function buildBurstSoakReport(params) {
-  const expectedTotalEvents = params.groupCount * params.messagesPerGroup
+  const expectedTotalEvents = params.groupCount * params.messagesPerGroup * params.waves
   const isLatencyWithinBudget = params.percentiles.p99Ms < params.maxP99Ms
-  const isRssWithinBudget = params.memory.rssDeltaPct <= params.maxRssDeltaPct
+  const isRssWithinBudget =
+    params.memory.rssDeltaPct <= params.maxRssDeltaPct &&
+    params.memory.rssSlopeMiBPerWave <= params.maxRssSlopeMiBPerWave &&
+    params.memory.rssPeakMiB <= params.maxRssAbsoluteMiB
   const isMemoryStable =
     params.memory.heapDeltaMiB < MAX_ALLOWED_HEAP_DELTA_MIB && isRssWithinBudget
+  const warmupErrors =
+    params.warmupCounters.sqliteBusyErrors + params.warmupCounters.unexpectedErrors
   const isPassed =
+    warmupErrors === 0 &&
     params.counters.sqliteBusyErrors === 0 &&
     params.counters.unexpectedErrors === 0 &&
     params.verification.verifiedEvents === expectedTotalEvents &&
@@ -277,6 +326,7 @@ function buildBurstSoakReport(params) {
     scenario: 'burst-soak',
     scale: params.scale,
     isPassed,
+    waves: params.waves,
     groupCount: params.groupCount,
     guildCount: params.groupCount,
     messagesPerGroup: params.messagesPerGroup,
@@ -284,6 +334,8 @@ function buildBurstSoakReport(params) {
     expectedTotalEvents,
     verifiedEvents: params.verification.verifiedEvents,
     readerProbesCompleted: params.counters.readerProbesCompleted,
+    warmupSqliteBusyErrors: params.warmupCounters.sqliteBusyErrors,
+    warmupUnexpectedErrors: params.warmupCounters.unexpectedErrors,
     sqliteBusyErrors: params.counters.sqliteBusyErrors,
     unexpectedErrors: params.counters.unexpectedErrors,
     isFifoOrderIntact: params.verification.isFifoOrderIntact,
@@ -297,6 +349,11 @@ function buildBurstSoakReport(params) {
     heapDeltaMiB: params.memory.heapDeltaMiB,
     rssBaselineMiB: params.memory.rssBaselineMiB,
     rssFinalMiB: params.memory.rssFinalMiB,
+    rssPeakMiB: params.memory.rssPeakMiB,
+    waveRssMiB: params.memory.waveRssMiB,
+    rssSlopeMiBPerWave: params.memory.rssSlopeMiBPerWave,
+    maxRssSlopeMiBPerWave: params.maxRssSlopeMiBPerWave,
+    maxRssAbsoluteMiB: params.maxRssAbsoluteMiB,
     rssDeltaPct: params.memory.rssDeltaPct,
     maxRssDeltaPct: params.maxRssDeltaPct,
     isRssWithinBudget,
@@ -350,8 +407,12 @@ export async function runBurstSoakChaos(options = {}) {
   const groupCount = options.groupCount ?? preset.groupCount
   const messagesPerGroup = options.messagesPerGroup ?? preset.messagesPerGroup
   const readerProbes = options.readerProbes ?? preset.readerProbes
+  const waves = options.waves ?? DEFAULT_MEASURED_WAVES
   const maxP99Ms = options.maxP99Ms ?? DEFAULT_MAX_P99_MS
   const maxRssDeltaPct = options.maxRssDeltaPct ?? DEFAULT_MAX_RSS_DELTA_PCT
+  const maxRssSlopeMiBPerWave =
+    options.maxRssSlopeMiBPerWave ?? DEFAULT_MAX_RSS_SLOPE_MIB_PER_WAVE
+  const maxRssAbsoluteMiB = options.maxRssAbsoluteMiB ?? DEFAULT_MAX_RSS_ABSOLUTE_MIB
   const tempDir = await fs.mkdtemp(path.join(os.tmpdir(), TEMP_DIR_PREFIX))
   const { writerConn, readerConn } = await openMigratedBurstDatabase(
     path.join(tempDir, 'burst-soak.db'),
@@ -359,44 +420,70 @@ export async function runBurstSoakChaos(options = {}) {
 
   try {
     const appender = new EventAppender({ db: createSessionDbHandle(writerConn.kysely) })
-    // Wave 1 (full-scale steady-state warmup): warms V8 JIT, Kysely query builders, and SQLite
-    // WAL page cache at the exact target workload scale before capturing steady-state baseline RSS.
-    // Measuring Wave 1 -> Wave 2 isolates real memory leaks from one-time cold-start cache fill.
+    // Wave 0 (steady-state warmup): warms V8 JIT, Kysely query builders, and SQLite WAL page cache.
+    // Zero warmup errors are enforced just like measured waves (R6-N12).
     const warmupGroups = Math.min(groupCount, MAX_WARMUP_GROUPS)
     const warmupSessionIds = await createGroupSessions(appender, warmupGroups, 'chaos:bot1:warmup')
-    await executeBurstWorkload(appender, readerConn, warmupSessionIds, {
+    const warmupWorkload = await executeBurstWorkload(appender, readerConn, warmupSessionIds, {
       messagesPerGroup,
       readerProbes: Math.min(readerProbes, warmupGroups),
     })
     writerConn.raw.pragma('wal_checkpoint(TRUNCATE)')
 
-    const sessionIds = await createGroupSessions(appender, groupCount)
     const baselineUsage = process.memoryUsage()
-    const workload = await executeBurstWorkload(appender, readerConn, sessionIds, {
-      messagesPerGroup,
-      readerProbes,
-    })
+    const totalCounters = { sqliteBusyErrors: 0, unexpectedErrors: 0, readerProbesCompleted: 0 }
+    const allLatenciesMs = []
+    const allWaveSessionIds = []
+    const waveRssMiB = []
+    let totalDurationMs = 0
+
+    for (let waveIndex = 0; waveIndex < waves; waveIndex += 1) {
+      const waveSessionIds = await createGroupSessions(
+        appender,
+        groupCount,
+        `chaos:bot1:wave${String(waveIndex + 1)}`,
+      )
+      allWaveSessionIds.push(...waveSessionIds)
+      const waveWorkload = await executeBurstWorkload(appender, readerConn, waveSessionIds, {
+        messagesPerGroup,
+        readerProbes,
+      })
+      totalCounters.sqliteBusyErrors += waveWorkload.counters.sqliteBusyErrors
+      totalCounters.unexpectedErrors += waveWorkload.counters.unexpectedErrors
+      totalCounters.readerProbesCompleted += waveWorkload.counters.readerProbesCompleted
+      allLatenciesMs.push(...waveWorkload.latenciesMs)
+      totalDurationMs += waveWorkload.durationMs
+      writerConn.raw.pragma('wal_checkpoint(TRUNCATE)')
+      waveRssMiB.push(roundMetric(process.memoryUsage().rss / BYTES_PER_MIB))
+    }
+
+    // Sample final memory BEFORE verifySessionIntegrity so loadAllEvents buffers do not skew RSS.
+    const finalUsage = process.memoryUsage()
+    const memory = measureMemoryMetrics(baselineUsage, finalUsage, waveRssMiB)
     const verification = await verifySessionIntegrity(
       appender,
       writerConn,
-      sessionIds,
+      allWaveSessionIds,
       messagesPerGroup,
     )
     await appender.flushAndClose()
     writerConn.raw.pragma('wal_checkpoint(TRUNCATE)')
-    const memory = measureMemoryMetrics(baselineUsage, process.memoryUsage())
-    const percentiles = computeLatencyPercentiles(workload.latenciesMs)
+    const percentiles = computeLatencyPercentiles(allLatenciesMs)
     return buildBurstSoakReport({
       scale,
+      waves,
       groupCount,
       messagesPerGroup,
       maxP99Ms,
       maxRssDeltaPct,
-      counters: workload.counters,
+      maxRssSlopeMiBPerWave,
+      maxRssAbsoluteMiB,
+      warmupCounters: warmupWorkload.counters,
+      counters: totalCounters,
       verification,
       memory,
       percentiles,
-      durationMs: workload.durationMs,
+      durationMs: totalDurationMs,
     })
   } finally {
     await readerConn.close()
@@ -406,7 +493,7 @@ export async function runBurstSoakChaos(options = {}) {
 }
 
 function formatBurstSummaryLine(report) {
-  return `[burst-soak] scale=${String(report.scale)} passed=${String(report.isPassed)} events=${String(report.verifiedEvents)}/${String(report.expectedTotalEvents)} p50=${String(report.p50Ms)}ms p95=${String(report.p95Ms)}ms p99=${String(report.p99Ms)}ms busyErrors=${String(report.sqliteBusyErrors)} rssDelta=${String(report.rssDeltaPct)}% heapDelta=${String(report.heapDeltaMiB)}MiB duration=${String(report.durationMs)}ms`
+  return `[burst-soak] scale=${String(report.scale)} waves=${String(report.waves)} passed=${String(report.isPassed)} events=${String(report.verifiedEvents)}/${String(report.expectedTotalEvents)} p50=${String(report.p50Ms)}ms p95=${String(report.p95Ms)}ms p99=${String(report.p99Ms)}ms busyErrors=${String(report.sqliteBusyErrors)} rssDelta=${String(report.rssDeltaPct)}% rssSlope=${String(report.rssSlopeMiBPerWave)}MiB/wave rssPeak=${String(report.rssPeakMiB)}MiB heapDelta=${String(report.heapDeltaMiB)}MiB duration=${String(report.durationMs)}ms`
 }
 
 function isDirectEntry() {

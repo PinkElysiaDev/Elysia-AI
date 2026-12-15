@@ -158,8 +158,11 @@ describe('check-capabilities hardened AST gate (R4-N3)', () => {
           return [
             { name: 'w1', requiredCapabilities },
             { name: 'w2', requiredCapabilities: spec.requiredCapabilities },
-            /* check-capabilities: dynamic */
-            { name: 'w3', requiredCapabilities: [getDynamicCap()] },
+            {
+              name: 'w3',
+              /* check-capabilities: dynamic */
+              requiredCapabilities: [getDynamicCap()],
+            },
           ]
         }
         declare function getDynamicCap(): string
@@ -252,5 +255,66 @@ describe('check-capabilities hardened AST gate (R4-N3)', () => {
       .map((v) => v.message)
     expect(missingMessages.some((msg) => msg.includes('ghost:shadow-cap'))).toBe(true)
     expect(missingMessages.some((msg) => msg.includes('ghost:self-certified'))).toBe(true)
+  })
+
+  it('closes R6-N9 bypasses: string-literal forgery, mixed dynamic arrays, getters, reassigned/pushed arrays, and .mjs files', () => {
+    const rootDir = makeTempRepo({
+      'packages/a/src/index.ts': `
+        const REAL_CAPS = [{ id: 'real:ok', defaultTier: 'member' }]
+        declare function getDynamicCap(): string
+        export class GetterTool {
+          get requiredCapabilities(): readonly string[] {
+            return ['ghost:getter-cap']
+          }
+        }
+        export function mount(
+          perms: { registerCapability(spec: unknown): void },
+          agent: { registerTool(spec: unknown): void },
+        ): void {
+          for (const spec of REAL_CAPS) perms.registerCapability(spec)
+
+          // 1. String literal containing the marker on previous line must NOT excuse requiredCapabilities.
+          agent.registerTool({
+            description: '/* check-capabilities: dynamic */',
+            requiredCapabilities: [getDynamicCap()],
+          })
+
+          // 2. Mixed array with dynamic marker must STILL audit static elements.
+          agent.registerTool({
+            name: 'mixed',
+            /* check-capabilities: dynamic */
+            requiredCapabilities: ['ghost:mixed-static', getDynamicCap()],
+          })
+
+          // 3. Reassigned let + pushed array must audit all written values.
+          let caps = ['real:ok']
+          caps = ['ghost:reassigned']
+          caps.push('ghost:pushed')
+          agent.registerTool({ name: 'mutated', requiredCapabilities: caps })
+        }
+      `,
+      'packages/a/src/plain.mjs': `
+        export function registerJsTool(agent) {
+          agent.registerTool({ name: 'js-tool', requiredCapabilities: ['ghost:from-mjs'] })
+        }
+      `,
+    })
+
+    const result = auditCapabilities(rootDir)
+    const missingMessages = result.violations
+      .filter((v) => v.rule === CAPABILITY_RULE_CODE)
+      .map((v) => v.message)
+    const unanalyzable = result.violations.filter((v) => v.rule === CAPABILITY_UNANALYZABLE_CODE)
+
+    expect(unanalyzable).toHaveLength(1)
+    for (const expectedCap of [
+      'ghost:getter-cap',
+      'ghost:mixed-static',
+      'ghost:reassigned',
+      'ghost:pushed',
+      'ghost:from-mjs',
+    ]) {
+      expect(missingMessages.some((msg) => msg.includes(expectedCap))).toBe(true)
+    }
   })
 })
