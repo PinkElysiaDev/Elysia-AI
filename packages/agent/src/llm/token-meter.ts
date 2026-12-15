@@ -294,13 +294,13 @@ export function estimateMessagesTokens(messages: readonly LlmMessage[]): number 
 /**
  * Estimate model-visible token contribution of a single {@link AgentEventRecord}.
  *
- * Skips `ignorable = 1` and `surface = 'ephemeral'` records with a zero cost.
+ * Skips `surface = 'ephemeral'` records with a zero cost.
  *
  * @param event - Persisted session event record.
  * @returns Non-negative integer token estimate.
  */
 export function estimateEventTokens(event: AgentEventRecord): number {
-  if (event.ignorable === 1 || event.surface === EventSurface.EPHEMERAL) {
+  if (event.surface === EventSurface.EPHEMERAL) {
     return 0
   }
   return MESSAGE_OVERHEAD_TOKENS + estimateTextTokens(JSON.stringify(event.payload))
@@ -309,7 +309,7 @@ export function estimateEventTokens(event: AgentEventRecord): number {
 function findLatestVisibleReplaceSeq(events: readonly AgentEventRecord[]): number | null {
   let latestReplaceSeq: number | null = null
   for (const event of events) {
-    if (event.surface === EventSurface.REPLACE && event.ignorable === 0) {
+    if (event.surface === EventSurface.REPLACE) {
       if (latestReplaceSeq === null || event.seq > latestReplaceSeq) {
         latestReplaceSeq = event.seq
       }

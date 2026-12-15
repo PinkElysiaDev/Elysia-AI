@@ -434,7 +434,6 @@ describe('Subagents: spawn monotonic narrowing and anti-escalation', () => {
         turnId: 'parent-t1',
         type: AgentEventType.USER_MESSAGE,
         surface: EventSurface.APPEND,
-        ignorable: 0,
         payload: { content: [{ type: ContentBlockType.TEXT, text: 'Secret parent history' }] },
       },
       {
@@ -442,7 +441,6 @@ describe('Subagents: spawn monotonic narrowing and anti-escalation', () => {
         turnId: 'parent-t1',
         type: AgentEventType.ASSISTANT_MESSAGE,
         surface: EventSurface.APPEND,
-        ignorable: 0,
         payload: { content: [{ type: ContentBlockType.TEXT, text: 'Parent reply' }] },
       },
       {
@@ -450,7 +448,6 @@ describe('Subagents: spawn monotonic narrowing and anti-escalation', () => {
         turnId: 'parent-t1',
         type: AgentEventType.TURN_COMPLETED,
         surface: EventSurface.EPHEMERAL,
-        ignorable: 1,
         payload: { stepCount: 1 },
       },
     ])
@@ -601,7 +598,6 @@ describe('Subagents: fork completed-turn prefix safety', () => {
         turnId: 'turn-1',
         type: AgentEventType.TURN_STARTED,
         surface: EventSurface.EPHEMERAL,
-        ignorable: 1,
         payload: { modelId: MOCK_MODEL_ID },
       },
       {
@@ -609,7 +605,6 @@ describe('Subagents: fork completed-turn prefix safety', () => {
         turnId: 'turn-1',
         type: AgentEventType.USER_MESSAGE,
         surface: EventSurface.APPEND,
-        ignorable: 0,
         payload: { content: [{ type: ContentBlockType.TEXT, text: 'Completed question 1' }] },
       },
       {
@@ -618,7 +613,6 @@ describe('Subagents: fork completed-turn prefix safety', () => {
         stepId: 'step-1',
         type: AgentEventType.TOOL_CALL,
         surface: EventSurface.APPEND,
-        ignorable: 0,
         payload: { toolCallId: 'closed-call-1', toolName: 'fs.read', input: { path: 'a.ts' } },
       },
       {
@@ -627,7 +621,6 @@ describe('Subagents: fork completed-turn prefix safety', () => {
         stepId: 'step-1',
         type: AgentEventType.TOOL_RESULT,
         surface: EventSurface.APPEND,
-        ignorable: 0,
         payload: {
           toolCallId: 'closed-call-1',
           toolName: 'fs.read',
@@ -642,7 +635,6 @@ describe('Subagents: fork completed-turn prefix safety', () => {
         stepId: 'step-2',
         type: AgentEventType.ASSISTANT_MESSAGE,
         surface: EventSurface.APPEND,
-        ignorable: 0,
         payload: { content: [{ type: ContentBlockType.TEXT, text: 'Completed answer 1' }] },
       },
       {
@@ -650,7 +642,6 @@ describe('Subagents: fork completed-turn prefix safety', () => {
         turnId: 'turn-1',
         type: AgentEventType.TURN_COMPLETED,
         surface: EventSurface.EPHEMERAL,
-        ignorable: 1,
         payload: { stepCount: 2 },
       },
     ])
@@ -662,7 +653,6 @@ describe('Subagents: fork completed-turn prefix safety', () => {
         turnId: 'turn-2',
         type: AgentEventType.TURN_STARTED,
         surface: EventSurface.EPHEMERAL,
-        ignorable: 1,
         payload: { modelId: MOCK_MODEL_ID },
       },
       {
@@ -670,7 +660,6 @@ describe('Subagents: fork completed-turn prefix safety', () => {
         turnId: 'turn-2',
         type: AgentEventType.USER_MESSAGE,
         surface: EventSurface.APPEND,
-        ignorable: 0,
         payload: { content: [{ type: ContentBlockType.TEXT, text: 'In-progress question 2' }] },
       },
       {
@@ -679,7 +668,6 @@ describe('Subagents: fork completed-turn prefix safety', () => {
         stepId: 'step-2-1',
         type: AgentEventType.ASSISTANT_MESSAGE,
         surface: EventSurface.APPEND,
-        ignorable: 0,
         payload: { content: [{ type: ContentBlockType.TEXT, text: 'Calling fork tool...' }] },
       },
       {
@@ -688,7 +676,6 @@ describe('Subagents: fork completed-turn prefix safety', () => {
         stepId: 'step-2-1',
         type: AgentEventType.TOOL_CALL,
         surface: EventSurface.APPEND,
-        ignorable: 0,
         payload: {
           toolCallId: 'dangling-call-99',
           toolName: SUBAGENT_FORK_TOOL_NAME,
@@ -751,7 +738,6 @@ describe('Subagents: fork completed-turn prefix safety', () => {
         stepId: null,
         type: AgentEventType.USER_MESSAGE,
         surface: EventSurface.APPEND,
-        ignorable: 0,
         payload: { content: [{ type: ContentBlockType.TEXT, text: 'Replaced history' }] },
         createdAt: 1,
       },
@@ -762,7 +748,6 @@ describe('Subagents: fork completed-turn prefix safety', () => {
         stepId: null,
         type: AgentEventType.COMPACTION_APPLIED,
         surface: EventSurface.REPLACE,
-        ignorable: 0,
         payload: { summary: 'Compacted summary', replacesThroughSeq: 1 },
         createdAt: 2,
       },
@@ -773,7 +758,6 @@ describe('Subagents: fork completed-turn prefix safety', () => {
         stepId: null,
         type: AgentEventType.USER_MESSAGE,
         surface: EventSurface.APPEND,
-        ignorable: 0,
         payload: { content: [{ type: ContentBlockType.TEXT, text: 'Good turn' }] },
         createdAt: 3,
       },
@@ -784,7 +768,6 @@ describe('Subagents: fork completed-turn prefix safety', () => {
         stepId: null,
         type: AgentEventType.TURN_COMPLETED,
         surface: EventSurface.EPHEMERAL,
-        ignorable: 1,
         payload: {},
         createdAt: 4,
       },
@@ -795,7 +778,6 @@ describe('Subagents: fork completed-turn prefix safety', () => {
         stepId: 'st-1',
         type: AgentEventType.TOOL_CALL,
         surface: EventSurface.APPEND,
-        ignorable: 0,
         payload: { toolCallId: 'orphan-1', toolName: 'fs.read', input: {} },
         createdAt: 5,
       },
@@ -806,7 +788,6 @@ describe('Subagents: fork completed-turn prefix safety', () => {
         stepId: null,
         type: AgentEventType.TURN_COMPLETED,
         surface: EventSurface.EPHEMERAL,
-        ignorable: 1,
         payload: {},
         createdAt: 6,
       },
@@ -826,7 +807,6 @@ describe('Subagents: fork completed-turn prefix safety', () => {
         stepId: 'st-1',
         type: AgentEventType.TOOL_CALL,
         surface: EventSurface.APPEND,
-        ignorable: 0,
         payload: { toolCallId: 'call-1', toolName: 'fs.read', input: { path: 'a.ts' } },
         createdAt: 1,
       },
@@ -837,7 +817,6 @@ describe('Subagents: fork completed-turn prefix safety', () => {
         stepId: 'st-1',
         type: AgentEventType.TOOL_RESULT,
         surface: EventSurface.APPEND,
-        ignorable: 0,
         payload: { toolCallId: 'call-1', toolName: 'fs.read', content: [] },
         createdAt: 2,
       },
@@ -848,7 +827,6 @@ describe('Subagents: fork completed-turn prefix safety', () => {
         stepId: null,
         type: AgentEventType.TURN_COMPLETED,
         surface: EventSurface.EPHEMERAL,
-        ignorable: 1,
         payload: {},
         createdAt: 3,
       },
@@ -859,7 +837,6 @@ describe('Subagents: fork completed-turn prefix safety', () => {
         stepId: 'st-2',
         type: AgentEventType.TOOL_CALL,
         surface: EventSurface.APPEND,
-        ignorable: 0,
         payload: { toolCallId: 'call-1', toolName: 'fs.read', input: { path: 'b.ts' } },
         createdAt: 4,
       },
@@ -870,7 +847,6 @@ describe('Subagents: fork completed-turn prefix safety', () => {
         stepId: null,
         type: AgentEventType.TURN_COMPLETED,
         surface: EventSurface.EPHEMERAL,
-        ignorable: 1,
         payload: {},
         createdAt: 5,
       },
@@ -889,7 +865,6 @@ describe('Subagents: fork completed-turn prefix safety', () => {
         stepId: 'st-1',
         type: AgentEventType.TOOL_RESULT,
         surface: EventSurface.APPEND,
-        ignorable: 0,
         payload: { toolCallId: 'call-1', toolName: 'fs.read', content: [] },
         createdAt: 1,
       },
@@ -900,7 +875,6 @@ describe('Subagents: fork completed-turn prefix safety', () => {
         stepId: 'st-1',
         type: AgentEventType.TOOL_CALL,
         surface: EventSurface.APPEND,
-        ignorable: 0,
         payload: { toolCallId: 'call-1', toolName: 'fs.read', input: {} },
         createdAt: 2,
       },
@@ -911,7 +885,6 @@ describe('Subagents: fork completed-turn prefix safety', () => {
         stepId: null,
         type: AgentEventType.TURN_COMPLETED,
         surface: EventSurface.EPHEMERAL,
-        ignorable: 1,
         payload: {},
         createdAt: 3,
       },
@@ -1714,7 +1687,6 @@ describe('Subagents: pluggable out-of-process ACP AgentExecutionBackend seam', (
         turnId: 'acp-parent-t1',
         type: AgentEventType.USER_MESSAGE,
         surface: EventSurface.APPEND,
-        ignorable: 0,
         payload: { content: [{ type: ContentBlockType.TEXT, text: 'Prior completed context' }] },
       },
       {
@@ -1722,7 +1694,6 @@ describe('Subagents: pluggable out-of-process ACP AgentExecutionBackend seam', (
         turnId: 'acp-parent-t1',
         type: AgentEventType.ASSISTANT_MESSAGE,
         surface: EventSurface.APPEND,
-        ignorable: 0,
         payload: { content: [{ type: ContentBlockType.TEXT, text: 'Prior completed answer' }] },
       },
       {
@@ -1730,7 +1701,6 @@ describe('Subagents: pluggable out-of-process ACP AgentExecutionBackend seam', (
         turnId: 'acp-parent-t1',
         type: AgentEventType.TURN_COMPLETED,
         surface: EventSurface.EPHEMERAL,
-        ignorable: 1,
         payload: { stepCount: 1 },
       },
     ])
@@ -2706,7 +2676,6 @@ describe('Subagents: unified full-featured InProcessAgentBackend pipeline forwar
         turnId: 'compact-parent-t1',
         type: AgentEventType.USER_MESSAGE,
         surface: EventSurface.APPEND,
-        ignorable: 0,
         payload: {
           content: [
             { type: ContentBlockType.TEXT, text: 'A'.repeat(COMPACTION_TEST_LONG_TEXT_CHARS) },
@@ -2718,7 +2687,6 @@ describe('Subagents: unified full-featured InProcessAgentBackend pipeline forwar
         turnId: 'compact-parent-t1',
         type: AgentEventType.ASSISTANT_MESSAGE,
         surface: EventSurface.APPEND,
-        ignorable: 0,
         payload: {
           content: [
             { type: ContentBlockType.TEXT, text: 'B'.repeat(COMPACTION_TEST_LONG_TEXT_CHARS) },
@@ -2730,7 +2698,6 @@ describe('Subagents: unified full-featured InProcessAgentBackend pipeline forwar
         turnId: 'compact-parent-t1',
         type: AgentEventType.TURN_COMPLETED,
         surface: EventSurface.EPHEMERAL,
-        ignorable: 1,
         payload: { stepCount: 1 },
       },
       {
@@ -2738,7 +2705,6 @@ describe('Subagents: unified full-featured InProcessAgentBackend pipeline forwar
         turnId: 'compact-parent-t2',
         type: AgentEventType.USER_MESSAGE,
         surface: EventSurface.APPEND,
-        ignorable: 0,
         payload: {
           content: [
             { type: ContentBlockType.TEXT, text: 'C'.repeat(COMPACTION_TEST_LONG_TEXT_CHARS) },
@@ -2750,7 +2716,6 @@ describe('Subagents: unified full-featured InProcessAgentBackend pipeline forwar
         turnId: 'compact-parent-t2',
         type: AgentEventType.ASSISTANT_MESSAGE,
         surface: EventSurface.APPEND,
-        ignorable: 0,
         payload: {
           content: [
             { type: ContentBlockType.TEXT, text: 'D'.repeat(COMPACTION_TEST_LONG_TEXT_CHARS) },
@@ -2762,7 +2727,6 @@ describe('Subagents: unified full-featured InProcessAgentBackend pipeline forwar
         turnId: 'compact-parent-t2',
         type: AgentEventType.TURN_COMPLETED,
         surface: EventSurface.EPHEMERAL,
-        ignorable: 1,
         payload: { stepCount: 1 },
       },
     ])

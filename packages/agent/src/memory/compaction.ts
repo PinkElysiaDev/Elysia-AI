@@ -429,7 +429,7 @@ function extractActiveVisibleEvents(
   let anchorIndex = 0
   for (let index = ordered.length - 1; index >= 0; index -= 1) {
     const candidate = ordered[index]
-    if (candidate && candidate.surface === EventSurface.REPLACE && candidate.ignorable === 0) {
+    if (candidate && candidate.surface === EventSurface.REPLACE) {
       anchorIndex = index
       break
     }
@@ -438,7 +438,7 @@ function extractActiveVisibleEvents(
   const visible: AgentEventRecord[] = []
   for (let index = anchorIndex; index < ordered.length; index += 1) {
     const event = ordered[index]
-    if (!event || event.ignorable === 1 || event.surface === EventSurface.EPHEMERAL) continue
+    if (!event || event.surface === EventSurface.EPHEMERAL) continue
     visible.push(event)
   }
   return visible
@@ -1298,7 +1298,6 @@ function buildCarriedTailEventInputs(
     stepId: event.stepId,
     type: event.type,
     surface: EventSurface.APPEND,
-    ignorable: 0,
     payload: event.payload,
     createdAt: event.createdAt,
   }))
@@ -1326,7 +1325,6 @@ function buildCompactionCommitBatch(params: {
       stepId: null,
       type: AgentEventType.COMPACTION_APPLIED,
       surface: EventSurface.REPLACE,
-      ignorable: 0,
       payload: params.payload as unknown as Record<string, unknown>,
       createdAt: params.createdAt,
     },
@@ -1440,7 +1438,7 @@ export class CompactionEngine {
   /**
    * Run L2 `autoCompact` when the {@link TokenMeter} estimate reaches `contextWindow * autoCompactRatio`.
    *
-   * Appends a `compaction.applied` (`surface = 'replace'`, `ignorable = 0`) anchor followed
+   * Appends a `compaction.applied` (`surface = 'replace'`) anchor followed
    * atomically by intact preserved tail events without deleting any historical `agent_events` rows.
    * On non-abort summarizer errors, degrades gracefully to L1 `microcompact` with a `warn` log.
    *

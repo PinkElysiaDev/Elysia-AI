@@ -88,7 +88,6 @@ function createEventRecord(
     stepId: null,
     type,
     surface: 'append',
-    ignorable: 0,
     payload,
     createdAt: BASE_TIME_MS + seq,
   })

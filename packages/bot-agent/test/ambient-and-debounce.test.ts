@@ -1424,7 +1424,6 @@ describe('BotAgentFusionService (delegated bypass, coalesced turn & permissions 
       stepId: 'step-1',
       type: AgentEventType.ASSISTANT_MESSAGE,
       surface: 'append',
-      ignorable: 0,
       payload: {
         content: [{ type: ContentBlockType.TEXT, text: 'Hello via persistent target!' }],
         finishReason: FinishReason.STOP,
@@ -1438,7 +1437,6 @@ describe('BotAgentFusionService (delegated bypass, coalesced turn & permissions 
       stepId: null,
       type: AgentEventType.TURN_COMPLETED,
       surface: 'ephemeral',
-      ignorable: 1,
       payload: {},
       createdAt: BASE_TIME_MS + 60,
     } satisfies AgentEventRecord)

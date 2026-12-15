@@ -53,7 +53,7 @@ import {
 import { ElysiaError } from '@elysia-ai/kernel'
 import { afterEach, describe, expect, it } from 'vitest'
 
-const EXPECTED_CORE_TABLE_COUNT = 11
+const EXPECTED_CORE_TABLE_COUNT = 12
 const SIMULATED_PG_URL = 'postgres://contract_user:contractSecret99@localhost:5432/elysia_contract'
 const FIXED_TIMESTAMP_MS = 1_765_173_600_123
 const APPROVAL_EXPIRES_AT_MS = 1_765_174_200_123
@@ -655,7 +655,6 @@ async function seedCoreAgentAndAuditRows(
       step_id: 'step-1',
       type: 'tool.result',
       surface: EventSurface.APPEND,
-      ignorable: 0,
       payload_json: encodeJsonbParameter(eventPayload),
       created_at: FIXED_TIMESTAMP_MS,
     })

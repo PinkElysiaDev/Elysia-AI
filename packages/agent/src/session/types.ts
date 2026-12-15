@@ -1,4 +1,4 @@
-import type { AgentSessionStatus, EventSurface, IntBool } from '@elysia-ai/database'
+import type { AgentSessionStatus, EventSurface } from '@elysia-ai/database'
 import { ElysiaError, ErrorDomain } from '@elysia-ai/kernel'
 import type { ContentBlock, FinishReason, LlmMessage } from '../llm/types.ts'
 
@@ -162,7 +162,6 @@ export interface AgentEventRecord {
   readonly stepId: string | null
   readonly type: AgentEventType | string
   readonly surface: EventSurface
-  readonly ignorable: IntBool
   readonly payload: Readonly<Record<string, unknown>>
   readonly createdAt: number
 }
@@ -176,7 +175,6 @@ export interface AppendEventInput {
   readonly stepId?: string | null
   readonly type: AgentEventType | string
   readonly surface?: EventSurface
-  readonly ignorable?: IntBool
   readonly payload: Readonly<Record<string, unknown>>
   readonly createdAt?: number
 }
@@ -192,7 +190,7 @@ export interface SpillLocator {
 }
 
 /**
- * Payload schema for `compaction.applied` (`surface = 'replace'`, `ignorable = 0`) events.
+ * Payload schema for `compaction.applied` (`surface = 'replace'`) events.
  */
 export interface CompactionPayload {
   readonly kind: 'auto' | 'reactive' | 'manual'

@@ -185,7 +185,6 @@ function createSyntheticEvent(
     stepId,
     type,
     surface: EventSurface.APPEND,
-    ignorable: 0,
     payload,
     createdAt: FIXED_NOW_MS + seq,
   })

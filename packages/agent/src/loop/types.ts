@@ -222,7 +222,7 @@ export interface ActiveTurnSnapshot {
 }
 
 /**
- * Payload persisted in `agent_events` for `inbox.enqueued` (`surface='ephemeral'`, `ignorable=1`).
+ * Payload persisted in `agent_events` for `inbox.enqueued` (`surface='ephemeral'`).
  */
 export interface InboxEnqueuedPayload {
   readonly inboxId: string
@@ -237,7 +237,7 @@ export interface InboxEnqueuedPayload {
 }
 
 /**
- * Payload persisted in `agent_events` for `inbox.dequeued` (`surface='ephemeral'`, `ignorable=1`).
+ * Payload persisted in `agent_events` for `inbox.dequeued` (`surface='ephemeral'`).
  */
 export interface InboxDequeuedPayload {
   readonly inboxId: string

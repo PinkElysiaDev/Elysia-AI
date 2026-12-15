@@ -502,30 +502,8 @@ export class FilterServiceImpl extends Service implements FilterService {
   ): Promise<string> {
     const enabledInt: IntBool = input.enabled ? 1 : 0
     return this.ctx.db.transaction(async (trx) => {
-      const existing = await trx
-        .selectFrom('channel_rules')
-        .select('id')
-        .where('scope_type', '=', input.scopeType)
-        .where('scope_id', '=', input.scopeId)
-        .where('plugin_id', '=', input.pluginId)
-        .executeTakeFirst()
-
-      if (existing !== undefined) {
-        await trx
-          .updateTable('channel_rules')
-          .set({
-            enabled: enabledInt,
-            filter_json: filterJson,
-            updated_by: input.updatedBy,
-            updated_at: updatedAt,
-          })
-          .where('id', '=', existing.id)
-          .execute()
-        return existing.id
-      }
-
       const generatedId = randomUUID()
-      await trx
+      const row = await trx
         .insertInto('channel_rules')
         .values({
           id: generatedId,
@@ -535,10 +513,20 @@ export class FilterServiceImpl extends Service implements FilterService {
           enabled: enabledInt,
           filter_json: filterJson,
           updated_by: input.updatedBy,
+          created_at: updatedAt,
           updated_at: updatedAt,
         })
-        .execute()
-      return generatedId
+        .onConflict((oc) =>
+          oc.columns(['scope_type', 'scope_id', 'plugin_id']).doUpdateSet({
+            enabled: enabledInt,
+            filter_json: filterJson,
+            updated_by: input.updatedBy,
+            updated_at: updatedAt,
+          }),
+        )
+        .returning(['id'])
+        .executeTakeFirstOrThrow()
+      return row.id
     })
   }
 

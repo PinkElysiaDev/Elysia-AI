@@ -444,7 +444,6 @@ describe('recoverCrashedSessions conservative idempotent recovery', () => {
 
     expect(synth1?.type).toBe(AgentEventType.TOOL_RESULT)
     expect(synth1?.surface).toBe(EventSurface.APPEND)
-    expect(synth1?.ignorable).toBe(0)
     expect(synth1?.payload.toolCallId).toBe('call_dangling_1')
     expect(synth1?.payload.errorCode).toBe(SessionErrorCode.TOOL_OUTCOME_UNKNOWN)
     expect(synth1?.payload.isError).toBe(true)
@@ -455,7 +454,6 @@ describe('recoverCrashedSessions conservative idempotent recovery', () => {
 
     expect(aborted?.type).toBe(AgentEventType.TURN_ABORTED)
     expect(aborted?.surface).toBe(EventSurface.EPHEMERAL)
-    expect(aborted?.ignorable).toBe(1)
     expect(aborted?.payload.reason).toBe(CRASH_RECOVERY_ABORT_REASON)
 
     // Projected messages must now have every tool_use paired with a tool_result (and hide turn.aborted).
@@ -947,7 +945,6 @@ function makeSyntheticEvent(
     stepId,
     type,
     surface: EventSurface.APPEND,
-    ignorable: 0,
     payload,
     createdAt: NOW_TIMESTAMP_MS + seq,
   })
@@ -998,7 +995,6 @@ async function seedMultiApprovalRunningSession(
     sessionId: session.id,
     turnId: TURN_ID_A,
     surface: EventSurface.APPEND,
-    ignorable: 0 as const,
   }
   await appender.appendBatchInSession(
     session.id,

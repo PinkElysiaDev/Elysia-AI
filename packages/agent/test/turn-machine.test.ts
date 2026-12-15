@@ -541,10 +541,10 @@ describe('TurnMachine 10-state lifecycle', () => {
     const events = await harness.appender.loadAllEvents(harness.sessionId)
     const attempts = events.filter((event) => event.type === AgentEventType.ASSISTANT_ATTEMPT)
     expect(attempts).toHaveLength(1)
-    expect(attempts[0]?.ignorable).toBe(1)
+    expect(attempts[0]?.surface).toBe(EventSurface.EPHEMERAL)
   })
 
-  it('records assistant.attempt with ignorable=1 on stream failure and excludes it from deriveMessages', async () => {
+  it('records assistant.attempt with surface=ephemeral on stream failure and excludes it from deriveMessages', async () => {
     const harness = await createTurnHarness()
     harness.registerScriptedProvider(() => ({
       async *[Symbol.asyncIterator]() {
@@ -585,7 +585,6 @@ describe('TurnMachine 10-state lifecycle', () => {
     const events = await harness.appender.loadAllEvents(harness.sessionId)
     const attempts = events.filter((event) => event.type === AgentEventType.ASSISTANT_ATTEMPT)
     expect(attempts).toHaveLength(1)
-    expect(attempts[0]?.ignorable).toBe(1)
     expect(attempts[0]?.surface).toBe(EventSurface.EPHEMERAL)
     expect(attempts[0]?.payload.partialText).toBe('Corrupted partial...')
 
@@ -1360,7 +1359,6 @@ describe('TurnMachine 10-state lifecycle', () => {
         stepId: null,
         type: AgentEventType.USER_MESSAGE,
         surface: EventSurface.APPEND,
-        ignorable: 0,
         payload: {
           content: [{ type: ContentBlockType.TEXT, text: 'Unfinished parent chatter' }],
           principal: ALICE_PRINCIPAL,
@@ -1373,7 +1371,6 @@ describe('TurnMachine 10-state lifecycle', () => {
         stepId: 'step-dangling',
         type: AgentEventType.TOOL_CALL,
         surface: EventSurface.APPEND,
-        ignorable: 0,
         payload: { toolCallId: 'dangling-call-1', toolName: 'core.echo', input: {} },
         createdAt: Date.now(),
       },

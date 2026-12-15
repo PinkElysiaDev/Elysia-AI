@@ -153,7 +153,6 @@ function buildInterruptedEvents(sessionId, idx) {
         turnId,
         type: AgentEventType.USER_MESSAGE,
         surface: EventSurface.APPEND,
-        ignorable: 0,
         payload: {
           content: [{ type: ContentBlockType.TEXT, text: `Execute write op #${String(idx + 1)}` }],
         },
@@ -164,7 +163,6 @@ function buildInterruptedEvents(sessionId, idx) {
         stepId: `step-${String(idx + 1)}`,
         type: AgentEventType.TOOL_CALL,
         surface: EventSurface.APPEND,
-        ignorable: 0,
         payload: {
           toolCallId: `dangling-call-${String(idx + 1)}`,
           toolName: 'chaos.write_state',
@@ -258,7 +256,6 @@ async function auditRecoveredSessions(appender, recoveredSessions, eventCountsAf
         turnId: `followup-${recovered.sessionId}`,
         type: AgentEventType.USER_MESSAGE,
         surface: EventSurface.APPEND,
-        ignorable: 0,
         payload: {
           content: [{ type: ContentBlockType.TEXT, text: 'Continue after crash recovery' }],
         },

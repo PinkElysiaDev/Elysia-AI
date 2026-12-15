@@ -939,6 +939,7 @@ export class PermissionServiceImpl extends Service implements PermissionService 
           priority: record.priority,
           reason: record.reason,
           created_at: record.createdAt,
+          updated_at: record.createdAt,
         })
         .execute()
     })

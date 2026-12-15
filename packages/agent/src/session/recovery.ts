@@ -292,7 +292,6 @@ export function buildRehydratedApprovalErrorResultEvent(
     stepId: input.stepId,
     type: AgentEventType.TOOL_RESULT,
     surface: EventSurface.APPEND,
-    ignorable: 0,
     payload: {
       toolCallId: input.toolCallId,
       toolName: input.toolName,
@@ -327,7 +326,6 @@ export function buildRehydratedApprovalAbortedEvent(
     stepId: null,
     type: AgentEventType.TURN_ABORTED,
     surface: EventSurface.EPHEMERAL,
-    ignorable: 1,
     payload: {
       reason: descriptor.abortReason,
       approvalId: input.approvalId,
@@ -374,7 +372,6 @@ export function buildRecoveredToolResultEvent(
     stepId: input.stepId,
     type: AgentEventType.TOOL_RESULT,
     surface: EventSurface.APPEND,
-    ignorable: 0,
     payload,
     createdAt: input.createdAt,
   }
@@ -400,7 +397,6 @@ export function buildRehydratedApprovalCompletedEvent(input: {
     stepId: null,
     type: AgentEventType.TURN_COMPLETED,
     surface: EventSurface.EPHEMERAL,
-    ignorable: 1,
     payload: {
       recoveredApprovalId: input.approvalId,
       toolCallId: input.toolCallId,
@@ -549,7 +545,6 @@ function buildSyntheticToolResultEvent(
     stepId: call.stepId,
     type: AgentEventType.TOOL_RESULT,
     surface: EventSurface.APPEND,
-    ignorable: 0,
     payload: {
       toolCallId: call.toolCallId,
       toolName: call.toolName,
@@ -608,7 +603,6 @@ function buildTurnAbortedEvent(params: {
     stepId: null,
     type: AgentEventType.TURN_ABORTED,
     surface: EventSurface.EPHEMERAL,
-    ignorable: 1,
     payload: {
       reason: CRASH_RECOVERY_ABORT_REASON,
       recoveredToolCallIds: params.recoveredToolCallIds,

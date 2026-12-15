@@ -28,11 +28,12 @@ import {
   runWithDbUnavailableTranslation,
 } from './shared.ts'
 
-/** Whitelisted 11 core table names permitted for read-only explorer inspection (no raw SQL). */
+/** Whitelisted 12 core table names permitted for read-only explorer inspection (no raw SQL). */
 export const EXPLORER_CORE_TABLE_NAMES = [
   'schema_migrations',
   'users',
   'identities',
+  'identity_rebind_failures',
   'channels',
   'channel_rules',
   'permission_policies',
@@ -54,6 +55,7 @@ const EXPLORER_TABLE_DEFAULT_SORT: Readonly<
   schema_migrations: { column: 'applied_at', direction: 'desc' },
   users: { column: 'updated_at', direction: 'desc' },
   identities: { column: 'bound_at', direction: 'desc' },
+  identity_rebind_failures: { column: 'updated_at', direction: 'desc' },
   channels: { column: 'updated_at', direction: 'desc' },
   channel_rules: { column: 'updated_at', direction: 'desc' },
   permission_policies: { column: 'created_at', direction: 'desc' },

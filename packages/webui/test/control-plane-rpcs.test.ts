@@ -439,7 +439,6 @@ class MockAgentService extends Service {
       stepId: 'stp_01',
       type: 'tool.call',
       surface: 'internal',
-      ignorable: 0,
       payload: {
         tool: 'http.get',
         apiKey: 'plain-api-key-should-be-redacted',
@@ -454,7 +453,6 @@ class MockAgentService extends Service {
       stepId: null,
       type: 'turn.completed',
       surface: 'external',
-      ignorable: 0,
       payload: { ok: true },
       createdAt: SAMPLE_NOW_MS,
     },

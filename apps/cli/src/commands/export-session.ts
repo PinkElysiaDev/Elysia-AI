@@ -59,7 +59,6 @@ export interface SessionExportEventLine {
   readonly stepId: string | null
   readonly type: string
   readonly surface: 'append' | 'replace' | 'ephemeral'
-  readonly ignorable: 0 | 1
   readonly payload: Readonly<Record<string, unknown>>
   readonly createdAt: number
 }
@@ -122,7 +121,6 @@ interface RawEventRow {
   readonly step_id: string | null
   readonly type: string
   readonly surface: 'append' | 'replace' | 'ephemeral'
-  readonly ignorable: 0 | 1
   readonly payload_json: string
   readonly created_at: number
 }
@@ -282,7 +280,6 @@ function buildRedactedEventLine(
     stepId: row.step_id !== null ? redactor.redactString(row.step_id) : null,
     type: redactor.redactString(row.type),
     surface: row.surface,
-    ignorable: row.ignorable,
     payload: redactedPayload,
     createdAt: row.created_at,
   }
@@ -386,7 +383,7 @@ async function streamRedactedEventsToSink(params: {
   await params.sink.writeLine(JSON.stringify(metaLine))
 
   const batchStmt = params.connection.raw.prepare(
-    'SELECT seq, turn_id, step_id, type, surface, ignorable, payload_json, created_at ' +
+    'SELECT seq, turn_id, step_id, type, surface, payload_json, created_at ' +
       'FROM agent_events WHERE session_id = ? AND seq > ? AND seq <= ? ORDER BY seq ASC LIMIT ?',
   )
   let cursorSeq = 0

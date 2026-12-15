@@ -191,7 +191,6 @@ async function runGroupWriteBurst(
         turnId: `g${String(groupIndex)}-t${String(msgIdx)}`,
         type: AgentEventType.USER_MESSAGE,
         surface: EventSurface.APPEND,
-        ignorable: 0,
         payload: { groupIndex, messageIndex: msgIdx, text: `burst-${String(msgIdx)}` },
       })
       latenciesMs.push(performance.now() - startedAt)

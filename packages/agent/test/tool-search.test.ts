@@ -264,7 +264,6 @@ describe('ToolSearch deferred schema loader', () => {
         stepId: STEP_ID,
         type: AgentEventType.TOOL_RESULT,
         surface: EventSurface.APPEND,
-        ignorable: 0,
         payload: {
           toolCallId: 'c2',
           toolName: TOOL_SEARCH_TOOL_NAME,
@@ -281,7 +280,6 @@ describe('ToolSearch deferred schema loader', () => {
         stepId: STEP_ID,
         type: AgentEventType.TOOL_RESULT,
         surface: EventSurface.APPEND,
-        ignorable: 0,
         payload: {
           toolCallId: 'c1',
           toolName: TOOL_SEARCH_TOOL_NAME,
@@ -297,7 +295,6 @@ describe('ToolSearch deferred schema loader', () => {
         stepId: STEP_ID,
         type: AgentEventType.TOOL_RESULT,
         surface: EventSurface.APPEND,
-        ignorable: 0,
         payload: {
           toolCallId: 'c3',
           toolName: TOOL_SEARCH_TOOL_NAME,
@@ -314,7 +311,6 @@ describe('ToolSearch deferred schema loader', () => {
         stepId: null,
         type: AgentEventType.COMPACTION_APPLIED,
         surface: EventSurface.REPLACE,
-        ignorable: 0,
         payload: { summary: 'Compacted earlier turns', replacesThroughSeq: 1 },
         createdAt: EVENT_TIMESTAMP_MS + 1,
       },

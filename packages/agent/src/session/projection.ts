@@ -42,7 +42,7 @@ function ensureAscendingSeqOrder(events: readonly AgentEventRecord[]): readonly 
 function findLatestVisibleReplaceIndex(events: readonly AgentEventRecord[]): number {
   for (let index = events.length - 1; index >= 0; index -= 1) {
     const candidate = events[index]
-    if (candidate && candidate.surface === EventSurface.REPLACE && candidate.ignorable === 0) {
+    if (candidate && candidate.surface === EventSurface.REPLACE) {
       return index
     }
   }
@@ -275,7 +275,7 @@ function collectVisibleWindow(events: readonly AgentEventRecord[]): readonly Age
   const visible: AgentEventRecord[] = []
   for (let index = sliceStart; index < ordered.length; index += 1) {
     const event = ordered[index]
-    if (!event || event.ignorable === 1 || event.surface === EventSurface.EPHEMERAL) continue
+    if (!event || event.surface === EventSurface.EPHEMERAL) continue
     visible.push(event)
   }
   return visible
@@ -437,7 +437,7 @@ export function enforceToolPairingInvariants(messages: readonly LlmMessage[]): L
  * from persisted `agent_events` records (enforcing the *Model-visible means logged* invariant).
  *
  * - Locates the latest visible `surface = 'replace'` compaction anchor and ignores replaced history.
- * - Strictly skips all `ignorable = 1` and `surface = 'ephemeral'` events (e.g. `assistant.attempt`).
+ * - Strictly skips all `surface = 'ephemeral'` events (e.g. `assistant.attempt`).
  * - Whitelists `user.message` blocks to `text` / `image` / `file`, rejecting spoofed tool blocks.
  * - Renders `spill` tool outputs as compact previews + immutable locator summaries without disk I/O.
  * - Enforces strict `tool_use` ↔ `tool_result` pairing invariants for provider protocol compliance.

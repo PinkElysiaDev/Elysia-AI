@@ -1177,6 +1177,7 @@ export class IdentityServiceImpl extends Service implements IdentityService {
           username: record.username,
           avatar_url: record.avatarUrl,
           bound_at: record.boundAt,
+          updated_at: record.boundAt,
         })
         .onConflict((oc) =>
           oc.columns(['platform', 'platform_uid']).doUpdateSet({
@@ -1184,6 +1185,7 @@ export class IdentityServiceImpl extends Service implements IdentityService {
             username: record.username,
             avatar_url: record.avatarUrl,
             bound_at: record.boundAt,
+            updated_at: record.boundAt,
           }),
         )
         .execute()
@@ -1244,6 +1246,7 @@ export class IdentityServiceImpl extends Service implements IdentityService {
         username: displayName,
         avatar_url: input.avatarUrl ?? null,
         bound_at: now,
+        updated_at: now,
       })
       .onConflict((oc) => oc.columns(['platform', 'platform_uid']).doNothing())
       .execute()
@@ -1466,6 +1469,7 @@ export class IdentityServiceImpl extends Service implements IdentityService {
         username: input.username ?? input.platformUid,
         avatar_url: input.avatarUrl ?? null,
         bound_at: now,
+        updated_at: now,
       })
       .execute()
   }
@@ -1519,6 +1523,7 @@ export class IdentityServiceImpl extends Service implements IdentityService {
         username: input.username ?? input.platformUid,
         avatar_url: input.avatarUrl ?? null,
         bound_at: now,
+        updated_at: now,
       })
       .where('platform', '=', input.platform)
       .where('platform_uid', '=', input.platformUid)
@@ -1629,7 +1634,7 @@ export class IdentityServiceImpl extends Service implements IdentityService {
       .transaction(async (trx) => {
         await trx
           .updateTable('identities')
-          .set({ username: nextName, avatar_url: input.avatarUrl ?? null })
+          .set({ username: nextName, avatar_url: input.avatarUrl ?? null, updated_at: now })
           .where('platform', '=', input.platform)
           .where('platform_uid', '=', input.platformUid)
           .execute()
@@ -1943,7 +1948,7 @@ export class IdentityServiceImpl extends Service implements IdentityService {
         if (existingTarget === undefined) {
           await trx
             .updateTable('identities')
-            .set({ platform: toPlatform })
+            .set({ platform: toPlatform, updated_at: nowMs })
             .where('platform', '=', fromPlatform)
             .where('platform_uid', '=', legacy.platform_uid)
             .execute()
@@ -2031,7 +2036,7 @@ export class IdentityServiceImpl extends Service implements IdentityService {
 
     await trx
       .updateTable('identities')
-      .set({ user_id: targetUserId })
+      .set({ user_id: targetUserId, updated_at: nowMs })
       .where('user_id', '=', legacyUserId)
       .where('platform', '!=', fromPlatform)
       .execute()

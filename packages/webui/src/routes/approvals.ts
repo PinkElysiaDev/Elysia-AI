@@ -172,7 +172,6 @@ const AgentEventItemOutputSchema = z
     stepId: z.string().nullable(),
     type: z.string(),
     surface: z.string(),
-    ignorable: z.number().int().min(0),
     payload: z.record(z.string(), z.unknown()),
     createdAt: z.number(),
   })
@@ -771,7 +770,6 @@ function redactAgentEventRecord(
     stepId: event.stepId,
     type: event.type,
     surface: event.surface,
-    ignorable: event.ignorable,
     payload: isPlainRecord(redactedPayload) ? { ...redactedPayload } : {},
     createdAt: event.createdAt,
   }

@@ -168,6 +168,7 @@ function buildInitialChannelInsert(event: InboundMessageEvent, now: number) {
     routing_mode: ChannelRoutingMode.INHERIT,
     primary_bot_id: null,
     flags: 0,
+    created_at: now,
     updated_at: now,
   }
 }
@@ -592,6 +593,7 @@ export class ChannelRouter implements ChannelRoutingApi {
           routing_mode: mode,
           primary_bot_id: primaryBotId,
           flags: 0,
+          created_at: now,
           updated_at: now,
         })
         .onConflict((oc) =>

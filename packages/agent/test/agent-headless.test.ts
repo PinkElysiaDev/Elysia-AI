@@ -303,7 +303,6 @@ describe('AgentService headless execution (Red Line 4 zero protocol/runtime isol
           turnId: 'turn-crashed',
           type: AgentEventType.USER_MESSAGE,
           surface: EventSurface.APPEND,
-          ignorable: 0,
           payload: { content: [{ type: ContentBlockType.TEXT, text: 'Run risky tool' }] },
         },
         {
@@ -312,7 +311,6 @@ describe('AgentService headless execution (Red Line 4 zero protocol/runtime isol
           stepId: 'step-crashed',
           type: AgentEventType.TOOL_CALL,
           surface: EventSurface.APPEND,
-          ignorable: 0,
           payload: { toolCallId: 'orphan-call-1', toolName: 'ops.deploy', input: {} },
         },
       ],

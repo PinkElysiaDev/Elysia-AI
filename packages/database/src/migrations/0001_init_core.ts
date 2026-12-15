@@ -6,6 +6,7 @@ import {
   ChannelRoutingMode,
   ChannelType,
   EventSurface,
+  IdentityRebindFailureStatus,
   PolicyEffect,
   PolicySubjectType,
   ScheduledJobStatus,
@@ -20,7 +21,7 @@ import {
 import { DbDialect, type MigrationDefinition } from './types.ts'
 
 const CORE_INIT_VERSION = '0001_init_core'
-const CORE_INIT_NAME = 'Initialize 11 core tables'
+const CORE_INIT_NAME = 'Initialize 12 core tables'
 
 const DEFAULT_MIGRATION_SCOPE = 'core'
 const DEFAULT_USER_LEVEL = 10
@@ -40,6 +41,9 @@ const CHANNEL_ROUTING_MODE_CHECK_VALUES = formatSqlStringList(Object.values(Chan
 const SCOPE_TYPE_CHECK_VALUES = formatSqlStringList(Object.values(ScopeType))
 const POLICY_SUBJECT_TYPE_CHECK_VALUES = formatSqlStringList(Object.values(PolicySubjectType))
 const POLICY_EFFECT_CHECK_VALUES = formatSqlStringList(Object.values(PolicyEffect))
+const IDENTITY_REBIND_STATUS_CHECK_VALUES = formatSqlStringList(
+  Object.values(IdentityRebindFailureStatus),
+)
 const SCHEDULE_TYPE_CHECK_VALUES = formatSqlStringList(Object.values(ScheduleType))
 const SCHEDULED_JOB_STATUS_CHECK_VALUES = formatSqlStringList(Object.values(ScheduledJobStatus))
 const AGENT_SESSION_STATUS_CHECK_VALUES = formatSqlStringList(Object.values(AgentSessionStatus))
@@ -98,10 +102,31 @@ function buildUserAndIdentityStatements(types: DialectColumnTypes): readonly str
       username     TEXT    NOT NULL DEFAULT '',
       avatar_url   TEXT,
       bound_at     ${types.bigInt} NOT NULL,
+      updated_at   ${types.bigInt} NOT NULL DEFAULT 0,
       PRIMARY KEY (platform, platform_uid)
     )`,
     `CREATE INDEX idx_identities_user_id
       ON identities (user_id, platform)`,
+    `CREATE TABLE identity_rebind_failures (
+      id                TEXT    NOT NULL PRIMARY KEY,
+      listener_name     TEXT    NOT NULL,
+      from_platform     TEXT    NOT NULL,
+      to_platform       TEXT    NOT NULL,
+      merged_pairs_json ${types.json} NOT NULL,
+      pairs_fingerprint TEXT    NOT NULL,
+      status            TEXT    NOT NULL DEFAULT '${IdentityRebindFailureStatus.PENDING}'
+                        CHECK (status IN (${IDENTITY_REBIND_STATUS_CHECK_VALUES})),
+      retry_count       INTEGER NOT NULL DEFAULT 0 CHECK (retry_count >= 0),
+      last_error        TEXT    NOT NULL DEFAULT '',
+      created_at        ${types.bigInt} NOT NULL,
+      updated_at        ${types.bigInt} NOT NULL,
+      resolved_at       ${types.bigInt}
+    )`,
+    `CREATE UNIQUE INDEX idx_identity_rebind_pending_unique
+      ON identity_rebind_failures (listener_name, pairs_fingerprint)
+      WHERE status = '${IdentityRebindFailureStatus.PENDING}'`,
+    `CREATE INDEX idx_identity_rebind_status_updated
+      ON identity_rebind_failures (status, updated_at DESC)`,
   ]
 }
 
@@ -123,6 +148,7 @@ function buildChannelAndRuleStatements(
                      CHECK (routing_mode IN (${CHANNEL_ROUTING_MODE_CHECK_VALUES})),
       primary_bot_id TEXT,
       flags          ${types.bigInt} NOT NULL DEFAULT 0,
+      created_at     ${types.bigInt} NOT NULL DEFAULT 0,
       updated_at     ${types.bigInt} NOT NULL,
       PRIMARY KEY (platform, channel_id)
     )`,
@@ -132,6 +158,8 @@ function buildChannelAndRuleStatements(
     `CREATE INDEX idx_channels_primary_bot
       ON channels (primary_bot_id)
       WHERE primary_bot_id IS NOT NULL`,
+    `CREATE INDEX idx_channels_routing_updated
+      ON channels (routing_mode, updated_at DESC)`,
     `CREATE TABLE channel_rules (
       id          TEXT    NOT NULL PRIMARY KEY,
       scope_type  TEXT    NOT NULL CHECK (scope_type IN (${SCOPE_TYPE_CHECK_VALUES})),
@@ -140,13 +168,10 @@ function buildChannelAndRuleStatements(
       enabled     ${types.intBool} NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
       filter_json ${types.json} NOT NULL DEFAULT ${filterDefault},
       updated_by  TEXT    NOT NULL DEFAULT '${DEFAULT_UPDATED_BY}',
+      created_at  ${types.bigInt} NOT NULL DEFAULT 0,
       updated_at  ${types.bigInt} NOT NULL,
       UNIQUE (scope_type, scope_id, plugin_id)
     )`,
-    `CREATE INDEX idx_channel_rules_plugin_enabled
-      ON channel_rules (plugin_id, enabled)`,
-    `CREATE INDEX idx_channel_rules_scope
-      ON channel_rules (scope_type, scope_id)`,
   ]
 }
 
@@ -162,7 +187,8 @@ function buildPermissionPolicyStatements(types: DialectColumnTypes): readonly st
       effect       TEXT    NOT NULL CHECK (effect IN (${POLICY_EFFECT_CHECK_VALUES})),
       priority     INTEGER NOT NULL DEFAULT ${DEFAULT_POLICY_PRIORITY},
       reason       TEXT    NOT NULL DEFAULT '',
-      created_at   ${types.bigInt} NOT NULL
+      created_at   ${types.bigInt} NOT NULL,
+      updated_at   ${types.bigInt} NOT NULL DEFAULT 0
     )`,
     `CREATE INDEX idx_perm_subject_scope
       ON permission_policies (subject_type, subject_id, scope_type, scope_id, priority DESC)`,
@@ -206,6 +232,9 @@ function buildScheduledJobStatements(
       WHERE status = '${ScheduledJobStatus.ACTIVE}' AND next_run_at IS NOT NULL`,
     `CREATE INDEX idx_scheduled_jobs_plugin
       ON scheduled_jobs (plugin_id, status)`,
+    `CREATE INDEX idx_scheduled_jobs_running_lease
+      ON scheduled_jobs (updated_at ASC)
+      WHERE status = '${ScheduledJobStatus.RUNNING}'`,
   ]
 }
 
@@ -242,6 +271,8 @@ function buildAgentSessionStatements(
       WHERE parent_session_id IS NOT NULL`,
     `CREATE INDEX idx_agent_sessions_status_updated
       ON agent_sessions (status, updated_at DESC)`,
+    `CREATE INDEX idx_agent_sessions_platform_updated
+      ON agent_sessions (platform, updated_at DESC)`,
   ]
 }
 
@@ -255,7 +286,6 @@ function buildAgentEventStatements(types: DialectColumnTypes): readonly string[]
       type         TEXT    NOT NULL,
       surface      TEXT    NOT NULL DEFAULT '${EventSurface.APPEND}'
                    CHECK (surface IN (${EVENT_SURFACE_CHECK_VALUES})),
-      ignorable    ${types.intBool} NOT NULL DEFAULT 0 CHECK (ignorable IN (0, 1)),
       payload_json ${types.json} NOT NULL,
       created_at   ${types.bigInt} NOT NULL,
       PRIMARY KEY (session_id, seq)
@@ -265,6 +295,8 @@ function buildAgentEventStatements(types: DialectColumnTypes): readonly string[]
     `CREATE INDEX idx_agent_events_replace_anchor
       ON agent_events (session_id, surface, seq DESC)
       WHERE surface = '${EventSurface.REPLACE}'`,
+    `CREATE INDEX idx_agent_events_session_type
+      ON agent_events (session_id, type, seq ASC)`,
   ]
 }
 
@@ -278,6 +310,7 @@ function buildAgentApprovalStatements(types: DialectColumnTypes): readonly strin
       tool_name            TEXT    NOT NULL,
       normalized_args_json ${types.json} NOT NULL,
       risk_level           TEXT    NOT NULL CHECK (risk_level IN (${APPROVAL_RISK_LEVEL_CHECK_VALUES})),
+      justification        TEXT,
       requested_by_user_id TEXT,
       status               TEXT    NOT NULL DEFAULT '${ApprovalStatus.PENDING}'
                            CHECK (status IN (${APPROVAL_STATUS_CHECK_VALUES})),
@@ -292,6 +325,9 @@ function buildAgentApprovalStatements(types: DialectColumnTypes): readonly strin
       ON agent_approvals (status, expires_at ASC)`,
     `CREATE INDEX idx_agent_approvals_session
       ON agent_approvals (session_id, created_at DESC)`,
+    `CREATE INDEX idx_agent_approvals_session_pending
+      ON agent_approvals (session_id, created_at DESC)
+      WHERE status = '${ApprovalStatus.PENDING}'`,
   ]
 }
 
@@ -305,13 +341,11 @@ function buildConfigAuditStatements(types: DialectColumnTypes): readonly string[
       snapshot_hash TEXT    NOT NULL,
       created_at    ${types.bigInt} NOT NULL
     )`,
-    `CREATE INDEX idx_config_revisions_created
-      ON config_revisions (created_at DESC)`,
   ]
 }
 
 /**
- * Build the complete ordered DDL statement list for all 11 core tables and 21 core indexes.
+ * Build the complete ordered DDL statement list for all 12 core tables and 25 core indexes.
  *
  * @param dialect - Target SQL dialect (`sqlite` or `postgres`).
  * @returns Ordered DDL statements ready for sequential execution inside a transaction.
@@ -334,7 +368,7 @@ export function buildCoreDdlStatements(dialect: DbDialect): readonly string[] {
 const CANONICAL_CORE_INIT_CHECKSUM_SOURCE = buildCoreDdlStatements(DbDialect.SQLITE).join(';\n')
 
 /**
- * Initial core migration (`0001_init_core`) creating all 11 core tables, foreign keys,
+ * Initial core migration (`0001_init_core`) creating all 12 core tables, foreign keys,
  * `CHECK` constraints, unique constraints, and composite/partial indexes.
  */
 export const CORE_INIT_MIGRATION: MigrationDefinition = {

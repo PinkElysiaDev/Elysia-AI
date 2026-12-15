@@ -37,7 +37,7 @@ function ensureAscendingSeq(events: readonly AgentEventRecord[]): readonly Agent
 function findLatestVisibleReplaceIndex(events: readonly AgentEventRecord[]): number {
   for (let index = events.length - 1; index >= 0; index -= 1) {
     const candidate = events[index]
-    if (candidate && candidate.surface === EventSurface.REPLACE && candidate.ignorable === 0) {
+    if (candidate && candidate.surface === EventSurface.REPLACE) {
       return index
     }
   }
@@ -55,7 +55,7 @@ function collectCompletedTurnIds(events: readonly AgentEventRecord[]): ReadonlyS
 }
 
 function isModelVisibleEvent(event: AgentEventRecord): boolean {
-  return event.ignorable === 0 && event.surface !== EventSurface.EPHEMERAL
+  return event.surface !== EventSurface.EPHEMERAL
 }
 
 function extractToolCallId(event: AgentEventRecord): string | null {
@@ -211,7 +211,6 @@ export async function seedForkedSessionEvents(
     stepId: source.stepId,
     type: source.type,
     surface: source.surface,
-    ignorable: 0,
     payload: source.payload,
     createdAt: source.createdAt,
   }))

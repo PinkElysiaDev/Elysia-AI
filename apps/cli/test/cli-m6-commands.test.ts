@@ -659,7 +659,6 @@ describe('elysia export-session Cursor Streaming & Full Secret Redaction', () =>
           turnId: `turn-${String(index)}`,
           type: isSecretRow ? AgentEventType.TOOL_RESULT : AgentEventType.USER_MESSAGE,
           surface: EventSurface.APPEND,
-          ignorable: 0,
           payload: isSecretRow
             ? {
                 apiKey: 'unregistered-inline-api-key',

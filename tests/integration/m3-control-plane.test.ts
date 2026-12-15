@@ -38,7 +38,7 @@ const OUT_OF_RANGE_PORT_ARG = '99999'
 const EVENT_WAIT_TIMEOUT_MS = 5_000
 const WS_CLOSE_TIMEOUT_MS = 3_000
 const JSON_INDENT_SPACES = 2
-const EXPECTED_CORE_TABLE_COUNT = 11
+const EXPECTED_CORE_TABLE_COUNT = 12
 const HTTP_STATUS_OK = 200
 const HTTP_STATUS_FORBIDDEN = 403
 const HTTP_STATUS_SERVICE_UNAVAILABLE = 503
@@ -65,6 +65,7 @@ const CORE_TABLE_NAMES: readonly string[] = [
   'schema_migrations',
   'users',
   'identities',
+  'identity_rebind_failures',
   'channels',
   'channel_rules',
   'permission_policies',

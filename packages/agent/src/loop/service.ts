@@ -443,7 +443,6 @@ async function recordSkillLoadedAudit(
       stepId: info.stepId,
       type: AgentEventType.SKILL_LOADED,
       surface: EventSurface.EPHEMERAL,
-      ignorable: 1,
       payload: {
         skillName: info.skillName,
         filePath: info.filePath,

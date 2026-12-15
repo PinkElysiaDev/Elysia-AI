@@ -148,7 +148,6 @@ function createEvent(
     stepId: overrides.stepId ?? STEP_ID_1,
     type: overrides.type,
     surface: overrides.surface ?? EventSurface.APPEND,
-    ignorable: overrides.ignorable ?? 0,
     payload: overrides.payload,
     createdAt: overrides.createdAt ?? BASE_TIMESTAMP_MS + seq,
   })
@@ -605,7 +604,6 @@ describe('skill.read tool and dynamic HTTP 428 skill gate lifecycle', () => {
       createEvent(7, {
         type: AgentEventType.COMPACTION_APPLIED,
         surface: EventSurface.REPLACE,
-        ignorable: 0,
         payload: {
           kind: 'auto',
           replacesThroughSeq: 6,

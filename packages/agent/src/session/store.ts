@@ -9,7 +9,6 @@ import {
   AgentSessionStatus,
   type DatabaseService,
   EventSurface,
-  type IntBool,
   runImmediateTransaction,
 } from '@elysia-ai/database'
 import {
@@ -145,7 +144,6 @@ interface ValidatedEventDraft {
   readonly stepId: string | null
   readonly type: string
   readonly surface: EventSurface
-  readonly ignorable: IntBool
   readonly payload: Readonly<Record<string, unknown>>
   readonly payloadJson: string
   readonly createdAt: number
@@ -160,7 +158,6 @@ const AppendEventInputSchema = z
     surface: z
       .enum([EventSurface.APPEND, EventSurface.REPLACE, EventSurface.EPHEMERAL])
       .default(EventSurface.APPEND),
-    ignorable: z.union([z.literal(0), z.literal(1)]).default(0),
     payload: z.record(z.string(), z.unknown()),
     createdAt: z.number().int().min(MIN_NON_NEGATIVE).optional(),
   })
@@ -390,7 +387,6 @@ function validateAndFreezeEventDraft(
     stepId: parsed.data.stepId ?? null,
     type: parsed.data.type,
     surface: parsed.data.surface,
-    ignorable: parsed.data.ignorable,
     payload: deepFreeze(sanitizedPayload),
     payloadJson,
     createdAt: parsed.data.createdAt ?? nowMs,
@@ -459,7 +455,6 @@ function mapEventRow(row: {
   readonly step_id: string | null
   readonly type: string
   readonly surface: EventSurface
-  readonly ignorable: IntBool
   readonly payload_json: string
   readonly created_at: number
 }): AgentEventRecord {
@@ -471,7 +466,6 @@ function mapEventRow(row: {
     stepId: row.step_id,
     type: row.type,
     surface: row.surface,
-    ignorable: row.ignorable,
     payload,
     createdAt: row.created_at,
   })
@@ -891,7 +885,6 @@ export class EventAppender {
       .select(['seq'])
       .where('session_id', '=', sessionId)
       .where('surface', '=', EventSurface.REPLACE)
-      .where('ignorable', '=', 0)
       .orderBy('seq', 'desc')
       .limit(1)
       .executeTakeFirst()
@@ -1124,7 +1117,6 @@ function formatJsonlEventPayload(record: AgentEventRecord): Readonly<Record<stri
     stepId: record.stepId,
     type: record.type,
     surface: record.surface,
-    ignorable: record.ignorable,
     payload: record.payload,
     createdAt: record.createdAt,
   }
@@ -1145,7 +1137,6 @@ async function insertEventDraftRow(
       step_id: draft.stepId,
       type: draft.type,
       surface: draft.surface,
-      ignorable: draft.ignorable,
       payload_json: draft.payloadJson,
       created_at: draft.createdAt,
     })
@@ -1158,7 +1149,6 @@ async function insertEventDraftRow(
     stepId: draft.stepId,
     type: draft.type,
     surface: draft.surface,
-    ignorable: draft.ignorable,
     payload: draft.payload,
     createdAt: draft.createdAt,
   })
@@ -1218,7 +1208,6 @@ function parseJsonlEventLine(sessionId: string, parsed: Record<string, unknown>)
     stepId: (parsed.stepId as string | null) ?? null,
     type: parsed.type as string,
     surface: parsed.surface as EventSurface,
-    ignorable: parsed.ignorable as IntBool,
     payload: parsed.payload as Readonly<Record<string, unknown>>,
     createdAt: parsed.createdAt as number,
   })

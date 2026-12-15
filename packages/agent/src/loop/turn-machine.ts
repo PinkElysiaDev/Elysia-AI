@@ -462,7 +462,6 @@ function buildToolResultEventInput(params: {
     stepId: params.stepId,
     type: AgentEventType.TOOL_RESULT,
     surface: EventSurface.APPEND,
-    ignorable: 0,
     payload: payload satisfies Partial<ToolResultPayload> & Record<string, unknown>,
     createdAt: params.createdAt,
   }
@@ -613,7 +612,6 @@ export class TurnMachine {
           stepId: null,
           type: AgentEventType.TURN_STARTED,
           surface: EventSurface.EPHEMERAL,
-          ignorable: 1,
           payload: startedPayload,
           createdAt: startedAt,
         },
@@ -623,7 +621,6 @@ export class TurnMachine {
           stepId: null,
           type: AgentEventType.USER_MESSAGE,
           surface: EventSurface.APPEND,
-          ignorable: 0,
           payload: userPayload,
           createdAt: startedAt,
         },
@@ -787,7 +784,6 @@ export class TurnMachine {
       stepId,
       type: AgentEventType.USER_MESSAGE,
       surface: EventSurface.APPEND,
-      ignorable: 0,
       payload: {
         content: item.content,
         principal: item.principal,
@@ -808,7 +804,6 @@ export class TurnMachine {
       stepId,
       type: AgentEventType.USER_MESSAGE,
       surface: EventSurface.APPEND,
-      ignorable: 0,
       payload: {
         content: [{ type: ContentBlockType.TEXT, text: injected.text }],
         metadata: { source: injected.source },
@@ -1070,7 +1065,6 @@ export class TurnMachine {
         stepId,
         type: AgentEventType.ASSISTANT_ATTEMPT,
         surface: EventSurface.EPHEMERAL,
-        ignorable: 1,
         payload: buildAttemptAuditPayload(state, errorCode, formatErrorMessage(error)),
         createdAt: this.now(),
       })
@@ -1095,7 +1089,6 @@ export class TurnMachine {
       stepId: stepCtx.stepId,
       type: AgentEventType.ASSISTANT_ATTEMPT,
       surface: EventSurface.EPHEMERAL,
-      ignorable: 1,
       payload: buildAttemptAuditPayload(streamState, LlmErrorCode.INVALID_TOOL_JSON, reason),
       createdAt: this.now(),
     })
@@ -1142,7 +1135,6 @@ export class TurnMachine {
       stepId: stepCtx.stepId,
       type: AgentEventType.ASSISTANT_MESSAGE,
       surface: EventSurface.APPEND,
-      ignorable: 0,
       payload: {
         content: blocks,
         model: stepCtx.modelId,
@@ -1217,7 +1209,6 @@ export class TurnMachine {
       stepId,
       type: AgentEventType.TOOL_CALL,
       surface: EventSurface.APPEND,
-      ignorable: 0,
       payload: { toolCallId: call.toolCallId, toolName: call.toolName, input: call.rawInput },
       createdAt: timestamp,
     }))
@@ -1433,7 +1424,6 @@ export class TurnMachine {
       stepId: null,
       type: eventType,
       surface: EventSurface.EPHEMERAL,
-      ignorable: 1,
       payload,
       createdAt: endedAt,
     }

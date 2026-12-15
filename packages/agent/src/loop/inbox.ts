@@ -1,4 +1,4 @@
-import { AgentSessionStatus, EventSurface, type IntBool } from '@elysia-ai/database'
+import { AgentSessionStatus, EventSurface } from '@elysia-ai/database'
 import { AsyncSerialMutex, ElysiaError, ErrorDomain, isPlainRecord } from '@elysia-ai/kernel'
 import type { ContentBlock } from '../llm/types.ts'
 import { type EventAppender, generateUuidV7, type SessionDbHandle } from '../session/store.ts'
@@ -328,7 +328,6 @@ function buildDequeuedEventInput(
     stepId: consumer.stepId ?? null,
     type: AgentEventType.INBOX_DEQUEUED,
     surface: EventSurface.EPHEMERAL,
-    ignorable: 1,
     payload: payload as unknown as Record<string, unknown>,
     createdAt,
   }
@@ -341,7 +340,6 @@ interface InboxEventDbRow {
   readonly step_id: string | null
   readonly type: string
   readonly surface: EventSurface
-  readonly ignorable: IntBool
   readonly payload_json: string
   readonly created_at: number
 }
@@ -357,7 +355,6 @@ function mapInboxEventRow(row: InboxEventDbRow): AgentEventRecord | null {
       stepId: row.step_id,
       type: row.type,
       surface: row.surface,
-      ignorable: row.ignorable,
       payload: parsed,
       createdAt: row.created_at,
     })
@@ -444,7 +441,6 @@ export class DurableInbox {
       stepId: null,
       type: AgentEventType.INBOX_ENQUEUED,
       surface: EventSurface.EPHEMERAL,
-      ignorable: 1,
       payload: buildEnqueuedPayload(inboxId, requestedMode, mode, isDowngraded, input),
       createdAt,
     })
@@ -501,7 +497,6 @@ export class DurableInbox {
         'agent_events.step_id',
         'agent_events.type',
         'agent_events.surface',
-        'agent_events.ignorable',
         'agent_events.payload_json',
         'agent_events.created_at',
       ])

@@ -445,7 +445,6 @@ describe('EventAppender concurrency, validation, deepFreeze, and lossless .jsonl
       turnId: 'turn_1',
       type: AgentEventType.ASSISTANT_ATTEMPT,
       surface: EventSurface.EPHEMERAL,
-      ignorable: 1,
       payload: { partialText: 'dropped' },
     })
     await appender.append({
@@ -459,7 +458,6 @@ describe('EventAppender concurrency, validation, deepFreeze, and lossless .jsonl
       turnId: 'turn_2',
       type: AgentEventType.COMPACTION_APPLIED,
       surface: EventSurface.REPLACE,
-      ignorable: 0,
       payload: {
         kind: 'auto',
         replacesThroughSeq: 3,
@@ -597,13 +595,12 @@ describe('TokenMeter mutually exclusive 4-bucket accounting and replay-aware anc
       reasoning: 0,
     })
 
-    // Add an ephemeral ignorable event (must contribute 0) and a visible follow-up message.
+    // Add an ephemeral event (must contribute 0) and a visible follow-up message.
     await appender.append({
       sessionId: session.id,
       turnId: 't2',
       type: AgentEventType.ASSISTANT_ATTEMPT,
       surface: EventSurface.EPHEMERAL,
-      ignorable: 1,
       payload: { noise: 'ignored'.repeat(100) },
     })
     await appender.append({
@@ -631,7 +628,6 @@ describe('TokenMeter mutually exclusive 4-bucket accounting and replay-aware anc
       turnId: 't2',
       type: AgentEventType.COMPACTION_APPLIED,
       surface: EventSurface.REPLACE,
-      ignorable: 0,
       payload: {
         kind: 'auto',
         replacesThroughSeq: ev1.seq + 3,
@@ -737,7 +733,6 @@ describe('TokenMeter mutually exclusive 4-bucket accounting and replay-aware anc
       turnId: 'ta-2',
       type: AgentEventType.COMPACTION_APPLIED,
       surface: EventSurface.REPLACE,
-      ignorable: 0,
       payload: {
         kind: 'auto',
         replacesThroughSeq: (aUser as AgentEventRecord).seq + 1,

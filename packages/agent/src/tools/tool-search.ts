@@ -252,7 +252,7 @@ function ensureAscendingSeqOrder(events: readonly AgentEventRecord[]): readonly 
 function findLatestVisibleReplaceIndex(events: readonly AgentEventRecord[]): number {
   for (let index = events.length - 1; index >= 0; index -= 1) {
     const candidate = events[index]
-    if (candidate && candidate.surface === EventSurface.REPLACE && candidate.ignorable === 0) {
+    if (candidate && candidate.surface === EventSurface.REPLACE) {
       return index
     }
   }
@@ -450,7 +450,7 @@ export class ToolSearch {
     const startIndex = Math.max(findLatestVisibleReplaceIndex(orderedEvents), 0)
     for (let index = startIndex; index < orderedEvents.length; index += 1) {
       const event = orderedEvents[index]
-      if (!event || event.ignorable === 1 || event.surface === EventSurface.EPHEMERAL) continue
+      if (!event || event.surface === EventSurface.EPHEMERAL) continue
       const names = extractActivatedToolNamesFromEvent(event)
       if (names.length > 0) {
         this.activateToolsWithStats(sessionId, names)

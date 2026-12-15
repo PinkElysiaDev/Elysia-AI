@@ -1,12 +1,13 @@
 import type { ColumnType, Generated } from 'kysely'
 
 /**
- * Authoritative list of all 11 core table names owned by the Elysia-AI schema.
+ * Authoritative list of all 12 core table names owned by the Elysia-AI schema.
  */
 export const CORE_TABLE_NAMES = [
   'schema_migrations',
   'users',
   'identities',
+  'identity_rebind_failures',
   'channels',
   'channel_rules',
   'permission_policies',
@@ -17,10 +18,10 @@ export const CORE_TABLE_NAMES = [
   'config_revisions',
 ] as const
 
-/** Union of all 11 core table names. */
+/** Union of all 12 core table names. */
 export type CoreTableName = (typeof CORE_TABLE_NAMES)[number]
 
-/** Fast lookup set containing all 11 core table names for runtime migration guardrails. */
+/** Fast lookup set containing all 12 core table names for runtime migration guardrails. */
 export const CORE_TABLE_NAME_SET: ReadonlySet<string> = new Set<string>(CORE_TABLE_NAMES)
 
 /**
@@ -101,6 +102,18 @@ export const ScheduleType = {
 
 /** Union of valid `scheduled_jobs.schedule_type` values. */
 export type ScheduleType = (typeof ScheduleType)[keyof typeof ScheduleType]
+
+/**
+ * Lifecycle states stored in `identity_rebind_failures.status`.
+ */
+export const IdentityRebindFailureStatus = {
+  PENDING: 'pending',
+  RESOLVED: 'resolved',
+} as const
+
+/** Union of valid `identity_rebind_failures.status` column values. */
+export type IdentityRebindFailureStatus =
+  (typeof IdentityRebindFailureStatus)[keyof typeof IdentityRebindFailureStatus]
 
 /**
  * Lifecycle states stored in `scheduled_jobs.status`.
@@ -253,6 +266,25 @@ export interface IdentitiesTable {
   username: Generated<string>
   avatar_url: string | null
   bound_at: TimestampMs
+  updated_at: Generated<TimestampMs>
+}
+
+/**
+ * Kysely row definition for `identity_rebind_failures` (sole writer: `@elysia-ai/runtime` / `ctx.identity`).
+ */
+export interface IdentityRebindFailuresTable {
+  id: string
+  listener_name: string
+  from_platform: string
+  to_platform: string
+  merged_pairs_json: string
+  pairs_fingerprint: string
+  status: Generated<IdentityRebindFailureStatus>
+  retry_count: Generated<number>
+  last_error: Generated<string>
+  created_at: TimestampMs
+  updated_at: TimestampMs
+  resolved_at: TimestampMs | null
 }
 
 /**
@@ -268,6 +300,7 @@ export interface ChannelsTable {
   routing_mode: Generated<ChannelRoutingMode>
   primary_bot_id: string | null
   flags: Generated<number>
+  created_at: Generated<TimestampMs>
   updated_at: TimestampMs
 }
 
@@ -282,6 +315,7 @@ export interface ChannelRulesTable {
   enabled: Generated<IntBool>
   filter_json: Generated<string>
   updated_by: Generated<string>
+  created_at: Generated<TimestampMs>
   updated_at: TimestampMs
 }
 
@@ -299,6 +333,7 @@ export interface PermissionPoliciesTable {
   priority: Generated<number>
   reason: Generated<string>
   created_at: TimestampMs
+  updated_at: Generated<TimestampMs>
 }
 
 /**
@@ -353,7 +388,6 @@ export interface AgentEventsTable {
   step_id: string | null
   type: string
   surface: Generated<EventSurface>
-  ignorable: Generated<IntBool>
   payload_json: string
   created_at: TimestampMs
 }
@@ -369,6 +403,7 @@ export interface AgentApprovalsTable {
   tool_name: string
   normalized_args_json: string
   risk_level: ApprovalRiskLevel
+  justification: string | null
   requested_by_user_id: string | null
   status: Generated<ApprovalStatus>
   resolved_by_user_id: string | null
@@ -391,12 +426,13 @@ export interface ConfigRevisionsTable {
 }
 
 /**
- * Root Kysely database schema mapping all 11 core Elysia-AI tables.
+ * Root Kysely database schema mapping all 12 core Elysia-AI tables.
  */
 export interface DatabaseSchema {
   schema_migrations: SchemaMigrationsTable
   users: UsersTable
   identities: IdentitiesTable
+  identity_rebind_failures: IdentityRebindFailuresTable
   channels: ChannelsTable
   channel_rules: ChannelRulesTable
   permission_policies: PermissionPoliciesTable

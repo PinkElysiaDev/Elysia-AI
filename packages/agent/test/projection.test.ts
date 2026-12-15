@@ -36,7 +36,6 @@ function createEvent(
     stepId: overrides.stepId ?? null,
     type: overrides.type,
     surface: overrides.surface ?? EventSurface.APPEND,
-    ignorable: overrides.ignorable ?? 0,
     payload: overrides.payload,
     createdAt: overrides.createdAt ?? BASE_TIMESTAMP_MS + seq,
   })
@@ -130,18 +129,16 @@ describe('deriveMessages pure projection (Model-visible means logged)', () => {
     })
   })
 
-  it('strictly skips ignorable=1 and surface=ephemeral events including assistant.attempt', () => {
+  it('strictly skips surface=ephemeral events including assistant.attempt', () => {
     const events: readonly AgentEventRecord[] = [
       createEvent(1, {
         type: AgentEventType.INBOX_ENQUEUED,
         surface: EventSurface.EPHEMERAL,
-        ignorable: 1,
         payload: { inboxId: 'inb_1', mode: 'followup' },
       }),
       createEvent(2, {
         type: AgentEventType.TURN_STARTED,
         surface: EventSurface.EPHEMERAL,
-        ignorable: 1,
         payload: { modelId: 'anthropic/claude-sonnet-4-5' },
       }),
       createEvent(3, {
@@ -151,19 +148,16 @@ describe('deriveMessages pure projection (Model-visible means logged)', () => {
       createEvent(4, {
         type: AgentEventType.ASSISTANT_ATTEMPT,
         surface: EventSurface.EPHEMERAL,
-        ignorable: 1,
         payload: { partialText: 'broken stream fragment', error: 'ECONNRESET' },
       }),
       createEvent(5, {
         type: 'future.audit_metric',
-        surface: EventSurface.APPEND,
-        ignorable: 1,
+        surface: EventSurface.EPHEMERAL,
         payload: { content: [{ type: ContentBlockType.TEXT, text: 'must never appear' }] },
       }),
       createEvent(6, {
         type: AgentEventType.USER_MESSAGE,
         surface: EventSurface.EPHEMERAL,
-        ignorable: 0,
         payload: { content: [{ type: ContentBlockType.TEXT, text: 'ephemeral UI toast' }] },
       }),
       createEvent(7, {
@@ -173,7 +167,6 @@ describe('deriveMessages pure projection (Model-visible means logged)', () => {
       createEvent(8, {
         type: AgentEventType.TURN_COMPLETED,
         surface: EventSurface.EPHEMERAL,
-        ignorable: 1,
         payload: { stepCount: 1 },
       }),
     ]
@@ -204,7 +197,6 @@ describe('deriveMessages pure projection (Model-visible means logged)', () => {
       createEvent(3, {
         type: AgentEventType.COMPACTION_APPLIED,
         surface: EventSurface.REPLACE,
-        ignorable: 0,
         payload: {
           kind: 'auto',
           replacesThroughSeq: 2,
@@ -221,7 +213,6 @@ describe('deriveMessages pure projection (Model-visible means logged)', () => {
       createEvent(5, {
         type: AgentEventType.COMPACTION_APPLIED,
         surface: EventSurface.REPLACE,
-        ignorable: 0,
         turnId: TURN_ID_2,
         payload: {
           kind: 'reactive',
@@ -231,16 +222,14 @@ describe('deriveMessages pure projection (Model-visible means logged)', () => {
           compactedEventCount: 4,
         },
       }),
-      // Ignorable replace event must NOT override the active model-visible anchor.
       createEvent(6, {
         type: AgentEventType.COMPACTION_APPLIED,
-        surface: EventSurface.REPLACE,
-        ignorable: 1,
+        surface: EventSurface.EPHEMERAL,
         turnId: TURN_ID_2,
         payload: {
           kind: 'manual',
           replacesThroughSeq: 5,
-          summary: 'Ignorable draft summary',
+          summary: 'Ephemeral draft summary',
           reclaimedEstimatedTokens: 100,
           compactedEventCount: 1,
         },
@@ -498,7 +487,6 @@ describe('deriveMessages pure projection (Model-visible means logged)', () => {
       createEvent(2, {
         type: AgentEventType.COMPACTION_APPLIED,
         surface: EventSurface.REPLACE,
-        ignorable: 0,
         payload: {
           kind: 'auto',
           replacesThroughSeq: 1,

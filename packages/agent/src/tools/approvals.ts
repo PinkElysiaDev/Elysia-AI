@@ -61,7 +61,6 @@ const HTTP_STATUS_NOT_FOUND = 404
 const HTTP_STATUS_CONFLICT = 409
 const HTTP_STATUS_CLIENT_CLOSED = 499
 const MIN_POSITIVE_INT = 1
-const MAX_JUSTIFICATION_CACHE_ENTRIES = 1_024
 
 // Linear single-pass patterns (zero nested quantifiers) supplementing kernel SecretRedactor.
 const INLINE_KEY_VALUE_SECRET_PATTERN =
@@ -308,6 +307,7 @@ interface ApprovalDbRow {
   readonly tool_name: string
   readonly normalized_args_json: string
   readonly risk_level: ToolRiskLevel
+  readonly justification: string | null
   readonly requested_by_user_id: string | null
   readonly status: ApprovalStatus
   readonly resolved_by_user_id: string | null
@@ -429,7 +429,7 @@ function parseStoredJsonRecord(rawJson: string | null): Readonly<Record<string, 
   return isPlainRecord(parsed) ? deepFreeze(parsed) : Object.freeze({})
 }
 
-function mapRowToPendingView(row: ApprovalDbRow, justification?: string): PendingApprovalView {
+function mapRowToPendingView(row: ApprovalDbRow): PendingApprovalView {
   return Object.freeze({
     id: row.id,
     sessionId: row.session_id,
@@ -439,15 +439,15 @@ function mapRowToPendingView(row: ApprovalDbRow, justification?: string): Pendin
     normalizedArgs: parseStoredJsonRecord(row.normalized_args_json),
     riskLevel: row.risk_level,
     requestedByUserId: row.requested_by_user_id,
-    justification,
+    justification: row.justification ?? undefined,
     expiresAt: row.expires_at,
     createdAt: row.created_at,
   })
 }
 
-function mapRowToRecordView(row: ApprovalDbRow, justification?: string): ApprovalRecordView {
+function mapRowToRecordView(row: ApprovalDbRow): ApprovalRecordView {
   return Object.freeze({
-    ...mapRowToPendingView(row, justification),
+    ...mapRowToPendingView(row),
     status: row.status,
     resolvedByUserId: row.resolved_by_user_id,
     resolution: row.resolution_json !== null ? parseStoredJsonRecord(row.resolution_json) : null,
@@ -579,7 +579,6 @@ async function appendApprovalAuditEventInTrx(
       step_id: params.stepId,
       type: params.type,
       surface: EventSurface.EPHEMERAL,
-      ignorable: 1,
       payload_json: JSON.stringify(frozenPayload),
       created_at: params.createdAt,
     })
@@ -599,7 +598,6 @@ async function appendApprovalAuditEventInTrx(
     stepId: params.stepId,
     type: params.type,
     surface: EventSurface.EPHEMERAL,
-    ignorable: 1 as const,
     payload: frozenPayload,
     createdAt: params.createdAt,
   })
@@ -629,23 +627,6 @@ interface ResolutionCasTxParams {
   readonly hasEditedArgs: boolean
   readonly source: ApprovalResolutionSource
   readonly resolvedAt: number
-}
-
-function parseOptionalJustificationEvent(
-  payloadJson: string,
-): { readonly approvalId: string; readonly justification: string } | null {
-  try {
-    const parsed: unknown = JSON.parse(payloadJson)
-    if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) return null
-    const record = parsed as Record<string, unknown>
-    if (typeof record.approvalId !== 'string' || typeof record.justification !== 'string') {
-      return null
-    }
-    if (record.approvalId.length === 0 || record.justification.length === 0) return null
-    return { approvalId: record.approvalId, justification: record.justification }
-  } catch {
-    return null
-  }
 }
 
 function buildApprovalRequestedPayload(params: InsertApprovalParams): Record<string, unknown> {
@@ -711,7 +692,6 @@ export class ApprovalBroker {
   private readonly now: () => number
 
   private readonly waiters = new Map<string, PendingWaiterEntry>()
-  private readonly justificationsById = new Map<string, string>()
   private readonly activeRehydratedResults = new Map<string, ApprovalWaitResult>()
   private detachGeneration = 0
   private lastDetachReason = DETACHED_DEFAULT_REASON
@@ -904,8 +884,7 @@ export class ApprovalBroker {
     if (!row || this.detachGeneration !== startGeneration) {
       return Object.freeze({ isRehydrated: false, ticket: null, settled: null })
     }
-    const justifications = await this.resolvePersistedJustifications([row])
-    const ticket = mapRowToPendingView(row, justifications.get(row.id))
+    const ticket = mapRowToPendingView(row)
     if (row.status !== ApprovalStatus.PENDING) {
       return Object.freeze({
         isRehydrated: false,
@@ -1037,8 +1016,7 @@ export class ApprovalBroker {
       query = query.where('session_id', '=', filter.sessionId)
     }
     const rows = await query.orderBy('created_at', 'asc').limit(safeLimit).execute()
-    const justifications = await this.resolvePersistedJustifications(rows)
-    return Object.freeze(rows.map((row) => mapRowToPendingView(row, justifications.get(row.id))))
+    return Object.freeze(rows.map((row) => mapRowToPendingView(row)))
   }
 
   /**
@@ -1050,49 +1028,13 @@ export class ApprovalBroker {
   async getApproval(approvalId: string): Promise<ApprovalRecordView | null> {
     const row = await this.selectApprovalRow(approvalId)
     if (!row) return null
-    const justifications = await this.resolvePersistedJustifications([row])
-    return mapRowToRecordView(row, justifications.get(row.id))
-  }
-
-  private async resolvePersistedJustifications(
-    rows: readonly ApprovalDbRow[],
-  ): Promise<ReadonlyMap<string, string>> {
-    const missingRows = rows.filter((row) => !this.justificationsById.has(row.id))
-    if (missingRows.length === 0) return this.justificationsById
-
-    const sessionIds = [...new Set(missingRows.map((row) => row.session_id))]
-    const missingIds = new Set(missingRows.map((row) => row.id))
-    const eventRows = await this.db.kysely
-      .selectFrom('agent_events')
-      .select(['payload_json'])
-      .where('session_id', 'in', sessionIds)
-      .where('type', '=', AgentEventType.TOOL_APPROVAL_REQUESTED)
-      .execute()
-
-    for (const eventRow of eventRows) {
-      const parsed = parseOptionalJustificationEvent(eventRow.payload_json)
-      if (parsed !== null && missingIds.has(parsed.approvalId)) {
-        this.rememberJustification(parsed.approvalId, parsed.justification)
-      }
-    }
-    return this.justificationsById
+    return mapRowToRecordView(row)
   }
 
   private isSelfApprovalAllowed(): boolean {
     return typeof this.allowSelfApproval === 'function'
       ? this.allowSelfApproval()
       : this.allowSelfApproval
-  }
-
-  private rememberJustification(approvalId: string, justification: string): void {
-    this.justificationsById.delete(approvalId)
-    if (this.justificationsById.size >= MAX_JUSTIFICATION_CACHE_ENTRIES) {
-      const oldestKey = this.justificationsById.keys().next().value
-      if (oldestKey !== undefined) {
-        this.justificationsById.delete(oldestKey)
-      }
-    }
-    this.justificationsById.set(approvalId, justification)
   }
 
   /**
@@ -1169,9 +1111,6 @@ export class ApprovalBroker {
   }
 
   private recordPostCommitApprovalEvents(persisted: PersistedApprovalBundle): void {
-    if (persisted.ticket.justification !== undefined) {
-      this.rememberJustification(persisted.ticket.id, persisted.ticket.justification)
-    }
     if (persisted.eventRecord !== null) {
       this.emitEventAppended(persisted.eventRecord)
     }
@@ -1199,16 +1138,6 @@ export class ApprovalBroker {
     const approvalId = input.id ?? generateUuidV7(createdAt)
 
     return this.db.transaction(async (trx) => {
-      const existing = await trx
-        .selectFrom('agent_approvals')
-        .selectAll()
-        .where('session_id', '=', sessionId)
-        .where('turn_id', '=', turnId)
-        .where('tool_call_id', '=', toolCallId)
-        .executeTakeFirst()
-      if (existing) {
-        return this.buildExistingApprovalBundle(existing, sanitizedJustification)
-      }
       return this.insertApprovalTicketInTrx(trx, {
         approvalId,
         sessionId,
@@ -1227,11 +1156,8 @@ export class ApprovalBroker {
     })
   }
 
-  private buildExistingApprovalBundle(
-    existing: ApprovalDbRow,
-    justification?: string,
-  ): PersistedApprovalBundle {
-    const view = mapRowToPendingView(existing, justification)
+  private buildExistingApprovalBundle(existing: ApprovalDbRow): PersistedApprovalBundle {
+    const view = mapRowToPendingView(existing)
     return {
       ticket: Object.freeze({
         ...view,
@@ -1247,7 +1173,7 @@ export class ApprovalBroker {
     trx: AgentKysely,
     params: InsertApprovalParams,
   ): Promise<PersistedApprovalBundle> {
-    await trx
+    const inserted = await trx
       .insertInto('agent_approvals')
       .values({
         id: params.approvalId,
@@ -1257,6 +1183,7 @@ export class ApprovalBroker {
         tool_name: params.toolName,
         normalized_args_json: params.canonicalJson,
         risk_level: params.riskLevel,
+        justification: params.justification ?? null,
         requested_by_user_id: params.requestedByUserId,
         status: ApprovalStatus.PENDING,
         resolved_by_user_id: null,
@@ -1265,7 +1192,20 @@ export class ApprovalBroker {
         created_at: params.createdAt,
         resolved_at: null,
       })
-      .execute()
+      .onConflict((oc) => oc.columns(['session_id', 'turn_id', 'tool_call_id']).doNothing())
+      .returning(['id'])
+      .executeTakeFirst()
+
+    if (inserted === undefined) {
+      const existing = await trx
+        .selectFrom('agent_approvals')
+        .selectAll()
+        .where('session_id', '=', params.sessionId)
+        .where('turn_id', '=', params.turnId)
+        .where('tool_call_id', '=', params.toolCallId)
+        .executeTakeFirstOrThrow()
+      return this.buildExistingApprovalBundle(existing)
+    }
 
     const eventRecord = await appendApprovalAuditEventInTrx(trx, {
       sessionId: params.sessionId,
@@ -1533,7 +1473,7 @@ export class ApprovalBroker {
     }
 
     const validation = await validator({
-      approval: mapRowToPendingView(row, this.justificationsById.get(row.id)),
+      approval: mapRowToPendingView(row),
       editedArgs: sanitizedEdit.frozen,
       resolvedByUserId: input.resolvedByUserId,
     })
@@ -1673,7 +1613,6 @@ export class ApprovalBroker {
       readonly editedBundle: ValidatedEditedArgsBundle | null
     },
   ): void {
-    this.justificationsById.delete(existingRow.id)
     this.emitEventAppended(params.eventRecord)
     this.emitApprovalResolved({
       approvalId: existingRow.id,
@@ -1763,7 +1702,6 @@ export class ApprovalBroker {
     expiredAt: number,
     eventRecord: AgentEventRecord,
   ): void {
-    this.justificationsById.delete(row.id)
     this.emitEventAppended(eventRecord)
     this.emitApprovalResolved({
       approvalId: row.id,

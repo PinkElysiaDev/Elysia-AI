@@ -406,7 +406,6 @@ function buildAcpTextEvent(
     stepId: null,
     type,
     surface: EventSurface.APPEND,
-    ignorable: 0,
     payload,
     createdAt,
   }
@@ -423,7 +422,6 @@ function buildAcpTerminalEvent(
     stepId: null,
     type: resolveTerminalAcpEventType(result.status),
     surface: EventSurface.EPHEMERAL,
-    ignorable: 1,
     payload: {
       stepCount: result.stepCount,
       usage: result.usage,

@@ -821,6 +821,7 @@ export class RuntimeServiceImpl extends Service implements RuntimeService {
           routing_mode: input.routingMode,
           primary_bot_id: input.primaryBotId,
           flags: 0,
+          created_at: now,
           updated_at: now,
         })
         .onConflict((oc) =>
@@ -874,6 +875,7 @@ export class RuntimeServiceImpl extends Service implements RuntimeService {
           routing_mode: ChannelRoutingMode.INHERIT,
           primary_bot_id: null,
           flags: 0,
+          created_at: now,
           updated_at: now,
         })
         .onConflict((oc) => oc.columns(['platform', 'channel_id']).doNothing())
@@ -912,6 +914,7 @@ export class RuntimeServiceImpl extends Service implements RuntimeService {
           routing_mode: ChannelRoutingMode.INHERIT,
           primary_bot_id: null,
           flags: 0,
+          created_at: now,
           updated_at: now,
         })
         .onConflict((oc) =>
@@ -1262,6 +1265,7 @@ export class RuntimeServiceImpl extends Service implements RuntimeService {
             routing_mode: ChannelRoutingMode.INHERIT,
             primary_bot_id: null,
             flags: 0,
+            created_at: now,
             updated_at: now,
           })
           .onConflict((oc) => oc.columns(['platform', 'channel_id']).doNothing())

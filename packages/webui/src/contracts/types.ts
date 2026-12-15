@@ -740,7 +740,6 @@ export interface ControlPlaneAgentEventItem {
   readonly stepId: string | null
   readonly type: string
   readonly surface: string
-  readonly ignorable: number
   readonly payload: Readonly<Record<string, unknown>>
   readonly createdAt: number
 }
@@ -770,11 +769,12 @@ export interface ControlPlaneAgentMemoryItem {
   readonly updatedAt: number
 }
 
-/** Strict whitelist union of the 11 core database table names accessible to `explorer/queryTable`. */
+/** Strict whitelist union of the 12 core database table names accessible to `explorer/queryTable`. */
 export type ControlPlaneCoreExplorerTableName =
   | 'schema_migrations'
   | 'users'
   | 'identities'
+  | 'identity_rebind_failures'
   | 'channels'
   | 'channel_rules'
   | 'permission_policies'

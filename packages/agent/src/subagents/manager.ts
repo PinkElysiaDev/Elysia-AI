@@ -1505,7 +1505,6 @@ export class SubagentManager implements SubagentManagerApi {
         stepId: null,
         type,
         surface: EventSurface.EPHEMERAL,
-        ignorable: 1,
         payload,
         createdAt,
       })

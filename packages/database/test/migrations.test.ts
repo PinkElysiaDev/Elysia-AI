@@ -35,6 +35,7 @@ import {
   CORE_TABLE_NAMES,
   type DatabaseSchema,
   EventSurface,
+  IdentityRebindFailureStatus,
   PolicyEffect,
   PolicySubjectType,
   ScheduledJobStatus,
@@ -44,8 +45,8 @@ import {
 
 const TEMP_DIR_PREFIX = 'elysia-db-migrations-'
 const DB_FILENAME = 'elysia.db'
-const EXPECTED_CORE_TABLE_COUNT = 11
-const EXPECTED_CORE_INDEX_COUNT = 21
+const EXPECTED_CORE_TABLE_COUNT = 12
+const EXPECTED_CORE_INDEX_COUNT = 25
 const EXPECTED_DEFAULT_USER_LEVEL = 10
 const EXPECTED_DEFAULT_POLICY_PRIORITY = 100
 const EXPECTED_DEFAULT_FILTER_JSON = '{"op":"and","children":[]}'
@@ -77,23 +78,27 @@ const EXPECTED_CORE_INDEX_NAMES = [
   'idx_users_active_level',
   'idx_users_deleted_at',
   'idx_identities_user_id',
+  'idx_identity_rebind_pending_unique',
+  'idx_identity_rebind_status_updated',
   'idx_channels_guild',
   'idx_channels_primary_bot',
-  'idx_channel_rules_plugin_enabled',
-  'idx_channel_rules_scope',
+  'idx_channels_routing_updated',
   'idx_perm_subject_scope',
   'idx_perm_capability_priority',
   'idx_scheduled_jobs_due',
   'idx_scheduled_jobs_plugin',
+  'idx_scheduled_jobs_running_lease',
   'idx_agent_sessions_conv_updated',
   'idx_agent_sessions_owner',
   'idx_agent_sessions_parent',
   'idx_agent_sessions_status_updated',
+  'idx_agent_sessions_platform_updated',
   'idx_agent_events_turn',
   'idx_agent_events_replace_anchor',
+  'idx_agent_events_session_type',
   'idx_agent_approvals_status_expires',
   'idx_agent_approvals_session',
-  'idx_config_revisions_created',
+  'idx_agent_approvals_session_pending',
 ] as const
 
 const openConnections: SqliteConnectionHandle[] = []
@@ -228,7 +233,7 @@ function createSyntheticCoreMigration(sequenceNumber: number): MigrationDefiniti
 }
 
 describe('Core 0001_init_core Migration & 12-Table Schema Constraints', () => {
-  it('initializes all 12 core tables, all 24 indexes, and is idempotent on re-run', async () => {
+  it('initializes all 12 core tables, all 25 indexes, and is idempotent on re-run', async () => {
     const connection = openMemoryConnection()
     const runner = createRunner(connection)
 
@@ -505,11 +510,51 @@ describe('Core 0001_init_core Migration & 12-Table Schema Constraints', () => {
         tool_name: 'shell.exec',
         normalized_args_json: '{}',
         risk_level: ApprovalRiskLevel.HIGH,
+        justification: 'Needs to inspect workspace status',
         status: ApprovalStatus.PENDING,
         expires_at: FIXED_EXPIRES_AT_MS,
         created_at: FIXED_TIMESTAMP_MS,
       })
       .execute()
+
+    const approvalRow = await db
+      .selectFrom('agent_approvals')
+      .select(['justification'])
+      .where('id', '=', 'appr-1')
+      .executeTakeFirstOrThrow()
+    expect(approvalRow.justification).toBe('Needs to inspect workspace status')
+
+    await db
+      .insertInto('identity_rebind_failures')
+      .values({
+        id: 'rebind-1',
+        listener_name: 'memory-rebind',
+        from_platform: 'legacy',
+        to_platform: 'onebot',
+        merged_pairs_json: '[]',
+        pairs_fingerprint: 'fp-1',
+        status: IdentityRebindFailureStatus.PENDING,
+        created_at: FIXED_TIMESTAMP_MS,
+        updated_at: FIXED_TIMESTAMP_MS,
+      })
+      .execute()
+
+    await expect(
+      db
+        .insertInto('identity_rebind_failures')
+        .values({
+          id: 'rebind-dup',
+          listener_name: 'memory-rebind',
+          from_platform: 'legacy',
+          to_platform: 'onebot',
+          merged_pairs_json: '[]',
+          pairs_fingerprint: 'fp-1',
+          status: IdentityRebindFailureStatus.PENDING,
+          created_at: FIXED_TIMESTAMP_MS,
+          updated_at: FIXED_TIMESTAMP_MS,
+        })
+        .execute(),
+    ).rejects.toThrow(/UNIQUE constraint failed/)
 
     await expect(
       db
