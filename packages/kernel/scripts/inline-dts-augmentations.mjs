@@ -116,16 +116,16 @@ export function inlineBundledDtsAugmentations(dtsPath = DEFAULT_DTS_PATH) {
 }
 
 /**
- * Ensure the bundled `@elysia-ai/kernel` ESM artifact retains an explicit MIT third-party license header.
+ * Ensure the bundled `@elysia-ai/kernel` ESM/declaration artifact retains an explicit MIT third-party license header.
  *
- * @param {string} [jsPath] - Path to `@elysia-ai/kernel/dist/index.js`.
+ * @param {string} [artifactPath] - Path to `@elysia-ai/kernel/dist/index.js` or `dist/index.d.ts`.
  * @returns {boolean} `true` if the banner was prepended, `false` if already present.
  */
-export function ensureBundledNoticeBanner(jsPath = DEFAULT_JS_PATH) {
-  if (!fs.existsSync(jsPath)) return false
-  const source = fs.readFileSync(jsPath, UTF8_ENCODING)
+export function ensureBundledNoticeBanner(artifactPath = DEFAULT_JS_PATH) {
+  if (!fs.existsSync(artifactPath)) return false
+  const source = fs.readFileSync(artifactPath, UTF8_ENCODING)
   if (source.startsWith(BUNDLED_NOTICE_BANNER)) return false
-  fs.writeFileSync(jsPath, `${BUNDLED_NOTICE_BANNER}${source}`, UTF8_ENCODING)
+  fs.writeFileSync(artifactPath, `${BUNDLED_NOTICE_BANNER}${source}`, UTF8_ENCODING)
   return true
 }
 
@@ -135,6 +135,7 @@ const isMainModule =
 if (isMainModule) {
   const result = inlineBundledDtsAugmentations(DEFAULT_DTS_PATH)
   ensureBundledNoticeBanner(DEFAULT_JS_PATH)
+  ensureBundledNoticeBanner(DEFAULT_DTS_PATH)
   console.log(
     `[kernel:dts] Unwrapped ${result.unwrappedBlockCount} bundled module augmentation block(s) in ${path.relative(KERNEL_PACKAGE_DIR, result.dtsPath)}`,
   )
