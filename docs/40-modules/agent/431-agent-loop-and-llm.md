@@ -103,13 +103,13 @@ stateDiagram-v2
    - 若流中途因网络错误或 `AbortSignal` 失败，coordinator 立即取消全部提前启动的句柄，结果一律丢弃且不污染会话日志。
 2. **`finishReason === 'length'` 自动续写**：
    - 模型因单次输出上限截断（`finishReason === 'length'`）且未产生悬空半截 `tool_use` 时，TurnMachine 自动将已生成片段记录为有效助手消息，并在内部追加一条标准续写指令继续请求模型，最多连续自动续写 `maxAutoContinuations` 次（默认 `3` 次），避免长代码或长报告拦腰截断。
-   - 若截断发生在 `tool_use` 参数 JSON 拼装中途，属于不完整尝试：记录 `assistant.attempt`（`ignorable = 1`），向模型注入“上一条工具调用参数因长度截断无效，请缩小单次输出重试”的系统提示。
+   - 若截断发生在 `tool_use` 参数 JSON 拼装中途，属于不完整尝试：记录 `assistant.attempt`（`surface = 'ephemeral'`），向模型注入“上一条工具调用参数因长度截断无效，请缩小单次输出重试”的系统提示。
 3. **超窗 Reactive Compact 自愈 + `rapid-refill` 断路器**：
    - 当 `ctx.llm.stream` 抛出标准化超窗错误（`AGENT_LLM_CONTEXT_OVERFLOW`）时，TurnMachine 不直接报错退出，而是调用会话压缩器执行一次紧急 `reactiveCompact`（详见 [432 · 会话日志、崩溃恢复与四维记忆](./432-session-log-and-memory.md)），压缩成功后重走 `awaiting_model`。
-   - **为什么必须配 `rapid-refill` 断路器？** 如果单条用户输入本身或某次工具返回的固定上下文就已经超过模型窗口，盲目重试会陷入“压缩 → 又超窗 → 再压缩”的无限烧钱死循环。`rapid-refill` 断路器规则：单个 Turn 内触发 `reactiveCompact` 超过 `maxReactiveCompactsPerTurn`（默认 `2` 次），或压缩后净释放 Token 比例低于 `minReclaimRatio`（默认 `15%`），立即跳闸并终止于 `error`（`AGENT_CONTEXT_OVERFLOW_UNRECOVERABLE`）。
+   - **为什么必须配 `rapid-refill` 断路器？** 如果单条用户输入本身或某次工具返回的固定上下文就已经超过模型窗口，盲目重试会陷入“压缩 → 又超窗 → 再压缩”的无限烧钱死循环。`rapid-refill` 断路器规则：单个 Turn 内触发 `reactiveCompact` 超过 `agent.compaction.maxReactiveCompactsPerTurn`（默认 `2` 次），或压缩后净释放 Token 比例低于 `agent.compaction.reactiveCompactMinReclaimRatio`（默认 `15%`），立即跳闸并终止于 `error`（`AGENT_CONTEXT_OVERFLOW_UNRECOVERABLE`）。
 4. **失败尝试审计留痕（`assistant.attempt`）**：
-   - 当 LLM 流输出到一半发生断流、JSON 损坏、空输出或上游 5xx 时，TurnMachine 不会静默丢弃现场，而是将半成品与错误元数据以 `type = 'assistant.attempt'`、`surface = 'ephemeral'`、`ignorable = 1` 写入 `agent_events`（逻辑概念对应 `assistant/attempt`）。
-   - 如此既能让 WebUI 与排错审计完整看见“模型到底在断流前吐了什么”，又能保证 `deriveMessages(events)` 在下次重试时**100% 跳过它，绝不污染模型上下文**。
+   - 当 LLM 流输出到一半发生断流、JSON 损坏、空输出或上游 5xx 时，TurnMachine 不会静默丢弃现场，而是将半成品与错误元数据以 `type = 'assistant.attempt'`、`surface = 'ephemeral'` 写入 `agent_events`（逻辑概念对应 `assistant/attempt`）。
+   - 如此既能让 WebUI 与排错审计完整看见“模型到底在断流前吐了什么”，又能保证 `deriveMessages(events)` 在下次重试时**100% 跳过所有 `surface = 'ephemeral'` 行，绝不污染模型上下文**。
 5. **三大 `waterfall` 扩展点**：
    - `agent/pre-step`：每次模型调用前触发，供记忆召回、三级压缩、Skill 目录注入、动态系统提示改写。
    - `llm/stream`：包装 `ctx.llm.stream`，供模型路由/降级、Prompt 敏感词脱敏、缓存命中代理、流式分片审计。
@@ -330,10 +330,10 @@ export interface LlmServiceApi {
 }
 ```
 
-### 4.3 `ctx.agent` 公共主循环入口（精简契约）
+### 4.3 `ctx.agent` 完整收敛服务契约（`AgentServiceApi`）
 
 ```ts
-export interface CreateSessionInput {
+export interface CreateAgentSessionInput {
   readonly conversationKey: string
   readonly platform: string
   readonly botId: string
@@ -344,15 +344,43 @@ export interface CreateSessionInput {
   readonly modelId?: string
 }
 
-export interface AgentServiceCoreApi {
-  createSession(input: CreateSessionInput): Promise<AgentSessionRecord>
+export interface AgentServiceApi {
+  // 会话与 Turn 编排
+  createSession(input: CreateAgentSessionInput): Promise<AgentSessionRecord>
+  forkSession(sourceSessionId: string, input: CreateAgentSessionInput): Promise<AgentSessionRecord>
   getSession(sessionId: string): Promise<AgentSessionRecord | null>
   findLatestSession(conversationKey: string): Promise<AgentSessionRecord | null>
   archiveSession(sessionId: string): Promise<void>
   submitTurn(input: SubmitTurnInput): Promise<TurnHandle>
   cancelTurn(turnId: string, reason?: string): Promise<boolean>
-  getActiveTurn(sessionId: string): { readonly turnId: string; readonly phase: TurnPhase } | null
-  listEvents(sessionId: string, query: PageQuery & { readonly afterSeq?: number }): Promise<PageResult<AgentEventRecord>>
+  cancelSession(sessionId: string, reason?: string): Promise<boolean>
+  getActiveTurn(sessionId: string): { readonly turnId: string; readonly phase: TurnPhase; readonly stepCount: number } | null
+  listEvents(sessionId: string, query?: PageQuery & { readonly afterSeq?: number }): Promise<PageResult<AgentEventRecord>>
+  getThread(sessionId: string, query?: PageQuery & { readonly afterSeq?: number }): Promise<unknown | null>
+
+  // 五闸工具直接执行与跨端审批经纪（完整契约见 433）
+  executeTool(call: unknown, options: unknown): Promise<unknown>
+  resolveApproval(input: unknown): Promise<unknown>
+  listPendingApprovals(filter?: unknown): Promise<readonly unknown[]>
+  getApproval(approvalId: string): Promise<unknown | null>
+  cancelApproval(approvalId: string, resolvedByUserId: string, reason?: string): Promise<unknown>
+
+  // 子代理编排（完整契约见 434）
+  spawnSubagent(input: unknown): Promise<unknown>
+  forkSubagent(input: unknown): Promise<unknown>
+  cancelSubagent(subagentId: string, reason?: string): Promise<boolean>
+  listSubagents(parentSessionId?: string): readonly unknown[]
+
+  // 存储与可插拔扩展挂载点（SpillStore + Memory/MCP SPI）
+  readonly spills: unknown
+  readonly memory?: unknown | null
+  readonly memoryExtractor?: unknown | null
+  readonly dream?: unknown | null
+  readonly mcp?: unknown | null
+  attachMemoryProvider?(provider: unknown): Disposable
+  attachMcpProvider?(provider: unknown): Disposable
+  registerContextContributor?(contributor: unknown): Disposable
+  auditToolCapabilities?(registeredCapabilityIds?: ReadonlySet<string>): readonly unknown[]
 }
 ```
 
@@ -365,34 +393,40 @@ export interface AgentServiceCoreApi {
 - **`agent_sessions`**：Turn 启动时置 `status = 'running'`；进入 `awaiting_permission` 置 `'waiting_approval'`；正常完成/中止回到 `'idle'`；不可恢复故障置 `'error'`。每次追加事件时原子递增 `last_seq`，并在 Turn 终结时合并更新 `token_usage_json`（按 `{ input, output, cacheRead, cacheWrite, reasoning }` 累加，向后兼容 DDL 默认四键结构）。
 - **`agent_events`**：TurnMachine 仅执行严格 Append-Only 插入，核心事件类型如下：
 
-| `agent_events.type` | `surface` | `ignorable` | 语义说明 |
-|---|---|---|---|
-| `inbox.enqueued` | `ephemeral` | `1` | Durable Inbox 入队（含 `inboxId`、`mode: 'followup' \| 'steer'`、`principal`、`content`） |
-| `inbox.dequeued` | `ephemeral` | `1` | Durable Inbox 核销出队（指向 `inboxId`） |
-| `turn.started` | `ephemeral` | `1` | Turn 启动，记录初始模型与触发主体 |
-| `user.message` | `append` | `0` | 正式进入模型视图的用户输入（含正常输入与 `steer` 转向指令） |
-| `assistant.attempt` | `ephemeral` | `1` | 失败/截断/中断的流式半成品（逻辑 `assistant/attempt`），供审计不入模型上下文 |
-| `assistant.message` | `append` | `0` | 完整合法的模型文本/思考输出 |
-| `tool.call` | `append` | `0` | 模型发出的结构化工具调用（逻辑 `tool/call`） |
-| `tool.result` | `append` | `0` | 按模型声明顺序提交的工具执行结果（逻辑 `tool/result`） |
-| `turn.completed` / `turn.aborted` / `turn.error` | `ephemeral` | `1` | Turn 终态结算记录（含步数、Token 账单、耗时与错误码） |
+| `agent_events.type` | `surface` | 语义说明 |
+|---|---|---|
+| `inbox.enqueued` | `ephemeral` | Durable Inbox 入队（含 `inboxId`、`mode: 'followup' \| 'steer'`、`principal`、`content`），不入模型上下文 |
+| `inbox.dequeued` | `ephemeral` | Durable Inbox 核销出队（指向 `inboxId`），不入模型上下文 |
+| `turn.started` | `ephemeral` | Turn 启动，记录初始模型与触发主体 |
+| `user.message` | `append` | 正式进入模型视图的用户输入（含正常输入与 `steer` 转向指令） |
+| `assistant.attempt` | `ephemeral` | 失败/截断/中断的流式半成品（逻辑 `assistant/attempt`），供审计不入模型上下文 |
+| `assistant.message` | `append` | 完整合法的模型文本/思考输出 |
+| `tool.call` | `append` | 模型发出的结构化工具调用（逻辑 `tool/call`） |
+| `tool.result` | `append` | 按模型声明顺序提交的工具执行结果（逻辑 `tool/result`） |
+| `turn.completed` / `turn.aborted` / `turn.error` | `ephemeral` | Turn 终态结算记录（含步数、Token 账单、耗时与错误码） |
+
+> 注：`agent_events` 表以 `surface` 三态（`'append' | 'replace' | 'ephemeral'`）作为唯一可见性判定来源（已移除冗余 `ignorable` 列）：仅 `surface = 'append'` 与最新 `surface = 'replace'` 锚点进入 `deriveMessages()`，所有 `surface = 'ephemeral'` 审计/控制事件自动跳过。
 
 ### 5.2 配置项 Schema（同步 Zod v4）
+
+> 根配置 `elysia.config.json#agent` 已收敛消除所有扁平重复键：Reactive Compact 护栏位于 **`agent.compaction.{maxReactiveCompactsPerTurn, reactiveCompactMinReclaimRatio}`**（L2），工具并发与超时位于 **`agent.toolsSecurity.{defaultToolTimeoutMs, maxParallelToolsPerStep}`**（L0），`agent.llmTransientMaxRetries` 标为 L2 重启生效。
 
 ```ts
 import { z } from 'zod'
 
 export const AgentLoopConfigSchema = z.object({
   defaultModel: z.string().min(1).default('anthropic/claude-sonnet-4-5'),
+  defaultTemperature: z.number().min(0).max(2).optional(),
   maxStepsPerTurn: z.number().int().min(1).max(100).default(24),
   maxConcurrentTurns: z.number().int().min(1).max(256).default(8),
   maxAutoContinuations: z.number().int().min(0).max(10).default(3),
   enableStreamingToolPrefetch: z.boolean().default(true),
-  maxReactiveCompactsPerTurn: z.number().int().min(0).max(5).default(2),
-  reactiveCompactMinReclaimRatio: z.number().min(0.05).max(0.9).default(0.15),
   maxStopHookRetries: z.number().int().min(0).max(5).default(2),
   llmRequestTimeoutMs: z.number().int().min(5_000).max(600_000).default(120_000),
-  llmTransientMaxRetries: z.number().int().min(0).max(5).default(2),
+  llmTransientMaxRetries: z.number().int().min(0).max(5).default(2), // L2
+  maxQueuedSessions: z.number().int().min(1).max(1024).default(128),
+  maxQueuedTurnsPerSession: z.number().int().min(1).max(256).default(16),
+  shutdownGraceMs: z.number().int().min(500).max(60_000).default(10_000),
 })
 
 export const AnthropicProviderConfigSchema = z.object({
@@ -451,7 +485,7 @@ await this.ctx.effect(async function* () {
 | **单会话并发提交** | 每个 `sessionId` 同一时刻严格至多 **1 个**活跃 Turn。并发到达的 `submitTurn` 自动落入 Durable Inbox，按 `followup` 或有权限校验的 `steer` 语义处理，杜绝状态机竞态。 |
 | **全局并发超限** | 活跃 Turn 数达到 `maxConcurrentTurns` 时，新会话请求仍先写入 `inbox.enqueued`（不丢消息），进入全局有界等待队列；等待队列满时返回 `AGENT_CONCURRENCY_LIMIT`（429，可重试）。 |
 | **`steer` 越权尝试** | 非当前 Turn 发起人且非管理员提交 `inboxMode: 'steer'` 时，内核拒绝插队（降级为 `followup` 或抛出 `PERM_DENIED`，按配置策略裁决），并记录安全审计日志。 |
-| **LLM 瞬态错误（429 / 502 / 503 / 断流）** | 在进入任何不可逆工具执行前发生流式断流，记录 `assistant.attempt`（`ignorable = 1`），按指数退避（带抖动与 `Retry-After` 头感知）重试最多 `llmTransientMaxRetries` 次；若 `signal.aborted` 立即中止不重试。 |
+| **LLM 瞬态错误（429 / 502 / 503 / 断流）** | 在进入任何不可逆工具执行前发生流式断流，记录 `assistant.attempt`（`surface = 'ephemeral'`），按指数退避（带抖动与 `Retry-After` 头感知）重试最多 `llmTransientMaxRetries` 次；若 `signal.aborted` 立即中止不重试。 |
 | **Provider 热更/下线** | 某 L6 Provider 插件卸载时，`ctx.llm` 从注册表移除对应模型；正在运行的流收到卸载派生信号优雅收敛为 `aborted`，新请求抛出 `AGENT_LLM_UPSTREAM_ERROR`。 |
 | **`AbortSignal` 不可被吞** | 在 `agent/pre-step`、`llm/stream`、`agent/turn-stopping` 每个 `waterfall` 的入口与出口强制执行 `signal.throwIfAborted()`，任何中间件均不得吞掉取消异常。 |
 
@@ -462,7 +496,7 @@ await this.ctx.effect(async function* () {
 1. **10 态 `TurnPhase` 完整闭环单测（无平台 Headless）**：仅加载 `kernel` + `database`（SQLite 内存库）+ `agent` + Mock `LlmProvider`，不安装 `protocol` 与 `runtime`，完整跑通 `processing_input → awaiting_model → streaming → scheduling_tools → executing_tools → aggregating_results → completed` 及 `aborted` / `error` 收敛路径，校验事件序列 `seq` 连续无空洞。
 2. **Durable Inbox 重启不丢消息**：在 Turn 运行于 `executing_tools` 阶段时入队 1 条 `steer`（发起人）与 1 条 `followup`，随后模拟进程崩溃重启；验证恢复后未核销的 Inbox 条目被准确重放，且普通非发起人用户的 `steer` 被安全拦截。
 3. **流内提前工具准入与顺序提交**：Mock LLM 依次流式输出只读工具 A（耗时 200ms）、只读工具 B（耗时 50ms）、写工具 C；验证 A/B 在流未结束时即并发启动，写工具 C 等流结束后独占执行，且最终写入 `agent_events` 的 `tool.result` 严格为 `A → B → C` 顺序。
-4. **流断流 `assistant.attempt` 隔离验证**：Mock LLM 输出半截文本后抛出网络重置，第二次重试成功；验证 `agent_events` 中保留了 `assistant.attempt`（`ignorable = 1`），而 `deriveMessages()` 投影给模型的消息中完全不含半成品残片。
+4. **流断流 `assistant.attempt` 隔离验证**：Mock LLM 输出半截文本后抛出网络重置，第二次重试成功；验证 `agent_events` 中保留了 `assistant.attempt`（`surface = 'ephemeral'`），而 `deriveMessages()` 投影给模型的消息中完全不含半成品残片。
 5. **超窗 Reactive Compact + `rapid-refill` 断路器**：构造持续返回 `AGENT_LLM_CONTEXT_OVERFLOW` 的 Mock Provider；验证首次超窗触发压缩并重试成功；当压缩释放率 < 15% 或超次时，断路器精准跳闸收敛至 `error`，不发生死循环。
 6. **自动续写（`finishReason === 'length'`）**：Mock Provider 第一次返回 `length` 截断文本、第二次返回 `stop` 剩余文本；验证自动无缝衔接并受 `maxAutoContinuations` 限制。
 7. **`TokenMeter` 重放感知精度与四桶互斥**：模拟 Anthropic（含 `cacheRead`/`cacheWrite`）与 OpenAI（含 `reasoning`）两类 usage 帧，验证四桶数值互不重复叠加，且发生 `surface = 'replace'` 压缩后估算锚点正确重置。

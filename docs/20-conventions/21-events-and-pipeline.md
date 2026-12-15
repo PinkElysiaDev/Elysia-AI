@@ -1,6 +1,6 @@
 # 权威事件登记表与洋葱管线约定
 
-> 本文档定义 Elysia-AI 的事件派发语义、全仓 **24 个权威核心事件**的精确契约、`Context.filter` 会话过滤焊接边界，以及 Bot 入站中间件和 Agent 五闸洋葱管线的工程规则。
+> 本文档定义 Elysia-AI 的事件派发语义、全仓 **25 个权威核心事件**的精确契约、`Context.filter` 会话过滤焊接边界，以及 Bot 入站中间件和 Agent 五闸洋葱管线的工程规则。
 
 ---
 
@@ -18,8 +18,8 @@ Cordis v4 的 `EventsService` 提供 5 种精确语义的派发方法。**选错
 
 | 派发模式 | 大白话比喻 | 同步/异步 | 返回值与短路规则 | 错误处理行为 | 典型适用场景 |
 |---|---|---|---|---|---|
-| **`emit`** | 拿着大喇叭通知一声就走 | 同步 | 返回 `void`；**不短路**，所有监听器按顺序同步调用 | 某个监听器抛出**同步**异常会中断后续监听器并抛给调用方；**不等待** async 回调（async 内未捕获异常会成为 unhandledRejection） | 状态通知、审计日志广播、轻量触发（如 `protocol/message`、`agent/event-appended`） |
-| **`parallel`** | 同时把活分给所有人，等大家干完 | 异步 | 返回 `Promise<void>`；**不短路**，通过 `Promise.allSettled` 等待全部结束 | 某个失败**不会**阻止其他监听器运行；全部结束后若有 1 个及以上失败，聚合抛出 `AggregateError` | 生命周期并行观测钩子（如 `agent/turn-start`、`agent/turn-end`） |
+| **`emit`** | 拿着大喇叭通知一声就走 | 同步 | 返回 `void`；**不短路**，所有监听器按顺序同步调用 | `@elysia-ai/kernel` 覆写了 `root.events.emit`：除 `internal/plugin` 外，对每个监听器做同步 `try/catch` 与异步 Promise `.catch()` 故障隔离，异常写入 `kernel:events` 错误日志，**不中断后续监听器也不向调用方抛错** | 状态通知、审计日志广播、轻量触发（如 `protocol/message`、`agent/event-appended`） |
+| **`parallel`** | 同时把活分给所有人，等大家干完 | 异步 | 返回 `Promise<void>`；**不短路**，并发等待全部结束 | `@elysia-ai/kernel` 覆写了 `root.events.parallel`：对所有非 `internal/*` 事件逐监听器捕获异常并写入 `kernel:events` 错误日志，**不阻止其他监听器运行，也不向调用方抛出 `AggregateError`**（仅 `internal/*` 保留原始 `Promise.all` 语义） | 生命周期并行观测钩子（如 `agent/turn-start`、`agent/turn-end`） |
 | **`serial`** | 按顺序挨个问，谁先给答复就停 | 异步 | 返回 `Promise<R>`；按序 `await`，遇到第一个 `isBailed(res)`（即非 `null` / `false` / `undefined`）立即**短路返回** | 异常立刻中断链条并向调用方 reject | 需要异步查询的“首个命中即接管”型责任链 |
 | **`bail`** | `serial` 的纯同步极速版 | 同步 | 返回 `R`；同步逐个调用，遇到第一个 `isBailed(res)` 立即**短路返回** | 同步异常立刻中断并抛出 | 纯内存决策钩子、极低延迟的同步拦截校验 |
 | **`waterfall`** | 俄罗斯套娃 / 洋葱中间件 | 同步或异步（由 `inner` 决定） | 最后一个参数为内层执行函数 `inner`；每层收到 `(...args, next)`，可改入参、包 `next()`、改返回值，或**不调 `next()` 直接短路** | 异常沿洋葱栈向上冒泡，外层可用 `try / catch` 捕获或转换 | 请求改写、流式包装、权限拦截与工具执行（如 `runtime/before-send`、`llm/stream`、`tools/*`） |
@@ -75,9 +75,9 @@ for (const eventName of PROTOCOL_LIFECYCLE_EVENTS) {
 
 ---
 
-## 三、全仓权威核心事件总登记表（24 个）
+## 三、全仓权威核心事件总登记表（25 个）
 
-以下 **24 个精确字符串事件名**是全仓唯一权威约定。新增核心事件必须先在本表登记并在对应包的 `declare module '@elysia-ai/kernel'` 中补充类型定义（Cordis 内置生命周期元事件如 `internal/service` 属底座内部信号，不计入业务核心事件表）。
+以下 **25 个精确字符串事件名**是全仓唯一权威约定。新增核心事件必须先在本表登记并在对应包的 `declare module '@elysia-ai/kernel'` 中补充类型定义（Cordis 内置生命周期元事件如 `internal/service` 属底座内部信号，不计入业务核心事件表）。
 
 ### 3.1 协议层事件（`@elysia-ai/protocol`，7 个）
 
@@ -110,7 +110,7 @@ for (const eventName of PROTOCOL_LIFECYCLE_EVENTS) {
 | `agent/pre-step` | `waterfall` | `@elysia-ai/agent` | `(stepCtx: AgentStepContext, next)` | 否 | 三级上下文压缩器、四维记忆注入器、Skill 动态挂载器 |
 | `agent/turn-stopping` | `waterfall` | `@elysia-ai/agent` | `(stopCtx: AgentTurnStoppingContext, next)` | 否 | 质量验收钩子（验证不通过可注入反馈继续下一步，但不可违背取消信号） |
 | `llm/stream` | `waterfall` | `@elysia-ai/agent` | `(req: LlmStreamRequest, next)` | 否 | Prompt 脱敏、模型路由/降级代理、流式分片审计、缓存命中拦截 |
-| `tools/pre-execute` | `waterfall` | `@elysia-ai/agent` | `(toolCtx: ToolExecutionContext, next)` | 否 | 参数预处理、G2 权限与安全策略守卫（`guard`）、G3 人工审批拦截 |
+| `tools/pre-execute` | 串行 `collectEventCallbacks`（单调升级洋葱链） | `@elysia-ai/agent` | `(toolCtx: ToolExecutionContext, next)` | 否 | 参数预处理、G2 权限与安全策略守卫（`guard`）、G3 人工审批拦截（非 `ctx.waterfall`，内核按单调严格升序校验 `allow < require-approval < deny` 并阻断绕过） |
 | `tools/execute` | `waterfall` | `@elysia-ai/agent` | `(toolCtx: ToolExecutionContext, next)` | 否 | 沙箱包装器、超时/重试装饰、Mock 测试替身 |
 | `tools/post-execute` | `waterfall` | `@elysia-ai/agent` | `(postCtx: ToolPostExecuteContext, next)` | 否 | 工具输出脱敏、超大结果裁剪与落盘摘要、调用耗时统计 |
 | `agent/turn-delta` | `emit` | `@elysia-ai/agent` | `AgentTurnDeltaEvent` | 否 | `@elysia-ai/bot-agent`（StreamHub IM 流式增量投影）、`@elysia-ai/webui`（经 `broadcastVolatile('agent.turnDelta', ...)` 逐 token 推送 ChatPage，零 DB 写入与零 `seq` 占用） |
@@ -118,12 +118,13 @@ for (const eventName of PROTOCOL_LIFECYCLE_EVENTS) {
 | `agent/approval-requested` | `emit` | `@elysia-ai/agent` | `ApprovalRequestEvent` | 否 | `@elysia-ai/bot-agent`（向聊天频道发送交互审批卡片）、`@elysia-ai/webui`（弹窗提醒） |
 | `agent/approval-resolved` | `emit` | `@elysia-ai/agent` | `ApprovalResolvedEvent` | 否 | 审批卡片状态回写（已批准/已拒绝）、安全审计日志 |
 
-### 3.4 控制面事件（`@elysia-ai/kernel`，2 个）
+### 3.4 控制面与跨仓身份联动事件（`@elysia-ai/kernel` 声明，3 个）
 
 | 精确事件名 | 派发模式 | 发布者 | 载荷类型 | 支持 `Context.filter` | 典型消费者 |
 |---|---|---|---|---|---|
-| `config/reconciled` | `emit` | `@elysia-ai/kernel` | `ConfigReconciledEvent` | 否 | L0 配置热读模块、`@elysia-ai/webui`（配置视图同步） |
-| `plugin/status-changed` | `emit` | `@elysia-ai/kernel` | `PluginStatusChangedEvent` | 否 | `@elysia-ai/webui`（插件健康看板）、运维告警插件 |
+| `config/reconciled` | `emit` | `@elysia-ai/kernel` | `ConfigReconciledEvent` | 否 | L0 配置热读模块、`@elysia-ai/webui`（配置视图同步）、`@elysia-ai/database`（`config_revisions` 审计落账） |
+| `plugin/status-changed` | `emit` | `@elysia-ai/kernel` | `PluginStatusChangedEvent` | 否 | `@elysia-ai/webui`（插件健康看板 `plugin.delta`）、运维告警插件 |
+| `identity/users-merged` | 显式 `collectEventCallbacks` 逐监听捕获 | `@elysia-ai/runtime`（`ctx.identity`；契约声明于 `@elysia-ai/kernel`） | `IdentityUsersMergedEvent` | 否 | `ctx.permissions`、`ctx.agent`、`@elysia-ai/plugin-memory`、直播插件等属主服务（重绑自身表 `user_id`；失败监听器精准落入 `identity_rebind_failures` 供定向重试） |
 
 ### 3.5 TypeScript 权威事件类型扩展示例
 
@@ -179,9 +180,10 @@ declare module '@elysia-ai/kernel' {
     'agent/approval-requested'(event: ApprovalRequestEvent): void
     'agent/approval-resolved'(event: ApprovalResolvedEvent): void
 
-    // 控制面
+    // 控制面与跨仓身份联动
     'config/reconciled'(event: ConfigReconciledEvent): void
     'plugin/status-changed'(event: PluginStatusChangedEvent): void
+    'identity/users-merged'(event: IdentityUsersMergedEvent): Awaitable<void>
   }
 }
 ```
@@ -231,10 +233,12 @@ export class InboundSession {
    * 焊接到 Cordis v4 事件过滤协议：
    * 当使用 ctx.emit(session, 'runtime/session-created', session) 派发时，
    * Cordis 会对每一个未标记 { global: true } 的监听器执行此判定。
+   * 严格采用 Fail-Closed 策略（matchesContextFailClosed）：ctx.filters 离线或不可用时返回 false，
+   * 防止过滤器故障期间绕过群白名单/禁用规则泄露消息。
    */
   [Context.filter](targetCtx: Context): boolean {
     const filters = targetCtx.get('filters', true)
-    if (!filters) return true
+    if (!filters) return false
     return filters.matchesContext(targetCtx, this)
   }
 }
@@ -347,7 +351,7 @@ ctx.runtime.middleware(
   │                                                                     │
   │  G1 参数校验       Zod Schema 严格校验与默认值填充                    │
   │        │                                                            │
-  │  G2 策略守卫       [waterfall] tools/pre-execute → guard 单调否决闸   │
+  │  G2 策略守卫       [collectEventCallbacks 串行洋葱] tools/pre-execute → guard 单调否决闸 │
   │        │                                                            │
   │  G3 人工审批       高危工具挂起，派发 agent/approval-requested        │
   │        │                                                            │
@@ -375,8 +379,8 @@ export const ToolGuardAction = {
 export type ToolGuardAction = (typeof ToolGuardAction)[keyof typeof ToolGuardAction]
 ```
 
-- 任何外层或后置拦截器**只能收紧决策**（把 `allow` 升级为 `require-approval` 或 `deny`），**绝对禁止放松决策**（把 `deny` 改回 `allow` 或跳过审批）；
-- `@elysia-ai/agent` 内核在每次 `waterfall` 层级返回后执行单调性断言；一旦检测到翻案企图，立即拒绝工具执行、记录高危安全日志并抛出 `TOOL_GUARD_MONOTONICITY_VIOLATION`。
+- 任何外层或后置拦截器**只能收紧决策**（把 `allow` 升级为 `require-approval` 或 `deny`），**绝对禁止放松决策**（把 `deny` 改回 `allow` 或跳过审批），也禁止在返回非 `deny` 结果时不调用 `next()` 绕过后续守卫；
+- `@elysia-ai/agent` 内核不直接走通用 `ctx.waterfall`，而是通过 `collectEventCallbacks(this.ctx, 'tools/pre-execute')` 驱动串行洋葱链，在每层返回后执行单调性与绕过断言；一旦检测到翻案或跳过企图，立即拒绝工具执行、记录高危安全日志并抛出 `TOOL_GUARD_MONOTONICITY_VIOLATION`（或 Fail-Closed 拦截）。
 
 #### 铁律 B：取消信号（`AbortSignal`）熔断不可被中间件吞掉
 

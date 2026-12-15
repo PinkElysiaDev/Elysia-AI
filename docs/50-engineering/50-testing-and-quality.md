@@ -32,7 +32,7 @@ Elysia-AI 的测试体系按“**执行速度从毫秒到分钟、隔离度从�
 | 层级 | 名称 | 核心工具 | 单次全量耗时预算 | 触发时机 | 核心验证目标 |
 |---|---|---|---|---|---|
 | **L1** | 单元测试（Unit） | Vitest 4（原生 ESM） | `< 10s` | 本地实时 watch / 每次 PR | 纯算法、状态机、边界条件、安全不变量与性能基准 |
-| **L2** | 契约与集成测试（Contract & Integration） | Vitest 4 + SQLite `:memory:` + Mock Adapter / Mock LLM | `< 30s` | 每次 PR / 合并前必过 | 跨包协作、11 核心表迁移与 CAS 并发、L1 热更不断连 |
+| **L2** | 契约与集成测试（Contract & Integration） | Vitest 4 + SQLite `:memory:` + Mock Adapter / Mock LLM | `< 30s` | 每次 PR / 合并前必过 | 跨包协作、12 核心表迁移与 CAS 并发、L1 热更不断连 |
 | **L3** | 前端与 E2E 测试（Frontend E2E） | Playwright + 真实 `@elysia-ai/webui` | `< 90s` | PR（涉 WebUI/协议）/ 主干合入 | 复杂表单长列表稳定性、Dry-Run 可视化、WS 断连保草稿 |
 | **L4** | 压力与混沌测试（Load & Chaos） | Node 24 压测驱动 + `@elysia-ai/cli` Worker | `5 ~ 15 min` | 每日 Nightly / 版本发布前 | 高并发 WAL 稳定性、强杀恢复、内存与 Fiber 泄漏审计 |
 
@@ -51,7 +51,7 @@ Elysia-AI 的测试体系按“**执行速度从毫秒到分钟、隔离度从�
 | **3. Tokenizer 与 Zod 参数解析** | `@elysia-ai/runtime` (`ctx.commands`) | ① 引号包裹含空格参数、转义引号、负数值（不被误判为短标志 `-1`）、`--` 终止标志扫描、残余文本捕获；<br>② Zod 参数校验失败统一抛出 `SessionUserError`（`RUNTIME_COMMAND_INVALID_ARGS`），携带可读参数路径与自动生成的帮助文本，不触发 `ERROR` 级别系统堆栈。 |
 | **4. 10 态 TurnMachine 状态机** | `@elysia-ai/agent` (`ctx.agent`) | ① 正常纯文本路径（`processing_input → awaiting_model → streaming → completed`）；<br>② 多步工具闭环（`scheduling_tools → executing_tools → aggregating_results → processing_input`，含并发安全只读工具并行、独占写工具串行、流内提前工具准入 `In-Stream Pre-Admission`）；<br>③ 审批挂起（`scheduling_tools → awaiting_permission → executing_tools / aggregating_results`）及超时 Fail-Closed；<br>④ **`guard` 单调否决**：验证外层 `tools/pre-execute` 拦截器企图将 `deny` 翻案为 `allow` 时立即抛出 `TOOL_GUARD_MONOTONICITY_VIOLATION`；<br>⑤ **`AbortSignal` 熔断**：在任意相位触发中止信号，断言状态机确定性收敛到 `aborted` / `error` 终态且为在途工具补全合成结果。 |
 | **5. 崩溃恢复扫描器** | `@elysia-ai/agent` (`recovery.ts`) | ① 构造末尾含悬空 `tool.call`（无配对 `tool.result`）的事件流，运行恢复后断言自动追加 `TOOL_OUTCOME_UNKNOWN` 合成结果及 `turn.aborted`（`reason: 'crash_recovered'`）；<br>② 验证连续执行 2 次恢复扫描完全**幂等**（不会重复插入第二条合成结果）；<br>③ 验证滞留的 `status = 'running'` 会话被安全重置，过期 `agent_approvals` 统一收敛为 `expired`。 |
-| **6. `deriveMessages` 投影器** | `@elysia-ai/agent` (`projection.ts`) | ① 严格验证 *Model-visible means logged*（投影输出完全由 `agent_events` 决定，不依赖任何未落盘内存态）；<br>② 存在 `surface = 'replace'` 压缩锚点时，自动从最新锚点向后拼接，忽略被替代的旧消息；<br>③ 严格跳过 `ignorable = 1` 与 `surface = 'ephemeral'` 事件；<br>④ 含 `spill` 定位符的大工具输出正确渲染紧凑预览与句柄提示，绝不把整份原始大文件塞回上下文。 |
+| **6. `deriveMessages` 投影器** | `@elysia-ai/agent` (`projection.ts`) | ① 严格验证 *Model-visible means logged*（投影输出完全由 `agent_events` 决定，不依赖任何未落盘内存态）；<br>② 存在 `surface = 'replace'` 压缩锚点时，自动从最新锚点向后拼接，忽略被替代的旧消息；<br>③ 严格跳过 `surface = 'ephemeral'` 审计与控制事件（已移除冗余 `ignorable` 列）；<br>④ 含 `spill` 定位符的大工具输出正确渲染紧凑预览与句柄提示，绝不把整份原始大文件塞回上下文。 |
 
 #### 单元测试标准写法示例（100% 兼容 `erasableSyntaxOnly: true`）
 
@@ -108,7 +108,7 @@ describe('Filter AST Engine (ctx.filters)', () => {
 #### A. 数据库迁移、单写入与并发 CAS 集成测试
 
 1. **全量迁移与防篡改测试**：
-   - 在空白 SQLite 库执行 `ctx.db.migrateToLatest()`，断言 **11 张核心表**（`schema_migrations`、`users`、`identities`、`channels`、`channel_rules`、`permission_policies`、`scheduled_jobs`、`agent_sessions`、`agent_events`、`agent_approvals`、`config_revisions`）及其 21 条核心索引、CHECK 约束全部生效；同时验证插件 SQL 迁移安全守卫（`sql-guard.ts`）对多语句拼接、虚拟表与越权函数 Fail-Closed 拦截；
+   - 在空白 SQLite 库执行 `ctx.db.migrateToLatest()`，断言 **12 张核心表**（`schema_migrations`、`users`、`identities`、`identity_rebind_failures`、`channels`、`channel_rules`、`permission_policies`、`scheduled_jobs`、`agent_sessions`、`agent_events`、`agent_approvals`、`config_revisions`）及其 25 条核心索引、CHECK 约束全部生效；同时验证插件 SQL 迁移安全守卫（`sql-guard.ts`）对多语句拼接、词法 CTE 越权、表源白名单、`TRUNCATE`、`TABLE` 简写与 PG 元函数 Fail-Closed 拦截；
    - 人工修改已执行迁移的 `checksumSource` 后重启迁移器，断言立即 Fail-Fast 报错拒绝启动；
    - 验证 `removeUser` 事务：**`users` 软删保留审计外键引用 + `identities` 物理删立即释放 `(platform, platform_uid)` 槽位**；
    - 并发执行 20 组 `channels.flags` 置位/清位操作，验证 SQL 原子位运算（`flags | mask` / `flags & ~mask`）零更新丢失。
@@ -190,7 +190,7 @@ flowchart LR
 
   G1 --> G3["G3 单元集成与覆盖率\ntest:ci (Vitest v8 75/75/75/65)"]
   G2 --> G3
-  G3 --> G4["G4 迁移与双库契约\ntest:db-migrations + test:pg (11 表)"]
+  G3 --> G4["G4 迁移与双库契约\ntest:db-migrations + test:pg (12 表)"]
   G3 --> G6["G6 导出与烟雾\ntest:smoke (Node 24)"]
 
   BUILD --> E2E["L3 浏览器 E2E\ntest:e2e (Playwright)"]
@@ -210,10 +210,10 @@ flowchart LR
 | 门禁 / 维度 | 名称 | 根 `package.json` 真实命令 | CI Job / 归属仓库 | 强制校验项（红灯条件） |
 |---|---|---|---|---|
 | **G1** | **类型与风格门禁** | `pnpm run typecheck`<br>`pnpm run lint:format`（`biome check .`） | `Elysia-AI` / `Elysia-Plugins` / `Elysia-Vtuber` → `gates-ts`；`Elysia-AI` & `Elysia-Plugins` → `gates-windows` | ① TypeScript 5.9 严格检查（`strict`、`noUncheckedIndexedAccess`、`verbatimModuleSyntax`、`erasableSyntaxOnly: true`）；<br>② Biome 零错误零告警，配合 `.gitattributes` 跨平台强制 LF 行尾。 |
-| **G2** | **依赖边界、能力档位与语法红线门禁** | `pnpm run check:deps`（`check-deps.mjs && check-capabilities.mjs`） | 三仓 `ci.yml` → `gates-ts`；`Elysia-AI` & `Elysia-Plugins` → `gates-windows` | 基于 **TypeScript Compiler API AST** 校验 6 条硬依赖红线、**24 表分仓写入属主**（Core 11 + Plugins 3 + Vtuber 10）、禁语法红线，以及跨仓 `--manifest` 能力闭环校验（覆盖 5 类写点、跨文件调用点回查与词法作用域解析，配合 `AgentService.auditToolCapabilities()` 与默认接线的 `elysia doctor`）。 |
+| **G2** | **依赖边界、能力档位与语法红线门禁** | `pnpm run check:deps`（`check-deps.mjs && check-capabilities.mjs`） | 三仓 `ci.yml` → `gates-ts`；`Elysia-AI` & `Elysia-Plugins` → `gates-windows` | 基于 **TypeScript Compiler API AST** 校验 6 条硬依赖红线、**25 表分仓写入属主**（Core 12 + Plugins 3 + Vtuber 10）、禁语法红线，以及跨仓 `--manifest` 能力闭环校验（覆盖 5 类写点、跨文件调用点回查与词法作用域解析，配合 `AgentService.auditToolCapabilities()` 与默认接线的 `elysia doctor`）。 |
 | **G3** | **单元集成测试与分级覆盖率门禁** | `pnpm run test:ci`（`vitest run --coverage`） | 三仓 `ci.yml` → `gates-ts` | ① 全部 L1/L2 测试 100% 通过；<br>② 三仓均硬性执行 `75%` lines/functions/statements、`65%` branches 全局覆盖率底线；Core 关键安全路径维持 `90%/80%` 高线，Plugins 与 Vtuber 关键安全模块（`security.ts` / `web-fetch.ts` / `model-validator.ts` / `ssrf-guard.ts` 等）维持 `80%/70%` 专项底线。 |
-| **G4** | **数据库 Schema、迁移与真实 PG16 契约门禁** | `pnpm run test:db-migrations`<br>`pnpm run test:pg` | 三仓 `ci.yml` → `postgres-contract`（`postgres:16-alpine`） | ① `test:db-migrations` 验证 SQLite 迁移、单语句 SQL 守卫、SHA-256 防篡改与 WAL 并发；<br>② 三仓 `postgres-contract` 均以 **0 跳过**在真实 PostgreSQL 16 分别验收 Core 11 表、Plugins 3 表与 Vtuber 10 表（总计 24 表）。 |
-| **G5** | **文档一致性与跨仓链接门禁** | `pnpm run check:docs`（Core 带 `--strict-modules`） | 三仓 `ci.yml` → `gates-ts` | ① 相对与跨仓路径零断链；② Core 19/19 份子模块页深度达标；③ TS 代码块零红线违规；④ 15 核心服务键与 11 核心表名完整覆盖、零非法别名；⑤ 零半成品占位词。 |
+| **G4** | **数据库 Schema、迁移与真实 PG16 契约门禁** | `pnpm run test:db-migrations`<br>`pnpm run test:pg` | 三仓 `ci.yml` → `postgres-contract`（`postgres:16-alpine`） | ① `test:db-migrations` 验证 SQLite 迁移、单语句 SQL 守卫、SHA-256 防篡改与 WAL 并发；<br>② 三仓 `postgres-contract` 均以 **0 跳过**在真实 PostgreSQL 16 分别验收 Core 12 表、Plugins 3 表与 Vtuber 10 表（总计 25 表）。 |
+| **G5** | **文档一致性与跨仓链接门禁** | `pnpm run check:docs`（Core 带 `--strict-modules`） | 三仓 `ci.yml` → `gates-ts` | ① 相对与跨仓路径零断链；② Core 19/19 份子模块页深度达标；③ TS 代码块零红线违规；④ 15 核心服务键与 12 核心表名完整覆盖、零非法别名；⑤ 零半成品占位词。 |
 | **G6** | **构建、导出完整性与 Node 24 烟雾门禁** | `pnpm run build`<br>`pnpm run test:smoke` | 三仓 `ci.yml` → `gates-ts` | ① 逐仓构建全部 Workspace 包（`Elysia-AI` 10 包、`Elysia-Plugins` 12 包、`Elysia-Vtuber` 5 包）；<br>② `verify-exports.mjs` 核验 `package.json#exports` 与 `webui-client` 零 Node 泄漏；<br>③ Core 通过 Node ≥ 24.9 原生直跑烟雾测试。 |
 | **L3 E2E** | **WebUI / Memory / Live2D WebGL2 浏览器 E2E** | `pnpm run test:e2e`（`playwright test`） | `Elysia-AI`（E2E-01~04 + MCP 沙箱）<br>`Elysia-Plugins`（E2E-05 MemoryPage）<br>`Elysia-Vtuber`（E2E-06 OBS WebGL2 Live2D） | 真无头 Chromium 按仓解耦验收，完整覆盖 WebUI 规则构建器、断连续传、审批闭环、MCP Apps CSP 沙箱、MemoryPage CRUD 与 Live2D WebGL2 叠加层。 |
 | **Native** | **三端 C++20 原生音频执行器门禁** | `pnpm run test:native`（`Elysia-Vtuber`） | `Elysia-Vtuber/.github/workflows/ci.yml` → `native-cpp`（Ubuntu / Windows / macOS） | 异地 CMake Release 编译 + CTest `elysia_audio_unit_tests`（含 Windows Media Foundation / macOS AudioToolbox 原生 AAC/M4S）+ `audio-executor` WS JSON-RPC 2.0 实测，仓库零构建残留。 |
@@ -288,4 +288,4 @@ flowchart LR
 - 全链路生命周期与崩溃恢复细节：[13-lifecycle.md](../10-architecture/13-lifecycle.md)
 - 插件契约与 15 个核心业务服务：[20-plugin-and-service-api.md](../20-conventions/20-plugin-and-service-api.md)
 - 权威 24 事件与五闸工具管道：[21-events-and-pipeline.md](../20-conventions/21-events-and-pipeline.md)
-- 11 张核心数据库表与显式迁移引擎：[30-database-schema.md](../30-data/30-database-schema.md)、[31-storage-and-migrations.md](../30-data/31-storage-and-migrations.md)
+- 12 张核心数据库表与显式迁移引擎：[30-database-schema.md](../30-data/30-database-schema.md)、[31-storage-and-migrations.md](../30-data/31-storage-and-migrations.md)

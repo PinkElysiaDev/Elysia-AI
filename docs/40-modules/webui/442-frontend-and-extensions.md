@@ -150,7 +150,7 @@ flowchart TB
 #### 视图 2：配置与插件管理台（Config & Plugins Studio）
 - **双视图实时联动**：
   - **表单视图**：由后端导出的 **Zod v4 → JSON Schema + `x-elysia-ui` Hints** 自动生成，密钥字段渲染为单向密码覆盖框（显示“已配置 `${secret:xxx}`”，只允许填新值替换，绝不提供查看明文）；
-  - **JSONC 源码视图**：保留全部用户注释与尾逗号，实时通过 `config.previewPatch` 在编辑器行号旁标出精确到 `line:column` 的校验红线与修复建议；
+  - **JSONC 源码视图**：保留全部用户注释与尾逗号，实时校验调用 `config/validate` 标出精确到 `line:column` 的校验红线与修复建议；Dry-Run 预览调用只读 **`config/previewPatch`**（`observer` 即可预演 L0/L1/L2 影响级别与受影响条目），确认提交再调用 `config/patch`（`owner`）；
 - **提交前 L0 / L1 / L2 热更影响预览**：点击“保存”前，预览条明确告知本次改动级别——
   - 绿色 **`L0 热读`**（零重启、立即生效）；
   - 蓝色 **`L1 局部重载`**（列出将重载的精确条目清单，如 `仅重载 [adapter-onebot-main]`，WebUI 与其他 Bot 零影响）；
@@ -183,8 +183,8 @@ flowchart TB
 
 #### 视图 5：多平台通道、动态权限矩阵与四维记忆浏览器（Channels, Permissions & Memory）
 - **动态稀疏权重等级编辑器**：默认清晰展示 `blocked(0)` / `member(10)` / `admin(100)`，管理员可自由插入中间等级（如 `moderator(50)`）或更高层级（如 `owner(1000)`），保存即走 **L0 热生效**，零数据迁移；
-- **语义化能力策略矩阵**：左侧列出所有插件注册的语义能力点（如 `agent.shell.exec`、`command.ban`），`permission_policies` 矩阵单元格严格配置 `allow` / `deny`（高危工具人工审批由 Agent 工具策略与五闸管道独立治理，不混入权限策略表），后端若检测到权限继承环路，前端立即标红拒绝保存（Fail-Closed）；
-- **多 Bot 频道路由覆写**：按频道配置 `shared` / `mention-only` / `primary-bot` / `exclusive-auto` 四种模式（彻底告别 Koishi `assignee` 暗箱锁死）；
+- **语义化能力策略矩阵**：左侧列出所有插件注册的冒号命名空间能力位（如 `tool:shell.exec`、`runtime:channel.claim`、`cmd:agent.stop`），`permission_policies` 矩阵单元格严格配置 `allow` / `deny`（高危工具人工审批由 Agent 工具策略与五闸管道独立治理，不混入权限策略表），后端若检测到权限继承环路，前端立即标红拒绝保存（Fail-Closed）；
+- **多 Bot 频道路由覆写**：按频道配置 `inherit` / `shared` / `mention-only` / `primary-bot` / `exclusive-auto` / `disabled` 六态模式（彻底告别 Koishi `assignee` 暗箱锁死）；
 - **四维记忆浏览器（`MemoryPage.tsx`）**：独立 `/memory` 工作台视图，按 `global` / `guild` / `channel` / `user` 四维过滤浏览、检索、新建、编辑、切换 `isPrivate` 私密标记及经无障碍 `ConfirmDialog` 二次确认删除 `memory__entries`（由 `Elysia-Plugins/@elysia-ai/plugin-memory` 提供，支持游标分页，DB 或记忆插件离线时自动降级提示）。
 
 ### 3.5 双层安全 UI 扩展：90% 声明式 Schema + 10% 可真正运行的 MCP Apps 沙箱 iframe
@@ -215,9 +215,9 @@ Elysia-AI 采用**经过浏览器安全模型 100% 验证的双层扩展架构**
      - **方式 A（强烈推荐，单文件自包含 HTML Bundle）**：插件构建期用 Vite (`vite-plugin-singlefile`) 将自身所需的全部 JS/CSS 内联进单个 `index.html`，加载时零二次子资源请求，最简单、最稳定；对应 CSP **允许 `script-src 'unsafe-inline'` 与 `style-src 'unsafe-inline'`**，同时锁死 `default-src 'none'; connect-src 'none'; frame-ancestors 'self'; form-action 'none'; base-uri 'none'`；
      - **方式 B（多文件 ESM 静态模块）**：若面板包含拆分的 ES 模块、CSS 或图片，静态模块统一使用构建产物绝对路径 `/apps/<pluginId>/...`（避免不透明源下相对路径解析偏差），`/apps/<pluginId>/*` 路由**专门针对公开只读静态资产**返回：
        - `Access-Control-Allow-Origin: *`（仅限 `GET`/`HEAD` 且仅限 `/apps/<pluginId>/*` 静态只读文件，绝不附带 `Access-Control-Allow-Credentials: true`）；
-       - `Cross-Origin-Resource-Policy: cross-origin`；
-       - **网关禁止该路径读取或信任任何 Cookie**（确保不暴露任何私有动态数据）；
-       - 严苛响应头 **CSP（方式 B 明确禁止 `script-src` 中的 `'unsafe-inline'`）**：`default-src 'none'; script-src <host-origin>/apps/<pluginId>/; style-src 'unsafe-inline' <host-origin>/apps/<pluginId>/; img-src data: blob: <host-origin>/apps/<pluginId>/; connect-src 'none'; frame-ancestors 'self'; form-action 'none'; base-uri 'none'`——即使页面被注入内联脚本也无法执行，且无法 `fetch` 外泄数据到公网（`connect-src 'none'`），并由 Playwright 覆盖验证无 CORS/CSP 误拦！
+       - `Cross-Origin-Resource-Policy: same-origin`（与 `X-Content-Type-Options: nosniff`、`Referrer-Policy: no-referrer`、`Cache-Control: no-store` 共同组成基础安全头）；
+       - **网关禁止该路径读取或信任任何 Cookie，且永不下发 `Set-Cookie`**（确保不暴露任何私有动态数据）；
+       - 严苛响应头 **CSP（Mode B `esm` 同时严格禁止 `script-src` 与 `style-src` 中的 `'unsafe-inline'`）**：`default-src 'none'; script-src 'self' <host-origin>/apps/<pluginId>/ [...extra]; style-src 'self' <host-origin>/apps/<pluginId>/ [...extra]; img-src 'self' data: blob: <host-origin>/apps/<pluginId>/ [...extra]; font-src 'self' data: <host-origin>/apps/<pluginId>/ [...extra]; object-src 'none'; connect-src 'none'; frame-ancestors 'self'; form-action 'none'; base-uri 'none'`——即使页面被注入内联脚本或内联样式也无法执行，且无法 `fetch` 外泄数据到公网（`connect-src 'none'`），并由 Playwright 覆盖验证无 CORS/CSP 误拦！
 3. **`MessageChannel` + 标准 `postMessage` JSON-RPC 2.0 通信桥**：
    - 宿主与 iframe 之间**只传递纯 JSON（Structured-Cloneable）**，绝不传递函数、DOM 节点或 React 实例；
    - iframe 加载完成后，向 `window.parent` 发送初始化就绪信号，宿主校验 `event.source === iframe.contentWindow` 后，创建一对 `MessageChannel`，将 `port2` 连同初始主题（浅色/深色 CSS 变量值）和上下文摘要一起 `postMessage(..., '*', [channel.port2])` 移交给 iframe；
@@ -400,6 +400,8 @@ export interface FilterExplainNode {
   readonly matched: boolean
   readonly actualValue?: unknown
   readonly expected?: unknown
+  /** 因外层 and/or 逻辑短路而被跳过求值时为 true */
+  readonly isShortCircuited?: boolean
   readonly reason: string
   readonly children?: readonly FilterExplainNode[]
 }
@@ -530,6 +532,8 @@ export interface McpAppInitHandshake {
     readonly platform?: string
   }
   readonly allowedRpcs: readonly string[]
+  /** 可选：经 mcpApps/issueSessionToken 签发的单应用短效一次性桥接令牌（绝非管理员会话凭证） */
+  readonly appSessionToken?: string
 }
 
 export interface JsonRpcRequest {

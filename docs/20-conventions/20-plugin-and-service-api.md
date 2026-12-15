@@ -284,15 +284,15 @@ export default definePlugin({
 | 2 | `ctx.loader` | `@elysia-ai/kernel` | 声明式 `entries` 配置树对账（Reconciler）、分组与 `when` 条件编排、子树精确热重载与崩溃隔离 | `reconcile()`、`enableEntry(id)`、`disableEntry(id)`、`reloadEntry(id)`、`listEntries()` | [子模块总索引](../40-modules/40-index.md) |
 | 3 | `ctx.db` | `@elysia-ai/database` | 基于 Kysely 的强类型数据库抽象（SQLite / PostgreSQL）、显式 SQL 迁移引擎与事务边界管理 | `kysely`、`transaction(fn)`、`migrateToLatest()`、`healthCheck()` | [数据库表结构 DDL](../30-data/30-database-schema.md) |
 | 4 | `ctx.protocol` | `@elysia-ai/protocol` | 跨平台协议交换层：多平台适配器注册、Bot 实例表、Universal 实体、Methods 元表、Element(h) 富消息 AST 与 Satori 双向联邦 | `registerAdapter()`、`getBot(platform, selfId)`、`listBots()`、`send(target, content)`、`encode()` | [子模块总索引](../40-modules/40-index.md) |
-| 5 | `ctx.runtime` | `@elysia-ai/runtime` | Bot 入站消息管线、`InboundSession` 瞬时会话构建、洋葱中间件编排、防自环保护与多 Bot 频道路由 | `middleware(fn, opts)`、`routeChannel(target)`、`dispatchInbound(event)` | [事件与管线规范](./21-events-and-pipeline.md) |
+| 5 | `ctx.runtime` | `@elysia-ai/runtime` | Bot 入站消息管线、`InboundSession` 瞬时会话构建、洋葱中间件编排、防自环保护与多 Bot 频道路由 | `middleware(fn, opts)`、`routing.{evaluate,claim,unclaim,setMode,broadcast}`、`dispatchInbound(event)` | [事件与管线规范](./21-events-and-pipeline.md) |
 | 6 | `ctx.commands` | `@elysia-ai/runtime` | 统一指令系统（Zod 参数校验、自动生成帮助、子指令树、跨端交互绑定），并与 Agent Tool 双向互转 | `register(spec)`、`resolve(input)`、`execute(session, input)`、`list(filter)` | [子模块总索引](../40-modules/40-index.md) |
-| 7 | `ctx.permissions` | `@elysia-ai/runtime` | 两层动态权限引擎（全局身份等级 + 频道/能力点细粒度策略），驱动指令与 Agent 工具统一鉴权 | `check(subject, capability, scope)`、`grant()`、`revoke()`、`registerCapability()` | [子模块总索引](../40-modules/40-index.md) |
+| 7 | `ctx.permissions` | `@elysia-ai/runtime` | 两层动态权限引擎（全局身份等级 + 频道/能力点细粒度策略），驱动指令与 Agent 工具统一鉴权（不干预 WebUI 独立 `WebuiRole`） | `check(subject, capability, scope)`、`grant()`、`deny()`、`revoke()`、`rebindUserPolicies()`、`registerCapability()` | [子模块总索引](../40-modules/40-index.md) |
 | 8 | `ctx.filters` | `@elysia-ai/runtime` | 独立 Filter AST 词法/语法引擎与求值器，与 `InboundSession.prototype[Context.filter]` 焊接实现零侵入作用域过滤 | `parse(expr)`、`compile(ast)`、`evaluate(compiled, session)`、`scope(ctx, expr)` | [事件与管线规范](./21-events-and-pipeline.md) |
 | 9 | `ctx.identity` | `@elysia-ai/runtime` | 跨平台统一账号与身份绑定服务（QQ / Telegram / Discord / WebUI 账号映射到同一全局主体） | `resolveAccount(platform, userId)`、`linkPlatform()`、`unlinkPlatform()` | [子模块总索引](../40-modules/40-index.md) |
 | 10 | `ctx.i18n` | `@elysia-ai/runtime` | 国际化和本地化文案服务，支持按用户/频道/全局优先级解析语言包与参数插值 | `define(locale, dict)`、`t(key, params, locale?)`、`resolveLocale(session)` | [子模块总索引](../40-modules/40-index.md) |
 | 11 | `ctx.scheduler` | `@elysia-ai/runtime` | 持久化与内存混合定时调度器（Cron / 一次性延迟 / 分布式防重），自动绑定 `ctx.effect` 清理 | `cron(expr, fn, opts)`、`after(ms, fn)`、`schedulePersistent(job)`、`cancel(id)` | [子模块总索引](../40-modules/40-index.md) |
 | 12 | `ctx.llm` | `@elysia-ai/agent` | 统一大模型网关与 Provider 注册表（OpenAI / Anthropic / Gemini / 本地模型），支持流式输出、Token 计费与熔断降级 | `registerProvider()`、`stream(req, opts)`、`complete(req, opts)`、`listModels()` | [子模块总索引](../40-modules/40-index.md) |
-| 13 | `ctx.agent` | `@elysia-ai/agent` | Agent 一等公民内核：10 态 `TurnPhase` 状态机（`TurnMachine`）、Durable Inbox、事件溯源日志、五闸工具管道、三级压缩、四维记忆、Skill、MCP 与子代理 | `submitTurn(input)`、`cancelTurn(turnId)`、`registerTool(tool)`、`resolveApproval()`、`getThread()` | [总体系统架构](../10-architecture/10-system-architecture.md) |
+| 13 | `ctx.agent` | `@elysia-ai/agent` | Agent 一等公民内核（`AgentServiceApi`）：10 态 `TurnPhase` 状态机（`TurnMachine`）、Durable Inbox、事件溯源日志、五闸工具管道、三级压缩、Skill 与子代理（长期记忆与 MCP 通过 L6 插件 `ctx.memory` / `ctx.mcp` 挂载） | `submitTurn(input)`、`cancelTurn(turnId)`、`registerTool(tool)`、`executeTool()`、`resolveApproval()`、`getThread()`、`spawnSubagent()` | [总体系统架构](../10-architecture/10-system-architecture.md) |
 | 14 | `ctx.fusion` | `@elysia-ai/bot-agent` | Bot×Agent 原生双向融合桥：群聊旁听缓冲、防抖合批、Command↔Tool 双向桥接、StreamHub 多端流式投影与跨端交互审批 | `bridgeCommandAsTool()`、`exposeToolAsCommand()`、`attachChannel(config)`、`projectStream()` | [总体系统架构](../10-architecture/10-system-architecture.md) |
 | 15 | `ctx.webui` | `@elysia-ai/webui` | 常驻控制平面（基于 Hono），**不强依赖 `ctx.db`**，L1 热重载全程零断连；提供管理控制台、RPC/WS、UI Slot 与 MCP App 承载 | `registerRoute()`、`registerRpc()`、`registerSlot()`、`registerMcpApp()`、`broadcast()` | [总体系统架构](../10-architecture/10-system-architecture.md) |
 
@@ -319,59 +319,42 @@ export default definePlugin({
 
 ### 6.1 清单 TypeScript 契约
 
+契约单一真相来源位于 `packages/kernel/src/loader/types.ts`：
+
 ```ts
 export const PluginKind = {
-  PLUGIN: 'plugin',
   ADAPTER: 'adapter',
   PROVIDER: 'provider',
-  SKILL_PACK: 'skill-pack',
-  THEME: 'theme',
+  TOOL: 'tool',
+  EXTENSION: 'extension',
+  SERVICE: 'service',
 } as const
 
 export type PluginKind = (typeof PluginKind)[keyof typeof PluginKind]
 
 export interface ElysiaPluginManifest {
-  /** 清单格式版本，当前固定为 1 */
-  manifestVersion: 1
+  /** 插件稳定唯一名称（与包名或注册名一致） */
+  readonly name: string
   /** 插件类别 */
-  kind: PluginKind
-  /** 面向人类的展示名称 */
-  displayName: string
+  readonly kind: PluginKind
+  /** 插件语义化版本号 */
+  readonly version: string
+  /** 面向人类的可选展示名称 */
+  readonly displayName?: string
   /** 简短功能描述（建议 60 字以内） */
-  description: string
-  /** 分类标签，如 'agent' | 'moderation' | 'adapter' | 'utility' */
-  category: string
-  /** 兼容的最低框架版本（SemVer 范围） */
-  minEngineVersion: string
-  /** 静态服务拓扑声明（应与代码中的 provide / inject 保持一致） */
-  services?: {
-    provide?: readonly string[]
-    inject?: readonly string[]
-    optional?: readonly string[]
-  }
-  /** 推荐向管理员申请的权限能力点清单 */
-  permissions?: ReadonlyArray<{
-    capability: string
-    reason: string
-    defaultLevel?: 'owner' | 'admin' | 'member' | 'guest'
-  }>
-  /** 暴露给常驻 WebUI 的扩展点与 MCP App */
-  ui?: {
-    slots?: ReadonlyArray<{
-      slot: string
-      id: string
-      title: string
-      entry: string
-    }>
-    mcpApps?: ReadonlyArray<{
-      id: string
-      title: string
-      toolName: string
-      entry: string
-    }>
-  }
+  readonly description?: string
+  /** 静态强依赖服务键声明（应与代码中的 inject 保持一致） */
+  readonly inject?: readonly string[]
+  /** 声明所需或注册的统一能力位标识列表（冒号命名空间约定） */
+  readonly permissions?: readonly string[]
 }
 ```
+
+> **能力位命名约定（冒号命名空间）**：全仓核心与插件权限能力位统一采用 `<domain>:<action>`（或工具专用 `tool:<name>`、指令专用 `cmd:<name>`）的冒号分隔格式，例如：
+> - 运行时运维：`runtime:identity.bind`、`runtime:identity.unbind`、`runtime:channel.claim`、`runtime:plugin.manage`
+> - 定时调度：`scheduler:reminder.create`、`scheduler:reminder.manage`
+> - Agent 与融合：`agent:turn.cancel`、`cmd:agent.stop`、`tool:<toolName>`（如 `tool:shell.exec`、`tool:skill.read`）
+> - UI Slot 与 MCP App 扩展则通过运行时 `ctx.webui.registerSlot()` / `ctx.webui.registerMcpApp()` 注册并随插件卸载自动回收，不在静态 `package.json#elysia` 清单中冗余重复声明。
 
 ### 6.2 `package.json` 完整示例
 
@@ -387,46 +370,16 @@ export interface ElysiaPluginManifest {
     "@elysia-ai/kernel": "^0.1.0"
   },
   "elysia": {
-    "manifestVersion": 1,
-    "kind": "plugin",
+    "name": "@elysia-ai/plugin-github-assistant",
+    "kind": "extension",
+    "version": "1.0.0",
     "displayName": "GitHub 研发助手",
     "description": "将 GitHub Issue/PR 查询与审阅能力注册为 Bot 指令和 Agent 工具",
-    "category": "developer",
-    "minEngineVersion": ">=0.1.0",
-    "services": {
-      "inject": ["commands", "agent", "fusion"],
-      "optional": ["webui"]
-    },
+    "inject": ["commands", "agent", "fusion"],
     "permissions": [
-      {
-        "capability": "github.issue.read",
-        "reason": "读取关联仓库的 Issue 与 PR 列表",
-        "defaultLevel": "member"
-      },
-      {
-        "capability": "github.pr.comment",
-        "reason": "以机器人身份在 PR 下发表评审意见",
-        "defaultLevel": "admin"
-      }
-    ],
-    "ui": {
-      "slots": [
-        {
-          "slot": "nav.sidebar",
-          "id": "github-repos",
-          "title": "GitHub 仓库",
-          "entry": "./dist/ui/sidebar.js"
-        }
-      ],
-      "mcpApps": [
-        {
-          "id": "pr-diff-viewer",
-          "title": "PR 差异审阅器",
-          "toolName": "github_inspect_pr",
-          "entry": "./dist/ui/pr-diff-app.html"
-        }
-      ]
-    }
+      "github:issue.read",
+      "github:pr.comment"
+    ]
   }
 }
 ```
@@ -506,7 +459,7 @@ export interface PageResult<T> {
 - [ ] 清理回调内不包含任何新注册行为（防止 `INACTIVE_EFFECT`）。
 - [ ] 异步 I/O 方法已接受并正确传递 `signal?: AbortSignal`。
 - [ ] 列表接口遵循 `{ items, nextCursor }` 游标分页，且未暴露内部可变容器引用。
-- [ ] `package.json` 的 `"elysia"` 清单已准确填写服务依赖、推荐权限能力点与 UI 扩展声明。
+- [ ] `package.json` 的 `"elysia"` 清单已准确填写 `name`、`kind`、`version`、`inject` 与冒号命名空间格式的 `permissions` 声明。
 
 ---
 

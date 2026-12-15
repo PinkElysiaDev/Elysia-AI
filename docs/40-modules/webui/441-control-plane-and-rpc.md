@@ -24,7 +24,7 @@
 |---|---|
 | **npm 包名** | `@elysia-ai/webui`（仓库路径：`packages/webui/`） |
 | **对外服务键** | `ctx.webui`（由 `WebuiService` 注册，权威登记见 [20 · 插件与服务 API](../../20-conventions/20-plugin-and-service-api.md)） |
-| **纯类型契约子入口** | `@elysia-ai/webui/contracts`（仅导出前后端共享的 DTO、Zod Schema 与 WS 帧类型，严禁含任何 Node 服务端实现，供 `@elysia-ai/webui-client` 通过 `import type` 引用） |
+| **纯类型契约子入口** | `@elysia-ai/webui/contracts`（纯浏览器安全类型与常量，**严禁任何 Node 内置模块、Zod 运行时或服务端包导入**；RPC Schema 位置采用零 Zod 依赖的结构化接口 `RpcSchemaLike<T>`，供 `@elysia-ai/webui-client` 通过 `import type` 安全引用） |
 | **底层技术底座** | `hono` + `@hono/node-server` + `ws`（严格拒绝手写 `node:http` 路由解析、Body 解析与静态文件托管轮子，见 [11 · 技术选型](../../10-architecture/11-tech-stack.md)） |
 
 ### 2.2 依赖红线与二值化注入边界
@@ -69,17 +69,18 @@ flowchart TB
 
   subgraph CP["控制平面 · @elysia-ai/webui (P2 阶段即启动，常驻不倒)"]
     direction TB
-    PORT["单端口 Node HTTP Server\n默认 127.0.0.1:5140"]
-    GUARD["安全拦截层\nOrigin/Host 校验 · TrustedProxy · RBAC (owner/observer)"]
+    PORT["单端口 Node HTTP/HTTPS Server\n默认 127.0.0.1:5140 (支持 webui.tls 直连 HTTPS)"]
+    GUARD["安全拦截层\nHost/Origin 校验 · TrustedProxy · RBAC (owner/observer)"]
 
     subgraph ROUTES["Hono 路由与 WS 分流"]
-      R_AUTH["/api/auth/*\n登录 / 登出 / 引导令牌交换"]
-      R_RPC["/api/rpc/:ns/:method\n强类型 Zod RPC + Manifest + 密钥掩码"]
-      R_FILE["/api/files/*\n原生二进制上传/下载"]
+      R_AUTH["/api/auth/*\n状态探测 / 登录(限速) / 登出 / 首次初始化"]
+      R_MANIFEST["GET /api/manifest\n角色作用域能力、槽位与 MCP Apps 清单"]
+      R_RPC["POST /api/rpc/:ns/:method\n强类型双向校验 RPC + 密钥脱敏"]
+      R_EXT["/api/ext/:pluginId/*\n受管理员保护的插件扩展子路由"]
       R_WS["/api/ws (ws upgrade)\n心跳 + Baseline + lastSeq 增量补洞 + 易失流通道"]
-      R_APPS["/apps/:pluginId/*\nMCP Apps 只读静态资源 (独立 CORS/CSP, 禁 Cookie)"]
+      R_APPS["/apps/:pluginId/*\nMCP Apps 只读静态资源 (独立 CSP, 禁 Cookie)"]
       R_PUB["/overlay/* · /public/:pluginId/*\n受限公开挂载 (剥离管理 Cookie, 插件自带只读令牌/验签)"]
-      R_HEALTH["/healthz · /readyz\n存活与模块就绪探针"]
+      R_HEALTH["/healthz · /readyz\n存活与模块就绪探针 (实现于 service.ts)"]
       R_SPA["/*\n静态 SPA 产物 + clientBuildHash"]
     end
 
@@ -121,35 +122,37 @@ Control Plane 管着配置写回、高危工具审批与密钥替换，安全模
 1. **独立本地鉴权存储（`data/webui-auth.json`）**
    - **零数据库依赖**：所有管理员账号、引导令牌哈希、会话签名主密钥全部存在 `data/webui-auth.json`（POSIX 强制 `0600` 权限，原子 `.tmp + rename` 写盘），启动时加载入内存缓存。
    - **首次启动引导模式（Bootstrap Token）**：如果首次启动时 `data/webui-auth.json` 不存在，框架自动使用 `crypto.randomBytes(24).toString('base64url')` 生成一次性管理员引导令牌，并在终端输出带登录引导提示的本地地址（若 `elysia.config.json` 中显式配置了 `webui.auth.mode = "token"` 与 `${secret:webui.admin_token}`，则直接接受该令牌校验）。管理员首次登录后可设置常规账号密码（使用 Node 原生 `crypto.scrypt` 强哈希 + 随机 16 字节盐存储）。
-   - **双模式会话凭据**：
-     - **浏览器交互模式（Cookie）**：登录成功后下发签名会话 Cookie（`elysia_session`，强制 `HttpOnly`、`SameSite=Lax`、在 HTTPS 或经可信反向代理 `X-Forwarded-Proto: https` 场景自动开启 `Secure`），彻底防止 XSS 偷取令牌；
-     - **自动化/CLI 模式（Bearer Token）**：支持为脚本与 `elysia` CLI 签发带角色与过期时间的静态/短期 API Token（通过 `Authorization: Bearer <token>` 传递，仅存储 SHA-256 哈希）。
-   - **WS 握手鉴权**：浏览器发起 `GET /api/ws` 升级请求时，网关直接在 `upgrade` 阶段校验 `elysia_session` Cookie（或短效一次性 WS Ticket，适用于独立客户端），**校验失败直接返回 HTTP `401` 拒绝握手**，绝不先建立连接再鉴权。
+   - **双模式会话凭据与 `webui.auth.mode`**：
+     - `webui.auth.mode` 枚举为 `'token' | 'cookie' | 'both'`，默认 **`'token'`**（L0 热读生效）：`'token'` 模式禁用 `POST /api/auth/login` 的账密登录分支（仅允许令牌登录换取 Cookie 或 `Bearer` 访问）；`'cookie'` 模式忽略 `Authorization: Bearer` 请求头；所有模式下已签发的 `elysia_session` Cookie 均被接受；
+     - **浏览器交互模式（Cookie）**：登录成功后下发 HMAC-SHA256 签名会话 Cookie（`elysia_session`，强制 `HttpOnly`、`SameSite=Lax`、在直连配置 `webui.tls` 或经可信反向代理 `X-Forwarded-Proto: https` 时自动开启 `Secure`），彻底防止 XSS 偷取令牌；
+     - **自动化/CLI 模式（Bearer Token）**：支持静态管理员令牌 `webui.auth.adminToken`、一次性引导令牌及 `data/webui-auth.json` 中的 `ely_*` API Token（带角色与可选过期时间，仅存储 `sha256$<hex>` 哈希，通过 `Authorization: Bearer <token>` 传递，**绝不接受 URL 查询串传令牌**）。
+   - **WS 握手鉴权**：客户端发起 `GET /api/ws` 升级请求时，网关直接在 `upgrade` 阶段校验 **`Authorization: Bearer <token>`** 或 **`Cookie: elysia_session`**（未引入额外 WS Ticket 机制），并要求至少具备 `observer` 角色；**校验失败直接写原始 HTTP `401`/`403` JSON 响应并销毁 socket**，绝不先建立连接再鉴权。
 
 2. **显式双角色 Fail-Closed 拦截（`owner` vs `observer`）**
-   - **`owner`（Admin Owner）**：拥有完整读写权限（修改 `elysia.config.json`、写入 `data/secrets.json`、启停/重载插件、批准/拒绝 Agent 高危工具、触发 L2 重启、管理账号）。
+   - **`owner`（Admin Owner）**：拥有完整读写权限（修改 `elysia.config.json`、写入 `data/secrets.json`、启停/重载插件、批准/拒绝 Agent 高危工具、触发 L2 重启、管理账号与身份重绑重试）。
    - **`observer`（Read-Only Observer）**：仅允许调用显式标注 `access: 'observer'` 的只读查询与实时观测订阅（查看仪表盘、日志流、插件状态、脱敏配置快照、Agent 轨迹、Filter Dry-Run）。
    - **网关统一 Fail-Closed 裁决**：任何 RPC 方法若未显式声明 `access`，默认归类为 `'owner'`；任何非 `'owner'` 角色尝试调用写操作（配置、密钥、审批、插件控制、规则写入），在**路由中间件层直接返回 HTTP `403`（`WEBUI_FORBIDDEN`）**，根本不会进入业务 Handler，也不允许业务层私自放行。
 
-3. **默认回环绑定、Origin 校验与反向代理规范**
-   - **默认仅绑本地回环**：`webui.host` 默认为 `"127.0.0.1"`、`webui.port` 默认为 `5140`，防止新部署的实例在未配防火墙的云主机上意外暴露公网。
-   - **严格的 Origin 与 Host 校验**：
-     - 所有非幂等 HTTP 请求（`POST`/`PUT`/`PATCH`/`DELETE`）与 WebSocket `upgrade` 握手，网关强制核对 `Origin` 请求头必须命中同源（或 `webui.allowedOrigins` 显式白名单）；缺失或跨源请求一律返回 `403 WEBUI_ORIGIN_REJECTED`，根治 **CSRF** 与 **CSWSH（跨站 WebSocket 劫持）**，同时校验 `Host` 头防 DNS Rebinding 攻击。
+3. **默认回环绑定、直连 HTTPS TLS、Host/Origin 校验与反向代理规范**
+   - **默认仅绑本地回环 + 原生 HTTPS TLS**：`webui.host` 默认为 `"127.0.0.1"`、`webui.port` 默认为 `5140`，防止新部署的实例在未配防火墙的云主机上意外暴露公网；当配置了 `webui.tls`（`{ certPath, keyPath, caPath? }`，L2 生效）时，`service.ts` 通过 Node 原生 **`https.createServer`**（经 `@hono/node-server` `createAdaptorServer`）真实拉起直连 HTTPS/WSS 监听并自动为 `elysia_session` 启用 `Secure` 标志。
+   - **严格的 `Host` 与 `Origin` 校验**：
+     - **`Host` 校验（防 DNS Rebinding）**：覆盖 `/api/auth/*`、`/api/manifest`、`/api/rpc/*`、`/api/ext/*`、`/apps/:pluginId/*` 与 `/api/ws`，仅允许回环地址（`127.0.0.1`/`localhost`/`::1`）、非通配 `bindHost` 或 `webui.allowedOrigins` 中登记的主机名，违规返回 `403 WEBUI_ORIGIN_REJECTED`；
+     - **`Origin` 校验（防 CSRF / CSWSH）**：当请求携带了 `Origin` 头，**或者**同时携带 `elysia_session` Cookie 且属于写方法（`POST`/`PUT`/`PATCH`/`DELETE`）或 WebSocket `upgrade` 时，强制要求 `Origin` 匹配同源或 `webui.allowedOrigins` 白名单（不通过返回 `403 WEBUI_ORIGIN_REJECTED`）；纯 `Authorization: Bearer` 且无 Cookie、无 `Origin` 的非浏览器脚本/CLI 请求可正常放行；`/apps/:pluginId/*` 仅校验 `Host`（忽略 Cookie 以兼容沙箱 iframe 的 `Origin: null`）。
    - **反向代理信任链（`trustedProxies`）**：默认为空数组（**绝不盲信任意请求伪造的 `X-Forwarded-For` / `X-Forwarded-Proto`**）；只有当 TCP 对端 IP 落在 `webui.trustedProxies`（如 `["127.0.0.1/32", "::1/128", "172.16.0.0/12"]`）内时，才采信代理头计算真实客户端 IP 与 HTTPS 标志。
 
 ### 3.3 通信协议双层设计：强类型 HTTP RPC + 单条复用 WS 增量补洞
 
 为什么不把所有操作都塞进 WebSocket，也不全靠 HTTP 轮询？因为两类通信语义截然不同：
-- **请求/响应型控制动作与查询** → 走 **强类型 HTTP RPC（`/api/rpc/:namespace/:method`）**，天然享受标准 HTTP 状态码、缓存语义、独立 `AbortSignal` 取消、大文件流式传输与反向代理审计日志；
+- **请求/响应型控制动作与查询** → 走 **强类型 HTTP RPC（`POST /api/rpc/:namespace/:method`）**，天然享受标准 HTTP 状态码、独立 `AbortSignal` 取消、反向代理审计日志与统一脱敏信封；
 - **服务端主动推送的实时状态变化** → 走 **单条复用 WebSocket（`/api/ws`）**，通过单调递增全局序列号 `seq` 实现零丢帧增量同步。
 
 #### 3.3.1 强类型 HTTP RPC 与能力自感知 `RpcManifest`
 
-1. **统一端点**：`POST /api/rpc/:namespace/:method`（只读幂等查询也可映射 `GET` 以便调试，客户端统一由封装函数发起 `POST` 避免 URL 泄露参数）。
-2. **Zod 双向校验**：每个注册的 RPC 方法必须提供同步的 `input` 与 `output` Zod v4 Schema；入参不合法直接返回 `400` 结构化 Issue 列表，出参在开发模式执行契约断言，防止前后端类型漂移。
-3. **能力清单自感知（`GET /api/rpc/system/manifest`）**：服务端动态汇总所有已注册 RPC 及其所依赖的底层服务在线状态，输出 `RpcManifest`。例如数据库正在热切换时，`explorer.*` 方法仍在清单中，但标注 `available: false, unavailableReason: 'db_reloading'`，前端据此灰显对应入口并提示原因，**绝不会因为后端模块离线而崩溃或报错刷屏**。
-4. **原生二进制上传/下载**：不把大文件转 Base64 塞进 JSON RPC，而是通过专用流式端点 `POST /api/files/upload`（`multipart/form-data`，受 `maxUploadBytes` 限额与 MIME 白名单保护）与 `GET /api/files/:fileId`（支持 `Range` 与 `Content-Disposition: attachment`）处理图片/附件/日志诊断包导出。
-5. **全出口密钥自动掩码**：所有 HTTP RPC 响应与错误详情在序列化输出前，强制通过 `@elysia-ai/kernel` 的 **Secret Redactor** 扫描——凡 Schema 标记 `secret: true` 的配置字段一律返回 `{ masked: true, display: '***', source: 'secret' | 'env' }`，且响应体中的任意注册明文密钥指纹均被替换为 `"***"`，**永远不提供“读取密钥明文”RPC**。
+1. **统一端点（仅 `POST`）**：所有控制面 RPC 统一通过 **`POST /api/rpc/:namespace/:method`** 调用（**不注册 `GET` RPC 映射**，防止敏感查询参数泄露至 URL/代理日志）；鉴权顺序严格为：先验 `observer+`（防未登录枚举方法名）→ 再查方法（不存在返 `404 WEBUI_RPC_METHOD_NOT_FOUND`）→ 再验 `spec.access`（默认 `owner`）。
+2. **全环境双向结构校验**：服务端每个注册的 RPC 方法使用同步的 Zod v4 Schema 实现浏览器安全结构接口 `RpcSchemaLike<T>`（`contracts/` 子入口零 Zod 导入）；**每一次 RPC 调用（不仅限于开发模式）均强制执行 `spec.input.safeParse`（失败返 `400 WEBUI_RPC_INVALID_INPUT`）与 `spec.output.safeParse`（失败返 `500 WEBUI_RPC_INVALID_OUTPUT`）**，从根源杜绝前后端契约漂移。
+3. **能力清单自感知（`GET /api/manifest`）**：控制面提供独立受鉴权端点 **`GET /api/manifest`**（`observer+`，不再注册冗余的 `system/manifest` RPC），动态汇总所有已注册 RPC、UI 槽位（`slots`）、沙箱 MCP Apps（`mcpApps`）及可选子系统能力标志（`capabilities: { hasMemory, hasMcp }`）。每条方法在 `RpcManifestEntry` 中携带 `available: boolean` 与 `missingServices: readonly string[]`；例如数据库正在热切换时，`explorer/*` 标注 `available: false, missingServices: ['db']`，前端据此灰显对应入口并提示原因，**绝不会因为后端模块离线而崩溃或报错刷屏**。
+4. **静态资源与插件子路由边界（无 `/api/files/*` 端点）**：控制面不设通用 `/api/files/upload` 或 `/api/files/:fileId` 端点；JSON RPC 请求体受 `webui.maxUploadBytes`（默认 20 MiB）限额保护（登录/初始化端点上限收敛为 `min(16 KiB, maxUploadBytes)`）；插件如需托管受鉴权二进制/自定义接口走 `/api/ext/<pluginId>/*`（`registerRoute`），沙箱前端静态资源走 `/apps/<pluginId>/*`（`registerMcpApp`），公开只读页面/流走 `/overlay/*` 或 `/public/<pluginId>/*`（`registerPublicApp`）。
+5. **全出口密钥自动掩码**：所有 HTTP RPC 响应与错误详情在序列化输出前，强制通过 `@elysia-ai/kernel` 的 **Secret Redactor** 递归脱敏（最大深度 16）——`config/getMasked` 中凡 Schema 标记 `secret: true` 的配置字段一律返回结构化掩码描述符 **`{ masked: true, source: 'secret' | 'env' | 'plaintext', ref?, value: '***' }`**，且响应体中的任意注册明文密钥指纹均被替换为 `"***"`，**永远不提供“读取密钥明文”RPC**。
 
 #### 3.3.2 单条复用 WebSocket：Baseline + `lastSeq` 游标增量补洞协议
 
@@ -221,19 +224,22 @@ sequenceDiagram
 
 ### 4.1 角色、访问级别与服务主契约
 
-```ts
-import type { IncomingMessage } from 'node:http'
-import type { Duplex } from 'node:stream'
-import type { Context, Disposable } from '@elysia-ai/kernel'
-import type { Hono } from 'hono'
-import type { z } from 'zod'
+`@elysia-ai/webui/contracts` 严格保持**零 Node 内置模块、零 Zod 运行时依赖**（浏览器安全）；服务端 `WebuiService` 实现在 `packages/webui/src/service.ts`：
 
+```ts
+// ── packages/webui/src/contracts/{types,rpc,ws}.ts（纯浏览器安全契约）──
 export const WebuiRole = {
   OWNER: 'owner',
   OBSERVER: 'observer',
 } as const
-
 export type WebuiRole = (typeof WebuiRole)[keyof typeof WebuiRole]
+
+export const WebuiAuthMode = {
+  TOKEN: 'token',
+  COOKIE: 'cookie',
+  BOTH: 'both',
+} as const
+export type WebuiAuthMode = (typeof WebuiAuthMode)[keyof typeof WebuiAuthMode]
 
 export const RpcAccessLevel = {
   /** 仅 Admin Owner 可调用（所有写操作与默认级别） */
@@ -243,7 +249,6 @@ export const RpcAccessLevel = {
   /** 公开接口（仅限 /api/auth/login、/healthz 等极少数引导端点） */
   PUBLIC: 'public',
 } as const
-
 export type RpcAccessLevel = (typeof RpcAccessLevel)[keyof typeof RpcAccessLevel]
 
 export const WsTopic = {
@@ -255,8 +260,15 @@ export const WsTopic = {
   APPROVAL_UPDATE: 'approval.update',
   SYSTEM_NOTICE: 'system.notice',
 } as const
-
 export type WsTopic = (typeof WsTopic)[keyof typeof WsTopic]
+
+/** 零 Zod 依赖的结构化校验接口（服务端由任意 Zod v4 z.ZodType<T> 天然满足） */
+export interface RpcSchemaLike<TOutput = unknown> {
+  parse(input: unknown): TOutput
+  safeParse(input: unknown):
+    | { readonly success: true; readonly data: TOutput }
+    | { readonly success: false; readonly error: { readonly issues: readonly { readonly path: readonly PropertyKey[]; readonly message: string; readonly code?: string }[] } }
+}
 
 export interface RpcRequestContext {
   readonly principal: {
@@ -270,10 +282,7 @@ export interface RpcRequestContext {
   readonly remoteIp: string
 }
 
-export interface RpcMethodSpec<
-  TInput extends z.ZodType = z.ZodType,
-  TOutput extends z.ZodType = z.ZodType,
-> {
+export interface RpcMethodSpec<TInput = unknown, TOutput = unknown> {
   readonly namespace: string
   readonly method: string
   readonly summary: string
@@ -281,12 +290,9 @@ export interface RpcMethodSpec<
   readonly access?: RpcAccessLevel
   /** 该方法可选依赖的底层服务键；若对应服务当前未就绪，Manifest 会自动标注离线 */
   readonly requiresServices?: readonly string[]
-  readonly input: TInput
-  readonly output: TOutput
-  readonly handler: (
-    input: z.infer<TInput>,
-    rpcCtx: RpcRequestContext,
-  ) => Promise<z.infer<TOutput>> | z.infer<TOutput>
+  readonly input: RpcSchemaLike<TInput>
+  readonly output: RpcSchemaLike<TOutput>
+  readonly handler: (input: TInput, rpcCtx: RpcRequestContext) => Promise<TOutput> | TOutput
 }
 
 export interface RpcManifestEntry {
@@ -298,25 +304,55 @@ export interface RpcManifestEntry {
   readonly missingServices: readonly string[]
 }
 
+export interface RpcManifestCapabilities {
+  readonly hasMemory: boolean
+  readonly hasMcp: boolean
+}
+
 export interface RpcManifest {
   readonly apiVersion: 1
   readonly serverEpoch: string
   readonly clientBuildHash: string
   readonly principalRole: WebuiRole
   readonly methods: readonly RpcManifestEntry[]
+  readonly slots: readonly WebuiSlotRegistration[]
+  readonly mcpApps: readonly McpAppManifestEntry[]
+  readonly capabilities?: RpcManifestCapabilities
+}
+
+export type McpAppBundleMode = 'singlefile' | 'esm'
+
+export interface McpAppCspWhitelist {
+  readonly scriptSrc?: readonly string[]
+  readonly styleSrc?: readonly string[]
+  readonly imgSrc?: readonly string[]
+  readonly fontSrc?: readonly string[]
 }
 
 export interface McpAppRegistration {
   readonly pluginId: string
   readonly appId: string
   readonly title: string
-  /** 插件本地静态目录绝对路径（经防路径穿越校验），映射至 /apps/<pluginId>/* */
+  /** 插件本地静态目录绝对路径（经防路径穿越与 realpath 校验），映射至 /apps/<pluginId>/* */
   readonly assetDir: string
   /** 入口 HTML 相对路径，默认 'index.html' */
   readonly entryHtml?: string
   /** 允许该 iframe 通过 postMessage JSON-RPC 调用的白名单 RPC 方法 */
   readonly allowedRpcs: readonly string[]
   /** 静态资源内容哈希（用于确定性缓存失效） */
+  readonly assetHash: string
+  /** 资源交付模式：'singlefile'（单文件内联）或 'esm'（严格多文件模块，禁 unsafe-inline） */
+  readonly bundleMode?: McpAppBundleMode
+  /** Mode B 可选额外源白名单（严格禁止 'unsafe-inline'） */
+  readonly cspWhitelist?: McpAppCspWhitelist
+}
+
+export interface McpAppManifestEntry {
+  readonly pluginId: string
+  readonly appId: string
+  readonly title: string
+  readonly entryUrl: string
+  readonly allowedRpcs: readonly string[]
   readonly assetHash: string
 }
 
@@ -327,56 +363,78 @@ export interface WebuiSlotRegistration {
   readonly title: string
   readonly order?: number
   readonly assetHash: string
-  /** 声明式数据提供者或关联 MCP App ID */
   readonly kind: 'schema-widget' | 'mcp-app'
   readonly mcpAppId?: string
 }
 
+/** 浏览器安全的结构化升级上下文（服务端由 Node IncomingMessage / Duplex / Buffer 满足） */
+export interface PublicAppUpgradeRequestLike {
+  readonly url?: string
+  readonly method?: string
+  readonly headers: Readonly<Record<string, string | readonly string[] | undefined>>
+}
+
+export interface PublicAppUpgradeSocketLike {
+  readonly remoteAddress?: string
+  write(chunk: string | Uint8Array): boolean
+  end(chunk?: string | Uint8Array): unknown
+  destroy(error?: Error): unknown
+}
+
 export interface PublicAppWsUpgradeContext {
-  readonly request: IncomingMessage
-  readonly socket: Duplex
-  readonly head: Buffer
+  readonly request: PublicAppUpgradeRequestLike
+  readonly socket: PublicAppUpgradeSocketLike
+  readonly head: Uint8Array
   readonly pathname: string
+  /** 对端 TCP/TLS IP（供公开只读 WS 按客户端限流） */
+  readonly remoteAddress?: string
 }
 
 export interface PublicAppOptions {
   /** 调用方插件 ID（用于强制约束 /public/<pluginId> 命名空间归属） */
   readonly pluginId: string
-  /** 可选：挂载在同一公开命名空间下的只读 WS 升级处理器（如 OBS Overlay 只读 WS），随 ctx.effect 自动摘除并关闭活跃连接 */
+  /** 可选：挂载在同一公开命名空间下的只读 WS 升级处理器，随 ctx.effect 自动摘除并关闭活跃连接 */
   readonly onUpgrade?: (upgradeCtx: PublicAppWsUpgradeContext) => void | Promise<void>
   /** 可选：响应头 CSP frame-ancestors 白名单（宿主始终剥离 elysia_session 管理员上下文） */
   readonly frameAncestors?: readonly string[]
 }
 
+// ── packages/webui/src/service.ts（服务端主服务契约）──
+import type { Disposable } from '@elysia-ai/kernel'
+import type { Hono } from 'hono'
+
 export interface WebuiService {
-  /** 注册受管理员鉴权保护的 Hono 子路由（限 /api/ext/<pluginId>/*，自动挂接调用方 ctx.effect，卸载即摘除） */
+  /** 注册受管理员鉴权保护的 Hono 子路由（限 /api/ext/<pluginId>/*，自动挂接调用方 ctx.effect） */
   registerRoute(basePath: string, subApp: Hono): Disposable
-  /**
-   * 注册受路由白名单约束的公开子应用（仅允许 /overlay 或 /public/<pluginId> 命名空间，
-   * 严禁劫持 /api/*、/apps/*、/healthz、/readyz）。
-   * 宿主强制剥离/拒绝注入 elysia_session 管理员上下文，要求插件自带独立只读令牌或平台验签；
-   * HTTP 子应用与可选附属只读 WS 升级处理器均随调用方 ctx.effect 自动摘除。
-   */
+  /** 注册受白名单约束的公开子应用（仅允许 /overlay 或 /public/<pluginId>，强制剥离管理员凭证） */
   registerPublicApp(basePath: string, subApp: Hono, options?: PublicAppOptions): Disposable
   /** 注册强类型 HTTP RPC 方法（自动挂接调用方 ctx.effect） */
-  registerRpc<TInput extends z.ZodType, TOutput extends z.ZodType>(
-    spec: RpcMethodSpec<TInput, TOutput>,
-  ): Disposable
+  registerRpc<TInput, TOutput>(spec: RpcMethodSpec<TInput, TOutput>): Disposable
   /** 注册轻量控制面板 Slot 元数据（使用确定性 pluginId:slotId:assetHash） */
   registerSlot(slot: WebuiSlotRegistration): Disposable
   /** 注册 MCP Apps 沙箱静态资源与白名单桥接能力 */
   registerMcpApp(app: McpAppRegistration): Disposable
   /** 向指定权威主题写入增量帧（自动分配单调 seq 并写入 EventSeqRingBuffer） */
   broadcast(topic: WsTopic, payload: unknown): number
-  /**
-   * 广播高频易失实时流（如 30Hz 音频 RMS/Peak 电平、Live2D FPS 遥测）：
-   * 不分配 seq、不写入 EventSeqRingBuffer，仅定向推送给显式订阅该易失主题的在线客户端；
-   * 单连接发送缓冲区超阈值时直接丢弃旧帧保最新帧（Drop-Oldest），绝不拖垮控制面 WS。
-   */
+  /** 广播高频易失实时流（不分配 seq、不入回放环、仅推显式订阅者、Drop-Oldest 背压） */
   broadcastVolatile(topic: string, payload: unknown): void
-  /** 生成面向当前登录角色的能力清单快照 */
+  /** 在关机或 L2 重启前向所有 WS 连接广播高优先级 system.notice 并短暂等待 TCP 刷出 */
+  notifyShutdown(
+    kind: 'shutting_down' | 'restarting',
+    reason: string,
+    options?: { readonly exitCode?: number; readonly flushWaitMs?: number },
+  ): Promise<void>
+  /** 请求宿主进程（如 CLI Worker）执行受控 L2 重启 */
+  requestL2Restart(reason: string): Promise<boolean>
+  /** 允许插件将自身拥有的 <plugin>__* 表以只读方式接入 WebUI Data Explorer 白名单 */
+  registerExplorerTable(spec: {
+    readonly table: string
+    readonly pluginId: string
+    readonly defaultOrderBy: string
+  }): Disposable
+  /** 生成面向当前登录角色的能力清单快照（由 GET /api/manifest 返回） */
   getManifest(role: WebuiRole): RpcManifest
-  /** 获取实时健康快照（供 /healthz、/readyz 与诊断面板复用） */
+  /** 获取实时健康快照（供 /readyz 与 system/health 复用） */
   getHealthSnapshot(): ControlPlaneHealthSnapshot
 }
 
@@ -463,21 +521,25 @@ export function bindAuthoritativeControlPlaneEvents(
 }
 ```
 
-### 4.3 内置核心 RPC 命名空间一览表
+### 4.3 内置核心 RPC 命名空间一览表（13 个命名空间，共 50 个内置方法）
 
-| 命名空间 | 典型方法 | 访问级别 | 依赖底层服务 | 核心职责 |
+以下为 `@elysia-ai/webui` 在 `packages/webui/src/routes/*.ts` 中注册的全部 **50 个内置 RPC 方法**（均收录于 `BuiltinRpcContractMap`；早期冗余别名 `system/manifest`、`diagnostics/fibers`、`agent/getEvents`、`explorer/sessions` 已收敛移除，能力清单统一走 `GET /api/manifest`）：
+
+| 命名空间 | 方法（数量） | 访问级别 | 依赖底层服务 | 核心职责 |
 |---|---|---|---|---|
-| `system` | `manifest`、`health`、`requestL2Restart` | `observer`（重启为 `owner`） | 无（纯控制面） | 能力自感知、模块健康度、触发退出码 `51` 受控重启 |
-| `diagnostics` | `fibers`、`missingDeps`、`logsTail`、`exportBundle` | `observer`（导出为 `owner`） | 无（直读内核环形缓冲） | Fiber 树与启动报错定位、日志回放、自动脱敏诊断包 |
-| `config` | `getSnapshot`、`getSchemas`、`previewPatch`、`applyPatch`、`listRevisions`、`rollback` | 读为 `observer`，写为 `owner` | `ctx.config`（`listRevisions` 可选 `ctx.db`，离线回退 `data/backups/config/`） | 脱敏配置快照、Zod JSON Schema 导出、L0/L1/L2 影响预览、保注释原子提交与回滚 |
-| `secrets` | `listKeys`、`setKey`、`deleteKey` | 列表为 `observer`，写为 `owner` | `ctx.config` | 仅返回密钥名与更新时间（**永不返回明文**），支持覆盖写入 `data/secrets.json` |
-| `plugins` | `listEntries`、`toggleEntry`、`reloadEntry`、`retryFailed` | 列表为 `observer`，控制为 `owner` | `ctx.loader` | 声明式条目启停、单子树 L1 重载、对 `FAILED` Fiber 触发 `fiber.update()` 复活 |
-| `filters` | `validate`、`explain`、`listChannelRules`、`saveChannelRule` | 校验/Dry-Run 为 `observer`，保存为 `owner` | `ctx.filters`（可选） | AST 校验、实时 Dry-Run 分支求值解释、读写 `channel_rules` |
-| `permissions` | `getLevels`、`saveLevels`、`listPolicies`、`upsertPolicy`、`deletePolicy` | 读为 `observer`，写为 `owner` | `ctx.permissions`（可选） | 动态稀疏权重等级表维护、能力策略矩阵增删改（含环路检测） |
-| `channels` | `listBots`、`listChannels`、`updateRouting` | 读为 `observer`，写为 `owner` | `ctx.protocol`、`ctx.runtime`（可选） | 多平台 Bot 状态查询、频道 `channelRouting` 模式覆写 |
-| `agent` | `listSessions`、`getEvents`、`submitMessage`、`cancelTurn`、`listMemories`、`updateMemory` | 读为 `observer`，写为 `owner` | `ctx.agent`、`ctx.fusion`（可选） | 会话游标分页查询、事件回放、WebUI 发起测试对话、中止 Turn、四维记忆管理 |
-| `approvals` | `listPending`、`resolve` | 读为 `observer`，审批为 `owner` | `ctx.agent`（可选） | 待审工具列表与 CAS 跨端批准/拒绝 |
-| `explorer` | `tables`、`queryTable` | `observer` | **`ctx.db`（可选只读 `ctx.get('db', true)`）** | 只读分页浏览 11 张核心表及插件经 `registerExplorerTable()` 动态注册的白名单表（游标分页 + 严禁执行任意原始 SQL） |
+| `system` | `health`、`requestL2Restart`（2） | `health`: `observer`；`requestL2Restart`: `owner` | 无（纯控制面） | 完整模块健康快照、触发退出码 `51` 受控 L2 重启（能力清单走 `GET /api/manifest`） |
+| `diagnostics` | `logs`、`plugins`、`missingDeps`、`exportBundle`（4） | 前三项 `observer`；`exportBundle`: `owner` | 无（直读内核环形缓冲与 `ctx.loader`） | 内存环形日志增量查询、插件条目生命周期列表与统计、缺失依赖诊断、自动脱敏诊断包导出 |
+| `config` | `getMasked`、`getSchemas`、`validate`、`previewPatch`、`patch`、`rollback`、`revisions`（7） | 读/校验/预演为 `observer`，`patch`/`rollback` 为 `owner` | `ctx.config`（`revisions` 可选 `ctx.db`，离线回退 `data/backups/config/`） | 脱敏配置快照、Zod JSON Schema 导出、JSONC 语法与 Schema 校验、Dry-Run L0/L1/L2 影响预演、保注释原子提交与回滚 |
+| `secrets` | `listKeys`、`setKey`、`deleteKey`（3） | `listKeys`: `observer`；`setKey`/`deleteKey`: `owner` | `ctx.config` | `listKeys` 仅返回 `{ keys: string[] }`（无更新时间，**永不返回明文**）；支持原子覆盖写入与删除 `data/secrets.json` 键 |
+| `plugins` | `toggle`、`reload`、`retryFailed`（3） | 全部 `owner` | `ctx.loader` | 声明式条目启停、单子树 L1 重载、对 `FAILED` 条目触发重试恢复（列表查询走 `diagnostics/plugins`） |
+| `filters` | `listChannelRules`、`saveChannelRule`、`deleteChannelRule`、`dryRunPlugin`、`explain`、`validate`（6） | 查/Dry-Run/校验为 `observer`，保存/删除为 `owner` | `ctx.filters`（可选；`validate` 支持离线） | AST 与线性正则校验、单节点 Explain 高亮、插件静态+动态规则联合 Dry-Run、读写/删除 `channel_rules` |
+| `permissions` | `getLevels`、`saveLevels`、`listPolicies`、`upsertPolicy`、`deletePolicy`（5） | 读为 `observer`，写为 `owner` | `ctx.permissions`（可选） | 动态稀疏权重等级表维护、能力策略矩阵增删改（含环路检测） |
+| `channels` | `listBots`、`listChannels`、`updateRouting`、`getRoutingDiagnostics`（4） | 读与诊断为 `observer`，`updateRouting` 为 `owner` | `ctx.protocol`、`ctx.runtime`（可选） | 多平台 Bot 状态详情、频道列表、路由模式覆写及路由跳过原因码诊断流 |
+| `approvals` | `list`、`resolve`（2） | `list`: `observer`；`resolve`: `owner` | `ctx.agent`（可选） | 按状态/会话查询审批单（含 `justification` 审批理由）与原子 CAS 跨端批准/拒绝 |
+| `agent` | `listSessions`、`getThread`、`submitMessage`、`cancelTurn`、`cancelSession`、`listMemories`、`updateMemory`（7） | 读为 `observer`，写/取消为 `owner` | `ctx.agent`（可选；记忆读写软探测 `ctx.memory`） | 会话游标分页、会话元数据+事件回放（替代旧 `getEvents`）、WebUI 发起对话、按 Turn/Session 中止、四维长期记忆 CRUD |
+| `explorer` | `tables`、`queryTable`（2） | `observer` | **`ctx.db`（可选只读 `ctx.get('db', true)`）** | 只读分页浏览 **12 张核心表**及插件经 `registerExplorerTable()` 动态注册的白名单表（游标/偏移分页 + 严禁执行任意原始 SQL） |
+| `identity` | `listRebindFailures`、`retryRebindFailures`（2） | 全部 `owner` | `ctx.identity`（可选） | 查询 `identity_rebind_failures` 中未解决的身份合并重绑失败记录，并在在线实例上按目标 `listenerName` 定向重试 |
+| `mcpApps` | `list`、`issueSessionToken`、`verifySessionToken`（3） | 全部 `observer` | 无（控制面内置 `McpAppsRegistry`） | 列出已注册沙箱 MCP Apps（含 `bundleMode`）、签发及原子核销单应用短效一次性桥接令牌 `appSessionToken` |
 
 ### 4.4 WebSocket 增量协议帧契约
 
@@ -630,22 +692,27 @@ export type WsServerFrame =
 import { z } from 'zod'
 
 export const WebuiConfigSchema = z.object({
-  enabled: z.boolean().default(true).meta({ reloadTier: 'L2', title: '启用控制平面 WebUI' }),
-  host: z.string().default('127.0.0.1').meta({ reloadTier: 'L2', title: '监听地址' }),
-  port: z.number().int().min(1).max(65535).default(5140).meta({ reloadTier: 'L2', title: '监听端口' }),
-  basePath: z.string().default('/').meta({ reloadTier: 'L2', title: '反代子路径前缀' }),
+  enabled: z.boolean().default(true).meta({ reloadTier: 'L2' }),
+  host: z.string().min(1).default('127.0.0.1').meta({ reloadTier: 'L2' }),
+  port: z.number().int().min(1).max(65535).default(5140).meta({ reloadTier: 'L2' }),
+  basePath: z.string().min(1).default('/').meta({ reloadTier: 'L2' }),
   auth: z.object({
-    mode: z.enum(['password', 'token', 'hybrid']).default('hybrid').meta({ reloadTier: 'L0' }),
-    adminToken: z.string().optional().meta({ secret: true, reloadTier: 'L0' }),
+    mode: z.enum(['token', 'cookie', 'both']).default('token').meta({ reloadTier: 'L0' }),
+    adminToken: z.string().min(1).optional().meta({ secret: true, reloadTier: 'L0' }),
     sessionTtlMs: z.number().int().min(300_000).default(7 * 24 * 3600_000).meta({ reloadTier: 'L0' }),
     allowObserver: z.boolean().default(true).meta({ reloadTier: 'L0' }),
   }).prefault({}),
-  trustedProxies: z.array(z.string()).default([]).meta({ reloadTier: 'L0', title: '可信反向代理 CIDR' }),
-  allowedOrigins: z.array(z.string()).default([]).meta({ reloadTier: 'L0', title: '额外允许的跨域 Origin' }),
+  tls: z.object({
+    certPath: z.string().min(1).meta({ reloadTier: 'L2' }),
+    keyPath: z.string().min(1).meta({ reloadTier: 'L2' }),
+    caPath: z.string().min(1).optional().meta({ reloadTier: 'L2' }),
+  }).optional(),
+  trustedProxies: z.array(z.string()).default([]).meta({ reloadTier: 'L0' }),
+  allowedOrigins: z.array(z.string()).default([]).meta({ reloadTier: 'L0' }),
   maxUploadBytes: z.number().int().min(1024).default(20 * 1024 * 1024).meta({ reloadTier: 'L0' }),
   ws: z.object({
-    heartbeatMs: z.number().int().min(5_000).default(20_000).meta({ reloadTier: 'L0' }),
-    replayBufferSize: z.number().int().min(200).max(20_000).default(2000).meta({ reloadTier: 'L0' }),
+    heartbeatMs: z.number().int().min(5_000).default(20_000).meta({ reloadTier: 'L2' }),
+    replayBufferSize: z.number().int().min(200).max(20_000).default(2000).meta({ reloadTier: 'L2' }),
     maxBufferedBytes: z.number().int().min(65_536).default(4 * 1024 * 1024).meta({ reloadTier: 'L0' }),
     volatileMaxBufferedBytes: z.number().int().min(16_384).default(256 * 1024).meta({ reloadTier: 'L0' }),
   }).prefault({}),
@@ -677,7 +744,7 @@ export type WebuiConfig = z.infer<typeof WebuiConfigSchema>
 | 风险场景 | 防护机制与确定性行为 |
 |---|---|
 | **慢速浏览器标签页拖垮服务端内存（WS 背压）** | 每次向某客户端发送帧前检查 `socket.bufferedAmount`：超过 `maxBufferedBytes / 2`（默认 2MB）时优先丢弃该连接的低优先级 `log.tail` 帧；若超过 `maxBufferedBytes`（默认 4MB）仍持续积压，服务端以自定义关闭码 `4008 Slow Consumer` 断开该单个连接，客户端重连后自动通过 `baseline_required` 恢复，**绝不导致 Node 进程 OOM**。 |
-| **登录暴力破解** | `/api/auth/login` 按 `(remoteIp, username)` 维护内存滑动窗口限流（5 分钟内连续失败 5 次锁定 15 分钟，返回 `429 WEBUI_RATE_LIMITED`）；密码比对统一使用 `crypto.timingSafeEqual` 防时序侧信道攻击。 |
+| **登录暴力破解** | **仅 `POST /api/auth/login` 实现了失败计数限速**：按 `${remoteIp}::${username \| '__token__'}` 分桶，5 分钟滑动窗口内连续失败 5 次锁定 15 分钟（返回 `429 WEBUI_RATE_LIMITED`，`details: { retryAfterMs }`）；密码/令牌比对统一使用 `crypto.timingSafeEqual` 防时序侧信道攻击（常规 RPC 业务接口当前无通用频率限制器）。 |
 | **RPC 长耗时取消与超时** | 每个 HTTP RPC 均将 Web Standard `c.req.raw.signal` 与默认 30s 超时信号经 `AbortSignal.any(...)` 合成后传入 `rpcCtx.signal`；浏览器切换页面取消请求时，后端长查询立即中止释放资源。 |
 | **DB 热切瞬间并发访问 `explorer.*`** | `explorer` RPC 在执行前通过 `ctx.get('db', true)` 做严格模式探测；若 `ctx.db` 处于 `UNLOADING` / `LOADING` / `FAILED`，立刻返回 HTTP `503` 与 `KERNEL_SERVICE_UNAVAILABLE`（`retryable: true`），绝不触碰半初始化连接池。 |
 | **插件动态路由冲突与泄漏** | 插件调用 `ctx.webui.registerRoute('/api/ext/<pluginId>', subApp)` 时，宿主强制校验路径必须落在 `/api/ext/<pluginId>/*` 命名空间下（禁止劫持 `/api/auth/*`、`/api/rpc/*`、`/apps/*`），且挂载在调用方 `ctx.effect` 上，插件卸载自动摘除路由表项。 |
@@ -686,19 +753,28 @@ export type WebuiConfig = z.infer<typeof WebuiConfigSchema>
 
 ### 6.3 控制平面核心错误码映射
 
-与 [23 · 统一错误码体系](../../20-conventions/23-errors-logging-and-style.md) 对齐并补充控制平面细粒度错误码：
+与 [23 · 统一错误码体系](../../20-conventions/23-errors-logging-and-style.md) 及 `packages/webui/src/contracts/types.ts`（`WebuiErrorCode`）严格对齐：
 
 | 错误码 | HTTP 状态 | 可重试 | 说明与处理 |
 |---|---|---|---|
+| `WEBUI_RPC_INVALID_INPUT` | 400 | 否 | JSON 请求体非法或入参未通过方法 `spec.input.safeParse` 校验 |
 | `WEBUI_UNAUTHORIZED` | 401 | 否 | 未登录、Cookie 过期或 Bearer Token 无效；前端弹出登录对话框（保留当前后台路由，登录后无感续接） |
-| `WEBUI_FORBIDDEN` | 403 | 否 | 当前为 `observer` 角色，尝试调用需 `owner` 权限的写操作或审批操作 |
-| `WEBUI_ORIGIN_REJECTED` | 403 | 否 | 跨站请求或 WS 握手的 `Origin` / `Host` 未命中白名单，拦截 CSRF / CSWSH |
-| `WEBUI_PUBLIC_PATH_FORBIDDEN` | 403 | 否 | 插件调用 `registerPublicApp` 越出 `/overlay` 或 `/public/<pluginId>` 白名单，或试图劫持 `/api/*`、`/apps/*`、`/healthz`、`/readyz` |
-| `WEBUI_RPC_METHOD_NOT_FOUND` | 404 | 否 | 请求的 `:namespace/:method` 未注册或对应插件已卸载 |
-| `WEBUI_REPLAY_CURSOR_EXPIRED` | 410 | 否 | 请求的 `lastSeq` 超出环形缓冲窗口（WS 场景下以 `baseline_required` 帧静默自愈） |
-| `WEBUI_PAYLOAD_TOO_LARGE` | 413 | 否 | JSON RPC 请求体或二进制上传超过 `maxUploadBytes` 限额 |
-| `WEBUI_RATE_LIMITED` | 429 | 是 | 触发登录防爆破或高频写接口限流 |
-| `KERNEL_SERVICE_UNAVAILABLE` | 503 | 是 | 该 RPC 可选依赖的数据平面服务（如 `db` / `agent`）正离线或 L1 重载中 |
+| `WEBUI_FORBIDDEN` | 403 | 否 | 当前主体角色不足（例如 `observer` 尝试调用 `owner` 写操作，或在 `auth.mode = 'token'` 下尝试账密登录） |
+| `WEBUI_ORIGIN_REJECTED` | 403 | 否 | 请求或 WS 握手的 `Host` / `Origin` 未命中同源或 `allowedOrigins` 白名单，拦截 DNS Rebinding / CSRF / CSWSH |
+| `WEBUI_PUBLIC_PATH_FORBIDDEN` | 403 | 否 | 插件调用 `registerPublicApp` 越出 `/overlay` 或 `/public/<pluginId>` 白名单，或试图劫持保留路径 |
+| `WEBUI_ROUTE_PATH_FORBIDDEN` | 403 | 否 | 插件调用 `registerRoute` 越出 `/api/ext/<pluginId>` 命名空间，或 `webui.basePath` / `pluginId` 非法 |
+| `WEBUI_RPC_METHOD_NOT_FOUND` | 404 | 否 | 请求的 `:namespace/:method` 未注册、对应插件已卸载或 `/api/ext/*` 无匹配子路由 |
+| `WEBUI_NOT_FOUND` | 404 | 否 | 查询的目标业务资源不存在（如会话 ID、频道规则或策略记录不存在） |
+| `CONFIG_CONFLICT` | 409 | 否 | 并发修改配置时 `expectedRev` 落后于服务端当前修订号（乐观锁防静默覆盖） |
+| `APPROVAL_CONFLICT` | 409 | 否 | 审批单已被其他管理员/渠道处理、取消或超时（SQL CAS 冲突） |
+| `WEBUI_PAYLOAD_TOO_LARGE` | 413 | 否 | JSON RPC 请求体超过 `webui.maxUploadBytes`（或认证请求超过 `min(16 KiB, maxUploadBytes)`） |
+| `WEBUI_RATE_LIMITED` | 429 | 是 | `POST /api/auth/login` 触发 5 分钟 5 次失败防爆破锁定（锁定期 15 分钟） |
+| `WEBUI_RPC_INVALID_OUTPUT` | 500 | 否 | 服务端 Handler 返回值未通过 `spec.output.safeParse` 契约校验 |
+| `WEBUI_INTERNAL_ERROR` | 500 | 否 | 未预期的内部异常（对外仅返回通用脱敏消息，绝不泄漏内部路径或 SQL） |
+| `WEBUI_NOT_IMPLEMENTED` | 501 | 否 | 当前运行环境未接入对应可选扩展能力 |
+| `KERNEL_SERVICE_UNAVAILABLE` | 503 | 是 | 该 RPC 可选依赖的数据平面服务（如 `db` / `agent` / `filters` / `identity`）正离线或 L1 重载中 |
+
+> **说明**：WS 回放游标超出 2000 帧环形缓冲或 `serverEpoch` 变化时，**不返回 HTTP 410 错误**，而是在 `/api/ws` 连接内下发 `{ type: 'baseline_required', reason: 'cursor_expired' | 'epoch_changed', ... }` 帧静默同步最新基线。
 
 ---
 
@@ -706,14 +782,14 @@ export type WebuiConfig = z.infer<typeof WebuiConfigSchema>
 
 | 编号 | 验收场景 | 测试手段 | 预期通过标准 |
 |---|---|---|---|
-| **T-441-01** | **无数据库冷启动可用性** | 故意将 `database.url` 设为非法不可达地址启动系统 | P2 阶段 `ctx.webui` 正常监听端口；管理员可登录、调用 `diagnostics.logsTail` 与 `config.getSnapshot`；`explorer.tables` 返回 `503 KERNEL_SERVICE_UNAVAILABLE` 而非崩溃。 |
-| **T-441-02** | **修改 `database.url` 零断连压测** | 保持 3 个活跃 WS 客户端与登录态，通过 `config.applyPatch` 将 SQLite 路径切换到新库触发 L1 重载 | 全程 3 条 WS 连接 `close` 事件计数为 `0`；鉴权 Cookie 持续有效；WS 实时收到 `plugin.delta` 展示 `db` 卸载→重建→就绪全过程。 |
-| **T-441-03** | **Observer 只读角色 Fail-Closed 拦截** | 使用 `observer` 凭据遍历调用 `config.applyPatch`、`secrets.setKey`、`approvals.resolve`、`plugins.reloadEntry` | 100% 在网关中间件层被拒（HTTP `403 WEBUI_FORBIDDEN`），业务 Handler 执行计数严格为 `0`；所有 `observer` 只读 RPC 正常返回 `200`。 |
+| **T-441-01** | **无数据库冷启动可用性** | 故意将 `database.url` 设为非法不可达地址启动系统 | P2 阶段 `ctx.webui` 正常监听端口；管理员可登录、调用 `diagnostics/logs` 与 `config/getMasked`；`explorer/tables` 返回 `503 KERNEL_SERVICE_UNAVAILABLE` 而非崩溃。 |
+| **T-441-02** | **修改 `database.url` 零断连压测** | 保持 3 个活跃 WS 客户端与登录态，通过 `config/patch` 将 SQLite 路径切换到新库触发 L1 重载 | 全程 3 条 WS 连接 `close` 事件计数为 `0`；鉴权 Cookie 持续有效；WS 实时收到 `plugin.delta` 展示 `db` 卸载→重建→就绪全过程。 |
+| **T-441-03** | **Observer 只读角色 Fail-Closed 拦截** | 使用 `observer` 凭据遍历调用 `config/patch`、`secrets/setKey`、`approvals/resolve`、`plugins/reload` | 100% 在网关中间件层被拒（HTTP `403 WEBUI_FORBIDDEN`），业务 Handler 执行计数严格为 `0`；所有 `observer` 只读 RPC 正常返回 `200`。 |
 | **T-441-04** | **WS 断线 `lastSeq` 补洞与窗口溢出自愈** | 客户端记录 `seq=100` 后人为断开连接，期间服务端广播 15 帧后重连；再测试断线期间广播 2500 帧（超出 2000 窗口）后重连 | 前者精确补回 `101..115` + `replay_end` 且零重复；后者下发 `baseline_required` 携带新 `baseline`，不触发前端整页刷新。 |
-| **T-441-05** | **CSWSH 与 DNS Rebinding 阻断** | 使用合法管理员 Cookie，但伪造 `Origin: https://evil.example` 发起 `/api/ws` 升级与 `POST /api/rpc/config/applyPatch` | 两类请求均被立即拦截返回 `403 WEBUI_ORIGIN_REJECTED`，WS 握手未建立。 |
-| **T-441-06** | **全出口密钥自动掩码** | 在 `data/secrets.json` 写入测试密钥 `sk-test-998877`，调用 `config.getSnapshot` 并故意制造一条含该密钥字符串的错误日志 | RPC 响应仅见 `{ masked: true, display: '***' }`；日志流与异常详情中 `sk-test-998877` 出现次数为 `0`。 |
+| **T-441-05** | **CSWSH 与 DNS Rebinding 阻断** | 使用合法管理员 Cookie，但伪造 `Origin: https://evil.example` 发起 `/api/ws` 升级与 `POST /api/rpc/config/patch` | 两类请求均被立即拦截返回 `403 WEBUI_ORIGIN_REJECTED`，WS 握手未建立。 |
+| **T-441-06** | **全出口密钥自动掩码** | 在 `data/secrets.json` 写入测试密钥 `sk-test-998877`，调用 `config/getMasked` 并故意制造一条含该密钥字符串的错误日志 | RPC 响应仅见 `{ masked: true, source: 'secret', ref: '...', value: '***' }`；日志流与异常详情中 `sk-test-998877` 出现次数为 `0`。 |
 | **T-441-07** | **慢消费端 WS 背压隔离** | 构造一个停止读取 socket 缓冲区的恶意客户端，同时向系统灌入高频日志流 | 仅该慢连接在达到 `maxBufferedBytes` 后被以 `4008` 切断，其余正常客户端延迟不受影响，服务端 RSS 内存稳定有界。 |
-| **T-441-08** | **依赖红线与无通配符静态门禁** | 运行 `pnpm check`（`scripts/check-arch.mjs`） | `packages/webui/package.json` 无 `@elysia-ai/database` 依赖，`src/` 内 0 处 `inject` 含 `'db'`、0 处 `ctx.on('...*')`、0 处 `enum`/装饰器。 |
+| **T-441-08** | **依赖红线与无通配符静态门禁** | 运行 `pnpm run check`（`scripts/check-deps.mjs`） | `packages/webui/package.json` 无 `@elysia-ai/database` 依赖，`src/` 内 0 处 `inject` 含 `'db'`、0 处 `ctx.on('...*')`、0 处 `enum`/装饰器。 |
 | **T-441-09** | **`registerPublicApp` 路由白名单与 Cookie 剥离** | ① 尝试注册 `/api/rpc`、`/apps/x`、`/healthz`；② 合法注册 `/overlay`（含附属只读 WS）并携带管理员 `elysia_session` Cookie 访问；③ 卸载插件 | ① 非法路径 100% 抛出 `WEBUI_PUBLIC_PATH_FORBIDDEN`；② 子应用内读取不到管理员 `principal` 与 `elysia_session` 上下文，独立只读令牌校验生效；③ 卸载后 `/overlay/*` 返回 `404` 且既有只读 WS 立即被服务端关闭。 |
 | **T-441-10** | **`broadcastVolatile` 零 `seq` 污染与 Drop-Oldest 背压** | 连接 2 个 WS 客户端（A 订阅 `audio.levels`、B 未订阅），以 30Hz 连续广播 3000 帧易失电平，期间对 A 模拟写缓冲拥塞 | 全局 `currentSeq` 增量严格为 `0`、`EventSeqRingBuffer` 历史 `delta` 帧零丢失；B 收到 `0` 帧 `volatile`；A 触发 Drop-Oldest 仅收到最新帧且控制面 `delta` 推送无断连、无阻塞。 |
 
@@ -741,7 +817,7 @@ export type WebuiConfig = z.infer<typeof WebuiConfigSchema>
   - **后果**：Cordis v4 事件总线不支持通配符，该监听器会静默失效、永远收不到任何事件。必须显式订阅权威事件白名单。
 - **误区 3：“WebSocket 只要检查了 Cookie 就够安全了，不用查 `Origin`。”**
   - **后果**：浏览器跨站发起 WebSocket 连接时默认会携带目标站点的 Cookie（且 WS 不受常规 CORS 预检限制），不校验 `Origin` 会导致严重 **CSWSH** 漏洞——管理员访问任意恶意网页就可能被隔空审批高危工具或篡改配置！
-- **误区 4：“在 `config.getSnapshot` 里加个参数 `revealSecrets: true` 方便用户在界面点‘小眼睛’看明文密码。”**
+- **误区 4：“在 `config/getMasked` 里加个参数 `revealSecrets: true` 方便用户在界面点‘小眼睛’看明文密码。”**
   - **后果**：违反 [22 · 配置与密钥管理](../../20-conventions/22-config-and-secrets.md) 的密钥单向写入红线。一旦浏览器短时无人看管或出现 XSS，全部 Bot Token 与 LLM API Key 将被一网打尽。前端只允许覆盖写入新值，永不提供明文回显。
 
 ---

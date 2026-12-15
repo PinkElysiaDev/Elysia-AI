@@ -1,17 +1,17 @@
 # 数据库表结构全量 DDL（Database Schema）
 
-> **一句话定位**：`ctx.db` 中的 **11 张核心表**（共 21 条核心索引）是 Elysia-AI 结构化业务状态与 Agent 事件溯源的**唯一事实来源（Single Source of Truth）**，通过 Kysely 统一承载，默认运行在零运维的 SQLite（WAL 模式），并原生兼容 PostgreSQL 16+。四维长期记忆表已拆分至官方通用插件仓 `Elysia-Plugins`（`@elysia-ai/plugin-memory`：`memory__entries`、`memory__extraction_cursors`），按插件迁移隔离管理。
+> **一句话定位**：`ctx.db` 中的 **12 张核心表**（共 25 条核心索引）是 Elysia-AI 结构化业务状态与 Agent 事件溯源的**唯一事实来源（Single Source of Truth）**，通过 Kysely 统一承载，默认运行在零运维的 SQLite（WAL 模式），并原生兼容 PostgreSQL 16+。四维长期记忆表已拆分至官方通用插件仓 `Elysia-Plugins`（`@elysia-ai/plugin-memory`：`memory__entries`、`memory__extraction_cursors`），按插件迁移隔离管理。
 
-## 1. 先用大白话讲明白：为什么拆成这 11 张核心表？
+## 1. 先用大白话讲明白：为什么拆成这 12 张核心表？
 
-你可以把这 11 张核心表想象成**一栋图书馆里的 11 个核心分类档案柜**：
+你可以把这 12 张核心表想象成**一栋图书馆里的 12 个核心分类档案柜**：
 
-- **“人”的柜子**（`users`、`identities`）：自然人与各平台账号分开放，一个真人可以同时绑定 QQ、Telegram、Discord 多个马甲，换号或解绑也不会丢掉这个人的权限与记忆。
+- **“人”的柜子**（`users`、`identities`、`identity_rebind_failures`）：自然人与各平台账号分开放，一个真人可以同时绑定 QQ、Telegram、Discord 多个马甲，换号或解绑也不会丢掉这个人的权限与记忆；跨平台身份合并后若某插件侧重绑监听器失败，则落入专属故障队列 `identity_rebind_failures` 供定向重试，绝不混入定时任务表。
 - **“群和规矩”的柜子**（`channels`、`channel_rules`、`permission_policies`、`config_revisions`）：群的路由模式、插件过滤器规则、两层动态权限、配置变更审计各自独立建账，改一条群规则不需要动整份配置文件，也不会牵连其他群。
-- **“闹钟”的柜子**（`scheduled_jobs`）：Cron 周期任务和一次性延迟提醒统一持久化，进程重启后不会忘事，也不会重复狂发。
+- **“闹钟”的柜子**（`scheduled_jobs`）：Cron 周期任务和一次性延迟提醒统一持久化，严格由 `ctx.scheduler` 独占写入，进程重启后不会忘事，也不会重复狂发。
 - **“对话剧本与审批”的柜子**（`agent_sessions`、`agent_events`、`agent_approvals`）：会话索引、不可变事件流、跨端人工审批挂起单拆开存放——会话头负责秒级检索，事件流只追加不改写，审批单支持群聊和 WebUI 双端并发抢答且不撞车。
 - **“馆藏目录变更册”的柜子**（`schema_migrations`）：记录每一次核心与插件表结构演进的版本号与校验和，防止代码和数据库版本对不上号。
-- **插件扩展档案柜（按需启用，双下划线物理隔离）**：例如四维长期记忆表 `memory__entries` / `memory__extraction_cursors`（`Elysia-Plugins/docs/61-plugin-memory.md`）、多通道 TTS `tts__channels`（`Elysia-Plugins/docs/65-plugin-tts.md`）与直播套件 10 张表（`Elysia-Vtuber/docs/60-vtuber-plugins/60-vtuber-suite-overview.md`），零污染核心 11 表。
+- **插件扩展档案柜（按需启用，双下划线物理隔离）**：例如四维长期记忆表 `memory__entries` / `memory__extraction_cursors`（`Elysia-Plugins/docs/61-plugin-memory.md`）、多通道 TTS `tts__channels`（`Elysia-Plugins/docs/65-plugin-tts.md`）与直播套件 10 张表（`Elysia-Vtuber/docs/60-vtuber-plugins/60-vtuber-suite-overview.md`），零污染核心 12 表。
 
 > **核心拆表原则**：什么数据由谁负责写，就进谁的柜子；高频检索的元数据与高频追加的大流水拆表；绝不把不同生命周期、不同写入频率的数据混塞在同一张“万能大表”里。
 >
@@ -28,14 +28,15 @@
 | 1 | `schema_migrations` | 迁移版本与校验和记录 | `@elysia-ai/database`（`ctx.db` 迁移引擎） | `ctx.webui`（健康检查）、CLI 诊断 | 仅迁移器写入，业务代码禁写 |
 | 2 | `users` | 自然人逻辑主体 | `@elysia-ai/runtime`（`ctx.identity`） | `ctx.permissions`、`ctx.agent`、`ctx.webui` | 经 `ctx.identity` 接口更新或发事件联动 |
 | 3 | `identities` | 跨平台账号绑定映射 | `@elysia-ai/runtime`（`ctx.identity`） | `ctx.runtime` 消息管线、`ctx.webui` | 经 `ctx.identity` 绑定/解绑 API |
-| 4 | `channels` | 频道/群元信息与路由覆写 | `@elysia-ai/runtime`（`ctx.runtime`） | `ctx.filters`、`ctx.agent`、`ctx.webui` | 经 `ctx.runtime` 频道管理接口更新路由与标签 |
-| 5 | `channel_rules` | 动态过滤器与插件开关规则 | `@elysia-ai/runtime`（`ctx.filters`） | `ctx.runtime` 消息管线、`ctx.webui` | 经 `ctx.filters` 写入并自动刷新 AST 缓存 |
-| 6 | `permission_policies` | 统一能力权限策略表 | `@elysia-ai/runtime`（`ctx.permissions`） | `ctx.commands`、`ctx.agent`、`ctx.webui` | 经 `ctx.permissions` 增删策略并失效缓存 |
-| 7 | `scheduled_jobs` | Cron 与一次性延迟任务 | `@elysia-ai/runtime`（`ctx.scheduler`） | 注册任务的插件、`ctx.webui` | 经 `ctx.scheduler` 注册/取消/触发 |
-| 8 | `agent_sessions` | Agent 会话元数据与路由索引 | `@elysia-ai/agent`（`ctx.agent`） | `ctx.fusion`（`@elysia-ai/bot-agent`）、`ctx.webui` | 经 `ctx.agent` 会话服务创建/归档/更新 |
-| 9 | `agent_events` | Agent 事件溯源核心流水 | `@elysia-ai/agent`（`ctx.agent` 事件追加器） | `ctx.fusion`（回放/投影）、`ctx.webui` | 严格 append-only，仅由 Turn 执行器追加 |
-| 10 | `agent_approvals` | 跨端异步人工审批挂起表 | `@elysia-ai/agent`（`ctx.agent` 审批协调器） | `ctx.fusion`（群聊审批卡片）、`ctx.webui` | 群聊/WebUI 均调用 `ctx.agent.resolveApproval()` |
-| 11 | `config_revisions` | 配置变更审计与回滚历史 | `@elysia-ai/database` 审计桥接器（监听配置协调事件） | `ctx.webui`（DB 在线时读历史，离线自动降级） | 监听 `config/reconciled` 异步落账，不反向阻塞 WebUI |
+| 4 | `identity_rebind_failures` | 身份合并重绑失败持久队列 | `@elysia-ai/runtime`（`ctx.identity`） | `ctx.webui`（诊断 RPC）、CLI `identity rebind-failures` | 仅 `ctx.identity` 落盘与按 `listener_name` 定向重试，与 `scheduled_jobs` 严格解耦 |
+| 5 | `channels` | 频道/群元信息与路由覆写 | `@elysia-ai/runtime`（`ctx.runtime`） | `ctx.filters`、`ctx.agent`、`ctx.webui` | 经 `ctx.runtime` 频道管理接口更新路由与标签 |
+| 6 | `channel_rules` | 动态过滤器与插件开关规则 | `@elysia-ai/runtime`（`ctx.filters`） | `ctx.runtime` 消息管线、`ctx.webui` | 经 `ctx.filters` 写入并自动刷新 AST 缓存 |
+| 7 | `permission_policies` | 统一能力权限策略表 | `@elysia-ai/runtime`（`ctx.permissions`） | `ctx.commands`、`ctx.agent`、`ctx.webui` | 经 `ctx.permissions` 增删策略或调用 `rebindUserPolicies()` 并失效缓存 |
+| 8 | `scheduled_jobs` | Cron 与一次性延迟任务 | `@elysia-ai/runtime`（`ctx.scheduler`，严格独占） | 注册任务的插件、`ctx.webui` | 经 `ctx.scheduler` 注册/取消/触发，严禁他模块借表存非调度状态 |
+| 9 | `agent_sessions` | Agent 会话元数据与路由索引 | `@elysia-ai/agent`（`ctx.agent`） | `ctx.fusion`（`@elysia-ai/bot-agent`）、`ctx.webui` | 经 `ctx.agent` 会话服务创建/归档/更新 |
+| 10 | `agent_events` | Agent 事件溯源核心流水 | `@elysia-ai/agent`（`ctx.agent` 事件追加器） | `ctx.fusion`（回放/投影）、`ctx.webui` | 严格 append-only，仅由 Turn 执行器追加 |
+| 11 | `agent_approvals` | 跨端异步人工审批挂起表 | `@elysia-ai/agent`（`ctx.agent` 审批协调器） | `ctx.fusion`（群聊审批卡片）、`ctx.webui` | 群聊/WebUI 均调用 `ctx.agent.resolveApproval()` |
+| 12 | `config_revisions` | 配置变更审计与回滚历史 | `@elysia-ai/database` 审计桥接器（监听配置协调事件） | `ctx.webui`（DB 在线时读历史，离线自动降级） | 监听 `config/reconciled` 异步落账，不反向阻塞 WebUI |
 
 > **长期记忆表归属**：四维长期记忆表 `memory__entries` 与提炼游标表 `memory__extraction_cursors` 由 `Elysia-Plugins` 中的 `@elysia-ai/plugin-memory`（`ctx.memory`）通过 `plugin:memory` 迁移独立拥有（详见 `Elysia-Plugins/docs/61-plugin-memory.md`），核心库不保留闲置空表。
 
@@ -49,7 +50,7 @@
 
 ## 3. 全局 ER 关系图
 
-下图展示 11 张核心表之间的实体关系。其中**实线（`||--o{`）**代表同一写入域内的强物理外键关联，**虚线（`||..o{`）**代表跨写入域的逻辑引用（有意不加物理外键级联删除，以遵守单一写入属主原则并支持 `users` 软删除与异步归档）。
+下图展示 12 张核心表之间的实体关系。其中**实线（`||--o{`）**代表同一写入域内的强物理外键关联，**虚线（`||..o{`）**代表跨写入域的逻辑引用（有意不加物理外键级联删除，以遵守单一写入属主原则并支持 `users` 软删除与异步归档）。
 
 ```mermaid
 erDiagram
@@ -80,6 +81,22 @@ erDiagram
         text username
         text avatar_url
         integer bound_at
+        integer updated_at
+    }
+
+    identity_rebind_failures {
+        text id PK
+        text listener_name
+        text from_platform
+        text to_platform
+        text merged_pairs_json
+        text pairs_fingerprint
+        text status
+        integer retry_count
+        text last_error
+        integer created_at
+        integer updated_at
+        integer resolved_at
     }
 
     channels {
@@ -92,6 +109,7 @@ erDiagram
         text routing_mode
         text primary_bot_id
         integer flags
+        integer created_at
         integer updated_at
     }
 
@@ -103,6 +121,7 @@ erDiagram
         integer enabled
         text filter_json
         text updated_by
+        integer created_at
         integer updated_at
     }
 
@@ -117,6 +136,7 @@ erDiagram
         integer priority
         text reason
         integer created_at
+        integer updated_at
     }
 
     scheduled_jobs {
@@ -162,7 +182,6 @@ erDiagram
         text step_id
         text type
         text surface
-        integer ignorable
         text payload_json
         integer created_at
     }
@@ -175,6 +194,7 @@ erDiagram
         text tool_name
         text normalized_args_json
         text risk_level
+        text justification
         text requested_by_user_id
         text status
         text resolved_by_user_id
@@ -221,6 +241,8 @@ Elysia-AI 的业务查询全部通过 **Kysely** 构建。为了让一套查询�
 | **位标志（`flags`）** | `INTEGER` | `BIGINT` | 仅使用低 31 位安全整数位（`0` ~ `30` 位），防止 JS 位运算符号位溢出，**强制使用 SQL 原子位运算更新**（见第 7.2 节）。 |
 | **浮点置信度** | `REAL` | `DOUBLE PRECISION` | 供插件扩展表（如 `memory__entries.confidence`，`0.0` ~ `1.0`）附 `CHECK` 约束使用。 |
 
+> **统一跨方言类型助手**：`@elysia-ai/database` 对外导出 `getDialectColumnTypes(dialect)`（底层映射表 `DIALECT_COLUMN_TYPES`，包含 `bigInt`、`intBool`、`json`、`float64`、`identityPrimaryKey`、`jsonDefaultSuffix`）与 `formatJsonColumnDefault(dialect, jsonLiteral)`，由核心迁移 `0001_init_core.ts` 与全部官方/第三方插件迁移共同复用，确保 SQLite 与 PostgreSQL 16+ 建表类型零漂移。
+
 ### Kysely 数据库类型定义规范（严格遵循 Node 24 + `erasableSyntaxOnly: true`）
 
 > 编码红线提醒：严禁使用 TypeScript `enum`、`const enum`、装饰器或构造函数参数属性。所有枚举域一律使用 `as const` 对象 + 联合类型定义（详见 [错误、日志与编码规范](../20-conventions/23-errors-logging-and-style.md)）。
@@ -241,29 +263,36 @@ export const ChannelRoutingMode = {
 export type ChannelRoutingMode =
   (typeof ChannelRoutingMode)[keyof typeof ChannelRoutingMode];
 
+export const IdentityRebindFailureStatus = {
+  PENDING: 'pending',
+  RESOLVED: 'resolved',
+} as const;
+export type IdentityRebindFailureStatus =
+  (typeof IdentityRebindFailureStatus)[keyof typeof IdentityRebindFailureStatus];
+
 export const ApprovalStatus = {
-  Pending: 'pending',
-  Approved: 'approved',
-  Rejected: 'rejected',
-  Expired: 'expired',
-  Cancelled: 'cancelled',
+  PENDING: 'pending',
+  APPROVED: 'approved',
+  REJECTED: 'rejected',
+  EXPIRED: 'expired',
+  CANCELLED: 'cancelled',
 } as const;
 export type ApprovalStatus =
   (typeof ApprovalStatus)[keyof typeof ApprovalStatus];
 
 export const MemoryNamespaceType = {
-  Global: 'global',
-  Guild: 'guild',
-  Channel: 'channel',
-  User: 'user',
+  GLOBAL: 'global',
+  GUILD: 'guild',
+  CHANNEL: 'channel',
+  USER: 'user',
 } as const;
 export type MemoryNamespaceType =
   (typeof MemoryNamespaceType)[keyof typeof MemoryNamespaceType];
 
 export const EventSurface = {
-  Append: 'append',
-  Replace: 'replace',
-  Ephemeral: 'ephemeral',
+  APPEND: 'append',
+  REPLACE: 'replace',
+  EPHEMERAL: 'ephemeral',
 } as const;
 export type EventSurface = (typeof EventSurface)[keyof typeof EventSurface];
 
@@ -278,8 +307,9 @@ export interface AgentApprovalsTable {
   tool_name: string;
   normalized_args_json: string;
   risk_level: 'low' | 'medium' | 'high' | 'critical';
+  justification: string | null;
   requested_by_user_id: string | null;
-  status: ApprovalStatus;
+  status: Generated<ApprovalStatus>;
   resolved_by_user_id: string | null;
   resolution_json: string | null;
   expires_at: TimestampMs;
@@ -290,7 +320,7 @@ export interface AgentApprovalsTable {
 export interface ConfigRevisionsTable {
   rev: Generated<number>;
   actor: string;
-  summary: string;
+  summary: Generated<string>;
   patch_json: string;
   snapshot_hash: string;
   created_at: ColumnType<TimestampMs, TimestampMs, never>;
@@ -299,7 +329,7 @@ export interface ConfigRevisionsTable {
 
 ---
 
-## 5. 全部 11 张核心表全量 DDL 与字段语义
+## 5. 全部 12 张核心表全量 DDL 与字段语义
 
 以下所有 DDL 均以 **SQLite 3.45+ 可直接执行语句**为基准，每张表紧跟 **PostgreSQL 16+ 方言差异注解**、字段业务语义说明及针对真实查询路径设计的索引。
 
@@ -328,7 +358,7 @@ CREATE INDEX idx_schema_migrations_applied
 
 | 字段 | 语义与约束 |
 |---|---|
-| `scope` | 迁移命名空间。核心 11 张表固定为 `'core'`；官方及第三方插件建表迁移固定为 `'plugin:<plugin_short_name>'`，彼此完全隔离。 |
+| `scope` | 迁移命名空间。核心 12 张表固定为 `'core'`；官方及第三方插件建表迁移固定为 `'plugin:<plugin_short_name>'`，彼此完全隔离。 |
 | `version` | 严格递增的迁移编号前缀，如 `'0001_init_core'`。 |
 | `checksum` | 64 位小写 SHA-256 摘要。若启动时发现已跑脚本被事后篡改，迁移引擎直接拒绝启动。 |
 | `applied_at` / `execution_ms` | 迁移完成时刻与耗时，用于排错与审计。 |
@@ -386,6 +416,7 @@ CREATE TABLE identities (
   username     TEXT    NOT NULL DEFAULT '',     -- 平台侧最近同步的用户名/昵称快照
   avatar_url   TEXT,                            -- 平台侧头像 URL 快照
   bound_at     INTEGER NOT NULL,                -- 绑定时间戳（UTC ms）
+  updated_at   INTEGER NOT NULL DEFAULT 0,      -- 最近更新/改绑时间戳（UTC ms）
   PRIMARY KEY (platform, platform_uid)
 );
 
@@ -394,17 +425,59 @@ CREATE INDEX idx_identities_user_id
   ON identities (user_id, platform);
 ```
 
-> **PostgreSQL 差异**：`bound_at` 改为 `BIGINT`。
+> **PostgreSQL 差异**：`bound_at`、`updated_at` 改为 `BIGINT`。
 
 | 字段 | 语义与约束 |
 |---|---|
 | `(platform, platform_uid)` | 复合主键（自带唯一索引）。消息管线每收到一条消息都会以此键查表（热路径走 LRU 缓存 + 主键直查），保证同一平台账号在任意时刻只能归属一个 `users.id`。 |
 | `user_id` | 外键指向 `users(id)`，`ON DELETE RESTRICT` 防止绕过业务逻辑直接物理删用户导致孤儿绑定。解绑或注销用户时**物理删除**本表记录（详见第 7.1 节）。 |
 | `username` / `avatar_url` | 平台侧展示信息快照，供 WebUI 展示与排错；入站消息发现变化时可低频异步刷新。 |
+| `updated_at` | 记录最近一次资料同步或账号归属重绑的 UTC 毫秒时间戳。 |
 
 ---
 
-### 5.4 `channels` — 频道/群元信息与路由策略覆写
+### 5.4 `identity_rebind_failures` — 身份合并重绑失败持久队列
+
+**职责与属主**：当 `ctx.identity` 完成跨平台用户合并并广播 `identity/users-merged` 后，若有某个命名下游监听器（`listener_name`，如 `permissions`、`plugin-memory`、直播插件等）执行失败，错误上下文原子落入本表，供运维经 CLI（`elysia identity rebind-failures --retry`）或 WebUI RPC（`identity/retryRebindFailures`）按目标 `listener_name` 定向重试，同时维持 `scheduled_jobs` 严格由 `ctx.scheduler` 单一写入的边界。唯一写入属主：`@elysia-ai/runtime`（`ctx.identity`）。
+
+```sql
+CREATE TABLE identity_rebind_failures (
+  id                TEXT    NOT NULL PRIMARY KEY, -- UUIDv7
+  listener_name     TEXT    NOT NULL,             -- 失败的具名监听器标识（定向重试匹配键）
+  from_platform     TEXT    NOT NULL,             -- 发起绑定的来源平台
+  to_platform       TEXT    NOT NULL,             -- 目标平台
+  merged_pairs_json TEXT    NOT NULL,             -- [{ fromUserId, toUserId, platformUid }] JSON 数组
+  pairs_fingerprint TEXT    NOT NULL,             -- 规范化排序后的 merged_pairs SHA-256 指纹（幂等去重）
+  status            TEXT    NOT NULL DEFAULT 'pending'
+                    CHECK (status IN ('pending', 'resolved')),
+  retry_count       INTEGER NOT NULL DEFAULT 0 CHECK (retry_count >= 0),
+  last_error        TEXT    NOT NULL DEFAULT '',  -- 最近一次失败摘要（含监听器缺失等原因）
+  created_at        INTEGER NOT NULL,
+  updated_at        INTEGER NOT NULL,
+  resolved_at       INTEGER                       -- 重试成功收敛时间（UTC ms）；pending 时为 NULL
+);
+
+-- 同一具名监听器针对同一组合并用户对只保留一条 pending 记录（幂等防重）
+CREATE UNIQUE INDEX idx_identity_rebind_pending_unique
+  ON identity_rebind_failures (listener_name, pairs_fingerprint)
+  WHERE status = 'pending';
+
+-- WebUI 诊断面板与 CLI 列表按状态和时间倒序检索
+CREATE INDEX idx_identity_rebind_status_updated
+  ON identity_rebind_failures (status, updated_at DESC);
+```
+
+> **PostgreSQL 差异**：`merged_pairs_json` 改为 `JSONB`；`created_at`、`updated_at`、`resolved_at` 改为 `BIGINT`。
+
+| 字段 | 语义与约束 |
+|---|---|
+| `listener_name` | 具名监听器标识。重试时**只派发给与该字段精确匹配的监听器**，不会误触其他已成功监听器；若目标监听器当前未注册（例如离线 CLI 环境下插件未加载），采用 Fail-Closed 策略保留 `pending` 并提示通过在线实例 WebUI 重试。 |
+| `pairs_fingerprint` | 对 `merged_pairs_json` 归一化排序后计算的稳定指纹，配合部分唯一索引 `idx_identity_rebind_pending_unique` 确保重复失败时原地累加 `retry_count` 而非堆积脏行。 |
+| `status` & `resolved_at` | `pending`（待重试）或 `resolved`（目标监听器重试成功后标记解决并写入 `resolved_at`）。 |
+
+---
+
+### 5.5 `channels` — 频道/群元信息与路由策略覆写
 
 **职责与属主**：记录 Bot 见过的群聊、频道、私聊会话元信息，以及群级语言与多 Bot 路由模式覆写（根治 Koishi 痛点 3：`assignee` 粗暴排他）。唯一写入属主：`@elysia-ai/runtime`（`ctx.runtime` / 频道路由服务）。
 
@@ -421,6 +494,7 @@ CREATE TABLE channels (
                  CHECK (routing_mode IN ('inherit', 'shared', 'mention-only', 'primary-bot', 'exclusive-auto', 'disabled')),
   primary_bot_id TEXT,                          -- 当 routing_mode IN ('primary-bot', 'exclusive-auto') 时生效的主响应 Bot ID
   flags          INTEGER NOT NULL DEFAULT 0,    -- 频道位掩码（如允许自发消息回环、开启群旁听等）
+  created_at     INTEGER NOT NULL DEFAULT 0,    -- 频道首次建档时间（UTC ms）
   updated_at     INTEGER NOT NULL,
   PRIMARY KEY (platform, channel_id)
 );
@@ -434,9 +508,13 @@ CREATE INDEX idx_channels_guild
 CREATE INDEX idx_channels_primary_bot
   ON channels (primary_bot_id)
   WHERE primary_bot_id IS NOT NULL;
+
+-- 按路由模式筛选并按更新时间倒序分页（WebUI 频道路由管理视图）
+CREATE INDEX idx_channels_routing_updated
+  ON channels (routing_mode, updated_at DESC);
 ```
 
-> **PostgreSQL 差异**：`flags`、`updated_at` 改为 `BIGINT`。
+> **PostgreSQL 差异**：`flags`、`created_at`、`updated_at` 改为 `BIGINT`。
 
 | 字段 | 语义与约束 |
 |---|---|
@@ -446,7 +524,7 @@ CREATE INDEX idx_channels_primary_bot
 
 ---
 
-### 5.5 `channel_rules` — 动态过滤器与插件开关规则
+### 5.6 `channel_rules` — 动态过滤器与插件开关规则
 
 **职责与属主**：承载独立的 Filter AST 规则与按作用域生效的插件启停配置，彻底打破 Koishi 过滤器超过 30 条失效的限制（痛点 6），支持任意数量规则的数据库持久化与内存编译缓存。唯一写入属主：`@elysia-ai/runtime`（`ctx.filters`）。
 
@@ -460,29 +538,22 @@ CREATE TABLE channel_rules (
   enabled     INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
   filter_json TEXT    NOT NULL DEFAULT '{"op":"and","children":[]}', -- 标准化 FilterNode / FilterAst JSON
   updated_by  TEXT    NOT NULL DEFAULT 'system',-- 操作者（user_id / 'webui:admin' / 'system'）
+  created_at  INTEGER NOT NULL DEFAULT 0,       -- 规则首次创建时间（UTC ms）
   updated_at  INTEGER NOT NULL,
   UNIQUE (scope_type, scope_id, plugin_id)
 );
-
--- 按插件拉取所有生效规则以构建内存 Filter AST 缓存
-CREATE INDEX idx_channel_rules_plugin_enabled
-  ON channel_rules (plugin_id, enabled);
-
--- 按作用域快速检索某群/某平台下的所有插件开关（WebUI 群配置抽屉）
-CREATE INDEX idx_channel_rules_scope
-  ON channel_rules (scope_type, scope_id);
 ```
 
-> **PostgreSQL 差异**：`enabled` 改为 `SMALLINT`，`filter_json` 改为 `JSONB`，`updated_at` 改为 `BIGINT`。
+> **PostgreSQL 差异**：`enabled` 改为 `SMALLINT`，`filter_json` 改为 `JSONB`，`created_at`、`updated_at` 改为 `BIGINT`。
 
 | 字段 | 语义与约束 |
 |---|---|
-| `(scope_type, scope_id, plugin_id)` | 联合唯一约束，确保同一作用域下对同一插件仅有一份权威规则记录。规则生效按 `channel > guild > platform > global` 明确优先级层叠求值。 |
+| `(scope_type, scope_id, plugin_id)` | 联合唯一约束，确保同一作用域下对同一插件仅有一份权威规则记录，并直接覆盖 `(scope_type, scope_id)` 前缀查询（已移除冗余二级索引 `idx_channel_rules_scope` 与 `idx_channel_rules_plugin_enabled`）。`ctx.filters` 写入采用原子 `INSERT ... ON CONFLICT (scope_type, scope_id, plugin_id) DO UPDATE ... RETURNING id`，消除竞态覆盖；规则生效按 `channel > guild > platform > global` 明确优先级层叠求值。 |
 | `filter_json` | 结构化布尔逻辑树（`and / or / not` 任意嵌套，无 30 条数量上限），写入前由 Zod 校验结构与最大深度，读入内存后预编译为无反射求值器。 |
 
 ---
 
-### 5.6 `permission_policies` — 统一能力权限策略表
+### 5.7 `permission_policies` — 统一能力权限策略表
 
 **职责与属主**：与 `users.level` 共同组成“两层动态权限体系”——粗粒度靠 `users.level` 快速兜底，细粒度（某个用户/等级在某个群对某个指令或 Agent 工具的显式 `allow` / `deny`）全部落在此表。唯一写入属主：`@elysia-ai/runtime`（`ctx.permissions`）。
 
@@ -495,11 +566,12 @@ CREATE TABLE permission_policies (
   scope_type   TEXT    NOT NULL
                CHECK (scope_type IN ('global', 'platform', 'guild', 'channel')),
   scope_id     TEXT    NOT NULL,                -- global 时为 '*'
-  capability   TEXT    NOT NULL,                -- 能力标识，如 'cmd:ban' / 'tool:shell.exec' / 'agent:chat'
+  capability   TEXT    NOT NULL,                -- 冒号命名空间能力位，如 'runtime:identity.bind' / 'scheduler:reminder.create' / 'agent:turn.cancel' / 'tool:<name>'
   effect       TEXT    NOT NULL CHECK (effect IN ('allow', 'deny')),
   priority     INTEGER NOT NULL DEFAULT 100,    -- 同效果多条命中时高 priority 作为解释与溯源基准（显式 deny 永远一票否决压过 allow）
   reason       TEXT    NOT NULL DEFAULT '',     -- 策略备注，供审计与 WebUI 展示
-  created_at   INTEGER NOT NULL
+  created_at   INTEGER NOT NULL,
+  updated_at   INTEGER NOT NULL DEFAULT 0       -- 策略更新时间（含身份合并 rebindUserPolicies 改绑时间，UTC ms）
 );
 
 -- 权限判定热路径：按主体与作用域加载策略并按优先级排序
@@ -511,18 +583,19 @@ CREATE INDEX idx_perm_capability_priority
   ON permission_policies (capability, priority DESC);
 ```
 
-> **PostgreSQL 差异**：`created_at` 改为 `BIGINT`。
+> **PostgreSQL 差异**：`created_at`、`updated_at` 改为 `BIGINT`。
 
 | 字段 | 语义与约束 |
 |---|---|
-| `capability` | 统一能力标识（使用清晰命名空间前缀如 `cmd:<name>`、`tool:<name>`、`agent:<action>`、`webui:<section>`），同时服务于 Bot 指令鉴权与 Agent 五闸工具管道鉴权。 |
+| `capability` | 统一能力标识（使用冒号命名空间 `<domain>:<action>` / `tool:<name>`，如 `runtime:identity.bind`、`scheduler:reminder.create`、`agent:turn.cancel`、`tool:shell.exec`），同时服务于 Bot 指令鉴权与 Agent 五闸工具管道鉴权。 |
 | `effect` & `priority` | 策略裁决严格对齐 `423` 安全铁律：**显式 `deny` 永远压过 `allow`（一票否决，无视 `priority` 大小）**；同效果多条策略命中时，按 `priority` 降序取最高优先级作为裁决解释与溯源基准；无任何显式策略命中时，回落到第一层 `users.level` 门槛判定。 |
+| `updated_at` | 记录最近一次修改时间（如跨平台用户合并时 `ctx.permissions.rebindUserPolicies()` 将原用户策略原子改绑至目标用户）。 |
 
 ---
 
-### 5.7 `scheduled_jobs` — Cron 与一次性延迟定时任务
+### 5.8 `scheduled_jobs` — Cron 与一次性延迟定时任务
 
-**职责与属主**：统一承载插件注册的周期性 Cron 任务与用户/Agent 创建的一次性延迟提醒任务，支持时区感知、失败重试与重启恢复。唯一写入属主：`@elysia-ai/runtime`（`ctx.scheduler`）。
+**职责与属主**：统一承载插件注册的周期性 Cron 任务与用户/Agent 创建的一次性延迟提醒任务，支持时区感知、租约恢复、失败重试与重启恢复。唯一写入属主：**严格仅归属 `@elysia-ai/runtime`（`ctx.scheduler`）**（身份重绑失败记录已独立落盘于 `identity_rebind_failures`，绝不借用本表）。
 
 ```sql
 CREATE TABLE scheduled_jobs (
@@ -558,13 +631,18 @@ CREATE INDEX idx_scheduled_jobs_due
 -- 插件卸载/热重载时快速定位该插件注册的全部任务
 CREATE INDEX idx_scheduled_jobs_plugin
   ON scheduled_jobs (plugin_id, status);
+
+-- 崩溃恢复与僵尸租约回收索引：快速扫描长时间卡在 running 状态的任务
+CREATE INDEX idx_scheduled_jobs_running_lease
+  ON scheduled_jobs (updated_at ASC)
+  WHERE status = 'running';
 ```
 
 > **PostgreSQL 差异**：`run_at`、`next_run_at`、`last_run_at`、`created_at`、`updated_at` 改为 `BIGINT`；`target_json`、`payload_json` 改为 `JSONB`。
 
 ---
 
-### 5.8 `agent_sessions` — Agent 会话元数据与路由索引
+### 5.9 `agent_sessions` — Agent 会话元数据与路由索引
 
 **职责与属主**：存储每一个 Agent 对话（包括主群聊/私聊会话、话题线程会话以及派生子代理会话）的路由定位、当前模型、状态、最新事件序号与累计 Token 用量。唯一写入属主：`@elysia-ai/agent`（`ctx.agent`）。
 
@@ -604,6 +682,10 @@ CREATE INDEX idx_agent_sessions_parent
 -- 启动恢复时扫描异常残留的 running / waiting_approval 会话
 CREATE INDEX idx_agent_sessions_status_updated
   ON agent_sessions (status, updated_at DESC);
+
+-- WebUI 按平台过滤并按最近活跃时间倒序分页检索会话
+CREATE INDEX idx_agent_sessions_platform_updated
+  ON agent_sessions (platform, updated_at DESC);
 ```
 
 > **PostgreSQL 差异**：`last_seq`、`created_at`、`updated_at` 改为 `BIGINT`；`token_usage_json` 改为 `JSONB`。
@@ -616,7 +698,7 @@ CREATE INDEX idx_agent_sessions_status_updated
 
 ---
 
-### 5.9 `agent_events` — Agent 事件溯源核心表（Append-Only）
+### 5.10 `agent_events` — Agent 事件溯源核心表（Append-Only）
 
 **职责与属主**：Elysia-AI Agent 内核的心脏——以严格追加（Append-Only）的关系表作为主存储，记录每一轮（Turn）与每一步（Step）的用户输入、模型思考/输出、工具调用与结果、上下文压缩锚点、审批事件与错误恢复轨迹。唯一写入属主：`@elysia-ai/agent`（`ctx.agent` 事件追加器）。
 
@@ -629,7 +711,6 @@ CREATE TABLE agent_events (
   type         TEXT    NOT NULL,                  -- 强类型事件名，如 'user.message' / 'assistant.message' / 'tool.call' / 'tool.result' / 'compaction.applied'
   surface      TEXT    NOT NULL DEFAULT 'append'
                CHECK (surface IN ('append', 'replace', 'ephemeral')),
-  ignorable    INTEGER NOT NULL DEFAULT 0 CHECK (ignorable IN (0, 1)), -- 1=回放构建 LLM 上下文时忽略（仅审计/UI 可见）
   payload_json TEXT    NOT NULL,                  -- 事件强类型 JSON 载荷（超大输出仅存 spill 定位符）
   created_at   INTEGER NOT NULL,
   PRIMARY KEY (session_id, seq)
@@ -643,19 +724,22 @@ CREATE INDEX idx_agent_events_turn
 CREATE INDEX idx_agent_events_replace_anchor
   ON agent_events (session_id, surface, seq DESC)
   WHERE surface = 'replace';
+
+-- 按事件类型快速检索（如扫描 inbox.enqueued/inbox.dequeued、compaction.applied、skill.loaded）
+CREATE INDEX idx_agent_events_session_type
+  ON agent_events (session_id, type, seq ASC);
 ```
 
-> **PostgreSQL 差异**：`seq`、`created_at` 改为 `BIGINT`；`ignorable` 改为 `SMALLINT`；`payload_json` 改为 `JSONB`。
+> **PostgreSQL 差异**：`seq`、`created_at` 改为 `BIGINT`；`payload_json` 改为 `JSONB`。
 
 | 字段 | 语义与约束 |
 |---|---|
 | `(session_id, seq)` | 复合主键。WebUI 断线重连或 `StreamHub` 增量拉取时，直接执行 `WHERE session_id = ? AND seq > ? ORDER BY seq ASC LIMIT ?`，命中主键范围扫描，零额外回表成本。 |
-| `surface` | 投影语义：`append`（标准追加事件）、`replace`（上下文压缩遮蔽事件，替代其声明范围之前的旧消息供 LLM 回放，但绝不删除旧行）、`ephemeral`（仅用于 UI 瞬态提示或观测，不参与模型上下文拼接）。 |
-| `ignorable` | `1` 表示该事件仅供人类审计或排错（如系统告警、重试日志），模型上下文重建器自动跳过。 |
+| `surface` | 投影语义的唯一控制位（已移除早期冗余的 `ignorable` 布尔列）：`append`（标准追加事件，参与模型上下文拼接）、`replace`（上下文压缩遮蔽事件，替代其声明范围之前的旧消息供 LLM 回放，但绝不删除旧行）、`ephemeral`（仅供审计、观测、瞬态重试记录如 `assistant.attempt` / `skill.loaded` / `inbox.*` 使用，投影器 `deriveMessages` 统一跳过）。 |
 
 ---
 
-### 5.10 `agent_approvals` — 跨端异步人工审批挂起表
+### 5.11 `agent_approvals` — 跨端异步人工审批挂起表
 
 **职责与属主**：当五闸工具管道判定某次工具调用需要人工批准时，在此表落下一张持久化的审批挂起单。用户无论是在**聊天群里点击/回复批准**，还是在 **WebUI 审批中心点击同意/拒绝**，都通过同一张表做原子裁决，进程重启也不会丢失审批状态。唯一写入属主：`@elysia-ai/agent`（`ctx.agent` 审批协调器）。
 
@@ -669,6 +753,7 @@ CREATE TABLE agent_approvals (
   normalized_args_json TEXT    NOT NULL,             -- 归一化并脱敏后的入参 JSON（同时供审批预览与执行核验）
   risk_level           TEXT    NOT NULL
                        CHECK (risk_level IN ('low', 'medium', 'high', 'critical')),
+  justification        TEXT,                         -- 审批理由/风险说明（可空；供审批卡片与 WebUI 展示）
   requested_by_user_id TEXT,                         -- 触发该轮对话的用户 ID（逻辑引用 users.id）
   status               TEXT    NOT NULL DEFAULT 'pending'
                        CHECK (status IN ('pending', 'approved', 'rejected', 'expired', 'cancelled')),
@@ -687,13 +772,18 @@ CREATE INDEX idx_agent_approvals_status_expires
 -- 按会话查询历史审批记录
 CREATE INDEX idx_agent_approvals_session
   ON agent_approvals (session_id, created_at DESC);
+
+-- 按会话秒查挂起中的待审批单（聊天内审批卡片与会话恢复热路径）
+CREATE INDEX idx_agent_approvals_session_pending
+  ON agent_approvals (session_id, created_at DESC)
+  WHERE status = 'pending';
 ```
 
 > **PostgreSQL 差异**：`normalized_args_json`、`resolution_json` 改为 `JSONB`；`expires_at`、`created_at`、`resolved_at` 改为 `BIGINT`。
 
 ---
 
-### 5.11 `config_revisions` — 配置变更审计日志与一键回滚历史
+### 5.12 `config_revisions` — 配置变更审计日志与一键回滚历史
 
 **职责与属主**：每次通过 WebUI、CLI 或 API 修改 `elysia.config.json` 并热协调成功后，记录一条严格单调递增的脱敏审计日志，支持按版本号比对差异和一键回滚。唯一写入属主：`@elysia-ai/database` 配置审计桥接器。
 
@@ -701,20 +791,16 @@ CREATE INDEX idx_agent_approvals_session
 
 ```sql
 CREATE TABLE config_revisions (
-  rev           INTEGER NOT NULL PRIMARY KEY,        -- 严格单调递增版本号（1, 2, 3...）
+  rev           INTEGER NOT NULL PRIMARY KEY,        -- 严格单调递增版本号（1, 2, 3...，直接覆盖倒序分页）
   actor         TEXT    NOT NULL,                    -- 操作来源，如 'webui:admin' / 'cli:local' / 'agent:ops'
   summary       TEXT    NOT NULL DEFAULT '',         -- 变更摘要，如 '启用 plugin-rss 并更新群 123 路由'
   patch_json    TEXT    NOT NULL,                    -- RFC 6902 JSON Patch 数组（密钥字段一律脱敏，绝不存明文）
   snapshot_hash TEXT    NOT NULL,                    -- 变更后 elysia.config.json 规范化文本的 SHA-256
   created_at    INTEGER NOT NULL
 );
-
--- 按时间倒序分页浏览配置变更时间线
-CREATE INDEX idx_config_revisions_created
-  ON config_revisions (created_at DESC);
 ```
 
-> **PostgreSQL 差异**：`rev`、`created_at` 改为 `BIGINT`；`patch_json` 改为 `JSONB`。
+> **PostgreSQL 差异**：`rev`、`created_at` 改为 `BIGINT`；`patch_json` 改为 `JSONB`。已移除不再需要的 `idx_config_revisions_created` 死索引，配置时间线直接按主键 `rev DESC` 分页。
 >
 > **安全红线**：`patch_json` 与 `snapshot_hash` 仅覆盖非敏感配置 `elysia.config.json`；任何密钥（存放在 `data/secrets.json`）永远不会进入本表。若数据库短暂离线，配置写入本身仍可正常完成并保留本地备份文件（详见 [四分存储模型、迁移与一致性策略](./31-storage-and-migrations.md)）。
 
@@ -722,25 +808,36 @@ CREATE INDEX idx_config_revisions_created
 
 ## 6. 真实查询场景与复合索引速查表
 
-索引不是越多越好（每个多余索引都会拖慢 SQLite 写入），下表汇总所有核心索引与它们服务的**真实热路径查询**：
+索引不是越多越好（每个多余索引都会拖慢 SQLite 写入），下表汇总全部 **25 条显式核心索引**（不含各表自带 `PRIMARY KEY` / `UNIQUE` 约束索引）及关键主键热路径：
 
 | 表名 | 索引名 | 索引列 | 服务的真实查询场景 |
 |---|---|---|---|
-| `identities` | `PRIMARY KEY` | `(platform, platform_uid)` | 每条入站消息解析平台账号 → `users.id` |
-| `identities` | `idx_identities_user_id` | `(user_id, platform)` | 查自然人名下全部已绑定平台账号、注销用户时批量清理 |
+| `schema_migrations` | `idx_schema_migrations_applied` | `(scope, applied_at DESC)` | 启动时按 Scope 检索最近迁移历史与校验 |
 | `users` | `idx_users_active_level` | `(level DESC, updated_at DESC) WHERE deleted_at IS NULL` | WebUI 活跃用户列表按等级筛选分页 |
-| `channels` | `PRIMARY KEY` | `(platform, channel_id)` | 入站消息路由模式与语言查询 |
+| `users` | `idx_users_deleted_at` | `(deleted_at) WHERE deleted_at IS NOT NULL` | 已软删用户审计与保留期清理 |
+| `identities` | `idx_identities_user_id` | `(user_id, platform)` | 查自然人名下全部已绑定平台账号、注销/合并用户时批量处理 |
+| `identity_rebind_failures` | `idx_identity_rebind_pending_unique` | `UNIQUE (listener_name, pairs_fingerprint) WHERE status = 'pending'` | 同一监听器相同合并对幂等防重 |
+| `identity_rebind_failures` | `idx_identity_rebind_status_updated` | `(status, updated_at DESC)` | WebUI `identity/listRebindFailures` 与 CLI 待重试列表 |
+| `channels` | `idx_channels_guild` | `(platform, guild_id) WHERE guild_id IS NOT NULL` | 按群组/服务器列出下属全部子频道 |
 | `channels` | `idx_channels_primary_bot` | `(primary_bot_id) WHERE primary_bot_id IS NOT NULL` | 某 Bot 离线/下架时查找其认领的主频道 |
-| `channel_rules` | `UNIQUE` | `(scope_type, scope_id, plugin_id)` | 精确读写某群/某平台对某插件的过滤规则 |
-| `channel_rules` | `idx_channel_rules_plugin_enabled` | `(plugin_id, enabled)` | 插件启动/热更时一次性加载全量启用规则编译 AST |
+| `channels` | `idx_channels_routing_updated` | `(routing_mode, updated_at DESC)` | 按路由模式筛选并按更新时间倒序分页 |
+| `channel_rules` | `UNIQUE`（表级约束） | `(scope_type, scope_id, plugin_id)` | 精确读写某群/某平台对某插件的过滤规则与原子 `ON CONFLICT DO UPDATE` |
 | `permission_policies` | `idx_perm_subject_scope` | `(subject_type, subject_id, scope_type, scope_id, priority DESC)` | 指令/工具权限判定加载候选策略 |
-| `scheduled_jobs` | `idx_scheduled_jobs_due` | `(status, next_run_at ASC) WHERE status = 'active' AND next_run_at IS NOT NULL` | 调度器每秒心跳拉取到期任务 |
+| `permission_policies` | `idx_perm_capability_priority` | `(capability, priority DESC)` | 按能力位反查所有关联授权/拒绝策略 |
+| `scheduled_jobs` | `idx_scheduled_jobs_due` | `(status, next_run_at ASC) WHERE status = 'active' AND next_run_at IS NOT NULL` | 调度器心跳拉取到期任务 |
+| `scheduled_jobs` | `idx_scheduled_jobs_plugin` | `(plugin_id, status)` | 插件卸载/热重载时定位该插件全部任务 |
+| `scheduled_jobs` | `idx_scheduled_jobs_running_lease` | `(updated_at ASC) WHERE status = 'running'` | 崩溃恢复与超时僵尸 `running` 任务租约回收 |
 | `agent_sessions` | `idx_agent_sessions_conv_updated` | `(conversation_key, updated_at DESC)` | 群聊/私聊新消息进来秒找当前活跃会话 |
-| `agent_events` | `PRIMARY KEY` | `(session_id, seq)` | 断点续订（`seq > last_seen_seq`）、分页回放、导出 `.jsonl` |
+| `agent_sessions` | `idx_agent_sessions_owner` | `(owner_user_id, updated_at DESC) WHERE owner_user_id IS NOT NULL` | 按用户查看历史会话 |
+| `agent_sessions` | `idx_agent_sessions_parent` | `(parent_session_id) WHERE parent_session_id IS NOT NULL` | 查找主会话派生的子代理会话 |
+| `agent_sessions` | `idx_agent_sessions_status_updated` | `(status, updated_at DESC)` | 启动恢复扫描 `running` / `waiting_approval` 会话 |
+| `agent_sessions` | `idx_agent_sessions_platform_updated` | `(platform, updated_at DESC)` | WebUI 按平台筛选并倒序分页会话列表 |
 | `agent_events` | `idx_agent_events_turn` | `(session_id, turn_id, seq ASC)` | 单轮执行链回放与失败恢复 |
 | `agent_events` | `idx_agent_events_replace_anchor` | `(session_id, surface, seq DESC) WHERE surface = 'replace'` | 毫秒级找到最近一次上下文压缩点，无需扫描十万条老事件 |
+| `agent_events` | `idx_agent_events_session_type` | `(session_id, type, seq ASC)` | 按事件类型精确扫描（如 `inbox.*`、`skill.loaded`、`compaction.applied`） |
 | `agent_approvals` | `idx_agent_approvals_status_expires` | `(status, expires_at ASC)` | 定时扫描超时审批单、WebUI 列出全部 `pending` 审批 |
-| `config_revisions` | `idx_config_revisions_created` | `(created_at DESC)` | WebUI 配置审计时间线倒序分页 |
+| `agent_approvals` | `idx_agent_approvals_session` | `(session_id, created_at DESC)` | 按会话查看历史审批记录 |
+| `agent_approvals` | `idx_agent_approvals_session_pending` | `(session_id, created_at DESC) WHERE status = 'pending'` | 秒查单会话挂起中的待审批单 |
 
 ---
 
@@ -853,7 +950,7 @@ export async function disableChannelFlag(
 `agent_events` 奉行**绝对 Append-Only**：正常运行期**只有 `INSERT`，没有 `UPDATE` 和 `DELETE`**。
 当会话上下文触发三级压缩时：
 - 内核将压缩后的摘要作为一条新事件追加写入 `agent_events`，设置 `type = 'compaction.applied'`、`surface = 'replace'`，并在 `payload_json` 中注明 `replacesThroughSeq`（被摘要替代的历史事件截止序号）与摘要内容。
-- 下一次构建模型请求上下文时，投影器先利用 `idx_agent_events_replace_anchor` 找到该会话最大 `seq` 的 `surface = 'replace'` 记录，从该记录起向后拼接 `surface = 'append' AND ignorable = 0` 的事件即可——**O(新事件数) 极速回放，同时 100% 保留压缩前的全部原始对话供审计与人工排查**。
+- 下一次构建模型请求上下文时，投影器先利用 `idx_agent_events_replace_anchor` 找到该会话最大 `seq` 的 `surface = 'replace'` 记录，从该记录起向后拼接 `surface = 'append'` 的事件（自动跳过 `surface = 'ephemeral'` 观测/重试事件）即可——**O(新事件数) 极速回放，同时 100% 保留压缩前的全部原始对话供审计与人工排查**。
 
 #### 按会话无损导出 `.jsonl` 归档格式
 
@@ -861,8 +958,8 @@ export async function disableChannelFlag(
 
 ```jsonl
 {"_meta":true,"schemaVersion":1,"sessionId":"0196f8a2-7c10-7000-8000-000000000001","conversationKey":"onebot:bot1:group:123456","platform":"onebot","exportedAt":1765173600000,"lastSeq":42}
-{"seq":1,"turnId":"0196f8a2-7c12-7000-8000-000000000002","stepId":null,"type":"user.message","surface":"append","ignorable":0,"payload":{"text":"帮我看下今天的告警"},"createdAt":1765173500000}
-{"seq":2,"turnId":"0196f8a2-7c12-7000-8000-000000000002","stepId":"0196f8a2-7c14-7000-8000-000000000003","type":"tool.call","surface":"append","ignorable":0,"payload":{"toolCallId":"call_1","toolName":"alerts.list","args":{"limit":10}},"createdAt":1765173500420}
+{"seq":1,"turnId":"0196f8a2-7c12-7000-8000-000000000002","stepId":null,"type":"user.message","surface":"append","payload":{"text":"帮我看下今天的告警"},"createdAt":1765173500000}
+{"seq":2,"turnId":"0196f8a2-7c12-7000-8000-000000000002","stepId":"0196f8a2-7c14-7000-8000-000000000003","type":"tool.call","surface":"append","payload":{"toolCallId":"call_1","toolName":"alerts.list","args":{"limit":10}},"createdAt":1765173500420}
 ```
 
 - 导出过程按 `seq` 分批游标读取（例如每次 500 条），内存占用恒定，导完一个万级事件长会话也不涨堆内存。

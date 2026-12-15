@@ -38,7 +38,7 @@
 Elysia-AI 强制执行硬不变量 **`Model-visible means logged`**：
 1. **单向投影**：发给 `ctx.llm.stream()` 的全部对话历史（`messages`），**必须且只能**由纯函数 `deriveMessages(events)` 从 `agent_events` 表已提交事件投影生成，严禁任何绕过事件表的隐藏拼接；
 2. **写入前单遍校验与深冻结**：每条事件落盘前，执行单遍 Zod 结构校验、JSON 序列化检查（禁止 `undefined` 键、循环引用、`NaN`/`Infinity`、超长裸大对象），并对内存事件对象执行 `deepFreeze` 后再入库与广播 `agent/event-appended`；
-3. **跨版本 `ignorable` 兼容标记**：当新版本升级引入新的审计/观测事件类型，旧版本回放器或离线分析器遇到未知 `type` 时，若该行 `ignorable === 1`，安全跳过不报错；若 `ignorable === 0` 则显式告警提示版本过旧，确保数据前向兼容。
+3. **`surface` 唯一可见性判定与前向兼容**：`agent_events` 仅通过 `surface`（`'append' | 'replace' | 'ephemeral'`）区分模型可见性与审计事件（已移除冗余 `ignorable` 列）。当新版本引入新的审计/观测事件类型时统一标记 `surface = 'ephemeral'`，旧版本回放器或 `deriveMessages()` 会自动跳过；仅 `surface = 'append'` 与最新 `surface = 'replace'` 锚点进入模型上下文，保证数据前向兼容。
 4. **无损流式 `.jsonl` 归档导出**：按 `(session_id, seq)` 游标分批读取（每次 500 条，恒定低内存），流式写出首行 `_meta` 头 + 逐行合法 JSON 到 `data/exports/<yyyy-mm>/<session_id>.jsonl(.gz)`，支持离线 Eval 回放、审计与跨实例迁移。
 
 ```mermaid
@@ -47,7 +47,7 @@ flowchart TB
     APP -->|"2. 原子事务: INSERT agent_events\n+ UPDATE agent_sessions.last_seq"| DB[("agent_events\n(SQLite WAL / PG)")]
     APP -->|"3. emit agent/event-appended"| BUS["StreamHub / WebUI"]
 
-    DB -->|"4. 定位最新 surface='replace' 锚点\n+ 扫描后续 append & ignorable=0"| PROJ["纯函数 deriveMessages(events)"]
+    DB -->|"4. 定位最新 surface='replace' 锚点\n+ 扫描后续 surface='append' 行"| PROJ["纯函数 deriveMessages(events)"]
     PROJ -->|"唯一合法模型输入"| LLM["ctx.llm.stream()"]
 
     DB -.->|"按 seq 游标分批流式导出"| JSONL["data/exports/.../*.jsonl.gz"]
@@ -77,7 +77,7 @@ flowchart TB
 |---|---|---|---|---|
 | **L0（前置防爆）** | **输出预算与 Spill** | G5 `tools/post-execute` 落盘前 | 否 | 单次工具输出超过 `spillThresholdBytes`（默认 **16 KiB**）时，原文不可变落盘至 `data/spills/<yyyy-mm>/<spill_id>.txt`，`agent_events.payload_json` 仅存截断预览 + `{ id, relPath, byteSize, sha256 }` 定位符，模型可按需用分段读取工具按偏移量查阅。 |
 | **L1（微压缩）** | **`microcompact`** | 每次 `agent/pre-step` 投影前（无条件轻量运行） | **否（零 Token 开销）** | 仅在本次内存投影视图中，把早于最近 `keepRecentToolResults`（默认 `4`）步的大体积历史工具结果替换为紧凑占位符（`[已折叠历史工具输出：read_file, 12.4 KiB, spillId=...]`），**不改写数据库也不发新事件**。 |
-| **L2（自动摘要）** | **`autoCompact`** | `TokenMeter` 预测水位超过 `contextWindow * autoCompactRatio`（默认 `75%`） | 是 | 选取保留窗口之前的旧事件段（切分边界严格避开拆散 `tool.call` 与 `tool.result` 配对），调用摘要模型生成结构化工作状态摘要（目标、已确认事实、未完成事项、关键文件/ID），以 **`type = 'compaction.applied'`、`surface = 'replace'`、`ignorable = 0`** 追加落盘。原始历史行 **100% 保留**，下次 `deriveMessages` 从最新 `surface = 'replace'` 锚点起读。 |
+| **L2（自动摘要）** | **`autoCompact`** | `TokenMeter` 预测水位超过 `contextWindow * autoCompactRatio`（默认 `75%`） | 是 | 选取保留窗口之前的旧事件段（切分边界严格避开拆散 `tool.call` 与 `tool.result` 配对），调用摘要模型生成结构化工作状态摘要（目标、已确认事实、未完成事项、关键文件/ID），以 **`type = 'compaction.applied'`、`surface = 'replace'`** 追加落盘。原始历史行 **100% 保留**，下次 `deriveMessages` 从最新 `surface = 'replace'` 锚点起读。 |
 | **L3（事后自愈）** | **`reactiveCompact`** | 意外命中 `AGENT_LLM_CONTEXT_OVERFLOW` 错误 | 是 | 缩小保留尾部窗口（更激进折叠），强制执行一次压缩并重放；受 **`rapid-refill` 断路器**保护（单 Turn 最多 `2` 次，净释放比例低于 `15%` 立即停机报错）。 |
 
 > **切分边界铁律**：无论是 `autoCompact` 还是 `reactiveCompact`，计算 `replacesThroughSeq` 时必须向前或向后对齐到**完整的 Turn/Step 边界**，绝对禁止把一条 `tool.call` 留在压缩区而把它的 `tool.result` 留在活跃区（或反之）。
@@ -110,8 +110,8 @@ flowchart LR
 **跨平台互通与隐私防泄露铁律**：
 - **跨平台共享个人记忆**：`namespace_type = 'user'` 时，`namespace_id` 一律使用 `ctx.identity` 归并后的**跨平台内部 `users.id`**（而非某个平台的 QQ 号或 Telegram UID）。因此同一自然人在 Telegram 与飞书私聊 Bot 时，无缝共享同一份个人记忆！
 - **群聊零隐私泄露铁律**：
-  1. 记忆提取器（Extraction）在私聊会话中写入 `user:<uid>` 记忆时，若属于私密/个人生活/账号配置类（`category` 或元数据标记 `visibility = 'private'`），**绝不允许在任何群聊会话中被 Recall 召回**；
-  2. 默认配置下，群聊场景的 Recall 策略仅组合读取 `global` + `guild` + `channel`（并可选仅读取明确标记 `visibility = 'public'` 的用户公开称呼/语言习惯），彻底杜绝“把用户在私聊吐露的秘密当众说给 500 人大群听”的灾难性事故！
+  1. 记忆提取器（Extraction）在私聊会话中写入 `user:<uid>` 记忆时，`memory__entries` 直接通过一等结构化列 `visibility`（`'private' | 'public'`，默认 Fail-Closed `'private'`；已彻底移除早期正文前缀编解码 Hack）标识私密级别，任何 `visibility = 'private'` 的个人记忆**绝不允许在群聊会话中被 Recall 召回**；
+  2. 默认配置下，群聊场景的 Recall 策略仅组合读取 `global`（`GLOBAL_NAMESPACE_ID = '*'`）+ `guild` + `channel`（并可选仅读取明确标记 `visibility = 'public'` 的用户公开称呼/语言习惯），彻底杜绝“把用户在私聊吐露的秘密当众说给 500 人大群听”的灾难性事故！
 
 **记忆运转三件套（Recall → Extraction → Dream）**：
 1. **`Recall`（每轮检索注入）**：挂载于 `agent/pre-step` 瀑布。按当前会话作用域解析允许的命名空间集合，按 `confidence`、近度（`updated_at` / `last_recalled_at`）与关键词/标签相关性检索 Top-K 记忆（受 `recallTokenBudget` 预算约束，默认 1500 Token），格式化为受信任边界清晰标注的 `<memory-context>` 块注入系统提示，并异步刷新命中条目的 `last_recalled_at`。
@@ -156,8 +156,7 @@ export interface AgentEventRecord {
   readonly turnId: string
   readonly stepId: string | null
   readonly type: AgentEventType | string
-  readonly surface: EventSurface // 'append' | 'replace' | 'ephemeral'
-  readonly ignorable: 0 | 1
+  readonly surface: EventSurface // 'append' | 'replace' | 'ephemeral'（唯一可见性判定）
   readonly payload: Readonly<Record<string, unknown>>
   readonly createdAt: number
 }
@@ -271,32 +270,38 @@ export interface MemoryServiceApi {
    - `channel` → `namespace_id = '<platform>:<channelId>'`
    - `user` → `namespace_id = '<users.id>'`（UUIDv7，与 `users` 主键对齐）
 
-### 5.2 配置项 Schema
+### 5.2 配置项 Schema（核插件分离边界）
+
+> **重要归属边界**：核心根配置 `elysia.config.json#agent` 仅保留核心运行时直接消费的 Spill、Microcompact 与 Compaction 段（`agent.compaction` 统一收拢 `maxReactiveCompactsPerTurn` 与 `reactiveCompactMinReclaimRatio`）；长期记忆配置已从根 `agent.memory.*` 移除，归属官方 L6 插件 `@elysia-ai/plugin-memory` 的 `entries[i].config` 独立管理。
 
 ```ts
 import { z } from 'zod'
 
-export const SessionLogAndMemoryConfigSchema = z.object({
-  spillThresholdBytes: z.number().int().min(1024).max(1_048_576).default(16_384),
-  spillPreviewChars: z.number().int().min(200).max(8000).default(2000),
+/** 根配置 elysia.config.json#agent 中的会话日志与压缩段 */
+export const AgentSessionCompactionConfigSchema = z.object({
+  spillThresholdBytes: z.number().int().min(1024).max(1_048_576).default(16_384), // L2
+  spillPreviewChars: z.number().int().min(200).max(8000).default(2000),            // L2
   microcompact: z.object({
-    enabled: z.boolean().default(true),
-    keepRecentToolResults: z.number().int().min(1).max(32).default(4),
-    inlineCharLimit: z.number().int().min(256).max(16_384).default(2048),
+    enabled: z.boolean().default(true),                     // L0
+    keepRecentToolResults: z.number().int().min(1).max(32).default(4), // L0
+    inlineCharLimit: z.number().int().min(256).max(16_384).default(2048), // L0
   }).prefault({}),
   compaction: z.object({
-    autoCompactRatio: z.number().min(0.4).max(0.95).default(0.75),
-    keepTailTurns: z.number().int().min(1).max(20).default(4),
-    summaryModelId: z.string().optional(),
+    autoCompactRatio: z.number().min(0.4).max(0.95).default(0.75), // L0
+    keepTailTurns: z.number().int().min(0).max(20).default(4),     // L0
+    summaryModelId: z.string().optional(),                         // L0
+    maxReactiveCompactsPerTurn: z.number().int().min(0).max(5).default(2),       // L2
+    reactiveCompactMinReclaimRatio: z.number().min(0.05).max(0.9).default(0.15), // L2
   }).prefault({}),
-  memory: z.object({
-    enabled: z.boolean().default(true),
-    recallMaxItems: z.number().int().min(1).max(50).default(12),
-    recallTokenBudget: z.number().int().min(200).max(8000).default(1500),
-    extractionCoalesceMs: z.number().int().min(500).max(60_000).default(5000),
-    extractionModelId: z.string().optional(),
-    dreamTriggerCount: z.number().int().min(20).max(1000).default(100),
-  }).prefault({}),
+})
+
+/** L6 插件 @elysia-ai/plugin-memory 的条目配置（位于 entries[i].config，而非根 agent.memory） */
+export const MemoryPluginConfigSchema = z.object({
+  recallMaxItems: z.number().int().min(1).max(50).default(12),
+  recallTokenBudget: z.number().int().min(200).max(8000).default(1500),
+  extractionCoalesceMs: z.number().int().min(50).max(60_000).default(5000),
+  extractionModelId: z.string().optional(),
+  dreamTriggerCount: z.number().int().min(1).max(1000).default(100),
 })
 ```
 

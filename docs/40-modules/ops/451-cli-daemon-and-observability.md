@@ -24,7 +24,7 @@
 | **CLI 唯一入口与双进程守护** | `@elysia-ai/cli`（`apps/cli/`，二进制名 `elysia`） | 位于架构最顶层 L6，负责编排 `P0 → P4` 冷启动（`bootstrap.ts`）与轻量双进程守护（`supervisor.ts`）。**严禁任何 L0~L5 核心包或插件反向依赖 `@elysia-ai/cli`！** |
 | **开箱零代码模板** | `@elysia-ai/starter`（`Elysia-Plugins/apps/starter/`） | 仅依赖 `@elysia-ai/cli` 与官方插件仓基础插件，通过 `elysia init` 生成结构一致的部署目录。 |
 | **结构化日志与 OTel 桥** | `@elysia-ai/kernel`（`src/logging/pino-exporter.ts`、`src/logging/otel-bridge.ts`） | P0 阶段装配：Cordis `ctx.logger` → 密钥双保险脱敏 → Pino NDJSON + 1000 条内存环形缓冲 + 可选 `@opentelemetry/api` OTLP 导出。零数据库依赖。 |
-| **健康与指标 HTTP 端点** | `@elysia-ai/webui`（`routes/diagnostics.ts`） | 在 P2 阶段随控制平面单端口一并开放 `/healthz`、`/readyz` 与轻量指标端点，即使 P3 数据库宕机仍可正常应答探针。 |
+| **健康与就绪 HTTP 探针** | `@elysia-ai/webui`（`packages/webui/src/service.ts`） | 在 P2 阶段随控制平面单端口直接注册 `GET /healthz` 与 `GET /readyz`（无独立指标 HTTP 端点；`routes/diagnostics.ts` 仅承载 `system/*`、`diagnostics/*`、`identity/*` RPC），即使 P3 数据库宕机仍可正常应答探针。 |
 
 ### 2.2 为什么坚持“CLI 唯一应用入口原则”（师法 `dsh`）？
 
@@ -42,13 +42,16 @@ Elysia-AI 借鉴 `dsh` 的单一应用入口纪律：
 
 | 命令 | 典型用法 | 核心职责 | 备注 / 关键选项 |
 |---|---|---|---|
-| **`elysia init`** | `elysia init [dir]` | 交互式/静默初始化新部署目录 | 生成带中文注释的 `elysia.config.json`、`skills/`、`.gitignore`、`data/`，自动收紧密钥文件权限为 `0600` |
-| **`elysia start`** | `elysia start [--config path] [--safe-mode]` | 生产模式启动（默认拉起轻量 Supervisor → Worker） | `--safe-mode`：单个业务插件配置报错时仅标记该条 `FAILED` 而不阻断 P2 控制面启动；`--no-supervisor`：单进程直跑（仅适合外部调试器附加） |
-| **`elysia dev`** | `elysia dev [--config path]` | 开发模式启动，启用 **`DevWatcher`** 与彩色 `pino-pretty` | 监听 `elysia.config.json`、`skills/**/*.md` 及本地工作区插件构建产物变更：自动按 L0/L1 通知运行中 Worker 局部重载；若检测到核心底座或源码结构变更，通过 IPC 触发优雅 L2（退出码 `51`）拉起新 Worker，兼顾极速体验与零僵尸句柄 |
-| **`elysia web`** | `elysia web [open \| url \| auth-reset \| token-create]` | 控制平面快捷管理 | 打印/在默认浏览器打开 WebUI 地址；`auth-reset` 可在忘记管理员密码时本地离线重置 `data/webui-auth.json`；`token-create --role observer` 签发只读自动化令牌 |
-| **`elysia config`** | `elysia config validate \| diff \| rollback [backupFile]` | 配置全生命周期离线/在线治理 | `validate`：执行 JSONC + Zod + 密钥引用 + 严控明文校验，输出 `file:line:column` 与修复建议；`diff`：对比当前配置与最近备份；`rollback`：以原子 `.tmp + rename` 写回滚至 `data/backups/config/` 中的指定本地滚动备份（或最新备份） |
-| **`elysia doctor`** | `elysia doctor [--json] [--fix-perms]` | 一键全栈环境体检 | 逐项检查：① Node ≥ 24.9 运行时；② `elysia.config.json` JSONC/Schema/密钥引用；③ `data/secrets.json` 与 `data/webui-auth.json` POSIX `0600` 权限；④ `webui.port` 端口占用；⑤ `database` 连通性与未执行迁移数；⑥ 磁盘可用空间、目标目录可写性（含只读父目录检测）与 `data/spills` 占用 |
-| **`elysia export-session`** | `elysia export-session <sessionId> [--out file.jsonl]` | 导出标准 `.jsonl` 会话档案 | 从 `agent_sessions` 与 `agent_events` 按 `seq` 顺序导出完整 Event-Sourced 轨迹（首行为会话头元信息，后续每行一条事件 JSON），**强制经过 Secret Redactor 二次脱敏**，用于离线评测、Bug 复现或跨实例迁移 |
+| **`elysia init`** | `elysia init [dir] [--force]` | 交互式/静默初始化新部署目录 | 生成带中文注释的 `elysia.config.json`、`skills/`、`.gitignore`、`data/`，自动收紧密钥文件权限为 `0600` |
+| **`elysia start`** | `elysia start [--config <path>] [--safe-mode] [--no-supervisor]` | 生产模式启动（默认拉起轻量 Supervisor → Worker） | `--safe-mode`：单个业务插件配置报错时仅标记该条 `FAILED` 而不阻断 P2 控制面启动；`--no-supervisor`：单进程直跑（适合外部调试器附加） |
+| **`elysia dev`** | `elysia dev [--config <path>] [--watch <dir>] [--no-supervisor]` | 开发模式启动，启用 **`DevWatcher`** 与彩色 `pino-pretty` | 监听 `elysia.config.json`、`skills/**/*.md` 及本地工作区插件构建产物变更：自动按 L0/L1 通知运行中 Worker 局部重载；核心底座变更通过 IPC 触发优雅 L2（退出码 `51`） |
+| **`elysia web`** | `elysia web [--config <path>] [--host <host>] [--port <port>] [--safe-mode] [--no-supervisor]`<br>`elysia web open [--no-open] \| url \| auth-reset \| token-create` | 启动/管理控制平面 | 直接启动 WebUI（支持 `--port 0`）；`open`/`url` 打开或打印地址；`auth-reset` 离线重置 `data/webui-auth.json`；`token-create --role observer` 签发 API 令牌 |
+| **`elysia config`** | `elysia config validate [path]`<br>`elysia config diff [--against <file> \| --latest-backup]`<br>`elysia config rollback [--to <file>] [--list] [--yes]`<br>`elysia config migrate [--dry-run \| --apply]` | 配置全生命周期离线/在线治理 | `validate` 输出精确 `file:line:column` 校验报告；`diff` 输出脱敏 RFC 6902 差异；`rollback` 通过 **`--to <file>`** 指定备份（不接受位置参数）并原子写回滚；`migrate` 检测 `schemaVersion` 并保注释预览/原子应用配置迁移 |
+| **`elysia secret`** | `elysia secret set <key> [value] [--from-env <VAR> \| --stdin]`<br>`elysia secret migrate [--dry-run \| --apply]` | 密钥库读写与明文迁移 | `set` 校验键名并以 `0600` 原子写入 `data/secrets.json`（永不回显明文）；`migrate` 扫描配置中明文敏感字段迁移至 `SecretStore` 并保注释替换为 `${secret:<key>}` |
+| **`elysia backup`** | `elysia backup [--output <dir>] [--include-secrets]` | 一致性时间戳热备 | 打包 `elysia.config.json` 与 SQLite `VACUUM INTO` 在线一致快照；默认排除 `data/secrets.json`（加 `--include-secrets` 显式包含） |
+| **`elysia doctor`** | `elysia doctor [--config <path>] [--json] [--fix-perms]` | 一键全栈环境体检 | 逐项检查 Node ≥ 24.9、`elysia.config.json` 与密钥引用、`0600` 文件权限、WebUI 端口占用、SQLite 完整性及 `identity_rebind_failures` 待处理积压 |
+| **`elysia identity`** | `elysia identity rebind-failures [--retry] [--id <id>] [--from <uid> --to <uid>] [--json]` | 身份合并重绑失败排查与重放 | 无 `--retry` 时只读直查 `identity_rebind_failures`（不启动 Agent/LLM）；离线 `--retry` 仅装配核心服务监听器（`permissions` / `agent`），**未加载的外部插件监听器按 Fail-Closed 策略跳过并保持 `pending`**，提示通过在线运行实例的 WebUI Owner RPC `identity/retryRebindFailures` 触发完整重放；支持 `--from <uid> --to <uid>` 直接幂等重放单对用户 |
+| **`elysia export-session`** | `elysia export-session <sessionId> [--out <path>] [--config <path>]` | 导出标准 `.jsonl` 会话档案 | 从 `agent_sessions` 与 `agent_events` 按 `seq` 游标流式导出（首行会话头 + 后续每行一条事件 JSON），**强制经过 Secret Redactor 二次脱敏**，支持 stdout 或原子落盘 |
 
 ### 3.2 轻量双进程守护协议（Supervisor ↔ Worker）
 
@@ -121,7 +124,7 @@ flowchart LR
 | 端点 | 探针定位 | 鉴权策略 | 状态码与语义 |
 |---|---|---|---|
 | **`GET /healthz`** | **存活探针（Liveness）** | 公开免鉴权（不暴露任何内部细节） | 控制平面事件循环正常且未进入 `shuttingDown` 返回 **`200 { "status": "ok" }`**；正在关机返回 **`503 { "status": "shutting_down" }`**。专供 Docker `HEALTHCHECK` 与 K8s `livenessProbe` 判断进程是否假死。 |
-| **`GET /readyz`** | **就绪与降级探针（Readiness）** | 未登录仅返回脱敏摘要 `{ status, degradedModulesCount }`；携带合法 `observer`/`owner` 凭据时返回逐模块详表 | 所有核心服务（`config`/`webui`/`db`/`protocol`/`runtime`/`agent`/`fusion`）均 `ACTIVE` 时返回 **`200 { "status": "ready", ... }`**；若仅非致命模块（如某插件或 `db` 正在 L1 重载）降级，默认返回 **`200 { "status": "degraded", ... }`**（避免 K8s 把还能救火的控制平面直接摘流杀掉）；若显式传参 `?strict=1` 则在任意核心服务离线时返回 **`503`**，供严格负载均衡流量摘除使用。 |
+| **`GET /readyz`** | **就绪与降级探针（Readiness）** | 未登录仅返回脱敏摘要 `{ status, degradedModulesCount }`；携带合法 `observer`/`owner` 凭据时返回完整健康快照 `{ status, serverEpoch, uptimeMs, services, fibers, degradedModulesCount }` | 全部核心与软探测服务健康且 `fibers.failed === 0` 时返回 **`200 { "status": "ok", ... }`**；若存在 `fibers.failed > 0` 或 `services.db !== 'active'`，状态为 **`"degraded"`**，非严格模式仍返回 **`200`**（避免 K8s 把还能救火的控制平面直接摘流杀掉）；显式传参 `?strict=true` 或 `?strict=1` 时 `degraded` 返回 **`503`**，`shutting_down` 恒返回 **`503`**。 |
 
 ---
 
@@ -228,21 +231,26 @@ export interface DoctorReport {
   readonly items: readonly DoctorCheckItem[]
 }
 
-export interface ReadyzResponse {
-  readonly status: 'ready' | 'degraded' | 'shutting_down'
-  readonly uptimeMs: number
-  readonly degradedModulesCount: number
-  /** 仅已鉴权请求返回详细模块状态，防止公网信息泄露 */
-  readonly modules?: Readonly<Record<string, 'active' | 'loading' | 'unavailable' | 'failed'>>
-  readonly metrics?: {
-    readonly eventLoopLagP95Ms: number
-    readonly activeWsClients: number
-    readonly activeAgentTurns: number
-    readonly rssMb: number
-  }
-}
+/** GET /readyz 响应结构（未登录返脱敏摘要，已鉴权 observer+ 返完整健康快照） */
+export type ReadyzResponse =
+  | {
+      readonly status: 'ok' | 'degraded' | 'shutting_down'
+      readonly degradedModulesCount: number
+    }
+  | {
+      readonly status: 'ok' | 'degraded' | 'shutting_down'
+      readonly serverEpoch: string
+      readonly uptimeMs: number
+      readonly services: Readonly<Record<string, 'active' | 'loading' | 'unavailable'>>
+      readonly fibers: {
+        readonly active: number
+        readonly pending: number
+        readonly failed: number
+      }
+      readonly degradedModulesCount: number
+    }
 
-/** elysia export-session 产出的单行 .jsonl 契约（严格对齐 30-database-schema.md:912-914，每行已过 Secret Redactor） */
+/** elysia export-session 产出的单行 .jsonl 契约（严格对齐 30-database-schema.md，每行已过 Secret Redactor） */
 export type SessionExportLine =
   | {
       readonly _meta: true
@@ -259,7 +267,6 @@ export type SessionExportLine =
       readonly stepId: string | null
       readonly type: string
       readonly surface: 'append' | 'replace' | 'ephemeral'
-      readonly ignorable: 0 | 1
       readonly payload: Readonly<Record<string, unknown>>
       readonly createdAt: number
     }
@@ -269,8 +276,8 @@ export type SessionExportLine =
 
 ```jsonl
 {"_meta":true,"schemaVersion":1,"sessionId":"0196f8a2-7c10-7000-8000-000000000001","conversationKey":"onebot:bot1:group:123456","platform":"onebot","exportedAt":1765173600000,"lastSeq":42}
-{"seq":1,"turnId":"0196f8a2-7c12-7000-8000-000000000002","stepId":null,"type":"user.message","surface":"append","ignorable":0,"payload":{"text":"帮我看下今天的告警"},"createdAt":1765173500000}
-{"seq":2,"turnId":"0196f8a2-7c12-7000-8000-000000000002","stepId":"0196f8a2-7c14-7000-8000-000000000003","type":"tool.call","surface":"append","ignorable":0,"payload":{"toolCallId":"call_1","toolName":"alerts.list","args":{"limit":10}},"createdAt":1765173500420}
+{"seq":1,"turnId":"0196f8a2-7c12-7000-8000-000000000002","stepId":null,"type":"user.message","surface":"append","payload":{"text":"帮我看下今天的告警"},"createdAt":1765173500000}
+{"seq":2,"turnId":"0196f8a2-7c12-7000-8000-000000000002","stepId":"0196f8a2-7c14-7000-8000-000000000003","type":"tool.call","surface":"append","payload":{"toolCallId":"call_1","toolName":"alerts.list","args":{"limit":10}},"createdAt":1765173500420}
 ```
 
 ---
@@ -279,7 +286,7 @@ export type SessionExportLine =
 
 ### 5.1 日志与可观测性配置段（挂载在 `elysia.config.json` 的 `runtime` 顶层段下）
 
-> **顶层键约束**：`ObservabilityConfigSchema` 挂载在 `elysia.config.json` 权威 7 顶层键之一的 **`runtime`** 段下（即 `runtime.log` 与 `runtime.otel`，严禁新增未登记的顶层键）。
+> **顶层键约束**：`ObservabilityConfigSchema` 挂载在 `elysia.config.json` 权威 8 顶层键之一的 **`runtime`** 段下（即 `runtime.log` 与 `runtime.otel`，严禁新增未登记的顶层键）。
 
 ```ts
 import { z } from 'zod'
@@ -288,19 +295,19 @@ import { z } from 'zod'
 export const ObservabilityConfigSchema = z.object({
   log: z.object({
     level: z.enum(['trace', 'debug', 'info', 'warn', 'error', 'fatal']).default('info').meta({ reloadTier: 'L0' }),
-    ringBufferSize: z.number().int().min(100).max(20_000).default(1000).meta({ reloadTier: 'L0' }),
+    ringBufferSize: z.number().int().min(100).max(20_000).default(1000).meta({ reloadTier: 'L2' }),
     file: z.object({
       enabled: z.boolean().default(true).meta({ reloadTier: 'L1' }),
-      dir: z.string().default('data/logs').meta({ reloadTier: 'L2' }),
-      maxFileSizeMb: z.number().int().min(5).max(500).default(50).meta({ reloadTier: 'L2' }),
-      maxDays: z.number().int().min(1).max(90).default(14).meta({ reloadTier: 'L2' }),
+      dir: z.string().min(1).optional().meta({ reloadTier: 'L1' }),
+      maxFileSizeMb: z.number().int().min(1).max(1024).default(50).meta({ reloadTier: 'L1' }),
+      maxDays: z.number().int().min(1).max(365).default(14).meta({ reloadTier: 'L1' }),
     }).prefault({}),
   }).prefault({}),
   otel: z.object({
-    enabled: z.boolean().default(false).meta({ reloadTier: 'L2' }),
-    serviceName: z.string().default('elysia-ai').meta({ reloadTier: 'L2' }),
-    otlpEndpoint: z.string().url().optional().meta({ reloadTier: 'L2' }),
-    headers: z.record(z.string(), z.string()).optional().meta({ secret: true, reloadTier: 'L2' }),
+    enabled: z.boolean().default(false).meta({ reloadTier: 'L1' }),
+    serviceName: z.string().min(1).default('elysia-ai').meta({ reloadTier: 'L1' }),
+    otlpEndpoint: z.string().url().optional().meta({ reloadTier: 'L1' }),
+    headers: z.record(z.string(), z.string().meta({ secret: true, reloadTier: 'L1' })).optional().meta({ reloadTier: 'L1' }),
   }).prefault({}),
 })
 ```
@@ -530,7 +537,7 @@ bot.example.com {
 - **误区 3：“Nginx 反代只配了 `proxy_pass`，忘了配 `Upgrade` / `Connection` 和 `proxy_read_timeout`。”**
   - **后果**：WebUI 静态页能打开，但 `/api/ws` 握手直接 400 失败，或者每 60 秒被 Nginx 强行掐断一次引发频繁重连。务必对照第 5.4 节补齐 WS 升级头、关闭缓冲并配置 `trustedProxies` 与 `allowedOrigins`。
 - **误区 4：“直接 `cp data/elysia.db backup.db` 在线冷拷 SQLite 文件做定时备份。”**
-  - **后果**：SQLite 在 WAL 模式下还有 `-wal` / `-shm` 伴生文件，写入中途裸拷贝极易产出损坏的半成品数据库。请使用 SQLite 在线备份命令（`VACUUM INTO` 或后续提供的 `elysia backup`）安全热备。
+  - **后果**：SQLite 在 WAL 模式下还有 `-wal` / `-shm` 伴生文件，写入中途裸拷贝极易产出损坏的半成品数据库。请使用 SQLite 在线备份命令（`VACUUM INTO` 或内置的 `elysia backup`）安全热备。
 
 ---
 

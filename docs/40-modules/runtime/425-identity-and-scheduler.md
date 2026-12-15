@@ -22,9 +22,9 @@
 |---|---|---|
 | **所属核心包** | `@elysia-ai/runtime`（`packages/runtime/src/identity/`，**L2**） | `@elysia-ai/runtime`（`packages/runtime/src/scheduler/`，**L2**） |
 | **提供服务键** | `ctx.identity` | `ctx.scheduler` |
-| **强依赖（`inject`）** | `['config', 'db'] as const` | `['config', 'db', 'runtime', 'commands', 'permissions'] as const` |
-| **数据库表所有权** | **唯一写入属主**：`users`、`identities` 两张表（频道档案 `channels` 由 `ctx.runtime` 独占写入，`ctx.identity` 绝不越权写表） | **唯一写入属主**：`scheduled_jobs` 表 |
-| **跨模块协作边界（严格遵守红线 2 & 6）** | 注销用户时**仅在自身事务内物理删 `identities` + 软删 `users`**，提交后触发 `onUserRemoved` 钩子通知 `ctx.permissions` 与下游（`ctx.fusion` / `ctx.agent`）各自清理策略、会话与记忆 | 通过 `ctx.commands.register({ name: 'remind', exposeAsTool: true, toolName: 'scheduler.create_reminder', ... })` 声明受控提醒能力，由 L4 `ctx.fusion` 自动同步为 `ctx.agent` 工具，保持 **L2 零依赖 L3/L4** |
+| **强依赖（`inject`）** | `['config', 'db'] as const` | `['config', 'db'] as const`（对 `commands` / `permissions` / `i18n` / `runtime` 采用 `internal/service` 软挂接） |
+| **数据库表所有权** | **唯一写入属主**：`users`、`identities`、`identity_rebind_failures` 三张表（频道档案 `channels` 由 `ctx.runtime` 独占写入，`ctx.identity` 绝不越权写表） | **严格唯一写入属主**：`scheduled_jobs` 表（其他任何核心或插件服务严禁直写该表） |
+| **跨模块协作边界（严格遵守红线 2 & 6）** | 注销用户时**仅在自身事务内物理删 `identities` + 软删 `users`**，提交后触发 `onUserRemoved` 钩子通知各属主清理；跨平台合并或域迁移产生 `(fromUserId -> toUserId)` 合并对时，通过 `onUsersMerged` + `identity/users-merged` 通知各属主改绑，并将瞬时失败持久化至 `identity_rebind_failures` 供定向幂等重放 | 通过 `ctx.commands.register({ name: 'remind', exposeAsTool: true, toolName: 'scheduler.create_reminder', ... })` 声明受控提醒能力，由 L4 `ctx.fusion` 自动同步为 `ctx.agent` 工具，保持 **L2 零依赖 L3/L4** |
 
 ---
 
@@ -80,6 +80,13 @@ sequenceDiagram
      - 下游的 `ctx.fusion` / `ctx.agent` 收到回调后，经 `ctx.agent` 自身服务接口归档该用户的会话与清理个人记忆——**全程零跨表越权写操作**！
 4. **`users.flags` SQL 原子位运算**：
    - 所有用户标志位（`BANNED`、`BYPASS_RATE_LIMIT`、`BETA_TESTER`）强制走 SQL `flags | mask` / `flags & ~mask` 原子更新，彻底杜绝并发修改导致的 Lost Update。
+5. **跨平台身份合并下游改绑与失败持久化自愈（`identity_rebind_failures`）**：
+   - 当 `redeemBindCode()` 吸收影子账号或 `migratePlatformDomain()` 归并跨平台分脑账号产生 `(fromUserId -> toUserId)` 合并对后，`ctx.identity` 仅在自身事务内完成 `users` / `identities` 合并（并在域迁移事务内可选调用 `ctx.permissions.rebindUserPolicies(..., trx)`），提交后通过 `collectEventCallbacks(ctx, 'identity/users-merged')` 与直接注册的 `onUsersMerged(listener, listenerName)` 回调，用 `Promise.allSettled` 派发给所有下游属主（`ctx.permissions`、`ctx.agent`、L6 记忆/积分等插件）执行各自表的 `user_id` 幂等改绑；
+   - **失败持久化（防静默丢失）**：任意监听器的抛错都不会被事件总线静默吞掉，而是经凭据脱敏（`sanitizeRebindErrorMessage`）后按 `(listener_name, pairs_fingerprint)` 幂等 `UPSERT` 落盘到核心表 **`identity_rebind_failures`**（`ctx.identity` 独占表，支持跨进程重启留存）；
+   - **定向 `listenerName` 重放与缺失监听 Fail-Closed**：调用 `retryPendingRebinds({ failureId? })`（由 `AsyncSerialMutex` 串行化）时，严格按失败记录上的 `listenerName` **只定向匹配并重放该失败监听器**（避免反复误触发已成功的其他监听器）。如果目标 `listenerName` 在当前进程中未注册（例如对应的 L6 插件未启用，或正在离线 CLI 中运行），严格 **Fail-Closed 跳过并保留为 `pending`**，记录在返回值的 `skippedMissingListenerIds` 中，绝不会误标为 `resolved`；
+   - **双运维修复通道**：
+     - **在线 WebUI RPC（推荐，涵盖已加载的 L6 插件监听器）**：`identity/listRebindFailures` 列出全部 `pending` 记录，`identity/retryRebindFailures`（可传 `{ failureId }`）在运行中完整进程上下文内定向重试；
+     - **离线 CLI 命令**：`elysia identity rebind-failures` 查看待修复队列，`elysia identity rebind-failures --retry [--id <id>]` 在仅加载核心服务（`permissions` / `agent` 等）的离线上下文下重试核心监听器；对依赖运行中 L6 插件的失败记录会 Fail-Closed 跳过并明确提示通过运行实例的 WebUI RPC `identity/retryRebindFailures` 完成修复。
 
 ### 3.3 `ctx.scheduler`：持久化调度、原子抢锁、退避重试与补跑机制
 
@@ -115,7 +122,7 @@ flowchart TD
 
 为了让用户在群聊里自然地说一句**“明早 9 点提醒大家开会”**就能落库并到点推送，且不破坏 L2→L3 零依赖红线：
 1. `SchedulerService` 在初始化时注册内置提醒处理器 `'core:reminder'`，并通过 `ctx.commands.register(...)` 注册指令 `remind`：
-   - 设置 `exposeAsTool: true`、`toolName: 'scheduler.create_reminder'`、`requiredCapabilities: ['scheduler.reminder.create']`、`defaultTier: 'member'`、`riskLevel: 'low'`；
+   - 设置 `exposeAsTool: true`、`toolName: 'scheduler.create_reminder'`、`requiredCapabilities: ['scheduler:reminder.create']`、`defaultTier: 'member'`、`riskLevel: 'low'`（另登记管理员能力 `scheduler:reminder.manage` 供查看/取消他人提醒）；
    - Zod 参数包含：`content`（提醒内容，限长 500 字）、`scheduleType`（`'once' | 'cron'`）、`runAtIso` 或 `delaySeconds`、`cronExpr`（仅允许受控最小间隔 `>= 5 min`，防止恶意创建每秒轰炸任务）、`timezone`（默认继承配置时区如 `'Asia/Shanghai'`）、`mentionCreator`（是否到点 `@` 发起人）；
 2. 当用户自然语言对话触发 Agent 时，`ctx.fusion` 已自动将该指令同步给 `ctx.agent`，模型直接调用 `scheduler.create_reminder`；
 3. 处理器校验**单用户活跃提醒配额上限**（默认每用户最多 20 条活跃任务，防刷爆），把 `invocation.target`（纯数据 `ChannelTarget`）序列化写入 `scheduled_jobs.target_json`；
@@ -188,6 +195,39 @@ export interface BindCodeTicket {
   readonly initiatorUserId: UserId
 }
 
+export interface IdentityMergeRebindFailure {
+  readonly listenerName: string
+  readonly errorMessage: string
+  readonly mergedPairs: readonly {
+    readonly fromUserId: UserId
+    readonly toUserId: UserId
+    readonly platformUid: string
+  }[]
+}
+
+export interface PersistedIdentityRebindFailure {
+  readonly id: string
+  readonly listenerName: string
+  readonly errorMessage: string
+  readonly fromPlatform: string
+  readonly toPlatform: string
+  readonly mergedPairs: readonly {
+    readonly fromUserId: UserId
+    readonly toUserId: UserId
+    readonly platformUid: string
+  }[]
+  readonly retryCount: number
+  readonly createdAt: number
+  readonly updatedAt: number
+}
+
+export interface RetryPendingRebindsResult {
+  readonly attemptedCount: number
+  readonly resolvedIds: readonly string[]
+  readonly skippedMissingListenerIds: readonly string[]
+  readonly remainingFailures: readonly PersistedIdentityRebindFailure[]
+}
+
 export interface IdentityService extends Service {
   /** 入站热路径：带高速 LRU 缓存地将协议事件解析为统一 Principal */
   resolvePrincipal(event: InboundMessageEvent): Promise<Principal>
@@ -216,7 +256,11 @@ export interface IdentityService extends Service {
     readonly platformUid: string
     readonly username?: string
     readonly avatarUrl?: string | null
-  }): Promise<{ readonly userId: UserId; readonly mergedShadowUserId: UserId | null }>
+  }): Promise<{
+    readonly userId: UserId
+    readonly mergedShadowUserId: UserId | null
+    readonly rebindFailures: readonly IdentityMergeRebindFailure[]
+  }>
 
   /** 管理端直接绑定 / 解绑 */
   linkPlatform(input: {
@@ -240,8 +284,42 @@ export interface IdentityService extends Service {
    */
   removeUser(userId: UserId): Promise<void>
 
-  /** 下游服务（ctx.permissions / ctx.fusion / ctx.agent）订阅用户注销联动清理 */
+  /** 下游服务（ctx.permissions / ctx.fusion / ctx.agent）订阅用户注销与身份合并联动 */
   onUserRemoved(listener: (userId: UserId) => Awaitable<void>): Disposable
+  onUsersMerged(
+    listener: (event: {
+      readonly fromPlatform: string
+      readonly toPlatform: string
+      readonly mergedPairs: readonly {
+        readonly fromUserId: UserId
+        readonly toUserId: UserId
+        readonly platformUid: string
+      }[]
+      readonly timestamp: number
+    }) => Awaitable<void>,
+    listenerName?: string,
+  ): Disposable
+
+  /** 手动幂等重放指定合并对，或查询 / 定向重试持久化在 identity_rebind_failures 中的未决失败记录 */
+  rebindMergedUsers(input: {
+    readonly mergedPairs: readonly {
+      readonly fromUserId: UserId
+      readonly toUserId: UserId
+      readonly platformUid: string
+    }[]
+    readonly fromPlatform?: string
+    readonly toPlatform?: string
+    readonly timestamp?: number
+  }): Promise<{
+    readonly attemptedPairs: readonly {
+      readonly fromUserId: UserId
+      readonly toUserId: UserId
+      readonly platformUid: string
+    }[]
+    readonly rebindFailures: readonly IdentityMergeRebindFailure[]
+  }>
+  listPendingRebindFailures(): Promise<readonly PersistedIdentityRebindFailure[]>
+  retryPendingRebinds(options?: { readonly failureId?: string }): Promise<RetryPendingRebindsResult>
 }
 
 // ═══ ctx.scheduler 契约 ═══
@@ -347,11 +425,12 @@ export interface SchedulerService extends Service {
 
 ### 5.1 数据库表对齐（严守单一写入属主）
 
-- **`users` 与 `identities`**（`ctx.identity` 唯一写入属主，完整 DDL 见 [30-database-schema.md](../../30-data/30-database-schema.md#52-users--自然人逻辑主体)）：
+- **`users`、`identities` 与 `identity_rebind_failures`**（`ctx.identity` 唯一写入属主，完整 DDL 见 [30-database-schema.md](../../30-data/30-database-schema.md#52-users--自然人逻辑主体)）：
   - `users`: `id`, `display_name`, `level`, `flags`, `locale`, `deleted_at`, `created_at`, `updated_at`
-  - `identities`: `platform`, `platform_uid`, `user_id` (`FK → users.id ON DELETE RESTRICT`), `username`, `avatar_url`, `bound_at`
-- **`scheduled_jobs`**（`ctx.scheduler` 唯一写入属主，完整 DDL 见 [30-database-schema.md](../../30-data/30-database-schema.md#57-scheduled_jobs--cron-与一次性延迟定时任务)）：
-  - `id`, `name`, `plugin_id`, `schedule_type`, `cron_expr`, `run_at`, `timezone`, `target_json`, `payload_json`, `status`, `next_run_at`, `last_run_at`, `last_error`, `retry_count`, `created_at`, `updated_at`
+  - `identities`: `platform`, `platform_uid`, `user_id` (`FK → users.id ON DELETE RESTRICT`), `username`, `avatar_url`, `bound_at`, `updated_at`
+  - `identity_rebind_failures`: `id`, `listener_name`, `from_platform`, `to_platform`, `merged_pairs_json`, `pairs_fingerprint`, `status` (`'pending' | 'resolved'`), `retry_count`, `last_error`, `created_at`, `updated_at`, `resolved_at`（含部分唯一索引 `idx_identity_rebind_pending_unique` 与队列索引 `idx_identity_rebind_status_updated`）
+- **`scheduled_jobs`**（`ctx.scheduler` 严格唯一写入属主，完整 DDL 见 [30-database-schema.md](../../30-data/30-database-schema.md#57-scheduled_jobs--cron-与一次性延迟定时任务)）：
+  - `id`, `name`, `plugin_id`, `schedule_type`, `cron_expr`, `run_at`, `timezone`, `target_json`, `payload_json`, `status`, `next_run_at`, `last_run_at`, `last_error`, `retry_count`, `created_at`, `updated_at`（含到期索引 `idx_scheduled_jobs_due`、插件索引 `idx_scheduled_jobs_plugin` 与僵尸租约回收部分索引 `idx_scheduled_jobs_running_lease`）
   - `payload_json` 内结构化携带 `{ handlerKey, misfirePolicy, maxRetries, createdByUserId, data }`，无需破坏既有 12 表核心 DDL 即可完整支撑重试与补跑语义。
 
 ### 5.2 配置项（`elysia.config.json` → `runtime` 段）
@@ -359,15 +438,17 @@ export interface SchedulerService extends Service {
 | 配置路径 | 类型 | 默认值 | 热更级别 | 说明 |
 |---|---|---|---|---|
 | `runtime.identity.autoProvisionUser` | `boolean` | `true` | **L0 热读** | 新平台账号首次发言是否自动建档 |
-| `runtime.identity.cacheMaxSize` | `integer` (`256..100000`) | `10000` | **L0 热读** | `resolvePrincipal` LRU 缓存上限 |
-| `runtime.identity.cacheTtlMs` | `integer` (`5000..600000`) | `60000` | **L0 热读** | 缓存单条生存时间 |
-| `runtime.identity.bindCodeTtlMs` | `integer` (`30000..900000`) | `300000` | **L0 热读** | 绑定验证码有效期（默认 5 分钟） |
-| `runtime.scheduler.tickIntervalMs` | `integer` (`500..10000`) | `1000` | **L0 热读** | 调度器心跳扫描周期 |
+| `runtime.identity.cacheMaxSize` | `integer` (`256..100000`) | `10000` | **L2 重启** | `resolvePrincipal` LRU 缓存上限 |
+| `runtime.identity.cacheTtlMs` | `integer` (`5000..600000`) | `60000` | **L2 重启** | 缓存单条生存时间 |
+| `runtime.identity.bindCodeTtlMs` | `integer` (`30000..900000`) | `300000` | **L2 重启** | 绑定验证码有效期（默认 5 分钟） |
+| `runtime.scheduler.tickIntervalMs` | `integer` (`500..10000`) | `1000` | **L2 重启** | 调度器心跳扫描周期 |
 | `runtime.scheduler.defaultTimezone` | `string` | `'Asia/Shanghai'` | **L0 热读** | 默认 IANA 时区 |
 | `runtime.scheduler.defaultMisfirePolicy` | `'skip' \| 'catch-up-once'` | `'catch-up-once'` | **L0 热读** | 崩溃/停机后默认补跑策略 |
 | `runtime.scheduler.maxRetries` | `integer` (`0..10`) | `3` | **L0 热读** | 单次任务失败最大指数退避重试次数 |
 | `runtime.scheduler.jobTimeoutMs` | `integer` (`1000..600000`) | `60000` | **L0 热读** | 单次处理器执行超时上限 |
 | `runtime.scheduler.maxRemindersPerUser` | `integer` (`1..500`) | `20` | **L0 热读** | 防滥用：单用户允许同时活跃的提醒任务上限 |
+| `runtime.scheduler.leaseTimeoutMs` | `integer` (`10000..3600000`) | `300000` | **L2 重启** | 崩溃重启后回收僵尸 `running` 任务的租约超时 |
+| `runtime.scheduler.batchSize` | `integer` (`1..200`) | `20` | **L2 重启** | 单轮心跳扫描认领的最大到期任务数 |
 
 ---
 
@@ -411,7 +492,7 @@ export interface SchedulerService extends Service {
 ### 8.1 关键设计权衡
 
 1. **为什么跨平台绑定验证码放内存 `PendingBindStore` 而不另建一张数据库表？**
-   - 绑定验证码生命周期仅 5 分钟，属于纯瞬态安全凭证；如果落库反而增加了清理负担与表膨胀风险，重启时让用户重新 `/bind` 获取一次新码即可，既安全又让核心表结构克制在 11 张。
+   - 绑定验证码生命周期仅 5 分钟，属于纯瞬态安全凭证；如果落库反而增加了清理负担与表膨胀风险，重启时让用户重新 `/bind` 获取一次新码即可，既安全又让核心表结构克制在 12 张（含用于持久化跨重启身份合并改绑失败队列的 `identity_rebind_failures`）。
 2. **为什么提醒工具选择“在 `ctx.scheduler` 里通过 `ctx.commands.register({ exposeAsTool: true })` 暴露”，而不是直接 `ctx.agent.registerTool`？**
    - 这严格守住了 **Monorepo 红线 2（L2 `@elysia-ai/runtime` 零反向依赖 L3 `@elysia-ai/agent`）**！同时带来了额外红利：人类既可以手敲 `/remind 9:00 开会` 零 Token 秒建提醒，也可以直接对 AI 说“明早 9 点提醒大家开会”，两条路径 100% 复用同一份 Zod 校验、同一份配额限流与同一套 `ctx.permissions` 权限检查。
 

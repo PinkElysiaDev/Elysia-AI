@@ -57,7 +57,7 @@ flowchart TB
 
     subgraph PIPE["五闸工具管道 (Five-Gate Pipeline)"]
         G1["G1 参数校验与塑封\nZod 校验 → resolveInput 规范化 → deepFreeze 快照"]
-        G2["G2 策略守卫\n[waterfall] tools/pre-execute → guard 单调否决闸\nallow(0) < require-approval(1) < deny(2)"]
+        G2["G2 策略守卫\n[serial guard] tools/pre-execute → 单调否决闸\nallow(0) < require-approval(1) < deny(2)"]
         G3["G3 跨端人工审批 (ApprovalBroker)\n写 agent_approvals + emit agent/approval-requested\n等待 CAS 裁决 / 超时 Fail-Closed"]
         G4["G4 受控执行\n[waterfall] tools/execute (沙箱 / 超时 / 重试)\nAbortSignal 熔断不可被吞"]
         G5["G5 输出裁剪与落盘\n[waterfall] tools/post-execute (脱敏 / 预算 / Spill)\n写入 agent_events"]
@@ -75,7 +75,7 @@ flowchart TB
 ```
 
 **两条安全硬铁律（100% 对齐 `21-events-and-pipeline.md`）**：
-1. **`guard` 单调否决不可翻案**：策略级别严格有序 `allow (0) < require-approval (1) < deny (2)`。任何 `tools/pre-execute` 拦截器只允许把决策向更严方向推进；若内核在 `waterfall` 回溯期间发现任何拦截器把 `deny` 改回 `allow` 或把 `require-approval` 降为 `allow`，立即阻断执行、打印安全告警并抛出 **`TOOL_GUARD_MONOTONICITY_VIOLATION`**。
+1. **`guard` 单调否决不可翻案**：策略级别严格有序 `allow (0) < require-approval (1) < deny (2)`。`tools/pre-execute` 由五闸管道通过 `collectEventCallbacks(ctx, 'tools/pre-execute')` 逐个串行调用守卫回调（而非常规可短路的 `ctx.waterfall`），每一步都把当前决策与已达成的最严决策做单调性核验；一旦发现任何拦截器试图把 `deny` 降级回 `allow` 或把 `require-approval` 降为 `allow`，立即阻断执行、打印安全告警并抛出 **`TOOL_GUARD_MONOTONICITY_VIOLATION`**。
 2. **`AbortSignal` 熔断不可被吞**：每一闸入口与出口均执行 `toolCtx.signal.throwIfAborted()`；超时采用 `AbortSignal.any([turnSignal, AbortSignal.timeout(toolTimeoutMs)])`。
 
 **批调度并发契约**：
@@ -116,7 +116,8 @@ flowchart TB
 - **Linux（`LinuxBwrapSandboxBackend`）**：使用 `bwrap`（Bubblewrap）挂载只读根文件系统 + 绑定授权工作区 + 屏蔽敏感路径 + 可选无网络命名空间（`--unshare-net`），属于 OS 命名空间级隔离；
 - **macOS（`MacosSeatbeltSandboxBackend`）**：使用原生 `sandbox-exec`（Seatbelt Profile 动态生成策略）限制文件读写域与外网访问，属于 OS 沙箱级隔离；
 - **Windows（`WindowsGuardSandboxBackend`）**：**诚实声明为进程/参数/路径级静态与运行时守卫（非 OS 内核命名空间隔离）**——通过强制 `shell: false`、剥离敏感环境变量、工作区路径与 `deniedPaths` 规范化越界拦截、只读命令白名单检查及进程树强杀（`taskkill /T /F`）提供纵深防线，并与 G3 人工审批协同兜底；
-- **`core.exec` 工具默认关闭（Opt-In）且锁定 `admin` 档位**：`@elysia-ai/tools-core` 默认 `enableExec: false`（不暴露任意命令执行工具）；仅当管理员显式启用并完成沙箱配置后才注册 `core.exec`（需要 `tool:exec` 能力点，默认仅 `admin` 及以上可用，且强制走 G3 审批与当前 `SandboxBackend`）。
+- **`core.exec` 工具默认关闭（Opt-In）且锁定 `admin` 档位**：`@elysia-ai/tools-core` 默认 `enableExec: false`（不暴露任意命令执行工具）；仅当管理员显式启用并完成沙箱配置后才注册 `core.exec`（需要 `tool:core.exec` 能力点，默认仅 `admin` 及以上可用，且强制走 G3 审批与当前 `SandboxBackend`）。
+- **严格内核隔离模式（`strictKernelIsolation`）**：可在 `agent.toolsSecurity.sandbox.strictKernelIsolation: true` 开启（默认 `false`），强制要求宿主具备 OS 内核级隔离（Linux `bwrap` / macOS `sandbox-exec`），拒绝接受非内核级的 Windows 进程/路径守卫降级。
 
 **两条沙箱安全底线**：
 1. **环境不可用严格 Fail-Closed**：如果管理员在配置里开启了 `sandbox.mode = 'read-only'` 或 `'workspace-write'`，但启动检测或执行时发现当前系统缺少必需后端（例如 Linux 宿主未安装 `bwrap` 且未配置降级许可），工具执行**必须立即拒绝并报错（`TOOL_SANDBOX_UNAVAILABLE`），绝对禁止静默退回裸奔执行**！
@@ -281,28 +282,29 @@ export interface AgentToolsApi extends ApprovalBrokerApi {
 ### 5.1 存储交互（对齐 `agent_approvals` 表）
 
 - `agent_approvals.normalized_args_json` 存储经 `resolveInput` 归一化并完成密钥脱敏的稳定 JSON（使用键排序规范化序列化），执行前核对冻结快照一致性；
+- `agent_approvals.justification`（`TEXT NULL`）独立持久化单次提权/高危操作的审批说明理由，供群审批卡片与 WebUI 审批中心直接高亮展示，且跨进程重启不丢失；
 - `agent_approvals.resolution_json` 记录 `{ reason, editedArgs, source: 'chat' | 'webui' | 'timeout' }`；
 - 唯一约束 `UNIQUE (session_id, turn_id, tool_call_id)` 防止同一工具调用因重试或并发生成重复审批单；
-- 索引 `idx_agent_approvals_status_expires` 支撑后台超时扫描器秒级回收过期 `pending` 单据。
+- 索引 `idx_agent_approvals_status_expires` 支撑后台超时扫描器秒级回收过期 `pending` 单据；部分索引 `idx_agent_approvals_session_pending`（`ON agent_approvals (session_id, created_at DESC) WHERE status = 'pending'`）支撑按会话高效查询活跃挂起单。
 
-### 5.2 配置项 Schema
+### 5.2 配置项 Schema（`elysia.config.json#agent.toolsSecurity`）
 
 ```ts
 import { z } from 'zod'
 
-export const ToolsSecurityConfigSchema = z.object({
-  defaultToolTimeoutMs: z.number().int().min(1000).max(300_000).default(30_000),
-  maxParallelToolsPerStep: z.number().int().min(1).max(32).default(6),
-  eagerToolSoftLimit: z.number().int().min(5).max(50).default(15),
-  approvalTimeoutMs: z.number().int().min(10_000).max(3_600_000).default(300_000),
-  approvalSweepIntervalMs: z.number().int().min(1000).max(60_000).default(5000),
-  autoApproveLowRiskReadOnly: z.boolean().default(true),
-  allowSelfApproval: z.boolean().default(true),
+export const AgentToolsSecurityConfigSchema = z.object({
+  defaultToolTimeoutMs: z.number().int().min(1000).max(300_000).default(30_000),  // L0
+  maxParallelToolsPerStep: z.number().int().min(1).max(32).default(6),            // L0
+  eagerToolSoftLimit: z.number().int().min(5).max(50).default(15),                // L2
+  approvalTimeoutMs: z.number().int().min(10_000).default(300_000),               // L2
+  approvalSweepIntervalMs: z.number().int().min(1000).max(60_000).default(5000),  // L2
+  autoApproveLowRiskReadOnly: z.boolean().default(true),                          // L2
+  allowSelfApproval: z.boolean().default(true),                                   // L0
   sandbox: z.object({
-    mode: z.enum(['off', 'read-only', 'workspace-write']).default('off'),
-    workspaceRoot: z.string().optional(),
-    allowNetwork: z.boolean().default(false),
-    allowEscalationApproval: z.boolean().default(true),
+    mode: z.enum(['off', 'read-only', 'workspace-write']).default('off'),         // L2
+    workspaceRoot: z.string().optional(),                                         // L2
+    allowNetwork: z.boolean().default(false),                                     // L2
+    allowEscalationApproval: z.boolean().default(true),                           // L2
     deniedPaths: z
       .array(z.string())
       .default([
@@ -321,6 +323,8 @@ export const ToolsSecurityConfigSchema = z.object({
         '.env.production',
         '.git/config',
       ]),
+    envAllowlist: z.array(z.string().min(1)).optional(),                          // L2
+    strictKernelIsolation: z.boolean().default(false),                            // L2
   }).prefault({}),
 })
 ```
@@ -366,7 +370,7 @@ await this.ctx.effect(async function* () {
 | 边界场景 | 处理策略 |
 |---|---|
 | **双端同毫秒审批竞态** | 严格走 `UPDATE agent_approvals ... WHERE id = ? AND status = 'pending' AND expires_at > ?`，仅 `numUpdatedRows === 1` 者胜出并派发 `agent/approval-resolved`，落败端直接收到 `already_resolved_or_expired` 并刷新 UI 状态。 |
-| **G2 拦截器试图将 `deny` 改为 `allow`** | 内核内置单调性断言器每次 `waterfall` 返回即比对前序最严级别，发现降级立即中止并抛出 `TOOL_GUARD_MONOTONICITY_VIOLATION`（HTTP 500，高危安全日志）。 |
+| **G2 拦截器试图将 `deny` 改为 `allow`** | 内核内置单调性断言器每次串行守卫回调返回即比对前序最严级别，发现降级立即中止并抛出 `TOOL_GUARD_MONOTONICITY_VIOLATION`（HTTP 500，高危安全日志）。 |
 | **工具注册名冲突** | `registerTool` 发现与已注册工具同名时，拒绝静默覆盖并抛出冲突异常（MCP 工具使用专属命名空间 `mcp__<server>__<tool>` 物理隔离）。 |
 | **审批人微调参数越权** | `editedArgs` 必须重新走 G1 Zod 校验 + `resolveInput` + G2 `tools/pre-execute` 复核（防止被微调成非法路径或超出管理员权限范围的越权操作）。 |
 | **沙箱开启但宿主缺依赖（如缺 `bwrap`）** | 启动检查给出明确诊断告警，执行沙箱工具时严格 Fail-Closed 返回 `TOOL_SANDBOX_UNAVAILABLE`，绝不静默降级为无沙箱裸跑。 |

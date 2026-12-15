@@ -8,7 +8,7 @@
 
 ## 1. 一句话职责与通俗类比
 
-**一句话职责**：`ctx.permissions` 用清晰可解释的**两层动态权限引擎（用户可变等级表 + `permission_policies` 策略表）**统一治理 **Bot 指令、Agent 工具与 WebUI 操作**三大入口的鉴权，彻底根治“固定 5 级 + 魔法数字”痛点；多 Bot 频道路由（`channelRouting`）彻底废除隐式霸占的 `assignee`，以“全局默认 + 单群四模式覆写”明确划分入站分工，并与出站群发解耦。
+**一句话职责**：`ctx.permissions` 用清晰可解释的**两层动态权限引擎（用户可变等级表 + `permission_policies` 策略表）**统一治理 **Bot 指令与 Agent 工具**两大聊天侧入口的鉴权，彻底根治“固定 5 级 + 魔法数字”痛点（注：控制平面 `ctx.webui` 遵循隔离红线，使用独立持久化在 `data/webui-auth.json` 的 `WebuiRole` `'owner' | 'observer'`，不混用聊天侧 `Principal`）；多 Bot 频道路由（`channelRouting`）彻底废除隐式霸占的 `assignee`，以“全局默认 + 单群四模式覆写”明确划分入站分工，并与出站群发解耦。
 
 **通俗类比**：
 - **两层动态权限**就像一座写字楼的门禁系统：
@@ -25,8 +25,8 @@
 |---|---|---|
 | **所属核心包** | `@elysia-ai/runtime`（`packages/runtime/src/permissions/`，**L2**） | `@elysia-ai/runtime`（`packages/runtime/src/runtime/`，**L2**） |
 | **提供服务键** | `ctx.permissions` | 挂接于 `ctx.runtime`（`ctx.runtime.routing` / 路由判定方法） |
-| **强依赖（`inject`）** | `['config', 'db', 'identity'] as const` | `['config', 'db', 'protocol'] as const` |
-| **核心消费者** | `ctx.commands`（Bot 指令鉴权）、`ctx.agent` / `ctx.fusion`（五闸工具管道 G2 鉴权）、`ctx.webui`（控制台端点鉴权） | `ctx.runtime` 入站管线第 3 阶段、`/claim` 与 `/unclaim` 运营指令、`ctx.protocol` 状态联动 |
+| **强依赖（`inject`）** | `['config', 'db'] as const`（对 `identity` 采用 `internal/service` 软监听绑定注销与合并钩子，避免强循环依赖） | `['config', 'db', 'protocol'] as const` |
+| **核心消费者** | `ctx.commands`（Bot 指令鉴权）、`ctx.agent` / `ctx.fusion`（五闸工具管道 G2 鉴权）；`ctx.webui` 使用独立的 `WebuiRole`（`owner` / `observer`）管理控制面鉴权，同时提供只读/管理 RPC 读写 `permission_policies` | `ctx.runtime` 入站管线第 3 阶段、`/claim` 与 `/unclaim` 运营指令、`ctx.protocol` 状态联动 |
 | **数据库表所有权** | **唯一写入属主**：`permission_policies` 表；只读消费 `users.level` / `users.flags`（经 `Principal`） | **唯一写入属主**：`channels` 表（`routing_mode`、`primary_bot_id` 字段），由 `ctx.runtime` 统一写入 |
 | **关键安全边界** | 检环命中 `visiting` 严格 **Fail-Closed（返回 `false`）**；未知能力默认拒绝；显式 `deny` 永远压过 `allow` | 仅管“入站消息由哪个 Bot 响应”，**不替代 `ctx.filters` 插件作用域过滤**，也**不干扰出站 `broadcast` / `ChannelTarget`** |
 
@@ -34,11 +34,11 @@
 
 ## 3. 核心概念与工作机制
 
-### 3.1 两层动态权限判定流水线（Bot / Agent / WebUI 全站统一）
+### 3.1 两层动态权限判定流水线（Bot / Agent 统一鉴权）
 
 ```mermaid
 flowchart TD
-    REQ["统一鉴权请求\ncheck(principal, capability, scope)\n来源：Bot 指令 / Agent 工具 / WebUI 操作"] --> S0{"0. 前置硬防线"}
+    REQ["统一鉴权请求\ncheck(principal, capability, scope)\n来源：Bot 指令 / Agent 工具"] --> S0{"0. 前置硬防线"}
 
     S0 -- "用户已封禁 (UserFlag.BANNED)\n或 level <= 0" --> D_BAN["DENY\n(USER_BLOCKED)"]
     S0 -- "能力点未登记且无通配策略" --> D_UNK["DENY\n(UNKNOWN_CAPABILITY · Fail-Closed)"]
@@ -77,10 +77,11 @@ flowchart TD
 1. **四维精准策略模型**：
    - `subject_type` / `subject_id`：`user:<userId>`、`level:<levelId>`、`role:<roleName>`、`everyone:*`；
    - `scope_type` / `scope_id`：`global:*`、`platform:<platform>`、`guild:<platform>:<guildId>`、`channel:<platform>:<channelId>`；
-   - `capability`：清晰命名空间前缀，覆盖三大场景：
-     - Bot 指令：`cmd:<name>`（如 `cmd:group.ban`）或领域能力 `group.announcement.publish`；
-     - Agent 工具：`tool:<name>`（如 `tool:shell.exec`、`tool:scheduler.create_reminder`）；
-     - WebUI 控制面：`webui:<action>`（如 `webui:config.write`、`webui:approvals.resolve`）；
+   - `capability`：统一采用**冒号命名空间约定（`<domain>:<action>` / `tool:<name>` / `cmd:<name>`）**，覆盖核心业务与工具场景：
+     - 运行时与调度能力：`runtime:identity.bind`、`runtime:identity.unbind`、`runtime:channel.claim`、`runtime:plugin.manage`、`scheduler:reminder.create`、`scheduler:reminder.manage`；
+     - Bot 媒体/指令能力：`bot:media.send`、`bot:file.send`、`bot:reaction.add`、`bot:history.read`、`cmd:agent.stop`（或自定义指令 `cmd:<name>`）；
+     - Agent 与工具能力：`agent:approval.resolve`、`tool:<name>`（如 `tool:shell.exec`、`tool:skill.read`、`tool:subagent.spawn`）；
+     - 控制平面隔离说明：`ctx.webui` 的控制面端点权限由独立的 `WebuiRole`（`'owner' | 'observer'`）与 `data/webui-auth.json` 裁决，不参与 `permission_policies` 判定；
    - `effect`：`'allow' | 'deny'`；`priority`：整数排序权重（默认 `100`，用于同效果策略排序与审计展示）；
    - **安全裁决铁律**：
      1. **显式 `deny` 永远优先于 `allow`**（只要在当前主体 × 作用域 × 能力闭包内命中任意一条 `effect = 'deny'`，无论同时命中了多少条 `allow`，结果必为拒绝）；
@@ -166,12 +167,12 @@ export function expandCapabilitiesSafely(
 
 #### `/claim`、`/unclaim` 运营指令与独立出站 `broadcast` 选路
 
-1. **`/claim [botId]`**（所需能力：`runtime.channel.claim`，`defaultTier: 'admin'`）：
+1. **`/claim [botId]`**（所需能力：`runtime:channel.claim`，`defaultTier: 'admin'`）：
    - 将当前群的 `channels.routing_mode` 设为 `'primary-bot'`（若当前为 `shared` 可保留或显式提示）并把 `channels.primary_bot_id` 设为当前响应 Bot（或指定 `botId`）；
-2. **`/unclaim`**（所需能力：`runtime.channel.claim`，`defaultTier: 'admin'`）：
+2. **`/unclaim`**（所需能力：`runtime:channel.claim`，`defaultTier: 'admin'`）：
    - 清空当前群的 `channels.primary_bot_id = NULL`，并将 `routing_mode` 复位为 `'inherit'`，立刻解除独占锁死；
 3. **出站 `broadcast` 彻底解耦**：
-   - `ctx.runtime.broadcast(targets, content, options)` 主动群发公告/定时推送时，**绝不复用入站 `channels.primary_bot_id` 做隐式猜测**：
+   - `ctx.runtime.routing.broadcast(targets, content, options)` 主动群发公告/定时推送时，**绝不复用入站 `channels.primary_bot_id` 做隐式猜测**：
      - 若目标 `ChannelTarget` 已携带 `botId`，严格经该账号发送；
      - 若按 `channels` 列表群发且未指定 `botId`，调用方必须显式传入 `botSelection: 'explicit' | 'primary-if-set' | 'any-online'`，并校验目标 Bot 在线与平台权限，避免因切换入站路由把定时提醒发丢或发重。
 
@@ -288,8 +289,10 @@ export interface PermissionExplainResult {
 export interface PermissionService extends Service {
   /** 插件注册语义化能力点，随插件卸载自动注销 */
   registerCapability(spec: CapabilitySpec): Disposable
+  /** 返回当前已登记能力点的只读快照 */
+  listCapabilities(): readonly CapabilitySpec[]
 
-  /** 核心鉴权入口（全站 Bot / Agent / WebUI 统一调用） */
+  /** 核心鉴权入口（Bot 指令与 Agent 工具统一调用） */
   check(
     principal: Principal,
     capability: string,
@@ -315,6 +318,15 @@ export interface PermissionService extends Service {
   deny(input: Omit<PermissionPolicyRecord, 'id' | 'effect' | 'createdAt'>): Promise<PermissionPolicyRecord>
   revoke(policyId: string): Promise<boolean>
   revokeAllForUser(userId: string): Promise<number>
+  /**
+   * 将 `fromUserId` 名下的用户级策略原子改绑至 `toUserId` 并失效缓存；
+   * 支持透传外层事务 `trx`，在跨平台身份合并事务内保持原子性与单一写入属主红线。
+   */
+  rebindUserPolicies(
+    fromUserId: string,
+    toUserId: string,
+    trx?: unknown,
+  ): Promise<number>
   listPolicies(query?: {
     readonly subjectType?: PolicySubjectType
     readonly subjectId?: string
@@ -409,6 +421,7 @@ export interface ChannelRoutingApi {
 | `priority` | `INTEGER` | 默认 `100`（索引 `idx_perm_subject_scope` 末尾倒序） |
 | `reason` | `TEXT` | 操作备注（审计留痕） |
 | `created_at` | `INTEGER` / `BIGINT` | UTC 毫秒时间戳 |
+| `updated_at` | `INTEGER` / `BIGINT` | UTC 毫秒时间戳（`rebindUserPolicies` 等写操作同步更新） |
 
 ### 5.2 配置项（`elysia.config.json` → `runtime` 段，全部 **L0 热读生效**）
 
@@ -439,8 +452,10 @@ export interface ChannelRoutingApi {
 ### 6.1 缓存与失效策略
 
 - **策略读缓存**：`ctx.permissions` 对高频鉴权路径维护短 TTL 内存缓存（默认 `30s`，按 `(userId, level, scopeKey, capability)` 分片），并通过版本号 `policyVersion` 管控；
-- **写即失效**：任何 `grant()` / `deny()` / `revoke()` / `revokeAllForUser()` 或收到 `config/reconciled`（L0 修改 `permissionLevels`）时，立即递增 `policyVersion` 实现 O(1) 全局缓存失效，确保权限收回**毫秒生效**，不留越权时间窗；
-- **用户注销联动**：`ctx.permissions` 订阅 `ctx.identity.onUserRemoved(userId)`，在用户被注销时自动调用 `revokeAllForUser(userId)` 清理该用户在 `permission_policies` 中的主体策略（遵守单一写入属主红线）。
+- **写即失效**：任何 `grant()` / `deny()` / `revoke()` / `revokeAllForUser()` / `rebindUserPolicies()` 或收到 `config/reconciled`（L0 修改 `permissionLevels`）时，立即递增 `policyVersion` 实现 O(1) 全局缓存失效，确保权限收回**毫秒生效**，不留越权时间窗；
+- **用户注销与身份合并联动**：`ctx.permissions` 通过 `internal/service` 软监听 `identity` 服务就绪，自动挂载：
+  - `ctx.identity.onUserRemoved(userId)`：在用户被注销时自动调用 `revokeAllForUser(userId)` 清理该用户在 `permission_policies` 中的主体策略；
+  - `ctx.identity.onUsersMerged(event, 'permissions')`：在跨平台身份合并后自动调用 `rebindUserPolicies(pair.fromUserId, pair.toUserId)` 将源用户策略改绑至目标主身份（并在域迁移事务内直接支持透传 `trx`，严守单一写入属主红线）。
 
 ### 6.2 并发与异常边界
 
@@ -462,7 +477,7 @@ export interface ChannelRoutingApi {
 |---|---|---|---|---|
 | **T-423-01** | 2 级起步与无痛插级 | 初始仅配置 `blocked(0) / member(10) / admin(100)`，用户 A `level=10`、B `level=100` | L0 热更插入 `moderator(50)` 并将用户 C 设为 `level=50` | A/B 存量用户无需迁库行为完全不变；要求 `defaultTier: 'moderator'` 的能力立刻对 C 放行、对 A 拒绝 |
 | **T-423-02** | 显式 `deny` 永远压过 `allow` | 给 `admin` 等级配置全局 `allow(tool:shell.exec, priority: 200)`，同时给用户 B 配置 `deny(tool:shell.exec, priority: 100)` | 以用户 B（`level=100`）调用 `check` 与 `explain` | `check` 返回 `false`；`explain.code === 'EXPLICIT_DENY'` 且清晰列出命中的 `deny` 策略 ID |
-| **T-423-03** | 三端共享同一 `Principal` 鉴权 | 为用户 A 在群 `g_1` 添加 `deny('group.announcement.publish')` | A 分别通过 Bot `/announce`、Agent 自然语言调工具、WebUI 操作端点发起请求 | 三端全部返回拒绝且 `explain` 裁决链完全一致 |
+| **T-423-03** | Bot / Agent 共享同一 `Principal` 鉴权 | 为用户 A 在群 `g_1` 添加 `deny('group:announcement.publish')` | A 分别通过 Bot `/announce` 与 Agent 自然语言调工具发起请求 | 两端全部返回拒绝且 `explain` 裁决链完全一致；`ctx.webui` 端点则继续独立校验 `WebuiRole` |
 | **T-423-04** | 检环严格 Fail-Closed | 人为构造能力继承环 `cap.a → cap.b → cap.a`（绕过注册期直接灌入测试图） | 调用 `check(adminPrincipal, 'cap.a')` | 命中 `visiting` 立即终止递归并**返回 `false`**，`explain.code === 'CYCLE_DETECTED_FAIL_CLOSED'`，记录 `error` 告警，绝不返回 `true` 或爆栈 |
 | **T-423-05** | 频道路由四模式切换 | Bot-1 与 Bot-2 同在群 `g_100` | 依次切换 `shared` / `mention-only` / `primary-bot(Bot-1)` / `exclusive-auto` 并发送普通消息与 `@Bot-2` 消息 | `shared` 双响；`mention-only` 仅 `@Bot-2` 时 Bot-2 响；`primary-bot` 普通消息仅 Bot-1 响、`@Bot-2` 时 Bot-2 响 |
 | **T-423-06** | `exclusive-auto` 并发防重抢与 `silent` | 群 `g_200` 无 `primary_bot_id` | 1）`fallback='claim'` 下 Bot-1 与 Bot-2 并发收到同一毫秒消息；2）`fallback='silent'` 下发送普通消息 | 1）仅 1 台 Bot CAS 胜出并回复，无双倍回复；2）两台 Bot 均静默，记录 `ROUTING_UNCLAIMED_SILENT` |
@@ -486,7 +501,7 @@ export interface ChannelRoutingApi {
 - **误区 2：用频道路由代替过滤器，或用过滤器代替频道路由**  
   ❌ 记住一句话：**频道路由管“哪个 Bot 账号说话”，过滤器管“哪个插件在这个群生效”**，二者正交、绝不混用。
 - **误区 3：给每个普通业务插件自定义一堆私有等级数字**  
-  ❌ 插件只需要注册清晰的能力点名称（如 `music.playlist.clear`）和语义 `defaultTier`，把具体的授权自由交还给部署管理员。
+  ❌ 插件只需要注册清晰的冒号命名空间能力点名称（如 `music:playlist.clear`）和语义 `defaultTier`，把具体的授权自由交还给部署管理员。
 
 ---
 

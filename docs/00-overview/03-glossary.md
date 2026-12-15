@@ -130,8 +130,8 @@
 ### 辨析四：`Level`（动态等级） vs `Capability`（能力点） vs `Policy`（策略）
 
 - **`Level`（动态等级）** 是给**人贴的粗粒度标签**（比如 `member: 10`、`moderator: 50`、`admin: 100`），方便管理员批量管理一类人群，数量和数值由用户自定义；
-- **`Capability`（能力点）** 是给**功能贴的语义化门锁**（比如 `command.ban`、`group.announcement.publish`、`agent.mcp.filesystem.write`），由插件作者在代码里声明；
-- **`Policy`（策略，`permission_policies` 表）** 是把**人和门锁连起来的钥匙规则**（例如：“在群 `10086` 中，`moderator` 等级对 `group.announcement.publish` 的效果是 `allow`（高危外发审批仍由工具风险与 G3 审批经纪把关）；用户 `u_99` 显式 `deny`”）。
+- **`Capability`（能力点）** 是给**功能贴的语义化门锁**（统一冒号命名约定，如 `runtime:channel.claim`、`scheduler:reminder.create`、`tool:core.exec`），由插件作者在代码里声明；
+- **`Policy`（策略，`permission_policies` 表）** 是把**人和门锁连起来的钥匙规则**（例如：“在群 `10086` 中，`moderator` 等级对 `group:announcement.publish` 的效果是 `allow`（高危外发审批仍由工具风险与 G3 审批经纪把关）；用户 `u_99` 显式 `deny`”）。
 - **一句话铁律**：**插件作者只管造锁（`Capability`），永远别替管理员决定几级能开锁（`Level`）；配钥匙（`Policy`）的权力归管理员与数据库策略表。**
 
 ### 辨析五：`Principal`（触发主体） vs `AmbientContext`（低信任旁听上下文）
@@ -147,4 +147,4 @@
 - [01-项目定位与设计理念](01-vision-and-positioning.md) —— 查看上述术语背后的设计理念与真实场景故事
 - [02-Koishi 六大痛点源码级复盘与根治方案](02-koishi-pain-points.md) —— 了解各核心概念如何逐条解决历史痛点
 - [20-插件契约与核心服务 API](../20-conventions/20-plugin-and-service-api.md) —— 查阅 15 个核心服务键的 TypeScript 契约签名
-- [30-数据库表结构 DDL](../30-data/30-database-schema.md) —— 查阅 11 张核心表的完整字段与索引定义
+- [30-数据库表结构 DDL](../30-data/30-database-schema.md) —— 查阅 12 张核心表的完整字段与索引定义

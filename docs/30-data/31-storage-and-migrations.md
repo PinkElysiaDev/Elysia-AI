@@ -8,7 +8,7 @@
 
 1. **门口的电路图与开关面板（`elysia.config.json`）**：开机怎么接线、装了哪些插件、全局默认开关是什么，一眼能看懂，机器也能安全改写。
 2. **带独立机械锁的小保险箱（`data/secrets.json`、`data/webui-auth.json`）**：放 API Key、Bot Token 和管理员登录凭证，和主数据库完全分开——**哪怕数据库锁死、损坏或还没配好，管理员依然能拧开保险箱登录 WebUI 救场**。
-3. **带防潮索引的业务档案柜（`ctx.db` 11 张核心表 + 插件独立表）**：放高频查询、需要事务保护和并发修改的人、群、规则、权限、定时任务、对话事件流与审批单；长期记忆等扩展领域表以 `<plugin>__<table>` 物理隔离挂载。
+3. **带防潮索引的业务档案柜（`ctx.db` 12 张核心表 + 插件独立表）**：放高频查询、需要事务保护和并发修改的人、群、规则、权限、定时任务、对话事件流与审批单；长期记忆等扩展领域表以 `<plugin>__<table>` 物理隔离挂载。
 4. **隔壁的大件储藏室（`data/spills/`、`data/exports/`、`data/logs/`）**：一次工具执行抓回来 2 MB 网页源码、几年前导出的历史会话归档、每天滚动的运行日志，统统扔进储藏室，数据库里只留一张“货架小票（定位符 + 摘要）”，不把数据库撑爆。
 
 ---
@@ -21,7 +21,7 @@
 |---|---|---|---|---|
 | **第一层：静态启动骨架** | `elysia.config.json`（支持 JSONC 注释与尾逗号） | 插件拓扑、插件静态配置、权限等级表、核心运行参数、路由全局默认值 | **原子写**（临时文件 → `fsync` → `rename`）+ 变更前保留滚动备份（`data/backups/config/`） | 不依赖数据库即可启动核心框架与控制面；JSON 格式对 LLM/Agent 读写友好（根治 Koishi 痛点 4） |
 | **第二层：敏感密钥与控制面鉴权** | `data/secrets.json`<br>`data/webui-auth.json` | LLM API Key、各平台 Bot Token、Webhook Secret、WebUI 管理员口令哈希与会话签名密钥 | Unix 强制 `0600` 权限（Windows 限当前用户 ACL）；`.gitignore` 强制排除；**永不落库、永不写入 `config_revisions`** | **与 `ctx.db` 完全物理隔离，确保 `ctx.webui` 常驻控制面零依赖 DB**——DB 崩溃/升级时 WebUI 照常登录运维 |
-| **第三层：结构化业务与事件溯源主存** | `ctx.db`（默认 `data/elysia.db` SQLite WAL；可选 PostgreSQL 16+） | 全部 11 张核心表（用户、身份、频道、动态规则、权限策略、定时任务、Agent 会话/事件/审批、配置审计）+ 按需插件表 | Kysely 强类型查询 + 显式事务 + 唯一约束/CAS 原子更新 + 迁移前自动 `.bak` 快照 | 仅存放结构化行数据与轻量摘要，杜绝大 Blob 污染数据库页缓存 |
+| **第三层：结构化业务与事件溯源主存** | `ctx.db`（默认 `data/elysia.db` SQLite WAL；可选 PostgreSQL 16+） | 全部 12 张核心表（用户、身份、身份重绑失败队列、频道、动态规则、权限策略、定时任务、Agent 会话/事件/审批、配置审计、迁移登记）+ 按需插件表 | Kysely 强类型查询 + 显式事务 + 唯一约束/CAS 原子更新 + 迁移前自动 `.bak` 快照 | 仅存放结构化行数据与轻量摘要，杜绝大 Blob 污染数据库页缓存 |
 | **第四层：大对象溢存与归档日志** | `data/spills/`<br>`data/exports/`<br>`data/logs/` | 超大工具原始输出（Spill）、按会话导出的 `.jsonl` / `.jsonl.gz` 归档、滚动 NDJSON 运行日志 | 内容寻址/UUID 命名、写完即不可变（immutable）、后台 TTL 自动清理 | 彻底避免数 MB 工具输出撑大 SQLite WAL 或拖垮内存分页 |
 
 ### 2.2 数据目录物理布局全景
@@ -92,7 +92,7 @@ Elysia-AI **明确拒绝** ORM 式的隐式 `auto-sync`（根据代码模型自�
 
 - **核心迁移目录**：`packages/database/src/migrations/`
 - **命名约定**：4 位零填充递增序号 + 下划线 + 简短蛇形描述，如：
-  - `0001_init_core.ts`（初始化全部 11 张核心表及 21 条基础索引）
+  - `0001_init_core.ts`（初始化全部 12 张核心表及 25 条核心索引；复用 `@elysia-ai/database` 导出的 `getDialectColumnTypes()` 跨方言类型表）
   - `0002_add_session_tags_column.ts`
   - `0003_add_memory_embedding_ref.ts`
 - **SHA-256 防篡改校验**：
@@ -117,13 +117,16 @@ Elysia-AI **明确拒绝** ORM 式的隐式 `auto-sync`（根据代码模型自�
 确实需要专属关系表的中大型插件（例如 RSS 订阅、工单系统、积分账本），必须通过 `ctx.db.registerPluginMigrations(pluginShortName, migrations)` 注册，并接受迁移引擎的**强边界护栏**：
 
 1. **强制双下划线表名前缀**：所有表名与索引名必须以 `<plugin_short_name>__`（如 `rss__feeds`、`rss__items`、`idx_rss__items_pub`）开头；`plugin_short_name` 仅允许匹配 `/^[a-z][a-z0-9_]{1,31}$/`，且不可为 `core`、`agent`、`elysia`、`sqlite` 等保留前缀。
-2. **运行时严格单语句白名单校验（`sql-guard.ts`）**：传给插件迁移器的 `PluginMigrationContext` 强制单语句边界（仅结构化 `CREATE TRIGGER ... BEGIN ... END` 允许内部 DML 分号），禁止 `CREATE VIRTUAL TABLE`、跨库 `ATTACH`、`PRAGMA`、高危内置函数及任何越权访问核心 11 张表或其他插件表的 DDL/DML，违规**直接抛错拒绝执行**。
-3. **独立迁移命名空间**：插件迁移记录写入 `schema_migrations` 时，自动绑定 `scope = 'plugin:<plugin_short_name>'`，与 `'core'` 互不干扰。
-4. **严禁跨写入域建物理外键**：插件可在**自身 Scope 的多张表内部**使用物理外键（例如 `bililive__event_log.session_id → bililive__sessions.id`），但引用核心 11 张表（如 `users.id`）或其他插件的表（如 `jukebox__play_history.live_session_id → bililive__sessions.id`）时，**严禁声明跨写入域的物理 `REFERENCES` 外键**，统一以逻辑 ID 关联，确保任意单个插件独立启停、重载或卸载时不引发跨表级联破坏。
+2. **运行时结构化 SQL 词法/语法守卫（`packages/database/src/migrations/sql-guard.ts`）**：传给插件迁移器的 `PluginMigrationContext` 采用零依赖结构化 SQL 词法分析器与 Fail-Closed 语法校验：
+   - **严格词法与单语句边界**：支持 SQL 数值字面量、PostgreSQL `E'...'` 转义串、嵌套块注释、美元引号字符串与安全方括号标识符消歧；分号无条件切分语句（仅结构化校验通过的 `CREATE TRIGGER ... ON <owned> ... BEGIN ... END` 允许内部 DML 分号）。
+   - **词法作用域 CTE 校验**：子查询括号块仅继承外层不可变 CTE 快照，内部 `WITH` 不向外部或兄弟查询泄漏；非递归 CTE 先校验定义体再将 CTE 名加入作用域，且禁止声明与核心 12 张表同名的 CTE。
+   - **Fail-Closed 表源、DDL/DML 与危险语法封禁**：严格校验 `FROM` / `JOIN` / `USING` 表源列表与 `TRUNCATE` 目标表列表，拒绝任何非预期令牌；明确拦截 `CREATE VIRTUAL TABLE`、PostgreSQL `TABLE` 查询简写、`CREATE TABLE ... (LIKE/OF)`、`SELECT ... INTO`、带 Schema 前缀的标识符/函数、高危/元数据内置函数（`pg_*`、`lo_*`、`sqlite_*`、`dblink`、`set_config`、`current_setting`、`load_extension` 等）、`::reg*`/行类型强转及任何越权访问核心 12 张表或其他插件表的 DDL/DML，违规**直接抛错拒绝执行**。
+3. **独立迁移命名空间**：插件迁移记录写入 `schema_migrations` 时，自动绑定 `scope = 'plugin:<plugin_short_name>'`，与 `'core'` 互不干扰；插件建表统一复用 `@elysia-ai/database` 导出的 `getDialectColumnTypes(dialect)` 保持 SQLite / PostgreSQL 16+ 双库类型一致。
+4. **严禁跨写入域建物理外键**：插件可在**自身 Scope 的多张表内部**使用物理外键（例如 `bililive__event_log.session_id → bililive__sessions.id`），但引用核心 12 张表（如 `users.id`）或其他插件的表（如 `jukebox__play_history.live_session_id → bililive__sessions.id`）时，**严禁声明跨写入域的物理 `REFERENCES` 外键**，统一以逻辑 ID 关联，确保任意单个插件独立启停、重载或卸载时不引发跨表级联破坏。
 
 #### 官方标杆范例：`Elysia-Plugins`（3 表）与 `Elysia-Vtuber` 套件（10 表），合计 13 张插件表
 
-官方通用插件仓（`Elysia-Plugins/docs/README.md`）与 B 站直播 Vtuber 套件（`Elysia-Vtuber/docs/60-vtuber-plugins/60-vtuber-suite-overview.md`）是双下划线物理隔离与“严禁跨写入域建物理外键”的标准落地示范——**0 修改核心 11 表**，全部 13 张官方插件表兼顾 SQLite WAL 与 PostgreSQL 16+ 双库兼容：
+官方通用插件仓（`Elysia-Plugins/docs/README.md`）与 B 站直播 Vtuber 套件（`Elysia-Vtuber/docs/60-vtuber-plugins/60-vtuber-suite-overview.md`）是双下划线物理隔离与“严禁跨写入域建物理外键”的标准落地示范——**0 修改核心 12 表**，全部 13 张官方插件表兼顾 SQLite WAL 与 PostgreSQL 16+ 双库兼容：
 
 | 迁移 Scope | 唯一写入属主插件 | 专属表清单 | 表数 | 跨写入域隔离要点 |
 |---|---|---|---|---|
@@ -321,7 +324,7 @@ export interface CacheInvalidationBus {
 
 ## 7. 延伸阅读
 
-- **上一篇**：[数据库表结构全量 DDL](./30-database-schema.md)（11 张核心表完整建表语句、ER 图、属主矩阵与索引清单）
+- **上一篇**：[数据库表结构全量 DDL](./30-database-schema.md)（12 张核心表完整建表语句、ER 图、属主矩阵与 25 条索引清单）
 - **相关架构与约定文档**：
   - [总体系统架构](../10-architecture/10-system-architecture.md)
   - [全链路生命周期](../10-architecture/13-lifecycle.md)

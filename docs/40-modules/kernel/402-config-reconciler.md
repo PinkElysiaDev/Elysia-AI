@@ -286,17 +286,18 @@ export interface ConfigService {
 
 ## 5. 数据结构、存储与配置项
 
-### 5.1 `elysia.config.json` 权威 7 顶层键
+### 5.1 `elysia.config.json` 权威 8 顶层键
 
-全仓锁定 7 个顶层键，Zod Schema 使用 `.strict()` 拦截拼错的顶层字段：
+全仓锁定 8 个顶层键，Zod Schema 使用 `.strict()` 拦截拼错的顶层字段：
 
 1. `$schema`（可选字符串）：指向 `./node_modules/@elysia-ai/kernel/schemas/elysia.config.schema.json`。
 2. `schemaVersion`（字面量 `1`）：主配置格式版本。
-3. `runtime`：全局指令前缀、昵称、默认语言、自发消息策略（默认 `'observe-only'`）、`strictSecrets`、两层动态权限等级表 `permissionLevels`、多 Bot 默认频道路由 `defaultChannelRouting`、日志（`log.level` / `log.ringBufferSize` / `log.file.enabled`）与关机宽限配置。
+3. `runtime`：全局指令前缀、昵称（`nicknames`，默认 `['爱莉希雅', '爱莉', 'Elysia']`）、默认语言、自发消息策略（默认 `'observe-only'`）、`strictSecrets`、两层动态权限等级表 `permissionLevels`、多 Bot 默认频道路由 `defaultChannelRouting`、日志（`log.level` / `log.ringBufferSize` / `log.file.*`）、`otel.*`、`outbound.*` 与关机宽限配置。
 4. `database`：`dialect`（`'sqlite' | 'postgres'`）、`url`、`pool`。
-5. `webui`：`enabled`、`host`、`port`、`auth`、`tls?`。
-6. `agent`：`defaultModel`、`maxStepsPerTurn`、`maxConcurrentTurns`、`defaultTemperature`、`approvalTimeoutMs`。
-7. `entries`：扁平 `ConfigEntry[]` 数组（含 `id`、`plugin`、`enabled`、`required?`、`group?`、`when?`、`filter?`、`config`）。
+5. `webui`：`enabled`、`host`、`port`、`basePath`、`auth`（`mode: 'token' | 'cookie' | 'both'`）、`tls?`（直连 Node `https.createServer`）、`trustedProxies`、`allowedOrigins`、`maxUploadBytes`、`ws`。
+6. `agent`：`defaultModel`、`maxStepsPerTurn`、`maxConcurrentTurns`、`defaultTemperature`、`microcompact`、`compaction`（含 `maxReactiveCompactsPerTurn` / `reactiveCompactMinReclaimRatio`）、`toolsSecurity`（含 `approvalTimeoutMs` / `sandbox`）、`skills`、`subagents`（不再包含 `agent.memory.*` / `agent.mcp.*`）。
+7. `fusion`：Bot×Agent 原生融合全局配置（`mode`、`delegatedPlatforms`、`defaultRoutingMode`、`autoForkOnQuote`、`trigger`、`ambient`、`coalesce`、`busyPolicy`、`streaming`、`rateLimit`、`approvalRelay`；`trigger.nicknames` 省略时继承 `runtime.nicknames`）。
+8. `entries`：扁平 `ConfigEntry[]` 数组（含 `id`、`plugin`、`enabled`、`required?`、`group?`、`when?`、`filter?`、`config`）。
 
 ### 5.2 文件存储载体与权限
 

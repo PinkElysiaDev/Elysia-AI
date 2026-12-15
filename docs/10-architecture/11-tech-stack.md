@@ -134,7 +134,7 @@ Elysia-AI 需要一套经过生产级验证的插件生命周期与依赖注入�
 ## 4. 数据库与查询构建器：Kysely + `better-sqlite3`（默认）+ 可选 `pg`
 
 ### 4.1 要解决什么问题
-1. 个人与中小团队需要**零外部服务依赖、开箱即用**的嵌入式持久化存储（11 张核心表，涵盖用户身份、频道路由、权限策略、定时任务、Agent 事件溯源日志与审批记录；插件表按需隔离扩展）；
+1. 个人与中小团队需要**零外部服务依赖、开箱即用**的嵌入式持久化存储（12 张核心表，涵盖用户身份与合并改绑失败队列、频道路由、权限策略、定时任务、Agent 事件溯源日志与审批记录；插件表按需隔离扩展）；
 2. 中大型团队或多节点/重负载场景需要平滑升级到 **PostgreSQL**；
 3. 必须告别动态 ORM 的隐式自动建表和运行时魔法，做到**类型安全、SQL 透明、迁移显式可回滚**。
 
@@ -148,13 +148,13 @@ Elysia-AI 需要一套经过生产级验证的插件生命周期与依赖注入�
 | **Kysely + `better-sqlite3` / `pg`** | **原生一流（WAL 模式极致并发读）** | **原生一流** | **极高（纯 TS 类型安全 SQL 构建器，所写即所发 SQL）** | **极高（标准显式版本迁移 `schema_migrations`）** | **极轻（纯 TS 零二进制引擎、零代码生成）** |
 
 ### 4.3 最终选型
-- **查询构建器**：**Kysely**（纯 TypeScript 类型安全 SQL Query Builder），配合严格定义的 `DatabaseSchema` 类型覆盖 11 张核心表（详见 [30-database-schema.md](../30-data/30-database-schema.md)）。
+- **查询构建器**：**Kysely**（纯 TypeScript 类型安全 SQL Query Builder），配合严格定义的 `DatabaseSchema` 类型覆盖 12 张核心表（详见 [30-database-schema.md](../30-data/30-database-schema.md)）。
 - **默认驱动**：`better-sqlite3`（同步 C++ 绑定，开启 `WAL`、`busy_timeout = 5000`、`foreign_keys = ON`，单文件 `data/elysia.db` 零配置即可支撑高频 `agent_events` 写入）。
 - **可选生产驱动**：`pg`（PostgreSQL 连接池），通过 `elysia.config.json` 的 `database.dialect: "postgres"` 无缝切换。
 
 ### 4.4 明确代价与应对
 - **代价**：`better-sqlite3` 包含原生 C++ 模块（在冷门平台/新 Node 版本下需预编译二进制或构建工具）；Kysely 不自动生成关系对象嵌套 hydration。
-- **应对**：发布与文档明确锁死 Node 24 LTS（`prebuild-install` 覆盖全主流 OS/Arch），同时预留 `node:sqlite`（Node 24 内置稳定后）作为零原生编译降级驱动适配点；11 张核心表的仓储层封装在各自所属模块内部，屏蔽 SQL 方言差异（如 `JSONB` vs `TEXT JSON`、自增 ID 与时间格式，详见 [31-storage-and-migrations.md](../30-data/31-storage-and-migrations.md)）。
+- **应对**：发布与文档明确锁死 Node 24 LTS（`prebuild-install` 覆盖全主流 OS/Arch），同时预留 `node:sqlite`（Node 24 内置稳定后）作为零原生编译降级驱动适配点；12 张核心表的仓储层封装在各自所属模块内部，屏蔽 SQL 方言差异（如 `JSONB` vs `TEXT JSON`、自增 ID 与时间格式，详见 [31-storage-and-migrations.md](../30-data/31-storage-and-migrations.md)）。
 
 ---
 

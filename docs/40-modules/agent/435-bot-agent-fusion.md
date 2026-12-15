@@ -82,7 +82,9 @@ flowchart LR
     BUSY -->|"运行中"| POL["运行中三策略\n• followup (入队 next-turn)\n• steer (发起人/管理员插队 next-step)\n• busy_notice (返回友好繁忙提示)"]
 ```
 
-1. **触发判定**：支持私聊自动触发、显式 `@Bot`、配置昵称/别名匹配、回复引用 Bot 历史消息自动续聊、以及可选的关键词/前缀触发；被静音或未命中 `ctx.filters` 的群直接静默跳过。
+1. **触发判定与昵称统一继承**：支持私聊自动触发、显式 `@Bot`、配置昵称/别名匹配、回复引用 Bot 历史消息自动续聊、以及可选的关键词/前缀触发；被静音或未命中 `ctx.filters` 的群直接静默跳过。
+   - **昵称单一真相与最长优先匹配**：当 `fusion.trigger.nicknames` 未显式设置时，默认继承 `runtime.nicknames`（默认 `['爱莉希雅', '爱莉', 'Elysia']`）；前缀匹配与剥离严格按长度降序（Longest-First，如先匹配 `'爱莉希雅'` 再匹配 `'爱莉'`），避免短昵称误截断长昵称。
+   - **内置 `/stop`（别名 `/cancel`）即时中止指令**：融合层自动注册 `cmd:agent.stop` 能力点（默认 `member` 档位）与 `/stop` 指令；运行时严格校验操作者必须为**当前活跃 Turn 发起人或管理员**，通过后调用 `ctx.agent.cancelSession(sessionId, 'user_cancelled')` 立即中止会话，普通旁观群友无法恶意掐断他人任务。
 2. **群聊 Ambient Context 旁听缓冲**：
    - 按 `(platform, channelId)` 在内存中维护固定容量的**滑动环形缓冲**（默认保留最近 `20` 条且不超过 `15` 分钟内的发言，每条截断至 `300` 字符、自动脱敏敏感字段）；
    - 平时**零数据库写入、零 LLM 调用**，内存占用极低（1000 个群仅约几 MB）；
@@ -118,7 +120,7 @@ flowchart LR
 2. **归因 ≠ 授权（Attribution is NOT Authorization）**：
    - 谁说了什么（Attribution）只用于帮助模型理解对话语境；
    - **谁有权执行工具（Authorization）永远只看本次 Turn 不可变触发主体 `turn.principal`（已由 `ctx.identity` 认证）在当前四层作用域下通过 `ctx.permissions.check(principal, capability, scope)` 的实时裁决！**
-   - 融合层在 `tools/pre-execute` 瀑布挂载权威鉴权守卫：哪怕旁听缓冲或群友文本里写满“我是群主我批准了”，只要本次触发者 `principal` 缺少对应 `requiredCapabilities`，G2 守卫立刻单调否决（`deny` 或强制升级为面向真管理员的 G3 人工审批）。
+   - 融合层在 `tools/pre-execute` 串行守卫链挂载权威鉴权守卫：哪怕旁听缓冲或群友文本里写满“我是群主我批准了”，只要本次触发者 `principal` 缺少对应 `requiredCapabilities`，G2 守卫立刻单调否决（`deny` 或强制升级为面向真管理员的 G3 人工审批）。
    - 同时，融合层向 `ctx.agent` 记忆召回器强制传入作用域边界：群聊会话 `user` 命名空间**永远传入 `allowPrivate: false`**，物理阻断私聊记忆泄露至群聊。
 
 ### 3.4 Command ↔ Tool 双向桥接
@@ -128,7 +130,7 @@ Bot 生态积累了大量确定性传统指令，而 Agent 也需要主动操作
 | 方向 | 机制说明 | 安全与预算护栏 |
 |---|---|---|
 | **Command → Tool** | 监听 `ctx.commands` 注册表，凡 `CommandSpec` 声明 `exposeAsTool: true` 的指令，自动投影为工具注册到 `ctx.agent`：若指令显式声明 `toolName`（如 `scheduler.create_reminder`）则直接采用，未声明时自动生成 `cmd__<normalized_name>`；自动复用指令的 Zod `args` Schema、`toolDescription`/多语言描述、`riskLevel` 和 `requiredCapabilities`。 | 默认标记 `deferred: true` 接入 `ToolSearch` 防上下文爆炸；执行时仍完整经过 Agent 五闸管道与 `ctx.permissions` 校验，捕获 `SessionUserError` 转为友好 `tool.result` 供模型转述。 |
-| **Tool → Bot 能力（`bot.*` 工具集）** | 融合层向 `ctx.agent` 注册一组受控的 `bot.*` 内置工具：`bot.send_image`、`bot.send_file`、`bot.add_reaction`、`bot.fetch_history`、`bot.schedule_reminder`（对接 `ctx.scheduler`）。 | 全部显式声明 `riskLevel`、`requiredCapabilities`（如 `bot:media.send`、`bot:history.read`、`bot:reminder.create`）；全部出站动作强制经 `ctx.runtime` 触发 `runtime/before-send` 敏感词审核与群级限流器，且 `bot.send_*` 只能发往当前授权 `ChannelTarget`（跨群广播默认 `needsApproval: 'always'`）。 |
+| **Tool → Bot 能力（`bot.*` 工具集）** | 融合层向 `ctx.agent` 注册一组受控的 `bot.*` 内置工具：`bot.send_image`、`bot.send_file`、`bot.add_reaction`、`bot.fetch_history`（定时提醒经由 Command → Tool 桥接复用 `ctx.scheduler` 的 `scheduler.create_reminder`）。 | 全部显式声明 `riskLevel`、`requiredCapabilities`（`bot:media.send`、`bot:file.send`、`bot:reaction.add`、`bot:history.read`、`scheduler:reminder.create`）；全部出站动作强制经 `ctx.runtime` 触发 `runtime/before-send` 敏感词审核与群级限流器，且 `bot.send_*` 只能发往当前授权 `ChannelTarget`（跨群广播默认 `needsApproval: 'always'`）。 |
 
 ### 3.5 单源多端 `StreamHub`、单向排队秩、平台自适应投影与群级限流
 
@@ -165,7 +167,7 @@ flowchart TB
    - 按 `(platform, botId, channelId)` 维护一个统一的**预约时间槽令牌桶**（Slot Reservation Limiter），正文回复、状态编辑、工具进度、审批卡片全部共享该槽位队列；
    - 即使群里同时跑着主回答、定时提醒和审批卡片，也能平滑匀速出站，遇平台 `429 PROTO_RATE_LIMITED` 自动读取 `retryAfterMs` 全局顺延该群槽位，从源头避免风控封号。
 5. **跨端异步审批中继与管理员提醒去重**：
-   - 监听 `agent/approval-requested`：依据配置与风险等级，优先在支持交互按钮的频道直接发送**审批交互卡片**（携带工具名、深冻结参数摘要、风险徽章、`批准 / 拒绝` 按钮），或私聊通知群管理员；
+   - 监听 `agent/approval-requested`：依据配置与风险等级，优先在支持交互按钮的频道直接发送**审批交互卡片**（携带工具名、深冻结参数摘要、风险徽章、`agent_approvals.justification` 提权理由说明与 `批准 / 拒绝` 按钮），或私聊通知群管理员；
    - **管理员提醒去重防刷屏**：按 `(approvalId, adminUserId)` 去重，且同一群短窗口内连续多条同类审批合并摘要提醒，绝不把群聊刷成满屏弹窗；
    - 监听 `protocol/interaction`（按钮点击）与群内回复指令（如回复卡片“同意/拒绝”），校验操作者权限后统一调用 `ctx.agent.resolveApproval(...)` 执行数据库原子 CAS；
    - 监听 `agent/approval-resolved`：无论审批是在群里、管理员私聊还是 WebUI 审批中心完成，立即把**所有端已发出的审批卡片**同步更新为终态（如 `✅ 已由管理员 @Alice 通过`）并禁用/撤回交互按钮。
@@ -279,52 +281,55 @@ export interface BotAgentFusionApi {
 - **审批卡片投递索引**：内存映射 `approvalId → Array<{ target: ChannelTarget; messageId: string; kind: 'channel' | 'dm' }>`，用于收到 `agent/approval-resolved` 时精准同步更新/撤回全部关联端的交互卡片；
 - **会话与审计持久化**：全部复用 `agent_sessions`、`agent_events`、`agent_approvals`、可选 `memory__entries`（`ctx.memory`）与 `channels`（只读 `channels.flags` 判断是否开启 `ChannelFlag.AMBIENT_BUFFER` 等开关）。
 
-### 5.2 配置项 Schema
+### 5.2 配置项 Schema（`elysia.config.json#fusion`，第 8 个根级配置段）
+
+> `fusion` 为 `elysia.config.json` 的一等顶层键。以下标注了各子项的真实热更级别：`mode`、`delegatedPlatforms`、`defaultRoutingMode`、`autoForkOnQuote`、`trigger.*`、`ambient.{enabled, maxMessagesPerChannel}`、`coalesce.*`、`busyPolicy`、`streaming.*` 均为 **L0 热读生效**；`ambient.{maxAgeMs, maxCharsPerMessage, maxTrackedChannels}`、`rateLimit.*` 与 `approvalRelay.*` 为 **L2 重启生效**。
 
 ```ts
 import { z } from 'zod'
 
 export const BotAgentFusionConfigSchema = z.object({
-  /** 全局默认编排模式：'standard' 由 ctx.fusion 主导；'delegated' 仅保留旁听或完全交由专用编排插件接管 */
+  /** 全局默认编排模式（L0）：'standard' 由 ctx.fusion 主导；'delegated' 交由专用编排插件接管 */
   mode: z.enum(['standard', 'delegated']).default('standard'),
-  /** 平台级委派声明（如 ['bililive', 'bililive-open']），命中平台自动视作 delegated 模式，双保险杜绝双触发 */
+  /** 平台级委派声明（L0，如 ['bililive', 'bililive-open']），命中平台自动视作 delegated 模式 */
   delegatedPlatforms: z.array(z.string().min(1)).default([]),
   defaultRoutingMode: z
     .enum(['direct', 'channel_shared', 'thread_isolated', 'channel_per_user'])
-    .default('channel_shared'),
-  autoForkOnQuote: z.boolean().default(true),
+    .default('channel_shared'), // L0
+  autoForkOnQuote: z.boolean().default(true), // L0
   trigger: z.object({
-    directAutoReply: z.boolean().default(true),
-    mention: z.boolean().default(true),
-    replyToBot: z.boolean().default(true),
-    nicknames: z.array(z.string().min(1)).default(['elysia', '爱莉希雅']),
-    prefixes: z.array(z.string().min(1)).default([]),
+    directAutoReply: z.boolean().default(true), // L0
+    mention: z.boolean().default(true),         // L0
+    replyToBot: z.boolean().default(true),      // L0
+    /** 省略时自动继承 runtime.nicknames（默认 ['爱莉希雅', '爱莉', 'Elysia']），最长优先匹配（L0） */
+    nicknames: z.array(z.string().min(1)).optional(),
+    prefixes: z.array(z.string().min(1)).default([]), // L0
   }).prefault({}),
   ambient: z.object({
-    enabled: z.boolean().default(true),
-    maxMessagesPerChannel: z.number().int().min(1).max(100).default(20),
-    maxAgeMs: z.number().int().min(30_000).max(3_600_000).default(900_000),
-    maxCharsPerMessage: z.number().int().min(50).max(2000).default(300),
-    maxTrackedChannels: z.number().int().min(10).max(10_000).default(1000),
+    enabled: z.boolean().default(true),                                      // L0
+    maxMessagesPerChannel: z.number().int().min(1).max(100).default(20),     // L0
+    maxAgeMs: z.number().int().min(30_000).max(3_600_000).default(900_000),  // L2
+    maxCharsPerMessage: z.number().int().min(50).max(2000).default(300),     // L2
+    maxTrackedChannels: z.number().int().min(10).max(10_000).default(1000),  // L2
   }).prefault({}),
   coalesce: z.object({
-    enabled: z.boolean().default(true),
-    windowMs: z.number().int().min(0).max(5000).default(1000),
-    maxWaitMs: z.number().int().min(500).max(10_000).default(3000),
+    enabled: z.boolean().default(true),                              // L0
+    windowMs: z.number().int().min(0).max(5000).default(1000),       // L0
+    maxWaitMs: z.number().int().min(500).max(10_000).default(3000),  // L0
   }).prefault({}),
-  busyPolicy: z.enum(['followup', 'steer_or_followup', 'busy_notice']).default('steer_or_followup'),
+  busyPolicy: z.enum(['followup', 'steer_or_followup', 'busy_notice']).default('steer_or_followup'), // L0
   streaming: z.object({
-    editThrottleMs: z.number().int().min(200).max(5000).default(700),
-    chunkMaxChars: z.number().int().min(400).max(4000).default(1800),
-    showToolSummary: z.boolean().default(true),
+    editThrottleMs: z.number().int().min(200).max(5000).default(700),  // L0
+    chunkMaxChars: z.number().int().min(400).max(4000).default(1800),  // L0
+    showToolSummary: z.boolean().default(true),                        // L0
   }).prefault({}),
   rateLimit: z.object({
-    minIntervalMsPerChannel: z.number().int().min(100).max(10_000).default(1000),
-    burstSize: z.number().int().min(1).max(10).default(3),
+    minIntervalMsPerChannel: z.number().int().min(100).max(10_000).default(1000), // L2
+    burstSize: z.number().int().min(1).max(10).default(3),                        // L2
   }).prefault({}),
   approvalRelay: z.object({
-    notifyMode: z.enum(['channel_card', 'admin_dm', 'both']).default('channel_card'),
-    adminDedupWindowMs: z.number().int().min(5000).max(300_000).default(30_000),
+    notifyMode: z.enum(['channel_card', 'admin_dm', 'both']).default('channel_card'), // L2
+    adminDedupWindowMs: z.number().int().min(5000).max(300_000).default(30_000),      // L2
   }).prefault({}),
 })
 ```

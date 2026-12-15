@@ -48,7 +48,7 @@ flowchart TB
   subgraph L1["L1 · 基础设施层 (Infrastructure)"]
     direction LR
     PROTO["@elysia-ai/protocol<br/>ctx.protocol<br/>MessageElement · InboundEvent<br/>ChannelTarget · ProtocolMethods"]
-    DB["@elysia-ai/database<br/>ctx.db<br/>Kysely + SQLite(默认)/PG · 11 张核心表"]
+    DB["@elysia-ai/database<br/>ctx.db<br/>Kysely + SQLite(默认)/PG · 12 张核心表"]
   end
 
   subgraph L0["L0 · 插件底座与配置外观 (Kernel Facade)"]

@@ -139,9 +139,13 @@ export class SessionUserError extends ElysiaError {
 | | `TOOL_GUARD_DENIED` | 403 | 否 | 工具调用被 G2 安全策略守卫拒绝 |
 | | `TOOL_GUARD_MONOTONICITY_VIOLATION` | 500 | 否 | 严重安全违规：外层拦截器企图将 `deny` 翻案改写为 `allow` |
 | | `TOOL_EXECUTION_TIMEOUT` | 504 | 是 | 工具在 G4 执行超时并已被 `AbortSignal` 强杀 |
-| **`WEBUI_*`** | `WEBUI_UNAUTHORIZED` | 401 | 否 | 缺少或携带无效的控制台认证令牌 |
-| | `WEBUI_RPC_METHOD_NOT_FOUND` | 404 | 否 | 调用了未注册的 WebUI RPC 方法 |
-| | `WEBUI_REPLAY_CURSOR_EXPIRED` | 410 | 否 | 断线补洞游标已滑出 1000 条内存环形缓冲窗口，客户端需全量刷新视图 |
+| **`WEBUI_*`** | `WEBUI_UNAUTHORIZED` | 401 | 否 | 缺少或携带无效的控制台认证凭证（`Authorization: Bearer` 或 `elysia_session` Cookie） |
+| | `WEBUI_FORBIDDEN` | 403 | 否 | 当前主体角色不足（例如 `observer` 调用 `owner` 写操作，或在 `auth.mode='token'` 下尝试账密登录） |
+| | `WEBUI_RPC_METHOD_NOT_FOUND` | 404 | 否 | 调用了未注册的 WebUI RPC 方法或未匹配的 `/api/ext/*` 路由 |
+| | `WEBUI_NOT_FOUND` | 404 | 否 | 查询的目标业务资源不存在（如会话、规则或策略记录不存在） |
+| | `WEBUI_RATE_LIMITED` | 429 | 是 | `POST /api/auth/login` 连续登录失败触发 5 分钟 5 次防爆破锁定（锁定期 15 分钟） |
+
+> **关于 WebSocket 断线补洞游标过期**：`WebuiWsGateway` 的有序事件回放环 `EventSeqRingBuffer` 默认容量为 **2000 帧**（配置范围 `200`–`20000`）。当客户端携带的 `lastSeq` 滑出 2000 帧回放窗口或服务端重启导致 `serverEpoch` 变化时，**不返回 HTTP 410**，而是在 `/api/ws` 通道内直接下发 `{ type: 'baseline_required', reason: 'cursor_expired' | 'epoch_changed', serverEpoch, clientBuildHash, currentSeq, baseline }` 控制帧并附带最新基线快照。完整控制面错误码清单见 [441-控制面与 RPC](../40-modules/webui/441-control-plane-and-rpc.md)。
 
 ---
 
@@ -211,7 +215,7 @@ turnLogger.info({ step: 1, model: 'openai/gpt-5' }, 'agent step started')
 1. **第一道：按字段名结构化擦除（Pino `redact`）**
    - 自动命中任意深度的敏感键名（大小写不敏感）：`*password*`、`*passwd*`、`*secret*`、`*token*`、`*apiKey*`、`*api_key*`、`*authorization*`、`*cookie*`、`*privateKey*`、`*private_key*`、`*credential*`，统一替换为 `"[REDACTED]"` 或 `"***"`。
 2. **第二道：按已注册密钥原文 + 高熵特征全文扫描**
-   - 即使某个第三方 SDK 把 API Key 拼进了纯文本 `Error.message`（例如 `"Request failed with key sk-proj-xxxxx"`），Secret Redactor 也会比对 `ctx.config` 注册的全部明文密钥值及常见凭证特征（`Bearer <token>`、URL 内嵌 `user:pass@host`），在落盘与推送前强制替换为 `"***"`。
+   - 即使某个第三方 SDK 把 API Key 拼进了纯文本 `Error.message`（例如 `"Request failed with key sk-proj-xxxxx"`），Secret Redactor 也会比对 `ctx.config` 注册的全部明文密钥值及常见凭证特征（`Bearer <token>`、`Basic <base64>`、`sk-*`、URL 内嵌 `user:pass@host`），在落盘与推送前强制替换为 `"***"`。其中 `Bearer` 扫描严格限定 RFC 6750 ASCII `b68` 字符集（遇到中文字符或标点即止，且保留 `"Bearer token"` / `"Bearer header"` 等普通英文说明词），避免误伤正常日志文案。
 
 ---
 

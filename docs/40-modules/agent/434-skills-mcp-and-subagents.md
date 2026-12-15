@@ -21,7 +21,7 @@
 | 维度 | 权威约定 |
 |---|---|
 | **所属核心包** | `@elysia-ai/agent`（L3 层），位于 `packages/agent/src/prompt/`、`packages/agent/src/mcp/`、`packages/agent/src/subagents/` |
-| **所属服务键** | 统一集成于 `ctx.agent`（通过 `ctx.agent.skills`、`ctx.agent.mcp`、`ctx.agent.subagents` 子命名空间或扁平方法暴露） |
+| **所属服务键** | 核心技能与子代理集成于 `ctx.agent`（通过 `spawnSubagent`、`forkSubagent`、`cancelSubagent`、`listSubagents` 及 `attachMcpProvider` / `ctx.agent.mcp` 暴露）；MCP 传输与服务端管理器由官方 L6 插件 `@elysia-ai/plugin-mcp`（`ctx.mcp`）提供并挂载 |
 | **强依赖** | `ctx.config`、`ctx.db`（子代理创建独立 `agent_sessions` 行并设置 `parent_session_id`）、`ctx.llm` |
 | **禁止依赖（红线 4）** | **严禁**依赖 `@elysia-ai/protocol`、`@elysia-ai/runtime`、`@elysia-ai/bot-agent`。子代理的审批镜像复用核心 `ApprovalBroker` 与 `agent/approval-requested` 事件，融合层天然可见，无需任何反向耦合。 |
 | **外部协议与目录边界** | 扫描项目根下 `skills`、`.elysia/skills` 与 `.agents/skills`（兼容行业生态）；MCP 支持 `stdio` 与 Streamable HTTP；预留进程外 ACP（Agent Client Protocol）后端适配器接口。 |
@@ -237,34 +237,23 @@ export interface SubagentManagerApi {
 ## 五、数据结构、存储与配置项
 
 ### 5.1 存储与事件映射
-- **Skill 加载事件**：调用 `skill.read` 时产出标准 `tool.call` + `tool.result`（正文作为模型可见事实），同时附加 `skill.loaded`（`surface = 'ephemeral'`, `ignorable = 1`）供审计统计；428 技能门判定严格基于 `deriveMessages(events)` 活跃窗口内是否存在该技能的完整 `tool.result`。
+- **Skill 加载事件**：调用 `skill.read` 时产出标准 `tool.call` + `tool.result`（正文作为模型可见事实），同时附加 `skill.loaded`（`surface = 'ephemeral'`，已移除冗余 `ignorable` 列）供审计统计；428 技能门判定严格基于 `deriveMessages(events)` 活跃窗口内是否存在该技能的完整 `tool.result`。
 - **子代理表关系**：每个子代理在 `agent_sessions` 写入独立行，填写真实 `parent_session_id`（利用物理外键与 `idx_agent_sessions_parent` 索引，WebUI 可一键展开父子调用树并聚合总 Token 成本）。
 - **审批镜像**：子代理触发审批时，`agent_approvals.session_id` 指向子代理自身 `subagentSessionId`，而 `agent/approval-requested` 事件与 `resolution_json` 元数据携带 `rootSessionId` / `parentSessionId`，供上层精准投递卡片到父群聊/私聊。
 
-### 5.2 配置项 Schema
+### 5.2 配置项 Schema（核插件分离边界）
+
+> **重要归属边界**：核心根配置 `elysia.config.json#agent` 保留 **`agent.skills`** 与 **`agent.subagents`** 两段（均标注为 **L2 重启生效**）；MCP 服务端清单与传输配置已从根 `agent.mcp.*` 移除，归属官方 L6 插件 `@elysia-ai/plugin-mcp` 的 `entries[i].config` 独立管理（支持 L1 子树热重载）。
 
 ```ts
 import { z } from 'zod'
 
-export const SkillsMcpSubagentsConfigSchema = z.object({
+/** 根配置 elysia.config.json#agent 中的 skills 与 subagents 段（均为 L2 重启生效） */
+export const CoreSkillsAndSubagentsConfigSchema = z.object({
   skills: z.object({
     roots: z.array(z.string()).default(['skills', '.elysia/skills', '.agents/skills']),
     indexTokenBudget: z.number().int().min(200).max(4000).default(800),
     enforceSkillGate428: z.boolean().default(true),
-  }).prefault({}),
-  mcp: z.object({
-    servers: z.array(z.object({
-      id: z.string().regex(/^[a-z0-9][a-z0-9_-]{0,31}$/),
-      transport: z.enum(['stdio', 'streamable_http']),
-      command: z.string().optional(),
-      args: z.array(z.string()).default([]),
-      url: z.string().url().optional(),
-      isolation: z.enum(['workspace', 'per_session']).default('workspace'),
-      deferredTools: z.boolean().default(true),
-      enabled: z.boolean().default(true),
-    })).default([]),
-    callTimeoutMs: z.number().int().min(1000).max(300_000).default(45_000),
-    maxReconnectAttempts: z.number().int().min(0).max(20).default(8),
   }).prefault({}),
   subagents: z.object({
     enabled: z.boolean().default(true),
@@ -273,6 +262,22 @@ export const SkillsMcpSubagentsConfigSchema = z.object({
     maxDepth: z.number().int().min(0).max(5).default(1),
     defaultMaxSteps: z.number().int().min(1).max(50).default(12),
   }).prefault({}),
+})
+
+/** L6 插件 @elysia-ai/plugin-mcp 的条目配置（位于 entries[i].config，而非根 agent.mcp） */
+export const McpPluginConfigSchema = z.object({
+  servers: z.array(z.object({
+    id: z.string().regex(/^[a-z0-9][a-z0-9_-]{0,31}$/),
+    transport: z.enum(['stdio', 'streamable_http']),
+    command: z.string().optional(),
+    args: z.array(z.string()).default([]),
+    url: z.string().url().optional(),
+    isolation: z.enum(['workspace', 'per_session']).default('workspace'),
+    deferredTools: z.boolean().default(true),
+    enabled: z.boolean().default(true),
+  })).default([]),
+  callTimeoutMs: z.number().int().min(1000).max(300_000).default(45_000),
+  maxReconnectAttempts: z.number().int().min(0).max(20).default(8),
 })
 ```
 

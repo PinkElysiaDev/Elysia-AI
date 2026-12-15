@@ -36,7 +36,7 @@
 
 ## 三、`elysia.config.json` 权威顶层结构与完整示例
 
-全仓 `elysia.config.json` 严格锁定 **7 个权威顶层键**：`$schema`、`schemaVersion`、`runtime`、`database`、`webui`、`agent`、`entries`。禁止在顶层随意追加未登记的私有键。
+全仓 `elysia.config.json` 严格锁定 **8 个权威顶层键**：`$schema`、`schemaVersion`、`runtime`、`database`、`webui`、`agent`、`fusion`、`entries`。禁止在顶层随意追加未登记的私有键（根节点采用 Zod `.strict()` 校验）。
 
 ### 3.1 完整带注释 JSONC 示例
 
@@ -51,7 +51,7 @@
   // 3. 运行时全局配置（绝大多数为 L0 热读生效）
   "runtime": {
     "prefixes": ["/", "."],
-    "nicknames": ["爱莉", "Elysia"],
+    "nicknames": ["爱莉希雅", "爱莉", "Elysia"],
     "defaultLocale": "zh-CN",
     "selfMessagePolicy": "observe-only",
     "strictSecrets": true,
@@ -86,7 +86,7 @@
     }
   },
 
-  // 5. 常驻控制平面 WebUI 配置（改监听端口/地址触发 L2 受控重启）
+  // 5. 常驻控制平面 WebUI 配置（改监听地址/端口/basePath/tls/ws.heartbeatMs/ws.replayBufferSize 触发 L2 受控重启；配置 webui.tls 时真实拉起 Node https.createServer）
   "webui": {
     "enabled": true,
     "host": "127.0.0.1",
@@ -97,16 +97,43 @@
     }
   },
 
-  // 6. Agent 内核全局默认参数（多数为 L0 热读生效）
+  // 6. Agent 内核全局默认参数（已清理无效 agent.memory.* / agent.mcp.* 及重复顶层扁平键，统一收敛至 agent.toolsSecurity.* 与 agent.compaction.*）
   "agent": {
     "defaultModel": "anthropic/claude-sonnet-4-5",
     "maxStepsPerTurn": 24,
     "maxConcurrentTurns": 8,
     "defaultTemperature": 0.7,
-    "approvalTimeoutMs": 300000
+    "compaction": {
+      "autoCompactRatio": 0.75,
+      "keepTailTurns": 4,
+      "maxReactiveCompactsPerTurn": 2,
+      "reactiveCompactMinReclaimRatio": 0.15
+    },
+    "toolsSecurity": {
+      "defaultToolTimeoutMs": 30000,
+      "maxParallelToolsPerStep": 6,
+      "approvalTimeoutMs": 300000
+    }
   },
 
-  // 7. 声明式插件 / 适配器 / Provider 条目数组（统一扁平契约，拒绝 ~name:id 魔法键）
+  // 7. Bot × Agent 融合层配置（大多数运行态参数为真 L0 热读；trigger.nicknames 缺省继承 runtime.nicknames ['爱莉希雅', '爱莉', 'Elysia']，按最长前缀优先匹配）
+  "fusion": {
+    "mode": "standard",
+    "defaultRoutingMode": "channel_shared",
+    "busyPolicy": "steer_or_followup",
+    "trigger": {
+      "directAutoReply": true,
+      "mention": true,
+      "replyToBot": true
+    },
+    "streaming": {
+      "editThrottleMs": 700,
+      "chunkMaxChars": 1800,
+      "showToolSummary": true
+    }
+  },
+
+  // 8. 声明式插件 / 适配器 / Provider 条目数组（统一扁平契约，拒绝 ~name:id 魔法键）
   "entries": [
     {
       "id": "adapter-tg-main",
@@ -173,9 +200,15 @@ export interface ElysiaRootConfig {
   readonly database: DatabaseConfig
   readonly webui: WebuiConfig
   readonly agent: AgentGlobalConfig
+  readonly fusion?: FusionConfig
   readonly entries: readonly ConfigEntry[]
 }
 ```
+
+> **核心配置瘦身与单一真相约定**：
+> 1. 长期记忆与 MCP 已解耦为官方 L6 插件（`@elysia-ai/plugin-memory`、`@elysia-ai/plugin-mcp`），核心 `agent` 根节点不再包含 `agent.memory.*` 或 `agent.mcp.*`，其配置统一写在对应 `entries[i].config` 中。
+> 2. 工具安全、审批与 OS 沙箱参数统一收敛于 `agent.toolsSecurity.*`（含 `agent.toolsSecurity.sandbox.{mode,workspaceRoot,allowNetwork,allowEscalationApproval,deniedPaths,envAllowlist,strictKernelIsolation}`），响应式压缩参数收敛于 `agent.compaction.{maxReactiveCompactsPerTurn,reactiveCompactMinReclaimRatio}`，已移除历史上重复的顶层扁平键（如顶层 `agent.approvalTimeoutMs`、`agent.sandbox`、`agent.maxReactiveCompactsPerTurn`）。
+> 3. `fusion.trigger.nicknames` 可选：省略时动态继承 `runtime.nicknames`（默认 `['爱莉希雅', '爱莉', 'Elysia']`），唤醒匹配按候选昵称**长度降序（最长优先）**匹配，避免短昵称（如 `"爱莉"`）抢先截断长昵称（如 `"爱莉希雅"`）。
 
 ---
 
@@ -218,7 +251,7 @@ export const AdapterConfig = z.object({
 所有密钥值一旦经 `ctx.config` 解析进入内存，立即注册进内核的 **Secret Redactor 集合**，触发四重零泄漏防线：
 
 1. **日志系统**：任何日志消息、异常堆栈、结构化字段中若出现已注册的密钥原文或敏感键名，一律替换为 `"***"`；
-2. **WebUI 配置接口**：`GET /api/config` 与配置快照 RPC 返回的敏感字段永远掩码为 `"***"`（附带元信息 `{ masked: true, source: 'secret' | 'env' }`），前端界面仅支持“填入新值覆盖”，**永远不提供“查看明文”接口**；
+2. **WebUI 配置接口**：`POST /api/rpc/config/getMasked` 返回的敏感字段永远脱敏为结构化掩码描述符 `{ masked: true, source: 'secret' | 'env' | 'plaintext', ref?, value: '***' }`，前端界面仅支持“填入新值覆盖”，**永远不提供“查看明文”接口**；
 3. **诊断包导出**：导出排障报告时自动剥离 `data/secrets.json` 并再次扫描掩码；
 4. **Agent 工具与 LLM 上下文**：`tools/post-execute` 闸门自动扫描工具输出，防止 Agent 误读环境变量或配置文件后把密钥发送到群聊里。
 
@@ -228,11 +261,11 @@ export const AdapterConfig = z.object({
 
 传统 Bot 框架一改配置就整机重启、聊天连接全断、正在思考的 Agent 全部腰斩、连 WebUI 控制台自己都白屏断线。Elysia-AI 把全部配置变更精确划分为 **L0 / L1 / L2 三级**，坚持“**最小扰动原则**”：
 
-| 级别 | 名称 | 重启范围 | WebUI 连接 | 典型覆盖配置项 |
+| 级别 | 名称 | 重启范围 | WebUI 连接 | 精确覆盖配置项（严格对齐 `packages/kernel/src/config/schema.ts`） |
 |---|---|---|---|---|
-| **L0** | **热读生效** | **0 重启**（仅原子替换内存快照 + 派发 `config/reconciled`） | 完全不断连 | 全局前缀 `runtime.prefixes`、昵称 `runtime.nicknames`、默认语言 `runtime.defaultLocale`、自发消息策略 `runtime.selfMessagePolicy`、严格已销毁会话守卫 `runtime.strictSessionDisposedGuard`、默认频道路由 `runtime.defaultChannelRouting`、权限等级表 `runtime.permissionLevels`、动态频道规则、日志级别 `runtime.log.level` 与内存环形缓冲容量 `runtime.log.ringBufferSize`（100–20000，L0 动态扩缩容）、Agent 默认温度 `agent.defaultTemperature`（直连 LLM 请求）/ 最大步数 / 并发限额 / 审批超时 |
-| **L1** | **精确子树热重载** | **仅重载受影响的插件 Fiber 及其下游依赖子树** | **完全不断连** | 修改任意 `entries[i].config`、增删或启停 `entries`、变更 `entries[i].filter` / `when`、变更 LLM Provider 密钥、开关文件日志 `runtime.log.file.enabled`（L1）、**同方言修改 `database.url` / `database.pool.*`** |
-| **L2** | **受控进程重启** | 由守护进程（Supervisor）优雅排水并拉起新主进程（退出码 `51`） | 自动重连 + 事件序号补洞零刷新恢复 | 修改 `webui.host` / `webui.port` / TLS 证书、日志轮转目录/配额 `runtime.log.file.{dir,maxFileSizeMb,maxDays}`、OpenTelemetry 导出配置 `runtime.otel.*`、**跨方言切换 `database.dialect`（SQLite ↔ PostgreSQL）**、升级已加载的底层 npm 包版本（ESM 模块图不可卸载）、更换 Node 运行时启动参数 |
+| **L0** | **热读生效** | **0 重启**（仅原子替换内存快照 + 派发 `config/reconciled`） | 完全不断连 | • **`runtime.*`**：`prefixes`、`nicknames`、`defaultLocale`、`fallbackLocale`、`i18nOverrides`、`selfMessagePolicy`、`maxSelfEchoHops`、`echoWindowMs`、`promptDefaultTimeoutMs`、`emitUserErrorFallback`、`strictSessionDisposedGuard`、`directNeedsPrefix`、`fuzzySuggest.*`、`strictSecrets`、`permissionLevels`、`defaultChannelRouting.*`、`filters.*`、`outbound.*`、`identity.autoProvisionUser`、`scheduler.{defaultTimezone,defaultMisfirePolicy,maxRetries,jobTimeoutMs,maxRemindersPerUser}`、`log.level`、`shutdown.*`<br>• **`webui.*`**：`auth.{mode,adminToken,sessionTtlMs,allowObserver}`、`trustedProxies`、`allowedOrigins`、`maxUploadBytes`、`ws.{maxBufferedBytes,volatileMaxBufferedBytes}`<br>• **`agent.*`**：`defaultModel`、`maxStepsPerTurn`、`maxConcurrentTurns`、`defaultTemperature`、`maxAutoContinuations`、`enableStreamingToolPrefetch`、`maxStopHookRetries`、`llmRequestTimeoutMs`、`maxQueuedSessions`、`maxQueuedTurnsPerSession`、`shutdownGraceMs`、`microcompact.*`、`compaction.{autoCompactRatio,keepTailTurns,summaryModelId}`、`toolsSecurity.{defaultToolTimeoutMs,maxParallelToolsPerStep,allowSelfApproval}`<br>• **`fusion.*`（真 L0 热读）**：`mode`、`delegatedPlatforms`、`defaultRoutingMode`、`autoForkOnQuote`、`trigger.*`、`ambient.{enabled,maxMessagesPerChannel}`、`coalesce.*`、`busyPolicy`、`streaming.*` |
+| **L1** | **精确子树热重载** | **仅重载受影响的插件 Fiber 及其下游依赖子树** | **完全不断连** | • 任意 `entries[*]` 增删、启停、修改 `config` / `filter` / `when` / `group` / `required`<br>• 文件日志配置 `runtime.log.file.{enabled,dir,maxFileSizeMb,maxDays}` 与 OpenTelemetry 导出配置 `runtime.otel.{enabled,serviceName,otlpEndpoint,headers}`<br>• **同方言修改 `database.url` / `database.pool.{max,min,idleTimeoutMs}`** |
+| **L2** | **受控进程重启** | 由守护进程（Supervisor）优雅排水并拉起新主进程（退出码 `51`） | 自动重连 + 事件序号补洞零刷新恢复 | • `schemaVersion`、**跨方言切换 `database.dialect`（SQLite ↔ PostgreSQL）**<br>• `webui.{enabled,host,port,basePath,tls.{certPath,keyPath,caPath},ws.{heartbeatMs,replayBufferSize}}`（注：配置 `webui.tls` 时底层真实挂载 Node `https.createServer`）<br>• 启动期固定容量的内核/运行时参数：`runtime.log.ringBufferSize`、`runtime.identity.{cacheMaxSize,cacheTtlMs,bindCodeTtlMs}`、`runtime.scheduler.{tickIntervalMs,leaseTimeoutMs,batchSize}`<br>• 启动期构造的 Agent/Fusion 参数：`agent.{llmTransientMaxRetries,spillThresholdBytes,spillPreviewChars}`、`agent.compaction.{maxReactiveCompactsPerTurn,reactiveCompactMinReclaimRatio}`、`agent.toolsSecurity.{eagerToolSoftLimit,approvalTimeoutMs,approvalSweepIntervalMs,autoApproveLowRiskReadOnly,sandbox.*}`、`agent.skills.*`、`agent.subagents.*`、`fusion.ambient.{maxAgeMs,maxCharsPerMessage,maxTrackedChannels}`、`fusion.rateLimit.*`、`fusion.approvalRelay.*`<br>• 升级已加载的底层 npm 包版本（ESM 模块图不可卸载）或更换 Node 启动参数 |
 
 ### 为什么同方言修改 `database.url` 可走 L1 热重载，而跨方言切换 `database.dialect` 走 L2？
 
@@ -318,7 +351,7 @@ export interface ConfigValidationIssue {
 
 ## 七、配置与密钥开发自查清单
 
-- [ ] 新增或修改核心配置项未破坏 `elysia.config.json` 7 个权威顶层键的单一真相结构。
+- [ ] 新增或修改核心配置项未破坏 `elysia.config.json` 8 个权威顶层键的单一真相结构。
 - [ ] 插件敏感字段均已在 Zod Schema 中标注 `.meta({ secret: true })`。
 - [ ] 配置文件写回路径全部走 `ctx.config.patch()`（`jsonc-parser` 保注释 + 原子 `rename` + Windows 锁重试），不存在手写 `fs.writeFile(JSON.stringify(...))`。
 - [ ] 明确标识了配置项的热更级别（L0 / L1 / L2），L0 配置通过 `ctx.config.getSnapshot()` 动态读取而不缓存死值。

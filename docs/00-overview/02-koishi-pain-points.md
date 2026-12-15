@@ -312,7 +312,7 @@ Elysia-AI 全面转向**结构化 JSONC + 强 Schema + 密钥物理分离 + 动�
    - 插件注册的 WebUI 扩展点使用确定性标识 `pluginId + ':' + slotId`（附带资源内容哈希 `assetHash`），替代随机 `Math.random()`；
    - 后端业务插件 L1 重载时，只要前端静态资源的 `assetHash` 没变，客户端完全不卸载、不重载 JS/CSS，更**永远不弹出全屏 Loading 遮罩**。
 5. **第五招：JSON Patch / 域切片事件流，取代全量广播**
-   - 后端事件流按主题（`config.patch`、`fiber.status`、`agent.stream`、`log.tail`）推送细粒度增量帧，前端采用订阅式精准重渲染，百个插件同时运行时列表滑动与编辑依然保持 60fps。
+   - 后端事件流按主题（`config.patch`、`plugin.delta`、`agent.stream`、`log.tail`）推送细粒度增量帧，前端采用订阅式精准重渲染，百个插件同时运行时列表滑动与编辑依然保持 60fps。
 
 ### 5.4 验证验收标准
 

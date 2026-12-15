@@ -106,9 +106,9 @@ Elysia-AI 并非拍脑袋空想的产物，而是建立在对四个一线开源�
 - **大白话**：静态的“系统骨架”（装了哪些插件、监听什么端口、选哪个模型通道）写进一份人眼和 AI 都能稳稳看懂、改不坏的 JSONC 文件；动态增长的“运营数据和状态”（几百个群的开关规则、用户权限策略、聊天记忆、审批单、配置修订历史）全部交给关系型数据库；敏感密钥（API Key、Bot Token、密码哈希）独立存放在密钥文件或环境变量里，绝不与普通配置混在一锅里。
 - **反面教训**：把所有东西全塞进一个 `koishi.yml`，既容易因为少打一个空格、QQ 群号忘加引号变数字而静默失效，又会让配置文件动辄上千行、夹杂明文 Token 无法入 Git，更扛不住 Agent 帮用户自动编辑配置时的缩进灾难。
 - **Elysia-AI 落地机制**：
-  - **静态骨架文件 `elysia.config.json`**：原生支持 **JSONC**（允许 `//` / `/* */` 注释与尾逗号），内置 `$schema` 强类型校验与**保留注释的原子写回**，结构严格收敛为顶层元信息与功能段（`$schema`、`schemaVersion`、`runtime`、`database`、`webui`、`agent`、`entries`），插件元信息（开关/过滤器/分组）与业务 `config` 彻底分离；
+  - **静态骨架文件 `elysia.config.json`**：原生支持 **JSONC**（允许 `//` / `/* */` 注释与尾逗号），内置 `$schema` 强类型校验与**保留注释的原子写回**，结构严格收敛为 8 个顶层元信息与功能段（`$schema`、`schemaVersion`、`runtime`、`database`、`webui`、`agent`、`fusion`、`entries`），插件元信息（开关/过滤器/分组）与业务 `config` 彻底分离；
   - **密钥物理分离**：敏感字段在 `elysia.config.json` 中只写 `${secret:openai.apiKey}` 或 `${env:TELEGRAM_BOT_TOKEN}` 占位符，真实密钥落盘在受限权限的 `data/secrets.json`（不入版本库）或系统环境变量；
-  - **动态状态入库**：使用 Kysely 驱动 SQLite（开箱默认）与 PostgreSQL（生产扩展），清晰管理 **11 张核心数据库表**（`schema_migrations`、`users`、`identities`、`channels`、`channel_rules`、`permission_policies`、`scheduled_jobs`、`agent_sessions`、`agent_events`、`agent_approvals`、`config_revisions`），每次配置修改同步记入 `config_revisions` 支持一键回滚；四维长期记忆表由官方插件 `@elysia-ai/plugin-memory`（`Elysia-Plugins`）按 `memory__entries` / `memory__extraction_cursors` 独立迁移管理。
+  - **动态状态入库**：使用 Kysely 驱动 SQLite（开箱默认）与 PostgreSQL（生产扩展），清晰管理 **12 张核心数据库表**（`schema_migrations`、`users`、`identities`、`identity_rebind_failures`、`channels`、`channel_rules`、`permission_policies`、`scheduled_jobs`、`agent_sessions`、`agent_events`、`agent_approvals`、`config_revisions`），每次配置修改同步记入 `config_revisions` 支持一键回滚；四维长期记忆表由官方插件 `@elysia-ai/plugin-memory`（`Elysia-Plugins`）按 `memory__entries` / `memory__extraction_cursors` 独立迁移管理。
 
 ### 理念六：务实工程、拒绝低收益造轮子
 

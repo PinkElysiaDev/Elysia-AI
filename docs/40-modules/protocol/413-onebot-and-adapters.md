@@ -366,7 +366,7 @@ export default definePlugin({
 2. **完整 `ChannelTarget`**：私聊严禁填 `guildId`（必须为 `undefined` 且 `isDirect: true`），支持 Thread 的平台务必回填 `threadId`。
 3. **如实声明 `BotCapabilities`**：所有字段必须基于平台真实上限填写，绝不虚报 `streamingEdit` 或过大的 `safeChunkLength`。
 4. **全量 `ctx.effect` 清理**：通过 `ctx.protocol.registerAdapter/registerBot` 托管，所有自定义定时器/连接全部挂入 `ctx.effect`。
-5. **敏感配置 `secret: true`**：所有 Token、AppSecret、SigningKey 在 Zod Schema 标注 `.meta({ secret: true })`，URL 凭证打日志前走 `redactUrlCredentials`。
+5. **敏感配置统一 `${secret:...}` / `${env:...}` 引用**：所有 Token、AppSecret、SigningKey 等凭证字段一律直接作为字符串字段定义在插件 Zod Schema 中并标注 `.meta({ secret: true })`（例如 `accessToken`、`webhookSecret`），通过 `${secret:<key>}` 或 `${env:<VAR>}` 占位符由内核统一解析注入；**严禁**再额外设计 `*SecretKey` / `*SecretName` 间接键名字段；URL 凭证打日志前走 `redactUrlCredentials`。
 6. **透传 `AbortSignal` 与限流退避**：所有 HTTP/WS 出站调用接受 `signal`，触达平台限流统一映射为 `ElysiaError('PROTO_RATE_LIMITED', { retryable: true, details: { retryAfterMs } })`。
 
 ---
@@ -394,15 +394,16 @@ export const OneBotConfigSchema = z.object({
   listen: z
     .object({
       host: z.string().default('127.0.0.1'),
-      port: z.number().int().min(1).max(65535).default(8080),
+      /** 允许 0 表示由操作系统分配临时空闲端口（常用于集成测试与动态容器端口） */
+      port: z.number().int().min(0).max(65535).default(8080),
       path: z.string().default('/onebot/v11/ws'),
       /** true 时尝试通过 ctx.get('webui', true) 调用 ctx.webui.registerPublicApp('/public/adapter-onebot', ...) 共端口挂载 */
       mountOnWebui: z.boolean().default(false),
     })
     .optional(),
-  /** 鉴权令牌（必须引用 ${secret:...} 或 ${env:...}，严禁明文） */
+  /** 鉴权令牌（统一使用 ${secret:...} 或 ${env:...} 引用，严禁明文或另造 *SecretKey 字段） */
   accessToken: z.string().min(1).optional().meta({ secret: true }),
-  /** HTTP Post Webhook HMAC-SHA1 验签密钥 */
+  /** HTTP Post Webhook HMAC-SHA1 验签密钥（统一使用 ${secret:...} / ${env:...} 引用） */
   webhookSecret: z.string().min(1).optional().meta({ secret: true }),
   /**
    * 仅限本地开发回环调试的显式免鉴权开关（默认 false）：

@@ -2,7 +2,7 @@
 
 > **文档定位**：本文件是将设计蓝图转化为代码的**唯一施工总图**，面向 Swarm 多代理并行协作编写——直接规定 **7 条全局代码风格铁律**、**8 步分阶段实施拓扑（Step 0 → Step 7）**、每个并行工作单元的**精确文件所有权、公开导出契约、必写测试与止步门禁**。
 >
-> **权威前置**：[12-仓库结构与 6 条红线](../10-architecture/12-repo-and-file-structure.md) · [20-插件与 15 核心服务](../20-conventions/20-plugin-and-service-api.md) · [21-24 权威事件](../20-conventions/21-events-and-pipeline.md) · [23-错误日志与 TS 红线](../20-conventions/23-errors-logging-and-style.md) · [30-11 表 DDL](../30-data/30-database-schema.md) · [50-测试与 G1–G6 门禁](./50-testing-and-quality.md) · [51-路线图与风险](./51-roadmap-and-risks.md) · 60-B 站直播套件总览 (`Elysia-Vtuber/docs/60-vtuber-plugins/60-vtuber-suite-overview.md`)
+> **权威前置**：[12-仓库结构与 6 条红线](../10-architecture/12-repo-and-file-structure.md) · [20-插件与 15 核心服务](../20-conventions/20-plugin-and-service-api.md) · [21-25 权威事件](../20-conventions/21-events-and-pipeline.md) · [23-错误日志与 TS 红线](../20-conventions/23-errors-logging-and-style.md) · [30-12 表 DDL](../30-data/30-database-schema.md) · [50-测试与 G1–G6 门禁](./50-testing-and-quality.md) · [51-路线图与风险](./51-roadmap-and-risks.md) · 60-B 站直播套件总览 (`Elysia-Vtuber/docs/60-vtuber-plugins/60-vtuber-suite-overview.md`)
 
 ---
 
@@ -27,7 +27,7 @@ node scripts/docs-check.mjs --strict-modules
 1. **TS 可擦除红线**：`strict: true`、`noUncheckedIndexedAccess: true`、`erasableSyntaxOnly: true`、`verbatimModuleSyntax: true`、`rewriteRelativeImportExtensions: true`、`moduleResolution: "NodeNext"`；全仓 **0 `enum`/`const enum`**（统一用 `as const` 对象 + 联合类型）、**0 装饰器**、**0 构造函数参数属性**、**0 CJS/`require.cache`**。
 2. **Zod v4 红线**：锁定 Zod v4；嵌套对象默认值一律使用 `.prefault({})`（仅 `z.record(...)` 豁免 `.default({})`）；配置 Schema 严格同步。
 3. **Cordis v4 单口锁版**：仅 `packages/kernel` 允许 `import 'cordis'` 且精确锁定 `"cordis": "4.0.0-rc.12"` + `patches/cordis@4.0.0-rc.12.patch`（V6 三项并发加固）；全仓事件订阅一律精确字符串键，**0 星号通配符**。
-4. **6 条依赖与数据红线**：① Cordis 单口隔离；② L0→L6 严格无环（含 `import type`）；③ `webui` 零硬依赖 `database` 且 `inject` 禁含 `'db'`；④ `agent` 零依赖 `protocol`/`runtime`；⑤ `"exports"` 白名单物理封死私有路径；⑥ **11 张核心表 + 3 张通用插件表 + 10 张直播插件表（合计 24 张表，`<plugin>__<table>`）**严格 Single-Writer，跨写入域严禁物理外键。
+4. **6 条依赖与数据红线**：① Cordis 单口隔离；② L0→L6 严格无环（含 `import type`）；③ `webui` 零硬依赖 `database` 且 `inject` 禁含 `'db'`；④ `agent` 零依赖 `protocol`/`runtime`；⑤ `"exports"` 白名单物理封死私有路径；⑥ **12 张核心表 + 3 张通用插件表 + 10 张直播插件表（合计 25 张表，`<plugin>__<table>`）**严格 Single-Writer，跨写入域严禁物理外键。
 5. **Swarm 文件所有权铁律**：同一 Wave 内任何两个 Worker 的文件所有权列表**严格零交集**；仅当上一 Wave 的类型/导出契约经 `@verifier` 验收通过后，下一 Wave 才消费其公开导出；所有 Worker 完成自检后先交 `@verifier`，**严禁擅自 `git commit`**。
 
 ---
@@ -61,7 +61,7 @@ node scripts/docs-check.mjs --strict-modules
 ```mermaid
 flowchart LR
   S0["Step 0\n工程骨架 · V6 补丁\n依赖门禁 · 烟雾测试"]
-  S1["Step 1 [M1]\nkernel + database(11表)\n+ cli 基础 + _test-utils"]
+  S1["Step 1 [M1]\nkernel + database(12表)\n+ cli 基础 + _test-utils"]
   S2["Step 2 [M2]\nprotocol + onebot + runtime\n+ agent 最小内核 + llm/tools\n+ bot-agent 基础融合"]
   S3["Step 3 [M3]\nwebui + webui-client\n+ starter\n(改 DB URL 零断连验收)"]
 
@@ -93,7 +93,7 @@ flowchart LR
 | 阶段 | 对应里程碑 | 前置依赖 | 并行工作单元数 | 核心交付范围 | 标志性止步门禁（Exit Gate） |
 |---|---|---|---|---|---|
 | **Step 0** | 工程基建 | 无 | 2 | 根配置、`cordis@4.0.0-rc.12` + V6 补丁、`check-deps.mjs`、实施计划 | V6 3 项并发单测通过；G1/G2/G5 全绿 |
-| **Step 1** | **M1** | Step 0 | 6（2 波） | `kernel` + `database`（11 表）+ `cli` 基础 + `_test-utils` | JSONC 保注释原子写 + `config_revisions` 落库 + 优雅关机码 `0` |
+| **Step 1** | **M1** | Step 0 | 6（2 波） | `kernel` + `database`（12 表）+ `cli` 基础 + `_test-utils` | JSONC 保注释原子写 + `config_revisions` 落库 + 优雅关机码 `0` |
 | **Step 2** | **M2** | Step 1 | 11（3 波） | `protocol` + `adapter-onebot` + `runtime` + `agent` 最小内核 + `llm-*` + `tools-core` + `bot-agent` 基础 | IT-01/IT-02 + 真机/Mock QQ 群指令+旁听+工具闭环 + 崩溃恢复 |
 | **Step 3** | **M3** | Step 2 | 3（2 波） | `webui` + `webui-client` + `starter` | **IT-04（改 `database.url` WebUI WS 0 断连）** + IT-05 + E2E-01~03 |
 | **Step 4A** | **M4** | Step 3 | 4（1 波） | Agent 全能力（五闸/CAS/压缩/记忆/SKILL428/MCP）+ 双向桥 + `scheduler` | 双端 CAS 单胜出 + 100 轮压缩稳态 + MCP 无损原子交换 + IT-03 |
@@ -130,10 +130,10 @@ node scripts/docs-check.mjs --strict-modules
 
 ---
 
-### Step 1 [M1] · 底座、11 表数据库与 CLI 基础闭环（文件级拆分）
+### Step 1 [M1] · 底座、12 表数据库与 CLI 基础闭环（文件级拆分）
 
-> **设计依据**：[401-内核外观](../40-modules/kernel/401-kernel-and-cordis.md)、[402-配置协调器](../40-modules/kernel/402-config-reconciler.md)、[403-插件装载器](../40-modules/kernel/403-loader-and-dev-hmr.md)、[30-11 表 DDL](../30-data/30-database-schema.md)、[31-迁移引擎](../30-data/31-storage-and-migrations.md)、[451-CLI 与守护](../40-modules/ops/451-cli-daemon-and-observability.md)。
-> **根治依赖倒挂**：`kernel` 与 `database`（11 张核心表全量 DDL）同在 M1 一次闭环，后续所有业务层直接落真表，零内存假库返工。
+> **设计依据**：[401-内核外观](../40-modules/kernel/401-kernel-and-cordis.md)、[402-配置协调器](../40-modules/kernel/402-config-reconciler.md)、[403-插件装载器](../40-modules/kernel/403-loader-and-dev-hmr.md)、[30-12 表 DDL](../30-data/30-database-schema.md)、[31-迁移引擎](../30-data/31-storage-and-migrations.md)、[451-CLI 与守护](../40-modules/ops/451-cli-daemon-and-observability.md)。
+> **根治依赖倒挂**：`kernel` 与 `database`（12 张核心表全量 DDL）同在 M1 一次闭环，后续所有业务层直接落真表，零内存假库返工。
 
 #### Wave 1A（3 个 Worker 完全并行，0 文件重叠）
 
@@ -161,7 +161,7 @@ node scripts/docs-check.mjs --strict-modules
 
 - **文件所有权（独占）**：
   - `packages/kernel/src/config/types.ts`（`HotReloadLevel`、`ConfigValidationIssue`、`JsoncPatchOp`、`ConfigPatchRequest`、`ConfigPatchResult`、`ConfigReconciledEvent`、`StaleWriteError`、`ConfigSnapshot`、`ConfigEntry`、`ElysiaRootConfig`、`ConfigService` 接口）
-  - `packages/kernel/src/config/schema.ts`（7 顶层键 `.strict()` Zod v4 Schema，嵌套对象一律 `.prefault({})`，敏感字段 `.meta({ secret: true })`，字段级 `reloadTier` 映射元数据）
+  - `packages/kernel/src/config/schema.ts`（8 顶层键 `.strict()` Zod v4 Schema，含 `fusion` 段；嵌套对象一律 `.prefault({})`，敏感字段 `.meta({ secret: true })`，字段级 `reloadTier` 映射元数据）
   - `packages/kernel/src/config/parser.ts`（`jsonc-parser` CST 偏移表 + 二分查 `1-based line:column` + RFC 6901 JSON Pointer 错误富化与修复建议）
   - `packages/kernel/src/config/writer.ts`（`jsonc-parser` `modify`/`applyEdits` 保注释编辑 + 三方路径冲突检测 + 滚动备份至 `data/backups/config/` + 同目录 `.tmp` → `fsync` → 原子 `rename` + Windows `EACCES`/`EBUSY`/`EPERM` 10 次线性退避 `25ms * k`）
   - `packages/kernel/src/config/diff-tier.ts`（脱敏 RFC 6902 Patch 计算、`changedPointers`、`affectedEntryIds`、最高热更等级 `L2 > L1 > L0` 决策器）
@@ -171,16 +171,16 @@ node scripts/docs-check.mjs --strict-modules
   - `packages/kernel/test/config-writer.test.ts`（保注释局部修改、无冲突三方合并、同路径冲突抛 `StaleWriteError(409)`、模拟 Windows `EBUSY` 重试成功与 10 次耗尽抛 `CONFIG_WRITE_LOCKED(503)` 且原文件完好）
   - `packages/kernel/test/when-evaluator.test.ts`（合法表达式求值、拒绝函数调用/原型链注入/超节点超深攻击用例）
 
-##### Unit `W1-3` · `@elysia-ai/database` 11 张核心表 DDL、SQLite 驱动与显式迁移引擎
+##### Unit `W1-3` · `@elysia-ai/database` 12 张核心表 DDL、SQLite 驱动与显式迁移引擎
 
 - **文件所有权（独占）**：
   - `packages/database/package.json`（`"exports": { ".": "./dist/index.js" }`，仅依赖 `@elysia-ai/kernel`、`kysely`、`better-sqlite3`）
   - `packages/database/tsconfig.json`
-  - `packages/database/src/schema.ts`（全部 11 张核心表的 Kysely 强类型 `DatabaseSchema`、`EventSurface`、`ApprovalStatus`、`MemoryNamespaceType` 等）
+  - `packages/database/src/schema.ts`（全部 12 张核心表的 Kysely 强类型 `DatabaseSchema`、`EventSurface`、`ApprovalStatus`、`IdentityRebindFailureStatus`、`MemoryNamespaceType` 等）
   - `packages/database/src/dialects/sqlite.ts`（`better-sqlite3` 连接封装、黄金 PRAGMA 组合 `WAL`/`NORMAL`/`busy_timeout=5000`/`foreign_keys=ON`/`cache_size=-32000`/`temp_store=MEMORY`/`wal_autocheckpoint=1000`、`BEGIN IMMEDIATE` 写事务助手、`wal_checkpoint(TRUNCATE)`）
   - `packages/database/src/migrations/types.ts`（`DbDialect`、`MigrationDefinition`、`MigrationRunReport`、`PluginMigrationContext`）
   - `packages/database/src/migrations/runner.ts`（显式前进迁移器：SHA-256 防篡改比对 Fail-Fast、SQLite 迁移前 `VACUUM INTO` 自动快照并滚动保留 10 份、插件 `<plugin_short_name>__` 双下划线白名单校验与保留前缀拦截、严禁跨写入域修改核心表）
-  - `packages/database/src/migrations/0001_init_core.ts`（一次性创建全部 11 张核心表、21 条索引、外键、`CHECK` 约束——含 `channels.routing_mode` 6 态、`permission_policies.effect IN ('allow', 'deny')`、`agent_approvals` 唯一约束）
+  - `packages/database/src/migrations/0001_init_core.ts`（一次性创建全部 12 张核心表、25 条核心索引、外键、`CHECK` 约束——含 `identity_rebind_failures`、`agent_approvals.justification`、`channels.routing_mode` 6 态、`permission_policies.effect IN ('allow', 'deny')`、`agent_approvals` 唯一约束）
 - **必写测试**：
   - `packages/database/test/migrations.test.ts`（空白库跑通 `0001_init_core` 断言 12 表/索引/CHECK 全生效、篡改 `checksumSource` 启动 Fail-Fast、`VACUUM INTO` 备份生成与 10 份滚动淘汰、插件迁移合法前缀通过与越权改核心表/非法前缀报错拦截）
   - `packages/database/test/sqlite-concurrency.test.ts`（`BEGIN IMMEDIATE` 并发写零 `SQLITE_BUSY`、20 路并发 `channels.flags` SQL 原子位运算零丢失）
@@ -282,11 +282,11 @@ pnpm.cmd run build
   - `packages/agent/src/llm/service.ts`（`LlmService` / `ctx.llm`：Provider 注册表、`llm/stream` 瀑布派发、`Retry-After` 退避与 Fallback、零密钥落日志）
   - `packages/agent/src/session/types.ts`（`AgentEventType`、`AgentEventRecord`、`AgentSessionRecord`、`DeliveryRoute` 不透明路由值对象、`PrincipalRef`）
   - `packages/agent/src/session/store.ts`（`EventAppender`：Per-Session 串行 Write Mutex + 单遍 Zod 校验 + `deepFreeze` + 原子递增 `agent_sessions.last_seq` 写入 `agent_events` + `emit('agent/event-appended')`；无损 `.jsonl` 游标流式导出）
-  - `packages/agent/src/session/projection.ts`（纯函数 `deriveMessages(events)`：定位最新 `surface = 'replace'` 锚点、严格跳过 `ignorable = 1` 与 `surface = 'ephemeral'`、紧凑渲染 `spill` 定位符）
+  - `packages/agent/src/session/projection.ts`（纯函数 `deriveMessages(events)`：定位最新 `surface = 'replace'` 锚点、严格跳过 `surface = 'ephemeral'`、紧凑渲染 `spill` 定位符）
   - `packages/agent/src/session/recovery.ts`（`recoverCrashedSessions()`：幂等扫描 `status = 'running'` 会话、为悬空 `tool.call` 追加 `TOOL_OUTCOME_UNKNOWN` 教学式合成结果 + `turn.aborted(reason='crash_recovered')`、超时 `agent_approvals` 置 `expired`）
   - `packages/agent/src/prompt/composer.ts`（M2 分段有序系统提示词组装器，预留 M4 记忆与 Skill 段落槽位）
 - **必写测试**：
-  - `packages/agent/test/projection.test.ts`（*Model-visible means logged*、`surface = 'replace'` 锚点切片、跳过 `ignorable = 1`/`ephemeral`、`spill` 预览渲染）
+  - `packages/agent/test/projection.test.ts`（*Model-visible means logged*、`surface = 'replace'` 锚点切片、跳过 `surface = 'ephemeral'`、`spill` 预览渲染）
   - `packages/agent/test/recovery.test.ts`（悬空 `tool.call` 补 `TOOL_OUTCOME_UNKNOWN`、连续跑 2 次完全幂等、过期审批收敛 `expired`）
   - `packages/agent/test/event-store-and-llm.test.ts`（Per-Session 并发写无 `seq` 冲突、深冻结防篡改、4 桶 Token 互斥统计）
 
@@ -424,7 +424,7 @@ pnpm.cmd run build
 
 | Wave | Unit ID | 包与文件所有权 | 核心导出与实现契约 | 必写测试 |
 |---|---|---|---|---|
-| **3A** | **W3-1** (`webui-backend`) | `packages/webui/{package.json,tsconfig.json,src/{contracts/*,auth.ts,ws-gateway.ts,routes/{diagnostics.ts,config.ts,approvals.ts,data-explorer.ts},service.ts,index.ts}}` | 导出 `@elysia-ai/webui`（`ctx.webui`）与纯类型子入口 `@elysia-ai/webui/contracts`；**严守红线 3：`inject = ['config', 'loader']`，零硬依赖 `database`**；`data/webui-auth.json` 独立鉴权（`owner`/`observer` RBAC）；Hono + `@hono/node-server` + `ws` 单端口复用；`EventSeqRingBuffer`（2000 帧）+ `lastSeq` 补洞 + `broadcastVolatile`；仅订阅 6 个精确白名单事件；提供 `/healthz`、`/readyz`、`registerRoute`/`registerRpc`/`registerSlot`/`registerMcpApp`/`registerPublicApp` | `packages/webui/test/{auth.test.ts,ws-replay.test.ts,no-db-resilience.test.ts}` |
+| **3A** | **W3-1** (`webui-backend`) | `packages/webui/{package.json,tsconfig.json,src/{contracts/*,auth.ts,ws-gateway.ts,routes/{diagnostics.ts,config.ts,approvals.ts,data-explorer.ts},service.ts,index.ts}}` | 导出 `@elysia-ai/webui`（`ctx.webui`）与纯类型零 Zod 子入口 `@elysia-ai/webui/contracts`；**严守红线 3：`inject = ['config', 'loader']`，零硬依赖 `database`**；`data/webui-auth.json` 独立鉴权（`owner`/`observer` RBAC）；Hono + `@hono/node-server`（支持 `webui.tls` 直连 Node `https.createServer`）+ `ws` 单端口复用；`EventSeqRingBuffer`（2000 帧）+ `lastSeq` 补洞 + `broadcastVolatile`；仅订阅 **7 个精确白名单事件**（6 有序 + 1 易失 `agent/turn-delta`）；提供 `/healthz`、`/readyz`、`/api/manifest`、`registerRoute`/`registerRpc`/`registerSlot`/`registerMcpApp`/`registerPublicApp` | `packages/webui/test/{auth.test.ts,ws-replay.test.ts,no-db-resilience.test.ts}` |
 | **3B** | **W3-2** (`webui-client`) | `packages/webui-client/{package.json,vite.config.ts,tsconfig.json,index.html,src/{main.tsx,lib/*,slots/*,components/*,pages/*}}` | React 19 + Vite 7 + TanStack Query v5 + Zustand v5 + Tailwind CSS v4 + Base UI/Radix + `motion/react` + `@tanstack/react-virtual`；仅 `import type` 自 `@elysia-ai/webui/contracts`；轻量 `SlotCore`（4 Kind × 3 Scope + ErrorBoundary `abdicate`）；5 大 MVP 页面（仪表盘、Zod 表单+JSONC 配置中心、稳定 ID 50 项 Filter Rule Builder + Dry-Run 高亮、实时日志流、基础对话流）；**严禁 `location.reload()`**，`clientBuildHash` 温和 Toast | `packages/webui-client/test/{slot-core.test.ts,rule-builder.test.tsx}` + 产物扫描零 Node 模块泄漏 |
 | **3B** | **W3-3** (`starter-and-m3-e2e`) | `Elysia-Plugins/apps/starter/**`；`apps/cli/src/bootstrap.ts`（补齐 P2 先起 `ctx.webui` 塔台）；`tests/integration/m3-control-plane.test.ts`；`tests/e2e/webui.spec.ts` | 开箱即用零代码模板（带中文注释 `elysia.config.json` + 示例 `skills/`）；串联 **IT-04**（修改 `database.url` 触发 L1 重载，WS `close` 次数严格 `= 0`）、**IT-05**（损坏 DB 启动 WebUI 仍 `ACTIVE` 可在线修复）、Playwright **E2E-01/02/03** | `tests/integration/m3-control-plane.test.ts`、`tests/e2e/webui.spec.ts` |
 
@@ -537,7 +537,7 @@ pnpm.cmd run build
 |---|---|---|---|
 | **W7B-1** (`agent-subagents`) | `packages/agent/src/subagents/{types.ts,profiles.ts,manager.ts,backend.ts}` | `spawn`（空白上下文+单调收窄工具白名单）与 `fork`（已完成轮次前缀分叉）、Markdown Profile 加载、`maxConcurrentSubagents = 8`、`maxSubagentDepth = 1`、父取消级联、审批镜像与后台结果回流 Durable Inbox、进程外 ACP `AgentExecutionBackend` 接缝 | `packages/agent/test/subagents.test.ts` |
 | **W7B-2** (`agent-sandbox`) | `packages/agent/src/tools/sandbox/{types.ts,linux-bwrap.ts,macos-seatbelt.ts,windows-guard.ts,factory.ts}` | `SandboxBackend`（`off`/`read-only`/`workspace-write`）、三端原生/受控实现、环境缺失严格 Fail-Closed（`TOOL_SANDBOX_UNAVAILABLE` 绝不裸跑）、受控单次提权 Justification Flow 强落 G3 审批 | `packages/agent/test/sandbox.test.ts` |
-| **W7B-3** (`database-postgres`) | `packages/database/src/dialects/postgres.ts`、`packages/database/src/migrations/pg-compat.ts`、`tests/integration/pg-contract.test.ts` | PostgreSQL 16+ 驱动（`pg`、`INT8` 安全解析、`JSONB` 编解码、连接池健康检查）；三仓 CI 分别实跑 SQLite + PG 16 双库 11 核心表 + 3 通用插件表 + 10 直播插件表（共 24 表）全量迁移与 CAS 契约测试 | `tests/integration/pg-contract.test.ts` |
+| **W7B-3** (`database-postgres`) | `packages/database/src/dialects/postgres.ts`、`packages/database/src/migrations/pg-compat.ts`、`tests/integration/pg-contract.test.ts` | PostgreSQL 16+ 驱动（`pg`、`INT8` 安全解析、`JSONB` 编解码、连接池健康检查）；三仓 CI 分别实跑 SQLite + PG 16 双库 12 核心表 + 3 通用插件表 + 10 直播插件表（共 25 表）全量迁移与 CAS 契约测试 | `tests/integration/pg-contract.test.ts` |
 | **W7B-4** (`webui-mcp-apps`) | `packages/webui/src/routes/mcp-apps.ts`、`packages/webui-client/src/components/McpAppSandbox.tsx`、`packages/webui-client/src/slots/sdk.ts` | 受限 `iframe`（无 `allow-same-origin` + 独立 `/apps/:pluginId/*` 禁 Cookie + `postMessage` JSON-RPC 桥）与 `SlotCore` 第三方扩展 SDK | `tests/e2e/mcp-apps-sandbox.spec.ts` |
 | **W7B-5** (`cli-daemon-otel-chaos`) | `apps/cli/src/{supervisor.ts,ipc.ts,commands/{dev.ts,web.ts,doctor.ts,export-session.ts}}`、`packages/kernel/src/logging/otel-bridge.ts`、`tests/chaos/**` | 轻量双进程 Supervisor（精确处理退出码 `0`/`1`/`51`/`52`、10s IPC 心跳 3 次超时回收、60s 5 次崩溃熔断）；`elysia dev` / `web` / `doctor` / `export-session`（脱敏 `.jsonl`）；OpenTelemetry OTLP Span 导出桥；L4 压力与混沌压测剧本（50 群×20 msg/s、`AbortSignal` 并发熔断、`SIGKILL` 强杀重启恢复） | `apps/cli/test/supervisor.test.ts`、`tests/chaos/{burst-soak.mjs,abort-storm.mjs,sigkill-recovery.mjs}` |
 

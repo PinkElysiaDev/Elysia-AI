@@ -1,6 +1,6 @@
 # 12 · 三仓架构、文件树与依赖规则（Multi-Repo Topology & Dependency Boundaries）
 
-> **一句话总结**：Elysia-AI 采用**三仓解耦的 pnpm 10 多仓协作体系**——**`Elysia-AI`（本仓，10 个 L0–L5 核心包 + CLI，11 张核心表）**、**`Elysia-Plugins`（11 个通用能力/IM 适配器/LLM Provider 插件 + `apps/starter`，3 张插件表）**、**`Elysia-Vtuber`（5 个 B 站直播插件 + 1 个可选 C++20 原生音频执行器 `native/audio-executor`，10 张插件表）**。用物理仓库与目录划分边界、用 `package.json` `exports` 封死私有路径、用默认 `link:../...` 实时软链接 + `ensure-built` 新鲜度守卫实现本地零漂移联调，并用 **6 条 CI 强制依赖红线**确保架构永不腐化。
+> **一句话总结**：Elysia-AI 采用**三仓解耦的 pnpm 10 多仓协作体系**——**`Elysia-AI`（本仓，10 个 L0–L5 核心包 + CLI，12 张核心表）**、**`Elysia-Plugins`（11 个通用能力/IM 适配器/LLM Provider 插件 + `apps/starter`，3 张插件表）**、**`Elysia-Vtuber`（5 个 B 站直播插件 + 1 个可选 C++20 原生音频执行器 `native/audio-executor`，10 张插件表）**。用物理仓库与目录划分边界、用 `package.json` `exports` 封死私有路径、用默认 `link:../...` 实时软链接 + `ensure-built` 新鲜度守卫实现本地零漂移联调，并用 **6 条 CI 强制依赖红线**确保架构永不腐化。
 >
 > **生活化类比**：如果把代码仓库比作一座现代化精装大楼，**目录结构就是承重墙与功能分区图，依赖红线就是建筑消防规范**——水电井（`kernel`）、地下管网（`database`/`protocol`）、业务楼层（`runtime`/`agent`/`bot-agent`）和顶楼独立塔台（`webui`）各归其位；谁也不能私自敲墙打洞接飞线（跨包引用内部文件或反向循环依赖），消防验收脚本（CI 门禁）每天巡检，发现违建当场拒收 PR。
 
@@ -12,7 +12,7 @@
 
 ```text
 <workspace-parent>/
-├── Elysia-AI/                            # L0–L5 极简核心底座（10 个包，11 张核心表）
+├── Elysia-AI/                            # L0–L5 极简核心底座（10 个包，12 张核心表）
 ├── Elysia-Plugins/                       # L6 通用能力 + IM 适配器 + LLM Provider + starter（12 个包，3 张插件表）
 └── Elysia-Vtuber/                        # L6 B 站直播套件 + C++20 音频执行器（5 个 TS 包 + 1 个 Native，10 张插件表）
 ```
@@ -37,7 +37,7 @@ Elysia-AI/
 ├── patches/
 │   └── cordis@4.0.0-rc.12.patch          # 最小化 V6 Fiber 并发加固与只读诊断导出补丁
 ├── scripts/
-│   ├── check-deps.mjs                    # 基于 TS Compiler API AST 的 6 条红线、24 表属主与禁语法门禁
+│   ├── check-deps.mjs                    # 基于 TS Compiler API AST 的 6 条红线、25 表属主与禁语法门禁
 │   ├── check-arch.mjs                    # check-deps.mjs 的 CLI 薄入口包装 (与文档命令保持兼容)
 │   ├── check-capabilities.mjs            # 全仓工具/指令能力点声明与默认权限档位一致性门禁（支持跨仓 manifest）
 │   ├── ensure-built.mjs                  # pretypecheck / precheck / pretest* 自动构建与兄弟仓产物新鲜度守卫
@@ -83,16 +83,16 @@ Elysia-AI/
 │   │   └── src/
 │   │       ├── index.ts                  # 公开出口：DatabaseService / Kysely Schema 类型 / 迁移 API
 │   │       ├── service.ts                # ctx.db：连接池管理、事务助手、config_revisions 监听落盘
-│   │       ├── schema.ts                 # 11 张核心表的 Kysely 强类型定义 (DatabaseSchema)
+│   │       ├── schema.ts                 # 12 张核心表的 Kysely 强类型定义 (DatabaseSchema)
 │   │       ├── invalidation.ts           # 单机/多实例缓存失效总线 (CacheInvalidationBus)
 │   │       ├── dialects/
 │   │       │   ├── sqlite.ts             # better-sqlite3 驱动 (WAL / busy_timeout / foreign_keys)
 │   │       │   └── postgres.ts           # pg 驱动适配 (真实 PostgreSQL 16 连接池与迁移兼容)
 │   │       └── migrations/
 │   │           ├── runner.ts             # 显式版本迁移引擎 (schema_migrations 表读写与校验和)
-│   │           ├── sql-guard.ts          # 严格单语句插件 SQL 迁移安全守卫 (R4-N8)
-│   │           ├── pg-compat.ts          # SQLite / PostgreSQL DDL 与查询方言适配辅助
-│   │           └── 0001_init_core.ts     # 11 张核心表初始 DDL 迁移脚本
+│   │           ├── sql-guard.ts          # 零依赖结构化 SQL 词法/语法与词法作用域 CTE 安全守卫
+│   │           ├── pg-compat.ts          # getDialectColumnTypes() 等 SQLite / PostgreSQL 方言适配辅助
+│   │           └── 0001_init_core.ts     # 12 张核心表（25 条核心索引）初始 DDL 迁移脚本
 │   │
 │   ├── protocol/                         # L1 · @elysia-ai/protocol
 │   │   ├── package.json
@@ -129,7 +129,7 @@ Elysia-AI/
 │   │       │   ├── ast.ts                # 过滤器 AST Schema、编译求值与双向 JSON 投影
 │   │       │   └── regex-guard.ts        # ReDoS 线性安全正则静态校验器
 │   │       ├── identity/
-│   │       │   ├── service.ts            # ctx.identity：跨平台用户归并 (读写 users / identities)
+│   │       │   ├── service.ts            # ctx.identity：跨平台用户归并 (读写 users / identities / identity_rebind_failures)
 │   │       │   └── bind-code.ts          # 私聊安全绑定验证码状态机
 │   │       ├── i18n/
 │   │       │   └── service.ts            # ctx.i18n：多语言模板与 MessageElement 同层插值
@@ -186,18 +186,18 @@ Elysia-AI/
 │   │   ├── package.json
 │   │   └── src/
 │   │       ├── index.ts
-│   │       ├── service.ts                # ctx.webui：Hono HTTP 宿主、静态托管、Slot/MCP App/PublicApp 注册表
+│   │       ├── service.ts                # ctx.webui：Hono HTTP/HTTPS(TLS) 宿主、/healthz /readyz /api/manifest、静态托管与扩展注册表
 │   │       ├── auth.ts                   # 本地独立鉴权 (读写 data/webui-auth.json、Host/Origin/反代策略)
 │   │       ├── ws-gateway.ts             # ws 双向通道、lastSeq 补洞、易失高频推送与 StreamHub 转发
-│   │       ├── contracts/                # @elysia-ai/webui/contracts 纯类型前后端通信协议子入口
+│   │       ├── contracts/                # @elysia-ai/webui/contracts 纯类型零 Zod 前后端通信协议子入口
 │   │       └── routes/
-│   │           ├── diagnostics.ts        # /healthz /readyz 脱敏探针、Fiber 树状态、启动错误与日志 API
-│   │           ├── config.ts             # Zod JSON Schema 导出、JSONC 校验预演与热更新提交
-│   │           ├── approvals.ts          # 跨端审批中心端点 (200 / 409 CAS 与双端脱敏)
-│   │           ├── channels.ts           # 频道列表、路由模式与动态 channel_rules 管理端点
-│   │           ├── permissions.ts        # 权限等级、能力点与 permission_policies 管理端点
-│   │           ├── mcp-apps.ts           # Mode B MCP Apps 沙箱静态资源与 CSP 托管端点
-│   │           └── data-explorer.ts      # 可选只读数据视图 (经 ctx.get('db', true) 降级访问)
+│   │           ├── diagnostics.ts        # system/*、diagnostics/* 与 identity/* (重绑失败诊断/重试) RPC
+│   │           ├── config.ts             # config/*、secrets/*、plugins/* 与 filters/* (含 channel_rules 管理) RPC
+│   │           ├── approvals.ts          # approvals/* 与 agent/* (会话/轨迹/记忆/取消) RPC
+│   │           ├── channels.ts           # channels/* (listBots/listChannels/updateRouting/getRoutingDiagnostics) RPC
+│   │           ├── permissions.ts        # permissions/* (等级表与 permission_policies 管理) RPC
+│   │           ├── mcp-apps.ts           # /apps/:pluginId/* 双模沙箱静态资源 CSP 托管与 mcpApps/* RPC
+│   │           └── data-explorer.ts      # explorer/* 可选只读数据视图 (经 ctx.get('db', true) 降级访问)
 │   │
 │   ├── webui-client/                     # L5 · @elysia-ai/webui-client（纯前端 SPA）
 │   │   ├── package.json
@@ -217,7 +217,7 @@ Elysia-AI/
     └── cli/                              # @elysia-ai/cli（唯一 CLI 入口 + 双进程轻量守护，处理退出码 51）
         ├── package.json
         └── src/
-            ├── bin.ts                    # elysia init/start/dev/web/config/secret/backup/doctor/export-session
+            ├── bin.ts                    # elysia init/start/dev/web/config/secret/backup/identity/doctor/export-session
             ├── supervisor.ts             # 轻量双进程守护 (监控子进程、启动宽限、退出码 51 与崩溃熔断)
             ├── bootstrap.ts              # Worker 进程五阶段冷启动编排 (P0 → P4) 与优雅关机
             └── commands/                 # 各子命令实现模块
@@ -269,7 +269,7 @@ Elysia-Vtuber/                            # ═══ 5 个直播插件 + 1 个�
 | 仓库与分类 | 目录 | npm 包名 | 层级 | 核心职责与对外服务 |
 |---|---|---|---|---|
 | **Core (1/10)** | `Elysia-AI/packages/kernel` | `@elysia-ai/kernel` | L0 | Cordis v4 隔离外观、JSONC/Zod 配置管线（`ctx.config`）、声明式插件树加载器（`ctx.loader`）、Pino 日志桥、L0 SSRF 防护与四层作用域原语 |
-| **Core (2/10)** | `Elysia-AI/packages/database` | `@elysia-ai/database` | L1 | Kysely 类型安全数据库连接（`ctx.db`）、SQLite 默认 / PostgreSQL 16 可选驱动、**11 张核心表**显式迁移引擎、严格单语句插件 SQL 守卫与 `config_revisions` 历史留档 |
+| **Core (2/10)** | `Elysia-AI/packages/database` | `@elysia-ai/database` | L1 | Kysely 类型安全数据库连接（`ctx.db`）、SQLite 默认 / PostgreSQL 16 可选驱动、**12 张核心表**显式迁移引擎、结构化 SQL 词法/语法插件守卫与 `config_revisions` 历史留档 |
 | **Core (3/10)** | `Elysia-AI/packages/protocol` | `@elysia-ai/protocol` | L1 | 跨平台消息元素/入站事件/持久 `ChannelTarget` 标准、Bot 托管（`ctx.protocol`）与 MessageEncoder 六阶段出站管线 |
 | **Core (4/10)** | `Elysia-AI/packages/runtime` | `@elysia-ai/runtime` | L2 | 传统 Bot 确定性运行时：`ctx.runtime`、`ctx.commands`、`ctx.permissions`、`ctx.filters`、`ctx.identity`、`ctx.i18n`、`ctx.scheduler` |
 | **Core (5/10)** | `Elysia-AI/packages/agent` | `@elysia-ai/agent` | L3 | 无平台层包依赖的纯 Agent 内核：`ctx.llm`、`ctx.agent`（Event-Sourced 日志、10 态 `TurnPhase` 状态机、五闸工具管道、审批、沙箱、Skill、子代理及 Memory/MCP SPI） |
@@ -296,7 +296,7 @@ Elysia-Vtuber/                            # ═══ 5 个直播插件 + 1 个�
 | **Vtuber (4/5)** | `Elysia-Vtuber/plugins/plugin-jukebox` | `@elysia-ai/plugin-jukebox` | L6 | 6 音源点歌台（`ctx.jukebox`）、歌单 CRUD 与 `/歌单` 指令、双重黑名单、空闲轮播与 5 张插件表 |
 | **Vtuber (5/5)** | `Elysia-Vtuber/plugins/plugin-live-studio` | `@elysia-ai/plugin-live-studio` | L6 | 直播导播台（`ctx.liveStudio`）：零 Token 即时规则、高密度攒批认知、三通道表达、5 路 OBS 叠加层与 5 大 Mode B MCP Apps（2 张插件表） |
 
-> **垂直套件与通用插件文档**：通用能力插件规范见 `Elysia-Plugins/docs/README.md`；B 站直播 Vtuber 官方插件套件规范见 `Elysia-Vtuber/docs/60-vtuber-plugins/60-vtuber-suite-overview.md`。全部插件表按 `<plugin>__<table>` 独立迁移（Core **11 表** + Plugins **3 表** + Vtuber **10 表** = **24 张总表**），零侵入 L0–L5 核心包。
+> **垂直套件与通用插件文档**：通用能力插件规范见 `Elysia-Plugins/docs/README.md`；B 站直播 Vtuber 官方插件套件规范见 `Elysia-Vtuber/docs/60-vtuber-plugins/60-vtuber-suite-overview.md`。全部插件表按 `<plugin>__<table>` 独立迁移（Core **12 表** + Plugins **3 表** + Vtuber **10 表** = **25 张总表**），零侵入 L0–L5 核心包。
 
 ---
 
@@ -332,9 +332,9 @@ Elysia-Vtuber/                            # ═══ 5 个直播插件 + 1 个�
 | **红线 3** | **控制平面禁硬绑数据库** | `@elysia-ai/webui` 严禁在 `dependencies` / `peerDependencies` 中硬依赖 `@elysia-ai/database`，且其 Cordis `inject` 清单严禁包含 `'db'`；数据浏览只允许通过 `ctx.get('db', true)` 做可选只读降级查询。 | `scripts/check-deps.mjs` 校验 `packages/webui/package.json` 与 `inject` 静态声明；专项单测验证“无 DB 启动 WebUI 100% 可用” |
 | **红线 4** | **纯 Agent 内核去平台层依赖** | `@elysia-ai/agent` 严禁依赖 `@elysia-ai/protocol`、`@elysia-ai/runtime`、`@elysia-ai/bot-agent`、`@elysia-ai/webui` 等平台层包（含 `import type`），严禁耦合具体聊天平台协议实现；允许记忆系统与会话路由使用平台中立的四维范围标识（`global` / `guild` / `channel` / `user`，对应 [432-session-log-and-memory.md](../40-modules/agent/432-session-log-and-memory.md)）及不透明路由元数据。 | `scripts/check-deps.mjs` 包依赖黑名单 + 独立无头测试（不装 `protocol`/`runtime` 独立跑通完整 Turn 闭环） |
 | **红线 5** | **物理封死私有内部路径** | 严禁任何包通过深层路径（如 `@elysia-ai/runtime/src/internal/...` 或相对路径 `../../agent/src/...`）越界导入他包内部文件。 | 每个核心包与插件 `package.json` 必须显式配置 `"exports"` 白名单（禁通配暴露 `src`），由 `scripts/check-deps.mjs` 与 `scripts/verify-exports.mjs` 双重校验，并配合 Node 24 模块解析物理报错 |
-| **红线 6** | **数据库表属主独占写入** | **11 张核心数据库表** + **3 张通用插件表** + **10 张 VTuber 插件表**（合计 **24 张表**）按属主模块实行**单写入者所有权（Single-Writer Ownership）**；跨模块只允许只读查询或调用属主模块暴露的 Service API，严禁绕过服务直接 `INSERT/UPDATE/DELETE` 他模块表。 | 代码审查 + `scripts/check-deps.mjs` 对 Kysely `.insertInto()` / `.updateTable()` / `.deleteFrom()` 与 `sql` 原生写语句的 AST 表名归属校验 |
+| **红线 6** | **数据库表属主独占写入** | **12 张核心数据库表** + **3 张通用插件表** + **10 张 VTuber 插件表**（合计 **25 张表**）按属主模块实行**单写入者所有权（Single-Writer Ownership）**；跨模块只允许只读查询或调用属主模块暴露的 Service API，严禁绕过服务直接 `INSERT/UPDATE/DELETE` 他模块表。 | 代码审查 + `scripts/check-deps.mjs` 对 Kysely `.insertInto()` / `.updateTable()` / `.deleteFrom()` 与 `sql` 原生写语句的 AST 表名归属校验 |
 
-### 3.3 11 张核心数据库表的单一写入属主矩阵（红线 6 落地点）
+### 3.3 12 张核心数据库表的单一写入属主矩阵（红线 6 落地点）
 
 | # | 表名 | 唯一允许写入的包与服务 | 允许只读查询的消费者 | 说明（完整 DDL 见 [30-database-schema.md](../30-data/30-database-schema.md)） |
 |---|---|---|---|---|
@@ -342,13 +342,14 @@ Elysia-Vtuber/                            # ═══ 5 个直播插件 + 1 个�
 | 2 | `config_revisions` | `@elysia-ai/database` (`ctx.db` 订阅 `config/reconciled`) | `webui` | 配置变更审计历史（不造成 L0→L1 反向依赖） |
 | 3 | `users` | `@elysia-ai/runtime` (`ctx.identity`) | `bot-agent`、`webui` | 跨平台统一用户主表 |
 | 4 | `identities` | `@elysia-ai/runtime` (`ctx.identity`) | `bot-agent`、`webui` | 平台账号 `(platform, platform_uid) → user_id` 绑定表 |
-| 5 | `channels` | `@elysia-ai/runtime` (`ctx.runtime`) | `bot-agent`、`webui` | 频道档案、路由模式与元数据 |
-| 6 | `channel_rules` | `@elysia-ai/runtime` (`ctx.filters`) | `bot-agent`、`webui` | 频道级过滤器与行为规则 |
-| 7 | `permission_policies` | `@elysia-ai/runtime` (`ctx.permissions`) | `bot-agent`、`webui` | 可扩展角色/策略权限图持久化表 |
-| 8 | `scheduled_jobs` | `@elysia-ai/runtime` (`ctx.scheduler`) | `webui` | 持久化定时任务与下次触发时间 |
-| 9 | `agent_sessions` | `@elysia-ai/agent` (`ctx.agent`) | `bot-agent`、`webui` | Agent 会话元数据、绑定 `ChannelTarget` 与运行状态 |
-| 10 | `agent_events` | `@elysia-ai/agent` (`ctx.agent`) | `bot-agent`、`webui` | Append-Only 事件溯源日志（只增不改） |
-| 11 | `agent_approvals` | `@elysia-ai/agent` (`ctx.agent`) | `bot-agent`、`webui` | 工具人工审批工单（CAS 状态机） |
+| 5 | `identity_rebind_failures` | `@elysia-ai/runtime` (`ctx.identity`) | `webui` (诊断)、CLI | 身份合并跨插件重绑失败持久队列（按 `listener_name` 定向重试，与 `scheduled_jobs` 严格解耦） |
+| 6 | `channels` | `@elysia-ai/runtime` (`ctx.runtime`) | `bot-agent`、`webui` | 频道档案、路由模式与元数据 |
+| 7 | `channel_rules` | `@elysia-ai/runtime` (`ctx.filters`) | `bot-agent`、`webui` | 频道级过滤器与行为规则 |
+| 8 | `permission_policies` | `@elysia-ai/runtime` (`ctx.permissions`) | `bot-agent`、`webui` | 可扩展角色/策略权限图持久化表 |
+| 9 | `scheduled_jobs` | `@elysia-ai/runtime` (`ctx.scheduler`，严格独占) | `webui` | 持久化定时任务与下次触发时间 |
+| 10 | `agent_sessions` | `@elysia-ai/agent` (`ctx.agent`) | `bot-agent`、`webui` | Agent 会话元数据、绑定 `ChannelTarget` 与运行状态 |
+| 11 | `agent_events` | `@elysia-ai/agent` (`ctx.agent`) | `bot-agent`、`webui` | Append-Only 事件溯源日志（只增不改） |
+| 12 | `agent_approvals` | `@elysia-ai/agent` (`ctx.agent`) | `bot-agent`、`webui` | 工具人工审批工单（CAS 状态机） |
 
 > 长期记忆表（`memory__entries`、`memory__extraction_cursors`）由 `Elysia-Plugins` 中的 `@elysia-ai/plugin-memory`（`ctx.memory`）通过 `plugin:memory` 迁移独占维护，见 `Elysia-Plugins/docs/61-plugin-memory.md`。
 
@@ -383,7 +384,7 @@ my-elysia-bot/                            # 用户部署根目录 (CWD)
 | `skills/**` | **强烈建议入库** | **P0 必备份** | 纯文本 Markdown + 元数据，作为团队知识资产版本化管理。 |
 | `data/elysia.db` | ❌ 禁止入库 | **P0 必备份** | 备份时使用 SQLite 在线备份 API（`VACUUM INTO` 或 `elysia backup`），禁止在 WAL 写入中直接裸拷破坏一致性。 |
 | `data/secrets.json` | ❌ **严禁入库** | **P0 加密备份** | POSIX 文件权限强制 `0600`；加载器在出口与日志脱敏器自动注册全部明文值指纹。 |
-| `data/webui-auth.json` | ❌ **严禁入库** | **P1 建议备份** | 仅存盐值哈希与 JWT/Session 签名密钥；忘记密码时可通过 `elysia auth reset` 本地离线重置。 |
+| `data/webui-auth.json` | ❌ **严禁入库** | **P1 建议备份** | 仅存盐值哈希与 Session 签名密钥；忘记密码时可通过 `elysia web auth-reset` 本地离线重置。 |
 | `data/spills/` | ❌ 禁止入库 | **P2 可选** | 存放超过上下文阈值的工具大返回（如万行日志/网页原文），支持按天数自动 GC 清理。 |
 | `data/logs/` | ❌ 禁止入库 | **P3 无需备份** | 仅作运行排障与审计留痕，按大小与保留天数自动滚动淘汰。 |
 
@@ -396,5 +397,5 @@ my-elysia-bot/                            # 用户部署根目录 (CWD)
 - 全链路生命周期与崩溃恢复：[13-lifecycle.md](./13-lifecycle.md)
 - 配置、密钥与无损写回规范：[22-config-and-secrets.md](../20-conventions/22-config-and-secrets.md)
 - 错误处理、日志与代码风格：[23-errors-logging-and-style.md](../20-conventions/23-errors-logging-and-style.md)
-- 数据库 11 张核心表设计：[30-database-schema.md](../30-data/30-database-schema.md)、[31-storage-and-migrations.md](../30-data/31-storage-and-migrations.md)
+- 数据库 12 张核心表设计：[30-database-schema.md](../30-data/30-database-schema.md)、[31-storage-and-migrations.md](../30-data/31-storage-and-migrations.md)
 - 自动化门禁与测试基线：[50-testing-and-quality.md](../50-engineering/50-testing-and-quality.md)
