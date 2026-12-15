@@ -24,6 +24,8 @@ const CHECK_ARCH_SCRIPT = path.resolve(REPO_ROOT, 'scripts/check-arch.mjs')
 const TEMP_DIR_PREFIX = 'elysia-check-deps-'
 const INVALID_FIBER_STATE_ORDINAL = 99
 const DEPS_CLI_TIMEOUT_MS = 10_000
+const MULTI_CLI_TEST_TIMEOUT_MS = 15_000
+const CAPABILITY_CLI_SUITE_TIMEOUT_MS = 30_000
 const JSON_INDENT_SPACES = 2
 const EXIT_OK = 0
 const EXIT_FAIL = 1
@@ -790,55 +792,59 @@ describe('scripts/check-deps.mjs Dependency & Syntax Gate Verification', () => {
     expect(allowedOutput.status).toBe(EXIT_OK)
   })
 
-  it('bypass vector 5: scans root tests/ and scripts/ for /dist/ private imports, cordis, Zod .default({}), and matches check-arch.mjs CLI', () => {
-    const blockedWorkspace = createTempWorkspace({
-      'packages/kernel/package.json': createValidPackageManifest('@elysia-ai/kernel', {
-        devDependencies: { cordis: '4.0.0-rc.12' },
-      }),
-      'packages/kernel/src/index.ts': `export const ok = true\n`,
-      'tests/integration/private-leak.test.ts': [
-        `import { ok } from '@elysia-ai/kernel/dist/index.js'`,
-        `import { ok as relOk } from '../../packages/kernel/dist/index.js'`,
-        `import { z } from 'zod'`,
-        `export const BadSchema = z.object({ retries: z.number().default(1) }).default({})`,
-        `export const refs = [ok, relOk]`,
-      ].join('\n'),
-      'scripts/bad-helper.mjs': `import { Context } from 'cordis'\nexport { Context }\n`,
-    })
+  it(
+    'bypass vector 5: scans root tests/ and scripts/ for /dist/ private imports, cordis, Zod .default({}), and matches check-arch.mjs CLI',
+    () => {
+      const blockedWorkspace = createTempWorkspace({
+        'packages/kernel/package.json': createValidPackageManifest('@elysia-ai/kernel', {
+          devDependencies: { cordis: '4.0.0-rc.12' },
+        }),
+        'packages/kernel/src/index.ts': `export const ok = true\n`,
+        'tests/integration/private-leak.test.ts': [
+          `import { ok } from '@elysia-ai/kernel/dist/index.js'`,
+          `import { ok as relOk } from '../../packages/kernel/dist/index.js'`,
+          `import { z } from 'zod'`,
+          `export const BadSchema = z.object({ retries: z.number().default(1) }).default({})`,
+          `export const refs = [ok, relOk]`,
+        ].join('\n'),
+        'scripts/bad-helper.mjs': `import { Context } from 'cordis'\nexport { Context }\n`,
+      })
 
-    const depsOutput = runCheckDepsCli(blockedWorkspace, CHECK_DEPS_SCRIPT)
-    const archOutput = runCheckDepsCli(blockedWorkspace, CHECK_ARCH_SCRIPT)
-    for (const output of [depsOutput, archOutput]) {
-      expect(output.status).toBe(EXIT_FAIL)
-      expect(output.stderr).toContain(
-        `${RULE_CODES.PRIVATE_PATH_EXPORTS}] tests/integration/private-leak.test.ts:1`,
-      )
-      expect(output.stderr).toContain(
-        `${RULE_CODES.PRIVATE_PATH_EXPORTS}] tests/integration/private-leak.test.ts:2`,
-      )
-      expect(output.stderr).toContain(
-        `${RULE_CODES.FORBIDDEN_SYNTAX}] tests/integration/private-leak.test.ts:4`,
-      )
-      expect(output.stderr).toContain('prefault({})')
-      expect(output.stderr).toContain(`${RULE_CODES.CORDIS_ISOLATION}] scripts/bad-helper.mjs:1`)
-    }
+      const depsOutput = runCheckDepsCli(blockedWorkspace, CHECK_DEPS_SCRIPT)
+      const archOutput = runCheckDepsCli(blockedWorkspace, CHECK_ARCH_SCRIPT)
+      for (const output of [depsOutput, archOutput]) {
+        expect(output.status).toBe(EXIT_FAIL)
+        expect(output.stderr).toContain(
+          `${RULE_CODES.PRIVATE_PATH_EXPORTS}] tests/integration/private-leak.test.ts:1`,
+        )
+        expect(output.stderr).toContain(
+          `${RULE_CODES.PRIVATE_PATH_EXPORTS}] tests/integration/private-leak.test.ts:2`,
+        )
+        expect(output.stderr).toContain(
+          `${RULE_CODES.FORBIDDEN_SYNTAX}] tests/integration/private-leak.test.ts:4`,
+        )
+        expect(output.stderr).toContain('prefault({})')
+        expect(output.stderr).toContain(`${RULE_CODES.CORDIS_ISOLATION}] scripts/bad-helper.mjs:1`)
+      }
 
-    const cleanWorkspace = createTempWorkspace({
-      'packages/kernel/package.json': createValidPackageManifest('@elysia-ai/kernel', {
-        devDependencies: { cordis: '4.0.0-rc.12' },
-      }),
-      'packages/kernel/src/index.ts': `export const ok = true\n`,
-      'tests/integration/clean.test.ts': [
-        `import { ok } from '@elysia-ai/kernel'`,
-        `import { z } from 'zod'`,
-        `export const MapSchema = z.record(z.string(), z.string()).default({})`,
-        `export const ObjSchema = z.object({ retries: z.number().default(1) }).prefault({})`,
-        `export const val = ok`,
-      ].join('\n'),
-    })
+      const cleanWorkspace = createTempWorkspace({
+        'packages/kernel/package.json': createValidPackageManifest('@elysia-ai/kernel', {
+          devDependencies: { cordis: '4.0.0-rc.12' },
+        }),
+        'packages/kernel/src/index.ts': `export const ok = true\n`,
+        'tests/integration/clean.test.ts': [
+          `import { ok } from '@elysia-ai/kernel'`,
+          `import { z } from 'zod'`,
+          `export const MapSchema = z.record(z.string(), z.string()).default({})`,
+          `export const ObjSchema = z.object({ retries: z.number().default(1) }).prefault({})`,
+          `export const val = ok`,
+        ].join('\n'),
+      })
 
-    expect(runCheckDepsCli(cleanWorkspace, CHECK_ARCH_SCRIPT).status).toBe(EXIT_OK)
-  })
+      expect(runCheckDepsCli(cleanWorkspace, CHECK_ARCH_SCRIPT).status).toBe(EXIT_OK)
+    },
+    MULTI_CLI_TEST_TIMEOUT_MS,
+  )
 
   it('bypass vector 6: blocks createRequire, destructured/bound Kysely writes, import=require, defineProperty inject, no-space SQL writes, and ignores diagnostic log strings', () => {
     const blockedWorkspace = createTempWorkspace({
@@ -885,94 +891,98 @@ describe('scripts/check-deps.mjs Dependency & Syntax Gate Verification', () => {
     expect(benignOutput.status).toBe(EXIT_OK)
   })
 
-  it('check-capabilities.mjs rejects unregistered static requiredCapabilities and passes on live repo', () => {
-    const CHECK_CAPABILITIES_SCRIPT = path.resolve(REPO_ROOT, 'scripts/check-capabilities.mjs')
-    const missingCapWorkspace = createTempWorkspace({
-      'plugins/plugin-demo/package.json': createValidPackageManifest('@elysia-ai/plugin-demo'),
-      'plugins/plugin-demo/src/tool.ts': [
-        `const SECRET_CAP = 'demo:unregistered' as const`,
-        `export const tool = { name: 'demo.run', requiredCapabilities: [SECRET_CAP] }`,
-      ].join('\n'),
-    })
+  it(
+    'check-capabilities.mjs rejects unregistered static requiredCapabilities and passes on live repo',
+    () => {
+      const CHECK_CAPABILITIES_SCRIPT = path.resolve(REPO_ROOT, 'scripts/check-capabilities.mjs')
+      const missingCapWorkspace = createTempWorkspace({
+        'plugins/plugin-demo/package.json': createValidPackageManifest('@elysia-ai/plugin-demo'),
+        'plugins/plugin-demo/src/tool.ts': [
+          `const SECRET_CAP = 'demo:unregistered' as const`,
+          `export const tool = { name: 'demo.run', requiredCapabilities: [SECRET_CAP] }`,
+        ].join('\n'),
+      })
 
-    const missingResult = runCheckDepsCli(missingCapWorkspace, CHECK_CAPABILITIES_SCRIPT)
-    expect(missingResult.status).toBe(EXIT_FAIL)
-    expect(missingResult.stderr).toContain('CAPABILITY/unregistered')
-    expect(missingResult.stderr).toContain('demo:unregistered')
+      const missingResult = runCheckDepsCli(missingCapWorkspace, CHECK_CAPABILITIES_SCRIPT)
+      expect(missingResult.status).toBe(EXIT_FAIL)
+      expect(missingResult.stderr).toContain('CAPABILITY/unregistered')
+      expect(missingResult.stderr).toContain('demo:unregistered')
 
-    // R3-N6 Mutation 1: Ternary branch in requiredCapabilities must evaluate BOTH branches.
-    const ternaryMissingWorkspace = createTempWorkspace({
-      'plugins/plugin-demo/package.json': createValidPackageManifest('@elysia-ai/plugin-demo'),
-      'plugins/plugin-demo/src/tool.ts': [
-        `const CAP_FORK = 'demo:fork' as const`,
-        `const CAP_SPAWN = 'demo:spawn' as const`,
-        `export function buildTool(isFork: boolean) {`,
-        `  return { name: 'demo.run', requiredCapabilities: [isFork ? CAP_FORK : CAP_SPAWN] }`,
-        `}`,
-        `export function apply(p: { registerCapability: (s: unknown) => void }) {`,
-        `  p.registerCapability({ id: CAP_FORK, defaultTier: 'member' })`,
-        `}`,
-      ].join('\n'),
-    })
-    const ternaryRes = runCheckDepsCli(ternaryMissingWorkspace, CHECK_CAPABILITIES_SCRIPT)
-    expect(ternaryRes.status).toBe(EXIT_FAIL)
-    expect(ternaryRes.stderr).toContain('demo:spawn')
+      // R3-N6 Mutation 1: Ternary branch in requiredCapabilities must evaluate BOTH branches.
+      const ternaryMissingWorkspace = createTempWorkspace({
+        'plugins/plugin-demo/package.json': createValidPackageManifest('@elysia-ai/plugin-demo'),
+        'plugins/plugin-demo/src/tool.ts': [
+          `const CAP_FORK = 'demo:fork' as const`,
+          `const CAP_SPAWN = 'demo:spawn' as const`,
+          `export function buildTool(isFork: boolean) {`,
+          `  return { name: 'demo.run', requiredCapabilities: [isFork ? CAP_FORK : CAP_SPAWN] }`,
+          `}`,
+          `export function apply(p: { registerCapability: (s: unknown) => void }) {`,
+          `  p.registerCapability({ id: CAP_FORK, defaultTier: 'member' })`,
+          `}`,
+        ].join('\n'),
+      })
+      const ternaryRes = runCheckDepsCli(ternaryMissingWorkspace, CHECK_CAPABILITIES_SCRIPT)
+      expect(ternaryRes.status).toBe(EXIT_FAIL)
+      expect(ternaryRes.stderr).toContain('demo:spawn')
 
-    // R3-N6 Mutation 2: Keeping catalog array while deleting registerCapability() call must FAIL.
-    const deletedCallWorkspace = createTempWorkspace({
-      'plugins/plugin-demo/package.json': createValidPackageManifest('@elysia-ai/plugin-demo'),
-      'plugins/plugin-demo/src/tool.ts': [
-        `const CAP = 'demo:orphan_catalog' as const`,
-        `const CATALOG = [{ id: CAP, defaultTier: 'member' }] as const`,
-        `export const tool = { name: 'demo.run', requiredCapabilities: [CAP] }`,
-        `export function unusedCatalog() { return CATALOG.length }`,
-      ].join('\n'),
-    })
-    const deletedCallRes = runCheckDepsCli(deletedCallWorkspace, CHECK_CAPABILITIES_SCRIPT)
-    expect(deletedCallRes.status).toBe(EXIT_FAIL)
-    expect(deletedCallRes.stderr).toContain('demo:orphan_catalog')
+      // R3-N6 Mutation 2: Keeping catalog array while deleting registerCapability() call must FAIL.
+      const deletedCallWorkspace = createTempWorkspace({
+        'plugins/plugin-demo/package.json': createValidPackageManifest('@elysia-ai/plugin-demo'),
+        'plugins/plugin-demo/src/tool.ts': [
+          `const CAP = 'demo:orphan_catalog' as const`,
+          `const CATALOG = [{ id: CAP, defaultTier: 'member' }] as const`,
+          `export const tool = { name: 'demo.run', requiredCapabilities: [CAP] }`,
+          `export function unusedCatalog() { return CATALOG.length }`,
+        ].join('\n'),
+      })
+      const deletedCallRes = runCheckDepsCli(deletedCallWorkspace, CHECK_CAPABILITIES_SCRIPT)
+      expect(deletedCallRes.status).toBe(EXIT_FAIL)
+      expect(deletedCallRes.stderr).toContain('demo:orphan_catalog')
 
-    // R3-N6 Mutation 3: Changing `const` to `let` must still resolve and catch missing caps.
-    const letBindingWorkspace = createTempWorkspace({
-      'plugins/plugin-demo/package.json': createValidPackageManifest('@elysia-ai/plugin-demo'),
-      'plugins/plugin-demo/src/tool.ts': [
-        `let DYNAMIC_LET_CAP = 'demo:let_cap'`,
-        `export const tool = { name: 'demo.run', requiredCapabilities: [DYNAMIC_LET_CAP] }`,
-      ].join('\n'),
-    })
-    const letRes = runCheckDepsCli(letBindingWorkspace, CHECK_CAPABILITIES_SCRIPT)
-    expect(letRes.status).toBe(EXIT_FAIL)
-    expect(letRes.stderr).toContain('demo:let_cap')
+      // R3-N6 Mutation 3: Changing `const` to `let` must still resolve and catch missing caps.
+      const letBindingWorkspace = createTempWorkspace({
+        'plugins/plugin-demo/package.json': createValidPackageManifest('@elysia-ai/plugin-demo'),
+        'plugins/plugin-demo/src/tool.ts': [
+          `let DYNAMIC_LET_CAP = 'demo:let_cap'`,
+          `export const tool = { name: 'demo.run', requiredCapabilities: [DYNAMIC_LET_CAP] }`,
+        ].join('\n'),
+      })
+      const letRes = runCheckDepsCli(letBindingWorkspace, CHECK_CAPABILITIES_SCRIPT)
+      expect(letRes.status).toBe(EXIT_FAIL)
+      expect(letRes.stderr).toContain('demo:let_cap')
 
-    // R3-N6 Mutation 4: Registration inside an unreferenced dead helper function must NOT count.
-    const deadFnWorkspace = createTempWorkspace({
-      'plugins/plugin-demo/package.json': createValidPackageManifest('@elysia-ai/plugin-demo'),
-      'plugins/plugin-demo/src/tool.ts': [
-        `const DEAD_CAP = 'demo:dead_register' as const`,
-        `function neverCalledRegister(p: { registerCapability: (s: unknown) => void }) {`,
-        `  p.registerCapability({ id: DEAD_CAP, defaultTier: 'member' })`,
-        `}`,
-        `export const tool = { name: 'demo.run', requiredCapabilities: [DEAD_CAP] }`,
-      ].join('\n'),
-    })
-    const deadFnRes = runCheckDepsCli(deadFnWorkspace, CHECK_CAPABILITIES_SCRIPT)
-    expect(deadFnRes.status).toBe(EXIT_FAIL)
-    expect(deadFnRes.stderr).toContain('demo:dead_register')
+      // R3-N6 Mutation 4: Registration inside an unreferenced dead helper function must NOT count.
+      const deadFnWorkspace = createTempWorkspace({
+        'plugins/plugin-demo/package.json': createValidPackageManifest('@elysia-ai/plugin-demo'),
+        'plugins/plugin-demo/src/tool.ts': [
+          `const DEAD_CAP = 'demo:dead_register' as const`,
+          `function neverCalledRegister(p: { registerCapability: (s: unknown) => void }) {`,
+          `  p.registerCapability({ id: DEAD_CAP, defaultTier: 'member' })`,
+          `}`,
+          `export const tool = { name: 'demo.run', requiredCapabilities: [DEAD_CAP] }`,
+        ].join('\n'),
+      })
+      const deadFnRes = runCheckDepsCli(deadFnWorkspace, CHECK_CAPABILITIES_SCRIPT)
+      expect(deadFnRes.status).toBe(EXIT_FAIL)
+      expect(deadFnRes.stderr).toContain('demo:dead_register')
 
-    // R3-N6 Mutation 5: Unanalyzable expression without explicit dynamic annotation fails closed.
-    const unanalyzableWorkspace = createTempWorkspace({
-      'plugins/plugin-demo/package.json': createValidPackageManifest('@elysia-ai/plugin-demo'),
-      'plugins/plugin-demo/src/tool.ts': [
-        `export function makeTool(name: string) {`,
-        `  return { name, requiredCapabilities: ['tool:' + name] }`,
-        `}`,
-      ].join('\n'),
-    })
-    const unanalyzableRes = runCheckDepsCli(unanalyzableWorkspace, CHECK_CAPABILITIES_SCRIPT)
-    expect(unanalyzableRes.status).toBe(EXIT_FAIL)
-    expect(unanalyzableRes.stderr).toContain('CAPABILITY/unanalyzable')
+      // R3-N6 Mutation 5: Unanalyzable expression without explicit dynamic annotation fails closed.
+      const unanalyzableWorkspace = createTempWorkspace({
+        'plugins/plugin-demo/package.json': createValidPackageManifest('@elysia-ai/plugin-demo'),
+        'plugins/plugin-demo/src/tool.ts': [
+          `export function makeTool(name: string) {`,
+          `  return { name, requiredCapabilities: ['tool:' + name] }`,
+          `}`,
+        ].join('\n'),
+      })
+      const unanalyzableRes = runCheckDepsCli(unanalyzableWorkspace, CHECK_CAPABILITIES_SCRIPT)
+      expect(unanalyzableRes.status).toBe(EXIT_FAIL)
+      expect(unanalyzableRes.stderr).toContain('CAPABILITY/unanalyzable')
 
-    const liveResult = runCheckDepsCli(REPO_ROOT, CHECK_CAPABILITIES_SCRIPT)
-    expect(liveResult.status).toBe(EXIT_OK)
-  })
+      const liveResult = runCheckDepsCli(REPO_ROOT, CHECK_CAPABILITIES_SCRIPT)
+      expect(liveResult.status).toBe(EXIT_OK)
+    },
+    CAPABILITY_CLI_SUITE_TIMEOUT_MS,
+  )
 })

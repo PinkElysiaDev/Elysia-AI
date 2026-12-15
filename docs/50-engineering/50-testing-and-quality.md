@@ -155,12 +155,12 @@ describe('Filter AST Engine (ctx.filters)', () => {
 在独立 Nightly / 发版前流水线中执行，使用真实操作系统进程和本地 SQLite 文件验证系统在极端恶劣条件下的韧性：
 
 1. **高并发多群消息突发（`tests/chaos/burst-soak.mjs`）**：
-   - **剧本**：启动完整内核与真实本地 SQLite WAL 文件，先执行 WAL 预热，再按可配置参数模拟多群高并发消息洪峰（CI 冒烟默认轻量规模，Nightly 扩展至 `--groups 100 --messages-per-group 50`；包含旁听缓冲、快路径指令与 Mock LLM Agent Turn）。
+   - **剧本**：启动完整内核与真实本地 SQLite WAL 文件，先执行 Wave 0 预热（预热阶段同样强制零 `SQLITE_BUSY` / 零未捕获异常），再连续执行多波（默认 `waves = 3`）多群高并发写入与并发 WAL 只读探针，波间执行 `wal_checkpoint(TRUNCATE)`（CI 冒烟默认 `50 群 × 20 条/群 × 3 波`，Nightly 扩展至 `--groups 100 --messages-per-group 50`）。
    - **自动化硬断言**：
-     - SQLite WAL 模式下 `SQLITE_BUSY` 未捕获异常数 = `0`；
+     - SQLite WAL 模式下预热与全部压测波次 `SQLITE_BUSY` 未捕获异常数 = `0`；
      - 同一 `ChannelTarget` 内排队 Turn 严格按 FIFO 顺序完成，无交叉串台；
-     - 快路径指令 P99 延迟 `< maxP99Ms`（默认 `50ms`）；
-     - 压测前后 RSS 内存增长率 `rssDeltaPct <= maxRssDeltaPct`（默认 `50%`，发版前长周期浸泡由人工在预发环境额外执行验证）。
+     - 50 路并发 WAL 写入队列下事件追加 P99 延迟 `< maxP99Ms`（默认 `250ms`，覆盖共享 CI 虚拟机磁盘同步抖动并拦截锁争用退化）；
+     - 多波次 RSS 内存增长率 `rssDeltaPct <= maxRssDeltaPct`（默认 `50%`）、波次线性斜率 `rssSlopeMiBPerWave <= 24 MiB/wave` 且峰值 `rssPeakMiB <= 512 MiB`（发版前长周期浸泡由人工在预发环境额外执行验证）。
 2. **工具执行中止信号（`tests/chaos/abort-storm.mjs`）熔断演练**：
    - **剧本**：并发启动多路包含长耗时工具的 Agent Turn，在运行窗口内随机注入三类真实中断：用户主动取消、工具超时、以及 **L1 Cordis 插件热卸载**（`hotUnloadInjectedCount >= 1`）。
    - **自动化硬断言**：
