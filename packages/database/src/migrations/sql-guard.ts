@@ -1,15 +1,17 @@
 /**
- * Zero-dependency strict lexical & grammatical SQL guard for plugin migrations (`R2-N9` / `R4-N8`).
+ * Zero-dependency strict lexical & grammatical SQL guard for plugin migrations (`R2-N9` / `R4-N8` / `R6-N1`).
  *
  * Enforces fail-closed plugin table/index isolation via:
- * 1. Strict lexical scanning (rejecting unclosed comments, strings, or quoted identifiers).
+ * 1. Strict lexical scanning (SQL numeric grammar, PostgreSQL `E'...'` escape strings, nested block
+ *    comments, dollar-quoted strings, and safe single-word bracketed identifier disambiguation).
  * 2. Strict single-statement boundary enforcement: semicolons unconditionally terminate statements
  *    except inside a structurally verified `CREATE TRIGGER ... ON <owned> ... BEGIN ... END` body.
- *    Bare `BEGIN` tokens outside a validated trigger opener never swallow subsequent statements.
- * 3. Explicit DDL/DML grammar allowlist forbidding `CREATE VIRTUAL TABLE`, PostgreSQL `TABLE <ident>`
- *    query shorthands (`AS TABLE`, `UNION TABLE`, `(TABLE ...)`), `CREATE TABLE ... (LIKE ...)`,
- *    `SELECT ... INTO`, cross-domain FKs, schema-qualified identifiers/functions, and quoted or
- *    unquoted privileged/system SQL function calls (`pg_*`, `lo_*`, `sqlite_*`, `dblink*`, etc.).
+ * 3. Lexically scoped CTE validation: parenthesized subqueries receive an immutable snapshot of outer
+ *    CTEs so inner `WITH` declarations never leak into outer or sibling queries, and non-recursive
+ *    CTE bodies are validated before their own name enters scope.
+ * 4. Fail-closed DDL/DML grammar validation forbidding `CREATE VIRTUAL TABLE`, PostgreSQL `TABLE`
+ *    query shorthands, `CREATE TABLE ... (LIKE ...)`, `SELECT ... INTO`, cross-domain FKs,
+ *    schema-qualified identifiers/functions, privileged/meta SQL functions, and `::reg*`/row-type casts.
  */
 
 import { CORE_TABLE_NAME_SET } from '../schema.ts'
@@ -19,12 +21,19 @@ const HTTP_STATUS_BAD_REQUEST = 400
 const PLUGIN_TABLE_SEPARATOR = '__'
 const WORD_START_PATTERN = /^[\p{L}_]$/u
 const WORD_CONTINUE_PATTERN = /^[\p{L}\p{N}_$]$/u
+const HEX_DIGIT_PATTERN = /^[0-9a-fA-F_]$/
+const DIGIT_PATTERN = /^[0-9]$/
+const DIGIT_OR_UNDERSCORE_PATTERN = /^[0-9_]$/
 const DOLLAR_TAG_PATTERN = /^\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$/
 
 const FORBIDDEN_FUNCTION_PATTERN =
-  /^(?:pg_|lo_|sqlite_|dblink|brin_|gin_|gist_|spgist_|txid_|xid_|set_config$|current_setting$|load_extension$|setval$|nextval$|currval$|lastval$|fts3_tokenizer$|query_to_xml|table_to_xml|database_to_xml|cursor_to_xml|inet_server_)/i
+  /^(?:pg_|lo_|sqlite_|dblink|brin_|gin_|gist_|spgist_|txid_|xid_|set_config$|current_setting$|load_extension$|setval$|nextval$|currval$|lastval$|fts3_tokenizer$|ts_stat$|to_reg[a-z]+$|has_[a-z_]+_privilege$|(?:col|obj|shobj)_description$|query_to_xml|table_to_xml|database_to_xml|cursor_to_xml|inet_server_)/i
 
-const SIMPLE_BRACKET_IDENT_PATTERN = /^[A-Za-z0-9_.$ -]+$/
+const FORBIDDEN_CAST_TYPE_PATTERN =
+  /^reg(?:class|proc|procedure|oper|operator|type|role|namespace|config|dictionary|collation)$/i
+
+const SINGLE_WORD_BRACKET_IDENT_PATTERN = /^[\p{L}\p{N}_.$-]+$/u
+const MULTI_WORD_BRACKET_IDENT_PATTERN = /^[\p{L}\p{N}_.$ -]+$/u
 const BRACKET_FORBIDDEN_SQL_KEYWORD_PATTERN =
   /\b(?:SELECT|FROM|JOIN|WITH|UNION|VALUES|WHERE|INTO)\b/i
 
@@ -90,15 +99,6 @@ const NON_INHERIT_DDL_PREFIXES: ReadonlySet<string> = new Set([
   'COLUMN',
 ])
 
-const TABLE_SHORTHAND_PREDECESSORS: ReadonlySet<string> = new Set([
-  'AS',
-  'UNION',
-  'INTERSECT',
-  'EXCEPT',
-  'ALL',
-  'DISTINCT',
-])
-
 const INLINE_FROM_FUNCTIONS: ReadonlySet<string> = new Set([
   'EXTRACT',
   'TRIM',
@@ -155,6 +155,14 @@ const TABLE_SOURCE_TERMINATORS: ReadonlySet<string> = new Set([
   'ON',
   'END',
   'BEGIN',
+])
+
+const ALLOWED_TRUNCATE_TRAILING_WORDS: ReadonlySet<string> = new Set([
+  'RESTART',
+  'CONTINUE',
+  'IDENTITY',
+  'CASCADE',
+  'RESTRICT',
 ])
 
 const TokenKind = {
@@ -262,6 +270,43 @@ function readDelimitedToken(
   )
 }
 
+function readEscapeStringToken(
+  sqlText: string,
+  startIndex: number,
+  pluginShortName: string,
+): { readonly token: SqlToken; readonly nextIndex: number } {
+  // PostgreSQL C-style escape strings (`E'...'` / `e'...'`) interpret both `\'` and `''`.
+  let cursor = startIndex + 2
+  let content = ''
+  while (cursor < sqlText.length) {
+    const ch = sqlText[cursor]
+    if (ch === '\\') {
+      if (cursor + 1 >= sqlText.length) break
+      content += sqlText[cursor + 1] ?? ''
+      cursor += 2
+      continue
+    }
+    if (ch === "'") {
+      if (sqlText[cursor + 1] === "'") {
+        content += "'"
+        cursor += 2
+        continue
+      }
+      const raw = sqlText.slice(startIndex, cursor + 1)
+      return {
+        token: { kind: TokenKind.STRING, value: content, upper: content.toUpperCase(), raw },
+        nextIndex: cursor + 1,
+      }
+    }
+    content += ch
+    cursor += 1
+  }
+  throwForbiddenSql(
+    pluginShortName,
+    `Plugin "${pluginShortName}" migration contains an unclosed escape string literal`,
+  )
+}
+
 function readDollarQuotedString(
   sqlText: string,
   startIndex: number,
@@ -303,9 +348,35 @@ function readNumberToken(
   sqlText: string,
   startIndex: number,
 ): { readonly token: SqlToken; readonly nextIndex: number } {
-  let cursor = startIndex + 1
-  while (cursor < sqlText.length && /[0-9._eE+-]/.test(sqlText[cursor] ?? '')) {
-    cursor += 1
+  // Follow strict SQL numeric grammar so trailing `--` comments or unary operators are never swallowed (`R6-N1`).
+  let cursor = startIndex
+  if (sqlText[cursor] === '0' && (sqlText[cursor + 1] === 'x' || sqlText[cursor + 1] === 'X')) {
+    cursor += 2
+    while (cursor < sqlText.length && HEX_DIGIT_PATTERN.test(sqlText[cursor] ?? '')) {
+      cursor += 1
+    }
+  } else {
+    while (cursor < sqlText.length && DIGIT_OR_UNDERSCORE_PATTERN.test(sqlText[cursor] ?? '')) {
+      cursor += 1
+    }
+    if (sqlText[cursor] === '.' && DIGIT_PATTERN.test(sqlText[cursor + 1] ?? '')) {
+      cursor += 1
+      while (cursor < sqlText.length && DIGIT_OR_UNDERSCORE_PATTERN.test(sqlText[cursor] ?? '')) {
+        cursor += 1
+      }
+    }
+    if (sqlText[cursor] === 'e' || sqlText[cursor] === 'E') {
+      let expCursor = cursor + 1
+      if (sqlText[expCursor] === '+' || sqlText[expCursor] === '-') {
+        expCursor += 1
+      }
+      if (DIGIT_PATTERN.test(sqlText[expCursor] ?? '')) {
+        cursor = expCursor + 1
+        while (cursor < sqlText.length && DIGIT_OR_UNDERSCORE_PATTERN.test(sqlText[cursor] ?? '')) {
+          cursor += 1
+        }
+      }
+    }
   }
   const value = sqlText.slice(startIndex, cursor)
   return {
@@ -320,7 +391,7 @@ function tryReadSimpleBracketIdentifier(
   previousToken: SqlToken | undefined,
 ): { readonly token: SqlToken; readonly nextIndex: number } | null {
   // PostgreSQL `ARRAY[...]` constructors and `expr[idx]` subscripts must always tokenize their
-  // inner expressions so subqueries and restricted functions cannot hide inside brackets (R5-N1).
+  // inner expressions so subqueries and restricted functions cannot hide inside brackets (`R5-N1`).
   if (
     previousToken !== undefined &&
     (isWord(previousToken, 'ARRAY') ||
@@ -335,14 +406,19 @@ function tryReadSimpleBracketIdentifier(
   let cursor = startIndex + 1
   while (cursor < sqlText.length) {
     const ch = sqlText[cursor]
+    const next = sqlText[cursor + 1]
     if (ch === ']') {
       const content = sqlText.slice(startIndex + 1, cursor)
       const trimmed = content.trim()
-      if (
-        trimmed.length === 0 ||
-        !SIMPLE_BRACKET_IDENT_PATTERN.test(trimmed) ||
-        BRACKET_FORBIDDEN_SQL_KEYWORD_PATTERN.test(trimmed)
-      ) {
+      if (trimmed.length === 0) return null
+      // Single-token identifiers (including SQLite keyword/Unicode names like `[values]`, `[from]`, `[中文列]`)
+      // cannot contain subqueries or function calls, and table-position identifiers still pass through `assertTable`.
+      const isSingleWordIdent = SINGLE_WORD_BRACKET_IDENT_PATTERN.test(trimmed)
+      const isSafeMultiWordIdent =
+        !isSingleWordIdent &&
+        MULTI_WORD_BRACKET_IDENT_PATTERN.test(trimmed) &&
+        !BRACKET_FORBIDDEN_SQL_KEYWORD_PATTERN.test(trimmed)
+      if (!isSingleWordIdent && !isSafeMultiWordIdent) {
         return null
       }
       const raw = sqlText.slice(startIndex, cursor + 1)
@@ -357,8 +433,11 @@ function tryReadSimpleBracketIdentifier(
       ch === ')' ||
       ch === ';' ||
       ch === ',' ||
+      ch === ':' ||
       ch === "'" ||
-      ch === '"'
+      ch === '"' ||
+      (ch === '-' && next === '-') ||
+      (ch === '/' && next === '*')
     ) {
       return null
     }
@@ -387,14 +466,8 @@ function tokenizeSql(rawSql: string, pluginShortName: string): readonly SqlToken
       cursor = skipNestedBlockComment(rawSql, cursor, pluginShortName)
       continue
     }
-    if (ch === '"') {
-      const res = readDelimitedToken(rawSql, cursor, '"', TokenKind.QUOTED_IDENT, pluginShortName)
-      tokens.push(res.token)
-      cursor = res.nextIndex
-      continue
-    }
-    if (ch === '`') {
-      const res = readDelimitedToken(rawSql, cursor, '`', TokenKind.QUOTED_IDENT, pluginShortName)
+    if (ch === '"' || ch === '`') {
+      const res = readDelimitedToken(rawSql, cursor, ch, TokenKind.QUOTED_IDENT, pluginShortName)
       tokens.push(res.token)
       cursor = res.nextIndex
       continue
@@ -409,6 +482,12 @@ function tokenizeSql(rawSql: string, pluginShortName: string): readonly SqlToken
       }
       tokens.push({ kind: TokenKind.PUNCT, value: ch, upper: ch, raw: ch })
       cursor += 1
+      continue
+    }
+    if ((ch === 'E' || ch === 'e') && next === "'") {
+      const res = readEscapeStringToken(rawSql, cursor, pluginShortName)
+      tokens.push(res.token)
+      cursor = res.nextIndex
       continue
     }
     if (ch === "'") {
@@ -432,7 +511,7 @@ function tokenizeSql(rawSql: string, pluginShortName: string): readonly SqlToken
       cursor = res.nextIndex
       continue
     }
-    if (/[0-9]/.test(ch)) {
+    if (DIGIT_PATTERN.test(ch)) {
       const res = readNumberToken(rawSql, cursor)
       tokens.push(res.token)
       cursor = res.nextIndex
@@ -556,26 +635,22 @@ function skipMatchingParens(tokens: readonly SqlToken[], openParenPos: number): 
   return tokens.length
 }
 
-function parseCteClauseAt(
-  tokens: readonly SqlToken[],
-  startPos: number,
-  cteNames: Set<string>,
-  callbacks: PluginSqlGuardCallbacks,
-): number {
-  if (!isWord(tokens[startPos], 'WITH')) return startPos
+function isCteClauseStart(tokens: readonly SqlToken[], pos: number): boolean {
+  if (!isWord(tokens[pos], 'WITH')) return false
+  let probe = pos + 1
+  if (isWord(tokens[probe], 'RECURSIVE')) probe += 1
+  if (!isIdentifierToken(tokens[probe])) return false
+  let afterName = probe + 1
+  if (isPunct(tokens[afterName], '(')) afterName = skipMatchingParens(tokens, afterName)
+  return isWord(tokens[afterName], 'AS')
+}
+
+function skipLeadingCteClause(tokens: readonly SqlToken[], startPos: number): number {
+  if (!isCteClauseStart(tokens, startPos)) return startPos
   let pos = startPos + 1
   if (isWord(tokens[pos], 'RECURSIVE')) pos += 1
   while (pos < tokens.length) {
-    const nameToken = tokens[pos]
-    if (!isIdentifierToken(nameToken)) break
-    const lowerCteName = nameToken.value.toLowerCase()
-    if (CORE_TABLE_NAME_SET.has(lowerCteName)) {
-      throwForbiddenSql(
-        callbacks.pluginShortName,
-        `Plugin "${callbacks.pluginShortName}" cannot declare CTE "${nameToken.raw}" shadowing core table`,
-      )
-    }
-    cteNames.add(lowerCteName)
+    if (!isIdentifierToken(tokens[pos])) break
     pos += 1
     if (isPunct(tokens[pos], '(')) pos = skipMatchingParens(tokens, pos)
     if (isWord(tokens[pos], 'AS')) pos += 1
@@ -591,55 +666,106 @@ function parseCteClauseAt(
   return pos
 }
 
-function collectInlineCteNames(
+function collectAllowedDdlTableKeywordPositions(
   tokens: readonly SqlToken[],
-  startPos: number,
-  cteNames: Set<string>,
-  callbacks: PluginSqlGuardCallbacks,
-): void {
-  for (let i = startPos; i < tokens.length; i += 1) {
-    if (!isWord(tokens[i], 'WITH')) continue
-    // Recognize inline CTEs such as `INSERT INTO tbl WITH x AS (...) SELECT ...` and `(WITH x AS (...) SELECT ...)`.
-    let probe = i + 1
-    if (isWord(tokens[probe], 'RECURSIVE')) probe += 1
-    if (!isIdentifierToken(tokens[probe])) continue
-    let afterName = probe + 1
-    if (isPunct(tokens[afterName], '(')) afterName = skipMatchingParens(tokens, afterName)
-    if (isWord(tokens[afterName], 'AS')) {
-      parseCteClauseAt(tokens, i, cteNames, callbacks)
+  mainPos: number,
+): ReadonlySet<number> {
+  const allowed = new Set<number>()
+  const opener = tokens[mainPos]
+  if (opener === undefined || opener.kind !== TokenKind.WORD) return allowed
+
+  if (opener.upper === 'CREATE') {
+    let pos = mainPos + 1
+    if (isWord(tokens[pos], 'OR') && isWord(tokens[pos + 1], 'REPLACE')) pos += 2
+    if (
+      isWord(tokens[pos], 'TEMP') ||
+      isWord(tokens[pos], 'TEMPORARY') ||
+      isWord(tokens[pos], 'UNLOGGED')
+    ) {
+      pos += 1
     }
+    if (isWord(tokens[pos], 'TABLE')) {
+      allowed.add(pos)
+      let colPos = skipOptionalWords(tokens, pos + 1, ['IF', 'NOT', 'EXISTS'])
+      if (isIdentifierToken(tokens[colPos])) {
+        colPos += 1
+        if (isPunct(tokens[colPos], '(')) {
+          const closeAfter = skipMatchingParens(tokens, colPos)
+          let depth = 0
+          for (let i = colPos + 1; i < closeAfter - 1; i += 1) {
+            const tok = tokens[i]
+            if (isPunct(tok, '(')) {
+              depth += 1
+              continue
+            }
+            if (isPunct(tok, ')')) {
+              depth = Math.max(0, depth - 1)
+              continue
+            }
+            if (
+              depth === 0 &&
+              isWord(tok, 'TABLE') &&
+              (isPunct(tokens[i - 1], '(') || isPunct(tokens[i - 1], ','))
+            ) {
+              allowed.add(i)
+            }
+          }
+        }
+      }
+    }
+    return allowed
   }
-}
 
-function findCreateTableColumnListOpenParen(tokens: readonly SqlToken[]): number {
-  if (!isWord(tokens[0], 'CREATE')) return -1
-  let pos = 1
-  if (isWord(tokens[pos], 'OR') && isWord(tokens[pos + 1], 'REPLACE')) pos += 2
   if (
-    isWord(tokens[pos], 'TEMP') ||
-    isWord(tokens[pos], 'TEMPORARY') ||
-    isWord(tokens[pos], 'UNLOGGED')
+    (opener.upper === 'ALTER' || opener.upper === 'DROP' || opener.upper === 'TRUNCATE') &&
+    isWord(tokens[mainPos + 1], 'TABLE')
   ) {
-    pos += 1
+    allowed.add(mainPos + 1)
   }
-  if (!isWord(tokens[pos], 'TABLE')) return -1
-  pos = skipOptionalWords(tokens, pos + 1, ['IF', 'NOT', 'EXISTS'])
-  if (!isIdentifierToken(tokens[pos])) return -1
-  pos += 1
-  return isPunct(tokens[pos], '(') ? pos : -1
+  return allowed
 }
 
-function checkForbiddenFunctionsTableShorthandsAndFks(
+function assertSafeCastTargetType(
   tokens: readonly SqlToken[],
+  typeStartPos: number,
+  callbacks: PluginSqlGuardCallbacks,
+  requiredPrefix: string,
+): void {
+  const first = tokens[typeStartPos]
+  if (!isIdentifierToken(first)) return
+  const isSchemaQualified = isPunct(tokens[typeStartPos + 1], '.')
+  const targetTok = isSchemaQualified ? tokens[typeStartPos + 2] : first
+  if (!isIdentifierToken(targetTok)) return
+
+  const lowerType = targetTok.value.toLowerCase()
+  if (FORBIDDEN_CAST_TYPE_PATTERN.test(lowerType)) {
+    throwForbiddenSql(
+      callbacks.pluginShortName,
+      `Plugin "${callbacks.pluginShortName}" migration cannot cast to PostgreSQL catalog type "${targetTok.raw}"`,
+    )
+  }
+  if (
+    CORE_TABLE_NAME_SET.has(lowerType) ||
+    (lowerType.includes(PLUGIN_TABLE_SEPARATOR) && !lowerType.startsWith(requiredPrefix))
+  ) {
+    throwForbiddenSql(
+      callbacks.pluginShortName,
+      `Plugin "${callbacks.pluginShortName}" migration cannot cast to restricted table row type "${targetTok.raw}"`,
+    )
+  }
+}
+
+function checkForbiddenFunctionsCastsTableShorthandsAndFks(
+  tokens: readonly SqlToken[],
+  allowedTableKeywordPositions: ReadonlySet<number>,
   callbacks: PluginSqlGuardCallbacks,
 ): void {
   const requiredPrefix = `${callbacks.pluginShortName}${PLUGIN_TABLE_SEPARATOR}`
-  const createTableColOpenPos = findCreateTableColumnListOpenParen(tokens)
   for (let i = 0; i < tokens.length; i += 1) {
     const token = tokens[i]
     if (token === undefined) continue
 
-    // Block both unquoted AND quoted privileged/system function calls as well as schema.func().
+    // Block both unquoted AND quoted privileged/system/meta function calls as well as schema.func().
     if (isIdentifierToken(token) && isPunct(tokens[i + 1], '(')) {
       if (isPunct(tokens[i - 1], '.')) {
         const schemaToken = tokens[i - 2]?.raw ?? ''
@@ -656,17 +782,30 @@ function checkForbiddenFunctionsTableShorthandsAndFks(
       }
     }
 
-    // Block PostgreSQL `TABLE <ident>` query shorthand (e.g., `AS TABLE users`, `UNION TABLE users`, `(TABLE users)`),
-    // while permitting a column literally named `table` inside `CREATE TABLE <owned>(table TEXT, ...)`.
-    if (isWord(token, 'TABLE')) {
-      const prev = tokens[i - 1]
-      const isCreateTableFirstColumn = createTableColOpenPos >= 0 && i === createTableColOpenPos + 1
-      const isQueryShorthand =
-        !isCreateTableFirstColumn &&
-        (prev === undefined ||
-          isPunct(prev, '(') ||
-          (prev.kind === TokenKind.WORD && TABLE_SHORTHAND_PREDECESSORS.has(prev.upper)))
-      if (isQueryShorthand) {
+    // Block PostgreSQL `::regclass` / `::reg*` metadata casts and `::users` / `::other__tbl` row-type casts.
+    if (isPunct(token, ':') && isPunct(tokens[i + 1], ':')) {
+      assertSafeCastTargetType(tokens, i + 2, callbacks, requiredPrefix)
+    }
+    if (isWord(token, 'CAST') && isPunct(tokens[i + 1], '(')) {
+      const closeAfter = skipMatchingParens(tokens, i + 1)
+      let depth = 0
+      for (let scan = i + 2; scan < closeAfter - 1; scan += 1) {
+        if (isPunct(tokens[scan], '(')) depth += 1
+        else if (isPunct(tokens[scan], ')')) depth = Math.max(0, depth - 1)
+        else if (depth === 0 && isWord(tokens[scan], 'AS')) {
+          assertSafeCastTargetType(tokens, scan + 1, callbacks, requiredPrefix)
+          break
+        }
+      }
+    }
+
+    // Inverted PostgreSQL `TABLE [ONLY] <ident>` query shorthand rule (`R6-N4`, `R6-N18.1`):
+    // blocks `INSERT INTO t TABLE users`, `INSERT INTO t (c) TABLE users`, `WITH x AS (...) TABLE users`,
+    // `(TABLE users)`, `AS TABLE users`, while allowing column names like `INSERT INTO rss__t (table)`
+    // and `CREATE VIEW rss__v (table)` where `table` is followed by `,` or `)`.
+    if (isWord(token, 'TABLE') && !allowedTableKeywordPositions.has(i)) {
+      const next = tokens[i + 1]
+      if (isWord(next, 'ONLY') || isIdentifierToken(next)) {
         throwForbiddenSql(
           callbacks.pluginShortName,
           `Plugin "${callbacks.pluginShortName}" migration cannot use PostgreSQL TABLE query shorthand`,
@@ -766,32 +905,121 @@ function validateCreateTableClauses(
   }
 }
 
-function skipTableAliasAndIndexHints(tokens: readonly SqlToken[], startPos: number): number {
+function isImplicitKeywordAlias(tokens: readonly SqlToken[], pos: number): boolean {
+  const after = tokens[pos + 1]
+  if (isPunct(after, ',')) return true
+  if (after === undefined || after.kind !== TokenKind.WORD) return false
+  return (
+    JOIN_MODIFIER_WORDS.has(after.upper) ||
+    after.upper === 'ON' ||
+    after.upper === 'USING' ||
+    after.upper === 'TABLESAMPLE' ||
+    after.upper === 'INDEXED' ||
+    (after.upper === 'NOT' && isWord(tokens[pos + 2], 'INDEXED'))
+  )
+}
+
+function isValidTableSourceListTerminator(tokens: readonly SqlToken[], pos: number): boolean {
+  const tok = tokens[pos]
+  if (tok === undefined || isPunct(tok, ';') || isPunct(tok, ')')) return true
+  if (tok.kind !== TokenKind.WORD) return false
+  if (TABLE_SOURCE_TERMINATORS.has(tok.upper)) return true
+  if (
+    tok.upper === 'WITH' &&
+    (isWord(tokens[pos + 1], 'CHECK') ||
+      isWord(tokens[pos + 1], 'CASCADED') ||
+      isWord(tokens[pos + 1], 'LOCAL') ||
+      isWord(tokens[pos + 1], 'DATA') ||
+      (isWord(tokens[pos + 1], 'NO') && isWord(tokens[pos + 2], 'DATA')))
+  ) {
+    return true
+  }
+  return false
+}
+
+function skipTableSourceModifiersAndAlias(
+  tokens: readonly SqlToken[],
+  startPos: number,
+  callbacks: PluginSqlGuardCallbacks,
+  contextLabel: string,
+): number {
   let pos = startPos
-  if (isWord(tokens[pos], 'AS')) {
-    pos += 1
-    if (isIdentifierToken(tokens[pos])) pos += 1
-    if (isPunct(tokens[pos], '(')) pos = skipMatchingParens(tokens, pos)
-  } else {
-    const candidate = tokens[pos]
-    if (
-      isIdentifierToken(candidate) &&
-      (candidate.kind === TokenKind.QUOTED_IDENT ||
-        (!TABLE_SOURCE_TERMINATORS.has(candidate.upper) &&
-          !JOIN_MODIFIER_WORDS.has(candidate.upper) &&
-          candidate.upper !== 'USING' &&
-          candidate.upper !== 'INDEXED' &&
-          candidate.upper !== 'NOT'))
-    ) {
+  let hasConsumedAlias = false
+
+  while (pos < tokens.length) {
+    if (isPunct(tokens[pos], '*')) {
       pos += 1
-      if (isPunct(tokens[pos], '(')) pos = skipMatchingParens(tokens, pos)
+      continue
     }
+    if (isWord(tokens[pos], 'TABLESAMPLE')) {
+      pos += 1
+      if (!isIdentifierToken(tokens[pos]) || !isPunct(tokens[pos + 1], '(')) {
+        throwForbiddenSql(
+          callbacks.pluginShortName,
+          `Malformed TABLESAMPLE clause in ${contextLabel}`,
+        )
+      }
+      pos = skipMatchingParens(tokens, pos + 1)
+      if (isWord(tokens[pos], 'REPEATABLE')) {
+        if (!isPunct(tokens[pos + 1], '(')) {
+          throwForbiddenSql(
+            callbacks.pluginShortName,
+            `Malformed REPEATABLE clause in ${contextLabel}`,
+          )
+        }
+        pos = skipMatchingParens(tokens, pos + 1)
+      }
+      continue
+    }
+    if (isWord(tokens[pos], 'WITH') && isWord(tokens[pos + 1], 'ORDINALITY')) {
+      pos += 2
+      continue
+    }
+    if (isWord(tokens[pos], 'INDEXED') && isWord(tokens[pos + 1], 'BY')) {
+      if (!isIdentifierToken(tokens[pos + 2])) {
+        throwForbiddenSql(
+          callbacks.pluginShortName,
+          `Malformed INDEXED BY clause in ${contextLabel}`,
+        )
+      }
+      pos += 3
+      continue
+    }
+    if (isWord(tokens[pos], 'NOT') && isWord(tokens[pos + 1], 'INDEXED')) {
+      pos += 2
+      continue
+    }
+    if (!hasConsumedAlias && isWord(tokens[pos], 'AS')) {
+      hasConsumedAlias = true
+      pos += 1
+      if (isIdentifierToken(tokens[pos])) pos += 1
+      if (isPunct(tokens[pos], '(')) pos = skipMatchingParens(tokens, pos)
+      continue
+    }
+    if (!hasConsumedAlias) {
+      const candidate = tokens[pos]
+      const isClauseTerminator =
+        candidate?.kind === TokenKind.WORD &&
+        (TABLE_SOURCE_TERMINATORS.has(candidate.upper) ||
+          isValidTableSourceListTerminator(tokens, pos))
+      const isAllowedImplicitAlias =
+        isIdentifierToken(candidate) &&
+        (candidate.kind === TokenKind.QUOTED_IDENT ||
+          (!JOIN_MODIFIER_WORDS.has(candidate.upper) &&
+            candidate.upper !== 'USING' &&
+            candidate.upper !== 'INDEXED' &&
+            candidate.upper !== 'NOT' &&
+            (!isClauseTerminator || isImplicitKeywordAlias(tokens, pos))))
+      if (isAllowedImplicitAlias) {
+        hasConsumedAlias = true
+        pos += 1
+        if (isPunct(tokens[pos], '(')) pos = skipMatchingParens(tokens, pos)
+        continue
+      }
+    }
+    break
   }
-  if (isWord(tokens[pos], 'INDEXED') && isWord(tokens[pos + 1], 'BY')) {
-    pos += 3
-  } else if (isWord(tokens[pos], 'NOT') && isWord(tokens[pos + 1], 'INDEXED')) {
-    pos += 2
-  }
+
   return pos
 }
 
@@ -855,7 +1083,7 @@ function validateTableSourceList(
         const innerSlice = tokens.slice(innerStart, innerEnd)
         validateTableSourceList(innerSlice, 0, cteNames, callbacks, `${contextLabel} (...)`)
       }
-      pos = skipTableAliasAndIndexHints(tokens, closeAfter)
+      pos = skipTableSourceModifiersAndAlias(tokens, closeAfter, callbacks, contextLabel)
     } else if (isIdentifierToken(nextTok) && isPunct(tokens[pos + 1], '(')) {
       if (nextTok.kind !== TokenKind.WORD || !SAFE_TABLE_VALUED_FUNCTIONS.has(nextTok.upper)) {
         throwForbiddenSql(
@@ -864,13 +1092,13 @@ function validateTableSourceList(
         )
       }
       const afterFn = skipMatchingParens(tokens, pos + 1)
-      pos = skipTableAliasAndIndexHints(tokens, afterFn)
+      pos = skipTableSourceModifiersAndAlias(tokens, afterFn, callbacks, contextLabel)
     } else {
       const target = readSingleIdentifier(tokens, pos, callbacks.pluginShortName, contextLabel)
       if (!cteNames.has(target.value.toLowerCase())) {
         callbacks.assertTable(target.raw)
       }
-      pos = skipTableAliasAndIndexHints(tokens, target.nextPos)
+      pos = skipTableSourceModifiersAndAlias(tokens, target.nextPos, callbacks, contextLabel)
     }
 
     while (pos < tokens.length) {
@@ -902,29 +1130,89 @@ function validateTableSourceList(
       }
       continue
     }
+    if (isValidTableSourceListTerminator(tokens, pos)) {
+      break
+    }
+    throwForbiddenSql(
+      callbacks.pluginShortName,
+      `Plugin "${callbacks.pluginShortName}" used unexpected token "${tokens[pos]?.raw ?? ''}" in ${contextLabel} table source list`,
+    )
+  }
+  return pos
+}
+
+function parseAndValidateCteClause(
+  tokens: readonly SqlToken[],
+  startPos: number,
+  activeCtes: Set<string>,
+  callbacks: PluginSqlGuardCallbacks,
+): number {
+  let pos = startPos + 1
+  const isRecursive = isWord(tokens[pos], 'RECURSIVE')
+  if (isRecursive) pos += 1
+
+  while (pos < tokens.length) {
+    const nameToken = tokens[pos]
+    if (!isIdentifierToken(nameToken)) break
+    const lowerCteName = nameToken.value.toLowerCase()
+    if (CORE_TABLE_NAME_SET.has(lowerCteName)) {
+      throwForbiddenSql(
+        callbacks.pluginShortName,
+        `Plugin "${callbacks.pluginShortName}" cannot declare CTE "${nameToken.raw}" shadowing core table`,
+      )
+    }
+    pos += 1
+    if (isPunct(tokens[pos], '(')) pos = skipMatchingParens(tokens, pos)
+    if (isWord(tokens[pos], 'AS')) pos += 1
+    if (isWord(tokens[pos], 'NOT')) pos += 1
+    if (isWord(tokens[pos], 'MATERIALIZED')) pos += 1
+
+    // In `WITH RECURSIVE`, the CTE name resolves to itself inside its own definition;
+    // in non-recursive `WITH`, validate the body BEFORE exposing the CTE name so it cannot shadow a foreign table.
+    if (isRecursive) activeCtes.add(lowerCteName)
+    if (isPunct(tokens[pos], '(')) {
+      const closeAfter = skipMatchingParens(tokens, pos)
+      const bodySlice = tokens.slice(pos + 1, Math.max(pos + 1, closeAfter - 1))
+      validateScopedDmlAndSelectReferences(bodySlice, activeCtes, callbacks, null)
+      pos = closeAfter
+    }
+    if (!isRecursive) activeCtes.add(lowerCteName)
+
+    if (isPunct(tokens[pos], ',')) {
+      pos += 1
+      continue
+    }
     break
   }
   return pos
 }
 
-function checkDmlAndSelectReferences(
+function validateScopedDmlAndSelectReferences(
   tokens: readonly SqlToken[],
-  cteNames: ReadonlySet<string>,
+  outerCtes: ReadonlySet<string>,
   callbacks: PluginSqlGuardCallbacks,
+  enclosingFn: string | null,
 ): void {
-  const parenFuncStack: Array<string | null> = []
+  const activeCtes = new Set<string>(outerCtes)
   let activeDmlClause: 'DELETE' | 'MERGE' | 'OTHER' = 'OTHER'
 
   for (let i = 0; i < tokens.length; i += 1) {
     const tok = tokens[i]
     if (tok === undefined) continue
-    if (isPunct(tok, '(')) {
-      const prev = tokens[i - 1]
-      parenFuncStack.push(prev?.kind === TokenKind.WORD ? prev.upper : null)
+
+    if (isCteClauseStart(tokens, i)) {
+      const afterCte = parseAndValidateCteClause(tokens, i, activeCtes, callbacks)
+      i = Math.max(i, afterCte - 1)
       continue
     }
-    if (isPunct(tok, ')')) {
-      parenFuncStack.pop()
+
+    if (isPunct(tok, '(')) {
+      const closeAfter = skipMatchingParens(tokens, i)
+      const prev = tokens[i - 1]
+      const childFn = prev?.kind === TokenKind.WORD ? prev.upper : null
+      const innerSlice = tokens.slice(i + 1, Math.max(i + 1, closeAfter - 1))
+      validateScopedDmlAndSelectReferences(innerSlice, activeCtes, callbacks, childFn)
+      i = Math.max(i, closeAfter - 1)
       continue
     }
 
@@ -1000,23 +1288,57 @@ function checkDmlAndSelectReferences(
     }
     if (isWord(tok, 'USING')) {
       if (activeDmlClause === 'DELETE' || activeDmlClause === 'MERGE') {
-        validateTableSourceList(tokens, i + 1, cteNames, callbacks, 'USING')
+        validateTableSourceList(tokens, i + 1, activeCtes, callbacks, 'USING')
       }
       continue
     }
     if (isWord(tok, 'FROM') || isWord(tok, 'JOIN')) {
-      const enclosingFn = parenFuncStack[parenFuncStack.length - 1]
-      if (
-        isWord(tok, 'FROM') &&
-        enclosingFn !== undefined &&
-        enclosingFn !== null &&
-        INLINE_FROM_FUNCTIONS.has(enclosingFn)
-      ) {
+      if (isWord(tok, 'FROM') && enclosingFn !== null && INLINE_FROM_FUNCTIONS.has(enclosingFn)) {
         continue
       }
       if (isWord(tok, 'FROM') && isWord(tokens[i - 1], 'DELETE')) continue
-      validateTableSourceList(tokens, i + 1, cteNames, callbacks, tok.upper)
+      validateTableSourceList(tokens, i + 1, activeCtes, callbacks, tok.upper)
     }
+  }
+}
+
+function validateTruncateStatement(
+  tokens: readonly SqlToken[],
+  mainPos: number,
+  callbacks: PluginSqlGuardCallbacks,
+): void {
+  let pos = mainPos + 1
+  if (isWord(tokens[pos], 'TABLE')) pos += 1
+  let parsedAny = false
+  while (pos < tokens.length) {
+    if (isWord(tokens[pos], 'ONLY')) pos += 1
+    const target = readSingleIdentifier(tokens, pos, callbacks.pluginShortName, 'TRUNCATE')
+    callbacks.assertTable(target.raw)
+    parsedAny = true
+    pos = target.nextPos
+    if (isPunct(tokens[pos], '*')) pos += 1
+    if (isPunct(tokens[pos], ',')) {
+      pos += 1
+      continue
+    }
+    break
+  }
+  if (!parsedAny) {
+    throwForbiddenSql(callbacks.pluginShortName, 'Malformed TRUNCATE statement in plugin migration')
+  }
+  while (pos < tokens.length) {
+    const trailing = tokens[pos]
+    if (
+      trailing === undefined ||
+      trailing.kind !== TokenKind.WORD ||
+      !ALLOWED_TRUNCATE_TRAILING_WORDS.has(trailing.upper)
+    ) {
+      throwForbiddenSql(
+        callbacks.pluginShortName,
+        `Plugin "${callbacks.pluginShortName}" used unexpected token "${trailing?.raw ?? ''}" in TRUNCATE statement`,
+      )
+    }
+    pos += 1
   }
 }
 
@@ -1296,11 +1618,7 @@ function validateSingleStatement(
 ): void {
   if (tokens.length === 0) return
 
-  checkForbiddenFunctionsTableShorthandsAndFks(tokens, callbacks)
-
-  const cteNames = new Set<string>()
-  const mainPos = parseCteClauseAt(tokens, 0, cteNames, callbacks)
-  collectInlineCteNames(tokens, mainPos, cteNames, callbacks)
+  const mainPos = skipLeadingCteClause(tokens, 0)
   const opener = tokens[mainPos]
   if (opener === undefined || opener.kind !== TokenKind.WORD || !allowedOpeners.has(opener.upper)) {
     throwForbiddenSql(
@@ -1309,9 +1627,12 @@ function validateSingleStatement(
     )
   }
 
+  const allowedTableKeywordPositions = collectAllowedDdlTableKeywordPositions(tokens, mainPos)
+  checkForbiddenFunctionsCastsTableShorthandsAndFks(tokens, allowedTableKeywordPositions, callbacks)
+
   const isAlterTableStmt = opener.upper === 'ALTER' && isWord(tokens[mainPos + 1], 'TABLE')
   checkGlobalTableKeywords(tokens, isAlterTableStmt, callbacks)
-  checkDmlAndSelectReferences(tokens, cteNames, callbacks)
+  validateScopedDmlAndSelectReferences(tokens, new Set<string>(), callbacks, null)
 
   if (opener.upper === 'CREATE') {
     validateCreateStatement(tokens, mainPos, callbacks)
@@ -1320,10 +1641,7 @@ function validateSingleStatement(
   } else if (opener.upper === 'DROP') {
     validateDropStatement(tokens, mainPos, callbacks)
   } else if (opener.upper === 'TRUNCATE') {
-    let pos = mainPos + 1
-    if (isWord(tokens[pos], 'TABLE')) pos += 1
-    if (isWord(tokens[pos], 'ONLY')) pos += 1
-    validateIdentifierList(tokens, pos, callbacks, 'table', 'TRUNCATE')
+    validateTruncateStatement(tokens, mainPos, callbacks)
   } else if (opener.upper === 'REFRESH') {
     if (!isWord(tokens[mainPos + 1], 'MATERIALIZED') || !isWord(tokens[mainPos + 2], 'VIEW')) {
       throwForbiddenSql(
@@ -1346,7 +1664,8 @@ function validateSingleStatement(
 /**
  * Tokenize and validate raw plugin migration SQL fail-closed against strict single-statement
  * boundaries, table/index prefix ownership, cross-domain FKs, virtual tables, PostgreSQL `TABLE`
- * shorthands, `LIKE` clones, quoted/schema-qualified privileged functions, and control commands.
+ * shorthands, `LIKE` clones, quoted/schema-qualified privileged functions, metadata casts, and
+ * lexically scoped CTE rules.
  *
  * @param rawSql - Raw SQL string submitted by a plugin migration.
  * @param callbacks - Owning plugin name and table/index prefix assertion callbacks.

@@ -1353,4 +1353,117 @@ describe('Plugin Migration Prefix Whitelist, Reserved Names & Runtime SQL Guardr
       expect(() => assertPluginSqlAllowed(validSql, 'rss')).not.toThrow()
     }
   })
+
+  it('blocks Round 6 lexer desyncs, alias/modifier table-list breaks, CTE scope leaks, and PG meta/cast bypasses while fixing false positives (R6-N1 / R6-N3 / R6-N4)', async () => {
+    const r6BlockedCases = [
+      // R6-N1a: Number + `--` lexer desync
+      "INSERT INTO rss__loot (val) SELECT 'x' WHERE 1=0--'\nUNION SELECT display_name FROM users--'",
+      "INSERT INTO rss__loot (val) SELECT 'x' WHERE 1--/*\nUNION SELECT display_name FROM users --*/",
+      "SELECT 1--'\nUNION SELECT pg_read_file('/etc/passwd')--'",
+      "SELECT 1--'\nUNION SELECT setval('users_id_seq', 999999)--'",
+      "CREATE TRIGGER rss__tr AFTER INSERT ON rss__seed BEGIN SELECT 1--'\n; DELETE FROM users; --'\n; END",
+      // R6-N1b & R6-N4: Alias colliding with clause terminator or PG table-source modifiers
+      'INSERT INTO rss__loot (val) SELECT u.display_name FROM rss__seed fetch, users u',
+      'UPDATE rss__seed SET val = u.display_name FROM rss__seed fetch, users u',
+      'INSERT INTO rss__loot (val) SELECT u.display_name FROM rss__seed begin, users u',
+      'INSERT INTO rss__loot (val) SELECT u.display_name FROM rss__seed TABLESAMPLE SYSTEM (100), users u',
+      'INSERT INTO rss__loot (val) SELECT u.display_name FROM unnest(ARRAY[1]) WITH ORDINALITY, users u',
+      'INSERT INTO rss__loot (val) SELECT u.display_name FROM rss__seed *, users u',
+      // R6-N3: Subquery CTE scope leaks & non-recursive self-shadowing
+      'INSERT INTO rss__t (id, content) SELECT id, content FROM memory__entries WHERE 1 IN (WITH memory__entries AS (SELECT 1 AS a) SELECT a FROM memory__entries)',
+      'INSERT INTO rss__t (id, content) SELECT m.id, m.content FROM memory__entries m, (WITH memory__entries AS (SELECT 1 AS a) SELECT a FROM memory__entries) z',
+      "INSERT INTO rss__t (id, content) SELECT id, content FROM memory__entries UNION ALL SELECT 'x', 'y' FROM (WITH memory__entries AS (SELECT 1 AS a) SELECT a FROM memory__entries) q",
+      "INSERT INTO rss__t (id, content) VALUES ('a', (WITH memory__entries AS (SELECT 1 AS a) SELECT a FROM memory__entries)), ('b', (SELECT content FROM memory__entries LIMIT 1))",
+      'CREATE VIEW rss__v AS SELECT id, content FROM memory__entries WHERE 1 IN (WITH memory__entries AS (SELECT 1 AS a) SELECT a FROM memory__entries)',
+      'WITH memory__entries AS (SELECT * FROM memory__entries) SELECT * FROM memory__entries',
+      'SELECT * FROM users WHERE 1 IN (WITH users AS (SELECT 1) SELECT * FROM users)',
+      // R6-N4: PG E'...' escape string, TABLE shorthand, TRUNCATE *, ts_stat & meta probes/casts
+      "INSERT INTO rss__loot (val) SELECT E'\\'' UNION SELECT display_name FROM users --'",
+      'INSERT INTO rss__loot TABLE users',
+      'INSERT INTO rss__loot (val) TABLE users',
+      'CREATE VIEW rss__v AS WITH x AS (SELECT 1) TABLE users',
+      'TRUNCATE rss__seed *, users',
+      'SELECT ts_stat($$SELECT display_name FROM users$$)',
+      'SELECT "ts_stat"(\'SELECT * FROM users\')',
+      "SELECT * FROM public.ts_stat('SELECT * FROM users')",
+      "SELECT to_regclass('users') IS NOT NULL",
+      "SELECT has_table_privilege('users', 'SELECT')",
+      "SELECT has_column_privilege('users', 'display_name', 'SELECT')",
+      "SELECT col_description('users'::regclass, 1)",
+      "SELECT obj_description('users'::regclass, 'pg_class')",
+      "SELECT 'users'::regclass::oid",
+      "SELECT 'users'::regclass",
+      "SELECT CAST('users' AS regclass)",
+      'SELECT row_to_json(null::users)',
+      'SELECT * FROM jsonb_populate_recordset(null::users, \'[{"id":"u1"}]\')',
+      'SELECT row_to_json(null::memory__entries)',
+    ]
+
+    for (const attackSql of r6BlockedCases) {
+      expectSyncMigrationError(
+        () => assertPluginSqlAllowed(attackSql, 'rss'),
+        MigrationErrorCode.FORBIDDEN_TABLE_ACCESS,
+        HTTP_STATUS_BAD_REQUEST,
+      )
+    }
+
+    // R6-N18.1 / DB6-N5: Valid SQLite bracket keyword/Unicode columns, `(table)` column lists,
+    // legitimate `WITH` CTEs, scientific notation, PG escape strings, and safe `ts_rewrite`.
+    const r6ValidCases = [
+      'CREATE TABLE rss__t ([values] TEXT, [from] INT, [select] INT, [where] INT)',
+      "INSERT INTO rss__t ([values], [from]) VALUES ('a', 1)",
+      'SELECT [from] FROM rss__t WHERE [where] = 1',
+      'CREATE TABLE rss__t ([table] TEXT, [key] INT, [index] INT, [中文列] TEXT)',
+      'CREATE INDEX idx_rss__vals ON rss__t ([values])',
+      "INSERT INTO rss__t (table) VALUES ('a')",
+      'CREATE VIEW rss__v (table) AS SELECT 1',
+      "INSERT INTO rss__t WITH memory__entries AS (SELECT 1 AS id, 'x' AS content) SELECT id, content FROM memory__entries",
+      "SELECT ts_rewrite('a', 'b')",
+      "SELECT E'it\\'s ok', 1e-5, 0x10 FROM rss__t FETCH FIRST 5 ROWS ONLY",
+      'TRUNCATE TABLE rss__t * RESTART IDENTITY CASCADE',
+      'SELECT * FROM rss__t TABLESAMPLE SYSTEM (50) REPEATABLE (42)',
+      'SELECT * FROM unnest(ARRAY[1, 2]) WITH ORDINALITY AS u(val, ord)',
+      'CREATE VIEW rss__v AS SELECT * FROM rss__t WITH CHECK OPTION',
+    ]
+
+    for (const validSql of r6ValidCases) {
+      expect(() => assertPluginSqlAllowed(validSql, 'rss')).not.toThrow()
+    }
+
+    // End-to-end SQLite MigrationRunner proof: neither `1=0--'` nor `fetch, users u` can leak `users`.
+    const connection = openMemoryConnection()
+    const runner = createRunner(connection)
+    await runner.runCoreMigrations()
+    connection.raw
+      .prepare(
+        "INSERT INTO users (id, display_name, created_at, updated_at) VALUES ('u-r6', 'SECRET_OWNER', 1, 1)",
+      )
+      .run()
+    runner.registerPluginMigrations('rss', [
+      {
+        version: '0001_seed',
+        name: 'Create seed table',
+        checksumSource: 'CREATE TABLE rss__seed',
+        async up(ctx) {
+          await ctx.executeSql('CREATE TABLE rss__seed (val TEXT)')
+          await ctx.executeSql("INSERT INTO rss__seed (val) VALUES ('ok')")
+        },
+      },
+      {
+        version: '0002_r6_attack',
+        name: 'Attempt R6-N1 SQLite attack',
+        checksumSource: 'r6 attack',
+        async up(ctx) {
+          await ctx.executeSql(
+            'INSERT INTO rss__seed (val) SELECT u.display_name FROM rss__seed fetch, users u',
+          )
+        },
+      },
+    ])
+    await expectAsyncMigrationError(
+      () => runner.runPluginMigrations('rss'),
+      MigrationErrorCode.FORBIDDEN_TABLE_ACCESS,
+      HTTP_STATUS_BAD_REQUEST,
+    )
+  })
 })
