@@ -126,6 +126,15 @@ describe('HMR Module Resolver & Cache-Busting Loader Reload', () => {
       `${spyLoaded.moduleUrl}?elysia_hmr=${String(HMR_VERSION_ONE)}`,
     ])
 
+    // Real native dynamic ESM import() succeeds WITHOUT cacheBustVersion (cold-start from rootDir/node_modules).
+    const nativeCold = await loadPluginModule(BARE_PACKAGE_SPECIFIER, {
+      rootDir: workspaceDir,
+    })
+    expect(nativeCold.moduleUrl).toMatch(
+      /^file:\/\/\/.*\/node_modules\/@demo\/hmr-leaf\/index\.mjs$/,
+    )
+    expect((nativeCold.plugin as { readonly name?: string }).name).toBe('bare-leaf-v1')
+
     // Real native dynamic ESM import() succeeds without ERR_MODULE_NOT_FOUND and loads v1.
     const nativeV1 = await loadPluginModule(BARE_PACKAGE_SPECIFIER, {
       rootDir: workspaceDir,

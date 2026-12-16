@@ -231,7 +231,7 @@ function resolveBarePackageToFileUrl(specifier: string, rootDir: string): string
       createRequireError instanceof Error ? createRequireError.message : String(createRequireError)
     throw createModuleResolutionError(
       specifier,
-      `Failed to resolve bare package specifier "${specifier}" for HMR reload: ${detail}`,
+      `Failed to resolve bare package specifier "${specifier}" from "${rootDir}": ${detail}`,
     )
   }
 }
@@ -246,9 +246,9 @@ function appendCacheBustQuery(moduleUrl: string, cacheBustVersion: number): stri
 /**
  * Resolve, dynamically import via pure ESM `import()`, and normalize a plugin module.
  *
- * When `cacheBustVersion` is provided for a bare package specifier, resolves it first
- * to its concrete `file://` URL before appending `?elysia_hmr=<version>` so Node ESM
- * never rejects bare specifiers with query parameters (`ERR_MODULE_NOT_FOUND`).
+ * Bare package specifiers are resolved relative to `options.rootDir/package.json` (with
+ * host fallback) before native `import()` so plugins installed in an external deployment's
+ * `node_modules` load reliably in both cold-start and HMR (`?elysia_hmr=<version>`) modes.
  *
  * @param specifier - Package specifier or workspace-relative file path.
  * @param options - Root directory guard, optional dev HMR cache-busting version, and importer hook.
@@ -259,10 +259,12 @@ export async function loadPluginModule(
   options: LoadPluginModuleOptions,
 ): Promise<ResolvedPluginModule> {
   const baseModuleUrl = resolvePluginModuleUrl(specifier, options.rootDir)
-  const resolvedUrl =
-    options.cacheBustVersion !== undefined && isBarePackageSpecifier(baseModuleUrl)
-      ? resolveBarePackageToFileUrl(baseModuleUrl, options.rootDir)
-      : baseModuleUrl
+  const shouldResolveBarePackage =
+    isBarePackageSpecifier(baseModuleUrl) &&
+    (options.cacheBustVersion !== undefined || options.importer === undefined)
+  const resolvedUrl = shouldResolveBarePackage
+    ? resolveBarePackageToFileUrl(baseModuleUrl, options.rootDir)
+    : baseModuleUrl
   const importTarget =
     options.cacheBustVersion !== undefined
       ? appendCacheBustQuery(resolvedUrl, options.cacheBustVersion)
