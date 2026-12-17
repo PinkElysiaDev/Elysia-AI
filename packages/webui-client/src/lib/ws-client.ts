@@ -11,6 +11,7 @@ import { resolveRuntimeBasePath, STUDIO_QUERY_KEYS } from './rpc-client.ts'
 import {
   type AgentTurnDeltaInput,
   type LiveAgentStreamEvent,
+  type PluginInstallLogEntry,
   type StudioStoreState,
   useStudioStore,
 } from './store.ts'
@@ -50,6 +51,7 @@ const SUBSCRIBED_WS_TOPICS: readonly WsTopic[] = [
   'agent.stream',
   'approval.update',
   'system.notice',
+  'plugin.install.log',
 ]
 
 /** Minimal browser WebSocket surface enabling deterministic mocking in unit tests. */
@@ -298,11 +300,33 @@ function toAgentTurnDelta(payload: unknown, ts: number): AgentTurnDeltaInput | n
 function invalidateQueriesAfterBaseline(queryClient: QueryClient | undefined): void {
   if (!queryClient) return
   void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.systemHealth })
+  void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.manifest })
   void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.diagnosticsPlugins })
+  void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.pluginsCatalog })
+  void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.llmModels })
   void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.configMasked })
   void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.configRevisions })
   void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.approvals })
   void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.agentSessions })
+}
+
+function toPluginInstallLogEntry(payload: unknown, ts: number): PluginInstallLogEntry | null {
+  if (!isRecord(payload) || typeof payload.jobId !== 'string' || typeof payload.line !== 'string') {
+    return null
+  }
+  const action = payload.action === 'uninstall' ? 'uninstall' : 'install'
+  const stream =
+    payload.stream === 'stdout' || payload.stream === 'stderr' ? payload.stream : 'system'
+  return {
+    jobId: payload.jobId,
+    action,
+    packageSpec: typeof payload.packageSpec === 'string' ? payload.packageSpec : '',
+    stream,
+    line: payload.line,
+    timestamp: typeof payload.timestamp === 'number' ? payload.timestamp : ts,
+    ...(typeof payload.done === 'boolean' ? { done: payload.done } : {}),
+    ...(typeof payload.ok === 'boolean' ? { ok: payload.ok } : {}),
+  }
 }
 
 function normalizeApprovalFromEvent(
@@ -419,12 +443,33 @@ class ControlPlaneWsClient implements ControlPlaneWsManager {
     if (topic === 'config.patch') {
       void this.#queryClient?.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.configMasked })
       void this.#queryClient?.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.configRevisions })
+      void this.#queryClient?.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.pluginsCatalog })
+      void this.#queryClient?.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.llmModels })
       return
     }
     if (topic === 'plugin.delta') {
       void this.#queryClient?.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.diagnosticsPlugins })
+      void this.#queryClient?.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.pluginsCatalog })
       void this.#queryClient?.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.systemHealth })
       void this.#queryClient?.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.manifest })
+      void this.#queryClient?.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.llmModels })
+      void this.#queryClient?.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.agentTools })
+      void this.#queryClient?.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.agentSkills })
+      return
+    }
+    if (topic === 'plugin.install.log') {
+      const entry = toPluginInstallLogEntry(payload, ts)
+      if (entry) {
+        state.appendPluginInstallLog(entry)
+        if (entry.done === true) {
+          void this.#queryClient?.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.pluginsCatalog })
+          void this.#queryClient?.invalidateQueries({
+            queryKey: STUDIO_QUERY_KEYS.diagnosticsPlugins,
+          })
+          void this.#queryClient?.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.manifest })
+          void this.#queryClient?.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.llmModels })
+        }
+      }
       return
     }
     if (topic === 'bot.status' && isRecord(payload) && typeof payload.botId === 'string') {

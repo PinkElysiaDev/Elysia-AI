@@ -12,6 +12,7 @@ const MAX_LIVE_LOG_ENTRIES = 1000
 
 const MAX_AGENT_EVENTS_PER_SESSION = 500
 const MAX_STREAMING_DRAFTS_PER_SESSION = 20
+const MAX_PLUGIN_INSTALL_LOGS = 500
 const THEME_STORAGE_KEY = 'elysia:ui:theme'
 const SIDEBAR_STORAGE_KEY = 'elysia:ui:sidebarCollapsed'
 
@@ -72,6 +73,18 @@ export interface StreamingAgentDraft {
   readonly updatedAt: number
 }
 
+/** Single streamed log line emitted by WS `plugin.install.log` during install/uninstall jobs. */
+export interface PluginInstallLogEntry {
+  readonly jobId: string
+  readonly action: 'install' | 'uninstall'
+  readonly packageSpec: string
+  readonly stream: 'stdout' | 'stderr' | 'system'
+  readonly line: string
+  readonly timestamp: number
+  readonly done?: boolean
+  readonly ok?: boolean
+}
+
 /** Structured detail record shown inside the slide-over Inspector drawer. */
 export interface StudioInspectorRecord {
   readonly title: string
@@ -103,6 +116,7 @@ export interface StudioStoreState {
   readonly liveAgentEventsBySession: Readonly<Record<string, readonly LiveAgentStreamEvent[]>>
   readonly streamingDraftsBySession: Readonly<Record<string, readonly StreamingAgentDraft[]>>
   readonly volatileLevels: Readonly<Record<string, VolatileLevelSample>>
+  readonly pluginInstallLogs: readonly PluginInstallLogEntry[]
 
   // --- Client UI preferences & transient drawers ---
   readonly activePage: StudioPage
@@ -133,6 +147,8 @@ export interface StudioStoreState {
   readonly appendAgentStreamBatch: (events: readonly LiveAgentStreamEvent[]) => void
   readonly appendAgentTurnDeltaBatch: (deltas: readonly AgentTurnDeltaInput[]) => void
   readonly recordVolatileLevel: (topic: string, sample: VolatileLevelSample) => void
+  readonly appendPluginInstallLog: (entry: PluginInstallLogEntry) => void
+  readonly clearPluginInstallLogs: () => void
   readonly setActivePage: (page: StudioPage) => void
   readonly toggleTheme: () => void
   readonly toggleSidebar: () => void
@@ -317,6 +333,7 @@ function buildLiveStreamSlice(set: StoreSetter) {
     liveAgentEventsBySession: {} as Readonly<Record<string, readonly LiveAgentStreamEvent[]>>,
     streamingDraftsBySession: {} as Readonly<Record<string, readonly StreamingAgentDraft[]>>,
     volatileLevels: {} as Readonly<Record<string, VolatileLevelSample>>,
+    pluginInstallLogs: [] as readonly PluginInstallLogEntry[],
     applyWsBaseline: (baseline: WsBaselinePayload) =>
       set((state) => ({
         liveLogs: mergeLogRingBuffer(state.liveLogs, baseline.recentLogs),
@@ -354,6 +371,17 @@ function buildLiveStreamSlice(set: StoreSetter) {
       })),
     recordVolatileLevel: (topic: string, sample: VolatileLevelSample) =>
       set((state) => ({ volatileLevels: { ...state.volatileLevels, [topic]: sample } })),
+    appendPluginInstallLog: (entry: PluginInstallLogEntry) =>
+      set((state) => {
+        const next = [...state.pluginInstallLogs, entry]
+        return {
+          pluginInstallLogs:
+            next.length > MAX_PLUGIN_INSTALL_LOGS
+              ? next.slice(next.length - MAX_PLUGIN_INSTALL_LOGS)
+              : next,
+        }
+      }),
+    clearPluginInstallLogs: () => set({ pluginInstallLogs: [] }),
   }
 }
 

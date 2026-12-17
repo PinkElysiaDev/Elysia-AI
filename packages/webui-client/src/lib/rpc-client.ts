@@ -42,6 +42,16 @@ export const STUDIO_QUERY_KEYS = {
   agentSessions: ['webui', 'agent', 'sessions'] as const,
   agentThread: (sessionId: string) => ['webui', 'agent', 'thread', sessionId] as const,
   agentMemories: ['webui', 'agent', 'memories'] as const,
+  agentTools: ['webui', 'agent', 'tools'] as const,
+  agentSkills: ['webui', 'agent', 'skills'] as const,
+  llmModels: ['webui', 'llm', 'models'] as const,
+  pluginsCatalog: ['webui', 'plugins', 'catalog'] as const,
+  pluginDetail: (pluginOrEntryId: string) =>
+    ['webui', 'plugins', 'detail', pluginOrEntryId] as const,
+  pluginsMarketSearch: (query: string, category: string) =>
+    ['webui', 'plugins', 'market', 'search', query, category] as const,
+  pluginsMarketDetail: (packageName: string) =>
+    ['webui', 'plugins', 'market', 'detail', packageName] as const,
   permissionsLevels: ['webui', 'permissions', 'levels'] as const,
   permissionsPolicies: ['webui', 'permissions', 'policies'] as const,
   channelsBots: ['webui', 'channels', 'bots'] as const,
@@ -233,6 +243,15 @@ export interface ControlPlaneRpcClient {
     input: BuiltinRpcContractMap[TKey]['input'],
     signal?: AbortSignal,
   ): Promise<BuiltinRpcContractMap[TKey]['output']>
+  /**
+   * Invoke an arbitrary `<namespace>/<method>` control plane RPC (including plugin-registered
+   * endpoints referenced by declarative `<SchemaForm />` actions/optionsSource or custom plugin UIs).
+   */
+  callRaw?(
+    rpcKey: string,
+    input: Readonly<Record<string, unknown>>,
+    signal?: AbortSignal,
+  ): Promise<unknown>
   /** Query current authentication status (`GET /api/auth/status`). */
   getAuthStatus(signal?: AbortSignal): Promise<AuthStatusResponse>
   /** Sign in with password or bootstrap/API token (`POST /api/auth/login`). */
@@ -283,14 +302,14 @@ function resolveStatusFromEnvelopeCode(code: string): number {
   return HTTP_STATUS_BAD_REQUEST
 }
 
-async function invokeBuiltinRpc<TKey extends BuiltinRpcKey>(
+async function invokeRpcRequest<TOutput>(
   fetchImpl: typeof fetch,
   prefix: string,
-  rpcKey: TKey,
-  input: BuiltinRpcContractMap[TKey]['input'],
+  rpcKey: string,
+  input: unknown,
   signal?: AbortSignal,
-): Promise<BuiltinRpcContractMap[TKey]['output']> {
-  const envelope = await executeJsonRequest<RpcResponse<BuiltinRpcContractMap[TKey]['output']>>(
+): Promise<TOutput> {
+  const envelope = await executeJsonRequest<RpcResponse<TOutput>>(
     fetchImpl,
     `${prefix}${RPC_BASE_SEGMENT}${rpcKey}`,
     'POST',
@@ -316,7 +335,9 @@ export function createRpcClient(options: RpcClientOptions = {}): ControlPlaneRpc
   const fetchImpl = options.fetchFn ?? ((input, init) => globalThis.fetch(input, init))
 
   return {
-    call: (rpcKey, input, signal) => invokeBuiltinRpc(fetchImpl, prefix, rpcKey, input, signal),
+    call: (rpcKey, input, signal) => invokeRpcRequest(fetchImpl, prefix, rpcKey, input, signal),
+    callRaw: (rpcKey, input, signal) =>
+      invokeRpcRequest<unknown>(fetchImpl, prefix, rpcKey, input, signal),
     getAuthStatus: (signal) =>
       executeJsonRequest<AuthStatusResponse>(
         fetchImpl,
@@ -344,6 +365,36 @@ export function createRpcClient(options: RpcClientOptions = {}): ControlPlaneRpc
         signal,
       ),
   }
+}
+
+/**
+ * Invoke a dynamic `<namespace>/<method>` RPC through a {@link ControlPlaneRpcClient},
+ * falling back to `client.call` when a test mock omits `callRaw`.
+ *
+ * @param client - Active control plane RPC client.
+ * @param rpcKey - `<namespace>/<method>` endpoint identifier.
+ * @param input - JSON-serializable input payload.
+ * @param signal - Optional cancellation signal.
+ * @returns Resolved RPC result payload.
+ */
+export function invokeClientRawRpc(
+  client: ControlPlaneRpcClient,
+  rpcKey: string,
+  input: Readonly<Record<string, unknown>>,
+  signal?: AbortSignal,
+): Promise<unknown> {
+  if (typeof client.callRaw === 'function') {
+    return signal !== undefined
+      ? client.callRaw(rpcKey, input, signal)
+      : client.callRaw(rpcKey, input)
+  }
+  return signal !== undefined
+    ? client.call(
+        rpcKey as BuiltinRpcKey,
+        input as BuiltinRpcContractMap[BuiltinRpcKey]['input'],
+        signal,
+      )
+    : client.call(rpcKey as BuiltinRpcKey, input as BuiltinRpcContractMap[BuiltinRpcKey]['input'])
 }
 
 /** Shared default HTTP RPC client targeting the current browser origin. */
