@@ -17,6 +17,7 @@ import { parseDoctorArgs, runDoctorCommand } from './commands/doctor.ts'
 import { parseExportSessionArgs, runExportSessionCommand } from './commands/export-session.ts'
 import { parseIdentityRebindArgs, runIdentityRebindCommand } from './commands/identity.ts'
 import { runInitCommand } from './commands/init.ts'
+import { runPluginSubcommand } from './commands/plugin.ts'
 import {
   parseSecretMigrateArgs,
   parseSecretSetArgs,
@@ -72,6 +73,7 @@ const HELP_TEXT = `Elysia-AI CLI (${CLI_VERSION})
                                         创建时间戳备份（配置 + SQLite VACUUM INTO 快照，默认排除密钥库）
   doctor [--config <path>] [--json] [--fix-perms]
                                         全链路环境体检（Node 版本、配置/密钥、目录权限、端口与 SQLite 完整性）
+  plugin <list|search|install|remove>   查看已装插件、直搜 npm 插件市场并安全安装/卸载 Elysia 插件
   identity rebind-failures [--retry] [--id <id>] [--from <uid> --to <uid>] [--json]
                                         查看或幂等重放持久化的身份合并重绑失败记录
   export-session <sessionId> [--out <path>] [--config <path>]
@@ -286,6 +288,13 @@ async function dispatchSubcommand(
   if (command === 'doctor') {
     return (await runDoctorCommand({ ...parseDoctorArgs(rest), ...common })).exitCode
   }
+  if (command === 'plugin') {
+    return runPluginSubcommand(rest, {
+      cwd: ctx.cwd,
+      writeStdout: ctx.writeStdout,
+      writeStderr: ctx.writeStderr,
+    })
+  }
   if (command === 'export-session') {
     return (await runExportSessionCommand({ ...parseExportSessionArgs(rest), ...common })).exitCode
   }
@@ -433,6 +442,17 @@ export {
   parseIdentityRebindArgs,
   runIdentityRebindCommand,
 } from './commands/identity.ts'
+export {
+  type PluginInstallCommandOptions,
+  type PluginListCommandOptions,
+  type PluginRemoveCommandOptions,
+  type PluginSearchCommandOptions,
+  runPluginInstallCommand,
+  runPluginListCommand,
+  runPluginRemoveCommand,
+  runPluginSearchCommand,
+  runPluginSubcommand,
+} from './commands/plugin.ts'
 export {
   isValidSecretKey,
   parseSecretMigrateArgs,
