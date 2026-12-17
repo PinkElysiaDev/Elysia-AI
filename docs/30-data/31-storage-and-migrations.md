@@ -132,7 +132,7 @@ Elysia-AI **明确拒绝** ORM 式的隐式 `auto-sync`（根据代码模型自�
 |---|---|---|---|---|
 | `plugin:memory` | `Elysia-Plugins` · `@elysia-ai/plugin-memory` | `memory__entries`、`memory__extraction_cursors` | 2 | `source_session_id` / `session_id` 仅逻辑引用核心 `agent_sessions.id`，零跨写入域物理外键 |
 | `plugin:tts` | `Elysia-Plugins` · `@elysia-ai/plugin-tts` | `tts__channels` | 1 | 鉴权字段仅存 `${secret:tts.<id>}` 引用，明文密钥永不落库 |
-| `plugin:bililive` | `Elysia-Vtuber` · `@elysia-ai/adapter-bililive` | `bililive__sessions`、`bililive__viewer_stats`、`bililive__event_log` | 3 | `viewer_stats.user_id` 仅逻辑引用核心 `users.id`（严禁建物理外键），身份统一经 `ctx.identity` 写入 |
+| `plugin:bililive` | `Elysia-Vtuber` · `@elysia-ai/plugin-adapter-bililive` | `bililive__sessions`、`bililive__viewer_stats`、`bililive__event_log` | 3 | `viewer_stats.user_id` 仅逻辑引用核心 `users.id`（严禁建物理外键），身份统一经 `ctx.identity` 写入 |
 | `plugin:jukebox` | `Elysia-Vtuber` · `@elysia-ai/plugin-jukebox` | `jukebox__queue`、`jukebox__playlists`、`jukebox__playlist_items`、`jukebox__play_history`、`jukebox__blocks` | 5 | `play_history.live_session_id` 仅逻辑引用 `bililive__sessions.id`（严禁跨 Scope 建物理外键） |
 | `plugin:live_studio` | `Elysia-Vtuber` · `@elysia-ai/plugin-live-studio` | `live_studio__instant_rules`、`live_studio__overlay_tokens` | 2 | 会话复用核心 `agent_sessions` / `agent_events`，长期记忆复用 `ctx.memory`（`memory__entries`），零重复建表 |
 

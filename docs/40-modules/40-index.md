@@ -70,8 +70,8 @@ flowchart TB
 | 编号 | 模块规范文档 | 对应源码包 | 一句话职责 |
 |---|---|---|---|
 | **411** | [跨平台协议模型、Universal 实体与 Element(h) 消息 AST](./protocol/411-protocol-and-elements.md) | `@elysia-ai/protocol` | `ctx.protocol`：统一入站事件、持久 `ChannelTarget`、标准消息元素 AST（Text/At/Image/Card/Button）与能力画像 |
-| **412** | [Adapter / Bot 基类、分段编码器与 Satori 联邦](./protocol/412-adapter-and-encoder.md) | `@elysia-ai/protocol` / `Elysia-Plugins` | `Adapter` / `Bot` 抽象基类、重连退避、限流器、多段消息编码器以及 `@elysia-ai/adapter-satori` 双向联邦 |
-| **413** | [OneBot v11 与多平台官方适配器规范](./protocol/413-onebot-and-adapters.md) | `@elysia-ai/adapter-onebot` 等 | 首批 OneBot v11 协议适配实现规范与 Telegram / Discord / 飞书等官方适配器的统一契约测试标准 |
+| **412** | [Adapter / Bot 基类、分段编码器与 Satori 联邦](./protocol/412-adapter-and-encoder.md) | `@elysia-ai/protocol` / `Elysia-Plugins` | `Adapter` / `Bot` 抽象基类、重连退避、限流器、多段消息编码器以及 `@elysia-ai/plugin-adapter-satori` 双向联邦 |
+| **413** | [OneBot v11 与多平台官方适配器规范](./protocol/413-onebot-and-adapters.md) | `@elysia-ai/plugin-adapter-onebot` 等 | 首批 OneBot v11 协议适配实现规范与 Telegram / Discord / 飞书等官方适配器的统一契约测试标准 |
 
 ### 1.3 `runtime/` — L2 确定性机器人运行时域（5 份）
 

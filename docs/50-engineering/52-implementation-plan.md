@@ -255,7 +255,7 @@ pnpm.cmd run build
 ##### Unit `W2-1` · `@elysia-ai/protocol`（L1 协议契约、元素 AST、Adapter 与 MessageEncoder）
 
 - **文件所有权（独占）**：
-  - `packages/protocol/package.json`（仅依赖 `@elysia-ai/kernel`、`zod`；`"exports"` 仅暴露 `"."`，Satori 双向联邦独立拆分至 `Elysia-Plugins/@elysia-ai/adapter-satori`）
+  - `packages/protocol/package.json`（仅依赖 `@elysia-ai/kernel`、`zod`；`"exports"` 仅暴露 `"."`，Satori 双向联邦独立拆分至 `Elysia-Plugins/@elysia-ai/plugin-adapter-satori`）
   - `packages/protocol/tsconfig.json`
   - `packages/protocol/src/universal.ts`（`ChannelType`、`Channel`、`Guild`、`GuildRole`、`User`、`GuildMember`、`MessageAuthor` 强区分 `user.isBot` vs `isSelf`、`Message`、`MessageQuoteRef`、`LoginStatus`）
   - `packages/protocol/src/target.ts`（持久可序列化 `ChannelTarget`、`BotCapabilities`）
@@ -343,7 +343,7 @@ pnpm.cmd run build
   - `packages/runtime/test/routing.test.ts`（6 态频道路由、`exclusive-auto` 并发 CAS 仅 1 个 Bot 胜出）
   - `packages/runtime/test/commands.test.ts`（子指令匹配、Zod 错参抛 `SessionUserError` 不打 ERROR 堆栈、Levenshtein 纠错不泄露无权指令、`exposeAsTool` 变更通知）
 
-##### Unit `W2-6` · `@elysia-ai/adapter-onebot`（L6 首批一等 QQ 适配器）
+##### Unit `W2-6` · `@elysia-ai/plugin-adapter-onebot`（L6 首批一等 QQ 适配器）
 
 - **文件所有权（独占）**：
   - `plugins/adapter-onebot/{package.json,tsconfig.json}`（含 `"elysia"` 清单，`inject: ['protocol']`）
@@ -351,7 +351,7 @@ pnpm.cmd run build
 - **核心导出与实现要点**：正向 WS（`WsClientAdapter`）/ 反向 WS（独立端口或 `ctx.get('webui', true)` 挂载）/ HTTP 三模接入；`OneBotEchoBroker` 请求关联与 `AbortSignal`/超时回收；CQ 码（最后解 `&amp;`）与 Array 段双向翻译；匿名消息标 `persistPolicy = 'skip'`；JSON/XML 卡片剥离危险 scheme 防钓鱼；Per-Guild 令牌桶限速（默认 3 msg/s, burst 5）与风控指数冷却；严格 `author.isSelf = String(user_id) === String(self_id)`。
 - **必写测试**：`plugins/adapter-onebot/test/{cq-code.test.ts,echo-broker.test.ts,onebot-adapter.test.ts}`
 
-##### Unit `W2-7` · `@elysia-ai/llm-anthropic`（L6 Anthropic Messages 模型插件）
+##### Unit `W2-7` · `@elysia-ai/plugin-llm-anthropic`（L6 Anthropic Messages 模型插件）
 
 - **文件所有权（独占）**：
   - `plugins/llm-anthropic/{package.json,tsconfig.json}`（含 `"elysia"` 清单，`inject: ['llm', 'config']`）
@@ -359,7 +359,7 @@ pnpm.cmd run build
 - **核心导出**：Anthropic Messages 流式适配器（兼容 Claude 原生与兼容 Anthropic 协议的 DeepSeek 等网关），完整映射 `thinking`/`text`/`tool_use` 块与 4 桶互斥 Token、`Retry-After` 退避、`ctx.config.getSecret()` 动态鉴权零落日志。
 - **必写测试**：`plugins/llm-anthropic/test/{mapper.test.ts,provider-stream.test.ts}`
 
-##### Unit `W2-8` · `@elysia-ai/llm-openai`（L6 OpenAI Responses / Chat 兼容模型插件）
+##### Unit `W2-8` · `@elysia-ai/plugin-llm-openai`（L6 OpenAI Responses / Chat 兼容模型插件）
 
 - **文件所有权（独占）**：
   - `plugins/llm-openai/{package.json,tsconfig.json}`（含 `"elysia"` 清单，`inject: ['llm', 'config']`）
@@ -367,7 +367,7 @@ pnpm.cmd run build
 - **核心导出**：OpenAI Responses 与 Chat Completions 双模式流式适配器（兼容 OpenAI / Ollama / 各类 OpenAI-compatible 网关），工具增量 JSON 拼接与 Token 用量归一化。
 - **必写测试**：`plugins/llm-openai/test/{mapper.test.ts,provider-stream.test.ts}`
 
-##### Unit `W2-9` · `@elysia-ai/tools-core`（L6 首批 3 个内置安全只读工具）
+##### Unit `W2-9` · `@elysia-ai/plugin-tools-core`（L6 首批 3 个内置安全只读工具）
 
 - **文件所有权（独占）**：
   - `plugins/tools-core/{package.json,tsconfig.json}`（含 `"elysia"` 清单，`inject: ['agent']`）
@@ -525,7 +525,7 @@ pnpm.cmd run build
 
 | Unit ID | 包与文件所有权 | 核心导出与实现契约 | 必写测试 |
 |---|---|---|---|
-| **W7A-1** (`satori-federation`) | `Elysia-Plugins/plugins/adapter-satori/**` | 基于 `ProtocolMethods` 元表自动生成 Satori Server `POST /v1/:method` + `WS /v1/events`（5 分钟重放环）与 Satori Client（继承 `WsClientAdapter`），以官方独立插件 `@elysia-ai/adapter-satori` 交付 | `Elysia-Plugins/plugins/adapter-satori/test/satori-federation.test.ts`（Client ↔ Server 双向闭环与 `sn` 断线重放） |
+| **W7A-1** (`satori-federation`) | `Elysia-Plugins/plugins/adapter-satori/**` | 基于 `ProtocolMethods` 元表自动生成 Satori Server `POST /v1/:method` + `WS /v1/events`（5 分钟重放环）与 Satori Client（继承 `WsClientAdapter`），以官方独立插件 `@elysia-ai/plugin-adapter-satori` 交付 | `Elysia-Plugins/plugins/adapter-satori/test/satori-federation.test.ts`（Client ↔ Server 双向闭环与 `sn` 断线重放） |
 | **W7A-2** (`adapter-telegram`) | `plugins/adapter-telegram/**` | Telegram Bot API 适配器：`streamingEdit: true`（`editMessageText` 节流原地更新）、Inline 审批按钮、原生斜杠同步 | `plugins/adapter-telegram/test/telegram-adapter.test.ts` |
 | **W7A-3** (`adapter-discord`) | `plugins/adapter-discord/**` | Discord Gateway 适配器：Slash Command 映射、Thread 线程隔离会话、组件交互与流式消息编辑 | `plugins/adapter-discord/test/discord-adapter.test.ts` |
 | **W7A-4** (`adapter-lark`) | `plugins/adapter-lark/**` | 飞书（Lark）开放平台适配器：互动卡片流式更新、审批卡片回调与企业群权限映射 | `plugins/adapter-lark/test/lark-adapter.test.ts` |

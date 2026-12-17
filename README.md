@@ -2,10 +2,11 @@
 
 **以 Agent 为一等公民的新时代通用 Bot 框架核心底座**——以 **Cordis v4** 为插件与可逆副作用底座，自研跨平台协议交换层，重构现代化 Bot 插件运行时并从根源消灭 Koishi 六大痛点，将 **Agent 内核与聊天平台深度原生融合**，配合**控制面常驻、全程不重启的 WebUI**。
 
-> 当前架构状态：**三仓解耦协作体系（已落地并经四轮全面代码审计与安全加固）**：
-> - **`Elysia-AI`（本仓，L0–L5 极简核心底座）**：**10 个 TypeScript Workspace 包**（9 个 `packages/` 核心包含私有测试夹具 `@elysia-ai/test-utils` + `apps/cli`），**11 张核心数据库表**，聚焦让框架稳定启动与运行的核心契约与底座服务；
-> - **`Elysia-Plugins`（同级兄弟仓，通用能力 + IM 适配器 + LLM Provider）**：**11 个官方通用插件 + `apps/starter` 零代码起步工程**（`plugin-memory`、`plugin-mcp`、`plugin-tts`、`tools-core`、5 大 IM 适配器 `onebot/telegram/discord/lark/satori`、2 大 LLM Provider `openai/anthropic`），归属 **3 张插件表**（`memory__entries`、`memory__extraction_cursors`、`tts__channels`）；
-> - **`Elysia-Vtuber`（同级兄弟仓，B 站直播与 VTuber 套件）**：**5 个直播官方插件**（`adapter-bililive`、`plugin-audio`、`plugin-live2d`、`plugin-jukebox`、`plugin-live-studio`）+ **1 个可选跨平台 C++20 原生音频执行器**（`native/audio-executor`；Live2D 全面采用跨平台 WebGL2 渲染，零 C++ 图形依赖），归属 **10 张插件表**。
+> 当前架构状态：**三仓解耦协作体系 + 全基础能力插件化与 WebUI 2.0（已完成七轮演进与全面代码审计加固）**：
+> - **`Elysia-AI`（本仓，L0–L5 极简核心底座 + 5 个系统核心插件）**：**15 个 TypeScript Workspace 包**（9 个基础包含私有测试夹具 `@elysia-ai/test-utils` + 5 个全插件化系统能力包 `@elysia-ai/plugin-{webui,database,runtime,agent,bot-agent}` + `apps/cli`），**11 张核心数据库表**；支持 `schemaVersion: 2` 全插件声明式配置、WebUI 2.0 插件中心（双轨 `<SchemaForm />` + 作者自定义 `inline-esm` / `iframe-mcp` 前端）与 npm 实时插件市场；
+> - **`Elysia-Plugins`（同级兄弟仓，通用能力 + IM 适配器 + LLM Provider）**：**11 个官方通用插件（统一命名 `@elysia-ai/plugin-*`）+ `apps/starter` 零代码起步工程**（`plugin-memory`、`plugin-mcp`、`plugin-tts`、`plugin-tools-core`、5 大 IM 适配器 `plugin-adapter-{onebot,telegram,discord,lark,satori}`、2 大 LLM Provider `plugin-llm-{openai,anthropic}`），归属 **3 张插件表**（`memory__entries`、`memory__extraction_cursors`、`tts__channels`）；
+> - **`Elysia-Vtuber`（同级兄弟仓，B 站直播与 VTuber 套件）**：**5 个直播官方插件**（`plugin-adapter-bililive`、`plugin-audio`、`plugin-live2d`、`plugin-jukebox`、`plugin-live-studio`）+ **1 个可选跨平台 C++20 原生音频执行器**（`native/audio-executor`；Live2D 全面采用跨平台 WebGL2 渲染，零 C++ 图形依赖），归属 **10 张插件表**。
+> - **统一插件命名约定**：官方/系统插件统一采用 `@elysia-ai/plugin-<name>`，社区插件统一采用 `elysia-ai-plugin-<name>`（或 `@<scope>/elysia-ai-plugin-<name>`），可通过 WebUI 2.0「插件市场」标签或 `elysia plugin search|install|remove` 直接从 npm 检索安装。
 
 ---
 
@@ -73,7 +74,7 @@ node apps/cli/dist/bin.js start --config ../Elysia-Plugins/apps/starter/elysia.c
 
 > **跨仓依赖模式切换**：本地联调默认使用 `link:../...` 实时软链接（任何源码修改经 `pnpm run build` 后对兄弟仓立即可见，且 `scripts/ensure-built.mjs` 会在测试/类型检查前自动检测过期的兄弟仓构建产物）；准备发布到 npm Registry 时可通过 `pnpm run switch:semver` 切换为 semver 范围（`^0.1.0`），回切本地联调执行 `pnpm run switch:link`。
 
-> **提示**：CLI 同时提供 `init`、`start`、`dev`、`web`、`config validate|diff|rollback|migrate`、`secret set|migrate`、`backup`、`doctor`、`export-session` 全套运维子命令，详见 [451-cli-daemon-and-observability.md](docs/40-modules/ops/451-cli-daemon-and-observability.md)。
+> **提示**：CLI 同时提供 `init`、`start`、`dev`、`web`、`plugin list|search|install|remove`、`config validate|diff|rollback|migrate`、`secret set|migrate`、`backup`、`doctor`、`export-session` 全套运维子命令，详见 [451-cli-daemon-and-observability.md](docs/40-modules/ops/451-cli-daemon-and-observability.md)。
 
 ---
 
@@ -83,7 +84,7 @@ node apps/cli/dist/bin.js start --config ../Elysia-Plugins/apps/starter/elysia.c
 
 ```bash
 # Core 仓构建与 6 道核心质量门禁（G1 ~ G6）
-pnpm run build                        # G6: 全量构建 10 个核心 Workspace 包（tsdown + Vite 7）
+pnpm run build                        # G6: 全量构建 15 个核心 Workspace 包（含 5 个系统插件 + Vite 7 WebUI 2.0）
 pnpm run build:capabilities-manifest  # G2: 校验并生成 dist/capabilities-manifest.json 供兄弟仓核对
 pnpm run typecheck                    # G1: 全仓 TypeScript 5.9 严格类型检查（erasableSyntaxOnly: true）
 pnpm run lint:format                  # G1: Biome 格式化与静态规范检查（biome check .）

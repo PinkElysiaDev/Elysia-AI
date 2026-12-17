@@ -173,7 +173,7 @@ Elysia-AI 并非拍脑袋空想的产物，而是建立在对四个一线开源�
 
 | 非目标项 | 为什么不做 | 我们的替代方案 |
 |---|---|---|
-| **1. 不做 Koishi v3 插件的二进制/直接兼容** | Koishi 依赖 Cordis v3、minato ORM、旧版 `Schema` 与 `koishi.yml` 元属性语义；若强行在 v4 上做 100% 兼容垫片，会把 v3 的所有历史包袱和六大痛点重新引回新框架。 | 提供清晰的概念对照与迁移指南；由官方插件 `@elysia-ai/adapter-satori`（`Elysia-Plugins`）基于协议层 `ProtocolMethods` 元表提供 **Satori 双向联邦**，允许旧 Koishi 实例与新 Elysia-AI 实例作为联邦节点长期协同过渡。 |
+| **1. 不做 Koishi v3 插件的二进制/直接兼容** | Koishi 依赖 Cordis v3、minato ORM、旧版 `Schema` 与 `koishi.yml` 元属性语义；若强行在 v4 上做 100% 兼容垫片，会把 v3 的所有历史包袱和六大痛点重新引回新框架。 | 提供清晰的概念对照与迁移指南；由官方插件 `@elysia-ai/plugin-adapter-satori`（`Elysia-Plugins`）基于协议层 `ProtocolMethods` 元表提供 **Satori 双向联邦**，允许旧 Koishi 实例与新 Elysia-AI 实例作为联邦节点长期协同过渡。 |
 | **2. 不做通用 IDE 或代码编辑器替代品** | ZCode / Cursor 的战场是本地文件树、LSP 补全、Git Diff 审查与终端编码；聊天 Bot 框架的主战场是多平台高并发群聊、跨平台身份、路由治理、异步审批与轻量 Agent 服务。 | Agent 工具体系预留标准插件与 MCP 接入点，有代码或自动化需求的用户可通过受控工具/MCP 接入，但内核与 WebUI 绝不膨胀为重型 IDE。 |
 | **3. 不做无上限造轮子与过度拆包** | 自研 ORM 表达式引擎、自研 Web 框架、把能力拆成 360 个微包，都会让前期研发与后期维护陷入泥潭。 | 核心基建直选 Hono / Kysely / Zod / pino / React 19；架构严格收口在 **8 个核心包 + 首批官方插件 + 2 个应用**，保持单一清晰依赖图。 |
 | **4. 不追求“零约束全自动自治”的失控 Agent** | 聊天群是高度不可信的多人输入环境，让 Agent 不经授权随意执行写操作、外发消息或修改自身权限，在生产中是不可接受的安全事故源。 | 坚持 Fail-Closed、能力声明权限、确认与执行同字节、高危操作强制跨端人工审批，把可控性置于炫技之上。 |

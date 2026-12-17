@@ -224,7 +224,7 @@ Elysia-AI 全面转向**结构化 JSONC + 强 Schema + 密钥物理分离 + 动�
   "entries": [
     {
       "id": "adapter-onebot-main",
-      "plugin": "@elysia-ai/adapter-onebot",
+      "plugin": "@elysia-ai/plugin-adapter-onebot",
       "enabled": true,
       "filter": { "op": "eq", "field": "platform", "value": "onebot" },
       "config": {

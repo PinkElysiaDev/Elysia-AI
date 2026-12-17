@@ -21,7 +21,7 @@
 | 维度 | 权威约定 |
 |---|---|
 | **所属核心包** | `@elysia-ai/agent`（L3 层） |
-| **首批模型插件** | `@elysia-ai/llm-anthropic`、`@elysia-ai/llm-openai`（L6 层官方插件） |
+| **首批模型插件** | `@elysia-ai/plugin-llm-anthropic`、`@elysia-ai/plugin-llm-openai`（L6 层官方插件） |
 | **暴露服务键** | `ctx.llm`（`LlmService`）、`ctx.agent`（`AgentService`） |
 | **允许强依赖（`inject`）** | `ctx.llm`：`['config']`；`ctx.agent`：`['config', 'db', 'llm']` |
 | **可选能力探测** | 无（纯内核，不探查上层 Bot 或 WebUI 服务） |
@@ -123,8 +123,8 @@ stateDiagram-v2
 flowchart LR
     TM["TurnMachine\n(@elysia-ai/agent)"] -->|"LlmStreamRequest\n(ContentBlock[])"| WF["waterfall: llm/stream\n(路由 / 脱敏 / 降级)"]
     WF --> REG["LlmService (ctx.llm)\nProvider 注册表 + TokenMeter"]
-    REG --> A["@elysia-ai/llm-anthropic\n(Claude / DeepSeek / GLM Anthropic 协议)"]
-    REG --> O["@elysia-ai/llm-openai\n(OpenAI / 兼容网关 / Ollama)"]
+    REG --> A["@elysia-ai/plugin-llm-anthropic\n(Claude / DeepSeek / GLM Anthropic 协议)"]
+    REG --> O["@elysia-ai/plugin-llm-openai\n(OpenAI / 兼容网关 / Ollama)"]
     REG --> C["第三方自定义 LlmProvider\n仅需实现 stream()"]
 ```
 
@@ -444,7 +444,7 @@ export const OpenAIProviderConfigSchema = z.object({
 })
 ```
 
-> 注：`@elysia-ai/llm-anthropic` 通过可配置 `baseUrl` 与 `models` 同时覆盖原生 Claude、DeepSeek Anthropic 兼容端点与 GLM Anthropic 兼容端点；`@elysia-ai/llm-openai` 通过 `wireApi` 同时覆盖 OpenAI Responses API、传统 Chat Completions 兼容网关与本地 Ollama。
+> 注：`@elysia-ai/plugin-llm-anthropic` 通过可配置 `baseUrl` 与 `models` 同时覆盖原生 Claude、DeepSeek Anthropic 兼容端点与 GLM Anthropic 兼容端点；`@elysia-ai/plugin-llm-openai` 通过 `wireApi` 同时覆盖 OpenAI Responses API、传统 Chat Completions 兼容网关与本地 Ollama。
 
 ---
 

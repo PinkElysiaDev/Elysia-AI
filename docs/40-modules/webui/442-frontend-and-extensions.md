@@ -672,6 +672,20 @@ Vite 7 构建 `@elysia-ai/webui-client` 时，自动生成 `dist/client-manifest
 
 ---
 
+## 九、WebUI 2.0：全插件中心、双轨前端与实时 npm 市场
+
+为践行「一切基础能力皆插件」理念，WebUI 2.0 引入了以「插件中心（`/plugins`）」为核心的控制台信息架构与双轨插件界面引擎：
+
+1. **全插件分类浏览与自配置**：连 WebUI 本身（`@elysia-ai/plugin-webui`）以及数据库（`@elysia-ai/plugin-database`）、运行时（`@elysia-ai/plugin-runtime`）、Agent 核心（`@elysia-ai/plugin-agent`）与融合桥接（`@elysia-ai/plugin-bot-agent`）均统一归入 `schemaVersion: 2` 的 `entries[]` 列表，并按 8 大规范分类标签（`系统底座 / 大模型 / Agent 与记忆 / 工具集 / 聊天平台 / 语音与形象 / 直播导播 / 其他扩展`）展示与可视化配置。
+2. **双轨插件配置 UI 引擎（`<SchemaForm />` + `<PluginUiHost />`）**：
+   - **轨道 A（声明式 `<SchemaForm />`）**：基于 Zod v4 `.meta()` 投影为 Draft 2020-12 JSON Schema，原生支持 `uiGroups` 分组折叠、`uiPresets` 一键预设、`uiActions` 远端探测按钮、`visibleWhen/disabledWhen/requiredWhen` 条件联动、`optionsSource` 实时 RPC 下拉与 `SecretVaultField`（直写 `data/secrets.json` 并自动回填安全引用），零前端代码即可生成美观表单。
+   - **轨道 B（作者自定义前端 `package.json#elysia.ui`）**：支持 `mode: 'schema' | 'custom' | 'hybrid'` 与 `sandbox: 'inline-esm' | 'iframe-mcp'`。控制平面通过只读静态路由 `/api/plugin-ui/:pluginId/*` 托管插件内置前端产物，宿主通过 `window.__ELYSIA_STUDIO_SDK__` 共享 React 与 RPC/通知桥接，并由 React `ErrorBoundary` 兜底，异常时可一键降级回退至 `<SchemaForm />` 或 JSON 源码视图（官方 `@elysia-ai/plugin-llm-openai` 即采用 `hybrid` 模式提供一键预设与 `/v1/models` 实时拉取勾选面板）。
+3. **动态侧栏导航与实时 npm 插件市场**：
+   - 各核心与扩展插件（如 `plugin-runtime`、`plugin-memory`、`plugin-live-studio`）在挂载时通过 `ctx.webui.registerNavPage()` 动态贡献侧栏入口，卸载即刻自动移除。
+   - 「插件市场」标签页实时对接 npm Registry（支持 npmmirror 与官方源切换），检索官方 `@elysia-ai/plugin-*` 与社区 `elysia-ai-plugin-*` 包，支持通过 WebSocket 流式展示 `pnpm add` 安装日志并在安装后直接跳转配置页。
+
+---
+
 **关联文档**：
 - 上一篇：[441 · 常驻控制平面宿主、类型化 RPC 与增量同步协议](./441-control-plane-and-rpc.md)
 - 运维与部署：[451 · CLI 唯一入口、轻量双进程守护、可观测性与部署](../ops/451-cli-daemon-and-observability.md)

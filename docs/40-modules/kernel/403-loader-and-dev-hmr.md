@@ -286,7 +286,7 @@ interface ManagedEntrySlot {
 | 配置位置 | 字段 | 类型 | 默认值 | 说明 |
 |---|---|---|---|---|
 | `elysia.config.json#entries[i]` | `id` | `string` | 必填 | 全配置唯一稳定 ID（`/^[a-zA-Z0-9._:-]{1,64}$/`） |
-| `elysia.config.json#entries[i]` | `plugin` | `string` | 必填 | ESM 包名（如 `@elysia-ai/adapter-onebot`）或相对项目根的 `.ts`/`.js` 路径 |
+| `elysia.config.json#entries[i]` | `plugin` | `string` | 必填 | ESM 包名（如 `@elysia-ai/plugin-adapter-onebot`）或相对项目根的 `.ts`/`.js` 路径 |
 | `elysia.config.json#entries[i]` | `enabled` | `boolean` | 必填 | 显式启停开关 |
 | `elysia.config.json#entries[i]` | `required` | `boolean` | `false` | 标记为核心必需条目；P4 审计未就绪时触发严格告警或退出 |
 | `elysia.config.json#entries[i]` | `group` | `string` | 可选 | 逻辑分组名，用于 WebUI 折叠展示与 `setGroupEnabled` 批量操作 |

@@ -87,7 +87,7 @@ flowchart TB
 | 层级 | 包含包 | 提供的核心服务键 | 一句话边界红线 |
 |---|---|---|---|
 | **L0 底座外观** | `@elysia-ai/kernel` | Cordis 内置 4 键（`events` / `logger` / `reflect` / `registry`）+ `ctx.config`、`ctx.loader` | **全仓唯一允许 `import 'cordis'` 的包**；对外收口 Fiber 生命周期、JSONC/Zod 配置管线、Pino 日志桥与作用域树原语。 |
-| **L1 基础设施** | `@elysia-ai/protocol`<br/>`@elysia-ai/database` | `ctx.protocol`<br/>`ctx.db` | `protocol` 只做跨平台消息/事件/账户标准契约与 `ProtocolMethods` 元表（Satori 双向联邦独立承载于 `Elysia-Plugins/@elysia-ai/adapter-satori`），不含业务逻辑；`database` 只提供类型安全 Kysely 句柄与显式迁移引擎，不强绑定领域行为。 |
+| **L1 基础设施** | `@elysia-ai/protocol`<br/>`@elysia-ai/database` | `ctx.protocol`<br/>`ctx.db` | `protocol` 只做跨平台消息/事件/账户标准契约与 `ProtocolMethods` 元表（Satori 双向联邦独立承载于 `Elysia-Plugins/@elysia-ai/plugin-adapter-satori`），不含业务逻辑；`database` 只提供类型安全 Kysely 句柄与显式迁移引擎，不强绑定领域行为。 |
 | **L2 机器人运行时** | `@elysia-ai/runtime` | `ctx.runtime`、`ctx.commands`、`ctx.permissions`、`ctx.filters`、`ctx.identity`、`ctx.i18n`、`ctx.scheduler` | 纯粹的确定性机器人管线：消息进入 → 过滤/鉴权/路由 → 中间件/指令执行。**不依赖任何 LLM 或 Agent 包**，可独立作为高性能传统 Bot 运行。 |
 | **L3 智能体内核** | `@elysia-ai/agent` | `ctx.llm`、`ctx.agent` | **纯粹的 Headless Agent 内核**，不依赖 `@elysia-ai/protocol` 或任何群聊/平台概念；可直接嵌入 CLI、SDK 或无头批处理任务。 |
 | **L4 原生融合层** | `@elysia-ai/bot-agent` | `ctx.fusion` | 唯一同时站在 `runtime`、`protocol` 与 `agent` 交汇处的桥梁：把聊天世界与智能体世界焊成有机整体。 |

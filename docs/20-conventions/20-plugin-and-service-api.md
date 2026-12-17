@@ -305,7 +305,7 @@ export default definePlugin({
 | 1 | `ctx.memory` | `Elysia-Plugins` · `@elysia-ai/plugin-memory` | `['db']` | 四维长期记忆（`global`/`guild`/`channel`/`user`）、回合后增量提炼、Dream 整合与身份合并重绑 | `Elysia-Plugins/docs/61-plugin-memory.md` |
 | 2 | `ctx.mcp` | `Elysia-Plugins` · `@elysia-ai/plugin-mcp` | `['agent']` | MCP `stdio` / `streamable_http` 客户端生命周期与两阶段代际原子工具替换 | `Elysia-Plugins/docs/62-plugin-mcp.md` |
 | 3 | `ctx.tts` | `Elysia-Plugins` · `@elysia-ai/plugin-tts` | `['db']` | 多通道语音合成（支持无头 `synthesize()`、出站内容审查与可选 `ctx.audio` 播报及本地 LRU 缓存） | `Elysia-Plugins/docs/65-plugin-tts.md` |
-| 4 | `ctx.bililive` | `Elysia-Vtuber` · `@elysia-ai/adapter-bililive` | `['protocol', 'identity', 'db']` | B 站直播 `open` / `hybrid` / `web` 三模协议接入、连击合并、三层防回声与直播领域事件派发 | `Elysia-Vtuber/docs/60-vtuber-plugins/61-adapter-bililive.md` |
+| 4 | `ctx.bililive` | `Elysia-Vtuber` · `@elysia-ai/plugin-adapter-bililive` | `['protocol', 'identity', 'db']` | B 站直播 `open` / `hybrid` / `web` 三模协议接入、连击合并、三层防回声与直播领域事件派发 | `Elysia-Vtuber/docs/60-vtuber-plugins/61-adapter-bililive.md` |
 | 5 | `ctx.audio` | `Elysia-Vtuber` · `@elysia-ai/plugin-audio` | `['config']` | 托管无状态 `audio-executor` 的 `music` / `voice` 双总线播放、自动闪避（Auto-Ducking）与 30Hz 实时电平流 | `Elysia-Vtuber/docs/60-vtuber-plugins/62-plugin-audio.md` |
 | 6 | `ctx.live2d` | `Elysia-Vtuber` · `@elysia-ai/plugin-live2d` | `['config']` | 跨平台 WebGL2 模型渲染中心（`fstat` 限域校验、表情/动作/换装/舞台、WS 限流、30Hz 口型同步与 `/overlay/live2d`） | `Elysia-Vtuber/docs/60-vtuber-plugins/63-plugin-live2d.md` |
 | 7 | `ctx.jukebox` | `Elysia-Vtuber` · `@elysia-ai/plugin-jukebox` | `['audio', 'commands', 'permissions', 'identity', 'db']` | 6 音源多平台点歌台、舰长/SC 插队、双重黑名单、空闲歌单轮播与持久化播放队列 | `Elysia-Vtuber/docs/60-vtuber-plugins/64-plugin-jukebox.md` |

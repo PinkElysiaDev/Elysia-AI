@@ -1,6 +1,6 @@
 # 12 · 三仓架构、文件树与依赖规则（Multi-Repo Topology & Dependency Boundaries）
 
-> **一句话总结**：Elysia-AI 采用**三仓解耦的 pnpm 10 多仓协作体系**——**`Elysia-AI`（本仓，10 个 L0–L5 核心包 + CLI，12 张核心表）**、**`Elysia-Plugins`（11 个通用能力/IM 适配器/LLM Provider 插件 + `apps/starter`，3 张插件表）**、**`Elysia-Vtuber`（5 个 B 站直播插件 + 1 个可选 C++20 原生音频执行器 `native/audio-executor`，10 张插件表）**。用物理仓库与目录划分边界、用 `package.json` `exports` 封死私有路径、用默认 `link:../...` 实时软链接 + `ensure-built` 新鲜度守卫实现本地零漂移联调，并用 **6 条 CI 强制依赖红线**确保架构永不腐化。
+> **一句话总结**：Elysia-AI 采用**三仓解耦的 pnpm 10 多仓协作体系**——**`Elysia-AI`（本仓，15 个工作区包：9 个 L0–L5 核心包 + 5 个系统能力插件 `@elysia-ai/plugin-{webui,database,runtime,agent,bot-agent}` + CLI，11 张核心表）**、**`Elysia-Plugins`（11 个通用能力/IM 适配器/LLM Provider 官方插件 `@elysia-ai/plugin-*` + `apps/starter`，3 张插件表）**、**`Elysia-Vtuber`（5 个 B 站直播官方插件 + 1 个可选 C++20 原生音频执行器 `native/audio-executor`，10 张插件表）**。用物理仓库与目录划分边界、用 `package.json` `exports` 封死私有路径、用默认 `link:../...` 实时软链接 + `ensure-built` 新鲜度守卫实现本地零漂移联调，并用 **6 条 CI 强制依赖红线**确保架构永不腐化。
 >
 > **生活化类比**：如果把代码仓库比作一座现代化精装大楼，**目录结构就是承重墙与功能分区图，依赖红线就是建筑消防规范**——水电井（`kernel`）、地下管网（`database`/`protocol`）、业务楼层（`runtime`/`agent`/`bot-agent`）和顶楼独立塔台（`webui`）各归其位；谁也不能私自敲墙打洞接飞线（跨包引用内部文件或反向循环依赖），消防验收脚本（CI 门禁）每天巡检，发现违建当场拒收 PR。
 
@@ -106,7 +106,7 @@ Elysia-AI/
 │   │       ├── target.ts                 # 持久可序列化 ChannelTarget 与平台能力画像 (BotCapabilities)
 │   │       ├── adapter.ts                # Adapter / WsClientAdapter 抽象基类、断线重连与心跳看门狗
 │   │       ├── encoder.ts                # MessageEncoder 六阶段出站管线与 JsonForm 自动升级
-│   │       └── temp-media.ts             # internal:media/<token> 临时媒体缓存与受控解析（Satori 联邦独立拆至 Elysia-Plugins/@elysia-ai/adapter-satori）
+│   │       └── temp-media.ts             # internal:media/<token> 临时媒体缓存与受控解析（Satori 联邦独立拆至 Elysia-Plugins/@elysia-ai/plugin-adapter-satori）
 │   │
 │   ├── runtime/                          # L2 · @elysia-ai/runtime（零 Agent/LLM 依赖）
 │   │   ├── package.json
@@ -233,14 +233,14 @@ Elysia-Plugins/                           # ═══ 11 个通用官方插件 +
 │   ├── plugin-memory/                    # @elysia-ai/plugin-memory（ctx.memory，四维记忆与 Dream，memory__* 2 表）
 │   ├── plugin-mcp/                       # @elysia-ai/plugin-mcp（ctx.mcp，stdio/HTTP 与两阶段原子替换）
 │   ├── plugin-tts/                       # @elysia-ai/plugin-tts（ctx.tts，无头 synthesize() + 可选 voice 播报，tts__channels）
-│   ├── tools-core/                       # @elysia-ai/tools-core（内置安全工具集，按需挂载记忆工具）
-│   ├── adapter-onebot/                   # @elysia-ai/adapter-onebot（OneBot v11 正/反向 WS 与 HTTP）
-│   ├── adapter-telegram/                 # @elysia-ai/adapter-telegram（Telegram Bot API 轮询/Webhook 与流式编辑）
-│   ├── adapter-discord/                  # @elysia-ai/adapter-discord（Discord Gateway v10 与交互组件）
-│   ├── adapter-lark/                     # @elysia-ai/adapter-lark（飞书 OpenAPI 长连接与交互卡片）
-│   ├── adapter-satori/                   # @elysia-ai/adapter-satori（Satori v1 适配器与跨进程双向联邦）
-│   ├── llm-anthropic/                    # @elysia-ai/llm-anthropic（Anthropic Messages + Prompt Caching）
-│   └── llm-openai/                       # @elysia-ai/llm-openai（OpenAI Responses / Chat 兼容网关）
+│   ├── tools-core/                       # @elysia-ai/plugin-tools-core（内置安全工具集，按需挂载记忆工具）
+│   ├── adapter-onebot/                   # @elysia-ai/plugin-adapter-onebot（OneBot v11 正/反向 WS 与 HTTP）
+│   ├── adapter-telegram/                 # @elysia-ai/plugin-adapter-telegram（Telegram Bot API 轮询/Webhook 与流式编辑）
+│   ├── adapter-discord/                  # @elysia-ai/plugin-adapter-discord（Discord Gateway v10 与交互组件）
+│   ├── adapter-lark/                     # @elysia-ai/plugin-adapter-lark（飞书 OpenAPI 长连接与交互卡片）
+│   ├── adapter-satori/                   # @elysia-ai/plugin-adapter-satori（Satori v1 适配器与跨进程双向联邦）
+│   ├── llm-anthropic/                    # @elysia-ai/plugin-llm-anthropic（Anthropic Messages + Prompt Caching）
+│   └── llm-openai/                       # @elysia-ai/plugin-llm-openai（OpenAI Responses / Chat 兼容网关）
 └── apps/
     └── starter/                          # @elysia-ai/starter（开箱即用零代码模板项目与 skills/）
 
@@ -248,7 +248,7 @@ Elysia-Vtuber/                            # ═══ 5 个直播插件 + 1 个�
 ├── sibling-refs.json                     # CI 锁定兄弟仓 Elysia-AI & Elysia-Plugins 引用版本
 ├── docs/60-vtuber-plugins/               # 60 套件总览 + 61/62/63/64/66 直播插件规范
 ├── plugins/
-│   ├── adapter-bililive/                 # @elysia-ai/adapter-bililive（B 站三模适配器，bililive__* 3 表）
+│   ├── adapter-bililive/                 # @elysia-ai/plugin-adapter-bililive（B 站三模适配器，bililive__* 3 表）
 │   ├── plugin-audio/                     # @elysia-ai/plugin-audio（双总线音频混音 + 30Hz 电平 + SSRF 音频桥）
 │   ├── plugin-live2d/                    # @elysia-ai/plugin-live2d（跨平台 WebGL2 渲染中心 + WS 入站限流 + 30Hz 口型）
 │   ├── plugin-jukebox/                   # @elysia-ai/plugin-jukebox（6 音源点歌台 + 歌单/黑名单，jukebox__* 5 表）
@@ -281,16 +281,16 @@ Elysia-Vtuber/                            # ═══ 5 个直播插件 + 1 个�
 | **Plugins (1/12)** | `Elysia-Plugins/plugins/plugin-memory` | `@elysia-ai/plugin-memory` | L6 | 四维长期记忆服务（`ctx.memory`）、回合提炼、Dream 整合与身份合并重绑（`memory__entries`、`memory__extraction_cursors`） |
 | **Plugins (2/12)** | `Elysia-Plugins/plugins/plugin-mcp` | `@elysia-ai/plugin-mcp` | L6 | MCP `stdio` / `streamable_http` 客户端服务（`ctx.mcp`）与两阶段代际原子工具替换 |
 | **Plugins (3/12)** | `Elysia-Plugins/plugins/plugin-tts` | `@elysia-ai/plugin-tts` | L6 | 多通道语音合成（`ctx.tts`，支持无头 `synthesize()`、出站内容审查与可选 `ctx.audio` 播报，`tts__channels`） |
-| **Plugins (4/12)** | `Elysia-Plugins/plugins/tools-core` | `@elysia-ai/tools-core` | L6 | 官方安全内置工具集（时间/状态/Spill/Web 抓取/受控执行，按需挂载记忆工具） |
-| **Plugins (5/12)** | `Elysia-Plugins/plugins/adapter-onebot` | `@elysia-ai/adapter-onebot` | L6 | **OneBot v11** 协议适配器（正向 WS / 反向 WS / HTTP） |
-| **Plugins (6/12)** | `Elysia-Plugins/plugins/adapter-telegram` | `@elysia-ai/adapter-telegram` | L6 | Telegram Bot API 适配器（长轮询与 Webhook、流式编辑、内联按钮） |
-| **Plugins (7/12)** | `Elysia-Plugins/plugins/adapter-discord` | `@elysia-ai/adapter-discord` | L6 | Discord Gateway v10 适配器（线程、组件交互、分桶限流） |
-| **Plugins (8/12)** | `Elysia-Plugins/plugins/adapter-lark` | `@elysia-ai/adapter-lark` | L6 | 飞书 OpenAPI 适配器（WebSocket 长连接、加密验签 Webhook、交互卡片） |
-| **Plugins (9/12)** | `Elysia-Plugins/plugins/adapter-satori` | `@elysia-ai/adapter-satori` | L6 | Satori v1 适配器与跨进程双向联邦服务端/客户端（`mode: 'client' \| 'server' \| 'both'`） |
-| **Plugins (10/12)** | `Elysia-Plugins/plugins/llm-anthropic` | `@elysia-ai/llm-anthropic` | L6 | Anthropic Messages 协议模型适配器（支持 Claude 原生与 Prompt Caching） |
-| **Plugins (11/12)** | `Elysia-Plugins/plugins/llm-openai` | `@elysia-ai/llm-openai` | L6 | OpenAI Responses / Chat Completions 协议适配器（覆盖 OpenAI 及兼容推理网关） |
+| **Plugins (4/12)** | `Elysia-Plugins/plugins/tools-core` | `@elysia-ai/plugin-tools-core` | L6 | 官方安全内置工具集（时间/状态/Spill/Web 抓取/受控执行，按需挂载记忆工具） |
+| **Plugins (5/12)** | `Elysia-Plugins/plugins/adapter-onebot` | `@elysia-ai/plugin-adapter-onebot` | L6 | **OneBot v11** 协议适配器（正向 WS / 反向 WS / HTTP） |
+| **Plugins (6/12)** | `Elysia-Plugins/plugins/adapter-telegram` | `@elysia-ai/plugin-adapter-telegram` | L6 | Telegram Bot API 适配器（长轮询与 Webhook、流式编辑、内联按钮） |
+| **Plugins (7/12)** | `Elysia-Plugins/plugins/adapter-discord` | `@elysia-ai/plugin-adapter-discord` | L6 | Discord Gateway v10 适配器（线程、组件交互、分桶限流） |
+| **Plugins (8/12)** | `Elysia-Plugins/plugins/adapter-lark` | `@elysia-ai/plugin-adapter-lark` | L6 | 飞书 OpenAPI 适配器（WebSocket 长连接、加密验签 Webhook、交互卡片） |
+| **Plugins (9/12)** | `Elysia-Plugins/plugins/adapter-satori` | `@elysia-ai/plugin-adapter-satori` | L6 | Satori v1 适配器与跨进程双向联邦服务端/客户端（`mode: 'client' \| 'server' \| 'both'`） |
+| **Plugins (10/12)** | `Elysia-Plugins/plugins/llm-anthropic` | `@elysia-ai/plugin-llm-anthropic` | L6 | Anthropic Messages 协议模型适配器（支持 Claude 原生与 Prompt Caching） |
+| **Plugins (11/12)** | `Elysia-Plugins/plugins/llm-openai` | `@elysia-ai/plugin-llm-openai` | L6 | OpenAI Responses / Chat Completions 协议适配器（覆盖 OpenAI 及兼容推理网关） |
 | **Plugins (12/12)** | `Elysia-Plugins/apps/starter` | `@elysia-ai/starter` | L6 | 开箱即用零代码模板工程，内置带注释 `elysia.config.json` 与示例 `skills/` |
-| **Vtuber (1/5)** | `Elysia-Vtuber/plugins/adapter-bililive` | `@elysia-ai/adapter-bililive` | L6 | B 站直播 `open` / `hybrid` / `web` 三模适配器（`ctx.bililive`）与 3 张直播场次/流水插件表 |
+| **Vtuber (1/5)** | `Elysia-Vtuber/plugins/adapter-bililive` | `@elysia-ai/plugin-adapter-bililive` | L6 | B 站直播 `open` / `hybrid` / `web` 三模适配器（`ctx.bililive`）与 3 张直播场次/流水插件表 |
 | **Vtuber (2/5)** | `Elysia-Vtuber/plugins/plugin-audio` | `@elysia-ai/plugin-audio` | L6 | 双总线音频混音服务（`ctx.audio`）、托管 `elysia-audio-executor`、自动闪避、30Hz 电平与 DNS-Pinning SSRF HTTP(S) 音频桥 |
 | **Vtuber (3/5)** | `Elysia-Vtuber/plugins/plugin-live2d` | `@elysia-ai/plugin-live2d` | L6 | 跨平台 WebGL2 Live2D 虚拟形象服务（`ctx.live2d`）、`fstat` 限域模型校验、WS 入站令牌桶限流与 30Hz 口型同步 |
 | **Vtuber (4/5)** | `Elysia-Vtuber/plugins/plugin-jukebox` | `@elysia-ai/plugin-jukebox` | L6 | 6 音源点歌台（`ctx.jukebox`）、歌单 CRUD 与 `/歌单` 指令、双重黑名单、空闲轮播与 5 张插件表 |

@@ -137,7 +137,7 @@
   "entries": [
     {
       "id": "adapter-tg-main",
-      "plugin": "@elysia-ai/adapter-telegram",
+      "plugin": "@elysia-ai/plugin-adapter-telegram",
       "enabled": true,
       "group": "adapters",
       "config": {
@@ -147,7 +147,7 @@
     },
     {
       "id": "llm-openai-prod",
-      "plugin": "@elysia-ai/llm-openai",
+      "plugin": "@elysia-ai/plugin-llm-openai",
       "enabled": true,
       "group": "providers",
       "config": {

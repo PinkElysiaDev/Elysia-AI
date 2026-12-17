@@ -22,7 +22,7 @@
 | 维度 | 权威约定 |
 |---|---|
 | **所属核心包** | `@elysia-ai/agent`（L3 层），核心文件位于 `packages/agent/src/tools/`（`registry.ts`、`pipeline.ts`、`approvals.ts`、`tool-search.ts`、`sandbox/`） |
-| **首批内置工具包** | `@elysia-ai/tools-core`（L6 官方插件：时间、计算、网页抓取、记忆检索、定时等） |
+| **首批内置工具包** | `@elysia-ai/plugin-tools-core`（L6 官方插件：时间、计算、网页抓取、记忆检索、定时等） |
 | **所属服务键** | 挂载在 `ctx.agent`（`registerTool`、`resolveApproval`、`listPendingApprovals`、`listTools` 等） |
 | **强依赖** | `ctx.db`（读写 `agent_approvals` 与记录 `agent_events`）、`ctx.config` |
 | **禁止依赖（红线 4）** | **严禁**依赖 `@elysia-ai/protocol`、`@elysia-ai/runtime` 或 `@elysia-ai/bot-agent`。权限策略判定由融合层（`ctx.fusion`）或第三方插件通过挂载 `tools/pre-execute` 瀑布钩子对接 `ctx.permissions` 完成；聊天群审批卡片由 `ctx.fusion` 监听 `agent/approval-requested` 渲染并回调 `ctx.agent.resolveApproval()`。 |
@@ -116,7 +116,7 @@ flowchart TB
 - **Linux（`LinuxBwrapSandboxBackend`）**：使用 `bwrap`（Bubblewrap）挂载只读根文件系统 + 绑定授权工作区 + 屏蔽敏感路径 + 可选无网络命名空间（`--unshare-net`），属于 OS 命名空间级隔离；
 - **macOS（`MacosSeatbeltSandboxBackend`）**：使用原生 `sandbox-exec`（Seatbelt Profile 动态生成策略）限制文件读写域与外网访问，属于 OS 沙箱级隔离；
 - **Windows（`WindowsGuardSandboxBackend`）**：**诚实声明为进程/参数/路径级静态与运行时守卫（非 OS 内核命名空间隔离）**——通过强制 `shell: false`、剥离敏感环境变量、工作区路径与 `deniedPaths` 规范化越界拦截、只读命令白名单检查及进程树强杀（`taskkill /T /F`）提供纵深防线，并与 G3 人工审批协同兜底；
-- **`core.exec` 工具默认关闭（Opt-In）且锁定 `admin` 档位**：`@elysia-ai/tools-core` 默认 `enableExec: false`（不暴露任意命令执行工具）；仅当管理员显式启用并完成沙箱配置后才注册 `core.exec`（需要 `tool:core.exec` 能力点，默认仅 `admin` 及以上可用，且强制走 G3 审批与当前 `SandboxBackend`）。
+- **`core.exec` 工具默认关闭（Opt-In）且锁定 `admin` 档位**：`@elysia-ai/plugin-tools-core` 默认 `enableExec: false`（不暴露任意命令执行工具）；仅当管理员显式启用并完成沙箱配置后才注册 `core.exec`（需要 `tool:core.exec` 能力点，默认仅 `admin` 及以上可用，且强制走 G3 审批与当前 `SandboxBackend`）。
 - **严格内核隔离模式（`strictKernelIsolation`）**：可在 `agent.toolsSecurity.sandbox.strictKernelIsolation: true` 开启（默认 `false`），强制要求宿主具备 OS 内核级隔离（Linux `bwrap` / macOS `sandbox-exec`），拒绝接受非内核级的 Windows 进程/路径守卫降级。
 
 **两条沙箱安全底线**：

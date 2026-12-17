@@ -1,6 +1,6 @@
 # 413 · OneBot 11 一等适配器与多平台适配规范
 
-> 本文档给出面向国内 QQ 生态的 **OneBot 11 一等官方适配器（`@elysia-ai/adapter-onebot`）** 的完整生产级设计，同时确立 Telegram、Discord、飞书（Lark）、企业微信、B 站直播的**六维能力差异矩阵**（直接服务于 `435-bot-agent-fusion.md` 的平台自适应投影器）与 30 行标准新适配器骨架模板。
+> 本文档给出面向国内 QQ 生态的 **OneBot 11 一等官方适配器（`@elysia-ai/plugin-adapter-onebot`）** 的完整生产级设计，同时确立 Telegram、Discord、飞书（Lark）、企业微信、B 站直播的**六维能力差异矩阵**（直接服务于 `435-bot-agent-fusion.md` 的平台自适应投影器）与 30 行标准新适配器骨架模板。
 
 ---
 
@@ -9,7 +9,7 @@
 > **一句话职责**：作为首批官方一等适配器，把 NapCat / Lagrange / LLOneBot 等 OneBot 11 实现端稳定、安全地接入 `ctx.protocol`（含 CQ 码/Array 双向翻译、防钓鱼脱敏、媒体保活与群级限速防风控）；同时为后续多平台适配器立下统一能力标尺与开发脚手架。
 
 **通俗类比**：
-- **`@elysia-ai/adapter-onebot`** 就像一位**驻扎在繁忙口岸、精通方言且自带防诈安检仪与红绿灯的资深海关官**：
+- **`@elysia-ai/plugin-adapter-onebot`** 就像一位**驻扎在繁忙口岸、精通方言且自带防诈安检仪与红绿灯的资深海关官**：
   - 进关（入站）时：听懂正向 WS / 反向 WS / HTTP 三种联络方式，把 CQ 码与数组段拆解成标准 `Element` 集装箱，给匿名包裹贴上“阅后即焚不入库”封条，把可疑 JSON/XML 钓鱼卡片拆成安全文字摘要；
   - 出关（出站）时：给每个群装一套“每秒 3 条”的交通红绿灯（令牌桶），遇到风控立刻减速避让，绝不把 QQ 账号连夜送进小黑屋。
 - **多平台能力矩阵**就像**跨国物流运力手册**：清楚标明 OneBot 11、Telegram、Discord、飞书、企业微信、B 站直播各自能不能原地改单（流式编辑）、能装多重（字数上限）、支不支持按钮卡片，让上层 Agent 投影器一眼看懂怎么发最顺手。
@@ -20,8 +20,8 @@
 
 | 维度 | 规范定义 |
 |---|---|
-| **OneBot 11 包名与路径** | `@elysia-ai/adapter-onebot`（`Elysia-Plugins/plugins/adapter-onebot/`，架构层级：**L6 官方插件**） |
-| **已落地的官方多平台适配器** | `Elysia-Plugins`：`@elysia-ai/adapter-telegram`、`@elysia-ai/adapter-discord`、`@elysia-ai/adapter-lark`、`@elysia-ai/adapter-satori`（双向联邦）；`Elysia-Vtuber`：`@elysia-ai/adapter-bililive`（`Elysia-Vtuber/docs/60-vtuber-plugins/61-adapter-bililive.md`）；未来按需扩展企业微信等长尾平台（全部为 L6 插件，零侵入修改 L0~L5 核心包） |
+| **OneBot 11 包名与路径** | `@elysia-ai/plugin-adapter-onebot`（`Elysia-Plugins/plugins/adapter-onebot/`，架构层级：**L6 官方插件**） |
+| **已落地的官方多平台适配器** | `Elysia-Plugins`：`@elysia-ai/plugin-adapter-telegram`、`@elysia-ai/plugin-adapter-discord`、`@elysia-ai/plugin-adapter-lark`、`@elysia-ai/plugin-adapter-satori`（双向联邦）；`Elysia-Vtuber`：`@elysia-ai/plugin-adapter-bililive`（`Elysia-Vtuber/docs/60-vtuber-plugins/61-adapter-bililive.md`）；未来按需扩展企业微信等长尾平台（全部为 L6 插件，零侵入修改 L0~L5 核心包） |
 | **强依赖服务键** | `inject: ['protocol'] as const` |
 | **可选软探测服务** | 反向 WS 模式支持通过 `ctx.get('webui', true)` 可选挂载到常驻 Hono WebSocket 路由，也支持监听独立端口（**严禁把 `webui` 或 `db` 写进 `inject`**） |
 | **严禁边界** | 严禁直接写入业务数据库（红线 6）；严禁定义或构造 `InboundSession`（仅产出标准 `InboundMessageEvent` 等 7 个协议层事件）；严禁在配置中明文存放 `accessToken`。 |
@@ -307,14 +307,14 @@ export function unescapeCQ(input: string): string {
 
 | 平台适配器 | ① 流式消息编辑 | ② 回复引用 (`quote`) | ③ Thread 话题 | ④ 交互按钮与卡片 | ⑤ 单条字数上限（硬限 / 推荐分片） | ⑥ 限流阈值与风控特征 |
 |---|---|---|---|---|---|---|
-| **OneBot 11** (`@elysia-ai/adapter-onebot`) | **不支持**（`false`）<br>投影策略：分段节流发送 | **原生支持**（`reply` 段置顶） | **不支持**（普通 QQ 群无 Thread） | **无原生按钮**（自动降级为编号指令文本 + 文本摘要卡片） | 硬限约 4,500 字（长文本极易触发风控吞消息）<br>**推荐分片：1,500 字** | **极严格**：默认单群 **3 msg/s**（burst 5），超频易被静默吞包或临时冻结，必须启用群级令牌桶 + 退避 |
-| **Telegram** (`@elysia-ai/adapter-telegram`) | **原生支持**（`editMessageText`）<br>最小间隔：**800 ~ 1,000 ms** | **原生支持**（`reply_parameters`） | **原生支持**（超级群 Forum `message_thread_id`） | **原生支持**（`InlineKeyboardMarkup` 按钮 + `callback_query` 审批） | 硬限 **4,096 字符**（带图 Caption 1,024）<br>**推荐分片：3,200 字** | 单私聊 1 msg/s；**单群 20 msg/min**；全局 30 msg/s；超限明确返回 HTTP `429` + `retry_after` |
-| **Discord** (`@elysia-ai/adapter-discord`) | **原生支持**（`PATCH /messages/:id`）<br>最小间隔：**500 ~ 800 ms** | **原生支持**（`message_reference`） | **原生一等支持**（频道内可动态创建 `Thread` 承载长对话） | **原生支持**（`ActionRow` 按钮、下拉菜单、`Embed` 卡片、斜杠交互） | 普通消息硬限 **2,000 字符**（Embed 描述 4,096）<br>**推荐分片：1,800 字** | 动态路由桶（`X-RateLimit-Remaining/Reset-After`），常见约 **5 msg / 5s per channel**，全局 50 req/s；Gateway `MESSAGE_CONTENT` 为特权 Intent，需按需在 `intents` 中显式开启（见下方迁移说明） |
-| **飞书 Lark** (`@elysia-ai/adapter-lark`) | **原生支持**（更新交互卡片 `PATCH /im/v1/messages/:id` 或流式卡片）<br>最小间隔：**300 ~ 500 ms** | **原生支持**（`reply` API） | **原生支持**（话题群 / 回复串 `root_id`） | **极强原生支持**（Interactive Card v2 JSON + 按钮表单 + 回调验签） | 文本约 4,000~10,000 字，卡片 JSON 上限约 30 KB<br>**推荐分片：3,500 字** | 企业应用级 QPS 限流（常见 **5 msg/s per chat**，租户总频控约 50~100 QPS），超限返回错误码 `99991400` |
+| **OneBot 11** (`@elysia-ai/plugin-adapter-onebot`) | **不支持**（`false`）<br>投影策略：分段节流发送 | **原生支持**（`reply` 段置顶） | **不支持**（普通 QQ 群无 Thread） | **无原生按钮**（自动降级为编号指令文本 + 文本摘要卡片） | 硬限约 4,500 字（长文本极易触发风控吞消息）<br>**推荐分片：1,500 字** | **极严格**：默认单群 **3 msg/s**（burst 5），超频易被静默吞包或临时冻结，必须启用群级令牌桶 + 退避 |
+| **Telegram** (`@elysia-ai/plugin-adapter-telegram`) | **原生支持**（`editMessageText`）<br>最小间隔：**800 ~ 1,000 ms** | **原生支持**（`reply_parameters`） | **原生支持**（超级群 Forum `message_thread_id`） | **原生支持**（`InlineKeyboardMarkup` 按钮 + `callback_query` 审批） | 硬限 **4,096 字符**（带图 Caption 1,024）<br>**推荐分片：3,200 字** | 单私聊 1 msg/s；**单群 20 msg/min**；全局 30 msg/s；超限明确返回 HTTP `429` + `retry_after` |
+| **Discord** (`@elysia-ai/plugin-adapter-discord`) | **原生支持**（`PATCH /messages/:id`）<br>最小间隔：**500 ~ 800 ms** | **原生支持**（`message_reference`） | **原生一等支持**（频道内可动态创建 `Thread` 承载长对话） | **原生支持**（`ActionRow` 按钮、下拉菜单、`Embed` 卡片、斜杠交互） | 普通消息硬限 **2,000 字符**（Embed 描述 4,096）<br>**推荐分片：1,800 字** | 动态路由桶（`X-RateLimit-Remaining/Reset-After`），常见约 **5 msg / 5s per channel**，全局 50 req/s；Gateway `MESSAGE_CONTENT` 为特权 Intent，需按需在 `intents` 中显式开启（见下方迁移说明） |
+| **飞书 Lark** (`@elysia-ai/plugin-adapter-lark`) | **原生支持**（更新交互卡片 `PATCH /im/v1/messages/:id` 或流式卡片）<br>最小间隔：**300 ~ 500 ms** | **原生支持**（`reply` API） | **原生支持**（话题群 / 回复串 `root_id`） | **极强原生支持**（Interactive Card v2 JSON + 按钮表单 + 回调验签） | 文本约 4,000~10,000 字，卡片 JSON 上限约 30 KB<br>**推荐分片：3,500 字** | 企业应用级 QPS 限流（常见 **5 msg/s per chat**，租户总频控约 50~100 QPS），超限返回错误码 `99991400` |
 | **企业微信 WeCom** (`@elysia-ai/adapter-wecom`) | **有限/不支持**（传统应用消息不可编辑；智能机器人长连接模式另计）<br>投影策略：分段发送 | **有限支持**（视接入形态：自建应用多数仅文本模拟引用） | **不支持** | **有限原生支持**（模板卡片 `template_card`，需公网回调验证） | 文本上限 **2,048 字节（UTF-8）**，Markdown 4,096 字节<br>**推荐分片：1,600 字节** | 单应用单群/单人频率受严控（典型 **20 msg/min per chat**），且按 UTF-8 字节而非字符数截断 |
-| **B 站直播** (`@elysia-ai/adapter-bililive`，详见 61-adapter-bililive.md (`Elysia-Vtuber/docs/60-vtuber-plugins/61-adapter-bililive.md`)) | **不支持**（`false`）<br>`open` 模式只读不支持发弹幕；`hybrid` / `web` 模式分段短弹幕回发 | **不支持**（`false`）<br>原生无回复串，以 `@昵称` 文本模拟 | **不支持**（`false`） | **不支持**（`false`）<br>直播间仅纯文本弹幕，富交互走 OBS Overlay 或 WebUI | 硬限 **20–40 字**（随账号等级变化）<br>**推荐分片：20–30 字** | **严控**：默认 `sendIntervalMs >= 1200ms`（约 **0.8 msg/s**），含三层防回声守卫与 `7007` / `7008` 开放平台错误熔断 |
+| **B 站直播** (`@elysia-ai/plugin-adapter-bililive`，详见 61-adapter-bililive.md (`Elysia-Vtuber/docs/60-vtuber-plugins/61-adapter-bililive.md`)) | **不支持**（`false`）<br>`open` 模式只读不支持发弹幕；`hybrid` / `web` 模式分段短弹幕回发 | **不支持**（`false`）<br>原生无回复串，以 `@昵称` 文本模拟 | **不支持**（`false`） | **不支持**（`false`）<br>直播间仅纯文本弹幕，富交互走 OBS Overlay 或 WebUI | 硬限 **20–40 字**（随账号等级变化）<br>**推荐分片：20–30 字** | **严控**：默认 `sendIntervalMs >= 1200ms`（约 **0.8 msg/s**），含三层防回声守卫与 `7007` / `7008` 开放平台错误熔断 |
 
-> **Discord `MESSAGE_CONTENT` 特权 Intent 迁移说明**：`@elysia-ai/adapter-discord` 默认不强行请求 Discord 特权 `MESSAGE_CONTENT` Intent（避免未在 Discord Developer Portal 开通该特权的新建应用在 Gateway `IDENTIFY` 握手时直接报 `4014 Disallowed intent(s)` 断连）。若需在服务器频道中读取未 `@Bot` 的普通消息正文（如群聊旁听缓冲或前缀指令），请先在 Discord Developer Portal 勾选 **Message Content Intent**，再在适配器配置中显式配置 `gateway.privilegedIntents.messageContent: true`（或自定义 `gateway.intents` 整数位掩码）。
+> **Discord `MESSAGE_CONTENT` 特权 Intent 迁移说明**：`@elysia-ai/plugin-adapter-discord` 默认不强行请求 Discord 特权 `MESSAGE_CONTENT` Intent（避免未在 Discord Developer Portal 开通该特权的新建应用在 Gateway `IDENTIFY` 握手时直接报 `4014 Disallowed intent(s)` 断连）。若需在服务器频道中读取未 `@Bot` 的普通消息正文（如群聊旁听缓冲或前缀指令），请先在 Discord Developer Portal 勾选 **Message Content Intent**，再在适配器配置中显式配置 `gateway.privilegedIntents.messageContent: true`（或自定义 `gateway.intents` 整数位掩码）。
 >
 > **如何联动 `435-bot-agent-fusion.md`？**
 > - 当 `bot.capabilities.streamingEdit === true`（Telegram / Discord / 飞书）：`StreamHub` 启动“占位消息 + 节流原位编辑”打字机模式，按 `minEditIntervalMs` 合并 Token 增量，超出 `safeChunkLength` 时自动封口当前消息并开启下一条续写；
@@ -446,7 +446,7 @@ export const OneBotConfigSchema = z.object({
   "entries": [
     {
       "id": "adapter-onebot-napcat-main",
-      "plugin": "@elysia-ai/adapter-onebot",
+      "plugin": "@elysia-ai/plugin-adapter-onebot",
       "enabled": true,
       "group": "adapters",
       "config": {
@@ -472,7 +472,7 @@ export const OneBotConfigSchema = z.object({
     },
     {
       "id": "adapter-onebot-reverse-cluster",
-      "plugin": "@elysia-ai/adapter-onebot",
+      "plugin": "@elysia-ai/plugin-adapter-onebot",
       "enabled": false,
       "group": "adapters",
       "config": {

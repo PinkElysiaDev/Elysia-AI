@@ -65,9 +65,9 @@ flowchart LR
 
 #### M2 · 协议、精简运行时与首个真机闭环
 
-- **交付包**：`@elysia-ai/protocol`、`@elysia-ai/adapter-onebot`、`@elysia-ai/runtime`、`@elysia-ai/agent`（最小内核）、`@elysia-ai/llm-anthropic`、`@elysia-ai/llm-openai`、`@elysia-ai/tools-core`（首批 3 个工具）、`@elysia-ai/bot-agent`（基础融合）
+- **交付包**：`@elysia-ai/protocol`、`@elysia-ai/plugin-adapter-onebot`、`@elysia-ai/runtime`、`@elysia-ai/agent`（最小内核）、`@elysia-ai/plugin-llm-anthropic`、`@elysia-ai/plugin-llm-openai`、`@elysia-ai/plugin-tools-core`（首批 3 个工具）、`@elysia-ai/bot-agent`（基础融合）
 - **核心交付项**：
-  1. **`@elysia-ai/protocol` + `@elysia-ai/adapter-onebot`**：落地 Universal 实体、Methods 元表、Element(h) 富消息 AST、Encoder、持久 `ChannelTarget` 与 `ctx.protocol`；实现 OneBot v11 一等适配器（支持反向 WS / 正向 WS / HTTP，开箱对接 NapCat / LLOneBot 等主流 QQ 实现）。
+  1. **`@elysia-ai/protocol` + `@elysia-ai/plugin-adapter-onebot`**：落地 Universal 实体、Methods 元表、Element(h) 富消息 AST、Encoder、持久 `ChannelTarget` 与 `ctx.protocol`；实现 OneBot v11 一等适配器（支持反向 WS / 正向 WS / HTTP，开箱对接 NapCat / LLOneBot 等主流 QQ 实现）。
   2. **`@elysia-ai/runtime` 核心**：落地 `ctx.runtime` 入站管线、`InboundSession` 原型焊接 `[Context.filter]`、可配置 `author.isSelf` 防回声策略与 `MAX_DEPTH = 64` 护栏；落地独立 Filter AST 引擎（`ctx.filters`，含空值 `false`、空对象拒绝与大集合 `Set` 编译）；落地 `ctx.commands`（Tokenizer + Zod 参数 + 自动帮助）、`ctx.permissions`（动态等级 + 基础策略表）、`ctx.identity`（跨平台账号映射）与 `ctx.i18n` 基础文案。
   3. **`@elysia-ai/agent` 最小内核 + 首批 Provider/Tools**：落地 `ctx.llm`（接入 Anthropic Messages 与 OpenAI Responses/Chat 双协议适配器）；落地 `ctx.agent` 的 10 态 `TurnPhase` `TurnMachine` 主干、Durable Inbox、Append-Only `agent_events` 落库、`deriveMessages` 投影器、P3 崩溃恢复（补 `TOOL_OUTCOME_UNKNOWN`）；提供首批内置只读安全工具（当前时间/时区查询、轻量网页摘要抓取、基础运行状态查询）。
   4. **`@elysia-ai/bot-agent` 基础融合**：落地 `ctx.fusion`、群聊内存环形旁听缓冲（Ambient Ring Buffer）、连发防抖合批、Per-`ChannelTarget` 单向排队秩与面向传统 IM 的流式分段投递。
@@ -94,7 +94,7 @@ flowchart LR
 
 #### M4 · 完整 Agent 工程能力
 
-- **交付包**：`@elysia-ai/agent`（全功能完备）、`@elysia-ai/bot-agent`（双向桥接与跨端审批）、`@elysia-ai/tools-core`（扩展工具集）、`@elysia-ai/runtime`（`ctx.scheduler` 完整持久化调度）
+- **交付包**：`@elysia-ai/agent`（全功能完备）、`@elysia-ai/bot-agent`（双向桥接与跨端审批）、`@elysia-ai/plugin-tools-core`（扩展工具集）、`@elysia-ai/runtime`（`ctx.scheduler` 完整持久化调度）
 - **核心交付项**：
   1. **五闸工具管道与跨端异步审批**：完整落齐 G1~G5 五闸管道，强化 `tools/pre-execute` 的 **`guard` 单调否决不可翻案断言** 与 `AbortSignal` 不可吞错熔断；落地 `agent_approvals` 原子 CAS 裁决，经 `ctx.fusion` 向聊天群交互卡片与 WebUI 审批中心同步分发、任一端裁决后立即反向更新/撤回另一端卡片，超时严格 Fail-Closed。
   2. **三级上下文压缩与四维分层记忆**：落地大输出自动落盘 `data/spills/`、微裁剪、摘要遮蔽（`agent_events` 写 `surface = 'replace'` 锚点，永不删历史行）；通过 `AgentMemoryStore` SPI 挂接 `Elysia-Plugins/@elysia-ai/plugin-memory`（`memory__entries` / `memory__extraction_cursors`）实现四维隔离（`global / guild / channel / user`）的 **Recall / Extraction / Dream** 完整记忆管线。
@@ -108,10 +108,10 @@ flowchart LR
 
 #### M5 · 多平台生态与联邦扩展
 
-- **交付包**：`Elysia-Plugins` 中的 `@elysia-ai/adapter-satori`、`@elysia-ai/adapter-telegram`、`@elysia-ai/adapter-discord`、`@elysia-ai/adapter-lark`，以及 `@elysia-ai/runtime`（完整频道路由与动态规则运营）
+- **交付包**：`Elysia-Plugins` 中的 `@elysia-ai/plugin-adapter-satori`、`@elysia-ai/plugin-adapter-telegram`、`@elysia-ai/plugin-adapter-discord`、`@elysia-ai/plugin-adapter-lark`，以及 `@elysia-ai/runtime`（完整频道路由与动态规则运营）
 - **核心交付项**：
-  1. **Satori v1 双向联邦桥**：在 `Elysia-Plugins/@elysia-ai/adapter-satori` 中实现可开关的 **Satori Client**（直接接入现有海量社区 Satori 适配器，瞬间补齐长尾平台覆盖）与 **Satori Server**（将本地托管的 Bot 能力按标准 Satori 协议对外联邦暴露，供外部工具或跨实例编排消费）。
-  2. **主流跨国与办公平台官方适配器**：交付 `@elysia-ai/adapter-telegram`（支持流式消息编辑 `editMessageText` 与 Inline 审批按钮）、`@elysia-ai/adapter-discord`（支持 Slash Command 映射、Thread 线程会话与组件交互）、`@elysia-ai/adapter-lark`（飞书卡片流式更新与企业群权限对接）。
+  1. **Satori v1 双向联邦桥**：在 `Elysia-Plugins/@elysia-ai/plugin-adapter-satori` 中实现可开关的 **Satori Client**（直接接入现有海量社区 Satori 适配器，瞬间补齐长尾平台覆盖）与 **Satori Server**（将本地托管的 Bot 能力按标准 Satori 协议对外联邦暴露，供外部工具或跨实例编排消费）。
+  2. **主流跨国与办公平台官方适配器**：交付 `@elysia-ai/plugin-adapter-telegram`（支持流式消息编辑 `editMessageText` 与 Inline 审批按钮）、`@elysia-ai/plugin-adapter-discord`（支持 Slash Command 映射、Thread 线程会话与组件交互）、`@elysia-ai/plugin-adapter-lark`（飞书卡片流式更新与企业群权限对接）。
   3. **多 Bot 频道路由与跨平台运营完善**：完善 `channels.routing_mode`（`inherit` / `shared` / `mention-only` / `primary-bot` / `exclusive-auto` / `disabled`）与 WebUI 群管理抽屉；落地跨平台账号自助绑定码流程（用户可在 QQ 与 Telegram 间一键合并至同一 `users.id`，共享权限等级与 `user` 维记忆）；完善动态频道级 `channel_rules` 与批量配置下发。
 - **验收标准（Exit Criteria）**：
   - 同一自然人绑定 QQ + Telegram 两个账号后，在任一平台修改个人偏好记忆，另一平台立即召回生效；
@@ -188,7 +188,7 @@ flowchart LR
 
 | 里程碑 | 触发前提 | 交付包与原生执行器 | 当下立即可用的直播产出 | 关键验收项 |
 |---|---|---|---|---|
-| **V1 · 直播协议与双总线音频基座** | **M1 + M2 + M3** 验收通过 | `@elysia-ai/adapter-bililive`（`ctx.bililive`）、`native/audio-executor`、`@elysia-ai/plugin-audio`（`ctx.audio`） | B 站 `open` / `hybrid` / `web` 三模弹幕接入、礼物连击聚合、三层防回声与观众短号；`miniaudio` `music`/`voice` 双总线混音、自动闪避与 30Hz 电平流 | `7007`/`7008` 错误码精准止损不循环轰炸；语音播报时音乐平滑闪避至 30% 且互不打断；修改房间模式仅 L1 重载、WebUI 零断连 |
+| **V1 · 直播协议与双总线音频基座** | **M1 + M2 + M3** 验收通过 | `@elysia-ai/plugin-adapter-bililive`（`ctx.bililive`）、`native/audio-executor`、`@elysia-ai/plugin-audio`（`ctx.audio`） | B 站 `open` / `hybrid` / `web` 三模弹幕接入、礼物连击聚合、三层防回声与观众短号；`miniaudio` `music`/`voice` 双总线混音、自动闪避与 30Hz 电平流 | `7007`/`7008` 错误码精准止损不循环轰炸；语音播报时音乐平滑闪避至 30% 且互不打断；修改房间模式仅 L1 重载、WebUI 零断连 |
 | **V2 · 独立点歌台与多通道语音播报台** | **V1** 完成（**不依赖 M4**） | `@elysia-ai/plugin-jukebox`（`ctx.jukebox`）、`@elysia-ai/plugin-tts`（`ctx.tts`） | **零 LLM 即可投入实战**：6 音源点歌台（舰长/SC 插队、解析前后双重黑名单、空闲歌单垫场、原子写 `data/jukebox/now-playing.txt`）+ 多通道句级预合成 TTS（GPT-SoVITS / Fish Speech / OpenAI / Edge-TTS + 磁盘 LRU 缓存） | 同一套点歌与 TTS 服务同时可供 B 站弹幕与 QQ 群指令调用；强杀 `audio-executor` 后 5 秒内自愈恢复队列；密钥零明文落库 |
 | **V3 · 跨平台 WebGL2 Live2D 与 AI Vtuber 工作站合流** | **V2 + M4** 双双完成 | `@elysia-ai/plugin-live2d`（`ctx.live2d`，纯 WebGL2 渲染）、`@elysia-ai/plugin-live-studio`（`ctx.liveStudio`） | **完整 AI Vtuber 直播工作站**：跨平台 WebGL2 Live2D（`/public/plugin-live2d` + OBS `/overlay/live2d`，含 30Hz 音频口型同步）、零 Token 即时规则、高密度 `AdaptiveBatcher` + `live.stay_silent`、三通道流式表达（弹幕 + Live2D/OBS 字幕 + TTS）、OBS 5 路只读令牌 Overlay 与 React 19 无卡片 Studio 导播台；**正式打通 QQ 粉丝群（OneBot）× B 站直播间的跨平台身份权限与四维长期记忆互通** | 命中零 Token 规则时 50ms 内答谢且 `ctx.llm` 调用数为 `0`；粉丝通过 `ctx.identity` 绑定 QQ 与 B 站后，QQ 群聊过的称呼与记忆在直播间弹幕中无感召回；Overlay 令牌越权访问管理接口严格返回 `401`/`403`；Playwright E2E-06 验证 `/overlay/live2d` WebGL 渲染与实时口型推流 |
 

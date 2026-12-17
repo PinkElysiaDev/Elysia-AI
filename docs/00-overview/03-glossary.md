@@ -34,7 +34,7 @@
 | `MessageEncoder` | 出站消息编码器 | 各平台适配器内部将标准 `Element[]` AST 翻译为平台原生 API 载荷（含分片、图片上传、长文折行或流式编辑）的专用组件。 | [40-子模块分页总索引](../40-modules/40-index.md) |
 | `InboundSession` | 瞬时入站会话 | **仅活在单次入站消息管线执行期内**的临时上下文对象，携带本次消息内容、触发主体、快捷回复方法与追踪 ID，**严禁跨轮或落库长期持有**。 | [21-事件与管线](../20-conventions/21-events-and-pipeline.md) |
 | `ChannelTarget` | 持久投递目标 | 纯数据、可序列化、可落库的出站地址 `{ platform, botId, channelId, guildId?, threadId? }`，供定时播报、异步审批卡片与长任务结果回传使用。 | [21-事件与管线](../20-conventions/21-events-and-pipeline.md) |
-| `Satori Federation` | Satori 双向联邦 | 由官方插件 `@elysia-ai/adapter-satori`（`Elysia-Plugins`）基于 `ProtocolMethods` 元表实现的双角色互通能力：Elysia-AI 既可作为 Satori 客户端连入外部机器人网关，也可作为 Satori 服务端对外暴露自身账号，实现与旧生态平滑联邦。 | [10-总体系统架构](../10-architecture/10-system-architecture.md) |
+| `Satori Federation` | Satori 双向联邦 | 由官方插件 `@elysia-ai/plugin-adapter-satori`（`Elysia-Plugins`）基于 `ProtocolMethods` 元表实现的双角色互通能力：Elysia-AI 既可作为 Satori 客户端连入外部机器人网关，也可作为 Satori 服务端对外暴露自身账号，实现与旧生态平滑联邦。 | [10-总体系统架构](../10-architecture/10-system-architecture.md) |
 
 ---
 
