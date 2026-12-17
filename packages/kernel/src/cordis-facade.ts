@@ -141,6 +141,8 @@ export interface PluginDefinition<TConfig = void> {
   readonly reusable?: boolean
   /** Plugin initialization entrypoint invoked once all `inject` services are `ACTIVE`. */
   apply(ctx: Context, config: TConfig): PluginApplyResult
+  /** Optional L0 reactive config update hook invoked when only `L0_HOT_READ` fields change. */
+  onConfigUpdate?(nextConfig: TConfig): Awaitable<void>
 }
 
 /**

@@ -5,31 +5,150 @@
   "type": "object",
   "properties": {
     "$schema": { "reloadTier": "L0", "type": "string", "minLength": 1 },
-    "schemaVersion": { "default": 1, "reloadTier": "L2", "type": "number", "const": 1 },
+    "schemaVersion": {
+      "reloadTier": "L2",
+      "anyOf": [{ "type": "number", "const": 1 }, { "type": "number", "const": 2 }]
+    },
+    "strictSecrets": {
+      "title": "严格密钥模式",
+      "description": "禁止配置文件出现明文密钥，统一使用 ${secret:*} 或 ${env:*} 引用",
+      "reloadTier": "L2",
+      "type": "boolean"
+    },
+    "log": {
+      "type": "object",
+      "properties": {
+        "level": {
+          "default": "info",
+          "reloadTier": "L0",
+          "type": "string",
+          "enum": ["trace", "debug", "info", "warn", "error", "fatal"]
+        },
+        "ringBufferSize": {
+          "default": 1000,
+          "reloadTier": "L2",
+          "type": "integer",
+          "minimum": 100,
+          "maximum": 20000
+        },
+        "file": {
+          "default": {},
+          "type": "object",
+          "properties": {
+            "enabled": { "default": true, "reloadTier": "L1", "type": "boolean" },
+            "dir": { "reloadTier": "L1", "type": "string", "minLength": 1 },
+            "maxFileSizeMb": {
+              "default": 50,
+              "reloadTier": "L1",
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 1024
+            },
+            "maxDays": {
+              "default": 14,
+              "reloadTier": "L1",
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 365
+            }
+          },
+          "additionalProperties": false,
+          "reloadTier": "L1"
+        }
+      },
+      "additionalProperties": false,
+      "reloadTier": "L0"
+    },
+    "shutdown": {
+      "type": "object",
+      "properties": {
+        "drainTimeoutMs": {
+          "default": 8000,
+          "reloadTier": "L0",
+          "type": "integer",
+          "minimum": 0,
+          "maximum": 9007199254740991
+        },
+        "hardTimeoutMs": {
+          "default": 15000,
+          "reloadTier": "L0",
+          "type": "integer",
+          "minimum": 1000,
+          "maximum": 9007199254740991
+        }
+      },
+      "additionalProperties": false,
+      "reloadTier": "L0"
+    },
+    "otel": {
+      "type": "object",
+      "properties": {
+        "enabled": { "default": false, "reloadTier": "L1", "type": "boolean" },
+        "serviceName": {
+          "default": "elysia-ai",
+          "reloadTier": "L1",
+          "type": "string",
+          "minLength": 1
+        },
+        "otlpEndpoint": { "reloadTier": "L1", "type": "string", "format": "uri" },
+        "headers": {
+          "reloadTier": "L1",
+          "type": "object",
+          "propertyNames": { "type": "string", "minLength": 1 },
+          "additionalProperties": { "type": "string", "secret": true, "reloadTier": "L1" }
+        }
+      },
+      "additionalProperties": false,
+      "reloadTier": "L1"
+    },
     "runtime": {
-      "default": {},
       "type": "object",
       "properties": {
         "prefixes": {
           "default": ["/", "."],
+          "title": "指令前缀",
+          "description": "触发斜杠/文本指令的前缀列表（例如 / 或 .）",
+          "group": "basic",
+          "widget": "tags",
           "reloadTier": "L0",
           "type": "array",
           "items": { "type": "string" }
         },
         "nicknames": {
           "default": ["爱莉希雅", "爱莉", "Elysia"],
+          "title": "机器人昵称",
+          "description": "群聊中呼唤以下昵称可唤醒机器人或作为指令前缀",
+          "group": "basic",
+          "widget": "tags",
           "reloadTier": "L0",
           "type": "array",
           "items": { "type": "string" }
         },
         "defaultLocale": {
           "default": "zh-CN",
+          "title": "默认语言区域",
+          "description": "系统提示与指令文案默认语言（例如 zh-CN、en-US）",
+          "group": "basic",
+          "span": "half",
           "reloadTier": "L0",
           "type": "string",
           "minLength": 1
         },
-        "fallbackLocale": { "reloadTier": "L0", "type": "string", "minLength": 1 },
+        "fallbackLocale": {
+          "title": "回退语言区域",
+          "description": "默认语言缺失翻译键时的回退语言",
+          "group": "basic",
+          "span": "half",
+          "advanced": true,
+          "reloadTier": "L0",
+          "type": "string",
+          "minLength": 1
+        },
         "i18nOverrides": {
+          "title": "文案覆盖表",
+          "description": "按语言区域覆盖内置文案键值",
+          "group": "basic",
+          "advanced": true,
           "reloadTier": "L0",
           "type": "object",
           "propertyNames": { "type": "string" },
@@ -41,12 +160,21 @@
         },
         "selfMessagePolicy": {
           "default": "observe-only",
+          "title": "自身消息处理策略",
+          "description": "收到机器人自己发出的消息时的处理方式",
+          "group": "messaging",
+          "widget": "segmented",
           "reloadTier": "L0",
           "type": "string",
           "enum": ["ignore", "observe-only", "passthrough"]
         },
         "maxSelfEchoHops": {
           "default": 2,
+          "title": "最大自回声跳数",
+          "description": "防止机器人互相无限回复的最大循环跳数",
+          "group": "messaging",
+          "span": "half",
+          "advanced": true,
           "reloadTier": "L0",
           "type": "integer",
           "minimum": 0,
@@ -54,6 +182,12 @@
         },
         "echoWindowMs": {
           "default": 15000,
+          "title": "回声去重窗口",
+          "description": "短时间内检测相同自身消息的时间窗",
+          "group": "messaging",
+          "span": "half",
+          "unit": "ms",
+          "advanced": true,
           "reloadTier": "L0",
           "type": "integer",
           "minimum": 1000,
@@ -61,15 +195,47 @@
         },
         "promptDefaultTimeoutMs": {
           "default": 60000,
+          "title": "交互等待默认超时",
+          "description": "多轮指令交互 session.prompt() 的默认等待时长",
+          "group": "messaging",
+          "span": "half",
+          "unit": "ms",
           "reloadTier": "L0",
           "type": "integer",
           "minimum": 5000,
           "maximum": 600000
         },
-        "emitUserErrorFallback": { "default": true, "reloadTier": "L0", "type": "boolean" },
-        "strictSessionDisposedGuard": { "default": false, "reloadTier": "L0", "type": "boolean" },
-        "directNeedsPrefix": { "default": false, "reloadTier": "L0", "type": "boolean" },
+        "emitUserErrorFallback": {
+          "default": true,
+          "title": "错误兜底提示",
+          "description": "指令执行出错时向用户发送友好的错误提示",
+          "group": "messaging",
+          "span": "half",
+          "reloadTier": "L0",
+          "type": "boolean"
+        },
+        "strictSessionDisposedGuard": {
+          "default": false,
+          "title": "严格会话销毁守卫",
+          "description": "在会话已销毁后调用发送 API 时直接抛错（用于调试）",
+          "group": "messaging",
+          "advanced": true,
+          "reloadTier": "L0",
+          "type": "boolean"
+        },
+        "directNeedsPrefix": {
+          "default": false,
+          "title": "私聊强制需要前缀",
+          "description": "开启后在私聊窗口也必须带指令前缀才会触发指令",
+          "group": "basic",
+          "span": "half",
+          "reloadTier": "L0",
+          "type": "boolean"
+        },
         "fuzzySuggest": {
+          "title": "指令拼写纠错建议",
+          "description": "当用户输入近似指令名时自动给出候选提示",
+          "group": "basic",
           "default": {},
           "type": "object",
           "properties": {
@@ -85,13 +251,24 @@
           "additionalProperties": false,
           "reloadTier": "L0"
         },
-        "strictSecrets": { "default": true, "reloadTier": "L0", "type": "boolean" },
+        "strictSecrets": {
+          "default": true,
+          "title": "严格密钥模式",
+          "description": "禁止配置文件出现明文密钥，统一使用 ${secret:*} 或 ${env:*} 引用",
+          "group": "security",
+          "reloadTier": "L0",
+          "type": "boolean"
+        },
         "permissionLevels": {
           "default": [
             { "id": "blocked", "label": "已封禁", "rank": 0 },
             { "id": "member", "label": "普通成员", "rank": 10, "tierAlias": "member" },
             { "id": "admin", "label": "管理员", "rank": 100, "tierAlias": "admin" }
           ],
+          "title": "RBAC 权限等级表",
+          "description": "定义用户权限等级与权重（rank 越大权限越高）",
+          "group": "security",
+          "widget": "object-list",
           "reloadTier": "L0",
           "type": "array",
           "items": {
@@ -111,6 +288,9 @@
           }
         },
         "defaultChannelRouting": {
+          "title": "多 Bot 默认频道路由",
+          "description": "多个机器人同在群聊时的默认响应与主备切换策略",
+          "group": "messaging",
           "default": {},
           "type": "object",
           "properties": {
@@ -139,6 +319,10 @@
           "reloadTier": "L0"
         },
         "filters": {
+          "title": "过滤器 AST 安全限额",
+          "description": "防止恶意复杂过滤表达式耗尽 CPU 的编译期护栏",
+          "group": "security",
+          "advanced": true,
           "default": {},
           "type": "object",
           "properties": {
@@ -176,6 +360,9 @@
           "reloadTier": "L0"
         },
         "outbound": {
+          "title": "出站脱敏与敏感词审核",
+          "description": "对机器人发出的消息自动执行密钥脱敏与违禁词拦截/替换",
+          "group": "security",
           "default": {},
           "type": "object",
           "properties": {
@@ -211,6 +398,10 @@
           "reloadTier": "L0"
         },
         "identity": {
+          "title": "跨平台统一身份",
+          "description": "控制自动建档、身份缓存与跨平台绑定码有效期",
+          "group": "advanced",
+          "advanced": true,
           "default": {},
           "type": "object",
           "properties": {
@@ -241,6 +432,9 @@
           "reloadTier": "L0"
         },
         "scheduler": {
+          "title": "持久化定时任务调度器",
+          "description": "控制默认时区、漏触发补偿策略、重试次数与巡检间隔",
+          "group": "advanced",
           "default": {},
           "type": "object",
           "properties": {
@@ -303,6 +497,9 @@
           "reloadTier": "L0"
         },
         "log": {
+          "title": "日志级别与落盘",
+          "group": "advanced",
+          "advanced": true,
           "default": {},
           "type": "object",
           "properties": {
@@ -348,6 +545,9 @@
           "reloadTier": "L0"
         },
         "otel": {
+          "title": "OpenTelemetry 遥测导出",
+          "group": "advanced",
+          "advanced": true,
           "default": {},
           "type": "object",
           "properties": {
@@ -370,6 +570,9 @@
           "reloadTier": "L1"
         },
         "shutdown": {
+          "title": "优雅停机排空超时",
+          "group": "advanced",
+          "advanced": true,
           "default": {},
           "type": "object",
           "properties": {
@@ -393,20 +596,46 @@
         }
       },
       "additionalProperties": false,
-      "reloadTier": "L0"
+      "title": "核心运行时与消息总线",
+      "reloadTier": "L0",
+      "uiGroups": [
+        { "id": "basic", "title": "基础交互与指令", "description": "前缀、昵称与默认语言配置", "order": 1 },
+        {
+          "id": "messaging",
+          "title": "消息路由与回声防护",
+          "description": "多 Bot 路由、交互超时与自回声策略",
+          "order": 2
+        },
+        { "id": "security", "title": "权限与内容安全", "description": "RBAC 等级、出站敏感词与密钥策略", "order": 3 },
+        {
+          "id": "advanced",
+          "title": "调度器与底层参数",
+          "collapsible": true,
+          "defaultCollapsed": true,
+          "advanced": true,
+          "order": 4
+        }
+      ]
     },
     "database": {
-      "default": {},
       "type": "object",
       "properties": {
         "dialect": {
           "default": "sqlite",
+          "title": "数据库引擎方言",
+          "description": "本地开箱即用推荐 SQLite WAL，高并发集群推荐 PostgreSQL 16",
+          "group": "connection",
+          "widget": "segmented",
           "reloadTier": "L2",
           "type": "string",
           "enum": ["sqlite", "postgres"]
         },
         "url": {
           "default": "file:./data/elysia.db",
+          "title": "数据库连接地址",
+          "description": "SQLite 示例：file:./data/elysia.db；PostgreSQL 示例：postgres://user:pass@host:5432/db",
+          "placeholder": "file:./data/elysia.db",
+          "group": "connection",
           "reloadTier": "L1",
           "type": "string",
           "minLength": 1
@@ -417,18 +646,26 @@
           "properties": {
             "max": {
               "default": 10,
+              "title": "最大连接数",
+              "description": "PostgreSQL 连接池最大并发连接数量",
+              "span": "half",
               "reloadTier": "L1",
               "type": "integer",
               "minimum": 1,
               "maximum": 200
             },
             "min": {
+              "title": "最小空闲连接数",
+              "span": "half",
               "reloadTier": "L1",
               "type": "integer",
               "minimum": 0,
               "maximum": 9007199254740991
             },
             "idleTimeoutMs": {
+              "title": "空闲连接回收超时",
+              "unit": "ms",
+              "span": "half",
               "reloadTier": "L1",
               "type": "integer",
               "minimum": 0,
@@ -436,74 +673,190 @@
             }
           },
           "additionalProperties": false,
+          "title": "PostgreSQL 连接池",
+          "description": "仅在使用 PostgreSQL 方言时生效",
+          "group": "pool",
+          "visibleWhen": { "field": "dialect", "eq": "postgres" },
           "reloadTier": "L1"
         }
       },
       "additionalProperties": false,
-      "reloadTier": "L1"
+      "title": "数据库存储引擎",
+      "reloadTier": "L1",
+      "uiGroups": [
+        {
+          "id": "connection",
+          "title": "存储连接",
+          "description": "选择 SQLite 或 PostgreSQL 数据源",
+          "order": 1
+        },
+        {
+          "id": "pool",
+          "title": "连接池参数",
+          "description": "PostgreSQL 并发连接池上限与回收策略",
+          "visibleWhen": { "field": "dialect", "eq": "postgres" },
+          "order": 2
+        }
+      ]
     },
     "webui": {
-      "default": {},
       "type": "object",
       "properties": {
-        "enabled": { "default": true, "reloadTier": "L2", "type": "boolean" },
-        "host": { "default": "127.0.0.1", "reloadTier": "L2", "type": "string", "minLength": 1 },
+        "enabled": {
+          "default": true,
+          "title": "启用 WebUI 控制台",
+          "description": "启动时自动监听内置 HTTP/WebSocket 管理控制台",
+          "group": "network",
+          "reloadTier": "L2",
+          "type": "boolean"
+        },
+        "host": {
+          "default": "127.0.0.1",
+          "title": "监听主机地址",
+          "description": "仅本机访问请保持 127.0.0.1；允许局域网访问可改为 0.0.0.0",
+          "placeholder": "127.0.0.1",
+          "group": "network",
+          "span": "half",
+          "reloadTier": "L2",
+          "type": "string",
+          "minLength": 1
+        },
         "port": {
           "default": 5140,
+          "title": "监听端口",
+          "description": "WebUI 浏览器访问端口（默认 5140，修改后需重启生效）",
+          "group": "network",
+          "span": "half",
           "reloadTier": "L2",
           "type": "integer",
           "minimum": 1,
           "maximum": 65535
         },
-        "basePath": { "default": "/", "reloadTier": "L2", "type": "string", "minLength": 1 },
+        "basePath": {
+          "default": "/",
+          "title": "挂载基础路径",
+          "description": "反向代理子路径部署时使用（默认 /）",
+          "group": "network",
+          "span": "half",
+          "advanced": true,
+          "reloadTier": "L2",
+          "type": "string",
+          "minLength": 1
+        },
         "auth": {
           "default": {},
           "type": "object",
           "properties": {
             "mode": {
               "default": "token",
+              "title": "鉴权方式",
+              "description": "cookie 支持账号密码登录；token 支持管理令牌头认证；both 同时允许两者",
+              "widget": "segmented",
               "reloadTier": "L0",
               "type": "string",
               "enum": ["token", "cookie", "both"]
             },
-            "adminToken": { "secret": true, "reloadTier": "L0", "type": "string", "minLength": 1 },
+            "adminToken": {
+              "title": "静态管理员令牌",
+              "description": "供脚本或自动化调用的 Bearer Token，建议存入密钥库",
+              "secret": true,
+              "secretKeyHint": "webui.admin_token",
+              "visibleWhen": { "field": "mode", "in": ["token", "both"] },
+              "reloadTier": "L0",
+              "type": "string",
+              "minLength": 1
+            },
             "sessionTtlMs": {
               "default": 604800000,
+              "title": "登录会话有效期",
+              "description": "浏览器 Cookie 会话保持登录的最大时长",
+              "unit": "ms",
+              "span": "half",
+              "visibleWhen": { "field": "mode", "in": ["cookie", "both"] },
               "reloadTier": "L0",
               "type": "integer",
               "minimum": 300000,
               "maximum": 9007199254740991
             },
-            "allowObserver": { "default": true, "reloadTier": "L0", "type": "boolean" }
+            "allowObserver": {
+              "default": true,
+              "title": "允许只读观察者账号",
+              "description": "开启后可为只读运维人员签发 observer 权限会话",
+              "span": "half",
+              "reloadTier": "L0",
+              "type": "boolean"
+            }
           },
           "additionalProperties": false,
+          "title": "访问鉴权与会话",
+          "group": "security",
           "reloadTier": "L0"
         },
         "tls": {
           "type": "object",
           "properties": {
-            "certPath": { "type": "string", "minLength": 1, "reloadTier": "L2" },
-            "keyPath": { "type": "string", "minLength": 1, "reloadTier": "L2" },
-            "caPath": { "reloadTier": "L2", "type": "string", "minLength": 1 }
+            "certPath": {
+              "type": "string",
+              "minLength": 1,
+              "title": "TLS 证书路径",
+              "description": "PEM 格式服务器证书文件路径",
+              "widget": "path",
+              "reloadTier": "L2"
+            },
+            "keyPath": {
+              "type": "string",
+              "minLength": 1,
+              "title": "TLS 私钥路径",
+              "description": "PEM 格式服务器私钥文件路径",
+              "widget": "path",
+              "reloadTier": "L2"
+            },
+            "caPath": {
+              "title": "CA 证书链路径（可选）",
+              "widget": "path",
+              "reloadTier": "L2",
+              "type": "string",
+              "minLength": 1
+            }
           },
           "required": ["certPath", "keyPath"],
           "additionalProperties": false,
+          "title": "HTTPS / TLS 证书",
+          "description": "配置后 WebUI 将切换为原生 HTTPS 监听",
+          "group": "network",
+          "advanced": true,
           "reloadTier": "L2"
         },
         "trustedProxies": {
           "default": [],
+          "title": "受信任反代 IP/CIDR",
+          "description": "位于 Nginx/Caddy 后方时用于解析客户端真实 IP",
+          "group": "security",
+          "widget": "tags",
+          "advanced": true,
           "reloadTier": "L0",
           "type": "array",
           "items": { "type": "string" }
         },
         "allowedOrigins": {
           "default": [],
+          "title": "允许的跨域来源 (CORS)",
+          "description": "额外允许访问 WebUI API 的前端 Origin 白名单",
+          "group": "security",
+          "widget": "tags",
+          "advanced": true,
           "reloadTier": "L0",
           "type": "array",
           "items": { "type": "string" }
         },
         "maxUploadBytes": {
           "default": 20971520,
+          "title": "单次上传大小上限",
+          "description": "限制通过 WebUI 上传附件或文件的最大字节数",
+          "group": "advanced",
+          "unit": "B",
+          "span": "half",
+          "advanced": true,
           "reloadTier": "L0",
           "type": "integer",
           "minimum": 1024,
@@ -515,6 +868,9 @@
           "properties": {
             "heartbeatMs": {
               "default": 20000,
+              "title": "心跳间隔",
+              "unit": "ms",
+              "span": "half",
               "reloadTier": "L2",
               "type": "integer",
               "minimum": 5000,
@@ -522,6 +878,9 @@
             },
             "replayBufferSize": {
               "default": 2000,
+              "title": "断线补发缓冲区大小",
+              "unit": "条",
+              "span": "half",
               "reloadTier": "L2",
               "type": "integer",
               "minimum": 200,
@@ -529,6 +888,9 @@
             },
             "maxBufferedBytes": {
               "default": 4194304,
+              "title": "单连接发送缓冲上限",
+              "unit": "B",
+              "span": "half",
               "reloadTier": "L0",
               "type": "integer",
               "minimum": 65536,
@@ -536,6 +898,9 @@
             },
             "volatileMaxBufferedBytes": {
               "default": 262144,
+              "title": "高频事件丢弃阈值",
+              "unit": "B",
+              "span": "half",
               "reloadTier": "L0",
               "type": "integer",
               "minimum": 16384,
@@ -543,24 +908,66 @@
             }
           },
           "additionalProperties": false,
+          "title": "WebSocket 实时通道",
+          "group": "advanced",
+          "advanced": true,
           "reloadTier": "L0"
         }
       },
       "additionalProperties": false,
-      "reloadTier": "L2"
+      "title": "WebUI 控制平面",
+      "reloadTier": "L2",
+      "uiGroups": [
+        { "id": "network", "title": "服务监听与网络", "description": "配置控制台端口、绑定地址与 TLS 证书", "order": 1 },
+        { "id": "security", "title": "鉴权与访问控制", "description": "登录认证模式、管理令牌与跨域来源", "order": 2 },
+        {
+          "id": "advanced",
+          "title": "WebSocket 与上传限额",
+          "collapsible": true,
+          "defaultCollapsed": true,
+          "advanced": true,
+          "order": 3
+        }
+      ]
     },
     "agent": {
-      "default": {},
       "type": "object",
       "properties": {
         "defaultModel": {
           "default": "anthropic/claude-sonnet-4-5",
+          "title": "默认对话模型",
+          "description": "从已注册的大模型 Provider 中选择默认推理模型（也可手动输入 provider/model）",
+          "group": "model",
+          "widget": "combobox",
+          "optionsSource": {
+            "rpc": "llm/listModels",
+            "labelField": "displayName",
+            "valueField": "id",
+            "groupField": "providerId"
+          },
           "reloadTier": "L0",
           "type": "string",
           "minLength": 1
         },
+        "defaultTemperature": {
+          "default": 0.7,
+          "title": "默认采样温度",
+          "description": "数值越高回答越有创意，越低越稳定精确（0 ~ 2）",
+          "group": "model",
+          "widget": "slider",
+          "span": "half",
+          "reloadTier": "L0",
+          "type": "number",
+          "minimum": 0,
+          "maximum": 2
+        },
         "maxStepsPerTurn": {
           "default": 24,
+          "title": "单轮最大推理步数",
+          "description": "单次对话允许连续调用工具的最大轮次",
+          "group": "loop",
+          "span": "half",
+          "unit": "步",
           "reloadTier": "L0",
           "type": "integer",
           "minimum": 1,
@@ -568,28 +975,40 @@
         },
         "maxConcurrentTurns": {
           "default": 8,
+          "title": "最大并发对话数",
+          "group": "loop",
+          "span": "half",
           "reloadTier": "L0",
           "type": "integer",
           "minimum": 1,
           "maximum": 256
         },
-        "defaultTemperature": {
-          "default": 0.7,
-          "reloadTier": "L0",
-          "type": "number",
-          "minimum": 0,
-          "maximum": 2
-        },
         "maxAutoContinuations": {
           "default": 3,
+          "title": "输出截断自动续写次数",
+          "group": "loop",
+          "span": "half",
+          "advanced": true,
           "reloadTier": "L0",
           "type": "integer",
           "minimum": 0,
           "maximum": 10
         },
-        "enableStreamingToolPrefetch": { "default": true, "reloadTier": "L0", "type": "boolean" },
+        "enableStreamingToolPrefetch": {
+          "default": true,
+          "title": "流式工具预执行",
+          "description": "在模型流式输出只读工具调用时提前并行准备执行",
+          "group": "loop",
+          "span": "half",
+          "reloadTier": "L0",
+          "type": "boolean"
+        },
         "maxStopHookRetries": {
           "default": 2,
+          "title": "停止钩子最大重试次数",
+          "group": "loop",
+          "span": "half",
+          "advanced": true,
           "reloadTier": "L0",
           "type": "integer",
           "minimum": 0,
@@ -597,6 +1016,10 @@
         },
         "llmRequestTimeoutMs": {
           "default": 120000,
+          "title": "单次模型请求超时",
+          "group": "model",
+          "span": "half",
+          "unit": "ms",
           "reloadTier": "L0",
           "type": "integer",
           "minimum": 1000,
@@ -604,6 +1027,9 @@
         },
         "llmTransientMaxRetries": {
           "default": 2,
+          "title": "模型瞬态错误重试次数",
+          "group": "model",
+          "span": "half",
           "reloadTier": "L2",
           "type": "integer",
           "minimum": 0,
@@ -611,6 +1037,10 @@
         },
         "maxQueuedSessions": {
           "default": 128,
+          "title": "最大排队会话数",
+          "group": "loop",
+          "span": "half",
+          "advanced": true,
           "reloadTier": "L0",
           "type": "integer",
           "minimum": 1,
@@ -618,6 +1048,10 @@
         },
         "maxQueuedTurnsPerSession": {
           "default": 16,
+          "title": "单会话最大排队轮数",
+          "group": "loop",
+          "span": "half",
+          "advanced": true,
           "reloadTier": "L0",
           "type": "integer",
           "minimum": 1,
@@ -625,6 +1059,11 @@
         },
         "shutdownGraceMs": {
           "default": 10000,
+          "title": "停机优雅等待时长",
+          "group": "loop",
+          "span": "half",
+          "unit": "ms",
+          "advanced": true,
           "reloadTier": "L0",
           "type": "integer",
           "minimum": 100,
@@ -632,6 +1071,11 @@
         },
         "spillThresholdBytes": {
           "default": 16384,
+          "title": "超长工具结果落盘阈值",
+          "group": "context",
+          "span": "half",
+          "unit": "B",
+          "advanced": true,
           "reloadTier": "L2",
           "type": "integer",
           "minimum": 1024,
@@ -639,12 +1083,20 @@
         },
         "spillPreviewChars": {
           "default": 2000,
+          "title": "落盘结果预览字符数",
+          "group": "context",
+          "span": "half",
+          "unit": "字",
+          "advanced": true,
           "reloadTier": "L2",
           "type": "integer",
           "minimum": 200,
           "maximum": 8000
         },
         "microcompact": {
+          "title": "L1 微压缩策略",
+          "description": "保留最近若干条工具原始输出并折叠更早的冗余结果",
+          "group": "context",
           "default": {},
           "type": "object",
           "properties": {
@@ -668,6 +1120,9 @@
           "reloadTier": "L0"
         },
         "compaction": {
+          "title": "L2/L3 上下文摘要压缩",
+          "description": "上下文占用接近窗口上限时自动生成对话摘要",
+          "group": "context",
           "default": {},
           "type": "object",
           "properties": {
@@ -705,6 +1160,9 @@
           "reloadTier": "L0"
         },
         "toolsSecurity": {
+          "title": "工具安全、审批与 OS 沙箱",
+          "description": "控制高风险工具审批策略、执行并发上限与操作系统沙箱隔离",
+          "group": "security",
           "default": {},
           "type": "object",
           "properties": {
@@ -798,6 +1256,8 @@
           "reloadTier": "L0"
         },
         "skills": {
+          "title": "Skill 技能发现与门禁",
+          "group": "extensibility",
           "default": {},
           "type": "object",
           "properties": {
@@ -820,6 +1280,8 @@
           "reloadTier": "L2"
         },
         "subagents": {
+          "title": "子代理并发与嵌套限制",
+          "group": "extensibility",
           "default": {},
           "type": "object",
           "properties": {
@@ -857,32 +1319,91 @@
         }
       },
       "additionalProperties": false,
-      "reloadTier": "L0"
+      "title": "Agent 推理引擎与沙箱",
+      "reloadTier": "L0",
+      "uiGroups": [
+        { "id": "model", "title": "默认模型与请求参数", "description": "指定默认推理模型、温度与网络超时", "order": 1 },
+        { "id": "loop", "title": "推理循环与并发控制", "description": "控制单轮步数上限与并发队列", "order": 2 },
+        {
+          "id": "security",
+          "title": "工具安全与 OS 沙箱",
+          "description": "工具审批超时、低风险放行与沙箱模式",
+          "order": 3
+        },
+        {
+          "id": "context",
+          "title": "上下文压缩与溢写",
+          "collapsible": true,
+          "defaultCollapsed": true,
+          "advanced": true,
+          "order": 4
+        },
+        {
+          "id": "extensibility",
+          "title": "Skills 与子代理",
+          "collapsible": true,
+          "defaultCollapsed": true,
+          "advanced": true,
+          "order": 5
+        }
+      ]
     },
     "fusion": {
-      "default": {},
       "type": "object",
       "properties": {
         "mode": {
           "default": "standard",
+          "title": "聊天融合模式",
+          "description": "standard 为常规聊天自动回复；delegated 允许特定平台交由直播/导播插件托管",
+          "group": "routing",
+          "widget": "segmented",
           "reloadTier": "L0",
           "type": "string",
           "enum": ["standard", "delegated"]
         },
         "delegatedPlatforms": {
           "default": [],
+          "title": "托管平台列表",
+          "description": "交由外部插件（如直播导播台）接管触发决策的平台名称（如 bililive）",
+          "group": "routing",
+          "widget": "tags",
+          "visibleWhen": { "field": "mode", "eq": "delegated" },
           "reloadTier": "L0",
           "type": "array",
           "items": { "type": "string", "minLength": 1 }
         },
         "defaultRoutingMode": {
           "default": "channel_shared",
+          "title": "默认会话隔离粒度",
+          "description": "控制群聊上下文是频道共享、按子话题隔离还是按用户隔离",
+          "group": "routing",
           "reloadTier": "L0",
           "type": "string",
           "enum": ["direct", "channel_shared", "thread_isolated", "channel_per_user"]
         },
-        "autoForkOnQuote": { "default": true, "reloadTier": "L0", "type": "boolean" },
+        "autoForkOnQuote": {
+          "default": true,
+          "title": "引用消息自动分支",
+          "description": "回复历史消息时自动从对应对话节点分叉上下文",
+          "group": "routing",
+          "span": "half",
+          "reloadTier": "L0",
+          "type": "boolean"
+        },
+        "busyPolicy": {
+          "default": "steer_or_followup",
+          "title": "忙碌期追问策略",
+          "description": "Agent 正在思考时用户继续发消息的处理策略",
+          "group": "routing",
+          "span": "half",
+          "reloadTier": "L0",
+          "type": "string",
+          "enum": ["followup", "steer_or_followup", "busy_notice"]
+        },
         "trigger": {
+          "title": "唤醒触发条件",
+          "description": "配置私聊自动回复、@提及、回复机器人与昵称唤醒开关",
+          "group": "trigger",
           "default": {},
           "type": "object",
           "properties": {
@@ -905,6 +1426,9 @@
           "reloadTier": "L0"
         },
         "ambient": {
+          "title": "群聊环境上下文缓冲",
+          "description": "缓存未被唤醒前的近期群聊消息，唤醒时自动注入背景上下文",
+          "group": "context",
           "default": {},
           "type": "object",
           "properties": {
@@ -942,6 +1466,9 @@
           "reloadTier": "L0"
         },
         "coalesce": {
+          "title": "突发连发消息合并",
+          "description": "将用户短时间连续发出的多条短消息合并为一次推理请求",
+          "group": "context",
           "default": {},
           "type": "object",
           "properties": {
@@ -964,13 +1491,10 @@
           "additionalProperties": false,
           "reloadTier": "L0"
         },
-        "busyPolicy": {
-          "default": "steer_or_followup",
-          "reloadTier": "L0",
-          "type": "string",
-          "enum": ["followup", "steer_or_followup", "busy_notice"]
-        },
         "streaming": {
+          "title": "流式回复与分片输出",
+          "description": "控制编辑节流间隔、单条消息字符上限与工具调用摘要显示",
+          "group": "delivery",
           "default": {},
           "type": "object",
           "properties": {
@@ -994,6 +1518,9 @@
           "reloadTier": "L0"
         },
         "rateLimit": {
+          "title": "频道出站限流",
+          "group": "delivery",
+          "advanced": true,
           "default": {},
           "type": "object",
           "properties": {
@@ -1016,6 +1543,9 @@
           "reloadTier": "L2"
         },
         "approvalRelay": {
+          "title": "跨渠道管理员审批中继",
+          "description": "高风险工具待审批时通过群卡片或私聊通知在线管理员",
+          "group": "delivery",
           "default": {},
           "type": "object",
           "properties": {
@@ -1038,7 +1568,20 @@
         }
       },
       "additionalProperties": false,
-      "reloadTier": "L0"
+      "title": "Bot-Agent 聊天融合层",
+      "reloadTier": "L0",
+      "uiGroups": [
+        { "id": "routing", "title": "会话路由与模式", "description": "融合运行模式、上下文隔离粒度与忙碌处理", "order": 1 },
+        { "id": "trigger", "title": "消息唤醒触发器", "description": "决定哪些聊天消息会触发 Agent 回复", "order": 2 },
+        { "id": "context", "title": "环境缓冲与连发合并", "description": "提升群聊自然感与连续输入合并", "order": 3 },
+        {
+          "id": "delivery",
+          "title": "流式输出与审批中继",
+          "collapsible": true,
+          "defaultCollapsed": true,
+          "order": 4
+        }
+      ]
     },
     "entries": {
       "default": [],

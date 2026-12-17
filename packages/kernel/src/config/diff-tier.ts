@@ -1,6 +1,11 @@
+import type { z } from 'zod'
 import { scrubInlineCredentials } from '../logging/redactor.ts'
 import { fromJsonPointer, toJsonPointer } from './parser.ts'
-import { isSecretConfigPath, resolveConfigFieldMeta } from './schema.ts'
+import {
+  isSecretConfigPath,
+  resolveConfigFieldMeta,
+  resolveSystemPluginConfigSchema,
+} from './schema.ts'
 import {
   type ConfigEntry,
   type ElysiaRootConfig,
@@ -8,6 +13,7 @@ import {
   type JsonPath,
   type RedactedPatchItem,
 } from './types.ts'
+import { CONFIG_SCHEMA_VERSION_CURRENT, LEGACY_V1_ROOT_KEYS } from './v2-bridge.ts'
 
 const REDACTED_PLACEHOLDER = '***'
 const ENTRIES_ROOT_KEY = 'entries'
@@ -21,10 +27,16 @@ const RELOAD_TIER_PRIORITY: Readonly<Record<HotReloadLevel, number>> = {
 const SENSITIVE_KEY_PATTERN =
   /(?:password|passwd|secret|token|api[_-]?key|authorization|cookie|private[_-]?key|credential)/i
 
-/** Optional parameters customizing diff redaction. */
+const LEGACY_DERIVED_V2_KEYS: ReadonlySet<string> = new Set(LEGACY_V1_ROOT_KEYS)
+const ENTRY_CONFIG_SEGMENT = 'config'
+const MIN_ENTRY_CONFIG_SEGMENTS = 4
+
+/** Optional parameters customizing diff redaction and per-plugin reload tier lookup. */
 export interface ConfigDiffOptions {
   /** Additional RFC 6901 JSON Pointers (e.g., plugin-declared secrets) to force-redact. */
   readonly extraSecretPointers?: ReadonlySet<string>
+  /** Optional resolver returning a plugin's Zod `Config` schema for fine-grained L0/L1/L2 tiering. */
+  readonly resolveEntrySchema?: (entry: ConfigEntry) => z.ZodType | undefined
 }
 
 /** Result of diffing two validated {@link ElysiaRootConfig} snapshots. */
@@ -356,15 +368,53 @@ function collectAffectedEntryIds(
   return affectedIds
 }
 
+function resolveEntryConfigPointerTier(
+  segments: JsonPath,
+  entries: readonly ConfigEntry[] | undefined,
+  resolveEntrySchema?: (entry: ConfigEntry) => z.ZodType | undefined,
+): HotReloadLevel | undefined {
+  if (
+    entries === undefined ||
+    segments.length < MIN_ENTRY_CONFIG_SEGMENTS ||
+    segments[0] !== ENTRIES_ROOT_KEY ||
+    segments[2] !== ENTRY_CONFIG_SEGMENT
+  ) {
+    return undefined
+  }
+  const indexRaw = segments[1]
+  const entryIndex =
+    typeof indexRaw === 'number'
+      ? indexRaw
+      : typeof indexRaw === 'string' && /^\d+$/.test(indexRaw)
+        ? Number.parseInt(indexRaw, 10)
+        : -1
+  const entry = entryIndex >= 0 ? entries[entryIndex] : undefined
+  if (entry === undefined) return undefined
+
+  const entrySchema = resolveEntrySchema?.(entry) ?? resolveSystemPluginConfigSchema(entry.plugin)
+  if (entrySchema === undefined) return undefined
+  const subPath = segments.slice(3)
+  return resolveConfigFieldMeta(subPath, entrySchema).reloadTier
+}
+
 /**
  * Resolve the {@link HotReloadLevel} associated with a single RFC 6901 JSON Pointer
- * by reading field metadata from {@link ElysiaRootConfigSchema}.
+ * by reading field metadata from {@link ElysiaRootConfigSchema} (or the targeted plugin's
+ * Zod schema when the pointer lives under `/entries/<index>/config/*`).
  *
- * @param pointer - RFC 6901 JSON Pointer such as `"/database/url"` or `"/webui/port"`.
+ * @param pointer - RFC 6901 JSON Pointer such as `"/database/url"` or `"/entries/0/config/port"`.
+ * @param entries - Optional entries list enabling per-plugin schema tier resolution.
+ * @param resolveEntrySchema - Optional dynamic plugin schema resolver.
  * @returns Hot-reload tier for the pointer (root replacement defaults to `L2`).
  */
-export function resolvePointerReloadTier(pointer: string): HotReloadLevel {
+export function resolvePointerReloadTier(
+  pointer: string,
+  entries?: readonly ConfigEntry[],
+  resolveEntrySchema?: (entry: ConfigEntry) => z.ZodType | undefined,
+): HotReloadLevel {
   const segments = fromJsonPointer(pointer)
+  const entryTier = resolveEntryConfigPointerTier(segments, entries, resolveEntrySchema)
+  if (entryTier !== undefined) return entryTier
   const fieldMeta = resolveConfigFieldMeta(segments)
   return fieldMeta.reloadTier ?? HotReloadLevel.L2_PROCESS_RESTART
 }
@@ -374,13 +424,19 @@ export function resolvePointerReloadTier(pointer: string): HotReloadLevel {
  * of changed RFC 6901 JSON Pointers.
  *
  * @param changedPointers - Changed pointers produced by a config diff.
+ * @param entries - Optional entries list enabling per-plugin schema tier resolution.
+ * @param resolveEntrySchema - Optional dynamic plugin schema resolver.
  * @returns Highest required reload tier (`L0` when no pointers changed).
  */
-export function decideHotReloadLevel(changedPointers: readonly string[]): HotReloadLevel {
+export function decideHotReloadLevel(
+  changedPointers: readonly string[],
+  entries?: readonly ConfigEntry[],
+  resolveEntrySchema?: (entry: ConfigEntry) => z.ZodType | undefined,
+): HotReloadLevel {
   let highestLevel: HotReloadLevel = HotReloadLevel.L0_HOT_READ
 
   for (const pointer of changedPointers) {
-    const pointerTier = resolvePointerReloadTier(pointer)
+    const pointerTier = resolvePointerReloadTier(pointer, entries, resolveEntrySchema)
     if (RELOAD_TIER_PRIORITY[pointerTier] > RELOAD_TIER_PRIORITY[highestLevel]) {
       highestLevel = pointerTier
     }
@@ -392,6 +448,16 @@ export function decideHotReloadLevel(changedPointers: readonly string[]): HotRel
   return highestLevel
 }
 
+function stripDerivedV2Blocks(config: ElysiaRootConfig): Readonly<Record<string, unknown>> {
+  const persisted: Record<string, unknown> = {}
+  for (const [key, value] of Object.entries(config as unknown as Record<string, unknown>)) {
+    if (!LEGACY_DERIVED_V2_KEYS.has(key)) {
+      persisted[key] = value
+    }
+  }
+  return persisted
+}
+
 /**
  * Diff two validated {@link ElysiaRootConfig} snapshots to compute:
  * - redacted RFC 6902 patch operations (zero plaintext secrets),
@@ -401,7 +467,7 @@ export function decideHotReloadLevel(changedPointers: readonly string[]): HotRel
  *
  * @param previousConfig - Active baseline configuration.
  * @param nextConfig - Newly validated target configuration.
- * @param options - Optional extra secret pointers for plugin-level redaction.
+ * @param options - Optional extra secret pointers and per-plugin schema resolver.
  * @returns Structured diff summary and hot-reload decision.
  */
 export function computeConfigDiff(
@@ -409,8 +475,14 @@ export function computeConfigDiff(
   nextConfig: ElysiaRootConfig,
   options?: ConfigDiffOptions,
 ): ConfigDiffResult {
+  const isPureV2Diff =
+    previousConfig.schemaVersion === CONFIG_SCHEMA_VERSION_CURRENT &&
+    nextConfig.schemaVersion === CONFIG_SCHEMA_VERSION_CURRENT
+  const diffLeft = isPureV2Diff ? stripDerivedV2Blocks(previousConfig) : previousConfig
+  const diffRight = isPureV2Diff ? stripDerivedV2Blocks(nextConfig) : nextConfig
+
   const rawEntries: RawDiffEntry[] = []
-  collectRawDiff(previousConfig, nextConfig, [], rawEntries)
+  collectRawDiff(diffLeft, diffRight, [], rawEntries)
 
   const changedPointers: string[] = []
   const redactedPatch: RedactedPatchItem[] = []
@@ -429,7 +501,11 @@ export function computeConfigDiff(
     })
   }
 
-  const level = decideHotReloadLevel(changedPointers)
+  const level = decideHotReloadLevel(
+    changedPointers,
+    nextConfig.entries,
+    options?.resolveEntrySchema,
+  )
   return {
     level,
     restartRequired: level === HotReloadLevel.L2_PROCESS_RESTART,

@@ -1,11 +1,18 @@
 import { readFile } from 'node:fs/promises'
 import { type Context, type Disposable, Service } from '../cordis-facade.ts'
 import { ElysiaError, ErrorDomain } from '../errors.ts'
+import { isProtectedPluginPackage } from '../loader/manifest.ts'
 import type { LoaderService } from '../loader/types.ts'
 import { createSecretRedactor } from '../logging/redactor.ts'
 import type { SecretRedactor } from '../logging/types.ts'
 import { type ConfigDiffResult, computeConfigDiff, isJsonValueEqual } from './diff-tier.ts'
-import { formatValidationIssues, fromJsonPointer, validateConfigDocument } from './parser.ts'
+import {
+  formatValidationIssues,
+  fromJsonPointer,
+  toJsonPointer,
+  validateConfigDocument,
+} from './parser.ts'
+import { collectSchemaSecretPaths, resolveSystemPluginConfigSchema } from './schema.ts'
 import {
   auditRegisteredEntrySecrets,
   expandEntryExtraSecretPointers,
@@ -20,23 +27,30 @@ import {
   syncSecretsToRedactor,
 } from './secrets.ts'
 import {
+  type ConfigCloneEntryRequest,
+  type ConfigCreateEntryRequest,
+  type ConfigDeleteEntryRequest,
   ConfigErrorCode,
   ConfigParseError,
   type ConfigPatchRequest,
   type ConfigPatchResult,
   type ConfigRawReplaceRequest,
   type ConfigReconciledEvent,
+  type ConfigReorderEntriesRequest,
   type ConfigService,
   type ConfigSnapshot,
+  type ConfigUpdateEntryRequest,
   type ConfigValidationIssue,
   type ConfigValidationResult,
   type ConfigWatchUnsubscribe,
   type ElysiaRootConfig,
   HotReloadLevel,
+  type JsoncPatchOp,
   type MaskedConfigSnapshot,
   type RedactedPatchItem,
   StaleWriteError,
 } from './types.ts'
+import { findSystemPluginBridgeSpec, SystemPluginPackage } from './v2-bridge.ts'
 import { ConfigFileWatcher, type DirectoryWatchFactory } from './watcher.ts'
 import {
   type AtomicWriteOptions,
@@ -59,6 +73,9 @@ const DATABASE_POINTER_PREFIX = '/database/'
 const ENTRIES_POINTER_PREFIX = '/entries'
 const WILDCARD_CHAR = '*'
 const HTTP_STATUS_BAD_REQUEST = 400
+const HTTP_STATUS_FORBIDDEN = 403
+const HTTP_STATUS_NOT_FOUND = 404
+const HTTP_STATUS_CONFLICT = 409
 const HTTP_STATUS_INTERNAL_ERROR = 500
 const WATCHER_EFFECT_LABEL = 'config:file-watcher'
 
@@ -355,6 +372,254 @@ export class ConfigServiceImpl extends Service implements ConfigService {
     return this.writeMutex.runExclusive(() => this.executeRawReplace(request))
   }
 
+  /** Create a new plugin entry with pre-write Zod schema validation. */
+  async createEntry(request: ConfigCreateEntryRequest): Promise<ConfigPatchResult> {
+    return this.writeMutex.runExclusive(async () => {
+      const active = this.requireState()
+      if (active.rawConfig.entries.some((entry) => entry.id === request.entry.id)) {
+        throw new ElysiaError({
+          code: ConfigErrorCode.CONFLICT,
+          domain: ErrorDomain.CONFIG,
+          message: `Entry id "${request.entry.id}" already exists`,
+          httpStatus: HTTP_STATUS_CONFLICT,
+        })
+      }
+      const normalizedEntry = {
+        id: request.entry.id,
+        plugin: request.entry.plugin,
+        enabled: request.entry.enabled ?? true,
+        ...(request.entry.required !== undefined ? { required: request.entry.required } : {}),
+        ...(request.entry.group !== undefined ? { group: request.entry.group } : {}),
+        ...(request.entry.when !== undefined ? { when: request.entry.when } : {}),
+        ...(request.entry.filter !== undefined ? { filter: request.entry.filter } : {}),
+        config: request.entry.config ?? {},
+      }
+      await this.preValidatePluginEntryConfig(
+        normalizedEntry.plugin,
+        normalizedEntry.config,
+        `/entries/${String(active.rawConfig.entries.length)}/config`,
+      )
+      const nextEntries = [...active.rawConfig.entries, normalizedEntry]
+      return this.executePatch({
+        expectedRev: request.expectedRev,
+        actor: request.actor,
+        summary: request.summary ?? `Add plugin entry "${normalizedEntry.id}"`,
+        edits: [{ path: ['entries'], value: nextEntries }],
+        dryRun: request.dryRun,
+        allowThreeWayMerge: false,
+      })
+    })
+  }
+
+  /** Update an existing plugin entry by stable ID with pre-write Zod schema validation. */
+  async updateEntry(request: ConfigUpdateEntryRequest): Promise<ConfigPatchResult> {
+    return this.writeMutex.runExclusive(async () => {
+      const active = this.requireState()
+      const entryIndex = active.rawConfig.entries.findIndex((item) => item.id === request.entryId)
+      const existing = active.rawConfig.entries[entryIndex]
+      if (entryIndex < 0 || existing === undefined) {
+        throw new ElysiaError({
+          code: ConfigErrorCode.VALIDATION_FAILED,
+          domain: ErrorDomain.CONFIG,
+          message: `Plugin entry "${request.entryId}" not found`,
+          httpStatus: HTTP_STATUS_NOT_FOUND,
+        })
+      }
+      if (request.patch.enabled === false && (await this.isEntryProtectedInternal(existing))) {
+        throw new ElysiaError({
+          code: ConfigErrorCode.VALIDATION_FAILED,
+          domain: ErrorDomain.CONFIG,
+          message: `Protected core system plugin "${existing.plugin}" cannot be disabled`,
+          httpStatus: HTTP_STATUS_FORBIDDEN,
+        })
+      }
+      if (request.patch.config !== undefined) {
+        await this.preValidatePluginEntryConfig(
+          existing.plugin,
+          request.patch.config,
+          `/entries/${String(entryIndex)}/config`,
+        )
+      }
+
+      const edits: JsoncPatchOp[] = []
+      if (request.patch.enabled !== undefined) {
+        edits.push({ path: ['entries', entryIndex, 'enabled'], value: request.patch.enabled })
+      }
+      if (request.patch.required !== undefined) {
+        edits.push({ path: ['entries', entryIndex, 'required'], value: request.patch.required })
+      }
+      if (request.patch.group !== undefined) {
+        edits.push({
+          path: ['entries', entryIndex, 'group'],
+          value: request.patch.group === null ? undefined : request.patch.group,
+        })
+      }
+      if (request.patch.when !== undefined) {
+        edits.push({
+          path: ['entries', entryIndex, 'when'],
+          value: request.patch.when === null ? undefined : request.patch.when,
+        })
+      }
+      if (request.patch.filter !== undefined) {
+        edits.push({
+          path: ['entries', entryIndex, 'filter'],
+          value: request.patch.filter === null ? undefined : request.patch.filter,
+        })
+      }
+      if (request.patch.config !== undefined) {
+        edits.push({ path: ['entries', entryIndex, 'config'], value: request.patch.config })
+      }
+      if (edits.length === 0) {
+        return this.buildPatchResult(active.rev, active.snapshotHash, {
+          level: HotReloadLevel.L0_HOT_READ,
+          restartRequired: false,
+          changedPointers: [],
+          affectedEntryIds: [],
+          redactedPatch: [],
+        })
+      }
+
+      return this.executePatch({
+        expectedRev: request.expectedRev,
+        actor: request.actor,
+        summary: request.summary ?? `Update plugin entry "${request.entryId}"`,
+        edits,
+        dryRun: request.dryRun,
+        allowThreeWayMerge: false,
+      })
+    })
+  }
+
+  /** Delete a non-protected plugin entry by stable ID. */
+  async deleteEntry(request: ConfigDeleteEntryRequest): Promise<ConfigPatchResult> {
+    return this.writeMutex.runExclusive(async () => {
+      const active = this.requireState()
+      const existing = active.rawConfig.entries.find((item) => item.id === request.entryId)
+      if (existing === undefined) {
+        throw new ElysiaError({
+          code: ConfigErrorCode.VALIDATION_FAILED,
+          domain: ErrorDomain.CONFIG,
+          message: `Plugin entry "${request.entryId}" not found`,
+          httpStatus: HTTP_STATUS_NOT_FOUND,
+        })
+      }
+      if (await this.isEntryProtectedInternal(existing)) {
+        throw new ElysiaError({
+          code: ConfigErrorCode.VALIDATION_FAILED,
+          domain: ErrorDomain.CONFIG,
+          message: `Protected core system plugin "${existing.plugin}" cannot be deleted`,
+          httpStatus: HTTP_STATUS_FORBIDDEN,
+        })
+      }
+      const nextEntries = active.rawConfig.entries.filter((item) => item.id !== request.entryId)
+      return this.executePatch({
+        expectedRev: request.expectedRev,
+        actor: request.actor,
+        summary: request.summary ?? `Delete plugin entry "${request.entryId}"`,
+        edits: [{ path: ['entries'], value: nextEntries }],
+        allowThreeWayMerge: false,
+      })
+    })
+  }
+
+  /** Clone an existing plugin entry to a new unique ID (disabled by default). */
+  async cloneEntry(request: ConfigCloneEntryRequest): Promise<ConfigPatchResult> {
+    return this.writeMutex.runExclusive(async () => {
+      const active = this.requireState()
+      const sourceIndex = active.rawConfig.entries.findIndex(
+        (item) => item.id === request.sourceEntryId,
+      )
+      const source = active.rawConfig.entries[sourceIndex]
+      if (sourceIndex < 0 || source === undefined) {
+        throw new ElysiaError({
+          code: ConfigErrorCode.VALIDATION_FAILED,
+          domain: ErrorDomain.CONFIG,
+          message: `Source plugin entry "${request.sourceEntryId}" not found`,
+          httpStatus: HTTP_STATUS_NOT_FOUND,
+        })
+      }
+      if (active.rawConfig.entries.some((item) => item.id === request.newEntryId)) {
+        throw new ElysiaError({
+          code: ConfigErrorCode.CONFLICT,
+          domain: ErrorDomain.CONFIG,
+          message: `Entry id "${request.newEntryId}" already exists`,
+          httpStatus: HTTP_STATUS_CONFLICT,
+        })
+      }
+      const cloned = {
+        ...structuredClone(source),
+        id: request.newEntryId,
+        enabled: request.enabled ?? false,
+      }
+      const nextEntries = [...active.rawConfig.entries]
+      nextEntries.splice(sourceIndex + 1, 0, cloned)
+      return this.executePatch({
+        expectedRev: request.expectedRev,
+        actor: request.actor,
+        summary:
+          request.summary ??
+          `Clone plugin entry "${request.sourceEntryId}" -> "${request.newEntryId}"`,
+        edits: [{ path: ['entries'], value: nextEntries }],
+        allowThreeWayMerge: false,
+      })
+    })
+  }
+
+  /** Reorder configured plugin entries atomically by ordered ID array. */
+  async reorderEntries(request: ConfigReorderEntriesRequest): Promise<ConfigPatchResult> {
+    return this.writeMutex.runExclusive(async () => {
+      const active = this.requireState()
+      const byId = new Map(active.rawConfig.entries.map((item) => [item.id, item]))
+      const reordered = []
+      const seen = new Set<string>()
+      for (const id of request.orderedIds) {
+        const entry = byId.get(id)
+        if (entry === undefined || seen.has(id)) {
+          throw new ElysiaError({
+            code: ConfigErrorCode.VALIDATION_FAILED,
+            domain: ErrorDomain.CONFIG,
+            message: `Invalid entry id "${id}" in reorder list`,
+            httpStatus: HTTP_STATUS_BAD_REQUEST,
+          })
+        }
+        seen.add(id)
+        reordered.push(entry)
+      }
+      for (const entry of active.rawConfig.entries) {
+        if (!seen.has(entry.id)) reordered.push(entry)
+      }
+      return this.executePatch({
+        expectedRev: request.expectedRev,
+        actor: request.actor,
+        summary: request.summary ?? 'Reorder plugin entries',
+        edits: [{ path: ['entries'], value: reordered }],
+        allowThreeWayMerge: false,
+      })
+    })
+  }
+
+  private async preValidatePluginEntryConfig(
+    pluginSpecifier: string,
+    config: Readonly<Record<string, unknown>>,
+    pointerPrefix: string,
+  ): Promise<void> {
+    const loader = this.ctx.get(LOADER_SERVICE_KEY, true) as LoaderService | undefined
+    if (loader === undefined) return
+    const issues = await loader.validateEntryConfig(pluginSpecifier, config, pointerPrefix)
+    if (issues.length > 0) {
+      throw createValidationRejectionError(issues)
+    }
+  }
+
+  private async isEntryProtectedInternal(
+    entry: Readonly<{ readonly id: string; readonly plugin: string }>,
+  ): Promise<boolean> {
+    if (isProtectedPluginPackage(entry.plugin)) return true
+    const loader = this.ctx.get(LOADER_SERVICE_KEY, true) as LoaderService | undefined
+    if (loader === undefined) return false
+    return loader.isEntryProtected(entry.id)
+  }
+
   /** Reload configuration from disk with fail-safe rollback on syntax, schema, or secret errors. */
   async reloadFromDisk(actor: string = DEFAULT_DISK_RELOAD_ACTOR): Promise<ConfigReconciledEvent> {
     return this.writeMutex.runExclusive(() => this.executeReloadFromDisk(actor))
@@ -560,6 +825,13 @@ export class ConfigServiceImpl extends Service implements ConfigService {
 
   private buildDynamicEntrySecretPointers(config: ElysiaRootConfig): Set<string> {
     const dynamicPointers = new Set<string>()
+    for (const [index, entry] of config.entries.entries()) {
+      const systemSchema = resolveSystemPluginConfigSchema(entry.plugin)
+      if (systemSchema === undefined) continue
+      for (const secretSegments of collectSchemaSecretPaths(systemSchema)) {
+        dynamicPointers.add(toJsonPointer(['entries', index, 'config', ...secretSegments]))
+      }
+    }
     for (const registration of this.entrySecretRegistrations) {
       expandEntryExtraSecretPointers(
         config,
@@ -668,11 +940,13 @@ export class ConfigServiceImpl extends Service implements ConfigService {
       throw createValidationRejectionError(evaluated.issues)
     }
 
+    const loader = this.ctx.get(LOADER_SERVICE_KEY, true) as LoaderService | undefined
     const diff = computeConfigDiff(previousState.resolvedConfig, evaluated.resolvedConfig, {
       extraSecretPointers: this.buildCombinedExtraSecretPointers(
         previousState.rawConfig,
         evaluated.rawConfig,
       ),
+      resolveEntrySchema: (entry) => loader?.getEntryConfigSchema(entry.id),
     })
     const nextRev = previousState.rev + 1
     const nextHash = computeContentHash(merged.nextText)
@@ -708,11 +982,13 @@ export class ConfigServiceImpl extends Service implements ConfigService {
       throw createValidationRejectionError(evaluated.issues)
     }
 
+    const loader = this.ctx.get(LOADER_SERVICE_KEY, true) as LoaderService | undefined
     const diff = computeConfigDiff(previousState.resolvedConfig, evaluated.resolvedConfig, {
       extraSecretPointers: this.buildCombinedExtraSecretPointers(
         previousState.rawConfig,
         evaluated.rawConfig,
       ),
+      resolveEntrySchema: (entry) => loader?.getEntryConfigSchema(entry.id),
     })
     const nextRev = previousState.rev + 1
     const nextHash = computeContentHash(request.rawJsonc)
@@ -763,11 +1039,13 @@ export class ConfigServiceImpl extends Service implements ConfigService {
       )
     }
 
+    const loader = this.ctx.get(LOADER_SERVICE_KEY, true) as LoaderService | undefined
     const diff = computeConfigDiff(previousState.resolvedConfig, evaluated.resolvedConfig, {
       extraSecretPointers: this.buildCombinedExtraSecretPointers(
         previousState.rawConfig,
         evaluated.rawConfig,
       ),
+      resolveEntrySchema: (entry) => loader?.getEntryConfigSchema(entry.id),
     })
     const nextHash = computeContentHash(diskText)
     if (nextHash === previousState.snapshotHash && diff.changedPointers.length === 0) {
@@ -846,13 +1124,29 @@ export class ConfigServiceImpl extends Service implements ConfigService {
     )
   }
 
+  private hasDatabaseConfigChange(
+    committed: ActiveConfigState,
+    changedPointers: readonly string[],
+  ): boolean {
+    if (hasDatabaseChange(changedPointers)) return true
+    const dbEntryIndex = committed.resolvedConfig.entries.findIndex(
+      (entry) =>
+        findSystemPluginBridgeSpec(entry.plugin)?.packageName === SystemPluginPackage.DATABASE,
+    )
+    if (dbEntryIndex < 0) return false
+    const dbPrefix = `/entries/${String(dbEntryIndex)}/config`
+    return changedPointers.some(
+      (pointer) => pointer === dbPrefix || pointer.startsWith(`${dbPrefix}/`),
+    )
+  }
+
   private async runL1SubtreeActions(
     committed: ActiveConfigState,
     diff: ConfigDiffResult,
     summary: string,
     shouldForceLoaderReconcile: boolean,
   ): Promise<void> {
-    if (hasDatabaseChange(diff.changedPointers)) {
+    if (this.hasDatabaseConfigChange(committed, diff.changedPointers)) {
       await this.options.onDatabaseReloadRequested?.(diff.changedPointers)
     }
     if (!shouldForceLoaderReconcile && !hasEntriesChange(diff.changedPointers)) return

@@ -129,7 +129,7 @@ describe('JSONC parser, CST locator, and Zod v4 diagnostics', () => {
     expect(fullConfig.entries).toHaveLength(EXPECTED_BASELINE_ENTRY_COUNT)
 
     const minimalConfig = parseConfigOrThrow('{}')
-    expect(minimalConfig.schemaVersion).toBe(1)
+    expect(minimalConfig.schemaVersion).toBe(2)
     expect(minimalConfig.runtime.defaultChannelRouting.mode).toBe('shared')
     expect(minimalConfig.runtime.log.file.enabled).toBe(true)
     expect(minimalConfig.database.url).toBe('file:./data/elysia.db')
@@ -242,6 +242,7 @@ describe('JSONC parser, CST locator, and Zod v4 diagnostics', () => {
 
   it('introspects secret field metadata and exports valid JSON Schema via z.toJSONSchema', () => {
     expect(collectSchemaSecretPaths()).toEqual([
+      ['otel', 'headers', '*'],
       ['runtime', 'otel', 'headers', '*'],
       ['webui', 'auth', 'adminToken'],
     ])
@@ -249,7 +250,10 @@ describe('JSONC parser, CST locator, and Zod v4 diagnostics', () => {
     expect(isSecretConfigPath(['webui', 'host'])).toBe(false)
     expect(resolvePointerReloadTier('')).toBe(HotReloadLevel.L2_PROCESS_RESTART)
 
-    const exportedSchema = z.toJSONSchema(ElysiaRootConfigSchema) as {
+    const exportedSchema = z.toJSONSchema(ElysiaRootConfigSchema, {
+      io: 'input',
+      target: 'draft-2020-12',
+    }) as {
       readonly additionalProperties?: boolean
       readonly properties?: Readonly<Record<string, unknown>>
     }
@@ -257,6 +261,10 @@ describe('JSONC parser, CST locator, and Zod v4 diagnostics', () => {
     expect(Object.keys(exportedSchema.properties ?? {})).toEqual([
       '$schema',
       'schemaVersion',
+      'strictSecrets',
+      'log',
+      'shutdown',
+      'otel',
       'runtime',
       'database',
       'webui',

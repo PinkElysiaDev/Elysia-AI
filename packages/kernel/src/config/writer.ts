@@ -198,6 +198,60 @@ function resolveSingleLineArrayDeletion(
   return applyEdits(rawText, textEdits)
 }
 
+const LINE_COMMENT_MARKER = '//'
+const BLOCK_COMMENT_MARKER = '/*'
+const LEADING_COMMA_PATTERN = /^(\s*),/
+const TRAILING_COMMA_PATTERN = /^\s*,/
+const TRAILING_LINE_AND_INDENT_PATTERN = /\r?\n[ \t]*$/
+
+function containsJsoncComment(snippet: string): boolean {
+  return snippet.includes(LINE_COMMENT_MARKER) || snippet.includes(BLOCK_COMMENT_MARKER)
+}
+
+function resolveCommentPreservingPropertyDeletion(
+  rawText: string,
+  edit: JsoncPatchOp,
+): string | undefined {
+  if (
+    edit.value !== undefined ||
+    edit.path.length === 0 ||
+    typeof edit.path[edit.path.length - 1] !== 'string'
+  ) {
+    return undefined
+  }
+  const unformattedEdits = modify(rawText, [...edit.path], undefined, {})
+  if (unformattedEdits.length !== 1) return undefined
+  const singleEdit = unformattedEdits[0]
+  if (singleEdit === undefined || singleEdit.content.trim().length > 0) return undefined
+  const editEnd = singleEdit.offset + singleEdit.length
+  const removedSlice = rawText.slice(singleEdit.offset, editEnd)
+  if (!containsJsoncComment(removedSlice)) return undefined
+
+  const parsed = parseJsoncDocument(rawText)
+  if (parsed.rootNode === undefined) return undefined
+  const propertyNode = findNodeAtLocation(parsed.rootNode, [...edit.path])?.parent
+  if (propertyNode?.type !== 'property') return undefined
+
+  const propStart = propertyNode.offset
+  const propEnd = propertyNode.offset + propertyNode.length
+  if (propStart < singleEdit.offset || propEnd > editEnd) return undefined
+
+  const leadingWithoutComma = rawText
+    .slice(singleEdit.offset, propStart)
+    .replace(LEADING_COMMA_PATTERN, '$1')
+  const nextChar = rawText.slice(editEnd, editEnd + 1)
+  const keptLeading = containsJsoncComment(leadingWithoutComma)
+    ? nextChar === LF_EOL || nextChar === '\r'
+      ? leadingWithoutComma.replace(TRAILING_LINE_AND_INDENT_PATTERN, '')
+      : leadingWithoutComma
+    : ''
+
+  const trailingWithoutComma = rawText.slice(propEnd, editEnd).replace(TRAILING_COMMA_PATTERN, '')
+  const keptTrailing = containsJsoncComment(trailingWithoutComma) ? trailingWithoutComma : ''
+
+  return `${rawText.slice(0, singleEdit.offset)}${keptLeading}${keptTrailing}${rawText.slice(editEnd)}`
+}
+
 /**
  * Apply an ordered list of {@link JsoncPatchOp} edits incrementally via `jsonc-parser`
  * `modify()` + `applyEdits()`, preserving all comments, blank lines, and trailing commas.
@@ -214,6 +268,11 @@ export function applyJsoncEdits(rawText: string, edits: readonly JsoncPatchOp[])
     const inlineDeletion = resolveSingleLineArrayDeletion(updatedText, edit, formattingOptions)
     if (inlineDeletion !== undefined) {
       updatedText = inlineDeletion
+      continue
+    }
+    const commentPreserved = resolveCommentPreservingPropertyDeletion(updatedText, edit)
+    if (commentPreserved !== undefined) {
+      updatedText = commentPreserved
       continue
     }
     const textEdits = modify(updatedText, [...edit.path], edit.value, { formattingOptions })

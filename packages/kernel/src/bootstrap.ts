@@ -2,18 +2,61 @@ import { ConfigServiceImpl, type ConfigServiceOptions } from './config/service.t
 import type { ConfigService, LogFileConfig, RuntimeOtelConfig } from './config/types.ts'
 import {
   type Awaitable,
+  type Context,
   type CreateKernelOptions,
   createKernel,
   definePlugin,
   type KernelHandle,
+  Service,
 } from './cordis-facade.ts'
 import { ElysiaError, ErrorDomain, KernelErrorCode } from './errors.ts'
 import { FiberStatus } from './fiber-status.ts'
+import { PluginBootStage } from './loader/manifest.ts'
 import { LoaderServiceImpl, type LoaderServiceOptions } from './loader/service.ts'
 import type { EntryRuntimeRecord, LoaderService } from './loader/types.ts'
 import { createOtelBridge, createOtlpOtelBridge } from './logging/otel-bridge.ts'
-import type { LogLevel } from './logging/types.ts'
+import type { LogLevel, LogRingBuffer, SecretRedactor } from './logging/types.ts'
 import { RootChildGroup, ShutdownReason } from './shutdown.ts'
+
+/** Canonical Cordis service key exposing read-only host runtime bindings to core system plugins. */
+export const HOST_RUNTIME_SERVICE_KEY = 'hostRuntime' as const
+
+/** Read-only host runtime capabilities exposed on `ctx.get('hostRuntime', true)` for built-in system plugins. */
+export interface HostRuntimeContext {
+  readonly rootDir: string
+  readonly logBuffer: LogRingBuffer
+  readonly redactor: SecretRedactor
+  readonly webuiClientDistDir?: string
+  readonly webuiHostOverride?: string
+  readonly webuiPortOverride?: number
+  readonly isWebuiForced?: boolean
+  readonly onRequestL2Restart?: (reason: string) => void
+}
+
+/** Lightweight Cordis service providing {@link HostRuntimeContext} to system plugins mounted via `ctx.loader`. */
+export class HostRuntimeService extends Service implements HostRuntimeContext {
+  static readonly provide = HOST_RUNTIME_SERVICE_KEY
+  readonly rootDir: string
+  readonly logBuffer: LogRingBuffer
+  readonly redactor: SecretRedactor
+  readonly webuiClientDistDir?: string
+  readonly webuiHostOverride?: string
+  readonly webuiPortOverride?: number
+  readonly isWebuiForced?: boolean
+  readonly onRequestL2Restart?: (reason: string) => void
+
+  constructor(ctx: Context, descriptor: HostRuntimeContext) {
+    super(ctx, HOST_RUNTIME_SERVICE_KEY)
+    this.rootDir = descriptor.rootDir
+    this.logBuffer = descriptor.logBuffer
+    this.redactor = descriptor.redactor
+    this.webuiClientDistDir = descriptor.webuiClientDistDir
+    this.webuiHostOverride = descriptor.webuiHostOverride
+    this.webuiPortOverride = descriptor.webuiPortOverride
+    this.isWebuiForced = descriptor.isWebuiForced
+    this.onRequestL2Restart = descriptor.onRequestL2Restart
+  }
+}
 
 /** Default P4 startup audit grace period in milliseconds. */
 export const DEFAULT_STARTUP_AUDIT_GRACE_MS = 5_000
@@ -68,6 +111,10 @@ export interface BootstrapKernelOptions {
   readonly kernelOptions: CreateKernelOptions
   /** P1 configuration service options (configPath, secretsPath, env). */
   readonly configOptions: ConfigServiceOptions
+  /** Optional host runtime metadata shared with system `@elysia-ai/plugin-*` entries. */
+  readonly hostRuntimeOverrides?: Partial<
+    Omit<HostRuntimeContext, 'rootDir' | 'logBuffer' | 'redactor'>
+  >
   /** Optional P1 loader overrides (rootDir defaults to `kernelOptions.rootDir`). */
   readonly loaderOptions?: Partial<LoaderServiceOptions>
   /** Optional P2 hook mounting the database-free control plane (`ctx.webui`). */
@@ -175,23 +222,37 @@ async function runIsolatedDatabaseStage(
   }
 }
 
+const LOADER_DATABASE_SHUTDOWN_PLUGIN_NAME = 'loader:database-entries-shutdown'
+const LOADER_DATABASE_SHUTDOWN_EFFECT_LABEL = 'loader:dispose-database-entries'
+
 async function mountLoaderBusinessShutdownGuard(
   kernel: KernelHandle,
   loader: LoaderService,
 ): Promise<void> {
-  const shutdownGuardPlugin = definePlugin({
+  const businessGuard = definePlugin({
     name: LOADER_BUSINESS_SHUTDOWN_PLUGIN_NAME,
     apply(ctx) {
       ctx.effect(
         () => async () => {
-          await loader.disposeAllEntries()
+          await loader.disposeEntriesByStage(PluginBootStage.BUSINESS)
         },
         LOADER_BUSINESS_SHUTDOWN_EFFECT_LABEL,
       )
     },
   })
-  const guardFiber = kernel.mountRootChild(RootChildGroup.BUSINESS, shutdownGuardPlugin)
-  await Promise.resolve(guardFiber)
+  const databaseGuard = definePlugin({
+    name: LOADER_DATABASE_SHUTDOWN_PLUGIN_NAME,
+    apply(ctx) {
+      ctx.effect(
+        () => async () => {
+          await loader.disposeEntriesByStage(PluginBootStage.DATABASE)
+        },
+        LOADER_DATABASE_SHUTDOWN_EFFECT_LABEL,
+      )
+    },
+  })
+  await Promise.resolve(kernel.mountRootChild(RootChildGroup.BUSINESS, businessGuard))
+  await Promise.resolve(kernel.mountRootChild(RootChildGroup.DATABASE, databaseGuard))
 }
 
 function isLogFileConfig(value: unknown): value is LogFileConfig {
@@ -296,8 +357,18 @@ async function mountFoundationServices(
     options.kernelOptions.otelBridge !== undefined,
   )
 
+  const hostRuntimeFiber = kernel.mountRootChild(RootChildGroup.CONTROL_PLANE, HostRuntimeService, {
+    rootDir: options.kernelOptions.rootDir,
+    logBuffer: kernel.logBuffer,
+    redactor: kernel.redactor,
+    ...options.hostRuntimeOverrides,
+  })
+  await Promise.resolve(hostRuntimeFiber)
+
   const loaderFiber = kernel.mountRootChild(RootChildGroup.CONTROL_PLANE, LoaderServiceImpl, {
     rootDir: options.loaderOptions?.rootDir ?? options.kernelOptions.rootDir,
+    extraSearchDirs: options.loaderOptions?.extraSearchDirs,
+    stageMountContexts: options.loaderOptions?.stageMountContexts,
     getWhenContext: options.loaderOptions?.getWhenContext,
     moduleImporter: options.loaderOptions?.moduleImporter,
     statusDebounceMs: options.loaderOptions?.statusDebounceMs,

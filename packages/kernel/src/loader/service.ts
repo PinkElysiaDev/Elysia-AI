@@ -1,7 +1,7 @@
 import type { z } from 'zod'
 import { collectChangedJsonPaths } from '../config/diff-tier.ts'
 import { toJsonPointer } from '../config/parser.ts'
-import { collectSchemaSecretPaths } from '../config/schema.ts'
+import { collectSchemaSecretPaths, resolveConfigFieldMeta } from '../config/schema.ts'
 import { AsyncSerialMutex } from '../config/service.ts'
 import {
   ConfigDomainError,
@@ -931,12 +931,12 @@ export class LoaderServiceImpl extends Service implements LoaderService {
     const configSchema = extractPluginConfigSchema(slot.pluginExport)
     if (configSchema === undefined) return false
 
-    const projected = projectPluginConfigSchema(configSchema)
     const changedPointers = collectChangedJsonPaths(previousConfig, nextConfig)
     if (changedPointers.length === 0) return true
 
     const isAllL0 = changedPointers.every(
-      (segments) => projected.reloadTiers[toJsonPointer(segments)] === HotReloadLevel.L0_HOT_READ,
+      (segments) =>
+        resolveConfigFieldMeta(segments, configSchema).reloadTier === HotReloadLevel.L0_HOT_READ,
     )
     if (!isAllL0) return false
 

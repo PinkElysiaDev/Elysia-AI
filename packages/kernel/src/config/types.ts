@@ -409,10 +409,14 @@ export interface ConfigEntry {
   readonly config: Readonly<Record<string, unknown>>
 }
 
-/** Authoritative root schema for `elysia.config.json` (7 core keys + optional `fusion`). */
+/** Authoritative root schema for `elysia.config.json` (v2 unified entries[] + v1 compatible). */
 export interface ElysiaRootConfig {
   readonly $schema?: string
-  readonly schemaVersion: 1
+  readonly schemaVersion: 1 | 2
+  readonly strictSecrets?: boolean
+  readonly log?: RuntimeLogConfig
+  readonly shutdown?: RuntimeShutdownConfig
+  readonly otel?: RuntimeOtelConfig
   readonly runtime: RuntimeConfig
   readonly database: DatabaseConfig
   readonly webui: WebuiConfig
@@ -533,6 +537,67 @@ export interface MaskedConfigSnapshot {
 /** Cleanup callback returned by `ConfigService.watch()`, structurally matching `Disposable`. */
 export type ConfigWatchUnsubscribe = () => void
 
+/** Optimistic-locked request to create a new plugin entry in `entries[]`. */
+export interface ConfigCreateEntryRequest {
+  readonly expectedRev: number
+  readonly actor: string
+  readonly summary?: string
+  readonly entry: {
+    readonly id: string
+    readonly plugin: string
+    readonly enabled?: boolean
+    readonly required?: boolean
+    readonly group?: string
+    readonly when?: string
+    readonly filter?: unknown
+    readonly config?: Readonly<Record<string, unknown>>
+  }
+  readonly dryRun?: boolean
+}
+
+/** Optimistic-locked request to update an existing plugin entry by stable `entryId`. */
+export interface ConfigUpdateEntryRequest {
+  readonly expectedRev: number
+  readonly actor: string
+  readonly summary?: string
+  readonly entryId: string
+  readonly patch: {
+    readonly enabled?: boolean
+    readonly required?: boolean
+    readonly group?: string | null
+    readonly when?: string | null
+    readonly filter?: unknown
+    readonly config?: Readonly<Record<string, unknown>>
+  }
+  readonly dryRun?: boolean
+}
+
+/** Optimistic-locked request to delete a plugin entry by stable `entryId`. */
+export interface ConfigDeleteEntryRequest {
+  readonly expectedRev: number
+  readonly actor: string
+  readonly summary?: string
+  readonly entryId: string
+}
+
+/** Optimistic-locked request to clone an existing plugin entry to a new unique ID. */
+export interface ConfigCloneEntryRequest {
+  readonly expectedRev: number
+  readonly actor: string
+  readonly summary?: string
+  readonly sourceEntryId: string
+  readonly newEntryId: string
+  readonly enabled?: boolean
+}
+
+/** Optimistic-locked request to reorder `entries[]` by full ordered ID list. */
+export interface ConfigReorderEntriesRequest {
+  readonly expectedRev: number
+  readonly actor: string
+  readonly summary?: string
+  readonly orderedIds: readonly string[]
+}
+
 /** Authoritative contract for the `ctx.config` kernel service. */
 export interface ConfigService {
   /** Return the current frozen configuration snapshot for L0 hot reads. */
@@ -572,6 +637,16 @@ export interface ConfigService {
    * implemented by {@link ConfigServiceImpl}.
    */
   registerExtraSecretPointers?(entryId: string, relativePointers: readonly string[]): Disposable
+  /** Create a new plugin entry with pre-write Zod schema validation. */
+  createEntry?(request: ConfigCreateEntryRequest): Promise<ConfigPatchResult>
+  /** Update an existing plugin entry by stable ID with pre-write Zod schema validation. */
+  updateEntry?(request: ConfigUpdateEntryRequest): Promise<ConfigPatchResult>
+  /** Delete a non-protected plugin entry by stable ID. */
+  deleteEntry?(request: ConfigDeleteEntryRequest): Promise<ConfigPatchResult>
+  /** Clone an existing plugin entry to a new ID (defaults to disabled). */
+  cloneEntry?(request: ConfigCloneEntryRequest): Promise<ConfigPatchResult>
+  /** Reorder configured plugin entries atomically by ordered ID array. */
+  reorderEntries?(request: ConfigReorderEntriesRequest): Promise<ConfigPatchResult>
 }
 
 /** Construction parameters shared by all configuration-domain error classes. */

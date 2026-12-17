@@ -11,6 +11,7 @@
       "!**/dist",
       "!**/coverage",
       "!**/node_modules",
+      "!packages/kernel/schemas",
       "!patches",
       "!docs",
       "!README.md"

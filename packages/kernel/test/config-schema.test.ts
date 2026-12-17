@@ -618,6 +618,10 @@ describe('generated Draft 2020-12 JSON Schema artifact', () => {
     expect(Object.keys(props)).toEqual([
       '$schema',
       'schemaVersion',
+      'strictSecrets',
+      'log',
+      'shutdown',
+      'otel',
       'runtime',
       'database',
       'webui',

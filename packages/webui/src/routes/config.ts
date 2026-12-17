@@ -1232,6 +1232,8 @@ let cachedRootConfigJsonSchema: Readonly<Record<string, unknown>> | null = null
 function getCachedRootConfigJsonSchema(): Readonly<Record<string, unknown>> {
   if (cachedRootConfigJsonSchema === null) {
     cachedRootConfigJsonSchema = z.toJSONSchema(ElysiaRootConfigSchema, {
+      io: 'input',
+      target: 'draft-2020-12',
       unrepresentable: 'any',
     }) as Readonly<Record<string, unknown>>
   }

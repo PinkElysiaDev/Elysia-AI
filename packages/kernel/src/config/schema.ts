@@ -1,6 +1,7 @@
 import { z } from 'zod'
 import { compileWhenExpression } from '../loader/when-evaluator.ts'
 import {
+  type ConfigEntry,
   type ConfigFieldMeta,
   type ElysiaRootConfig,
   HotReloadLevel,
@@ -8,8 +9,13 @@ import {
   type PermissionLevelConfig,
   WhenEvalError,
 } from './types.ts'
-
-const SCHEMA_VERSION_CURRENT = 1
+import {
+  CONFIG_SCHEMA_VERSION_CURRENT,
+  CONFIG_SCHEMA_VERSION_V1,
+  findSystemPluginBridgeSpec,
+  LEGACY_V1_ROOT_KEYS,
+  SystemPluginPackage,
+} from './v2-bridge.ts'
 
 const DEFAULT_PREFIXES: readonly string[] = ['/', '.']
 const DEFAULT_NICKNAMES: readonly string[] = ['爱莉希雅', '爱莉', 'Elysia']
@@ -605,76 +611,211 @@ export const RuntimeConfigSchema = z
     prefixes: z
       .array(z.string())
       .default(() => [...DEFAULT_PREFIXES])
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .meta({
+        title: '指令前缀',
+        description: '触发斜杠/文本指令的前缀列表（例如 / 或 .）',
+        group: 'basic',
+        widget: 'tags',
+        reloadTier: HotReloadLevel.L0_HOT_READ,
+      }),
     nicknames: z
       .array(z.string())
       .default(() => [...DEFAULT_NICKNAMES])
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
-    defaultLocale: z
-      .string()
-      .min(MIN_NON_EMPTY_LENGTH)
-      .default(DEFAULT_LOCALE)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
-    fallbackLocale: z
-      .string()
-      .min(MIN_NON_EMPTY_LENGTH)
-      .optional()
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
-    i18nOverrides: z
-      .record(z.string(), z.record(z.string(), z.string()))
-      .optional()
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .meta({
+        title: '机器人昵称',
+        description: '群聊中呼唤以下昵称可唤醒机器人或作为指令前缀',
+        group: 'basic',
+        widget: 'tags',
+        reloadTier: HotReloadLevel.L0_HOT_READ,
+      }),
+    defaultLocale: z.string().min(MIN_NON_EMPTY_LENGTH).default(DEFAULT_LOCALE).meta({
+      title: '默认语言区域',
+      description: '系统提示与指令文案默认语言（例如 zh-CN、en-US）',
+      group: 'basic',
+      span: 'half',
+      reloadTier: HotReloadLevel.L0_HOT_READ,
+    }),
+    fallbackLocale: z.string().min(MIN_NON_EMPTY_LENGTH).optional().meta({
+      title: '回退语言区域',
+      description: '默认语言缺失翻译键时的回退语言',
+      group: 'basic',
+      span: 'half',
+      advanced: true,
+      reloadTier: HotReloadLevel.L0_HOT_READ,
+    }),
+    i18nOverrides: z.record(z.string(), z.record(z.string(), z.string())).optional().meta({
+      title: '文案覆盖表',
+      description: '按语言区域覆盖内置文案键值',
+      group: 'basic',
+      advanced: true,
+      reloadTier: HotReloadLevel.L0_HOT_READ,
+    }),
     selfMessagePolicy: z
       .enum(['ignore', 'observe-only', 'passthrough'])
       .default(DEFAULT_SELF_MESSAGE_POLICY)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .meta({
+        title: '自身消息处理策略',
+        description: '收到机器人自己发出的消息时的处理方式',
+        group: 'messaging',
+        widget: 'segmented',
+        reloadTier: HotReloadLevel.L0_HOT_READ,
+      }),
     maxSelfEchoHops: z
       .number()
       .int()
       .min(MIN_NON_NEGATIVE)
       .max(MAX_SELF_ECHO_HOPS_LIMIT)
       .default(DEFAULT_MAX_SELF_ECHO_HOPS)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .meta({
+        title: '最大自回声跳数',
+        description: '防止机器人互相无限回复的最大循环跳数',
+        group: 'messaging',
+        span: 'half',
+        advanced: true,
+        reloadTier: HotReloadLevel.L0_HOT_READ,
+      }),
     echoWindowMs: z
       .number()
       .int()
       .min(MIN_ECHO_WINDOW_MS)
       .max(MAX_ECHO_WINDOW_MS)
       .default(DEFAULT_ECHO_WINDOW_MS)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .meta({
+        title: '回声去重窗口',
+        description: '短时间内检测相同自身消息的时间窗',
+        group: 'messaging',
+        span: 'half',
+        unit: 'ms',
+        advanced: true,
+        reloadTier: HotReloadLevel.L0_HOT_READ,
+      }),
     promptDefaultTimeoutMs: z
       .number()
       .int()
       .min(MIN_PROMPT_TIMEOUT_MS)
       .max(MAX_PROMPT_TIMEOUT_MS)
       .default(DEFAULT_PROMPT_TIMEOUT_MS)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
-    emitUserErrorFallback: z
-      .boolean()
-      .default(true)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
-    strictSessionDisposedGuard: z
-      .boolean()
-      .default(false)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
-    directNeedsPrefix: z.boolean().default(false).meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
-    fuzzySuggest: RuntimeFuzzySuggestConfigSchema.prefault({}),
-    strictSecrets: z.boolean().default(true).meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .meta({
+        title: '交互等待默认超时',
+        description: '多轮指令交互 session.prompt() 的默认等待时长',
+        group: 'messaging',
+        span: 'half',
+        unit: 'ms',
+        reloadTier: HotReloadLevel.L0_HOT_READ,
+      }),
+    emitUserErrorFallback: z.boolean().default(true).meta({
+      title: '错误兜底提示',
+      description: '指令执行出错时向用户发送友好的错误提示',
+      group: 'messaging',
+      span: 'half',
+      reloadTier: HotReloadLevel.L0_HOT_READ,
+    }),
+    strictSessionDisposedGuard: z.boolean().default(false).meta({
+      title: '严格会话销毁守卫',
+      description: '在会话已销毁后调用发送 API 时直接抛错（用于调试）',
+      group: 'messaging',
+      advanced: true,
+      reloadTier: HotReloadLevel.L0_HOT_READ,
+    }),
+    directNeedsPrefix: z.boolean().default(false).meta({
+      title: '私聊强制需要前缀',
+      description: '开启后在私聊窗口也必须带指令前缀才会触发指令',
+      group: 'basic',
+      span: 'half',
+      reloadTier: HotReloadLevel.L0_HOT_READ,
+    }),
+    fuzzySuggest: RuntimeFuzzySuggestConfigSchema.prefault({}).meta({
+      title: '指令拼写纠错建议',
+      description: '当用户输入近似指令名时自动给出候选提示',
+      group: 'basic',
+    }),
+    strictSecrets: z.boolean().default(true).meta({
+      title: '严格密钥模式',
+      description: `禁止配置文件出现明文密钥，统一使用 \${secret:*} 或 \${env:*} 引用`,
+      group: 'security',
+      reloadTier: HotReloadLevel.L0_HOT_READ,
+    }),
     permissionLevels: z
       .array(PermissionLevelSchema)
       .default(() => DEFAULT_PERMISSION_LEVELS.map((level) => ({ ...level })))
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
-    defaultChannelRouting: DefaultChannelRoutingSchema.prefault({}),
-    filters: RuntimeFiltersConfigSchema.prefault({}),
-    outbound: RuntimeOutboundConfigSchema.prefault({}),
-    identity: RuntimeIdentityConfigSchema.prefault({}),
-    scheduler: RuntimeSchedulerConfigSchema.prefault({}),
-    log: RuntimeLogConfigSchema.prefault({}),
-    otel: RuntimeOtelConfigSchema.prefault({}),
-    shutdown: RuntimeShutdownConfigSchema.prefault({}),
+      .meta({
+        title: 'RBAC 权限等级表',
+        description: '定义用户权限等级与权重（rank 越大权限越高）',
+        group: 'security',
+        widget: 'object-list',
+        reloadTier: HotReloadLevel.L0_HOT_READ,
+      }),
+    defaultChannelRouting: DefaultChannelRoutingSchema.prefault({}).meta({
+      title: '多 Bot 默认频道路由',
+      description: '多个机器人同在群聊时的默认响应与主备切换策略',
+      group: 'messaging',
+    }),
+    filters: RuntimeFiltersConfigSchema.prefault({}).meta({
+      title: '过滤器 AST 安全限额',
+      description: '防止恶意复杂过滤表达式耗尽 CPU 的编译期护栏',
+      group: 'security',
+      advanced: true,
+    }),
+    outbound: RuntimeOutboundConfigSchema.prefault({}).meta({
+      title: '出站脱敏与敏感词审核',
+      description: '对机器人发出的消息自动执行密钥脱敏与违禁词拦截/替换',
+      group: 'security',
+    }),
+    identity: RuntimeIdentityConfigSchema.prefault({}).meta({
+      title: '跨平台统一身份',
+      description: '控制自动建档、身份缓存与跨平台绑定码有效期',
+      group: 'advanced',
+      advanced: true,
+    }),
+    scheduler: RuntimeSchedulerConfigSchema.prefault({}).meta({
+      title: '持久化定时任务调度器',
+      description: '控制默认时区、漏触发补偿策略、重试次数与巡检间隔',
+      group: 'advanced',
+    }),
+    log: RuntimeLogConfigSchema.prefault({}).meta({
+      title: '日志级别与落盘',
+      group: 'advanced',
+      advanced: true,
+    }),
+    otel: RuntimeOtelConfigSchema.prefault({}).meta({
+      title: 'OpenTelemetry 遥测导出',
+      group: 'advanced',
+      advanced: true,
+    }),
+    shutdown: RuntimeShutdownConfigSchema.prefault({}).meta({
+      title: '优雅停机排空超时',
+      group: 'advanced',
+      advanced: true,
+    }),
   })
   .strict()
-  .meta({ reloadTier: HotReloadLevel.L0_HOT_READ })
+  .meta({
+    title: '核心运行时与消息总线',
+    reloadTier: HotReloadLevel.L0_HOT_READ,
+    uiGroups: [
+      { id: 'basic', title: '基础交互与指令', description: '前缀、昵称与默认语言配置', order: 1 },
+      {
+        id: 'messaging',
+        title: '消息路由与回声防护',
+        description: '多 Bot 路由、交互超时与自回声策略',
+        order: 2,
+      },
+      {
+        id: 'security',
+        title: '权限与内容安全',
+        description: 'RBAC 等级、出站敏感词与密钥策略',
+        order: 3,
+      },
+      {
+        id: 'advanced',
+        title: '调度器与底层参数',
+        collapsible: true,
+        defaultCollapsed: true,
+        advanced: true,
+        order: 4,
+      },
+    ],
+  })
 
 /** Zod v4 schema for database connection pool sizing (`database.pool`, L1 reload tier). */
 export const DatabasePoolConfigSchema = z
@@ -685,77 +826,151 @@ export const DatabasePoolConfigSchema = z
       .min(MIN_DATABASE_POOL_MAX)
       .max(MAX_DATABASE_POOL_MAX)
       .default(DEFAULT_DATABASE_POOL_MAX)
-      .meta({ reloadTier: HotReloadLevel.L1_SUBTREE_RELOAD }),
-    min: z
-      .number()
-      .int()
-      .min(MIN_NON_NEGATIVE)
-      .optional()
-      .meta({ reloadTier: HotReloadLevel.L1_SUBTREE_RELOAD }),
-    idleTimeoutMs: z
-      .number()
-      .int()
-      .min(MIN_NON_NEGATIVE)
-      .optional()
-      .meta({ reloadTier: HotReloadLevel.L1_SUBTREE_RELOAD }),
+      .meta({
+        title: '最大连接数',
+        description: 'PostgreSQL 连接池最大并发连接数量',
+        span: 'half',
+        reloadTier: HotReloadLevel.L1_SUBTREE_RELOAD,
+      }),
+    min: z.number().int().min(MIN_NON_NEGATIVE).optional().meta({
+      title: '最小空闲连接数',
+      span: 'half',
+      reloadTier: HotReloadLevel.L1_SUBTREE_RELOAD,
+    }),
+    idleTimeoutMs: z.number().int().min(MIN_NON_NEGATIVE).optional().meta({
+      title: '空闲连接回收超时',
+      unit: 'ms',
+      span: 'half',
+      reloadTier: HotReloadLevel.L1_SUBTREE_RELOAD,
+    }),
   })
   .strict()
-  .meta({ reloadTier: HotReloadLevel.L1_SUBTREE_RELOAD })
+  .meta({
+    title: 'PostgreSQL 连接池',
+    description: '仅在使用 PostgreSQL 方言时生效',
+    group: 'pool',
+    visibleWhen: { field: 'dialect', eq: 'postgres' },
+    reloadTier: HotReloadLevel.L1_SUBTREE_RELOAD,
+  })
 
 /** Zod v4 schema for database configuration (`elysia.config.json#database`). */
 export const DatabaseConfigSchema = z
   .object({
-    dialect: z
-      .enum(['sqlite', 'postgres'])
-      .default(DEFAULT_DATABASE_DIALECT)
-      .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
-    url: z
-      .string()
-      .min(MIN_NON_EMPTY_LENGTH)
-      .default(DEFAULT_DATABASE_URL)
-      .meta({ reloadTier: HotReloadLevel.L1_SUBTREE_RELOAD }),
+    dialect: z.enum(['sqlite', 'postgres']).default(DEFAULT_DATABASE_DIALECT).meta({
+      title: '数据库引擎方言',
+      description: '本地开箱即用推荐 SQLite WAL，高并发集群推荐 PostgreSQL 16',
+      group: 'connection',
+      widget: 'segmented',
+      reloadTier: HotReloadLevel.L2_PROCESS_RESTART,
+    }),
+    url: z.string().min(MIN_NON_EMPTY_LENGTH).default(DEFAULT_DATABASE_URL).meta({
+      title: '数据库连接地址',
+      description:
+        'SQLite 示例：file:./data/elysia.db；PostgreSQL 示例：postgres://user:pass@host:5432/db',
+      placeholder: 'file:./data/elysia.db',
+      group: 'connection',
+      reloadTier: HotReloadLevel.L1_SUBTREE_RELOAD,
+    }),
     pool: DatabasePoolConfigSchema.prefault({}),
   })
   .strict()
-  .meta({ reloadTier: HotReloadLevel.L1_SUBTREE_RELOAD })
+  .meta({
+    title: '数据库存储引擎',
+    reloadTier: HotReloadLevel.L1_SUBTREE_RELOAD,
+    uiGroups: [
+      {
+        id: 'connection',
+        title: '存储连接',
+        description: '选择 SQLite 或 PostgreSQL 数据源',
+        order: 1,
+      },
+      {
+        id: 'pool',
+        title: '连接池参数',
+        description: 'PostgreSQL 并发连接池上限与回收策略',
+        visibleWhen: { field: 'dialect', eq: 'postgres' },
+        order: 2,
+      },
+    ],
+  })
 
 /** Zod v4 schema for WebUI authentication settings (`webui.auth`, L0 reload tier). */
 export const WebuiAuthConfigSchema = z
   .object({
-    mode: z
-      .enum(['token', 'cookie', 'both'])
-      .default(DEFAULT_WEBUI_AUTH_MODE)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
-    adminToken: z.string().min(MIN_NON_EMPTY_LENGTH).optional().meta({
-      secret: true,
+    mode: z.enum(['token', 'cookie', 'both']).default(DEFAULT_WEBUI_AUTH_MODE).meta({
+      title: '鉴权方式',
+      description: 'cookie 支持账号密码登录；token 支持管理令牌头认证；both 同时允许两者',
+      widget: 'segmented',
       reloadTier: HotReloadLevel.L0_HOT_READ,
     }),
+    adminToken: z
+      .string()
+      .min(MIN_NON_EMPTY_LENGTH)
+      .optional()
+      .meta({
+        title: '静态管理员令牌',
+        description: '供脚本或自动化调用的 Bearer Token，建议存入密钥库',
+        secret: true,
+        secretKeyHint: 'webui.admin_token',
+        visibleWhen: { field: 'mode', in: ['token', 'both'] },
+        reloadTier: HotReloadLevel.L0_HOT_READ,
+      }),
     sessionTtlMs: z
       .number()
       .int()
       .min(MIN_WEBUI_SESSION_TTL_MS)
       .default(DEFAULT_WEBUI_SESSION_TTL_MS)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
-    allowObserver: z.boolean().default(true).meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .meta({
+        title: '登录会话有效期',
+        description: '浏览器 Cookie 会话保持登录的最大时长',
+        unit: 'ms',
+        span: 'half',
+        visibleWhen: { field: 'mode', in: ['cookie', 'both'] },
+        reloadTier: HotReloadLevel.L0_HOT_READ,
+      }),
+    allowObserver: z.boolean().default(true).meta({
+      title: '允许只读观察者账号',
+      description: '开启后可为只读运维人员签发 observer 权限会话',
+      span: 'half',
+      reloadTier: HotReloadLevel.L0_HOT_READ,
+    }),
   })
   .strict()
-  .meta({ reloadTier: HotReloadLevel.L0_HOT_READ })
+  .meta({
+    title: '访问鉴权与会话',
+    group: 'security',
+    reloadTier: HotReloadLevel.L0_HOT_READ,
+  })
 
 /** Zod v4 schema for optional WebUI TLS certificate paths (`webui.tls`, L2 reload tier). */
 export const WebuiTlsConfigSchema = z
   .object({
     certPath: z.string().min(MIN_NON_EMPTY_LENGTH).meta({
+      title: 'TLS 证书路径',
+      description: 'PEM 格式服务器证书文件路径',
+      widget: 'path',
       reloadTier: HotReloadLevel.L2_PROCESS_RESTART,
     }),
     keyPath: z.string().min(MIN_NON_EMPTY_LENGTH).meta({
+      title: 'TLS 私钥路径',
+      description: 'PEM 格式服务器私钥文件路径',
+      widget: 'path',
       reloadTier: HotReloadLevel.L2_PROCESS_RESTART,
     }),
     caPath: z.string().min(MIN_NON_EMPTY_LENGTH).optional().meta({
+      title: 'CA 证书链路径（可选）',
+      widget: 'path',
       reloadTier: HotReloadLevel.L2_PROCESS_RESTART,
     }),
   })
   .strict()
-  .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART })
+  .meta({
+    title: 'HTTPS / TLS 证书',
+    description: '配置后 WebUI 将切换为原生 HTTPS 监听',
+    group: 'network',
+    advanced: true,
+    reloadTier: HotReloadLevel.L2_PROCESS_RESTART,
+  })
 
 /** Zod v4 schema for WebUI WebSocket gateway settings (`webui.ws`, L0 reload tier). */
 export const WebuiWsConfigSchema = z
@@ -765,71 +980,160 @@ export const WebuiWsConfigSchema = z
       .int()
       .min(MIN_WEBUI_WS_HEARTBEAT_MS)
       .default(DEFAULT_WEBUI_WS_HEARTBEAT_MS)
-      .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
+      .meta({
+        title: '心跳间隔',
+        unit: 'ms',
+        span: 'half',
+        reloadTier: HotReloadLevel.L2_PROCESS_RESTART,
+      }),
     replayBufferSize: z
       .number()
       .int()
       .min(MIN_WEBUI_WS_REPLAY_BUFFER_SIZE)
       .max(MAX_WEBUI_WS_REPLAY_BUFFER_SIZE)
       .default(DEFAULT_WEBUI_WS_REPLAY_BUFFER_SIZE)
-      .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
+      .meta({
+        title: '断线补发缓冲区大小',
+        unit: '条',
+        span: 'half',
+        reloadTier: HotReloadLevel.L2_PROCESS_RESTART,
+      }),
     maxBufferedBytes: z
       .number()
       .int()
       .min(MIN_WEBUI_WS_MAX_BUFFERED_BYTES)
       .default(DEFAULT_WEBUI_WS_MAX_BUFFERED_BYTES)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .meta({
+        title: '单连接发送缓冲上限',
+        unit: 'B',
+        span: 'half',
+        reloadTier: HotReloadLevel.L0_HOT_READ,
+      }),
     volatileMaxBufferedBytes: z
       .number()
       .int()
       .min(MIN_WEBUI_WS_VOLATILE_BUFFERED_BYTES)
       .default(DEFAULT_WEBUI_WS_VOLATILE_BUFFERED_BYTES)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .meta({
+        title: '高频事件丢弃阈值',
+        unit: 'B',
+        span: 'half',
+        reloadTier: HotReloadLevel.L0_HOT_READ,
+      }),
   })
   .strict()
-  .meta({ reloadTier: HotReloadLevel.L0_HOT_READ })
+  .meta({
+    title: 'WebSocket 实时通道',
+    group: 'advanced',
+    advanced: true,
+    reloadTier: HotReloadLevel.L0_HOT_READ,
+  })
 
 /** Zod v4 schema for the resident WebUI control plane (`elysia.config.json#webui`). */
 export const WebuiConfigSchema = z
   .object({
-    enabled: z.boolean().default(true).meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
-    host: z
-      .string()
-      .min(MIN_NON_EMPTY_LENGTH)
-      .default(DEFAULT_WEBUI_HOST)
-      .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
+    enabled: z.boolean().default(true).meta({
+      title: '启用 WebUI 控制台',
+      description: '启动时自动监听内置 HTTP/WebSocket 管理控制台',
+      group: 'network',
+      reloadTier: HotReloadLevel.L2_PROCESS_RESTART,
+    }),
+    host: z.string().min(MIN_NON_EMPTY_LENGTH).default(DEFAULT_WEBUI_HOST).meta({
+      title: '监听主机地址',
+      description: '仅本机访问请保持 127.0.0.1；允许局域网访问可改为 0.0.0.0',
+      placeholder: '127.0.0.1',
+      group: 'network',
+      span: 'half',
+      reloadTier: HotReloadLevel.L2_PROCESS_RESTART,
+    }),
     port: z
       .number()
       .int()
       .min(MIN_PORT_NUMBER)
       .max(MAX_PORT_NUMBER)
       .default(DEFAULT_WEBUI_PORT)
-      .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
-    basePath: z
-      .string()
-      .min(MIN_NON_EMPTY_LENGTH)
-      .default(DEFAULT_WEBUI_BASE_PATH)
-      .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
+      .meta({
+        title: '监听端口',
+        description: 'WebUI 浏览器访问端口（默认 5140，修改后需重启生效）',
+        group: 'network',
+        span: 'half',
+        reloadTier: HotReloadLevel.L2_PROCESS_RESTART,
+      }),
+    basePath: z.string().min(MIN_NON_EMPTY_LENGTH).default(DEFAULT_WEBUI_BASE_PATH).meta({
+      title: '挂载基础路径',
+      description: '反向代理子路径部署时使用（默认 /）',
+      group: 'network',
+      span: 'half',
+      advanced: true,
+      reloadTier: HotReloadLevel.L2_PROCESS_RESTART,
+    }),
     auth: WebuiAuthConfigSchema.prefault({}),
     tls: WebuiTlsConfigSchema.optional(),
     trustedProxies: z
       .array(z.string())
       .default(() => [])
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .meta({
+        title: '受信任反代 IP/CIDR',
+        description: '位于 Nginx/Caddy 后方时用于解析客户端真实 IP',
+        group: 'security',
+        widget: 'tags',
+        advanced: true,
+        reloadTier: HotReloadLevel.L0_HOT_READ,
+      }),
     allowedOrigins: z
       .array(z.string())
       .default(() => [])
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .meta({
+        title: '允许的跨域来源 (CORS)',
+        description: '额外允许访问 WebUI API 的前端 Origin 白名单',
+        group: 'security',
+        widget: 'tags',
+        advanced: true,
+        reloadTier: HotReloadLevel.L0_HOT_READ,
+      }),
     maxUploadBytes: z
       .number()
       .int()
       .min(MIN_WEBUI_UPLOAD_BYTES)
       .default(DEFAULT_WEBUI_MAX_UPLOAD_BYTES)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .meta({
+        title: '单次上传大小上限',
+        description: '限制通过 WebUI 上传附件或文件的最大字节数',
+        group: 'advanced',
+        unit: 'B',
+        span: 'half',
+        advanced: true,
+        reloadTier: HotReloadLevel.L0_HOT_READ,
+      }),
     ws: WebuiWsConfigSchema.prefault({}),
   })
   .strict()
-  .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART })
+  .meta({
+    title: 'WebUI 控制平面',
+    reloadTier: HotReloadLevel.L2_PROCESS_RESTART,
+    uiGroups: [
+      {
+        id: 'network',
+        title: '服务监听与网络',
+        description: '配置控制台端口、绑定地址与 TLS 证书',
+        order: 1,
+      },
+      {
+        id: 'security',
+        title: '鉴权与访问控制',
+        description: '登录认证模式、管理令牌与跨域来源',
+        order: 2,
+      },
+      {
+        id: 'advanced',
+        title: 'WebSocket 与上传限额',
+        collapsible: true,
+        defaultCollapsed: true,
+        advanced: true,
+        order: 3,
+      },
+    ],
+  })
 
 /** Zod v4 schema for Agent L1 micro-compaction settings (`agent.microcompact`). */
 export const AgentMicrocompactConfigSchema = z
@@ -1036,102 +1340,243 @@ export const AgentGlobalConfigSchema = z
       .string()
       .min(MIN_NON_EMPTY_LENGTH)
       .default(DEFAULT_AGENT_MODEL)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .meta({
+        title: '默认对话模型',
+        description: '从已注册的大模型 Provider 中选择默认推理模型（也可手动输入 provider/model）',
+        group: 'model',
+        widget: 'combobox',
+        optionsSource: {
+          rpc: 'llm/listModels',
+          labelField: 'displayName',
+          valueField: 'id',
+          groupField: 'providerId',
+        },
+        reloadTier: HotReloadLevel.L0_HOT_READ,
+      }),
+    defaultTemperature: z
+      .number()
+      .min(MIN_AGENT_TEMPERATURE)
+      .max(MAX_AGENT_TEMPERATURE)
+      .default(DEFAULT_AGENT_TEMPERATURE)
+      .meta({
+        title: '默认采样温度',
+        description: '数值越高回答越有创意，越低越稳定精确（0 ~ 2）',
+        group: 'model',
+        widget: 'slider',
+        span: 'half',
+        reloadTier: HotReloadLevel.L0_HOT_READ,
+      }),
     maxStepsPerTurn: z
       .number()
       .int()
       .min(MIN_AGENT_MAX_STEPS)
       .max(MAX_AGENT_MAX_STEPS)
       .default(DEFAULT_AGENT_MAX_STEPS)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .meta({
+        title: '单轮最大推理步数',
+        description: '单次对话允许连续调用工具的最大轮次',
+        group: 'loop',
+        span: 'half',
+        unit: '步',
+        reloadTier: HotReloadLevel.L0_HOT_READ,
+      }),
     maxConcurrentTurns: z
       .number()
       .int()
       .min(MIN_AGENT_MAX_CONCURRENT_TURNS)
       .max(MAX_AGENT_MAX_CONCURRENT_TURNS)
       .default(DEFAULT_AGENT_MAX_CONCURRENT_TURNS)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
-    defaultTemperature: z
-      .number()
-      .min(MIN_AGENT_TEMPERATURE)
-      .max(MAX_AGENT_TEMPERATURE)
-      .default(DEFAULT_AGENT_TEMPERATURE)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .meta({
+        title: '最大并发对话数',
+        group: 'loop',
+        span: 'half',
+        reloadTier: HotReloadLevel.L0_HOT_READ,
+      }),
     maxAutoContinuations: z
       .number()
       .int()
       .min(MIN_NON_NEGATIVE)
       .max(MAX_AGENT_MAX_AUTO_CONTINUATIONS)
       .default(DEFAULT_AGENT_MAX_AUTO_CONTINUATIONS)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
-    enableStreamingToolPrefetch: z
-      .boolean()
-      .default(true)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .meta({
+        title: '输出截断自动续写次数',
+        group: 'loop',
+        span: 'half',
+        advanced: true,
+        reloadTier: HotReloadLevel.L0_HOT_READ,
+      }),
+    enableStreamingToolPrefetch: z.boolean().default(true).meta({
+      title: '流式工具预执行',
+      description: '在模型流式输出只读工具调用时提前并行准备执行',
+      group: 'loop',
+      span: 'half',
+      reloadTier: HotReloadLevel.L0_HOT_READ,
+    }),
     maxStopHookRetries: z
       .number()
       .int()
       .min(MIN_NON_NEGATIVE)
       .max(MAX_AGENT_MAX_STOP_HOOK_RETRIES)
       .default(DEFAULT_AGENT_MAX_STOP_HOOK_RETRIES)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .meta({
+        title: '停止钩子最大重试次数',
+        group: 'loop',
+        span: 'half',
+        advanced: true,
+        reloadTier: HotReloadLevel.L0_HOT_READ,
+      }),
     llmRequestTimeoutMs: z
       .number()
       .int()
       .min(MIN_AGENT_LLM_TIMEOUT_MS)
       .max(MAX_AGENT_LLM_TIMEOUT_MS)
       .default(DEFAULT_AGENT_LLM_TIMEOUT_MS)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .meta({
+        title: '单次模型请求超时',
+        group: 'model',
+        span: 'half',
+        unit: 'ms',
+        reloadTier: HotReloadLevel.L0_HOT_READ,
+      }),
     llmTransientMaxRetries: z
       .number()
       .int()
       .min(MIN_NON_NEGATIVE)
       .max(MAX_AGENT_LLM_TRANSIENT_RETRIES)
       .default(DEFAULT_AGENT_LLM_TRANSIENT_RETRIES)
-      .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
+      .meta({
+        title: '模型瞬态错误重试次数',
+        group: 'model',
+        span: 'half',
+        reloadTier: HotReloadLevel.L2_PROCESS_RESTART,
+      }),
     maxQueuedSessions: z
       .number()
       .int()
       .min(MIN_AGENT_MAX_QUEUED_SESSIONS)
       .max(MAX_AGENT_MAX_QUEUED_SESSIONS)
       .default(DEFAULT_AGENT_MAX_QUEUED_SESSIONS)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
-    maxQueuedTurnsPerSession: z
-      .number()
-      .int()
-      .min(1)
-      .max(256)
-      .default(16)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .meta({
+        title: '最大排队会话数',
+        group: 'loop',
+        span: 'half',
+        advanced: true,
+        reloadTier: HotReloadLevel.L0_HOT_READ,
+      }),
+    maxQueuedTurnsPerSession: z.number().int().min(1).max(256).default(16).meta({
+      title: '单会话最大排队轮数',
+      group: 'loop',
+      span: 'half',
+      advanced: true,
+      reloadTier: HotReloadLevel.L0_HOT_READ,
+    }),
     shutdownGraceMs: z
       .number()
       .int()
       .min(MIN_AGENT_SHUTDOWN_GRACE_MS)
       .max(MAX_AGENT_SHUTDOWN_GRACE_MS)
       .default(DEFAULT_AGENT_SHUTDOWN_GRACE_MS)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .meta({
+        title: '停机优雅等待时长',
+        group: 'loop',
+        span: 'half',
+        unit: 'ms',
+        advanced: true,
+        reloadTier: HotReloadLevel.L0_HOT_READ,
+      }),
     spillThresholdBytes: z
       .number()
       .int()
       .min(MIN_AGENT_SPILL_THRESHOLD_BYTES)
       .max(MAX_AGENT_SPILL_THRESHOLD_BYTES)
       .default(DEFAULT_AGENT_SPILL_THRESHOLD_BYTES)
-      .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
+      .meta({
+        title: '超长工具结果落盘阈值',
+        group: 'context',
+        span: 'half',
+        unit: 'B',
+        advanced: true,
+        reloadTier: HotReloadLevel.L2_PROCESS_RESTART,
+      }),
     spillPreviewChars: z
       .number()
       .int()
       .min(MIN_AGENT_SPILL_PREVIEW_CHARS)
       .max(MAX_AGENT_SPILL_PREVIEW_CHARS)
       .default(DEFAULT_AGENT_SPILL_PREVIEW_CHARS)
-      .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
-    microcompact: AgentMicrocompactConfigSchema.prefault({}),
-    compaction: AgentCompactionConfigSchema.prefault({}),
-    toolsSecurity: AgentToolsSecurityConfigSchema.prefault({}),
-    skills: AgentSkillsConfigSchema.prefault({}),
-    subagents: AgentSubagentsConfigSchema.prefault({}),
+      .meta({
+        title: '落盘结果预览字符数',
+        group: 'context',
+        span: 'half',
+        unit: '字',
+        advanced: true,
+        reloadTier: HotReloadLevel.L2_PROCESS_RESTART,
+      }),
+    microcompact: AgentMicrocompactConfigSchema.prefault({}).meta({
+      title: 'L1 微压缩策略',
+      description: '保留最近若干条工具原始输出并折叠更早的冗余结果',
+      group: 'context',
+    }),
+    compaction: AgentCompactionConfigSchema.prefault({}).meta({
+      title: 'L2/L3 上下文摘要压缩',
+      description: '上下文占用接近窗口上限时自动生成对话摘要',
+      group: 'context',
+    }),
+    toolsSecurity: AgentToolsSecurityConfigSchema.prefault({}).meta({
+      title: '工具安全、审批与 OS 沙箱',
+      description: '控制高风险工具审批策略、执行并发上限与操作系统沙箱隔离',
+      group: 'security',
+    }),
+    skills: AgentSkillsConfigSchema.prefault({}).meta({
+      title: 'Skill 技能发现与门禁',
+      group: 'extensibility',
+    }),
+    subagents: AgentSubagentsConfigSchema.prefault({}).meta({
+      title: '子代理并发与嵌套限制',
+      group: 'extensibility',
+    }),
   })
   .strict()
-  .meta({ reloadTier: HotReloadLevel.L0_HOT_READ })
+  .meta({
+    title: 'Agent 推理引擎与沙箱',
+    reloadTier: HotReloadLevel.L0_HOT_READ,
+    uiGroups: [
+      {
+        id: 'model',
+        title: '默认模型与请求参数',
+        description: '指定默认推理模型、温度与网络超时',
+        order: 1,
+      },
+      {
+        id: 'loop',
+        title: '推理循环与并发控制',
+        description: '控制单轮步数上限与并发队列',
+        order: 2,
+      },
+      {
+        id: 'security',
+        title: '工具安全与 OS 沙箱',
+        description: '工具审批超时、低风险放行与沙箱模式',
+        order: 3,
+      },
+      {
+        id: 'context',
+        title: '上下文压缩与溢写',
+        collapsible: true,
+        defaultCollapsed: true,
+        advanced: true,
+        order: 4,
+      },
+      {
+        id: 'extensibility',
+        title: 'Skills 与子代理',
+        collapsible: true,
+        defaultCollapsed: true,
+        advanced: true,
+        order: 5,
+      },
+    ],
+  })
 
 /** Zod v4 schema for Bot-Agent wake-up trigger rules (`fusion.trigger`). */
 export const FusionTriggerConfigSchema = z
@@ -1273,32 +1718,113 @@ export const FusionApprovalRelayConfigSchema = z
 /** Zod v4 schema for optional root-level Bot-Agent fusion settings (`elysia.config.json#fusion`). */
 export const FusionConfigSchema = z
   .object({
-    mode: z
-      .enum(['standard', 'delegated'])
-      .default(DEFAULT_FUSION_MODE)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+    mode: z.enum(['standard', 'delegated']).default(DEFAULT_FUSION_MODE).meta({
+      title: '聊天融合模式',
+      description: 'standard 为常规聊天自动回复；delegated 允许特定平台交由直播/导播插件托管',
+      group: 'routing',
+      widget: 'segmented',
+      reloadTier: HotReloadLevel.L0_HOT_READ,
+    }),
     delegatedPlatforms: z
       .array(z.string().min(MIN_NON_EMPTY_LENGTH))
       .default(() => [])
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .meta({
+        title: '托管平台列表',
+        description: '交由外部插件（如直播导播台）接管触发决策的平台名称（如 bililive）',
+        group: 'routing',
+        widget: 'tags',
+        visibleWhen: { field: 'mode', eq: 'delegated' },
+        reloadTier: HotReloadLevel.L0_HOT_READ,
+      }),
     defaultRoutingMode: z
       .enum(['direct', 'channel_shared', 'thread_isolated', 'channel_per_user'])
       .default(DEFAULT_FUSION_ROUTING_MODE)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
-    autoForkOnQuote: z.boolean().default(true).meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
-    trigger: FusionTriggerConfigSchema.prefault({}),
-    ambient: FusionAmbientConfigSchema.prefault({}),
-    coalesce: FusionCoalesceConfigSchema.prefault({}),
+      .meta({
+        title: '默认会话隔离粒度',
+        description: '控制群聊上下文是频道共享、按子话题隔离还是按用户隔离',
+        group: 'routing',
+        reloadTier: HotReloadLevel.L0_HOT_READ,
+      }),
+    autoForkOnQuote: z.boolean().default(true).meta({
+      title: '引用消息自动分支',
+      description: '回复历史消息时自动从对应对话节点分叉上下文',
+      group: 'routing',
+      span: 'half',
+      reloadTier: HotReloadLevel.L0_HOT_READ,
+    }),
     busyPolicy: z
       .enum(['followup', 'steer_or_followup', 'busy_notice'])
       .default(DEFAULT_FUSION_BUSY_POLICY)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
-    streaming: FusionStreamingConfigSchema.prefault({}),
-    rateLimit: FusionRateLimitConfigSchema.prefault({}),
-    approvalRelay: FusionApprovalRelayConfigSchema.prefault({}),
+      .meta({
+        title: '忙碌期追问策略',
+        description: 'Agent 正在思考时用户继续发消息的处理策略',
+        group: 'routing',
+        span: 'half',
+        reloadTier: HotReloadLevel.L0_HOT_READ,
+      }),
+    trigger: FusionTriggerConfigSchema.prefault({}).meta({
+      title: '唤醒触发条件',
+      description: '配置私聊自动回复、@提及、回复机器人与昵称唤醒开关',
+      group: 'trigger',
+    }),
+    ambient: FusionAmbientConfigSchema.prefault({}).meta({
+      title: '群聊环境上下文缓冲',
+      description: '缓存未被唤醒前的近期群聊消息，唤醒时自动注入背景上下文',
+      group: 'context',
+    }),
+    coalesce: FusionCoalesceConfigSchema.prefault({}).meta({
+      title: '突发连发消息合并',
+      description: '将用户短时间连续发出的多条短消息合并为一次推理请求',
+      group: 'context',
+    }),
+    streaming: FusionStreamingConfigSchema.prefault({}).meta({
+      title: '流式回复与分片输出',
+      description: '控制编辑节流间隔、单条消息字符上限与工具调用摘要显示',
+      group: 'delivery',
+    }),
+    rateLimit: FusionRateLimitConfigSchema.prefault({}).meta({
+      title: '频道出站限流',
+      group: 'delivery',
+      advanced: true,
+    }),
+    approvalRelay: FusionApprovalRelayConfigSchema.prefault({}).meta({
+      title: '跨渠道管理员审批中继',
+      description: '高风险工具待审批时通过群卡片或私聊通知在线管理员',
+      group: 'delivery',
+    }),
   })
   .strict()
-  .meta({ reloadTier: HotReloadLevel.L0_HOT_READ })
+  .meta({
+    title: 'Bot-Agent 聊天融合层',
+    reloadTier: HotReloadLevel.L0_HOT_READ,
+    uiGroups: [
+      {
+        id: 'routing',
+        title: '会话路由与模式',
+        description: '融合运行模式、上下文隔离粒度与忙碌处理',
+        order: 1,
+      },
+      {
+        id: 'trigger',
+        title: '消息唤醒触发器',
+        description: '决定哪些聊天消息会触发 Agent 回复',
+        order: 2,
+      },
+      {
+        id: 'context',
+        title: '环境缓冲与连发合并',
+        description: '提升群聊自然感与连续输入合并',
+        order: 3,
+      },
+      {
+        id: 'delivery',
+        title: '流式输出与审批中继',
+        collapsible: true,
+        defaultCollapsed: true,
+        order: 4,
+      },
+    ],
+  })
 
 /** Zod v4 schema for a single declarative plugin entry (`elysia.config.json#entries[i]`). */
 export const ConfigEntrySchema = z
@@ -1365,13 +1891,26 @@ const ConfigEntriesSchema = z
   })
   .meta({ reloadTier: HotReloadLevel.L1_SUBTREE_RELOAD })
 
+const SYSTEM_PLUGIN_SCHEMA_BY_PACKAGE: Readonly<Record<SystemPluginPackage, z.ZodType>> = {
+  [SystemPluginPackage.WEBUI]: WebuiConfigSchema,
+  [SystemPluginPackage.DATABASE]: DatabaseConfigSchema,
+  [SystemPluginPackage.RUNTIME]: RuntimeConfigSchema,
+  [SystemPluginPackage.AGENT]: AgentGlobalConfigSchema,
+  [SystemPluginPackage.BOT_AGENT]: FusionConfigSchema,
+}
+
 /**
- * Authoritative `.strict()` Zod v4 root schema for `elysia.config.json`.
+ * Look up the authoritative Zod v4 `Config` schema for a built-in system plugin specifier.
  *
- * All nested objects use `.prefault({})` per Zod v4 conventions, sensitive fields
- * carry `.meta({ secret: true })`, and every branch declares its `reloadTier`.
+ * @param pluginSpecifier - Package name (e.g. `@elysia-ai/plugin-webui`) or shorthand (`webui`).
+ * @returns Built-in system plugin Zod schema, or `undefined`.
  */
-export const ElysiaRootConfigSchema = z
+export function resolveSystemPluginConfigSchema(pluginSpecifier: string): z.ZodType | undefined {
+  const spec = findSystemPluginBridgeSpec(pluginSpecifier)
+  return spec !== undefined ? SYSTEM_PLUGIN_SCHEMA_BY_PACKAGE[spec.packageName] : undefined
+}
+
+const ElysiaRootConfigInputSchema = z
   .object({
     $schema: z
       .string()
@@ -1379,17 +1918,149 @@ export const ElysiaRootConfigSchema = z
       .optional()
       .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
     schemaVersion: z
-      .literal(SCHEMA_VERSION_CURRENT)
-      .default(SCHEMA_VERSION_CURRENT)
+      .union([z.literal(CONFIG_SCHEMA_VERSION_V1), z.literal(CONFIG_SCHEMA_VERSION_CURRENT)])
+      .optional()
       .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
-    runtime: RuntimeConfigSchema.prefault({}),
-    database: DatabaseConfigSchema.prefault({}),
-    webui: WebuiConfigSchema.prefault({}),
-    agent: AgentGlobalConfigSchema.prefault({}),
-    fusion: FusionConfigSchema.prefault({}),
+    // Minimal L0 kernel-level fields for schemaVersion: 2 (before any plugin mounts).
+    strictSecrets: z.boolean().optional().meta({
+      title: '严格密钥模式',
+      description: `禁止配置文件出现明文密钥，统一使用 \${secret:*} 或 \${env:*} 引用`,
+      reloadTier: HotReloadLevel.L2_PROCESS_RESTART,
+    }),
+    log: RuntimeLogConfigSchema.optional(),
+    shutdown: RuntimeShutdownConfigSchema.optional(),
+    otel: RuntimeOtelConfigSchema.optional(),
+    // Legacy v1 top-level blocks (disallowed when schemaVersion === 2).
+    runtime: RuntimeConfigSchema.optional(),
+    database: DatabaseConfigSchema.optional(),
+    webui: WebuiConfigSchema.optional(),
+    agent: AgentGlobalConfigSchema.optional(),
+    fusion: FusionConfigSchema.optional(),
     entries: ConfigEntriesSchema,
   })
-  .strict() satisfies z.ZodType<ElysiaRootConfig>
+  .strict()
+
+function hasAnyLegacyV1Block(raw: Readonly<Record<string, unknown>>): boolean {
+  return LEGACY_V1_ROOT_KEYS.some((key) => raw[key] !== undefined)
+}
+
+function validateSystemPluginEntries(
+  entries: readonly ConfigEntry[],
+  validationCtx: z.RefinementCtx,
+): void {
+  for (const [index, entry] of entries.entries()) {
+    const schema = resolveSystemPluginConfigSchema(entry.plugin)
+    if (schema === undefined) continue
+    const parsed = schema.safeParse(entry.config)
+    if (parsed.success) continue
+    for (const issue of parsed.error.issues) {
+      validationCtx.addIssue({
+        code: 'custom',
+        path: ['entries', index, 'config', ...issue.path],
+        message: issue.message,
+      })
+    }
+  }
+}
+
+function projectV2RootConfig(raw: z.infer<typeof ElysiaRootConfigInputSchema>): ElysiaRootConfig {
+  const entries = raw.entries
+  const systemConfigs = new Map<SystemPluginPackage, { entry: ConfigEntry; parsed: unknown }>()
+  for (const entry of entries) {
+    const spec = findSystemPluginBridgeSpec(entry.plugin)
+    if (spec === undefined || systemConfigs.has(spec.packageName)) continue
+    const schema = SYSTEM_PLUGIN_SCHEMA_BY_PACKAGE[spec.packageName]
+    systemConfigs.set(spec.packageName, { entry, parsed: schema.parse(entry.config) })
+  }
+
+  const baseRuntime = (systemConfigs.get(SystemPluginPackage.RUNTIME)?.parsed ??
+    RuntimeConfigSchema.parse({})) as ElysiaRootConfig['runtime']
+  const runtime: ElysiaRootConfig['runtime'] = {
+    ...baseRuntime,
+    strictSecrets: raw.strictSecrets ?? baseRuntime.strictSecrets,
+    log: raw.log ?? baseRuntime.log,
+    shutdown: raw.shutdown ?? baseRuntime.shutdown,
+    otel: raw.otel ?? baseRuntime.otel,
+  }
+  const database = (systemConfigs.get(SystemPluginPackage.DATABASE)?.parsed ??
+    DatabaseConfigSchema.parse({})) as ElysiaRootConfig['database']
+  const webuiRecord = systemConfigs.get(SystemPluginPackage.WEBUI)
+  const parsedWebui = (webuiRecord?.parsed ??
+    WebuiConfigSchema.parse({})) as ElysiaRootConfig['webui']
+  const webui: ElysiaRootConfig['webui'] =
+    webuiRecord !== undefined && !webuiRecord.entry.enabled
+      ? { ...parsedWebui, enabled: false }
+      : parsedWebui
+  const agent = (systemConfigs.get(SystemPluginPackage.AGENT)?.parsed ??
+    AgentGlobalConfigSchema.parse({})) as ElysiaRootConfig['agent']
+  const fusion = (systemConfigs.get(SystemPluginPackage.BOT_AGENT)?.parsed ??
+    FusionConfigSchema.parse({})) as ElysiaRootConfig['fusion']
+
+  return {
+    ...(raw.$schema !== undefined ? { $schema: raw.$schema } : {}),
+    schemaVersion: CONFIG_SCHEMA_VERSION_CURRENT,
+    ...(raw.strictSecrets !== undefined ? { strictSecrets: raw.strictSecrets } : {}),
+    ...(raw.log !== undefined ? { log: raw.log } : {}),
+    ...(raw.shutdown !== undefined ? { shutdown: raw.shutdown } : {}),
+    ...(raw.otel !== undefined ? { otel: raw.otel } : {}),
+    runtime,
+    database,
+    webui,
+    agent,
+    fusion,
+    entries,
+  }
+}
+
+/**
+ * Authoritative `.strict()` Zod v4 root schema for `elysia.config.json`.
+ *
+ * Supports native `schemaVersion: 2` (all core capabilities modeled as `@elysia-ai/plugin-*`
+ * entries inside `entries[]` with minimal top-level L0 kernel fields) as well as legacy
+ * `schemaVersion: 1` documents (migratable cleanly via `elysia config migrate --apply`).
+ */
+export const ElysiaRootConfigSchema = ElysiaRootConfigInputSchema.superRefine((raw, ctx) => {
+  const effectiveVersion =
+    raw.schemaVersion ??
+    (hasAnyLegacyV1Block(raw as unknown as Record<string, unknown>)
+      ? CONFIG_SCHEMA_VERSION_V1
+      : CONFIG_SCHEMA_VERSION_CURRENT)
+
+  if (effectiveVersion === CONFIG_SCHEMA_VERSION_CURRENT) {
+    for (const legacyKey of LEGACY_V1_ROOT_KEYS) {
+      if ((raw as unknown as Record<string, unknown>)[legacyKey] !== undefined) {
+        ctx.addIssue({
+          code: 'custom',
+          path: [legacyKey],
+          message: `Top-level "${legacyKey}" block is not allowed in schemaVersion 2; configure it as a "@elysia-ai/plugin-*" entry inside "entries[]" (or run "elysia config migrate --apply").`,
+        })
+      }
+    }
+  }
+
+  validateSystemPluginEntries(raw.entries, ctx)
+}).transform((raw): ElysiaRootConfig => {
+  const effectiveVersion =
+    raw.schemaVersion ??
+    (hasAnyLegacyV1Block(raw as unknown as Record<string, unknown>)
+      ? CONFIG_SCHEMA_VERSION_V1
+      : CONFIG_SCHEMA_VERSION_CURRENT)
+
+  if (effectiveVersion === CONFIG_SCHEMA_VERSION_CURRENT) {
+    return projectV2RootConfig(raw)
+  }
+
+  return {
+    ...(raw.$schema !== undefined ? { $schema: raw.$schema } : {}),
+    schemaVersion: CONFIG_SCHEMA_VERSION_V1,
+    runtime: raw.runtime ?? RuntimeConfigSchema.parse({}),
+    database: raw.database ?? DatabaseConfigSchema.parse({}),
+    webui: raw.webui ?? WebuiConfigSchema.parse({}),
+    agent: raw.agent ?? AgentGlobalConfigSchema.parse({}),
+    fusion: raw.fusion ?? FusionConfigSchema.parse({}),
+    entries: raw.entries,
+  }
+}) satisfies z.ZodType<ElysiaRootConfig>
 
 interface IntrospectableZodNode {
   readonly def: {
