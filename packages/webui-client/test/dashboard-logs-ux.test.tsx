@@ -138,7 +138,8 @@ describe('DashboardPage & LogsPage unit coverage (W2-N6)', () => {
     expect(useStudioStore.getState().inspectorRecord?.title).toBe('Fiber · adapter-onebot')
 
     fireEvent.click(screen.getByText('前往修复配置'))
-    expect(useStudioStore.getState().activePage).toBe(StudioPage.CONFIG)
+    expect(useStudioStore.getState().activePage).toBe(StudioPage.PLUGINS)
+    expect(useStudioStore.getState().selectedPluginId).toBe('@elysia-ai/plugin-database')
   })
 
   it('hydrates historical ring-buffer logs, merges live WS logs, filters by level/keyword, and clears stream', async () => {

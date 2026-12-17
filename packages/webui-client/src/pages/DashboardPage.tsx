@@ -4,9 +4,17 @@ import type {
   ControlPlaneServiceStatus,
 } from '@elysia-ai/webui/contracts'
 import { useQuery } from '@tanstack/react-query'
-import { AlertTriangle, CheckCircle2, Cpu, Database, RefreshCw, Wrench } from 'lucide-react'
+import {
+  AlertTriangle,
+  ArrowRight,
+  CheckCircle2,
+  Cpu,
+  Database,
+  RefreshCw,
+  Sparkles,
+  Wrench,
+} from 'lucide-react'
 import type { JSX } from 'react'
-import { StudioPage } from '../components/StudioShell.tsx'
 import { type ControlPlaneRpcClient, STUDIO_QUERY_KEYS } from '../lib/rpc-client.ts'
 import { useStudioStore } from '../lib/store.ts'
 import { SlotHost, SlotKind, SlotScope } from '../slots/index.ts'
@@ -43,6 +51,31 @@ function getFiberStatusClass(status: ControlPlaneEntryRecord['status']): string 
   if (status === 'failed') return 'text-[var(--studio-danger)]'
   if (status === 'pending') return 'text-[var(--studio-warn)]'
   return 'text-[var(--studio-info)]'
+}
+
+function LlmOnboardingBanner(props: { readonly onConfigureLlm: () => void }): JSX.Element {
+  return (
+    <div
+      data-testid="llm-onboarding-banner"
+      className="px-6 py-3 flex flex-wrap items-center justify-between gap-3 bg-[var(--studio-accent-soft)] text-[var(--studio-accent-ink)] text-xs"
+    >
+      <span className="flex items-center gap-2">
+        <Sparkles className="w-4 h-4 shrink-0 text-[var(--studio-accent)]" />
+        <span>
+          尚未配置大模型提供商——前往「插件中心 → 大模型」启用并配置 OpenAI / DeepSeek / Anthropic /
+          Ollama 后即可开启智能对话。
+        </span>
+      </span>
+      <button
+        type="button"
+        onClick={props.onConfigureLlm}
+        className="shrink-0 inline-flex items-center gap-1 px-3 py-1 rounded bg-[var(--studio-accent)] text-white hover:opacity-90 cursor-pointer font-medium"
+      >
+        前往配置大模型
+        <ArrowRight className="w-3.5 h-3.5" />
+      </button>
+    </div>
+  )
 }
 
 function DbOfflineBanner(props: { readonly onOpenConfig: () => void }): JSX.Element {
@@ -220,7 +253,12 @@ function useDashboardQueries(rpcClient: ControlPlaneRpcClient) {
     queryFn: ({ signal }) =>
       rpcClient.call('diagnostics/plugins', { limit: DASHBOARD_PLUGINS_LIMIT }, signal),
   })
-  return { healthQuery, pluginsQuery }
+  const llmModelsQuery = useQuery({
+    queryKey: STUDIO_QUERY_KEYS.llmModels,
+    queryFn: ({ signal }) => rpcClient.call('llm/listModels', {}, signal),
+    retry: false,
+  })
+  return { healthQuery, pluginsQuery, llmModelsQuery }
 }
 
 /**
@@ -230,18 +268,27 @@ function useDashboardQueries(rpcClient: ControlPlaneRpcClient) {
  * @returns Borderless Studio diagnostics dashboard.
  */
 export function DashboardPage(props: DashboardPageProps): JSX.Element {
-  const setActivePage = useStudioStore((state) => state.setActivePage)
+  const openPluginsHub = useStudioStore((state) => state.openPluginsHub)
+  const openPluginDetail = useStudioStore((state) => state.openPluginDetail)
   const openInspector = useStudioStore((state) => state.openInspector)
   const botCount = useStudioStore((state) => Object.keys(state.liveBots).length)
   const pendingApprovalCount = useStudioStore((state) => state.pendingApprovals.length)
   const volatileCount = useStudioStore((state) => Object.keys(state.volatileLevels).length)
-  const { healthQuery, pluginsQuery } = useDashboardQueries(props.rpcClient)
+  const { healthQuery, pluginsQuery, llmModelsQuery } = useDashboardQueries(props.rpcClient)
   const health = healthQuery.data
+  const shouldShowLlmOnboarding =
+    llmModelsQuery.isSuccess &&
+    Array.isArray(llmModelsQuery.data?.items) &&
+    llmModelsQuery.data.items.length === 0 &&
+    typeof llmModelsQuery.data.defaultModel === 'string'
 
   return (
     <div className="divide-y divide-[var(--studio-hairline)]">
       {health?.services.db === 'unavailable' && (
-        <DbOfflineBanner onOpenConfig={() => setActivePage(StudioPage.CONFIG)} />
+        <DbOfflineBanner onOpenConfig={() => openPluginDetail('@elysia-ai/plugin-database')} />
+      )}
+      {shouldShowLlmOnboarding && (
+        <LlmOnboardingBanner onConfigureLlm={() => openPluginsHub('llm')} />
       )}
       <HealthMetricsGrid
         health={health}

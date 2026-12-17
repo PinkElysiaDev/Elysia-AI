@@ -15,6 +15,7 @@ import { useShallow } from 'zustand/react/shallow'
 import { CommandPalette, type CommandPaletteAction } from './components/CommandPalette.tsx'
 import { ConfirmDialog } from './components/ConfirmDialog.tsx'
 import { McpAppWorkspace } from './components/McpAppWorkspace.tsx'
+import { PluginCustomNavPageHost } from './components/PluginUiHost.tsx'
 import { StudioPage, StudioShell } from './components/StudioShell.tsx'
 import {
   PendingApprovalBadge,
@@ -43,6 +44,7 @@ import { FiltersPage } from './pages/FiltersPage.tsx'
 import { LogsPage } from './pages/LogsPage.tsx'
 import { MemoryPage } from './pages/MemoryPage.tsx'
 import { PermissionsPage } from './pages/PermissionsPage.tsx'
+import { PluginsPage } from './pages/PluginsPage.tsx'
 
 const QUERY_STALE_TIME_MS = 10_000
 const DEFAULT_QUERY_RETRY_COUNT = 1
@@ -53,6 +55,8 @@ const DEFAULT_INSPECTOR_TITLE = '详情 Inspector'
 const ROUTE_TO_STUDIO_PAGE: Readonly<Record<string, StudioPage>> = {
   '/': StudioPage.DASHBOARD,
   '/dashboard': StudioPage.DASHBOARD,
+  '/plugins': StudioPage.PLUGINS,
+  '/market': StudioPage.PLUGINS,
   '/config': StudioPage.CONFIG,
   '/filters': StudioPage.FILTERS,
   '/permissions': StudioPage.PERMISSIONS,
@@ -281,6 +285,8 @@ function renderInspectorDetails(record: StudioInspectorRecord | null): JSX.Eleme
 
 interface ActiveWorkspaceParams {
   readonly activePage: StudioPage
+  readonly activeCustomNavPageId: string | null
+  readonly theme: 'light' | 'dark'
   readonly rpcClient: ControlPlaneRpcClient
   readonly isReadOnly: boolean
   readonly manifest?: RpcManifest
@@ -292,6 +298,36 @@ interface ActiveWorkspaceParams {
 
 function renderActiveWorkspace(params: ActiveWorkspaceParams): JSX.Element {
   const { activePage, rpcClient, isReadOnly } = params
+  if (activePage === StudioPage.PLUGINS) {
+    return (
+      <PluginsPage
+        rpcClient={rpcClient}
+        isReadOnly={isReadOnly}
+        mcpApps={params.manifest?.mcpApps}
+      />
+    )
+  }
+  if (activePage === StudioPage.CUSTOM_NAV && params.activeCustomNavPageId !== null) {
+    const navPage = params.manifest?.navPages?.find(
+      (item) => item.id === params.activeCustomNavPageId,
+    )
+    if (navPage !== undefined) {
+      const matchingMcpApp = params.manifest?.mcpApps.find(
+        (app) => app.entryUrl === navPage.entryUrl || app.pluginId === navPage.pluginId,
+      )
+      return (
+        <div className="p-6">
+          <PluginCustomNavPageHost
+            navPage={navPage}
+            rpcClient={rpcClient}
+            readOnly={isReadOnly}
+            theme={params.theme}
+            registeredMcpApp={matchingMcpApp}
+          />
+        </div>
+      )
+    }
+  }
   if (activePage === StudioPage.CONFIG) {
     return <ConfigPage rpcClient={rpcClient} isReadOnly={isReadOnly} />
   }
@@ -456,8 +492,14 @@ function buildPaletteActions(
       onSelect: () => setActivePage(StudioPage.DASHBOARD),
     },
     {
+      id: 'nav-plugins',
+      label: '插件中心与市场（可视化配置 / 安装卸载）',
+      section: '导航',
+      onSelect: () => setActivePage(StudioPage.PLUGINS),
+    },
+    {
       id: 'nav-config',
-      label: '配置与插件管理台',
+      label: '原始 JSONC 源码与历史回滚',
       section: '导航',
       onSelect: () => setActivePage(StudioPage.CONFIG),
     },
@@ -521,7 +563,9 @@ function useShellUiSlice() {
   return useStudioStore(
     useShallow((state) => ({
       activePage: state.activePage,
+      activeCustomNavPageId: state.activeCustomNavPageId,
       onSelectPage: state.setActivePage,
+      onOpenCustomNavPage: state.openCustomNavPage,
       theme: state.theme,
       onToggleTheme: state.toggleTheme,
       isSidebarCollapsed: state.isSidebarCollapsed,
@@ -596,6 +640,14 @@ function StudioWorkbench(props: {
     [ui.activePage, ui.hasUnsavedDraft, ui.onSelectPage],
   )
 
+  const handleSelectCustomNavPageGuarded = useCallback(
+    (pageId: string) => {
+      if (ui.activePage === StudioPage.CUSTOM_NAV && ui.activeCustomNavPageId === pageId) return
+      ui.onOpenCustomNavPage(pageId)
+    },
+    [ui.activeCustomNavPageId, ui.activePage, ui.onOpenCustomNavPage],
+  )
+
   const { authQuery, manifestQuery, loginMutation } = useWorkbenchLifecycle({
     rpcClient: props.rpcClient,
     queryClient: props.queryClient,
@@ -630,7 +682,9 @@ function StudioWorkbench(props: {
     <>
       <StudioShell
         activePage={ui.activePage}
+        activeCustomNavPageId={ui.activeCustomNavPageId}
         onSelectPage={handleSelectPageGuarded}
+        onSelectCustomNavPage={handleSelectCustomNavPageGuarded}
         theme={ui.theme}
         onToggleTheme={ui.onToggleTheme}
         isSidebarCollapsed={ui.isSidebarCollapsed}
@@ -646,9 +700,13 @@ function StudioWorkbench(props: {
         inspectorContent={renderInspectorDetails(ui.inspectorRecord)}
         onToggleInspector={ui.onToggleInspector}
         hasMemory={hasMemory}
+        hasMcpApps={(manifestQuery.data?.mcpApps.length ?? 0) > 0}
+        dynamicNavPages={manifestQuery.data?.navPages}
       >
         {renderActiveWorkspace({
           activePage: ui.activePage,
+          activeCustomNavPageId: ui.activeCustomNavPageId,
+          theme: ui.theme,
           rpcClient: props.rpcClient,
           isReadOnly,
           manifest: manifestQuery.data,

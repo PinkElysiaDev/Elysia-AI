@@ -6,6 +6,7 @@ import type {
 } from '@elysia-ai/webui/contracts'
 import { create } from 'zustand'
 import { StudioPage, type StudioWsStatus } from '../components/StudioShell.tsx'
+import type { PluginsHubTab } from './plugin-categories.ts'
 
 /** Maximum live log entries retained in the client-side ring buffer. */
 const MAX_LIVE_LOG_ENTRIES = 1000
@@ -120,6 +121,9 @@ export interface StudioStoreState {
 
   // --- Client UI preferences & transient drawers ---
   readonly activePage: StudioPage
+  readonly pluginsHubTab: PluginsHubTab
+  readonly selectedPluginId: string | null
+  readonly activeCustomNavPageId: string | null
   readonly theme: StudioTheme
   readonly isSidebarCollapsed: boolean
   readonly isCommandPaletteOpen: boolean
@@ -150,6 +154,11 @@ export interface StudioStoreState {
   readonly appendPluginInstallLog: (entry: PluginInstallLogEntry) => void
   readonly clearPluginInstallLogs: () => void
   readonly setActivePage: (page: StudioPage) => void
+  readonly setPluginsHubTab: (tab: PluginsHubTab) => void
+  readonly openPluginsHub: (tab?: PluginsHubTab) => void
+  readonly openPluginDetail: (pluginOrEntryId: string) => void
+  readonly closePluginDetail: () => void
+  readonly openCustomNavPage: (pageId: string) => void
   readonly toggleTheme: () => void
   readonly toggleSidebar: () => void
   readonly setCommandPaletteOpen: (isOpen: boolean) => void
@@ -388,6 +397,9 @@ function buildLiveStreamSlice(set: StoreSetter) {
 function buildUiSlice(set: StoreSetter) {
   return {
     activePage: StudioPage.DASHBOARD as StudioPage,
+    pluginsHubTab: 'all' as PluginsHubTab,
+    selectedPluginId: null as string | null,
+    activeCustomNavPageId: null as string | null,
     theme: readStoredTheme(),
     isSidebarCollapsed: isStoredSidebarCollapsed(),
     isCommandPaletteOpen: false,
@@ -395,7 +407,34 @@ function buildUiSlice(set: StoreSetter) {
     inspectorRecord: null as StudioInspectorRecord | null,
     hasUnsavedDraft: false,
     unsavedDraftLabel: null as string | null,
-    setActivePage: (activePage: StudioPage) => set({ activePage }),
+    setActivePage: (activePage: StudioPage) =>
+      set({
+        activePage,
+        ...(activePage !== StudioPage.CUSTOM_NAV ? { activeCustomNavPageId: null } : {}),
+        ...(activePage !== StudioPage.PLUGINS ? { selectedPluginId: null } : {}),
+      }),
+    setPluginsHubTab: (pluginsHubTab: PluginsHubTab) =>
+      set({ pluginsHubTab, selectedPluginId: null }),
+    openPluginsHub: (tab?: PluginsHubTab) =>
+      set((state) => ({
+        activePage: StudioPage.PLUGINS,
+        pluginsHubTab: tab ?? state.pluginsHubTab,
+        selectedPluginId: null,
+        activeCustomNavPageId: null,
+      })),
+    openPluginDetail: (pluginOrEntryId: string) =>
+      set({
+        activePage: StudioPage.PLUGINS,
+        selectedPluginId: pluginOrEntryId,
+        activeCustomNavPageId: null,
+      }),
+    closePluginDetail: () => set({ selectedPluginId: null }),
+    openCustomNavPage: (pageId: string) =>
+      set({
+        activePage: StudioPage.CUSTOM_NAV,
+        activeCustomNavPageId: pageId,
+        selectedPluginId: null,
+      }),
     toggleTheme: () =>
       set((state) => {
         const nextTheme: StudioTheme = state.theme === 'dark' ? 'light' : 'dark'

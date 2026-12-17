@@ -1,10 +1,13 @@
 import type {
   ControlPlaneAgentEventItem,
   ControlPlaneAgentSessionSummary,
+  ControlPlaneAgentSkillItem,
+  ControlPlaneAgentToolItem,
   ControlPlaneApprovalItem,
+  ControlPlaneLlmModelItem,
 } from '@elysia-ai/webui/contracts'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Check, Clock, Send, ShieldAlert, X } from 'lucide-react'
+import { BookOpen, Check, Clock, Send, ShieldAlert, Sparkles, Wrench, X } from 'lucide-react'
 import { type JSX, useEffect, useState } from 'react'
 import {
   type ControlPlaneRpcClient,
@@ -448,9 +451,120 @@ function AgentTimeline(props: {
   )
 }
 
+function ChatModelAndCapabilitiesBar(props: {
+  readonly models: readonly ControlPlaneLlmModelItem[]
+  readonly defaultModel: string
+  readonly selectedModelId: string
+  readonly onSelectModelId: (modelId: string) => void
+  readonly tools: readonly ControlPlaneAgentToolItem[]
+  readonly skills: readonly ControlPlaneAgentSkillItem[]
+  readonly isModelsLoaded: boolean
+  readonly onConfigureLlm: () => void
+}): JSX.Element {
+  const [showCapsDrawer, setShowCapsDrawer] = useState(false)
+  const effectiveModelId = props.selectedModelId || props.defaultModel || props.models[0]?.id || ''
+
+  return (
+    <div className="bg-[var(--studio-surface)] studio-hairline-b">
+      <div className="px-4 py-2 flex flex-wrap items-center justify-between gap-2 text-xs">
+        <div className="flex flex-wrap items-center gap-2">
+          <Sparkles className="w-3.5 h-3.5 text-[var(--studio-accent)] shrink-0" />
+          <span className="text-[var(--studio-ink-secondary)]">模型：</span>
+          {props.models.length > 0 ? (
+            <select
+              aria-label="选择对话模型"
+              value={effectiveModelId}
+              onChange={(event) => props.onSelectModelId(event.target.value)}
+              className="h-7 px-2 text-xs studio-mono rounded border border-[var(--studio-hairline)] bg-[var(--studio-canvas)] text-[var(--studio-ink-primary)] focus:outline-none focus:border-[var(--studio-accent)]"
+            >
+              {props.models.map((model) => (
+                <option key={model.id} value={model.id}>
+                  {model.displayName} ({model.providerId})
+                </option>
+              ))}
+            </select>
+          ) : props.isModelsLoaded ? (
+            <button
+              type="button"
+              onClick={props.onConfigureLlm}
+              className="inline-flex items-center gap-1 px-2 py-0.5 rounded border border-[var(--studio-warn-border)] bg-[var(--studio-warn-soft)] text-[var(--studio-warn)] hover:opacity-90 cursor-pointer"
+            >
+              未配置模型 · 前往插件中心配置 →
+            </button>
+          ) : (
+            <span className="text-[var(--studio-ink-muted)]">默认模型</span>
+          )}
+        </div>
+
+        <button
+          type="button"
+          onClick={() => setShowCapsDrawer((prev) => !prev)}
+          className="inline-flex items-center gap-2 px-2.5 py-1 rounded border border-[var(--studio-hairline)] bg-[var(--studio-canvas)] text-[11px] text-[var(--studio-ink-secondary)] hover:bg-[var(--studio-surface-hover)] cursor-pointer"
+        >
+          <span className="inline-flex items-center gap-1">
+            <Wrench className="w-3 h-3" />
+            工具 {props.tools.length}
+          </span>
+          <span className="opacity-40">|</span>
+          <span className="inline-flex items-center gap-1">
+            <BookOpen className="w-3 h-3" />
+            技能 {props.skills.length}
+          </span>
+        </button>
+      </div>
+
+      {showCapsDrawer ? (
+        <div className="px-4 py-2.5 studio-hairline-t bg-[var(--studio-surface-subtle)] grid grid-cols-1 md:grid-cols-2 gap-3 text-xs">
+          <div className="space-y-1">
+            <div className="font-semibold text-[11px] text-[var(--studio-ink-secondary)]">
+              已注册 Agent 工具 ({props.tools.length})
+            </div>
+            {props.tools.length === 0 ? (
+              <div className="text-[11px] text-[var(--studio-ink-muted)]">暂无已注册工具</div>
+            ) : (
+              <div className="flex flex-wrap gap-1.5">
+                {props.tools.map((tool) => (
+                  <span
+                    key={tool.name}
+                    title={tool.description}
+                    className="px-2 py-0.5 text-[11px] studio-mono rounded border border-[var(--studio-hairline)] bg-[var(--studio-surface)]"
+                  >
+                    {tool.name}
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
+          <div className="space-y-1">
+            <div className="font-semibold text-[11px] text-[var(--studio-ink-secondary)]">
+              已加载 Skills ({props.skills.length})
+            </div>
+            {props.skills.length === 0 ? (
+              <div className="text-[11px] text-[var(--studio-ink-muted)]">暂无已加载技能包</div>
+            ) : (
+              <div className="flex flex-wrap gap-1.5">
+                {props.skills.map((skill) => (
+                  <span
+                    key={skill.name}
+                    title={skill.description}
+                    className="px-2 py-0.5 text-[11px] rounded border border-[var(--studio-hairline)] bg-[var(--studio-surface)]"
+                  >
+                    {skill.name}
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
+        </div>
+      ) : null}
+    </div>
+  )
+}
+
 function useChatMutations(
   rpcClient: ControlPlaneRpcClient,
   activeSessionId: string | null,
+  selectedModelId: string,
   onSessionChange: (id: string) => void,
 ) {
   const queryClient = useQueryClient()
@@ -458,10 +572,11 @@ function useChatMutations(
 
   const sendMutation = useMutation({
     mutationFn: (text: string) =>
-      rpcClient.call(
-        'agent/submitMessage',
-        activeSessionId !== null ? { sessionId: activeSessionId, text } : { text },
-      ),
+      rpcClient.call('agent/submitMessage', {
+        ...(activeSessionId !== null ? { sessionId: activeSessionId } : {}),
+        text,
+        ...(selectedModelId.length > 0 ? { modelId: selectedModelId } : {}),
+      }),
     onSuccess: (result) => {
       onSessionChange(result.sessionId)
       void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.agentSessions })
@@ -486,6 +601,7 @@ function useChatMutations(
 function useChatSessionData(
   rpcClient: ControlPlaneRpcClient,
   activeSessionId: string | null,
+  selectedModelId: string,
   onSessionChange: (id: string) => void,
 ) {
   const sessionsQuery = useQuery({
@@ -506,12 +622,37 @@ function useChatSessionData(
     enabled: activeSessionId !== null,
     retry: false,
   })
+  const llmModelsQuery = useQuery({
+    queryKey: STUDIO_QUERY_KEYS.llmModels,
+    queryFn: ({ signal }) => rpcClient.call('llm/listModels', {}, signal),
+    retry: false,
+  })
+  const toolsQuery = useQuery({
+    queryKey: STUDIO_QUERY_KEYS.agentTools,
+    queryFn: ({ signal }) => rpcClient.call('agent/listTools', {}, signal),
+    retry: false,
+  })
+  const skillsQuery = useQuery({
+    queryKey: STUDIO_QUERY_KEYS.agentSkills,
+    queryFn: ({ signal }) => rpcClient.call('agent/listSkills', {}, signal),
+    retry: false,
+  })
   const { sendMutation, approvalMutation } = useChatMutations(
     rpcClient,
     activeSessionId,
+    selectedModelId,
     onSessionChange,
   )
-  return { sessionsQuery, approvalsQuery, threadQuery, sendMutation, approvalMutation }
+  return {
+    sessionsQuery,
+    approvalsQuery,
+    threadQuery,
+    llmModelsQuery,
+    toolsQuery,
+    skillsQuery,
+    sendMutation,
+    approvalMutation,
+  }
 }
 
 function useBuiltinComposerSlotRegistration(): void {
@@ -539,6 +680,8 @@ function useBuiltinComposerSlotRegistration(): void {
 export function ChatPage(props: ChatPageProps): JSX.Element {
   const { rpcClient, isReadOnly = false } = props
   const [activeSessionId, setActiveSessionId] = useState<string | null>(null)
+  const [selectedModelId, setSelectedModelId] = useState('')
+  const openPluginsHub = useStudioStore((state) => state.openPluginsHub)
   const liveApprovals = useStudioStore((state) => state.pendingApprovals)
   const liveEvents = useStudioStore((state) =>
     activeSessionId !== null
@@ -551,8 +694,16 @@ export function ChatPage(props: ChatPageProps): JSX.Element {
       : EMPTY_STREAMING_DRAFTS,
   )
   useBuiltinComposerSlotRegistration()
-  const { sessionsQuery, approvalsQuery, threadQuery, sendMutation, approvalMutation } =
-    useChatSessionData(rpcClient, activeSessionId, setActiveSessionId)
+  const {
+    sessionsQuery,
+    approvalsQuery,
+    threadQuery,
+    llmModelsQuery,
+    toolsQuery,
+    skillsQuery,
+    sendMutation,
+    approvalMutation,
+  } = useChatSessionData(rpcClient, activeSessionId, selectedModelId, setActiveSessionId)
   const mergedApprovals =
     liveApprovals.length > 0 ? liveApprovals : (approvalsQuery.data?.items ?? [])
   const composerContext =
@@ -569,6 +720,22 @@ export function ChatPage(props: ChatPageProps): JSX.Element {
         onSelectSession={setActiveSessionId}
       />
       <div className="flex flex-col min-h-0">
+        <ChatModelAndCapabilitiesBar
+          models={Array.isArray(llmModelsQuery.data?.items) ? llmModelsQuery.data.items : []}
+          defaultModel={
+            typeof llmModelsQuery.data?.defaultModel === 'string'
+              ? llmModelsQuery.data.defaultModel
+              : ''
+          }
+          selectedModelId={selectedModelId}
+          onSelectModelId={setSelectedModelId}
+          tools={Array.isArray(toolsQuery.data?.items) ? toolsQuery.data.items : []}
+          skills={Array.isArray(skillsQuery.data?.items) ? skillsQuery.data.items : []}
+          isModelsLoaded={
+            llmModelsQuery.isSuccess && typeof llmModelsQuery.data?.defaultModel === 'string'
+          }
+          onConfigureLlm={() => openPluginsHub('llm')}
+        />
         <ApprovalQueueStrip
           approvals={mergedApprovals}
           isReadOnly={isReadOnly}
