@@ -48,6 +48,8 @@ export const WebuiErrorCode = {
   CONFIG_CONFLICT: 'CONFIG_CONFLICT',
   APPROVAL_CONFLICT: 'APPROVAL_CONFLICT',
   SERVICE_UNAVAILABLE: 'KERNEL_SERVICE_UNAVAILABLE',
+  INTERNAL_ERROR: 'WEBUI_INTERNAL_ERROR',
+  CONFLICT: 'WEBUI_CONFLICT',
   NOT_IMPLEMENTED: 'WEBUI_NOT_IMPLEMENTED',
 } as const
 
@@ -805,4 +807,274 @@ export interface WebuiExplorerTableRegistration {
   readonly defaultSortColumn: string
   /** Optional default sort direction (`'desc'` default). */
   readonly defaultSortDirection?: 'asc' | 'desc'
+}
+
+/** Classification of a plugin's architectural role mirrored from `@elysia-ai/kernel`. */
+export type ControlPlanePluginKind =
+  | 'system'
+  | 'adapter'
+  | 'provider'
+  | 'tool'
+  | 'extension'
+  | 'service'
+
+/** WebUI Plugins Hub navigation category tab identifier. */
+export type ControlPlanePluginCategory =
+  | 'system'
+  | 'llm'
+  | 'agent'
+  | 'tools'
+  | 'adapter'
+  | 'media'
+  | 'streaming'
+  | 'other'
+
+/** Cold-start boot stage (`control-plane` | `database` | `business`). */
+export type ControlPlanePluginBootStage = 'control-plane' | 'database' | 'business'
+
+/** Plugin configuration UI rendering mode. */
+export type ControlPlanePluginUiMode = 'schema' | 'custom' | 'hybrid'
+
+/** Execution sandbox mode for author-owned custom plugin UI bundles. */
+export type ControlPlanePluginUiSandbox = 'inline-esm' | 'iframe-mcp'
+
+/** Dynamic navigation page contributed by an active plugin onto the WebUI sidebar. */
+export interface WebuiNavPageRegistration {
+  /** Unique page identifier (for example `'filters'`, `'memory'`, `'live-studio'`). */
+  readonly id: string
+  /** Owning plugin ID or canonical package name. */
+  readonly pluginId: string
+  /** Human-readable sidebar navigation label. */
+  readonly title: string
+  /** Optional Lucide icon key. */
+  readonly icon?: string
+  /** Numeric sort order inside `section` (ascending). */
+  readonly order?: number
+  /** Sidebar grouping (`'workspace'` for daily tools, `'extensions'` for plugin apps). */
+  readonly section?: 'workspace' | 'extensions'
+  /** Built-in Studio route key when backed by a first-party view (e.g. `'filters'`). */
+  readonly builtinRoute?: string
+  /** Static ESM or MCP App entry URL when rendered by a plugin-supplied custom page. */
+  readonly entryUrl?: string
+  /** Sandbox container mode when `entryUrl` is supplied. */
+  readonly sandbox?: ControlPlanePluginUiSandbox
+}
+
+/** Browser-safe declarative UI condition expression (`visibleWhen`/`disabledWhen`/`requiredWhen`). */
+export interface ControlPlaneUiConditionExpr {
+  readonly field?: string
+  readonly eq?: unknown
+  readonly neq?: unknown
+  readonly in?: readonly unknown[]
+  readonly notIn?: readonly unknown[]
+  readonly gt?: number
+  readonly gte?: number
+  readonly lt?: number
+  readonly lte?: number
+  readonly exists?: boolean
+  readonly empty?: boolean
+  readonly matches?: string
+  readonly all?: readonly ControlPlaneUiConditionExpr[]
+  readonly any?: readonly ControlPlaneUiConditionExpr[]
+  readonly not?: ControlPlaneUiConditionExpr
+}
+
+/** Browser-safe live RPC dropdown data source descriptor. */
+export interface ControlPlaneUiOptionsSource {
+  readonly rpc: string
+  readonly paramsFromFields?: readonly string[]
+  readonly itemsPath?: string
+  readonly labelField: string
+  readonly valueField: string
+  readonly descriptionField?: string
+  readonly groupField?: string
+}
+
+/** Browser-safe declarative in-form RPC action button descriptor. */
+export interface ControlPlaneUiFormAction {
+  readonly id: string
+  readonly label: string
+  readonly icon?: string
+  readonly rpc: string
+  readonly paramsFromFields?: readonly string[]
+  readonly applyResultToField?: string
+  readonly variant?: 'primary' | 'secondary' | 'ghost'
+  readonly group?: string
+  readonly visibleWhen?: ControlPlaneUiConditionExpr
+}
+
+/** Browser-safe declarative form section card descriptor. */
+export interface ControlPlaneUiGroupSpec {
+  readonly id: string
+  readonly title: string
+  readonly description?: string
+  readonly icon?: string
+  readonly order?: number
+  readonly collapsible?: boolean
+  readonly defaultCollapsed?: boolean
+  readonly advanced?: boolean
+  readonly visibleWhen?: ControlPlaneUiConditionExpr
+}
+
+/** Browser-safe one-click configuration preset template descriptor. */
+export interface ControlPlaneUiPresetSpec {
+  readonly id: string
+  readonly label: string
+  readonly description?: string
+  readonly icon?: string
+  readonly values: Readonly<Record<string, unknown>>
+}
+
+/** Projected JSON Schema Draft 2020-12 payload plus extracted UI & security metadata. */
+export interface ControlPlaneProjectedConfigSchema {
+  readonly jsonSchema: Readonly<Record<string, unknown>>
+  readonly secretPaths: readonly string[]
+  readonly reloadTiers: Readonly<Record<string, ControlPlaneHotReloadLevel>>
+  readonly uiGroups: readonly ControlPlaneUiGroupSpec[]
+  readonly uiActions: readonly ControlPlaneUiFormAction[]
+  readonly uiPresets: readonly ControlPlaneUiPresetSpec[]
+}
+
+/** Author-declared custom plugin UI specification inside `package.json#elysia.ui`. */
+export interface ControlPlanePluginUiManifest {
+  readonly mode: ControlPlanePluginUiMode
+  readonly entry?: string
+  readonly styles?: string
+  readonly sandbox: ControlPlanePluginUiSandbox
+  readonly surfaces?: {
+    readonly configPage?: boolean
+    readonly navPages?: readonly {
+      readonly id: string
+      readonly title: string
+      readonly icon: string
+      readonly order?: number
+      readonly path?: string
+    }[]
+    readonly dashboardWidgets?: boolean
+  }
+}
+
+/** Browser-safe plugin manifest parsed from `package.json#elysia`. */
+export interface ControlPlanePluginManifest {
+  readonly manifestVersion: 1
+  readonly name: string
+  readonly version: string
+  readonly kind: ControlPlanePluginKind
+  readonly category: ControlPlanePluginCategory
+  readonly displayName: string
+  readonly description: string
+  readonly icon?: string
+  readonly bootStage: ControlPlanePluginBootStage
+  readonly protected: boolean
+  readonly reusable: boolean
+  readonly minEngineVersion?: string
+  readonly ownedTables: readonly string[]
+  readonly services: {
+    readonly provide: readonly string[]
+    readonly inject: readonly string[]
+    readonly optional: readonly string[]
+  }
+  readonly ui: ControlPlanePluginUiManifest
+}
+
+/** Combined configured entry + live fiber status for a plugin in the Plugins Hub. */
+export interface ControlPlanePluginEntryView {
+  readonly id: string
+  readonly plugin: string
+  readonly enabled: boolean
+  readonly required: boolean
+  readonly group?: string
+  readonly when?: string
+  readonly filter?: string | Readonly<Record<string, unknown>>
+  readonly config: Readonly<Record<string, unknown>>
+  readonly status: ControlPlaneFiberStatus
+  readonly epoch: number
+  readonly reloadCount: number
+  readonly diagnostic?: ControlPlaneEntryDiagnostic
+  readonly updatedAt: number
+}
+
+/** Locally installed or configured plugin summary card returned by `plugins/catalog`. */
+export interface ControlPlaneInstalledPluginSummary {
+  readonly packageName: string
+  readonly version: string
+  readonly description: string
+  readonly isInstalled: boolean
+  readonly isOfficial: boolean
+  readonly isProtected: boolean
+  readonly manifest: ControlPlanePluginManifest
+  readonly iconDataUrl?: string
+  readonly entries: readonly ControlPlanePluginEntryView[]
+}
+
+/** Single npm plugin search result returned by `plugins/marketSearch`. */
+export interface ControlPlaneMarketSearchItem {
+  readonly packageName: string
+  readonly version: string
+  readonly description: string
+  readonly author?: string
+  readonly date?: string
+  readonly keywords: readonly string[]
+  readonly homepage?: string
+  readonly repositoryUrl?: string
+  readonly isOfficial: boolean
+  readonly isInstalled: boolean
+  readonly installedVersion?: string
+  readonly configuredEntryCount: number
+  readonly category: ControlPlanePluginCategory
+}
+
+/** Detailed npm packument metadata returned by `plugins/marketDetail`. */
+export interface ControlPlaneMarketPackageDetail {
+  readonly packageName: string
+  readonly latestVersion: string
+  readonly description: string
+  readonly author?: string
+  readonly license?: string
+  readonly homepage?: string
+  readonly repositoryUrl?: string
+  readonly keywords: readonly string[]
+  readonly versions: readonly string[]
+  readonly readmeExcerpt?: string
+  readonly isOfficial: boolean
+  readonly isInstalled: boolean
+  readonly installedVersion?: string
+  readonly manifest?: ControlPlanePluginManifest
+}
+
+/** Live registered LLM model entry returned by `llm/listModels`. */
+export interface ControlPlaneLlmModelItem {
+  readonly id: string
+  readonly providerId: string
+  readonly modelName: string
+  readonly displayName: string
+  readonly contextWindow?: number
+  readonly maxOutputTokens?: number
+  readonly supportsTools?: boolean
+  readonly supportsVision?: boolean
+  readonly supportsReasoning?: boolean
+}
+
+/** Discovered remote model metadata returned by `llm/discoverModels`. */
+export interface ControlPlaneDiscoveredModelItem {
+  readonly id: string
+  readonly displayName: string
+  readonly ownedBy?: string
+  readonly created?: number
+}
+
+/** Registered Agent tool metadata item returned by `agent/listTools`. */
+export interface ControlPlaneAgentToolItem {
+  readonly name: string
+  readonly description: string
+  readonly riskLevel: string
+  readonly isReadOnly: boolean
+  readonly requiredCapabilities: readonly string[]
+}
+
+/** Discovered Agent SKILL.md metadata item returned by `agent/listSkills`. */
+export interface ControlPlaneAgentSkillItem {
+  readonly name: string
+  readonly description: string
+  readonly sourcePath?: string
 }

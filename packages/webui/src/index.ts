@@ -41,6 +41,32 @@ export {
 export * from './contracts/index.ts'
 
 export {
+  type InstallPluginPackageResult,
+  installPluginPackage,
+  type ParsedPluginPackageSpec,
+  type PluginCommandRunner,
+  type PluginInstallLogEvent,
+  type PluginPackageOperationOptions,
+  parseAndValidatePluginPackageSpec,
+  type UninstallPluginPackageResult,
+  uninstallPluginPackage,
+} from './market/installer.ts'
+
+export {
+  type FetchNpmPackageDetailOptions,
+  type FetchNpmPackageDetailResult,
+  fetchNpmPackageDetail,
+  type MarketFetchFn,
+  NPM_MIRROR_REGISTRY,
+  NPM_OFFICIAL_REGISTRY,
+  resetNpmMarketCaches,
+  resolveFastestRegistry,
+  type SearchNpmPluginsOptions,
+  type SearchNpmPluginsResult,
+  searchNpmPlugins,
+} from './market/npm-market.ts'
+
+export {
   buildMcpAppCspHeader,
   buildMcpAppForbiddenResponse,
   type ConsumedMcpAppSessionToken,

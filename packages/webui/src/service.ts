@@ -59,6 +59,7 @@ import {
   type PublicAppWsUpgradeContext,
   WebuiErrorCode,
   type WebuiExplorerTableRegistration,
+  type WebuiNavPageRegistration,
   type WebuiPrincipal,
   WebuiRole,
   type WebuiSlotRegistration,
@@ -77,6 +78,8 @@ import {
   McpAppsRegistry,
   registerMcpAppsRpcRoutes,
 } from './routes/mcp-apps.ts'
+import { servePluginUiAsset } from './routes/plugin-ui-assets.ts'
+import { registerPluginsHubRpcRoutes } from './routes/plugins-hub.ts'
 import type { BuiltinRpcRegistrationDeps } from './routes/shared.ts'
 import {
   createWebuiError,
@@ -286,6 +289,8 @@ export interface WebuiService {
   registerRpc<TInput, TOutput>(spec: RpcMethodSpec<TInput, TOutput>): Disposable
   /** Register a deterministic UI slot descriptor bound to the caller's `ctx.effect`. */
   registerSlot(slot: WebuiSlotRegistration): Disposable
+  /** Register a dynamic sidebar navigation page bound to the caller's `ctx.effect`. */
+  registerNavPage(page: WebuiNavPageRegistration): Disposable
   /** Register sandboxed MCP App static assets mounted under `/apps/<pluginId>/*`. */
   registerMcpApp(app: McpAppRegistration): Disposable
   /** Broadcast an ordered control plane event (assigns monotonic `seq` + replay ring). */
@@ -715,6 +720,7 @@ export class WebuiServiceImpl extends Service implements WebuiService {
   private readonly extRoutes = new Map<string, RegisteredExtRoute>()
   private readonly publicApps = new Map<string, RegisteredPublicApp>()
   private readonly slots = new Map<string, WebuiSlotRegistration>()
+  private readonly navPages = new Map<string, WebuiNavPageRegistration>()
   private readonly extraExplorerTables = new Map<string, WebuiExplorerTableRegistration>()
   private readonly mcpAppsRegistry: McpAppsRegistry
 
@@ -1072,6 +1078,20 @@ export class WebuiServiceImpl extends Service implements WebuiService {
   }
 
   /** @inheritdoc */
+  registerNavPage(page: WebuiNavPageRegistration): Disposable {
+    const pageKey = `${page.pluginId}:${page.id}`
+    const frozenPage = Object.freeze({ ...page })
+    return this.attachCallerEffect(`webui.registerNavPage(${pageKey})`, () => {
+      this.navPages.set(pageKey, frozenPage)
+      return () => {
+        if (this.navPages.get(pageKey) === frozenPage) {
+          this.navPages.delete(pageKey)
+        }
+      }
+    })
+  }
+
+  /** @inheritdoc */
   registerMcpApp(app: McpAppRegistration): Disposable {
     const registered = this.mcpAppsRegistry.register(app)
     try {
@@ -1169,6 +1189,11 @@ export class WebuiServiceImpl extends Service implements WebuiService {
       })
     }
 
+    const sortedNavPages = [...this.navPages.values()].sort((left, right) => {
+      const orderDiff = (left.order ?? 100) - (right.order ?? 100)
+      return orderDiff !== 0 ? orderDiff : left.title.localeCompare(right.title)
+    })
+
     return {
       apiVersion: 1,
       serverEpoch: this.epochId,
@@ -1176,6 +1201,7 @@ export class WebuiServiceImpl extends Service implements WebuiService {
       principalRole: role,
       methods,
       slots: [...this.slots.values()],
+      navPages: sortedNavPages,
       mcpApps: [...this.mcpAppsRegistry.listManifestEntries()],
       capabilities: this.resolveDynamicCapabilities(),
     }
@@ -1250,17 +1276,21 @@ export class WebuiServiceImpl extends Service implements WebuiService {
     const rootDir = path.resolve(this.options.rootDir ?? process.cwd())
     const deps: BuiltinRpcRegistrationDeps = {
       ctx: this.serviceCtx,
+      rootDir,
       registerRpc: (spec) => this.registerRpc(spec),
+      broadcast: (topic, payload) => this.broadcast(topic, payload),
       getHealthSnapshot: () => this.getHealthSnapshot(),
       getManifest: (role) => this.getManifest(role),
       logBuffer: this.options.logBuffer,
       redactor: this.redactor,
       backupDir: this.options.backupDir ?? path.join(rootDir, DEFAULT_BACKUP_RELATIVE_DIR),
+      webui: { requestL2Restart: (reason) => this.requestL2Restart(reason) },
       listExtraExplorerTables: () => [...this.extraExplorerTables.values()],
     }
     return [
       ...registerDiagnosticsRpcRoutes(deps),
       ...registerConfigRpcRoutes(deps),
+      ...registerPluginsHubRpcRoutes(deps),
       ...registerApprovalsRpcRoutes(deps),
       ...registerDataExplorerRpcRoutes(deps),
       ...registerMcpAppsRpcRoutes(deps, this.mcpAppsRegistry),
@@ -1372,6 +1402,7 @@ export class WebuiServiceImpl extends Service implements WebuiService {
 
   private registerExtensionAndStaticRoutes(): void {
     this.routesApp.all('/api/ext/*', (c) => this.handleExtRouteRequest(c))
+    this.routesApp.all('/api/plugin-ui/:pluginId/*', (c) => this.handlePluginUiAssetRequest(c))
     this.routesApp.all('/apps/:pluginId', (c) => this.handleMcpAppRequest(c))
     this.routesApp.all('/apps/:pluginId/*', (c) => this.handleMcpAppRequest(c))
     this.routesApp.all('/overlay', (c) => this.handlePublicAppRequest(c))
@@ -1600,6 +1631,36 @@ export class WebuiServiceImpl extends Service implements WebuiService {
       })
     }
     return redactSecretStringsDeep(validatedOutput.data, this.redactor)
+  }
+
+  private async handlePluginUiAssetRequest(c: WebuiHonoContext): Promise<Response> {
+    const requestId = randomUUID()
+    try {
+      await this.authenticateAndAuthorize(c, RpcAccessLevel.OBSERVER)
+      const pluginId = c.req.param('pluginId') ?? ''
+      if (pluginId.length === 0) {
+        return c.text('Not Found', WebuiHttpStatus.NOT_FOUND)
+      }
+      const pathname = new URL(c.req.url).pathname
+      const prefix = `/api/plugin-ui/${encodeURIComponent(pluginId)}/`
+      const rawPrefix = `/api/plugin-ui/${pluginId}/`
+      const assetPath = pathname.startsWith(prefix)
+        ? pathname.slice(prefix.length)
+        : pathname.startsWith(rawPrefix)
+          ? pathname.slice(rawPrefix.length)
+          : ''
+      if (assetPath.length === 0) {
+        return c.text('Not Found', WebuiHttpStatus.NOT_FOUND)
+      }
+      return await servePluginUiAsset({
+        loader: this.serviceCtx.loader,
+        rawPluginId: pluginId,
+        rawAssetPath: assetPath,
+        method: c.req.method,
+      })
+    } catch (error: unknown) {
+      return this.buildErrorJsonResponse(c, error, requestId)
+    }
   }
 
   private async handleExtRouteRequest(c: WebuiHonoContext): Promise<Response> {

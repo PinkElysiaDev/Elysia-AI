@@ -25,6 +25,7 @@ import {
   type WebuiExplorerTableRegistration,
   WebuiRole,
 } from '../contracts/types.ts'
+import type { WsTopic } from '../contracts/ws.ts'
 import { createServiceUnavailableError } from '../webui-errors.ts'
 
 /** Minimum string length enforced on non-empty identifier and text inputs. */
@@ -226,6 +227,20 @@ const McpAppManifestEntryOutputSchema = z
   })
   .strict()
 
+const WebuiNavPageOutputSchema = z
+  .object({
+    id: z.string(),
+    pluginId: z.string(),
+    title: z.string(),
+    icon: z.string().optional(),
+    order: z.number().optional(),
+    section: z.enum(['workspace', 'extensions']).optional(),
+    builtinRoute: z.string().optional(),
+    entryUrl: z.string().optional(),
+    sandbox: z.enum(['inline-esm', 'iframe-mcp']).optional(),
+  })
+  .strict()
+
 /** Shared Zod v4 output schema for {@link RpcManifest}. */
 export const RpcManifestOutputSchema = z
   .object({
@@ -235,6 +250,7 @@ export const RpcManifestOutputSchema = z
     principalRole: z.enum([WebuiRole.OWNER, WebuiRole.OBSERVER]),
     methods: z.array(RpcManifestEntryOutputSchema),
     slots: z.array(WebuiSlotOutputSchema),
+    navPages: z.array(WebuiNavPageOutputSchema).optional(),
     mcpApps: z.array(McpAppManifestEntryOutputSchema),
     capabilities: z
       .object({
@@ -508,7 +524,9 @@ export interface OptionalWebuiControlTargetLike {
 /** Shared dependencies injected into built-in RPC registration modules. */
 export interface BuiltinRpcRegistrationDeps {
   readonly ctx: Context
+  readonly rootDir?: string
   readonly registerRpc: <TInput, TOutput>(spec: RpcMethodSpec<TInput, TOutput>) => Disposable
+  readonly broadcast?: (topic: WsTopic, payload: unknown) => number
   readonly getHealthSnapshot: () => ControlPlaneHealthSnapshot
   readonly getManifest: (role: WebuiRole) => RpcManifest
   readonly logBuffer: LogRingBuffer | undefined

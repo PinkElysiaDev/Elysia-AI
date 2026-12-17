@@ -24,6 +24,62 @@ export const PLUGIN_RUNTIME_PACKAGE_NAME = '@elysia-ai/plugin-runtime' as const
 
 const PROTOCOL_SERVICE_KEY = 'protocol' as const
 const RUNTIME_SERVICE_KEY = 'runtime' as const
+const WEBUI_SERVICE_KEY = 'webui' as const
+
+interface OptionalWebuiNavRegistrar {
+  registerNavPage?(page: {
+    readonly id: string
+    readonly pluginId: string
+    readonly title: string
+    readonly icon?: string
+    readonly order?: number
+    readonly section?: 'workspace' | 'extensions'
+    readonly builtinRoute?: string
+  }): () => void
+}
+
+function registerRuntimeNavPages(ctx: Context): void {
+  const webui = ctx.get(WEBUI_SERVICE_KEY, true) as OptionalWebuiNavRegistrar | undefined
+  if (typeof webui?.registerNavPage !== 'function') return
+  const pages = [
+    {
+      id: 'filters',
+      pluginId: PLUGIN_RUNTIME_PACKAGE_NAME,
+      title: '过滤器规则',
+      icon: 'filter',
+      order: 10,
+      section: 'workspace' as const,
+      builtinRoute: 'filters',
+    },
+    {
+      id: 'permissions',
+      pluginId: PLUGIN_RUNTIME_PACKAGE_NAME,
+      title: '权限矩阵',
+      icon: 'shield',
+      order: 20,
+      section: 'workspace' as const,
+      builtinRoute: 'permissions',
+    },
+    {
+      id: 'channels',
+      pluginId: PLUGIN_RUNTIME_PACKAGE_NAME,
+      title: '频道与路由',
+      icon: 'network',
+      order: 30,
+      section: 'workspace' as const,
+      builtinRoute: 'channels',
+    },
+  ]
+  const disposables = pages.map((page) => webui.registerNavPage?.(page))
+  ctx.effect(
+    () => () => {
+      for (const dispose of disposables) {
+        dispose?.()
+      }
+    },
+    'plugin-runtime:webui-nav-pages',
+  )
+}
 
 /** Authoritative Zod v4 configuration schema for the built-in Runtime system plugin. */
 export const Config = RuntimeConfigSchema
@@ -34,6 +90,7 @@ export const runtimePlugin: PluginDefinition<RuntimeConfig> = definePlugin({
   inject: ['config', 'db'] as const,
   Config: RuntimeConfigSchema,
   async apply(ctx: Context): Promise<void> {
+    registerRuntimeNavPages(ctx)
     if (
       ctx.get(PROTOCOL_SERVICE_KEY, true) !== undefined &&
       ctx.get(RUNTIME_SERVICE_KEY, true) !== undefined

@@ -19,6 +19,7 @@ export const WsTopic = {
   AGENT_STREAM: 'agent.stream',
   APPROVAL_UPDATE: 'approval.update',
   SYSTEM_NOTICE: 'system.notice',
+  PLUGIN_INSTALL_LOG: 'plugin.install.log',
 } as const
 
 /** Union of authoritative control plane WebSocket topic names. */
@@ -33,6 +34,7 @@ export const ALL_WS_TOPICS: readonly WsTopic[] = [
   WsTopic.AGENT_STREAM,
   WsTopic.APPROVAL_UPDATE,
   WsTopic.SYSTEM_NOTICE,
+  WsTopic.PLUGIN_INSTALL_LOG,
 ]
 
 /** High-frequency volatile WS topic carrying ephemeral `agent/turn-delta` chunks (zero seq). */

@@ -7,6 +7,8 @@ import type {
   ControlPlaneAgentEventItem,
   ControlPlaneAgentMemoryItem,
   ControlPlaneAgentSessionSummary,
+  ControlPlaneAgentSkillItem,
+  ControlPlaneAgentToolItem,
   ControlPlaneApprovalItem,
   ControlPlaneBotDetail,
   ControlPlaneChannelRoutingMode,
@@ -15,24 +17,33 @@ import type {
   ControlPlaneConfigPatchResult,
   ControlPlaneConfigRevision,
   ControlPlaneConfigValidationIssue,
+  ControlPlaneDiscoveredModelItem,
   ControlPlaneEntryRecord,
   ControlPlaneExplorerTableName,
   ControlPlaneExplorerTableSummary,
   ControlPlaneFiberStatus,
   ControlPlaneFilterValidationIssue,
   ControlPlaneHealthSnapshot,
+  ControlPlaneInstalledPluginSummary,
   ControlPlaneJsoncPatchOp,
+  ControlPlaneLlmModelItem,
   ControlPlaneLogEntry,
   ControlPlaneLogLevel,
+  ControlPlaneMarketPackageDetail,
+  ControlPlaneMarketSearchItem,
   ControlPlaneMaskedConfigSnapshot,
   ControlPlaneMemoryCategory,
   ControlPlaneMemoryNamespaceType,
   ControlPlaneMemoryVisibility,
   ControlPlanePermissionLevel,
   ControlPlanePermissionPolicy,
+  ControlPlanePluginCategory,
   ControlPlanePluginDryRunResult,
+  ControlPlanePluginEntryView,
+  ControlPlanePluginManifest,
   ControlPlanePolicyEffect,
   ControlPlanePolicySubjectType,
+  ControlPlaneProjectedConfigSchema,
   ControlPlaneRoutingDiagnostic,
   ControlPlaneRoutingReasonCode,
   ControlPlaneRuleScopeType,
@@ -43,6 +54,7 @@ import type {
   McpAppManifestEntry,
   WebuiAuthMode,
   WebuiErrorPayload,
+  WebuiNavPageRegistration,
   WebuiPrincipal,
   WebuiRole,
   WebuiSlotRegistration,
@@ -142,6 +154,7 @@ export interface RpcManifest {
   readonly principalRole: WebuiRole
   readonly methods: readonly RpcManifestEntry[]
   readonly slots: readonly WebuiSlotRegistration[]
+  readonly navPages?: readonly WebuiNavPageRegistration[]
   readonly mcpApps: readonly McpAppManifestEntry[]
   readonly capabilities?: RpcManifestCapabilities
 }
@@ -847,6 +860,204 @@ export interface McpAppsVerifySessionTokenOutput {
   readonly expiresAt: number
 }
 
+/** Input payload for `plugins/catalog`. */
+export interface PluginsCatalogInput {
+  readonly category?: ControlPlanePluginCategory
+  readonly keyword?: string
+  readonly onlyConfigured?: boolean
+}
+
+/** Output payload for `plugins/catalog`. */
+export interface PluginsCatalogOutput {
+  readonly rev: number
+  readonly schemaVersion: 1 | 2
+  readonly items: readonly ControlPlaneInstalledPluginSummary[]
+}
+
+/** Input payload for `plugins/getDetail`. */
+export interface PluginsGetDetailInput {
+  /** Canonical package name (e.g. `@elysia-ai/plugin-webui`) or entry ID (e.g. `webui`). */
+  readonly pluginOrEntryId: string
+}
+
+/** Output payload for `plugins/getDetail`. */
+export interface PluginsGetDetailOutput {
+  readonly rev: number
+  readonly packageName: string
+  readonly version: string
+  readonly description: string
+  readonly isInstalled: boolean
+  readonly isOfficial: boolean
+  readonly isProtected: boolean
+  readonly manifest: ControlPlanePluginManifest
+  readonly iconDataUrl?: string
+  readonly entries: readonly ControlPlanePluginEntryView[]
+  readonly selectedEntryId?: string
+  readonly projectedSchema: ControlPlaneProjectedConfigSchema | null
+  readonly customConfigEntryUrl?: string
+}
+
+/** Input payload for `plugins/createEntry`. */
+export interface PluginsCreateEntryInput {
+  readonly expectedRev: number
+  readonly summary?: string
+  readonly dryRun?: boolean
+  readonly entry: {
+    readonly id: string
+    readonly plugin: string
+    readonly enabled?: boolean
+    readonly required?: boolean
+    readonly group?: string
+    readonly when?: string
+    readonly filter?: string | Readonly<Record<string, unknown>>
+    readonly config?: Readonly<Record<string, unknown>>
+  }
+}
+
+/** Input payload for `plugins/updateEntry`. */
+export interface PluginsUpdateEntryInput {
+  readonly expectedRev: number
+  readonly entryId: string
+  readonly summary?: string
+  readonly dryRun?: boolean
+  readonly patch: {
+    readonly enabled?: boolean
+    readonly required?: boolean
+    readonly group?: string | null
+    readonly when?: string | null
+    readonly filter?: string | Readonly<Record<string, unknown>> | null
+    readonly config?: Readonly<Record<string, unknown>>
+  }
+}
+
+/** Input payload for `plugins/deleteEntry`. */
+export interface PluginsDeleteEntryInput {
+  readonly expectedRev: number
+  readonly entryId: string
+  readonly summary?: string
+  readonly dryRun?: boolean
+}
+
+/** Input payload for `plugins/cloneEntry`. */
+export interface PluginsCloneEntryInput {
+  readonly expectedRev: number
+  readonly sourceEntryId: string
+  readonly newEntryId: string
+  readonly enabled?: boolean
+  readonly summary?: string
+}
+
+/** Input payload for `plugins/reorderEntries`. */
+export interface PluginsReorderEntriesInput {
+  readonly expectedRev: number
+  readonly orderedEntryIds: readonly string[]
+  readonly summary?: string
+}
+
+/** Input payload for `plugins/inspect`. */
+export interface PluginsInspectInput {
+  readonly plugin: string
+}
+
+/** Output payload for `plugins/inspect`. */
+export interface PluginsInspectOutput {
+  readonly plugin: string
+  readonly projectedSchema: ControlPlaneProjectedConfigSchema | null
+}
+
+/** Input payload for `plugins/marketSearch`. */
+export interface PluginsMarketSearchInput {
+  readonly query?: string
+  readonly category?: ControlPlanePluginCategory
+  readonly size?: number
+}
+
+/** Output payload for `plugins/marketSearch`. */
+export interface PluginsMarketSearchOutput {
+  readonly registry: string
+  readonly items: readonly ControlPlaneMarketSearchItem[]
+  readonly total: number
+}
+
+/** Input payload for `plugins/marketDetail`. */
+export interface PluginsMarketDetailInput {
+  readonly packageName: string
+}
+
+/** Output payload for `plugins/marketDetail`. */
+export interface PluginsMarketDetailOutput {
+  readonly registry: string
+  readonly detail: ControlPlaneMarketPackageDetail
+}
+
+/** Input payload for `plugins/install`. */
+export interface PluginsInstallInput {
+  readonly packageSpec: string
+  readonly autoAddEntry?: boolean
+  readonly entryId?: string
+  readonly enableEntry?: boolean
+}
+
+/** Output payload for `plugins/install`. */
+export interface PluginsInstallOutput {
+  readonly jobId: string
+  readonly packageName: string
+  readonly installedVersion?: string
+  readonly registry: string
+  readonly addedEntryId?: string
+  readonly durationMs: number
+}
+
+/** Input payload for `plugins/uninstall`. */
+export interface PluginsUninstallInput {
+  readonly packageName: string
+  readonly removeEntries?: boolean
+}
+
+/** Output payload for `plugins/uninstall`. */
+export interface PluginsUninstallOutput {
+  readonly jobId: string
+  readonly packageName: string
+  readonly removedEntryIds: readonly string[]
+  readonly durationMs: number
+}
+
+/** Input payload for `llm/listModels`. */
+export interface LlmListModelsInput {
+  readonly providerId?: string
+}
+
+/** Output payload for `llm/listModels`. */
+export interface LlmListModelsOutput {
+  readonly defaultModel: string
+  readonly items: readonly ControlPlaneLlmModelItem[]
+}
+
+/** Input payload for `llm/discoverModels`. */
+export interface LlmDiscoverModelsInput {
+  readonly protocol: 'openai-compatible' | 'anthropic'
+  readonly baseUrl: string
+  /** Literal API key or `${secret:key}` reference resolved server-side. */
+  readonly apiKey?: string
+  readonly organization?: string
+}
+
+/** Output payload for `llm/discoverModels`. */
+export interface LlmDiscoverModelsOutput {
+  readonly endpoint: string
+  readonly items: readonly ControlPlaneDiscoveredModelItem[]
+}
+
+/** Output payload for `agent/listTools`. */
+export interface AgentListToolsOutput {
+  readonly items: readonly ControlPlaneAgentToolItem[]
+}
+
+/** Output payload for `agent/listSkills`. */
+export interface AgentListSkillsOutput {
+  readonly items: readonly ControlPlaneAgentSkillItem[]
+}
+
 /** Complete typed map of built-in control plane RPC endpoints (`<namespace>/<method>`). */
 export interface BuiltinRpcContractMap {
   readonly 'system/health': {
@@ -924,6 +1135,70 @@ export interface BuiltinRpcContractMap {
   readonly 'plugins/retryFailed': {
     readonly input: PluginsRetryFailedInput
     readonly output: PluginsRetryFailedOutput
+  }
+  readonly 'plugins/catalog': {
+    readonly input: PluginsCatalogInput
+    readonly output: PluginsCatalogOutput
+  }
+  readonly 'plugins/getDetail': {
+    readonly input: PluginsGetDetailInput
+    readonly output: PluginsGetDetailOutput
+  }
+  readonly 'plugins/createEntry': {
+    readonly input: PluginsCreateEntryInput
+    readonly output: ControlPlaneConfigPatchResult
+  }
+  readonly 'plugins/updateEntry': {
+    readonly input: PluginsUpdateEntryInput
+    readonly output: ControlPlaneConfigPatchResult
+  }
+  readonly 'plugins/deleteEntry': {
+    readonly input: PluginsDeleteEntryInput
+    readonly output: ControlPlaneConfigPatchResult
+  }
+  readonly 'plugins/cloneEntry': {
+    readonly input: PluginsCloneEntryInput
+    readonly output: ControlPlaneConfigPatchResult
+  }
+  readonly 'plugins/reorderEntries': {
+    readonly input: PluginsReorderEntriesInput
+    readonly output: ControlPlaneConfigPatchResult
+  }
+  readonly 'plugins/inspect': {
+    readonly input: PluginsInspectInput
+    readonly output: PluginsInspectOutput
+  }
+  readonly 'plugins/marketSearch': {
+    readonly input: PluginsMarketSearchInput
+    readonly output: PluginsMarketSearchOutput
+  }
+  readonly 'plugins/marketDetail': {
+    readonly input: PluginsMarketDetailInput
+    readonly output: PluginsMarketDetailOutput
+  }
+  readonly 'plugins/install': {
+    readonly input: PluginsInstallInput
+    readonly output: PluginsInstallOutput
+  }
+  readonly 'plugins/uninstall': {
+    readonly input: PluginsUninstallInput
+    readonly output: PluginsUninstallOutput
+  }
+  readonly 'llm/listModels': {
+    readonly input: LlmListModelsInput
+    readonly output: LlmListModelsOutput
+  }
+  readonly 'llm/discoverModels': {
+    readonly input: LlmDiscoverModelsInput
+    readonly output: LlmDiscoverModelsOutput
+  }
+  readonly 'agent/listTools': {
+    readonly input: EmptyRpcInput
+    readonly output: AgentListToolsOutput
+  }
+  readonly 'agent/listSkills': {
+    readonly input: EmptyRpcInput
+    readonly output: AgentListSkillsOutput
   }
   readonly 'filters/explain': {
     readonly input: FiltersExplainInput

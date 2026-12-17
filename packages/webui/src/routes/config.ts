@@ -1588,6 +1588,14 @@ function registerPluginControlRpcs(deps: BuiltinRpcRegistrationDeps): readonly D
       output: PluginsToggleOutputSchema,
       handler: async (input, rpcCtx) => {
         const actor = `webui:${rpcCtx.principal.username}`
+        if (!input.enabled && (await deps.ctx.loader.isEntryProtected(input.id))) {
+          throw createWebuiError({
+            code: WebuiErrorCode.FORBIDDEN,
+            message: `核心系统插件实例 "${input.id}" 受保护，禁止停用`,
+            httpStatus: WebuiHttpStatus.FORBIDDEN,
+            details: { id: input.id },
+          })
+        }
         if (input.enabled) await deps.ctx.loader.enableEntry(input.id, actor)
         else await deps.ctx.loader.disableEntry(input.id, actor)
         return {
