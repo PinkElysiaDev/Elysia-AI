@@ -603,8 +603,8 @@ export class ConfigServiceImpl extends Service implements ConfigService {
     config: Readonly<Record<string, unknown>>,
     pointerPrefix: string,
   ): Promise<void> {
-    const loader = this.ctx.get(LOADER_SERVICE_KEY, true) as LoaderService | undefined
-    if (loader === undefined) return
+    const loader = this.ctx.get(LOADER_SERVICE_KEY, true) as Partial<LoaderService> | undefined
+    if (typeof loader?.validateEntryConfig !== 'function') return
     const issues = await loader.validateEntryConfig(pluginSpecifier, config, pointerPrefix)
     if (issues.length > 0) {
       throw createValidationRejectionError(issues)
@@ -615,9 +615,17 @@ export class ConfigServiceImpl extends Service implements ConfigService {
     entry: Readonly<{ readonly id: string; readonly plugin: string }>,
   ): Promise<boolean> {
     if (isProtectedPluginPackage(entry.plugin)) return true
-    const loader = this.ctx.get(LOADER_SERVICE_KEY, true) as LoaderService | undefined
-    if (loader === undefined) return false
-    return loader.isEntryProtected(entry.id)
+    const loader = this.ctx.get(LOADER_SERVICE_KEY, true) as Partial<LoaderService> | undefined
+    return typeof loader?.isEntryProtected === 'function'
+      ? loader.isEntryProtected(entry.id)
+      : false
+  }
+
+  private resolveEntryConfigSchema(entryId: string) {
+    const loader = this.ctx.get(LOADER_SERVICE_KEY, true) as Partial<LoaderService> | undefined
+    return typeof loader?.getEntryConfigSchema === 'function'
+      ? loader.getEntryConfigSchema(entryId)
+      : undefined
   }
 
   /** Reload configuration from disk with fail-safe rollback on syntax, schema, or secret errors. */
@@ -940,13 +948,12 @@ export class ConfigServiceImpl extends Service implements ConfigService {
       throw createValidationRejectionError(evaluated.issues)
     }
 
-    const loader = this.ctx.get(LOADER_SERVICE_KEY, true) as LoaderService | undefined
     const diff = computeConfigDiff(previousState.resolvedConfig, evaluated.resolvedConfig, {
       extraSecretPointers: this.buildCombinedExtraSecretPointers(
         previousState.rawConfig,
         evaluated.rawConfig,
       ),
-      resolveEntrySchema: (entry) => loader?.getEntryConfigSchema(entry.id),
+      resolveEntrySchema: (entry) => this.resolveEntryConfigSchema(entry.id),
     })
     const nextRev = previousState.rev + 1
     const nextHash = computeContentHash(merged.nextText)
@@ -982,13 +989,12 @@ export class ConfigServiceImpl extends Service implements ConfigService {
       throw createValidationRejectionError(evaluated.issues)
     }
 
-    const loader = this.ctx.get(LOADER_SERVICE_KEY, true) as LoaderService | undefined
     const diff = computeConfigDiff(previousState.resolvedConfig, evaluated.resolvedConfig, {
       extraSecretPointers: this.buildCombinedExtraSecretPointers(
         previousState.rawConfig,
         evaluated.rawConfig,
       ),
-      resolveEntrySchema: (entry) => loader?.getEntryConfigSchema(entry.id),
+      resolveEntrySchema: (entry) => this.resolveEntryConfigSchema(entry.id),
     })
     const nextRev = previousState.rev + 1
     const nextHash = computeContentHash(request.rawJsonc)
@@ -1039,13 +1045,12 @@ export class ConfigServiceImpl extends Service implements ConfigService {
       )
     }
 
-    const loader = this.ctx.get(LOADER_SERVICE_KEY, true) as LoaderService | undefined
     const diff = computeConfigDiff(previousState.resolvedConfig, evaluated.resolvedConfig, {
       extraSecretPointers: this.buildCombinedExtraSecretPointers(
         previousState.rawConfig,
         evaluated.rawConfig,
       ),
-      resolveEntrySchema: (entry) => loader?.getEntryConfigSchema(entry.id),
+      resolveEntrySchema: (entry) => this.resolveEntryConfigSchema(entry.id),
     })
     const nextHash = computeContentHash(diskText)
     if (nextHash === previousState.snapshotHash && diff.changedPointers.length === 0) {
