@@ -14,6 +14,7 @@ import {
   findSystemPluginBridgeSpec,
   type InstalledPluginRecord,
   isOfficialPluginPackageName,
+  isPlainRecord,
   isProtectedPluginPackage,
   PluginCategory,
   PluginUiSandbox,
@@ -851,6 +852,66 @@ function registerPluginCatalogAndDetailRpcs(
   ]
 }
 
+const MASKED_SECRET_VALUE = '***' as const
+
+function isMaskedSecretDescriptor(value: unknown): value is {
+  readonly masked: true
+  readonly source: 'secret' | 'env' | 'plaintext'
+  readonly ref?: string
+  readonly value: string
+} {
+  return (
+    isPlainRecord(value) &&
+    value.masked === true &&
+    value.value === MASKED_SECRET_VALUE &&
+    (value.source === 'secret' || value.source === 'env' || value.source === 'plaintext')
+  )
+}
+
+function readExistingEntryConfig(
+  deps: BuiltinRpcRegistrationDeps,
+  entryId: string,
+): Readonly<Record<string, unknown>> {
+  const entries = deps.ctx.config.getSnapshot().data.entries
+  const matched = entries.find((item) => item.id === entryId)
+  return matched && isPlainRecord(matched.config) ? matched.config : {}
+}
+
+function restoreMaskedNode(incoming: unknown, existingRaw: unknown): unknown {
+  if (isMaskedSecretDescriptor(incoming)) {
+    if (incoming.source === 'secret' && typeof incoming.ref === 'string') {
+      return `\${secret:${incoming.ref}}`
+    }
+    if (incoming.source === 'env' && typeof incoming.ref === 'string') {
+      return `\${env:${incoming.ref}}`
+    }
+    if (typeof existingRaw === 'string') {
+      return existingRaw
+    }
+    throw createWebuiError({
+      code: WebuiErrorCode.RPC_INVALID_INPUT,
+      message: '不能直接保存未绑定的掩码占位符，请重新录入密钥或绑定密钥库引用',
+      httpStatus: WebuiHttpStatus.BAD_REQUEST,
+    })
+  }
+  if (incoming === MASKED_SECRET_VALUE && typeof existingRaw === 'string') {
+    return existingRaw
+  }
+  if (Array.isArray(incoming)) {
+    const existingArray = Array.isArray(existingRaw) ? existingRaw : []
+    return incoming.map((item, idx) => restoreMaskedNode(item, existingArray[idx]))
+  }
+  if (isPlainRecord(incoming)) {
+    const existingObj = isPlainRecord(existingRaw) ? existingRaw : {}
+    const restored: Record<string, unknown> = {}
+    for (const [key, val] of Object.entries(incoming)) {
+      restored[key] = restoreMaskedNode(val, existingObj[key])
+    }
+    return restored
+  }
+  return incoming
+}
+
 function requireConfigCrudMethod<
   TKey extends 'createEntry' | 'updateEntry' | 'deleteEntry' | 'cloneEntry' | 'reorderEntries',
 >(deps: BuiltinRpcRegistrationDeps, methodName: TKey): NonNullable<ConfigService[TKey]> {
@@ -898,6 +959,13 @@ function registerPluginEntryCrudRpcs(deps: BuiltinRpcRegistrationDeps): readonly
       output: ConfigPatchResultOutputSchema,
       handler: async (input, rpcCtx) => {
         const updateEntry = requireConfigCrudMethod(deps, 'updateEntry')
+        const restoredConfig =
+          input.patch.config !== undefined
+            ? (restoreMaskedNode(
+                input.patch.config,
+                readExistingEntryConfig(deps, input.entryId),
+              ) as Readonly<Record<string, unknown>>)
+            : undefined
         return runConfigMutationOrEnrichConflict(deps, () =>
           updateEntry({
             expectedRev: input.expectedRev,
@@ -905,7 +973,10 @@ function registerPluginEntryCrudRpcs(deps: BuiltinRpcRegistrationDeps): readonly
             actor: `webui:${rpcCtx.principal.username}`,
             summary: input.summary,
             dryRun: input.dryRun,
-            patch: input.patch,
+            patch: {
+              ...input.patch,
+              ...(restoredConfig !== undefined ? { config: restoredConfig } : {}),
+            },
           }),
         )
       },

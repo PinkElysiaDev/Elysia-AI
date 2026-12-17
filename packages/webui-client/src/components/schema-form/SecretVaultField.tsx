@@ -33,10 +33,67 @@ function buildSecretReference(key: string): string {
   return `\${secret:${key}}`
 }
 
-function extractBoundSecretKey(value: unknown): string | null {
-  if (typeof value !== 'string') return null
-  const match = SECRET_REF_PATTERN.exec(value.trim())
-  return match?.[1] ?? null
+interface ParsedSecretFieldState {
+  readonly boundVaultKey: string | null
+  readonly boundEnvKey: string | null
+  readonly isMaskedPlaintext: boolean
+  readonly isRawUnmaskedString: boolean
+}
+
+function parseSecretFieldState(value: unknown): ParsedSecretFieldState {
+  if (value !== null && typeof value === 'object' && !Array.isArray(value)) {
+    const record = value as Readonly<Record<string, unknown>>
+    if (record.masked === true) {
+      if (record.source === 'secret' && typeof record.ref === 'string') {
+        return {
+          boundVaultKey: record.ref,
+          boundEnvKey: null,
+          isMaskedPlaintext: false,
+          isRawUnmaskedString: false,
+        }
+      }
+      if (record.source === 'env' && typeof record.ref === 'string') {
+        return {
+          boundVaultKey: null,
+          boundEnvKey: record.ref,
+          isMaskedPlaintext: false,
+          isRawUnmaskedString: false,
+        }
+      }
+      return {
+        boundVaultKey: null,
+        boundEnvKey: null,
+        isMaskedPlaintext: true,
+        isRawUnmaskedString: false,
+      }
+    }
+  }
+  if (typeof value === 'string') {
+    const trimmed = value.trim()
+    const match = SECRET_REF_PATTERN.exec(trimmed)
+    if (match?.[1]) {
+      return {
+        boundVaultKey: match[1],
+        boundEnvKey: null,
+        isMaskedPlaintext: false,
+        isRawUnmaskedString: false,
+      }
+    }
+    if (trimmed.length > 0) {
+      return {
+        boundVaultKey: null,
+        boundEnvKey: null,
+        isMaskedPlaintext: trimmed === '***',
+        isRawUnmaskedString: trimmed !== '***',
+      }
+    }
+  }
+  return {
+    boundVaultKey: null,
+    boundEnvKey: null,
+    isMaskedPlaintext: false,
+    isRawUnmaskedString: false,
+  }
 }
 
 function suggestVaultKeyName(hint: string | undefined, seed: string | undefined): string {
@@ -60,9 +117,13 @@ export function SecretVaultField(props: SecretVaultFieldProps): JSX.Element {
   const keyInputId = useId()
   const secretInputId = useId()
 
-  const boundKey = useMemo(() => extractBoundSecretKey(props.value), [props.value])
-  const hasRawNonRefValue =
-    typeof props.value === 'string' && props.value.trim().length > 0 && boundKey === null
+  const fieldState = useMemo(() => parseSecretFieldState(props.value), [props.value])
+  const boundKey = fieldState.boundVaultKey
+  const hasAnyValue =
+    boundKey !== null ||
+    fieldState.boundEnvKey !== null ||
+    fieldState.isMaskedPlaintext ||
+    fieldState.isRawUnmaskedString
 
   const [availableKeys, setAvailableKeys] = useState<readonly string[]>([])
   const [isLoadingKeys, setIsLoadingKeys] = useState(false)
@@ -151,10 +212,20 @@ export function SecretVaultField(props: SecretVaultFieldProps): JSX.Element {
               <span className="font-sans text-[11px]">（密钥库未录入）</span>
             ) : null}
           </span>
-        ) : hasRawNonRefValue ? (
+        ) : fieldState.boundEnvKey !== null ? (
+          <span className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs rounded border border-[var(--studio-info-border)] bg-[var(--studio-info-soft)] text-[var(--studio-info)] studio-mono">
+            <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
+            <span>{`\${env:${fieldState.boundEnvKey}}`}</span>
+          </span>
+        ) : fieldState.isMaskedPlaintext ? (
+          <span className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs rounded border border-[var(--studio-ok-border)] bg-[var(--studio-ok-soft)] text-[var(--studio-ok)]">
+            <Lock className="w-3.5 h-3.5 shrink-0" />
+            <span>已配置内联密钥（已掩码保护）</span>
+          </span>
+        ) : fieldState.isRawUnmaskedString ? (
           <span className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs rounded border border-[var(--studio-warn-border)] bg-[var(--studio-warn-soft)] text-[var(--studio-warn)]">
             <Lock className="w-3.5 h-3.5 shrink-0" />
-            <span>当前为内联/掩码值，建议改为密钥库引用</span>
+            <span>当前为明文值，建议改为密钥库引用</span>
           </span>
         ) : (
           <span className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs rounded border border-[var(--studio-hairline)] bg-[var(--studio-surface-subtle)] text-[var(--studio-ink-muted)]">
@@ -195,7 +266,7 @@ export function SecretVaultField(props: SecretVaultFieldProps): JSX.Element {
           </button>
         ) : null}
 
-        {!props.isDisabled && !props.isRequired && (boundKey !== null || hasRawNonRefValue) ? (
+        {!props.isDisabled && !props.isRequired && hasAnyValue ? (
           <button
             type="button"
             onClick={() => props.onChange(undefined)}
