@@ -1,29 +1,17 @@
-import type { ConfigEntry } from '../config/types.ts'
+import type { z } from 'zod'
+import type { ConfigEntry, ConfigValidationIssue } from '../config/types.ts'
 import type { Context, PageQuery, PageResult } from '../cordis-facade.ts'
 import type { FiberStatus } from '../fiber-status.ts'
+import type { InstalledPluginRecord, PluginBootStage } from './manifest.ts'
+import type { ProjectedConfigSchema } from './ui-meta.ts'
 
-/** Official plugin category taxonomy declared in `package.json#elysia.kind`. */
-export const PluginKind = {
-  ADAPTER: 'adapter',
-  PROVIDER: 'provider',
-  TOOL: 'tool',
-  EXTENSION: 'extension',
-  SERVICE: 'service',
-} as const
-
-/** Union of all valid {@link PluginKind} string values. */
-export type PluginKind = (typeof PluginKind)[keyof typeof PluginKind]
-
-/** Declarative manifest metadata published in a plugin package's `package.json#elysia`. */
-export interface ElysiaPluginManifest {
-  readonly name: string
-  readonly kind: PluginKind
-  readonly version: string
-  readonly displayName?: string
-  readonly description?: string
-  readonly inject?: readonly string[]
-  readonly permissions?: readonly string[]
-}
+export {
+  type ElysiaPluginManifest,
+  type InstalledPluginRecord,
+  type PluginBootStage,
+  type PluginCategory,
+  PluginKind,
+} from './manifest.ts'
 
 /** Structured error or missing-dependency diagnostic attached to a managed entry slot. */
 export interface EntryDiagnostic {
@@ -132,4 +120,30 @@ export interface LoaderService {
    * fibers in reverse mount order under the reconcile serial mutex (idempotent).
    */
   disposeAllEntries(): Promise<void>
+  /** Scan all locally installed Elysia plugins without executing plugin code. */
+  scanInstalledPlugins(): Promise<readonly InstalledPluginRecord[]>
+  /** Resolve a single installed plugin's code-free metadata record (supports shorthand). */
+  getInstalledPlugin(pluginSpecifier: string): Promise<InstalledPluginRecord | null>
+  /** Lazily inspect and project a plugin's Zod v4 `Config` schema for visual form rendering. */
+  inspectPluginSchema(pluginSpecifier: string): Promise<ProjectedConfigSchema | null>
+  /** Validate a candidate plugin `config` object against the target plugin's Zod schema. */
+  validateEntryConfig(
+    pluginSpecifier: string,
+    config: Readonly<Record<string, unknown>>,
+    pointerPrefix?: string,
+  ): Promise<readonly ConfigValidationIssue[]>
+  /** Return the loaded Zod `Config` schema for an active entry ID, if available. */
+  getEntryConfigSchema(id: string): z.ZodType | undefined
+  /** Resolve the {@link PluginBootStage} (`control-plane` | `database` | `business`) for an entry. */
+  resolveEntryBootStage(entry: ConfigEntry): Promise<PluginBootStage>
+  /** Reconcile only entries belonging to the target boot stage without affecting other stages. */
+  reconcileStage(
+    entries: readonly ConfigEntry[],
+    stage: PluginBootStage,
+    options?: ReconcileEntriesOptions,
+  ): Promise<ReconcileDiffSummary>
+  /** Dispose all entries belonging to a specific boot stage in reverse mount order. */
+  disposeEntriesByStage(stage: PluginBootStage): Promise<void>
+  /** Return `true` when the entry corresponds to a protected core system plugin. */
+  isEntryProtected(id: string): Promise<boolean>
 }

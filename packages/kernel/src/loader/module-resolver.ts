@@ -3,6 +3,7 @@ import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 import type { KernelPlugin } from '../cordis-facade.ts'
 import { ElysiaError, ErrorDomain, KernelErrorCode } from '../errors.ts'
+import { expandPluginShorthandCandidates } from './manifest.ts'
 
 const RELATIVE_DOT_SLASH = './'
 const RELATIVE_PARENT_SLASH = '../'
@@ -31,6 +32,8 @@ export type DynamicModuleImporter = (moduleSpecifier: string) => Promise<Record<
 export interface LoadPluginModuleOptions {
   /** Workspace or deployment root directory bounding local file resolution. */
   readonly rootDir: string
+  /** Optional fallback anchor directories (e.g. CLI bundled system plugins). */
+  readonly extraSearchDirs?: readonly string[]
   /** Optional dev-only query-busting version appended as `?elysia_hmr=<version>`. */
   readonly cacheBustVersion?: number
   /** Optional custom importer replacing native `import()` in tests. */
@@ -219,21 +222,34 @@ function tryResolveViaImportMeta(specifier: string): string | null {
   }
 }
 
-function resolveBarePackageToFileUrl(specifier: string, rootDir: string): string {
-  const anchorManifestPath = path.join(path.resolve(rootDir), PACKAGE_MANIFEST_FILENAME)
-  try {
-    const packageResolver = createRequire(anchorManifestPath)
-    return pathToFileURL(packageResolver.resolve(specifier)).href
-  } catch (createRequireError: unknown) {
-    const fallbackUrl = tryResolveViaImportMeta(specifier)
+function resolveBarePackageToFileUrl(
+  specifier: string,
+  rootDir: string,
+  extraSearchDirs: readonly string[] = [],
+): string {
+  const candidates = expandPluginShorthandCandidates(specifier)
+  const anchorDirs = [path.resolve(rootDir), ...extraSearchDirs.map((dir) => path.resolve(dir))]
+  let lastError: unknown = null
+
+  for (const candidate of candidates) {
+    for (const anchorDir of anchorDirs) {
+      const anchorManifestPath = path.join(anchorDir, PACKAGE_MANIFEST_FILENAME)
+      try {
+        const packageResolver = createRequire(anchorManifestPath)
+        return pathToFileURL(packageResolver.resolve(candidate)).href
+      } catch (error: unknown) {
+        lastError = error
+      }
+    }
+    const fallbackUrl = tryResolveViaImportMeta(candidate)
     if (fallbackUrl !== null) return fallbackUrl
-    const detail =
-      createRequireError instanceof Error ? createRequireError.message : String(createRequireError)
-    throw createModuleResolutionError(
-      specifier,
-      `Failed to resolve bare package specifier "${specifier}" from "${rootDir}": ${detail}`,
-    )
   }
+
+  const detail = lastError instanceof Error ? lastError.message : String(lastError ?? 'not found')
+  throw createModuleResolutionError(
+    specifier,
+    `Failed to resolve bare package specifier "${specifier}" from "${rootDir}": ${detail}`,
+  )
 }
 
 function appendCacheBustQuery(moduleUrl: string, cacheBustVersion: number): string {
@@ -263,7 +279,7 @@ export async function loadPluginModule(
     isBarePackageSpecifier(baseModuleUrl) &&
     (options.cacheBustVersion !== undefined || options.importer === undefined)
   const resolvedUrl = shouldResolveBarePackage
-    ? resolveBarePackageToFileUrl(baseModuleUrl, options.rootDir)
+    ? resolveBarePackageToFileUrl(baseModuleUrl, options.rootDir, options.extraSearchDirs)
     : baseModuleUrl
   const importTarget =
     options.cacheBustVersion !== undefined

@@ -307,6 +307,31 @@ export {
   type EntryUpdatePlanItem,
 } from './loader/diff.ts'
 export {
+  type LocalPluginScanOptions,
+  readInstalledPluginRecord,
+  scanInstalledPlugins,
+} from './loader/local-scanner.ts'
+export {
+  COMMUNITY_PLUGIN_PACKAGE_PREFIX,
+  type ElysiaPluginManifest,
+  type ElysiaPluginServicesManifest,
+  type ElysiaPluginUiManifest,
+  expandPluginShorthandCandidates,
+  type InstalledPluginRecord,
+  isElysiaPluginPackageName,
+  isOfficialPluginPackageName,
+  isProtectedPluginPackage,
+  OFFICIAL_PLUGIN_PACKAGE_PREFIX,
+  PluginBootStage,
+  PluginCategory,
+  PluginKind,
+  type PluginNavPageManifest,
+  PluginUiMode,
+  PluginUiSandbox,
+  PROTECTED_CORE_PLUGIN_PACKAGES,
+  parseElysiaPluginManifest,
+} from './loader/manifest.ts'
+export {
   type DynamicModuleImporter,
   isPathInsideRoot,
   type LoadPluginModuleOptions,
@@ -315,6 +340,10 @@ export {
   type ResolvedPluginModule,
   resolvePluginModuleUrl,
 } from './loader/module-resolver.ts'
+export {
+  projectPluginConfigSchema,
+  validatePluginConfigWithSchema,
+} from './loader/schema-projector.ts'
 export {
   LoaderServiceImpl,
   type LoaderServiceOptions,
@@ -325,19 +354,36 @@ export {
   type PluginStatusAggregatorOptions,
   type TrackedFiberMetadata,
 } from './loader/status-aggregator.ts'
-export {
-  type ElysiaPluginManifest,
-  type EntryDiagnostic,
-  type EntryListQuery,
-  type EntryRuntimeRecord,
-  type FilterScopeProvider,
-  type LoaderService,
-  PluginKind,
-  type PluginStatusChangedEvent,
-  type PluginStatusChangeItem,
-  type ReconcileDiffSummary,
-  type ReconcileEntriesOptions,
+export type {
+  EntryDiagnostic,
+  EntryListQuery,
+  EntryRuntimeRecord,
+  FilterScopeProvider,
+  LoaderService,
+  PluginStatusChangedEvent,
+  PluginStatusChangeItem,
+  ReconcileDiffSummary,
+  ReconcileEntriesOptions,
 } from './loader/types.ts'
+export {
+  type ElysiaFieldUiMeta,
+  type ElysiaRootUiMeta,
+  evaluateUiCondition,
+  type ProjectedConfigSchema,
+  readUiFieldValue,
+  type UiConditionExpr,
+  UiFieldBadge,
+  UiFieldSpan,
+  type UiFormAction,
+  UiFormActionSchema,
+  type UiGroupSpec,
+  UiGroupSpecSchema,
+  type UiOptionsSource,
+  UiOptionsSourceSchema,
+  type UiPresetSpec,
+  UiPresetSpecSchema,
+  UiWidgetKind,
+} from './loader/ui-meta.ts'
 export {
   type CompiledWhenExpression,
   compileWhenExpression,
