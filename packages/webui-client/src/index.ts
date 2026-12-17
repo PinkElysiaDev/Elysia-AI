@@ -30,6 +30,42 @@ export {
 } from './components/McpAppSandbox.tsx'
 
 export {
+  PluginCustomNavPageHost,
+  type PluginCustomNavPageHostProps,
+  PluginUiHost,
+  type PluginUiHostProps,
+} from './components/PluginUiHost.tsx'
+export {
+  DynamicComboboxField,
+  type DynamicComboboxFieldProps,
+  SchemaForm,
+  type SchemaFormNotifyFn,
+  type SchemaFormProps,
+  SecretVaultField,
+  type SecretVaultFieldProps,
+} from './components/schema-form/index.ts'
+export {
+  buildPluginUiAssetUrl,
+  ELYSIA_STUDIO_SDK_VERSION,
+  type ElysiaStudioBrowserSdk,
+  installElysiaStudioSdk,
+  isSafePluginUiAssetUrl,
+  type LoadedPluginUiModule,
+  loadPluginUiModule,
+  type PluginCustomConfigProps,
+  type PluginCustomDomMountFn,
+  type PluginCustomNavPageProps,
+  type PluginUiModuleImporter,
+} from './lib/plugin-ui-loader.ts'
+export {
+  applyPresetValues,
+  evaluateUiCondition,
+  getNestedPathValue,
+  readUiFieldValue,
+  setNestedPathValue,
+} from './lib/ui-condition.ts'
+
+export {
   assertCompatibleSlotSdkVersion,
   buildDeterministicSlotId,
   createSlotRegistry,

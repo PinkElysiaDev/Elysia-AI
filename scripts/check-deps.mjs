@@ -60,8 +60,12 @@ const EXCLUDED_DIRS = new Set(['node_modules', 'dist', 'coverage', '.git'])
 const SOURCE_EXTENSIONS = new Set(['.ts', '.tsx', '.mts', '.js', '.mjs'])
 const TYPESCRIPT_EXTENSIONS = new Set(['.ts', '.tsx', '.mts'])
 
-const DYNAMIC_IMPORT_WHITELIST = new Set(['packages/kernel/src/loader/module-resolver.ts'])
-const DYNAMIC_IMPORT_WHITELIST_LABEL = 'packages/kernel/src/loader/module-resolver.ts'
+const DYNAMIC_IMPORT_WHITELIST = new Set([
+  'packages/kernel/src/loader/module-resolver.ts',
+  'packages/webui-client/src/lib/plugin-ui-loader.ts',
+])
+const DYNAMIC_IMPORT_WHITELIST_LABEL =
+  'packages/kernel/src/loader/module-resolver.ts, packages/webui-client/src/lib/plugin-ui-loader.ts'
 const DYNAMIC_TABLE_WRITE_WHITELIST_PREFIX = 'packages/database/src/migrations/'
 
 const DEV_DEPENDENCIES_FIELD = 'devDependencies'
