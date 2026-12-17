@@ -350,7 +350,10 @@ describe('elysia doctor Offline & Online Diagnostics', () => {
     const rawConfig = await fs.readFile(workspace.configPath, 'utf8')
     await fs.writeFile(
       workspace.configPath,
-      rawConfig.replace('"webui": {\n    "enabled": true', '"webui": {\n    "enabled": false'),
+      rawConfig.replace(
+        '"id": "webui",\n      "plugin": "@elysia-ai/plugin-webui",\n      "enabled": true',
+        '"id": "webui",\n      "plugin": "@elysia-ai/plugin-webui",\n      "enabled": false',
+      ),
       'utf8',
     )
 

@@ -1,0 +1,60 @@
+{
+  "name": "@elysia-ai/plugin-webui",
+  "version": "0.1.0",
+  "description": "Elysia-AI built-in WebUI control plane system plugin",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "engines": {
+    "node": ">=24.9.0"
+  },
+  "scripts": {
+    "build": "tsdown src/index.ts --dts --format esm --clean",
+    "typecheck": "tsc --noEmit"
+  },
+  "tsdown": {
+    "fixedExtension": false
+  },
+  "elysia": {
+    "manifestVersion": 1,
+    "kind": "system",
+    "category": "system",
+    "displayName": "WebUI 控制平面",
+    "description": "常驻 HTTP/WS 控制平面、插件中心、实时日志流、可视化配置与审批工作台（零数据库硬依赖）",
+    "icon": "layout-dashboard",
+    "bootStage": "control-plane",
+    "protected": true,
+    "reusable": false,
+    "minEngineVersion": ">=0.1.0",
+    "services": {
+      "provide": [
+        "webui"
+      ],
+      "inject": [
+        "config"
+      ],
+      "optional": [
+        "loader",
+        "db",
+        "runtime",
+        "agent",
+        "filters",
+        "permissions",
+        "identity"
+      ]
+    }
+  },
+  "dependencies": {
+    "@elysia-ai/kernel": "file:../../packages/kernel",
+    "@elysia-ai/webui": "file:../../packages/webui"
+  },
+  "license": "Apache-2.0"
+}

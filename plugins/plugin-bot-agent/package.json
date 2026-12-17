@@ -1,0 +1,60 @@
+{
+  "name": "@elysia-ai/plugin-bot-agent",
+  "version": "0.1.0",
+  "description": "Elysia-AI built-in Bot-Agent chat fusion and cross-channel approval relay system plugin",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "engines": {
+    "node": ">=24.9.0"
+  },
+  "scripts": {
+    "build": "tsdown src/index.ts --dts --format esm --clean",
+    "typecheck": "tsc --noEmit"
+  },
+  "tsdown": {
+    "fixedExtension": false
+  },
+  "elysia": {
+    "manifestVersion": 1,
+    "kind": "system",
+    "category": "agent",
+    "displayName": "Bot-Agent 聊天融合层",
+    "description": "群聊/私聊唤醒触发策略、环境上下文缓冲、突发消息合并、流式回复限流与跨渠道管理员审批中继",
+    "icon": "messages-square",
+    "bootStage": "business",
+    "protected": false,
+    "reusable": false,
+    "minEngineVersion": ">=0.1.0",
+    "services": {
+      "provide": [
+        "fusion"
+      ],
+      "inject": [
+        "config",
+        "runtime",
+        "agent"
+      ],
+      "optional": [
+        "identity",
+        "protocol",
+        "permissions"
+      ]
+    }
+  },
+  "dependencies": {
+    "@elysia-ai/bot-agent": "file:../../packages/bot-agent",
+    "@elysia-ai/kernel": "file:../../packages/kernel",
+    "@elysia-ai/protocol": "file:../../packages/protocol",
+    "@elysia-ai/runtime": "file:../../packages/runtime"
+  },
+  "license": "Apache-2.0"
+}

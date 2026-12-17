@@ -509,11 +509,18 @@ describe('M1 Worker Bootstrap, Comment-Preserving Patch Audit & Node 24 Direct R
       const health = await initialDb?.healthCheck()
       expect(health?.isHealthy).toBe(true)
 
+      const runtimeIndex = runtime.config
+        .getSnapshot()
+        .data.entries.findIndex((entry) => entry.id === 'runtime')
+      const databaseIndex = runtime.config
+        .getSnapshot()
+        .data.entries.findIndex((entry) => entry.id === 'database')
+
       await runtime.config.patch({
         expectedRev: runtime.config.getSnapshot().rev,
         actor: 'cli:test',
         summary: 'update default prefixes',
-        edits: [{ path: ['runtime', 'prefixes'], value: ['/', '!'] }],
+        edits: [{ path: ['entries', runtimeIndex, 'config', 'prefixes'], value: ['/', '!'] }],
       })
       await runtime.db?.flushAuditWrites()
 
@@ -533,7 +540,12 @@ describe('M1 Worker Bootstrap, Comment-Preserving Patch Audit & Node 24 Direct R
         expectedRev: runtime.config.getSnapshot().rev,
         actor: 'cli:test',
         summary: 'switch sqlite file via L1',
-        edits: [{ path: ['database', 'url'], value: 'file:./data/elysia-v2.db' }],
+        edits: [
+          {
+            path: ['entries', databaseIndex, 'config', 'url'],
+            value: 'file:./data/elysia-v2.db',
+          },
+        ],
       })
       expect(runtime.db).toBeDefined()
       expect(runtime.db).not.toBe(initialDb)
@@ -774,11 +786,19 @@ describe('M1 Worker Bootstrap, Comment-Preserving Patch Audit & Node 24 Direct R
       expect(session?.modelId).toBe(CUSTOM_AGENT_MODEL)
 
       // L0 hot-read patch of agent.defaultModel must still take effect live on AgentService.
+      const agentIndex = runtime.config
+        .getSnapshot()
+        .data.entries.findIndex((entry) => entry.id === 'agent')
       await runtime.config.patch({
         expectedRev: runtime.config.getSnapshot().rev,
         actor: 'cli:test',
         summary: 'hot-update defaultModel',
-        edits: [{ path: ['agent', 'defaultModel'], value: 'anthropic/claude-haiku-4-5' }],
+        edits: [
+          {
+            path: ['entries', agentIndex, 'config', 'defaultModel'],
+            value: 'anthropic/claude-haiku-4-5',
+          },
+        ],
       })
       const hotReloadedSession = await runtime.agent?.createSession({
         conversationKey: 'ch:onebot:bot-prod:group-hot',

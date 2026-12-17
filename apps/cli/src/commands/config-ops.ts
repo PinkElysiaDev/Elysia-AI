@@ -3,6 +3,9 @@ import path from 'node:path'
 import {
   applyJsoncEdits,
   atomicWriteFile,
+  buildV1ToV2MigrationActions,
+  CONFIG_SCHEMA_VERSION_CURRENT,
+  CONFIG_SCHEMA_VERSION_V1,
   type ConfigDiffResult,
   computeConfigDiff,
   createConfigBackup,
@@ -29,7 +32,7 @@ import {
 import { DEFAULT_CONFIG_FILENAME } from './init.ts'
 
 /** Current supported `schemaVersion` for `elysia.config.json`. */
-export const CURRENT_CONFIG_SCHEMA_VERSION = 1
+export const CURRENT_CONFIG_SCHEMA_VERSION = CONFIG_SCHEMA_VERSION_CURRENT
 
 /** Canonical status vocabulary returned by {@link runConfigMigrateCommand}. */
 export const ConfigMigrateStatus = {
@@ -771,16 +774,11 @@ function planSchemaVersionMigration(rawObject: Readonly<Record<string, unknown>>
   if (rawVersion === CURRENT_CONFIG_SCHEMA_VERSION) {
     return { kind: 'up-to-date', detectedVersion: CURRENT_CONFIG_SCHEMA_VERSION }
   }
-  if (rawVersion === undefined) {
+  if (rawVersion === undefined || rawVersion === CONFIG_SCHEMA_VERSION_V1) {
     return {
       kind: 'migrate',
-      detectedVersion: null,
-      actions: Object.freeze([
-        {
-          description: `补齐缺省顶层字段 "schemaVersion": ${String(CURRENT_CONFIG_SCHEMA_VERSION)}`,
-          edit: { path: ['schemaVersion'], value: CURRENT_CONFIG_SCHEMA_VERSION },
-        },
-      ]),
+      detectedVersion: rawVersion === CONFIG_SCHEMA_VERSION_V1 ? CONFIG_SCHEMA_VERSION_V1 : null,
+      actions: buildV1ToV2MigrationActions(rawObject),
     }
   }
   if (

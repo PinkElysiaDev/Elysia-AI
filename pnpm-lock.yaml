@@ -31,6 +31,21 @@ importers:
       '@elysia-ai/kernel':
         specifier: workspace:*
         version: link:packages/kernel
+      '@elysia-ai/plugin-agent':
+        specifier: workspace:*
+        version: link:plugins/plugin-agent
+      '@elysia-ai/plugin-bot-agent':
+        specifier: workspace:*
+        version: link:plugins/plugin-bot-agent
+      '@elysia-ai/plugin-database':
+        specifier: workspace:*
+        version: link:plugins/plugin-database
+      '@elysia-ai/plugin-runtime':
+        specifier: workspace:*
+        version: link:plugins/plugin-runtime
+      '@elysia-ai/plugin-webui':
+        specifier: workspace:*
+        version: link:plugins/plugin-webui
       '@elysia-ai/protocol':
         specifier: workspace:*
         version: link:packages/protocol
@@ -85,6 +100,21 @@ importers:
       '@elysia-ai/kernel':
         specifier: file:../../packages/kernel
         version: link:../../packages/kernel
+      '@elysia-ai/plugin-agent':
+        specifier: file:../../plugins/plugin-agent
+        version: link:../../plugins/plugin-agent
+      '@elysia-ai/plugin-bot-agent':
+        specifier: file:../../plugins/plugin-bot-agent
+        version: link:../../plugins/plugin-bot-agent
+      '@elysia-ai/plugin-database':
+        specifier: file:../../plugins/plugin-database
+        version: link:../../plugins/plugin-database
+      '@elysia-ai/plugin-runtime':
+        specifier: file:../../plugins/plugin-runtime
+        version: link:../../plugins/plugin-runtime
+      '@elysia-ai/plugin-webui':
+        specifier: file:../../plugins/plugin-webui
+        version: link:../../plugins/plugin-webui
       '@elysia-ai/protocol':
         specifier: file:../../packages/protocol
         version: link:../../packages/protocol
@@ -300,6 +330,60 @@ importers:
       vite:
         specifier: ^7.3.8
         version: 7.3.8(@types/node@24.19.4)(jiti@2.7.0)(lightningcss@1.33.0)
+
+  plugins/plugin-agent:
+    dependencies:
+      '@elysia-ai/agent':
+        specifier: file:../../packages/agent
+        version: link:../../packages/agent
+      '@elysia-ai/kernel':
+        specifier: file:../../packages/kernel
+        version: link:../../packages/kernel
+
+  plugins/plugin-bot-agent:
+    dependencies:
+      '@elysia-ai/bot-agent':
+        specifier: file:../../packages/bot-agent
+        version: link:../../packages/bot-agent
+      '@elysia-ai/kernel':
+        specifier: file:../../packages/kernel
+        version: link:../../packages/kernel
+      '@elysia-ai/protocol':
+        specifier: file:../../packages/protocol
+        version: link:../../packages/protocol
+      '@elysia-ai/runtime':
+        specifier: file:../../packages/runtime
+        version: link:../../packages/runtime
+
+  plugins/plugin-database:
+    dependencies:
+      '@elysia-ai/database':
+        specifier: file:../../packages/database
+        version: link:../../packages/database
+      '@elysia-ai/kernel':
+        specifier: file:../../packages/kernel
+        version: link:../../packages/kernel
+
+  plugins/plugin-runtime:
+    dependencies:
+      '@elysia-ai/kernel':
+        specifier: file:../../packages/kernel
+        version: link:../../packages/kernel
+      '@elysia-ai/protocol':
+        specifier: file:../../packages/protocol
+        version: link:../../packages/protocol
+      '@elysia-ai/runtime':
+        specifier: file:../../packages/runtime
+        version: link:../../packages/runtime
+
+  plugins/plugin-webui:
+    dependencies:
+      '@elysia-ai/kernel':
+        specifier: file:../../packages/kernel
+        version: link:../../packages/kernel
+      '@elysia-ai/webui':
+        specifier: file:../../packages/webui
+        version: link:../../packages/webui
 
 packages:
 

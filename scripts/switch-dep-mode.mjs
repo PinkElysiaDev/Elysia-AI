@@ -92,6 +92,11 @@ export const PACKAGE_LOCATIONS = new Map([
   ['@elysia-ai/webui', { repo: CORE_REPO_DIR, relDir: 'packages/webui' }],
   ['@elysia-ai/webui-client', { repo: CORE_REPO_DIR, relDir: 'packages/webui-client' }],
   ['@elysia-ai/test-utils', { repo: CORE_REPO_DIR, relDir: 'packages/_test-utils' }],
+  ['@elysia-ai/plugin-webui', { repo: CORE_REPO_DIR, relDir: 'plugins/plugin-webui' }],
+  ['@elysia-ai/plugin-database', { repo: CORE_REPO_DIR, relDir: 'plugins/plugin-database' }],
+  ['@elysia-ai/plugin-runtime', { repo: CORE_REPO_DIR, relDir: 'plugins/plugin-runtime' }],
+  ['@elysia-ai/plugin-agent', { repo: CORE_REPO_DIR, relDir: 'plugins/plugin-agent' }],
+  ['@elysia-ai/plugin-bot-agent', { repo: CORE_REPO_DIR, relDir: 'plugins/plugin-bot-agent' }],
   ['@elysia-ai/cli', { repo: CORE_REPO_DIR, relDir: 'apps/cli' }],
   // Official General Plugins (Elysia-Plugins)
   ['@elysia-ai/plugin-memory', { repo: PLUGINS_REPO_DIR, relDir: 'plugins/plugin-memory' }],

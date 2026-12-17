@@ -41,74 +41,85 @@ const DEFAULT_CONFIG_JSONC_TEMPLATE = `{
   // 1. JSON Schema 指针：支持编辑器自动补全与实时校验
   "$schema": "./node_modules/@elysia-ai/kernel/schemas/elysia.config.schema.json",
 
-  // 2. 配置结构主版本号（用于跨大版本自动迁移）
-  "schemaVersion": 1,
+  // 2. 配置结构主版本号（v2：全基础能力插件化，所有核心与扩展能力统一声明在 entries[]）
+  "schemaVersion": 2,
 
-  // 3. 运行时全局配置（绝大多数为 L0 热读生效）
-  "runtime": {
-    "prefixes": ["/", "."],
-    "nicknames": ["爱莉希雅", "爱莉", "Elysia"],
-    "defaultLocale": "zh-CN",
-    "selfMessagePolicy": "observe-only",
-    // 生产环境强制禁止明文密钥，敏感字段统一引用 \${secret:*} 或 \${env:*}
-    "strictSecrets": true,
-    "permissionLevels": [
-      { "id": "blocked", "label": "已封禁", "rank": 0 },
-      { "id": "member", "label": "普通成员", "rank": 10, "tierAlias": "member" },
-      { "id": "admin", "label": "管理员", "rank": 100, "tierAlias": "admin" }
-    ],
-    "defaultChannelRouting": {
-      "mode": "shared",
-      "fallback": "claim",
-      "allowMentionOverride": true,
-      "failoverGraceMs": 30000
-    },
-    "log": {
-      "level": "info",
-      "ringBufferSize": 1000,
-      "file": {
-        "enabled": true
+  // 3. L0 内核级极简参数（插件装载前即生效）
+  "strictSecrets": true,
+  "log": {
+    "level": "info",
+    "ringBufferSize": 1000,
+    "file": {
+      "enabled": true
+    }
+  },
+  "shutdown": {
+    "drainTimeoutMs": 8000,
+    "hardTimeoutMs": 15000
+  },
+
+  // 4. 全插件声明条目列表（含 WebUI、数据库、运行时、Agent 与各类扩展插件；可在 WebUI 插件中心可视化配置）
+  "entries": [
+    {
+      "id": "webui",
+      "plugin": "@elysia-ai/plugin-webui",
+      "enabled": true,
+      "required": true,
+      "config": {
+        "host": "127.0.0.1",
+        "port": 5140,
+        "auth": {
+          "mode": "both",
+          "adminToken": "\${secret:webui.admin_token}"
+        }
       }
     },
-    "shutdown": {
-      "drainTimeoutMs": 8000,
-      "hardTimeoutMs": 15000
+    {
+      "id": "database",
+      "plugin": "@elysia-ai/plugin-database",
+      "enabled": true,
+      "required": true,
+      "config": {
+        "dialect": "sqlite",
+        "url": "file:./data/elysia.db",
+        "pool": {
+          "max": 10
+        }
+      }
+    },
+    {
+      "id": "runtime",
+      "plugin": "@elysia-ai/plugin-runtime",
+      "enabled": true,
+      "required": true,
+      "config": {
+        "prefixes": ["/", "."],
+        "nicknames": ["爱莉希雅", "爱莉", "Elysia"],
+        "defaultLocale": "zh-CN",
+        "selfMessagePolicy": "observe-only"
+      }
+    },
+    {
+      "id": "agent",
+      "plugin": "@elysia-ai/plugin-agent",
+      "enabled": true,
+      "config": {
+        "defaultModel": "anthropic/claude-sonnet-4-5",
+        "maxStepsPerTurn": 24,
+        "maxConcurrentTurns": 8,
+        "defaultTemperature": 0.7,
+        "toolsSecurity": {
+          "approvalTimeoutMs": 300000
+        }
+      }
+    },
+    {
+      "id": "bot-agent",
+      "plugin": "@elysia-ai/plugin-bot-agent",
+      "enabled": true,
+      "config": {}
     }
-  },
-
-  // 4. 数据库配置（同方言修改 url/pool 触发 L1 子树热更；跨方言切换触发 L2 受控重启）
-  "database": {
-    "dialect": "sqlite",
-    "url": "file:./data/elysia.db",
-    "pool": {
-      "max": 10
-    }
-  },
-
-  // 5. 常驻控制平面 WebUI 配置（零数据库硬依赖，改 host/port 触发 L2 重启）
-  "webui": {
-    "enabled": true,
-    "host": "127.0.0.1",
-    "port": 5140,
-    "auth": {
-      "mode": "token",
-      "adminToken": "\${secret:webui.admin_token}"
-    }
-  },
-
-  // 6. Agent 内核全局默认参数（多数为 L0 热读生效）
-  "agent": {
-    "defaultModel": "anthropic/claude-sonnet-4-5",
-    "maxStepsPerTurn": 24,
-    "maxConcurrentTurns": 8,
-    "defaultTemperature": 0.7,
-    "toolsSecurity": {
-      "approvalTimeoutMs": 300000
-    }
-  },
-
-  // 7. 声明式插件 / 适配器 / 模型提供方条目列表（按稳定 id 最小化热对账）
-  "entries": []
+  ]
 }
 `
 

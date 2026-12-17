@@ -407,20 +407,20 @@ describe('elysia config rollback [--to <file>] [--list] [--yes]', () => {
 })
 
 describe('elysia config migrate [--dry-run | --apply]', () => {
-  it('reports up-to-date for v1, previews and applies missing schemaVersion preserving comments, and rejects future versions', async () => {
+  it('reports up-to-date for v2, previews and applies v1->v2 migration preserving comments, and rejects future versions', async () => {
     const workspace = await initWorkspace('config-migrate')
 
-    // v1 config -> up-to-date
-    const v1Out = createOutputCapture()
-    const v1Result = await runConfigMigrateCommand({
+    // v2 config (from elysia init) -> up-to-date
+    const v2Out = createOutputCapture()
+    const v2Result = await runConfigMigrateCommand({
       configPath: workspace.configPath,
-      ...v1Out,
+      ...v2Out,
     })
-    expect(v1Result.exitCode).toBe(ExitCode.OK)
-    expect(v1Result.status).toBe(ConfigMigrateStatus.UP_TO_DATE)
-    expect(v1Result.applied).toBe(false)
+    expect(v2Result.exitCode).toBe(ExitCode.OK)
+    expect(v2Result.status).toBe(ConfigMigrateStatus.UP_TO_DATE)
+    expect(v2Result.applied).toBe(false)
 
-    // Missing schemaVersion with JSONC comments -> --dry-run leaves disk untouched, --apply patches preserving comments.
+    // Missing schemaVersion / legacy v1 with JSONC comments -> --dry-run leaves disk untouched, --apply migrates to v2 preserving comments.
     const legacyCommented = `{\n  // Keep my custom deployment comment!\n  "runtime": { "strictSecrets": true },\n  "webui": { "port": 5140 }\n}\n`
     await fs.writeFile(workspace.configPath, legacyCommented, UTF8_ENCODING)
 
@@ -444,10 +444,12 @@ describe('elysia config migrate [--dry-run | --apply]', () => {
     ).toBe(ExitCode.OK)
     const migratedText = await fs.readFile(workspace.configPath, UTF8_ENCODING)
     expect(migratedText).toContain('// Keep my custom deployment comment!')
-    expect(migratedText).toContain('"schemaVersion": 1')
+    expect(migratedText).toContain('"schemaVersion": 2')
+    expect(migratedText).toContain('"@elysia-ai/plugin-webui"')
+    expect(migratedText).toContain('"@elysia-ai/plugin-database"')
 
-    // Future schemaVersion: 2 -> rejected cleanly with upgrade hint.
-    await fs.writeFile(workspace.configPath, '{ "schemaVersion": 2 }\n', UTF8_ENCODING)
+    // Future schemaVersion: 3 -> rejected cleanly with upgrade hint.
+    await fs.writeFile(workspace.configPath, '{ "schemaVersion": 3 }\n', UTF8_ENCODING)
     const futureOut = createOutputCapture()
     const futureResult = await runConfigMigrateCommand({
       configPath: workspace.configPath,
@@ -455,7 +457,7 @@ describe('elysia config migrate [--dry-run | --apply]', () => {
     })
     expect(futureResult.exitCode).toBe(ExitCode.FATAL_STARTUP)
     expect(futureResult.status).toBe(ConfigMigrateStatus.UNSUPPORTED_FUTURE_VERSION)
-    expect(futureOut.stderr.join('\n')).toContain('schemaVersion=2')
+    expect(futureOut.stderr.join('\n')).toContain('schemaVersion=3')
   })
 })
 

@@ -1,23 +1,8 @@
 import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
-import {
-  AgentEventName,
-  type AgentLoopConfig,
-  AgentService,
-  type AgentServiceOptions,
-  createSandboxBackend,
-  LlmService,
-  type LlmServiceOptions,
-  SandboxMode,
-  type SandboxPolicy,
-} from '@elysia-ai/agent'
-import {
-  type AdminApprovalTarget,
-  type AdminApprovalTargetResolver,
-  BotAgentFusionService,
-  type BotAgentFusionServiceOptions,
-} from '@elysia-ai/bot-agent'
+import { AgentEventName, AgentService, LlmService } from '@elysia-ai/agent'
+import { BotAgentFusionService } from '@elysia-ai/bot-agent'
 import { AgentSessionStatus, DatabaseService } from '@elysia-ai/database'
 import {
   type Awaitable,
@@ -28,24 +13,28 @@ import {
   definePlugin,
   type ElysiaRootConfig,
   type FiberHandle,
+  findSystemEntryInList,
   isPlainRecord,
   type KernelHandle,
   type KernelPlugin,
   type LoaderService,
   type LogDestinationStream,
   type LogLevel,
+  PluginBootStage,
   RootChildGroup,
   type SecretRedactor,
   type ShutdownOptions,
   ShutdownReason,
   type ShutdownReport,
   type StartupStage,
+  SystemPluginPackage,
   shutdownKernel,
   VALUE_REDACTED_MARKER,
 } from '@elysia-ai/kernel'
-import { type ChannelTarget, LoginStatus, ProtocolService } from '@elysia-ai/protocol'
+import { buildAgentServiceOptions, buildLlmServiceOptions } from '@elysia-ai/plugin-agent'
+import { buildFusionServiceOptions } from '@elysia-ai/plugin-bot-agent'
+import { ProtocolService } from '@elysia-ai/protocol'
 import {
-  type AdminIdentityRecord,
   type CommandService,
   CommandServiceImpl,
   type FilterService,
@@ -126,6 +115,8 @@ const BOOTSTRAP_ENTRY_BASENAMES: ReadonlySet<string> = new Set(['bootstrap.ts', 
 const WEBUI_CLIENT_PACKAGE_NAME = '@elysia-ai/webui-client'
 const WEBUI_CLIENT_INDEX_FILENAME = 'index.html'
 const WORKSPACE_WEBUI_CLIENT_DIST_RELATIVE_PATH = '../../../packages/webui-client/dist'
+const LOADER_SERVICE_KEY = 'loader' as const
+const CLI_PACKAGE_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..')
 
 /**
  * Options accepted by {@link startWorkerBootstrap}.
@@ -546,10 +537,9 @@ function createDatabaseCoordinator(
   }
 
   const reload = async (kernel: KernelHandle): Promise<void> => {
-    if (currentDbFiber !== null) {
-      await currentDbFiber.dispose()
-      currentDbFiber = null
-    }
+    if (currentDbFiber === null) return
+    await currentDbFiber.dispose()
+    currentDbFiber = null
     if (!kernel.isShuttingDown()) {
       await mount(kernel)
       await onDatabaseMounted(kernel)
@@ -559,316 +549,11 @@ function createDatabaseCoordinator(
   return { mount, reload }
 }
 
-function parseSandboxMode(raw: unknown): SandboxMode | undefined {
-  if (
-    raw === SandboxMode.OFF ||
-    raw === SandboxMode.READ_ONLY ||
-    raw === SandboxMode.WORKSPACE_WRITE
-  ) {
-    return raw
-  }
-  return undefined
-}
-
-function setDefinedProperty(target: Record<string, unknown>, key: string, value: unknown): void {
-  if (value !== undefined) {
-    target[key] = value
-  }
-}
-
-function buildLlmServiceOptions(snapshot: ElysiaRootConfig): LlmServiceOptions {
-  const options: Record<string, unknown> = {}
-  setDefinedProperty(options, 'defaultMaxRetries', snapshot.agent.llmTransientMaxRetries)
-  return options as LlmServiceOptions
-}
-
-function buildAgentLoopConfig(
-  kernel: KernelHandle,
+function hasSystemPluginEntry(
   snapshot: ElysiaRootConfig,
-): Partial<AgentLoopConfig> {
-  const loopConfig: Record<string, unknown> = {}
-  const readLiveAgent = (): ElysiaRootConfig['agent'] => {
-    const liveConfig = kernel.root.get(CONFIG_SERVICE_KEY, true) as ConfigService | undefined
-    return liveConfig !== undefined ? liveConfig.getSnapshot().data.agent : snapshot.agent
-  }
-
-  // Enumerable getters keep snapshot.agent fields wired while preserving L0_HOT_READ updates.
-  Object.defineProperties(loopConfig, {
-    defaultModel: { enumerable: true, get: () => readLiveAgent().defaultModel },
-    defaultTemperature: { enumerable: true, get: () => readLiveAgent().defaultTemperature },
-    maxStepsPerTurn: { enumerable: true, get: () => readLiveAgent().maxStepsPerTurn },
-    maxConcurrentTurns: { enumerable: true, get: () => readLiveAgent().maxConcurrentTurns },
-    maxAutoContinuations: { enumerable: true, get: () => readLiveAgent().maxAutoContinuations },
-    enableStreamingToolPrefetch: {
-      enumerable: true,
-      get: () => readLiveAgent().enableStreamingToolPrefetch,
-    },
-    maxStopHookRetries: { enumerable: true, get: () => readLiveAgent().maxStopHookRetries },
-    llmRequestTimeoutMs: { enumerable: true, get: () => readLiveAgent().llmRequestTimeoutMs },
-    llmTransientMaxRetries: {
-      enumerable: true,
-      get: () => readLiveAgent().llmTransientMaxRetries,
-    },
-    maxQueuedSessions: { enumerable: true, get: () => readLiveAgent().maxQueuedSessions },
-    maxQueuedTurnsPerSession: {
-      enumerable: true,
-      get: () => readLiveAgent().maxQueuedTurnsPerSession,
-    },
-    shutdownGraceMs: { enumerable: true, get: () => readLiveAgent().shutdownGraceMs },
-    maxReactiveCompactsPerTurn: {
-      enumerable: true,
-      get: () => readLiveAgent().compaction?.maxReactiveCompactsPerTurn,
-    },
-    reactiveCompactMinReclaimRatio: {
-      enumerable: true,
-      get: () => readLiveAgent().compaction?.reactiveCompactMinReclaimRatio,
-    },
-    defaultToolTimeoutMs: {
-      enumerable: true,
-      get: () => readLiveAgent().toolsSecurity?.defaultToolTimeoutMs,
-    },
-    maxParallelToolsPerStep: {
-      enumerable: true,
-      get: () => readLiveAgent().toolsSecurity?.maxParallelToolsPerStep,
-    },
-  })
-  return loopConfig as Partial<AgentLoopConfig>
-}
-
-interface ParsedSandboxConfig {
-  readonly policy: SandboxPolicy
-  readonly envAllowlist?: readonly string[]
-  readonly isStrictKernelIsolationRequired?: boolean
-}
-
-function buildParsedSandboxConfig(
-  mode: SandboxMode,
-  sandbox: NonNullable<NonNullable<ElysiaRootConfig['agent']['toolsSecurity']>['sandbox']>,
-  rootDir: string,
-): ParsedSandboxConfig {
-  const policy: SandboxPolicy = {
-    mode,
-    workspaceRoot: sandbox.workspaceRoot ?? rootDir,
-    ...(sandbox.allowNetwork !== undefined ? { isNetworkAllowed: sandbox.allowNetwork } : {}),
-    ...(sandbox.allowEscalationApproval !== undefined
-      ? { isEscalationApprovalAllowed: sandbox.allowEscalationApproval }
-      : {}),
-    ...(sandbox.deniedPaths !== undefined ? { deniedPaths: sandbox.deniedPaths } : {}),
-  }
-  return {
-    policy,
-    envAllowlist: sandbox.envAllowlist,
-    isStrictKernelIsolationRequired: sandbox.strictKernelIsolation,
-  }
-}
-
-async function resolveAgentSandboxOptions(
-  snapshot: ElysiaRootConfig,
-  rootDir: string,
-): Promise<Pick<AgentServiceOptions, 'sandboxMode' | 'sandboxPolicy' | 'sandboxBackend'>> {
-  const sandbox = snapshot.agent.toolsSecurity?.sandbox
-  if (sandbox === undefined) return {}
-
-  const mode = parseSandboxMode(sandbox.mode)
-  if (mode === undefined || mode === SandboxMode.OFF) {
-    return mode === SandboxMode.OFF ? { sandboxMode: SandboxMode.OFF } : {}
-  }
-
-  const parsed = buildParsedSandboxConfig(mode, sandbox, rootDir)
-  const sandboxBackend = await createSandboxBackend({
-    mode,
-    workspaceRoot: parsed.policy.workspaceRoot,
-    isNetworkAllowed: parsed.policy.isNetworkAllowed,
-    deniedPaths: parsed.policy.deniedPaths,
-    envAllowlist: parsed.envAllowlist,
-    isStrictKernelIsolationRequired: parsed.isStrictKernelIsolationRequired,
-  })
-  return { sandboxMode: mode, sandboxPolicy: parsed.policy, sandboxBackend }
-}
-
-function nonEmptyRecordOrUndefined(
-  record: Record<string, unknown>,
-): Readonly<Record<string, unknown>> | undefined {
-  return Object.keys(record).length > 0 ? record : undefined
-}
-
-function buildSpillSubconfig(
-  agent: ElysiaRootConfig['agent'],
-): Readonly<Record<string, unknown>> | undefined {
-  const mapped: Record<string, unknown> = {}
-  setDefinedProperty(mapped, 'spillThresholdBytes', agent.spillThresholdBytes)
-  setDefinedProperty(mapped, 'spillPreviewChars', agent.spillPreviewChars)
-  return nonEmptyRecordOrUndefined(mapped)
-}
-
-function buildCompactionSubconfig(
-  agent: ElysiaRootConfig['agent'],
-): Readonly<Record<string, unknown>> | undefined {
-  const mapped: Record<string, unknown> = {}
-  if (agent.microcompact !== undefined) {
-    const micro: Record<string, unknown> = {}
-    setDefinedProperty(micro, 'enabled', agent.microcompact.enabled)
-    setDefinedProperty(micro, 'keepRecentToolResults', agent.microcompact.keepRecentToolResults)
-    setDefinedProperty(micro, 'inlineCharLimit', agent.microcompact.inlineCharLimit)
-    setDefinedProperty(mapped, 'microcompact', nonEmptyRecordOrUndefined(micro))
-  }
-  if (agent.compaction !== undefined) {
-    const auto: Record<string, unknown> = {}
-    setDefinedProperty(auto, 'autoCompactRatio', agent.compaction.autoCompactRatio)
-    setDefinedProperty(auto, 'keepTailTurns', agent.compaction.keepTailTurns)
-    setDefinedProperty(auto, 'summaryModelId', agent.compaction.summaryModelId)
-    setDefinedProperty(mapped, 'autoCompact', nonEmptyRecordOrUndefined(auto))
-
-    const reactive: Record<string, unknown> = {}
-    setDefinedProperty(reactive, 'maxAttemptsPerTurn', agent.compaction.maxReactiveCompactsPerTurn)
-    setDefinedProperty(reactive, 'minReclaimRatio', agent.compaction.reactiveCompactMinReclaimRatio)
-    setDefinedProperty(mapped, 'reactiveCompact', nonEmptyRecordOrUndefined(reactive))
-  }
-  return nonEmptyRecordOrUndefined(mapped)
-}
-
-function buildSubagentsSubconfig(
-  agent: ElysiaRootConfig['agent'],
-): Readonly<Record<string, unknown>> | undefined {
-  const raw = agent.subagents
-  if (raw === undefined) return undefined
-  const mapped: Record<string, unknown> = {}
-  setDefinedProperty(mapped, 'isEnabled', raw.enabled)
-  setDefinedProperty(mapped, 'profileRoots', raw.profileRoots)
-  setDefinedProperty(mapped, 'maxConcurrentSubagents', raw.maxConcurrent)
-  setDefinedProperty(mapped, 'maxSubagentDepth', raw.maxDepth)
-  setDefinedProperty(mapped, 'defaultMaxSteps', raw.defaultMaxSteps)
-  return nonEmptyRecordOrUndefined(mapped)
-}
-
-async function buildAgentServiceOptions(
-  kernel: KernelHandle,
-  snapshot: ElysiaRootConfig,
-  rootDir: string,
-): Promise<AgentServiceOptions> {
-  const toolsSecurity = snapshot.agent.toolsSecurity
-  const sandboxOptions = await resolveAgentSandboxOptions(snapshot, rootDir)
-
-  const options: Record<string, unknown> = {
-    workspaceRoot: rootDir,
-    redactor: kernel.redactor,
-    loopConfig: buildAgentLoopConfig(kernel, snapshot),
-    ...sandboxOptions,
-  }
-  setDefinedProperty(options, 'approvalTimeoutMs', toolsSecurity?.approvalTimeoutMs)
-  setDefinedProperty(options, 'approvalSweepIntervalMs', toolsSecurity?.approvalSweepIntervalMs)
-  setDefinedProperty(
-    options,
-    'isAutoApproveLowRiskReadOnly',
-    toolsSecurity?.autoApproveLowRiskReadOnly,
-  )
-  setDefinedProperty(options, 'spillConfig', buildSpillSubconfig(snapshot.agent))
-  setDefinedProperty(options, 'compactionConfig', buildCompactionSubconfig(snapshot.agent))
-  setDefinedProperty(options, 'subagentsConfig', buildSubagentsSubconfig(snapshot.agent))
-  setDefinedProperty(options, 'skillsConfig', snapshot.agent.skills)
-  if (toolsSecurity?.eagerToolSoftLimit !== undefined) {
-    options.toolSearch = { eagerToolSoftLimit: toolsSecurity.eagerToolSoftLimit }
-  }
-  return options as AgentServiceOptions
-}
-
-const DEFAULT_ADMIN_APPROVAL_MIN_RANK = 100
-
-function resolveAdminMinimumRank(permissions: PermissionService | undefined): number {
-  if (permissions === undefined || typeof permissions.listLevels !== 'function') {
-    return DEFAULT_ADMIN_APPROVAL_MIN_RANK
-  }
-  let minAdminRank: number | undefined
-  for (const level of permissions.listLevels()) {
-    if (level.tierAlias === 'admin' || level.tierAlias === 'owner') {
-      minAdminRank = minAdminRank === undefined ? level.rank : Math.min(minAdminRank, level.rank)
-    }
-  }
-  return minAdminRank ?? DEFAULT_ADMIN_APPROVAL_MIN_RANK
-}
-
-function selectPreferredAdminTarget(
-  identities: readonly AdminIdentityRecord[],
-  onlineBotIdsByPlatform: ReadonlyMap<string, readonly string[]>,
-  originTarget: ChannelTarget | null,
-): AdminApprovalTarget | null {
-  const ordered =
-    originTarget !== null
-      ? [
-          ...identities.filter((item) => item.platform === originTarget.platform),
-          ...identities.filter((item) => item.platform !== originTarget.platform),
-        ]
-      : identities
-
-  for (const identity of ordered) {
-    const botIds = onlineBotIdsByPlatform.get(identity.platform)
-    if (botIds === undefined || botIds.length === 0) continue
-    const preferredBotId =
-      originTarget !== null &&
-      originTarget.platform === identity.platform &&
-      botIds.includes(originTarget.botId)
-        ? originTarget.botId
-        : botIds[0]
-    if (preferredBotId === undefined) continue
-    return Object.freeze({
-      adminUserId: identity.userId,
-      target: Object.freeze({
-        platform: identity.platform,
-        botId: preferredBotId,
-        channelId: identity.platformUid,
-        isDirect: true,
-      }),
-    })
-  }
-  return null
-}
-
-function createAdminApprovalTargetResolver(kernel: KernelHandle): AdminApprovalTargetResolver {
-  return async (_event, originTarget) => {
-    const identitySvc = readOptionalService<IdentityService>(kernel, IDENTITY_SERVICE_KEY)
-    const protocolSvc = readOptionalService<ProtocolService>(kernel, PROTOCOL_SERVICE_KEY)
-    const permissionsSvc = readOptionalService<PermissionService>(kernel, PERMISSIONS_SERVICE_KEY)
-    if (identitySvc === undefined || protocolSvc === undefined) return Object.freeze([])
-
-    const onlineBots = protocolSvc.listBots({ status: LoginStatus.ONLINE })
-    if (onlineBots.length === 0) return Object.freeze([])
-
-    const onlineBotIdsByPlatform = new Map<string, string[]>()
-    for (const bot of onlineBots) {
-      const list = onlineBotIdsByPlatform.get(bot.platform) ?? []
-      list.push(bot.botId)
-      onlineBotIdsByPlatform.set(bot.platform, list)
-    }
-
-    const minRank = resolveAdminMinimumRank(permissionsSvc)
-    const adminIdentities = await identitySvc.listAdminIdentities(minRank)
-    const identitiesByUser = new Map<string, AdminIdentityRecord[]>()
-    for (const record of adminIdentities) {
-      const list = identitiesByUser.get(record.userId) ?? []
-      list.push(record)
-      identitiesByUser.set(record.userId, list)
-    }
-
-    const targets: AdminApprovalTarget[] = []
-    for (const userIdentities of identitiesByUser.values()) {
-      const selected = selectPreferredAdminTarget(
-        userIdentities,
-        onlineBotIdsByPlatform,
-        originTarget,
-      )
-      if (selected !== null) targets.push(selected)
-    }
-    return Object.freeze(targets)
-  }
-}
-
-function buildFusionServiceOptions(kernel: KernelHandle): BotAgentFusionServiceOptions {
-  // Omit static `config` so BotAgentFusionService hot-reads `ctx.config.getSnapshot().data.fusion`
-  // and inherits `runtime.nicknames` on L0 updates.
-  return {
-    redactor: kernel.redactor,
-    resolveAdminTargets: createAdminApprovalTargetResolver(kernel),
-  }
+  systemPackage: SystemPluginPackage,
+): boolean {
+  return findSystemEntryInList(snapshot.entries, systemPackage) !== undefined
 }
 
 /**
@@ -884,9 +569,17 @@ export async function buildCoreBusinessMountPlan(
   rootDir: string,
 ): Promise<readonly BusinessServiceMountSpec[]> {
   const snapshot = kernel.root.config.getSnapshot().data
-  const llmOptions = buildLlmServiceOptions(snapshot)
-  const agentOptions = await buildAgentServiceOptions(kernel, snapshot, rootDir)
-  const fusionOptions = buildFusionServiceOptions(kernel)
+  const llmOptions = buildLlmServiceOptions(snapshot.agent)
+  const agentOptions = await buildAgentServiceOptions({
+    readLiveAgent: () => {
+      const liveConfig = kernel.root.get(CONFIG_SERVICE_KEY, true) as ConfigService | undefined
+      return liveConfig !== undefined ? liveConfig.getSnapshot().data.agent : snapshot.agent
+    },
+    initialAgentConfig: snapshot.agent,
+    rootDir,
+    redactor: kernel.redactor,
+  })
+  const fusionOptions = buildFusionServiceOptions(kernel.root, kernel.redactor)
 
   return [
     { plugin: ProtocolService as KernelPlugin<Record<string, unknown>> },
@@ -1327,6 +1020,7 @@ function createDefaultBusinessCoreEnsurer(
 interface BootstrapPhaseHooksParams {
   readonly rootDir: string
   readonly options: WorkerBootstrapOptions | undefined
+  readonly drainState: WorkerDrainState
   readonly setActiveKernel: (kernel: KernelHandle) => void
   readonly dbCoordinator: {
     readonly mount: (kernel: KernelHandle) => Promise<void>
@@ -1339,17 +1033,54 @@ function createBootstrapPhaseHooks(params: BootstrapPhaseHooksParams) {
   return {
     mountControlPlane: async (kernel: KernelHandle): Promise<void> => {
       params.setActiveKernel(kernel)
-      await mountDefaultControlPlane(
-        kernel,
-        params.rootDir,
-        params.options,
-        params.onRequestL2Restart,
-      )
+      const snapshot = kernel.root.config.getSnapshot().data
+      const loader = kernel.root.get(LOADER_SERVICE_KEY, true) as LoaderService | undefined
+      if (loader !== undefined) {
+        await loader.reconcileStage(snapshot.entries, PluginBootStage.CONTROL_PLANE, {
+          reason: 'bootstrap:P2',
+        })
+      }
+      const isWebuiPluginDeclared = hasSystemPluginEntry(snapshot, SystemPluginPackage.WEBUI)
+      const shouldFallbackMountWebui =
+        !isWebuiPluginDeclared ||
+        (params.options?.isWebuiEnabled === true &&
+          kernel.root.get(WEBUI_SERVICE_KEY, true) === undefined)
+      if (shouldFallbackMountWebui) {
+        await mountDefaultControlPlane(
+          kernel,
+          params.rootDir,
+          params.options,
+          params.onRequestL2Restart,
+        )
+      }
       await params.options?.mountControlPlane?.(kernel)
     },
-    mountDatabase: params.dbCoordinator.mount,
+    mountDatabase: async (kernel: KernelHandle): Promise<void> => {
+      params.setActiveKernel(kernel)
+      const snapshot = kernel.root.config.getSnapshot().data
+      const loader = kernel.root.get(LOADER_SERVICE_KEY, true) as LoaderService | undefined
+      if (loader !== undefined && hasSystemPluginEntry(snapshot, SystemPluginPackage.DATABASE)) {
+        const summary = await loader.reconcileStage(snapshot.entries, PluginBootStage.DATABASE, {
+          reason: 'bootstrap:P3',
+        })
+        if (summary.failed.length > 0) {
+          const failedId = summary.failed[0]
+          const diag =
+            failedId !== undefined ? loader.getEntryStatus(failedId)?.diagnostic : undefined
+          throw new Error(diag?.message ?? '数据库插件初始化失败')
+        }
+        return
+      }
+      await params.dbCoordinator.mount(kernel)
+    },
     mountBusinessCore: async (kernel: KernelHandle): Promise<void> => {
-      await params.ensureBusinessCore(kernel)
+      const snapshot = kernel.root.config.getSnapshot().data
+      if (hasSystemPluginEntry(snapshot, SystemPluginPackage.RUNTIME)) {
+        const gatePlugin = createShutdownDrainGatePlugin(kernel, params.drainState)
+        await Promise.resolve(kernel.mountRootChild(RootChildGroup.BUSINESS, gatePlugin))
+      } else {
+        await params.ensureBusinessCore(kernel)
+      }
       await params.options?.mountBusinessCore?.(kernel)
     },
   }
@@ -1457,6 +1188,7 @@ export async function startWorkerBootstrap(
   const phaseHooks = createBootstrapPhaseHooks({
     rootDir,
     options,
+    drainState,
     setActiveKernel,
     dbCoordinator,
     ensureBusinessCore,
@@ -1480,6 +1212,25 @@ export async function startWorkerBootstrap(
         if (activeKernel !== null) await dbCoordinator.reload(activeKernel)
       },
       onL2RestartRequested: () => handleL2Restart(DEFAULT_L2_RESTART_REASON),
+    },
+    hostRuntimeOverrides: {
+      webuiClientDistDir: resolveWebuiClientDistDir(options?.webuiClientDistDir),
+      webuiHostOverride: options?.webuiHost,
+      webuiPortOverride: options?.webuiPort,
+      isWebuiForced: options?.isWebuiEnabled,
+      onRequestL2Restart: (reason: string) => {
+        const timer = setTimeout(() => {
+          void handleL2Restart(reason).catch((error: unknown) => {
+            activeKernel?.root
+              .logger(WORKER_LOGGER_SCOPE)
+              .error({ err: error, reason }, 'failed to execute requested L2 restart')
+          })
+        }, L2_RESTART_DEFER_MS)
+        timer.unref?.()
+      },
+    },
+    loaderOptions: {
+      extraSearchDirs: [CLI_PACKAGE_ROOT],
     },
     ...phaseHooks,
     auditGraceMs: options?.auditGraceMs,

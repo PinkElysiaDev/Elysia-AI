@@ -1,0 +1,60 @@
+{
+  "name": "@elysia-ai/plugin-runtime",
+  "version": "0.1.0",
+  "description": "Elysia-AI built-in protocol bus, identity, filter, permission, runtime, command, and scheduler system plugin",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "engines": {
+    "node": ">=24.9.0"
+  },
+  "scripts": {
+    "build": "tsdown src/index.ts --dts --format esm --clean",
+    "typecheck": "tsc --noEmit"
+  },
+  "tsdown": {
+    "fixedExtension": false
+  },
+  "elysia": {
+    "manifestVersion": 1,
+    "kind": "system",
+    "category": "system",
+    "displayName": "核心运行时与消息总线",
+    "description": "多协议适配总线、跨平台统一身份、国际化、过滤器、RBAC 权限、中间件、指令与持久化调度器",
+    "icon": "cpu",
+    "bootStage": "business",
+    "protected": true,
+    "reusable": false,
+    "minEngineVersion": ">=0.1.0",
+    "services": {
+      "provide": [
+        "protocol",
+        "identity",
+        "i18n",
+        "filters",
+        "permissions",
+        "runtime",
+        "commands",
+        "scheduler"
+      ],
+      "inject": [
+        "config",
+        "db"
+      ]
+    }
+  },
+  "dependencies": {
+    "@elysia-ai/kernel": "file:../../packages/kernel",
+    "@elysia-ai/protocol": "file:../../packages/protocol",
+    "@elysia-ai/runtime": "file:../../packages/runtime"
+  },
+  "license": "Apache-2.0"
+}

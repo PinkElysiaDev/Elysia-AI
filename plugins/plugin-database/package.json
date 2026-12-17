@@ -1,0 +1,51 @@
+{
+  "name": "@elysia-ai/plugin-database",
+  "version": "0.1.0",
+  "description": "Elysia-AI built-in SQLite WAL and PostgreSQL 16 database engine system plugin",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "engines": {
+    "node": ">=24.9.0"
+  },
+  "scripts": {
+    "build": "tsdown src/index.ts --dts --format esm --clean",
+    "typecheck": "tsc --noEmit"
+  },
+  "tsdown": {
+    "fixedExtension": false
+  },
+  "elysia": {
+    "manifestVersion": 1,
+    "kind": "system",
+    "category": "system",
+    "displayName": "数据库存储引擎",
+    "description": "SQLite WAL 与 PostgreSQL 16 双引擎连接管理、12 张核心表迁移与插件表安全守卫",
+    "icon": "database",
+    "bootStage": "database",
+    "protected": true,
+    "reusable": false,
+    "minEngineVersion": ">=0.1.0",
+    "services": {
+      "provide": [
+        "db"
+      ],
+      "inject": [
+        "config"
+      ]
+    }
+  },
+  "dependencies": {
+    "@elysia-ai/database": "file:../../packages/database",
+    "@elysia-ai/kernel": "file:../../packages/kernel"
+  },
+  "license": "Apache-2.0"
+}

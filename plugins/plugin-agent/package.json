@@ -1,0 +1,53 @@
+{
+  "name": "@elysia-ai/plugin-agent",
+  "version": "0.1.0",
+  "description": "Elysia-AI built-in LLM gateway and Agent ReAct engine system plugin",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "engines": {
+    "node": ">=24.9.0"
+  },
+  "scripts": {
+    "build": "tsdown src/index.ts --dts --format esm --clean",
+    "typecheck": "tsc --noEmit"
+  },
+  "tsdown": {
+    "fixedExtension": false
+  },
+  "elysia": {
+    "manifestVersion": 1,
+    "kind": "system",
+    "category": "agent",
+    "displayName": "Agent 推理引擎与沙箱",
+    "description": "多模型网关路由、ReAct 循环、自动上下文压缩、Skill 门禁、子代理编排与 OS 沙箱执行器",
+    "icon": "bot",
+    "bootStage": "business",
+    "protected": false,
+    "reusable": false,
+    "minEngineVersion": ">=0.1.0",
+    "services": {
+      "provide": [
+        "llm",
+        "agent"
+      ],
+      "inject": [
+        "config",
+        "db"
+      ]
+    }
+  },
+  "dependencies": {
+    "@elysia-ai/agent": "file:../../packages/agent",
+    "@elysia-ai/kernel": "file:../../packages/kernel"
+  },
+  "license": "Apache-2.0"
+}

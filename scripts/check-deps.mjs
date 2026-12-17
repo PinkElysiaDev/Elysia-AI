@@ -81,6 +81,11 @@ const AGENT_PACKAGE = '@elysia-ai/agent'
 const BOT_AGENT_PACKAGE = '@elysia-ai/bot-agent'
 const WEBUI_PACKAGE = '@elysia-ai/webui'
 const WEBUI_CLIENT_PACKAGE = '@elysia-ai/webui-client'
+const PLUGIN_DATABASE_PACKAGE = '@elysia-ai/plugin-database'
+const PLUGIN_RUNTIME_PACKAGE = '@elysia-ai/plugin-runtime'
+const PLUGIN_AGENT_PACKAGE = '@elysia-ai/plugin-agent'
+const PLUGIN_BOT_AGENT_PACKAGE = '@elysia-ai/plugin-bot-agent'
+const PLUGIN_WEBUI_PACKAGE = '@elysia-ai/plugin-webui'
 const STARTER_PACKAGE = '@elysia-ai/starter'
 const ADAPTER_BILILIVE_PACKAGE = '@elysia-ai/adapter-bililive'
 const PLUGIN_JUKEBOX_PACKAGE = '@elysia-ai/plugin-jukebox'
@@ -101,12 +106,24 @@ const TEST_PATH_PATTERN = /(?:^|\/)(?:test|__tests__)\//
 const CORE_PACKAGE_LAYERS = new Map([
   [KERNEL_PACKAGE, 0],
   [DATABASE_PACKAGE, 1],
+  [PLUGIN_DATABASE_PACKAGE, 1],
   [PROTOCOL_PACKAGE, 1],
   [RUNTIME_PACKAGE, 2],
+  [PLUGIN_RUNTIME_PACKAGE, 2],
   [AGENT_PACKAGE, 3],
+  [PLUGIN_AGENT_PACKAGE, 3],
   [BOT_AGENT_PACKAGE, 4],
+  [PLUGIN_BOT_AGENT_PACKAGE, 4],
   [WEBUI_PACKAGE, 5],
+  [PLUGIN_WEBUI_PACKAGE, 5],
   [WEBUI_CLIENT_PACKAGE, 5],
+])
+const CORE_SYSTEM_PLUGIN_WRAPPERS = new Map([
+  [PLUGIN_DATABASE_PACKAGE, DATABASE_PACKAGE],
+  [PLUGIN_RUNTIME_PACKAGE, RUNTIME_PACKAGE],
+  [PLUGIN_AGENT_PACKAGE, AGENT_PACKAGE],
+  [PLUGIN_BOT_AGENT_PACKAGE, BOT_AGENT_PACKAGE],
+  [PLUGIN_WEBUI_PACKAGE, WEBUI_PACKAGE],
 ])
 const EXTENSION_LAYER = 6
 
@@ -923,6 +940,18 @@ function buildTableWriterOwners(packages, rootDir, violations) {
 
 function checkManifestBoundaryRules(pkg, relManifest, violations) {
   if (pkg.containerDir === PLUGINS_DIR) {
+    if (pkg.name === PLUGIN_WEBUI_PACKAGE) {
+      forEachDeclaredDependency(pkg.manifest, ALL_DEPENDENCY_FIELDS, (depName, field) => {
+        if (depName !== DATABASE_PACKAGE) return
+        addViolation(
+          violations,
+          RULE_CODES.WEBUI_NO_DB,
+          relManifest,
+          `${PLUGIN_WEBUI_PACKAGE} must not depend on ${DATABASE_PACKAGE} in ${field}`,
+        )
+      })
+      return
+    }
     forEachDeclaredDependency(pkg.manifest, ALL_DEPENDENCY_FIELDS, (depName, field) => {
       if (!PLUGIN_FORBIDDEN_TARGETS.has(depName)) return
       addViolation(
@@ -983,6 +1012,7 @@ function isLayerDirectionAllowed(sourcePkg, targetPkg) {
   if (sourcePkg.name === WEBUI_CLIENT_PACKAGE) return true
   if (
     sourcePkg.containerDir === PLUGINS_DIR &&
+    sourcePkg.name !== PLUGIN_WEBUI_PACKAGE &&
     (PLUGIN_FORBIDDEN_TARGETS.has(targetPkg.name) || targetPkg.containerDir === APPS_DIR)
   ) {
     return false
@@ -996,6 +1026,7 @@ function isLayerDirectionAllowed(sourcePkg, targetPkg) {
   }
   if (sourcePkg.layer < targetPkg.layer) return false
   return (
+    CORE_SYSTEM_PLUGIN_WRAPPERS.get(sourcePkg.name) === targetPkg.name ||
     (sourcePkg.name === WEBUI_PACKAGE && targetPkg.name === WEBUI_CLIENT_PACKAGE) ||
     sourcePkg.name === STARTER_PACKAGE
   )
@@ -1035,12 +1066,24 @@ function checkPackageImportTargetRules(
   violations,
 ) {
   const { packageName: targetName, subpath } = parsed
-  if (pkg.containerDir === PLUGINS_DIR && PLUGIN_FORBIDDEN_TARGETS.has(targetName)) {
+  if (
+    pkg.containerDir === PLUGINS_DIR &&
+    pkg.name !== PLUGIN_WEBUI_PACKAGE &&
+    PLUGIN_FORBIDDEN_TARGETS.has(targetName)
+  ) {
     addViolation(
       violations,
       RULE_CODES.LAYER_CYCLE,
       `${relFile}:${line}`,
       `${pkg.name} (L6 plugin) must not import "${specifier}"`,
+    )
+  }
+  if (pkg.name === PLUGIN_WEBUI_PACKAGE && targetName === DATABASE_PACKAGE) {
+    addViolation(
+      violations,
+      RULE_CODES.WEBUI_NO_DB,
+      `${relFile}:${line}`,
+      `${PLUGIN_WEBUI_PACKAGE} must not import ${DATABASE_PACKAGE}`,
     )
   }
   if (pkg.name === AGENT_PACKAGE && AGENT_FORBIDDEN_TARGETS.has(targetName)) {
