@@ -229,6 +229,24 @@ export async function scanInstalledPlugins(
   return Object.freeze(sorted)
 }
 
+async function findPackageManifestUpward(
+  startFilePath: string,
+  expectedName: string,
+): Promise<string | null> {
+  let dir = path.dirname(startFilePath)
+  for (let depth = 0; depth < 6; depth += 1) {
+    const candidate = path.join(dir, PACKAGE_MANIFEST_FILENAME)
+    const raw = await readJsonFileSafe(candidate)
+    if (raw !== null && raw.name === expectedName) {
+      return candidate
+    }
+    const parent = path.dirname(dir)
+    if (parent === dir) break
+    dir = parent
+  }
+  return null
+}
+
 /**
  * Resolve a single installed plugin's `package.json` metadata record by package name or shorthand
  * without executing any plugin JavaScript.
@@ -242,12 +260,26 @@ export async function readInstalledPluginRecord(
   options: LocalPluginScanOptions,
 ): Promise<InstalledPluginRecord | null> {
   const anchorDirs = [path.resolve(options.rootDir), ...(options.extraSearchDirs ?? [])]
+  const pkgSegments = packageName.split('/')
   for (const anchorDir of anchorDirs) {
+    const resolvedAnchor = path.resolve(anchorDir)
+    const directManifestPath = path.join(
+      resolvedAnchor,
+      NODE_MODULES_DIR_NAME,
+      ...pkgSegments,
+      PACKAGE_MANIFEST_FILENAME,
+    )
+    const directRecord = await buildInstalledPluginRecord(directManifestPath)
+    if (directRecord !== null) return directRecord
+
     try {
-      const resolver = createRequire(path.join(path.resolve(anchorDir), PACKAGE_MANIFEST_FILENAME))
-      const manifestPath = resolver.resolve(`${packageName}/${PACKAGE_MANIFEST_FILENAME}`)
-      const record = await buildInstalledPluginRecord(manifestPath)
-      if (record !== null) return record
+      const resolver = createRequire(path.join(resolvedAnchor, PACKAGE_MANIFEST_FILENAME))
+      const entryPath = resolver.resolve(packageName)
+      const manifestPath = await findPackageManifestUpward(entryPath, packageName)
+      if (manifestPath !== null) {
+        const record = await buildInstalledPluginRecord(manifestPath)
+        if (record !== null) return record
+      }
     } catch {
       // Continue trying fallback anchor directories.
     }
