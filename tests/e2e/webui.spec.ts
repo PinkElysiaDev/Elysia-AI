@@ -257,7 +257,7 @@ test.describe('WebUI Studio Playwright E2E (E2E-01 ~ E2E-03)', () => {
     })
 
     await signInWorkbench(page, server.baseUrl)
-    await page.getByRole('button', { name: '配置与插件' }).click()
+    await page.getByRole('button', { name: '源码与历史' }).click()
 
     const dbUrlInput = page.getByLabel('database.url')
     await expect(dbUrlInput).toHaveValue(INITIAL_SQLITE_URL)
