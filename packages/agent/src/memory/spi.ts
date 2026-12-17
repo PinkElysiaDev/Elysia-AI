@@ -167,15 +167,28 @@ export const MemoryServiceConfigSchema = z
       .int()
       .min(MIN_RECALL_ITEMS)
       .max(MAX_RECALL_ITEMS_LIMIT)
-      .default(DEFAULT_RECALL_MAX_ITEMS),
+      .default(DEFAULT_RECALL_MAX_ITEMS)
+      .meta({
+        title: '单次召回条数上限',
+        description: '每次对话注入上下文的长期记忆最大条目数',
+      }),
     recallTokenBudget: z
       .number()
       .int()
       .min(MIN_RECALL_TOKENS)
       .max(MAX_RECALL_TOKENS_LIMIT)
-      .default(DEFAULT_RECALL_TOKEN_BUDGET),
+      .default(DEFAULT_RECALL_TOKEN_BUDGET)
+      .meta({
+        title: '召回 Token 预算',
+        description: '长期记忆注入 Prompt 时占用的最大 Token 预算',
+        unit: 'tokens',
+      }),
   })
   .strict()
+  .meta({
+    title: '记忆召回参数',
+    description: '控制每轮对话召回长期记忆的条数与 Token 预算',
+  })
 
 /** Parsed configuration inferred from {@link MemoryServiceConfigSchema}. */
 export type MemoryServiceConfig = z.infer<typeof MemoryServiceConfigSchema>
@@ -190,25 +203,46 @@ export const ExtractionConfigSchema = z
       .int()
       .min(MIN_COALESCE_MS)
       .max(MAX_COALESCE_MS)
-      .default(DEFAULT_EXTRACTION_COALESCE_MS),
+      .default(DEFAULT_EXTRACTION_COALESCE_MS)
+      .meta({
+        title: '连续回合防抖窗口',
+        description: '合并相邻回合再异步提取记忆的等待时长',
+        unit: 'ms',
+      }),
     minConfidence: z
       .number()
       .min(MIN_CONFIDENCE)
       .max(MAX_CONFIDENCE)
-      .default(DEFAULT_EXTRACTION_MIN_CONFIDENCE),
+      .default(DEFAULT_EXTRACTION_MIN_CONFIDENCE)
+      .meta({
+        title: '最低入库置信度',
+        description: '低于该置信度的候选记忆将被丢弃',
+      }),
     maxGroupChatterConfidence: z
       .number()
       .min(MIN_CONFIDENCE)
       .max(MAX_CONFIDENCE)
-      .default(DEFAULT_MAX_GROUP_CHATTER_CONFIDENCE),
+      .default(DEFAULT_MAX_GROUP_CHATTER_CONFIDENCE)
+      .meta({
+        title: '群聊记忆置信度封顶',
+        description: '防止低信任群聊发言覆盖高置信度私聊/管理员记忆',
+      }),
     maxCandidatesPerBatch: z
       .number()
       .int()
       .min(MIN_BATCH_CANDIDATES)
       .max(MAX_BATCH_CANDIDATES)
-      .default(DEFAULT_MAX_CANDIDATES_PER_BATCH),
+      .default(DEFAULT_MAX_CANDIDATES_PER_BATCH)
+      .meta({
+        title: '单批提取上限',
+        description: '单次后台提取任务最多写入的新记忆条数',
+      }),
   })
   .strict()
+  .meta({
+    title: '回合后自动提取策略',
+    description: '控制对话结束后异步提取候选长期记忆的防抖与信任阈值',
+  })
 
 /** Parsed extraction configuration inferred from {@link ExtractionConfigSchema}. */
 export type ExtractionConfig = z.infer<typeof ExtractionConfigSchema>
@@ -223,27 +257,57 @@ export const DreamConfigSchema = z
       .int()
       .min(MIN_TRIGGER_COUNT)
       .max(MAX_TRIGGER_COUNT)
-      .default(DEFAULT_DREAM_TRIGGER_COUNT),
+      .default(DEFAULT_DREAM_TRIGGER_COUNT)
+      .meta({
+        title: '触发归并条数阈值',
+        description: '单个命名空间记忆数达到该阈值时触发 Dream 整理',
+      }),
     maxEntriesPerNamespace: z
       .number()
       .int()
       .min(MIN_MAX_ENTRIES)
       .max(MAX_MAX_ENTRIES)
-      .default(DEFAULT_MAX_ENTRIES_PER_NAMESPACE),
+      .default(DEFAULT_MAX_ENTRIES_PER_NAMESPACE)
+      .meta({
+        title: '单命名空间容量上限',
+        description: 'Dream 归并后每个隔离命名空间保留的记忆条数上限',
+      }),
     similarityThreshold: z
       .number()
       .min(MIN_SIMILARITY)
       .max(MAX_SIMILARITY)
-      .default(DEFAULT_DEDUPE_SIMILARITY_THRESHOLD),
+      .default(DEFAULT_DEDUPE_SIMILARITY_THRESHOLD)
+      .meta({
+        title: '去重相似度阈值',
+        description: 'Jaccard 词元相似度高于该值时自动合并重复记忆',
+      }),
     coldPruneConfidenceThreshold: z
       .number()
       .min(MIN_CONFIDENCE)
       .max(MAX_CONFIDENCE)
-      .default(DEFAULT_COLD_PRUNE_CONFIDENCE),
-    coldPruneMaxAgeMs: z.number().int().min(0).default(DEFAULT_COLD_PRUNE_AGE_MS),
-    utcOffsetMinutes: z.number().int().default(0),
+      .default(DEFAULT_COLD_PRUNE_CONFIDENCE)
+      .meta({
+        title: '冷修剪置信度阈值',
+        description: '长期未命中且置信度低于该值的 episode 记忆将被冷清理',
+      }),
+    coldPruneMaxAgeMs: z.number().int().min(0).default(DEFAULT_COLD_PRUNE_AGE_MS).meta({
+      title: '冷修剪不活跃时长',
+      description: 'episode 记忆超过该时长未命中时允许被冷清理（默认 30 天）',
+      unit: 'ms',
+      advanced: true,
+    }),
+    utcOffsetMinutes: z.number().int().default(0).meta({
+      title: '日期锚定 UTC 偏移（分钟）',
+      description: '用于将相对时间锚定为绝对日期的时区偏移（东八区为 480）',
+      unit: 'min',
+      advanced: true,
+    }),
   })
   .strict()
+  .meta({
+    title: 'Dream 定期归并剪枝策略',
+    description: '控制重复记忆合并、容量封顶与陈旧记忆冷清理参数',
+  })
 
 /** Parsed Dream configuration inferred from {@link DreamConfigSchema}. */
 export type DreamConfig = z.infer<typeof DreamConfigSchema>

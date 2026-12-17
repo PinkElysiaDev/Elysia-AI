@@ -187,44 +187,160 @@ export const McpServerConfigSchema = z
       .regex(MCP_SERVER_ID_PATTERN)
       .refine((id) => !id.includes(MCP_NAMESPACE_SEPARATOR), {
         message: 'MCP server id must not contain "__"',
+      })
+      .meta({
+        title: '服务器标识',
+        description:
+          '唯一标识，用于生成 mcp__<id>__<tool> 工具前缀（仅允许小写字母、数字、-、_，不可包含 __）',
+        placeholder: 'filesystem',
       }),
-    transport: z.enum([McpTransportType.STDIO, McpTransportType.STREAMABLE_HTTP]),
-    command: z.string().min(MIN_NON_EMPTY_LENGTH).optional(),
-    args: z.array(z.string()).default([]),
-    env: z.record(z.string(), z.string()).optional(),
-    cwd: z.string().min(MIN_NON_EMPTY_LENGTH).optional(),
-    url: z.string().url().optional(),
-    headers: z.record(z.string(), z.string()).optional(),
+    transport: z.enum([McpTransportType.STDIO, McpTransportType.STREAMABLE_HTTP]).meta({
+      title: '传输方式',
+      description: '选择本地子进程 stdio 或远端 Streamable HTTP 接入',
+      widget: 'segmented',
+    }),
+    command: z
+      .string()
+      .min(MIN_NON_EMPTY_LENGTH)
+      .optional()
+      .meta({
+        title: '启动命令',
+        description: 'stdio 模式下执行的本地命令（如 npx、uvx、node）',
+        placeholder: 'npx',
+        visibleWhen: { field: 'transport', op: 'eq', value: McpTransportType.STDIO },
+      }),
+    args: z
+      .array(z.string())
+      .default([])
+      .meta({
+        title: '命令参数',
+        description: '传递给 stdio 子进程的命令行参数列表',
+        visibleWhen: { field: 'transport', op: 'eq', value: McpTransportType.STDIO },
+      }),
+    env: z
+      .record(z.string(), z.string())
+      .optional()
+      .meta({
+        title: '环境变量',
+        description: `注入给子进程的额外环境变量（敏感值请引用 \${secret:*} 或 \${env:*}）`,
+        visibleWhen: { field: 'transport', op: 'eq', value: McpTransportType.STDIO },
+      }),
+    cwd: z
+      .string()
+      .min(MIN_NON_EMPTY_LENGTH)
+      .optional()
+      .meta({
+        title: '工作目录',
+        description: '可选的 stdio 子进程启动工作目录',
+        advanced: true,
+        visibleWhen: { field: 'transport', op: 'eq', value: McpTransportType.STDIO },
+      }),
+    url: z
+      .string()
+      .url()
+      .optional()
+      .meta({
+        title: '远端端点 URL',
+        description: 'Streamable HTTP MCP 服务器完整访问地址',
+        placeholder: 'https://mcp.example.com/mcp',
+        visibleWhen: { field: 'transport', op: 'eq', value: McpTransportType.STREAMABLE_HTTP },
+      }),
+    headers: z
+      .record(z.string(), z.string())
+      .optional()
+      .meta({
+        title: '自定义请求头',
+        description: `附加在 Streamable HTTP 请求上的自定义 Header（敏感令牌请引用 \${secret:*}）`,
+        visibleWhen: { field: 'transport', op: 'eq', value: McpTransportType.STREAMABLE_HTTP },
+      }),
     isolation: z
       .enum([McpIsolationMode.WORKSPACE, McpIsolationMode.PER_SESSION])
-      .default(McpIsolationMode.WORKSPACE),
-    deferredTools: z.boolean().default(true),
-    enabled: z.boolean().default(true),
-    timeoutMs: z.number().int().min(MIN_CALL_TIMEOUT_MS).max(MAX_CALL_TIMEOUT_MS).optional(),
-    allowPrivateNetwork: z.boolean().optional(),
+      .default(McpIsolationMode.WORKSPACE)
+      .meta({
+        title: '连接隔离模式',
+        description: 'workspace 共享长连接池；per_session 按会话独立隔离连接',
+        widget: 'segmented',
+        advanced: true,
+      }),
+    deferredTools: z.boolean().default(true).meta({
+      title: '延迟发现工具（tool_search）',
+      description: '开启后按需通过 tool_search 暴露工具，显著降低 Prompt Token 占用',
+    }),
+    enabled: z.boolean().default(true).meta({
+      title: '启用此服务器',
+      description: '关闭后将在启动与重载时跳过该 MCP 服务器',
+    }),
+    timeoutMs: z.number().int().min(MIN_CALL_TIMEOUT_MS).max(MAX_CALL_TIMEOUT_MS).optional().meta({
+      title: '单次调用超时',
+      description: '覆盖全局 MCP 工具调用超时阈值',
+      unit: 'ms',
+      advanced: true,
+    }),
+    allowPrivateNetwork: z
+      .boolean()
+      .optional()
+      .meta({
+        title: '允许访问回环 / 内网地址',
+        description: '仅当 Streamable HTTP 服务器部署在本机或可信局域网时开启',
+        advanced: true,
+        visibleWhen: { field: 'transport', op: 'eq', value: McpTransportType.STREAMABLE_HTTP },
+      }),
   })
   .strict()
+  .meta({
+    title: 'MCP 服务器配置',
+  })
 
 /**
  * Zod v4 schema validating top-level MCP configuration with `.prefault({})`-safe defaults.
  */
 export const McpConfigSchema = z
   .object({
-    servers: z.array(McpServerConfigSchema).default([]),
+    servers: z.array(McpServerConfigSchema).default([]).meta({
+      title: 'MCP 服务器列表',
+      description: '声明要挂载的外部 stdio 或 Streamable HTTP MCP 工具服务器',
+      group: 'servers',
+    }),
     callTimeoutMs: z
       .number()
       .int()
       .min(MIN_CALL_TIMEOUT_MS)
       .max(MAX_CALL_TIMEOUT_MS)
-      .default(DEFAULT_MCP_CALL_TIMEOUT_MS),
+      .default(DEFAULT_MCP_CALL_TIMEOUT_MS)
+      .meta({
+        title: '全局调用超时',
+        description: '单个 MCP 工具调用的默认最大等待时长',
+        unit: 'ms',
+        group: 'reliability',
+        advanced: true,
+      }),
     maxReconnectAttempts: z
       .number()
       .int()
       .min(MIN_RECONNECT_ATTEMPTS)
       .max(MAX_RECONNECT_ATTEMPTS)
-      .default(DEFAULT_MCP_MAX_RECONNECT_ATTEMPTS),
+      .default(DEFAULT_MCP_MAX_RECONNECT_ATTEMPTS)
+      .meta({
+        title: '最大断线重连次数',
+        description: '传输断开后指数退避重试上限，超过后进入降级状态',
+        group: 'reliability',
+        advanced: true,
+      }),
   })
   .strict()
+  .meta({
+    title: 'MCP 外部工具接入配置',
+    description: '管理 stdio 与 Streamable HTTP 外部 MCP 工具服务器及断线重连策略',
+    uiGroups: [
+      { id: 'servers', title: '服务器列表', description: '添加并管理外部 MCP 服务器连接' },
+      {
+        id: 'reliability',
+        title: '超时与重连策略',
+        description: '全局工具调用超时与断线重试上限',
+        collapsed: true,
+      },
+    ],
+  })
 
 /**
  * Live diagnostic status snapshot for a configured MCP server.
