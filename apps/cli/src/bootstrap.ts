@@ -33,6 +33,7 @@ import {
 } from '@elysia-ai/kernel'
 import { buildAgentServiceOptions, buildLlmServiceOptions } from '@elysia-ai/plugin-agent'
 import { buildFusionServiceOptions } from '@elysia-ai/plugin-bot-agent'
+import { registerRuntimeNavPages } from '@elysia-ai/plugin-runtime'
 import { ProtocolService } from '@elysia-ai/protocol'
 import {
   type CommandService,
@@ -537,10 +538,14 @@ function createDatabaseCoordinator(
   }
 
   const reload = async (kernel: KernelHandle): Promise<void> => {
-    if (currentDbFiber === null) return
-    await currentDbFiber.dispose()
-    currentDbFiber = null
-    if (!kernel.isShuttingDown()) {
+    if (currentDbFiber !== null) {
+      await currentDbFiber.dispose()
+      currentDbFiber = null
+    }
+    if (
+      !kernel.isShuttingDown() &&
+      !hasSystemPluginEntry(kernel.root.config.getSnapshot().data, SystemPluginPackage.DATABASE)
+    ) {
       await mount(kernel)
       await onDatabaseMounted(kernel)
     }
@@ -879,6 +884,7 @@ async function mountDefaultBusinessCore(
     const fiber = kernel.mountRootChild(RootChildGroup.BUSINESS, spec.plugin, spec.config)
     await Promise.resolve(fiber)
   }
+  registerRuntimeNavPages(kernel.root)
   await mountShutdownDrainGate(kernel, drainState)
 }
 

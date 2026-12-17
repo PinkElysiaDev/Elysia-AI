@@ -38,7 +38,13 @@ interface OptionalWebuiNavRegistrar {
   }): () => void
 }
 
-function registerRuntimeNavPages(ctx: Context): void {
+/**
+ * Register the default Runtime control-plane sidebar pages (`filters`, `permissions`, `channels`)
+ * onto `ctx.webui` when active, auto-disposing on plugin/context teardown.
+ *
+ * @param ctx - Active Cordis context hosting the Runtime subsystem.
+ */
+export function registerRuntimeNavPages(ctx: Context): void {
   const webui = ctx.get(WEBUI_SERVICE_KEY, true) as OptionalWebuiNavRegistrar | undefined
   if (typeof webui?.registerNavPage !== 'function') return
   const pages = [
