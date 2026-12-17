@@ -102,18 +102,33 @@ export const PACKAGE_LOCATIONS = new Map([
   ['@elysia-ai/plugin-memory', { repo: PLUGINS_REPO_DIR, relDir: 'plugins/plugin-memory' }],
   ['@elysia-ai/plugin-mcp', { repo: PLUGINS_REPO_DIR, relDir: 'plugins/plugin-mcp' }],
   ['@elysia-ai/plugin-tts', { repo: PLUGINS_REPO_DIR, relDir: 'plugins/plugin-tts' }],
-  ['@elysia-ai/tools-core', { repo: PLUGINS_REPO_DIR, relDir: 'plugins/tools-core' }],
-  ['@elysia-ai/adapter-onebot', { repo: PLUGINS_REPO_DIR, relDir: 'plugins/adapter-onebot' }],
-  ['@elysia-ai/adapter-telegram', { repo: PLUGINS_REPO_DIR, relDir: 'plugins/adapter-telegram' }],
-  ['@elysia-ai/adapter-discord', { repo: PLUGINS_REPO_DIR, relDir: 'plugins/adapter-discord' }],
-  ['@elysia-ai/adapter-lark', { repo: PLUGINS_REPO_DIR, relDir: 'plugins/adapter-lark' }],
-  ['@elysia-ai/adapter-satori', { repo: PLUGINS_REPO_DIR, relDir: 'plugins/adapter-satori' }],
-  ['@elysia-ai/llm-anthropic', { repo: PLUGINS_REPO_DIR, relDir: 'plugins/llm-anthropic' }],
-  ['@elysia-ai/llm-openai', { repo: PLUGINS_REPO_DIR, relDir: 'plugins/llm-openai' }],
+  ['@elysia-ai/plugin-tools-core', { repo: PLUGINS_REPO_DIR, relDir: 'plugins/tools-core' }],
+  [
+    '@elysia-ai/plugin-adapter-onebot',
+    { repo: PLUGINS_REPO_DIR, relDir: 'plugins/adapter-onebot' },
+  ],
+  [
+    '@elysia-ai/plugin-adapter-telegram',
+    { repo: PLUGINS_REPO_DIR, relDir: 'plugins/adapter-telegram' },
+  ],
+  [
+    '@elysia-ai/plugin-adapter-discord',
+    { repo: PLUGINS_REPO_DIR, relDir: 'plugins/adapter-discord' },
+  ],
+  ['@elysia-ai/plugin-adapter-lark', { repo: PLUGINS_REPO_DIR, relDir: 'plugins/adapter-lark' }],
+  [
+    '@elysia-ai/plugin-adapter-satori',
+    { repo: PLUGINS_REPO_DIR, relDir: 'plugins/adapter-satori' },
+  ],
+  ['@elysia-ai/plugin-llm-anthropic', { repo: PLUGINS_REPO_DIR, relDir: 'plugins/llm-anthropic' }],
+  ['@elysia-ai/plugin-llm-openai', { repo: PLUGINS_REPO_DIR, relDir: 'plugins/llm-openai' }],
   ['@elysia-ai/starter', { repo: PLUGINS_REPO_DIR, relDir: 'apps/starter' }],
   // Official VTuber Suite (Elysia-Vtuber)
   ['@elysia-ai/plugin-audio', { repo: VTUBER_REPO_DIR, relDir: 'plugins/plugin-audio' }],
-  ['@elysia-ai/adapter-bililive', { repo: VTUBER_REPO_DIR, relDir: 'plugins/adapter-bililive' }],
+  [
+    '@elysia-ai/plugin-adapter-bililive',
+    { repo: VTUBER_REPO_DIR, relDir: 'plugins/adapter-bililive' },
+  ],
   ['@elysia-ai/plugin-live2d', { repo: VTUBER_REPO_DIR, relDir: 'plugins/plugin-live2d' }],
   ['@elysia-ai/plugin-jukebox', { repo: VTUBER_REPO_DIR, relDir: 'plugins/plugin-jukebox' }],
   [

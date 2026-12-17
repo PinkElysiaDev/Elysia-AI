@@ -777,7 +777,7 @@ describe('scripts/check-deps.mjs Dependency & Syntax Gate Verification', () => {
     )
     expect(blockedOutput.stderr).toContain('sole writer: @elysia-ai/plugin-jukebox')
     expect(blockedOutput.stderr).toContain('sole writer: @elysia-ai/plugin-live-studio')
-    expect(blockedOutput.stderr).toContain('sole writer: @elysia-ai/adapter-bililive')
+    expect(blockedOutput.stderr).toContain('sole writer: @elysia-ai/plugin-adapter-bililive')
 
     const validOwnerWorkspace = createTempWorkspace({
       'packages/database/package.json': createValidPackageManifest('@elysia-ai/database'),
