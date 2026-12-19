@@ -3,14 +3,9 @@ import type {
   RpcManifest,
   WebuiSlotRegistration,
 } from '@elysia-ai/webui/contracts'
-import { useQuery } from '@tanstack/react-query'
-import { AlertTriangle, Blocks, ExternalLink, KeyRound, RefreshCw, Shield, X } from 'lucide-react'
+import { AlertTriangle, Blocks, ExternalLink, RefreshCw, X } from 'lucide-react'
 import { type JSX, useEffect, useMemo, useState } from 'react'
-import {
-  type ControlPlaneRpcClient,
-  resolveRuntimeBasePath,
-  STUDIO_QUERY_KEYS,
-} from '../lib/rpc-client.ts'
+import { type ControlPlaneRpcClient, resolveRuntimeBasePath } from '../lib/rpc-client.ts'
 import { useStudioStore } from '../lib/store.ts'
 import {
   defaultSlotRegistry,
@@ -20,12 +15,8 @@ import {
   type SlotRenderProps,
   SlotScope,
 } from '../slots/index.ts'
-import {
-  MCP_APP_IFRAME_SANDBOX,
-  McpAppSandbox,
-  type McpAppSecurityViolation,
-  type McpAppToastPayload,
-} from './McpAppSandbox.tsx'
+import type { McpAppSecurityViolation, McpAppToastPayload } from './McpAppSandbox.tsx'
+import { SandboxAppSessionPane } from './SandboxAppSessionPane.tsx'
 
 /** Keyed `SlotCore` mount point hosting active sandboxed MCP Apps inside the Studio workspace. */
 export const MCP_APP_WORKSPACE_SLOT = 'studio.mcpApps' as const
@@ -35,6 +26,8 @@ export const STUDIO_EXTENSIONS_SLOT = 'studio.extensions' as const
 
 const ROOT_SLOT_CONTEXT = { scope: SlotScope.ROOT } as const
 const DEFAULT_SLOT_SORT_ORDER = Number.MAX_SAFE_INTEGER
+const MCP_APP_SLOT_KIND = 'mcp-app'
+const UNKNOWN_ERROR_TEXT = '未知错误'
 
 /** Props accepted by {@link McpAppWorkspace}. */
 export interface McpAppWorkspaceProps {
@@ -79,6 +72,10 @@ function buildAppKey(pluginId: string, appId: string): string {
   return `${pluginId}:${appId}`
 }
 
+function buildSlotKey(pluginId: string, slotId: string): string {
+  return `${pluginId}:${slotId}`
+}
+
 function findMatchingMcpSlot(
   app: McpAppManifestEntry,
   mcpSlots: readonly WebuiSlotRegistration[],
@@ -94,12 +91,12 @@ function resolveWorkspaceModel(manifest: RpcManifest | undefined): {
   if (!manifest) {
     return { entries: [], orphanSlots: [], allSlots: [] }
   }
-  const mcpSlots = manifest.slots.filter((slot) => slot.kind === 'mcp-app')
+  const mcpSlots = manifest.slots.filter((slot) => slot.kind === MCP_APP_SLOT_KIND)
   const matchedSlotKeys = new Set<string>()
   const entries: McpAppWorkspaceEntry[] = manifest.mcpApps.map((app) => {
     const matchedSlot = findMatchingMcpSlot(app, mcpSlots)
     if (matchedSlot) {
-      matchedSlotKeys.add(`${matchedSlot.pluginId}:${matchedSlot.slotId}`)
+      matchedSlotKeys.add(buildSlotKey(matchedSlot.pluginId, matchedSlot.slotId))
     }
     return {
       key: buildAppKey(app.pluginId, app.appId),
@@ -117,131 +114,27 @@ function resolveWorkspaceModel(manifest: RpcManifest | undefined): {
   })
 
   const orphanSlots = mcpSlots.filter(
-    (slot) => !matchedSlotKeys.has(`${slot.pluginId}:${slot.slotId}`),
+    (slot) => !matchedSlotKeys.has(buildSlotKey(slot.pluginId, slot.slotId)),
   )
   return { entries, orphanSlots, allSlots: manifest.slots }
-}
-
-function formatExpiryClock(expiresAt: number): string {
-  return new Date(expiresAt).toLocaleTimeString()
-}
-
-function McpAppMetaStrip(props: {
-  readonly entry: McpAppWorkspaceEntry
-  readonly expiresAt: number | null
-  readonly isIssuingToken: boolean
-  readonly onReissueToken: () => void
-}): JSX.Element {
-  const { entry } = props
-  return (
-    <div className="px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 bg-[var(--studio-surface)] studio-hairline-b text-xs">
-      <div className="flex flex-wrap items-center gap-2 min-w-0">
-        <span className="font-semibold truncate">{entry.title}</span>
-        <span className="studio-mono text-[11px] text-[var(--studio-ink-muted)]">
-          {entry.app.pluginId}/{entry.app.appId}
-        </span>
-        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-[var(--studio-ok-border)] bg-[var(--studio-ok-soft)] text-[var(--studio-ok)] studio-mono text-[10px]">
-          <Shield className="w-3 h-3" />
-          sandbox=&quot;{MCP_APP_IFRAME_SANDBOX}&quot;
-        </span>
-        {props.expiresAt !== null && (
-          <span className="inline-flex items-center gap-1 text-[11px] studio-mono text-[var(--studio-ink-muted)]">
-            <KeyRound className="w-3 h-3" />
-            一次性令牌有效至 {formatExpiryClock(props.expiresAt)}
-          </span>
-        )}
-      </div>
-      <div className="flex items-center gap-2">
-        <span className="text-[11px] studio-mono text-[var(--studio-ink-muted)]">
-          RPC 白名单: {entry.app.allowedRpcs.length}
-        </span>
-        <button
-          type="button"
-          disabled={props.isIssuingToken}
-          onClick={props.onReissueToken}
-          className="inline-flex items-center gap-1 px-2 py-1 text-xs rounded border border-[var(--studio-hairline)] hover:bg-[var(--studio-surface-hover)] disabled:opacity-50 cursor-pointer"
-        >
-          <RefreshCw className="w-3 h-3" />
-          重新签发令牌
-        </button>
-      </div>
-    </div>
-  )
 }
 
 function McpAppSlotSessionHost(props: SlotRenderProps<McpAppSlotPayload>): JSX.Element {
   const { entry, rpcClient, theme, basePath, onToast, onOpenRoute, onSecurityViolation } =
     props.payload
-  const [reloadNonce, setReloadNonce] = useState(0)
-
-  const tokenQuery = useQuery({
-    queryKey: STUDIO_QUERY_KEYS.mcpAppSessionToken(
-      entry.app.pluginId,
-      entry.app.appId,
-      entry.app.assetHash,
-      reloadNonce,
-    ),
-    queryFn: ({ signal }) =>
-      rpcClient.call(
-        'mcpApps/issueSessionToken',
-        { pluginId: entry.app.pluginId, appId: entry.app.appId },
-        signal,
-      ),
-    staleTime: 0,
-    gcTime: 0,
-    retry: false,
-  })
-
-  const reissueToken = (): void => setReloadNonce((prev) => prev + 1)
 
   return (
-    <div className="space-y-3" data-testid={`mcp-workspace-pane-${entry.app.appId}`}>
-      <McpAppMetaStrip
-        entry={entry}
-        expiresAt={tokenQuery.data?.expiresAt ?? null}
-        isIssuingToken={tokenQuery.isFetching}
-        onReissueToken={reissueToken}
-      />
-      {tokenQuery.isPending && (
-        <div
-          role="status"
-          data-testid="mcp-token-loading"
-          className="p-6 text-center text-xs text-[var(--studio-ink-muted)]"
-        >
-          正在为「{entry.title}」签发一次性单应用沙箱令牌…
-        </div>
-      )}
-      {tokenQuery.isError && (
-        <div
-          role="alert"
-          className="p-3 rounded border border-[var(--studio-danger-border)] bg-[var(--studio-danger-soft)] text-[var(--studio-danger)] text-xs flex items-center justify-between gap-3"
-        >
-          <span>
-            签发沙箱会话令牌失败：
-            {tokenQuery.error instanceof Error ? tokenQuery.error.message : '未知错误'}
-          </span>
-          <button
-            type="button"
-            onClick={reissueToken}
-            className="px-2 py-1 rounded border border-[var(--studio-danger-border)] bg-[var(--studio-surface)] text-[var(--studio-ink-primary)] cursor-pointer shrink-0"
-          >
-            重试签发
-          </button>
-        </div>
-      )}
-      {tokenQuery.data && (
-        <McpAppSandbox
-          key={`${entry.key}:${entry.app.assetHash}:${String(reloadNonce)}`}
-          app={entry.app}
-          themeMode={theme}
-          appSessionToken={tokenQuery.data.appSessionToken}
-          basePath={basePath}
-          onToast={onToast}
-          onOpenRoute={onOpenRoute}
-          onSecurityViolation={onSecurityViolation}
-        />
-      )}
-    </div>
+    <SandboxAppSessionPane
+      app={entry.app}
+      rpcClient={rpcClient}
+      title={entry.title}
+      themeMode={theme}
+      basePath={basePath}
+      shouldShowMetaStrip
+      onToast={onToast}
+      onOpenRoute={onOpenRoute}
+      onSecurityViolation={onSecurityViolation}
+    />
   )
 }
 
@@ -350,7 +243,7 @@ function RegisteredSlotsOverview(props: {
             <div className="min-w-0">
               <span className="font-medium">{slot.title}</span>
               <span className="ml-2 studio-mono text-[11px] text-[var(--studio-ink-muted)]">
-                {slot.pluginId}:{slot.slotId}
+                {buildSlotKey(slot.pluginId, slot.slotId)}
               </span>
             </div>
             <div className="flex items-center gap-2 studio-mono text-[11px] text-[var(--studio-ink-secondary)]">
@@ -529,7 +422,7 @@ export function McpAppWorkspace(props: McpAppWorkspaceProps): JSX.Element {
           className="px-6 py-3 bg-[var(--studio-danger-soft)] text-[var(--studio-danger)] text-xs"
         >
           加载 `/api/manifest` 失败：
-          {props.manifestError instanceof Error ? props.manifestError.message : '未知错误'}
+          {props.manifestError instanceof Error ? props.manifestError.message : UNKNOWN_ERROR_TEXT}
         </div>
       )}
       <ActiveMcpAppStage

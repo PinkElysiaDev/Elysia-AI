@@ -18,6 +18,9 @@ import { useStudioStore } from '../lib/store.ts'
 
 const CHANNELS_FETCH_LIMIT = 100
 const DIAGNOSTICS_FETCH_LIMIT = 50
+const PRIMARY_BOT_ROUTING_MODE: ControlPlaneChannelRoutingMode = 'primary-bot'
+const ONLINE_BOT_STATUSES: ReadonlySet<string> = new Set(['online', 'ready', 'connected'])
+const OFFLINE_BOT_STATUSES: ReadonlySet<string> = new Set(['offline', 'error', 'disconnected'])
 
 const ROUTING_MODE_OPTIONS: readonly {
   readonly value: ControlPlaneChannelRoutingMode
@@ -68,17 +71,44 @@ export interface ChannelsPageProps {
   readonly rpcClient: ControlPlaneRpcClient
   /** Restricts routing-mode mutations when the authenticated principal has `observer` role. */
   readonly isReadOnly?: boolean
+  /** Optional inspector callback overriding the global Inspector drawer. */
+  readonly onInspect?: (title: string, payload: unknown) => void
+}
+
+interface PendingRoutingChange {
+  readonly platform: string
+  readonly channelId: string
+  readonly routingMode: ControlPlaneChannelRoutingMode
+  readonly primaryBotId: string | null
 }
 
 function getBotStatusBadgeClass(status: string): string {
   const normalized = status.toLowerCase()
-  if (normalized === 'online' || normalized === 'ready' || normalized === 'connected') {
+  if (ONLINE_BOT_STATUSES.has(normalized)) {
     return 'border-[var(--studio-ok-border)] bg-[var(--studio-ok-soft)] text-[var(--studio-ok)]'
   }
-  if (normalized === 'offline' || normalized === 'error' || normalized === 'disconnected') {
+  if (OFFLINE_BOT_STATUSES.has(normalized)) {
     return 'border-[var(--studio-danger-border)] bg-[var(--studio-danger-soft)] text-[var(--studio-danger)]'
   }
   return 'border-[var(--studio-warn-border)] bg-[var(--studio-warn-soft)] text-[var(--studio-warn)]'
+}
+
+function ServiceUnavailableAlert(props: { readonly message: string }): JSX.Element {
+  return (
+    <div
+      role="alert"
+      className="px-3 py-2 text-xs rounded border border-[var(--studio-warn-border)] bg-[var(--studio-warn-soft)] text-[var(--studio-warn)] flex items-center gap-2"
+    >
+      <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+      <span>{props.message}</span>
+    </div>
+  )
+}
+
+function buildConfirmRoutingDescription(pending: PendingRoutingChange | null): string {
+  if (pending === null) return ''
+  const primarySuffix = pending.primaryBotId ? `（主 Bot：${pending.primaryBotId}）` : ''
+  return `确定要将频道 ${pending.platform}/${pending.channelId} 的路由模式修改为「${pending.routingMode}」${primarySuffix}吗？该变更将立即影响线上消息分发。`
 }
 
 function BotInstanceCard(props: { readonly bot: ControlPlaneBotDetail }): JSX.Element {
@@ -117,6 +147,32 @@ function BotInstanceCard(props: { readonly bot: ControlPlaneBotDetail }): JSX.El
   )
 }
 
+function OnlineBotsBody(props: {
+  readonly bots: readonly ControlPlaneBotDetail[]
+  readonly isPending: boolean
+  readonly error: unknown
+}): JSX.Element {
+  if (isServiceUnavailableError(props.error)) {
+    return (
+      <ServiceUnavailableAlert message="协议服务 (`ctx.protocol`) 当前离线 (503)，暂无法列举已注册 Bot 实例。" />
+    )
+  }
+  if (props.bots.length === 0) {
+    return (
+      <div className="px-4 py-5 text-center text-xs text-[var(--studio-ink-muted)] border border-[var(--studio-hairline)] rounded bg-[var(--studio-surface)]">
+        {props.isPending ? '加载在线 Bot 列表中…' : '当前无已注册平台 Bot 实例。'}
+      </div>
+    )
+  }
+  return (
+    <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2.5">
+      {props.bots.map((bot) => (
+        <BotInstanceCard key={`${bot.platform}:${bot.botId}`} bot={bot} />
+      ))}
+    </div>
+  )
+}
+
 function OnlineBotsSection(props: { readonly rpcClient: ControlPlaneRpcClient }): JSX.Element {
   const liveBots = useStudioStore((state) => state.liveBots)
   const botsQuery = useQuery({
@@ -145,25 +201,7 @@ function OnlineBotsSection(props: { readonly rpcClient: ControlPlaneRpcClient })
           刷新 Bot
         </button>
       </div>
-      {isServiceUnavailableError(botsQuery.error) ? (
-        <div
-          role="alert"
-          className="px-3 py-2 text-xs rounded border border-[var(--studio-warn-border)] bg-[var(--studio-warn-soft)] text-[var(--studio-warn)] flex items-center gap-2"
-        >
-          <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-          <span>协议服务 (`ctx.protocol`) 当前离线 (503)，暂无法列举已注册 Bot 实例。</span>
-        </div>
-      ) : bots.length === 0 ? (
-        <div className="px-4 py-5 text-center text-xs text-[var(--studio-ink-muted)] border border-[var(--studio-hairline)] rounded bg-[var(--studio-surface)]">
-          {botsQuery.isPending ? '加载在线 Bot 列表中…' : '当前无已注册平台 Bot 实例。'}
-        </div>
-      ) : (
-        <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2.5">
-          {bots.map((bot) => (
-            <BotInstanceCard key={`${bot.platform}:${bot.botId}`} bot={bot} />
-          ))}
-        </div>
-      )}
+      <OnlineBotsBody bots={bots} isPending={botsQuery.isPending} error={botsQuery.error} />
     </section>
   )
 }
@@ -186,9 +224,9 @@ function ChannelRoutingRow(props: {
     setPrimaryBotId(channel.primaryBotId ?? '')
   }, [channel.routingMode, channel.primaryBotId])
 
-  const normalizedPrimary = primaryBotId.trim() || null
+  const trimmedPrimaryBotId = primaryBotId.trim() || null
   const hasChanges =
-    routingMode !== channel.routingMode || normalizedPrimary !== channel.primaryBotId
+    routingMode !== channel.routingMode || trimmedPrimaryBotId !== channel.primaryBotId
 
   return (
     <div
@@ -224,7 +262,9 @@ function ChannelRoutingRow(props: {
         type="text"
         aria-label={`频道 ${channel.channelId} 主 Bot ID`}
         disabled={props.isReadOnly}
-        placeholder={routingMode === 'primary-bot' ? '必填：主 Bot ID' : '主 Bot ID（可选）'}
+        placeholder={
+          routingMode === PRIMARY_BOT_ROUTING_MODE ? '必填：主 Bot ID' : '主 Bot ID（可选）'
+        }
         value={primaryBotId}
         onChange={(event) => setPrimaryBotId(event.target.value)}
         className="px-2 py-1.5 studio-mono border border-[var(--studio-hairline)] rounded bg-[var(--studio-canvas)] disabled:opacity-60"
@@ -233,7 +273,7 @@ function ChannelRoutingRow(props: {
         <button
           type="button"
           disabled={!hasChanges || props.isSaving}
-          onClick={() => props.onSave(routingMode, normalizedPrimary)}
+          onClick={() => props.onSave(routingMode, trimmedPrimaryBotId)}
           className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded bg-[var(--studio-accent)] text-white disabled:opacity-40 cursor-pointer shrink-0"
         >
           <Save className="w-3 h-3" />
@@ -345,23 +385,65 @@ function useChannelsRoutingData(
   return { channelsQuery, updateRoutingMutation, feedback }
 }
 
+function ChannelsRoutingList(props: {
+  readonly channels: readonly ControlPlaneChannelSummary[]
+  readonly isPending: boolean
+  readonly error: unknown
+  readonly isReadOnly: boolean
+  readonly savingChannelKey: string | null
+  readonly onRequestSave: (change: PendingRoutingChange) => void
+}): JSX.Element {
+  if (isServiceUnavailableError(props.error)) {
+    return (
+      <ServiceUnavailableAlert message="数据库服务 (`ctx.db`) 当前离线 (503)，无法查询频道表，实时路由诊断仍可独立查看。" />
+    )
+  }
+  return (
+    <div className="border border-[var(--studio-hairline)] rounded bg-[var(--studio-surface)] divide-y divide-[var(--studio-hairline)]">
+      {props.channels.length === 0 ? (
+        <div className="px-4 py-6 text-center text-xs text-[var(--studio-ink-muted)]">
+          {props.isPending ? '加载频道列表中…' : '暂无已物化的频道路由记录。'}
+        </div>
+      ) : (
+        props.channels.map((channel) => {
+          const rowKey = `${channel.platform}:${channel.channelId}`
+          return (
+            <ChannelRoutingRow
+              key={rowKey}
+              channel={channel}
+              isReadOnly={props.isReadOnly}
+              isSaving={props.savingChannelKey === rowKey}
+              onSave={(routingMode, primaryBotId) =>
+                props.onRequestSave({
+                  platform: channel.platform,
+                  channelId: channel.channelId,
+                  routingMode,
+                  primaryBotId,
+                })
+              }
+            />
+          )
+        })
+      )}
+    </div>
+  )
+}
+
 function ChannelsRoutingSection(props: {
   readonly rpcClient: ControlPlaneRpcClient
   readonly isReadOnly: boolean
 }): JSX.Element {
   const [platformFilter, setPlatformFilter] = useState('')
   const [modeFilter, setModeFilter] = useState<ControlPlaneChannelRoutingMode | ''>('')
-  const [pendingRoutingChange, setPendingRoutingChange] = useState<{
-    readonly platform: string
-    readonly channelId: string
-    readonly routingMode: ControlPlaneChannelRoutingMode
-    readonly primaryBotId: string | null
-  } | null>(null)
+  const [pendingRoutingChange, setPendingRoutingChange] = useState<PendingRoutingChange | null>(
+    null,
+  )
   const { channelsQuery, updateRoutingMutation, feedback } = useChannelsRoutingData(
     props.rpcClient,
     platformFilter,
     modeFilter,
   )
+  const channels = channelsQuery.data?.items ?? []
   const savingChannelKey =
     updateRoutingMutation.isPending && updateRoutingMutation.variables
       ? `${updateRoutingMutation.variables.platform}:${updateRoutingMutation.variables.channelId}`
@@ -388,67 +470,27 @@ function ChannelsRoutingSection(props: {
           {feedback.text}
         </div>
       )}
-      {isServiceUnavailableError(channelsQuery.error) ? (
-        <div
-          role="alert"
-          className="px-3 py-2 text-xs rounded border border-[var(--studio-warn-border)] bg-[var(--studio-warn-soft)] text-[var(--studio-warn)] flex items-center gap-2"
-        >
-          <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-          <span>
-            数据库服务 (`ctx.db`) 当前离线 (503)，无法查询频道表，实时路由诊断仍可独立查看。
-          </span>
-        </div>
-      ) : (
-        <div className="border border-[var(--studio-hairline)] rounded bg-[var(--studio-surface)] divide-y divide-[var(--studio-hairline)]">
-          {(channelsQuery.data?.items ?? []).length === 0 ? (
-            <div className="px-4 py-6 text-center text-xs text-[var(--studio-ink-muted)]">
-              {channelsQuery.isPending ? '加载频道列表中…' : '暂无已物化的频道路由记录。'}
-            </div>
-          ) : (
-            (channelsQuery.data?.items ?? []).map((channel) => {
-              const rowKey = `${channel.platform}:${channel.channelId}`
-              return (
-                <ChannelRoutingRow
-                  key={rowKey}
-                  channel={channel}
-                  isReadOnly={props.isReadOnly}
-                  isSaving={savingChannelKey === rowKey}
-                  onSave={(routingMode, primaryBotId) =>
-                    setPendingRoutingChange({
-                      platform: channel.platform,
-                      channelId: channel.channelId,
-                      routingMode,
-                      primaryBotId,
-                    })
-                  }
-                />
-              )
-            })
-          )}
-        </div>
-      )}
+      <ChannelsRoutingList
+        channels={channels}
+        isPending={channelsQuery.isPending}
+        error={channelsQuery.error}
+        isReadOnly={props.isReadOnly}
+        savingChannelKey={savingChannelKey}
+        onRequestSave={setPendingRoutingChange}
+      />
       <ConfirmDialog
         isOpen={pendingRoutingChange !== null}
         title="确认更新频道路由模式"
-        description={
-          pendingRoutingChange !== null
-            ? `确定要将频道 ${pendingRoutingChange.platform}/${pendingRoutingChange.channelId} 的路由模式修改为「${pendingRoutingChange.routingMode}」${
-                pendingRoutingChange.primaryBotId
-                  ? `（主 Bot：${pendingRoutingChange.primaryBotId}）`
-                  : ''
-              }吗？该变更将立即影响线上消息分发。`
-            : ''
-        }
+        description={buildConfirmRoutingDescription(pendingRoutingChange)}
         confirmLabel="确认应用"
         tone="primary"
         isPending={updateRoutingMutation.isPending}
         onCancel={() => setPendingRoutingChange(null)}
         onConfirm={() => {
-          if (pendingRoutingChange !== null) {
-            const payload = pendingRoutingChange
-            setPendingRoutingChange(null)
-            updateRoutingMutation.mutate(payload)
-          }
+          if (pendingRoutingChange === null) return
+          const payload = pendingRoutingChange
+          setPendingRoutingChange(null)
+          updateRoutingMutation.mutate(payload)
         }}
       />
     </section>
@@ -564,6 +606,7 @@ function RoutingDiagnosticRow(props: {
 
 function RoutingDiagnosticsSection(props: {
   readonly rpcClient: ControlPlaneRpcClient
+  readonly onInspect?: (title: string, payload: unknown) => void
 }): JSX.Element {
   const openInspector = useStudioStore((state) => state.openInspector)
   const [reasonCodeFilter, setReasonCodeFilter] = useState<ControlPlaneRoutingReasonCode | ''>('')
@@ -597,13 +640,7 @@ function RoutingDiagnosticsSection(props: {
         onRefresh={() => void diagnosticsQuery.refetch()}
       />
       {isServiceUnavailableError(diagnosticsQuery.error) ? (
-        <div
-          role="alert"
-          className="px-3 py-2 text-xs rounded border border-[var(--studio-warn-border)] bg-[var(--studio-warn-soft)] text-[var(--studio-warn)] flex items-center gap-2"
-        >
-          <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-          <span>运行时路由诊断环 (`ctx.runtime`) 当前未就绪 (503)。</span>
-        </div>
+        <ServiceUnavailableAlert message="运行时路由诊断环 (`ctx.runtime`) 当前未就绪 (503)。" />
       ) : (
         <div className="border border-[var(--studio-hairline)] rounded bg-[var(--studio-surface)] divide-y divide-[var(--studio-hairline)]">
           {items.length === 0 ? (
@@ -615,7 +652,14 @@ function RoutingDiagnosticsSection(props: {
               <RoutingDiagnosticRow
                 key={`${entry.traceId}-${entry.messageId}-${String(index)}`}
                 entry={entry}
-                onInspect={() => openInspector(buildDiagnosticInspectorRecord(entry))}
+                onInspect={() => {
+                  const record = buildDiagnosticInspectorRecord(entry)
+                  if (props.onInspect) {
+                    props.onInspect(record.title, record.fields)
+                  } else {
+                    openInspector(record)
+                  }
+                }}
               />
             ))
           )}
@@ -643,7 +687,7 @@ export function ChannelsPage(props: ChannelsPageProps): JSX.Element {
       )}
       <OnlineBotsSection rpcClient={props.rpcClient} />
       <ChannelsRoutingSection rpcClient={props.rpcClient} isReadOnly={isReadOnly} />
-      <RoutingDiagnosticsSection rpcClient={props.rpcClient} />
+      <RoutingDiagnosticsSection rpcClient={props.rpcClient} onInspect={props.onInspect} />
     </div>
   )
 }

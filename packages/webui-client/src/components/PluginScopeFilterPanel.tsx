@@ -31,6 +31,7 @@ import {
   serializeEditorTreeToAst,
 } from '../lib/filter-model.ts'
 import {
+  coerceEntryFilterAst,
   compilePresetToFilter,
   decompileFilterToPreset,
   KNOWN_SCOPE_PLATFORMS,
@@ -123,19 +124,6 @@ function isGuildListMode(mode: PluginScopePresetMode): boolean {
   return (
     mode === PluginScopePresetMode.GUILD_ALLOWLIST || mode === PluginScopePresetMode.GUILD_BLOCKLIST
   )
-}
-
-function coerceEntryFilterAst(
-  rawFilter: string | Readonly<Record<string, unknown>> | undefined,
-): FilterAst | null {
-  if (
-    !rawFilter ||
-    typeof rawFilter !== 'object' ||
-    typeof (rawFilter as { op?: unknown }).op !== 'string'
-  ) {
-    return null
-  }
-  return rawFilter as unknown as FilterAst
 }
 
 function formatPanelRpcError(error: unknown, fallback: string): string {

@@ -27,9 +27,16 @@ import {
   type PluginCustomNavPageProps,
   type PluginUiModuleImporter,
 } from '../lib/plugin-ui-loader.ts'
+import { isPluginIdMatchingPackage } from '../lib/router.ts'
 import { type ControlPlaneRpcClient, invokeClientRawRpc } from '../lib/rpc-client.ts'
 import { isSafeMcpAppEntryUrl, McpAppSandbox } from './McpAppSandbox.tsx'
+import { SandboxAppSessionPane } from './SandboxAppSessionPane.tsx'
 import { SchemaForm, type SchemaFormNotifyFn, SecretVaultField } from './schema-form/index.ts'
+
+const SANDBOX_IFRAME_MCP = 'iframe-mcp'
+const UI_MODE_HYBRID = 'hybrid'
+const DEFAULT_THEME = 'light' as const
+const CONFIG_APP_ID_SUFFIX = '-config'
 
 /** Props accepted by {@link PluginUiHost}. */
 export interface PluginUiHostProps {
@@ -63,6 +70,8 @@ export interface PluginUiHostProps {
   readonly moduleImporter?: PluginUiModuleImporter
   /** Optional matching MCP App descriptor when `sandbox === 'iframe-mcp'`. */
   readonly registeredMcpApp?: McpAppManifestEntry
+  /** Optional full manifest MCP App list used to auto-match `iframe-mcp` entries. */
+  readonly mcpApps?: readonly McpAppManifestEntry[]
 }
 
 interface PluginUiErrorBoundaryProps {
@@ -210,43 +219,35 @@ function DomMountedCustomPlugin<TProps>(props: {
   return <div ref={containerRef} data-plugin-ui-dom-root />
 }
 
-/**
- * Dual-track plugin UI renderer hosting author-owned custom frontends (`inline-esm` or
- * `iframe-mcp`) in `custom` or `hybrid` mode, wrapped in an isolated `PluginUiErrorBoundary`
- * with instant fallback to `<SchemaForm />` or JSONC source.
- */
-export function PluginUiHost(props: PluginUiHostProps): JSX.Element {
+function buildReloadableEntryUrl(entryUrl: string, reloadNonce: number): string {
+  if (reloadNonce <= 0) return entryUrl
+  const separator = entryUrl.includes('?') ? '&' : '?'
+  return `${entryUrl}${separator}reload=${String(reloadNonce)}`
+}
+
+function useCustomPluginUiModule<TProps>(params: {
+  readonly isIframeSandbox: boolean
+  readonly entryUrl: string | undefined
+  readonly missingEntryMessage: string
+  readonly rpcClient: ControlPlaneRpcClient
+  readonly notify: SchemaFormNotifyFn
+  readonly moduleImporter?: PluginUiModuleImporter
+}) {
   const [reloadNonce, setReloadNonce] = useState(0)
-  const [loadedModule, setLoadedModule] =
-    useState<LoadedPluginUiModule<PluginCustomConfigProps> | null>(null)
+  const [loadedModule, setLoadedModule] = useState<LoadedPluginUiModule<TProps> | null>(null)
   const [loadError, setLoadError] = useState<string | null>(null)
   const [isLoading, setIsLoading] = useState(false)
 
-  const notify: SchemaFormNotifyFn = useMemo(
-    () => props.onNotify ?? (() => undefined),
-    [props.onNotify],
-  )
-  const theme = props.theme ?? 'light'
-  const readOnly = Boolean(props.readOnly)
-  const isIframeSandbox = props.manifest.ui.sandbox === 'iframe-mcp'
+  useEffect(() => {
+    if (params.isIframeSandbox) return
+    installElysiaStudioSdk(params.rpcClient, params.notify)
+  }, [params.isIframeSandbox, params.notify, params.rpcClient])
 
   useEffect(() => {
-    if (isIframeSandbox) return
-    installElysiaStudioSdk(props.rpcClient, notify)
-  }, [isIframeSandbox, notify, props.rpcClient])
-
-  useEffect(() => {
-    if (isIframeSandbox) return
-    const stylesUrl = buildPluginUiAssetUrl(props.pluginId, props.manifest.ui.styles)
-    return attachPluginStylesheet(props.pluginId, stylesUrl)
-  }, [isIframeSandbox, props.manifest.ui.styles, props.pluginId])
-
-  useEffect(() => {
-    if (isIframeSandbox) return
-    const entryUrl = props.customEntryUrl
-    if (!entryUrl) {
+    if (params.isIframeSandbox) return
+    if (!params.entryUrl) {
       setLoadedModule(null)
-      setLoadError('插件声明了自定义前端，但未提供有效的 entry 入口文件')
+      setLoadError(params.missingEntryMessage)
       return
     }
 
@@ -254,21 +255,18 @@ export function PluginUiHost(props: PluginUiHostProps): JSX.Element {
     setIsLoading(true)
     setLoadError(null)
     setLoadedModule(null)
-    const effectiveEntryUrl =
-      reloadNonce > 0
-        ? `${entryUrl}${entryUrl.includes('?') ? '&' : '?'}reload=${String(reloadNonce)}`
-        : entryUrl
+    const effectiveEntryUrl = buildReloadableEntryUrl(params.entryUrl, reloadNonce)
 
-    void loadPluginUiModule<PluginCustomConfigProps>(effectiveEntryUrl, {
-      importer: props.moduleImporter,
+    void loadPluginUiModule<TProps>(effectiveEntryUrl, {
+      importer: params.moduleImporter,
     })
-      .then((mod) => {
-        if (isCancelled) return
-        setLoadedModule(mod)
+      .then((loadedUiModule) => {
+        if (!isCancelled) setLoadedModule(loadedUiModule)
       })
       .catch((error: unknown) => {
-        if (isCancelled) return
-        setLoadError(error instanceof Error ? error.message : String(error))
+        if (!isCancelled) {
+          setLoadError(error instanceof Error ? error.message : String(error))
+        }
       })
       .finally(() => {
         if (!isCancelled) setIsLoading(false)
@@ -277,28 +275,155 @@ export function PluginUiHost(props: PluginUiHostProps): JSX.Element {
     return () => {
       isCancelled = true
     }
-  }, [isIframeSandbox, props.customEntryUrl, props.moduleImporter, reloadNonce])
+  }, [
+    params.entryUrl,
+    params.isIframeSandbox,
+    params.missingEntryMessage,
+    params.moduleImporter,
+    reloadNonce,
+  ])
 
   const handleRetry = (): void => {
     setLoadError(null)
-    setReloadNonce((n) => n + 1)
+    setReloadNonce((prevNonce) => prevNonce + 1)
   }
 
+  return { reloadNonce, loadedModule, loadError, isLoading, setLoadError, handleRetry }
+}
+
+function CustomPluginModuleView<TProps extends object>(props: {
+  readonly resetKey: string
+  readonly pluginId: string
+  readonly loadedModule: LoadedPluginUiModule<TProps>
+  readonly pluginProps: TProps
+  readonly hasSchemaFallback: boolean
+  readonly onFallbackToSchema?: () => void
+  readonly onFallbackToJsonc?: () => void
+  readonly onRetry: () => void
+  readonly onMountError: (message: string) => void
+}): JSX.Element {
+  const CustomComponent = props.loadedModule.Component
+  return (
+    <PluginUiErrorBoundary
+      resetKey={props.resetKey}
+      pluginId={props.pluginId}
+      hasSchemaFallback={props.hasSchemaFallback}
+      onFallbackToSchema={props.onFallbackToSchema}
+      onFallbackToJsonc={props.onFallbackToJsonc}
+      onRetry={props.onRetry}
+    >
+      {CustomComponent !== undefined ? (
+        <CustomComponent {...props.pluginProps} />
+      ) : props.loadedModule.mount !== undefined ? (
+        <DomMountedCustomPlugin
+          mountFn={props.loadedModule.mount}
+          pluginProps={props.pluginProps}
+          onMountError={(mountError) => props.onMountError(mountError.message)}
+        />
+      ) : null}
+    </PluginUiErrorBoundary>
+  )
+}
+
+function IframeMcpStage(props: {
+  readonly registeredApp: McpAppManifestEntry | null
+  readonly fallbackApp: McpAppManifestEntry | null
+  readonly rpcClient: ControlPlaneRpcClient
+  readonly theme: 'light' | 'dark'
+  readonly notify: SchemaFormNotifyFn
+  readonly pluginId: string
+  readonly degradedReason: string
+  readonly hasSchemaFallback: boolean
+  readonly onFallbackToSchema?: () => void
+  readonly onFallbackToJsonc?: () => void
+  readonly onRetry: () => void
+}): JSX.Element {
+  if (props.registeredApp !== null) {
+    return (
+      <SandboxAppSessionPane
+        app={props.registeredApp}
+        rpcClient={props.rpcClient}
+        themeMode={props.theme}
+        shouldShowMetaStrip={false}
+        onToast={(toast) => props.notify(toast.message, toast.tone)}
+      />
+    )
+  }
+  if (props.fallbackApp !== null) {
+    return (
+      <McpAppSandbox
+        app={props.fallbackApp}
+        themeMode={props.theme}
+        onToast={(toast) => props.notify(toast.message, toast.tone)}
+      />
+    )
+  }
+  return (
+    <PluginUiDegradedPanel
+      pluginId={props.pluginId}
+      reason={props.degradedReason}
+      hasSchemaFallback={props.hasSchemaFallback}
+      onFallbackToSchema={props.onFallbackToSchema}
+      onFallbackToJsonc={props.onFallbackToJsonc}
+      onRetry={props.onRetry}
+    />
+  )
+}
+
+/**
+ * Dual-track plugin UI renderer hosting author-owned custom frontends (`inline-esm` or
+ * `iframe-mcp`) in `custom` or `hybrid` mode, wrapped in an isolated `PluginUiErrorBoundary`
+ * with instant fallback to `<SchemaForm />` or JSONC source.
+ *
+ * @param props - Plugin manifest, entry config draft, projected schema, and fallback handlers.
+ * @returns Sandboxed or inline-ESM custom plugin UI with optional hybrid SchemaForm.
+ */
+export function PluginUiHost(props: PluginUiHostProps): JSX.Element {
+  const notify: SchemaFormNotifyFn = useMemo(
+    () => props.onNotify ?? (() => undefined),
+    [props.onNotify],
+  )
+  const theme = props.theme ?? DEFAULT_THEME
+  const isReadOnly = Boolean(props.readOnly)
+  const isIframeSandbox = props.manifest.ui.sandbox === SANDBOX_IFRAME_MCP
+
+  useEffect(() => {
+    if (isIframeSandbox) return
+    const stylesUrl = buildPluginUiAssetUrl(props.pluginId, props.manifest.ui.styles)
+    return attachPluginStylesheet(props.pluginId, stylesUrl)
+  }, [isIframeSandbox, props.manifest.ui.styles, props.pluginId])
+
+  const moduleState = useCustomPluginUiModule<PluginCustomConfigProps>({
+    isIframeSandbox,
+    entryUrl: props.customEntryUrl,
+    missingEntryMessage: '插件声明了自定义前端，但未提供有效的 entry 入口文件',
+    rpcClient: props.rpcClient,
+    notify,
+    moduleImporter: props.moduleImporter,
+  })
+
   if (isIframeSandbox) {
-    const mcpApp: McpAppManifestEntry | null =
+    const matchedRegisteredApp: McpAppManifestEntry | null =
       props.registeredMcpApp ??
-      (props.customEntryUrl && isSafeMcpAppEntryUrl(props.customEntryUrl, props.pluginId)
+      props.mcpApps?.find(
+        (app) =>
+          isPluginIdMatchingPackage(app.pluginId, props.pluginId) ||
+          (props.customEntryUrl !== undefined && app.entryUrl === props.customEntryUrl),
+      ) ??
+      null
+    const fallbackMcpApp: McpAppManifestEntry | null =
+      props.customEntryUrl && isSafeMcpAppEntryUrl(props.customEntryUrl, props.pluginId)
         ? {
             pluginId: props.pluginId,
-            appId: `${props.pluginId}-config`,
+            appId: `${props.pluginId}${CONFIG_APP_ID_SUFFIX}`,
             title: props.manifest.displayName,
             entryUrl: props.customEntryUrl,
             allowedRpcs: [],
             assetHash: props.manifest.version,
           }
-        : null)
+        : null
 
-    if (mcpApp === null) {
+    if (matchedRegisteredApp === null && fallbackMcpApp === null) {
       return (
         <PluginUiDegradedPanel
           pluginId={props.pluginId}
@@ -306,26 +431,34 @@ export function PluginUiHost(props: PluginUiHostProps): JSX.Element {
           hasSchemaFallback={props.projectedSchema !== null}
           onFallbackToSchema={props.onFallbackToSchema}
           onFallbackToJsonc={props.onFallbackToJsonc}
-          onRetry={handleRetry}
+          onRetry={moduleState.handleRetry}
         />
       )
     }
 
     return (
       <div className="space-y-4" data-plugin-ui-mode={props.manifest.ui.mode}>
-        <McpAppSandbox
-          app={mcpApp}
-          themeMode={theme}
-          onToast={(toast) => notify(toast.message, toast.tone)}
+        <IframeMcpStage
+          registeredApp={matchedRegisteredApp}
+          fallbackApp={fallbackMcpApp}
+          rpcClient={props.rpcClient}
+          theme={theme}
+          notify={notify}
+          pluginId={props.pluginId}
+          degradedReason={`iframe-mcp 沙箱入口 "${props.customEntryUrl ?? '(空)'}" 未注册为受信任 MCP App`}
+          hasSchemaFallback={props.projectedSchema !== null}
+          onFallbackToSchema={props.onFallbackToSchema}
+          onFallbackToJsonc={props.onFallbackToJsonc}
+          onRetry={moduleState.handleRetry}
         />
-        {props.manifest.ui.mode === 'hybrid' && props.projectedSchema !== null ? (
+        {props.manifest.ui.mode === UI_MODE_HYBRID && props.projectedSchema !== null ? (
           <SchemaForm
             projectedSchema={props.projectedSchema}
             value={props.value}
             onChange={props.onChange}
             rpcClient={props.rpcClient}
             entryId={props.entry?.id}
-            readOnly={readOnly}
+            readOnly={isReadOnly}
             onNotify={notify}
           />
         ) : null}
@@ -333,20 +466,20 @@ export function PluginUiHost(props: PluginUiHostProps): JSX.Element {
     )
   }
 
-  if (loadError !== null) {
+  if (moduleState.loadError !== null) {
     return (
       <PluginUiDegradedPanel
         pluginId={props.pluginId}
-        reason={loadError}
+        reason={moduleState.loadError}
         hasSchemaFallback={props.projectedSchema !== null}
         onFallbackToSchema={props.onFallbackToSchema}
         onFallbackToJsonc={props.onFallbackToJsonc}
-        onRetry={handleRetry}
+        onRetry={moduleState.handleRetry}
       />
     )
   }
 
-  if (isLoading || loadedModule === null) {
+  if (moduleState.isLoading || moduleState.loadedModule === null) {
     return (
       <div
         data-plugin-ui-loading
@@ -370,37 +503,27 @@ export function PluginUiHost(props: PluginUiHostProps): JSX.Element {
     rpcClient: props.rpcClient,
     callRpc: (rpcKey, input = {}, signal) =>
       invokeClientRawRpc(props.rpcClient, rpcKey, input, signal),
-    readOnly,
+    readOnly: isReadOnly,
     theme,
     notify,
   }
 
-  const CustomComponent = loadedModule.Component
   const shouldAppendSchemaForm =
-    props.manifest.ui.mode === 'hybrid' &&
-    !loadedModule.embedsSchemaForm &&
-    props.projectedSchema !== null
+    props.manifest.ui.mode === UI_MODE_HYBRID && !moduleState.loadedModule.embedsSchemaForm
 
   return (
     <div className="space-y-4" data-plugin-ui-mode={props.manifest.ui.mode}>
-      <PluginUiErrorBoundary
-        resetKey={`${props.pluginId}:${props.customEntryUrl ?? ''}:${String(reloadNonce)}`}
+      <CustomPluginModuleView
+        resetKey={`${props.pluginId}:${props.customEntryUrl ?? ''}:${String(moduleState.reloadNonce)}`}
         pluginId={props.pluginId}
+        loadedModule={moduleState.loadedModule}
+        pluginProps={pluginProps}
         hasSchemaFallback={props.projectedSchema !== null}
         onFallbackToSchema={props.onFallbackToSchema}
         onFallbackToJsonc={props.onFallbackToJsonc}
-        onRetry={handleRetry}
-      >
-        {CustomComponent !== undefined ? (
-          <CustomComponent {...pluginProps} />
-        ) : loadedModule.mount !== undefined ? (
-          <DomMountedCustomPlugin
-            mountFn={loadedModule.mount}
-            pluginProps={pluginProps}
-            onMountError={(err) => setLoadError(err.message)}
-          />
-        ) : null}
-      </PluginUiErrorBoundary>
+        onRetry={moduleState.handleRetry}
+        onMountError={moduleState.setLoadError}
+      />
 
       {shouldAppendSchemaForm && props.projectedSchema !== null ? (
         <SchemaForm
@@ -409,7 +532,7 @@ export function PluginUiHost(props: PluginUiHostProps): JSX.Element {
           onChange={props.onChange}
           rpcClient={props.rpcClient}
           entryId={props.entry?.id}
-          readOnly={readOnly}
+          readOnly={isReadOnly}
           onNotify={notify}
         />
       ) : null}
@@ -431,69 +554,31 @@ export interface PluginCustomNavPageHostProps {
 /**
  * Isolated host mounting a plugin-contributed dynamic sidebar navigation page (`navPage.entryUrl`)
  * via either `inline-esm` or `iframe-mcp` with ErrorBoundary fault isolation.
+ *
+ * @param props - Registered navigation page metadata, RPC client, theme, and optional MCP App.
+ * @returns Sandboxed or inline-ESM custom navigation page host.
  */
 export function PluginCustomNavPageHost(props: PluginCustomNavPageHostProps): JSX.Element {
-  const [reloadNonce, setReloadNonce] = useState(0)
-  const [loadedModule, setLoadedModule] =
-    useState<LoadedPluginUiModule<PluginCustomNavPageProps> | null>(null)
-  const [loadError, setLoadError] = useState<string | null>(null)
-  const [isLoading, setIsLoading] = useState(false)
-
   const notify: SchemaFormNotifyFn = useMemo(
     () => props.onNotify ?? (() => undefined),
     [props.onNotify],
   )
-  const theme = props.theme ?? 'light'
-  const readOnly = Boolean(props.readOnly)
-  const isIframe = props.navPage.sandbox === 'iframe-mcp'
+  const theme = props.theme ?? DEFAULT_THEME
+  const isReadOnly = Boolean(props.readOnly)
+  const isIframeSandbox = props.navPage.sandbox === SANDBOX_IFRAME_MCP
 
-  useEffect(() => {
-    if (isIframe) return
-    installElysiaStudioSdk(props.rpcClient, notify)
-  }, [isIframe, notify, props.rpcClient])
+  const moduleState = useCustomPluginUiModule<PluginCustomNavPageProps>({
+    isIframeSandbox,
+    entryUrl: props.navPage.entryUrl,
+    missingEntryMessage: '插件自定义导航页缺少 entryUrl',
+    rpcClient: props.rpcClient,
+    notify,
+    moduleImporter: props.moduleImporter,
+  })
 
-  useEffect(() => {
-    if (isIframe) return
-    const entryUrl = props.navPage.entryUrl
-    if (!entryUrl) {
-      setLoadError('插件自定义导航页缺少 entryUrl')
-      return
-    }
-    let isCancelled = false
-    setIsLoading(true)
-    setLoadError(null)
-    setLoadedModule(null)
-    const effectiveEntryUrl =
-      reloadNonce > 0
-        ? `${entryUrl}${entryUrl.includes('?') ? '&' : '?'}reload=${String(reloadNonce)}`
-        : entryUrl
-    void loadPluginUiModule<PluginCustomNavPageProps>(effectiveEntryUrl, {
-      importer: props.moduleImporter,
-    })
-      .then((mod) => {
-        if (!isCancelled) setLoadedModule(mod)
-      })
-      .catch((error: unknown) => {
-        if (!isCancelled) setLoadError(error instanceof Error ? error.message : String(error))
-      })
-      .finally(() => {
-        if (!isCancelled) setIsLoading(false)
-      })
-    return () => {
-      isCancelled = true
-    }
-  }, [isIframe, props.moduleImporter, props.navPage.entryUrl, reloadNonce])
-
-  const handleRetry = (): void => {
-    setLoadError(null)
-    setReloadNonce((n) => n + 1)
-  }
-
-  if (isIframe) {
-    const mcpApp: McpAppManifestEntry | null =
-      props.registeredMcpApp ??
-      (props.navPage.entryUrl &&
-      isSafeMcpAppEntryUrl(props.navPage.entryUrl, props.navPage.pluginId)
+  if (isIframeSandbox) {
+    const fallbackMcpApp: McpAppManifestEntry | null =
+      props.navPage.entryUrl && isSafeMcpAppEntryUrl(props.navPage.entryUrl, props.navPage.pluginId)
         ? {
             pluginId: props.navPage.pluginId,
             appId: props.navPage.id,
@@ -502,38 +587,34 @@ export function PluginCustomNavPageHost(props: PluginCustomNavPageHostProps): JS
             allowedRpcs: [],
             assetHash: props.navPage.id,
           }
-        : null)
-    if (mcpApp === null) {
-      return (
-        <PluginUiDegradedPanel
-          pluginId={props.navPage.pluginId}
-          reason={`导航页「${props.navPage.title}」的 iframe-mcp 入口无效或未注册`}
-          hasSchemaFallback={false}
-          onRetry={handleRetry}
-        />
-      )
-    }
+        : null
     return (
-      <McpAppSandbox
-        app={mcpApp}
-        themeMode={theme}
-        onToast={(toast) => notify(toast.message, toast.tone)}
+      <IframeMcpStage
+        registeredApp={props.registeredMcpApp ?? null}
+        fallbackApp={fallbackMcpApp}
+        rpcClient={props.rpcClient}
+        theme={theme}
+        notify={notify}
+        pluginId={props.navPage.pluginId}
+        degradedReason={`导航页「${props.navPage.title}」的 iframe-mcp 入口无效或未注册`}
+        hasSchemaFallback={false}
+        onRetry={moduleState.handleRetry}
       />
     )
   }
 
-  if (loadError !== null) {
+  if (moduleState.loadError !== null) {
     return (
       <PluginUiDegradedPanel
         pluginId={props.navPage.pluginId}
-        reason={loadError}
+        reason={moduleState.loadError}
         hasSchemaFallback={false}
-        onRetry={handleRetry}
+        onRetry={moduleState.handleRetry}
       />
     )
   }
 
-  if (isLoading || loadedModule === null) {
+  if (moduleState.isLoading || moduleState.loadedModule === null) {
     return (
       <div className="flex items-center gap-2 px-4 py-8 text-xs text-[var(--studio-ink-muted)]">
         <Loader2 className="w-4 h-4 animate-spin text-[var(--studio-accent)]" />
@@ -548,28 +629,20 @@ export function PluginCustomNavPageHost(props: PluginCustomNavPageHostProps): JS
     rpcClient: props.rpcClient,
     callRpc: (rpcKey, input = {}, signal) =>
       invokeClientRawRpc(props.rpcClient, rpcKey, input, signal),
-    readOnly,
+    readOnly: isReadOnly,
     theme,
     notify,
   }
-  const CustomComponent = loadedModule.Component
 
   return (
-    <PluginUiErrorBoundary
-      resetKey={`${props.navPage.id}:${props.navPage.entryUrl ?? ''}:${String(reloadNonce)}`}
+    <CustomPluginModuleView
+      resetKey={`${props.navPage.id}:${props.navPage.entryUrl ?? ''}:${String(moduleState.reloadNonce)}`}
       pluginId={props.navPage.pluginId}
+      loadedModule={moduleState.loadedModule}
+      pluginProps={pageProps}
       hasSchemaFallback={false}
-      onRetry={handleRetry}
-    >
-      {CustomComponent !== undefined ? (
-        <CustomComponent {...pageProps} />
-      ) : loadedModule.mount !== undefined ? (
-        <DomMountedCustomPlugin
-          mountFn={loadedModule.mount}
-          pluginProps={pageProps}
-          onMountError={(err) => setLoadError(err.message)}
-        />
-      ) : null}
-    </PluginUiErrorBoundary>
+      onRetry={moduleState.handleRetry}
+      onMountError={moduleState.setLoadError}
+    />
   )
 }

@@ -241,6 +241,26 @@ export function compilePresetToFilter(preset: ScopePresetDraft): FilterAst | nul
 }
 
 /**
+ * Coerce a raw plugin entry `filter` field into a typed {@link FilterAst} when it already carries
+ * an object AST shape (`{ op: string, ... }`). Returns `null` for absent or non-AST values.
+ *
+ * @param rawFilter - Raw `entry.filter` value from the control plane API.
+ * @returns Typed {@link FilterAst} node or `null`.
+ */
+export function coerceEntryFilterAst(
+  rawFilter: string | Readonly<Record<string, unknown>> | undefined,
+): FilterAst | null {
+  if (
+    !rawFilter ||
+    typeof rawFilter !== 'object' ||
+    typeof (rawFilter as { op?: unknown }).op !== 'string'
+  ) {
+    return null
+  }
+  return rawFilter as unknown as FilterAst
+}
+
+/**
  * Build a concise Chinese badge summary describing a plugin's static scope filter and
  * optional count of dynamic per-channel override rules.
  *
