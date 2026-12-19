@@ -1,4 +1,11 @@
-import type { AuthLoginRequest, AuthStatusResponse, RpcManifest } from '@elysia-ai/webui/contracts'
+import type {
+  AgentOnboardingStatusOutput,
+  AuthLoginRequest,
+  AuthStatusResponse,
+  ControlPlaneInstalledPluginSummary,
+  LlmListModelsOutput,
+  RpcManifest,
+} from '@elysia-ai/webui/contracts'
 import * as Dialog from '@radix-ui/react-dialog'
 import * as Tooltip from '@radix-ui/react-tooltip'
 import {
@@ -23,51 +30,63 @@ import {
   WsStatusBadge,
 } from './components/WsStatusBadge.tsx'
 import {
+  isPluginIdMatchingPackage,
+  type NavigateStudioRouteOptions,
+  parseStudioLocation,
+  type StudioRoute,
+  StudioRouteKind,
+  useStudioRoute,
+} from './lib/router.ts'
+import {
   type ControlPlaneRpcClient,
   createUnauthenticatedStatus,
   defaultRpcClient,
   isUnauthorizedError,
+  resolveRuntimeBasePath,
   STUDIO_QUERY_KEYS,
 } from './lib/rpc-client.ts'
-import { type StudioInspectorRecord, useStudioStore } from './lib/store.ts'
+import {
+  hasStoredSidebarPreference,
+  type StudioInspectorRecord,
+  useStudioStore,
+} from './lib/store.ts'
 import {
   AGENT_TURN_DELTA_TOPIC,
   type ControlPlaneWsManager,
   type ControlPlaneWsOptions,
   createControlPlaneWsClient,
 } from './lib/ws-client.ts'
-import { ChannelsPage } from './pages/ChannelsPage.tsx'
-import { ChatPage } from './pages/ChatPage.tsx'
+import { AgentWorkspacePage } from './pages/AgentWorkspacePage.tsx'
 import { ConfigPage } from './pages/ConfigPage.tsx'
 import { DashboardPage } from './pages/DashboardPage.tsx'
-import { FiltersPage } from './pages/FiltersPage.tsx'
 import { LogsPage } from './pages/LogsPage.tsx'
-import { MemoryPage } from './pages/MemoryPage.tsx'
-import { PermissionsPage } from './pages/PermissionsPage.tsx'
-import { PluginsPage } from './pages/PluginsPage.tsx'
+import { PluginsHubPage } from './pages/PluginsHubPage.tsx'
+import { PluginWorkbenchPage } from './pages/PluginWorkbenchPage.tsx'
+import { SplashOnboardingPage } from './pages/SplashOnboardingPage.tsx'
 
 const QUERY_STALE_TIME_MS = 10_000
 const DEFAULT_QUERY_RETRY_COUNT = 1
 const TOOLTIP_DELAY_MS = 300
 const JSON_INDENT_SPACES = 2
 const DEFAULT_INSPECTOR_TITLE = '详情 Inspector'
+const DEFAULT_UNSAVED_DRAFT_LABEL = '当前表单'
 
-const ROUTE_TO_STUDIO_PAGE: Readonly<Record<string, StudioPage>> = {
-  '/': StudioPage.DASHBOARD,
-  '/dashboard': StudioPage.DASHBOARD,
-  '/plugins': StudioPage.PLUGINS,
-  '/market': StudioPage.PLUGINS,
-  '/config': StudioPage.CONFIG,
-  '/filters': StudioPage.FILTERS,
-  '/permissions': StudioPage.PERMISSIONS,
-  '/channels': StudioPage.CHANNELS,
-  '/memory': StudioPage.MEMORY,
-  '/memories': StudioPage.MEMORY,
-  '/logs': StudioPage.LOGS,
-  '/chat': StudioPage.CHAT,
-  '/extensions': StudioPage.EXTENSIONS,
-  '/studio': StudioPage.EXTENSIONS,
-}
+const PLUGIN_PACKAGE_RUNTIME = '@elysia-ai/plugin-runtime'
+const PLUGIN_PACKAGE_MEMORY = '@elysia-ai/plugin-memory'
+const TAB_FILTERS = 'filters'
+const TAB_PERMISSIONS = 'permissions'
+const TAB_CHANNELS = 'channels'
+const TAB_MEMORY = 'memory'
+const HUB_TAB_LLM = 'llm'
+
+const SIDEBAR_AUTO_EXPAND_ROUTE_KINDS: ReadonlySet<StudioRouteKind> = new Set([
+  StudioRouteKind.PLUGINS,
+  StudioRouteKind.PLUGIN_DETAIL,
+  StudioRouteKind.SYSTEM_STATUS,
+  StudioRouteKind.SYSTEM_LOGS,
+  StudioRouteKind.SYSTEM_CONFIG,
+  StudioRouteKind.SYSTEM_SANDBOX,
+])
 
 /** Props accepted by `App`. */
 export interface AppProps {
@@ -90,6 +109,121 @@ function isAuthStatusQueryKey(queryKey: readonly unknown[]): boolean {
     queryKey[1] === STUDIO_QUERY_KEYS.authStatus[1] &&
     queryKey[2] === STUDIO_QUERY_KEYS.authStatus[2]
   )
+}
+
+function normalizeBasePath(rawBase: string): string {
+  if (rawBase.length === 0 || rawBase === '/') return ''
+  return rawBase.endsWith('/') ? rawBase.slice(0, -1) : rawBase
+}
+
+function isRootLandingPath(): boolean {
+  if (typeof window === 'undefined') return true
+  const normalizedBase = normalizeBasePath(resolveRuntimeBasePath())
+  let pathname = window.location.pathname || '/'
+  if (normalizedBase.length > 0 && pathname.startsWith(normalizedBase)) {
+    pathname = pathname.slice(normalizedBase.length) || '/'
+  }
+  return pathname === '/' || pathname === ''
+}
+
+function deriveIsOnboardingNeeded(
+  onboardingData: AgentOnboardingStatusOutput | undefined,
+  llmModelsData: LlmListModelsOutput | undefined,
+): boolean {
+  if (typeof onboardingData?.needsSetup === 'boolean') {
+    return onboardingData.needsSetup
+  }
+  return (
+    Array.isArray(llmModelsData?.items) &&
+    llmModelsData.items.length === 0 &&
+    typeof llmModelsData.defaultModel === 'string'
+  )
+}
+
+function isSameStudioRoute(left: StudioRoute, right: StudioRoute): boolean {
+  if (left.kind !== right.kind) return false
+  switch (left.kind) {
+    case StudioRouteKind.CHAT:
+      return right.kind === StudioRouteKind.CHAT && left.sessionId === right.sessionId
+    case StudioRouteKind.PLUGINS:
+      return right.kind === StudioRouteKind.PLUGINS && left.hubTab === right.hubTab
+    case StudioRouteKind.PLUGIN_DETAIL:
+      return (
+        right.kind === StudioRouteKind.PLUGIN_DETAIL &&
+        left.packageName === right.packageName &&
+        left.entryId === right.entryId &&
+        left.tab === right.tab
+      )
+    case StudioRouteKind.SYSTEM_STATUS:
+      return right.kind === StudioRouteKind.SYSTEM_STATUS && left.tab === right.tab
+    case StudioRouteKind.CUSTOM_NAV:
+      return right.kind === StudioRouteKind.CUSTOM_NAV && left.navPageId === right.navPageId
+    default:
+      return true
+  }
+}
+
+function mapRouteToStudioPage(route: StudioRoute): StudioPage {
+  switch (route.kind) {
+    case StudioRouteKind.PLUGINS:
+    case StudioRouteKind.PLUGIN_DETAIL:
+      return StudioPage.PLUGINS
+    case StudioRouteKind.SYSTEM_STATUS:
+      return StudioPage.DASHBOARD
+    case StudioRouteKind.SYSTEM_LOGS:
+      return StudioPage.LOGS
+    case StudioRouteKind.SYSTEM_CONFIG:
+      return StudioPage.CONFIG
+    case StudioRouteKind.SYSTEM_SANDBOX:
+      return StudioPage.EXTENSIONS
+    case StudioRouteKind.CUSTOM_NAV:
+      return StudioPage.CUSTOM_NAV
+    case StudioRouteKind.CHAT:
+    case StudioRouteKind.SPLASH:
+      return StudioPage.CHAT
+  }
+}
+
+function mapStudioPageToRoute(page: StudioPage): StudioRoute {
+  switch (page) {
+    case StudioPage.DASHBOARD:
+      return { kind: StudioRouteKind.SYSTEM_STATUS }
+    case StudioPage.PLUGINS:
+      return { kind: StudioRouteKind.PLUGINS }
+    case StudioPage.CONFIG:
+      return { kind: StudioRouteKind.SYSTEM_CONFIG }
+    case StudioPage.FILTERS:
+      return {
+        kind: StudioRouteKind.PLUGIN_DETAIL,
+        packageName: PLUGIN_PACKAGE_RUNTIME,
+        tab: TAB_FILTERS,
+      }
+    case StudioPage.PERMISSIONS:
+      return {
+        kind: StudioRouteKind.PLUGIN_DETAIL,
+        packageName: PLUGIN_PACKAGE_RUNTIME,
+        tab: TAB_PERMISSIONS,
+      }
+    case StudioPage.CHANNELS:
+      return {
+        kind: StudioRouteKind.PLUGIN_DETAIL,
+        packageName: PLUGIN_PACKAGE_RUNTIME,
+        tab: TAB_CHANNELS,
+      }
+    case StudioPage.MEMORY:
+      return {
+        kind: StudioRouteKind.PLUGIN_DETAIL,
+        packageName: PLUGIN_PACKAGE_MEMORY,
+        tab: TAB_MEMORY,
+      }
+    case StudioPage.LOGS:
+      return { kind: StudioRouteKind.SYSTEM_LOGS }
+    case StudioPage.EXTENSIONS:
+      return { kind: StudioRouteKind.SYSTEM_SANDBOX }
+    case StudioPage.CHAT:
+    case StudioPage.CUSTOM_NAV:
+      return { kind: StudioRouteKind.CHAT }
+  }
 }
 
 function recoverFromUnauthorizedSession(
@@ -283,85 +417,6 @@ function renderInspectorDetails(record: StudioInspectorRecord | null): JSX.Eleme
   )
 }
 
-interface ActiveWorkspaceParams {
-  readonly activePage: StudioPage
-  readonly activeCustomNavPageId: string | null
-  readonly theme: 'light' | 'dark'
-  readonly rpcClient: ControlPlaneRpcClient
-  readonly isReadOnly: boolean
-  readonly manifest?: RpcManifest
-  readonly isLoadingManifest: boolean
-  readonly manifestError: unknown
-  readonly onRefreshManifest: () => void
-  readonly onOpenRoute: (routePath: string) => void
-}
-
-function renderActiveWorkspace(params: ActiveWorkspaceParams): JSX.Element {
-  const { activePage, rpcClient, isReadOnly } = params
-  if (activePage === StudioPage.PLUGINS) {
-    return (
-      <PluginsPage
-        rpcClient={rpcClient}
-        isReadOnly={isReadOnly}
-        mcpApps={params.manifest?.mcpApps}
-      />
-    )
-  }
-  if (activePage === StudioPage.CUSTOM_NAV && params.activeCustomNavPageId !== null) {
-    const navPage = params.manifest?.navPages?.find(
-      (item) => item.id === params.activeCustomNavPageId,
-    )
-    if (navPage !== undefined) {
-      const matchingMcpApp = params.manifest?.mcpApps.find(
-        (app) => app.entryUrl === navPage.entryUrl || app.pluginId === navPage.pluginId,
-      )
-      return (
-        <div className="p-6">
-          <PluginCustomNavPageHost
-            navPage={navPage}
-            rpcClient={rpcClient}
-            readOnly={isReadOnly}
-            theme={params.theme}
-            registeredMcpApp={matchingMcpApp}
-          />
-        </div>
-      )
-    }
-  }
-  if (activePage === StudioPage.CONFIG) {
-    return <ConfigPage rpcClient={rpcClient} isReadOnly={isReadOnly} />
-  }
-  if (activePage === StudioPage.FILTERS) {
-    return <FiltersPage rpcClient={rpcClient} isReadOnly={isReadOnly} />
-  }
-  if (activePage === StudioPage.PERMISSIONS) {
-    return <PermissionsPage rpcClient={rpcClient} isReadOnly={isReadOnly} />
-  }
-  if (activePage === StudioPage.CHANNELS) {
-    return <ChannelsPage rpcClient={rpcClient} isReadOnly={isReadOnly} />
-  }
-  if (activePage === StudioPage.MEMORY) {
-    return <MemoryPage rpcClient={rpcClient} isReadOnly={isReadOnly} />
-  }
-  if (activePage === StudioPage.LOGS) return <LogsPage rpcClient={rpcClient} />
-  if (activePage === StudioPage.CHAT) {
-    return <ChatPage rpcClient={rpcClient} isReadOnly={isReadOnly} />
-  }
-  if (activePage === StudioPage.EXTENSIONS) {
-    return (
-      <McpAppWorkspace
-        rpcClient={rpcClient}
-        manifest={params.manifest}
-        isLoadingManifest={params.isLoadingManifest}
-        manifestError={params.manifestError}
-        onRefreshManifest={params.onRefreshManifest}
-        onOpenRoute={params.onOpenRoute}
-      />
-    )
-  }
-  return <DashboardPage rpcClient={rpcClient} />
-}
-
 function useExternalQueryClient401Recovery(
   queryClient: QueryClient,
   isExternalClient: boolean,
@@ -369,17 +424,21 @@ function useExternalQueryClient401Recovery(
   useEffect(() => {
     if (!isExternalClient) return
     const unsubscribeQuery = queryClient.getQueryCache().subscribe((event) => {
-      if (event.type === 'updated' && event.action.type === 'error') {
-        if (isUnauthorizedError(event.action.error)) {
-          recoverFromUnauthorizedSession(queryClient, !isAuthStatusQueryKey(event.query.queryKey))
-        }
+      if (
+        event.type === 'updated' &&
+        event.action.type === 'error' &&
+        isUnauthorizedError(event.action.error)
+      ) {
+        recoverFromUnauthorizedSession(queryClient, !isAuthStatusQueryKey(event.query.queryKey))
       }
     })
     const unsubscribeMutation = queryClient.getMutationCache().subscribe((event) => {
-      if (event.type === 'updated' && event.action.type === 'error') {
-        if (isUnauthorizedError(event.action.error)) {
-          recoverFromUnauthorizedSession(queryClient, true)
-        }
+      if (
+        event.type === 'updated' &&
+        event.action.type === 'error' &&
+        isUnauthorizedError(event.action.error)
+      ) {
+        recoverFromUnauthorizedSession(queryClient, true)
       }
     })
     return () => {
@@ -407,7 +466,7 @@ function useWorkbenchLifecycle(params: {
   readonly queryClient: QueryClient
   readonly isExternalQueryClient: boolean
   readonly shouldAutoConnectWs: boolean
-  readonly activePage: StudioPage
+  readonly shouldSubscribeTurnDelta: boolean
   readonly wsOptions?: Omit<ControlPlaneWsOptions, 'queryClient'>
 }) {
   const {
@@ -415,12 +474,14 @@ function useWorkbenchLifecycle(params: {
     queryClient,
     isExternalQueryClient,
     shouldAutoConnectWs,
-    activePage,
+    shouldSubscribeTurnDelta,
     wsOptions,
   } = params
   const theme = useStudioStore((state) => state.theme)
   const wsClientRef = useRef<ControlPlaneWsManager | null>(null)
-  const shouldSubscribeTurnDelta = activePage === StudioPage.CHAT
+  const shouldSubscribeRef = useRef(shouldSubscribeTurnDelta)
+  shouldSubscribeRef.current = shouldSubscribeTurnDelta
+
   useEffect(() => {
     document.documentElement.setAttribute('data-theme', theme)
   }, [theme])
@@ -440,15 +501,33 @@ function useWorkbenchLifecycle(params: {
     enabled: isAuthenticated,
   })
 
+  const catalogQuery = useQuery({
+    queryKey: STUDIO_QUERY_KEYS.pluginsCatalog,
+    queryFn: ({ signal }) => rpcClient.call('plugins/catalog', {}, signal),
+    enabled: isAuthenticated,
+  })
+
+  const onboardingQuery = useQuery({
+    queryKey: STUDIO_QUERY_KEYS.agentOnboardingStatus,
+    queryFn: ({ signal }) => rpcClient.call('agent/onboardingStatus', {}, signal),
+    enabled: isAuthenticated,
+    retry: false,
+  })
+  const hasExplicitOnboardingFlag = typeof onboardingQuery.data?.needsSetup === 'boolean'
+
+  const llmModelsQuery = useQuery({
+    queryKey: STUDIO_QUERY_KEYS.llmModels,
+    queryFn: ({ signal }) => rpcClient.call('llm/listModels', {}, signal),
+    enabled: isAuthenticated && !onboardingQuery.isPending && !hasExplicitOnboardingFlag,
+    retry: false,
+  })
+
   useEffect(() => {
     if (!shouldAutoConnectWs || !isAuthenticated) return
     const customOnUnauthorized = wsOptions?.onUnauthorized
     const wsClient = createControlPlaneWsClient({
       ...wsOptions,
-      volatileTopics: mergeVolatileTopics(
-        wsOptions?.volatileTopics,
-        useStudioStore.getState().activePage === StudioPage.CHAT,
-      ),
+      volatileTopics: mergeVolatileTopics(wsOptions?.volatileTopics, shouldSubscribeRef.current),
       queryClient,
       onUnauthorized: (reason) => {
         recoverFromUnauthorizedSession(queryClient, true)
@@ -475,109 +554,289 @@ function useWorkbenchLifecycle(params: {
       void queryClient.invalidateQueries()
     },
   })
-  return { authQuery, manifestQuery, loginMutation }
+  return { authQuery, manifestQuery, catalogQuery, onboardingQuery, llmModelsQuery, loginMutation }
 }
 
-function buildPaletteActions(
-  setActivePage: (page: StudioPage) => void,
-  toggleTheme: () => void,
-  toggleInspector: () => void,
-  hasMemory: boolean,
-): readonly CommandPaletteAction[] {
+function buildPaletteActions(params: {
+  readonly navigate: (route: StudioRoute) => void
+  readonly configuredPlugins: readonly ControlPlaneInstalledPluginSummary[]
+  readonly isSidebarCollapsed: boolean
+  readonly toggleSidebar: () => void
+  readonly toggleTheme: () => void
+  readonly toggleInspector: () => void
+}): readonly CommandPaletteAction[] {
+  const pluginActions: CommandPaletteAction[] = params.configuredPlugins.map((item) => ({
+    id: `plugin-${item.packageName}`,
+    label: item.manifest.displayName || item.packageName,
+    section: '已装载插件',
+    keywords: [item.packageName, item.manifest.category, item.description],
+    onSelect: () =>
+      params.navigate({
+        kind: StudioRouteKind.PLUGIN_DETAIL,
+        packageName: item.packageName,
+      }),
+  }))
+
   return [
     {
-      id: 'nav-dashboard',
-      label: '仪表盘与诊断台',
+      id: 'nav-chat',
+      label: 'Agent 对话空间',
       section: '导航',
-      onSelect: () => setActivePage(StudioPage.DASHBOARD),
+      onSelect: () => params.navigate({ kind: StudioRouteKind.CHAT }),
+    },
+    {
+      id: 'nav-setup',
+      label: '大模型快速连接向导',
+      section: '导航',
+      keywords: ['setup', 'llm', 'onboarding', 'splash'],
+      onSelect: () => params.navigate({ kind: StudioRouteKind.SPLASH }),
     },
     {
       id: 'nav-plugins',
-      label: '插件中心与市场（可视化配置 / 安装卸载）',
+      label: '插件中心与市场',
       section: '导航',
-      onSelect: () => setActivePage(StudioPage.PLUGINS),
+      keywords: ['plugins', 'market', 'install'],
+      onSelect: () => params.navigate({ kind: StudioRouteKind.PLUGINS }),
+    },
+    ...pluginActions,
+    {
+      id: 'nav-system-status',
+      label: '系统状态与诊断',
+      section: '系统运维',
+      keywords: ['dashboard', 'health', 'diagnostics'],
+      onSelect: () => params.navigate({ kind: StudioRouteKind.SYSTEM_STATUS }),
     },
     {
-      id: 'nav-config',
-      label: '原始 JSONC 源码与历史回滚',
-      section: '导航',
-      onSelect: () => setActivePage(StudioPage.CONFIG),
+      id: 'nav-system-logs',
+      label: '实时日志流',
+      section: '系统运维',
+      keywords: ['logs', 'tail'],
+      onSelect: () => params.navigate({ kind: StudioRouteKind.SYSTEM_LOGS }),
     },
     {
-      id: 'nav-filters',
-      label: '可视化过滤器规则编辑器',
-      section: '导航',
-      onSelect: () => setActivePage(StudioPage.FILTERS),
+      id: 'nav-system-config',
+      label: '源码与历史',
+      section: '系统运维',
+      keywords: ['config', 'jsonc', 'history'],
+      onSelect: () => params.navigate({ kind: StudioRouteKind.SYSTEM_CONFIG }),
     },
     {
-      id: 'nav-permissions',
-      label: '权限等级与能力策略矩阵',
-      section: '导航',
-      onSelect: () => setActivePage(StudioPage.PERMISSIONS),
+      id: 'ui-sidebar',
+      label: params.isSidebarCollapsed ? '展开侧边栏' : '收起侧边栏',
+      section: '界面',
+      shortcut: '⌘B',
+      onSelect: params.toggleSidebar,
     },
     {
-      id: 'nav-channels',
-      label: '在线 Bot 与频道路由诊断',
-      section: '导航',
-      onSelect: () => setActivePage(StudioPage.CHANNELS),
+      id: 'ui-theme',
+      label: '切换浅色 / 深色主题',
+      section: '界面',
+      onSelect: params.toggleTheme,
     },
-    ...(hasMemory
-      ? [
-          {
-            id: 'nav-memory',
-            label: '四维长期记忆浏览器',
-            section: '导航',
-            onSelect: () => setActivePage(StudioPage.MEMORY),
-          },
-        ]
-      : []),
-    {
-      id: 'nav-logs',
-      label: '实时虚拟滚动日志台',
-      section: '导航',
-      onSelect: () => setActivePage(StudioPage.LOGS),
-    },
-    {
-      id: 'nav-chat',
-      label: 'Agent 观测与跨端审批中心',
-      section: '导航',
-      onSelect: () => setActivePage(StudioPage.CHAT),
-    },
-    {
-      id: 'nav-extensions',
-      label: '扩展工作区 / MCP Apps Studio',
-      section: '导航',
-      onSelect: () => setActivePage(StudioPage.EXTENSIONS),
-    },
-    { id: 'ui-theme', label: '切换浅色 / 深色主题', section: '界面', onSelect: toggleTheme },
     {
       id: 'ui-inspector',
       label: '开关右侧 Inspector 详情抽屉',
       section: '界面',
-      onSelect: toggleInspector,
+      onSelect: params.toggleInspector,
     },
   ]
+}
+
+interface ActiveWorkspaceParams {
+  readonly route: StudioRoute
+  readonly theme: 'light' | 'dark'
+  readonly rpcClient: ControlPlaneRpcClient
+  readonly isReadOnly: boolean
+  readonly isSidebarCollapsed: boolean
+  readonly manifest?: RpcManifest
+  readonly isLoadingManifest: boolean
+  readonly manifestError: unknown
+  readonly onRefreshManifest: () => void
+  readonly onToggleSidebar: () => void
+  readonly onNavigateRoute: (
+    next: StudioRoute,
+    options?: Omit<NavigateStudioRouteOptions, 'basePath'>,
+  ) => void
+  readonly onOpenRouteString: (routePath: string) => void
+  readonly onInspect: (title: string, payload: unknown) => void
+  readonly onDismissSplash: () => void
+}
+
+function renderChatWorkspace(
+  params: ActiveWorkspaceParams,
+  initialSessionId?: string,
+  shouldSyncSession?: boolean,
+): JSX.Element {
+  return (
+    <AgentWorkspacePage
+      rpcClient={params.rpcClient}
+      isReadOnly={params.isReadOnly}
+      isSidebarCollapsed={params.isSidebarCollapsed}
+      onToggleSidebar={params.onToggleSidebar}
+      initialSessionId={initialSessionId}
+      onSessionChange={
+        shouldSyncSession
+          ? (sessionId) =>
+              params.onNavigateRoute(
+                {
+                  kind: StudioRouteKind.CHAT,
+                  ...(sessionId !== undefined ? { sessionId } : {}),
+                },
+                { shouldReplace: true },
+              )
+          : undefined
+      }
+      onOpenQuickSetup={() => params.onNavigateRoute({ kind: StudioRouteKind.SPLASH })}
+      onOpenPluginsHub={() =>
+        params.onNavigateRoute({ kind: StudioRouteKind.PLUGINS, hubTab: HUB_TAB_LLM })
+      }
+    />
+  )
+}
+
+function renderPluginDetailWorkspace(
+  params: ActiveWorkspaceParams,
+  route: Extract<StudioRoute, { readonly kind: typeof StudioRouteKind.PLUGIN_DETAIL }>,
+): JSX.Element {
+  return (
+    <PluginWorkbenchPage
+      pluginOrEntryId={route.packageName}
+      activeEntryId={route.entryId}
+      activeTab={route.tab}
+      rpcClient={params.rpcClient}
+      isReadOnly={params.isReadOnly}
+      mcpApps={params.manifest?.mcpApps}
+      slots={params.manifest?.slots}
+      onSelectEntry={(entryId) =>
+        params.onNavigateRoute(
+          {
+            kind: StudioRouteKind.PLUGIN_DETAIL,
+            packageName: route.packageName,
+            entryId,
+            ...(route.tab !== undefined ? { tab: route.tab } : {}),
+          },
+          { shouldReplace: true },
+        )
+      }
+      onSelectTab={(tab) =>
+        params.onNavigateRoute(
+          {
+            kind: StudioRouteKind.PLUGIN_DETAIL,
+            packageName: route.packageName,
+            ...(route.entryId !== undefined ? { entryId: route.entryId } : {}),
+            tab,
+          },
+          { shouldReplace: true },
+        )
+      }
+      onNavigateToPluginsHub={() => params.onNavigateRoute({ kind: StudioRouteKind.PLUGINS })}
+      onOpenRoute={params.onOpenRouteString}
+      onInspect={params.onInspect}
+    />
+  )
+}
+
+function renderRoutedWorkspace(params: ActiveWorkspaceParams): JSX.Element {
+  const { route, rpcClient, isReadOnly } = params
+  const navigateFromSplash = (target: StudioRoute): void => {
+    params.onDismissSplash()
+    params.onNavigateRoute(target)
+  }
+
+  switch (route.kind) {
+    case StudioRouteKind.SPLASH:
+      return (
+        <SplashOnboardingPage
+          rpcClient={rpcClient}
+          isReadOnly={isReadOnly}
+          onCompleteToChat={() => navigateFromSplash({ kind: StudioRouteKind.CHAT })}
+          onSkipToPluginsHub={() =>
+            navigateFromSplash({ kind: StudioRouteKind.PLUGINS, hubTab: HUB_TAB_LLM })
+          }
+          onEnterChatAnyway={() => navigateFromSplash({ kind: StudioRouteKind.CHAT })}
+        />
+      )
+    case StudioRouteKind.PLUGINS:
+      return (
+        <PluginsHubPage
+          rpcClient={rpcClient}
+          isReadOnly={isReadOnly}
+          activeTab={route.hubTab}
+          onChangeTab={(hubTab) =>
+            params.onNavigateRoute({ kind: StudioRouteKind.PLUGINS, hubTab })
+          }
+          onOpenPluginPage={(packageName, entryId, tab) =>
+            params.onNavigateRoute({
+              kind: StudioRouteKind.PLUGIN_DETAIL,
+              packageName,
+              ...(entryId !== undefined ? { entryId } : {}),
+              ...(tab !== undefined ? { tab } : {}),
+            })
+          }
+        />
+      )
+    case StudioRouteKind.PLUGIN_DETAIL:
+      return renderPluginDetailWorkspace(params, route)
+    case StudioRouteKind.CUSTOM_NAV: {
+      const navPage = params.manifest?.navPages?.find((item) => item.id === route.navPageId)
+      if (navPage === undefined) return renderChatWorkspace(params)
+      const matchingMcpApp = params.manifest?.mcpApps.find(
+        (app) =>
+          app.entryUrl === navPage.entryUrl ||
+          isPluginIdMatchingPackage(app.pluginId, navPage.pluginId),
+      )
+      return (
+        <div className="p-6">
+          <PluginCustomNavPageHost
+            navPage={navPage}
+            rpcClient={rpcClient}
+            readOnly={isReadOnly}
+            theme={params.theme}
+            registeredMcpApp={matchingMcpApp}
+          />
+        </div>
+      )
+    }
+    case StudioRouteKind.SYSTEM_STATUS:
+      return <DashboardPage rpcClient={rpcClient} onNavigateRoute={params.onNavigateRoute} />
+    case StudioRouteKind.SYSTEM_LOGS:
+      return <LogsPage rpcClient={rpcClient} />
+    case StudioRouteKind.SYSTEM_CONFIG:
+      return <ConfigPage rpcClient={rpcClient} isReadOnly={isReadOnly} />
+    case StudioRouteKind.SYSTEM_SANDBOX:
+      return (
+        <McpAppWorkspace
+          rpcClient={rpcClient}
+          manifest={params.manifest}
+          isLoadingManifest={params.isLoadingManifest}
+          manifestError={params.manifestError}
+          onRefreshManifest={params.onRefreshManifest}
+          onOpenRoute={params.onOpenRouteString}
+        />
+      )
+    case StudioRouteKind.CHAT:
+      return renderChatWorkspace(params, route.sessionId, true)
+  }
 }
 
 function useShellUiSlice() {
   return useStudioStore(
     useShallow((state) => ({
-      activePage: state.activePage,
-      activeCustomNavPageId: state.activeCustomNavPageId,
-      onSelectPage: state.setActivePage,
-      onOpenCustomNavPage: state.openCustomNavPage,
       theme: state.theme,
       onToggleTheme: state.toggleTheme,
       isSidebarCollapsed: state.isSidebarCollapsed,
       onToggleSidebar: state.toggleSidebar,
+      setSidebarCollapsed: state.setSidebarCollapsed,
       isCommandPaletteOpen: state.isCommandPaletteOpen,
       setCommandPaletteOpen: state.setCommandPaletteOpen,
       isInspectorOpen: state.isInspectorOpen,
       inspectorRecord: state.inspectorRecord,
+      openInspector: state.openInspector,
       onToggleInspector: state.toggleInspector,
       hasUnsavedDraft: state.hasUnsavedDraft,
       unsavedDraftLabel: state.unsavedDraftLabel,
       setUnsavedDraft: state.setUnsavedDraft,
+      setActivePage: state.setActivePage,
     })),
   )
 }
@@ -608,6 +867,101 @@ function WorkbenchOverlays(props: {
   )
 }
 
+function useBeforeUnloadGuard(hasUnsavedDraft: boolean): void {
+  useEffect(() => {
+    if (!hasUnsavedDraft || typeof window === 'undefined') return
+    const handleBeforeUnload = (event: BeforeUnloadEvent): void => {
+      event.preventDefault()
+      event.returnValue = ''
+    }
+    window.addEventListener('beforeunload', handleBeforeUnload)
+    return () => window.removeEventListener('beforeunload', handleBeforeUnload)
+  }, [hasUnsavedDraft])
+}
+
+function useStudioNavigation(params: {
+  readonly route: StudioRoute
+  readonly shouldShowFirstRunSplash: boolean
+  readonly hasUnsavedDraft: boolean
+  readonly navigate: (
+    next: StudioRoute,
+    options?: Omit<NavigateStudioRouteOptions, 'basePath'>,
+  ) => void
+  readonly onDismissSplash: () => void
+  readonly onClearUnsavedDraft: () => void
+}) {
+  const [pendingTransition, setPendingTransition] = useState<{
+    readonly route: StudioRoute
+    readonly options?: Omit<NavigateStudioRouteOptions, 'basePath'>
+  } | null>(null)
+
+  const navigateGuarded = useCallback(
+    (nextRoute: StudioRoute, options?: Omit<NavigateStudioRouteOptions, 'basePath'>) => {
+      if (!params.shouldShowFirstRunSplash && isSameStudioRoute(nextRoute, params.route)) return
+      if (params.hasUnsavedDraft) {
+        setPendingTransition({ route: nextRoute, options })
+        return
+      }
+      if (nextRoute.kind !== StudioRouteKind.SPLASH) {
+        params.onDismissSplash()
+      }
+      params.navigate(nextRoute, options)
+    },
+    [
+      params.hasUnsavedDraft,
+      params.navigate,
+      params.onDismissSplash,
+      params.route,
+      params.shouldShowFirstRunSplash,
+    ],
+  )
+
+  const handleSelectPageGuarded = useCallback(
+    (nextPage: StudioPage) => navigateGuarded(mapStudioPageToRoute(nextPage)),
+    [navigateGuarded],
+  )
+
+  const handleSelectCustomNavPageGuarded = useCallback(
+    (navPageId: string) => navigateGuarded({ kind: StudioRouteKind.CUSTOM_NAV, navPageId }),
+    [navigateGuarded],
+  )
+
+  const handleOpenRouteString = useCallback(
+    (routePath: string) => {
+      const [pathnamePart, queryPart = ''] = routePath.split('?')
+      const cleanedPath = pathnamePart?.split('#')[0] ?? '/'
+      const cleanedSearch = queryPart.split('#')[0] ?? ''
+      const parsed = parseStudioLocation(
+        cleanedPath,
+        cleanedSearch.length > 0 ? `?${cleanedSearch}` : '',
+      )
+      navigateGuarded(parsed)
+    },
+    [navigateGuarded],
+  )
+
+  const confirmPendingTransition = useCallback(() => {
+    const next = pendingTransition
+    setPendingTransition(null)
+    params.onClearUnsavedDraft()
+    if (next === null) return
+    if (next.route.kind !== StudioRouteKind.SPLASH) {
+      params.onDismissSplash()
+    }
+    params.navigate(next.route, next.options)
+  }, [params.navigate, params.onClearUnsavedDraft, params.onDismissSplash, pendingTransition])
+
+  return {
+    pendingTransition,
+    clearPendingTransition: () => setPendingTransition(null),
+    confirmPendingTransition,
+    navigateGuarded,
+    handleSelectPageGuarded,
+    handleSelectCustomNavPageGuarded,
+    handleOpenRouteString,
+  }
+}
+
 function StudioWorkbench(props: {
   readonly rpcClient: ControlPlaneRpcClient
   readonly queryClient: QueryClient
@@ -617,81 +971,114 @@ function StudioWorkbench(props: {
   readonly shouldAutoConnectWs: boolean
 }): JSX.Element {
   const ui = useShellUiSlice()
-  const [pendingNextPage, setPendingNextPage] = useState<StudioPage | null>(null)
+  const { route, navigate } = useStudioRoute()
+  const [isSplashDismissed, setIsSplashDismissed] = useState(false)
+  const dismissSplash = useCallback(() => setIsSplashDismissed(true), [])
+
   useEffect(() => {
-    if (!ui.hasUnsavedDraft || typeof window === 'undefined') return
-    const handleBeforeUnload = (event: BeforeUnloadEvent): void => {
-      event.preventDefault()
-      event.returnValue = ''
+    ui.setActivePage(mapRouteToStudioPage(route))
+    if (
+      SIDEBAR_AUTO_EXPAND_ROUTE_KINDS.has(route.kind) &&
+      !hasStoredSidebarPreference() &&
+      ui.isSidebarCollapsed
+    ) {
+      ui.setSidebarCollapsed(false, false)
     }
-    window.addEventListener('beforeunload', handleBeforeUnload)
-    return () => window.removeEventListener('beforeunload', handleBeforeUnload)
-  }, [ui.hasUnsavedDraft])
+  }, [route, ui.isSidebarCollapsed, ui.setActivePage, ui.setSidebarCollapsed])
 
-  const handleSelectPageGuarded = useCallback(
-    (nextPage: StudioPage) => {
-      if (nextPage === ui.activePage) return
-      if (ui.hasUnsavedDraft) {
-        setPendingNextPage(nextPage)
-        return
-      }
-      ui.onSelectPage(nextPage)
-    },
-    [ui.activePage, ui.hasUnsavedDraft, ui.onSelectPage],
-  )
+  useBeforeUnloadGuard(ui.hasUnsavedDraft)
 
-  const handleSelectCustomNavPageGuarded = useCallback(
-    (pageId: string) => {
-      if (ui.activePage === StudioPage.CUSTOM_NAV && ui.activeCustomNavPageId === pageId) return
-      ui.onOpenCustomNavPage(pageId)
-    },
-    [ui.activeCustomNavPageId, ui.activePage, ui.onOpenCustomNavPage],
-  )
+  const { authQuery, manifestQuery, catalogQuery, onboardingQuery, llmModelsQuery, loginMutation } =
+    useWorkbenchLifecycle({
+      rpcClient: props.rpcClient,
+      queryClient: props.queryClient,
+      isExternalQueryClient: props.isExternalQueryClient,
+      shouldAutoConnectWs: props.shouldAutoConnectWs,
+      shouldSubscribeTurnDelta: route.kind === StudioRouteKind.CHAT,
+      wsOptions: props.wsOptions,
+    })
 
-  const { authQuery, manifestQuery, loginMutation } = useWorkbenchLifecycle({
-    rpcClient: props.rpcClient,
-    queryClient: props.queryClient,
-    isExternalQueryClient: props.isExternalQueryClient,
-    shouldAutoConnectWs: props.shouldAutoConnectWs,
-    activePage: ui.activePage,
-    wsOptions: props.wsOptions,
-  })
-  const hasMemory = manifestQuery.data?.capabilities?.hasMemory ?? true
-  const paletteActions = useMemo(
-    () =>
-      buildPaletteActions(
-        handleSelectPageGuarded,
-        ui.onToggleTheme,
-        ui.onToggleInspector,
-        hasMemory,
-      ),
-    [handleSelectPageGuarded, hasMemory, ui.onToggleInspector, ui.onToggleTheme],
-  )
-  const handleOpenRoute = useCallback(
-    (routePath: string) => {
-      const normalized = routePath.split('?')[0]?.split('#')[0] ?? '/'
-      const targetPage = ROUTE_TO_STUDIO_PAGE[normalized]
-      if (targetPage !== undefined) handleSelectPageGuarded(targetPage)
-    },
-    [handleSelectPageGuarded],
-  )
+  const isAuthenticated = authQuery.data?.isAuthenticated === true
   const isReadOnly = authQuery.data?.principal?.role === 'observer'
   const isLoginRequired = authQuery.data !== undefined && !authQuery.data.isAuthenticated
+  const isOnboardingNeeded = deriveIsOnboardingNeeded(onboardingQuery.data, llmModelsQuery.data)
+  const shouldShowFirstRunSplash =
+    isAuthenticated && !isSplashDismissed && isRootLandingPath() && isOnboardingNeeded
+  const effectiveRoute: StudioRoute = shouldShowFirstRunSplash
+    ? { kind: StudioRouteKind.SPLASH }
+    : route
+
+  const navigation = useStudioNavigation({
+    route,
+    shouldShowFirstRunSplash,
+    hasUnsavedDraft: ui.hasUnsavedDraft,
+    navigate,
+    onDismissSplash: dismissSplash,
+    onClearUnsavedDraft: () => ui.setUnsavedDraft(false),
+  })
+
+  const handleInspect = useCallback(
+    (title: string, payload: unknown) => {
+      const fields =
+        payload !== null && typeof payload === 'object' && !Array.isArray(payload)
+          ? (payload as Readonly<Record<string, unknown>>)
+          : { value: payload }
+      ui.openInspector({ title, fields })
+    },
+    [ui.openInspector],
+  )
+
+  const configuredPlugins = useMemo(
+    () =>
+      (catalogQuery.data?.items ?? []).filter(
+        (item) => item.entries.length > 0 || item.isProtected,
+      ),
+    [catalogQuery.data?.items],
+  )
+  const hasMemory = manifestQuery.data?.capabilities?.hasMemory ?? true
+
+  const paletteActions = useMemo(
+    () =>
+      buildPaletteActions({
+        navigate: navigation.navigateGuarded,
+        configuredPlugins,
+        isSidebarCollapsed: ui.isSidebarCollapsed,
+        toggleSidebar: ui.onToggleSidebar,
+        toggleTheme: ui.onToggleTheme,
+        toggleInspector: ui.onToggleInspector,
+      }),
+    [
+      configuredPlugins,
+      navigation.navigateGuarded,
+      ui.isSidebarCollapsed,
+      ui.onToggleInspector,
+      ui.onToggleSidebar,
+      ui.onToggleTheme,
+    ],
+  )
 
   return (
     <>
       <StudioShell
-        activePage={ui.activePage}
-        activeCustomNavPageId={ui.activeCustomNavPageId}
-        onSelectPage={handleSelectPageGuarded}
-        onSelectCustomNavPage={handleSelectCustomNavPageGuarded}
+        activePage={mapRouteToStudioPage(effectiveRoute)}
+        activeRoute={effectiveRoute}
+        activeCustomNavPageId={
+          effectiveRoute.kind === StudioRouteKind.CUSTOM_NAV ? effectiveRoute.navPageId : null
+        }
+        onSelectPage={navigation.handleSelectPageGuarded}
+        onNavigateRoute={navigation.navigateGuarded}
+        onSelectCustomNavPage={navigation.handleSelectCustomNavPageGuarded}
+        configuredPlugins={configuredPlugins}
+        manifestMcpApps={manifestQuery.data?.mcpApps}
         theme={ui.theme}
         onToggleTheme={ui.onToggleTheme}
         isSidebarCollapsed={ui.isSidebarCollapsed}
         onToggleSidebar={ui.onToggleSidebar}
         wsStatusBadge={<WsStatusBadge />}
         pendingApprovalBadge={
-          <PendingApprovalBadge onOpenApprovals={() => handleSelectPageGuarded(StudioPage.CHAT)} />
+          <PendingApprovalBadge
+            onOpenApprovals={() => navigation.navigateGuarded({ kind: StudioRouteKind.CHAT })}
+          />
         }
         topBanners={<StudioStatusBanners onApplyBuildUpdate={props.onApplyBuildUpdate} />}
         onOpenCommandPalette={() => ui.setCommandPaletteOpen(true)}
@@ -703,17 +1090,21 @@ function StudioWorkbench(props: {
         hasMcpApps={(manifestQuery.data?.mcpApps.length ?? 0) > 0}
         dynamicNavPages={manifestQuery.data?.navPages}
       >
-        {renderActiveWorkspace({
-          activePage: ui.activePage,
-          activeCustomNavPageId: ui.activeCustomNavPageId,
+        {renderRoutedWorkspace({
+          route: effectiveRoute,
           theme: ui.theme,
           rpcClient: props.rpcClient,
           isReadOnly,
+          isSidebarCollapsed: ui.isSidebarCollapsed,
           manifest: manifestQuery.data,
           isLoadingManifest: manifestQuery.isPending,
           manifestError: manifestQuery.error,
           onRefreshManifest: () => void manifestQuery.refetch(),
-          onOpenRoute: handleOpenRoute,
+          onToggleSidebar: ui.onToggleSidebar,
+          onNavigateRoute: navigation.navigateGuarded,
+          onOpenRouteString: navigation.handleOpenRouteString,
+          onInspect: handleInspect,
+          onDismissSplash: dismissSplash,
         })}
       </StudioShell>
       <WorkbenchOverlays
@@ -726,18 +1117,13 @@ function StudioWorkbench(props: {
         onLoginSubmit={(payload) => loginMutation.mutate(payload)}
       />
       <ConfirmDialog
-        isOpen={pendingNextPage !== null}
+        isOpen={navigation.pendingTransition !== null}
         title="存在未保存草稿，确认离开？"
-        description={`「${ui.unsavedDraftLabel ?? '当前表单'}」仍有未保存的修改。切换页面将丢弃本次未提交草稿，确认继续吗？`}
+        description={`「${ui.unsavedDraftLabel ?? DEFAULT_UNSAVED_DRAFT_LABEL}」仍有未保存的修改。切换页面将丢弃本次未提交草稿，确认继续吗？`}
         confirmLabel="丢弃草稿并切换"
         tone="danger"
-        onCancel={() => setPendingNextPage(null)}
-        onConfirm={() => {
-          const next = pendingNextPage
-          setPendingNextPage(null)
-          ui.setUnsavedDraft(false)
-          if (next !== null) ui.onSelectPage(next)
-        }}
+        onCancel={navigation.clearPendingTransition}
+        onConfirm={navigation.confirmPendingTransition}
       />
     </>
   )
@@ -745,7 +1131,7 @@ function StudioWorkbench(props: {
 
 /**
  * Root React 19 SPA entry component hosting TanStack Query with global 401 session recovery,
- * Radix Tooltip, isolated WS status leaves, StudioShell, CommandPalette, and all Studio pages.
+ * History API routing, Agent-first Splash onboarding gate, StudioShell, and CommandPalette.
  *
  * @param props - Optional RPC client, QueryClient, and WS overrides.
  * @returns Root control plane SPA tree.

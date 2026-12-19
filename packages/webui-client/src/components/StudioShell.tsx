@@ -1,4 +1,8 @@
-import type { WebuiNavPageRegistration } from '@elysia-ai/webui/contracts'
+import type {
+  ControlPlaneInstalledPluginSummary,
+  McpAppManifestEntry,
+  WebuiNavPageRegistration,
+} from '@elysia-ai/webui/contracts'
 import {
   Activity,
   Bell,
@@ -25,7 +29,9 @@ import {
   X,
 } from 'lucide-react'
 import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
-import type { ComponentType, JSX, ReactNode } from 'react'
+import { type ComponentType, type JSX, type ReactNode, useEffect } from 'react'
+import { PLUGIN_CATEGORIES } from '../lib/plugin-categories.ts'
+import { isPluginIdMatchingPackage, type StudioRoute, StudioRouteKind } from '../lib/router.ts'
 import { SlotHost, SlotKind, SlotScope } from '../slots/index.ts'
 
 const SPRING_TRANSITION = { type: 'spring' as const, stiffness: 420, damping: 36 }
@@ -34,8 +40,31 @@ const MS_PER_SECOND = 1000
 const RECONNECT_BANNER_HEIGHT_PX = 32
 const UPDATE_BANNER_HEIGHT_PX = 34
 const INSPECTOR_SLIDE_OFFSET_PX = 320
+const SIDEBAR_TOGGLE_SHORTCUT_KEY = 'b'
 
-/** Available top-level Studio navigation pages. */
+const PLUGIN_PACKAGE_RUNTIME = '@elysia-ai/plugin-runtime'
+const PLUGIN_PACKAGE_MEMORY = '@elysia-ai/plugin-memory'
+const PLUGIN_PACKAGE_MCP = '@elysia-ai/plugin-mcp'
+
+const TAB_CONFIG = 'config'
+const TAB_FILTERS = 'filters'
+const TAB_PERMISSIONS = 'permissions'
+const TAB_CHANNELS = 'channels'
+const TAB_MEMORY = 'memory'
+const TAB_INSPECTOR = 'inspector'
+
+const DEFAULT_NAV_PAGE_ORDER = 100
+const COLLAPSED_SIDEBAR_WIDTH_CLASS = 'w-14'
+const EXPANDED_SIDEBAR_WIDTH_CLASS = 'w-[264px]'
+const SLOT_NAV_SIDEBAR = 'nav.sidebar'
+const SLOT_INSPECTOR_PANEL = 'inspector.panel'
+const ROOT_SLOT_CONTEXT = { scope: SlotScope.ROOT } as const
+
+const STATUS_DOT_ACTIVE = 'bg-emerald-500'
+const STATUS_DOT_WARN = 'bg-amber-500'
+const STATUS_DOT_DISABLED = 'bg-slate-400'
+
+/** Available top-level Studio navigation pages (preserved for backwards compatibility). */
 export const StudioPage = {
   DASHBOARD: 'dashboard',
   PLUGINS: 'plugins',
@@ -62,10 +91,18 @@ export type StudioWsStatus =
   | 'catching_up'
   | 'disconnected'
 
-/** Props accepted by `StudioShell`. */
+/** Props accepted by {@link StudioShell}. */
 export interface StudioShellProps {
   readonly activePage: StudioPage
   readonly onSelectPage: (page: StudioPage) => void
+  /** Optional typed History API route driving active highlight and top bar title. */
+  readonly activeRoute?: StudioRoute
+  /** Optional typed route navigation callback wired by the root router. */
+  readonly onNavigateRoute?: (route: StudioRoute) => void
+  /** Optional configured & core plugins rendered as a grouped tree inside the expanded sidebar. */
+  readonly configuredPlugins?: readonly ControlPlaneInstalledPluginSummary[]
+  /** Optional manifest MCP Apps used to detect standalone/orphan apps for `扩展工作区`. */
+  readonly manifestMcpApps?: readonly McpAppManifestEntry[]
   readonly theme: 'light' | 'dark'
   readonly onToggleTheme: () => void
   readonly isSidebarCollapsed: boolean
@@ -111,38 +148,158 @@ interface NavItemDefinition {
   readonly label: string
   readonly icon: ComponentType<{ className?: string }>
   readonly targetPage?: StudioPage
+  readonly targetRoute?: StudioRoute
   readonly customPageId?: string
+}
+
+interface SubShortcutDefinition {
+  readonly id: string
+  readonly label: string
+  readonly icon: ComponentType<{ className?: string }>
+  readonly packageName: string
+  readonly tab: string
+  readonly fallbackPage: StudioPage
 }
 
 const CORE_NAV_ITEMS: readonly NavItemDefinition[] = [
   {
-    id: StudioPage.DASHBOARD,
-    targetPage: StudioPage.DASHBOARD,
-    label: '仪表盘与诊断',
-    icon: Activity,
+    id: StudioPage.CHAT,
+    targetPage: StudioPage.CHAT,
+    targetRoute: { kind: StudioRouteKind.CHAT },
+    label: '对话与审批',
+    icon: MessageSquare,
   },
-  { id: StudioPage.CHAT, targetPage: StudioPage.CHAT, label: '对话与审批', icon: MessageSquare },
-  { id: StudioPage.PLUGINS, targetPage: StudioPage.PLUGINS, label: '插件中心', icon: Puzzle },
+  {
+    id: StudioPage.PLUGINS,
+    targetPage: StudioPage.PLUGINS,
+    targetRoute: { kind: StudioRouteKind.PLUGINS },
+    label: '插件中心',
+    icon: Puzzle,
+  },
 ]
 
-const FALLBACK_PLUGIN_NAV_ITEMS: readonly NavItemDefinition[] = [
-  { id: StudioPage.FILTERS, targetPage: StudioPage.FILTERS, label: '过滤器规则', icon: Filter },
+const RUNTIME_SUB_SHORTCUTS: readonly SubShortcutDefinition[] = [
   {
-    id: StudioPage.PERMISSIONS,
-    targetPage: StudioPage.PERMISSIONS,
+    id: 'runtime-filters',
+    label: '过滤器规则',
+    icon: Filter,
+    packageName: PLUGIN_PACKAGE_RUNTIME,
+    tab: TAB_FILTERS,
+    fallbackPage: StudioPage.FILTERS,
+  },
+  {
+    id: 'runtime-permissions',
     label: '权限矩阵',
     icon: ShieldCheck,
+    packageName: PLUGIN_PACKAGE_RUNTIME,
+    tab: TAB_PERMISSIONS,
+    fallbackPage: StudioPage.PERMISSIONS,
   },
-  { id: StudioPage.CHANNELS, targetPage: StudioPage.CHANNELS, label: '频道与路由', icon: Network },
-  { id: StudioPage.MEMORY, targetPage: StudioPage.MEMORY, label: '记忆浏览器', icon: Brain },
+  {
+    id: 'runtime-channels',
+    label: '频道与路由',
+    icon: Network,
+    packageName: PLUGIN_PACKAGE_RUNTIME,
+    tab: TAB_CHANNELS,
+    fallbackPage: StudioPage.CHANNELS,
+  },
 ]
 
+const MEMORY_SUB_SHORTCUT: SubShortcutDefinition = {
+  id: 'memory-browser',
+  label: '记忆浏览器',
+  icon: Brain,
+  packageName: PLUGIN_PACKAGE_MEMORY,
+  tab: TAB_MEMORY,
+  fallbackPage: StudioPage.MEMORY,
+}
+
+function toSubShortcutNavItem(shortcut: SubShortcutDefinition): NavItemDefinition {
+  return {
+    id: shortcut.fallbackPage,
+    targetPage: shortcut.fallbackPage,
+    targetRoute: {
+      kind: StudioRouteKind.PLUGIN_DETAIL,
+      packageName: shortcut.packageName,
+      tab: shortcut.tab,
+    },
+    label: shortcut.label,
+    icon: shortcut.icon,
+  }
+}
+
+const RUNTIME_SHORTCUT_NAV_ITEMS: readonly NavItemDefinition[] =
+  RUNTIME_SUB_SHORTCUTS.map(toSubShortcutNavItem)
+
+const MEMORY_SHORTCUT_NAV_ITEM: NavItemDefinition = toSubShortcutNavItem(MEMORY_SUB_SHORTCUT)
+
+const FALLBACK_PLUGIN_NAV_ITEMS: readonly NavItemDefinition[] = [
+  ...RUNTIME_SHORTCUT_NAV_ITEMS,
+  MEMORY_SHORTCUT_NAV_ITEM,
+]
+
+const RUNTIME_BUILTIN_PAGES: ReadonlySet<StudioPage> = new Set([
+  StudioPage.FILTERS,
+  StudioPage.PERMISSIONS,
+  StudioPage.CHANNELS,
+])
+
+const BUILTIN_PAGE_TO_ROUTE: Readonly<Record<StudioPage, StudioRoute>> = {
+  [StudioPage.DASHBOARD]: { kind: StudioRouteKind.SYSTEM_STATUS },
+  [StudioPage.PLUGINS]: { kind: StudioRouteKind.PLUGINS },
+  [StudioPage.CONFIG]: { kind: StudioRouteKind.SYSTEM_CONFIG },
+  [StudioPage.FILTERS]: {
+    kind: StudioRouteKind.PLUGIN_DETAIL,
+    packageName: PLUGIN_PACKAGE_RUNTIME,
+    tab: TAB_FILTERS,
+  },
+  [StudioPage.PERMISSIONS]: {
+    kind: StudioRouteKind.PLUGIN_DETAIL,
+    packageName: PLUGIN_PACKAGE_RUNTIME,
+    tab: TAB_PERMISSIONS,
+  },
+  [StudioPage.CHANNELS]: {
+    kind: StudioRouteKind.PLUGIN_DETAIL,
+    packageName: PLUGIN_PACKAGE_RUNTIME,
+    tab: TAB_CHANNELS,
+  },
+  [StudioPage.MEMORY]: {
+    kind: StudioRouteKind.PLUGIN_DETAIL,
+    packageName: PLUGIN_PACKAGE_MEMORY,
+    tab: TAB_MEMORY,
+  },
+  [StudioPage.LOGS]: { kind: StudioRouteKind.SYSTEM_LOGS },
+  [StudioPage.CHAT]: { kind: StudioRouteKind.CHAT },
+  [StudioPage.EXTENSIONS]: { kind: StudioRouteKind.SYSTEM_SANDBOX },
+  [StudioPage.CUSTOM_NAV]: { kind: StudioRouteKind.CHAT },
+}
+
 const SYSTEM_OPS_NAV_ITEMS: readonly NavItemDefinition[] = [
-  { id: StudioPage.LOGS, targetPage: StudioPage.LOGS, label: '实时日志流', icon: ScrollText },
-  { id: StudioPage.CONFIG, targetPage: StudioPage.CONFIG, label: '源码与历史', icon: Code2 },
+  {
+    id: StudioPage.DASHBOARD,
+    targetPage: StudioPage.DASHBOARD,
+    targetRoute: { kind: StudioRouteKind.SYSTEM_STATUS },
+    label: '系统状态与诊断',
+    icon: Activity,
+  },
+  {
+    id: StudioPage.LOGS,
+    targetPage: StudioPage.LOGS,
+    targetRoute: { kind: StudioRouteKind.SYSTEM_LOGS },
+    label: '实时日志流',
+    icon: ScrollText,
+  },
+  {
+    id: StudioPage.CONFIG,
+    targetPage: StudioPage.CONFIG,
+    targetRoute: { kind: StudioRouteKind.SYSTEM_CONFIG },
+    label: '源码与历史',
+    icon: Code2,
+  },
   {
     id: StudioPage.EXTENSIONS,
     targetPage: StudioPage.EXTENSIONS,
+    targetRoute: { kind: StudioRouteKind.SYSTEM_SANDBOX },
     label: '扩展工作区',
     icon: Blocks,
   },
@@ -180,28 +337,86 @@ function resolveDynamicIcon(iconName: string | undefined): ComponentType<{ class
   return DYNAMIC_ICON_MAP[iconName.toLowerCase()] ?? Puzzle
 }
 
-function resolvePluginNavItems(
+function resolvePluginStatusDotClass(item: ControlPlaneInstalledPluginSummary): string {
+  if (item.entries.some((entry) => entry.status === 'failed' || entry.status === 'pending')) {
+    return STATUS_DOT_WARN
+  }
+  if (item.entries.some((entry) => entry.status === 'active')) {
+    return STATUS_DOT_ACTIVE
+  }
+  if (item.isProtected) {
+    return STATUS_DOT_ACTIVE
+  }
+  return STATUS_DOT_DISABLED
+}
+
+function hasEnabledEntry(item: ControlPlaneInstalledPluginSummary): boolean {
+  return item.entries.some((entry) => entry.enabled)
+}
+
+function sortNavPages(
+  pages: readonly WebuiNavPageRegistration[],
+): readonly WebuiNavPageRegistration[] {
+  return [...pages].sort(
+    (left, right) =>
+      (left.order ?? DEFAULT_NAV_PAGE_ORDER) - (right.order ?? DEFAULT_NAV_PAGE_ORDER),
+  )
+}
+
+function shouldShowExtensionsNavItem(props: {
+  readonly configuredPlugins?: readonly ControlPlaneInstalledPluginSummary[]
+  readonly manifestMcpApps?: readonly McpAppManifestEntry[]
+  readonly dynamicNavPages?: readonly WebuiNavPageRegistration[]
+  readonly hasMcpApps: boolean
+}): boolean {
+  const { manifestMcpApps, configuredPlugins } = props
+  if (manifestMcpApps !== undefined) {
+    if (manifestMcpApps.length === 0) return false
+    if (configuredPlugins !== undefined && configuredPlugins.length > 0) {
+      return manifestMcpApps.some(
+        (app) =>
+          !configuredPlugins.some((plugin) =>
+            isPluginIdMatchingPackage(app.pluginId, plugin.packageName),
+          ),
+      )
+    }
+    return true
+  }
+  return props.hasMcpApps
+}
+
+function resolvePluginShortcutNavItems(
   dynamicNavPages: readonly WebuiNavPageRegistration[] | undefined,
   hasMemory: boolean,
 ): readonly NavItemDefinition[] {
   if (dynamicNavPages === undefined) {
-    return hasMemory
-      ? FALLBACK_PLUGIN_NAV_ITEMS
-      : FALLBACK_PLUGIN_NAV_ITEMS.filter((item) => item.targetPage !== StudioPage.MEMORY)
+    return hasMemory ? FALLBACK_PLUGIN_NAV_ITEMS : RUNTIME_SHORTCUT_NAV_ITEMS
   }
-  const sorted = [...dynamicNavPages].sort(
-    (left, right) => (left.order ?? 100) - (right.order ?? 100),
-  )
   const result: NavItemDefinition[] = []
   const seenBuiltinPages = new Set<StudioPage>()
-  for (const nav of sorted) {
+  for (const nav of sortNavPages(dynamicNavPages)) {
     const builtinPage = nav.builtinRoute ? BUILTIN_ROUTE_TO_PAGE[nav.builtinRoute] : undefined
     if (builtinPage !== undefined) {
+      if (builtinPage === StudioPage.MEMORY && !hasMemory) continue
       if (seenBuiltinPages.has(builtinPage)) continue
       seenBuiltinPages.add(builtinPage)
       result.push({
         id: `nav-${nav.id}`,
         targetPage: builtinPage,
+        targetRoute: BUILTIN_PAGE_TO_ROUTE[builtinPage],
+        label: nav.title,
+        icon: resolveDynamicIcon(nav.icon),
+      })
+      continue
+    }
+    if (nav.targetPlugin) {
+      result.push({
+        id: `target-${nav.id}`,
+        targetRoute: {
+          kind: StudioRouteKind.PLUGIN_DETAIL,
+          packageName: nav.targetPlugin,
+          ...(nav.targetTab !== undefined ? { tab: nav.targetTab } : {}),
+        },
         label: nav.title,
         icon: resolveDynamicIcon(nav.icon),
       })
@@ -211,20 +426,190 @@ function resolvePluginNavItems(
       result.push({
         id: `custom-${nav.id}`,
         customPageId: nav.id,
+        targetRoute: { kind: StudioRouteKind.CUSTOM_NAV, navPageId: nav.id },
         label: nav.title,
         icon: resolveDynamicIcon(nav.icon),
       })
     }
   }
   if (hasMemory && !seenBuiltinPages.has(StudioPage.MEMORY)) {
-    result.push({
-      id: StudioPage.MEMORY,
-      targetPage: StudioPage.MEMORY,
-      label: '记忆浏览器',
-      icon: Brain,
-    })
+    result.push(MEMORY_SHORTCUT_NAV_ITEM)
   }
   return result
+}
+
+function resolveCollapsedShortcutItems(params: {
+  readonly configuredPlugins?: readonly ControlPlaneInstalledPluginSummary[]
+  readonly dynamicNavPages?: readonly WebuiNavPageRegistration[]
+  readonly hasMemory: boolean
+}): readonly NavItemDefinition[] {
+  if (params.dynamicNavPages !== undefined) {
+    return resolvePluginShortcutNavItems(params.dynamicNavPages, params.hasMemory)
+  }
+  const configured = params.configuredPlugins
+  if (configured !== undefined && configured.length > 0) {
+    const items: NavItemDefinition[] = []
+    if (configured.some((plugin) => plugin.packageName === PLUGIN_PACKAGE_RUNTIME)) {
+      items.push(...RUNTIME_SHORTCUT_NAV_ITEMS)
+    }
+    const memoryPlugin = configured.find((plugin) => plugin.packageName === PLUGIN_PACKAGE_MEMORY)
+    if (memoryPlugin !== undefined && (params.hasMemory || hasEnabledEntry(memoryPlugin))) {
+      items.push(MEMORY_SHORTCUT_NAV_ITEM)
+    }
+    return items
+  }
+  return resolvePluginShortcutNavItems(undefined, params.hasMemory)
+}
+
+function resolveStandaloneDynamicNavItems(
+  dynamicNavPages: readonly WebuiNavPageRegistration[] | undefined,
+  configuredPlugins: readonly ControlPlaneInstalledPluginSummary[],
+  hasMemory: boolean,
+): readonly NavItemDefinition[] {
+  if (!dynamicNavPages || dynamicNavPages.length === 0) return []
+  const hasRuntimePlugin = configuredPlugins.some(
+    (item) => item.packageName === PLUGIN_PACKAGE_RUNTIME,
+  )
+  const hasMemoryPlugin = configuredPlugins.some(
+    (item) => item.packageName === PLUGIN_PACKAGE_MEMORY,
+  )
+  const result: NavItemDefinition[] = []
+  for (const nav of sortNavPages(dynamicNavPages)) {
+    const builtinPage = nav.builtinRoute ? BUILTIN_ROUTE_TO_PAGE[nav.builtinRoute] : undefined
+    if (builtinPage !== undefined) {
+      if (builtinPage === StudioPage.MEMORY && (!hasMemory || hasMemoryPlugin)) continue
+      if (RUNTIME_BUILTIN_PAGES.has(builtinPage) && hasRuntimePlugin) continue
+      result.push({
+        id: `nav-${nav.id}`,
+        targetPage: builtinPage,
+        targetRoute: BUILTIN_PAGE_TO_ROUTE[builtinPage],
+        label: nav.title,
+        icon: resolveDynamicIcon(nav.icon),
+      })
+      continue
+    }
+    if (nav.targetPlugin) {
+      const targetPackage = nav.targetPlugin
+      const isAlreadyListed = configuredPlugins.some((item) =>
+        isPluginIdMatchingPackage(targetPackage, item.packageName),
+      )
+      if (isAlreadyListed) continue
+      result.push({
+        id: `target-${nav.id}`,
+        targetRoute: {
+          kind: StudioRouteKind.PLUGIN_DETAIL,
+          packageName: targetPackage,
+          ...(nav.targetTab !== undefined ? { tab: nav.targetTab } : {}),
+        },
+        label: nav.title,
+        icon: resolveDynamicIcon(nav.icon),
+      })
+      continue
+    }
+    if (nav.entryUrl !== undefined) {
+      result.push({
+        id: `custom-${nav.id}`,
+        customPageId: nav.id,
+        targetRoute: { kind: StudioRouteKind.CUSTOM_NAV, navPageId: nav.id },
+        label: nav.title,
+        icon: resolveDynamicIcon(nav.icon),
+      })
+    }
+  }
+  return result
+}
+
+function isNavItemActive(
+  item: NavItemDefinition,
+  activePage: StudioPage,
+  activeRoute: StudioRoute | undefined,
+  activeCustomNavPageId: string | null,
+): boolean {
+  if (activeRoute !== undefined) {
+    if (item.customPageId !== undefined) {
+      return (
+        activeRoute.kind === StudioRouteKind.CUSTOM_NAV &&
+        activeRoute.navPageId === item.customPageId
+      )
+    }
+    if (item.targetRoute !== undefined) {
+      if (item.targetRoute.kind === StudioRouteKind.PLUGIN_DETAIL) {
+        return (
+          activeRoute.kind === StudioRouteKind.PLUGIN_DETAIL &&
+          isPluginIdMatchingPackage(activeRoute.packageName, item.targetRoute.packageName) &&
+          (item.targetRoute.tab === undefined || activeRoute.tab === item.targetRoute.tab)
+        )
+      }
+      return activeRoute.kind === item.targetRoute.kind
+    }
+  }
+  if (item.customPageId !== undefined) {
+    return activePage === StudioPage.CUSTOM_NAV && activeCustomNavPageId === item.customPageId
+  }
+  return activePage === item.targetPage
+}
+
+function resolvePluginDetailTitle(
+  route: Extract<StudioRoute, { readonly kind: typeof StudioRouteKind.PLUGIN_DETAIL }>,
+  configuredPlugins: readonly ControlPlaneInstalledPluginSummary[] | undefined,
+): string {
+  const matched = configuredPlugins?.find((item) =>
+    isPluginIdMatchingPackage(route.packageName, item.packageName),
+  )
+  const baseName = matched?.manifest.displayName ?? route.packageName
+  if (route.packageName === PLUGIN_PACKAGE_RUNTIME && route.tab) {
+    const shortcut = RUNTIME_SUB_SHORTCUTS.find((item) => item.tab === route.tab)
+    if (shortcut) return `${baseName} · ${shortcut.label}`
+  }
+  if (route.packageName === PLUGIN_PACKAGE_MEMORY && route.tab === TAB_MEMORY) {
+    return `${baseName} · 记忆浏览器`
+  }
+  if (route.packageName === PLUGIN_PACKAGE_MCP && route.tab === TAB_INSPECTOR) {
+    return `${baseName} · 工具检查器`
+  }
+  return baseName
+}
+
+function resolveShellTitle(props: {
+  readonly activeRoute?: StudioRoute
+  readonly activePage: StudioPage
+  readonly activeCustomNavPageId?: string | null
+  readonly configuredPlugins?: readonly ControlPlaneInstalledPluginSummary[]
+  readonly dynamicNavPages?: readonly WebuiNavPageRegistration[]
+  readonly hasMemory: boolean
+}): string {
+  const { activeRoute, configuredPlugins, dynamicNavPages } = props
+  if (activeRoute !== undefined) {
+    switch (activeRoute.kind) {
+      case StudioRouteKind.SPLASH:
+        return '快速连接向导'
+      case StudioRouteKind.CHAT:
+        return '对话与审批'
+      case StudioRouteKind.PLUGINS:
+        return '插件中心'
+      case StudioRouteKind.PLUGIN_DETAIL:
+        return resolvePluginDetailTitle(activeRoute, configuredPlugins)
+      case StudioRouteKind.SYSTEM_STATUS:
+        return '系统状态与诊断'
+      case StudioRouteKind.SYSTEM_LOGS:
+        return '实时日志流'
+      case StudioRouteKind.SYSTEM_CONFIG:
+        return '源码与历史'
+      case StudioRouteKind.SYSTEM_SANDBOX:
+        return '扩展工作区'
+      case StudioRouteKind.CUSTOM_NAV:
+        return dynamicNavPages?.find((nav) => nav.id === activeRoute.navPageId)?.title ?? '扩展页面'
+    }
+  }
+  const allNavItems = [
+    ...CORE_NAV_ITEMS,
+    ...resolvePluginShortcutNavItems(dynamicNavPages, props.hasMemory),
+    ...SYSTEM_OPS_NAV_ITEMS,
+  ]
+  if (props.activePage === StudioPage.CUSTOM_NAV && props.activeCustomNavPageId) {
+    return dynamicNavPages?.find((nav) => nav.id === props.activeCustomNavPageId)?.title ?? '控制台'
+  }
+  return allNavItems.find((item) => item.targetPage === props.activePage)?.label ?? '控制台'
 }
 
 function formatReconnectLabel(wsStatus: StudioWsStatus, nextRetryMs: number): string {
@@ -323,9 +708,11 @@ function SidebarNavButton(props: {
   return (
     <button
       type="button"
+      aria-label={props.item.label}
+      title={props.isSidebarCollapsed ? props.item.label : undefined}
       aria-current={props.isActive ? 'page' : undefined}
       onClick={props.onSelect}
-      className={`relative w-full flex items-center gap-2.5 px-2.5 py-2 rounded text-xs cursor-pointer ${
+      className={`relative w-full flex items-center ${props.isSidebarCollapsed ? 'justify-center' : ''} gap-2.5 px-2.5 py-2 rounded text-xs cursor-pointer ${
         props.isActive
           ? 'text-[var(--studio-accent-ink)] font-medium'
           : 'text-[var(--studio-ink-secondary)] hover:bg-[var(--studio-surface-hover)]'
@@ -351,13 +738,16 @@ function SidebarHeader(props: {
   readonly onToggleSidebar: () => void
 }): JSX.Element {
   return (
-    <div className="h-11 px-3 flex items-center justify-between studio-hairline-b">
+    <div
+      className={`h-11 px-3 flex items-center ${props.isSidebarCollapsed ? 'justify-center' : 'justify-between'} studio-hairline-b shrink-0`}
+    >
       {!props.isSidebarCollapsed && (
         <span className="text-xs font-semibold tracking-wide truncate">Elysia-AI Studio</span>
       )}
       <button
         type="button"
-        aria-label={props.isSidebarCollapsed ? '展开侧边栏' : '折叠侧边栏'}
+        data-testid="sidebar-toggle-btn"
+        aria-label={props.isSidebarCollapsed ? '展开侧边栏' : '收起侧边栏'}
         onClick={props.onToggleSidebar}
         className="p-1 rounded text-[var(--studio-ink-muted)] hover:bg-[var(--studio-surface-hover)] cursor-pointer"
       >
@@ -371,49 +761,286 @@ function SidebarHeader(props: {
   )
 }
 
+function isSubShortcutActive(
+  activeRoute: StudioRoute | undefined,
+  shortcut: SubShortcutDefinition,
+): boolean {
+  return (
+    activeRoute?.kind === StudioRouteKind.PLUGIN_DETAIL &&
+    isPluginIdMatchingPackage(activeRoute.packageName, shortcut.packageName) &&
+    activeRoute.tab === shortcut.tab
+  )
+}
+
+function PluginSubShortcutList(props: {
+  readonly shortcuts: readonly SubShortcutDefinition[]
+  readonly activeRoute?: StudioRoute
+  readonly onNavigatePlugin: (packageName: string, tab?: string) => void
+}): JSX.Element {
+  return (
+    <div className="ml-4 pl-2 border-l border-[var(--studio-hairline)] space-y-0.5">
+      {props.shortcuts.map((shortcut) => {
+        const ShortcutIcon = shortcut.icon
+        const isActive = isSubShortcutActive(props.activeRoute, shortcut)
+        return (
+          <button
+            key={shortcut.id}
+            type="button"
+            aria-current={isActive ? 'page' : undefined}
+            onClick={() => props.onNavigatePlugin(shortcut.packageName, shortcut.tab)}
+            className={`w-full flex items-center gap-2 px-2 py-1 rounded text-[11px] cursor-pointer ${
+              isActive
+                ? 'bg-[var(--studio-accent-soft)] text-[var(--studio-accent-ink)] font-medium'
+                : 'text-[var(--studio-ink-muted)] hover:bg-[var(--studio-surface-hover)] hover:text-[var(--studio-ink-primary)]'
+            }`}
+          >
+            <ShortcutIcon className="w-3.5 h-3.5 shrink-0" />
+            <span className="truncate">{shortcut.label}</span>
+          </button>
+        )
+      })}
+    </div>
+  )
+}
+
+function ConfiguredPluginRow(props: {
+  readonly item: ControlPlaneInstalledPluginSummary
+  readonly activeRoute?: StudioRoute
+  readonly hasMemory: boolean
+  readonly onNavigatePlugin: (packageName: string, tab?: string) => void
+}): JSX.Element {
+  const { item } = props
+  const isPluginActive =
+    props.activeRoute?.kind === StudioRouteKind.PLUGIN_DETAIL &&
+    isPluginIdMatchingPackage(props.activeRoute.packageName, item.packageName) &&
+    (props.activeRoute.tab === undefined || props.activeRoute.tab === TAB_CONFIG)
+  const shouldShowRuntimeSubs = item.packageName === PLUGIN_PACKAGE_RUNTIME
+  const shouldShowMemorySub =
+    item.packageName === PLUGIN_PACKAGE_MEMORY && (props.hasMemory || hasEnabledEntry(item))
+  const statusDotClass = resolvePluginStatusDotClass(item)
+
+  return (
+    <div className="space-y-0.5">
+      <button
+        type="button"
+        data-testid={`sidebar-plugin-${item.packageName}`}
+        aria-current={isPluginActive ? 'page' : undefined}
+        onClick={() => props.onNavigatePlugin(item.packageName)}
+        className={`w-full flex items-center gap-2 px-2.5 py-1.5 rounded text-xs cursor-pointer transition-colors ${
+          isPluginActive
+            ? 'bg-[var(--studio-accent-soft)] text-[var(--studio-accent-ink)] font-medium'
+            : 'text-[var(--studio-ink-secondary)] hover:bg-[var(--studio-surface-hover)] hover:text-[var(--studio-ink-primary)]'
+        }`}
+      >
+        <span className={`w-2 h-2 rounded-full shrink-0 ${statusDotClass}`} />
+        <span className="truncate">{item.manifest.displayName || item.packageName}</span>
+      </button>
+
+      {shouldShowRuntimeSubs && (
+        <PluginSubShortcutList
+          shortcuts={RUNTIME_SUB_SHORTCUTS}
+          activeRoute={props.activeRoute}
+          onNavigatePlugin={props.onNavigatePlugin}
+        />
+      )}
+
+      {shouldShowMemorySub && (
+        <PluginSubShortcutList
+          shortcuts={[MEMORY_SUB_SHORTCUT]}
+          activeRoute={props.activeRoute}
+          onNavigatePlugin={props.onNavigatePlugin}
+        />
+      )}
+    </div>
+  )
+}
+
+function ConfiguredPluginTreeSection(props: {
+  readonly configuredPlugins: readonly ControlPlaneInstalledPluginSummary[]
+  readonly dynamicNavPages?: readonly WebuiNavPageRegistration[]
+  readonly activeRoute?: StudioRoute
+  readonly activePage: StudioPage
+  readonly activeCustomNavPageId: string | null
+  readonly hasMemory: boolean
+  readonly onNavigatePlugin: (packageName: string, tab?: string) => void
+  readonly onNavigateNavItem: (item: NavItemDefinition) => void
+}): JSX.Element {
+  const standaloneItems = resolveStandaloneDynamicNavItems(
+    props.dynamicNavPages,
+    props.configuredPlugins,
+    props.hasMemory,
+  )
+
+  return (
+    <div className="pt-2 studio-hairline-t space-y-2.5">
+      <div className="px-2.5 text-[10px] font-semibold uppercase tracking-wider text-[var(--studio-ink-muted)]">
+        已装载插件
+      </div>
+      {PLUGIN_CATEGORIES.map((category) => {
+        const groupItems = props.configuredPlugins.filter(
+          (item) => item.manifest.category === category.id,
+        )
+        if (groupItems.length === 0) return null
+        return (
+          <div key={category.id} className="space-y-0.5">
+            <div className="px-2.5 py-0.5 text-[10px] font-medium text-[var(--studio-ink-muted)]">
+              {category.label}
+            </div>
+            {groupItems.map((item) => (
+              <ConfiguredPluginRow
+                key={item.packageName}
+                item={item}
+                activeRoute={props.activeRoute}
+                hasMemory={props.hasMemory}
+                onNavigatePlugin={props.onNavigatePlugin}
+              />
+            ))}
+          </div>
+        )
+      })}
+      {standaloneItems.length > 0 && (
+        <div className="space-y-0.5 pt-1">
+          {standaloneItems.map((item) => {
+            const IconComponent = item.icon
+            const isActive = isNavItemActive(
+              item,
+              props.activePage,
+              props.activeRoute,
+              props.activeCustomNavPageId,
+            )
+            return (
+              <button
+                key={item.id}
+                type="button"
+                aria-current={isActive ? 'page' : undefined}
+                onClick={() => props.onNavigateNavItem(item)}
+                className={`w-full flex items-center gap-2 px-2.5 py-1.5 rounded text-xs cursor-pointer ${
+                  isActive
+                    ? 'bg-[var(--studio-accent-soft)] text-[var(--studio-accent-ink)] font-medium'
+                    : 'text-[var(--studio-ink-secondary)] hover:bg-[var(--studio-surface-hover)]'
+                }`}
+              >
+                <IconComponent className="w-3.5 h-3.5 shrink-0" />
+                <span className="truncate">{item.label}</span>
+              </button>
+            )
+          })}
+        </div>
+      )}
+    </div>
+  )
+}
+
 function SidebarRail(props: {
   readonly activePage: StudioPage
+  readonly activeRoute?: StudioRoute
   readonly activeCustomNavPageId: string | null
   readonly isSidebarCollapsed: boolean
   readonly isReducedMotion: boolean
   readonly hasMemory: boolean
   readonly hasMcpApps: boolean
+  readonly configuredPlugins?: readonly ControlPlaneInstalledPluginSummary[]
+  readonly manifestMcpApps?: readonly McpAppManifestEntry[]
   readonly dynamicNavPages?: readonly WebuiNavPageRegistration[]
   readonly onSelectPage: (page: StudioPage) => void
+  readonly onNavigateRoute?: (route: StudioRoute) => void
   readonly onSelectCustomNavPage?: (pageId: string) => void
   readonly onToggleSidebar: () => void
 }): JSX.Element {
-  const widthClass = props.isSidebarCollapsed ? 'w-14' : 'w-52'
-  const pluginNavItems = resolvePluginNavItems(props.dynamicNavPages, props.hasMemory)
-  const opsNavItems =
-    props.dynamicNavPages !== undefined && !props.hasMcpApps
-      ? SYSTEM_OPS_NAV_ITEMS.filter((item) => item.targetPage !== StudioPage.EXTENSIONS)
-      : SYSTEM_OPS_NAV_ITEMS
+  const widthClass = props.isSidebarCollapsed
+    ? COLLAPSED_SIDEBAR_WIDTH_CLASS
+    : EXPANDED_SIDEBAR_WIDTH_CLASS
+  const shouldShowExtensions = shouldShowExtensionsNavItem({
+    configuredPlugins: props.configuredPlugins,
+    manifestMcpApps: props.manifestMcpApps,
+    dynamicNavPages: props.dynamicNavPages,
+    hasMcpApps: props.hasMcpApps,
+  })
+  const opsNavItems = shouldShowExtensions
+    ? SYSTEM_OPS_NAV_ITEMS
+    : SYSTEM_OPS_NAV_ITEMS.filter((item) => item.targetPage !== StudioPage.EXTENSIONS)
+
+  const handleNavigateItem = (item: NavItemDefinition): void => {
+    if (props.onNavigateRoute && item.targetRoute !== undefined) {
+      props.onNavigateRoute(item.targetRoute)
+      return
+    }
+    if (item.customPageId !== undefined) {
+      props.onSelectCustomNavPage?.(item.customPageId)
+    } else if (item.targetPage !== undefined) {
+      props.onSelectPage(item.targetPage)
+    }
+  }
+
+  const handleNavigatePlugin = (packageName: string, tab?: string): void => {
+    if (props.onNavigateRoute) {
+      props.onNavigateRoute({
+        kind: StudioRouteKind.PLUGIN_DETAIL,
+        packageName,
+        ...(tab !== undefined ? { tab } : {}),
+      })
+      return
+    }
+    props.onSelectPage(StudioPage.PLUGINS)
+  }
 
   const renderNavGroup = (items: readonly NavItemDefinition[]) =>
-    items.map((item) => {
-      const isActive =
-        item.customPageId !== undefined
-          ? props.activePage === StudioPage.CUSTOM_NAV &&
-            props.activeCustomNavPageId === item.customPageId
-          : props.activePage === item.targetPage
+    items.map((item) => (
+      <SidebarNavButton
+        key={item.id}
+        item={item}
+        isActive={isNavItemActive(
+          item,
+          props.activePage,
+          props.activeRoute,
+          props.activeCustomNavPageId,
+        )}
+        isSidebarCollapsed={props.isSidebarCollapsed}
+        isReducedMotion={props.isReducedMotion}
+        onSelect={() => handleNavigateItem(item)}
+      />
+    ))
+
+  const hasPluginTree = props.configuredPlugins !== undefined && props.configuredPlugins.length > 0
+  const collapsedShortcutItems = resolveCollapsedShortcutItems({
+    configuredPlugins: props.configuredPlugins,
+    dynamicNavPages: props.dynamicNavPages,
+    hasMemory: props.hasMemory,
+  })
+
+  const renderMiddleSection = (): JSX.Element | null => {
+    if (props.isSidebarCollapsed) {
+      if (collapsedShortcutItems.length === 0) return null
       return (
-        <SidebarNavButton
-          key={item.id}
-          item={item}
-          isActive={isActive}
-          isSidebarCollapsed={props.isSidebarCollapsed}
-          isReducedMotion={props.isReducedMotion}
-          onSelect={() => {
-            if (item.customPageId !== undefined) {
-              props.onSelectCustomNavPage?.(item.customPageId)
-            } else if (item.targetPage !== undefined) {
-              props.onSelectPage(item.targetPage)
-            }
-          }}
+        <div className="pt-2 studio-hairline-t space-y-0.5">
+          {renderNavGroup(collapsedShortcutItems)}
+        </div>
+      )
+    }
+    if (hasPluginTree && props.configuredPlugins) {
+      return (
+        <ConfiguredPluginTreeSection
+          configuredPlugins={props.configuredPlugins}
+          dynamicNavPages={props.dynamicNavPages}
+          activeRoute={props.activeRoute}
+          activePage={props.activePage}
+          activeCustomNavPageId={props.activeCustomNavPageId}
+          hasMemory={props.hasMemory}
+          onNavigatePlugin={handleNavigatePlugin}
+          onNavigateNavItem={handleNavigateItem}
         />
       )
-    })
+    }
+    if (collapsedShortcutItems.length === 0) return null
+    return (
+      <div className="pt-2 studio-hairline-t space-y-0.5">
+        <div className="px-2.5 pb-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--studio-ink-muted)]">
+          功能模块
+        </div>
+        {renderNavGroup(collapsedShortcutItems)}
+      </div>
+    )
+  }
 
   return (
     <aside
@@ -426,35 +1053,24 @@ function SidebarRail(props: {
       />
       <nav className="flex-1 py-2 px-2 space-y-2 overflow-y-auto">
         <div className="space-y-0.5">{renderNavGroup(CORE_NAV_ITEMS)}</div>
-
-        {pluginNavItems.length > 0 ? (
-          <div className="pt-2 studio-hairline-t space-y-0.5">
-            {!props.isSidebarCollapsed ? (
-              <div className="px-2.5 pb-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--studio-ink-muted)]">
-                功能模块
-              </div>
-            ) : null}
-            {renderNavGroup(pluginNavItems)}
-          </div>
-        ) : null}
-
-        <div className="pt-2 studio-hairline-t space-y-0.5">
-          {!props.isSidebarCollapsed ? (
-            <div className="px-2.5 pb-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--studio-ink-muted)]">
-              系统运维
-            </div>
-          ) : null}
-          {renderNavGroup(opsNavItems)}
-        </div>
-
+        {renderMiddleSection()}
         <div className="pt-2 mt-2 studio-hairline-t">
           <SlotHost
-            targetSlot="nav.sidebar"
+            targetSlot={SLOT_NAV_SIDEBAR}
             kind={SlotKind.LIST}
-            context={{ scope: SlotScope.ROOT }}
+            context={ROOT_SLOT_CONTEXT}
           />
         </div>
       </nav>
+
+      <div className="shrink-0 py-2 px-2 studio-hairline-t space-y-0.5">
+        {!props.isSidebarCollapsed && (
+          <div className="px-2.5 pb-1 text-[10px] font-semibold uppercase tracking-wider text-[var(--studio-ink-muted)]">
+            系统运维
+          </div>
+        )}
+        {renderNavGroup(opsNavItems)}
+      </div>
     </aside>
   )
 }
@@ -613,9 +1229,9 @@ function InspectorDrawer(props: {
               </div>
             )}
             <SlotHost
-              targetSlot="inspector.panel"
+              targetSlot={SLOT_INSPECTOR_PANEL}
               kind={SlotKind.LIST}
-              context={{ scope: SlotScope.ROOT }}
+              context={ROOT_SLOT_CONTEXT}
             />
           </div>
         </motion.aside>
@@ -626,29 +1242,51 @@ function InspectorDrawer(props: {
 
 /**
  * Borderless hairline Studio shell with non-blocking WS reconnect bar, gentle `clientBuildHash`
- * update banner, collapsible left navigation rail, and spring slide-over Inspector drawer.
+ * update banner, collapsible Agent-first left rail with grouped configured-plugin tree, and
+ * spring slide-over Inspector drawer.
  *
- * @param props - Navigation, connection status, theme, and Inspector controls.
+ * @param props - Navigation, connection status, theme, plugin tree, and Inspector controls.
  * @returns Full-viewport control plane application frame.
  */
 export function StudioShell(props: StudioShellProps): JSX.Element {
   const isReducedMotion = Boolean(useReducedMotion())
-  const allNavItems = [
-    ...CORE_NAV_ITEMS,
-    ...resolvePluginNavItems(props.dynamicNavPages, props.hasMemory ?? true),
-    ...SYSTEM_OPS_NAV_ITEMS,
-  ]
-  const activeTitle =
-    (props.activePage === StudioPage.CUSTOM_NAV && props.activeCustomNavPageId
-      ? props.dynamicNavPages?.find((nav) => nav.id === props.activeCustomNavPageId)?.title
-      : allNavItems.find((item) => item.targetPage === props.activePage)?.label) ?? '控制台'
+  const { onToggleSidebar } = props
+
+  useEffect(() => {
+    const handleKeyDown = (event: KeyboardEvent): void => {
+      if (
+        (event.metaKey || event.ctrlKey) &&
+        !event.altKey &&
+        !event.shiftKey &&
+        event.key.toLowerCase() === SIDEBAR_TOGGLE_SHORTCUT_KEY
+      ) {
+        event.preventDefault()
+        onToggleSidebar()
+      }
+    }
+    window.addEventListener('keydown', handleKeyDown)
+    return () => window.removeEventListener('keydown', handleKeyDown)
+  }, [onToggleSidebar])
+
+  const activeTitle = resolveShellTitle({
+    activeRoute: props.activeRoute,
+    activePage: props.activePage,
+    activeCustomNavPageId: props.activeCustomNavPageId,
+    configuredPlugins: props.configuredPlugins,
+    dynamicNavPages: props.dynamicNavPages,
+    hasMemory: props.hasMemory ?? true,
+  })
   const wsStatusBadge = props.wsStatusBadge ?? (
     <WsStatusPillView wsStatus={props.wsStatus ?? 'idle'} lastSeq={props.lastSeq ?? null} />
   )
   const pendingApprovalBadge = props.pendingApprovalBadge ?? (
     <PendingApprovalButtonView
       pendingApprovalCount={props.pendingApprovalCount ?? 0}
-      onOpenApprovals={() => props.onSelectPage(StudioPage.CHAT)}
+      onOpenApprovals={() =>
+        props.onNavigateRoute
+          ? props.onNavigateRoute({ kind: StudioRouteKind.CHAT })
+          : props.onSelectPage(StudioPage.CHAT)
+      }
     />
   )
   const topBanners = props.topBanners ?? (
@@ -671,13 +1309,17 @@ export function StudioShell(props: StudioShellProps): JSX.Element {
       <div className="flex-1 min-h-0 flex overflow-hidden">
         <SidebarRail
           activePage={props.activePage}
+          activeRoute={props.activeRoute}
           activeCustomNavPageId={props.activeCustomNavPageId ?? null}
           isSidebarCollapsed={props.isSidebarCollapsed}
           isReducedMotion={isReducedMotion}
           hasMemory={props.hasMemory ?? true}
           hasMcpApps={props.hasMcpApps ?? true}
+          configuredPlugins={props.configuredPlugins}
+          manifestMcpApps={props.manifestMcpApps}
           dynamicNavPages={props.dynamicNavPages}
           onSelectPage={props.onSelectPage}
+          onNavigateRoute={props.onNavigateRoute}
           onSelectCustomNavPage={props.onSelectCustomNavPage}
           onToggleSidebar={props.onToggleSidebar}
         />

@@ -31,7 +31,7 @@ import {
 } from '../src/lib/rpc-client.ts'
 import { createStudioStore } from '../src/lib/store.ts'
 import { createControlPlaneWsClient, type WebSocketLike } from '../src/lib/ws-client.ts'
-import { ChatPage } from '../src/pages/ChatPage.tsx'
+import { AgentWorkspacePage as ChatPage } from '../src/pages/AgentWorkspacePage.tsx'
 
 const FIFTY_RULE_COUNT = 50
 const DELETE_INDEX_TWELFTH = 11

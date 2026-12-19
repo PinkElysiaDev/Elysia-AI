@@ -16,6 +16,11 @@ const MAX_STREAMING_DRAFTS_PER_SESSION = 20
 const MAX_PLUGIN_INSTALL_LOGS = 500
 const THEME_STORAGE_KEY = 'elysia:ui:theme'
 const SIDEBAR_STORAGE_KEY = 'elysia:ui:sidebarCollapsed'
+const DEFAULT_THEME: StudioTheme = 'light'
+const DARK_THEME: StudioTheme = 'dark'
+const DEFAULT_PLUGINS_HUB_TAB: PluginsHubTab = 'all'
+const DEFAULT_UNSAVED_DRAFT_LABEL = '当前表单'
+const STORAGE_TRUE_VALUE = 'true'
 
 const DRAFT_CLEARING_EVENT_TYPES: ReadonlySet<string> = new Set([
   'assistant.message',
@@ -161,29 +166,38 @@ export interface StudioStoreState {
   readonly openCustomNavPage: (pageId: string) => void
   readonly toggleTheme: () => void
   readonly toggleSidebar: () => void
+  readonly setSidebarCollapsed: (isCollapsed: boolean, shouldPersist?: boolean) => void
   readonly setCommandPaletteOpen: (isOpen: boolean) => void
   readonly openInspector: (record: StudioInspectorRecord) => void
   readonly toggleInspector: () => void
   readonly setUnsavedDraft: (isDirty: boolean, label?: string | null) => void
 }
 
-function readStoredTheme(): StudioTheme {
-  if (typeof window === 'undefined') return 'light'
+function readStorageItem(key: string): string | null {
+  if (typeof window === 'undefined') return null
   try {
-    const stored = window.localStorage.getItem(THEME_STORAGE_KEY)
-    return stored === 'dark' ? 'dark' : 'light'
+    return window.localStorage.getItem(key)
   } catch {
-    return 'light'
+    return null
   }
 }
 
+function readStoredTheme(): StudioTheme {
+  return readStorageItem(THEME_STORAGE_KEY) === DARK_THEME ? DARK_THEME : DEFAULT_THEME
+}
+
+/**
+ * Check whether the operator has explicitly persisted a sidebar collapse/expand preference.
+ *
+ * @returns `true` when a stored preference exists in `localStorage`.
+ */
+export function hasStoredSidebarPreference(): boolean {
+  return readStorageItem(SIDEBAR_STORAGE_KEY) !== null
+}
+
 function isStoredSidebarCollapsed(): boolean {
-  if (typeof window === 'undefined') return false
-  try {
-    return window.localStorage.getItem(SIDEBAR_STORAGE_KEY) === 'true'
-  } catch {
-    return false
-  }
+  const stored = readStorageItem(SIDEBAR_STORAGE_KEY)
+  return stored === null ? true : stored === STORAGE_TRUE_VALUE
 }
 
 function persistNonSensitivePreference(key: string, value: string): void {
@@ -195,6 +209,14 @@ function persistNonSensitivePreference(key: string, value: string): void {
   }
 }
 
+function clampTail<T>(items: readonly T[], maxLength: number): readonly T[] {
+  return items.length > maxLength ? items.slice(items.length - maxLength) : items
+}
+
+function buildBotKey(bot: ControlPlaneBotSummary): string {
+  return `${bot.platform}:${bot.botId}`
+}
+
 function mergeLogRingBuffer(
   existing: readonly ControlPlaneLogEntry[],
   incoming: readonly ControlPlaneLogEntry[],
@@ -204,9 +226,7 @@ function mergeLogRingBuffer(
   for (const entry of existing) bySeq.set(entry.seq, entry)
   for (const entry of incoming) bySeq.set(entry.seq, entry)
   const sorted = Array.from(bySeq.values()).sort((left, right) => left.seq - right.seq)
-  return sorted.length > MAX_LIVE_LOG_ENTRIES
-    ? sorted.slice(sorted.length - MAX_LIVE_LOG_ENTRIES)
-    : sorted
+  return clampTail(sorted, MAX_LIVE_LOG_ENTRIES)
 }
 
 function indexBotsByKey(
@@ -214,7 +234,7 @@ function indexBotsByKey(
 ): Readonly<Record<string, ControlPlaneBotSummary>> {
   const indexed: Record<string, ControlPlaneBotSummary> = {}
   for (const bot of bots) {
-    indexed[`${bot.platform}:${bot.botId}`] = bot
+    indexed[buildBotKey(bot)] = bot
   }
   return indexed
 }
@@ -233,10 +253,7 @@ function mergeAgentEventBatch(
       existingIndex >= 0
         ? currentList.map((item, idx) => (idx === existingIndex ? event : item))
         : [...currentList, event]
-    nextMap[event.sessionId] =
-      combined.length > MAX_AGENT_EVENTS_PER_SESSION
-        ? combined.slice(combined.length - MAX_AGENT_EVENTS_PER_SESSION)
-        : combined
+    nextMap[event.sessionId] = clampTail(combined, MAX_AGENT_EVENTS_PER_SESSION)
   }
   return nextMap
 }
@@ -267,8 +284,8 @@ function mergeStreamingTurnDeltaBatch(
   const nextMap: Record<string, readonly StreamingAgentDraft[]> = { ...existing }
   for (const delta of incoming) {
     const currentDrafts = [...(nextMap[delta.sessionId] ?? [])]
-    const existingIdx = currentDrafts.findIndex((item) => item.turnId === delta.turnId)
-    const previous = existingIdx >= 0 ? currentDrafts[existingIdx] : undefined
+    const existingIndex = currentDrafts.findIndex((item) => item.turnId === delta.turnId)
+    const previous = existingIndex >= 0 ? currentDrafts[existingIndex] : undefined
     const updated: StreamingAgentDraft = {
       sessionId: delta.sessionId,
       turnId: delta.turnId,
@@ -276,18 +293,15 @@ function mergeStreamingTurnDeltaBatch(
       text: `${previous?.text ?? ''}${delta.textDelta ?? ''}`,
       thinking: `${previous?.thinking ?? ''}${delta.thinkingDelta ?? ''}`,
       toolName: delta.toolName ?? previous?.toolName,
-      isComplete: delta.isComplete === true ? true : (previous?.isComplete ?? false),
+      isComplete: Boolean(delta.isComplete || previous?.isComplete),
       updatedAt: delta.timestamp,
     }
-    if (existingIdx >= 0) {
-      currentDrafts[existingIdx] = updated
+    if (existingIndex >= 0) {
+      currentDrafts[existingIndex] = updated
     } else {
       currentDrafts.push(updated)
     }
-    nextMap[delta.sessionId] =
-      currentDrafts.length > MAX_STREAMING_DRAFTS_PER_SESSION
-        ? currentDrafts.slice(currentDrafts.length - MAX_STREAMING_DRAFTS_PER_SESSION)
-        : currentDrafts
+    nextMap[delta.sessionId] = clampTail(currentDrafts, MAX_STREAMING_DRAFTS_PER_SESSION)
   }
   return nextMap
 }
@@ -353,7 +367,7 @@ function buildLiveStreamSlice(set: StoreSetter) {
       set((state) => ({ liveLogs: mergeLogRingBuffer(state.liveLogs, entries) })),
     clearLiveLogs: () => set({ liveLogs: [] }),
     upsertBotStatus: (bot: ControlPlaneBotSummary) =>
-      set((state) => ({ liveBots: { ...state.liveBots, [`${bot.platform}:${bot.botId}`]: bot } })),
+      set((state) => ({ liveBots: { ...state.liveBots, [buildBotKey(bot)]: bot } })),
     upsertApprovalItem: (item: ControlPlaneApprovalItem) =>
       set((state) => {
         const filtered = state.pendingApprovals.filter((existing) => existing.id !== item.id)
@@ -381,23 +395,17 @@ function buildLiveStreamSlice(set: StoreSetter) {
     recordVolatileLevel: (topic: string, sample: VolatileLevelSample) =>
       set((state) => ({ volatileLevels: { ...state.volatileLevels, [topic]: sample } })),
     appendPluginInstallLog: (entry: PluginInstallLogEntry) =>
-      set((state) => {
-        const next = [...state.pluginInstallLogs, entry]
-        return {
-          pluginInstallLogs:
-            next.length > MAX_PLUGIN_INSTALL_LOGS
-              ? next.slice(next.length - MAX_PLUGIN_INSTALL_LOGS)
-              : next,
-        }
-      }),
+      set((state) => ({
+        pluginInstallLogs: clampTail([...state.pluginInstallLogs, entry], MAX_PLUGIN_INSTALL_LOGS),
+      })),
     clearPluginInstallLogs: () => set({ pluginInstallLogs: [] }),
   }
 }
 
 function buildUiSlice(set: StoreSetter) {
   return {
-    activePage: StudioPage.DASHBOARD as StudioPage,
-    pluginsHubTab: 'all' as PluginsHubTab,
+    activePage: StudioPage.CHAT as StudioPage,
+    pluginsHubTab: DEFAULT_PLUGINS_HUB_TAB,
     selectedPluginId: null as string | null,
     activeCustomNavPageId: null as string | null,
     theme: readStoredTheme(),
@@ -437,15 +445,22 @@ function buildUiSlice(set: StoreSetter) {
       }),
     toggleTheme: () =>
       set((state) => {
-        const nextTheme: StudioTheme = state.theme === 'dark' ? 'light' : 'dark'
+        const nextTheme: StudioTheme = state.theme === DARK_THEME ? DEFAULT_THEME : DARK_THEME
         persistNonSensitivePreference(THEME_STORAGE_KEY, nextTheme)
         return { theme: nextTheme }
       }),
     toggleSidebar: () =>
       set((state) => {
-        const nextCollapsed = !state.isSidebarCollapsed
-        persistNonSensitivePreference(SIDEBAR_STORAGE_KEY, String(nextCollapsed))
-        return { isSidebarCollapsed: nextCollapsed }
+        const isNextCollapsed = !state.isSidebarCollapsed
+        persistNonSensitivePreference(SIDEBAR_STORAGE_KEY, String(isNextCollapsed))
+        return { isSidebarCollapsed: isNextCollapsed }
+      }),
+    setSidebarCollapsed: (isCollapsed: boolean, shouldPersist = false) =>
+      set(() => {
+        if (shouldPersist) {
+          persistNonSensitivePreference(SIDEBAR_STORAGE_KEY, String(isCollapsed))
+        }
+        return { isSidebarCollapsed: isCollapsed }
       }),
     setCommandPaletteOpen: (isCommandPaletteOpen: boolean) => set({ isCommandPaletteOpen }),
     openInspector: (inspectorRecord: StudioInspectorRecord) =>
@@ -454,7 +469,7 @@ function buildUiSlice(set: StoreSetter) {
     setUnsavedDraft: (hasUnsavedDraft: boolean, label?: string | null) =>
       set({
         hasUnsavedDraft,
-        unsavedDraftLabel: hasUnsavedDraft ? (label ?? '当前表单') : null,
+        unsavedDraftLabel: hasUnsavedDraft ? (label ?? DEFAULT_UNSAVED_DRAFT_LABEL) : null,
       }),
   }
 }

@@ -28,8 +28,8 @@ import {
   createControlPlaneWsClient,
   type WebSocketLike,
 } from '../src/lib/ws-client.ts'
+import { AgentWorkspacePage as ChatPage } from '../src/pages/AgentWorkspacePage.tsx'
 import { ChannelsPage } from '../src/pages/ChannelsPage.tsx'
-import { ChatPage } from '../src/pages/ChatPage.tsx'
 import { PermissionsPage } from '../src/pages/PermissionsPage.tsx'
 import { defaultSlotRegistry, SlotKind, SlotScope } from '../src/slots/index.ts'
 

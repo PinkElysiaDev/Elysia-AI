@@ -15,7 +15,7 @@ import { App } from '../src/App.tsx'
 import { StudioPage } from '../src/components/StudioShell.tsx'
 import type { ControlPlaneRpcClient } from '../src/lib/rpc-client.ts'
 import { useStudioStore } from '../src/lib/store.ts'
-import { ChatPage } from '../src/pages/ChatPage.tsx'
+import { AgentWorkspacePage as ChatPage } from '../src/pages/AgentWorkspacePage.tsx'
 
 afterEach(() => {
   cleanup()

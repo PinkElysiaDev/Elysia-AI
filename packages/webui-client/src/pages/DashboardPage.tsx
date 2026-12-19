@@ -15,6 +15,7 @@ import {
   Wrench,
 } from 'lucide-react'
 import type { JSX } from 'react'
+import { type StudioRoute, StudioRouteKind } from '../lib/router.ts'
 import { type ControlPlaneRpcClient, STUDIO_QUERY_KEYS } from '../lib/rpc-client.ts'
 import { useStudioStore } from '../lib/store.ts'
 import { SlotHost, SlotKind, SlotScope } from '../slots/index.ts'
@@ -22,11 +23,17 @@ import { SlotHost, SlotKind, SlotScope } from '../slots/index.ts'
 const MS_PER_SECOND = 1000
 const SECONDS_PER_MINUTE = 60
 const DASHBOARD_PLUGINS_LIMIT = 100
+const DATABASE_PLUGIN_PACKAGE = '@elysia-ai/plugin-database'
+const DASHBOARD_WIDGETS_SLOT = 'dashboard.widgets'
+const LLM_HUB_TAB = 'llm'
+const ROOT_SLOT_CONTEXT = { scope: SlotScope.ROOT } as const
 
 /** Props accepted by `DashboardPage`. */
 export interface DashboardPageProps {
   /** HTTP RPC client used by TanStack Query hooks. */
   readonly rpcClient: ControlPlaneRpcClient
+  /** Optional route navigation callback wired by the root router. */
+  readonly onNavigateRoute?: (route: StudioRoute) => void
 }
 
 function formatUptime(uptimeMs: number): string {
@@ -282,14 +289,31 @@ export function DashboardPage(props: DashboardPageProps): JSX.Element {
     llmModelsQuery.data.items.length === 0 &&
     typeof llmModelsQuery.data.defaultModel === 'string'
 
+  const handleOpenDatabaseConfig = (): void => {
+    if (props.onNavigateRoute) {
+      props.onNavigateRoute({
+        kind: StudioRouteKind.PLUGIN_DETAIL,
+        packageName: DATABASE_PLUGIN_PACKAGE,
+      })
+      return
+    }
+    openPluginDetail(DATABASE_PLUGIN_PACKAGE)
+  }
+
+  const handleConfigureLlm = (): void => {
+    if (props.onNavigateRoute) {
+      props.onNavigateRoute({ kind: StudioRouteKind.SPLASH })
+      return
+    }
+    openPluginsHub(LLM_HUB_TAB)
+  }
+
   return (
     <div className="divide-y divide-[var(--studio-hairline)]">
       {health?.services.db === 'unavailable' && (
-        <DbOfflineBanner onOpenConfig={() => openPluginDetail('@elysia-ai/plugin-database')} />
+        <DbOfflineBanner onOpenConfig={handleOpenDatabaseConfig} />
       )}
-      {shouldShowLlmOnboarding && (
-        <LlmOnboardingBanner onConfigureLlm={() => openPluginsHub('llm')} />
-      )}
+      {shouldShowLlmOnboarding && <LlmOnboardingBanner onConfigureLlm={handleConfigureLlm} />}
       <HealthMetricsGrid
         health={health}
         botCount={botCount}
@@ -315,9 +339,9 @@ export function DashboardPage(props: DashboardPageProps): JSX.Element {
       </section>
       <section className="px-6 py-4">
         <SlotHost
-          targetSlot="dashboard.widgets"
+          targetSlot={DASHBOARD_WIDGETS_SLOT}
           kind={SlotKind.LIST}
-          context={{ scope: SlotScope.ROOT }}
+          context={ROOT_SLOT_CONTEXT}
         />
       </section>
     </div>
