@@ -8,6 +8,7 @@ import type {
   RpcResponse,
 } from '@elysia-ai/webui/contracts'
 
+const HTTP_STATUS_NETWORK_FAILURE = 0
 const HTTP_STATUS_BAD_REQUEST = 400
 const HTTP_STATUS_UNAUTHORIZED = 401
 const HTTP_STATUS_FORBIDDEN = 403
@@ -19,6 +20,24 @@ const ERROR_CODE_FORBIDDEN = 'WEBUI_FORBIDDEN'
 const ERROR_CODE_CONFIG_CONFLICT = 'CONFIG_CONFLICT'
 const ERROR_CODE_SERVICE_UNAVAILABLE = 'KERNEL_SERVICE_UNAVAILABLE'
 const ERROR_CODE_NETWORK_FAILURE = 'WEBUI_NETWORK_ERROR'
+
+const STATUS_TO_ERROR_CODE: Readonly<Record<number, string>> = {
+  [HTTP_STATUS_UNAUTHORIZED]: ERROR_CODE_UNAUTHORIZED,
+  [HTTP_STATUS_FORBIDDEN]: ERROR_CODE_FORBIDDEN,
+  [HTTP_STATUS_CONFLICT]: ERROR_CODE_CONFIG_CONFLICT,
+  [HTTP_STATUS_SERVICE_UNAVAILABLE]: ERROR_CODE_SERVICE_UNAVAILABLE,
+}
+
+const ERROR_CODE_TO_STATUS: Readonly<Record<string, number>> = {
+  [ERROR_CODE_UNAUTHORIZED]: HTTP_STATUS_UNAUTHORIZED,
+  [ERROR_CODE_FORBIDDEN]: HTTP_STATUS_FORBIDDEN,
+  [ERROR_CODE_CONFIG_CONFLICT]: HTTP_STATUS_CONFLICT,
+  [ERROR_CODE_SERVICE_UNAVAILABLE]: HTTP_STATUS_SERVICE_UNAVAILABLE,
+}
+
+const DEFAULT_AUTH_MODE = 'both' as const
+const DEFAULT_NETWORK_ERROR_MESSAGE = 'Network request failed'
+const DEFAULT_RPC_ERROR_MESSAGE = 'RPC request failed'
 
 const RPC_BASE_SEGMENT = '/api/rpc/'
 const AUTH_STATUS_PATH = '/api/auth/status'
@@ -44,7 +63,11 @@ export const STUDIO_QUERY_KEYS = {
   agentMemories: ['webui', 'agent', 'memories'] as const,
   agentTools: ['webui', 'agent', 'tools'] as const,
   agentSkills: ['webui', 'agent', 'skills'] as const,
+  agentOnboardingStatus: ['webui', 'agent', 'onboardingStatus'] as const,
   llmModels: ['webui', 'llm', 'models'] as const,
+  mcpInspectedServers: ['webui', 'mcp', 'inspectServers'] as const,
+  filterChannelRules: (pluginId?: string) =>
+    ['webui', 'filters', 'channelRules', pluginId ?? 'all'] as const,
   pluginsCatalog: ['webui', 'plugins', 'catalog'] as const,
   pluginDetail: (pluginOrEntryId: string) =>
     ['webui', 'plugins', 'detail', pluginOrEntryId] as const,
@@ -102,6 +125,10 @@ export class RpcClientError extends Error {
   }
 }
 
+function matchesRpcError(error: unknown, status: number, code: string): error is RpcClientError {
+  return error instanceof RpcClientError && (error.status === status || error.code === code)
+}
+
 /**
  * Check whether an error represents an optimistic concurrency conflict (`409 CONFIG_CONFLICT`).
  *
@@ -109,10 +136,7 @@ export class RpcClientError extends Error {
  * @returns `true` if the server rejected a stale `expectedRev`.
  */
 export function isConfigConflictError(error: unknown): error is RpcClientError {
-  return (
-    error instanceof RpcClientError &&
-    (error.status === HTTP_STATUS_CONFLICT || error.code === ERROR_CODE_CONFIG_CONFLICT)
-  )
+  return matchesRpcError(error, HTTP_STATUS_CONFLICT, ERROR_CODE_CONFIG_CONFLICT)
 }
 
 /**
@@ -122,11 +146,7 @@ export function isConfigConflictError(error: unknown): error is RpcClientError {
  * @returns `true` if the target service (e.g. `db` or `filters`) is offline or reloading.
  */
 export function isServiceUnavailableError(error: unknown): error is RpcClientError {
-  return (
-    error instanceof RpcClientError &&
-    (error.status === HTTP_STATUS_SERVICE_UNAVAILABLE ||
-      error.code === ERROR_CODE_SERVICE_UNAVAILABLE)
-  )
+  return matchesRpcError(error, HTTP_STATUS_SERVICE_UNAVAILABLE, ERROR_CODE_SERVICE_UNAVAILABLE)
 }
 
 /**
@@ -136,10 +156,7 @@ export function isServiceUnavailableError(error: unknown): error is RpcClientErr
  * @returns `true` when the operator must sign in.
  */
 export function isUnauthorizedError(error: unknown): error is RpcClientError {
-  return (
-    error instanceof RpcClientError &&
-    (error.status === HTTP_STATUS_UNAUTHORIZED || error.code === ERROR_CODE_UNAUTHORIZED)
-  )
+  return matchesRpcError(error, HTTP_STATUS_UNAUTHORIZED, ERROR_CODE_UNAUTHORIZED)
 }
 
 /**
@@ -149,10 +166,7 @@ export function isUnauthorizedError(error: unknown): error is RpcClientError {
  * @returns `true` when an `observer` attempts an `owner`-only mutation.
  */
 export function isForbiddenError(error: unknown): error is RpcClientError {
-  return (
-    error instanceof RpcClientError &&
-    (error.status === HTTP_STATUS_FORBIDDEN || error.code === ERROR_CODE_FORBIDDEN)
-  )
+  return matchesRpcError(error, HTTP_STATUS_FORBIDDEN, ERROR_CODE_FORBIDDEN)
 }
 
 /**
@@ -164,7 +178,7 @@ export function isForbiddenError(error: unknown): error is RpcClientError {
  */
 export function createUnauthenticatedStatus(previous?: AuthStatusResponse): AuthStatusResponse {
   return {
-    authMode: previous?.authMode ?? 'both',
+    authMode: previous?.authMode ?? DEFAULT_AUTH_MODE,
     isBootstrapPending: previous?.isBootstrapPending ?? false,
     isAuthenticated: false,
     principal: null,
@@ -187,18 +201,14 @@ function normalizeBasePath(basePath: string | undefined): string {
 }
 
 function buildFallbackErrorCode(status: number): string {
-  if (status === HTTP_STATUS_UNAUTHORIZED) return ERROR_CODE_UNAUTHORIZED
-  if (status === HTTP_STATUS_FORBIDDEN) return ERROR_CODE_FORBIDDEN
-  if (status === HTTP_STATUS_CONFLICT) return ERROR_CODE_CONFIG_CONFLICT
-  if (status === HTTP_STATUS_SERVICE_UNAVAILABLE) return ERROR_CODE_SERVICE_UNAVAILABLE
-  return `HTTP_${String(status)}`
+  return STATUS_TO_ERROR_CODE[status] ?? `HTTP_${String(status)}`
 }
 
 async function parseJsonSafely(response: Response): Promise<unknown> {
-  const text = await response.text()
-  if (text.trim().length === 0) return null
+  const responseText = await response.text()
+  if (responseText.trim().length === 0) return null
   try {
-    return JSON.parse(text)
+    return JSON.parse(responseText)
   } catch {
     return null
   }
@@ -215,15 +225,19 @@ function extractRpcError(status: number, body: unknown, fallbackMessage: string)
         readonly details?: Readonly<Record<string, unknown>>
       }
     }
-    const err = envelope.error
-    if (err && typeof err.code === 'string' && typeof err.message === 'string') {
+    const errorPayload = envelope.error
+    if (
+      errorPayload &&
+      typeof errorPayload.code === 'string' &&
+      typeof errorPayload.message === 'string'
+    ) {
       return new RpcClientError({
         status,
-        code: err.code,
-        message: err.message,
-        isRetryable: Boolean(err.retryable) || status === HTTP_STATUS_SERVICE_UNAVAILABLE,
+        code: errorPayload.code,
+        message: errorPayload.message,
+        isRetryable: Boolean(errorPayload.retryable) || status === HTTP_STATUS_SERVICE_UNAVAILABLE,
         requestId: envelope.requestId,
-        details: err.details,
+        details: errorPayload.details,
       })
     }
   }
@@ -280,26 +294,26 @@ async function executeJsonRequest<TResult>(
     })
   } catch (error) {
     throw new RpcClientError({
-      status: 0,
+      status: HTTP_STATUS_NETWORK_FAILURE,
       code: ERROR_CODE_NETWORK_FAILURE,
-      message: error instanceof Error ? error.message : 'Network request failed',
+      message: error instanceof Error ? error.message : DEFAULT_NETWORK_ERROR_MESSAGE,
       isRetryable: true,
     })
   }
 
-  const parsed = await parseJsonSafely(response)
+  const parsedBody = await parseJsonSafely(response)
   if (!response.ok) {
-    throw extractRpcError(response.status, parsed, response.statusText || 'RPC request failed')
+    throw extractRpcError(
+      response.status,
+      parsedBody,
+      response.statusText || DEFAULT_RPC_ERROR_MESSAGE,
+    )
   }
-  return parsed as TResult
+  return parsedBody as TResult
 }
 
 function resolveStatusFromEnvelopeCode(code: string): number {
-  if (code === ERROR_CODE_UNAUTHORIZED) return HTTP_STATUS_UNAUTHORIZED
-  if (code === ERROR_CODE_FORBIDDEN) return HTTP_STATUS_FORBIDDEN
-  if (code === ERROR_CODE_CONFIG_CONFLICT) return HTTP_STATUS_CONFLICT
-  if (code === ERROR_CODE_SERVICE_UNAVAILABLE) return HTTP_STATUS_SERVICE_UNAVAILABLE
-  return HTTP_STATUS_BAD_REQUEST
+  return ERROR_CODE_TO_STATUS[code] ?? HTTP_STATUS_BAD_REQUEST
 }
 
 async function invokeRpcRequest<TOutput>(

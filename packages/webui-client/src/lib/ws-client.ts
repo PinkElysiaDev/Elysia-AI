@@ -27,14 +27,23 @@ const JITTER_SPAN_MULTIPLIER = 2
 const MIN_RECONNECT_DELAY_MS = 1
 const WS_OPEN_READY_STATE = 1
 const WS_CLOSE_POLICY_VIOLATION = 1008
+const WS_CLOSE_UNAUTHORIZED_APP_CODE = 4001
+const WS_CLOSE_UNAUTHORIZED_HTTP_CODE = 4401
 const DEFAULT_WS_ORIGIN = 'ws://127.0.0.1'
 const WS_ENDPOINT_PATH = '/api/ws'
 const DEFAULT_WS_UNAUTHORIZED_REASON = 'WebSocket authentication expired'
+const DEFAULT_AGENT_STREAM_EVENT_TYPE = 'agent.event'
+const DEFAULT_APPROVAL_RISK_LEVEL = 'high'
+const DEFAULT_APPROVAL_STATUS = 'pending'
+const DEFAULT_SYSTEM_NOTICE_MESSAGE = '收到控制平面系统状态通知'
 
 /** High-frequency volatile WS topic carrying ephemeral `agent/turn-delta` chunks. */
 export const AGENT_TURN_DELTA_TOPIC = 'agent.turnDelta' as const
 
-const WS_CLOSE_UNAUTHORIZED_CODES: ReadonlySet<number> = new Set([4001, 4401])
+const WS_CLOSE_UNAUTHORIZED_CODES: ReadonlySet<number> = new Set([
+  WS_CLOSE_UNAUTHORIZED_APP_CODE,
+  WS_CLOSE_UNAUTHORIZED_HTTP_CODE,
+])
 const WS_UNAUTHORIZED_ERROR_CODES: ReadonlySet<string> = new Set([
   'WEBUI_UNAUTHORIZED',
   'UNAUTHORIZED',
@@ -42,6 +51,45 @@ const WS_UNAUTHORIZED_ERROR_CODES: ReadonlySet<string> = new Set([
   'SESSION_EXPIRED',
 ])
 const WS_UNAUTHORIZED_REASON_PATTERN = /(?:unauthoriz|auth|401|expired|session)/i
+
+const PLUGIN_AND_MODEL_QUERY_KEYS: readonly (readonly unknown[])[] = [
+  STUDIO_QUERY_KEYS.pluginsCatalog,
+  STUDIO_QUERY_KEYS.agentOnboardingStatus,
+  STUDIO_QUERY_KEYS.llmModels,
+  STUDIO_QUERY_KEYS.mcpInspectedServers,
+]
+
+const CONFIG_PATCH_QUERY_KEYS: readonly (readonly unknown[])[] = [
+  ...PLUGIN_AND_MODEL_QUERY_KEYS,
+  STUDIO_QUERY_KEYS.configMasked,
+  STUDIO_QUERY_KEYS.configRevisions,
+]
+
+const PLUGIN_DELTA_QUERY_KEYS: readonly (readonly unknown[])[] = [
+  ...PLUGIN_AND_MODEL_QUERY_KEYS,
+  STUDIO_QUERY_KEYS.diagnosticsPlugins,
+  STUDIO_QUERY_KEYS.systemHealth,
+  STUDIO_QUERY_KEYS.manifest,
+  STUDIO_QUERY_KEYS.agentTools,
+  STUDIO_QUERY_KEYS.agentSkills,
+]
+
+const PLUGIN_INSTALL_DONE_QUERY_KEYS: readonly (readonly unknown[])[] = [
+  ...PLUGIN_AND_MODEL_QUERY_KEYS,
+  STUDIO_QUERY_KEYS.diagnosticsPlugins,
+  STUDIO_QUERY_KEYS.manifest,
+]
+
+const BASELINE_QUERY_KEYS: readonly (readonly unknown[])[] = [
+  ...PLUGIN_AND_MODEL_QUERY_KEYS,
+  STUDIO_QUERY_KEYS.systemHealth,
+  STUDIO_QUERY_KEYS.manifest,
+  STUDIO_QUERY_KEYS.diagnosticsPlugins,
+  STUDIO_QUERY_KEYS.configMasked,
+  STUDIO_QUERY_KEYS.configRevisions,
+  STUDIO_QUERY_KEYS.approvals,
+  STUDIO_QUERY_KEYS.agentSessions,
+]
 
 const SUBSCRIBED_WS_TOPICS: readonly WsTopic[] = [
   'config.patch',
@@ -205,44 +253,58 @@ function readOptionalString(
   return typeof fromFallback === 'string' ? fromFallback : undefined
 }
 
+function readFirstOptionalString(
+  record: Readonly<Record<string, unknown>>,
+  keys: readonly string[],
+): string | null {
+  for (const key of keys) {
+    const candidate = record[key]
+    if (typeof candidate === 'string') return candidate
+  }
+  return null
+}
+
+function resolveEventTimestamp(
+  payload: Readonly<Record<string, unknown>>,
+  fallbackTimestamp: number,
+): number {
+  if (typeof payload.timestamp === 'number') return payload.timestamp
+  if (typeof payload.createdAt === 'number') return payload.createdAt
+  return fallbackTimestamp
+}
+
 function toAgentStreamEvent(
   payload: unknown,
   fallbackSeq: number,
-  ts: number,
+  fallbackTimestamp: number,
 ): LiveAgentStreamEvent | null {
   if (!isRecord(payload) || typeof payload.sessionId !== 'string') return null
-  const nested = isRecord(payload.payload) ? payload.payload : null
-  const extracted = extractContentBlockTexts(nested?.content ?? payload.content)
+  const nestedPayload = isRecord(payload.payload) ? payload.payload : null
+  const extracted = extractContentBlockTexts(nestedPayload?.content ?? payload.content)
   const text =
-    readOptionalString(nested, payload, 'text') ??
-    readOptionalString(nested, payload, 'preview') ??
-    readOptionalString(nested, payload, 'reason') ??
+    readOptionalString(nestedPayload, payload, 'text') ??
+    readOptionalString(nestedPayload, payload, 'preview') ??
+    readOptionalString(nestedPayload, payload, 'reason') ??
     extracted.text
-  const thinking = readOptionalString(nested, payload, 'thinking') ?? extracted.thinking
-  const toolName = readOptionalString(nested, payload, 'toolName') ?? extracted.toolName
-  const status = readOptionalString(nested, payload, 'status')
-  const timestamp =
-    typeof payload.timestamp === 'number'
-      ? payload.timestamp
-      : typeof payload.createdAt === 'number'
-        ? payload.createdAt
-        : ts
+  const thinking = readOptionalString(nestedPayload, payload, 'thinking') ?? extracted.thinking
+  const toolName = readOptionalString(nestedPayload, payload, 'toolName') ?? extracted.toolName
+  const status = readOptionalString(nestedPayload, payload, 'status')
 
   return {
     seq: typeof payload.seq === 'number' ? payload.seq : fallbackSeq,
     sessionId: payload.sessionId,
     ...(typeof payload.turnId === 'string' ? { turnId: payload.turnId } : {}),
-    type: typeof payload.type === 'string' ? payload.type : 'agent.event',
+    type: typeof payload.type === 'string' ? payload.type : DEFAULT_AGENT_STREAM_EVENT_TYPE,
     ...(text !== undefined ? { text } : {}),
     ...(thinking !== undefined ? { thinking } : {}),
     ...(toolName !== undefined ? { toolName } : {}),
     ...(status !== undefined ? { status } : {}),
-    timestamp,
+    timestamp: resolveEventTimestamp(payload, fallbackTimestamp),
     payload,
   }
 }
 
-function toAgentTurnDelta(payload: unknown, ts: number): AgentTurnDeltaInput | null {
+function toAgentTurnDelta(payload: unknown, timestamp: number): AgentTurnDeltaInput | null {
   if (
     !isRecord(payload) ||
     typeof payload.sessionId !== 'string' ||
@@ -252,65 +314,46 @@ function toAgentTurnDelta(payload: unknown, ts: number): AgentTurnDeltaInput | n
   ) {
     return null
   }
-  const stepId = typeof payload.stepId === 'string' ? payload.stepId : ''
+  const baseDelta = {
+    sessionId: payload.sessionId,
+    turnId: payload.turnId,
+    stepId: typeof payload.stepId === 'string' ? payload.stepId : '',
+    timestamp,
+  }
   const chunk = payload.chunk
   if (chunk.type === 'text_delta' && typeof chunk.text === 'string') {
-    return {
-      sessionId: payload.sessionId,
-      turnId: payload.turnId,
-      stepId,
-      textDelta: chunk.text,
-      timestamp: ts,
-    }
+    return { ...baseDelta, textDelta: chunk.text }
   }
   if (chunk.type === 'thinking_delta' && typeof chunk.thinking === 'string') {
-    return {
-      sessionId: payload.sessionId,
-      turnId: payload.turnId,
-      stepId,
-      thinkingDelta: chunk.thinking,
-      timestamp: ts,
-    }
+    return { ...baseDelta, thinkingDelta: chunk.thinking }
   }
   if (
     chunk.type === 'block_start' &&
     chunk.blockType === 'tool_use' &&
     typeof chunk.toolName === 'string'
   ) {
-    return {
-      sessionId: payload.sessionId,
-      turnId: payload.turnId,
-      stepId,
-      toolName: chunk.toolName,
-      timestamp: ts,
-    }
+    return { ...baseDelta, toolName: chunk.toolName }
   }
   if (chunk.type === 'message_stop') {
-    return {
-      sessionId: payload.sessionId,
-      turnId: payload.turnId,
-      stepId,
-      isComplete: true,
-      timestamp: ts,
-    }
+    return { ...baseDelta, isComplete: true }
   }
   return null
 }
 
-function invalidateQueriesAfterBaseline(queryClient: QueryClient | undefined): void {
+function invalidateQueryKeys(
+  queryClient: QueryClient | undefined,
+  queryKeys: readonly (readonly unknown[])[],
+): void {
   if (!queryClient) return
-  void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.systemHealth })
-  void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.manifest })
-  void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.diagnosticsPlugins })
-  void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.pluginsCatalog })
-  void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.llmModels })
-  void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.configMasked })
-  void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.configRevisions })
-  void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.approvals })
-  void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.agentSessions })
+  for (const queryKey of queryKeys) {
+    void queryClient.invalidateQueries({ queryKey })
+  }
 }
 
-function toPluginInstallLogEntry(payload: unknown, ts: number): PluginInstallLogEntry | null {
+function toPluginInstallLogEntry(
+  payload: unknown,
+  fallbackTimestamp: number,
+): PluginInstallLogEntry | null {
   if (!isRecord(payload) || typeof payload.jobId !== 'string' || typeof payload.line !== 'string') {
     return null
   }
@@ -323,7 +366,7 @@ function toPluginInstallLogEntry(payload: unknown, ts: number): PluginInstallLog
     packageSpec: typeof payload.packageSpec === 'string' ? payload.packageSpec : '',
     stream,
     line: payload.line,
-    timestamp: typeof payload.timestamp === 'number' ? payload.timestamp : ts,
+    timestamp: typeof payload.timestamp === 'number' ? payload.timestamp : fallbackTimestamp,
     ...(typeof payload.done === 'boolean' ? { done: payload.done } : {}),
     ...(typeof payload.ok === 'boolean' ? { ok: payload.ok } : {}),
   }
@@ -341,10 +384,13 @@ function normalizeApprovalFromEvent(
     toolCallId: typeof eventRecord.toolCallId === 'string' ? eventRecord.toolCallId : '',
     toolName: eventRecord.toolName,
     normalizedArgs: isRecord(eventRecord.normalizedArgs) ? eventRecord.normalizedArgs : {},
-    riskLevel: typeof eventRecord.riskLevel === 'string' ? eventRecord.riskLevel : 'high',
+    riskLevel:
+      typeof eventRecord.riskLevel === 'string'
+        ? eventRecord.riskLevel
+        : DEFAULT_APPROVAL_RISK_LEVEL,
     requestedByUserId:
       typeof eventRecord.requestedByUserId === 'string' ? eventRecord.requestedByUserId : null,
-    status: typeof eventRecord.status === 'string' ? eventRecord.status : 'pending',
+    status: typeof eventRecord.status === 'string' ? eventRecord.status : DEFAULT_APPROVAL_STATUS,
     resolvedByUserId:
       typeof eventRecord.resolvedByUserId === 'string' ? eventRecord.resolvedByUserId : null,
     expiresAt: typeof eventRecord.expiresAt === 'number' ? eventRecord.expiresAt : 0,
@@ -359,7 +405,7 @@ function formatSystemNotice(payload: unknown): string {
       ? `控制平面正在执行受控重启：${payload.reason}`
       : `控制平面通知：${payload.reason}`
   }
-  return '收到控制平面系统状态通知'
+  return DEFAULT_SYSTEM_NOTICE_MESSAGE
 }
 
 class ControlPlaneWsClient implements ControlPlaneWsManager {
@@ -425,7 +471,20 @@ class ControlPlaneWsClient implements ControlPlaneWsManager {
     }
   }
 
-  #handleEventTopic(topic: WsTopic, payload: unknown, seq: number, ts: number): void {
+  #clearReconnectTimer(): void {
+    if (this.#reconnectTimer === null) return
+    clearTimeout(this.#reconnectTimer)
+    this.#reconnectTimer = null
+  }
+
+  #closeActiveSocket(): void {
+    const activeSocket = this.#socket
+    this.#socket = null
+    activeSocket?.close()
+    this.#store.getState().setWsConnectionState({ wsStatus: 'disconnected', nextRetryMs: 0 })
+  }
+
+  #handleEventTopic(topic: WsTopic, payload: unknown, seq: number, timestamp: number): void {
     const state = this.#store.getState()
     if (topic === 'log.tail' && isRecord(payload) && typeof payload.message === 'string') {
       this.#pendingLogQueue.push(payload as unknown as ControlPlaneLogEntry)
@@ -433,42 +492,27 @@ class ControlPlaneWsClient implements ControlPlaneWsManager {
       return
     }
     if (topic === 'agent.stream') {
-      const event = toAgentStreamEvent(payload, seq, ts)
-      if (event) {
-        this.#pendingAgentQueue.push(event)
+      const streamEvent = toAgentStreamEvent(payload, seq, timestamp)
+      if (streamEvent) {
+        this.#pendingAgentQueue.push(streamEvent)
         this.#scheduleBatchFlush()
       }
       return
     }
     if (topic === 'config.patch') {
-      void this.#queryClient?.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.configMasked })
-      void this.#queryClient?.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.configRevisions })
-      void this.#queryClient?.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.pluginsCatalog })
-      void this.#queryClient?.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.llmModels })
+      invalidateQueryKeys(this.#queryClient, CONFIG_PATCH_QUERY_KEYS)
       return
     }
     if (topic === 'plugin.delta') {
-      void this.#queryClient?.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.diagnosticsPlugins })
-      void this.#queryClient?.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.pluginsCatalog })
-      void this.#queryClient?.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.systemHealth })
-      void this.#queryClient?.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.manifest })
-      void this.#queryClient?.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.llmModels })
-      void this.#queryClient?.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.agentTools })
-      void this.#queryClient?.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.agentSkills })
+      invalidateQueryKeys(this.#queryClient, PLUGIN_DELTA_QUERY_KEYS)
       return
     }
     if (topic === 'plugin.install.log') {
-      const entry = toPluginInstallLogEntry(payload, ts)
-      if (entry) {
-        state.appendPluginInstallLog(entry)
-        if (entry.done === true) {
-          void this.#queryClient?.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.pluginsCatalog })
-          void this.#queryClient?.invalidateQueries({
-            queryKey: STUDIO_QUERY_KEYS.diagnosticsPlugins,
-          })
-          void this.#queryClient?.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.manifest })
-          void this.#queryClient?.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.llmModels })
-        }
+      const logEntry = toPluginInstallLogEntry(payload, timestamp)
+      if (!logEntry) return
+      state.appendPluginInstallLog(logEntry)
+      if (logEntry.done === true) {
+        invalidateQueryKeys(this.#queryClient, PLUGIN_INSTALL_DONE_QUERY_KEYS)
       }
       return
     }
@@ -488,12 +532,7 @@ class ControlPlaneWsClient implements ControlPlaneWsManager {
   #handleApprovalDelta(payload: Readonly<Record<string, unknown>>): void {
     const state = this.#store.getState()
     const eventRecord = isRecord(payload.event) ? payload.event : payload
-    const approvalId =
-      typeof eventRecord.id === 'string'
-        ? eventRecord.id
-        : typeof eventRecord.approvalId === 'string'
-          ? eventRecord.approvalId
-          : null
+    const approvalId = readFirstOptionalString(eventRecord, ['id', 'approvalId'])
 
     if (approvalId && payload.kind === 'resolved') {
       state.resolveApprovalItem(approvalId)
@@ -506,14 +545,8 @@ class ControlPlaneWsClient implements ControlPlaneWsManager {
 
   #handleUnauthorizedShutdown(reason: string): void {
     this.#isManuallyDisconnected = true
-    if (this.#reconnectTimer !== null) {
-      clearTimeout(this.#reconnectTimer)
-      this.#reconnectTimer = null
-    }
-    const activeSocket = this.#socket
-    this.#socket = null
-    activeSocket?.close()
-    this.#store.getState().setWsConnectionState({ wsStatus: 'disconnected', nextRetryMs: 0 })
+    this.#clearReconnectTimer()
+    this.#closeActiveSocket()
     this.#onUnauthorized?.(reason)
   }
 
@@ -523,6 +556,24 @@ class ControlPlaneWsClient implements ControlPlaneWsManager {
       return
     }
     this.#store.getState().setSystemNotice(`控制平面 WS 错误 (${code})：${message}`)
+  }
+
+  #handleVolatileFrame(
+    topic: string,
+    payload: Readonly<Record<string, unknown>>,
+    timestamp: number,
+  ): void {
+    if (topic === AGENT_TURN_DELTA_TOPIC) {
+      const delta = toAgentTurnDelta(payload, timestamp)
+      if (delta !== null) {
+        this.#pendingTurnDeltaQueue.push(delta)
+        this.#scheduleBatchFlush()
+      }
+      return
+    }
+    const rms = typeof payload.rms === 'number' ? payload.rms : 0
+    const peak = typeof payload.peak === 'number' ? payload.peak : 0
+    this.#store.getState().recordVolatileLevel(topic, { topic, rms, peak, updatedAt: timestamp })
   }
 
   #handleServerFrame(frame: WsServerFrame): void {
@@ -546,7 +597,7 @@ class ControlPlaneWsClient implements ControlPlaneWsManager {
         nextRetryMs: 0,
       })
       if (frame.type === 'baseline_required') {
-        invalidateQueriesAfterBaseline(this.#queryClient)
+        invalidateQueryKeys(this.#queryClient, BASELINE_QUERY_KEYS)
       }
       return
     }
@@ -571,17 +622,7 @@ class ControlPlaneWsClient implements ControlPlaneWsManager {
       return
     }
     if (frame.type === 'volatile' && isRecord(frame.payload)) {
-      if (frame.topic === AGENT_TURN_DELTA_TOPIC) {
-        const delta = toAgentTurnDelta(frame.payload, frame.ts)
-        if (delta !== null) {
-          this.#pendingTurnDeltaQueue.push(delta)
-          this.#scheduleBatchFlush()
-        }
-        return
-      }
-      const rms = typeof frame.payload.rms === 'number' ? frame.payload.rms : 0
-      const peak = typeof frame.payload.peak === 'number' ? frame.payload.peak : 0
-      state.recordVolatileLevel(frame.topic, { topic: frame.topic, rms, peak, updatedAt: frame.ts })
+      this.#handleVolatileFrame(frame.topic, frame.payload, frame.ts)
     }
   }
 
@@ -650,28 +691,19 @@ class ControlPlaneWsClient implements ControlPlaneWsManager {
 
   connect(): void {
     this.#isManuallyDisconnected = false
-    if (this.#reconnectTimer !== null) {
-      clearTimeout(this.#reconnectTimer)
-      this.#reconnectTimer = null
-    }
+    this.#clearReconnectTimer()
     if (this.#socket) return
     this.#openSocket()
   }
 
   disconnect(): void {
     this.#isManuallyDisconnected = true
-    if (this.#reconnectTimer !== null) {
-      clearTimeout(this.#reconnectTimer)
-      this.#reconnectTimer = null
-    }
+    this.#clearReconnectTimer()
     if (this.#rafId !== null && typeof globalThis.cancelAnimationFrame === 'function') {
       globalThis.cancelAnimationFrame(this.#rafId)
       this.#rafId = null
     }
-    const activeSocket = this.#socket
-    this.#socket = null
-    activeSocket?.close()
-    this.#store.getState().setWsConnectionState({ wsStatus: 'disconnected', nextRetryMs: 0 })
+    this.#closeActiveSocket()
   }
 
   setVolatileTopics(topics: readonly string[]): void {
