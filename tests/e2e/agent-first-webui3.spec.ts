@@ -1,0 +1,355 @@
+import { readFile } from 'node:fs/promises'
+import { createServer, type Server } from 'node:http'
+import type { AddressInfo } from 'node:net'
+import { startWorkerBootstrap, type WorkerRuntimeHandle } from '@elysia-ai/cli'
+import { LogLevel } from '@elysia-ai/kernel'
+import { createTempWorkspace, type TempWorkspace } from '@elysia-ai/test-utils'
+import { expect, type Page, test } from '@playwright/test'
+
+const CONFIG_FILENAME = 'elysia.config.json'
+const SECRETS_RELATIVE_PATH = 'data/secrets.json'
+const LOOPBACK_HOST = '127.0.0.1'
+const DEFAULT_WEBUI_PORT = 5140
+const EPHEMERAL_PORT = 0
+const ZERO_GRACE_MS = 0
+const JSON_INDENT_SPACES = 2
+const HTTP_OK = 200
+const HTTP_NOT_FOUND = 404
+const OPENAI_MODELS_PATH = '/v1/models'
+const E2E_ADMIN_TOKEN = 'elysia-pw-v3-agent-first-token-2026'
+const MOCK_OPENAI_API_KEY = 'sk-e2e-mock-secret-2026'
+const MOCK_MODEL_ID = 'mock-gpt-4.1'
+const PLUGIN_OPENAI = '@elysia-ai/plugin-llm-openai'
+const PLUGIN_RUNTIME = '@elysia-ai/plugin-runtime'
+const PLUGIN_DATABASE = '@elysia-ai/plugin-database'
+const PLUGIN_WEBUI = '@elysia-ai/plugin-webui'
+const PLUGIN_AGENT = '@elysia-ai/plugin-agent'
+const PLUGIN_BOT_AGENT = '@elysia-ai/plugin-bot-agent'
+const DEMO_SCOPE_PLUGIN = 'elysia-ai-plugin-demo-scope'
+const DEMO_SCOPE_ENTRY_ID = 'demo-scope'
+
+const SILENT_LOG_DESTINATION = {
+  write(): void {},
+}
+
+interface ManagedServer {
+  readonly baseUrl: string
+  readonly runtime: WorkerRuntimeHandle
+  readonly workspace: TempWorkspace
+  stop(): Promise<void>
+}
+
+interface MockOpenAiServer {
+  readonly baseUrl: string
+  close(): Promise<void>
+}
+
+const DEMO_SCOPE_PACKAGE_JSON = JSON.stringify(
+  {
+    name: DEMO_SCOPE_PLUGIN,
+    version: '1.0.0',
+    type: 'module',
+    main: './dist/index.js',
+    exports: { '.': './dist/index.js' },
+    elysia: {
+      manifestVersion: 1,
+      kind: 'extension',
+      category: 'tools',
+      displayName: '范围过滤测试插件',
+      description: '用于验证 WebUI 3.0 插件级生效范围与过滤持久化',
+      reusable: true,
+      ui: { mode: 'schema', sandbox: 'inline-esm' },
+    },
+  },
+  null,
+  JSON_INDENT_SPACES,
+)
+
+const DEMO_SCOPE_BACKEND_JS = `export const name = '${DEMO_SCOPE_PLUGIN}';
+export function apply() {}
+`
+
+function buildV3ConfigJson(extraEntries: readonly Record<string, unknown>[] = []): string {
+  const configDocument = {
+    schemaVersion: 2,
+    entries: [
+      {
+        id: 'webui',
+        plugin: PLUGIN_WEBUI,
+        enabled: true,
+        required: true,
+        config: {
+          enabled: true,
+          host: LOOPBACK_HOST,
+          port: DEFAULT_WEBUI_PORT,
+          auth: { mode: 'both', adminToken: E2E_ADMIN_TOKEN },
+        },
+      },
+      {
+        id: 'database',
+        plugin: PLUGIN_DATABASE,
+        enabled: true,
+        required: true,
+        config: { dialect: 'sqlite', url: 'file:./data/v3-e2e.db' },
+      },
+      {
+        id: 'runtime',
+        plugin: PLUGIN_RUNTIME,
+        enabled: true,
+        config: {
+          prefixes: ['/', '.'],
+          nicknames: ['Elysia'],
+          defaultLocale: 'zh-CN',
+          strictSecrets: false,
+          log: { level: 'info', file: { enabled: false } },
+        },
+      },
+      {
+        id: 'agent',
+        plugin: PLUGIN_AGENT,
+        enabled: true,
+        config: {},
+      },
+      {
+        id: 'bot-agent',
+        plugin: PLUGIN_BOT_AGENT,
+        enabled: true,
+        config: {},
+      },
+      ...extraEntries,
+    ],
+  }
+  return `${JSON.stringify(configDocument, null, JSON_INDENT_SPACES)}\n`
+}
+
+function buildV3WorkspaceFiles(shouldIncludeDemoScopePlugin: boolean): Record<string, string> {
+  const demoEntries = shouldIncludeDemoScopePlugin
+    ? [
+        {
+          id: DEMO_SCOPE_ENTRY_ID,
+          plugin: DEMO_SCOPE_PLUGIN,
+          enabled: true,
+          config: {},
+        },
+      ]
+    : []
+  const workspaceFiles: Record<string, string> = {
+    [CONFIG_FILENAME]: buildV3ConfigJson(demoEntries),
+  }
+
+  if (!shouldIncludeDemoScopePlugin) return workspaceFiles
+
+  workspaceFiles['package.json'] = JSON.stringify(
+    {
+      name: 'e2e-v3-workspace',
+      private: true,
+      dependencies: { [DEMO_SCOPE_PLUGIN]: '1.0.0' },
+    },
+    null,
+    JSON_INDENT_SPACES,
+  )
+  workspaceFiles[`node_modules/${DEMO_SCOPE_PLUGIN}/package.json`] = DEMO_SCOPE_PACKAGE_JSON
+  workspaceFiles[`node_modules/${DEMO_SCOPE_PLUGIN}/dist/index.js`] = DEMO_SCOPE_BACKEND_JS
+  return workspaceFiles
+}
+
+function buildPluginUrlPattern(packageName: string): RegExp {
+  return new RegExp(`/plugin/${encodeURIComponent(packageName)}`)
+}
+
+async function readWorkspaceJson<TDocument>(
+  workspace: TempWorkspace,
+  relativePath: string,
+): Promise<{ readonly rawText: string; readonly parsed: TDocument }> {
+  const rawText = await readFile(workspace.resolvePath(relativePath), 'utf8')
+  return { rawText, parsed: JSON.parse(rawText) as TDocument }
+}
+
+async function startMockOpenAiServer(): Promise<MockOpenAiServer> {
+  const server: Server = createServer((request, response) => {
+    if (request.url === OPENAI_MODELS_PATH) {
+      response.writeHead(HTTP_OK, { 'Content-Type': 'application/json' })
+      response.end(
+        JSON.stringify({
+          object: 'list',
+          data: [{ id: MOCK_MODEL_ID, object: 'model', owned_by: 'mock-e2e' }],
+        }),
+      )
+      return
+    }
+    response.writeHead(HTTP_NOT_FOUND, { 'Content-Type': 'application/json' })
+    response.end(JSON.stringify({ error: { message: 'Not found' } }))
+  })
+
+  await new Promise<void>((resolve, reject) => {
+    server.once('error', reject)
+    server.listen(EPHEMERAL_PORT, LOOPBACK_HOST, () => resolve())
+  })
+
+  const address = server.address() as AddressInfo
+  return {
+    baseUrl: `http://${LOOPBACK_HOST}:${String(address.port)}/v1`,
+    async close(): Promise<void> {
+      await new Promise<void>((resolve) => server.close(() => resolve()))
+    },
+  }
+}
+
+async function startLiveV3Server(shouldIncludeDemoScopePlugin: boolean): Promise<ManagedServer> {
+  const workspace = await createTempWorkspace({
+    prefix: 'elysia-pw-v3-',
+    files: buildV3WorkspaceFiles(shouldIncludeDemoScopePlugin),
+  })
+
+  try {
+    const runtime = await startWorkerBootstrap({
+      configPath: workspace.resolvePath(CONFIG_FILENAME),
+      webuiPort: EPHEMERAL_PORT,
+      isWebuiEnabled: true,
+      isSafeMode: false,
+      auditGraceMs: ZERO_GRACE_MS,
+      logLevel: LogLevel.INFO,
+      logDestination: SILENT_LOG_DESTINATION,
+    })
+    const baseUrl = runtime.webui?.baseUrl
+    if (!baseUrl) {
+      await runtime.shutdown()
+      throw new Error('Expected live WebuiServiceImpl to expose a bound baseUrl')
+    }
+    return {
+      baseUrl,
+      runtime,
+      workspace,
+      async stop(): Promise<void> {
+        try {
+          if (!runtime.kernel.isShuttingDown()) {
+            await runtime.shutdown()
+          }
+        } finally {
+          await workspace.cleanup()
+        }
+      },
+    }
+  } catch (error: unknown) {
+    await workspace.cleanup().catch(() => {})
+    throw error
+  }
+}
+
+async function signIn(page: Page, baseUrl: string): Promise<void> {
+  await page.goto(baseUrl, { waitUntil: 'domcontentloaded' })
+  await page.getByLabel('引导令牌或 API Token').fill(E2E_ADMIN_TOKEN)
+  await page.getByRole('button', { name: '登录控制台' }).click()
+  await expect(page.getByTestId('ws-status-indicator')).toContainText('connected')
+}
+
+test.describe('WebUI 3.0 Agent-First Onboarding & Per-Plugin Workbench E2E', () => {
+  let server: ManagedServer | null = null
+  let mockOpenAi: MockOpenAiServer | null = null
+
+  test.afterEach(async () => {
+    if (mockOpenAi !== null) {
+      await mockOpenAi.close()
+      mockOpenAi = null
+    }
+    if (server !== null) {
+      await server.stop()
+      server = null
+    }
+  })
+
+  test('E2E-07: cold start lands on Splash Onboarding, quick-connects mock OpenAI, writes secrets.json + entry atomically, and enters Agent Workspace', async ({
+    page,
+  }) => {
+    mockOpenAi = await startMockOpenAiServer()
+    server = await startLiveV3Server(false)
+    await signIn(page, server.baseUrl)
+
+    await expect(page.getByTestId('splash-onboarding-page')).toBeVisible()
+    await expect(page.getByTestId('llm-onboarding-banner')).toBeVisible()
+
+    await page.getByTestId('splash-start-connect').click()
+    await page.getByTestId('quick-setup-base-url').fill(mockOpenAi.baseUrl)
+    await page.getByTestId('quick-setup-api-key').fill(MOCK_OPENAI_API_KEY)
+    await page.getByTestId('quick-setup-submit-btn').click()
+
+    await expect(page.getByTestId('agent-workspace-page')).toBeVisible()
+    await expect(page.getByTestId('agent-expand-sidebar-btn')).toBeVisible()
+
+    const { parsed: secretsDocument } = await readWorkspaceJson<{
+      version: number
+      secrets: Record<string, string>
+    }>(server.workspace, SECRETS_RELATIVE_PATH)
+    const secretKeys = Object.keys(secretsDocument.secrets).filter((key) => key.startsWith('llm_'))
+    const firstSecretKey = secretKeys[0]
+    if (firstSecretKey === undefined) {
+      throw new Error('Expected at least one llm_* key in secrets.json')
+    }
+    expect(secretsDocument.secrets[firstSecretKey]).toBe(MOCK_OPENAI_API_KEY)
+
+    const { rawText: configRawText, parsed: configDocument } = await readWorkspaceJson<{
+      entries: Array<{ plugin: string; config?: { apiKey?: string; baseUrl?: string } }>
+    }>(server.workspace, CONFIG_FILENAME)
+    expect(configRawText).not.toContain(MOCK_OPENAI_API_KEY)
+    const llmEntry = configDocument.entries.find((entry) => entry.plugin === PLUGIN_OPENAI)
+    expect(llmEntry).toBeDefined()
+    expect(llmEntry?.config?.baseUrl).toBe(mockOpenAi.baseUrl)
+    expect(llmEntry?.config?.apiKey).toMatch(/^\$\{secret:llm_.*_api_key\}$/)
+  })
+
+  test('E2E-08: expands sidebar plugin tree, navigates dedicated /plugin/* URLs, and saves visual group allowlist', async ({
+    page,
+  }) => {
+    server = await startLiveV3Server(true)
+    await signIn(page, server.baseUrl)
+
+    await page.getByTestId('sidebar-toggle-btn').click()
+    await expect(page.getByTestId(`sidebar-plugin-${PLUGIN_RUNTIME}`)).toContainText(
+      '核心运行时与消息总线',
+    )
+    await expect(page.getByTestId(`sidebar-plugin-${PLUGIN_DATABASE}`)).toContainText(
+      '数据库存储引擎',
+    )
+    await expect(page.getByTestId(`sidebar-plugin-${PLUGIN_WEBUI}`)).toContainText('WebUI 控制平面')
+    await expect(page.getByTestId(`sidebar-plugin-${PLUGIN_AGENT}`)).toContainText(
+      'Agent 推理引擎与沙箱',
+    )
+
+    await page.getByTestId(`sidebar-plugin-${PLUGIN_RUNTIME}`).click()
+    await expect(page).toHaveURL(buildPluginUrlPattern(PLUGIN_RUNTIME))
+    const runtimeTabs = page.getByTestId('plugin-workbench-tabs')
+    await expect(runtimeTabs.getByRole('tab', { name: '基础配置' })).toBeVisible()
+    await expect(runtimeTabs.getByRole('tab', { name: '过滤器规则' })).toBeVisible()
+    await expect(runtimeTabs.getByRole('tab', { name: '权限矩阵' })).toBeVisible()
+    await expect(runtimeTabs.getByRole('tab', { name: '频道与路由' })).toBeVisible()
+
+    await page.getByRole('button', { name: '插件中心', exact: true }).click()
+    await expect(page.getByTestId('plugins-hub-page')).toBeVisible()
+    await page
+      .locator(`[data-plugin-card="${PLUGIN_WEBUI}"]`)
+      .getByRole('button', { name: '配置' })
+      .click()
+    await expect(page).toHaveURL(buildPluginUrlPattern(PLUGIN_WEBUI))
+    await expect(page.getByTestId('plugin-detail-page')).toBeVisible()
+    await expect(page.getByTestId('plugins-hub-page')).toHaveCount(0)
+
+    await page.getByTestId(`sidebar-plugin-${DEMO_SCOPE_PLUGIN}`).click()
+    await expect(page).toHaveURL(buildPluginUrlPattern(DEMO_SCOPE_PLUGIN))
+    await page.getByRole('tab', { name: '生效范围与过滤' }).click()
+    await page.getByRole('button', { name: /指定群聊白名单/ }).click()
+    await page.getByLabel('批量输入群号').fill('10086, 20002')
+    await page.getByLabel('批量输入群号').press('Enter')
+    await page.getByTestId('plugin-scope-save-btn').click()
+    await expect(page.getByRole('status')).toContainText(DEMO_SCOPE_ENTRY_ID)
+
+    const { parsed: savedConfigDocument } = await readWorkspaceJson<{
+      entries: Array<{ id: string; filter?: unknown }>
+    }>(server.workspace, CONFIG_FILENAME)
+    const demoEntry = savedConfigDocument.entries.find((entry) => entry.id === DEMO_SCOPE_ENTRY_ID)
+    expect(demoEntry?.filter).toEqual({
+      op: 'in',
+      field: 'guildId',
+      values: ['10086', '20002'],
+    })
+  })
+})

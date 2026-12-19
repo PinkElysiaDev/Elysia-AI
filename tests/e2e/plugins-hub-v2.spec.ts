@@ -5,10 +5,19 @@ import { expect, type Page, test } from '@playwright/test'
 
 const CONFIG_FILENAME = 'elysia.config.json'
 const LOOPBACK_HOST = '127.0.0.1'
+const WILDCARD_BIND_HOST = '0.0.0.0'
+const DEFAULT_WEBUI_PORT = 5140
 const EPHEMERAL_PORT = 0
 const ZERO_GRACE_MS = 0
 const JSON_INDENT_SPACES = 2
 const E2E_ADMIN_TOKEN = 'elysia-pw-v2-plugins-hub-token-2026'
+const PLUGIN_WEBUI = '@elysia-ai/plugin-webui'
+const PLUGIN_DATABASE = '@elysia-ai/plugin-database'
+const PLUGIN_RUNTIME = '@elysia-ai/plugin-runtime'
+const PLUGIN_AGENT = '@elysia-ai/plugin-agent'
+const PLUGIN_BOT_AGENT = '@elysia-ai/plugin-bot-agent'
+const DEMO_CUSTOM_PLUGIN = 'elysia-ai-plugin-demo-custom'
+const DEMO_CUSTOM_ENTRY_ID = 'demo-custom'
 const SILENT_LOG_DESTINATION = {
   write(): void {},
 }
@@ -21,31 +30,31 @@ interface ManagedV2Server {
 }
 
 function buildV2ConfigJson(extraEntries: readonly Record<string, unknown>[] = []): string {
-  const doc = {
+  const configDocument = {
     schemaVersion: 2,
     entries: [
       {
         id: 'webui',
-        plugin: '@elysia-ai/plugin-webui',
+        plugin: PLUGIN_WEBUI,
         enabled: true,
         required: true,
         config: {
           enabled: true,
           host: LOOPBACK_HOST,
-          port: 5140,
+          port: DEFAULT_WEBUI_PORT,
           auth: { mode: 'both', adminToken: E2E_ADMIN_TOKEN },
         },
       },
       {
         id: 'database',
-        plugin: '@elysia-ai/plugin-database',
+        plugin: PLUGIN_DATABASE,
         enabled: true,
         required: true,
         config: { dialect: 'sqlite', url: 'file:./data/v2-e2e.db' },
       },
       {
         id: 'runtime',
-        plugin: '@elysia-ai/plugin-runtime',
+        plugin: PLUGIN_RUNTIME,
         enabled: true,
         config: {
           prefixes: ['/', '.'],
@@ -57,25 +66,25 @@ function buildV2ConfigJson(extraEntries: readonly Record<string, unknown>[] = []
       },
       {
         id: 'agent',
-        plugin: '@elysia-ai/plugin-agent',
+        plugin: PLUGIN_AGENT,
         enabled: true,
         config: {},
       },
       {
         id: 'bot-agent',
-        plugin: '@elysia-ai/plugin-bot-agent',
+        plugin: PLUGIN_BOT_AGENT,
         enabled: true,
         config: {},
       },
       ...extraEntries,
     ],
   }
-  return `${JSON.stringify(doc, null, JSON_INDENT_SPACES)}\n`
+  return `${JSON.stringify(configDocument, null, JSON_INDENT_SPACES)}\n`
 }
 
 const CUSTOM_DEMO_PACKAGE_JSON = JSON.stringify(
   {
-    name: 'elysia-ai-plugin-demo-custom',
+    name: DEMO_CUSTOM_PLUGIN,
     version: '1.0.0',
     type: 'module',
     main: './dist/index.js',
@@ -98,7 +107,7 @@ const CUSTOM_DEMO_PACKAGE_JSON = JSON.stringify(
   JSON_INDENT_SPACES,
 )
 
-const CUSTOM_DEMO_BACKEND_JS = `export const name = 'elysia-ai-plugin-demo-custom';
+const CUSTOM_DEMO_BACKEND_JS = `export const name = '${DEMO_CUSTOM_PLUGIN}';
 export function apply() {}
 `
 
@@ -124,40 +133,42 @@ const CUSTOM_DEMO_UI_JS = `export default function DemoCustomHeader(props) {
 }
 `
 
-async function startLiveV2Server(withCustomPlugin: boolean): Promise<ManagedV2Server> {
-  const extraFiles: Record<string, string> = {
-    [CONFIG_FILENAME]: buildV2ConfigJson(
-      withCustomPlugin
-        ? [
-            {
-              id: 'demo-custom',
-              plugin: 'elysia-ai-plugin-demo-custom',
-              enabled: true,
-              config: { customTag: 'initial' },
-            },
-          ]
-        : [],
-    ),
+function buildV2WorkspaceFiles(shouldIncludeCustomPlugin: boolean): Record<string, string> {
+  const customEntries = shouldIncludeCustomPlugin
+    ? [
+        {
+          id: DEMO_CUSTOM_ENTRY_ID,
+          plugin: DEMO_CUSTOM_PLUGIN,
+          enabled: true,
+          config: { customTag: 'initial' },
+        },
+      ]
+    : []
+  const workspaceFiles: Record<string, string> = {
+    [CONFIG_FILENAME]: buildV2ConfigJson(customEntries),
   }
 
-  if (withCustomPlugin) {
-    extraFiles['package.json'] = JSON.stringify(
-      {
-        name: 'e2e-v2-workspace',
-        private: true,
-        dependencies: { 'elysia-ai-plugin-demo-custom': '1.0.0' },
-      },
-      null,
-      JSON_INDENT_SPACES,
-    )
-    extraFiles['node_modules/elysia-ai-plugin-demo-custom/package.json'] = CUSTOM_DEMO_PACKAGE_JSON
-    extraFiles['node_modules/elysia-ai-plugin-demo-custom/dist/index.js'] = CUSTOM_DEMO_BACKEND_JS
-    extraFiles['node_modules/elysia-ai-plugin-demo-custom/dist/ui/config.js'] = CUSTOM_DEMO_UI_JS
-  }
+  if (!shouldIncludeCustomPlugin) return workspaceFiles
 
+  workspaceFiles['package.json'] = JSON.stringify(
+    {
+      name: 'e2e-v2-workspace',
+      private: true,
+      dependencies: { [DEMO_CUSTOM_PLUGIN]: '1.0.0' },
+    },
+    null,
+    JSON_INDENT_SPACES,
+  )
+  workspaceFiles[`node_modules/${DEMO_CUSTOM_PLUGIN}/package.json`] = CUSTOM_DEMO_PACKAGE_JSON
+  workspaceFiles[`node_modules/${DEMO_CUSTOM_PLUGIN}/dist/index.js`] = CUSTOM_DEMO_BACKEND_JS
+  workspaceFiles[`node_modules/${DEMO_CUSTOM_PLUGIN}/dist/ui/config.js`] = CUSTOM_DEMO_UI_JS
+  return workspaceFiles
+}
+
+async function startLiveV2Server(shouldIncludeCustomPlugin: boolean): Promise<ManagedV2Server> {
   const workspace = await createTempWorkspace({
     prefix: 'elysia-pw-v2-',
-    files: extraFiles,
+    files: buildV2WorkspaceFiles(shouldIncludeCustomPlugin),
   })
 
   try {
@@ -218,37 +229,32 @@ test.describe('WebUI 2.0 Plugins Hub & Dual-Track UI Playwright E2E', () => {
     server = await startLiveV2Server(false)
     await signIn(page, server.baseUrl)
 
-    // Dashboard shows LLM onboarding when no LLM provider is mounted
     await expect(page.getByTestId('llm-onboarding-banner')).toBeVisible()
 
-    // Dynamic sidebar renders plugin-contributed runtime nav pages
     await expect(page.getByRole('button', { name: '过滤器规则' })).toBeVisible()
     await expect(page.getByRole('button', { name: '权限矩阵' })).toBeVisible()
     await expect(page.getByRole('button', { name: '频道与路由' })).toBeVisible()
 
-    // Navigate to Plugins Hub -> 系统底座 & Agent 与记忆 tabs
-    await page.getByRole('button', { name: '插件中心' }).click()
+    await page.getByRole('button', { name: '插件中心', exact: true }).click()
     await expect(page.getByTestId('plugins-hub-page')).toBeVisible()
     await page.locator('[data-plugin-tab="agent"]').click()
-    await expect(page.locator('[data-plugin-card="@elysia-ai/plugin-agent"]')).toBeVisible()
-    await expect(page.locator('[data-plugin-card="@elysia-ai/plugin-bot-agent"]')).toBeVisible()
+    await expect(page.locator(`[data-plugin-card="${PLUGIN_AGENT}"]`)).toBeVisible()
+    await expect(page.locator(`[data-plugin-card="${PLUGIN_BOT_AGENT}"]`)).toBeVisible()
 
     await page.locator('[data-plugin-tab="system"]').click()
-    const webuiCard = page.locator('[data-plugin-card="@elysia-ai/plugin-webui"]')
+    const webuiCard = page.locator(`[data-plugin-card="${PLUGIN_WEBUI}"]`)
     await expect(webuiCard).toBeVisible()
-    await expect(page.locator('[data-plugin-card="@elysia-ai/plugin-database"]')).toBeVisible()
-    await expect(page.locator('[data-plugin-card="@elysia-ai/plugin-runtime"]')).toBeVisible()
+    await expect(page.locator(`[data-plugin-card="${PLUGIN_DATABASE}"]`)).toBeVisible()
+    await expect(page.locator(`[data-plugin-card="${PLUGIN_RUNTIME}"]`)).toBeVisible()
 
-    // Open WebUI's own visual configuration page
     await webuiCard.getByRole('button', { name: '配置' }).click()
     await expect(page.getByTestId('plugin-detail-page')).toBeVisible()
     await expect(page.getByText('核心保护')).toBeVisible()
     await expect(page.locator('[data-schema-form]')).toBeVisible()
 
-    // Edit an L1 field (basePath) and save via plugins/updateEntry
     const hostInput = page.locator('[data-field-path="host"] input')
     await expect(hostInput).toHaveValue(LOOPBACK_HOST)
-    await hostInput.fill('0.0.0.0')
+    await hostInput.fill(WILDCARD_BIND_HOST)
     await page.getByRole('button', { name: '预览影响' }).click()
     await expect(page.getByTestId('plugin-config-impact-banner')).toContainText('L2')
   })
@@ -259,23 +265,21 @@ test.describe('WebUI 2.0 Plugins Hub & Dual-Track UI Playwright E2E', () => {
     server = await startLiveV2Server(true)
     await signIn(page, server.baseUrl)
 
-    await page.getByRole('button', { name: '插件中心' }).click()
+    await page.getByRole('button', { name: '插件中心', exact: true }).click()
     await expect(page.getByTestId('plugins-hub-page')).toBeVisible()
 
-    const customCard = page.locator('[data-plugin-card="elysia-ai-plugin-demo-custom"]')
+    const customCard = page.locator(`[data-plugin-card="${DEMO_CUSTOM_PLUGIN}"]`)
     await expect(customCard).toBeVisible()
     await customCard.getByRole('button', { name: '配置' }).click()
 
-    // Author-owned inline-esm bundle mounts live via window.__ELYSIA_STUDIO_SDK__.React
     const banner = page.getByTestId('demo-inline-esm-banner')
     await expect(banner).toBeVisible()
-    await expect(banner).toContainText('elysia-ai-plugin-demo-custom')
+    await expect(banner).toContainText(DEMO_CUSTOM_PLUGIN)
 
     await banner.getByRole('button', { name: '一键写入自定义字段' }).click()
     await page.getByRole('button', { name: '保存并应用' }).click()
     await expect(page.getByTestId('plugin-config-impact-banner')).toContainText('配置已保存生效')
 
-    // Switch to JSON source and verify updated value persisted
     await page.getByRole('button', { name: 'JSON 源码' }).click()
     await expect(page.getByLabel('插件配置 JSON 源码')).toContainText('from-inline-esm')
   })

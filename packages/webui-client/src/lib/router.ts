@@ -366,6 +366,10 @@ function readCurrentStudioRoute(basePath?: string): StudioRoute {
   return parseStudioLocation(window.location.pathname, window.location.search, basePath)
 }
 
+interface StudioRouteEventDetail {
+  readonly route: StudioRoute
+}
+
 /**
  * Navigate the browser History API to a {@link StudioRoute} and notify all mounted
  * {@link useStudioRoute} subscribers synchronously. Safe no-op in non-DOM/SSR environments.
@@ -381,7 +385,9 @@ export function navigateStudioRoute(
   const href = formatStudioRouteHref(route, options?.basePath)
   const historyMethod = options?.shouldReplace === true ? 'replaceState' : 'pushState'
   window.history[historyMethod](null, '', href)
-  window.dispatchEvent(new Event(STUDIO_ROUTE_EVENT))
+  window.dispatchEvent(
+    new CustomEvent<StudioRouteEventDetail>(STUDIO_ROUTE_EVENT, { detail: { route } }),
+  )
 }
 
 /**
@@ -398,8 +404,9 @@ export function useStudioRoute(basePath?: string): UseStudioRouteResult {
     setRoute(readCurrentStudioRoute(basePath))
     if (typeof window === 'undefined') return
 
-    const handleRouteChange = (): void => {
-      setRoute(readCurrentStudioRoute(basePath))
+    const handleRouteChange = (event: Event): void => {
+      const detail = (event as CustomEvent<StudioRouteEventDetail | undefined>).detail
+      setRoute(detail?.route ?? readCurrentStudioRoute(basePath))
     }
     window.addEventListener(POPSTATE_EVENT, handleRouteChange)
     window.addEventListener(STUDIO_ROUTE_EVENT, handleRouteChange)

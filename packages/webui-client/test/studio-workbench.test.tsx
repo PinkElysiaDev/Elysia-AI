@@ -35,6 +35,7 @@ import { defaultSlotRegistry, SlotKind, SlotScope } from '../src/slots/index.ts'
 
 const SOCKET_OPEN_STATE = 1
 const SOCKET_CLOSED_STATE = 3
+const WS_NORMAL_CLOSE_CODE = 1000
 const HTTP_UNAUTHORIZED = 401
 const HTTP_SERVICE_UNAVAILABLE = 503
 const JITTER_MIN_FIRST_MS = 400
@@ -47,9 +48,24 @@ const WS_EVENT_FRAME_COUNT = 5
 const WS_BASE_SEQ = 10
 const WS_UNAUTHORIZED_CLOSE_CODE = 4401
 const FIXED_CLOCK_EPOCH_MS = 1_700_000_000_000
+const HEALTHY_UPTIME_MS = 12_000
 const APPROVAL_TTL_MS = 5_000
+const LONG_LIVED_APPROVAL_TTL_MS = 120_000
 const APPROVAL_STEP_MS = 3_000
+const MCP_TOKEN_TTL_MS = 60_000
 const UNRECONNECT_WAIT_MS = 2_000
+const DEFAULT_DIAGNOSTICS_LIMIT = 50
+const SYSTEM_STATUS_PATH = '/system/status'
+const STUDIO_TEST_HOST = '127.0.0.1:5140'
+const STUDIO_TEST_ORIGIN = `http://${STUDIO_TEST_HOST}/`
+const STUDIO_TEST_WS_URL = `ws://${STUDIO_TEST_HOST}/api/ws`
+
+const TEST_OWNER_PRINCIPAL = {
+  id: 'u-owner',
+  username: 'owner',
+  role: 'owner',
+  authMode: 'cookie',
+} as const
 
 const FORBIDDEN_IFRAME_SANDBOX_TOKENS: readonly string[] = [
   'allow-same-origin',
@@ -93,7 +109,7 @@ class FakeWebSocket implements WebSocketLike {
     if (this.readyState === SOCKET_CLOSED_STATE) return
     this.readyState = SOCKET_CLOSED_STATE
     const closeEvent = new Event('close') as CloseEvent
-    Object.defineProperty(closeEvent, 'code', { value: code ?? 1000 })
+    Object.defineProperty(closeEvent, 'code', { value: code ?? WS_NORMAL_CLOSE_CODE })
     Object.defineProperty(closeEvent, 'reason', { value: reason ?? '' })
     this.onclose?.(closeEvent)
   }
@@ -163,6 +179,31 @@ function createServiceUnavailableRpcError(serviceName: string): RpcClientError {
   })
 }
 
+function createHealthySnapshot(): BuiltinRpcContractMap['system/health']['output'] {
+  return {
+    status: 'ok',
+    serverEpoch: 'epoch-1',
+    uptimeMs: HEALTHY_UPTIME_MS,
+    services: { config: 'active', loader: 'active', db: 'active' },
+    fibers: { active: 1, pending: 0, failed: 0 },
+  }
+}
+
+function createSocketRecorder(): {
+  readonly sockets: FakeWebSocket[]
+  readonly socketFactory: () => FakeWebSocket
+} {
+  const sockets: FakeWebSocket[] = []
+  return {
+    sockets,
+    socketFactory: () => {
+      const socket = new FakeWebSocket()
+      sockets.push(socket)
+      return socket
+    },
+  }
+}
+
 function createStubRpcClient(options: {
   readonly isAuthenticated?: () => boolean
   readonly onLogin?: () => void
@@ -179,30 +220,22 @@ function createStubRpcClient(options: {
     ): Promise<BuiltinRpcContractMap[TKey]['output']> {
       if (options.onCall) return options.onCall(rpcKey, input)
       if (rpcKey === 'system/health') {
-        return {
-          status: 'ok',
-          serverEpoch: 'epoch-1',
-          uptimeMs: 12_000,
-          services: { config: 'active', loader: 'active', db: 'active' },
-          fibers: { active: 1, pending: 0, failed: 0 },
-        } as BuiltinRpcContractMap[TKey]['output']
+        return createHealthySnapshot() as BuiltinRpcContractMap[TKey]['output']
       }
       return { items: [], nextCursor: null } as unknown as BuiltinRpcContractMap[TKey]['output']
     },
     getAuthStatus: async () => {
-      const authed = options.isAuthenticated ? options.isAuthenticated() : true
+      const isAuthenticated = options.isAuthenticated ? options.isAuthenticated() : true
       return {
         authMode: 'both',
         isBootstrapPending: false,
-        isAuthenticated: authed,
-        principal: authed
-          ? { id: 'u-owner', username: 'owner', role: 'owner', authMode: 'cookie' }
-          : null,
+        isAuthenticated,
+        principal: isAuthenticated ? TEST_OWNER_PRINCIPAL : null,
       }
     },
     login: async () => {
       options.onLogin?.()
-      return { principal: { id: 'u-owner', username: 'owner', role: 'owner', authMode: 'cookie' } }
+      return { principal: TEST_OWNER_PRINCIPAL }
     },
     logout: async () => undefined,
     getManifest: async () => options.manifest ?? buildDefaultManifest(),
@@ -213,6 +246,10 @@ function createTestQueryClient(): QueryClient {
   return new QueryClient({
     defaultOptions: { queries: { retry: false } },
   })
+}
+
+function renderWithQueryClient(element: JSX.Element): void {
+  render(<QueryClientProvider client={createTestQueryClient()}>{element}</QueryClientProvider>)
 }
 
 let activePageProbeRenderCount = 0
@@ -228,6 +265,8 @@ function CrashingExtension(): JSX.Element {
 
 afterEach(() => {
   cleanup()
+  window.history.replaceState(null, '', '/')
+  localStorage.clear()
   resetGlobalStudioStore()
   activePageProbeRenderCount = 0
   vi.useRealTimers()
@@ -236,7 +275,7 @@ afterEach(() => {
 
 describe('WS status isolation & ws-client hardening', () => {
   it('updates only WsStatusBadge on incoming WS frames without re-rendering the active page', async () => {
-    const sockets: FakeWebSocket[] = []
+    const { sockets, socketFactory } = createSocketRecorder()
 
     const disposeProbe = defaultSlotRegistry.register({
       pluginId: 'test-probe',
@@ -250,18 +289,8 @@ describe('WS status isolation & ws-client hardening', () => {
 
     try {
       const rpcClient = createStubRpcClient({})
-      render(
-        <App
-          rpcClient={rpcClient}
-          wsOptions={{
-            socketFactory: () => {
-              const socket = new FakeWebSocket()
-              sockets.push(socket)
-              return socket
-            },
-          }}
-        />,
-      )
+      window.history.replaceState(null, '', SYSTEM_STATUS_PATH)
+      render(<App rpcClient={rpcClient} wsOptions={{ socketFactory }} />)
 
       await waitFor(() => expect(sockets).toHaveLength(1))
       await screen.findByTestId('active-page-render-probe')
@@ -289,20 +318,20 @@ describe('WS status isolation & ws-client hardening', () => {
 
       const rendersBeforeEvents = activePageProbeRenderCount
 
-      for (let idx = 1; idx <= WS_EVENT_FRAME_COUNT; idx += 1) {
-        const nextSeq = WS_BASE_SEQ + idx
+      for (let frameIndex = 1; frameIndex <= WS_EVENT_FRAME_COUNT; frameIndex += 1) {
+        const nextSeq = WS_BASE_SEQ + frameIndex
         act(() => {
           sockets[0]?.emitServerFrame({
             type: 'event',
             seq: nextSeq,
-            ts: FIXED_CLOCK_EPOCH_MS + idx,
+            ts: FIXED_CLOCK_EPOCH_MS + frameIndex,
             topic: 'log.tail',
             payload: {
               seq: nextSeq,
-              timestamp: FIXED_CLOCK_EPOCH_MS + idx,
+              timestamp: FIXED_CLOCK_EPOCH_MS + frameIndex,
               level: 'info',
               scope: 'runtime',
-              message: `log line ${String(idx)}`,
+              message: `log line ${String(frameIndex)}`,
             },
           })
         })
@@ -331,17 +360,13 @@ describe('WS status isolation & ws-client hardening', () => {
 
     try {
       const store = createStudioStore()
-      const sockets: FakeWebSocket[] = []
+      const { sockets, socketFactory } = createSocketRecorder()
       const unauthorizedReasons: string[] = []
       const wsClient = createControlPlaneWsClient({
-        url: 'ws://127.0.0.1:5140/api/ws',
+        url: STUDIO_TEST_WS_URL,
         store,
         onUnauthorized: (reason) => unauthorizedReasons.push(reason),
-        socketFactory: () => {
-          const socket = new FakeWebSocket()
-          sockets.push(socket)
-          return socket
-        },
+        socketFactory,
       })
 
       wsClient.connect()
@@ -394,7 +419,7 @@ describe('WS status isolation & ws-client hardening', () => {
 describe('401 session recovery without location.reload', () => {
   it('opens LoginModal automatically on RPC 401 while keeping active drafts intact and never calling location.reload', async () => {
     let isSessionValid = true
-    const sockets: FakeWebSocket[] = []
+    const { sockets, socketFactory } = createSocketRecorder()
     const reloadSpy = vi.fn()
     const originalLocation = window.location
     Object.defineProperty(window, 'location', {
@@ -404,8 +429,8 @@ describe('401 session recovery without location.reload', () => {
         reload: reloadSpy,
         assign: vi.fn(),
         protocol: 'http:',
-        host: '127.0.0.1:5140',
-        href: 'http://127.0.0.1:5140/',
+        host: STUDIO_TEST_HOST,
+        href: STUDIO_TEST_ORIGIN,
       },
     })
 
@@ -420,13 +445,7 @@ describe('401 session recovery without location.reload', () => {
         ): Promise<BuiltinRpcContractMap[TKey]['output']> => {
           if (!isSessionValid) throw createUnauthorizedRpcError()
           if (rpcKey === 'system/health') {
-            return {
-              status: 'ok',
-              serverEpoch: 'epoch-1',
-              uptimeMs: 1000,
-              services: { config: 'active', loader: 'active', db: 'active' },
-              fibers: { active: 1, pending: 0, failed: 0 },
-            } as BuiltinRpcContractMap[TKey]['output']
+            return createHealthySnapshot() as BuiltinRpcContractMap[TKey]['output']
           }
           if (rpcKey === 'permissions/getLevels') {
             return {
@@ -441,18 +460,7 @@ describe('401 session recovery without location.reload', () => {
         },
       })
 
-      render(
-        <App
-          rpcClient={rpcClient}
-          wsOptions={{
-            socketFactory: () => {
-              const socket = new FakeWebSocket()
-              sockets.push(socket)
-              return socket
-            },
-          }}
-        />,
-      )
+      render(<App rpcClient={rpcClient} wsOptions={{ socketFactory }} />)
 
       await waitFor(() => expect(sockets).toHaveLength(1))
       fireEvent.click(screen.getByRole('button', { name: '权限矩阵' }))
@@ -508,18 +516,13 @@ describe('401 session recovery without location.reload', () => {
       ): Promise<BuiltinRpcContractMap[TKey]['output']> => {
         if (rpcKey === 'system/health') {
           if (!isSessionValid) throw createUnauthorizedRpcError()
-          return {
-            status: 'ok',
-            serverEpoch: 'epoch-1',
-            uptimeMs: 1000,
-            services: { config: 'active', loader: 'active', db: 'active' },
-            fibers: { active: 1, pending: 0, failed: 0 },
-          } as BuiltinRpcContractMap[TKey]['output']
+          return createHealthySnapshot() as BuiltinRpcContractMap[TKey]['output']
         }
         return { items: [], nextCursor: null } as unknown as BuiltinRpcContractMap[TKey]['output']
       },
     })
 
+    window.history.replaceState(null, '', SYSTEM_STATUS_PATH)
     render(<App rpcClient={rpcClient} shouldAutoConnectWs={false} />)
     await screen.findByText('控制面状态')
 
@@ -556,26 +559,20 @@ describe('system/manifest + McpAppWorkspace + McpAppSandbox mounting', () => {
         input: BuiltinRpcContractMap[TKey]['input'],
       ): Promise<BuiltinRpcContractMap[TKey]['output']> => {
         if (rpcKey === 'mcpApps/issueSessionToken') {
-          const req = input as BuiltinRpcContractMap['mcpApps/issueSessionToken']['input']
-          issuedTokens.push({ pluginId: req.pluginId, appId: req.appId })
+          const request = input as BuiltinRpcContractMap['mcpApps/issueSessionToken']['input']
+          issuedTokens.push({ pluginId: request.pluginId, appId: request.appId })
           return {
-            appSessionToken: `tok-${req.pluginId}-${req.appId}`,
-            pluginId: req.pluginId,
-            appId: req.appId,
+            appSessionToken: `tok-${request.pluginId}-${request.appId}`,
+            pluginId: request.pluginId,
+            appId: request.appId,
             allowedRpcs: [],
             issuedAt: FIXED_CLOCK_EPOCH_MS,
-            expiresAt: FIXED_CLOCK_EPOCH_MS + 60_000,
+            expiresAt: FIXED_CLOCK_EPOCH_MS + MCP_TOKEN_TTL_MS,
             isOneTime: true,
           } as BuiltinRpcContractMap[TKey]['output']
         }
         if (rpcKey === 'system/health') {
-          return {
-            status: 'ok',
-            serverEpoch: 'epoch-1',
-            uptimeMs: 1000,
-            services: { config: 'active', loader: 'active', db: 'active' },
-            fibers: { active: 1, pending: 0, failed: 0 },
-          } as BuiltinRpcContractMap[TKey]['output']
+          return createHealthySnapshot() as BuiltinRpcContractMap[TKey]['output']
         }
         return { items: [], nextCursor: null } as unknown as BuiltinRpcContractMap[TKey]['output']
       },
@@ -593,21 +590,22 @@ describe('system/manifest + McpAppWorkspace + McpAppSandbox mounting', () => {
     })
 
     try {
+      window.history.replaceState(null, '', SYSTEM_STATUS_PATH)
       render(<App rpcClient={rpcClient} shouldAutoConnectWs={false} />)
 
       // Tokens are issued strictly on demand (never eagerly while on Dashboard).
       await screen.findByText('控制面状态')
       expect(issuedTokens).toHaveLength(0)
 
-      fireEvent.click(screen.getByRole('button', { name: '扩展工作区' }))
+      fireEvent.click(await screen.findByRole('button', { name: '扩展工作区' }))
 
       const firstIframe = (await screen.findByTitle('PR Diff Viewer')) as HTMLIFrameElement
       expect(issuedTokens).toEqual([{ pluginId: 'demo-plugin', appId: 'pr-diff' }])
 
-      const sandboxAttr = firstIframe.getAttribute('sandbox') ?? ''
-      expect(sandboxAttr).toBe(MCP_APP_IFRAME_SANDBOX)
+      const sandboxAttribute = firstIframe.getAttribute('sandbox') ?? ''
+      expect(sandboxAttribute).toBe(MCP_APP_IFRAME_SANDBOX)
       for (const forbidden of FORBIDDEN_IFRAME_SANDBOX_TOKENS) {
-        expect(sandboxAttr.split(/\s+/)).not.toContain(forbidden)
+        expect(sandboxAttribute.split(/\s+/)).not.toContain(forbidden)
       }
       expect(firstIframe.getAttribute('referrerpolicy')).toBe('no-referrer')
       expect(firstIframe.getAttribute('src')).toBe('/apps/demo-plugin/index.html')
@@ -677,12 +675,12 @@ describe('PermissionsPage & ChannelsPage real control-plane RPC integration', ()
           return { rev: 4, levels: initialLevels } as BuiltinRpcContractMap[TKey]['output']
         }
         if (rpcKey === 'permissions/saveLevels') {
-          const req = input as BuiltinRpcContractMap['permissions/saveLevels']['input']
-          savedLevelCalls.push(req)
+          const request = input as BuiltinRpcContractMap['permissions/saveLevels']['input']
+          savedLevelCalls.push(request)
           return {
             rev: 5,
             snapshotHash: 'snap-5',
-            levels: req.levels,
+            levels: request.levels,
           } as BuiltinRpcContractMap[TKey]['output']
         }
         if (rpcKey === 'permissions/listPolicies') {
@@ -693,41 +691,36 @@ describe('PermissionsPage & ChannelsPage real control-plane RPC integration', ()
           } as BuiltinRpcContractMap[TKey]['output']
         }
         if (rpcKey === 'permissions/upsertPolicy') {
-          const req = input as BuiltinRpcContractMap['permissions/upsertPolicy']['input']
-          upsertedPolicies.push(req)
+          const request = input as BuiltinRpcContractMap['permissions/upsertPolicy']['input']
+          upsertedPolicies.push(request)
           return {
             policy: {
               id: 'pol-new-3',
-              subjectType: req.subjectType,
-              subjectId: req.subjectId,
-              scopeType: req.scopeType,
-              scopeId: req.scopeId,
-              capability: req.capability,
-              effect: req.effect,
-              priority: req.priority ?? 0,
-              reason: req.reason ?? '',
+              subjectType: request.subjectType,
+              subjectId: request.subjectId,
+              scopeType: request.scopeType,
+              scopeId: request.scopeId,
+              capability: request.capability,
+              effect: request.effect,
+              priority: request.priority ?? 0,
+              reason: request.reason ?? '',
               createdAt: FIXED_CLOCK_EPOCH_MS,
             },
           } as BuiltinRpcContractMap[TKey]['output']
         }
         if (rpcKey === 'permissions/deletePolicy') {
-          const req = input as BuiltinRpcContractMap['permissions/deletePolicy']['input']
-          deletedPolicyIds.push(req.policyId)
+          const request = input as BuiltinRpcContractMap['permissions/deletePolicy']['input']
+          deletedPolicyIds.push(request.policyId)
           return {
             isDeleted: true,
-            policyId: req.policyId,
+            policyId: request.policyId,
           } as BuiltinRpcContractMap[TKey]['output']
         }
         throw new Error(`Unexpected RPC: ${rpcKey}`)
       },
     })
 
-    const queryClient = createTestQueryClient()
-    render(
-      <QueryClientProvider client={queryClient}>
-        <PermissionsPage rpcClient={rpcClient} />
-      </QueryClientProvider>,
-    )
+    renderWithQueryClient(<PermissionsPage rpcClient={rpcClient} />)
 
     await screen.findByText('plugin.jukebox.skip')
     expect(screen.getByText('agent.tool.shell')).toBeTruthy()
@@ -756,14 +749,9 @@ describe('PermissionsPage & ChannelsPage real control-plane RPC integration', ()
     fireEvent.click(screen.getByTestId('studio-confirm-accept'))
     await waitFor(() => expect(deletedPolicyIds).toEqual(['pol-deny-2']))
 
-    // Verify 503 degradation for ctx.permissions leaves sparse levels editable.
     cleanup()
     isPoliciesOffline = true
-    render(
-      <QueryClientProvider client={createTestQueryClient()}>
-        <PermissionsPage rpcClient={rpcClient} />
-      </QueryClientProvider>,
-    )
+    renderWithQueryClient(<PermissionsPage rpcClient={rpcClient} />)
     expect(await screen.findByTestId('permissions-service-offline')).toBeTruthy()
     expect(screen.getByTestId('permissions-levels-section')).toBeTruthy()
   })
@@ -834,21 +822,21 @@ describe('PermissionsPage & ChannelsPage real control-plane RPC integration', ()
           return { items: channels, nextCursor: null } as BuiltinRpcContractMap[TKey]['output']
         }
         if (rpcKey === 'channels/updateRouting') {
-          const req = input as BuiltinRpcContractMap['channels/updateRouting']['input']
-          routingUpdates.push(req)
+          const request = input as BuiltinRpcContractMap['channels/updateRouting']['input']
+          routingUpdates.push(request)
           return {
-            platform: req.platform,
-            channelId: req.channelId,
-            routingMode: req.routingMode,
-            primaryBotId: req.primaryBotId ?? null,
+            platform: request.platform,
+            channelId: request.channelId,
+            routingMode: request.routingMode,
+            primaryBotId: request.primaryBotId ?? null,
             updatedAt: FIXED_CLOCK_EPOCH_MS + 2000,
           } as BuiltinRpcContractMap[TKey]['output']
         }
         if (rpcKey === 'channels/getRoutingDiagnostics') {
-          const req = input as BuiltinRpcContractMap['channels/getRoutingDiagnostics']['input']
-          diagnosticQueries.push(req)
-          const filtered = req.reasonCode
-            ? diagnostics.filter((item) => item.reasonCode === req.reasonCode)
+          const request = input as BuiltinRpcContractMap['channels/getRoutingDiagnostics']['input']
+          diagnosticQueries.push(request)
+          const filtered = request.reasonCode
+            ? diagnostics.filter((item) => item.reasonCode === request.reasonCode)
             : diagnostics
           return { items: filtered } as BuiltinRpcContractMap[TKey]['output']
         }
@@ -856,11 +844,7 @@ describe('PermissionsPage & ChannelsPage real control-plane RPC integration', ()
       },
     })
 
-    render(
-      <QueryClientProvider client={createTestQueryClient()}>
-        <ChannelsPage rpcClient={rpcClient} />
-      </QueryClientProvider>,
-    )
+    renderWithQueryClient(<ChannelsPage rpcClient={rpcClient} />)
 
     await screen.findByTestId('bot-card-onebot-bot_alpha')
     expect(screen.getByText('Elysia Alpha')).toBeTruthy()
@@ -895,7 +879,7 @@ describe('PermissionsPage & ChannelsPage real control-plane RPC integration', ()
     })
     await waitFor(() =>
       expect(diagnosticQueries).toContainEqual({
-        limit: 50,
+        limit: DEFAULT_DIAGNOSTICS_LIMIT,
         reasonCode: 'ROUTING_SKIPPED_NOT_PRIMARY',
       }),
     )
@@ -927,7 +911,7 @@ describe('ChatPage approval countdown and action button feedback', () => {
       ...expiringApproval,
       id: 'apr-active',
       toolName: 'files.write',
-      expiresAt: FIXED_CLOCK_EPOCH_MS + 120_000,
+      expiresAt: FIXED_CLOCK_EPOCH_MS + LONG_LIVED_APPROVAL_TTL_MS,
     }
 
     useStudioStore.setState({ pendingApprovals: [expiringApproval, longLivedApproval] })
@@ -945,11 +929,7 @@ describe('ChatPage approval countdown and action button feedback', () => {
       },
     })
 
-    render(
-      <QueryClientProvider client={createTestQueryClient()}>
-        <ChatPage rpcClient={rpcClient} />
-      </QueryClientProvider>,
-    )
+    renderWithQueryClient(<ChatPage rpcClient={rpcClient} />)
 
     const expiringBadge = screen.getByTestId('approval-countdown-apr-expiring')
     expect(expiringBadge.textContent).toContain('剩余 5s')
@@ -996,15 +976,11 @@ describe('ChatPage approval countdown and action button feedback', () => {
 
   it('streams volatile agent.turnDelta chunks, parses nested AgentEventRecord payloads, and deduplicates once persisted', async () => {
     const store = createStudioStore()
-    const sockets: FakeWebSocket[] = []
+    const { sockets, socketFactory } = createSocketRecorder()
     const wsClient = createControlPlaneWsClient({
       store,
       volatileTopics: ['agent.turnDelta'],
-      socketFactory: () => {
-        const instance = new FakeWebSocket()
-        sockets.push(instance)
-        return instance
-      },
+      socketFactory,
     })
     wsClient.connect()
     const activeSocket = sockets[0]
@@ -1118,11 +1094,7 @@ describe('ChatPage approval countdown and action button feedback', () => {
       },
     })
 
-    render(
-      <QueryClientProvider client={createTestQueryClient()}>
-        <ChatPage rpcClient={rpcClient} />
-      </QueryClientProvider>,
-    )
+    renderWithQueryClient(<ChatPage rpcClient={rpcClient} />)
 
     fireEvent.click(await screen.findByText('webui:console'))
     expect(await screen.findByTestId('agent-streaming-draft-turn-42')).toBeTruthy()
