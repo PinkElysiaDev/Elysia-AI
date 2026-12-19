@@ -146,6 +146,7 @@ export {
   type SystemRequestL2RestartOutput,
 } from './rpc.ts'
 export {
+  type AgentOnboardingStatusOutput,
   type BulkChipParseResult,
   type ControlPlaneAgentEventItem,
   type ControlPlaneAgentMemoryItem,
@@ -161,6 +162,7 @@ export {
   type ControlPlaneChannelType,
   type ControlPlaneConfigPatchResult,
   type ControlPlaneConfigRevision,
+  type ControlPlaneConfiguredLlmProviderItem,
   type ControlPlaneConfigValidationIssue,
   type ControlPlaneCoreExplorerTableName,
   type ControlPlaneDiscoveredModelItem,
@@ -215,6 +217,8 @@ export {
   type FilterExplainResponse,
   FilterField,
   type FilterNode,
+  type LlmQuickSetupInput,
+  type LlmQuickSetupOutput,
   type McpAppBridgeMethod,
   type McpAppBridgeScope,
   type McpAppBundleMode,

@@ -4,6 +4,7 @@
  */
 
 import type {
+  AgentOnboardingStatusOutput,
   ControlPlaneAgentEventItem,
   ControlPlaneAgentMemoryItem,
   ControlPlaneAgentSessionSummary,
@@ -50,6 +51,8 @@ import type {
   FilterAst,
   FilterEvalInput,
   FilterExplainResponse,
+  LlmQuickSetupInput,
+  LlmQuickSetupOutput,
   McpAppDescriptor,
   McpAppManifestEntry,
   WebuiAuthMode,
@@ -1191,6 +1194,14 @@ export interface BuiltinRpcContractMap {
   readonly 'llm/discoverModels': {
     readonly input: LlmDiscoverModelsInput
     readonly output: LlmDiscoverModelsOutput
+  }
+  readonly 'llm/quickSetup': {
+    readonly input: LlmQuickSetupInput
+    readonly output: LlmQuickSetupOutput
+  }
+  readonly 'agent/onboardingStatus': {
+    readonly input: EmptyRpcInput
+    readonly output: AgentOnboardingStatusOutput
   }
   readonly 'agent/listTools': {
     readonly input: EmptyRpcInput

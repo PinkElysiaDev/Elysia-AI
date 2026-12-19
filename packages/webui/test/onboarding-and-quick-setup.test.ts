@@ -1,0 +1,435 @@
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
+import http from 'node:http'
+import os from 'node:os'
+import path from 'node:path'
+import {
+  bootstrapKernel,
+  ShutdownReason,
+  SYSTEM_PLUGIN_BRIDGE_SPECS,
+  shutdownKernel,
+} from '@elysia-ai/kernel'
+import { afterEach, describe, expect, it } from 'vitest'
+import { WebuiServiceImpl } from '../src/index.ts'
+
+const ADMIN_TOKEN = 'test-onboarding-admin-token-1234567890'
+const TEST_HOST = '127.0.0.1'
+const TEST_BASE_URL = `http://${TEST_HOST}`
+const HTTP_OK = 200
+const HTTP_BAD_REQUEST = 400
+const HTTP_NOT_FOUND = 404
+const MOCK_DISCOVERED_MODEL_COUNT = 10
+const EXPECTED_MAX_AUTO_DISCOVERED_MODELS = 8
+
+const AUTH_HEADERS = {
+  Host: TEST_HOST,
+  Authorization: `Bearer ${ADMIN_TOKEN}`,
+  Origin: TEST_BASE_URL,
+  'Content-Type': 'application/json',
+}
+
+interface RpcEnvelope<TResult> {
+  readonly ok: boolean
+  readonly result?: TResult
+  readonly error?: { readonly code: string; readonly message: string }
+}
+
+interface ConfigServiceTestView {
+  getSecret(key: string): string | undefined
+  getSnapshot(): {
+    readonly data: {
+      readonly agent: { readonly defaultModel: string }
+      readonly entries: readonly {
+        readonly id: string
+        readonly plugin: string
+        readonly config?: Readonly<Record<string, unknown>>
+      }[]
+    }
+  }
+}
+
+function createMinimalV2Config(): Readonly<Record<string, unknown>> {
+  return {
+    schemaVersion: 2,
+    strictSecrets: true,
+    entries: [
+      {
+        id: 'webui',
+        plugin: '@elysia-ai/plugin-webui',
+        enabled: true,
+        required: true,
+        config: { auth: { mode: 'token', adminToken: `\${secret:webui.admin_token}` } },
+      },
+    ],
+  }
+}
+
+async function invokeControlPlaneRpc<TResult>(
+  webui: WebuiServiceImpl,
+  route: string,
+  body: Record<string, unknown> = {},
+): Promise<{ readonly status: number; readonly json: RpcEnvelope<TResult> }> {
+  const response = await webui.honoApp.request(`${TEST_BASE_URL}/api/rpc/${route}`, {
+    method: 'POST',
+    headers: AUTH_HEADERS,
+    body: JSON.stringify(body),
+  })
+  const json = (await response.json()) as RpcEnvelope<TResult>
+  return { status: response.status, json }
+}
+
+async function createTempWebuiHarness(
+  cleanups: Array<() => Promise<void>>,
+  options: {
+    readonly configData: Readonly<Record<string, unknown>>
+    readonly secrets?: Readonly<Record<string, string>>
+    readonly shouldIncludeClientDist?: boolean
+  },
+) {
+  const rootDir = await mkdtemp(path.join(os.tmpdir(), 'elysia-webui-onboard-'))
+  const configPath = path.join(rootDir, 'elysia.config.json')
+  const secretsPath = path.join(rootDir, 'data', 'secrets.json')
+  await mkdir(path.join(rootDir, 'data'), { recursive: true })
+  await writeFile(
+    secretsPath,
+    JSON.stringify({
+      version: 1,
+      secrets: {
+        'webui.admin_token': ADMIN_TOKEN,
+        ...(options.secrets ?? {}),
+      },
+    }),
+    'utf8',
+  )
+  await writeFile(configPath, JSON.stringify(options.configData, null, 2), 'utf8')
+
+  let clientDistDir: string | undefined
+  if (options.shouldIncludeClientDist) {
+    clientDistDir = path.join(rootDir, 'client-dist')
+    await mkdir(path.join(clientDistDir, 'assets'), { recursive: true })
+    await writeFile(
+      path.join(clientDistDir, 'index.html'),
+      '<!doctype html><html><head><title>Elysia</title></head><body><div id="root"></div></body></html>',
+      'utf8',
+    )
+  }
+
+  const boot = await bootstrapKernel({
+    kernelOptions: { rootDir, configPath, logDestination: { write() {} } },
+    configOptions: { configPath, secretsPath },
+    auditGraceMs: 0,
+    mountControlPlane: async (kernel) => {
+      const fiber = kernel.mountRootChild('control-plane', WebuiServiceImpl, {
+        rootDir,
+        ...(clientDistDir !== undefined ? { clientDistDir } : {}),
+        shouldStartServer: false,
+        redactor: kernel.redactor,
+      })
+      await Promise.resolve(fiber)
+    },
+  })
+
+  cleanups.push(async () => {
+    await shutdownKernel(boot.kernel, { reason: ShutdownReason.MANUAL })
+    await rm(rootDir, { recursive: true, force: true })
+  })
+
+  const webui = boot.kernel.root.get('webui', true) as WebuiServiceImpl
+  return { rootDir, configPath, secretsPath, boot, webui }
+}
+
+async function startMockModelsServer(
+  cleanups: Array<() => Promise<void>>,
+  modelCount: number,
+): Promise<number> {
+  const mockServer = http.createServer((request, response) => {
+    if (request.url === '/v1/models') {
+      response.writeHead(HTTP_OK, { 'Content-Type': 'application/json' })
+      response.end(
+        JSON.stringify({
+          data: Array.from({ length: modelCount }, (_, index) => ({
+            id: `model-${String(index).padStart(2, '0')}`,
+          })),
+        }),
+      )
+      return
+    }
+    response.writeHead(HTTP_NOT_FOUND)
+    response.end('not found')
+  })
+  await new Promise<void>((resolve) => mockServer.listen(0, TEST_HOST, () => resolve()))
+  cleanups.push(() => new Promise<void>((resolve) => mockServer.close(() => resolve())))
+  const serverAddress = mockServer.address() as { readonly port: number }
+  return serverAddress.port
+}
+
+describe('Phase 1: onboardingStatus, llm/quickSetup, system plugin fallbacks, and dot-safe SPA routes', () => {
+  const cleanups: (() => Promise<void>)[] = []
+
+  afterEach(async () => {
+    for (const cleanup of cleanups.splice(0).reverse()) {
+      await cleanup()
+    }
+  })
+
+  it('reports onboardingStatus, runs llm/quickSetup on v2 config, handles discovery fallback, and validates Anthropic apiKey', async () => {
+    const harness = await createTempWebuiHarness(cleanups, {
+      configData: createMinimalV2Config(),
+      secrets: { 'existing.ref': 'sk-existing-ref-999' },
+    })
+
+    // Initially needsSetup is true (no configured LLM provider and 0 live models).
+    const initialStatus = await invokeControlPlaneRpc<{
+      readonly schemaVersion: 1 | 2
+      readonly hasDb: boolean
+      readonly hasAgent: boolean
+      readonly hasLlmService: boolean
+      readonly hasConfiguredLlmProvider: boolean
+      readonly registeredModelCount: number
+      readonly isDefaultModelAvailable: boolean
+      readonly needsSetup: boolean
+      readonly configuredProviders: readonly unknown[]
+    }>(harness.webui, 'agent/onboardingStatus', {})
+    expect(initialStatus.status).toBe(HTTP_OK)
+    expect(initialStatus.json.ok).toBe(true)
+    expect(initialStatus.json.result?.schemaVersion).toBe(2)
+    expect(initialStatus.json.result?.needsSetup).toBe(true)
+    expect(initialStatus.json.result?.hasConfiguredLlmProvider).toBe(false)
+    expect(initialStatus.json.result?.registeredModelCount).toBe(0)
+    expect(initialStatus.json.result?.isDefaultModelAvailable).toBe(false)
+
+    // Invalid protocol rejected with 400.
+    const invalidUrlResponse = await invokeControlPlaneRpc(harness.webui, 'llm/quickSetup', {
+      protocol: 'openai-compatible',
+      baseUrl: 'ftp://example.com/v1',
+    })
+    expect(invalidUrlResponse.status).toBe(HTTP_BAD_REQUEST)
+
+    // Anthropic without apiKey rejected with 400.
+    const anthropicMissingKeyResponse = await invokeControlPlaneRpc(
+      harness.webui,
+      'llm/quickSetup',
+      {
+        protocol: 'anthropic',
+        baseUrl: 'https://api.anthropic.com',
+      },
+    )
+    expect(anthropicMissingKeyResponse.status).toBe(HTTP_BAD_REQUEST)
+
+    const mockServerPort = await startMockModelsServer(cleanups, MOCK_DISCOVERED_MODEL_COUNT)
+    const quickSetupResponse = await invokeControlPlaneRpc<{
+      readonly rev: number
+      readonly entryId: string
+      readonly packageName: string
+      readonly providerId: string
+      readonly secretKey?: string
+      readonly defaultModel: string
+      readonly availableModels: readonly string[]
+    }>(harness.webui, 'llm/quickSetup', {
+      protocol: 'openai-compatible',
+      baseUrl: `${TEST_BASE_URL}:${String(mockServerPort)}/v1`,
+      apiKey: 'sk-deepseek-plain-123456',
+      providerId: 'deepseek',
+      displayName: 'DeepSeek',
+    })
+    expect(quickSetupResponse.status).toBe(HTTP_OK)
+    expect(quickSetupResponse.json.ok).toBe(true)
+    expect(quickSetupResponse.json.result?.entryId).toBe('llm-deepseek')
+    expect(quickSetupResponse.json.result?.packageName).toBe('@elysia-ai/plugin-llm-openai')
+    expect(quickSetupResponse.json.result?.providerId).toBe('deepseek')
+    expect(quickSetupResponse.json.result?.secretKey).toBe('llm_deepseek_api_key')
+    expect(quickSetupResponse.json.result?.availableModels).toHaveLength(
+      EXPECTED_MAX_AUTO_DISCOVERED_MODELS,
+    )
+    expect(quickSetupResponse.json.result?.defaultModel).toBe('deepseek/model-00')
+
+    // Plaintext secret is stored in vault and referenced by ${secret:...}, never written raw to config.
+    const configService = harness.boot.kernel.root.get('config', true) as ConfigServiceTestView
+    expect(configService.getSecret('llm_deepseek_api_key')).toBe('sk-deepseek-plain-123456')
+    expect(harness.boot.kernel.redactor.redactString('key=sk-deepseek-plain-123456')).toBe(
+      'key=***',
+    )
+    const rawConfigText = await readFile(harness.configPath, 'utf8')
+    expect(rawConfigText).not.toContain('sk-deepseek-plain-123456')
+    expect(rawConfigText).toContain(`\${secret:llm_deepseek_api_key}`)
+
+    const deepseekEntry = configService
+      .getSnapshot()
+      .data.entries.find((entry) => entry.id === 'llm-deepseek')
+    expect(deepseekEntry?.config?.wireApi).toBe('chat_completions')
+
+    // Agent core entry was created because v2 config had no agent entry.
+    const agentEntry = configService
+      .getSnapshot()
+      .data.entries.find((entry) => entry.plugin === '@elysia-ai/plugin-agent')
+    expect(agentEntry?.id).toBe('core-agent')
+    expect(agentEntry?.config?.defaultModel).toBe('deepseek/model-00')
+
+    // Re-running quickSetup updates existing entry rather than creating a duplicate, and keeps ${secret:...} ref.
+    const updateResponse = await invokeControlPlaneRpc<{
+      readonly entryId: string
+      readonly secretKey?: string
+      readonly defaultModel: string
+    }>(harness.webui, 'llm/quickSetup', {
+      protocol: 'openai-compatible',
+      baseUrl: `${TEST_BASE_URL}:${String(mockServerPort)}/v1`,
+      apiKey: `\${secret:existing.ref}`,
+      providerId: 'deepseek',
+      modelId: 'deepseek/deepseek-chat',
+    })
+    expect(updateResponse.status).toBe(HTTP_OK)
+    expect(updateResponse.json.result?.entryId).toBe('llm-deepseek')
+    expect(updateResponse.json.result?.secretKey).toBeUndefined()
+    expect(updateResponse.json.result?.defaultModel).toBe('deepseek/deepseek-chat')
+    expect(
+      configService
+        .getSnapshot()
+        .data.entries.filter((entry) => entry.id.startsWith('llm-deepseek')),
+    ).toHaveLength(1)
+
+    // Discovery failure falls back gracefully to default model (gpt-4.1 / claude-sonnet-4-5).
+    const fallbackResponse = await invokeControlPlaneRpc<{
+      readonly defaultModel: string
+      readonly providerId: string
+    }>(harness.webui, 'llm/quickSetup', {
+      protocol: 'anthropic',
+      baseUrl: `${TEST_BASE_URL}:1`,
+      apiKey: 'sk-ant-fallback-test-1234',
+      setAsDefault: false,
+    })
+    expect(fallbackResponse.status).toBe(HTTP_OK)
+    expect(fallbackResponse.json.result?.providerId).toBe('anthropic')
+    expect(fallbackResponse.json.result?.defaultModel).toBe('deepseek/deepseek-chat')
+    const anthropicEntry = configService
+      .getSnapshot()
+      .data.entries.find((entry) => entry.id === 'llm-anthropic')
+    expect(anthropicEntry?.config?.models).toEqual(['claude-sonnet-4-5'])
+
+    // onboardingStatus now sees configured enabled providers with masked apiKey.
+    const afterStatus = await invokeControlPlaneRpc<{
+      readonly needsSetup: boolean
+      readonly hasConfiguredLlmProvider: boolean
+      readonly configuredProviders: readonly {
+        readonly providerId: string
+        readonly hasApiKey: boolean
+        readonly enabled: boolean
+      }[]
+    }>(harness.webui, 'agent/onboardingStatus', {})
+    expect(afterStatus.status).toBe(HTTP_OK)
+    expect(afterStatus.json.result?.hasConfiguredLlmProvider).toBe(true)
+    expect(afterStatus.json.result?.needsSetup).toBe(false)
+    expect(
+      afterStatus.json.result?.configuredProviders.every((provider) => provider.hasApiKey),
+    ).toBe(true)
+  })
+
+  it('supports schemaVersion 1 quickSetup patching agent.defaultModel and exposes all 5 built-in system plugins with virtual entries', async () => {
+    const harness = await createTempWebuiHarness(cleanups, {
+      configData: {
+        schemaVersion: 1,
+        strictSecrets: true,
+        webui: {
+          auth: { mode: 'token', adminToken: `\${secret:webui.admin_token}` },
+        },
+        agent: {
+          defaultModel: 'openai/gpt-4.1',
+        },
+        entries: [],
+      },
+    })
+
+    // All 5 built-in system plugins appear in catalog with isInstalled: true and virtual v1 entries.
+    const catalogResponse = await invokeControlPlaneRpc<{
+      readonly schemaVersion: 1 | 2
+      readonly items: readonly {
+        readonly packageName: string
+        readonly version: string
+        readonly isInstalled: boolean
+        readonly isOfficial: boolean
+        readonly manifest: { readonly displayName: string }
+        readonly entries: readonly { readonly id: string; readonly enabled: boolean }[]
+      }[]
+    }>(harness.webui, 'plugins/catalog', {})
+    expect(catalogResponse.status).toBe(HTTP_OK)
+    expect(catalogResponse.json.result?.schemaVersion).toBe(1)
+
+    for (const spec of SYSTEM_PLUGIN_BRIDGE_SPECS) {
+      const catalogItem = catalogResponse.json.result?.items.find(
+        (candidate) => candidate.packageName === spec.packageName,
+      )
+      expect(catalogItem).toBeDefined()
+      expect(catalogItem?.isInstalled).toBe(true)
+      expect(catalogItem?.isOfficial).toBe(true)
+      expect(catalogItem?.version).not.toBe('uninstalled')
+      expect(catalogItem?.manifest.displayName.length).toBeGreaterThan(0)
+      expect(catalogItem?.entries[0]?.id).toBe(spec.defaultEntryId)
+      expect(catalogItem?.entries[0]?.enabled).toBe(true)
+
+      const detailResponse = await invokeControlPlaneRpc<{
+        readonly packageName: string
+        readonly isInstalled: boolean
+        readonly version: string
+        readonly entries: readonly { readonly id: string }[]
+      }>(harness.webui, 'plugins/getDetail', { pluginOrEntryId: spec.packageName })
+      expect(detailResponse.status).toBe(HTTP_OK)
+      expect(detailResponse.json.result?.isInstalled).toBe(true)
+      expect(detailResponse.json.result?.version).not.toBe('uninstalled')
+      expect(detailResponse.json.result?.entries[0]?.id).toBe(spec.defaultEntryId)
+    }
+
+    // quickSetup on v1 patches ['agent', 'defaultModel'] cleanly.
+    const setupResponse = await invokeControlPlaneRpc<{
+      readonly providerId: string
+      readonly defaultModel: string
+    }>(harness.webui, 'llm/quickSetup', {
+      protocol: 'openai-compatible',
+      baseUrl: 'https://api.openai.com/v1',
+      apiKey: 'sk-openai-v1-test-123456',
+      modelId: 'gpt-4.1-mini',
+    })
+    expect(setupResponse.status).toBe(HTTP_OK)
+    expect(setupResponse.json.result?.providerId).toBe('openai')
+    expect(setupResponse.json.result?.defaultModel).toBe('openai/gpt-4.1-mini')
+
+    const configService = harness.boot.kernel.root.get('config', true) as ConfigServiceTestView
+    expect(configService.getSnapshot().data.agent.defaultModel).toBe('openai/gpt-4.1-mini')
+    const openaiEntry = configService
+      .getSnapshot()
+      .data.entries.find((entry) => entry.id === 'llm-openai')
+    expect(openaiEntry?.config?.wireApi).toBe('responses')
+  })
+
+  it('serves SPA index.html for dot-containing plugin/client routes while returning 404 for missing static assets', async () => {
+    const harness = await createTempWebuiHarness(cleanups, {
+      shouldIncludeClientDist: true,
+      configData: createMinimalV2Config(),
+    })
+
+    for (const spaPath of [
+      '/plugin/my.custom.plugin',
+      '/plugin/@elysia-ai%2Fplugin-webui',
+      '/plugin/my.plugin.js',
+      '/plugins/foo.bar',
+      '/system/v1.0',
+      '/setup',
+    ]) {
+      const spaResponse = await harness.webui.honoApp.request(`${TEST_BASE_URL}${spaPath}`, {
+        headers: { Host: TEST_HOST },
+      })
+      expect(spaResponse.status, spaPath).toBe(HTTP_OK)
+      expect(spaResponse.headers.get('content-type')).toContain('text/html')
+    }
+
+    for (const assetPath of [
+      '/assets/missing.js',
+      '/missing.css',
+      '/missing.map',
+      '/favicon.ico',
+      '/bundle.wasm',
+    ]) {
+      const assetResponse = await harness.webui.honoApp.request(`${TEST_BASE_URL}${assetPath}`, {
+        headers: { Host: TEST_HOST },
+      })
+      expect(assetResponse.status, assetPath).toBe(HTTP_NOT_FOUND)
+    }
+  })
+})
