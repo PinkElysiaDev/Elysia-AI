@@ -850,10 +850,14 @@ export interface WebuiNavPageRegistration {
   readonly icon?: string
   /** Numeric sort order inside `section` (ascending). */
   readonly order?: number
-  /** Sidebar grouping (`'workspace'` for daily tools, `'extensions'` for plugin apps). */
-  readonly section?: 'workspace' | 'extensions'
+  /** Sidebar grouping (`'workspace'` for daily tools, `'plugins'`/`'system'`/`'extensions'`). */
+  readonly section?: 'workspace' | 'plugins' | 'system' | 'extensions'
   /** Built-in Studio route key when backed by a first-party view (e.g. `'filters'`). */
   readonly builtinRoute?: string
+  /** Optional target plugin package or entry ID for deep-linking inside a plugin view. */
+  readonly targetPlugin?: string
+  /** Optional target tab identifier when deep-linking inside a plugin view. */
+  readonly targetTab?: string
   /** Static ESM or MCP App entry URL when rendered by a plugin-supplied custom page. */
   readonly entryUrl?: string
   /** Sandbox container mode when `entryUrl` is supplied. */
@@ -1077,4 +1081,53 @@ export interface ControlPlaneAgentSkillItem {
   readonly name: string
   readonly description: string
   readonly sourcePath?: string
+}
+
+/** Configured LLM provider entry summary exposed by `agent/onboardingStatus`. */
+export interface ControlPlaneConfiguredLlmProviderItem {
+  readonly entryId: string
+  readonly packageName: string
+  readonly providerId: string
+  readonly displayName: string
+  readonly enabled: boolean
+  readonly status: string
+  readonly hasApiKey: boolean
+}
+
+/** Onboarding readiness snapshot returned by `agent/onboardingStatus`. */
+export interface AgentOnboardingStatusOutput {
+  readonly schemaVersion: 1 | 2
+  readonly hasDb: boolean
+  readonly hasAgent: boolean
+  readonly hasLlmService: boolean
+  readonly hasConfiguredLlmProvider: boolean
+  readonly registeredModelCount: number
+  readonly defaultModel: string
+  readonly isDefaultModelAvailable: boolean
+  readonly needsSetup: boolean
+  readonly configuredProviders: readonly ControlPlaneConfiguredLlmProviderItem[]
+}
+
+/** Input payload for `llm/quickSetup`. */
+export interface LlmQuickSetupInput {
+  readonly protocol: 'openai-compatible' | 'anthropic'
+  readonly baseUrl: string
+  readonly apiKey?: string
+  readonly modelId?: string
+  readonly models?: readonly string[]
+  readonly providerId?: string
+  readonly displayName?: string
+  readonly wireApi?: 'responses' | 'chat_completions'
+  readonly setAsDefault?: boolean
+}
+
+/** Output payload for `llm/quickSetup`. */
+export interface LlmQuickSetupOutput {
+  readonly rev: number
+  readonly entryId: string
+  readonly packageName: string
+  readonly providerId: string
+  readonly secretKey?: string
+  readonly defaultModel: string
+  readonly availableModels: readonly string[]
 }

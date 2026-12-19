@@ -25,6 +25,8 @@ export const PLUGIN_RUNTIME_PACKAGE_NAME = '@elysia-ai/plugin-runtime' as const
 const PROTOCOL_SERVICE_KEY = 'protocol' as const
 const RUNTIME_SERVICE_KEY = 'runtime' as const
 const WEBUI_SERVICE_KEY = 'webui' as const
+const INTERNAL_SERVICE_EVENT = 'internal/service' as const
+const NAV_PAGES_EFFECT_LABEL = 'plugin-runtime:webui-nav-pages'
 
 interface OptionalWebuiNavRegistrar {
   registerNavPage?(page: {
@@ -33,58 +35,90 @@ interface OptionalWebuiNavRegistrar {
     readonly title: string
     readonly icon?: string
     readonly order?: number
-    readonly section?: 'workspace' | 'extensions'
+    readonly section?: 'workspace' | 'plugins' | 'system' | 'extensions'
     readonly builtinRoute?: string
+    readonly targetPlugin?: string
+    readonly targetTab?: string
   }): () => void
+}
+
+const RUNTIME_NAV_PAGES = [
+  {
+    id: 'filters',
+    pluginId: PLUGIN_RUNTIME_PACKAGE_NAME,
+    title: '过滤器规则',
+    icon: 'filter',
+    order: 10,
+    section: 'workspace' as const,
+    builtinRoute: 'filters',
+  },
+  {
+    id: 'permissions',
+    pluginId: PLUGIN_RUNTIME_PACKAGE_NAME,
+    title: '权限矩阵',
+    icon: 'shield',
+    order: 20,
+    section: 'workspace' as const,
+    builtinRoute: 'permissions',
+  },
+  {
+    id: 'channels',
+    pluginId: PLUGIN_RUNTIME_PACKAGE_NAME,
+    title: '频道与路由',
+    icon: 'network',
+    order: 30,
+    section: 'workspace' as const,
+    builtinRoute: 'channels',
+  },
+] as const
+
+function mountRuntimeNavPages(webui: OptionalWebuiNavRegistrar | undefined): (() => void) | null {
+  const registerNavPage = webui?.registerNavPage
+  if (typeof registerNavPage !== 'function') return null
+  const disposables = RUNTIME_NAV_PAGES.map((page) => registerNavPage.call(webui, page))
+  let isDisposed = false
+  return () => {
+    if (isDisposed) return
+    isDisposed = true
+    for (const dispose of disposables) {
+      dispose()
+    }
+  }
 }
 
 /**
  * Register the default Runtime control-plane sidebar pages (`filters`, `permissions`, `channels`)
- * onto `ctx.webui` when active, auto-disposing on plugin/context teardown.
+ * onto `ctx.webui` when active, and re-bind automatically whenever `webui` mounts late or reloads
+ * via L1 hot-reload. Auto-disposes on plugin/context teardown.
  *
  * @param ctx - Active Cordis context hosting the Runtime subsystem.
  */
 export function registerRuntimeNavPages(ctx: Context): void {
-  const webui = ctx.get(WEBUI_SERVICE_KEY, true) as OptionalWebuiNavRegistrar | undefined
-  if (typeof webui?.registerNavPage !== 'function') return
-  const pages = [
-    {
-      id: 'filters',
-      pluginId: PLUGIN_RUNTIME_PACKAGE_NAME,
-      title: '过滤器规则',
-      icon: 'filter',
-      order: 10,
-      section: 'workspace' as const,
-      builtinRoute: 'filters',
-    },
-    {
-      id: 'permissions',
-      pluginId: PLUGIN_RUNTIME_PACKAGE_NAME,
-      title: '权限矩阵',
-      icon: 'shield',
-      order: 20,
-      section: 'workspace' as const,
-      builtinRoute: 'permissions',
-    },
-    {
-      id: 'channels',
-      pluginId: PLUGIN_RUNTIME_PACKAGE_NAME,
-      title: '频道与路由',
-      icon: 'network',
-      order: 30,
-      section: 'workspace' as const,
-      builtinRoute: 'channels',
-    },
-  ]
-  const disposables = pages.map((page) => webui.registerNavPage?.(page))
-  ctx.effect(
-    () => () => {
-      for (const dispose of disposables) {
-        dispose?.()
+  ctx.effect(() => {
+    let activeWebui = ctx.get(WEBUI_SERVICE_KEY, true) as OptionalWebuiNavRegistrar | undefined
+    let disposeActivePages = mountRuntimeNavPages(activeWebui)
+
+    const syncWebuiNavPages = (): void => {
+      const nextWebui = ctx.get(WEBUI_SERVICE_KEY, true) as OptionalWebuiNavRegistrar | undefined
+      if (nextWebui === activeWebui) return
+      disposeActivePages?.()
+      activeWebui = nextWebui
+      disposeActivePages = mountRuntimeNavPages(nextWebui)
+    }
+
+    const unsubscribeService = ctx.on(INTERNAL_SERVICE_EVENT, (name) => {
+      if (name === WEBUI_SERVICE_KEY) {
+        syncWebuiNavPages()
       }
-    },
-    'plugin-runtime:webui-nav-pages',
-  )
+    })
+
+    return () => {
+      unsubscribeService()
+      disposeActivePages?.()
+      disposeActivePages = null
+      activeWebui = undefined
+    }
+  }, NAV_PAGES_EFFECT_LABEL)
 }
 
 /** Authoritative Zod v4 configuration schema for the built-in Runtime system plugin. */

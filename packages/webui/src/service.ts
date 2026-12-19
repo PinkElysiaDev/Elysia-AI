@@ -156,6 +156,37 @@ const RESERVED_SPA_PREFIXES: readonly string[] = [
   '/readyz',
 ]
 
+const SPA_DOT_SAFE_PREFIXES: readonly string[] = [
+  '/chat',
+  '/setup',
+  '/plugins',
+  '/system',
+  '/filters',
+  '/permissions',
+  '/channels',
+  '/memory',
+  '/logs',
+  '/config',
+  '/extensions',
+]
+
+const SPA_PLUGIN_DETAIL_PREFIX = '/plugin'
+
+const STATIC_ASSET_EXTENSIONS: ReadonlySet<string> = new Set([
+  '.js',
+  '.mjs',
+  '.css',
+  '.map',
+  '.png',
+  '.jpg',
+  '.svg',
+  '.ico',
+  '.woff',
+  '.woff2',
+  '.ttf',
+  '.wasm',
+])
+
 const STATIC_MIME_BY_EXT: Readonly<Record<string, string>> = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
@@ -516,6 +547,13 @@ function buildRewrittenSubRequest(
 function resolveMimeType(filePath: string): string {
   const ext = path.extname(filePath).toLowerCase()
   return STATIC_MIME_BY_EXT[ext] ?? 'application/octet-stream'
+}
+
+function shouldServeSpaIndexHtml(pathname: string): boolean {
+  const ext = path.extname(pathname).toLowerCase()
+  if (ext.length === 0 || isPrefixMatch(pathname, SPA_PLUGIN_DETAIL_PREFIX)) return true
+  if (STATIC_ASSET_EXTENSIONS.has(ext)) return false
+  return SPA_DOT_SAFE_PREFIXES.some((prefix) => isPrefixMatch(pathname, prefix))
 }
 
 async function readStaticFileIfRegular(filePath: string): Promise<Buffer | null> {
@@ -1775,7 +1813,7 @@ export class WebuiServiceImpl extends Service implements WebuiService {
       }
     }
 
-    if (path.extname(pathname).length === 0) {
+    if (shouldServeSpaIndexHtml(pathname)) {
       const indexBytes = await readStaticFileIfRegular(
         path.join(this.resolvedClientDistDir, DEFAULT_SPA_ENTRY_HTML),
       )

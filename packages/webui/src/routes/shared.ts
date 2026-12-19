@@ -234,8 +234,10 @@ const WebuiNavPageOutputSchema = z
     title: z.string(),
     icon: z.string().optional(),
     order: z.number().optional(),
-    section: z.enum(['workspace', 'extensions']).optional(),
+    section: z.enum(['workspace', 'plugins', 'system', 'extensions']).optional(),
     builtinRoute: z.string().optional(),
+    targetPlugin: z.string().optional(),
+    targetTab: z.string().optional(),
     entryUrl: z.string().optional(),
     sandbox: z.enum(['inline-esm', 'iframe-mcp']).optional(),
   })
