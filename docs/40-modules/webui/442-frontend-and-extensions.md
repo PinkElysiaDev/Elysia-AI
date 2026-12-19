@@ -672,17 +672,28 @@ Vite 7 构建 `@elysia-ai/webui-client` 时，自动生成 `dist/client-manifest
 
 ---
 
-## 九、WebUI 2.0：全插件中心、双轨前端与实时 npm 市场
+## 九、WebUI 3.0：Agent 核心开屏直连、全插件侧栏直达与渐进式插件级过滤
 
-为践行「一切基础能力皆插件」理念，WebUI 2.0 引入了以「插件中心（`/plugins`）」为核心的控制台信息架构与双轨插件界面引擎：
+在 WebUI 2.0「一切基础能力皆插件」的基础上，WebUI 3.0 将控制台交互彻底升级为**「以 Agent 为核心、展开侧栏即可精细治理任一插件」**的双层体验：
 
-1. **全插件分类浏览与自配置**：连 WebUI 本身（`@elysia-ai/plugin-webui`）以及数据库（`@elysia-ai/plugin-database`）、运行时（`@elysia-ai/plugin-runtime`）、Agent 核心（`@elysia-ai/plugin-agent`）与融合桥接（`@elysia-ai/plugin-bot-agent`）均统一归入 `schemaVersion: 2` 的 `entries[]` 列表，并按 8 大规范分类标签（`系统底座 / 大模型 / Agent 与记忆 / 工具集 / 聊天平台 / 语音与形象 / 直播导播 / 其他扩展`）展示与可视化配置。
-2. **双轨插件配置 UI 引擎（`<SchemaForm />` + `<PluginUiHost />`）**：
-   - **轨道 A（声明式 `<SchemaForm />`）**：基于 Zod v4 `.meta()` 投影为 Draft 2020-12 JSON Schema，原生支持 `uiGroups` 分组折叠、`uiPresets` 一键预设、`uiActions` 远端探测按钮、`visibleWhen/disabledWhen/requiredWhen` 条件联动、`optionsSource` 实时 RPC 下拉与 `SecretVaultField`（直写 `data/secrets.json` 并自动回填安全引用），零前端代码即可生成美观表单。
-   - **轨道 B（作者自定义前端 `package.json#elysia.ui`）**：支持 `mode: 'schema' | 'custom' | 'hybrid'` 与 `sandbox: 'inline-esm' | 'iframe-mcp'`。控制平面通过只读静态路由 `/api/plugin-ui/:pluginId/*` 托管插件内置前端产物，宿主通过 `window.__ELYSIA_STUDIO_SDK__` 共享 React 与 RPC/通知桥接，并由 React `ErrorBoundary` 兜底，异常时可一键降级回退至 `<SchemaForm />` 或 JSON 源码视图（官方 `@elysia-ai/plugin-llm-openai` 即采用 `hybrid` 模式提供一键预设与 `/v1/models` 实时拉取勾选面板）。
-3. **动态侧栏导航与实时 npm 插件市场**：
-   - 各核心与扩展插件（如 `plugin-runtime`、`plugin-memory`、`plugin-live-studio`）在挂载时通过 `ctx.webui.registerNavPage()` 动态贡献侧栏入口，卸载即刻自动移除。
-   - 「插件市场」标签页实时对接 npm Registry（支持 npmmirror 与官方源切换），检索官方 `@elysia-ai/plugin-*` 与社区 `elysia-ai-plugin-*` 包，支持通过 WebSocket 流式展示 `pnpm add` 安装日志并在安装后直接跳转配置页。
+1. **Agent 核心主入口与开屏一键直连（`SplashOnboardingPage` → `AgentWorkspacePage`）**：
+   - **首次进入 / 未就绪开屏（`/welcome` 或 `/` 自动态）**：控制面通过 `agent/onboardingStatus` 实时探测 `ctx.llm` 与默认模型就绪态。若尚未配置可用大模型，首屏直接呈现沉浸式开屏引导界面——点击交互后展开极简 **Base URL + API Key** 快速接入面板（内置 OpenAI、DeepSeek、SiliconFlow、OpenRouter、Anthropic、Ollama 一键预设与 `llm/discoverModels` 在线拉取模型列表）。
+   - **单步原子接入（`llm/quickSetup`）**：提交后后端在一次调用内完成密钥安全落盘（`data/secrets.json`）、创建或更新 `@elysia-ai/plugin-llm-openai` / `@elysia-ai/plugin-llm-anthropic` 条目、写入 `@elysia-ai/plugin-agent` 的 `defaultModel` 并触发 L1 热生效，前端随即直入全屏 **Agent 对话主工作区（`/chat`，`AgentWorkspacePage`）**。
+   - **默认折叠侧栏（56px Icon Rail）**：进入 `AgentWorkspacePage` 后左侧导航默认收起为 56px 极简图标栏，把 96% 视口留给多会话线程、流式思维链、工具调用轨迹与内联高危审批条；`系统状态与诊断`（`/system/health`）与 `实时日志流`（`/system/logs`）收敛至侧栏底部「系统运维」分区，不再抢占首页。
+2. **全已配置插件侧栏直达与纯目录化「插件中心」**：
+   - **所有已配置插件与 5 大核心底座插件均拥有独立侧栏项**：展开侧栏后，除顶部 `Agent 对话` 与 `插件中心` 外，按分类分组（`核心底座 / 大模型与认知 / 工具与 MCP / 聊天平台 / 直播与语音`）直接列出 `entries[]` 中已配置的全部插件以及 5 个系统核心底座插件（`@elysia-ai/plugin-webui`、`@elysia-ai/plugin-database`、`@elysia-ai/plugin-runtime`、`@elysia-ai/plugin-agent`、`@elysia-ai/plugin-bot-agent`），每个条目附带实时 Fiber 健康呼吸点。尚未添加实例的可选插件保持收纳于「插件中心」，避免侧栏杂乱。
+   - **彻底废除插件中心内部二级配置页**：`PluginsHubPage`（`/plugins`）纯粹承担本地已安装目录检索、启停开关、添加首个实例与实时 npm 市场（`@elysia-ai/plugin-*` / `elysia-ai-plugin-*`）装卸职责。无论在侧栏点击插件，还是在插件中心点击 **`配置`**，History 路由器均统一跳转至该插件专属独立路由 **`/plugin/<encodeURIComponent(packageName)>`**（`PluginWorkbenchPage`）。
+3. **专属插件工作台聚合标签页（`PluginWorkbenchPage`）与独立 MCP 检查器**：
+   - **双轨配置引擎（`<SchemaForm />` + `<PluginUiHost />`）**：继续支持声明式 Zod v4 JSON Schema 动态表单（含 `SecretVaultField`、联动规则与 L0/L1/L2 热更影响预览）与 `package.json#elysia.ui` 自定义前端双轨渲染及异常降级。
+   - **插件自有功能内聚归位（告别跳转到通用 `/extensions` 的割裂感）**：
+     - **`@elysia-ai/plugin-live-studio`**：侧栏点击直达 `/plugin/%40elysia-ai%2Fplugin-live-studio`，默认停留在 `插件配置` 标签页，并在同一页面顶栏内聚 `生效范围与过滤` 以及 5 个沙箱导播工作区标签（`直播导播台 / 点歌台 / 形象与混音 / TTS 与即时规则 / OBS 叠加层`）；独立「扩展工作区」侧栏项仅在存在无宿主归属的孤儿 `mcpApps` 时才会按需显现。
+     - **`@elysia-ai/plugin-mcp`**：内聚 **`MCP 服务与工具检查器`（`McpInspectorPanel`）** 与 `服务端连接配置` 两个标签——前者通过 `mcp/inspectServers` 展示全部已注册 MCP 服务（含已停用项）、提供基于 **`L0_HOT_READ` 零兄弟服务中断** 的一键启停开关（`mcp/setServerEnabled`），并可展开任意服务查看其暴露的工具函数列表、风险级别及结构化入参字段表（字段名、类型、必填/可选、枚举值与描述）。
+     - **`@elysia-ai/plugin-runtime`** 与 **`@elysia-ai/plugin-memory`**：前者在自身插件页内聚 `基础配置 / 全局过滤器规则 / 权限矩阵 / 频道与路由`，后者内聚 `四维记忆浏览器 / 插件配置`。
+4. **三层渐进式「插件级生效范围与过滤」（`PluginScopeFilterPanel`）**：
+   - 针对所有非基础设施类业务插件（聊天适配器、工具集、直播编排等），在其专属插件页顶栏自动挂载 **`生效范围与过滤`** 标签页，彻底改良 Koishi 晦涩的 `k-filter` 交互：
+     - **第一层 · 一键快捷范围与 Tag Chips**：提供可视化范围单选卡（`全频道生效` / `仅限群聊（严格拦截私聊穿透）` / `仅限私聊` / `仅在指定群号白名单生效` / `全局生效但排除黑名单群`）与平台限定勾选、群号/用户 ID 批量粘贴 Tag Chips，通过无损编解码器双向编译为标准 `entry.filter` `FilterAst`；
+     - **第二层 · 按频道动态开关覆写**：自动按当前实例 `entry.id` 过滤并绑定 `channel_rules` 表，支持一键为特定活跃群聊或频道设置启用/禁用覆写，无需重启插件即刻生效；
+     - **第三层 · 高级条件树与联合沙箱试运行**：可随时展开完整嵌套 `AND / OR / NOT` AST 规则编辑器，并直接调用 `filters/dryRunPlugin` 对当前插件的静态 `entry.filter` 与动态 `channel_rules` 执行实时联合模拟验算与逐节点红绿高亮。
 
 ---
 
