@@ -1,4 +1,10 @@
-import { type Disposable, ElysiaError, ErrorDomain, isPlainRecord } from '@elysia-ai/kernel'
+import {
+  type Disposable,
+  ElysiaError,
+  ErrorDomain,
+  HotReloadLevel,
+  isPlainRecord,
+} from '@elysia-ai/kernel'
 import { z } from 'zod'
 import type { ToolEntry, ToolLogger } from '../tools/types.ts'
 
@@ -269,6 +275,7 @@ export const McpServerConfigSchema = z
     enabled: z.boolean().default(true).meta({
       title: '启用此服务器',
       description: '关闭后将在启动与重载时跳过该 MCP 服务器',
+      reloadTier: HotReloadLevel.L0_HOT_READ,
     }),
     timeoutMs: z.number().int().min(MIN_CALL_TIMEOUT_MS).max(MAX_CALL_TIMEOUT_MS).optional().meta({
       title: '单次调用超时',
