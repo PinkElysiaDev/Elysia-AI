@@ -241,6 +241,24 @@ importers:
         specifier: file:../maheshvara
         version: link:../maheshvara
 
+  packages/protocol-custom:
+    dependencies:
+      '@elysia-ai/maheshvara':
+        specifier: file:../maheshvara
+        version: link:../maheshvara
+      '@elysia-ai/protocol-anthropic':
+        specifier: file:../protocol-anthropic
+        version: link:../protocol-anthropic
+      '@elysia-ai/protocol-gemini':
+        specifier: file:../protocol-gemini
+        version: link:../protocol-gemini
+      '@elysia-ai/protocol-openai':
+        specifier: file:../protocol-openai
+        version: link:../protocol-openai
+      '@elysia-ai/protocol-responses':
+        specifier: file:../protocol-responses
+        version: link:../protocol-responses
+
   packages/protocol-gemini:
     dependencies:
       '@elysia-ai/maheshvara':
