@@ -16,6 +16,7 @@ import {
   useRef,
   useState,
 } from 'react'
+import { extractErrorMessage, STUDIO_TONE_CLASSES } from '../lib/display-labels.ts'
 import {
   attachPluginStylesheet,
   buildPluginUiAssetUrl,
@@ -32,6 +33,7 @@ import { type ControlPlaneRpcClient, invokeClientRawRpc } from '../lib/rpc-clien
 import { isSafeMcpAppEntryUrl, McpAppSandbox } from './McpAppSandbox.tsx'
 import { SandboxAppSessionPane } from './SandboxAppSessionPane.tsx'
 import { SchemaForm, type SchemaFormNotifyFn, SecretVaultField } from './schema-form/index.ts'
+import { StudioButton } from './ui/index.ts'
 
 const SANDBOX_IFRAME_MCP = 'iframe-mcp'
 const UI_MODE_HYBRID = 'hybrid'
@@ -142,46 +144,39 @@ function PluginUiDegradedPanel(props: {
     <div
       role="alert"
       data-plugin-ui-degraded={props.pluginId}
-      className="p-4 rounded-lg border border-[var(--studio-danger-border)] bg-[var(--studio-danger-soft)] space-y-3"
+      className={`p-4 rounded-[var(--studio-radius-md)] border ${STUDIO_TONE_CLASSES.danger} space-y-3`}
     >
       <div className="flex items-start gap-2.5 text-[var(--studio-danger)]">
         <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
         <div className="min-w-0 space-y-1">
-          <div className="text-sm font-semibold">
-            插件自定义前端加载或渲染异常 · {props.pluginId}
-          </div>
+          <div className="text-sm font-semibold">插件自定义界面加载异常 · {props.pluginId}</div>
           <p className="text-xs studio-mono break-all opacity-90">{props.reason}</p>
         </div>
       </div>
       <div className="flex flex-wrap items-center gap-2">
         {props.hasSchemaFallback && props.onFallbackToSchema ? (
-          <button
-            type="button"
+          <StudioButton
+            variant="primary"
+            size="sm"
+            icon={SlidersHorizontal}
             onClick={props.onFallbackToSchema}
-            className="inline-flex items-center gap-1.5 h-8 px-3 text-xs font-medium rounded bg-[var(--studio-accent)] text-white hover:opacity-90 cursor-pointer"
           >
-            <SlidersHorizontal className="w-3.5 h-3.5" />
-            <span>切回 Schema 表单</span>
-          </button>
+            切回 Schema 表单
+          </StudioButton>
         ) : null}
         {props.onFallbackToJsonc ? (
-          <button
-            type="button"
+          <StudioButton
+            variant="secondary"
+            size="sm"
+            icon={Code2}
             onClick={props.onFallbackToJsonc}
-            className="inline-flex items-center gap-1.5 h-8 px-3 text-xs font-medium rounded border border-[var(--studio-hairline-strong)] bg-[var(--studio-surface)] text-[var(--studio-ink-primary)] hover:bg-[var(--studio-surface-hover)] cursor-pointer"
           >
-            <Code2 className="w-3.5 h-3.5" />
-            <span>切回 JSONC 源码</span>
-          </button>
+            切回 JSONC 源码
+          </StudioButton>
         ) : null}
-        <button
-          type="button"
-          onClick={props.onRetry}
-          className="inline-flex items-center gap-1.5 h-8 px-3 text-xs font-medium rounded border border-[var(--studio-danger-border)] bg-[var(--studio-surface)] text-[var(--studio-ink-primary)] hover:bg-[var(--studio-surface-hover)] cursor-pointer"
-        >
-          <RefreshCw className="w-3.5 h-3.5" />
-          <span>重试加载</span>
-        </button>
+        <StudioButton variant="secondary" size="sm" icon={RefreshCw} onClick={props.onRetry}>
+          重试加载
+        </StudioButton>
       </div>
     </div>
   )
@@ -265,7 +260,7 @@ function useCustomPluginUiModule<TProps>(params: {
       })
       .catch((error: unknown) => {
         if (!isCancelled) {
-          setLoadError(error instanceof Error ? error.message : String(error))
+          setLoadError(extractErrorMessage(error, '加载自定义界面失败'))
         }
       })
       .finally(() => {
@@ -370,6 +365,56 @@ function IframeMcpStage(props: {
   )
 }
 
+function resolveIframeAppCandidates(props: PluginUiHostProps): {
+  readonly registeredApp: McpAppManifestEntry | null
+  readonly fallbackApp: McpAppManifestEntry | null
+  readonly degradedReason: string
+} {
+  const registeredApp: McpAppManifestEntry | null =
+    props.registeredMcpApp ??
+    props.mcpApps?.find(
+      (app) =>
+        isPluginIdMatchingPackage(app.pluginId, props.pluginId) ||
+        (props.customEntryUrl !== undefined && app.entryUrl === props.customEntryUrl),
+    ) ??
+    null
+  const fallbackApp: McpAppManifestEntry | null =
+    props.customEntryUrl && isSafeMcpAppEntryUrl(props.customEntryUrl, props.pluginId)
+      ? {
+          pluginId: props.pluginId,
+          appId: `${props.pluginId}${CONFIG_APP_ID_SUFFIX}`,
+          title: props.manifest.displayName,
+          entryUrl: props.customEntryUrl,
+          allowedRpcs: [],
+          assetHash: props.manifest.version,
+        }
+      : null
+  return {
+    registeredApp,
+    fallbackApp,
+    degradedReason: `扩展入口「${props.customEntryUrl ?? '未配置'}」尚未注册或地址无效`,
+  }
+}
+
+function renderEmbeddedSchemaForm(
+  props: PluginUiHostProps,
+  isReadOnly: boolean,
+  notify: SchemaFormNotifyFn,
+): JSX.Element | null {
+  if (props.projectedSchema === null) return null
+  return (
+    <SchemaForm
+      projectedSchema={props.projectedSchema}
+      value={props.value}
+      onChange={props.onChange}
+      rpcClient={props.rpcClient}
+      entryId={props.entry?.id}
+      readOnly={isReadOnly}
+      onNotify={notify}
+    />
+  )
+}
+
 /**
  * Dual-track plugin UI renderer hosting author-owned custom frontends (`inline-esm` or
  * `iframe-mcp`) in `custom` or `hybrid` mode, wrapped in an isolated `PluginUiErrorBoundary`
@@ -396,72 +441,32 @@ export function PluginUiHost(props: PluginUiHostProps): JSX.Element {
   const moduleState = useCustomPluginUiModule<PluginCustomConfigProps>({
     isIframeSandbox,
     entryUrl: props.customEntryUrl,
-    missingEntryMessage: '插件声明了自定义前端，但未提供有效的 entry 入口文件',
+    missingEntryMessage: '插件声明了自定义界面，但未提供有效的入口文件',
     rpcClient: props.rpcClient,
     notify,
     moduleImporter: props.moduleImporter,
   })
 
   if (isIframeSandbox) {
-    const matchedRegisteredApp: McpAppManifestEntry | null =
-      props.registeredMcpApp ??
-      props.mcpApps?.find(
-        (app) =>
-          isPluginIdMatchingPackage(app.pluginId, props.pluginId) ||
-          (props.customEntryUrl !== undefined && app.entryUrl === props.customEntryUrl),
-      ) ??
-      null
-    const fallbackMcpApp: McpAppManifestEntry | null =
-      props.customEntryUrl && isSafeMcpAppEntryUrl(props.customEntryUrl, props.pluginId)
-        ? {
-            pluginId: props.pluginId,
-            appId: `${props.pluginId}${CONFIG_APP_ID_SUFFIX}`,
-            title: props.manifest.displayName,
-            entryUrl: props.customEntryUrl,
-            allowedRpcs: [],
-            assetHash: props.manifest.version,
-          }
-        : null
-
-    if (matchedRegisteredApp === null && fallbackMcpApp === null) {
-      return (
-        <PluginUiDegradedPanel
-          pluginId={props.pluginId}
-          reason={`iframe-mcp 沙箱入口 "${props.customEntryUrl ?? '(空)'}" 未注册为受信任 MCP App`}
-          hasSchemaFallback={props.projectedSchema !== null}
-          onFallbackToSchema={props.onFallbackToSchema}
-          onFallbackToJsonc={props.onFallbackToJsonc}
-          onRetry={moduleState.handleRetry}
-        />
-      )
-    }
-
+    const { registeredApp, fallbackApp, degradedReason } = resolveIframeAppCandidates(props)
     return (
       <div className="space-y-4" data-plugin-ui-mode={props.manifest.ui.mode}>
         <IframeMcpStage
-          registeredApp={matchedRegisteredApp}
-          fallbackApp={fallbackMcpApp}
+          registeredApp={registeredApp}
+          fallbackApp={fallbackApp}
           rpcClient={props.rpcClient}
           theme={theme}
           notify={notify}
           pluginId={props.pluginId}
-          degradedReason={`iframe-mcp 沙箱入口 "${props.customEntryUrl ?? '(空)'}" 未注册为受信任 MCP App`}
+          degradedReason={degradedReason}
           hasSchemaFallback={props.projectedSchema !== null}
           onFallbackToSchema={props.onFallbackToSchema}
           onFallbackToJsonc={props.onFallbackToJsonc}
           onRetry={moduleState.handleRetry}
         />
-        {props.manifest.ui.mode === UI_MODE_HYBRID && props.projectedSchema !== null ? (
-          <SchemaForm
-            projectedSchema={props.projectedSchema}
-            value={props.value}
-            onChange={props.onChange}
-            rpcClient={props.rpcClient}
-            entryId={props.entry?.id}
-            readOnly={isReadOnly}
-            onNotify={notify}
-          />
-        ) : null}
+        {props.manifest.ui.mode === UI_MODE_HYBRID
+          ? renderEmbeddedSchemaForm(props, isReadOnly, notify)
+          : null}
       </div>
     )
   }
@@ -483,10 +488,10 @@ export function PluginUiHost(props: PluginUiHostProps): JSX.Element {
     return (
       <div
         data-plugin-ui-loading
-        className="flex items-center gap-2 px-4 py-8 text-xs text-[var(--studio-ink-muted)] rounded-lg border border-[var(--studio-hairline)] bg-[var(--studio-surface)]"
+        className="flex items-center gap-2 px-4 py-8 text-xs text-[var(--studio-ink-muted)] rounded-[var(--studio-radius-md)] border border-[var(--studio-hairline)] bg-[var(--studio-surface)]"
       >
         <Loader2 className="w-4 h-4 animate-spin text-[var(--studio-accent)]" />
-        <span>正在加载「{props.manifest.displayName}」自定义配置界面...</span>
+        <span>正在加载「{props.manifest.displayName}」配置界面...</span>
       </div>
     )
   }
@@ -525,17 +530,7 @@ export function PluginUiHost(props: PluginUiHostProps): JSX.Element {
         onMountError={moduleState.setLoadError}
       />
 
-      {shouldAppendSchemaForm && props.projectedSchema !== null ? (
-        <SchemaForm
-          projectedSchema={props.projectedSchema}
-          value={props.value}
-          onChange={props.onChange}
-          rpcClient={props.rpcClient}
-          entryId={props.entry?.id}
-          readOnly={isReadOnly}
-          onNotify={notify}
-        />
-      ) : null}
+      {shouldAppendSchemaForm ? renderEmbeddedSchemaForm(props, isReadOnly, notify) : null}
     </div>
   )
 }
@@ -570,7 +565,7 @@ export function PluginCustomNavPageHost(props: PluginCustomNavPageHostProps): JS
   const moduleState = useCustomPluginUiModule<PluginCustomNavPageProps>({
     isIframeSandbox,
     entryUrl: props.navPage.entryUrl,
-    missingEntryMessage: '插件自定义导航页缺少 entryUrl',
+    missingEntryMessage: '插件自定义导航页缺少入口地址',
     rpcClient: props.rpcClient,
     notify,
     moduleImporter: props.moduleImporter,
@@ -596,7 +591,7 @@ export function PluginCustomNavPageHost(props: PluginCustomNavPageHostProps): JS
         theme={theme}
         notify={notify}
         pluginId={props.navPage.pluginId}
-        degradedReason={`导航页「${props.navPage.title}」的 iframe-mcp 入口无效或未注册`}
+        degradedReason={`导航页「${props.navPage.title}」的扩展入口无效或未注册`}
         hasSchemaFallback={false}
         onRetry={moduleState.handleRetry}
       />

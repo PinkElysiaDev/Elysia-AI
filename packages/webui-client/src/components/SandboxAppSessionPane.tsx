@@ -1,7 +1,8 @@
 import type { McpAppBridgeScope, McpAppManifestEntry } from '@elysia-ai/webui/contracts'
 import { useQuery } from '@tanstack/react-query'
-import { KeyRound, RefreshCw, Shield } from 'lucide-react'
+import { RefreshCw } from 'lucide-react'
 import { type JSX, useState } from 'react'
+import { extractErrorMessage, STUDIO_TONE_CLASSES } from '../lib/display-labels.ts'
 import {
   type ControlPlaneRpcClient,
   resolveRuntimeBasePath,
@@ -9,11 +10,11 @@ import {
 } from '../lib/rpc-client.ts'
 import { useStudioStore } from '../lib/store.ts'
 import {
-  MCP_APP_IFRAME_SANDBOX,
   McpAppSandbox,
   type McpAppSecurityViolation,
   type McpAppToastPayload,
 } from './McpAppSandbox.tsx'
+import { StudioButton } from './ui/index.ts'
 
 const ONE_TIME_TOKEN_CACHE_MS = 0
 const DEFAULT_PANE_TEST_ID_PREFIX = 'mcp-workspace-pane-'
@@ -33,7 +34,7 @@ export interface SandboxAppSessionPaneProps {
   readonly basePath?: string
   /** Optional Bot-Aware scope context forwarded during iframe `init` handshake. */
   readonly scope?: McpAppBridgeScope
-  /** Whether to show the top metadata strip with sandbox badge and token reissue action. */
+  /** Whether to show the top metadata strip with title and reconnect action. */
   readonly shouldShowMetaStrip?: boolean
   /** Optional initial iframe height in CSS pixels. */
   readonly initialHeightPx?: number
@@ -49,61 +50,33 @@ export interface SandboxAppSessionPaneProps {
   readonly onSecurityViolation?: (violation: McpAppSecurityViolation) => void
 }
 
-function formatExpiryClock(expiresAt: number): string {
-  return new Date(expiresAt).toLocaleTimeString()
-}
-
 function SessionMetaStrip(props: {
   readonly title: string
-  readonly app: McpAppManifestEntry
-  readonly expiresAt: number | null
   readonly isIssuingToken: boolean
   readonly onReissueToken: () => void
 }): JSX.Element {
   return (
-    <div className="px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 bg-[var(--studio-surface)] studio-hairline-b text-xs">
-      <div className="flex flex-wrap items-center gap-2 min-w-0">
-        <span className="font-semibold truncate">{props.title}</span>
-        <span className="studio-mono text-[11px] text-[var(--studio-ink-muted)]">
-          {props.app.pluginId}/{props.app.appId}
-        </span>
-        <span className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded border border-[var(--studio-ok-border)] bg-[var(--studio-ok-soft)] text-[var(--studio-ok)] studio-mono text-[10px]">
-          <Shield className="w-3 h-3" />
-          sandbox=&quot;{MCP_APP_IFRAME_SANDBOX}&quot;
-        </span>
-        {props.expiresAt !== null && (
-          <span className="inline-flex items-center gap-1 text-[11px] studio-mono text-[var(--studio-ink-muted)]">
-            <KeyRound className="w-3 h-3" />
-            一次性令牌有效至 {formatExpiryClock(props.expiresAt)}
-          </span>
-        )}
-      </div>
-      <div className="flex items-center gap-2">
-        <span className="text-[11px] studio-mono text-[var(--studio-ink-muted)]">
-          RPC 白名单: {props.app.allowedRpcs.length}
-        </span>
-        <button
-          type="button"
-          disabled={props.isIssuingToken}
-          onClick={props.onReissueToken}
-          className="inline-flex items-center gap-1 px-2 py-1 text-xs rounded border border-[var(--studio-hairline)] hover:bg-[var(--studio-surface-hover)] disabled:opacity-50 cursor-pointer"
-        >
-          <RefreshCw className="w-3 h-3" />
-          重新签发令牌
-        </button>
-      </div>
+    <div className="px-4 py-2.5 flex items-center justify-between gap-3 bg-[var(--studio-surface)] studio-hairline-b text-xs">
+      <span className="font-semibold truncate">{props.title}</span>
+      <StudioButton
+        variant="ghost"
+        size="xs"
+        icon={RefreshCw}
+        isLoading={props.isIssuingToken}
+        onClick={props.onReissueToken}
+      >
+        重新连接
+      </StudioButton>
     </div>
   )
 }
 
 /**
- * Reusable single-app sandbox session host that requests a one-time `mcpApps/issueSessionToken`
+ * Reusable single-app sandbox session host that requests a one-time session
  * credential on demand, handles loading/retry states, and mounts {@link McpAppSandbox}.
  *
- * Shared between `McpAppWorkspace` and plugin workbench `iframe-mcp` tabs.
- *
- * @param props - Target MCP App descriptor, RPC client, theme/routing options, and callbacks.
- * @returns Sandboxed MCP App session pane.
+ * @param props - Target extension descriptor, RPC client, theme/routing options, and callbacks.
+ * @returns Sandboxed extension session pane.
  */
 export function SandboxAppSessionPane(props: SandboxAppSessionPaneProps): JSX.Element {
   const storeTheme = useStudioStore((state) => state.theme)
@@ -142,37 +115,30 @@ export function SandboxAppSessionPane(props: SandboxAppSessionPaneProps): JSX.El
       {shouldShowMetaStrip && (
         <SessionMetaStrip
           title={displayTitle}
-          app={props.app}
-          expiresAt={tokenQuery.data?.expiresAt ?? null}
           isIssuingToken={tokenQuery.isFetching}
           onReissueToken={reissueToken}
         />
       )}
       {tokenQuery.isPending && (
         <div
-          role="status"
+          aria-live="polite"
           data-testid="mcp-token-loading"
           className="p-6 text-center text-xs text-[var(--studio-ink-muted)]"
         >
-          正在为「{displayTitle}」签发一次性单应用沙箱令牌…
+          正在加载「{displayTitle}」…
         </div>
       )}
       {tokenQuery.isError && (
         <div
           role="alert"
-          className="p-3 rounded border border-[var(--studio-danger-border)] bg-[var(--studio-danger-soft)] text-[var(--studio-danger)] text-xs flex items-center justify-between gap-3"
+          className={`p-3 rounded-[var(--studio-radius-sm)] border ${STUDIO_TONE_CLASSES.danger} text-xs flex items-center justify-between gap-3`}
         >
           <span>
-            签发沙箱会话令牌失败：
-            {tokenQuery.error instanceof Error ? tokenQuery.error.message : UNKNOWN_ERROR_MESSAGE}
+            加载扩展界面失败：{extractErrorMessage(tokenQuery.error, UNKNOWN_ERROR_MESSAGE)}
           </span>
-          <button
-            type="button"
-            onClick={reissueToken}
-            className="px-2 py-1 rounded border border-[var(--studio-danger-border)] bg-[var(--studio-surface)] text-[var(--studio-ink-primary)] cursor-pointer shrink-0"
-          >
-            重试签发
-          </button>
+          <StudioButton variant="secondary" size="xs" onClick={reissueToken}>
+            重试
+          </StudioButton>
         </div>
       )}
       {tokenQuery.data && (

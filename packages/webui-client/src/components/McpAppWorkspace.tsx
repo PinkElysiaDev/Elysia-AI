@@ -5,6 +5,7 @@ import type {
 } from '@elysia-ai/webui/contracts'
 import { AlertTriangle, Blocks, ExternalLink, RefreshCw, X } from 'lucide-react'
 import { type JSX, useEffect, useMemo, useState } from 'react'
+import { extractErrorMessage, STUDIO_TONE_CLASSES } from '../lib/display-labels.ts'
 import { type ControlPlaneRpcClient, resolveRuntimeBasePath } from '../lib/rpc-client.ts'
 import { useStudioStore } from '../lib/store.ts'
 import {
@@ -17,6 +18,7 @@ import {
 } from '../slots/index.ts'
 import type { McpAppSecurityViolation, McpAppToastPayload } from './McpAppSandbox.tsx'
 import { SandboxAppSessionPane } from './SandboxAppSessionPane.tsx'
+import { StudioButton, type StudioTabItem, StudioTabStrip, useStudioToast } from './ui/index.ts'
 
 /** Keyed `SlotCore` mount point hosting active sandboxed MCP Apps inside the Studio workspace. */
 export const MCP_APP_WORKSPACE_SLOT = 'studio.mcpApps' as const
@@ -33,15 +35,15 @@ const UNKNOWN_ERROR_TEXT = '未知错误'
 export interface McpAppWorkspaceProps {
   /** Strongly typed RPC client used to issue one-time MCP App session tokens on demand. */
   readonly rpcClient: ControlPlaneRpcClient
-  /** Latest capability self-awareness manifest fetched from `GET /api/manifest`. */
+  /** Latest capability manifest fetched from the server. */
   readonly manifest?: RpcManifest
   /** Whether the initial manifest query is still loading. */
   readonly isLoadingManifest?: boolean
-  /** Optional error returned while loading `GET /api/manifest`. */
+  /** Optional error returned while loading the manifest. */
   readonly manifestError?: unknown
   /** Optional callback to refresh the manifest query. */
   readonly onRefreshManifest?: () => void
-  /** Optional handler invoked when a sandboxed MCP App requests `ui/open-route`. */
+  /** Optional handler invoked when a sandboxed extension requests `ui/open-route`. */
   readonly onOpenRoute?: (routePath: string) => void
   /** Optional custom SlotCore registry override (defaults to `defaultSlotRegistry`). */
   readonly registry?: SlotCoreRegistry
@@ -162,51 +164,25 @@ function useRegisterWorkspaceMcpSlots(
   }, [entries, registry])
 }
 
-function WorkspaceToastBar(props: {
-  readonly toast: McpAppToastPayload | null
+function SecurityViolationAlert(props: {
   readonly violation: McpAppSecurityViolation | null
-  readonly onDismissToast: () => void
   readonly onDismissViolation: () => void
 }): JSX.Element | null {
-  if (!props.toast && !props.violation) return null
+  if (!props.violation) return null
   return (
-    <div className="space-y-1.5">
-      {props.toast && (
-        <div
-          role="status"
-          className="flex items-center justify-between gap-2 px-3 py-2 text-xs rounded border border-[var(--studio-info-border)] bg-[var(--studio-info-soft)] text-[var(--studio-info)]"
-        >
-          <span>
-            [{props.toast.tone}] {props.toast.message}
-          </span>
-          <button
-            type="button"
-            aria-label="关闭扩展提示"
-            onClick={props.onDismissToast}
-            className="p-0.5 cursor-pointer"
-          >
-            <X className="w-3 h-3" />
-          </button>
-        </div>
-      )}
-      {props.violation && (
-        <div
-          role="alert"
-          className="flex items-center justify-between gap-2 px-3 py-2 text-xs rounded border border-[var(--studio-danger-border)] bg-[var(--studio-danger-soft)] text-[var(--studio-danger)]"
-        >
-          <span className="studio-mono">
-            沙箱安全拦截 ({props.violation.reason})：{props.violation.detail}
-          </span>
-          <button
-            type="button"
-            aria-label="关闭安全拦截提示"
-            onClick={props.onDismissViolation}
-            className="p-0.5 cursor-pointer"
-          >
-            <X className="w-3 h-3" />
-          </button>
-        </div>
-      )}
+    <div
+      role="alert"
+      className={`flex items-center justify-between gap-2 px-3 py-2 text-xs rounded-[var(--studio-radius-sm)] border ${STUDIO_TONE_CLASSES.danger}`}
+    >
+      <span className="studio-mono">扩展安全拦截：{props.violation.detail}</span>
+      <StudioButton
+        variant="danger-ghost"
+        size="xs"
+        isIconOnly
+        icon={X}
+        aria-label="关闭安全拦截提示"
+        onClick={props.onDismissViolation}
+      />
     </div>
   )
 }
@@ -218,40 +194,34 @@ function RegisteredSlotsOverview(props: {
   if (props.slots.length === 0) return null
   return (
     <section className="px-6 py-4 space-y-2.5 studio-hairline-t">
-      <h2 className="text-xs font-semibold uppercase tracking-wider text-[var(--studio-ink-muted)] flex items-center gap-1.5">
+      <h2 className="studio-overline flex items-center gap-1.5">
         <ExternalLink className="w-3.5 h-3.5" />
-        Manifest 已注册 UI 槽位 ({props.slots.length})
+        已注册扩展视图 ({props.slots.length})
       </h2>
       {props.orphanSlots.length > 0 && (
         <div
           role="alert"
-          className="px-3 py-2 text-xs rounded border border-[var(--studio-warn-border)] bg-[var(--studio-warn-soft)] text-[var(--studio-warn)] flex items-center gap-2"
+          className={`px-3 py-2 text-xs rounded-[var(--studio-radius-sm)] border ${STUDIO_TONE_CLASSES.warn} flex items-center gap-2`}
         >
           <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-          <span>
-            发现 {props.orphanSlots.length} 个未匹配到已注册 MCP App 的 `kind: &apos;mcp-app&apos;`
-            槽位，已自动跳过挂载。
-          </span>
+          <span>有 {props.orphanSlots.length} 个扩展视图未能匹配到所属应用，已自动跳过。</span>
         </div>
       )}
-      <div className="divide-y divide-[var(--studio-hairline)] border border-[var(--studio-hairline)] rounded bg-[var(--studio-surface)]">
+      <div className="studio-crystal divide-y divide-[var(--studio-hairline)] overflow-hidden">
         {props.slots.map((slot) => (
           <div
             key={`${slot.pluginId}:${slot.slotId}:${slot.assetHash}`}
-            className="px-3 py-2 flex flex-wrap items-center justify-between gap-2 text-xs"
+            className="px-3.5 py-2 flex flex-wrap items-center justify-between gap-2 text-xs"
           >
             <div className="min-w-0">
               <span className="font-medium">{slot.title}</span>
               <span className="ml-2 studio-mono text-[11px] text-[var(--studio-ink-muted)]">
-                {buildSlotKey(slot.pluginId, slot.slotId)}
+                {slot.pluginId}
               </span>
             </div>
-            <div className="flex items-center gap-2 studio-mono text-[11px] text-[var(--studio-ink-secondary)]">
-              <span>target: {slot.targetSlot}</span>
-              <span className="px-1.5 py-0.5 rounded border border-[var(--studio-hairline)]">
-                {slot.kind}
-              </span>
-            </div>
+            <span className="px-1.5 py-0.5 rounded-[var(--studio-radius-xs)] border border-[var(--studio-hairline)] text-[11px] text-[var(--studio-ink-secondary)]">
+              {slot.kind === 'mcp-app' ? '独立扩展页' : '面板组件'}
+            </span>
           </div>
         ))}
       </div>
@@ -259,65 +229,22 @@ function RegisteredSlotsOverview(props: {
   )
 }
 
-function McpAppTabStrip(props: {
-  readonly entries: readonly McpAppWorkspaceEntry[]
-  readonly activeKey: string | null
-  readonly onSelectKey: (key: string) => void
-}): JSX.Element {
-  return (
-    <div
-      role="tablist"
-      aria-label="已注册 MCP App 扩展标签页"
-      className="px-6 pt-3 flex flex-wrap items-center gap-1.5 studio-hairline-b bg-[var(--studio-surface)]"
-    >
-      {props.entries.map((entry) => {
-        const isSelected = entry.key === props.activeKey
-        return (
-          <button
-            key={entry.key}
-            type="button"
-            role="tab"
-            aria-selected={isSelected}
-            onClick={() => props.onSelectKey(entry.key)}
-            className={`px-3 py-2 text-xs rounded-t border-b-2 transition-colors cursor-pointer ${
-              isSelected
-                ? 'border-[var(--studio-accent)] text-[var(--studio-accent-ink)] font-medium bg-[var(--studio-accent-soft)]'
-                : 'border-transparent text-[var(--studio-ink-secondary)] hover:bg-[var(--studio-surface-hover)]'
-            }`}
-          >
-            <span>{entry.title}</span>
-            <span className="ml-1.5 studio-mono text-[10px] text-[var(--studio-ink-muted)]">
-              {entry.app.pluginId}
-            </span>
-          </button>
-        )
-      })}
-    </div>
-  )
-}
-
 function WorkspaceHeaderSection(props: { readonly onRefreshManifest?: () => void }): JSX.Element {
   return (
     <section className="px-6 py-4 flex flex-wrap items-center justify-between gap-3 bg-[var(--studio-surface)]">
-      <div className="space-y-0.5">
-        <h2 className="text-sm font-semibold flex items-center gap-1.5">
-          <Blocks className="w-4 h-4 text-[var(--studio-accent)]" />
-          扩展工作区 · MCP Apps &amp; SlotCore
-        </h2>
-        <p className="text-xs text-[var(--studio-ink-muted)]">
-          基于 `GET /api/manifest` 按需签发一次性单应用令牌，严格以
-          `sandbox=&quot;allow-scripts&quot;` 不透明隔离源挂载扩展视图。
-        </p>
-      </div>
+      <h2 className="studio-title text-sm flex items-center gap-1.5">
+        <Blocks className="w-4 h-4 text-[var(--studio-accent)]" />
+        扩展工作区
+      </h2>
       {props.onRefreshManifest && (
-        <button
-          type="button"
+        <StudioButton
+          variant="secondary"
+          size="xs"
+          icon={RefreshCw}
           onClick={props.onRefreshManifest}
-          className="inline-flex items-center gap-1 px-2.5 py-1 text-xs rounded border border-[var(--studio-hairline)] hover:bg-[var(--studio-surface-hover)] cursor-pointer"
         >
-          <RefreshCw className="w-3 h-3" />
-          刷新 Manifest
-        </button>
+          刷新
+        </StudioButton>
       )}
     </section>
   )
@@ -327,35 +254,41 @@ function ActiveMcpAppStage(props: {
   readonly entries: readonly McpAppWorkspaceEntry[]
   readonly activeEntry: McpAppWorkspaceEntry | null
   readonly isLoadingManifest: boolean
-  readonly toast: McpAppToastPayload | null
   readonly violation: McpAppSecurityViolation | null
   readonly slotPayload: McpAppSlotPayload | null
   readonly registry: SlotCoreRegistry
   readonly onSelectKey: (key: string) => void
-  readonly onDismissToast: () => void
   readonly onDismissViolation: () => void
 }): JSX.Element {
   if (props.entries.length === 0) {
     return (
       <div className="px-6 py-10 text-center text-xs text-[var(--studio-ink-muted)]">
         {props.isLoadingManifest
-          ? '正在加载系统能力清单 (/api/manifest)…'
-          : '当前没有已注册的 MCP App 扩展工作区。安装提供 MCP App 的插件后将自动出现在此标签栏。'}
+          ? '正在加载扩展列表…'
+          : '暂无可用的插件扩展界面。安装提供扩展界面的插件后，将在此展示。'}
       </div>
     )
   }
+
+  const tabItems: readonly StudioTabItem[] = props.entries.map((entry) => ({
+    id: entry.key,
+    label: entry.title,
+  }))
+
   return (
     <div className="flex-1 flex flex-col">
-      <McpAppTabStrip
-        entries={props.entries}
-        activeKey={props.activeEntry?.key ?? null}
-        onSelectKey={props.onSelectKey}
-      />
+      <div className="px-6 pt-2 bg-[var(--studio-surface)]">
+        <StudioTabStrip
+          items={tabItems}
+          activeId={props.activeEntry?.key ?? ''}
+          onSelect={props.onSelectKey}
+          layoutGroupId="mcp-app-workspace-tabs"
+          ariaLabel="已注册扩展标签页"
+        />
+      </div>
       <div className="p-6 space-y-3 flex-1">
-        <WorkspaceToastBar
-          toast={props.toast}
+        <SecurityViolationAlert
           violation={props.violation}
-          onDismissToast={props.onDismissToast}
           onDismissViolation={props.onDismissViolation}
         />
         {props.activeEntry && props.slotPayload && (
@@ -367,7 +300,7 @@ function ActiveMcpAppStage(props: {
             registry={props.registry}
             fallback={
               <div className="p-6 text-center text-xs text-[var(--studio-ink-muted)]">
-                正在挂载 MCP App 槽位…
+                正在加载扩展界面…
               </div>
             }
             payload={props.slotPayload}
@@ -379,9 +312,8 @@ function ActiveMcpAppStage(props: {
 }
 
 /**
- * Dynamic Extension Studio Workspace consuming `GET /api/manifest`, issuing one-time
- * `mcpApps/issueSessionToken` credentials on demand, and mounting sandboxed `<McpAppSandbox />`
- * iframes through `SlotCore` + `SlotErrorBoundary` isolation.
+ * Dynamic Extension Studio Workspace consuming the manifest, issuing one-time
+ * session credentials on demand, and mounting isolated `<McpAppSandbox />` frames.
  *
  * @param props - Manifest data, RPC client, optional SlotCore registry, and navigation callback.
  * @returns Borderless Studio extension workspace.
@@ -389,13 +321,13 @@ function ActiveMcpAppStage(props: {
 export function McpAppWorkspace(props: McpAppWorkspaceProps): JSX.Element {
   const registry = props.registry ?? defaultSlotRegistry
   const theme = useStudioStore((state) => state.theme)
+  const toast = useStudioToast()
   const basePath = props.basePath ?? resolveRuntimeBasePath()
   const { entries, orphanSlots, allSlots } = useMemo(
     () => resolveWorkspaceModel(props.manifest),
     [props.manifest],
   )
   const [selectedKey, setSelectedKey] = useState<string | null>(null)
-  const [toast, setToast] = useState<McpAppToastPayload | null>(null)
   const [violation, setViolation] = useState<McpAppSecurityViolation | null>(null)
 
   useRegisterWorkspaceMcpSlots(entries, registry)
@@ -407,7 +339,7 @@ export function McpAppWorkspace(props: McpAppWorkspaceProps): JSX.Element {
         rpcClient: props.rpcClient,
         theme,
         basePath,
-        onToast: setToast,
+        onToast: (payload) => toast({ tone: payload.tone, message: payload.message }),
         onOpenRoute: props.onOpenRoute,
         onSecurityViolation: setViolation,
       }
@@ -421,20 +353,17 @@ export function McpAppWorkspace(props: McpAppWorkspaceProps): JSX.Element {
           role="alert"
           className="px-6 py-3 bg-[var(--studio-danger-soft)] text-[var(--studio-danger)] text-xs"
         >
-          加载 `/api/manifest` 失败：
-          {props.manifestError instanceof Error ? props.manifestError.message : UNKNOWN_ERROR_TEXT}
+          加载扩展列表失败：{extractErrorMessage(props.manifestError, UNKNOWN_ERROR_TEXT)}
         </div>
       )}
       <ActiveMcpAppStage
         entries={entries}
         activeEntry={activeEntry}
         isLoadingManifest={Boolean(props.isLoadingManifest)}
-        toast={toast}
         violation={violation}
         slotPayload={slotPayload}
         registry={registry}
         onSelectKey={setSelectedKey}
-        onDismissToast={() => setToast(null)}
         onDismissViolation={() => setViolation(null)}
       />
       <RegisteredSlotsOverview slots={allSlots} orphanSlots={orphanSlots} />
