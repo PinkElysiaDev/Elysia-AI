@@ -1,8 +1,9 @@
 /**
  * Zod v4 configuration schema, normalization helpers, and Chinese WebUI metadata
- * for `@elysia-ai/plugin-llm` (protocol-centric multi-key model source).
+ * for `@elysia-ai/plugin-llm` (unified multi-source LLM gateway).
  */
 
+import { isPlainRecord } from '@elysia-ai/kernel'
 import {
   BUILTIN_PROTOCOL_IDS,
   normalizeProtocolIdentifier,
@@ -38,6 +39,27 @@ const MIN_POSITIVE_INT = 1
 const MAX_TIMEOUT_MS = 3_600_000
 const MODEL_PATH_PARAM_KEY = 'model'
 const MODEL_PATH_PARAM_TOKEN = `{${MODEL_PATH_PARAM_KEY}}`
+const SOURCES_KEY = 'sources'
+const CUSTOM_PROTOCOLS_KEY = 'customProtocols'
+
+const LEGACY_SOURCE_CONFIG_KEYS: ReadonlySet<string> = new Set([
+  'sourceId',
+  'displayName',
+  'enabled',
+  'baseUrl',
+  'protocols',
+  'protocolStrategy',
+  'apiKey',
+  'apiKeys',
+  'keyStrategy',
+  'models',
+  'fetchEndpoints',
+  'defaultMaxOutputTokens',
+  'requestTimeoutMs',
+  'streamIdleTimeoutMs',
+  'canAllowLoopback',
+  'canAllowPrivateNetwork',
+])
 
 const NonEmptyStringSchema = z.string().min(MIN_NON_EMPTY_LENGTH)
 const NonEmptyTrimmedStringSchema = z.string().trim().min(MIN_NON_EMPTY_LENGTH)
@@ -48,104 +70,11 @@ export const HttpUrlSchema = z.string().trim().regex(HTTP_URL_PATTERN, HTTP_URL_
 /** Reusable normalized protocol identifier schema (`openai-chat` -> `openai-chat-completions`). */
 export const ProtocolIdSchema = NonEmptyTrimmedStringSchema.transform(normalizeProtocolIdentifier)
 
-/** Reusable map schema for inline custom EAPI v5 packages or `SimpleCustomProtocolSpec` entries. */
+/** Reusable map schema for user-defined API protocol entries. */
 export const CustomProtocolsRecordSchema = z.record(
   NonEmptyStringSchema,
   z.record(z.string(), z.unknown()),
 )
-
-const LLM_SOURCE_UI_GROUPS = [
-  {
-    id: 'basic',
-    title: '基础接入与协议路由',
-    fields: ['sourceId', 'displayName', 'baseUrl', 'protocols', 'protocolStrategy'],
-  },
-  {
-    id: 'auth',
-    title: '密钥与多 Key 调度',
-    fields: ['apiKey', 'apiKeys', 'keyStrategy'],
-  },
-  {
-    id: 'models',
-    title: '模型与自定义协议',
-    fields: ['models', 'fetchEndpoints', 'customProtocols'],
-  },
-  {
-    id: 'transport',
-    title: '超时与网络边界',
-    fields: [
-      'defaultMaxOutputTokens',
-      'requestTimeoutMs',
-      'streamIdleTimeoutMs',
-      'canAllowLoopback',
-      'canAllowPrivateNetwork',
-    ],
-  },
-]
-
-const LLM_SOURCE_UI_PRESETS = [
-  {
-    id: 'openai-chat',
-    title: 'OpenAI Chat Completions',
-    description: '通用 /v1/chat/completions 兼容协议',
-    patch: {
-      sourceId: 'openai',
-      displayName: 'OpenAI Chat',
-      baseUrl: 'https://api.openai.com',
-      protocols: [{ protocolId: BUILTIN_PROTOCOL_IDS.OPENAI_CHAT, enabled: true }],
-      models: ['gpt-4.1', 'gpt-4.1-mini'],
-    },
-  },
-  {
-    id: 'openai-responses',
-    title: 'OpenAI Responses',
-    description: '原生 /v1/responses（加密推理与状态续传）',
-    patch: {
-      sourceId: 'openai-responses',
-      displayName: 'OpenAI Responses',
-      baseUrl: 'https://api.openai.com',
-      protocols: [{ protocolId: BUILTIN_PROTOCOL_IDS.OPENAI_RESPONSES, enabled: true }],
-      models: ['gpt-5', 'gpt-4.1'],
-    },
-  },
-  {
-    id: 'anthropic-messages',
-    title: 'Anthropic Messages',
-    description: '原生 /v1/messages（自动 4 槽提示词缓存断点）',
-    patch: {
-      sourceId: 'anthropic',
-      displayName: 'Anthropic Claude',
-      baseUrl: 'https://api.anthropic.com',
-      protocols: [{ protocolId: BUILTIN_PROTOCOL_IDS.ANTHROPIC_MESSAGES, enabled: true }],
-      models: ['claude-sonnet-4-5', 'claude-opus-4-1'],
-    },
-  },
-  {
-    id: 'google-gemini',
-    title: 'Google Gemini',
-    description: '原生 generateContent（thoughtSignature 无损回传）',
-    patch: {
-      sourceId: 'gemini',
-      displayName: 'Google Gemini',
-      baseUrl: 'https://generativelanguage.googleapis.com',
-      protocols: [{ protocolId: BUILTIN_PROTOCOL_IDS.GOOGLE_GEMINI, enabled: true }],
-      models: ['gemini-2.5-pro', 'gemini-2.5-flash'],
-    },
-  },
-  {
-    id: 'local-ollama',
-    title: '本地 Ollama',
-    description: 'http://127.0.0.1:11434 · 免密开箱即用',
-    patch: {
-      sourceId: 'ollama',
-      displayName: 'Ollama (本地)',
-      baseUrl: 'http://127.0.0.1:11434',
-      protocols: [{ protocolId: BUILTIN_PROTOCOL_IDS.OPENAI_CHAT, enabled: true }],
-      models: ['qwen2.5:14b', 'llama3.1:8b'],
-      canAllowLoopback: true,
-    },
-  },
-]
 
 /** Protocol routing priority strategies. */
 export const ProtocolStrategy = {
@@ -166,37 +95,28 @@ export const KeyStrategy = {
 /** Union of valid {@link KeyStrategy} values. */
 export type KeyStrategy = (typeof KeyStrategy)[keyof typeof KeyStrategy]
 
-/** Declarative request-body (`ConversionWire`) and static header/query overrides. */
+/** Declarative request-body and static header/query overrides. */
 export const WireOverrideSchema: z.ZodType<WireOverrideSpec> = z
   .object({
     setBody: z
       .record(NonEmptyStringSchema, z.unknown())
       .optional()
-      .meta({ title: '注入请求体字段 (JSON Pointer)' }),
-    removeBody: z
-      .array(NonEmptyStringSchema)
-      .optional()
-      .meta({ title: '移除请求体字段 (JSON Pointer)' }),
-    transformExpr: z.unknown().optional().meta({ title: 'DSL 3 请求体变换表达式' }),
-    headers: z
-      .record(NonEmptyStringSchema, z.string())
-      .optional()
-      .meta({ title: '附加静态请求头' }),
-    query: z
-      .record(NonEmptyStringSchema, z.string())
-      .optional()
-      .meta({ title: '附加静态查询参数' }),
-    allowUnmodeledWireFields: z.boolean().optional().meta({ title: '允许未建模厂商扩展字段' }),
+      .meta({ title: '覆盖请求体字段' }),
+    removeBody: z.array(NonEmptyStringSchema).optional().meta({ title: '删除请求体字段' }),
+    transformExpr: z.unknown().optional().meta({ title: '高级请求体变换' }),
+    headers: z.record(NonEmptyStringSchema, z.string()).optional().meta({ title: '附加请求头' }),
+    query: z.record(NonEmptyStringSchema, z.string()).optional().meta({ title: '附加查询参数' }),
+    allowUnmodeledWireFields: z.boolean().optional().meta({ title: '允许发送协议未定义的字段' }),
   })
   .strict()
 
-/** Per-protocol endpoint declaration inside `LlmSourceConfig.protocols`. */
+/** Per-protocol endpoint declaration inside {@link LlmSourceItemConfig.protocols}. */
 export const LlmSourceProtocolConfigSchema = z
   .object({
-    protocolId: ProtocolIdSchema.meta({ title: '协议 ID' }),
+    protocolId: ProtocolIdSchema.meta({ title: '协议标识' }),
     enabled: z.boolean().default(true).meta({ title: '启用' }),
-    baseUrl: HttpUrlSchema.optional().meta({ title: '协议专属 Base URL（可选）' }),
-    wireOverrides: WireOverrideSchema.optional().meta({ title: '请求体与请求头覆写' }),
+    baseUrl: HttpUrlSchema.optional().meta({ title: '协议专属地址（可选）' }),
+    wireOverrides: WireOverrideSchema.optional().meta({ title: '请求微调' }),
   })
   .strict()
 
@@ -207,13 +127,13 @@ export type LlmSourceProtocolConfig = z.infer<typeof LlmSourceProtocolConfigSche
 export const LlmSourceApiKeyEntrySchema = z
   .object({
     key: NonEmptyTrimmedStringSchema.meta({
-      title: 'API Key',
+      title: 'API 密钥',
       secret: true,
       secretKeyHint: 'llm_api_key',
     }),
     note: z.string().trim().optional().meta({ title: '备注' }),
     enabled: z.boolean().default(true).meta({ title: '启用' }),
-    protocols: z.array(ProtocolIdSchema).optional().meta({ title: '适用协议白名单（空表示全部）' }),
+    protocols: z.array(ProtocolIdSchema).optional().meta({ title: '适用协议（留空表示全部）' }),
   })
   .strict()
 
@@ -223,21 +143,26 @@ export type LlmSourceApiKeyEntry = z.infer<typeof LlmSourceApiKeyEntrySchema>
 /** Detailed model definition with optional protocol affinity, capability hints, and overrides. */
 export const LlmSourceModelObjectSchema = z
   .object({
-    id: NonEmptyTrimmedStringSchema.meta({ title: '模型 ID' }),
+    id: NonEmptyTrimmedStringSchema.meta({ title: '模型标识' }),
     displayName: NonEmptyTrimmedStringSchema.optional().meta({ title: '显示名称' }),
-    protocolId: ProtocolIdSchema.optional().meta({ title: '原生协议 ID' }),
-    contextWindow: z.number().int().min(MIN_POSITIVE_INT).optional().meta({ title: '上下文窗口' }),
+    protocolId: ProtocolIdSchema.optional().meta({ title: '原生协议标识' }),
+    contextWindow: z
+      .number()
+      .int()
+      .min(MIN_POSITIVE_INT)
+      .optional()
+      .meta({ title: '上下文窗口大小' }),
     maxOutputTokens: z
       .number()
       .int()
       .min(MIN_POSITIVE_INT)
       .optional()
-      .meta({ title: '最大输出 Token' }),
-    supportsVision: z.boolean().optional().meta({ title: '支持视觉' }),
+      .meta({ title: '最大输出长度' }),
+    supportsVision: z.boolean().optional().meta({ title: '支持视觉理解' }),
     supportsTools: z.boolean().optional().meta({ title: '支持工具调用' }),
     supportsThinking: z.boolean().optional().meta({ title: '支持深度思考' }),
     supportsPromptCache: z.boolean().optional().meta({ title: '支持提示词缓存' }),
-    wireOverrides: WireOverrideSchema.optional().meta({ title: '模型级请求覆写' }),
+    wireOverrides: WireOverrideSchema.optional().meta({ title: '模型级请求微调' }),
   })
   .strict()
 
@@ -270,7 +195,7 @@ export interface NormalizedModelSpec {
 export const LlmSourceFetchEndpointSchema = z
   .object({
     id: NonEmptyTrimmedStringSchema.optional().meta({ title: '端点标识' }),
-    protocolId: ProtocolIdSchema.meta({ title: '协议 ID' }),
+    protocolId: ProtocolIdSchema.meta({ title: '协议标识' }),
     url: HttpUrlSchema.meta({ title: '模型列表地址' }),
     enabled: z.boolean().default(true).meta({ title: '启用' }),
   })
@@ -279,41 +204,48 @@ export const LlmSourceFetchEndpointSchema = z
 /** Validated model-discovery endpoint declaration. */
 export type LlmSourceFetchEndpoint = z.infer<typeof LlmSourceFetchEndpointSchema>
 
-/** Full Zod v4 configuration schema for `@elysia-ai/plugin-llm`. */
-export const LlmSourceConfigSchema = z
+/** Zod v4 configuration schema for a single model source entry in `sources[]`. */
+export const LlmSourceItemConfigSchema = z
   .object({
     sourceId: z
       .string()
       .trim()
-      .regex(SOURCE_ID_PATTERN, '模型源 ID 仅允许小写字母、数字、点、下划线与连字符')
+      .regex(SOURCE_ID_PATTERN, '模型源标识仅允许小写字母、数字、点、下划线与连字符')
       .default(DEFAULT_SOURCE_ID)
-      .meta({ title: '模型源 ID', description: '用于拼接规范模型名 <sourceId>/<model>' }),
+      .meta({
+        title: '模型源标识',
+        description: '用于区分不同渠道，模型完整标识为 <模型源标识>/<模型名>',
+      }),
     displayName: NonEmptyTrimmedStringSchema.default(DEFAULT_SOURCE_DISPLAY_NAME).meta({
       title: '显示名称',
     }),
+    enabled: z.boolean().default(true).meta({ title: '启用' }),
     baseUrl: HttpUrlSchema.default(DEFAULT_SOURCE_BASE_URL).meta({
-      title: '基础地址 (Base URL)',
-      description: '以 "/" 结尾时启用原样地址模式，不再自动拼接协议路径',
+      title: '接口地址',
+      description: '以 "/" 结尾时按完整地址请求，不再自动追加协议路径',
     }),
     protocols: z
       .array(LlmSourceProtocolConfigSchema)
       .min(MIN_COLLECTION_SIZE, '至少需要配置一个启用协议')
       .prefault([{ protocolId: BUILTIN_PROTOCOL_IDS.OPENAI_CHAT, enabled: true }])
-      .meta({ title: '协议列表', description: '支持多协议容灾与按原生协议优先路由' }),
+      .meta({
+        title: '启用协议列表',
+        description: '支持为同一渠道配置多个协议与故障切换',
+      }),
     protocolStrategy: z
       .enum([ProtocolStrategy.PRIORITY, ProtocolStrategy.NATIVE_FIRST])
       .default(ProtocolStrategy.PRIORITY)
-      .meta({ title: '协议调度策略' }),
+      .meta({ title: '协议选择策略' }),
     apiKey: NonEmptyTrimmedStringSchema.optional().meta({
-      title: 'API Key（单密钥）',
-      description: `支持 \${secret:...} 或 \${env:...} 引用；本地免密 Ollama 可留空`,
+      title: 'API 密钥',
+      description: `支持 \${secret:...} 或 \${env:...} 引用；本地服务可留空`,
       secret: true,
       secretKeyHint: 'llm_api_key',
     }),
     apiKeys: z
       .array(LlmSourceApiKeyEntrySchema)
       .prefault([])
-      .meta({ title: 'API Key 池（多密钥）', description: '支持备注、启停与按协议隔离调度' }),
+      .meta({ title: '多密钥池', description: '支持多条密钥轮询调度与按协议隔离' }),
     keyStrategy: z
       .enum([KeyStrategy.PRIORITY, KeyStrategy.ROUND_ROBIN, KeyStrategy.RANDOM])
       .default(KeyStrategy.PRIORITY)
@@ -326,49 +258,108 @@ export const LlmSourceConfigSchema = z
     fetchEndpoints: z
       .array(LlmSourceFetchEndpointSchema)
       .prefault([])
-      .meta({ title: '自定义模型探测端点' }),
-    customProtocols: CustomProtocolsRecordSchema.prefault({}).meta({
-      title: '自定义协议包 (custom:<id>)',
-      description: '可填入原始 EAPI v5 ProtocolPackage 对象或简洁 SimpleCustomProtocolSpec',
-    }),
+      .meta({ title: '自定义模型拉取地址' }),
     defaultMaxOutputTokens: z
       .number()
       .int()
       .min(MIN_POSITIVE_INT)
       .default(DEFAULT_MAX_OUTPUT_TOKENS)
-      .meta({ title: '默认最大输出 Token' }),
+      .meta({ title: '默认最大输出长度' }),
     requestTimeoutMs: z
       .number()
       .int()
       .min(MIN_POSITIVE_INT)
       .max(MAX_TIMEOUT_MS)
       .default(DEFAULT_REQUEST_TIMEOUT_MS)
-      .meta({ title: '请求超时 (ms)' }),
+      .meta({ title: '请求超时（毫秒）' }),
     streamIdleTimeoutMs: z
       .number()
       .int()
       .min(MIN_POSITIVE_INT)
       .max(MAX_TIMEOUT_MS)
       .default(DEFAULT_STREAM_IDLE_TIMEOUT_MS)
-      .meta({ title: '流式空闲超时 (ms)' }),
-    canAllowLoopback: z
-      .boolean()
-      .default(true)
-      .meta({ title: '允许回环地址 (localhost/127.0.0.1)' }),
-    canAllowPrivateNetwork: z.boolean().default(false).meta({ title: '允许私网地址 (RFC1918)' }),
+      .meta({ title: '流式空闲超时（毫秒）' }),
+    canAllowLoopback: z.boolean().default(true).meta({ title: '允许访问本机地址' }),
+    canAllowPrivateNetwork: z.boolean().default(false).meta({ title: '允许访问局域网地址' }),
   })
   .strict()
-  .meta({
-    uiGroups: LLM_SOURCE_UI_GROUPS,
-    uiPresets: LLM_SOURCE_UI_PRESETS,
-  })
 
-/** Validated configuration object for `@elysia-ai/plugin-llm`. */
-export type LlmSourceConfig = z.infer<typeof LlmSourceConfigSchema>
+/** Validated configuration object for a single model source. */
+export type LlmSourceItemConfig = z.infer<typeof LlmSourceItemConfigSchema>
 
 /**
- * Instantiate a {@link ProtocolRegistry} preloaded with all configured inline
- * raw EAPI v5 packages and `SimpleCustomProtocolSpec` entries.
+ * Normalize legacy single-source `@elysia-ai/plugin-llm` config objects and empty `{}`
+ * configs into the multi-source `{ sources, customProtocols }` gateway structure.
+ */
+export function normalizeLegacyLlmConfig(raw: unknown): unknown {
+  if (raw === undefined) {
+    return { [SOURCES_KEY]: [], [CUSTOM_PROTOCOLS_KEY]: {} }
+  }
+  if (!isPlainRecord(raw) || Object.hasOwn(raw, SOURCES_KEY)) {
+    return raw
+  }
+
+  const keys = Object.keys(raw)
+  if (keys.length === 0) {
+    return { [SOURCES_KEY]: [], [CUSTOM_PROTOCOLS_KEY]: {} }
+  }
+
+  if (keys.some((key) => LEGACY_SOURCE_CONFIG_KEYS.has(key))) {
+    const { [CUSTOM_PROTOCOLS_KEY]: customProtocols, ...legacySource } = raw
+    return {
+      [SOURCES_KEY]: [legacySource],
+      ...(customProtocols !== undefined ? { [CUSTOM_PROTOCOLS_KEY]: customProtocols } : {}),
+    }
+  }
+
+  if (keys.length === 1 && keys[0] === CUSTOM_PROTOCOLS_KEY) {
+    return {
+      [SOURCES_KEY]: [],
+      [CUSTOM_PROTOCOLS_KEY]: raw[CUSTOM_PROTOCOLS_KEY],
+    }
+  }
+
+  return raw
+}
+
+const LlmGatewayConfigObjectSchema = z
+  .object({
+    sources: z.array(LlmSourceItemConfigSchema).prefault([]).meta({
+      title: '模型源列表',
+      description: '统一管理已接入的大模型渠道及其可用模型',
+    }),
+    customProtocols: CustomProtocolsRecordSchema.prefault({}).meta({
+      title: '自定义协议库',
+      description: '保存经过校验的自定义 API 协议，供模型源选用',
+    }),
+  })
+  .strict()
+  .superRefine((gateway, refinementCtx) => {
+    const seenSourceIds = new Set<string>()
+    for (const [index, source] of gateway.sources.entries()) {
+      if (seenSourceIds.has(source.sourceId)) {
+        refinementCtx.addIssue({
+          code: 'custom',
+          path: [SOURCES_KEY, index, 'sourceId'],
+          message: `模型源标识「${source.sourceId}」重复`,
+        })
+        continue
+      }
+      seenSourceIds.add(source.sourceId)
+    }
+  })
+
+/** Authoritative Zod v4 gateway configuration schema for `@elysia-ai/plugin-llm`. */
+export const LlmGatewayConfigSchema = z.preprocess(
+  normalizeLegacyLlmConfig,
+  LlmGatewayConfigObjectSchema,
+)
+
+/** Validated gateway configuration object for `@elysia-ai/plugin-llm`. */
+export type LlmGatewayConfig = z.infer<typeof LlmGatewayConfigSchema>
+
+/**
+ * Instantiate a {@link ProtocolRegistry} preloaded with all configured custom protocol definitions.
  */
 export function createProtocolRegistry(
   customProtocols?: Readonly<Record<string, Readonly<Record<string, unknown>>>>,
@@ -421,7 +412,7 @@ function mergeOptionalRecord<TValue>(
   override: Readonly<Record<string, TValue>> | undefined,
 ): Record<string, TValue> | undefined {
   if (!base && !override) return undefined
-  return { ...(base ?? {}), ...(override ?? {}) }
+  return { ...base, ...override }
 }
 
 /**
@@ -432,7 +423,6 @@ export function mergeWireOverrideSpecs(
   protocolOverrides?: WireOverrideSpec,
   modelOverrides?: WireOverrideSpec,
 ): WireOverrideSpec | undefined {
-  if (!protocolOverrides && !modelOverrides) return undefined
   if (!protocolOverrides) return modelOverrides
   if (!modelOverrides) return protocolOverrides
   const setBody = mergeOptionalRecord(protocolOverrides.setBody, modelOverrides.setBody)

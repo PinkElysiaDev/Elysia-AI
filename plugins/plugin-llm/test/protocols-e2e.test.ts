@@ -30,7 +30,11 @@ import {
 import { BUILTIN_PROTOCOL_IDS, type SimpleCustomProtocolSpec } from '@elysia-ai/protocol-custom'
 import { afterEach, describe, expect, it } from 'vitest'
 import { z } from 'zod'
-import { LlmSourceConfigSchema, LlmSourceProvider } from '../src/index.ts'
+import {
+  createProtocolRegistry,
+  LlmSourceItemConfigSchema,
+  LlmSourceProvider,
+} from '../src/index.ts'
 
 const CLEAN_EXIT_CODE = 0
 const TEST_PUBLIC_DNS_LOOKUP = async (): Promise<readonly string[]> => ['93.184.216.34']
@@ -192,7 +196,7 @@ describe('@elysia-ai/plugin-llm all-protocol E2E bridge', () => {
     }> = []
     let callCount = 0
     const provider = new LlmSourceProvider({
-      config: LlmSourceConfigSchema.parse({
+      config: LlmSourceItemConfigSchema.parse({
         sourceId: 'chat-src',
         baseUrl: 'https://api.example.com',
         apiKey: 'sk-test-chat',
@@ -283,7 +287,7 @@ describe('@elysia-ai/plugin-llm all-protocol E2E bridge', () => {
 
   it('streams openai-responses with structured reasoning summary and usage through LlmService', async () => {
     const provider = new LlmSourceProvider({
-      config: LlmSourceConfigSchema.parse({
+      config: LlmSourceItemConfigSchema.parse({
         sourceId: 'resp-src',
         baseUrl: 'https://api.example.com',
         apiKey: 'sk-test-resp',
@@ -469,7 +473,7 @@ describe('@elysia-ai/plugin-llm all-protocol E2E bridge', () => {
   it('streams anthropic-messages with automatic cache_control breakpoint synthesis', async () => {
     let capturedBody: Record<string, unknown> | undefined
     const provider = new LlmSourceProvider({
-      config: LlmSourceConfigSchema.parse({
+      config: LlmSourceItemConfigSchema.parse({
         sourceId: 'ant-src',
         baseUrl: 'https://api.anthropic.com',
         apiKey: 'sk-ant-test',
@@ -573,7 +577,7 @@ describe('@elysia-ai/plugin-llm all-protocol E2E bridge', () => {
     const capturedBodies: Record<string, unknown>[] = []
     let callCount = 0
     const provider = new LlmSourceProvider({
-      config: LlmSourceConfigSchema.parse({
+      config: LlmSourceItemConfigSchema.parse({
         sourceId: 'gem-src',
         baseUrl: 'https://generativelanguage.googleapis.com',
         apiKey: 'AIzaTestKey',
@@ -665,13 +669,15 @@ describe('@elysia-ai/plugin-llm all-protocol E2E bridge', () => {
 
     const capturedBodies: Record<string, unknown>[] = []
     const provider = new LlmSourceProvider({
-      config: LlmSourceConfigSchema.parse({
+      registry: createProtocolRegistry({
+        'acme-chat': simpleSpec as unknown as Record<string, unknown>,
+      }),
+      config: LlmSourceItemConfigSchema.parse({
         sourceId: 'acme',
         baseUrl: 'https://acme.example.com',
         apiKey: 'acme-secret-key',
         protocols: [{ protocolId: 'custom:acme-chat', enabled: true }],
         models: ['acme-1'],
-        customProtocols: { 'acme-chat': simpleSpec as unknown as Record<string, unknown> },
       }),
       lookupAddresses: TEST_PUBLIC_DNS_LOOKUP,
       fetch: async (url, init) => {

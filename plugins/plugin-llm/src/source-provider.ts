@@ -1,6 +1,6 @@
 /**
- * Multi-protocol, multi-key `LlmProvider` backed by `@elysia-ai/maheshvara`
- * Core 2, `@elysia-ai/protocol-custom`, and `ProtocolTransport`.
+ * Multi-protocol, multi-key `LlmProvider` backed by `@elysia-ai/maheshvara`,
+ * `@elysia-ai/protocol-custom`, and `ProtocolTransport`.
  */
 
 import {
@@ -53,7 +53,7 @@ import {
   buildModelPathParameters,
   createProtocolRegistry,
   KeyStrategy,
-  type LlmSourceConfig,
+  type LlmSourceItemConfig,
   type LlmSourceProtocolConfig,
   mergeWireOverrideSpecs,
   type NormalizedModelSpec,
@@ -107,8 +107,10 @@ const CONTEXT_OVERFLOW_CODE_PATTERN = /(context_length_exceeded|prompt_too_long|
 
 /** Optional runtime dependencies injected into {@link LlmSourceProvider}. */
 export interface LlmSourceProviderOptions {
-  /** Initial validated configuration snapshot. */
-  readonly config: LlmSourceConfig
+  /** Initial validated configuration snapshot for this model source. */
+  readonly config: LlmSourceItemConfig
+  /** Shared protocol registry built from gateway custom protocols. */
+  readonly registry?: ProtocolRegistry
   /** Optional `ConfigService` queried live on every request for `${secret:...}` references. */
   readonly getConfigService?: () => ConfigService | undefined
   /** Optional environment map override for `${env:...}` references (defaults to `process.env`). */
@@ -187,7 +189,7 @@ function createAsyncChunkQueue<TChunk>(): AsyncChunkQueue<TChunk> {
   }
 }
 
-function buildModelIndex(config: LlmSourceConfig): ReadonlyMap<string, NormalizedModelSpec> {
+function buildModelIndex(config: LlmSourceItemConfig): ReadonlyMap<string, NormalizedModelSpec> {
   const specsById = new Map<string, NormalizedModelSpec>()
   for (const entry of config.models) {
     const normalized = normalizeModelSpec(entry, config.defaultMaxOutputTokens)
@@ -363,7 +365,7 @@ export function resolveDynamicCredential(
 
 /**
  * Protocol-centric, multi-key `LlmProvider` supporting dynamic secret rotation,
- * multi-protocol failover, and Core 2 streaming.
+ * multi-protocol failover, and streaming inference.
  */
 export class LlmSourceProvider implements LlmProvider {
   private readonly getConfigService: () => ConfigService | undefined
@@ -372,7 +374,7 @@ export class LlmSourceProvider implements LlmProvider {
   private readonly randomFn: () => number
   private readonly roundRobinCursors = new Map<string, number>()
 
-  private readonly config: LlmSourceConfig
+  private readonly config: LlmSourceItemConfig
   private readonly registry: ProtocolRegistry
   private readonly transport: ProtocolTransport
   private readonly modelSpecsById: ReadonlyMap<string, NormalizedModelSpec>
@@ -383,7 +385,7 @@ export class LlmSourceProvider implements LlmProvider {
     this.codec = createBridgeContinuationCodec(options.continuationMasterKey)
     this.randomFn = options.random ?? Math.random
     this.config = options.config
-    this.registry = createProtocolRegistry(options.config.customProtocols)
+    this.registry = options.registry ?? createProtocolRegistry()
     this.transport = new ProtocolTransport({
       fetch: options.fetch,
       timeoutMs: options.config.requestTimeoutMs,
@@ -413,19 +415,25 @@ export class LlmSourceProvider implements LlmProvider {
   /** List all models advertised under `<sourceId>/<modelName>`. */
   listModels(): readonly LlmModelInfo[] {
     const providerId = this.config.sourceId
-    return [...this.modelSpecsById.values()].map((spec) => ({
-      id: `${providerId}/${spec.id}`,
-      providerId,
-      displayName: spec.displayName,
-      capabilities: {
-        contextWindow: spec.contextWindow,
-        maxOutputTokens: spec.maxOutputTokens,
-        supportsVision: spec.supportsVision,
-        supportsTools: spec.supportsTools,
-        supportsThinking: spec.supportsThinking,
-        supportsPromptCache: spec.supportsPromptCache,
-      },
-    }))
+    const sourceDisplayName = this.config.displayName
+    return [...this.modelSpecsById.values()].map((spec) => {
+      const protocolId = this.orderEnabledProtocols(spec)[0]?.protocolId ?? spec.protocolId
+      return {
+        id: `${providerId}/${spec.id}`,
+        providerId,
+        displayName: spec.displayName,
+        sourceDisplayName,
+        ...(protocolId !== undefined ? { protocolId } : {}),
+        capabilities: {
+          contextWindow: spec.contextWindow,
+          maxOutputTokens: spec.maxOutputTokens,
+          supportsVision: spec.supportsVision,
+          supportsTools: spec.supportsTools,
+          supportsThinking: spec.supportsThinking,
+          supportsPromptCache: spec.supportsPromptCache,
+        },
+      }
+    })
   }
 
   /** Execute a streaming inference request with multi-protocol & multi-key failover. */
@@ -693,15 +701,20 @@ export class LlmSourceProvider implements LlmProvider {
       const adapter = new CoreEventToLlmChunkAdapter(target, request.metadata?.sessionId)
       const chunkQueue = createAsyncChunkQueue<LlmStreamChunk>()
 
-      const decodeFrameToChunks = (frame: JsonValue): LlmStreamChunk[] => {
+      const applyEventsToChunks = (
+        events: Iterable<Parameters<typeof eventState.apply>[0]>,
+      ): LlmStreamChunk[] => {
         const chunks: LlmStreamChunk[] = []
-        for (const rawEvent of session.decodeFrame(frame)) {
+        for (const rawEvent of events) {
           for (const converted of eventState.apply(rawEvent)) {
             chunks.push(...adapter.push(converted))
           }
         }
         return chunks
       }
+
+      const decodeFrameToChunks = (frame: JsonValue): LlmStreamChunk[] =>
+        applyEventsToChunks(session.decodeFrame(frame))
 
       const pumpPromise = readProtocolFrames(
         streamResponse.body,
@@ -718,13 +731,7 @@ export class LlmSourceProvider implements LlmProvider {
           for (const flushedFrame of sourceState.flush()) {
             chunkQueue.push(decodeFrameToChunks(flushedFrame))
           }
-          const finalChunks: LlmStreamChunk[] = []
-          for (const finalEvent of session.finish().events) {
-            for (const converted of eventState.apply(finalEvent)) {
-              finalChunks.push(...adapter.push(converted))
-            }
-          }
-          chunkQueue.push([...finalChunks, ...adapter.finish()])
+          chunkQueue.push([...applyEventsToChunks(session.finish().events), ...adapter.finish()])
           chunkQueue.complete()
         })
         .catch((error: unknown) => {

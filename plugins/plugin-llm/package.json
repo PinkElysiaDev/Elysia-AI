@@ -1,7 +1,7 @@
 {
   "name": "@elysia-ai/plugin-llm",
   "version": "0.1.0",
-  "description": "Protocol-centric multi-provider LLM access plugin built on Maheshvara Core 2 and EAPI v5",
+  "description": "Unified multi-protocol LLM gateway plugin managing model sources and custom API protocols",
   "type": "module",
   "sideEffects": false,
   "exports": {
@@ -17,7 +17,7 @@
     "node": ">=24.9.0"
   },
   "scripts": {
-    "build": "tsdown src/index.ts --dts --format esm --clean && tsdown src/ui/config.ts --format esm --out-dir dist/ui --no-dts",
+    "build": "tsdown src/index.ts --dts --format esm --clean",
     "typecheck": "tsc --noEmit"
   },
   "tsdown": {
@@ -28,11 +28,11 @@
     "kind": "provider",
     "category": "llm",
     "displayName": "大模型协议接入",
-    "description": "基于大自在天 Core 2 与协议包 v5 引擎的多协议模型源接入插件（支持 Chat Completions、Responses、Anthropic Messages、Google Gemini、自定义协议与任意请求体覆写）",
+    "description": "统一管理多协议大模型渠道、可用模型与自定义 API 协议",
     "icon": "sparkles",
     "bootStage": "business",
     "protected": false,
-    "reusable": true,
+    "reusable": false,
     "minEngineVersion": ">=0.1.0",
     "ownedTables": [],
     "services": {
@@ -44,11 +44,6 @@
       "optional": [
         "webui"
       ]
-    },
-    "ui": {
-      "mode": "hybrid",
-      "entry": "./dist/ui/config.js",
-      "sandbox": "inline-esm"
     }
   },
   "dependencies": {

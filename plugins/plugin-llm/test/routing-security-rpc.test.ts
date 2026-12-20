@@ -8,16 +8,23 @@ import {
   ElysiaRootConfigSchema,
   type KernelHandle,
   LogLevel,
+  projectPluginConfigSchema,
   RootChildGroup,
   Service,
   ShutdownReason,
 } from '@elysia-ai/kernel'
-import { BUILTIN_PROTOCOL_IDS } from '@elysia-ai/protocol-custom'
+import {
+  BUILTIN_PROTOCOL_IDS,
+  ProtocolRegistry,
+  validateAndVerifyCustomPackage,
+} from '@elysia-ai/protocol-custom'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
-  LlmSourceConfigSchema,
+  LlmGatewayConfigSchema,
+  LlmSourceItemConfigSchema,
   LlmSourceProvider,
   llmSourcePlugin,
+  normalizeLegacyLlmConfig,
   registerLlmSourceWebuiRpcs,
   type WebuiRpcHostLike,
 } from '../src/index.ts'
@@ -119,7 +126,7 @@ describe('@elysia-ai/plugin-llm routing, security, and RPCs', () => {
   it('fails over across protocols and honors native-first ordering', async () => {
     const calledUrls: string[] = []
     const provider = new LlmSourceProvider({
-      config: LlmSourceConfigSchema.parse({
+      config: LlmSourceItemConfigSchema.parse({
         sourceId: 'multi',
         baseUrl: 'https://api.example.com',
         apiKey: 'sk-multi',
@@ -171,7 +178,7 @@ describe('@elysia-ai/plugin-llm routing, security, and RPCs', () => {
     const chatAuths: string[] = []
     const anthropicAuths: string[] = []
     const provider = new LlmSourceProvider({
-      config: LlmSourceConfigSchema.parse({
+      config: LlmSourceItemConfigSchema.parse({
         sourceId: 'keys-src',
         baseUrl: 'https://api.example.com',
         keyStrategy: 'round-robin',
@@ -237,7 +244,7 @@ describe('@elysia-ai/plugin-llm routing, security, and RPCs', () => {
 
     const seenAuth: string[] = []
     const provider = new LlmSourceProvider({
-      config: LlmSourceConfigSchema.parse({
+      config: LlmSourceItemConfigSchema.parse({
         sourceId: 'sec',
         baseUrl: 'https://api.example.com',
         apiKey: `\${secret:openai_key}`,
@@ -293,7 +300,7 @@ describe('@elysia-ai/plugin-llm routing, security, and RPCs', () => {
 
   it('maps 429 Retry-After to RATE_LIMITED and 413/context_length to CONTEXT_OVERFLOW', async () => {
     const rateLimitProvider = new LlmSourceProvider({
-      config: LlmSourceConfigSchema.parse({
+      config: LlmSourceItemConfigSchema.parse({
         sourceId: 'rl',
         baseUrl: 'https://api.example.com',
         apiKey: 'sk-rl',
@@ -323,7 +330,7 @@ describe('@elysia-ai/plugin-llm routing, security, and RPCs', () => {
     })
 
     const overflowProvider = new LlmSourceProvider({
-      config: LlmSourceConfigSchema.parse({
+      config: LlmSourceItemConfigSchema.parse({
         sourceId: 'ov',
         baseUrl: 'https://api.example.com',
         apiKey: 'sk-ov',
@@ -357,7 +364,7 @@ describe('@elysia-ai/plugin-llm routing, security, and RPCs', () => {
   it('honors trailing-slash verbatim URL mode and blocks HTTP 302 redirects', async () => {
     const seenUrls: string[] = []
     const verbatimProvider = new LlmSourceProvider({
-      config: LlmSourceConfigSchema.parse({
+      config: LlmSourceItemConfigSchema.parse({
         sourceId: 'verb',
         baseUrl: 'https://proxy.example.com/custom/endpoint/',
         apiKey: 'sk-verb',
@@ -381,7 +388,7 @@ describe('@elysia-ai/plugin-llm routing, security, and RPCs', () => {
     expect(seenUrls).toEqual(['https://proxy.example.com/custom/endpoint'])
 
     const redirectProvider = new LlmSourceProvider({
-      config: LlmSourceConfigSchema.parse({
+      config: LlmSourceItemConfigSchema.parse({
         sourceId: 'redir',
         baseUrl: 'https://api.example.com',
         apiKey: 'sk-redir',
@@ -418,16 +425,18 @@ describe('@elysia-ai/plugin-llm routing, security, and RPCs', () => {
     kernel.root.provide('webui', fakeWebui.host, true)
 
     const firstProvider = new LlmSourceProvider({
-      config: LlmSourceConfigSchema.parse({ sourceId: 's1', models: ['gpt-4.1'] }),
+      config: LlmSourceItemConfigSchema.parse({ sourceId: 's1', models: ['gpt-4.1'] }),
     })
     const secondProvider = new LlmSourceProvider({
-      config: LlmSourceConfigSchema.parse({ sourceId: 's2', models: ['gpt-4.1'] }),
+      config: LlmSourceItemConfigSchema.parse({ sourceId: 's2', models: ['gpt-4.1'] }),
     })
     const dispose1 = registerLlmSourceWebuiRpcs(kernel.root, () => firstProvider.getRegistry())
     const dispose2 = registerLlmSourceWebuiRpcs(kernel.root, () => secondProvider.getRegistry())
 
     expect(fakeWebui.routes.has('llmSource/previewWire')).toBe(true)
     expect(fakeWebui.routes.has('llmSource/verifyCustomProtocol')).toBe(true)
+    expect(fakeWebui.routes.has('llmSource/listBuiltinProtocols')).toBe(true)
+    expect(fakeWebui.routes.has('llmSource/getBuiltinProtocolPackage')).toBe(true)
 
     const previewRoute = fakeWebui.routes.get('llmSource/previewWire')
     const previewInput = previewRoute?.input.parse({
@@ -440,10 +449,55 @@ describe('@elysia-ai/plugin-llm routing, security, and RPCs', () => {
       resolvedUrl: string
       wireBodyJson: string
       headers: Record<string, string>
+      diagnostics: string[]
     }
     expect(previewOut.resolvedUrl).toContain('gemini-2.5-pro:streamGenerateContent')
     expect(previewOut.headers['x-goog-api-key']).toBe('[REDACTED]')
     expect(JSON.parse(previewOut.wireBodyJson)).toMatchObject({ extra_vendor_field: 42 })
+
+    const verbatimPreviewOut = (await previewRoute?.handler(
+      previewRoute.input.parse({
+        protocolId: 'openai-chat',
+        baseUrl: 'https://proxy.example.com/chat/',
+        model: 'gpt-4.1',
+      }),
+    )) as {
+      resolvedUrl: string
+      diagnostics: string[]
+    }
+    expect(verbatimPreviewOut.resolvedUrl).toBe('https://proxy.example.com/chat')
+    expect(verbatimPreviewOut.diagnostics).toContain('地址以 / 结尾，按完整地址请求')
+
+    const listBuiltinRoute = fakeWebui.routes.get('llmSource/listBuiltinProtocols')
+    const listBuiltinOut = (await listBuiltinRoute?.handler(listBuiltinRoute.input.parse({}))) as {
+      items: Array<{
+        protocolId: string
+        displayName: string
+        family: string
+        defaultBaseUrl: string
+        generationPath: string
+        requiresApiKey: boolean
+      }>
+    }
+    expect(listBuiltinOut.items.map((item) => item.protocolId)).toEqual([
+      BUILTIN_PROTOCOL_IDS.OPENAI_CHAT,
+      BUILTIN_PROTOCOL_IDS.OPENAI_RESPONSES,
+      BUILTIN_PROTOCOL_IDS.ANTHROPIC_MESSAGES,
+      BUILTIN_PROTOCOL_IDS.GOOGLE_GEMINI,
+    ])
+    expect(listBuiltinOut.items[0]).toMatchObject({
+      protocolId: BUILTIN_PROTOCOL_IDS.OPENAI_CHAT,
+      defaultBaseUrl: 'https://api.openai.com',
+      generationPath: '/v1/chat/completions',
+      requiresApiKey: true,
+    })
+
+    const getPkgRoute = fakeWebui.routes.get('llmSource/getBuiltinProtocolPackage')
+    const pkgOut = (await getPkgRoute?.handler(
+      getPkgRoute.input.parse({ protocolId: 'openai-chat' }),
+    )) as { protocolId: string; packageJson: string }
+    expect(pkgOut.protocolId).toBe(BUILTIN_PROTOCOL_IDS.OPENAI_CHAT)
+    expect(validateAndVerifyCustomPackage(pkgOut.packageJson).isOk).toBe(true)
 
     const verifyRoute = fakeWebui.routes.get('llmSource/verifyCustomProtocol')
     const verifyOut = (await verifyRoute?.handler(
@@ -467,12 +521,141 @@ describe('@elysia-ai/plugin-llm routing, security, and RPCs', () => {
     dispose2()
     expect(fakeWebui.routes.has('llmSource/previewWire')).toBe(false)
 
-    // Mounting llmSourcePlugin directly on Cordis registers provider cleanly.
+    // Mounting llmSourcePlugin directly on Cordis registers providers cleanly.
     const disposePlugin = await kernel.root.plugin(
       llmSourcePlugin as unknown as typeof Service,
-      LlmSourceConfigSchema.parse({ sourceId: 'mounted', models: ['gpt-4.1'] }),
+      LlmGatewayConfigSchema.parse({
+        sources: [{ sourceId: 'mounted', displayName: 'Mounted Src', models: ['gpt-4.1'] }],
+      }),
     )
-    expect(kernel.root.llm.getModelInfo('mounted/gpt-4.1')).toBeDefined()
+    const mountedInfo = kernel.root.llm.getModelInfo('mounted/gpt-4.1')
+    expect(mountedInfo).toBeDefined()
+    expect(mountedInfo?.sourceDisplayName).toBe('Mounted Src')
+    expect(mountedInfo?.protocolId).toBe(BUILTIN_PROTOCOL_IDS.OPENAI_CHAT)
+    disposePlugin.dispose()
+  })
+
+  it('normalizes legacy configs, rejects duplicate sourceIds, projects WebUI schema, and shares customProtocols across multi-source entries', async () => {
+    // 1. Empty {} -> { sources: [], customProtocols: {} }
+    expect(LlmGatewayConfigSchema.parse({})).toEqual({
+      sources: [],
+      customProtocols: {},
+    })
+    expect(normalizeLegacyLlmConfig(undefined)).toEqual({
+      sources: [],
+      customProtocols: {},
+    })
+
+    // 2. Legacy single-source config migrates into sources[0] and lifts customProtocols
+    const migrated = LlmGatewayConfigSchema.parse({
+      sourceId: 'legacy-one',
+      displayName: 'Legacy Source',
+      baseUrl: 'https://legacy.example.com',
+      apiKey: 'sk-legacy',
+      protocols: [{ protocolId: 'custom:my-api', enabled: true }],
+      models: ['legacy-model'],
+      customProtocols: {
+        'my-api': {
+          id: 'my-api',
+          name: 'My API',
+          basePath: '/chat',
+          auth: { location: 'none' },
+          requestMap: { modelField: 'model', messagesField: 'messages' },
+          responseMap: { textPointer: '/text' },
+        },
+      },
+    })
+    expect(migrated.sources).toHaveLength(1)
+    expect(migrated.sources[0]?.sourceId).toBe('legacy-one')
+    expect(migrated.sources[0]?.enabled).toBe(true)
+    expect(migrated.customProtocols['my-api']).toBeDefined()
+
+    // 3. Rejects duplicate sourceIds with Chinese message
+    const dupResult = LlmGatewayConfigSchema.safeParse({
+      sources: [
+        { sourceId: 'dup', models: ['m1'] },
+        { sourceId: 'dup', models: ['m2'] },
+      ],
+    })
+    expect(dupResult.success).toBe(false)
+    if (!dupResult.success) {
+      expect(dupResult.error.issues[0]?.message).toBe('模型源标识「dup」重复')
+    }
+
+    // 4. Schema projector preserves properties, secretPaths, and clears legacy uiGroups/uiPresets
+    const projected = projectPluginConfigSchema(LlmGatewayConfigSchema)
+    const props = projected.jsonSchema.properties as Record<string, unknown> | undefined
+    expect(props?.sources).toBeDefined()
+    expect(props?.customProtocols).toBeDefined()
+    expect(projected.secretPaths).toContain('/sources/*/apiKey')
+    expect(projected.secretPaths).toContain('/sources/*/apiKeys/*/key')
+    expect(projected.uiGroups).toEqual([])
+    expect(projected.uiPresets).toEqual([])
+
+    // 5. Multi-source registration sharing customProtocols and honoring enabled: false
+    const kernel = createKernel({
+      rootDir: '/virtual/plugin-llm-multi-source',
+      logLevel: LogLevel.ERROR,
+      logDestination: { write: () => {} },
+    })
+    kernels.push(kernel)
+    await kernel.mountRootChild(RootChildGroup.CONTROL_PLANE, MutableSecretConfigService)
+    await kernel.mountRootChild(RootChildGroup.BUSINESS, LlmService, { defaultMaxRetries: 0 })
+
+    const fakeWebui = createFakeWebuiHost()
+    kernel.root.provide('webui', fakeWebui.host, true)
+
+    const disposePlugin = await kernel.root.plugin(
+      llmSourcePlugin as unknown as typeof Service,
+      LlmGatewayConfigSchema.parse({
+        sources: [
+          {
+            sourceId: 'src-a',
+            displayName: 'Channel A',
+            baseUrl: 'https://a.example.com',
+            protocols: [{ protocolId: 'custom:shared-proto', enabled: true }],
+            models: ['model-a'],
+          },
+          {
+            sourceId: 'src-b',
+            displayName: 'Channel B',
+            baseUrl: 'https://b.example.com',
+            protocols: [{ protocolId: 'custom:shared-proto', enabled: true }],
+            models: ['model-b'],
+          },
+          {
+            sourceId: 'src-disabled',
+            displayName: 'Disabled Channel',
+            enabled: false,
+            models: ['model-off'],
+          },
+        ],
+        customProtocols: {
+          'shared-proto': {
+            id: 'shared-proto',
+            name: 'Shared Proto',
+            basePath: '/chat',
+            auth: { location: 'none' },
+            requestMap: { modelField: 'model', messagesField: 'messages' },
+            responseMap: { textPointer: '/text' },
+          },
+        },
+      }),
+    )
+
+    expect(kernel.root.llm.getModelInfo('src-a/model-a')).toMatchObject({
+      providerId: 'src-a',
+      sourceDisplayName: 'Channel A',
+      protocolId: 'custom:shared-proto',
+    })
+    expect(kernel.root.llm.getModelInfo('src-b/model-b')).toMatchObject({
+      providerId: 'src-b',
+      sourceDisplayName: 'Channel B',
+      protocolId: 'custom:shared-proto',
+    })
+    expect(kernel.root.llm.getModelInfo('src-disabled/model-off')).toBeUndefined()
+    // Ensure registry class is still constructible cleanly
+    expect(new ProtocolRegistry().hasProtocol(BUILTIN_PROTOCOL_IDS.OPENAI_CHAT)).toBe(true)
     disposePlugin.dispose()
   })
 })

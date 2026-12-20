@@ -276,6 +276,10 @@ export interface LlmModelInfo {
   readonly providerId: string
   readonly displayName: string
   readonly capabilities: LlmModelCapabilities
+  /** Optional display name of the owning model source. */
+  readonly sourceDisplayName?: string
+  /** Optional effective wire protocol identifier used when requesting this model. */
+  readonly protocolId?: string
 }
 
 /**

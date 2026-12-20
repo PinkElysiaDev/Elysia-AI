@@ -3,21 +3,26 @@
  *
  * Uses a minimal structural seam so this L6 plugin has zero dependency on
  * `@elysia-ai/webui`. Guards shared RPC names with a `WeakMap` keyed by the
- * live `webui` host so multiple `reusable: true` instances coexist safely.
+ * live `webui` host with reference counting across hot reloads.
  */
 
-import type { Context, Disposable } from '@elysia-ai/kernel'
+import { type Context, type Disposable, ElysiaError, ErrorDomain } from '@elysia-ai/kernel'
 import {
+  type BundledPresetParts,
   buildProtocolHttpRequest,
   type CompiledProtocol,
   type CoreRequest,
+  combinePresetPackageRaw,
   encodeStringValue,
   NodeKind,
   PROTOCOL_CORE_VERSION,
   type ProtocolOperationSpec,
 } from '@elysia-ai/maheshvara'
+import { readAnthropicPackageParts } from '@elysia-ai/protocol-anthropic'
 import {
   applyWireOverridesToJson,
+  BUILTIN_PROTOCOL_IDS,
+  type BuiltinProtocolId,
   CUSTOM_PROTOCOL_PREFIX,
   mergeOperationTransportOverrides,
   normalizeUserOriginBaseUrl,
@@ -27,12 +32,16 @@ import {
   validateAndVerifyCustomPackage,
   type WireOverrideSpec,
 } from '@elysia-ai/protocol-custom'
+import { readGeminiPackageParts } from '@elysia-ai/protocol-gemini'
+import { readOpenAiChatPackageParts } from '@elysia-ai/protocol-openai'
+import { readOpenAiResponsesPackageParts } from '@elysia-ai/protocol-responses'
 import { z } from 'zod'
 import { resolveGenerationOperation } from './bridge.ts'
 import {
   buildModelPathParameters,
   CustomProtocolsRecordSchema,
   createProtocolRegistry,
+  DEFAULT_SOURCE_BASE_URL,
   HttpUrlSchema,
   ProtocolIdSchema,
   WireOverrideSchema,
@@ -43,21 +52,65 @@ const INTERNAL_SERVICE_EVENT = 'internal/service' as const
 const RPC_NAMESPACE = 'llmSource' as const
 const RPC_METHOD_PREVIEW_WIRE = 'previewWire' as const
 const RPC_METHOD_VERIFY_CUSTOM_PROTOCOL = 'verifyCustomProtocol' as const
+const RPC_METHOD_LIST_BUILTIN_PROTOCOLS = 'listBuiltinProtocols' as const
+const RPC_METHOD_GET_BUILTIN_PROTOCOL_PACKAGE = 'getBuiltinProtocolPackage' as const
 const RPC_ACCESS_OWNER = 'owner' as const
+const RPC_ACCESS_OBSERVER = 'observer' as const
 const MIN_NON_EMPTY_LENGTH = 1
+const HTTP_STATUS_BAD_REQUEST = 400
+const UNKNOWN_BUILTIN_PROTOCOL_ERROR_CODE = 'PLUGIN_LLM_UNKNOWN_BUILTIN_PROTOCOL' as const
 const DEFAULT_SAMPLE_PROMPT = 'Hello'
 const USER_ROLE = 'user'
 const REDACTED_SENTINEL = '[REDACTED]'
 const PREVIEW_PLACEHOLDER_CREDENTIAL = '__ELYSIA_PREVIEW_PLACEHOLDER__'
 const AUTH_LOCATION_HEADER = 'header'
 const AUTH_LOCATION_QUERY = 'query'
+const AUTH_LOCATION_NONE = 'none'
 const URL_TRAILING_SLASH = '/'
 const ROOT_ISSUE_PATH = '/'
 const JSON_INDENT_SPACES = 2
-const DIAGNOSTIC_VERBATIM_URL = '已启用末尾斜杠原样地址模式，不会追加协议路径'
-const DIAGNOSTIC_TRANSFORM_EXPR = '已应用 transformExpr DSL 变换'
-const SET_BODY_STRICT_LABEL = '严格契约'
+
+const DEFAULT_OPENAI_BASE_URL = DEFAULT_SOURCE_BASE_URL
+const DEFAULT_ANTHROPIC_BASE_URL = 'https://api.anthropic.com'
+const DEFAULT_GEMINI_BASE_URL = 'https://generativelanguage.googleapis.com'
+
+const DIAGNOSTIC_VERBATIM_URL = '地址以 / 结尾，按完整地址请求'
+const DIAGNOSTIC_TRANSFORM_EXPR = '已应用高级请求体变换'
+const SET_BODY_STRICT_LABEL = '仅协议定义字段'
 const SET_BODY_EXTENDED_LABEL = '允许扩展字段'
+
+interface BuiltinProtocolMetadata {
+  readonly protocolId: BuiltinProtocolId
+  readonly defaultBaseUrl: string
+  readonly readParts: () => BundledPresetParts
+}
+
+const BUILTIN_PROTOCOL_METADATA: readonly BuiltinProtocolMetadata[] = [
+  {
+    protocolId: BUILTIN_PROTOCOL_IDS.OPENAI_CHAT,
+    defaultBaseUrl: DEFAULT_OPENAI_BASE_URL,
+    readParts: readOpenAiChatPackageParts,
+  },
+  {
+    protocolId: BUILTIN_PROTOCOL_IDS.OPENAI_RESPONSES,
+    defaultBaseUrl: DEFAULT_OPENAI_BASE_URL,
+    readParts: readOpenAiResponsesPackageParts,
+  },
+  {
+    protocolId: BUILTIN_PROTOCOL_IDS.ANTHROPIC_MESSAGES,
+    defaultBaseUrl: DEFAULT_ANTHROPIC_BASE_URL,
+    readParts: readAnthropicPackageParts,
+  },
+  {
+    protocolId: BUILTIN_PROTOCOL_IDS.GOOGLE_GEMINI,
+    defaultBaseUrl: DEFAULT_GEMINI_BASE_URL,
+    readParts: readGeminiPackageParts,
+  },
+]
+
+const BUILTIN_PROTOCOL_BY_ID: ReadonlyMap<string, BuiltinProtocolMetadata> = new Map(
+  BUILTIN_PROTOCOL_METADATA.map((entry) => [entry.protocolId, entry]),
+)
 
 /** Structural subset of `ctx.webui` required for RPC registration. */
 export interface WebuiRpcHostLike {
@@ -85,6 +138,9 @@ export const PreviewWireInputSchema = z
   })
   .strict()
 
+/** Validated input payload for `llmSource/previewWire`. */
+export type PreviewWireInput = z.infer<typeof PreviewWireInputSchema>
+
 /** Output schema for `llmSource/previewWire`. */
 export const PreviewWireOutputSchema = z
   .object({
@@ -96,6 +152,9 @@ export const PreviewWireOutputSchema = z
   })
   .strict()
 
+/** Output payload returned by `llmSource/previewWire`. */
+export type PreviewWireOutput = z.infer<typeof PreviewWireOutputSchema>
+
 /** Input schema for `llmSource/verifyCustomProtocol`. */
 export const VerifyCustomProtocolInputSchema = z
   .object({
@@ -104,8 +163,11 @@ export const VerifyCustomProtocolInputSchema = z
   })
   .strict()
   .refine((input) => input.rawJson !== undefined || input.simpleSpec !== undefined, {
-    message: '必须提供 rawJson 或 simpleSpec',
+    message: '必须提供完整协议 JSON 或快速映射配置',
   })
+
+/** Validated input payload for `llmSource/verifyCustomProtocol`. */
+export type VerifyCustomProtocolInput = z.infer<typeof VerifyCustomProtocolInputSchema>
 
 /** Output schema for `llmSource/verifyCustomProtocol`. */
 export const VerifyCustomProtocolOutputSchema = z
@@ -128,6 +190,61 @@ export const VerifyCustomProtocolOutputSchema = z
     ),
   })
   .strict()
+
+/** Output payload returned by `llmSource/verifyCustomProtocol`. */
+export type VerifyCustomProtocolOutput = z.infer<typeof VerifyCustomProtocolOutputSchema>
+
+/** Input schema for `llmSource/listBuiltinProtocols`. */
+export const ListBuiltinProtocolsInputSchema = z.object({}).strict().prefault({})
+
+/** Input payload for `llmSource/listBuiltinProtocols`. */
+export type ListBuiltinProtocolsInput = z.infer<typeof ListBuiltinProtocolsInputSchema>
+
+/** Summary descriptor schema for a built-in protocol entry. */
+export const BuiltinProtocolSummarySchema = z
+  .object({
+    protocolId: z.string(),
+    displayName: z.string(),
+    family: z.string(),
+    defaultBaseUrl: z.string(),
+    generationPath: z.string(),
+    requiresApiKey: z.boolean(),
+  })
+  .strict()
+
+/** Summary descriptor for a single built-in protocol entry. */
+export type BuiltinProtocolSummary = z.infer<typeof BuiltinProtocolSummarySchema>
+
+/** Output schema for `llmSource/listBuiltinProtocols`. */
+export const ListBuiltinProtocolsOutputSchema = z
+  .object({
+    items: z.array(BuiltinProtocolSummarySchema),
+  })
+  .strict()
+
+/** Output payload returned by `llmSource/listBuiltinProtocols`. */
+export type ListBuiltinProtocolsOutput = z.infer<typeof ListBuiltinProtocolsOutputSchema>
+
+/** Input schema for `llmSource/getBuiltinProtocolPackage`. */
+export const GetBuiltinProtocolPackageInputSchema = z
+  .object({
+    protocolId: ProtocolIdSchema,
+  })
+  .strict()
+
+/** Validated input payload for `llmSource/getBuiltinProtocolPackage`. */
+export type GetBuiltinProtocolPackageInput = z.infer<typeof GetBuiltinProtocolPackageInputSchema>
+
+/** Output schema for `llmSource/getBuiltinProtocolPackage`. */
+export const GetBuiltinProtocolPackageOutputSchema = z
+  .object({
+    protocolId: z.string(),
+    packageJson: z.string(),
+  })
+  .strict()
+
+/** Output payload returned by `llmSource/getBuiltinProtocolPackage`. */
+export type GetBuiltinProtocolPackageOutput = z.infer<typeof GetBuiltinProtocolPackageOutputSchema>
 
 interface HostRegistrationState {
   refCount: number
@@ -175,7 +292,7 @@ function resolvePreviewOperation(
   }
   const operation = compiled.getOperation(explicitOperationName)
   if (!operation) {
-    throw new Error(`protocol "${protocolId}" has no "${explicitOperationName}" operation`)
+    throw new Error(`协议「${protocolId}」不包含操作「${explicitOperationName}」`)
   }
   return operation
 }
@@ -211,10 +328,10 @@ function collectPreviewDiagnostics(
   if (overrides.setBody && Object.keys(overrides.setBody).length > 0) {
     const modeLabel =
       overrides.allowUnmodeledWireFields === false ? SET_BODY_STRICT_LABEL : SET_BODY_EXTENDED_LABEL
-    diagnostics.push(`已应用 setBody 覆写（${modeLabel}）`)
+    diagnostics.push(`已应用请求体字段覆盖（${modeLabel}）`)
   }
   if (overrides.removeBody && overrides.removeBody.length > 0) {
-    diagnostics.push(`已移除 ${String(overrides.removeBody.length)} 个请求体字段`)
+    diagnostics.push(`已删除 ${String(overrides.removeBody.length)} 个请求体字段`)
   }
   if (overrides.transformExpr !== undefined) {
     diagnostics.push(DIAGNOSTIC_TRANSFORM_EXPR)
@@ -223,9 +340,9 @@ function collectPreviewDiagnostics(
 }
 
 function handlePreviewWire(
-  input: z.infer<typeof PreviewWireInputSchema>,
+  input: PreviewWireInput,
   fallbackRegistry: () => ProtocolRegistry,
-): z.infer<typeof PreviewWireOutputSchema> {
+): PreviewWireOutput {
   const hasInlineCustomProtocols =
     input.customProtocols !== undefined && Object.keys(input.customProtocols).length > 0
   const registry = hasInlineCustomProtocols
@@ -276,9 +393,7 @@ function handlePreviewWire(
   }
 }
 
-function handleVerifyCustomProtocol(
-  input: z.infer<typeof VerifyCustomProtocolInputSchema>,
-): z.infer<typeof VerifyCustomProtocolOutputSchema> {
+function handleVerifyCustomProtocol(input: VerifyCustomProtocolInput): VerifyCustomProtocolOutput {
   let rawJson: string
   try {
     rawJson =
@@ -302,16 +417,61 @@ function handleVerifyCustomProtocol(
   const identity = compiled?.getIdentity()
   return {
     isOk: result.isOk,
-    ...(compiled ? { protocolId: `${CUSTOM_PROTOCOL_PREFIX}${compiled.getSpec().id}` } : {}),
-    ...(compiled ? { displayName: compiled.getSpecName() } : {}),
+    ...(compiled
+      ? {
+          protocolId: `${CUSTOM_PROTOCOL_PREFIX}${compiled.getSpec().id}`,
+          displayName: compiled.getSpecName(),
+          hash: compiled.getHash(),
+        }
+      : {}),
     ...(identity ? { family: identity.family, wireVersion: identity.wireVersion } : {}),
-    ...(compiled ? { hash: compiled.getHash() } : {}),
     issues: result.issues.map((issue) => ({
       path: issue.path,
       reason: issue.reason,
       ...(issue.code ? { code: issue.code } : {}),
       ...(issue.severity ? { severity: issue.severity } : {}),
     })),
+  }
+}
+
+function handleListBuiltinProtocols(
+  getRegistry: () => ProtocolRegistry,
+): ListBuiltinProtocolsOutput {
+  const registry = getRegistry()
+  const items: BuiltinProtocolSummary[] = BUILTIN_PROTOCOL_METADATA.map((entry) => {
+    const compiled = registry.resolveProtocol(entry.protocolId)
+    const identity = compiled.getIdentity()
+    const { operation } = resolveGenerationOperation(compiled)
+    return {
+      protocolId: entry.protocolId,
+      displayName: compiled.getSpecName(),
+      family: identity.family,
+      defaultBaseUrl: entry.defaultBaseUrl,
+      generationPath: operation.path,
+      requiresApiKey: operation.auth.location !== AUTH_LOCATION_NONE,
+    }
+  })
+  return { items }
+}
+
+function handleGetBuiltinProtocolPackage(
+  input: GetBuiltinProtocolPackageInput,
+): GetBuiltinProtocolPackageOutput {
+  const metadata = BUILTIN_PROTOCOL_BY_ID.get(input.protocolId)
+  if (metadata === undefined) {
+    throw new ElysiaError({
+      code: UNKNOWN_BUILTIN_PROTOCOL_ERROR_CODE,
+      domain: ErrorDomain.AGENT,
+      message: `未知的内置协议「${input.protocolId}」`,
+      httpStatus: HTTP_STATUS_BAD_REQUEST,
+      retryable: false,
+      details: { protocolId: input.protocolId },
+    })
+  }
+  const { specRaw, mappingRaw } = metadata.readParts()
+  return {
+    protocolId: metadata.protocolId,
+    packageJson: combinePresetPackageRaw(specRaw, mappingRaw),
   }
 }
 
@@ -346,7 +506,7 @@ function bindHostRpcs(
     host.registerRpc({
       namespace: RPC_NAMESPACE,
       method: RPC_METHOD_PREVIEW_WIRE,
-      summary: '预览模型源最终出站 URL、脱敏请求头与覆写后的请求体 JSON',
+      summary: '预览模型源最终请求地址、脱敏请求头与请求体',
       access: RPC_ACCESS_OWNER,
       input: PreviewWireInputSchema,
       output: PreviewWireOutputSchema,
@@ -355,11 +515,29 @@ function bindHostRpcs(
     host.registerRpc({
       namespace: RPC_NAMESPACE,
       method: RPC_METHOD_VERIFY_CUSTOM_PROTOCOL,
-      summary: '离线编译并验证自定义 EAPI v5 ProtocolPackage 或简洁规范',
+      summary: '离线编译并校验自定义 API 协议配置',
       access: RPC_ACCESS_OWNER,
       input: VerifyCustomProtocolInputSchema,
       output: VerifyCustomProtocolOutputSchema,
       handler: (input) => handleVerifyCustomProtocol(input),
+    }),
+    host.registerRpc({
+      namespace: RPC_NAMESPACE,
+      method: RPC_METHOD_LIST_BUILTIN_PROTOCOLS,
+      summary: '列出所有内置大模型 API 协议及默认接入路径',
+      access: RPC_ACCESS_OBSERVER,
+      input: ListBuiltinProtocolsInputSchema,
+      output: ListBuiltinProtocolsOutputSchema,
+      handler: () => handleListBuiltinProtocols(getRegistry),
+    }),
+    host.registerRpc({
+      namespace: RPC_NAMESPACE,
+      method: RPC_METHOD_GET_BUILTIN_PROTOCOL_PACKAGE,
+      summary: '读取指定内置协议的完整配置包以便复制创建自定义协议',
+      access: RPC_ACCESS_OBSERVER,
+      input: GetBuiltinProtocolPackageInputSchema,
+      output: GetBuiltinProtocolPackageOutputSchema,
+      handler: (input) => handleGetBuiltinProtocolPackage(input),
     }),
   )
 
@@ -368,8 +546,7 @@ function bindHostRpcs(
 
 /**
  * Soft-probe `ctx.get('webui', true)` and subscribe to `internal/service` hot rebinds
- * so `llmSource/previewWire` and `llmSource/verifyCustomProtocol` remain available
- * regardless of plugin startup order or multiple reusable plugin instances.
+ * so `llmSource/*` control-plane RPCs remain available regardless of plugin startup order.
  */
 export function registerLlmSourceWebuiRpcs(
   ctx: Context,
