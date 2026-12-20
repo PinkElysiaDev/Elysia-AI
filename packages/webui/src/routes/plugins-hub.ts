@@ -129,6 +129,8 @@ const MODELS_OPERATION_KIND = 'models'
 const OPENAI_ORGANIZATION_HEADER = 'OpenAI-Organization'
 const OLLAMA_DEFAULT_PORT = '11434'
 const OLLAMA_SOURCE_ID = 'ollama'
+/** Loopback endpoints that are not Ollama get a readable id instead of the `127` host label. */
+const LOCAL_SOURCE_ID = 'local'
 const DEFAULT_SOURCE_SLUG = 'custom-source'
 const FALLBACK_PROVIDER_ID = 'default'
 const DEFAULT_TOOL_RISK_LEVEL = 'low'
@@ -162,6 +164,7 @@ const DEFAULT_DISPLAY_NAME_BY_SOURCE_ID: Readonly<Record<string, string>> = {
   openrouter: 'OpenRouter',
   siliconflow: 'SiliconFlow',
   ollama: 'Ollama',
+  [LOCAL_SOURCE_ID]: '本地模型服务',
 }
 const PROTOCOLS_REQUIRING_API_KEY: ReadonlySet<string> = new Set([
   BUILTIN_PROTOCOL_IDS.ANTHROPIC_MESSAGES,
@@ -1436,11 +1439,11 @@ function deriveQuickSetupSourceId(
   const hostname = parsedUrl.hostname.toLowerCase()
   const knownHostSourceId = DEFAULT_SOURCE_ID_BY_HOST[hostname]
   if (knownHostSourceId !== undefined) return knownHostSourceId
-  if (LOOPBACK_HOSTNAMES.has(hostname) && parsedUrl.port === OLLAMA_DEFAULT_PORT) {
-    return OLLAMA_SOURCE_ID
-  }
+  const isLoopbackHost = LOOPBACK_HOSTNAMES.has(hostname)
+  if (isLoopbackHost && parsedUrl.port === OLLAMA_DEFAULT_PORT) return OLLAMA_SOURCE_ID
   const protocolSourceId = DEFAULT_SOURCE_ID_BY_PROTOCOL[protocolId]
   if (protocolSourceId !== undefined) return protocolSourceId
+  if (isLoopbackHost) return LOCAL_SOURCE_ID
   const strippedHost = hostname.replace(HOST_PREFIX_STRIP_PATTERN, '')
   const primaryLabel = strippedHost.split('.')[0] ?? ''
   return sanitizeSourceIdSlug(primaryLabel) || DEFAULT_SOURCE_SLUG
