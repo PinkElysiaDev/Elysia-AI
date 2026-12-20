@@ -7,6 +7,7 @@ import type {
 } from '@elysia-ai/webui/contracts'
 import type { LunarTone } from '../../components/ui/index.ts'
 import {
+  PLUGIN_PACKAGE_LLM,
   PLUGIN_PACKAGE_MCP,
   PLUGIN_PACKAGE_MEMORY,
   PLUGIN_PACKAGE_RUNTIME,
@@ -15,6 +16,9 @@ import {
   TAB_CONFIG,
   TAB_FILTERS,
   TAB_INSPECTOR,
+  TAB_LLM_MODELS,
+  TAB_LLM_PROTOCOLS,
+  TAB_LLM_SOURCES,
   TAB_MEMORY,
   TAB_PERMISSIONS,
   TAB_SCOPE,
@@ -211,6 +215,16 @@ export function buildWorkbenchTabs(
         { id: TAB_CONFIG, label: CONFIG_TAB_LABEL },
         { id: TAB_MEMORY, label: '记忆浏览器' },
         ...optionalScopeTabs,
+      ],
+    }
+  }
+  if (detail.packageName === PLUGIN_PACKAGE_LLM) {
+    return {
+      defaultTabId,
+      tabs: [
+        { id: TAB_LLM_MODELS, label: '可用模型' },
+        { id: TAB_LLM_SOURCES, label: '模型源' },
+        { id: TAB_LLM_PROTOCOLS, label: '协议设计器' },
       ],
     }
   }

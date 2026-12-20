@@ -13,7 +13,7 @@ import { STUDIO_TOOLTIP_DELAY_MS } from '../components/StudioShell.tsx'
 import type { SchemaFormNotifyFn } from '../components/schema-form/index.ts'
 import { StudioTabStrip, useStudioToast } from '../components/ui/index.ts'
 import { TAB_PANE_VARIANTS } from '../lib/motion.ts'
-import { resolveDefaultTabId } from '../lib/plugin-workbench-tabs.ts'
+import { resolveDefaultTabId, TAB_LLM_SOURCES } from '../lib/plugin-workbench-tabs.ts'
 import { isPluginIdMatchingPackage } from '../lib/router.ts'
 import {
   type ControlPlaneRpcClient,
@@ -149,6 +149,7 @@ export function PluginWorkbenchPage(props: PluginWorkbenchPageProps): JSX.Elemen
   const [isConfirmDeleteOpen, setIsConfirmDeleteOpen] = useState(false)
   const [isConfirmUninstallOpen, setIsConfirmUninstallOpen] = useState(false)
   const [previewResult, setPreviewResult] = useState<PreviewImpactState | null>(null)
+  const [shouldAutoOpenLlmSourceForm, setShouldAutoOpenLlmSourceForm] = useState(false)
 
   const [prevPluginOrEntryId, setPrevPluginOrEntryId] = useState(props.pluginOrEntryId)
   if (prevPluginOrEntryId !== props.pluginOrEntryId) {
@@ -158,6 +159,7 @@ export function PluginWorkbenchPage(props: PluginWorkbenchPageProps): JSX.Elemen
     setInstanceActionMode(null)
     setIsJsonSourceOpen(false)
     setIsSchemaFallback(false)
+    setShouldAutoOpenLlmSourceForm(false)
   }
 
   const isEntryControlled = props.onSelectEntry !== undefined
@@ -437,7 +439,13 @@ export function PluginWorkbenchPage(props: PluginWorkbenchPageProps): JSX.Elemen
                 rpcClient={rpcClient}
                 isReadOnly={isReadOnly}
                 theme={theme}
+                shouldAutoOpenLlmSourceForm={shouldAutoOpenLlmSourceForm}
                 onSelectTab={selectTab}
+                onRequestAddLlmSource={() => {
+                  setShouldAutoOpenLlmSourceForm(true)
+                  selectTab(TAB_LLM_SOURCES)
+                }}
+                onConsumedAutoOpenLlmSource={() => setShouldAutoOpenLlmSourceForm(false)}
                 onFilterSaved={invalidatePluginQueries}
                 onOpenRoute={props.onOpenRoute}
                 onInspect={props.onInspect}

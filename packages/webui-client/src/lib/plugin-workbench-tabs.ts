@@ -1,4 +1,12 @@
-import { Brain, Filter, Network, ShieldCheck, SlidersHorizontal } from 'lucide-react'
+import {
+  Brain,
+  FileCode2,
+  Filter,
+  Network,
+  Server,
+  ShieldCheck,
+  SlidersHorizontal,
+} from 'lucide-react'
 import type { ComponentType } from 'react'
 
 /** Canonical package name of the core runtime & message-bus plugin. */
@@ -9,6 +17,9 @@ export const PLUGIN_PACKAGE_MEMORY = '@elysia-ai/plugin-memory'
 
 /** Canonical package name of the MCP bridge plugin. */
 export const PLUGIN_PACKAGE_MCP = '@elysia-ai/plugin-mcp'
+
+/** Canonical package name of the unified LLM protocol gateway plugin. */
+export const PLUGIN_PACKAGE_LLM = '@elysia-ai/plugin-llm'
 
 /** Default workbench tab ID for standard configuration views. */
 export const TAB_CONFIG = 'config'
@@ -31,6 +42,15 @@ export const TAB_INSPECTOR = 'inspector'
 /** Workbench tab ID for the long-term memory browser (`plugin-memory`). */
 export const TAB_MEMORY = 'memory'
 
+/** Workbench tab ID for the available models overview (`plugin-llm`). */
+export const TAB_LLM_MODELS = 'models'
+
+/** Workbench tab ID for the model sources manager (`plugin-llm`). */
+export const TAB_LLM_SOURCES = 'sources'
+
+/** Workbench tab ID for the custom protocol designer (`plugin-llm`). */
+export const TAB_LLM_PROTOCOLS = 'protocols'
+
 /** Sidebar child shortcut targeting a dedicated sub-tab inside a plugin workbench. */
 export interface SubShortcutDefinition {
   /** Stable unique identifier used as React list key. */
@@ -49,6 +69,7 @@ export interface SubShortcutDefinition {
 
 const DEFAULT_TAB_BY_PACKAGE: Readonly<Record<string, string>> = {
   [PLUGIN_PACKAGE_MCP]: TAB_INSPECTOR,
+  [PLUGIN_PACKAGE_LLM]: TAB_LLM_MODELS,
 }
 
 /**
@@ -102,13 +123,29 @@ export const PLUGIN_SUB_SHORTCUTS: Readonly<Record<string, readonly SubShortcutD
       tab: TAB_CONFIG,
     },
   ],
+  [PLUGIN_PACKAGE_LLM]: [
+    {
+      id: 'llm-sources',
+      label: '模型源',
+      icon: Server,
+      packageName: PLUGIN_PACKAGE_LLM,
+      tab: TAB_LLM_SOURCES,
+    },
+    {
+      id: 'llm-protocols',
+      label: '协议设计器',
+      icon: FileCode2,
+      packageName: PLUGIN_PACKAGE_LLM,
+      tab: TAB_LLM_PROTOCOLS,
+    },
+  ],
 }
 
 /**
  * Resolve the default workbench tab ID for a plugin when no `?tab=` query parameter is set.
  *
  * @param packageName - Canonical plugin package name.
- * @returns Default tab identifier (`'inspector'` for `@elysia-ai/plugin-mcp`, otherwise `'config'`).
+ * @returns Default tab identifier (`'inspector'` for `@elysia-ai/plugin-mcp`, `'models'` for `@elysia-ai/plugin-llm`, otherwise `'config'`).
  */
 export function resolveDefaultTabId(packageName: string): string {
   return DEFAULT_TAB_BY_PACKAGE[packageName] ?? TAB_CONFIG

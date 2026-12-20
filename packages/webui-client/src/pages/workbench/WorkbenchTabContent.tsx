@@ -12,6 +12,9 @@ import {
   TAB_CONFIG,
   TAB_FILTERS,
   TAB_INSPECTOR,
+  TAB_LLM_MODELS,
+  TAB_LLM_PROTOCOLS,
+  TAB_LLM_SOURCES,
   TAB_MEMORY,
   TAB_PERMISSIONS,
   TAB_SCOPE,
@@ -19,6 +22,11 @@ import {
 import type { ControlPlaneRpcClient } from '../../lib/rpc-client.ts'
 import { ChannelsPage } from '../ChannelsPage.tsx'
 import { FiltersPage } from '../FiltersPage.tsx'
+import {
+  LlmModelsOverviewPane,
+  LlmProtocolDesignerPane,
+  LlmSourcesManagerPane,
+} from '../llm/index.ts'
 import { MemoryPage } from '../MemoryPage.tsx'
 import { PermissionsPage } from '../PermissionsPage.tsx'
 import type { WorkbenchTabDescriptor } from './helpers.ts'
@@ -70,12 +78,40 @@ export function WorkbenchTabContent(props: {
   readonly rpcClient: ControlPlaneRpcClient
   readonly isReadOnly: boolean
   readonly theme: 'light' | 'dark'
+  readonly shouldAutoOpenLlmSourceForm?: boolean
   readonly onSelectTab: (tabId: string) => void
+  readonly onRequestAddLlmSource?: () => void
+  readonly onConsumedAutoOpenLlmSource?: () => void
   readonly onFilterSaved: () => void
   readonly onOpenRoute?: (route: string) => void
   readonly onInspect?: (title: string, payload: unknown) => void
   readonly renderConfigSection: () => JSX.Element
 }): JSX.Element {
+  if (props.activeTabId === TAB_LLM_MODELS) {
+    return (
+      <LlmModelsOverviewPane
+        rpcClient={props.rpcClient}
+        isReadOnly={props.isReadOnly}
+        onNavigateSources={() => props.onSelectTab(TAB_LLM_SOURCES)}
+        onRequestAddSource={
+          props.onRequestAddLlmSource ?? (() => props.onSelectTab(TAB_LLM_SOURCES))
+        }
+      />
+    )
+  }
+  if (props.activeTabId === TAB_LLM_SOURCES) {
+    return (
+      <LlmSourcesManagerPane
+        rpcClient={props.rpcClient}
+        isReadOnly={props.isReadOnly}
+        shouldAutoOpenNewForm={props.shouldAutoOpenLlmSourceForm}
+        onConsumedAutoOpen={props.onConsumedAutoOpenLlmSource}
+      />
+    )
+  }
+  if (props.activeTabId === TAB_LLM_PROTOCOLS) {
+    return <LlmProtocolDesignerPane rpcClient={props.rpcClient} isReadOnly={props.isReadOnly} />
+  }
   const compositeView = renderStandaloneCompositeTab({
     tabId: props.activeTabId,
     rpcClient: props.rpcClient,

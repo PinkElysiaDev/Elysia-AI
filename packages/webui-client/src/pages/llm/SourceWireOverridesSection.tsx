@@ -1,0 +1,379 @@
+/**
+ * Collapsible advanced request overrides and HTTP preview section inside {@link LlmSourceFormModal}.
+ */
+
+import { useMutation } from '@tanstack/react-query'
+import { ChevronDown, Eye, Plus, Trash2 } from 'lucide-react'
+import { type JSX, useState } from 'react'
+import { StudioButton, StudioCollapse } from '../../components/ui/index.ts'
+import { DEFAULT_PREVIEW_MODEL_ID } from '../../lib/llm-endpoint-preview.ts'
+import type { ControlPlaneRpcClient } from '../../lib/rpc-client.ts'
+import {
+  callPreviewWire,
+  formatLlmErrorMessage,
+  summarizeWireOverrides,
+  type WireOverrideConfig,
+} from './llm-rpc.ts'
+import { WirePreviewPanel } from './WirePreviewPanel.tsx'
+
+const PREVIEW_ERROR_FALLBACK = '请检查接口地址与协议'
+
+export interface KeyValueDraftRow {
+  readonly key: string
+  readonly value: string
+}
+
+export interface WireOverridesDraft {
+  readonly headers: readonly KeyValueDraftRow[]
+  readonly query: readonly KeyValueDraftRow[]
+  readonly setBody: readonly KeyValueDraftRow[]
+  readonly removeBody: readonly string[]
+  readonly allowUnmodeledWireFields: boolean
+}
+
+function recordToDraftRows(
+  record: Readonly<Record<string, unknown>> | undefined,
+): KeyValueDraftRow[] {
+  if (!record) return []
+  return Object.entries(record).map(([key, value]) => ({
+    key,
+    value: typeof value === 'string' ? value : JSON.stringify(value),
+  }))
+}
+
+function parseJsonOrString(raw: string): unknown {
+  const trimmed = raw.trim()
+  if (trimmed.length === 0) return ''
+  try {
+    return JSON.parse(trimmed)
+  } catch {
+    return raw
+  }
+}
+
+/**
+ * Convert persisted {@link WireOverrideConfig} into editable form rows.
+ */
+export function toWireOverridesDraft(
+  overrides: WireOverrideConfig | undefined,
+): WireOverridesDraft {
+  return {
+    headers: recordToDraftRows(overrides?.headers),
+    query: recordToDraftRows(overrides?.query),
+    setBody: recordToDraftRows(overrides?.setBody),
+    removeBody: overrides?.removeBody ? [...overrides.removeBody] : [],
+    allowUnmodeledWireFields: overrides?.allowUnmodeledWireFields ?? true,
+  }
+}
+
+function draftRowsToRecord<TValue>(
+  rows: readonly KeyValueDraftRow[],
+  mapValue: (rawValue: string) => TValue,
+): Record<string, TValue> {
+  const result: Record<string, TValue> = {}
+  for (const row of rows) {
+    const trimmedKey = row.key.trim()
+    if (trimmedKey.length > 0) result[trimmedKey] = mapValue(row.value)
+  }
+  return result
+}
+
+/**
+ * Convert editable {@link WireOverridesDraft} back to {@link WireOverrideConfig},
+ * returning `undefined` when no overrides are configured.
+ */
+export function buildWireOverridesFromDraft(
+  draft: WireOverridesDraft,
+  preservedTransformExpr?: unknown,
+): WireOverrideConfig | undefined {
+  const headers = draftRowsToRecord(draft.headers, (value) => value)
+  const query = draftRowsToRecord(draft.query, (value) => value)
+  const setBody = draftRowsToRecord(draft.setBody, parseJsonOrString)
+  const removeBody = draft.removeBody.map((item) => item.trim()).filter((item) => item.length > 0)
+  const hasHeaders = Object.keys(headers).length > 0
+  const hasQuery = Object.keys(query).length > 0
+  const hasSetBody = Object.keys(setBody).length > 0
+  const hasRemoveBody = removeBody.length > 0
+  const isDisallowingUnmodeled = !draft.allowUnmodeledWireFields
+  const hasTransformExpr = preservedTransformExpr !== undefined
+  if (
+    !hasHeaders &&
+    !hasQuery &&
+    !hasSetBody &&
+    !hasRemoveBody &&
+    !isDisallowingUnmodeled &&
+    !hasTransformExpr
+  ) {
+    return undefined
+  }
+
+  return {
+    ...(hasHeaders ? { headers } : {}),
+    ...(hasQuery ? { query } : {}),
+    ...(hasSetBody ? { setBody } : {}),
+    ...(hasRemoveBody ? { removeBody } : {}),
+    ...(isDisallowingUnmodeled ? { allowUnmodeledWireFields: false } : {}),
+    ...(hasTransformExpr ? { transformExpr: preservedTransformExpr } : {}),
+  }
+}
+
+function KeyValueListEditor(props: {
+  readonly title: string
+  readonly addLabel: string
+  readonly keyPlaceholder: string
+  readonly valuePlaceholder: string
+  readonly rows: readonly KeyValueDraftRow[]
+  readonly isReadOnly: boolean
+  readonly onChange: (next: KeyValueDraftRow[]) => void
+}): JSX.Element {
+  const updateRow = (index: number, patch: Partial<KeyValueDraftRow>): void => {
+    props.onChange(props.rows.map((row, idx) => (idx === index ? { ...row, ...patch } : row)))
+  }
+  const removeRow = (index: number): void => {
+    props.onChange(props.rows.filter((_, idx) => idx !== index))
+  }
+  return (
+    <div className="space-y-2">
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-xs font-medium text-[var(--studio-ink-secondary)]">
+          {props.title}
+        </span>
+        {!props.isReadOnly && (
+          <StudioButton
+            variant="ghost"
+            size="xs"
+            icon={Plus}
+            onClick={() => props.onChange([...props.rows, { key: '', value: '' }])}
+          >
+            {props.addLabel}
+          </StudioButton>
+        )}
+      </div>
+      {props.rows.map((row, index) => (
+        <div key={String(index)} className="flex items-center gap-2">
+          <input
+            type="text"
+            aria-label={`${props.title} 键 ${String(index + 1)}`}
+            disabled={props.isReadOnly}
+            value={row.key}
+            onChange={(event) => updateRow(index, { key: event.target.value })}
+            placeholder={props.keyPlaceholder}
+            className="studio-input studio-mono w-44"
+          />
+          <input
+            type="text"
+            aria-label={`${props.title} 值 ${String(index + 1)}`}
+            disabled={props.isReadOnly}
+            value={row.value}
+            onChange={(event) => updateRow(index, { value: event.target.value })}
+            placeholder={props.valuePlaceholder}
+            className="studio-input studio-mono flex-1"
+          />
+          {!props.isReadOnly && (
+            <StudioButton
+              variant="danger-ghost"
+              size="sm"
+              isIconOnly
+              icon={Trash2}
+              aria-label={`删除 ${props.title} ${String(index + 1)}`}
+              onClick={() => removeRow(index)}
+            />
+          )}
+        </div>
+      ))}
+    </div>
+  )
+}
+
+function RemoveBodyPathList(props: {
+  readonly paths: readonly string[]
+  readonly isReadOnly: boolean
+  readonly onChange: (next: string[]) => void
+}): JSX.Element {
+  return (
+    <div className="space-y-2">
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-xs font-medium text-[var(--studio-ink-secondary)]">
+          删除请求体字段
+        </span>
+        {!props.isReadOnly && (
+          <StudioButton
+            variant="ghost"
+            size="xs"
+            icon={Plus}
+            onClick={() => props.onChange([...props.paths, ''])}
+          >
+            添加路径
+          </StudioButton>
+        )}
+      </div>
+      {props.paths.map((path, index) => (
+        <div key={String(index)} className="flex items-center gap-2">
+          <input
+            type="text"
+            aria-label={`删除请求体字段 ${String(index + 1)}`}
+            disabled={props.isReadOnly}
+            value={path}
+            onChange={(event) =>
+              props.onChange(
+                props.paths.map((item, idx) => (idx === index ? event.target.value : item)),
+              )
+            }
+            placeholder="/max_tokens"
+            className="studio-input studio-mono flex-1"
+          />
+          {!props.isReadOnly && (
+            <StudioButton
+              variant="danger-ghost"
+              size="sm"
+              isIconOnly
+              icon={Trash2}
+              aria-label={`删除字段路径 ${String(index + 1)}`}
+              onClick={() => props.onChange(props.paths.filter((_, idx) => idx !== index))}
+            />
+          )}
+        </div>
+      ))}
+    </div>
+  )
+}
+
+/** Props accepted by {@link SourceWireOverridesSection}. */
+export interface SourceWireOverridesSectionProps {
+  readonly rpcClient: ControlPlaneRpcClient
+  readonly draft: WireOverridesDraft
+  readonly preservedTransformExpr?: unknown
+  readonly protocolId: string
+  readonly effectiveBaseUrl: string
+  readonly sampleModelId: string
+  readonly customProtocols: Readonly<Record<string, Readonly<Record<string, unknown>>>>
+  readonly isReadOnly: boolean
+  readonly onChange: (next: WireOverridesDraft) => void
+}
+
+/**
+ * Collapsible advanced HTTP request customization editor + live `llmSource/previewWire` panel.
+ */
+export function SourceWireOverridesSection(props: SourceWireOverridesSectionProps): JSX.Element {
+  const [isOpen, setIsOpen] = useState(false)
+  const compiledOverrides = buildWireOverridesFromDraft(props.draft, props.preservedTransformExpr)
+  const overrideCount = summarizeWireOverrides(compiledOverrides).total
+
+  const previewMutation = useMutation({
+    mutationFn: () =>
+      callPreviewWire(props.rpcClient, {
+        protocolId: props.protocolId,
+        baseUrl: props.effectiveBaseUrl.trim(),
+        model: props.sampleModelId.trim() || DEFAULT_PREVIEW_MODEL_ID,
+        wireOverrides: compiledOverrides,
+        customProtocols: props.customProtocols,
+      }),
+  })
+
+  const canPreview = props.effectiveBaseUrl.trim().length > 0 && !previewMutation.isPending
+
+  return (
+    <section className="pt-4 studio-hairline-t space-y-3">
+      <button
+        type="button"
+        aria-expanded={isOpen}
+        onClick={() => setIsOpen((prev) => !prev)}
+        className="w-full flex items-center justify-between gap-2 py-1 text-left cursor-pointer group"
+      >
+        <div className="flex items-center gap-2">
+          <ChevronDown
+            className={`w-3.5 h-3.5 text-[var(--studio-ink-muted)] transition-transform ${
+              isOpen ? 'rotate-180' : ''
+            }`}
+          />
+          <span className="studio-overline group-hover:text-[var(--studio-ink-secondary)]">
+            高级请求调整
+          </span>
+          {overrideCount > 0 && (
+            <span className="px-1.5 py-0.5 rounded-[var(--studio-radius-xs)] bg-[var(--studio-surface-subtle)] border border-[var(--studio-hairline)] text-[10px] tabular-nums text-[var(--studio-ink-secondary)]">
+              {overrideCount} 项
+            </span>
+          )}
+        </div>
+      </button>
+
+      <StudioCollapse isOpen={isOpen}>
+        <div className="space-y-4 pt-2">
+          <KeyValueListEditor
+            title="附加请求头"
+            addLabel="添加请求头"
+            keyPlaceholder="X-Custom-Header"
+            valuePlaceholder="value"
+            rows={props.draft.headers}
+            isReadOnly={props.isReadOnly}
+            onChange={(headers) => props.onChange({ ...props.draft, headers })}
+          />
+
+          <KeyValueListEditor
+            title="附加查询参数"
+            addLabel="添加参数"
+            keyPlaceholder="api-version"
+            valuePlaceholder="2025-01-01"
+            rows={props.draft.query}
+            isReadOnly={props.isReadOnly}
+            onChange={(query) => props.onChange({ ...props.draft, query })}
+          />
+
+          <KeyValueListEditor
+            title="覆盖请求体字段"
+            addLabel="添加覆盖"
+            keyPlaceholder="/temperature"
+            valuePlaceholder="0.7"
+            rows={props.draft.setBody}
+            isReadOnly={props.isReadOnly}
+            onChange={(setBody) => props.onChange({ ...props.draft, setBody })}
+          />
+
+          <RemoveBodyPathList
+            paths={props.draft.removeBody}
+            isReadOnly={props.isReadOnly}
+            onChange={(removeBody) => props.onChange({ ...props.draft, removeBody })}
+          />
+
+          <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+            <label className="inline-flex items-center gap-2 text-xs text-[var(--studio-ink-secondary)] cursor-pointer">
+              <input
+                type="checkbox"
+                disabled={props.isReadOnly}
+                checked={props.draft.allowUnmodeledWireFields}
+                onChange={(event) =>
+                  props.onChange({
+                    ...props.draft,
+                    allowUnmodeledWireFields: event.target.checked,
+                  })
+                }
+              />
+              允许发送协议未定义的字段
+            </label>
+
+            <StudioButton
+              variant="secondary"
+              size="sm"
+              icon={Eye}
+              isLoading={previewMutation.isPending}
+              disabled={!canPreview}
+              onClick={() => previewMutation.mutate()}
+            >
+              预览请求
+            </StudioButton>
+          </div>
+
+          {previewMutation.isError && (
+            <p role="alert" className="text-xs text-[var(--studio-danger)]">
+              预览失败：{formatLlmErrorMessage(previewMutation.error, PREVIEW_ERROR_FALLBACK)}
+            </p>
+          )}
+
+          {previewMutation.data !== undefined && (
+            <WirePreviewPanel preview={previewMutation.data} />
+          )}
+        </div>
+      </StudioCollapse>
+    </section>
+  )
+}

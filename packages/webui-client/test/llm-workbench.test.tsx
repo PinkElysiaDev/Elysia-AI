@@ -1,0 +1,469 @@
+// @vitest-environment jsdom
+
+import type {
+  BuiltinRpcContractMap,
+  BuiltinRpcKey,
+  ControlPlaneLlmModelItem,
+  ControlPlanePluginManifest,
+  PluginsGetDetailOutput,
+  PluginsUpdateEntryInput,
+  SecretsSetKeyInput,
+} from '@elysia-ai/webui/contracts'
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
+import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { StudioToaster } from '../src/components/ui/index.ts'
+import {
+  PLUGIN_PACKAGE_LLM,
+  resolveDefaultTabId,
+  TAB_LLM_MODELS,
+} from '../src/lib/plugin-workbench-tabs.ts'
+import type { ControlPlaneRpcClient } from '../src/lib/rpc-client.ts'
+import { useStudioStore } from '../src/lib/store.ts'
+import { LlmModelsOverviewPane } from '../src/pages/llm/LlmModelsOverviewPane.tsx'
+import { LlmProtocolDesignerPane } from '../src/pages/llm/LlmProtocolDesignerPane.tsx'
+import { LlmSourcesManagerPane } from '../src/pages/llm/LlmSourcesManagerPane.tsx'
+import { PluginWorkbenchPage } from '../src/pages/PluginWorkbenchPage.tsx'
+
+const FIXED_TIMESTAMP_MS = 1_760_000_000_000
+
+const LLM_MANIFEST: ControlPlanePluginManifest = {
+  manifestVersion: 1,
+  name: PLUGIN_PACKAGE_LLM,
+  version: '0.1.0',
+  kind: 'provider',
+  category: 'llm',
+  displayName: '大模型协议接入',
+  description: '统一管理多协议大模型渠道、可用模型与自定义 API 协议',
+  bootStage: 'business',
+  protected: false,
+  reusable: false,
+  ownedTables: [],
+  services: { provide: [], inject: ['llm', 'config'], optional: ['webui'] },
+  ui: { mode: 'schema', sandbox: 'inline-esm' },
+}
+
+const TEST_OWNER_PRINCIPAL = {
+  id: 'u-owner',
+  username: 'owner',
+  role: 'owner',
+  authMode: 'cookie',
+} as const
+
+function createTestQueryClient(): QueryClient {
+  return new QueryClient({
+    defaultOptions: {
+      queries: { retry: false, gcTime: 0 },
+      mutations: { retry: false },
+    },
+  })
+}
+
+function createLlmRpcHarness(options?: {
+  readonly initialConfig?: Record<string, unknown>
+  readonly initialModels?: readonly ControlPlaneLlmModelItem[]
+  readonly defaultModel?: string
+}) {
+  let gatewayConfig: Record<string, unknown> = options?.initialConfig ?? {
+    sources: [
+      {
+        sourceId: 'openai-main',
+        displayName: 'OpenAI 官方',
+        enabled: true,
+        baseUrl: 'https://api.openai.com',
+        protocols: [{ protocolId: 'openai-chat-completions', enabled: true }],
+        apiKey: { masked: true, source: 'secret', ref: 'llm_openai-main_api_key', value: '***' },
+        models: ['gpt-4.1'],
+      },
+    ],
+    customProtocols: {},
+  }
+  let rev = 1
+  let defaultModel = options?.defaultModel ?? 'openai-main/gpt-4.1'
+  const models: readonly ControlPlaneLlmModelItem[] = options?.initialModels ?? [
+    {
+      id: 'openai-main/gpt-4.1',
+      providerId: 'openai-main',
+      modelName: 'gpt-4.1',
+      displayName: 'GPT-4.1',
+      sourceDisplayName: 'OpenAI 官方',
+      protocolId: 'openai-chat-completions',
+      supportsTools: true,
+      supportsVision: true,
+      supportsReasoning: false,
+    },
+    {
+      id: 'anthropic-main/claude-sonnet-4-5',
+      providerId: 'anthropic-main',
+      modelName: 'claude-sonnet-4-5',
+      displayName: 'Claude Sonnet 4.5',
+      sourceDisplayName: 'Anthropic 官方',
+      protocolId: 'anthropic-messages',
+      supportsTools: true,
+      supportsVision: true,
+      supportsReasoning: true,
+    },
+  ]
+
+  const updateEntryCalls: PluginsUpdateEntryInput[] = []
+  const setKeyCalls: SecretsSetKeyInput[] = []
+  const setDefaultCalls: string[] = []
+  const verifyCalls: Record<string, unknown>[] = []
+
+  const rpcClient: ControlPlaneRpcClient = {
+    async call<TKey extends BuiltinRpcKey>(
+      rpcKey: TKey,
+      input: BuiltinRpcContractMap[TKey]['input'],
+    ): Promise<BuiltinRpcContractMap[TKey]['output']> {
+      if (rpcKey === 'plugins/getDetail') {
+        const detail: PluginsGetDetailOutput = {
+          rev,
+          packageName: PLUGIN_PACKAGE_LLM,
+          version: '0.1.0',
+          description: LLM_MANIFEST.description,
+          isInstalled: true,
+          isOfficial: true,
+          isProtected: false,
+          manifest: LLM_MANIFEST,
+          entries: [
+            {
+              id: 'llm',
+              plugin: PLUGIN_PACKAGE_LLM,
+              enabled: true,
+              required: false,
+              config: gatewayConfig,
+              status: 'active',
+              epoch: 1,
+              reloadCount: 0,
+              updatedAt: FIXED_TIMESTAMP_MS,
+            },
+          ],
+          selectedEntryId: 'llm',
+          projectedSchema: null,
+        }
+        return detail as BuiltinRpcContractMap[typeof rpcKey]['output']
+      }
+      if (rpcKey === 'plugins/updateEntry') {
+        const request = input as PluginsUpdateEntryInput
+        updateEntryCalls.push(request)
+        if (request.patch.config) {
+          gatewayConfig = request.patch.config as Record<string, unknown>
+        }
+        rev += 1
+        return {
+          rev,
+          snapshotHash: `hash-${String(rev)}`,
+          level: 'L1',
+          restartRequired: false,
+          changedPointers: ['/entries/0/config'],
+          affectedEntryIds: [request.entryId],
+          redactedPatch: [],
+          reconciledAt: FIXED_TIMESTAMP_MS,
+        } as BuiltinRpcContractMap[typeof rpcKey]['output']
+      }
+      if (rpcKey === 'secrets/setKey') {
+        const request = input as SecretsSetKeyInput
+        setKeyCalls.push(request)
+        return { ok: true, key: request.key } as BuiltinRpcContractMap[typeof rpcKey]['output']
+      }
+      if (rpcKey === 'llm/listModels') {
+        return {
+          defaultModel,
+          items: models,
+        } as BuiltinRpcContractMap[typeof rpcKey]['output']
+      }
+      if (rpcKey === 'llm/setDefaultModel') {
+        const request = input as BuiltinRpcContractMap['llm/setDefaultModel']['input']
+        defaultModel = request.modelId
+        setDefaultCalls.push(request.modelId)
+        rev += 1
+        return { defaultModel, rev } as BuiltinRpcContractMap[typeof rpcKey]['output']
+      }
+      if (rpcKey === 'llm/discoverModels') {
+        return {
+          endpoint: 'https://api.example.com/v1/models',
+          items: [{ id: 'deepseek-chat', displayName: 'deepseek-chat' }],
+        } as BuiltinRpcContractMap[typeof rpcKey]['output']
+      }
+      return {
+        items: [],
+        nextCursor: null,
+      } as unknown as BuiltinRpcContractMap[typeof rpcKey]['output']
+    },
+    async callRaw(rpcKey: string, input: Readonly<Record<string, unknown>>): Promise<unknown> {
+      if (rpcKey === 'llmSource/listBuiltinProtocols') {
+        return {
+          items: [
+            {
+              protocolId: 'openai-chat-completions',
+              displayName: 'OpenAI Chat',
+              family: 'openai_chat',
+              defaultBaseUrl: 'https://api.openai.com',
+              generationPath: '/v1/chat/completions',
+              requiresApiKey: true,
+            },
+            {
+              protocolId: 'anthropic-messages',
+              displayName: 'Anthropic Messages',
+              family: 'anthropic',
+              defaultBaseUrl: 'https://api.anthropic.com',
+              generationPath: '/v1/messages',
+              requiresApiKey: true,
+            },
+          ],
+        }
+      }
+      if (rpcKey === 'llmSource/getBuiltinProtocolPackage') {
+        return {
+          protocolId: input.protocolId,
+          packageJson: JSON.stringify({
+            schemaVersion: 5,
+            spec: {
+              id: 'openai-chat-completions',
+              name: 'OpenAI Chat',
+              version: '1.0.0',
+              family: 'openai_chat',
+              wireVersion: 'v1',
+              documents: {},
+              operations: {},
+            },
+            mapping: {
+              coreVersion: 2,
+              dslVersion: 3,
+              native: { preserve: false },
+              capabilities: {},
+              directions: {},
+              operations: {},
+              samples: [],
+            },
+          }),
+        }
+      }
+      if (rpcKey === 'llmSource/verifyCustomProtocol') {
+        verifyCalls.push(input)
+        return {
+          isOk: true,
+          protocolId: 'custom:openai-chat-completions-copy',
+          displayName: 'OpenAI Chat 副本',
+          hash: 'abcdef1234567890',
+          issues: [],
+        }
+      }
+      if (rpcKey === 'llmSource/previewWire') {
+        return {
+          resolvedUrl: 'https://api.example.com/v1/chat/completions',
+          method: 'POST',
+          headers: { Authorization: 'Bearer [REDACTED]' },
+          wireBodyJson: '{\n  "model": "gpt-4.1"\n}',
+          diagnostics: [],
+        }
+      }
+      return {}
+    },
+    getAuthStatus: async () => ({
+      authMode: 'both' as const,
+      isBootstrapPending: false,
+      isAuthenticated: true,
+      principal: TEST_OWNER_PRINCIPAL,
+    }),
+    login: async () => ({ principal: TEST_OWNER_PRINCIPAL }),
+    logout: async () => undefined,
+    getManifest: async () => ({
+      apiVersion: 1,
+      serverEpoch: 'epoch-1',
+      clientBuildHash: 'hash-1',
+      principalRole: 'owner',
+      methods: [],
+      slots: [],
+      mcpApps: [],
+    }),
+  }
+
+  return {
+    rpcClient,
+    updateEntryCalls,
+    setKeyCalls,
+    setDefaultCalls,
+    verifyCalls,
+    getGatewayConfig: () => gatewayConfig,
+  }
+}
+
+function renderWithProviders(ui: React.ReactElement) {
+  const queryClient = createTestQueryClient()
+  return render(
+    <QueryClientProvider client={queryClient}>
+      {ui}
+      <StudioToaster />
+    </QueryClientProvider>,
+  )
+}
+
+afterEach(() => {
+  cleanup()
+  useStudioStore.setState({ toasts: [] })
+  vi.restoreAllMocks()
+})
+
+describe('@elysia-ai/plugin-llm three-page workbench', () => {
+  it('registers models as default tab and omits 插件配置 / 生效范围 tabs', async () => {
+    expect(resolveDefaultTabId(PLUGIN_PACKAGE_LLM)).toBe(TAB_LLM_MODELS)
+    const { rpcClient } = createLlmRpcHarness()
+    renderWithProviders(
+      <PluginWorkbenchPage pluginOrEntryId={PLUGIN_PACKAGE_LLM} rpcClient={rpcClient} />,
+    )
+
+    const tabList = await screen.findByTestId('plugin-workbench-tabs')
+    expect(
+      within(tabList).getByRole('tab', { name: '可用模型' }).getAttribute('aria-selected'),
+    ).toBe('true')
+    expect(within(tabList).getByRole('tab', { name: '模型源' })).toBeTruthy()
+    expect(within(tabList).getByRole('tab', { name: '协议设计器' })).toBeTruthy()
+    expect(within(tabList).queryByRole('tab', { name: '插件配置' })).toBeNull()
+    expect(within(tabList).queryByRole('tab', { name: '生效范围与过滤' })).toBeNull()
+  })
+
+  it('overview renders models with source and protocol and calls llm/setDefaultModel', async () => {
+    const harness = createLlmRpcHarness()
+    const onNavigateSources = vi.fn()
+    renderWithProviders(
+      <LlmModelsOverviewPane
+        rpcClient={harness.rpcClient}
+        onNavigateSources={onNavigateSources}
+        onRequestAddSource={vi.fn()}
+      />,
+    )
+
+    const table = await screen.findByRole('table')
+    expect(within(table).getByText('GPT-4.1')).toBeTruthy()
+    expect(within(table).getByText('Claude Sonnet 4.5')).toBeTruthy()
+    expect(within(table).getByText('Anthropic 官方')).toBeTruthy()
+    expect(within(table).getByText('Anthropic')).toBeTruthy()
+    expect(within(table).getByText('默认')).toBeTruthy()
+
+    const claudeRow = within(table).getByText('Claude Sonnet 4.5').closest('tr')
+    if (!claudeRow) throw new Error('Expected Claude Sonnet 4.5 row')
+    fireEvent.click(within(claudeRow).getByRole('button', { name: '设为默认' }))
+
+    await waitFor(() => {
+      expect(harness.setDefaultCalls).toEqual(['anthropic-main/claude-sonnet-4-5'])
+    })
+    expect(await screen.findByText('已将 Claude Sonnet 4.5 设为默认对话模型')).toBeTruthy()
+
+    fireEvent.click(screen.getByRole('button', { name: '管理模型源' }))
+    expect(onNavigateSources).toHaveBeenCalledTimes(1)
+  })
+
+  it('sources pane adds a source, toggles enabled, and deletes with ConfirmDialog', async () => {
+    const harness = createLlmRpcHarness()
+    renderWithProviders(<LlmSourcesManagerPane rpcClient={harness.rpcClient} />)
+
+    const existingRow = await screen.findByTestId('llm-source-row-openai-main')
+    expect(existingRow).toBeTruthy()
+
+    // Add a new source via LlmSourceFormModal
+    fireEvent.click(screen.getByRole('button', { name: '添加模型源' }))
+    const modal = await screen.findByTestId('llm-source-form-modal')
+
+    fireEvent.change(within(modal).getByLabelText('名称'), {
+      target: { value: 'DeepSeek Gateway' },
+    })
+    const sourceIdInput = within(modal).getByLabelText('标识') as HTMLInputElement
+    expect(sourceIdInput.value).toBe('deepseek-gateway')
+
+    fireEvent.change(within(modal).getByLabelText('接口地址'), {
+      target: { value: 'https://api.deepseek.com' },
+    })
+    fireEvent.change(within(modal).getByLabelText('API Key'), {
+      target: { value: 'sk-test-deepseek' },
+    })
+    const manualModelInput = within(modal).getByLabelText('手动添加模型')
+    fireEvent.change(manualModelInput, { target: { value: 'deepseek-chat' } })
+    fireEvent.keyDown(manualModelInput, { key: 'Enter' })
+
+    fireEvent.click(within(modal).getByTestId('llm-source-save-btn'))
+
+    await waitFor(() => {
+      expect(harness.setKeyCalls).toEqual([
+        { key: 'llm_deepseek-gateway_api_key', value: 'sk-test-deepseek' },
+      ])
+      expect(harness.updateEntryCalls.length).toBe(1)
+      expect(screen.queryByTestId('llm-source-form-modal')).toBeNull()
+    })
+
+    const firstUpdateConfig = harness.updateEntryCalls[0]?.patch.config as
+      | { sources: Array<{ sourceId: string; apiKey?: string; models: string[] }> }
+      | undefined
+    const savedSources = firstUpdateConfig?.sources ?? []
+    expect(savedSources).toHaveLength(2)
+    expect(savedSources[1]).toMatchObject({
+      sourceId: 'deepseek-gateway',
+      apiKey: `\${secret:llm_deepseek-gateway_api_key}`,
+      models: ['deepseek-chat'],
+    })
+
+    // Toggle enabled on openai-main
+    const switchBtn = within(screen.getByTestId('llm-source-row-openai-main')).getByRole('switch')
+    fireEvent.click(switchBtn)
+    await waitFor(() => {
+      expect(harness.updateEntryCalls.length).toBe(2)
+    })
+
+    // Delete deepseek-gateway with ConfirmDialog
+    const deepseekRow = await screen.findByTestId('llm-source-row-deepseek-gateway')
+    fireEvent.click(within(deepseekRow).getByRole('button', { name: '删除 DeepSeek Gateway' }))
+    const confirmDialog = await screen.findByTestId('studio-confirm-dialog')
+    fireEvent.click(within(confirmDialog).getByTestId('studio-confirm-accept'))
+
+    await waitFor(() => {
+      expect(harness.updateEntryCalls.length).toBe(3)
+    })
+    const afterDeleteConfig = harness.updateEntryCalls[2]?.patch.config as
+      | { sources: Array<{ sourceId: string }> }
+      | undefined
+    const afterDeleteSources = afterDeleteConfig?.sources ?? []
+    expect(afterDeleteSources.map((s) => s.sourceId)).toEqual(['openai-main'])
+  })
+
+  it('protocol designer clones a built-in protocol and saves only after verification', async () => {
+    const harness = createLlmRpcHarness()
+    renderWithProviders(<LlmProtocolDesignerPane rpcClient={harness.rpcClient} />)
+
+    const openaiRow = await screen.findByTestId('builtin-protocol-row-openai-chat-completions')
+    fireEvent.click(within(openaiRow).getByRole('button', { name: '创建副本' }))
+
+    const modal = await screen.findByTestId('llm-protocol-editor-modal')
+    const saveButton = within(modal).getByTestId('llm-protocol-save-btn') as HTMLButtonElement
+    expect(saveButton.disabled).toBe(true)
+
+    fireEvent.click(within(modal).getByTestId('llm-protocol-verify-btn'))
+    await waitFor(() => {
+      expect(harness.verifyCalls.length).toBe(1)
+      expect(saveButton.disabled).toBe(false)
+    })
+    expect(within(modal).getByTestId('llm-protocol-verify-result').textContent).toContain(
+      '校验通过',
+    )
+
+    // Any edit invalidates verification and blocks saving until re-verified
+    const jsonTextarea = within(modal).getByLabelText('协议 JSON 内容') as HTMLTextAreaElement
+    fireEvent.change(jsonTextarea, { target: { value: `${jsonTextarea.value} ` } })
+    expect(saveButton.disabled).toBe(true)
+    expect(within(modal).getByText('内容已修改，请重新校验')).toBeTruthy()
+
+    // Re-verify and save
+    fireEvent.click(within(modal).getByTestId('llm-protocol-verify-btn'))
+    await waitFor(() => expect(saveButton.disabled).toBe(false))
+    fireEvent.click(saveButton)
+
+    await waitFor(() => {
+      expect(harness.updateEntryCalls.length).toBe(1)
+    })
+    const savedConfig = harness.updateEntryCalls[0]?.patch.config as {
+      customProtocols: Record<string, { spec: { id: string; name: string } }>
+    }
+    expect(savedConfig.customProtocols['openai-chat-completions-copy']?.spec.name).toBe(
+      'OpenAI Chat 副本',
+    )
+  })
+})

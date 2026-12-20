@@ -384,4 +384,65 @@ test.describe('WebUI 3.0 Agent-First Onboarding & Per-Plugin Workbench E2E', () 
       values: ['10086', '20002'],
     })
   })
+
+  test('E2E-09: navigates plugin-llm three-page workbench (可用模型 / 模型源 / 协议设计器), returns to default tab on parent click, and preserves parent-return on runtime', async ({
+    page,
+  }) => {
+    mockOpenAi = await startMockOpenAiServer()
+    server = await startLiveV3Server(false)
+    await signIn(page, server.baseUrl)
+
+    // Quick-connect mock model first so plugin-llm is configured with MOCK_MODEL_ID
+    await page.getByTestId('splash-start-connect').click()
+    await page.getByTestId('quick-setup-base-url').fill(mockOpenAi.baseUrl)
+    await page.getByTestId('quick-setup-api-key').fill(MOCK_OPENAI_API_KEY)
+    await page.getByTestId('quick-setup-submit-btn').click()
+    await expect(page.getByTestId('agent-workspace-page')).toBeVisible()
+
+    await page.getByTestId('sidebar-toggle-btn').click()
+    const llmParent = page.getByTestId(`sidebar-plugin-${PLUGIN_LLM}`)
+    await expect(llmParent).toContainText('大模型协议接入')
+    await llmParent.click()
+
+    await expect(page).toHaveURL(buildPluginUrlPattern(PLUGIN_LLM))
+    await expect(page.getByRole('button', { name: '返回插件中心' })).toHaveCount(0)
+    await expect(page.getByTestId('llm-models-overview-pane')).toBeVisible()
+    await expect(page.getByTestId('llm-models-overview-pane')).toContainText(MOCK_MODEL_ID)
+
+    const llmTabs = page.getByTestId('plugin-workbench-tabs')
+    await expect(llmTabs.getByRole('tab', { name: '可用模型' })).toHaveAttribute(
+      'aria-selected',
+      'true',
+    )
+
+    // Open 模型源 and 协议设计器 via sidebar sub-shortcuts
+    await page.getByRole('button', { name: '模型源', exact: true }).click()
+    await expect(page).toHaveURL(/tab=sources/)
+    await expect(page.getByTestId('llm-sources-manager-pane')).toBeVisible()
+
+    await page.getByRole('button', { name: '协议设计器', exact: true }).click()
+    await expect(page).toHaveURL(/tab=protocols/)
+    await expect(page.getByTestId('llm-protocol-designer-pane')).toBeVisible()
+
+    // Clicking sidebar parent again returns to 可用模型
+    await llmParent.click()
+    await expect(page).toHaveURL(buildPluginUrlPattern(PLUGIN_LLM))
+    await expect(page.getByTestId('llm-models-overview-pane')).toBeVisible()
+    await expect(llmTabs.getByRole('tab', { name: '可用模型' })).toHaveAttribute(
+      'aria-selected',
+      'true',
+    )
+
+    // Runtime 过滤器规则 -> click parent -> 基础配置, and no 返回插件中心 button
+    await page.getByRole('button', { name: '过滤器规则', exact: true }).click()
+    await expect(page).toHaveURL(/tab=filters/)
+    await page.getByTestId(`sidebar-plugin-${PLUGIN_RUNTIME}`).click()
+    await expect(page).toHaveURL(buildPluginUrlPattern(PLUGIN_RUNTIME))
+    const runtimeTabs = page.getByTestId('plugin-workbench-tabs')
+    await expect(runtimeTabs.getByRole('tab', { name: '基础配置' })).toHaveAttribute(
+      'aria-selected',
+      'true',
+    )
+    await expect(page.getByRole('button', { name: '返回插件中心' })).toHaveCount(0)
+  })
 })
