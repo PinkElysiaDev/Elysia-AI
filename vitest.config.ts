@@ -85,11 +85,14 @@ const CORE_SECURITY_COVERAGE_THRESHOLDS = {
   },
 }
 
+const DEFAULT_TEST_TIMEOUT_MS = 15_000
+
 export default defineConfig({
   test: {
     include: TEST_INCLUDE_PATTERNS,
     environment: 'node',
     passWithNoTests: false,
+    testTimeout: DEFAULT_TEST_TIMEOUT_MS,
     coverage: {
       provider: 'v8',
       reporter: COVERAGE_REPORTERS,

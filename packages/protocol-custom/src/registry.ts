@@ -6,7 +6,8 @@
 
 import {
   type CompiledProtocol,
-  ProtocolCompiler,
+  getSharedProtocolCompiler,
+  type ProtocolCompiler,
   type ProtocolIssue,
   type VerificationReport,
   verifyCompiledPackage,
@@ -162,7 +163,7 @@ export class ProtocolRegistrationError extends Error {
  */
 export function validateAndVerifyCustomPackage(
   rawJson: string,
-  compiler: ProtocolCompiler = new ProtocolCompiler(),
+  compiler: ProtocolCompiler = getSharedProtocolCompiler(),
 ): CustomPackageValidationResult {
   const compilation = compiler.compilePackageRaw(rawJson)
   if (!compilation.compiled || compilation.issues.length > 0) {
@@ -247,7 +248,7 @@ export class ProtocolRegistry {
   private readonly customBareAliases = new Map<string, string>()
 
   constructor(options: ProtocolRegistryOptions = {}) {
-    this.compiler = options.compiler ?? new ProtocolCompiler()
+    this.compiler = options.compiler ?? getSharedProtocolCompiler()
   }
 
   /** Return the shared {@link ProtocolCompiler} backing this registry. */

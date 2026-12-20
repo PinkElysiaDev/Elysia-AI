@@ -41,6 +41,7 @@ export {
 export {
   type CompilePackageOptions,
   compileProtocolPackage,
+  getSharedProtocolCompiler,
   ProtocolCompiler,
 } from './compile-package.ts'
 export { CompiledProtocol, type CompiledProtocolInit } from './compiled-protocol.ts'

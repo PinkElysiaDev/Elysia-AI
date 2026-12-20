@@ -232,6 +232,20 @@ export class ProtocolCompiler {
   }
 }
 
+let sharedProcessCompiler: ProtocolCompiler | undefined
+
+/**
+ * Return the process-wide shared {@link ProtocolCompiler} cache (mirroring Go
+ * `processCompilations`), deduplicating immutable `CompiledProtocol` builds across
+ * presets and isolated `ProtocolRegistry` instances.
+ */
+export function getSharedProtocolCompiler(): ProtocolCompiler {
+  if (!sharedProcessCompiler) {
+    sharedProcessCompiler = new ProtocolCompiler()
+  }
+  return sharedProcessCompiler
+}
+
 function extractProtocolIssues(error: unknown): ProtocolIssue[] {
   if (error instanceof ProtocolError) {
     return [...error.issues]

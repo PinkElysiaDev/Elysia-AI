@@ -6,7 +6,7 @@ import { readFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 import type { CoreRequest, CoreResponse, Direction, ModelPage } from '../core/index.ts'
 import type { JsonValue } from '../value/index.ts'
-import { ProtocolCompiler } from './compile-package.ts'
+import { getSharedProtocolCompiler, type ProtocolCompiler } from './compile-package.ts'
 import type { CompiledProtocol } from './compiled-protocol.ts'
 import type { CompiledStreamSession, EvaluationOptions } from './types.ts'
 
@@ -68,14 +68,6 @@ export function createBundledPresetRuntime(config: BundledPresetConfig): Bundled
   const defaultModelsOperation = config.defaultModelsOperation ?? DEFAULT_MODELS_OPERATION
 
   let cachedParts: BundledPresetParts | undefined
-  let defaultCompiler: ProtocolCompiler | undefined
-
-  function getDefaultCompiler(): ProtocolCompiler {
-    if (!defaultCompiler) {
-      defaultCompiler = new ProtocolCompiler()
-    }
-    return defaultCompiler
-  }
 
   function readPackageParts(): BundledPresetParts {
     if (!cachedParts) {
@@ -89,7 +81,7 @@ export function createBundledPresetRuntime(config: BundledPresetConfig): Bundled
 
   function compileProtocol(compiler?: ProtocolCompiler): CompiledProtocol {
     const { specRaw, mappingRaw } = readPackageParts()
-    const activeCompiler = compiler ?? getDefaultCompiler()
+    const activeCompiler = compiler ?? getSharedProtocolCompiler()
     const result = activeCompiler.compilePresetFromParts(specRaw, mappingRaw)
     if (result.issues.length > 0 || !result.compiled) {
       const summary = result.issues.map((issue) => `${issue.code}: ${issue.reason}`).join('; ')
