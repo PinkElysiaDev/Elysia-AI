@@ -28,7 +28,7 @@
     "kind": "system",
     "category": "agent",
     "displayName": "Bot-Agent 聊天融合层",
-    "description": "群聊/私聊唤醒触发策略、环境上下文缓冲、突发消息合并、流式回复限流与跨渠道管理员审批中继",
+    "description": "管理群聊与私聊触发策略、上下文缓冲、消息防抖合并、流式回复与审批通知",
     "icon": "messages-square",
     "bootStage": "business",
     "protected": false,

@@ -28,7 +28,7 @@
     "kind": "system",
     "category": "agent",
     "displayName": "Agent 推理引擎与沙箱",
-    "description": "多模型网关路由、ReAct 循环、自动上下文压缩、Skill 门禁、子代理编排与 OS 沙箱执行器",
+    "description": "负责智能体思考、调用工具、管理上下文记忆、调度子任务与安全执行",
     "icon": "bot",
     "bootStage": "business",
     "protected": false,

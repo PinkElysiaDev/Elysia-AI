@@ -28,7 +28,7 @@
     "kind": "system",
     "category": "system",
     "displayName": "WebUI 控制平面",
-    "description": "常驻 HTTP/WS 控制平面、插件中心、实时日志流、可视化配置与审批工作台（零数据库硬依赖）",
+    "description": "内置网页控制台、插件中心、实时日志查看、可视化配置与审批工作台",
     "icon": "layout-dashboard",
     "bootStage": "control-plane",
     "protected": true,

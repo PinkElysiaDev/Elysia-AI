@@ -28,7 +28,7 @@
     "kind": "system",
     "category": "system",
     "displayName": "核心运行时与消息总线",
-    "description": "多协议适配总线、跨平台统一身份、国际化、过滤器、RBAC 权限、中间件、指令与持久化调度器",
+    "description": "统一管理多平台消息收发、用户身份、多语言、过滤规则、权限策略、指令与定时任务",
     "icon": "cpu",
     "bootStage": "business",
     "protected": true,

@@ -28,7 +28,7 @@
     "kind": "system",
     "category": "system",
     "displayName": "数据库存储引擎",
-    "description": "SQLite WAL 与 PostgreSQL 16 双引擎连接管理、12 张核心表迁移与插件表安全守卫",
+    "description": "保存会话、记忆、配置历史与插件数据（支持 SQLite 与 PostgreSQL）",
     "icon": "database",
     "bootStage": "database",
     "protected": true,
