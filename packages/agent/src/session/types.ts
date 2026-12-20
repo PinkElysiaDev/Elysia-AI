@@ -225,6 +225,7 @@ export interface ToolCallPayload {
   readonly toolCallId: string
   readonly toolName: string
   readonly input: Readonly<Record<string, unknown>>
+  readonly continuationToken?: string
 }
 
 /**

@@ -151,6 +151,7 @@ interface StreamBlockDraft {
   readonly toolUseId?: string
   readonly toolName?: string
   readonly redactedData?: string
+  readonly continuationToken?: string
   readonly parts: string[]
   readonly signatureParts: string[]
 }
@@ -275,6 +276,7 @@ function applyChunkToCollection(chunk: LlmStreamChunk, state: StreamCollectionSt
       toolUseId: chunk.toolUseId,
       toolName: chunk.toolName,
       redactedData: chunk.redactedData,
+      continuationToken: chunk.continuationToken,
       parts: [],
       signatureParts: [],
     })
@@ -383,7 +385,14 @@ function parseCollectedStreamBlocks(blocks: Map<number, StreamBlockDraft>): Pars
         invalidToolReason: parsedInput.reason,
       }
     }
-    toolCalls.push({ toolCallId, toolName, rawInput: parsedInput.input })
+    const hasContinuationToken =
+      draft.continuationToken !== undefined && draft.continuationToken.length > 0
+    toolCalls.push({
+      toolCallId,
+      toolName,
+      rawInput: parsedInput.input,
+      ...(hasContinuationToken ? { continuationToken: draft.continuationToken } : {}),
+    })
   }
 
   return {
@@ -1209,7 +1218,14 @@ export class TurnMachine {
       stepId,
       type: AgentEventType.TOOL_CALL,
       surface: EventSurface.APPEND,
-      payload: { toolCallId: call.toolCallId, toolName: call.toolName, input: call.rawInput },
+      payload: {
+        toolCallId: call.toolCallId,
+        toolName: call.toolName,
+        input: call.rawInput,
+        ...(call.continuationToken !== undefined && call.continuationToken.length > 0
+          ? { continuationToken: call.continuationToken }
+          : {}),
+      },
       createdAt: timestamp,
     }))
     const committed = await this.options.appender.appendBatchInSession(

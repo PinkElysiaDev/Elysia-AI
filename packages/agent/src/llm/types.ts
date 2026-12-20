@@ -83,6 +83,8 @@ export interface ToolUseContentBlock {
   readonly id: string
   readonly name: string
   readonly input: Readonly<Record<string, unknown>>
+  /** Opaque sealed continuation envelope attached to this tool call (e.g. Gemini `thoughtSignature`). */
+  readonly continuationToken?: string
 }
 
 /** Tool execution outcome returned to the model for a prior `tool_use` block. */
@@ -193,6 +195,7 @@ export type LlmStreamChunk =
       readonly toolUseId?: string
       readonly toolName?: string
       readonly redactedData?: string
+      readonly continuationToken?: string
     }
   | { readonly type: 'text_delta'; readonly index: number; readonly text: string }
   | { readonly type: 'thinking_delta'; readonly index: number; readonly thinking: string }
@@ -359,6 +362,7 @@ export const ContentBlockSchema: z.ZodType<ContentBlock> = z.lazy(() =>
         id: z.string().min(MIN_NON_EMPTY_STRING_LENGTH),
         name: z.string().min(MIN_NON_EMPTY_STRING_LENGTH),
         input: z.record(z.string(), z.unknown()),
+        continuationToken: z.string().min(MIN_NON_EMPTY_STRING_LENGTH).optional(),
       })
       .strict(),
     z

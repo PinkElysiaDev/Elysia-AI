@@ -286,6 +286,8 @@ export interface ToolCallRequest {
   readonly toolName: string
   /** Raw JSON object arguments produced by the LLM. */
   readonly rawInput: Readonly<Record<string, unknown>>
+  /** Optional opaque continuation envelope bound to this tool call. */
+  readonly continuationToken?: string
 }
 
 /**

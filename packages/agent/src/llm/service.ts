@@ -112,6 +112,7 @@ interface ActiveBlockAccumulator {
   readonly toolUseId?: string
   readonly toolName?: string
   readonly redactedData?: string
+  readonly continuationToken?: string
   readonly parts: string[]
   readonly signatureParts: string[]
 }
@@ -456,11 +457,14 @@ function finalizeAccumulatedBlock(accumulator: ActiveBlockAccumulator): ContentB
     return finalizeThinkingBlock(accumulator)
   }
   const toolName = accumulator.toolName ?? ''
+  const hasContinuationToken =
+    accumulator.continuationToken !== undefined && accumulator.continuationToken.length > 0
   return {
     type: ContentBlockType.TOOL_USE,
     id: accumulator.toolUseId ?? '',
     name: toolName,
     input: parseToolInputJson(joined, toolName),
+    ...(hasContinuationToken ? { continuationToken: accumulator.continuationToken } : {}),
   }
 }
 
@@ -474,6 +478,7 @@ function applyStreamChunkToAccumulators(
       toolUseId: chunk.toolUseId,
       toolName: chunk.toolName,
       redactedData: chunk.redactedData,
+      continuationToken: chunk.continuationToken,
       parts: [],
       signatureParts: [],
     })

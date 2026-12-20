@@ -156,6 +156,11 @@ function projectToolCallEvent(event: AgentEventRecord): LlmMessage | null {
   const toolName = typeof event.payload.toolName === 'string' ? event.payload.toolName : ''
   if (toolCallId.length === 0 || toolName.length === 0) return null
   const rawInput = isPlainRecord(event.payload.input) ? event.payload.input : Object.freeze({})
+  const continuationToken =
+    typeof event.payload.continuationToken === 'string' &&
+    event.payload.continuationToken.length > 0
+      ? event.payload.continuationToken
+      : undefined
   return {
     role: LlmMessageRole.ASSISTANT,
     content: [
@@ -164,6 +169,7 @@ function projectToolCallEvent(event: AgentEventRecord): LlmMessage | null {
         id: toolCallId,
         name: toolName,
         input: rawInput,
+        ...(continuationToken !== undefined ? { continuationToken } : {}),
       },
     ],
   }
