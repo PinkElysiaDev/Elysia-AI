@@ -104,8 +104,8 @@ const FULL_ANNOTATED_JSONC = `{
       },
     },
     {
-      "id": "llm-openai",
-      "plugin": "@elysia-ai/llm-openai",
+      "id": "llm-primary",
+      "plugin": "@elysia-ai/plugin-llm",
       "enabled": true,
       "config": {
         "apiKey": "\${env:OPENAI_API_KEY}",

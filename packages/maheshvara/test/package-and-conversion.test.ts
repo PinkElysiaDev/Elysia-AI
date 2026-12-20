@@ -41,6 +41,8 @@ const TEST_LAYOUT_LIMITS = {
   bufferBytes: 65536,
 } as const
 const SHA256_HEX_PATTERN = /^[0-9a-f]{64}$/
+// Compiling and offline-verifying all 4 shipped EAPI v5 packages under v8 coverage exceeds the 5s default.
+const GOLDEN_PARITY_TEST_TIMEOUT_MS = 30_000
 
 const REAL_PACKAGES_DIR = 'D:/DevProjects/Elysia-API/Elysia-Api/backend/protocol/builtin/packages'
 const REAL_PACKAGE_NAMES = [
@@ -842,5 +844,6 @@ describe('Real EAPI v5 built-in packages golden parity', () => {
         expect(report.kind).toBe('offline')
       }
     },
+    GOLDEN_PARITY_TEST_TIMEOUT_MS,
   )
 })

@@ -59,7 +59,7 @@ async function createTempDir(): Promise<string> {
 describe('ElysiaPluginManifest, naming helpers, and UI condition DSL', () => {
   it('classifies official @elysia-ai/plugin-* and community elysia-ai-plugin-* package names and expands shorthands', () => {
     expect(isOfficialPluginPackageName('@elysia-ai/plugin-webui')).toBe(true)
-    expect(isOfficialPluginPackageName('@elysia-ai/plugin-llm-openai')).toBe(true)
+    expect(isOfficialPluginPackageName('@elysia-ai/plugin-llm')).toBe(true)
     expect(isOfficialPluginPackageName('elysia-ai-plugin-weather')).toBe(false)
 
     expect(isElysiaPluginPackageName('@elysia-ai/plugin-memory')).toBe(true)
@@ -89,14 +89,14 @@ describe('ElysiaPluginManifest, naming helpers, and UI condition DSL', () => {
 
   it('normalizes package.json#elysia manifests including category aliases and ui metadata', () => {
     const parsed = parseElysiaPluginManifest({
-      name: '@elysia-ai/plugin-llm-openai',
+      name: '@elysia-ai/plugin-llm',
       version: '0.2.0',
-      description: 'OpenAI fallback description',
+      description: 'Unified protocol-centric LLM source fallback description',
       elysia: {
         manifestVersion: 1,
         kind: 'provider',
         category: 'llm',
-        displayName: 'OpenAI 兼容大模型',
+        displayName: '统一多协议大模型源',
         reusable: true,
         services: { inject: ['llm'], optional: ['webui'] },
         ui: {

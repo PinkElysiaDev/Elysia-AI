@@ -35,6 +35,9 @@ import {
   validateAndVerifyCustomPackage,
 } from '../src/index.ts'
 
+// Lazy compilation of all 4 built-in EAPI v5 presets under v8 coverage exceeds the 5s default.
+const PRESET_REGISTRY_TEST_TIMEOUT_MS = 30_000
+
 const CUSTOM_SIMPLE_SPEC: SimpleCustomProtocolSpec = {
   id: 'acme-infer-v2',
   name: 'Acme Inference v2',
@@ -192,46 +195,54 @@ describe('normalizeProtocolIdentifier & ProtocolRegistry', () => {
     expect(normalizeProtocolIdentifier('')).toBe('')
   })
 
-  it('resolves all 4 built-in presets lazily and lists them cleanly', () => {
-    const registry = new ProtocolRegistry()
-    expect(registry.hasProtocol('openai-chat')).toBe(true)
-    expect(registry.hasProtocol('responses')).toBe(true)
-    expect(registry.hasProtocol('claude')).toBe(true)
-    expect(registry.hasProtocol('gemini')).toBe(true)
-    expect(registry.hasProtocol('custom:missing')).toBe(false)
+  it(
+    'resolves all 4 built-in presets lazily and lists them cleanly',
+    () => {
+      const registry = new ProtocolRegistry()
+      expect(registry.hasProtocol('openai-chat')).toBe(true)
+      expect(registry.hasProtocol('responses')).toBe(true)
+      expect(registry.hasProtocol('claude')).toBe(true)
+      expect(registry.hasProtocol('gemini')).toBe(true)
+      expect(registry.hasProtocol('custom:missing')).toBe(false)
 
-    const entries = registry.listProtocols()
-    expect(entries.map((entry) => entry.id)).toEqual([
-      BUILTIN_PROTOCOL_IDS.OPENAI_CHAT,
-      BUILTIN_PROTOCOL_IDS.OPENAI_RESPONSES,
-      BUILTIN_PROTOCOL_IDS.ANTHROPIC_MESSAGES,
-      BUILTIN_PROTOCOL_IDS.GOOGLE_GEMINI,
-    ])
-    expect(entries.every((entry) => !entry.isCustom)).toBe(true)
-    expect(registry.unregisterCustomProtocol(BUILTIN_PROTOCOL_IDS.OPENAI_CHAT)).toBe(false)
-  })
+      const entries = registry.listProtocols()
+      expect(entries.map((entry) => entry.id)).toEqual([
+        BUILTIN_PROTOCOL_IDS.OPENAI_CHAT,
+        BUILTIN_PROTOCOL_IDS.OPENAI_RESPONSES,
+        BUILTIN_PROTOCOL_IDS.ANTHROPIC_MESSAGES,
+        BUILTIN_PROTOCOL_IDS.GOOGLE_GEMINI,
+      ])
+      expect(entries.every((entry) => !entry.isCustom)).toBe(true)
+      expect(registry.unregisterCustomProtocol(BUILTIN_PROTOCOL_IDS.OPENAI_CHAT)).toBe(false)
+    },
+    PRESET_REGISTRY_TEST_TIMEOUT_MS,
+  )
 
-  it('registers, resolves, lists, and unregisters verified custom packages', () => {
-    const registry = new ProtocolRegistry()
-    const rawJson = serializeSimpleCustomProtocolSpec(CUSTOM_SIMPLE_SPEC)
-    const registered = registry.registerCustomPackageRaw(rawJson)
+  it(
+    'registers, resolves, lists, and unregisters verified custom packages',
+    () => {
+      const registry = new ProtocolRegistry()
+      const rawJson = serializeSimpleCustomProtocolSpec(CUSTOM_SIMPLE_SPEC)
+      const registered = registry.registerCustomPackageRaw(rawJson)
 
-    expect(registered.id).toBe('custom:acme-infer-v2')
-    expect(registered.verification?.passed).toBe(true)
-    expect(registry.hasProtocol('custom:acme-infer-v2')).toBe(true)
-    expect(registry.hasProtocol('acme-infer-v2')).toBe(true)
-    expect(registry.resolveProtocol('custom:acme-infer-v2').getHash()).toBe(
-      registry.resolveProtocol('acme-infer-v2').getHash(),
-    )
+      expect(registered.id).toBe('custom:acme-infer-v2')
+      expect(registered.verification?.passed).toBe(true)
+      expect(registry.hasProtocol('custom:acme-infer-v2')).toBe(true)
+      expect(registry.hasProtocol('acme-infer-v2')).toBe(true)
+      expect(registry.resolveProtocol('custom:acme-infer-v2').getHash()).toBe(
+        registry.resolveProtocol('acme-infer-v2').getHash(),
+      )
 
-    const customEntries = registry.listProtocols().filter((entry) => entry.isCustom)
-    expect(customEntries).toHaveLength(1)
-    expect(customEntries[0]?.id).toBe('custom:acme-infer-v2')
+      const customEntries = registry.listProtocols().filter((entry) => entry.isCustom)
+      expect(customEntries).toHaveLength(1)
+      expect(customEntries[0]?.id).toBe('custom:acme-infer-v2')
 
-    expect(registry.unregisterCustomProtocol('acme-infer-v2')).toBe(true)
-    expect(registry.hasProtocol('custom:acme-infer-v2')).toBe(false)
-    expect(() => registry.resolveProtocol('custom:acme-infer-v2')).toThrow(/unknown protocol/)
-  })
+      expect(registry.unregisterCustomProtocol('acme-infer-v2')).toBe(true)
+      expect(registry.hasProtocol('custom:acme-infer-v2')).toBe(false)
+      expect(() => registry.resolveProtocol('custom:acme-infer-v2')).toThrow(/unknown protocol/)
+    },
+    PRESET_REGISTRY_TEST_TIMEOUT_MS,
+  )
 
   it('rejects malformed and unverified custom packages with structured diagnostics', () => {
     const registry = new ProtocolRegistry()

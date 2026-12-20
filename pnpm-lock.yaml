@@ -31,6 +31,9 @@ importers:
       '@elysia-ai/kernel':
         specifier: workspace:*
         version: link:packages/kernel
+      '@elysia-ai/maheshvara':
+        specifier: workspace:*
+        version: link:packages/maheshvara
       '@elysia-ai/plugin-agent':
         specifier: workspace:*
         version: link:plugins/plugin-agent
@@ -40,6 +43,9 @@ importers:
       '@elysia-ai/plugin-database':
         specifier: workspace:*
         version: link:plugins/plugin-database
+      '@elysia-ai/plugin-llm':
+        specifier: workspace:*
+        version: link:plugins/plugin-llm
       '@elysia-ai/plugin-runtime':
         specifier: workspace:*
         version: link:plugins/plugin-runtime
@@ -49,6 +55,21 @@ importers:
       '@elysia-ai/protocol':
         specifier: workspace:*
         version: link:packages/protocol
+      '@elysia-ai/protocol-anthropic':
+        specifier: workspace:*
+        version: link:packages/protocol-anthropic
+      '@elysia-ai/protocol-custom':
+        specifier: workspace:*
+        version: link:packages/protocol-custom
+      '@elysia-ai/protocol-gemini':
+        specifier: workspace:*
+        version: link:packages/protocol-gemini
+      '@elysia-ai/protocol-openai':
+        specifier: workspace:*
+        version: link:packages/protocol-openai
+      '@elysia-ai/protocol-responses':
+        specifier: workspace:*
+        version: link:packages/protocol-responses
       '@elysia-ai/runtime':
         specifier: workspace:*
         version: link:packages/runtime

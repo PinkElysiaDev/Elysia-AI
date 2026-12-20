@@ -533,7 +533,7 @@ describe('@elysia-ai/plugin-llm all-protocol E2E bridge', () => {
     })
 
     const kernel = createKernel({
-      rootDir: '/virtual/plugin-llm-anthropic',
+      rootDir: '/virtual/plugin-llm/anthropic',
       logLevel: LogLevel.ERROR,
       logDestination: { write: () => {} },
     })

@@ -16,10 +16,15 @@ const JSON_INDENT_SPACES = 2
 const HTTP_OK = 200
 const HTTP_NOT_FOUND = 404
 const OPENAI_MODELS_PATH = '/v1/models'
+const OPENAI_CHAT_COMPLETIONS_SUFFIX = '/chat/completions'
+const DEFAULT_QUICK_SETUP_PREVIEW = 'POST https://api.deepseek.com/v1/chat/completions'
+const TRAILING_V1_SUFFIX_PATTERN = /\/v1$/
+const LLM_SECRET_REF_PATTERN = /^\$\{secret:llm_.*_api_key\}$/
 const E2E_ADMIN_TOKEN = 'elysia-pw-v3-agent-first-token-2026'
 const MOCK_OPENAI_API_KEY = 'sk-e2e-mock-secret-2026'
 const MOCK_MODEL_ID = 'mock-gpt-4.1'
-const PLUGIN_OPENAI = '@elysia-ai/plugin-llm-openai'
+const PLUGIN_LLM = '@elysia-ai/plugin-llm'
+const OPENAI_CHAT_PROTOCOL_ID = 'openai-chat-completions'
 const PLUGIN_RUNTIME = '@elysia-ai/plugin-runtime'
 const PLUGIN_DATABASE = '@elysia-ai/plugin-database'
 const PLUGIN_WEBUI = '@elysia-ai/plugin-webui'
@@ -258,7 +263,7 @@ test.describe('WebUI 3.0 Agent-First Onboarding & Per-Plugin Workbench E2E', () 
     }
   })
 
-  test('E2E-07: cold start lands on Splash Onboarding, quick-connects mock OpenAI, writes secrets.json + entry atomically, and enters Agent Workspace', async ({
+  test('E2E-07: cold start lands on Splash Onboarding, shows live endpoint preview, quick-connects mock OpenAI-compatible endpoint, writes secrets.json + @elysia-ai/plugin-llm entry atomically, and enters Agent Workspace', async ({
     page,
   }) => {
     mockOpenAi = await startMockOpenAiServer()
@@ -269,7 +274,13 @@ test.describe('WebUI 3.0 Agent-First Onboarding & Per-Plugin Workbench E2E', () 
     await expect(page.getByTestId('llm-onboarding-banner')).toBeVisible()
 
     await page.getByTestId('splash-start-connect').click()
+    await expect(page.getByTestId('quick-setup-endpoint-preview')).toContainText(
+      DEFAULT_QUICK_SETUP_PREVIEW,
+    )
     await page.getByTestId('quick-setup-base-url').fill(mockOpenAi.baseUrl)
+    await expect(page.getByTestId('quick-setup-endpoint-preview')).toContainText(
+      `POST ${mockOpenAi.baseUrl}${OPENAI_CHAT_COMPLETIONS_SUFFIX}`,
+    )
     await page.getByTestId('quick-setup-api-key').fill(MOCK_OPENAI_API_KEY)
     await page.getByTestId('quick-setup-submit-btn').click()
 
@@ -288,13 +299,26 @@ test.describe('WebUI 3.0 Agent-First Onboarding & Per-Plugin Workbench E2E', () 
     expect(secretsDocument.secrets[firstSecretKey]).toBe(MOCK_OPENAI_API_KEY)
 
     const { rawText: configRawText, parsed: configDocument } = await readWorkspaceJson<{
-      entries: Array<{ plugin: string; config?: { apiKey?: string; baseUrl?: string } }>
+      entries: Array<{
+        plugin: string
+        config?: {
+          apiKey?: string
+          baseUrl?: string
+          protocols?: Array<{ protocolId: string; enabled?: boolean }>
+        }
+      }>
     }>(server.workspace, CONFIG_FILENAME)
     expect(configRawText).not.toContain(MOCK_OPENAI_API_KEY)
-    const llmEntry = configDocument.entries.find((entry) => entry.plugin === PLUGIN_OPENAI)
+    const llmEntry = configDocument.entries.find((entry) => entry.plugin === PLUGIN_LLM)
     expect(llmEntry).toBeDefined()
-    expect(llmEntry?.config?.baseUrl).toBe(mockOpenAi.baseUrl)
-    expect(llmEntry?.config?.apiKey).toMatch(/^\$\{secret:llm_.*_api_key\}$/)
+    expect(llmEntry?.config?.baseUrl).toBe(
+      mockOpenAi.baseUrl.replace(TRAILING_V1_SUFFIX_PATTERN, ''),
+    )
+    expect(llmEntry?.config?.apiKey).toMatch(LLM_SECRET_REF_PATTERN)
+    expect(llmEntry?.config?.protocols).toContainEqual({
+      protocolId: OPENAI_CHAT_PROTOCOL_ID,
+      enabled: true,
+    })
   })
 
   test('E2E-08: expands sidebar plugin tree, navigates dedicated /plugin/* URLs, and saves visual group allowlist', async ({

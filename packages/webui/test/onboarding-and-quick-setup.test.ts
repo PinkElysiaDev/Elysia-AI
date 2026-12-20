@@ -19,6 +19,8 @@ const HTTP_BAD_REQUEST = 400
 const HTTP_NOT_FOUND = 404
 const MOCK_DISCOVERED_MODEL_COUNT = 10
 const EXPECTED_MAX_AUTO_DISCOVERED_MODELS = 8
+// First llm/quickSetup compiles EAPI v5 presets lazily and can exceed the 5s default under v8 coverage.
+const QUICK_SETUP_TEST_TIMEOUT_MS = 30_000
 
 const AUTH_HEADERS = {
   Host: TEST_HOST,
@@ -171,162 +173,166 @@ describe('Phase 1: onboardingStatus, llm/quickSetup, system plugin fallbacks, an
     }
   })
 
-  it('reports onboardingStatus, runs llm/quickSetup on v2 config, handles discovery fallback, and validates Anthropic apiKey', async () => {
-    const harness = await createTempWebuiHarness(cleanups, {
-      configData: createMinimalV2Config(),
-      secrets: { 'existing.ref': 'sk-existing-ref-999' },
-    })
+  it(
+    'reports onboardingStatus, runs llm/quickSetup on v2 config, handles discovery fallback, and validates Anthropic apiKey',
+    async () => {
+      const harness = await createTempWebuiHarness(cleanups, {
+        configData: createMinimalV2Config(),
+        secrets: { 'existing.ref': 'sk-existing-ref-999' },
+      })
 
-    // Initially needsSetup is true (no configured LLM provider and 0 live models).
-    const initialStatus = await invokeControlPlaneRpc<{
-      readonly schemaVersion: 1 | 2
-      readonly hasDb: boolean
-      readonly hasAgent: boolean
-      readonly hasLlmService: boolean
-      readonly hasConfiguredLlmProvider: boolean
-      readonly registeredModelCount: number
-      readonly isDefaultModelAvailable: boolean
-      readonly needsSetup: boolean
-      readonly configuredProviders: readonly unknown[]
-    }>(harness.webui, 'agent/onboardingStatus', {})
-    expect(initialStatus.status).toBe(HTTP_OK)
-    expect(initialStatus.json.ok).toBe(true)
-    expect(initialStatus.json.result?.schemaVersion).toBe(2)
-    expect(initialStatus.json.result?.needsSetup).toBe(true)
-    expect(initialStatus.json.result?.hasConfiguredLlmProvider).toBe(false)
-    expect(initialStatus.json.result?.registeredModelCount).toBe(0)
-    expect(initialStatus.json.result?.isDefaultModelAvailable).toBe(false)
+      // Initially needsSetup is true (no configured LLM provider and 0 live models).
+      const initialStatus = await invokeControlPlaneRpc<{
+        readonly schemaVersion: 1 | 2
+        readonly hasDb: boolean
+        readonly hasAgent: boolean
+        readonly hasLlmService: boolean
+        readonly hasConfiguredLlmProvider: boolean
+        readonly registeredModelCount: number
+        readonly isDefaultModelAvailable: boolean
+        readonly needsSetup: boolean
+        readonly configuredProviders: readonly unknown[]
+      }>(harness.webui, 'agent/onboardingStatus', {})
+      expect(initialStatus.status).toBe(HTTP_OK)
+      expect(initialStatus.json.ok).toBe(true)
+      expect(initialStatus.json.result?.schemaVersion).toBe(2)
+      expect(initialStatus.json.result?.needsSetup).toBe(true)
+      expect(initialStatus.json.result?.hasConfiguredLlmProvider).toBe(false)
+      expect(initialStatus.json.result?.registeredModelCount).toBe(0)
+      expect(initialStatus.json.result?.isDefaultModelAvailable).toBe(false)
 
-    // Invalid protocol rejected with 400.
-    const invalidUrlResponse = await invokeControlPlaneRpc(harness.webui, 'llm/quickSetup', {
-      protocol: 'openai-compatible',
-      baseUrl: 'ftp://example.com/v1',
-    })
-    expect(invalidUrlResponse.status).toBe(HTTP_BAD_REQUEST)
+      // Invalid protocol rejected with 400.
+      const invalidUrlResponse = await invokeControlPlaneRpc(harness.webui, 'llm/quickSetup', {
+        protocol: 'openai-compatible',
+        baseUrl: 'ftp://example.com/v1',
+      })
+      expect(invalidUrlResponse.status).toBe(HTTP_BAD_REQUEST)
 
-    // Anthropic without apiKey rejected with 400.
-    const anthropicMissingKeyResponse = await invokeControlPlaneRpc(
-      harness.webui,
-      'llm/quickSetup',
-      {
-        protocol: 'anthropic',
-        baseUrl: 'https://api.anthropic.com',
-      },
-    )
-    expect(anthropicMissingKeyResponse.status).toBe(HTTP_BAD_REQUEST)
+      // Anthropic without apiKey rejected with 400.
+      const anthropicMissingKeyResponse = await invokeControlPlaneRpc(
+        harness.webui,
+        'llm/quickSetup',
+        {
+          protocol: 'anthropic',
+          baseUrl: 'https://api.anthropic.com',
+        },
+      )
+      expect(anthropicMissingKeyResponse.status).toBe(HTTP_BAD_REQUEST)
 
-    const mockServerPort = await startMockModelsServer(cleanups, MOCK_DISCOVERED_MODEL_COUNT)
-    const quickSetupResponse = await invokeControlPlaneRpc<{
-      readonly rev: number
-      readonly entryId: string
-      readonly packageName: string
-      readonly sourceId: string
-      readonly providerId: string
-      readonly secretKey?: string
-      readonly defaultModel: string
-      readonly availableModels: readonly string[]
-    }>(harness.webui, 'llm/quickSetup', {
-      protocol: 'openai-compatible',
-      baseUrl: `${TEST_BASE_URL}:${String(mockServerPort)}/v1`,
-      apiKey: 'sk-deepseek-plain-123456',
-      sourceId: 'deepseek',
-      displayName: 'DeepSeek',
-    })
-    expect(quickSetupResponse.status).toBe(HTTP_OK)
-    expect(quickSetupResponse.json.ok).toBe(true)
-    expect(quickSetupResponse.json.result?.entryId).toBe('llm-deepseek')
-    expect(quickSetupResponse.json.result?.packageName).toBe('@elysia-ai/plugin-llm')
-    expect(quickSetupResponse.json.result?.sourceId).toBe('deepseek')
-    expect(quickSetupResponse.json.result?.providerId).toBe('deepseek')
-    expect(quickSetupResponse.json.result?.secretKey).toBe('llm_deepseek_api_key')
-    expect(quickSetupResponse.json.result?.availableModels).toHaveLength(
-      EXPECTED_MAX_AUTO_DISCOVERED_MODELS,
-    )
-    expect(quickSetupResponse.json.result?.defaultModel).toBe('deepseek/model-00')
-
-    // Plaintext secret is stored in vault and referenced by ${secret:...}, never written raw to config.
-    const configService = harness.boot.kernel.root.get('config', true) as ConfigServiceTestView
-    expect(configService.getSecret('llm_deepseek_api_key')).toBe('sk-deepseek-plain-123456')
-    expect(harness.boot.kernel.redactor.redactString('key=sk-deepseek-plain-123456')).toBe(
-      'key=***',
-    )
-    const rawConfigText = await readFile(harness.configPath, 'utf8')
-    expect(rawConfigText).not.toContain('sk-deepseek-plain-123456')
-    expect(rawConfigText).toContain(`\${secret:llm_deepseek_api_key}`)
-
-    const deepseekEntry = configService
-      .getSnapshot()
-      .data.entries.find((entry) => entry.id === 'llm-deepseek')
-    expect(deepseekEntry?.config?.sourceId).toBe('deepseek')
-    expect(deepseekEntry?.config?.baseUrl).toBe(`${TEST_BASE_URL}:${String(mockServerPort)}`)
-    expect(deepseekEntry?.config?.protocols).toEqual([
-      { protocolId: 'openai-chat-completions', enabled: true },
-    ])
-
-    // Agent core entry was created because v2 config had no agent entry.
-    const agentEntry = configService
-      .getSnapshot()
-      .data.entries.find((entry) => entry.plugin === '@elysia-ai/plugin-agent')
-    expect(agentEntry?.id).toBe('core-agent')
-    expect(agentEntry?.config?.defaultModel).toBe('deepseek/model-00')
-
-    // Re-running quickSetup updates existing entry rather than creating a duplicate, and keeps ${secret:...} ref.
-    const updateResponse = await invokeControlPlaneRpc<{
-      readonly entryId: string
-      readonly secretKey?: string
-      readonly defaultModel: string
-    }>(harness.webui, 'llm/quickSetup', {
-      protocol: 'openai-compatible',
-      baseUrl: `${TEST_BASE_URL}:${String(mockServerPort)}/v1`,
-      apiKey: `\${secret:existing.ref}`,
-      providerId: 'deepseek',
-      modelId: 'deepseek/deepseek-chat',
-    })
-    expect(updateResponse.status).toBe(HTTP_OK)
-    expect(updateResponse.json.result?.entryId).toBe('llm-deepseek')
-    expect(updateResponse.json.result?.secretKey).toBeUndefined()
-    expect(updateResponse.json.result?.defaultModel).toBe('deepseek/deepseek-chat')
-    expect(
-      configService
-        .getSnapshot()
-        .data.entries.filter((entry) => entry.id.startsWith('llm-deepseek')),
-    ).toHaveLength(1)
-
-    // Discovery failure falls back gracefully to default model (gpt-4.1 / claude-sonnet-4-5).
-    const fallbackResponse = await invokeControlPlaneRpc<{
-      readonly defaultModel: string
-      readonly providerId: string
-    }>(harness.webui, 'llm/quickSetup', {
-      protocol: 'anthropic',
-      baseUrl: `${TEST_BASE_URL}:1`,
-      apiKey: 'sk-ant-fallback-test-1234',
-      setAsDefault: false,
-    })
-    expect(fallbackResponse.status).toBe(HTTP_OK)
-    expect(fallbackResponse.json.result?.providerId).toBe('anthropic')
-    expect(fallbackResponse.json.result?.defaultModel).toBe('deepseek/deepseek-chat')
-    const anthropicEntry = configService
-      .getSnapshot()
-      .data.entries.find((entry) => entry.id === 'llm-anthropic')
-    expect(anthropicEntry?.config?.models).toEqual(['claude-sonnet-4-5'])
-
-    // onboardingStatus now sees configured enabled providers with masked apiKey.
-    const afterStatus = await invokeControlPlaneRpc<{
-      readonly needsSetup: boolean
-      readonly hasConfiguredLlmProvider: boolean
-      readonly configuredProviders: readonly {
+      const mockServerPort = await startMockModelsServer(cleanups, MOCK_DISCOVERED_MODEL_COUNT)
+      const quickSetupResponse = await invokeControlPlaneRpc<{
+        readonly rev: number
+        readonly entryId: string
+        readonly packageName: string
+        readonly sourceId: string
         readonly providerId: string
-        readonly hasApiKey: boolean
-        readonly enabled: boolean
-      }[]
-    }>(harness.webui, 'agent/onboardingStatus', {})
-    expect(afterStatus.status).toBe(HTTP_OK)
-    expect(afterStatus.json.result?.hasConfiguredLlmProvider).toBe(true)
-    expect(afterStatus.json.result?.needsSetup).toBe(false)
-    expect(
-      afterStatus.json.result?.configuredProviders.every((provider) => provider.hasApiKey),
-    ).toBe(true)
-  })
+        readonly secretKey?: string
+        readonly defaultModel: string
+        readonly availableModels: readonly string[]
+      }>(harness.webui, 'llm/quickSetup', {
+        protocol: 'openai-compatible',
+        baseUrl: `${TEST_BASE_URL}:${String(mockServerPort)}/v1`,
+        apiKey: 'sk-deepseek-plain-123456',
+        sourceId: 'deepseek',
+        displayName: 'DeepSeek',
+      })
+      expect(quickSetupResponse.status).toBe(HTTP_OK)
+      expect(quickSetupResponse.json.ok).toBe(true)
+      expect(quickSetupResponse.json.result?.entryId).toBe('llm-deepseek')
+      expect(quickSetupResponse.json.result?.packageName).toBe('@elysia-ai/plugin-llm')
+      expect(quickSetupResponse.json.result?.sourceId).toBe('deepseek')
+      expect(quickSetupResponse.json.result?.providerId).toBe('deepseek')
+      expect(quickSetupResponse.json.result?.secretKey).toBe('llm_deepseek_api_key')
+      expect(quickSetupResponse.json.result?.availableModels).toHaveLength(
+        EXPECTED_MAX_AUTO_DISCOVERED_MODELS,
+      )
+      expect(quickSetupResponse.json.result?.defaultModel).toBe('deepseek/model-00')
+
+      // Plaintext secret is stored in vault and referenced by ${secret:...}, never written raw to config.
+      const configService = harness.boot.kernel.root.get('config', true) as ConfigServiceTestView
+      expect(configService.getSecret('llm_deepseek_api_key')).toBe('sk-deepseek-plain-123456')
+      expect(harness.boot.kernel.redactor.redactString('key=sk-deepseek-plain-123456')).toBe(
+        'key=***',
+      )
+      const rawConfigText = await readFile(harness.configPath, 'utf8')
+      expect(rawConfigText).not.toContain('sk-deepseek-plain-123456')
+      expect(rawConfigText).toContain(`\${secret:llm_deepseek_api_key}`)
+
+      const deepseekEntry = configService
+        .getSnapshot()
+        .data.entries.find((entry) => entry.id === 'llm-deepseek')
+      expect(deepseekEntry?.config?.sourceId).toBe('deepseek')
+      expect(deepseekEntry?.config?.baseUrl).toBe(`${TEST_BASE_URL}:${String(mockServerPort)}`)
+      expect(deepseekEntry?.config?.protocols).toEqual([
+        { protocolId: 'openai-chat-completions', enabled: true },
+      ])
+
+      // Agent core entry was created because v2 config had no agent entry.
+      const agentEntry = configService
+        .getSnapshot()
+        .data.entries.find((entry) => entry.plugin === '@elysia-ai/plugin-agent')
+      expect(agentEntry?.id).toBe('core-agent')
+      expect(agentEntry?.config?.defaultModel).toBe('deepseek/model-00')
+
+      // Re-running quickSetup updates existing entry rather than creating a duplicate, and keeps ${secret:...} ref.
+      const updateResponse = await invokeControlPlaneRpc<{
+        readonly entryId: string
+        readonly secretKey?: string
+        readonly defaultModel: string
+      }>(harness.webui, 'llm/quickSetup', {
+        protocol: 'openai-compatible',
+        baseUrl: `${TEST_BASE_URL}:${String(mockServerPort)}/v1`,
+        apiKey: `\${secret:existing.ref}`,
+        providerId: 'deepseek',
+        modelId: 'deepseek/deepseek-chat',
+      })
+      expect(updateResponse.status).toBe(HTTP_OK)
+      expect(updateResponse.json.result?.entryId).toBe('llm-deepseek')
+      expect(updateResponse.json.result?.secretKey).toBeUndefined()
+      expect(updateResponse.json.result?.defaultModel).toBe('deepseek/deepseek-chat')
+      expect(
+        configService
+          .getSnapshot()
+          .data.entries.filter((entry) => entry.id.startsWith('llm-deepseek')),
+      ).toHaveLength(1)
+
+      // Discovery failure falls back gracefully to default model (gpt-4.1 / claude-sonnet-4-5).
+      const fallbackResponse = await invokeControlPlaneRpc<{
+        readonly defaultModel: string
+        readonly providerId: string
+      }>(harness.webui, 'llm/quickSetup', {
+        protocol: 'anthropic',
+        baseUrl: `${TEST_BASE_URL}:1`,
+        apiKey: 'sk-ant-fallback-test-1234',
+        setAsDefault: false,
+      })
+      expect(fallbackResponse.status).toBe(HTTP_OK)
+      expect(fallbackResponse.json.result?.providerId).toBe('anthropic')
+      expect(fallbackResponse.json.result?.defaultModel).toBe('deepseek/deepseek-chat')
+      const anthropicEntry = configService
+        .getSnapshot()
+        .data.entries.find((entry) => entry.id === 'llm-anthropic')
+      expect(anthropicEntry?.config?.models).toEqual(['claude-sonnet-4-5'])
+
+      // onboardingStatus now sees configured enabled providers with masked apiKey.
+      const afterStatus = await invokeControlPlaneRpc<{
+        readonly needsSetup: boolean
+        readonly hasConfiguredLlmProvider: boolean
+        readonly configuredProviders: readonly {
+          readonly providerId: string
+          readonly hasApiKey: boolean
+          readonly enabled: boolean
+        }[]
+      }>(harness.webui, 'agent/onboardingStatus', {})
+      expect(afterStatus.status).toBe(HTTP_OK)
+      expect(afterStatus.json.result?.hasConfiguredLlmProvider).toBe(true)
+      expect(afterStatus.json.result?.needsSetup).toBe(false)
+      expect(
+        afterStatus.json.result?.configuredProviders.every((provider) => provider.hasApiKey),
+      ).toBe(true)
+    },
+    QUICK_SETUP_TEST_TIMEOUT_MS,
+  )
 
   it('supports schemaVersion 1 quickSetup patching agent.defaultModel and exposes all 5 built-in system plugins with virtual entries', async () => {
     const harness = await createTempWebuiHarness(cleanups, {
