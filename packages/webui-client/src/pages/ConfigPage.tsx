@@ -8,12 +8,15 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { History, Power, RotateCw } from 'lucide-react'
 import { type JSX, useState } from 'react'
 import { JsoncEditor, type JsoncEditorPatchRequest } from '../components/JsoncEditor.tsx'
+import { LunarDiamondDot, StudioButton, useStudioToast } from '../components/ui/index.ts'
+import { ENTRY_STATUS_META, extractErrorMessage } from '../lib/display-labels.ts'
 import {
   type ControlPlaneRpcClient,
   isConfigConflictError,
   RpcClientError,
   STUDIO_QUERY_KEYS,
 } from '../lib/rpc-client.ts'
+import { useStudioStore } from '../lib/store.ts'
 
 const REVISIONS_FETCH_LIMIT = 15
 const PLUGINS_FETCH_LIMIT = 100
@@ -49,66 +52,102 @@ function PluginControlList(props: {
 }): JSX.Element {
   return (
     <div className="divide-y divide-[var(--studio-hairline)]">
-      {props.entries.map((entry) => (
-        <div key={entry.id} className="py-2 flex items-center justify-between gap-2 text-xs">
-          <div className="min-w-0">
-            <div className="studio-mono font-medium truncate">{entry.id}</div>
-            <div className="text-[11px] text-[var(--studio-ink-muted)] truncate">
-              {entry.plugin} · {entry.status}
+      {props.entries.map((entry) => {
+        const statusMeta = ENTRY_STATUS_META[entry.status]
+        return (
+          <div key={entry.id} className="py-2 flex items-center justify-between gap-2 text-xs">
+            <div className="min-w-0">
+              <div className="studio-mono font-medium truncate">{entry.id}</div>
+              <div className="flex items-center gap-1.5 text-[11px] text-[var(--studio-ink-muted)] truncate">
+                <LunarDiamondDot tone={statusMeta.tone} sizePx={5} />
+                <span>{statusMeta.label}</span>
+                <span className="truncate">· {entry.plugin}</span>
+              </div>
             </div>
+            {!props.isReadOnly && (
+              <div className="shrink-0 flex items-center gap-1">
+                <StudioButton
+                  variant="ghost"
+                  size="xs"
+                  isIconOnly
+                  icon={RotateCw}
+                  aria-label={`热重载 ${entry.id}`}
+                  title="重新加载此插件配置"
+                  onClick={() => props.onReload(entry.id)}
+                />
+                <StudioButton
+                  variant="ghost"
+                  size="xs"
+                  isIconOnly
+                  icon={Power}
+                  aria-label={`启停 ${entry.id}`}
+                  title={entry.enabled ? '停用此插件条目' : '启用此插件条目'}
+                  onClick={() => props.onToggle(entry.id, !entry.enabled)}
+                  className={
+                    entry.enabled ? 'text-[var(--studio-ok)]' : 'text-[var(--studio-ink-muted)]'
+                  }
+                />
+              </div>
+            )}
           </div>
-          {!props.isReadOnly && (
-            <div className="shrink-0 flex items-center gap-1">
-              <button
-                type="button"
-                aria-label={`热重载 ${entry.id}`}
-                onClick={() => props.onReload(entry.id)}
-                className="p-1 rounded border border-[var(--studio-hairline)] hover:bg-[var(--studio-surface-hover)] cursor-pointer"
-              >
-                <RotateCw className="w-3 h-3" />
-              </button>
-              <button
-                type="button"
-                aria-label={`启停 ${entry.id}`}
-                onClick={() => props.onToggle(entry.id, !entry.enabled)}
-                className={`p-1 rounded border cursor-pointer ${
-                  entry.enabled
-                    ? 'border-[var(--studio-ok-border)] text-[var(--studio-ok)]'
-                    : 'border-[var(--studio-hairline)] text-[var(--studio-ink-muted)]'
-                }`}
-              >
-                <Power className="w-3 h-3" />
-              </button>
-            </div>
-          )}
-        </div>
-      ))}
+        )
+      })}
     </div>
   )
+}
+
+function buildRevisionInspectorRecord(revision: ControlPlaneConfigRevision) {
+  return {
+    title: `修订版 #${String(revision.rev)}`,
+    subtitle: `${revision.actor} · ${new Date(revision.createdAt).toLocaleString()}`,
+    fields: {
+      summary: revision.summary,
+      changes: revision.patch,
+    },
+  }
 }
 
 function RevisionHistoryRail(props: {
   readonly source: 'db' | 'backup'
   readonly revisions: readonly ControlPlaneConfigRevision[]
+  readonly onInspectRevision: (revision: ControlPlaneConfigRevision) => void
 }): JSX.Element {
+  const sourceLabel = props.source === 'db' ? '数据库' : '本地备份'
   return (
     <div className="space-y-2 pt-4 studio-hairline-t">
-      <h2 className="text-xs font-semibold uppercase tracking-wider text-[var(--studio-ink-muted)] flex items-center gap-1.5">
+      <h2 className="studio-overline flex items-center gap-1.5">
         <History className="w-3.5 h-3.5" />
-        修订历史 ({props.source})
+        修订历史 ({sourceLabel})
       </h2>
       <div className="divide-y divide-[var(--studio-hairline)]">
-        {props.revisions.map((revision) => (
-          <div key={revision.rev} className="py-2 text-xs">
-            <div className="flex items-center justify-between studio-mono">
-              <span>rev #{revision.rev}</span>
-              <span className="text-[11px] text-[var(--studio-ink-muted)]">{revision.actor}</span>
+        {props.revisions.map((revision) => {
+          const hasDiff = revision.patch.length > 0
+          const content = (
+            <>
+              <div className="flex items-center justify-between studio-mono">
+                <span>修订版 #{revision.rev}</span>
+                <span className="text-[11px] text-[var(--studio-ink-muted)]">{revision.actor}</span>
+              </div>
+              <div className="text-[11px] text-[var(--studio-ink-secondary)] truncate mt-0.5">
+                {revision.summary}
+              </div>
+            </>
+          )
+          return hasDiff ? (
+            <button
+              key={revision.rev}
+              type="button"
+              onClick={() => props.onInspectRevision(revision)}
+              className="w-full py-2 text-left text-xs hover:bg-[var(--studio-surface-hover)] rounded-[var(--studio-radius-xs)] px-1 -mx-1 cursor-pointer"
+            >
+              {content}
+            </button>
+          ) : (
+            <div key={revision.rev} className="py-2 text-xs">
+              {content}
             </div>
-            <div className="text-[11px] text-[var(--studio-ink-secondary)] truncate mt-0.5">
-              {revision.summary}
-            </div>
-          </div>
-        ))}
+          )
+        })}
       </div>
     </div>
   )
@@ -116,6 +155,7 @@ function RevisionHistoryRail(props: {
 
 function useConfigMutations(rpcClient: ControlPlaneRpcClient) {
   const queryClient = useQueryClient()
+  const toast = useStudioToast()
   const [previewResult, setPreviewResult] = useState<ControlPlaneConfigPatchResult | null>(null)
   const [validationIssues, setValidationIssues] = useState<
     readonly ControlPlaneConfigValidationIssue[]
@@ -144,6 +184,7 @@ function useConfigMutations(rpcClient: ControlPlaneRpcClient) {
       setPreviewResult(result)
       if (!variables.isDryRun) {
         setLastCommittedRev(result.rev)
+        toast({ tone: 'success', message: `已保存配置（修订版 #${String(result.rev)}）` })
         void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.configMasked })
         void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.configRevisions })
       }
@@ -152,10 +193,8 @@ function useConfigMutations(rpcClient: ControlPlaneRpcClient) {
       const issues = extractValidationIssuesFromError(error)
       if (issues.length > 0) setValidationIssues(issues)
       const message = isConfigConflictError(error)
-        ? `并发写入冲突 (409 CONFIG_CONFLICT)：${error.message}`
-        : error instanceof Error
-          ? error.message
-          : '配置提交失败'
+        ? `配置已被其他人修改，请同步最新基线后重试：${error.message}`
+        : extractErrorMessage(error, '配置提交失败')
       setConflictMessage(message)
       if (isConfigConflictError(error)) {
         void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.configMasked })
@@ -175,23 +214,35 @@ function useConfigMutations(rpcClient: ControlPlaneRpcClient) {
 
 function usePluginControlMutations(rpcClient: ControlPlaneRpcClient) {
   const queryClient = useQueryClient()
+  const toast = useStudioToast()
   const refreshPlugins = () =>
     void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.diagnosticsPlugins })
 
   const toggleMutation = useMutation({
     mutationFn: (payload: { readonly id: string; readonly enabled: boolean }) =>
       rpcClient.call('plugins/toggle', payload),
-    onSuccess: refreshPlugins,
+    onSuccess: (_result, variables) => {
+      toast({
+        tone: 'success',
+        message: `插件「${variables.id}」已${variables.enabled ? '启用' : '停用'}`,
+      })
+      refreshPlugins()
+    },
   })
   const reloadMutation = useMutation({
     mutationFn: (id: string) => rpcClient.call('plugins/reload', { id }),
-    onSuccess: refreshPlugins,
+    onSuccess: (_result, id) => {
+      toast({ tone: 'success', message: `已重新加载插件「${id}」` })
+      refreshPlugins()
+    },
   })
   const secretMutation = useMutation({
     mutationFn: (payload: { readonly key: string; readonly value: string }) =>
       rpcClient.call('secrets/setKey', payload),
-    onSuccess: () =>
-      void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.configMasked }),
+    onSuccess: (_result, variables) => {
+      toast({ tone: 'success', message: `已更新密钥「${variables.key}」` })
+      void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.configMasked })
+    },
   })
   return { toggleMutation, reloadMutation, secretMutation }
 }
@@ -215,14 +266,15 @@ function useConfigPageQueries(rpcClient: ControlPlaneRpcClient) {
 }
 
 /**
- * View 2: Configuration & Plugin Management Studio with Form + JSONC editor, L0/L1/L2 preview,
- * `409 CONFIG_CONFLICT` protection, and revision history fallback (`db` or local backup).
+ * Configuration & Plugin Management Studio with dual-view Form + JSONC editor,
+ * impact preview, conflict protection, and clickable revision history.
  *
  * @param props - RPC client and RBAC read-only flag.
  * @returns Split borderless configuration workbench.
  */
 export function ConfigPage(props: ConfigPageProps): JSX.Element {
   const { rpcClient, isReadOnly = false } = props
+  const openInspector = useStudioStore((state) => state.openInspector)
   const configMutations = useConfigMutations(rpcClient)
   const controls = usePluginControlMutations(rpcClient)
   const { configQuery, revisionsQuery, pluginsQuery } = useConfigPageQueries(rpcClient)
@@ -248,9 +300,7 @@ export function ConfigPage(props: ConfigPageProps): JSX.Element {
       </div>
       <aside className="p-5 space-y-6 bg-[var(--studio-surface)]">
         <div className="space-y-2">
-          <h2 className="text-xs font-semibold uppercase tracking-wider text-[var(--studio-ink-muted)]">
-            插件条目与 L1 单子树重载
-          </h2>
+          <h2 className="studio-overline">插件运行控制</h2>
           <PluginControlList
             entries={pluginsQuery.data?.items ?? []}
             isReadOnly={isReadOnly}
@@ -261,6 +311,7 @@ export function ConfigPage(props: ConfigPageProps): JSX.Element {
         <RevisionHistoryRail
           source={revisionsQuery.data?.source ?? 'backup'}
           revisions={revisionsQuery.data?.items ?? []}
+          onInspectRevision={(revision) => openInspector(buildRevisionInspectorRecord(revision))}
         />
       </aside>
     </div>

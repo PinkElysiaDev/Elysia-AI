@@ -765,7 +765,19 @@ function renderRoutedWorkspace(params: ActiveWorkspaceParams): JSX.Element {
       )
     }
     case StudioRouteKind.SYSTEM_STATUS:
-      return <DashboardPage rpcClient={rpcClient} onNavigateRoute={params.onNavigateRoute} />
+      return (
+        <DashboardPage
+          rpcClient={rpcClient}
+          onNavigateRoute={params.onNavigateRoute}
+          onOpenPluginWorkbench={(packageName, entryId) =>
+            params.onNavigateRoute({
+              kind: StudioRouteKind.PLUGIN_DETAIL,
+              packageName,
+              entryId,
+            })
+          }
+        />
+      )
     case StudioRouteKind.SYSTEM_LOGS:
       return <LogsPage rpcClient={rpcClient} />
     case StudioRouteKind.SYSTEM_CONFIG:

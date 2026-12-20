@@ -1,25 +1,30 @@
 import type { ControlPlaneLogEntry, ControlPlaneLogLevel } from '@elysia-ai/webui/contracts'
 import { useQuery } from '@tanstack/react-query'
 import { useVirtualizer } from '@tanstack/react-virtual'
-import { Pause, Play, Search, Trash2 } from 'lucide-react'
+import { ChevronDown, ChevronRight, Copy, Pause, Play, Search, Trash2 } from 'lucide-react'
 import { type JSX, useEffect, useMemo, useRef, useState } from 'react'
+import {
+  LunarDiamondDot,
+  StudioButton,
+  StudioCollapse,
+  useStudioToast,
+} from '../components/ui/index.ts'
+import { LOG_LEVEL_META, LOG_LEVEL_OPTIONS } from '../lib/display-labels.ts'
 import { type ControlPlaneRpcClient, STUDIO_QUERY_KEYS } from '../lib/rpc-client.ts'
 import { useStudioStore } from '../lib/store.ts'
 
-const LOG_ROW_ESTIMATED_HEIGHT_PX = 30
+const LOG_ROW_ESTIMATED_HEIGHT_PX = 34
 const LOG_VIRTUAL_OVERSCAN = 12
 const INITIAL_LOGS_FETCH_LIMIT = 500
+const INITIAL_VIEWPORT_WIDTH_PX = 800
+const INITIAL_VIEWPORT_HEIGHT_PX = 480
 const TIME_SLICE_LENGTH = 8
+const FIELDS_JSON_INDENT = 2
 
-const LOG_LEVEL_OPTIONS: readonly ('all' | ControlPlaneLogLevel)[] = [
-  'all',
-  'trace',
-  'debug',
-  'info',
-  'warn',
-  'error',
-  'fatal',
-]
+const LOG_LEVEL_FILTER_OPTIONS: readonly {
+  readonly value: 'all' | ControlPlaneLogLevel
+  readonly label: string
+}[] = [{ value: 'all', label: '全部级别' }, ...LOG_LEVEL_OPTIONS]
 
 /** Props accepted by `LogsPage`. */
 export interface LogsPageProps {
@@ -27,15 +32,20 @@ export interface LogsPageProps {
   readonly rpcClient: ControlPlaneRpcClient
 }
 
-function getLogLevelClass(level: ControlPlaneLogLevel): string {
-  if (level === 'error' || level === 'fatal') return 'text-[var(--studio-danger)]'
-  if (level === 'warn') return 'text-[var(--studio-warn)]'
-  if (level === 'info') return 'text-[var(--studio-info)]'
-  return 'text-[var(--studio-ink-muted)]'
-}
-
 function formatLogTimestamp(timestamp: number): string {
   return new Date(timestamp).toTimeString().slice(0, TIME_SLICE_LENGTH)
+}
+
+function formatLogClipboardText(entry: ControlPlaneLogEntry): string {
+  const levelLabel = LOG_LEVEL_META[entry.level].label
+  const sourceLabel = entry.plugin ?? entry.scope
+  const header = `[${formatLogTimestamp(entry.timestamp)}] [${levelLabel}] [${sourceLabel}] ${entry.message}`
+  const extras: string[] = []
+  if (entry.traceId) extras.push(`traceId: ${entry.traceId}`)
+  if (entry.fields && Object.keys(entry.fields).length > 0) {
+    extras.push(JSON.stringify(entry.fields, null, FIELDS_JSON_INDENT))
+  }
+  return extras.length > 0 ? `${header}\n${extras.join('\n')}` : header
 }
 
 function isMatchingLogFilters(
@@ -61,22 +71,17 @@ function LogsToolbarActions(props: {
 }): JSX.Element {
   return (
     <>
-      <button
-        type="button"
+      <StudioButton
+        variant="secondary"
+        size="xs"
+        icon={props.isAutoFollow ? Pause : Play}
         onClick={props.onToggleFollow}
-        className="inline-flex items-center gap-1 px-2.5 py-1 text-xs border border-[var(--studio-hairline)] rounded hover:bg-[var(--studio-surface-hover)] cursor-pointer"
       >
-        {props.isAutoFollow ? <Pause className="w-3 h-3" /> : <Play className="w-3 h-3" />}
         {props.isAutoFollow ? '暂停跟随' : '恢复跟随'}
-      </button>
-      <button
-        type="button"
-        onClick={props.onClear}
-        className="inline-flex items-center gap-1 px-2.5 py-1 text-xs border border-[var(--studio-hairline)] rounded hover:bg-[var(--studio-surface-hover)] cursor-pointer"
-      >
-        <Trash2 className="w-3 h-3" />
+      </StudioButton>
+      <StudioButton variant="secondary" size="xs" icon={Trash2} onClick={props.onClear}>
         清空实时流
-      </button>
+      </StudioButton>
       <span className="text-[11px] studio-mono text-[var(--studio-ink-muted)]">
         {props.totalCount} 条
       </span>
@@ -96,15 +101,15 @@ function LogsFilterToolbar(props: {
 }): JSX.Element {
   return (
     <div className="px-4 py-2.5 flex flex-wrap items-center gap-2 bg-[var(--studio-surface)] studio-hairline-b shrink-0">
-      <div className="flex items-center gap-1.5 flex-1 min-w-[200px] px-2.5 py-1 border border-[var(--studio-hairline)] rounded bg-[var(--studio-canvas)]">
-        <Search className="w-3.5 h-3.5 text-[var(--studio-ink-muted)]" />
+      <div className="relative flex items-center flex-1 min-w-[200px]">
+        <Search className="w-3.5 h-3.5 text-[var(--studio-ink-muted)] absolute left-2.5 pointer-events-none" />
         <input
           type="text"
           aria-label="筛选日志关键字或 traceId"
           value={props.searchKeyword}
           onChange={(event) => props.onChangeKeyword(event.target.value)}
-          placeholder="过滤消息、插件名或 traceId..."
-          className="w-full bg-transparent text-xs outline-none"
+          placeholder="搜索日志内容、插件名或追踪标识…"
+          className="studio-input pl-8"
         />
       </div>
       <select
@@ -113,11 +118,11 @@ function LogsFilterToolbar(props: {
         onChange={(event) =>
           props.onChangeLevel(event.target.value as 'all' | ControlPlaneLogLevel)
         }
-        className="px-2 py-1 text-xs studio-mono border border-[var(--studio-hairline)] rounded bg-[var(--studio-canvas)]"
+        className="studio-input w-auto"
       >
-        {LOG_LEVEL_OPTIONS.map((level) => (
-          <option key={level} value={level}>
-            level: {level}
+        {LOG_LEVEL_FILTER_OPTIONS.map((option) => (
+          <option key={option.value} value={option.value}>
+            {option.label}
           </option>
         ))}
       </select>
@@ -133,50 +138,88 @@ function LogsFilterToolbar(props: {
 
 function VirtualLogRow(props: {
   readonly entry: ControlPlaneLogEntry
+  readonly index: number
   readonly startOffsetPx: number
-  readonly onInspect: () => void
+  readonly isExpanded: boolean
+  readonly measureRef: (node: HTMLElement | null) => void
+  readonly onToggleExpand: () => void
+  readonly onCopy: () => void
 }): JSX.Element {
-  const { entry } = props
+  const { entry, isExpanded } = props
+  const levelMeta = LOG_LEVEL_META[entry.level]
+  const hasFields = entry.fields !== undefined && Object.keys(entry.fields).length > 0
+
   return (
-    <button
-      type="button"
-      onClick={props.onInspect}
+    <div
+      ref={props.measureRef}
+      data-index={props.index}
+      data-testid={`log-row-${String(entry.seq)}`}
       style={{
         position: 'absolute',
         top: 0,
         left: 0,
         width: '100%',
-        height: `${LOG_ROW_ESTIMATED_HEIGHT_PX}px`,
-        transform: `translateY(${props.startOffsetPx}px)`,
+        transform: `translateY(${String(props.startOffsetPx)}px)`,
       }}
-      className="px-2 flex items-center gap-3 text-left text-xs studio-mono hover:bg-[var(--studio-surface-hover)] studio-hairline-b cursor-pointer"
+      className="studio-hairline-b bg-[var(--studio-canvas)]"
     >
-      <span className="w-16 shrink-0 text-[var(--studio-ink-muted)]">
-        {formatLogTimestamp(entry.timestamp)}
-      </span>
-      <span className={`w-12 shrink-0 uppercase font-semibold ${getLogLevelClass(entry.level)}`}>
-        {entry.level}
-      </span>
-      <span className="w-28 shrink-0 truncate text-[var(--studio-ink-secondary)]">
-        {entry.plugin ?? entry.scope}
-      </span>
-      <span className="flex-1 truncate text-[var(--studio-ink-primary)]">{entry.message}</span>
-    </button>
+      <div className="px-2 min-h-[34px] flex items-center gap-2 text-xs hover:bg-[var(--studio-surface-hover)]">
+        <button
+          type="button"
+          aria-expanded={isExpanded}
+          onClick={props.onToggleExpand}
+          className="flex-1 min-w-0 py-1.5 flex items-center gap-3 text-left cursor-pointer"
+        >
+          {isExpanded ? (
+            <ChevronDown className="w-3 h-3 shrink-0 text-[var(--studio-ink-muted)]" />
+          ) : (
+            <ChevronRight className="w-3 h-3 shrink-0 text-[var(--studio-ink-muted)]" />
+          )}
+          <span className="w-16 shrink-0 studio-mono text-[var(--studio-ink-muted)]">
+            {formatLogTimestamp(entry.timestamp)}
+          </span>
+          <span
+            className={`w-14 shrink-0 inline-flex items-center gap-1.5 font-medium ${levelMeta.textClass}`}
+          >
+            <LunarDiamondDot tone={levelMeta.tone} sizePx={5} />
+            {levelMeta.label}
+          </span>
+          <span className="w-28 shrink-0 truncate text-[var(--studio-ink-secondary)]">
+            {entry.plugin ?? entry.scope}
+          </span>
+          <span className="flex-1 truncate studio-mono text-[var(--studio-ink-primary)]">
+            {entry.message}
+          </span>
+        </button>
+        <StudioButton
+          variant="ghost"
+          size="xs"
+          isIconOnly
+          icon={Copy}
+          aria-label={`复制日志 ${String(entry.seq)}`}
+          title="复制此条日志"
+          onClick={props.onCopy}
+        />
+      </div>
+      <StudioCollapse isOpen={isExpanded}>
+        <div className="px-9 pb-3 pt-1 space-y-2 text-xs">
+          <pre className="whitespace-pre-wrap break-all studio-mono text-[11px] leading-relaxed text-[var(--studio-ink-primary)] bg-[var(--studio-surface)] p-2.5 rounded-[var(--studio-radius-sm)] border border-[var(--studio-hairline)]">
+            {entry.message}
+          </pre>
+          {(entry.traceId !== undefined || hasFields) && (
+            <div className="space-y-1 text-[11px] text-[var(--studio-ink-muted)] studio-mono">
+              {entry.traceId !== undefined && <div>追踪标识: {entry.traceId}</div>}
+              {hasFields && (
+                <pre className="whitespace-pre-wrap break-all p-2 rounded-[var(--studio-radius-xs)] bg-[var(--studio-surface-subtle)]">
+                  {JSON.stringify(entry.fields, null, FIELDS_JSON_INDENT)}
+                </pre>
+              )}
+            </div>
+          )}
+        </div>
+      </StudioCollapse>
+    </div>
   )
-}
-
-function buildLogInspectorRecord(entry: ControlPlaneLogEntry) {
-  return {
-    title: `Log #${entry.seq}`,
-    subtitle: entry.scope,
-    fields: {
-      level: entry.level,
-      plugin: entry.plugin ?? 'kernel',
-      traceId: entry.traceId ?? '—',
-      message: entry.message,
-      fields: entry.fields ?? {},
-    },
-  }
 }
 
 function useFilteredLogs(
@@ -204,7 +247,9 @@ function useFilteredLogs(
 function VirtualLogsViewport(props: {
   readonly logs: readonly ControlPlaneLogEntry[]
   readonly isAutoFollow: boolean
-  readonly onInspect: (entry: ControlPlaneLogEntry) => void
+  readonly expandedSeqs: ReadonlySet<number>
+  readonly onToggleExpand: (seq: number) => void
+  readonly onCopyEntry: (entry: ControlPlaneLogEntry) => void
 }): JSX.Element {
   const scrollContainerRef = useRef<HTMLDivElement | null>(null)
   const virtualizer = useVirtualizer({
@@ -212,6 +257,7 @@ function VirtualLogsViewport(props: {
     getScrollElement: () => scrollContainerRef.current,
     estimateSize: () => LOG_ROW_ESTIMATED_HEIGHT_PX,
     overscan: LOG_VIRTUAL_OVERSCAN,
+    initialRect: { width: INITIAL_VIEWPORT_WIDTH_PX, height: INITIAL_VIEWPORT_HEIGHT_PX },
   })
 
   useEffect(() => {
@@ -222,7 +268,7 @@ function VirtualLogsViewport(props: {
 
   return (
     <div ref={scrollContainerRef} className="flex-1 overflow-y-auto px-4 py-2">
-      <div style={{ height: `${virtualizer.getTotalSize()}px`, position: 'relative' }}>
+      <div style={{ height: `${String(virtualizer.getTotalSize())}px`, position: 'relative' }}>
         {virtualizer.getVirtualItems().map((virtualRow) => {
           const entry = props.logs[virtualRow.index]
           if (!entry) return null
@@ -230,8 +276,12 @@ function VirtualLogsViewport(props: {
             <VirtualLogRow
               key={entry.seq}
               entry={entry}
+              index={virtualRow.index}
               startOffsetPx={virtualRow.start}
-              onInspect={() => props.onInspect(entry)}
+              isExpanded={props.expandedSeqs.has(entry.seq)}
+              measureRef={virtualizer.measureElement}
+              onToggleExpand={() => props.onToggleExpand(entry.seq)}
+              onCopy={() => props.onCopyEntry(entry)}
             />
           )
         })}
@@ -241,19 +291,38 @@ function VirtualLogsViewport(props: {
 }
 
 /**
- * View 4: Virtualized Live Logs Stream (`@tanstack/react-virtual`) smoothly rendering
- * 10,000+ redacted kernel log lines with instant level/plugin/traceId filtering.
+ * Virtualized Live Logs Stream smoothly rendering kernel and plugin log lines
+ * with Chinese level labels, expandable multi-line details (`StudioCollapse`), and copy action.
  *
  * @param props - RPC client for initial ring-buffer hydration.
  * @returns Full-height virtualized log viewer.
  */
 export function LogsPage(props: LogsPageProps): JSX.Element {
   const clearLiveLogs = useStudioStore((state) => state.clearLiveLogs)
-  const openInspector = useStudioStore((state) => state.openInspector)
+  const toast = useStudioToast()
   const [levelFilter, setLevelFilter] = useState<'all' | ControlPlaneLogLevel>('all')
   const [searchKeyword, setSearchKeyword] = useState('')
   const [isAutoFollow, setIsAutoFollow] = useState(true)
+  const [expandedSeqs, setExpandedSeqs] = useState<ReadonlySet<number>>(() => new Set())
   const filteredLogs = useFilteredLogs(props.rpcClient, levelFilter, searchKeyword)
+
+  const handleToggleExpand = (seq: number): void => {
+    setExpandedSeqs((prev) => {
+      const next = new Set(prev)
+      if (next.has(seq)) next.delete(seq)
+      else next.add(seq)
+      return next
+    })
+  }
+
+  const handleCopyEntry = async (entry: ControlPlaneLogEntry): Promise<void> => {
+    try {
+      await navigator.clipboard?.writeText(formatLogClipboardText(entry))
+      toast({ tone: 'success', message: '已复制日志内容' })
+    } catch {
+      toast({ tone: 'error', message: '复制失败，请检查剪贴板权限' })
+    }
+  }
 
   return (
     <div className="h-full flex flex-col">
@@ -270,7 +339,9 @@ export function LogsPage(props: LogsPageProps): JSX.Element {
       <VirtualLogsViewport
         logs={filteredLogs}
         isAutoFollow={isAutoFollow}
-        onInspect={(entry) => openInspector(buildLogInspectorRecord(entry))}
+        expandedSeqs={expandedSeqs}
+        onToggleExpand={handleToggleExpand}
+        onCopyEntry={(entry) => void handleCopyEntry(entry)}
       />
     </div>
   )

@@ -5,7 +5,6 @@ import type {
   ControlPlaneMemoryNamespaceType,
   ControlPlaneMemoryVisibility,
 } from '@elysia-ai/webui/contracts'
-import * as Dialog from '@radix-ui/react-dialog'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import {
   AlertTriangle,
@@ -17,10 +16,17 @@ import {
   Plus,
   RefreshCw,
   Trash2,
-  X,
 } from 'lucide-react'
 import { type JSX, useState } from 'react'
 import { ConfirmDialog } from '../components/ConfirmDialog.tsx'
+import {
+  StudioButton,
+  StudioModal,
+  type StudioTabItem,
+  StudioTabStrip,
+  useStudioToast,
+} from '../components/ui/index.ts'
+import { buildLabeledOptions, STUDIO_TONE_CLASSES } from '../lib/display-labels.ts'
 import {
   type ControlPlaneRpcClient,
   isServiceUnavailableError,
@@ -33,32 +39,46 @@ const MIN_CONFIDENCE = 0
 const MAX_CONFIDENCE = 1
 const CONFIDENCE_STEP = 0.05
 const CONTENT_TEXTAREA_ROWS = 4
+const MS_PER_MINUTE = 60_000
+const MS_PER_HOUR = 3_600_000
+const MS_PER_DAY = 86_400_000
+const PERCENT_MULTIPLIER = 100
 
 type ScopeFilterOption = 'all' | ControlPlaneMemoryNamespaceType
 type CategoryFilterOption = 'all' | ControlPlaneMemoryCategory
 
-const NAMESPACE_TABS: ReadonlyArray<{
-  readonly id: ScopeFilterOption
-  readonly label: string
-  readonly placeholder: string
-}> = [
-  { id: 'all', label: '全部维度', placeholder: '按 namespaceId 筛选（可选）' },
-  { id: 'global', label: '全局 (global)', placeholder: '*' },
-  { id: 'guild', label: '服务器/群组 (guild)', placeholder: '例如 onebot:g_10086' },
-  { id: 'channel', label: '频道 (channel)', placeholder: '例如 onebot:10086' },
-  { id: 'user', label: '用户 (user)', placeholder: '例如 usr_01' },
+const NAMESPACE_LABEL_BY_TYPE: Readonly<Record<ControlPlaneMemoryNamespaceType, string>> = {
+  global: '全局',
+  guild: '群组',
+  channel: '频道',
+  user: '用户',
+}
+
+const NAMESPACE_PLACEHOLDER_BY_TYPE: Readonly<Record<ScopeFilterOption, string>> = {
+  all: '按范围标识筛选（可选）',
+  global: '*',
+  guild: '例如 onebot:g_10086',
+  channel: '例如 onebot:10086',
+  user: '例如 usr_01',
+}
+
+const NAMESPACE_TAB_ITEMS: readonly StudioTabItem[] = [
+  { id: 'all', label: '全部维度' },
+  ...buildLabeledOptions(NAMESPACE_LABEL_BY_TYPE).map((opt) => ({
+    id: opt.value,
+    label: opt.label,
+  })),
 ]
 
-const MEMORY_CATEGORIES: ReadonlyArray<{
-  readonly id: ControlPlaneMemoryCategory
-  readonly label: string
-}> = [
-  { id: 'fact', label: '事实 (fact)' },
-  { id: 'preference', label: '偏好 (preference)' },
-  { id: 'rule', label: '规则 (rule)' },
-  { id: 'summary', label: '摘要 (summary)' },
-  { id: 'episode', label: '事件 (episode)' },
-]
+const CATEGORY_LABEL_BY_ID: Readonly<Record<ControlPlaneMemoryCategory, string>> = {
+  fact: '事实',
+  preference: '偏好',
+  rule: '规则',
+  summary: '摘要',
+  episode: '事件',
+}
+
+const MEMORY_CATEGORY_OPTIONS = buildLabeledOptions(CATEGORY_LABEL_BY_ID)
 
 interface MemoryDraftFormState {
   readonly id?: string
@@ -107,9 +127,22 @@ function createInitialDraft(
   }
 }
 
-function resolveNamespacePlaceholder(scope: ControlPlaneMemoryNamespaceType): string {
-  const tab = NAMESPACE_TABS.find((item) => item.id === scope)
-  return tab?.placeholder ?? ''
+function buildMemoryTooltip(item: ControlPlaneAgentMemoryItem): string {
+  return [
+    `ID: ${item.id}`,
+    item.sourceSessionId ? `来源会话: ${item.sourceSessionId}` : null,
+    `更新于: ${new Date(item.updatedAt).toLocaleString()}`,
+  ]
+    .filter(Boolean)
+    .join(' · ')
+}
+
+function formatRelativeTime(timestampMs: number): string {
+  const elapsedMs = Math.max(0, Date.now() - timestampMs)
+  if (elapsedMs < MS_PER_MINUTE) return '刚刚'
+  if (elapsedMs < MS_PER_HOUR) return `${String(Math.floor(elapsedMs / MS_PER_MINUTE))} 分钟前`
+  if (elapsedMs < MS_PER_DAY) return `${String(Math.floor(elapsedMs / MS_PER_HOUR))} 小时前`
+  return `${String(Math.floor(elapsedMs / MS_PER_DAY))} 天前`
 }
 
 function buildUpdateMemoryPayload(draft: MemoryDraftFormState): AgentUpdateMemoryInput {
@@ -140,49 +173,36 @@ function MemoryFilterToolbar(props: {
   readonly onRefresh: () => void
   readonly onCreateNew: () => void
 }): JSX.Element {
-  const activeTab = NAMESPACE_TABS.find((tab) => tab.id === props.scopeFilter) ?? NAMESPACE_TABS[0]
-
   return (
     <div className="space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div role="tablist" aria-label="四维记忆维度切换" className="flex flex-wrap gap-1.5">
-          {NAMESPACE_TABS.map((tab) => (
-            <button
-              key={tab.id}
-              role="tab"
-              type="button"
-              aria-selected={props.scopeFilter === tab.id}
-              onClick={() => props.onScopeChange(tab.id)}
-              className={`px-2.5 py-1 text-xs rounded border cursor-pointer ${
-                props.scopeFilter === tab.id
-                  ? 'border-[var(--studio-accent)] bg-[var(--studio-accent-soft)] text-[var(--studio-accent-ink)] font-medium'
-                  : 'border-[var(--studio-hairline)] text-[var(--studio-ink-secondary)] hover:bg-[var(--studio-surface-hover)]'
-              }`}
-            >
-              {tab.label}
-            </button>
-          ))}
-        </div>
+        <StudioTabStrip
+          items={NAMESPACE_TAB_ITEMS}
+          activeId={props.scopeFilter}
+          onSelect={(id) => props.onScopeChange(id as ScopeFilterOption)}
+          layoutGroupId="memory-namespace-tabs"
+          ariaLabel="记忆归属维度切换"
+        />
         <div className="flex items-center gap-2">
-          <button
-            type="button"
+          <StudioButton
+            variant="secondary"
+            size="xs"
+            icon={RefreshCw}
             disabled={props.isFetching}
             onClick={props.onRefresh}
-            className="inline-flex items-center gap-1 px-2.5 py-1 text-xs rounded border border-[var(--studio-hairline)] hover:bg-[var(--studio-surface-hover)] cursor-pointer disabled:opacity-50"
           >
-            <RefreshCw className="w-3.5 h-3.5" />
             刷新
-          </button>
+          </StudioButton>
           {!props.isReadOnly && (
-            <button
-              type="button"
+            <StudioButton
+              variant="primary"
+              size="xs"
+              icon={Plus}
               data-testid="memory-create-button"
               onClick={props.onCreateNew}
-              className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded bg-[var(--studio-accent)] text-white cursor-pointer"
             >
-              <Plus className="w-3.5 h-3.5" />
               新建记忆
-            </button>
+            </StudioButton>
           )}
         </div>
       </div>
@@ -193,18 +213,18 @@ function MemoryFilterToolbar(props: {
           aria-label="按命名空间 ID 筛选"
           value={props.namespaceIdFilter}
           onChange={(event) => props.onNamespaceIdChange(event.target.value)}
-          placeholder={activeTab?.placeholder ?? 'namespaceId'}
-          className="w-56 px-2.5 py-1.5 text-xs studio-mono rounded border border-[var(--studio-hairline)] bg-[var(--studio-canvas)] outline-none focus:border-[var(--studio-accent)]"
+          placeholder={NAMESPACE_PLACEHOLDER_BY_TYPE[props.scopeFilter]}
+          className="studio-input studio-mono w-56"
         />
         <select
           aria-label="按记忆分类筛选"
           value={props.categoryFilter}
           onChange={(event) => props.onCategoryChange(event.target.value as CategoryFilterOption)}
-          className="px-2.5 py-1.5 text-xs rounded border border-[var(--studio-hairline)] bg-[var(--studio-canvas)]"
+          className="studio-input w-auto"
         >
           <option value="all">全部分类</option>
-          {MEMORY_CATEGORIES.map((category) => (
-            <option key={category.id} value={category.id}>
+          {MEMORY_CATEGORY_OPTIONS.map((category) => (
+            <option key={category.value} value={category.value}>
               {category.label}
             </option>
           ))}
@@ -216,7 +236,7 @@ function MemoryFilterToolbar(props: {
             checked={props.allowPrivate}
             onChange={(event) => props.onAllowPrivateChange(event.target.checked)}
           />
-          包含私密记忆 (private)
+          包含私密记忆
         </label>
       </div>
     </div>
@@ -230,53 +250,60 @@ function MemoryEditorModal(props: {
   readonly onChange: (next: MemoryDraftFormState) => void
   readonly onClose: () => void
   readonly onSubmit: () => void
-}): JSX.Element | null {
+}): JSX.Element {
   const { draft } = props
-  if (draft === null) return null
-
-  const isEditing = draft.id !== undefined
+  const isEditing = draft?.id !== undefined
   const isValid =
+    draft !== null &&
     draft.namespaceId.trim().length > 0 &&
     draft.title.trim().length > 0 &&
     draft.content.trim().length > 0
 
   return (
-    <Dialog.Root
-      open
-      onOpenChange={(open) => {
-        if (!open && !props.isPending) props.onClose()
-      }}
+    <StudioModal
+      isOpen={draft !== null}
+      onClose={props.onClose}
+      isDismissible={!props.isPending}
+      size="md"
+      icon={Brain}
+      title={isEditing ? '编辑长期记忆' : '新建长期记忆'}
+      testId="memory-editor-dialog"
+      footer={
+        <>
+          <StudioButton
+            variant="secondary"
+            size="sm"
+            disabled={props.isPending}
+            onClick={props.onClose}
+          >
+            取消
+          </StudioButton>
+          <StudioButton
+            variant="primary"
+            size="sm"
+            data-testid="memory-save-button"
+            disabled={!isValid}
+            isLoading={props.isPending}
+            onClick={props.onSubmit}
+          >
+            {props.isPending ? '保存中…' : '保存记忆'}
+          </StudioButton>
+        </>
+      }
     >
-      <Dialog.Portal>
-        <Dialog.Overlay className="fixed inset-0 z-50 bg-black/45 backdrop-blur-[1px]" />
-        <Dialog.Content
-          data-testid="memory-editor-dialog"
-          className="fixed left-1/2 top-1/2 z-50 w-full max-w-lg -translate-x-1/2 -translate-y-1/2 rounded-lg border border-[var(--studio-hairline)] bg-[var(--studio-surface)] p-5 shadow-xl space-y-3"
-        >
-          <div className="flex items-center justify-between">
-            <Dialog.Title className="text-sm font-semibold">
-              {isEditing ? '编辑长期记忆' : '新建长期记忆'}
-            </Dialog.Title>
-            <button
-              type="button"
-              aria-label="关闭编辑弹窗"
-              onClick={props.onClose}
-              className="p-1 rounded text-[var(--studio-ink-muted)] hover:bg-[var(--studio-surface-hover)] cursor-pointer"
-            >
-              <X className="w-3.5 h-3.5" />
-            </button>
-          </div>
+      {draft !== null && (
+        <div className="space-y-3 pt-1">
           {props.errorMessage && (
             <div
               role="alert"
-              className="px-2.5 py-1.5 rounded border border-[var(--studio-danger-border)] bg-[var(--studio-danger-soft)] text-[var(--studio-danger)] text-xs"
+              className={`px-2.5 py-1.5 rounded-[var(--studio-radius-sm)] border ${STUDIO_TONE_CLASSES.danger} text-xs`}
             >
               保存失败：{props.errorMessage}
             </div>
           )}
           <div className="grid grid-cols-2 gap-2.5 text-xs">
             <label className="space-y-1">
-              <span className="text-[var(--studio-ink-secondary)]">维度 (namespaceType)</span>
+              <span className="text-[var(--studio-ink-secondary)]">归属范围</span>
               <select
                 aria-label="记忆维度"
                 value={draft.namespaceType}
@@ -288,27 +315,27 @@ function MemoryEditorModal(props: {
                     namespaceId: nextType === 'global' ? '*' : draft.namespaceId,
                   })
                 }}
-                className="w-full px-2 py-1.5 rounded border border-[var(--studio-hairline)] bg-[var(--studio-canvas)]"
+                className="studio-input"
               >
-                <option value="global">global</option>
-                <option value="guild">guild</option>
-                <option value="channel">channel</option>
-                <option value="user">user</option>
+                <option value="global">全局</option>
+                <option value="guild">群组</option>
+                <option value="channel">频道</option>
+                <option value="user">用户</option>
               </select>
             </label>
             <label className="space-y-1">
-              <span className="text-[var(--studio-ink-secondary)]">命名空间 ID</span>
+              <span className="text-[var(--studio-ink-secondary)]">范围标识</span>
               <input
                 type="text"
                 aria-label="记忆命名空间 ID"
                 value={draft.namespaceId}
-                placeholder={resolveNamespacePlaceholder(draft.namespaceType)}
+                placeholder={NAMESPACE_PLACEHOLDER_BY_TYPE[draft.namespaceType]}
                 onChange={(event) => props.onChange({ ...draft, namespaceId: event.target.value })}
-                className="w-full px-2 py-1.5 studio-mono rounded border border-[var(--studio-hairline)] bg-[var(--studio-canvas)]"
+                className="studio-input studio-mono"
               />
             </label>
             <label className="space-y-1">
-              <span className="text-[var(--studio-ink-secondary)]">分类 (category)</span>
+              <span className="text-[var(--studio-ink-secondary)]">分类</span>
               <select
                 aria-label="记忆分类"
                 value={draft.category}
@@ -318,17 +345,17 @@ function MemoryEditorModal(props: {
                     category: event.target.value as ControlPlaneMemoryCategory,
                   })
                 }
-                className="w-full px-2 py-1.5 rounded border border-[var(--studio-hairline)] bg-[var(--studio-canvas)]"
+                className="studio-input"
               >
-                {MEMORY_CATEGORIES.map((category) => (
-                  <option key={category.id} value={category.id}>
+                {MEMORY_CATEGORY_OPTIONS.map((category) => (
+                  <option key={category.value} value={category.value}>
                     {category.label}
                   </option>
                 ))}
               </select>
             </label>
             <label className="space-y-1">
-              <span className="text-[var(--studio-ink-secondary)]">可见性 (visibility)</span>
+              <span className="text-[var(--studio-ink-secondary)]">可见性</span>
               <select
                 aria-label="记忆可见性"
                 value={draft.visibility}
@@ -338,10 +365,10 @@ function MemoryEditorModal(props: {
                     visibility: event.target.value as ControlPlaneMemoryVisibility,
                   })
                 }
-                className="w-full px-2 py-1.5 rounded border border-[var(--studio-hairline)] bg-[var(--studio-canvas)]"
+                className="studio-input"
               >
-                <option value="public">公开 (public)</option>
-                <option value="private">私密 (private)</option>
+                <option value="public">公开</option>
+                <option value="private">私密</option>
               </select>
             </label>
           </div>
@@ -354,7 +381,7 @@ function MemoryEditorModal(props: {
               value={draft.title}
               onChange={(event) => props.onChange({ ...draft, title: event.target.value })}
               placeholder="简短摘要标题"
-              className="w-full px-2.5 py-1.5 rounded border border-[var(--studio-hairline)] bg-[var(--studio-canvas)]"
+              className="studio-input"
             />
           </label>
           <label className="block space-y-1 text-xs">
@@ -364,13 +391,13 @@ function MemoryEditorModal(props: {
               rows={CONTENT_TEXTAREA_ROWS}
               value={draft.content}
               onChange={(event) => props.onChange({ ...draft, content: event.target.value })}
-              placeholder="输入结构化记忆事实、偏好或规则..."
-              className="w-full px-2.5 py-1.5 rounded border border-[var(--studio-hairline)] bg-[var(--studio-canvas)] resize-y"
+              placeholder="输入需要长期记住的事实、偏好或规则..."
+              className="studio-input h-auto py-2 resize-y"
             />
           </label>
           <label className="block space-y-1 text-xs">
             <span className="text-[var(--studio-ink-secondary)]">
-              置信度 ({draft.confidence.toFixed(2)})
+              可信度 ({Math.round(draft.confidence * PERCENT_MULTIPLIER)}%)
             </span>
             <input
               type="number"
@@ -379,40 +406,44 @@ function MemoryEditorModal(props: {
               max={MAX_CONFIDENCE}
               step={CONFIDENCE_STEP}
               value={draft.confidence}
-              onChange={(event) =>
+              onChange={(event) => {
+                const parsedConfidence = Number(event.target.value)
                 props.onChange({
                   ...draft,
-                  confidence: Number.isFinite(Number(event.target.value))
-                    ? Number(event.target.value)
+                  confidence: Number.isFinite(parsedConfidence)
+                    ? parsedConfidence
                     : DEFAULT_CONFIDENCE,
                 })
-              }
-              className="w-28 px-2 py-1 studio-mono rounded border border-[var(--studio-hairline)] bg-[var(--studio-canvas)]"
+              }}
+              className="studio-input studio-mono w-28"
             />
           </label>
+        </div>
+      )}
+    </StudioModal>
+  )
+}
 
-          <div className="flex justify-end gap-2 pt-2">
-            <button
-              type="button"
-              disabled={props.isPending}
-              onClick={props.onClose}
-              className="px-3 py-1.5 text-xs rounded border border-[var(--studio-hairline)] cursor-pointer"
-            >
-              取消
-            </button>
-            <button
-              type="button"
-              data-testid="memory-save-button"
-              disabled={!isValid || props.isPending}
-              onClick={props.onSubmit}
-              className="px-3 py-1.5 text-xs font-medium rounded bg-[var(--studio-accent)] text-white disabled:opacity-45 cursor-pointer"
-            >
-              {props.isPending ? '保存中…' : '保存记忆'}
-            </button>
-          </div>
-        </Dialog.Content>
-      </Dialog.Portal>
-    </Dialog.Root>
+function ConfidenceMeter(props: {
+  readonly confidence: number
+  readonly tooltip: string
+}): JSX.Element {
+  const percent = Math.round(
+    Math.min(MAX_CONFIDENCE, Math.max(MIN_CONFIDENCE, props.confidence)) * PERCENT_MULTIPLIER,
+  )
+  return (
+    <span className="inline-flex items-center gap-1.5" title={props.tooltip}>
+      <span
+        aria-hidden
+        className="w-16 h-1.5 rounded-full bg-[var(--studio-surface-subtle)] overflow-hidden"
+      >
+        <span
+          style={{ width: `${String(percent)}%` }}
+          className="block h-full rounded-full bg-[var(--studio-accent)]"
+        />
+      </span>
+      <span className="studio-mono text-[11px]">{percent}%</span>
+    </span>
   )
 }
 
@@ -424,7 +455,7 @@ function MemoryCardList(props: {
 }): JSX.Element {
   if (props.items.length === 0) {
     return (
-      <div className="py-12 text-center text-xs text-[var(--studio-ink-muted)] border border-dashed border-[var(--studio-hairline)] rounded">
+      <div className="py-12 text-center text-xs text-[var(--studio-ink-muted)] border border-dashed border-[var(--studio-hairline)] rounded-[var(--studio-radius-md)]">
         当前筛选条件下暂无长期记忆条目。
       </div>
     )
@@ -432,69 +463,82 @@ function MemoryCardList(props: {
 
   return (
     <div className="space-y-2.5">
-      {props.items.map((item) => (
-        <article
-          key={item.id}
-          data-testid={`memory-card-${item.id}`}
-          className="p-3.5 rounded border border-[var(--studio-hairline)] bg-[var(--studio-surface)] space-y-1.5"
-        >
-          <div className="flex flex-wrap items-start justify-between gap-2">
-            <div className="space-y-1 min-w-0">
-              <div className="flex flex-wrap items-center gap-1.5 text-xs">
-                <span className="font-semibold text-[var(--studio-ink-primary)]">{item.title}</span>
-                <span className="px-1.5 py-0.5 rounded bg-[var(--studio-accent-soft)] text-[var(--studio-accent-ink)] studio-mono text-[10px]">
-                  {item.namespaceType}:{item.namespaceId}
-                </span>
-                <span className="px-1.5 py-0.5 rounded border border-[var(--studio-hairline)] text-[var(--studio-ink-secondary)] studio-mono text-[10px]">
-                  {item.category}
-                </span>
-                {item.visibility === 'private' && (
-                  <span className="inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded border border-[var(--studio-warn-border)] bg-[var(--studio-warn-soft)] text-[var(--studio-warn)] text-[10px]">
-                    <Lock className="w-2.5 h-2.5" />
-                    private
+      {props.items.map((item) => {
+        const namespaceLabel = NAMESPACE_LABEL_BY_TYPE[item.namespaceType]
+        const categoryLabel = CATEGORY_LABEL_BY_ID[item.category]
+        const rawTooltip = buildMemoryTooltip(item)
+
+        return (
+          <article
+            key={item.id}
+            data-testid={`memory-card-${item.id}`}
+            className="studio-crystal p-3.5 space-y-2"
+          >
+            <div className="flex flex-wrap items-start justify-between gap-2">
+              <div className="space-y-1 min-w-0">
+                <div className="flex flex-wrap items-center gap-1.5 text-xs">
+                  <span className="font-semibold text-[var(--studio-ink-primary)]">
+                    {item.title}
                   </span>
-                )}
+                  <span className="px-1.5 py-0.5 rounded-[var(--studio-radius-xs)] bg-[var(--studio-accent-soft)] text-[var(--studio-accent-ink)] text-[10px]">
+                    {namespaceLabel}
+                    {item.namespaceId !== '*' ? ` · ${item.namespaceId}` : ''}
+                  </span>
+                  <span className="px-1.5 py-0.5 rounded-[var(--studio-radius-xs)] border border-[var(--studio-hairline)] text-[var(--studio-ink-secondary)] text-[10px]">
+                    {categoryLabel}
+                  </span>
+                  {item.visibility === 'private' && (
+                    <span
+                      className={`inline-flex items-center gap-0.5 px-1.5 py-0.5 rounded-[var(--studio-radius-xs)] border ${STUDIO_TONE_CLASSES.warn} text-[10px]`}
+                    >
+                      <Lock className="w-2.5 h-2.5" />
+                      私密
+                    </span>
+                  )}
+                </div>
+                <p className="text-xs whitespace-pre-wrap text-[var(--studio-ink-secondary)]">
+                  {item.content}
+                </p>
               </div>
-              <p className="text-xs whitespace-pre-wrap text-[var(--studio-ink-secondary)]">
-                {item.content}
-              </p>
+              {!props.isReadOnly && (
+                <div className="flex items-center gap-1 shrink-0">
+                  <StudioButton
+                    variant="ghost"
+                    size="xs"
+                    isIconOnly
+                    icon={Pencil}
+                    aria-label={`编辑记忆 ${item.title}`}
+                    onClick={() => props.onEdit(item)}
+                  />
+                  <StudioButton
+                    variant="danger-ghost"
+                    size="xs"
+                    isIconOnly
+                    icon={Trash2}
+                    aria-label={`删除记忆 ${item.title}`}
+                    onClick={() => props.onRequestDelete(item)}
+                  />
+                </div>
+              )}
             </div>
-            {!props.isReadOnly && (
-              <div className="flex items-center gap-1 shrink-0">
-                <button
-                  type="button"
-                  aria-label={`编辑记忆 ${item.title}`}
-                  onClick={() => props.onEdit(item)}
-                  className="p-1.5 rounded border border-[var(--studio-hairline)] hover:bg-[var(--studio-surface-hover)] cursor-pointer"
-                >
-                  <Pencil className="w-3.5 h-3.5" />
-                </button>
-                <button
-                  type="button"
-                  aria-label={`删除记忆 ${item.title}`}
-                  onClick={() => props.onRequestDelete(item)}
-                  className="p-1.5 rounded border border-[var(--studio-danger-border)] text-[var(--studio-danger)] hover:bg-[var(--studio-danger-soft)] cursor-pointer"
-                >
-                  <Trash2 className="w-3.5 h-3.5" />
-                </button>
-              </div>
-            )}
-          </div>
-          <div className="flex flex-wrap items-center gap-3 text-[11px] studio-mono text-[var(--studio-ink-muted)]">
-            <span>id={item.id}</span>
-            <span>confidence={item.confidence.toFixed(2)}</span>
-            {item.sourceSessionId && <span>session={item.sourceSessionId}</span>}
-          </div>
-        </article>
-      ))}
+            <div
+              title={rawTooltip}
+              className="flex flex-wrap items-center justify-between gap-3 pt-1.5 studio-hairline-t text-[11px] text-[var(--studio-ink-muted)]"
+            >
+              <span>更新于 {formatRelativeTime(item.updatedAt)}</span>
+              <ConfidenceMeter confidence={item.confidence} tooltip={rawTooltip} />
+            </div>
+          </article>
+        )
+      })}
     </div>
   )
 }
 
 /**
- * View 5: Four-Dimension Long-Term Memory Browser (`global` / `guild` / `channel` / `user`)
+ * Four-Dimension Long-Term Memory Browser (`global` / `guild` / `channel` / `user`)
  * wired to `agent/listMemories` and `agent/updateMemory`, with category/privacy filters,
- * pagination, read-only observer guard, confirmed deletion, and 503 Agent-offline banner.
+ * pagination, read-only observer guard, confirmed deletion, and service-offline banner.
  *
  * @param props - Strongly typed RPC client and read-only role flag.
  * @returns Interactive four-dimension Memory Browser workspace.
@@ -502,6 +546,7 @@ function MemoryCardList(props: {
 export function MemoryPage(props: MemoryPageProps): JSX.Element {
   const { rpcClient, isReadOnly = false } = props
   const queryClient = useQueryClient()
+  const toast = useStudioToast()
   const [scopeFilter, setScopeFilter] = useState<ScopeFilterOption>('all')
   const [namespaceIdFilter, setNamespaceIdFilter] = useState('')
   const [categoryFilter, setCategoryFilter] = useState<CategoryFilterOption>('all')
@@ -530,9 +575,13 @@ export function MemoryPage(props: MemoryPageProps): JSX.Element {
 
   const saveMutation = useMutation({
     mutationFn: (payload: AgentUpdateMemoryInput) => rpcClient.call('agent/updateMemory', payload),
-    onSuccess: () => {
+    onSuccess: (result) => {
       setEditingDraft(null)
       setPendingDeleteItem(null)
+      toast({
+        tone: 'success',
+        message: result.isDeleted ? '已删除长期记忆' : '已保存长期记忆',
+      })
       void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.agentMemories })
     },
   })
@@ -546,10 +595,10 @@ export function MemoryPage(props: MemoryPageProps): JSX.Element {
       <div className="flex items-center justify-between gap-2">
         <div className="flex items-center gap-2">
           <Brain className="w-4 h-4 text-[var(--studio-accent)]" />
-          <h2 className="text-sm font-semibold">四维长期记忆浏览器</h2>
+          <h2 className="studio-title text-sm">长期记忆</h2>
           {isReadOnly && (
-            <span className="px-2 py-0.5 text-[11px] rounded border border-[var(--studio-hairline)] text-[var(--studio-ink-muted)]">
-              只读观察者模式
+            <span className="px-2 py-0.5 text-[11px] rounded-[var(--studio-radius-xs)] border border-[var(--studio-hairline)] text-[var(--studio-ink-muted)]">
+              只读模式
             </span>
           )}
         </div>
@@ -589,17 +638,17 @@ export function MemoryPage(props: MemoryPageProps): JSX.Element {
         <div
           role="alert"
           data-testid="memory-agent-offline-banner"
-          className="flex items-center gap-2 px-3 py-2 rounded border border-[var(--studio-warn-border)] bg-[var(--studio-warn-soft)] text-[var(--studio-warn)] text-xs"
+          className={`flex items-center gap-2 px-3 py-2 rounded-[var(--studio-radius-sm)] border ${STUDIO_TONE_CLASSES.warn} text-xs`}
         >
           <AlertTriangle className="w-4 h-4 shrink-0" />
-          <span>Agent 长期记忆服务当前离线 (503)，控制平面保持在线，恢复后可点击刷新。</span>
+          <span>长期记忆服务当前不可用，恢复后可点击刷新重试。</span>
         </div>
       )}
 
       {!isAgentOffline && memoriesQuery.error instanceof Error && (
         <div
           role="alert"
-          className="px-3 py-2 rounded border border-[var(--studio-danger-border)] bg-[var(--studio-danger-soft)] text-[var(--studio-danger)] text-xs"
+          className={`px-3 py-2 rounded-[var(--studio-radius-sm)] border ${STUDIO_TONE_CLASSES.danger} text-xs`}
         >
           加载记忆失败：{memoriesQuery.error.message}
         </div>
@@ -615,25 +664,25 @@ export function MemoryPage(props: MemoryPageProps): JSX.Element {
       )}
 
       <div className="flex items-center justify-between pt-2 text-xs">
-        <button
-          type="button"
-          disabled={pageIndex === 0}
+        <StudioButton
+          variant="secondary"
+          size="xs"
+          icon={ChevronLeft}
+          disabled={pageIndex === 0 || memoriesQuery.isFetching}
           onClick={() => setPageIndex((prev) => Math.max(0, prev - 1))}
-          className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-[var(--studio-hairline)] disabled:opacity-45 cursor-pointer"
         >
-          <ChevronLeft className="w-3.5 h-3.5" />
           上一页
-        </button>
-        <span className="studio-mono text-[var(--studio-ink-muted)]">Page {pageIndex + 1}</span>
-        <button
-          type="button"
-          disabled={!hasNextPage}
+        </StudioButton>
+        <span className="text-[var(--studio-ink-muted)]">第 {pageIndex + 1} 页</span>
+        <StudioButton
+          variant="secondary"
+          size="xs"
+          disabled={!hasNextPage || memoriesQuery.isFetching || isAgentOffline}
           onClick={() => setPageIndex((prev) => prev + 1)}
-          className="inline-flex items-center gap-1 px-2.5 py-1 rounded border border-[var(--studio-hairline)] disabled:opacity-45 cursor-pointer"
         >
           下一页
           <ChevronRight className="w-3.5 h-3.5" />
-        </button>
+        </StudioButton>
       </div>
 
       <MemoryEditorModal
@@ -654,7 +703,7 @@ export function MemoryPage(props: MemoryPageProps): JSX.Element {
         title="确认删除长期记忆"
         description={
           pendingDeleteItem !== null
-            ? `确定要永久删除记忆「${pendingDeleteItem.title}」（${pendingDeleteItem.namespaceType}:${pendingDeleteItem.namespaceId}）吗？此操作不可撤销。`
+            ? `确定要永久删除记忆「${pendingDeleteItem.title}」吗？此操作不可撤销。`
             : ''
         }
         confirmLabel="确认删除"

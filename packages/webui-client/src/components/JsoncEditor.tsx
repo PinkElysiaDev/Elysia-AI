@@ -5,10 +5,8 @@ import type {
   ControlPlaneJsoncPatchOp,
   ControlPlaneMaskedConfigSnapshot,
 } from '@elysia-ai/webui/contracts'
-import * as Tabs from '@radix-ui/react-tabs'
 import {
   AlertTriangle,
-  CheckCircle2,
   Code2,
   Eye,
   KeyRound,
@@ -17,7 +15,15 @@ import {
   SlidersHorizontal,
 } from 'lucide-react'
 import { type JSX, useCallback, useEffect, useRef, useState } from 'react'
+import { LOG_LEVEL_OPTIONS, STUDIO_TONE_CLASSES } from '../lib/display-labels.ts'
 import { useStudioStore } from '../lib/store.ts'
+import {
+  LunarDiamondDot,
+  type LunarTone,
+  StudioButton,
+  StudioSegmentedControl,
+  type StudioSegmentOption,
+} from './ui/index.ts'
 
 const DEFAULT_JSONC_PLACEHOLDER = '{\n  // elysia.config.json\n}'
 const DEFAULT_SUMMARY_TEXT = 'WebUI Studio 配置更新'
@@ -29,8 +35,14 @@ const JSONC_EDITOR_ROWS = 16
 const MIN_WEBUI_PORT = 1
 const MAX_WEBUI_PORT = 65_535
 const INTEGER_DIGITS_PATTERN = /^\d+$/
+const CUSTOM_SECRET_KEY_VALUE = '__custom__'
 
 type ConfigEditorTab = 'form' | 'jsonc'
+
+const EDITOR_TAB_OPTIONS: readonly StudioSegmentOption<ConfigEditorTab>[] = [
+  { value: 'form', label: '表单视图', icon: SlidersHorizontal },
+  { value: 'jsonc', label: 'JSONC 源码视图', icon: Code2 },
+]
 
 interface WebuiPortValidationResult {
   readonly isValid: boolean
@@ -45,23 +57,14 @@ const VALID_UNCHANGED_PORT: WebuiPortValidationResult = {
 }
 
 const HOT_RELOAD_TIER_META: Readonly<
-  Record<ControlPlaneHotReloadLevel, { readonly label: string; readonly toneClass: string }>
+  Record<
+    ControlPlaneHotReloadLevel,
+    { readonly label: string; readonly tone: LunarTone; readonly toneClass: string }
+  >
 > = {
-  L0: {
-    label: 'L0 热读（零重启、立即生效）',
-    toneClass:
-      'border-[var(--studio-ok-border)] bg-[var(--studio-ok-soft)] text-[var(--studio-ok)]',
-  },
-  L1: {
-    label: 'L1 局部重载（仅重载受影响子树，WebUI 零断连）',
-    toneClass:
-      'border-[var(--studio-info-border)] bg-[var(--studio-info-soft)] text-[var(--studio-info)]',
-  },
-  L2: {
-    label: 'L2 受控重启（需退出码 51 优雅替换进程）',
-    toneClass:
-      'border-[var(--studio-warn-border)] bg-[var(--studio-warn-soft)] text-[var(--studio-warn)]',
-  },
+  L0: { label: '立即生效', tone: 'ok', toneClass: STUDIO_TONE_CLASSES.ok },
+  L1: { label: '将重新加载插件', tone: 'accent', toneClass: STUDIO_TONE_CLASSES.info },
+  L2: { label: '需要重启', tone: 'warn', toneClass: STUDIO_TONE_CLASSES.warn },
 }
 
 /** Form fields exposed in the structured view of `JsoncEditor`. */
@@ -94,9 +97,9 @@ export interface JsoncEditorProps {
   readonly snapshot: ControlPlaneMaskedConfigSnapshot | null
   /** Disables write controls for `observer` principals. */
   readonly isReadOnly?: boolean
-  /** Latest dry-run L0/L1/L2 preview returned by `config.patch({ dryRun: true })`. */
+  /** Latest dry-run impact preview returned by `config/previewPatch`. */
   readonly previewResult?: ControlPlaneConfigPatchResult | null
-  /** Inline validation diagnostics returned by `config.validate`. */
+  /** Inline validation diagnostics returned by `config/validate`. */
   readonly validationIssues?: readonly ControlPlaneConfigValidationIssue[]
   /** Optimistic lock conflict message (`409 CONFIG_CONFLICT`) when remote rev moved ahead. */
   readonly conflictMessage?: string | null
@@ -104,9 +107,9 @@ export interface JsoncEditorProps {
   readonly lastCommittedRev?: number | null
   /** Invoked to validate raw JSONC text. */
   readonly onValidateJsonc?: (rawJsonc: string) => void
-  /** Invoked to preview or apply structured `edits` or `rawJsonc` source with `expectedRev`. */
+  /** Invoked to preview or apply structured `edits` or `rawJsonc` source. */
   readonly onSubmitPatch?: (request: JsoncEditorPatchRequest) => void
-  /** Invoked when setting a masked secret key one-way (`secrets.setKey`). */
+  /** Invoked when setting a masked secret key one-way (`secrets/setKey`). */
   readonly onReplaceSecret?: (key: string, value: string) => void
 }
 
@@ -195,47 +198,71 @@ function SecretMaskStrip(props: {
   readonly isReadOnly: boolean
   readonly onReplaceSecret?: (key: string, value: string) => void
 }): JSX.Element | null {
-  const [selectedKey, setSelectedKey] = useState('')
+  const [selectedOption, setSelectedOption] = useState('')
+  const [customKey, setCustomKey] = useState('')
   const [secretValue, setSecretValue] = useState('')
   if (props.secretKeys.length === 0 && !props.onReplaceSecret) return null
-  const activeKey = selectedKey || props.secretKeys[0] || ''
+
+  const hasExistingKeys = props.secretKeys.length > 0
+  const effectiveSelect = selectedOption || props.secretKeys[0] || CUSTOM_SECRET_KEY_VALUE
+  const isCustomMode = !hasExistingKeys || effectiveSelect === CUSTOM_SECRET_KEY_VALUE
+  const resolvedKey = isCustomMode ? customKey.trim() : effectiveSelect.trim()
 
   return (
     <div className="pt-3 studio-hairline-t space-y-2">
       <div className="flex items-center gap-1.5 text-xs font-medium">
         <KeyRound className="w-3.5 h-3.5 text-[var(--studio-ink-muted)]" />
-        <span>单向密钥覆写（已配置密钥永不回显明文）</span>
+        <span>更新加密密钥（已保存密钥不会显示原文）</span>
       </div>
       <div className="flex flex-wrap items-center gap-2">
-        <input
-          type="text"
-          aria-label="密钥名称"
-          disabled={props.isReadOnly}
-          value={activeKey}
-          onChange={(event) => setSelectedKey(event.target.value)}
-          placeholder="例如 llm.openai_api_key"
-          className="w-52 px-2 py-1 text-xs studio-mono border border-[var(--studio-hairline)] rounded bg-[var(--studio-canvas)]"
-        />
+        {hasExistingKeys && (
+          <select
+            aria-label="密钥名称"
+            disabled={props.isReadOnly}
+            value={effectiveSelect}
+            onChange={(event) => setSelectedOption(event.target.value)}
+            className="studio-input studio-mono w-52"
+          >
+            {props.secretKeys.map((key) => (
+              <option key={key} value={key}>
+                {key}
+              </option>
+            ))}
+            <option value={CUSTOM_SECRET_KEY_VALUE}>新建密钥…</option>
+          </select>
+        )}
+        {isCustomMode && (
+          <input
+            type="text"
+            aria-label={hasExistingKeys ? '新密钥名称' : '密钥名称'}
+            disabled={props.isReadOnly}
+            value={customKey}
+            onChange={(event) => setCustomKey(event.target.value)}
+            placeholder="例如 llm.openai_api_key"
+            className="studio-input studio-mono w-48"
+          />
+        )}
         <input
           type="password"
           aria-label="新密钥值"
           disabled={props.isReadOnly}
           value={secretValue}
           onChange={(event) => setSecretValue(event.target.value)}
-          placeholder="输入新密钥值替换 ***"
-          className="flex-1 min-w-[180px] px-2 py-1 text-xs studio-mono border border-[var(--studio-hairline)] rounded bg-[var(--studio-canvas)]"
+          placeholder="输入新的密钥值…"
+          className="studio-input studio-mono flex-1 min-w-[180px]"
         />
-        <button
-          type="button"
-          disabled={props.isReadOnly || !activeKey.trim() || !secretValue.trim()}
+        <StudioButton
+          variant="secondary"
+          size="xs"
+          disabled={props.isReadOnly || !resolvedKey || !secretValue.trim()}
           onClick={() => {
-            props.onReplaceSecret?.(activeKey.trim(), secretValue)
+            props.onReplaceSecret?.(resolvedKey, secretValue)
             setSecretValue('')
+            if (isCustomMode) setCustomKey('')
           }}
-          className="px-2.5 py-1 text-xs rounded border border-[var(--studio-hairline-strong)] hover:bg-[var(--studio-surface-hover)] disabled:opacity-50 cursor-pointer"
         >
-          覆盖写入
-        </button>
+          写入密钥
+        </StudioButton>
       </div>
     </div>
   )
@@ -252,19 +279,15 @@ function ConflictOrDriftBanner(props: {
       <div
         role="alert"
         data-testid="config-conflict-banner"
-        className="flex items-center justify-between gap-2 px-3 py-2 text-xs rounded border border-[var(--studio-danger-border)] bg-[var(--studio-danger-soft)] text-[var(--studio-danger)]"
+        className={`flex items-center justify-between gap-2 px-3 py-2 text-xs rounded-[var(--studio-radius-sm)] border ${STUDIO_TONE_CLASSES.danger}`}
       >
         <span className="flex items-center gap-1.5">
           <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
           <span>{props.conflictMessage}</span>
         </span>
-        <button
-          type="button"
-          onClick={props.onAdoptRemote}
-          className="shrink-0 px-2 py-0.5 rounded border border-[var(--studio-danger-border)] bg-[var(--studio-surface)] text-[var(--studio-ink-primary)] cursor-pointer"
-        >
-          同步最新基线
-        </button>
+        <StudioButton variant="secondary" size="xs" onClick={props.onAdoptRemote}>
+          同步最新版本
+        </StudioButton>
       </div>
     )
   }
@@ -272,16 +295,12 @@ function ConflictOrDriftBanner(props: {
   return (
     <div
       role="status"
-      className="flex items-center justify-between gap-2 px-3 py-2 text-xs rounded border border-[var(--studio-warn-border)] bg-[var(--studio-warn-soft)] text-[var(--studio-warn)]"
+      className={`flex items-center justify-between gap-2 px-3 py-2 text-xs rounded-[var(--studio-radius-sm)] border ${STUDIO_TONE_CLASSES.warn}`}
     >
       <span>远端配置已更新至修订版 #{props.remoteRev}，您的本地草稿已保留未清空。</span>
-      <button
-        type="button"
-        onClick={props.onAdoptRemote}
-        className="shrink-0 px-2 py-0.5 rounded border border-[var(--studio-warn-border)] bg-[var(--studio-surface)] text-[var(--studio-ink-primary)] cursor-pointer"
-      >
-        加载远端版本
-      </button>
+      <StudioButton variant="secondary" size="xs" onClick={props.onAdoptRemote}>
+        加载最新版本
+      </StudioButton>
     </div>
   )
 }
@@ -294,14 +313,14 @@ function ReloadTierPreviewBanner(props: {
   return (
     <div
       data-testid="reload-tier-preview"
-      className={`flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs rounded border ${tierMeta.toneClass}`}
+      className={`flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs rounded-[var(--studio-radius-sm)] border ${tierMeta.toneClass}`}
     >
       <span className="flex items-center gap-1.5 font-medium">
-        <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
+        <LunarDiamondDot tone={tierMeta.tone} sizePx={6} />
         <span>{tierMeta.label}</span>
       </span>
       <span className="studio-mono text-[11px]">
-        变更指针: {props.preview.changedPointers.join(', ') || '无'}
+        变更项：{props.preview.changedPointers.join(', ') || '无'}
       </span>
     </div>
   )
@@ -316,21 +335,21 @@ const TEXT_CONFIG_FIELDS: readonly {
 }[] = [
   {
     key: 'databaseUrl',
-    label: '数据库地址 (database.url · L1)',
+    label: '数据库地址',
     ariaLabel: 'database.url',
   },
   {
     key: 'webuiHost',
-    label: '控制面监听地址 (webui.host · L2)',
+    label: '监听地址',
     ariaLabel: 'webui.host',
   },
   {
     key: 'webuiPort',
-    label: '控制面端口 (webui.port · L2)',
+    label: '监听端口',
     ariaLabel: 'webui.port',
     inputMode: 'numeric',
   },
-  { key: 'summary', label: '本次修订摘要', ariaLabel: '修订摘要', isWide: true },
+  { key: 'summary', label: '本次修改说明', ariaLabel: '修订摘要', isWide: true },
 ]
 
 function ConfigFormFields(props: {
@@ -361,10 +380,8 @@ function ConfigFormFields(props: {
               disabled={isReadOnly}
               value={formDraft[field.key]}
               onChange={(event) => onUpdateField(field.key, event.target.value)}
-              className={`w-full px-2.5 py-1.5 studio-mono border rounded bg-[var(--studio-canvas)] ${
-                isPortError
-                  ? 'border-[var(--studio-danger)] text-[var(--studio-danger)]'
-                  : 'border-[var(--studio-hairline)]'
+              className={`studio-input studio-mono ${
+                isPortError ? 'border-[var(--studio-danger)] text-[var(--studio-danger)]' : ''
               }`}
             />
             {isPortError && (
@@ -381,22 +398,19 @@ function ConfigFormFields(props: {
         )
       })}
       <label className="space-y-1 text-xs">
-        <span className="text-[var(--studio-ink-secondary)]">
-          日志等级 (runtime.log.level · L0)
-        </span>
+        <span className="text-[var(--studio-ink-secondary)]">日志级别</span>
         <select
           aria-label="runtime.log.level"
           disabled={isReadOnly}
           value={formDraft.logLevel}
           onChange={(event) => onUpdateField('logLevel', event.target.value)}
-          className="w-full px-2.5 py-1.5 studio-mono border border-[var(--studio-hairline)] rounded bg-[var(--studio-canvas)]"
+          className="studio-input"
         >
-          <option value="trace">trace</option>
-          <option value="debug">debug</option>
-          <option value="info">info</option>
-          <option value="warn">warn</option>
-          <option value="error">error</option>
-          <option value="fatal">fatal</option>
+          {LOG_LEVEL_OPTIONS.map((option) => (
+            <option key={option.value} value={option.value}>
+              {option.label}
+            </option>
+          ))}
         </select>
       </label>
     </div>
@@ -405,7 +419,6 @@ function ConfigFormFields(props: {
 
 function EditorToolbar(props: {
   readonly baselineRev: number
-  readonly activeTab: ConfigEditorTab
   readonly isDirty: boolean
   readonly hasPendingEdits: boolean
   readonly isReadOnly: boolean
@@ -414,44 +427,41 @@ function EditorToolbar(props: {
   readonly onSave: () => void
 }): JSX.Element {
   return (
-    <div className="flex flex-wrap items-center justify-between gap-2 pb-2 studio-hairline-b">
+    <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 studio-hairline-b">
       <div className="flex items-center gap-2 text-xs">
-        <span className="studio-mono px-2 py-0.5 rounded bg-[var(--studio-surface-subtle)] border border-[var(--studio-hairline)]">
-          expectedRev #{props.baselineRev}
+        <span className="studio-mono px-2 py-0.5 rounded-[var(--studio-radius-xs)] bg-[var(--studio-surface-subtle)] border border-[var(--studio-hairline)] text-[var(--studio-ink-secondary)]">
+          修订版 #{props.baselineRev}
         </span>
-        <span className="text-[11px] studio-mono text-[var(--studio-ink-muted)]">
-          {props.activeTab === 'jsonc' ? 'rawJsonc 提交模式' : '结构化表单模式'}
-        </span>
-        {props.isDirty && <span className="text-[var(--studio-warn)] font-medium">未保存草稿</span>}
+        {props.isDirty && (
+          <span className="inline-flex items-center gap-1.5 text-[var(--studio-warn)] font-medium">
+            <LunarDiamondDot tone="warn" sizePx={5} />
+            未保存草稿
+          </span>
+        )}
       </div>
       {!props.isReadOnly && (
         <div className="flex items-center gap-2">
-          <button
-            type="button"
-            onClick={props.onReset}
-            className="inline-flex items-center gap-1 px-2.5 py-1 text-xs border border-[var(--studio-hairline)] rounded hover:bg-[var(--studio-surface-hover)] cursor-pointer"
-          >
-            <RotateCcw className="w-3 h-3" />
+          <StudioButton variant="ghost" size="xs" icon={RotateCcw} onClick={props.onReset}>
             放弃草稿
-          </button>
-          <button
-            type="button"
+          </StudioButton>
+          <StudioButton
+            variant="secondary"
+            size="xs"
+            icon={Eye}
             disabled={!props.hasPendingEdits}
             onClick={props.onPreview}
-            className="inline-flex items-center gap-1 px-2.5 py-1 text-xs border border-[var(--studio-hairline-strong)] rounded hover:bg-[var(--studio-surface-hover)] disabled:opacity-50 cursor-pointer"
           >
-            <Eye className="w-3 h-3" />
-            预览 L0/L1/L2
-          </button>
-          <button
-            type="button"
+            预览影响
+          </StudioButton>
+          <StudioButton
+            variant="primary"
+            size="xs"
+            icon={Save}
             disabled={!props.hasPendingEdits}
             onClick={props.onSave}
-            className="inline-flex items-center gap-1 px-3 py-1 text-xs font-medium rounded bg-[var(--studio-accent)] text-white hover:opacity-90 disabled:opacity-50 cursor-pointer"
           >
-            <Save className="w-3 h-3" />
             保存配置
-          </button>
+          </StudioButton>
         </div>
       )}
     </div>
@@ -473,24 +483,20 @@ function JsoncSourcePane(props: {
         value={props.rawJsoncDraft}
         onChange={(event) => props.onChangeRaw(event.target.value)}
         rows={JSONC_EDITOR_ROWS}
-        className="w-full p-3 text-xs studio-mono border border-[var(--studio-hairline)] rounded bg-[var(--studio-surface)] outline-none focus:border-[var(--studio-accent)]"
+        className="w-full p-3 text-xs studio-mono border border-[var(--studio-hairline-strong)] rounded-[var(--studio-radius-sm)] bg-[var(--studio-surface)] outline-none focus:border-[var(--studio-accent-border)]"
       />
       <div className="flex items-center justify-between gap-2">
         <span className="text-[11px] text-[var(--studio-ink-muted)]">
-          保留全部用户 JSONC 注释与尾逗号；预览与保存以 rawJsonc 模式提交并自动拦截 *** 掩码覆写。
+          保存时保留配置文件中的注释与格式；已加密的密钥占位符不会覆盖真实密钥。
         </span>
-        <button
-          type="button"
-          onClick={props.onValidate}
-          className="shrink-0 px-2.5 py-1 text-xs border border-[var(--studio-hairline-strong)] rounded hover:bg-[var(--studio-surface-hover)] cursor-pointer"
-        >
-          校验 JSONC 语法
-        </button>
+        <StudioButton variant="secondary" size="xs" onClick={props.onValidate}>
+          校验语法
+        </StudioButton>
       </div>
       {props.validationIssues.length > 0 && (
         <div
           role="alert"
-          className="space-y-1 p-2.5 text-xs rounded border border-[var(--studio-danger-border)] bg-[var(--studio-danger-soft)] text-[var(--studio-danger)]"
+          className={`space-y-1 p-2.5 text-xs rounded-[var(--studio-radius-sm)] border ${STUDIO_TONE_CLASSES.danger}`}
         >
           {props.validationIssues.map((issue) => (
             <div key={`${issue.jsonPointer}-${issue.line}-${issue.column}`} className="studio-mono">
@@ -530,24 +536,26 @@ function useDraftPreservingConfig(
     setRawJsoncDraft(nextSnapshot.rawJsonc)
   }, [])
 
-  const isPendingSelfCommitSync =
+  const pendingSelfCommitRev =
     snapshot !== null &&
-    lastCommittedRev !== null &&
-    lastCommittedRev !== undefined &&
+    typeof lastCommittedRev === 'number' &&
     lastCommittedRev > consumedCommitRevRef.current &&
     snapshot.rev >= lastCommittedRev
+      ? lastCommittedRev
+      : null
+  const isPendingSelfCommitSync = pendingSelfCommitRev !== null
 
   useEffect(() => {
     if (!snapshot) return
-    if (isPendingSelfCommitSync && lastCommittedRev !== null && lastCommittedRev !== undefined) {
-      consumedCommitRevRef.current = lastCommittedRev
+    if (pendingSelfCommitRev !== null) {
+      consumedCommitRevRef.current = pendingSelfCommitRev
       syncSnapshotToDraft(snapshot)
       setIsDirty(false)
       return
     }
     if (isDirty) return
     syncSnapshotToDraft(snapshot)
-  }, [snapshot, isDirty, isPendingSelfCommitSync, lastCommittedRev, syncSnapshotToDraft])
+  }, [snapshot, isDirty, pendingSelfCommitRev, syncSnapshotToDraft])
 
   useEffect(() => {
     useStudioStore.getState().setUnsavedDraft(isDirty, isDirty ? '配置编辑器' : null)
@@ -594,43 +602,30 @@ function EditorTabsSection(props: {
   readonly onValidateJsonc?: (rawJsonc: string) => void
 }): JSX.Element {
   return (
-    <Tabs.Root
-      value={props.activeTab}
-      onValueChange={(nextValue) => props.onChangeTab(nextValue === 'jsonc' ? 'jsonc' : 'form')}
-      className="space-y-3"
-    >
-      <Tabs.List className="inline-flex border border-[var(--studio-hairline)] rounded p-0.5 bg-[var(--studio-surface-subtle)]">
-        <Tabs.Trigger
-          value="form"
-          onClick={() => props.onChangeTab('form')}
-          className="inline-flex items-center gap-1.5 px-3 py-1 text-xs rounded data-[state=active]:bg-[var(--studio-surface)] data-[state=active]:font-medium cursor-pointer"
-        >
-          <SlidersHorizontal className="w-3.5 h-3.5" />
-          表单视图
-        </Tabs.Trigger>
-        <Tabs.Trigger
-          value="jsonc"
-          onClick={() => props.onChangeTab('jsonc')}
-          className="inline-flex items-center gap-1.5 px-3 py-1 text-xs rounded data-[state=active]:bg-[var(--studio-surface)] data-[state=active]:font-medium cursor-pointer"
-        >
-          <Code2 className="w-3.5 h-3.5" />
-          JSONC 源码视图
-        </Tabs.Trigger>
-      </Tabs.List>
-      <Tabs.Content value="form" className="space-y-4">
-        <ConfigFormFields
-          formDraft={props.draft.formDraft}
-          portErrorMessage={props.portErrorMessage}
-          isReadOnly={props.isReadOnly}
-          onUpdateField={props.draft.updateField}
-        />
-        <SecretMaskStrip
-          secretKeys={props.secretKeys}
-          isReadOnly={props.isReadOnly}
-          onReplaceSecret={props.onReplaceSecret}
-        />
-      </Tabs.Content>
-      <Tabs.Content value="jsonc">
+    <div className="space-y-3">
+      <StudioSegmentedControl
+        options={EDITOR_TAB_OPTIONS}
+        value={props.activeTab}
+        onChange={props.onChangeTab}
+        layoutGroupId="jsonc-editor-view-mode"
+        ariaLabel="配置编辑视图切换"
+        size="sm"
+      />
+      {props.activeTab === 'form' ? (
+        <div className="space-y-4">
+          <ConfigFormFields
+            formDraft={props.draft.formDraft}
+            portErrorMessage={props.portErrorMessage}
+            isReadOnly={props.isReadOnly}
+            onUpdateField={props.draft.updateField}
+          />
+          <SecretMaskStrip
+            secretKeys={props.secretKeys}
+            isReadOnly={props.isReadOnly}
+            onReplaceSecret={props.onReplaceSecret}
+          />
+        </div>
+      ) : (
         <JsoncSourcePane
           rawJsoncDraft={props.draft.rawJsoncDraft}
           isReadOnly={props.isReadOnly}
@@ -638,8 +633,8 @@ function EditorTabsSection(props: {
           onChangeRaw={props.draft.updateRawJsonc}
           onValidate={() => props.onValidateJsonc?.(props.draft.rawJsoncDraft)}
         />
-      </Tabs.Content>
-    </Tabs.Root>
+      )}
+    </div>
   )
 }
 
@@ -674,8 +669,8 @@ function buildActiveViewPatchRequest(params: {
 
 /**
  * Dual-view Form & JSONC configuration editor preserving local unsaved drafts across
- * WS reconnects and remote revisions, supporting comment-preserving `rawJsonc` saves,
- * strict `webui.port` validation, L0/L1/L2 impact previews, and `409` conflict guidance.
+ * WS reconnects and remote revisions, supporting comment-preserving source saves,
+ * strict port validation, impact previews, and conflict guidance.
  *
  * @param props - Masked config snapshot, preview/validation state, and patch callbacks.
  * @returns Controlled dual-view configuration studio editor.
@@ -725,7 +720,6 @@ export function JsoncEditor(props: JsoncEditorProps): JSX.Element {
     <section aria-label="双视图配置编辑器" className="space-y-3">
       <EditorToolbar
         baselineRev={draft.baselineRev}
-        activeTab={activeTab}
         isDirty={draft.isDirty}
         hasPendingEdits={canSubmitActiveView}
         isReadOnly={isReadOnly}
