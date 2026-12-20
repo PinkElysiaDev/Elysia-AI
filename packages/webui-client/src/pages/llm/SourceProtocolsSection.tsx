@@ -2,7 +2,7 @@
  * Protocol list and routing-strategy section inside {@link LlmSourceFormModal}.
  */
 
-import { Plus, Trash2 } from 'lucide-react'
+import { Link2, Plus, Trash2 } from 'lucide-react'
 import { type JSX, useState } from 'react'
 import {
   StudioButton,
@@ -95,18 +95,23 @@ function ProtocolEntryRow(props: {
         <StudioButton
           variant={props.isUrlVisible ? 'secondary' : 'ghost'}
           size="sm"
+          icon={Link2}
           disabled={props.isReadOnly}
           onClick={props.onToggleCustomUrl}
         >
           单独地址
         </StudioButton>
 
-        <LlmToggleSwitch
-          isChecked={isRowEnabled}
-          ariaLabel={`启用协议 ${rowNumber}`}
-          isDisabled={props.isReadOnly}
-          onToggle={() => props.onUpdate({ enabled: !isRowEnabled })}
-        />
+        <span aria-hidden className="h-4 w-px bg-[var(--studio-hairline)]" />
+        <span className="inline-flex items-center gap-1.5 text-[11px] text-[var(--studio-ink-muted)]">
+          启用
+          <LlmToggleSwitch
+            isChecked={isRowEnabled}
+            ariaLabel={`启用协议 ${rowNumber}`}
+            isDisabled={props.isReadOnly}
+            onToggle={() => props.onUpdate({ enabled: !isRowEnabled })}
+          />
+        </span>
 
         <StudioButton
           variant="danger-ghost"

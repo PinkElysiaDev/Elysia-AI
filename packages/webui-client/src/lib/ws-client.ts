@@ -35,7 +35,7 @@ const DEFAULT_WS_UNAUTHORIZED_REASON = 'WebSocket authentication expired'
 const DEFAULT_AGENT_STREAM_EVENT_TYPE = 'agent.event'
 const DEFAULT_APPROVAL_RISK_LEVEL = 'high'
 const DEFAULT_APPROVAL_STATUS = 'pending'
-const DEFAULT_SYSTEM_NOTICE_MESSAGE = '收到控制平面系统状态通知'
+const DEFAULT_SYSTEM_NOTICE_MESSAGE = '收到一条系统通知'
 
 /** High-frequency volatile WS topic carrying ephemeral `agent/turn-delta` chunks. */
 export const AGENT_TURN_DELTA_TOPIC = 'agent.turnDelta' as const
@@ -402,8 +402,8 @@ function normalizeApprovalFromEvent(
 function formatSystemNotice(payload: unknown): string {
   if (isRecord(payload) && typeof payload.reason === 'string') {
     return payload.kind === 'restarting'
-      ? `控制平面正在执行受控重启：${payload.reason}`
-      : `控制平面通知：${payload.reason}`
+      ? `服务正在重启：${payload.reason}`
+      : `系统通知：${payload.reason}`
   }
   return DEFAULT_SYSTEM_NOTICE_MESSAGE
 }
@@ -555,7 +555,7 @@ class ControlPlaneWsClient implements ControlPlaneWsManager {
       this.#handleUnauthorizedShutdown(message || DEFAULT_WS_UNAUTHORIZED_REASON)
       return
     }
-    this.#store.getState().setSystemNotice(`控制平面 WS 错误 (${code})：${message}`)
+    this.#store.getState().setSystemNotice(`连接出错（${code}）：${message}`)
   }
 
   #handleVolatileFrame(

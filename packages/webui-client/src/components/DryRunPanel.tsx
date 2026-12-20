@@ -3,6 +3,7 @@ import { type JSX, useCallback, useEffect, useRef, useState } from 'react'
 import { extractErrorMessage, STUDIO_TONE_CLASSES } from '../lib/display-labels.ts'
 import { explainFilterAstLocal } from '../lib/filter-explain-local.ts'
 import {
+  describeExplainNode,
   type FilterEvalInput,
   type FilterExplainNode,
   type FilterField,
@@ -219,7 +220,9 @@ function ExplainTraceItem(props: {
         {fieldLabel !== null && (
           <span className="text-[var(--studio-ink-primary)] shrink-0">{fieldLabel}</span>
         )}
-        <span className="text-[var(--studio-ink-secondary)] truncate">{node.reason}</span>
+        <span className="text-[var(--studio-ink-secondary)] truncate">
+          {describeExplainNode(node)}
+        </span>
       </div>
       {node.children?.map((child, childIdx) => (
         <ExplainTraceItem

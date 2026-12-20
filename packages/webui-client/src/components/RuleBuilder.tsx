@@ -4,6 +4,7 @@ import { STUDIO_TONE_CLASSES } from '../lib/display-labels.ts'
 import {
   createDraftLeafNode,
   createEditorGroupNode,
+  describeExplainNode,
   FILTER_FIELD_SPECS,
   type FilterEditorGroupNode,
   type FilterEditorLeafNode,
@@ -359,8 +360,8 @@ function FilterLeafRow(props: {
         </div>
       )}
       {explainNode && (
-        <div className="mt-1 text-[11px] text-[var(--studio-ink-secondary)] studio-mono">
-          {explainNode.reason}
+        <div className="mt-1 text-[11px] text-[var(--studio-ink-secondary)]">
+          {describeExplainNode(explainNode)}
         </div>
       )}
     </div>

@@ -379,6 +379,38 @@ export function getFilterOperatorLabel(op: string): string {
   return OP_SPEC_MAP.get(op)?.label ?? op
 }
 
+const EVALUATOR_REASON_PATTERN = /^(Predicate|Field|Short-circuited|At least|All |Negated)/
+const SHORT_CIRCUITED_TEXT = '前面的条件已决定结果，已跳过'
+const GROUP_EXPLAIN_TEXT: Readonly<Record<'and' | 'or' | 'not', readonly [string, string]>> = {
+  and: ['全部条件都满足', '有条件不满足'],
+  or: ['至少一个条件满足', '所有条件都不满足'],
+  not: ['取反后成立', '取反后不成立'],
+}
+
+/**
+ * Describe one node of a filter evaluation trace in plain Chinese. Only the evaluator's
+ * built-in English diagnostics are rewritten; reasons that are already human-written
+ * (localized local checks, unsafe-regex rejections) are shown unchanged.
+ *
+ * @param node - Explain node returned by `filters/explain` or the local evaluator.
+ * @returns Short sentence such as `平台 满足「等于」` or `群号 为空，不满足条件`.
+ */
+export function describeExplainNode(node: FilterExplainNode): string {
+  if (!EVALUATOR_REASON_PATTERN.test(node.reason)) return node.reason
+  if (node.isShortCircuited === true) return SHORT_CIRCUITED_TEXT
+  if (node.op === 'and' || node.op === 'or' || node.op === 'not') {
+    const [matchedText, unmatchedText] = GROUP_EXPLAIN_TEXT[node.op]
+    return node.matched ? matchedText : unmatchedText
+  }
+  const fieldLabel = node.field
+    ? (getFilterFieldSpec(node.field as FilterField)?.label ?? node.field)
+    : '字段'
+  const isValueMissing = node.actualValue === undefined || node.actualValue === null
+  if (isValueMissing && !node.matched) return `${fieldLabel} 为空，不满足条件`
+  const opLabel = getFilterOperatorLabel(node.op)
+  return `${fieldLabel} ${node.matched ? '满足' : '不满足'}「${opLabel}」`
+}
+
 /**
  * List operators valid for the given field's value type.
  *
