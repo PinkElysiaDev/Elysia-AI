@@ -168,7 +168,7 @@ describe('MemoryPage (442 View 5 four-dimension Memory Browser)', () => {
     expect(screen.getByTestId('memory-card-mem_2')).toBeTruthy()
 
     // Switch dimension tab to global -> only global memory remains
-    fireEvent.click(screen.getByRole('tab', { name: '全局 (global)' }))
+    fireEvent.click(screen.getByRole('tab', { name: '全局' }))
     await waitFor(() => {
       expect(screen.queryByTestId('memory-card-mem_1')).toBeNull()
       expect(screen.getByTestId('memory-card-mem_2')).toBeTruthy()

@@ -237,11 +237,11 @@ test.describe('WebUI 2.0 Plugins Hub & Dual-Track UI Playwright E2E', () => {
 
     await page.getByRole('button', { name: '插件中心', exact: true }).click()
     await expect(page.getByTestId('plugins-hub-page')).toBeVisible()
-    await page.locator('[data-plugin-tab="agent"]').click()
+    await page.getByRole('tab', { name: /Agent 与记忆/ }).click()
     await expect(page.locator(`[data-plugin-card="${PLUGIN_AGENT}"]`)).toBeVisible()
     await expect(page.locator(`[data-plugin-card="${PLUGIN_BOT_AGENT}"]`)).toBeVisible()
 
-    await page.locator('[data-plugin-tab="system"]').click()
+    await page.getByRole('tab', { name: /系统底座/ }).click()
     const webuiCard = page.locator(`[data-plugin-card="${PLUGIN_WEBUI}"]`)
     await expect(webuiCard).toBeVisible()
     await expect(page.locator(`[data-plugin-card="${PLUGIN_DATABASE}"]`)).toBeVisible()

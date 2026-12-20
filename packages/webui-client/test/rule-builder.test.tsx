@@ -280,12 +280,12 @@ describe('DryRunPanel (E2E-02: strict null DM isolation & per-node green/red/ski
 
     render(<DryRunTestHarness ast={ast} />)
 
-    expect(screen.getByTestId('dry-run-verdict').textContent).toContain('MATCHED')
+    expect(screen.getByTestId('dry-run-verdict').textContent).toContain('放行')
     expect(document.querySelectorAll('[data-explain-status="matched"]').length).toBeGreaterThan(0)
 
-    fireEvent.click(screen.getByText('陌生人私聊 (guildId 缺失)'))
+    fireEvent.click(screen.getByText('陌生人私聊（无群号）'))
 
-    expect(screen.getByTestId('dry-run-verdict').textContent).toContain('UNMATCHED')
+    expect(screen.getByTestId('dry-run-verdict').textContent).toContain('拦截')
     expect(document.querySelectorAll('[data-explain-status="unmatched"]').length).toBeGreaterThan(0)
     expect(document.querySelectorAll('[data-explain-status="skipped"]').length).toBe(1)
     expect(document.body.textContent).toContain('缺失字段 guildId，严格返回 false')
@@ -647,13 +647,13 @@ describe('ControlPlane WS & RPC resilience (E2E-03: draft preservation, zero rel
 
     const composer = await screen.findByLabelText('对话输入框')
     fireEvent.change(composer, { target: { value: 'hello first turn' } })
-    fireEvent.click(screen.getByText('发送'))
+    fireEvent.click(screen.getByRole('button', { name: '发送' }))
 
     await waitFor(() => expect(submitInputs).toHaveLength(1))
     expect(submitInputs[0]).toEqual({ text: 'hello first turn' })
 
     fireEvent.change(composer, { target: { value: 'follow up turn' } })
-    fireEvent.click(screen.getByText('发送'))
+    fireEvent.click(screen.getByRole('button', { name: '发送' }))
 
     await waitFor(() => expect(submitInputs).toHaveLength(2))
     expect(submitInputs[1]).toEqual({ sessionId: 'sess-created-99', text: 'follow up turn' })

@@ -376,6 +376,6 @@ test.describe('MCP Apps Browser Sandbox Isolation (Mode B ESM)', () => {
     expect(report.externalFetchOutcome).not.toBe('leaked')
     expect(report.cspViolatedDirectives.some((d) => d.includes('connect-src'))).toBe(true)
     expect(interceptedExternalRequests).toBe(0)
-    await expect(page.getByText(/沙箱安全拦截/)).toBeVisible()
+    await expect(page.getByText(/扩展安全拦截/)).toBeVisible()
   })
 })

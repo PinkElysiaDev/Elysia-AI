@@ -108,6 +108,22 @@ describe('FiltersPage persisted channel_rules CRUD (W2-H1)', () => {
       if (rpcKey === 'filters/listChannelRules') {
         return { items: [...storedRules] } as BuiltinRpcContractMap[typeof rpcKey]['output']
       }
+      if (rpcKey === 'plugins/catalog') {
+        return {
+          rev: 1,
+          schemaVersion: 2,
+          items: [
+            {
+              manifest: { displayName: '点歌台' },
+              entries: [{ id: 'plugin-jukebox' }],
+            },
+            {
+              manifest: { displayName: '语音合成' },
+              entries: [{ id: 'plugin-tts' }],
+            },
+          ],
+        } as unknown as BuiltinRpcContractMap[typeof rpcKey]['output']
+      }
       if (rpcKey === 'filters/saveChannelRule') {
         const payload = input as BuiltinRpcContractMap['filters/saveChannelRule']['input']
         savedCalls.push(payload)
@@ -176,7 +192,7 @@ describe('FiltersPage persisted channel_rules CRUD (W2-H1)', () => {
     fireEvent.click(screen.getByText('plugin-jukebox'))
     expect((screen.getByLabelText('规则作用域') as HTMLSelectElement).value).toBe('guild')
     expect((screen.getByLabelText('作用域 ID') as HTMLInputElement).value).toBe('10086')
-    expect((screen.getByLabelText('插件条目 ID') as HTMLInputElement).value).toBe('plugin-jukebox')
+    expect((screen.getByLabelText('插件条目 ID') as HTMLSelectElement).value).toBe('plugin-jukebox')
 
     // Switching from guild:10086 to global resets scopeId to '*' and blocks non-'*' global saves
     fireEvent.change(screen.getByLabelText('规则作用域'), { target: { value: 'global' } })
@@ -186,8 +202,9 @@ describe('FiltersPage persisted channel_rules CRUD (W2-H1)', () => {
     expect(screen.getByTestId('filter-save-error').textContent).toContain('*')
     expect(savedCalls).toHaveLength(0)
 
-    // Create a new rule and guard blank metadata fields first
+    // Create a new rule and confirm discarding dirty edits first, then guard blank metadata fields
     fireEvent.click(screen.getByText('新建规则'))
+    fireEvent.click(screen.getByTestId('studio-confirm-accept'))
     fireEvent.click(screen.getByText('保存规则'))
     expect(screen.getByTestId('filter-save-error')).toBeTruthy()
     expect(savedCalls).toHaveLength(0)
@@ -343,7 +360,7 @@ describe('DryRunPanel & filter-explain-local ReDoS defense and race control (W2-
     render(<DryRunPanel ast={ast} requestServerExplain={requestServerExplain} />)
 
     const verdict = await screen.findByTestId('dry-run-verdict')
-    expect(verdict.textContent).toContain('MATCHED')
+    expect(verdict.textContent).toContain('放行')
     expect(localExplainSpy).toHaveBeenCalledTimes(1)
     expect(screen.queryByTestId('dry-run-error-banner')).toBeNull()
   })
@@ -405,12 +422,12 @@ describe('DryRunPanel & filter-explain-local ReDoS defense and race control (W2-
     expect(capturedSignals[0]?.aborted).toBe(false)
 
     // Trigger second rapid DryRun before first finishes
-    fireEvent.click(screen.getByText('陌生人私聊 (guildId 缺失)'))
+    fireEvent.click(screen.getByText('陌生人私聊（无群号）'))
     await waitFor(() => expect(resolvers).toHaveLength(2))
     expect(capturedSignals[0]?.aborted).toBe(true)
     expect(capturedSignals[1]?.aborted).toBe(false)
 
-    // Newer second request resolves first as UNMATCHED
+    // Newer second request resolves first as 拦截
     await act(async () => {
       resolvers[1]?.({
         op: 'eq',
@@ -419,10 +436,10 @@ describe('DryRunPanel & filter-explain-local ReDoS defense and race control (W2-
         reason: 'new-fast-unmatched',
       })
     })
-    expect((await screen.findByTestId('dry-run-verdict')).textContent).toContain('UNMATCHED')
+    expect((await screen.findByTestId('dry-run-verdict')).textContent).toContain('拦截')
     expect(document.body.textContent).toContain('new-fast-unmatched')
 
-    // Stale first slow request resolves later as MATCHED — MUST be discarded
+    // Stale first slow request resolves later as 放行 — MUST be discarded
     await act(async () => {
       resolvers[0]?.({
         op: 'eq',
@@ -431,7 +448,7 @@ describe('DryRunPanel & filter-explain-local ReDoS defense and race control (W2-
         reason: 'stale-slow-matched',
       })
     })
-    expect(screen.getByTestId('dry-run-verdict').textContent).toContain('UNMATCHED')
+    expect(screen.getByTestId('dry-run-verdict').textContent).toContain('拦截')
     expect(document.body.textContent).not.toContain('stale-slow-matched')
   })
 })
@@ -496,7 +513,7 @@ describe('JsoncEditor & ConfigPage rawJsonc submission and port validation (W2-M
     const editedRaw = '{\n  // keep my comment\n  // added note\n  "webui": { "port": 5141 }\n}'
     fireEvent.change(jsoncTextarea, { target: { value: editedRaw } })
 
-    const previewButton = screen.getByText('预览 L0/L1/L2') as HTMLButtonElement
+    const previewButton = screen.getByText('预览影响') as HTMLButtonElement
     expect(previewButton.disabled).toBe(false)
     expect(saveButton.disabled).toBe(false)
 
@@ -592,7 +609,7 @@ describe('JsoncEditor & ConfigPage rawJsonc submission and port validation (W2-M
     })
 
     // After refetch returns rev 5, baseline syncs cleanly without false remote-drift alert
-    await waitFor(() => expect(screen.getByText('expectedRev #5')).toBeTruthy())
+    await waitFor(() => expect(screen.getByText('修订版 #5')).toBeTruthy())
     expect(document.body.textContent).not.toContain('远端配置已更新')
     expect((screen.getByText('保存配置') as HTMLButtonElement).disabled).toBe(true)
 
@@ -606,7 +623,7 @@ describe('JsoncEditor & ConfigPage rawJsonc submission and port validation (W2-M
       summary: 'WebUI Studio 配置更新',
       rawJsonc: updatedRaw2,
     })
-    await waitFor(() => expect(screen.getByText('expectedRev #6')).toBeTruthy())
+    await waitFor(() => expect(screen.getByText('修订版 #6')).toBeTruthy())
 
     // External remote update to rev 7 while local draft is dirty MUST preserve local draft & warn
     fireEvent.change(textarea, { target: { value: unsavedLocalDraft } })

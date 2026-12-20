@@ -52,6 +52,7 @@ const HEALTHY_UPTIME_MS = 12_000
 const APPROVAL_TTL_MS = 5_000
 const LONG_LIVED_APPROVAL_TTL_MS = 120_000
 const APPROVAL_STEP_MS = 3_000
+const RAF_DRAIN_MS = 50
 const MCP_TOKEN_TTL_MS = 60_000
 const UNRECONNECT_WAIT_MS = 2_000
 const DEFAULT_DIAGNOSTICS_LIMIT = 50
@@ -726,8 +727,8 @@ describe('PermissionsPage & ChannelsPage real control-plane RPC integration', ()
 
     await screen.findByText('plugin.jukebox.skip')
     expect(screen.getByText('agent.tool.shell')).toBeTruthy()
-    expect(screen.getByTestId('policy-row-pol-allow-1').textContent).toContain('allow')
-    expect(screen.getByTestId('policy-row-pol-deny-2').textContent).toContain('deny')
+    expect(screen.getByTestId('policy-row-pol-allow-1').textContent).toContain('允许')
+    expect(screen.getByTestId('policy-row-pol-deny-2').textContent).toContain('拒绝')
 
     fireEvent.click(screen.getByText('添加等级'))
     fireEvent.click(screen.getByText('保存等级表'))
@@ -851,10 +852,10 @@ describe('PermissionsPage & ChannelsPage real control-plane RPC integration', ()
     await screen.findByTestId('bot-card-onebot-bot_alpha')
     expect(screen.getByText('Elysia Alpha')).toBeTruthy()
     expect((await screen.findByTestId('routing-diagnostic-trace-skip-1')).textContent).toContain(
-      'ROUTING_SKIPPED_NOT_MENTIONED',
+      '未 @ 提及跳过',
     )
     expect(screen.getByTestId('routing-diagnostic-trace-skip-2').textContent).toContain(
-      'ROUTING_SKIPPED_NOT_PRIMARY',
+      '非指定主机器人跳过',
     )
 
     fireEvent.change(screen.getByLabelText('频道 group_10086 路由模式'), {
@@ -864,9 +865,6 @@ describe('PermissionsPage & ChannelsPage real control-plane RPC integration', ()
       target: { value: 'bot_alpha' },
     })
     fireEvent.click(screen.getByText('应用路由'))
-    expect(screen.getByTestId('studio-confirm-dialog')).toBeTruthy()
-    expect(routingUpdates).toHaveLength(0)
-    fireEvent.click(screen.getByTestId('studio-confirm-accept'))
 
     await waitFor(() => expect(routingUpdates).toHaveLength(1))
     expect(routingUpdates[0]).toEqual({
@@ -891,94 +889,101 @@ describe('PermissionsPage & ChannelsPage real control-plane RPC integration', ()
 describe('ChatPage approval countdown and action button feedback', () => {
   it('ticks expiresAt countdown to expired disabled state and shows pending/error feedback on resolve', async () => {
     vi.useFakeTimers()
-    vi.setSystemTime(FIXED_CLOCK_EPOCH_MS)
+    try {
+      vi.setSystemTime(FIXED_CLOCK_EPOCH_MS)
 
-    let rejectResolve: ((error: Error) => void) | null = null
-    const expiringApproval: ControlPlaneApprovalItem = {
-      id: 'apr-expiring',
-      sessionId: 'sess-1',
-      turnId: 'turn-1',
-      toolCallId: 'tc-1',
-      toolName: 'shell.exec',
-      normalizedArgs: { command: 'rm -rf /tmp/demo' },
-      riskLevel: 'high',
-      requestedByUserId: 'u-1',
-      status: 'pending',
-      resolvedByUserId: null,
-      expiresAt: FIXED_CLOCK_EPOCH_MS + APPROVAL_TTL_MS,
-      createdAt: FIXED_CLOCK_EPOCH_MS,
-      resolvedAt: null,
+      let rejectResolve: ((error: Error) => void) | null = null
+      const expiringApproval: ControlPlaneApprovalItem = {
+        id: 'apr-expiring',
+        sessionId: 'sess-1',
+        turnId: 'turn-1',
+        toolCallId: 'tc-1',
+        toolName: 'shell.exec',
+        normalizedArgs: { command: 'rm -rf /tmp/demo' },
+        riskLevel: 'high',
+        requestedByUserId: 'u-1',
+        status: 'pending',
+        resolvedByUserId: null,
+        expiresAt: FIXED_CLOCK_EPOCH_MS + APPROVAL_TTL_MS,
+        createdAt: FIXED_CLOCK_EPOCH_MS,
+        resolvedAt: null,
+      }
+      const longLivedApproval: ControlPlaneApprovalItem = {
+        ...expiringApproval,
+        id: 'apr-active',
+        toolName: 'files.write',
+        expiresAt: FIXED_CLOCK_EPOCH_MS + LONG_LIVED_APPROVAL_TTL_MS,
+      }
+
+      useStudioStore.setState({ pendingApprovals: [expiringApproval, longLivedApproval] })
+
+      const rpcClient = createStubRpcClient({
+        onCall: async <TKey extends BuiltinRpcKey>(
+          rpcKey: TKey,
+        ): Promise<BuiltinRpcContractMap[TKey]['output']> => {
+          if (rpcKey === 'approvals/resolve') {
+            return new Promise<BuiltinRpcContractMap[TKey]['output']>((_resolve, reject) => {
+              rejectResolve = reject
+            })
+          }
+          return { items: [], nextCursor: null } as unknown as BuiltinRpcContractMap[TKey]['output']
+        },
+      })
+
+      renderWithQueryClient(<ChatPage rpcClient={rpcClient} />)
+
+      const expiringBadge = screen.getByTestId('approval-countdown-apr-expiring')
+      expect(expiringBadge.textContent).toContain('剩余 5s')
+      expect(expiringBadge.getAttribute('data-expired')).toBe('false')
+
+      act(() => {
+        vi.advanceTimersByTime(APPROVAL_STEP_MS)
+      })
+      expect(screen.getByTestId('approval-countdown-apr-expiring').textContent).toContain('剩余 2s')
+
+      act(() => {
+        vi.advanceTimersByTime(APPROVAL_STEP_MS)
+      })
+      const expiredBadge = screen.getByTestId('approval-countdown-apr-expiring')
+      expect(expiredBadge.textContent).toContain('已过期')
+      expect(expiredBadge.getAttribute('data-expired')).toBe('true')
+
+      const expiredCard = screen.getByTestId('approval-card-apr-expiring')
+      const expiredApproveButton = within(expiredCard).getByRole('button', {
+        name: '批准',
+      }) as HTMLButtonElement
+      const expiredRejectButton = within(expiredCard).getByRole('button', {
+        name: '拒绝',
+      }) as HTMLButtonElement
+      expect(expiredApproveButton.disabled).toBe(true)
+      expect(expiredRejectButton.disabled).toBe(true)
+
+      const activeCard = screen.getByTestId('approval-card-apr-active')
+      const approveButton = within(activeCard).getByRole('button', {
+        name: '批准',
+      }) as HTMLButtonElement
+      expect(approveButton.disabled).toBe(false)
+
+      fireEvent.click(approveButton)
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(0)
+      })
+      expect(approveButton.textContent).toContain('批准中…')
+      expect(approveButton.disabled).toBe(true)
+
+      await act(async () => {
+        rejectResolve?.(new Error('Approval already resolved on Telegram'))
+        await vi.advanceTimersByTimeAsync(0)
+      })
+      expect(screen.getByTestId('approval-resolve-error').textContent).toContain(
+        'Approval already resolved on Telegram',
+      )
+    } finally {
+      // Drain jsdom's queued 16ms rAF timer before restoring real timers so subsequent tests receive rAF callbacks.
+      cleanup()
+      vi.advanceTimersByTime(RAF_DRAIN_MS)
+      vi.useRealTimers()
     }
-    const longLivedApproval: ControlPlaneApprovalItem = {
-      ...expiringApproval,
-      id: 'apr-active',
-      toolName: 'files.write',
-      expiresAt: FIXED_CLOCK_EPOCH_MS + LONG_LIVED_APPROVAL_TTL_MS,
-    }
-
-    useStudioStore.setState({ pendingApprovals: [expiringApproval, longLivedApproval] })
-
-    const rpcClient = createStubRpcClient({
-      onCall: async <TKey extends BuiltinRpcKey>(
-        rpcKey: TKey,
-      ): Promise<BuiltinRpcContractMap[TKey]['output']> => {
-        if (rpcKey === 'approvals/resolve') {
-          return new Promise<BuiltinRpcContractMap[TKey]['output']>((_resolve, reject) => {
-            rejectResolve = reject
-          })
-        }
-        return { items: [], nextCursor: null } as unknown as BuiltinRpcContractMap[TKey]['output']
-      },
-    })
-
-    renderWithQueryClient(<ChatPage rpcClient={rpcClient} />)
-
-    const expiringBadge = screen.getByTestId('approval-countdown-apr-expiring')
-    expect(expiringBadge.textContent).toContain('剩余 5s')
-    expect(expiringBadge.getAttribute('data-expired')).toBe('false')
-
-    act(() => {
-      vi.advanceTimersByTime(APPROVAL_STEP_MS)
-    })
-    expect(screen.getByTestId('approval-countdown-apr-expiring').textContent).toContain('剩余 2s')
-
-    act(() => {
-      vi.advanceTimersByTime(APPROVAL_STEP_MS)
-    })
-    const expiredBadge = screen.getByTestId('approval-countdown-apr-expiring')
-    expect(expiredBadge.textContent).toContain('已过期')
-    expect(expiredBadge.getAttribute('data-expired')).toBe('true')
-
-    const expiredCard = screen.getByTestId('approval-card-apr-expiring')
-    const expiredApproveButton = within(expiredCard).getByRole('button', {
-      name: '批准',
-    }) as HTMLButtonElement
-    const expiredRejectButton = within(expiredCard).getByRole('button', {
-      name: '拒绝',
-    }) as HTMLButtonElement
-    expect(expiredApproveButton.disabled).toBe(true)
-    expect(expiredRejectButton.disabled).toBe(true)
-
-    const activeCard = screen.getByTestId('approval-card-apr-active')
-    const approveButton = within(activeCard).getByRole('button', {
-      name: '批准',
-    }) as HTMLButtonElement
-    expect(approveButton.disabled).toBe(false)
-
-    fireEvent.click(approveButton)
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(0)
-    })
-    expect(approveButton.textContent).toContain('批准中…')
-    expect(approveButton.disabled).toBe(true)
-
-    await act(async () => {
-      rejectResolve?.(new Error('Approval already resolved on Telegram'))
-      await vi.advanceTimersByTimeAsync(0)
-    })
-    expect(screen.getByTestId('approval-resolve-error').textContent).toContain(
-      'Approval already resolved on Telegram',
-    )
   })
 
   it('streams volatile agent.turnDelta chunks, parses nested AgentEventRecord payloads, and deduplicates once persisted', async () => {

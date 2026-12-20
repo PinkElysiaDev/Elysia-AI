@@ -249,9 +249,9 @@ describe('SchemaForm & declarative UI conditions', () => {
       />,
     )
 
-    // Initially mode === 'local', so remote-only baseUrl & apiKey are hidden
+    // Initially mode === 'local', so remote-only baseUrl is hidden and advanced collapse is closed
     expect(screen.queryByText('接口地址')).toBeNull()
-    expect(screen.queryByText('采样温度')).toBeNull()
+    expect(screen.getByTestId('schema-advanced-collapse').getAttribute('data-state')).toBe('closed')
 
     // Apply preset -> switches mode to 'remote' and populates baseUrl
     fireEvent.click(screen.getByText('DeepSeek 官方'))
@@ -279,6 +279,7 @@ describe('SchemaForm & declarative UI conditions', () => {
 
     // Reveal advanced group
     fireEvent.click(screen.getByText('显示高级配置'))
+    expect(screen.getByTestId('schema-advanced-collapse').getAttribute('data-state')).toBe('open')
     expect(screen.getByText('采样温度')).toBeTruthy()
   })
 
@@ -341,7 +342,7 @@ describe('PluginUiHost dual-track loader & ErrorBoundary fallback', () => {
       expect(screen.getByTestId('custom-hybrid-banner').textContent).toContain('gpt-4.1')
     })
     // Hybrid mode auto-renders SchemaForm below when embedsSchemaForm !== true
-    expect(screen.getByText('接入模式')).toBeTruthy()
+    expect(screen.getAllByText('接入模式').length).toBeGreaterThan(0)
     expect(
       (globalThis as { __ELYSIA_STUDIO_SDK__?: { version: number } }).__ELYSIA_STUDIO_SDK__
         ?.version,

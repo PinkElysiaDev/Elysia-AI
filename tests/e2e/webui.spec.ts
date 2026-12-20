@@ -23,7 +23,6 @@ const FIFTY_RULE_COUNT = 50
 const MIDDLE_RULE_INDEX = 24
 const MIDDLE_RULE_TYPED_SUFFIX = '-live-focus'
 const PERSISTED_GUILD_SCOPE_ID = 'onebot:guild_e2e_50'
-const PERSISTED_PLUGIN_ID = 'e2e-jukebox'
 const REDOS_MALICIOUS_PATTERN = '(a+)+$'
 const REDOS_ATTACK_INPUT = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaa!'
 const MAX_REDOS_RESPONSE_MS = 1_000
@@ -127,10 +126,27 @@ async function signInWorkbench(page: Page, baseUrl: string): Promise<void> {
   await expect(page.getByTestId('ws-status-indicator')).toHaveAttribute('data-status', 'connected')
 }
 
-async function seedFiftyFilterConditions(page: Page): Promise<void> {
+async function seedFiftyFilterConditions(page: Page): Promise<string> {
   await page.getByRole('button', { name: '新建规则' }).click()
   await page.getByLabel('作用域 ID').fill(PERSISTED_GUILD_SCOPE_ID)
-  await page.getByLabel('插件条目 ID').fill(PERSISTED_PLUGIN_ID)
+  const pluginSelect = page.getByLabel('插件条目 ID')
+  await expect
+    .poll(async () =>
+      pluginSelect.evaluate((element) => {
+        const select = element as unknown as {
+          readonly options: ArrayLike<{ readonly value: string }>
+        }
+        return Array.from(select.options).some((opt) => opt.value.length > 0)
+      }),
+    )
+    .toBe(true)
+  const selectedPluginId = await pluginSelect.evaluate((element) => {
+    const select = element as unknown as {
+      readonly options: ArrayLike<{ readonly value: string }>
+    }
+    return Array.from(select.options).find((opt) => opt.value.length > 0)?.value ?? ''
+  })
+  await pluginSelect.selectOption(selectedPluginId)
   // Delete the initial `in` chip row so all 50 rows are uniform scalar `eq` rows.
   await page.getByLabel('删除条件').nth(1).click()
   const addButton = page.getByRole('button', { name: '添加条件' })
@@ -144,6 +160,7 @@ async function seedFiftyFilterConditions(page: Page): Promise<void> {
     await fieldSelects.nth(index).selectOption('guildId')
     await valueInputs.nth(index).fill(`guild_${String(index + 1).padStart(3, '0')}`)
   }
+  return selectedPluginId
 }
 
 async function assertMiddleInputKeepsFocusWhileTyping(page: Page): Promise<string> {
@@ -192,11 +209,11 @@ test.describe('WebUI Studio Playwright E2E (E2E-01 ~ E2E-03)', () => {
     await signInWorkbench(page, server.baseUrl)
     await page.getByRole('button', { name: '过滤器规则' }).click()
 
-    await seedFiftyFilterConditions(page)
+    const targetPluginId = await seedFiftyFilterConditions(page)
     const editedMiddleValue = await assertMiddleInputKeepsFocusWhileTyping(page)
 
     await page.getByRole('button', { name: '保存规则' }).click()
-    await expect(page.getByTestId('filter-save-feedback')).toContainText(PERSISTED_PLUGIN_ID)
+    await expect(page.getByTestId('filter-save-feedback')).toContainText(targetPluginId)
 
     await page.reload({ waitUntil: 'domcontentloaded' })
     await expect(page.getByTestId('ws-status-indicator')).toHaveAttribute(
@@ -206,7 +223,7 @@ test.describe('WebUI Studio Playwright E2E (E2E-01 ~ E2E-03)', () => {
     await page.getByRole('button', { name: '过滤器规则' }).click()
 
     const savedSidebarButton = page.getByRole('button', {
-      name: new RegExp(`^${PERSISTED_PLUGIN_ID}`),
+      name: new RegExp(`^${targetPluginId}`),
     })
     await expect(savedSidebarButton).toBeVisible()
     await savedSidebarButton.click()
@@ -223,11 +240,11 @@ test.describe('WebUI Studio Playwright E2E (E2E-01 ~ E2E-03)', () => {
     await signInWorkbench(page, server.baseUrl)
     await page.getByRole('button', { name: '过滤器规则' }).click()
 
-    await expect(page.getByTestId('dry-run-verdict')).toContainText('MATCHED')
+    await expect(page.getByTestId('dry-run-verdict')).toContainText('放行')
     expect(await page.locator('[data-explain-status="matched"]').count()).toBeGreaterThan(0)
 
-    await page.getByRole('button', { name: '陌生人私聊 (guildId 缺失)' }).click()
-    await expect(page.getByTestId('dry-run-verdict')).toContainText('UNMATCHED')
+    await page.getByRole('button', { name: '陌生人私聊（无群号）' }).click()
+    await expect(page.getByTestId('dry-run-verdict')).toContainText('拦截')
     expect(await page.locator('[data-explain-status="unmatched"]').count()).toBeGreaterThan(0)
 
     await page.getByLabel('条件字段').first().selectOption('guildId')

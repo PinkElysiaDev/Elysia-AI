@@ -861,15 +861,17 @@ describe('AgentWorkspacePage Agent-first ergonomics', () => {
     fireEvent.click(setupCta)
     expect(onOpenQuickSetup).toHaveBeenCalledTimes(1)
 
-    expect(await screen.findByText('webui:existing')).toBeTruthy()
     const historyToggle = screen.getByRole('button', { name: '会话历史' })
+    expect(historyToggle.getAttribute('aria-pressed')).toBe('false')
+    fireEvent.click(historyToggle)
     expect(historyToggle.getAttribute('aria-pressed')).toBe('true')
+    expect(await screen.findByTitle('webui:existing')).toBeTruthy()
     fireEvent.click(historyToggle)
     expect(historyToggle.getAttribute('aria-pressed')).toBe('false')
-    expect(screen.queryByText('webui:existing')).toBeNull()
+    expect(screen.queryByTitle('webui:existing')).toBeNull()
     fireEvent.click(historyToggle)
     expect(historyToggle.getAttribute('aria-pressed')).toBe('true')
-    fireEvent.click(await screen.findByText('webui:existing'))
+    fireEvent.click(await screen.findByTitle('webui:existing'))
     fireEvent.click(screen.getByRole('button', { name: '新对话' }))
 
     fireEvent.click(screen.getByRole('button', { name: '查看当前运行状态与可用工具' }))
@@ -912,15 +914,16 @@ describe('McpInspectorPanel server lifecycle, parameter table, rollback issues, 
 
     const reloadButton = screen.getByRole('button', { name: '重载 MCP 服务 fs-tools' })
     fireEvent.click(reloadButton)
-    expect((await screen.findByTestId('mcp-inspector-feedback')).textContent).toContain(
-      'gen #2 → #3',
-    )
+    await waitFor(() => {
+      const toastMessages = useStudioStore.getState().toasts.map((t) => t.message)
+      expect(toastMessages.some((msg) => msg.includes('已重新加载「fs-tools」'))).toBe(true)
+    })
 
     shouldRollbackReload = true
     fireEvent.click(reloadButton)
     await waitFor(() => {
       const feedback = screen.getByTestId('mcp-inspector-feedback')
-      expect(feedback.textContent).toContain('已回滚至 gen #2')
+      expect(feedback.textContent).toContain('已恢复原工具列表')
       expect(feedback.textContent).toContain('SCHEMA_INVALID')
       expect(feedback.textContent).toContain('Invalid enum declaration')
     })
@@ -944,7 +947,7 @@ describe('McpInspectorPanel server lifecycle, parameter table, rollback issues, 
     )
 
     const errorBanner = await screen.findByTestId('mcp-inspector-error')
-    expect(errorBanner.textContent).toContain('plugin-mcp')
+    expect(errorBanner.textContent).toContain('连接配置')
     fireEvent.click(screen.getByRole('button', { name: '前往连接配置' }))
     expect(onSwitchToConfigTab).toHaveBeenCalledTimes(1)
   })
@@ -1102,10 +1105,10 @@ describe('filter-preset-codec.ts & PluginScopeFilterPanel 3-layer scope editor',
       pluginId: 'live-studio',
     })
 
-    fireEvent.click(screen.getByRole('button', { name: /高级 AST 条件树/ }))
-    fireEvent.click(screen.getByRole('button', { name: '运行模拟' }))
+    fireEvent.click(screen.getByRole('button', { name: /高级条件组合/ }))
+    fireEvent.click(screen.getByRole('button', { name: '运行测试' }))
     const verdict = await screen.findByTestId('plugin-scope-dry-run-verdict')
-    expect(verdict.textContent).toContain('已拦截跳过 (SKIP)')
+    expect(verdict.textContent).toContain('拦截')
     expect(verdict.textContent).toContain('FILTER_GUILD_NOT_IN_ALLOWLIST')
     expect(dryRunCalls).toHaveLength(1)
   })
