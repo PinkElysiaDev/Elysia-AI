@@ -239,13 +239,15 @@ export function PluginWorkbenchPage(props: PluginWorkbenchPageProps): JSX.Elemen
 
   useEffect(() => {
     const isSameEntry = prevSyncedEntryIdRef.current === activeEntryId
-    if (isSameEntry && !shouldSyncAfterSaveRef.current && isDirtyRef.current) return
+    const isPostSaveSync = shouldSyncAfterSaveRef.current
+    if (isSameEntry && !isPostSaveSync && isDirtyRef.current) return
     prevSyncedEntryIdRef.current = activeEntryId
     shouldSyncAfterSaveRef.current = false
     setDraftConfig(JSON.parse(serverConfigSerialized) as Record<string, unknown>)
     setRawJsonText(serverConfigSerialized)
     setJsonParseError(null)
-    setPreviewResult(null)
+    // The applied-impact banner describes the save that triggered this refetch, so keep it.
+    if (!isPostSaveSync) setPreviewResult(null)
     if (!isSameEntry) {
       setIsJsonSourceOpen(false)
       setIsSchemaFallback(false)
