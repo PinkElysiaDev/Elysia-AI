@@ -770,8 +770,8 @@ describe('router.ts WebUI 3.0 URL parsing, formatting, alias matching, and stati
   })
 })
 
-describe('SplashOnboardingPage 2-stage flow and preset/model discovery', () => {
-  it('progresses from Welcome to Quick Connect, switches presets, discovers models, and completes setup', async () => {
+describe('SplashOnboardingPage 2-stage flow with protocol cards and model discovery', () => {
+  it('progresses from Welcome to Quick Connect, follows the chosen protocol, discovers models, and completes setup', async () => {
     const discoverCalls: BuiltinRpcContractMap['llm/discoverModels']['input'][] = []
     const setupCalls: BuiltinRpcContractMap['llm/quickSetup']['input'][] = []
     const onCompleteToChat = vi.fn()
@@ -790,40 +790,33 @@ describe('SplashOnboardingPage 2-stage flow and preset/model discovery', () => {
     fireEvent.click(screen.getByTestId('splash-start-connect'))
 
     const baseUrlInput = (await screen.findByTestId('quick-setup-base-url')) as HTMLInputElement
-    expect(baseUrlInput.value).toBe(DEEPSEEK_BASE_URL)
+    expect(baseUrlInput.value).toBe('')
+    expect(screen.queryByText('常用预设')).toBeNull()
+    expect(screen.queryByTestId('quick-setup-endpoint-preview')).toBeNull()
+
+    fireEvent.change(baseUrlInput, { target: { value: DEEPSEEK_BASE_URL } })
     expect(screen.getByTestId('quick-setup-endpoint-preview').textContent).toContain(
       'POST https://api.deepseek.com/v1/chat/completions',
     )
 
-    fireEvent.click(screen.getByRole('button', { name: 'Anthropic Claude' }))
-    expect(baseUrlInput.value).toBe(ANTHROPIC_BASE_URL)
+    fireEvent.click(screen.getByTestId('quick-setup-protocol-anthropic-messages'))
     expect(
-      screen
-        .getByRole('tab', { name: 'Anthropic Messages (/v1/messages)' })
-        .getAttribute('aria-selected'),
+      screen.getByTestId('quick-setup-protocol-anthropic-messages').getAttribute('aria-pressed'),
     ).toBe('true')
+    expect(baseUrlInput.placeholder).toBe(ANTHROPIC_BASE_URL)
+    fireEvent.change(baseUrlInput, { target: { value: ANTHROPIC_BASE_URL } })
     expect(screen.getByTestId('quick-setup-endpoint-preview').textContent).toContain(
       'POST https://api.anthropic.com/v1/messages',
     )
 
-    fireEvent.click(screen.getByRole('button', { name: 'Google Gemini' }))
-    expect(baseUrlInput.value).toBe(GEMINI_BASE_URL)
-    expect(
-      screen
-        .getByRole('tab', { name: 'Google Gemini (/v1beta/models)' })
-        .getAttribute('aria-selected'),
-    ).toBe('true')
+    fireEvent.click(screen.getByTestId('quick-setup-protocol-google-generate-content'))
+    fireEvent.change(baseUrlInput, { target: { value: GEMINI_BASE_URL } })
     expect(screen.getByTestId('quick-setup-endpoint-preview').textContent).toContain(
       'POST https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse',
     )
 
-    fireEvent.click(screen.getByRole('button', { name: '本地 Ollama' }))
-    expect(baseUrlInput.value).toBe(OLLAMA_BASE_URL)
-    expect(
-      screen
-        .getByRole('tab', { name: 'Chat Completions (/v1/chat/completions)' })
-        .getAttribute('aria-selected'),
-    ).toBe('true')
+    fireEvent.click(screen.getByTestId('quick-setup-protocol-openai-chat-completions'))
+    fireEvent.change(baseUrlInput, { target: { value: OLLAMA_BASE_URL } })
 
     fireEvent.click(screen.getByTestId('quick-setup-discover-btn'))
     const secondChip = await screen.findByRole('button', { name: 'deepseek-r1:8b' })
@@ -835,12 +828,10 @@ describe('SplashOnboardingPage 2-stage flow and preset/model discovery', () => {
     fireEvent.click(screen.getByTestId('quick-setup-submit-btn'))
     await waitFor(() => expect(onCompleteToChat).toHaveBeenCalledWith('ollama/deepseek-r1:8b'))
     expect(onSkipToPluginsHub).not.toHaveBeenCalled()
-    expect(setupCalls[0]).toMatchObject({
+    expect(setupCalls[0]).toEqual({
       protocol: 'openai-chat-completions',
       baseUrl: OLLAMA_BASE_URL,
       modelId: 'deepseek-r1:8b',
-      sourceId: 'ollama',
-      providerId: 'ollama',
       setAsDefault: true,
       models: ['qwen2.5:14b', 'deepseek-r1:8b'],
     })

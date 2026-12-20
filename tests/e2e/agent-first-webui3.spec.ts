@@ -17,7 +17,6 @@ const HTTP_OK = 200
 const HTTP_NOT_FOUND = 404
 const OPENAI_MODELS_PATH = '/v1/models'
 const OPENAI_CHAT_COMPLETIONS_SUFFIX = '/chat/completions'
-const DEFAULT_QUICK_SETUP_PREVIEW = 'POST https://api.deepseek.com/v1/chat/completions'
 const TRAILING_V1_SUFFIX_PATTERN = /\/v1$/
 const LLM_SECRET_REF_PATTERN = /^\$\{secret:llm_.*_api_key\}$/
 const E2E_ADMIN_TOKEN = 'elysia-pw-v3-agent-first-token-2026'
@@ -274,9 +273,7 @@ test.describe('WebUI 3.0 Agent-First Onboarding & Per-Plugin Workbench E2E', () 
     await expect(page.getByTestId('llm-onboarding-banner')).toBeVisible()
 
     await page.getByTestId('splash-start-connect').click()
-    await expect(page.getByTestId('quick-setup-endpoint-preview')).toContainText(
-      DEFAULT_QUICK_SETUP_PREVIEW,
-    )
+    await expect(page.getByTestId('quick-setup-endpoint-preview')).toHaveCount(0)
     await page.getByTestId('quick-setup-base-url').fill(mockOpenAi.baseUrl)
     await expect(page.getByTestId('quick-setup-endpoint-preview')).toContainText(
       `POST ${mockOpenAi.baseUrl}${OPENAI_CHAT_COMPLETIONS_SUFFIX}`,
