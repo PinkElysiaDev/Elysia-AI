@@ -1,7 +1,7 @@
 {
   "name": "@elysia-ai/maheshvara",
   "version": "0.1.0",
-  "description": "Zero-dependency raw-JSON Value engine and canonical codec with Go protocol semantic parity",
+  "description": "Zero-dependency raw-JSON Value engine, Core 2 IR, and continuation codec with Go protocol semantic parity",
   "type": "module",
   "sideEffects": false,
   "license": "Apache-2.0",
@@ -15,10 +15,18 @@
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
+    },
+    "./value": {
+      "types": "./dist/value/index.d.ts",
+      "default": "./dist/value/index.js"
+    },
+    "./core": {
+      "types": "./dist/core/index.d.ts",
+      "default": "./dist/core/index.js"
     }
   },
   "scripts": {
-    "build": "tsdown src/index.ts --dts --format esm --clean",
+    "build": "tsdown src/index.ts src/value/index.ts src/core/index.ts --dts --format esm --clean",
     "typecheck": "tsc --noEmit"
   },
   "tsdown": {
