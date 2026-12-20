@@ -1,6 +1,7 @@
 import type { ControlPlaneUiFormAction, ControlPlaneUiPresetSpec } from '@elysia-ai/webui/contracts'
-import { ChevronDown, ChevronRight, Loader2, Play, SlidersHorizontal, Sparkles } from 'lucide-react'
+import { ChevronDown, ChevronRight, Play, SlidersHorizontal, Sparkles } from 'lucide-react'
 import { type JSX, useCallback, useMemo, useState } from 'react'
+import { extractErrorMessage, STUDIO_TONE_CLASSES } from '../../lib/display-labels.ts'
 import { invokeClientRawRpc } from '../../lib/rpc-client.ts'
 import {
   applyPresetValues,
@@ -8,6 +9,12 @@ import {
   readUiFieldValue,
   setNestedPathValue,
 } from '../../lib/ui-condition.ts'
+import {
+  LunarDiamondDot,
+  StudioButton,
+  type StudioButtonVariant,
+  StudioCollapse,
+} from '../ui/index.ts'
 import { FieldRenderer } from './FieldRenderer.tsx'
 import {
   buildResolvedGroupSections,
@@ -17,6 +24,11 @@ import {
   type ResolvedGroupSection,
   type SchemaFormProps,
 } from './schema-types.ts'
+
+const ACTION_VARIANT_MAP: Readonly<Record<string, StudioButtonVariant>> = {
+  primary: 'primary',
+  ghost: 'ghost',
+}
 
 function buildActionParams(
   action: ControlPlaneUiFormAction,
@@ -59,27 +71,20 @@ function ActionButtonRow(props: {
     <div className="flex flex-wrap items-center gap-2">
       {visibleActions.map((action) => {
         const isRunning = props.runningActionId === action.id
-        const variantClass =
-          action.variant === 'primary'
-            ? 'bg-[var(--studio-accent)] text-white border-[var(--studio-accent)] hover:opacity-90'
-            : action.variant === 'ghost'
-              ? 'bg-transparent text-[var(--studio-ink-secondary)] border-transparent hover:bg-[var(--studio-surface-hover)]'
-              : 'bg-[var(--studio-surface)] text-[var(--studio-ink-primary)] border-[var(--studio-hairline-strong)] hover:bg-[var(--studio-surface-hover)]'
+        const variant: StudioButtonVariant =
+          (action.variant ? ACTION_VARIANT_MAP[action.variant] : undefined) ?? 'secondary'
         return (
-          <button
+          <StudioButton
             key={action.id}
-            type="button"
-            disabled={props.isReadOnly || isRunning}
+            variant={variant}
+            size="sm"
+            icon={Play}
+            isLoading={isRunning}
+            disabled={props.isReadOnly}
             onClick={() => props.onRunAction(action)}
-            className={`inline-flex items-center gap-1.5 h-8 px-3 text-xs font-medium rounded border cursor-pointer disabled:opacity-50 ${variantClass}`}
           >
-            {isRunning ? (
-              <Loader2 className="w-3.5 h-3.5 animate-spin" />
-            ) : (
-              <Play className="w-3 h-3" />
-            )}
-            <span>{action.label}</span>
-          </button>
+            {action.label}
+          </StudioButton>
         )
       })}
     </div>
@@ -93,13 +98,10 @@ function PresetsBar(props: {
 }): JSX.Element | null {
   if (props.presets.length === 0) return null
   return (
-    <div
-      data-schema-presets
-      className="p-3 rounded border border-[var(--studio-hairline)] bg-[var(--studio-surface-subtle)] space-y-2"
-    >
-      <div className="flex items-center gap-1.5 text-xs font-medium text-[var(--studio-ink-secondary)]">
+    <div data-schema-presets className="pb-4 studio-hairline-b space-y-2">
+      <div className="flex items-center gap-1.5 studio-overline">
         <Sparkles className="w-3.5 h-3.5 text-[var(--studio-accent)]" />
-        <span>快速预设模板</span>
+        <span>快速模板</span>
       </div>
       <div className="flex flex-wrap gap-2">
         {props.presets.map((preset) => (
@@ -109,7 +111,7 @@ function PresetsBar(props: {
             disabled={props.isReadOnly}
             title={preset.description}
             onClick={() => props.onApplyPreset(preset)}
-            className="inline-flex flex-col items-start px-3 py-1.5 rounded border border-[var(--studio-hairline-strong)] bg-[var(--studio-surface)] hover:border-[var(--studio-accent)] hover:bg-[var(--studio-accent-soft)] text-left cursor-pointer disabled:opacity-50 transition-colors"
+            className="studio-press inline-flex flex-col items-start px-3 py-1.5 rounded-[var(--studio-radius-sm)] border border-[var(--studio-hairline-strong)] bg-[var(--studio-surface)] hover:border-[var(--studio-accent-border)] hover:bg-[var(--studio-accent-soft)] text-left cursor-pointer disabled:opacity-50"
           >
             <span className="text-xs font-medium text-[var(--studio-ink-primary)]">
               {preset.label}
@@ -126,19 +128,20 @@ function PresetsBar(props: {
   )
 }
 
-function GroupSectionCard(props: {
+function GroupSection(props: {
   readonly section: ResolvedGroupSection
   readonly isCollapsed: boolean
   readonly onToggleCollapse: () => void
   readonly rootValues: Readonly<Record<string, unknown>>
   readonly formProps: SchemaFormProps
-  readonly showAdvanced: boolean
+  readonly filterMode: 'basic' | 'advanced'
   readonly runningActionId: string | null
   readonly onUpdateField: (path: readonly string[], nextValue: unknown) => void
   readonly onRunAction: (action: ControlPlaneUiFormAction) => void
 }): JSX.Element | null {
-  const { section, rootValues } = props
-  if (section.spec.advanced && !props.showAdvanced) return null
+  const { section, rootValues, filterMode } = props
+  const isSectionAdvanced = Boolean(section.spec.advanced)
+  if (filterMode === 'basic' && isSectionAdvanced) return null
   if (
     section.spec.visibleWhen !== undefined &&
     !evaluateUiCondition(section.spec.visibleWhen, rootValues)
@@ -147,7 +150,8 @@ function GroupSectionCard(props: {
   }
 
   const visibleFields = section.fields.filter((field) => {
-    if (field.isAdvanced && !props.showAdvanced) return false
+    if (filterMode === 'basic' && field.isAdvanced) return false
+    if (filterMode === 'advanced' && !isSectionAdvanced && !field.isAdvanced) return false
     if (
       field.effectiveSchema.visibleWhen !== undefined &&
       !evaluateUiCondition(field.effectiveSchema.visibleWhen, rootValues)
@@ -157,48 +161,65 @@ function GroupSectionCard(props: {
     return true
   })
 
-  if (visibleFields.length === 0 && section.actions.length === 0) return null
+  const visibleActions = filterMode === 'advanced' && !isSectionAdvanced ? [] : section.actions
+  if (visibleFields.length === 0 && visibleActions.length === 0) return null
 
   const isCollapsible = Boolean(section.spec.collapsible)
+  const fieldsGrid = (
+    <div className="grid grid-cols-1 md:grid-cols-2 gap-x-6 gap-y-4">
+      {visibleFields.map((field) => (
+        <FieldRenderer
+          key={field.dottedPath}
+          field={field}
+          rootValues={rootValues}
+          projectedSchema={props.formProps.projectedSchema}
+          rpcClient={props.formProps.rpcClient}
+          entryId={props.formProps.entryId}
+          isReadOnly={props.formProps.readOnly}
+          showAdvanced={filterMode === 'advanced'}
+          fieldErrors={props.formProps.fieldErrors}
+          onUpdateField={props.onUpdateField}
+          onNotify={props.formProps.onNotify}
+        />
+      ))}
+    </div>
+  )
 
   return (
     <section
       data-schema-group={section.spec.id}
-      className="rounded-lg border border-[var(--studio-hairline)] bg-[var(--studio-surface)] overflow-hidden"
+      className="pt-5 studio-hairline-t first:border-t-0 first:pt-0 space-y-3"
     >
-      <div
-        className={`flex items-center justify-between gap-3 px-4 py-3 bg-[var(--studio-surface-subtle)] ${
-          !props.isCollapsed ? 'studio-hairline-b' : ''
-        }`}
-      >
-        <div className="min-w-0">
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div className="min-w-0 space-y-0.5">
           {isCollapsible ? (
             <button
               type="button"
+              aria-expanded={!props.isCollapsed}
               onClick={props.onToggleCollapse}
-              className="flex items-center gap-1.5 text-left text-sm font-semibold text-[var(--studio-ink-primary)] cursor-pointer"
+              className="flex items-center gap-1.5 text-left studio-overline text-[var(--studio-ink-secondary)] hover:text-[var(--studio-ink-primary)] cursor-pointer"
             >
               {props.isCollapsed ? (
-                <ChevronRight className="w-4 h-4 text-[var(--studio-ink-muted)]" />
+                <ChevronRight className="w-3.5 h-3.5" />
               ) : (
-                <ChevronDown className="w-4 h-4 text-[var(--studio-ink-muted)]" />
+                <ChevronDown className="w-3.5 h-3.5" />
               )}
               <span>{section.spec.title}</span>
             </button>
           ) : (
-            <h3 className="text-sm font-semibold text-[var(--studio-ink-primary)]">
+            <h3 className="studio-overline text-[var(--studio-ink-secondary)]">
               {section.spec.title}
             </h3>
           )}
           {section.spec.description ? (
-            <p className="mt-0.5 text-xs text-[var(--studio-ink-secondary)]">
+            <p className="text-xs text-[var(--studio-ink-muted)] truncate">
               {section.spec.description}
             </p>
           ) : null}
         </div>
-        {section.actions.length > 0 ? (
+        {visibleActions.length > 0 ? (
           <ActionButtonRow
-            actions={section.actions}
+            actions={visibleActions}
             rootValues={rootValues}
             isReadOnly={Boolean(props.formProps.readOnly)}
             runningActionId={props.runningActionId}
@@ -207,37 +228,67 @@ function GroupSectionCard(props: {
         ) : null}
       </div>
 
-      {!props.isCollapsed ? (
-        <div className="p-4 grid grid-cols-1 md:grid-cols-2 gap-x-6 gap-y-4">
-          {visibleFields.map((field) => (
-            <FieldRenderer
-              key={field.dottedPath}
-              field={field}
-              rootValues={rootValues}
-              projectedSchema={props.formProps.projectedSchema}
-              rpcClient={props.formProps.rpcClient}
-              entryId={props.formProps.entryId}
-              isReadOnly={props.formProps.readOnly}
-              showAdvanced={props.showAdvanced}
-              fieldErrors={props.formProps.fieldErrors}
-              onUpdateField={props.onUpdateField}
-              onNotify={props.formProps.onNotify}
-            />
-          ))}
-        </div>
-      ) : null}
+      {isCollapsible ? (
+        <StudioCollapse isOpen={!props.isCollapsed}>{fieldsGrid}</StudioCollapse>
+      ) : (
+        fieldsGrid
+      )}
     </section>
   )
 }
 
+function AdvancedSchemaSection(props: {
+  readonly sections: readonly ResolvedGroupSection[]
+  readonly isShowingAdvanced: boolean
+  readonly onToggleAdvanced: () => void
+  readonly collapsedByGroup: Readonly<Record<string, boolean>>
+  readonly onToggleCollapse: (groupId: string) => void
+  readonly formProps: SchemaFormProps
+  readonly runningActionId: string | null
+  readonly onUpdateField: (path: readonly string[], nextValue: unknown) => void
+  readonly onRunAction: (action: ControlPlaneUiFormAction) => void
+}): JSX.Element {
+  return (
+    <div className="space-y-3 pt-2">
+      <div className="flex items-center gap-3">
+        <span className="studio-overline shrink-0">高级</span>
+        <div className="flex-1 h-px bg-[var(--studio-hairline)]" />
+        <StudioButton
+          variant="ghost"
+          size="xs"
+          icon={SlidersHorizontal}
+          aria-expanded={props.isShowingAdvanced}
+          onClick={props.onToggleAdvanced}
+        >
+          {props.isShowingAdvanced ? '隐藏高级配置' : '显示高级配置'}
+        </StudioButton>
+      </div>
+      <StudioCollapse testId="schema-advanced-collapse" isOpen={props.isShowingAdvanced}>
+        <div className="space-y-5 pt-2">
+          {props.sections.map((section) => (
+            <GroupSection
+              key={`${section.spec.id}-adv`}
+              section={section}
+              isCollapsed={Boolean(props.collapsedByGroup[section.spec.id])}
+              onToggleCollapse={() => props.onToggleCollapse(section.spec.id)}
+              rootValues={props.formProps.value}
+              formProps={props.formProps}
+              filterMode="advanced"
+              runningActionId={props.runningActionId}
+              onUpdateField={props.onUpdateField}
+              onRunAction={props.onRunAction}
+            />
+          ))}
+        </div>
+      </StudioCollapse>
+    </div>
+  )
+}
+
 /**
- * Declarative Zod v4 Draft 2020-12 configuration form engine.
- *
- * Renders grouped cards (`uiGroups`), one-click templates (`uiPresets`), in-form RPC action
- * buttons (`uiActions`), live conditional visibility/disabled/required rules (`visibleWhen`,
- * `disabledWhen`, `requiredWhen`), Vault secret bindings (`SecretVaultField`), live RPC
- * comboboxes (`DynamicComboboxField`), and L0/L1/L2 hot-reload tier indicators with zero
- * custom frontend code required from plugin authors.
+ * Declarative configuration form engine rendering hairline-separated sections,
+ * collapsible advanced settings, conditional fields, encrypted secret selectors,
+ * and live option comboboxes.
  */
 export function SchemaForm(props: SchemaFormProps): JSX.Element {
   const sections = useMemo(
@@ -251,7 +302,7 @@ export function SchemaForm(props: SchemaFormProps): JSX.Element {
   )
   const hasAdvanced = useMemo(() => hasAdvancedSchemaItems(sections), [sections])
 
-  const [showAdvanced, setShowAdvanced] = useState(false)
+  const [isShowingAdvanced, setIsShowingAdvanced] = useState(false)
   const [runningActionId, setRunningActionId] = useState<string | null>(null)
   const [actionStatus, setActionStatus] = useState<{
     readonly tone: 'success' | 'error'
@@ -279,7 +330,7 @@ export function SchemaForm(props: SchemaFormProps): JSX.Element {
   const handleApplyPreset = useCallback(
     (preset: ControlPlaneUiPresetSpec): void => {
       props.onChange(applyPresetValues(props.value, preset.values))
-      props.onNotify?.(`已应用预设「${preset.label}」`, 'success')
+      props.onNotify?.(`已应用模板「${preset.label}」`, 'success')
     },
     [props.onChange, props.onNotify, props.value],
   )
@@ -299,7 +350,7 @@ export function SchemaForm(props: SchemaFormProps): JSX.Element {
         setActionStatus({ tone: 'success', message: okMessage })
         props.onNotify?.(okMessage, 'success')
       } catch (error: unknown) {
-        const errMsg = error instanceof Error ? error.message : '操作执行失败'
+        const errMsg = extractErrorMessage(error, '操作执行失败')
         setActionStatus({ tone: 'error', message: `「${action.label}」失败：${errMsg}` })
         props.onNotify?.(errMsg, 'error')
       } finally {
@@ -317,15 +368,15 @@ export function SchemaForm(props: SchemaFormProps): JSX.Element {
     return (
       <div
         data-schema-form-empty
-        className="px-4 py-6 text-center text-xs text-[var(--studio-ink-muted)] rounded-lg border border-dashed border-[var(--studio-hairline-strong)] bg-[var(--studio-surface-subtle)]"
+        className="px-4 py-6 text-center text-xs text-[var(--studio-ink-muted)] rounded-[var(--studio-radius-md)] border border-dashed border-[var(--studio-hairline-strong)]"
       >
-        该插件无需额外可视化配置项，启用后即可运行。
+        该插件无需额外配置项，启用后即可运行。
       </div>
     )
   }
 
   return (
-    <div data-schema-form className={`space-y-4 ${props.className ?? ''}`}>
+    <div data-schema-form className={`space-y-5 ${props.className ?? ''}`}>
       <PresetsBar
         presets={presets}
         isReadOnly={Boolean(props.readOnly)}
@@ -346,43 +397,45 @@ export function SchemaForm(props: SchemaFormProps): JSX.Element {
 
       {actionStatus !== null ? (
         <div
-          role="status"
-          className={`px-3 py-2 text-xs rounded border ${
-            actionStatus.tone === 'success'
-              ? 'border-[var(--studio-ok-border)] bg-[var(--studio-ok-soft)] text-[var(--studio-ok)]'
-              : 'border-[var(--studio-danger-border)] bg-[var(--studio-danger-soft)] text-[var(--studio-danger)]'
+          role={actionStatus.tone === 'error' ? 'alert' : 'status'}
+          className={`flex items-center gap-2 px-3 py-2 text-xs rounded-[var(--studio-radius-sm)] border ${
+            actionStatus.tone === 'success' ? STUDIO_TONE_CLASSES.ok : STUDIO_TONE_CLASSES.danger
           }`}
         >
-          {actionStatus.message}
+          <LunarDiamondDot tone={actionStatus.tone === 'success' ? 'ok' : 'danger'} sizePx={5} />
+          <span>{actionStatus.message}</span>
         </div>
       ) : null}
 
-      {sections.map((section) => (
-        <GroupSectionCard
-          key={section.spec.id}
-          section={section}
-          isCollapsed={Boolean(collapsedByGroup[section.spec.id])}
-          onToggleCollapse={() => toggleGroupCollapse(section.spec.id)}
-          rootValues={props.value}
+      <div className="space-y-5">
+        {sections.map((section) => (
+          <GroupSection
+            key={section.spec.id}
+            section={section}
+            isCollapsed={Boolean(collapsedByGroup[section.spec.id])}
+            onToggleCollapse={() => toggleGroupCollapse(section.spec.id)}
+            rootValues={props.value}
+            formProps={props}
+            filterMode="basic"
+            runningActionId={runningActionId}
+            onUpdateField={handleUpdateField}
+            onRunAction={(action) => void handleRunAction(action)}
+          />
+        ))}
+      </div>
+
+      {hasAdvanced ? (
+        <AdvancedSchemaSection
+          sections={sections}
+          isShowingAdvanced={isShowingAdvanced}
+          onToggleAdvanced={() => setIsShowingAdvanced((prev) => !prev)}
+          collapsedByGroup={collapsedByGroup}
+          onToggleCollapse={toggleGroupCollapse}
           formProps={props}
-          showAdvanced={showAdvanced}
           runningActionId={runningActionId}
           onUpdateField={handleUpdateField}
           onRunAction={(action) => void handleRunAction(action)}
         />
-      ))}
-
-      {hasAdvanced ? (
-        <div className="flex items-center justify-start pt-1">
-          <button
-            type="button"
-            onClick={() => setShowAdvanced((prev) => !prev)}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded border border-[var(--studio-hairline)] bg-[var(--studio-surface)] text-[var(--studio-ink-secondary)] hover:bg-[var(--studio-surface-hover)] hover:text-[var(--studio-ink-primary)] cursor-pointer"
-          >
-            <SlidersHorizontal className="w-3.5 h-3.5" />
-            <span>{showAdvanced ? '隐藏高级配置' : '显示高级配置'}</span>
-          </button>
-        </div>
       ) : null}
     </div>
   )

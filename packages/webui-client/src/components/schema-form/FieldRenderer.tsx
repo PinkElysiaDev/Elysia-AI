@@ -1,15 +1,14 @@
-import type {
-  ControlPlaneHotReloadLevel,
-  ControlPlaneProjectedConfigSchema,
-} from '@elysia-ai/webui/contracts'
+import type { ControlPlaneProjectedConfigSchema } from '@elysia-ai/webui/contracts'
 import { ExternalLink } from 'lucide-react'
 import { type JSX, useId } from 'react'
+import { STUDIO_TONE_CLASSES } from '../../lib/display-labels.ts'
 import type { ControlPlaneRpcClient } from '../../lib/rpc-client.ts'
 import {
   evaluateUiCondition,
   getNestedPathValue,
   setNestedPathValue,
 } from '../../lib/ui-condition.ts'
+import { StudioButton, StudioSegmentedControl } from '../ui/index.ts'
 import { KvTableField, ObjectListField, TagsField } from './CollectionFields.tsx'
 import { DynamicComboboxField } from './DynamicComboboxField.tsx'
 import { SecretVaultField } from './SecretVaultField.tsx'
@@ -28,39 +27,17 @@ const BADGE_META: Readonly<
     { readonly label: string; readonly cls: string }
   >
 > = {
-  recommended: {
-    label: '推荐',
-    cls: 'border-[var(--studio-ok-border)] bg-[var(--studio-ok-soft)] text-[var(--studio-ok)]',
-  },
-  experimental: {
-    label: '实验性',
-    cls: 'border-[var(--studio-warn-border)] bg-[var(--studio-warn-soft)] text-[var(--studio-warn)]',
-  },
-  deprecated: {
-    label: '已弃用',
-    cls: 'border-[var(--studio-danger-border)] bg-[var(--studio-danger-soft)] text-[var(--studio-danger)]',
-  },
-}
-
-const RELOAD_TIER_META: Readonly<
-  Record<ControlPlaneHotReloadLevel, { readonly label: string; readonly cls: string }>
-> = {
-  L0: {
-    label: 'L0 热更新',
-    cls: 'border-[var(--studio-ok-border)] bg-[var(--studio-ok-soft)] text-[var(--studio-ok)]',
-  },
-  L1: {
-    label: 'L1 重载插件',
-    cls: 'border-[var(--studio-info-border)] bg-[var(--studio-info-soft)] text-[var(--studio-info)]',
-  },
-  L2: {
-    label: 'L2 需重启',
-    cls: 'border-[var(--studio-warn-border)] bg-[var(--studio-warn-soft)] text-[var(--studio-warn)]',
-  },
+  recommended: { label: '推荐', cls: STUDIO_TONE_CLASSES.ok },
+  experimental: { label: '实验性', cls: STUDIO_TONE_CLASSES.warn },
+  deprecated: { label: '已弃用', cls: STUDIO_TONE_CLASSES.danger },
 }
 
 const DEFAULT_SLIDER_MIN = 0
 const DEFAULT_SLIDER_MAX = 100
+const SMALL_MAX_NUMBER_THRESHOLD = 2
+const SMALL_NUMBER_STEP = 0.05
+const CODE_TEXTAREA_ROWS = 5
+const DEFAULT_TEXTAREA_ROWS = 3
 const DEFAULT_COLOR_HEX = '#4f46e5'
 
 /** Props accepted by {@link FieldRenderer}. */
@@ -89,7 +66,9 @@ function resolveNumberStep(schema: JsonSchemaNode): number {
   if (schema.multipleOf !== undefined && schema.multipleOf > 0) return schema.multipleOf
   const primary = resolvePrimarySchemaType(schema)
   if (primary === 'integer') return 1
-  if (schema.maximum !== undefined && schema.maximum <= 2) return 0.05
+  if (schema.maximum !== undefined && schema.maximum <= SMALL_MAX_NUMBER_THRESHOLD) {
+    return SMALL_NUMBER_STEP
+  }
   return 1
 }
 
@@ -110,12 +89,12 @@ function renderSwitchControl(params: {
       onClick={() => params.onChange(!params.checked)}
       className={`relative inline-flex h-6 w-11 shrink-0 items-center rounded-full border transition-colors cursor-pointer disabled:opacity-50 ${
         params.checked
-          ? 'bg-[var(--studio-accent)] border-[var(--studio-accent)]'
+          ? 'bg-[var(--studio-accent-solid)] border-[var(--studio-accent-border)]'
           : 'bg-[var(--studio-surface-active)] border-[var(--studio-hairline-strong)]'
       }`}
     >
       <span
-        className={`inline-block h-4 w-4 rounded-full bg-white shadow transition-transform ${
+        className={`inline-block h-4 w-4 rounded-full bg-[var(--studio-accent-on-solid)] shadow transition-transform ${
           params.checked ? 'translate-x-5' : 'translate-x-1'
         }`}
       />
@@ -124,37 +103,36 @@ function renderSwitchControl(params: {
 }
 
 function renderSegmentedControl(params: {
+  readonly layoutGroupId: string
+  readonly label: string
   readonly options: readonly unknown[]
   readonly value: unknown
   readonly isDisabled: boolean
   readonly onChange: (val: unknown) => void
 }): JSX.Element {
+  const segmentOptions = params.options.map((opt) => ({
+    value: String(opt),
+    label: formatEnumOptionLabel(opt),
+  }))
+  const activeKey =
+    params.value !== undefined ? String(params.value) : (segmentOptions[0]?.value ?? '')
   return (
-    <fieldset
+    <div
       data-schema-widget="segmented"
-      className="inline-flex flex-wrap gap-1 p-1 rounded border border-[var(--studio-hairline)] bg-[var(--studio-surface-subtle)]"
+      className={params.isDisabled ? 'opacity-60 pointer-events-none' : ''}
     >
-      {params.options.map((opt) => {
-        const key = String(opt)
-        const isActive = params.value === opt
-        return (
-          <button
-            key={key}
-            type="button"
-            aria-pressed={isActive}
-            disabled={params.isDisabled}
-            onClick={() => params.onChange(opt)}
-            className={`px-3 py-1 text-xs font-medium rounded transition-colors cursor-pointer disabled:opacity-50 ${
-              isActive
-                ? 'bg-[var(--studio-surface)] text-[var(--studio-accent-ink)] shadow-xs border border-[var(--studio-hairline-strong)]'
-                : 'text-[var(--studio-ink-secondary)] hover:text-[var(--studio-ink-primary)]'
-            }`}
-          >
-            {formatEnumOptionLabel(opt)}
-          </button>
-        )
-      })}
-    </fieldset>
+      <StudioSegmentedControl
+        options={segmentOptions}
+        value={activeKey}
+        onChange={(nextKey) => {
+          const matched = params.options.find((opt) => String(opt) === nextKey)
+          params.onChange(matched !== undefined ? matched : nextKey)
+        }}
+        layoutGroupId={params.layoutGroupId}
+        ariaLabel={params.label}
+        size="sm"
+      />
+    </div>
   )
 }
 
@@ -172,9 +150,9 @@ function renderRadioControl(params: {
         return (
           <label
             key={key}
-            className={`inline-flex items-center gap-2 px-3 py-1.5 text-xs rounded border cursor-pointer ${
+            className={`inline-flex items-center gap-2 px-3 py-1.5 text-xs rounded-[var(--studio-radius-sm)] border cursor-pointer ${
               isActive
-                ? 'border-[var(--studio-accent)] bg-[var(--studio-accent-soft)] text-[var(--studio-accent-ink)]'
+                ? 'border-[var(--studio-accent-border)] bg-[var(--studio-accent-soft)] text-[var(--studio-accent-ink)]'
                 : 'border-[var(--studio-hairline)] bg-[var(--studio-surface)] text-[var(--studio-ink-primary)] hover:bg-[var(--studio-surface-hover)]'
             }`}
           >
@@ -205,9 +183,10 @@ function renderMultiSelectControl(params: {
         const key = String(opt)
         const isSelected = params.value.includes(opt)
         return (
-          <button
+          <StudioButton
             key={key}
-            type="button"
+            variant="secondary"
+            size="xs"
             aria-pressed={isSelected}
             disabled={params.isDisabled}
             onClick={() => {
@@ -216,14 +195,14 @@ function renderMultiSelectControl(params: {
                 : [...params.value, opt]
               params.onChange(next)
             }}
-            className={`px-2.5 py-1 text-xs rounded border cursor-pointer disabled:opacity-50 ${
+            className={
               isSelected
-                ? 'border-[var(--studio-accent)] bg-[var(--studio-accent-soft)] text-[var(--studio-accent-ink)] font-medium'
-                : 'border-[var(--studio-hairline)] bg-[var(--studio-surface)] text-[var(--studio-ink-secondary)] hover:bg-[var(--studio-surface-hover)]'
-            }`}
+                ? 'border-[var(--studio-accent-border)] bg-[var(--studio-accent-soft)] text-[var(--studio-accent-ink)] font-medium'
+                : undefined
+            }
           >
             {formatEnumOptionLabel(opt)}
-          </button>
+          </StudioButton>
         )
       })}
     </div>
@@ -266,7 +245,7 @@ function renderSliderControl(params: {
             const parsed = Number(event.target.value)
             if (!Number.isNaN(parsed)) params.onChange(parsed)
           }}
-          className="w-20 h-8 px-2 text-xs text-right studio-mono rounded border border-[var(--studio-hairline)] bg-[var(--studio-surface)] text-[var(--studio-ink-primary)] disabled:opacity-50"
+          className="studio-input studio-mono w-20 text-right"
         />
         {params.schema.unit ? (
           <span className="text-xs text-[var(--studio-ink-muted)]">{params.schema.unit}</span>
@@ -305,7 +284,7 @@ function renderNumberControl(params: {
           const parsed = Number(raw)
           if (!Number.isNaN(parsed)) params.onChange(parsed)
         }}
-        className="w-full h-8 px-2.5 text-xs studio-mono rounded border border-[var(--studio-hairline)] bg-[var(--studio-surface)] text-[var(--studio-ink-primary)] focus:outline-none focus:border-[var(--studio-accent)] disabled:opacity-50"
+        className="studio-input studio-mono"
       />
       {params.schema.unit ? (
         <span className="text-xs text-[var(--studio-ink-muted)] shrink-0">
@@ -316,7 +295,7 @@ function renderNumberControl(params: {
   )
 }
 
-function renderScalarWidget(params: {
+interface ScalarWidgetRenderParams {
   readonly controlId: string
   readonly field: ResolvedFieldSpec
   readonly value: unknown
@@ -331,62 +310,24 @@ function renderScalarWidget(params: {
   readonly fieldErrors?: Readonly<Record<string, string>>
   readonly onUpdateField: (path: readonly string[], nextValue: unknown) => void
   readonly onNotify?: SchemaFormNotifyFn
-}): JSX.Element {
+}
+
+function renderChoiceWidget(
+  params: ScalarWidgetRenderParams,
+  emit: (nextVal: unknown) => void,
+): JSX.Element | null {
   const { field, value, isDisabled, controlId } = params
   const schema = field.effectiveSchema
-  const emit = (nextVal: unknown): void => params.onUpdateField(field.path, nextVal)
-
   switch (field.widget) {
-    case 'switch':
-      return renderSwitchControl({
-        id: controlId,
-        checked: Boolean(value ?? schema.default ?? false),
-        isDisabled,
-        onChange: emit,
-      })
-
-    case 'secret':
-      return (
-        <SecretVaultField
-          value={value}
-          onChange={emit}
-          rpcClient={params.rpcClient}
-          secretKeyHint={schema.secretKeyHint}
-          fallbackKeySeed={
-            params.entryId ? `${params.entryId}_${field.dottedPath}` : field.dottedPath
-          }
-          placeholder={schema.placeholder}
-          isDisabled={isDisabled}
-          isRequired={params.isRequired}
-          onNotify={params.onNotify}
-        />
-      )
-
-    case 'combobox':
-      if (schema.optionsSource) {
-        return (
-          <DynamicComboboxField
-            value={typeof value === 'string' ? value : ''}
-            onChange={emit}
-            optionsSource={schema.optionsSource}
-            rootValues={params.rootValues}
-            parentPath={params.parentPath}
-            rpcClient={params.rpcClient}
-            placeholder={schema.placeholder}
-            isDisabled={isDisabled}
-          />
-        )
-      }
-      break
-
     case 'segmented':
       return renderSegmentedControl({
+        layoutGroupId: `schema-seg-${controlId}`,
+        label: field.label,
         options: field.enumValues ?? [],
         value: value ?? schema.default,
         isDisabled,
         onChange: emit,
       })
-
     case 'radio':
       return renderRadioControl({
         options: field.enumValues ?? [],
@@ -394,7 +335,6 @@ function renderScalarWidget(params: {
         isDisabled,
         onChange: emit,
       })
-
     case 'select': {
       const options = field.enumValues ?? []
       const currentValue = value ?? schema.default ?? ''
@@ -408,7 +348,7 @@ function renderScalarWidget(params: {
             const matched = options.find((opt) => String(opt) === event.target.value)
             emit(matched !== undefined ? matched : event.target.value)
           }}
-          className="w-full h-8 px-2.5 text-xs rounded border border-[var(--studio-hairline)] bg-[var(--studio-surface)] text-[var(--studio-ink-primary)] focus:outline-none focus:border-[var(--studio-accent)] disabled:opacity-50"
+          className="studio-input"
         >
           {!params.isRequired ? <option value="">（未指定 / 默认）</option> : null}
           {options.map((opt) => (
@@ -419,30 +359,6 @@ function renderScalarWidget(params: {
         </select>
       )
     }
-
-    case 'slider':
-      return renderSliderControl({
-        id: controlId,
-        schema,
-        value:
-          typeof value === 'number'
-            ? value
-            : typeof schema.default === 'number'
-              ? schema.default
-              : (schema.minimum ?? DEFAULT_SLIDER_MIN),
-        isDisabled,
-        onChange: emit,
-      })
-
-    case 'number':
-      return renderNumberControl({
-        id: controlId,
-        schema,
-        value: value ?? schema.default,
-        isDisabled,
-        onChange: emit,
-      })
-
     case 'multi-select': {
       const itemSchema = schema.items ? unwrapEffectiveSchema(schema.items) : undefined
       return renderMultiSelectControl({
@@ -452,7 +368,18 @@ function renderScalarWidget(params: {
         onChange: emit,
       })
     }
+    default:
+      return null
+  }
+}
 
+function renderCollectionOrTextWidget(
+  params: ScalarWidgetRenderParams,
+  emit: (nextVal: unknown) => void,
+): JSX.Element {
+  const { field, value, isDisabled, controlId } = params
+  const schema = field.effectiveSchema
+  switch (field.widget) {
     case 'tags':
       return (
         <TagsField
@@ -462,7 +389,6 @@ function renderScalarWidget(params: {
           isDisabled={isDisabled}
         />
       )
-
     case 'kv-table':
       return (
         <KvTableField
@@ -472,7 +398,6 @@ function renderScalarWidget(params: {
           isDisabled={isDisabled}
         />
       )
-
     case 'object-list':
       return (
         <ObjectListField
@@ -489,7 +414,7 @@ function renderScalarWidget(params: {
             <NestedObjectFields
               objectSchema={itemParams.itemSchema}
               parentPath={itemParams.itemPath}
-              rootValues={itemParams.itemValue}
+              rootValues={params.rootValues}
               projectedSchema={itemParams.projectedSchema}
               rpcClient={itemParams.rpcClient}
               entryId={itemParams.entryId}
@@ -504,12 +429,11 @@ function renderScalarWidget(params: {
           )}
         />
       )
-
     case 'object':
       return (
         <div
           data-schema-widget="object"
-          className="p-3 rounded border border-[var(--studio-hairline)] bg-[var(--studio-surface-subtle)]"
+          className="pl-3.5 py-1 border-l-2 border-[var(--studio-hairline-strong)]"
         >
           <NestedObjectFields
             objectSchema={schema}
@@ -526,24 +450,20 @@ function renderScalarWidget(params: {
           />
         </div>
       )
-
     case 'textarea':
     case 'code':
       return (
         <textarea
           id={controlId}
-          rows={field.widget === 'code' ? 5 : 3}
+          rows={field.widget === 'code' ? CODE_TEXTAREA_ROWS : DEFAULT_TEXTAREA_ROWS}
           data-schema-widget={field.widget}
           disabled={isDisabled}
           placeholder={schema.placeholder}
           value={typeof value === 'string' ? value : ''}
           onChange={(event) => emit(event.target.value)}
-          className={`w-full p-2.5 text-xs rounded border border-[var(--studio-hairline)] bg-[var(--studio-surface)] text-[var(--studio-ink-primary)] focus:outline-none focus:border-[var(--studio-accent)] disabled:opacity-50 ${
-            field.widget === 'code' ? 'studio-mono' : ''
-          }`}
+          className={`studio-input h-auto py-2 ${field.widget === 'code' ? 'studio-mono' : ''}`}
         />
       )
-
     case 'color': {
       const hex = typeof value === 'string' && value.length > 0 ? value : DEFAULT_COLOR_HEX
       return (
@@ -554,7 +474,7 @@ function renderScalarWidget(params: {
             disabled={isDisabled}
             value={hex}
             onChange={(event) => emit(event.target.value)}
-            className="h-8 w-10 p-0.5 rounded border border-[var(--studio-hairline)] bg-[var(--studio-surface)] cursor-pointer disabled:opacity-50"
+            className="h-8 w-10 p-0.5 rounded-[var(--studio-radius-sm)] border border-[var(--studio-hairline-strong)] bg-[var(--studio-surface)] cursor-pointer disabled:opacity-50"
           />
           <input
             type="text"
@@ -563,34 +483,102 @@ function renderScalarWidget(params: {
             value={typeof value === 'string' ? value : ''}
             placeholder={DEFAULT_COLOR_HEX}
             onChange={(event) => emit(event.target.value)}
-            className="flex-1 h-8 px-2.5 text-xs studio-mono rounded border border-[var(--studio-hairline)] bg-[var(--studio-surface)] text-[var(--studio-ink-primary)] disabled:opacity-50"
+            className="studio-input studio-mono flex-1"
           />
         </div>
       )
     }
-
-    default:
-      break
+    default: {
+      const displayValue = value === undefined ? '' : String(value)
+      return (
+        <div data-schema-widget={field.widget} className="flex items-center gap-2">
+          <input
+            id={controlId}
+            type="text"
+            disabled={isDisabled}
+            placeholder={schema.placeholder}
+            value={displayValue}
+            onChange={(event) => emit(event.target.value)}
+            className={`studio-input ${field.widget === 'path' ? 'studio-mono' : ''}`}
+          />
+          {schema.unit ? (
+            <span className="text-xs text-[var(--studio-ink-muted)] shrink-0">{schema.unit}</span>
+          ) : null}
+        </div>
+      )
+    }
   }
+}
 
-  return (
-    <div data-schema-widget={field.widget} className="flex items-center gap-2">
-      <input
-        id={controlId}
-        type="text"
-        disabled={isDisabled}
+function renderScalarWidget(params: ScalarWidgetRenderParams): JSX.Element {
+  const { field, value, isDisabled, controlId } = params
+  const schema = field.effectiveSchema
+  const emit = (nextVal: unknown): void => params.onUpdateField(field.path, nextVal)
+
+  if (field.widget === 'switch') {
+    return renderSwitchControl({
+      id: controlId,
+      checked: Boolean(value ?? schema.default ?? false),
+      isDisabled,
+      onChange: emit,
+    })
+  }
+  if (field.widget === 'secret') {
+    return (
+      <SecretVaultField
+        value={value}
+        onChange={emit}
+        rpcClient={params.rpcClient}
+        secretKeyHint={schema.secretKeyHint}
+        fallbackKeySeed={
+          params.entryId ? `${params.entryId}_${field.dottedPath}` : field.dottedPath
+        }
         placeholder={schema.placeholder}
-        value={typeof value === 'string' ? value : value === undefined ? '' : String(value)}
-        onChange={(event) => emit(event.target.value)}
-        className={`w-full h-8 px-2.5 text-xs rounded border border-[var(--studio-hairline)] bg-[var(--studio-surface)] text-[var(--studio-ink-primary)] focus:outline-none focus:border-[var(--studio-accent)] disabled:opacity-50 ${
-          field.widget === 'path' ? 'studio-mono' : ''
-        }`}
+        isDisabled={isDisabled}
+        isRequired={params.isRequired}
+        onNotify={params.onNotify}
       />
-      {schema.unit ? (
-        <span className="text-xs text-[var(--studio-ink-muted)] shrink-0">{schema.unit}</span>
-      ) : null}
-    </div>
-  )
+    )
+  }
+  if (field.widget === 'combobox' && schema.optionsSource) {
+    return (
+      <DynamicComboboxField
+        value={typeof value === 'string' ? value : ''}
+        onChange={emit}
+        optionsSource={schema.optionsSource}
+        rootValues={params.rootValues}
+        parentPath={params.parentPath}
+        rpcClient={params.rpcClient}
+        placeholder={schema.placeholder}
+        isDisabled={isDisabled}
+      />
+    )
+  }
+  if (field.widget === 'slider') {
+    const sliderValue =
+      typeof value === 'number'
+        ? value
+        : typeof schema.default === 'number'
+          ? schema.default
+          : (schema.minimum ?? DEFAULT_SLIDER_MIN)
+    return renderSliderControl({
+      id: controlId,
+      schema,
+      value: sliderValue,
+      isDisabled,
+      onChange: emit,
+    })
+  }
+  if (field.widget === 'number') {
+    return renderNumberControl({
+      id: controlId,
+      schema,
+      value: value ?? schema.default,
+      isDisabled,
+      onChange: emit,
+    })
+  }
+  return renderChoiceWidget(params, emit) ?? renderCollectionOrTextWidget(params, emit)
 }
 
 /** Recursive grid renderer for nested object properties. */
@@ -612,7 +600,7 @@ export function NestedObjectFields(props: {
     <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
       {fields.map((child) => (
         <FieldRenderer
-          key={child.dottedPath}
+          key={child.key}
           field={child}
           rootValues={props.rootValues}
           projectedSchema={props.projectedSchema}
@@ -630,8 +618,8 @@ export function NestedObjectFields(props: {
 }
 
 /**
- * Render a single schema field with live `visibleWhen` / `disabledWhen` / `requiredWhen`,
- * badge & L0/L1/L2 reload tier pills, description, and validation feedback.
+ * Render a single schema field with conditional visibility, L2 restart indicator,
+ * concise description, and validation feedback.
  */
 export function FieldRenderer(props: FieldRendererProps): JSX.Element | null {
   const controlId = useId()
@@ -659,7 +647,7 @@ export function FieldRenderer(props: FieldRendererProps): JSX.Element | null {
   const currentValue = getNestedPathValue(rootValues, field.path)
   const fieldError = props.fieldErrors?.[field.dottedPath]
   const badgeMeta = field.effectiveSchema.badge ? BADGE_META[field.effectiveSchema.badge] : null
-  const tierMeta = field.reloadTier ? RELOAD_TIER_META[field.reloadTier] : null
+  const isRestartRequired = field.reloadTier === 'L2'
   const spanClass = field.span === 'full' ? 'md:col-span-2' : 'md:col-span-1'
 
   const isSwitchRow = field.widget === 'switch'
@@ -682,16 +670,16 @@ export function FieldRenderer(props: FieldRendererProps): JSX.Element | null {
           </label>
           {badgeMeta !== null ? (
             <span
-              className={`px-1.5 py-0.25 text-[10px] font-medium rounded border ${badgeMeta.cls}`}
+              className={`px-1.5 py-0.25 text-[10px] font-medium rounded-[var(--studio-radius-xs)] border ${badgeMeta.cls}`}
             >
               {badgeMeta.label}
             </span>
           ) : null}
-          {tierMeta !== null ? (
+          {isRestartRequired ? (
             <span
-              className={`px-1.5 py-0.25 text-[10px] font-medium rounded border ${tierMeta.cls}`}
+              className={`px-1.5 py-0.25 text-[10px] rounded-[var(--studio-radius-xs)] border ${STUDIO_TONE_CLASSES.warn}`}
             >
-              {tierMeta.label}
+              需重启
             </span>
           ) : null}
           {field.effectiveSchema.helpUrl ? (

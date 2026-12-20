@@ -1,11 +1,15 @@
-import { Check, KeyRound, Lock, Plus, ShieldCheck, X } from 'lucide-react'
+import { Check, KeyRound, Lock, Plus, X } from 'lucide-react'
 import { type JSX, useCallback, useEffect, useId, useMemo, useState } from 'react'
+import { extractErrorMessage, STUDIO_TONE_CLASSES } from '../../lib/display-labels.ts'
 import type { ControlPlaneRpcClient } from '../../lib/rpc-client.ts'
+import { LunarDiamondDot, StudioButton, useStudioToast } from '../ui/index.ts'
 import type { SchemaFormNotifyFn } from './schema-types.ts'
 
 const SECRET_REF_PATTERN = /^\$\{secret:([a-zA-Z0-9._-]+)\}$/
 const VALID_SECRET_KEY_PATTERN = /^[a-zA-Z0-9._-]{1,64}$/
 const NON_KEY_CHAR_PATTERN = /[^a-zA-Z0-9._-]+/g
+const MAX_SECRET_KEY_LENGTH = 64
+const NEW_KEY_OPTION = '__new__'
 
 /** Props accepted by {@link SecretVaultField}. */
 export interface SecretVaultFieldProps {
@@ -102,20 +106,81 @@ function suggestVaultKeyName(hint: string | undefined, seed: string | undefined)
     .replace(NON_KEY_CHAR_PATTERN, '_')
     .replace(/^_+|_+$/g, '')
     .toLowerCase()
-  return candidate.length > 0 ? candidate.slice(0, 64) : 'api_key'
+  return candidate.length > 0 ? candidate.slice(0, MAX_SECRET_KEY_LENGTH) : 'api_key'
+}
+
+function SecretStatusBadge(props: {
+  readonly fieldState: ParsedSecretFieldState
+  readonly isBoundKeyInVault: boolean
+  readonly isLoadingKeys: boolean
+}): JSX.Element {
+  const { fieldState, isBoundKeyInVault, isLoadingKeys } = props
+  if (fieldState.boundVaultKey !== null) {
+    const isResolved = isBoundKeyInVault || isLoadingKeys
+    return (
+      <span
+        title={fieldState.boundVaultKey}
+        className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs rounded-[var(--studio-radius-sm)] border ${
+          isResolved ? STUDIO_TONE_CLASSES.ok : STUDIO_TONE_CLASSES.warn
+        }`}
+      >
+        <LunarDiamondDot tone={isResolved ? 'ok' : 'warn'} sizePx={5} />
+        <span>已加密保存</span>
+        {!isResolved ? <span className="text-[11px]">（密钥库未录入）</span> : null}
+      </span>
+    )
+  }
+  if (fieldState.boundEnvKey !== null) {
+    return (
+      <span
+        title={fieldState.boundEnvKey}
+        className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs rounded-[var(--studio-radius-sm)] border ${STUDIO_TONE_CLASSES.info}`}
+      >
+        <LunarDiamondDot tone="accent" sizePx={5} />
+        <span>环境变量：{fieldState.boundEnvKey}</span>
+      </span>
+    )
+  }
+  if (fieldState.isMaskedPlaintext) {
+    return (
+      <span
+        className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs rounded-[var(--studio-radius-sm)] border ${STUDIO_TONE_CLASSES.ok}`}
+      >
+        <Lock className="w-3.5 h-3.5 shrink-0" />
+        <span>已加密保存</span>
+      </span>
+    )
+  }
+  if (fieldState.isRawUnmaskedString) {
+    return (
+      <span
+        className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs rounded-[var(--studio-radius-sm)] border ${STUDIO_TONE_CLASSES.warn}`}
+      >
+        <Lock className="w-3.5 h-3.5 shrink-0" />
+        <span>当前为明文，建议改用加密存储</span>
+      </span>
+    )
+  }
+  return (
+    <span
+      className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs rounded-[var(--studio-radius-sm)] border ${STUDIO_TONE_CLASSES.muted}`}
+    >
+      <KeyRound className="w-3.5 h-3.5 shrink-0" />
+      <span>尚未配置密钥</span>
+    </span>
+  )
 }
 
 /**
- * First-class Vault secret field widget.
- *
- * Operators select an existing key from `data/secrets.json` or write a new secret straight
- * into the encrypted Vault via `secrets/setKey` — only storing a safe secret reference inside
- * `elysia.config.json` with zero plaintext credential persistence.
+ * Encrypted secret field widget allowing operators to pick an existing saved secret
+ * or store a new secret into the encrypted vault without persisting plaintext in config.
  */
 export function SecretVaultField(props: SecretVaultFieldProps): JSX.Element {
   const selectId = useId()
+  const keySelectId = useId()
   const keyInputId = useId()
   const secretInputId = useId()
+  const toast = useStudioToast()
 
   const fieldState = useMemo(() => parseSecretFieldState(props.value), [props.value])
   const boundKey = fieldState.boundVaultKey
@@ -128,6 +193,7 @@ export function SecretVaultField(props: SecretVaultFieldProps): JSX.Element {
   const [availableKeys, setAvailableKeys] = useState<readonly string[]>([])
   const [isLoadingKeys, setIsLoadingKeys] = useState(false)
   const [isWritingNew, setIsWritingNew] = useState(false)
+  const [selectedWriteTarget, setSelectedWriteTarget] = useState<string>(NEW_KEY_OPTION)
   const [draftKeyName, setDraftKeyName] = useState(() =>
     suggestVaultKeyName(props.secretKeyHint, props.fallbackKeySeed),
   )
@@ -140,12 +206,14 @@ export function SecretVaultField(props: SecretVaultFieldProps): JSX.Element {
     try {
       const response = await props.rpcClient.call('secrets/listKeys', {})
       setAvailableKeys(response.keys)
-    } catch {
-      // Keep current list on transient observer/network failure.
+    } catch (error: unknown) {
+      const message = extractErrorMessage(error, '读取已保存密钥列表失败')
+      toast({ tone: 'error', message })
+      props.onNotify?.(message, 'error')
     } finally {
       setIsLoadingKeys(false)
     }
-  }, [props.rpcClient])
+  }, [props.onNotify, props.rpcClient, toast])
 
   useEffect(() => {
     void refreshKeys()
@@ -155,19 +223,26 @@ export function SecretVaultField(props: SecretVaultFieldProps): JSX.Element {
 
   const handleOpenCreateDrawer = (): void => {
     setErrorMessage(null)
-    setDraftKeyName(boundKey ?? suggestVaultKeyName(props.secretKeyHint, props.fallbackKeySeed))
+    if (boundKey !== null && availableKeys.includes(boundKey)) {
+      setSelectedWriteTarget(boundKey)
+      setDraftKeyName(boundKey)
+    } else {
+      setSelectedWriteTarget(NEW_KEY_OPTION)
+      setDraftKeyName(boundKey ?? suggestVaultKeyName(props.secretKeyHint, props.fallbackKeySeed))
+    }
     setDraftSecretValue('')
     setIsWritingNew(true)
   }
 
   const handleSaveSecret = async (): Promise<void> => {
-    const normalizedKey = draftKeyName.trim()
+    const rawTarget = selectedWriteTarget === NEW_KEY_OPTION ? draftKeyName : selectedWriteTarget
+    const normalizedKey = rawTarget.trim()
     if (!VALID_SECRET_KEY_PATTERN.test(normalizedKey)) {
-      setErrorMessage('密钥名仅支持字母、数字、点、下划线与连字符（1~64 位）')
+      setErrorMessage('密钥名称仅支持字母、数字、点、下划线与连字符（1~64 位）')
       return
     }
     if (draftSecretValue.length === 0) {
-      setErrorMessage('请输入要存入密钥库的真实密钥值')
+      setErrorMessage('请输入要保存的密钥内容')
       return
     }
 
@@ -185,11 +260,14 @@ export function SecretVaultField(props: SecretVaultFieldProps): JSX.Element {
       setAvailableKeys((prev) =>
         prev.includes(normalizedKey) ? prev : [...prev, normalizedKey].sort(),
       )
-      props.onNotify?.(`密钥已安全写入密钥库，并绑定引用 ${refValue}`, 'success')
+      const okMessage = `已加密保存密钥「${normalizedKey}」`
+      toast({ tone: 'success', message: okMessage })
+      props.onNotify?.(okMessage, 'success')
     } catch (error: unknown) {
-      const msg = error instanceof Error ? error.message : '写入密钥库失败'
-      setErrorMessage(msg)
-      props.onNotify?.(msg, 'error')
+      const message = extractErrorMessage(error, '保存密钥失败')
+      setErrorMessage(message)
+      toast({ tone: 'error', message })
+      props.onNotify?.(message, 'error')
     } finally {
       setIsSaving(false)
     }
@@ -198,41 +276,11 @@ export function SecretVaultField(props: SecretVaultFieldProps): JSX.Element {
   return (
     <div className="space-y-2" data-schema-widget="secret">
       <div className="flex flex-wrap items-center gap-2">
-        {boundKey !== null ? (
-          <span
-            className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs rounded border studio-mono ${
-              isBoundKeyInVault || isLoadingKeys
-                ? 'border-[var(--studio-ok-border)] bg-[var(--studio-ok-soft)] text-[var(--studio-ok)]'
-                : 'border-[var(--studio-warn-border)] bg-[var(--studio-warn-soft)] text-[var(--studio-warn)]'
-            }`}
-          >
-            <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
-            <span>{buildSecretReference(boundKey)}</span>
-            {!isLoadingKeys && !isBoundKeyInVault ? (
-              <span className="font-sans text-[11px]">（密钥库未录入）</span>
-            ) : null}
-          </span>
-        ) : fieldState.boundEnvKey !== null ? (
-          <span className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs rounded border border-[var(--studio-info-border)] bg-[var(--studio-info-soft)] text-[var(--studio-info)] studio-mono">
-            <ShieldCheck className="w-3.5 h-3.5 shrink-0" />
-            <span>{`\${env:${fieldState.boundEnvKey}}`}</span>
-          </span>
-        ) : fieldState.isMaskedPlaintext ? (
-          <span className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs rounded border border-[var(--studio-ok-border)] bg-[var(--studio-ok-soft)] text-[var(--studio-ok)]">
-            <Lock className="w-3.5 h-3.5 shrink-0" />
-            <span>已配置内联密钥（已掩码保护）</span>
-          </span>
-        ) : fieldState.isRawUnmaskedString ? (
-          <span className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs rounded border border-[var(--studio-warn-border)] bg-[var(--studio-warn-soft)] text-[var(--studio-warn)]">
-            <Lock className="w-3.5 h-3.5 shrink-0" />
-            <span>当前为明文值，建议改为密钥库引用</span>
-          </span>
-        ) : (
-          <span className="inline-flex items-center gap-1.5 px-2.5 py-1 text-xs rounded border border-[var(--studio-hairline)] bg-[var(--studio-surface-subtle)] text-[var(--studio-ink-muted)]">
-            <KeyRound className="w-3.5 h-3.5 shrink-0" />
-            <span>尚未绑定密钥</span>
-          </span>
-        )}
+        <SecretStatusBadge
+          fieldState={fieldState}
+          isBoundKeyInVault={isBoundKeyInVault}
+          isLoadingKeys={isLoadingKeys}
+        />
 
         <select
           id={selectId}
@@ -243,11 +291,9 @@ export function SecretVaultField(props: SecretVaultFieldProps): JSX.Element {
             const selected = event.target.value
             props.onChange(selected.length > 0 ? buildSecretReference(selected) : undefined)
           }}
-          className="h-8 px-2.5 text-xs rounded border border-[var(--studio-hairline)] bg-[var(--studio-surface)] text-[var(--studio-ink-primary)] focus:outline-none focus:border-[var(--studio-accent)] disabled:opacity-50"
+          className="studio-input w-auto"
         >
-          <option value="">
-            {availableKeys.length > 0 ? '选择已有密钥...' : '密钥库暂无条目'}
-          </option>
+          <option value="">{availableKeys.length > 0 ? '选择已有密钥...' : '暂无已存密钥'}</option>
           {availableKeys.map((key) => (
             <option key={key} value={key}>
               {key}
@@ -256,48 +302,62 @@ export function SecretVaultField(props: SecretVaultFieldProps): JSX.Element {
         </select>
 
         {!props.isDisabled ? (
-          <button
-            type="button"
-            onClick={handleOpenCreateDrawer}
-            className="inline-flex items-center gap-1 h-8 px-2.5 text-xs font-medium rounded border border-[var(--studio-hairline-strong)] bg-[var(--studio-surface)] text-[var(--studio-ink-primary)] hover:bg-[var(--studio-surface-hover)] cursor-pointer"
-          >
-            <Plus className="w-3.5 h-3.5" />
-            <span>{boundKey ? '更新密钥值' : '录入新密钥'}</span>
-          </button>
+          <StudioButton variant="secondary" size="sm" icon={Plus} onClick={handleOpenCreateDrawer}>
+            {hasAnyValue ? '更换' : '录入新密钥'}
+          </StudioButton>
         ) : null}
 
         {!props.isDisabled && !props.isRequired && hasAnyValue ? (
-          <button
-            type="button"
-            onClick={() => props.onChange(undefined)}
-            className="inline-flex items-center gap-1 h-8 px-2 text-xs rounded text-[var(--studio-ink-muted)] hover:text-[var(--studio-danger)] hover:bg-[var(--studio-danger-soft)] cursor-pointer"
+          <StudioButton
+            variant="danger-ghost"
+            size="sm"
+            icon={X}
             title="清除密钥绑定"
+            onClick={() => props.onChange(undefined)}
           >
-            <X className="w-3.5 h-3.5" />
-            <span>清除</span>
-          </button>
+            清除
+          </StudioButton>
         ) : null}
       </div>
 
       {isWritingNew ? (
-        <div className="p-3 rounded border border-[var(--studio-accent)] bg-[var(--studio-surface-subtle)] space-y-2.5">
+        <div className="p-3 rounded-[var(--studio-radius-sm)] border border-[var(--studio-accent-border)] bg-[var(--studio-surface-subtle)] space-y-2.5">
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-            <label htmlFor={keyInputId} className="block space-y-1">
-              <span className="text-[11px] font-medium text-[var(--studio-ink-secondary)]">
-                密钥库键名（Vault Key）
-              </span>
-              <input
-                id={keyInputId}
-                type="text"
-                value={draftKeyName}
-                onChange={(event) => setDraftKeyName(event.target.value)}
-                placeholder="例如 openai_api_key"
-                className="w-full h-8 px-2.5 text-xs studio-mono rounded border border-[var(--studio-hairline)] bg-[var(--studio-surface)] text-[var(--studio-ink-primary)] focus:outline-none focus:border-[var(--studio-accent)]"
-              />
-            </label>
+            <div className="space-y-1.5">
+              <label htmlFor={keySelectId} className="block space-y-1">
+                <span className="text-[11px] font-medium text-[var(--studio-ink-secondary)]">
+                  密钥名称
+                </span>
+                <select
+                  id={keySelectId}
+                  aria-label="目标密钥名称"
+                  value={selectedWriteTarget}
+                  onChange={(event) => setSelectedWriteTarget(event.target.value)}
+                  className="studio-input"
+                >
+                  {availableKeys.map((key) => (
+                    <option key={key} value={key}>
+                      更新：{key}
+                    </option>
+                  ))}
+                  <option value={NEW_KEY_OPTION}>新建密钥…</option>
+                </select>
+              </label>
+              {selectedWriteTarget === NEW_KEY_OPTION ? (
+                <input
+                  id={keyInputId}
+                  type="text"
+                  aria-label="新密钥名称"
+                  value={draftKeyName}
+                  onChange={(event) => setDraftKeyName(event.target.value)}
+                  placeholder="例如 openai_api_key"
+                  className="studio-input studio-mono"
+                />
+              ) : null}
+            </div>
             <label htmlFor={secretInputId} className="block space-y-1">
               <span className="text-[11px] font-medium text-[var(--studio-ink-secondary)]">
-                密钥明文（仅写入本地加密密钥库，不落盘配置文件）
+                密钥内容
               </span>
               <input
                 id={secretInputId}
@@ -306,35 +366,37 @@ export function SecretVaultField(props: SecretVaultFieldProps): JSX.Element {
                 value={draftSecretValue}
                 onChange={(event) => setDraftSecretValue(event.target.value)}
                 placeholder={props.placeholder ?? 'sk-...'}
-                className="w-full h-8 px-2.5 text-xs studio-mono rounded border border-[var(--studio-hairline)] bg-[var(--studio-surface)] text-[var(--studio-ink-primary)] focus:outline-none focus:border-[var(--studio-accent)]"
+                className="studio-input studio-mono"
               />
             </label>
           </div>
           {errorMessage !== null ? (
-            <p className="text-xs text-[var(--studio-danger)]">{errorMessage}</p>
+            <p role="alert" className="text-xs text-[var(--studio-danger)]">
+              {errorMessage}
+            </p>
           ) : null}
           <div className="flex items-center justify-end gap-2">
-            <button
-              type="button"
+            <StudioButton
+              variant="secondary"
+              size="xs"
               disabled={isSaving}
               onClick={() => {
                 setIsWritingNew(false)
                 setDraftSecretValue('')
                 setErrorMessage(null)
               }}
-              className="h-7 px-2.5 text-xs rounded border border-[var(--studio-hairline)] bg-[var(--studio-surface)] text-[var(--studio-ink-secondary)] hover:bg-[var(--studio-surface-hover)] cursor-pointer"
             >
               取消
-            </button>
-            <button
-              type="button"
-              disabled={isSaving}
+            </StudioButton>
+            <StudioButton
+              variant="primary"
+              size="xs"
+              icon={Check}
+              isLoading={isSaving}
               onClick={() => void handleSaveSecret()}
-              className="inline-flex items-center gap-1 h-7 px-3 text-xs font-medium rounded bg-[var(--studio-accent)] text-white hover:opacity-90 disabled:opacity-50 cursor-pointer"
             >
-              <Check className="w-3.5 h-3.5" />
-              <span>{isSaving ? '写入中...' : '存入密钥库并绑定'}</span>
-            </button>
+              {isSaving ? '保存中...' : '存入密钥库并绑定'}
+            </StudioButton>
           </div>
         </div>
       ) : null}
