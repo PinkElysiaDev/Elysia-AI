@@ -408,6 +408,36 @@ importers:
         specifier: file:../../packages/kernel
         version: link:../../packages/kernel
 
+  plugins/plugin-llm:
+    dependencies:
+      '@elysia-ai/agent':
+        specifier: file:../../packages/agent
+        version: link:../../packages/agent
+      '@elysia-ai/kernel':
+        specifier: file:../../packages/kernel
+        version: link:../../packages/kernel
+      '@elysia-ai/maheshvara':
+        specifier: file:../../packages/maheshvara
+        version: link:../../packages/maheshvara
+      '@elysia-ai/protocol-anthropic':
+        specifier: file:../../packages/protocol-anthropic
+        version: link:../../packages/protocol-anthropic
+      '@elysia-ai/protocol-custom':
+        specifier: file:../../packages/protocol-custom
+        version: link:../../packages/protocol-custom
+      '@elysia-ai/protocol-gemini':
+        specifier: file:../../packages/protocol-gemini
+        version: link:../../packages/protocol-gemini
+      '@elysia-ai/protocol-openai':
+        specifier: file:../../packages/protocol-openai
+        version: link:../../packages/protocol-openai
+      '@elysia-ai/protocol-responses':
+        specifier: file:../../packages/protocol-responses
+        version: link:../../packages/protocol-responses
+      zod:
+        specifier: ^4.6.7
+        version: 4.6.7
+
   plugins/plugin-runtime:
     dependencies:
       '@elysia-ai/kernel':

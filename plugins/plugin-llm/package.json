@@ -1,0 +1,66 @@
+{
+  "name": "@elysia-ai/plugin-llm",
+  "version": "0.1.0",
+  "description": "Protocol-centric multi-provider LLM access plugin built on Maheshvara Core 2 and EAPI v5",
+  "type": "module",
+  "sideEffects": false,
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "engines": {
+    "node": ">=24.9.0"
+  },
+  "scripts": {
+    "build": "tsdown src/index.ts --dts --format esm --clean && tsdown src/ui/config.ts --format esm --out-dir dist/ui --no-dts",
+    "typecheck": "tsc --noEmit"
+  },
+  "tsdown": {
+    "fixedExtension": false
+  },
+  "elysia": {
+    "manifestVersion": 1,
+    "kind": "provider",
+    "category": "llm",
+    "displayName": "大模型协议接入",
+    "description": "基于大自在天 Core 2 与协议包 v5 引擎的多协议模型源接入插件（支持 Chat Completions、Responses、Anthropic Messages、Google Gemini、自定义协议与任意请求体覆写）",
+    "icon": "sparkles",
+    "bootStage": "business",
+    "protected": false,
+    "reusable": true,
+    "minEngineVersion": ">=0.1.0",
+    "ownedTables": [],
+    "services": {
+      "provide": [],
+      "inject": [
+        "llm",
+        "config"
+      ],
+      "optional": [
+        "webui"
+      ]
+    },
+    "ui": {
+      "mode": "hybrid",
+      "entry": "./dist/ui/config.js",
+      "sandbox": "inline-esm"
+    }
+  },
+  "dependencies": {
+    "@elysia-ai/agent": "file:../../packages/agent",
+    "@elysia-ai/kernel": "file:../../packages/kernel",
+    "@elysia-ai/maheshvara": "file:../../packages/maheshvara",
+    "@elysia-ai/protocol-anthropic": "file:../../packages/protocol-anthropic",
+    "@elysia-ai/protocol-custom": "file:../../packages/protocol-custom",
+    "@elysia-ai/protocol-gemini": "file:../../packages/protocol-gemini",
+    "@elysia-ai/protocol-openai": "file:../../packages/protocol-openai",
+    "@elysia-ai/protocol-responses": "file:../../packages/protocol-responses",
+    "zod": "^4.6.7"
+  },
+  "license": "Apache-2.0"
+}

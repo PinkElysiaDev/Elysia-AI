@@ -1,0 +1,20 @@
+{
+  "extends": "../../tsconfig.base.json",
+  "compilerOptions": {
+    "composite": true,
+    "rootDir": ".",
+    "outDir": "./dist",
+    "types": ["node"]
+  },
+  "include": ["src/**/*.ts"],
+  "references": [
+    { "path": "../../packages/kernel" },
+    { "path": "../../packages/maheshvara" },
+    { "path": "../../packages/protocol-custom" },
+    { "path": "../../packages/protocol-openai" },
+    { "path": "../../packages/protocol-responses" },
+    { "path": "../../packages/protocol-anthropic" },
+    { "path": "../../packages/protocol-gemini" },
+    { "path": "../../packages/agent" }
+  ]
+}
