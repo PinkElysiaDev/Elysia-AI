@@ -1,6 +1,5 @@
 import type {
   ControlPlaneDiscoveredModelItem,
-  ControlPlaneLlmProtocolId,
   LlmQuickSetupInput,
 } from '@elysia-ai/webui/contracts'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
@@ -8,6 +7,14 @@ import { ArrowLeft, ArrowRight, Check, Eye, EyeOff, Lock, Search } from 'lucide-
 import { AnimatePresence, motion } from 'motion/react'
 import { type FormEvent, type JSX, useState } from 'react'
 import { CrossedLatticeWatermark, LunarDiamondDot, StudioButton } from '../components/ui/index.ts'
+import {
+  BUILTIN_LLM_PROTOCOL_BY_ID,
+  BUILTIN_LLM_PROTOCOLS,
+  type BuiltinLlmProtocolId,
+  buildRequestPreview,
+  DEFAULT_BUILTIN_LLM_PROTOCOL_ID,
+  formatRequestPreviewHint,
+} from '../lib/llm-endpoint-preview.ts'
 import { SPRING_WING_UNFOLD, TAB_PANE_VARIANTS } from '../lib/motion.ts'
 import {
   type ControlPlaneRpcClient,
@@ -15,63 +22,10 @@ import {
   STUDIO_QUERY_KEYS,
 } from '../lib/rpc-client.ts'
 
-type LlmProtocol = Exclude<ControlPlaneLlmProtocolId, 'custom'>
+type LlmProtocol = BuiltinLlmProtocolId
 type OnboardingStage = 'welcome' | 'connect'
 
-interface ProtocolCardMeta {
-  readonly id: LlmProtocol
-  readonly label: string
-  readonly endpointPath: string
-  readonly baseUrlPlaceholder: string
-  readonly modelPlaceholder: string
-  /** Most relays and local runtimes speak this protocol, so it gets a hint tag. */
-  readonly isUniversal: boolean
-}
-
-const PROTOCOL_CARDS: readonly ProtocolCardMeta[] = [
-  {
-    id: 'openai-chat-completions',
-    label: 'OpenAI Chat',
-    endpointPath: '/v1/chat/completions',
-    baseUrlPlaceholder: 'https://api.openai.com',
-    modelPlaceholder: 'gpt-4.1',
-    isUniversal: true,
-  },
-  {
-    id: 'openai-responses',
-    label: 'OpenAI Responses',
-    endpointPath: '/v1/responses',
-    baseUrlPlaceholder: 'https://api.openai.com',
-    modelPlaceholder: 'gpt-5',
-    isUniversal: false,
-  },
-  {
-    id: 'anthropic-messages',
-    label: 'Anthropic Messages',
-    endpointPath: '/v1/messages',
-    baseUrlPlaceholder: 'https://api.anthropic.com',
-    modelPlaceholder: 'claude-sonnet-4-5',
-    isUniversal: false,
-  },
-  {
-    id: 'google-generate-content',
-    label: 'Google Gemini',
-    endpointPath: '/v1beta/models/{model}:streamGenerateContent?alt=sse',
-    baseUrlPlaceholder: 'https://generativelanguage.googleapis.com',
-    modelPlaceholder: 'gemini-2.5-flash',
-    isUniversal: false,
-  },
-]
-
-const DEFAULT_PROTOCOL: LlmProtocol = 'openai-chat-completions'
-const PROTOCOL_CARD_BY_ID = Object.fromEntries(
-  PROTOCOL_CARDS.map((card) => [card.id, card]),
-) as Readonly<Record<LlmProtocol, ProtocolCardMeta>>
-
-const DEDUP_PATH_PREFIXES = ['/v1beta', '/v1'] as const
-const MODEL_PLACEHOLDER_TOKEN = '{model}'
-const URL_TRAILING_SLASH = '/'
-const TRAILING_SLASH_PATTERN = /\/+$/
+const DEFAULT_PROTOCOL: LlmProtocol = DEFAULT_BUILTIN_LLM_PROTOCOL_ID
 const PATH_QUERY_SEPARATOR = '?'
 const MAX_VISIBLE_DISCOVERED_MODELS = 24
 
@@ -104,46 +58,6 @@ export interface SplashOnboardingPageProps {
 
 function resolveErrorMessage(error: unknown, fallbackMessage: string): string {
   return error instanceof Error ? error.message : fallbackMessage
-}
-
-/** Drops a `/v1` or `/v1beta` the user already typed when the protocol path repeats it. */
-function stripRedundantVersionSuffix(rawBaseUrl: string, expandedPath: string): string | null {
-  if (!URL.canParse(rawBaseUrl)) return null
-  const parsedUrl = new URL(rawBaseUrl)
-  const cleanPathname = parsedUrl.pathname.replace(TRAILING_SLASH_PATTERN, '')
-  const duplicatedPrefix = DEDUP_PATH_PREFIXES.find(
-    (prefix) => cleanPathname.endsWith(prefix) && expandedPath.startsWith(`${prefix}/`),
-  )
-  if (duplicatedPrefix === undefined) return rawBaseUrl
-  const strippedPathname = cleanPathname.slice(0, cleanPathname.length - duplicatedPrefix.length)
-  return `${parsedUrl.origin}${strippedPathname}${parsedUrl.search}${parsedUrl.hash}`
-}
-
-function buildRequestPreview(
-  protocol: LlmProtocol,
-  rawBaseUrl: string,
-  modelId: string,
-): { readonly previewUrl: string; readonly isVerbatim: boolean } | null {
-  const trimmedBaseUrl = rawBaseUrl.trim()
-  if (trimmedBaseUrl.length === 0) return null
-  if (trimmedBaseUrl.endsWith(URL_TRAILING_SLASH)) {
-    return {
-      previewUrl: trimmedBaseUrl.replace(TRAILING_SLASH_PATTERN, '') || URL_TRAILING_SLASH,
-      isVerbatim: true,
-    }
-  }
-  const card = PROTOCOL_CARD_BY_ID[protocol]
-  const effectiveModel = modelId.trim() || card.modelPlaceholder
-  const expandedPath = card.endpointPath.replace(
-    MODEL_PLACEHOLDER_TOKEN,
-    encodeURIComponent(effectiveModel),
-  )
-  const normalizedOrigin = stripRedundantVersionSuffix(trimmedBaseUrl, expandedPath)
-  if (normalizedOrigin === null) return null
-  return {
-    previewUrl: `${normalizedOrigin.replace(TRAILING_SLASH_PATTERN, '')}${expandedPath}`,
-    isVerbatim: false,
-  }
 }
 
 function buildQuickSetupPayload(params: {
@@ -250,7 +164,7 @@ function ProtocolCardGrid(props: {
     <fieldset className="m-0 min-w-0 border-0 p-0 space-y-1.5">
       <legend className={`${LABEL_CLASS} mb-1.5`}>API 协议</legend>
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-        {PROTOCOL_CARDS.map((card) => {
+        {BUILTIN_LLM_PROTOCOLS.map((card) => {
           const isActive = props.protocol === card.id
           return (
             <button
@@ -309,7 +223,7 @@ function BaseUrlField(props: {
         disabled={props.isReadOnly}
         value={props.baseUrl}
         onChange={(event) => props.onChange(event.target.value)}
-        placeholder={PROTOCOL_CARD_BY_ID[props.protocol].baseUrlPlaceholder}
+        placeholder={BUILTIN_LLM_PROTOCOL_BY_ID[props.protocol].baseUrlPlaceholder}
         className={FIELD_INPUT_CLASS}
       />
       {requestPreview !== null && (
@@ -321,7 +235,7 @@ function BaseUrlField(props: {
             POST {requestPreview.previewUrl}
           </span>
           <span className="text-[var(--studio-ink-faint)]">
-            {requestPreview.isVerbatim ? ' · 按完整地址请求' : ' · 以 / 结尾可按完整地址请求'}
+            {formatRequestPreviewHint(requestPreview.isVerbatim)}
           </span>
         </p>
       )}
@@ -549,7 +463,7 @@ function QuickConnectFormStage(props: {
     isReadOnly: props.isReadOnly,
     onCompleteToChat: props.onCompleteToChat,
   })
-  const protocolCard = PROTOCOL_CARD_BY_ID[form.protocol]
+  const protocolCard = BUILTIN_LLM_PROTOCOL_BY_ID[form.protocol]
 
   return (
     <form onSubmit={form.submitForm} className="space-y-5">
