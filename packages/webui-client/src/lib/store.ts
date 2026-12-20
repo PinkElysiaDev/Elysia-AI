@@ -21,6 +21,8 @@ const DARK_THEME: StudioTheme = 'dark'
 const DEFAULT_PLUGINS_HUB_TAB: PluginsHubTab = 'all'
 const DEFAULT_UNSAVED_DRAFT_LABEL = '当前表单'
 const STORAGE_TRUE_VALUE = 'true'
+const MAX_VISIBLE_TOASTS = 4
+const DEFAULT_TOAST_TONE: StudioToastTone = 'info'
 
 const DRAFT_CLEARING_EVENT_TYPES: ReadonlySet<string> = new Set([
   'assistant.message',
@@ -91,6 +93,24 @@ export interface PluginInstallLogEntry {
   readonly ok?: boolean
 }
 
+/** Visual tone of a floating toast notification. */
+export type StudioToastTone = 'info' | 'success' | 'warn' | 'error'
+
+/** Floating, non-blocking feedback message rendered by the global toaster. */
+export interface StudioToast {
+  readonly id: number
+  readonly tone: StudioToastTone
+  readonly message: string
+  readonly description?: string
+}
+
+/** Payload accepted by {@link StudioStoreState.pushToast}. */
+export interface StudioToastInput {
+  readonly message: string
+  readonly tone?: StudioToastTone
+  readonly description?: string
+}
+
 /** Structured detail record shown inside the slide-over Inspector drawer. */
 export interface StudioInspectorRecord {
   readonly title: string
@@ -136,6 +156,7 @@ export interface StudioStoreState {
   readonly inspectorRecord: StudioInspectorRecord | null
   readonly hasUnsavedDraft: boolean
   readonly unsavedDraftLabel: string | null
+  readonly toasts: readonly StudioToast[]
 
   // --- Actions ---
   readonly setWsConnectionState: (patch: {
@@ -171,6 +192,9 @@ export interface StudioStoreState {
   readonly openInspector: (record: StudioInspectorRecord) => void
   readonly toggleInspector: () => void
   readonly setUnsavedDraft: (isDirty: boolean, label?: string | null) => void
+  /** Show a floating toast and return its id (oldest toasts drop beyond the visible cap). */
+  readonly pushToast: (toast: StudioToastInput) => number
+  readonly dismissToast: (toastId: number) => void
 }
 
 function readStorageItem(key: string): string | null {
@@ -474,6 +498,27 @@ function buildUiSlice(set: StoreSetter) {
   }
 }
 
+function buildToastSlice(set: StoreSetter) {
+  let nextToastId = 1
+  return {
+    toasts: [] as readonly StudioToast[],
+    pushToast: (toast: StudioToastInput): number => {
+      const toastId = nextToastId
+      nextToastId += 1
+      const created: StudioToast = {
+        id: toastId,
+        tone: toast.tone ?? DEFAULT_TOAST_TONE,
+        message: toast.message,
+        ...(toast.description !== undefined ? { description: toast.description } : {}),
+      }
+      set((state) => ({ toasts: clampTail([...state.toasts, created], MAX_VISIBLE_TOASTS) }))
+      return toastId
+    },
+    dismissToast: (toastId: number) =>
+      set((state) => ({ toasts: state.toasts.filter((item) => item.id !== toastId) })),
+  }
+}
+
 /**
  * Create an isolated Zustand v5 store instance (used directly by the app and by unit tests).
  *
@@ -484,6 +529,7 @@ export function createStudioStore() {
     ...buildConnectionSlice(set),
     ...buildLiveStreamSlice(set),
     ...buildUiSlice(set),
+    ...buildToastSlice(set),
   }))
 }
 
