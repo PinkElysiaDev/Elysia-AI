@@ -307,7 +307,7 @@ describe('WebUI 2.0 Plugins Hub, Self-Configuring WebUI, Market, Dynamic Nav, an
     render(<App rpcClient={rpcClient} shouldAutoConnectWs={false} />)
 
     const onboarding = await screen.findByTestId('llm-onboarding-banner')
-    expect(onboarding.textContent).toContain('尚未配置大模型')
+    expect(onboarding.textContent).toContain('尚未连接模型')
     expect(screen.getByTestId('splash-onboarding-page')).toBeTruthy()
 
     await waitFor(() => {
@@ -327,7 +327,7 @@ describe('WebUI 2.0 Plugins Hub, Self-Configuring WebUI, Market, Dynamic Nav, an
     await screen.findByTestId('plugin-detail-page')
     expect(window.location.pathname).toBe(`/plugin/${encodeURIComponent(PLUGIN_WEBUI)}`)
     expect(screen.queryByTestId('plugins-hub-page')).toBeNull()
-    expect(await screen.findByText('核心保护')).toBeTruthy()
+    expect(await screen.findByText('运行中')).toBeTruthy()
 
     const toggleButton = screen.getByRole('button', { name: '已启用' }) as HTMLButtonElement
     expect(toggleButton.disabled).toBe(true)
