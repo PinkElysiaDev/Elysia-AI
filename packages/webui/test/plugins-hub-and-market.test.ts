@@ -342,9 +342,9 @@ describe('Step 4: Plugins Hub RPCs, npm Market, Installer, Custom UI Host & LLM 
             objects: [
               {
                 package: {
-                  name: '@elysia-ai/plugin-llm-openai',
+                  name: '@elysia-ai/plugin-llm',
                   version: '0.2.0',
-                  description: 'OpenAI compatible LLM provider',
+                  description: 'Unified protocol-centric LLM provider',
                   keywords: ['elysia-ai', 'llm'],
                 },
               },
@@ -400,7 +400,7 @@ describe('Step 4: Plugins Hub RPCs, npm Market, Installer, Custom UI Host & LLM 
       fetchFn: mockFetch,
     })
     expect(allResult.items.map((item) => item.packageName)).toEqual([
-      '@elysia-ai/plugin-llm-openai',
+      '@elysia-ai/plugin-llm',
       'elysia-ai-plugin-weather',
     ])
     expect(allResult.items[0]?.isOfficial).toBe(true)

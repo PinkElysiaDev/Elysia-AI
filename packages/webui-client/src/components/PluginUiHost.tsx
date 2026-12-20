@@ -40,7 +40,7 @@ const CONFIG_APP_ID_SUFFIX = '-config'
 
 /** Props accepted by {@link PluginUiHost}. */
 export interface PluginUiHostProps {
-  /** Canonical plugin package name (e.g. `@elysia-ai/plugin-llm-openai`). */
+  /** Canonical plugin package name (e.g. `@elysia-ai/plugin-llm`). */
   readonly pluginId: string
   /** Parsed plugin manifest carrying `ui.mode`, `ui.sandbox`, `ui.entry`, and `ui.styles`. */
   readonly manifest: ControlPlanePluginManifest

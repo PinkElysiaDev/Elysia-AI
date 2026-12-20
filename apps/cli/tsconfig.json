@@ -19,6 +19,7 @@
     { "path": "../../plugins/plugin-database" },
     { "path": "../../plugins/plugin-runtime" },
     { "path": "../../plugins/plugin-agent" },
-    { "path": "../../plugins/plugin-bot-agent" }
+    { "path": "../../plugins/plugin-bot-agent" },
+    { "path": "../../plugins/plugin-llm" }
   ]
 }

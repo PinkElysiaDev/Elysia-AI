@@ -45,12 +45,13 @@ const PLUGIN_WEBUI = '@elysia-ai/plugin-webui'
 const PLUGIN_MCP = '@elysia-ai/plugin-mcp'
 const PLUGIN_MEMORY = '@elysia-ai/plugin-memory'
 const PLUGIN_LIVE_STUDIO = '@elysia-ai/plugin-live-studio'
-const PLUGIN_LLM_OPENAI = '@elysia-ai/plugin-llm-openai'
+const PLUGIN_LLM = '@elysia-ai/plugin-llm'
 
-const DEEPSEEK_BASE_URL = 'https://api.deepseek.com/v1'
+const DEEPSEEK_BASE_URL = 'https://api.deepseek.com'
 const ANTHROPIC_BASE_URL = 'https://api.anthropic.com'
-const OLLAMA_BASE_URL = 'http://127.0.0.1:11434/v1'
-const OLLAMA_MODELS_ENDPOINT = `${OLLAMA_BASE_URL}/models`
+const GEMINI_BASE_URL = 'https://generativelanguage.googleapis.com'
+const OLLAMA_BASE_URL = 'http://127.0.0.1:11434'
+const OLLAMA_MODELS_ENDPOINT = `${OLLAMA_BASE_URL}/v1/models`
 const MOCK_MCP_WEATHER_URL = 'https://mcp.example.com/weather'
 
 const FIXED_TIMESTAMP_MS = 1_760_000_000_000
@@ -272,7 +273,8 @@ function createSplashOnboardingRpcStub(recorder: {
         return {
           rev: 2,
           entryId: 'llm-ollama',
-          packageName: PLUGIN_LLM_OPENAI,
+          packageName: PLUGIN_LLM,
+          sourceId: 'ollama',
           providerId: 'ollama',
           defaultModel: 'ollama/deepseek-r1:8b',
           availableModels: ['qwen2.5:14b', 'deepseek-r1:8b'],
@@ -789,31 +791,55 @@ describe('SplashOnboardingPage 2-stage flow and preset/model discovery', () => {
 
     const baseUrlInput = (await screen.findByTestId('quick-setup-base-url')) as HTMLInputElement
     expect(baseUrlInput.value).toBe(DEEPSEEK_BASE_URL)
+    expect(screen.getByTestId('quick-setup-endpoint-preview').textContent).toContain(
+      'POST https://api.deepseek.com/v1/chat/completions',
+    )
 
     fireEvent.click(screen.getByRole('button', { name: 'Anthropic Claude' }))
     expect(baseUrlInput.value).toBe(ANTHROPIC_BASE_URL)
     expect(
-      screen.getByRole('tab', { name: 'Anthropic Messages' }).getAttribute('aria-selected'),
+      screen
+        .getByRole('tab', { name: 'Anthropic Messages (/v1/messages)' })
+        .getAttribute('aria-selected'),
     ).toBe('true')
+    expect(screen.getByTestId('quick-setup-endpoint-preview').textContent).toContain(
+      'POST https://api.anthropic.com/v1/messages',
+    )
+
+    fireEvent.click(screen.getByRole('button', { name: 'Google Gemini' }))
+    expect(baseUrlInput.value).toBe(GEMINI_BASE_URL)
+    expect(
+      screen
+        .getByRole('tab', { name: 'Google Gemini (/v1beta/models)' })
+        .getAttribute('aria-selected'),
+    ).toBe('true')
+    expect(screen.getByTestId('quick-setup-endpoint-preview').textContent).toContain(
+      'POST https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:streamGenerateContent?alt=sse',
+    )
 
     fireEvent.click(screen.getByRole('button', { name: '本地 Ollama' }))
     expect(baseUrlInput.value).toBe(OLLAMA_BASE_URL)
-    expect(screen.getByRole('tab', { name: 'OpenAI 兼容接口' }).getAttribute('aria-selected')).toBe(
-      'true',
-    )
+    expect(
+      screen
+        .getByRole('tab', { name: 'Chat Completions (/v1/chat/completions)' })
+        .getAttribute('aria-selected'),
+    ).toBe('true')
 
     fireEvent.click(screen.getByTestId('quick-setup-discover-btn'))
     const secondChip = await screen.findByRole('button', { name: 'deepseek-r1:8b' })
     fireEvent.click(secondChip)
-    expect(discoverCalls).toEqual([{ protocol: 'openai-compatible', baseUrl: OLLAMA_BASE_URL }])
+    expect(discoverCalls).toEqual([
+      { protocol: 'openai-chat-completions', baseUrl: OLLAMA_BASE_URL },
+    ])
 
     fireEvent.click(screen.getByTestId('quick-setup-submit-btn'))
     await waitFor(() => expect(onCompleteToChat).toHaveBeenCalledWith('ollama/deepseek-r1:8b'))
     expect(onSkipToPluginsHub).not.toHaveBeenCalled()
     expect(setupCalls[0]).toMatchObject({
-      protocol: 'openai-compatible',
+      protocol: 'openai-chat-completions',
       baseUrl: OLLAMA_BASE_URL,
       modelId: 'deepseek-r1:8b',
+      sourceId: 'ollama',
       providerId: 'ollama',
       setAsDefault: true,
       models: ['qwen2.5:14b', 'deepseek-r1:8b'],

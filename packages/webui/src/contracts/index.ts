@@ -177,6 +177,8 @@ export {
   type ControlPlaneInstalledPluginSummary,
   type ControlPlaneJsoncPatchOp,
   type ControlPlaneLlmModelItem,
+  ControlPlaneLlmProtocolId,
+  type ControlPlaneLlmProtocolInput,
   type ControlPlaneLogEntry,
   type ControlPlaneLogLevel,
   type ControlPlaneMarketPackageDetail,

@@ -35,7 +35,8 @@ export const PLUGIN_CATEGORIES: readonly PluginCategoryMeta[] = [
     id: 'llm',
     label: '大模型',
     shortLabel: '大模型',
-    description: 'OpenAI 兼容（DeepSeek / SiliconFlow / Ollama）、Anthropic 等模型接入',
+    description:
+      '统一协议大模型接入（Chat Completions / OpenAI Responses / Anthropic Messages / Google Gemini / 自定义协议）',
     icon: Sparkles,
   },
   {

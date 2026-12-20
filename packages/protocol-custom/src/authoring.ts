@@ -23,6 +23,8 @@ const DEFAULT_SAMPLE_PROMPT = 'Hello'
 const DEFAULT_GENERATE_OPERATION = 'generate'
 const USER_ROLE = 'user'
 const URL_TRAILING_SLASH = '/'
+const TRAILING_SLASH_STRIP_PATTERN = /\/+$/
+const DEDUP_PATH_PREFIXES = ['/v1beta', '/v1'] as const
 const REDACTED_SENTINEL = '[REDACTED]'
 const PREVIEW_PLACEHOLDER_CREDENTIAL = '__ELYSIA_PREVIEW_PLACEHOLDER__'
 const AUTH_LOCATION_HEADER = 'header'
@@ -130,6 +132,31 @@ function redactAuthQueryInUrl(
 }
 
 /**
+ * Strip a redundant `/v1` or `/v1beta` pathname suffix when the caller did not
+ * opt into trailing-slash verbatim mode and `operationPath` already begins
+ * with that same version prefix.
+ */
+export function normalizeUserOriginBaseUrl(rawBaseUrl: string, operationPath: string): string {
+  const trimmed = rawBaseUrl.trim()
+  // Trailing slash explicitly activates verbatim target URL mode; never rewrite it.
+  if (trimmed.endsWith(URL_TRAILING_SLASH)) return trimmed
+  let parsedUrl: URL
+  try {
+    parsedUrl = new URL(trimmed)
+  } catch {
+    return trimmed
+  }
+  const cleanPathname = parsedUrl.pathname.replace(TRAILING_SLASH_STRIP_PATTERN, '')
+  for (const prefix of DEDUP_PATH_PREFIXES) {
+    if (cleanPathname.endsWith(prefix) && operationPath.startsWith(`${prefix}/`)) {
+      const strippedPathname = cleanPathname.slice(0, cleanPathname.length - prefix.length)
+      return `${parsedUrl.origin}${strippedPathname}${parsedUrl.search}${parsedUrl.hash}`
+    }
+  }
+  return trimmed
+}
+
+/**
  * Preview the exact outbound HTTP request that would be sent for a protocol,
  * base URL, model, and optional {@link WireOverrideSpec}, with authentication
  * headers and query parameters redacted.
@@ -165,7 +192,7 @@ export function previewWireRequest(options: PreviewWireRequestOptions): WireRequ
 
   const wireBodyJson = JSON.stringify(JSON.parse(finalWire.raw), null, JSON_INDENT_SPACES)
   const builtRequest = buildProtocolHttpRequest({
-    baseUrl: trimmedBaseUrl,
+    baseUrl: normalizeUserOriginBaseUrl(trimmedBaseUrl, mergedOperation.path),
     credential: PREVIEW_PLACEHOLDER_CREDENTIAL,
     operation: mergedOperation,
     body: wireBodyJson,

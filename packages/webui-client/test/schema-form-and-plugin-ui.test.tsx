@@ -165,7 +165,7 @@ const SAMPLE_PROJECTED_SCHEMA: ControlPlaneProjectedConfigSchema = {
 
 const SAMPLE_MANIFEST: ControlPlanePluginManifest = {
   manifestVersion: 1,
-  name: '@elysia-ai/plugin-llm-openai',
+  name: '@elysia-ai/plugin-llm',
   version: '0.1.0',
   kind: 'provider',
   category: 'llm',
@@ -311,9 +311,9 @@ describe('SchemaForm & declarative UI conditions', () => {
 
 describe('PluginUiHost dual-track loader & ErrorBoundary fallback', () => {
   it('validates safe /api/plugin-ui/ URLs and rejects traversal or scheme injection', () => {
-    expect(
-      isSafePluginUiAssetUrl('/api/plugin-ui/@elysia-ai%2Fplugin-llm-openai/dist/ui/config.js'),
-    ).toBe(true)
+    expect(isSafePluginUiAssetUrl('/api/plugin-ui/@elysia-ai%2Fplugin-llm/dist/ui/config.js')).toBe(
+      true,
+    )
     expect(isSafePluginUiAssetUrl('https://evil.example/a.js')).toBe(false)
     expect(isSafePluginUiAssetUrl('/api/plugin-ui/foo/../../etc/passwd')).toBe(false)
     expect(isSafePluginUiAssetUrl('/api/plugin-ui/foo/%2e%2e/secret.js')).toBe(false)
@@ -327,7 +327,7 @@ describe('PluginUiHost dual-track loader & ErrorBoundary fallback', () => {
       <PluginUiHost
         pluginId={SAMPLE_MANIFEST.name}
         manifest={SAMPLE_MANIFEST}
-        customEntryUrl="/api/plugin-ui/@elysia-ai%2Fplugin-llm-openai/dist/ui/config.js"
+        customEntryUrl="/api/plugin-ui/@elysia-ai%2Fplugin-llm/dist/ui/config.js"
         entry={null}
         value={{ mode: 'local', defaultModel: 'gpt-4.1' }}
         onChange={vi.fn()}
@@ -359,7 +359,7 @@ describe('PluginUiHost dual-track loader & ErrorBoundary fallback', () => {
       <PluginUiHost
         pluginId={SAMPLE_MANIFEST.name}
         manifest={{ ...SAMPLE_MANIFEST, ui: { ...SAMPLE_MANIFEST.ui, mode: 'custom' } }}
-        customEntryUrl="/api/plugin-ui/@elysia-ai%2Fplugin-llm-openai/dist/ui/config.js"
+        customEntryUrl="/api/plugin-ui/@elysia-ai%2Fplugin-llm/dist/ui/config.js"
         entry={null}
         value={{ mode: 'local' }}
         onChange={vi.fn()}

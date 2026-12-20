@@ -20,6 +20,7 @@ import {
   applyWireOverridesToJson,
   CUSTOM_PROTOCOL_PREFIX,
   mergeOperationTransportOverrides,
+  normalizeUserOriginBaseUrl,
   type ProtocolRegistry,
   type SimpleCustomProtocolSpec,
   serializeSimpleCustomProtocolSpec,
@@ -250,7 +251,7 @@ function handlePreviewWire(
 
   const wireBodyJson = JSON.stringify(JSON.parse(finalWire.raw), null, JSON_INDENT_SPACES)
   const builtRequest = buildProtocolHttpRequest({
-    baseUrl: input.baseUrl,
+    baseUrl: normalizeUserOriginBaseUrl(input.baseUrl, mergedOperation.path),
     credential: PREVIEW_PLACEHOLDER_CREDENTIAL,
     operation: mergedOperation,
     body: wireBodyJson,

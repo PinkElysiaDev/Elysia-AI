@@ -5,6 +5,7 @@
  */
 
 export {
+  normalizeUserOriginBaseUrl,
   type PreviewWireRequestOptions,
   previewWireRequest,
   validateAndVerifyCustomPackage,
@@ -22,6 +23,7 @@ export {
   type ProtocolRegistryOptions,
   type RegisterCustomProtocolOptions,
   type RegisteredCustomProtocol,
+  registerInlineCustomProtocol,
 } from './registry.ts'
 export {
   compileSimpleCustomProtocolSpec,

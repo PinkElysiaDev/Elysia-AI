@@ -58,7 +58,7 @@ const DEFAULT_CONFIG_JSONC_TEMPLATE = `{
     "hardTimeoutMs": 15000
   },
 
-  // 4. 全插件声明条目列表（含 WebUI、数据库、运行时、Agent 与各类扩展插件；可在 WebUI 插件中心可视化配置）
+  // 4. 全插件声明条目列表（含 WebUI、数据库、运行时、Agent 与 @elysia-ai/plugin-llm 等扩展插件；可在 WebUI 插件中心可视化配置）
   "entries": [
     {
       "id": "webui",

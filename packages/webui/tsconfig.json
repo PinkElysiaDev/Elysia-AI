@@ -7,5 +7,9 @@
     "types": ["node"]
   },
   "include": ["src/**/*.ts", "test/**/*.ts"],
-  "references": [{ "path": "../kernel" }]
+  "references": [
+    { "path": "../kernel" },
+    { "path": "../maheshvara" },
+    { "path": "../protocol-custom" }
+  ]
 }

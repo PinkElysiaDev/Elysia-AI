@@ -201,6 +201,41 @@ function formatRegistrationIssues(issues: readonly ProtocolIssue[]): string {
   return issues.map((issue) => `${issue.path || ROOT_ISSUE_PATH}: ${issue.reason}`).join('; ')
 }
 
+function isRawProtocolPackageObject(entry: Readonly<Record<string, unknown>>): boolean {
+  return (
+    typeof entry.spec === 'object' &&
+    entry.spec !== null &&
+    typeof entry.mapping === 'object' &&
+    entry.mapping !== null
+  )
+}
+
+/**
+ * Register an inline custom protocol object—either a raw EAPI v5 `ProtocolPackage`
+ * (`{ spec, mapping }`) or a concise {@link SimpleCustomProtocolSpec}—onto `registry`.
+ *
+ * When a `SimpleCustomProtocolSpec` omits `id`, `fallbackId` is applied.
+ */
+export function registerInlineCustomProtocol(
+  registry: ProtocolRegistry,
+  rawEntry: Readonly<Record<string, unknown>>,
+  fallbackId: string,
+  options?: RegisterCustomProtocolOptions,
+): RegisteredCustomProtocol {
+  if (isRawProtocolPackageObject(rawEntry)) {
+    return registry.registerCustomPackageRaw(JSON.stringify(rawEntry), options)
+  }
+  const explicitId =
+    typeof rawEntry.id === 'string' && rawEntry.id.trim().length > 0
+      ? rawEntry.id.trim()
+      : fallbackId
+  const candidateSpec: SimpleCustomProtocolSpec = {
+    ...(rawEntry as unknown as SimpleCustomProtocolSpec),
+    id: explicitId,
+  }
+  return registry.registerSimpleCustomSpec(candidateSpec, options)
+}
+
 /**
  * Instantiable registry managing the 4 built-in EAPI v5 protocol presets
  * (compiled lazily on demand) and dynamically registered `custom:<id>` packages.

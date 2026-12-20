@@ -1,5 +1,6 @@
 import type {
   ControlPlaneDiscoveredModelItem,
+  ControlPlaneLlmProtocolId,
   LlmQuickSetupInput,
 } from '@elysia-ai/webui/contracts'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
@@ -22,15 +23,21 @@ import {
   STUDIO_QUERY_KEYS,
 } from '../lib/rpc-client.ts'
 
-type LlmProtocol = 'openai-compatible' | 'anthropic'
+type LlmProtocol = Exclude<ControlPlaneLlmProtocolId, 'custom'>
 type OnboardingStage = 'welcome' | 'connect'
+
+interface ProtocolOptionMeta {
+  readonly id: LlmProtocol
+  readonly label: string
+  readonly endpointPath: string
+}
 
 interface ProviderQuickPreset {
   readonly id: string
   readonly label: string
   readonly protocol: LlmProtocol
   readonly baseUrl: string
-  readonly providerId: string
+  readonly sourceId: string
   readonly defaultModelHint: string
   readonly isApiKeyRequired: boolean
 }
@@ -38,66 +45,109 @@ interface ProviderQuickPreset {
 const DEFAULT_PROVIDER_PRESET: ProviderQuickPreset = {
   id: 'deepseek',
   label: 'DeepSeek',
-  protocol: 'openai-compatible',
-  baseUrl: 'https://api.deepseek.com/v1',
-  providerId: 'deepseek',
+  protocol: 'openai-chat-completions',
+  baseUrl: 'https://api.deepseek.com',
+  sourceId: 'deepseek',
   defaultModelHint: 'deepseek-chat',
   isApiKeyRequired: true,
 }
 
 const PROVIDER_QUICK_PRESETS: readonly ProviderQuickPreset[] = [
   {
-    id: 'openai',
-    label: 'OpenAI',
-    protocol: 'openai-compatible',
-    baseUrl: 'https://api.openai.com/v1',
-    providerId: 'openai',
+    id: 'openai-responses',
+    label: 'OpenAI Responses',
+    protocol: 'openai-responses',
+    baseUrl: 'https://api.openai.com',
+    sourceId: 'openai',
+    defaultModelHint: 'gpt-5',
+    isApiKeyRequired: true,
+  },
+  {
+    id: 'openai-chat',
+    label: 'OpenAI Chat / 通用中转',
+    protocol: 'openai-chat-completions',
+    baseUrl: 'https://api.openai.com',
+    sourceId: 'openai-chat',
     defaultModelHint: 'gpt-4.1',
     isApiKeyRequired: true,
   },
   DEFAULT_PROVIDER_PRESET,
   {
+    id: 'anthropic',
+    label: 'Anthropic Claude',
+    protocol: 'anthropic-messages',
+    baseUrl: 'https://api.anthropic.com',
+    sourceId: 'anthropic',
+    defaultModelHint: 'claude-sonnet-4-5',
+    isApiKeyRequired: true,
+  },
+  {
+    id: 'gemini',
+    label: 'Google Gemini',
+    protocol: 'google-generate-content',
+    baseUrl: 'https://generativelanguage.googleapis.com',
+    sourceId: 'gemini',
+    defaultModelHint: 'gemini-2.5-flash',
+    isApiKeyRequired: true,
+  },
+  {
     id: 'siliconflow',
-    label: 'SiliconFlow 硅基流动',
-    protocol: 'openai-compatible',
-    baseUrl: 'https://api.siliconflow.cn/v1',
-    providerId: 'siliconflow',
+    label: 'SiliconFlow',
+    protocol: 'openai-chat-completions',
+    baseUrl: 'https://api.siliconflow.cn',
+    sourceId: 'siliconflow',
     defaultModelHint: 'Qwen/Qwen2.5-72B-Instruct',
     isApiKeyRequired: true,
   },
   {
     id: 'openrouter',
     label: 'OpenRouter',
-    protocol: 'openai-compatible',
-    baseUrl: 'https://openrouter.ai/api/v1',
-    providerId: 'openrouter',
+    protocol: 'openai-chat-completions',
+    baseUrl: 'https://openrouter.ai/api',
+    sourceId: 'openrouter',
     defaultModelHint: 'openai/gpt-4.1',
-    isApiKeyRequired: true,
-  },
-  {
-    id: 'anthropic',
-    label: 'Anthropic Claude',
-    protocol: 'anthropic',
-    baseUrl: 'https://api.anthropic.com',
-    providerId: 'anthropic',
-    defaultModelHint: 'claude-sonnet-4-5',
     isApiKeyRequired: true,
   },
   {
     id: 'ollama',
     label: '本地 Ollama',
-    protocol: 'openai-compatible',
-    baseUrl: 'http://127.0.0.1:11434/v1',
-    providerId: 'ollama',
+    protocol: 'openai-chat-completions',
+    baseUrl: 'http://127.0.0.1:11434',
+    sourceId: 'ollama',
     defaultModelHint: 'qwen2.5:14b',
     isApiKeyRequired: false,
   },
 ]
 
-const PROTOCOL_OPTIONS: readonly { readonly id: LlmProtocol; readonly label: string }[] = [
-  { id: 'openai-compatible', label: 'OpenAI 兼容接口' },
-  { id: 'anthropic', label: 'Anthropic Messages' },
-]
+const PROTOCOL_OPTION_BY_ID: Readonly<Record<LlmProtocol, ProtocolOptionMeta>> = {
+  'openai-chat-completions': {
+    id: 'openai-chat-completions',
+    label: 'Chat Completions (/v1/chat/completions)',
+    endpointPath: '/v1/chat/completions',
+  },
+  'openai-responses': {
+    id: 'openai-responses',
+    label: 'OpenAI Responses (/v1/responses)',
+    endpointPath: '/v1/responses',
+  },
+  'anthropic-messages': {
+    id: 'anthropic-messages',
+    label: 'Anthropic Messages (/v1/messages)',
+    endpointPath: '/v1/messages',
+  },
+  'google-generate-content': {
+    id: 'google-generate-content',
+    label: 'Google Gemini (/v1beta/models)',
+    endpointPath: '/v1beta/models/{model}:streamGenerateContent?alt=sse',
+  },
+}
+
+const PROTOCOL_OPTIONS: readonly ProtocolOptionMeta[] = Object.values(PROTOCOL_OPTION_BY_ID)
+const DEDUP_PATH_PREFIXES = ['/v1beta', '/v1'] as const
+const DEFAULT_GEMINI_MODEL_PLACEHOLDER = 'gemini-2.5-flash'
+const MODEL_PLACEHOLDER_TOKEN = '{model}'
+const URL_TRAILING_SLASH = '/'
+const TRAILING_SLASH_PATTERN = /\/+$/
 
 const MAX_VISIBLE_DISCOVERED_MODELS = 24
 const STAGE_TRANSITION_SECONDS = 0.22
@@ -107,7 +157,7 @@ const INPUT_ID_BASE_URL = 'quick-setup-base-url'
 const INPUT_ID_API_KEY = 'quick-setup-api-key'
 const INPUT_ID_MODEL_ID = 'quick-setup-model-id'
 
-const DEFAULT_BASE_URL_PLACEHOLDER = 'https://api.openai.com/v1'
+const DEFAULT_BASE_URL_PLACEHOLDER = 'https://api.deepseek.com'
 const DEFAULT_MODEL_PLACEHOLDER = '例如 gpt-4.1 / deepseek-chat'
 const DISCOVER_ERROR_FALLBACK = '请检查地址与密钥'
 const QUICK_SETUP_ERROR_FALLBACK = '请检查网络与接口参数'
@@ -141,6 +191,47 @@ function resolveErrorMessage(error: unknown, fallbackMessage: string): string {
   return error instanceof Error ? error.message : fallbackMessage
 }
 
+function stripRedundantVersionSuffix(rawBaseUrl: string, expandedPath: string): string | null {
+  let parsedUrl: URL
+  try {
+    parsedUrl = new URL(rawBaseUrl)
+  } catch {
+    return null
+  }
+  const cleanPathname = parsedUrl.pathname.replace(TRAILING_SLASH_PATTERN, '')
+  for (const prefix of DEDUP_PATH_PREFIXES) {
+    if (cleanPathname.endsWith(prefix) && expandedPath.startsWith(`${prefix}/`)) {
+      const strippedPathname = cleanPathname.slice(0, cleanPathname.length - prefix.length)
+      return `${parsedUrl.origin}${strippedPathname}${parsedUrl.search}${parsedUrl.hash}`
+    }
+  }
+  return rawBaseUrl
+}
+
+function buildEffectiveRequestPreview(
+  protocol: LlmProtocol,
+  rawBaseUrl: string,
+  modelId: string,
+): { readonly previewUrl: string; readonly isVerbatim: boolean } | null {
+  const trimmed = rawBaseUrl.trim()
+  if (trimmed.length === 0) return null
+  if (trimmed.endsWith(URL_TRAILING_SLASH)) {
+    return {
+      previewUrl: trimmed.replace(TRAILING_SLASH_PATTERN, '') || URL_TRAILING_SLASH,
+      isVerbatim: true,
+    }
+  }
+  const rawPath = PROTOCOL_OPTION_BY_ID[protocol].endpointPath
+  const effectiveModel = modelId.trim() || DEFAULT_GEMINI_MODEL_PLACEHOLDER
+  const expandedPath = rawPath.replace(MODEL_PLACEHOLDER_TOKEN, encodeURIComponent(effectiveModel))
+  const normalizedOrigin = stripRedundantVersionSuffix(trimmed, expandedPath)
+  if (normalizedOrigin === null) return null
+  return {
+    previewUrl: `${normalizedOrigin.replace(TRAILING_SLASH_PATTERN, '')}${expandedPath}`,
+    isVerbatim: false,
+  }
+}
+
 function buildQuickSetupPayload(params: {
   readonly protocol: LlmProtocol
   readonly baseUrl: string
@@ -162,7 +253,8 @@ function buildQuickSetupPayload(params: {
     ...(discoveredIds.length > 0 ? { models: discoveredIds } : {}),
     ...(params.activePreset !== null
       ? {
-          providerId: params.activePreset.providerId,
+          sourceId: params.activePreset.sourceId,
+          providerId: params.activePreset.sourceId,
           displayName: params.activePreset.label,
         }
       : {}),
@@ -255,8 +347,8 @@ function ProtocolSegmentedToggle(props: {
   return (
     <div
       role="tablist"
-      aria-label="模型协议类型"
-      className="grid grid-cols-2 gap-1 p-1 rounded-lg bg-[var(--studio-surface-subtle)] border border-[var(--studio-hairline)]"
+      aria-label="API 协议"
+      className="grid grid-cols-1 sm:grid-cols-2 gap-1 p-1 rounded-lg bg-[var(--studio-surface-subtle)] border border-[var(--studio-hairline)]"
     >
       {PROTOCOL_OPTIONS.map((option) => {
         const isActive = props.protocol === option.id
@@ -267,7 +359,7 @@ function ProtocolSegmentedToggle(props: {
             role="tab"
             aria-selected={isActive}
             onClick={() => props.onChange(option.id)}
-            className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors cursor-pointer ${
+            className={`px-3 py-1.5 rounded-md text-xs font-medium text-left transition-colors cursor-pointer ${
               isActive
                 ? 'bg-[var(--studio-surface)] text-[var(--studio-ink-primary)] shadow-xs border border-[var(--studio-hairline)]'
                 : 'text-[var(--studio-ink-secondary)] hover:text-[var(--studio-ink-primary)] border border-transparent'
@@ -310,7 +402,9 @@ function ProviderPresetSelector(props: {
 }
 
 function ProviderCredentialsFields(props: {
+  readonly protocol: LlmProtocol
   readonly baseUrl: string
+  readonly modelId: string
   readonly apiKey: string
   readonly isReadOnly: boolean
   readonly isApiKeyOptional: boolean
@@ -319,6 +413,8 @@ function ProviderCredentialsFields(props: {
   readonly onApiKeyChange: (nextValue: string) => void
   readonly onToggleApiKeyVisibility: () => void
 }): JSX.Element {
+  const requestPreview = buildEffectiveRequestPreview(props.protocol, props.baseUrl, props.modelId)
+
   return (
     <>
       <div className="space-y-1.5">
@@ -340,6 +436,20 @@ function ProviderCredentialsFields(props: {
           placeholder={DEFAULT_BASE_URL_PLACEHOLDER}
           className={`w-full px-3 ${TEXT_INPUT_CLASS}`}
         />
+        {requestPreview && (
+          <p
+            data-testid="quick-setup-endpoint-preview"
+            className="text-[11px] text-[var(--studio-ink-muted)] break-all"
+          >
+            实际请求地址预览：
+            <span className="studio-mono text-[var(--studio-ink-secondary)]">
+              POST {requestPreview.previewUrl}
+            </span>
+            {requestPreview.isVerbatim
+              ? '（逐字原样请求地址模式，不自动拼接协议路径）'
+              : '（Base URL 以 / 结尾时启用逐字原样请求地址模式）'}
+          </p>
+        )}
       </div>
 
       <div className="space-y-1.5">
@@ -667,18 +777,20 @@ function QuickConnectFormStage(props: {
         </p>
       </div>
 
+      <div className="space-y-1.5">
+        <div className="text-[11px] font-medium text-[var(--studio-ink-secondary)]">API 协议</div>
+        <ProtocolSegmentedToggle protocol={form.protocol} onChange={form.handleProtocolChange} />
+      </div>
+
       <ProviderPresetSelector
         selectedPresetId={form.selectedPresetId}
         onSelectPreset={form.applyPreset}
       />
 
-      <div className="space-y-1.5">
-        <div className="text-[11px] font-medium text-[var(--studio-ink-secondary)]">接口协议</div>
-        <ProtocolSegmentedToggle protocol={form.protocol} onChange={form.handleProtocolChange} />
-      </div>
-
       <ProviderCredentialsFields
+        protocol={form.protocol}
         baseUrl={form.baseUrl}
+        modelId={form.modelId}
         apiKey={form.apiKey}
         isReadOnly={props.isReadOnly}
         isApiKeyOptional={form.isApiKeyOptional}

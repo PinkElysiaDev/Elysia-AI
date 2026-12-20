@@ -220,6 +220,7 @@ describe('Phase 1: onboardingStatus, llm/quickSetup, system plugin fallbacks, an
       readonly rev: number
       readonly entryId: string
       readonly packageName: string
+      readonly sourceId: string
       readonly providerId: string
       readonly secretKey?: string
       readonly defaultModel: string
@@ -228,13 +229,14 @@ describe('Phase 1: onboardingStatus, llm/quickSetup, system plugin fallbacks, an
       protocol: 'openai-compatible',
       baseUrl: `${TEST_BASE_URL}:${String(mockServerPort)}/v1`,
       apiKey: 'sk-deepseek-plain-123456',
-      providerId: 'deepseek',
+      sourceId: 'deepseek',
       displayName: 'DeepSeek',
     })
     expect(quickSetupResponse.status).toBe(HTTP_OK)
     expect(quickSetupResponse.json.ok).toBe(true)
     expect(quickSetupResponse.json.result?.entryId).toBe('llm-deepseek')
-    expect(quickSetupResponse.json.result?.packageName).toBe('@elysia-ai/plugin-llm-openai')
+    expect(quickSetupResponse.json.result?.packageName).toBe('@elysia-ai/plugin-llm')
+    expect(quickSetupResponse.json.result?.sourceId).toBe('deepseek')
     expect(quickSetupResponse.json.result?.providerId).toBe('deepseek')
     expect(quickSetupResponse.json.result?.secretKey).toBe('llm_deepseek_api_key')
     expect(quickSetupResponse.json.result?.availableModels).toHaveLength(
@@ -255,7 +257,11 @@ describe('Phase 1: onboardingStatus, llm/quickSetup, system plugin fallbacks, an
     const deepseekEntry = configService
       .getSnapshot()
       .data.entries.find((entry) => entry.id === 'llm-deepseek')
-    expect(deepseekEntry?.config?.wireApi).toBe('chat_completions')
+    expect(deepseekEntry?.config?.sourceId).toBe('deepseek')
+    expect(deepseekEntry?.config?.baseUrl).toBe(`${TEST_BASE_URL}:${String(mockServerPort)}`)
+    expect(deepseekEntry?.config?.protocols).toEqual([
+      { protocolId: 'openai-chat-completions', enabled: true },
+    ])
 
     // Agent core entry was created because v2 config had no agent entry.
     const agentEntry = configService
@@ -378,15 +384,17 @@ describe('Phase 1: onboardingStatus, llm/quickSetup, system plugin fallbacks, an
 
     // quickSetup on v1 patches ['agent', 'defaultModel'] cleanly.
     const setupResponse = await invokeControlPlaneRpc<{
+      readonly sourceId: string
       readonly providerId: string
       readonly defaultModel: string
     }>(harness.webui, 'llm/quickSetup', {
-      protocol: 'openai-compatible',
+      protocol: 'openai-responses',
       baseUrl: 'https://api.openai.com/v1',
       apiKey: 'sk-openai-v1-test-123456',
       modelId: 'gpt-4.1-mini',
     })
     expect(setupResponse.status).toBe(HTTP_OK)
+    expect(setupResponse.json.result?.sourceId).toBe('openai')
     expect(setupResponse.json.result?.providerId).toBe('openai')
     expect(setupResponse.json.result?.defaultModel).toBe('openai/gpt-4.1-mini')
 
@@ -395,7 +403,155 @@ describe('Phase 1: onboardingStatus, llm/quickSetup, system plugin fallbacks, an
     const openaiEntry = configService
       .getSnapshot()
       .data.entries.find((entry) => entry.id === 'llm-openai')
-    expect(openaiEntry?.config?.wireApi).toBe('responses')
+    expect(openaiEntry?.config?.baseUrl).toBe('https://api.openai.com')
+    expect(openaiEntry?.config?.protocols).toEqual([
+      { protocolId: 'openai-responses', enabled: true },
+    ])
+  })
+
+  it('discovers and configures google-generate-content (/v1beta/models with x-goog-api-key) and projects llm/listModels capabilities', async () => {
+    const geminiMockServer = http.createServer((request, response) => {
+      if (
+        request.url === '/v1beta/models' &&
+        request.headers['x-goog-api-key'] === 'AIza-test-gemini-key'
+      ) {
+        response.writeHead(HTTP_OK, { 'Content-Type': 'application/json' })
+        response.end(
+          JSON.stringify({
+            models: [
+              {
+                name: 'models/gemini-2.5-flash',
+                displayName: 'Gemini 2.5 Flash',
+                inputTokenLimit: 1_048_576,
+              },
+              {
+                name: 'models/gemini-2.5-pro',
+                displayName: 'Gemini 2.5 Pro',
+                inputTokenLimit: 1_048_576,
+              },
+            ],
+          }),
+        )
+        return
+      }
+      if (request.url === '/custom/models') {
+        response.writeHead(HTTP_OK, { 'Content-Type': 'application/json' })
+        response.end(
+          JSON.stringify({
+            models: [{ name: 'models/gemini-verbatim' }],
+          }),
+        )
+        return
+      }
+      response.writeHead(HTTP_NOT_FOUND)
+      response.end('not found')
+    })
+    await new Promise<void>((resolve) => geminiMockServer.listen(0, TEST_HOST, () => resolve()))
+    cleanups.push(() => new Promise<void>((resolve) => geminiMockServer.close(() => resolve())))
+    const geminiPort = (geminiMockServer.address() as { readonly port: number }).port
+
+    const harness = await createTempWebuiHarness(cleanups, {
+      configData: createMinimalV2Config(),
+    })
+
+    // Missing API key rejected for google-generate-content.
+    const missingKey = await invokeControlPlaneRpc(harness.webui, 'llm/quickSetup', {
+      protocol: 'google-generate-content',
+      baseUrl: `${TEST_BASE_URL}:${String(geminiPort)}/v1beta`,
+    })
+    expect(missingKey.status).toBe(HTTP_BAD_REQUEST)
+
+    // Non-verbatim /v1beta suffix is deduplicated to /v1beta/models with x-goog-api-key header.
+    const discoverRes = await invokeControlPlaneRpc<{
+      readonly endpoint: string
+      readonly items: readonly { readonly id: string }[]
+    }>(harness.webui, 'llm/discoverModels', {
+      protocol: 'google-generate-content',
+      baseUrl: `${TEST_BASE_URL}:${String(geminiPort)}/v1beta`,
+      apiKey: 'AIza-test-gemini-key',
+    })
+    expect(discoverRes.status).toBe(HTTP_OK)
+    expect(discoverRes.json.result?.endpoint).toBe(
+      `${TEST_BASE_URL}:${String(geminiPort)}/v1beta/models`,
+    )
+    expect(discoverRes.json.result?.items.map((item) => item.id)).toEqual([
+      'gemini-2.5-flash',
+      'gemini-2.5-pro',
+    ])
+
+    // Trailing-slash verbatim mode is left untouched.
+    const verbatimDiscover = await invokeControlPlaneRpc<{
+      readonly endpoint: string
+      readonly items: readonly { readonly id: string }[]
+    }>(harness.webui, 'llm/discoverModels', {
+      protocol: 'google-generate-content',
+      baseUrl: `${TEST_BASE_URL}:${String(geminiPort)}/custom/models/`,
+      apiKey: 'AIza-test-gemini-key',
+    })
+    expect(verbatimDiscover.status).toBe(HTTP_OK)
+    expect(verbatimDiscover.json.result?.endpoint).toBe(
+      `${TEST_BASE_URL}:${String(geminiPort)}/custom/models`,
+    )
+    expect(verbatimDiscover.json.result?.items.map((item) => item.id)).toEqual(['gemini-verbatim'])
+
+    // Quick setup persists @elysia-ai/plugin-llm entry with google-generate-content protocol.
+    const setupRes = await invokeControlPlaneRpc<{
+      readonly packageName: string
+      readonly sourceId: string
+      readonly defaultModel: string
+      readonly entryId: string
+    }>(harness.webui, 'llm/quickSetup', {
+      protocol: 'google-generate-content',
+      baseUrl: `${TEST_BASE_URL}:${String(geminiPort)}/v1beta`,
+      apiKey: 'AIza-test-gemini-key',
+    })
+    expect(setupRes.status).toBe(HTTP_OK)
+    expect(setupRes.json.result?.packageName).toBe('@elysia-ai/plugin-llm')
+    expect(setupRes.json.result?.sourceId).toBe('gemini')
+    expect(setupRes.json.result?.entryId).toBe('llm-gemini')
+    expect(setupRes.json.result?.defaultModel).toBe('gemini/gemini-2.5-flash')
+
+    // llm/listModels projects nested capabilities.* fields from LlmModelInfo accurately.
+    const disposeLlm = harness.boot.kernel.root.provide('llm', {
+      listModels: () => [
+        {
+          id: 'gemini/gemini-2.5-flash',
+          providerId: 'gemini',
+          displayName: 'Gemini 2.5 Flash',
+          capabilities: {
+            contextWindow: 1_048_576,
+            maxOutputTokens: 65_536,
+            supportsTools: true,
+            supportsVision: true,
+            supportsThinking: true,
+          },
+        },
+      ],
+    })
+    cleanups.push(async () => disposeLlm())
+
+    const listModelsRes = await invokeControlPlaneRpc<{
+      readonly items: readonly {
+        readonly id: string
+        readonly contextWindow?: number
+        readonly maxOutputTokens?: number
+        readonly supportsTools?: boolean
+        readonly supportsVision?: boolean
+        readonly supportsReasoning?: boolean
+      }[]
+    }>(harness.webui, 'llm/listModels', {})
+    expect(listModelsRes.status).toBe(HTTP_OK)
+    expect(listModelsRes.json.result?.items[0]).toEqual({
+      id: 'gemini/gemini-2.5-flash',
+      providerId: 'gemini',
+      modelName: 'gemini-2.5-flash',
+      displayName: 'Gemini 2.5 Flash',
+      contextWindow: 1_048_576,
+      maxOutputTokens: 65_536,
+      supportsTools: true,
+      supportsVision: true,
+      supportsReasoning: true,
+    })
   })
 
   it('serves SPA index.html for dot-containing plugin/client routes while returning 404 for missing static assets', async () => {

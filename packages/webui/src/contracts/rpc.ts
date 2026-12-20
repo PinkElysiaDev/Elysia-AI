@@ -28,6 +28,7 @@ import type {
   ControlPlaneInstalledPluginSummary,
   ControlPlaneJsoncPatchOp,
   ControlPlaneLlmModelItem,
+  ControlPlaneLlmProtocolInput,
   ControlPlaneLogEntry,
   ControlPlaneLogLevel,
   ControlPlaneMarketPackageDetail,
@@ -1038,11 +1039,13 @@ export interface LlmListModelsOutput {
 
 /** Input payload for `llm/discoverModels`. */
 export interface LlmDiscoverModelsInput {
-  readonly protocol: 'openai-compatible' | 'anthropic'
+  readonly protocol: ControlPlaneLlmProtocolInput
   readonly baseUrl: string
-  /** Literal API key or `${secret:key}` reference resolved server-side. */
+  /** Literal API key or `${secret:key}` / `${env:key}` reference resolved server-side. */
   readonly apiKey?: string
   readonly organization?: string
+  readonly headers?: Readonly<Record<string, string>>
+  readonly customProtocol?: Readonly<Record<string, unknown>>
 }
 
 /** Output payload for `llm/discoverModels`. */

@@ -26,6 +26,21 @@ import {
   type SystemPluginBridgeSpec,
   SystemPluginPackage,
 } from '@elysia-ai/kernel'
+import {
+  type CompiledProtocol,
+  discoverSourceModels,
+  type ProtocolOperationSpec,
+  ProtocolTransport,
+  resolveTargetUrl,
+} from '@elysia-ai/maheshvara'
+import {
+  BUILTIN_PROTOCOL_IDS,
+  mergeOperationTransportOverrides,
+  normalizeProtocolIdentifier,
+  normalizeUserOriginBaseUrl,
+  ProtocolRegistry,
+  registerInlineCustomProtocol,
+} from '@elysia-ai/protocol-custom'
 import { z } from 'zod'
 import { RpcAccessLevel, type RpcRequestContext } from '../contracts/rpc.ts'
 import {
@@ -38,6 +53,7 @@ import {
   type ControlPlaneFiberStatus,
   type ControlPlaneInstalledPluginSummary,
   type ControlPlaneLlmModelItem,
+  ControlPlaneLlmProtocolId,
   type ControlPlanePluginEntryView,
   type ControlPlanePluginManifest,
   type ControlPlaneProjectedConfigSchema,
@@ -64,10 +80,8 @@ const DISCOVER_MODELS_TIMEOUT_MS = 10_000
 const QUICK_SETUP_DISCOVER_TIMEOUT_MS = 4_000
 const QUICK_SETUP_MAX_DISCOVERED_MODELS = 8
 const DISCOVER_MODELS_MAX_BYTES = 2 * 1024 * 1024
-const HTTP_SERVER_ERROR_MIN_STATUS = 500
 const ENTRY_ID_SUFFIX_START = 2
 const ENTRY_ID_SUFFIX_MAX = 1000
-const ANTHROPIC_API_VERSION = '2023-06-01'
 const MASKED_SECRET_VALUE = '***' as const
 const WEBUI_ACTOR_PREFIX = 'webui:'
 const LLM_ENTRY_ID_PREFIX = 'llm-'
@@ -78,31 +92,57 @@ const SECRET_REF_PATTERN = /^\$\{secret:([a-zA-Z0-9._-]+)\}$/
 const ENV_REF_PATTERN = /^\$\{env:([a-zA-Z0-9._-]+)\}$/
 const LEADING_RELATIVE_SLASH_PATTERN = /^\.?\//
 const SAFE_ENTRY_ID_SANITIZER = /[^a-zA-Z0-9._:-]+/g
-const PROVIDER_ID_PATTERN = /^[a-z0-9][a-z0-9._-]{0,31}$/
-const PROVIDER_ID_SLUG_SANITIZER = /[^a-z0-9._-]+/g
+const SOURCE_ID_PATTERN = /^[a-z0-9][a-z0-9._-]{0,31}$/
+const SOURCE_ID_SLUG_SANITIZER = /[^a-z0-9._-]+/g
+const HOST_PREFIX_STRIP_PATTERN = /^(?:api|www)\./
 const SECRET_KEY_SANITIZER = /[^a-zA-Z0-9._-]/g
-const PROVIDER_ID_MAX_LENGTH = 32
+const SOURCE_ID_MAX_LENGTH = 32
 const ALLOWED_DISCOVER_PROTOCOLS: ReadonlySet<string> = new Set(['http:', 'https:'])
 const LOOPBACK_HOSTNAMES: ReadonlySet<string> = new Set(['localhost', '127.0.0.1'])
-const LLM_OPENAI_PACKAGE_NAME = '@elysia-ai/plugin-llm-openai'
-const LLM_ANTHROPIC_PACKAGE_NAME = '@elysia-ai/plugin-llm-anthropic'
+const PLUGIN_LLM_PACKAGE_NAME = '@elysia-ai/plugin-llm'
 const LLM_PACKAGE_PREFIX = '@elysia-ai/plugin-llm-'
-const OFFICIAL_OPENAI_HOST = 'api.openai.com'
+const MODELS_OPERATION_KIND = 'models'
+const OPENAI_ORGANIZATION_HEADER = 'OpenAI-Organization'
 const OLLAMA_DEFAULT_PORT = '11434'
-const ANTHROPIC_PROVIDER_ID = 'anthropic'
-const OPENAI_PROVIDER_ID = 'openai'
-const OLLAMA_PROVIDER_ID = 'ollama'
-const DEFAULT_PROVIDER_SLUG = 'openai-custom'
-const DEFAULT_ANTHROPIC_DISPLAY_NAME = 'Anthropic Messages'
-const DEFAULT_OPENAI_DISPLAY_NAME = 'OpenAI'
+const OLLAMA_SOURCE_ID = 'ollama'
+const DEFAULT_SOURCE_SLUG = 'custom-source'
 const FALLBACK_PROVIDER_ID = 'default'
 const DEFAULT_TOOL_RISK_LEVEL = 'low'
-const DEFAULT_OPENAI_QUICK_SETUP_MODEL = 'gpt-4.1'
-const DEFAULT_ANTHROPIC_QUICK_SETUP_MODEL = 'claude-sonnet-4-5'
+const DEFAULT_QUICK_SETUP_MODEL = 'gpt-4.1'
+const DEFAULT_CUSTOM_SOURCE_NAME = 'discovery'
 const AGENT_CORE_ENTRY_ID = 'core-agent'
 const FALLBACK_SYSTEM_PLUGIN_VERSION = '0.1.0'
-
-type LlmProtocol = 'openai-compatible' | 'anthropic'
+const DEFAULT_QUICK_SETUP_MODEL_BY_PROTOCOL: Readonly<Record<string, string>> = {
+  [BUILTIN_PROTOCOL_IDS.OPENAI_CHAT]: 'gpt-4.1',
+  [BUILTIN_PROTOCOL_IDS.OPENAI_RESPONSES]: 'gpt-4.1',
+  [BUILTIN_PROTOCOL_IDS.ANTHROPIC_MESSAGES]: 'claude-sonnet-4-5',
+  [BUILTIN_PROTOCOL_IDS.GOOGLE_GEMINI]: 'gemini-2.5-flash',
+}
+const DEFAULT_SOURCE_ID_BY_HOST: Readonly<Record<string, string>> = {
+  'api.openai.com': 'openai',
+  'api.deepseek.com': 'deepseek',
+  'api.anthropic.com': 'anthropic',
+  'generativelanguage.googleapis.com': 'gemini',
+  'openrouter.ai': 'openrouter',
+  'api.siliconflow.cn': 'siliconflow',
+}
+const DEFAULT_SOURCE_ID_BY_PROTOCOL: Readonly<Record<string, string>> = {
+  [BUILTIN_PROTOCOL_IDS.ANTHROPIC_MESSAGES]: 'anthropic',
+  [BUILTIN_PROTOCOL_IDS.GOOGLE_GEMINI]: 'gemini',
+}
+const DEFAULT_DISPLAY_NAME_BY_SOURCE_ID: Readonly<Record<string, string>> = {
+  openai: 'OpenAI',
+  deepseek: 'DeepSeek',
+  anthropic: 'Anthropic Messages',
+  gemini: 'Google Gemini',
+  openrouter: 'OpenRouter',
+  siliconflow: 'SiliconFlow',
+  ollama: 'Ollama',
+}
+const PROTOCOLS_REQUIRING_API_KEY: ReadonlySet<string> = new Set([
+  BUILTIN_PROTOCOL_IDS.ANTHROPIC_MESSAGES,
+  BUILTIN_PROTOCOL_IDS.GOOGLE_GEMINI,
+])
 
 interface BuiltinSystemPluginMetadata {
   readonly kind: 'system'
@@ -357,23 +397,26 @@ const LlmListModelsInputSchema = z
 
 const LlmDiscoverModelsInputSchema = z
   .object({
-    protocol: z.enum(['openai-compatible', 'anthropic']),
+    protocol: z.string().min(MIN_NON_EMPTY_LENGTH),
     baseUrl: z.string().min(MIN_NON_EMPTY_LENGTH),
     apiKey: z.string().optional(),
     organization: z.string().optional(),
+    headers: z.record(z.string(), z.string()).optional(),
+    customProtocol: z.record(z.string(), z.unknown()).optional(),
   })
   .strict()
 
 const LlmQuickSetupInputSchema = z
   .object({
-    protocol: z.enum(['openai-compatible', 'anthropic']),
+    protocol: z.string().min(MIN_NON_EMPTY_LENGTH),
     baseUrl: z.string().min(MIN_NON_EMPTY_LENGTH),
     apiKey: z.string().optional(),
     modelId: z.string().optional(),
     models: z.array(z.string()).optional(),
+    sourceId: z.string().optional(),
     providerId: z.string().optional(),
     displayName: z.string().optional(),
-    wireApi: z.enum(['responses', 'chat_completions']).optional(),
+    wireOverrides: z.record(z.string(), z.unknown()).optional(),
     setAsDefault: z.boolean().optional(),
   })
   .strict()
@@ -490,6 +533,7 @@ const LlmQuickSetupOutputSchema = z
     rev: z.number().int().min(1),
     entryId: z.string(),
     packageName: z.string(),
+    sourceId: z.string(),
     providerId: z.string(),
     secretKey: z.string().optional(),
     defaultModel: z.string(),
@@ -565,15 +609,26 @@ interface MaskedEntryLike {
   readonly config?: Readonly<Record<string, unknown>>
 }
 
+interface OptionalLlmModelCapabilitiesLike {
+  readonly contextWindow?: number
+  readonly maxOutputTokens?: number
+  readonly supportsTools?: boolean
+  readonly supportsVision?: boolean
+  readonly supportsThinking?: boolean
+  readonly supportsReasoning?: boolean
+}
+
 interface OptionalLlmModelLike {
   readonly id: string
   readonly providerId?: string
   readonly displayName?: string
   readonly name?: string
+  readonly capabilities?: OptionalLlmModelCapabilitiesLike
   readonly contextWindow?: number
   readonly maxOutputTokens?: number
   readonly supportsTools?: boolean
   readonly supportsVision?: boolean
+  readonly supportsThinking?: boolean
   readonly supportsReasoning?: boolean
 }
 
@@ -1033,7 +1088,33 @@ function resolveMaybeSecretApiKey(
     }
     return resolved
   }
+  const envMatch = ENV_REF_PATTERN.exec(trimmed)
+  if (envMatch?.[1] !== undefined) {
+    const resolved = process.env[envMatch[1]]
+    if (resolved === undefined || resolved.trim().length === 0) {
+      throw createWebuiError({
+        code: WebuiErrorCode.RPC_INVALID_INPUT,
+        message: `环境变量 "${envMatch[1]}" 未设置或为空，无法拉取模型列表`,
+        httpStatus: WebuiHttpStatus.BAD_REQUEST,
+      })
+    }
+    return resolved.trim()
+  }
   return trimmed
+}
+
+function readNonEmptyString(value: unknown): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const trimmed = value.trim()
+  return trimmed.length > 0 ? trimmed : undefined
+}
+
+function formatErrorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+function isCredentialReference(value: string): boolean {
+  return SECRET_REF_PATTERN.test(value) || ENV_REF_PATTERN.test(value)
 }
 
 function parseHttpBaseUrl(rawBaseUrl: string): URL {
@@ -1057,85 +1138,167 @@ function parseHttpBaseUrl(rawBaseUrl: string): URL {
   return parsedUrl
 }
 
-function normalizeDiscoverModelsEndpoint(protocol: LlmProtocol, rawBaseUrl: string): string {
-  const parsedUrl = parseHttpBaseUrl(rawBaseUrl)
-  const cleanBase = parsedUrl.toString().replace(/\/+$/, '')
-  if (protocol === 'anthropic') {
-    return cleanBase.endsWith('/v1') ? `${cleanBase}/models` : `${cleanBase}/v1/models`
-  }
-  return `${cleanBase}/models`
-}
-
-async function readBoundedTextResponse(response: Response, maxBytes: number): Promise<string> {
-  const reader = response.body?.getReader()
-  if (reader === undefined) return await response.text()
-  const chunks: Uint8Array[] = []
-  let total = 0
+function createDiscoveryProtocolRegistry(customProtocol?: Readonly<Record<string, unknown>>): {
+  readonly registry: ProtocolRegistry
+  readonly registeredCustomId?: string
+} {
+  const registry = new ProtocolRegistry()
+  if (customProtocol === undefined) return { registry }
   try {
-    while (true) {
-      const { done, value } = await reader.read()
-      if (done) break
-      if (value === undefined) continue
-      total += value.byteLength
-      if (total > maxBytes) {
-        await reader.cancel('Response exceeds max size').catch(() => undefined)
-        throw createWebuiError({
-          code: WebuiErrorCode.INTERNAL_ERROR,
-          message: '上游模型列表响应体积超过安全上限 (2 MiB)',
-          httpStatus: WebuiHttpStatus.BAD_GATEWAY,
-        })
-      }
-      chunks.push(value)
-    }
-  } finally {
-    reader.releaseLock()
-  }
-  return Buffer.concat(chunks, total).toString('utf8')
-}
-
-function extractRawModelList(payload: unknown): readonly unknown[] {
-  if (Array.isArray(payload)) return payload
-  if (!isPlainRecord(payload)) return []
-  if (Array.isArray(payload.data)) return payload.data
-  if (Array.isArray(payload.models)) return payload.models
-  return []
-}
-
-function parseDiscoveredModelsPayload(
-  payload: unknown,
-): readonly ControlPlaneDiscoveredModelItem[] {
-  const rawList = extractRawModelList(payload)
-  const items: ControlPlaneDiscoveredModelItem[] = []
-  const seen = new Set<string>()
-  for (const entry of rawList) {
-    if (!isPlainRecord(entry)) continue
-    const id = typeof entry.id === 'string' ? entry.id.trim() : ''
-    if (id.length === 0 || seen.has(id)) continue
-    seen.add(id)
-    const displayName =
-      typeof entry.display_name === 'string' && entry.display_name.trim().length > 0
-        ? entry.display_name.trim()
-        : id
-    items.push(
-      Object.freeze({
-        id,
-        displayName,
-        ...(typeof entry.owned_by === 'string' ? { ownedBy: entry.owned_by } : {}),
-        ...(typeof entry.created === 'number' ? { created: entry.created } : {}),
-      }),
+    const registered = registerInlineCustomProtocol(
+      registry,
+      customProtocol,
+      DEFAULT_CUSTOM_SOURCE_NAME,
     )
+    return { registry, registeredCustomId: registered.id }
+  } catch (error: unknown) {
+    throw createWebuiError({
+      code: WebuiErrorCode.RPC_INVALID_INPUT,
+      message: `自定义协议包编译或验证失败：${formatErrorMessage(error)}`,
+      httpStatus: WebuiHttpStatus.BAD_REQUEST,
+    })
   }
-  items.sort((left, right) => left.id.localeCompare(right.id))
-  return Object.freeze(items)
+}
+
+function resolveCompiledProtocolForDiscovery(
+  rawProtocol: string,
+  customProtocol?: Readonly<Record<string, unknown>>,
+): {
+  readonly protocolId: string
+  readonly compiled: CompiledProtocol
+  readonly modelsOperationName: string
+  readonly modelsOperation: ProtocolOperationSpec
+} {
+  const { registry, registeredCustomId } = createDiscoveryProtocolRegistry(customProtocol)
+  const normalizedInput = normalizeProtocolIdentifier(rawProtocol)
+  const candidateId =
+    normalizedInput === ControlPlaneLlmProtocolId.CUSTOM && registeredCustomId !== undefined
+      ? registeredCustomId
+      : normalizedInput
+  let compiled: CompiledProtocol
+  try {
+    compiled = registry.resolveProtocol(candidateId)
+  } catch {
+    throw createWebuiError({
+      code: WebuiErrorCode.RPC_INVALID_INPUT,
+      message: `不支持的模型协议 "${rawProtocol}"`,
+      httpStatus: WebuiHttpStatus.BAD_REQUEST,
+    })
+  }
+  const foundModelsOp = Object.entries(compiled.getOperations()).find(
+    ([, operation]) => operation.kind === MODELS_OPERATION_KIND,
+  )
+  if (foundModelsOp === undefined) {
+    throw createWebuiError({
+      code: WebuiErrorCode.RPC_INVALID_INPUT,
+      message: `协议 "${candidateId}" 未声明模型列表探测接口 (kind: "models")`,
+      httpStatus: WebuiHttpStatus.BAD_REQUEST,
+    })
+  }
+  return {
+    protocolId: candidateId,
+    compiled,
+    modelsOperationName: foundModelsOp[0],
+    modelsOperation: foundModelsOp[1],
+  }
+}
+
+function buildDiscoveryExtraHeaders(
+  organization: string | undefined,
+  headers: Readonly<Record<string, string>> | undefined,
+): Record<string, string> | undefined {
+  const merged: Record<string, string> = {}
+  if (headers !== undefined) {
+    for (const [name, value] of Object.entries(headers)) {
+      if (name.trim().length > 0) merged[name] = value
+    }
+  }
+  const trimmedOrg = readNonEmptyString(organization)
+  if (trimmedOrg !== undefined) {
+    merged[OPENAI_ORGANIZATION_HEADER] = trimmedOrg
+  }
+  return Object.keys(merged).length > 0 ? merged : undefined
+}
+
+function wrapCompiledProtocolWithOperation(
+  compiled: CompiledProtocol,
+  operationName: string,
+  overrideOperation: ProtocolOperationSpec,
+): CompiledProtocol {
+  const patchedOperations = {
+    ...compiled.getOperations(),
+    [operationName]: overrideOperation,
+  }
+  return {
+    getIdentity: () => compiled.getIdentity(),
+    getLimits: () => compiled.getLimits(),
+    getOperations: () => patchedOperations,
+    decodeModelPage: (opName, wire) => compiled.decodeModelPage(opName, wire),
+  } as CompiledProtocol
+}
+
+interface DiscoveryEndpointTarget {
+  readonly protocolId: string
+  readonly normalizedBaseUrl: string
+  readonly endpoint: string
+  readonly discoveryCompiled: CompiledProtocol
+}
+
+function prepareDiscoveryEndpoint(input: {
+  readonly protocol: string
+  readonly baseUrl: string
+  readonly organization?: string
+  readonly headers?: Readonly<Record<string, string>>
+  readonly customProtocol?: Readonly<Record<string, unknown>>
+}): DiscoveryEndpointTarget {
+  parseHttpBaseUrl(input.baseUrl)
+  const resolved = resolveCompiledProtocolForDiscovery(input.protocol, input.customProtocol)
+  const normalizedBaseUrl = normalizeUserOriginBaseUrl(input.baseUrl, resolved.modelsOperation.path)
+  const extraHeaders = buildDiscoveryExtraHeaders(input.organization, input.headers)
+
+  let effectiveOperation = resolved.modelsOperation
+  let endpoint: string
+  try {
+    if (extraHeaders !== undefined) {
+      effectiveOperation = mergeOperationTransportOverrides(resolved.modelsOperation, {
+        headers: extraHeaders,
+      })
+    }
+    endpoint = resolveTargetUrl(normalizedBaseUrl, effectiveOperation).toString()
+  } catch (error: unknown) {
+    throw createWebuiError({
+      code: WebuiErrorCode.RPC_INVALID_INPUT,
+      message: formatErrorMessage(error),
+      httpStatus: WebuiHttpStatus.BAD_REQUEST,
+    })
+  }
+
+  const discoveryCompiled =
+    extraHeaders !== undefined
+      ? wrapCompiledProtocolWithOperation(
+          resolved.compiled,
+          resolved.modelsOperationName,
+          effectiveOperation,
+        )
+      : resolved.compiled
+
+  return {
+    protocolId: resolved.protocolId,
+    normalizedBaseUrl,
+    endpoint,
+    discoveryCompiled,
+  }
 }
 
 async function fetchDiscoveredModels(
   deps: BuiltinRpcRegistrationDeps,
   input: {
-    readonly protocol: LlmProtocol
+    readonly protocol: string
     readonly baseUrl: string
     readonly apiKey?: string
     readonly organization?: string
+    readonly headers?: Readonly<Record<string, string>>
+    readonly customProtocol?: Readonly<Record<string, unknown>>
   },
   parentSignal: AbortSignal,
   timeoutMs: number,
@@ -1143,53 +1306,40 @@ async function fetchDiscoveredModels(
   readonly endpoint: string
   readonly items: readonly ControlPlaneDiscoveredModelItem[]
 }> {
-  const endpoint = normalizeDiscoverModelsEndpoint(input.protocol, input.baseUrl)
+  const target = prepareDiscoveryEndpoint(input)
   const resolvedKey = resolveMaybeSecretApiKey(deps, input.apiKey)
-  const headers: Record<string, string> = { Accept: 'application/json' }
-  if (input.protocol === 'anthropic') {
-    headers['anthropic-version'] = ANTHROPIC_API_VERSION
-    if (resolvedKey !== undefined) headers['x-api-key'] = resolvedKey
-  } else {
-    if (resolvedKey !== undefined) headers.Authorization = `Bearer ${resolvedKey}`
-    if (input.organization !== undefined && input.organization.trim().length > 0) {
-      headers['OpenAI-Organization'] = input.organization.trim()
-    }
-  }
-
+  const transport = new ProtocolTransport({
+    timeoutMs,
+    maxBodyBytes: DISCOVER_MODELS_MAX_BYTES,
+    canAllowLoopback: true,
+  })
   const signal = AbortSignal.any([parentSignal, AbortSignal.timeout(timeoutMs)])
-  let response: Response
+
   try {
-    response = await fetch(endpoint, { method: 'GET', headers, signal })
+    const discovery = await discoverSourceModels({
+      sourceName: target.protocolId,
+      baseUrl: target.normalizedBaseUrl,
+      apiKey: resolvedKey,
+      protocols: [{ platform: target.protocolId, compiled: target.discoveryCompiled }],
+      transport,
+      signal,
+    })
+    const items = discovery.models
+      .map((model) =>
+        Object.freeze({
+          id: model.id,
+          displayName: readNonEmptyString(model.name) ?? model.id,
+        }),
+      )
+      .sort((left, right) => left.id.localeCompare(right.id))
+    return { endpoint: target.endpoint, items: Object.freeze(items) }
   } catch (error: unknown) {
     throw createWebuiError({
       code: WebuiErrorCode.INTERNAL_ERROR,
-      message: `连接模型服务失败（${endpoint}）：${deps.redactor.redactString(error instanceof Error ? error.message : String(error))}`,
+      message: `连接模型服务失败（${target.endpoint}）：${deps.redactor.redactString(formatErrorMessage(error))}`,
       httpStatus: WebuiHttpStatus.BAD_GATEWAY,
       retryable: true,
     })
-  }
-  if (!response.ok) {
-    throw createWebuiError({
-      code: WebuiErrorCode.INTERNAL_ERROR,
-      message: `拉取模型列表失败（HTTP ${String(response.status)}）`,
-      httpStatus: WebuiHttpStatus.BAD_GATEWAY,
-      retryable: response.status >= HTTP_SERVER_ERROR_MIN_STATUS,
-    })
-  }
-  const text = await readBoundedTextResponse(response, DISCOVER_MODELS_MAX_BYTES)
-  let parsed: unknown
-  try {
-    parsed = JSON.parse(text) as unknown
-  } catch {
-    throw createWebuiError({
-      code: WebuiErrorCode.INTERNAL_ERROR,
-      message: '上游模型接口返回的不是合法 JSON 数据',
-      httpStatus: WebuiHttpStatus.BAD_GATEWAY,
-    })
-  }
-  return {
-    endpoint,
-    items: parseDiscoveredModelsPayload(parsed),
   }
 }
 
@@ -1198,78 +1348,88 @@ function hasConfiguredApiKeyValue(value: unknown): boolean {
   return isMaskedSecretDescriptor(value)
 }
 
+function hasConfiguredApiKeyPool(value: unknown): boolean {
+  if (!Array.isArray(value)) return false
+  return value.some(
+    (entry) =>
+      isPlainRecord(entry) && entry.enabled !== false && hasConfiguredApiKeyValue(entry.key),
+  )
+}
+
 function isLlmProviderPackage(
   canonicalPackageName: string,
   installedByName: ReadonlyMap<string, InstalledPluginRecord>,
 ): boolean {
-  if (canonicalPackageName.startsWith(LLM_PACKAGE_PREFIX)) return true
+  if (
+    canonicalPackageName === PLUGIN_LLM_PACKAGE_NAME ||
+    canonicalPackageName.startsWith(LLM_PACKAGE_PREFIX)
+  ) {
+    return true
+  }
   return installedByName.get(canonicalPackageName)?.manifest.category === PluginCategory.LLM
 }
 
-function sanitizeProviderIdSlug(raw: string): string {
+function sanitizeSourceIdSlug(raw: string): string {
   const cleaned = raw
     .trim()
     .toLowerCase()
-    .replace(PROVIDER_ID_SLUG_SANITIZER, '-')
+    .replace(SOURCE_ID_SLUG_SANITIZER, '-')
     .replace(/^[^a-z0-9]+/, '')
     .replace(/[-._]+$/, '')
-    .slice(0, PROVIDER_ID_MAX_LENGTH)
-  return PROVIDER_ID_PATTERN.test(cleaned) ? cleaned : ''
+    .slice(0, SOURCE_ID_MAX_LENGTH)
+  return SOURCE_ID_PATTERN.test(cleaned) ? cleaned : ''
 }
 
-function deriveQuickSetupProviderId(
-  protocol: LlmProtocol,
+function deriveQuickSetupSourceId(
+  protocolId: string,
   parsedUrl: URL,
-  explicitProviderId: string | undefined,
+  explicitSourceId: string | undefined,
 ): string {
-  if (explicitProviderId !== undefined && explicitProviderId.trim().length > 0) {
-    const slug = sanitizeProviderIdSlug(explicitProviderId)
+  if (explicitSourceId !== undefined && explicitSourceId.trim().length > 0) {
+    const slug = sanitizeSourceIdSlug(explicitSourceId)
     if (slug.length === 0) {
       throw createWebuiError({
         code: WebuiErrorCode.RPC_INVALID_INPUT,
-        message: `providerId "${explicitProviderId}" 格式无效，仅支持小写字母、数字及 ._-`,
+        message: `sourceId "${explicitSourceId}" 格式无效，仅支持小写字母、数字及 ._-`,
         httpStatus: WebuiHttpStatus.BAD_REQUEST,
       })
     }
     return slug
   }
-  if (protocol === 'anthropic') return ANTHROPIC_PROVIDER_ID
   const hostname = parsedUrl.hostname.toLowerCase()
-  if (hostname === OFFICIAL_OPENAI_HOST) return OPENAI_PROVIDER_ID
+  const knownHostSourceId = DEFAULT_SOURCE_ID_BY_HOST[hostname]
+  if (knownHostSourceId !== undefined) return knownHostSourceId
   if (LOOPBACK_HOSTNAMES.has(hostname) && parsedUrl.port === OLLAMA_DEFAULT_PORT) {
-    return OLLAMA_PROVIDER_ID
+    return OLLAMA_SOURCE_ID
   }
-  const strippedHost = hostname.replace(/^(?:api|www)\./, '')
+  const protocolSourceId = DEFAULT_SOURCE_ID_BY_PROTOCOL[protocolId]
+  if (protocolSourceId !== undefined) return protocolSourceId
+  const strippedHost = hostname.replace(HOST_PREFIX_STRIP_PATTERN, '')
   const primaryLabel = strippedHost.split('.')[0] ?? ''
-  return sanitizeProviderIdSlug(primaryLabel) || DEFAULT_PROVIDER_SLUG
+  return sanitizeSourceIdSlug(primaryLabel) || DEFAULT_SOURCE_SLUG
 }
 
 function resolveQuickSetupDisplayName(
-  protocol: LlmProtocol,
-  providerId: string,
+  sourceId: string,
   explicitDisplayName: string | undefined,
 ): string {
-  const trimmed = explicitDisplayName?.trim()
-  if (trimmed !== undefined && trimmed.length > 0) return trimmed
-  if (protocol === 'anthropic' && providerId === ANTHROPIC_PROVIDER_ID) {
-    return DEFAULT_ANTHROPIC_DISPLAY_NAME
-  }
-  if (providerId === OPENAI_PROVIDER_ID) return DEFAULT_OPENAI_DISPLAY_NAME
-  return providerId
+  return (
+    readNonEmptyString(explicitDisplayName) ??
+    DEFAULT_DISPLAY_NAME_BY_SOURCE_ID[sourceId] ??
+    sourceId
+  )
 }
 
-function getDefaultQuickSetupModel(protocol: LlmProtocol): string {
-  return protocol === 'anthropic'
-    ? DEFAULT_ANTHROPIC_QUICK_SETUP_MODEL
-    : DEFAULT_OPENAI_QUICK_SETUP_MODEL
+function getDefaultQuickSetupModel(protocolId: string): string {
+  return DEFAULT_QUICK_SETUP_MODEL_BY_PROTOCOL[protocolId] ?? DEFAULT_QUICK_SETUP_MODEL
 }
 
 function normalizeQuickSetupModelList(
-  providerId: string,
+  sourceId: string,
   explicitModels: readonly string[] | undefined,
   explicitModelId: string | undefined,
 ): string[] {
-  const prefix = `${providerId}/`
+  const prefix = `${sourceId}/`
   const rawCandidates = [
     ...(explicitModels ?? []),
     ...(explicitModelId !== undefined ? [explicitModelId] : []),
@@ -1288,28 +1448,26 @@ function normalizeQuickSetupModelList(
 
 async function resolveQuickSetupModels(
   deps: BuiltinRpcRegistrationDeps,
-  input: {
-    readonly protocol: LlmProtocol
-    readonly baseUrl: string
-    readonly modelId?: string
-    readonly models?: readonly string[]
-  },
-  providerId: string,
+  protocolId: string,
+  baseUrl: string,
+  explicitModels: readonly string[] | undefined,
+  explicitModelId: string | undefined,
+  sourceId: string,
   discoveryApiKey: string | undefined,
   parentSignal: AbortSignal,
 ): Promise<readonly [string, ...string[]]> {
-  const explicit = normalizeQuickSetupModelList(providerId, input.models, input.modelId)
+  const explicit = normalizeQuickSetupModelList(sourceId, explicitModels, explicitModelId)
   if (explicit.length > 0) return explicit as [string, ...string[]]
 
   try {
     const discovered = await fetchDiscoveredModels(
       deps,
-      { protocol: input.protocol, baseUrl: input.baseUrl, apiKey: discoveryApiKey },
+      { protocol: protocolId, baseUrl, apiKey: discoveryApiKey },
       parentSignal,
       QUICK_SETUP_DISCOVER_TIMEOUT_MS,
     )
     const discoveredIds = normalizeQuickSetupModelList(
-      providerId,
+      sourceId,
       discovered.items.slice(0, QUICK_SETUP_MAX_DISCOVERED_MODELS).map((item) => item.id),
       undefined,
     )
@@ -1318,30 +1476,29 @@ async function resolveQuickSetupModels(
     // Fall back to a well-known default model so gateways disabling GET /models still succeed.
   }
 
-  return [getDefaultQuickSetupModel(input.protocol)]
+  return [getDefaultQuickSetupModel(protocolId)]
 }
 
 async function resolveQuickSetupApiKeyRef(
   deps: BuiltinRpcRegistrationDeps,
-  protocol: LlmProtocol,
+  protocolId: string,
   rawApiKey: string | undefined,
-  providerId: string,
+  sourceId: string,
   existingConfig: Readonly<Record<string, unknown>> | undefined,
 ): Promise<{
   readonly apiKeyRef?: string
   readonly secretKey?: string
   readonly discoveryApiKey?: string
 }> {
-  const trimmedApiKey = rawApiKey?.trim() ?? ''
-  if (trimmedApiKey.length > 0) {
-    const isSecretRef = SECRET_REF_PATTERN.test(trimmedApiKey)
-    if (isSecretRef || ENV_REF_PATTERN.test(trimmedApiKey)) {
+  const trimmedApiKey = readNonEmptyString(rawApiKey)
+  if (trimmedApiKey !== undefined) {
+    if (isCredentialReference(trimmedApiKey)) {
       return {
         apiKeyRef: trimmedApiKey,
-        ...(isSecretRef ? { discoveryApiKey: trimmedApiKey } : {}),
+        discoveryApiKey: trimmedApiKey,
       }
     }
-    const secretKey = `llm_${providerId.replace(SECRET_KEY_SANITIZER, '_')}_api_key`
+    const secretKey = `llm_${sourceId.replace(SECRET_KEY_SANITIZER, '_')}_api_key`
     await deps.ctx.config.setSecret(secretKey, trimmedApiKey)
     deps.redactor.register(trimmedApiKey)
     return {
@@ -1351,20 +1508,22 @@ async function resolveQuickSetupApiKeyRef(
     }
   }
 
-  const existingApiKey =
-    typeof existingConfig?.apiKey === 'string' && existingConfig.apiKey.trim().length > 0
-      ? existingConfig.apiKey.trim()
-      : undefined
-  if (protocol === 'anthropic' && existingApiKey === undefined) {
+  const existingApiKey = readNonEmptyString(existingConfig?.apiKey)
+  const hasExistingPoolKey = hasConfiguredApiKeyPool(existingConfig?.apiKeys)
+  if (
+    PROTOCOLS_REQUIRING_API_KEY.has(protocolId) &&
+    existingApiKey === undefined &&
+    !hasExistingPoolKey
+  ) {
     throw createWebuiError({
       code: WebuiErrorCode.RPC_INVALID_INPUT,
-      message: 'Anthropic 提供方需要填写 API Key（或先在密钥库中配置）',
+      message: `协议 "${protocolId}" 需要填写 API Key（或先在密钥库中配置）`,
       httpStatus: WebuiHttpStatus.BAD_REQUEST,
     })
   }
   return {
     discoveryApiKey:
-      existingApiKey !== undefined && SECRET_REF_PATTERN.test(existingApiKey)
+      existingApiKey !== undefined && isCredentialReference(existingApiKey)
         ? existingApiKey
         : undefined,
   }
@@ -1377,13 +1536,14 @@ function findExistingQuickSetupEntry(
     readonly config?: unknown
   }[],
   packageName: string,
-  providerId: string,
+  sourceId: string,
   preferredEntryId: string,
 ): { readonly id: string; readonly config?: Readonly<Record<string, unknown>> } | undefined {
   const matched = entries.find(
     (entry) =>
       entry.plugin === packageName &&
-      ((isPlainRecord(entry.config) && entry.config.providerId === providerId) ||
+      ((isPlainRecord(entry.config) &&
+        (entry.config.sourceId === sourceId || entry.config.providerId === sourceId)) ||
         entry.id === preferredEntryId),
   )
   if (matched === undefined) return undefined
@@ -1393,31 +1553,30 @@ function findExistingQuickSetupEntry(
   }
 }
 
-function buildQuickSetupProviderConfig(options: {
+function buildQuickSetupSourceConfig(options: {
   readonly existingConfig?: Readonly<Record<string, unknown>>
-  readonly protocol: LlmProtocol
-  readonly parsedUrl: URL
+  readonly protocolId: string
   readonly normalizedBaseUrl: string
-  readonly providerId: string
+  readonly sourceId: string
   readonly displayName: string
   readonly modelNames: readonly string[]
   readonly apiKeyRef?: string
-  readonly wireApi?: 'responses' | 'chat_completions'
+  readonly wireOverrides?: Readonly<Record<string, unknown>>
 }): Record<string, unknown> {
-  const defaultWireApi =
-    options.parsedUrl.hostname.toLowerCase() === OFFICIAL_OPENAI_HOST
-      ? 'responses'
-      : 'chat_completions'
   return {
     ...(options.existingConfig ?? {}),
-    providerId: options.providerId,
+    sourceId: options.sourceId,
     displayName: options.displayName,
     baseUrl: options.normalizedBaseUrl,
-    models: [...options.modelNames],
     ...(options.apiKeyRef !== undefined ? { apiKey: options.apiKeyRef } : {}),
-    ...(options.protocol === 'openai-compatible'
-      ? { wireApi: options.wireApi ?? defaultWireApi }
-      : {}),
+    protocols: [
+      {
+        protocolId: options.protocolId,
+        enabled: true,
+        ...(options.wireOverrides !== undefined ? { wireOverrides: options.wireOverrides } : {}),
+      },
+    ],
+    models: [...options.modelNames],
   }
 }
 
@@ -1427,8 +1586,8 @@ async function upsertQuickSetupProviderEntry(
     readonly existingEntryId?: string
     readonly preferredEntryId: string
     readonly packageName: string
-    readonly providerId: string
-    readonly providerConfig: Readonly<Record<string, unknown>>
+    readonly sourceId: string
+    readonly sourceConfig: Readonly<Record<string, unknown>>
     readonly actor: string
   },
 ): Promise<{ readonly entryId: string; readonly rev: number }> {
@@ -1439,8 +1598,8 @@ async function upsertQuickSetupProviderEntry(
       expectedRev: latestSnapshot.rev,
       entryId: options.existingEntryId,
       actor: options.actor,
-      summary: `Quick-setup update LLM provider "${options.providerId}"`,
-      patch: { enabled: true, config: options.providerConfig },
+      summary: `Quick-setup update LLM source "${options.sourceId}"`,
+      patch: { enabled: true, config: options.sourceConfig },
     })
     return { entryId: options.existingEntryId, rev: updateResult.rev }
   }
@@ -1451,12 +1610,12 @@ async function upsertQuickSetupProviderEntry(
   const createResult = await createEntry({
     expectedRev: latestSnapshot.rev,
     actor: options.actor,
-    summary: `Quick-setup create LLM provider "${options.providerId}"`,
+    summary: `Quick-setup create LLM source "${options.sourceId}"`,
     entry: {
       id: entryId,
       plugin: options.packageName,
       enabled: true,
-      config: options.providerConfig,
+      config: options.sourceConfig,
     },
   })
   return { entryId, rev: createResult.rev }
@@ -1522,58 +1681,66 @@ async function executeLlmQuickSetup(
   input: LlmQuickSetupInput,
   rpcCtx: RpcRequestContext,
 ): Promise<LlmQuickSetupOutput> {
+  const resolvedProtocol = resolveCompiledProtocolForDiscovery(input.protocol)
   const parsedUrl = parseHttpBaseUrl(input.baseUrl)
-  const normalizedBaseUrl = input.baseUrl.trim().replace(/\/+$/, '')
-  const providerId = deriveQuickSetupProviderId(input.protocol, parsedUrl, input.providerId)
-  const packageName =
-    input.protocol === 'anthropic' ? LLM_ANTHROPIC_PACKAGE_NAME : LLM_OPENAI_PACKAGE_NAME
-  const displayName = resolveQuickSetupDisplayName(input.protocol, providerId, input.displayName)
-  const preferredEntryId = `${LLM_ENTRY_ID_PREFIX}${providerId}`
+  const normalizedBaseUrl = normalizeUserOriginBaseUrl(
+    input.baseUrl,
+    resolvedProtocol.modelsOperation.path,
+  )
+  const sourceId = deriveQuickSetupSourceId(
+    resolvedProtocol.protocolId,
+    parsedUrl,
+    input.sourceId ?? input.providerId,
+  )
+  const displayName = resolveQuickSetupDisplayName(sourceId, input.displayName)
+  const preferredEntryId = `${LLM_ENTRY_ID_PREFIX}${sourceId}`
 
   const existingEntry = findExistingQuickSetupEntry(
     deps.ctx.config.getSnapshot().data.entries,
-    packageName,
-    providerId,
+    PLUGIN_LLM_PACKAGE_NAME,
+    sourceId,
     preferredEntryId,
   )
   const { apiKeyRef, secretKey, discoveryApiKey } = await resolveQuickSetupApiKeyRef(
     deps,
-    input.protocol,
+    resolvedProtocol.protocolId,
     input.apiKey,
-    providerId,
+    sourceId,
     existingEntry?.config,
   )
   const modelNames = await resolveQuickSetupModels(
     deps,
-    input,
-    providerId,
+    resolvedProtocol.protocolId,
+    normalizedBaseUrl,
+    input.models,
+    input.modelId,
+    sourceId,
     discoveryApiKey,
     rpcCtx.signal,
   )
-  const providerConfig = buildQuickSetupProviderConfig({
+  const sourceConfig = buildQuickSetupSourceConfig({
     existingConfig: existingEntry?.config,
-    protocol: input.protocol,
-    parsedUrl,
+    protocolId: resolvedProtocol.protocolId,
     normalizedBaseUrl,
-    providerId,
+    sourceId,
     displayName,
     modelNames,
     apiKeyRef,
-    wireApi: input.wireApi,
+    wireOverrides: input.wireOverrides,
   })
 
   const actor = formatWebuiActor(rpcCtx.principal.username)
   const upserted = await upsertQuickSetupProviderEntry(deps, {
     existingEntryId: existingEntry?.id,
     preferredEntryId,
-    packageName,
-    providerId,
-    providerConfig,
+    packageName: PLUGIN_LLM_PACKAGE_NAME,
+    sourceId,
+    sourceConfig,
     actor,
   })
 
   const shouldSetAsDefault = input.setAsDefault !== false
-  const fullModelId = `${providerId}/${modelNames[0]}`
+  const fullModelId = `${sourceId}/${modelNames[0]}`
   const rev = shouldSetAsDefault
     ? await applyQuickSetupDefaultModel(deps, fullModelId, actor)
     : upserted.rev
@@ -1582,7 +1749,7 @@ async function executeLlmQuickSetup(
   const availableModels =
     liveModels.length > 0
       ? liveModels.map((model) => model.id)
-      : modelNames.map((modelName) => `${providerId}/${modelName}`)
+      : modelNames.map((modelName) => `${sourceId}/${modelName}`)
   const effectiveDefaultModel = shouldSetAsDefault
     ? fullModelId
     : deps.ctx.config.getSnapshot().data.agent.defaultModel
@@ -1590,8 +1757,9 @@ async function executeLlmQuickSetup(
   return {
     rev,
     entryId: upserted.entryId,
-    packageName,
-    providerId,
+    packageName: PLUGIN_LLM_PACKAGE_NAME,
+    sourceId,
+    providerId: sourceId,
     ...(secretKey !== undefined ? { secretKey } : {}),
     defaultModel: effectiveDefaultModel,
     availableModels,
@@ -1608,22 +1776,21 @@ function collectConfiguredLlmProviders(
     const canonicalName = canonicalizeEntryPluginName(entry.plugin, installedByName)
     if (!isLlmProviderPackage(canonicalName, installedByName)) continue
     const entryConfig = isPlainRecord(entry.config) ? entry.config : {}
-    const providerId =
-      typeof entryConfig.providerId === 'string' && entryConfig.providerId.trim().length > 0
-        ? entryConfig.providerId.trim()
-        : entry.id
-    const displayName =
-      typeof entryConfig.displayName === 'string' && entryConfig.displayName.trim().length > 0
-        ? entryConfig.displayName.trim()
-        : providerId
+    const sourceId =
+      readNonEmptyString(entryConfig.sourceId) ??
+      readNonEmptyString(entryConfig.providerId) ??
+      entry.id
+    const displayName = readNonEmptyString(entryConfig.displayName) ?? sourceId
     configuredProviders.push({
       entryId: entry.id,
       packageName: canonicalName,
-      providerId,
+      providerId: sourceId,
       displayName,
       enabled: entry.enabled,
       status: resolveEntryFiberStatus(entry.enabled, runtimeById.get(entry.id)),
-      hasApiKey: hasConfiguredApiKeyValue(entryConfig.apiKey),
+      hasApiKey:
+        hasConfiguredApiKeyValue(entryConfig.apiKey) ||
+        hasConfiguredApiKeyPool(entryConfig.apiKeys),
     })
   }
   return configuredProviders
@@ -2067,20 +2234,25 @@ function registerLlmAndAgentIntrospectionRpcs(
             model.providerId ?? (slashIdx > 0 ? model.id.slice(0, slashIdx) : FALLBACK_PROVIDER_ID)
           if (input.providerId !== undefined && providerId !== input.providerId) continue
           const modelName = slashIdx > 0 ? model.id.slice(slashIdx + 1) : model.id
+          const contextWindow = model.capabilities?.contextWindow ?? model.contextWindow
+          const maxOutputTokens = model.capabilities?.maxOutputTokens ?? model.maxOutputTokens
+          const supportsTools = model.capabilities?.supportsTools ?? model.supportsTools
+          const supportsVision = model.capabilities?.supportsVision ?? model.supportsVision
+          const supportsReasoning =
+            model.capabilities?.supportsThinking ??
+            model.capabilities?.supportsReasoning ??
+            model.supportsThinking ??
+            model.supportsReasoning
           items.push({
             id: model.id,
             providerId,
             modelName,
             displayName: model.displayName ?? model.name ?? model.id,
-            ...(model.contextWindow !== undefined ? { contextWindow: model.contextWindow } : {}),
-            ...(model.maxOutputTokens !== undefined
-              ? { maxOutputTokens: model.maxOutputTokens }
-              : {}),
-            ...(model.supportsTools !== undefined ? { supportsTools: model.supportsTools } : {}),
-            ...(model.supportsVision !== undefined ? { supportsVision: model.supportsVision } : {}),
-            ...(model.supportsReasoning !== undefined
-              ? { supportsReasoning: model.supportsReasoning }
-              : {}),
+            ...(contextWindow !== undefined ? { contextWindow } : {}),
+            ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
+            ...(supportsTools !== undefined ? { supportsTools } : {}),
+            ...(supportsVision !== undefined ? { supportsVision } : {}),
+            ...(supportsReasoning !== undefined ? { supportsReasoning } : {}),
           })
         }
         return { defaultModel, items }
@@ -2089,7 +2261,7 @@ function registerLlmAndAgentIntrospectionRpcs(
     deps.registerRpc({
       namespace: 'llm',
       method: 'discoverModels',
-      summary: 'Probe an OpenAI-compatible or Anthropic endpoint to discover available model IDs',
+      summary: 'Probe an EAPI v5 protocol endpoint to discover available model IDs',
       access: RpcAccessLevel.OWNER,
       input: LlmDiscoverModelsInputSchema,
       output: LlmDiscoverModelsOutputSchema,
@@ -2110,7 +2282,7 @@ function registerLlmAndAgentIntrospectionRpcs(
       namespace: 'llm',
       method: 'quickSetup',
       summary:
-        'Configure an OpenAI-compatible or Anthropic LLM provider entry, store API key in Secret Vault, and optionally set the default Agent model',
+        'Configure an @elysia-ai/plugin-llm model source entry, store API key in Secret Vault, and optionally set the default Agent model',
       access: RpcAccessLevel.OWNER,
       input: LlmQuickSetupInputSchema,
       output: LlmQuickSetupOutputSchema,

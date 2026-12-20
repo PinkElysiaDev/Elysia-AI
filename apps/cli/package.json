@@ -34,6 +34,7 @@
     "@elysia-ai/plugin-agent": "file:../../plugins/plugin-agent",
     "@elysia-ai/plugin-bot-agent": "file:../../plugins/plugin-bot-agent",
     "@elysia-ai/plugin-database": "file:../../plugins/plugin-database",
+    "@elysia-ai/plugin-llm": "file:../../plugins/plugin-llm",
     "@elysia-ai/plugin-runtime": "file:../../plugins/plugin-runtime",
     "@elysia-ai/plugin-webui": "file:../../plugins/plugin-webui",
     "@elysia-ai/protocol": "file:../../packages/protocol",

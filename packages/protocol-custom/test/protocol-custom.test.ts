@@ -25,9 +25,11 @@ import {
   compileSimpleCustomProtocolSpec,
   mergeOperationTransportOverrides,
   normalizeProtocolIdentifier,
+  normalizeUserOriginBaseUrl,
   ProtocolRegistrationError,
   ProtocolRegistry,
   previewWireRequest,
+  registerInlineCustomProtocol,
   type SimpleCustomProtocolSpec,
   serializeSimpleCustomProtocolSpec,
   validateAndVerifyCustomPackage,
@@ -619,5 +621,39 @@ describe('previewWireRequest', () => {
     expect(queryAuthPreview.resolvedUrl).toBe(
       'https://q.example/api/v2/infer?api_key=%5BREDACTED%5D',
     )
+  })
+
+  it('deduplicates redundant /v1 and /v1beta suffixes in normalizeUserOriginBaseUrl while preserving trailing-slash verbatim mode', () => {
+    expect(normalizeUserOriginBaseUrl('https://api.openai.com/v1', '/v1/chat/completions')).toBe(
+      'https://api.openai.com',
+    )
+    expect(normalizeUserOriginBaseUrl('https://openrouter.ai/api/v1', '/v1/models')).toBe(
+      'https://openrouter.ai/api',
+    )
+    expect(
+      normalizeUserOriginBaseUrl(
+        'https://generativelanguage.googleapis.com/v1beta',
+        '/v1beta/models',
+      ),
+    ).toBe('https://generativelanguage.googleapis.com')
+    expect(
+      normalizeUserOriginBaseUrl('https://custom.example/proxy/v1/', '/v1/chat/completions'),
+    ).toBe('https://custom.example/proxy/v1/')
+    expect(normalizeUserOriginBaseUrl('not a url', '/v1/models')).toBe('not a url')
+
+    const registry = new ProtocolRegistry()
+    const simpleWithoutId = {
+      ...CUSTOM_SIMPLE_SPEC,
+      id: '',
+    } as unknown as Record<string, unknown>
+    const registeredSimple = registerInlineCustomProtocol(registry, simpleWithoutId, 'fallback-id')
+    expect(registeredSimple.id).toBe('custom:fallback-id')
+
+    const rawPkg = JSON.parse(serializeSimpleCustomProtocolSpec(CUSTOM_SIMPLE_SPEC)) as Record<
+      string,
+      unknown
+    >
+    const registeredRaw = registerInlineCustomProtocol(registry, rawPkg, 'ignored-id')
+    expect(registeredRaw.id).toBe('custom:acme-infer-v2')
   })
 })

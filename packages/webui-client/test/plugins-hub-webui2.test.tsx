@@ -19,7 +19,7 @@ import { useStudioStore } from '../src/lib/store.ts'
 import { AgentWorkspacePage as ChatPage } from '../src/pages/AgentWorkspacePage.tsx'
 
 const PLUGIN_WEBUI = '@elysia-ai/plugin-webui'
-const PLUGIN_LLM_OPENAI = '@elysia-ai/plugin-llm-openai'
+const PLUGIN_LLM = '@elysia-ai/plugin-llm'
 const PLUGIN_RUNTIME = '@elysia-ai/plugin-runtime'
 const COMMUNITY_WEATHER_PLUGIN = 'elysia-ai-plugin-weather'
 const MOCK_NPM_REGISTRY = 'https://registry.npmmirror.com'
@@ -68,14 +68,14 @@ const WEBUI_MANIFEST: ControlPlanePluginManifest = {
   ui: { mode: 'schema', sandbox: 'inline-esm' },
 }
 
-const OPENAI_MANIFEST: ControlPlanePluginManifest = {
+const LLM_MANIFEST: ControlPlanePluginManifest = {
   manifestVersion: 1,
-  name: PLUGIN_LLM_OPENAI,
+  name: PLUGIN_LLM,
   version: '0.1.0',
   kind: 'provider',
   category: 'llm',
-  displayName: 'OpenAI 兼容大模型',
-  description: '支持 OpenAI / DeepSeek / Ollama',
+  displayName: '大模型协议接入',
+  description: '支持 Chat Completions / Responses / Anthropic / Gemini / 自定义协议',
   bootStage: 'business',
   protected: false,
   reusable: true,
@@ -124,13 +124,13 @@ const CATALOG_ITEMS: readonly ControlPlaneInstalledPluginSummary[] = [
     ],
   },
   {
-    packageName: PLUGIN_LLM_OPENAI,
+    packageName: PLUGIN_LLM,
     version: '0.1.0',
-    description: OPENAI_MANIFEST.description,
+    description: LLM_MANIFEST.description,
     isInstalled: true,
     isOfficial: true,
     isProtected: false,
-    manifest: OPENAI_MANIFEST,
+    manifest: LLM_MANIFEST,
     entries: [],
   },
 ]
@@ -317,7 +317,7 @@ describe('WebUI 2.0 Plugins Hub, Self-Configuring WebUI, Market, Dynamic Nav, an
 
     fireEvent.click(screen.getByRole('button', { name: '前往插件中心手动配置' }))
     const hubPage = await screen.findByTestId('plugins-hub-page')
-    expect(await within(hubPage).findByText('OpenAI 兼容大模型')).toBeTruthy()
+    expect(await within(hubPage).findByText('大模型协议接入')).toBeTruthy()
     expect(within(hubPage).queryByText('WebUI 控制平面')).toBeNull()
 
     fireEvent.click(within(hubPage).getByRole('tab', { name: /系统底座/ }))

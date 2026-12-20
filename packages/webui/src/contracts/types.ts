@@ -1108,16 +1108,38 @@ export interface AgentOnboardingStatusOutput {
   readonly configuredProviders: readonly ControlPlaneConfiguredLlmProviderItem[]
 }
 
+/** Canonical LLM wire protocol identifiers accepted by the control plane. */
+export const ControlPlaneLlmProtocolId = {
+  OPENAI_CHAT_COMPLETIONS: 'openai-chat-completions',
+  OPENAI_RESPONSES: 'openai-responses',
+  ANTHROPIC_MESSAGES: 'anthropic-messages',
+  GOOGLE_GENERATE_CONTENT: 'google-generate-content',
+  CUSTOM: 'custom',
+} as const
+
+/** Union of canonical LLM wire protocol identifiers supported by `@elysia-ai/plugin-llm`. */
+export type ControlPlaneLlmProtocolId =
+  (typeof ControlPlaneLlmProtocolId)[keyof typeof ControlPlaneLlmProtocolId]
+
+/** Input protocol identifier accepting canonical IDs, legacy aliases, or `custom:<id>`. */
+export type ControlPlaneLlmProtocolInput =
+  | ControlPlaneLlmProtocolId
+  | 'openai-compatible'
+  | 'anthropic'
+  | (string & {})
+
 /** Input payload for `llm/quickSetup`. */
 export interface LlmQuickSetupInput {
-  readonly protocol: 'openai-compatible' | 'anthropic'
+  readonly protocol: ControlPlaneLlmProtocolInput
   readonly baseUrl: string
   readonly apiKey?: string
   readonly modelId?: string
   readonly models?: readonly string[]
+  readonly sourceId?: string
+  /** Optional legacy alias for `sourceId`. */
   readonly providerId?: string
   readonly displayName?: string
-  readonly wireApi?: 'responses' | 'chat_completions'
+  readonly wireOverrides?: Readonly<Record<string, unknown>>
   readonly setAsDefault?: boolean
 }
 
@@ -1126,6 +1148,7 @@ export interface LlmQuickSetupOutput {
   readonly rev: number
   readonly entryId: string
   readonly packageName: string
+  readonly sourceId: string
   readonly providerId: string
   readonly secretKey?: string
   readonly defaultModel: string

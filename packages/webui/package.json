@@ -33,6 +33,8 @@
   },
   "dependencies": {
     "@elysia-ai/kernel": "file:../kernel",
+    "@elysia-ai/maheshvara": "file:../maheshvara",
+    "@elysia-ai/protocol-custom": "file:../protocol-custom",
     "@hono/node-server": "^1.19.19",
     "hono": "^4.13.24",
     "ws": "^8.23.1",

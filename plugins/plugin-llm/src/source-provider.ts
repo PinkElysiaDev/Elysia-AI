@@ -36,6 +36,7 @@ import {
 } from '@elysia-ai/maheshvara'
 import {
   mergeOperationTransportOverrides,
+  normalizeUserOriginBaseUrl,
   type ProtocolRegistry,
   type WireOverrideSpec,
 } from '@elysia-ai/protocol-custom'
@@ -633,7 +634,7 @@ export class LlmSourceProvider implements LlmProvider {
     target: BridgeTargetContext,
   ): AsyncIterable<LlmStreamChunk> {
     const response = await this.transport.sendJsonRequest({
-      baseUrl: candidate.baseUrl,
+      baseUrl: normalizeUserOriginBaseUrl(candidate.baseUrl, operation.path),
       credential: candidate.credential,
       operation,
       body: prepared.wireBodyJson,
@@ -664,7 +665,7 @@ export class LlmSourceProvider implements LlmProvider {
     target: BridgeTargetContext,
   ): AsyncIterable<LlmStreamChunk> {
     const streamResponse = await this.transport.openStreamRequest({
-      baseUrl: candidate.baseUrl,
+      baseUrl: normalizeUserOriginBaseUrl(candidate.baseUrl, operation.path),
       credential: candidate.credential,
       operation,
       body: prepared.wireBodyJson,

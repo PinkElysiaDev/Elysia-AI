@@ -109,6 +109,9 @@ importers:
       '@elysia-ai/plugin-database':
         specifier: file:../../plugins/plugin-database
         version: link:../../plugins/plugin-database
+      '@elysia-ai/plugin-llm':
+        specifier: file:../../plugins/plugin-llm
+        version: link:../../plugins/plugin-llm
       '@elysia-ai/plugin-runtime':
         specifier: file:../../plugins/plugin-runtime
         version: link:../../plugins/plugin-runtime
@@ -297,6 +300,12 @@ importers:
       '@elysia-ai/kernel':
         specifier: file:../kernel
         version: link:../kernel
+      '@elysia-ai/maheshvara':
+        specifier: file:../maheshvara
+        version: link:../maheshvara
+      '@elysia-ai/protocol-custom':
+        specifier: file:../protocol-custom
+        version: link:../protocol-custom
       '@hono/node-server':
         specifier: ^1.19.19
         version: 1.19.19(hono@4.13.24)

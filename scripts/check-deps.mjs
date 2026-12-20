@@ -96,6 +96,7 @@ const PLUGIN_RUNTIME_PACKAGE = '@elysia-ai/plugin-runtime'
 const PLUGIN_AGENT_PACKAGE = '@elysia-ai/plugin-agent'
 const PLUGIN_BOT_AGENT_PACKAGE = '@elysia-ai/plugin-bot-agent'
 const PLUGIN_WEBUI_PACKAGE = '@elysia-ai/plugin-webui'
+const CLI_PACKAGE = '@elysia-ai/cli'
 const STARTER_PACKAGE = '@elysia-ai/starter'
 const ADAPTER_BILILIVE_PACKAGE = '@elysia-ai/plugin-adapter-bililive'
 const PLUGIN_JUKEBOX_PACKAGE = '@elysia-ai/plugin-jukebox'
@@ -1065,7 +1066,8 @@ function isLayerDirectionAllowed(sourcePkg, targetPkg) {
   return (
     CORE_SYSTEM_PLUGIN_WRAPPERS.get(sourcePkg.name) === targetPkg.name ||
     (sourcePkg.name === WEBUI_PACKAGE && targetPkg.name === WEBUI_CLIENT_PACKAGE) ||
-    sourcePkg.name === STARTER_PACKAGE
+    sourcePkg.name === STARTER_PACKAGE ||
+    (sourcePkg.name === CLI_PACKAGE && targetPkg.containerDir === PLUGINS_DIR)
   )
 }
 

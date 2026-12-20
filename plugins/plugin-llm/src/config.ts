@@ -7,7 +7,7 @@ import {
   BUILTIN_PROTOCOL_IDS,
   normalizeProtocolIdentifier,
   ProtocolRegistry,
-  type SimpleCustomProtocolSpec,
+  registerInlineCustomProtocol,
   type WireOverrideSpec,
 } from '@elysia-ai/protocol-custom'
 import { z } from 'zod'
@@ -366,18 +366,9 @@ export const LlmSourceConfigSchema = z
 /** Validated configuration object for `@elysia-ai/plugin-llm`. */
 export type LlmSourceConfig = z.infer<typeof LlmSourceConfigSchema>
 
-function isRawProtocolPackageObject(entry: Readonly<Record<string, unknown>>): boolean {
-  return (
-    typeof entry.spec === 'object' &&
-    entry.spec !== null &&
-    typeof entry.mapping === 'object' &&
-    entry.mapping !== null
-  )
-}
-
 /**
  * Instantiate a {@link ProtocolRegistry} preloaded with all configured inline
- * raw EAPI v5 packages and {@link SimpleCustomProtocolSpec} entries.
+ * raw EAPI v5 packages and `SimpleCustomProtocolSpec` entries.
  */
 export function createProtocolRegistry(
   customProtocols?: Readonly<Record<string, Readonly<Record<string, unknown>>>>,
@@ -385,18 +376,7 @@ export function createProtocolRegistry(
   const registry = new ProtocolRegistry()
   if (!customProtocols) return registry
   for (const [entryKey, rawEntry] of Object.entries(customProtocols)) {
-    if (isRawProtocolPackageObject(rawEntry)) {
-      registry.registerCustomPackageRaw(JSON.stringify(rawEntry))
-      continue
-    }
-    const candidateSpec: SimpleCustomProtocolSpec = {
-      ...(rawEntry as unknown as SimpleCustomProtocolSpec),
-      id:
-        typeof rawEntry.id === 'string' && rawEntry.id.trim().length > 0
-          ? rawEntry.id.trim()
-          : entryKey,
-    }
-    registry.registerSimpleCustomSpec(candidateSpec)
+    registerInlineCustomProtocol(registry, rawEntry, entryKey)
   }
   return registry
 }
