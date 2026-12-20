@@ -538,9 +538,9 @@ export function bindAuthoritativeControlPlaneEvents(
 }
 ```
 
-### 4.3 内置核心 RPC 命名空间一览表（14 个命名空间，共 68 个内置方法）
+### 4.3 内置核心 RPC 命名空间一览表（14 个命名空间，共 69 个内置方法）
 
-以下为 `@elysia-ai/webui` 在 `packages/webui/src/routes/*.ts` 中注册的全部 **68 个内置 RPC 方法**（均收录于 `BuiltinRpcContractMap`；早期冗余别名 `system/manifest`、`diagnostics/fibers`、`agent/getEvents`、`explorer/sessions` 已收敛移除，能力清单统一走 `GET /api/manifest`，且 SPA History 路由回退对 `/plugin/%40elysia-ai%2F...` 等含点号包名路径做精确静态扩展名识别，确保深链刷新直出 `index.html`）：
+以下为 `@elysia-ai/webui` 在 `packages/webui/src/routes/*.ts` 中注册的全部 **69 个内置 RPC 方法**（均收录于 `BuiltinRpcContractMap`；早期冗余别名 `system/manifest`、`diagnostics/fibers`、`agent/getEvents`、`explorer/sessions` 已收敛移除，能力清单统一走 `GET /api/manifest`，且 SPA History 路由回退对 `/plugin/%40elysia-ai%2F...` 等含点号包名路径做精确静态扩展名识别，确保深链刷新直出 `index.html`）：
 
 | 命名空间 | 方法（数量） | 访问级别 | 依赖底层服务 | 核心职责 |
 |---|---|---|---|---|
@@ -549,7 +549,7 @@ export function bindAuthoritativeControlPlaneEvents(
 | `config` | `getMasked`、`getSchemas`、`validate`、`previewPatch`、`patch`、`rollback`、`revisions`（7） | 读/校验/预演为 `observer`，`patch`/`rollback` 为 `owner` | `ctx.config`（`revisions` 可选 `ctx.db`，离线回退 `data/backups/config/`） | 脱敏配置快照、Zod JSON Schema 导出、JSONC 语法与 Schema 校验、Dry-Run L0/L1/L2 影响预演、保注释原子提交与回滚 |
 | `secrets` | `listKeys`、`setKey`、`deleteKey`（3） | `listKeys`: `observer`；`setKey`/`deleteKey`: `owner` | `ctx.config` | `listKeys` 仅返回 `{ keys: string[] }`（无更新时间，**永不返回明文**）；支持原子覆盖写入与删除 `data/secrets.json` 键 |
 | `plugins` | `toggle`、`reload`、`retryFailed`、`catalog`、`getDetail`、`createEntry`、`updateEntry`、`deleteEntry`、`cloneEntry`、`reorderEntries`、`inspect`、`marketSearch`、`marketDetail`、`install`、`uninstall`（15） | `catalog`/`getDetail`/`inspect`/`marketSearch`/`marketDetail` 为 `observer`；其余写/装卸操作为 `owner` | `ctx.config`、`ctx.loader` | 全插件目录（含 5 个内置系统底座插件合成回退）、实例 CRUD/克隆/重排、单子树 L1 重载、npm Registry 搜索与流式 `pnpm` 安装卸载 |
-| `llm` | `listModels`、`discoverModels`、`quickSetup`（3） | `listModels`: `observer`；`discoverModels`/`quickSetup`: `owner` | `ctx.config`（`listModels` 可选软探测 `ctx.llm`） | 已注册模型能力枚举、基于 `@elysia-ai/maheshvara` 去重 `discoverSourceModels()` 的远端模型列表探测（支持 OpenAI `/v1/models`、Anthropic `/v1/models`、Gemini `/v1beta/models` 及尾斜杠原样路径模式）、**协议优先开屏一键直连原子落盘**（自动写入 `data/secrets.json`、创建/更新 `@elysia-ai/plugin-llm` 多协议 `ModelSource` 条目并绑定 `agent.defaultModel` 触发 L1 热生效） |
+| `llm` | `listModels`、`discoverModels`、`quickSetup`、`setDefaultModel`（4） | `listModels`: `observer`；其余为 `owner` | `ctx.config`（`listModels`、`setDefaultModel` 可选软探测 `ctx.llm`） | 已注册模型及来源协议枚举、远端模型列表探测（支持 OpenAI `/v1/models`、Anthropic `/v1/models`、Gemini `/v1beta/models` 及尾斜杠原样路径模式）、开屏一键直连单实例 `sources[]` 合并落盘及切换默认对话模型 |
 | `filters` | `listChannelRules`、`saveChannelRule`、`deleteChannelRule`、`dryRunPlugin`、`explain`、`validate`（6） | 查/Dry-Run/校验为 `observer`，保存/删除为 `owner` | `ctx.filters`（可选；`validate` 支持离线） | AST 与线性正则校验、单节点 Explain 高亮、插件静态+动态规则联合 Dry-Run、读写/删除 `channel_rules` |
 | `permissions` | `getLevels`、`saveLevels`、`listPolicies`、`upsertPolicy`、`deletePolicy`（5） | 读为 `observer`，写为 `owner` | `ctx.permissions`（可选） | 动态稀疏权重等级表维护、能力策略矩阵增删改（含环路检测） |
 | `channels` | `listBots`、`listChannels`、`updateRouting`、`getRoutingDiagnostics`（4） | 读与诊断为 `observer`，`updateRouting` 为 `owner` | `ctx.protocol`、`ctx.runtime`（可选） | 多平台 Bot 状态详情、频道列表、路由模式覆写及路由跳过原因码诊断流 |
@@ -559,9 +559,11 @@ export function bindAuthoritativeControlPlaneEvents(
 | `identity` | `listRebindFailures`、`retryRebindFailures`（2） | 全部 `owner` | `ctx.identity`（可选） | 查询 `identity_rebind_failures` 中未解决的身份合并重绑失败记录，并在在线实例上按目标 `listenerName` 定向重试 |
 | `mcpApps` | `list`、`issueSessionToken`、`verifySessionToken`（3） | 全部 `observer` | 无（控制面内置 `McpAppsRegistry`） | 列出已注册沙箱 MCP Apps（含 `bundleMode`）、签发及原子核销单应用短效一次性桥接令牌 `appSessionToken` |
 
-> **插件动态注册的模型协议扩展 RPC（`llmSource/*`）**：当核心仓统一模型插件 `@elysia-ai/plugin-llm`（位于 `Elysia-AI/plugins/plugin-llm`）挂载后，会通过软探测 `ctx.get('webui', true)` 注册两项面向协议调试与自定义包验证的控制面 RPC（`owner` 级别，卸载时随 `ctx.effect` 自动摘除）：
-> - **`llmSource/previewWire`**：针对指定 `protocolId`、模型与任意 `wireOverrides`（headers/body/DSL 3 `transformExpr`）执行零网络发包的干跑编码预览，返回解析后的目标 URL、脱敏请求头与 JSON 请求体；
-> - **`llmSource/verifyCustomProtocol`**：解析、校验并对自定义 EAPI v5 协议包或 `SimpleCustomProtocolSpec` 执行离线样例回归验签，返回结构化诊断与验证报告。
+> **插件动态注册的模型协议扩展 RPC（`llmSource/*`）**：当核心仓统一模型网关插件 `@elysia-ai/plugin-llm`（位于 `Elysia-AI/plugins/plugin-llm`）挂载后，会通过软探测 `ctx.get('webui', true)` 注册四项控制面 RPC（卸载时随 `ctx.effect` 自动摘除）：
+> - **`llmSource/previewWire`**（`owner`）：针对指定 `protocolId`、模型与 `wireOverrides` 执行零网络发包的编码预览，返回解析后的目标 URL、脱敏请求头与请求体 JSON；
+> - **`llmSource/verifyCustomProtocol`**（`owner`）：解析并离线校验自定义协议配置或快速映射规范，返回结构化诊断结果；
+> - **`llmSource/listBuiltinProtocols`**（`observer`）：列出 4 个内置标准协议的标识、名称、家族、默认地址、生成路径及鉴权需求；
+> - **`llmSource/getBuiltinProtocolPackage`**（`observer`）：按 `protocolId` 读取内置协议完整 JSON 包，供前端创建自定义协议副本。
 
 ### 4.4 WebSocket 增量协议帧契约
 

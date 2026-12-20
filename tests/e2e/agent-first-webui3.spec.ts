@@ -244,7 +244,7 @@ async function signIn(page: Page, baseUrl: string): Promise<void> {
   await page.goto(baseUrl, { waitUntil: 'domcontentloaded' })
   await page.getByLabel('引导令牌或 API Token').fill(E2E_ADMIN_TOKEN)
   await page.getByRole('button', { name: '登录控制台' }).click()
-  await expect(page.getByTestId('ws-status-indicator')).toContainText('connected')
+  await expect(page.getByTestId('ws-status-indicator')).toHaveAttribute('data-status', 'connected')
 }
 
 test.describe('WebUI 3.0 Agent-First Onboarding & Per-Plugin Workbench E2E', () => {
@@ -299,20 +299,21 @@ test.describe('WebUI 3.0 Agent-First Onboarding & Per-Plugin Workbench E2E', () 
       entries: Array<{
         plugin: string
         config?: {
-          apiKey?: string
-          baseUrl?: string
-          protocols?: Array<{ protocolId: string; enabled?: boolean }>
+          sources?: Array<{
+            apiKey?: string
+            baseUrl?: string
+            protocols?: Array<{ protocolId: string; enabled?: boolean }>
+          }>
         }
       }>
     }>(server.workspace, CONFIG_FILENAME)
     expect(configRawText).not.toContain(MOCK_OPENAI_API_KEY)
     const llmEntry = configDocument.entries.find((entry) => entry.plugin === PLUGIN_LLM)
     expect(llmEntry).toBeDefined()
-    expect(llmEntry?.config?.baseUrl).toBe(
-      mockOpenAi.baseUrl.replace(TRAILING_V1_SUFFIX_PATTERN, ''),
-    )
-    expect(llmEntry?.config?.apiKey).toMatch(LLM_SECRET_REF_PATTERN)
-    expect(llmEntry?.config?.protocols).toContainEqual({
+    const firstSource = llmEntry?.config?.sources?.[0]
+    expect(firstSource?.baseUrl).toBe(mockOpenAi.baseUrl.replace(TRAILING_V1_SUFFIX_PATTERN, ''))
+    expect(firstSource?.apiKey).toMatch(LLM_SECRET_REF_PATTERN)
+    expect(firstSource?.protocols).toContainEqual({
       protocolId: OPENAI_CHAT_PROTOCOL_ID,
       enabled: true,
     })
@@ -338,11 +339,21 @@ test.describe('WebUI 3.0 Agent-First Onboarding & Per-Plugin Workbench E2E', () 
 
     await page.getByTestId(`sidebar-plugin-${PLUGIN_RUNTIME}`).click()
     await expect(page).toHaveURL(buildPluginUrlPattern(PLUGIN_RUNTIME))
+    await expect(page.getByRole('button', { name: '返回插件中心' })).toHaveCount(0)
     const runtimeTabs = page.getByTestId('plugin-workbench-tabs')
     await expect(runtimeTabs.getByRole('tab', { name: '基础配置' })).toBeVisible()
     await expect(runtimeTabs.getByRole('tab', { name: '过滤器规则' })).toBeVisible()
     await expect(runtimeTabs.getByRole('tab', { name: '权限矩阵' })).toBeVisible()
     await expect(runtimeTabs.getByRole('tab', { name: '频道与路由' })).toBeVisible()
+
+    await runtimeTabs.getByRole('tab', { name: '过滤器规则' }).click()
+    await expect(page).toHaveURL(/tab=filters/)
+    await page.getByTestId(`sidebar-plugin-${PLUGIN_RUNTIME}`).click()
+    await expect(page).toHaveURL(buildPluginUrlPattern(PLUGIN_RUNTIME))
+    await expect(runtimeTabs.getByRole('tab', { name: '基础配置' })).toHaveAttribute(
+      'aria-selected',
+      'true',
+    )
 
     await page.getByRole('button', { name: '插件中心', exact: true }).click()
     await expect(page.getByTestId('plugins-hub-page')).toBeVisible()

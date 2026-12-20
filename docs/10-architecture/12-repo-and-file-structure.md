@@ -236,9 +236,9 @@ Elysia-AI/
 │   ├── plugin-agent/                     # L3 系统包装插件 · @elysia-ai/plugin-agent
 │   ├── plugin-bot-agent/                 # L4 系统包装插件 · @elysia-ai/plugin-bot-agent
 │   ├── plugin-webui/                     # L5 系统包装插件 · @elysia-ai/plugin-webui
-│   └── plugin-llm/                       # L6 统一多协议模型源插件 · @elysia-ai/plugin-llm（取代原独立 OpenAI/Anthropic 插件）
+│   └── plugin-llm/                       # L6 统一多协议模型网关插件 · @elysia-ai/plugin-llm（单实例管理多模型源）
 │       ├── package.json                  # 依赖 @elysia-ai/maheshvara + @elysia-ai/protocol-custom + @elysia-ai/agent
-│       └── src/                          # 多协议 ModelSource / 多 Key 调度 / wireOverrides / llmSource/* RPC / 混合 UI
+│       └── src/                          # 多模型源 sources[] / 共享 customProtocols / 多 Key 调度 / wireOverrides / llmSource/* RPC
 │
 └── apps/                                 # ═══ L6 · Core CLI 可执行入口 ═══
     └── cli/                              # @elysia-ai/cli（唯一 CLI 入口 + 双进程轻量守护，处理退出码 51）

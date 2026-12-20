@@ -42,7 +42,12 @@ import {
   registerInlineCustomProtocol,
 } from '@elysia-ai/protocol-custom'
 import { z } from 'zod'
-import { RpcAccessLevel, type RpcRequestContext } from '../contracts/rpc.ts'
+import {
+  type LlmSetDefaultModelInput,
+  type LlmSetDefaultModelOutput,
+  RpcAccessLevel,
+  type RpcRequestContext,
+} from '../contracts/rpc.ts'
 import {
   type AgentOnboardingStatusOutput,
   type ControlPlaneAgentSkillItem,
@@ -84,8 +89,27 @@ const ENTRY_ID_SUFFIX_START = 2
 const ENTRY_ID_SUFFIX_MAX = 1000
 const MASKED_SECRET_VALUE = '***' as const
 const WEBUI_ACTOR_PREFIX = 'webui:'
-const LLM_ENTRY_ID_PREFIX = 'llm-'
+const PLUGIN_LLM_ENTRY_ID = 'llm'
+const PLUGIN_LLM_SHORTHAND = 'llm'
 const FALLBACK_ENTRY_ID = 'plugin'
+const LEGACY_LLM_SOURCE_KEYS: ReadonlySet<string> = new Set([
+  'sourceId',
+  'displayName',
+  'enabled',
+  'baseUrl',
+  'protocols',
+  'protocolStrategy',
+  'apiKey',
+  'apiKeys',
+  'keyStrategy',
+  'models',
+  'fetchEndpoints',
+  'defaultMaxOutputTokens',
+  'requestTimeoutMs',
+  'streamIdleTimeoutMs',
+  'canAllowLoopback',
+  'canAllowPrivateNetwork',
+])
 const UNINSTALLED_MANIFEST_VERSION = '0.0.0'
 const UNINSTALLED_VERSION_LABEL = 'uninstalled'
 const SECRET_REF_PATTERN = /^\$\{secret:([a-zA-Z0-9._-]+)\}$/
@@ -165,8 +189,7 @@ const BUILTIN_SYSTEM_PLUGIN_METADATA: Readonly<
     kind: 'system',
     category: 'system',
     displayName: 'WebUI 控制平面',
-    description:
-      '常驻 HTTP/WS 控制平面、插件中心、实时日志流、可视化配置与审批工作台（零数据库硬依赖）',
+    description: '内置网页控制台、插件中心、实时日志查看、可视化配置与审批工作台',
     icon: 'layout-dashboard',
     bootStage: 'control-plane',
     protected: true,
@@ -179,7 +202,7 @@ const BUILTIN_SYSTEM_PLUGIN_METADATA: Readonly<
     kind: 'system',
     category: 'system',
     displayName: '数据库存储引擎',
-    description: 'SQLite WAL 与 PostgreSQL 16 双引擎连接管理、12 张核心表迁移与插件表安全守卫',
+    description: '保存会话、记忆、配置历史与插件数据（支持 SQLite 与 PostgreSQL）',
     icon: 'database',
     bootStage: 'database',
     protected: true,
@@ -192,8 +215,7 @@ const BUILTIN_SYSTEM_PLUGIN_METADATA: Readonly<
     kind: 'system',
     category: 'system',
     displayName: '核心运行时与消息总线',
-    description:
-      '多协议适配总线、跨平台统一身份、国际化、过滤器、RBAC 权限、中间件、指令与持久化调度器',
+    description: '统一管理多平台消息收发、用户身份、多语言、过滤规则、权限策略、指令与定时任务',
     icon: 'cpu',
     bootStage: 'business',
     protected: true,
@@ -215,8 +237,7 @@ const BUILTIN_SYSTEM_PLUGIN_METADATA: Readonly<
     kind: 'system',
     category: 'agent',
     displayName: 'Agent 推理引擎与沙箱',
-    description:
-      '多模型网关路由、ReAct 循环、自动上下文压缩、Skill 门禁、子代理编排与 OS 沙箱执行器',
+    description: '负责智能体思考、调用工具、管理上下文记忆、调度子任务与安全执行',
     icon: 'bot',
     bootStage: 'business',
     protected: false,
@@ -229,8 +250,7 @@ const BUILTIN_SYSTEM_PLUGIN_METADATA: Readonly<
     kind: 'system',
     category: 'agent',
     displayName: 'Bot-Agent 聊天融合层',
-    description:
-      '群聊/私聊唤醒触发策略、环境上下文缓冲、突发消息合并、流式回复限流与跨渠道管理员审批中继',
+    description: '管理群聊与私聊触发策略、上下文缓冲、消息防抖合并、流式回复与审批通知',
     icon: 'messages-square',
     bootStage: 'business',
     protected: false,
@@ -421,6 +441,12 @@ const LlmQuickSetupInputSchema = z
   })
   .strict()
 
+const LlmSetDefaultModelInputSchema = z
+  .object({
+    modelId: z.string().trim().min(MIN_NON_EMPTY_LENGTH),
+  })
+  .strict()
+
 const PassthroughRecordOutputSchema = z.record(z.string(), z.unknown())
 
 const PluginsCatalogOutputSchema = z
@@ -501,6 +527,8 @@ const LlmListModelsOutputSchema = z
           providerId: z.string(),
           modelName: z.string(),
           displayName: z.string(),
+          sourceDisplayName: z.string().optional(),
+          protocolId: z.string().optional(),
           contextWindow: z.number().optional(),
           maxOutputTokens: z.number().optional(),
           supportsTools: z.boolean().optional(),
@@ -538,6 +566,13 @@ const LlmQuickSetupOutputSchema = z
     secretKey: z.string().optional(),
     defaultModel: z.string(),
     availableModels: z.array(z.string()),
+  })
+  .strict()
+
+const LlmSetDefaultModelOutputSchema = z
+  .object({
+    defaultModel: z.string(),
+    rev: z.number().int().min(1),
   })
   .strict()
 
@@ -623,6 +658,8 @@ interface OptionalLlmModelLike {
   readonly providerId?: string
   readonly displayName?: string
   readonly name?: string
+  readonly sourceDisplayName?: string
+  readonly protocolId?: string
   readonly capabilities?: OptionalLlmModelCapabilitiesLike
   readonly contextWindow?: number
   readonly maxOutputTokens?: number
@@ -1529,23 +1566,55 @@ async function resolveQuickSetupApiKeyRef(
   }
 }
 
-function findExistingQuickSetupEntry(
+interface NormalizedPluginLlmGatewayConfig {
+  readonly sources: Readonly<Record<string, unknown>>[]
+  readonly customProtocols: Readonly<Record<string, unknown>>
+}
+
+function restoreEntryConfigFromMasked(
+  maskedConfig: unknown,
+  resolvedConfig: unknown,
+): Readonly<Record<string, unknown>> {
+  const fallback = isPlainRecord(resolvedConfig) ? resolvedConfig : {}
+  if (!isPlainRecord(maskedConfig)) return fallback
+  return restoreMaskedNode(maskedConfig, fallback) as Readonly<Record<string, unknown>>
+}
+
+function resolveSourceId(source: Readonly<Record<string, unknown>>, fallbackId: string): string {
+  return readNonEmptyString(source.sourceId) ?? readNonEmptyString(source.providerId) ?? fallbackId
+}
+
+function normalizePluginLlmGatewayConfig(rawConfig: unknown): NormalizedPluginLlmGatewayConfig {
+  if (!isPlainRecord(rawConfig)) {
+    return { sources: [], customProtocols: {} }
+  }
+  const customProtocols = isPlainRecord(rawConfig.customProtocols) ? rawConfig.customProtocols : {}
+  if (Object.hasOwn(rawConfig, 'sources')) {
+    return {
+      sources: Array.isArray(rawConfig.sources) ? rawConfig.sources.filter(isPlainRecord) : [],
+      customProtocols,
+    }
+  }
+  if (Object.keys(rawConfig).some((key) => LEGACY_LLM_SOURCE_KEYS.has(key))) {
+    const { customProtocols: _ignoredCustomProtocols, ...legacySource } = rawConfig
+    return {
+      sources: [legacySource],
+      customProtocols,
+    }
+  }
+  return { sources: [], customProtocols }
+}
+
+function findPluginLlmEntry(
   entries: readonly {
     readonly id: string
     readonly plugin: string
     readonly config?: unknown
   }[],
-  packageName: string,
-  sourceId: string,
-  preferredEntryId: string,
 ): { readonly id: string; readonly config?: Readonly<Record<string, unknown>> } | undefined {
-  const matched = entries.find(
-    (entry) =>
-      entry.plugin === packageName &&
-      ((isPlainRecord(entry.config) &&
-        (entry.config.sourceId === sourceId || entry.config.providerId === sourceId)) ||
-        entry.id === preferredEntryId),
-  )
+  const matched =
+    entries.find((entry) => entry.plugin === PLUGIN_LLM_PACKAGE_NAME) ??
+    entries.find((entry) => entry.plugin === PLUGIN_LLM_SHORTHAND)
   if (matched === undefined) return undefined
   return {
     id: matched.id,
@@ -1563,10 +1632,16 @@ function buildQuickSetupSourceConfig(options: {
   readonly apiKeyRef?: string
   readonly wireOverrides?: Readonly<Record<string, unknown>>
 }): Record<string, unknown> {
+  const {
+    customProtocols: _ignoredCustomProtocols,
+    providerId: _ignoredProviderId,
+    ...baseSource
+  } = options.existingConfig ?? {}
   return {
-    ...(options.existingConfig ?? {}),
+    ...baseSource,
     sourceId: options.sourceId,
     displayName: options.displayName,
+    enabled: true,
     baseUrl: options.normalizedBaseUrl,
     ...(options.apiKeyRef !== undefined ? { apiKey: options.apiKeyRef } : {}),
     protocols: [
@@ -1587,7 +1662,7 @@ async function upsertQuickSetupProviderEntry(
     readonly preferredEntryId: string
     readonly packageName: string
     readonly sourceId: string
-    readonly sourceConfig: Readonly<Record<string, unknown>>
+    readonly gatewayConfig: Readonly<Record<string, unknown>>
     readonly actor: string
   },
 ): Promise<{ readonly entryId: string; readonly rev: number }> {
@@ -1599,7 +1674,7 @@ async function upsertQuickSetupProviderEntry(
       entryId: options.existingEntryId,
       actor: options.actor,
       summary: `Quick-setup update LLM source "${options.sourceId}"`,
-      patch: { enabled: true, config: options.sourceConfig },
+      patch: { enabled: true, config: options.gatewayConfig },
     })
     return { entryId: options.existingEntryId, rev: updateResult.rev }
   }
@@ -1615,19 +1690,19 @@ async function upsertQuickSetupProviderEntry(
       id: entryId,
       plugin: options.packageName,
       enabled: true,
-      config: options.sourceConfig,
+      config: options.gatewayConfig,
     },
   })
   return { entryId, rev: createResult.rev }
 }
 
-async function applyQuickSetupDefaultModel(
+async function applyAgentDefaultModel(
   deps: BuiltinRpcRegistrationDeps,
   fullModelId: string,
   actor: string,
+  summary: string,
 ): Promise<number> {
   const snapshot = deps.ctx.config.getSnapshot()
-  const summary = `Set default Agent model to "${fullModelId}" via quick setup`
 
   if (snapshot.data.schemaVersion === 1) {
     const patchResult = await deps.ctx.config.patch({
@@ -1643,8 +1718,11 @@ async function applyQuickSetupDefaultModel(
     (entry) => findSystemPluginBridgeSpec(entry.plugin)?.packageName === SystemPluginPackage.AGENT,
   )
   if (agentEntry !== undefined) {
+    const agentMaskedEntry = readMaskedEntries(deps).entries.find(
+      (entry) => entry.id === agentEntry.id,
+    )
     const updateEntry = requireConfigCrudMethod(deps, 'updateEntry')
-    const baseConfig = isPlainRecord(agentEntry.config) ? agentEntry.config : {}
+    const baseConfig = restoreEntryConfigFromMasked(agentMaskedEntry?.config, agentEntry.config)
     const updateResult = await updateEntry({
       expectedRev: snapshot.rev,
       entryId: agentEntry.id,
@@ -1676,6 +1754,50 @@ async function applyQuickSetupDefaultModel(
   return createResult.rev
 }
 
+function loadExistingLlmGatewayState(
+  deps: BuiltinRpcRegistrationDeps,
+  sourceId: string,
+): {
+  readonly existingEntryId?: string
+  readonly gateway: NormalizedPluginLlmGatewayConfig
+  readonly existingSourceIndex: number
+  readonly existingSourceConfig?: Readonly<Record<string, unknown>>
+} {
+  const maskedEntry = findPluginLlmEntry(readMaskedEntries(deps).entries)
+  const resolvedEntry = findPluginLlmEntry(deps.ctx.config.getSnapshot().data.entries)
+  const preservedConfig = restoreEntryConfigFromMasked(maskedEntry?.config, resolvedEntry?.config)
+  const gateway = normalizePluginLlmGatewayConfig(preservedConfig)
+  const existingSourceIndex = gateway.sources.findIndex(
+    (source) => source.sourceId === sourceId || source.providerId === sourceId,
+  )
+  return {
+    existingEntryId: maskedEntry?.id ?? resolvedEntry?.id,
+    gateway,
+    existingSourceIndex,
+    existingSourceConfig:
+      existingSourceIndex >= 0 ? gateway.sources[existingSourceIndex] : undefined,
+  }
+}
+
+function buildUpdatedGatewayConfig(
+  gateway: NormalizedPluginLlmGatewayConfig,
+  existingSourceIndex: number,
+  nextSourceConfig: Record<string, unknown>,
+): Record<string, unknown> {
+  const nextSources = [...gateway.sources]
+  if (existingSourceIndex >= 0) {
+    nextSources[existingSourceIndex] = nextSourceConfig
+  } else {
+    nextSources.push(nextSourceConfig)
+  }
+  return {
+    sources: nextSources,
+    ...(Object.keys(gateway.customProtocols).length > 0
+      ? { customProtocols: gateway.customProtocols }
+      : {}),
+  }
+}
+
 async function executeLlmQuickSetup(
   deps: BuiltinRpcRegistrationDeps,
   input: LlmQuickSetupInput,
@@ -1693,20 +1815,15 @@ async function executeLlmQuickSetup(
     input.sourceId ?? input.providerId,
   )
   const displayName = resolveQuickSetupDisplayName(sourceId, input.displayName)
-  const preferredEntryId = `${LLM_ENTRY_ID_PREFIX}${sourceId}`
+  const { existingEntryId, gateway, existingSourceIndex, existingSourceConfig } =
+    loadExistingLlmGatewayState(deps, sourceId)
 
-  const existingEntry = findExistingQuickSetupEntry(
-    deps.ctx.config.getSnapshot().data.entries,
-    PLUGIN_LLM_PACKAGE_NAME,
-    sourceId,
-    preferredEntryId,
-  )
   const { apiKeyRef, secretKey, discoveryApiKey } = await resolveQuickSetupApiKeyRef(
     deps,
     resolvedProtocol.protocolId,
     input.apiKey,
     sourceId,
-    existingEntry?.config,
+    existingSourceConfig,
   )
   const modelNames = await resolveQuickSetupModels(
     deps,
@@ -1718,8 +1835,8 @@ async function executeLlmQuickSetup(
     discoveryApiKey,
     rpcCtx.signal,
   )
-  const sourceConfig = buildQuickSetupSourceConfig({
-    existingConfig: existingEntry?.config,
+  const nextSourceConfig = buildQuickSetupSourceConfig({
+    existingConfig: existingSourceConfig,
     protocolId: resolvedProtocol.protocolId,
     normalizedBaseUrl,
     sourceId,
@@ -1728,21 +1845,27 @@ async function executeLlmQuickSetup(
     apiKeyRef,
     wireOverrides: input.wireOverrides,
   })
+  const gatewayConfig = buildUpdatedGatewayConfig(gateway, existingSourceIndex, nextSourceConfig)
 
   const actor = formatWebuiActor(rpcCtx.principal.username)
   const upserted = await upsertQuickSetupProviderEntry(deps, {
-    existingEntryId: existingEntry?.id,
-    preferredEntryId,
+    existingEntryId,
+    preferredEntryId: PLUGIN_LLM_ENTRY_ID,
     packageName: PLUGIN_LLM_PACKAGE_NAME,
     sourceId,
-    sourceConfig,
+    gatewayConfig,
     actor,
   })
 
   const shouldSetAsDefault = input.setAsDefault !== false
   const fullModelId = `${sourceId}/${modelNames[0]}`
   const rev = shouldSetAsDefault
-    ? await applyQuickSetupDefaultModel(deps, fullModelId, actor)
+    ? await applyAgentDefaultModel(
+        deps,
+        fullModelId,
+        actor,
+        `Set default Agent model to "${fullModelId}" via quick setup`,
+      )
     : upserted.rev
 
   const { models: liveModels } = readLiveLlmModels(deps)
@@ -1766,6 +1889,55 @@ async function executeLlmQuickSetup(
   }
 }
 
+async function executeLlmSetDefaultModel(
+  deps: BuiltinRpcRegistrationDeps,
+  input: LlmSetDefaultModelInput,
+  rpcCtx: RpcRequestContext,
+): Promise<LlmSetDefaultModelOutput> {
+  const { models } = readLiveLlmModels(deps)
+  if (!models.some((model) => model.id === input.modelId)) {
+    throw createWebuiError({
+      code: WebuiErrorCode.RPC_INVALID_INPUT,
+      message: `模型「${input.modelId}」未在当前可用模型列表中，无法设为默认对话模型`,
+      httpStatus: WebuiHttpStatus.BAD_REQUEST,
+    })
+  }
+  const actor = formatWebuiActor(rpcCtx.principal.username)
+  const rev = await applyAgentDefaultModel(
+    deps,
+    input.modelId,
+    actor,
+    `Set default Agent model to "${input.modelId}"`,
+  )
+  return {
+    defaultModel: input.modelId,
+    rev,
+  }
+}
+
+function buildConfiguredProviderRecord(options: {
+  readonly entryId: string
+  readonly packageName: string
+  readonly isEntryEnabled: boolean
+  readonly sourceId: string
+  readonly displayName: string
+  readonly sourceConfig: Readonly<Record<string, unknown>>
+  readonly runtime: ControlPlaneEntryRecord | undefined
+}): ControlPlaneConfiguredLlmProviderItem {
+  const isEnabled = options.isEntryEnabled && options.sourceConfig.enabled !== false
+  return {
+    entryId: options.entryId,
+    packageName: options.packageName,
+    providerId: options.sourceId,
+    displayName: options.displayName,
+    enabled: isEnabled,
+    status: resolveEntryFiberStatus(isEnabled, options.runtime),
+    hasApiKey:
+      hasConfiguredApiKeyValue(options.sourceConfig.apiKey) ||
+      hasConfiguredApiKeyPool(options.sourceConfig.apiKeys),
+  }
+}
+
 function collectConfiguredLlmProviders(
   entries: readonly MaskedEntryLike[],
   installedByName: ReadonlyMap<string, InstalledPluginRecord>,
@@ -1775,23 +1947,25 @@ function collectConfiguredLlmProviders(
   for (const entry of entries) {
     const canonicalName = canonicalizeEntryPluginName(entry.plugin, installedByName)
     if (!isLlmProviderPackage(canonicalName, installedByName)) continue
-    const entryConfig = isPlainRecord(entry.config) ? entry.config : {}
-    const sourceId =
-      readNonEmptyString(entryConfig.sourceId) ??
-      readNonEmptyString(entryConfig.providerId) ??
-      entry.id
-    const displayName = readNonEmptyString(entryConfig.displayName) ?? sourceId
-    configuredProviders.push({
-      entryId: entry.id,
-      packageName: canonicalName,
-      providerId: sourceId,
-      displayName,
-      enabled: entry.enabled,
-      status: resolveEntryFiberStatus(entry.enabled, runtimeById.get(entry.id)),
-      hasApiKey:
-        hasConfiguredApiKeyValue(entryConfig.apiKey) ||
-        hasConfiguredApiKeyPool(entryConfig.apiKeys),
-    })
+    const runtime = runtimeById.get(entry.id)
+    const sources =
+      canonicalName === PLUGIN_LLM_PACKAGE_NAME
+        ? normalizePluginLlmGatewayConfig(entry.config).sources
+        : [isPlainRecord(entry.config) ? entry.config : {}]
+    for (const source of sources) {
+      const sourceId = resolveSourceId(source, entry.id)
+      configuredProviders.push(
+        buildConfiguredProviderRecord({
+          entryId: entry.id,
+          packageName: canonicalName,
+          isEntryEnabled: entry.enabled,
+          sourceId,
+          displayName: readNonEmptyString(source.displayName) ?? sourceId,
+          sourceConfig: source,
+          runtime,
+        }),
+      )
+    }
   }
   return configuredProviders
 }
@@ -2210,6 +2384,58 @@ function registerPluginMarketRpcs(deps: BuiltinRpcRegistrationDeps): readonly Di
   ]
 }
 
+interface ConfiguredSourceFallbackMeta {
+  readonly displayName?: string
+  readonly firstEnabledProtocolId?: string
+  readonly modelProtocolIds: ReadonlyMap<string, string>
+}
+
+function extractSourceProtocolId(source: Readonly<Record<string, unknown>>): string | undefined {
+  if (!Array.isArray(source.protocols)) return undefined
+  for (const protocolEntry of source.protocols) {
+    if (!isPlainRecord(protocolEntry) || protocolEntry.enabled === false) continue
+    const protocolId = readNonEmptyString(protocolEntry.protocolId)
+    if (protocolId !== undefined) return normalizeProtocolIdentifier(protocolId)
+  }
+  return undefined
+}
+
+function extractModelProtocolIds(
+  source: Readonly<Record<string, unknown>>,
+): ReadonlyMap<string, string> {
+  const modelProtocolIds = new Map<string, string>()
+  if (!Array.isArray(source.models)) return modelProtocolIds
+  for (const modelEntry of source.models) {
+    if (!isPlainRecord(modelEntry)) continue
+    const modelId = readNonEmptyString(modelEntry.id)
+    const modelProtocolId = readNonEmptyString(modelEntry.protocolId)
+    if (modelId !== undefined && modelProtocolId !== undefined) {
+      modelProtocolIds.set(modelId, normalizeProtocolIdentifier(modelProtocolId))
+    }
+  }
+  return modelProtocolIds
+}
+
+function buildConfiguredSourceFallbackMap(
+  deps: BuiltinRpcRegistrationDeps,
+): ReadonlyMap<string, ConfiguredSourceFallbackMeta> {
+  const { entries } = readMaskedEntries(deps)
+  const llmEntry = findPluginLlmEntry(entries)
+  if (llmEntry === undefined) return new Map()
+  const { sources } = normalizePluginLlmGatewayConfig(llmEntry.config)
+  const fallbackBySourceId = new Map<string, ConfiguredSourceFallbackMeta>()
+
+  for (const source of sources) {
+    const sourceId = resolveSourceId(source, llmEntry.id)
+    fallbackBySourceId.set(sourceId, {
+      displayName: readNonEmptyString(source.displayName),
+      firstEnabledProtocolId: extractSourceProtocolId(source),
+      modelProtocolIds: extractModelProtocolIds(source),
+    })
+  }
+  return fallbackBySourceId
+}
+
 function registerLlmAndAgentIntrospectionRpcs(
   deps: BuiltinRpcRegistrationDeps,
 ): readonly Disposable[] {
@@ -2227,6 +2453,7 @@ function registerLlmAndAgentIntrospectionRpcs(
         if (rawModels.length === 0) {
           return { defaultModel, items: [] }
         }
+        const fallbackBySourceId = buildConfiguredSourceFallbackMap(deps)
         const items: ControlPlaneLlmModelItem[] = []
         for (const model of rawModels) {
           const slashIdx = model.id.indexOf('/')
@@ -2234,6 +2461,13 @@ function registerLlmAndAgentIntrospectionRpcs(
             model.providerId ?? (slashIdx > 0 ? model.id.slice(0, slashIdx) : FALLBACK_PROVIDER_ID)
           if (input.providerId !== undefined && providerId !== input.providerId) continue
           const modelName = slashIdx > 0 ? model.id.slice(slashIdx + 1) : model.id
+          const fallbackMeta = fallbackBySourceId.get(providerId)
+          const sourceDisplayName =
+            readNonEmptyString(model.sourceDisplayName) ?? fallbackMeta?.displayName
+          const protocolId =
+            readNonEmptyString(model.protocolId) ??
+            fallbackMeta?.firstEnabledProtocolId ??
+            fallbackMeta?.modelProtocolIds.get(modelName)
           const contextWindow = model.capabilities?.contextWindow ?? model.contextWindow
           const maxOutputTokens = model.capabilities?.maxOutputTokens ?? model.maxOutputTokens
           const supportsTools = model.capabilities?.supportsTools ?? model.supportsTools
@@ -2248,6 +2482,8 @@ function registerLlmAndAgentIntrospectionRpcs(
             providerId,
             modelName,
             displayName: model.displayName ?? model.name ?? model.id,
+            ...(sourceDisplayName !== undefined ? { sourceDisplayName } : {}),
+            ...(protocolId !== undefined ? { protocolId } : {}),
             ...(contextWindow !== undefined ? { contextWindow } : {}),
             ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
             ...(supportsTools !== undefined ? { supportsTools } : {}),
@@ -2261,7 +2497,7 @@ function registerLlmAndAgentIntrospectionRpcs(
     deps.registerRpc({
       namespace: 'llm',
       method: 'discoverModels',
-      summary: 'Probe an EAPI v5 protocol endpoint to discover available model IDs',
+      summary: '探测模型服务接口以获取可用模型列表',
       access: RpcAccessLevel.OWNER,
       input: LlmDiscoverModelsInputSchema,
       output: LlmDiscoverModelsOutputSchema,
@@ -2281,12 +2517,20 @@ function registerLlmAndAgentIntrospectionRpcs(
     deps.registerRpc({
       namespace: 'llm',
       method: 'quickSetup',
-      summary:
-        'Configure an @elysia-ai/plugin-llm model source entry, store API key in Secret Vault, and optionally set the default Agent model',
+      summary: '配置模型源接入并将密钥加密保存至密钥库，按需设为默认模型',
       access: RpcAccessLevel.OWNER,
       input: LlmQuickSetupInputSchema,
       output: LlmQuickSetupOutputSchema,
       handler: (input, rpcCtx) => executeLlmQuickSetup(deps, input, rpcCtx),
+    }),
+    deps.registerRpc({
+      namespace: 'llm',
+      method: 'setDefaultModel',
+      summary: '将指定可用模型设为默认对话模型并持久化配置',
+      access: RpcAccessLevel.OWNER,
+      input: LlmSetDefaultModelInputSchema,
+      output: LlmSetDefaultModelOutputSchema,
+      handler: (input, rpcCtx) => executeLlmSetDefaultModel(deps, input, rpcCtx),
     }),
     deps.registerRpc({
       namespace: 'agent',

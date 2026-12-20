@@ -1052,6 +1052,8 @@ export interface ControlPlaneLlmModelItem {
   readonly providerId: string
   readonly modelName: string
   readonly displayName: string
+  readonly sourceDisplayName?: string
+  readonly protocolId?: string
   readonly contextWindow?: number
   readonly maxOutputTokens?: number
   readonly supportsTools?: boolean

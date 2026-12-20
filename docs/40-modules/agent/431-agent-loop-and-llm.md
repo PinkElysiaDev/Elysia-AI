@@ -438,9 +438,10 @@ export const WireOverrideSchema = z.object({
   transformExpr: z.record(z.string(), z.unknown()).optional(),
 })
 
-export const LlmSourceConfigSchema = z.object({
+export const LlmSourceItemConfigSchema = z.object({
   sourceId: z.string().min(1).default('openai'),
   displayName: z.string().min(1).default('OpenAI / 兼容模型源'),
+  enabled: z.boolean().default(true),
   baseUrl: z.string().url().default('https://api.openai.com'),
   apiKey: z.string().min(1).meta({ secret: true }).optional(),
   protocols: z
@@ -448,19 +449,25 @@ export const LlmSourceConfigSchema = z.object({
       z.object({
         protocolId: z.string().min(1),
         enabled: z.boolean().default(true),
-        pathOverride: z.string().optional(),
+        baseUrl: z.string().url().optional(),
         wireOverrides: WireOverrideSchema.optional(),
       }),
     )
-    .default([{ protocolId: 'openai-chat-completions', enabled: true }]),
-  models: z.array(z.union([z.string().min(1), z.record(z.string(), z.unknown())])).default(['gpt-4.1']),
-  customProtocols: z.record(z.string(), z.record(z.string(), z.unknown())).optional(),
+    .prefault([{ protocolId: 'openai-chat-completions', enabled: true }]),
+  models: z
+    .array(z.union([z.string().min(1), z.record(z.string(), z.unknown())]))
+    .prefault(['gpt-4.1']),
+})
+
+export const LlmGatewayConfigSchema = z.object({
+  sources: z.array(LlmSourceItemConfigSchema).prefault([]),
+  customProtocols: z.record(z.string(), z.record(z.string(), z.unknown())).prefault({}),
 })
 ```
 
-> 注：**协议中心架构（大自在天 Core 2 + `@elysia-ai/plugin-llm`）**：
-> - 6 个零 Cordis 独立基础包位于 `Elysia-AI/packages/`：`@elysia-ai/maheshvara`（Core 2 `大自在天` v2 语义 IR、EAPI v5 `Spec` 校验器、84 操作码 `DSL 3` 编译器与字节码 VM、`ConversionPolicy` v2、`ContinuationCodec`、`ProtocolTransport` 与路径去重 `discoverSourceModels()`）与 5 个协议包 `@elysia-ai/protocol-{openai,responses,anthropic,gemini,custom}`。
-> - 统一模型插件 `@elysia-ai/plugin-llm`（位于 `Elysia-AI/plugins/plugin-llm`）全面取代早期独立厂商插件，单一 `ModelSource` 条目可同时绑定多条内置或自定义 EAPI v5 协议（OpenAI Chat Completions / OpenAI Responses / Anthropic Messages / Google Gemini GenerateContent / `custom:*`）、支持多 Key 轮询与熔断、支持任意层级的声明式 `wireOverrides`（含 JSON Pointer `setBody`/`removeBody` 与 DSL 3 `transformExpr`），并通过软探测 `ctx.webui` 额外暴露 `llmSource/previewWire`（请求线级干跑预览）与 `llmSource/verifyCustomProtocol`（自定义协议包校验与离线样例验签）两项控制面 RPC。
+> 注：**统一大模型网关架构（`@elysia-ai/plugin-llm`）**：
+> - 6 个零 Cordis 独立基础包位于 `Elysia-AI/packages/`：`@elysia-ai/maheshvara`（语义 IR、协议校验器、字节码编译器与 VM、`ContinuationCodec`、`ProtocolTransport` 与路径去重 `discoverSourceModels()`）与 5 个协议包 `@elysia-ai/protocol-{openai,responses,anthropic,gemini,custom}`。
+> - 统一模型网关插件 `@elysia-ai/plugin-llm`（位于 `Elysia-AI/plugins/plugin-llm`，`reusable: false`）作为单实例管理多条模型源（`sources[]`）与共享自定义协议库（`customProtocols`），同时向后兼容旧版单源对象配置自动归一化；支持内置 4 大协议及 `custom:*` 自定义协议、多 Key 轮询与故障切换、声明式 `wireOverrides`，并通过软探测 `ctx.webui` 注册 `llmSource/previewWire`、`llmSource/verifyCustomProtocol`、`llmSource/listBuiltinProtocols` 与 `llmSource/getBuiltinProtocolPackage` 控制面 RPC。
 
 ---
 

@@ -146,19 +146,25 @@
       }
     },
     {
-      "id": "llm-openai-prod",
+      "id": "llm",
       "plugin": "@elysia-ai/plugin-llm",
       "enabled": true,
       "group": "providers",
       "config": {
-        "sourceId": "openai",
-        "displayName": "OpenAI",
-        "baseUrl": "https://api.openai.com",
-        "apiKey": "${env:OPENAI_API_KEY}",
-        "protocols": [
-          { "protocolId": "openai-responses", "enabled": true }
+        "sources": [
+          {
+            "sourceId": "openai",
+            "displayName": "OpenAI",
+            "enabled": true,
+            "baseUrl": "https://api.openai.com",
+            "apiKey": "${env:OPENAI_API_KEY}",
+            "protocols": [
+              { "protocolId": "openai-responses", "enabled": true }
+            ],
+            "models": ["gpt-5", "gpt-4.1"]
+          }
         ],
-        "models": ["gpt-5", "gpt-4.1"]
+        "customProtocols": {}
       }
     },
     {

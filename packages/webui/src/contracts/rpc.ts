@@ -1054,6 +1054,17 @@ export interface LlmDiscoverModelsOutput {
   readonly items: readonly ControlPlaneDiscoveredModelItem[]
 }
 
+/** Input payload for `llm/setDefaultModel`. */
+export interface LlmSetDefaultModelInput {
+  readonly modelId: string
+}
+
+/** Output payload for `llm/setDefaultModel`. */
+export interface LlmSetDefaultModelOutput {
+  readonly defaultModel: string
+  readonly rev: number
+}
+
 /** Output payload for `agent/listTools`. */
 export interface AgentListToolsOutput {
   readonly items: readonly ControlPlaneAgentToolItem[]
@@ -1201,6 +1212,10 @@ export interface BuiltinRpcContractMap {
   readonly 'llm/quickSetup': {
     readonly input: LlmQuickSetupInput
     readonly output: LlmQuickSetupOutput
+  }
+  readonly 'llm/setDefaultModel': {
+    readonly input: LlmSetDefaultModelInput
+    readonly output: LlmSetDefaultModelOutput
   }
   readonly 'agent/onboardingStatus': {
     readonly input: EmptyRpcInput

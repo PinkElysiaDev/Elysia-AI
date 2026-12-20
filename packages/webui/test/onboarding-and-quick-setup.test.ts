@@ -238,7 +238,7 @@ describe('Phase 1: onboardingStatus, llm/quickSetup, system plugin fallbacks, an
       })
       expect(quickSetupResponse.status).toBe(HTTP_OK)
       expect(quickSetupResponse.json.ok).toBe(true)
-      expect(quickSetupResponse.json.result?.entryId).toBe('llm-deepseek')
+      expect(quickSetupResponse.json.result?.entryId).toBe('llm')
       expect(quickSetupResponse.json.result?.packageName).toBe('@elysia-ai/plugin-llm')
       expect(quickSetupResponse.json.result?.sourceId).toBe('deepseek')
       expect(quickSetupResponse.json.result?.providerId).toBe('deepseek')
@@ -258,12 +258,15 @@ describe('Phase 1: onboardingStatus, llm/quickSetup, system plugin fallbacks, an
       expect(rawConfigText).not.toContain('sk-deepseek-plain-123456')
       expect(rawConfigText).toContain(`\${secret:llm_deepseek_api_key}`)
 
-      const deepseekEntry = configService
+      const llmEntry = configService
         .getSnapshot()
-        .data.entries.find((entry) => entry.id === 'llm-deepseek')
-      expect(deepseekEntry?.config?.sourceId).toBe('deepseek')
-      expect(deepseekEntry?.config?.baseUrl).toBe(`${TEST_BASE_URL}:${String(mockServerPort)}`)
-      expect(deepseekEntry?.config?.protocols).toEqual([
+        .data.entries.find((entry) => entry.plugin === '@elysia-ai/plugin-llm')
+      const llmSources = llmEntry?.config?.sources as Array<Record<string, unknown>> | undefined
+      expect(llmEntry?.id).toBe('llm')
+      expect(llmSources).toHaveLength(1)
+      expect(llmSources?.[0]?.sourceId).toBe('deepseek')
+      expect(llmSources?.[0]?.baseUrl).toBe(`${TEST_BASE_URL}:${String(mockServerPort)}`)
+      expect(llmSources?.[0]?.protocols).toEqual([
         { protocolId: 'openai-chat-completions', enabled: true },
       ])
 
@@ -274,7 +277,7 @@ describe('Phase 1: onboardingStatus, llm/quickSetup, system plugin fallbacks, an
       expect(agentEntry?.id).toBe('core-agent')
       expect(agentEntry?.config?.defaultModel).toBe('deepseek/model-00')
 
-      // Re-running quickSetup updates existing entry rather than creating a duplicate, and keeps ${secret:...} ref.
+      // Re-running quickSetup updates existing source in-place rather than duplicating entry or source.
       const updateResponse = await invokeControlPlaneRpc<{
         readonly entryId: string
         readonly secretKey?: string
@@ -287,17 +290,18 @@ describe('Phase 1: onboardingStatus, llm/quickSetup, system plugin fallbacks, an
         modelId: 'deepseek/deepseek-chat',
       })
       expect(updateResponse.status).toBe(HTTP_OK)
-      expect(updateResponse.json.result?.entryId).toBe('llm-deepseek')
+      expect(updateResponse.json.result?.entryId).toBe('llm')
       expect(updateResponse.json.result?.secretKey).toBeUndefined()
       expect(updateResponse.json.result?.defaultModel).toBe('deepseek/deepseek-chat')
       expect(
         configService
           .getSnapshot()
-          .data.entries.filter((entry) => entry.id.startsWith('llm-deepseek')),
+          .data.entries.filter((entry) => entry.plugin === '@elysia-ai/plugin-llm'),
       ).toHaveLength(1)
 
-      // Discovery failure falls back gracefully to default model (gpt-4.1 / claude-sonnet-4-5).
+      // Discovery failure falls back gracefully to default model and appends second source into sources[].
       const fallbackResponse = await invokeControlPlaneRpc<{
+        readonly entryId: string
         readonly defaultModel: string
         readonly providerId: string
       }>(harness.webui, 'llm/quickSetup', {
@@ -307,12 +311,18 @@ describe('Phase 1: onboardingStatus, llm/quickSetup, system plugin fallbacks, an
         setAsDefault: false,
       })
       expect(fallbackResponse.status).toBe(HTTP_OK)
+      expect(fallbackResponse.json.result?.entryId).toBe('llm')
       expect(fallbackResponse.json.result?.providerId).toBe('anthropic')
       expect(fallbackResponse.json.result?.defaultModel).toBe('deepseek/deepseek-chat')
-      const anthropicEntry = configService
+      const updatedLlmEntry = configService
         .getSnapshot()
-        .data.entries.find((entry) => entry.id === 'llm-anthropic')
-      expect(anthropicEntry?.config?.models).toEqual(['claude-sonnet-4-5'])
+        .data.entries.find((entry) => entry.id === 'llm')
+      const updatedSources = updatedLlmEntry?.config?.sources as
+        | Array<Record<string, unknown>>
+        | undefined
+      expect(updatedSources).toHaveLength(2)
+      const anthropicSource = updatedSources?.find((source) => source.sourceId === 'anthropic')
+      expect(anthropicSource?.models).toEqual(['claude-sonnet-4-5'])
 
       // onboardingStatus now sees configured enabled providers with masked apiKey.
       const afterStatus = await invokeControlPlaneRpc<{
@@ -406,13 +416,10 @@ describe('Phase 1: onboardingStatus, llm/quickSetup, system plugin fallbacks, an
 
     const configService = harness.boot.kernel.root.get('config', true) as ConfigServiceTestView
     expect(configService.getSnapshot().data.agent.defaultModel).toBe('openai/gpt-4.1-mini')
-    const openaiEntry = configService
-      .getSnapshot()
-      .data.entries.find((entry) => entry.id === 'llm-openai')
-    expect(openaiEntry?.config?.baseUrl).toBe('https://api.openai.com')
-    expect(openaiEntry?.config?.protocols).toEqual([
-      { protocolId: 'openai-responses', enabled: true },
-    ])
+    const llmEntry = configService.getSnapshot().data.entries.find((entry) => entry.id === 'llm')
+    const llmSources = llmEntry?.config?.sources as Array<Record<string, unknown>> | undefined
+    expect(llmSources?.[0]?.baseUrl).toBe('https://api.openai.com')
+    expect(llmSources?.[0]?.protocols).toEqual([{ protocolId: 'openai-responses', enabled: true }])
   })
 
   it('discovers and configures google-generate-content (/v1beta/models with x-goog-api-key) and projects llm/listModels capabilities', async () => {
@@ -514,10 +521,10 @@ describe('Phase 1: onboardingStatus, llm/quickSetup, system plugin fallbacks, an
     expect(setupRes.status).toBe(HTTP_OK)
     expect(setupRes.json.result?.packageName).toBe('@elysia-ai/plugin-llm')
     expect(setupRes.json.result?.sourceId).toBe('gemini')
-    expect(setupRes.json.result?.entryId).toBe('llm-gemini')
+    expect(setupRes.json.result?.entryId).toBe('llm')
     expect(setupRes.json.result?.defaultModel).toBe('gemini/gemini-2.5-flash')
 
-    // llm/listModels projects nested capabilities.* fields from LlmModelInfo accurately.
+    // llm/listModels projects nested capabilities.* fields and source/protocol metadata.
     const disposeLlm = harness.boot.kernel.root.provide('llm', {
       listModels: () => [
         {
@@ -539,6 +546,8 @@ describe('Phase 1: onboardingStatus, llm/quickSetup, system plugin fallbacks, an
     const listModelsRes = await invokeControlPlaneRpc<{
       readonly items: readonly {
         readonly id: string
+        readonly sourceDisplayName?: string
+        readonly protocolId?: string
         readonly contextWindow?: number
         readonly maxOutputTokens?: number
         readonly supportsTools?: boolean
@@ -552,11 +561,109 @@ describe('Phase 1: onboardingStatus, llm/quickSetup, system plugin fallbacks, an
       providerId: 'gemini',
       modelName: 'gemini-2.5-flash',
       displayName: 'Gemini 2.5 Flash',
+      sourceDisplayName: 'Google Gemini',
+      protocolId: 'google-generate-content',
       contextWindow: 1_048_576,
       maxOutputTokens: 65_536,
       supportsTools: true,
       supportsVision: true,
       supportsReasoning: true,
+    })
+
+    // llm/setDefaultModel rejects unknown models with 400 and persists live models.
+    const unknownDefaultRes = await invokeControlPlaneRpc(harness.webui, 'llm/setDefaultModel', {
+      modelId: 'gemini/non-existent-model',
+    })
+    expect(unknownDefaultRes.status).toBe(HTTP_BAD_REQUEST)
+    expect(unknownDefaultRes.json.error?.message).toContain('未在当前可用模型列表中')
+
+    const validDefaultRes = await invokeControlPlaneRpc<{
+      readonly defaultModel: string
+      readonly rev: number
+    }>(harness.webui, 'llm/setDefaultModel', {
+      modelId: 'gemini/gemini-2.5-flash',
+    })
+    expect(validDefaultRes.status).toBe(HTTP_OK)
+    expect(validDefaultRes.json.result?.defaultModel).toBe('gemini/gemini-2.5-flash')
+    expect(validDefaultRes.json.result?.rev).toBeGreaterThanOrEqual(1)
+  })
+
+  it('migrates legacy plugin-llm config preserving customProtocols on quickSetup and treats empty sources[] as unconfigured', async () => {
+    const harness = await createTempWebuiHarness(cleanups, {
+      configData: {
+        schemaVersion: 2,
+        strictSecrets: true,
+        entries: [
+          {
+            id: 'webui',
+            plugin: '@elysia-ai/plugin-webui',
+            enabled: true,
+            required: true,
+            config: { auth: { mode: 'token', adminToken: `\${secret:webui.admin_token}` } },
+          },
+          {
+            id: 'llm',
+            plugin: '@elysia-ai/plugin-llm',
+            enabled: true,
+            config: {},
+          },
+        ],
+      },
+      secrets: { legacy_key: 'sk-legacy-123' },
+    })
+
+    // Empty config {} has 0 sources -> needsSetup is true
+    const emptyStatus = await invokeControlPlaneRpc<{
+      readonly hasConfiguredLlmProvider: boolean
+      readonly needsSetup: boolean
+      readonly configuredProviders: readonly unknown[]
+    }>(harness.webui, 'agent/onboardingStatus', {})
+    expect(emptyStatus.status).toBe(HTTP_OK)
+    expect(emptyStatus.json.result?.hasConfiguredLlmProvider).toBe(false)
+    expect(emptyStatus.json.result?.needsSetup).toBe(true)
+    expect(emptyStatus.json.result?.configuredProviders).toEqual([])
+
+    // Patch entry with legacy single-source config + customProtocols
+    const configService = harness.boot.kernel.root.get('config', true) as ConfigServiceTestView
+    const snapshotRev = (configService.getSnapshot() as unknown as { readonly rev: number }).rev
+    await invokeControlPlaneRpc(harness.webui, 'plugins/updateEntry', {
+      expectedRev: snapshotRev,
+      entryId: 'llm',
+      patch: {
+        config: {
+          sourceId: 'legacy-src',
+          displayName: 'Legacy Channel',
+          baseUrl: 'https://legacy.example.com',
+          apiKey: `\${secret:legacy_key}`,
+          protocols: [{ protocolId: 'openai-chat-completions', enabled: true }],
+          models: ['legacy-1'],
+          customProtocols: {
+            'my-custom': { id: 'my-custom', name: 'My Custom' },
+          },
+        },
+      },
+    })
+
+    // quickSetup with a second source migrates legacy config to sources[] and preserves customProtocols
+    const setupRes = await invokeControlPlaneRpc<{ readonly entryId: string }>(
+      harness.webui,
+      'llm/quickSetup',
+      {
+        protocol: 'openai-chat-completions',
+        baseUrl: 'https://second.example.com',
+        apiKey: 'sk-second-key-1234',
+        sourceId: 'second-src',
+        modelId: 'second-model',
+      },
+    )
+    expect(setupRes.status).toBe(HTTP_OK)
+    expect(setupRes.json.result?.entryId).toBe('llm')
+
+    const llmEntry = configService.getSnapshot().data.entries.find((entry) => entry.id === 'llm')
+    const sources = llmEntry?.config?.sources as Array<Record<string, unknown>> | undefined
+    expect(sources?.map((item) => item.sourceId)).toEqual(['legacy-src', 'second-src'])
+    expect(llmEntry?.config?.customProtocols).toEqual({
+      'my-custom': { id: 'my-custom', name: 'My Custom' },
     })
   })
 

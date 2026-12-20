@@ -83,6 +83,8 @@ export {
   type LlmDiscoverModelsOutput,
   type LlmListModelsInput,
   type LlmListModelsOutput,
+  type LlmSetDefaultModelInput,
+  type LlmSetDefaultModelOutput,
   type McpAppsIssueSessionTokenInput,
   type McpAppsIssueSessionTokenOutput,
   type McpAppsListInput,
