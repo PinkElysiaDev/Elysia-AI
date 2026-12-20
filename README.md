@@ -2,9 +2,9 @@
 
 **以 Agent 为一等公民的新时代通用 Bot 框架核心底座**——以 **Cordis v4** 为插件与可逆副作用底座，自研跨平台协议交换层，重构现代化 Bot 插件运行时并从根源消灭 Koishi 六大痛点，将 **Agent 内核与聊天平台深度原生融合**，配合**控制面常驻、全程不重启的 WebUI**。
 
-> 当前架构状态：**三仓解耦协作体系 + 全基础能力插件化与 WebUI 2.0（已完成七轮演进与全面代码审计加固）**：
-> - **`Elysia-AI`（本仓，L0–L5 极简核心底座 + 5 个系统核心插件）**：**15 个 TypeScript Workspace 包**（9 个基础包含私有测试夹具 `@elysia-ai/test-utils` + 5 个全插件化系统能力包 `@elysia-ai/plugin-{webui,database,runtime,agent,bot-agent}` + `apps/cli`），**11 张核心数据库表**；支持 `schemaVersion: 2` 全插件声明式配置、WebUI 2.0 插件中心（双轨 `<SchemaForm />` + 作者自定义 `inline-esm` / `iframe-mcp` 前端）与 npm 实时插件市场；
-> - **`Elysia-Plugins`（同级兄弟仓，通用能力 + IM 适配器 + LLM Provider）**：**11 个官方通用插件（统一命名 `@elysia-ai/plugin-*`）+ `apps/starter` 零代码起步工程**（`plugin-memory`、`plugin-mcp`、`plugin-tts`、`plugin-tools-core`、5 大 IM 适配器 `plugin-adapter-{onebot,telegram,discord,lark,satori}`、2 大 LLM Provider `plugin-llm-{openai,anthropic}`），归属 **3 张插件表**（`memory__entries`、`memory__extraction_cursors`、`tts__channels`）；
+> 当前架构状态：**三仓解耦协作体系 + 全基础能力插件化、WebUI 3.0 与大自在天多协议模型底座**：
+> - **`Elysia-AI`（本仓，L0–L5 核心底座 + 6 个零 Cordis 独立协议基础包 + 6 个内置插件）**：**22 个 TypeScript Workspace 包**（8 个 L0–L5 核心包 + 6 个可独立发布的零 Cordis 协议基础包 `@elysia-ai/maheshvara` 与 `@elysia-ai/protocol-{openai,responses,anthropic,gemini,custom}` + 私有测试夹具 `@elysia-ai/test-utils` + 5 个系统核心插件 `@elysia-ai/plugin-{webui,database,runtime,agent,bot-agent}` + 统一协议中心模型插件 `@elysia-ai/plugin-llm` + `apps/cli`），**12 张核心数据库表**；支持 `schemaVersion: 2` 全插件声明式配置、WebUI 3.0 协议优先开屏引导与插件中心（双轨 `<SchemaForm />` + 作者自定义 `inline-esm` / `iframe-mcp` 前端）与 npm 实时插件市场；
+> - **`Elysia-Plugins`（同级兄弟仓，通用能力 + IM 适配器 + 零代码模板）**：**9 个官方通用插件（统一命名 `@elysia-ai/plugin-*`）+ `apps/starter` 零代码起步工程**（`plugin-memory`、`plugin-mcp`、`plugin-tts`、`plugin-tools-core`、5 大 IM 适配器 `plugin-adapter-{onebot,telegram,discord,lark,satori}`；LLM 协议接入已收敛至核心仓 `@elysia-ai/plugin-llm`），归属 **3 张插件表**（`memory__entries`、`memory__extraction_cursors`、`tts__channels`）；
 > - **`Elysia-Vtuber`（同级兄弟仓，B 站直播与 VTuber 套件）**：**5 个直播官方插件**（`plugin-adapter-bililive`、`plugin-audio`、`plugin-live2d`、`plugin-jukebox`、`plugin-live-studio`）+ **1 个可选跨平台 C++20 原生音频执行器**（`native/audio-executor`；Live2D 全面采用跨平台 WebGL2 渲染，零 C++ 图形依赖），归属 **10 张插件表**。
 > - **统一插件命名约定**：官方/系统插件统一采用 `@elysia-ai/plugin-<name>`，社区插件统一采用 `elysia-ai-plugin-<name>`（或 `@<scope>/elysia-ai-plugin-<name>`），可通过 WebUI 2.0「插件市场」标签或 `elysia plugin search|install|remove` 直接从 npm 检索安装。
 
@@ -38,12 +38,13 @@
                               │
   ┌───────────────────────────┴──────────────────┐  ┌───────────────────┐
   │ @elysia-ai/database（Kysely · SQLite / PG）  │  │ @elysia-ai/webui  │
-  │  11 张核心表 · 显式 SQL 迁移与严格安全守卫    │  │ 常驻控制平面(Hono) │
+  │  12 张核心表 · 显式 SQL 迁移与严格安全守卫    │  │ 常驻控制平面(Hono) │
   └──────────────────────────────────────────────┘  │ 不依赖 DB、零重启 │
                                                     └───────────────────┘
   ═══════════════════════════════════════════════════════════════════════
   底座：@elysia-ai/kernel（Cordis v4 精确锁版 + V6 补丁 · JSONC 热协调）
-  扩展：Elysia-Plugins（11 通用插件 + starter）｜ Elysia-Vtuber（5 直播插件 + C++20 音频执行器）
+  协议：@elysia-ai/maheshvara + @elysia-ai/protocol-{openai,responses,anthropic,gemini,custom} → @elysia-ai/plugin-llm
+  扩展：Elysia-Plugins（9 通用插件 + starter）｜ Elysia-Vtuber（5 直播插件 + C++20 音频执行器）
 ```
 
 ---
@@ -59,7 +60,7 @@ pnpm install --frozen-lockfile
 pnpm run build
 pnpm run build:capabilities-manifest
 
-# 2. 构建通用插件仓（含 IM 适配器、LLM Provider、Memory/MCP/TTS 与零代码模板 starter）
+# 2. 构建通用插件仓（含 IM 适配器、Memory/MCP/TTS/Tools-Core 与零代码模板 starter）
 cd ../Elysia-Plugins
 pnpm install --frozen-lockfile
 pnpm run build
@@ -84,7 +85,7 @@ node apps/cli/dist/bin.js start --config ../Elysia-Plugins/apps/starter/elysia.c
 
 ```bash
 # Core 仓构建与 6 道核心质量门禁（G1 ~ G6）
-pnpm run build                        # G6: 全量构建 15 个核心 Workspace 包（含 5 个系统插件 + Vite 7 WebUI 2.0）
+pnpm run build                        # G6: 全量构建 22 个核心 Workspace 包（含 6 个独立协议包、6 个内置插件与 Vite 7 WebUI 3.0）
 pnpm run build:capabilities-manifest  # G2: 校验并生成 dist/capabilities-manifest.json 供兄弟仓核对
 pnpm run typecheck                    # G1: 全仓 TypeScript 5.9 严格类型检查（erasableSyntaxOnly: true）
 pnpm run lint:format                  # G1: Biome 格式化与静态规范检查（biome check .）
@@ -113,7 +114,7 @@ pnpm run test:pg                      # G4/PG: 配合 docker-compose.test.yml + 
 | **数据** | `docs/30-data/` | **11 张核心数据库表**全量 DDL（SQLite/PG）、四分存储模型、显式 SQL 迁移与插件表隔离策略 | [数据库表结构 DDL](docs/30-data/30-database-schema.md) |
 | **子模块分页** | `docs/40-modules/` | **19 份独立子模块规范**，覆盖 `kernel / protocol / runtime / agent / webui / ops` 六大域 | [子模块分页总索引](docs/40-modules/40-index.md) |
 | **工程与路线** | `docs/50-engineering/` | 分层测试策略、质量门禁、三仓验证矩阵、垂直切片路线图与核心风险登记 | [测试策略与质量门禁](docs/50-engineering/50-testing-and-quality.md) |
-| **通用插件仓** | `Elysia-Plugins/docs/` | 11 个官方通用插件规范（含四维长期记忆 `plugin-memory`、MCP 客户端 `plugin-mcp`、多通道 TTS `plugin-tts`） | `Elysia-Plugins/docs/README.md` |
+| **通用插件仓** | `Elysia-Plugins/docs/` | 9 个官方通用插件规范（含四维长期记忆 `plugin-memory`、MCP 客户端 `plugin-mcp`、多通道 TTS `plugin-tts`） | `Elysia-Plugins/docs/README.md` |
 | **B 站直播套件** | `Elysia-Vtuber/docs/60-vtuber-plugins/` | 5 个官方 L6 直播插件（B 站三模适配器、双总线音频、跨平台 WebGL2 Live2D、点歌台、导播台/OBS）+ C++20 原生音频执行器 | `Elysia-Vtuber/docs/60-vtuber-plugins/60-vtuber-suite-overview.md` |
 
 ---

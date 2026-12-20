@@ -21,7 +21,7 @@
 | 维度 | 权威约定 |
 |---|---|
 | **所属核心包** | `@elysia-ai/agent`（L3 层） |
-| **首批模型插件** | `@elysia-ai/plugin-llm-anthropic`、`@elysia-ai/plugin-llm-openai`（L6 层官方插件） |
+| **统一多协议模型插件** | `@elysia-ai/plugin-llm`（位于 `Elysia-AI/plugins/plugin-llm`，由 6 个零 Cordis 独立协议基础包 `@elysia-ai/maheshvara` 与 `@elysia-ai/protocol-{openai,responses,anthropic,gemini,custom}` 驱动，全面取代原独立 OpenAI / Anthropic 插件） |
 | **暴露服务键** | `ctx.llm`（`LlmService`）、`ctx.agent`（`AgentService`） |
 | **允许强依赖（`inject`）** | `ctx.llm`：`['config']`；`ctx.agent`：`['config', 'db', 'llm']` |
 | **可选能力探测** | 无（纯内核，不探查上层 Bot 或 WebUI 服务） |
@@ -123,8 +123,9 @@ stateDiagram-v2
 flowchart LR
     TM["TurnMachine\n(@elysia-ai/agent)"] -->|"LlmStreamRequest\n(ContentBlock[])"| WF["waterfall: llm/stream\n(路由 / 脱敏 / 降级)"]
     WF --> REG["LlmService (ctx.llm)\nProvider 注册表 + TokenMeter"]
-    REG --> A["@elysia-ai/plugin-llm-anthropic\n(Claude / DeepSeek / GLM Anthropic 协议)"]
-    REG --> O["@elysia-ai/plugin-llm-openai\n(OpenAI / 兼容网关 / Ollama)"]
+    REG --> LLM["@elysia-ai/plugin-llm\n(多协议 ModelSource + 多 Key 调度 + wireOverrides)"]
+    LLM --> MAH["@elysia-ai/maheshvara (Core 2 大自在天 v2 IR)\n84-op DSL 3 VM · ConversionPolicy v2 · ContinuationCodec"]
+    MAH --> PRESETS["@elysia-ai/protocol-{openai,responses,anthropic,gemini,custom}\n(Chat / Responses / Anthropic / Gemini / 自定义 EAPI v5 包)"]
     REG --> C["第三方自定义 LlmProvider\n仅需实现 stream()"]
 ```
 
@@ -429,22 +430,37 @@ export const AgentLoopConfigSchema = z.object({
   shutdownGraceMs: z.number().int().min(500).max(60_000).default(10_000),
 })
 
-export const AnthropicProviderConfigSchema = z.object({
-  baseUrl: z.string().url().default('https://api.anthropic.com'),
-  apiKey: z.string().min(1).meta({ secret: true }),
-  protocolHeaders: z.record(z.string(), z.string()).default({}),
-  models: z.array(z.string()).default(['claude-sonnet-4-5', 'claude-opus-4-1']),
+export const WireOverrideSchema = z.object({
+  setHeaders: z.record(z.string(), z.string()).optional(),
+  removeHeaders: z.array(z.string()).optional(),
+  setBody: z.record(z.string(), z.unknown()).optional(),
+  removeBody: z.array(z.string()).optional(),
+  transformExpr: z.record(z.string(), z.unknown()).optional(),
 })
 
-export const OpenAIProviderConfigSchema = z.object({
-  baseUrl: z.string().url().default('https://api.openai.com/v1'),
-  apiKey: z.string().min(1).meta({ secret: true }),
-  wireApi: z.enum(['responses', 'chat_completions']).default('responses'),
-  models: z.array(z.string()).default(['gpt-5', 'gpt-4.1']),
+export const LlmSourceConfigSchema = z.object({
+  sourceId: z.string().min(1).default('openai'),
+  displayName: z.string().min(1).default('OpenAI / 兼容模型源'),
+  baseUrl: z.string().url().default('https://api.openai.com'),
+  apiKey: z.string().min(1).meta({ secret: true }).optional(),
+  protocols: z
+    .array(
+      z.object({
+        protocolId: z.string().min(1),
+        enabled: z.boolean().default(true),
+        pathOverride: z.string().optional(),
+        wireOverrides: WireOverrideSchema.optional(),
+      }),
+    )
+    .default([{ protocolId: 'openai-chat-completions', enabled: true }]),
+  models: z.array(z.union([z.string().min(1), z.record(z.string(), z.unknown())])).default(['gpt-4.1']),
+  customProtocols: z.record(z.string(), z.record(z.string(), z.unknown())).optional(),
 })
 ```
 
-> 注：`@elysia-ai/plugin-llm-anthropic` 通过可配置 `baseUrl` 与 `models` 同时覆盖原生 Claude、DeepSeek Anthropic 兼容端点与 GLM Anthropic 兼容端点；`@elysia-ai/plugin-llm-openai` 通过 `wireApi` 同时覆盖 OpenAI Responses API、传统 Chat Completions 兼容网关与本地 Ollama。
+> 注：**协议中心架构（大自在天 Core 2 + `@elysia-ai/plugin-llm`）**：
+> - 6 个零 Cordis 独立基础包位于 `Elysia-AI/packages/`：`@elysia-ai/maheshvara`（Core 2 `大自在天` v2 语义 IR、EAPI v5 `Spec` 校验器、84 操作码 `DSL 3` 编译器与字节码 VM、`ConversionPolicy` v2、`ContinuationCodec`、`ProtocolTransport` 与路径去重 `discoverSourceModels()`）与 5 个协议包 `@elysia-ai/protocol-{openai,responses,anthropic,gemini,custom}`。
+> - 统一模型插件 `@elysia-ai/plugin-llm`（位于 `Elysia-AI/plugins/plugin-llm`）全面取代早期独立厂商插件，单一 `ModelSource` 条目可同时绑定多条内置或自定义 EAPI v5 协议（OpenAI Chat Completions / OpenAI Responses / Anthropic Messages / Google Gemini GenerateContent / `custom:*`）、支持多 Key 轮询与熔断、支持任意层级的声明式 `wireOverrides`（含 JSON Pointer `setBody`/`removeBody` 与 DSL 3 `transformExpr`），并通过软探测 `ctx.webui` 额外暴露 `llmSource/previewWire`（请求线级干跑预览）与 `llmSource/verifyCustomProtocol`（自定义协议包校验与离线样例验签）两项控制面 RPC。
 
 ---
 

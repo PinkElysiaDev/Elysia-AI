@@ -23,7 +23,7 @@ flowchart TB
     direction LR
     CLI["@elysia-ai/cli<br/>唯一 CLI + 双进程守护"]
     STARTER["@elysia-ai/starter<br/>零代码模板应用"]
-    PLUGINS["官方插件<br/>adapter-onebot · llm-anthropic<br/>llm-openai · tools-core<br/>(扩展: telegram/discord/lark/satori)"]
+    PLUGINS["官方插件<br/>plugin-llm · adapter-onebot<br/>tools-core · memory/mcp/tts<br/>(扩展: telegram/discord/lark/satori)"]
   end
 
   subgraph L5["L5 · 独立控制平面 (Control Plane)"]

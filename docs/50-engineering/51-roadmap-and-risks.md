@@ -65,7 +65,7 @@ flowchart LR
 
 #### M2 · 协议、精简运行时与首个真机闭环
 
-- **交付包**：`@elysia-ai/protocol`、`@elysia-ai/plugin-adapter-onebot`、`@elysia-ai/runtime`、`@elysia-ai/agent`（最小内核）、`@elysia-ai/plugin-llm-anthropic`、`@elysia-ai/plugin-llm-openai`、`@elysia-ai/plugin-tools-core`（首批 3 个工具）、`@elysia-ai/bot-agent`（基础融合）
+- **交付包**：`@elysia-ai/protocol`、`@elysia-ai/plugin-adapter-onebot`、`@elysia-ai/runtime`、`@elysia-ai/agent`（最小内核）、`@elysia-ai/maheshvara` + `@elysia-ai/protocol-{openai,responses,anthropic,gemini,custom}` + `@elysia-ai/plugin-llm`（统一协议中心模型底座）、`@elysia-ai/plugin-tools-core`（首批 3 个工具）、`@elysia-ai/bot-agent`（基础融合）
 - **核心交付项**：
   1. **`@elysia-ai/protocol` + `@elysia-ai/plugin-adapter-onebot`**：落地 Universal 实体、Methods 元表、Element(h) 富消息 AST、Encoder、持久 `ChannelTarget` 与 `ctx.protocol`；实现 OneBot v11 一等适配器（支持反向 WS / 正向 WS / HTTP，开箱对接 NapCat / LLOneBot 等主流 QQ 实现）。
   2. **`@elysia-ai/runtime` 核心**：落地 `ctx.runtime` 入站管线、`InboundSession` 原型焊接 `[Context.filter]`、可配置 `author.isSelf` 防回声策略与 `MAX_DEPTH = 64` 护栏；落地独立 Filter AST 引擎（`ctx.filters`，含空值 `false`、空对象拒绝与大集合 `Set` 编译）；落地 `ctx.commands`（Tokenizer + Zod 参数 + 自动帮助）、`ctx.permissions`（动态等级 + 基础策略表）、`ctx.identity`（跨平台账号映射）与 `ctx.i18n` 基础文案。

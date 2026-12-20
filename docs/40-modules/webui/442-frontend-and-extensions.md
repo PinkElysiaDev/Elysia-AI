@@ -676,9 +676,9 @@ Vite 7 构建 `@elysia-ai/webui-client` 时，自动生成 `dist/client-manifest
 
 在 WebUI 2.0「一切基础能力皆插件」的基础上，WebUI 3.0 将控制台交互彻底升级为**「以 Agent 为核心、展开侧栏即可精细治理任一插件」**的双层体验：
 
-1. **Agent 核心主入口与开屏一键直连（`SplashOnboardingPage` → `AgentWorkspacePage`）**：
-   - **首次进入 / 未就绪开屏（`/welcome` 或 `/` 自动态）**：控制面通过 `agent/onboardingStatus` 实时探测 `ctx.llm` 与默认模型就绪态。若尚未配置可用大模型，首屏直接呈现沉浸式开屏引导界面——点击交互后展开极简 **Base URL + API Key** 快速接入面板（内置 OpenAI、DeepSeek、SiliconFlow、OpenRouter、Anthropic、Ollama 一键预设与 `llm/discoverModels` 在线拉取模型列表）。
-   - **单步原子接入（`llm/quickSetup`）**：提交后后端在一次调用内完成密钥安全落盘（`data/secrets.json`）、创建或更新 `@elysia-ai/plugin-llm-openai` / `@elysia-ai/plugin-llm-anthropic` 条目、写入 `@elysia-ai/plugin-agent` 的 `defaultModel` 并触发 L1 热生效，前端随即直入全屏 **Agent 对话主工作区（`/chat`，`AgentWorkspacePage`）**。
+1. **Agent 核心主入口与协议优先开屏直连（`SplashOnboardingPage` → `AgentWorkspacePage`）**：
+   - **首次进入 / 未就绪开屏（`/welcome` 或 `/` 自动态）**：控制面通过 `agent/onboardingStatus` 实时探测 `ctx.llm` 与默认模型就绪态。若尚未配置可用大模型，首屏直接呈现沉浸式开屏引导界面——点击交互后展开**协议优先（Protocol-First）**极简快速接入面板：支持直接选择内置标准协议（`openai-chat-completions` / `openai-responses` / `anthropic-messages` / `google-generate-content`）或一键套用 OpenAI、DeepSeek、SiliconFlow、OpenRouter、Anthropic、Gemini、Ollama 预设，实时展示最终请求端点预览（`quick-setup-endpoint-preview`），并通过 `llm/discoverModels`（底层复用 `@elysia-ai/maheshvara` 去重 `discoverSourceModels()`，支持尾斜杠原样路径）在线拉取可用模型列表。
+   - **单步原子接入（`llm/quickSetup`）**：提交后后端在一次调用内完成密钥安全落盘（`data/secrets.json`）、创建或更新统一多协议模型源 **`@elysia-ai/plugin-llm`** 条目（含标准化 `baseUrl`、`protocols[]` 与初始 `models[]`）、写入 `@elysia-ai/plugin-agent` 的 `defaultModel` 并触发 L1 热生效，前端随即直入全屏 **Agent 对话主工作区（`/chat`，`AgentWorkspacePage`）**。后续进入 `/plugin/%40elysia-ai%2Fplugin-llm` 专属插件工作台还可进一步配置多协议路由、多 Key 调度、任意 `wireOverrides`，并调用 `llmSource/previewWire`（线级请求预览）与 `llmSource/verifyCustomProtocol`（自定义 EAPI v5 协议校验与离线验签）。
    - **默认折叠侧栏（56px Icon Rail）**：进入 `AgentWorkspacePage` 后左侧导航默认收起为 56px 极简图标栏，把 96% 视口留给多会话线程、流式思维链、工具调用轨迹与内联高危审批条；`系统状态与诊断`（`/system/health`）与 `实时日志流`（`/system/logs`）收敛至侧栏底部「系统运维」分区，不再抢占首页。
 2. **全已配置插件侧栏直达与纯目录化「插件中心」**：
    - **所有已配置插件与 5 大核心底座插件均拥有独立侧栏项**：展开侧栏后，除顶部 `Agent 对话` 与 `插件中心` 外，按分类分组（`核心底座 / 大模型与认知 / 工具与 MCP / 聊天平台 / 直播与语音`）直接列出 `entries[]` 中已配置的全部插件以及 5 个系统核心底座插件（`@elysia-ai/plugin-webui`、`@elysia-ai/plugin-database`、`@elysia-ai/plugin-runtime`、`@elysia-ai/plugin-agent`、`@elysia-ai/plugin-bot-agent`），每个条目附带实时 Fiber 健康呼吸点。尚未添加实例的可选插件保持收纳于「插件中心」，避免侧栏杂乱。

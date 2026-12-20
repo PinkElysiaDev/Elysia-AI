@@ -147,12 +147,18 @@
     },
     {
       "id": "llm-openai-prod",
-      "plugin": "@elysia-ai/plugin-llm-openai",
+      "plugin": "@elysia-ai/plugin-llm",
       "enabled": true,
       "group": "providers",
       "config": {
+        "sourceId": "openai",
+        "displayName": "OpenAI",
+        "baseUrl": "https://api.openai.com",
         "apiKey": "${env:OPENAI_API_KEY}",
-        "baseUrl": "https://api.openai.com/v1"
+        "protocols": [
+          { "protocolId": "openai-responses", "enabled": true }
+        ],
+        "models": ["gpt-5", "gpt-4.1"]
       }
     },
     {

@@ -1,6 +1,6 @@
 # 12 · 三仓架构、文件树与依赖规则（Multi-Repo Topology & Dependency Boundaries）
 
-> **一句话总结**：Elysia-AI 采用**三仓解耦的 pnpm 10 多仓协作体系**——**`Elysia-AI`（本仓，15 个工作区包：9 个 L0–L5 核心包 + 5 个系统能力插件 `@elysia-ai/plugin-{webui,database,runtime,agent,bot-agent}` + CLI，11 张核心表）**、**`Elysia-Plugins`（11 个通用能力/IM 适配器/LLM Provider 官方插件 `@elysia-ai/plugin-*` + `apps/starter`，3 张插件表）**、**`Elysia-Vtuber`（5 个 B 站直播官方插件 + 1 个可选 C++20 原生音频执行器 `native/audio-executor`，10 张插件表）**。用物理仓库与目录划分边界、用 `package.json` `exports` 封死私有路径、用默认 `link:../...` 实时软链接 + `ensure-built` 新鲜度守卫实现本地零漂移联调，并用 **6 条 CI 强制依赖红线**确保架构永不腐化。
+> **一句话总结**：Elysia-AI 采用**三仓解耦的 pnpm 10 多仓协作体系**——**`Elysia-AI`（本仓，22 个工作区包：8 个 L0–L5 核心包 + 6 个零 Cordis 独立协议基础包 `@elysia-ai/maheshvara` 与 `@elysia-ai/protocol-{openai,responses,anthropic,gemini,custom}` + 私有夹具 `_test-utils` + 5 个系统能力插件 `@elysia-ai/plugin-{webui,database,runtime,agent,bot-agent}` + 统一协议中心模型插件 `@elysia-ai/plugin-llm` + CLI，12 张核心表）**、**`Elysia-Plugins`（9 个通用能力/IM 适配器官方插件 `@elysia-ai/plugin-*` + `apps/starter`，3 张插件表）**、**`Elysia-Vtuber`（5 个 B 站直播官方插件 + 1 个可选 C++20 原生音频执行器 `native/audio-executor`，10 张插件表）**。用物理仓库与目录划分边界、用 `package.json` `exports` 封死私有路径、用默认 `link:../...` 实时软链接 + `ensure-built` 新鲜度守卫实现本地零漂移联调，并用 **6 条 CI 强制依赖红线**确保架构永不腐化。
 >
 > **生活化类比**：如果把代码仓库比作一座现代化精装大楼，**目录结构就是承重墙与功能分区图，依赖红线就是建筑消防规范**——水电井（`kernel`）、地下管网（`database`/`protocol`）、业务楼层（`runtime`/`agent`/`bot-agent`）和顶楼独立塔台（`webui`）各归其位；谁也不能私自敲墙打洞接飞线（跨包引用内部文件或反向循环依赖），消防验收脚本（CI 门禁）每天巡检，发现违建当场拒收 PR。
 
@@ -12,12 +12,12 @@
 
 ```text
 <workspace-parent>/
-├── Elysia-AI/                            # L0–L5 极简核心底座（10 个包，12 张核心表）
-├── Elysia-Plugins/                       # L6 通用能力 + IM 适配器 + LLM Provider + starter（12 个包，3 张插件表）
+├── Elysia-AI/                            # L0–L5 核心底座 + 6 个零 Cordis 协议包 + 6 个内置插件 + CLI（22 个包，12 张核心表）
+├── Elysia-Plugins/                       # L6 通用能力 + IM 适配器 + starter（10 个包，3 张插件表）
 └── Elysia-Vtuber/                        # L6 B 站直播套件 + C++20 音频执行器（5 个 TS 包 + 1 个 Native，10 张插件表）
 ```
 
-本仓（`Elysia-AI`）划分为 `packages/`（9 个核心包，含 8 个 L0–L5 核心包与 1 个私有测试夹具包 `_test-utils`）、`apps/`（`cli` 唯一可执行入口）、`tests/`（集成 / Playwright E2E / L4 混沌脚本）、`patches/`（底座最小补丁）、`scripts/`（工程与架构门禁）、`.github/workflows/`（CI 与 Nightly 流水线）与 `docs/`（设计文档）七大顶层目录。
+本仓（`Elysia-AI`）划分为 `packages/`（15 个基础包，含 8 个 L0–L5 核心包、6 个零 Cordis 独立可发布协议基础包与 1 个私有测试夹具包 `_test-utils`）、`plugins/`（5 个系统核心插件与 1 个统一协议中心模型插件 `@elysia-ai/plugin-llm`）、`apps/`（`cli` 唯一可执行入口）、`tests/`（集成 / Playwright E2E / L4 混沌脚本）、`patches/`（底座最小补丁）、`scripts/`（工程与架构门禁）、`.github/workflows/`（CI 与 Nightly 流水线）与 `docs/`（设计文档）八大顶层目录。
 
 ```text
 Elysia-AI/
@@ -47,7 +47,7 @@ Elysia-AI/
 ├── tests/                                # 跨包集成测试 (integration/)、Playwright E2E (e2e/)、L4 混沌 (chaos/)
 ├── docs/                                 # 完整架构、契约、数据、19 模块规范与工程门禁文档
 │
-├── packages/                             # ═══ 9 个核心包 (8 个 L0–L5 核心包 + 私有测试夹具 _test-utils) ═══
+├── packages/                             # ═══ 15 个基础包 (8 个 L0–L5 核心包 + 6 个零 Cordis 协议包 + _test-utils) ═══
 │   ├── kernel/                           # L0 · @elysia-ai/kernel（全仓唯一 import 'cordis' 的包）
 │   │   ├── package.json
 │   │   └── src/
@@ -209,9 +209,36 @@ Elysia-AI/
 │   │       ├── components/               # Radix/Base UI 封装、ConfirmDialog、Zod 动态表单、可视化过滤器、McpAppSandbox iframe
 │   │       └── pages/                    # Dashboard / Chat / Config / Filters / Permissions / Channels / Memory / Logs
 │   │
+│   ├── maheshvara/                       # L0 独立零 Cordis 包 · @elysia-ai/maheshvara（大自在天 Core 2 协议引擎）
+│   │   ├── package.json                  # 零 Cordis / 零 Elysia 运行时依赖，可独立发布至 npm
+│   │   └── src/
+│   │       ├── value/                    # 零依赖原始 JSON Value 引擎与 RFC 6901 JSON Pointer 操作
+│   │       ├── core/                     # Core 2 (大自在天 v2) 语义 IR、ContinuationCodec 续传编解码
+│   │       ├── spec/                     # EAPI v5 Spec 结构校验器与规范化诊断
+│   │       ├── dsl/                      # 84 操作码 DSL 3 编译器与确定性字节码虚拟机
+│   │       ├── conversion/               # ConversionPolicy v2 声明式线级/语义级改写规则引擎
+│   │       ├── package/                  # EAPI v5 协议包加载、离线样例验签与编译缓存
+│   │       └── transport/                # ProtocolTransport (SSE/JSON 传输) 与去重 discoverSourceModels()
+│   │
+│   ├── protocol-openai/                  # L1 独立零 Cordis 包 · @elysia-ai/protocol-openai (OpenAI Chat Completions 预设)
+│   ├── protocol-responses/               # L1 独立零 Cordis 包 · @elysia-ai/protocol-responses (OpenAI Responses 预设)
+│   ├── protocol-anthropic/               # L1 独立零 Cordis 包 · @elysia-ai/protocol-anthropic (Anthropic Messages 预设)
+│   ├── protocol-gemini/                  # L1 独立零 Cordis 包 · @elysia-ai/protocol-gemini (Google Gemini GenerateContent 预设)
+│   ├── protocol-custom/                  # L2 独立零 Cordis 包 · @elysia-ai/protocol-custom (ProtocolRegistry / 自定义协议包 / WireOverrideSpec)
+│   │
 │   └── _test-utils/                      # 私有测试夹具包 (@elysia-ai/test-utils，private: true 不发布)
 │       ├── package.json
 │       └── src/                          # createTestKernel / createMemoryDb / MockAdapter / MockLlm / Workspace
+│
+├── plugins/                              # ═══ 5 个系统核心插件 + 1 个统一多协议模型插件 ═══
+│   ├── plugin-database/                  # L1 系统包装插件 · @elysia-ai/plugin-database
+│   ├── plugin-runtime/                   # L2 系统包装插件 · @elysia-ai/plugin-runtime
+│   ├── plugin-agent/                     # L3 系统包装插件 · @elysia-ai/plugin-agent
+│   ├── plugin-bot-agent/                 # L4 系统包装插件 · @elysia-ai/plugin-bot-agent
+│   ├── plugin-webui/                     # L5 系统包装插件 · @elysia-ai/plugin-webui
+│   └── plugin-llm/                       # L6 统一多协议模型源插件 · @elysia-ai/plugin-llm（取代原独立 OpenAI/Anthropic 插件）
+│       ├── package.json                  # 依赖 @elysia-ai/maheshvara + @elysia-ai/protocol-custom + @elysia-ai/agent
+│       └── src/                          # 多协议 ModelSource / 多 Key 调度 / wireOverrides / llmSource/* RPC / 混合 UI
 │
 └── apps/                                 # ═══ L6 · Core CLI 可执行入口 ═══
     └── cli/                              # @elysia-ai/cli（唯一 CLI 入口 + 双进程轻量守护，处理退出码 51）
@@ -226,7 +253,7 @@ Elysia-AI/
 同级兄弟仓目录速览：
 
 ```text
-Elysia-Plugins/                           # ═══ 11 个通用官方插件 + 1 个零代码模板（3 张插件表） ═══
+Elysia-Plugins/                           # ═══ 9 个通用官方插件 + 1 个零代码模板（3 张插件表） ═══
 ├── sibling-refs.json                     # CI 锁定兄弟仓 Elysia-AI 引用版本
 ├── docs/                                 # README.md / 61-plugin-memory.md / 62-plugin-mcp.md / 65-plugin-tts.md
 ├── plugins/
@@ -238,11 +265,9 @@ Elysia-Plugins/                           # ═══ 11 个通用官方插件 +
 │   ├── adapter-telegram/                 # @elysia-ai/plugin-adapter-telegram（Telegram Bot API 轮询/Webhook 与流式编辑）
 │   ├── adapter-discord/                  # @elysia-ai/plugin-adapter-discord（Discord Gateway v10 与交互组件）
 │   ├── adapter-lark/                     # @elysia-ai/plugin-adapter-lark（飞书 OpenAPI 长连接与交互卡片）
-│   ├── adapter-satori/                   # @elysia-ai/plugin-adapter-satori（Satori v1 适配器与跨进程双向联邦）
-│   ├── llm-anthropic/                    # @elysia-ai/plugin-llm-anthropic（Anthropic Messages + Prompt Caching）
-│   └── llm-openai/                       # @elysia-ai/plugin-llm-openai（OpenAI Responses / Chat 兼容网关）
+│   └── adapter-satori/                   # @elysia-ai/plugin-adapter-satori（Satori v1 适配器与跨进程双向联邦）
 └── apps/
-    └── starter/                          # @elysia-ai/starter（开箱即用零代码模板项目与 skills/）
+    └── starter/                          # @elysia-ai/starter（开箱即用零代码模板项目与 skills/，默认对接核心仓 @elysia-ai/plugin-llm）
 
 Elysia-Vtuber/                            # ═══ 5 个直播插件 + 1 个原生音频执行器（10 张插件表） ═══
 ├── sibling-refs.json                     # CI 锁定兄弟仓 Elysia-AI & Elysia-Plugins 引用版本
@@ -264,32 +289,42 @@ Elysia-Vtuber/                            # ═══ 5 个直播插件 + 1 个�
 
 ## 2. 三仓核心包、官方插件与应用职责速查表
 
-三仓合计包含 **27 个 TypeScript Workspace 包**（`Elysia-AI` 10 包 + `Elysia-Plugins` 12 包 + `Elysia-Vtuber` 5 包）与 1 个可选 C++20 原生音频执行器（`Elysia-Vtuber/native/audio-executor`），命名与职责单一真相如下：
+三仓合计包含 **37 个 TypeScript Workspace 包**（`Elysia-AI` 22 包 + `Elysia-Plugins` 10 包 + `Elysia-Vtuber` 5 包）与 1 个可选 C++20 原生音频执行器（`Elysia-Vtuber/native/audio-executor`），命名与职责单一真相如下：
 
 | 仓库与分类 | 目录 | npm 包名 | 层级 | 核心职责与对外服务 |
 |---|---|---|---|---|
-| **Core (1/10)** | `Elysia-AI/packages/kernel` | `@elysia-ai/kernel` | L0 | Cordis v4 隔离外观、JSONC/Zod 配置管线（`ctx.config`）、声明式插件树加载器（`ctx.loader`）、Pino 日志桥、L0 SSRF 防护与四层作用域原语 |
-| **Core (2/10)** | `Elysia-AI/packages/database` | `@elysia-ai/database` | L1 | Kysely 类型安全数据库连接（`ctx.db`）、SQLite 默认 / PostgreSQL 16 可选驱动、**12 张核心表**显式迁移引擎、结构化 SQL 词法/语法插件守卫与 `config_revisions` 历史留档 |
-| **Core (3/10)** | `Elysia-AI/packages/protocol` | `@elysia-ai/protocol` | L1 | 跨平台消息元素/入站事件/持久 `ChannelTarget` 标准、Bot 托管（`ctx.protocol`）与 MessageEncoder 六阶段出站管线 |
-| **Core (4/10)** | `Elysia-AI/packages/runtime` | `@elysia-ai/runtime` | L2 | 传统 Bot 确定性运行时：`ctx.runtime`、`ctx.commands`、`ctx.permissions`、`ctx.filters`、`ctx.identity`、`ctx.i18n`、`ctx.scheduler` |
-| **Core (5/10)** | `Elysia-AI/packages/agent` | `@elysia-ai/agent` | L3 | 无平台层包依赖的纯 Agent 内核：`ctx.llm`、`ctx.agent`（Event-Sourced 日志、10 态 `TurnPhase` 状态机、五闸工具管道、审批、沙箱、Skill、子代理及 Memory/MCP SPI） |
-| **Core (6/10)** | `Elysia-AI/packages/bot-agent` | `@elysia-ai/bot-agent` | L4 | Bot × Agent 原生融合层（`ctx.fusion`）：旁听缓冲、防抖合批、Per-Channel 排队、Command↔Tool 双向桥、StreamHub 扇出、跨端审批 |
-| **Core (7/10)** | `Elysia-AI/packages/webui` | `@elysia-ai/webui` | L5 | 独立常驻控制平面后端（`ctx.webui`）：Hono + `ws` 网关、本地 `webui-auth.json` 鉴权、诊断/配置/审批/权限/频道端点、MCP Apps 与 `registerPublicApp` 宿主、可选只读数据视图 |
-| **Core (8/10)** | `Elysia-AI/packages/webui-client` | `@elysia-ai/webui-client` | L5 | React 19 + Vite 7 现代工作台 SPA：动态配置表单、可视化过滤器、权限/频道管理、实时流式聊天/审批视图、轻量 `SlotCore` 与 MCP 沙箱 iframe |
-| **Core (9/10)** | `Elysia-AI/packages/_test-utils` | `@elysia-ai/test-utils` | Private | 私有不发布测试基础设施：`createTestKernel`、`createMemoryDb`、`MockAdapter`、`MockLlmProvider` 与临时工作区夹具 |
-| **Core (10/10)** | `Elysia-AI/apps/cli` | `@elysia-ai/cli` | L6 | 全仓唯一可执行入口（`elysia` 命令）与双进程轻量守护进程，编排 P0→P4 冷启动、退出码 51 重启与全套运维子命令 |
-| **Plugins (1/12)** | `Elysia-Plugins/plugins/plugin-memory` | `@elysia-ai/plugin-memory` | L6 | 四维长期记忆服务（`ctx.memory`）、回合提炼、Dream 整合与身份合并重绑（`memory__entries`、`memory__extraction_cursors`） |
-| **Plugins (2/12)** | `Elysia-Plugins/plugins/plugin-mcp` | `@elysia-ai/plugin-mcp` | L6 | MCP `stdio` / `streamable_http` 客户端服务（`ctx.mcp`）与两阶段代际原子工具替换 |
-| **Plugins (3/12)** | `Elysia-Plugins/plugins/plugin-tts` | `@elysia-ai/plugin-tts` | L6 | 多通道语音合成（`ctx.tts`，支持无头 `synthesize()`、出站内容审查与可选 `ctx.audio` 播报，`tts__channels`） |
-| **Plugins (4/12)** | `Elysia-Plugins/plugins/tools-core` | `@elysia-ai/plugin-tools-core` | L6 | 官方安全内置工具集（时间/状态/Spill/Web 抓取/受控执行，按需挂载记忆工具） |
-| **Plugins (5/12)** | `Elysia-Plugins/plugins/adapter-onebot` | `@elysia-ai/plugin-adapter-onebot` | L6 | **OneBot v11** 协议适配器（正向 WS / 反向 WS / HTTP） |
-| **Plugins (6/12)** | `Elysia-Plugins/plugins/adapter-telegram` | `@elysia-ai/plugin-adapter-telegram` | L6 | Telegram Bot API 适配器（长轮询与 Webhook、流式编辑、内联按钮） |
-| **Plugins (7/12)** | `Elysia-Plugins/plugins/adapter-discord` | `@elysia-ai/plugin-adapter-discord` | L6 | Discord Gateway v10 适配器（线程、组件交互、分桶限流） |
-| **Plugins (8/12)** | `Elysia-Plugins/plugins/adapter-lark` | `@elysia-ai/plugin-adapter-lark` | L6 | 飞书 OpenAPI 适配器（WebSocket 长连接、加密验签 Webhook、交互卡片） |
-| **Plugins (9/12)** | `Elysia-Plugins/plugins/adapter-satori` | `@elysia-ai/plugin-adapter-satori` | L6 | Satori v1 适配器与跨进程双向联邦服务端/客户端（`mode: 'client' \| 'server' \| 'both'`） |
-| **Plugins (10/12)** | `Elysia-Plugins/plugins/llm-anthropic` | `@elysia-ai/plugin-llm-anthropic` | L6 | Anthropic Messages 协议模型适配器（支持 Claude 原生与 Prompt Caching） |
-| **Plugins (11/12)** | `Elysia-Plugins/plugins/llm-openai` | `@elysia-ai/plugin-llm-openai` | L6 | OpenAI Responses / Chat Completions 协议适配器（覆盖 OpenAI 及兼容推理网关） |
-| **Plugins (12/12)** | `Elysia-Plugins/apps/starter` | `@elysia-ai/starter` | L6 | 开箱即用零代码模板工程，内置带注释 `elysia.config.json` 与示例 `skills/` |
+| **Core (1/22)** | `Elysia-AI/packages/kernel` | `@elysia-ai/kernel` | L0 | Cordis v4 隔离外观、JSONC/Zod 配置管线（`ctx.config`）、声明式插件树加载器（`ctx.loader`）、Pino 日志桥、L0 SSRF 防护与四层作用域原语 |
+| **Core (2/22)** | `Elysia-AI/packages/maheshvara` | `@elysia-ai/maheshvara` | L0 (独立) | **零 Cordis 独立协议基础包**：大自在天 Core 2 v2 语义 IR、EAPI v5 `Spec` 校验器、84 操作码 `DSL 3` 编译器与字节码 VM、`ConversionPolicy` v2、`ContinuationCodec`、`ProtocolTransport` 与路径去重 `discoverSourceModels()` |
+| **Core (3/22)** | `Elysia-AI/packages/database` | `@elysia-ai/database` | L1 | Kysely 类型安全数据库连接（`ctx.db`）、SQLite 默认 / PostgreSQL 16 可选驱动、**12 张核心表**显式迁移引擎、结构化 SQL 词法/语法插件守卫与 `config_revisions` 历史留档 |
+| **Core (4/22)** | `Elysia-AI/packages/protocol` | `@elysia-ai/protocol` | L1 | 跨平台消息元素/入站事件/持久 `ChannelTarget` 标准、Bot 托管（`ctx.protocol`）与 MessageEncoder 六阶段出站管线 |
+| **Core (5/22)** | `Elysia-AI/packages/protocol-openai` | `@elysia-ai/protocol-openai` | L1 (独立) | **零 Cordis 独立协议包**：OpenAI Chat Completions (`/v1/chat/completions`) 内置 EAPI v5 协议预设与编解码包 |
+| **Core (6/22)** | `Elysia-AI/packages/protocol-responses` | `@elysia-ai/protocol-responses` | L1 (独立) | **零 Cordis 独立协议包**：OpenAI Responses (`/v1/responses`) 内置 EAPI v5 协议预设（含加密推理与状态续传） |
+| **Core (7/22)** | `Elysia-AI/packages/protocol-anthropic` | `@elysia-ai/protocol-anthropic` | L1 (独立) | **零 Cordis 独立协议包**：Anthropic Messages (`/v1/messages`) 内置 EAPI v5 协议预设（含 Prompt Caching 断点映射） |
+| **Core (8/22)** | `Elysia-AI/packages/protocol-gemini` | `@elysia-ai/protocol-gemini` | L1 (独立) | **零 Cordis 独立协议包**：Google Gemini GenerateContent (`/v1beta/models/{model}:streamGenerateContent`) 内置 EAPI v5 协议预设 |
+| **Core (9/22)** | `Elysia-AI/packages/protocol-custom` | `@elysia-ai/protocol-custom` | L2 (独立) | **零 Cordis 独立协议包**：统一 `ProtocolRegistry`（懒加载 4 大内置协议 + 自定义包注册/离线验签）、`SimpleCustomProtocolSpec` 简化规范与 `WireOverrideSpec` 线级改写器 |
+| **Core (10/22)** | `Elysia-AI/packages/runtime` | `@elysia-ai/runtime` | L2 | 传统 Bot 确定性运行时：`ctx.runtime`、`ctx.commands`、`ctx.permissions`、`ctx.filters`、`ctx.identity`、`ctx.i18n`、`ctx.scheduler` |
+| **Core (11/22)** | `Elysia-AI/packages/agent` | `@elysia-ai/agent` | L3 | 无平台层包依赖的纯 Agent 内核：`ctx.llm`、`ctx.agent`（Event-Sourced 日志、10 态 `TurnPhase` 状态机、五闸工具管道、审批、沙箱、Skill、子代理及 Memory/MCP SPI） |
+| **Core (12/22)** | `Elysia-AI/packages/bot-agent` | `@elysia-ai/bot-agent` | L4 | Bot × Agent 原生融合层（`ctx.fusion`）：旁听缓冲、防抖合批、Per-Channel 排队、Command↔Tool 双向桥、StreamHub 扇出、跨端审批 |
+| **Core (13/22)** | `Elysia-AI/packages/webui` | `@elysia-ai/webui` | L5 | 独立常驻控制平面后端（`ctx.webui`）：Hono + `ws` 网关、本地 `webui-auth.json` 鉴权、诊断/配置/审批/权限/频道/快速接入端点、MCP Apps 与 `registerPublicApp` 宿主、可选只读数据视图 |
+| **Core (14/22)** | `Elysia-AI/packages/webui-client` | `@elysia-ai/webui-client` | L5 | React 19 + Vite 7 现代工作台 SPA：协议优先开屏引导（`SplashOnboardingPage`）、动态配置表单、可视化过滤器、权限/频道管理、实时流式聊天/审批视图、轻量 `SlotCore` 与 MCP 沙箱 iframe |
+| **Core (15/22)** | `Elysia-AI/packages/_test-utils` | `@elysia-ai/test-utils` | Private | 私有不发布测试基础设施：`createTestKernel`、`createMemoryDb`、`MockAdapter`、`MockLlmProvider` 与临时工作区夹具 |
+| **Core (16/22)** | `Elysia-AI/plugins/plugin-database` | `@elysia-ai/plugin-database` | L1 | `schemaVersion: 2` 全插件化系统数据库包装插件（桥接 `@elysia-ai/database`） |
+| **Core (17/22)** | `Elysia-AI/plugins/plugin-runtime` | `@elysia-ai/plugin-runtime` | L2 | `schemaVersion: 2` 全插件化系统运行时包装插件（桥接 `@elysia-ai/runtime`） |
+| **Core (18/22)** | `Elysia-AI/plugins/plugin-agent` | `@elysia-ai/plugin-agent` | L3 | `schemaVersion: 2` 全插件化系统 Agent 包装插件（桥接 `@elysia-ai/agent`） |
+| **Core (19/22)** | `Elysia-AI/plugins/plugin-bot-agent` | `@elysia-ai/plugin-bot-agent` | L4 | `schemaVersion: 2` 全插件化系统融合层包装插件（桥接 `@elysia-ai/bot-agent`） |
+| **Core (20/22)** | `Elysia-AI/plugins/plugin-webui` | `@elysia-ai/plugin-webui` | L5 | `schemaVersion: 2` 全插件化系统控制面包装插件（桥接 `@elysia-ai/webui`） |
+| **Core (21/22)** | `Elysia-AI/plugins/plugin-llm` | `@elysia-ai/plugin-llm` | L6 | 统一协议中心多 Key 大模型源插件（取代原独立 OpenAI/Anthropic 插件）：支持多协议 `ModelSource`、任意 `wireOverrides`、`llmSource/previewWire` 与 `llmSource/verifyCustomProtocol` RPC |
+| **Core (22/22)** | `Elysia-AI/apps/cli` | `@elysia-ai/cli` | L6 | 全仓唯一可执行入口（`elysia` 命令）与双进程轻量守护进程，编排 P0→P4 冷启动、退出码 51 重启与全套运维子命令 |
+| **Plugins (1/10)** | `Elysia-Plugins/plugins/plugin-memory` | `@elysia-ai/plugin-memory` | L6 | 四维长期记忆服务（`ctx.memory`）、回合提炼、Dream 整合与身份合并重绑（`memory__entries`、`memory__extraction_cursors`） |
+| **Plugins (2/10)** | `Elysia-Plugins/plugins/plugin-mcp` | `@elysia-ai/plugin-mcp` | L6 | MCP `stdio` / `streamable_http` 客户端服务（`ctx.mcp`）与两阶段代际原子工具替换 |
+| **Plugins (3/10)** | `Elysia-Plugins/plugins/plugin-tts` | `@elysia-ai/plugin-tts` | L6 | 多通道语音合成（`ctx.tts`，支持无头 `synthesize()`、出站内容审查与可选 `ctx.audio` 播报，`tts__channels`） |
+| **Plugins (4/10)** | `Elysia-Plugins/plugins/tools-core` | `@elysia-ai/plugin-tools-core` | L6 | 官方安全内置工具集（时间/状态/Spill/Web 抓取/受控执行，按需挂载记忆工具） |
+| **Plugins (5/10)** | `Elysia-Plugins/plugins/adapter-onebot` | `@elysia-ai/plugin-adapter-onebot` | L6 | **OneBot v11** 协议适配器（正向 WS / 反向 WS / HTTP） |
+| **Plugins (6/10)** | `Elysia-Plugins/plugins/adapter-telegram` | `@elysia-ai/plugin-adapter-telegram` | L6 | Telegram Bot API 适配器（长轮询与 Webhook、流式编辑、内联按钮） |
+| **Plugins (7/10)** | `Elysia-Plugins/plugins/adapter-discord` | `@elysia-ai/plugin-adapter-discord` | L6 | Discord Gateway v10 适配器（线程、组件交互、分桶限流） |
+| **Plugins (8/10)** | `Elysia-Plugins/plugins/adapter-lark` | `@elysia-ai/plugin-adapter-lark` | L6 | 飞书 OpenAPI 适配器（WebSocket 长连接、加密验签 Webhook、交互卡片） |
+| **Plugins (9/10)** | `Elysia-Plugins/plugins/adapter-satori` | `@elysia-ai/plugin-adapter-satori` | L6 | Satori v1 适配器与跨进程双向联邦服务端/客户端（`mode: 'client' \| 'server' \| 'both'`） |
+| **Plugins (10/10)** | `Elysia-Plugins/apps/starter` | `@elysia-ai/starter` | L6 | 开箱即用零代码模板工程，内置带注释 `elysia.config.json` 与示例 `skills/` |
 | **Vtuber (1/5)** | `Elysia-Vtuber/plugins/adapter-bililive` | `@elysia-ai/plugin-adapter-bililive` | L6 | B 站直播 `open` / `hybrid` / `web` 三模适配器（`ctx.bililive`）与 3 张直播场次/流水插件表 |
 | **Vtuber (2/5)** | `Elysia-Vtuber/plugins/plugin-audio` | `@elysia-ai/plugin-audio` | L6 | 双总线音频混音服务（`ctx.audio`）、托管 `elysia-audio-executor`、自动闪避、30Hz 电平与 DNS-Pinning SSRF HTTP(S) 音频桥 |
 | **Vtuber (3/5)** | `Elysia-Vtuber/plugins/plugin-live2d` | `@elysia-ai/plugin-live2d` | L6 | 跨平台 WebGL2 Live2D 虚拟形象服务（`ctx.live2d`）、`fstat` 限域模型校验、WS 入站令牌桶限流与 30Hz 口型同步 |

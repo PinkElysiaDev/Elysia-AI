@@ -351,21 +351,15 @@ pnpm.cmd run build
 - **核心导出与实现要点**：正向 WS（`WsClientAdapter`）/ 反向 WS（独立端口或 `ctx.get('webui', true)` 挂载）/ HTTP 三模接入；`OneBotEchoBroker` 请求关联与 `AbortSignal`/超时回收；CQ 码（最后解 `&amp;`）与 Array 段双向翻译；匿名消息标 `persistPolicy = 'skip'`；JSON/XML 卡片剥离危险 scheme 防钓鱼；Per-Guild 令牌桶限速（默认 3 msg/s, burst 5）与风控指数冷却；严格 `author.isSelf = String(user_id) === String(self_id)`。
 - **必写测试**：`plugins/adapter-onebot/test/{cq-code.test.ts,echo-broker.test.ts,onebot-adapter.test.ts}`
 
-##### Unit `W2-7` · `@elysia-ai/plugin-llm-anthropic`（L6 Anthropic Messages 模型插件）
+##### Unit `W2-7 / W2-8` · 大自在天协议基础包与统一 `@elysia-ai/plugin-llm`（零 Cordis 协议引擎 + L6 多协议模型源插件）
 
 - **文件所有权（独占）**：
-  - `plugins/llm-anthropic/{package.json,tsconfig.json}`（含 `"elysia"` 清单，`inject: ['llm', 'config']`）
-  - `plugins/llm-anthropic/src/{config.ts,mapper.ts,sse.ts,provider.ts,index.ts}`
-- **核心导出**：Anthropic Messages 流式适配器（兼容 Claude 原生与兼容 Anthropic 协议的 DeepSeek 等网关），完整映射 `thinking`/`text`/`tool_use` 块与 4 桶互斥 Token、`Retry-After` 退避、`ctx.config.getSecret()` 动态鉴权零落日志。
-- **必写测试**：`plugins/llm-anthropic/test/{mapper.test.ts,provider-stream.test.ts}`
-
-##### Unit `W2-8` · `@elysia-ai/plugin-llm-openai`（L6 OpenAI Responses / Chat 兼容模型插件）
-
-- **文件所有权（独占）**：
-  - `plugins/llm-openai/{package.json,tsconfig.json}`（含 `"elysia"` 清单，`inject: ['llm', 'config']`）
-  - `plugins/llm-openai/src/{config.ts,mapper.ts,sse.ts,provider.ts,index.ts}`
-- **核心导出**：OpenAI Responses 与 Chat Completions 双模式流式适配器（兼容 OpenAI / Ollama / 各类 OpenAI-compatible 网关），工具增量 JSON 拼接与 Token 用量归一化。
-- **必写测试**：`plugins/llm-openai/test/{mapper.test.ts,provider-stream.test.ts}`
+  - `packages/maheshvara/`（`@elysia-ai/maheshvara`：Core 2 `大自在天` v2 IR、`Spec` 校验器、84 操作码 `DSL 3` 编译器与字节码 VM、`ConversionPolicy` v2、`ContinuationCodec`、`ProtocolTransport` 与去重 `discoverSourceModels()`）
+  - `packages/protocol-{openai,responses,anthropic,gemini,custom}/`（5 个零 Cordis 独立 EAPI v5 协议包、`ProtocolRegistry` 与 `WireOverrideSpec`）
+  - `plugins/plugin-llm/{package.json,tsconfig.json}`（含 `"elysia"` 清单，`inject: ['llm', 'config']`，软探测 `webui` 注册 `llmSource/previewWire` 与 `llmSource/verifyCustomProtocol`）
+  - `plugins/plugin-llm/src/{config.ts,bridge.ts,key-pool.ts,source-provider.ts,rpc.ts,index.ts}`
+- **核心导出**：统一协议中心多 Key 模型源插件（全面取代早期独立 OpenAI / Anthropic 插件），同时支持 OpenAI Chat Completions、OpenAI Responses、Anthropic Messages（含 Prompt Caching）、Google Gemini GenerateContent 与自定义 EAPI v5 协议包、多协议回退、任意 `wireOverrides`、完整映射 `thinking`/`text`/`tool_use` 块与 4 桶互斥 Token、`Retry-After` 退避及 `ctx.config.getSecret()` 动态鉴权零落日志。
+- **必写测试**：`packages/maheshvara/test/*`、`packages/protocol-*/test/*`、`plugins/plugin-llm/test/{config-and-key-pool.test.ts,protocols-e2e.test.ts}`
 
 ##### Unit `W2-9` · `@elysia-ai/plugin-tools-core`（L6 首批 3 个内置安全只读工具）
 
