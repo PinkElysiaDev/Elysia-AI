@@ -12,6 +12,7 @@
       "!**/coverage",
       "!**/node_modules",
       "!packages/kernel/schemas",
+      "!packages/protocol-*/schemas",
       "!patches",
       "!docs",
       "!README.md"

@@ -5,6 +5,12 @@
  */
 
 export {
+  type BundledPresetConfig,
+  type BundledPresetParts,
+  type BundledPresetRuntime,
+  createBundledPresetRuntime,
+} from './bundled-preset.ts'
+export {
   buildConversionRulesFromDefaults,
   type CompiledAgentBundle,
   type CompiledContinuationBundle,

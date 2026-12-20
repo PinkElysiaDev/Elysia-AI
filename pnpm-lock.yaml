@@ -217,6 +217,8 @@ importers:
         specifier: 4.0.0-rc.12
         version: 4.0.0-rc.12(patch_hash=642e901b4969c8d68fb1e1f3a36d074ce538415c4bd8b39aac8a223f24736ec4)
 
+  packages/maheshvara: {}
+
   packages/protocol:
     dependencies:
       '@elysia-ai/kernel':
@@ -232,6 +234,30 @@ importers:
       '@types/ws':
         specifier: ^8.18.2
         version: 8.18.2
+
+  packages/protocol-anthropic:
+    dependencies:
+      '@elysia-ai/maheshvara':
+        specifier: file:../maheshvara
+        version: link:../maheshvara
+
+  packages/protocol-gemini:
+    dependencies:
+      '@elysia-ai/maheshvara':
+        specifier: file:../maheshvara
+        version: link:../maheshvara
+
+  packages/protocol-openai:
+    dependencies:
+      '@elysia-ai/maheshvara':
+        specifier: file:../maheshvara
+        version: link:../maheshvara
+
+  packages/protocol-responses:
+    dependencies:
+      '@elysia-ai/maheshvara':
+        specifier: file:../maheshvara
+        version: link:../maheshvara
 
   packages/runtime:
     dependencies:
