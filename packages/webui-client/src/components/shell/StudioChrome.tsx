@@ -1,0 +1,140 @@
+import { Command, Moon, PanelRight, Sun, X } from 'lucide-react'
+import { AnimatePresence, motion, type Variants } from 'motion/react'
+import type { JSX, ReactNode } from 'react'
+import { INSTANT_TRANSITION, SLIDE_OVER_VARIANTS } from '../../lib/motion.ts'
+import { SlotHost, SlotKind, SlotScope } from '../../slots/index.ts'
+import { StudioButton } from '../ui/index.ts'
+import { StudioTooltip } from './StudioTooltip.tsx'
+
+const SLOT_INSPECTOR_PANEL = 'inspector.panel'
+const ROOT_SLOT_CONTEXT = { scope: SlotScope.ROOT } as const
+
+const REDUCED_SLIDE_OVER_VARIANTS: Variants = {
+  hidden: { x: '100%', opacity: 0, transition: INSTANT_TRANSITION },
+  visible: { x: 0, opacity: 1, transition: INSTANT_TRANSITION },
+}
+
+function TopBarIconActions(props: {
+  readonly theme: 'light' | 'dark'
+  readonly onToggleInspector: () => void
+  readonly onToggleTheme: () => void
+}): JSX.Element {
+  const nextThemeLabel = props.theme === 'dark' ? '切换浅色主题' : '切换深色主题'
+  return (
+    <>
+      <StudioTooltip label="详情栏" side="bottom">
+        <StudioButton
+          variant="ghost"
+          size="md"
+          isIconOnly
+          icon={PanelRight}
+          aria-label="切换侧滑详情抽屉"
+          onClick={props.onToggleInspector}
+        />
+      </StudioTooltip>
+      <StudioTooltip label={nextThemeLabel} side="bottom">
+        <StudioButton
+          variant="ghost"
+          size="md"
+          isIconOnly
+          icon={props.theme === 'dark' ? Sun : Moon}
+          aria-label="切换浅色深色主题"
+          onClick={props.onToggleTheme}
+        />
+      </StudioTooltip>
+    </>
+  )
+}
+
+/**
+ * Sticky Plane-2 glass top bar showing the active route title, command trigger, status pills,
+ * detail-drawer toggle, and theme switch.
+ *
+ * @param props - Title, isolated badge nodes, theme state, and action callbacks.
+ * @returns Top navigation `<header>`.
+ */
+export function StudioTopBar(props: {
+  readonly title: string
+  readonly wsStatusBadge: ReactNode
+  readonly pendingApprovalBadge: ReactNode
+  readonly theme: 'light' | 'dark'
+  readonly onOpenCommandPalette: () => void
+  readonly onToggleInspector: () => void
+  readonly onToggleTheme: () => void
+}): JSX.Element {
+  return (
+    <header className="sticky top-0 z-20 h-11 px-4 flex items-center justify-between gap-3 studio-glass studio-hairline-b shrink-0">
+      <h1 className="studio-title text-sm truncate">{props.title}</h1>
+      <div className="flex items-center gap-2">
+        <button
+          type="button"
+          onClick={props.onOpenCommandPalette}
+          className="studio-press h-8 px-3 inline-flex items-center gap-2 rounded-[var(--studio-radius-sm)] bg-[var(--studio-surface-subtle)] border border-[var(--studio-hairline)] text-xs text-[var(--studio-ink-muted)] hover:text-[var(--studio-ink-primary)] hover:border-[var(--studio-hairline-strong)] cursor-pointer"
+        >
+          <Command className="w-3.5 h-3.5 shrink-0" />
+          <span>搜索或跳转</span>
+          <kbd className="studio-mono text-[10px] opacity-75">⌘K</kbd>
+        </button>
+        {props.wsStatusBadge}
+        {props.pendingApprovalBadge}
+        <TopBarIconActions
+          theme={props.theme}
+          onToggleInspector={props.onToggleInspector}
+          onToggleTheme={props.onToggleTheme}
+        />
+      </div>
+    </header>
+  )
+}
+
+/**
+ * Floating right-edge detail drawer positioned inside the workspace frame without dimming main content.
+ *
+ * @param props - Open state, heading, optional detail content, reduced-motion flag, and close callback.
+ * @returns Animated detail drawer `<aside>`.
+ */
+export function InspectorDrawer(props: {
+  readonly isOpen: boolean
+  readonly title: string
+  readonly content: ReactNode
+  readonly isReducedMotion: boolean
+  readonly onClose: () => void
+}): JSX.Element {
+  return (
+    <AnimatePresence initial={false}>
+      {props.isOpen && (
+        <motion.aside
+          key="studio-inspector"
+          aria-label="详情侧滑抽屉"
+          variants={props.isReducedMotion ? REDUCED_SLIDE_OVER_VARIANTS : SLIDE_OVER_VARIANTS}
+          initial="hidden"
+          animate="visible"
+          exit="hidden"
+          className="absolute right-0 top-0 bottom-0 z-30 w-80 max-w-full flex flex-col studio-glass-elevated border-l border-[var(--studio-hairline)] overflow-y-auto"
+        >
+          <div className="h-10 px-3 flex items-center justify-between studio-hairline-b shrink-0">
+            <span className="studio-title text-xs truncate">{props.title}</span>
+            <StudioButton
+              variant="ghost"
+              size="xs"
+              isIconOnly
+              icon={X}
+              aria-label="关闭详情栏"
+              onClick={props.onClose}
+            />
+          </div>
+          <div className="p-3 text-xs space-y-3">
+            {props.content ?? (
+              <div className="text-[var(--studio-ink-muted)]">选择任意条目查看详情</div>
+            )}
+            <SlotHost
+              targetSlot={SLOT_INSPECTOR_PANEL}
+              kind={SlotKind.LIST}
+              context={ROOT_SLOT_CONTEXT}
+            />
+          </div>
+        </motion.aside>
+      )}
+    </AnimatePresence>
+  )
+}

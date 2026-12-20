@@ -14,7 +14,7 @@ import type {
   WsServerFrame,
 } from '@elysia-ai/webui/contracts'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import type { JSX } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { App } from '../src/App.tsx'
@@ -312,9 +312,11 @@ describe('WS status isolation & ws-client hardening', () => {
         })
       })
 
-      await waitFor(() =>
-        expect(screen.getByTestId('ws-status-indicator').textContent).toContain('#10'),
-      )
+      await waitFor(() => {
+        const badge = screen.getByTestId('ws-status-indicator')
+        expect(badge.getAttribute('data-status')).toBe('connected')
+        expect(badge.getAttribute('data-seq')).toBe('10')
+      })
 
       const rendersBeforeEvents = activePageProbeRenderCount
 
@@ -337,9 +339,9 @@ describe('WS status isolation & ws-client hardening', () => {
         })
       }
 
-      expect(screen.getByTestId('ws-status-indicator').textContent).toContain(
-        `#${String(WS_BASE_SEQ + WS_EVENT_FRAME_COUNT)}`,
-      )
+      const updatedBadge = screen.getByTestId('ws-status-indicator')
+      expect(updatedBadge.getAttribute('data-seq')).toBe(String(WS_BASE_SEQ + WS_EVENT_FRAME_COUNT))
+      expect(updatedBadge.textContent).toContain('在线')
       expect(activePageProbeRenderCount).toBe(rendersBeforeEvents)
     } finally {
       disposeProbe()
@@ -948,14 +950,19 @@ describe('ChatPage approval countdown and action button feedback', () => {
     expect(expiredBadge.getAttribute('data-expired')).toBe('true')
 
     const expiredCard = screen.getByTestId('approval-card-apr-expiring')
-    const expiredButtons = expiredCard.querySelectorAll('button')
-    expect(expiredButtons.length).toBe(2)
-    for (const button of expiredButtons) {
-      expect(button.disabled).toBe(true)
-    }
+    const expiredApproveButton = within(expiredCard).getByRole('button', {
+      name: '批准',
+    }) as HTMLButtonElement
+    const expiredRejectButton = within(expiredCard).getByRole('button', {
+      name: '拒绝',
+    }) as HTMLButtonElement
+    expect(expiredApproveButton.disabled).toBe(true)
+    expect(expiredRejectButton.disabled).toBe(true)
 
     const activeCard = screen.getByTestId('approval-card-apr-active')
-    const approveButton = activeCard.querySelector('button') as HTMLButtonElement
+    const approveButton = within(activeCard).getByRole('button', {
+      name: '批准',
+    }) as HTMLButtonElement
     expect(approveButton.disabled).toBe(false)
 
     fireEvent.click(approveButton)
@@ -1096,7 +1103,11 @@ describe('ChatPage approval countdown and action button feedback', () => {
 
     renderWithQueryClient(<ChatPage rpcClient={rpcClient} />)
 
-    fireEvent.click(await screen.findByText('webui:console'))
+    const historyToggle = screen.getByRole('button', { name: '会话历史' })
+    if (historyToggle.getAttribute('aria-pressed') === 'false') {
+      fireEvent.click(historyToggle)
+    }
+    fireEvent.click(await screen.findByTitle('webui:console'))
     expect(await screen.findByTestId('agent-streaming-draft-turn-42')).toBeTruthy()
     expect(screen.getByTestId('agent-streaming-draft-turn-42').textContent).toContain(
       'Hello Elysia!',

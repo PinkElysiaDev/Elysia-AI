@@ -210,7 +210,7 @@ async function signIn(page: Page, baseUrl: string): Promise<void> {
   await page.goto(baseUrl, { waitUntil: 'domcontentloaded' })
   await page.getByLabel('引导令牌或 API Token').fill(E2E_ADMIN_TOKEN)
   await page.getByRole('button', { name: '登录控制台' }).click()
-  await expect(page.getByTestId('ws-status-indicator')).toContainText('connected')
+  await expect(page.getByTestId('ws-status-indicator')).toHaveAttribute('data-status', 'connected')
 }
 
 test.describe('WebUI 2.0 Plugins Hub & Dual-Track UI Playwright E2E', () => {
@@ -249,14 +249,14 @@ test.describe('WebUI 2.0 Plugins Hub & Dual-Track UI Playwright E2E', () => {
 
     await webuiCard.getByRole('button', { name: '配置' }).click()
     await expect(page.getByTestId('plugin-detail-page')).toBeVisible()
-    await expect(page.getByText('核心保护')).toBeVisible()
+    await expect(page.getByText('运行中')).toBeVisible()
     await expect(page.locator('[data-schema-form]')).toBeVisible()
 
     const hostInput = page.locator('[data-field-path="host"] input')
     await expect(hostInput).toHaveValue(LOOPBACK_HOST)
     await hostInput.fill(WILDCARD_BIND_HOST)
     await page.getByRole('button', { name: '预览影响' }).click()
-    await expect(page.getByTestId('plugin-config-impact-banner')).toContainText('L2')
+    await expect(page.getByTestId('plugin-config-impact-banner')).toContainText('需要重启服务')
   })
 
   test('E2E-06: serves and mounts author-owned inline-esm custom plugin UI via /api/plugin-ui/ and persists edits', async ({
@@ -278,9 +278,11 @@ test.describe('WebUI 2.0 Plugins Hub & Dual-Track UI Playwright E2E', () => {
 
     await banner.getByRole('button', { name: '一键写入自定义字段' }).click()
     await page.getByRole('button', { name: '保存并应用' }).click()
-    await expect(page.getByTestId('plugin-config-impact-banner')).toContainText('配置已保存生效')
+    await expect(page.getByTestId('plugin-config-impact-banner')).toContainText(
+      '保存后的影响（已应用）',
+    )
 
-    await page.getByRole('button', { name: 'JSON 源码' }).click()
+    await page.getByRole('button', { name: '编辑源码' }).click()
     await expect(page.getByLabel('插件配置 JSON 源码')).toContainText('from-inline-esm')
   })
 })

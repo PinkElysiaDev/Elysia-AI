@@ -313,7 +313,7 @@ async function signInAndOpenExtensions(page: Page, server: ManagedMcpSandboxServ
   await page.goto(server.baseUrl, { waitUntil: 'domcontentloaded' })
   await page.getByLabel('引导令牌或 API Token').fill(server.bootstrapToken)
   await page.getByRole('button', { name: '登录控制台' }).click()
-  await expect(page.getByTestId('ws-status-indicator')).toContainText('connected')
+  await expect(page.getByTestId('ws-status-indicator')).toHaveAttribute('data-status', 'connected')
   await page.getByRole('button', { name: '扩展工作区' }).click()
 }
 

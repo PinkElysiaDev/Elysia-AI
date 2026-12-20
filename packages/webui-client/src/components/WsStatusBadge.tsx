@@ -1,14 +1,18 @@
 import { AlertCircle, X } from 'lucide-react'
-import { useReducedMotion } from 'motion/react'
+import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
 import type { JSX } from 'react'
 import { useShallow } from 'zustand/react/shallow'
+import { pickTransition, SPRING_WING_UNFOLD } from '../lib/motion.ts'
 import { useStudioStore } from '../lib/store.ts'
 import {
   BuildUpdateBannerView,
   PendingApprovalButtonView,
   WsReconnectBannerView,
   WsStatusPillView,
-} from './StudioShell.tsx'
+} from './shell/StatusViews.tsx'
+import { StudioButton } from './ui/index.ts'
+
+const NOTICE_BANNER_HEIGHT_PX = 32
 
 /** Optional Zustand store hook override accepted by isolated Studio status leaf components. */
 export interface WsStatusStoreProps {
@@ -21,7 +25,7 @@ export interface WsStatusStoreProps {
  * never trigger re-renders in `App`, `StudioShell`, or active workspace pages.
  *
  * @param props - Optional store override for isolated tests.
- * @returns Compact monospace WS status indicator pill.
+ * @returns Borderless WS status indicator.
  */
 export function WsStatusBadge(props: WsStatusStoreProps = {}): JSX.Element {
   const useStore = props.store ?? useStudioStore
@@ -88,36 +92,46 @@ export function BuildUpdateBanner(
  * Isolated leaf banner displaying high-priority `system.notice` or WS diagnostic alerts.
  *
  * @param props - Optional store override for isolated tests.
- * @returns Dismissible notice bar or `null` when idle.
+ * @returns Animated dismissible notice bar.
  */
-export function SystemNoticeBanner(props: WsStatusStoreProps = {}): JSX.Element | null {
+export function SystemNoticeBanner(props: WsStatusStoreProps = {}): JSX.Element {
   const useStore = props.store ?? useStudioStore
+  const isReducedMotion = Boolean(useReducedMotion())
   const { systemNotice, setSystemNotice } = useStore(
     useShallow((state) => ({
       systemNotice: state.systemNotice,
       setSystemNotice: state.setSystemNotice,
     })),
   )
-  if (systemNotice === null) return null
+  const transition = pickTransition(isReducedMotion, SPRING_WING_UNFOLD)
   return (
-    <div
-      role="status"
-      data-testid="system-notice-banner"
-      className="flex items-center justify-between gap-3 px-4 py-1.5 text-xs bg-[var(--studio-warn-soft)] text-[var(--studio-warn)] studio-hairline-b"
-    >
-      <span className="inline-flex items-center gap-1.5 min-w-0 truncate">
-        <AlertCircle className="w-3.5 h-3.5 shrink-0" />
-        <span className="truncate">{systemNotice}</span>
-      </span>
-      <button
-        type="button"
-        aria-label="关闭系统通知"
-        onClick={() => setSystemNotice(null)}
-        className="p-0.5 rounded hover:bg-[var(--studio-surface-hover)] cursor-pointer shrink-0"
-      >
-        <X className="w-3.5 h-3.5" />
-      </button>
-    </div>
+    <AnimatePresence initial={false}>
+      {systemNotice !== null && (
+        <motion.div
+          key="system-notice-bar"
+          role="status"
+          data-testid="system-notice-banner"
+          initial={{ height: 0, opacity: 0 }}
+          animate={{ height: NOTICE_BANNER_HEIGHT_PX, opacity: 1 }}
+          exit={{ height: 0, opacity: 0 }}
+          transition={transition}
+          className="overflow-hidden flex items-center justify-between gap-3 px-4 text-xs bg-[var(--studio-warn-soft)] text-[var(--studio-warn)] studio-hairline-b"
+        >
+          <span className="inline-flex items-center gap-1.5 min-w-0 truncate">
+            <AlertCircle className="w-3.5 h-3.5 shrink-0" />
+            <span className="truncate">{systemNotice}</span>
+          </span>
+          <StudioButton
+            variant="ghost"
+            size="xs"
+            isIconOnly
+            icon={X}
+            aria-label="关闭系统通知"
+            onClick={() => setSystemNotice(null)}
+          />
+        </motion.div>
+      )}
+    </AnimatePresence>
   )
 }
 

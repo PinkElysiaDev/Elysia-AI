@@ -1,0 +1,140 @@
+import { Brain, Filter, Network, ShieldCheck, SlidersHorizontal } from 'lucide-react'
+import type { ComponentType } from 'react'
+
+/** Canonical package name of the core runtime & message-bus plugin. */
+export const PLUGIN_PACKAGE_RUNTIME = '@elysia-ai/plugin-runtime'
+
+/** Canonical package name of the long-term memory plugin. */
+export const PLUGIN_PACKAGE_MEMORY = '@elysia-ai/plugin-memory'
+
+/** Canonical package name of the MCP bridge plugin. */
+export const PLUGIN_PACKAGE_MCP = '@elysia-ai/plugin-mcp'
+
+/** Default workbench tab ID for standard configuration views. */
+export const TAB_CONFIG = 'config'
+
+/** Workbench tab ID for per-instance scope & filter settings. */
+export const TAB_SCOPE = 'scope'
+
+/** Workbench tab ID for message filter rules (`plugin-runtime`). */
+export const TAB_FILTERS = 'filters'
+
+/** Workbench tab ID for capability permission matrix (`plugin-runtime`). */
+export const TAB_PERMISSIONS = 'permissions'
+
+/** Workbench tab ID for channel & bot routing (`plugin-runtime`). */
+export const TAB_CHANNELS = 'channels'
+
+/** Workbench tab ID for the MCP server & tool inspector (`plugin-mcp`). */
+export const TAB_INSPECTOR = 'inspector'
+
+/** Workbench tab ID for the long-term memory browser (`plugin-memory`). */
+export const TAB_MEMORY = 'memory'
+
+/** Sidebar child shortcut targeting a dedicated sub-tab inside a plugin workbench. */
+export interface SubShortcutDefinition {
+  /** Stable unique identifier used as React list key. */
+  readonly id: string
+  /** Localized label shown in the sidebar and page header. */
+  readonly label: string
+  /** Leading icon component rendered in the sidebar row. */
+  readonly icon: ComponentType<{ className?: string }>
+  /** Canonical npm package name owning the target workbench. */
+  readonly packageName: string
+  /** Target workbench tab ID (`?tab=<id>`). */
+  readonly tab: string
+  /** Optional legacy top-level route slug mapped to this sub-tab. */
+  readonly legacyPageId?: 'filters' | 'permissions' | 'channels' | 'memory'
+}
+
+const DEFAULT_TAB_BY_PACKAGE: Readonly<Record<string, string>> = {
+  [PLUGIN_PACKAGE_MCP]: TAB_INSPECTOR,
+}
+
+/**
+ * Data-driven registry of sidebar sub-shortcuts grouped by canonical plugin package name.
+ * Adding a multi-subpage plugin only requires updating this map, {@link DEFAULT_TAB_BY_PACKAGE},
+ * and the workbench tab content switch.
+ */
+export const PLUGIN_SUB_SHORTCUTS: Readonly<Record<string, readonly SubShortcutDefinition[]>> = {
+  [PLUGIN_PACKAGE_RUNTIME]: [
+    {
+      id: 'runtime-filters',
+      label: '过滤器规则',
+      icon: Filter,
+      packageName: PLUGIN_PACKAGE_RUNTIME,
+      tab: TAB_FILTERS,
+      legacyPageId: 'filters',
+    },
+    {
+      id: 'runtime-permissions',
+      label: '权限矩阵',
+      icon: ShieldCheck,
+      packageName: PLUGIN_PACKAGE_RUNTIME,
+      tab: TAB_PERMISSIONS,
+      legacyPageId: 'permissions',
+    },
+    {
+      id: 'runtime-channels',
+      label: '频道与路由',
+      icon: Network,
+      packageName: PLUGIN_PACKAGE_RUNTIME,
+      tab: TAB_CHANNELS,
+      legacyPageId: 'channels',
+    },
+  ],
+  [PLUGIN_PACKAGE_MEMORY]: [
+    {
+      id: 'memory-browser',
+      label: '记忆浏览器',
+      icon: Brain,
+      packageName: PLUGIN_PACKAGE_MEMORY,
+      tab: TAB_MEMORY,
+      legacyPageId: 'memory',
+    },
+  ],
+  [PLUGIN_PACKAGE_MCP]: [
+    {
+      id: 'mcp-config',
+      label: '服务连接配置',
+      icon: SlidersHorizontal,
+      packageName: PLUGIN_PACKAGE_MCP,
+      tab: TAB_CONFIG,
+    },
+  ],
+}
+
+/**
+ * Resolve the default workbench tab ID for a plugin when no `?tab=` query parameter is set.
+ *
+ * @param packageName - Canonical plugin package name.
+ * @returns Default tab identifier (`'inspector'` for `@elysia-ai/plugin-mcp`, otherwise `'config'`).
+ */
+export function resolveDefaultTabId(packageName: string): string {
+  return DEFAULT_TAB_BY_PACKAGE[packageName] ?? TAB_CONFIG
+}
+
+/**
+ * Return the sidebar child shortcuts registered for a plugin package.
+ *
+ * @param packageName - Canonical plugin package name.
+ * @returns Ordered sub-shortcut definitions, or an empty array when none are registered.
+ */
+export function getPluginSubShortcuts(packageName: string): readonly SubShortcutDefinition[] {
+  return PLUGIN_SUB_SHORTCUTS[packageName] ?? []
+}
+
+/**
+ * Look up a sub-shortcut matching a plugin package and tab identifier.
+ *
+ * @param packageName - Canonical plugin package name.
+ * @param tabId - Active workbench tab ID.
+ * @returns Matching {@link SubShortcutDefinition}, or `undefined`.
+ */
+export function findPluginSubShortcut(
+  packageName: string,
+  tabId: string | undefined,
+): SubShortcutDefinition | undefined {
+  if (!tabId) return undefined
+  return getPluginSubShortcuts(packageName).find((shortcut) => shortcut.tab === tabId)
+}

@@ -6,7 +6,6 @@ import type {
   LlmListModelsOutput,
   RpcManifest,
 } from '@elysia-ai/webui/contracts'
-import * as Dialog from '@radix-ui/react-dialog'
 import * as Tooltip from '@radix-ui/react-tooltip'
 import {
   MutationCache,
@@ -16,21 +15,39 @@ import {
   useMutation,
   useQuery,
 } from '@tanstack/react-query'
-import { KeyRound } from 'lucide-react'
-import { type JSX, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { Eye, EyeOff, KeyRound } from 'lucide-react'
+import { MotionConfig } from 'motion/react'
+import {
+  type FormEvent,
+  type JSX,
+  useCallback,
+  useEffect,
+  useLayoutEffect,
+  useMemo,
+  useRef,
+  useState,
+} from 'react'
 import { useShallow } from 'zustand/react/shallow'
 import { CommandPalette, type CommandPaletteAction } from './components/CommandPalette.tsx'
 import { ConfirmDialog } from './components/ConfirmDialog.tsx'
 import { McpAppWorkspace } from './components/McpAppWorkspace.tsx'
 import { PluginCustomNavPageHost } from './components/PluginUiHost.tsx'
-import { StudioPage, StudioShell } from './components/StudioShell.tsx'
+import {
+  BUILTIN_PAGE_TO_ROUTE,
+  STUDIO_TOOLTIP_DELAY_MS,
+  StudioPage,
+  StudioShell,
+} from './components/StudioShell.tsx'
+import { StudioButton, StudioModal, StudioToaster } from './components/ui/index.ts'
 import {
   PendingApprovalBadge,
   StudioStatusBanners,
   WsStatusBadge,
 } from './components/WsStatusBadge.tsx'
+import { runThemeViewTransition } from './lib/motion.ts'
 import {
   isPluginIdMatchingPackage,
+  isRootStudioPath,
   type NavigateStudioRouteOptions,
   parseStudioLocation,
   type StudioRoute,
@@ -42,7 +59,6 @@ import {
   createUnauthenticatedStatus,
   defaultRpcClient,
   isUnauthorizedError,
-  resolveRuntimeBasePath,
   STUDIO_QUERY_KEYS,
 } from './lib/rpc-client.ts'
 import {
@@ -66,17 +82,11 @@ import { SplashOnboardingPage } from './pages/SplashOnboardingPage.tsx'
 
 const QUERY_STALE_TIME_MS = 10_000
 const DEFAULT_QUERY_RETRY_COUNT = 1
-const TOOLTIP_DELAY_MS = 300
 const JSON_INDENT_SPACES = 2
-const DEFAULT_INSPECTOR_TITLE = '详情 Inspector'
+const DEFAULT_INSPECTOR_TITLE = '详情栏'
 const DEFAULT_UNSAVED_DRAFT_LABEL = '当前表单'
+const OBSERVER_ROLE = 'observer'
 
-const PLUGIN_PACKAGE_RUNTIME = '@elysia-ai/plugin-runtime'
-const PLUGIN_PACKAGE_MEMORY = '@elysia-ai/plugin-memory'
-const TAB_FILTERS = 'filters'
-const TAB_PERMISSIONS = 'permissions'
-const TAB_CHANNELS = 'channels'
-const TAB_MEMORY = 'memory'
 const HUB_TAB_LLM = 'llm'
 
 const SIDEBAR_AUTO_EXPAND_ROUTE_KINDS: ReadonlySet<StudioRouteKind> = new Set([
@@ -105,25 +115,13 @@ export interface AppProps {
 function isAuthStatusQueryKey(queryKey: readonly unknown[]): boolean {
   return (
     queryKey.length === STUDIO_QUERY_KEYS.authStatus.length &&
-    queryKey[0] === STUDIO_QUERY_KEYS.authStatus[0] &&
-    queryKey[1] === STUDIO_QUERY_KEYS.authStatus[1] &&
-    queryKey[2] === STUDIO_QUERY_KEYS.authStatus[2]
+    STUDIO_QUERY_KEYS.authStatus.every((segment, index) => queryKey[index] === segment)
   )
-}
-
-function normalizeBasePath(rawBase: string): string {
-  if (rawBase.length === 0 || rawBase === '/') return ''
-  return rawBase.endsWith('/') ? rawBase.slice(0, -1) : rawBase
 }
 
 function isRootLandingPath(): boolean {
   if (typeof window === 'undefined') return true
-  const normalizedBase = normalizeBasePath(resolveRuntimeBasePath())
-  let pathname = window.location.pathname || '/'
-  if (normalizedBase.length > 0 && pathname.startsWith(normalizedBase)) {
-    pathname = pathname.slice(normalizedBase.length) || '/'
-  }
-  return pathname === '/' || pathname === ''
+  return isRootStudioPath(window.location.pathname)
 }
 
 function deriveIsOnboardingNeeded(
@@ -184,48 +182,6 @@ function mapRouteToStudioPage(route: StudioRoute): StudioPage {
   }
 }
 
-function mapStudioPageToRoute(page: StudioPage): StudioRoute {
-  switch (page) {
-    case StudioPage.DASHBOARD:
-      return { kind: StudioRouteKind.SYSTEM_STATUS }
-    case StudioPage.PLUGINS:
-      return { kind: StudioRouteKind.PLUGINS }
-    case StudioPage.CONFIG:
-      return { kind: StudioRouteKind.SYSTEM_CONFIG }
-    case StudioPage.FILTERS:
-      return {
-        kind: StudioRouteKind.PLUGIN_DETAIL,
-        packageName: PLUGIN_PACKAGE_RUNTIME,
-        tab: TAB_FILTERS,
-      }
-    case StudioPage.PERMISSIONS:
-      return {
-        kind: StudioRouteKind.PLUGIN_DETAIL,
-        packageName: PLUGIN_PACKAGE_RUNTIME,
-        tab: TAB_PERMISSIONS,
-      }
-    case StudioPage.CHANNELS:
-      return {
-        kind: StudioRouteKind.PLUGIN_DETAIL,
-        packageName: PLUGIN_PACKAGE_RUNTIME,
-        tab: TAB_CHANNELS,
-      }
-    case StudioPage.MEMORY:
-      return {
-        kind: StudioRouteKind.PLUGIN_DETAIL,
-        packageName: PLUGIN_PACKAGE_MEMORY,
-        tab: TAB_MEMORY,
-      }
-    case StudioPage.LOGS:
-      return { kind: StudioRouteKind.SYSTEM_LOGS }
-    case StudioPage.EXTENSIONS:
-      return { kind: StudioRouteKind.SYSTEM_SANDBOX }
-    case StudioPage.CHAT:
-    case StudioPage.CUSTOM_NAV:
-      return { kind: StudioRouteKind.CHAT }
-  }
-}
-
 function recoverFromUnauthorizedSession(
   queryClient: QueryClient,
   shouldInvalidateAuthQuery: boolean = true,
@@ -282,24 +238,40 @@ function navigateToFreshBundle(): void {
 
 function LoginFormFields(props: {
   readonly token: string
+  readonly isTokenVisible: boolean
   readonly username: string
   readonly password: string
   readonly onChangeToken: (value: string) => void
+  readonly onToggleTokenVisibility: () => void
   readonly onChangeUsername: (value: string) => void
   readonly onChangePassword: (value: string) => void
 }): JSX.Element {
   return (
-    <div className="space-y-2.5 text-xs">
+    <div className="space-y-3 text-xs">
       <label className="block space-y-1">
         <span className="text-[var(--studio-ink-secondary)]">引导令牌 / API Token</span>
-        <input
-          type="password"
-          aria-label="引导令牌或 API Token"
-          value={props.token}
-          onChange={(event) => props.onChangeToken(event.target.value)}
-          placeholder="粘贴 Token 直接登录"
-          className="w-full px-2.5 py-1.5 studio-mono border border-[var(--studio-hairline)] rounded bg-[var(--studio-canvas)]"
-        />
+        <div className="relative flex items-center">
+          <input
+            type={props.isTokenVisible ? 'text' : 'password'}
+            aria-label="引导令牌或 API Token"
+            value={props.token}
+            onChange={(event) => props.onChangeToken(event.target.value)}
+            placeholder="粘贴 Token 直接登录"
+            className="studio-input studio-mono pr-8"
+          />
+          <button
+            type="button"
+            aria-label={props.isTokenVisible ? '隐藏令牌' : '显示令牌'}
+            onClick={props.onToggleTokenVisibility}
+            className="studio-press absolute right-1.5 inline-flex h-6 w-6 items-center justify-center rounded-[var(--studio-radius-xs)] text-[var(--studio-ink-muted)] hover:bg-[var(--studio-surface-hover)] hover:text-[var(--studio-ink-primary)] cursor-pointer"
+          >
+            {props.isTokenVisible ? (
+              <EyeOff className="w-3.5 h-3.5" />
+            ) : (
+              <Eye className="w-3.5 h-3.5" />
+            )}
+          </button>
+        </div>
       </label>
       <div className="grid grid-cols-2 gap-2">
         <label className="space-y-1">
@@ -309,7 +281,7 @@ function LoginFormFields(props: {
             aria-label="管理员用户名"
             value={props.username}
             onChange={(event) => props.onChangeUsername(event.target.value)}
-            className="w-full px-2.5 py-1.5 border border-[var(--studio-hairline)] rounded bg-[var(--studio-canvas)]"
+            className="studio-input"
           />
         </label>
         <label className="space-y-1">
@@ -319,24 +291,10 @@ function LoginFormFields(props: {
             aria-label="管理员密码"
             value={props.password}
             onChange={(event) => props.onChangePassword(event.target.value)}
-            className="w-full px-2.5 py-1.5 border border-[var(--studio-hairline)] rounded bg-[var(--studio-canvas)]"
+            className="studio-input"
           />
         </label>
       </div>
-    </div>
-  )
-}
-
-function LoginModalHeader(): JSX.Element {
-  return (
-    <div className="space-y-1">
-      <Dialog.Title className="text-sm font-semibold flex items-center gap-1.5">
-        <KeyRound className="w-4 h-4 text-[var(--studio-accent)]" />
-        登录 Elysia-AI 控制平面
-      </Dialog.Title>
-      <Dialog.Description className="text-xs text-[var(--studio-ink-muted)]">
-        使用终端输出的引导令牌、API Token 或管理员账号密码认证（背景工作区状态保持不变）。
-      </Dialog.Description>
     </div>
   )
 }
@@ -360,44 +318,53 @@ function LoginModal(props: {
   readonly onSubmit: (payload: AuthLoginRequest) => void
 }): JSX.Element {
   const [token, setToken] = useState('')
+  const [isTokenVisible, setIsTokenVisible] = useState(false)
   const [username, setUsername] = useState('')
   const [password, setPassword] = useState('')
 
-  const submitLogin = (): void => {
+  const handleFormSubmit = (event: FormEvent<HTMLFormElement>): void => {
+    event.preventDefault()
     const payload = buildAuthLoginPayload(token, username, password)
     if (payload) props.onSubmit(payload)
   }
 
   return (
-    <Dialog.Root open={props.isOpen}>
-      <Dialog.Portal>
-        <Dialog.Overlay className="fixed inset-0 z-50 bg-black/45" />
-        <Dialog.Content className="fixed left-1/2 top-1/2 z-50 w-[min(420px,92vw)] -translate-x-1/2 -translate-y-1/2 p-5 rounded-md border border-[var(--studio-hairline-strong)] bg-[var(--studio-surface)] space-y-4">
-          <LoginModalHeader />
-          <LoginFormFields
-            token={token}
-            username={username}
-            password={password}
-            onChangeToken={setToken}
-            onChangeUsername={setUsername}
-            onChangePassword={setPassword}
-          />
-          {props.errorMessage && (
-            <div role="alert" className="text-xs text-[var(--studio-danger)]">
-              {props.errorMessage}
-            </div>
-          )}
-          <button
-            type="button"
-            disabled={props.isPending}
-            onClick={submitLogin}
-            className="w-full py-1.5 text-xs font-medium rounded bg-[var(--studio-accent)] text-white hover:opacity-90 disabled:opacity-50 cursor-pointer"
-          >
-            {props.isPending ? '验证中…' : '登录控制台'}
-          </button>
-        </Dialog.Content>
-      </Dialog.Portal>
-    </Dialog.Root>
+    <StudioModal
+      isOpen={props.isOpen}
+      onClose={() => undefined}
+      isDismissible={false}
+      size="sm"
+      icon={KeyRound}
+      title="登录 Elysia-AI"
+      description="使用终端打印的引导令牌、API Token 或管理员账号登录。"
+    >
+      <form onSubmit={handleFormSubmit} className="space-y-3">
+        <LoginFormFields
+          token={token}
+          isTokenVisible={isTokenVisible}
+          username={username}
+          password={password}
+          onChangeToken={setToken}
+          onToggleTokenVisibility={() => setIsTokenVisible((prev) => !prev)}
+          onChangeUsername={setUsername}
+          onChangePassword={setPassword}
+        />
+        {props.errorMessage && (
+          <div role="alert" className="text-xs text-[var(--studio-danger)]">
+            {props.errorMessage}
+          </div>
+        )}
+        <StudioButton
+          type="submit"
+          variant="primary"
+          size="md"
+          isLoading={props.isPending}
+          className="w-full"
+        >
+          {props.isPending ? '验证中…' : '登录控制台'}
+        </StudioButton>
+      </form>
+    </StudioModal>
   )
 }
 
@@ -417,6 +384,17 @@ function renderInspectorDetails(record: StudioInspectorRecord | null): JSX.Eleme
   )
 }
 
+function isCacheUnauthorizedErrorEvent(event: {
+  readonly type: string
+  readonly action?: { readonly type: string; readonly error?: unknown }
+}): boolean {
+  return (
+    event.type === 'updated' &&
+    event.action?.type === 'error' &&
+    isUnauthorizedError(event.action.error)
+  )
+}
+
 function useExternalQueryClient401Recovery(
   queryClient: QueryClient,
   isExternalClient: boolean,
@@ -424,20 +402,12 @@ function useExternalQueryClient401Recovery(
   useEffect(() => {
     if (!isExternalClient) return
     const unsubscribeQuery = queryClient.getQueryCache().subscribe((event) => {
-      if (
-        event.type === 'updated' &&
-        event.action.type === 'error' &&
-        isUnauthorizedError(event.action.error)
-      ) {
+      if (isCacheUnauthorizedErrorEvent(event)) {
         recoverFromUnauthorizedSession(queryClient, !isAuthStatusQueryKey(event.query.queryKey))
       }
     })
     const unsubscribeMutation = queryClient.getMutationCache().subscribe((event) => {
-      if (
-        event.type === 'updated' &&
-        event.action.type === 'error' &&
-        isUnauthorizedError(event.action.error)
-      ) {
+      if (isCacheUnauthorizedErrorEvent(event)) {
         recoverFromUnauthorizedSession(queryClient, true)
       }
     })
@@ -482,7 +452,7 @@ function useWorkbenchLifecycle(params: {
   const shouldSubscribeRef = useRef(shouldSubscribeTurnDelta)
   shouldSubscribeRef.current = shouldSubscribeTurnDelta
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     document.documentElement.setAttribute('data-theme', theme)
   }, [theme])
 
@@ -565,15 +535,15 @@ function buildPaletteActions(params: {
   readonly toggleTheme: () => void
   readonly toggleInspector: () => void
 }): readonly CommandPaletteAction[] {
-  const pluginActions: CommandPaletteAction[] = params.configuredPlugins.map((item) => ({
-    id: `plugin-${item.packageName}`,
-    label: item.manifest.displayName || item.packageName,
+  const pluginActions: CommandPaletteAction[] = params.configuredPlugins.map((plugin) => ({
+    id: `plugin-${plugin.packageName}`,
+    label: plugin.manifest.displayName || plugin.packageName,
     section: '已装载插件',
-    keywords: [item.packageName, item.manifest.category, item.description],
+    keywords: [plugin.packageName, plugin.manifest.category, plugin.description],
     onSelect: () =>
       params.navigate({
         kind: StudioRouteKind.PLUGIN_DETAIL,
-        packageName: item.packageName,
+        packageName: plugin.packageName,
       }),
   }))
 
@@ -635,7 +605,7 @@ function buildPaletteActions(params: {
     },
     {
       id: 'ui-inspector',
-      label: '开关右侧 Inspector 详情抽屉',
+      label: '开关右侧详情抽屉',
       section: '界面',
       onSelect: params.toggleInspector,
     },
@@ -719,17 +689,14 @@ function renderPluginDetailWorkspace(
         )
       }
       onSelectTab={(tab) =>
-        params.onNavigateRoute(
-          {
-            kind: StudioRouteKind.PLUGIN_DETAIL,
-            packageName: route.packageName,
-            ...(route.entryId !== undefined ? { entryId: route.entryId } : {}),
-            tab,
-          },
-          { shouldReplace: true },
-        )
+        params.onNavigateRoute({
+          kind: StudioRouteKind.PLUGIN_DETAIL,
+          packageName: route.packageName,
+          ...(route.entryId !== undefined ? { entryId: route.entryId } : {}),
+          tab,
+        })
       }
-      onNavigateToPluginsHub={() => params.onNavigateRoute({ kind: StudioRouteKind.PLUGINS })}
+      onPluginUninstalled={() => params.onNavigateRoute({ kind: StudioRouteKind.PLUGINS })}
       onOpenRoute={params.onOpenRouteString}
       onInspect={params.onInspect}
     />
@@ -778,7 +745,7 @@ function renderRoutedWorkspace(params: ActiveWorkspaceParams): JSX.Element {
     case StudioRouteKind.PLUGIN_DETAIL:
       return renderPluginDetailWorkspace(params, route)
     case StudioRouteKind.CUSTOM_NAV: {
-      const navPage = params.manifest?.navPages?.find((item) => item.id === route.navPageId)
+      const navPage = params.manifest?.navPages?.find((page) => page.id === route.navPageId)
       if (navPage === undefined) return renderChatWorkspace(params)
       const matchingMcpApp = params.manifest?.mcpApps.find(
         (app) =>
@@ -895,6 +862,16 @@ function useStudioNavigation(params: {
     readonly options?: Omit<NavigateStudioRouteOptions, 'basePath'>
   } | null>(null)
 
+  const performNavigation = useCallback(
+    (nextRoute: StudioRoute, options?: Omit<NavigateStudioRouteOptions, 'basePath'>) => {
+      if (nextRoute.kind !== StudioRouteKind.SPLASH) {
+        params.onDismissSplash()
+      }
+      params.navigate(nextRoute, options)
+    },
+    [params.navigate, params.onDismissSplash],
+  )
+
   const navigateGuarded = useCallback(
     (nextRoute: StudioRoute, options?: Omit<NavigateStudioRouteOptions, 'basePath'>) => {
       if (!params.shouldShowFirstRunSplash && isSameStudioRoute(nextRoute, params.route)) return
@@ -902,22 +879,13 @@ function useStudioNavigation(params: {
         setPendingTransition({ route: nextRoute, options })
         return
       }
-      if (nextRoute.kind !== StudioRouteKind.SPLASH) {
-        params.onDismissSplash()
-      }
-      params.navigate(nextRoute, options)
+      performNavigation(nextRoute, options)
     },
-    [
-      params.hasUnsavedDraft,
-      params.navigate,
-      params.onDismissSplash,
-      params.route,
-      params.shouldShowFirstRunSplash,
-    ],
+    [params.hasUnsavedDraft, params.route, params.shouldShowFirstRunSplash, performNavigation],
   )
 
   const handleSelectPageGuarded = useCallback(
-    (nextPage: StudioPage) => navigateGuarded(mapStudioPageToRoute(nextPage)),
+    (nextPage: StudioPage) => navigateGuarded(BUILTIN_PAGE_TO_ROUTE[nextPage]),
     [navigateGuarded],
   )
 
@@ -944,12 +912,8 @@ function useStudioNavigation(params: {
     const next = pendingTransition
     setPendingTransition(null)
     params.onClearUnsavedDraft()
-    if (next === null) return
-    if (next.route.kind !== StudioRouteKind.SPLASH) {
-      params.onDismissSplash()
-    }
-    params.navigate(next.route, next.options)
-  }, [params.navigate, params.onClearUnsavedDraft, params.onDismissSplash, pendingTransition])
+    if (next !== null) performNavigation(next.route, next.options)
+  }, [params.onClearUnsavedDraft, pendingTransition, performNavigation])
 
   return {
     pendingTransition,
@@ -999,7 +963,7 @@ function StudioWorkbench(props: {
     })
 
   const isAuthenticated = authQuery.data?.isAuthenticated === true
-  const isReadOnly = authQuery.data?.principal?.role === 'observer'
+  const isReadOnly = authQuery.data?.principal?.role === OBSERVER_ROLE
   const isLoginRequired = authQuery.data !== undefined && !authQuery.data.isAuthenticated
   const isOnboardingNeeded = deriveIsOnboardingNeeded(onboardingQuery.data, llmModelsQuery.data)
   const shouldShowFirstRunSplash =
@@ -1031,11 +995,16 @@ function StudioWorkbench(props: {
   const configuredPlugins = useMemo(
     () =>
       (catalogQuery.data?.items ?? []).filter(
-        (item) => item.entries.length > 0 || item.isProtected,
+        (plugin) => plugin.entries.length > 0 || plugin.isProtected,
       ),
     [catalogQuery.data?.items],
   )
   const hasMemory = manifestQuery.data?.capabilities?.hasMemory ?? true
+
+  const handleToggleTheme = useCallback(
+    () => runThemeViewTransition(ui.onToggleTheme),
+    [ui.onToggleTheme],
+  )
 
   const paletteActions = useMemo(
     () =>
@@ -1044,16 +1013,16 @@ function StudioWorkbench(props: {
         configuredPlugins,
         isSidebarCollapsed: ui.isSidebarCollapsed,
         toggleSidebar: ui.onToggleSidebar,
-        toggleTheme: ui.onToggleTheme,
+        toggleTheme: handleToggleTheme,
         toggleInspector: ui.onToggleInspector,
       }),
     [
       configuredPlugins,
+      handleToggleTheme,
       navigation.navigateGuarded,
       ui.isSidebarCollapsed,
       ui.onToggleInspector,
       ui.onToggleSidebar,
-      ui.onToggleTheme,
     ],
   )
 
@@ -1071,7 +1040,7 @@ function StudioWorkbench(props: {
         configuredPlugins={configuredPlugins}
         manifestMcpApps={manifestQuery.data?.mcpApps}
         theme={ui.theme}
-        onToggleTheme={ui.onToggleTheme}
+        onToggleTheme={handleToggleTheme}
         isSidebarCollapsed={ui.isSidebarCollapsed}
         onToggleSidebar={ui.onToggleSidebar}
         wsStatusBadge={<WsStatusBadge />}
@@ -1142,17 +1111,20 @@ export function App(props: AppProps = {}): JSX.Element {
   const rpcClient = props.rpcClient ?? defaultRpcClient
 
   return (
-    <QueryClientProvider client={queryClient}>
-      <Tooltip.Provider delayDuration={TOOLTIP_DELAY_MS}>
-        <StudioWorkbench
-          rpcClient={rpcClient}
-          queryClient={queryClient}
-          isExternalQueryClient={props.queryClient !== undefined}
-          wsOptions={props.wsOptions}
-          onApplyBuildUpdate={props.onApplyBuildUpdate ?? navigateToFreshBundle}
-          shouldAutoConnectWs={props.shouldAutoConnectWs ?? true}
-        />
-      </Tooltip.Provider>
-    </QueryClientProvider>
+    <MotionConfig reducedMotion="user">
+      <QueryClientProvider client={queryClient}>
+        <Tooltip.Provider delayDuration={STUDIO_TOOLTIP_DELAY_MS}>
+          <StudioWorkbench
+            rpcClient={rpcClient}
+            queryClient={queryClient}
+            isExternalQueryClient={props.queryClient !== undefined}
+            wsOptions={props.wsOptions}
+            onApplyBuildUpdate={props.onApplyBuildUpdate ?? navigateToFreshBundle}
+            shouldAutoConnectWs={props.shouldAutoConnectWs ?? true}
+          />
+          <StudioToaster />
+        </Tooltip.Provider>
+      </QueryClientProvider>
+    </MotionConfig>
   )
 }

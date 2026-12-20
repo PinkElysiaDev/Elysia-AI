@@ -124,7 +124,7 @@ async function signInWorkbench(page: Page, baseUrl: string): Promise<void> {
   await page.goto(baseUrl, { waitUntil: 'domcontentloaded' })
   await page.getByLabel('引导令牌或 API Token').fill(E2E_ADMIN_TOKEN)
   await page.getByRole('button', { name: '登录控制台' }).click()
-  await expect(page.getByTestId('ws-status-indicator')).toContainText('connected')
+  await expect(page.getByTestId('ws-status-indicator')).toHaveAttribute('data-status', 'connected')
 }
 
 async function seedFiftyFilterConditions(page: Page): Promise<void> {
@@ -199,7 +199,10 @@ test.describe('WebUI Studio Playwright E2E (E2E-01 ~ E2E-03)', () => {
     await expect(page.getByTestId('filter-save-feedback')).toContainText(PERSISTED_PLUGIN_ID)
 
     await page.reload({ waitUntil: 'domcontentloaded' })
-    await expect(page.getByTestId('ws-status-indicator')).toContainText('connected')
+    await expect(page.getByTestId('ws-status-indicator')).toHaveAttribute(
+      'data-status',
+      'connected',
+    )
     await page.getByRole('button', { name: '过滤器规则' }).click()
 
     const savedSidebarButton = page.getByRole('button', {
@@ -279,7 +282,10 @@ test.describe('WebUI Studio Playwright E2E (E2E-01 ~ E2E-03)', () => {
     })
 
     await expect(page.getByTestId('ws-reconnect-banner')).toBeVisible()
-    await expect(page.getByTestId('ws-status-indicator')).toContainText('connected')
+    await expect(page.getByTestId('ws-status-indicator')).toHaveAttribute(
+      'data-status',
+      'connected',
+    )
 
     await patchRemoteLogLevelForL1Drift(server.runtime)
     await expect(page.getByText(/远端配置已更新至修订版 #2/)).toBeVisible()
@@ -395,7 +401,10 @@ test.describe('WebUI Studio Playwright E2E (E2E-01 ~ E2E-03)', () => {
 
     // Reload and verify persisted assistant message remains visible in session thread
     await page.reload({ waitUntil: 'domcontentloaded' })
-    await expect(page.getByTestId('ws-status-indicator')).toContainText('connected')
+    await expect(page.getByTestId('ws-status-indicator')).toHaveAttribute(
+      'data-status',
+      'connected',
+    )
     await page.getByRole('button', { name: '对话与审批' }).click()
     await page.getByRole('button', { name: /^webui:cfg_admin_token:/ }).click()
     await expect(page.getByText('部署 v2.4.0 已通过审批并完成！')).toBeVisible()

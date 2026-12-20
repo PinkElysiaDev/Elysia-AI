@@ -1,5 +1,15 @@
 import { useCallback, useEffect, useState } from 'react'
 import type { PluginsHubTab } from './plugin-categories.ts'
+import {
+  PLUGIN_PACKAGE_MCP,
+  PLUGIN_PACKAGE_MEMORY,
+  PLUGIN_PACKAGE_RUNTIME,
+  TAB_CHANNELS,
+  TAB_FILTERS,
+  TAB_INSPECTOR,
+  TAB_MEMORY,
+  TAB_PERMISSIONS,
+} from './plugin-workbench-tabs.ts'
 import { resolveRuntimeBasePath } from './rpc-client.ts'
 
 const STUDIO_ROUTE_EVENT = 'elysia:studio-route'
@@ -19,6 +29,11 @@ const ROUTE_PATH_CONFIG_ALIAS = '/config'
 const ROUTE_PATH_SYSTEM_SANDBOX = '/system/sandbox'
 const ROUTE_PATH_EXTENSIONS_ALIAS = '/extensions'
 const ROUTE_PATH_NAV_PREFIX = '/nav/'
+const ROUTE_PATH_FILTERS_ALIAS = '/filters'
+const ROUTE_PATH_PERMISSIONS_ALIAS = '/permissions'
+const ROUTE_PATH_CHANNELS_ALIAS = '/channels'
+const ROUTE_PATH_MEMORY_ALIAS = '/memory'
+const ROUTE_PATH_MCP_ALIAS = '/mcp'
 
 const QUERY_PARAM_SESSION = 'session'
 const QUERY_PARAM_TAB = 'tab'
@@ -29,9 +44,6 @@ const SYSTEM_STATUS_TAB_OVERVIEW = 'overview'
 const SYSTEM_STATUS_TAB_LOGS = 'logs'
 
 const SCOPED_PACKAGE_PREFIX = '@'
-const PLUGIN_PACKAGE_RUNTIME = '@elysia-ai/plugin-runtime'
-const PLUGIN_PACKAGE_MEMORY = '@elysia-ai/plugin-memory'
-const PLUGIN_PACKAGE_MCP = '@elysia-ai/plugin-mcp'
 const PLUGIN_PREFIX_SEGMENT = 'plugin-'
 
 const VALID_PLUGINS_HUB_TABS: ReadonlySet<string> = new Set<PluginsHubTab>([
@@ -109,30 +121,30 @@ export interface UseStudioRouteResult {
 }
 
 const LEGACY_ROUTE_ALIASES: Readonly<Record<string, StudioRoute>> = {
-  '/filters': {
+  [ROUTE_PATH_FILTERS_ALIAS]: {
     kind: StudioRouteKind.PLUGIN_DETAIL,
     packageName: PLUGIN_PACKAGE_RUNTIME,
-    tab: 'filters',
+    tab: TAB_FILTERS,
   },
-  '/permissions': {
+  [ROUTE_PATH_PERMISSIONS_ALIAS]: {
     kind: StudioRouteKind.PLUGIN_DETAIL,
     packageName: PLUGIN_PACKAGE_RUNTIME,
-    tab: 'permissions',
+    tab: TAB_PERMISSIONS,
   },
-  '/channels': {
+  [ROUTE_PATH_CHANNELS_ALIAS]: {
     kind: StudioRouteKind.PLUGIN_DETAIL,
     packageName: PLUGIN_PACKAGE_RUNTIME,
-    tab: 'channels',
+    tab: TAB_CHANNELS,
   },
-  '/memory': {
+  [ROUTE_PATH_MEMORY_ALIAS]: {
     kind: StudioRouteKind.PLUGIN_DETAIL,
     packageName: PLUGIN_PACKAGE_MEMORY,
-    tab: 'memory',
+    tab: TAB_MEMORY,
   },
-  '/mcp': {
+  [ROUTE_PATH_MCP_ALIAS]: {
     kind: StudioRouteKind.PLUGIN_DETAIL,
     packageName: PLUGIN_PACKAGE_MCP,
-    tab: 'inspector',
+    tab: TAB_INSPECTOR,
   },
 }
 
@@ -346,6 +358,19 @@ function extractPluginAliases(normalizedPackageName: string): ReadonlySet<string
 }
 
 /**
+ * Determine whether a pathname points to the root landing path after stripping the deployment base path.
+ *
+ * @param pathname - URL pathname (e.g. `window.location.pathname`).
+ * @param basePath - Optional deployment sub-path override; defaults to `resolveRuntimeBasePath()`.
+ * @returns `true` when the normalized local pathname is `'/'`.
+ */
+export function isRootStudioPath(pathname: string, basePath?: string): boolean {
+  const normalizedBase = normalizeRouterBasePath(basePath)
+  const localPath = stripBasePath(pathname.length > 0 ? pathname : ROUTE_PATH_ROOT, normalizedBase)
+  return localPath === ROUTE_PATH_ROOT
+}
+
+/**
  * Determine whether a plugin identifier (scoped package, unscoped name, or short slug)
  * refers to the same plugin as a canonical package name.
  *
@@ -402,7 +427,6 @@ export function useStudioRoute(basePath?: string): UseStudioRouteResult {
 
   useEffect(() => {
     setRoute(readCurrentStudioRoute(basePath))
-    if (typeof window === 'undefined') return
 
     const handleRouteChange = (event: Event): void => {
       const detail = (event as CustomEvent<StudioRouteEventDetail | undefined>).detail
