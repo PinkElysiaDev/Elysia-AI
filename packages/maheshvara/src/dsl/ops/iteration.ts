@@ -28,7 +28,6 @@ import {
   booleanOutput,
   findObjectFieldValue,
   NON_NEGATIVE_INTEGER_PATTERN,
-  outputToValue,
   readOutputAtPointer,
   readOutputObjectFields,
   readOutputString,
@@ -87,8 +86,8 @@ export function executeCaptureNative(
     return OMITTED_OUTPUT
   }
   return createJsonObjectOutput([
-    { key: 'provenance', value: buildProvenanceOutput(capture, location.path) },
-    { key: 'raw', value: stringOutput(outputToValue(value).raw) },
+    { key: 'source', value: buildProvenanceOutput(capture, location.path) },
+    { key: 'value', value },
   ])
 }
 
@@ -183,10 +182,14 @@ export function executeReplayNative(nativeNode: JsonOutputNode, path: string): J
     return OMITTED_OUTPUT
   }
   const rawNode = readOutputAtPointer(nativeNode, ['raw'])
-  if (isAbsentOutputNode(rawNode) || rawNode.kind !== 'leaf' || !isStringValue(rawNode.value)) {
-    throw createDslError(IssueCode.UNSUPPORTED_NATIVE, path, 'native payload is missing raw JSON')
+  if (!isAbsentOutputNode(rawNode) && rawNode.kind === 'leaf' && isStringValue(rawNode.value)) {
+    return createJsonLeaf({ raw: decodeStringValue(rawNode.value) })
   }
-  return createJsonLeaf({ raw: decodeStringValue(rawNode.value) })
+  const valueNode = readOutputAtPointer(nativeNode, ['value'])
+  if (!isAbsentOutputNode(valueNode)) {
+    return valueNode
+  }
+  throw createDslError(IssueCode.UNSUPPORTED_NATIVE, path, 'native payload is missing raw JSON')
 }
 
 /** Helper to finalize `group_runs` partitions into an array of arrays. */

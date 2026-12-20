@@ -70,9 +70,12 @@ const CORE_TYPE_RESPONSE = 'Response'
 const CORE_TYPE_EVENT = 'Event'
 const CORE_TYPE_NODE = 'Node'
 const CORE_TYPE_NODE_ARRAY = 'Node[]'
+const CORE_TYPE_TOOL = 'Tool'
+const CORE_TYPE_TOOL_ARRAY = 'Tool[]'
 const CORE_TYPE_NATIVE = 'Native'
 const CORE_TYPE_PROVENANCE = 'Provenance'
 const CORE_TYPE_USAGE = 'Usage'
+const EMPTY_ARRAY_LITERAL = '[]'
 const WIRE_CAPTURE_SCOPES: ReadonlySet<string> = new Set(['input', 'root', 'item', 'binding'])
 const SCOPE_INDEPENDENT_READ_SCOPES: ReadonlySet<string> = new Set([
   'input',
@@ -764,7 +767,13 @@ export class DslCompiler {
       childScope.isSingleVisit = false
       childScope.item = undefined
       childScope.coreItem = undefined
-      if (node.op !== DslOp.WALK || (this.isPackageRegions && childScope.regions.kind === 'core')) {
+      if (
+        node.op !== DslOp.WALK ||
+        (this.isPackageRegions &&
+          (childScope.regions.kind === 'core' ||
+            node.source.coreType === CORE_TYPE_NODE_ARRAY ||
+            node.source.coreType === CORE_TYPE_TOOL_ARRAY))
+      ) {
         childScope.coreItem = coreArrayElementType(node.source.coreType)
       }
       if (
@@ -1177,6 +1186,36 @@ function resolveDslSchemaAtPointer(
   return current
 }
 
+function resolveCorePropertyType(current: string, part: string): string | undefined {
+  switch (current) {
+    case CORE_TYPE_REQUEST:
+    case CORE_TYPE_RESPONSE:
+      if (part === 'tools' && current === CORE_TYPE_REQUEST) return CORE_TYPE_TOOL_ARRAY
+      if (part === 'content') return CORE_TYPE_NODE_ARRAY
+      if (part === 'native') return CORE_TYPE_NATIVE
+      if (part === 'usage') return CORE_TYPE_USAGE
+      return undefined
+    case CORE_TYPE_TOOL:
+      return part === 'native' ? CORE_TYPE_NATIVE : undefined
+    case CORE_TYPE_EVENT:
+      if (part === 'item') return CORE_TYPE_NODE
+      if (part === 'request') return CORE_TYPE_REQUEST
+      if (part === 'response') return CORE_TYPE_RESPONSE
+      if (part === 'native') return CORE_TYPE_NATIVE
+      if (part === 'usage') return CORE_TYPE_USAGE
+      return undefined
+    case CORE_TYPE_NODE:
+      if (part === 'children' || part === 'reasoningContent') return CORE_TYPE_NODE_ARRAY
+      if (part === 'native') return CORE_TYPE_NATIVE
+      if (part === 'source' || part === 'provenance') return CORE_TYPE_PROVENANCE
+      return undefined
+    case CORE_TYPE_NATIVE:
+      return part === 'source' ? CORE_TYPE_PROVENANCE : undefined
+    default:
+      return undefined
+  }
+}
+
 function resolveCoreTypeAtPointer(
   coreType: string | undefined,
   pointer: readonly string[],
@@ -1193,39 +1232,42 @@ function resolveCoreTypeAtPointer(
       current = NON_NEGATIVE_INTEGER_PATTERN.test(part) ? current.slice(0, -2) : undefined
       continue
     }
-    if (current === CORE_TYPE_REQUEST || current === CORE_TYPE_RESPONSE) {
-      current = part === 'content' ? CORE_TYPE_NODE_ARRAY : undefined
-    } else if (current === CORE_TYPE_EVENT) {
-      current =
-        part === 'item'
-          ? CORE_TYPE_NODE
-          : part === 'request'
-            ? CORE_TYPE_REQUEST
-            : part === 'response'
-              ? CORE_TYPE_RESPONSE
-              : undefined
-    } else if (current === CORE_TYPE_NODE) {
-      if (part === 'children' || part === 'reasoningContent') {
-        current = CORE_TYPE_NODE_ARRAY
-      } else if (part === 'native') {
-        current = CORE_TYPE_NATIVE
-      } else if (part === 'provenance') {
-        current = CORE_TYPE_PROVENANCE
-      } else {
-        current = undefined
-      }
-    } else {
-      current = undefined
-    }
+    current = resolveCorePropertyType(current, part)
   }
   return current
+}
+
+function isEmptyArrayExprNode(branch: CompiledExprNode | undefined): boolean {
+  return (
+    branch !== undefined &&
+    ((branch.op === DslOp.ARRAY && (branch.items?.length ?? 0) === 0) ||
+      (branch.op === DslOp.LITERAL && branch.value?.raw.trim() === EMPTY_ARRAY_LITERAL))
+  )
 }
 
 function inheritCoreType(node: CompiledExprNode): void {
   if (NON_CORE_INHERIT_OPS.has(node.op) && node.body !== undefined) {
     node.coreType = node.body.coreType
-  } else if (node.op === DslOp.CHECK_USAGE && node.source !== undefined) {
+  } else if (
+    (node.op === DslOp.CHECK_USAGE || node.op === DslOp.FILTER) &&
+    node.source !== undefined
+  ) {
     node.coreType = node.source.coreType
+  } else if (node.op === DslOp.GROUP_RUNS && node.source?.coreType !== undefined) {
+    node.coreType = `${node.source.coreType}[]`
+  } else if (node.op === DslOp.IF && node.thenBranch !== undefined) {
+    const thenCore = node.thenBranch.coreType
+    const elseCore = node.otherwise?.coreType
+    if (
+      thenCore !== undefined &&
+      (elseCore === thenCore ||
+        node.otherwise === undefined ||
+        isEmptyArrayExprNode(node.otherwise))
+    ) {
+      node.coreType = thenCore
+    } else if (elseCore !== undefined && isEmptyArrayExprNode(node.thenBranch)) {
+      node.coreType = elseCore
+    }
   }
 }
 

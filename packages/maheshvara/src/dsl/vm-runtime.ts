@@ -149,12 +149,23 @@ export interface VmExecutionContext {
   readonly budget?: EvaluationBudget
 }
 
+interface ValueSlot {
+  readonly location: NativeLocation
+  readonly itemLocations?: readonly NativeLocation[]
+}
+
+const EMPTY_VALUE_SLOT: ValueSlot = Object.freeze({ location: EMPTY_NATIVE_LOCATION })
+
 interface LoopFrame {
   readonly mode: number
   readonly items: readonly JsonOutputNode[]
+  readonly itemLocations: readonly NativeLocation[] | undefined
+  readonly sourceLocation: NativeLocation
   readonly results: JsonOutputNode[]
+  readonly resultLocations: NativeLocation[]
   readonly predicates: boolean[]
   readonly prevItem: JsonOutputNode
+  readonly prevItemLocation: NativeLocation
   readonly prevIndex: number
   readonly walkIndex: number
   index: number
@@ -162,6 +173,7 @@ interface LoopFrame {
 
 interface VisitFrame {
   readonly prevItem: JsonOutputNode
+  readonly prevItemLocation: NativeLocation
   readonly prevIndex: number
   readonly walkIndex: number
 }
@@ -183,10 +195,13 @@ export class VmRuntime {
   private currentIndex: number
   private readonly bindings: JsonOutputNode[] = []
   private readonly bindingUndo: JsonOutputNode[][] = []
+  private readonly bindingLocationUndo: NativeLocation[][] = []
   private readonly inputUndo: JsonOutputNode[] = []
+  private readonly inputLocationUndo: NativeLocation[] = []
   private readonly indexes: (DslIndexStore | undefined)[] = []
   private readonly indexUndo: (DslIndexStore | undefined)[][] = []
   private readonly values: JsonOutputNode[] = []
+  private readonly valueSlots: ValueSlot[] = []
   private readonly objects: JsonOutputObjectField[][] = []
   private readonly arrays: JsonOutputNode[][] = []
   private readonly operands: JsonOutputNode[][] = []
@@ -306,7 +321,7 @@ export class VmRuntime {
         const key = readOutputString(this.popValue(), table.diagPath)
         const mapped = table.values.get(key)
         if (mapped !== undefined) {
-          this.values.push(mapped)
+          this.pushValue(mapped)
           return pc
         }
         if (table.otherwisePc >= 0) {
@@ -330,17 +345,29 @@ export class VmRuntime {
   private execScopeOrIndex(instr: VmInstr): boolean {
     switch (instr.op) {
       case VmOpcode.LOAD_CONST:
-        this.values.push(this.readTable(this.program.consts, instr.k, 'constant'))
+        this.pushValue(this.readTable(this.program.consts, instr.k, 'constant'))
         return true
       case VmOpcode.LOAD_OMIT:
-        this.values.push(OMITTED_OUTPUT)
+        this.pushValue(OMITTED_OUTPUT)
         return true
-      case VmOpcode.READ:
-        this.values.push(this.evalRead(this.readTable(this.program.reads, instr.k, 'read spec')))
+      case VmOpcode.READ: {
+        const readSpec = this.readTable(this.program.reads, instr.k, 'read spec')
+        const value = this.evalRead(readSpec)
+        const location =
+          this.nativeCapture !== undefined && !isAbsentOutputNode(value)
+            ? resolveNativeReadLocation(
+                this.nativeCapture,
+                readSpec.from,
+                readSpec.pointer,
+                readSpec.storageSlot,
+              )
+            : EMPTY_NATIVE_LOCATION
+        this.pushValue(value, location)
         return true
+      }
       case VmOpcode.EQUAL_LEAVES: {
         const spec = this.readTable(this.program.equalLeaves, instr.k, 'equal leaves')
-        this.values.push(
+        this.pushValue(
           booleanOutput(
             areOutputsSemanticallyEqual(
               this.evalLeafOperand(spec.left),
@@ -351,7 +378,7 @@ export class VmRuntime {
         return true
       }
       case VmOpcode.BIND_ENTER: {
-        const value = this.popValue()
+        const { value, slot } = this.popValueWithSlot()
         let stack = this.bindingUndo[instr.k]
         if (stack === undefined) {
           stack = []
@@ -359,21 +386,41 @@ export class VmRuntime {
         }
         stack.push(this.bindings[instr.k] ?? OMITTED_OUTPUT)
         this.bindings[instr.k] = value
+        if (this.nativeCapture !== undefined) {
+          let locationStack = this.bindingLocationUndo[instr.k]
+          if (locationStack === undefined) {
+            locationStack = []
+            this.bindingLocationUndo[instr.k] = locationStack
+          }
+          locationStack.push(this.nativeCapture.bindings[instr.k] ?? EMPTY_NATIVE_LOCATION)
+          this.nativeCapture.bindings[instr.k] = slot.location
+        }
         return true
       }
       case VmOpcode.BIND_EXIT: {
         const stack = this.bindingUndo[instr.k]
         this.bindings[instr.k] = stack?.pop() ?? OMITTED_OUTPUT
+        if (this.nativeCapture !== undefined) {
+          const locationStack = this.bindingLocationUndo[instr.k]
+          this.nativeCapture.bindings[instr.k] = locationStack?.pop() ?? EMPTY_NATIVE_LOCATION
+        }
         return true
       }
       case VmOpcode.INPUT_ENTER: {
-        const nextInput = this.popValue()
+        const { value: nextInput, slot } = this.popValueWithSlot()
         this.inputUndo.push(this.currentInput)
         this.currentInput = nextInput
+        if (this.nativeCapture !== undefined) {
+          this.inputLocationUndo.push(this.nativeCapture.input)
+          this.nativeCapture.input = slot.location
+        }
         return true
       }
       case VmOpcode.INPUT_EXIT:
         this.currentInput = this.inputUndo.pop() ?? OMITTED_OUTPUT
+        if (this.nativeCapture !== undefined) {
+          this.nativeCapture.input = this.inputLocationUndo.pop() ?? EMPTY_NATIVE_LOCATION
+        }
         return true
       case VmOpcode.INDEX_ENTER: {
         const policy =
@@ -406,37 +453,37 @@ export class VmRuntime {
         const value = this.popValue()
         const key = this.popValue()
         const store = this.resolveIndexStore(spec.slot, spec.isStreamIndex, spec.diagPath)
-        this.values.push(executeRemember(store, key, value, this.budget, spec.diagPath))
+        this.pushValue(executeRemember(store, key, value, this.budget, spec.diagPath))
         return true
       }
       case VmOpcode.RECALL: {
         const spec = this.readTable(this.program.indexOps, instr.k, 'index op')
         const key = this.popValue()
         const store = this.resolveIndexStore(spec.slot, spec.isStreamIndex, spec.diagPath)
-        this.values.push(executeRecall(store, key, spec.policy, spec.diagPath))
+        this.pushValue(executeRecall(store, key, spec.policy, spec.diagPath))
         return true
       }
       case VmOpcode.FORGET: {
         const spec = this.readTable(this.program.indexOps, instr.k, 'index op')
         const key = this.popValue()
         const store = this.resolveIndexStore(spec.slot, false, spec.diagPath)
-        this.values.push(executeForget(store, key, this.budget, spec.diagPath))
+        this.pushValue(executeForget(store, key, this.budget, spec.diagPath))
         return true
       }
       case VmOpcode.INDEX_SIZE: {
         const spec = this.readTable(this.program.indexOps, instr.k, 'index op')
         const store = this.resolveIndexStore(spec.slot, spec.isStreamIndex, spec.diagPath)
-        this.values.push(executeIndexSize(store))
+        this.pushValue(executeIndexSize(store))
         return true
       }
       case VmOpcode.INDEX_VALUES: {
         const spec = this.readTable(this.program.indexOps, instr.k, 'index op')
         const store = this.resolveIndexStore(spec.slot, true, spec.diagPath)
-        this.values.push(executeIndexValues(store))
+        this.pushValue(executeIndexValues(store))
         return true
       }
       case VmOpcode.ITEM_INDEX:
-        this.values.push(safeIntOutput(this.currentIndex))
+        this.pushValue(safeIntOutput(this.currentIndex))
         return true
       default:
         return false
@@ -455,7 +502,7 @@ export class VmRuntime {
         return true
       }
       case VmOpcode.OBJECT_END:
-        this.values.push(buildObjectOutput(this.popFrame(this.objects, 'object frame')))
+        this.pushValue(buildObjectOutput(this.popFrame(this.objects, 'object frame')))
         return true
       case VmOpcode.ARRAY_BEGIN:
         this.arrays.push([])
@@ -468,7 +515,7 @@ export class VmRuntime {
         return true
       }
       case VmOpcode.ARRAY_END:
-        this.values.push(createJsonArrayOutput(this.popFrame(this.arrays, 'array frame')))
+        this.pushValue(createJsonArrayOutput(this.popFrame(this.arrays, 'array frame')))
         return true
       case VmOpcode.OPERANDS_BEGIN:
         this.operands.push([])
@@ -479,26 +526,26 @@ export class VmRuntime {
       case VmOpcode.OPERANDS_END: {
         const list = this.popFrame(this.operands, 'operand list')
         const descriptor = this.readTable(this.program.ops, instr.k, 'op descriptor')
-        this.values.push(this.execMultiOp(descriptor, list))
+        this.pushValue(this.execMultiOp(descriptor, list))
         return true
       }
       case VmOpcode.UNARY: {
         const operand = this.popValue()
         const descriptor = this.readTable(this.program.ops, instr.k, 'op descriptor')
-        this.values.push(this.execUnaryOp(descriptor, operand))
+        this.pushValue(this.execUnaryOp(descriptor, operand))
         return true
       }
       case VmOpcode.BINARY: {
         const right = this.popValue()
         const left = this.popValue()
         const descriptor = this.readTable(this.program.ops, instr.k, 'op descriptor')
-        this.values.push(this.execBinaryOp(descriptor, left, right))
+        this.pushValue(this.execBinaryOp(descriptor, left, right))
         return true
       }
       case VmOpcode.BUFFER_NO_BODY: {
         const keyNode = this.popValue()
         const descriptor = this.readTable(this.program.ops, instr.k, 'op descriptor')
-        this.values.push(
+        this.pushValue(
           executeBufferOp(
             this.streamTx,
             descriptor.op === DslOp.BUFFER_TEXT,
@@ -524,15 +571,20 @@ export class VmRuntime {
         this.execLoopAccept()
         return true
       case VmOpcode.VISIT_ENTER: {
-        const item = this.popValue()
+        const { value: item, slot } = this.popValueWithSlot()
+        const prevItemLocation = this.nativeCapture?.item ?? EMPTY_NATIVE_LOCATION
         this.visits.push({
           prevItem: this.currentItem,
+          prevItemLocation,
           prevIndex: this.currentIndex,
           walkIndex: instr.k,
         })
         this.activeWalks.push(instr.k)
         this.currentItem = item
         this.currentIndex = 0
+        if (this.nativeCapture !== undefined) {
+          this.nativeCapture.item = slot.location
+        }
         return true
       }
       case VmOpcode.VISIT_EXIT: {
@@ -540,6 +592,9 @@ export class VmRuntime {
         this.activeWalks.pop()
         this.currentItem = frame.prevItem
         this.currentIndex = frame.prevIndex
+        if (this.nativeCapture !== undefined) {
+          this.nativeCapture.item = frame.prevItemLocation
+        }
         return true
       }
       case VmOpcode.RECUR:
@@ -551,18 +606,24 @@ export class VmRuntime {
   }
 
   private execLoopBegin(instr: VmInstr, pc: number): number {
-    const items = readOutputArrayItems(this.popValue(), this.program.rootPath)
+    const { value: sourceValue, slot } = this.popValueWithSlot()
+    const items = readOutputArrayItems(sourceValue, this.program.rootPath)
     const [firstItem] = items
     if (firstItem === undefined) {
-      this.values.push(createJsonArrayOutput([]))
+      this.pushValue(createJsonArrayOutput([]))
       return instr.k
     }
+    const prevItemLocation = this.nativeCapture?.item ?? EMPTY_NATIVE_LOCATION
     const frame: LoopFrame = {
       mode: instr.a,
       items,
+      itemLocations: slot.itemLocations,
+      sourceLocation: slot.location,
       results: [],
+      resultLocations: [],
       predicates: [],
       prevItem: this.currentItem,
+      prevItemLocation,
       prevIndex: this.currentIndex,
       walkIndex: instr.b,
       index: 0,
@@ -573,6 +634,9 @@ export class VmRuntime {
     }
     this.currentItem = firstItem
     this.currentIndex = 0
+    if (this.nativeCapture !== undefined) {
+      this.nativeCapture.item = resolveLoopItemLocation(frame, 0)
+    }
     return pc
   }
 
@@ -581,12 +645,15 @@ export class VmRuntime {
     const frame = this.peekFrame(this.loops, 'loop frame')
     switch (frame.mode) {
       case VmLoopMode.MAP:
+      case VmLoopMode.WALK:
         if (!isAbsentOutputNode(bodyValue)) {
           frame.results.push(bodyValue)
         }
         return
-      case VmLoopMode.FLATMAP:
-      case VmLoopMode.WALK: {
+      case VmLoopMode.FLATMAP: {
+        if (isAbsentOutputNode(bodyValue)) {
+          return
+        }
         const nested = readOutputArrayItems(bodyValue, this.program.rootPath)
         for (const element of nested) {
           if (!isAbsentOutputNode(element)) {
@@ -600,6 +667,7 @@ export class VmRuntime {
           const item = frame.items[frame.index]
           if (item !== undefined) {
             frame.results.push(item)
+            frame.resultLocations.push(resolveLoopItemLocation(frame, frame.index))
           }
         }
         return
@@ -616,6 +684,9 @@ export class VmRuntime {
     if (nextItem !== undefined) {
       this.currentItem = nextItem
       this.currentIndex = frame.index
+      if (this.nativeCapture !== undefined) {
+        this.nativeCapture.item = resolveLoopItemLocation(frame, frame.index)
+      }
       return instr.k
     }
     this.loops.pop()
@@ -624,16 +695,26 @@ export class VmRuntime {
     }
     this.currentItem = frame.prevItem
     this.currentIndex = frame.prevIndex
-    this.values.push(
+    if (this.nativeCapture !== undefined) {
+      this.nativeCapture.item = frame.prevItemLocation
+    }
+    const outputSlot: ValueSlot =
+      frame.mode === VmLoopMode.FILTER && frame.resultLocations.length > 0
+        ? { location: EMPTY_NATIVE_LOCATION, itemLocations: frame.resultLocations }
+        : EMPTY_VALUE_SLOT
+    this.pushValue(
       frame.mode === VmLoopMode.GROUP_RUNS
         ? buildGroupRunsOutput(frame.items, frame.predicates)
         : createJsonArrayOutput(frame.results),
+      outputSlot.location,
+      outputSlot.itemLocations,
     )
     return pc
   }
 
   private execRecur(): void {
-    const children = readOutputArrayItems(this.popValue(), this.program.rootPath)
+    const { value: childrenValue, slot } = this.popValueWithSlot()
+    const children = readOutputArrayItems(childrenValue, this.program.rootPath)
     const walkIndex = this.activeWalks[this.activeWalks.length - 1]
     if (walkIndex === undefined) {
       throw createDslError(
@@ -648,32 +729,43 @@ export class VmRuntime {
       this.callDepth++
       chargeDepth(this.budget, this.callDepth, this.program.rootPath)
       const savedItem = this.currentItem
+      const savedItemLocation = this.nativeCapture?.item ?? EMPTY_NATIVE_LOCATION
       const savedIndex = this.currentIndex
       this.currentItem = child
       this.currentIndex = childIndex
+      if (this.nativeCapture !== undefined) {
+        this.nativeCapture.item = resolveIndexedNativeLocation(
+          slot.location,
+          slot.itemLocations,
+          childIndex,
+        )
+      }
       try {
         const stackBase = this.values.length
         this.execRange(bodySpec.bodyStartPc, bodySpec.bodyEndPc)
         const result = this.values.length > stackBase ? this.popValue() : OMITTED_OUTPUT
-        if (bodySpec.isSingleVisit) {
-          if (!isAbsentOutputNode(result)) {
+        if (!isAbsentOutputNode(result)) {
+          if (bodySpec.isSingleVisit || result.kind !== 'array') {
             collected.push(result)
-          }
-        } else {
-          const nested = readOutputArrayItems(result, this.program.rootPath)
-          for (const element of nested) {
-            if (!isAbsentOutputNode(element)) {
-              collected.push(element)
+          } else {
+            const nested = readOutputArrayItems(result, this.program.rootPath)
+            for (const element of nested) {
+              if (!isAbsentOutputNode(element)) {
+                collected.push(element)
+              }
             }
           }
         }
       } finally {
         this.currentItem = savedItem
         this.currentIndex = savedIndex
+        if (this.nativeCapture !== undefined) {
+          this.nativeCapture.item = savedItemLocation
+        }
         this.callDepth--
       }
     }
-    this.values.push(createJsonArrayOutput(collected))
+    this.pushValue(createJsonArrayOutput(collected))
   }
 
   private readTable<T>(table: readonly T[], index: number, label: string): T {
@@ -719,7 +811,27 @@ export class VmRuntime {
     return value
   }
 
+  private pushValue(
+    value: JsonOutputNode,
+    location: NativeLocation = EMPTY_NATIVE_LOCATION,
+    itemLocations?: readonly NativeLocation[],
+  ): void {
+    this.values.push(value)
+    if (!location.isWire && itemLocations === undefined) {
+      this.valueSlots.push(EMPTY_VALUE_SLOT)
+      return
+    }
+    this.valueSlots.push({ location, itemLocations })
+  }
+
+  private popValueWithSlot(): { value: JsonOutputNode; slot: ValueSlot } {
+    const value = this.values.pop() ?? OMITTED_OUTPUT
+    const slot = this.valueSlots.pop() ?? EMPTY_VALUE_SLOT
+    return { value, slot }
+  }
+
   private popValue(): JsonOutputNode {
+    this.valueSlots.pop()
     return this.values.pop() ?? OMITTED_OUTPUT
   }
 
@@ -1053,6 +1165,24 @@ export class VmRuntime {
         )
     }
   }
+}
+
+function resolveIndexedNativeLocation(
+  sourceLocation: NativeLocation,
+  itemLocations: readonly NativeLocation[] | undefined,
+  index: number,
+): NativeLocation {
+  const explicit = itemLocations?.[index]
+  if (explicit !== undefined) {
+    return explicit
+  }
+  return sourceLocation.isWire
+    ? { path: `${sourceLocation.path}/${index}`, isWire: true }
+    : EMPTY_NATIVE_LOCATION
+}
+
+function resolveLoopItemLocation(frame: LoopFrame, index: number): NativeLocation {
+  return resolveIndexedNativeLocation(frame.sourceLocation, frame.itemLocations, index)
 }
 
 /** Convenience helper executing a lowered {@link VmProgram} once and returning a raw {@link JsonValue}. */

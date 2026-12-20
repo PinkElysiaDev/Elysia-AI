@@ -44,6 +44,9 @@ export function executeJoin(
   const parts: string[] = []
   let totalBytes = 0
   for (const operand of operands) {
+    if (isAbsentOutputNode(operand)) {
+      continue
+    }
     const text = readOutputString(operand, path)
     totalBytes += measureUtf8ByteLength(text)
     if (totalBytes > budget.limits.bufferBytes) {

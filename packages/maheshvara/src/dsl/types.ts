@@ -319,6 +319,7 @@ export interface RuntimeMetadataView {
   readonly model?: string
   readonly operationId?: string
   readonly operationStartedAt?: number
+  readonly emissionOffset?: number
   readonly hasRendered?: boolean
   readonly continuationTokens?: readonly JsonValue[]
   readonly frameUsage?: JsonValue

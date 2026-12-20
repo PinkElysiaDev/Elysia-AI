@@ -31,10 +31,18 @@
     "./dsl": {
       "types": "./dist/dsl/index.d.ts",
       "default": "./dist/dsl/index.js"
+    },
+    "./conversion": {
+      "types": "./dist/conversion/index.d.ts",
+      "default": "./dist/conversion/index.js"
+    },
+    "./package": {
+      "types": "./dist/package/index.d.ts",
+      "default": "./dist/package/index.js"
     }
   },
   "scripts": {
-    "build": "tsdown src/index.ts src/value/index.ts src/core/index.ts src/spec/index.ts src/dsl/index.ts --dts --format esm --clean",
+    "build": "tsdown src/index.ts src/value/index.ts src/core/index.ts src/spec/index.ts src/dsl/index.ts src/conversion/index.ts src/package/index.ts --dts --format esm --clean",
     "typecheck": "tsc --noEmit"
   },
   "tsdown": {

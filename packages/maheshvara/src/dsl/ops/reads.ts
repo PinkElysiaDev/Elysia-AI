@@ -37,6 +37,7 @@ const RUNTIME_PREFIX_FRAME_USAGE = '/frame/usage'
 const RUNTIME_PREFIX_CLIENT_OUTPUT = '/clientOutput'
 const RUNTIME_PREFIX_NATIVE_FRAME = '/nativeFrame'
 const FALLBACK_REJECT_PATH = '/'
+const DEFAULT_EMISSION_OFFSET = 0
 
 function optionalBooleanOutput(value: boolean | undefined): JsonOutputNode {
   return value === undefined ? OMITTED_OUTPUT : booleanOutput(value)
@@ -82,7 +83,9 @@ export function readRuntimeMetadata(
     case RUNTIME_PATH_OPERATION_STARTED_AT:
       return optionalIntOutput(runtime.operationStartedAt)
     case RUNTIME_PATH_EMISSION_OFFSET:
-      return optionalIntOutput(runtime.outputStream?.emissionOffset)
+      return safeIntOutput(
+        runtime.emissionOffset ?? runtime.outputStream?.emissionOffset ?? DEFAULT_EMISSION_OFFSET,
+      )
     case RUNTIME_PATH_DELIVERED_MAX_ITEM_INDEX:
       return optionalIntOutput(runtime.outputStream?.maxItemIndex)
     case RUNTIME_PATH_STREAM_RESPONSE_ID:

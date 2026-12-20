@@ -210,7 +210,11 @@ export function readOutputAtPointer(
       continue
     }
     const tailPointer = `/${pointer.slice(index).map(escapeJsonPointerToken).join('/')}`
-    return valueToOutput(readValueAtPointer(current.value, tailPointer))
+    try {
+      return valueToOutput(readValueAtPointer(current.value, tailPointer))
+    } catch {
+      return OMITTED_OUTPUT
+    }
   }
   return current
 }
