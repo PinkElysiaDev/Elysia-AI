@@ -4,5 +4,6 @@
  */
 
 export * from './core/index.ts'
+export * from './dsl/index.ts'
 export * from './spec/index.ts'
 export * from './value/index.ts'

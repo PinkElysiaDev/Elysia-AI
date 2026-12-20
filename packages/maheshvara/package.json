@@ -27,10 +27,14 @@
     "./spec": {
       "types": "./dist/spec/index.d.ts",
       "default": "./dist/spec/index.js"
+    },
+    "./dsl": {
+      "types": "./dist/dsl/index.d.ts",
+      "default": "./dist/dsl/index.js"
     }
   },
   "scripts": {
-    "build": "tsdown src/index.ts src/value/index.ts src/core/index.ts src/spec/index.ts --dts --format esm --clean",
+    "build": "tsdown src/index.ts src/value/index.ts src/core/index.ts src/spec/index.ts src/dsl/index.ts --dts --format esm --clean",
     "typecheck": "tsc --noEmit"
   },
   "tsdown": {
