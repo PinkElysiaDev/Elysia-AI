@@ -385,11 +385,14 @@ test.describe('WebUI Studio Playwright E2E (E2E-01 ~ E2E-03)', () => {
     await page.getByLabel('对话输入框').fill('请部署 v2.4.0 版本')
     await page.getByRole('button', { name: '发送' }).click()
 
-    // Approval card renders live in the ChatPage approval center with countdown badge
-    await expect(page.getByText('跨端同步审批中心 (1 项待裁决)')).toBeVisible()
+    // Approval card renders live in the approval strip with countdown badge and slide-over args
+    await expect(page.getByText('待审批 1')).toBeVisible()
     const approvalCard = page.locator('[data-testid^="approval-card-"]').first()
     await expect(approvalCard).toContainText(E2E_APPROVAL_TOOL_NAME)
-    await expect(approvalCard).toContainText('v2.4.0')
+    await approvalCard.getByRole('button', { name: '查看完整参数' }).click()
+    const argsSlideOver = page.getByTestId('approval-args-slide-over')
+    await expect(argsSlideOver).toContainText('v2.4.0')
+    await argsSlideOver.getByRole('button', { name: '关闭' }).click()
     expect(executedReleases).toHaveLength(0)
 
     await approvalCard.getByRole('button', { name: '批准' }).click()
@@ -397,7 +400,7 @@ test.describe('WebUI Studio Playwright E2E (E2E-01 ~ E2E-03)', () => {
     // Tool executes and final streaming response renders in timeline
     await expect(page.getByText('部署 v2.4.0 已通过审批并完成！')).toBeVisible()
     expect(executedReleases).toEqual(['v2.4.0'])
-    await expect(page.getByText('跨端同步审批中心')).toHaveCount(0)
+    await expect(page.getByText(/^待审批 /)).toHaveCount(0)
 
     // Reload and verify persisted assistant message remains visible in session thread
     await page.reload({ waitUntil: 'domcontentloaded' })
@@ -406,7 +409,11 @@ test.describe('WebUI Studio Playwright E2E (E2E-01 ~ E2E-03)', () => {
       'connected',
     )
     await page.getByRole('button', { name: '对话与审批' }).click()
-    await page.getByRole('button', { name: /^webui:cfg_admin_token:/ }).click()
+    const historyToggle = page.getByRole('button', { name: '会话历史' })
+    if ((await historyToggle.getAttribute('aria-pressed')) === 'false') {
+      await historyToggle.click()
+    }
+    await page.locator('button[title^="webui:cfg_admin_token:"]').first().click()
     await expect(page.getByText('部署 v2.4.0 已通过审批并完成！')).toBeVisible()
   })
 
