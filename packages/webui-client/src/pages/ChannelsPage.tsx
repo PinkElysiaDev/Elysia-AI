@@ -8,7 +8,17 @@ import type {
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { AlertTriangle, Bot, Network, Radio, RefreshCw, Save } from 'lucide-react'
 import { type JSX, useEffect, useState } from 'react'
-import { ConfirmDialog } from '../components/ConfirmDialog.tsx'
+import {
+  LunarDiamondDot,
+  type LunarTone,
+  StudioButton,
+  useStudioToast,
+} from '../components/ui/index.ts'
+import {
+  buildLabeledOptions,
+  extractErrorMessage,
+  STUDIO_TONE_CLASSES,
+} from '../lib/display-labels.ts'
 import {
   type ControlPlaneRpcClient,
   isServiceUnavailableError,
@@ -18,30 +28,33 @@ import { useStudioStore } from '../lib/store.ts'
 
 const CHANNELS_FETCH_LIMIT = 100
 const DIAGNOSTICS_FETCH_LIMIT = 50
-const PRIMARY_BOT_ROUTING_MODE: ControlPlaneChannelRoutingMode = 'primary-bot'
 const ONLINE_BOT_STATUSES: ReadonlySet<string> = new Set(['online', 'ready', 'connected'])
 const OFFLINE_BOT_STATUSES: ReadonlySet<string> = new Set(['offline', 'error', 'disconnected'])
 
-const ROUTING_MODE_OPTIONS: readonly {
-  readonly value: ControlPlaneChannelRoutingMode
-  readonly label: string
-}[] = [
-  { value: 'inherit', label: 'inherit · 继承默认' },
-  { value: 'shared', label: 'shared · 共享响应' },
-  { value: 'mention-only', label: 'mention-only · 仅 @ 触发' },
-  { value: 'primary-bot', label: 'primary-bot · 主 Bot 接管' },
-  { value: 'exclusive-auto', label: 'exclusive-auto · 独占自动抢占' },
-  { value: 'disabled', label: 'disabled · 静默禁用' },
-]
+const CHANNEL_TYPE_LABELS: Readonly<Record<string, string>> = {
+  group: '群组',
+  direct: '私聊',
+}
+
+const ROUTING_MODE_LABEL_BY_VALUE: Readonly<Record<ControlPlaneChannelRoutingMode, string>> = {
+  inherit: '继承默认',
+  shared: '共享响应',
+  'mention-only': '仅 @ 触发',
+  'primary-bot': '主机器人接管',
+  'exclusive-auto': '独占自动抢占',
+  disabled: '静默禁用',
+}
+
+const ROUTING_MODE_OPTIONS = buildLabeledOptions(ROUTING_MODE_LABEL_BY_VALUE)
 
 const ROUTING_REASON_LABELS: Readonly<Record<ControlPlaneRoutingReasonCode, string>> = {
   DIRECT_MESSAGE: '私聊直通放行',
   SHARED_ALLOW: '共享模式放行',
   MENTION_ALLOW: '命中 @ 提及放行',
-  PRIMARY_BOT_ALLOW: '命中主 Bot 放行',
+  PRIMARY_BOT_ALLOW: '命中主机器人放行',
   EXCLUSIVE_CLAIMED: '独占模式抢占成功',
   ROUTING_SKIPPED_NOT_MENTIONED: '未 @ 提及跳过',
-  ROUTING_SKIPPED_NOT_PRIMARY: '非指定主 Bot 跳过',
+  ROUTING_SKIPPED_NOT_PRIMARY: '非指定主机器人跳过',
   ROUTING_UNCLAIMED_SILENT: '未抢占独占静默跳过',
   ROUTING_CHANNEL_DISABLED: '频道路由已禁用跳过',
 }
@@ -75,29 +88,40 @@ export interface ChannelsPageProps {
   readonly onInspect?: (title: string, payload: unknown) => void
 }
 
-interface PendingRoutingChange {
-  readonly platform: string
-  readonly channelId: string
-  readonly routingMode: ControlPlaneChannelRoutingMode
-  readonly primaryBotId: string | null
-}
-
-function getBotStatusBadgeClass(status: string): string {
+function getBotStatusMeta(status: string): {
+  readonly label: string
+  readonly tone: LunarTone
+  readonly badgeClass: string
+} {
   const normalized = status.toLowerCase()
   if (ONLINE_BOT_STATUSES.has(normalized)) {
-    return 'border-[var(--studio-ok-border)] bg-[var(--studio-ok-soft)] text-[var(--studio-ok)]'
+    return { label: '在线', tone: 'ok', badgeClass: STUDIO_TONE_CLASSES.ok }
   }
   if (OFFLINE_BOT_STATUSES.has(normalized)) {
-    return 'border-[var(--studio-danger-border)] bg-[var(--studio-danger-soft)] text-[var(--studio-danger)]'
+    return { label: '离线', tone: 'danger', badgeClass: STUDIO_TONE_CLASSES.danger }
   }
-  return 'border-[var(--studio-warn-border)] bg-[var(--studio-warn-soft)] text-[var(--studio-warn)]'
+  return { label: '连接中', tone: 'warn', badgeClass: STUDIO_TONE_CLASSES.warn }
+}
+
+function useOnlineBots(rpcClient: ControlPlaneRpcClient) {
+  const liveBots = useStudioStore((state) => state.liveBots)
+  const botsQuery = useQuery({
+    queryKey: STUDIO_QUERY_KEYS.channelsBots,
+    queryFn: ({ signal }) => rpcClient.call('channels/listBots', {}, signal),
+    retry: false,
+  })
+  const bots: readonly ControlPlaneBotDetail[] = (botsQuery.data?.items ?? []).map((bot) => {
+    const live = liveBots[`${bot.platform}:${bot.botId}`]
+    return live ? { ...bot, status: live.status, selfName: live.selfName ?? bot.selfName } : bot
+  })
+  return { botsQuery, bots }
 }
 
 function ServiceUnavailableAlert(props: { readonly message: string }): JSX.Element {
   return (
     <div
       role="alert"
-      className="px-3 py-2 text-xs rounded border border-[var(--studio-warn-border)] bg-[var(--studio-warn-soft)] text-[var(--studio-warn)] flex items-center gap-2"
+      className={`px-3 py-2 text-xs rounded-[var(--studio-radius-sm)] border ${STUDIO_TONE_CLASSES.warn} flex items-center gap-2`}
     >
       <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
       <span>{props.message}</span>
@@ -105,18 +129,13 @@ function ServiceUnavailableAlert(props: { readonly message: string }): JSX.Eleme
   )
 }
 
-function buildConfirmRoutingDescription(pending: PendingRoutingChange | null): string {
-  if (pending === null) return ''
-  const primarySuffix = pending.primaryBotId ? `（主 Bot：${pending.primaryBotId}）` : ''
-  return `确定要将频道 ${pending.platform}/${pending.channelId} 的路由模式修改为「${pending.routingMode}」${primarySuffix}吗？该变更将立即影响线上消息分发。`
-}
-
 function BotInstanceCard(props: { readonly bot: ControlPlaneBotDetail }): JSX.Element {
   const { bot } = props
+  const statusMeta = getBotStatusMeta(bot.status)
   return (
     <div
       data-testid={`bot-card-${bot.platform}-${bot.botId}`}
-      className="px-3.5 py-2.5 rounded border border-[var(--studio-hairline)] bg-[var(--studio-surface)] text-xs space-y-1.5"
+      className="studio-crystal px-3.5 py-2.5 text-xs space-y-1.5"
     >
       <div className="flex items-center justify-between gap-2">
         <div className="font-medium truncate">
@@ -126,9 +145,10 @@ function BotInstanceCard(props: { readonly bot: ControlPlaneBotDetail }): JSX.El
           </span>
         </div>
         <span
-          className={`px-1.5 py-0.5 rounded border studio-mono text-[10px] uppercase shrink-0 ${getBotStatusBadgeClass(bot.status)}`}
+          className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-[var(--studio-radius-xs)] border text-[10px] shrink-0 ${statusMeta.badgeClass}`}
         >
-          {bot.status}
+          <LunarDiamondDot tone={statusMeta.tone} sizePx={5} />
+          {statusMeta.label}
         </span>
       </div>
       {bot.features.length > 0 && (
@@ -136,7 +156,7 @@ function BotInstanceCard(props: { readonly bot: ControlPlaneBotDetail }): JSX.El
           {bot.features.map((feature) => (
             <span
               key={feature}
-              className="px-1.5 py-0.5 rounded bg-[var(--studio-surface-subtle)] text-[var(--studio-ink-secondary)] studio-mono text-[10px]"
+              className="px-1.5 py-0.5 rounded-[var(--studio-radius-xs)] bg-[var(--studio-surface-subtle)] text-[var(--studio-ink-secondary)] studio-mono text-[10px]"
             >
               {feature}
             </span>
@@ -153,14 +173,12 @@ function OnlineBotsBody(props: {
   readonly error: unknown
 }): JSX.Element {
   if (isServiceUnavailableError(props.error)) {
-    return (
-      <ServiceUnavailableAlert message="协议服务 (`ctx.protocol`) 当前离线 (503)，暂无法列举已注册 Bot 实例。" />
-    )
+    return <ServiceUnavailableAlert message="协议服务暂不可用，无法获取在线机器人列表。" />
   }
   if (props.bots.length === 0) {
     return (
-      <div className="px-4 py-5 text-center text-xs text-[var(--studio-ink-muted)] border border-[var(--studio-hairline)] rounded bg-[var(--studio-surface)]">
-        {props.isPending ? '加载在线 Bot 列表中…' : '当前无已注册平台 Bot 实例。'}
+      <div className="studio-crystal px-4 py-5 text-center text-xs text-[var(--studio-ink-muted)]">
+        {props.isPending ? '正在加载在线机器人…' : '当前暂无已连接的平台机器人。'}
       </div>
     )
   }
@@ -174,40 +192,52 @@ function OnlineBotsBody(props: {
 }
 
 function OnlineBotsSection(props: { readonly rpcClient: ControlPlaneRpcClient }): JSX.Element {
-  const liveBots = useStudioStore((state) => state.liveBots)
-  const botsQuery = useQuery({
-    queryKey: STUDIO_QUERY_KEYS.channelsBots,
-    queryFn: ({ signal }) => props.rpcClient.call('channels/listBots', {}, signal),
-    retry: false,
-  })
-  const bots: readonly ControlPlaneBotDetail[] = (botsQuery.data?.items ?? []).map((bot) => {
-    const live = liveBots[`${bot.platform}:${bot.botId}`]
-    return live ? { ...bot, status: live.status, selfName: live.selfName ?? bot.selfName } : bot
-  })
+  const { botsQuery, bots } = useOnlineBots(props.rpcClient)
 
   return (
-    <section className="px-6 py-4 space-y-3" data-testid="channels-bots-section">
+    <section className="px-6 py-5 space-y-3" data-testid="channels-bots-section">
       <div className="flex items-center justify-between gap-2">
-        <h2 className="text-xs font-semibold uppercase tracking-wider text-[var(--studio-ink-muted)] flex items-center gap-1.5">
-          <Bot className="w-3.5 h-3.5 text-[var(--studio-accent)]" />
-          在线平台 Bot 实例 ({bots.length})
+        <h2 className="studio-title text-sm flex items-center gap-1.5">
+          <Bot className="w-4 h-4 text-[var(--studio-accent)]" />
+          在线机器人 ({bots.length})
         </h2>
-        <button
-          type="button"
+        <StudioButton
+          variant="secondary"
+          size="xs"
+          icon={RefreshCw}
           onClick={() => void botsQuery.refetch()}
-          className="inline-flex items-center gap-1 px-2 py-1 text-xs border border-[var(--studio-hairline)] rounded hover:bg-[var(--studio-surface-hover)] cursor-pointer"
         >
-          <RefreshCw className="w-3 h-3" />
-          刷新 Bot
-        </button>
+          刷新
+        </StudioButton>
       </div>
       <OnlineBotsBody bots={bots} isPending={botsQuery.isPending} error={botsQuery.error} />
     </section>
   )
 }
 
+function buildPrimaryBotOptions(
+  bots: readonly ControlPlaneBotDetail[],
+  platform: string,
+  currentPrimaryBotId: string,
+): readonly { readonly value: string; readonly label: string }[] {
+  const platformBots = bots.filter((bot) => bot.platform === platform)
+  const sourceBots = platformBots.length > 0 ? platformBots : bots
+  const options = sourceBots.map((bot) => ({
+    value: bot.botId,
+    label: bot.selfName ? `${bot.selfName} · ${bot.botId}` : bot.botId,
+  }))
+  if (
+    currentPrimaryBotId.length > 0 &&
+    !options.some((item) => item.value === currentPrimaryBotId)
+  ) {
+    options.unshift({ value: currentPrimaryBotId, label: currentPrimaryBotId })
+  }
+  return options
+}
+
 function ChannelRoutingRow(props: {
   readonly channel: ControlPlaneChannelSummary
+  readonly bots: readonly ControlPlaneBotDetail[]
   readonly isReadOnly: boolean
   readonly isSaving: boolean
   readonly onSave: (
@@ -227,11 +257,12 @@ function ChannelRoutingRow(props: {
   const trimmedPrimaryBotId = primaryBotId.trim() || null
   const hasChanges =
     routingMode !== channel.routingMode || trimmedPrimaryBotId !== channel.primaryBotId
+  const botOptions = buildPrimaryBotOptions(props.bots, channel.platform, primaryBotId)
 
   return (
     <div
       data-testid={`channel-row-${channel.platform}-${channel.channelId}`}
-      className="px-4 py-2.5 grid grid-cols-1 lg:grid-cols-[1fr_220px_180px_auto] gap-2.5 items-center text-xs"
+      className="px-4 py-2.5 grid grid-cols-1 lg:grid-cols-[1fr_200px_200px_auto] gap-2.5 items-center text-xs"
     >
       <div className="min-w-0">
         <div className="font-medium truncate">
@@ -240,9 +271,9 @@ function ChannelRoutingRow(props: {
             {channel.platform}/{channel.channelId}
           </span>
         </div>
-        <div className="text-[11px] text-[var(--studio-ink-muted)] studio-mono truncate">
-          type: {channel.type}
-          {channel.guildId ? ` · guild: ${channel.guildId}` : ''}
+        <div className="text-[11px] text-[var(--studio-ink-muted)] truncate">
+          {CHANNEL_TYPE_LABELS[channel.type] ?? channel.type}
+          {channel.guildId ? ` · 群组 ${channel.guildId}` : ''}
         </div>
       </div>
       <select
@@ -250,7 +281,7 @@ function ChannelRoutingRow(props: {
         disabled={props.isReadOnly}
         value={routingMode}
         onChange={(event) => setRoutingMode(event.target.value as ControlPlaneChannelRoutingMode)}
-        className="px-2 py-1.5 border border-[var(--studio-hairline)] rounded bg-[var(--studio-canvas)] disabled:opacity-60"
+        className="studio-input"
       >
         {ROUTING_MODE_OPTIONS.map((option) => (
           <option key={option.value} value={option.value}>
@@ -258,27 +289,31 @@ function ChannelRoutingRow(props: {
           </option>
         ))}
       </select>
-      <input
-        type="text"
+      <select
         aria-label={`频道 ${channel.channelId} 主 Bot ID`}
         disabled={props.isReadOnly}
-        placeholder={
-          routingMode === PRIMARY_BOT_ROUTING_MODE ? '必填：主 Bot ID' : '主 Bot ID（可选）'
-        }
         value={primaryBotId}
         onChange={(event) => setPrimaryBotId(event.target.value)}
-        className="px-2 py-1.5 studio-mono border border-[var(--studio-hairline)] rounded bg-[var(--studio-canvas)] disabled:opacity-60"
-      />
+        className="studio-input"
+      >
+        <option value="">不指定主机器人</option>
+        {botOptions.map((option) => (
+          <option key={option.value} value={option.value}>
+            {option.label}
+          </option>
+        ))}
+      </select>
       {!props.isReadOnly && (
-        <button
-          type="button"
-          disabled={!hasChanges || props.isSaving}
+        <StudioButton
+          variant="primary"
+          size="xs"
+          icon={Save}
+          disabled={!hasChanges}
+          isLoading={props.isSaving}
           onClick={() => props.onSave(routingMode, trimmedPrimaryBotId)}
-          className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded bg-[var(--studio-accent)] text-white disabled:opacity-40 cursor-pointer shrink-0"
         >
-          <Save className="w-3 h-3" />
           {props.isSaving ? '保存中…' : '应用路由'}
-        </button>
+        </StudioButton>
       )}
     </div>
   )
@@ -293,18 +328,18 @@ function ChannelsFilterHeader(props: {
 }): JSX.Element {
   return (
     <div className="flex flex-wrap items-center justify-between gap-2">
-      <h2 className="text-xs font-semibold uppercase tracking-wider text-[var(--studio-ink-muted)] flex items-center gap-1.5">
-        <Network className="w-3.5 h-3.5 text-[var(--studio-accent)]" />
-        频道 6 态路由管理 (`channels.routing_mode`)
+      <h2 className="studio-title text-sm flex items-center gap-1.5">
+        <Network className="w-4 h-4 text-[var(--studio-accent)]" />
+        频道路由设置
       </h2>
       <div className="flex flex-wrap items-center gap-2 text-xs">
         <input
           type="text"
           aria-label="按平台筛选频道"
-          placeholder="过滤 platform…"
+          placeholder="按平台筛选…"
           value={props.platformFilter}
           onChange={(event) => props.onPlatformChange(event.target.value)}
-          className="px-2 py-1 studio-mono border border-[var(--studio-hairline)] rounded bg-[var(--studio-surface)]"
+          className="studio-input studio-mono w-36"
         />
         <select
           aria-label="按路由模式筛选频道"
@@ -312,23 +347,18 @@ function ChannelsFilterHeader(props: {
           onChange={(event) =>
             props.onModeChange(event.target.value as ControlPlaneChannelRoutingMode | '')
           }
-          className="px-2 py-1 border border-[var(--studio-hairline)] rounded bg-[var(--studio-surface)]"
+          className="studio-input w-auto"
         >
           <option value="">全部路由模式</option>
           {ROUTING_MODE_OPTIONS.map((option) => (
             <option key={option.value} value={option.value}>
-              {option.value}
+              {option.label}
             </option>
           ))}
         </select>
-        <button
-          type="button"
-          onClick={props.onRefresh}
-          className="inline-flex items-center gap-1 px-2 py-1 border border-[var(--studio-hairline)] rounded hover:bg-[var(--studio-surface-hover)] cursor-pointer"
-        >
-          <RefreshCw className="w-3 h-3" />
+        <StudioButton variant="secondary" size="xs" icon={RefreshCw} onClick={props.onRefresh}>
           刷新
-        </button>
+        </StudioButton>
       </div>
     </div>
   )
@@ -340,10 +370,8 @@ function useChannelsRoutingData(
   modeFilter: ControlPlaneChannelRoutingMode | '',
 ) {
   const queryClient = useQueryClient()
-  const [feedback, setFeedback] = useState<{
-    readonly tone: 'ok' | 'error'
-    readonly text: string
-  } | null>(null)
+  const toast = useStudioToast()
+  const [errorMessage, setErrorMessage] = useState<string | null>(null)
   const trimmedPlatform = platformFilter.trim()
 
   const channelsQuery = useQuery({
@@ -368,41 +396,47 @@ function useChannelsRoutingData(
       readonly primaryBotId: string | null
     }) => rpcClient.call('channels/updateRouting', payload),
     onSuccess: (updated) => {
-      setFeedback({
-        tone: 'ok',
-        text: `已更新 ${updated.platform}/${updated.channelId} 路由模式为 ${updated.routingMode}。`,
+      setErrorMessage(null)
+      toast({
+        tone: 'success',
+        message: `已更新 ${updated.channelId} 路由模式为「${ROUTING_MODE_LABEL_BY_VALUE[updated.routingMode]}」`,
       })
       void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.channelsList })
       void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.channelsRoutingDiagnostics })
     },
     onError: (error) => {
-      setFeedback({
-        tone: 'error',
-        text: error instanceof Error ? error.message : '更新频道路由模式失败',
-      })
+      const message = extractErrorMessage(error, '更新频道路由模式失败')
+      setErrorMessage(message)
+      toast({ tone: 'error', message })
     },
   })
-  return { channelsQuery, updateRoutingMutation, feedback }
+  return { channelsQuery, updateRoutingMutation, errorMessage }
 }
 
 function ChannelsRoutingList(props: {
   readonly channels: readonly ControlPlaneChannelSummary[]
+  readonly bots: readonly ControlPlaneBotDetail[]
   readonly isPending: boolean
   readonly error: unknown
   readonly isReadOnly: boolean
   readonly savingChannelKey: string | null
-  readonly onRequestSave: (change: PendingRoutingChange) => void
+  readonly onSaveRow: (payload: {
+    readonly platform: string
+    readonly channelId: string
+    readonly routingMode: ControlPlaneChannelRoutingMode
+    readonly primaryBotId: string | null
+  }) => void
 }): JSX.Element {
   if (isServiceUnavailableError(props.error)) {
     return (
-      <ServiceUnavailableAlert message="数据库服务 (`ctx.db`) 当前离线 (503)，无法查询频道表，实时路由诊断仍可独立查看。" />
+      <ServiceUnavailableAlert message="数据库服务暂不可用，无法读取频道列表，下方路由记录仍可查看。" />
     )
   }
   return (
-    <div className="border border-[var(--studio-hairline)] rounded bg-[var(--studio-surface)] divide-y divide-[var(--studio-hairline)]">
+    <div className="studio-crystal divide-y divide-[var(--studio-hairline)] overflow-hidden">
       {props.channels.length === 0 ? (
         <div className="px-4 py-6 text-center text-xs text-[var(--studio-ink-muted)]">
-          {props.isPending ? '加载频道列表中…' : '暂无已物化的频道路由记录。'}
+          {props.isPending ? '正在加载频道列表…' : '暂无频道路由记录。'}
         </div>
       ) : (
         props.channels.map((channel) => {
@@ -411,10 +445,11 @@ function ChannelsRoutingList(props: {
             <ChannelRoutingRow
               key={rowKey}
               channel={channel}
+              bots={props.bots}
               isReadOnly={props.isReadOnly}
               isSaving={props.savingChannelKey === rowKey}
               onSave={(routingMode, primaryBotId) =>
-                props.onRequestSave({
+                props.onSaveRow({
                   platform: channel.platform,
                   channelId: channel.channelId,
                   routingMode,
@@ -435,10 +470,8 @@ function ChannelsRoutingSection(props: {
 }): JSX.Element {
   const [platformFilter, setPlatformFilter] = useState('')
   const [modeFilter, setModeFilter] = useState<ControlPlaneChannelRoutingMode | ''>('')
-  const [pendingRoutingChange, setPendingRoutingChange] = useState<PendingRoutingChange | null>(
-    null,
-  )
-  const { channelsQuery, updateRoutingMutation, feedback } = useChannelsRoutingData(
+  const { bots } = useOnlineBots(props.rpcClient)
+  const { channelsQuery, updateRoutingMutation, errorMessage } = useChannelsRoutingData(
     props.rpcClient,
     platformFilter,
     modeFilter,
@@ -450,7 +483,7 @@ function ChannelsRoutingSection(props: {
       : null
 
   return (
-    <section className="px-6 py-4 space-y-3" data-testid="channels-routing-section">
+    <section className="px-6 py-5 space-y-3" data-testid="channels-routing-section">
       <ChannelsFilterHeader
         platformFilter={platformFilter}
         modeFilter={modeFilter}
@@ -458,40 +491,22 @@ function ChannelsRoutingSection(props: {
         onModeChange={setModeFilter}
         onRefresh={() => void channelsQuery.refetch()}
       />
-      {feedback && (
+      {errorMessage && (
         <div
-          role={feedback.tone === 'error' ? 'alert' : 'status'}
-          className={`px-3 py-2 text-xs rounded border ${
-            feedback.tone === 'error'
-              ? 'border-[var(--studio-danger-border)] bg-[var(--studio-danger-soft)] text-[var(--studio-danger)]'
-              : 'border-[var(--studio-ok-border)] bg-[var(--studio-ok-soft)] text-[var(--studio-ok)]'
-          }`}
+          role="alert"
+          className={`px-3 py-2 text-xs rounded-[var(--studio-radius-sm)] border ${STUDIO_TONE_CLASSES.danger}`}
         >
-          {feedback.text}
+          {errorMessage}
         </div>
       )}
       <ChannelsRoutingList
         channels={channels}
+        bots={bots}
         isPending={channelsQuery.isPending}
         error={channelsQuery.error}
         isReadOnly={props.isReadOnly}
         savingChannelKey={savingChannelKey}
-        onRequestSave={setPendingRoutingChange}
-      />
-      <ConfirmDialog
-        isOpen={pendingRoutingChange !== null}
-        title="确认更新频道路由模式"
-        description={buildConfirmRoutingDescription(pendingRoutingChange)}
-        confirmLabel="确认应用"
-        tone="primary"
-        isPending={updateRoutingMutation.isPending}
-        onCancel={() => setPendingRoutingChange(null)}
-        onConfirm={() => {
-          if (pendingRoutingChange === null) return
-          const payload = pendingRoutingChange
-          setPendingRoutingChange(null)
-          updateRoutingMutation.mutate(payload)
-        }}
+        onSaveRow={(payload) => updateRoutingMutation.mutate(payload)}
       />
     </section>
   )
@@ -499,17 +514,16 @@ function ChannelsRoutingSection(props: {
 
 function buildDiagnosticInspectorRecord(entry: ControlPlaneRoutingDiagnostic) {
   return {
-    title: `路由诊断 · ${entry.reasonCode}`,
-    subtitle: `${entry.platform}/${entry.channelId} · bot:${entry.botId}`,
+    title: `路由记录 · ${ROUTING_REASON_LABELS[entry.reasonCode]}`,
+    subtitle: `${entry.platform}/${entry.channelId} · ${entry.botId}`,
     fields: {
-      reasonCode: entry.reasonCode,
-      reasonLabel: ROUTING_REASON_LABELS[entry.reasonCode],
-      effectiveMode: entry.effectiveMode,
+      reason: ROUTING_REASON_LABELS[entry.reasonCode],
+      effectiveMode: ROUTING_MODE_LABEL_BY_VALUE[entry.effectiveMode],
       primaryBotId: entry.primaryBotId,
       traceId: entry.traceId,
       messageId: entry.messageId,
       guildId: entry.guildId,
-      timestamp: new Date(entry.timestamp).toISOString(),
+      timestamp: new Date(entry.timestamp).toLocaleString(),
     },
   }
 }
@@ -524,9 +538,9 @@ function DiagnosticsFilterHeader(props: {
 }): JSX.Element {
   return (
     <div className="flex flex-wrap items-center justify-between gap-2">
-      <h2 className="text-xs font-semibold uppercase tracking-wider text-[var(--studio-ink-muted)] flex items-center gap-1.5">
-        <Radio className="w-3.5 h-3.5 text-[var(--studio-warn)]" />
-        实时路由跳过 `reasonCode` 诊断流水 ({props.itemCount})
+      <h2 className="studio-title text-sm flex items-center gap-1.5">
+        <Radio className="w-4 h-4 text-[var(--studio-warn)]" />
+        消息路由记录 ({props.itemCount})
       </h2>
       <div className="flex flex-wrap items-center gap-2 text-xs">
         <select
@@ -535,31 +549,26 @@ function DiagnosticsFilterHeader(props: {
           onChange={(event) =>
             props.onReasonCodeChange(event.target.value as ControlPlaneRoutingReasonCode | '')
           }
-          className="px-2 py-1 studio-mono border border-[var(--studio-hairline)] rounded bg-[var(--studio-surface)]"
+          className="studio-input w-auto"
         >
-          <option value="">全部 reasonCode</option>
+          <option value="">全部路由原因</option>
           {ALL_ROUTING_REASON_CODES.map((code) => (
             <option key={code} value={code}>
-              {code}
+              {ROUTING_REASON_LABELS[code]}
             </option>
           ))}
         </select>
         <input
           type="text"
           aria-label="按频道 ID 筛选路由诊断"
-          placeholder="过滤 channelId…"
+          placeholder="按频道筛选…"
           value={props.channelIdFilter}
           onChange={(event) => props.onChannelIdChange(event.target.value)}
-          className="px-2 py-1 studio-mono border border-[var(--studio-hairline)] rounded bg-[var(--studio-surface)]"
+          className="studio-input studio-mono w-36"
         />
-        <button
-          type="button"
-          onClick={props.onRefresh}
-          className="inline-flex items-center gap-1 px-2 py-1 border border-[var(--studio-hairline)] rounded hover:bg-[var(--studio-surface-hover)] cursor-pointer"
-        >
-          <RefreshCw className="w-3 h-3" />
-          刷新诊断
-        </button>
+        <StudioButton variant="secondary" size="xs" icon={RefreshCw} onClick={props.onRefresh}>
+          刷新
+        </StudioButton>
       </div>
     </div>
   )
@@ -571,6 +580,7 @@ function RoutingDiagnosticRow(props: {
 }): JSX.Element {
   const { entry } = props
   const isSkipped = SKIP_REASON_CODES.has(entry.reasonCode)
+  const modeLabel = ROUTING_MODE_LABEL_BY_VALUE[entry.effectiveMode]
   return (
     <button
       type="button"
@@ -580,25 +590,21 @@ function RoutingDiagnosticRow(props: {
     >
       <div className="flex flex-wrap items-center gap-2 min-w-0">
         <span
-          className={`px-2 py-0.5 rounded border studio-mono text-[11px] font-semibold ${
-            isSkipped
-              ? 'border-[var(--studio-warn-border)] bg-[var(--studio-warn-soft)] text-[var(--studio-warn)]'
-              : 'border-[var(--studio-ok-border)] bg-[var(--studio-ok-soft)] text-[var(--studio-ok)]'
+          className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-[var(--studio-radius-xs)] border text-[11px] font-medium ${
+            isSkipped ? STUDIO_TONE_CLASSES.warn : STUDIO_TONE_CLASSES.ok
           }`}
         >
-          {entry.reasonCode}
-        </span>
-        <span className="text-[var(--studio-ink-secondary)]">
+          <LunarDiamondDot tone={isSkipped ? 'warn' : 'ok'} sizePx={5} />
           {ROUTING_REASON_LABELS[entry.reasonCode]}
         </span>
         <span className="studio-mono text-[11px] text-[var(--studio-ink-muted)]">
-          {entry.platform}/{entry.channelId} · bot:{entry.botId}
+          {entry.platform}/{entry.channelId} · {entry.botId}
         </span>
       </div>
-      <div className="flex items-center gap-2 studio-mono text-[11px] text-[var(--studio-ink-muted)] shrink-0">
-        <span>mode:{entry.effectiveMode}</span>
-        {entry.primaryBotId && <span>primary:{entry.primaryBotId}</span>}
-        <span>{new Date(entry.timestamp).toLocaleTimeString()}</span>
+      <div className="flex items-center gap-2 text-[11px] text-[var(--studio-ink-muted)] shrink-0">
+        <span>{modeLabel}</span>
+        {entry.primaryBotId && <span>主机器人 {entry.primaryBotId}</span>}
+        <span className="studio-mono">{new Date(entry.timestamp).toLocaleTimeString()}</span>
       </div>
     </button>
   )
@@ -630,7 +636,7 @@ function RoutingDiagnosticsSection(props: {
   const items = diagnosticsQuery.data?.items ?? []
 
   return (
-    <section className="px-6 py-4 space-y-3" data-testid="channels-diagnostics-section">
+    <section className="px-6 py-5 space-y-3" data-testid="channels-diagnostics-section">
       <DiagnosticsFilterHeader
         itemCount={items.length}
         reasonCodeFilter={reasonCodeFilter}
@@ -640,12 +646,12 @@ function RoutingDiagnosticsSection(props: {
         onRefresh={() => void diagnosticsQuery.refetch()}
       />
       {isServiceUnavailableError(diagnosticsQuery.error) ? (
-        <ServiceUnavailableAlert message="运行时路由诊断环 (`ctx.runtime`) 当前未就绪 (503)。" />
+        <ServiceUnavailableAlert message="消息路由服务暂未就绪。" />
       ) : (
-        <div className="border border-[var(--studio-hairline)] rounded bg-[var(--studio-surface)] divide-y divide-[var(--studio-hairline)]">
+        <div className="studio-crystal divide-y divide-[var(--studio-hairline)] overflow-hidden">
           {items.length === 0 ? (
             <div className="px-4 py-6 text-center text-xs text-[var(--studio-ink-muted)]">
-              {diagnosticsQuery.isPending ? '加载路由诊断流水中…' : '暂无路由跳过或放行诊断记录。'}
+              {diagnosticsQuery.isPending ? '正在加载路由记录…' : '暂无路由记录。'}
             </div>
           ) : (
             items.map((entry, index) => (
@@ -671,10 +677,10 @@ function RoutingDiagnosticsSection(props: {
 
 /**
  * Multi-Bot Channels & Routing Diagnostics page displaying online platform bots,
- * 6-state per-channel routing controls, and real-time `reasonCode` skip diagnostics.
+ * per-channel routing controls, and real-time routing decision records.
  *
  * @param props - Typed RPC client and RBAC read-only observer flag.
- * @returns Borderless Studio channels and routing diagnostics workspace.
+ * @returns Borderless Studio channels and routing workspace.
  */
 export function ChannelsPage(props: ChannelsPageProps): JSX.Element {
   const isReadOnly = props.isReadOnly ?? false
@@ -682,7 +688,7 @@ export function ChannelsPage(props: ChannelsPageProps): JSX.Element {
     <div className="divide-y divide-[var(--studio-hairline)]">
       {isReadOnly && (
         <div className="px-6 py-2 text-xs bg-[var(--studio-info-soft)] text-[var(--studio-info)]">
-          当前为只读观察者模式 (`observer`)，仅允许查看在线 Bot 与路由诊断流水。
+          当前为只读模式，仅允许查看在线机器人与路由记录。
         </div>
       )}
       <OnlineBotsSection rpcClient={props.rpcClient} />

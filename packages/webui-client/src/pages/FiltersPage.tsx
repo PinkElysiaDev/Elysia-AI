@@ -1,16 +1,24 @@
 import type {
   ControlPlaneChannelRule,
+  ControlPlaneInstalledPluginSummary,
   ControlPlaneRuleScopeType,
   FilterEvalInput,
   FilterExplainNode,
   FilterNode,
 } from '@elysia-ai/webui/contracts'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { AlertTriangle, CheckCircle2, Plus, RefreshCw, Trash2 } from 'lucide-react'
+import { AlertTriangle, Plus, RefreshCw, Trash2 } from 'lucide-react'
 import { type JSX, useCallback, useEffect, useMemo, useState } from 'react'
 import { ConfirmDialog } from '../components/ConfirmDialog.tsx'
 import { DryRunPanel } from '../components/DryRunPanel.tsx'
 import { RuleBuilder } from '../components/RuleBuilder.tsx'
+import { LunarDiamondDot, StudioButton, useStudioToast } from '../components/ui/index.ts'
+import {
+  extractErrorMessage,
+  RULE_SCOPE_LABELS,
+  RULE_SCOPE_OPTIONS,
+  STUDIO_TONE_CLASSES,
+} from '../lib/display-labels.ts'
 import {
   type FilterEditorGroupNode,
   hydrateEditorTree,
@@ -19,7 +27,7 @@ import {
 import {
   type ControlPlaneRpcClient,
   isServiceUnavailableError,
-  RpcClientError,
+  STUDIO_QUERY_KEYS,
 } from '../lib/rpc-client.ts'
 import { resolveScopeIdPlaceholder, validateScopeIdInput } from '../lib/scope-id.ts'
 import { useStudioStore } from '../lib/store.ts'
@@ -27,6 +35,7 @@ import { useStudioStore } from '../lib/store.ts'
 const CHANNEL_RULES_QUERY_KEY = ['webui', 'filters', 'channelRules'] as const
 const GLOBAL_SCOPE_ID = '*'
 const DEFAULT_PLUGIN_ID = 'default'
+const OFFLINE_SERVICE_MESSAGE = '过滤服务暂不可用，请稍后重试。'
 
 const INITIAL_SAMPLE_AST: FilterNode = {
   op: 'and',
@@ -36,16 +45,6 @@ const INITIAL_SAMPLE_AST: FilterNode = {
   ],
 }
 
-const SCOPE_TYPE_OPTIONS: readonly {
-  readonly value: ControlPlaneRuleScopeType
-  readonly label: string
-}[] = [
-  { value: 'global', label: '全局 (global)' },
-  { value: 'platform', label: '平台 (platform)' },
-  { value: 'guild', label: '群组 / 社区 (guild)' },
-  { value: 'channel', label: '频道 (channel)' },
-]
-
 interface ChannelRuleDraftMeta {
   readonly scopeType: ControlPlaneRuleScopeType
   readonly scopeId: string
@@ -53,9 +52,9 @@ interface ChannelRuleDraftMeta {
   readonly enabled: boolean
 }
 
-interface RuleFeedbackBannerState {
-  readonly kind: 'success' | 'error'
-  readonly message: string
+interface PluginSelectOption {
+  readonly value: string
+  readonly label: string
 }
 
 interface SaveChannelRulePayload {
@@ -65,6 +64,10 @@ interface SaveChannelRulePayload {
   readonly enabled: boolean
   readonly filter: FilterNode
 }
+
+type PendingDiscardAction =
+  | { readonly kind: 'select'; readonly rule: ControlPlaneChannelRule }
+  | { readonly kind: 'create' }
 
 const INITIAL_RULE_META: ChannelRuleDraftMeta = {
   scopeType: 'global',
@@ -82,17 +85,10 @@ const NEW_RULE_DRAFT_META: ChannelRuleDraftMeta = {
 
 /** Props accepted by `FiltersPage`. */
 export interface FiltersPageProps {
-  /** Strongly typed RPC client wiring `filters/*` persistence and Dry-Run explain RPCs. */
+  /** Strongly typed RPC client wiring `filters/*` persistence and explain RPCs. */
   readonly rpcClient: ControlPlaneRpcClient
   /** Restricts editing when principal role is `observer`. */
   readonly isReadOnly?: boolean
-}
-
-function formatRuleRpcError(error: unknown, fallbackMessage: string): string {
-  if (error instanceof RpcClientError) {
-    return `[${error.code}] ${error.message}`
-  }
-  return error instanceof Error && error.message.length > 0 ? error.message : fallbackMessage
 }
 
 function transitionRuleScopeType(
@@ -107,6 +103,29 @@ function transitionRuleScopeType(
   return { ...prev, scopeType: nextScope, scopeId: nextScopeId }
 }
 
+function buildConfiguredPluginOptions(
+  catalogItems: readonly ControlPlaneInstalledPluginSummary[],
+  currentPluginId: string,
+): readonly PluginSelectOption[] {
+  const options: PluginSelectOption[] = []
+  const seenIds = new Set<string>()
+  for (const item of catalogItems) {
+    for (const entry of item.entries) {
+      if (seenIds.has(entry.id)) continue
+      seenIds.add(entry.id)
+      options.push({
+        value: entry.id,
+        label: `${item.manifest.displayName} · ${entry.id}`,
+      })
+    }
+  }
+  const trimmedCurrent = currentPluginId.trim()
+  if (trimmedCurrent.length > 0 && !seenIds.has(trimmedCurrent)) {
+    options.unshift({ value: trimmedCurrent, label: trimmedCurrent })
+  }
+  return options
+}
+
 function validateAndBuildSavePayload(
   meta: ChannelRuleDraftMeta,
   ast: FilterNode,
@@ -118,7 +137,7 @@ function validateAndBuildSavePayload(
   if (trimmedScopeId.length === 0 || trimmedPluginId.length === 0) {
     return {
       ok: false,
-      errorMessage: '请填写非空的作用域 ID (scopeId) 与插件条目 ID (pluginId) 后再保存规则。',
+      errorMessage: '请填写完整的作用域标识并选择目标插件后再保存规则。',
     }
   }
   const scopeError = validateScopeIdInput(meta.scopeType, trimmedScopeId)
@@ -146,9 +165,7 @@ function ChannelRuleListItem(props: {
   readonly onDelete: () => void
 }): JSX.Element {
   const { rule, isSelected, isReadOnly, isDeleting } = props
-  const statusTone = rule.enabled
-    ? 'border-[var(--studio-ok-border)] bg-[var(--studio-ok-soft)] text-[var(--studio-ok)]'
-    : 'border-[var(--studio-hairline)] bg-[var(--studio-surface-subtle)] text-[var(--studio-ink-muted)]'
+  const statusTone = rule.enabled ? STUDIO_TONE_CLASSES.ok : STUDIO_TONE_CLASSES.muted
 
   return (
     <div
@@ -166,25 +183,28 @@ function ChannelRuleListItem(props: {
         className="flex-1 min-w-0 text-left space-y-1 cursor-pointer"
       >
         <div className="flex items-center gap-1.5">
+          <LunarDiamondDot tone={rule.enabled ? 'ok' : 'idle'} sizePx={5} />
           <span className="text-xs font-medium studio-mono truncate">{rule.pluginId}</span>
-          <span className={`px-1.5 py-0.5 text-[10px] rounded border shrink-0 ${statusTone}`}>
+          <span
+            className={`px-1.5 py-0.5 text-[10px] rounded-[var(--studio-radius-xs)] border shrink-0 ${statusTone}`}
+          >
             {rule.enabled ? '启用' : '停用'}
           </span>
         </div>
-        <div className="text-[11px] studio-mono text-[var(--studio-ink-muted)] truncate">
-          {rule.scopeType}:{rule.scopeId}
+        <div className="text-[11px] text-[var(--studio-ink-muted)] truncate">
+          {RULE_SCOPE_LABELS[rule.scopeType]} · <span className="studio-mono">{rule.scopeId}</span>
         </div>
       </button>
       {!isReadOnly && (
-        <button
-          type="button"
+        <StudioButton
+          variant="danger-ghost"
+          size="xs"
+          isIconOnly
+          icon={Trash2}
           aria-label={`删除规则 ${rule.pluginId}`}
           disabled={isDeleting}
           onClick={props.onDelete}
-          className="p-1 rounded text-[var(--studio-ink-muted)] hover:text-[var(--studio-danger)] disabled:opacity-50 cursor-pointer shrink-0"
-        >
-          <Trash2 className="w-3.5 h-3.5" />
-        </button>
+        />
       )}
     </div>
   )
@@ -205,11 +225,11 @@ function ChannelRuleListBody(props: {
       <div
         role="alert"
         data-testid="channel-rules-list-error"
-        className="m-3 p-2.5 text-xs rounded border border-[var(--studio-danger-border)] bg-[var(--studio-danger-soft)] text-[var(--studio-danger)]"
+        className={`m-3 p-2.5 text-xs rounded-[var(--studio-radius-sm)] border ${STUDIO_TONE_CLASSES.danger}`}
       >
         {isServiceUnavailableError(props.listError)
-          ? '过滤器服务 (ctx.filters) 当前离线 (503)，暂无法加载持久化规则。'
-          : formatRuleRpcError(props.listError, '加载规则列表失败')}
+          ? OFFLINE_SERVICE_MESSAGE
+          : extractErrorMessage(props.listError, '加载规则列表失败')}
       </div>
     )
   }
@@ -219,7 +239,7 @@ function ChannelRuleListBody(props: {
   if (props.rules.length === 0) {
     return (
       <div className="p-4 text-xs text-[var(--studio-ink-muted)]">
-        暂无持久化规则，可在右侧配置作用域与条件后点击「保存规则」。
+        暂无频道规则，可在右侧配置范围与条件后保存。
       </div>
     )
   }
@@ -254,31 +274,24 @@ function ChannelRuleListRail(props: {
 }): JSX.Element {
   return (
     <aside
-      aria-label="持久化频道规则列表"
-      className="bg-[var(--studio-surface)] xl:studio-hairline-r flex flex-col min-h-0"
+      aria-label="频道规则列表"
+      className="bg-[var(--studio-surface)] lg:studio-hairline-r flex flex-col min-h-0"
     >
       <div className="px-3 py-2.5 studio-hairline-b flex items-center justify-between gap-2">
-        <h2 className="text-xs font-semibold uppercase tracking-wider text-[var(--studio-ink-muted)]">
-          频道规则 (channel_rules)
-        </h2>
+        <h2 className="studio-overline">频道规则</h2>
         <div className="flex items-center gap-1 shrink-0">
-          <button
-            type="button"
+          <StudioButton
+            variant="ghost"
+            size="xs"
+            isIconOnly
+            icon={RefreshCw}
             aria-label="刷新规则列表"
             onClick={props.onRefresh}
-            className="p-1 rounded border border-[var(--studio-hairline)] hover:bg-[var(--studio-surface-hover)] cursor-pointer"
-          >
-            <RefreshCw className="w-3.5 h-3.5" />
-          </button>
+          />
           {!props.isReadOnly && (
-            <button
-              type="button"
-              onClick={props.onCreateNew}
-              className="inline-flex items-center gap-1 px-2 py-1 text-xs rounded border border-[var(--studio-hairline-strong)] hover:bg-[var(--studio-surface-hover)] cursor-pointer"
-            >
-              <Plus className="w-3 h-3" />
+            <StudioButton variant="secondary" size="xs" icon={Plus} onClick={props.onCreateNew}>
               新建规则
-            </button>
+            </StudioButton>
           )}
         </div>
       </div>
@@ -303,15 +316,15 @@ function MetaScopeSelectField(props: {
 }): JSX.Element {
   return (
     <label className="space-y-1">
-      <span className="text-[var(--studio-ink-secondary)]">作用域 (scopeType)</span>
+      <span className="text-[var(--studio-ink-secondary)]">作用域类型</span>
       <select
         aria-label="规则作用域"
         disabled={props.isReadOnly}
         value={props.scopeType}
         onChange={(event) => props.onChangeScope(event.target.value as ControlPlaneRuleScopeType)}
-        className="w-full px-2 py-1.5 studio-mono border border-[var(--studio-hairline)] rounded bg-[var(--studio-canvas)]"
+        className="studio-input"
       >
-        {SCOPE_TYPE_OPTIONS.map((option) => (
+        {RULE_SCOPE_OPTIONS.map((option) => (
           <option key={option.value} value={option.value}>
             {option.label}
           </option>
@@ -321,46 +334,68 @@ function MetaScopeSelectField(props: {
   )
 }
 
-function MetaTextField(props: {
-  readonly label: string
-  readonly ariaLabel: string
+function MetaScopeIdField(props: {
+  readonly scopeType: ControlPlaneRuleScopeType
   readonly value: string
-  readonly placeholder: string
   readonly isReadOnly: boolean
   readonly onChange: (nextValue: string) => void
 }): JSX.Element {
   return (
     <label className="space-y-1">
-      <span className="text-[var(--studio-ink-secondary)]">{props.label}</span>
+      <span className="text-[var(--studio-ink-secondary)]">作用域标识</span>
       <input
         type="text"
-        aria-label={props.ariaLabel}
+        aria-label="作用域 ID"
         disabled={props.isReadOnly}
         value={props.value}
-        placeholder={props.placeholder}
+        placeholder={resolveScopeIdPlaceholder(props.scopeType)}
         onChange={(event) => props.onChange(event.target.value)}
-        className="w-full px-2 py-1.5 studio-mono border border-[var(--studio-hairline)] rounded bg-[var(--studio-canvas)]"
+        className="studio-input studio-mono"
       />
+    </label>
+  )
+}
+
+function MetaTargetPluginSelectField(props: {
+  readonly value: string
+  readonly options: readonly PluginSelectOption[]
+  readonly isReadOnly: boolean
+  readonly onChange: (nextPluginId: string) => void
+}): JSX.Element {
+  return (
+    <label className="space-y-1">
+      <span className="text-[var(--studio-ink-secondary)]">目标插件</span>
+      <select
+        aria-label="插件条目 ID"
+        disabled={props.isReadOnly}
+        value={props.value}
+        onChange={(event) => props.onChange(event.target.value)}
+        className="studio-input"
+      >
+        <option value="">请选择目标插件…</option>
+        {props.options.map((option) => (
+          <option key={option.value} value={option.value}>
+            {option.label}
+          </option>
+        ))}
+      </select>
     </label>
   )
 }
 
 function ChannelRuleMetaForm(props: {
   readonly meta: ChannelRuleDraftMeta
+  readonly pluginOptions: readonly PluginSelectOption[]
   readonly isReadOnly: boolean
   readonly isSaving: boolean
   readonly onChangeMeta: (updater: (prev: ChannelRuleDraftMeta) => ChannelRuleDraftMeta) => void
 }): JSX.Element {
-  const { meta, isReadOnly, isSaving, onChangeMeta } = props
+  const { meta, pluginOptions, isReadOnly, isSaving, onChangeMeta } = props
   return (
-    <div className="p-3 rounded border border-[var(--studio-hairline)] bg-[var(--studio-surface)] space-y-2.5">
+    <div className="studio-crystal p-3.5 space-y-2.5">
       <div className="flex items-center justify-between gap-2">
-        <span className="text-[11px] font-semibold uppercase tracking-wider text-[var(--studio-ink-muted)]">
-          目标作用域与插件条目归属
-        </span>
-        {isSaving && (
-          <span className="text-[11px] text-[var(--studio-info)] studio-mono">正在持久化…</span>
-        )}
+        <span className="studio-overline">生效范围与目标插件</span>
+        {isSaving && <span className="text-[11px] text-[var(--studio-info)]">保存中…</span>}
       </div>
       <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5 text-xs">
         <MetaScopeSelectField
@@ -370,19 +405,15 @@ function ChannelRuleMetaForm(props: {
             onChangeMeta((prev) => transitionRuleScopeType(prev, nextScope))
           }
         />
-        <MetaTextField
-          label="作用域 ID (scopeId)"
-          ariaLabel="作用域 ID"
+        <MetaScopeIdField
+          scopeType={meta.scopeType}
           value={meta.scopeId}
-          placeholder={resolveScopeIdPlaceholder(meta.scopeType)}
           isReadOnly={isReadOnly}
           onChange={(scopeId) => onChangeMeta((prev) => ({ ...prev, scopeId }))}
         />
-        <MetaTextField
-          label="插件条目 ID (pluginId)"
-          ariaLabel="插件条目 ID"
+        <MetaTargetPluginSelectField
           value={meta.pluginId}
-          placeholder="对应配置 entry.id，例如 jukebox"
+          options={pluginOptions}
           isReadOnly={isReadOnly}
           onChange={(pluginId) => onChangeMeta((prev) => ({ ...prev, pluginId }))}
         />
@@ -395,36 +426,38 @@ function ChannelRuleMetaForm(props: {
           checked={meta.enabled}
           onChange={(event) => onChangeMeta((prev) => ({ ...prev, enabled: event.target.checked }))}
         />
-        <span>启用该动态规则 (enabled)</span>
+        <span>启用该规则</span>
       </label>
     </div>
   )
 }
 
-function RuleFeedbackBanner(props: {
-  readonly feedback: RuleFeedbackBannerState | null
+function RuleInlineAlerts(props: {
+  readonly errorMessage: string | null
+  readonly savedMessage: string | null
 }): JSX.Element | null {
-  if (!props.feedback) return null
-  if (props.feedback.kind === 'success') {
-    return (
-      <div
-        role="status"
-        data-testid="filter-save-feedback"
-        className="flex items-center gap-2 px-3 py-2 text-xs rounded border border-[var(--studio-ok-border)] bg-[var(--studio-ok-soft)] text-[var(--studio-ok)]"
-      >
-        <CheckCircle2 className="w-3.5 h-3.5 shrink-0" />
-        <span>{props.feedback.message}</span>
-      </div>
-    )
-  }
+  if (!props.errorMessage && !props.savedMessage) return null
   return (
-    <div
-      role="alert"
-      data-testid="filter-save-error"
-      className="flex items-center gap-2 px-3 py-2 text-xs rounded border border-[var(--studio-danger-border)] bg-[var(--studio-danger-soft)] text-[var(--studio-danger)]"
-    >
-      <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-      <span>{props.feedback.message}</span>
+    <div className="space-y-2">
+      {props.errorMessage && (
+        <div
+          role="alert"
+          data-testid="filter-save-error"
+          className={`flex items-center gap-2 px-3 py-2 text-xs rounded-[var(--studio-radius-sm)] border ${STUDIO_TONE_CLASSES.danger}`}
+        >
+          <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
+          <span>{props.errorMessage}</span>
+        </div>
+      )}
+      {props.savedMessage && (
+        <div
+          data-testid="filter-save-feedback"
+          className={`flex items-center gap-2 px-3 py-1.5 text-xs rounded-[var(--studio-radius-sm)] border ${STUDIO_TONE_CLASSES.ok}`}
+        >
+          <LunarDiamondDot tone="ok" />
+          <span>{props.savedMessage}</span>
+        </div>
+      )}
     </div>
   )
 }
@@ -433,13 +466,21 @@ function useChannelRulePersistence(
   rpcClient: ControlPlaneRpcClient,
   selectedRuleId: string | null,
   onSelectRuleId: (id: string | null) => void,
-  onFeedback: (feedback: RuleFeedbackBannerState | null) => void,
+  onSavedSuccess: (message: string) => void,
+  onMutationError: (message: string) => void,
 ) {
   const queryClient = useQueryClient()
+  const toast = useStudioToast()
 
   const rulesQuery = useQuery({
     queryKey: CHANNEL_RULES_QUERY_KEY,
     queryFn: ({ signal }) => rpcClient.call('filters/listChannelRules', {}, signal),
+    retry: false,
+  })
+
+  const catalogQuery = useQuery({
+    queryKey: STUDIO_QUERY_KEYS.pluginsCatalog,
+    queryFn: ({ signal }) => rpcClient.call('plugins/catalog', {}, signal),
     retry: false,
   })
 
@@ -448,14 +489,13 @@ function useChannelRulePersistence(
       rpcClient.call('filters/saveChannelRule', payload),
     onSuccess: (result) => {
       onSelectRuleId(result.rule.id)
-      onFeedback({
-        kind: 'success',
-        message: `规则已持久化保存：${result.rule.pluginId} (${result.rule.scopeType}:${result.rule.scopeId})`,
-      })
+      const message = `已保存规则：${result.rule.pluginId} (${result.rule.scopeId})`
+      onSavedSuccess(message)
+      toast({ tone: 'success', message })
       void queryClient.invalidateQueries({ queryKey: CHANNEL_RULES_QUERY_KEY })
     },
     onError: (error) => {
-      onFeedback({ kind: 'error', message: formatRuleRpcError(error, '保存频道规则失败') })
+      onMutationError(extractErrorMessage(error, '保存频道规则失败'))
     },
   })
 
@@ -468,20 +508,19 @@ function useChannelRulePersistence(
       }),
     onSuccess: (result, deletedRule) => {
       if (selectedRuleId === deletedRule.id) onSelectRuleId(null)
-      onFeedback({
-        kind: 'success',
-        message: result.isDeleted
-          ? `已删除规则：${result.pluginId} (${result.scopeType}:${result.scopeId})`
-          : `规则不存在或已被删除：${result.pluginId}`,
-      })
+      const message = result.isDeleted
+        ? `已删除规则：${result.pluginId}`
+        : `规则已被移除：${result.pluginId}`
+      onSavedSuccess(message)
+      toast({ tone: 'success', message })
       void queryClient.invalidateQueries({ queryKey: CHANNEL_RULES_QUERY_KEY })
     },
     onError: (error) => {
-      onFeedback({ kind: 'error', message: formatRuleRpcError(error, '删除频道规则失败') })
+      onMutationError(extractErrorMessage(error, '删除频道规则失败'))
     },
   })
 
-  return { rulesQuery, saveMutation, deleteMutation }
+  return { rulesQuery, catalogQuery, saveMutation, deleteMutation }
 }
 
 function toRuleDraftMeta(rule: ControlPlaneChannelRule): ChannelRuleDraftMeta {
@@ -515,8 +554,12 @@ function useFiltersPageController(rpcClient: ControlPlaneRpcClient) {
   )
   const [isRuleDirty, setIsRuleDirty] = useState(false)
   const [explainTree, setExplainTree] = useState<FilterExplainNode | null>(null)
-  const [feedback, setFeedback] = useState<RuleFeedbackBannerState | null>(null)
+  const [errorMessage, setErrorMessage] = useState<string | null>(null)
+  const [savedMessage, setSavedMessage] = useState<string | null>(null)
   const [pendingDeleteRule, setPendingDeleteRule] = useState<ControlPlaneChannelRule | null>(null)
+  const [pendingDiscardAction, setPendingDiscardAction] = useState<PendingDiscardAction | null>(
+    null,
+  )
 
   useEffect(() => {
     useStudioStore.getState().setUnsavedDraft(isRuleDirty, isRuleDirty ? '过滤器规则' : null)
@@ -525,13 +568,18 @@ function useFiltersPageController(rpcClient: ControlPlaneRpcClient) {
     }
   }, [isRuleDirty])
 
-  const { rulesQuery, saveMutation, deleteMutation } = useChannelRulePersistence(
+  const { rulesQuery, catalogQuery, saveMutation, deleteMutation } = useChannelRulePersistence(
     rpcClient,
     selectedRuleId,
     setSelectedRuleId,
-    (nextFeedback) => {
-      if (nextFeedback?.kind === 'success') setIsRuleDirty(false)
-      setFeedback(nextFeedback)
+    (message) => {
+      setIsRuleDirty(false)
+      setErrorMessage(null)
+      setSavedMessage(message)
+    },
+    (message) => {
+      setSavedMessage(null)
+      setErrorMessage(message)
     },
   )
   const requestServerExplain = useServerExplainCallback(rpcClient)
@@ -539,6 +587,29 @@ function useFiltersPageController(rpcClient: ControlPlaneRpcClient) {
     const serialized = serializeEditorTreeToAst(editorTree)
     return serialized.isValid ? serialized.ast : null
   }, [editorTree])
+
+  const pluginOptions = useMemo(
+    () => buildConfiguredPluginOptions(catalogQuery.data?.items ?? [], ruleMeta.pluginId),
+    [catalogQuery.data?.items, ruleMeta.pluginId],
+  )
+
+  const applySelectRule = (rule: ControlPlaneChannelRule): void => {
+    setSelectedRuleId(rule.id)
+    setRuleMeta(toRuleDraftMeta(rule))
+    setEditorTree(hydrateEditorTree(rule.filter))
+    setIsRuleDirty(false)
+    setErrorMessage(null)
+    setSavedMessage(null)
+  }
+
+  const applyCreateNewRule = (): void => {
+    setSelectedRuleId(null)
+    setRuleMeta(NEW_RULE_DRAFT_META)
+    setEditorTree(hydrateEditorTree(INITIAL_SAMPLE_AST))
+    setIsRuleDirty(false)
+    setErrorMessage(null)
+    setSavedMessage(null)
+  }
 
   const handleMetaChange = (
     updater: (prev: ChannelRuleDraftMeta) => ChannelRuleDraftMeta,
@@ -553,28 +624,37 @@ function useFiltersPageController(rpcClient: ControlPlaneRpcClient) {
   }
 
   const handleSelectRule = (rule: ControlPlaneChannelRule): void => {
-    setSelectedRuleId(rule.id)
-    setRuleMeta(toRuleDraftMeta(rule))
-    setEditorTree(hydrateEditorTree(rule.filter))
-    setIsRuleDirty(false)
-    setFeedback(null)
+    if (isRuleDirty && rule.id !== selectedRuleId) {
+      setPendingDiscardAction({ kind: 'select', rule })
+      return
+    }
+    applySelectRule(rule)
   }
 
   const handleCreateNewRule = (): void => {
-    setSelectedRuleId(null)
-    setRuleMeta(NEW_RULE_DRAFT_META)
-    setEditorTree(hydrateEditorTree(INITIAL_SAMPLE_AST))
-    setIsRuleDirty(false)
-    setFeedback(null)
+    if (isRuleDirty) {
+      setPendingDiscardAction({ kind: 'create' })
+      return
+    }
+    applyCreateNewRule()
+  }
+
+  const handleConfirmDiscard = (): void => {
+    const action = pendingDiscardAction
+    setPendingDiscardAction(null)
+    if (!action) return
+    if (action.kind === 'select') applySelectRule(action.rule)
+    else applyCreateNewRule()
   }
 
   const handleSaveRule = (ast: FilterNode): void => {
     const validated = validateAndBuildSavePayload(ruleMeta, ast)
     if (!validated.ok) {
-      setFeedback({ kind: 'error', message: validated.errorMessage })
+      setSavedMessage(null)
+      setErrorMessage(validated.errorMessage)
       return
     }
-    setFeedback(null)
+    setErrorMessage(null)
     saveMutation.mutate(validated.payload)
   }
 
@@ -588,14 +668,18 @@ function useFiltersPageController(rpcClient: ControlPlaneRpcClient) {
   return {
     selectedRuleId,
     ruleMeta,
+    pluginOptions,
     handleMetaChange,
     editorTree,
     handleTreeChange,
     explainTree,
     setExplainTree,
-    feedback,
+    errorMessage,
+    savedMessage,
     pendingDeleteRule,
     setPendingDeleteRule,
+    pendingDiscardAction,
+    setPendingDiscardAction,
     rulesQuery,
     saveMutation,
     deleteMutation,
@@ -603,24 +687,54 @@ function useFiltersPageController(rpcClient: ControlPlaneRpcClient) {
     requestServerExplain,
     handleSelectRule,
     handleCreateNewRule,
+    handleConfirmDiscard,
     handleSaveRule,
     handleConfirmDelete,
   }
 }
 
+function FiltersConfirmDialog(props: {
+  readonly pendingDeleteRule: ControlPlaneChannelRule | null
+  readonly pendingDiscardAction: PendingDiscardAction | null
+  readonly isDeleting: boolean
+  readonly onCancelDelete: () => void
+  readonly onCancelDiscard: () => void
+  readonly onConfirmDelete: () => void
+  readonly onConfirmDiscard: () => void
+}): JSX.Element {
+  const isDeleteMode = props.pendingDeleteRule !== null
+  const isOpen = isDeleteMode || props.pendingDiscardAction !== null
+  const title = isDeleteMode ? '确认删除频道规则' : '放弃未保存的规则修改？'
+  const description = isDeleteMode
+    ? `确定要删除插件「${props.pendingDeleteRule.pluginId}」在作用域 ${props.pendingDeleteRule.scopeId} 下的规则吗？`
+    : '当前规则存在尚未保存的更改，继续切换将丢失这些修改。'
+  return (
+    <ConfirmDialog
+      isOpen={isOpen}
+      title={title}
+      description={description}
+      confirmLabel={isDeleteMode ? '确认删除' : '放弃并切换'}
+      tone="danger"
+      isPending={isDeleteMode && props.isDeleting}
+      onCancel={isDeleteMode ? props.onCancelDelete : props.onCancelDiscard}
+      onConfirm={isDeleteMode ? props.onConfirmDelete : props.onConfirmDiscard}
+    />
+  )
+}
+
 /**
- * View 3: Visual Filter Rule Studio pairing persisted `channel_rules` management,
- * `RuleBuilder`, and live `DryRunPanel` explain traces.
+ * Visual filter rule workspace pairing persisted channel rule management,
+ * `<RuleBuilder />`, and live `<DryRunPanel />` hit testing.
  *
  * @param props - RPC client and optional read-only role flag.
- * @returns Three-column borderless rule management, authoring, and live explain workspace.
+ * @returns Responsive rule management, authoring, and hit-test workspace.
  */
 export function FiltersPage(props: FiltersPageProps): JSX.Element {
   const { rpcClient, isReadOnly = false } = props
   const controller = useFiltersPageController(rpcClient)
 
   return (
-    <div className="grid grid-cols-1 xl:grid-cols-[260px_1fr_360px] min-h-full">
+    <div className="grid grid-cols-1 lg:grid-cols-[240px_1fr] min-[1440px]:grid-cols-[260px_1fr_360px] min-h-full">
       <ChannelRuleListRail
         rules={controller.rulesQuery.data?.items ?? []}
         selectedRuleId={controller.selectedRuleId}
@@ -633,14 +747,18 @@ export function FiltersPage(props: FiltersPageProps): JSX.Element {
         onSelectRule={controller.handleSelectRule}
         onDeleteRule={(rule) => controller.setPendingDeleteRule(rule)}
       />
-      <div className="p-6 xl:studio-hairline-r space-y-4">
+      <div className="p-6 min-[1440px]:border-r min-[1440px]:border-[var(--studio-hairline)] space-y-4">
         <ChannelRuleMetaForm
           meta={controller.ruleMeta}
+          pluginOptions={controller.pluginOptions}
           isReadOnly={isReadOnly}
           isSaving={controller.saveMutation.isPending}
           onChangeMeta={controller.handleMetaChange}
         />
-        <RuleFeedbackBanner feedback={controller.feedback} />
+        <RuleInlineAlerts
+          errorMessage={controller.errorMessage}
+          savedMessage={controller.savedMessage}
+        />
         <RuleBuilder
           tree={controller.editorTree}
           onChange={controller.handleTreeChange}
@@ -649,26 +767,21 @@ export function FiltersPage(props: FiltersPageProps): JSX.Element {
           onSave={controller.handleSaveRule}
         />
       </div>
-      <div className="p-5 bg-[var(--studio-surface)]">
+      <div className="p-5 bg-[var(--studio-surface)] border-t border-[var(--studio-hairline)] min-[1440px]:border-t-0 lg:col-start-2 min-[1440px]:col-start-auto">
         <DryRunPanel
           ast={controller.currentValidAst}
           onExplainResult={controller.setExplainTree}
           requestServerExplain={controller.requestServerExplain}
         />
       </div>
-      <ConfirmDialog
-        isOpen={controller.pendingDeleteRule !== null}
-        title="确认删除动态频道规则"
-        description={
-          controller.pendingDeleteRule !== null
-            ? `确定要删除插件「${controller.pendingDeleteRule.pluginId}」在作用域 ${controller.pendingDeleteRule.scopeType}:${controller.pendingDeleteRule.scopeId} 下的动态规则吗？`
-            : ''
-        }
-        confirmLabel="确认删除"
-        tone="danger"
-        isPending={controller.deleteMutation.isPending}
-        onCancel={() => controller.setPendingDeleteRule(null)}
-        onConfirm={controller.handleConfirmDelete}
+      <FiltersConfirmDialog
+        pendingDeleteRule={controller.pendingDeleteRule}
+        pendingDiscardAction={controller.pendingDiscardAction}
+        isDeleting={controller.deleteMutation.isPending}
+        onCancelDelete={() => controller.setPendingDeleteRule(null)}
+        onCancelDiscard={() => controller.setPendingDiscardAction(null)}
+        onConfirmDelete={controller.handleConfirmDelete}
+        onConfirmDiscard={controller.handleConfirmDiscard}
       />
     </div>
   )

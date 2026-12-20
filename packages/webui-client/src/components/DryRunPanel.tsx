@@ -1,13 +1,25 @@
-import { AlertTriangle, CheckCircle2, MinusCircle, Play, XCircle } from 'lucide-react'
+import { AlertTriangle, Play } from 'lucide-react'
 import { type JSX, useCallback, useEffect, useRef, useState } from 'react'
+import { extractErrorMessage, STUDIO_TONE_CLASSES } from '../lib/display-labels.ts'
 import { explainFilterAstLocal } from '../lib/filter-explain-local.ts'
-import type { FilterEvalInput, FilterExplainNode, FilterNode } from '../lib/filter-model.ts'
+import {
+  type FilterEvalInput,
+  type FilterExplainNode,
+  type FilterField,
+  type FilterNode,
+  getFilterFieldSpec,
+  getFilterOperatorLabel,
+} from '../lib/filter-model.ts'
 import { RpcClientError } from '../lib/rpc-client.ts'
+import { LunarDiamondDot, type LunarTone, StudioButton } from './ui/index.ts'
 
 const TRACE_INDENT_PX = 12
 const HTTP_STATUS_SERVICE_UNAVAILABLE = 503
 const ERROR_CODE_SERVICE_UNAVAILABLE = 'KERNEL_SERVICE_UNAVAILABLE'
 const ERROR_CODE_NETWORK_FAILURE = 'WEBUI_NETWORK_ERROR'
+const SOURCE_LABEL_REMOTE = '服务端校验'
+const SOURCE_LABEL_LOCAL = '本地测试'
+const DEFAULT_EXPLAIN_ERROR_MESSAGE = '规则测试执行失败'
 
 interface DryRunFormDraft {
   readonly platform: string
@@ -37,18 +49,18 @@ interface DryRunErrorInfo {
 }
 
 const DRY_RUN_TEXT_FIELDS: readonly DryRunFieldDescriptor[] = [
-  { key: 'platform', label: 'platform', ariaLabel: '模拟 platform', inputType: 'text' },
-  { key: 'botId', label: 'botId', ariaLabel: '模拟 botId', inputType: 'text' },
+  { key: 'platform', label: '平台', ariaLabel: '模拟 platform', inputType: 'text' },
+  { key: 'botId', label: '机器人', ariaLabel: '模拟 botId', inputType: 'text' },
   {
     key: 'guildId',
-    label: 'guildId（留空即缺失）',
+    label: '群号（留空即缺失）',
     ariaLabel: '模拟 guildId',
     inputType: 'text',
-    placeholder: 'undefined',
+    placeholder: '留空表示无群号',
   },
-  { key: 'channelId', label: 'channelId', ariaLabel: '模拟 channelId', inputType: 'text' },
-  { key: 'userId', label: 'userId', ariaLabel: '模拟 userId', inputType: 'text' },
-  { key: 'level', label: 'principal.level', ariaLabel: '模拟 level', inputType: 'number' },
+  { key: 'channelId', label: '频道', ariaLabel: '模拟 channelId', inputType: 'text' },
+  { key: 'userId', label: '用户', ariaLabel: '模拟 userId', inputType: 'text' },
+  { key: 'level', label: '权限等级值', ariaLabel: '模拟 level', inputType: 'number' },
 ]
 
 interface DryRunPreset {
@@ -76,7 +88,7 @@ const DRY_RUN_PRESETS: readonly DryRunPreset[] = [
   },
   {
     id: 'stranger-dm',
-    label: '陌生人私聊 (guildId 缺失)',
+    label: '陌生人私聊（无群号）',
     form: {
       platform: 'onebot',
       botId: 'bot-main',
@@ -150,15 +162,13 @@ function readExplainErrorInfo(error: unknown): DryRunErrorInfo {
     const message =
       typeof record.message === 'string' && record.message.length > 0
         ? record.message
-        : error instanceof Error
-          ? error.message
-          : '过滤器校验或演练失败'
+        : extractErrorMessage(error, DEFAULT_EXPLAIN_ERROR_MESSAGE)
     return { code, httpStatus, message }
   }
   return {
     code: null,
     httpStatus: null,
-    message: error instanceof Error ? error.message : '过滤器校验或演练失败',
+    message: extractErrorMessage(error, DEFAULT_EXPLAIN_ERROR_MESSAGE),
   }
 }
 
@@ -184,30 +194,30 @@ function ExplainTraceItem(props: {
 }): JSX.Element {
   const { node, depth } = props
   const status = node.isShortCircuited ? 'skipped' : node.matched ? 'matched' : 'unmatched'
+  const dotTone: LunarTone =
+    status === 'matched' ? 'ok' : status === 'unmatched' ? 'danger' : 'idle'
   const statusTone =
     status === 'matched'
       ? 'text-[var(--studio-ok)]'
       : status === 'unmatched'
         ? 'text-[var(--studio-danger)]'
         : 'text-[var(--studio-ink-muted)]'
+  const opLabel = getFilterOperatorLabel(node.op)
+  const fieldLabel = node.field
+    ? (getFilterFieldSpec(node.field as FilterField)?.label ?? node.field)
+    : null
 
   return (
     <div
       data-trace-status={status}
       style={{ paddingLeft: `${depth * TRACE_INDENT_PX}px` }}
-      className="py-1 text-xs studio-hairline-b last:border-b-0"
+      className="py-1.5 text-xs studio-hairline-b last:border-b-0"
     >
       <div className="flex items-center gap-1.5">
-        {status === 'matched' ? (
-          <CheckCircle2 className={`w-3.5 h-3.5 shrink-0 ${statusTone}`} />
-        ) : status === 'unmatched' ? (
-          <XCircle className={`w-3.5 h-3.5 shrink-0 ${statusTone}`} />
-        ) : (
-          <MinusCircle className={`w-3.5 h-3.5 shrink-0 ${statusTone}`} />
-        )}
-        <span className={`font-medium studio-mono ${statusTone}`}>{node.op}</span>
-        {node.field && (
-          <span className="studio-mono text-[var(--studio-ink-primary)]">{node.field}</span>
+        <LunarDiamondDot tone={dotTone} sizePx={5} />
+        <span className={`font-medium shrink-0 ${statusTone}`}>{opLabel}</span>
+        {fieldLabel !== null && (
+          <span className="text-[var(--studio-ink-primary)] shrink-0">{fieldLabel}</span>
         )}
         <span className="text-[var(--studio-ink-secondary)] truncate">{node.reason}</span>
       </div>
@@ -238,7 +248,7 @@ function DryRunFieldGrid(props: {
             value={form[field.key]}
             placeholder={field.placeholder}
             onChange={(event) => onChangeForm({ ...form, [field.key]: event.target.value })}
-            className="w-full px-2 py-1 studio-mono border border-[var(--studio-hairline)] rounded bg-[var(--studio-canvas)]"
+            className="studio-input studio-mono"
           />
         </label>
       ))}
@@ -249,7 +259,7 @@ function DryRunFieldGrid(props: {
           checked={form.isDirect}
           onChange={(event) => onChangeForm({ ...form, isDirect: event.target.checked })}
         />
-        <span>私聊消息 (isDirect)</span>
+        <span>私聊消息</span>
       </label>
     </div>
   )
@@ -259,7 +269,7 @@ type ResolveDryRunOutcome =
   | {
       readonly kind: 'ok'
       readonly tree: FilterExplainNode
-      readonly source: 'RPC filters.explain' | '本地预演'
+      readonly source: typeof SOURCE_LABEL_REMOTE | typeof SOURCE_LABEL_LOCAL
     }
   | {
       readonly kind: 'aborted'
@@ -283,12 +293,12 @@ async function resolveDryRunTree(
   try {
     const tree = await requestServerExplain(ast, evalInput, signal)
     if (signal.aborted) return { kind: 'aborted' }
-    return { kind: 'ok', tree, source: 'RPC filters.explain' }
+    return { kind: 'ok', tree, source: SOURCE_LABEL_REMOTE }
   } catch (error: unknown) {
     if (isAbortLikeError(error, signal)) return { kind: 'aborted' }
     const info = readExplainErrorInfo(error)
     if (isLocalFallbackEligibleError(info)) {
-      return { kind: 'ok', tree: explainFilterAstLocal(ast, evalInput), source: '本地预演' }
+      return { kind: 'ok', tree: explainFilterAstLocal(ast, evalInput), source: SOURCE_LABEL_LOCAL }
     }
     return { kind: 'error', error: info }
   }
@@ -296,14 +306,14 @@ async function resolveDryRunTree(
 
 interface DryRunState {
   readonly explainResult: FilterExplainNode | null
-  readonly sourceLabel: 'RPC filters.explain' | '本地预演'
+  readonly sourceLabel: typeof SOURCE_LABEL_REMOTE | typeof SOURCE_LABEL_LOCAL
   readonly errorInfo: DryRunErrorInfo | null
   readonly isRunning: boolean
 }
 
 const INITIAL_DRY_RUN_STATE: DryRunState = {
   explainResult: null,
-  sourceLabel: '本地预演',
+  sourceLabel: SOURCE_LABEL_LOCAL,
   errorInfo: null,
   isRunning: false,
 }
@@ -315,7 +325,7 @@ function buildStateFromDryRunOutcome(
     return {
       nextState: {
         explainResult: null,
-        sourceLabel: 'RPC filters.explain',
+        sourceLabel: SOURCE_LABEL_REMOTE,
         errorInfo: outcome.error,
         isRunning: false,
       },
@@ -385,7 +395,7 @@ function useDryRunEvaluator(
         const localTree = explainFilterAstLocal(targetAst, buildEvalInput(targetForm))
         setState({
           explainResult: localTree,
-          sourceLabel: '本地预演',
+          sourceLabel: SOURCE_LABEL_LOCAL,
           errorInfo: null,
           isRunning: false,
         })
@@ -426,14 +436,16 @@ function useDryRunEvaluator(
 
 function DryRunVerdictCard(props: {
   readonly explainResult: FilterExplainNode | null
-  readonly sourceLabel: 'RPC filters.explain' | '本地预演'
+  readonly sourceLabel: typeof SOURCE_LABEL_REMOTE | typeof SOURCE_LABEL_LOCAL
   readonly errorInfo: DryRunErrorInfo | null
   readonly hasValidAst: boolean
 }): JSX.Element | null {
   if (!props.hasValidAst) {
     return (
-      <div className="p-2.5 text-xs rounded border border-[var(--studio-warn-border)] bg-[var(--studio-warn-soft)] text-[var(--studio-warn)]">
-        左侧规则包含未填完的草稿行，补全后将自动实时演练。
+      <div
+        className={`p-2.5 text-xs rounded-[var(--studio-radius-sm)] border ${STUDIO_TONE_CLASSES.warn}`}
+      >
+        条件尚未填写完整，补全后将自动显示测试结果。
       </div>
     )
   }
@@ -442,33 +454,33 @@ function DryRunVerdictCard(props: {
       <div
         role="alert"
         data-testid="dry-run-error-banner"
-        className="p-2.5 text-xs rounded border border-[var(--studio-danger-border)] bg-[var(--studio-danger-soft)] text-[var(--studio-danger)] space-y-1"
+        className={`p-2.5 text-xs rounded-[var(--studio-radius-sm)] border ${STUDIO_TONE_CLASSES.danger} space-y-1`}
       >
         <div className="flex items-center gap-1.5 font-semibold">
           <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
-          <span>规则校验错误{props.errorInfo.code ? ` (${props.errorInfo.code})` : ''}</span>
+          <span>规则格式有误{props.errorInfo.code ? ` (${props.errorInfo.code})` : ''}</span>
         </div>
         <div className="studio-mono text-[11px] break-all">{props.errorInfo.message}</div>
       </div>
     )
   }
   if (!props.explainResult) return null
+  const isMatched = props.explainResult.matched
   return (
     <div className="space-y-2 pt-2 studio-hairline-t">
       <div className="flex items-center justify-between">
         <span
           data-testid="dry-run-verdict"
           className={`inline-flex items-center gap-1.5 text-xs font-semibold ${
-            props.explainResult.matched ? 'text-[var(--studio-ok)]' : 'text-[var(--studio-danger)]'
+            isMatched ? 'text-[var(--studio-ok)]' : 'text-[var(--studio-danger)]'
           }`}
         >
-          {props.explainResult.matched ? '放行 (MATCHED)' : '拦截 (UNMATCHED)'}
+          <LunarDiamondDot tone={isMatched ? 'ok' : 'danger'} />
+          {isMatched ? '放行' : '拦截'}
         </span>
-        <span className="text-[11px] text-[var(--studio-ink-muted)] studio-mono">
-          {props.sourceLabel}
-        </span>
+        <span className="text-[11px] text-[var(--studio-ink-muted)]">{props.sourceLabel}</span>
       </div>
-      <div className="border border-[var(--studio-hairline)] rounded px-2.5 py-1 bg-[var(--studio-surface)]">
+      <div className="studio-hairline-t pt-1">
         <ExplainTraceItem node={props.explainResult} depth={0} />
       </div>
     </div>
@@ -476,12 +488,11 @@ function DryRunVerdictCard(props: {
 }
 
 /**
- * Interactive Filter Dry-Run simulation panel executing `filters.explain` (with strictly
- * gated 503/network-only local fallback and monotonic abortable race control) and
- * displaying per-node matched/unmatched/short-circuited traces.
+ * Interactive rule hit-test panel evaluating candidate message attributes against
+ * the current filter rule and highlighting per-condition outcomes.
  *
  * @param props - Validated filter AST, optional server explain delegate, and result listener.
- * @returns Dry-Run sidebar panel.
+ * @returns Rule hit-test panel.
  */
 export function DryRunPanel(props: DryRunPanelProps): JSX.Element {
   const [form, setForm] = useState<DryRunFormDraft>(GROUP_MESSAGE_PRESET_FORM)
@@ -493,34 +504,35 @@ export function DryRunPanel(props: DryRunPanelProps): JSX.Element {
   )
 
   return (
-    <aside aria-label="Dry-Run 模拟演练面板" className="space-y-3">
+    <aside aria-label="规则命中测试面板" className="space-y-3">
       <div className="flex items-center justify-between pb-2 studio-hairline-b">
         <div>
-          <h2 className="text-sm font-medium">Dry-Run 沙箱演练</h2>
+          <h2 className="studio-title text-sm">规则命中测试</h2>
           <p className="text-[11px] text-[var(--studio-ink-muted)]">
-            {isRunning ? '正在执行远端演练…' : '逐节点验证命中轨迹与空值防穿透'}
+            {isRunning ? '正在测试…' : '模拟消息属性以验证规则结果'}
           </p>
         </div>
-        <button
-          type="button"
+        <StudioButton
+          variant="secondary"
+          size="xs"
+          icon={Play}
           disabled={!props.ast}
           onClick={runNow}
-          className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-medium rounded border border-[var(--studio-hairline-strong)] hover:bg-[var(--studio-surface-hover)] disabled:opacity-50 cursor-pointer"
         >
-          <Play className="w-3 h-3" />
-          运行演练
-        </button>
+          运行测试
+        </StudioButton>
       </div>
       <div className="flex flex-wrap gap-1.5">
         {DRY_RUN_PRESETS.map((preset) => (
-          <button
+          <StudioButton
             key={preset.id}
-            type="button"
+            variant="ghost"
+            size="xs"
             onClick={() => setForm(preset.form)}
-            className="px-2 py-1 text-[11px] rounded border border-[var(--studio-hairline)] bg-[var(--studio-surface)] hover:bg-[var(--studio-surface-hover)] cursor-pointer"
+            className="border border-[var(--studio-hairline)]"
           >
             {preset.label}
-          </button>
+          </StudioButton>
         ))}
       </div>
       <DryRunFieldGrid form={form} onChangeForm={setForm} />

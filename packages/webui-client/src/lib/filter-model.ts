@@ -201,86 +201,86 @@ export const LARGE_CHIP_SET_THRESHOLD = LARGE_CHIP_SET_HINT_THRESHOLD
 export const FILTER_FIELD_SPECS: readonly FilterFieldSpec[] = [
   {
     field: FilterField.PLATFORM,
-    label: '平台 (platform)',
+    label: '平台',
     valueKind: 'string',
     placeholder: 'onebot',
   },
   {
     field: FilterField.BOT_ID,
-    label: '机器人 ID (botId)',
+    label: '机器人',
     valueKind: 'string',
     placeholder: 'bot-1',
   },
   {
     field: FilterField.GUILD_ID,
-    label: '群号 / 社区 (guildId)',
+    label: '群组 / 社区',
     valueKind: 'string',
     placeholder: '10086',
   },
   {
     field: FilterField.CHANNEL_ID,
-    label: '频道 ID (channelId)',
+    label: '频道',
     valueKind: 'string',
     placeholder: 'group:10086',
   },
   {
     field: FilterField.THREAD_ID,
-    label: '子话题 (threadId)',
+    label: '子话题',
     valueKind: 'string',
     placeholder: 'thread-1',
   },
   {
     field: FilterField.USER_ID,
-    label: '用户 ID (userId)',
+    label: '用户',
     valueKind: 'string',
     placeholder: 'u_1001',
   },
   {
     field: FilterField.PLATFORM_UID,
-    label: '平台原始 UID',
+    label: '平台用户编号',
     valueKind: 'string',
     placeholder: '281930123',
   },
   {
     field: FilterField.IS_DIRECT,
-    label: '私聊消息 (isDirect)',
+    label: '是否私聊',
     valueKind: 'boolean',
     placeholder: 'true',
   },
   {
     field: FilterField.IS_SELF,
-    label: '机器人自发 (isSelf)',
+    label: '机器人自身发送',
     valueKind: 'boolean',
     placeholder: 'false',
   },
   {
     field: FilterField.IS_BOT,
-    label: '发送者为 Bot (isBot)',
+    label: '发送者为机器人',
     valueKind: 'boolean',
     placeholder: 'false',
   },
   {
     field: FilterField.IS_MENTIONED_SELF,
-    label: '提及自身 (@Bot)',
+    label: '提及机器人',
     valueKind: 'boolean',
     placeholder: 'true',
   },
   {
     field: FilterField.LOCALE,
-    label: '语言区域 (locale)',
+    label: '语言区域',
     valueKind: 'string',
     placeholder: 'zh-CN',
   },
-  { field: FilterField.TEXT, label: '消息文本 (text)', valueKind: 'string', placeholder: '/help' },
+  { field: FilterField.TEXT, label: '消息内容', valueKind: 'string', placeholder: '/help' },
   {
     field: FilterField.USER_LEVEL,
-    label: '权限等级值 (level)',
+    label: '权限等级值',
     valueKind: 'number',
     placeholder: '100',
   },
   {
     field: FilterField.USER_LEVEL_ID,
-    label: '权限等级名 (levelId)',
+    label: '权限等级',
     valueKind: 'string',
     placeholder: 'admin',
   },
@@ -288,37 +288,37 @@ export const FILTER_FIELD_SPECS: readonly FilterFieldSpec[] = [
 
 /** Catalog of all leaf operators paired with their compatible field value kinds. */
 const FILTER_OPERATOR_SPECS: readonly FilterOperatorSpec[] = [
-  { op: 'eq', label: '等于 (=)', summaryVerb: '=', valueKinds: ['string', 'number', 'boolean'] },
+  { op: 'eq', label: '等于', summaryVerb: '=', valueKinds: ['string', 'number', 'boolean'] },
   {
     op: 'neq',
-    label: '不等于 (!=)',
+    label: '不等于',
     summaryVerb: '!=',
     valueKinds: ['string', 'number', 'boolean'],
   },
-  { op: 'in', label: '属于集合 (IN)', summaryVerb: '属于', valueKinds: ['string', 'number'] },
+  { op: 'in', label: '属于列表', summaryVerb: '属于', valueKinds: ['string', 'number'] },
   {
     op: 'nin',
-    label: '排除集合 (NOT IN)',
+    label: '不在列表中',
     summaryVerb: '不属于',
     valueKinds: ['string', 'number'],
   },
-  { op: 'starts_with', label: '前缀匹配', summaryVerb: '前缀为', valueKinds: ['string'] },
-  { op: 'contains', label: '包含子串', summaryVerb: '包含', valueKinds: ['string'] },
-  { op: 'glob', label: '通配符 (glob)', summaryVerb: '通配', valueKinds: ['string'] },
-  { op: 'regex', label: '线性正则 (regex)', summaryVerb: '正则匹配', valueKinds: ['string'] },
-  { op: 'gt', label: '大于 (>)', summaryVerb: '>', valueKinds: ['number'] },
-  { op: 'gte', label: '大于等于 (>=)', summaryVerb: '>=', valueKinds: ['number'] },
-  { op: 'lt', label: '小于 (<)', summaryVerb: '<', valueKinds: ['number'] },
-  { op: 'lte', label: '小于等于 (<=)', summaryVerb: '<=', valueKinds: ['number'] },
+  { op: 'starts_with', label: '开头是', summaryVerb: '前缀为', valueKinds: ['string'] },
+  { op: 'contains', label: '包含', summaryVerb: '包含', valueKinds: ['string'] },
+  { op: 'glob', label: '通配符匹配', summaryVerb: '通配', valueKinds: ['string'] },
+  { op: 'regex', label: '正则匹配', summaryVerb: '正则匹配', valueKinds: ['string'] },
+  { op: 'gt', label: '大于', summaryVerb: '>', valueKinds: ['number'] },
+  { op: 'gte', label: '大于等于', summaryVerb: '>=', valueKinds: ['number'] },
+  { op: 'lt', label: '小于', summaryVerb: '<', valueKinds: ['number'] },
+  { op: 'lte', label: '小于等于', summaryVerb: '<=', valueKinds: ['number'] },
   {
     op: 'is_null',
-    label: '字段缺失 (is_null)',
+    label: '为空 / 缺失',
     summaryVerb: '缺失',
     valueKinds: ['string', 'number', 'boolean'],
   },
   {
     op: 'not_null',
-    label: '字段存在 (not_null)',
+    label: '不为空 / 存在',
     summaryVerb: '存在',
     valueKinds: ['string', 'number', 'boolean'],
   },
@@ -330,6 +330,19 @@ const FIELD_SPEC_MAP: ReadonlyMap<string, FilterFieldSpec> = new Map(
 const OP_SPEC_MAP: ReadonlyMap<string, FilterOperatorSpec> = new Map(
   FILTER_OPERATOR_SPECS.map((spec) => [spec.op, spec]),
 )
+
+const LOGICAL_OP_LABELS: Readonly<Record<'and' | 'or' | 'not', string>> = {
+  and: '全部满足',
+  or: '任一满足',
+  not: '取反',
+}
+
+const DEFAULT_EQUALITY_VALUE_BY_KIND: Readonly<Record<FilterValueKind, string | number | boolean>> =
+  {
+    boolean: true,
+    number: 0,
+    string: '',
+  }
 
 let nextNodeCounter = 0
 
@@ -351,6 +364,19 @@ function createStableNodeUid(): string {
  */
 export function getFilterFieldSpec(field: FilterField | ''): FilterFieldSpec | undefined {
   return FIELD_SPEC_MAP.get(field)
+}
+
+/**
+ * Resolve a localized Chinese label for any logical or leaf filter operator code.
+ *
+ * @param op - Filter AST operator identifier.
+ * @returns Chinese label or the raw code if unrecognized.
+ */
+export function getFilterOperatorLabel(op: string): string {
+  if (op === 'and' || op === 'or' || op === 'not') {
+    return LOGICAL_OP_LABELS[op]
+  }
+  return OP_SPEC_MAP.get(op)?.label ?? op
 }
 
 /**
@@ -658,12 +684,11 @@ function buildEqualityTransition(
   negationProps: { readonly isNegated?: true },
 ): FilterEditorLeafNode {
   const spec = FIELD_SPEC_MAP.get(nextField)
-  const defaultEqValue =
-    spec?.valueKind === 'boolean' ? true : spec?.valueKind === 'number' ? 0 : ''
+  const expectedKind = spec?.valueKind ?? 'string'
   const preservedValue =
-    'value' in leaf && typeof leaf.value === (spec?.valueKind ?? 'string')
+    'value' in leaf && typeof leaf.value === expectedKind
       ? leaf.value
-      : defaultEqValue
+      : DEFAULT_EQUALITY_VALUE_BY_KIND[expectedKind]
   const isBlankString = typeof preservedValue === 'string' && preservedValue.trim().length === 0
   return {
     _uid: leaf._uid,

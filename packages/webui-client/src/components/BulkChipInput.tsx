@@ -1,0 +1,131 @@
+import { X } from 'lucide-react'
+import { type ClipboardEvent, type JSX, type KeyboardEvent, useMemo, useState } from 'react'
+import { parseBulkChipTokens } from '../lib/filter-model.ts'
+
+/** Props accepted by {@link BulkChipInput}. */
+export interface BulkChipInputProps {
+  /** Current chip token list (coerced to strings for display and deduplication). */
+  readonly values: readonly (string | number)[]
+  /** Accessible label applied to the draft text input. */
+  readonly inputAriaLabel: string
+  /** Prefix used for each chip remove button (`<prefix><token>`). */
+  readonly removeAriaLabelPrefix: string
+  /** Placeholder shown when no tokens have been entered yet. */
+  readonly emptyPlaceholder: string
+  /** Placeholder shown after at least one token exists. */
+  readonly filledPlaceholder: string
+  /** Localized duplicate-skip feedback template receiving the skipped count. */
+  readonly formatDuplicateHint: (duplicateCount: number) => string
+  /** Whether to expose `role="status"` on the duplicate-skip feedback line. */
+  readonly shouldAnnounceDuplicates?: boolean
+  /** Optional class name forwarded to the root wrapper. */
+  readonly className?: string
+  /** Optional monospace class toggle for the input field. */
+  readonly isInputMonospace?: boolean
+  /** Disables chip removal and text entry when read-only. */
+  readonly isReadOnly: boolean
+  /** Callback invoked with the deduplicated next string token array. */
+  readonly onChange: (nextValues: readonly string[]) => void
+}
+
+function ChipPill(props: {
+  readonly token: string
+  readonly removeAriaLabel: string
+  readonly isReadOnly: boolean
+  readonly onRemove: () => void
+}): JSX.Element {
+  return (
+    <span
+      data-chip-value={props.token}
+      className="inline-flex items-center gap-1 px-2 py-0.5 text-xs studio-mono rounded-[var(--studio-radius-xs)] bg-[var(--studio-accent-soft)] text-[var(--studio-accent-ink)]"
+    >
+      {props.token}
+      {!props.isReadOnly && (
+        <button
+          type="button"
+          aria-label={props.removeAriaLabel}
+          onClick={props.onRemove}
+          className="hover:text-[var(--studio-danger)] cursor-pointer"
+        >
+          <X className="w-3 h-3" />
+        </button>
+      )}
+    </span>
+  )
+}
+
+/**
+ * Bulk-paste token chip editor supporting English/Chinese commas, semicolons, whitespace,
+ * and newlines with automatic deduplication and inline duplicate feedback.
+ */
+export function BulkChipInput(props: BulkChipInputProps): JSX.Element {
+  const [draftToken, setDraftToken] = useState('')
+  const [duplicateNotice, setDuplicateNotice] = useState<string | null>(null)
+  const stringValues = useMemo(() => props.values.map(String), [props.values])
+
+  const commitRawText = (rawText: string): void => {
+    const parsed = parseBulkChipTokens(rawText, stringValues)
+    setDuplicateNotice(
+      parsed.duplicates.length > 0 ? props.formatDuplicateHint(parsed.duplicates.length) : null,
+    )
+    if (parsed.added.length > 0) props.onChange(parsed.nextValues)
+    setDraftToken('')
+  }
+
+  const handlePaste = (event: ClipboardEvent<HTMLInputElement>): void => {
+    const pasted = event.clipboardData.getData('text')
+    if (!pasted) return
+    event.preventDefault()
+    commitRawText(pasted)
+  }
+
+  const handleKeyDown = (event: KeyboardEvent<HTMLInputElement>): void => {
+    if (event.key !== 'Enter' || draftToken.trim().length === 0) return
+    event.preventDefault()
+    commitRawText(draftToken)
+  }
+
+  const inputPlaceholder =
+    stringValues.length === 0 ? props.emptyPlaceholder : props.filledPlaceholder
+
+  return (
+    <div className={props.className ? `space-y-1.5 ${props.className}` : 'space-y-1.5'}>
+      <div className="flex flex-wrap items-center gap-1.5 p-1.5 border border-[var(--studio-hairline-strong)] rounded-[var(--studio-radius-sm)] bg-[var(--studio-canvas)]">
+        {stringValues.map((token) => (
+          <ChipPill
+            key={token}
+            token={token}
+            removeAriaLabel={`${props.removeAriaLabelPrefix}${token}`}
+            isReadOnly={props.isReadOnly}
+            onRemove={() => props.onChange(stringValues.filter((item) => item !== token))}
+          />
+        ))}
+        {!props.isReadOnly && (
+          <input
+            type="text"
+            aria-label={props.inputAriaLabel}
+            value={draftToken}
+            onChange={(event) => setDraftToken(event.target.value)}
+            onPaste={handlePaste}
+            onKeyDown={handleKeyDown}
+            onBlur={() => {
+              if (draftToken.trim().length > 0) commitRawText(draftToken)
+            }}
+            placeholder={inputPlaceholder}
+            className={`flex-1 min-w-[140px] bg-transparent text-xs outline-none px-1 py-0.5 text-[var(--studio-ink-primary)] placeholder:text-[var(--studio-ink-faint)]${
+              props.isInputMonospace ? ' studio-mono' : ''
+            }`}
+          />
+        )}
+      </div>
+      {duplicateNotice && (
+        <div
+          role={props.shouldAnnounceDuplicates ? 'status' : undefined}
+          className="text-[11px] text-[var(--studio-info)]"
+        >
+          {duplicateNotice}
+        </div>
+      )}
+    </div>
+  )
+}

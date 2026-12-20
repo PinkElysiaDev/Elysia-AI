@@ -1,0 +1,574 @@
+import type {
+  ControlPlanePermissionPolicy,
+  ControlPlanePolicyEffect,
+  ControlPlanePolicySubjectType,
+  ControlPlaneRuleScopeType,
+  PermissionsUpsertPolicyInput,
+} from '@elysia-ai/webui/contracts'
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
+import { AlertTriangle, Pencil, Plus, RefreshCw, Save, Trash2, X } from 'lucide-react'
+import { type JSX, useEffect, useState } from 'react'
+import { ConfirmDialog } from '../../components/ConfirmDialog.tsx'
+import { LunarDiamondDot, StudioButton, useStudioToast } from '../../components/ui/index.ts'
+import {
+  buildLabeledOptions,
+  extractErrorMessage,
+  RULE_SCOPE_LABELS,
+  RULE_SCOPE_OPTIONS,
+  STUDIO_TONE_CLASSES,
+} from '../../lib/display-labels.ts'
+import {
+  type ControlPlaneRpcClient,
+  isServiceUnavailableError,
+  STUDIO_QUERY_KEYS,
+} from '../../lib/rpc-client.ts'
+import { resolveScopeIdPlaceholder, validateScopeIdInput } from '../../lib/scope-id.ts'
+
+const POLICIES_FETCH_LIMIT = 100
+const DEFAULT_POLICY_PRIORITY = 0
+
+const SUBJECT_LABEL_BY_TYPE: Readonly<Record<ControlPlanePolicySubjectType, string>> = {
+  user: '用户',
+  level: '权限等级',
+  role: '角色',
+  everyone: '所有人',
+}
+
+const SUBJECT_TYPE_OPTIONS = buildLabeledOptions(SUBJECT_LABEL_BY_TYPE)
+
+const EFFECT_LABEL_BY_VALUE: Readonly<Record<ControlPlanePolicyEffect, string>> = {
+  allow: '允许',
+  deny: '拒绝',
+}
+
+interface PolicyDraftFormState {
+  readonly subjectType: ControlPlanePolicySubjectType
+  readonly subjectId: string
+  readonly scopeType: ControlPlaneRuleScopeType
+  readonly scopeId: string
+  readonly capability: string
+  readonly effect: ControlPlanePolicyEffect
+  readonly priorityText: string
+  readonly reason: string
+}
+
+const INITIAL_POLICY_FORM: PolicyDraftFormState = {
+  subjectType: 'user',
+  subjectId: '',
+  scopeType: 'global',
+  scopeId: '*',
+  capability: '',
+  effect: 'allow',
+  priorityText: String(DEFAULT_POLICY_PRIORITY),
+  reason: '',
+}
+
+function toPolicyDraftForm(policy: ControlPlanePermissionPolicy): PolicyDraftFormState {
+  return {
+    subjectType: policy.subjectType,
+    subjectId: policy.subjectId,
+    scopeType: policy.scopeType,
+    scopeId: policy.scopeId,
+    capability: policy.capability,
+    effect: policy.effect,
+    priorityText: String(policy.priority),
+    reason: policy.reason,
+  }
+}
+
+function validatePolicyDraftForm(
+  form: PolicyDraftFormState,
+):
+  | { readonly isValid: true; readonly payload: PermissionsUpsertPolicyInput }
+  | { readonly isValid: false; readonly message: string } {
+  const subjectId = form.subjectType === 'everyone' ? '*' : form.subjectId.trim()
+  const scopeId = form.scopeType === 'global' ? '*' : form.scopeId.trim()
+  const capability = form.capability.trim()
+  const priority = Number(form.priorityText.trim() || '0')
+  if (subjectId.length === 0 || scopeId.length === 0 || capability.length === 0) {
+    return { isValid: false, message: '对象标识、作用域标识与能力标识均不能为空。' }
+  }
+  const scopeError = validateScopeIdInput(form.scopeType, scopeId)
+  if (scopeError !== null) {
+    return { isValid: false, message: scopeError }
+  }
+  if (!Number.isInteger(priority)) {
+    return { isValid: false, message: '策略优先级必须为整数。' }
+  }
+  return {
+    isValid: true,
+    payload: {
+      subjectType: form.subjectType,
+      subjectId,
+      scopeType: form.scopeType,
+      scopeId,
+      capability,
+      effect: form.effect,
+      priority,
+      ...(form.reason.trim().length > 0 ? { reason: form.reason.trim() } : {}),
+    },
+  }
+}
+
+function PolicySubjectScopeFields(props: {
+  readonly form: PolicyDraftFormState
+  readonly isEditing: boolean
+  readonly onPatch: (patch: Partial<PolicyDraftFormState>) => void
+}): JSX.Element {
+  const { form, isEditing, onPatch } = props
+  return (
+    <>
+      <select
+        aria-label="策略主体类型"
+        disabled={isEditing}
+        value={form.subjectType}
+        onChange={(event) => {
+          const nextType = event.target.value as ControlPlanePolicySubjectType
+          onPatch({
+            subjectType: nextType,
+            ...(nextType === 'everyone' ? { subjectId: '*' } : {}),
+          })
+        }}
+        className="studio-input"
+      >
+        {SUBJECT_TYPE_OPTIONS.map((option) => (
+          <option key={option.value} value={option.value}>
+            {option.label}
+          </option>
+        ))}
+      </select>
+      <input
+        type="text"
+        aria-label="策略主体 ID"
+        placeholder="对象标识（如 u_alice / moderator / *）"
+        value={form.subjectType === 'everyone' ? '*' : form.subjectId}
+        disabled={isEditing || form.subjectType === 'everyone'}
+        onChange={(event) => onPatch({ subjectId: event.target.value })}
+        className="studio-input studio-mono"
+      />
+      <select
+        aria-label="策略作用域类型"
+        disabled={isEditing}
+        value={form.scopeType}
+        onChange={(event) => {
+          const nextScope = event.target.value as ControlPlaneRuleScopeType
+          onPatch({
+            scopeType: nextScope,
+            ...(nextScope === 'global' ? { scopeId: '*' } : {}),
+          })
+        }}
+        className="studio-input"
+      >
+        {RULE_SCOPE_OPTIONS.map((option) => (
+          <option key={option.value} value={option.value}>
+            {option.label}
+          </option>
+        ))}
+      </select>
+      <input
+        type="text"
+        aria-label="策略作用域 ID"
+        placeholder={resolveScopeIdPlaceholder(form.scopeType)}
+        value={form.scopeType === 'global' ? '*' : form.scopeId}
+        disabled={isEditing || form.scopeType === 'global'}
+        onChange={(event) => onPatch({ scopeId: event.target.value })}
+        className="studio-input studio-mono"
+      />
+    </>
+  )
+}
+
+function PolicyEffectFields(props: {
+  readonly form: PolicyDraftFormState
+  readonly isEditing: boolean
+  readonly onPatch: (patch: Partial<PolicyDraftFormState>) => void
+}): JSX.Element {
+  const { form, isEditing, onPatch } = props
+  return (
+    <>
+      <input
+        type="text"
+        aria-label="能力标识"
+        placeholder="能力标识（如 agent.tool.shell）"
+        disabled={isEditing}
+        value={form.capability}
+        onChange={(event) => onPatch({ capability: event.target.value })}
+        className="studio-input studio-mono"
+      />
+      <select
+        aria-label="策略效果"
+        value={form.effect}
+        onChange={(event) => onPatch({ effect: event.target.value as ControlPlanePolicyEffect })}
+        className="studio-input"
+      >
+        <option value="allow">允许</option>
+        <option value="deny">拒绝</option>
+      </select>
+      <input
+        type="number"
+        step={1}
+        aria-label="策略优先级"
+        placeholder="优先级"
+        value={form.priorityText}
+        onChange={(event) => onPatch({ priorityText: event.target.value })}
+        className="studio-input studio-mono"
+      />
+      <input
+        type="text"
+        aria-label="策略说明"
+        placeholder="备注说明（可选）"
+        value={form.reason}
+        onChange={(event) => onPatch({ reason: event.target.value })}
+        className="studio-input"
+      />
+    </>
+  )
+}
+
+function PolicyUpsertForm(props: {
+  readonly editingPolicy: ControlPlanePermissionPolicy | null
+  readonly isPending: boolean
+  readonly onCancelEdit: () => void
+  readonly onSubmit: (payload: PermissionsUpsertPolicyInput) => Promise<void>
+}): JSX.Element {
+  const [form, setForm] = useState<PolicyDraftFormState>(INITIAL_POLICY_FORM)
+  const [validationError, setValidationError] = useState<string | null>(null)
+  const isEditing = props.editingPolicy !== null
+
+  useEffect(() => {
+    setValidationError(null)
+    setForm(
+      props.editingPolicy !== null ? toPolicyDraftForm(props.editingPolicy) : INITIAL_POLICY_FORM,
+    )
+  }, [props.editingPolicy])
+
+  const patchForm = (patch: Partial<PolicyDraftFormState>): void => {
+    setValidationError(null)
+    setForm((prev) => ({ ...prev, ...patch }))
+  }
+
+  const handleSubmit = async (): Promise<void> => {
+    const validated = validatePolicyDraftForm(form)
+    if (!validated.isValid) {
+      setValidationError(validated.message)
+      return
+    }
+    try {
+      await props.onSubmit(validated.payload)
+      setForm((prev) => (isEditing ? INITIAL_POLICY_FORM : { ...prev, capability: '', reason: '' }))
+      if (isEditing) props.onCancelEdit()
+    } catch {
+      // Mutation error is surfaced via alert; keep the draft form intact so the operator can fix and retry.
+    }
+  }
+
+  return (
+    <div className="studio-crystal p-3.5 space-y-2.5 text-xs">
+      <div className="flex items-center justify-between gap-2">
+        <span className="font-medium text-[var(--studio-ink-secondary)]">
+          {isEditing ? `编辑能力策略 · ${props.editingPolicy.capability}` : '新增 / 更新能力策略'}
+        </span>
+        {isEditing && (
+          <StudioButton variant="ghost" size="xs" icon={X} onClick={props.onCancelEdit}>
+            取消编辑
+          </StudioButton>
+        )}
+      </div>
+      <div className="grid grid-cols-2 lg:grid-cols-4 gap-2">
+        <PolicySubjectScopeFields form={form} isEditing={isEditing} onPatch={patchForm} />
+        <PolicyEffectFields form={form} isEditing={isEditing} onPatch={patchForm} />
+      </div>
+      {validationError && (
+        <div role="alert" className="text-[var(--studio-danger)]">
+          {validationError}
+        </div>
+      )}
+      <div className="flex justify-end">
+        <StudioButton
+          variant="primary"
+          size="sm"
+          icon={isEditing ? Save : Plus}
+          isLoading={props.isPending}
+          onClick={() => void handleSubmit()}
+        >
+          {props.isPending ? '提交中…' : '保存策略'}
+        </StudioButton>
+      </div>
+    </div>
+  )
+}
+
+function PolicyMatrixRows(props: {
+  readonly policies: readonly ControlPlanePermissionPolicy[]
+  readonly isReadOnly: boolean
+  readonly editingPolicyId: string | null
+  readonly deletingPolicyId: string | null
+  readonly onEdit: (policy: ControlPlanePermissionPolicy) => void
+  readonly onDelete: (policyId: string) => void
+}): JSX.Element {
+  if (props.policies.length === 0) {
+    return (
+      <div className="px-4 py-6 text-center text-xs text-[var(--studio-ink-muted)]">
+        当前筛选条件下暂无权限策略。
+      </div>
+    )
+  }
+  return (
+    <div className="divide-y divide-[var(--studio-hairline)]">
+      {props.policies.map((policy) => {
+        const isAllow = policy.effect === 'allow'
+        const isEditing = policy.id === props.editingPolicyId
+        return (
+          <div
+            key={policy.id}
+            data-testid={`policy-row-${policy.id}`}
+            className={`px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs ${
+              isEditing ? 'bg-[var(--studio-accent-soft)]' : ''
+            }`}
+          >
+            <div className="flex flex-wrap items-center gap-2 min-w-0">
+              <span
+                className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-[var(--studio-radius-xs)] border font-medium text-[11px] ${
+                  isAllow ? STUDIO_TONE_CLASSES.ok : STUDIO_TONE_CLASSES.danger
+                }`}
+              >
+                <LunarDiamondDot tone={isAllow ? 'ok' : 'danger'} sizePx={5} />
+                {EFFECT_LABEL_BY_VALUE[policy.effect]}
+              </span>
+              <span className="studio-mono font-medium">{policy.capability}</span>
+              <span className="text-[11px] text-[var(--studio-ink-secondary)]">
+                {SUBJECT_LABEL_BY_TYPE[policy.subjectType]} ·{' '}
+                <span className="studio-mono">{policy.subjectId}</span>
+              </span>
+              <span className="text-[11px] text-[var(--studio-ink-muted)]">
+                {RULE_SCOPE_LABELS[policy.scopeType]}
+                {policy.scopeId !== '*' ? ` · ${policy.scopeId}` : ''}
+              </span>
+              <span className="text-[11px] text-[var(--studio-ink-muted)]">
+                优先级 {policy.priority}
+              </span>
+              {policy.reason.length > 0 && (
+                <span className="text-[11px] text-[var(--studio-ink-secondary)] truncate">
+                  · {policy.reason}
+                </span>
+              )}
+            </div>
+            {!props.isReadOnly && (
+              <div className="flex items-center gap-1 shrink-0">
+                <StudioButton
+                  variant="ghost"
+                  size="xs"
+                  icon={Pencil}
+                  aria-label={`编辑策略 ${policy.id}`}
+                  onClick={() => props.onEdit(policy)}
+                >
+                  编辑
+                </StudioButton>
+                <StudioButton
+                  variant="danger-ghost"
+                  size="xs"
+                  icon={Trash2}
+                  aria-label={`撤销策略 ${policy.id}`}
+                  disabled={props.deletingPolicyId === policy.id}
+                  onClick={() => props.onDelete(policy.id)}
+                >
+                  撤销
+                </StudioButton>
+              </div>
+            )}
+          </div>
+        )
+      })}
+    </div>
+  )
+}
+
+function PoliciesFilterHeader(props: {
+  readonly subjectTypeFilter: ControlPlanePolicySubjectType | ''
+  readonly capabilityFilter: string
+  readonly onSubjectTypeChange: (value: ControlPlanePolicySubjectType | '') => void
+  readonly onCapabilityChange: (value: string) => void
+  readonly onRefresh: () => void
+}): JSX.Element {
+  return (
+    <div className="flex flex-wrap items-center justify-between gap-2">
+      <h2 className="studio-title text-sm">细粒度能力策略</h2>
+      <div className="flex flex-wrap items-center gap-2 text-xs">
+        <select
+          aria-label="按主体类型筛选策略"
+          value={props.subjectTypeFilter}
+          onChange={(event) =>
+            props.onSubjectTypeChange(event.target.value as ControlPlanePolicySubjectType | '')
+          }
+          className="studio-input w-auto"
+        >
+          <option value="">全部对象类型</option>
+          {SUBJECT_TYPE_OPTIONS.map((option) => (
+            <option key={option.value} value={option.value}>
+              {option.label}
+            </option>
+          ))}
+        </select>
+        <input
+          type="text"
+          aria-label="按能力筛选策略"
+          placeholder="按能力名称筛选…"
+          value={props.capabilityFilter}
+          onChange={(event) => props.onCapabilityChange(event.target.value)}
+          className="studio-input studio-mono w-44"
+        />
+        <StudioButton variant="secondary" size="xs" icon={RefreshCw} onClick={props.onRefresh}>
+          刷新
+        </StudioButton>
+      </div>
+    </div>
+  )
+}
+
+function usePoliciesMatrixData(
+  rpcClient: ControlPlaneRpcClient,
+  subjectTypeFilter: ControlPlanePolicySubjectType | '',
+  capabilityFilter: string,
+) {
+  const queryClient = useQueryClient()
+  const toast = useStudioToast()
+  const [mutationError, setMutationError] = useState<string | null>(null)
+  const trimmedCap = capabilityFilter.trim()
+
+  const policiesQuery = useQuery({
+    queryKey: [...STUDIO_QUERY_KEYS.permissionsPolicies, subjectTypeFilter, trimmedCap],
+    queryFn: ({ signal }) =>
+      rpcClient.call(
+        'permissions/listPolicies',
+        {
+          limit: POLICIES_FETCH_LIMIT,
+          ...(subjectTypeFilter !== '' ? { subjectType: subjectTypeFilter } : {}),
+          ...(trimmedCap.length > 0 ? { capability: trimmedCap } : {}),
+        },
+        signal,
+      ),
+    retry: false,
+  })
+  const upsertMutation = useMutation({
+    mutationFn: (payload: PermissionsUpsertPolicyInput) =>
+      rpcClient.call('permissions/upsertPolicy', payload),
+    onSuccess: (result) => {
+      setMutationError(null)
+      toast({ tone: 'success', message: `已保存策略：${result.policy.capability}` })
+      void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.permissionsPolicies })
+    },
+    onError: (error) => {
+      setMutationError(extractErrorMessage(error, '保存策略失败'))
+    },
+  })
+  const deleteMutation = useMutation({
+    mutationFn: (policyId: string) => rpcClient.call('permissions/deletePolicy', { policyId }),
+    onSuccess: () => {
+      setMutationError(null)
+      toast({ tone: 'success', message: '已撤销权限策略' })
+      void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.permissionsPolicies })
+    },
+    onError: (error) => {
+      setMutationError(extractErrorMessage(error, '撤销策略失败'))
+    },
+  })
+  return { policiesQuery, upsertMutation, deleteMutation, mutationError }
+}
+
+/** Fine-grained allow/deny capability policy matrix section inside `PermissionsPage`. */
+export function PoliciesMatrixSection(props: {
+  readonly rpcClient: ControlPlaneRpcClient
+  readonly isReadOnly: boolean
+}): JSX.Element {
+  const [subjectTypeFilter, setSubjectTypeFilter] = useState<ControlPlanePolicySubjectType | ''>('')
+  const [capabilityFilter, setCapabilityFilter] = useState('')
+  const [editingPolicy, setEditingPolicy] = useState<ControlPlanePermissionPolicy | null>(null)
+  const [pendingDeletePolicy, setPendingDeletePolicy] =
+    useState<ControlPlanePermissionPolicy | null>(null)
+  const { policiesQuery, upsertMutation, deleteMutation, mutationError } = usePoliciesMatrixData(
+    props.rpcClient,
+    subjectTypeFilter,
+    capabilityFilter,
+  )
+  const isServiceOffline = isServiceUnavailableError(policiesQuery.error)
+  const policies = policiesQuery.data?.items ?? []
+
+  return (
+    <section className="px-6 py-5 space-y-3" data-testid="permissions-policies-section">
+      <PoliciesFilterHeader
+        subjectTypeFilter={subjectTypeFilter}
+        capabilityFilter={capabilityFilter}
+        onSubjectTypeChange={setSubjectTypeFilter}
+        onCapabilityChange={setCapabilityFilter}
+        onRefresh={() => void policiesQuery.refetch()}
+      />
+      {isServiceOffline ? (
+        <div
+          role="alert"
+          data-testid="permissions-service-offline"
+          className={`px-4 py-3 rounded-[var(--studio-radius-sm)] border ${STUDIO_TONE_CLASSES.warn} text-xs flex items-center gap-2`}
+        >
+          <AlertTriangle className="w-4 h-4 shrink-0" />
+          <span>权限策略服务暂不可用，上方权限等级表仍可正常编辑。</span>
+        </div>
+      ) : (
+        <>
+          {mutationError && (
+            <div
+              role="alert"
+              className={`px-3 py-2 text-xs rounded-[var(--studio-radius-sm)] border ${STUDIO_TONE_CLASSES.danger}`}
+            >
+              {mutationError}
+            </div>
+          )}
+          {!props.isReadOnly && (
+            <PolicyUpsertForm
+              editingPolicy={editingPolicy}
+              isPending={upsertMutation.isPending}
+              onCancelEdit={() => setEditingPolicy(null)}
+              onSubmit={async (payload) => {
+                await upsertMutation.mutateAsync(payload)
+              }}
+            />
+          )}
+          <div className="studio-crystal overflow-hidden">
+            <PolicyMatrixRows
+              policies={policies}
+              isReadOnly={props.isReadOnly}
+              editingPolicyId={editingPolicy?.id ?? null}
+              deletingPolicyId={
+                deleteMutation.isPending ? (deleteMutation.variables ?? null) : null
+              }
+              onEdit={setEditingPolicy}
+              onDelete={(policyId) => {
+                const target = policies.find((policy) => policy.id === policyId) ?? null
+                setPendingDeletePolicy(target)
+              }}
+            />
+          </div>
+          <ConfirmDialog
+            isOpen={pendingDeletePolicy !== null}
+            title="确认撤销权限策略"
+            description={
+              pendingDeletePolicy !== null
+                ? `确定要撤销对 ${SUBJECT_LABEL_BY_TYPE[pendingDeletePolicy.subjectType]}「${pendingDeletePolicy.subjectId}」的「${pendingDeletePolicy.capability}」策略吗？`
+                : ''
+            }
+            confirmLabel="确认撤销"
+            tone="danger"
+            isPending={deleteMutation.isPending}
+            onCancel={() => setPendingDeletePolicy(null)}
+            onConfirm={() => {
+              if (pendingDeletePolicy !== null) {
+                const id = pendingDeletePolicy.id
+                if (editingPolicy?.id === id) setEditingPolicy(null)
+                setPendingDeletePolicy(null)
+                deleteMutation.mutate(id)
+              }
+            }}
+          />
+        </>
+      )}
+    </section>
+  )
+}
