@@ -23,10 +23,14 @@
     "./core": {
       "types": "./dist/core/index.d.ts",
       "default": "./dist/core/index.js"
+    },
+    "./spec": {
+      "types": "./dist/spec/index.d.ts",
+      "default": "./dist/spec/index.js"
     }
   },
   "scripts": {
-    "build": "tsdown src/index.ts src/value/index.ts src/core/index.ts --dts --format esm --clean",
+    "build": "tsdown src/index.ts src/value/index.ts src/core/index.ts src/spec/index.ts --dts --format esm --clean",
     "typecheck": "tsc --noEmit"
   },
   "tsdown": {
