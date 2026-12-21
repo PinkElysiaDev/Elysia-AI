@@ -12,6 +12,7 @@ import { ConfirmDialog } from '../../components/ConfirmDialog.tsx'
 import {
   LunarDiamondDot,
   StudioButton,
+  StudioInput,
   StudioSectionCard,
   StudioSelect,
   useStudioToast,
@@ -32,8 +33,15 @@ import { resolveScopeIdPlaceholder, validateScopeIdInput } from '../../lib/scope
 
 const POLICIES_FETCH_LIMIT = 100
 const DEFAULT_POLICY_PRIORITY = 0
+const POLICY_PRIORITY_STEP = 1
 const WILDCARD_ID = '*'
 const POLICY_EFFECT_DOT_SIZE_PX = 5
+const UPSERT_FORM_PANEL_CLASS =
+  'rounded-[var(--studio-radius-md)] border border-[var(--studio-hairline)] bg-[var(--studio-surface-subtle)]/45 p-4 space-y-2.5 text-xs'
+const EFFECT_BADGE_BASE_CLASS =
+  'inline-flex items-center gap-1.5 px-2 py-0.5 rounded-[var(--studio-radius-xs)] border font-medium text-[11px]'
+const OFFLINE_ALERT_CLASS = `px-4 py-3 rounded-[var(--studio-radius-sm)] border ${STUDIO_TONE_CLASSES.warn} text-xs flex items-center gap-2`
+const MUTATION_ERROR_ALERT_CLASS = `px-3 py-2 text-xs rounded-[var(--studio-radius-sm)] border ${STUDIO_TONE_CLASSES.danger}`
 
 const SUBJECT_LABEL_BY_TYPE: Readonly<Record<ControlPlanePolicySubjectType, string>> = {
   user: '用户',
@@ -120,6 +128,21 @@ function validatePolicyDraftForm(
   }
 }
 
+function renderSelectOptions(
+  options: readonly { readonly value: string; readonly label: string }[],
+): readonly JSX.Element[] {
+  return options.map((option) => (
+    <option key={option.value} value={option.value}>
+      {option.label}
+    </option>
+  ))
+}
+
+function formatDeletePolicyDescription(policy: ControlPlanePermissionPolicy | null): string {
+  if (policy === null) return ''
+  return `确定要撤销对 ${SUBJECT_LABEL_BY_TYPE[policy.subjectType]}「${policy.subjectId}」的「${policy.capability}」策略吗？`
+}
+
 function PolicySubjectScopeFields(props: {
   readonly form: PolicyDraftFormState
   readonly isEditing: boolean
@@ -140,20 +163,16 @@ function PolicySubjectScopeFields(props: {
           })
         }}
       >
-        {SUBJECT_TYPE_OPTIONS.map((option) => (
-          <option key={option.value} value={option.value}>
-            {option.label}
-          </option>
-        ))}
+        {renderSelectOptions(SUBJECT_TYPE_OPTIONS)}
       </StudioSelect>
-      <input
+      <StudioInput
         type="text"
+        isMono
         aria-label="策略主体 ID"
         placeholder="对象标识（如 u_alice / moderator / *）"
         value={form.subjectType === 'everyone' ? WILDCARD_ID : form.subjectId}
         disabled={isEditing || form.subjectType === 'everyone'}
         onChange={(event) => onPatch({ subjectId: event.target.value })}
-        className="studio-input studio-mono"
       />
       <StudioSelect
         aria-label="策略作用域类型"
@@ -167,20 +186,16 @@ function PolicySubjectScopeFields(props: {
           })
         }}
       >
-        {RULE_SCOPE_OPTIONS.map((option) => (
-          <option key={option.value} value={option.value}>
-            {option.label}
-          </option>
-        ))}
+        {renderSelectOptions(RULE_SCOPE_OPTIONS)}
       </StudioSelect>
-      <input
+      <StudioInput
         type="text"
+        isMono
         aria-label="策略作用域 ID"
         placeholder={resolveScopeIdPlaceholder(form.scopeType)}
         value={form.scopeType === 'global' ? WILDCARD_ID : form.scopeId}
         disabled={isEditing || form.scopeType === 'global'}
         onChange={(event) => onPatch({ scopeId: event.target.value })}
-        className="studio-input studio-mono"
       />
     </>
   )
@@ -194,42 +209,37 @@ function PolicyEffectFields(props: {
   const { form, isEditing, onPatch } = props
   return (
     <>
-      <input
+      <StudioInput
         type="text"
+        isMono
         aria-label="能力标识"
         placeholder="能力标识（如 agent.tool.shell）"
         disabled={isEditing}
         value={form.capability}
         onChange={(event) => onPatch({ capability: event.target.value })}
-        className="studio-input studio-mono"
       />
       <StudioSelect
         aria-label="策略效果"
         value={form.effect}
         onChange={(event) => onPatch({ effect: event.target.value as ControlPlanePolicyEffect })}
       >
-        {EFFECT_OPTIONS.map((option) => (
-          <option key={option.value} value={option.value}>
-            {option.label}
-          </option>
-        ))}
+        {renderSelectOptions(EFFECT_OPTIONS)}
       </StudioSelect>
-      <input
+      <StudioInput
         type="number"
-        step={1}
+        isMono
+        step={POLICY_PRIORITY_STEP}
         aria-label="策略优先级"
         placeholder="优先级"
         value={form.priorityText}
         onChange={(event) => onPatch({ priorityText: event.target.value })}
-        className="studio-input studio-mono"
       />
-      <input
+      <StudioInput
         type="text"
         aria-label="策略说明"
         placeholder="备注说明（可选）"
         value={form.reason}
         onChange={(event) => onPatch({ reason: event.target.value })}
-        className="studio-input"
       />
     </>
   )
@@ -254,7 +264,7 @@ function PolicyUpsertForm(props: {
 
   const patchForm = (patch: Partial<PolicyDraftFormState>): void => {
     setValidationError(null)
-    setForm((prev) => ({ ...prev, ...patch }))
+    setForm((previousForm) => ({ ...previousForm, ...patch }))
   }
 
   const handleSubmit = async (): Promise<void> => {
@@ -265,7 +275,9 @@ function PolicyUpsertForm(props: {
     }
     try {
       await props.onSubmit(validated.payload)
-      setForm((prev) => (isEditing ? INITIAL_POLICY_FORM : { ...prev, capability: '', reason: '' }))
+      setForm((previousForm) =>
+        isEditing ? INITIAL_POLICY_FORM : { ...previousForm, capability: '', reason: '' },
+      )
       if (isEditing) props.onCancelEdit()
     } catch {
       // Mutation error is surfaced via alert; keep the draft form intact so the operator can fix and retry.
@@ -273,7 +285,7 @@ function PolicyUpsertForm(props: {
   }
 
   return (
-    <div className="rounded-[var(--studio-radius-md)] border border-[var(--studio-hairline)] bg-[var(--studio-surface-subtle)]/45 p-4 space-y-2.5 text-xs">
+    <div className={UPSERT_FORM_PANEL_CLASS}>
       <div className="flex items-center justify-between gap-2">
         <span className="font-medium text-[var(--studio-ink-secondary)]">
           {isEditing ? `编辑能力策略 · ${props.editingPolicy.capability}` : '新增 / 更新能力策略'}
@@ -308,13 +320,83 @@ function PolicyUpsertForm(props: {
   )
 }
 
+function PolicyMatrixRow(props: {
+  readonly policy: ControlPlanePermissionPolicy
+  readonly isReadOnly: boolean
+  readonly isEditing: boolean
+  readonly isDeleting: boolean
+  readonly onEdit: (policy: ControlPlanePermissionPolicy) => void
+  readonly onDelete: (policy: ControlPlanePermissionPolicy) => void
+}): JSX.Element {
+  const { policy } = props
+  const isAllow = policy.effect === 'allow'
+
+  return (
+    <div
+      data-testid={`policy-row-${policy.id}`}
+      className={`px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs ${
+        props.isEditing ? 'bg-[var(--studio-accent-soft)]' : ''
+      }`}
+    >
+      <div className="flex flex-wrap items-center gap-2 min-w-0">
+        <span
+          className={`${EFFECT_BADGE_BASE_CLASS} ${
+            isAllow ? STUDIO_TONE_CLASSES.ok : STUDIO_TONE_CLASSES.danger
+          }`}
+        >
+          <LunarDiamondDot tone={isAllow ? 'ok' : 'danger'} sizePx={POLICY_EFFECT_DOT_SIZE_PX} />
+          {EFFECT_LABEL_BY_VALUE[policy.effect]}
+        </span>
+        <span className="studio-mono font-medium">{policy.capability}</span>
+        <span className="text-[11px] text-[var(--studio-ink-secondary)]">
+          {SUBJECT_LABEL_BY_TYPE[policy.subjectType]} ·{' '}
+          <span className="studio-mono">{policy.subjectId}</span>
+        </span>
+        <span className="text-[11px] text-[var(--studio-ink-muted)]">
+          {RULE_SCOPE_LABELS[policy.scopeType]}
+          {policy.scopeId !== WILDCARD_ID ? ` · ${policy.scopeId}` : ''}
+        </span>
+        <span className="text-[11px] text-[var(--studio-ink-muted)]">优先级 {policy.priority}</span>
+        {policy.reason.length > 0 && (
+          <span className="text-[11px] text-[var(--studio-ink-muted)] truncate">
+            {policy.reason}
+          </span>
+        )}
+      </div>
+      {!props.isReadOnly && (
+        <div className="flex items-center gap-1 shrink-0">
+          <StudioButton
+            variant="ghost"
+            size="xs"
+            icon={Pencil}
+            aria-label={`编辑策略 ${policy.id}`}
+            onClick={() => props.onEdit(policy)}
+          >
+            编辑
+          </StudioButton>
+          <StudioButton
+            variant="danger-ghost"
+            size="xs"
+            icon={Trash2}
+            aria-label={`撤销策略 ${policy.id}`}
+            disabled={props.isDeleting}
+            onClick={() => props.onDelete(policy)}
+          >
+            撤销
+          </StudioButton>
+        </div>
+      )}
+    </div>
+  )
+}
+
 function PolicyMatrixRows(props: {
   readonly policies: readonly ControlPlanePermissionPolicy[]
   readonly isReadOnly: boolean
   readonly editingPolicyId: string | null
   readonly deletingPolicyId: string | null
   readonly onEdit: (policy: ControlPlanePermissionPolicy) => void
-  readonly onDelete: (policyId: string) => void
+  readonly onDelete: (policy: ControlPlanePermissionPolicy) => void
 }): JSX.Element {
   if (props.policies.length === 0) {
     return (
@@ -325,73 +407,17 @@ function PolicyMatrixRows(props: {
   }
   return (
     <div className="divide-y divide-[var(--studio-hairline)]">
-      {props.policies.map((policy) => {
-        const isAllow = policy.effect === 'allow'
-        const isEditing = policy.id === props.editingPolicyId
-        return (
-          <div
-            key={policy.id}
-            data-testid={`policy-row-${policy.id}`}
-            className={`px-4 py-2.5 flex flex-wrap items-center justify-between gap-3 text-xs ${
-              isEditing ? 'bg-[var(--studio-accent-soft)]' : ''
-            }`}
-          >
-            <div className="flex flex-wrap items-center gap-2 min-w-0">
-              <span
-                className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-[var(--studio-radius-xs)] border font-medium text-[11px] ${
-                  isAllow ? STUDIO_TONE_CLASSES.ok : STUDIO_TONE_CLASSES.danger
-                }`}
-              >
-                <LunarDiamondDot
-                  tone={isAllow ? 'ok' : 'danger'}
-                  sizePx={POLICY_EFFECT_DOT_SIZE_PX}
-                />
-                {EFFECT_LABEL_BY_VALUE[policy.effect]}
-              </span>
-              <span className="studio-mono font-medium">{policy.capability}</span>
-              <span className="text-[11px] text-[var(--studio-ink-secondary)]">
-                {SUBJECT_LABEL_BY_TYPE[policy.subjectType]} ·{' '}
-                <span className="studio-mono">{policy.subjectId}</span>
-              </span>
-              <span className="text-[11px] text-[var(--studio-ink-muted)]">
-                {RULE_SCOPE_LABELS[policy.scopeType]}
-                {policy.scopeId !== WILDCARD_ID ? ` · ${policy.scopeId}` : ''}
-              </span>
-              <span className="text-[11px] text-[var(--studio-ink-muted)]">
-                优先级 {policy.priority}
-              </span>
-              {policy.reason.length > 0 && (
-                <span className="text-[11px] text-[var(--studio-ink-secondary)] truncate">
-                  · {policy.reason}
-                </span>
-              )}
-            </div>
-            {!props.isReadOnly && (
-              <div className="flex items-center gap-1 shrink-0">
-                <StudioButton
-                  variant="ghost"
-                  size="xs"
-                  icon={Pencil}
-                  aria-label={`编辑策略 ${policy.id}`}
-                  onClick={() => props.onEdit(policy)}
-                >
-                  编辑
-                </StudioButton>
-                <StudioButton
-                  variant="danger-ghost"
-                  size="xs"
-                  icon={Trash2}
-                  aria-label={`撤销策略 ${policy.id}`}
-                  disabled={props.deletingPolicyId === policy.id}
-                  onClick={() => props.onDelete(policy.id)}
-                >
-                  撤销
-                </StudioButton>
-              </div>
-            )}
-          </div>
-        )
-      })}
+      {props.policies.map((policy) => (
+        <PolicyMatrixRow
+          key={policy.id}
+          policy={policy}
+          isReadOnly={props.isReadOnly}
+          isEditing={policy.id === props.editingPolicyId}
+          isDeleting={policy.id === props.deletingPolicyId}
+          onEdit={props.onEdit}
+          onDelete={props.onDelete}
+        />
+      ))}
     </div>
   )
 }
@@ -415,19 +441,17 @@ function PoliciesFilterControls(props: {
         wrapperClassName="w-auto min-w-[132px]"
       >
         <option value="">全部对象类型</option>
-        {SUBJECT_TYPE_OPTIONS.map((option) => (
-          <option key={option.value} value={option.value}>
-            {option.label}
-          </option>
-        ))}
+        {renderSelectOptions(SUBJECT_TYPE_OPTIONS)}
       </StudioSelect>
-      <input
+      <StudioInput
         type="text"
+        size="sm"
+        isMono
         aria-label="按能力筛选策略"
         placeholder="按能力名称筛选…"
         value={props.capabilityFilter}
         onChange={(event) => props.onCapabilityChange(event.target.value)}
-        className="studio-input studio-mono w-44"
+        className="w-44"
       />
       <StudioButton variant="secondary" size="xs" icon={RefreshCw} onClick={props.onRefresh}>
         刷新
@@ -446,6 +470,12 @@ function usePoliciesMatrixData(
   const [mutationError, setMutationError] = useState<string | null>(null)
   const trimmedCapability = capabilityFilter.trim()
 
+  const handleMutationSuccess = (message: string): void => {
+    setMutationError(null)
+    toast({ tone: 'success', message })
+    void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.permissionsPolicies })
+  }
+
   const policiesQuery = useQuery({
     queryKey: [...STUDIO_QUERY_KEYS.permissionsPolicies, subjectTypeFilter, trimmedCapability],
     queryFn: ({ signal }) =>
@@ -463,22 +493,14 @@ function usePoliciesMatrixData(
   const upsertMutation = useMutation({
     mutationFn: (payload: PermissionsUpsertPolicyInput) =>
       rpcClient.call('permissions/upsertPolicy', payload),
-    onSuccess: (result) => {
-      setMutationError(null)
-      toast({ tone: 'success', message: `已保存策略：${result.policy.capability}` })
-      void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.permissionsPolicies })
-    },
+    onSuccess: (result) => handleMutationSuccess(`已保存策略：${result.policy.capability}`),
     onError: (error) => {
       setMutationError(extractErrorMessage(error, '保存策略失败'))
     },
   })
   const deleteMutation = useMutation({
     mutationFn: (policyId: string) => rpcClient.call('permissions/deletePolicy', { policyId }),
-    onSuccess: () => {
-      setMutationError(null)
-      toast({ tone: 'success', message: '已撤销权限策略' })
-      void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.permissionsPolicies })
-    },
+    onSuccess: () => handleMutationSuccess('已撤销权限策略'),
     onError: (error) => {
       setMutationError(extractErrorMessage(error, '撤销策略失败'))
     },
@@ -528,21 +550,14 @@ export function PoliciesMatrixSection(props: {
       bodyClassName="p-5 space-y-4"
     >
       {isServiceOffline ? (
-        <div
-          role="alert"
-          data-testid="permissions-service-offline"
-          className={`px-4 py-3 rounded-[var(--studio-radius-sm)] border ${STUDIO_TONE_CLASSES.warn} text-xs flex items-center gap-2`}
-        >
+        <div role="alert" data-testid="permissions-service-offline" className={OFFLINE_ALERT_CLASS}>
           <AlertTriangle className="w-4 h-4 shrink-0" />
           <span>权限策略服务暂不可用，上方权限等级表仍可正常编辑。</span>
         </div>
       ) : (
         <>
           {mutationError && (
-            <div
-              role="alert"
-              className={`px-3 py-2 text-xs rounded-[var(--studio-radius-sm)] border ${STUDIO_TONE_CLASSES.danger}`}
-            >
+            <div role="alert" className={MUTATION_ERROR_ALERT_CLASS}>
               {mutationError}
             </div>
           )}
@@ -565,20 +580,13 @@ export function PoliciesMatrixSection(props: {
                 deleteMutation.isPending ? (deleteMutation.variables ?? null) : null
               }
               onEdit={setEditingPolicy}
-              onDelete={(policyId) => {
-                const target = policies.find((policy) => policy.id === policyId) ?? null
-                setPendingDeletePolicy(target)
-              }}
+              onDelete={setPendingDeletePolicy}
             />
           </div>
           <ConfirmDialog
             isOpen={pendingDeletePolicy !== null}
             title="确认撤销权限策略"
-            description={
-              pendingDeletePolicy !== null
-                ? `确定要撤销对 ${SUBJECT_LABEL_BY_TYPE[pendingDeletePolicy.subjectType]}「${pendingDeletePolicy.subjectId}」的「${pendingDeletePolicy.capability}」策略吗？`
-                : ''
-            }
+            description={formatDeletePolicyDescription(pendingDeletePolicy)}
             confirmLabel="确认撤销"
             tone="danger"
             isPending={deleteMutation.isPending}

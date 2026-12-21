@@ -27,14 +27,24 @@ import {
 import { resolveEntryStatusMeta, resolveImpactLevelLabel } from './helpers.ts'
 
 const PENDING_DRAFT_BADGE_LABEL = '待创建实例'
+const CREATE_AND_ENABLE_LABEL = '创建并启用'
+const SAVE_DRAFT_LABEL = '保存草稿'
+const PENDING_DRAFT_CHIP_CLASS =
+  'inline-flex h-8 items-center gap-1.5 px-2.5 rounded-[var(--studio-radius-sm)] border border-[var(--studio-gilt-border)] bg-[var(--studio-gilt-soft)] text-xs font-medium text-[var(--studio-gilt)] shrink-0 whitespace-nowrap'
 const EDIT_SOURCE_LABEL = '编辑源码'
 const NEW_INSTANCE_ID_ARIA_LABEL = '新实例 ID'
+const IMPACT_BANNER_BASE_CLASS =
+  'px-4 py-2.5 rounded-[var(--studio-radius-md)] border text-xs flex flex-wrap items-center justify-between gap-3'
 const IMPACT_RESTART_TONE_CLASS =
   'border-[var(--studio-warn-border)] bg-[var(--studio-warn-soft)] text-[var(--studio-warn)]'
 const IMPACT_HOT_TONE_CLASS =
   'border-[var(--studio-ok-border)] bg-[var(--studio-ok-soft)] text-[var(--studio-ok)]'
 const SELECTED_INSTANCE_BUTTON_CLASS =
   'border-[var(--studio-accent-border)] bg-[var(--studio-accent-soft)] text-[var(--studio-accent-ink)]'
+const INSTANCE_FORM_CLASS =
+  'studio-crystal p-3 border-[var(--studio-accent-border)] flex flex-wrap items-center gap-2'
+const DIAGNOSTIC_ALERT_CLASS =
+  'p-3.5 rounded-[var(--studio-radius-md)] border border-[var(--studio-danger-border)] bg-[var(--studio-danger-soft)] text-xs text-[var(--studio-danger)] flex items-start gap-2.5'
 
 function ReturnToFormButton(props: { readonly onClick: () => void }): JSX.Element {
   return (
@@ -48,7 +58,7 @@ function EditSourceIconButton(props: { readonly onClick: () => void }): JSX.Elem
   return (
     <StudioTooltip label={EDIT_SOURCE_LABEL} side="bottom">
       <StudioButton
-        variant="ghost"
+        variant="secondary"
         size="sm"
         isIconOnly
         icon={Code2}
@@ -106,7 +116,7 @@ export function ZeroConfigEmptyCard(props: {
             disabled={trimmedId.length === 0}
             onClick={() => props.onCreate(trimmedId, true)}
           >
-            创建并启用
+            {CREATE_AND_ENABLE_LABEL}
           </StudioButton>
         </div>
       )}
@@ -136,7 +146,7 @@ export function DraftCreationToolbar(props: {
       className="studio-crystal px-4 py-3.5 flex flex-wrap items-center justify-between gap-3"
     >
       <div className="flex flex-wrap items-center gap-2.5 min-w-0">
-        <StudioBadge tone="gilt">{PENDING_DRAFT_BADGE_LABEL}</StudioBadge>
+        <span className={PENDING_DRAFT_CHIP_CLASS}>{PENDING_DRAFT_BADGE_LABEL}</span>
         <div className="inline-flex items-center gap-2 text-xs text-[var(--studio-ink-secondary)]">
           <label htmlFor={draftIdInputId} className="shrink-0">
             实例 ID
@@ -144,13 +154,14 @@ export function DraftCreationToolbar(props: {
           <StudioInput
             id={draftIdInputId}
             type="text"
+            size="sm"
             isMono
             aria-label={NEW_INSTANCE_ID_ARIA_LABEL}
             disabled={props.isReadOnly}
             value={props.draftEntryId}
             onChange={(event) => props.onDraftEntryIdChange(event.target.value)}
             placeholder="输入实例 ID（如 onebot）"
-            className="w-48 !h-8"
+            className="w-48"
           />
         </div>
       </div>
@@ -169,7 +180,7 @@ export function DraftCreationToolbar(props: {
               disabled={isSubmitDisabled}
               onClick={props.onCreateDraft}
             >
-              保存草稿
+              {SAVE_DRAFT_LABEL}
             </StudioButton>
             <StudioButton
               variant="crest"
@@ -179,7 +190,7 @@ export function DraftCreationToolbar(props: {
               disabled={isSubmitDisabled}
               onClick={props.onCreateAndEnable}
             >
-              创建并启用
+              {CREATE_AND_ENABLE_LABEL}
             </StudioButton>
           </>
         )}
@@ -203,7 +214,7 @@ export function PreviewImpactBanner(props: {
     <div
       role="status"
       data-testid="plugin-config-impact-banner"
-      className={`px-4 py-2.5 rounded-[var(--studio-radius-md)] border text-xs flex flex-wrap items-center justify-between gap-3 ${toneClass}`}
+      className={`${IMPACT_BANNER_BASE_CLASS} ${toneClass}`}
     >
       <div className="space-y-0.5">
         <div className="font-semibold flex items-center gap-2">
@@ -245,6 +256,10 @@ export function InstanceSelectorBar(props: {
   readonly onOpenClone: () => void
   readonly onRequestDelete: () => void
 }): JSX.Element {
+  const canManageReusableEntries = props.detail.manifest.reusable && !props.isReadOnly
+  const canDeleteActiveEntry =
+    props.activeEntry !== null && !props.isReadOnly && !props.detail.isProtected
+
   return (
     <div className="studio-crystal flex flex-wrap items-center justify-between gap-3 p-3">
       <div className="flex flex-wrap items-center gap-1.5">
@@ -264,7 +279,7 @@ export function InstanceSelectorBar(props: {
             </StudioButton>
           )
         })}
-        {props.detail.manifest.reusable && !props.isReadOnly && (
+        {canManageReusableEntries && (
           <>
             <StudioButton variant="secondary" size="sm" icon={Plus} onClick={props.onOpenCreate}>
               新增实例
@@ -275,7 +290,7 @@ export function InstanceSelectorBar(props: {
           </>
         )}
       </div>
-      {props.activeEntry !== null && !props.isReadOnly && !props.detail.isProtected && (
+      {canDeleteActiveEntry && (
         <StudioButton
           variant="danger-ghost"
           size="sm"
@@ -347,7 +362,7 @@ export function ConfigActionToolbar(props: {
                   disabled={isDirtyActionDisabled}
                   onClick={props.onSave}
                 >
-                  保存草稿
+                  {SAVE_DRAFT_LABEL}
                 </StudioButton>
                 <StudioButton
                   variant="crest"
@@ -381,7 +396,7 @@ export function InstanceActionForm(props: {
   const isCloneMode = props.mode === 'clone'
   const trimmedDraftId = props.draftId.trim()
   return (
-    <div className="studio-crystal p-3 border-[var(--studio-accent-border)] flex flex-wrap items-center gap-2">
+    <div className={INSTANCE_FORM_CLASS}>
       <span className="text-xs text-[var(--studio-ink-secondary)]">
         {isCloneMode ? (
           <>
@@ -393,11 +408,12 @@ export function InstanceActionForm(props: {
       </span>
       <StudioInput
         type="text"
+        size="sm"
         isMono
         aria-label={isCloneMode ? '克隆新实例 ID' : NEW_INSTANCE_ID_ARIA_LABEL}
         value={props.draftId}
         onChange={(event) => props.onDraftIdChange(event.target.value)}
-        className="w-48 !h-8"
+        className="w-48"
       />
       <StudioButton
         variant="primary"
@@ -419,17 +435,16 @@ export function InstanceActionForm(props: {
 export function EntryDiagnosticAlert(props: {
   readonly diagnostic: NonNullable<ControlPlanePluginEntryView['diagnostic']>
 }): JSX.Element {
+  const missingServices = props.diagnostic.missingServices
+  const hasMissingServices = missingServices !== undefined && missingServices.length > 0
   return (
-    <div
-      role="alert"
-      className="p-3.5 rounded-[var(--studio-radius-md)] border border-[var(--studio-danger-border)] bg-[var(--studio-danger-soft)] text-xs text-[var(--studio-danger)] flex items-start gap-2.5"
-    >
+    <div role="alert" className={DIAGNOSTIC_ALERT_CLASS}>
       <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
       <div className="space-y-0.5 min-w-0">
         <div className="font-semibold">运行异常（{props.diagnostic.code}）</div>
         <div className="studio-mono break-all">
-          {props.diagnostic.missingServices?.length
-            ? `缺少依赖服务：${props.diagnostic.missingServices.join(', ')}`
+          {hasMissingServices
+            ? `缺少依赖服务：${missingServices.join(', ')}`
             : props.diagnostic.message}
         </div>
       </div>

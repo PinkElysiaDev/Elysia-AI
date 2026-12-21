@@ -14,6 +14,10 @@ import { getPluginCategoryMeta } from '../../lib/plugin-categories.ts'
 import { resolveBadgeTone, resolveEntryStatusMeta } from './helpers.ts'
 
 const STATUS_REFRESH_LABEL = '刷新状态'
+const TOGGLE_PILL_CLASS =
+  'inline-flex items-center gap-2 px-2.5 h-8 rounded-[var(--studio-radius-sm)] border border-[var(--studio-hairline)] bg-[var(--studio-surface)]/80'
+const PLUGIN_ICON_FRAME_CLASS =
+  'w-10 h-10 rounded-[var(--studio-radius-md)] border border-[var(--studio-hairline)] bg-[var(--studio-surface-subtle)] flex items-center justify-center shrink-0 overflow-hidden shadow-[var(--studio-shadow-key)]'
 
 function resolveToggleTitle(isProtected: boolean, isEnabled: boolean): string {
   if (isProtected) return '核心插件不可停用'
@@ -36,32 +40,45 @@ export interface WorkbenchHeaderBarProps {
   readonly tabStrip?: ReactNode
 }
 
+function EntryEnableToggle(props: {
+  readonly isEnabled: boolean
+  readonly isProtected: boolean
+  readonly isDisabled: boolean
+  readonly onToggleEnabled: () => void
+}): JSX.Element {
+  const toggleLabel = props.isEnabled ? '已启用' : '已停用'
+  const toggleTitle = resolveToggleTitle(props.isProtected, props.isEnabled)
+  return (
+    <div title={toggleTitle} className={TOGGLE_PILL_CLASS}>
+      <StudioSwitch
+        size="sm"
+        ariaLabel={toggleLabel}
+        isChecked={props.isEnabled}
+        disabled={props.isDisabled}
+        onCheckedChange={props.onToggleEnabled}
+      />
+      <span className="inline-flex items-center gap-1 text-xs font-medium text-[var(--studio-ink-secondary)]">
+        {props.isProtected && <Lock className="w-3 h-3 text-[var(--studio-ink-muted)]" />}
+        <span>{toggleLabel}</span>
+      </span>
+    </div>
+  )
+}
+
 function WorkbenchHeaderActions(props: WorkbenchHeaderBarProps): JSX.Element {
   const { detail, activeEntry } = props
   const canUninstall = !props.isReadOnly && detail.isInstalled && !detail.isProtected
   const isSwitchDisabled = props.isReadOnly || detail.isProtected || props.isToggling
-  const toggleLabel = activeEntry?.enabled ? '已启用' : '已停用'
-  const toggleTitle = resolveToggleTitle(detail.isProtected, Boolean(activeEntry?.enabled))
 
   return (
     <div className="flex flex-wrap items-center gap-2 shrink-0">
       {activeEntry !== null && (
-        <div
-          title={toggleTitle}
-          className="inline-flex items-center gap-2 px-2.5 h-8 rounded-full border border-[var(--studio-hairline)] bg-[var(--studio-surface)]/80"
-        >
-          <StudioSwitch
-            size="sm"
-            ariaLabel={toggleLabel}
-            isChecked={activeEntry.enabled}
-            disabled={isSwitchDisabled}
-            onCheckedChange={props.onToggleEnabled}
-          />
-          <span className="inline-flex items-center gap-1 text-xs font-medium text-[var(--studio-ink-secondary)]">
-            {detail.isProtected && <Lock className="w-3 h-3 text-[var(--studio-ink-muted)]" />}
-            <span>{toggleLabel}</span>
-          </span>
-        </div>
+        <EntryEnableToggle
+          isEnabled={activeEntry.enabled}
+          isProtected={detail.isProtected}
+          isDisabled={isSwitchDisabled}
+          onToggleEnabled={props.onToggleEnabled}
+        />
       )}
       {activeEntry !== null && !props.isReadOnly && (
         <StudioButton
@@ -104,7 +121,9 @@ export function WorkbenchHeaderBar(props: WorkbenchHeaderBarProps): JSX.Element 
   const hasTabStrip = tabStrip !== undefined && tabStrip !== null
   const categoryMeta = getPluginCategoryMeta(detail.manifest.category)
   const CategoryIcon = categoryMeta.icon
-  const statusMeta = activeEntry ? resolveEntryStatusMeta(activeEntry) : null
+  const statusMeta = activeEntry !== null ? resolveEntryStatusMeta(activeEntry) : null
+  const hasDistinctPackageName = detail.packageName !== detail.manifest.displayName
+  const trimmedDescription = detail.description?.trim() ?? ''
 
   return (
     <header className={`${STUDIO_PAGE_MAX_WIDTH_CLASS} pt-6 pb-0`}>
@@ -114,18 +133,23 @@ export function WorkbenchHeaderBar(props: WorkbenchHeaderBarProps): JSX.Element 
         }`}
       >
         <div className="flex items-center gap-3.5 min-w-0">
-          <div className="w-10 h-10 rounded-[var(--studio-radius-md)] border border-[var(--studio-hairline)] bg-[var(--studio-surface-subtle)] flex items-center justify-center shrink-0 overflow-hidden shadow-[var(--studio-shadow-key)]">
+          <div className={PLUGIN_ICON_FRAME_CLASS}>
             {detail.iconDataUrl ? (
               <img src={detail.iconDataUrl} alt="" className="w-6 h-6 object-contain" />
             ) : (
               <CategoryIcon className="w-4 h-4 text-[var(--studio-accent)]" />
             )}
           </div>
-          <div className="min-w-0 space-y-0.5">
-            <div className="flex flex-wrap items-center gap-2.5">
+          <div className="min-w-0 space-y-1">
+            <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
               <h1 className="studio-display-title text-xl leading-tight truncate">
                 {detail.manifest.displayName}
               </h1>
+              {hasDistinctPackageName && (
+                <span className="studio-mono text-xs text-[var(--studio-ink-muted)] truncate">
+                  {detail.packageName}
+                </span>
+              )}
               {statusMeta !== null ? (
                 <StudioBadge
                   tone={resolveBadgeTone(statusMeta.tone)}
@@ -143,10 +167,11 @@ export function WorkbenchHeaderBar(props: WorkbenchHeaderBarProps): JSX.Element 
                 v{detail.version}
               </span>
             </div>
-            <div className="text-xs text-[var(--studio-ink-muted)] flex flex-wrap items-center gap-2">
-              <span className="studio-mono text-[11px]">{detail.packageName}</span>
-              {detail.description && <span>· {detail.description}</span>}
-            </div>
+            {trimmedDescription.length > 0 && (
+              <p className="text-xs leading-relaxed text-[var(--studio-ink-muted)]">
+                {trimmedDescription}
+              </p>
+            )}
           </div>
         </div>
         <WorkbenchHeaderActions {...props} />
