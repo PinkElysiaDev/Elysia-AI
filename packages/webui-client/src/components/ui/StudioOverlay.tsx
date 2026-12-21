@@ -1,13 +1,14 @@
 import * as Dialog from '@radix-ui/react-dialog'
 import { X } from 'lucide-react'
 import { AnimatePresence, motion } from 'motion/react'
-import type { ComponentType, JSX, ReactNode } from 'react'
+import type { JSX, ReactNode } from 'react'
 import {
   MODAL_BACKDROP_VARIANTS,
   MODAL_PANEL_VARIANTS,
   SLIDE_OVER_VARIANTS,
 } from '../../lib/motion.ts'
 import { StudioButton } from './StudioButton.tsx'
+import { joinClassNames, type StudioIconComponent } from './ui-helpers.ts'
 
 const DEFAULT_SLIDE_OVER_WIDTH_PX = 480
 const CLOSE_LABEL = '关闭'
@@ -19,14 +20,12 @@ const MODAL_SIZE_CLASS = {
   xl: 'max-w-4xl',
 } as const
 
-type IconComponent = ComponentType<{ className?: string }>
-
 interface OverlayBaseProps {
   readonly isOpen: boolean
   readonly onClose: () => void
   readonly title: ReactNode
   readonly description?: ReactNode
-  readonly icon?: IconComponent
+  readonly icon?: StudioIconComponent
   readonly footer?: ReactNode
   readonly children?: ReactNode
   readonly testId?: string
@@ -47,7 +46,7 @@ export interface StudioSlideOverProps extends OverlayBaseProps {
 function OverlayHeader(props: {
   readonly title: ReactNode
   readonly description?: ReactNode
-  readonly icon?: IconComponent
+  readonly icon?: StudioIconComponent
   readonly onClose: () => void
   readonly isDismissible: boolean
 }): JSX.Element {
@@ -60,9 +59,11 @@ function OverlayHeader(props: {
         </span>
       )}
       <div className="min-w-0 flex-1">
-        <Dialog.Title className="studio-title text-sm">{props.title}</Dialog.Title>
+        <Dialog.Title className="studio-display-title text-lg leading-snug">
+          {props.title}
+        </Dialog.Title>
         {props.description !== undefined && (
-          <Dialog.Description className="mt-1 text-xs leading-relaxed text-[var(--studio-ink-muted)]">
+          <Dialog.Description className="mt-1 text-[13px] leading-relaxed text-[var(--studio-ink-muted)]">
             {props.description}
           </Dialog.Description>
         )}
@@ -91,12 +92,14 @@ function OverlayFooter(props: { readonly children?: ReactNode }): JSX.Element | 
 }
 
 /** Radix wires `aria-describedby` itself when a description renders; opt out otherwise. */
-function describedByOverride(description: ReactNode): { readonly 'aria-describedby'?: undefined } {
+function buildDescribedByProps(description: ReactNode): {
+  readonly 'aria-describedby'?: undefined
+} {
   return description === undefined ? { 'aria-describedby': undefined } : {}
 }
 
-function handleOpenChange(props: OverlayBaseProps, isNextOpen: boolean): void {
-  if (!isNextOpen && props.isDismissible !== false) props.onClose()
+function handleOpenChange(isNextOpen: boolean, isDismissible: boolean, onClose: () => void): void {
+  if (!isNextOpen && isDismissible) onClose()
 }
 
 /**
@@ -108,7 +111,7 @@ export function StudioModal(props: StudioModalProps): JSX.Element {
   return (
     <Dialog.Root
       open={props.isOpen}
-      onOpenChange={(isNextOpen) => handleOpenChange(props, isNextOpen)}
+      onOpenChange={(isNextOpen) => handleOpenChange(isNextOpen, isDismissible, props.onClose)}
     >
       <AnimatePresence>
         {props.isOpen && (
@@ -121,16 +124,17 @@ export function StudioModal(props: StudioModalProps): JSX.Element {
                 exit="hidden"
                 className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto px-4 pt-[10vh] pb-8 bg-[var(--studio-backdrop)] backdrop-blur-[2px]"
               >
-                <Dialog.Content asChild forceMount {...describedByOverride(props.description)}>
+                <Dialog.Content asChild forceMount {...buildDescribedByProps(props.description)}>
                   <motion.div
                     data-testid={props.testId}
                     variants={MODAL_PANEL_VARIANTS}
                     initial="hidden"
                     animate="visible"
                     exit="exit"
-                    className={`studio-glass-elevated studio-filament-top w-full ${
-                      MODAL_SIZE_CLASS[props.size ?? 'md']
-                    } rounded-[var(--studio-radius-lg)] border border-[var(--studio-hairline)] text-[var(--studio-ink-primary)]`}
+                    className={joinClassNames(
+                      'studio-glass-elevated studio-filament-top w-full rounded-[var(--studio-radius-lg)] border border-[var(--studio-hairline)] text-[var(--studio-ink-primary)]',
+                      MODAL_SIZE_CLASS[props.size ?? 'md'],
+                    )}
                   >
                     <OverlayHeader
                       title={props.title}
@@ -162,7 +166,7 @@ export function StudioSlideOver(props: StudioSlideOverProps): JSX.Element {
   return (
     <Dialog.Root
       open={props.isOpen}
-      onOpenChange={(isNextOpen) => handleOpenChange(props, isNextOpen)}
+      onOpenChange={(isNextOpen) => handleOpenChange(isNextOpen, isDismissible, props.onClose)}
     >
       <AnimatePresence>
         {props.isOpen && (
@@ -176,7 +180,7 @@ export function StudioSlideOver(props: StudioSlideOverProps): JSX.Element {
                 className="fixed inset-0 z-50 bg-[var(--studio-backdrop)]"
               />
             </Dialog.Overlay>
-            <Dialog.Content asChild forceMount {...describedByOverride(props.description)}>
+            <Dialog.Content asChild forceMount {...buildDescribedByProps(props.description)}>
               <motion.aside
                 data-testid={props.testId}
                 variants={SLIDE_OVER_VARIANTS}
@@ -184,7 +188,7 @@ export function StudioSlideOver(props: StudioSlideOverProps): JSX.Element {
                 animate="visible"
                 exit="hidden"
                 style={{ width: `min(${String(widthPx)}px, 100vw)` }}
-                className="studio-glass-elevated fixed right-0 top-0 bottom-0 z-50 flex flex-col border-l border-[var(--studio-hairline)] text-[var(--studio-ink-primary)]"
+                className="studio-glass-elevated fixed right-0 top-0 bottom-0 z-50 flex flex-col studio-hairline-l text-[var(--studio-ink-primary)]"
               >
                 <OverlayHeader
                   title={props.title}

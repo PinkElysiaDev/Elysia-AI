@@ -1,8 +1,15 @@
 import { Loader2 } from 'lucide-react'
-import type { ButtonHTMLAttributes, ComponentType, JSX, ReactNode, Ref } from 'react'
+import type { ButtonHTMLAttributes, JSX, ReactNode, Ref } from 'react'
+import { joinClassNames, type StudioIconComponent } from './ui-helpers.ts'
 
 /** Visual intent of a {@link StudioButton}. */
-export type StudioButtonVariant = 'primary' | 'secondary' | 'ghost' | 'danger' | 'danger-ghost'
+export type StudioButtonVariant =
+  | 'primary'
+  | 'crest'
+  | 'secondary'
+  | 'ghost'
+  | 'danger'
+  | 'danger-ghost'
 
 /** Height/padding scale of a {@link StudioButton}. */
 export type StudioButtonSize = 'xs' | 'sm' | 'md' | 'lg'
@@ -12,27 +19,29 @@ const BASE_CLASS =
 
 const VARIANT_CLASS: Readonly<Record<StudioButtonVariant, string>> = {
   primary:
-    'bg-[var(--studio-accent-solid)] text-[var(--studio-accent-on-solid)] shadow-[inset_0_1px_0_rgba(255,255,255,0.18)] hover:bg-[var(--studio-accent-solid-hover)]',
+    'bg-[var(--studio-accent-solid)] text-[var(--studio-accent-on-solid)] border border-[var(--studio-hairline-strong)] shadow-[inset_0_1px_0_rgba(255,255,255,0.16),0_1px_2px_rgba(14,18,36,0.18)] hover:bg-[var(--studio-accent-solid-hover)]',
+  crest:
+    'bg-[var(--studio-crest-solid)] text-white border border-[var(--studio-crest-border)] shadow-[inset_0_1px_0_rgba(255,255,255,0.22),0_2px_8px_-2px_rgba(158,42,91,0.34)] hover:bg-[var(--studio-crest-hover)]',
   secondary:
-    'bg-[var(--studio-surface)] text-[var(--studio-ink-primary)] border border-[var(--studio-hairline-strong)] hover:border-[var(--studio-accent-border)] hover:bg-[var(--studio-surface-hover)]',
+    'bg-[var(--studio-surface)] text-[var(--studio-ink-primary)] border border-[var(--studio-hairline-strong)] shadow-[var(--studio-shadow-key)] hover:border-[var(--studio-accent-border)] hover:bg-[var(--studio-surface-hover)]',
   ghost:
     'text-[var(--studio-ink-secondary)] hover:bg-[var(--studio-surface-hover)] hover:text-[var(--studio-ink-primary)]',
   danger:
-    'bg-[var(--studio-danger-solid)] text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.16)] hover:opacity-90',
+    'bg-[var(--studio-danger-solid)] text-white border border-transparent shadow-[inset_0_1px_0_rgba(255,255,255,0.16)] hover:opacity-92',
   'danger-ghost': 'text-[var(--studio-danger)] hover:bg-[var(--studio-danger-soft)]',
 }
 
 const SIZE_CLASS: Readonly<Record<StudioButtonSize, string>> = {
-  xs: 'h-6 px-2 text-[11px]',
-  sm: 'h-7 px-2.5 text-xs',
-  md: 'h-8 px-3.5 text-xs',
+  xs: 'h-7 px-2.5 text-[11px]',
+  sm: 'h-8 px-3 text-xs',
+  md: 'h-9 px-4 text-[13px]',
   lg: 'h-10 px-5 text-sm',
 }
 
 const ICON_ONLY_SIZE_CLASS: Readonly<Record<StudioButtonSize, string>> = {
-  xs: 'h-6 w-6',
-  sm: 'h-7 w-7',
-  md: 'h-8 w-8',
+  xs: 'h-7 w-7',
+  sm: 'h-8 w-8',
+  md: 'h-9 w-9',
   lg: 'h-10 w-10',
 }
 
@@ -66,13 +75,23 @@ export interface StudioButtonProps extends ButtonHTMLAttributes<HTMLButtonElemen
   readonly variant?: StudioButtonVariant
   readonly size?: StudioButtonSize
   /** Leading icon; replaced by a spinner while `isLoading`. */
-  readonly icon?: ComponentType<{ className?: string }>
+  readonly icon?: StudioIconComponent
   /** Square icon-only button; `aria-label` becomes mandatory for accessibility. */
   readonly isIconOnly?: boolean
   /** Shows a spinner and disables the button while an async action runs. */
   readonly isLoading?: boolean
   readonly children?: ReactNode
   readonly ref?: Ref<HTMLButtonElement>
+}
+
+function renderLeadingIcon(
+  isLoading: boolean,
+  Icon: StudioIconComponent | undefined,
+  iconClass: string,
+): JSX.Element | null {
+  if (isLoading) return <Loader2 className={`${iconClass} animate-spin`} />
+  if (Icon !== undefined) return <Icon className={iconClass} />
+  return null
 }
 
 /**
@@ -88,25 +107,19 @@ export function StudioButton(props: StudioButtonProps): JSX.Element {
     isLoading = false,
     className,
     children,
-    disabled,
+    disabled = false,
     type = 'button',
     ...buttonProps
   } = props
-  const iconClass = ICON_SIZE_CLASS[size]
-  const leadingIcon = isLoading ? (
-    <Loader2 className={`${iconClass} animate-spin`} />
-  ) : (
-    Icon !== undefined && <Icon className={iconClass} />
-  )
   return (
     <button
       {...buttonProps}
       type={type}
-      disabled={disabled === true || isLoading}
+      disabled={disabled || isLoading}
       aria-busy={isLoading || undefined}
-      className={`${studioButtonClass(variant, size, isIconOnly)}${className ? ` ${className}` : ''}`}
+      className={joinClassNames(studioButtonClass(variant, size, isIconOnly), className)}
     >
-      {leadingIcon}
+      {renderLeadingIcon(isLoading, Icon, ICON_SIZE_CLASS[size])}
       {children}
     </button>
   )

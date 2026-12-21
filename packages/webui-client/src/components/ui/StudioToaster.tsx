@@ -13,6 +13,7 @@ import { LunarDiamondDot, type LunarTone } from './LunarDiamondDot.tsx'
 const TOAST_DURATION_MS = 3_600
 const ERROR_TOAST_DURATION_MS = 7_000
 const DISMISS_LABEL = '关闭通知'
+const TOASTER_REGION_LABEL = '通知'
 
 const DIAMOND_TONE_BY_TOAST_TONE: Readonly<Record<StudioToastTone, LunarTone>> = {
   info: 'accent',
@@ -60,11 +61,11 @@ function ToastCard(props: { readonly toast: StudioToast }): JSX.Element {
     >
       <LunarDiamondDot tone={DIAMOND_TONE_BY_TOAST_TONE[toast.tone]} className="mt-1.5" />
       <div className="min-w-0 flex-1">
-        <p className="text-xs font-medium leading-relaxed text-[var(--studio-ink-primary)] break-words">
+        <p className="text-[13px] font-medium leading-relaxed text-[var(--studio-ink-primary)] break-words">
           {toast.message}
         </p>
         {toast.description !== undefined && (
-          <p className="mt-0.5 text-[11px] leading-relaxed text-[var(--studio-ink-muted)] break-words">
+          <p className="mt-0.5 text-xs leading-relaxed text-[var(--studio-ink-muted)] break-words">
             {toast.description}
           </p>
         )}
@@ -89,7 +90,7 @@ export function StudioToaster(): JSX.Element {
   const toasts = useStudioStore((state) => state.toasts)
   return (
     <ol
-      aria-label="通知"
+      aria-label={TOASTER_REGION_LABEL}
       className="pointer-events-none fixed bottom-5 right-5 z-[60] flex flex-col items-end gap-2"
     >
       <AnimatePresence initial={false}>

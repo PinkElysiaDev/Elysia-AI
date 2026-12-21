@@ -1,167 +1,210 @@
 @import "tailwindcss";
 
 /**
- * Elysia Studio design tokens — "Kuutar Nocturne" (dark) and "Porcelain Frost-Moon" (light).
+ * Elysia Studio design tokens — Columbina Seraphic Couture:
+ *   Light ("霜月白羽"): frost-porcelain pearl, raven-feather ink, velvet carmine-plum crest.
+ *   Dark  ("空月夜咏"): sapphire-obsidian void, moonlight pearl, gilt harp strings, velvet rose.
  *
  * Planes, from back to front:
  *   chrome (sidebar rail) → canvas (workspace) → glass (sticky bars, composer dock)
  *   → surface (cards, inputs) → glass-elevated (modals, drawers, toasts).
- * Accent usage budget: ~88% monochrome lunar ink, ~9% selenite accent, ~3% crimson pulse.
  */
 :root,
 [data-theme="light"] {
   color-scheme: light;
 
-  --studio-chrome: #f2f5fb;
-  --studio-canvas: #fafbff;
+  --studio-chrome: #eef1f8;
+  --studio-canvas: #f7f8fc;
   --studio-surface: #ffffff;
-  --studio-surface-subtle: #eef2fa;
-  --studio-surface-hover: rgba(30, 48, 102, 0.055);
-  --studio-surface-active: rgba(30, 48, 102, 0.095);
+  --studio-surface-subtle: #eff2f9;
+  --studio-surface-hover: rgba(24, 30, 56, 0.048);
+  --studio-surface-active: rgba(24, 30, 56, 0.082);
 
-  --studio-glass: rgba(250, 251, 255, 0.78);
-  --studio-glass-elevated: rgba(255, 255, 255, 0.9);
-  --studio-backdrop: rgba(11, 16, 33, 0.26);
+  --studio-glass: rgba(247, 248, 252, 0.8);
+  --studio-glass-elevated: rgba(255, 255, 255, 0.92);
+  --studio-backdrop: rgba(14, 18, 36, 0.28);
 
-  --studio-hairline: rgba(25, 42, 86, 0.1);
-  --studio-hairline-strong: rgba(25, 42, 86, 0.18);
-  --studio-specular-edge: rgba(255, 255, 255, 0.95);
-  --studio-filament-gilt: rgba(176, 142, 78, 0.3);
+  --studio-hairline: rgba(24, 30, 56, 0.095);
+  --studio-hairline-strong: rgba(24, 30, 56, 0.17);
+  --studio-specular-edge: rgba(255, 255, 255, 0.96);
+  --studio-filament-gilt: rgba(186, 150, 84, 0.34);
   --studio-filament-seam: linear-gradient(
     90deg,
     transparent 0%,
-    rgba(62, 86, 196, 0.2) 22%,
-    rgba(176, 142, 78, 0.34) 50%,
-    rgba(190, 46, 99, 0.22) 78%,
+    rgba(186, 150, 84, 0.36) 25%,
+    rgba(158, 42, 91, 0.28) 55%,
+    rgba(79, 99, 156, 0.24) 80%,
     transparent 100%
   );
 
-  --studio-ink-primary: #0d111c;
-  --studio-ink-secondary: #485268;
-  --studio-ink-muted: #6f7a92;
-  --studio-ink-faint: #9da7bd;
+  --studio-ink-primary: #141826;
+  --studio-ink-secondary: #4a5268;
+  --studio-ink-muted: #767f96;
+  --studio-ink-faint: #9ca5ba;
 
-  --studio-accent: #3d55c2;
-  --studio-accent-hover: #3248ad;
-  --studio-accent-soft: rgba(61, 85, 194, 0.085);
-  --studio-accent-border: rgba(61, 85, 194, 0.26);
-  --studio-accent-ink: #2c41a3;
-  --studio-accent-solid: #3d55c2;
-  --studio-accent-solid-hover: #3248ad;
-  --studio-accent-on-solid: #ffffff;
+  --studio-accent: #9e2a5b;
+  --studio-accent-hover: #87214c;
+  --studio-accent-soft: rgba(158, 42, 91, 0.08);
+  --studio-accent-border: rgba(158, 42, 91, 0.25);
+  --studio-accent-ink: #7d1d46;
+  --studio-accent-solid: #1b2035;
+  --studio-accent-solid-hover: #282f4d;
+  --studio-accent-on-solid: #fbfcff;
 
-  --studio-pulse: #be2e63;
-  --studio-pulse-soft: rgba(190, 46, 99, 0.09);
-  --studio-pulse-border: rgba(190, 46, 99, 0.26);
+  --studio-crest: #9e2a5b;
+  --studio-crest-solid: #9e2a5b;
+  --studio-crest-hover: #87214c;
+  --studio-crest-soft: rgba(158, 42, 91, 0.09);
+  --studio-crest-border: rgba(158, 42, 91, 0.28);
 
-  --studio-ok: #0f7b55;
-  --studio-ok-soft: rgba(15, 123, 85, 0.085);
-  --studio-ok-border: rgba(15, 123, 85, 0.24);
+  --studio-selenite: #4f639c;
+  --studio-selenite-soft: rgba(79, 99, 156, 0.09);
+  --studio-selenite-border: rgba(79, 99, 156, 0.24);
 
-  --studio-warn: #a85d08;
-  --studio-warn-soft: rgba(180, 102, 12, 0.09);
-  --studio-warn-border: rgba(180, 102, 12, 0.26);
+  --studio-gilt: #8f6c2e;
+  --studio-gilt-soft: rgba(186, 150, 84, 0.11);
+  --studio-gilt-border: rgba(186, 150, 84, 0.34);
 
-  --studio-danger: #be2949;
-  --studio-danger-soft: rgba(190, 41, 73, 0.085);
-  --studio-danger-border: rgba(190, 41, 73, 0.26);
-  --studio-danger-solid: #be2949;
+  --studio-pulse: #9e2a5b;
+  --studio-pulse-soft: rgba(158, 42, 91, 0.09);
+  --studio-pulse-border: rgba(158, 42, 91, 0.26);
 
-  --studio-info: #2e59ba;
-  --studio-info-soft: rgba(46, 89, 186, 0.085);
-  --studio-info-border: rgba(46, 89, 186, 0.24);
+  --studio-ok: #137052;
+  --studio-ok-soft: rgba(19, 112, 82, 0.085);
+  --studio-ok-border: rgba(19, 112, 82, 0.24);
 
-  --studio-lunar-aura: radial-gradient(
-    760px circle at 72% -8%,
-    rgba(94, 124, 226, 0.1) 0%,
-    rgba(190, 46, 99, 0.035) 44%,
-    transparent 74%
-  );
+  --studio-warn: #9a5b14;
+  --studio-warn-soft: rgba(154, 91, 20, 0.09);
+  --studio-warn-border: rgba(154, 91, 20, 0.26);
+
+  --studio-danger: #a82843;
+  --studio-danger-soft: rgba(168, 40, 67, 0.085);
+  --studio-danger-border: rgba(168, 40, 67, 0.26);
+  --studio-danger-solid: #a82843;
+
+  --studio-info: #41558c;
+  --studio-info-soft: rgba(65, 85, 140, 0.085);
+  --studio-info-border: rgba(65, 85, 140, 0.24);
+
+  --studio-lunar-aura:
+    radial-gradient(
+      780px circle at 78% -12%,
+      rgba(186, 150, 84, 0.09) 0%,
+      rgba(158, 42, 91, 0.045) 42%,
+      transparent 74%
+    ),
+    radial-gradient(620px circle at 18% -6%, rgba(79, 99, 156, 0.075) 0%, transparent 68%);
+  --studio-shadow-key: 0 1px 2px rgba(18, 23, 42, 0.06), inset 0 1px 0 rgba(255, 255, 255, 0.95);
   --studio-shadow-crystal:
-    inset 0 1px 0 0 var(--studio-specular-edge), 0 1px 2px rgba(13, 17, 28, 0.04),
-    0 10px 28px -10px rgba(20, 32, 74, 0.1);
+    inset 0 1px 0 0 var(--studio-specular-edge), 0 1px 2px rgba(18, 23, 42, 0.04),
+    0 10px 28px -12px rgba(20, 26, 52, 0.09);
   --studio-shadow-float:
-    inset 0 1px 0 0 var(--studio-specular-edge), 0 24px 56px -16px rgba(15, 23, 52, 0.22),
-    0 0 0 1px rgba(25, 42, 86, 0.08);
-  --studio-focus-ring: 0 0 0 3px rgba(61, 85, 194, 0.22);
-  --studio-lattice-ink: rgba(25, 42, 86, 0.07);
+    inset 0 1px 0 0 var(--studio-specular-edge), 0 24px 56px -16px rgba(18, 23, 42, 0.2),
+    0 0 0 1px rgba(24, 30, 56, 0.08);
+  --studio-focus-ring: 0 0 0 3px rgba(158, 42, 91, 0.18);
+  --studio-lattice-ink: rgba(79, 99, 156, 0.07);
+  --studio-watermark-ink: #4f639c;
+  --studio-watermark-gilt: #b58d42;
+  --studio-watermark-rose: #9e2a5b;
+  --studio-watermark-opacity: 0.045;
 }
 
 [data-theme="dark"] {
   color-scheme: dark;
 
-  --studio-chrome: #06080f;
-  --studio-canvas: #090c16;
-  --studio-surface: #0e1322;
-  --studio-surface-subtle: #13192b;
-  --studio-surface-hover: rgba(182, 204, 255, 0.06);
-  --studio-surface-active: rgba(182, 204, 255, 0.105);
+  --studio-chrome: #060811;
+  --studio-canvas: #0a0e1c;
+  --studio-surface: #101628;
+  --studio-surface-subtle: #161e34;
+  --studio-surface-hover: rgba(198, 214, 255, 0.06);
+  --studio-surface-active: rgba(198, 214, 255, 0.105);
 
-  --studio-glass: rgba(9, 12, 22, 0.74);
-  --studio-glass-elevated: rgba(15, 20, 36, 0.86);
-  --studio-backdrop: rgba(3, 4, 10, 0.6);
+  --studio-glass: rgba(10, 14, 28, 0.78);
+  --studio-glass-elevated: rgba(16, 22, 40, 0.88);
+  --studio-backdrop: rgba(3, 5, 12, 0.64);
 
-  --studio-hairline: rgba(196, 214, 255, 0.09);
-  --studio-hairline-strong: rgba(206, 222, 255, 0.17);
-  --studio-specular-edge: rgba(226, 238, 255, 0.12);
-  --studio-filament-gilt: rgba(238, 218, 172, 0.32);
+  --studio-hairline: rgba(202, 218, 255, 0.095);
+  --studio-hairline-strong: rgba(212, 226, 255, 0.18);
+  --studio-specular-edge: rgba(236, 242, 255, 0.11);
+  --studio-filament-gilt: rgba(238, 215, 162, 0.36);
   --studio-filament-seam: linear-gradient(
     90deg,
     transparent 0%,
-    rgba(142, 168, 246, 0.26) 20%,
-    rgba(240, 222, 178, 0.44) 50%,
-    rgba(217, 75, 126, 0.3) 80%,
+    rgba(148, 172, 238, 0.28) 20%,
+    rgba(238, 215, 162, 0.48) 50%,
+    rgba(216, 100, 146, 0.34) 80%,
     transparent 100%
   );
 
-  --studio-ink-primary: #eef2fc;
-  --studio-ink-secondary: #a3aecb;
-  --studio-ink-muted: #707c98;
-  --studio-ink-faint: #4b5570;
+  --studio-ink-primary: #f0f3fc;
+  --studio-ink-secondary: #a8b3cf;
+  --studio-ink-muted: #737f9c;
+  --studio-ink-faint: #4d5873;
 
-  --studio-accent: #8ea8f6;
-  --studio-accent-hover: #a5baf9;
-  --studio-accent-soft: rgba(142, 168, 246, 0.12);
-  --studio-accent-border: rgba(158, 184, 255, 0.3);
-  --studio-accent-ink: #d6e2ff;
-  --studio-accent-solid: #5069d8;
-  --studio-accent-solid-hover: #5d76e2;
-  --studio-accent-on-solid: #f8faff;
+  --studio-accent: #d86492;
+  --studio-accent-hover: #e57ba5;
+  --studio-accent-soft: rgba(216, 100, 146, 0.125);
+  --studio-accent-border: rgba(216, 100, 146, 0.32);
+  --studio-accent-ink: #f9d8e6;
+  --studio-accent-solid: #232c4b;
+  --studio-accent-solid-hover: #2d385e;
+  --studio-accent-on-solid: #f4f7ff;
 
-  --studio-pulse: #dc4c80;
-  --studio-pulse-soft: rgba(220, 76, 128, 0.13);
-  --studio-pulse-border: rgba(220, 76, 128, 0.34);
+  --studio-crest: #d86492;
+  --studio-crest-solid: #b83d6e;
+  --studio-crest-hover: #c94b7d;
+  --studio-crest-soft: rgba(216, 100, 146, 0.13);
+  --studio-crest-border: rgba(216, 100, 146, 0.34);
 
-  --studio-ok: #56d6a0;
-  --studio-ok-soft: rgba(86, 214, 160, 0.11);
-  --studio-ok-border: rgba(86, 214, 160, 0.28);
+  --studio-selenite: #94acee;
+  --studio-selenite-soft: rgba(148, 172, 238, 0.12);
+  --studio-selenite-border: rgba(148, 172, 238, 0.28);
 
-  --studio-warn: #ebd08a;
-  --studio-warn-soft: rgba(235, 208, 138, 0.11);
-  --studio-warn-border: rgba(235, 208, 138, 0.3);
+  --studio-gilt: #ecd5a0;
+  --studio-gilt-soft: rgba(236, 213, 160, 0.11);
+  --studio-gilt-border: rgba(236, 213, 160, 0.32);
 
-  --studio-danger: #f26d8d;
-  --studio-danger-soft: rgba(242, 109, 141, 0.12);
-  --studio-danger-border: rgba(242, 109, 141, 0.32);
-  --studio-danger-solid: #c93a5c;
+  --studio-pulse: #d86492;
+  --studio-pulse-soft: rgba(216, 100, 146, 0.13);
+  --studio-pulse-border: rgba(216, 100, 146, 0.34);
 
-  --studio-info: #82b4ff;
-  --studio-info-soft: rgba(130, 180, 255, 0.11);
-  --studio-info-border: rgba(130, 180, 255, 0.28);
+  --studio-ok: #5ed4a2;
+  --studio-ok-soft: rgba(94, 212, 162, 0.11);
+  --studio-ok-border: rgba(94, 212, 162, 0.28);
 
-  --studio-lunar-aura: radial-gradient(
-    820px circle at 70% -8%,
-    rgba(118, 148, 238, 0.15) 0%,
-    rgba(217, 75, 126, 0.055) 45%,
-    transparent 72%
-  );
+  --studio-warn: #ecd5a0;
+  --studio-warn-soft: rgba(236, 213, 160, 0.11);
+  --studio-warn-border: rgba(236, 213, 160, 0.3);
+
+  --studio-danger: #f07693;
+  --studio-danger-soft: rgba(240, 118, 147, 0.12);
+  --studio-danger-border: rgba(240, 118, 147, 0.32);
+  --studio-danger-solid: #bd3b5b;
+
+  --studio-info: #94acee;
+  --studio-info-soft: rgba(148, 172, 238, 0.12);
+  --studio-info-border: rgba(148, 172, 238, 0.28);
+
+  --studio-lunar-aura:
+    radial-gradient(
+      840px circle at 76% -10%,
+      rgba(238, 215, 162, 0.085) 0%,
+      rgba(216, 100, 146, 0.06) 44%,
+      transparent 72%
+    ),
+    radial-gradient(680px circle at 18% -6%, rgba(148, 172, 238, 0.11) 0%, transparent 70%);
+  --studio-shadow-key: 0 1px 2px rgba(0, 0, 0, 0.45), inset 0 1px 0 rgba(236, 242, 255, 0.1);
   --studio-shadow-crystal:
-    inset 0 1px 0 0 var(--studio-specular-edge), 0 10px 28px -10px rgba(0, 0, 0, 0.5);
+    inset 0 1px 0 0 var(--studio-specular-edge), 0 12px 32px -12px rgba(0, 0, 0, 0.52);
   --studio-shadow-float:
     inset 0 1px 0 0 rgba(236, 244, 255, 0.16), 0 28px 72px -16px rgba(0, 0, 0, 0.75),
-    0 0 0 1px rgba(196, 214, 255, 0.12);
-  --studio-focus-ring: 0 0 0 3px rgba(142, 168, 246, 0.26);
-  --studio-lattice-ink: rgba(196, 214, 255, 0.07);
+    0 0 0 1px rgba(202, 218, 255, 0.12);
+  --studio-focus-ring: 0 0 0 3px rgba(216, 100, 146, 0.24);
+  --studio-lattice-ink: rgba(202, 218, 255, 0.065);
+  --studio-watermark-ink: #94acee;
+  --studio-watermark-gilt: #eed7a2;
+  --studio-watermark-rose: #d86492;
+  --studio-watermark-opacity: 0.07;
 }
 
 :root {
@@ -173,10 +216,14 @@
   --studio-ease-lunar: cubic-bezier(0.22, 1, 0.36, 1);
   --studio-ease-taut: cubic-bezier(0.16, 1, 0.3, 1);
   --studio-ease-veil-in: cubic-bezier(0.32, 0, 0.67, 0);
-  --studio-duration-quick: 130ms;
-  --studio-duration-settle: 220ms;
-  --studio-duration-unfold: 280ms;
+  --studio-duration-quick: 140ms;
+  --studio-duration-settle: 240ms;
+  --studio-duration-unfold: 300ms;
+  --studio-duration-theme-dissolve: 340ms;
 
+  --studio-font-display:
+    "Cormorant Garamond", "Playfair Display", "Noto Serif SC", "Source Han Serif SC", "Songti SC",
+    Georgia, serif;
   --studio-font-sans:
     "Inter", "Geist", -apple-system, BlinkMacSystemFont, "Segoe UI", "HarmonyOS Sans SC",
     "PingFang SC", "Noto Sans SC", "Microsoft YaHei", sans-serif;
@@ -250,22 +297,49 @@ html {
 }
 
 @layer components {
-  /* Page-level typography: tight optical tracking for titles, airy overlines for sections. */
+  /* Classical editorial serif display heading for page headers and hero metrics. */
+  .studio-display-title {
+    font-family: var(--studio-font-display);
+    font-weight: 600;
+    letter-spacing: 0.012em;
+    color: var(--studio-ink-primary);
+  }
+
+  /* Sans-serif structural title for compact panels and rows. */
   .studio-title {
     font-weight: 600;
-    letter-spacing: -0.018em;
+    letter-spacing: -0.015em;
     color: var(--studio-ink-primary);
   }
 
   .studio-overline {
-    font-size: 10px;
+    font-size: 11px;
     font-weight: 600;
-    letter-spacing: 0.1em;
+    letter-spacing: 0.09em;
     text-transform: uppercase;
-    color: var(--studio-ink-faint);
+    color: var(--studio-ink-muted);
   }
 
-  /* Plane 3 — faceted crystal card. Never nest two of these. */
+  /* Horizontal champagne-gold tapering filigree rule. */
+  .studio-filigree-rule {
+    height: 1px;
+    width: 100%;
+    background: var(--studio-filament-seam);
+  }
+
+  /* Terminal / log console typography. */
+  .studio-console {
+    font-family: var(--studio-font-mono);
+    font-size: 12.5px;
+    line-height: 1.65;
+    font-variant-numeric: tabular-nums;
+    background: var(--studio-surface-subtle);
+    color: var(--studio-ink-primary);
+    border: 1px solid var(--studio-hairline);
+    border-radius: var(--studio-radius-sm);
+  }
+
+  /* Plane 3 — faceted porcelain/selenite crystal sheet. Never nest two of these. */
   .studio-crystal {
     background: var(--studio-surface);
     border: 1px solid var(--studio-hairline);
@@ -285,18 +359,18 @@ html {
   /* Plane 2 / Plane 4 — translucent selenite glass. */
   .studio-glass {
     background: var(--studio-glass);
-    backdrop-filter: blur(14px) saturate(1.2);
-    -webkit-backdrop-filter: blur(14px) saturate(1.2);
+    backdrop-filter: blur(14px) saturate(1.18);
+    -webkit-backdrop-filter: blur(14px) saturate(1.18);
   }
 
   .studio-glass-elevated {
     background: var(--studio-glass-elevated);
-    backdrop-filter: blur(22px) saturate(1.25);
-    -webkit-backdrop-filter: blur(22px) saturate(1.25);
+    backdrop-filter: blur(22px) saturate(1.22);
+    -webkit-backdrop-filter: blur(22px) saturate(1.22);
     box-shadow: var(--studio-shadow-float);
   }
 
-  /* Taut gossamer thread along the top rim; brightens when the host is focused. */
+  /* Taut champagne-gold gossamer thread along the top rim; brightens on focus. */
   .studio-filament-top {
     position: relative;
   }
@@ -307,7 +381,7 @@ html {
     inset: 0 12% auto;
     height: 1px;
     background: var(--studio-filament-seam);
-    opacity: 0.7;
+    opacity: 0.72;
     pointer-events: none;
     transition:
       opacity var(--studio-duration-settle) var(--studio-ease-lunar),
@@ -326,11 +400,11 @@ html {
     inset: 0;
     pointer-events: none;
     background-image:
-      repeating-linear-gradient(45deg, var(--studio-lattice-ink) 0 1px, transparent 1px 32px),
-      repeating-linear-gradient(-45deg, var(--studio-lattice-ink) 0 1px, transparent 1px 32px);
-    mask-image: radial-gradient(420px circle at 50% 42%, black 0%, transparent 72%);
-    -webkit-mask-image: radial-gradient(420px circle at 50% 42%, black 0%, transparent 72%);
-    opacity: 0.4;
+      repeating-linear-gradient(45deg, var(--studio-lattice-ink) 0 1px, transparent 1px 36px),
+      repeating-linear-gradient(-45deg, var(--studio-lattice-ink) 0 1px, transparent 1px 36px);
+    mask-image: radial-gradient(480px circle at 50% 42%, black 0%, transparent 74%);
+    -webkit-mask-image: radial-gradient(480px circle at 50% 42%, black 0%, transparent 74%);
+    opacity: 0.36;
   }
 
   .studio-aura {
@@ -353,15 +427,18 @@ html {
     transform: scale(0.985);
   }
 
+  /* Unified text / number / password input. */
   .studio-input {
-    height: 2rem;
+    height: 2.25rem;
     width: 100%;
-    padding: 0 0.625rem;
-    font-size: 12px;
+    padding: 0 0.75rem;
+    font-size: 13px;
+    line-height: 1.4;
     color: var(--studio-ink-primary);
     background: var(--studio-surface);
     border: 1px solid var(--studio-hairline-strong);
     border-radius: var(--studio-radius-sm);
+    box-shadow: var(--studio-shadow-key);
     transition:
       border-color var(--studio-duration-quick) var(--studio-ease-taut),
       box-shadow var(--studio-duration-quick) var(--studio-ease-taut);
@@ -371,15 +448,143 @@ html {
     color: var(--studio-ink-faint);
   }
 
-  .studio-input:focus {
+  /* Unified native select wrapper target (replaces raw OS dropdown chrome). */
+  .studio-select {
+    appearance: none;
+    -webkit-appearance: none;
+    width: 100%;
+    padding-left: 0.75rem;
+    padding-right: 2.125rem;
+    font-size: 13px;
+    line-height: 1.4;
+    color: var(--studio-ink-primary);
+    background: var(--studio-surface);
+    border: 1px solid var(--studio-hairline-strong);
+    border-radius: var(--studio-radius-sm);
+    box-shadow: var(--studio-shadow-key);
+    cursor: pointer;
+    transition:
+      border-color var(--studio-duration-quick) var(--studio-ease-taut),
+      box-shadow var(--studio-duration-quick) var(--studio-ease-taut),
+      background-color var(--studio-duration-quick) var(--studio-ease-taut);
+  }
+
+  .studio-input:focus,
+  .studio-select:focus {
     outline: none;
     border-color: var(--studio-accent-border);
     box-shadow: var(--studio-focus-ring);
   }
 
-  .studio-input:disabled {
+  .studio-input:disabled,
+  .studio-select:disabled {
     opacity: 0.55;
     cursor: not-allowed;
+  }
+
+  .studio-input:hover:not(:disabled):not(:focus),
+  .studio-select:hover:not(:disabled):not(:focus) {
+    border-color: var(--studio-accent-border);
+  }
+
+  .studio-select option,
+  .studio-select optgroup {
+    background: var(--studio-surface);
+    color: var(--studio-ink-primary);
+  }
+
+  /* Unified custom range input (zero raw OS blue slider track or thumb). */
+  .studio-range {
+    appearance: none;
+    -webkit-appearance: none;
+    width: 100%;
+    height: 1.25rem;
+    background: transparent;
+    cursor: pointer;
+    margin: 0;
+  }
+
+  .studio-range:focus-visible {
+    outline: none;
+    box-shadow: none;
+  }
+
+  .studio-range:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+
+  .studio-range::-webkit-slider-runnable-track {
+    height: 4px;
+    border-radius: 9999px;
+    background: linear-gradient(
+      90deg,
+      var(--studio-crest-solid) 0%,
+      var(--studio-selenite) var(--studio-range-pct, 0%),
+      var(--studio-surface-subtle) var(--studio-range-pct, 0%),
+      var(--studio-surface-subtle) 100%
+    );
+    border: 1px solid var(--studio-hairline);
+  }
+
+  .studio-range::-webkit-slider-thumb {
+    -webkit-appearance: none;
+    appearance: none;
+    height: 16px;
+    width: 16px;
+    margin-top: -7px;
+    border-radius: 9999px;
+    background: var(--studio-surface);
+    border: 2px solid var(--studio-crest-solid);
+    box-shadow:
+      0 1px 3px rgba(18, 23, 42, 0.22),
+      0 0 0 2px var(--studio-surface);
+    transition:
+      transform var(--studio-duration-quick) var(--studio-ease-taut),
+      box-shadow var(--studio-duration-quick) var(--studio-ease-taut);
+  }
+
+  .studio-range:focus-visible::-webkit-slider-thumb {
+    box-shadow: var(--studio-focus-ring);
+  }
+
+  .studio-range:hover:not(:disabled)::-webkit-slider-thumb {
+    transform: scale(1.1);
+  }
+
+  .studio-range::-moz-range-track {
+    height: 4px;
+    border-radius: 9999px;
+    background: var(--studio-surface-subtle);
+    border: 1px solid var(--studio-hairline);
+  }
+
+  .studio-range::-moz-range-progress {
+    height: 4px;
+    border-radius: 9999px;
+    background: linear-gradient(90deg, var(--studio-crest-solid), var(--studio-selenite));
+  }
+
+  .studio-range::-moz-range-thumb {
+    height: 14px;
+    width: 14px;
+    border-radius: 9999px;
+    background: var(--studio-surface);
+    border: 2px solid var(--studio-crest-solid);
+    box-shadow:
+      0 1px 3px rgba(18, 23, 42, 0.22),
+      0 0 0 2px var(--studio-surface);
+    transition:
+      transform var(--studio-duration-quick) var(--studio-ease-taut),
+      box-shadow var(--studio-duration-quick) var(--studio-ease-taut);
+  }
+
+  .studio-range:focus-visible::-moz-range-thumb {
+    box-shadow: var(--studio-focus-ring);
+  }
+
+  .studio-range:hover:not(:disabled)::-moz-range-thumb {
+    transform: scale(1.1);
   }
 }
 
@@ -403,7 +608,7 @@ html {
 }
 
 .studio-breathing {
-  animation: studio-lunar-pulse 3.4s ease-in-out infinite;
+  animation: studio-lunar-pulse 3.6s ease-in-out infinite;
 }
 
 .studio-skeleton {
@@ -417,13 +622,13 @@ html {
   background-size: 240px 100%;
   background-repeat: no-repeat;
   border-radius: var(--studio-radius-xs);
-  animation: studio-shimmer 1.4s var(--studio-ease-lunar) infinite;
+  animation: studio-shimmer 1.5s var(--studio-ease-lunar) infinite;
 }
 
 /* Day ↔ night cross-dissolve driven by `document.startViewTransition`. */
 ::view-transition-old(root),
 ::view-transition-new(root) {
-  animation-duration: 320ms;
+  animation-duration: var(--studio-duration-theme-dissolve);
   animation-timing-function: var(--studio-ease-lunar);
 }
 

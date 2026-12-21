@@ -1,4 +1,5 @@
 import type { JSX } from 'react'
+import { joinClassNames } from './ui-helpers.ts'
 
 /** Semantic tone of a {@link LunarDiamondDot}. */
 export type LunarTone = 'ok' | 'warn' | 'danger' | 'idle' | 'accent' | 'pulse'
@@ -37,9 +38,12 @@ export function LunarDiamondDot(props: LunarDiamondDotProps): JSX.Element {
         aria-hidden
         data-tone={props.tone}
         style={{ width: sizePx, height: sizePx }}
-        className={`inline-block shrink-0 rotate-45 rounded-[1px] ${TONE_CLASS[props.tone]}${
-          props.isBreathing ? ' studio-breathing' : ''
-        }${props.className ? ` ${props.className}` : ''}`}
+        className={joinClassNames(
+          'inline-block shrink-0 rotate-45 rounded-[1px]',
+          TONE_CLASS[props.tone],
+          props.isBreathing && 'studio-breathing',
+          props.className,
+        )}
       />
       {props.label !== undefined && <span className="sr-only">{props.label}</span>}
     </>

@@ -1,9 +1,9 @@
 /**
  * Shared motion grammar for Elysia Studio: "taut-thread poise, feather-fall settle".
  *
- * Every spring is critically damped (no rubbery overshoot) so controls respond instantly
- * and come to rest silently. Components must take curves from here instead of inlining
- * their own numbers, and fall back to {@link INSTANT_TRANSITION} under reduced motion.
+ * Every spring is critically damped (no rubbery overshoot) so controls respond with unhurried
+ * aristocratic poise and come to rest silently. Components must take curves from here instead
+ * of inlining their own numbers, and fall back to {@link INSTANT_TRANSITION} under reduced motion.
  */
 
 import type { Transition, Variants } from 'motion/react'
@@ -12,16 +12,24 @@ import { flushSync } from 'react-dom'
 type CubicBezier = [number, number, number, number]
 
 const REDUCED_MOTION_QUERY = '(prefers-reduced-motion: reduce)'
-const FEATHER_SETTLE_SECONDS = 0.26
-const VEIL_EXIT_SECONDS = 0.14
-const LABEL_FADE_SECONDS = 0.14
+const FEATHER_SETTLE_SECONDS = 0.28
+const VEIL_EXIT_SECONDS = 0.15
+const LABEL_FADE_SECONDS = 0.16
 const TAB_PANE_TRAVEL_PX = 6
+const TAB_PANE_EXIT_TRAVEL_PX = -3
+const LIST_ITEM_TRAVEL_PX = 8
+const LIST_ITEM_EXIT_TRAVEL_PX = -4
+const LIST_STAGGER_SECONDS = 0.045
 const MODAL_TRAVEL_PX = 8
-const MODAL_ENTER_SCALE = 0.982
+const MODAL_EXIT_TRAVEL_PX = 4
+const MODAL_ENTER_SCALE = 0.984
 const MODAL_EXIT_SCALE = 0.988
 const MODAL_ENTER_BLUR = 'blur(6px)'
+const MODAL_SETTLED_BLUR = 'blur(0px)'
 const MODAL_EXIT_BLUR = 'blur(4px)'
+const SLIDE_OVER_HIDDEN_OPACITY = 0.6
 const TOAST_TRAVEL_PX = 12
+const TOAST_EXIT_TRAVEL_PX = 24
 
 /** Long silken deceleration used for arrivals (pages, panes, cards). */
 export const EASE_LUNAR_OUT: CubicBezier = [0.22, 1, 0.36, 1]
@@ -33,25 +41,33 @@ export const EASE_VEIL_IN: CubicBezier = [0.32, 0, 0.67, 0]
 /** Frictionless glide for shared-layout indicators (nav veil, tab underline, segment key). */
 export const SPRING_GOSSAMER_GLIDE: Transition = {
   type: 'spring',
-  stiffness: 350,
+  stiffness: 330,
+  damping: 35,
+  mass: 0.85,
+}
+
+/** Tactile spring for switch thumbs and slider detents. */
+export const SPRING_SWITCH_THUMB: Transition = {
+  type: 'spring',
+  stiffness: 460,
   damping: 34,
-  mass: 0.82,
+  mass: 0.65,
 }
 
 /** Wing-unfold spring for width/offset changes (sidebar rail, drawers, banners). */
 export const SPRING_WING_UNFOLD: Transition = {
   type: 'spring',
-  stiffness: 290,
+  stiffness: 275,
   damping: 32,
-  mass: 0.9,
+  mass: 0.92,
 }
 
 /** Veil spring for modal panels materialising out of lunar mist. */
 export const SPRING_VEIL_MODAL: Transition = {
   type: 'spring',
-  stiffness: 400,
+  stiffness: 380,
   damping: 36,
-  mass: 0.78,
+  mass: 0.8,
 }
 
 /** Feather-fall tween for page/pane cross-dissolves and list item arrival. */
@@ -75,7 +91,24 @@ const VEIL_EXIT_TRANSITION: Transition = { duration: VEIL_EXIT_SECONDS, ease: EA
 export const TAB_PANE_VARIANTS: Variants = {
   hidden: { opacity: 0, y: TAB_PANE_TRAVEL_PX },
   visible: { opacity: 1, y: 0, transition: TRANSITION_FEATHER_SETTLE },
-  exit: { opacity: 0, y: -TAB_PANE_TRAVEL_PX / 2, transition: VEIL_EXIT_TRANSITION },
+  exit: { opacity: 0, y: TAB_PANE_EXIT_TRAVEL_PX, transition: VEIL_EXIT_TRANSITION },
+}
+
+/** Container orchestrating gentle sequential entrance for card/row lists. */
+export const STAGGER_LIST_VARIANTS: Variants = {
+  hidden: {},
+  visible: {
+    transition: {
+      staggerChildren: LIST_STAGGER_SECONDS,
+    },
+  },
+}
+
+/** Individual card or row entering within a {@link STAGGER_LIST_VARIANTS} container. */
+export const LIST_ITEM_VARIANTS: Variants = {
+  hidden: { opacity: 0, y: LIST_ITEM_TRAVEL_PX },
+  visible: { opacity: 1, y: 0, transition: TRANSITION_FEATHER_SETTLE },
+  exit: { opacity: 0, y: LIST_ITEM_EXIT_TRAVEL_PX, transition: VEIL_EXIT_TRANSITION },
 }
 
 /** Dimmed backdrop behind modals and slide-overs. */
@@ -87,11 +120,17 @@ export const MODAL_BACKDROP_VARIANTS: Variants = {
 /** Centered modal panel: rises a few pixels out of a soft blur. */
 export const MODAL_PANEL_VARIANTS: Variants = {
   hidden: { opacity: 0, scale: MODAL_ENTER_SCALE, y: MODAL_TRAVEL_PX, filter: MODAL_ENTER_BLUR },
-  visible: { opacity: 1, scale: 1, y: 0, filter: 'blur(0px)', transition: SPRING_VEIL_MODAL },
+  visible: {
+    opacity: 1,
+    scale: 1,
+    y: 0,
+    filter: MODAL_SETTLED_BLUR,
+    transition: SPRING_VEIL_MODAL,
+  },
   exit: {
     opacity: 0,
     scale: MODAL_EXIT_SCALE,
-    y: MODAL_TRAVEL_PX / 2,
+    y: MODAL_EXIT_TRAVEL_PX,
     filter: MODAL_EXIT_BLUR,
     transition: VEIL_EXIT_TRANSITION,
   },
@@ -99,7 +138,7 @@ export const MODAL_PANEL_VARIANTS: Variants = {
 
 /** Right-edge slide-over drawer. */
 export const SLIDE_OVER_VARIANTS: Variants = {
-  hidden: { x: '100%', opacity: 0.6, transition: VEIL_EXIT_TRANSITION },
+  hidden: { x: '100%', opacity: SLIDE_OVER_HIDDEN_OPACITY, transition: VEIL_EXIT_TRANSITION },
   visible: { x: 0, opacity: 1, transition: SPRING_WING_UNFOLD },
 }
 
@@ -107,7 +146,7 @@ export const SLIDE_OVER_VARIANTS: Variants = {
 export const TOAST_VARIANTS: Variants = {
   hidden: { opacity: 0, y: TOAST_TRAVEL_PX, scale: MODAL_ENTER_SCALE },
   visible: { opacity: 1, y: 0, scale: 1, transition: SPRING_VEIL_MODAL },
-  exit: { opacity: 0, x: TOAST_TRAVEL_PX * 2, transition: VEIL_EXIT_TRANSITION },
+  exit: { opacity: 0, x: TOAST_EXIT_TRAVEL_PX, transition: VEIL_EXIT_TRANSITION },
 }
 
 /**
