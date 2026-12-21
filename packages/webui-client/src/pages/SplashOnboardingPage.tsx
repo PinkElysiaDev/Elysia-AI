@@ -65,8 +65,16 @@ const INPUT_ID_MODEL_ID = 'quick-setup-model-id'
 const DISCOVER_ERROR_FALLBACK = '请检查地址与密钥'
 const QUICK_SETUP_ERROR_FALLBACK = '请检查网络与接口地址'
 
+const SPLASH_ROOT_CLASS = 'relative flex-1 w-full flex items-center justify-center px-4 py-10'
+const SPLASH_CARD_CLASS =
+  'studio-crystal relative w-full max-w-xl rounded-[var(--studio-radius-lg)] p-6 sm:p-8'
+const NOTICE_BOX_BASE_CLASS = 'px-3 py-2 rounded-[var(--studio-radius-sm)] text-xs'
+const READ_ONLY_NOTICE_CLASS = `${NOTICE_BOX_BASE_CLASS} bg-[var(--studio-warn-soft)] text-[var(--studio-warn)]`
+const QUICK_SETUP_ERROR_CLASS = `${NOTICE_BOX_BASE_CLASS} bg-[var(--studio-danger-soft)] text-[var(--studio-danger)]`
 const LABEL_CLASS = 'block text-[11px] font-medium text-[var(--studio-ink-secondary)]'
 const FIELD_INPUT_CLASS = 'studio-input studio-mono h-9'
+const API_KEY_TOGGLE_CLASS =
+  'studio-press absolute right-2 inline-flex h-6 w-6 items-center justify-center rounded-[var(--studio-radius-xs)] text-[var(--studio-ink-muted)] hover:text-[var(--studio-ink-primary)] cursor-pointer'
 const PROTOCOL_CARD_BASE_CLASS =
   'studio-press flex flex-col rounded-[var(--studio-radius-md)] border px-3 py-2.5 text-left cursor-pointer disabled:cursor-not-allowed'
 const PROTOCOL_CARD_ACTIVE_CLASS =
@@ -79,6 +87,12 @@ const CHIP_ACTIVE_CLASS =
   'border-[var(--studio-accent-border)] bg-[var(--studio-accent-soft)] text-[var(--studio-accent-ink)]'
 const CHIP_IDLE_CLASS =
   'border-[var(--studio-hairline)] bg-[var(--studio-surface-subtle)] text-[var(--studio-ink-secondary)] hover:border-[var(--studio-accent-border)] hover:text-[var(--studio-ink-primary)]'
+
+const POST_SETUP_INVALIDATION_KEYS = [
+  STUDIO_QUERY_KEYS.agentOnboardingStatus,
+  STUDIO_QUERY_KEYS.llmModels,
+  STUDIO_QUERY_KEYS.pluginsCatalog,
+] as const
 
 /** Props accepted by {@link SplashOnboardingPage}. */
 export interface SplashOnboardingPageProps {
@@ -160,11 +174,7 @@ function WelcomeStage(props: {
     <div className="flex flex-col items-center text-center gap-6 py-4">
       <h1 className="studio-display-title text-2xl sm:text-[26px]">{WELCOME_HEADING}</h1>
 
-      {props.isReadOnly && (
-        <div className="px-3 py-2 rounded-[var(--studio-radius-sm)] bg-[var(--studio-warn-soft)] text-xs text-[var(--studio-warn)]">
-          {READ_ONLY_NOTICE}
-        </div>
-      )}
+      {props.isReadOnly && <div className={READ_ONLY_NOTICE_CLASS}>{READ_ONLY_NOTICE}</div>}
 
       <div className="flex flex-col items-center gap-3 w-full max-w-xs pt-1">
         <StudioButton
@@ -294,7 +304,7 @@ function ApiKeyField(props: {
           type="button"
           aria-label={isApiKeyVisible ? HIDE_API_KEY_ARIA_LABEL : SHOW_API_KEY_ARIA_LABEL}
           onClick={() => setIsApiKeyVisible((isVisible) => !isVisible)}
-          className="studio-press absolute right-2 inline-flex h-6 w-6 items-center justify-center rounded-[var(--studio-radius-xs)] text-[var(--studio-ink-muted)] hover:text-[var(--studio-ink-primary)] cursor-pointer"
+          className={API_KEY_TOGGLE_CLASS}
         >
           {isApiKeyVisible ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
         </button>
@@ -425,9 +435,9 @@ function useQuickConnectForm(params: {
         buildQuickSetupPayload({ protocol, baseUrl, apiKey, modelId, discoveredModels }),
       ),
     onSuccess: (result) => {
-      void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.agentOnboardingStatus })
-      void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.llmModels })
-      void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.pluginsCatalog })
+      for (const queryKey of POST_SETUP_INVALIDATION_KEYS) {
+        void queryClient.invalidateQueries({ queryKey })
+      }
       params.onCompleteToChat(result.defaultModel)
     },
   })
@@ -525,10 +535,7 @@ function QuickConnectFormStage(props: {
       />
 
       {form.quickSetupMutation.isError && (
-        <p
-          role="alert"
-          className="px-3 py-2 rounded-[var(--studio-radius-sm)] bg-[var(--studio-danger-soft)] text-xs text-[var(--studio-danger)]"
-        >
+        <p role="alert" className={QUICK_SETUP_ERROR_CLASS}>
           {QUICK_SETUP_ERROR_PREFIX}
           {resolveErrorMessage(form.quickSetupMutation.error, QUICK_SETUP_ERROR_FALLBACK)}
         </p>
@@ -574,16 +581,13 @@ export function SplashOnboardingPage(props: SplashOnboardingPageProps): JSX.Elem
   const [stage, setStage] = useState<OnboardingStage>(OnboardingStage.WELCOME)
 
   return (
-    <div
-      data-testid="splash-onboarding-page"
-      className="relative min-h-full w-full flex items-center justify-center px-4 py-10 overflow-y-auto"
-    >
+    <div data-testid="splash-onboarding-page" className={SPLASH_ROOT_CLASS}>
       <motion.div
         layout
         transition={SPRING_WING_UNFOLD}
         data-testid="llm-onboarding-banner"
         data-active={stage === OnboardingStage.CONNECT}
-        className="studio-crystal relative w-full max-w-xl rounded-[var(--studio-radius-lg)] p-6 sm:p-8"
+        className={SPLASH_CARD_CLASS}
       >
         <AnimatePresence mode="wait" initial={false}>
           <motion.div
