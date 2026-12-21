@@ -32,6 +32,7 @@ const SHORT_DATE_FORMATTER = new Intl.DateTimeFormat(DEFAULT_LOCALE, {
 
 const RAIL_ASIDE_BASE_CLASS =
   'shrink-0 overflow-hidden bg-[var(--studio-chrome)] flex flex-col min-h-0'
+const RAIL_ASIDE_OPEN_CLASS = `${RAIL_ASIDE_BASE_CLASS} studio-hairline-r`
 const RAIL_NOTICE_BASE_CLASS = 'p-4 text-xs leading-relaxed'
 const SESSION_ROW_BASE_CLASS =
   'studio-press studio-hairline-b w-full px-3.5 py-2.5 text-left text-xs cursor-pointer'
@@ -42,6 +43,7 @@ const SESSION_ROW_IDLE_CLASS =
 const PLATFORM_LABELS: Readonly<Record<string, string>> = {
   webui: '控制台',
   onebot: 'QQ',
+  qq: 'QQ 官方',
   telegram: 'Telegram',
   discord: 'Discord',
   lark: '飞书',
@@ -170,7 +172,7 @@ export function AgentSessionRail(props: AgentSessionRailProps): JSX.Element {
       transition={transition}
       aria-hidden={!props.isOpen}
       inert={!props.isOpen}
-      className={`${RAIL_ASIDE_BASE_CLASS} ${props.isOpen ? 'studio-hairline-r' : ''}`}
+      className={props.isOpen ? RAIL_ASIDE_OPEN_CLASS : RAIL_ASIDE_BASE_CLASS}
     >
       <div style={{ width: SESSION_RAIL_WIDTH_PX }} className="h-full flex flex-col min-h-0">
         {props.isOpen && (

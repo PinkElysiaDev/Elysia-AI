@@ -17,6 +17,7 @@ export type PluginScopePresetMode =
 /** Known chat platform identifiers offered as quick checkbox filters. */
 export const KNOWN_SCOPE_PLATFORMS: readonly string[] = [
   'onebot',
+  'qq',
   'telegram',
   'discord',
   'lark',
@@ -47,6 +48,14 @@ export interface ScopePresetDraft {
 const FILTER_FIELD_GUILD_ID = 'guildId'
 const FILTER_FIELD_PLATFORM = 'platform'
 
+const FILTER_OP = {
+  IN: 'in',
+  NIN: 'nin',
+  IS_NULL: 'is_null',
+  NOT_NULL: 'not_null',
+  AND: 'and',
+} as const
+
 type GuildListPresetMode =
   | typeof PluginScopePresetMode.GUILD_ALLOWLIST
   | typeof PluginScopePresetMode.GUILD_BLOCKLIST
@@ -56,6 +65,12 @@ const SCOPE_LABELS = {
   groupOnly: '仅群聊生效',
   directOnly: '仅私聊生效',
   custom: '自定义过滤条件',
+  allowlistPrefix: '仅限 ',
+  allowlistSuffix: ' 个指定群聊',
+  blocklistPrefix: '已排除 ',
+  blocklistSuffix: ' 个群聊',
+  channelRuleSeparator: ' · ',
+  channelRuleSuffix: ' 条单群特例',
 } as const
 
 function normalizeUniqueStrings(values: readonly string[] | undefined): readonly string[] {
@@ -82,17 +97,34 @@ function extractNonEmptyStringList(values: readonly (string | number)[]): readon
   return nonEmptyStrings
 }
 
-function isGuildIdNullPredicate(node: FilterAst, targetOp: 'is_null' | 'not_null'): boolean {
+function isGuildIdNullPredicate(
+  node: FilterAst,
+  targetOp: typeof FILTER_OP.IS_NULL | typeof FILTER_OP.NOT_NULL,
+): boolean {
   return node.op === targetOp && node.field === FILTER_FIELD_GUILD_ID
 }
 
 function extractStringInClause(
   node: FilterAst,
-  targetOp: 'in' | 'nin',
+  targetOp: typeof FILTER_OP.IN | typeof FILTER_OP.NIN,
   targetField: typeof FILTER_FIELD_GUILD_ID | typeof FILTER_FIELD_PLATFORM,
 ): readonly string[] | null {
   if (node.op !== targetOp || node.field !== targetField) return null
   return extractNonEmptyStringList(node.values)
+}
+
+function extractGuildListClause(
+  node: FilterAst,
+): { readonly mode: GuildListPresetMode; readonly guildIds: readonly string[] } | null {
+  const allowGuilds = extractStringInClause(node, FILTER_OP.IN, FILTER_FIELD_GUILD_ID)
+  if (allowGuilds !== null) {
+    return { mode: PluginScopePresetMode.GUILD_ALLOWLIST, guildIds: allowGuilds }
+  }
+  const blockGuilds = extractStringInClause(node, FILTER_OP.NIN, FILTER_FIELD_GUILD_ID)
+  if (blockGuilds !== null) {
+    return { mode: PluginScopePresetMode.GUILD_BLOCKLIST, guildIds: blockGuilds }
+  }
+  return null
 }
 
 function createDecodedPreset(
@@ -115,23 +147,15 @@ function decodeCompoundAndFilter(children: readonly FilterAst[]): DecodedScopePr
   let hasGuildNotNull = false
 
   for (const child of children) {
-    const allowGuilds = extractStringInClause(child, 'in', FILTER_FIELD_GUILD_ID)
-    if (allowGuilds !== null) {
+    const guildClause = extractGuildListClause(child)
+    if (guildClause !== null) {
       if (guildMode !== null) return null
-      guildMode = PluginScopePresetMode.GUILD_ALLOWLIST
-      guildIds = allowGuilds
+      guildMode = guildClause.mode
+      guildIds = guildClause.guildIds
       continue
     }
 
-    const blockGuilds = extractStringInClause(child, 'nin', FILTER_FIELD_GUILD_ID)
-    if (blockGuilds !== null) {
-      if (guildMode !== null) return null
-      guildMode = PluginScopePresetMode.GUILD_BLOCKLIST
-      guildIds = blockGuilds
-      continue
-    }
-
-    const allowPlatforms = extractStringInClause(child, 'in', FILTER_FIELD_PLATFORM)
+    const allowPlatforms = extractStringInClause(child, FILTER_OP.IN, FILTER_FIELD_PLATFORM)
     if (allowPlatforms !== null) {
       if (hasPlatformClause) return null
       hasPlatformClause = true
@@ -139,7 +163,7 @@ function decodeCompoundAndFilter(children: readonly FilterAst[]): DecodedScopePr
       continue
     }
 
-    if (isGuildIdNullPredicate(child, 'not_null')) {
+    if (isGuildIdNullPredicate(child, FILTER_OP.NOT_NULL)) {
       if (hasGuildNotNull) return null
       hasGuildNotNull = true
       continue
@@ -148,8 +172,12 @@ function decodeCompoundAndFilter(children: readonly FilterAst[]): DecodedScopePr
     return null
   }
 
-  if (guildMode === null) return null
-  if (hasGuildNotNull && guildMode !== PluginScopePresetMode.GUILD_BLOCKLIST) return null
+  if (
+    guildMode === null ||
+    (hasGuildNotNull && guildMode !== PluginScopePresetMode.GUILD_BLOCKLIST)
+  ) {
+    return null
+  }
 
   return createDecodedPreset(guildMode, guildIds, platforms, hasGuildNotNull, null)
 }
@@ -165,24 +193,19 @@ export function decompileFilterToPreset(filter: FilterAst | null | undefined): D
   if (!filter) {
     return createDecodedPreset(PluginScopePresetMode.ALL, [], [], false, null)
   }
-  if (isGuildIdNullPredicate(filter, 'not_null')) {
+  if (isGuildIdNullPredicate(filter, FILTER_OP.NOT_NULL)) {
     return createDecodedPreset(PluginScopePresetMode.GROUP_ONLY, [], [], true, null)
   }
-  if (isGuildIdNullPredicate(filter, 'is_null')) {
+  if (isGuildIdNullPredicate(filter, FILTER_OP.IS_NULL)) {
     return createDecodedPreset(PluginScopePresetMode.DIRECT_ONLY, [], [], false, null)
   }
 
-  const allowGuilds = extractStringInClause(filter, 'in', FILTER_FIELD_GUILD_ID)
-  if (allowGuilds !== null) {
-    return createDecodedPreset(PluginScopePresetMode.GUILD_ALLOWLIST, allowGuilds, [], false, null)
+  const guildClause = extractGuildListClause(filter)
+  if (guildClause !== null) {
+    return createDecodedPreset(guildClause.mode, guildClause.guildIds, [], false, null)
   }
 
-  const blockGuilds = extractStringInClause(filter, 'nin', FILTER_FIELD_GUILD_ID)
-  if (blockGuilds !== null) {
-    return createDecodedPreset(PluginScopePresetMode.GUILD_BLOCKLIST, blockGuilds, [], false, null)
-  }
-
-  if (filter.op === 'and') {
+  if (filter.op === FILTER_OP.AND) {
     const decoded = decodeCompoundAndFilter(filter.children)
     if (decoded !== null) return decoded
   }
@@ -199,22 +222,23 @@ function buildListClauseCollection(
   const clauses: FilterAst[] = []
 
   if (platforms.length > 0) {
-    clauses.push({ op: 'in', field: FILTER_FIELD_PLATFORM, values: platforms })
+    clauses.push({ op: FILTER_OP.IN, field: FILTER_FIELD_PLATFORM, values: platforms })
   }
   if (mode === PluginScopePresetMode.GUILD_BLOCKLIST && preset.isGroupOnly) {
-    clauses.push({ op: 'not_null', field: FILTER_FIELD_GUILD_ID })
+    clauses.push({ op: FILTER_OP.NOT_NULL, field: FILTER_FIELD_GUILD_ID })
   }
   if (guildIds.length > 0) {
     clauses.push({
-      op: mode === PluginScopePresetMode.GUILD_ALLOWLIST ? 'in' : 'nin',
+      op: mode === PluginScopePresetMode.GUILD_ALLOWLIST ? FILTER_OP.IN : FILTER_OP.NIN,
       field: FILTER_FIELD_GUILD_ID,
       values: guildIds,
     })
   }
 
-  if (clauses.length === 0) return null
-  if (clauses.length === 1) return clauses[0] ?? null
-  return { op: 'and', children: clauses }
+  const [firstClause] = clauses
+  if (firstClause === undefined) return null
+  if (clauses.length === 1) return firstClause
+  return { op: FILTER_OP.AND, children: clauses }
 }
 
 /**
@@ -229,9 +253,9 @@ export function compilePresetToFilter(preset: ScopePresetDraft): FilterAst | nul
     case PluginScopePresetMode.ALL:
       return null
     case PluginScopePresetMode.GROUP_ONLY:
-      return { op: 'not_null', field: FILTER_FIELD_GUILD_ID }
+      return { op: FILTER_OP.NOT_NULL, field: FILTER_FIELD_GUILD_ID }
     case PluginScopePresetMode.DIRECT_ONLY:
-      return { op: 'is_null', field: FILTER_FIELD_GUILD_ID }
+      return { op: FILTER_OP.IS_NULL, field: FILTER_FIELD_GUILD_ID }
     case PluginScopePresetMode.GUILD_ALLOWLIST:
     case PluginScopePresetMode.GUILD_BLOCKLIST:
       return buildListClauseCollection(preset.mode, preset)
@@ -285,15 +309,17 @@ export function summarizePluginScope(
       baseLabel = SCOPE_LABELS.directOnly
       break
     case PluginScopePresetMode.GUILD_ALLOWLIST:
-      baseLabel = `仅限 ${decoded.guildIds.length} 个指定群聊`
+      baseLabel = `${SCOPE_LABELS.allowlistPrefix}${decoded.guildIds.length}${SCOPE_LABELS.allowlistSuffix}`
       break
     case PluginScopePresetMode.GUILD_BLOCKLIST:
-      baseLabel = `已排除 ${decoded.guildIds.length} 个群聊`
+      baseLabel = `${SCOPE_LABELS.blocklistPrefix}${decoded.guildIds.length}${SCOPE_LABELS.blocklistSuffix}`
       break
     case PluginScopePresetMode.CUSTOM:
       baseLabel = SCOPE_LABELS.custom
       break
   }
 
-  return channelRuleCount > 0 ? `${baseLabel} · ${channelRuleCount} 条单群特例` : baseLabel
+  return channelRuleCount > 0
+    ? `${baseLabel}${SCOPE_LABELS.channelRuleSeparator}${channelRuleCount}${SCOPE_LABELS.channelRuleSuffix}`
+    : baseLabel
 }
