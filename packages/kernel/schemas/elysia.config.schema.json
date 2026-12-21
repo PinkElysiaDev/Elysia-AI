@@ -20,25 +20,34 @@
       "properties": {
         "level": {
           "default": "info",
+          "title": "日志级别",
           "reloadTier": "L0",
           "type": "string",
           "enum": ["trace", "debug", "info", "warn", "error", "fatal"]
         },
         "ringBufferSize": {
           "default": 1000,
+          "title": "内存环形缓冲条数",
           "reloadTier": "L2",
           "type": "integer",
           "minimum": 100,
           "maximum": 20000
         },
         "file": {
+          "title": "日志文件输出",
           "default": {},
           "type": "object",
           "properties": {
-            "enabled": { "default": true, "reloadTier": "L1", "type": "boolean" },
-            "dir": { "reloadTier": "L1", "type": "string", "minLength": 1 },
+            "enabled": {
+              "default": true,
+              "title": "启用文件日志",
+              "reloadTier": "L1",
+              "type": "boolean"
+            },
+            "dir": { "title": "日志目录", "reloadTier": "L1", "type": "string", "minLength": 1 },
             "maxFileSizeMb": {
               "default": 50,
+              "title": "单文件大小上限 (MB)",
               "reloadTier": "L1",
               "type": "integer",
               "minimum": 1,
@@ -46,6 +55,7 @@
             },
             "maxDays": {
               "default": 14,
+              "title": "保留天数",
               "reloadTier": "L1",
               "type": "integer",
               "minimum": 1,
@@ -64,6 +74,7 @@
       "properties": {
         "drainTimeoutMs": {
           "default": 8000,
+          "title": "排空等待超时 (ms)",
           "reloadTier": "L0",
           "type": "integer",
           "minimum": 0,
@@ -71,6 +82,7 @@
         },
         "hardTimeoutMs": {
           "default": 15000,
+          "title": "强制退出超时 (ms)",
           "reloadTier": "L0",
           "type": "integer",
           "minimum": 1000,
@@ -83,15 +95,27 @@
     "otel": {
       "type": "object",
       "properties": {
-        "enabled": { "default": false, "reloadTier": "L1", "type": "boolean" },
+        "enabled": {
+          "default": false,
+          "title": "启用 OpenTelemetry",
+          "reloadTier": "L1",
+          "type": "boolean"
+        },
         "serviceName": {
           "default": "elysia-ai",
+          "title": "服务名称",
           "reloadTier": "L1",
           "type": "string",
           "minLength": 1
         },
-        "otlpEndpoint": { "reloadTier": "L1", "type": "string", "format": "uri" },
+        "otlpEndpoint": {
+          "title": "OTLP 上报端点",
+          "reloadTier": "L1",
+          "type": "string",
+          "format": "uri"
+        },
         "headers": {
+          "title": "上报请求头",
           "reloadTier": "L1",
           "type": "object",
           "propertyNames": { "type": "string", "minLength": 1 },
@@ -239,9 +263,15 @@
           "default": {},
           "type": "object",
           "properties": {
-            "enabled": { "default": true, "reloadTier": "L0", "type": "boolean" },
+            "enabled": {
+              "default": true,
+              "title": "启用拼写纠错建议",
+              "reloadTier": "L0",
+              "type": "boolean"
+            },
             "maxDistance": {
               "default": 2,
+              "title": "最大编辑距离",
               "reloadTier": "L0",
               "type": "integer",
               "minimum": 1,
@@ -274,10 +304,16 @@
           "items": {
             "type": "object",
             "properties": {
-              "id": { "type": "string", "minLength": 1 },
-              "label": { "type": "string", "minLength": 1 },
-              "rank": { "type": "integer", "minimum": 0, "maximum": 9007199254740991 },
+              "id": { "type": "string", "minLength": 1, "title": "等级标识" },
+              "label": { "type": "string", "minLength": 1, "title": "显示名称" },
+              "rank": {
+                "type": "integer",
+                "minimum": 0,
+                "maximum": 9007199254740991,
+                "title": "权限权重"
+              },
               "tierAlias": {
+                "title": "对应内置角色",
                 "type": "string",
                 "enum": ["guest", "member", "moderator", "admin", "owner"]
               }
@@ -296,19 +332,27 @@
           "properties": {
             "mode": {
               "default": "shared",
+              "title": "默认路由模式",
               "reloadTier": "L0",
               "type": "string",
               "enum": ["shared", "mention-only", "primary-bot", "exclusive-auto"]
             },
             "fallback": {
               "default": "claim",
+              "title": "无主机器人时策略",
               "reloadTier": "L0",
               "type": "string",
               "enum": ["claim", "silent"]
             },
-            "allowMentionOverride": { "default": true, "reloadTier": "L0", "type": "boolean" },
+            "allowMentionOverride": {
+              "default": true,
+              "title": "允许 @提及 临时接管",
+              "reloadTier": "L0",
+              "type": "boolean"
+            },
             "failoverGraceMs": {
               "default": 30000,
+              "title": "故障接管等待时间 (ms)",
               "reloadTier": "L0",
               "type": "integer",
               "minimum": 0,
@@ -326,9 +370,15 @@
           "default": {},
           "type": "object",
           "properties": {
-            "allowRegex": { "default": true, "reloadTier": "L0", "type": "boolean" },
+            "allowRegex": {
+              "default": true,
+              "title": "允许正则匹配",
+              "reloadTier": "L0",
+              "type": "boolean"
+            },
             "maxDepth": {
               "default": 16,
+              "title": "最大嵌套深度",
               "reloadTier": "L0",
               "type": "integer",
               "minimum": 4,
@@ -336,6 +386,7 @@
             },
             "maxNodes": {
               "default": 1024,
+              "title": "最大节点数",
               "reloadTier": "L0",
               "type": "integer",
               "minimum": 64,
@@ -343,6 +394,7 @@
             },
             "maxSetSize": {
               "default": 50000,
+              "title": "集合元素上限",
               "reloadTier": "L0",
               "type": "integer",
               "minimum": 1,
@@ -350,6 +402,7 @@
             },
             "maxRegexInputLength": {
               "default": 4096,
+              "title": "正则输入最大长度",
               "reloadTier": "L0",
               "type": "integer",
               "minimum": 256,
@@ -366,9 +419,15 @@
           "default": {},
           "type": "object",
           "properties": {
-            "redactSecrets": { "default": true, "reloadTier": "L0", "type": "boolean" },
+            "redactSecrets": {
+              "default": true,
+              "title": "自动脱敏密钥",
+              "reloadTier": "L0",
+              "type": "boolean"
+            },
             "blockedKeywords": {
               "default": [],
+              "title": "敏感词列表",
               "reloadTier": "L0",
               "maxItems": 256,
               "type": "array",
@@ -376,6 +435,7 @@
             },
             "blockedPatterns": {
               "default": [],
+              "title": "敏感词正则规则",
               "reloadTier": "L0",
               "maxItems": 256,
               "type": "array",
@@ -383,12 +443,14 @@
             },
             "moderationAction": {
               "default": "redact",
+              "title": "命中处理方式",
               "reloadTier": "L0",
               "type": "string",
               "enum": ["redact", "block"]
             },
             "replacementText": {
               "default": "[已过滤]",
+              "title": "脱敏替换文本",
               "reloadTier": "L0",
               "type": "string",
               "maxLength": 512
@@ -405,9 +467,15 @@
           "default": {},
           "type": "object",
           "properties": {
-            "autoProvisionUser": { "default": true, "reloadTier": "L0", "type": "boolean" },
+            "autoProvisionUser": {
+              "default": true,
+              "title": "自动创建统一用户档案",
+              "reloadTier": "L0",
+              "type": "boolean"
+            },
             "cacheMaxSize": {
               "default": 10000,
+              "title": "身份缓存容量",
               "reloadTier": "L2",
               "type": "integer",
               "minimum": 256,
@@ -415,6 +483,7 @@
             },
             "cacheTtlMs": {
               "default": 60000,
+              "title": "身份缓存有效期 (ms)",
               "reloadTier": "L2",
               "type": "integer",
               "minimum": 5000,
@@ -422,6 +491,7 @@
             },
             "bindCodeTtlMs": {
               "default": 300000,
+              "title": "跨平台绑定码有效期 (ms)",
               "reloadTier": "L2",
               "type": "integer",
               "minimum": 30000,
@@ -440,6 +510,7 @@
           "properties": {
             "tickIntervalMs": {
               "default": 1000,
+              "title": "调度巡检间隔 (ms)",
               "reloadTier": "L2",
               "type": "integer",
               "minimum": 500,
@@ -447,18 +518,21 @@
             },
             "defaultTimezone": {
               "default": "Asia/Shanghai",
+              "title": "默认时区",
               "reloadTier": "L0",
               "type": "string",
               "minLength": 1
             },
             "defaultMisfirePolicy": {
               "default": "catch-up-once",
+              "title": "漏触发补偿策略",
               "reloadTier": "L0",
               "type": "string",
               "enum": ["skip", "catch-up-once"]
             },
             "maxRetries": {
               "default": 3,
+              "title": "最大重试次数",
               "reloadTier": "L0",
               "type": "integer",
               "minimum": 0,
@@ -466,6 +540,7 @@
             },
             "jobTimeoutMs": {
               "default": 60000,
+              "title": "单次任务超时 (ms)",
               "reloadTier": "L0",
               "type": "integer",
               "minimum": 1000,
@@ -473,6 +548,7 @@
             },
             "maxRemindersPerUser": {
               "default": 20,
+              "title": "单用户提醒数量上限",
               "reloadTier": "L0",
               "type": "integer",
               "minimum": 1,
@@ -480,6 +556,7 @@
             },
             "leaseTimeoutMs": {
               "default": 300000,
+              "title": "任务租约超时 (ms)",
               "reloadTier": "L2",
               "type": "integer",
               "minimum": 5000,
@@ -487,6 +564,7 @@
             },
             "batchSize": {
               "default": 20,
+              "title": "单批拉取任务数",
               "reloadTier": "L2",
               "type": "integer",
               "minimum": 1,
@@ -505,25 +583,34 @@
           "properties": {
             "level": {
               "default": "info",
+              "title": "日志级别",
               "reloadTier": "L0",
               "type": "string",
               "enum": ["trace", "debug", "info", "warn", "error", "fatal"]
             },
             "ringBufferSize": {
               "default": 1000,
+              "title": "内存环形缓冲条数",
               "reloadTier": "L2",
               "type": "integer",
               "minimum": 100,
               "maximum": 20000
             },
             "file": {
+              "title": "日志文件输出",
               "default": {},
               "type": "object",
               "properties": {
-                "enabled": { "default": true, "reloadTier": "L1", "type": "boolean" },
-                "dir": { "reloadTier": "L1", "type": "string", "minLength": 1 },
+                "enabled": {
+                  "default": true,
+                  "title": "启用文件日志",
+                  "reloadTier": "L1",
+                  "type": "boolean"
+                },
+                "dir": { "title": "日志目录", "reloadTier": "L1", "type": "string", "minLength": 1 },
                 "maxFileSizeMb": {
                   "default": 50,
+                  "title": "单文件大小上限 (MB)",
                   "reloadTier": "L1",
                   "type": "integer",
                   "minimum": 1,
@@ -531,6 +618,7 @@
                 },
                 "maxDays": {
                   "default": 14,
+                  "title": "保留天数",
                   "reloadTier": "L1",
                   "type": "integer",
                   "minimum": 1,
@@ -551,15 +639,27 @@
           "default": {},
           "type": "object",
           "properties": {
-            "enabled": { "default": false, "reloadTier": "L1", "type": "boolean" },
+            "enabled": {
+              "default": false,
+              "title": "启用 OpenTelemetry",
+              "reloadTier": "L1",
+              "type": "boolean"
+            },
             "serviceName": {
               "default": "elysia-ai",
+              "title": "服务名称",
               "reloadTier": "L1",
               "type": "string",
               "minLength": 1
             },
-            "otlpEndpoint": { "reloadTier": "L1", "type": "string", "format": "uri" },
+            "otlpEndpoint": {
+              "title": "OTLP 上报端点",
+              "reloadTier": "L1",
+              "type": "string",
+              "format": "uri"
+            },
             "headers": {
+              "title": "上报请求头",
               "reloadTier": "L1",
               "type": "object",
               "propertyNames": { "type": "string", "minLength": 1 },
@@ -578,6 +678,7 @@
           "properties": {
             "drainTimeoutMs": {
               "default": 8000,
+              "title": "排空等待超时 (ms)",
               "reloadTier": "L0",
               "type": "integer",
               "minimum": 0,
@@ -585,6 +686,7 @@
             },
             "hardTimeoutMs": {
               "default": 15000,
+              "title": "强制退出超时 (ms)",
               "reloadTier": "L0",
               "type": "integer",
               "minimum": 1000,
@@ -1100,9 +1202,10 @@
           "default": {},
           "type": "object",
           "properties": {
-            "enabled": { "default": true, "reloadTier": "L0", "type": "boolean" },
+            "enabled": { "default": true, "title": "启用微压缩", "reloadTier": "L0", "type": "boolean" },
             "keepRecentToolResults": {
               "default": 4,
+              "title": "保留最近工具结果数",
               "reloadTier": "L0",
               "type": "integer",
               "minimum": 1,
@@ -1110,6 +1213,7 @@
             },
             "inlineCharLimit": {
               "default": 2048,
+              "title": "内联字符上限",
               "reloadTier": "L0",
               "type": "integer",
               "minimum": 256,
@@ -1128,6 +1232,7 @@
           "properties": {
             "autoCompactRatio": {
               "default": 0.75,
+              "title": "自动压缩阈值比例",
               "reloadTier": "L0",
               "type": "number",
               "minimum": 0.4,
@@ -1135,14 +1240,21 @@
             },
             "keepTailTurns": {
               "default": 4,
+              "title": "保留末尾对话轮数",
               "reloadTier": "L0",
               "type": "integer",
               "minimum": 0,
               "maximum": 20
             },
-            "summaryModelId": { "reloadTier": "L0", "type": "string", "minLength": 1 },
+            "summaryModelId": {
+              "title": "摘要专用模型",
+              "reloadTier": "L0",
+              "type": "string",
+              "minLength": 1
+            },
             "maxReactiveCompactsPerTurn": {
               "default": 2,
+              "title": "单轮被动压缩上限",
               "reloadTier": "L2",
               "type": "integer",
               "minimum": 0,
@@ -1150,6 +1262,7 @@
             },
             "reactiveCompactMinReclaimRatio": {
               "default": 0.15,
+              "title": "被动压缩最小回收比例",
               "reloadTier": "L2",
               "type": "number",
               "minimum": 0.05,
@@ -1168,6 +1281,7 @@
           "properties": {
             "defaultToolTimeoutMs": {
               "default": 30000,
+              "title": "工具默认超时 (ms)",
               "reloadTier": "L0",
               "type": "integer",
               "minimum": 50,
@@ -1175,6 +1289,7 @@
             },
             "maxParallelToolsPerStep": {
               "default": 6,
+              "title": "单步最大并行工具数",
               "reloadTier": "L0",
               "type": "integer",
               "minimum": 1,
@@ -1182,6 +1297,7 @@
             },
             "eagerToolSoftLimit": {
               "default": 15,
+              "title": "常驻工具数量上限",
               "reloadTier": "L2",
               "type": "integer",
               "minimum": 1,
@@ -1189,6 +1305,7 @@
             },
             "approvalTimeoutMs": {
               "default": 300000,
+              "title": "人工审批超时 (ms)",
               "reloadTier": "L2",
               "type": "integer",
               "minimum": 1000,
@@ -1196,6 +1313,7 @@
             },
             "approvalSweepIntervalMs": {
               "default": 5000,
+              "title": "过期审批清理间隔 (ms)",
               "reloadTier": "L2",
               "type": "integer",
               "minimum": 1000,
@@ -1203,24 +1321,43 @@
             },
             "autoApproveLowRiskReadOnly": {
               "default": true,
+              "title": "自动放行低风险只读工具",
               "reloadTier": "L2",
               "type": "boolean"
             },
-            "allowSelfApproval": { "default": true, "reloadTier": "L0", "type": "boolean" },
+            "allowSelfApproval": {
+              "default": true,
+              "title": "允许触发者自行审批",
+              "reloadTier": "L0",
+              "type": "boolean"
+            },
             "sandbox": {
+              "title": "操作系统沙箱",
               "default": {},
               "type": "object",
               "properties": {
                 "mode": {
                   "default": "off",
+                  "title": "沙箱隔离模式",
                   "reloadTier": "L2",
                   "type": "string",
                   "enum": ["off", "read-only", "workspace-write"]
                 },
-                "workspaceRoot": { "reloadTier": "L2", "type": "string", "minLength": 1 },
-                "allowNetwork": { "default": false, "reloadTier": "L2", "type": "boolean" },
+                "workspaceRoot": {
+                  "title": "沙箱工作目录",
+                  "reloadTier": "L2",
+                  "type": "string",
+                  "minLength": 1
+                },
+                "allowNetwork": {
+                  "default": false,
+                  "title": "允许访问网络",
+                  "reloadTier": "L2",
+                  "type": "boolean"
+                },
                 "allowEscalationApproval": {
                   "default": true,
+                  "title": "越权时允许请求人工审批",
                   "reloadTier": "L2",
                   "type": "boolean"
                 },
@@ -1237,16 +1374,23 @@
                     "data/secrets.json",
                     "data/webui-auth.json"
                   ],
+                  "title": "禁止访问路径",
                   "reloadTier": "L2",
                   "type": "array",
                   "items": { "type": "string" }
                 },
                 "envAllowlist": {
+                  "title": "允许透传的环境变量",
                   "reloadTier": "L2",
                   "type": "array",
                   "items": { "type": "string", "minLength": 1 }
                 },
-                "strictKernelIsolation": { "default": false, "reloadTier": "L2", "type": "boolean" }
+                "strictKernelIsolation": {
+                  "default": false,
+                  "title": "严格内核级隔离",
+                  "reloadTier": "L2",
+                  "type": "boolean"
+                }
               },
               "additionalProperties": false,
               "reloadTier": "L2"
@@ -1263,18 +1407,25 @@
           "properties": {
             "roots": {
               "default": ["skills", ".elysia/skills", ".agents/skills"],
+              "title": "技能扫描目录",
               "reloadTier": "L2",
               "type": "array",
               "items": { "type": "string", "minLength": 1 }
             },
             "indexTokenBudget": {
               "default": 800,
+              "title": "技能索引 Token 预算",
               "reloadTier": "L2",
               "type": "integer",
               "minimum": 200,
               "maximum": 4000
             },
-            "enforceSkillGate428": { "default": true, "reloadTier": "L2", "type": "boolean" }
+            "enforceSkillGate428": {
+              "default": true,
+              "title": "强制启用 428 技能门禁",
+              "reloadTier": "L2",
+              "type": "boolean"
+            }
           },
           "additionalProperties": false,
           "reloadTier": "L2"
@@ -1285,15 +1436,17 @@
           "default": {},
           "type": "object",
           "properties": {
-            "enabled": { "default": true, "reloadTier": "L2", "type": "boolean" },
+            "enabled": { "default": true, "title": "启用子代理", "reloadTier": "L2", "type": "boolean" },
             "profileRoots": {
               "default": [".elysia/agents", ".agents/agents"],
+              "title": "子代理配置目录",
               "reloadTier": "L2",
               "type": "array",
               "items": { "type": "string", "minLength": 1 }
             },
             "maxConcurrent": {
               "default": 8,
+              "title": "最大并发子代理数",
               "reloadTier": "L2",
               "type": "integer",
               "minimum": 1,
@@ -1301,6 +1454,7 @@
             },
             "maxDepth": {
               "default": 1,
+              "title": "最大嵌套深度",
               "reloadTier": "L2",
               "type": "integer",
               "minimum": 0,
@@ -1308,6 +1462,7 @@
             },
             "defaultMaxSteps": {
               "default": 12,
+              "title": "默认最大步数",
               "reloadTier": "L2",
               "type": "integer",
               "minimum": 1,
@@ -1324,12 +1479,7 @@
       "uiGroups": [
         { "id": "model", "title": "默认模型与请求参数", "description": "指定默认推理模型、温度与网络超时", "order": 1 },
         { "id": "loop", "title": "推理循环与并发控制", "description": "控制单轮步数上限与并发队列", "order": 2 },
-        {
-          "id": "security",
-          "title": "工具安全与 OS 沙箱",
-          "description": "工具审批超时、低风险放行与沙箱模式",
-          "order": 3
-        },
+        { "id": "security", "title": "工具安全与 OS 沙箱", "order": 3 },
         {
           "id": "context",
           "title": "上下文压缩与溢写",
@@ -1407,16 +1557,33 @@
           "default": {},
           "type": "object",
           "properties": {
-            "directAutoReply": { "default": true, "reloadTier": "L0", "type": "boolean" },
-            "mention": { "default": true, "reloadTier": "L0", "type": "boolean" },
-            "replyToBot": { "default": true, "reloadTier": "L0", "type": "boolean" },
+            "directAutoReply": {
+              "default": true,
+              "title": "私聊自动回复",
+              "reloadTier": "L0",
+              "type": "boolean"
+            },
+            "mention": {
+              "default": true,
+              "title": "@提及 触发",
+              "reloadTier": "L0",
+              "type": "boolean"
+            },
+            "replyToBot": {
+              "default": true,
+              "title": "回复机器人消息触发",
+              "reloadTier": "L0",
+              "type": "boolean"
+            },
             "nicknames": {
+              "title": "触发昵称",
               "reloadTier": "L0",
               "type": "array",
               "items": { "type": "string", "minLength": 1 }
             },
             "prefixes": {
               "default": [],
+              "title": "触发前缀",
               "reloadTier": "L0",
               "type": "array",
               "items": { "type": "string", "minLength": 1 }
@@ -1432,9 +1599,15 @@
           "default": {},
           "type": "object",
           "properties": {
-            "enabled": { "default": true, "reloadTier": "L0", "type": "boolean" },
+            "enabled": {
+              "default": true,
+              "title": "启用环境上下文缓冲",
+              "reloadTier": "L0",
+              "type": "boolean"
+            },
             "maxMessagesPerChannel": {
               "default": 20,
+              "title": "单频道缓存消息上限",
               "reloadTier": "L0",
               "type": "integer",
               "minimum": 1,
@@ -1442,6 +1615,7 @@
             },
             "maxAgeMs": {
               "default": 900000,
+              "title": "消息缓存有效期 (ms)",
               "reloadTier": "L2",
               "type": "integer",
               "minimum": 30000,
@@ -1449,6 +1623,7 @@
             },
             "maxCharsPerMessage": {
               "default": 300,
+              "title": "单条缓存字符上限",
               "reloadTier": "L2",
               "type": "integer",
               "minimum": 50,
@@ -1456,6 +1631,7 @@
             },
             "maxTrackedChannels": {
               "default": 1000,
+              "title": "最大跟踪频道数",
               "reloadTier": "L2",
               "type": "integer",
               "minimum": 10,
@@ -1472,9 +1648,15 @@
           "default": {},
           "type": "object",
           "properties": {
-            "enabled": { "default": true, "reloadTier": "L0", "type": "boolean" },
+            "enabled": {
+              "default": true,
+              "title": "启用连发消息合并",
+              "reloadTier": "L0",
+              "type": "boolean"
+            },
             "windowMs": {
               "default": 1000,
+              "title": "防抖等待窗口 (ms)",
               "reloadTier": "L0",
               "type": "integer",
               "minimum": 0,
@@ -1482,6 +1664,7 @@
             },
             "maxWaitMs": {
               "default": 3000,
+              "title": "最长合并等待 (ms)",
               "reloadTier": "L0",
               "type": "integer",
               "minimum": 500,
@@ -1500,6 +1683,7 @@
           "properties": {
             "editThrottleMs": {
               "default": 700,
+              "title": "消息编辑节流间隔 (ms)",
               "reloadTier": "L0",
               "type": "integer",
               "minimum": 200,
@@ -1507,12 +1691,18 @@
             },
             "chunkMaxChars": {
               "default": 1800,
+              "title": "单条分片字符上限",
               "reloadTier": "L0",
               "type": "integer",
               "minimum": 400,
               "maximum": 4000
             },
-            "showToolSummary": { "default": true, "reloadTier": "L0", "type": "boolean" }
+            "showToolSummary": {
+              "default": true,
+              "title": "显示工具调用摘要",
+              "reloadTier": "L0",
+              "type": "boolean"
+            }
           },
           "additionalProperties": false,
           "reloadTier": "L0"
@@ -1526,6 +1716,7 @@
           "properties": {
             "minIntervalMsPerChannel": {
               "default": 1000,
+              "title": "单频道最小发送间隔 (ms)",
               "reloadTier": "L2",
               "type": "integer",
               "minimum": 100,
@@ -1533,6 +1724,7 @@
             },
             "burstSize": {
               "default": 3,
+              "title": "允许突发发送条数",
               "reloadTier": "L2",
               "type": "integer",
               "minimum": 1,
@@ -1551,12 +1743,14 @@
           "properties": {
             "notifyMode": {
               "default": "channel_card",
+              "title": "审批通知方式",
               "reloadTier": "L2",
               "type": "string",
               "enum": ["channel_card", "admin_dm", "both"]
             },
             "adminDedupWindowMs": {
               "default": 30000,
+              "title": "管理员通知去重窗口 (ms)",
               "reloadTier": "L2",
               "type": "integer",
               "minimum": 5000,
@@ -1572,7 +1766,7 @@
       "reloadTier": "L0",
       "uiGroups": [
         { "id": "routing", "title": "会话路由与模式", "description": "融合运行模式、上下文隔离粒度与忙碌处理", "order": 1 },
-        { "id": "trigger", "title": "消息唤醒触发器", "description": "决定哪些聊天消息会触发 Agent 回复", "order": 2 },
+        { "id": "trigger", "title": "消息唤醒触发器", "order": 2 },
         { "id": "context", "title": "环境缓冲与连发合并", "description": "提升群聊自然感与连续输入合并", "order": 3 },
         {
           "id": "delivery",

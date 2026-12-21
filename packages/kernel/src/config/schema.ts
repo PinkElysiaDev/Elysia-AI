@@ -310,10 +310,13 @@ const RELOAD_TIER_RANK: Readonly<Record<HotReloadLevel, number>> = {
 /** Zod v4 schema for a single permission level entry under `runtime.permissionLevels`. */
 export const PermissionLevelSchema = z
   .object({
-    id: z.string().min(MIN_NON_EMPTY_LENGTH),
-    label: z.string().min(MIN_NON_EMPTY_LENGTH),
-    rank: z.number().int().min(MIN_NON_NEGATIVE),
-    tierAlias: z.enum(['guest', 'member', 'moderator', 'admin', 'owner']).optional(),
+    id: z.string().min(MIN_NON_EMPTY_LENGTH).meta({ title: '等级标识' }),
+    label: z.string().min(MIN_NON_EMPTY_LENGTH).meta({ title: '显示名称' }),
+    rank: z.number().int().min(MIN_NON_NEGATIVE).meta({ title: '权限权重' }),
+    tierAlias: z
+      .enum(['guest', 'member', 'moderator', 'admin', 'owner'])
+      .optional()
+      .meta({ title: '对应内置角色' }),
   })
   .strict()
   .meta({ reloadTier: HotReloadLevel.L0_HOT_READ })
@@ -324,21 +327,21 @@ export const DefaultChannelRoutingSchema = z
     mode: z
       .enum(['shared', 'mention-only', 'primary-bot', 'exclusive-auto'])
       .default('shared')
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .meta({ title: '默认路由模式', reloadTier: HotReloadLevel.L0_HOT_READ }),
     fallback: z
       .enum(['claim', 'silent'])
       .default('claim')
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .meta({ title: '无主机器人时策略', reloadTier: HotReloadLevel.L0_HOT_READ }),
     allowMentionOverride: z
       .boolean()
       .default(true)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .meta({ title: '允许 @提及 临时接管', reloadTier: HotReloadLevel.L0_HOT_READ }),
     failoverGraceMs: z
       .number()
       .int()
       .min(MIN_NON_NEGATIVE)
       .default(DEFAULT_FAILOVER_GRACE_MS)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .meta({ title: '故障接管等待时间 (ms)', reloadTier: HotReloadLevel.L0_HOT_READ }),
   })
   .strict()
   .meta({ reloadTier: HotReloadLevel.L0_HOT_READ })
@@ -346,17 +349,21 @@ export const DefaultChannelRoutingSchema = z
 /** Zod v4 schema for log file output (`runtime.log.file`, L1 reload tier). */
 export const LogFileConfigSchema = z
   .object({
-    enabled: z.boolean().default(true).meta({ reloadTier: HotReloadLevel.L1_SUBTREE_RELOAD }),
+    enabled: z
+      .boolean()
+      .default(true)
+      .meta({ title: '启用文件日志', reloadTier: HotReloadLevel.L1_SUBTREE_RELOAD }),
     dir: z
       .string()
       .trim()
       .min(MIN_NON_EMPTY_LENGTH)
       .refine(
         (value) => !hasControlCharacter(value) && !PATH_TRAVERSAL_SEGMENT_PATTERN.test(value),
-        { message: 'Log directory must not contain control characters or ".." path traversal' },
+        { message: '日志目录不能包含控制字符或 ".." 路径跳转' },
       )
       .optional()
       .meta({
+        title: '日志目录',
         reloadTier: HotReloadLevel.L1_SUBTREE_RELOAD,
       }),
     maxFileSizeMb: z
@@ -365,14 +372,14 @@ export const LogFileConfigSchema = z
       .min(MIN_LOG_MAX_FILE_SIZE_MB)
       .max(MAX_LOG_MAX_FILE_SIZE_MB)
       .default(DEFAULT_LOG_MAX_FILE_SIZE_MB)
-      .meta({ reloadTier: HotReloadLevel.L1_SUBTREE_RELOAD }),
+      .meta({ title: '单文件大小上限 (MB)', reloadTier: HotReloadLevel.L1_SUBTREE_RELOAD }),
     maxDays: z
       .number()
       .int()
       .min(MIN_LOG_MAX_DAYS)
       .max(MAX_LOG_MAX_DAYS)
       .default(DEFAULT_LOG_MAX_DAYS)
-      .meta({ reloadTier: HotReloadLevel.L1_SUBTREE_RELOAD }),
+      .meta({ title: '保留天数', reloadTier: HotReloadLevel.L1_SUBTREE_RELOAD }),
   })
   .strict()
   .meta({ reloadTier: HotReloadLevel.L1_SUBTREE_RELOAD })
@@ -380,24 +387,27 @@ export const LogFileConfigSchema = z
 /** Zod v4 schema for optional OpenTelemetry OTLP settings (`runtime.otel`, L1 reload tier). */
 export const RuntimeOtelConfigSchema = z
   .object({
-    enabled: z.boolean().default(false).meta({ reloadTier: HotReloadLevel.L1_SUBTREE_RELOAD }),
+    enabled: z
+      .boolean()
+      .default(false)
+      .meta({ title: '启用 OpenTelemetry', reloadTier: HotReloadLevel.L1_SUBTREE_RELOAD }),
     serviceName: z
       .string()
       .min(MIN_NON_EMPTY_LENGTH)
       .default(DEFAULT_OTEL_SERVICE_NAME)
-      .meta({ reloadTier: HotReloadLevel.L1_SUBTREE_RELOAD }),
+      .meta({ title: '服务名称', reloadTier: HotReloadLevel.L1_SUBTREE_RELOAD }),
     otlpEndpoint: z
       .string()
       .url()
       .optional()
-      .meta({ reloadTier: HotReloadLevel.L1_SUBTREE_RELOAD }),
+      .meta({ title: 'OTLP 上报端点', reloadTier: HotReloadLevel.L1_SUBTREE_RELOAD }),
     headers: z
       .record(
         z.string().min(MIN_NON_EMPTY_LENGTH),
         z.string().meta({ secret: true, reloadTier: HotReloadLevel.L1_SUBTREE_RELOAD }),
       )
       .optional()
-      .meta({ reloadTier: HotReloadLevel.L1_SUBTREE_RELOAD }),
+      .meta({ title: '上报请求头', reloadTier: HotReloadLevel.L1_SUBTREE_RELOAD }),
   })
   .strict()
   .meta({ reloadTier: HotReloadLevel.L1_SUBTREE_RELOAD })
@@ -408,15 +418,15 @@ export const RuntimeLogConfigSchema = z
     level: z
       .enum(['trace', 'debug', 'info', 'warn', 'error', 'fatal'])
       .default(DEFAULT_LOG_LEVEL)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .meta({ title: '日志级别', reloadTier: HotReloadLevel.L0_HOT_READ }),
     ringBufferSize: z
       .number()
       .int()
       .min(MIN_LOG_RING_BUFFER_SIZE)
       .max(MAX_LOG_RING_BUFFER_SIZE)
       .default(DEFAULT_LOG_RING_BUFFER_SIZE)
-      .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
-    file: LogFileConfigSchema.prefault({}),
+      .meta({ title: '内存环形缓冲条数', reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
+    file: LogFileConfigSchema.prefault({}).meta({ title: '日志文件输出' }),
   })
   .strict()
   .meta({ reloadTier: HotReloadLevel.L0_HOT_READ })
@@ -429,13 +439,13 @@ export const RuntimeShutdownConfigSchema = z
       .int()
       .min(MIN_NON_NEGATIVE)
       .default(DEFAULT_SHUTDOWN_DRAIN_TIMEOUT_MS)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .meta({ title: '排空等待超时 (ms)', reloadTier: HotReloadLevel.L0_HOT_READ }),
     hardTimeoutMs: z
       .number()
       .int()
       .min(MIN_SHUTDOWN_HARD_TIMEOUT_MS)
       .default(DEFAULT_SHUTDOWN_HARD_TIMEOUT_MS)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .meta({ title: '强制退出超时 (ms)', reloadTier: HotReloadLevel.L0_HOT_READ }),
   })
   .strict()
   .meta({ reloadTier: HotReloadLevel.L0_HOT_READ })
@@ -443,14 +453,17 @@ export const RuntimeShutdownConfigSchema = z
 /** Zod v4 schema for command typo fuzzy-suggestion settings (`runtime.fuzzySuggest`). */
 export const RuntimeFuzzySuggestConfigSchema = z
   .object({
-    enabled: z.boolean().default(true).meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+    enabled: z
+      .boolean()
+      .default(true)
+      .meta({ title: '启用拼写纠错建议', reloadTier: HotReloadLevel.L0_HOT_READ }),
     maxDistance: z
       .number()
       .int()
       .min(MIN_FUZZY_MAX_DISTANCE)
       .max(MAX_FUZZY_MAX_DISTANCE)
       .default(DEFAULT_FUZZY_MAX_DISTANCE)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .meta({ title: '最大编辑距离', reloadTier: HotReloadLevel.L0_HOT_READ }),
   })
   .strict()
   .meta({ reloadTier: HotReloadLevel.L0_HOT_READ })
@@ -458,35 +471,38 @@ export const RuntimeFuzzySuggestConfigSchema = z
 /** Zod v4 schema for Filter AST compilation guardrails (`runtime.filters`). */
 export const RuntimeFiltersConfigSchema = z
   .object({
-    allowRegex: z.boolean().default(true).meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+    allowRegex: z
+      .boolean()
+      .default(true)
+      .meta({ title: '允许正则匹配', reloadTier: HotReloadLevel.L0_HOT_READ }),
     maxDepth: z
       .number()
       .int()
       .min(MIN_FILTER_MAX_DEPTH)
       .max(MAX_FILTER_MAX_DEPTH)
       .default(DEFAULT_FILTER_MAX_DEPTH)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .meta({ title: '最大嵌套深度', reloadTier: HotReloadLevel.L0_HOT_READ }),
     maxNodes: z
       .number()
       .int()
       .min(MIN_FILTER_MAX_NODES)
       .max(MAX_FILTER_MAX_NODES)
       .default(DEFAULT_FILTER_MAX_NODES)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .meta({ title: '最大节点数', reloadTier: HotReloadLevel.L0_HOT_READ }),
     maxSetSize: z
       .number()
       .int()
       .min(MIN_FILTER_MAX_SET_SIZE)
       .max(MAX_FILTER_MAX_SET_SIZE)
       .default(DEFAULT_FILTER_MAX_SET_SIZE)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .meta({ title: '集合元素上限', reloadTier: HotReloadLevel.L0_HOT_READ }),
     maxRegexInputLength: z
       .number()
       .int()
       .min(MIN_FILTER_MAX_REGEX_INPUT_LENGTH)
       .max(MAX_FILTER_MAX_REGEX_INPUT_LENGTH)
       .default(DEFAULT_FILTER_MAX_REGEX_INPUT_LENGTH)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .meta({ title: '正则输入最大长度', reloadTier: HotReloadLevel.L0_HOT_READ }),
   })
   .strict()
   .meta({ reloadTier: HotReloadLevel.L0_HOT_READ })
@@ -494,28 +510,31 @@ export const RuntimeFiltersConfigSchema = z
 /** Zod v4 schema for unified identity cache and provisioning settings (`runtime.identity`). */
 export const RuntimeIdentityConfigSchema = z
   .object({
-    autoProvisionUser: z.boolean().default(true).meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+    autoProvisionUser: z
+      .boolean()
+      .default(true)
+      .meta({ title: '自动创建统一用户档案', reloadTier: HotReloadLevel.L0_HOT_READ }),
     cacheMaxSize: z
       .number()
       .int()
       .min(MIN_IDENTITY_CACHE_MAX_SIZE)
       .max(MAX_IDENTITY_CACHE_MAX_SIZE)
       .default(DEFAULT_IDENTITY_CACHE_MAX_SIZE)
-      .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
+      .meta({ title: '身份缓存容量', reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
     cacheTtlMs: z
       .number()
       .int()
       .min(MIN_IDENTITY_CACHE_TTL_MS)
       .max(MAX_IDENTITY_CACHE_TTL_MS)
       .default(DEFAULT_IDENTITY_CACHE_TTL_MS)
-      .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
+      .meta({ title: '身份缓存有效期 (ms)', reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
     bindCodeTtlMs: z
       .number()
       .int()
       .min(MIN_IDENTITY_BIND_CODE_TTL_MS)
       .max(MAX_IDENTITY_BIND_CODE_TTL_MS)
       .default(DEFAULT_IDENTITY_BIND_CODE_TTL_MS)
-      .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
+      .meta({ title: '跨平台绑定码有效期 (ms)', reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
   })
   .strict()
   .meta({ reloadTier: HotReloadLevel.L0_HOT_READ })
@@ -529,51 +548,51 @@ export const RuntimeSchedulerConfigSchema = z
       .min(MIN_SCHEDULER_TICK_INTERVAL_MS)
       .max(MAX_SCHEDULER_TICK_INTERVAL_MS)
       .default(DEFAULT_SCHEDULER_TICK_INTERVAL_MS)
-      .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
+      .meta({ title: '调度巡检间隔 (ms)', reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
     defaultTimezone: z
       .string()
       .min(MIN_NON_EMPTY_LENGTH)
       .default(DEFAULT_SCHEDULER_TIMEZONE)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .meta({ title: '默认时区', reloadTier: HotReloadLevel.L0_HOT_READ }),
     defaultMisfirePolicy: z
       .enum(['skip', 'catch-up-once'])
       .default(DEFAULT_SCHEDULER_MISFIRE_POLICY)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .meta({ title: '漏触发补偿策略', reloadTier: HotReloadLevel.L0_HOT_READ }),
     maxRetries: z
       .number()
       .int()
       .min(MIN_NON_NEGATIVE)
       .max(MAX_SCHEDULER_MAX_RETRIES)
       .default(DEFAULT_SCHEDULER_MAX_RETRIES)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .meta({ title: '最大重试次数', reloadTier: HotReloadLevel.L0_HOT_READ }),
     jobTimeoutMs: z
       .number()
       .int()
       .min(MIN_SCHEDULER_JOB_TIMEOUT_MS)
       .max(MAX_SCHEDULER_JOB_TIMEOUT_MS)
       .default(DEFAULT_SCHEDULER_JOB_TIMEOUT_MS)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .meta({ title: '单次任务超时 (ms)', reloadTier: HotReloadLevel.L0_HOT_READ }),
     maxRemindersPerUser: z
       .number()
       .int()
       .min(MIN_SCHEDULER_MAX_REMINDERS_PER_USER)
       .max(MAX_SCHEDULER_MAX_REMINDERS_PER_USER)
       .default(DEFAULT_SCHEDULER_MAX_REMINDERS_PER_USER)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .meta({ title: '单用户提醒数量上限', reloadTier: HotReloadLevel.L0_HOT_READ }),
     leaseTimeoutMs: z
       .number()
       .int()
       .min(MIN_SCHEDULER_LEASE_TIMEOUT_MS)
       .max(MAX_SCHEDULER_LEASE_TIMEOUT_MS)
       .default(DEFAULT_SCHEDULER_LEASE_TIMEOUT_MS)
-      .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
+      .meta({ title: '任务租约超时 (ms)', reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
     batchSize: z
       .number()
       .int()
       .min(MIN_SCHEDULER_BATCH_SIZE)
       .max(MAX_SCHEDULER_BATCH_SIZE)
       .default(DEFAULT_SCHEDULER_BATCH_SIZE)
-      .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
+      .meta({ title: '单批拉取任务数', reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
   })
   .strict()
   .meta({ reloadTier: HotReloadLevel.L0_HOT_READ })
@@ -581,26 +600,29 @@ export const RuntimeSchedulerConfigSchema = z
 /** Zod v4 schema for built-in outbound redaction and moderation (`runtime.outbound`, L0 hot-read). */
 export const RuntimeOutboundConfigSchema = z
   .object({
-    redactSecrets: z.boolean().default(true).meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+    redactSecrets: z
+      .boolean()
+      .default(true)
+      .meta({ title: '自动脱敏密钥', reloadTier: HotReloadLevel.L0_HOT_READ }),
     blockedKeywords: z
       .array(z.string().min(MIN_NON_EMPTY_LENGTH).max(MAX_OUTBOUND_RULE_LENGTH))
       .max(MAX_OUTBOUND_RULES)
       .default(() => [])
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .meta({ title: '敏感词列表', reloadTier: HotReloadLevel.L0_HOT_READ }),
     blockedPatterns: z
       .array(z.string().min(MIN_NON_EMPTY_LENGTH).max(MAX_OUTBOUND_RULE_LENGTH))
       .max(MAX_OUTBOUND_RULES)
       .default(() => [])
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .meta({ title: '敏感词正则规则', reloadTier: HotReloadLevel.L0_HOT_READ }),
     moderationAction: z
       .enum(['redact', 'block'])
       .default(DEFAULT_OUTBOUND_MODERATION_ACTION)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .meta({ title: '命中处理方式', reloadTier: HotReloadLevel.L0_HOT_READ }),
     replacementText: z
       .string()
       .max(MAX_OUTBOUND_RULE_LENGTH)
       .default(DEFAULT_OUTBOUND_REPLACEMENT_TEXT)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .meta({ title: '脱敏替换文本', reloadTier: HotReloadLevel.L0_HOT_READ }),
   })
   .strict()
   .meta({ reloadTier: HotReloadLevel.L0_HOT_READ })
@@ -1138,21 +1160,24 @@ export const WebuiConfigSchema = z
 /** Zod v4 schema for Agent L1 micro-compaction settings (`agent.microcompact`). */
 export const AgentMicrocompactConfigSchema = z
   .object({
-    enabled: z.boolean().default(true).meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+    enabled: z
+      .boolean()
+      .default(true)
+      .meta({ title: '启用微压缩', reloadTier: HotReloadLevel.L0_HOT_READ }),
     keepRecentToolResults: z
       .number()
       .int()
       .min(MIN_MICROCOMPACT_KEEP_RECENT)
       .max(MAX_MICROCOMPACT_KEEP_RECENT)
       .default(DEFAULT_MICROCOMPACT_KEEP_RECENT)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .meta({ title: '保留最近工具结果数', reloadTier: HotReloadLevel.L0_HOT_READ }),
     inlineCharLimit: z
       .number()
       .int()
       .min(MIN_MICROCOMPACT_INLINE_CHAR_LIMIT)
       .max(MAX_MICROCOMPACT_INLINE_CHAR_LIMIT)
       .default(DEFAULT_MICROCOMPACT_INLINE_CHAR_LIMIT)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .meta({ title: '内联字符上限', reloadTier: HotReloadLevel.L0_HOT_READ }),
   })
   .strict()
   .meta({ reloadTier: HotReloadLevel.L0_HOT_READ })
@@ -1165,32 +1190,32 @@ export const AgentCompactionConfigSchema = z
       .min(MIN_COMPACTION_AUTO_RATIO)
       .max(MAX_COMPACTION_AUTO_RATIO)
       .default(DEFAULT_COMPACTION_AUTO_RATIO)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .meta({ title: '自动压缩阈值比例', reloadTier: HotReloadLevel.L0_HOT_READ }),
     keepTailTurns: z
       .number()
       .int()
       .min(MIN_NON_NEGATIVE)
       .max(MAX_COMPACTION_KEEP_TAIL_TURNS)
       .default(DEFAULT_COMPACTION_KEEP_TAIL_TURNS)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .meta({ title: '保留末尾对话轮数', reloadTier: HotReloadLevel.L0_HOT_READ }),
     summaryModelId: z
       .string()
       .min(MIN_NON_EMPTY_LENGTH)
       .optional()
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .meta({ title: '摘要专用模型', reloadTier: HotReloadLevel.L0_HOT_READ }),
     maxReactiveCompactsPerTurn: z
       .number()
       .int()
       .min(MIN_NON_NEGATIVE)
       .max(MAX_AGENT_MAX_REACTIVE_COMPACTS)
       .default(DEFAULT_AGENT_MAX_REACTIVE_COMPACTS)
-      .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
+      .meta({ title: '单轮被动压缩上限', reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
     reactiveCompactMinReclaimRatio: z
       .number()
       .min(MIN_AGENT_MIN_RECLAIM_RATIO)
       .max(MAX_AGENT_MIN_RECLAIM_RATIO)
       .default(DEFAULT_AGENT_MIN_RECLAIM_RATIO)
-      .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
+      .meta({ title: '被动压缩最小回收比例', reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
   })
   .strict()
   .meta({ reloadTier: HotReloadLevel.L0_HOT_READ })
@@ -1201,32 +1226,32 @@ export const AgentSandboxConfigSchema = z
     mode: z
       .enum(['off', 'read-only', 'workspace-write'])
       .default(DEFAULT_SANDBOX_MODE)
-      .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
+      .meta({ title: '沙箱隔离模式', reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
     workspaceRoot: z
       .string()
       .min(MIN_NON_EMPTY_LENGTH)
       .optional()
-      .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
+      .meta({ title: '沙箱工作目录', reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
     allowNetwork: z
       .boolean()
       .default(false)
-      .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
+      .meta({ title: '允许访问网络', reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
     allowEscalationApproval: z
       .boolean()
       .default(true)
-      .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
+      .meta({ title: '越权时允许请求人工审批', reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
     deniedPaths: z
       .array(z.string())
       .default(() => [...DEFAULT_SANDBOX_DENIED_PATHS])
-      .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
+      .meta({ title: '禁止访问路径', reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
     envAllowlist: z
       .array(z.string().min(MIN_NON_EMPTY_LENGTH))
       .optional()
-      .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
+      .meta({ title: '允许透传的环境变量', reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
     strictKernelIsolation: z
       .boolean()
       .default(false)
-      .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
+      .meta({ title: '严格内核级隔离', reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
   })
   .strict()
   .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART })
@@ -1240,40 +1265,43 @@ export const AgentToolsSecurityConfigSchema = z
       .min(MIN_AGENT_TOOL_TIMEOUT_MS)
       .max(MAX_AGENT_TOOL_TIMEOUT_MS)
       .default(DEFAULT_AGENT_TOOL_TIMEOUT_MS)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .meta({ title: '工具默认超时 (ms)', reloadTier: HotReloadLevel.L0_HOT_READ }),
     maxParallelToolsPerStep: z
       .number()
       .int()
       .min(MIN_AGENT_MAX_PARALLEL_TOOLS)
       .max(MAX_AGENT_MAX_PARALLEL_TOOLS)
       .default(DEFAULT_AGENT_MAX_PARALLEL_TOOLS)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .meta({ title: '单步最大并行工具数', reloadTier: HotReloadLevel.L0_HOT_READ }),
     eagerToolSoftLimit: z
       .number()
       .int()
       .min(MIN_AGENT_EAGER_TOOL_SOFT_LIMIT)
       .max(MAX_AGENT_EAGER_TOOL_SOFT_LIMIT)
       .default(DEFAULT_AGENT_EAGER_TOOL_SOFT_LIMIT)
-      .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
+      .meta({ title: '常驻工具数量上限', reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
     approvalTimeoutMs: z
       .number()
       .int()
       .min(MIN_AGENT_APPROVAL_TIMEOUT_MS)
       .default(DEFAULT_AGENT_APPROVAL_TIMEOUT_MS)
-      .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
+      .meta({ title: '人工审批超时 (ms)', reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
     approvalSweepIntervalMs: z
       .number()
       .int()
       .min(MIN_AGENT_APPROVAL_SWEEP_MS)
       .max(MAX_AGENT_APPROVAL_SWEEP_MS)
       .default(DEFAULT_AGENT_APPROVAL_SWEEP_MS)
-      .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
+      .meta({ title: '过期审批清理间隔 (ms)', reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
     autoApproveLowRiskReadOnly: z
       .boolean()
       .default(true)
-      .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
-    allowSelfApproval: z.boolean().default(true).meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
-    sandbox: AgentSandboxConfigSchema.prefault({}),
+      .meta({ title: '自动放行低风险只读工具', reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
+    allowSelfApproval: z
+      .boolean()
+      .default(true)
+      .meta({ title: '允许触发者自行审批', reloadTier: HotReloadLevel.L0_HOT_READ }),
+    sandbox: AgentSandboxConfigSchema.prefault({}).meta({ title: '操作系统沙箱' }),
   })
   .strict()
   .meta({ reloadTier: HotReloadLevel.L0_HOT_READ })
@@ -1284,18 +1312,18 @@ export const AgentSkillsConfigSchema = z
     roots: z
       .array(z.string().min(MIN_NON_EMPTY_LENGTH))
       .default(() => [...DEFAULT_AGENT_SKILL_ROOTS])
-      .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
+      .meta({ title: '技能扫描目录', reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
     indexTokenBudget: z
       .number()
       .int()
       .min(MIN_AGENT_SKILL_INDEX_TOKEN_BUDGET)
       .max(MAX_AGENT_SKILL_INDEX_TOKEN_BUDGET)
       .default(DEFAULT_AGENT_SKILL_INDEX_TOKEN_BUDGET)
-      .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
+      .meta({ title: '技能索引 Token 预算', reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
     enforceSkillGate428: z
       .boolean()
       .default(true)
-      .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
+      .meta({ title: '强制启用 428 技能门禁', reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
   })
   .strict()
   .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART })
@@ -1303,32 +1331,35 @@ export const AgentSkillsConfigSchema = z
 /** Zod v4 schema for Agent subagent orchestration guardrails (`agent.subagents`, L2). */
 export const AgentSubagentsConfigSchema = z
   .object({
-    enabled: z.boolean().default(true).meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
+    enabled: z
+      .boolean()
+      .default(true)
+      .meta({ title: '启用子代理', reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
     profileRoots: z
       .array(z.string().min(MIN_NON_EMPTY_LENGTH))
       .default(() => [...DEFAULT_SUBAGENT_PROFILE_ROOTS])
-      .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
+      .meta({ title: '子代理配置目录', reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
     maxConcurrent: z
       .number()
       .int()
       .min(MIN_SUBAGENT_MAX_CONCURRENT)
       .max(MAX_SUBAGENT_MAX_CONCURRENT)
       .default(DEFAULT_SUBAGENT_MAX_CONCURRENT)
-      .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
+      .meta({ title: '最大并发子代理数', reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
     maxDepth: z
       .number()
       .int()
       .min(MIN_NON_NEGATIVE)
       .max(MAX_SUBAGENT_MAX_DEPTH)
       .default(DEFAULT_SUBAGENT_MAX_DEPTH)
-      .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
+      .meta({ title: '最大嵌套深度', reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
     defaultMaxSteps: z
       .number()
       .int()
       .min(MIN_SUBAGENT_DEFAULT_MAX_STEPS)
       .max(MAX_SUBAGENT_DEFAULT_MAX_STEPS)
       .default(DEFAULT_SUBAGENT_DEFAULT_MAX_STEPS)
-      .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
+      .meta({ title: '默认最大步数', reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
   })
   .strict()
   .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART })
@@ -1556,7 +1587,6 @@ export const AgentGlobalConfigSchema = z
       {
         id: 'security',
         title: '工具安全与 OS 沙箱',
-        description: '工具审批超时、低风险放行与沙箱模式',
         order: 3,
       },
       {
@@ -1581,17 +1611,26 @@ export const AgentGlobalConfigSchema = z
 /** Zod v4 schema for Bot-Agent wake-up trigger rules (`fusion.trigger`). */
 export const FusionTriggerConfigSchema = z
   .object({
-    directAutoReply: z.boolean().default(true).meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
-    mention: z.boolean().default(true).meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
-    replyToBot: z.boolean().default(true).meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+    directAutoReply: z
+      .boolean()
+      .default(true)
+      .meta({ title: '私聊自动回复', reloadTier: HotReloadLevel.L0_HOT_READ }),
+    mention: z
+      .boolean()
+      .default(true)
+      .meta({ title: '@提及 触发', reloadTier: HotReloadLevel.L0_HOT_READ }),
+    replyToBot: z
+      .boolean()
+      .default(true)
+      .meta({ title: '回复机器人消息触发', reloadTier: HotReloadLevel.L0_HOT_READ }),
     nicknames: z
       .array(z.string().min(MIN_NON_EMPTY_LENGTH))
       .optional()
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .meta({ title: '触发昵称', reloadTier: HotReloadLevel.L0_HOT_READ }),
     prefixes: z
       .array(z.string().min(MIN_NON_EMPTY_LENGTH))
       .default(() => [])
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .meta({ title: '触发前缀', reloadTier: HotReloadLevel.L0_HOT_READ }),
   })
   .strict()
   .meta({ reloadTier: HotReloadLevel.L0_HOT_READ })
@@ -1599,35 +1638,38 @@ export const FusionTriggerConfigSchema = z
 /** Zod v4 schema for Bot-Agent ambient chat buffer settings (`fusion.ambient`). */
 export const FusionAmbientConfigSchema = z
   .object({
-    enabled: z.boolean().default(true).meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+    enabled: z
+      .boolean()
+      .default(true)
+      .meta({ title: '启用环境上下文缓冲', reloadTier: HotReloadLevel.L0_HOT_READ }),
     maxMessagesPerChannel: z
       .number()
       .int()
       .min(MIN_FUSION_AMBIENT_MAX_MESSAGES)
       .max(MAX_FUSION_AMBIENT_MAX_MESSAGES)
       .default(DEFAULT_FUSION_AMBIENT_MAX_MESSAGES)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .meta({ title: '单频道缓存消息上限', reloadTier: HotReloadLevel.L0_HOT_READ }),
     maxAgeMs: z
       .number()
       .int()
       .min(MIN_FUSION_AMBIENT_MAX_AGE_MS)
       .max(MAX_FUSION_AMBIENT_MAX_AGE_MS)
       .default(DEFAULT_FUSION_AMBIENT_MAX_AGE_MS)
-      .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
+      .meta({ title: '消息缓存有效期 (ms)', reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
     maxCharsPerMessage: z
       .number()
       .int()
       .min(MIN_FUSION_AMBIENT_MAX_CHARS)
       .max(MAX_FUSION_AMBIENT_MAX_CHARS)
       .default(DEFAULT_FUSION_AMBIENT_MAX_CHARS)
-      .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
+      .meta({ title: '单条缓存字符上限', reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
     maxTrackedChannels: z
       .number()
       .int()
       .min(MIN_FUSION_AMBIENT_MAX_CHANNELS)
       .max(MAX_FUSION_AMBIENT_MAX_CHANNELS)
       .default(DEFAULT_FUSION_AMBIENT_MAX_CHANNELS)
-      .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
+      .meta({ title: '最大跟踪频道数', reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
   })
   .strict()
   .meta({ reloadTier: HotReloadLevel.L0_HOT_READ })
@@ -1635,21 +1677,24 @@ export const FusionAmbientConfigSchema = z
 /** Zod v4 schema for Bot-Agent burst message coalescing (`fusion.coalesce`). */
 export const FusionCoalesceConfigSchema = z
   .object({
-    enabled: z.boolean().default(true).meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+    enabled: z
+      .boolean()
+      .default(true)
+      .meta({ title: '启用连发消息合并', reloadTier: HotReloadLevel.L0_HOT_READ }),
     windowMs: z
       .number()
       .int()
       .min(MIN_NON_NEGATIVE)
       .max(MAX_FUSION_COALESCE_WINDOW_MS)
       .default(DEFAULT_FUSION_COALESCE_WINDOW_MS)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .meta({ title: '防抖等待窗口 (ms)', reloadTier: HotReloadLevel.L0_HOT_READ }),
     maxWaitMs: z
       .number()
       .int()
       .min(MIN_FUSION_COALESCE_MAX_WAIT_MS)
       .max(MAX_FUSION_COALESCE_MAX_WAIT_MS)
       .default(DEFAULT_FUSION_COALESCE_MAX_WAIT_MS)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .meta({ title: '最长合并等待 (ms)', reloadTier: HotReloadLevel.L0_HOT_READ }),
   })
   .strict()
   .meta({ reloadTier: HotReloadLevel.L0_HOT_READ })
@@ -1663,15 +1708,18 @@ export const FusionStreamingConfigSchema = z
       .min(MIN_FUSION_STREAM_EDIT_THROTTLE_MS)
       .max(MAX_FUSION_STREAM_EDIT_THROTTLE_MS)
       .default(DEFAULT_FUSION_STREAM_EDIT_THROTTLE_MS)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .meta({ title: '消息编辑节流间隔 (ms)', reloadTier: HotReloadLevel.L0_HOT_READ }),
     chunkMaxChars: z
       .number()
       .int()
       .min(MIN_FUSION_STREAM_CHUNK_MAX_CHARS)
       .max(MAX_FUSION_STREAM_CHUNK_MAX_CHARS)
       .default(DEFAULT_FUSION_STREAM_CHUNK_MAX_CHARS)
-      .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
-    showToolSummary: z.boolean().default(true).meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      .meta({ title: '单条分片字符上限', reloadTier: HotReloadLevel.L0_HOT_READ }),
+    showToolSummary: z
+      .boolean()
+      .default(true)
+      .meta({ title: '显示工具调用摘要', reloadTier: HotReloadLevel.L0_HOT_READ }),
   })
   .strict()
   .meta({ reloadTier: HotReloadLevel.L0_HOT_READ })
@@ -1685,14 +1733,14 @@ export const FusionRateLimitConfigSchema = z
       .min(MIN_FUSION_RATE_LIMIT_INTERVAL_MS)
       .max(MAX_FUSION_RATE_LIMIT_INTERVAL_MS)
       .default(DEFAULT_FUSION_RATE_LIMIT_INTERVAL_MS)
-      .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
+      .meta({ title: '单频道最小发送间隔 (ms)', reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
     burstSize: z
       .number()
       .int()
       .min(MIN_FUSION_RATE_LIMIT_BURST)
       .max(MAX_FUSION_RATE_LIMIT_BURST)
       .default(DEFAULT_FUSION_RATE_LIMIT_BURST)
-      .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
+      .meta({ title: '允许突发发送条数', reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
   })
   .strict()
   .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART })
@@ -1703,14 +1751,14 @@ export const FusionApprovalRelayConfigSchema = z
     notifyMode: z
       .enum(['channel_card', 'admin_dm', 'both'])
       .default(DEFAULT_FUSION_APPROVAL_NOTIFY_MODE)
-      .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
+      .meta({ title: '审批通知方式', reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
     adminDedupWindowMs: z
       .number()
       .int()
       .min(MIN_FUSION_APPROVAL_DEDUP_MS)
       .max(MAX_FUSION_APPROVAL_DEDUP_MS)
       .default(DEFAULT_FUSION_APPROVAL_DEDUP_MS)
-      .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
+      .meta({ title: '管理员通知去重窗口 (ms)', reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
   })
   .strict()
   .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART })
@@ -1807,7 +1855,6 @@ export const FusionConfigSchema = z
       {
         id: 'trigger',
         title: '消息唤醒触发器',
-        description: '决定哪些聊天消息会触发 Agent 回复',
         order: 2,
       },
       {
@@ -1829,7 +1876,12 @@ export const FusionConfigSchema = z
 /** Zod v4 schema for a single declarative plugin entry (`elysia.config.json#entries[i]`). */
 export const ConfigEntrySchema = z
   .object({
-    id: z.string().regex(ENTRY_ID_PATTERN).meta({ reloadTier: HotReloadLevel.L1_SUBTREE_RELOAD }),
+    id: z
+      .string()
+      .regex(ENTRY_ID_PATTERN, {
+        message: '插件实例 ID 仅支持字母、数字、点、下划线、冒号与连字符（1~64 位）',
+      })
+      .meta({ reloadTier: HotReloadLevel.L1_SUBTREE_RELOAD }),
     plugin: z
       .string()
       .min(MIN_NON_EMPTY_LENGTH)
@@ -1851,7 +1903,7 @@ export const ConfigEntrySchema = z
           if (error instanceof WhenEvalError) {
             validationCtx.addIssue({
               code: 'custom',
-              message: `Invalid "when" expression: ${error.reason}`,
+              message: `无效的 "when" 条件表达式：${error.reason}`,
             })
             return
           }
@@ -1882,7 +1934,7 @@ const ConfigEntriesSchema = z
         validationCtx.addIssue({
           code: 'custom',
           path: [index, 'id'],
-          message: `Duplicate entry id "${entry.id}"`,
+          message: `插件实例 ID「${entry.id}」重复`,
         })
         continue
       }
@@ -2032,7 +2084,7 @@ export const ElysiaRootConfigSchema = ElysiaRootConfigInputSchema.superRefine((r
         ctx.addIssue({
           code: 'custom',
           path: [legacyKey],
-          message: `Top-level "${legacyKey}" block is not allowed in schemaVersion 2; configure it as a "@elysia-ai/plugin-*" entry inside "entries[]" (or run "elysia config migrate --apply").`,
+          message: `schemaVersion 2 中不支持顶层 "${legacyKey}" 配置块；请改用 "entries[]" 中的 "@elysia-ai/plugin-*" 实例配置（或执行 "elysia config migrate --apply"）`,
         })
       }
     }

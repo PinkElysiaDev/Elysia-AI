@@ -192,7 +192,7 @@ export const McpServerConfigSchema = z
       .string()
       .regex(MCP_SERVER_ID_PATTERN)
       .refine((id) => !id.includes(MCP_NAMESPACE_SEPARATOR), {
-        message: 'MCP server id must not contain "__"',
+        message: `MCP 服务器标识不能包含 "${MCP_NAMESPACE_SEPARATOR}"`,
       })
       .meta({
         title: '服务器标识',
