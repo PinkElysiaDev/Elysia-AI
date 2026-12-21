@@ -6,7 +6,6 @@ import { invokeClientRawRpc } from '../../lib/rpc-client.ts'
 import {
   applyPresetValues,
   evaluateUiCondition,
-  readUiFieldValue,
   setNestedPathValue,
 } from '../../lib/ui-condition.ts'
 import {
@@ -14,44 +13,109 @@ import {
   StudioButton,
   type StudioButtonVariant,
   StudioCollapse,
+  StudioSectionCard,
 } from '../ui/index.ts'
 import { FieldRenderer } from './FieldRenderer.tsx'
 import {
   buildResolvedGroupSections,
+  extractRpcFieldParams,
+  getFlattenedSoleObjectField,
   getSchemaPresets,
   getTopLevelFormActions,
   hasAdvancedSchemaItems,
+  isPlainRecord,
+  type ResolvedFieldSpec,
   type ResolvedGroupSection,
+  resolveObjectFields,
   type SchemaFormProps,
 } from './schema-types.ts'
 
+const STATUS_DOT_SIZE_PX = 5
 const ACTION_VARIANT_MAP: Readonly<Record<string, StudioButtonVariant>> = {
   primary: 'primary',
   ghost: 'ghost',
 }
 
-function buildActionParams(
-  action: ControlPlaneUiFormAction,
-  rootValues: Readonly<Record<string, unknown>>,
-): Readonly<Record<string, unknown>> {
-  const params: Record<string, unknown> = {}
-  for (const fieldPath of action.paramsFromFields ?? []) {
-    const val = readUiFieldValue(rootValues, fieldPath)
-    if (val !== undefined) {
-      const leafKey = fieldPath.split(/[./]/).pop() ?? fieldPath
-      params[leafKey] = val
-    }
-  }
-  return params
-}
-
 function extractActionApplyValue(result: unknown): unknown {
-  if (result !== null && typeof result === 'object' && !Array.isArray(result)) {
-    const record = result as Readonly<Record<string, unknown>>
-    if (Array.isArray(record.items)) return record.items
-    if (record.value !== undefined) return record.value
+  if (isPlainRecord(result)) {
+    if (Array.isArray(result.items)) return result.items
+    if (result.value !== undefined) return result.value
   }
   return result
+}
+
+function isFieldVisibleInMode(params: {
+  readonly field: ResolvedFieldSpec
+  readonly filterMode: 'basic' | 'advanced'
+  readonly shouldIncludeAllAdvanced: boolean
+  readonly rootValues: Readonly<Record<string, unknown>>
+  readonly parentPath?: readonly string[]
+}): boolean {
+  const { field, filterMode, shouldIncludeAllAdvanced, rootValues, parentPath } = params
+  if (filterMode === 'basic' && field.isAdvanced) return false
+  if (filterMode === 'advanced' && !shouldIncludeAllAdvanced && !field.isAdvanced) return false
+  if (
+    field.effectiveSchema.visibleWhen !== undefined &&
+    !evaluateUiCondition(field.effectiveSchema.visibleWhen, rootValues, parentPath)
+  ) {
+    return false
+  }
+  return true
+}
+
+function resolveVisibleSectionFields(params: {
+  readonly section: ResolvedGroupSection
+  readonly formProps: SchemaFormProps
+  readonly rootValues: Readonly<Record<string, unknown>>
+  readonly filterMode: 'basic' | 'advanced'
+}): {
+  readonly fields: readonly ResolvedFieldSpec[]
+  readonly isParentDisabled: boolean
+} {
+  const { section, formProps, rootValues, filterMode } = params
+  const isSectionAdvanced = Boolean(section.spec.advanced)
+  const flattenedObject = getFlattenedSoleObjectField(section)
+
+  if (flattenedObject !== null) {
+    if (filterMode === 'basic' && flattenedObject.isAdvanced) {
+      return { fields: [], isParentDisabled: false }
+    }
+    if (
+      flattenedObject.effectiveSchema.visibleWhen !== undefined &&
+      !evaluateUiCondition(flattenedObject.effectiveSchema.visibleWhen, rootValues)
+    ) {
+      return { fields: [], isParentDisabled: false }
+    }
+    const isParentDisabled =
+      flattenedObject.effectiveSchema.disabledWhen !== undefined &&
+      evaluateUiCondition(flattenedObject.effectiveSchema.disabledWhen, rootValues)
+    const childFields = resolveObjectFields(
+      flattenedObject.effectiveSchema,
+      flattenedObject.path,
+      formProps.projectedSchema,
+    )
+    const shouldIncludeAllAdvanced = isSectionAdvanced || flattenedObject.isAdvanced
+    const visibleChildren = childFields.filter((child) =>
+      isFieldVisibleInMode({
+        field: child,
+        filterMode,
+        shouldIncludeAllAdvanced,
+        rootValues,
+        parentPath: flattenedObject.path,
+      }),
+    )
+    return { fields: visibleChildren, isParentDisabled }
+  }
+
+  const visibleFields = section.fields.filter((field) =>
+    isFieldVisibleInMode({
+      field,
+      filterMode,
+      shouldIncludeAllAdvanced: isSectionAdvanced,
+      rootValues,
+    }),
+  )
+  return { fields: visibleFields, isParentDisabled: false }
 }
 
 function ActionButtonRow(props: {
@@ -98,7 +162,7 @@ function PresetsBar(props: {
 }): JSX.Element | null {
   if (props.presets.length === 0) return null
   return (
-    <div data-schema-presets className="pb-4 studio-hairline-b space-y-2">
+    <div data-schema-presets className="studio-crystal p-4 space-y-2.5">
       <div className="flex items-center gap-1.5 studio-overline">
         <Sparkles className="w-3.5 h-3.5 text-[var(--studio-accent)]" />
         <span>快速模板</span>
@@ -149,91 +213,80 @@ function GroupSection(props: {
     return null
   }
 
-  const visibleFields = section.fields.filter((field) => {
-    if (filterMode === 'basic' && field.isAdvanced) return false
-    if (filterMode === 'advanced' && !isSectionAdvanced && !field.isAdvanced) return false
-    if (
-      field.effectiveSchema.visibleWhen !== undefined &&
-      !evaluateUiCondition(field.effectiveSchema.visibleWhen, rootValues)
-    ) {
-      return false
-    }
-    return true
+  const { fields: visibleFields, isParentDisabled } = resolveVisibleSectionFields({
+    section,
+    formProps: props.formProps,
+    rootValues,
+    filterMode,
   })
-
   const visibleActions = filterMode === 'advanced' && !isSectionAdvanced ? [] : section.actions
   if (visibleFields.length === 0 && visibleActions.length === 0) return null
 
   const isCollapsible = Boolean(section.spec.collapsible)
-  const fieldsGrid = (
-    <div className="grid grid-cols-1 md:grid-cols-2 gap-x-6 gap-y-4">
-      {visibleFields.map((field) => (
-        <FieldRenderer
-          key={field.dottedPath}
-          field={field}
-          rootValues={rootValues}
-          projectedSchema={props.formProps.projectedSchema}
-          rpcClient={props.formProps.rpcClient}
-          entryId={props.formProps.entryId}
-          isReadOnly={props.formProps.readOnly}
-          showAdvanced={filterMode === 'advanced'}
-          fieldErrors={props.formProps.fieldErrors}
-          onUpdateField={props.onUpdateField}
-          onNotify={props.formProps.onNotify}
-        />
-      ))}
-    </div>
+  const fieldRows = visibleFields.map((field) => (
+    <FieldRenderer
+      key={field.dottedPath}
+      field={field}
+      rootValues={rootValues}
+      projectedSchema={props.formProps.projectedSchema}
+      rpcClient={props.formProps.rpcClient}
+      entryId={props.formProps.entryId}
+      isReadOnly={props.formProps.readOnly}
+      isParentDisabled={isParentDisabled}
+      shouldShowAdvanced={filterMode === 'advanced'}
+      fieldErrors={props.formProps.fieldErrors}
+      onUpdateField={props.onUpdateField}
+      onNotify={props.formProps.onNotify}
+    />
+  ))
+
+  const titleNode = isCollapsible ? (
+    <button
+      type="button"
+      aria-expanded={!props.isCollapsed}
+      onClick={props.onToggleCollapse}
+      className="inline-flex items-center gap-1.5 text-left hover:text-[var(--studio-accent)] cursor-pointer"
+    >
+      {props.isCollapsed ? (
+        <ChevronRight className="w-3.5 h-3.5" />
+      ) : (
+        <ChevronDown className="w-3.5 h-3.5" />
+      )}
+      <span>{section.spec.title}</span>
+    </button>
+  ) : (
+    section.spec.title
   )
 
-  return (
-    <section
-      data-schema-group={section.spec.id}
-      className="pt-5 studio-hairline-t first:border-t-0 first:pt-0 space-y-3"
-    >
-      <div className="flex flex-wrap items-start justify-between gap-3">
-        <div className="min-w-0 space-y-0.5">
-          {isCollapsible ? (
-            <button
-              type="button"
-              aria-expanded={!props.isCollapsed}
-              onClick={props.onToggleCollapse}
-              className="flex items-center gap-1.5 text-left studio-overline text-[var(--studio-ink-secondary)] hover:text-[var(--studio-ink-primary)] cursor-pointer"
-            >
-              {props.isCollapsed ? (
-                <ChevronRight className="w-3.5 h-3.5" />
-              ) : (
-                <ChevronDown className="w-3.5 h-3.5" />
-              )}
-              <span>{section.spec.title}</span>
-            </button>
-          ) : (
-            <h3 className="studio-overline text-[var(--studio-ink-secondary)]">
-              {section.spec.title}
-            </h3>
-          )}
-          {section.spec.description ? (
-            <p className="text-xs text-[var(--studio-ink-muted)] truncate">
-              {section.spec.description}
-            </p>
-          ) : null}
-        </div>
-        {visibleActions.length > 0 ? (
-          <ActionButtonRow
-            actions={visibleActions}
-            rootValues={rootValues}
-            isReadOnly={Boolean(props.formProps.readOnly)}
-            runningActionId={props.runningActionId}
-            onRunAction={props.onRunAction}
-          />
-        ) : null}
-      </div>
+  const actionsNode =
+    visibleActions.length > 0 ? (
+      <ActionButtonRow
+        actions={visibleActions}
+        rootValues={rootValues}
+        isReadOnly={Boolean(props.formProps.readOnly)}
+        runningActionId={props.runningActionId}
+        onRunAction={props.onRunAction}
+      />
+    ) : undefined
 
-      {isCollapsible ? (
-        <StudioCollapse isOpen={!props.isCollapsed}>{fieldsGrid}</StudioCollapse>
-      ) : (
-        fieldsGrid
-      )}
-    </section>
+  return (
+    <div data-schema-group={section.spec.id}>
+      <StudioSectionCard
+        title={titleNode}
+        subtitle={section.spec.description}
+        actions={actionsNode}
+        hasStar={!isCollapsible}
+        isDivided={!isCollapsible}
+      >
+        {isCollapsible ? (
+          <StudioCollapse isOpen={!props.isCollapsed}>
+            <div className="divide-y divide-[var(--studio-hairline)]">{fieldRows}</div>
+          </StudioCollapse>
+        ) : (
+          fieldRows
+        )}
+      </StudioSectionCard>
+    </div>
   )
 }
 
@@ -249,7 +302,7 @@ function AdvancedSchemaSection(props: {
   readonly onRunAction: (action: ControlPlaneUiFormAction) => void
 }): JSX.Element {
   return (
-    <div className="space-y-3 pt-2">
+    <div className="space-y-4 pt-1">
       <div className="flex items-center gap-3">
         <span className="studio-overline shrink-0">高级</span>
         <div className="flex-1 h-px bg-[var(--studio-hairline)]" />
@@ -264,7 +317,7 @@ function AdvancedSchemaSection(props: {
         </StudioButton>
       </div>
       <StudioCollapse testId="schema-advanced-collapse" isOpen={props.isShowingAdvanced}>
-        <div className="space-y-5 pt-2">
+        <div className="space-y-5 pt-1">
           {props.sections.map((section) => (
             <GroupSection
               key={`${section.spec.id}-adv`}
@@ -286,9 +339,9 @@ function AdvancedSchemaSection(props: {
 }
 
 /**
- * Declarative configuration form engine rendering hairline-separated sections,
- * collapsible advanced settings, conditional fields, encrypted secret selectors,
- * and live option comboboxes.
+ * Declarative configuration form engine rendering unified full-width crystal section cards,
+ * flattened single-object groups, collapsible advanced settings, conditional fields,
+ * encrypted secret selectors, and live option comboboxes.
  */
 export function SchemaForm(props: SchemaFormProps): JSX.Element {
   const sections = useMemo(
@@ -300,7 +353,10 @@ export function SchemaForm(props: SchemaFormProps): JSX.Element {
     () => getTopLevelFormActions(props.projectedSchema),
     [props.projectedSchema],
   )
-  const hasAdvanced = useMemo(() => hasAdvancedSchemaItems(sections), [sections])
+  const hasAdvanced = useMemo(
+    () => hasAdvancedSchemaItems(sections, props.projectedSchema),
+    [props.projectedSchema, sections],
+  )
 
   const [isShowingAdvanced, setIsShowingAdvanced] = useState(false)
   const [runningActionId, setRunningActionId] = useState<string | null>(null)
@@ -340,19 +396,21 @@ export function SchemaForm(props: SchemaFormProps): JSX.Element {
       setRunningActionId(action.id)
       setActionStatus(null)
       try {
-        const params = buildActionParams(action, props.value)
+        const params = extractRpcFieldParams(action.paramsFromFields, props.value)
         const result = await invokeClientRawRpc(props.rpcClient, action.rpc, params)
         if (action.applyResultToField) {
-          const segments = action.applyResultToField.split('.').filter((seg) => seg.length > 0)
+          const segments = action.applyResultToField
+            .split('.')
+            .filter((segment) => segment.length > 0)
           props.onChange(setNestedPathValue(props.value, segments, extractActionApplyValue(result)))
         }
-        const okMessage = `「${action.label}」执行成功`
-        setActionStatus({ tone: 'success', message: okMessage })
-        props.onNotify?.(okMessage, 'success')
+        const successMessage = `「${action.label}」执行成功`
+        setActionStatus({ tone: 'success', message: successMessage })
+        props.onNotify?.(successMessage, 'success')
       } catch (error: unknown) {
-        const errMsg = extractErrorMessage(error, '操作执行失败')
-        setActionStatus({ tone: 'error', message: `「${action.label}」失败：${errMsg}` })
-        props.onNotify?.(errMsg, 'error')
+        const errorMessage = extractErrorMessage(error, '操作执行失败')
+        setActionStatus({ tone: 'error', message: `「${action.label}」失败：${errorMessage}` })
+        props.onNotify?.(errorMessage, 'error')
       } finally {
         setRunningActionId(null)
       }
@@ -368,7 +426,7 @@ export function SchemaForm(props: SchemaFormProps): JSX.Element {
     return (
       <div
         data-schema-form-empty
-        className="px-4 py-6 text-center text-xs text-[var(--studio-ink-muted)] rounded-[var(--studio-radius-md)] border border-dashed border-[var(--studio-hairline-strong)]"
+        className="studio-crystal px-4 py-8 text-center text-xs text-[var(--studio-ink-muted)]"
       >
         该插件无需额外配置项，启用后即可运行。
       </div>
@@ -402,7 +460,10 @@ export function SchemaForm(props: SchemaFormProps): JSX.Element {
             actionStatus.tone === 'success' ? STUDIO_TONE_CLASSES.ok : STUDIO_TONE_CLASSES.danger
           }`}
         >
-          <LunarDiamondDot tone={actionStatus.tone === 'success' ? 'ok' : 'danger'} sizePx={5} />
+          <LunarDiamondDot
+            tone={actionStatus.tone === 'success' ? 'ok' : 'danger'}
+            sizePx={STATUS_DOT_SIZE_PX}
+          />
           <span>{actionStatus.message}</span>
         </div>
       ) : null}

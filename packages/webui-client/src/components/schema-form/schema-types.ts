@@ -8,6 +8,7 @@ import type {
   ControlPlaneUiPresetSpec,
 } from '@elysia-ai/webui/contracts'
 import type { ControlPlaneRpcClient } from '../../lib/rpc-client.ts'
+import { readUiFieldValue } from '../../lib/ui-condition.ts'
 
 /** Canonical widget identifiers recognized by `<SchemaForm />`. */
 export type SchemaWidgetKind =
@@ -130,14 +131,109 @@ export interface SchemaFormProps {
 
 const DEFAULT_GROUP_ID = '__default__'
 const DEFAULT_GROUP_TITLE = '基础配置'
+const DEFAULT_GROUP_ORDER = -1
 const MAX_SEGMENTED_ENUM_CHOICES = 4
 const FALLBACK_FIELD_ORDER = 1_000
 const FALLBACK_GROUP_ORDER = 500
 const SECRET_FIELD_NAME_PATTERN = /(?:api[_-]?key|token|secret|password|passwd|private[_-]?key)/i
+const FIELD_PATH_SEGMENT_PATTERN = /[./]/
+const WIDE_WIDGET_KINDS: ReadonlySet<SchemaWidgetKind> = new Set([
+  'object',
+  'object-list',
+  'kv-table',
+  'textarea',
+  'code',
+  'tags',
+  'multi-select',
+])
+
+/** Check whether an unknown value is a non-null plain object record. */
+export function isPlainRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value)
+}
 
 /** Check whether a value is a non-null plain JSON schema object. */
 export function isJsonSchemaNode(value: unknown): value is JsonSchemaNode {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
+  return isPlainRecord(value)
+}
+
+/**
+ * Extract an RPC parameter map from `paramsFromFields` paths against the live form values.
+ *
+ * @param paramsFromFields - Field path expressions declared by an RPC action or `optionsSource`.
+ * @param rootValues - Current root form values.
+ * @param parentPath - Optional parent path segments for relative lookups.
+ * @returns Plain parameter object keyed by each path's leaf segment.
+ */
+export function extractRpcFieldParams(
+  paramsFromFields: readonly string[] | undefined,
+  rootValues: Readonly<Record<string, unknown>>,
+  parentPath?: readonly string[],
+): Readonly<Record<string, unknown>> {
+  const params: Record<string, unknown> = {}
+  for (const fieldPath of paramsFromFields ?? []) {
+    const fieldValue = readUiFieldValue(rootValues, fieldPath, parentPath)
+    if (fieldValue !== undefined) {
+      const leafKey = fieldPath.split(FIELD_PATH_SEGMENT_PATTERN).pop() ?? fieldPath
+      params[leafKey] = fieldValue
+    }
+  }
+  return params
+}
+
+function cloneSchemaDefault(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map((item) => cloneSchemaDefault(item))
+  }
+  if (isJsonSchemaNode(value)) {
+    const copy: Record<string, unknown> = {}
+    for (const [key, child] of Object.entries(value)) {
+      copy[key] = cloneSchemaDefault(child)
+    }
+    return copy
+  }
+  return value
+}
+
+function extractObjectDefaults(objectSchema: JsonSchemaNode): Record<string, unknown> | undefined {
+  const properties = objectSchema.properties
+  if (!properties) return undefined
+  const defaults: Record<string, unknown> = {}
+  let hasAnyDefault = false
+  for (const [key, rawChild] of Object.entries(properties)) {
+    if (!isJsonSchemaNode(rawChild)) continue
+    const childDefault = extractNodeDefault(rawChild)
+    if (childDefault !== undefined) {
+      defaults[key] = childDefault
+      hasAnyDefault = true
+    }
+  }
+  return hasAnyDefault ? defaults : undefined
+}
+
+function extractNodeDefault(rawNode: JsonSchemaNode): unknown {
+  const effective = unwrapEffectiveSchema(rawNode)
+  if (effective.default !== undefined) {
+    return cloneSchemaDefault(effective.default)
+  }
+  if (resolvePrimarySchemaType(effective) === 'object' && effective.properties !== undefined) {
+    return extractObjectDefaults(effective)
+  }
+  return undefined
+}
+
+/**
+ * Extract a cloned default configuration object from a projected plugin config schema,
+ * recursing into nested `object` properties whenever defaults exist.
+ *
+ * @param schema - Projected schema returned by `plugins/getDetail`, or null/undefined.
+ * @returns Plain config object pre-populated with schema defaults (`{}` when none exist).
+ */
+export function buildSchemaDefaultConfig(
+  schema: ControlPlaneProjectedConfigSchema | null | undefined,
+): Record<string, unknown> {
+  if (!schema || !isJsonSchemaNode(schema.jsonSchema)) return {}
+  return extractObjectDefaults(schema.jsonSchema) ?? {}
 }
 
 function isNullSchemaBranch(branch: JsonSchemaNode): boolean {
@@ -156,20 +252,18 @@ export function unwrapEffectiveSchema(node: JsonSchemaNode): JsonSchemaNode {
   if (!unionBranches || unionBranches.length === 0) return node
 
   const nonNullBranches = unionBranches.filter((branch) => !isNullSchemaBranch(branch))
-  if (nonNullBranches.length === 1) {
-    const inner = nonNullBranches[0]
-    if (inner !== undefined) {
-      return {
-        ...inner,
-        ...node,
-        type: inner.type ?? node.type,
-        enum: inner.enum ?? node.enum,
-        properties: inner.properties ?? node.properties,
-        items: inner.items ?? node.items,
-        additionalProperties: inner.additionalProperties ?? node.additionalProperties,
-        minimum: inner.minimum ?? node.minimum,
-        maximum: inner.maximum ?? node.maximum,
-      }
+  const [soleBranch] = nonNullBranches
+  if (nonNullBranches.length === 1 && soleBranch !== undefined) {
+    return {
+      ...soleBranch,
+      ...node,
+      type: soleBranch.type ?? node.type,
+      enum: soleBranch.enum ?? node.enum,
+      properties: soleBranch.properties ?? node.properties,
+      items: soleBranch.items ?? node.items,
+      additionalProperties: soleBranch.additionalProperties ?? node.additionalProperties,
+      minimum: soleBranch.minimum ?? node.minimum,
+      maximum: soleBranch.maximum ?? node.maximum,
     }
   }
 
@@ -301,14 +395,7 @@ export function resolveObjectFields(
       effective.reloadTier ??
       projected.reloadTiers[dottedPath] ??
       projected.reloadTiers[`/${path.join('/')}`]
-    const isWideWidget =
-      widget === 'object' ||
-      widget === 'object-list' ||
-      widget === 'kv-table' ||
-      widget === 'textarea' ||
-      widget === 'code' ||
-      widget === 'tags' ||
-      widget === 'multi-select'
+    const isWideWidget = WIDE_WIDGET_KINDS.has(widget)
 
     fields.push({
       key,
@@ -376,7 +463,7 @@ export function buildResolvedGroupSections(
       spec: {
         id: DEFAULT_GROUP_ID,
         title: DEFAULT_GROUP_TITLE,
-        order: -1,
+        order: DEFAULT_GROUP_ORDER,
       },
       fields: defaultFields,
       actions: [],
@@ -409,15 +496,44 @@ export function getTopLevelFormActions(
 }
 
 /**
+ * Resolve the effective single-object field when a group section wraps exactly one nested
+ * `object` field with declared child properties, eliminating duplicate section headings.
+ *
+ * @param section - Group section candidate.
+ * @returns The sole object field to flatten, or `null` if the section should render normally.
+ */
+export function getFlattenedSoleObjectField(
+  section: ResolvedGroupSection,
+): ResolvedFieldSpec | null {
+  if (section.fields.length !== 1) return null
+  const soleField = section.fields[0]
+  if (soleField?.widget !== 'object') return null
+  const properties = soleField.effectiveSchema.properties
+  if (!properties || Object.keys(properties).length === 0) return null
+  return soleField
+}
+
+/**
  * Check whether any field or group in the projected schema is flagged `advanced: true`.
  *
  * @param sections - Resolved group sections.
+ * @param projected - Optional projected schema used to inspect flattened single-object children.
  * @returns `true` if the Advanced Settings toggle should be displayed.
  */
-export function hasAdvancedSchemaItems(sections: readonly ResolvedGroupSection[]): boolean {
-  return sections.some(
-    (section) => Boolean(section.spec.advanced) || section.fields.some((field) => field.isAdvanced),
-  )
+export function hasAdvancedSchemaItems(
+  sections: readonly ResolvedGroupSection[],
+  projected?: ControlPlaneProjectedConfigSchema,
+): boolean {
+  return sections.some((section) => {
+    if (section.spec.advanced) return true
+    if (section.fields.some((field) => field.isAdvanced)) return true
+    if (!projected) return false
+    const flattened = getFlattenedSoleObjectField(section)
+    if (!flattened) return false
+    return resolveObjectFields(flattened.effectiveSchema, flattened.path, projected).some(
+      (child) => child.isAdvanced,
+    )
+  })
 }
 
 /** Return top-level presets declared by the projected schema. */

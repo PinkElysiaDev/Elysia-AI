@@ -2,8 +2,9 @@ import type { ControlPlaneProjectedConfigSchema } from '@elysia-ai/webui/contrac
 import { ArrowDown, ArrowUp, Plus, Trash2, X } from 'lucide-react'
 import { type JSX, useRef, useState } from 'react'
 import type { ControlPlaneRpcClient } from '../../lib/rpc-client.ts'
-import { StudioButton } from '../ui/index.ts'
+import { StudioButton, StudioInput } from '../ui/index.ts'
 import {
+  isPlainRecord,
   type JsonSchemaNode,
   resolveObjectFields,
   type SchemaFormNotifyFn,
@@ -11,10 +12,8 @@ import {
 } from './schema-types.ts'
 
 const MAX_TAG_LENGTH = 256
-
-function isPlainRecord(value: unknown): value is Record<string, unknown> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
-}
+const TAG_SPLIT_PATTERN = /[\n,]/
+const ITEM_KEY_PREFIX = 'item_'
 
 /** Editable string tag chips widget for `string[]` config fields. */
 export function TagsField(props: {
@@ -27,7 +26,7 @@ export function TagsField(props: {
 
   const commitTokens = (raw: string): void => {
     const parts = raw
-      .split(/[\n,]/)
+      .split(TAG_SPLIT_PATTERN)
       .map((part) => part.trim())
       .filter((part) => part.length > 0 && part.length <= MAX_TAG_LENGTH)
     if (parts.length === 0) return
@@ -65,8 +64,9 @@ export function TagsField(props: {
       ) : null}
       {!props.isDisabled ? (
         <div className="flex items-center gap-1.5">
-          <input
+          <StudioInput
             type="text"
+            isMono
             value={draft}
             onChange={(event) => setDraft(event.target.value)}
             onKeyDown={(event) => {
@@ -76,7 +76,7 @@ export function TagsField(props: {
               }
             }}
             placeholder={props.placeholder ?? '输入条目后按回车添加（支持逗号分隔）'}
-            className="studio-input studio-mono flex-1"
+            className="flex-1"
           />
           <StudioButton
             variant="secondary"
@@ -103,16 +103,16 @@ export function KvTableField(props: {
   const [newValue, setNewValue] = useState('')
 
   const entries: readonly (readonly [string, string])[] = Object.entries(props.value).map(
-    ([k, v]) => [k, v === undefined ? '' : String(v)] as const,
+    ([entryKey, rawValue]) => [entryKey, rawValue === undefined ? '' : String(rawValue)] as const,
   )
 
-  const updateKey = (oldKey: string, nextKey: string, val: string): void => {
+  const updateEntry = (oldKey: string, nextKey: string, nextValue: string): void => {
     const updated: Record<string, string> = {}
-    for (const [k, v] of entries) {
-      if (k === oldKey) {
-        if (nextKey.length > 0) updated[nextKey] = val
+    for (const [entryKey, entryValue] of entries) {
+      if (entryKey === oldKey) {
+        if (nextKey.length > 0) updated[nextKey] = nextValue
       } else {
-        updated[k] = v
+        updated[entryKey] = entryValue
       }
     }
     props.onChange(updated)
@@ -120,8 +120,8 @@ export function KvTableField(props: {
 
   const removeKey = (targetKey: string): void => {
     const updated: Record<string, string> = {}
-    for (const [k, v] of entries) {
-      if (k !== targetKey) updated[k] = v
+    for (const [entryKey, entryValue] of entries) {
+      if (entryKey !== targetKey) updated[entryKey] = entryValue
     }
     props.onChange(updated)
   }
@@ -130,7 +130,7 @@ export function KvTableField(props: {
     const trimmedKey = newKey.trim()
     if (trimmedKey.length === 0) return
     const updated: Record<string, string> = {}
-    for (const [k, v] of entries) updated[k] = v
+    for (const [entryKey, entryValue] of entries) updated[entryKey] = entryValue
     updated[trimmedKey] = newValue
     props.onChange(updated)
     setNewKey('')
@@ -145,21 +145,23 @@ export function KvTableField(props: {
       {entries.length === 0 ? (
         <div className="px-3 py-2 text-xs text-[var(--studio-ink-muted)]">暂无键值对条目</div>
       ) : (
-        entries.map(([key, val]) => (
-          <div key={key} className="grid grid-cols-[1fr_1.4fr_auto] gap-2 p-2 items-center">
-            <input
+        entries.map(([entryKey, entryValue]) => (
+          <div key={entryKey} className="grid grid-cols-[1fr_1.4fr_auto] gap-2 p-2 items-center">
+            <StudioInput
               type="text"
+              isMono
               disabled={props.isDisabled}
-              value={key}
-              onChange={(event) => updateKey(key, event.target.value, val)}
-              className="studio-input studio-mono h-7"
+              value={entryKey}
+              onChange={(event) => updateEntry(entryKey, event.target.value, entryValue)}
+              className="!h-7"
             />
-            <input
+            <StudioInput
               type={props.isSecret ? 'password' : 'text'}
+              isMono
               disabled={props.isDisabled}
-              value={val}
-              onChange={(event) => updateKey(key, key, event.target.value)}
-              className="studio-input studio-mono h-7"
+              value={entryValue}
+              onChange={(event) => updateEntry(entryKey, entryKey, event.target.value)}
+              className="!h-7"
             />
             {!props.isDisabled ? (
               <StudioButton
@@ -167,8 +169,8 @@ export function KvTableField(props: {
                 size="xs"
                 isIconOnly
                 icon={Trash2}
-                aria-label={`删除 ${key}`}
-                onClick={() => removeKey(key)}
+                aria-label={`删除 ${entryKey}`}
+                onClick={() => removeKey(entryKey)}
               />
             ) : (
               <span />
@@ -179,15 +181,17 @@ export function KvTableField(props: {
 
       {!props.isDisabled ? (
         <div className="grid grid-cols-[1fr_1.4fr_auto] gap-2 p-2 items-center bg-[var(--studio-surface-subtle)]">
-          <input
+          <StudioInput
             type="text"
+            isMono
             value={newKey}
             onChange={(event) => setNewKey(event.target.value)}
             placeholder="键名"
-            className="studio-input studio-mono h-7"
+            className="!h-7"
           />
-          <input
+          <StudioInput
             type={props.isSecret ? 'password' : 'text'}
+            isMono
             value={newValue}
             onChange={(event) => setNewValue(event.target.value)}
             onKeyDown={(event) => {
@@ -197,7 +201,7 @@ export function KvTableField(props: {
               }
             }}
             placeholder={props.isSecret ? '密钥值' : '值'}
-            className="studio-input studio-mono h-7"
+            className="!h-7"
           />
           <StudioButton variant="secondary" size="xs" icon={Plus} onClick={appendPair}>
             新增
@@ -223,8 +227,8 @@ export type NestedFieldRendererDelegate = (params: {
 
 function buildDefaultObjectFromSchema(objectSchema: JsonSchemaNode): Record<string, unknown> {
   const result: Record<string, unknown> = {}
-  const props = objectSchema.properties ?? {}
-  for (const [key, rawNode] of Object.entries(props)) {
+  const properties = objectSchema.properties ?? {}
+  for (const [key, rawNode] of Object.entries(properties)) {
     const node = unwrapEffectiveSchema(rawNode)
     if (node.default !== undefined) {
       result[key] = node.default
@@ -261,7 +265,7 @@ export function ObjectListField(props: {
   const itemKeysRef = useRef<string[]>([])
   const allocateItemKey = (): string => {
     nextUidRef.current += 1
-    return `item_${String(nextUidRef.current)}`
+    return `${ITEM_KEY_PREFIX}${String(nextUidRef.current)}`
   }
   while (itemKeysRef.current.length < normalizedItems.length) {
     itemKeysRef.current.push(allocateItemKey())
@@ -270,7 +274,7 @@ export function ObjectListField(props: {
     itemKeysRef.current = itemKeysRef.current.slice(0, normalizedItems.length)
   }
 
-  const handleMove = (index: number, delta: -1 | 1): void => {
+  const moveItem = (index: number, delta: -1 | 1): void => {
     const target = index + delta
     if (target < 0 || target >= normalizedItems.length) return
     const copy = [...normalizedItems]
@@ -293,12 +297,12 @@ export function ObjectListField(props: {
     props.onChange(copy)
   }
 
-  const handleDelete = (index: number): void => {
+  const deleteItem = (index: number): void => {
     itemKeysRef.current.splice(index, 1)
-    props.onChange(normalizedItems.filter((_, idx) => idx !== index))
+    props.onChange(normalizedItems.filter((_, itemIndex) => itemIndex !== index))
   }
 
-  const handleAdd = (): void => {
+  const addItem = (): void => {
     itemKeysRef.current.push(allocateItemKey())
     props.onChange([...normalizedItems, buildDefaultObjectFromSchema(resolvedItemSchema)])
   }
@@ -313,9 +317,10 @@ export function ObjectListField(props: {
         <div className="divide-y divide-[var(--studio-hairline)] studio-hairline-t studio-hairline-b">
           {normalizedItems.map((item, index) => {
             const stableKey = itemKeysRef.current[index] as string
+            const rawHeadline = titleKey !== undefined ? item[titleKey] : undefined
             const headline =
-              titleKey !== undefined && typeof item[titleKey] === 'string' && item[titleKey]
-                ? String(item[titleKey])
+              typeof rawHeadline === 'string' && rawHeadline.length > 0
+                ? rawHeadline
                 : `条目 #${String(index + 1)}`
             return (
               <div key={stableKey} data-item-key={stableKey} className="py-3 space-y-2.5">
@@ -332,7 +337,7 @@ export function ObjectListField(props: {
                         icon={ArrowUp}
                         disabled={index === 0}
                         aria-label="上移"
-                        onClick={() => handleMove(index, -1)}
+                        onClick={() => moveItem(index, -1)}
                       />
                       <StudioButton
                         variant="ghost"
@@ -341,7 +346,7 @@ export function ObjectListField(props: {
                         icon={ArrowDown}
                         disabled={index === normalizedItems.length - 1}
                         aria-label="下移"
-                        onClick={() => handleMove(index, 1)}
+                        onClick={() => moveItem(index, 1)}
                       />
                       <StudioButton
                         variant="danger-ghost"
@@ -349,7 +354,7 @@ export function ObjectListField(props: {
                         isIconOnly
                         icon={Trash2}
                         aria-label="删除条目"
-                        onClick={() => handleDelete(index)}
+                        onClick={() => deleteItem(index)}
                       />
                     </div>
                   ) : null}
@@ -376,7 +381,7 @@ export function ObjectListField(props: {
       )}
 
       {!props.isDisabled ? (
-        <StudioButton variant="secondary" size="sm" icon={Plus} onClick={handleAdd}>
+        <StudioButton variant="secondary" size="sm" icon={Plus} onClick={addItem}>
           新增条目
         </StudioButton>
       ) : null}

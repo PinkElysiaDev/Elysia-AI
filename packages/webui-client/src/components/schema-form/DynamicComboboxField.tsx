@@ -13,10 +13,11 @@ import {
 } from 'react'
 import { extractErrorMessage } from '../../lib/display-labels.ts'
 import { type ControlPlaneRpcClient, invokeClientRawRpc } from '../../lib/rpc-client.ts'
-import { readUiFieldValue } from '../../lib/ui-condition.ts'
-import { StudioButton } from '../ui/index.ts'
+import { StudioButton, StudioInput } from '../ui/index.ts'
+import { extractRpcFieldParams, isPlainRecord } from './schema-types.ts'
 
 const DEFAULT_ITEMS_PATH = 'items'
+const NO_HIGHLIGHTED_OPTION = -1
 
 /** Single normalized option item extracted from an RPC `optionsSource` response. */
 export interface DynamicComboboxOption {
@@ -46,18 +47,16 @@ export interface DynamicComboboxFieldProps {
   readonly isDisabled?: boolean
 }
 
-function isRecord(value: unknown): value is Readonly<Record<string, unknown>> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
-}
-
 function extractItemsArray(payload: unknown, itemsPath: string | undefined): readonly unknown[] {
   if (Array.isArray(payload)) return payload
-  if (!isRecord(payload)) return []
-  const segments = (itemsPath ?? DEFAULT_ITEMS_PATH).split('.').filter((seg) => seg.length > 0)
+  if (!isPlainRecord(payload)) return []
+  const segments = (itemsPath ?? DEFAULT_ITEMS_PATH)
+    .split('.')
+    .filter((segment) => segment.length > 0)
   let cursor: unknown = payload
-  for (const seg of segments) {
-    if (!isRecord(cursor)) return []
-    cursor = cursor[seg]
+  for (const segment of segments) {
+    if (!isPlainRecord(cursor)) return []
+    cursor = cursor[segment]
   }
   return Array.isArray(cursor) ? cursor : []
 }
@@ -68,41 +67,27 @@ function mapOptionsFromResponse(
 ): readonly DynamicComboboxOption[] {
   const rawItems = extractItemsArray(payload, source.itemsPath)
   const options: DynamicComboboxOption[] = []
-  const seen = new Set<string>()
+  const seenValues = new Set<string>()
   for (const item of rawItems) {
-    if (!isRecord(item)) continue
+    if (!isPlainRecord(item)) continue
     const rawValue = item[source.valueField]
     if (typeof rawValue !== 'string' && typeof rawValue !== 'number') continue
-    const strValue = String(rawValue)
-    if (seen.has(strValue)) continue
-    seen.add(strValue)
+    const serializedValue = String(rawValue)
+    if (seenValues.has(serializedValue)) continue
+    seenValues.add(serializedValue)
     const rawLabel = item[source.labelField]
-    const rawDesc = source.descriptionField ? item[source.descriptionField] : undefined
+    const rawDescription = source.descriptionField ? item[source.descriptionField] : undefined
     const rawGroup = source.groupField ? item[source.groupField] : undefined
     options.push({
-      value: strValue,
-      label: typeof rawLabel === 'string' && rawLabel.length > 0 ? rawLabel : strValue,
-      ...(typeof rawDesc === 'string' && rawDesc.length > 0 ? { description: rawDesc } : {}),
+      value: serializedValue,
+      label: typeof rawLabel === 'string' && rawLabel.length > 0 ? rawLabel : serializedValue,
+      ...(typeof rawDescription === 'string' && rawDescription.length > 0
+        ? { description: rawDescription }
+        : {}),
       ...(typeof rawGroup === 'string' && rawGroup.length > 0 ? { group: rawGroup } : {}),
     })
   }
   return options
-}
-
-function buildRpcParams(
-  source: ControlPlaneUiOptionsSource,
-  rootValues: Readonly<Record<string, unknown>>,
-  parentPath: readonly string[],
-): Readonly<Record<string, unknown>> {
-  const params: Record<string, unknown> = {}
-  for (const fieldPath of source.paramsFromFields ?? []) {
-    const val = readUiFieldValue(rootValues, fieldPath, parentPath)
-    if (val !== undefined) {
-      const leafKey = fieldPath.split(/[./]/).pop() ?? fieldPath
-      params[leafKey] = val
-    }
-  }
-  return params
 }
 
 /**
@@ -117,11 +102,18 @@ export function DynamicComboboxField(props: DynamicComboboxFieldProps): JSX.Elem
   const [isLoading, setIsLoading] = useState(false)
   const [errorMessage, setErrorMessage] = useState<string | null>(null)
   const [isOpen, setIsOpen] = useState(false)
-  const [highlightedIndex, setHighlightedIndex] = useState(-1)
+  const [highlightedIndex, setHighlightedIndex] = useState(NO_HIGHLIGHTED_OPTION)
 
   const rpcParamsKey = useMemo(
-    () => JSON.stringify(buildRpcParams(props.optionsSource, props.rootValues, props.parentPath)),
-    [props.optionsSource, props.rootValues, props.parentPath],
+    () =>
+      JSON.stringify(
+        extractRpcFieldParams(
+          props.optionsSource.paramsFromFields,
+          props.rootValues,
+          props.parentPath,
+        ),
+      ),
+    [props.optionsSource.paramsFromFields, props.rootValues, props.parentPath],
   )
 
   const loadOptions = useCallback(async () => {
@@ -150,31 +142,35 @@ export function DynamicComboboxField(props: DynamicComboboxFieldProps): JSX.Elem
     const query = props.value.trim().toLowerCase()
     if (query.length === 0) return options
     return options.filter(
-      (opt) =>
-        opt.value.toLowerCase().includes(query) ||
-        opt.label.toLowerCase().includes(query) ||
-        (opt.description?.toLowerCase().includes(query) ?? false),
+      (option) =>
+        option.value.toLowerCase().includes(query) ||
+        option.label.toLowerCase().includes(query) ||
+        (option.description?.toLowerCase().includes(query) ?? false),
     )
   }, [options, props.value])
 
   const selectOption = (nextValue: string): void => {
     props.onChange(nextValue)
     setIsOpen(false)
-    setHighlightedIndex(-1)
+    setHighlightedIndex(NO_HIGHLIGHTED_OPTION)
   }
 
   const handleInputBlur = (event: FocusEvent<HTMLInputElement>): void => {
     const nextTarget = event.relatedTarget as Node | null
     if (nextTarget !== null && containerRef.current?.contains(nextTarget)) return
     setIsOpen(false)
-    setHighlightedIndex(-1)
+    setHighlightedIndex(NO_HIGHLIGHTED_OPTION)
   }
 
   const moveHighlight = (delta: 1 | -1): void => {
     if (!isOpen) {
       setIsOpen(true)
       setHighlightedIndex(
-        filteredOptions.length === 0 ? -1 : delta === 1 ? 0 : filteredOptions.length - 1,
+        filteredOptions.length === 0
+          ? NO_HIGHLIGHTED_OPTION
+          : delta === 1
+            ? 0
+            : filteredOptions.length - 1,
       )
       return
     }
@@ -190,7 +186,7 @@ export function DynamicComboboxField(props: DynamicComboboxFieldProps): JSX.Elem
       if (!isOpen) return
       event.preventDefault()
       setIsOpen(false)
-      setHighlightedIndex(-1)
+      setHighlightedIndex(NO_HIGHLIGHTED_OPTION)
       return
     }
     if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
@@ -215,9 +211,10 @@ export function DynamicComboboxField(props: DynamicComboboxFieldProps): JSX.Elem
     <div ref={containerRef} className="relative space-y-1" data-schema-widget="combobox">
       <div className="flex items-center gap-1.5">
         <div className="relative flex-1">
-          <input
+          <StudioInput
             id={inputId}
             type="text"
+            isMono
             role="combobox"
             aria-expanded={isOpen}
             aria-controls={isOpen ? listboxId : undefined}
@@ -232,9 +229,9 @@ export function DynamicComboboxField(props: DynamicComboboxFieldProps): JSX.Elem
             onChange={(event) => {
               props.onChange(event.target.value)
               setIsOpen(true)
-              setHighlightedIndex(-1)
+              setHighlightedIndex(NO_HIGHLIGHTED_OPTION)
             }}
-            className="studio-input studio-mono pr-7"
+            className="pr-7"
           />
           <button
             type="button"
@@ -279,19 +276,19 @@ export function DynamicComboboxField(props: DynamicComboboxFieldProps): JSX.Elem
               {isLoading ? '正在加载候选项...' : '暂无匹配项，可直接手动输入'}
             </div>
           ) : (
-            filteredOptions.map((opt, index) => {
-              const isSelected = opt.value === props.value
+            filteredOptions.map((option, index) => {
+              const isSelected = option.value === props.value
               const isHighlighted = index === highlightedIndex
               return (
                 <button
-                  key={opt.value}
+                  key={option.value}
                   id={`${listboxId}-opt-${String(index)}`}
                   type="button"
                   role="option"
                   aria-selected={isSelected}
                   onPointerDown={(event) => {
                     event.preventDefault()
-                    selectOption(opt.value)
+                    selectOption(option.value)
                   }}
                   className={`w-full text-left px-3 py-1.5 text-xs flex flex-col gap-0.5 cursor-pointer ${
                     isSelected || isHighlighted
@@ -300,15 +297,15 @@ export function DynamicComboboxField(props: DynamicComboboxFieldProps): JSX.Elem
                   }`}
                 >
                   <div className="flex items-center justify-between gap-2">
-                    <span className="font-medium truncate">{opt.label}</span>
-                    {opt.group ? (
+                    <span className="font-medium truncate">{option.label}</span>
+                    {option.group ? (
                       <span className="text-[10px] px-1.5 py-0.5 rounded-[var(--studio-radius-xs)] bg-[var(--studio-surface-subtle)] text-[var(--studio-ink-muted)] shrink-0">
-                        {opt.group}
+                        {option.group}
                       </span>
                     ) : null}
                   </div>
                   <div className="text-[11px] studio-mono opacity-75 truncate">
-                    {opt.description ? `${opt.value} · ${opt.description}` : opt.value}
+                    {option.description ? `${option.value} · ${option.description}` : option.value}
                   </div>
                 </button>
               )

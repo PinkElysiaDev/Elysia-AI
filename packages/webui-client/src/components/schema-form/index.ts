@@ -4,9 +4,12 @@ export { SchemaForm } from './SchemaForm.tsx'
 export { SecretVaultField, type SecretVaultFieldProps } from './SecretVaultField.tsx'
 export {
   buildResolvedGroupSections,
+  buildSchemaDefaultConfig,
+  getFlattenedSoleObjectField,
   getSchemaPresets,
   getTopLevelFormActions,
   hasAdvancedSchemaItems,
+  isPlainRecord,
   type JsonSchemaNode,
   type ResolvedFieldSpec,
   type ResolvedGroupSection,
