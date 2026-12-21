@@ -24,6 +24,7 @@ import {
   coerceEntryFilterAst,
   compilePresetToFilter,
   decompileFilterToPreset,
+  KNOWN_SCOPE_PLATFORMS,
   PluginScopePresetMode,
   summarizePluginScope,
 } from '../src/lib/filter-preset-codec.ts'
@@ -57,6 +58,11 @@ const MOCK_MCP_WEATHER_URL = 'https://mcp.example.com/weather'
 const FIXED_TIMESTAMP_MS = 1_760_000_000_000
 const MCP_TOKEN_TTL_MS = 60_000
 const HTTP_SERVICE_UNAVAILABLE = 503
+const EXISTING_SESSION_KEY = 'webui:existing'
+const HISTORY_BUTTON_LABEL = '会话历史'
+const NEW_CHAT_BUTTON_LABEL = '新对话'
+const DEMO_GUILD_SCOPE_ID = 'onebot:777'
+const DEMO_GUILD_RULE_TEXT = `guild:${DEMO_GUILD_SCOPE_ID}`
 
 const TEST_OWNER_PRINCIPAL = {
   id: 'u-owner',
@@ -301,7 +307,7 @@ function createAgentWorkspaceRpcStub(
           items: [
             {
               id: 'sess-existing',
-              conversationKey: 'webui:existing',
+              conversationKey: EXISTING_SESSION_KEY,
               platform: 'webui',
               botId: 'control-plane',
               channelId: 'console',
@@ -389,7 +395,7 @@ function createPluginScopeRpcStub(recorder: {
     {
       id: 'rule-1',
       scopeType: 'guild',
-      scopeId: 'onebot:777',
+      scopeId: DEMO_GUILD_SCOPE_ID,
       pluginId: 'live-studio',
       enabled: true,
       filter: null,
@@ -659,7 +665,6 @@ describe('router.ts WebUI 3.0 URL parsing, formatting, alias matching, and stati
     expect(parseStudioLocation('/nav/', '')).toEqual({ kind: StudioRouteKind.CHAT })
     expect(parseStudioLocation('/unknown-path', '')).toEqual({ kind: StudioRouteKind.CHAT })
 
-    // Legacy deep-link aliases
     expect(parseStudioLocation('/filters', '')).toEqual({
       kind: StudioRouteKind.PLUGIN_DETAIL,
       packageName: PLUGIN_RUNTIME,
@@ -686,7 +691,6 @@ describe('router.ts WebUI 3.0 URL parsing, formatting, alias matching, and stati
       tab: 'inspector',
     })
 
-    // Base path stripping
     expect(parseStudioLocation('/studio', '', '/studio')).toEqual({ kind: StudioRouteKind.CHAT })
     expect(parseStudioLocation('/studio/plugins/', '?tab=system', '/studio/')).toEqual({
       kind: StudioRouteKind.PLUGINS,
@@ -861,29 +865,29 @@ describe('AgentWorkspacePage Agent-first ergonomics', () => {
     fireEvent.click(setupCta)
     expect(onOpenQuickSetup).toHaveBeenCalledTimes(1)
 
-    expect(screen.getAllByRole('button', { name: '会话历史' })).toHaveLength(1)
-    expect(screen.getAllByRole('button', { name: '新对话' })).toHaveLength(1)
-    const openHistoryBtn = screen.getByRole('button', { name: '会话历史' })
+    expect(screen.getAllByRole('button', { name: HISTORY_BUTTON_LABEL })).toHaveLength(1)
+    expect(screen.getAllByRole('button', { name: NEW_CHAT_BUTTON_LABEL })).toHaveLength(1)
+    const openHistoryBtn = screen.getByRole('button', { name: HISTORY_BUTTON_LABEL })
     expect(openHistoryBtn.getAttribute('aria-pressed')).toBe('false')
     fireEvent.click(openHistoryBtn)
 
-    expect(screen.getAllByRole('button', { name: '会话历史' })).toHaveLength(1)
-    expect(screen.getAllByRole('button', { name: '新对话' })).toHaveLength(1)
-    const closeHistoryBtn = screen.getByRole('button', { name: '会话历史' })
+    expect(screen.getAllByRole('button', { name: HISTORY_BUTTON_LABEL })).toHaveLength(1)
+    expect(screen.getAllByRole('button', { name: NEW_CHAT_BUTTON_LABEL })).toHaveLength(1)
+    const closeHistoryBtn = screen.getByRole('button', { name: HISTORY_BUTTON_LABEL })
     expect(closeHistoryBtn.getAttribute('aria-pressed')).toBe('true')
-    expect(await screen.findByTitle('webui:existing')).toBeTruthy()
+    expect(await screen.findByTitle(EXISTING_SESSION_KEY)).toBeTruthy()
 
     fireEvent.click(closeHistoryBtn)
-    const reopenedHistoryBtn = screen.getByRole('button', { name: '会话历史' })
+    const reopenedHistoryBtn = screen.getByRole('button', { name: HISTORY_BUTTON_LABEL })
     expect(reopenedHistoryBtn.getAttribute('aria-pressed')).toBe('false')
-    expect(screen.queryByTitle('webui:existing')).toBeNull()
+    expect(screen.queryByTitle(EXISTING_SESSION_KEY)).toBeNull()
 
     fireEvent.click(reopenedHistoryBtn)
-    expect(screen.getByRole('button', { name: '会话历史' }).getAttribute('aria-pressed')).toBe(
-      'true',
-    )
-    fireEvent.click(await screen.findByTitle('webui:existing'))
-    fireEvent.click(screen.getByRole('button', { name: '新对话' }))
+    expect(
+      screen.getByRole('button', { name: HISTORY_BUTTON_LABEL }).getAttribute('aria-pressed'),
+    ).toBe('true')
+    fireEvent.click(await screen.findByTitle(EXISTING_SESSION_KEY))
+    fireEvent.click(screen.getByRole('button', { name: NEW_CHAT_BUTTON_LABEL }))
 
     fireEvent.click(screen.getByRole('button', { name: '查看当前运行状态与可用工具' }))
     await waitFor(() => expect(submitted).toHaveLength(1))
@@ -926,8 +930,8 @@ describe('McpInspectorPanel server lifecycle, parameter table, rollback issues, 
     const reloadButton = screen.getByRole('button', { name: '重载 MCP 服务 fs-tools' })
     fireEvent.click(reloadButton)
     await waitFor(() => {
-      const toastMessages = useStudioStore.getState().toasts.map((t) => t.message)
-      expect(toastMessages.some((msg) => msg.includes('已重新加载「fs-tools」'))).toBe(true)
+      const toastMessages = useStudioStore.getState().toasts.map((toast) => toast.message)
+      expect(toastMessages.some((message) => message.includes('已重新加载「fs-tools」'))).toBe(true)
     })
 
     shouldRollbackReload = true
@@ -1027,6 +1031,7 @@ describe('filter-preset-codec.ts & PluginScopeFilterPanel 3-layer scope editor',
     expect(summarizePluginScope({ op: 'not_null', field: 'guildId' }, 3)).toBe(
       '仅群聊生效 · 3 条单群特例',
     )
+    expect(KNOWN_SCOPE_PLATFORMS).toContain('qq')
     expect(coerceEntryFilterAst('raw-legacy-expr')).toBeNull()
     expect(coerceEntryFilterAst({ op: 'is_null', field: 'guildId' })).toEqual({
       op: 'is_null',
@@ -1086,7 +1091,7 @@ describe('filter-preset-codec.ts & PluginScopeFilterPanel 3-layer scope editor',
       },
     })
 
-    expect(await screen.findByText('guild:onebot:777')).toBeTruthy()
+    expect(await screen.findByText(DEMO_GUILD_RULE_TEXT)).toBeTruthy()
     fireEvent.change(screen.getByLabelText('特例作用域 ID'), { target: { value: 'onebot:888' } })
     fireEvent.click(screen.getByRole('button', { name: '添加特例' }))
     await waitFor(() => expect(saveRuleCalls).toHaveLength(1))
@@ -1097,22 +1102,22 @@ describe('filter-preset-codec.ts & PluginScopeFilterPanel 3-layer scope editor',
       enabled: true,
     })
 
-    const existingRuleRow = (await screen.findByText('guild:onebot:777')).parentElement
+    const existingRuleRow = (await screen.findByText(DEMO_GUILD_RULE_TEXT)).parentElement
       ?.parentElement as HTMLElement
     fireEvent.click(within(existingRuleRow).getByRole('button', { name: '改为停用' }))
     await waitFor(() => expect(saveRuleCalls).toHaveLength(2))
     expect(saveRuleCalls[1]).toMatchObject({
       scopeType: 'guild',
-      scopeId: 'onebot:777',
+      scopeId: DEMO_GUILD_SCOPE_ID,
       pluginId: 'live-studio',
       enabled: false,
     })
 
-    fireEvent.click(screen.getByRole('button', { name: '删除特例 onebot:777' }))
+    fireEvent.click(screen.getByRole('button', { name: `删除特例 ${DEMO_GUILD_SCOPE_ID}` }))
     await waitFor(() => expect(deleteRuleCalls).toHaveLength(1))
     expect(deleteRuleCalls[0]).toMatchObject({
       scopeType: 'guild',
-      scopeId: 'onebot:777',
+      scopeId: DEMO_GUILD_SCOPE_ID,
       pluginId: 'live-studio',
     })
 

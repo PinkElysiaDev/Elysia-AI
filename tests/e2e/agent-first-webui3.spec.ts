@@ -4,7 +4,7 @@ import type { AddressInfo } from 'node:net'
 import { startWorkerBootstrap, type WorkerRuntimeHandle } from '@elysia-ai/cli'
 import { LogLevel } from '@elysia-ai/kernel'
 import { createTempWorkspace, type TempWorkspace } from '@elysia-ai/test-utils'
-import { expect, type Page, test } from '@playwright/test'
+import { expect, type Locator, type Page, test } from '@playwright/test'
 
 const CONFIG_FILENAME = 'elysia.config.json'
 const SECRETS_RELATIVE_PATH = 'data/secrets.json'
@@ -34,6 +34,13 @@ const DEMO_SCOPE_ENTRY_ID = 'demo-scope'
 const DEMO_STRICT_ADAPTER_PLUGIN = 'elysia-ai-plugin-demo-onebot'
 const DEMO_STRICT_WS_ENDPOINT = 'ws://127.0.0.1:3001'
 const DEMO_STRICT_VALIDATION_MESSAGE = '正向 WebSocket 模式需要填写 ws:// 或 wss:// 连接地址'
+const SPLASH_CENTER_TOLERANCE_PX = 24
+const COMPOSER_ALIGN_TOLERANCE_PX = 1.5
+const HEADER_LAYOUT_TOLERANCE_PX = 0.5
+const SIDEBAR_TOGGLE_TEST_ID = 'sidebar-toggle-btn'
+const PLUGIN_DETAIL_PAGE_TEST_ID = 'plugin-detail-page'
+const PLUGIN_WORKBENCH_TABS_TEST_ID = 'plugin-workbench-tabs'
+const RETURN_TO_HUB_BUTTON_LABEL = '返回插件中心'
 const ZOD_MODULE_FILE_URL = import.meta.resolve('zod')
 
 const SILENT_LOG_DESTINATION = {
@@ -211,8 +218,65 @@ function buildV3WorkspaceFiles(shouldIncludeDemoScopePlugin: boolean): Record<st
   return workspaceFiles
 }
 
+function buildPluginUrl(baseUrl: string, packageName: string): string {
+  return `${baseUrl}/plugin/${encodeURIComponent(packageName)}`
+}
+
 function buildPluginUrlPattern(packageName: string): RegExp {
   return new RegExp(`/plugin/${encodeURIComponent(packageName)}`)
+}
+
+async function assertVerticalCenterAligned(
+  firstLocator: Locator,
+  secondLocator: Locator,
+  tolerancePx: number,
+): Promise<void> {
+  const firstBox = await firstLocator.boundingBox()
+  const secondBox = await secondLocator.boundingBox()
+  expect(firstBox).not.toBeNull()
+  expect(secondBox).not.toBeNull()
+  if (!firstBox || !secondBox) return
+  const firstCenterY = firstBox.y + firstBox.height / 2
+  const secondCenterY = secondBox.y + secondBox.height / 2
+  expect(Math.abs(firstCenterY - secondCenterY)).toBeLessThanOrEqual(tolerancePx)
+}
+
+async function assertPersistedLlmQuickSetup(
+  workspace: TempWorkspace,
+  mockOpenAiBaseUrl: string,
+): Promise<void> {
+  const { parsed: secretsDocument } = await readWorkspaceJson<{
+    version: number
+    secrets: Record<string, string>
+  }>(workspace, SECRETS_RELATIVE_PATH)
+  const firstSecretKey = Object.keys(secretsDocument.secrets).find((key) => key.startsWith('llm_'))
+  if (firstSecretKey === undefined) {
+    throw new Error('Expected at least one llm_* key in secrets.json')
+  }
+  expect(secretsDocument.secrets[firstSecretKey]).toBe(MOCK_OPENAI_API_KEY)
+
+  const { rawText: configRawText, parsed: configDocument } = await readWorkspaceJson<{
+    entries: Array<{
+      plugin: string
+      config?: {
+        sources?: Array<{
+          apiKey?: string
+          baseUrl?: string
+          protocols?: Array<{ protocolId: string; enabled?: boolean }>
+        }>
+      }
+    }>
+  }>(workspace, CONFIG_FILENAME)
+  expect(configRawText).not.toContain(MOCK_OPENAI_API_KEY)
+  const llmEntry = configDocument.entries.find((entry) => entry.plugin === PLUGIN_LLM)
+  expect(llmEntry).toBeDefined()
+  const firstSource = llmEntry?.config?.sources?.[0]
+  expect(firstSource?.baseUrl).toBe(mockOpenAiBaseUrl.replace(TRAILING_V1_SUFFIX_PATTERN, ''))
+  expect(firstSource?.apiKey).toMatch(LLM_SECRET_REF_PATTERN)
+  expect(firstSource?.protocols).toContainEqual({
+    protocolId: OPENAI_CHAT_PROTOCOL_ID,
+    enabled: true,
+  })
 }
 
 async function readWorkspaceJson<TDocument>(
@@ -328,6 +392,12 @@ test.describe('WebUI 3.0 Agent-First Onboarding & Per-Plugin Workbench E2E', () 
     await expect(page.getByTestId('llm-onboarding-banner')).not.toContainText('尚未连接模型')
     await expect(page.getByRole('button', { name: '打开大模型插件配置' })).toBeVisible()
 
+    await assertVerticalCenterAligned(
+      page.locator('main'),
+      page.getByTestId('llm-onboarding-banner'),
+      SPLASH_CENTER_TOLERANCE_PX,
+    )
+
     await page.getByTestId('splash-start-connect').click()
     await expect(page.getByTestId('quick-setup-endpoint-preview')).toHaveCount(0)
     const baseUrlInput = page.getByTestId('quick-setup-base-url')
@@ -343,49 +413,13 @@ test.describe('WebUI 3.0 Agent-First Onboarding & Per-Plugin Workbench E2E', () 
     await expect(page.getByTestId('agent-workspace-page')).toBeVisible()
     await expect(page.getByTestId('agent-expand-sidebar-btn')).toBeVisible()
     await expect(page.getByRole('button', { name: '会话历史' })).toHaveCount(1)
-    const textareaBox = await page.getByLabel('对话输入框').boundingBox()
-    const sendButtonBox = await page.getByRole('button', { name: '发送' }).boundingBox()
-    if (textareaBox && sendButtonBox) {
-      expect(
-        Math.abs(
-          textareaBox.y + textareaBox.height / 2 - (sendButtonBox.y + sendButtonBox.height / 2),
-        ),
-      ).toBeLessThanOrEqual(1.5)
-    }
+    await assertVerticalCenterAligned(
+      page.getByLabel('对话输入框'),
+      page.getByRole('button', { name: '发送' }),
+      COMPOSER_ALIGN_TOLERANCE_PX,
+    )
 
-    const { parsed: secretsDocument } = await readWorkspaceJson<{
-      version: number
-      secrets: Record<string, string>
-    }>(server.workspace, SECRETS_RELATIVE_PATH)
-    const secretKeys = Object.keys(secretsDocument.secrets).filter((key) => key.startsWith('llm_'))
-    const firstSecretKey = secretKeys[0]
-    if (firstSecretKey === undefined) {
-      throw new Error('Expected at least one llm_* key in secrets.json')
-    }
-    expect(secretsDocument.secrets[firstSecretKey]).toBe(MOCK_OPENAI_API_KEY)
-
-    const { rawText: configRawText, parsed: configDocument } = await readWorkspaceJson<{
-      entries: Array<{
-        plugin: string
-        config?: {
-          sources?: Array<{
-            apiKey?: string
-            baseUrl?: string
-            protocols?: Array<{ protocolId: string; enabled?: boolean }>
-          }>
-        }
-      }>
-    }>(server.workspace, CONFIG_FILENAME)
-    expect(configRawText).not.toContain(MOCK_OPENAI_API_KEY)
-    const llmEntry = configDocument.entries.find((entry) => entry.plugin === PLUGIN_LLM)
-    expect(llmEntry).toBeDefined()
-    const firstSource = llmEntry?.config?.sources?.[0]
-    expect(firstSource?.baseUrl).toBe(mockOpenAi.baseUrl.replace(TRAILING_V1_SUFFIX_PATTERN, ''))
-    expect(firstSource?.apiKey).toMatch(LLM_SECRET_REF_PATTERN)
-    expect(firstSource?.protocols).toContainEqual({
-      protocolId: OPENAI_CHAT_PROTOCOL_ID,
-      enabled: true,
-    })
+    await assertPersistedLlmQuickSetup(server.workspace, mockOpenAi.baseUrl)
   })
 
   test('E2E-08: expands sidebar plugin tree, navigates dedicated /plugin/* URLs, and saves visual group allowlist', async ({
@@ -394,7 +428,7 @@ test.describe('WebUI 3.0 Agent-First Onboarding & Per-Plugin Workbench E2E', () 
     server = await startLiveV3Server(true)
     await signIn(page, server.baseUrl)
 
-    await page.getByTestId('sidebar-toggle-btn').click()
+    await page.getByTestId(SIDEBAR_TOGGLE_TEST_ID).click()
     await expect(page.getByTestId(`sidebar-plugin-${PLUGIN_RUNTIME}`)).toContainText(
       '核心运行时与消息总线',
     )
@@ -408,21 +442,27 @@ test.describe('WebUI 3.0 Agent-First Onboarding & Per-Plugin Workbench E2E', () 
 
     await page.getByTestId(`sidebar-plugin-${PLUGIN_RUNTIME}`).click()
     await expect(page).toHaveURL(buildPluginUrlPattern(PLUGIN_RUNTIME))
-    await expect(page.getByRole('button', { name: '返回插件中心' })).toHaveCount(0)
-    const runtimeTabs = page.getByTestId('plugin-workbench-tabs')
+    await expect(page.getByRole('button', { name: RETURN_TO_HUB_BUTTON_LABEL })).toHaveCount(0)
+    const runtimeTabs = page.getByTestId(PLUGIN_WORKBENCH_TABS_TEST_ID)
     await expect(runtimeTabs.getByRole('tab', { name: '基础配置' })).toBeVisible()
     await expect(runtimeTabs.getByRole('tab', { name: '过滤器规则' })).toBeVisible()
     await expect(runtimeTabs.getByRole('tab', { name: '权限矩阵' })).toBeVisible()
     await expect(runtimeTabs.getByRole('tab', { name: '频道与路由' })).toBeVisible()
 
-    const runtimeHeader = page.getByTestId('plugin-detail-page').locator('header').first()
+    const runtimeHeader = page.getByTestId(PLUGIN_DETAIL_PAGE_TEST_ID).locator('header').first()
     const configHeaderBox = await runtimeHeader.boundingBox()
     await runtimeTabs.getByRole('tab', { name: '过滤器规则' }).click()
     await expect(page).toHaveURL(/tab=filters/)
     const filtersHeaderBox = await runtimeHeader.boundingBox()
+    expect(configHeaderBox).not.toBeNull()
+    expect(filtersHeaderBox).not.toBeNull()
     if (configHeaderBox && filtersHeaderBox) {
-      expect(Math.abs(configHeaderBox.width - filtersHeaderBox.width)).toBeLessThanOrEqual(0.5)
-      expect(Math.abs(configHeaderBox.x - filtersHeaderBox.x)).toBeLessThanOrEqual(0.5)
+      expect(Math.abs(configHeaderBox.width - filtersHeaderBox.width)).toBeLessThanOrEqual(
+        HEADER_LAYOUT_TOLERANCE_PX,
+      )
+      expect(Math.abs(configHeaderBox.x - filtersHeaderBox.x)).toBeLessThanOrEqual(
+        HEADER_LAYOUT_TOLERANCE_PX,
+      )
     }
     await page.getByTestId(`sidebar-plugin-${PLUGIN_RUNTIME}`).click()
     await expect(page).toHaveURL(buildPluginUrlPattern(PLUGIN_RUNTIME))
@@ -438,7 +478,7 @@ test.describe('WebUI 3.0 Agent-First Onboarding & Per-Plugin Workbench E2E', () 
       .getByRole('button', { name: '配置' })
       .click()
     await expect(page).toHaveURL(buildPluginUrlPattern(PLUGIN_WEBUI))
-    await expect(page.getByTestId('plugin-detail-page')).toBeVisible()
+    await expect(page.getByTestId(PLUGIN_DETAIL_PAGE_TEST_ID)).toBeVisible()
     await expect(page.getByTestId('plugins-hub-page')).toHaveCount(0)
 
     await page.getByTestId(`sidebar-plugin-${DEMO_SCOPE_PLUGIN}`).click()
@@ -468,30 +508,28 @@ test.describe('WebUI 3.0 Agent-First Onboarding & Per-Plugin Workbench E2E', () 
     server = await startLiveV3Server(false)
     await signIn(page, server.baseUrl)
 
-    // Quick-connect mock model first so plugin-llm is configured with MOCK_MODEL_ID
     await page.getByTestId('splash-start-connect').click()
     await page.getByTestId('quick-setup-base-url').fill(mockOpenAi.baseUrl)
     await page.getByTestId('quick-setup-api-key').fill(MOCK_OPENAI_API_KEY)
     await page.getByTestId('quick-setup-submit-btn').click()
     await expect(page.getByTestId('agent-workspace-page')).toBeVisible()
 
-    await page.getByTestId('sidebar-toggle-btn').click()
+    await page.getByTestId(SIDEBAR_TOGGLE_TEST_ID).click()
     const llmParent = page.getByTestId(`sidebar-plugin-${PLUGIN_LLM}`)
     await expect(llmParent).toContainText('大模型协议接入')
     await llmParent.click()
 
     await expect(page).toHaveURL(buildPluginUrlPattern(PLUGIN_LLM))
-    await expect(page.getByRole('button', { name: '返回插件中心' })).toHaveCount(0)
+    await expect(page.getByRole('button', { name: RETURN_TO_HUB_BUTTON_LABEL })).toHaveCount(0)
     await expect(page.getByTestId('llm-models-overview-pane')).toBeVisible()
     await expect(page.getByTestId('llm-models-overview-pane')).toContainText(MOCK_MODEL_ID)
 
-    const llmTabs = page.getByTestId('plugin-workbench-tabs')
+    const llmTabs = page.getByTestId(PLUGIN_WORKBENCH_TABS_TEST_ID)
     await expect(llmTabs.getByRole('tab', { name: '可用模型' })).toHaveAttribute(
       'aria-selected',
       'true',
     )
 
-    // Open 模型源 and 协议设计器 via sidebar sub-shortcuts
     await page.getByRole('button', { name: '模型源', exact: true }).click()
     await expect(page).toHaveURL(/tab=sources/)
     await expect(page.getByTestId('llm-sources-manager-pane')).toBeVisible()
@@ -500,7 +538,6 @@ test.describe('WebUI 3.0 Agent-First Onboarding & Per-Plugin Workbench E2E', () 
     await expect(page).toHaveURL(/tab=protocols/)
     await expect(page.getByTestId('llm-protocol-designer-pane')).toBeVisible()
 
-    // Clicking sidebar parent again returns to 可用模型
     await llmParent.click()
     await expect(page).toHaveURL(buildPluginUrlPattern(PLUGIN_LLM))
     await expect(page.getByTestId('llm-models-overview-pane')).toBeVisible()
@@ -509,17 +546,16 @@ test.describe('WebUI 3.0 Agent-First Onboarding & Per-Plugin Workbench E2E', () 
       'true',
     )
 
-    // Runtime 过滤器规则 -> click parent -> 基础配置, and no 返回插件中心 button
     await page.getByRole('button', { name: '过滤器规则', exact: true }).click()
     await expect(page).toHaveURL(/tab=filters/)
     await page.getByTestId(`sidebar-plugin-${PLUGIN_RUNTIME}`).click()
     await expect(page).toHaveURL(buildPluginUrlPattern(PLUGIN_RUNTIME))
-    const runtimeTabs = page.getByTestId('plugin-workbench-tabs')
+    const runtimeTabs = page.getByTestId(PLUGIN_WORKBENCH_TABS_TEST_ID)
     await expect(runtimeTabs.getByRole('tab', { name: '基础配置' })).toHaveAttribute(
       'aria-selected',
       'true',
     )
-    await expect(page.getByRole('button', { name: '返回插件中心' })).toHaveCount(0)
+    await expect(page.getByRole('button', { name: RETURN_TO_HUB_BUTTON_LABEL })).toHaveCount(0)
   })
 
   test('E2E-10: opens unconfigured strict adapter directly onto SchemaForm, logs validation failure into Console LogsPage, saves disabled draft, and activates once endpoint is filled', async ({
@@ -528,27 +564,22 @@ test.describe('WebUI 3.0 Agent-First Onboarding & Per-Plugin Workbench E2E', () 
     server = await startLiveV3Server(true)
     await signIn(page, server.baseUrl)
 
-    await page.goto(`${server.baseUrl}/plugin/${encodeURIComponent(DEMO_STRICT_ADAPTER_PLUGIN)}`, {
-      waitUntil: 'domcontentloaded',
-    })
-    await expect(page.getByTestId('plugin-detail-page')).toBeVisible()
+    const strictAdapterUrl = buildPluginUrl(server.baseUrl, DEMO_STRICT_ADAPTER_PLUGIN)
+    await page.goto(strictAdapterUrl, { waitUntil: 'domcontentloaded' })
+    await expect(page.getByTestId(PLUGIN_DETAIL_PAGE_TEST_ID)).toBeVisible()
     await expect(page.locator('[data-schema-form]')).toBeVisible()
     await expect(page.getByText('待创建实例')).toBeVisible()
 
-    // Trying 创建并启用 without endpoint triggers localized validation toast AND writes to live Console logs
     await page.getByRole('button', { name: '创建并启用' }).click()
     await expect(page.getByRole('alert')).toContainText(DEMO_STRICT_VALIDATION_MESSAGE)
 
-    await page.getByTestId('sidebar-toggle-btn').click()
+    await page.getByTestId(SIDEBAR_TOGGLE_TEST_ID).click()
     await page.getByRole('button', { name: '实时日志流' }).click()
     const consoleViewport = page.locator('.studio-console')
     await expect(consoleViewport).toContainText(DEMO_STRICT_VALIDATION_MESSAGE)
     await expect(consoleViewport).toContainText('plugins/createEntry')
 
-    // Return to the unconfigured adapter, save as a disabled draft first, then fill endpoint and enable
-    await page.goto(`${server.baseUrl}/plugin/${encodeURIComponent(DEMO_STRICT_ADAPTER_PLUGIN)}`, {
-      waitUntil: 'domcontentloaded',
-    })
+    await page.goto(strictAdapterUrl, { waitUntil: 'domcontentloaded' })
     await page.getByRole('button', { name: '保存草稿' }).click()
     await expect(
       page.getByText('当前为已停用草稿，填写配置后点击「保存并启用」即可启动'),
@@ -556,7 +587,9 @@ test.describe('WebUI 3.0 Agent-First Onboarding & Per-Plugin Workbench E2E', () 
 
     await page.locator('[data-field-path="endpoint"] input').fill(DEMO_STRICT_WS_ENDPOINT)
     await page.getByRole('button', { name: '保存并启用' }).click()
-    await expect(page.getByTestId('plugin-detail-page').getByText('运行中').first()).toBeVisible()
+    await expect(
+      page.getByTestId(PLUGIN_DETAIL_PAGE_TEST_ID).getByText('运行中').first(),
+    ).toBeVisible()
 
     const { parsed: savedConfigDocument } = await readWorkspaceJson<{
       entries: Array<{

@@ -22,22 +22,43 @@ import { PluginMarketPanel } from '../src/pages/PluginMarketPanel.tsx'
 import { PluginsHubPage } from '../src/pages/PluginsHubPage.tsx'
 
 const FIXED_TIME_MS = 1_760_000_000_000
+const EVENT_STEP_MS = 100
 const DEFAULT_APPROVAL_TTL_MS = 60_000
 const SESSION_AGE_MS = 120_000
 const DESKTOP_VIEWPORT_WIDTH_PX = 1440
 const SEARCH_DEBOUNCE_MS = 300
 const HTTP_SERVICE_UNAVAILABLE = 503
+const DEFAULT_MODEL_ID = 'openai/gpt-4o'
+const ONEBOT_CONVERSATION_KEY = 'onebot:group:10086'
+const QQ_CONVERSATION_KEY = 'qq:group:20088'
+
+const TEST_OWNER_PRINCIPAL = {
+  id: 'owner-1',
+  username: 'owner',
+  role: 'owner',
+  authMode: 'token',
+} as const
 
 const INITIAL_WINDOW_WIDTH = window.innerWidth
+
+function setViewportWidth(widthPx: number): void {
+  Object.defineProperty(window, 'innerWidth', {
+    configurable: true,
+    writable: true,
+    value: widthPx,
+  })
+}
+
+async function flushTimers(delayMs = 0): Promise<void> {
+  await act(async () => {
+    await vi.advanceTimersByTimeAsync(delayMs)
+  })
+}
 
 afterEach(() => {
   cleanup()
   vi.useRealTimers()
-  Object.defineProperty(window, 'innerWidth', {
-    configurable: true,
-    writable: true,
-    value: INITIAL_WINDOW_WIDTH,
-  })
+  setViewportWidth(INITIAL_WINDOW_WIDTH)
   useStudioStore.setState({
     pendingApprovals: [],
     liveAgentEventsBySession: {},
@@ -52,20 +73,15 @@ function renderWithProviders(element: JSX.Element) {
   const queryClient = new QueryClient({
     defaultOptions: { queries: { retry: false } },
   })
-  const view = render(
+  const wrapWithProviders = (node: JSX.Element): JSX.Element => (
     <QueryClientProvider client={queryClient}>
-      {element}
+      {node}
       <StudioToaster />
-    </QueryClientProvider>,
+    </QueryClientProvider>
   )
+  const view = render(wrapWithProviders(element))
   return {
-    rerender: (nextElement: JSX.Element) =>
-      view.rerender(
-        <QueryClientProvider client={queryClient}>
-          {nextElement}
-          <StudioToaster />
-        </QueryClientProvider>,
-      ),
+    rerender: (nextElement: JSX.Element) => view.rerender(wrapWithProviders(nextElement)),
   }
 }
 
@@ -81,20 +97,10 @@ function createRpcStub(
       authMode: 'token',
       isBootstrapPending: false,
       isAuthenticated: true,
-      principal: {
-        id: 'owner-1',
-        username: 'owner',
-        role: 'owner',
-        authMode: 'token',
-      },
+      principal: TEST_OWNER_PRINCIPAL,
     }),
     login: async () => ({
-      principal: {
-        id: 'owner-1',
-        username: 'owner',
-        role: 'owner',
-        authMode: 'token',
-      },
+      principal: TEST_OWNER_PRINCIPAL,
     }),
     logout: async () => undefined,
     getManifest: async () =>
@@ -111,7 +117,7 @@ function createRpcStub(
   }
 }
 
-function makeApproval(
+function createApproval(
   overrides: Partial<ControlPlaneApprovalItem> & { readonly id: string; readonly toolName: string },
 ): ControlPlaneApprovalItem {
   return {
@@ -126,6 +132,25 @@ function makeApproval(
     expiresAt: FIXED_TIME_MS + DEFAULT_APPROVAL_TTL_MS,
     createdAt: FIXED_TIME_MS,
     resolvedAt: null,
+    ...overrides,
+  }
+}
+
+function createSessionSummary(overrides: {
+  readonly id: string
+  readonly conversationKey: string
+  readonly platform: string
+  readonly botId: string
+  readonly channelId: string
+  readonly lastSeq: number
+}): ControlPlaneAgentSessionSummary {
+  return {
+    threadId: null,
+    ownerUserId: null,
+    modelId: DEFAULT_MODEL_ID,
+    status: 'active',
+    createdAt: FIXED_TIME_MS,
+    updatedAt: Date.now() - SESSION_AGE_MS,
     ...overrides,
   }
 }
@@ -151,7 +176,7 @@ describe('AgentWorkspacePage Round 10 purification & ergonomics', () => {
         type: 'user.message',
         surface: 'append',
         payload: { text: '帮我查一下当前时间' },
-        createdAt: FIXED_TIME_MS + 100,
+        createdAt: FIXED_TIME_MS + EVENT_STEP_MS,
       },
       {
         sessionId: 'sess-clean',
@@ -165,7 +190,7 @@ describe('AgentWorkspacePage Round 10 purification & ergonomics', () => {
           toolName: 'core.time',
           input: { timezone: 'Asia/Shanghai' },
         },
-        createdAt: FIXED_TIME_MS + 200,
+        createdAt: FIXED_TIME_MS + EVENT_STEP_MS * 2,
       },
       {
         sessionId: 'sess-clean',
@@ -180,7 +205,7 @@ describe('AgentWorkspacePage Round 10 purification & ergonomics', () => {
           ok: true,
           content: [{ type: 'text', text: '2026-12-20 20:00:00' }],
         },
-        createdAt: FIXED_TIME_MS + 300,
+        createdAt: FIXED_TIME_MS + EVENT_STEP_MS * 3,
       },
       {
         sessionId: 'sess-clean',
@@ -195,7 +220,7 @@ describe('AgentWorkspacePage Round 10 purification & ergonomics', () => {
             { type: 'text', text: '现在是 2026-12-20 20:00:00。' },
           ],
         },
-        createdAt: FIXED_TIME_MS + 400,
+        createdAt: FIXED_TIME_MS + EVENT_STEP_MS * 4,
       },
     ]
 
@@ -239,19 +264,19 @@ describe('AgentWorkspacePage Round 10 purification & ergonomics', () => {
   it('merges live + queried approvals by id (live wins), opens SlideOver args, and cancels active turn', async () => {
     const cancelCalls: BuiltinRpcContractMap['agent/cancelTurn']['input'][] = []
 
-    const liveOverride = makeApproval({
+    const liveOverride = createApproval({
       id: 'apr-shared',
       toolName: 'shell.exec',
       normalizedArgs: { command: 'echo live-wins' },
       riskLevel: 'high',
     })
-    const queriedStale = makeApproval({
+    const queriedStale = createApproval({
       id: 'apr-shared',
       toolName: 'shell.exec',
       normalizedArgs: { command: 'echo stale-queried' },
       riskLevel: 'high',
     })
-    const queriedExtra = makeApproval({
+    const queriedExtra = createApproval({
       id: 'apr-extra',
       toolName: 'files.write',
       normalizedArgs: { target: 'README.md' },
@@ -332,27 +357,25 @@ describe('AgentWorkspacePage Round 10 purification & ergonomics', () => {
   })
 
   it('defaults session rail open on >=1280px, formats friendly session titles/platforms, and simplifies DB offline copy', async () => {
-    Object.defineProperty(window, 'innerWidth', {
-      configurable: true,
-      writable: true,
-      value: DESKTOP_VIEWPORT_WIDTH_PX,
-    })
+    setViewportWidth(DESKTOP_VIEWPORT_WIDTH_PX)
 
     const sessions: readonly ControlPlaneAgentSessionSummary[] = [
-      {
+      createSessionSummary({
         id: 'sess-1',
-        conversationKey: 'onebot:group:10086',
+        conversationKey: ONEBOT_CONVERSATION_KEY,
         platform: 'onebot',
         botId: 'bot-1',
         channelId: '10086',
-        threadId: null,
-        ownerUserId: null,
-        modelId: 'openai/gpt-4o',
-        status: 'active',
         lastSeq: 2,
-        createdAt: FIXED_TIME_MS,
-        updatedAt: Date.now() - SESSION_AGE_MS,
-      },
+      }),
+      createSessionSummary({
+        id: 'sess-2',
+        conversationKey: QQ_CONVERSATION_KEY,
+        platform: 'qq',
+        botId: 'bot-qq',
+        channelId: '20088',
+        lastSeq: 1,
+      }),
     ]
 
     let shouldFailDb = false
@@ -397,14 +420,16 @@ describe('AgentWorkspacePage Round 10 purification & ergonomics', () => {
     expect(screen.getByRole('button', { name: '会话历史' }).getAttribute('aria-pressed')).toBe(
       'true',
     )
-    const sessionRow = await screen.findByTitle('onebot:group:10086')
+    const sessionRow = await screen.findByTitle(ONEBOT_CONVERSATION_KEY)
     expect(sessionRow.textContent).toContain('新会话')
     expect(sessionRow.textContent).toContain('QQ')
+    const qqSessionRow = await screen.findByTitle(QQ_CONVERSATION_KEY)
+    expect(qqSessionRow.textContent).toContain('QQ 官方')
 
     fireEvent.click(sessionRow)
-    expect(await screen.findByTitle('onebot:group:10086')).toBeTruthy()
+    expect(await screen.findByTitle(ONEBOT_CONVERSATION_KEY)).toBeTruthy()
     await waitFor(() => {
-      expect(screen.getByTitle('onebot:group:10086').textContent).toContain(
+      expect(screen.getByTitle(ONEBOT_CONVERSATION_KEY).textContent).toContain(
         '请帮我整理本周群聊摘要',
       )
     })
@@ -561,9 +586,7 @@ describe('PluginsHubPage & PluginMarketPanel Round 10 refinements', () => {
       />,
     )
 
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(0)
-    })
+    await flushTimers()
 
     expect(screen.getByText('正在选择最快的镜像…')).toBeTruthy()
     expect(screen.getByText('Weather Forecast')).toBeTruthy()
@@ -573,22 +596,16 @@ describe('PluginsHubPage & PluginMarketPanel Round 10 refinements', () => {
     fireEvent.change(searchBox, { target: { value: 'weather' } })
     expect(queries).toEqual([undefined])
 
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(SEARCH_DEBOUNCE_MS)
-    })
+    await flushTimers(SEARCH_DEBOUNCE_MS)
     expect(queries).toEqual([undefined, 'weather'])
 
     fireEvent.click(screen.getByRole('button', { name: '清空搜索' }))
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(0)
-    })
+    await flushTimers()
     expect((searchBox as HTMLInputElement).value).toBe('')
     expect(queries).toEqual([undefined, 'weather', undefined])
 
     fireEvent.click(screen.getByRole('button', { name: '详情' }))
-    await act(async () => {
-      await vi.advanceTimersByTimeAsync(0)
-    })
+    await flushTimers()
     const drawer = screen.getByTestId('market-package-detail-drawer')
     expect(drawer.textContent).toContain('提供全球城市实时天气查询')
     expect(drawer.textContent).toContain('# Weather Forecast')
