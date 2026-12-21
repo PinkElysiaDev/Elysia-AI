@@ -1,17 +1,69 @@
 import { Command, Moon, PanelRight, Sun, X } from 'lucide-react'
-import { AnimatePresence, motion, type Variants } from 'motion/react'
-import type { JSX, ReactNode } from 'react'
-import { INSTANT_TRANSITION, SLIDE_OVER_VARIANTS } from '../../lib/motion.ts'
+import { AnimatePresence, motion, useReducedMotion, type Variants } from 'motion/react'
+import { type JSX, type ReactNode, useState } from 'react'
+import {
+  INSTANT_TRANSITION,
+  pickTransition,
+  SLIDE_OVER_VARIANTS,
+  TRANSITION_LABEL_FADE,
+} from '../../lib/motion.ts'
 import { SlotHost, SlotKind, SlotScope } from '../../slots/index.ts'
 import { StudioButton } from '../ui/index.ts'
 import { StudioTooltip } from './StudioTooltip.tsx'
 
 const SLOT_INSPECTOR_PANEL = 'inspector.panel'
 const ROOT_SLOT_CONTEXT = { scope: SlotScope.ROOT } as const
+const QUICK_NAV_LABEL = '快速导航'
+const QUICK_NAV_KEY_HINT = 'K'
+const QUICK_NAV_TEST_ID = 'topbar-quick-nav-btn'
+const FADE_HIDDEN_STATE = { opacity: 0 } as const
+const FADE_VISIBLE_STATE = { opacity: 1 } as const
+const QUICK_NAV_BUTTON_CLASS =
+  'studio-press h-8 px-2.5 inline-flex items-center gap-1.5 rounded-[var(--studio-radius-sm)] bg-[var(--studio-surface-subtle)] border border-[var(--studio-hairline)] text-xs font-medium text-[var(--studio-ink-muted)] hover:text-[var(--studio-ink-primary)] hover:border-[var(--studio-hairline-strong)] cursor-pointer'
+const TOP_BAR_CLASS =
+  'sticky top-0 z-20 h-11 px-4 flex items-center justify-between gap-3 studio-glass studio-hairline-b shrink-0'
+const INSPECTOR_DRAWER_CLASS =
+  'absolute right-0 top-0 bottom-0 z-30 w-80 max-w-full flex flex-col studio-glass-elevated border-l border-[var(--studio-hairline)] overflow-y-auto'
 
 const REDUCED_SLIDE_OVER_VARIANTS: Variants = {
   hidden: { x: '100%', opacity: 0, transition: INSTANT_TRANSITION },
   visible: { x: 0, opacity: 1, transition: INSTANT_TRANSITION },
+}
+
+function QuickNavButton(props: { readonly onClick: () => void }): JSX.Element {
+  const isReducedMotion = useReducedMotion()
+  const labelTransition = pickTransition(isReducedMotion, TRANSITION_LABEL_FADE)
+  const [isHovered, setIsHovered] = useState(false)
+  const [isFocused, setIsFocused] = useState(false)
+  const isExpanded = isHovered || isFocused
+
+  return (
+    <button
+      type="button"
+      data-testid={QUICK_NAV_TEST_ID}
+      aria-label={QUICK_NAV_LABEL}
+      onClick={props.onClick}
+      onMouseEnter={() => setIsHovered(true)}
+      onMouseLeave={() => setIsHovered(false)}
+      onFocus={(event) => setIsFocused(event.currentTarget.matches(':focus-visible'))}
+      onBlur={() => setIsFocused(false)}
+      className={QUICK_NAV_BUTTON_CLASS}
+    >
+      <Command className="w-3.5 h-3.5 shrink-0" />
+      <AnimatePresence mode="wait" initial={false}>
+        <motion.span
+          key={isExpanded ? 'label' : 'shortcut'}
+          initial={FADE_HIDDEN_STATE}
+          animate={FADE_VISIBLE_STATE}
+          exit={FADE_HIDDEN_STATE}
+          transition={labelTransition}
+          className={isExpanded ? 'whitespace-nowrap' : 'studio-mono whitespace-nowrap'}
+        >
+          {isExpanded ? QUICK_NAV_LABEL : QUICK_NAV_KEY_HINT}
+        </motion.span>
+      </AnimatePresence>
+    </button>
+  )
 }
 
 function TopBarIconActions(props: {
@@ -25,7 +77,7 @@ function TopBarIconActions(props: {
       <StudioTooltip label="详情栏" side="bottom">
         <StudioButton
           variant="ghost"
-          size="md"
+          size="sm"
           isIconOnly
           icon={PanelRight}
           aria-label="切换侧滑详情抽屉"
@@ -35,7 +87,7 @@ function TopBarIconActions(props: {
       <StudioTooltip label={nextThemeLabel} side="bottom">
         <StudioButton
           variant="ghost"
-          size="md"
+          size="sm"
           isIconOnly
           icon={props.theme === 'dark' ? Sun : Moon}
           aria-label="切换浅色深色主题"
@@ -63,18 +115,10 @@ export function StudioTopBar(props: {
   readonly onToggleTheme: () => void
 }): JSX.Element {
   return (
-    <header className="sticky top-0 z-20 h-11 px-4 flex items-center justify-between gap-3 studio-glass studio-hairline-b shrink-0">
+    <header className={TOP_BAR_CLASS}>
       <h1 className="studio-title text-sm truncate">{props.title}</h1>
       <div className="flex items-center gap-2">
-        <button
-          type="button"
-          onClick={props.onOpenCommandPalette}
-          className="studio-press h-8 px-3 inline-flex items-center gap-2 rounded-[var(--studio-radius-sm)] bg-[var(--studio-surface-subtle)] border border-[var(--studio-hairline)] text-xs text-[var(--studio-ink-muted)] hover:text-[var(--studio-ink-primary)] hover:border-[var(--studio-hairline-strong)] cursor-pointer"
-        >
-          <Command className="w-3.5 h-3.5 shrink-0" />
-          <span>搜索或跳转</span>
-          <kbd className="studio-mono text-[10px] opacity-75">⌘K</kbd>
-        </button>
+        <QuickNavButton onClick={props.onOpenCommandPalette} />
         {props.wsStatusBadge}
         {props.pendingApprovalBadge}
         <TopBarIconActions
@@ -110,7 +154,7 @@ export function InspectorDrawer(props: {
           initial="hidden"
           animate="visible"
           exit="hidden"
-          className="absolute right-0 top-0 bottom-0 z-30 w-80 max-w-full flex flex-col studio-glass-elevated border-l border-[var(--studio-hairline)] overflow-y-auto"
+          className={INSPECTOR_DRAWER_CLASS}
         >
           <div className="h-10 px-3 flex items-center justify-between studio-hairline-b shrink-0">
             <span className="studio-title text-xs truncate">{props.title}</span>
