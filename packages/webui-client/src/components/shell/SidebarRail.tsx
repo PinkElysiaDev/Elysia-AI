@@ -7,16 +7,17 @@ import { PanelLeftClose, PanelLeftOpen } from 'lucide-react'
 import { AnimatePresence, motion } from 'motion/react'
 import type { JSX, ReactNode } from 'react'
 import {
+  EASE_TAUT_OUT,
+  EASE_VEIL_IN,
   pickTransition,
   SPRING_GOSSAMER_GLIDE,
   SPRING_WING_UNFOLD,
-  TRANSITION_LABEL_FADE,
 } from '../../lib/motion.ts'
 import { PLUGIN_CATEGORIES } from '../../lib/plugin-categories.ts'
 import { resolveDefaultTabId, type SubShortcutDefinition } from '../../lib/plugin-workbench-tabs.ts'
 import { type StudioRoute, StudioRouteKind } from '../../lib/router.ts'
 import { SlotHost, SlotKind, SlotScope } from '../../slots/index.ts'
-import { CelestialStarIcon, LunarDiamondDot, StudioButton } from '../ui/index.ts'
+import { LunarDiamondDot, StudioButton } from '../ui/index.ts'
 import {
   CORE_NAV_ITEMS,
   isMatchingPluginDetailRoute,
@@ -35,21 +36,65 @@ import { StudioTooltip } from './StudioTooltip.tsx'
 const COLLAPSED_SIDEBAR_WIDTH_PX = 56
 const EXPANDED_SIDEBAR_WIDTH_PX = 256
 const LABEL_SLIDE_OFFSET_PX = -4
-const NAV_PILL_LAYOUT_ID = 'studio-nav-pill'
+const DIVIDER_LABEL_GAP_PX = 8
+const MIDDLE_TRANSITION_SECONDS = 0.14
+const MIDDLE_SLIDE_OFFSET_PX = -4
+const TOGGLE_ICON_TRANSITION_SECONDS = 0.12
+const TOGGLE_ICON_INITIAL_SCALE = 0.85
+const NAV_PILL_EXPANDED_LAYOUT_ID = 'studio-nav-pill-expanded'
+const NAV_PILL_COLLAPSED_LAYOUT_ID = 'studio-nav-pill-collapsed'
+const MIDDLE_EXPANDED_KEY = 'expanded-tree'
+const MIDDLE_COLLAPSED_KEY = 'collapsed-icons'
+const TOGGLE_ICON_KEY_COLLAPSED = 'collapsed'
+const TOGGLE_ICON_KEY_EXPANDED = 'expanded'
 const SLOT_NAV_SIDEBAR = 'nav.sidebar'
 const ROOT_SLOT_CONTEXT = { scope: SlotScope.ROOT } as const
 const BRAND_LABEL = 'Elysia-AI Studio'
-const HEADER_STAR_SIZE_PX = 11
+const SIDEBAR_ARIA_LABEL = '主导航栏'
+const EXPAND_SIDEBAR_LABEL = '展开侧边栏'
+const COLLAPSE_SIDEBAR_LABEL = '收起侧边栏'
+const SECTION_LOADED_PLUGINS_LABEL = '已装载插件'
+const SECTION_MODULES_LABEL = '功能模块'
+const SECTION_SYSTEM_OPS_LABEL = '系统运维'
+const DEFAULT_NAV_ICON_CLASS = 'w-4 h-4'
+const COMPACT_NAV_ICON_CLASS = 'w-3.5 h-3.5'
+const SIDEBAR_ROW_BASE_CLASS =
+  'studio-press relative w-full h-8 flex items-center gap-2.5 overflow-hidden rounded-[var(--studio-radius-sm)] text-xs cursor-pointer'
+const SIDEBAR_ROW_ACTIVE_CLASS = 'text-[var(--studio-accent-ink)] font-medium'
+const SIDEBAR_ROW_IDLE_CLASS =
+  'text-[var(--studio-ink-secondary)] hover:bg-[var(--studio-surface-hover)] hover:text-[var(--studio-ink-primary)]'
+const SIDEBAR_ACTIVE_PILL_CLASS =
+  'pointer-events-none absolute inset-0 rounded-[var(--studio-radius-sm)] bg-[var(--studio-surface)] border border-[var(--studio-accent-border)] shadow-[var(--studio-shadow-key)]'
 
-function SidebarSectionHeading(props: {
+function SidebarIntegratedDivider(props: {
   readonly label: string
-  readonly isCompact?: boolean
+  readonly isCollapsed: boolean
+  readonly isReducedMotion: boolean
 }): JSX.Element {
+  const widthTransition = pickTransition(props.isReducedMotion, SPRING_WING_UNFOLD)
   return (
-    <div className={`flex items-center gap-2 px-3 ${props.isCompact ? 'py-1' : 'pb-1'}`}>
-      <span className="studio-overline shrink-0 whitespace-nowrap">{props.label}</span>
+    <div className="h-5 flex items-center px-3 overflow-hidden">
+      <motion.span
+        initial={false}
+        animate={{
+          width: props.isCollapsed ? 0 : 'auto',
+          opacity: props.isCollapsed ? 0 : 1,
+          marginRight: props.isCollapsed ? 0 : DIVIDER_LABEL_GAP_PX,
+        }}
+        transition={widthTransition}
+        aria-hidden={props.isCollapsed}
+        className="studio-overline shrink-0 whitespace-nowrap overflow-hidden"
+      >
+        {props.label}
+      </motion.span>
       <span aria-hidden className="flex-1 h-px bg-[var(--studio-hairline)]" />
     </div>
+  )
+}
+
+function SidebarCategoryHeading(props: { readonly label: string }): JSX.Element {
+  return (
+    <div className="px-3 pt-2 pb-0.5 studio-overline whitespace-nowrap truncate">{props.label}</div>
   )
 }
 
@@ -60,12 +105,14 @@ function SidebarRow(props: {
   readonly isCollapsed: boolean
   readonly isReducedMotion: boolean
   readonly isSubRow?: boolean
+  readonly pillLayoutId?: string
   readonly testId?: string
   readonly onSelect: () => void
 }): JSX.Element {
   const glideTransition = pickTransition(props.isReducedMotion, SPRING_GOSSAMER_GLIDE)
-  const labelTransition = pickTransition(props.isReducedMotion, TRANSITION_LABEL_FADE)
+  const widthTransition = pickTransition(props.isReducedMotion, SPRING_WING_UNFOLD)
   const horizontalPadClass = props.isSubRow ? 'px-2.5' : 'px-3'
+  const pillLayoutId = props.pillLayoutId ?? NAV_PILL_EXPANDED_LAYOUT_ID
 
   return (
     <StudioTooltip label={props.label} side="right" isEnabled={props.isCollapsed}>
@@ -75,36 +122,33 @@ function SidebarRow(props: {
         aria-label={props.label}
         aria-current={props.isActive ? 'page' : undefined}
         onClick={props.onSelect}
-        className={`studio-press relative w-full h-8 ${horizontalPadClass} flex items-center gap-2.5 rounded-[var(--studio-radius-sm)] text-xs cursor-pointer ${
-          props.isActive
-            ? 'text-[var(--studio-accent-ink)] font-medium'
-            : 'text-[var(--studio-ink-secondary)] hover:bg-[var(--studio-surface-hover)] hover:text-[var(--studio-ink-primary)]'
+        className={`${SIDEBAR_ROW_BASE_CLASS} ${horizontalPadClass} ${
+          props.isActive ? SIDEBAR_ROW_ACTIVE_CLASS : SIDEBAR_ROW_IDLE_CLASS
         }`}
       >
         {props.isActive && (
           <motion.span
-            layoutId={props.isReducedMotion ? undefined : NAV_PILL_LAYOUT_ID}
+            layoutId={props.isReducedMotion ? undefined : pillLayoutId}
             transition={glideTransition}
             aria-hidden
-            className="pointer-events-none absolute inset-0 rounded-[var(--studio-radius-sm)] bg-[var(--studio-surface)] border border-[var(--studio-accent-border)] shadow-[var(--studio-shadow-key)]"
+            className={SIDEBAR_ACTIVE_PILL_CLASS}
           />
         )}
         <span className="relative z-10 inline-flex w-4 h-4 items-center justify-center shrink-0">
           {props.leading}
         </span>
-        <AnimatePresence initial={false}>
-          {!props.isCollapsed && (
-            <motion.span
-              initial={{ opacity: 0, x: LABEL_SLIDE_OFFSET_PX }}
-              animate={{ opacity: 1, x: 0 }}
-              exit={{ opacity: 0, x: LABEL_SLIDE_OFFSET_PX }}
-              transition={labelTransition}
-              className="relative z-10 whitespace-nowrap truncate"
-            >
-              {props.label}
-            </motion.span>
-          )}
-        </AnimatePresence>
+        <motion.span
+          initial={false}
+          animate={{
+            opacity: props.isCollapsed ? 0 : 1,
+            x: props.isCollapsed ? LABEL_SLIDE_OFFSET_PX : 0,
+          }}
+          transition={widthTransition}
+          aria-hidden={props.isCollapsed}
+          className="relative z-10 whitespace-nowrap truncate"
+        >
+          {props.label}
+        </motion.span>
       </button>
     </StudioTooltip>
   )
@@ -115,39 +159,58 @@ function SidebarHeader(props: {
   readonly isReducedMotion: boolean
   readonly onToggleSidebar: () => void
 }): JSX.Element {
-  const labelTransition = pickTransition(props.isReducedMotion, TRANSITION_LABEL_FADE)
-  const toggleLabel = props.isSidebarCollapsed ? '展开侧边栏' : '收起侧边栏'
+  const widthTransition = pickTransition(props.isReducedMotion, SPRING_WING_UNFOLD)
+  const iconTransition = pickTransition(props.isReducedMotion, {
+    duration: TOGGLE_ICON_TRANSITION_SECONDS,
+    ease: EASE_TAUT_OUT,
+  })
+  const toggleLabel = props.isSidebarCollapsed ? EXPAND_SIDEBAR_LABEL : COLLAPSE_SIDEBAR_LABEL
+  const ToggleIcon = props.isSidebarCollapsed ? PanelLeftOpen : PanelLeftClose
+  const toggleIconKey = props.isSidebarCollapsed
+    ? TOGGLE_ICON_KEY_COLLAPSED
+    : TOGGLE_ICON_KEY_EXPANDED
+
   return (
-    <div
-      className={`h-11 flex items-center studio-hairline-b shrink-0 ${
-        props.isSidebarCollapsed ? 'justify-center px-2' : 'justify-between px-3'
-      }`}
-    >
-      <AnimatePresence initial={false}>
-        {!props.isSidebarCollapsed && (
-          <motion.span
-            initial={{ opacity: 0, x: LABEL_SLIDE_OFFSET_PX }}
-            animate={{ opacity: 1, x: 0 }}
-            exit={{ opacity: 0, x: LABEL_SLIDE_OFFSET_PX }}
-            transition={labelTransition}
-            className="studio-display-title inline-flex items-center gap-1.5 pl-2 text-[13px] whitespace-nowrap truncate"
+    <div className="h-11 px-2 flex items-center studio-hairline-b shrink-0 overflow-hidden">
+      <motion.div
+        initial={false}
+        animate={{
+          width: props.isSidebarCollapsed ? 0 : 'auto',
+          opacity: props.isSidebarCollapsed ? 0 : 1,
+        }}
+        transition={widthTransition}
+        aria-hidden={props.isSidebarCollapsed}
+        className="overflow-hidden whitespace-nowrap"
+      >
+        <span className="studio-display-title inline-flex items-center pl-2 pr-1 text-[13px] whitespace-nowrap">
+          {BRAND_LABEL}
+        </span>
+      </motion.div>
+      <div className="shrink-0 ml-auto">
+        <StudioTooltip label={toggleLabel} side="right">
+          <StudioButton
+            variant="ghost"
+            size="md"
+            data-testid="sidebar-toggle-btn"
+            aria-label={toggleLabel}
+            onClick={props.onToggleSidebar}
+            className="w-10 px-0"
           >
-            <CelestialStarIcon sizePx={HEADER_STAR_SIZE_PX} />
-            <span>{BRAND_LABEL}</span>
-          </motion.span>
-        )}
-      </AnimatePresence>
-      <StudioTooltip label={toggleLabel} side="right">
-        <StudioButton
-          variant="ghost"
-          size="md"
-          isIconOnly
-          icon={props.isSidebarCollapsed ? PanelLeftOpen : PanelLeftClose}
-          data-testid="sidebar-toggle-btn"
-          aria-label={toggleLabel}
-          onClick={props.onToggleSidebar}
-        />
-      </StudioTooltip>
+            <AnimatePresence initial={false} mode="wait">
+              <motion.span
+                key={toggleIconKey}
+                initial={{ opacity: 0, scale: TOGGLE_ICON_INITIAL_SCALE }}
+                animate={{ opacity: 1, scale: 1 }}
+                exit={{ opacity: 0, scale: TOGGLE_ICON_INITIAL_SCALE }}
+                transition={iconTransition}
+                className="inline-flex items-center justify-center"
+              >
+                <ToggleIcon className="w-3.5 h-3.5" />
+              </motion.span>
+            </AnimatePresence>
+          </StudioButton>
+        </StudioTooltip>
+      </div>
     </div>
   )
 }
@@ -193,10 +256,9 @@ function ConfiguredPluginRow(props: {
   const { plugin } = props
   const defaultTabId = resolveDefaultTabId(plugin.packageName)
   const isPluginActive =
+    props.activeRoute?.kind === StudioRouteKind.PLUGIN_DETAIL &&
     isMatchingPluginDetailRoute(props.activeRoute, plugin.packageName) &&
-    (props.activeRoute?.kind !== StudioRouteKind.PLUGIN_DETAIL ||
-      props.activeRoute.tab === undefined ||
-      props.activeRoute.tab === defaultTabId)
+    (props.activeRoute.tab === undefined || props.activeRoute.tab === defaultTabId)
   const shortcuts = resolveVisiblePluginShortcuts(plugin, props.hasMemory)
 
   return (
@@ -240,8 +302,12 @@ function ConfiguredPluginTreeSection(props: {
   )
 
   return (
-    <div className="pt-2 studio-hairline-t space-y-2.5">
-      <SidebarSectionHeading label="已装载插件" />
+    <div className="space-y-1.5">
+      <SidebarIntegratedDivider
+        label={SECTION_LOADED_PLUGINS_LABEL}
+        isCollapsed={false}
+        isReducedMotion={props.isReducedMotion}
+      />
       {PLUGIN_CATEGORIES.map((category) => {
         const groupPlugins = props.configuredPlugins.filter(
           (plugin) => plugin.manifest.category === category.id,
@@ -249,7 +315,7 @@ function ConfiguredPluginTreeSection(props: {
         if (groupPlugins.length === 0) return null
         return (
           <div key={category.id} className="space-y-0.5">
-            <SidebarSectionHeading label={category.label} isCompact />
+            <SidebarCategoryHeading label={category.label} />
             {groupPlugins.map((plugin) => (
               <ConfiguredPluginRow
                 key={plugin.packageName}
@@ -265,25 +331,17 @@ function ConfiguredPluginTreeSection(props: {
       })}
       {standaloneItems.length > 0 && (
         <div className="space-y-0.5 pt-1">
-          {standaloneItems.map((navItem) => {
-            const IconComponent = navItem.icon
-            return (
-              <SidebarRow
-                key={navItem.id}
-                leading={<IconComponent className="w-3.5 h-3.5" />}
-                label={navItem.label}
-                isActive={isNavItemActive(
-                  navItem,
-                  props.activePage,
-                  props.activeRoute,
-                  props.activeCustomNavPageId,
-                )}
-                isCollapsed={false}
-                isReducedMotion={props.isReducedMotion}
-                onSelect={() => props.onNavigateNavItem(navItem)}
-              />
-            )
-          })}
+          <SidebarNavGroup
+            items={standaloneItems}
+            activePage={props.activePage}
+            activeRoute={props.activeRoute}
+            activeCustomNavPageId={props.activeCustomNavPageId}
+            isSidebarCollapsed={false}
+            isReducedMotion={props.isReducedMotion}
+            pillLayoutId={NAV_PILL_EXPANDED_LAYOUT_ID}
+            iconClassName={COMPACT_NAV_ICON_CLASS}
+            onNavigateItem={props.onNavigateNavItem}
+          />
         </div>
       )}
     </div>
@@ -297,8 +355,11 @@ function SidebarNavGroup(props: {
   readonly activeCustomNavPageId: string | null
   readonly isSidebarCollapsed: boolean
   readonly isReducedMotion: boolean
+  readonly pillLayoutId?: string
+  readonly iconClassName?: string
   readonly onNavigateItem: (navItem: NavItemDefinition) => void
 }): JSX.Element {
+  const iconClassName = props.iconClassName ?? DEFAULT_NAV_ICON_CLASS
   return (
     <>
       {props.items.map((navItem) => {
@@ -306,7 +367,7 @@ function SidebarNavGroup(props: {
         return (
           <SidebarRow
             key={navItem.id}
-            leading={<IconComponent className="w-4 h-4" />}
+            leading={<IconComponent className={iconClassName} />}
             label={navItem.label}
             isActive={isNavItemActive(
               navItem,
@@ -316,6 +377,7 @@ function SidebarNavGroup(props: {
             )}
             isCollapsed={props.isSidebarCollapsed}
             isReducedMotion={props.isReducedMotion}
+            pillLayoutId={props.pillLayoutId}
             onSelect={() => props.onNavigateItem(navItem)}
           />
         )
@@ -337,35 +399,61 @@ function SidebarMiddleSection(props: {
   readonly onNavigatePlugin: (packageName: string, tab?: string) => void
   readonly onNavigateItem: (navItem: NavItemDefinition) => void
 }): JSX.Element | null {
-  if (!props.isSidebarCollapsed && props.configuredPlugins.length > 0) {
-    return (
-      <ConfiguredPluginTreeSection
-        configuredPlugins={props.configuredPlugins}
-        dynamicNavPages={props.dynamicNavPages}
-        activeRoute={props.activeRoute}
-        activePage={props.activePage}
-        activeCustomNavPageId={props.activeCustomNavPageId}
-        hasMemory={props.hasMemory}
-        isReducedMotion={props.isReducedMotion}
-        onNavigatePlugin={props.onNavigatePlugin}
-        onNavigateNavItem={props.onNavigateItem}
-      />
-    )
-  }
-  if (props.collapsedShortcutItems.length === 0) return null
+  const shouldShowExpandedTree = !props.isSidebarCollapsed && props.configuredPlugins.length > 0
+  if (!shouldShowExpandedTree && props.collapsedShortcutItems.length === 0) return null
+
+  const enterTransition = pickTransition(props.isReducedMotion, {
+    duration: MIDDLE_TRANSITION_SECONDS,
+    ease: EASE_TAUT_OUT,
+  })
+  const exitTransition = pickTransition(props.isReducedMotion, {
+    duration: MIDDLE_TRANSITION_SECONDS,
+    ease: EASE_VEIL_IN,
+  })
+  const middleMotionProps = {
+    initial: props.isReducedMotion ? false : { opacity: 0, x: MIDDLE_SLIDE_OFFSET_PX },
+    animate: { opacity: 1, x: 0, transition: enterTransition },
+    exit: { opacity: 0, x: MIDDLE_SLIDE_OFFSET_PX, transition: exitTransition },
+  } as const
+
   return (
-    <div className="pt-2 studio-hairline-t space-y-0.5">
-      {!props.isSidebarCollapsed && <SidebarSectionHeading label="功能模块" />}
-      <SidebarNavGroup
-        items={props.collapsedShortcutItems}
-        activePage={props.activePage}
-        activeRoute={props.activeRoute}
-        activeCustomNavPageId={props.activeCustomNavPageId}
-        isSidebarCollapsed={props.isSidebarCollapsed}
-        isReducedMotion={props.isReducedMotion}
-        onNavigateItem={props.onNavigateItem}
-      />
-    </div>
+    <AnimatePresence initial={false} mode="wait">
+      {shouldShowExpandedTree ? (
+        <motion.div key={MIDDLE_EXPANDED_KEY} {...middleMotionProps}>
+          <ConfiguredPluginTreeSection
+            configuredPlugins={props.configuredPlugins}
+            dynamicNavPages={props.dynamicNavPages}
+            activeRoute={props.activeRoute}
+            activePage={props.activePage}
+            activeCustomNavPageId={props.activeCustomNavPageId}
+            hasMemory={props.hasMemory}
+            isReducedMotion={props.isReducedMotion}
+            onNavigatePlugin={props.onNavigatePlugin}
+            onNavigateNavItem={props.onNavigateItem}
+          />
+        </motion.div>
+      ) : (
+        <motion.div key={MIDDLE_COLLAPSED_KEY} {...middleMotionProps} className="space-y-0.5">
+          <SidebarIntegratedDivider
+            label={SECTION_MODULES_LABEL}
+            isCollapsed={props.isSidebarCollapsed}
+            isReducedMotion={props.isReducedMotion}
+          />
+          <SidebarNavGroup
+            items={props.collapsedShortcutItems}
+            activePage={props.activePage}
+            activeRoute={props.activeRoute}
+            activeCustomNavPageId={props.activeCustomNavPageId}
+            isSidebarCollapsed={props.isSidebarCollapsed}
+            isReducedMotion={props.isReducedMotion}
+            pillLayoutId={
+              props.isSidebarCollapsed ? NAV_PILL_COLLAPSED_LAYOUT_ID : NAV_PILL_EXPANDED_LAYOUT_ID
+            }
+            onNavigateItem={props.onNavigateItem}
+          />
+        </motion.div>
+      )}
+    </AnimatePresence>
   )
 }
 
@@ -387,6 +475,34 @@ export interface SidebarRailProps {
   readonly onToggleSidebar: () => void
 }
 
+function dispatchSidebarItemNavigation(navItem: NavItemDefinition, props: SidebarRailProps): void {
+  if (props.onNavigateRoute && navItem.targetRoute !== undefined) {
+    props.onNavigateRoute(navItem.targetRoute)
+    return
+  }
+  if (navItem.customPageId !== undefined) {
+    props.onSelectCustomNavPage?.(navItem.customPageId)
+  } else if (navItem.targetPage !== undefined) {
+    props.onSelectPage(navItem.targetPage)
+  }
+}
+
+function dispatchSidebarPluginNavigation(
+  packageName: string,
+  tab: string | undefined,
+  props: SidebarRailProps,
+): void {
+  if (props.onNavigateRoute) {
+    props.onNavigateRoute({
+      kind: StudioRouteKind.PLUGIN_DETAIL,
+      packageName,
+      ...(tab !== undefined ? { tab } : {}),
+    })
+    return
+  }
+  props.onSelectPage(StudioPage.PLUGINS)
+}
+
 /**
  * Spring-animated left navigation rail hosting core routes, grouped plugin tree, and ops links.
  *
@@ -405,29 +521,10 @@ export function SidebarRail(props: SidebarRailProps): JSX.Element {
     ? SYSTEM_OPS_NAV_ITEMS
     : SYSTEM_OPS_NAV_ITEMS.filter((navItem) => navItem.targetPage !== StudioPage.EXTENSIONS)
 
-  const handleNavigateItem = (navItem: NavItemDefinition): void => {
-    if (props.onNavigateRoute && navItem.targetRoute !== undefined) {
-      props.onNavigateRoute(navItem.targetRoute)
-      return
-    }
-    if (navItem.customPageId !== undefined) {
-      props.onSelectCustomNavPage?.(navItem.customPageId)
-    } else if (navItem.targetPage !== undefined) {
-      props.onSelectPage(navItem.targetPage)
-    }
-  }
-
-  const handleNavigatePlugin = (packageName: string, tab?: string): void => {
-    if (props.onNavigateRoute) {
-      props.onNavigateRoute({
-        kind: StudioRouteKind.PLUGIN_DETAIL,
-        packageName,
-        ...(tab !== undefined ? { tab } : {}),
-      })
-      return
-    }
-    props.onSelectPage(StudioPage.PLUGINS)
-  }
+  const handleNavigateItem = (navItem: NavItemDefinition): void =>
+    dispatchSidebarItemNavigation(navItem, props)
+  const handleNavigatePlugin = (packageName: string, tab?: string): void =>
+    dispatchSidebarPluginNavigation(packageName, tab, props)
 
   const collapsedShortcutItems = resolveCollapsedShortcutItems({
     configuredPlugins: props.configuredPlugins,
@@ -437,7 +534,7 @@ export function SidebarRail(props: SidebarRailProps): JSX.Element {
 
   return (
     <motion.aside
-      aria-label="主导航栏"
+      aria-label={SIDEBAR_ARIA_LABEL}
       initial={false}
       animate={{
         width: props.isSidebarCollapsed ? COLLAPSED_SIDEBAR_WIDTH_PX : EXPANDED_SIDEBAR_WIDTH_PX,
@@ -475,16 +572,19 @@ export function SidebarRail(props: SidebarRailProps): JSX.Element {
           onNavigatePlugin={handleNavigatePlugin}
           onNavigateItem={handleNavigateItem}
         />
-        <div className="pt-2 mt-2 studio-hairline-t">
-          <SlotHost
-            targetSlot={SLOT_NAV_SIDEBAR}
-            kind={SlotKind.LIST}
-            context={ROOT_SLOT_CONTEXT}
-          />
-        </div>
+        <SlotHost
+          targetSlot={SLOT_NAV_SIDEBAR}
+          kind={SlotKind.LIST}
+          context={ROOT_SLOT_CONTEXT}
+          className="pt-2 mt-2 studio-hairline-t"
+        />
       </nav>
-      <div className="shrink-0 py-2 px-2 studio-hairline-t space-y-0.5">
-        {!props.isSidebarCollapsed && <SidebarSectionHeading label="系统运维" />}
+      <div className="shrink-0 py-2 px-2 space-y-0.5">
+        <SidebarIntegratedDivider
+          label={SECTION_SYSTEM_OPS_LABEL}
+          isCollapsed={props.isSidebarCollapsed}
+          isReducedMotion={props.isReducedMotion}
+        />
         <SidebarNavGroup
           items={opsNavItems}
           activePage={props.activePage}
