@@ -325,10 +325,18 @@ test.describe('WebUI 3.0 Agent-First Onboarding & Per-Plugin Workbench E2E', () 
 
     await expect(page.getByTestId('splash-onboarding-page')).toBeVisible()
     await expect(page.getByTestId('llm-onboarding-banner')).toBeVisible()
+    await expect(page.getByTestId('llm-onboarding-banner')).not.toContainText('尚未连接模型')
+    await expect(page.getByRole('button', { name: '打开大模型插件配置' })).toBeVisible()
 
     await page.getByTestId('splash-start-connect').click()
     await expect(page.getByTestId('quick-setup-endpoint-preview')).toHaveCount(0)
-    await page.getByTestId('quick-setup-base-url').fill(mockOpenAi.baseUrl)
+    const baseUrlInput = page.getByTestId('quick-setup-base-url')
+    await baseUrlInput.focus()
+    const inputBoxShadow = await baseUrlInput.evaluate(
+      (element) => window.getComputedStyle(element).boxShadow,
+    )
+    expect(inputBoxShadow).not.toContain('3px')
+    await baseUrlInput.fill(mockOpenAi.baseUrl)
     await expect(page.getByTestId('quick-setup-endpoint-preview')).toContainText(
       `POST ${mockOpenAi.baseUrl}${OPENAI_CHAT_COMPLETIONS_SUFFIX}`,
     )
@@ -337,6 +345,16 @@ test.describe('WebUI 3.0 Agent-First Onboarding & Per-Plugin Workbench E2E', () 
 
     await expect(page.getByTestId('agent-workspace-page')).toBeVisible()
     await expect(page.getByTestId('agent-expand-sidebar-btn')).toBeVisible()
+    await expect(page.getByRole('button', { name: '会话历史' })).toHaveCount(1)
+    const textareaBox = await page.getByLabel('对话输入框').boundingBox()
+    const sendButtonBox = await page.getByRole('button', { name: '发送' }).boundingBox()
+    if (textareaBox && sendButtonBox) {
+      expect(
+        Math.abs(
+          textareaBox.y + textareaBox.height / 2 - (sendButtonBox.y + sendButtonBox.height / 2),
+        ),
+      ).toBeLessThanOrEqual(1.5)
+    }
 
     const { parsed: secretsDocument } = await readWorkspaceJson<{
       version: number
@@ -400,8 +418,15 @@ test.describe('WebUI 3.0 Agent-First Onboarding & Per-Plugin Workbench E2E', () 
     await expect(runtimeTabs.getByRole('tab', { name: '权限矩阵' })).toBeVisible()
     await expect(runtimeTabs.getByRole('tab', { name: '频道与路由' })).toBeVisible()
 
+    const runtimeHeader = page.getByTestId('plugin-detail-page').locator('header').first()
+    const configHeaderBox = await runtimeHeader.boundingBox()
     await runtimeTabs.getByRole('tab', { name: '过滤器规则' }).click()
     await expect(page).toHaveURL(/tab=filters/)
+    const filtersHeaderBox = await runtimeHeader.boundingBox()
+    if (configHeaderBox && filtersHeaderBox) {
+      expect(Math.abs(configHeaderBox.width - filtersHeaderBox.width)).toBeLessThanOrEqual(0.5)
+      expect(Math.abs(configHeaderBox.x - filtersHeaderBox.x)).toBeLessThanOrEqual(0.5)
+    }
     await page.getByTestId(`sidebar-plugin-${PLUGIN_RUNTIME}`).click()
     await expect(page).toHaveURL(buildPluginUrlPattern(PLUGIN_RUNTIME))
     await expect(runtimeTabs.getByRole('tab', { name: '基础配置' })).toHaveAttribute(

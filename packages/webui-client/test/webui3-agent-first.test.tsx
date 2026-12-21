@@ -861,16 +861,27 @@ describe('AgentWorkspacePage Agent-first ergonomics', () => {
     fireEvent.click(setupCta)
     expect(onOpenQuickSetup).toHaveBeenCalledTimes(1)
 
-    const historyToggle = screen.getByRole('button', { name: '会话历史' })
-    expect(historyToggle.getAttribute('aria-pressed')).toBe('false')
-    fireEvent.click(historyToggle)
-    expect(historyToggle.getAttribute('aria-pressed')).toBe('true')
+    expect(screen.getAllByRole('button', { name: '会话历史' })).toHaveLength(1)
+    expect(screen.getAllByRole('button', { name: '新对话' })).toHaveLength(1)
+    const openHistoryBtn = screen.getByRole('button', { name: '会话历史' })
+    expect(openHistoryBtn.getAttribute('aria-pressed')).toBe('false')
+    fireEvent.click(openHistoryBtn)
+
+    expect(screen.getAllByRole('button', { name: '会话历史' })).toHaveLength(1)
+    expect(screen.getAllByRole('button', { name: '新对话' })).toHaveLength(1)
+    const closeHistoryBtn = screen.getByRole('button', { name: '会话历史' })
+    expect(closeHistoryBtn.getAttribute('aria-pressed')).toBe('true')
     expect(await screen.findByTitle('webui:existing')).toBeTruthy()
-    fireEvent.click(historyToggle)
-    expect(historyToggle.getAttribute('aria-pressed')).toBe('false')
+
+    fireEvent.click(closeHistoryBtn)
+    const reopenedHistoryBtn = screen.getByRole('button', { name: '会话历史' })
+    expect(reopenedHistoryBtn.getAttribute('aria-pressed')).toBe('false')
     expect(screen.queryByTitle('webui:existing')).toBeNull()
-    fireEvent.click(historyToggle)
-    expect(historyToggle.getAttribute('aria-pressed')).toBe('true')
+
+    fireEvent.click(reopenedHistoryBtn)
+    expect(screen.getByRole('button', { name: '会话历史' }).getAttribute('aria-pressed')).toBe(
+      'true',
+    )
     fireEvent.click(await screen.findByTitle('webui:existing'))
     fireEvent.click(screen.getByRole('button', { name: '新对话' }))
 

@@ -349,9 +349,8 @@ describe('@elysia-ai/plugin-llm three-page workbench', () => {
       expect(harness.setDefaultCalls).toEqual(['anthropic-main/claude-sonnet-4-5'])
     })
     expect(await screen.findByText('已将 Claude Sonnet 4.5 设为默认对话模型')).toBeTruthy()
-
-    fireEvent.click(screen.getByRole('button', { name: '管理模型源' }))
-    expect(onNavigateSources).toHaveBeenCalledTimes(1)
+    expect(screen.queryByRole('button', { name: '管理模型源' })).toBeNull()
+    expect(onNavigateSources).not.toHaveBeenCalled()
   })
 
   it('sources pane adds a source, toggles enabled, and deletes with ConfirmDialog', async () => {

@@ -307,7 +307,7 @@ describe('WebUI 2.0 Plugins Hub, Self-Configuring WebUI, Market, Dynamic Nav, an
     render(<App rpcClient={rpcClient} shouldAutoConnectWs={false} />)
 
     const onboarding = await screen.findByTestId('llm-onboarding-banner')
-    expect(onboarding.textContent).toContain('尚未连接模型')
+    expect(onboarding.textContent).not.toContain('尚未连接模型')
     expect(screen.getByTestId('splash-onboarding-page')).toBeTruthy()
 
     await waitFor(() => {
@@ -315,10 +315,13 @@ describe('WebUI 2.0 Plugins Hub, Self-Configuring WebUI, Market, Dynamic Nav, an
       expect(screen.queryByRole('button', { name: '记忆浏览器' })).toBeNull()
     })
 
-    fireEvent.click(screen.getByRole('button', { name: '前往插件中心手动配置' }))
+    fireEvent.click(screen.getByRole('button', { name: '打开大模型插件配置' }))
+    await screen.findByTestId('plugin-detail-page')
+    expect(window.location.pathname).toBe(`/plugin/${encodeURIComponent(PLUGIN_LLM)}`)
+    expect(window.location.search).toBe('?tab=sources')
+
+    fireEvent.click(screen.getByRole('button', { name: '插件中心' }))
     const hubPage = await screen.findByTestId('plugins-hub-page')
-    expect(await within(hubPage).findByText('大模型协议接入')).toBeTruthy()
-    expect(within(hubPage).queryByText('WebUI 控制平面')).toBeNull()
 
     fireEvent.click(within(hubPage).getByRole('tab', { name: /系统底座/ }))
     expect(await within(hubPage).findByText('WebUI 控制平面')).toBeTruthy()

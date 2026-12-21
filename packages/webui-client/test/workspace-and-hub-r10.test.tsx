@@ -213,7 +213,7 @@ describe('AgentWorkspacePage Round 10 purification & ergonomics', () => {
     const { rerender } = renderWithProviders(<AgentWorkspacePage rpcClient={rpcClient} />)
 
     expect(await screen.findByText('今天想做点什么？')).toBeTruthy()
-    expect(document.querySelector('.studio-lattice')).toBeTruthy()
+    expect(document.querySelector('.studio-lattice')).toBeNull()
 
     rerender(<AgentWorkspacePage rpcClient={rpcClient} initialSessionId="sess-clean" />)
 
