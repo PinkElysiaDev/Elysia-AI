@@ -31,6 +31,10 @@ const PLUGIN_AGENT = '@elysia-ai/plugin-agent'
 const PLUGIN_BOT_AGENT = '@elysia-ai/plugin-bot-agent'
 const DEMO_SCOPE_PLUGIN = 'elysia-ai-plugin-demo-scope'
 const DEMO_SCOPE_ENTRY_ID = 'demo-scope'
+const DEMO_STRICT_ADAPTER_PLUGIN = 'elysia-ai-plugin-demo-onebot'
+const DEMO_STRICT_WS_ENDPOINT = 'ws://127.0.0.1:3001'
+const DEMO_STRICT_VALIDATION_MESSAGE = '正向 WebSocket 模式需要填写 ws:// 或 wss:// 连接地址'
+const ZOD_MODULE_FILE_URL = import.meta.resolve('zod')
 
 const SILENT_LOG_DESTINATION = {
   write(): void {},
@@ -71,6 +75,49 @@ const DEMO_SCOPE_PACKAGE_JSON = JSON.stringify(
 
 const DEMO_SCOPE_BACKEND_JS = `export const name = '${DEMO_SCOPE_PLUGIN}';
 export function apply() {}
+export default { name, apply };
+`
+
+const DEMO_STRICT_PACKAGE_JSON = JSON.stringify(
+  {
+    name: DEMO_STRICT_ADAPTER_PLUGIN,
+    version: '1.0.0',
+    type: 'module',
+    main: './dist/index.js',
+    exports: { '.': './dist/index.js' },
+    elysia: {
+      manifestVersion: 1,
+      kind: 'adapter',
+      category: 'adapters',
+      displayName: 'OneBot 严格校验演示适配器',
+      description: '用于验证未配置实例直开表单、草稿落盘、启用校验与日志流同步',
+      reusable: true,
+      ui: { mode: 'schema', sandbox: 'inline-esm' },
+    },
+  },
+  null,
+  JSON_INDENT_SPACES,
+)
+
+const DEMO_STRICT_BACKEND_JS = `import { z } from ${JSON.stringify(ZOD_MODULE_FILE_URL)};
+export const name = '${DEMO_STRICT_ADAPTER_PLUGIN}';
+export const Config = z
+  .object({
+    mode: z.enum(['ws', 'ws-reverse']).default('ws').meta({ title: '连接模式' }),
+    endpoint: z.string().optional().meta({ title: '正向连接地址' }),
+  })
+  .strict()
+  .superRefine((value, ctx) => {
+    if (value.mode === 'ws' && (!value.endpoint || !/^wss?:\\/\\//.test(value.endpoint))) {
+      ctx.addIssue({
+        code: 'custom',
+        path: ['endpoint'],
+        message: ${JSON.stringify(DEMO_STRICT_VALIDATION_MESSAGE)},
+      });
+    }
+  });
+export function apply() {}
+export default { name, Config, apply };
 `
 
 function buildV3ConfigJson(extraEntries: readonly Record<string, unknown>[] = []): string {
@@ -147,13 +194,20 @@ function buildV3WorkspaceFiles(shouldIncludeDemoScopePlugin: boolean): Record<st
     {
       name: 'e2e-v3-workspace',
       private: true,
-      dependencies: { [DEMO_SCOPE_PLUGIN]: '1.0.0' },
+      dependencies: {
+        [DEMO_SCOPE_PLUGIN]: '1.0.0',
+        [DEMO_STRICT_ADAPTER_PLUGIN]: '1.0.0',
+      },
     },
     null,
     JSON_INDENT_SPACES,
   )
   workspaceFiles[`node_modules/${DEMO_SCOPE_PLUGIN}/package.json`] = DEMO_SCOPE_PACKAGE_JSON
   workspaceFiles[`node_modules/${DEMO_SCOPE_PLUGIN}/dist/index.js`] = DEMO_SCOPE_BACKEND_JS
+  workspaceFiles[`node_modules/${DEMO_STRICT_ADAPTER_PLUGIN}/package.json`] =
+    DEMO_STRICT_PACKAGE_JSON
+  workspaceFiles[`node_modules/${DEMO_STRICT_ADAPTER_PLUGIN}/dist/index.js`] =
+    DEMO_STRICT_BACKEND_JS
   return workspaceFiles
 }
 
@@ -444,5 +498,55 @@ test.describe('WebUI 3.0 Agent-First Onboarding & Per-Plugin Workbench E2E', () 
       'true',
     )
     await expect(page.getByRole('button', { name: '返回插件中心' })).toHaveCount(0)
+  })
+
+  test('E2E-10: opens unconfigured strict adapter directly onto SchemaForm, logs validation failure into Console LogsPage, saves disabled draft, and activates once endpoint is filled', async ({
+    page,
+  }) => {
+    server = await startLiveV3Server(true)
+    await signIn(page, server.baseUrl)
+
+    await page.goto(`${server.baseUrl}/plugin/${encodeURIComponent(DEMO_STRICT_ADAPTER_PLUGIN)}`, {
+      waitUntil: 'domcontentloaded',
+    })
+    await expect(page.getByTestId('plugin-detail-page')).toBeVisible()
+    await expect(page.locator('[data-schema-form]')).toBeVisible()
+    await expect(page.getByText('待创建实例')).toBeVisible()
+
+    // Trying 创建并启用 without endpoint triggers localized validation toast AND writes to live Console logs
+    await page.getByRole('button', { name: '创建并启用' }).click()
+    await expect(page.getByRole('alert')).toContainText(DEMO_STRICT_VALIDATION_MESSAGE)
+
+    await page.getByTestId('sidebar-toggle-btn').click()
+    await page.getByRole('button', { name: '实时日志流' }).click()
+    const consoleViewport = page.locator('.studio-console')
+    await expect(consoleViewport).toContainText(DEMO_STRICT_VALIDATION_MESSAGE)
+    await expect(consoleViewport).toContainText('plugins/createEntry')
+
+    // Return to the unconfigured adapter, save as a disabled draft first, then fill endpoint and enable
+    await page.goto(`${server.baseUrl}/plugin/${encodeURIComponent(DEMO_STRICT_ADAPTER_PLUGIN)}`, {
+      waitUntil: 'domcontentloaded',
+    })
+    await page.getByRole('button', { name: '保存草稿' }).click()
+    await expect(
+      page.getByText('当前为已停用草稿，填写配置后点击「保存并启用」即可启动'),
+    ).toBeVisible()
+
+    await page.locator('[data-field-path="endpoint"] input').fill(DEMO_STRICT_WS_ENDPOINT)
+    await page.getByRole('button', { name: '保存并启用' }).click()
+    await expect(page.getByTestId('plugin-detail-page').getByText('运行中').first()).toBeVisible()
+
+    const { parsed: savedConfigDocument } = await readWorkspaceJson<{
+      entries: Array<{
+        plugin: string
+        enabled: boolean
+        config?: { mode?: string; endpoint?: string }
+      }>
+    }>(server.workspace, CONFIG_FILENAME)
+    const strictEntry = savedConfigDocument.entries.find(
+      (entry) => entry.plugin === DEMO_STRICT_ADAPTER_PLUGIN,
+    )
+    expect(strictEntry?.enabled).toBe(true)
+    expect(strictEntry?.config?.endpoint).toBe(DEMO_STRICT_WS_ENDPOINT)
   })
 })
