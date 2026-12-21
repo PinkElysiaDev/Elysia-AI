@@ -17,11 +17,15 @@ import {
   RefreshCw,
   Trash2,
 } from 'lucide-react'
-import { type JSX, useState } from 'react'
+import { type JSX, useId, useState } from 'react'
 import { ConfirmDialog } from '../components/ConfirmDialog.tsx'
 import {
+  StudioBadge,
   StudioButton,
+  StudioCheckbox,
   StudioModal,
+  StudioSectionCard,
+  StudioSelect,
   type StudioTabItem,
   StudioTabStrip,
   useStudioToast,
@@ -34,6 +38,7 @@ import {
 } from '../lib/rpc-client.ts'
 
 const MEMORY_PAGE_SIZE = 20
+const GLOBAL_NAMESPACE_ID = '*'
 const DEFAULT_CONFIDENCE = 0.8
 const MIN_CONFIDENCE = 0
 const MAX_CONFIDENCE = 1
@@ -54,9 +59,11 @@ const NAMESPACE_LABEL_BY_TYPE: Readonly<Record<ControlPlaneMemoryNamespaceType, 
   user: '用户',
 }
 
+const NAMESPACE_OPTIONS = buildLabeledOptions(NAMESPACE_LABEL_BY_TYPE)
+
 const NAMESPACE_PLACEHOLDER_BY_TYPE: Readonly<Record<ScopeFilterOption, string>> = {
   all: '按范围标识筛选（可选）',
-  global: '*',
+  global: GLOBAL_NAMESPACE_ID,
   guild: '例如 onebot:g_10086',
   channel: '例如 onebot:10086',
   user: '例如 usr_01',
@@ -64,9 +71,9 @@ const NAMESPACE_PLACEHOLDER_BY_TYPE: Readonly<Record<ScopeFilterOption, string>>
 
 const NAMESPACE_TAB_ITEMS: readonly StudioTabItem[] = [
   { id: 'all', label: '全部维度' },
-  ...buildLabeledOptions(NAMESPACE_LABEL_BY_TYPE).map((opt) => ({
-    id: opt.value,
-    label: opt.label,
+  ...NAMESPACE_OPTIONS.map((option) => ({
+    id: option.value,
+    label: option.label,
   })),
 ]
 
@@ -118,7 +125,7 @@ function createInitialDraft(
   const scopeType: ControlPlaneMemoryNamespaceType = defaultScope === 'all' ? 'user' : defaultScope
   return {
     namespaceType: scopeType,
-    namespaceId: scopeType === 'global' ? '*' : '',
+    namespaceId: scopeType === 'global' ? GLOBAL_NAMESPACE_ID : '',
     category: 'fact',
     title: '',
     content: '',
@@ -163,13 +170,13 @@ function MemoryFilterToolbar(props: {
   readonly scopeFilter: ScopeFilterOption
   readonly namespaceIdFilter: string
   readonly categoryFilter: CategoryFilterOption
-  readonly allowPrivate: boolean
+  readonly shouldIncludePrivate: boolean
   readonly isReadOnly: boolean
   readonly isFetching: boolean
   readonly onScopeChange: (scope: ScopeFilterOption) => void
   readonly onNamespaceIdChange: (value: string) => void
   readonly onCategoryChange: (category: CategoryFilterOption) => void
-  readonly onAllowPrivateChange: (allow: boolean) => void
+  readonly onIncludePrivateChange: (shouldInclude: boolean) => void
   readonly onRefresh: () => void
   readonly onCreateNew: () => void
 }): JSX.Element {
@@ -207,7 +214,7 @@ function MemoryFilterToolbar(props: {
         </div>
       </div>
 
-      <div className="flex flex-wrap items-center gap-2.5">
+      <div className="flex flex-wrap items-center gap-3">
         <input
           type="text"
           aria-label="按命名空间 ID 筛选"
@@ -216,11 +223,12 @@ function MemoryFilterToolbar(props: {
           placeholder={NAMESPACE_PLACEHOLDER_BY_TYPE[props.scopeFilter]}
           className="studio-input studio-mono w-56"
         />
-        <select
+        <StudioSelect
           aria-label="按记忆分类筛选"
+          size="sm"
           value={props.categoryFilter}
           onChange={(event) => props.onCategoryChange(event.target.value as CategoryFilterOption)}
-          className="studio-input w-auto"
+          wrapperClassName="w-auto min-w-[116px]"
         >
           <option value="all">全部分类</option>
           {MEMORY_CATEGORY_OPTIONS.map((category) => (
@@ -228,18 +236,160 @@ function MemoryFilterToolbar(props: {
               {category.label}
             </option>
           ))}
-        </select>
-        <label className="inline-flex items-center gap-1.5 text-xs text-[var(--studio-ink-secondary)] cursor-pointer">
-          <input
-            type="checkbox"
-            aria-label="包含私密记忆"
-            checked={props.allowPrivate}
-            onChange={(event) => props.onAllowPrivateChange(event.target.checked)}
-          />
-          包含私密记忆
-        </label>
+        </StudioSelect>
+        <StudioCheckbox
+          isChecked={props.shouldIncludePrivate}
+          ariaLabel="包含私密记忆"
+          label="包含私密记忆"
+          onCheckedChange={props.onIncludePrivateChange}
+        />
       </div>
     </div>
+  )
+}
+
+function MemoryEditorMetaFields(props: {
+  readonly draft: MemoryDraftFormState
+  readonly onChange: (next: MemoryDraftFormState) => void
+}): JSX.Element {
+  const { draft, onChange } = props
+  const scopeSelectId = useId()
+  const categorySelectId = useId()
+  const visibilitySelectId = useId()
+
+  return (
+    <div className="grid grid-cols-2 gap-2.5 text-xs">
+      <div className="space-y-1">
+        <label htmlFor={scopeSelectId} className="block text-[var(--studio-ink-secondary)]">
+          归属范围
+        </label>
+        <StudioSelect
+          id={scopeSelectId}
+          aria-label="记忆维度"
+          value={draft.namespaceType}
+          onChange={(event) => {
+            const nextType = event.target.value as ControlPlaneMemoryNamespaceType
+            onChange({
+              ...draft,
+              namespaceType: nextType,
+              namespaceId: nextType === 'global' ? GLOBAL_NAMESPACE_ID : draft.namespaceId,
+            })
+          }}
+        >
+          {NAMESPACE_OPTIONS.map((option) => (
+            <option key={option.value} value={option.value}>
+              {option.label}
+            </option>
+          ))}
+        </StudioSelect>
+      </div>
+      <label className="space-y-1">
+        <span className="block text-[var(--studio-ink-secondary)]">范围标识</span>
+        <input
+          type="text"
+          aria-label="记忆命名空间 ID"
+          value={draft.namespaceId}
+          placeholder={NAMESPACE_PLACEHOLDER_BY_TYPE[draft.namespaceType]}
+          onChange={(event) => onChange({ ...draft, namespaceId: event.target.value })}
+          className="studio-input studio-mono"
+        />
+      </label>
+      <div className="space-y-1">
+        <label htmlFor={categorySelectId} className="block text-[var(--studio-ink-secondary)]">
+          分类
+        </label>
+        <StudioSelect
+          id={categorySelectId}
+          aria-label="记忆分类"
+          value={draft.category}
+          onChange={(event) =>
+            onChange({
+              ...draft,
+              category: event.target.value as ControlPlaneMemoryCategory,
+            })
+          }
+        >
+          {MEMORY_CATEGORY_OPTIONS.map((category) => (
+            <option key={category.value} value={category.value}>
+              {category.label}
+            </option>
+          ))}
+        </StudioSelect>
+      </div>
+      <div className="space-y-1">
+        <label htmlFor={visibilitySelectId} className="block text-[var(--studio-ink-secondary)]">
+          可见性
+        </label>
+        <StudioSelect
+          id={visibilitySelectId}
+          aria-label="记忆可见性"
+          value={draft.visibility}
+          onChange={(event) =>
+            onChange({
+              ...draft,
+              visibility: event.target.value as ControlPlaneMemoryVisibility,
+            })
+          }
+        >
+          <option value="public">公开</option>
+          <option value="private">私密</option>
+        </StudioSelect>
+      </div>
+    </div>
+  )
+}
+
+function MemoryEditorBodyFields(props: {
+  readonly draft: MemoryDraftFormState
+  readonly onChange: (next: MemoryDraftFormState) => void
+}): JSX.Element {
+  const { draft, onChange } = props
+  return (
+    <>
+      <label className="block space-y-1 text-xs">
+        <span className="text-[var(--studio-ink-secondary)]">标题</span>
+        <input
+          type="text"
+          aria-label="记忆标题"
+          value={draft.title}
+          onChange={(event) => onChange({ ...draft, title: event.target.value })}
+          placeholder="简短摘要标题"
+          className="studio-input"
+        />
+      </label>
+      <label className="block space-y-1 text-xs">
+        <span className="text-[var(--studio-ink-secondary)]">内容</span>
+        <textarea
+          aria-label="记忆正文"
+          rows={CONTENT_TEXTAREA_ROWS}
+          value={draft.content}
+          onChange={(event) => onChange({ ...draft, content: event.target.value })}
+          placeholder="输入需要长期记住的事实、偏好或规则..."
+          className="studio-input h-auto py-2 resize-y"
+        />
+      </label>
+      <label className="block space-y-1 text-xs">
+        <span className="text-[var(--studio-ink-secondary)]">
+          可信度 ({Math.round(draft.confidence * PERCENT_MULTIPLIER)}%)
+        </span>
+        <input
+          type="number"
+          aria-label="记忆置信度"
+          min={MIN_CONFIDENCE}
+          max={MAX_CONFIDENCE}
+          step={CONFIDENCE_STEP}
+          value={draft.confidence}
+          onChange={(event) => {
+            const parsedConfidence = Number(event.target.value)
+            onChange({
+              ...draft,
+              confidence: Number.isFinite(parsedConfidence) ? parsedConfidence : DEFAULT_CONFIDENCE,
+            })
+          }}
+          className="studio-input studio-mono w-28"
+        />
+      </label>
+    </>
   )
 }
 
@@ -301,123 +451,8 @@ function MemoryEditorModal(props: {
               保存失败：{props.errorMessage}
             </div>
           )}
-          <div className="grid grid-cols-2 gap-2.5 text-xs">
-            <label className="space-y-1">
-              <span className="text-[var(--studio-ink-secondary)]">归属范围</span>
-              <select
-                aria-label="记忆维度"
-                value={draft.namespaceType}
-                onChange={(event) => {
-                  const nextType = event.target.value as ControlPlaneMemoryNamespaceType
-                  props.onChange({
-                    ...draft,
-                    namespaceType: nextType,
-                    namespaceId: nextType === 'global' ? '*' : draft.namespaceId,
-                  })
-                }}
-                className="studio-input"
-              >
-                <option value="global">全局</option>
-                <option value="guild">群组</option>
-                <option value="channel">频道</option>
-                <option value="user">用户</option>
-              </select>
-            </label>
-            <label className="space-y-1">
-              <span className="text-[var(--studio-ink-secondary)]">范围标识</span>
-              <input
-                type="text"
-                aria-label="记忆命名空间 ID"
-                value={draft.namespaceId}
-                placeholder={NAMESPACE_PLACEHOLDER_BY_TYPE[draft.namespaceType]}
-                onChange={(event) => props.onChange({ ...draft, namespaceId: event.target.value })}
-                className="studio-input studio-mono"
-              />
-            </label>
-            <label className="space-y-1">
-              <span className="text-[var(--studio-ink-secondary)]">分类</span>
-              <select
-                aria-label="记忆分类"
-                value={draft.category}
-                onChange={(event) =>
-                  props.onChange({
-                    ...draft,
-                    category: event.target.value as ControlPlaneMemoryCategory,
-                  })
-                }
-                className="studio-input"
-              >
-                {MEMORY_CATEGORY_OPTIONS.map((category) => (
-                  <option key={category.value} value={category.value}>
-                    {category.label}
-                  </option>
-                ))}
-              </select>
-            </label>
-            <label className="space-y-1">
-              <span className="text-[var(--studio-ink-secondary)]">可见性</span>
-              <select
-                aria-label="记忆可见性"
-                value={draft.visibility}
-                onChange={(event) =>
-                  props.onChange({
-                    ...draft,
-                    visibility: event.target.value as ControlPlaneMemoryVisibility,
-                  })
-                }
-                className="studio-input"
-              >
-                <option value="public">公开</option>
-                <option value="private">私密</option>
-              </select>
-            </label>
-          </div>
-
-          <label className="block space-y-1 text-xs">
-            <span className="text-[var(--studio-ink-secondary)]">标题</span>
-            <input
-              type="text"
-              aria-label="记忆标题"
-              value={draft.title}
-              onChange={(event) => props.onChange({ ...draft, title: event.target.value })}
-              placeholder="简短摘要标题"
-              className="studio-input"
-            />
-          </label>
-          <label className="block space-y-1 text-xs">
-            <span className="text-[var(--studio-ink-secondary)]">内容</span>
-            <textarea
-              aria-label="记忆正文"
-              rows={CONTENT_TEXTAREA_ROWS}
-              value={draft.content}
-              onChange={(event) => props.onChange({ ...draft, content: event.target.value })}
-              placeholder="输入需要长期记住的事实、偏好或规则..."
-              className="studio-input h-auto py-2 resize-y"
-            />
-          </label>
-          <label className="block space-y-1 text-xs">
-            <span className="text-[var(--studio-ink-secondary)]">
-              可信度 ({Math.round(draft.confidence * PERCENT_MULTIPLIER)}%)
-            </span>
-            <input
-              type="number"
-              aria-label="记忆置信度"
-              min={MIN_CONFIDENCE}
-              max={MAX_CONFIDENCE}
-              step={CONFIDENCE_STEP}
-              value={draft.confidence}
-              onChange={(event) => {
-                const parsedConfidence = Number(event.target.value)
-                props.onChange({
-                  ...draft,
-                  confidence: Number.isFinite(parsedConfidence)
-                    ? parsedConfidence
-                    : DEFAULT_CONFIDENCE,
-                })
-              }}
-              className="studio-input studio-mono w-28"
-            />
-          </label>
+          <MemoryEditorMetaFields draft={draft} onChange={props.onChange} />
+          <MemoryEditorBodyFields draft={draft} onChange={props.onChange} />
         </div>
       )}
     </StudioModal>
@@ -482,7 +517,7 @@ function MemoryCardList(props: {
                   </span>
                   <span className="px-1.5 py-0.5 rounded-[var(--studio-radius-xs)] bg-[var(--studio-accent-soft)] text-[var(--studio-accent-ink)] text-[10px]">
                     {namespaceLabel}
-                    {item.namespaceId !== '*' ? ` · ${item.namespaceId}` : ''}
+                    {item.namespaceId !== GLOBAL_NAMESPACE_ID ? ` · ${item.namespaceId}` : ''}
                   </span>
                   <span className="px-1.5 py-0.5 rounded-[var(--studio-radius-xs)] border border-[var(--studio-hairline)] text-[var(--studio-ink-secondary)] text-[10px]">
                     {categoryLabel}
@@ -535,6 +570,39 @@ function MemoryCardList(props: {
   )
 }
 
+function MemoryPaginationBar(props: {
+  readonly pageIndex: number
+  readonly hasNextPage: boolean
+  readonly isDisabledNext: boolean
+  readonly isFetching: boolean
+  readonly onPrevPage: () => void
+  readonly onNextPage: () => void
+}): JSX.Element {
+  return (
+    <div className="flex items-center justify-between pt-2 text-xs">
+      <StudioButton
+        variant="secondary"
+        size="xs"
+        icon={ChevronLeft}
+        disabled={props.pageIndex === 0 || props.isFetching}
+        onClick={props.onPrevPage}
+      >
+        上一页
+      </StudioButton>
+      <span className="text-[var(--studio-ink-muted)]">第 {props.pageIndex + 1} 页</span>
+      <StudioButton
+        variant="secondary"
+        size="xs"
+        disabled={!props.hasNextPage || props.isFetching || props.isDisabledNext}
+        onClick={props.onNextPage}
+      >
+        下一页
+        <ChevronRight className="w-3.5 h-3.5" />
+      </StudioButton>
+    </div>
+  )
+}
+
 /**
  * Four-Dimension Long-Term Memory Browser (`global` / `guild` / `channel` / `user`)
  * wired to `agent/listMemories` and `agent/updateMemory`, with category/privacy filters,
@@ -550,7 +618,7 @@ export function MemoryPage(props: MemoryPageProps): JSX.Element {
   const [scopeFilter, setScopeFilter] = useState<ScopeFilterOption>('all')
   const [namespaceIdFilter, setNamespaceIdFilter] = useState('')
   const [categoryFilter, setCategoryFilter] = useState<CategoryFilterOption>('all')
-  const [allowPrivate, setAllowPrivate] = useState(true)
+  const [shouldIncludePrivate, setShouldIncludePrivate] = useState(true)
   const [pageIndex, setPageIndex] = useState(0)
   const [editingDraft, setEditingDraft] = useState<MemoryDraftFormState | null>(null)
   const [pendingDeleteItem, setPendingDeleteItem] = useState<ControlPlaneAgentMemoryItem | null>(
@@ -562,7 +630,7 @@ export function MemoryPage(props: MemoryPageProps): JSX.Element {
     ...(scopeFilter !== 'all' ? { namespaceType: scopeFilter } : {}),
     ...(trimmedNamespaceId.length > 0 ? { namespaceId: trimmedNamespaceId } : {}),
     ...(categoryFilter !== 'all' ? { category: categoryFilter } : {}),
-    allowPrivate,
+    allowPrivate: shouldIncludePrivate,
     limit: MEMORY_PAGE_SIZE,
     offset: pageIndex * MEMORY_PAGE_SIZE,
   }
@@ -586,53 +654,46 @@ export function MemoryPage(props: MemoryPageProps): JSX.Element {
     },
   })
 
+  const updateFilterAndResetPage =
+    <TValue,>(setter: (value: TValue) => void) =>
+    (nextValue: TValue): void => {
+      setter(nextValue)
+      setPageIndex(0)
+    }
+
   const items = memoriesQuery.data?.items ?? []
   const isAgentOffline = isServiceUnavailableError(memoriesQuery.error)
   const hasNextPage = items.length >= MEMORY_PAGE_SIZE
 
   return (
-    <div className="p-5 max-w-5xl mx-auto space-y-4">
-      <div className="flex items-center justify-between gap-2">
-        <div className="flex items-center gap-2">
-          <Brain className="w-4 h-4 text-[var(--studio-accent)]" />
-          <h2 className="studio-title text-sm">长期记忆</h2>
-          {isReadOnly && (
-            <span className="px-2 py-0.5 text-[11px] rounded-[var(--studio-radius-xs)] border border-[var(--studio-hairline)] text-[var(--studio-ink-muted)]">
-              只读模式
+    <div className="space-y-5">
+      <StudioSectionCard
+        title={<span className="studio-display-title text-[15px]">长期记忆</span>}
+        actions={
+          <div className="flex items-center gap-2">
+            {isReadOnly && <StudioBadge tone="neutral">只读模式</StudioBadge>}
+            <span className="text-xs studio-mono text-[var(--studio-ink-muted)]">
+              第 {pageIndex + 1} 页 · {items.length} 条
             </span>
-          )}
-        </div>
-        <span className="text-xs studio-mono text-[var(--studio-ink-muted)]">
-          第 {pageIndex + 1} 页 · {items.length} 条
-        </span>
-      </div>
-
-      <MemoryFilterToolbar
-        scopeFilter={scopeFilter}
-        namespaceIdFilter={namespaceIdFilter}
-        categoryFilter={categoryFilter}
-        allowPrivate={allowPrivate}
-        isReadOnly={isReadOnly}
-        isFetching={memoriesQuery.isFetching}
-        onScopeChange={(nextScope) => {
-          setScopeFilter(nextScope)
-          setPageIndex(0)
-        }}
-        onNamespaceIdChange={(nextId) => {
-          setNamespaceIdFilter(nextId)
-          setPageIndex(0)
-        }}
-        onCategoryChange={(nextCategory) => {
-          setCategoryFilter(nextCategory)
-          setPageIndex(0)
-        }}
-        onAllowPrivateChange={(nextAllow) => {
-          setAllowPrivate(nextAllow)
-          setPageIndex(0)
-        }}
-        onRefresh={() => void memoriesQuery.refetch()}
-        onCreateNew={() => setEditingDraft(createInitialDraft(scopeFilter))}
-      />
+          </div>
+        }
+        bodyClassName="p-5"
+      >
+        <MemoryFilterToolbar
+          scopeFilter={scopeFilter}
+          namespaceIdFilter={namespaceIdFilter}
+          categoryFilter={categoryFilter}
+          shouldIncludePrivate={shouldIncludePrivate}
+          isReadOnly={isReadOnly}
+          isFetching={memoriesQuery.isFetching}
+          onScopeChange={updateFilterAndResetPage(setScopeFilter)}
+          onNamespaceIdChange={updateFilterAndResetPage(setNamespaceIdFilter)}
+          onCategoryChange={updateFilterAndResetPage(setCategoryFilter)}
+          onIncludePrivateChange={updateFilterAndResetPage(setShouldIncludePrivate)}
+          onRefresh={() => void memoriesQuery.refetch()}
+          onCreateNew={() => setEditingDraft(createInitialDraft(scopeFilter))}
+        />
+      </StudioSectionCard>
 
       {isAgentOffline && (
         <div
@@ -659,31 +720,18 @@ export function MemoryPage(props: MemoryPageProps): JSX.Element {
           items={items}
           isReadOnly={isReadOnly}
           onEdit={(item) => setEditingDraft(createInitialDraft(scopeFilter, item))}
-          onRequestDelete={(item) => setPendingDeleteItem(item)}
+          onRequestDelete={setPendingDeleteItem}
         />
       )}
 
-      <div className="flex items-center justify-between pt-2 text-xs">
-        <StudioButton
-          variant="secondary"
-          size="xs"
-          icon={ChevronLeft}
-          disabled={pageIndex === 0 || memoriesQuery.isFetching}
-          onClick={() => setPageIndex((prev) => Math.max(0, prev - 1))}
-        >
-          上一页
-        </StudioButton>
-        <span className="text-[var(--studio-ink-muted)]">第 {pageIndex + 1} 页</span>
-        <StudioButton
-          variant="secondary"
-          size="xs"
-          disabled={!hasNextPage || memoriesQuery.isFetching || isAgentOffline}
-          onClick={() => setPageIndex((prev) => prev + 1)}
-        >
-          下一页
-          <ChevronRight className="w-3.5 h-3.5" />
-        </StudioButton>
-      </div>
+      <MemoryPaginationBar
+        pageIndex={pageIndex}
+        hasNextPage={hasNextPage}
+        isDisabledNext={isAgentOffline}
+        isFetching={memoriesQuery.isFetching}
+        onPrevPage={() => setPageIndex((prev) => Math.max(0, prev - 1))}
+        onNextPage={() => setPageIndex((prev) => prev + 1)}
+      />
 
       <MemoryEditorModal
         draft={editingDraft}

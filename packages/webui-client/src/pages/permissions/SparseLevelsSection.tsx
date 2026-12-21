@@ -3,10 +3,15 @@ import type {
   ControlPlanePermissionTierAlias,
 } from '@elysia-ai/webui/contracts'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Plus, Save, ShieldCheck, Trash2 } from 'lucide-react'
+import { Plus, Save, Trash2 } from 'lucide-react'
 import { type JSX, useEffect, useRef, useState } from 'react'
 import { ConfirmDialog } from '../../components/ConfirmDialog.tsx'
-import { StudioButton, useStudioToast } from '../../components/ui/index.ts'
+import {
+  StudioButton,
+  StudioSectionCard,
+  StudioSelect,
+  useStudioToast,
+} from '../../components/ui/index.ts'
 import { extractErrorMessage, STUDIO_TONE_CLASSES } from '../../lib/display-labels.ts'
 import {
   type ControlPlaneRpcClient,
@@ -18,6 +23,7 @@ import { useStudioStore } from '../../lib/store.ts'
 const DEFAULT_NEW_LEVEL_RANK_STEP = 10
 const MIN_LEVEL_RANK = 0
 const DEFAULT_LEVELS_SAVE_SUMMARY = 'WebUI Studio 更新权限等级表'
+const LEVEL_GRID_COLUMNS_CLASS = 'grid grid-cols-1 md:grid-cols-[1fr_1fr_110px_140px_auto] gap-2'
 
 const TIER_ALIAS_OPTIONS: readonly {
   readonly value: ControlPlanePermissionTierAlias
@@ -64,14 +70,15 @@ function parseAndValidateLevelRows(
   for (const row of rows) {
     const id = row.id.trim()
     const label = row.label.trim()
-    const rank = Number(row.rankText.trim())
+    const trimmedRankText = row.rankText.trim()
+    const rank = Number(trimmedRankText)
     if (id.length === 0 || label.length === 0) {
       return { isValid: false, message: '所有等级条目的标识与显示名称均不能为空。' }
     }
     if (seenIds.has(id)) {
       return { isValid: false, message: `存在重复的权限等级标识：「${id}」。` }
     }
-    if (row.rankText.trim().length === 0 || !Number.isInteger(rank) || rank < MIN_LEVEL_RANK) {
+    if (trimmedRankText.length === 0 || !Number.isInteger(rank) || rank < MIN_LEVEL_RANK) {
       return { isValid: false, message: `等级「${id}」的权重必须为非负整数。` }
     }
     seenIds.add(id)
@@ -100,13 +107,6 @@ function buildNextLevelRow(rows: readonly DraftLevelRow[], keySeed: number): Dra
   }
 }
 
-function formatSaveLevelsError(error: unknown): string {
-  if (isConfigConflictError(error)) {
-    return `配置已被其他人修改，请刷新后重试：${error.message}`
-  }
-  return extractErrorMessage(error, '保存权限等级表失败')
-}
-
 function LevelRowEditor(props: {
   readonly row: DraftLevelRow
   readonly isReadOnly: boolean
@@ -115,7 +115,7 @@ function LevelRowEditor(props: {
 }): JSX.Element {
   const { row } = props
   return (
-    <div className="px-4 py-2.5 grid grid-cols-1 md:grid-cols-[1fr_1fr_110px_140px_auto] gap-2 items-center text-xs">
+    <div className={`px-4 py-2.5 ${LEVEL_GRID_COLUMNS_CLASS} items-center text-xs`}>
       <input
         type="text"
         aria-label="权限等级 ID"
@@ -142,7 +142,7 @@ function LevelRowEditor(props: {
         onChange={(event) => props.onChange({ rankText: event.target.value })}
         className="studio-input studio-mono"
       />
-      <select
+      <StudioSelect
         aria-label="权限语义别名"
         disabled={props.isReadOnly}
         value={row.tierAlias}
@@ -151,7 +151,6 @@ function LevelRowEditor(props: {
             tierAlias: event.target.value as ControlPlanePermissionTierAlias | '',
           })
         }
-        className="studio-input"
       >
         <option value="">无关联角色</option>
         {TIER_ALIAS_OPTIONS.map((option) => (
@@ -159,7 +158,7 @@ function LevelRowEditor(props: {
             {option.label}
           </option>
         ))}
-      </select>
+      </StudioSelect>
       {!props.isReadOnly && (
         <StudioButton
           variant="danger-ghost"
@@ -223,11 +222,13 @@ function useSparseLevelsController(rpcClient: ControlPlaneRpcClient) {
       void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.permissionsLevels })
     },
     onError: (error) => {
-      setErrorMessage(formatSaveLevelsError(error))
       if (isConfigConflictError(error)) {
+        setErrorMessage(`配置已被其他人修改，请刷新后重试：${error.message}`)
         setIsDirty(false)
         void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.permissionsLevels })
+        return
       }
+      setErrorMessage(extractErrorMessage(error, '保存权限等级表失败'))
     },
   })
 
@@ -262,43 +263,6 @@ function useSparseLevelsController(rpcClient: ControlPlaneRpcClient) {
   }
 }
 
-function SparseLevelsHeader(props: {
-  readonly isReadOnly: boolean
-  readonly isSaving: boolean
-  readonly onAddRow: () => void
-  readonly onSave: () => void
-}): JSX.Element {
-  return (
-    <div className="flex flex-wrap items-center justify-between gap-2">
-      <div className="space-y-0.5">
-        <h2 className="studio-title text-sm flex items-center gap-1.5">
-          <ShieldCheck className="w-4 h-4 text-[var(--studio-accent)]" />
-          权限等级定义
-        </h2>
-        <p className="text-xs text-[var(--studio-ink-muted)]">
-          配置用户可被授予的基础权限阶梯，权重越大权限越高。
-        </p>
-      </div>
-      {!props.isReadOnly && (
-        <div className="flex items-center gap-2">
-          <StudioButton variant="secondary" size="xs" icon={Plus} onClick={props.onAddRow}>
-            添加等级
-          </StudioButton>
-          <StudioButton
-            variant="primary"
-            size="xs"
-            icon={Save}
-            isLoading={props.isSaving}
-            onClick={props.onSave}
-          >
-            {props.isSaving ? '保存中…' : '保存等级表'}
-          </StudioButton>
-        </div>
-      )}
-    </div>
-  )
-}
-
 /** Editable permission level ladder section inside `PermissionsPage`. */
 export function SparseLevelsSection(props: {
   readonly rpcClient: ControlPlaneRpcClient
@@ -307,45 +271,62 @@ export function SparseLevelsSection(props: {
   const controller = useSparseLevelsController(props.rpcClient)
   const [pendingRemoveRow, setPendingRemoveRow] = useState<DraftLevelRow | null>(null)
   return (
-    <section className="px-6 py-5 space-y-3" data-testid="permissions-levels-section">
-      <SparseLevelsHeader
-        isReadOnly={props.isReadOnly}
-        isSaving={controller.isSaving}
-        onAddRow={controller.addRow}
-        onSave={controller.submitLevels}
-      />
+    <StudioSectionCard
+      testId="permissions-levels-section"
+      title={<span className="studio-display-title text-[15px]">权限等级定义</span>}
+      subtitle="配置用户可被授予的基础权限阶梯，权重越大权限越高。"
+      actions={
+        !props.isReadOnly ? (
+          <>
+            <StudioButton variant="secondary" size="xs" icon={Plus} onClick={controller.addRow}>
+              添加等级
+            </StudioButton>
+            <StudioButton
+              variant="primary"
+              size="xs"
+              icon={Save}
+              isLoading={controller.isSaving}
+              onClick={controller.submitLevels}
+            >
+              {controller.isSaving ? '保存中…' : '保存等级表'}
+            </StudioButton>
+          </>
+        ) : undefined
+      }
+      isDivided
+    >
       {controller.errorMessage && (
         <div
           role="alert"
-          className={`px-3 py-2 text-xs rounded-[var(--studio-radius-sm)] border ${STUDIO_TONE_CLASSES.danger}`}
+          className={`mx-5 my-3 px-3 py-2 text-xs rounded-[var(--studio-radius-sm)] border ${STUDIO_TONE_CLASSES.danger}`}
         >
           {controller.errorMessage}
         </div>
       )}
-      <div className="studio-crystal divide-y divide-[var(--studio-hairline)] overflow-hidden">
-        <div className="px-4 py-2 grid grid-cols-1 md:grid-cols-[1fr_1fr_110px_140px_auto] gap-2 studio-overline">
-          <span>等级标识</span>
-          <span>显示名称</span>
-          <span>权重</span>
-          <span>系统角色</span>
-          <span className="sr-only">操作</span>
-        </div>
-        {controller.rows.length === 0 ? (
-          <div className="px-4 py-6 text-center text-xs text-[var(--studio-ink-muted)]">
-            {controller.isLoading ? '正在加载权限等级…' : '暂无权限等级条目。'}
-          </div>
-        ) : (
-          controller.rows.map((row) => (
-            <LevelRowEditor
-              key={row.rowKey}
-              row={row}
-              isReadOnly={props.isReadOnly}
-              onChange={(patch) => controller.updateRow(row.rowKey, patch)}
-              onRemove={() => setPendingRemoveRow(row)}
-            />
-          ))
-        )}
+      <div
+        className={`px-4 py-2.5 bg-[var(--studio-surface-subtle)] ${LEVEL_GRID_COLUMNS_CLASS} studio-overline`}
+      >
+        <span>等级标识</span>
+        <span>显示名称</span>
+        <span>权重</span>
+        <span>系统角色</span>
+        <span className="sr-only">操作</span>
       </div>
+      {controller.rows.length === 0 ? (
+        <div className="px-4 py-6 text-center text-xs text-[var(--studio-ink-muted)]">
+          {controller.isLoading ? '正在加载权限等级…' : '暂无权限等级条目。'}
+        </div>
+      ) : (
+        controller.rows.map((row) => (
+          <LevelRowEditor
+            key={row.rowKey}
+            row={row}
+            isReadOnly={props.isReadOnly}
+            onChange={(patch) => controller.updateRow(row.rowKey, patch)}
+            onRemove={() => setPendingRemoveRow(row)}
+          />
+        ))
+      )}
       <ConfirmDialog
         isOpen={pendingRemoveRow !== null}
         title="确认删除权限等级"
@@ -364,6 +345,6 @@ export function SparseLevelsSection(props: {
           }
         }}
       />
-    </section>
+    </StudioSectionCard>
   )
 }

@@ -25,8 +25,15 @@ import {
   updateEditorNodeByUid,
 } from '../lib/filter-model.ts'
 import { BulkChipInput } from './BulkChipInput.tsx'
-import { LunarDiamondDot, type LunarTone, StudioButton } from './ui/index.ts'
+import {
+  LunarDiamondDot,
+  type LunarTone,
+  StudioBadge,
+  StudioButton,
+  StudioSelect,
+} from './ui/index.ts'
 
+const EXPLAIN_DOT_SIZE_PX = 5
 const MAX_CHIP_COUNT_WARNING_TEXT = '单个列表已超过 100 项，建议改用频道规则管理。'
 const INCOMPLETE_LEAF_MESSAGE = '该条件尚未填写完整，请补全字段与值。'
 const DEFAULT_GLOB_PLACEHOLDER = '*告警*prod*'
@@ -89,7 +96,7 @@ function ExplainBadge(props: {
     <span
       className={`inline-flex items-center gap-1.5 px-2 py-0.5 text-[11px] rounded-[var(--studio-radius-xs)] border ${meta.className}`}
     >
-      <LunarDiamondDot tone={meta.tone} sizePx={5} />
+      <LunarDiamondDot tone={meta.tone} sizePx={EXPLAIN_DOT_SIZE_PX} />
       {meta.label}
     </span>
   )
@@ -145,18 +152,19 @@ function ScalarLeafInput(props: {
   const { leaf, valueKind, placeholder, isReadOnly, onUpdateLeaf } = props
   if (valueKind === 'boolean' && (leaf.op === 'eq' || leaf.op === 'neq')) {
     return (
-      <select
+      <StudioSelect
         aria-label="布尔值"
+        size="sm"
         disabled={isReadOnly}
         value={String(Boolean(leaf.value))}
         onChange={(event) =>
           onUpdateLeaf({ ...leaf, value: event.target.value === 'true', isDraft: !leaf.field })
         }
-        className="studio-input w-auto"
+        wrapperClassName="w-auto"
       >
         <option value="true">是</option>
         <option value="false">否</option>
-      </select>
+      </StudioSelect>
     )
   }
   if (
@@ -283,14 +291,15 @@ function LeafSelectors(props: {
       >
         {leaf.isNegated ? '排除' : '匹配'}
       </StudioButton>
-      <select
+      <StudioSelect
         aria-label="条件字段"
+        size="sm"
         disabled={isReadOnly}
         value={leaf.field}
         onChange={(event) =>
           onUpdate(transitionLeafNode(leaf, event.target.value as FilterField | '', leaf.op))
         }
-        className="studio-input w-auto"
+        wrapperClassName="w-auto min-w-[140px]"
       >
         <option value="">请选择字段...</option>
         {FILTER_FIELD_SPECS.map((spec) => (
@@ -298,22 +307,23 @@ function LeafSelectors(props: {
             {spec.label}
           </option>
         ))}
-      </select>
-      <select
+      </StudioSelect>
+      <StudioSelect
         aria-label="操作符"
+        size="sm"
         disabled={isReadOnly}
         value={leaf.op}
         onChange={(event) =>
           onUpdate(transitionLeafNode(leaf, leaf.field, event.target.value as FilterLeafOp))
         }
-        className="studio-input w-auto"
+        wrapperClassName="w-auto min-w-[116px]"
       >
         {allowedOperators.map((spec) => (
           <option key={spec.op} value={spec.op}>
             {spec.label}
           </option>
         ))}
-      </select>
+      </StudioSelect>
     </>
   )
 }
@@ -370,56 +380,67 @@ function FilterLeafRow(props: {
 
 function GroupLogicControls(props: {
   readonly op: 'and' | 'or'
+  readonly isRoot: boolean
   readonly isNegated: boolean
   readonly isReadOnly: boolean
   readonly explainNode: FilterExplainNode | undefined
   readonly onSetOp: (op: 'and' | 'or') => void
   readonly onToggleNegated: () => void
 }): JSX.Element {
+  const isAndOp = props.op === 'and'
+  const activeModeLabel = isAndOp ? '全部满足' : '任一满足'
+
   return (
     <div className="flex flex-wrap items-center gap-1.5">
-      <StudioButton
-        variant={props.op === 'and' ? 'secondary' : 'ghost'}
-        size="xs"
-        disabled={props.isReadOnly}
-        aria-pressed={props.op === 'and'}
-        onClick={() => props.onSetOp('and')}
-        className={
-          props.op === 'and'
-            ? 'border-[var(--studio-accent-border)] bg-[var(--studio-accent-soft)] text-[var(--studio-accent-ink)]'
-            : undefined
-        }
-      >
-        全部满足
-      </StudioButton>
-      <StudioButton
-        variant={props.op === 'or' ? 'secondary' : 'ghost'}
-        size="xs"
-        disabled={props.isReadOnly}
-        aria-pressed={props.op === 'or'}
-        onClick={() => props.onSetOp('or')}
-        className={
-          props.op === 'or'
-            ? 'border-[var(--studio-warn-border)] bg-[var(--studio-warn-soft)] text-[var(--studio-warn)]'
-            : undefined
-        }
-      >
-        任一满足
-      </StudioButton>
-      <StudioButton
-        variant={props.isNegated ? 'danger-ghost' : 'ghost'}
-        size="xs"
-        disabled={props.isReadOnly}
-        aria-pressed={props.isNegated}
-        onClick={props.onToggleNegated}
-        className={
-          props.isNegated
-            ? 'border border-[var(--studio-danger-border)] bg-[var(--studio-danger-soft)]'
-            : undefined
-        }
-      >
-        结果取反
-      </StudioButton>
+      <StudioBadge tone={isAndOp ? 'accent' : 'gilt'} hasStar={props.isRoot} hasDot={!props.isRoot}>
+        {activeModeLabel}
+      </StudioBadge>
+      {!props.isReadOnly && (
+        <>
+          <StudioButton
+            variant={isAndOp ? 'secondary' : 'ghost'}
+            size="xs"
+            aria-label="切换为全部满足"
+            aria-pressed={isAndOp}
+            onClick={() => props.onSetOp('and')}
+            className={
+              isAndOp
+                ? 'border-[var(--studio-accent-border)] bg-[var(--studio-accent-soft)] text-[var(--studio-accent-ink)]'
+                : undefined
+            }
+          >
+            全部
+          </StudioButton>
+          <StudioButton
+            variant={!isAndOp ? 'secondary' : 'ghost'}
+            size="xs"
+            aria-label="切换为任一满足"
+            aria-pressed={!isAndOp}
+            onClick={() => props.onSetOp('or')}
+            className={
+              !isAndOp
+                ? 'border-[var(--studio-gilt-border)] bg-[var(--studio-gilt-soft)] text-[var(--studio-gilt)]'
+                : undefined
+            }
+          >
+            任一
+          </StudioButton>
+          <StudioButton
+            variant={props.isNegated ? 'danger-ghost' : 'ghost'}
+            size="xs"
+            aria-pressed={props.isNegated}
+            onClick={props.onToggleNegated}
+            className={
+              props.isNegated
+                ? 'border border-[var(--studio-danger-border)] bg-[var(--studio-danger-soft)]'
+                : undefined
+            }
+          >
+            结果取反
+          </StudioButton>
+        </>
+      )}
+      {props.isReadOnly && props.isNegated && <StudioBadge tone="danger">结果取反</StudioBadge>}
       <ExplainBadge explainNode={props.explainNode} />
     </div>
   )
@@ -454,7 +475,7 @@ function GroupActionButtons(props: {
 }
 
 function FilterGroupChildren(props: {
-  readonly items: readonly FilterEditorNode[]
+  readonly nodes: readonly FilterEditorNode[]
   readonly isReadOnly: boolean
   readonly invalidUidSet: ReadonlySet<string>
   readonly explainByUid: ReadonlyMap<string, FilterExplainNode>
@@ -466,7 +487,7 @@ function FilterGroupChildren(props: {
 }): JSX.Element {
   return (
     <div className="space-y-2">
-      {props.items.map((child) =>
+      {props.nodes.map((child) =>
         isEditorGroupNode(child) ? (
           <FilterGroupCard
             key={child._uid}
@@ -499,34 +520,40 @@ function FilterGroupToolbar(props: {
   readonly isRoot: boolean
   readonly isReadOnly: boolean
   readonly explainNode: FilterExplainNode | undefined
-  readonly onUpdateGroup: (fn: (cur: FilterEditorGroupNode) => FilterEditorGroupNode) => void
+  readonly onUpdateGroup: (
+    updater: (currentGroup: FilterEditorGroupNode) => FilterEditorGroupNode,
+  ) => void
   readonly onDeleteGroup: () => void
 }): JSX.Element {
   return (
     <div className="flex flex-wrap items-center justify-between gap-2 pb-1.5 studio-hairline-b">
       <GroupLogicControls
         op={props.group.op}
+        isRoot={props.isRoot}
         isNegated={props.group.isNegated}
         isReadOnly={props.isReadOnly}
         explainNode={props.explainNode}
-        onSetOp={(op) => props.onUpdateGroup((cur) => ({ ...cur, op }))}
+        onSetOp={(op) => props.onUpdateGroup((currentGroup) => ({ ...currentGroup, op }))}
         onToggleNegated={() =>
-          props.onUpdateGroup((cur) => ({ ...cur, isNegated: !cur.isNegated }))
+          props.onUpdateGroup((currentGroup) => ({
+            ...currentGroup,
+            isNegated: !currentGroup.isNegated,
+          }))
         }
       />
       {!props.isReadOnly && (
         <GroupActionButtons
           isRoot={props.isRoot}
           onAddLeaf={() =>
-            props.onUpdateGroup((cur) => ({
-              ...cur,
-              children: [...cur.children, createDraftLeafNode()],
+            props.onUpdateGroup((currentGroup) => ({
+              ...currentGroup,
+              children: [...currentGroup.children, createDraftLeafNode()],
             }))
           }
           onAddGroup={() =>
-            props.onUpdateGroup((cur) => ({
-              ...cur,
-              children: [...cur.children, createEditorGroupNode('or')],
+            props.onUpdateGroup((currentGroup) => ({
+              ...currentGroup,
+              children: [...currentGroup.children, createEditorGroupNode('or')],
             }))
           }
           onDeleteGroup={props.onDeleteGroup}
@@ -551,16 +578,19 @@ function FilterGroupCard(props: {
   const { group, isRoot, isReadOnly, invalidUidSet, explainByUid, onUpdateNode, onDeleteNode } =
     props
   const explainNode = explainByUid.get(group._uid)
-  const accentBorder =
-    group.op === 'and' ? 'border-l-[var(--studio-accent)]' : 'border-l-[var(--studio-warn)]'
-  const updateGroup = (fn: (cur: FilterEditorGroupNode) => FilterEditorGroupNode): void =>
-    onUpdateNode(group._uid, (node) => (isEditorGroupNode(node) ? fn(node) : node))
+  const isInvalidGroup = invalidUidSet.has(group._uid)
+  const cardToneClass = isInvalidGroup
+    ? 'border-[var(--studio-danger-border)] bg-[var(--studio-danger-soft)]'
+    : 'border-[var(--studio-hairline)] bg-[var(--studio-surface-subtle)]/45'
+  const updateGroup = (
+    updater: (currentGroup: FilterEditorGroupNode) => FilterEditorGroupNode,
+  ): void => onUpdateNode(group._uid, (node) => (isEditorGroupNode(node) ? updater(node) : node))
 
   return (
     <div
       data-node-uid={group._uid}
       data-explain-status={resolveExplainStatus(explainNode)}
-      className={`pl-3 py-2 border-l-2 ${accentBorder} space-y-2 ${invalidUidSet.has(group._uid) ? 'bg-[var(--studio-danger-soft)] rounded-[var(--studio-radius-sm)]' : ''}`}
+      className={`rounded-[var(--studio-radius-md)] border ${cardToneClass} p-3.5 space-y-2.5`}
     >
       <FilterGroupToolbar
         group={group}
@@ -571,7 +601,7 @@ function FilterGroupCard(props: {
         onDeleteGroup={() => onDeleteNode(group._uid)}
       />
       <FilterGroupChildren
-        items={group.children}
+        nodes={group.children}
         isReadOnly={isReadOnly}
         invalidUidSet={invalidUidSet}
         explainByUid={explainByUid}
@@ -681,7 +711,7 @@ export function RuleBuilder(props: RuleBuilderProps): JSX.Element {
       />
       <FilterGroupCard
         group={tree}
-        isRoot={true}
+        isRoot
         isReadOnly={isReadOnly}
         invalidUidSet={invalidUidSet}
         explainByUid={explainByUid}

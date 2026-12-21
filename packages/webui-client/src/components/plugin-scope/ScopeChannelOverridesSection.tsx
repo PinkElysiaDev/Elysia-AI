@@ -10,7 +10,7 @@ import {
 } from '../../lib/display-labels.ts'
 import { type ControlPlaneRpcClient, STUDIO_QUERY_KEYS } from '../../lib/rpc-client.ts'
 import { resolveScopeIdPlaceholder, validateScopeIdInput } from '../../lib/scope-id.ts'
-import { LunarDiamondDot, StudioButton, useStudioToast } from '../ui/index.ts'
+import { LunarDiamondDot, StudioButton, StudioSelect, useStudioToast } from '../ui/index.ts'
 
 const OFFLINE_SERVICE_MESSAGE = '过滤服务暂不可用'
 
@@ -113,15 +113,16 @@ function ChannelOverrideForm(props: {
 }): JSX.Element {
   return (
     <div className="flex flex-wrap items-center gap-2 text-xs">
-      <select
+      <StudioSelect
         aria-label="特例作用域类型"
+        size="sm"
         value={props.scopeType}
         onChange={(event) => props.onChangeScopeType(event.target.value as 'guild' | 'channel')}
-        className="studio-input w-auto"
+        wrapperClassName="w-auto min-w-[96px]"
       >
         <option value="guild">群组</option>
         <option value="channel">频道</option>
-      </select>
+      </StudioSelect>
       <input
         type="text"
         aria-label="特例作用域 ID"
@@ -130,15 +131,16 @@ function ChannelOverrideForm(props: {
         placeholder={resolveScopeIdPlaceholder(props.scopeType)}
         className="studio-input studio-mono flex-1 min-w-[200px]"
       />
-      <select
+      <StudioSelect
         aria-label="特例启停策略"
+        size="sm"
         value={props.isRuleEnabled ? 'enable' : 'disable'}
         onChange={(event) => props.onChangeRuleEnabled(event.target.value === 'enable')}
-        className="studio-input w-auto"
+        wrapperClassName="w-auto min-w-[144px]"
       >
         <option value="enable">在此群单独启用</option>
         <option value="disable">在此群单独停用</option>
-      </select>
+      </StudioSelect>
       <StudioButton
         variant="secondary"
         size="sm"
@@ -219,6 +221,68 @@ function ChannelOverrideList(props: {
   )
 }
 
+function ChannelOverridesBody(props: {
+  readonly hasRpcClient: boolean
+  readonly queryError: unknown
+  readonly rules: readonly ControlPlaneChannelRule[]
+  readonly isLoading: boolean
+  readonly isReadOnly: boolean
+  readonly scopeType: 'guild' | 'channel'
+  readonly scopeId: string
+  readonly isRuleEnabled: boolean
+  readonly overrideError: string | null
+  readonly isSaving: boolean
+  readonly isDeleting: boolean
+  readonly onChangeScopeType: (nextType: 'guild' | 'channel') => void
+  readonly onChangeScopeId: (nextId: string) => void
+  readonly onChangeRuleEnabled: (isEnabled: boolean) => void
+  readonly onAddRule: () => void
+  readonly onToggleRule: (rule: ControlPlaneChannelRule) => void
+  readonly onDeleteRule: (rule: ControlPlaneChannelRule) => void
+}): JSX.Element {
+  if (!props.hasRpcClient) {
+    return <div className="text-xs text-[var(--studio-ink-muted)]">暂未连接到服务端。</div>
+  }
+  if (props.queryError) {
+    return (
+      <div
+        role="alert"
+        className={`p-2.5 text-xs rounded-[var(--studio-radius-sm)] border ${STUDIO_TONE_CLASSES.warn}`}
+      >
+        {isOptionalServiceUnavailable(props.queryError)
+          ? OFFLINE_SERVICE_MESSAGE
+          : extractErrorMessage(props.queryError, '加载单群特例失败')}
+      </div>
+    )
+  }
+  return (
+    <>
+      {!props.isReadOnly && (
+        <ChannelOverrideForm
+          scopeType={props.scopeType}
+          scopeId={props.scopeId}
+          isRuleEnabled={props.isRuleEnabled}
+          isSaving={props.isSaving}
+          onChangeScopeType={props.onChangeScopeType}
+          onChangeScopeId={props.onChangeScopeId}
+          onChangeRuleEnabled={props.onChangeRuleEnabled}
+          onSubmit={props.onAddRule}
+        />
+      )}
+      <ScopeErrorAlert message={props.overrideError} />
+      <ChannelOverrideList
+        rules={props.rules}
+        isLoading={props.isLoading}
+        isReadOnly={props.isReadOnly}
+        isSaving={props.isSaving}
+        isDeleting={props.isDeleting}
+        onToggleRule={props.onToggleRule}
+        onDeleteRule={props.onDeleteRule}
+      />
+    </>
+  )
+}
+
 /** Layer-2 scoped single-guild and single-channel override section inside `PluginScopeFilterPanel`. */
 export function ScopeChannelOverridesSection(props: {
   readonly entryId: string
@@ -257,50 +321,6 @@ export function ScopeChannelOverridesSection(props: {
     })
   }
 
-  const renderSectionBody = (): JSX.Element => {
-    if (!props.rpcClient) {
-      return <div className="text-xs text-[var(--studio-ink-muted)]">暂未连接到服务端。</div>
-    }
-    if (rulesQuery.error) {
-      return (
-        <div
-          role="alert"
-          className={`p-2.5 text-xs rounded-[var(--studio-radius-sm)] border ${STUDIO_TONE_CLASSES.warn}`}
-        >
-          {isOptionalServiceUnavailable(rulesQuery.error)
-            ? OFFLINE_SERVICE_MESSAGE
-            : extractErrorMessage(rulesQuery.error, '加载单群特例失败')}
-        </div>
-      )
-    }
-    return (
-      <>
-        {!props.isReadOnly && (
-          <ChannelOverrideForm
-            scopeType={scopeType}
-            scopeId={scopeId}
-            isRuleEnabled={isRuleEnabled}
-            isSaving={saveMutation.isPending}
-            onChangeScopeType={setScopeType}
-            onChangeScopeId={setScopeId}
-            onChangeRuleEnabled={setIsRuleEnabled}
-            onSubmit={handleAddRule}
-          />
-        )}
-        <ScopeErrorAlert message={overrideError} />
-        <ChannelOverrideList
-          rules={rulesQuery.data?.items ?? []}
-          isLoading={rulesQuery.isLoading}
-          isReadOnly={props.isReadOnly}
-          isSaving={saveMutation.isPending}
-          isDeleting={deleteMutation.isPending}
-          onToggleRule={handleToggleRule}
-          onDeleteRule={(rule) => deleteMutation.mutate(rule)}
-        />
-      </>
-    )
-  }
-
   return (
     <section data-testid="plugin-channel-overrides" className="studio-crystal p-4 space-y-3">
       <div className="space-y-0.5">
@@ -309,7 +329,25 @@ export function ScopeChannelOverridesSection(props: {
           仅作用于当前实例，优先级高于上方通用生效范围。
         </p>
       </div>
-      {renderSectionBody()}
+      <ChannelOverridesBody
+        hasRpcClient={Boolean(props.rpcClient)}
+        queryError={rulesQuery.error}
+        rules={rulesQuery.data?.items ?? []}
+        isLoading={rulesQuery.isLoading}
+        isReadOnly={props.isReadOnly}
+        scopeType={scopeType}
+        scopeId={scopeId}
+        isRuleEnabled={isRuleEnabled}
+        overrideError={overrideError}
+        isSaving={saveMutation.isPending}
+        isDeleting={deleteMutation.isPending}
+        onChangeScopeType={setScopeType}
+        onChangeScopeId={setScopeId}
+        onChangeRuleEnabled={setIsRuleEnabled}
+        onAddRule={handleAddRule}
+        onToggleRule={handleToggleRule}
+        onDeleteRule={(rule) => deleteMutation.mutate(rule)}
+      />
     </section>
   )
 }

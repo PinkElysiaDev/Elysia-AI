@@ -43,10 +43,17 @@ import {
   useChannelRulesQuery,
 } from './plugin-scope/ScopeChannelOverridesSection.tsx'
 import { RuleBuilder } from './RuleBuilder.tsx'
-import { LunarDiamondDot, StudioButton, StudioCollapse, useStudioToast } from './ui/index.ts'
+import {
+  LunarDiamondDot,
+  StudioButton,
+  StudioCheckbox,
+  StudioCollapse,
+  useStudioToast,
+} from './ui/index.ts'
 
 const DEFAULT_DRY_RUN_PLATFORM = 'onebot'
 const DEFAULT_DRY_RUN_GUILD_ID = '10086'
+const GUILD_CHIP_INPUT_PLACEHOLDER = '输入或粘贴群号（支持逗号、空格、换行批量粘贴）…'
 
 const MODE_CARD_BASE_CLASS =
   'studio-press p-3 rounded-[var(--studio-radius-sm)] border text-left space-y-1 cursor-pointer disabled:opacity-60'
@@ -136,22 +143,19 @@ function PlatformCheckboxes(props: {
         {KNOWN_SCOPE_PLATFORMS.map((platform) => {
           const isChecked = props.selectedPlatforms.includes(platform)
           return (
-            <label
+            <StudioCheckbox
               key={platform}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs studio-mono rounded-[var(--studio-radius-xs)] border cursor-pointer ${
+              isChecked={isChecked}
+              disabled={props.isReadOnly}
+              ariaLabel={platform}
+              label={<span className="studio-mono text-xs">{platform}</span>}
+              onCheckedChange={() => togglePlatform(platform)}
+              className={`px-2.5 py-1 rounded-[var(--studio-radius-xs)] border ${
                 isChecked
                   ? STUDIO_TONE_CLASSES.accent
                   : 'border-[var(--studio-hairline)] bg-[var(--studio-surface)] text-[var(--studio-ink-secondary)]'
               }`}
-            >
-              <input
-                type="checkbox"
-                disabled={props.isReadOnly}
-                checked={isChecked}
-                onChange={() => togglePlatform(platform)}
-              />
-              <span>{platform}</span>
-            </label>
+            />
           )
         })}
       </div>
@@ -216,14 +220,7 @@ function InlineHitTestBar(props: {
           placeholder="群号，如 10086"
           className="studio-input studio-mono w-36"
         />
-        <label className="inline-flex items-center gap-1.5 cursor-pointer">
-          <input
-            type="checkbox"
-            checked={isDirect}
-            onChange={(event) => setIsDirect(event.target.checked)}
-          />
-          <span>模拟私聊</span>
-        </label>
+        <StudioCheckbox isChecked={isDirect} onCheckedChange={setIsDirect} label="模拟私聊" />
         <StudioButton
           variant="secondary"
           size="xs"
@@ -256,55 +253,64 @@ function InlineHitTestBar(props: {
   )
 }
 
+function ScopeModeCardButton(props: {
+  readonly icon: ComponentType<{ className?: string }>
+  readonly title: string
+  readonly description: string
+  readonly isSelected: boolean
+  readonly isReadOnly: boolean
+  readonly onClick: () => void
+}): JSX.Element {
+  const ModeIcon = props.icon
+  return (
+    <button
+      type="button"
+      disabled={props.isReadOnly}
+      aria-pressed={props.isSelected}
+      onClick={props.onClick}
+      className={`${MODE_CARD_BASE_CLASS} ${
+        props.isSelected ? STUDIO_TONE_CLASSES.accent : MODE_CARD_IDLE_CLASS
+      }`}
+    >
+      <div className="flex items-center gap-1.5 text-xs font-semibold">
+        <ModeIcon className="w-4 h-4" />
+        <span>{props.title}</span>
+      </div>
+      <div className="text-[11px] opacity-80">{props.description}</div>
+    </button>
+  )
+}
+
 function QuickModeCardGrid(props: {
   readonly mode: PluginScopePresetMode
   readonly isReadOnly: boolean
   readonly onSelectQuickMode: (nextMode: QuickModeCardSpec['mode']) => void
   readonly onSelectCustomMode: () => void
 }): JSX.Element {
-  const isCustomSelected = props.mode === PluginScopePresetMode.CUSTOM
   return (
     <div
       data-testid="plugin-scope-quick-cards"
       className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2"
     >
-      {QUICK_MODE_CARDS.map((card) => {
-        const isSelected = props.mode === card.mode
-        const ModeIcon = MODE_ICONS[card.mode]
-        return (
-          <button
-            key={card.mode}
-            type="button"
-            disabled={props.isReadOnly}
-            aria-pressed={isSelected}
-            onClick={() => props.onSelectQuickMode(card.mode)}
-            className={`${MODE_CARD_BASE_CLASS} ${
-              isSelected ? STUDIO_TONE_CLASSES.accent : MODE_CARD_IDLE_CLASS
-            }`}
-          >
-            <div className="flex items-center gap-1.5 text-xs font-semibold">
-              <ModeIcon className="w-4 h-4" />
-              <span>{card.title}</span>
-            </div>
-            <div className="text-[11px] opacity-80">{card.description}</div>
-          </button>
-        )
-      })}
-      <button
-        type="button"
-        disabled={props.isReadOnly}
-        aria-pressed={isCustomSelected}
+      {QUICK_MODE_CARDS.map((card) => (
+        <ScopeModeCardButton
+          key={card.mode}
+          icon={MODE_ICONS[card.mode]}
+          title={card.title}
+          description={card.description}
+          isSelected={props.mode === card.mode}
+          isReadOnly={props.isReadOnly}
+          onClick={() => props.onSelectQuickMode(card.mode)}
+        />
+      ))}
+      <ScopeModeCardButton
+        icon={SlidersHorizontal}
+        title="自定义规则"
+        description="按多字段组合精细匹配条件"
+        isSelected={props.mode === PluginScopePresetMode.CUSTOM}
+        isReadOnly={props.isReadOnly}
         onClick={props.onSelectCustomMode}
-        className={`${MODE_CARD_BASE_CLASS} ${
-          isCustomSelected ? STUDIO_TONE_CLASSES.accent : MODE_CARD_IDLE_CLASS
-        }`}
-      >
-        <div className="flex items-center gap-1.5 text-xs font-semibold">
-          <SlidersHorizontal className="w-4 h-4" />
-          <span>自定义规则</span>
-        </div>
-        <div className="text-[11px] opacity-80">按多字段组合精细匹配条件</div>
-      </button>
+      />
     </div>
   )
 }
@@ -482,8 +488,8 @@ export function PluginScopeFilterPanel(props: PluginScopeFilterPanelProps): JSX.
               values={guildIds}
               inputAriaLabel="批量输入群号"
               removeAriaLabelPrefix="移除群号 "
-              emptyPlaceholder="输入或粘贴群号（支持逗号、空格、换行批量粘贴）…"
-              filledPlaceholder="输入或粘贴群号（支持逗号、空格、换行批量粘贴）…"
+              emptyPlaceholder={GUILD_CHIP_INPUT_PLACEHOLDER}
+              filledPlaceholder={GUILD_CHIP_INPUT_PLACEHOLDER}
               formatDuplicateHint={(count) => `已忽略 ${count} 个重复群号`}
               isInputMonospace
               isReadOnly={isReadOnly}
@@ -495,15 +501,12 @@ export function PluginScopeFilterPanel(props: PluginScopeFilterPanelProps): JSX.
               onChange={setPlatforms}
             />
             {mode === PluginScopePresetMode.GUILD_BLOCKLIST && (
-              <label className="inline-flex items-center gap-2 text-xs cursor-pointer">
-                <input
-                  type="checkbox"
-                  disabled={isReadOnly}
-                  checked={isGroupOnly}
-                  onChange={(event) => setIsGroupOnly(event.target.checked)}
-                />
-                <span>同时限制为仅群聊生效（排除私聊）</span>
-              </label>
+              <StudioCheckbox
+                isChecked={isGroupOnly}
+                disabled={isReadOnly}
+                onCheckedChange={setIsGroupOnly}
+                label="同时限制为仅群聊生效（排除私聊）"
+              />
             )}
           </div>
         )}

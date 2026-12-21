@@ -14,7 +14,7 @@ import {
   Save,
   SlidersHorizontal,
 } from 'lucide-react'
-import { type JSX, useCallback, useEffect, useRef, useState } from 'react'
+import { type JSX, useCallback, useEffect, useId, useRef, useState } from 'react'
 import { LOG_LEVEL_OPTIONS, STUDIO_TONE_CLASSES } from '../lib/display-labels.ts'
 import { useStudioStore } from '../lib/store.ts'
 import {
@@ -23,6 +23,7 @@ import {
   StudioButton,
   StudioSegmentedControl,
   type StudioSegmentOption,
+  StudioSelect,
 } from './ui/index.ts'
 
 const DEFAULT_JSONC_PLACEHOLDER = '{\n  // elysia.config.json\n}'
@@ -32,10 +33,39 @@ const DEFAULT_WEBUI_HOST = '127.0.0.1'
 const DEFAULT_WEBUI_PORT = '5140'
 const DEFAULT_LOG_LEVEL = 'info'
 const JSONC_EDITOR_ROWS = 16
+const RELOAD_TIER_DOT_SIZE_PX = 6
+const DIRTY_INDICATOR_DOT_SIZE_PX = 5
 const MIN_WEBUI_PORT = 1
 const MAX_WEBUI_PORT = 65_535
+const PORT_RANGE_LABEL = `${String(MIN_WEBUI_PORT)}–${String(MAX_WEBUI_PORT)}`
 const INTEGER_DIGITS_PATTERN = /^\d+$/
 const CUSTOM_SECRET_KEY_VALUE = '__custom__'
+
+const TEXT_CONFIG_FIELDS: readonly {
+  readonly key: Exclude<keyof ConfigFormDraft, 'logLevel'>
+  readonly label: string
+  readonly ariaLabel: string
+  readonly inputMode?: 'numeric'
+  readonly isWide?: boolean
+}[] = [
+  {
+    key: 'databaseUrl',
+    label: '数据库地址',
+    ariaLabel: 'database.url',
+  },
+  {
+    key: 'webuiHost',
+    label: '监听地址',
+    ariaLabel: 'webui.host',
+  },
+  {
+    key: 'webuiPort',
+    label: '监听端口',
+    ariaLabel: 'webui.port',
+    inputMode: 'numeric',
+  },
+  { key: 'summary', label: '本次修改说明', ariaLabel: '修订摘要', isWide: true },
+]
 
 type ConfigEditorTab = 'form' | 'jsonc'
 
@@ -137,21 +167,19 @@ function buildInitialFormDraft(snapshot: ControlPlaneMaskedConfigSnapshot | null
   }
 }
 
+function buildInvalidPortResult(errorMessage: string): WebuiPortValidationResult {
+  return { isValid: false, parsedPort: null, errorMessage }
+}
+
 function validateWebuiPortInput(rawPort: string): WebuiPortValidationResult {
   const trimmed = rawPort.trim()
   if (trimmed.length === 0) {
-    return {
-      isValid: false,
-      parsedPort: null,
-      errorMessage: `控制面端口不能为空，请输入 ${String(MIN_WEBUI_PORT)}–${String(MAX_WEBUI_PORT)} 之间的整数。`,
-    }
+    return buildInvalidPortResult(`控制面端口不能为空，请输入 ${PORT_RANGE_LABEL} 之间的整数。`)
   }
   if (!INTEGER_DIGITS_PATTERN.test(trimmed)) {
-    return {
-      isValid: false,
-      parsedPort: null,
-      errorMessage: `控制面端口必须为 ${String(MIN_WEBUI_PORT)}–${String(MAX_WEBUI_PORT)} 之间的整数，禁止小数或非法字符。`,
-    }
+    return buildInvalidPortResult(
+      `控制面端口必须为 ${PORT_RANGE_LABEL} 之间的整数，禁止小数或非法字符。`,
+    )
   }
   const parsedPort = Number(trimmed)
   if (
@@ -159,11 +187,7 @@ function validateWebuiPortInput(rawPort: string): WebuiPortValidationResult {
     parsedPort < MIN_WEBUI_PORT ||
     parsedPort > MAX_WEBUI_PORT
   ) {
-    return {
-      isValid: false,
-      parsedPort: null,
-      errorMessage: `控制面端口超出合法范围，请输入 ${String(MIN_WEBUI_PORT)}–${String(MAX_WEBUI_PORT)} 之间的整数。`,
-    }
+    return buildInvalidPortResult(`控制面端口超出合法范围，请输入 ${PORT_RANGE_LABEL} 之间的整数。`)
   }
   return { isValid: true, parsedPort, errorMessage: null }
 }
@@ -204,9 +228,9 @@ function SecretMaskStrip(props: {
   if (props.secretKeys.length === 0 && !props.onReplaceSecret) return null
 
   const hasExistingKeys = props.secretKeys.length > 0
-  const effectiveSelect = selectedOption || props.secretKeys[0] || CUSTOM_SECRET_KEY_VALUE
-  const isCustomMode = !hasExistingKeys || effectiveSelect === CUSTOM_SECRET_KEY_VALUE
-  const resolvedKey = isCustomMode ? customKey.trim() : effectiveSelect.trim()
+  const effectiveSecretKey = selectedOption || props.secretKeys[0] || CUSTOM_SECRET_KEY_VALUE
+  const isCustomMode = !hasExistingKeys || effectiveSecretKey === CUSTOM_SECRET_KEY_VALUE
+  const targetSecretKey = isCustomMode ? customKey.trim() : effectiveSecretKey.trim()
 
   return (
     <div className="pt-3 studio-hairline-t space-y-2">
@@ -216,12 +240,14 @@ function SecretMaskStrip(props: {
       </div>
       <div className="flex flex-wrap items-center gap-2">
         {hasExistingKeys && (
-          <select
+          <StudioSelect
             aria-label="密钥名称"
+            size="sm"
+            isMono
             disabled={props.isReadOnly}
-            value={effectiveSelect}
+            value={effectiveSecretKey}
             onChange={(event) => setSelectedOption(event.target.value)}
-            className="studio-input studio-mono w-52"
+            wrapperClassName="w-52"
           >
             {props.secretKeys.map((key) => (
               <option key={key} value={key}>
@@ -229,7 +255,7 @@ function SecretMaskStrip(props: {
               </option>
             ))}
             <option value={CUSTOM_SECRET_KEY_VALUE}>新建密钥…</option>
-          </select>
+          </StudioSelect>
         )}
         {isCustomMode && (
           <input
@@ -254,9 +280,9 @@ function SecretMaskStrip(props: {
         <StudioButton
           variant="secondary"
           size="xs"
-          disabled={props.isReadOnly || !resolvedKey || !secretValue.trim()}
+          disabled={props.isReadOnly || !targetSecretKey || !secretValue.trim()}
           onClick={() => {
-            props.onReplaceSecret?.(resolvedKey, secretValue)
+            props.onReplaceSecret?.(targetSecretKey, secretValue)
             setSecretValue('')
             if (isCustomMode) setCustomKey('')
           }}
@@ -316,7 +342,7 @@ function ReloadTierPreviewBanner(props: {
       className={`flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs rounded-[var(--studio-radius-sm)] border ${tierMeta.toneClass}`}
     >
       <span className="flex items-center gap-1.5 font-medium">
-        <LunarDiamondDot tone={tierMeta.tone} sizePx={6} />
+        <LunarDiamondDot tone={tierMeta.tone} sizePx={RELOAD_TIER_DOT_SIZE_PX} />
         <span>{tierMeta.label}</span>
       </span>
       <span className="studio-mono text-[11px]">
@@ -325,32 +351,6 @@ function ReloadTierPreviewBanner(props: {
     </div>
   )
 }
-
-const TEXT_CONFIG_FIELDS: readonly {
-  readonly key: Exclude<keyof ConfigFormDraft, 'logLevel'>
-  readonly label: string
-  readonly ariaLabel: string
-  readonly inputMode?: 'numeric'
-  readonly isWide?: boolean
-}[] = [
-  {
-    key: 'databaseUrl',
-    label: '数据库地址',
-    ariaLabel: 'database.url',
-  },
-  {
-    key: 'webuiHost',
-    label: '监听地址',
-    ariaLabel: 'webui.host',
-  },
-  {
-    key: 'webuiPort',
-    label: '监听端口',
-    ariaLabel: 'webui.port',
-    inputMode: 'numeric',
-  },
-  { key: 'summary', label: '本次修改说明', ariaLabel: '修订摘要', isWide: true },
-]
 
 function ConfigFormFields(props: {
   readonly formDraft: ConfigFormDraft
@@ -362,6 +362,7 @@ function ConfigFormFields(props: {
   ) => void
 }): JSX.Element {
   const { formDraft, portErrorMessage, isReadOnly, onUpdateField } = props
+  const logLevelSelectId = useId()
   return (
     <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
       {TEXT_CONFIG_FIELDS.map((field) => {
@@ -397,22 +398,24 @@ function ConfigFormFields(props: {
           </label>
         )
       })}
-      <label className="space-y-1 text-xs">
-        <span className="text-[var(--studio-ink-secondary)]">日志级别</span>
-        <select
+      <div className="space-y-1 text-xs">
+        <label htmlFor={logLevelSelectId} className="block text-[var(--studio-ink-secondary)]">
+          日志级别
+        </label>
+        <StudioSelect
+          id={logLevelSelectId}
           aria-label="runtime.log.level"
           disabled={isReadOnly}
           value={formDraft.logLevel}
           onChange={(event) => onUpdateField('logLevel', event.target.value)}
-          className="studio-input"
         >
           {LOG_LEVEL_OPTIONS.map((option) => (
             <option key={option.value} value={option.value}>
               {option.label}
             </option>
           ))}
-        </select>
-      </label>
+        </StudioSelect>
+      </div>
     </div>
   )
 }
@@ -434,7 +437,7 @@ function EditorToolbar(props: {
         </span>
         {props.isDirty && (
           <span className="inline-flex items-center gap-1.5 text-[var(--studio-warn)] font-medium">
-            <LunarDiamondDot tone="warn" sizePx={5} />
+            <LunarDiamondDot tone="warn" sizePx={DIRTY_INDICATOR_DOT_SIZE_PX} />
             未保存草稿
           </span>
         )}

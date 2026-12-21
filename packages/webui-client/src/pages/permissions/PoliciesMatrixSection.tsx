@@ -9,7 +9,13 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { AlertTriangle, Pencil, Plus, RefreshCw, Save, Trash2, X } from 'lucide-react'
 import { type JSX, useEffect, useState } from 'react'
 import { ConfirmDialog } from '../../components/ConfirmDialog.tsx'
-import { LunarDiamondDot, StudioButton, useStudioToast } from '../../components/ui/index.ts'
+import {
+  LunarDiamondDot,
+  StudioButton,
+  StudioSectionCard,
+  StudioSelect,
+  useStudioToast,
+} from '../../components/ui/index.ts'
 import {
   buildLabeledOptions,
   extractErrorMessage,
@@ -26,6 +32,8 @@ import { resolveScopeIdPlaceholder, validateScopeIdInput } from '../../lib/scope
 
 const POLICIES_FETCH_LIMIT = 100
 const DEFAULT_POLICY_PRIORITY = 0
+const WILDCARD_ID = '*'
+const POLICY_EFFECT_DOT_SIZE_PX = 5
 
 const SUBJECT_LABEL_BY_TYPE: Readonly<Record<ControlPlanePolicySubjectType, string>> = {
   user: '用户',
@@ -40,6 +48,8 @@ const EFFECT_LABEL_BY_VALUE: Readonly<Record<ControlPlanePolicyEffect, string>> 
   allow: '允许',
   deny: '拒绝',
 }
+
+const EFFECT_OPTIONS = buildLabeledOptions(EFFECT_LABEL_BY_VALUE)
 
 interface PolicyDraftFormState {
   readonly subjectType: ControlPlanePolicySubjectType
@@ -56,7 +66,7 @@ const INITIAL_POLICY_FORM: PolicyDraftFormState = {
   subjectType: 'user',
   subjectId: '',
   scopeType: 'global',
-  scopeId: '*',
+  scopeId: WILDCARD_ID,
   capability: '',
   effect: 'allow',
   priorityText: String(DEFAULT_POLICY_PRIORITY),
@@ -81,10 +91,10 @@ function validatePolicyDraftForm(
 ):
   | { readonly isValid: true; readonly payload: PermissionsUpsertPolicyInput }
   | { readonly isValid: false; readonly message: string } {
-  const subjectId = form.subjectType === 'everyone' ? '*' : form.subjectId.trim()
-  const scopeId = form.scopeType === 'global' ? '*' : form.scopeId.trim()
+  const subjectId = form.subjectType === 'everyone' ? WILDCARD_ID : form.subjectId.trim()
+  const scopeId = form.scopeType === 'global' ? WILDCARD_ID : form.scopeId.trim()
   const capability = form.capability.trim()
-  const priority = Number(form.priorityText.trim() || '0')
+  const priority = Number(form.priorityText.trim() || String(DEFAULT_POLICY_PRIORITY))
   if (subjectId.length === 0 || scopeId.length === 0 || capability.length === 0) {
     return { isValid: false, message: '对象标识、作用域标识与能力标识均不能为空。' }
   }
@@ -118,7 +128,7 @@ function PolicySubjectScopeFields(props: {
   const { form, isEditing, onPatch } = props
   return (
     <>
-      <select
+      <StudioSelect
         aria-label="策略主体类型"
         disabled={isEditing}
         value={form.subjectType}
@@ -126,27 +136,26 @@ function PolicySubjectScopeFields(props: {
           const nextType = event.target.value as ControlPlanePolicySubjectType
           onPatch({
             subjectType: nextType,
-            ...(nextType === 'everyone' ? { subjectId: '*' } : {}),
+            ...(nextType === 'everyone' ? { subjectId: WILDCARD_ID } : {}),
           })
         }}
-        className="studio-input"
       >
         {SUBJECT_TYPE_OPTIONS.map((option) => (
           <option key={option.value} value={option.value}>
             {option.label}
           </option>
         ))}
-      </select>
+      </StudioSelect>
       <input
         type="text"
         aria-label="策略主体 ID"
         placeholder="对象标识（如 u_alice / moderator / *）"
-        value={form.subjectType === 'everyone' ? '*' : form.subjectId}
+        value={form.subjectType === 'everyone' ? WILDCARD_ID : form.subjectId}
         disabled={isEditing || form.subjectType === 'everyone'}
         onChange={(event) => onPatch({ subjectId: event.target.value })}
         className="studio-input studio-mono"
       />
-      <select
+      <StudioSelect
         aria-label="策略作用域类型"
         disabled={isEditing}
         value={form.scopeType}
@@ -154,22 +163,21 @@ function PolicySubjectScopeFields(props: {
           const nextScope = event.target.value as ControlPlaneRuleScopeType
           onPatch({
             scopeType: nextScope,
-            ...(nextScope === 'global' ? { scopeId: '*' } : {}),
+            ...(nextScope === 'global' ? { scopeId: WILDCARD_ID } : {}),
           })
         }}
-        className="studio-input"
       >
         {RULE_SCOPE_OPTIONS.map((option) => (
           <option key={option.value} value={option.value}>
             {option.label}
           </option>
         ))}
-      </select>
+      </StudioSelect>
       <input
         type="text"
         aria-label="策略作用域 ID"
         placeholder={resolveScopeIdPlaceholder(form.scopeType)}
-        value={form.scopeType === 'global' ? '*' : form.scopeId}
+        value={form.scopeType === 'global' ? WILDCARD_ID : form.scopeId}
         disabled={isEditing || form.scopeType === 'global'}
         onChange={(event) => onPatch({ scopeId: event.target.value })}
         className="studio-input studio-mono"
@@ -195,15 +203,17 @@ function PolicyEffectFields(props: {
         onChange={(event) => onPatch({ capability: event.target.value })}
         className="studio-input studio-mono"
       />
-      <select
+      <StudioSelect
         aria-label="策略效果"
         value={form.effect}
         onChange={(event) => onPatch({ effect: event.target.value as ControlPlanePolicyEffect })}
-        className="studio-input"
       >
-        <option value="allow">允许</option>
-        <option value="deny">拒绝</option>
-      </select>
+        {EFFECT_OPTIONS.map((option) => (
+          <option key={option.value} value={option.value}>
+            {option.label}
+          </option>
+        ))}
+      </StudioSelect>
       <input
         type="number"
         step={1}
@@ -263,7 +273,7 @@ function PolicyUpsertForm(props: {
   }
 
   return (
-    <div className="studio-crystal p-3.5 space-y-2.5 text-xs">
+    <div className="rounded-[var(--studio-radius-md)] border border-[var(--studio-hairline)] bg-[var(--studio-surface-subtle)]/45 p-4 space-y-2.5 text-xs">
       <div className="flex items-center justify-between gap-2">
         <span className="font-medium text-[var(--studio-ink-secondary)]">
           {isEditing ? `编辑能力策略 · ${props.editingPolicy.capability}` : '新增 / 更新能力策略'}
@@ -332,7 +342,10 @@ function PolicyMatrixRows(props: {
                   isAllow ? STUDIO_TONE_CLASSES.ok : STUDIO_TONE_CLASSES.danger
                 }`}
               >
-                <LunarDiamondDot tone={isAllow ? 'ok' : 'danger'} sizePx={5} />
+                <LunarDiamondDot
+                  tone={isAllow ? 'ok' : 'danger'}
+                  sizePx={POLICY_EFFECT_DOT_SIZE_PX}
+                />
                 {EFFECT_LABEL_BY_VALUE[policy.effect]}
               </span>
               <span className="studio-mono font-medium">{policy.capability}</span>
@@ -342,7 +355,7 @@ function PolicyMatrixRows(props: {
               </span>
               <span className="text-[11px] text-[var(--studio-ink-muted)]">
                 {RULE_SCOPE_LABELS[policy.scopeType]}
-                {policy.scopeId !== '*' ? ` · ${policy.scopeId}` : ''}
+                {policy.scopeId !== WILDCARD_ID ? ` · ${policy.scopeId}` : ''}
               </span>
               <span className="text-[11px] text-[var(--studio-ink-muted)]">
                 优先级 {policy.priority}
@@ -383,7 +396,7 @@ function PolicyMatrixRows(props: {
   )
 }
 
-function PoliciesFilterHeader(props: {
+function PoliciesFilterControls(props: {
   readonly subjectTypeFilter: ControlPlanePolicySubjectType | ''
   readonly capabilityFilter: string
   readonly onSubjectTypeChange: (value: ControlPlanePolicySubjectType | '') => void
@@ -391,36 +404,34 @@ function PoliciesFilterHeader(props: {
   readonly onRefresh: () => void
 }): JSX.Element {
   return (
-    <div className="flex flex-wrap items-center justify-between gap-2">
-      <h2 className="studio-title text-sm">细粒度能力策略</h2>
-      <div className="flex flex-wrap items-center gap-2 text-xs">
-        <select
-          aria-label="按主体类型筛选策略"
-          value={props.subjectTypeFilter}
-          onChange={(event) =>
-            props.onSubjectTypeChange(event.target.value as ControlPlanePolicySubjectType | '')
-          }
-          className="studio-input w-auto"
-        >
-          <option value="">全部对象类型</option>
-          {SUBJECT_TYPE_OPTIONS.map((option) => (
-            <option key={option.value} value={option.value}>
-              {option.label}
-            </option>
-          ))}
-        </select>
-        <input
-          type="text"
-          aria-label="按能力筛选策略"
-          placeholder="按能力名称筛选…"
-          value={props.capabilityFilter}
-          onChange={(event) => props.onCapabilityChange(event.target.value)}
-          className="studio-input studio-mono w-44"
-        />
-        <StudioButton variant="secondary" size="xs" icon={RefreshCw} onClick={props.onRefresh}>
-          刷新
-        </StudioButton>
-      </div>
+    <div className="flex flex-wrap items-center gap-2 text-xs">
+      <StudioSelect
+        aria-label="按主体类型筛选策略"
+        size="sm"
+        value={props.subjectTypeFilter}
+        onChange={(event) =>
+          props.onSubjectTypeChange(event.target.value as ControlPlanePolicySubjectType | '')
+        }
+        wrapperClassName="w-auto min-w-[132px]"
+      >
+        <option value="">全部对象类型</option>
+        {SUBJECT_TYPE_OPTIONS.map((option) => (
+          <option key={option.value} value={option.value}>
+            {option.label}
+          </option>
+        ))}
+      </StudioSelect>
+      <input
+        type="text"
+        aria-label="按能力筛选策略"
+        placeholder="按能力名称筛选…"
+        value={props.capabilityFilter}
+        onChange={(event) => props.onCapabilityChange(event.target.value)}
+        className="studio-input studio-mono w-44"
+      />
+      <StudioButton variant="secondary" size="xs" icon={RefreshCw} onClick={props.onRefresh}>
+        刷新
+      </StudioButton>
     </div>
   )
 }
@@ -433,17 +444,17 @@ function usePoliciesMatrixData(
   const queryClient = useQueryClient()
   const toast = useStudioToast()
   const [mutationError, setMutationError] = useState<string | null>(null)
-  const trimmedCap = capabilityFilter.trim()
+  const trimmedCapability = capabilityFilter.trim()
 
   const policiesQuery = useQuery({
-    queryKey: [...STUDIO_QUERY_KEYS.permissionsPolicies, subjectTypeFilter, trimmedCap],
+    queryKey: [...STUDIO_QUERY_KEYS.permissionsPolicies, subjectTypeFilter, trimmedCapability],
     queryFn: ({ signal }) =>
       rpcClient.call(
         'permissions/listPolicies',
         {
           limit: POLICIES_FETCH_LIMIT,
           ...(subjectTypeFilter !== '' ? { subjectType: subjectTypeFilter } : {}),
-          ...(trimmedCap.length > 0 ? { capability: trimmedCap } : {}),
+          ...(trimmedCapability.length > 0 ? { capability: trimmedCapability } : {}),
         },
         signal,
       ),
@@ -493,15 +504,29 @@ export function PoliciesMatrixSection(props: {
   const isServiceOffline = isServiceUnavailableError(policiesQuery.error)
   const policies = policiesQuery.data?.items ?? []
 
+  const handleConfirmDeletePolicy = (): void => {
+    if (pendingDeletePolicy === null) return
+    const targetId = pendingDeletePolicy.id
+    if (editingPolicy?.id === targetId) setEditingPolicy(null)
+    setPendingDeletePolicy(null)
+    deleteMutation.mutate(targetId)
+  }
+
   return (
-    <section className="px-6 py-5 space-y-3" data-testid="permissions-policies-section">
-      <PoliciesFilterHeader
-        subjectTypeFilter={subjectTypeFilter}
-        capabilityFilter={capabilityFilter}
-        onSubjectTypeChange={setSubjectTypeFilter}
-        onCapabilityChange={setCapabilityFilter}
-        onRefresh={() => void policiesQuery.refetch()}
-      />
+    <StudioSectionCard
+      testId="permissions-policies-section"
+      title={<span className="studio-display-title text-[15px]">细粒度能力策略</span>}
+      actions={
+        <PoliciesFilterControls
+          subjectTypeFilter={subjectTypeFilter}
+          capabilityFilter={capabilityFilter}
+          onSubjectTypeChange={setSubjectTypeFilter}
+          onCapabilityChange={setCapabilityFilter}
+          onRefresh={() => void policiesQuery.refetch()}
+        />
+      }
+      bodyClassName="p-5 space-y-4"
+    >
       {isServiceOffline ? (
         <div
           role="alert"
@@ -531,7 +556,7 @@ export function PoliciesMatrixSection(props: {
               }}
             />
           )}
-          <div className="studio-crystal overflow-hidden">
+          <div className="rounded-[var(--studio-radius-md)] border border-[var(--studio-hairline)] overflow-hidden">
             <PolicyMatrixRows
               policies={policies}
               isReadOnly={props.isReadOnly}
@@ -558,17 +583,10 @@ export function PoliciesMatrixSection(props: {
             tone="danger"
             isPending={deleteMutation.isPending}
             onCancel={() => setPendingDeletePolicy(null)}
-            onConfirm={() => {
-              if (pendingDeletePolicy !== null) {
-                const id = pendingDeletePolicy.id
-                if (editingPolicy?.id === id) setEditingPolicy(null)
-                setPendingDeletePolicy(null)
-                deleteMutation.mutate(id)
-              }
-            }}
+            onConfirm={handleConfirmDeletePolicy}
           />
         </>
       )}
-    </section>
+    </StudioSectionCard>
   )
 }

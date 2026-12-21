@@ -5,10 +5,18 @@ import type {
   ControlPlaneEntryRecord,
 } from '@elysia-ai/webui/contracts'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { History, Power, RotateCw } from 'lucide-react'
+import { Power, RotateCw } from 'lucide-react'
 import { type JSX, useState } from 'react'
 import { JsoncEditor, type JsoncEditorPatchRequest } from '../components/JsoncEditor.tsx'
-import { LunarDiamondDot, StudioButton, useStudioToast } from '../components/ui/index.ts'
+import {
+  LunarDiamondDot,
+  StudioBadge,
+  StudioButton,
+  StudioPageContainer,
+  StudioPageHeader,
+  StudioSectionCard,
+  useStudioToast,
+} from '../components/ui/index.ts'
 import { ENTRY_STATUS_META, extractErrorMessage } from '../lib/display-labels.ts'
 import {
   type ControlPlaneRpcClient,
@@ -20,6 +28,7 @@ import { useStudioStore } from '../lib/store.ts'
 
 const REVISIONS_FETCH_LIMIT = 15
 const PLUGINS_FETCH_LIMIT = 100
+const PLUGIN_STATUS_DOT_SIZE_PX = 5
 
 /** Props accepted by `ConfigPage`. */
 export interface ConfigPageProps {
@@ -59,7 +68,7 @@ function PluginControlList(props: {
             <div className="min-w-0">
               <div className="studio-mono font-medium truncate">{entry.id}</div>
               <div className="flex items-center gap-1.5 text-[11px] text-[var(--studio-ink-muted)] truncate">
-                <LunarDiamondDot tone={statusMeta.tone} sizePx={5} />
+                <LunarDiamondDot tone={statusMeta.tone} sizePx={PLUGIN_STATUS_DOT_SIZE_PX} />
                 <span>{statusMeta.label}</span>
                 <span className="truncate">· {entry.plugin}</span>
               </div>
@@ -114,42 +123,36 @@ function RevisionHistoryRail(props: {
 }): JSX.Element {
   const sourceLabel = props.source === 'db' ? '数据库' : '本地备份'
   return (
-    <div className="space-y-2 pt-4 studio-hairline-t">
-      <h2 className="studio-overline flex items-center gap-1.5">
-        <History className="w-3.5 h-3.5" />
-        修订历史 ({sourceLabel})
-      </h2>
-      <div className="divide-y divide-[var(--studio-hairline)]">
-        {props.revisions.map((revision) => {
-          const hasDiff = revision.patch.length > 0
-          const content = (
-            <>
-              <div className="flex items-center justify-between studio-mono">
-                <span>修订版 #{revision.rev}</span>
-                <span className="text-[11px] text-[var(--studio-ink-muted)]">{revision.actor}</span>
-              </div>
-              <div className="text-[11px] text-[var(--studio-ink-secondary)] truncate mt-0.5">
-                {revision.summary}
-              </div>
-            </>
-          )
-          return hasDiff ? (
-            <button
-              key={revision.rev}
-              type="button"
-              onClick={() => props.onInspectRevision(revision)}
-              className="w-full py-2 text-left text-xs hover:bg-[var(--studio-surface-hover)] rounded-[var(--studio-radius-xs)] px-1 -mx-1 cursor-pointer"
-            >
-              {content}
-            </button>
-          ) : (
-            <div key={revision.rev} className="py-2 text-xs">
-              {content}
+    <StudioSectionCard title={`修订历史 (${sourceLabel})`} isDivided bodyClassName="px-5 py-1">
+      {props.revisions.map((revision) => {
+        const hasDiff = revision.patch.length > 0
+        const content = (
+          <>
+            <div className="flex items-center justify-between studio-mono">
+              <span>修订版 #{revision.rev}</span>
+              <span className="text-[11px] text-[var(--studio-ink-muted)]">{revision.actor}</span>
             </div>
-          )
-        })}
-      </div>
-    </div>
+            <div className="text-[11px] text-[var(--studio-ink-secondary)] truncate mt-0.5">
+              {revision.summary}
+            </div>
+          </>
+        )
+        return hasDiff ? (
+          <button
+            key={revision.rev}
+            type="button"
+            onClick={() => props.onInspectRevision(revision)}
+            className="w-full py-2.5 text-left text-xs hover:bg-[var(--studio-surface-hover)] rounded-[var(--studio-radius-xs)] px-1.5 -mx-1.5 cursor-pointer"
+          >
+            {content}
+          </button>
+        ) : (
+          <div key={revision.rev} className="py-2.5 text-xs">
+            {content}
+          </div>
+        )
+      })}
+    </StudioSectionCard>
   )
 }
 
@@ -192,13 +195,12 @@ function useConfigMutations(rpcClient: ControlPlaneRpcClient) {
     onError: (error) => {
       const issues = extractValidationIssuesFromError(error)
       if (issues.length > 0) setValidationIssues(issues)
-      const message = isConfigConflictError(error)
-        ? `配置已被其他人修改，请同步最新基线后重试：${error.message}`
-        : extractErrorMessage(error, '配置提交失败')
-      setConflictMessage(message)
       if (isConfigConflictError(error)) {
+        setConflictMessage(`配置已被其他人修改，请同步最新基线后重试：${error.message}`)
         void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.configMasked })
+        return
       }
+      setConflictMessage(extractErrorMessage(error, '配置提交失败'))
     },
   })
 
@@ -215,8 +217,9 @@ function useConfigMutations(rpcClient: ControlPlaneRpcClient) {
 function usePluginControlMutations(rpcClient: ControlPlaneRpcClient) {
   const queryClient = useQueryClient()
   const toast = useStudioToast()
-  const refreshPlugins = () =>
+  const refreshPlugins = (): void => {
     void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.diagnosticsPlugins })
+  }
 
   const toggleMutation = useMutation({
     mutationFn: (payload: { readonly id: string; readonly enabled: boolean }) =>
@@ -284,36 +287,42 @@ export function ConfigPage(props: ConfigPageProps): JSX.Element {
   })
 
   return (
-    <div className="grid grid-cols-1 xl:grid-cols-[1fr_340px] min-h-full">
-      <div className="p-6 xl:studio-hairline-r">
-        <JsoncEditor
-          snapshot={configQuery.data ?? null}
-          isReadOnly={isReadOnly}
-          previewResult={configMutations.previewResult}
-          validationIssues={configMutations.validationIssues}
-          conflictMessage={configMutations.conflictMessage}
-          lastCommittedRev={configMutations.lastCommittedRev}
-          onValidateJsonc={validateMutation.mutate}
-          onSubmitPatch={configMutations.patchMutation.mutate}
-          onReplaceSecret={(key, value) => controls.secretMutation.mutate({ key, value })}
-        />
-      </div>
-      <aside className="p-5 space-y-6 bg-[var(--studio-surface)]">
-        <div className="space-y-2">
-          <h2 className="studio-overline">插件运行控制</h2>
-          <PluginControlList
-            entries={pluginsQuery.data?.items ?? []}
+    <StudioPageContainer>
+      <StudioPageHeader
+        title="全局配置"
+        subtitle="以表单或保留注释的 JSONC 源码编辑系统配置，支持影响预览、并发冲突保护与修订追溯。"
+        badge={isReadOnly ? <StudioBadge tone="neutral">只读模式</StudioBadge> : undefined}
+      />
+      <div className="grid grid-cols-1 xl:grid-cols-[1fr_340px] gap-6 items-start">
+        <StudioSectionCard bodyClassName="p-5">
+          <JsoncEditor
+            snapshot={configQuery.data ?? null}
             isReadOnly={isReadOnly}
-            onToggle={(id, enabled) => controls.toggleMutation.mutate({ id, enabled })}
-            onReload={(id) => controls.reloadMutation.mutate(id)}
+            previewResult={configMutations.previewResult}
+            validationIssues={configMutations.validationIssues}
+            conflictMessage={configMutations.conflictMessage}
+            lastCommittedRev={configMutations.lastCommittedRev}
+            onValidateJsonc={validateMutation.mutate}
+            onSubmitPatch={configMutations.patchMutation.mutate}
+            onReplaceSecret={(key, value) => controls.secretMutation.mutate({ key, value })}
           />
-        </div>
-        <RevisionHistoryRail
-          source={revisionsQuery.data?.source ?? 'backup'}
-          revisions={revisionsQuery.data?.items ?? []}
-          onInspectRevision={(revision) => openInspector(buildRevisionInspectorRecord(revision))}
-        />
-      </aside>
-    </div>
+        </StudioSectionCard>
+        <aside className="space-y-6">
+          <StudioSectionCard title="插件运行控制" bodyClassName="px-5 py-1">
+            <PluginControlList
+              entries={pluginsQuery.data?.items ?? []}
+              isReadOnly={isReadOnly}
+              onToggle={(id, enabled) => controls.toggleMutation.mutate({ id, enabled })}
+              onReload={(id) => controls.reloadMutation.mutate(id)}
+            />
+          </StudioSectionCard>
+          <RevisionHistoryRail
+            source={revisionsQuery.data?.source ?? 'backup'}
+            revisions={revisionsQuery.data?.items ?? []}
+            onInspectRevision={(revision) => openInspector(buildRevisionInspectorRecord(revision))}
+          />
+        </aside>
+      </div>
+    </StudioPageContainer>
   )
 }

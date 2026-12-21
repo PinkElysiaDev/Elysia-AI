@@ -4,7 +4,6 @@ import {
   ChevronDown,
   ChevronRight,
   Copy,
-  Plug,
   RefreshCw,
   Search,
   Server,
@@ -27,16 +26,27 @@ import {
 import {
   LunarDiamondDot,
   type LunarTone,
+  StudioBadge,
   StudioButton,
   StudioCollapse,
+  StudioSectionCard,
+  StudioSwitch,
+  StudioTable,
+  StudioTableBody,
+  StudioTableCell,
+  StudioTableHead,
+  StudioTableHeaderCell,
+  StudioTableRow,
   useStudioToast,
 } from './ui/index.ts'
 
 const SCHEMA_JSON_INDENT = 2
+const STATUS_DOT_SIZE_PX = 5
 const EMPTY_DESCRIPTION_FALLBACK = '—'
 const RPC_INSPECT_SERVERS = 'mcp/inspectServers'
 const RPC_SET_SERVER_ENABLED = 'mcp/setServerEnabled'
 const RPC_RELOAD_SERVER = 'mcp/reloadServer'
+const TOOL_BADGE_CLASS = 'px-1.5 py-0.5 rounded-[var(--studio-radius-xs)] border'
 
 interface ServerStatusMeta {
   readonly label: string
@@ -65,6 +75,19 @@ const RISK_META_BY_LEVEL: Readonly<
   medium: { label: '中风险', className: STUDIO_TONE_CLASSES.warn },
   low: { label: '低风险', className: STUDIO_TONE_CLASSES.secondary },
 }
+
+interface ToolCapabilityBadgeSpec {
+  readonly key: 'isReadOnly' | 'isDestructive' | 'needsApproval' | 'isDeferred'
+  readonly label: string
+  readonly className: string
+}
+
+const TOOL_CAPABILITY_BADGES: readonly ToolCapabilityBadgeSpec[] = [
+  { key: 'isReadOnly', label: '只读', className: STUDIO_TONE_CLASSES.ok },
+  { key: 'isDestructive', label: '高危变更', className: STUDIO_TONE_CLASSES.danger },
+  { key: 'needsApproval', label: '需审批', className: STUDIO_TONE_CLASSES.warn },
+  { key: 'isDeferred', label: '按需加载', className: STUDIO_TONE_CLASSES.info },
+]
 
 /** Browser-safe mirror of `McpInspectedToolParam` from `@elysia-ai/plugin-mcp`. */
 interface McpInspectedToolParamWire {
@@ -137,7 +160,7 @@ type McpReloadServerOutputWire =
       readonly issues: readonly McpSwapIssueWire[]
     }
 
-interface InspectorErrorStateData {
+interface InspectorErrorPayload {
   readonly message: string
   readonly issues?: readonly McpSwapIssueWire[]
 }
@@ -164,72 +187,31 @@ function resolveEmptyToolsMessage(server: McpInspectedServerWire, searchQuery: s
     : '该服务已停用，启用后将自动获取其工具列表。'
 }
 
-function InspectorSummaryHeader(props: {
+function InspectorSummaryMeta(props: {
   readonly totalServers: number
   readonly onlineServers: number
   readonly totalTools: number
-  readonly isRefreshing: boolean
-  readonly onRefresh: () => void
-  readonly onSwitchToConfigTab?: () => void
 }): JSX.Element {
   return (
-    <header className="px-5 py-3.5 studio-hairline-b bg-[var(--studio-surface)] flex flex-wrap items-center justify-between gap-3">
-      <div className="flex flex-wrap items-center gap-4 min-w-0">
-        <div className="flex items-center gap-2">
-          <Plug className="w-4 h-4 text-[var(--studio-accent)]" />
-          <h2 className="studio-title text-sm">MCP 服务与工具</h2>
-        </div>
-        <div className="flex flex-wrap items-center gap-2 text-[11px] studio-mono">
-          <span className="px-2 py-0.5 rounded-[var(--studio-radius-xs)] border border-[var(--studio-hairline)] bg-[var(--studio-canvas)] text-[var(--studio-ink-secondary)]">
-            服务 {props.totalServers}
-          </span>
-          <span
-            className={`inline-flex items-center gap-1.5 px-2 py-0.5 rounded-[var(--studio-radius-xs)] border ${STUDIO_TONE_CLASSES.ok}`}
-          >
-            <LunarDiamondDot tone="ok" sizePx={5} />
-            在线 {props.onlineServers}
-          </span>
-          <span
-            className={`px-2 py-0.5 rounded-[var(--studio-radius-xs)] border ${STUDIO_TONE_CLASSES.info}`}
-          >
-            工具 {props.totalTools}
-          </span>
-        </div>
-      </div>
-      <div className="flex items-center gap-2 shrink-0">
-        <StudioButton
-          variant="secondary"
-          size="xs"
-          icon={RefreshCw}
-          isLoading={props.isRefreshing}
-          onClick={props.onRefresh}
-        >
-          刷新
-        </StudioButton>
-        {props.onSwitchToConfigTab && (
-          <StudioButton
-            variant="secondary"
-            size="xs"
-            icon={Settings}
-            onClick={props.onSwitchToConfigTab}
-          >
-            连接配置
-          </StudioButton>
-        )}
-      </div>
-    </header>
+    <span className="inline-flex flex-wrap items-center gap-2 pt-1">
+      <StudioBadge tone="neutral">服务 {props.totalServers}</StudioBadge>
+      <StudioBadge tone="ok" hasDot>
+        在线 {props.onlineServers}
+      </StudioBadge>
+      <StudioBadge tone="accent">工具 {props.totalTools}</StudioBadge>
+    </span>
   )
 }
 
 function InspectorErrorBanner(props: {
-  readonly errorState: InspectorErrorStateData | null
+  readonly errorState: InspectorErrorPayload | null
 }): JSX.Element | null {
   if (!props.errorState) return null
   return (
     <div
       role="alert"
       data-testid="mcp-inspector-feedback"
-      className={`mx-5 mt-3 px-3 py-2 text-xs rounded-[var(--studio-radius-sm)] border space-y-1.5 ${STUDIO_TONE_CLASSES.danger}`}
+      className={`px-3.5 py-2.5 text-xs rounded-[var(--studio-radius-sm)] border space-y-1.5 ${STUDIO_TONE_CLASSES.danger}`}
     >
       <div className="flex items-center gap-2">
         <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
@@ -245,39 +227,6 @@ function InspectorErrorBanner(props: {
         </ul>
       )}
     </div>
-  )
-}
-
-function EnableSwitchButton(props: {
-  readonly serverId: string
-  readonly isEnabled: boolean
-  readonly isDisabled: boolean
-  readonly onToggle: () => void
-}): JSX.Element {
-  return (
-    <button
-      type="button"
-      role="switch"
-      aria-checked={props.isEnabled}
-      aria-label={`启用 MCP 服务 ${props.serverId}`}
-      title={
-        props.isEnabled ? '停用此服务（断开连接并移除工具）' : '启用此服务（建立连接并注册工具）'
-      }
-      data-testid={`mcp-server-toggle-${props.serverId}`}
-      disabled={props.isDisabled}
-      onClick={props.onToggle}
-      className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors cursor-pointer disabled:opacity-50 ${
-        props.isEnabled
-          ? 'bg-[var(--studio-accent-solid)] border-[var(--studio-accent-border)]'
-          : 'bg-[var(--studio-surface-active)] border-[var(--studio-hairline-strong)]'
-      }`}
-    >
-      <span
-        className={`inline-block h-3.5 w-3.5 rounded-full bg-[var(--studio-accent-on-solid)] transition-transform ${
-          props.isEnabled ? 'translate-x-4' : 'translate-x-0.5'
-        }`}
-      />
-    </button>
   )
 }
 
@@ -318,7 +267,7 @@ function McpServerCard(props: {
             <span
               className={`inline-flex items-center gap-1.5 px-1.5 py-0.5 text-[10px] rounded-[var(--studio-radius-xs)] border ${statusMeta.className}`}
             >
-              <LunarDiamondDot tone={statusMeta.tone} sizePx={5} />
+              <LunarDiamondDot tone={statusMeta.tone} sizePx={STATUS_DOT_SIZE_PX} />
               {statusMeta.label}
             </span>
           </div>
@@ -346,11 +295,18 @@ function McpServerCard(props: {
             disabled={!server.isEnabled || isReadOnly || isBusy}
             onClick={props.onReload}
           />
-          <EnableSwitchButton
-            serverId={server.id}
-            isEnabled={server.isEnabled}
-            isDisabled={isReadOnly || isBusy}
-            onToggle={props.onToggleEnabled}
+          <StudioSwitch
+            size="sm"
+            isChecked={server.isEnabled}
+            disabled={isReadOnly || isBusy}
+            ariaLabel={`启用 MCP 服务 ${server.id}`}
+            title={
+              server.isEnabled
+                ? '停用此服务（断开连接并移除工具）'
+                : '启用此服务（建立连接并注册工具）'
+            }
+            testId={`mcp-server-toggle-${server.id}`}
+            onCheckedChange={props.onToggleEnabled}
           />
         </div>
       </div>
@@ -379,60 +335,48 @@ function ToolParametersTable(props: {
   }
 
   return (
-    <div className="overflow-x-auto border border-[var(--studio-hairline)] rounded-[var(--studio-radius-sm)] bg-[var(--studio-canvas)]">
-      <table className="w-full text-left border-collapse text-xs">
-        <thead>
-          <tr className="studio-hairline-b bg-[var(--studio-surface-subtle)] text-[11px] text-[var(--studio-ink-secondary)]">
-            <th className="px-3 py-1.5 font-medium">参数名</th>
-            <th className="px-3 py-1.5 font-medium">类型</th>
-            <th className="px-3 py-1.5 font-medium">约束</th>
-            <th className="px-3 py-1.5 font-medium">说明</th>
-          </tr>
-        </thead>
-        <tbody className="divide-y divide-[var(--studio-hairline)]">
-          {props.parameters.map((param) => (
-            <tr key={param.name} className="align-top">
-              <td className="px-3 py-2 studio-mono font-medium text-[var(--studio-ink-primary)] whitespace-nowrap">
-                {param.name}
-              </td>
-              <td className="px-3 py-2 space-y-1">
-                <div className="studio-mono text-[var(--studio-accent-ink)]">{param.type}</div>
-                {param.enumValues && param.enumValues.length > 0 && (
-                  <div className="flex flex-wrap gap-1">
-                    {param.enumValues.map((enumOption, optionIndex) => (
-                      <span
-                        key={`${param.name}:enum:${String(optionIndex)}`}
-                        className="px-1.5 py-0.5 text-[10px] studio-mono rounded-[var(--studio-radius-xs)] border border-[var(--studio-hairline)] bg-[var(--studio-surface)] text-[var(--studio-ink-secondary)]"
-                      >
-                        {String(enumOption)}
-                      </span>
-                    ))}
-                  </div>
-                )}
-              </td>
-              <td className="px-3 py-2 whitespace-nowrap">
-                {param.required ? (
-                  <span
-                    className={`px-1.5 py-0.5 text-[10px] font-medium rounded-[var(--studio-radius-xs)] border ${STUDIO_TONE_CLASSES.danger}`}
-                  >
-                    必填
-                  </span>
-                ) : (
-                  <span
-                    className={`px-1.5 py-0.5 text-[10px] rounded-[var(--studio-radius-xs)] border ${STUDIO_TONE_CLASSES.muted}`}
-                  >
-                    可选
-                  </span>
-                )}
-              </td>
-              <td className="px-3 py-2 text-[var(--studio-ink-secondary)]">
-                {param.description ?? EMPTY_DESCRIPTION_FALLBACK}
-              </td>
-            </tr>
-          ))}
-        </tbody>
-      </table>
-    </div>
+    <StudioTable wrapperClassName="border border-[var(--studio-hairline)] rounded-[var(--studio-radius-sm)] bg-[var(--studio-surface)]">
+      <StudioTableHead>
+        <StudioTableRow>
+          <StudioTableHeaderCell className="px-3 py-2">参数名</StudioTableHeaderCell>
+          <StudioTableHeaderCell className="px-3 py-2">类型</StudioTableHeaderCell>
+          <StudioTableHeaderCell className="px-3 py-2">约束</StudioTableHeaderCell>
+          <StudioTableHeaderCell className="px-3 py-2">说明</StudioTableHeaderCell>
+        </StudioTableRow>
+      </StudioTableHead>
+      <StudioTableBody>
+        {props.parameters.map((param) => (
+          <StudioTableRow key={param.name} className="align-top">
+            <StudioTableCell className="px-3 py-2 studio-mono text-xs font-medium whitespace-nowrap">
+              {param.name}
+            </StudioTableCell>
+            <StudioTableCell className="px-3 py-2 space-y-1 text-xs">
+              <div className="studio-mono text-[var(--studio-accent-ink)]">{param.type}</div>
+              {param.enumValues && param.enumValues.length > 0 && (
+                <div className="flex flex-wrap gap-1">
+                  {param.enumValues.map((enumOption, optionIndex) => (
+                    <span
+                      key={`${param.name}:enum:${String(optionIndex)}`}
+                      className="px-1.5 py-0.5 text-[10px] studio-mono rounded-[var(--studio-radius-xs)] border border-[var(--studio-hairline)] bg-[var(--studio-canvas)] text-[var(--studio-ink-secondary)]"
+                    >
+                      {String(enumOption)}
+                    </span>
+                  ))}
+                </div>
+              )}
+            </StudioTableCell>
+            <StudioTableCell className="px-3 py-2 whitespace-nowrap">
+              <StudioBadge tone={param.required ? 'danger' : 'neutral'}>
+                {param.required ? '必填' : '可选'}
+              </StudioBadge>
+            </StudioTableCell>
+            <StudioTableCell className="px-3 py-2 text-xs text-[var(--studio-ink-secondary)]">
+              {param.description ?? EMPTY_DESCRIPTION_FALLBACK}
+            </StudioTableCell>
+          </StudioTableRow>
+        ))}
+      </StudioTableBody>
+    </StudioTable>
   )
 }
 
@@ -471,39 +415,15 @@ function McpToolCard(props: { readonly tool: McpInspectedToolWire }): JSX.Elemen
           </div>
         </div>
         <div className="flex flex-wrap items-center gap-1.5 text-[10px]">
-          {tool.isReadOnly && (
-            <span
-              className={`px-1.5 py-0.5 rounded-[var(--studio-radius-xs)] border ${STUDIO_TONE_CLASSES.ok}`}
-            >
-              只读
-            </span>
+          {TOOL_CAPABILITY_BADGES.map(
+            (badge) =>
+              tool[badge.key] && (
+                <span key={badge.key} className={`${TOOL_BADGE_CLASS} ${badge.className}`}>
+                  {badge.label}
+                </span>
+              ),
           )}
-          {tool.isDestructive && (
-            <span
-              className={`px-1.5 py-0.5 rounded-[var(--studio-radius-xs)] border ${STUDIO_TONE_CLASSES.danger}`}
-            >
-              高危变更
-            </span>
-          )}
-          {tool.needsApproval && (
-            <span
-              className={`px-1.5 py-0.5 rounded-[var(--studio-radius-xs)] border ${STUDIO_TONE_CLASSES.warn}`}
-            >
-              需审批
-            </span>
-          )}
-          {tool.isDeferred && (
-            <span
-              className={`px-1.5 py-0.5 rounded-[var(--studio-radius-xs)] border ${STUDIO_TONE_CLASSES.info}`}
-            >
-              按需加载
-            </span>
-          )}
-          <span
-            className={`px-1.5 py-0.5 rounded-[var(--studio-radius-xs)] border ${riskMeta.className}`}
-          >
-            {riskMeta.label}
-          </span>
+          <span className={`${TOOL_BADGE_CLASS} ${riskMeta.className}`}>{riskMeta.label}</span>
         </div>
       </div>
 
@@ -557,13 +477,13 @@ function McpServerToolsInspector(props: {
 
   const filteredTools = useMemo(() => {
     if (!server) return []
-    const needle = searchQuery.trim().toLowerCase()
-    if (needle.length === 0) return server.tools
+    const normalizedQuery = searchQuery.trim().toLowerCase()
+    if (normalizedQuery.length === 0) return server.tools
     return server.tools.filter(
       (tool) =>
-        tool.name.toLowerCase().includes(needle) ||
-        tool.qualifiedName.toLowerCase().includes(needle) ||
-        tool.description.toLowerCase().includes(needle),
+        tool.name.toLowerCase().includes(normalizedQuery) ||
+        tool.qualifiedName.toLowerCase().includes(normalizedQuery) ||
+        tool.description.toLowerCase().includes(normalizedQuery),
     )
   }, [server, searchQuery])
 
@@ -735,7 +655,7 @@ function McpInspectorBody(props: {
 
 function useMcpInspectorMutations(
   rpcClient: ControlPlaneRpcClient | undefined,
-  onError: (errorState: InspectorErrorStateData | null) => void,
+  onError: (errorState: InspectorErrorPayload | null) => void,
 ) {
   const queryClient = useQueryClient()
   const toast = useStudioToast()
@@ -797,7 +717,7 @@ function useMcpInspectorMutations(
 export function McpInspectorPanel(props: McpInspectorPanelProps): JSX.Element {
   const { rpcClient, isReadOnly = false, onSwitchToConfigTab } = props
   const [selectedServerId, setSelectedServerId] = useState<string | null>(null)
-  const [errorState, setErrorState] = useState<InspectorErrorStateData | null>(null)
+  const [errorState, setErrorState] = useState<InspectorErrorPayload | null>(null)
 
   const inspectQuery = useQuery({
     queryKey: STUDIO_QUERY_KEYS.mcpInspectedServers,
@@ -814,7 +734,7 @@ export function McpInspectorPanel(props: McpInspectorPanelProps): JSX.Element {
 
   const { toggleMutation, reloadMutation } = useMcpInspectorMutations(rpcClient, setErrorState)
   const servers = inspectQuery.data?.servers ?? []
-  const onlineCount = servers.filter(
+  const onlineServerCount = servers.filter(
     (server) => server.isEnabled && server.state === 'ready',
   ).length
   const totalTools = servers.reduce((sum, server) => sum + server.toolCount, 0)
@@ -822,39 +742,62 @@ export function McpInspectorPanel(props: McpInspectorPanelProps): JSX.Element {
     servers.find((server) => server.id === selectedServerId) ?? servers[0] ?? null
 
   return (
-    <div
-      data-testid="mcp-inspector-panel"
-      className="flex flex-col min-h-full bg-[var(--studio-canvas)]"
-    >
-      <InspectorSummaryHeader
-        totalServers={servers.length}
-        onlineServers={onlineCount}
-        totalTools={totalTools}
-        isRefreshing={inspectQuery.isFetching}
-        onRefresh={() => void inspectQuery.refetch()}
-        onSwitchToConfigTab={onSwitchToConfigTab}
-      />
+    <div data-testid="mcp-inspector-panel" className="space-y-6">
       <InspectorErrorBanner errorState={errorState} />
-      {!rpcClient ? (
-        <div className="p-8 text-center text-xs text-[var(--studio-ink-muted)]">
-          暂未连接服务端，无法读取 MCP 服务状态。
-        </div>
-      ) : (
-        <McpInspectorBody
-          isLoading={inspectQuery.isLoading}
-          error={inspectQuery.error}
-          servers={servers}
-          activeServer={activeServer}
-          isReadOnly={isReadOnly}
-          isMutating={toggleMutation.isPending || reloadMutation.isPending}
-          onSelectServer={setSelectedServerId}
-          onToggleServer={(serverId, isEnabled) =>
-            toggleMutation.mutate({ serverId, enabled: isEnabled })
-          }
-          onReloadServer={(serverId) => reloadMutation.mutate(serverId)}
-          onSwitchToConfigTab={onSwitchToConfigTab}
-        />
-      )}
+      <StudioSectionCard
+        title={<span className="studio-display-title text-[15px]">MCP 服务与工具</span>}
+        subtitle={
+          <InspectorSummaryMeta
+            totalServers={servers.length}
+            onlineServers={onlineServerCount}
+            totalTools={totalTools}
+          />
+        }
+        actions={
+          <>
+            <StudioButton
+              variant="secondary"
+              size="xs"
+              icon={RefreshCw}
+              isLoading={inspectQuery.isFetching}
+              onClick={() => void inspectQuery.refetch()}
+            >
+              刷新
+            </StudioButton>
+            {onSwitchToConfigTab && (
+              <StudioButton
+                variant="secondary"
+                size="xs"
+                icon={Settings}
+                onClick={onSwitchToConfigTab}
+              >
+                连接配置
+              </StudioButton>
+            )}
+          </>
+        }
+      >
+        {!rpcClient ? (
+          <div className="p-8 text-center text-xs text-[var(--studio-ink-muted)]">
+            暂未连接服务端，无法读取 MCP 服务状态。
+          </div>
+        ) : (
+          <McpInspectorBody
+            isLoading={inspectQuery.isLoading}
+            error={inspectQuery.error}
+            servers={servers}
+            activeServer={activeServer}
+            isReadOnly={isReadOnly}
+            isMutating={toggleMutation.isPending || reloadMutation.isPending}
+            onSelectServer={setSelectedServerId}
+            onToggleServer={(serverId, isEnabled) =>
+              toggleMutation.mutate({ serverId, enabled: isEnabled })
+            }
+            onReloadServer={(serverId) => reloadMutation.mutate(serverId)}
+            onSwitchToConfigTab={onSwitchToConfigTab}
+          />
+        )}
+      </StudioSectionCard>
     </div>
   )
 }

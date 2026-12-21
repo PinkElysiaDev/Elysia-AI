@@ -1,4 +1,5 @@
 import type { JSX } from 'react'
+import { STUDIO_TONE_CLASSES } from '../lib/display-labels.ts'
 import type { ControlPlaneRpcClient } from '../lib/rpc-client.ts'
 import { PoliciesMatrixSection } from './permissions/PoliciesMatrixSection.tsx'
 import { SparseLevelsSection } from './permissions/SparseLevelsSection.tsx'
@@ -21,9 +22,11 @@ export interface PermissionsPageProps {
 export function PermissionsPage(props: PermissionsPageProps): JSX.Element {
   const isReadOnly = props.isReadOnly ?? false
   return (
-    <div className="divide-y divide-[var(--studio-hairline)]">
+    <div className="space-y-6">
       {isReadOnly && (
-        <div className="px-6 py-2 text-xs bg-[var(--studio-info-soft)] text-[var(--studio-info)]">
+        <div
+          className={`px-4 py-2.5 text-xs rounded-[var(--studio-radius-sm)] border ${STUDIO_TONE_CLASSES.info}`}
+        >
           当前为只读模式，仅允许查看权限等级与策略列表。
         </div>
       )}

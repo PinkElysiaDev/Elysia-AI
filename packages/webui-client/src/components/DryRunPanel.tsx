@@ -12,15 +12,26 @@ import {
   getFilterOperatorLabel,
 } from '../lib/filter-model.ts'
 import { RpcClientError } from '../lib/rpc-client.ts'
-import { LunarDiamondDot, type LunarTone, StudioButton } from './ui/index.ts'
+import { LunarDiamondDot, type LunarTone, StudioButton, StudioCheckbox } from './ui/index.ts'
 
 const TRACE_INDENT_PX = 12
+const TRACE_DOT_SIZE_PX = 5
 const HTTP_STATUS_SERVICE_UNAVAILABLE = 503
 const ERROR_CODE_SERVICE_UNAVAILABLE = 'KERNEL_SERVICE_UNAVAILABLE'
 const ERROR_CODE_NETWORK_FAILURE = 'WEBUI_NETWORK_ERROR'
 const SOURCE_LABEL_REMOTE = '服务端校验'
 const SOURCE_LABEL_LOCAL = '本地测试'
 const DEFAULT_EXPLAIN_ERROR_MESSAGE = '规则测试执行失败'
+
+type TraceVisualStatus = 'matched' | 'unmatched' | 'skipped'
+
+const TRACE_STATUS_META: Readonly<
+  Record<TraceVisualStatus, { readonly dotTone: LunarTone; readonly textClass: string }>
+> = {
+  matched: { dotTone: 'ok', textClass: 'text-[var(--studio-ok)]' },
+  unmatched: { dotTone: 'danger', textClass: 'text-[var(--studio-danger)]' },
+  skipped: { dotTone: 'idle', textClass: 'text-[var(--studio-ink-muted)]' },
+}
 
 interface DryRunFormDraft {
   readonly platform: string
@@ -194,15 +205,12 @@ function ExplainTraceItem(props: {
   readonly depth: number
 }): JSX.Element {
   const { node, depth } = props
-  const status = node.isShortCircuited ? 'skipped' : node.matched ? 'matched' : 'unmatched'
-  const dotTone: LunarTone =
-    status === 'matched' ? 'ok' : status === 'unmatched' ? 'danger' : 'idle'
-  const statusTone =
-    status === 'matched'
-      ? 'text-[var(--studio-ok)]'
-      : status === 'unmatched'
-        ? 'text-[var(--studio-danger)]'
-        : 'text-[var(--studio-ink-muted)]'
+  const status: TraceVisualStatus = node.isShortCircuited
+    ? 'skipped'
+    : node.matched
+      ? 'matched'
+      : 'unmatched'
+  const statusMeta = TRACE_STATUS_META[status]
   const opLabel = getFilterOperatorLabel(node.op)
   const fieldLabel = node.field
     ? (getFilterFieldSpec(node.field as FilterField)?.label ?? node.field)
@@ -215,8 +223,8 @@ function ExplainTraceItem(props: {
       className="py-1.5 text-xs studio-hairline-b last:border-b-0"
     >
       <div className="flex items-center gap-1.5">
-        <LunarDiamondDot tone={dotTone} sizePx={5} />
-        <span className={`font-medium shrink-0 ${statusTone}`}>{opLabel}</span>
+        <LunarDiamondDot tone={statusMeta.dotTone} sizePx={TRACE_DOT_SIZE_PX} />
+        <span className={`font-medium shrink-0 ${statusMeta.textClass}`}>{opLabel}</span>
         {fieldLabel !== null && (
           <span className="text-[var(--studio-ink-primary)] shrink-0">{fieldLabel}</span>
         )}
@@ -224,9 +232,9 @@ function ExplainTraceItem(props: {
           {describeExplainNode(node)}
         </span>
       </div>
-      {node.children?.map((child, childIdx) => (
+      {node.children?.map((child, childIndex) => (
         <ExplainTraceItem
-          key={`${node.op}-${child.op}-${child.field ?? 'group'}-${String(childIdx)}`}
+          key={`${node.op}-${child.op}-${child.field ?? 'group'}-${String(childIndex)}`}
           node={child}
           depth={depth + 1}
         />
@@ -255,15 +263,14 @@ function DryRunFieldGrid(props: {
           />
         </label>
       ))}
-      <label className="col-span-2 flex items-center gap-2 text-xs cursor-pointer pt-1">
-        <input
-          type="checkbox"
-          aria-label="模拟 isDirect"
-          checked={form.isDirect}
-          onChange={(event) => onChangeForm({ ...form, isDirect: event.target.checked })}
+      <div className="col-span-2 pt-1">
+        <StudioCheckbox
+          isChecked={form.isDirect}
+          onCheckedChange={(isDirect) => onChangeForm({ ...form, isDirect })}
+          ariaLabel="模拟 isDirect"
+          label="私聊消息"
         />
-        <span>私聊消息</span>
-      </label>
+      </div>
     </div>
   )
 }
@@ -346,8 +353,8 @@ function buildStateFromDryRunOutcome(
   }
 }
 
-function useAbortableSeqTracker() {
-  const requestSeqRef = useRef(0)
+function useAbortableRequestTracker() {
+  const requestSequenceRef = useRef(0)
   const abortControllerRef = useRef<AbortController | null>(null)
   const isMountedRef = useRef(true)
 
@@ -360,13 +367,19 @@ function useAbortableSeqTracker() {
     }
   }, [])
 
-  const beginRequest = useCallback((shouldCreateAbortController: boolean) => {
+  const invalidatePendingRequests = useCallback(() => {
     abortControllerRef.current?.abort()
-    requestSeqRef.current += 1
-    const seq = requestSeqRef.current
-    const controller = shouldCreateAbortController ? new AbortController() : null
+    abortControllerRef.current = null
+    requestSequenceRef.current += 1
+  }, [])
+
+  const beginAbortableRequest = useCallback(() => {
+    abortControllerRef.current?.abort()
+    requestSequenceRef.current += 1
+    const sequence = requestSequenceRef.current
+    const controller = new AbortController()
     abortControllerRef.current = controller
-    const isLatest = (): boolean => isMountedRef.current && requestSeqRef.current === seq
+    const isLatest = (): boolean => isMountedRef.current && requestSequenceRef.current === sequence
     return { controller, isLatest }
   }, [])
 
@@ -375,7 +388,7 @@ function useAbortableSeqTracker() {
     abortControllerRef.current = null
   }, [])
 
-  return { beginRequest, cancelActive }
+  return { invalidatePendingRequests, beginAbortableRequest, cancelActive }
 }
 
 function useDryRunEvaluator(
@@ -389,12 +402,13 @@ function useDryRunEvaluator(
   ) => Promise<FilterExplainNode>,
 ) {
   const [state, setState] = useState<DryRunState>(INITIAL_DRY_RUN_STATE)
-  const { beginRequest, cancelActive } = useAbortableSeqTracker()
+  const { invalidatePendingRequests, beginAbortableRequest, cancelActive } =
+    useAbortableRequestTracker()
 
   const evaluateOnce = useCallback(
     async (targetAst: FilterNode, targetForm: DryRunFormDraft) => {
-      const { controller, isLatest } = beginRequest(Boolean(requestServerExplain))
-      if (!requestServerExplain || !controller) {
+      if (!requestServerExplain) {
+        invalidatePendingRequests()
         const localTree = explainFilterAstLocal(targetAst, buildEvalInput(targetForm))
         setState({
           explainResult: localTree,
@@ -405,6 +419,7 @@ function useDryRunEvaluator(
         onExplainResult?.(localTree)
         return
       }
+      const { controller, isLatest } = beginAbortableRequest()
       setState((prev) => ({ ...prev, isRunning: true, errorInfo: null }))
       const outcome = await resolveDryRunTree(
         targetAst,
@@ -417,24 +432,24 @@ function useDryRunEvaluator(
       setState(nextState)
       onExplainResult?.(explainTree)
     },
-    [beginRequest, onExplainResult, requestServerExplain],
+    [beginAbortableRequest, invalidatePendingRequests, onExplainResult, requestServerExplain],
   )
 
   useEffect(() => {
     if (!ast) {
-      beginRequest(false)
+      invalidatePendingRequests()
       setState(INITIAL_DRY_RUN_STATE)
       onExplainResult?.(null)
       return
     }
     void evaluateOnce(ast, form)
     return cancelActive
-  }, [ast, beginRequest, cancelActive, evaluateOnce, form, onExplainResult])
+  }, [ast, cancelActive, evaluateOnce, form, invalidatePendingRequests, onExplainResult])
 
-  const runNow = (): void => {
+  const runDryRun = (): void => {
     if (ast) void evaluateOnce(ast, form)
   }
-  return { ...state, runNow }
+  return { ...state, runDryRun }
 }
 
 function DryRunVerdictCard(props: {
@@ -499,7 +514,7 @@ function DryRunVerdictCard(props: {
  */
 export function DryRunPanel(props: DryRunPanelProps): JSX.Element {
   const [form, setForm] = useState<DryRunFormDraft>(GROUP_MESSAGE_PRESET_FORM)
-  const { explainResult, sourceLabel, errorInfo, isRunning, runNow } = useDryRunEvaluator(
+  const { explainResult, sourceLabel, errorInfo, isRunning, runDryRun } = useDryRunEvaluator(
     props.ast,
     form,
     props.onExplainResult,
@@ -520,7 +535,7 @@ export function DryRunPanel(props: DryRunPanelProps): JSX.Element {
           size="xs"
           icon={Play}
           disabled={!props.ast}
-          onClick={runNow}
+          onClick={runDryRun}
         >
           运行测试
         </StudioButton>

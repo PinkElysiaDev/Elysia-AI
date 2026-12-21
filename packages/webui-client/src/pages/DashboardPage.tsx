@@ -4,10 +4,19 @@ import type {
   ControlPlaneServiceStatus,
 } from '@elysia-ai/webui/contracts'
 import { useQuery } from '@tanstack/react-query'
-import { AlertTriangle, ArrowRight, Cpu, Database, RefreshCw, Sparkles, Wrench } from 'lucide-react'
+import { AlertTriangle, ArrowRight, RefreshCw, Sparkles, Wrench } from 'lucide-react'
 import type { JSX } from 'react'
-import { LunarDiamondDot, type LunarTone, StudioButton } from '../components/ui/index.ts'
-import { ENTRY_STATUS_META, STUDIO_TONE_CLASSES } from '../lib/display-labels.ts'
+import {
+  LunarDiamondDot,
+  type LunarTone,
+  StudioBadge,
+  type StudioBadgeTone,
+  StudioButton,
+  StudioPageContainer,
+  StudioPageHeader,
+  StudioSectionCard,
+} from '../components/ui/index.ts'
+import { ENTRY_STATUS_META } from '../lib/display-labels.ts'
 import { type StudioRoute, StudioRouteKind } from '../lib/router.ts'
 import { type ControlPlaneRpcClient, STUDIO_QUERY_KEYS } from '../lib/rpc-client.ts'
 import { useStudioStore } from '../lib/store.ts'
@@ -16,28 +25,39 @@ import { SlotHost, SlotKind, SlotScope } from '../slots/index.ts'
 const MS_PER_SECOND = 1000
 const SECONDS_PER_MINUTE = 60
 const DASHBOARD_PLUGINS_LIMIT = 100
+const HEALTH_DOT_SIZE_PX = 7
+const PLUGIN_STATUS_DOT_SIZE_PX = 5
 const DATABASE_PLUGIN_PACKAGE = '@elysia-ai/plugin-database'
 const DASHBOARD_WIDGETS_SLOT = 'dashboard.widgets'
 const LLM_HUB_TAB = 'llm'
 const ROOT_SLOT_CONTEXT = { scope: SlotScope.ROOT } as const
 
+interface HealthDisplayMeta {
+  readonly label: string
+  readonly tone: LunarTone
+  readonly badgeTone: StudioBadgeTone
+}
+
+const CONNECTING_HEALTH_META: HealthDisplayMeta = {
+  label: '连接中',
+  tone: 'idle',
+  badgeTone: 'neutral',
+}
+
 const HEALTH_STATUS_META: Readonly<
-  Record<ControlPlaneHealthSnapshot['status'], { readonly label: string; readonly tone: LunarTone }>
+  Record<ControlPlaneHealthSnapshot['status'], HealthDisplayMeta>
 > = {
-  ok: { label: '运行正常', tone: 'ok' },
-  degraded: { label: '部分降级', tone: 'warn' },
-  shutting_down: { label: '正在关闭', tone: 'danger' },
+  ok: { label: '运行正常', tone: 'ok', badgeTone: 'ok' },
+  degraded: { label: '部分降级', tone: 'warn', badgeTone: 'warn' },
+  shutting_down: { label: '正在关闭', tone: 'danger', badgeTone: 'danger' },
 }
 
 const SERVICE_STATUS_META: Readonly<
-  Record<
-    ControlPlaneServiceStatus,
-    { readonly label: string; readonly tone: LunarTone; readonly badgeClass: string }
-  >
+  Record<ControlPlaneServiceStatus, { readonly label: string; readonly tone: StudioBadgeTone }>
 > = {
-  active: { label: '正常', tone: 'ok', badgeClass: STUDIO_TONE_CLASSES.ok },
-  loading: { label: '启动中', tone: 'accent', badgeClass: STUDIO_TONE_CLASSES.info },
-  unavailable: { label: '不可用', tone: 'danger', badgeClass: STUDIO_TONE_CLASSES.danger },
+  active: { label: '正常', tone: 'ok' },
+  loading: { label: '启动中', tone: 'accent' },
+  unavailable: { label: '不可用', tone: 'danger' },
 }
 
 const SERVICE_NAME_LABELS: Readonly<Record<string, string>> = {
@@ -75,7 +95,7 @@ function LlmOnboardingBanner(props: { readonly onConfigureLlm: () => void }): JS
   return (
     <div
       data-testid="llm-onboarding-banner"
-      className="px-6 py-3 flex flex-wrap items-center justify-between gap-3 bg-[var(--studio-accent-soft)] text-[var(--studio-accent-ink)] text-xs"
+      className="px-5 py-3.5 rounded-[var(--studio-radius-md)] border border-[var(--studio-accent-border)] flex flex-wrap items-center justify-between gap-3 bg-[var(--studio-accent-soft)] text-[var(--studio-accent-ink)] text-xs"
     >
       <span className="flex items-center gap-2">
         <Sparkles className="w-4 h-4 shrink-0 text-[var(--studio-accent)]" />
@@ -94,7 +114,7 @@ function DbOfflineBanner(props: { readonly onOpenConfig: () => void }): JSX.Elem
     <div
       role="alert"
       data-testid="db-degraded-banner"
-      className="px-6 py-3 flex items-center justify-between gap-3 bg-[var(--studio-danger-soft)] text-[var(--studio-danger)] text-xs"
+      className="px-5 py-3.5 rounded-[var(--studio-radius-md)] border border-[var(--studio-danger-border)] flex flex-wrap items-center justify-between gap-3 bg-[var(--studio-danger-soft)] text-[var(--studio-danger)] text-xs"
     >
       <span className="flex items-center gap-2">
         <AlertTriangle className="w-4 h-4 shrink-0" />
@@ -114,16 +134,14 @@ function HealthMetricsGrid(props: {
   readonly volatileChannelCount: number
 }): JSX.Element {
   const { health } = props
-  const healthMeta = health
-    ? HEALTH_STATUS_META[health.status]
-    : { label: '连接中', tone: 'idle' as const }
+  const healthMeta = health ? HEALTH_STATUS_META[health.status] : CONNECTING_HEALTH_META
 
   return (
-    <section className="px-6 py-4 grid grid-cols-2 lg:grid-cols-4 gap-4">
+    <StudioSectionCard bodyClassName="px-5 py-4 grid grid-cols-2 lg:grid-cols-4 gap-5">
       <div className="space-y-1">
         <div className="text-[11px] text-[var(--studio-ink-muted)]">控制面状态</div>
         <div className="flex items-center gap-2 text-base font-semibold">
-          <LunarDiamondDot tone={healthMeta.tone} sizePx={7} />
+          <LunarDiamondDot tone={healthMeta.tone} sizePx={HEALTH_DOT_SIZE_PX} />
           <span>{healthMeta.label}</span>
         </div>
         <div className="text-[11px] text-[var(--studio-ink-muted)] studio-mono">
@@ -153,43 +171,30 @@ function HealthMetricsGrid(props: {
             : '多端状态同步正常'}
         </div>
       </div>
-    </section>
+    </StudioSectionCard>
   )
 }
 
 function ServicesMatrixSection(props: {
   readonly services: Readonly<Record<string, ControlPlaneServiceStatus>>
-  readonly onRefresh: () => void
 }): JSX.Element {
   return (
-    <section className="px-6 py-4 space-y-2.5">
-      <div className="flex items-center justify-between">
-        <h2 className="studio-overline flex items-center gap-1.5">
-          <Database className="w-3.5 h-3.5" />
-          系统服务状态
-        </h2>
-        <StudioButton variant="secondary" size="xs" icon={RefreshCw} onClick={props.onRefresh}>
-          刷新诊断
-        </StudioButton>
-      </div>
+    <StudioSectionCard title="系统服务状态" bodyClassName="px-5 py-4">
       <div className="flex flex-wrap gap-2">
         {Object.entries(props.services).map(([serviceKey, status]) => {
           const meta = SERVICE_STATUS_META[status]
           const serviceName = SERVICE_NAME_LABELS[serviceKey] ?? serviceKey
           return (
-            <span
-              key={serviceKey}
-              title={serviceKey}
-              className={`inline-flex items-center gap-1.5 px-2.5 py-1 text-xs rounded-[var(--studio-radius-xs)] border ${meta.badgeClass}`}
-            >
-              <LunarDiamondDot tone={meta.tone} sizePx={5} />
-              <span>{serviceName}</span>
-              <span className="opacity-80">· {meta.label}</span>
+            <span key={serviceKey} title={serviceKey} className="inline-flex">
+              <StudioBadge tone={meta.tone} hasDot className="h-6 px-2.5 text-xs">
+                <span>{serviceName}</span>
+                <span className="opacity-80">· {meta.label}</span>
+              </StudioBadge>
             </span>
           )
         })}
       </div>
-    </section>
+    </StudioSectionCard>
   )
 }
 
@@ -216,7 +221,7 @@ function PluginDiagnosticsTable(props: {
             type="button"
             data-testid={`dashboard-plugin-row-${entry.id}`}
             onClick={() => props.onRowClick(entry)}
-            className="w-full px-6 py-2.5 flex items-center justify-between gap-4 text-left hover:bg-[var(--studio-surface-hover)] cursor-pointer"
+            className="w-full px-5 py-3 flex items-center justify-between gap-4 text-left hover:bg-[var(--studio-surface-hover)] cursor-pointer"
           >
             <div className="min-w-0">
               <div className="flex items-center gap-2 text-xs font-medium">
@@ -236,7 +241,7 @@ function PluginDiagnosticsTable(props: {
               <span
                 className={`inline-flex items-center gap-1.5 font-medium ${statusMeta.textClass}`}
               >
-                <LunarDiamondDot tone={statusMeta.tone} sizePx={5} />
+                <LunarDiamondDot tone={statusMeta.tone} sizePx={PLUGIN_STATUS_DOT_SIZE_PX} />
                 {statusMeta.label}
               </span>
               {isFailedWorkbenchAction && (
@@ -333,8 +338,32 @@ export function DashboardPage(props: DashboardPageProps): JSX.Element {
     openInspector(buildEntryInspectorRecord(entry))
   }
 
+  const healthMeta = health ? HEALTH_STATUS_META[health.status] : CONNECTING_HEALTH_META
+
   return (
-    <div className="divide-y divide-[var(--studio-hairline)]">
+    <StudioPageContainer hasWatermark>
+      <StudioPageHeader
+        title="系统概览"
+        subtitle="实时监测控制面健康状况、核心服务就绪度与插件运行明细。"
+        badge={
+          <StudioBadge tone={healthMeta.badgeTone} hasDot isBreathing={health?.status === 'ok'}>
+            {healthMeta.label}
+          </StudioBadge>
+        }
+        actions={
+          <StudioButton
+            variant="secondary"
+            size="sm"
+            icon={RefreshCw}
+            onClick={() => {
+              void healthQuery.refetch()
+              void pluginsQuery.refetch()
+            }}
+          >
+            刷新诊断
+          </StudioButton>
+        }
+      />
       {health?.services.db === 'unavailable' && (
         <DbOfflineBanner onOpenConfig={handleOpenDatabaseConfig} />
       )}
@@ -345,31 +374,19 @@ export function DashboardPage(props: DashboardPageProps): JSX.Element {
         pendingApprovalCount={pendingApprovalCount}
         volatileChannelCount={volatileCount}
       />
-      <ServicesMatrixSection
-        services={health?.services ?? {}}
-        onRefresh={() => {
-          void healthQuery.refetch()
-          void pluginsQuery.refetch()
-        }}
-      />
-      <section className="py-2">
-        <div className="px-6 py-2 flex items-center gap-1.5 studio-overline">
-          <Cpu className="w-3.5 h-3.5" />
-          插件运行明细
-        </div>
+      <ServicesMatrixSection services={health?.services ?? {}} />
+      <StudioSectionCard title="插件运行明细">
         <PluginDiagnosticsTable
           entries={pluginsQuery.data?.items ?? []}
           canOpenWorkbench={Boolean(props.onOpenPluginWorkbench)}
           onRowClick={handlePluginRowClick}
         />
-      </section>
-      <section className="px-6 py-4">
-        <SlotHost
-          targetSlot={DASHBOARD_WIDGETS_SLOT}
-          kind={SlotKind.LIST}
-          context={ROOT_SLOT_CONTEXT}
-        />
-      </section>
-    </div>
+      </StudioSectionCard>
+      <SlotHost
+        targetSlot={DASHBOARD_WIDGETS_SLOT}
+        kind={SlotKind.LIST}
+        context={ROOT_SLOT_CONTEXT}
+      />
+    </StudioPageContainer>
   )
 }

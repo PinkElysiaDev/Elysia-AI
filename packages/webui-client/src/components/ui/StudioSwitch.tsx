@@ -40,6 +40,7 @@ export interface StudioSwitchProps {
   readonly disabled?: boolean
   readonly size?: StudioSwitchSize
   readonly ariaLabel?: string
+  readonly title?: string
   readonly id?: string
   readonly testId?: string
   readonly className?: string
@@ -62,6 +63,7 @@ export function StudioSwitch(props: StudioSwitchProps): JSX.Element {
       role="switch"
       aria-checked={props.isChecked}
       aria-label={props.ariaLabel}
+      title={props.title}
       data-testid={props.testId}
       data-state={props.isChecked ? 'checked' : 'unchecked'}
       disabled={props.disabled}
