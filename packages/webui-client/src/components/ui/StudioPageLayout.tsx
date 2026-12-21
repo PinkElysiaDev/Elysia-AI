@@ -1,15 +1,13 @@
 import type { JSX, ReactNode } from 'react'
-import {
-  CelestialFiligreeDivider,
-  CelestialStarIcon,
-  SeraphimWatermark,
-} from './ColumbinaMotifs.tsx'
+import { CelestialFiligreeDivider, CelestialStarIcon } from './ColumbinaMotifs.tsx'
 import { joinClassNames } from './ui-helpers.ts'
 
 /** Shared centered container width uniting every workspace page into one calm rhythm. */
 export const STUDIO_PAGE_MAX_WIDTH_CLASS = 'max-w-[1240px] w-full mx-auto px-6 sm:px-8'
 
 const SECTION_HEADER_STAR_SIZE_PX = 11
+const PAGE_CONTAINER_SPACING_CLASS = 'relative py-6 space-y-6'
+const ACTIONS_SLOT_CLASS = 'flex flex-wrap items-center gap-2 shrink-0'
 const SECTION_DIVIDER_CLASS = 'divide-y divide-[var(--studio-hairline)]'
 const SETTING_LABEL_CLASS = 'text-[13px] font-medium leading-snug text-[var(--studio-ink-primary)]'
 const SETTING_DESCRIPTION_CLASS = 'text-xs leading-relaxed text-[var(--studio-ink-muted)]'
@@ -17,7 +15,7 @@ const SETTING_DESCRIPTION_CLASS = 'text-xs leading-relaxed text-[var(--studio-in
 /** Props accepted by {@link StudioPageContainer}. */
 export interface StudioPageContainerProps {
   readonly children: ReactNode
-  /** Places Columbina's subtle stained-glass watermark in the upper-right backdrop. */
+  /** Reserved for backwards compatibility; background watermarks are intentionally suppressed. */
   readonly hasWatermark?: boolean
   readonly className?: string
   readonly testId?: string
@@ -28,26 +26,17 @@ export interface StudioPageContainerProps {
  * and vertical rhythm across every Studio page.
  */
 export function StudioPageContainer(props: StudioPageContainerProps): JSX.Element {
-  const { hasWatermark = false, className, testId, children } = props
+  const { className, testId, children } = props
   return (
     <div
       data-testid={testId}
       className={joinClassNames(
-        'relative',
         STUDIO_PAGE_MAX_WIDTH_CLASS,
-        'py-6 space-y-6',
+        PAGE_CONTAINER_SPACING_CLASS,
         className,
       )}
     >
-      {hasWatermark && (
-        <div
-          aria-hidden
-          className="pointer-events-none absolute inset-x-0 top-0 h-[260px] overflow-hidden"
-        >
-          <SeraphimWatermark variant="header" />
-        </div>
-      )}
-      <div className="relative space-y-6">{children}</div>
+      {children}
     </div>
   )
 }
@@ -70,7 +59,7 @@ export interface StudioPageHeaderProps {
  * badge, concise subtitle, actions slot, and tapering filigree hairline rule.
  */
 export function StudioPageHeader(props: StudioPageHeaderProps): JSX.Element {
-  const { title, subtitle, badge, actions, hasDivider = true, className } = props
+  const { title, subtitle, badge, actions, hasDivider = false, className } = props
   return (
     <header className={joinClassNames('space-y-4', className)}>
       <div className="flex flex-col gap-3 sm:flex-row sm:items-end sm:justify-between">
@@ -85,9 +74,7 @@ export function StudioPageHeader(props: StudioPageHeaderProps): JSX.Element {
             </p>
           )}
         </div>
-        {actions !== undefined && (
-          <div className="flex flex-wrap items-center gap-2 shrink-0">{actions}</div>
-        )}
+        {actions !== undefined && <div className={ACTIONS_SLOT_CLASS}>{actions}</div>}
       </div>
       {hasDivider && <CelestialFiligreeDivider hasStar={false} />}
     </header>
@@ -118,7 +105,7 @@ export function StudioSectionCard(props: StudioSectionCardProps): JSX.Element {
     title,
     subtitle,
     actions,
-    hasStar = true,
+    hasStar = false,
     isDivided = false,
     children,
     className,
@@ -144,9 +131,7 @@ export function StudioSectionCard(props: StudioSectionCardProps): JSX.Element {
             )}
             {subtitle !== undefined && <p className={SETTING_DESCRIPTION_CLASS}>{subtitle}</p>}
           </div>
-          {actions !== undefined && (
-            <div className="flex flex-wrap items-center gap-2 shrink-0">{actions}</div>
-          )}
+          {actions !== undefined && <div className={ACTIONS_SLOT_CLASS}>{actions}</div>}
         </div>
       )}
       <div className={bodyClass || undefined}>{children}</div>

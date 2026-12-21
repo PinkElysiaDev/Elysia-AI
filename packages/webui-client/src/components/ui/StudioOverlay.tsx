@@ -1,6 +1,6 @@
 import * as Dialog from '@radix-ui/react-dialog'
 import { X } from 'lucide-react'
-import { AnimatePresence, motion } from 'motion/react'
+import { motion } from 'motion/react'
 import type { JSX, ReactNode } from 'react'
 import {
   MODAL_BACKDROP_VARIANTS,
@@ -12,6 +12,13 @@ import { joinClassNames, type StudioIconComponent } from './ui-helpers.ts'
 
 const DEFAULT_SLIDE_OVER_WIDTH_PX = 480
 const CLOSE_LABEL = '关闭'
+const MODAL_OVERLAY_CLASS =
+  'fixed inset-0 z-50 flex items-start justify-center overflow-y-auto px-4 pt-[10vh] pb-8 bg-[var(--studio-backdrop)] backdrop-blur-[2px]'
+const MODAL_CONTENT_BASE_CLASS =
+  'studio-glass-elevated w-full rounded-[var(--studio-radius-lg)] border border-[var(--studio-hairline)] text-[var(--studio-ink-primary)]'
+const SLIDE_OVER_BACKDROP_CLASS = 'fixed inset-0 z-50 bg-[var(--studio-backdrop)]'
+const SLIDE_OVER_PANEL_CLASS =
+  'studio-glass-elevated fixed right-0 top-0 bottom-0 z-50 flex flex-col studio-hairline-l text-[var(--studio-ink-primary)]'
 
 const MODAL_SIZE_CLASS = {
   sm: 'max-w-md',
@@ -103,7 +110,7 @@ function handleOpenChange(isNextOpen: boolean, isDismissible: boolean, onClose: 
 }
 
 /**
- * Centered Plane-4 glass modal that rises out of a soft blur and dissolves on exit.
+ * Centered Plane-4 glass modal that rises out of a soft blur on arrival.
  * Built on Radix Dialog for focus trapping, Escape handling and screen-reader semantics.
  */
 export function StudioModal(props: StudioModalProps): JSX.Element {
@@ -113,45 +120,39 @@ export function StudioModal(props: StudioModalProps): JSX.Element {
       open={props.isOpen}
       onOpenChange={(isNextOpen) => handleOpenChange(isNextOpen, isDismissible, props.onClose)}
     >
-      <AnimatePresence>
-        {props.isOpen && (
-          <Dialog.Portal forceMount>
-            <Dialog.Overlay asChild forceMount>
+      <Dialog.Portal>
+        <Dialog.Overlay asChild>
+          <motion.div
+            variants={MODAL_BACKDROP_VARIANTS}
+            initial="hidden"
+            animate="visible"
+            className={MODAL_OVERLAY_CLASS}
+          >
+            <Dialog.Content asChild {...buildDescribedByProps(props.description)}>
               <motion.div
-                variants={MODAL_BACKDROP_VARIANTS}
+                data-testid={props.testId}
+                variants={MODAL_PANEL_VARIANTS}
                 initial="hidden"
                 animate="visible"
-                exit="hidden"
-                className="fixed inset-0 z-50 flex items-start justify-center overflow-y-auto px-4 pt-[10vh] pb-8 bg-[var(--studio-backdrop)] backdrop-blur-[2px]"
+                className={joinClassNames(
+                  MODAL_CONTENT_BASE_CLASS,
+                  MODAL_SIZE_CLASS[props.size ?? 'md'],
+                )}
               >
-                <Dialog.Content asChild forceMount {...buildDescribedByProps(props.description)}>
-                  <motion.div
-                    data-testid={props.testId}
-                    variants={MODAL_PANEL_VARIANTS}
-                    initial="hidden"
-                    animate="visible"
-                    exit="exit"
-                    className={joinClassNames(
-                      'studio-glass-elevated studio-filament-top w-full rounded-[var(--studio-radius-lg)] border border-[var(--studio-hairline)] text-[var(--studio-ink-primary)]',
-                      MODAL_SIZE_CLASS[props.size ?? 'md'],
-                    )}
-                  >
-                    <OverlayHeader
-                      title={props.title}
-                      description={props.description}
-                      icon={props.icon}
-                      onClose={props.onClose}
-                      isDismissible={isDismissible}
-                    />
-                    <div className="max-h-[68vh] overflow-y-auto px-5 pb-4">{props.children}</div>
-                    <OverlayFooter>{props.footer}</OverlayFooter>
-                  </motion.div>
-                </Dialog.Content>
+                <OverlayHeader
+                  title={props.title}
+                  description={props.description}
+                  icon={props.icon}
+                  onClose={props.onClose}
+                  isDismissible={isDismissible}
+                />
+                <div className="max-h-[68vh] overflow-y-auto px-5 pb-4">{props.children}</div>
+                <OverlayFooter>{props.footer}</OverlayFooter>
               </motion.div>
-            </Dialog.Overlay>
-          </Dialog.Portal>
-        )}
-      </AnimatePresence>
+            </Dialog.Content>
+          </motion.div>
+        </Dialog.Overlay>
+      </Dialog.Portal>
     </Dialog.Root>
   )
 }
@@ -168,42 +169,36 @@ export function StudioSlideOver(props: StudioSlideOverProps): JSX.Element {
       open={props.isOpen}
       onOpenChange={(isNextOpen) => handleOpenChange(isNextOpen, isDismissible, props.onClose)}
     >
-      <AnimatePresence>
-        {props.isOpen && (
-          <Dialog.Portal forceMount>
-            <Dialog.Overlay asChild forceMount>
-              <motion.div
-                variants={MODAL_BACKDROP_VARIANTS}
-                initial="hidden"
-                animate="visible"
-                exit="hidden"
-                className="fixed inset-0 z-50 bg-[var(--studio-backdrop)]"
-              />
-            </Dialog.Overlay>
-            <Dialog.Content asChild forceMount {...buildDescribedByProps(props.description)}>
-              <motion.aside
-                data-testid={props.testId}
-                variants={SLIDE_OVER_VARIANTS}
-                initial="hidden"
-                animate="visible"
-                exit="hidden"
-                style={{ width: `min(${String(widthPx)}px, 100vw)` }}
-                className="studio-glass-elevated fixed right-0 top-0 bottom-0 z-50 flex flex-col studio-hairline-l text-[var(--studio-ink-primary)]"
-              >
-                <OverlayHeader
-                  title={props.title}
-                  description={props.description}
-                  icon={props.icon}
-                  onClose={props.onClose}
-                  isDismissible={isDismissible}
-                />
-                <div className="flex-1 overflow-y-auto px-5 pb-5">{props.children}</div>
-                <OverlayFooter>{props.footer}</OverlayFooter>
-              </motion.aside>
-            </Dialog.Content>
-          </Dialog.Portal>
-        )}
-      </AnimatePresence>
+      <Dialog.Portal>
+        <Dialog.Overlay asChild>
+          <motion.div
+            variants={MODAL_BACKDROP_VARIANTS}
+            initial="hidden"
+            animate="visible"
+            className={SLIDE_OVER_BACKDROP_CLASS}
+          />
+        </Dialog.Overlay>
+        <Dialog.Content asChild {...buildDescribedByProps(props.description)}>
+          <motion.aside
+            data-testid={props.testId}
+            variants={SLIDE_OVER_VARIANTS}
+            initial="hidden"
+            animate="visible"
+            style={{ width: `min(${String(widthPx)}px, 100vw)` }}
+            className={SLIDE_OVER_PANEL_CLASS}
+          >
+            <OverlayHeader
+              title={props.title}
+              description={props.description}
+              icon={props.icon}
+              onClose={props.onClose}
+              isDismissible={isDismissible}
+            />
+            <div className="flex-1 overflow-y-auto px-5 pb-5">{props.children}</div>
+            <OverlayFooter>{props.footer}</OverlayFooter>
+          </motion.aside>
+        </Dialog.Content>
+      </Dialog.Portal>
     </Dialog.Root>
   )
 }

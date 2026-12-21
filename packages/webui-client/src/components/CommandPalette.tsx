@@ -18,6 +18,25 @@ const KEY_NEXT = 'ArrowDown'
 const KEY_PREVIOUS = 'ArrowUp'
 const KEY_CONFIRM = 'Enter'
 
+const SEARCH_INPUT_ARIA_LABEL = '搜索命令'
+const SEARCH_INPUT_PLACEHOLDER = '输入命令、页面名称或快捷操作...'
+const EMPTY_RESULTS_LABEL = '未找到匹配命令'
+const PALETTE_DIALOG_TITLE = '全局命令面板'
+const PALETTE_DIALOG_DESCRIPTION = '搜索并快速跳转工作台视图或执行操作'
+
+const SEARCH_INPUT_CLASS =
+  'w-full bg-transparent text-sm outline-none shadow-none focus:outline-none focus:shadow-none focus-visible:outline-none focus-visible:shadow-none text-[var(--studio-ink-primary)] placeholder:text-[var(--studio-ink-faint)]'
+const PALETTE_ITEM_BASE_CLASS =
+  'studio-press w-full h-8 flex items-center justify-between px-2.5 rounded-[var(--studio-radius-sm)] text-left text-xs cursor-pointer'
+const PALETTE_ITEM_SELECTED_CLASS =
+  'bg-[var(--studio-accent-soft)] text-[var(--studio-accent-ink)] font-medium'
+const PALETTE_ITEM_IDLE_CLASS =
+  'text-[var(--studio-ink-primary)] hover:bg-[var(--studio-surface-hover)]'
+const PALETTE_OVERLAY_CLASS =
+  'fixed inset-0 z-50 flex items-start justify-center px-4 pt-[14vh] pb-8 bg-[var(--studio-backdrop)] backdrop-blur-[2px]'
+const PALETTE_PANEL_CLASS =
+  'studio-glass-elevated w-[min(560px,92vw)] rounded-[var(--studio-radius-lg)] border border-[var(--studio-hairline)] text-[var(--studio-ink-primary)] overflow-hidden'
+
 /** Single actionable item displayed in {@link CommandPalette}. */
 export interface CommandPaletteAction {
   /** Unique command identifier. */
@@ -67,8 +86,8 @@ function groupActionsBySection(actions: readonly CommandPaletteAction[]): {
 } {
   const sectionBuckets = new Map<string, CommandPaletteAction[]>()
   for (const action of actions) {
-    const existing = sectionBuckets.get(action.section)
-    if (existing) existing.push(action)
+    const existingBucket = sectionBuckets.get(action.section)
+    if (existingBucket) existingBucket.push(action)
     else sectionBuckets.set(action.section, [action])
   }
 
@@ -101,7 +120,7 @@ function useCommandPaletteShortcut(isOpen: boolean, onOpenChange: (isOpen: boole
 function CommandSearchBar(props: {
   readonly inputRef: RefObject<HTMLInputElement | null>
   readonly query: string
-  readonly onChangeQuery: (value: string) => void
+  readonly onChangeQuery: (nextQuery: string) => void
   readonly onKeyDown: (event: KeyboardEvent<HTMLInputElement>) => void
 }): JSX.Element {
   return (
@@ -110,12 +129,12 @@ function CommandSearchBar(props: {
       <input
         ref={props.inputRef}
         type="text"
-        aria-label="搜索命令"
+        aria-label={SEARCH_INPUT_ARIA_LABEL}
         value={props.query}
         onChange={(event) => props.onChangeQuery(event.target.value)}
         onKeyDown={props.onKeyDown}
-        placeholder="输入命令、页面名称或快捷操作..."
-        className="w-full bg-transparent text-sm outline-none text-[var(--studio-ink-primary)] placeholder:text-[var(--studio-ink-faint)]"
+        placeholder={SEARCH_INPUT_PLACEHOLDER}
+        className={SEARCH_INPUT_CLASS}
       />
       <kbd className="inline-flex items-center gap-0.5 px-1.5 py-0.5 text-[10px] studio-mono rounded-[var(--studio-radius-xs)] border border-[var(--studio-hairline)] text-[var(--studio-ink-muted)]">
         <Command className="w-2.5 h-2.5" />K
@@ -132,7 +151,7 @@ function CommandResultList(props: {
   if (props.groups.length === 0) {
     return (
       <div className="px-4 py-8 text-center text-xs text-[var(--studio-ink-muted)]">
-        未找到匹配命令
+        {EMPTY_RESULTS_LABEL}
       </div>
     )
   }
@@ -152,10 +171,8 @@ function CommandResultList(props: {
                   key={action.id}
                   type="button"
                   onClick={() => props.onExecute(action)}
-                  className={`studio-press w-full h-8 flex items-center justify-between px-2.5 rounded-[var(--studio-radius-sm)] text-left text-xs cursor-pointer ${
-                    isSelected
-                      ? 'bg-[var(--studio-accent-soft)] text-[var(--studio-accent-ink)] font-medium'
-                      : 'text-[var(--studio-ink-primary)] hover:bg-[var(--studio-surface-hover)]'
+                  className={`${PALETTE_ITEM_BASE_CLASS} ${
+                    isSelected ? PALETTE_ITEM_SELECTED_CLASS : PALETTE_ITEM_IDLE_CLASS
                   }`}
                 >
                   <span className="truncate">{action.label}</span>
@@ -229,14 +246,18 @@ function usePaletteState(
     action.onSelect()
   }
 
+  const handleQueryChange = (nextQuery: string): void => {
+    setQuery(nextQuery)
+    setActiveIndex(0)
+  }
+
   return {
     query,
-    setQuery,
     activeIndex,
-    setActiveIndex,
     searchInputRef,
     groups,
     executeAction,
+    handleQueryChange,
     handleInputKeyDown: (event: KeyboardEvent<HTMLInputElement>) =>
       dispatchPaletteKeyDown(event, activeIndex, orderedActions, setActiveIndex, executeAction),
   }
@@ -261,12 +282,12 @@ export function CommandPalette(props: CommandPaletteProps): JSX.Element {
                 initial="hidden"
                 animate="visible"
                 exit="hidden"
-                className="fixed inset-0 z-50 flex items-start justify-center px-4 pt-[14vh] pb-8 bg-[var(--studio-backdrop)] backdrop-blur-[2px]"
+                className={PALETTE_OVERLAY_CLASS}
               >
                 <Dialog.Content
                   asChild
                   forceMount
-                  aria-label="全局命令面板"
+                  aria-label={PALETTE_DIALOG_TITLE}
                   onOpenAutoFocus={(event) => {
                     event.preventDefault()
                     palette.searchInputRef.current?.focus()
@@ -277,19 +298,16 @@ export function CommandPalette(props: CommandPaletteProps): JSX.Element {
                     initial="hidden"
                     animate="visible"
                     exit="exit"
-                    className="studio-glass-elevated studio-filament-top w-[min(560px,92vw)] rounded-[var(--studio-radius-lg)] border border-[var(--studio-hairline)] text-[var(--studio-ink-primary)] overflow-hidden"
+                    className={PALETTE_PANEL_CLASS}
                   >
-                    <Dialog.Title className="sr-only">全局命令面板</Dialog.Title>
+                    <Dialog.Title className="sr-only">{PALETTE_DIALOG_TITLE}</Dialog.Title>
                     <Dialog.Description className="sr-only">
-                      搜索并快速跳转工作台视图或执行操作
+                      {PALETTE_DIALOG_DESCRIPTION}
                     </Dialog.Description>
                     <CommandSearchBar
                       inputRef={palette.searchInputRef}
                       query={palette.query}
-                      onChangeQuery={(value) => {
-                        palette.setQuery(value)
-                        palette.setActiveIndex(0)
-                      }}
+                      onChangeQuery={palette.handleQueryChange}
                       onKeyDown={palette.handleInputKeyDown}
                     />
                     <CommandResultList

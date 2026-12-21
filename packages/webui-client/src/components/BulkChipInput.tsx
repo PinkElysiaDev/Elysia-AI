@@ -1,6 +1,17 @@
 import { X } from 'lucide-react'
 import { type ClipboardEvent, type JSX, type KeyboardEvent, useMemo, useState } from 'react'
 import { parseBulkChipTokens } from '../lib/filter-model.ts'
+import { joinClassNames } from './ui/ui-helpers.ts'
+
+const CLIPBOARD_TEXT_MIME = 'text'
+const KEY_COMMIT_TOKEN = 'Enter'
+const CHIP_PILL_CLASS =
+  'inline-flex items-center gap-1 px-2 py-0.5 text-xs studio-mono rounded-[var(--studio-radius-xs)] bg-[var(--studio-accent-soft)] text-[var(--studio-accent-ink)]'
+const CHIP_CONTAINER_CLASS =
+  'flex flex-wrap items-center gap-1.5 p-1.5 border border-[var(--studio-hairline-strong)] rounded-[var(--studio-radius-sm)] bg-[var(--studio-canvas)] transition-colors focus-within:border-[var(--studio-ink-muted)]'
+const DRAFT_INPUT_BASE_CLASS =
+  'flex-1 min-w-[140px] bg-transparent text-xs outline-none shadow-none focus:outline-none focus:shadow-none focus-visible:outline-none focus-visible:shadow-none px-1 py-0.5 text-[var(--studio-ink-primary)] placeholder:text-[var(--studio-ink-faint)]'
+const DRAFT_INPUT_MONO_CLASS = 'studio-mono'
 
 /** Props accepted by {@link BulkChipInput}. */
 export interface BulkChipInputProps {
@@ -35,10 +46,7 @@ function ChipPill(props: {
   readonly onRemove: () => void
 }): JSX.Element {
   return (
-    <span
-      data-chip-value={props.token}
-      className="inline-flex items-center gap-1 px-2 py-0.5 text-xs studio-mono rounded-[var(--studio-radius-xs)] bg-[var(--studio-accent-soft)] text-[var(--studio-accent-ink)]"
-    >
+    <span data-chip-value={props.token} className={CHIP_PILL_CLASS}>
       {props.token}
       {!props.isReadOnly && (
         <button
@@ -62,42 +70,51 @@ export function BulkChipInput(props: BulkChipInputProps): JSX.Element {
   const [draftToken, setDraftToken] = useState('')
   const [duplicateNotice, setDuplicateNotice] = useState<string | null>(null)
   const stringValues = useMemo(() => props.values.map(String), [props.values])
+  const hasDraftToken = draftToken.trim().length > 0
 
   const commitRawText = (rawText: string): void => {
-    const parsed = parseBulkChipTokens(rawText, stringValues)
+    const parsedTokens = parseBulkChipTokens(rawText, stringValues)
     setDuplicateNotice(
-      parsed.duplicates.length > 0 ? props.formatDuplicateHint(parsed.duplicates.length) : null,
+      parsedTokens.duplicates.length > 0
+        ? props.formatDuplicateHint(parsedTokens.duplicates.length)
+        : null,
     )
-    if (parsed.added.length > 0) props.onChange(parsed.nextValues)
+    if (parsedTokens.added.length > 0) props.onChange(parsedTokens.nextValues)
     setDraftToken('')
   }
 
   const handlePaste = (event: ClipboardEvent<HTMLInputElement>): void => {
-    const pasted = event.clipboardData.getData('text')
-    if (!pasted) return
+    const pastedText = event.clipboardData.getData(CLIPBOARD_TEXT_MIME)
+    if (!pastedText) return
     event.preventDefault()
-    commitRawText(pasted)
+    commitRawText(pastedText)
   }
 
   const handleKeyDown = (event: KeyboardEvent<HTMLInputElement>): void => {
-    if (event.key !== 'Enter' || draftToken.trim().length === 0) return
+    if (event.key !== KEY_COMMIT_TOKEN || !hasDraftToken) return
     event.preventDefault()
     commitRawText(draftToken)
+  }
+
+  const handleBlur = (): void => {
+    if (hasDraftToken) commitRawText(draftToken)
   }
 
   const inputPlaceholder =
     stringValues.length === 0 ? props.emptyPlaceholder : props.filledPlaceholder
 
   return (
-    <div className={props.className ? `space-y-1.5 ${props.className}` : 'space-y-1.5'}>
-      <div className="flex flex-wrap items-center gap-1.5 p-1.5 border border-[var(--studio-hairline-strong)] rounded-[var(--studio-radius-sm)] bg-[var(--studio-canvas)]">
+    <div className={joinClassNames('space-y-1.5', props.className)}>
+      <div className={CHIP_CONTAINER_CLASS}>
         {stringValues.map((token) => (
           <ChipPill
             key={token}
             token={token}
             removeAriaLabel={`${props.removeAriaLabelPrefix}${token}`}
             isReadOnly={props.isReadOnly}
-            onRemove={() => props.onChange(stringValues.filter((item) => item !== token))}
+            onRemove={() =>
+              props.onChange(stringValues.filter((existingToken) => existingToken !== token))
+            }
           />
         ))}
         {!props.isReadOnly && (
@@ -108,13 +125,12 @@ export function BulkChipInput(props: BulkChipInputProps): JSX.Element {
             onChange={(event) => setDraftToken(event.target.value)}
             onPaste={handlePaste}
             onKeyDown={handleKeyDown}
-            onBlur={() => {
-              if (draftToken.trim().length > 0) commitRawText(draftToken)
-            }}
+            onBlur={handleBlur}
             placeholder={inputPlaceholder}
-            className={`flex-1 min-w-[140px] bg-transparent text-xs outline-none px-1 py-0.5 text-[var(--studio-ink-primary)] placeholder:text-[var(--studio-ink-faint)]${
-              props.isInputMonospace ? ' studio-mono' : ''
-            }`}
+            className={joinClassNames(
+              DRAFT_INPUT_BASE_CLASS,
+              props.isInputMonospace && DRAFT_INPUT_MONO_CLASS,
+            )}
           />
         )}
       </div>

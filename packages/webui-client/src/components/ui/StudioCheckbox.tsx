@@ -5,12 +5,17 @@ import { joinClassNames } from './ui-helpers.ts'
 
 const CHECKMARK_VIEW_BOX = '0 0 12 12'
 const CHECKMARK_SVG_PATH = 'M2.5 6.2L5 8.7L9.5 3.5'
+const CHECKMARK_STROKE_WIDTH = 1.75
+const HIDDEN_INPUT_CLASS =
+  'peer absolute inset-0 z-10 m-0 h-full w-full cursor-pointer opacity-0 disabled:cursor-not-allowed'
 const CHECKBOX_BOX_BASE_CLASS =
-  'inline-flex h-4 w-4 items-center justify-center rounded-[4px] border transition-colors peer-focus-visible:shadow-[var(--studio-focus-ring)]'
+  'inline-flex h-4 w-4 items-center justify-center rounded-[4px] border transition-colors peer-focus-visible:border-[var(--studio-ink-muted)]'
 const CHECKBOX_CHECKED_CLASS =
   'bg-[var(--studio-crest-solid)] border-[var(--studio-crest-border)] text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.2)]'
 const CHECKBOX_UNCHECKED_CLASS =
   'bg-[var(--studio-surface)] border-[var(--studio-hairline-strong)] shadow-[var(--studio-shadow-key)] hover:border-[var(--studio-accent-border)]'
+const CHECKBOX_LABEL_CLASS = 'text-[13px] font-medium leading-snug text-[var(--studio-ink-primary)]'
+const CHECKBOX_DESCRIPTION_CLASS = 'text-xs leading-relaxed text-[var(--studio-ink-muted)]'
 
 /** Props accepted by {@link StudioCheckbox}. */
 export interface StudioCheckboxProps {
@@ -57,7 +62,7 @@ export function StudioCheckbox(props: StudioCheckboxProps): JSX.Element {
           aria-label={props.ariaLabel}
           data-testid={props.testId}
           onChange={(event) => props.onCheckedChange(event.target.checked)}
-          className="peer absolute inset-0 z-10 m-0 h-full w-full cursor-pointer opacity-0 disabled:cursor-not-allowed"
+          className={HIDDEN_INPUT_CLASS}
         />
         <span
           aria-hidden
@@ -70,7 +75,7 @@ export function StudioCheckbox(props: StudioCheckboxProps): JSX.Element {
             <motion.path
               d={CHECKMARK_SVG_PATH}
               stroke="currentColor"
-              strokeWidth="1.75"
+              strokeWidth={CHECKMARK_STROKE_WIDTH}
               strokeLinecap="round"
               strokeLinejoin="round"
               initial={false}
@@ -85,15 +90,9 @@ export function StudioCheckbox(props: StudioCheckboxProps): JSX.Element {
       </span>
       {hasText && (
         <span className="min-w-0 flex flex-col gap-0.5">
-          {props.label !== undefined && (
-            <span className="text-[13px] font-medium leading-snug text-[var(--studio-ink-primary)]">
-              {props.label}
-            </span>
-          )}
+          {props.label !== undefined && <span className={CHECKBOX_LABEL_CLASS}>{props.label}</span>}
           {hasDescription && (
-            <span className="text-xs leading-relaxed text-[var(--studio-ink-muted)]">
-              {props.description}
-            </span>
+            <span className={CHECKBOX_DESCRIPTION_CLASS}>{props.description}</span>
           )}
         </span>
       )}
