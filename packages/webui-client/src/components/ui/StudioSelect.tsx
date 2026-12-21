@@ -1,6 +1,6 @@
 import { ChevronDown } from 'lucide-react'
 import type { JSX, Ref, SelectHTMLAttributes } from 'react'
-import { joinClassNames } from './ui-helpers.ts'
+import { hasExplicitWrapperSizing, joinClassNames } from './ui-helpers.ts'
 
 /** Height/padding scale of a {@link StudioSelect}. */
 export type StudioSelectSize = 'sm' | 'md'
@@ -37,7 +37,8 @@ export function StudioSelect(props: StudioSelectProps): JSX.Element {
   return (
     <div
       className={joinClassNames(
-        'relative inline-flex w-full min-w-0 items-center',
+        'relative inline-flex min-w-0 items-center',
+        !hasExplicitWrapperSizing(wrapperClassName) && 'w-full',
         wrapperClassName,
       )}
     >

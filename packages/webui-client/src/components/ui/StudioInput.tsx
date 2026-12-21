@@ -1,5 +1,5 @@
 import type { InputHTMLAttributes, JSX, ReactNode, Ref, TextareaHTMLAttributes } from 'react'
-import { joinClassNames, type StudioIconComponent } from './ui-helpers.ts'
+import { hasExplicitWrapperSizing, joinClassNames, type StudioIconComponent } from './ui-helpers.ts'
 
 const TEXTAREA_BASE_CLASS = 'studio-input !h-auto min-h-[96px] py-2.5 leading-relaxed resize-y'
 
@@ -49,7 +49,13 @@ export function StudioInput(props: StudioInputProps): JSX.Element {
   if (!hasIcon && !hasTrailing) return inputElement
 
   return (
-    <div className={joinClassNames('relative flex w-full min-w-0 items-center', wrapperClassName)}>
+    <div
+      className={joinClassNames(
+        'relative flex min-w-0 items-center',
+        !hasExplicitWrapperSizing(wrapperClassName) && 'w-full',
+        wrapperClassName,
+      )}
+    >
       {Icon !== undefined && (
         <Icon className="pointer-events-none absolute left-3 h-4 w-4 text-[var(--studio-ink-muted)]" />
       )}
