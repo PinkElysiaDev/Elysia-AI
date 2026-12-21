@@ -13,6 +13,9 @@ type CubicBezier = [number, number, number, number]
 
 const REDUCED_MOTION_QUERY = '(prefers-reduced-motion: reduce)'
 const FEATHER_SETTLE_SECONDS = 0.28
+const PAGE_TRANSITION_SECONDS = 0.22
+const PAGE_EXIT_SECONDS = 0.1
+const PAGE_TRANSITION_TRAVEL_PX = 6
 const VEIL_EXIT_SECONDS = 0.15
 const LABEL_FADE_SECONDS = 0.16
 const TAB_PANE_TRAVEL_PX = 6
@@ -86,6 +89,20 @@ export const TRANSITION_LABEL_FADE: Transition = {
 export const INSTANT_TRANSITION: Transition = { duration: 0 }
 
 const VEIL_EXIT_TRANSITION: Transition = { duration: VEIL_EXIT_SECONDS, ease: EASE_VEIL_IN }
+
+/** Route-level arrival for top-level pages and plugin workbenches. */
+export const PAGE_TRANSITION_VARIANTS: Variants = {
+  hidden: { opacity: 0, y: PAGE_TRANSITION_TRAVEL_PX },
+  visible: {
+    opacity: 1,
+    y: 0,
+    transition: { duration: PAGE_TRANSITION_SECONDS, ease: EASE_LUNAR_OUT },
+  },
+  exit: {
+    opacity: 0,
+    transition: { duration: PAGE_EXIT_SECONDS, ease: EASE_VEIL_IN },
+  },
+}
 
 /** Pane swap inside tab strips and wizard stages. */
 export const TAB_PANE_VARIANTS: Variants = {

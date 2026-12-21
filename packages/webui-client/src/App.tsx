@@ -87,7 +87,19 @@ const DEFAULT_INSPECTOR_TITLE = '详情栏'
 const DEFAULT_UNSAVED_DRAFT_LABEL = '当前表单'
 const OBSERVER_ROLE = 'observer'
 
-const HUB_TAB_LLM = 'llm'
+const PLUGIN_LLM_PACKAGE = '@elysia-ai/plugin-llm'
+const PLUGIN_LLM_SOURCES_TAB = 'sources'
+const PAGE_TRANSITION_PLUGIN_PREFIX = 'plugin:'
+const PAGE_TRANSITION_NAV_PREFIX = 'nav:'
+const DRAFT_LEAVE_TITLE = '存在未保存草稿，确认离开？'
+const DRAFT_LEAVE_CONFIRM_LABEL = '丢弃草稿并切换'
+const NOOP = (): void => undefined
+
+const LLM_SOURCES_ROUTE: StudioRoute = {
+  kind: StudioRouteKind.PLUGIN_DETAIL,
+  packageName: PLUGIN_LLM_PACKAGE,
+  tab: PLUGIN_LLM_SOURCES_TAB,
+}
 
 const SIDEBAR_AUTO_EXPAND_ROUTE_KINDS: ReadonlySet<StudioRouteKind> = new Set([
   StudioRouteKind.PLUGINS,
@@ -96,6 +108,11 @@ const SIDEBAR_AUTO_EXPAND_ROUTE_KINDS: ReadonlySet<StudioRouteKind> = new Set([
   StudioRouteKind.SYSTEM_LOGS,
   StudioRouteKind.SYSTEM_CONFIG,
   StudioRouteKind.SYSTEM_SANDBOX,
+])
+
+const VIEWPORT_LOCKED_ROUTE_KINDS: ReadonlySet<StudioRouteKind> = new Set([
+  StudioRouteKind.CHAT,
+  StudioRouteKind.SYSTEM_LOGS,
 ])
 
 /** Props accepted by `App`. */
@@ -161,6 +178,16 @@ function isSameStudioRoute(left: StudioRoute, right: StudioRoute): boolean {
   }
 }
 
+function resolvePageTransitionKey(route: StudioRoute): string {
+  if (route.kind === StudioRouteKind.PLUGIN_DETAIL) {
+    return `${PAGE_TRANSITION_PLUGIN_PREFIX}${route.packageName}`
+  }
+  if (route.kind === StudioRouteKind.CUSTOM_NAV) {
+    return `${PAGE_TRANSITION_NAV_PREFIX}${route.navPageId}`
+  }
+  return route.kind
+}
+
 function mapRouteToStudioPage(route: StudioRoute): StudioPage {
   switch (route.kind) {
     case StudioRouteKind.PLUGINS:
@@ -187,12 +214,12 @@ function recoverFromUnauthorizedSession(
   shouldInvalidateAuthQuery: boolean = true,
 ): void {
   const previous = queryClient.getQueryData<AuthStatusResponse>(STUDIO_QUERY_KEYS.authStatus)
-  const wasAuthenticated = previous?.isAuthenticated !== false
+  const isPreviouslyAuthenticated = previous?.isAuthenticated !== false
   queryClient.setQueryData<AuthStatusResponse>(
     STUDIO_QUERY_KEYS.authStatus,
     createUnauthenticatedStatus(previous),
   )
-  if (shouldInvalidateAuthQuery && wasAuthenticated) {
+  if (shouldInvalidateAuthQuery && isPreviouslyAuthenticated) {
     void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.authStatus })
   }
 }
@@ -331,7 +358,7 @@ function LoginModal(props: {
   return (
     <StudioModal
       isOpen={props.isOpen}
-      onClose={() => undefined}
+      onClose={NOOP}
       isDismissible={false}
       size="sm"
       icon={KeyRound}
@@ -657,10 +684,32 @@ function renderChatWorkspace(
           : undefined
       }
       onOpenQuickSetup={() => params.onNavigateRoute({ kind: StudioRouteKind.SPLASH })}
-      onOpenPluginsHub={() =>
-        params.onNavigateRoute({ kind: StudioRouteKind.PLUGINS, hubTab: HUB_TAB_LLM })
-      }
+      onOpenPluginsHub={() => params.onNavigateRoute(LLM_SOURCES_ROUTE)}
     />
+  )
+}
+
+function renderCustomNavWorkspace(
+  params: ActiveWorkspaceParams,
+  route: Extract<StudioRoute, { readonly kind: typeof StudioRouteKind.CUSTOM_NAV }>,
+): JSX.Element {
+  const navPage = params.manifest?.navPages?.find((page) => page.id === route.navPageId)
+  if (navPage === undefined) return renderChatWorkspace(params)
+  const matchingMcpApp = params.manifest?.mcpApps.find(
+    (app) =>
+      app.entryUrl === navPage.entryUrl ||
+      isPluginIdMatchingPackage(app.pluginId, navPage.pluginId),
+  )
+  return (
+    <div className="p-6">
+      <PluginCustomNavPageHost
+        navPage={navPage}
+        rpcClient={params.rpcClient}
+        readOnly={params.isReadOnly}
+        theme={params.theme}
+        registeredMcpApp={matchingMcpApp}
+      />
+    </div>
   )
 }
 
@@ -717,9 +766,7 @@ function renderRoutedWorkspace(params: ActiveWorkspaceParams): JSX.Element {
           rpcClient={rpcClient}
           isReadOnly={isReadOnly}
           onCompleteToChat={() => navigateFromSplash({ kind: StudioRouteKind.CHAT })}
-          onSkipToPluginsHub={() =>
-            navigateFromSplash({ kind: StudioRouteKind.PLUGINS, hubTab: HUB_TAB_LLM })
-          }
+          onSkipToPluginsHub={() => navigateFromSplash(LLM_SOURCES_ROUTE)}
           onEnterChatAnyway={() => navigateFromSplash({ kind: StudioRouteKind.CHAT })}
         />
       )
@@ -744,26 +791,8 @@ function renderRoutedWorkspace(params: ActiveWorkspaceParams): JSX.Element {
       )
     case StudioRouteKind.PLUGIN_DETAIL:
       return renderPluginDetailWorkspace(params, route)
-    case StudioRouteKind.CUSTOM_NAV: {
-      const navPage = params.manifest?.navPages?.find((page) => page.id === route.navPageId)
-      if (navPage === undefined) return renderChatWorkspace(params)
-      const matchingMcpApp = params.manifest?.mcpApps.find(
-        (app) =>
-          app.entryUrl === navPage.entryUrl ||
-          isPluginIdMatchingPackage(app.pluginId, navPage.pluginId),
-      )
-      return (
-        <div className="p-6">
-          <PluginCustomNavPageHost
-            navPage={navPage}
-            rpcClient={rpcClient}
-            readOnly={isReadOnly}
-            theme={params.theme}
-            registeredMcpApp={matchingMcpApp}
-          />
-        </div>
-      )
-    }
+    case StudioRouteKind.CUSTOM_NAV:
+      return renderCustomNavWorkspace(params, route)
     case StudioRouteKind.SYSTEM_STATUS:
       return (
         <DashboardPage
@@ -828,6 +857,10 @@ function WorkbenchOverlays(props: {
   readonly isLoginPending: boolean
   readonly loginError: unknown
   readonly onLoginSubmit: (payload: AuthLoginRequest) => void
+  readonly isDraftConfirmOpen: boolean
+  readonly unsavedDraftLabel: string | null
+  readonly onCancelDraftLeave: () => void
+  readonly onConfirmDraftLeave: () => void
 }): JSX.Element {
   return (
     <>
@@ -842,8 +875,35 @@ function WorkbenchOverlays(props: {
         errorMessage={props.loginError instanceof Error ? props.loginError.message : null}
         onSubmit={props.onLoginSubmit}
       />
+      <ConfirmDialog
+        isOpen={props.isDraftConfirmOpen}
+        title={DRAFT_LEAVE_TITLE}
+        description={`「${props.unsavedDraftLabel ?? DEFAULT_UNSAVED_DRAFT_LABEL}」仍有未保存的修改。切换页面将丢弃本次未提交草稿，确认继续吗？`}
+        confirmLabel={DRAFT_LEAVE_CONFIRM_LABEL}
+        tone="danger"
+        onCancel={props.onCancelDraftLeave}
+        onConfirm={props.onConfirmDraftLeave}
+      />
     </>
   )
+}
+
+function useSyncRouteAndSidebar(
+  route: StudioRoute,
+  isSidebarCollapsed: boolean,
+  setActivePage: (page: StudioPage) => void,
+  setSidebarCollapsed: (isCollapsed: boolean, shouldPersist?: boolean) => void,
+): void {
+  useEffect(() => {
+    setActivePage(mapRouteToStudioPage(route))
+    if (
+      SIDEBAR_AUTO_EXPAND_ROUTE_KINDS.has(route.kind) &&
+      !hasStoredSidebarPreference() &&
+      isSidebarCollapsed
+    ) {
+      setSidebarCollapsed(false, false)
+    }
+  }, [isSidebarCollapsed, route, setActivePage, setSidebarCollapsed])
 }
 
 function useBeforeUnloadGuard(hasUnsavedDraft: boolean): void {
@@ -951,17 +1011,7 @@ function StudioWorkbench(props: {
   const [isSplashDismissed, setIsSplashDismissed] = useState(false)
   const dismissSplash = useCallback(() => setIsSplashDismissed(true), [])
 
-  useEffect(() => {
-    ui.setActivePage(mapRouteToStudioPage(route))
-    if (
-      SIDEBAR_AUTO_EXPAND_ROUTE_KINDS.has(route.kind) &&
-      !hasStoredSidebarPreference() &&
-      ui.isSidebarCollapsed
-    ) {
-      ui.setSidebarCollapsed(false, false)
-    }
-  }, [route, ui.isSidebarCollapsed, ui.setActivePage, ui.setSidebarCollapsed])
-
+  useSyncRouteAndSidebar(route, ui.isSidebarCollapsed, ui.setActivePage, ui.setSidebarCollapsed)
   useBeforeUnloadGuard(ui.hasUnsavedDraft)
 
   const { authQuery, manifestQuery, catalogQuery, onboardingQuery, llmModelsQuery, loginMutation } =
@@ -1070,6 +1120,8 @@ function StudioWorkbench(props: {
         hasMemory={hasMemory}
         hasMcpApps={(manifestQuery.data?.mcpApps.length ?? 0) > 0}
         dynamicNavPages={manifestQuery.data?.navPages}
+        pageTransitionKey={resolvePageTransitionKey(effectiveRoute)}
+        isViewportLocked={VIEWPORT_LOCKED_ROUTE_KINDS.has(effectiveRoute.kind)}
       >
         {renderRoutedWorkspace({
           route: effectiveRoute,
@@ -1096,15 +1148,10 @@ function StudioWorkbench(props: {
         isLoginPending={loginMutation.isPending}
         loginError={loginMutation.error}
         onLoginSubmit={(payload) => loginMutation.mutate(payload)}
-      />
-      <ConfirmDialog
-        isOpen={navigation.pendingTransition !== null}
-        title="存在未保存草稿，确认离开？"
-        description={`「${ui.unsavedDraftLabel ?? DEFAULT_UNSAVED_DRAFT_LABEL}」仍有未保存的修改。切换页面将丢弃本次未提交草稿，确认继续吗？`}
-        confirmLabel="丢弃草稿并切换"
-        tone="danger"
-        onCancel={navigation.clearPendingTransition}
-        onConfirm={navigation.confirmPendingTransition}
+        isDraftConfirmOpen={navigation.pendingTransition !== null}
+        unsavedDraftLabel={ui.unsavedDraftLabel}
+        onCancelDraftLeave={navigation.clearPendingTransition}
+        onConfirmDraftLeave={navigation.confirmPendingTransition}
       />
     </>
   )

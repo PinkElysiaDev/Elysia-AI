@@ -4,8 +4,9 @@ import type {
   WebuiNavPageRegistration,
 } from '@elysia-ai/webui/contracts'
 import * as Tooltip from '@radix-ui/react-tooltip'
-import { useReducedMotion } from 'motion/react'
+import { motion, useReducedMotion } from 'motion/react'
 import { type JSX, type ReactNode, useEffect } from 'react'
+import { PAGE_TRANSITION_VARIANTS } from '../lib/motion.ts'
 import { type StudioRoute, StudioRouteKind } from '../lib/router.ts'
 import { resolveShellTitle, StudioPage } from './shell/navigation.ts'
 import { SidebarRail } from './shell/SidebarRail.tsx'
@@ -36,6 +37,12 @@ export {
 const KEY_EVENT_NAME = 'keydown'
 const SIDEBAR_TOGGLE_SHORTCUT_KEY = 'b'
 const DEFAULT_WS_STATUS: StudioWsStatus = 'idle'
+const MAIN_BASE_CLASS = 'flex-1 min-w-0 studio-aura bg-[var(--studio-canvas)]'
+const MAIN_LOCKED_CLASS = `${MAIN_BASE_CLASS} overflow-hidden`
+const MAIN_SCROLLABLE_CLASS = `${MAIN_BASE_CLASS} overflow-y-auto studio-scroll-stable`
+const PAGE_CONTAINER_LOCKED_CLASS = 'h-full'
+const PAGE_CONTAINER_SCROLLABLE_CLASS = 'min-h-full'
+const NOOP = (): void => undefined
 
 /** Props accepted by {@link StudioShell}. */
 export interface StudioShellProps {
@@ -86,6 +93,10 @@ export interface StudioShellProps {
   readonly onSelectCustomNavPage?: (pageId: string) => void
   /** Whether any MCP Apps are registered in the active manifest. */
   readonly hasMcpApps?: boolean
+  /** Canonical route identity driving unified entrance transitions inside `<main>`. */
+  readonly pageTransitionKey?: string
+  /** Locks `<main>` scrolling for full-viewport self-scrolling views (e.g. chat, logs). */
+  readonly isViewportLocked?: boolean
   readonly children: ReactNode
 }
 
@@ -106,6 +117,47 @@ function useSidebarToggleShortcut(onToggleSidebar: () => void): void {
   }, [onToggleSidebar])
 }
 
+function renderDefaultTopBanners(
+  props: StudioShellProps,
+  wsStatus: StudioWsStatus,
+  isReducedMotion: boolean,
+): ReactNode {
+  return (
+    <>
+      <WsReconnectBannerView
+        wsStatus={wsStatus}
+        nextRetryMs={props.nextRetryMs ?? 0}
+        isReducedMotion={isReducedMotion}
+      />
+      <BuildUpdateBannerView
+        hasBuildUpdate={props.hasBuildUpdate ?? false}
+        onApplyBuildUpdate={props.onApplyBuildUpdate ?? NOOP}
+        isReducedMotion={isReducedMotion}
+      />
+    </>
+  )
+}
+
+function renderMainContent(
+  children: ReactNode,
+  pageTransitionKey: string | undefined,
+  isReducedMotion: boolean,
+  isViewportLocked: boolean,
+): ReactNode {
+  if (pageTransitionKey === undefined) return children
+  return (
+    <motion.div
+      key={pageTransitionKey}
+      variants={isReducedMotion ? undefined : PAGE_TRANSITION_VARIANTS}
+      initial={isReducedMotion ? false : 'hidden'}
+      animate="visible"
+      className={isViewportLocked ? PAGE_CONTAINER_LOCKED_CLASS : PAGE_CONTAINER_SCROLLABLE_CLASS}
+    >
+      {children}
+    </motion.div>
+  )
+}
+
 /**
  * Borderless hairline Studio shell with non-blocking WS reconnect bar, gentle build-update
  * banner, spring-animated left navigation rail with shared-layout active veil, and floating
@@ -118,6 +170,7 @@ export function StudioShell(props: StudioShellProps): JSX.Element {
   const isReducedMotion = Boolean(useReducedMotion())
   const hasMemory = props.hasMemory ?? true
   const wsStatus = props.wsStatus ?? DEFAULT_WS_STATUS
+  const isViewportLocked = props.isViewportLocked === true
   useSidebarToggleShortcut(props.onToggleSidebar)
 
   const activeTitle = resolveShellTitle({
@@ -141,20 +194,7 @@ export function StudioShell(props: StudioShellProps): JSX.Element {
       }
     />
   )
-  const topBanners = props.topBanners ?? (
-    <>
-      <WsReconnectBannerView
-        wsStatus={wsStatus}
-        nextRetryMs={props.nextRetryMs ?? 0}
-        isReducedMotion={isReducedMotion}
-      />
-      <BuildUpdateBannerView
-        hasBuildUpdate={props.hasBuildUpdate ?? false}
-        onApplyBuildUpdate={props.onApplyBuildUpdate ?? (() => undefined)}
-        isReducedMotion={isReducedMotion}
-      />
-    </>
-  )
+  const topBanners = props.topBanners ?? renderDefaultTopBanners(props, wsStatus, isReducedMotion)
 
   return (
     <Tooltip.Provider delayDuration={STUDIO_TOOLTIP_DELAY_MS}>
@@ -188,8 +228,13 @@ export function StudioShell(props: StudioShellProps): JSX.Element {
               onToggleTheme={props.onToggleTheme}
             />
             <div className="flex-1 min-h-0 flex overflow-hidden relative">
-              <main className="flex-1 min-w-0 overflow-y-auto studio-aura bg-[var(--studio-canvas)]">
-                {props.children}
+              <main className={isViewportLocked ? MAIN_LOCKED_CLASS : MAIN_SCROLLABLE_CLASS}>
+                {renderMainContent(
+                  props.children,
+                  props.pageTransitionKey,
+                  isReducedMotion,
+                  isViewportLocked,
+                )}
               </main>
               <InspectorDrawer
                 isOpen={props.isInspectorOpen}
