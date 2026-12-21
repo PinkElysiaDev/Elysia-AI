@@ -21,6 +21,7 @@ import {
   LunarDiamondDot,
   type LunarTone,
   StudioButton,
+  StudioInput,
   StudioSegmentedControl,
   type StudioSegmentOption,
   StudioSelect,
@@ -42,8 +43,19 @@ const INTEGER_DIGITS_PATTERN = /^\d+$/
 const CUSTOM_SECRET_KEY_VALUE = '__custom__'
 const INITIAL_REVISION = 0
 const EDITOR_VIEW_MODE_LAYOUT_GROUP_ID = 'jsonc-editor-view-mode'
+const UNSAVED_DRAFT_LABEL = '配置编辑器'
 const EDITOR_BANNER_BASE_CLASS =
   'flex items-center justify-between gap-2 px-3 py-2 text-xs rounded-[var(--studio-radius-sm)] border'
+const PORT_INPUT_ERROR_CLASS = 'border-[var(--studio-danger)] text-[var(--studio-danger)]'
+const JSONC_TEXTAREA_CLASS =
+  'w-full p-3 text-xs studio-mono border border-[var(--studio-hairline-strong)] rounded-[var(--studio-radius-sm)] bg-[var(--studio-surface)] outline-none focus:outline-none focus:shadow-none focus:border-[var(--studio-ink-muted)]'
+
+const CONFIG_FIELD_PATHS = {
+  databaseUrl: ['database', 'url'],
+  webuiHost: ['webui', 'host'],
+  webuiPort: ['webui', 'port'],
+  logLevel: ['runtime', 'log', 'level'],
+} as const
 
 const TEXT_CONFIG_FIELDS: readonly {
   readonly key: Exclude<keyof ConfigFormDraft, 'logLevel'>
@@ -78,11 +90,17 @@ const EDITOR_TAB_OPTIONS: readonly StudioSegmentOption<ConfigEditorTab>[] = [
   { value: 'jsonc', label: 'JSONC 源码视图', icon: Code2 },
 ]
 
-interface WebuiPortValidationResult {
-  readonly isValid: boolean
-  readonly parsedPort: number | null
-  readonly errorMessage: string | null
-}
+type WebuiPortValidationResult =
+  | {
+      readonly isValid: true
+      readonly parsedPort: number | null
+      readonly errorMessage: null
+    }
+  | {
+      readonly isValid: false
+      readonly parsedPort: null
+      readonly errorMessage: string
+    }
 
 const VALID_UNCHANGED_PORT: WebuiPortValidationResult = {
   isValid: true,
@@ -148,11 +166,11 @@ export interface JsoncEditorProps {
 }
 
 function readPathString(
-  root: Readonly<Record<string, unknown>> | undefined,
+  configRoot: Readonly<Record<string, unknown>> | undefined,
   segments: readonly string[],
   fallback: string,
 ): string {
-  let cursor: unknown = root
+  let cursor: unknown = configRoot
   for (const segment of segments) {
     if (!cursor || typeof cursor !== 'object') return fallback
     cursor = (cursor as Readonly<Record<string, unknown>>)[segment]
@@ -161,12 +179,12 @@ function readPathString(
 }
 
 function buildInitialFormDraft(snapshot: ControlPlaneMaskedConfigSnapshot | null): ConfigFormDraft {
-  const root = snapshot?.data
+  const configRoot = snapshot?.data
   return {
-    databaseUrl: readPathString(root, ['database', 'url'], DEFAULT_DATABASE_URL),
-    webuiHost: readPathString(root, ['webui', 'host'], DEFAULT_WEBUI_HOST),
-    webuiPort: readPathString(root, ['webui', 'port'], DEFAULT_WEBUI_PORT),
-    logLevel: readPathString(root, ['runtime', 'log', 'level'], DEFAULT_LOG_LEVEL),
+    databaseUrl: readPathString(configRoot, CONFIG_FIELD_PATHS.databaseUrl, DEFAULT_DATABASE_URL),
+    webuiHost: readPathString(configRoot, CONFIG_FIELD_PATHS.webuiHost, DEFAULT_WEBUI_HOST),
+    webuiPort: readPathString(configRoot, CONFIG_FIELD_PATHS.webuiPort, DEFAULT_WEBUI_PORT),
+    logLevel: readPathString(configRoot, CONFIG_FIELD_PATHS.logLevel, DEFAULT_LOG_LEVEL),
     summary: DEFAULT_SUMMARY_TEXT,
   }
 }
@@ -176,16 +194,16 @@ function buildInvalidPortResult(errorMessage: string): WebuiPortValidationResult
 }
 
 function validateWebuiPortInput(rawPort: string): WebuiPortValidationResult {
-  const trimmed = rawPort.trim()
-  if (trimmed.length === 0) {
+  const trimmedPort = rawPort.trim()
+  if (trimmedPort.length === 0) {
     return buildInvalidPortResult(`控制面端口不能为空，请输入 ${PORT_RANGE_LABEL} 之间的整数。`)
   }
-  if (!INTEGER_DIGITS_PATTERN.test(trimmed)) {
+  if (!INTEGER_DIGITS_PATTERN.test(trimmedPort)) {
     return buildInvalidPortResult(
       `控制面端口必须为 ${PORT_RANGE_LABEL} 之间的整数，禁止小数或非法字符。`,
     )
   }
-  const parsedPort = Number(trimmed)
+  const parsedPort = Number(trimmedPort)
   if (
     !Number.isSafeInteger(parsedPort) ||
     parsedPort < MIN_WEBUI_PORT ||
@@ -203,20 +221,16 @@ function buildEditsFromFormDraft(
 ): readonly ControlPlaneJsoncPatchOp[] {
   const edits: ControlPlaneJsoncPatchOp[] = []
   if (current.databaseUrl !== baseline.databaseUrl) {
-    edits.push({ path: ['database', 'url'], value: current.databaseUrl })
+    edits.push({ path: CONFIG_FIELD_PATHS.databaseUrl, value: current.databaseUrl })
   }
   if (current.webuiHost !== baseline.webuiHost) {
-    edits.push({ path: ['webui', 'host'], value: current.webuiHost })
+    edits.push({ path: CONFIG_FIELD_PATHS.webuiHost, value: current.webuiHost })
   }
-  if (
-    current.webuiPort !== baseline.webuiPort &&
-    portValidation.isValid &&
-    portValidation.parsedPort !== null
-  ) {
-    edits.push({ path: ['webui', 'port'], value: portValidation.parsedPort })
+  if (current.webuiPort !== baseline.webuiPort && portValidation.parsedPort !== null) {
+    edits.push({ path: CONFIG_FIELD_PATHS.webuiPort, value: portValidation.parsedPort })
   }
   if (current.logLevel !== baseline.logLevel) {
-    edits.push({ path: ['runtime', 'log', 'level'], value: current.logLevel })
+    edits.push({ path: CONFIG_FIELD_PATHS.logLevel, value: current.logLevel })
   }
   return edits
 }
@@ -235,6 +249,12 @@ function SecretMaskStrip(props: {
   const effectiveSecretKey = selectedOption || props.secretKeys[0] || CUSTOM_SECRET_KEY_VALUE
   const isCustomMode = !hasExistingKeys || effectiveSecretKey === CUSTOM_SECRET_KEY_VALUE
   const targetSecretKey = isCustomMode ? customKey.trim() : effectiveSecretKey.trim()
+
+  const handleReplaceSecret = (): void => {
+    props.onReplaceSecret?.(targetSecretKey, secretValue)
+    setSecretValue('')
+    if (isCustomMode) setCustomKey('')
+  }
 
   return (
     <div className="pt-3 studio-hairline-t space-y-2">
@@ -262,34 +282,34 @@ function SecretMaskStrip(props: {
           </StudioSelect>
         )}
         {isCustomMode && (
-          <input
+          <StudioInput
             type="text"
+            size="sm"
+            isMono
             aria-label={hasExistingKeys ? '新密钥名称' : '密钥名称'}
             disabled={props.isReadOnly}
             value={customKey}
             onChange={(event) => setCustomKey(event.target.value)}
             placeholder="例如 llm.openai_api_key"
-            className="studio-input studio-mono w-48"
+            className="w-48"
           />
         )}
-        <input
+        <StudioInput
           type="password"
+          size="sm"
+          isMono
           aria-label="新密钥值"
           disabled={props.isReadOnly}
           value={secretValue}
           onChange={(event) => setSecretValue(event.target.value)}
           placeholder="输入新的密钥值…"
-          className="studio-input studio-mono flex-1 min-w-[180px]"
+          className="flex-1 min-w-[180px]"
         />
         <StudioButton
           variant="secondary"
-          size="xs"
+          size="sm"
           disabled={props.isReadOnly || !targetSecretKey || !secretValue.trim()}
-          onClick={() => {
-            props.onReplaceSecret?.(targetSecretKey, secretValue)
-            setSecretValue('')
-            if (isCustomMode) setCustomKey('')
-          }}
+          onClick={handleReplaceSecret}
         >
           写入密钥
         </StudioButton>
@@ -366,25 +386,23 @@ function ConfigFormFields(props: {
   const logLevelSelectId = useId()
   return (
     <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-      {TEXT_CONFIG_FIELDS.map((field) => {
-        const isPortError = field.key === 'webuiPort' && portErrorMessage !== null
+      {TEXT_CONFIG_FIELDS.map((fieldSpec) => {
+        const isPortError = fieldSpec.key === 'webuiPort' && portErrorMessage !== null
         return (
           <label
-            key={field.key}
-            className={`space-y-1 text-xs ${field.isWide ? 'md:col-span-2' : ''}`}
+            key={fieldSpec.key}
+            className={`space-y-1 text-xs ${fieldSpec.isWide ? 'md:col-span-2' : ''}`}
           >
-            <span className="text-[var(--studio-ink-secondary)]">{field.label}</span>
+            <span className="text-[var(--studio-ink-secondary)]">{fieldSpec.label}</span>
             <input
               type="text"
-              inputMode={field.inputMode}
-              aria-label={field.ariaLabel}
+              inputMode={fieldSpec.inputMode}
+              aria-label={fieldSpec.ariaLabel}
               aria-invalid={isPortError || undefined}
               disabled={isReadOnly}
-              value={formDraft[field.key]}
-              onChange={(event) => onUpdateField(field.key, event.target.value)}
-              className={`studio-input studio-mono ${
-                isPortError ? 'border-[var(--studio-danger)] text-[var(--studio-danger)]' : ''
-              }`}
+              value={formDraft[fieldSpec.key]}
+              onChange={(event) => onUpdateField(fieldSpec.key, event.target.value)}
+              className={`studio-input studio-mono ${isPortError ? PORT_INPUT_ERROR_CLASS : ''}`}
             />
             {isPortError && (
               <div
@@ -487,7 +505,7 @@ function JsoncSourcePane(props: {
         value={props.rawJsoncDraft}
         onChange={(event) => props.onChangeRaw(event.target.value)}
         rows={JSONC_EDITOR_ROWS}
-        className="w-full p-3 text-xs studio-mono border border-[var(--studio-hairline-strong)] rounded-[var(--studio-radius-sm)] bg-[var(--studio-surface)] outline-none focus:outline-none focus:shadow-none focus:border-[var(--studio-ink-muted)]"
+        className={JSONC_TEXTAREA_CLASS}
       />
       <div className="flex items-center justify-end gap-2">
         <StudioButton variant="secondary" size="xs" onClick={props.onValidate}>
@@ -559,7 +577,7 @@ function useDraftPreservingConfig(
   }, [snapshot, isDirty, pendingSelfCommitRev, syncSnapshotToDraft])
 
   useEffect(() => {
-    useStudioStore.getState().setUnsavedDraft(isDirty, isDirty ? '配置编辑器' : null)
+    useStudioStore.getState().setUnsavedDraft(isDirty, isDirty ? UNSAVED_DRAFT_LABEL : null)
     return () => {
       useStudioStore.getState().setUnsavedDraft(false)
     }
@@ -594,7 +612,7 @@ function useDraftPreservingConfig(
 function EditorTabsSection(props: {
   readonly activeTab: ConfigEditorTab
   readonly onChangeTab: (tab: ConfigEditorTab) => void
-  readonly draft: ReturnType<typeof useDraftPreservingConfig>
+  readonly draftState: ReturnType<typeof useDraftPreservingConfig>
   readonly portErrorMessage: string | null
   readonly secretKeys: readonly string[]
   readonly validationIssues: readonly ControlPlaneConfigValidationIssue[]
@@ -615,10 +633,10 @@ function EditorTabsSection(props: {
       {props.activeTab === 'form' ? (
         <div className="space-y-4">
           <ConfigFormFields
-            formDraft={props.draft.formDraft}
+            formDraft={props.draftState.formDraft}
             portErrorMessage={props.portErrorMessage}
             isReadOnly={props.isReadOnly}
-            onUpdateField={props.draft.updateField}
+            onUpdateField={props.draftState.updateField}
           />
           <SecretMaskStrip
             secretKeys={props.secretKeys}
@@ -628,11 +646,11 @@ function EditorTabsSection(props: {
         </div>
       ) : (
         <JsoncSourcePane
-          rawJsoncDraft={props.draft.rawJsoncDraft}
+          rawJsoncDraft={props.draftState.rawJsoncDraft}
           isReadOnly={props.isReadOnly}
           validationIssues={props.validationIssues}
-          onChangeRaw={props.draft.updateRawJsonc}
-          onValidate={() => props.onValidateJsonc?.(props.draft.rawJsoncDraft)}
+          onChangeRaw={props.draftState.updateRawJsonc}
+          onValidate={() => props.onValidateJsonc?.(props.draftState.rawJsoncDraft)}
         />
       )}
     </div>
@@ -679,25 +697,26 @@ function buildActiveViewPatchRequest(params: {
 export function JsoncEditor(props: JsoncEditorProps): JSX.Element {
   const { snapshot, isReadOnly = false } = props
   const [activeTab, setActiveTab] = useState<ConfigEditorTab>('form')
-  const draft = useDraftPreservingConfig(snapshot, props.lastCommittedRev)
+  const draftState = useDraftPreservingConfig(snapshot, props.lastCommittedRev)
   const hasRemoteDrift = Boolean(
     snapshot &&
-      draft.isDirty &&
-      !draft.isPendingSelfCommitSync &&
-      snapshot.rev !== draft.baselineRev,
+      draftState.isDirty &&
+      !draftState.isPendingSelfCommitSync &&
+      snapshot.rev !== draftState.baselineRev,
   )
 
-  const isPortModified = draft.formDraft.webuiPort !== draft.baselineForm.webuiPort
+  const isPortModified = draftState.formDraft.webuiPort !== draftState.baselineForm.webuiPort
   const portValidation = isPortModified
-    ? validateWebuiPortInput(draft.formDraft.webuiPort)
+    ? validateWebuiPortInput(draftState.formDraft.webuiPort)
     : VALID_UNCHANGED_PORT
   const pendingFormEdits = buildEditsFromFormDraft(
-    draft.baselineForm,
-    draft.formDraft,
+    draftState.baselineForm,
+    draftState.formDraft,
     portValidation,
   )
   const hasPendingRawJsonc =
-    draft.rawJsoncDraft !== draft.baselineRawJsonc && draft.rawJsoncDraft.trim().length > 0
+    draftState.rawJsoncDraft !== draftState.baselineRawJsonc &&
+    draftState.rawJsoncDraft.trim().length > 0
   const canSubmitActiveView =
     activeTab === 'form'
       ? portValidation.isValid && pendingFormEdits.length > 0
@@ -706,12 +725,12 @@ export function JsoncEditor(props: JsoncEditorProps): JSX.Element {
   const submitActiveView = (isDryRun: boolean): void => {
     const request = buildActiveViewPatchRequest({
       activeTab,
-      expectedRev: draft.baselineRev,
-      summary: draft.formDraft.summary,
+      expectedRev: draftState.baselineRev,
+      summary: draftState.formDraft.summary,
       isDryRun,
       isPortValid: portValidation.isValid,
       pendingFormEdits,
-      rawJsoncDraft: draft.rawJsoncDraft,
+      rawJsoncDraft: draftState.rawJsoncDraft,
       hasPendingRawJsonc,
     })
     if (request) props.onSubmitPatch?.(request)
@@ -720,11 +739,11 @@ export function JsoncEditor(props: JsoncEditorProps): JSX.Element {
   return (
     <section aria-label="双视图配置编辑器" className="space-y-3">
       <EditorToolbar
-        baselineRev={draft.baselineRev}
-        isDirty={draft.isDirty}
+        baselineRev={draftState.baselineRev}
+        isDirty={draftState.isDirty}
         hasPendingEdits={canSubmitActiveView}
         isReadOnly={isReadOnly}
-        onReset={draft.adoptRemoteSnapshot}
+        onReset={draftState.adoptRemoteSnapshot}
         onPreview={() => submitActiveView(true)}
         onSave={() => submitActiveView(false)}
       />
@@ -732,13 +751,13 @@ export function JsoncEditor(props: JsoncEditorProps): JSX.Element {
         conflictMessage={props.conflictMessage}
         hasRemoteDrift={hasRemoteDrift}
         remoteRev={snapshot?.rev ?? null}
-        onAdoptRemote={draft.adoptRemoteSnapshot}
+        onAdoptRemote={draftState.adoptRemoteSnapshot}
       />
       <ReloadTierPreviewBanner preview={props.previewResult} />
       <EditorTabsSection
         activeTab={activeTab}
         onChangeTab={setActiveTab}
-        draft={draft}
+        draftState={draftState}
         portErrorMessage={portValidation.errorMessage}
         secretKeys={snapshot?.secretKeys ?? []}
         validationIssues={props.validationIssues ?? []}

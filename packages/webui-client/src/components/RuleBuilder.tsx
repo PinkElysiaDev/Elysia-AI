@@ -30,17 +30,30 @@ import {
   type LunarTone,
   StudioBadge,
   StudioButton,
+  StudioInput,
   StudioSelect,
 } from './ui/index.ts'
 
 const EXPLAIN_DOT_SIZE_PX = 5
-const MAX_CHIP_COUNT_WARNING_TEXT = '单个列表已超过 100 项，建议改用频道规则管理。'
+const MAX_CHIP_COUNT_WARNING_TEXT = `单个列表已超过 ${String(LARGE_CHIP_SET_THRESHOLD)} 项，建议改用频道规则管理。`
 const INCOMPLETE_LEAF_MESSAGE = '该条件尚未填写完整，请补全字段与值。'
+const DEFAULT_VALUE_PLACEHOLDER = '输入匹配值'
 const DEFAULT_GLOB_PLACEHOLDER = '*告警*prod*'
 const DEFAULT_REGEX_PLACEHOLDER = '^order-[0-9]{4}$'
-const LEAF_TEXT_INPUT_CLASS = 'studio-input studio-mono flex-1 min-w-[160px]'
+const DEFAULT_CHILD_GROUP_OP = 'or' as const
+const LEAF_TEXT_INPUT_CLASS = 'flex-1 min-w-[160px]'
 const RULE_ALERT_BASE_CLASS =
   'flex items-center gap-2 px-3 py-2 text-xs rounded-[var(--studio-radius-sm)] border'
+const NEGATED_LEAF_BUTTON_CLASS = `border ${STUDIO_TONE_CLASSES.warn}`
+const INVALID_LEAF_ROW_CLASS = 'border-[var(--studio-danger)] bg-[var(--studio-danger-soft)]'
+const OR_OP_ACTIVE_CLASS =
+  'border-[var(--studio-gilt-border)] bg-[var(--studio-gilt-soft)] text-[var(--studio-gilt)]'
+const NEGATED_GROUP_BUTTON_CLASS =
+  'border border-[var(--studio-danger-border)] bg-[var(--studio-danger-soft)]'
+const INVALID_GROUP_CARD_CLASS =
+  'border-[var(--studio-danger-border)] bg-[var(--studio-danger-soft)]'
+const DEFAULT_GROUP_CARD_CLASS =
+  'border-[var(--studio-hairline)] bg-[var(--studio-surface-subtle)]/45'
 
 type ExplainVisualStatus = 'matched' | 'unmatched' | 'skipped' | 'none'
 
@@ -94,13 +107,13 @@ function ExplainBadge(props: {
 }): JSX.Element | null {
   const status = resolveExplainStatus(props.explainNode)
   if (status === 'none') return null
-  const meta = EXPLAIN_BADGE_META[status]
+  const badgeMeta = EXPLAIN_BADGE_META[status]
   return (
     <span
-      className={`inline-flex items-center gap-1.5 px-2 py-0.5 text-[11px] rounded-[var(--studio-radius-xs)] border ${meta.className}`}
+      className={`inline-flex items-center gap-1.5 px-2 py-0.5 text-[11px] rounded-[var(--studio-radius-xs)] border ${badgeMeta.className}`}
     >
-      <LunarDiamondDot tone={meta.tone} sizePx={EXPLAIN_DOT_SIZE_PX} />
-      {meta.label}
+      <LunarDiamondDot tone={badgeMeta.tone} sizePx={EXPLAIN_DOT_SIZE_PX} />
+      {badgeMeta.label}
     </span>
   )
 }
@@ -124,17 +137,23 @@ function NumericLeafInput(props: {
   const numericValue =
     typeof leaf.value === 'number' && Number.isFinite(leaf.value) ? String(leaf.value) : ''
   return (
-    <input
+    <StudioInput
       type="number"
+      size="sm"
+      isMono
       aria-label="条件数值"
       disabled={isReadOnly}
       value={numericValue}
       onChange={(event) => {
         const rawText = event.target.value
-        const parsed = rawText.trim().length === 0 ? Number.NaN : Number(rawText)
-        onUpdateLeaf({ ...leaf, value: parsed, isDraft: !leaf.field || !Number.isFinite(parsed) })
+        const parsedNumber = rawText.trim().length === 0 ? Number.NaN : Number(rawText)
+        onUpdateLeaf({
+          ...leaf,
+          value: parsedNumber,
+          isDraft: !leaf.field || !Number.isFinite(parsedNumber),
+        })
       }}
-      className="studio-input studio-mono w-28"
+      className="w-28"
     />
   )
 }
@@ -178,8 +197,10 @@ function ScalarLeafInput(props: {
     return <NumericLeafInput leaf={leaf} isReadOnly={isReadOnly} onUpdateLeaf={onUpdateLeaf} />
   }
   return (
-    <input
+    <StudioInput
       type="text"
+      size="sm"
+      isMono
       aria-label="条件值"
       disabled={isReadOnly}
       value={String(leaf.value)}
@@ -204,8 +225,10 @@ function PatternLeafInput(props: {
 }): JSX.Element {
   const { leaf, isReadOnly, onUpdateLeaf } = props
   return (
-    <input
+    <StudioInput
       type="text"
+      size="sm"
+      isMono
       aria-label="匹配模式"
       disabled={isReadOnly}
       value={leaf.pattern}
@@ -230,7 +253,7 @@ function LeafValueControl(props: {
 }): JSX.Element {
   const { leaf, isReadOnly, onUpdateLeaf } = props
   const fieldSpec = getFilterFieldSpec(leaf.field)
-  const placeholder = fieldSpec?.placeholder ?? '输入匹配值'
+  const placeholder = fieldSpec?.placeholder ?? DEFAULT_VALUE_PLACEHOLDER
 
   if (leaf.op === 'is_null' || leaf.op === 'not_null') {
     return <span className="text-xs text-[var(--studio-ink-muted)] px-2">无需填写值</span>
@@ -282,15 +305,11 @@ function LeafSelectors(props: {
     <>
       <StudioButton
         variant={leaf.isNegated ? 'danger-ghost' : 'secondary'}
-        size="xs"
+        size="sm"
         disabled={isReadOnly}
         aria-pressed={Boolean(leaf.isNegated)}
         onClick={() => onUpdate({ ...leaf, isNegated: !leaf.isNegated })}
-        className={
-          leaf.isNegated
-            ? 'border border-[var(--studio-warn-border)] bg-[var(--studio-warn-soft)] text-[var(--studio-warn)]'
-            : undefined
-        }
+        className={leaf.isNegated ? NEGATED_LEAF_BUTTON_CLASS : undefined}
       >
         {leaf.isNegated ? '排除' : '匹配'}
       </StudioButton>
@@ -305,9 +324,9 @@ function LeafSelectors(props: {
         wrapperClassName="w-auto min-w-[140px]"
       >
         <option value="">请选择字段...</option>
-        {FILTER_FIELD_SPECS.map((spec) => (
-          <option key={spec.field} value={spec.field}>
-            {spec.label}
+        {FILTER_FIELD_SPECS.map((fieldSpec) => (
+          <option key={fieldSpec.field} value={fieldSpec.field}>
+            {fieldSpec.label}
           </option>
         ))}
       </StudioSelect>
@@ -321,9 +340,9 @@ function LeafSelectors(props: {
         }
         wrapperClassName="w-auto min-w-[116px]"
       >
-        {allowedOperators.map((spec) => (
-          <option key={spec.op} value={spec.op}>
-            {spec.label}
+        {allowedOperators.map((operatorSpec) => (
+          <option key={operatorSpec.op} value={operatorSpec.op}>
+            {operatorSpec.label}
           </option>
         ))}
       </StudioSelect>
@@ -341,9 +360,7 @@ function FilterLeafRow(props: {
 }): JSX.Element {
   const { leaf, isInvalid, isReadOnly, explainNode, onUpdate, onDelete } = props
   const explainStatus = resolveExplainStatus(explainNode)
-  const rowClass = isInvalid
-    ? 'border-[var(--studio-danger)] bg-[var(--studio-danger-soft)]'
-    : EXPLAIN_STATUS_STYLE[explainStatus]
+  const rowClass = isInvalid ? INVALID_LEAF_ROW_CLASS : EXPLAIN_STATUS_STYLE[explainStatus]
 
   return (
     <div
@@ -359,7 +376,7 @@ function FilterLeafRow(props: {
         {!isReadOnly && (
           <StudioButton
             variant="danger-ghost"
-            size="xs"
+            size="sm"
             isIconOnly
             icon={Trash2}
             aria-label="删除条件"
@@ -405,11 +422,7 @@ function GroupLogicControls(props: {
             aria-label="切换为全部满足"
             aria-pressed={isAndOp}
             onClick={() => props.onSetOp('and')}
-            className={
-              isAndOp
-                ? 'border-[var(--studio-accent-border)] bg-[var(--studio-accent-soft)] text-[var(--studio-accent-ink)]'
-                : undefined
-            }
+            className={isAndOp ? STUDIO_TONE_CLASSES.accent : undefined}
           >
             全部
           </StudioButton>
@@ -419,11 +432,7 @@ function GroupLogicControls(props: {
             aria-label="切换为任一满足"
             aria-pressed={!isAndOp}
             onClick={() => props.onSetOp('or')}
-            className={
-              !isAndOp
-                ? 'border-[var(--studio-gilt-border)] bg-[var(--studio-gilt-soft)] text-[var(--studio-gilt)]'
-                : undefined
-            }
+            className={!isAndOp ? OR_OP_ACTIVE_CLASS : undefined}
           >
             任一
           </StudioButton>
@@ -432,11 +441,7 @@ function GroupLogicControls(props: {
             size="xs"
             aria-pressed={props.isNegated}
             onClick={props.onToggleNegated}
-            className={
-              props.isNegated
-                ? 'border border-[var(--studio-danger-border)] bg-[var(--studio-danger-soft)]'
-                : undefined
-            }
+            className={props.isNegated ? NEGATED_GROUP_BUTTON_CLASS : undefined}
           >
             结果取反
           </StudioButton>
@@ -558,7 +563,7 @@ function FilterGroupToolbar(props: {
           onAddGroup={() =>
             props.onUpdateGroup((currentGroup) => ({
               ...currentGroup,
-              children: [...currentGroup.children, createEditorGroupNode('or')],
+              children: [...currentGroup.children, createEditorGroupNode(DEFAULT_CHILD_GROUP_OP)],
             }))
           }
           onDeleteGroup={props.onDeleteGroup}
@@ -584,9 +589,7 @@ function FilterGroupCard(props: {
     props
   const explainNode = explainByUid.get(group._uid)
   const isInvalidGroup = invalidUidSet.has(group._uid)
-  const cardToneClass = isInvalidGroup
-    ? 'border-[var(--studio-danger-border)] bg-[var(--studio-danger-soft)]'
-    : 'border-[var(--studio-hairline)] bg-[var(--studio-surface-subtle)]/45'
+  const cardToneClass = isInvalidGroup ? INVALID_GROUP_CARD_CLASS : DEFAULT_GROUP_CARD_CLASS
   const updateGroup = (
     updater: (currentGroup: FilterEditorGroupNode) => FilterEditorGroupNode,
   ): void => onUpdateNode(group._uid, (node) => (isEditorGroupNode(node) ? updater(node) : node))
@@ -691,13 +694,13 @@ export function RuleBuilder(props: RuleBuilderProps): JSX.Element {
   }
 
   const submitSerializedAst = (): void => {
-    const serialized = serializeEditorTreeToAst(tree)
-    if (!serialized.isValid) {
-      setInvalidUids(serialized.invalidUids)
+    const serializedResult = serializeEditorTreeToAst(tree)
+    if (!serializedResult.isValid) {
+      setInvalidUids(serializedResult.invalidUids)
       return
     }
     setInvalidUids([])
-    onSave?.(serialized.ast)
+    onSave?.(serializedResult.ast)
   }
 
   return (

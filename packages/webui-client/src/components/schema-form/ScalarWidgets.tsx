@@ -10,6 +10,7 @@ import {
   StudioSwitch,
   StudioTextarea,
 } from '../ui/index.ts'
+import { joinClassNames } from '../ui/ui-helpers.ts'
 import {
   KvTableField,
   type NestedFieldRendererDelegate,
@@ -36,7 +37,20 @@ const SMALL_NUMBER_STEP = 0.05
 const CODE_TEXTAREA_ROWS = 5
 const DEFAULT_TEXTAREA_ROWS = 3
 const DEFAULT_COLOR_HEX = '#4f46e5'
+const COLOR_TEXT_INPUT_ARIA_LABEL = '色值'
 const UNSPECIFIED_SELECT_OPTION_LABEL = '（未指定 / 默认）'
+const SEGMENTED_LAYOUT_ID_PREFIX = 'schema-seg-'
+const RADIO_LAYOUT_ID_PREFIX = 'schema-radio-'
+const UNIT_TRAILING_CLASS = 'studio-mono text-xs text-[var(--studio-ink-muted)] select-none'
+const SELECTED_OPTION_CLASS =
+  'border-[var(--studio-accent-border)] bg-[var(--studio-accent-soft)] text-[var(--studio-accent-ink)] font-medium'
+const UNSELECTED_RADIO_OPTION_CLASS =
+  'border-[var(--studio-hairline-strong)] bg-[var(--studio-surface)] text-[var(--studio-ink-secondary)] hover:bg-[var(--studio-surface-hover)] hover:text-[var(--studio-ink-primary)]'
+const RADIO_OPTION_BASE_CLASS =
+  'studio-press inline-flex items-center gap-1.5 h-8 px-3 text-xs rounded-[var(--studio-radius-sm)] border cursor-pointer select-none'
+const DISABLED_OPTION_CLASS = 'opacity-50 pointer-events-none'
+const COLOR_PICKER_SWATCH_CLASS =
+  'h-9 w-11 shrink-0 p-0.5 rounded-[var(--studio-radius-sm)] border border-[var(--studio-hairline-strong)] bg-[var(--studio-surface)] cursor-pointer disabled:opacity-50'
 
 /** Parameters passed into {@link renderScalarWidget} for non-object schema fields. */
 export interface ScalarWidgetRenderParams {
@@ -56,12 +70,17 @@ export interface ScalarWidgetRenderParams {
 }
 
 function formatEnumOptionLabel(option: unknown): string {
-  return typeof option === 'string' ? option : String(option)
+  return String(option)
 }
 
 function resolveMatchingOptionValue(options: readonly unknown[], serializedKey: string): unknown {
-  const matched = options.find((option) => String(option) === serializedKey)
-  return matched !== undefined ? matched : serializedKey
+  return options.find((option) => String(option) === serializedKey) ?? serializedKey
+}
+
+function resolveSliderValue(value: unknown, schema: JsonSchemaNode): number {
+  if (typeof value === 'number') return value
+  if (typeof schema.default === 'number') return schema.default
+  return schema.minimum ?? DEFAULT_SLIDER_MIN
 }
 
 function resolveNumberStep(schema: JsonSchemaNode): number {
@@ -76,9 +95,7 @@ function resolveNumberStep(schema: JsonSchemaNode): number {
 
 function renderUnitTrailing(unit: string | undefined): JSX.Element | undefined {
   if (!unit) return undefined
-  return (
-    <span className="studio-mono text-xs text-[var(--studio-ink-muted)] select-none">{unit}</span>
-  )
+  return <span className={UNIT_TRAILING_CLASS}>{unit}</span>
 }
 
 function renderSwitchControl(params: {
@@ -126,7 +143,7 @@ function renderSegmentedControl(params: {
         onChange={(nextKey) => params.onChange(resolveMatchingOptionValue(params.options, nextKey))}
         layoutGroupId={params.layoutGroupId}
         ariaLabel={params.label}
-        size="sm"
+        size="md"
       />
     </div>
   )
@@ -156,11 +173,11 @@ function renderRadioControl(params: {
         return (
           <label
             key={optionKey}
-            className={`studio-press inline-flex items-center gap-1.5 h-7 px-3 text-xs rounded-full border cursor-pointer select-none ${
-              isActive
-                ? 'border-[var(--studio-accent-border)] bg-[var(--studio-accent-soft)] text-[var(--studio-accent-ink)] font-medium'
-                : 'border-[var(--studio-hairline-strong)] bg-[var(--studio-surface)] text-[var(--studio-ink-secondary)] hover:bg-[var(--studio-surface-hover)] hover:text-[var(--studio-ink-primary)]'
-            } ${params.isDisabled ? 'opacity-50 pointer-events-none' : ''}`}
+            className={joinClassNames(
+              RADIO_OPTION_BASE_CLASS,
+              isActive ? SELECTED_OPTION_CLASS : UNSELECTED_RADIO_OPTION_CLASS,
+              params.isDisabled && DISABLED_OPTION_CLASS,
+            )}
           >
             <input
               type="radio"
@@ -193,20 +210,16 @@ function renderMultiSelectControl(params: {
           <StudioButton
             key={optionKey}
             variant="secondary"
-            size="xs"
+            size="sm"
             aria-pressed={isSelected}
             disabled={params.isDisabled}
             onClick={() => {
               const nextSelection = isSelected
-                ? params.value.filter((item) => item !== option)
+                ? params.value.filter((selectedOption) => selectedOption !== option)
                 : [...params.value, option]
               params.onChange(nextSelection)
             }}
-            className={
-              isSelected
-                ? 'border-[var(--studio-accent-border)] bg-[var(--studio-accent-soft)] text-[var(--studio-accent-ink)] font-medium'
-                : undefined
-            }
+            className={isSelected ? SELECTED_OPTION_CLASS : undefined}
           >
             {formatEnumOptionLabel(option)}
           </StudioButton>
@@ -249,7 +262,7 @@ function renderNumberControl(params: {
   readonly onChange: (nextValue: number | undefined) => void
 }): JSX.Element {
   const formattedValue =
-    typeof params.value === 'number' && !Number.isNaN(params.value) ? String(params.value) : ''
+    typeof params.value === 'number' && Number.isFinite(params.value) ? String(params.value) : ''
   return (
     <div data-schema-widget="number" className="w-full">
       <StudioInput
@@ -270,7 +283,7 @@ function renderNumberControl(params: {
             return
           }
           const parsedNumber = Number(trimmedText)
-          if (!Number.isNaN(parsedNumber)) params.onChange(parsedNumber)
+          if (Number.isFinite(parsedNumber)) params.onChange(parsedNumber)
         }}
       />
     </div>
@@ -286,7 +299,7 @@ function renderChoiceWidget(
   switch (field.widget) {
     case 'segmented':
       return renderSegmentedControl({
-        layoutGroupId: `schema-seg-${controlId}`,
+        layoutGroupId: `${SEGMENTED_LAYOUT_ID_PREFIX}${controlId}`,
         label: field.label,
         options: field.enumValues ?? [],
         value: value ?? schema.default,
@@ -295,7 +308,7 @@ function renderChoiceWidget(
       })
     case 'radio':
       return renderRadioControl({
-        layoutGroupId: `schema-radio-${controlId}`,
+        layoutGroupId: `${RADIO_LAYOUT_ID_PREFIX}${controlId}`,
         label: field.label,
         options: field.enumValues ?? [],
         value: value ?? schema.default,
@@ -336,6 +349,38 @@ function renderChoiceWidget(
   }
 }
 
+function renderColorControl(params: {
+  readonly id: string
+  readonly value: unknown
+  readonly isDisabled: boolean
+  readonly onChange: (nextValue: string) => void
+}): JSX.Element {
+  const stringValue = typeof params.value === 'string' ? params.value : ''
+  const hexColor = stringValue.length > 0 ? stringValue : DEFAULT_COLOR_HEX
+  return (
+    <div data-schema-widget="color" className="flex w-full items-center gap-2">
+      <input
+        id={params.id}
+        type="color"
+        disabled={params.isDisabled}
+        value={hexColor}
+        onChange={(event) => params.onChange(event.target.value)}
+        className={COLOR_PICKER_SWATCH_CLASS}
+      />
+      <StudioInput
+        type="text"
+        isMono
+        aria-label={COLOR_TEXT_INPUT_ARIA_LABEL}
+        disabled={params.isDisabled}
+        value={stringValue}
+        placeholder={DEFAULT_COLOR_HEX}
+        onChange={(event) => params.onChange(event.target.value)}
+        className="flex-1"
+      />
+    </div>
+  )
+}
+
 function renderCollectionOrTextWidget(
   params: ScalarWidgetRenderParams,
   emitChange: (nextValue: unknown) => void,
@@ -346,7 +391,7 @@ function renderCollectionOrTextWidget(
     case 'tags':
       return (
         <TagsField
-          value={Array.isArray(value) ? value.map((item) => String(item)) : []}
+          value={Array.isArray(value) ? value.map(String) : []}
           onChange={emitChange}
           placeholder={schema.placeholder}
           isDisabled={isDisabled}
@@ -390,31 +435,13 @@ function renderCollectionOrTextWidget(
           onChange={(event) => emitChange(event.target.value)}
         />
       )
-    case 'color': {
-      const hexColor = typeof value === 'string' && value.length > 0 ? value : DEFAULT_COLOR_HEX
-      return (
-        <div data-schema-widget="color" className="flex w-full items-center gap-2">
-          <input
-            id={controlId}
-            type="color"
-            disabled={isDisabled}
-            value={hexColor}
-            onChange={(event) => emitChange(event.target.value)}
-            className="h-9 w-11 shrink-0 p-0.5 rounded-[var(--studio-radius-sm)] border border-[var(--studio-hairline-strong)] bg-[var(--studio-surface)] cursor-pointer disabled:opacity-50"
-          />
-          <StudioInput
-            type="text"
-            isMono
-            aria-label="色值"
-            disabled={isDisabled}
-            value={typeof value === 'string' ? value : ''}
-            placeholder={DEFAULT_COLOR_HEX}
-            onChange={(event) => emitChange(event.target.value)}
-            className="flex-1"
-          />
-        </div>
-      )
-    }
+    case 'color':
+      return renderColorControl({
+        id: controlId,
+        value,
+        isDisabled,
+        onChange: emitChange,
+      })
     default: {
       const displayValue = value === undefined ? '' : String(value)
       return (
@@ -487,17 +514,11 @@ export function renderScalarWidget(params: ScalarWidgetRenderParams): JSX.Elemen
     )
   }
   if (field.widget === 'slider') {
-    const sliderValue =
-      typeof value === 'number'
-        ? value
-        : typeof schema.default === 'number'
-          ? schema.default
-          : (schema.minimum ?? DEFAULT_SLIDER_MIN)
     return renderSliderControl({
       id: controlId,
       label: field.label,
       schema,
-      value: sliderValue,
+      value: resolveSliderValue(value, schema),
       isDisabled,
       onChange: emitChange,
     })

@@ -48,17 +48,29 @@ import {
   StudioButton,
   StudioCheckbox,
   StudioCollapse,
+  StudioInput,
   useStudioToast,
 } from './ui/index.ts'
 
 const DEFAULT_DRY_RUN_PLATFORM = 'onebot'
 const DEFAULT_DRY_RUN_GUILD_ID = '10086'
 const GUILD_CHIP_INPUT_PLACEHOLDER = '输入或粘贴群号（支持逗号、空格、换行批量粘贴）…'
+const EMPTY_GUILD_SCOPE_ERROR = '请至少填写一个群号或勾选一个限定平台后再保存。'
+const INCOMPLETE_ADVANCED_RULE_ERROR = '高级条件存在未填写完整的项，请补全后再保存。'
+const SAVE_SCOPE_ERROR_FALLBACK = '保存生效范围失败'
+const HIT_TEST_ERROR_FALLBACK = '规则命中测试失败'
 
 const MODE_CARD_BASE_CLASS =
   'studio-press p-3 rounded-[var(--studio-radius-sm)] border text-left space-y-1 cursor-pointer disabled:opacity-60'
 const MODE_CARD_IDLE_CLASS =
   'border-[var(--studio-hairline)] bg-[var(--studio-canvas)] hover:bg-[var(--studio-surface-hover)]'
+const PLATFORM_CHIP_IDLE_CLASS =
+  'border-[var(--studio-hairline)] bg-[var(--studio-surface)] text-[var(--studio-ink-secondary)]'
+
+const CUSTOM_MODE_CARD = {
+  title: '自定义规则',
+  description: '按多字段组合精细匹配条件',
+} as const
 
 interface QuickModeCardSpec {
   readonly mode: Exclude<PluginScopePresetMode, 'custom'>
@@ -151,14 +163,42 @@ function PlatformCheckboxes(props: {
               label={<span className="studio-mono text-xs">{platform}</span>}
               onCheckedChange={() => togglePlatform(platform)}
               className={`px-2.5 py-1 rounded-[var(--studio-radius-xs)] border ${
-                isChecked
-                  ? STUDIO_TONE_CLASSES.accent
-                  : 'border-[var(--studio-hairline)] bg-[var(--studio-surface)] text-[var(--studio-ink-secondary)]'
+                isChecked ? STUDIO_TONE_CLASSES.accent : PLATFORM_CHIP_IDLE_CLASS
               }`}
             />
           )
         })}
       </div>
+    </div>
+  )
+}
+
+function buildDryRunInput(platform: string, guildId: string, isDirect: boolean): FilterEvalInput {
+  const trimmedPlatform = platform.trim()
+  const trimmedGuildId = guildId.trim()
+  const baseInput: FilterEvalInput = {
+    ...(trimmedPlatform.length > 0 ? { platform: trimmedPlatform } : {}),
+    isDirect,
+  }
+  if (isDirect || trimmedGuildId.length === 0) return baseInput
+  return { ...baseInput, guildId: trimmedGuildId }
+}
+
+function HitTestVerdictBanner(props: {
+  readonly verdict: ControlPlanePluginDryRunResult | null
+}): JSX.Element | null {
+  const { verdict } = props
+  if (!verdict) return null
+  return (
+    <div
+      data-testid="plugin-scope-dry-run-verdict"
+      className={`px-3 py-2 text-xs rounded-[var(--studio-radius-sm)] border flex flex-wrap items-center gap-2 ${
+        verdict.matched ? STUDIO_TONE_CLASSES.ok : STUDIO_TONE_CLASSES.danger
+      }`}
+    >
+      <LunarDiamondDot tone={verdict.matched ? 'ok' : 'danger'} />
+      <span className="font-semibold">{verdict.matched ? '放行' : '拦截'}</span>
+      <span className="studio-mono text-[11px]">{verdict.reason}</span>
     </div>
   )
 }
@@ -175,27 +215,19 @@ function InlineHitTestBar(props: {
   const [testError, setTestError] = useState<string | null>(null)
 
   const hitTestMutation = useMutation({
-    mutationFn: () => {
-      const client = requireRpcClient(props.rpcClient)
-      const input: FilterEvalInput = {
-        ...(platform.trim() ? { platform: platform.trim() } : {}),
-        ...(isDirect
-          ? { isDirect: true }
-          : { isDirect: false, ...(guildId.trim() ? { guildId: guildId.trim() } : {}) }),
-      }
-      return client.call('filters/dryRunPlugin', {
+    mutationFn: () =>
+      requireRpcClient(props.rpcClient).call('filters/dryRunPlugin', {
         pluginId: props.pluginId,
         staticAst: props.currentAst,
-        input,
-      })
-    },
-    onSuccess: (result) => {
+        input: buildDryRunInput(platform, guildId, isDirect),
+      }),
+    onSuccess: (dryRunResult) => {
       setTestError(null)
-      setVerdict(result)
+      setVerdict(dryRunResult)
     },
     onError: (error) => {
       setVerdict(null)
-      setTestError(extractErrorMessage(error, '规则命中测试失败'))
+      setTestError(extractErrorMessage(error, HIT_TEST_ERROR_FALLBACK))
     },
   })
 
@@ -203,27 +235,31 @@ function InlineHitTestBar(props: {
     <div className="pt-3 studio-hairline-t space-y-2">
       <div className="text-[11px] font-medium text-[var(--studio-ink-muted)]">规则命中测试</div>
       <div className="flex flex-wrap items-center gap-2 text-xs">
-        <input
+        <StudioInput
           type="text"
+          size="sm"
+          isMono
           aria-label="模拟平台"
           value={platform}
           onChange={(event) => setPlatform(event.target.value)}
           placeholder="平台，如 onebot"
-          className="studio-input studio-mono w-32"
+          className="w-32"
         />
-        <input
+        <StudioInput
           type="text"
+          size="sm"
+          isMono
           aria-label="模拟群号"
           disabled={isDirect}
           value={guildId}
           onChange={(event) => setGuildId(event.target.value)}
           placeholder="群号，如 10086"
-          className="studio-input studio-mono w-36"
+          className="w-36"
         />
         <StudioCheckbox isChecked={isDirect} onCheckedChange={setIsDirect} label="模拟私聊" />
         <StudioButton
           variant="secondary"
-          size="xs"
+          size="sm"
           icon={Play}
           isLoading={hitTestMutation.isPending}
           disabled={!props.rpcClient}
@@ -237,18 +273,7 @@ function InlineHitTestBar(props: {
           {testError}
         </div>
       )}
-      {verdict && (
-        <div
-          data-testid="plugin-scope-dry-run-verdict"
-          className={`px-3 py-2 text-xs rounded-[var(--studio-radius-sm)] border flex flex-wrap items-center gap-2 ${
-            verdict.matched ? STUDIO_TONE_CLASSES.ok : STUDIO_TONE_CLASSES.danger
-          }`}
-        >
-          <LunarDiamondDot tone={verdict.matched ? 'ok' : 'danger'} />
-          <span className="font-semibold">{verdict.matched ? '放行' : '拦截'}</span>
-          <span className="studio-mono text-[11px]">{verdict.reason}</span>
-        </div>
-      )}
+      <HitTestVerdictBanner verdict={verdict} />
     </div>
   )
 }
@@ -305,8 +330,8 @@ function QuickModeCardGrid(props: {
       ))}
       <ScopeModeCardButton
         icon={SlidersHorizontal}
-        title="自定义规则"
-        description="按多字段组合精细匹配条件"
+        title={CUSTOM_MODE_CARD.title}
+        description={CUSTOM_MODE_CARD.description}
         isSelected={props.mode === PluginScopePresetMode.CUSTOM}
         isReadOnly={props.isReadOnly}
         onClick={props.onSelectCustomMode}
@@ -368,6 +393,145 @@ function AdvancedConditionsSection(props: {
   )
 }
 
+function useSaveScopeMutation(params: {
+  readonly entryId: string
+  readonly expectedRev: number
+  readonly rpcClient?: ControlPlaneRpcClient
+  readonly onError: (message: string | null) => void
+  readonly onFilterSaved?: () => void
+}) {
+  const queryClient = useQueryClient()
+  const toast = useStudioToast()
+
+  return useMutation({
+    mutationFn: (filterToSave: FilterAst | null) =>
+      requireRpcClient(params.rpcClient).call('plugins/updateEntry', {
+        expectedRev: params.expectedRev,
+        entryId: params.entryId,
+        summary: `Update plugin scope filter for ${params.entryId}`,
+        patch: { filter: filterToSave },
+      }),
+    onSuccess: () => {
+      params.onError(null)
+      toast({ tone: 'success', message: `已保存「${params.entryId}」的生效范围` })
+      void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.pluginsCatalog })
+      void queryClient.invalidateQueries({
+        queryKey: STUDIO_QUERY_KEYS.pluginDetail(params.entryId),
+      })
+      params.onFilterSaved?.()
+    },
+    onError: (error) => {
+      params.onError(extractErrorMessage(error, SAVE_SCOPE_ERROR_FALLBACK))
+    },
+  })
+}
+
+function GuildScopeOptions(props: {
+  readonly mode: PluginScopePresetMode
+  readonly guildIds: readonly string[]
+  readonly platforms: readonly string[]
+  readonly isGroupOnly: boolean
+  readonly isReadOnly: boolean
+  readonly onChangeGuildIds: (nextGuildIds: readonly string[]) => void
+  readonly onChangePlatforms: (nextPlatforms: readonly string[]) => void
+  readonly onChangeGroupOnly: (isGroupOnly: boolean) => void
+}): JSX.Element | null {
+  if (!isGuildListMode(props.mode)) return null
+  return (
+    <div className="space-y-3 pt-2 studio-hairline-t">
+      <BulkChipInput
+        values={props.guildIds}
+        inputAriaLabel="批量输入群号"
+        removeAriaLabelPrefix="移除群号 "
+        emptyPlaceholder={GUILD_CHIP_INPUT_PLACEHOLDER}
+        filledPlaceholder={GUILD_CHIP_INPUT_PLACEHOLDER}
+        formatDuplicateHint={(count) => `已忽略 ${count} 个重复群号`}
+        isInputMonospace
+        isReadOnly={props.isReadOnly}
+        onChange={props.onChangeGuildIds}
+      />
+      <PlatformCheckboxes
+        selectedPlatforms={props.platforms}
+        isReadOnly={props.isReadOnly}
+        onChange={props.onChangePlatforms}
+      />
+      {props.mode === PluginScopePresetMode.GUILD_BLOCKLIST && (
+        <StudioCheckbox
+          isChecked={props.isGroupOnly}
+          disabled={props.isReadOnly}
+          onCheckedChange={props.onChangeGroupOnly}
+          label="同时限制为仅群聊生效（排除私聊）"
+        />
+      )}
+    </div>
+  )
+}
+
+function QuickScopeSection(props: {
+  readonly mode: PluginScopePresetMode
+  readonly currentAst: FilterAst | null
+  readonly ruleCount: number
+  readonly guildIds: readonly string[]
+  readonly platforms: readonly string[]
+  readonly isGroupOnly: boolean
+  readonly scopeError: string | null
+  readonly hasRpcClient: boolean
+  readonly isReadOnly: boolean
+  readonly isSaving: boolean
+  readonly onSelectQuickMode: (nextMode: QuickModeCardSpec['mode']) => void
+  readonly onSelectCustomMode: () => void
+  readonly onChangeGuildIds: (nextGuildIds: readonly string[]) => void
+  readonly onChangePlatforms: (nextPlatforms: readonly string[]) => void
+  readonly onChangeGroupOnly: (isGroupOnly: boolean) => void
+  readonly onSave: () => void
+}): JSX.Element {
+  return (
+    <section className="studio-crystal p-4 space-y-4">
+      <div className="flex flex-wrap items-center justify-between gap-2">
+        <div className="space-y-0.5">
+          <h3 className="studio-title text-xs">快捷生效范围</h3>
+          <p className="text-[11px] text-[var(--studio-ink-muted)]">
+            当前规则：{summarizePluginScope(props.currentAst, props.ruleCount)}
+          </p>
+        </div>
+        {!props.isReadOnly && (
+          <StudioButton
+            variant="primary"
+            size="sm"
+            icon={Save}
+            data-testid="plugin-scope-save-btn"
+            isLoading={props.isSaving}
+            disabled={!props.hasRpcClient}
+            onClick={props.onSave}
+          >
+            保存生效范围
+          </StudioButton>
+        )}
+      </div>
+
+      <QuickModeCardGrid
+        mode={props.mode}
+        isReadOnly={props.isReadOnly}
+        onSelectQuickMode={props.onSelectQuickMode}
+        onSelectCustomMode={props.onSelectCustomMode}
+      />
+
+      <GuildScopeOptions
+        mode={props.mode}
+        guildIds={props.guildIds}
+        platforms={props.platforms}
+        isGroupOnly={props.isGroupOnly}
+        isReadOnly={props.isReadOnly}
+        onChangeGuildIds={props.onChangeGuildIds}
+        onChangePlatforms={props.onChangePlatforms}
+        onChangeGroupOnly={props.onChangeGroupOnly}
+      />
+
+      <ScopeErrorAlert message={props.scopeError} />
+    </section>
+  )
+}
+
 /**
  * Progressive 3-layer per-plugin scope & filter configuration panel:
  * 1. Quick visual preset cards + bulk-paste guild chips
@@ -379,8 +543,6 @@ function AdvancedConditionsSection(props: {
  */
 export function PluginScopeFilterPanel(props: PluginScopeFilterPanelProps): JSX.Element {
   const { entry, expectedRev, rpcClient, isReadOnly = false, onFilterSaved } = props
-  const queryClient = useQueryClient()
-  const toast = useStudioToast()
   const initialAst = useMemo(() => coerceEntryFilterAst(entry.filter), [entry.filter])
   const initialPreset = useMemo(() => decompileFilterToPreset(initialAst), [initialAst])
 
@@ -398,33 +560,20 @@ export function PluginScopeFilterPanel(props: PluginScopeFilterPanelProps): JSX.
 
   const currentAst = useMemo(() => {
     if (mode === PluginScopePresetMode.CUSTOM) {
-      const serialized = serializeEditorTreeToAst(editorTree)
-      return serialized.isValid ? serialized.ast : null
+      const serializedResult = serializeEditorTreeToAst(editorTree)
+      return serializedResult.isValid ? serializedResult.ast : null
     }
     return compilePresetToFilter({ mode, guildIds, platforms, isGroupOnly })
   }, [editorTree, guildIds, isGroupOnly, mode, platforms])
 
   const channelRulesQuery = useChannelRulesQuery(entry.id, rpcClient)
   const ruleCount = channelRulesQuery.data?.items.length ?? 0
-
-  const saveScopeMutation = useMutation({
-    mutationFn: (filterToSave: FilterAst | null) =>
-      requireRpcClient(rpcClient).call('plugins/updateEntry', {
-        expectedRev,
-        entryId: entry.id,
-        summary: `Update plugin scope filter for ${entry.id}`,
-        patch: { filter: filterToSave },
-      }),
-    onSuccess: () => {
-      setScopeError(null)
-      toast({ tone: 'success', message: `已保存「${entry.id}」的生效范围` })
-      void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.pluginsCatalog })
-      void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.pluginDetail(entry.id) })
-      onFilterSaved?.()
-    },
-    onError: (error) => {
-      setScopeError(extractErrorMessage(error, '保存生效范围失败'))
-    },
+  const saveScopeMutation = useSaveScopeMutation({
+    entryId: entry.id,
+    expectedRev,
+    rpcClient,
+    onError: setScopeError,
+    onFilterSaved,
   })
 
   const handleSelectQuickMode = (nextMode: QuickModeCardSpec['mode']): void => {
@@ -436,11 +585,11 @@ export function PluginScopeFilterPanel(props: PluginScopeFilterPanelProps): JSX.
 
   const handleSaveScope = (): void => {
     if (isGuildListMode(mode) && guildIds.length === 0 && platforms.length === 0) {
-      setScopeError('请至少填写一个群号或勾选一个限定平台后再保存。')
+      setScopeError(EMPTY_GUILD_SCOPE_ERROR)
       return
     }
     if (mode === PluginScopePresetMode.CUSTOM && currentAst === null) {
-      setScopeError('高级条件存在未填写完整的项，请补全后再保存。')
+      setScopeError(INCOMPLETE_ADVANCED_RULE_ERROR)
       return
     }
     setScopeError(null)
@@ -449,70 +598,27 @@ export function PluginScopeFilterPanel(props: PluginScopeFilterPanelProps): JSX.
 
   return (
     <div className="space-y-4">
-      <section className="studio-crystal p-4 space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="space-y-0.5">
-            <h3 className="studio-title text-xs">快捷生效范围</h3>
-            <p className="text-[11px] text-[var(--studio-ink-muted)]">
-              当前规则：{summarizePluginScope(currentAst, ruleCount)}
-            </p>
-          </div>
-          {!isReadOnly && (
-            <StudioButton
-              variant="primary"
-              size="sm"
-              icon={Save}
-              data-testid="plugin-scope-save-btn"
-              isLoading={saveScopeMutation.isPending}
-              disabled={!rpcClient}
-              onClick={handleSaveScope}
-            >
-              保存生效范围
-            </StudioButton>
-          )}
-        </div>
-
-        <QuickModeCardGrid
-          mode={mode}
-          isReadOnly={isReadOnly}
-          onSelectQuickMode={handleSelectQuickMode}
-          onSelectCustomMode={() => {
-            setMode(PluginScopePresetMode.CUSTOM)
-            setIsAdvancedOpen(true)
-          }}
-        />
-
-        {isGuildListMode(mode) && (
-          <div className="space-y-3 pt-2 studio-hairline-t">
-            <BulkChipInput
-              values={guildIds}
-              inputAriaLabel="批量输入群号"
-              removeAriaLabelPrefix="移除群号 "
-              emptyPlaceholder={GUILD_CHIP_INPUT_PLACEHOLDER}
-              filledPlaceholder={GUILD_CHIP_INPUT_PLACEHOLDER}
-              formatDuplicateHint={(count) => `已忽略 ${count} 个重复群号`}
-              isInputMonospace
-              isReadOnly={isReadOnly}
-              onChange={setGuildIds}
-            />
-            <PlatformCheckboxes
-              selectedPlatforms={platforms}
-              isReadOnly={isReadOnly}
-              onChange={setPlatforms}
-            />
-            {mode === PluginScopePresetMode.GUILD_BLOCKLIST && (
-              <StudioCheckbox
-                isChecked={isGroupOnly}
-                disabled={isReadOnly}
-                onCheckedChange={setIsGroupOnly}
-                label="同时限制为仅群聊生效（排除私聊）"
-              />
-            )}
-          </div>
-        )}
-
-        <ScopeErrorAlert message={scopeError} />
-      </section>
+      <QuickScopeSection
+        mode={mode}
+        currentAst={currentAst}
+        ruleCount={ruleCount}
+        guildIds={guildIds}
+        platforms={platforms}
+        isGroupOnly={isGroupOnly}
+        scopeError={scopeError}
+        hasRpcClient={Boolean(rpcClient)}
+        isReadOnly={isReadOnly}
+        isSaving={saveScopeMutation.isPending}
+        onSelectQuickMode={handleSelectQuickMode}
+        onSelectCustomMode={() => {
+          setMode(PluginScopePresetMode.CUSTOM)
+          setIsAdvancedOpen(true)
+        }}
+        onChangeGuildIds={setGuildIds}
+        onChangePlatforms={setPlatforms}
+        onChangeGroupOnly={setIsGroupOnly}
+        onSave={handleSaveScope}
+      />
 
       <ScopeChannelOverridesSection
         entryId={entry.id}
