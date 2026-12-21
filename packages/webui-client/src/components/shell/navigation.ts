@@ -19,6 +19,9 @@ import {
 } from 'lucide-react'
 import type { ComponentType } from 'react'
 import {
+  APP_TAB_PREFIX,
+  canPluginHaveScopeTab,
+  createScopeSubShortcut,
   findPluginSubShortcut,
   getPluginSubShortcuts,
   PLUGIN_PACKAGE_MEMORY,
@@ -28,6 +31,7 @@ import {
   TAB_FILTERS,
   TAB_MEMORY,
   TAB_PERMISSIONS,
+  TAB_SCOPE,
 } from '../../lib/plugin-workbench-tabs.ts'
 import { isPluginIdMatchingPackage, type StudioRoute, StudioRouteKind } from '../../lib/router.ts'
 import type { LunarTone } from '../ui/index.ts'
@@ -36,6 +40,7 @@ const DEFAULT_NAV_PAGE_ORDER = 100
 const DEFAULT_SHELL_TITLE = '控制台'
 const SPLASH_SHELL_TITLE = '快速连接向导'
 const DEFAULT_CUSTOM_NAV_TITLE = '扩展页面'
+const SHELL_TITLE_SEPARATOR = ' · '
 
 /** Available top-level Studio navigation pages (preserved for backwards compatibility). */
 export const StudioPage = {
@@ -96,6 +101,7 @@ export const BUILTIN_PAGE_TO_ROUTE: Readonly<Record<StudioPage, StudioRoute>> = 
   [StudioPage.CUSTOM_NAV]: { kind: StudioRouteKind.CHAT },
 }
 
+/** Primary top-of-rail navigation entries always pinned above the plugin tree. */
 export const CORE_NAV_ITEMS: readonly NavItemDefinition[] = [
   {
     id: StudioPage.CHAT,
@@ -113,6 +119,7 @@ export const CORE_NAV_ITEMS: readonly NavItemDefinition[] = [
   },
 ]
 
+/** System operations & diagnostic navigation entries pinned at the bottom of the rail. */
 export const SYSTEM_OPS_NAV_ITEMS: readonly NavItemDefinition[] = [
   {
     id: StudioPage.DASHBOARD,
@@ -151,13 +158,6 @@ const STATIC_ROUTE_TITLES: Readonly<Partial<Record<StudioRouteKind, string>>> = 
   ),
 ])
 
-const LEGACY_PAGE_BY_SLUG: Readonly<Record<string, StudioPage>> = {
-  filters: StudioPage.FILTERS,
-  permissions: StudioPage.PERMISSIONS,
-  channels: StudioPage.CHANNELS,
-  memory: StudioPage.MEMORY,
-}
-
 const BUILTIN_ROUTE_TO_PAGE: Readonly<Record<string, StudioPage>> = {
   dashboard: StudioPage.DASHBOARD,
   plugins: StudioPage.PLUGINS,
@@ -192,7 +192,9 @@ const DYNAMIC_ICON_MAP: Readonly<Record<string, ComponentType<{ className?: stri
 }
 
 function toSubShortcutNavItem(shortcut: SubShortcutDefinition): NavItemDefinition {
-  const legacyPage = shortcut.legacyPageId ? LEGACY_PAGE_BY_SLUG[shortcut.legacyPageId] : undefined
+  const legacyPage = shortcut.legacyPageId
+    ? BUILTIN_ROUTE_TO_PAGE[shortcut.legacyPageId]
+    : undefined
   return {
     id: shortcut.id,
     targetPage: legacyPage,
@@ -236,10 +238,39 @@ export function resolvePluginStatusTone(plugin: ControlPlaneInstalledPluginSumma
 export function resolveVisiblePluginShortcuts(
   plugin: ControlPlaneInstalledPluginSummary,
   hasMemory: boolean,
+  manifestMcpApps?: readonly McpAppManifestEntry[],
 ): readonly SubShortcutDefinition[] {
+  if (plugin.entries.length === 0) return []
   const hasEnabledEntry = plugin.entries.some((entry) => entry.enabled)
-  if (plugin.packageName === PLUGIN_PACKAGE_MEMORY && !hasMemory && !hasEnabledEntry) return []
-  return getPluginSubShortcuts(plugin.packageName)
+  const staticShortcuts =
+    plugin.packageName === PLUGIN_PACKAGE_MEMORY && !hasMemory && !hasEnabledEntry
+      ? []
+      : getPluginSubShortcuts(plugin.packageName)
+  const shortcuts: SubShortcutDefinition[] = [...staticShortcuts]
+  const canShowScope = canPluginHaveScopeTab({
+    packageName: plugin.packageName,
+    category: plugin.manifest.category,
+    hasConfiguredEntry: true,
+    hasEntryFilter: plugin.entries.some((entry) => Boolean(entry.filter)),
+  })
+  if (canShowScope) {
+    shortcuts.push(createScopeSubShortcut(plugin.packageName))
+  }
+  for (const app of manifestMcpApps ?? []) {
+    if (!isPluginIdMatchingPackage(app.pluginId, plugin.packageName)) continue
+    shortcuts.push({
+      id: `${plugin.packageName}-app-${app.appId}`,
+      label: app.title,
+      icon: Blocks,
+      packageName: plugin.packageName,
+      tab: `${APP_TAB_PREFIX}${app.appId}`,
+    })
+  }
+  return shortcuts
+}
+
+function resolveBuiltinNavPage(navPage: WebuiNavPageRegistration): StudioPage | undefined {
+  return navPage.builtinRoute ? BUILTIN_ROUTE_TO_PAGE[navPage.builtinRoute] : undefined
 }
 
 function sortNavPages(
@@ -270,7 +301,7 @@ export function shouldShowExtensionsNavItem(params: {
 }
 
 function buildDynamicNavItem(navPage: WebuiNavPageRegistration): NavItemDefinition | null {
-  const builtinPage = navPage.builtinRoute ? BUILTIN_ROUTE_TO_PAGE[navPage.builtinRoute] : undefined
+  const builtinPage = resolveBuiltinNavPage(navPage)
   if (builtinPage !== undefined) {
     return {
       id: `nav-${navPage.id}`,
@@ -311,12 +342,10 @@ function resolvePluginShortcutNavItems(
   if (dynamicNavPages === undefined) {
     return hasMemory ? FALLBACK_PLUGIN_NAV_ITEMS : RUNTIME_SHORTCUT_NAV_ITEMS
   }
-  const result: NavItemDefinition[] = []
+  const navItems: NavItemDefinition[] = []
   const seenBuiltinPages = new Set<StudioPage>()
   for (const navPage of sortNavPages(dynamicNavPages)) {
-    const builtinPage = navPage.builtinRoute
-      ? BUILTIN_ROUTE_TO_PAGE[navPage.builtinRoute]
-      : undefined
+    const builtinPage = resolveBuiltinNavPage(navPage)
     if (builtinPage !== undefined) {
       if ((builtinPage === StudioPage.MEMORY && !hasMemory) || seenBuiltinPages.has(builtinPage)) {
         continue
@@ -324,12 +353,12 @@ function resolvePluginShortcutNavItems(
       seenBuiltinPages.add(builtinPage)
     }
     const navItem = buildDynamicNavItem(navPage)
-    if (navItem !== null) result.push(navItem)
+    if (navItem !== null) navItems.push(navItem)
   }
   if (hasMemory && !seenBuiltinPages.has(StudioPage.MEMORY)) {
-    result.push(...MEMORY_SHORTCUT_NAV_ITEMS)
+    navItems.push(...MEMORY_SHORTCUT_NAV_ITEMS)
   }
-  return result
+  return navItems
 }
 
 /** Resolve sidebar shortcut items rendered in the collapsed rail or non-tree fallback. */
@@ -337,17 +366,43 @@ export function resolveCollapsedShortcutItems(params: {
   readonly configuredPlugins?: readonly ControlPlaneInstalledPluginSummary[]
   readonly dynamicNavPages?: readonly WebuiNavPageRegistration[]
   readonly hasMemory: boolean
+  readonly manifestMcpApps?: readonly McpAppManifestEntry[]
 }): readonly NavItemDefinition[] {
   if (params.dynamicNavPages !== undefined) {
     return resolvePluginShortcutNavItems(params.dynamicNavPages, params.hasMemory)
   }
-  const configured = params.configuredPlugins
-  if (configured !== undefined && configured.length > 0) {
-    return configured.flatMap((plugin) =>
-      resolveVisiblePluginShortcuts(plugin, params.hasMemory).map(toSubShortcutNavItem),
+  const configuredPlugins = params.configuredPlugins
+  if (configuredPlugins !== undefined && configuredPlugins.length > 0) {
+    return configuredPlugins.flatMap((plugin) =>
+      resolveVisiblePluginShortcuts(plugin, params.hasMemory, params.manifestMcpApps)
+        .filter((shortcut) => shortcut.tab !== TAB_SCOPE)
+        .map(toSubShortcutNavItem),
     )
   }
   return resolvePluginShortcutNavItems(undefined, params.hasMemory)
+}
+
+function isDynamicNavPageCoveredByTree(
+  navPage: WebuiNavPageRegistration,
+  configuredPlugins: readonly ControlPlaneInstalledPluginSummary[],
+  hasMemory: boolean,
+  hasRuntimePlugin: boolean,
+  hasMemoryPlugin: boolean,
+): boolean {
+  const builtinPage = resolveBuiltinNavPage(navPage)
+  if (
+    (builtinPage === StudioPage.MEMORY && (!hasMemory || hasMemoryPlugin)) ||
+    (builtinPage !== undefined && RUNTIME_BUILTIN_PAGES.has(builtinPage) && hasRuntimePlugin)
+  ) {
+    return true
+  }
+  const targetPlugin = navPage.targetPlugin
+  return Boolean(
+    targetPlugin &&
+      configuredPlugins.some((plugin) =>
+        isPluginIdMatchingPackage(targetPlugin, plugin.packageName),
+      ),
+  )
 }
 
 /** Resolve dynamic nav pages that do not already nest under a configured plugin row. */
@@ -363,28 +418,23 @@ export function resolveStandaloneDynamicNavItems(
   const hasMemoryPlugin = configuredPlugins.some(
     (plugin) => plugin.packageName === PLUGIN_PACKAGE_MEMORY,
   )
-  const result: NavItemDefinition[] = []
+  const navItems: NavItemDefinition[] = []
   for (const navPage of sortNavPages(dynamicNavPages)) {
-    const builtinPage = navPage.builtinRoute
-      ? BUILTIN_ROUTE_TO_PAGE[navPage.builtinRoute]
-      : undefined
-    if (builtinPage !== undefined) {
-      if (builtinPage === StudioPage.MEMORY && (!hasMemory || hasMemoryPlugin)) continue
-      if (RUNTIME_BUILTIN_PAGES.has(builtinPage) && hasRuntimePlugin) continue
-    }
-    const targetPlugin = navPage.targetPlugin
     if (
-      targetPlugin &&
-      configuredPlugins.some((plugin) =>
-        isPluginIdMatchingPackage(targetPlugin, plugin.packageName),
+      isDynamicNavPageCoveredByTree(
+        navPage,
+        configuredPlugins,
+        hasMemory,
+        hasRuntimePlugin,
+        hasMemoryPlugin,
       )
     ) {
       continue
     }
     const navItem = buildDynamicNavItem(navPage)
-    if (navItem !== null) result.push(navItem)
+    if (navItem !== null) navItems.push(navItem)
   }
-  return result
+  return navItems
 }
 
 /** Check whether a route targets a specific plugin package and optional sub-tab. */
@@ -393,8 +443,12 @@ export function isMatchingPluginDetailRoute(
   packageName: string,
   tab?: string,
 ): boolean {
-  if (activeRoute?.kind !== StudioRouteKind.PLUGIN_DETAIL) return false
-  if (!isPluginIdMatchingPackage(activeRoute.packageName, packageName)) return false
+  if (
+    activeRoute?.kind !== StudioRouteKind.PLUGIN_DETAIL ||
+    !isPluginIdMatchingPackage(activeRoute.packageName, packageName)
+  ) {
+    return false
+  }
   return tab === undefined || activeRoute.tab === tab
 }
 
@@ -429,16 +483,40 @@ export function isNavItemActive(
   return activePage === navItem.targetPage
 }
 
+function resolvePluginDetailTabLabel(
+  packageName: string,
+  tabId: string | undefined,
+  manifestMcpApps: readonly McpAppManifestEntry[] | undefined,
+): string | undefined {
+  if (!tabId) return undefined
+  const shortcut = findPluginSubShortcut(packageName, tabId)
+  if (shortcut) return shortcut.label
+  if (!tabId.startsWith(APP_TAB_PREFIX) || !manifestMcpApps) return undefined
+  const appId = tabId.slice(APP_TAB_PREFIX.length)
+  return manifestMcpApps.find(
+    (app) => app.appId === appId && isPluginIdMatchingPackage(app.pluginId, packageName),
+  )?.title
+}
+
 function resolvePluginDetailTitle(
   route: Extract<StudioRoute, { readonly kind: typeof StudioRouteKind.PLUGIN_DETAIL }>,
   configuredPlugins: readonly ControlPlaneInstalledPluginSummary[] | undefined,
+  manifestMcpApps: readonly McpAppManifestEntry[] | undefined,
 ): string {
-  const matched = configuredPlugins?.find((plugin) =>
+  const matchedPlugin = configuredPlugins?.find((plugin) =>
     isPluginIdMatchingPackage(route.packageName, plugin.packageName),
   )
-  const baseName = matched?.manifest.displayName ?? route.packageName
-  const shortcut = findPluginSubShortcut(route.packageName, route.tab)
-  return shortcut ? `${baseName} · ${shortcut.label}` : baseName
+  const canonicalPackageName = matchedPlugin?.packageName ?? route.packageName
+  const baseName = matchedPlugin?.manifest.displayName || route.packageName
+  const tabLabel = resolvePluginDetailTabLabel(canonicalPackageName, route.tab, manifestMcpApps)
+  return tabLabel ? `${baseName}${SHELL_TITLE_SEPARATOR}${tabLabel}` : baseName
+}
+
+function findCustomNavPageTitle(
+  dynamicNavPages: readonly WebuiNavPageRegistration[] | undefined,
+  navPageId: string,
+): string | undefined {
+  return dynamicNavPages?.find((navPage) => navPage.id === navPageId)?.title
 }
 
 /** Resolve the title displayed inside the top bar for the active route or legacy page. */
@@ -447,26 +525,25 @@ export function resolveShellTitle(params: {
   readonly activePage: StudioPage
   readonly activeCustomNavPageId?: string | null
   readonly configuredPlugins?: readonly ControlPlaneInstalledPluginSummary[]
+  readonly manifestMcpApps?: readonly McpAppManifestEntry[]
   readonly dynamicNavPages?: readonly WebuiNavPageRegistration[]
   readonly hasMemory: boolean
 }): string {
-  const { activeRoute, configuredPlugins, dynamicNavPages } = params
+  const { activeRoute, configuredPlugins, manifestMcpApps, dynamicNavPages } = params
   if (activeRoute !== undefined) {
     if (activeRoute.kind === StudioRouteKind.PLUGIN_DETAIL) {
-      return resolvePluginDetailTitle(activeRoute, configuredPlugins)
+      return resolvePluginDetailTitle(activeRoute, configuredPlugins, manifestMcpApps)
     }
     if (activeRoute.kind === StudioRouteKind.CUSTOM_NAV) {
       return (
-        dynamicNavPages?.find((navPage) => navPage.id === activeRoute.navPageId)?.title ??
-        DEFAULT_CUSTOM_NAV_TITLE
+        findCustomNavPageTitle(dynamicNavPages, activeRoute.navPageId) ?? DEFAULT_CUSTOM_NAV_TITLE
       )
     }
     return STATIC_ROUTE_TITLES[activeRoute.kind] ?? DEFAULT_SHELL_TITLE
   }
   if (params.activePage === StudioPage.CUSTOM_NAV && params.activeCustomNavPageId) {
     return (
-      dynamicNavPages?.find((navPage) => navPage.id === params.activeCustomNavPageId)?.title ??
-      DEFAULT_SHELL_TITLE
+      findCustomNavPageTitle(dynamicNavPages, params.activeCustomNavPageId) ?? DEFAULT_SHELL_TITLE
     )
   }
   const allNavItems = [

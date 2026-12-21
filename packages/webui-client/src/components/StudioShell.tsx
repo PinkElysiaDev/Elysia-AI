@@ -181,6 +181,7 @@ export function StudioShell(props: StudioShellProps): JSX.Element {
     activePage: props.activePage,
     activeCustomNavPageId: props.activeCustomNavPageId,
     configuredPlugins: props.configuredPlugins,
+    manifestMcpApps: props.manifestMcpApps,
     dynamicNavPages: props.dynamicNavPages,
     hasMemory,
   })

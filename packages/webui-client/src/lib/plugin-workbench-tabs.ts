@@ -21,6 +21,23 @@ export const PLUGIN_PACKAGE_MCP = '@elysia-ai/plugin-mcp'
 /** Canonical package name of the unified LLM protocol gateway plugin. */
 export const PLUGIN_PACKAGE_LLM = '@elysia-ai/plugin-llm'
 
+const LLM_PLUGIN_CATEGORY = 'llm'
+
+/** Label shared by the workbench tab and sidebar sub-shortcut for scope & filter settings. */
+export const SCOPE_TAB_LABEL = '生效范围与过滤'
+
+/** Tab ID prefix reserved for plugin-owned sandboxed MCP App tabs. */
+export const APP_TAB_PREFIX = 'app:'
+
+/** Infrastructure plugin packages excluded from per-channel scope filtering by default. */
+export const INFRASTRUCTURE_PLUGIN_PACKAGES: ReadonlySet<string> = new Set([
+  '@elysia-ai/plugin-webui',
+  '@elysia-ai/plugin-database',
+  PLUGIN_PACKAGE_RUNTIME,
+  '@elysia-ai/plugin-agent',
+  '@elysia-ai/plugin-bot-agent',
+])
+
 /** Default workbench tab ID for standard configuration views. */
 export const TAB_CONFIG = 'config'
 
@@ -162,6 +179,40 @@ export function getPluginSubShortcuts(packageName: string): readonly SubShortcut
 }
 
 /**
+ * Determine whether a plugin qualifies for the per-instance `生效范围与过滤` tab and sidebar row.
+ *
+ * @param params - Plugin package identity, category, and entry configuration state.
+ * @returns `true` when the scope tab should be exposed for this plugin.
+ */
+export function canPluginHaveScopeTab(params: {
+  readonly packageName: string
+  readonly category: string
+  readonly hasConfiguredEntry: boolean
+  readonly hasEntryFilter?: boolean
+}): boolean {
+  if (!params.hasConfiguredEntry || INFRASTRUCTURE_PLUGIN_PACKAGES.has(params.packageName)) {
+    return false
+  }
+  return params.category !== LLM_PLUGIN_CATEGORY || Boolean(params.hasEntryFilter)
+}
+
+/**
+ * Build the sidebar sub-shortcut descriptor for a plugin's `生效范围与过滤` workbench tab.
+ *
+ * @param packageName - Canonical plugin package name.
+ * @returns Sub-shortcut pointing to `?tab=scope`.
+ */
+export function createScopeSubShortcut(packageName: string): SubShortcutDefinition {
+  return {
+    id: `${packageName}-scope`,
+    label: SCOPE_TAB_LABEL,
+    icon: Filter,
+    packageName,
+    tab: TAB_SCOPE,
+  }
+}
+
+/**
  * Look up a sub-shortcut matching a plugin package and tab identifier.
  *
  * @param packageName - Canonical plugin package name.
@@ -173,5 +224,12 @@ export function findPluginSubShortcut(
   tabId: string | undefined,
 ): SubShortcutDefinition | undefined {
   if (!tabId) return undefined
-  return getPluginSubShortcuts(packageName).find((shortcut) => shortcut.tab === tabId)
+  const matchedShortcut = getPluginSubShortcuts(packageName).find(
+    (shortcut) => shortcut.tab === tabId,
+  )
+  if (matchedShortcut) return matchedShortcut
+  if (tabId === TAB_SCOPE && !INFRASTRUCTURE_PLUGIN_PACKAGES.has(packageName)) {
+    return createScopeSubShortcut(packageName)
+  }
+  return undefined
 }

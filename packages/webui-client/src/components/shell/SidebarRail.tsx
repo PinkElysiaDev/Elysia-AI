@@ -15,7 +15,7 @@ import {
 } from '../../lib/motion.ts'
 import { PLUGIN_CATEGORIES } from '../../lib/plugin-categories.ts'
 import { resolveDefaultTabId, type SubShortcutDefinition } from '../../lib/plugin-workbench-tabs.ts'
-import { type StudioRoute, StudioRouteKind } from '../../lib/router.ts'
+import { isPluginIdMatchingPackage, type StudioRoute, StudioRouteKind } from '../../lib/router.ts'
 import { SlotHost, SlotKind, SlotScope } from '../../slots/index.ts'
 import { LunarDiamondDot, StudioButton } from '../ui/index.ts'
 import {
@@ -58,6 +58,9 @@ const SECTION_MODULES_LABEL = '功能模块'
 const SECTION_SYSTEM_OPS_LABEL = '系统运维'
 const DEFAULT_NAV_ICON_CLASS = 'w-4 h-4'
 const COMPACT_NAV_ICON_CLASS = 'w-3.5 h-3.5'
+const SIDEBAR_TOOLTIP_SIDE = 'right' as const
+const SIDEBAR_ROW_PAD_CLASS = 'px-3'
+const SIDEBAR_SUB_ROW_PAD_CLASS = 'px-2.5'
 const SIDEBAR_ROW_BASE_CLASS =
   'studio-press relative w-full h-8 flex items-center gap-2.5 overflow-hidden rounded-[var(--studio-radius-sm)] text-xs cursor-pointer'
 const SIDEBAR_ROW_ACTIVE_CLASS = 'text-[var(--studio-accent-ink)] font-medium'
@@ -111,11 +114,11 @@ function SidebarRow(props: {
 }): JSX.Element {
   const glideTransition = pickTransition(props.isReducedMotion, SPRING_GOSSAMER_GLIDE)
   const widthTransition = pickTransition(props.isReducedMotion, SPRING_WING_UNFOLD)
-  const horizontalPadClass = props.isSubRow ? 'px-2.5' : 'px-3'
+  const horizontalPadClass = props.isSubRow ? SIDEBAR_SUB_ROW_PAD_CLASS : SIDEBAR_ROW_PAD_CLASS
   const pillLayoutId = props.pillLayoutId ?? NAV_PILL_EXPANDED_LAYOUT_ID
 
   return (
-    <StudioTooltip label={props.label} side="right" isEnabled={props.isCollapsed}>
+    <StudioTooltip label={props.label} side={SIDEBAR_TOOLTIP_SIDE} isEnabled={props.isCollapsed}>
       <button
         type="button"
         data-testid={props.testId}
@@ -187,7 +190,7 @@ function SidebarHeader(props: {
         </span>
       </motion.div>
       <div className="shrink-0 ml-auto">
-        <StudioTooltip label={toggleLabel} side="right">
+        <StudioTooltip label={toggleLabel} side={SIDEBAR_TOOLTIP_SIDE}>
           <StudioButton
             variant="ghost"
             size="md"
@@ -205,7 +208,7 @@ function SidebarHeader(props: {
                 transition={iconTransition}
                 className="inline-flex items-center justify-center"
               >
-                <ToggleIcon className="w-3.5 h-3.5" />
+                <ToggleIcon className={COMPACT_NAV_ICON_CLASS} />
               </motion.span>
             </AnimatePresence>
           </StudioButton>
@@ -228,7 +231,7 @@ function PluginSubShortcutList(props: {
         return (
           <SidebarRow
             key={shortcut.id}
-            leading={<ShortcutIcon className="w-3.5 h-3.5" />}
+            leading={<ShortcutIcon className={COMPACT_NAV_ICON_CLASS} />}
             label={shortcut.label}
             isActive={isMatchingPluginDetailRoute(
               props.activeRoute,
@@ -238,6 +241,7 @@ function PluginSubShortcutList(props: {
             isCollapsed={false}
             isReducedMotion={props.isReducedMotion}
             isSubRow
+            testId={`sidebar-sub-${shortcut.packageName}-${shortcut.tab}`}
             onSelect={() => props.onNavigatePlugin(shortcut.packageName, shortcut.tab)}
           />
         )
@@ -248,6 +252,7 @@ function PluginSubShortcutList(props: {
 
 function ConfiguredPluginRow(props: {
   readonly plugin: ControlPlaneInstalledPluginSummary
+  readonly manifestMcpApps?: readonly McpAppManifestEntry[]
   readonly activeRoute?: StudioRoute
   readonly hasMemory: boolean
   readonly isReducedMotion: boolean
@@ -257,9 +262,9 @@ function ConfiguredPluginRow(props: {
   const defaultTabId = resolveDefaultTabId(plugin.packageName)
   const isPluginActive =
     props.activeRoute?.kind === StudioRouteKind.PLUGIN_DETAIL &&
-    isMatchingPluginDetailRoute(props.activeRoute, plugin.packageName) &&
+    isPluginIdMatchingPackage(props.activeRoute.packageName, plugin.packageName) &&
     (props.activeRoute.tab === undefined || props.activeRoute.tab === defaultTabId)
-  const shortcuts = resolveVisiblePluginShortcuts(plugin, props.hasMemory)
+  const shortcuts = resolveVisiblePluginShortcuts(plugin, props.hasMemory, props.manifestMcpApps)
 
   return (
     <div className="space-y-0.5">
@@ -286,6 +291,7 @@ function ConfiguredPluginRow(props: {
 
 function ConfiguredPluginTreeSection(props: {
   readonly configuredPlugins: readonly ControlPlaneInstalledPluginSummary[]
+  readonly manifestMcpApps?: readonly McpAppManifestEntry[]
   readonly dynamicNavPages?: readonly WebuiNavPageRegistration[]
   readonly activeRoute?: StudioRoute
   readonly activePage: StudioPage
@@ -320,6 +326,7 @@ function ConfiguredPluginTreeSection(props: {
               <ConfiguredPluginRow
                 key={plugin.packageName}
                 plugin={plugin}
+                manifestMcpApps={props.manifestMcpApps}
                 activeRoute={props.activeRoute}
                 hasMemory={props.hasMemory}
                 isReducedMotion={props.isReducedMotion}
@@ -338,7 +345,6 @@ function ConfiguredPluginTreeSection(props: {
             activeCustomNavPageId={props.activeCustomNavPageId}
             isSidebarCollapsed={false}
             isReducedMotion={props.isReducedMotion}
-            pillLayoutId={NAV_PILL_EXPANDED_LAYOUT_ID}
             iconClassName={COMPACT_NAV_ICON_CLASS}
             onNavigateItem={props.onNavigateNavItem}
           />
@@ -389,6 +395,7 @@ function SidebarNavGroup(props: {
 function SidebarMiddleSection(props: {
   readonly configuredPlugins: readonly ControlPlaneInstalledPluginSummary[]
   readonly collapsedShortcutItems: readonly NavItemDefinition[]
+  readonly manifestMcpApps?: readonly McpAppManifestEntry[]
   readonly dynamicNavPages?: readonly WebuiNavPageRegistration[]
   readonly activePage: StudioPage
   readonly activeRoute?: StudioRoute
@@ -422,6 +429,7 @@ function SidebarMiddleSection(props: {
         <motion.div key={MIDDLE_EXPANDED_KEY} {...middleMotionProps}>
           <ConfiguredPluginTreeSection
             configuredPlugins={props.configuredPlugins}
+            manifestMcpApps={props.manifestMcpApps}
             dynamicNavPages={props.dynamicNavPages}
             activeRoute={props.activeRoute}
             activePage={props.activePage}
@@ -482,7 +490,9 @@ function dispatchSidebarItemNavigation(navItem: NavItemDefinition, props: Sideba
   }
   if (navItem.customPageId !== undefined) {
     props.onSelectCustomNavPage?.(navItem.customPageId)
-  } else if (navItem.targetPage !== undefined) {
+    return
+  }
+  if (navItem.targetPage !== undefined) {
     props.onSelectPage(navItem.targetPage)
   }
 }
@@ -530,6 +540,7 @@ export function SidebarRail(props: SidebarRailProps): JSX.Element {
     configuredPlugins: props.configuredPlugins,
     dynamicNavPages: props.dynamicNavPages,
     hasMemory: props.hasMemory,
+    manifestMcpApps: props.manifestMcpApps,
   })
 
   return (
@@ -562,6 +573,7 @@ export function SidebarRail(props: SidebarRailProps): JSX.Element {
         <SidebarMiddleSection
           configuredPlugins={configuredPlugins}
           collapsedShortcutItems={collapsedShortcutItems}
+          manifestMcpApps={props.manifestMcpApps}
           dynamicNavPages={props.dynamicNavPages}
           activePage={props.activePage}
           activeRoute={props.activeRoute}
