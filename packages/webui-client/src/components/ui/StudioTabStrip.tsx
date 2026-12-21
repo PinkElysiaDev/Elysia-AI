@@ -7,10 +7,33 @@ const KEY_NEXT = 'ArrowRight'
 const KEY_PREVIOUS = 'ArrowLeft'
 const KEY_FIRST = 'Home'
 const KEY_LAST = 'End'
+const DEFAULT_SEGMENT_SIZE = 'md'
 
 const ACTIVE_ITEM_TEXT_CLASS = 'text-[var(--studio-ink-primary)] font-medium'
 const INACTIVE_ITEM_TEXT_CLASS =
   'text-[var(--studio-ink-muted)] hover:text-[var(--studio-ink-primary)]'
+const TAB_STRIP_BASE_CLASS = 'flex items-end gap-1 overflow-x-auto studio-hairline-b'
+const TAB_BUTTON_BASE_CLASS =
+  'studio-press relative inline-flex items-center gap-1.5 h-10 px-3.5 text-[13px] whitespace-nowrap cursor-pointer'
+const TAB_UNDERLINE_CLASS =
+  'absolute inset-x-2 -bottom-px h-[2px] rounded-full bg-[linear-gradient(90deg,var(--studio-gilt)_0%,var(--studio-crest-solid)_68%,var(--studio-accent)_100%)]'
+const SEGMENT_GROUP_BASE_CLASS =
+  'box-border m-0 min-w-0 items-center gap-0.5 p-0.5 rounded-[var(--studio-radius-sm)] bg-[var(--studio-surface-subtle)] border border-[var(--studio-hairline)] shadow-[inset_0_1px_2px_rgba(8,12,28,0.06)]'
+const SEGMENT_OPTION_BASE_CLASS =
+  'studio-press relative inline-flex items-center justify-center gap-1.5 rounded-[var(--studio-radius-xs)] whitespace-nowrap cursor-pointer'
+const SEGMENT_ACTIVE_KEY_CLASS =
+  'absolute inset-0 rounded-[var(--studio-radius-xs)] bg-[var(--studio-surface)] border border-[var(--studio-hairline)] shadow-[var(--studio-shadow-crystal)]'
+
+const SEGMENT_CONTAINER_SIZE_CLASS = { sm: 'h-8', md: 'h-9' } as const
+const SEGMENT_ITEM_SIZE_CLASS = {
+  sm: 'h-full px-2.5 text-xs',
+  md: 'h-full px-3.5 text-[13px]',
+} as const
+
+function useGlideTransition() {
+  const isReducedMotion = useReducedMotion()
+  return pickTransition(isReducedMotion, SPRING_GOSSAMER_GLIDE)
+}
 
 /**
  * Roving-focus keyboard handler shared by tab strips and segmented controls.
@@ -74,46 +97,42 @@ export interface StudioTabStripProps {
  * Page-level tab strip with a gliding selenite underline and arrow-key navigation.
  */
 export function StudioTabStrip(props: StudioTabStripProps): JSX.Element {
-  const isReducedMotion = useReducedMotion()
-  const glideTransition = pickTransition(isReducedMotion, SPRING_GOSSAMER_GLIDE)
-  const ids = props.items.map((item) => item.id)
-  const { registerItem, handleKeyDown } = useRovingSelection(ids, props.activeId, props.onSelect)
+  const glideTransition = useGlideTransition()
+  const tabIds = props.items.map((tab) => tab.id)
+  const { registerItem, handleKeyDown } = useRovingSelection(tabIds, props.activeId, props.onSelect)
   return (
     <div
       role="tablist"
       aria-label={props.ariaLabel}
       data-testid={props.testId}
       onKeyDown={handleKeyDown}
-      className={joinClassNames(
-        'flex items-end gap-1 overflow-x-auto studio-hairline-b',
-        props.className,
-      )}
+      className={joinClassNames(TAB_STRIP_BASE_CLASS, props.className)}
     >
-      {props.items.map((item) => {
-        const isActive = item.id === props.activeId
-        const Icon = item.icon
+      {props.items.map((tab) => {
+        const isActive = tab.id === props.activeId
+        const Icon = tab.icon
         return (
           <button
-            key={item.id}
-            ref={(element) => registerItem(item.id, element)}
+            key={tab.id}
+            ref={(element) => registerItem(tab.id, element)}
             type="button"
             role="tab"
             aria-selected={isActive}
             tabIndex={isActive ? 0 : -1}
-            onClick={() => props.onSelect(item.id)}
+            onClick={() => props.onSelect(tab.id)}
             className={joinClassNames(
-              'studio-press relative inline-flex items-center gap-1.5 h-10 px-3.5 text-[13px] whitespace-nowrap cursor-pointer',
+              TAB_BUTTON_BASE_CLASS,
               isActive ? ACTIVE_ITEM_TEXT_CLASS : INACTIVE_ITEM_TEXT_CLASS,
             )}
           >
             {Icon !== undefined && <Icon className="w-3.5 h-3.5" />}
-            {item.label}
-            {item.badge}
+            {tab.label}
+            {tab.badge}
             {isActive && (
               <motion.span
                 layoutId={`${props.layoutGroupId}-underline`}
                 transition={glideTransition}
-                className="absolute inset-x-2 -bottom-px h-[2px] rounded-full bg-[linear-gradient(90deg,var(--studio-gilt)_0%,var(--studio-crest-solid)_68%,var(--studio-accent)_100%)]"
+                className={TAB_UNDERLINE_CLASS}
               />
             )}
           </button>
@@ -144,8 +163,6 @@ export interface StudioSegmentedControlProps<TValue extends string> {
   readonly testId?: string
 }
 
-const SEGMENT_SIZE_CLASS = { sm: 'h-7 px-2.5 text-xs', md: 'h-8 px-3.5 text-[13px]' } as const
-
 /**
  * Recessed well with a raised porcelain key that glides to the selected option.
  * Options are toggle buttons (`aria-pressed`) grouped by a visually hidden legend.
@@ -153,20 +170,22 @@ const SEGMENT_SIZE_CLASS = { sm: 'h-7 px-2.5 text-xs', md: 'h-8 px-3.5 text-[13p
 export function StudioSegmentedControl<TValue extends string>(
   props: StudioSegmentedControlProps<TValue>,
 ): JSX.Element {
-  const isReducedMotion = useReducedMotion()
-  const glideTransition = pickTransition(isReducedMotion, SPRING_GOSSAMER_GLIDE)
-  const ids = props.options.map((option) => option.value)
-  const { registerItem, handleKeyDown } = useRovingSelection(ids, props.value, (id) =>
-    props.onChange(id as TValue),
+  const glideTransition = useGlideTransition()
+  const optionValues = props.options.map((option) => option.value)
+  const { registerItem, handleKeyDown } = useRovingSelection(
+    optionValues,
+    props.value,
+    (selectedValue) => props.onChange(selectedValue as TValue),
   )
-  const sizeClass = SEGMENT_SIZE_CLASS[props.size ?? 'md']
+  const resolvedSize = props.size ?? DEFAULT_SEGMENT_SIZE
   return (
     <fieldset
       data-testid={props.testId}
       onKeyDown={handleKeyDown}
       className={joinClassNames(
         props.isFullWidth ? 'flex w-full' : 'inline-flex',
-        'm-0 min-w-0 items-center gap-0.5 p-0.5 rounded-[var(--studio-radius-sm)] bg-[var(--studio-surface-subtle)] border border-[var(--studio-hairline)] shadow-[inset_0_1px_2px_rgba(8,12,28,0.06)]',
+        SEGMENT_GROUP_BASE_CLASS,
+        SEGMENT_CONTAINER_SIZE_CLASS[resolvedSize],
       )}
     >
       <legend className="sr-only">{props.ariaLabel}</legend>
@@ -184,8 +203,8 @@ export function StudioSegmentedControl<TValue extends string>(
             data-testid={props.testId ? `${props.testId}-${option.value}` : undefined}
             onClick={() => props.onChange(option.value)}
             className={joinClassNames(
-              'studio-press relative inline-flex items-center justify-center gap-1.5 rounded-[var(--studio-radius-xs)] whitespace-nowrap cursor-pointer',
-              sizeClass,
+              SEGMENT_OPTION_BASE_CLASS,
+              SEGMENT_ITEM_SIZE_CLASS[resolvedSize],
               props.isFullWidth && 'flex-1',
               isActive ? ACTIVE_ITEM_TEXT_CLASS : INACTIVE_ITEM_TEXT_CLASS,
             )}
@@ -194,7 +213,7 @@ export function StudioSegmentedControl<TValue extends string>(
               <motion.span
                 layoutId={`${props.layoutGroupId}-key`}
                 transition={glideTransition}
-                className="absolute inset-0 rounded-[var(--studio-radius-xs)] bg-[var(--studio-surface)] border border-[var(--studio-hairline)] shadow-[var(--studio-shadow-crystal)]"
+                className={SEGMENT_ACTIVE_KEY_CLASS}
               />
             )}
             <span className="relative inline-flex items-center gap-1.5">

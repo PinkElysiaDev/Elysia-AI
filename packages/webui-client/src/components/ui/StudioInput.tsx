@@ -1,10 +1,28 @@
 import type { InputHTMLAttributes, JSX, ReactNode, Ref, TextareaHTMLAttributes } from 'react'
 import { hasExplicitWrapperSizing, joinClassNames, type StudioIconComponent } from './ui-helpers.ts'
 
-const TEXTAREA_BASE_CLASS = 'studio-input !h-auto min-h-[96px] py-2.5 leading-relaxed resize-y'
+const INPUT_BASE_CLASS = 'studio-input'
+const MONO_FONT_CLASS = 'studio-mono'
+const INPUT_WRAPPER_CLASS = 'relative flex min-w-0 items-center'
+const LEADING_ICON_CLASS =
+  'pointer-events-none absolute left-3 h-4 w-4 text-[var(--studio-ink-muted)]'
+const TRAILING_SLOT_CLASS = 'absolute right-2 flex items-center'
+const TEXTAREA_BASE_CLASS =
+  'studio-input !h-auto min-h-[96px] py-2.5 text-[13px] leading-relaxed resize-y'
+
+/** Height and typography scale of a {@link StudioInput}. */
+export type StudioInputSize = 'xs' | 'sm' | 'md'
+
+const INPUT_SIZE_CLASS: Readonly<Record<StudioInputSize, string>> = {
+  xs: 'h-7 px-2.5 text-[11px]',
+  sm: 'h-8 px-3 text-xs',
+  md: 'h-9 px-3 text-[13px]',
+}
 
 /** Props accepted by {@link StudioInput}. */
-export interface StudioInputProps extends InputHTMLAttributes<HTMLInputElement> {
+export interface StudioInputProps extends Omit<InputHTMLAttributes<HTMLInputElement>, 'size'> {
+  /** Height and typography scale matching {@link StudioButton} and {@link StudioSelect}. */
+  readonly size?: StudioInputSize
   /** Optional leading icon rendered inside the input frame. */
   readonly icon?: StudioIconComponent
   /** Optional trailing slot (action button, unit, status indicator). */
@@ -21,6 +39,7 @@ export interface StudioInputProps extends InputHTMLAttributes<HTMLInputElement> 
  */
 export function StudioInput(props: StudioInputProps): JSX.Element {
   const {
+    size = 'md',
     icon: Icon,
     trailing,
     isMono = false,
@@ -37,8 +56,9 @@ export function StudioInput(props: StudioInputProps): JSX.Element {
       {...inputProps}
       data-testid={testId}
       className={joinClassNames(
-        'studio-input',
-        isMono && 'studio-mono',
+        INPUT_BASE_CLASS,
+        INPUT_SIZE_CLASS[size],
+        isMono && MONO_FONT_CLASS,
         hasIcon && 'pl-9',
         hasTrailing && 'pr-9',
         className,
@@ -51,16 +71,14 @@ export function StudioInput(props: StudioInputProps): JSX.Element {
   return (
     <div
       className={joinClassNames(
-        'relative flex min-w-0 items-center',
+        INPUT_WRAPPER_CLASS,
         !hasExplicitWrapperSizing(wrapperClassName) && 'w-full',
         wrapperClassName,
       )}
     >
-      {Icon !== undefined && (
-        <Icon className="pointer-events-none absolute left-3 h-4 w-4 text-[var(--studio-ink-muted)]" />
-      )}
+      {Icon !== undefined && <Icon className={LEADING_ICON_CLASS} />}
       {inputElement}
-      {hasTrailing && <div className="absolute right-2 flex items-center">{trailing}</div>}
+      {hasTrailing && <div className={TRAILING_SLOT_CLASS}>{trailing}</div>}
     </div>
   )
 }
@@ -82,7 +100,7 @@ export function StudioTextarea(props: StudioTextareaProps): JSX.Element {
     <textarea
       {...textareaProps}
       data-testid={testId}
-      className={joinClassNames(TEXTAREA_BASE_CLASS, isMono && 'studio-mono', className)}
+      className={joinClassNames(TEXTAREA_BASE_CLASS, isMono && MONO_FONT_CLASS, className)}
     />
   )
 }

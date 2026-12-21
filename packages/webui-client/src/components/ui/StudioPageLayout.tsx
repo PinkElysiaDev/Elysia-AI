@@ -7,10 +7,19 @@ export const STUDIO_PAGE_MAX_WIDTH_CLASS = 'max-w-[1240px] w-full mx-auto px-6 s
 
 const SECTION_HEADER_STAR_SIZE_PX = 11
 const PAGE_CONTAINER_SPACING_CLASS = 'relative py-6 space-y-6'
+const PAGE_SUBTITLE_CLASS = 'text-[13px] leading-relaxed text-[var(--studio-ink-muted)] max-w-2xl'
 const ACTIONS_SLOT_CLASS = 'flex flex-wrap items-center gap-2 shrink-0'
+const SECTION_HEADER_CLASS =
+  'flex flex-col gap-2 px-5 py-4 sm:flex-row sm:items-center sm:justify-between studio-hairline-b'
+const SECTION_TITLE_CLASS = 'studio-title inline-flex items-center gap-2 text-[14px] leading-snug'
 const SECTION_DIVIDER_CLASS = 'divide-y divide-[var(--studio-hairline)]'
 const SETTING_LABEL_CLASS = 'text-[13px] font-medium leading-snug text-[var(--studio-ink-primary)]'
 const SETTING_DESCRIPTION_CLASS = 'text-xs leading-relaxed text-[var(--studio-ink-muted)]'
+const STACKED_ROW_CLASS = 'w-full px-5 py-4 space-y-3'
+const INLINE_ROW_CLASS =
+  'flex w-full flex-col gap-3 px-5 py-4 md:flex-row md:items-center md:justify-between'
+const INLINE_CONTROL_SLOT_CLASS =
+  'flex w-full md:w-auto md:min-w-[220px] md:max-w-[480px] shrink-0 items-center justify-start md:justify-end'
 
 /** Props accepted by {@link StudioPageContainer}. */
 export interface StudioPageContainerProps {
@@ -68,11 +77,7 @@ export function StudioPageHeader(props: StudioPageHeaderProps): JSX.Element {
             <h1 className="studio-display-title text-xl sm:text-2xl leading-tight">{title}</h1>
             {badge}
           </div>
-          {subtitle !== undefined && (
-            <p className="text-[13px] leading-relaxed text-[var(--studio-ink-muted)] max-w-2xl">
-              {subtitle}
-            </p>
-          )}
+          {subtitle !== undefined && <p className={PAGE_SUBTITLE_CLASS}>{subtitle}</p>}
         </div>
         {actions !== undefined && <div className={ACTIONS_SLOT_CLASS}>{actions}</div>}
       </div>
@@ -121,10 +126,10 @@ export function StudioSectionCard(props: StudioSectionCardProps): JSX.Element {
       className={joinClassNames('studio-crystal overflow-hidden', className)}
     >
       {hasHeader && (
-        <div className="flex flex-col gap-2 px-5 py-4 sm:flex-row sm:items-center sm:justify-between studio-hairline-b">
+        <div className={SECTION_HEADER_CLASS}>
           <div className="min-w-0 space-y-0.5">
             {title !== undefined && (
-              <h2 className="studio-title inline-flex items-center gap-2 text-[14px] leading-snug">
+              <h2 className={SECTION_TITLE_CLASS}>
                 {hasStar && <CelestialStarIcon sizePx={SECTION_HEADER_STAR_SIZE_PX} />}
                 <span>{title}</span>
               </h2>
@@ -188,7 +193,7 @@ export function StudioSettingRow(props: StudioSettingRowProps): JSX.Element {
 
   if (layout === 'stacked') {
     return (
-      <div data-testid={testId} className={joinClassNames('w-full px-5 py-4 space-y-3', className)}>
+      <div data-testid={testId} className={joinClassNames(STACKED_ROW_CLASS, className)}>
         <div className="flex flex-wrap items-start justify-between gap-2">
           <div className="min-w-0 space-y-0.5">
             {labelNode}
@@ -202,13 +207,7 @@ export function StudioSettingRow(props: StudioSettingRowProps): JSX.Element {
   }
 
   return (
-    <div
-      data-testid={testId}
-      className={joinClassNames(
-        'flex w-full flex-col gap-3 px-5 py-4 md:flex-row md:items-center md:justify-between',
-        className,
-      )}
-    >
+    <div data-testid={testId} className={joinClassNames(INLINE_ROW_CLASS, className)}>
       <div className="min-w-0 flex-1 space-y-0.5 md:pr-6">
         <div className="flex flex-wrap items-center gap-2">
           {labelNode}
@@ -216,9 +215,7 @@ export function StudioSettingRow(props: StudioSettingRowProps): JSX.Element {
         </div>
         {descriptionNode}
       </div>
-      <div className="flex w-full md:w-auto md:min-w-[220px] md:max-w-[380px] shrink-0 items-center justify-start md:justify-end">
-        {children}
-      </div>
+      <div className={INLINE_CONTROL_SLOT_CLASS}>{children}</div>
     </div>
   )
 }

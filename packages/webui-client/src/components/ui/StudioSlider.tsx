@@ -1,4 +1,5 @@
 import { type CSSProperties, type JSX, useId } from 'react'
+import { StudioInput } from './StudioInput.tsx'
 import { joinClassNames } from './ui-helpers.ts'
 
 const DEFAULT_SLIDER_STEP = 1
@@ -6,6 +7,8 @@ const PERCENT_SCALE = 100
 const RANGE_PERCENT_PRECISION = 2
 const RANGE_PERCENT_CSS_VAR = '--studio-range-pct'
 const NUMERIC_INPUT_LABEL_SUFFIX = '数值'
+const NUMERIC_INPUT_CLASS = 'w-20 px-2.5 text-center'
+const UNIT_LABEL_CLASS = 'studio-mono text-xs text-[var(--studio-ink-muted)] select-none'
 
 /** Props accepted by {@link StudioSlider}. */
 export interface StudioSliderProps {
@@ -52,9 +55,9 @@ export function StudioSlider(props: StudioSliderProps): JSX.Element {
   } as CSSProperties
 
   const handleNumberChange = (rawValue: string): void => {
-    const parsed = Number(rawValue)
-    if (!Number.isFinite(parsed)) return
-    props.onChange(clampToBounds(parsed, props.min, props.max))
+    const parsedValue = Number(rawValue)
+    if (!Number.isFinite(parsedValue)) return
+    props.onChange(clampToBounds(parsedValue, props.min, props.max))
   }
 
   return (
@@ -76,8 +79,10 @@ export function StudioSlider(props: StudioSliderProps): JSX.Element {
         className="studio-range flex-1 min-w-0"
       />
       <div className="flex shrink-0 items-center gap-1.5">
-        <input
+        <StudioInput
           type="number"
+          size="md"
+          isMono
           min={props.min}
           max={props.max}
           step={step}
@@ -85,13 +90,9 @@ export function StudioSlider(props: StudioSliderProps): JSX.Element {
           disabled={props.disabled}
           aria-label={formatNumberInputLabel(props.ariaLabel)}
           onChange={(event) => handleNumberChange(event.target.value)}
-          className="studio-input studio-mono !h-8 w-[76px] !px-2 text-right !text-xs"
+          className={NUMERIC_INPUT_CLASS}
         />
-        {props.unit !== undefined && (
-          <span className="studio-mono text-xs text-[var(--studio-ink-muted)] select-none">
-            {props.unit}
-          </span>
-        )}
+        {props.unit !== undefined && <span className={UNIT_LABEL_CLASS}>{props.unit}</span>}
       </div>
     </div>
   )
