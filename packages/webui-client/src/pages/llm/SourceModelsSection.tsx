@@ -6,7 +6,7 @@ import type { ControlPlaneDiscoveredModelItem } from '@elysia-ai/webui/contracts
 import { useMutation } from '@tanstack/react-query'
 import { Search, X } from 'lucide-react'
 import { type JSX, type KeyboardEvent, useMemo, useState } from 'react'
-import { StudioButton } from '../../components/ui/index.ts'
+import { StudioButton, StudioCheckbox } from '../../components/ui/index.ts'
 import type { ControlPlaneRpcClient } from '../../lib/rpc-client.ts'
 import {
   formatLlmErrorMessage,
@@ -78,18 +78,14 @@ function DiscoveredModelsChecklist(props: {
 
       <div className="max-h-40 overflow-y-auto grid grid-cols-1 sm:grid-cols-2 gap-1 pr-1">
         {props.filteredItems.map((item) => (
-          <label
+          <StudioCheckbox
             key={item.id}
-            className="flex items-center gap-2 px-2 py-1 rounded-[var(--studio-radius-xs)] hover:bg-[var(--studio-surface-hover)] text-xs cursor-pointer"
-          >
-            <input
-              type="checkbox"
-              disabled={props.isReadOnly}
-              checked={props.selectedIds.has(item.id)}
-              onChange={() => props.onToggleModel(item.id)}
-            />
-            <span className="studio-mono truncate text-[var(--studio-ink-primary)]">{item.id}</span>
-          </label>
+            disabled={props.isReadOnly}
+            isChecked={props.selectedIds.has(item.id)}
+            onCheckedChange={() => props.onToggleModel(item.id)}
+            className="px-2 py-1 rounded-[var(--studio-radius-xs)] hover:bg-[var(--studio-surface-hover)]"
+            label={<span className="studio-mono text-xs font-normal truncate">{item.id}</span>}
+          />
         ))}
       </div>
     </div>

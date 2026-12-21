@@ -6,7 +6,12 @@ import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { ArrowLeft, ArrowRight, Check, Eye, EyeOff, Lock, Search } from 'lucide-react'
 import { AnimatePresence, motion } from 'motion/react'
 import { type FormEvent, type JSX, useState } from 'react'
-import { CrossedLatticeWatermark, LunarDiamondDot, StudioButton } from '../components/ui/index.ts'
+import {
+  CelestialFiligreeDivider,
+  CrossedLatticeWatermark,
+  LunarDiamondDot,
+  StudioButton,
+} from '../components/ui/index.ts'
 import {
   BUILTIN_LLM_PROTOCOL_BY_ID,
   BUILTIN_LLM_PROTOCOLS,
@@ -28,6 +33,8 @@ type OnboardingStage = 'welcome' | 'connect'
 const DEFAULT_PROTOCOL: LlmProtocol = DEFAULT_BUILTIN_LLM_PROTOCOL_ID
 const PATH_QUERY_SEPARATOR = '?'
 const MAX_VISIBLE_DISCOVERED_MODELS = 24
+const WELCOME_STATUS_DOT_SIZE_PX = 5
+const WELCOME_DIVIDER_CLASS = 'max-w-[200px]'
 
 const INPUT_ID_BASE_URL = 'quick-setup-base-url'
 const INPUT_ID_API_KEY = 'quick-setup-api-key'
@@ -117,12 +124,13 @@ function WelcomeStage(props: {
   return (
     <div className="flex flex-col items-center text-center gap-6 py-4">
       <SplashCrest />
+      <CelestialFiligreeDivider className={WELCOME_DIVIDER_CLASS} />
       <div className="space-y-3 max-w-md">
         <div className="inline-flex items-center gap-2 studio-overline">
-          <LunarDiamondDot tone="warn" sizePx={5} />
+          <LunarDiamondDot tone="warn" sizePx={WELCOME_STATUS_DOT_SIZE_PX} />
           尚未连接模型
         </div>
-        <h1 className="studio-title text-2xl sm:text-[28px]">唤醒你的专属智能体</h1>
+        <h1 className="studio-display-title text-2xl sm:text-[28px]">唤醒你的专属智能体</h1>
         <p className="text-sm leading-relaxed text-[var(--studio-ink-secondary)]">
           填写模型接口地址和 API Key 即可开始对话，其余设置随时可以在侧边栏调整。
         </p>
@@ -136,7 +144,7 @@ function WelcomeStage(props: {
 
       <div className="flex flex-col items-center gap-3 w-full max-w-xs pt-1">
         <StudioButton
-          variant="primary"
+          variant="crest"
           size="lg"
           data-testid="splash-start-connect"
           disabled={props.isReadOnly}
@@ -477,7 +485,7 @@ function QuickConnectFormStage(props: {
         >
           返回
         </StudioButton>
-        <h2 className="studio-title text-lg">连接大模型</h2>
+        <h2 className="studio-display-title text-xl">连接大模型</h2>
       </div>
 
       <ProtocolCardGrid
@@ -522,7 +530,7 @@ function QuickConnectFormStage(props: {
       <div className="space-y-3 pt-1">
         <StudioButton
           type="submit"
-          variant="primary"
+          variant="crest"
           size="lg"
           data-testid="quick-setup-submit-btn"
           isLoading={form.quickSetupMutation.isPending}

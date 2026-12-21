@@ -13,6 +13,7 @@ import {
   type LunarTone,
   StudioButton,
   StudioCollapse,
+  StudioSwitch,
   useStudioToast,
 } from '../../components/ui/index.ts'
 import { formatLlmProtocolLabel } from '../../lib/llm-endpoint-preview.ts'
@@ -29,7 +30,7 @@ import {
   resolveKeyForDiscovery,
   summarizeSourceWireOverrides,
 } from './llm-rpc.ts'
-import { computeRowStaggerDelay, LlmEmptyState, LlmToggleSwitch } from './llm-shared.tsx'
+import { computeRowStaggerDelay, LlmEmptyState } from './llm-shared.tsx'
 import { useLlmGatewayConfig } from './use-llm-gateway.ts'
 
 const DISCOVER_ERROR_FALLBACK = '获取模型列表失败'
@@ -85,6 +86,7 @@ function SourceRow(props: {
 }): JSX.Element {
   const { source } = props
   const isEnabled = source.enabled !== false
+  const isActionDisabled = props.isReadOnly || props.isBusy
   const displayName = source.displayName || source.sourceId
   const overrideSummary = formatOverrideSummary(source)
   const staggerDelay = computeRowStaggerDelay(props.index)
@@ -144,11 +146,12 @@ function SourceRow(props: {
           {source.models.length} 个模型
         </span>
 
-        <LlmToggleSwitch
+        <StudioSwitch
+          size="sm"
           isChecked={isEnabled}
           ariaLabel={`启用模型源 ${displayName}`}
-          isDisabled={props.isReadOnly || props.isBusy}
-          onToggle={props.onToggleEnabled}
+          disabled={isActionDisabled}
+          onCheckedChange={props.onToggleEnabled}
         />
 
         <div className="flex items-center gap-0.5">
@@ -158,7 +161,7 @@ function SourceRow(props: {
             isIconOnly
             icon={RefreshCw}
             isLoading={props.isRefreshing}
-            disabled={props.isReadOnly || props.isBusy}
+            disabled={isActionDisabled}
             aria-label={`重新获取 ${displayName} 模型`}
             title="重新获取模型"
             onClick={props.onRefreshModels}
@@ -177,7 +180,7 @@ function SourceRow(props: {
             size="sm"
             isIconOnly
             icon={Trash2}
-            disabled={props.isReadOnly || props.isBusy}
+            disabled={isActionDisabled}
             aria-label={`删除 ${displayName}`}
             title="删除"
             onClick={props.onDelete}
@@ -255,14 +258,14 @@ export function LlmSourcesManagerPane(props: LlmSourcesManagerPaneProps): JSX.El
   }
 
   const handleToggleEnabled = async (source: LlmSourceConfig): Promise<void> => {
-    const nextEnabled = source.enabled === false
+    const shouldEnable = source.enabled === false
     const nextSources = gateway.sources.map((item) =>
-      item.sourceId === source.sourceId ? { ...item, enabled: nextEnabled } : item,
+      item.sourceId === source.sourceId ? { ...item, enabled: shouldEnable } : item,
     )
     try {
       await saveGateway(
         { ...gateway, sources: nextSources },
-        { successMessage: nextEnabled ? '已启用模型源' : '已停用模型源' },
+        { successMessage: shouldEnable ? '已启用模型源' : '已停用模型源' },
       )
     } catch {
       // Toast handled by useLlmGatewayConfig.

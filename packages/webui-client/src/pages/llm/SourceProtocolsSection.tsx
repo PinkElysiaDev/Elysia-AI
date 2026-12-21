@@ -8,6 +8,8 @@ import {
   StudioButton,
   StudioSegmentedControl,
   type StudioSegmentOption,
+  StudioSelect,
+  StudioSwitch,
 } from '../../components/ui/index.ts'
 import {
   BUILTIN_LLM_PROTOCOLS,
@@ -21,15 +23,16 @@ import {
   type ProtocolStrategy,
   resolveCustomProtocolKey,
 } from './llm-rpc.ts'
-import { LlmToggleSwitch } from './llm-shared.tsx'
 import { useCustomProtocolVerification } from './use-llm-gateway.ts'
 
 const STRATEGY_LAYOUT_GROUP_ID = 'llm-source-protocol-strategy'
+const MIN_PROTOCOLS_FOR_STRATEGY = 2
 const PROTOCOL_STRATEGY_OPTIONS: readonly StudioSegmentOption<ProtocolStrategy>[] = [
   { value: 'priority', label: '按顺序', hint: '按列表顺序依次尝试协议' },
   { value: 'native-first', label: '优先原生', hint: '优先使用模型自身标记的原生协议' },
 ]
 
+/** Protocol dropdown option pairing a protocol identifier with its display label. */
 export interface SelectableProtocolOption {
   readonly id: string
   readonly label: string
@@ -68,12 +71,13 @@ function ProtocolEntryRow(props: {
   return (
     <div className="space-y-1.5">
       <div className="flex flex-wrap items-center gap-2">
-        <select
+        <StudioSelect
           aria-label={`协议 ${rowNumber}`}
+          size="sm"
           disabled={props.isReadOnly}
           value={item.protocolId}
           onChange={(event) => props.onUpdate({ protocolId: event.target.value })}
-          className="studio-input flex-1 min-w-44 cursor-pointer"
+          wrapperClassName="flex-1 min-w-44"
         >
           {props.builtinOptions.map((option) => (
             <option key={option.id} value={option.id}>
@@ -90,7 +94,7 @@ function ProtocolEntryRow(props: {
             </optgroup>
           )}
           {hasMissingOption && <option value={item.protocolId}>{customKey}（未通过校验）</option>}
-        </select>
+        </StudioSelect>
 
         <StudioButton
           variant={props.isUrlVisible ? 'secondary' : 'ghost'}
@@ -105,11 +109,12 @@ function ProtocolEntryRow(props: {
         <span aria-hidden className="h-4 w-px bg-[var(--studio-hairline)]" />
         <span className="inline-flex items-center gap-1.5 text-[11px] text-[var(--studio-ink-muted)]">
           启用
-          <LlmToggleSwitch
+          <StudioSwitch
+            size="sm"
             isChecked={isRowEnabled}
             ariaLabel={`启用协议 ${rowNumber}`}
-            isDisabled={props.isReadOnly}
-            onToggle={() => props.onUpdate({ enabled: !isRowEnabled })}
+            disabled={props.isReadOnly}
+            onCheckedChange={(isEnabled) => props.onUpdate({ enabled: isEnabled })}
           />
         </span>
 
@@ -147,7 +152,7 @@ function ProtocolEntryRow(props: {
  * Editable protocol list with optional per-protocol endpoint overrides and routing strategy.
  */
 export function SourceProtocolsSection(props: SourceProtocolsSectionProps): JSX.Element {
-  const [urlOverrideEnabled, setUrlOverrideEnabled] = useState<ReadonlySet<number>>(
+  const [urlOverrideRowIndices, setUrlOverrideRowIndices] = useState<ReadonlySet<number>>(
     () => new Set(props.protocols.flatMap((item, index) => (item.baseUrl ? [index] : []))),
   )
   const verificationStatuses = useCustomProtocolVerification(props.rpcClient, props.customProtocols)
@@ -176,7 +181,7 @@ export function SourceProtocolsSection(props: SourceProtocolsSectionProps): JSX.
   }
 
   const toggleCustomUrl = (index: number): void => {
-    setUrlOverrideEnabled((prev) => {
+    setUrlOverrideRowIndices((prev) => {
       const next = new Set(prev)
       if (next.has(index)) {
         next.delete(index)
@@ -198,7 +203,7 @@ export function SourceProtocolsSection(props: SourceProtocolsSectionProps): JSX.
   const removeProtocolRow = (index: number): void => {
     if (props.protocols.length <= 1) return
     props.onChangeProtocols(props.protocols.filter((_, idx) => idx !== index))
-    setUrlOverrideEnabled((prev) => {
+    setUrlOverrideRowIndices((prev) => {
       const next = new Set<number>()
       for (const idx of prev) {
         if (idx < index) next.add(idx)
@@ -230,7 +235,7 @@ export function SourceProtocolsSection(props: SourceProtocolsSectionProps): JSX.
             item={item}
             index={index}
             totalCount={props.protocols.length}
-            isUrlVisible={urlOverrideEnabled.has(index) || Boolean(item.baseUrl)}
+            isUrlVisible={urlOverrideRowIndices.has(index) || Boolean(item.baseUrl)}
             isReadOnly={props.isReadOnly}
             builtinOptions={builtinOptions}
             verifiedCustomOptions={verifiedCustomOptions}
@@ -242,7 +247,7 @@ export function SourceProtocolsSection(props: SourceProtocolsSectionProps): JSX.
         ))}
       </div>
 
-      {props.protocols.length >= 2 && (
+      {props.protocols.length >= MIN_PROTOCOLS_FOR_STRATEGY && (
         <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
           <span className="text-xs text-[var(--studio-ink-secondary)]">协议选择方式</span>
           <StudioSegmentedControl

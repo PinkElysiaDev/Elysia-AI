@@ -4,7 +4,15 @@
  */
 
 import type { JSX } from 'react'
+import {
+  StudioTable,
+  StudioTableBody,
+  StudioTableCell,
+  StudioTableRow,
+} from '../../components/ui/index.ts'
 import type { PreviewWireOutput } from './llm-rpc.ts'
+
+const HEADER_CELL_BASE_CLASS = 'px-2 py-1.5 studio-mono text-[11px]'
 
 /** Props accepted by {@link WirePreviewPanel}. */
 export interface WirePreviewPanelProps {
@@ -35,20 +43,24 @@ export function WirePreviewPanel(props: WirePreviewPanelProps): JSX.Element {
       {headerEntries.length > 0 && (
         <div className="space-y-1">
           <div className="studio-overline">请求头</div>
-          <table className="w-full border-collapse text-[11px]">
-            <tbody>
+          <StudioTable className="text-[11px]">
+            <StudioTableBody>
               {headerEntries.map(([name, value]) => (
-                <tr key={name} className="studio-hairline-t">
-                  <td className="py-1 pr-3 studio-mono text-[var(--studio-ink-secondary)] whitespace-nowrap">
+                <StudioTableRow key={name}>
+                  <StudioTableCell
+                    className={`${HEADER_CELL_BASE_CLASS} text-[var(--studio-ink-secondary)] whitespace-nowrap`}
+                  >
                     {name}
-                  </td>
-                  <td className="py-1 studio-mono text-[var(--studio-ink-muted)] break-all">
+                  </StudioTableCell>
+                  <StudioTableCell
+                    className={`${HEADER_CELL_BASE_CLASS} text-[var(--studio-ink-muted)] break-all`}
+                  >
                     {value}
-                  </td>
-                </tr>
+                  </StudioTableCell>
+                </StudioTableRow>
               ))}
-            </tbody>
-          </table>
+            </StudioTableBody>
+          </StudioTable>
         </div>
       )}
 

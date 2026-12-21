@@ -22,7 +22,12 @@ import {
   AgentSessionRail,
   DEFAULT_SESSION_RAIL_MIN_WIDTH_PX,
 } from '../components/agent/AgentSessionRail.tsx'
-import { StudioButton, StudioCollapse, useStudioToast } from '../components/ui/index.ts'
+import {
+  StudioButton,
+  StudioCollapse,
+  StudioSelect,
+  useStudioToast,
+} from '../components/ui/index.ts'
 import {
   type ControlPlaneRpcClient,
   defaultRpcClient,
@@ -180,18 +185,20 @@ function ModelSelectorControl(props: {
 }): JSX.Element {
   if (props.models.length > 0) {
     return (
-      <select
+      <StudioSelect
         aria-label="选择对话模型"
+        size="sm"
+        isMono
         value={props.effectiveModelId}
         onChange={(event) => props.onSelectModelId(event.target.value)}
-        className="studio-input !w-auto max-w-64 studio-mono"
+        wrapperClassName="w-auto max-w-64"
       >
         {props.models.map((model) => (
           <option key={model.id} value={model.id}>
             {model.displayName} ({model.providerId})
           </option>
         ))}
-      </select>
+      </StudioSelect>
     )
   }
   if (props.isModelsLoaded) {

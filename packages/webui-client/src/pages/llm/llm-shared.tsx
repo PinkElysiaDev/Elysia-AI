@@ -15,41 +15,6 @@ export function computeRowStaggerDelay(index: number): number {
   return Math.min(index, MAX_STAGGER_ROWS) * ROW_STAGGER_STEP_SECONDS
 }
 
-/** Props accepted by {@link LlmToggleSwitch}. */
-export interface LlmToggleSwitchProps {
-  readonly isChecked: boolean
-  readonly ariaLabel: string
-  readonly isDisabled?: boolean
-  readonly onToggle: () => void
-}
-
-/**
- * Compact accessible boolean switch styled with Studio design tokens.
- */
-export function LlmToggleSwitch(props: LlmToggleSwitchProps): JSX.Element {
-  return (
-    <button
-      type="button"
-      role="switch"
-      aria-checked={props.isChecked}
-      aria-label={props.ariaLabel}
-      disabled={props.isDisabled}
-      onClick={props.onToggle}
-      className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full border transition-colors cursor-pointer disabled:opacity-45 ${
-        props.isChecked
-          ? 'bg-[var(--studio-accent-solid)] border-transparent'
-          : 'bg-[var(--studio-surface-subtle)] border-[var(--studio-hairline-strong)]'
-      }`}
-    >
-      <span
-        className={`inline-block h-3.5 w-3.5 rounded-full bg-[var(--studio-accent-on-solid)] transition-transform ${
-          props.isChecked ? 'translate-x-4' : 'translate-x-0.5'
-        }`}
-      />
-    </button>
-  )
-}
-
 /** Props accepted by {@link LlmEmptyState}. */
 export interface LlmEmptyStateProps {
   readonly title: string

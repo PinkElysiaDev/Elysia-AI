@@ -22,6 +22,8 @@ import { type JSX, useEffect, useState } from 'react'
 import {
   LunarDiamondDot,
   StudioButton,
+  StudioInput,
+  StudioSelect,
   StudioSlideOver,
   useStudioToast,
 } from '../components/ui/index.ts'
@@ -190,7 +192,7 @@ function MarketPackageDetailSlideOver(props: {
   readonly isReadOnly: boolean
   readonly isInstalling: boolean
   readonly onClose: () => void
-  readonly onInstall: (pkgSpec: string, autoEnable: boolean) => void
+  readonly onInstall: (pkgSpec: string, shouldAutoEnable: boolean) => void
 }): JSX.Element {
   const packageName = props.packageName
   const detailQuery = useQuery({
@@ -252,7 +254,7 @@ function MarketCardAction(props: {
   readonly isInstallingThis: boolean
   readonly isAnyInstalling: boolean
   readonly onConfigure: () => void
-  readonly onInstall: (autoEnable: boolean) => void
+  readonly onInstall: (shouldAutoEnable: boolean) => void
 }): JSX.Element | null {
   if (props.isInstalled) {
     return (
@@ -282,7 +284,7 @@ function MarketItemCard(props: {
   readonly isInstallingThis: boolean
   readonly isAnyInstalling: boolean
   readonly onInspect: () => void
-  readonly onInstall: (autoEnable: boolean) => void
+  readonly onInstall: (shouldAutoEnable: boolean) => void
   readonly onConfigure: () => void
 }): JSX.Element {
   const { item } = props
@@ -362,7 +364,7 @@ function MarketResultsSection(props: {
   readonly installingSpec: string | null
   readonly isAnyInstalling: boolean
   readonly onInspect: (packageName: string) => void
-  readonly onInstall: (packageSpec: string, autoEnable: boolean) => void
+  readonly onInstall: (packageSpec: string, shouldAutoEnable: boolean) => void
   readonly onConfigure: (packageName: string) => void
 }): JSX.Element {
   if (props.isPending) {
@@ -400,10 +402,118 @@ function MarketResultsSection(props: {
           isInstallingThis={props.installingSpec === item.packageName}
           isAnyInstalling={props.isAnyInstalling}
           onInspect={() => props.onInspect(item.packageName)}
-          onInstall={(autoEnable) => props.onInstall(item.packageName, autoEnable)}
+          onInstall={(shouldAutoEnable) => props.onInstall(item.packageName, shouldAutoEnable)}
           onConfigure={() => props.onConfigure(item.packageName)}
         />
       ))}
+    </div>
+  )
+}
+
+function MarketSearchToolbar(props: {
+  readonly searchInput: string
+  readonly categoryFilter: ControlPlanePluginCategory | ''
+  readonly registryLabel: string
+  readonly manualPackageSpec: string
+  readonly isReadOnly: boolean
+  readonly isFetching: boolean
+  readonly isInstalling: boolean
+  readonly onSearchInputChange: (nextValue: string) => void
+  readonly onSubmitSearch: () => void
+  readonly onClearSearch: () => void
+  readonly onCategoryFilterChange: (nextCategory: ControlPlanePluginCategory | '') => void
+  readonly onRefresh: () => void
+  readonly onManualPackageSpecChange: (nextValue: string) => void
+  readonly onInstallManualPackage: () => void
+}): JSX.Element {
+  return (
+    <div className="studio-crystal p-4 space-y-3">
+      <div className="flex flex-wrap items-center gap-2">
+        <StudioInput
+          type="text"
+          icon={Search}
+          aria-label="搜索插件市场"
+          value={props.searchInput}
+          onChange={(event) => props.onSearchInputChange(event.target.value)}
+          onKeyDown={(event) => {
+            if (event.key === 'Enter') props.onSubmitSearch()
+          }}
+          placeholder="搜索官方或社区插件…"
+          wrapperClassName="flex-1 min-w-[220px]"
+          trailing={
+            props.searchInput.length > 0 ? (
+              <StudioButton
+                variant="ghost"
+                size="xs"
+                isIconOnly
+                icon={X}
+                aria-label="清空搜索"
+                onClick={props.onClearSearch}
+                className="text-[var(--studio-ink-faint)]"
+              />
+            ) : undefined
+          }
+        />
+        <StudioSelect
+          aria-label="按市场分类筛选"
+          value={props.categoryFilter}
+          onChange={(event) =>
+            props.onCategoryFilterChange(event.target.value as ControlPlanePluginCategory | '')
+          }
+          wrapperClassName="w-auto min-w-[132px]"
+        >
+          <option value="">全部分类</option>
+          {PLUGIN_CATEGORIES.map((cat) => (
+            <option key={cat.id} value={cat.id}>
+              {cat.label}
+            </option>
+          ))}
+        </StudioSelect>
+        <StudioButton variant="primary" size="md" onClick={props.onSubmitSearch}>
+          搜索市场
+        </StudioButton>
+        <StudioButton
+          variant="secondary"
+          size="md"
+          isIconOnly
+          icon={RefreshCw}
+          isLoading={props.isFetching}
+          aria-label="刷新市场列表"
+          onClick={props.onRefresh}
+        />
+      </div>
+
+      <div className="flex flex-wrap items-center justify-between gap-2 pt-2.5 studio-hairline-t text-[11px] text-[var(--studio-ink-muted)]">
+        <span>
+          当前源：
+          <span className="studio-mono text-[var(--studio-ink-secondary)]">
+            {props.registryLabel}
+          </span>
+        </span>
+
+        {!props.isReadOnly && (
+          <div className="flex items-center gap-1.5">
+            <StudioInput
+              type="text"
+              isMono
+              aria-label="按包名直接安装"
+              value={props.manualPackageSpec}
+              onChange={(event) => props.onManualPackageSpecChange(event.target.value)}
+              placeholder="按包名安装，如 elysia-ai-plugin-xxx"
+              className="w-56 !h-7"
+            />
+            <StudioButton
+              variant="secondary"
+              size="xs"
+              icon={Download}
+              disabled={props.isInstalling || props.manualPackageSpec.trim().length === 0}
+              onClick={props.onInstallManualPackage}
+            >
+              安装指定包
+            </StudioButton>
+          </div>
+        )}
+      </div>
     </div>
   )
 }
@@ -447,12 +557,15 @@ export function PluginMarketPanel(props: PluginMarketPanelProps): JSX.Element {
   })
 
   const installMutation = useMutation({
-    mutationFn: async (input: { readonly packageSpec: string; readonly autoEnable: boolean }) => {
+    mutationFn: async (input: {
+      readonly packageSpec: string
+      readonly shouldAutoEnable: boolean
+    }) => {
       setInstallingSpec(input.packageSpec)
       return props.rpcClient.call('plugins/install', {
         packageSpec: input.packageSpec,
-        autoAddEntry: input.autoEnable,
-        enableEntry: input.autoEnable,
+        autoAddEntry: input.shouldAutoEnable,
+        enableEntry: input.shouldAutoEnable,
       })
     },
     onSuccess: (result) => {
@@ -484,98 +597,27 @@ export function PluginMarketPanel(props: PluginMarketPanelProps): JSX.Element {
 
   return (
     <div data-testid="plugin-market-panel" className="space-y-4">
-      <div className="studio-crystal p-4 space-y-3">
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="relative flex-1 min-w-[220px]">
-            <Search className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 text-[var(--studio-ink-muted)] pointer-events-none" />
-            <input
-              type="text"
-              aria-label="搜索插件市场"
-              value={searchInput}
-              onChange={(event) => setSearchInput(event.target.value)}
-              onKeyDown={(event) => {
-                if (event.key === 'Enter') setDebouncedQuery(searchInput)
-              }}
-              placeholder="搜索官方或社区插件…"
-              className={`studio-input !pl-8 ${searchInput.length > 0 ? '!pr-8' : ''}`}
-            />
-            {searchInput.length > 0 && (
-              <StudioButton
-                variant="ghost"
-                size="xs"
-                isIconOnly
-                icon={X}
-                aria-label="清空搜索"
-                onClick={clearSearch}
-                className="absolute right-1 top-1/2 -translate-y-1/2 text-[var(--studio-ink-faint)]"
-              />
-            )}
-          </div>
-          <select
-            aria-label="按市场分类筛选"
-            value={categoryFilter}
-            onChange={(event) =>
-              setCategoryFilter(event.target.value as ControlPlanePluginCategory | '')
-            }
-            className="studio-input !w-auto"
-          >
-            <option value="">全部分类</option>
-            {PLUGIN_CATEGORIES.map((cat) => (
-              <option key={cat.id} value={cat.id}>
-                {cat.label}
-              </option>
-            ))}
-          </select>
-          <StudioButton variant="primary" size="md" onClick={() => setDebouncedQuery(searchInput)}>
-            搜索市场
-          </StudioButton>
-          <StudioButton
-            variant="secondary"
-            size="md"
-            isIconOnly
-            icon={RefreshCw}
-            isLoading={marketQuery.isFetching}
-            aria-label="刷新市场列表"
-            onClick={() => void marketQuery.refetch()}
-          />
-        </div>
-
-        <div className="flex flex-wrap items-center justify-between gap-2 pt-2.5 studio-hairline-t text-[11px] text-[var(--studio-ink-muted)]">
-          <span>
-            当前源：
-            <span className="studio-mono text-[var(--studio-ink-secondary)]">
-              {marketQuery.data?.registry ?? REGISTRY_PROBING_LABEL}
-            </span>
-          </span>
-
-          {!props.isReadOnly && (
-            <div className="flex items-center gap-1.5">
-              <input
-                type="text"
-                aria-label="按包名直接安装"
-                value={manualPackageSpec}
-                onChange={(event) => setManualPackageSpec(event.target.value)}
-                placeholder="按包名安装，如 elysia-ai-plugin-xxx"
-                className="studio-input !w-56 !h-7 studio-mono"
-              />
-              <StudioButton
-                variant="secondary"
-                size="xs"
-                icon={Download}
-                disabled={installMutation.isPending || manualPackageSpec.trim().length === 0}
-                onClick={() =>
-                  installMutation.mutate({
-                    packageSpec: manualPackageSpec.trim(),
-                    autoEnable: true,
-                  })
-                }
-              >
-                安装指定包
-              </StudioButton>
-            </div>
-          )}
-        </div>
-      </div>
+      <MarketSearchToolbar
+        searchInput={searchInput}
+        categoryFilter={categoryFilter}
+        registryLabel={marketQuery.data?.registry ?? REGISTRY_PROBING_LABEL}
+        manualPackageSpec={manualPackageSpec}
+        isReadOnly={props.isReadOnly}
+        isFetching={marketQuery.isFetching}
+        isInstalling={installMutation.isPending}
+        onSearchInputChange={setSearchInput}
+        onSubmitSearch={() => setDebouncedQuery(searchInput)}
+        onClearSearch={clearSearch}
+        onCategoryFilterChange={setCategoryFilter}
+        onRefresh={() => void marketQuery.refetch()}
+        onManualPackageSpecChange={setManualPackageSpec}
+        onInstallManualPackage={() =>
+          installMutation.mutate({
+            packageSpec: manualPackageSpec.trim(),
+            shouldAutoEnable: true,
+          })
+        }
+      />
 
       <InstallLogConsole logs={installLogs} onClear={clearInstallLogs} />
 
@@ -585,8 +627,8 @@ export function PluginMarketPanel(props: PluginMarketPanelProps): JSX.Element {
         isReadOnly={props.isReadOnly}
         isInstalling={installMutation.isPending}
         onClose={() => setInspectPackage(null)}
-        onInstall={(pkgSpec, autoEnable) =>
-          installMutation.mutate({ packageSpec: pkgSpec, autoEnable })
+        onInstall={(pkgSpec, shouldAutoEnable) =>
+          installMutation.mutate({ packageSpec: pkgSpec, shouldAutoEnable })
         }
       />
 
@@ -598,7 +640,9 @@ export function PluginMarketPanel(props: PluginMarketPanelProps): JSX.Element {
         installingSpec={installingSpec}
         isAnyInstalling={installMutation.isPending}
         onInspect={setInspectPackage}
-        onInstall={(packageSpec, autoEnable) => installMutation.mutate({ packageSpec, autoEnable })}
+        onInstall={(packageSpec, shouldAutoEnable) =>
+          installMutation.mutate({ packageSpec, shouldAutoEnable })
+        }
         onConfigure={props.onOpenInstalledPlugin}
       />
     </div>

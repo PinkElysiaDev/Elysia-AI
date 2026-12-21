@@ -5,7 +5,7 @@
 import { useMutation } from '@tanstack/react-query'
 import { ChevronDown, Eye, Plus, Trash2 } from 'lucide-react'
 import { type JSX, useState } from 'react'
-import { StudioButton, StudioCollapse } from '../../components/ui/index.ts'
+import { StudioButton, StudioCheckbox, StudioCollapse } from '../../components/ui/index.ts'
 import { DEFAULT_PREVIEW_MODEL_ID } from '../../lib/llm-endpoint-preview.ts'
 import type { ControlPlaneRpcClient } from '../../lib/rpc-client.ts'
 import {
@@ -18,11 +18,13 @@ import { WirePreviewPanel } from './WirePreviewPanel.tsx'
 
 const PREVIEW_ERROR_FALLBACK = '请检查接口地址与协议'
 
+/** Single editable key-value pair row inside {@link SourceWireOverridesSection}. */
 export interface KeyValueDraftRow {
   readonly key: string
   readonly value: string
 }
 
+/** Editable form state backing {@link WireOverrideConfig} overrides. */
 export interface WireOverridesDraft {
   readonly headers: readonly KeyValueDraftRow[]
   readonly query: readonly KeyValueDraftRow[]
@@ -336,20 +338,21 @@ export function SourceWireOverridesSection(props: SourceWireOverridesSectionProp
           />
 
           <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-            <label className="inline-flex items-center gap-2 text-xs text-[var(--studio-ink-secondary)] cursor-pointer">
-              <input
-                type="checkbox"
-                disabled={props.isReadOnly}
-                checked={props.draft.allowUnmodeledWireFields}
-                onChange={(event) =>
-                  props.onChange({
-                    ...props.draft,
-                    allowUnmodeledWireFields: event.target.checked,
-                  })
-                }
-              />
-              允许发送协议未定义的字段
-            </label>
+            <StudioCheckbox
+              disabled={props.isReadOnly}
+              isChecked={props.draft.allowUnmodeledWireFields}
+              onCheckedChange={(isAllowed) =>
+                props.onChange({
+                  ...props.draft,
+                  allowUnmodeledWireFields: isAllowed,
+                })
+              }
+              label={
+                <span className="text-xs font-normal text-[var(--studio-ink-secondary)]">
+                  允许发送协议未定义的字段
+                </span>
+              }
+            />
 
             <StudioButton
               variant="secondary"

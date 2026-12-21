@@ -6,24 +6,31 @@
 import type { ControlPlaneLlmModelItem } from '@elysia-ai/webui/contracts'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Brain, Check, Copy, Eye, Plus, Search, Wrench } from 'lucide-react'
-import { motion } from 'motion/react'
 import { type ComponentType, type JSX, useMemo, useState } from 'react'
 import {
   LunarDiamondDot,
   StudioButton,
+  StudioInput,
+  StudioSectionCard,
   StudioSegmentedControl,
   type StudioSegmentOption,
+  StudioSelect,
+  StudioTable,
+  StudioTableBody,
+  StudioTableCell,
+  StudioTableHead,
+  StudioTableHeaderCell,
+  StudioTableRow,
   useStudioToast,
 } from '../../components/ui/index.ts'
 import { formatLlmProtocolLabel, normalizeLlmProtocolId } from '../../lib/llm-endpoint-preview.ts'
-import { TRANSITION_FEATHER_SETTLE } from '../../lib/motion.ts'
 import {
   type ControlPlaneRpcClient,
   defaultRpcClient,
   STUDIO_QUERY_KEYS,
 } from '../../lib/rpc-client.ts'
 import { formatLlmErrorMessage, type LlmGatewayConfig } from './llm-rpc.ts'
-import { computeRowStaggerDelay, LlmEmptyState } from './llm-shared.tsx'
+import { LlmEmptyState } from './llm-shared.tsx'
 import { useLlmGatewayConfig } from './use-llm-gateway.ts'
 
 const FILTER_ALL = 'all'
@@ -31,6 +38,7 @@ const MIN_PROTOCOL_FILTER_OPTIONS = 2
 const COPY_FEEDBACK_DURATION_MS = 1_500
 const PROTOCOL_FILTER_LAYOUT_GROUP = 'llm-models-protocol-filter'
 const SET_DEFAULT_ERROR_FALLBACK = '设置默认模型失败'
+const SUMMARY_METRIC_VALUE_CLASS = 'studio-display-title text-2xl tabular-nums'
 
 /** Props accepted by {@link LlmModelsOverviewPane}. */
 export interface LlmModelsOverviewPaneProps {
@@ -66,6 +74,18 @@ function CapabilityIcon(props: {
   )
 }
 
+function SummaryMetricTile(props: {
+  readonly label: string
+  readonly children: JSX.Element
+}): JSX.Element {
+  return (
+    <StudioSectionCard bodyClassName="px-5 py-4 min-w-0">
+      <div className="studio-overline">{props.label}</div>
+      <div className="mt-1.5 min-w-0">{props.children}</div>
+    </StudioSectionCard>
+  )
+}
+
 function SummaryStrip(props: {
   readonly modelCount: number
   readonly enabledSourceCount: number
@@ -75,26 +95,22 @@ function SummaryStrip(props: {
 }): JSX.Element {
   const hasDefaultModel = props.defaultModel.trim().length > 0
   return (
-    <div className="flex flex-wrap items-stretch pb-5 studio-hairline-b gap-y-4">
-      <div className="pr-6 sm:pr-8">
-        <div className="studio-overline">可用模型</div>
-        <div className="mt-1 studio-title text-xl tabular-nums">{props.modelCount}</div>
-      </div>
-      <div className="px-6 sm:px-8 studio-hairline-l">
-        <div className="studio-overline">模型源</div>
-        <div className="mt-1 studio-title text-xl tabular-nums">
+    <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3">
+      <SummaryMetricTile label="可用模型">
+        <div className={SUMMARY_METRIC_VALUE_CLASS}>{props.modelCount}</div>
+      </SummaryMetricTile>
+      <SummaryMetricTile label="模型源">
+        <div className={SUMMARY_METRIC_VALUE_CLASS}>
           {props.totalSourceCount > 0
             ? `${props.enabledSourceCount}/${props.totalSourceCount}`
             : '0'}
         </div>
-      </div>
-      <div className="px-6 sm:px-8 studio-hairline-l">
-        <div className="studio-overline">协议</div>
-        <div className="mt-1 studio-title text-xl tabular-nums">{props.protocolCount}</div>
-      </div>
-      <div className="pl-6 sm:pl-8 studio-hairline-l min-w-0 flex-1">
-        <div className="studio-overline">默认模型</div>
-        <div className="mt-1.5 flex items-center gap-2 min-w-0">
+      </SummaryMetricTile>
+      <SummaryMetricTile label="协议">
+        <div className={SUMMARY_METRIC_VALUE_CLASS}>{props.protocolCount}</div>
+      </SummaryMetricTile>
+      <SummaryMetricTile label="默认模型">
+        <div className="flex items-center gap-2 min-w-0 min-h-8">
           {hasDefaultModel ? (
             <span
               title={props.defaultModel}
@@ -109,7 +125,7 @@ function SummaryStrip(props: {
             </span>
           )}
         </div>
-      </div>
+      </SummaryMetricTile>
     </div>
   )
 }
@@ -128,17 +144,15 @@ function ModelsToolbar(props: {
   return (
     <div className="flex flex-wrap items-center justify-between gap-3">
       <div className="flex flex-wrap items-center gap-2.5 flex-1 min-w-0">
-        <div className="relative w-56 max-w-full">
-          <Search className="pointer-events-none absolute left-2.5 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-[var(--studio-ink-faint)]" />
-          <input
-            type="search"
-            aria-label="搜索模型或渠道"
-            value={props.searchQuery}
-            onChange={(event) => props.onSearchChange(event.target.value)}
-            placeholder="搜索模型或渠道"
-            className="studio-input pl-8"
-          />
-        </div>
+        <StudioInput
+          type="search"
+          icon={Search}
+          aria-label="搜索模型或渠道"
+          value={props.searchQuery}
+          onChange={(event) => props.onSearchChange(event.target.value)}
+          placeholder="搜索模型或渠道"
+          wrapperClassName="w-56 max-w-full"
+        />
         {props.protocolOptions.length > MIN_PROTOCOL_FILTER_OPTIONS && (
           <StudioSegmentedControl
             options={props.protocolOptions}
@@ -151,11 +165,12 @@ function ModelsToolbar(props: {
           />
         )}
         {props.sourceOptions.length > 0 && (
-          <select
+          <StudioSelect
             aria-label="按渠道筛选"
+            size="sm"
             value={props.selectedSource}
             onChange={(event) => props.onSourceChange(event.target.value)}
-            className="studio-input w-40 cursor-pointer"
+            wrapperClassName="w-40"
           >
             <option value={FILTER_ALL}>全部渠道</option>
             {props.sourceOptions.map((source) => (
@@ -163,7 +178,7 @@ function ModelsToolbar(props: {
                 {source.label}
               </option>
             ))}
-          </select>
+          </StudioSelect>
         )}
       </div>
       <StudioButton variant="secondary" size="sm" onClick={props.onNavigateSources}>
@@ -216,7 +231,6 @@ function ModelsEmptyState(props: {
 
 function ModelRow(props: {
   readonly model: ControlPlaneLlmModelItem
-  readonly index: number
   readonly gateway: LlmGatewayConfig
   readonly sourceNameById: ReadonlyMap<string, string>
   readonly isDefault: boolean
@@ -230,16 +244,10 @@ function ModelRow(props: {
   const sourceName =
     model.sourceDisplayName ?? props.sourceNameById.get(model.providerId) ?? model.providerId
   const protocolLabel = formatLlmProtocolLabel(model.protocolId, props.gateway.customProtocols)
-  const staggerDelay = computeRowStaggerDelay(props.index)
 
   return (
-    <motion.tr
-      initial={{ opacity: 0, y: 4 }}
-      animate={{ opacity: 1, y: 0 }}
-      transition={{ ...TRANSITION_FEATHER_SETTLE, delay: staggerDelay }}
-      className="group h-11 studio-hairline-b hover:bg-[var(--studio-surface-hover)] transition-colors"
-    >
-      <td className="py-2 pr-4">
+    <StudioTableRow className="group hover:bg-[var(--studio-surface-hover)]">
+      <StudioTableCell>
         <div className="flex items-center gap-2.5 min-w-0">
           {props.isDefault && <LunarDiamondDot tone="pulse" label="默认对话模型" />}
           <div className="min-w-0">
@@ -258,16 +266,16 @@ function ModelRow(props: {
             </div>
           </div>
         </div>
-      </td>
-      <td className="py-2 pr-4 text-xs text-[var(--studio-ink-secondary)] whitespace-nowrap">
+      </StudioTableCell>
+      <StudioTableCell className="text-xs text-[var(--studio-ink-secondary)] whitespace-nowrap">
         {sourceName}
-      </td>
-      <td className="py-2 pr-4 whitespace-nowrap">
+      </StudioTableCell>
+      <StudioTableCell className="whitespace-nowrap">
         <span className="inline-flex items-center h-5 px-2 rounded-[var(--studio-radius-xs)] bg-[var(--studio-surface-subtle)] border border-[var(--studio-hairline)] text-[11px] text-[var(--studio-ink-secondary)]">
           {protocolLabel}
         </span>
-      </td>
-      <td className="py-2 pr-4 whitespace-nowrap">
+      </StudioTableCell>
+      <StudioTableCell className="whitespace-nowrap">
         <div className="inline-flex items-center gap-2">
           <CapabilityIcon
             isSupported={Boolean(model.supportsTools)}
@@ -281,8 +289,8 @@ function ModelRow(props: {
             label="深度思考"
           />
         </div>
-      </td>
-      <td className="py-2 text-right whitespace-nowrap">
+      </StudioTableCell>
+      <StudioTableCell className="text-right whitespace-nowrap">
         <div className="inline-flex items-center justify-end gap-1 opacity-0 group-hover:opacity-100 focus-within:opacity-100 transition-opacity">
           {!props.isDefault && !props.isReadOnly && (
             <StudioButton
@@ -304,8 +312,52 @@ function ModelRow(props: {
             onClick={() => props.onCopyId(model.id)}
           />
         </div>
-      </td>
-    </motion.tr>
+      </StudioTableCell>
+    </StudioTableRow>
+  )
+}
+
+function ModelsTable(props: {
+  readonly models: readonly ControlPlaneLlmModelItem[]
+  readonly gateway: LlmGatewayConfig
+  readonly sourceNameById: ReadonlyMap<string, string>
+  readonly defaultModel: string
+  readonly copiedModelId: string | null
+  readonly isReadOnly: boolean
+  readonly isSettingDefault: boolean
+  readonly onSetDefault: (model: ControlPlaneLlmModelItem) => void
+  readonly onCopyId: (modelId: string) => void
+}): JSX.Element {
+  return (
+    <StudioSectionCard>
+      <StudioTable>
+        <StudioTableHead>
+          <StudioTableRow>
+            <StudioTableHeaderCell>模型</StudioTableHeaderCell>
+            <StudioTableHeaderCell>渠道</StudioTableHeaderCell>
+            <StudioTableHeaderCell>协议</StudioTableHeaderCell>
+            <StudioTableHeaderCell>能力</StudioTableHeaderCell>
+            <StudioTableHeaderCell className="text-right">操作</StudioTableHeaderCell>
+          </StudioTableRow>
+        </StudioTableHead>
+        <StudioTableBody>
+          {props.models.map((model) => (
+            <ModelRow
+              key={model.id}
+              model={model}
+              gateway={props.gateway}
+              sourceNameById={props.sourceNameById}
+              isDefault={props.defaultModel === model.id}
+              isCopied={props.copiedModelId === model.id}
+              isReadOnly={props.isReadOnly}
+              isSettingDefault={props.isSettingDefault}
+              onSetDefault={props.onSetDefault}
+              onCopyId={props.onCopyId}
+            />
+          ))}
+        </StudioTableBody>
+      </StudioTable>
+    </StudioSectionCard>
   )
 }
 
@@ -353,26 +405,26 @@ export function LlmModelsOverviewPane(props: LlmModelsOverviewPaneProps): JSX.El
   const defaultModel = modelsQuery.data?.defaultModel ?? ''
 
   const sourceNameById = useMemo(() => {
-    const map = new Map<string, string>()
+    const namesById = new Map<string, string>()
     for (const source of gateway.sources) {
-      map.set(source.sourceId, source.displayName || source.sourceId)
+      namesById.set(source.sourceId, source.displayName || source.sourceId)
     }
     for (const model of models) {
-      if (model.sourceDisplayName && !map.has(model.providerId)) {
-        map.set(model.providerId, model.sourceDisplayName)
+      if (model.sourceDisplayName && !namesById.has(model.providerId)) {
+        namesById.set(model.providerId, model.sourceDisplayName)
       }
     }
-    return map
+    return namesById
   }, [gateway.sources, models])
 
   const protocolOptions = useMemo<readonly StudioSegmentOption<string>[]>(() => {
-    const seen = new Set<string>()
+    const seenProtocolIds = new Set<string>()
     for (const model of models) {
       const normalized = resolveModelProtocolId(model)
-      if (normalized) seen.add(normalized)
+      if (normalized) seenProtocolIds.add(normalized)
     }
     const items: StudioSegmentOption<string>[] = [{ value: FILTER_ALL, label: '全部' }]
-    for (const protocolId of seen) {
+    for (const protocolId of seenProtocolIds) {
       items.push({
         value: protocolId,
         label: formatLlmProtocolLabel(protocolId, gateway.customProtocols),
@@ -459,36 +511,17 @@ export function LlmModelsOverviewPane(props: LlmModelsOverviewPaneProps): JSX.El
           onRequestAddSource={props.onRequestAddSource}
         />
       ) : (
-        <div className="overflow-x-auto">
-          <table className="w-full border-collapse text-left">
-            <thead>
-              <tr className="studio-hairline-b">
-                <th className="py-2 pr-4 studio-overline font-semibold">模型</th>
-                <th className="py-2 pr-4 studio-overline font-semibold">渠道</th>
-                <th className="py-2 pr-4 studio-overline font-semibold">协议</th>
-                <th className="py-2 pr-4 studio-overline font-semibold">能力</th>
-                <th className="py-2 text-right studio-overline font-semibold">操作</th>
-              </tr>
-            </thead>
-            <tbody>
-              {filteredModels.map((model, index) => (
-                <ModelRow
-                  key={model.id}
-                  model={model}
-                  index={index}
-                  gateway={gateway}
-                  sourceNameById={sourceNameById}
-                  isDefault={defaultModel === model.id}
-                  isCopied={copiedModelId === model.id}
-                  isReadOnly={isReadOnly}
-                  isSettingDefault={setDefaultMutation.isPending}
-                  onSetDefault={(target) => setDefaultMutation.mutate(target)}
-                  onCopyId={handleCopyModelId}
-                />
-              ))}
-            </tbody>
-          </table>
-        </div>
+        <ModelsTable
+          models={filteredModels}
+          gateway={gateway}
+          sourceNameById={sourceNameById}
+          defaultModel={defaultModel}
+          copiedModelId={copiedModelId}
+          isReadOnly={isReadOnly}
+          isSettingDefault={setDefaultMutation.isPending}
+          onSetDefault={(target) => setDefaultMutation.mutate(target)}
+          onCopyId={handleCopyModelId}
+        />
       )}
     </div>
   )

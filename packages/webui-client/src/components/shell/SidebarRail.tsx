@@ -16,7 +16,7 @@ import { PLUGIN_CATEGORIES } from '../../lib/plugin-categories.ts'
 import { resolveDefaultTabId, type SubShortcutDefinition } from '../../lib/plugin-workbench-tabs.ts'
 import { type StudioRoute, StudioRouteKind } from '../../lib/router.ts'
 import { SlotHost, SlotKind, SlotScope } from '../../slots/index.ts'
-import { LunarDiamondDot, StudioButton } from '../ui/index.ts'
+import { CelestialStarIcon, LunarDiamondDot, StudioButton } from '../ui/index.ts'
 import {
   CORE_NAV_ITEMS,
   isMatchingPluginDetailRoute,
@@ -39,6 +39,7 @@ const NAV_PILL_LAYOUT_ID = 'studio-nav-pill'
 const SLOT_NAV_SIDEBAR = 'nav.sidebar'
 const ROOT_SLOT_CONTEXT = { scope: SlotScope.ROOT } as const
 const BRAND_LABEL = 'Elysia-AI Studio'
+const HEADER_STAR_SIZE_PX = 11
 
 function SidebarSectionHeading(props: {
   readonly label: string
@@ -85,10 +86,8 @@ function SidebarRow(props: {
             layoutId={props.isReducedMotion ? undefined : NAV_PILL_LAYOUT_ID}
             transition={glideTransition}
             aria-hidden
-            className="pointer-events-none absolute inset-0 flex items-center rounded-[var(--studio-radius-sm)] bg-[var(--studio-accent-soft)]"
-          >
-            <span className="ml-0.5 h-3.5 w-[1.5px] rounded-full bg-[linear-gradient(180deg,var(--studio-accent),var(--studio-pulse))]" />
-          </motion.span>
+            className="pointer-events-none absolute inset-0 rounded-[var(--studio-radius-sm)] bg-[var(--studio-surface)] border border-[var(--studio-accent-border)] shadow-[var(--studio-shadow-key)]"
+          />
         )}
         <span className="relative z-10 inline-flex w-4 h-4 items-center justify-center shrink-0">
           {props.leading}
@@ -131,9 +130,10 @@ function SidebarHeader(props: {
             animate={{ opacity: 1, x: 0 }}
             exit={{ opacity: 0, x: LABEL_SLIDE_OFFSET_PX }}
             transition={labelTransition}
-            className="pl-2 text-xs font-semibold tracking-wide whitespace-nowrap truncate text-[var(--studio-ink-primary)]"
+            className="studio-display-title inline-flex items-center gap-1.5 pl-2 text-[13px] whitespace-nowrap truncate"
           >
-            {BRAND_LABEL}
+            <CelestialStarIcon sizePx={HEADER_STAR_SIZE_PX} />
+            <span>{BRAND_LABEL}</span>
           </motion.span>
         )}
       </AnimatePresence>
@@ -159,7 +159,7 @@ function PluginSubShortcutList(props: {
   readonly onNavigatePlugin: (packageName: string, tab?: string) => void
 }): JSX.Element {
   return (
-    <div className="ml-4 pl-2 border-l border-[var(--studio-hairline)] space-y-0.5">
+    <div className="pl-6 space-y-0.5">
       {props.shortcuts.map((shortcut) => {
         const ShortcutIcon = shortcut.icon
         return (

@@ -3,6 +3,7 @@ import { ChevronDown, ChevronRight, Sparkles } from 'lucide-react'
 import { type JSX, useMemo, useState } from 'react'
 import type { LiveAgentStreamEvent, StreamingAgentDraft } from '../../lib/store.ts'
 import {
+  CelestialStarIcon,
   CrossedLatticeWatermark,
   LunarDiamondDot,
   type LunarTone,
@@ -12,6 +13,7 @@ import {
 
 const JSON_INDENT_SPACES = 2
 const SNIPPET_MAX_CHARS = 28
+const THINKING_STAR_SIZE_PX = 11
 
 const USER_MESSAGE_EVENT_TYPE = 'user.message'
 const ASSISTANT_MESSAGE_EVENT_TYPE = 'assistant.message'
@@ -293,23 +295,24 @@ function ThinkingSection(props: {
   readonly isStreaming?: boolean
 }): JSX.Element {
   const [isOpen, setIsOpen] = useState(props.isStreaming ?? false)
-  const filamentClass = props.isStreaming
-    ? 'border-l-2 border-[var(--studio-pulse)] studio-breathing'
-    : 'border-l-2 border-[var(--studio-hairline-strong)]'
 
   return (
-    <div className={`${filamentClass} pl-3 py-0.5`}>
+    <div className="rounded-[var(--studio-radius-md)] bg-[var(--studio-surface-subtle)]/75 px-3.5 py-2.5">
       <button
         type="button"
         aria-expanded={isOpen}
         onClick={() => setIsOpen((prev) => !prev)}
-        className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--studio-ink-muted)] hover:text-[var(--studio-ink-primary)] cursor-pointer"
+        className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[var(--studio-ink-muted)] hover:text-[var(--studio-ink-primary)] cursor-pointer"
       >
         <DisclosureChevron isOpen={isOpen} className="h-3 w-3 shrink-0" />
+        <CelestialStarIcon
+          sizePx={THINKING_STAR_SIZE_PX}
+          className={props.isStreaming ? 'studio-breathing' : undefined}
+        />
         <span>{THINKING_LABEL}</span>
       </button>
       <StudioCollapse isOpen={isOpen}>
-        <p className="mt-1.5 whitespace-pre-wrap text-xs leading-relaxed text-[var(--studio-ink-secondary)]">
+        <p className="mt-2 whitespace-pre-wrap text-xs leading-relaxed text-[var(--studio-ink-secondary)]">
           {props.thinking}
         </p>
       </StudioCollapse>
@@ -566,7 +569,9 @@ function EmptyWelcomeState(props: {
       <CrossedLatticeWatermark hasAura />
       <div className="relative z-10 flex flex-col items-center space-y-6 max-w-2xl">
         <CrestDiamondAvatar size="lg" />
-        <h1 className="studio-title text-xl text-[var(--studio-ink-primary)]">{WELCOME_HEADING}</h1>
+        <h1 className="studio-display-title text-2xl text-[var(--studio-ink-primary)]">
+          {WELCOME_HEADING}
+        </h1>
         <div className="flex flex-wrap items-center justify-center gap-2">
           {STARTER_PROMPTS.map((prompt) => (
             <StudioButton

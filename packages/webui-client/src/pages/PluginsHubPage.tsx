@@ -6,6 +6,10 @@ import { type JSX, useMemo, useState } from 'react'
 import { PluginCatalogCard } from '../components/plugins/PluginCatalogCard.tsx'
 import {
   StudioButton,
+  StudioCheckbox,
+  StudioInput,
+  StudioPageContainer,
+  StudioPageHeader,
   type StudioTabItem,
   StudioTabStrip,
   useStudioToast,
@@ -56,39 +60,39 @@ function CatalogFilterBar(props: {
 }): JSX.Element {
   return (
     <div className="flex flex-wrap items-center justify-between gap-2">
-      <div className="relative flex-1 min-w-[220px] max-w-md">
-        <Search className="w-3.5 h-3.5 absolute left-2.5 top-1/2 -translate-y-1/2 text-[var(--studio-ink-muted)] pointer-events-none" />
-        <input
-          type="text"
-          aria-label="筛选已安装插件"
-          value={props.keyword}
-          onChange={(event) => props.onKeywordChange(event.target.value)}
-          placeholder="按名称、包名或功能筛选…"
-          className={`studio-input !pl-8 ${props.keyword.length > 0 ? '!pr-8' : ''}`}
-        />
-        {props.keyword.length > 0 && (
-          <StudioButton
-            variant="ghost"
-            size="xs"
-            isIconOnly
-            icon={X}
-            aria-label="清空筛选关键词"
-            onClick={() => props.onKeywordChange('')}
-            className="absolute right-1 top-1/2 -translate-y-1/2 text-[var(--studio-ink-faint)]"
-          />
-        )}
-      </div>
+      <StudioInput
+        type="text"
+        icon={Search}
+        aria-label="筛选已安装插件"
+        value={props.keyword}
+        onChange={(event) => props.onKeywordChange(event.target.value)}
+        placeholder="按名称、包名或功能筛选…"
+        wrapperClassName="flex-1 min-w-[220px] max-w-md"
+        trailing={
+          props.keyword.length > 0 ? (
+            <StudioButton
+              variant="ghost"
+              size="xs"
+              isIconOnly
+              icon={X}
+              aria-label="清空筛选关键词"
+              onClick={() => props.onKeywordChange('')}
+              className="text-[var(--studio-ink-faint)]"
+            />
+          ) : undefined
+        }
+      />
 
       <div className="flex items-center gap-3">
-        <label className="inline-flex items-center gap-1.5 text-xs text-[var(--studio-ink-secondary)] cursor-pointer select-none">
-          <input
-            type="checkbox"
-            checked={props.isConfiguredOnly}
-            onChange={(event) => props.onConfiguredOnlyChange(event.target.checked)}
-            className="accent-[var(--studio-accent)]"
-          />
-          <span>仅显示已配置</span>
-        </label>
+        <StudioCheckbox
+          isChecked={props.isConfiguredOnly}
+          onCheckedChange={props.onConfiguredOnlyChange}
+          label={
+            <span className="text-xs font-normal text-[var(--studio-ink-secondary)]">
+              仅显示已配置
+            </span>
+          }
+        />
         <StudioButton
           variant="secondary"
           size="sm"
@@ -111,7 +115,7 @@ function PluginCatalogGrid(props: {
   readonly isToggling: boolean
   readonly onOpenMarket: () => void
   readonly onOpenPluginPage: (packageName: string, entryId?: string, tab?: string) => void
-  readonly onQuickToggle: (entryId: string, enabled: boolean) => void
+  readonly onQuickToggle: (entryId: string, isEnabled: boolean) => void
 }): JSX.Element {
   if (props.isPending) {
     return (
@@ -209,7 +213,7 @@ export function PluginsHubPage(props: PluginsHubPageProps): JSX.Element {
   const allItems = catalogQuery.data?.items ?? EMPTY_PLUGIN_ITEMS
 
   const countsByCategory = useMemo(() => {
-    const counts: Record<string, number> = { all: allItems.length }
+    const counts: Record<string, number> = {}
     for (const item of allItems) {
       counts[item.manifest.category] = (counts[item.manifest.category] ?? 0) + 1
     }
@@ -221,7 +225,7 @@ export function PluginsHubPage(props: PluginsHubPageProps): JSX.Element {
       {
         id: DEFAULT_HUB_TAB,
         label: '全部插件',
-        badge: renderTabCountBadge(countsByCategory.all ?? 0),
+        badge: renderTabCountBadge(allItems.length),
       },
       ...PLUGIN_CATEGORIES.map((category) => ({
         id: category.id,
@@ -230,7 +234,7 @@ export function PluginsHubPage(props: PluginsHubPageProps): JSX.Element {
       })),
       { id: MARKET_HUB_TAB, label: '插件市场', icon: Store },
     ],
-    [countsByCategory],
+    [allItems.length, countsByCategory],
   )
 
   const filteredItems = useMemo(() => {
@@ -251,19 +255,21 @@ export function PluginsHubPage(props: PluginsHubPageProps): JSX.Element {
   const paneTransition = pickTransition(isReducedMotion, TRANSITION_FEATHER_SETTLE)
 
   return (
-    <div data-testid="plugins-hub-page" className="min-h-full flex flex-col">
-      <div className="px-6 pt-4 pb-0 studio-glass studio-hairline-b space-y-2.5">
-        <h2 className="studio-title text-base">插件中心</h2>
-        <StudioTabStrip
-          items={tabItems}
-          activeId={activeTab}
-          layoutGroupId={HUB_TABS_LAYOUT_ID}
-          ariaLabel="插件分类标签"
-          onSelect={(tabId) => handleSelectTab(tabId as PluginsHubTab)}
-        />
+    <StudioPageContainer testId="plugins-hub-page" hasWatermark className="min-h-full">
+      <div className="space-y-4">
+        <StudioPageHeader title="插件中心" hasDivider={false} />
+        <div className="studio-hairline-b">
+          <StudioTabStrip
+            items={tabItems}
+            activeId={activeTab}
+            layoutGroupId={HUB_TABS_LAYOUT_ID}
+            ariaLabel="插件分类标签"
+            onSelect={(tabId) => handleSelectTab(tabId as PluginsHubTab)}
+          />
+        </div>
       </div>
 
-      <div className="flex-1 p-6 max-w-6xl w-full mx-auto">
+      <div>
         <AnimatePresence mode="wait">
           {activeTab === MARKET_HUB_TAB ? (
             <motion.div
@@ -308,14 +314,14 @@ export function PluginsHubPage(props: PluginsHubPageProps): JSX.Element {
                 isToggling={quickToggleMutation.isPending}
                 onOpenMarket={() => handleSelectTab(MARKET_HUB_TAB)}
                 onOpenPluginPage={props.onOpenPluginPage}
-                onQuickToggle={(entryId, enabled) =>
-                  quickToggleMutation.mutate({ id: entryId, enabled })
+                onQuickToggle={(entryId, isEnabled) =>
+                  quickToggleMutation.mutate({ id: entryId, enabled: isEnabled })
                 }
               />
             </motion.div>
           )}
         </AnimatePresence>
       </div>
-    </div>
+    </StudioPageContainer>
   )
 }

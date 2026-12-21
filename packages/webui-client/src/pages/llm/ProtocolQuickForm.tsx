@@ -3,6 +3,7 @@
  */
 
 import type { JSX } from 'react'
+import { StudioSelect } from '../../components/ui/index.ts'
 import type { SimpleCustomProtocolSpec } from './llm-rpc.ts'
 
 /** Editable string-backed state for the quick custom protocol mapping form. */
@@ -33,6 +34,7 @@ const DEFAULT_MODEL_FIELD = 'model'
 const DEFAULT_MESSAGES_FIELD = 'messages'
 const DEFAULT_ROLE_FIELD = 'role'
 const DEFAULT_CONTENT_FIELD = 'content'
+const FIELD_LABEL_CLASS = 'block text-xs font-medium text-[var(--studio-ink-secondary)]'
 
 /** Create a default quick-mapping form draft for a new custom protocol. */
 export function createDefaultQuickProtocolDraft(): QuickProtocolFormDraft {
@@ -88,7 +90,7 @@ export function fromSimpleCustomProtocolSpec(
   }
 }
 
-function optionalTrimmed(value: string): string | undefined {
+function trimToOptional(value: string): string | undefined {
   const trimmed = value.trim()
   return trimmed.length > 0 ? trimmed : undefined
 }
@@ -97,16 +99,16 @@ function optionalTrimmed(value: string): string | undefined {
 export function toSimpleCustomProtocolSpec(
   draft: QuickProtocolFormDraft,
 ): SimpleCustomProtocolSpec {
-  const streamPath = optionalTrimmed(draft.streamPath)
-  const modelsPath = optionalTrimmed(draft.modelsPath)
-  const systemField = optionalTrimmed(draft.systemField)
-  const messageRoleField = optionalTrimmed(draft.messageRoleField)
-  const messageContentField = optionalTrimmed(draft.messageContentField)
-  const reasoningPointer = optionalTrimmed(draft.reasoningPointer)
-  const finishReasonPointer = optionalTrimmed(draft.finishReasonPointer)
-  const streamDeltaPointer = optionalTrimmed(draft.streamTextDeltaPointer)
-  const modelsItemsPointer = optionalTrimmed(draft.modelsItemsPointer)
-  const modelsIdPointer = optionalTrimmed(draft.modelsIdPointer)
+  const streamPath = trimToOptional(draft.streamPath)
+  const modelsPath = trimToOptional(draft.modelsPath)
+  const systemField = trimToOptional(draft.systemField)
+  const messageRoleField = trimToOptional(draft.messageRoleField)
+  const messageContentField = trimToOptional(draft.messageContentField)
+  const reasoningPointer = trimToOptional(draft.reasoningPointer)
+  const finishReasonPointer = trimToOptional(draft.finishReasonPointer)
+  const streamDeltaPointer = trimToOptional(draft.streamTextDeltaPointer)
+  const modelsItemsPointer = trimToOptional(draft.modelsItemsPointer)
+  const modelsIdPointer = trimToOptional(draft.modelsIdPointer)
 
   return {
     id: draft.id.trim(),
@@ -155,25 +157,23 @@ function QuickSelectField<TValue extends string>(props: {
 }): JSX.Element {
   return (
     <div className="space-y-1">
-      <label
-        htmlFor={props.id}
-        className="block text-xs font-medium text-[var(--studio-ink-secondary)]"
-      >
+      <label htmlFor={props.id} className={FIELD_LABEL_CLASS}>
         {props.label}
       </label>
-      <select
+      <StudioSelect
         id={props.id}
+        size="sm"
+        isMono={props.isMono}
         disabled={props.isReadOnly}
         value={props.value}
         onChange={(event) => props.onChange(event.target.value as TValue)}
-        className={`studio-input${props.isMono ? ' studio-mono' : ''} cursor-pointer`}
       >
         {props.options.map((option) => (
           <option key={option.value} value={option.value}>
             {option.label}
           </option>
         ))}
-      </select>
+      </StudioSelect>
     </div>
   )
 }
@@ -207,10 +207,7 @@ function QuickField(props: {
 }): JSX.Element {
   return (
     <div className="space-y-1">
-      <label
-        htmlFor={props.id}
-        className="block text-xs font-medium text-[var(--studio-ink-secondary)]"
-      >
+      <label htmlFor={props.id} className={FIELD_LABEL_CLASS}>
         {props.label}
       </label>
       <input
@@ -358,7 +355,7 @@ export interface ProtocolQuickFormProps {
  */
 export function ProtocolQuickForm(props: ProtocolQuickFormProps): JSX.Element {
   const { draft } = props
-  const update = (patch: Partial<QuickProtocolFormDraft>): void =>
+  const updateDraft = (patch: Partial<QuickProtocolFormDraft>): void =>
     props.onChange({ ...draft, ...patch })
 
   return (
@@ -371,7 +368,7 @@ export function ProtocolQuickForm(props: ProtocolQuickFormProps): JSX.Element {
           placeholder="my-gateway"
           isMono
           isReadOnly={props.isReadOnly}
-          onChange={(id) => update({ id })}
+          onChange={(id) => updateDraft({ id })}
         />
         <QuickField
           id="protocol-quick-name"
@@ -379,7 +376,7 @@ export function ProtocolQuickForm(props: ProtocolQuickFormProps): JSX.Element {
           value={draft.name}
           placeholder="我的兼容接口"
           isReadOnly={props.isReadOnly}
-          onChange={(name) => update({ name })}
+          onChange={(name) => updateDraft({ name })}
         />
         <QuickField
           id="protocol-quick-base-path"
@@ -388,7 +385,7 @@ export function ProtocolQuickForm(props: ProtocolQuickFormProps): JSX.Element {
           placeholder="/v1/chat/completions"
           isMono
           isReadOnly={props.isReadOnly}
-          onChange={(basePath) => update({ basePath })}
+          onChange={(basePath) => updateDraft({ basePath })}
         />
         <QuickSelectField
           id="protocol-quick-method"
@@ -397,7 +394,7 @@ export function ProtocolQuickForm(props: ProtocolQuickFormProps): JSX.Element {
           options={HTTP_METHOD_OPTIONS}
           isMono
           isReadOnly={props.isReadOnly}
-          onChange={(method) => update({ method })}
+          onChange={(method) => updateDraft({ method })}
         />
         <QuickField
           id="protocol-quick-stream-path"
@@ -406,7 +403,7 @@ export function ProtocolQuickForm(props: ProtocolQuickFormProps): JSX.Element {
           placeholder="/v1/chat/completions"
           isMono
           isReadOnly={props.isReadOnly}
-          onChange={(streamPath) => update({ streamPath })}
+          onChange={(streamPath) => updateDraft({ streamPath })}
         />
         <QuickField
           id="protocol-quick-models-path"
@@ -415,7 +412,7 @@ export function ProtocolQuickForm(props: ProtocolQuickFormProps): JSX.Element {
           placeholder="/v1/models"
           isMono
           isReadOnly={props.isReadOnly}
-          onChange={(modelsPath) => update({ modelsPath })}
+          onChange={(modelsPath) => updateDraft({ modelsPath })}
         />
       </div>
 
@@ -428,7 +425,7 @@ export function ProtocolQuickForm(props: ProtocolQuickFormProps): JSX.Element {
             value={draft.authLocation}
             options={AUTH_LOCATION_OPTIONS}
             isReadOnly={props.isReadOnly}
-            onChange={(authLocation) => update({ authLocation })}
+            onChange={(authLocation) => updateDraft({ authLocation })}
           />
           {draft.authLocation !== 'none' && (
             <>
@@ -439,7 +436,7 @@ export function ProtocolQuickForm(props: ProtocolQuickFormProps): JSX.Element {
                 placeholder="Authorization"
                 isMono
                 isReadOnly={props.isReadOnly}
-                onChange={(authName) => update({ authName })}
+                onChange={(authName) => updateDraft({ authName })}
               />
               <QuickField
                 id="protocol-quick-auth-prefix"
@@ -448,7 +445,7 @@ export function ProtocolQuickForm(props: ProtocolQuickFormProps): JSX.Element {
                 placeholder="Bearer "
                 isMono
                 isReadOnly={props.isReadOnly}
-                onChange={(authPrefix) => update({ authPrefix })}
+                onChange={(authPrefix) => updateDraft({ authPrefix })}
               />
             </>
           )}
@@ -461,7 +458,7 @@ export function ProtocolQuickForm(props: ProtocolQuickFormProps): JSX.Element {
         columnsClass="sm:grid-cols-3"
         draft={draft}
         isReadOnly={props.isReadOnly}
-        onUpdate={update}
+        onUpdate={updateDraft}
       />
 
       <QuickFieldGroup
@@ -470,7 +467,7 @@ export function ProtocolQuickForm(props: ProtocolQuickFormProps): JSX.Element {
         columnsClass="sm:grid-cols-2"
         draft={draft}
         isReadOnly={props.isReadOnly}
-        onUpdate={update}
+        onUpdate={updateDraft}
       />
     </div>
   )
