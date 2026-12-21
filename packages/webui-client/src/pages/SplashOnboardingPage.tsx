@@ -3,15 +3,10 @@ import type {
   LlmQuickSetupInput,
 } from '@elysia-ai/webui/contracts'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
-import { ArrowLeft, ArrowRight, Check, Eye, EyeOff, Lock, Search } from 'lucide-react'
+import { ArrowLeft, ArrowRight, Check, Eye, EyeOff, Search } from 'lucide-react'
 import { AnimatePresence, motion } from 'motion/react'
 import { type FormEvent, type JSX, useState } from 'react'
-import {
-  CelestialFiligreeDivider,
-  CrossedLatticeWatermark,
-  LunarDiamondDot,
-  StudioButton,
-} from '../components/ui/index.ts'
+import { StudioButton } from '../components/ui/index.ts'
 import {
   BUILTIN_LLM_PROTOCOL_BY_ID,
   BUILTIN_LLM_PROTOCOLS,
@@ -28,13 +23,40 @@ import {
 } from '../lib/rpc-client.ts'
 
 type LlmProtocol = BuiltinLlmProtocolId
-type OnboardingStage = 'welcome' | 'connect'
+
+const OnboardingStage = {
+  WELCOME: 'welcome',
+  CONNECT: 'connect',
+} as const
+
+type OnboardingStage = (typeof OnboardingStage)[keyof typeof OnboardingStage]
 
 const DEFAULT_PROTOCOL: LlmProtocol = DEFAULT_BUILTIN_LLM_PROTOCOL_ID
 const PATH_QUERY_SEPARATOR = '?'
 const MAX_VISIBLE_DISCOVERED_MODELS = 24
-const WELCOME_STATUS_DOT_SIZE_PX = 5
-const WELCOME_DIVIDER_CLASS = 'max-w-[200px]'
+const REQUEST_PREVIEW_METHOD = 'POST'
+
+const WELCOME_HEADING = '连接大模型'
+const READ_ONLY_NOTICE = '当前账号只能查看，无法保存模型配置。'
+const START_CONNECT_LABEL = '开始连接大模型'
+const OPEN_LLM_CONFIG_LABEL = '打开大模型插件配置'
+const ENTER_CHAT_LABEL = '先进入对话界面'
+const BACK_BUTTON_LABEL = '返回'
+const PROTOCOL_LEGEND_LABEL = 'API 协议'
+const BASE_URL_LABEL = '接口地址'
+const API_KEY_LABEL = 'API Key'
+const API_KEY_OPTIONAL_PLACEHOLDER = 'sk-...（本地模型服务可留空）'
+const API_KEY_REQUIRED_PLACEHOLDER = 'sk-...'
+const HIDE_API_KEY_ARIA_LABEL = '隐藏 API Key'
+const SHOW_API_KEY_ARIA_LABEL = '显示 API Key'
+const AVAILABLE_MODELS_PREFIX = '可用模型'
+const DEFAULT_MODEL_LABEL = '默认模型'
+const OPTIONAL_BADGE_LABEL = '可选'
+const DISCOVER_MODELS_LABEL = '获取模型列表'
+const DISCOVER_ERROR_PREFIX = '获取失败：'
+const QUICK_SETUP_ERROR_PREFIX = '连接失败：'
+const CONNECTING_SUBMIT_LABEL = '正在连接…'
+const CONNECT_SUBMIT_LABEL = '连接并开始对话'
 
 const INPUT_ID_BASE_URL = 'quick-setup-base-url'
 const INPUT_ID_API_KEY = 'quick-setup-api-key'
@@ -42,8 +64,17 @@ const INPUT_ID_MODEL_ID = 'quick-setup-model-id'
 
 const DISCOVER_ERROR_FALLBACK = '请检查地址与密钥'
 const QUICK_SETUP_ERROR_FALLBACK = '请检查网络与接口地址'
+
 const LABEL_CLASS = 'block text-[11px] font-medium text-[var(--studio-ink-secondary)]'
 const FIELD_INPUT_CLASS = 'studio-input studio-mono h-9'
+const PROTOCOL_CARD_BASE_CLASS =
+  'studio-press flex flex-col rounded-[var(--studio-radius-md)] border px-3 py-2.5 text-left cursor-pointer disabled:cursor-not-allowed'
+const PROTOCOL_CARD_ACTIVE_CLASS =
+  'border-[var(--studio-accent-border)] bg-[var(--studio-accent-soft)]'
+const PROTOCOL_CARD_IDLE_CLASS =
+  'border-[var(--studio-hairline)] bg-[var(--studio-surface)] hover:border-[var(--studio-accent-border)]'
+const MODEL_CHIP_BASE_CLASS =
+  'studio-press inline-flex items-center gap-1 h-6 px-2 rounded-[var(--studio-radius-xs)] border text-[11px] studio-mono cursor-pointer'
 const CHIP_ACTIVE_CLASS =
   'border-[var(--studio-accent-border)] bg-[var(--studio-accent-soft)] text-[var(--studio-accent-ink)]'
 const CHIP_IDLE_CLASS =
@@ -67,6 +98,23 @@ function resolveErrorMessage(error: unknown, fallbackMessage: string): string {
   return error instanceof Error ? error.message : fallbackMessage
 }
 
+function buildEndpointConnectionInput(params: {
+  readonly protocol: LlmProtocol
+  readonly baseUrl: string
+  readonly apiKey: string
+}): {
+  readonly protocol: LlmProtocol
+  readonly baseUrl: string
+  readonly apiKey?: string
+} {
+  const trimmedApiKey = params.apiKey.trim()
+  return {
+    protocol: params.protocol,
+    baseUrl: params.baseUrl.trim(),
+    ...(trimmedApiKey.length > 0 ? { apiKey: trimmedApiKey } : {}),
+  }
+}
+
 function buildQuickSetupPayload(params: {
   readonly protocol: LlmProtocol
   readonly baseUrl: string
@@ -74,27 +122,14 @@ function buildQuickSetupPayload(params: {
   readonly modelId: string
   readonly discoveredModels: readonly ControlPlaneDiscoveredModelItem[]
 }): LlmQuickSetupInput {
-  const trimmedApiKey = params.apiKey.trim()
   const trimmedModelId = params.modelId.trim()
-  const discoveredIds = params.discoveredModels.map((item) => item.id).filter(Boolean)
+  const discoveredIds = params.discoveredModels.map((model) => model.id).filter(Boolean)
   return {
-    protocol: params.protocol,
-    baseUrl: params.baseUrl.trim(),
-    ...(trimmedApiKey.length > 0 ? { apiKey: trimmedApiKey } : {}),
+    ...buildEndpointConnectionInput(params),
     ...(trimmedModelId.length > 0 ? { modelId: trimmedModelId } : {}),
     ...(discoveredIds.length > 0 ? { models: discoveredIds } : {}),
     setAsDefault: true,
   }
-}
-
-/** Faceted crest: an outlined crystal with a breathing selenite-to-crimson core. */
-function SplashCrest(): JSX.Element {
-  return (
-    <div aria-hidden className="relative h-11 w-11">
-      <span className="absolute inset-1.5 rotate-45 rounded-[5px] border border-[var(--studio-accent-border)] bg-[var(--studio-accent-soft)]" />
-      <span className="absolute inset-[15px] rotate-45 rounded-[2px] bg-[linear-gradient(135deg,var(--studio-accent),var(--studio-pulse))] studio-breathing" />
-    </div>
-  )
 }
 
 function OnboardingSecondaryLinks(props: {
@@ -104,11 +139,11 @@ function OnboardingSecondaryLinks(props: {
   return (
     <div className="flex flex-wrap items-center justify-center gap-x-1 gap-y-2">
       <StudioButton variant="ghost" size="sm" onClick={props.onSkipToPluginsHub}>
-        前往插件中心手动配置
+        {OPEN_LLM_CONFIG_LABEL}
       </StudioButton>
       {props.onEnterChatAnyway !== undefined && (
         <StudioButton variant="ghost" size="sm" onClick={props.onEnterChatAnyway}>
-          先进入对话界面
+          {ENTER_CHAT_LABEL}
         </StudioButton>
       )}
     </div>
@@ -123,22 +158,11 @@ function WelcomeStage(props: {
 }): JSX.Element {
   return (
     <div className="flex flex-col items-center text-center gap-6 py-4">
-      <SplashCrest />
-      <CelestialFiligreeDivider className={WELCOME_DIVIDER_CLASS} />
-      <div className="space-y-3 max-w-md">
-        <div className="inline-flex items-center gap-2 studio-overline">
-          <LunarDiamondDot tone="warn" sizePx={WELCOME_STATUS_DOT_SIZE_PX} />
-          尚未连接模型
-        </div>
-        <h1 className="studio-display-title text-2xl sm:text-[28px]">唤醒你的专属智能体</h1>
-        <p className="text-sm leading-relaxed text-[var(--studio-ink-secondary)]">
-          填写模型接口地址和 API Key 即可开始对话，其余设置随时可以在侧边栏调整。
-        </p>
-      </div>
+      <h1 className="studio-display-title text-2xl sm:text-[26px]">{WELCOME_HEADING}</h1>
 
       {props.isReadOnly && (
         <div className="px-3 py-2 rounded-[var(--studio-radius-sm)] bg-[var(--studio-warn-soft)] text-xs text-[var(--studio-warn)]">
-          当前账号只能查看，无法保存模型配置。
+          {READ_ONLY_NOTICE}
         </div>
       )}
 
@@ -151,7 +175,7 @@ function WelcomeStage(props: {
           onClick={props.onStartConnect}
           className="w-full"
         >
-          开始连接大模型
+          {START_CONNECT_LABEL}
           <ArrowRight className="w-4 h-4" />
         </StudioButton>
         <OnboardingSecondaryLinks
@@ -170,37 +194,26 @@ function ProtocolCardGrid(props: {
 }): JSX.Element {
   return (
     <fieldset className="m-0 min-w-0 border-0 p-0 space-y-1.5">
-      <legend className={`${LABEL_CLASS} mb-1.5`}>API 协议</legend>
+      <legend className={`${LABEL_CLASS} mb-1.5`}>{PROTOCOL_LEGEND_LABEL}</legend>
       <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-        {BUILTIN_LLM_PROTOCOLS.map((card) => {
-          const isActive = props.protocol === card.id
+        {BUILTIN_LLM_PROTOCOLS.map((protocolOption) => {
+          const isActive = props.protocol === protocolOption.id
+          const stateClass = isActive ? PROTOCOL_CARD_ACTIVE_CLASS : PROTOCOL_CARD_IDLE_CLASS
           return (
             <button
-              key={card.id}
+              key={protocolOption.id}
               type="button"
               aria-pressed={isActive}
               disabled={props.isReadOnly}
-              data-testid={`quick-setup-protocol-${card.id}`}
-              onClick={() => props.onChange(card.id)}
-              className={`studio-press flex items-start gap-2.5 rounded-[var(--studio-radius-md)] border px-3 py-2.5 text-left cursor-pointer disabled:cursor-not-allowed ${
-                isActive
-                  ? 'border-[var(--studio-accent-border)] bg-[var(--studio-accent-soft)]'
-                  : 'border-[var(--studio-hairline)] bg-[var(--studio-surface)] hover:border-[var(--studio-accent-border)]'
-              }`}
+              data-testid={`quick-setup-protocol-${protocolOption.id}`}
+              onClick={() => props.onChange(protocolOption.id)}
+              className={`${PROTOCOL_CARD_BASE_CLASS} ${stateClass}`}
             >
-              <LunarDiamondDot tone={isActive ? 'accent' : 'idle'} className="mt-1.5" />
-              <span className="min-w-0 flex-1">
-                <span className="flex items-center gap-1.5 text-xs font-medium text-[var(--studio-ink-primary)]">
-                  {card.label}
-                  {card.isUniversal && (
-                    <span className="px-1.5 rounded-[var(--studio-radius-xs)] bg-[var(--studio-surface-subtle)] text-[10px] font-normal text-[var(--studio-ink-muted)]">
-                      多数服务通用
-                    </span>
-                  )}
-                </span>
-                <span className="block mt-0.5 truncate studio-mono text-[10px] text-[var(--studio-ink-faint)]">
-                  {card.endpointPath.split(PATH_QUERY_SEPARATOR)[0]}
-                </span>
+              <span className="text-xs font-medium text-[var(--studio-ink-primary)]">
+                {protocolOption.label}
+              </span>
+              <span className="mt-0.5 truncate studio-mono text-[10px] text-[var(--studio-ink-faint)]">
+                {protocolOption.endpointPath.split(PATH_QUERY_SEPARATOR)[0]}
               </span>
             </button>
           )
@@ -221,7 +234,7 @@ function BaseUrlField(props: {
   return (
     <div className="space-y-1.5">
       <label htmlFor={INPUT_ID_BASE_URL} className={LABEL_CLASS}>
-        接口地址
+        {BASE_URL_LABEL}
       </label>
       <input
         id={INPUT_ID_BASE_URL}
@@ -240,7 +253,7 @@ function BaseUrlField(props: {
           className="text-[11px] leading-relaxed text-[var(--studio-ink-muted)] break-all"
         >
           <span className="studio-mono text-[var(--studio-ink-secondary)]">
-            POST {requestPreview.previewUrl}
+            {REQUEST_PREVIEW_METHOD} {requestPreview.previewUrl}
           </span>
           <span className="text-[var(--studio-ink-faint)]">
             {formatRequestPreviewHint(requestPreview.isVerbatim)}
@@ -260,15 +273,9 @@ function ApiKeyField(props: {
   const [isApiKeyVisible, setIsApiKeyVisible] = useState(false)
   return (
     <div className="space-y-1.5">
-      <div className="flex items-center justify-between gap-2">
-        <label htmlFor={INPUT_ID_API_KEY} className={LABEL_CLASS}>
-          API Key
-        </label>
-        <span className="inline-flex items-center gap-1 text-[10px] text-[var(--studio-ink-faint)]">
-          <Lock className="w-3 h-3" />
-          加密保存在本机
-        </span>
-      </div>
+      <label htmlFor={INPUT_ID_API_KEY} className={LABEL_CLASS}>
+        {API_KEY_LABEL}
+      </label>
       <div className="relative flex items-center">
         <input
           id={INPUT_ID_API_KEY}
@@ -278,12 +285,14 @@ function ApiKeyField(props: {
           disabled={props.isReadOnly}
           value={props.apiKey}
           onChange={(event) => props.onChange(event.target.value)}
-          placeholder={props.canOmitApiKey ? 'sk-...（本地模型服务可留空）' : 'sk-...'}
+          placeholder={
+            props.canOmitApiKey ? API_KEY_OPTIONAL_PLACEHOLDER : API_KEY_REQUIRED_PLACEHOLDER
+          }
           className={`${FIELD_INPUT_CLASS} pr-9`}
         />
         <button
           type="button"
-          aria-label={isApiKeyVisible ? '隐藏 API Key' : '显示 API Key'}
+          aria-label={isApiKeyVisible ? HIDE_API_KEY_ARIA_LABEL : SHOW_API_KEY_ARIA_LABEL}
           onClick={() => setIsApiKeyVisible((isVisible) => !isVisible)}
           className="studio-press absolute right-2 inline-flex h-6 w-6 items-center justify-center rounded-[var(--studio-radius-xs)] text-[var(--studio-ink-muted)] hover:text-[var(--studio-ink-primary)] cursor-pointer"
         >
@@ -304,7 +313,7 @@ function DiscoveredModelChips(props: {
   return (
     <div className="space-y-1.5 pt-1">
       <div className="text-[11px] text-[var(--studio-ink-muted)]">
-        找到 {props.models.length} 个模型，点击即可选用
+        {AVAILABLE_MODELS_PREFIX} ({props.models.length})
       </div>
       <div className="flex flex-wrap gap-1.5 max-h-28 overflow-y-auto pr-1">
         {props.models.slice(0, MAX_VISIBLE_DISCOVERED_MODELS).map((model) => {
@@ -314,9 +323,7 @@ function DiscoveredModelChips(props: {
               key={model.id}
               type="button"
               onClick={() => props.onSelect(model.id)}
-              className={`studio-press inline-flex items-center gap-1 h-6 px-2 rounded-[var(--studio-radius-xs)] border text-[11px] studio-mono cursor-pointer ${
-                isSelected ? CHIP_ACTIVE_CLASS : CHIP_IDLE_CLASS
-              }`}
+              className={`${MODEL_CHIP_BASE_CLASS} ${isSelected ? CHIP_ACTIVE_CLASS : CHIP_IDLE_CLASS}`}
             >
               {isSelected && <Check className="w-3 h-3 shrink-0" />}
               {model.id}
@@ -342,7 +349,8 @@ function ModelDiscoveryField(props: {
   return (
     <div className="space-y-1.5">
       <label htmlFor={INPUT_ID_MODEL_ID} className={LABEL_CLASS}>
-        默认模型 <span className="font-normal text-[var(--studio-ink-faint)]">可选</span>
+        {DEFAULT_MODEL_LABEL}{' '}
+        <span className="font-normal text-[var(--studio-ink-faint)]">{OPTIONAL_BADGE_LABEL}</span>
       </label>
       <div className="flex items-center gap-2">
         <input
@@ -363,12 +371,13 @@ function ModelDiscoveryField(props: {
           onClick={props.onDiscover}
           className="h-9"
         >
-          获取模型列表
+          {DISCOVER_MODELS_LABEL}
         </StudioButton>
       </div>
       {props.discoverError !== null && (
         <p role="alert" className="text-[11px] text-[var(--studio-warn)]">
-          获取失败：{resolveErrorMessage(props.discoverError, DISCOVER_ERROR_FALLBACK)}
+          {DISCOVER_ERROR_PREFIX}
+          {resolveErrorMessage(props.discoverError, DISCOVER_ERROR_FALLBACK)}
         </p>
       )}
       <DiscoveredModelChips
@@ -395,14 +404,11 @@ function useQuickConnectForm(params: {
   >([])
 
   const discoverMutation = useMutation({
-    mutationFn: () => {
-      const trimmedApiKey = apiKey.trim()
-      return params.rpcClient.call('llm/discoverModels', {
-        protocol,
-        baseUrl: baseUrl.trim(),
-        ...(trimmedApiKey.length > 0 ? { apiKey: trimmedApiKey } : {}),
-      })
-    },
+    mutationFn: () =>
+      params.rpcClient.call(
+        'llm/discoverModels',
+        buildEndpointConnectionInput({ protocol, baseUrl, apiKey }),
+      ),
     onSuccess: (result) => {
       setDiscoveredModels(result.items)
       const firstDiscoveredId = result.items[0]?.id
@@ -483,9 +489,9 @@ function QuickConnectFormStage(props: {
           onClick={props.onBack}
           className="-ml-2"
         >
-          返回
+          {BACK_BUTTON_LABEL}
         </StudioButton>
-        <h2 className="studio-display-title text-xl">连接大模型</h2>
+        <h2 className="studio-display-title text-xl">{WELCOME_HEADING}</h2>
       </div>
 
       <ProtocolCardGrid
@@ -523,7 +529,8 @@ function QuickConnectFormStage(props: {
           role="alert"
           className="px-3 py-2 rounded-[var(--studio-radius-sm)] bg-[var(--studio-danger-soft)] text-xs text-[var(--studio-danger)]"
         >
-          连接失败：{resolveErrorMessage(form.quickSetupMutation.error, QUICK_SETUP_ERROR_FALLBACK)}
+          {QUICK_SETUP_ERROR_PREFIX}
+          {resolveErrorMessage(form.quickSetupMutation.error, QUICK_SETUP_ERROR_FALLBACK)}
         </p>
       )}
 
@@ -537,7 +544,7 @@ function QuickConnectFormStage(props: {
           disabled={!form.canSubmit}
           className="w-full"
         >
-          {form.quickSetupMutation.isPending ? '正在连接…' : '连接并开始对话'}
+          {form.quickSetupMutation.isPending ? CONNECTING_SUBMIT_LABEL : CONNECT_SUBMIT_LABEL}
           {!form.quickSetupMutation.isPending && <ArrowRight className="w-4 h-4" />}
         </StudioButton>
         <OnboardingSecondaryLinks
@@ -550,8 +557,8 @@ function QuickConnectFormStage(props: {
 }
 
 /**
- * First-run welcome and one-step model connection, floating as a crystal card over the
- * crossed-lattice veil. The card height glides between stages instead of jumping.
+ * First-run welcome and one-step model connection rendered inside a centered crystal card.
+ * Card height transitions smoothly between welcome and connect stages.
  *
  * @param props - RPC client, read-only guard and post-onboarding navigation callbacks.
  * @returns Centered onboarding canvas with welcome and connect stages.
@@ -564,20 +571,19 @@ export function SplashOnboardingPage(props: SplashOnboardingPageProps): JSX.Elem
     onSkipToPluginsHub,
     onEnterChatAnyway,
   } = props
-  const [stage, setStage] = useState<OnboardingStage>('welcome')
+  const [stage, setStage] = useState<OnboardingStage>(OnboardingStage.WELCOME)
 
   return (
     <div
       data-testid="splash-onboarding-page"
-      className="relative min-h-full w-full flex items-center justify-center px-4 py-10 bg-[var(--studio-canvas)] overflow-y-auto"
+      className="relative min-h-full w-full flex items-center justify-center px-4 py-10 overflow-y-auto"
     >
-      <CrossedLatticeWatermark hasAura />
       <motion.div
         layout
         transition={SPRING_WING_UNFOLD}
         data-testid="llm-onboarding-banner"
-        data-active={stage === 'connect'}
-        className="studio-crystal studio-filament-top relative w-full max-w-xl rounded-[var(--studio-radius-lg)] p-6 sm:p-8"
+        data-active={stage === OnboardingStage.CONNECT}
+        className="studio-crystal relative w-full max-w-xl rounded-[var(--studio-radius-lg)] p-6 sm:p-8"
       >
         <AnimatePresence mode="wait" initial={false}>
           <motion.div
@@ -588,10 +594,10 @@ export function SplashOnboardingPage(props: SplashOnboardingPageProps): JSX.Elem
             animate="visible"
             exit="exit"
           >
-            {stage === 'welcome' ? (
+            {stage === OnboardingStage.WELCOME ? (
               <WelcomeStage
                 isReadOnly={isReadOnly}
-                onStartConnect={() => setStage('connect')}
+                onStartConnect={() => setStage(OnboardingStage.CONNECT)}
                 onSkipToPluginsHub={onSkipToPluginsHub}
                 onEnterChatAnyway={onEnterChatAnyway}
               />
@@ -599,7 +605,7 @@ export function SplashOnboardingPage(props: SplashOnboardingPageProps): JSX.Elem
               <QuickConnectFormStage
                 rpcClient={rpcClient}
                 isReadOnly={isReadOnly}
-                onBack={() => setStage('welcome')}
+                onBack={() => setStage(OnboardingStage.WELCOME)}
                 onCompleteToChat={onCompleteToChat}
                 onSkipToPluginsHub={onSkipToPluginsHub}
                 onEnterChatAnyway={onEnterChatAnyway}
