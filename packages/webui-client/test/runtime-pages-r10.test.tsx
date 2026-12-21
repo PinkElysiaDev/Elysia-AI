@@ -8,7 +8,7 @@ import type {
   RpcManifest,
 } from '@elysia-ai/webui/contracts'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import type { JSX } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { JsoncEditor } from '../src/components/JsoncEditor.tsx'
@@ -32,6 +32,8 @@ import { PermissionsPage } from '../src/pages/PermissionsPage.tsx'
 const SAMPLE_TIMESTAMP = 1_760_000_000_000
 const INITIAL_POLICY_PRIORITY = 10
 const DEFAULT_REVISION = 3
+const LOG_VIEWPORT_WIDTH_PX = 800
+const LOG_VIEWPORT_HEIGHT_PX = 480
 
 function createTestQueryClient(): QueryClient {
   return new QueryClient({
@@ -454,16 +456,16 @@ describe('Track E2 Runtime Pages & Scope/Filter/MCP/SchemaForm Upgrades', () => 
     expect(openWorkbenchSpy).toHaveBeenCalledWith('@elysia-ai/plugin-broken', 'broken-entry')
   })
 
-  it('LogsPage renders Chinese levels, expands row details with StudioCollapse, and copies log text', async () => {
-    vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockReturnValue(480)
-    vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(480)
+  it('LogsPage renders inline console stream with ERROR level, trace metadata, and copies log text', async () => {
+    vi.spyOn(HTMLElement.prototype, 'offsetHeight', 'get').mockReturnValue(LOG_VIEWPORT_HEIGHT_PX)
+    vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(LOG_VIEWPORT_HEIGHT_PX)
     vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue({
-      width: 800,
-      height: 480,
+      width: LOG_VIEWPORT_WIDTH_PX,
+      height: LOG_VIEWPORT_HEIGHT_PX,
       top: 0,
       left: 0,
-      bottom: 480,
-      right: 800,
+      bottom: LOG_VIEWPORT_HEIGHT_PX,
+      right: LOG_VIEWPORT_WIDTH_PX,
       x: 0,
       y: 0,
       toJSON: () => ({}),
@@ -489,8 +491,8 @@ describe('Track E2 Runtime Pages & Scope/Filter/MCP/SchemaForm Upgrades', () => 
               fields: { attempt: 2 },
             },
           ],
-          nextSeq: 2,
-          hasMore: false,
+          latestSeq: 1,
+          expired: false,
         }
       }
       throw new Error(`Unexpected RPC: ${rpcKey}`)
@@ -499,15 +501,16 @@ describe('Track E2 Runtime Pages & Scope/Filter/MCP/SchemaForm Upgrades', () => 
     renderWithQueryClient(<LogsPage rpcClient={rpcClient} />)
 
     const row = await screen.findByTestId('log-row-1')
-    expect(row.textContent).toContain('错误')
-
-    fireEvent.click(within(row).getByRole('button', { name: /Provider request timed out/ }))
-    expect(row.textContent).toContain('trace-r10-99')
+    expect(row.textContent).toContain('ERROR')
+    expect(row.textContent).toContain('traceId=trace-r10-99')
+    expect(row.textContent).toContain('attempt=2')
+    expect(row.querySelector('[aria-expanded]')).toBeNull()
 
     fireEvent.click(screen.getByLabelText('复制日志 1'))
     await waitFor(() => expect(writeTextSpy).toHaveBeenCalledTimes(1))
     expect(writeTextSpy.mock.calls[0]?.[0]).toContain('Provider request timed out')
-    expect(useStudioStore.getState().toasts.some((t) => t.tone === 'success')).toBe(true)
+    expect(writeTextSpy.mock.calls[0]?.[0]).toContain('traceId=trace-r10-99')
+    expect(useStudioStore.getState().toasts.some((toast) => toast.tone === 'success')).toBe(true)
   })
 
   it('ConfigPage & JsoncEditor hide rev/tier jargon and inspect non-empty revision patches', async () => {

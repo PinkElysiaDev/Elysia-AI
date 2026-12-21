@@ -218,19 +218,21 @@ describe('DashboardPage & LogsPage unit coverage (W2-N6)', () => {
 
     await waitFor(() => expect(screen.getByText('3 条')).toBeTruthy())
 
-    fireEvent.change(screen.getByLabelText('日志级别过滤'), { target: { value: 'error' } })
+    const levelFilterSelect = screen.getByLabelText('日志级别过滤')
+    fireEvent.change(levelFilterSelect, { target: { value: 'error' } })
     expect(screen.getByText('1 条')).toBeTruthy()
 
-    fireEvent.change(screen.getByLabelText('日志级别过滤'), { target: { value: 'all' } })
+    fireEvent.change(levelFilterSelect, { target: { value: 'all' } })
     fireEvent.change(screen.getByLabelText('筛选日志关键字或 traceId'), {
       target: { value: 'trace-ccc' },
     })
     expect(screen.getByText('1 条')).toBeTruthy()
 
-    fireEvent.click(screen.getByText('暂停跟随'))
-    expect(screen.getByText('恢复跟随')).toBeTruthy()
+    const autoFollowCheckbox = screen.getByLabelText('自动追尾') as HTMLInputElement
+    fireEvent.click(autoFollowCheckbox)
+    expect(autoFollowCheckbox.checked).toBe(false)
 
-    fireEvent.click(screen.getByText('清空实时流'))
+    fireEvent.click(screen.getByText('清屏'))
     expect(useStudioStore.getState().liveLogs).toEqual([])
     expect(screen.getByText('0 条')).toBeTruthy()
   })
