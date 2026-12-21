@@ -7,6 +7,8 @@ import type { JSX } from 'react'
 import { McpInspectorPanel } from '../../components/McpInspectorPanel.tsx'
 import { PluginScopeFilterPanel } from '../../components/PluginScopeFilterPanel.tsx'
 import { SandboxAppSessionPane } from '../../components/SandboxAppSessionPane.tsx'
+import { STUDIO_PAGE_MAX_WIDTH_CLASS } from '../../components/ui/index.ts'
+import { extractErrorMessage } from '../../lib/display-labels.ts'
 import {
   TAB_CHANNELS,
   TAB_CONFIG,
@@ -150,7 +152,7 @@ export function PluginWorkbenchLoadingView(): JSX.Element {
   return (
     <div
       data-testid="plugin-detail-page"
-      className="p-8 flex items-center justify-center gap-2 text-xs text-[var(--studio-ink-muted)]"
+      className={`${STUDIO_PAGE_MAX_WIDTH_CLASS} py-12 flex items-center justify-center gap-2 text-xs text-[var(--studio-ink-muted)]`}
     >
       <Loader2 className="w-4 h-4 animate-spin text-[var(--studio-accent)]" />
       正在加载插件…
@@ -161,12 +163,12 @@ export function PluginWorkbenchLoadingView(): JSX.Element {
 /** Error alert rendered when plugin detail lookup fails without a composite tab fallback. */
 export function PluginWorkbenchErrorView(props: { readonly error: unknown }): JSX.Element {
   return (
-    <div data-testid="plugin-detail-page" className="p-6">
+    <div data-testid="plugin-detail-page" className={`${STUDIO_PAGE_MAX_WIDTH_CLASS} py-6`}>
       <div
         role="alert"
         className="p-4 rounded-[var(--studio-radius-md)] border border-[var(--studio-danger-border)] bg-[var(--studio-danger-soft)] text-xs text-[var(--studio-danger)]"
       >
-        加载插件失败：{props.error instanceof Error ? props.error.message : '未找到该插件'}
+        加载插件失败：{extractErrorMessage(props.error, '未找到该插件')}
       </div>
     </div>
   )

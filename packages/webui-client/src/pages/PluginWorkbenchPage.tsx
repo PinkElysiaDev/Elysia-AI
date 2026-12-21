@@ -7,11 +7,15 @@ import type {
 import * as Tooltip from '@radix-ui/react-tooltip'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { AnimatePresence, motion } from 'motion/react'
-import { type JSX, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { type JSX, useCallback, useMemo, useState } from 'react'
 import { ConfirmDialog } from '../components/ConfirmDialog.tsx'
 import { STUDIO_TOOLTIP_DELAY_MS } from '../components/StudioShell.tsx'
 import type { SchemaFormNotifyFn } from '../components/schema-form/index.ts'
-import { StudioTabStrip, useStudioToast } from '../components/ui/index.ts'
+import {
+  STUDIO_PAGE_MAX_WIDTH_CLASS,
+  StudioTabStrip,
+  useStudioToast,
+} from '../components/ui/index.ts'
 import { TAB_PANE_VARIANTS } from '../lib/motion.ts'
 import { resolveDefaultTabId, TAB_LLM_SOURCES } from '../lib/plugin-workbench-tabs.ts'
 import { isPluginIdMatchingPackage } from '../lib/router.ts'
@@ -25,13 +29,12 @@ import {
   APP_TAB_PREFIX,
   buildWorkbenchTabs,
   deriveSuggestedEntryId,
-  FULL_WIDTH_TABS,
-  JSON_INDENT_SPACES,
   type PreviewImpactState,
   resolvePluginWorkspaceApps,
 } from './workbench/helpers.ts'
 import { PluginConfigSection } from './workbench/PluginConfigSection.tsx'
 import { usePluginWorkbenchMutations } from './workbench/usePluginWorkbenchMutations.ts'
+import { useWorkbenchDraftConfig } from './workbench/useWorkbenchDraftConfig.ts'
 import { WorkbenchHeaderBar } from './workbench/WorkbenchHeader.tsx'
 import {
   PluginWorkbenchErrorView,
@@ -40,10 +43,7 @@ import {
   WorkbenchTabContent,
 } from './workbench/WorkbenchTabContent.tsx'
 
-const EMPTY_CONFIG_JSON = '{}'
 const WORKBENCH_LAYOUT_GROUP_ID = 'plugin-workbench'
-const CONFIG_ROOT_ERROR_MESSAGE = '配置根节点必须是 JSON 对象'
-const JSON_SYNTAX_ERROR_MESSAGE = 'JSON 语法错误'
 
 /** Props accepted by {@link PluginWorkbenchPage}. */
 export interface PluginWorkbenchPageProps {
@@ -94,25 +94,6 @@ function isValidPluginDetailPayload(
   )
 }
 
-function parseDraftConfigJson(
-  text: string,
-):
-  | { readonly ok: true; readonly value: Record<string, unknown> }
-  | { readonly ok: false; readonly error: string } {
-  try {
-    const parsed: unknown = JSON.parse(text)
-    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
-      return { ok: false, error: CONFIG_ROOT_ERROR_MESSAGE }
-    }
-    return { ok: true, value: parsed as Record<string, unknown> }
-  } catch (error: unknown) {
-    return {
-      ok: false,
-      error: error instanceof Error ? error.message : JSON_SYNTAX_ERROR_MESSAGE,
-    }
-  }
-}
-
 /**
  * Dedicated per-plugin workbench page hosting plugin configuration, multi-instance management,
  * scope filtering, composite system views (`runtime`, `mcp`, `memory`), and plugin-owned
@@ -126,7 +107,6 @@ export function PluginWorkbenchPage(props: PluginWorkbenchPageProps): JSX.Elemen
   const isReadOnly = props.isReadOnly ?? false
   const queryClient = useQueryClient()
   const theme = useStudioStore((state) => state.theme)
-  const setUnsavedDraft = useStudioStore((state) => state.setUnsavedDraft)
   const pushToast = useStudioToast()
 
   const detailQuery = useQuery({
@@ -139,11 +119,6 @@ export function PluginWorkbenchPage(props: PluginWorkbenchPageProps): JSX.Elemen
 
   const [localEntryId, setLocalEntryId] = useState<string | null>(null)
   const [localTabId, setLocalTabId] = useState<string | null>(null)
-  const [isJsonSourceOpen, setIsJsonSourceOpen] = useState(false)
-  const [isSchemaFallback, setIsSchemaFallback] = useState(false)
-  const [draftConfig, setDraftConfig] = useState<Record<string, unknown>>({})
-  const [rawJsonText, setRawJsonText] = useState(EMPTY_CONFIG_JSON)
-  const [jsonParseError, setJsonParseError] = useState<string | null>(null)
   const [instanceActionMode, setInstanceActionMode] = useState<'create' | 'clone' | null>(null)
   const [instanceDraftId, setInstanceDraftId] = useState('')
   const [isConfirmDeleteOpen, setIsConfirmDeleteOpen] = useState(false)
@@ -151,16 +126,13 @@ export function PluginWorkbenchPage(props: PluginWorkbenchPageProps): JSX.Elemen
   const [previewResult, setPreviewResult] = useState<PreviewImpactState | null>(null)
   const [shouldAutoOpenLlmSourceForm, setShouldAutoOpenLlmSourceForm] = useState(false)
 
-  const [prevPluginOrEntryId, setPrevPluginOrEntryId] = useState(props.pluginOrEntryId)
-  if (prevPluginOrEntryId !== props.pluginOrEntryId) {
-    setPrevPluginOrEntryId(props.pluginOrEntryId)
-    setLocalEntryId(null)
-    setLocalTabId(null)
-    setInstanceActionMode(null)
-    setIsJsonSourceOpen(false)
-    setIsSchemaFallback(false)
-    setShouldAutoOpenLlmSourceForm(false)
-  }
+  const notify: SchemaFormNotifyFn = useCallback(
+    (message, tone = 'info') => {
+      pushToast({ message, tone })
+    },
+    [pushToast],
+  )
+  const clearPreview = useCallback(() => setPreviewResult(null), [])
 
   const isEntryControlled = props.onSelectEntry !== undefined
   const activeEntry = useMemo(
@@ -173,6 +145,25 @@ export function PluginWorkbenchPage(props: PluginWorkbenchPageProps): JSX.Elemen
       ),
     [detail?.selectedEntryId, entries, isEntryControlled, localEntryId, props.activeEntryId],
   )
+
+  const draft = useWorkbenchDraftConfig({
+    pluginOrEntryId: props.pluginOrEntryId,
+    detail,
+    entries,
+    activeEntry,
+    notify,
+    onClearPreview: clearPreview,
+  })
+
+  const [prevPluginOrEntryId, setPrevPluginOrEntryId] = useState(props.pluginOrEntryId)
+  if (prevPluginOrEntryId !== props.pluginOrEntryId) {
+    setPrevPluginOrEntryId(props.pluginOrEntryId)
+    setLocalEntryId(null)
+    setLocalTabId(null)
+    setInstanceActionMode(null)
+    setShouldAutoOpenLlmSourceForm(false)
+    draft.resetForPluginChange()
+  }
 
   const workspaceApps = useMemo(
     () => (detail ? resolvePluginWorkspaceApps(detail, props.mcpApps, props.slots) : []),
@@ -217,54 +208,6 @@ export function PluginWorkbenchPage(props: PluginWorkbenchPageProps): JSX.Elemen
     [props.onSelectTab],
   )
 
-  const serverConfigSerialized = useMemo(
-    () => JSON.stringify(activeEntry?.config ?? {}, null, JSON_INDENT_SPACES),
-    [activeEntry?.config],
-  )
-  const activeEntryId = activeEntry?.id ?? null
-
-  const isDirty = useMemo(() => {
-    if (activeEntry === null) return false
-    return (
-      jsonParseError !== null ||
-      JSON.stringify(draftConfig, null, JSON_INDENT_SPACES) !== serverConfigSerialized
-    )
-  }, [activeEntry, draftConfig, jsonParseError, serverConfigSerialized])
-
-  // Protect in-progress edits from being clobbered by background query refetches on the same entry.
-  const prevSyncedEntryIdRef = useRef<string | null>(null)
-  const isDirtyRef = useRef(isDirty)
-  isDirtyRef.current = isDirty
-  const shouldSyncAfterSaveRef = useRef(false)
-
-  useEffect(() => {
-    const isSameEntry = prevSyncedEntryIdRef.current === activeEntryId
-    const isPostSaveSync = shouldSyncAfterSaveRef.current
-    if (isSameEntry && !isPostSaveSync && isDirtyRef.current) return
-    prevSyncedEntryIdRef.current = activeEntryId
-    shouldSyncAfterSaveRef.current = false
-    setDraftConfig(JSON.parse(serverConfigSerialized) as Record<string, unknown>)
-    setRawJsonText(serverConfigSerialized)
-    setJsonParseError(null)
-    // The applied-impact banner describes the save that triggered this refetch, so keep it.
-    if (!isPostSaveSync) setPreviewResult(null)
-    if (!isSameEntry) {
-      setIsJsonSourceOpen(false)
-      setIsSchemaFallback(false)
-    }
-  }, [activeEntryId, serverConfigSerialized])
-
-  useEffect(() => {
-    setUnsavedDraft(isDirty, detail?.manifest.displayName ?? props.pluginOrEntryId)
-    return () => setUnsavedDraft(false)
-  }, [detail?.manifest.displayName, isDirty, props.pluginOrEntryId, setUnsavedDraft])
-
-  const notify: SchemaFormNotifyFn = useCallback(
-    (message, tone = 'info') => {
-      pushToast({ message, tone })
-    },
-    [pushToast],
-  )
   const invalidatePluginQueries = useCallback(() => {
     const keys = [
       STUDIO_QUERY_KEYS.pluginsCatalog,
@@ -291,45 +234,15 @@ export function PluginWorkbenchPage(props: PluginWorkbenchPageProps): JSX.Elemen
     pluginOrEntryId: props.pluginOrEntryId,
     detail,
     activeEntry,
-    draftConfig,
+    draftConfig: draft.draftConfig,
     notify,
     invalidatePluginQueries,
     onSelectEntryId: selectEntry,
     onPluginUninstalled: props.onPluginUninstalled,
     onSetPreview: setPreviewResult,
-    onAfterSaveSync: () => {
-      shouldSyncAfterSaveRef.current = true
-    },
+    onAfterSaveSync: draft.markPostSaveSync,
     onCloseDialogs: closeDialogs,
   })
-
-  const handleDraftConfigChange = useCallback((next: Record<string, unknown>) => {
-    shouldSyncAfterSaveRef.current = false
-    setDraftConfig(next)
-    setRawJsonText(JSON.stringify(next, null, JSON_INDENT_SPACES))
-    setJsonParseError(null)
-    setPreviewResult(null)
-  }, [])
-
-  const handleRawJsonChange = (text: string): void => {
-    shouldSyncAfterSaveRef.current = false
-    setRawJsonText(text)
-    const parsedResult = parseDraftConfigJson(text)
-    if (!parsedResult.ok) {
-      setJsonParseError(parsedResult.error)
-      return
-    }
-    setDraftConfig(parsedResult.value)
-    setJsonParseError(null)
-  }
-
-  const handleReturnToForm = (): void => {
-    if (jsonParseError !== null) {
-      notify(`当前 JSON 无法解析，请修正后再返回表单：${jsonParseError}`, 'warn')
-      return
-    }
-    setIsJsonSourceOpen(false)
-  }
 
   if (detailQuery.isPending) return <PluginWorkbenchLoadingView />
 
@@ -346,7 +259,9 @@ export function PluginWorkbenchPage(props: PluginWorkbenchPageProps): JSX.Elemen
     if (fallbackCompositeView !== null) {
       return (
         <div data-testid="plugin-detail-page" className="min-h-full flex flex-col">
-          <div className="flex-1 w-full p-4 sm:p-6">{fallbackCompositeView}</div>
+          <div className={`flex-1 ${STUDIO_PAGE_MAX_WIDTH_CLASS} py-6`}>
+            {fallbackCompositeView}
+          </div>
         </div>
       )
     }
@@ -360,7 +275,7 @@ export function PluginWorkbenchPage(props: PluginWorkbenchPageProps): JSX.Elemen
       isPluginIdMatchingPackage(app.pluginId, detail.packageName) ||
       app.entryUrl === detail.customConfigEntryUrl,
   )
-  const isFullWidthBody = activeTabId.startsWith(APP_TAB_PREFIX) || FULL_WIDTH_TABS.has(activeTabId)
+  const isSandboxedAppBody = activeTabId.startsWith(APP_TAB_PREFIX)
 
   const openInstanceAction = (mode: 'create' | 'clone'): void => {
     setInstanceDraftId(
@@ -377,7 +292,12 @@ export function PluginWorkbenchPage(props: PluginWorkbenchPageProps): JSX.Elemen
       mutations.cloneEntryMutation.mutate(trimmedId)
       return
     }
-    mutations.createEntryMutation.mutate(trimmedId)
+    mutations.createEntryMutation.mutate({
+      entryId: trimmedId,
+      isEnabled: false,
+      config: draft.defaultSchemaConfig,
+      isAdditionalDraft: true,
+    })
   }
 
   const handleOpenRuntimeInfo = (): void => {
@@ -410,19 +330,25 @@ export function PluginWorkbenchPage(props: PluginWorkbenchPageProps): JSX.Elemen
           onRequestUninstall={() => setIsConfirmUninstallOpen(true)}
         />
         {studioTabItems.length > 1 && (
-          <StudioTabStrip
-            items={studioTabItems}
-            activeId={activeTabId}
-            onSelect={selectTab}
-            layoutGroupId={WORKBENCH_LAYOUT_GROUP_ID}
-            ariaLabel="插件工作台标签页"
-            testId="plugin-workbench-tabs"
-            className="px-6 bg-[var(--studio-surface)]"
-          />
+          <div className="bg-[var(--studio-surface)] studio-hairline-b">
+            <div className={STUDIO_PAGE_MAX_WIDTH_CLASS}>
+              <StudioTabStrip
+                items={studioTabItems}
+                activeId={activeTabId}
+                onSelect={selectTab}
+                layoutGroupId={WORKBENCH_LAYOUT_GROUP_ID}
+                ariaLabel="插件工作台标签页"
+                testId="plugin-workbench-tabs"
+                className="!border-b-0"
+              />
+            </div>
+          </div>
         )}
         <div
           className={
-            isFullWidthBody ? 'flex-1 w-full p-4 sm:p-6' : 'flex-1 p-6 max-w-5xl w-full mx-auto'
+            isSandboxedAppBody
+              ? 'flex-1 w-full p-4 sm:p-6'
+              : `flex-1 ${STUDIO_PAGE_MAX_WIDTH_CLASS} py-6`
           }
         >
           <AnimatePresence mode="wait">
@@ -460,12 +386,13 @@ export function PluginWorkbenchPage(props: PluginWorkbenchPageProps): JSX.Elemen
                     theme={theme}
                     rpcClient={rpcClient}
                     hasCustomUi={hasCustomUi}
-                    isJsonSourceOpen={isJsonSourceOpen}
-                    isSchemaFallback={isSchemaFallback}
-                    isDirty={isDirty}
-                    draftConfig={draftConfig}
-                    rawJsonText={rawJsonText}
-                    jsonParseError={jsonParseError}
+                    isJsonSourceOpen={draft.isJsonSourceOpen}
+                    isSchemaFallback={draft.isSchemaFallback}
+                    isDirty={draft.isDirty}
+                    draftEntryId={draft.draftEntryId}
+                    draftConfig={draft.draftConfig}
+                    rawJsonText={draft.rawJsonText}
+                    jsonParseError={draft.jsonParseError}
                     instanceActionMode={instanceActionMode}
                     instanceDraftId={instanceDraftId}
                     previewResult={previewResult}
@@ -480,16 +407,26 @@ export function PluginWorkbenchPage(props: PluginWorkbenchPageProps): JSX.Elemen
                     onInstanceDraftIdChange={setInstanceDraftId}
                     onSubmitInstanceAction={handleSubmitInstanceAction}
                     onCancelInstanceAction={() => setInstanceActionMode(null)}
-                    onCreateFirstEntry={(newId) => mutations.createEntryMutation.mutate(newId)}
+                    onDraftEntryIdChange={draft.setDraftEntryId}
+                    onCreateFirstEntry={(newId, shouldEnable) =>
+                      mutations.createEntryMutation.mutate({
+                        entryId: newId,
+                        isEnabled: shouldEnable,
+                        config: draft.draftConfig,
+                      })
+                    }
                     onRequestDeleteEntry={() => setIsConfirmDeleteOpen(true)}
-                    onOpenJsonSource={() => setIsJsonSourceOpen(true)}
-                    onReturnToForm={handleReturnToForm}
-                    onFallbackToSchema={() => setIsSchemaFallback(true)}
-                    onPreviewImpact={() => mutations.updateMutation.mutate({ dryRun: true })}
-                    onSaveConfig={() => mutations.updateMutation.mutate({ dryRun: false })}
+                    onOpenJsonSource={draft.openJsonSource}
+                    onReturnToForm={draft.handleReturnToForm}
+                    onFallbackToSchema={draft.fallbackToSchema}
+                    onPreviewImpact={() => mutations.updateMutation.mutate({ isDryRun: true })}
+                    onSaveConfig={() => mutations.updateMutation.mutate({ isDryRun: false })}
+                    onSaveAndEnable={() =>
+                      mutations.updateMutation.mutate({ isDryRun: false, shouldEnable: true })
+                    }
                     onRequestRestart={() => mutations.restartMutation.mutate()}
-                    onDraftConfigChange={handleDraftConfigChange}
-                    onRawJsonChange={handleRawJsonChange}
+                    onDraftConfigChange={draft.handleDraftConfigChange}
+                    onRawJsonChange={draft.handleRawJsonChange}
                     onNotify={notify}
                   />
                 )}

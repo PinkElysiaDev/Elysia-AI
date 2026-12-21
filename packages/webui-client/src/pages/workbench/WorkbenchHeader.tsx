@@ -2,11 +2,17 @@ import type {
   ControlPlanePluginEntryView,
   PluginsGetDetailOutput,
 } from '@elysia-ai/webui/contracts'
-import { Info, Lock, Power, RefreshCw } from 'lucide-react'
+import { Info, Lock, RefreshCw } from 'lucide-react'
 import type { JSX } from 'react'
-import { LunarDiamondDot, StudioButton } from '../../components/ui/index.ts'
+import {
+  SeraphimWatermark,
+  STUDIO_PAGE_MAX_WIDTH_CLASS,
+  StudioBadge,
+  StudioButton,
+  StudioSwitch,
+} from '../../components/ui/index.ts'
 import { getPluginCategoryMeta } from '../../lib/plugin-categories.ts'
-import { resolveEntryStatusMeta } from './helpers.ts'
+import { resolveBadgeTone, resolveEntryStatusMeta } from './helpers.ts'
 
 /** Props accepted by {@link WorkbenchHeaderBar}. */
 export interface WorkbenchHeaderBarProps {
@@ -25,6 +31,8 @@ export interface WorkbenchHeaderBarProps {
 function WorkbenchHeaderActions(props: WorkbenchHeaderBarProps): JSX.Element {
   const { detail, activeEntry } = props
   const canUninstall = !props.isReadOnly && detail.isInstalled && !detail.isProtected
+  const isSwitchDisabled = props.isReadOnly || detail.isProtected || props.isToggling
+  const toggleLabel = activeEntry?.enabled ? '已启用' : '已停用'
   const toggleTitle = detail.isProtected
     ? '核心插件不可停用'
     : activeEntry?.enabled
@@ -32,19 +40,24 @@ function WorkbenchHeaderActions(props: WorkbenchHeaderBarProps): JSX.Element {
       : '启用此实例'
 
   return (
-    <div className="flex flex-wrap items-center gap-1.5">
+    <div className="flex flex-wrap items-center gap-2 shrink-0">
       {activeEntry !== null && (
-        <StudioButton
-          variant={activeEntry.enabled ? 'secondary' : 'ghost'}
-          size="sm"
-          icon={detail.isProtected ? Lock : Power}
-          isLoading={props.isToggling}
-          disabled={props.isReadOnly || detail.isProtected}
+        <div
           title={toggleTitle}
-          onClick={props.onToggleEnabled}
+          className="inline-flex items-center gap-2 px-2.5 h-8 rounded-full border border-[var(--studio-hairline)] bg-[var(--studio-surface)]/80"
         >
-          {activeEntry.enabled ? '已启用' : '已停用'}
-        </StudioButton>
+          <StudioSwitch
+            size="sm"
+            ariaLabel={toggleLabel}
+            isChecked={activeEntry.enabled}
+            disabled={isSwitchDisabled}
+            onCheckedChange={props.onToggleEnabled}
+          />
+          <span className="inline-flex items-center gap-1 text-xs font-medium text-[var(--studio-ink-secondary)]">
+            {detail.isProtected && <Lock className="w-3 h-3 text-[var(--studio-ink-muted)]" />}
+            <span>{toggleLabel}</span>
+          </span>
+        </div>
       )}
       {activeEntry !== null && !props.isReadOnly && (
         <StudioButton
@@ -73,7 +86,8 @@ function WorkbenchHeaderActions(props: WorkbenchHeaderBarProps): JSX.Element {
 }
 
 /**
- * Top identity and lifecycle action bar rendered on every plugin workbench page.
+ * Classical editorial identity and lifecycle action bar rendered at the top of every
+ * plugin workbench page, aligned to {@link STUDIO_PAGE_MAX_WIDTH_CLASS}.
  */
 export function WorkbenchHeaderBar(props: WorkbenchHeaderBarProps): JSX.Element {
   const { detail, activeEntry } = props
@@ -82,37 +96,49 @@ export function WorkbenchHeaderBar(props: WorkbenchHeaderBarProps): JSX.Element 
   const statusMeta = activeEntry ? resolveEntryStatusMeta(activeEntry) : null
 
   return (
-    <div className="px-6 py-4 bg-[var(--studio-surface)] studio-hairline-b">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-3 min-w-0">
-          <div className="w-9 h-9 rounded-[var(--studio-radius-md)] border border-[var(--studio-hairline)] bg-[var(--studio-surface-subtle)] flex items-center justify-center shrink-0 overflow-hidden">
-            {detail.iconDataUrl ? (
-              <img src={detail.iconDataUrl} alt="" className="w-6 h-6 object-contain" />
-            ) : (
-              <CategoryIcon className="w-4 h-4 text-[var(--studio-accent)]" />
-            )}
-          </div>
-          <div className="min-w-0">
-            <div className="flex flex-wrap items-center gap-2.5">
-              <h2 className="studio-title text-base truncate">{detail.manifest.displayName}</h2>
-              {statusMeta !== null && (
-                <span className="inline-flex items-center gap-1.5 text-xs text-[var(--studio-ink-secondary)]">
-                  <LunarDiamondDot tone={statusMeta.tone} />
-                  <span>{statusMeta.label}</span>
-                </span>
+    <header className="relative overflow-hidden bg-[var(--studio-surface)] studio-hairline-b">
+      <SeraphimWatermark variant="header" />
+      <div className={`relative ${STUDIO_PAGE_MAX_WIDTH_CLASS} py-5`}>
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+          <div className="flex items-center gap-3.5 min-w-0">
+            <div className="w-10 h-10 rounded-[var(--studio-radius-md)] border border-[var(--studio-hairline)] bg-[var(--studio-surface-subtle)] flex items-center justify-center shrink-0 overflow-hidden shadow-[var(--studio-shadow-key)]">
+              {detail.iconDataUrl ? (
+                <img src={detail.iconDataUrl} alt="" className="w-6 h-6 object-contain" />
+              ) : (
+                <CategoryIcon className="w-4 h-4 text-[var(--studio-accent)]" />
               )}
-              <span className="text-[11px] studio-mono text-[var(--studio-ink-faint)]">
-                v{detail.version}
-              </span>
             </div>
-            <div className="mt-0.5 text-xs text-[var(--studio-ink-muted)] flex flex-wrap items-center gap-2">
-              <span className="studio-mono text-[11px]">{detail.packageName}</span>
-              {detail.description && <span>· {detail.description}</span>}
+            <div className="min-w-0 space-y-0.5">
+              <div className="flex flex-wrap items-center gap-2.5">
+                <h1 className="studio-display-title text-xl leading-tight truncate">
+                  {detail.manifest.displayName}
+                </h1>
+                {statusMeta !== null ? (
+                  <StudioBadge
+                    tone={resolveBadgeTone(statusMeta.tone)}
+                    hasDot
+                    isBreathing={statusMeta.tone === 'ok'}
+                  >
+                    {statusMeta.label}
+                  </StudioBadge>
+                ) : (
+                  <StudioBadge tone="neutral" hasDot>
+                    未创建
+                  </StudioBadge>
+                )}
+                <span className="text-[11px] studio-mono text-[var(--studio-ink-faint)]">
+                  v{detail.version}
+                </span>
+              </div>
+              <div className="text-xs text-[var(--studio-ink-muted)] flex flex-wrap items-center gap-2">
+                <span className="studio-mono text-[11px]">{detail.packageName}</span>
+                {detail.description && <span>· {detail.description}</span>}
+              </div>
             </div>
           </div>
+          <WorkbenchHeaderActions {...props} />
         </div>
-        <WorkbenchHeaderActions {...props} />
       </div>
-    </div>
+    </header>
   )
 }

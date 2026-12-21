@@ -5,7 +5,7 @@ import type {
   PluginsGetDetailOutput,
   WebuiSlotRegistration,
 } from '@elysia-ai/webui/contracts'
-import type { LunarTone } from '../../components/ui/index.ts'
+import type { LunarTone, StudioBadgeTone } from '../../components/ui/index.ts'
 import {
   PLUGIN_PACKAGE_LLM,
   PLUGIN_PACKAGE_MCP,
@@ -43,6 +43,8 @@ const DEFAULT_SLOT_ORDER = Number.MAX_SAFE_INTEGER
 const CONFIG_TAB_LABEL = '插件配置'
 const SCOPE_TAB_LABEL = '生效范围与过滤'
 const FALLBACK_IMPACT_LABEL = '变更已计算'
+const DISABLED_STATUS_LABEL = '已停用'
+const STARTING_STATUS_LABEL = '启动中'
 
 const INFRASTRUCTURE_PLUGIN_PACKAGES: ReadonlySet<string> = new Set([
   '@elysia-ai/plugin-webui',
@@ -50,15 +52,6 @@ const INFRASTRUCTURE_PLUGIN_PACKAGES: ReadonlySet<string> = new Set([
   PLUGIN_PACKAGE_RUNTIME,
   '@elysia-ai/plugin-agent',
   '@elysia-ai/plugin-bot-agent',
-])
-
-/** Tabs that span the full workbench width rather than centering to a narrow config column. */
-export const FULL_WIDTH_TABS: ReadonlySet<string> = new Set([
-  TAB_FILTERS,
-  TAB_PERMISSIONS,
-  TAB_CHANNELS,
-  TAB_INSPECTOR,
-  TAB_MEMORY,
 ])
 
 const IMPACT_LEVEL_LABEL: Readonly<Record<string, string>> = {
@@ -75,10 +68,19 @@ const ENTRY_STATUS_META: Readonly<
 > = {
   active: { label: '运行中', tone: 'ok' },
   failed: { label: '异常', tone: 'danger' },
-  pending: { label: '启动中', tone: 'warn' },
-  loading: { label: '启动中', tone: 'warn' },
-  unloading: { label: '已停用', tone: 'idle' },
-  disposed: { label: '已停用', tone: 'idle' },
+  pending: { label: STARTING_STATUS_LABEL, tone: 'warn' },
+  loading: { label: STARTING_STATUS_LABEL, tone: 'warn' },
+  unloading: { label: DISABLED_STATUS_LABEL, tone: 'idle' },
+  disposed: { label: DISABLED_STATUS_LABEL, tone: 'idle' },
+}
+
+const BADGE_TONE_BY_LUNAR_TONE: Readonly<Record<LunarTone, StudioBadgeTone>> = {
+  ok: 'ok',
+  warn: 'warn',
+  danger: 'danger',
+  accent: 'accent',
+  pulse: 'accent',
+  idle: 'neutral',
 }
 
 const SCOPE_TAB_DESCRIPTOR: WorkbenchTabDescriptor = {
@@ -106,6 +108,11 @@ export interface PluginWorkspaceApp {
   readonly order: number
 }
 
+/** Map a {@link LunarTone} status indicator into its matching {@link StudioBadgeTone}. */
+export function resolveBadgeTone(tone: LunarTone): StudioBadgeTone {
+  return BADGE_TONE_BY_LUNAR_TONE[tone]
+}
+
 /** Translate a backend config reload tier into plain user-facing wording. */
 export function resolveImpactLevelLabel(level: string): string {
   return IMPACT_LEVEL_LABEL[level] ?? FALLBACK_IMPACT_LABEL
@@ -116,7 +123,7 @@ export function resolveEntryStatusMeta(entry: ControlPlanePluginEntryView): {
   readonly label: string
   readonly tone: LunarTone
 } {
-  if (!entry.enabled) return { label: '已停用', tone: 'idle' }
+  if (!entry.enabled) return { label: DISABLED_STATUS_LABEL, tone: 'idle' }
   return ENTRY_STATUS_META[entry.status]
 }
 

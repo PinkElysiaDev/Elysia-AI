@@ -4,6 +4,7 @@ import type {
 } from '@elysia-ai/webui/contracts'
 import { useMutation } from '@tanstack/react-query'
 import type { SchemaFormNotifyFn } from '../../components/schema-form/index.ts'
+import { extractErrorMessage } from '../../lib/display-labels.ts'
 import { type ControlPlaneRpcClient, isConfigConflictError } from '../../lib/rpc-client.ts'
 import { type PreviewImpactState, resolveImpactLevelLabel } from './helpers.ts'
 
@@ -12,7 +13,7 @@ function notifyMutationError(
   error: unknown,
   fallbackMessage: string,
 ): void {
-  notify(error instanceof Error ? error.message : fallbackMessage, 'error')
+  notify(extractErrorMessage(error, fallbackMessage), 'error')
 }
 
 /** Parameters accepted by {@link usePluginWorkbenchMutations}. */
@@ -44,22 +45,32 @@ export function usePluginWorkbenchMutations(params: UsePluginWorkbenchMutationsP
   }
 
   const updateMutation = useMutation({
-    mutationFn: async (options: { readonly dryRun: boolean }) => {
+    mutationFn: async (options: {
+      readonly isDryRun: boolean
+      readonly shouldEnable?: boolean
+    }) => {
       if (!params.detail || !params.activeEntry) throw new Error('尚未选择可编辑的插件实例')
       return params.rpcClient.call('plugins/updateEntry', {
         expectedRev: params.detail.rev,
         entryId: params.activeEntry.id,
-        dryRun: options.dryRun,
-        summary: `Update plugin "${params.activeEntry.id}" config via Studio`,
-        patch: { config: params.draftConfig },
+        dryRun: options.isDryRun,
+        summary: options.shouldEnable
+          ? `Save and enable plugin "${params.activeEntry.id}" via Studio`
+          : `Update plugin "${params.activeEntry.id}" config via Studio`,
+        patch: options.shouldEnable
+          ? { enabled: true, config: params.draftConfig }
+          : { config: params.draftConfig },
       })
     },
     onSuccess: (result, variables) => {
-      params.onSetPreview({ result, isApplied: !variables.dryRun })
-      if (variables.dryRun) return
+      params.onSetPreview({ result, isApplied: !variables.isDryRun })
+      if (variables.isDryRun) return
       const levelText = resolveImpactLevelLabel(result.level)
+      const displayName = params.detail?.manifest.displayName ?? params.activeEntry?.id
       params.notify(
-        `已保存「${params.detail?.manifest.displayName ?? params.activeEntry?.id}」配置（${levelText}）`,
+        variables.shouldEnable
+          ? `已保存并启用「${displayName}」（${levelText}）`
+          : `已保存「${displayName}」配置（${levelText}）`,
         'success',
       )
       params.onAfterSaveSync()
@@ -75,15 +86,32 @@ export function usePluginWorkbenchMutations(params: UsePluginWorkbenchMutationsP
   })
 
   const createEntryMutation = useMutation({
-    mutationFn: async (entryId: string) => {
+    mutationFn: async (input: {
+      readonly entryId: string
+      readonly isEnabled: boolean
+      readonly config: Record<string, unknown>
+      readonly isAdditionalDraft?: boolean
+    }) => {
       if (!params.detail) throw new Error('插件详情未加载')
       return params.rpcClient.call('plugins/createEntry', {
         expectedRev: params.detail.rev,
-        summary: `Add plugin entry "${entryId}" (${params.detail.packageName})`,
-        entry: { id: entryId, plugin: params.detail.packageName, enabled: true, config: {} },
+        summary: `Add plugin entry "${input.entryId}" (${params.detail.packageName})`,
+        entry: {
+          id: input.entryId,
+          plugin: params.detail.packageName,
+          enabled: input.isEnabled,
+          config: input.config,
+        },
       })
     },
-    onSuccess: (_result, entryId) => handleEntryAdded(entryId, `已创建并启用实例 "${entryId}"`),
+    onSuccess: (_result, input) => {
+      const successMessage = input.isAdditionalDraft
+        ? `已创建草稿实例「${input.entryId}」，填写配置后点击保存并启用`
+        : input.isEnabled
+          ? `已创建并启用实例「${input.entryId}」`
+          : `已保存草稿实例「${input.entryId}」`
+      handleEntryAdded(input.entryId, successMessage)
+    },
     onError: (error: unknown) => notifyMutationError(params.notify, error, '创建实例失败'),
   })
 
@@ -103,12 +131,15 @@ export function usePluginWorkbenchMutations(params: UsePluginWorkbenchMutationsP
   })
 
   const toggleMutation = useMutation({
-    mutationFn: async (enabled: boolean) => {
+    mutationFn: async (isEnabled: boolean) => {
       if (!params.activeEntry) throw new Error('未选择实例')
-      return params.rpcClient.call('plugins/toggle', { id: params.activeEntry.id, enabled })
+      return params.rpcClient.call('plugins/toggle', {
+        id: params.activeEntry.id,
+        enabled: isEnabled,
+      })
     },
-    onSuccess: (_result, enabled) => {
-      params.notify(enabled ? '已启用该插件实例' : '已停用该插件实例', 'success')
+    onSuccess: (_result, isEnabled) => {
+      params.notify(isEnabled ? '已启用该插件实例' : '已停用该插件实例', 'success')
       params.invalidatePluginQueries()
     },
     onError: (error: unknown) => notifyMutationError(params.notify, error, '切换状态失败'),

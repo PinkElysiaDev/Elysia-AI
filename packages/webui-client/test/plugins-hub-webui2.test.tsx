@@ -329,8 +329,8 @@ describe('WebUI 2.0 Plugins Hub, Self-Configuring WebUI, Market, Dynamic Nav, an
     expect(screen.queryByTestId('plugins-hub-page')).toBeNull()
     expect(await screen.findByText('运行中')).toBeTruthy()
 
-    const toggleButton = screen.getByRole('button', { name: '已启用' }) as HTMLButtonElement
-    expect(toggleButton.disabled).toBe(true)
+    const toggleSwitch = screen.getByRole('switch', { name: '已启用' }) as HTMLButtonElement
+    expect(toggleSwitch.disabled).toBe(true)
 
     const portInput = screen.getByLabelText(/监听端口/) as HTMLInputElement
     fireEvent.change(portInput, { target: { value: String(UPDATED_WEBUI_PORT) } })
