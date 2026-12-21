@@ -1,11 +1,12 @@
 import type {
+  ControlPlaneAgentEventItem,
   ControlPlaneAgentSkillItem,
   ControlPlaneAgentToolItem,
   ControlPlaneLlmModelItem,
 } from '@elysia-ai/webui/contracts'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { BookOpen, History, PanelLeftOpen, Plus, Sparkles, Wrench } from 'lucide-react'
-import { type JSX, useCallback, useEffect, useMemo, useState } from 'react'
+import { BookOpen, History, PanelLeftOpen, Plus, Wrench } from 'lucide-react'
+import { type JSX, type RefObject, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AgentApprovalPanel,
   type ApprovalDecision,
@@ -22,12 +23,7 @@ import {
   AgentSessionRail,
   DEFAULT_SESSION_RAIL_MIN_WIDTH_PX,
 } from '../components/agent/AgentSessionRail.tsx'
-import {
-  StudioButton,
-  StudioCollapse,
-  StudioSelect,
-  useStudioToast,
-} from '../components/ui/index.ts'
+import { StudioButton, StudioSelect, useStudioToast } from '../components/ui/index.ts'
 import {
   type ControlPlaneRpcClient,
   defaultRpcClient,
@@ -56,8 +52,32 @@ const CHAT_COMPOSER_SLOT_PRIORITY = 1
 const SESSIONS_FETCH_LIMIT = 30
 const EMPTY_THREAD_QUERY_SESSION_ID = 'none'
 const DEFAULT_LLM_HUB_TAB = 'llm'
+const PENDING_APPROVAL_STATUS = 'pending' as const
+const ESCAPE_KEY = 'Escape'
+
+const HISTORY_LABEL = '会话历史'
+const NEW_SESSION_LABEL = '新对话'
+const SETUP_LLM_LABEL = '连接大模型'
+const EXPAND_SIDEBAR_ARIA_LABEL = '展开控制台侧边栏'
+const EXPAND_SIDEBAR_LABEL = '展开侧边栏'
+const MODEL_SELECT_ARIA_LABEL = '选择对话模型'
+const DEFAULT_MODEL_FALLBACK_LABEL = '默认模型'
+const CAPABILITIES_POPOVER_LABEL = '可用工具与技能'
+const AVAILABLE_TOOLS_TITLE = '可用工具'
+const EMPTY_TOOLS_MESSAGE = '暂无可用工具'
+const LOADED_SKILLS_TITLE = '已加载技能'
+const EMPTY_SKILLS_MESSAGE = '暂无已加载技能'
+const TOOLS_COUNT_PREFIX = '工具'
+const SKILLS_COUNT_PREFIX = '技能'
 const SEND_MESSAGE_ERROR_FALLBACK = '发送失败，请稍后重试'
 const CANCEL_ERROR_FALLBACK = '停止生成失败，请稍后重试'
+
+const CAPABILITY_BADGE_BASE_CLASS =
+  'px-2 py-0.5 text-[11px] rounded-[var(--studio-radius-xs)] border border-[var(--studio-hairline)] bg-[var(--studio-surface)]'
+const CAPABILITIES_POPOVER_CLASS =
+  'absolute right-4 top-full mt-1.5 z-20 w-[min(520px,calc(100vw-2rem))] studio-glass-elevated rounded-[var(--studio-radius-md)] border border-[var(--studio-hairline)] p-4'
+const FLOATING_BAR_CLASS =
+  'relative z-10 px-4 pt-2.5 pb-1 flex items-center justify-between gap-2 shrink-0 text-xs'
 
 const EMPTY_LIVE_AGENT_EVENTS: readonly LiveAgentStreamEvent[] = []
 const EMPTY_STREAMING_DRAFTS: readonly StreamingAgentDraft[] = []
@@ -93,7 +113,7 @@ interface ComposerSlotPayload {
 
 type CancelTarget = { readonly turnId: string } | { readonly sessionId: string }
 
-interface WorkspaceHookParams {
+interface WorkspaceMutationParams {
   readonly rpcClient: ControlPlaneRpcClient
   readonly activeSessionId: string | null
   readonly selectedModelId: string
@@ -105,316 +125,32 @@ function extractErrorMessage(error: unknown): string | null {
   return error instanceof Error ? error.message : null
 }
 
-function BuiltinWorkspaceComposer(props: SlotRenderProps<ComposerSlotPayload>): JSX.Element {
-  return (
-    <AgentComposerDock
-      isReadOnly={props.payload.isReadOnly}
-      isSubmitting={props.payload.isSubmitting}
-      isStreaming={props.payload.isStreaming}
-      isCancelling={props.payload.isCancelling}
-      onSendMessage={props.payload.onSendMessage}
-      onStopStreaming={props.payload.onStopStreaming}
-    />
-  )
+function readArrayOrEmpty<T>(candidate: readonly T[] | undefined): readonly T[] {
+  return Array.isArray(candidate) ? candidate : []
 }
 
-function CapabilityBadgeGroup(props: {
-  readonly title: string
-  readonly emptyMessage: string
-  readonly items: readonly { readonly name: string; readonly description: string }[]
-  readonly isMonospace?: boolean
-}): JSX.Element {
-  return (
-    <div className="space-y-1.5">
-      <div className="font-semibold text-[11px] text-[var(--studio-ink-secondary)]">
-        {props.title} ({props.items.length})
-      </div>
-      {props.items.length === 0 ? (
-        <div className="text-[11px] text-[var(--studio-ink-muted)]">{props.emptyMessage}</div>
-      ) : (
-        <div className="flex flex-wrap gap-1.5">
-          {props.items.map((item) => (
-            <span
-              key={item.name}
-              title={item.description}
-              className={`px-2 py-0.5 text-[11px] rounded-[var(--studio-radius-xs)] border border-[var(--studio-hairline)] bg-[var(--studio-surface)] ${
-                props.isMonospace ? 'studio-mono' : ''
-              }`}
-            >
-              {item.name}
-            </span>
-          ))}
-        </div>
-      )}
-    </div>
-  )
-}
-
-function CapabilitiesDrawer(props: {
-  readonly isOpen: boolean
-  readonly tools: readonly ControlPlaneAgentToolItem[]
-  readonly skills: readonly ControlPlaneAgentSkillItem[]
-}): JSX.Element {
-  return (
-    <StudioCollapse isOpen={props.isOpen}>
-      <div className="px-4 sm:px-6 py-3 studio-hairline-t bg-[var(--studio-surface-subtle)]">
-        <div className="max-w-3xl mx-auto grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
-          <CapabilityBadgeGroup
-            title="可用工具"
-            emptyMessage="暂无可用工具"
-            items={props.tools}
-            isMonospace
-          />
-          <CapabilityBadgeGroup
-            title="已加载技能"
-            emptyMessage="暂无已加载技能"
-            items={props.skills}
-          />
-        </div>
-      </div>
-    </StudioCollapse>
-  )
-}
-
-function ModelSelectorControl(props: {
-  readonly models: readonly ControlPlaneLlmModelItem[]
-  readonly effectiveModelId: string
-  readonly isModelsLoaded: boolean
-  readonly onSelectModelId: (modelId: string) => void
-  readonly onSetupAction: () => void
-}): JSX.Element {
-  if (props.models.length > 0) {
-    return (
-      <StudioSelect
-        aria-label="选择对话模型"
-        size="sm"
-        isMono
-        value={props.effectiveModelId}
-        onChange={(event) => props.onSelectModelId(event.target.value)}
-        wrapperClassName="w-auto max-w-64"
-      >
-        {props.models.map((model) => (
-          <option key={model.id} value={model.id}>
-            {model.displayName} ({model.providerId})
-          </option>
-        ))}
-      </StudioSelect>
-    )
-  }
-  if (props.isModelsLoaded) {
-    return (
-      <StudioButton
-        variant="secondary"
-        size="sm"
-        data-testid="agent-inline-setup-cta"
-        onClick={props.onSetupAction}
-        className="border-[var(--studio-warn-border)] text-[var(--studio-warn)]"
-      >
-        尚未连接大模型 · 一键配置
-      </StudioButton>
-    )
-  }
-  return <span className="text-[var(--studio-ink-muted)] px-1">默认模型</span>
-}
-
-function WorkspaceHeader(props: {
-  readonly isSidebarCollapsed: boolean
-  readonly onToggleSidebar?: () => void
-  readonly isHistoryOpen: boolean
-  readonly onToggleHistory: () => void
-  readonly onNewSession: () => void
-  readonly models: readonly ControlPlaneLlmModelItem[]
-  readonly defaultModel: string
-  readonly selectedModelId: string
-  readonly onSelectModelId: (modelId: string) => void
-  readonly tools: readonly ControlPlaneAgentToolItem[]
-  readonly skills: readonly ControlPlaneAgentSkillItem[]
-  readonly isModelsLoaded: boolean
-  readonly onSetupAction: () => void
-}): JSX.Element {
-  const [isCapabilitiesOpen, setIsCapabilitiesOpen] = useState(false)
-  const effectiveModelId = props.selectedModelId || props.defaultModel || props.models[0]?.id || ''
-
-  return (
-    <header className="studio-glass studio-hairline-b shrink-0">
-      <div className="px-3.5 sm:px-5 py-2.5 flex flex-wrap items-center justify-between gap-2 text-xs">
-        <div className="flex flex-wrap items-center gap-1.5">
-          {props.isSidebarCollapsed && props.onToggleSidebar && (
-            <StudioButton
-              variant="secondary"
-              size="sm"
-              icon={PanelLeftOpen}
-              aria-label="展开控制台侧边栏"
-              data-testid="agent-expand-sidebar-btn"
-              onClick={props.onToggleSidebar}
-            >
-              展开侧边栏
-            </StudioButton>
-          )}
-          <StudioButton
-            variant={props.isHistoryOpen ? 'secondary' : 'ghost'}
-            size="sm"
-            icon={History}
-            aria-pressed={props.isHistoryOpen}
-            onClick={props.onToggleHistory}
-          >
-            会话历史
-          </StudioButton>
-          {!props.isHistoryOpen && (
-            <StudioButton variant="ghost" size="sm" icon={Plus} onClick={props.onNewSession}>
-              新对话
-            </StudioButton>
-          )}
-        </div>
-
-        <div className="flex flex-wrap items-center gap-2">
-          <div className="flex items-center gap-1.5">
-            <Sparkles className="w-3.5 h-3.5 text-[var(--studio-accent)] shrink-0" />
-            <ModelSelectorControl
-              models={props.models}
-              effectiveModelId={effectiveModelId}
-              isModelsLoaded={props.isModelsLoaded}
-              onSelectModelId={props.onSelectModelId}
-              onSetupAction={props.onSetupAction}
-            />
-          </div>
-
-          <StudioButton
-            variant={isCapabilitiesOpen ? 'secondary' : 'ghost'}
-            size="sm"
-            aria-expanded={isCapabilitiesOpen}
-            onClick={() => setIsCapabilitiesOpen((isOpen) => !isOpen)}
-          >
-            <span className="inline-flex items-center gap-1">
-              <Wrench className="w-3 h-3" />
-              工具 {props.tools.length}
-            </span>
-            <span className="opacity-40">·</span>
-            <span className="inline-flex items-center gap-1">
-              <BookOpen className="w-3 h-3" />
-              技能 {props.skills.length}
-            </span>
-          </StudioButton>
-        </div>
-      </div>
-
-      <CapabilitiesDrawer isOpen={isCapabilitiesOpen} tools={props.tools} skills={props.skills} />
-    </header>
-  )
-}
-
-function useWorkspaceMutations(params: WorkspaceHookParams) {
-  const queryClient = useQueryClient()
-  const pushToast = useStudioToast()
-  const resolveApprovalLocally = useStudioStore((state) => state.resolveApprovalItem)
-
-  const sendMutation = useMutation({
-    mutationFn: (text: string) =>
-      params.rpcClient.call('agent/submitMessage', {
-        ...(params.activeSessionId !== null ? { sessionId: params.activeSessionId } : {}),
-        text,
-        ...(params.selectedModelId.length > 0 ? { modelId: params.selectedModelId } : {}),
-      }),
-    onSuccess: (result, text) => {
-      params.onRecordSessionTitle(result.sessionId, text)
-      params.onSelectSession(result.sessionId)
-      void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.agentSessions })
-      void queryClient.invalidateQueries({
-        queryKey: STUDIO_QUERY_KEYS.agentThread(result.sessionId),
-      })
-    },
-    onError: (error: unknown) => {
-      pushToast({
-        tone: 'error',
-        message: extractErrorMessage(error) ?? SEND_MESSAGE_ERROR_FALLBACK,
-      })
-    },
-  })
-
-  const approvalMutation = useMutation({
-    mutationFn: (payload: { readonly approvalId: string; readonly decision: ApprovalDecision }) =>
-      params.rpcClient.call('approvals/resolve', payload),
-    onSuccess: (_result, variables) => {
-      resolveApprovalLocally(variables.approvalId)
-      void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.approvals })
-    },
-  })
-
-  const cancelMutation = useMutation({
-    mutationFn: async (target: CancelTarget): Promise<boolean> => {
-      if ('turnId' in target) {
-        const result = await params.rpcClient.call('agent/cancelTurn', { turnId: target.turnId })
-        return result.isCancelled
-      }
-      const result = await params.rpcClient.call('agent/cancelSession', {
-        sessionId: target.sessionId,
-      })
-      return result.isCancelled
-    },
-    onError: (error: unknown) => {
-      pushToast({
-        tone: 'error',
-        message: extractErrorMessage(error) ?? CANCEL_ERROR_FALLBACK,
-      })
-    },
-  })
-
-  return { sendMutation, approvalMutation, cancelMutation }
-}
-
-function useWorkspaceQueries(params: WorkspaceHookParams) {
-  const sessionsQuery = useQuery({
-    queryKey: STUDIO_QUERY_KEYS.agentSessions,
-    queryFn: ({ signal }) =>
-      params.rpcClient.call('agent/listSessions', { limit: SESSIONS_FETCH_LIMIT }, signal),
-    retry: false,
-  })
-  const approvalsQuery = useQuery({
-    queryKey: STUDIO_QUERY_KEYS.approvals,
-    queryFn: ({ signal }) => params.rpcClient.call('approvals/list', { status: 'pending' }, signal),
-    retry: false,
-  })
-  const threadQuery = useQuery({
-    queryKey: STUDIO_QUERY_KEYS.agentThread(
-      params.activeSessionId ?? EMPTY_THREAD_QUERY_SESSION_ID,
-    ),
-    queryFn: ({ signal }) =>
-      params.rpcClient.call('agent/getThread', { sessionId: params.activeSessionId ?? '' }, signal),
-    enabled: params.activeSessionId !== null,
-    retry: false,
-  })
-  const llmModelsQuery = useQuery({
-    queryKey: STUDIO_QUERY_KEYS.llmModels,
-    queryFn: ({ signal }) => params.rpcClient.call('llm/listModels', {}, signal),
-    retry: false,
-  })
-  const toolsQuery = useQuery({
-    queryKey: STUDIO_QUERY_KEYS.agentTools,
-    queryFn: ({ signal }) => params.rpcClient.call('agent/listTools', {}, signal),
-    retry: false,
-  })
-  const skillsQuery = useQuery({
-    queryKey: STUDIO_QUERY_KEYS.agentSkills,
-    queryFn: ({ signal }) => params.rpcClient.call('agent/listSkills', {}, signal),
-    retry: false,
-  })
-  const mutations = useWorkspaceMutations(params)
-
-  const rawDefaultModel = llmModelsQuery.data?.defaultModel
-  const hasDefaultModel = typeof rawDefaultModel === 'string'
-
-  return {
-    sessions: sessionsQuery.data?.items ?? [],
-    isDbOffline: isServiceUnavailableError(sessionsQuery.error),
-    queriedApprovals: approvalsQuery.data?.items ?? [],
-    persistedEvents: threadQuery.data?.events ?? [],
-    models: Array.isArray(llmModelsQuery.data?.items) ? llmModelsQuery.data.items : [],
-    defaultModel: hasDefaultModel ? rawDefaultModel : '',
-    isModelsLoaded: llmModelsQuery.isSuccess && hasDefaultModel,
-    tools: Array.isArray(toolsQuery.data?.items) ? toolsQuery.data.items : [],
-    skills: Array.isArray(skillsQuery.data?.items) ? skillsQuery.data.items : [],
-    ...mutations,
-  }
+function useDismissablePopover(
+  isOpen: boolean,
+  onClose: () => void,
+  containerRef: RefObject<HTMLDivElement | null>,
+): void {
+  useEffect(() => {
+    if (!isOpen) return
+    const handlePointerDown = (event: PointerEvent): void => {
+      const target = event.target
+      if (target instanceof Node && containerRef.current?.contains(target)) return
+      onClose()
+    }
+    const handleKeyDown = (event: globalThis.KeyboardEvent): void => {
+      if (event.key === ESCAPE_KEY) onClose()
+    }
+    document.addEventListener('pointerdown', handlePointerDown)
+    document.addEventListener('keydown', handleKeyDown)
+    return () => {
+      document.removeEventListener('pointerdown', handlePointerDown)
+      document.removeEventListener('keydown', handleKeyDown)
+    }
+  }, [containerRef, isOpen, onClose])
 }
 
 function useBuiltinComposerSlotRegistration(): void {
@@ -464,6 +200,334 @@ function useWorkspaceSessionStreams(
   return { activeSessionId, liveApprovals, liveEvents, streamingDrafts, handleSelectSession }
 }
 
+function useSessionTitles(
+  activeSessionId: string | null,
+  persistedEvents: readonly ControlPlaneAgentEventItem[],
+) {
+  const [titlesBySessionId, setTitlesBySessionId] = useState<Readonly<Record<string, string>>>({})
+
+  const recordSessionTitle = useCallback((sessionId: string, text: string) => {
+    const snippet = truncateSessionSnippet(text)
+    if (!snippet) return
+    setTitlesBySessionId((previousTitles) =>
+      previousTitles[sessionId] ? previousTitles : { ...previousTitles, [sessionId]: snippet },
+    )
+  }, [])
+
+  useEffect(() => {
+    if (activeSessionId === null) return
+    const snippet = extractFirstUserMessageSnippet(persistedEvents)
+    if (!snippet) return
+    setTitlesBySessionId((previousTitles) =>
+      previousTitles[activeSessionId] === snippet
+        ? previousTitles
+        : { ...previousTitles, [activeSessionId]: snippet },
+    )
+  }, [activeSessionId, persistedEvents])
+
+  return { titlesBySessionId, recordSessionTitle }
+}
+
+function useWorkspaceQueries(rpcClient: ControlPlaneRpcClient, activeSessionId: string | null) {
+  const sessionsQuery = useQuery({
+    queryKey: STUDIO_QUERY_KEYS.agentSessions,
+    queryFn: ({ signal }) =>
+      rpcClient.call('agent/listSessions', { limit: SESSIONS_FETCH_LIMIT }, signal),
+    retry: false,
+  })
+  const approvalsQuery = useQuery({
+    queryKey: STUDIO_QUERY_KEYS.approvals,
+    queryFn: ({ signal }) =>
+      rpcClient.call('approvals/list', { status: PENDING_APPROVAL_STATUS }, signal),
+    retry: false,
+  })
+  const threadQuery = useQuery({
+    queryKey: STUDIO_QUERY_KEYS.agentThread(activeSessionId ?? EMPTY_THREAD_QUERY_SESSION_ID),
+    queryFn: ({ signal }) =>
+      rpcClient.call('agent/getThread', { sessionId: activeSessionId ?? '' }, signal),
+    enabled: activeSessionId !== null,
+    retry: false,
+  })
+  const llmModelsQuery = useQuery({
+    queryKey: STUDIO_QUERY_KEYS.llmModels,
+    queryFn: ({ signal }) => rpcClient.call('llm/listModels', {}, signal),
+    retry: false,
+  })
+  const toolsQuery = useQuery({
+    queryKey: STUDIO_QUERY_KEYS.agentTools,
+    queryFn: ({ signal }) => rpcClient.call('agent/listTools', {}, signal),
+    retry: false,
+  })
+  const skillsQuery = useQuery({
+    queryKey: STUDIO_QUERY_KEYS.agentSkills,
+    queryFn: ({ signal }) => rpcClient.call('agent/listSkills', {}, signal),
+    retry: false,
+  })
+
+  const rawDefaultModel = llmModelsQuery.data?.defaultModel
+  const hasDefaultModel = typeof rawDefaultModel === 'string'
+
+  return {
+    sessions: sessionsQuery.data?.items ?? [],
+    isDbOffline: isServiceUnavailableError(sessionsQuery.error),
+    queriedApprovals: approvalsQuery.data?.items ?? [],
+    persistedEvents: threadQuery.data?.events ?? [],
+    models: readArrayOrEmpty(llmModelsQuery.data?.items),
+    defaultModel: hasDefaultModel ? rawDefaultModel : '',
+    isModelsLoaded: llmModelsQuery.isSuccess && hasDefaultModel,
+    tools: readArrayOrEmpty(toolsQuery.data?.items),
+    skills: readArrayOrEmpty(skillsQuery.data?.items),
+  }
+}
+
+function useWorkspaceMutations(params: WorkspaceMutationParams) {
+  const queryClient = useQueryClient()
+  const pushToast = useStudioToast()
+  const resolveApprovalLocally = useStudioStore((state) => state.resolveApprovalItem)
+
+  const notifyError = (error: unknown, fallbackMessage: string): void => {
+    pushToast({
+      tone: 'error',
+      message: extractErrorMessage(error) ?? fallbackMessage,
+    })
+  }
+
+  const sendMutation = useMutation({
+    mutationFn: (text: string) =>
+      params.rpcClient.call('agent/submitMessage', {
+        ...(params.activeSessionId !== null ? { sessionId: params.activeSessionId } : {}),
+        text,
+        ...(params.selectedModelId.length > 0 ? { modelId: params.selectedModelId } : {}),
+      }),
+    onSuccess: (result, text) => {
+      params.onRecordSessionTitle(result.sessionId, text)
+      params.onSelectSession(result.sessionId)
+      void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.agentSessions })
+      void queryClient.invalidateQueries({
+        queryKey: STUDIO_QUERY_KEYS.agentThread(result.sessionId),
+      })
+    },
+    onError: (error: unknown) => notifyError(error, SEND_MESSAGE_ERROR_FALLBACK),
+  })
+
+  const approvalMutation = useMutation({
+    mutationFn: (payload: { readonly approvalId: string; readonly decision: ApprovalDecision }) =>
+      params.rpcClient.call('approvals/resolve', payload),
+    onSuccess: (_result, approvalRequest) => {
+      resolveApprovalLocally(approvalRequest.approvalId)
+      void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.approvals })
+    },
+  })
+
+  const cancelMutation = useMutation({
+    mutationFn: async (target: CancelTarget): Promise<boolean> => {
+      if ('turnId' in target) {
+        const result = await params.rpcClient.call('agent/cancelTurn', { turnId: target.turnId })
+        return result.isCancelled
+      }
+      const result = await params.rpcClient.call('agent/cancelSession', {
+        sessionId: target.sessionId,
+      })
+      return result.isCancelled
+    },
+    onError: (error: unknown) => notifyError(error, CANCEL_ERROR_FALLBACK),
+  })
+
+  return { sendMutation, approvalMutation, cancelMutation }
+}
+
+function BuiltinWorkspaceComposer(props: SlotRenderProps<ComposerSlotPayload>): JSX.Element {
+  return (
+    <AgentComposerDock
+      isReadOnly={props.payload.isReadOnly}
+      isSubmitting={props.payload.isSubmitting}
+      isStreaming={props.payload.isStreaming}
+      isCancelling={props.payload.isCancelling}
+      onSendMessage={props.payload.onSendMessage}
+      onStopStreaming={props.payload.onStopStreaming}
+    />
+  )
+}
+
+function CapabilityBadgeGroup(props: {
+  readonly title: string
+  readonly emptyMessage: string
+  readonly capabilities: readonly { readonly name: string; readonly description: string }[]
+  readonly isMonospace?: boolean
+}): JSX.Element {
+  return (
+    <div className="space-y-1.5">
+      <div className="font-semibold text-[11px] text-[var(--studio-ink-secondary)]">
+        {props.title} ({props.capabilities.length})
+      </div>
+      {props.capabilities.length === 0 ? (
+        <div className="text-[11px] text-[var(--studio-ink-muted)]">{props.emptyMessage}</div>
+      ) : (
+        <div className="flex flex-wrap gap-1.5">
+          {props.capabilities.map((capability) => (
+            <span
+              key={capability.name}
+              title={capability.description}
+              className={`${CAPABILITY_BADGE_BASE_CLASS} ${props.isMonospace ? 'studio-mono' : ''}`}
+            >
+              {capability.name}
+            </span>
+          ))}
+        </div>
+      )}
+    </div>
+  )
+}
+
+function CapabilitiesPopover(props: {
+  readonly tools: readonly ControlPlaneAgentToolItem[]
+  readonly skills: readonly ControlPlaneAgentSkillItem[]
+}): JSX.Element {
+  return (
+    <section aria-label={CAPABILITIES_POPOVER_LABEL} className={CAPABILITIES_POPOVER_CLASS}>
+      <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+        <CapabilityBadgeGroup
+          title={AVAILABLE_TOOLS_TITLE}
+          emptyMessage={EMPTY_TOOLS_MESSAGE}
+          capabilities={props.tools}
+          isMonospace
+        />
+        <CapabilityBadgeGroup
+          title={LOADED_SKILLS_TITLE}
+          emptyMessage={EMPTY_SKILLS_MESSAGE}
+          capabilities={props.skills}
+        />
+      </div>
+    </section>
+  )
+}
+
+function ModelSelectorControl(props: {
+  readonly models: readonly ControlPlaneLlmModelItem[]
+  readonly effectiveModelId: string
+  readonly isModelsLoaded: boolean
+  readonly onSelectModelId: (modelId: string) => void
+  readonly onSetupAction: () => void
+}): JSX.Element {
+  if (props.models.length > 0) {
+    return (
+      <StudioSelect
+        aria-label={MODEL_SELECT_ARIA_LABEL}
+        size="sm"
+        isMono
+        value={props.effectiveModelId}
+        onChange={(event) => props.onSelectModelId(event.target.value)}
+        wrapperClassName="w-auto max-w-64"
+      >
+        {props.models.map((model) => (
+          <option key={model.id} value={model.id}>
+            {model.displayName} ({model.providerId})
+          </option>
+        ))}
+      </StudioSelect>
+    )
+  }
+  if (props.isModelsLoaded) {
+    return (
+      <StudioButton
+        variant="secondary"
+        size="sm"
+        data-testid="agent-inline-setup-cta"
+        onClick={props.onSetupAction}
+        className="border-[var(--studio-warn-border)] text-[var(--studio-warn)]"
+      >
+        {SETUP_LLM_LABEL}
+      </StudioButton>
+    )
+  }
+  return <span className="text-[var(--studio-ink-muted)] px-1">{DEFAULT_MODEL_FALLBACK_LABEL}</span>
+}
+
+function WorkspaceFloatingBar(props: {
+  readonly isSidebarCollapsed: boolean
+  readonly onToggleSidebar?: () => void
+  readonly isHistoryOpen: boolean
+  readonly onOpenHistory: () => void
+  readonly onNewSession: () => void
+  readonly models: readonly ControlPlaneLlmModelItem[]
+  readonly defaultModel: string
+  readonly selectedModelId: string
+  readonly onSelectModelId: (modelId: string) => void
+  readonly tools: readonly ControlPlaneAgentToolItem[]
+  readonly skills: readonly ControlPlaneAgentSkillItem[]
+  readonly isModelsLoaded: boolean
+  readonly onSetupAction: () => void
+}): JSX.Element {
+  const [isCapabilitiesOpen, setIsCapabilitiesOpen] = useState(false)
+  const popoverContainerRef = useRef<HTMLDivElement | null>(null)
+  const closeCapabilities = useCallback(() => setIsCapabilitiesOpen(false), [])
+  useDismissablePopover(isCapabilitiesOpen, closeCapabilities, popoverContainerRef)
+  const effectiveModelId = props.selectedModelId || props.defaultModel || props.models[0]?.id || ''
+
+  return (
+    <div ref={popoverContainerRef} className={FLOATING_BAR_CLASS}>
+      <div className="flex items-center gap-1.5 min-w-0">
+        {props.isSidebarCollapsed && props.onToggleSidebar && (
+          <StudioButton
+            variant="ghost"
+            size="sm"
+            icon={PanelLeftOpen}
+            aria-label={EXPAND_SIDEBAR_ARIA_LABEL}
+            data-testid="agent-expand-sidebar-btn"
+            onClick={props.onToggleSidebar}
+          >
+            {EXPAND_SIDEBAR_LABEL}
+          </StudioButton>
+        )}
+        {!props.isHistoryOpen && (
+          <>
+            <StudioButton
+              variant="ghost"
+              size="sm"
+              icon={History}
+              aria-pressed={false}
+              onClick={props.onOpenHistory}
+            >
+              {HISTORY_LABEL}
+            </StudioButton>
+            <StudioButton variant="ghost" size="sm" icon={Plus} onClick={props.onNewSession}>
+              {NEW_SESSION_LABEL}
+            </StudioButton>
+          </>
+        )}
+      </div>
+
+      <div className="flex items-center gap-2 shrink-0">
+        <ModelSelectorControl
+          models={props.models}
+          effectiveModelId={effectiveModelId}
+          isModelsLoaded={props.isModelsLoaded}
+          onSelectModelId={props.onSelectModelId}
+          onSetupAction={props.onSetupAction}
+        />
+        <StudioButton
+          variant={isCapabilitiesOpen ? 'secondary' : 'ghost'}
+          size="sm"
+          aria-expanded={isCapabilitiesOpen}
+          onClick={() => setIsCapabilitiesOpen((isOpen) => !isOpen)}
+        >
+          <span className="inline-flex items-center gap-1">
+            <Wrench className="w-3 h-3" />
+            {TOOLS_COUNT_PREFIX} {props.tools.length}
+          </span>
+          <span className="opacity-40">·</span>
+          <span className="inline-flex items-center gap-1">
+            <BookOpen className="w-3 h-3" />
+            {SKILLS_COUNT_PREFIX} {props.skills.length}
+          </span>
+        </StudioButton>
+      </div>
+
+      {isCapabilitiesOpen && <CapabilitiesPopover tools={props.tools} skills={props.skills} />}
+    </div>
+  )
+}
+
 /**
  * Full-screen Agent-first conversational workspace preserving real-time WS streaming,
  * cross-channel approval countdowns, model/capabilities bar, and `chat.composer` SlotHost.
@@ -487,20 +551,18 @@ export function AgentWorkspacePage(props: AgentWorkspacePageProps): JSX.Element 
   const [isHistoryOpen, setIsHistoryOpen] = useState(
     () => typeof window !== 'undefined' && window.innerWidth >= DEFAULT_SESSION_RAIL_MIN_WIDTH_PX,
   )
-  const [titlesBySessionId, setTitlesBySessionId] = useState<Readonly<Record<string, string>>>({})
   const openPluginsHub = useStudioStore((state) => state.openPluginsHub)
   const { activeSessionId, liveApprovals, liveEvents, streamingDrafts, handleSelectSession } =
     useWorkspaceSessionStreams(initialSessionId, onSessionChange)
 
-  const recordSessionTitle = useCallback((sessionId: string, text: string) => {
-    const snippet = truncateSessionSnippet(text)
-    if (!snippet) return
-    setTitlesBySessionId((prev) => (prev[sessionId] ? prev : { ...prev, [sessionId]: snippet }))
-  }, [])
-
   useBuiltinComposerSlotRegistration()
 
-  const workspace = useWorkspaceQueries({
+  const workspaceQueries = useWorkspaceQueries(rpcClient, activeSessionId)
+  const { titlesBySessionId, recordSessionTitle } = useSessionTitles(
+    activeSessionId,
+    workspaceQueries.persistedEvents,
+  )
+  const { sendMutation, approvalMutation, cancelMutation } = useWorkspaceMutations({
     rpcClient,
     activeSessionId,
     selectedModelId,
@@ -508,30 +570,23 @@ export function AgentWorkspacePage(props: AgentWorkspacePageProps): JSX.Element 
     onRecordSessionTitle: recordSessionTitle,
   })
 
-  useEffect(() => {
-    if (activeSessionId === null) return
-    const snippet = extractFirstUserMessageSnippet(workspace.persistedEvents)
-    if (!snippet) return
-    setTitlesBySessionId((prev) =>
-      prev[activeSessionId] === snippet ? prev : { ...prev, [activeSessionId]: snippet },
-    )
-  }, [activeSessionId, workspace.persistedEvents])
-
   const activeStreamingTurnId = useMemo(() => {
-    const settledTurns = collectSettledTurnIds(workspace.persistedEvents, liveEvents)
+    const settledTurns = collectSettledTurnIds(workspaceQueries.persistedEvents, liveEvents)
     const activeDraft = streamingDrafts.find(
       (draft) => !draft.isComplete && !settledTurns.has(draft.turnId),
     )
     return activeDraft?.turnId ?? null
-  }, [liveEvents, streamingDrafts, workspace.persistedEvents])
+  }, [liveEvents, streamingDrafts, workspaceQueries.persistedEvents])
 
   const mergedApprovals = useMemo(
-    () => mergeApprovalsById(liveApprovals, workspace.queriedApprovals),
-    [liveApprovals, workspace.queriedApprovals],
+    () => mergeApprovalsById(liveApprovals, workspaceQueries.queriedApprovals),
+    [liveApprovals, workspaceQueries.queriedApprovals],
   )
-  const pendingApprovalVars = workspace.approvalMutation.isPending
-    ? workspace.approvalMutation.variables
+  const pendingApprovalVariables = approvalMutation.isPending
+    ? approvalMutation.variables
     : undefined
+
+  const handleNewSession = useCallback(() => handleSelectSession(null), [handleSelectSession])
 
   const handleSetupAction = (): void => {
     if (onOpenQuickSetup) {
@@ -546,16 +601,16 @@ export function AgentWorkspacePage(props: AgentWorkspacePageProps): JSX.Element 
   }
 
   const handleSendMessage = (text: string): void => {
-    workspace.sendMutation.mutate(text)
+    sendMutation.mutate(text)
   }
 
   const handleStopStreaming = (): void => {
     if (activeStreamingTurnId !== null) {
-      workspace.cancelMutation.mutate({ turnId: activeStreamingTurnId })
+      cancelMutation.mutate({ turnId: activeStreamingTurnId })
       return
     }
     if (activeSessionId !== null) {
-      workspace.cancelMutation.mutate({ sessionId: activeSessionId })
+      cancelMutation.mutate({ sessionId: activeSessionId })
     }
   }
 
@@ -565,55 +620,51 @@ export function AgentWorkspacePage(props: AgentWorkspacePageProps): JSX.Element 
       : { scope: SlotScope.SESSION }
 
   return (
-    <div
-      data-testid="agent-workspace-page"
-      className="h-full flex bg-[var(--studio-canvas)] overflow-hidden"
-    >
+    <div data-testid="agent-workspace-page" className="h-full flex overflow-hidden">
       <AgentSessionRail
         isOpen={isHistoryOpen}
-        sessions={workspace.sessions}
+        sessions={workspaceQueries.sessions}
         activeSessionId={activeSessionId}
-        isDbOffline={workspace.isDbOffline}
+        isDbOffline={workspaceQueries.isDbOffline}
         titlesBySessionId={titlesBySessionId}
         onSelectSession={handleSelectSession}
-        onNewSession={() => handleSelectSession(null)}
+        onNewSession={handleNewSession}
+        onClose={() => setIsHistoryOpen(false)}
       />
 
       <div className="flex-1 flex flex-col min-h-0 min-w-0">
-        <WorkspaceHeader
+        <WorkspaceFloatingBar
           isSidebarCollapsed={isSidebarCollapsed}
           onToggleSidebar={onToggleSidebar}
           isHistoryOpen={isHistoryOpen}
-          onToggleHistory={() => setIsHistoryOpen((isOpen) => !isOpen)}
-          onNewSession={() => handleSelectSession(null)}
-          models={workspace.models}
-          defaultModel={workspace.defaultModel}
+          onOpenHistory={() => setIsHistoryOpen(true)}
+          onNewSession={handleNewSession}
+          models={workspaceQueries.models}
+          defaultModel={workspaceQueries.defaultModel}
           selectedModelId={selectedModelId}
           onSelectModelId={setSelectedModelId}
-          tools={workspace.tools}
-          skills={workspace.skills}
-          isModelsLoaded={workspace.isModelsLoaded}
+          tools={workspaceQueries.tools}
+          skills={workspaceQueries.skills}
+          isModelsLoaded={workspaceQueries.isModelsLoaded}
           onSetupAction={handleSetupAction}
         />
 
         <AgentApprovalPanel
           approvals={mergedApprovals}
           isReadOnly={isReadOnly}
-          pendingApprovalId={pendingApprovalVars?.approvalId ?? null}
-          pendingDecision={pendingApprovalVars?.decision ?? null}
-          resolveErrorMessage={extractErrorMessage(workspace.approvalMutation.error)}
-          onResolve={(approvalId, decision) =>
-            workspace.approvalMutation.mutate({ approvalId, decision })
-          }
+          pendingApprovalId={pendingApprovalVariables?.approvalId ?? null}
+          pendingDecision={pendingApprovalVariables?.decision ?? null}
+          resolveErrorMessage={extractErrorMessage(approvalMutation.error)}
+          onResolve={(approvalId, decision) => approvalMutation.mutate({ approvalId, decision })}
         />
 
-        <div className="flex-1 overflow-y-auto px-4 sm:px-6 py-5">
+        <div className="flex-1 overflow-y-auto studio-scroll-stable px-4 sm:px-6 py-4">
           <AgentMessageTimeline
-            persistedEvents={workspace.persistedEvents}
+            persistedEvents={workspaceQueries.persistedEvents}
             liveEvents={liveEvents}
             streamingDrafts={streamingDrafts}
             isReadOnly={isReadOnly}
-            isSubmitting={workspace.sendMutation.isPending}
+            isSubmitting={sendMutation.isPending}
             onSendPrompt={handleSendMessage}
           />
         </div>
@@ -624,9 +675,9 @@ export function AgentWorkspacePage(props: AgentWorkspacePageProps): JSX.Element 
           context={composerContext}
           payload={{
             isReadOnly,
-            isSubmitting: workspace.sendMutation.isPending,
+            isSubmitting: sendMutation.isPending,
             isStreaming: activeStreamingTurnId !== null,
-            isCancelling: workspace.cancelMutation.isPending,
+            isCancelling: cancelMutation.isPending,
             onSendMessage: handleSendMessage,
             onStopStreaming: handleStopStreaming,
           }}

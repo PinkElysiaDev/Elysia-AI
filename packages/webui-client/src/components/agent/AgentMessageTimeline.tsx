@@ -2,18 +2,10 @@ import type { ControlPlaneAgentEventItem } from '@elysia-ai/webui/contracts'
 import { ChevronDown, ChevronRight, Sparkles } from 'lucide-react'
 import { type JSX, useMemo, useState } from 'react'
 import type { LiveAgentStreamEvent, StreamingAgentDraft } from '../../lib/store.ts'
-import {
-  CelestialStarIcon,
-  CrossedLatticeWatermark,
-  LunarDiamondDot,
-  type LunarTone,
-  StudioButton,
-  StudioCollapse,
-} from '../ui/index.ts'
+import { LunarDiamondDot, type LunarTone, StudioButton, StudioCollapse } from '../ui/index.ts'
 
 const JSON_INDENT_SPACES = 2
 const SNIPPET_MAX_CHARS = 28
-const THINKING_STAR_SIZE_PX = 11
 
 const USER_MESSAGE_EVENT_TYPE = 'user.message'
 const ASSISTANT_MESSAGE_EVENT_TYPE = 'assistant.message'
@@ -24,12 +16,33 @@ const TURN_ERROR_EVENT_TYPE = 'turn.error'
 const CONTENT_BLOCK_TYPE_TEXT = 'text'
 const CONTENT_BLOCK_TYPE_THINKING = 'thinking'
 
+const TEXT_PAYLOAD_KEYS = ['text', 'preview'] as const
+const THINKING_PAYLOAD_KEYS = ['thinking'] as const
+const TOOL_NAME_PAYLOAD_KEYS = ['toolName'] as const
+const TOOL_CALL_ID_PAYLOAD_KEYS = ['toolCallId'] as const
+const TOOL_INPUT_PAYLOAD_KEYS = ['input', 'normalizedArgs'] as const
+const TOOL_RESULT_PAYLOAD_KEYS = ['content', 'preview', 'result'] as const
+const ERROR_MESSAGE_PAYLOAD_KEYS = ['errorMessage', 'reason'] as const
+
 const THINKING_LABEL = '思考过程'
 const WELCOME_HEADING = '今天想做点什么？'
 const TURN_ABORTED_LABEL = '已停止生成'
 const TURN_ERROR_FALLBACK = '本轮回复未能完成'
 const UNKNOWN_TOOL_LABEL = '未知工具'
 const TOOL_RESULT_FALLBACK_LABEL = '工具结果'
+const TOOL_CALL_LABEL_PREFIX = '调用工具'
+const TOOL_ARGS_LABEL = '参数'
+const TOOL_RESULT_LABEL = '结果'
+
+const ASSISTANT_INDENT_CLASS = 'pl-9'
+const CREST_AVATAR_CLASS =
+  'mt-0.5 inline-flex h-6 w-6 shrink-0 items-center justify-center rotate-45 rounded-[var(--studio-radius-xs)] border border-[var(--studio-accent-border)] bg-[var(--studio-accent-soft)] text-[var(--studio-accent)]'
+const TURN_NOTICE_BASE_CLASS =
+  'inline-flex items-center gap-2 rounded-[var(--studio-radius-sm)] border px-3 py-1.5 text-xs'
+const TURN_NOTICE_DANGER_CLASS =
+  'border-[var(--studio-danger-border)] bg-[var(--studio-danger-soft)] text-[var(--studio-danger)]'
+const TURN_NOTICE_IDLE_CLASS =
+  'border-[var(--studio-hairline)] bg-[var(--studio-surface-subtle)] text-[var(--studio-ink-muted)]'
 
 const SETTLED_TURN_EVENT_TYPES: ReadonlySet<string> = new Set([
   ASSISTANT_MESSAGE_EVENT_TYPE,
@@ -73,6 +86,13 @@ interface PairedToolOutcome {
   readonly toolName?: string
   readonly resultContent?: unknown
   readonly isError: boolean
+}
+
+interface TimelineEntry {
+  readonly key: string
+  readonly eventType: string
+  readonly details: ExtractedEventDetails
+  readonly testId?: string
 }
 
 function isPlainRecord(value: unknown): value is Readonly<Record<string, unknown>> {
@@ -135,15 +155,15 @@ function extractDetailsFromRecord(
   const isToolResult = eventType === TOOL_RESULT_EVENT_TYPE
   const text =
     liveOverrides?.text ??
-    (isToolResult ? undefined : (readOptionalText(payload, ['text', 'preview']) ?? blocks.text))
+    (isToolResult ? undefined : (readOptionalText(payload, TEXT_PAYLOAD_KEYS) ?? blocks.text))
   const thinking =
-    liveOverrides?.thinking ?? readOptionalText(payload, ['thinking']) ?? blocks.thinking
-  const toolName = liveOverrides?.toolName ?? readOptionalText(payload, ['toolName'])
-  const toolCallId = readOptionalText(payload, ['toolCallId'])
-  const toolInput = readFirstDefined(payload, ['input', 'normalizedArgs'])
-  const toolResult = readFirstDefined(payload, ['content', 'preview', 'result'])
+    liveOverrides?.thinking ?? readOptionalText(payload, THINKING_PAYLOAD_KEYS) ?? blocks.thinking
+  const toolName = liveOverrides?.toolName ?? readOptionalText(payload, TOOL_NAME_PAYLOAD_KEYS)
+  const toolCallId = readOptionalText(payload, TOOL_CALL_ID_PAYLOAD_KEYS)
+  const toolInput = readFirstDefined(payload, TOOL_INPUT_PAYLOAD_KEYS)
+  const toolResult = readFirstDefined(payload, TOOL_RESULT_PAYLOAD_KEYS)
   const isToolError = payload.isError === true || payload.ok === false
-  const errorMessage = readOptionalText(payload, ['errorMessage', 'reason'])
+  const errorMessage = readOptionalText(payload, ERROR_MESSAGE_PAYLOAD_KEYS)
 
   return {
     ...(text !== undefined ? { text } : {}),
@@ -162,8 +182,8 @@ function formatPrettyValue(value: unknown): string | null {
   if (typeof value === 'string') return value
   if (Array.isArray(value)) {
     const blockTexts = value
-      .map((item) => (isPlainRecord(item) && typeof item.text === 'string' ? item.text : null))
-      .filter((item): item is string => item !== null)
+      .map((block) => (isPlainRecord(block) && typeof block.text === 'string' ? block.text : null))
+      .filter((blockText): blockText is string => blockText !== null)
     if (blockTexts.length === value.length && blockTexts.length > 0) {
       return blockTexts.join('\n')
     }
@@ -173,6 +193,11 @@ function formatPrettyValue(value: unknown): string | null {
   } catch {
     return String(value)
   }
+}
+
+function resolveToolCallTone(outcome: PairedToolOutcome | undefined): LunarTone {
+  if (outcome === undefined) return 'accent'
+  return outcome.isError ? 'danger' : 'ok'
 }
 
 /**
@@ -187,11 +212,13 @@ export function collectSettledTurnIds(
   liveEvents: readonly LiveAgentStreamEvent[],
 ): ReadonlySet<string> {
   const settledTurnIds = new Set<string>()
-  for (const record of persistedEvents) {
-    if (SETTLED_TURN_EVENT_TYPES.has(record.type)) settledTurnIds.add(record.turnId)
+  for (const persistedEvent of persistedEvents) {
+    if (SETTLED_TURN_EVENT_TYPES.has(persistedEvent.type)) {
+      settledTurnIds.add(persistedEvent.turnId)
+    }
   }
   for (const liveEvent of liveEvents) {
-    if (typeof liveEvent.turnId === 'string' && SETTLED_TURN_EVENT_TYPES.has(liveEvent.type)) {
+    if (liveEvent.turnId !== undefined && SETTLED_TURN_EVENT_TYPES.has(liveEvent.type)) {
       settledTurnIds.add(liveEvent.turnId)
     }
   }
@@ -206,7 +233,7 @@ function deduplicateTimelineStreams(
   readonly dedupedLiveEvents: readonly LiveAgentStreamEvent[]
   readonly visibleDrafts: readonly StreamingAgentDraft[]
 } {
-  const persistedSeqs = new Set(persistedEvents.map((record) => record.seq))
+  const persistedSeqs = new Set(persistedEvents.map((persistedEvent) => persistedEvent.seq))
   const settledTurnIds = collectSettledTurnIds(persistedEvents, liveEvents)
   return {
     dedupedLiveEvents: liveEvents.filter(
@@ -214,6 +241,50 @@ function deduplicateTimelineStreams(
     ),
     visibleDrafts: streamingDrafts.filter((draft) => !settledTurnIds.has(draft.turnId)),
   }
+}
+
+function pairToolOutcomes(entries: readonly TimelineEntry[]): {
+  readonly resultsByCallId: ReadonlyMap<string, PairedToolOutcome>
+  readonly pairedCallIds: ReadonlySet<string>
+} {
+  const resultsByCallId = new Map<string, PairedToolOutcome>()
+  const pairedCallIds = new Set<string>()
+  for (const entry of entries) {
+    const callId = entry.details.toolCallId
+    if (!callId) continue
+    if (entry.eventType === TOOL_CALL_EVENT_TYPE) {
+      pairedCallIds.add(callId)
+    } else if (entry.eventType === TOOL_RESULT_EVENT_TYPE) {
+      resultsByCallId.set(callId, {
+        toolName: entry.details.toolName,
+        resultContent: entry.details.toolResult,
+        isError: entry.details.isToolError,
+      })
+    }
+  }
+  return { resultsByCallId, pairedCallIds }
+}
+
+function buildTimelineEntries(
+  persistedEvents: readonly ControlPlaneAgentEventItem[],
+  liveEvents: readonly LiveAgentStreamEvent[],
+): readonly TimelineEntry[] {
+  const persistedEntries: TimelineEntry[] = persistedEvents.map((persistedEvent) => ({
+    key: `persisted-${String(persistedEvent.seq)}`,
+    eventType: persistedEvent.type,
+    details: extractDetailsFromRecord(persistedEvent.type, persistedEvent.payload),
+  }))
+  const liveEntries: TimelineEntry[] = liveEvents.map((event) => ({
+    key: `live-${String(event.seq)}-${String(event.timestamp)}`,
+    eventType: event.type,
+    details: extractDetailsFromRecord(event.type, event.payload ?? {}, {
+      text: event.text,
+      thinking: event.thinking,
+      toolName: event.toolName,
+    }),
+    testId: `agent-live-event-${String(event.seq)}`,
+  }))
+  return [...persistedEntries, ...liveEntries]
 }
 
 /**
@@ -249,21 +320,10 @@ export function extractFirstUserMessageSnippet(
   return null
 }
 
-/**
- * Faceted diamond crest identifying Elysia across the workspace welcome and assistant turns.
- */
-export function CrestDiamondAvatar(props: { readonly size?: 'sm' | 'lg' }): JSX.Element {
-  const isLarge = props.size === 'lg'
+function CrestDiamondAvatar(): JSX.Element {
   return (
-    <span
-      aria-hidden
-      className={`inline-flex shrink-0 items-center justify-center rotate-45 border border-[var(--studio-accent-border)] bg-[var(--studio-accent-soft)] text-[var(--studio-accent)] ${
-        isLarge
-          ? 'h-10 w-10 rounded-[var(--studio-radius-sm)]'
-          : 'mt-0.5 h-6 w-6 rounded-[var(--studio-radius-xs)]'
-      }`}
-    >
-      <Sparkles className={`-rotate-45 ${isLarge ? 'h-5 w-5' : 'h-3 w-3'}`} />
+    <span aria-hidden className={CREST_AVATAR_CLASS}>
+      <Sparkles className="-rotate-45 h-3 w-3" />
     </span>
   )
 }
@@ -301,14 +361,10 @@ function ThinkingSection(props: {
       <button
         type="button"
         aria-expanded={isOpen}
-        onClick={() => setIsOpen((prev) => !prev)}
+        onClick={() => setIsOpen((isCurrentlyOpen) => !isCurrentlyOpen)}
         className="inline-flex items-center gap-1.5 text-[11px] font-medium text-[var(--studio-ink-muted)] hover:text-[var(--studio-ink-primary)] cursor-pointer"
       >
         <DisclosureChevron isOpen={isOpen} className="h-3 w-3 shrink-0" />
-        <CelestialStarIcon
-          sizePx={THINKING_STAR_SIZE_PX}
-          className={props.isStreaming ? 'studio-breathing' : undefined}
-        />
         <span>{THINKING_LABEL}</span>
       </button>
       <StudioCollapse isOpen={isOpen}>
@@ -338,13 +394,13 @@ function ToolCallRow(props: {
         type="button"
         aria-expanded={hasDetails ? isExpanded : undefined}
         disabled={!hasDetails}
-        onClick={() => setIsExpanded((prev) => !prev)}
+        onClick={() => setIsExpanded((isCurrentlyExpanded) => !isCurrentlyExpanded)}
         className="w-full flex items-center justify-between gap-2 px-3 py-1.5 text-left text-xs text-[var(--studio-ink-secondary)] hover:bg-[var(--studio-surface-hover)] disabled:cursor-default disabled:hover:bg-transparent cursor-pointer"
       >
         <span className="inline-flex items-center gap-2 min-w-0">
           <LunarDiamondDot tone={props.tone} isBreathing={props.isBreathing} />
           <span className="truncate">
-            调用工具{' '}
+            {TOOL_CALL_LABEL_PREFIX}{' '}
             <span className="studio-mono text-[var(--studio-ink-primary)]">{props.toolName}</span>
           </span>
         </span>
@@ -358,8 +414,12 @@ function ToolCallRow(props: {
       {hasDetails && (
         <StudioCollapse isOpen={isExpanded}>
           <div className="px-3 py-2 studio-hairline-t space-y-2 text-[11px]">
-            {formattedArgs !== null && <ToolDetailBlock label="参数" content={formattedArgs} />}
-            {formattedResult !== null && <ToolDetailBlock label="结果" content={formattedResult} />}
+            {formattedArgs !== null && (
+              <ToolDetailBlock label={TOOL_ARGS_LABEL} content={formattedArgs} />
+            )}
+            {formattedResult !== null && (
+              <ToolDetailBlock label={TOOL_RESULT_LABEL} content={formattedResult} />
+            )}
           </div>
         </StudioCollapse>
       )}
@@ -421,137 +481,96 @@ function TurnStatusNotice(props: {
   readonly message: string
   readonly testId?: string
 }): JSX.Element {
-  const isDanger = props.tone === 'danger'
+  const toneClass = props.tone === 'danger' ? TURN_NOTICE_DANGER_CLASS : TURN_NOTICE_IDLE_CLASS
   return (
-    <div
-      data-testid={props.testId}
-      className={`inline-flex items-center gap-2 rounded-[var(--studio-radius-sm)] border px-3 py-1.5 text-xs ${
-        isDanger
-          ? 'border-[var(--studio-danger-border)] bg-[var(--studio-danger-soft)] text-[var(--studio-danger)]'
-          : 'border-[var(--studio-hairline)] bg-[var(--studio-surface-subtle)] text-[var(--studio-ink-muted)]'
-      }`}
-    >
+    <div data-testid={props.testId} className={`${TURN_NOTICE_BASE_CLASS} ${toneClass}`}>
       <LunarDiamondDot tone={props.tone} />
       <span>{props.message}</span>
     </div>
   )
 }
 
-interface TimelineEntry {
-  readonly key: string
-  readonly eventType: string
-  readonly details: ExtractedEventDetails
-  readonly testId?: string
+function renderToolCallEntry(
+  entry: TimelineEntry,
+  resultsByCallId: ReadonlyMap<string, PairedToolOutcome>,
+): JSX.Element {
+  const outcome = entry.details.toolCallId
+    ? resultsByCallId.get(entry.details.toolCallId)
+    : undefined
+  return (
+    <div key={entry.key} data-testid={entry.testId} className={ASSISTANT_INDENT_CLASS}>
+      <ToolCallRow
+        toolName={entry.details.toolName ?? outcome?.toolName ?? UNKNOWN_TOOL_LABEL}
+        tone={resolveToolCallTone(outcome)}
+        isBreathing={outcome === undefined}
+        args={entry.details.toolInput}
+        result={outcome?.resultContent}
+      />
+    </div>
+  )
 }
 
-function pairToolOutcomes(entries: readonly TimelineEntry[]): {
-  readonly resultsByCallId: ReadonlyMap<string, PairedToolOutcome>
-  readonly pairedCallIds: ReadonlySet<string>
-} {
-  const resultsByCallId = new Map<string, PairedToolOutcome>()
-  const pairedCallIds = new Set<string>()
-  for (const entry of entries) {
-    const callId = entry.details.toolCallId
-    if (!callId) continue
-    if (entry.eventType === TOOL_CALL_EVENT_TYPE) {
-      pairedCallIds.add(callId)
-    } else if (entry.eventType === TOOL_RESULT_EVENT_TYPE) {
-      resultsByCallId.set(callId, {
-        toolName: entry.details.toolName,
-        resultContent: entry.details.toolResult,
-        isError: entry.details.isToolError,
-      })
-    }
-  }
-  return { resultsByCallId, pairedCallIds }
+function renderToolResultEntry(
+  entry: TimelineEntry,
+  pairedCallIds: ReadonlySet<string>,
+): JSX.Element | null {
+  if (entry.details.toolCallId && pairedCallIds.has(entry.details.toolCallId)) return null
+  return (
+    <div key={entry.key} data-testid={entry.testId} className={ASSISTANT_INDENT_CLASS}>
+      <ToolCallRow
+        toolName={entry.details.toolName ?? TOOL_RESULT_FALLBACK_LABEL}
+        tone={entry.details.isToolError ? 'danger' : 'ok'}
+        result={entry.details.toolResult}
+      />
+    </div>
+  )
 }
 
-function buildTimelineEntries(
-  persistedEvents: readonly ControlPlaneAgentEventItem[],
-  liveEvents: readonly LiveAgentStreamEvent[],
-): readonly TimelineEntry[] {
-  const persistedEntries: TimelineEntry[] = persistedEvents.map((record) => ({
-    key: `persisted-${String(record.seq)}`,
-    eventType: record.type,
-    details: extractDetailsFromRecord(record.type, record.payload),
-  }))
-  const liveEntries: TimelineEntry[] = liveEvents.map((event) => ({
-    key: `live-${String(event.seq)}-${String(event.timestamp)}`,
-    eventType: event.type,
-    details: extractDetailsFromRecord(event.type, event.payload ?? {}, {
-      text: event.text,
-      thinking: event.thinking,
-      toolName: event.toolName,
-    }),
-    testId: `agent-live-event-${String(event.seq)}`,
-  }))
-  return [...persistedEntries, ...liveEntries]
+function renderTurnStatusEntry(entry: TimelineEntry): JSX.Element {
+  const isError = entry.eventType === TURN_ERROR_EVENT_TYPE
+  const fallbackMessage = isError ? TURN_ERROR_FALLBACK : TURN_ABORTED_LABEL
+  return (
+    <div key={entry.key} className={ASSISTANT_INDENT_CLASS}>
+      <TurnStatusNotice
+        testId={entry.testId}
+        tone={isError ? 'danger' : 'idle'}
+        message={entry.details.errorMessage ?? fallbackMessage}
+      />
+    </div>
+  )
 }
 
 function renderExtractedEvent(params: {
-  readonly key: string
-  readonly eventType: string
-  readonly details: ExtractedEventDetails
+  readonly entry: TimelineEntry
   readonly resultsByCallId: ReadonlyMap<string, PairedToolOutcome>
   readonly pairedCallIds: ReadonlySet<string>
-  readonly testId?: string
 }): JSX.Element | null {
-  const { eventType, details, resultsByCallId, pairedCallIds } = params
+  const { entry, resultsByCallId, pairedCallIds } = params
+  const { eventType, details } = entry
   if (SILENT_EVENT_TYPES.has(eventType)) return null
 
   if (eventType === USER_MESSAGE_EVENT_TYPE) {
     if (!details.text) return null
-    return <UserMessageBubble key={params.key} testId={params.testId} text={details.text} />
+    return <UserMessageBubble key={entry.key} testId={entry.testId} text={details.text} />
   }
 
   if (eventType === TOOL_CALL_EVENT_TYPE) {
-    const outcome = details.toolCallId ? resultsByCallId.get(details.toolCallId) : undefined
-    const tone: LunarTone = outcome === undefined ? 'accent' : outcome.isError ? 'danger' : 'ok'
-    return (
-      <div key={params.key} data-testid={params.testId} className="pl-9">
-        <ToolCallRow
-          toolName={details.toolName ?? outcome?.toolName ?? UNKNOWN_TOOL_LABEL}
-          tone={tone}
-          isBreathing={outcome === undefined}
-          args={details.toolInput}
-          result={outcome?.resultContent}
-        />
-      </div>
-    )
+    return renderToolCallEntry(entry, resultsByCallId)
   }
 
   if (eventType === TOOL_RESULT_EVENT_TYPE) {
-    if (details.toolCallId && pairedCallIds.has(details.toolCallId)) return null
-    return (
-      <div key={params.key} data-testid={params.testId} className="pl-9">
-        <ToolCallRow
-          toolName={details.toolName ?? TOOL_RESULT_FALLBACK_LABEL}
-          tone={details.isToolError ? 'danger' : 'ok'}
-          result={details.toolResult}
-        />
-      </div>
-    )
+    return renderToolResultEntry(entry, pairedCallIds)
   }
 
   if (eventType === TURN_ABORTED_EVENT_TYPE || eventType === TURN_ERROR_EVENT_TYPE) {
-    const isError = eventType === TURN_ERROR_EVENT_TYPE
-    const fallbackMessage = isError ? TURN_ERROR_FALLBACK : TURN_ABORTED_LABEL
-    return (
-      <div key={params.key} className="pl-9">
-        <TurnStatusNotice
-          testId={params.testId}
-          tone={isError ? 'danger' : 'idle'}
-          message={details.errorMessage ?? fallbackMessage}
-        />
-      </div>
-    )
+    return renderTurnStatusEntry(entry)
   }
 
   if (!details.text && !details.thinking && !details.toolName) return null
   return (
     <AssistantMessageBlock
-      key={params.key}
-      testId={params.testId}
+      key={entry.key}
+      testId={entry.testId}
       text={details.text}
       thinking={details.thinking}
       toolName={details.toolName}
@@ -565,10 +584,8 @@ function EmptyWelcomeState(props: {
   readonly onSendPrompt: (prompt: string) => void
 }): JSX.Element {
   return (
-    <div className="relative min-h-full flex flex-col items-center justify-center text-center py-12 px-4 overflow-hidden">
-      <CrossedLatticeWatermark hasAura />
-      <div className="relative z-10 flex flex-col items-center space-y-6 max-w-2xl">
-        <CrestDiamondAvatar size="lg" />
+    <div className="min-h-full flex flex-col items-center justify-center text-center py-12 px-4">
+      <div className="flex flex-col items-center space-y-6 max-w-2xl">
         <h1 className="studio-display-title text-2xl text-[var(--studio-ink-primary)]">
           {WELCOME_HEADING}
         </h1>
@@ -603,6 +620,9 @@ export interface AgentMessageTimelineProps {
 /**
  * Clean conversational timeline rendering user bubbles, assistant canvas turns,
  * collapsible thinking traces, paired tool calls, and live streaming drafts.
+ *
+ * @param props - Persisted events, live WS events, streaming drafts, and starter prompt handler.
+ * @returns Conversational timeline or empty welcome state.
  */
 export function AgentMessageTimeline(props: AgentMessageTimelineProps): JSX.Element {
   const { dedupedLiveEvents, visibleDrafts } = useMemo(
@@ -615,14 +635,8 @@ export function AgentMessageTimeline(props: AgentMessageTimelineProps): JSX.Elem
     const allEntries = buildTimelineEntries(props.persistedEvents, dedupedLiveEvents)
     const { resultsByCallId, pairedCallIds } = pairToolOutcomes(allEntries)
     return allEntries
-      .map((entry) =>
-        renderExtractedEvent({
-          ...entry,
-          resultsByCallId,
-          pairedCallIds,
-        }),
-      )
-      .filter((node): node is JSX.Element => node !== null)
+      .map((entry) => renderExtractedEvent({ entry, resultsByCallId, pairedCallIds }))
+      .filter((renderedElement): renderedElement is JSX.Element => renderedElement !== null)
   }, [dedupedLiveEvents, props.persistedEvents])
 
   if (renderedEntries.length === 0 && visibleDrafts.length === 0) {
