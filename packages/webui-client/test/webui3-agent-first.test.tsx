@@ -20,6 +20,7 @@ import { App } from '../src/App.tsx'
 import { McpInspectorPanel } from '../src/components/McpInspectorPanel.tsx'
 import { PluginScopeFilterPanel } from '../src/components/PluginScopeFilterPanel.tsx'
 import { StudioPage } from '../src/components/StudioShell.tsx'
+import { resolveShellTitle } from '../src/components/shell/navigation.ts'
 import {
   coerceEntryFilterAst,
   compilePresetToFilter,
@@ -28,6 +29,13 @@ import {
   PluginScopePresetMode,
   summarizePluginScope,
 } from '../src/lib/filter-preset-codec.ts'
+import {
+  PLUGIN_PACKAGE_LLM,
+  PLUGIN_PACKAGE_MCP,
+  PLUGIN_PACKAGE_MEMORY,
+  PLUGIN_PACKAGE_RUNTIME,
+  SCOPE_TAB_LABEL,
+} from '../src/lib/plugin-workbench-tabs.ts'
 import {
   formatStudioRouteHref,
   isPluginIdMatchingPackage,
@@ -41,12 +49,8 @@ import { useStudioStore } from '../src/lib/store.ts'
 import { AgentWorkspacePage } from '../src/pages/AgentWorkspacePage.tsx'
 import { SplashOnboardingPage } from '../src/pages/SplashOnboardingPage.tsx'
 
-const PLUGIN_RUNTIME = '@elysia-ai/plugin-runtime'
 const PLUGIN_WEBUI = '@elysia-ai/plugin-webui'
-const PLUGIN_MCP = '@elysia-ai/plugin-mcp'
-const PLUGIN_MEMORY = '@elysia-ai/plugin-memory'
 const PLUGIN_LIVE_STUDIO = '@elysia-ai/plugin-live-studio'
-const PLUGIN_LLM = '@elysia-ai/plugin-llm'
 
 const DEEPSEEK_BASE_URL = 'https://api.deepseek.com'
 const ANTHROPIC_BASE_URL = 'https://api.anthropic.com'
@@ -58,10 +62,14 @@ const MOCK_MCP_WEATHER_URL = 'https://mcp.example.com/weather'
 const FIXED_TIMESTAMP_MS = 1_760_000_000_000
 const MCP_TOKEN_TTL_MS = 60_000
 const HTTP_SERVICE_UNAVAILABLE = 503
+const INITIAL_SCOPE_REV = 7
+const UPDATED_SCOPE_REV = 8
+const EXAMPLE_OVERRIDE_COUNT = 3
 const EXISTING_SESSION_KEY = 'webui:existing'
 const HISTORY_BUTTON_LABEL = '会话历史'
 const NEW_CHAT_BUTTON_LABEL = '新对话'
 const DEMO_GUILD_SCOPE_ID = 'onebot:777'
+const DEMO_NEW_GUILD_SCOPE_ID = 'onebot:888'
 const DEMO_GUILD_RULE_TEXT = `guild:${DEMO_GUILD_SCOPE_ID}`
 
 const TEST_OWNER_PRINCIPAL = {
@@ -170,7 +178,7 @@ function createStubRpc(options: {
     rpcKey: TKey,
     input: BuiltinRpcContractMap[TKey]['input'],
   ) => Promise<BuiltinRpcContractMap[TKey]['output']> | BuiltinRpcContractMap[TKey]['output']
-  readonly rawCall?: (rpcKey: string, input: unknown) => Promise<unknown> | unknown
+  readonly untypedCall?: (rpcKey: string, input: unknown) => Promise<unknown> | unknown
 }): ControlPlaneRpcClient {
   const manifest = options.manifest ?? buildDefaultManifest()
 
@@ -180,8 +188,8 @@ function createStubRpc(options: {
       input: BuiltinRpcContractMap[TKey]['input'],
     ): Promise<BuiltinRpcContractMap[TKey]['output']> {
       if (options.call) return options.call(rpcKey, input)
-      if (options.rawCall) {
-        return (await options.rawCall(rpcKey, input)) as BuiltinRpcContractMap[TKey]['output']
+      if (options.untypedCall) {
+        return (await options.untypedCall(rpcKey, input)) as BuiltinRpcContractMap[TKey]['output']
       }
       return { items: [], nextCursor: null } as unknown as BuiltinRpcContractMap[TKey]['output']
     },
@@ -279,7 +287,7 @@ function createSplashOnboardingRpcStub(recorder: {
         return {
           rev: 2,
           entryId: 'llm-ollama',
-          packageName: PLUGIN_LLM,
+          packageName: PLUGIN_PACKAGE_LLM,
           sourceId: 'ollama',
           providerId: 'ollama',
           defaultModel: 'ollama/deepseek-r1:8b',
@@ -351,7 +359,7 @@ function createMcpInspectorRpcStub(options: {
   readonly shouldRollbackReload: () => boolean
 }): ControlPlaneRpcClient {
   return createStubRpc({
-    rawCall: async (rpcKey, input) => {
+    untypedCall: async (rpcKey, input) => {
       options.rawCalls.push({ rpcKey, input })
       if (rpcKey === 'mcp/inspectServers') return { servers: MOCK_MCP_SERVERS }
       if (rpcKey === 'mcp/setServerEnabled') return { ok: true }
@@ -409,8 +417,8 @@ function createPluginScopeRpcStub(recorder: {
       if (rpcKey === 'plugins/updateEntry') {
         recorder.updateCalls.push(input as BuiltinRpcContractMap['plugins/updateEntry']['input'])
         return {
-          rev: 8,
-          snapshotHash: 'hash-8',
+          rev: UPDATED_SCOPE_REV,
+          snapshotHash: `hash-${UPDATED_SCOPE_REV}`,
           level: 'L1',
           restartRequired: false,
           changedPointers: ['/entries/0/filter'],
@@ -435,13 +443,13 @@ function createPluginScopeRpcStub(recorder: {
           updatedBy: 'owner',
           updatedAt: FIXED_TIMESTAMP_MS,
         }
-        currentRules = [...currentRules.filter((item) => item.scopeId !== request.scopeId), saved]
+        currentRules = [...currentRules.filter((rule) => rule.scopeId !== request.scopeId), saved]
         return { rule: saved } as BuiltinRpcContractMap[typeof rpcKey]['output']
       }
       if (rpcKey === 'filters/deleteChannelRule') {
         const request = input as BuiltinRpcContractMap['filters/deleteChannelRule']['input']
         recorder.deleteRuleCalls.push(request)
-        currentRules = currentRules.filter((item) => item.scopeId !== request.scopeId)
+        currentRules = currentRules.filter((rule) => rule.scopeId !== request.scopeId)
         return { isDeleted: true } as BuiltinRpcContractMap[typeof rpcKey]['output']
       }
       if (rpcKey === 'filters/dryRunPlugin') {
@@ -460,7 +468,7 @@ function createPluginScopeRpcStub(recorder: {
 function createWebui3AppRpcStub(): ControlPlaneRpcClient {
   const catalogItems: readonly ControlPlaneInstalledPluginSummary[] = [
     createConfiguredPluginSummary({
-      packageName: PLUGIN_RUNTIME,
+      packageName: PLUGIN_PACKAGE_RUNTIME,
       entryId: 'runtime',
       displayName: '核心运行时与消息总线',
       category: 'system',
@@ -474,7 +482,7 @@ function createWebui3AppRpcStub(): ControlPlaneRpcClient {
       isProtected: true,
     }),
     createConfiguredPluginSummary({
-      packageName: PLUGIN_MCP,
+      packageName: PLUGIN_PACKAGE_MCP,
       entryId: 'mcp',
       displayName: 'MCP 工具网关',
       category: 'tools',
@@ -534,19 +542,21 @@ function createWebui3AppRpcStub(): ControlPlaneRpcClient {
       }
       if (rpcKey === 'plugins/getDetail') {
         const request = input as BuiltinRpcContractMap['plugins/getDetail']['input']
-        const matched = catalogItems.find((item) => item.packageName === request.pluginOrEntryId)
-        if (!matched) throw new Error(`Plugin not found: ${request.pluginOrEntryId}`)
+        const matchedPlugin = catalogItems.find(
+          (plugin) => plugin.packageName === request.pluginOrEntryId,
+        )
+        if (!matchedPlugin) throw new Error(`Plugin not found: ${request.pluginOrEntryId}`)
         return {
           rev: 5,
-          packageName: matched.packageName,
-          version: matched.version,
-          description: matched.description,
-          isInstalled: matched.isInstalled,
-          isOfficial: matched.isOfficial,
-          isProtected: matched.isProtected,
-          manifest: matched.manifest,
-          entries: matched.entries,
-          selectedEntryId: matched.entries[0]?.id,
+          packageName: matchedPlugin.packageName,
+          version: matchedPlugin.version,
+          description: matchedPlugin.description,
+          isInstalled: matchedPlugin.isInstalled,
+          isOfficial: matchedPlugin.isOfficial,
+          isProtected: matchedPlugin.isProtected,
+          manifest: matchedPlugin.manifest,
+          entries: matchedPlugin.entries,
+          selectedEntryId: matchedPlugin.entries[0]?.id,
           projectedSchema: null,
         } as BuiltinRpcContractMap[typeof rpcKey]['output']
       }
@@ -667,27 +677,27 @@ describe('router.ts WebUI 3.0 URL parsing, formatting, alias matching, and stati
 
     expect(parseStudioLocation('/filters', '')).toEqual({
       kind: StudioRouteKind.PLUGIN_DETAIL,
-      packageName: PLUGIN_RUNTIME,
+      packageName: PLUGIN_PACKAGE_RUNTIME,
       tab: 'filters',
     })
     expect(parseStudioLocation('/permissions', '')).toEqual({
       kind: StudioRouteKind.PLUGIN_DETAIL,
-      packageName: PLUGIN_RUNTIME,
+      packageName: PLUGIN_PACKAGE_RUNTIME,
       tab: 'permissions',
     })
     expect(parseStudioLocation('/channels', '')).toEqual({
       kind: StudioRouteKind.PLUGIN_DETAIL,
-      packageName: PLUGIN_RUNTIME,
+      packageName: PLUGIN_PACKAGE_RUNTIME,
       tab: 'channels',
     })
     expect(parseStudioLocation('/memory', '')).toEqual({
       kind: StudioRouteKind.PLUGIN_DETAIL,
-      packageName: PLUGIN_MEMORY,
+      packageName: PLUGIN_PACKAGE_MEMORY,
       tab: 'memory',
     })
     expect(parseStudioLocation('/mcp', '')).toEqual({
       kind: StudioRouteKind.PLUGIN_DETAIL,
-      packageName: PLUGIN_MCP,
+      packageName: PLUGIN_PACKAGE_MCP,
       tab: 'inspector',
     })
 
@@ -790,10 +800,21 @@ describe('SplashOnboardingPage 2-stage flow with protocol cards and model discov
       />,
     )
 
-    expect(screen.getByTestId('llm-onboarding-banner')).toBeTruthy()
+    const onboardingBanner = screen.getByTestId('llm-onboarding-banner')
+    expect(onboardingBanner).toBeTruthy()
+    expect(onboardingBanner.getAttribute('data-active')).toBe('false')
+    expect(onboardingBanner.textContent).toContain('尚未配置大模型，请选择开始方式')
+    expect(screen.getByTestId('splash-start-connect').textContent).toContain('快速配置模型')
+    expect(screen.getByTestId('splash-skip-to-chat').textContent).toContain('跳过配置')
+    expect(screen.queryByRole('button', { name: '打开大模型插件配置' })).toBeNull()
+
     fireEvent.click(screen.getByTestId('splash-start-connect'))
 
     const baseUrlInput = (await screen.findByTestId('quick-setup-base-url')) as HTMLInputElement
+    expect(screen.getByTestId('llm-onboarding-banner').getAttribute('data-active')).toBe('true')
+    expect(screen.getByTestId('splash-open-llm-plugin-btn').textContent).toContain(
+      '打开大模型插件配置',
+    )
     expect(baseUrlInput.value).toBe('')
     expect(screen.queryByText('常用预设')).toBeNull()
     expect(screen.queryByTestId('quick-setup-endpoint-preview')).toBeNull()
@@ -867,22 +888,22 @@ describe('AgentWorkspacePage Agent-first ergonomics', () => {
 
     expect(screen.getAllByRole('button', { name: HISTORY_BUTTON_LABEL })).toHaveLength(1)
     expect(screen.getAllByRole('button', { name: NEW_CHAT_BUTTON_LABEL })).toHaveLength(1)
-    const openHistoryBtn = screen.getByRole('button', { name: HISTORY_BUTTON_LABEL })
-    expect(openHistoryBtn.getAttribute('aria-pressed')).toBe('false')
-    fireEvent.click(openHistoryBtn)
+    const openHistoryButton = screen.getByRole('button', { name: HISTORY_BUTTON_LABEL })
+    expect(openHistoryButton.getAttribute('aria-pressed')).toBe('false')
+    fireEvent.click(openHistoryButton)
 
     expect(screen.getAllByRole('button', { name: HISTORY_BUTTON_LABEL })).toHaveLength(1)
     expect(screen.getAllByRole('button', { name: NEW_CHAT_BUTTON_LABEL })).toHaveLength(1)
-    const closeHistoryBtn = screen.getByRole('button', { name: HISTORY_BUTTON_LABEL })
-    expect(closeHistoryBtn.getAttribute('aria-pressed')).toBe('true')
+    const closeHistoryButton = screen.getByRole('button', { name: HISTORY_BUTTON_LABEL })
+    expect(closeHistoryButton.getAttribute('aria-pressed')).toBe('true')
     expect(await screen.findByTitle(EXISTING_SESSION_KEY)).toBeTruthy()
 
-    fireEvent.click(closeHistoryBtn)
-    const reopenedHistoryBtn = screen.getByRole('button', { name: HISTORY_BUTTON_LABEL })
-    expect(reopenedHistoryBtn.getAttribute('aria-pressed')).toBe('false')
+    fireEvent.click(closeHistoryButton)
+    const reopenedHistoryButton = screen.getByRole('button', { name: HISTORY_BUTTON_LABEL })
+    expect(reopenedHistoryButton.getAttribute('aria-pressed')).toBe('false')
     expect(screen.queryByTitle(EXISTING_SESSION_KEY)).toBeNull()
 
-    fireEvent.click(reopenedHistoryBtn)
+    fireEvent.click(reopenedHistoryButton)
     expect(
       screen.getByRole('button', { name: HISTORY_BUTTON_LABEL }).getAttribute('aria-pressed'),
     ).toBe('true')
@@ -947,7 +968,7 @@ describe('McpInspectorPanel server lifecycle, parameter table, rollback issues, 
   it('degrades gracefully when mcp runtime service returns 503 offline', async () => {
     const onSwitchToConfigTab = vi.fn()
     const rpcClient = createStubRpc({
-      rawCall: async () => {
+      untypedCall: async () => {
         throw new RpcClientError({
           status: HTTP_SERVICE_UNAVAILABLE,
           code: 'KERNEL_SERVICE_UNAVAILABLE',
@@ -1028,8 +1049,8 @@ describe('filter-preset-codec.ts & PluginScopeFilterPanel 3-layer scope editor',
       expect(summarizePluginScope(testCase.ast)).toBe(testCase.expectedSummary)
     }
 
-    expect(summarizePluginScope({ op: 'not_null', field: 'guildId' }, 3)).toBe(
-      '仅群聊生效 · 3 条单群特例',
+    expect(summarizePluginScope({ op: 'not_null', field: 'guildId' }, EXAMPLE_OVERRIDE_COUNT)).toBe(
+      `仅群聊生效 · ${EXAMPLE_OVERRIDE_COUNT} 条单群特例`,
     )
     expect(KNOWN_SCOPE_PLATFORMS).toContain('qq')
     expect(coerceEntryFilterAst('raw-legacy-expr')).toBeNull()
@@ -1065,7 +1086,11 @@ describe('filter-preset-codec.ts & PluginScopeFilterPanel 3-layer scope editor',
     })
 
     renderWithQueryClient(
-      <PluginScopeFilterPanel entry={entry} expectedRev={7} rpcClient={rpcClient} />,
+      <PluginScopeFilterPanel
+        entry={entry}
+        expectedRev={INITIAL_SCOPE_REV}
+        rpcClient={rpcClient}
+      />,
     )
 
     fireEvent.click(screen.getByRole('button', { name: /指定群聊白名单/ }))
@@ -1078,7 +1103,7 @@ describe('filter-preset-codec.ts & PluginScopeFilterPanel 3-layer scope editor',
 
     await waitFor(() => expect(updateCalls).toHaveLength(1))
     expect(updateCalls[0]).toMatchObject({
-      expectedRev: 7,
+      expectedRev: INITIAL_SCOPE_REV,
       entryId: 'live-studio',
       patch: {
         filter: {
@@ -1092,12 +1117,14 @@ describe('filter-preset-codec.ts & PluginScopeFilterPanel 3-layer scope editor',
     })
 
     expect(await screen.findByText(DEMO_GUILD_RULE_TEXT)).toBeTruthy()
-    fireEvent.change(screen.getByLabelText('特例作用域 ID'), { target: { value: 'onebot:888' } })
+    fireEvent.change(screen.getByLabelText('特例作用域 ID'), {
+      target: { value: DEMO_NEW_GUILD_SCOPE_ID },
+    })
     fireEvent.click(screen.getByRole('button', { name: '添加特例' }))
     await waitFor(() => expect(saveRuleCalls).toHaveLength(1))
     expect(saveRuleCalls[0]).toMatchObject({
       scopeType: 'guild',
-      scopeId: 'onebot:888',
+      scopeId: DEMO_NEW_GUILD_SCOPE_ID,
       pluginId: 'live-studio',
       enabled: true,
     })
@@ -1131,18 +1158,93 @@ describe('filter-preset-codec.ts & PluginScopeFilterPanel 3-layer scope editor',
 })
 
 describe('End-to-end WebUI 3.0 navigation inside <App />', () => {
+  it('resolves topbar title for app:<appId> workspace tabs via manifestMcpApps', () => {
+    const liveStudioSummary = createConfiguredPluginSummary({
+      packageName: PLUGIN_LIVE_STUDIO,
+      entryId: 'live-studio',
+      displayName: '直播间认知编排与导播台',
+      category: 'streaming',
+    })
+    const manifestMcpApps: readonly McpAppManifestEntry[] = LIVE_STUDIO_WORKSPACE_TABS.map(
+      (tab) => ({
+        pluginId: 'live-studio',
+        appId: tab.appId,
+        title: tab.title,
+        entryUrl: `/apps/live-studio/${tab.appId}.html`,
+        allowedRpcs: [],
+        assetHash: `hash-${tab.appId}`,
+      }),
+    )
+
+    expect(
+      resolveShellTitle({
+        activePage: StudioPage.PLUGINS,
+        activeRoute: {
+          kind: StudioRouteKind.PLUGIN_DETAIL,
+          packageName: PLUGIN_LIVE_STUDIO,
+          tab: 'app:director',
+        },
+        configuredPlugins: [liveStudioSummary],
+        manifestMcpApps,
+        hasMemory: false,
+      }),
+    ).toBe('直播间认知编排与导播台 · 直播导播台')
+
+    expect(
+      resolveShellTitle({
+        activePage: StudioPage.PLUGINS,
+        activeRoute: {
+          kind: StudioRouteKind.PLUGIN_DETAIL,
+          packageName: PLUGIN_LIVE_STUDIO,
+          tab: 'scope',
+        },
+        configuredPlugins: [liveStudioSummary],
+        manifestMcpApps,
+        hasMemory: false,
+      }),
+    ).toBe(`直播间认知编排与导播台 · ${SCOPE_TAB_LABEL}`)
+
+    expect(
+      resolveShellTitle({
+        activePage: StudioPage.PLUGINS,
+        activeRoute: {
+          kind: StudioRouteKind.PLUGIN_DETAIL,
+          packageName: PLUGIN_LIVE_STUDIO,
+        },
+        configuredPlugins: [liveStudioSummary],
+        manifestMcpApps,
+        hasMemory: false,
+      }),
+    ).toBe('直播间认知编排与导播台')
+  })
+
   it('lists configured plugins by category in sidebar, routes Hub cards to dedicated URLs, and embeds all 5 live-studio tabs while hiding 扩展工作区', async () => {
     const rpcClient = createWebui3AppRpcStub()
 
     render(<App rpcClient={rpcClient} shouldAutoConnectWs={false} />)
 
     fireEvent.click(await screen.findByTestId('sidebar-toggle-btn'))
-    expect(await screen.findByTestId(`sidebar-plugin-${PLUGIN_RUNTIME}`)).toBeTruthy()
+    expect(await screen.findByTestId(`sidebar-plugin-${PLUGIN_PACKAGE_RUNTIME}`)).toBeTruthy()
     expect(screen.getByTestId(`sidebar-plugin-${PLUGIN_WEBUI}`)).toBeTruthy()
-    expect(screen.getByTestId(`sidebar-plugin-${PLUGIN_MCP}`)).toBeTruthy()
+    expect(screen.getByTestId(`sidebar-plugin-${PLUGIN_PACKAGE_MCP}`)).toBeTruthy()
     expect(screen.getByTestId(`sidebar-plugin-${PLUGIN_LIVE_STUDIO}`)).toBeTruthy()
     // All 5 MCP Apps belong to configured plugin-live-studio -> standalone 扩展工作区 stays hidden.
     expect(screen.queryByRole('button', { name: '扩展工作区' })).toBeNull()
+    expect(screen.getByTestId(`sidebar-sub-${PLUGIN_LIVE_STUDIO}-scope`)).toBeTruthy()
+    for (const tab of LIVE_STUDIO_WORKSPACE_TABS) {
+      expect(screen.getByTestId(`sidebar-sub-${PLUGIN_LIVE_STUDIO}-app:${tab.appId}`)).toBeTruthy()
+    }
+
+    const quickNavButton = screen.getByTestId('topbar-quick-nav-btn')
+    expect(quickNavButton.textContent).toContain('K')
+    fireEvent.mouseEnter(quickNavButton)
+    await waitFor(() => {
+      expect(quickNavButton.textContent).toContain('快速导航')
+    })
+    fireEvent.mouseLeave(quickNavButton)
+    await waitFor(() => {
+      expect(quickNavButton.textContent).toContain('K')
+    })
 
     fireEvent.click(screen.getByRole('button', { name: '插件中心' }))
     const hubPage = await screen.findByTestId('plugins-hub-page')

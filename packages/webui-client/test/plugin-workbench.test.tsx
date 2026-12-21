@@ -19,16 +19,21 @@ import { StudioPage } from '../src/components/StudioShell.tsx'
 import { StudioToaster } from '../src/components/ui/index.ts'
 import {
   PLUGIN_PACKAGE_MCP,
+  PLUGIN_PACKAGE_MEMORY,
   PLUGIN_PACKAGE_RUNTIME,
   resolveDefaultTabId,
+  SCOPE_TAB_LABEL,
   TAB_CONFIG,
   TAB_INSPECTOR,
+  TAB_SCOPE,
 } from '../src/lib/plugin-workbench-tabs.ts'
 import type { ControlPlaneRpcClient } from '../src/lib/rpc-client.ts'
 import { useStudioStore } from '../src/lib/store.ts'
 import { PluginWorkbenchPage } from '../src/pages/PluginWorkbenchPage.tsx'
 
 const PLUGIN_DEMO = '@elysia-ai/plugin-demo'
+const PLUGIN_OTHER = '@elysia-ai/plugin-other'
+const MCP_DISPLAY_NAME = 'MCP 外部工具接入'
 const FIXED_TIMESTAMP_MS = 1_760_000_000_000
 const INITIAL_TIMEOUT_MS = 5000
 const EDITED_TIMEOUT_MS = 9000
@@ -74,7 +79,44 @@ function buildManifest(overrides: {
   }
 }
 
-function createStubAuthHandlers(manifest: RpcManifest) {
+function createInstalledPluginSummary(overrides: {
+  readonly packageName: string
+  readonly entryId: string
+  readonly displayName: string
+  readonly category: ControlPlanePluginManifest['category']
+  readonly isProtected?: boolean
+}): ControlPlaneInstalledPluginSummary {
+  const manifest = buildManifest({
+    name: overrides.packageName,
+    displayName: overrides.displayName,
+    category: overrides.category,
+    isProtected: overrides.isProtected,
+  })
+  return {
+    packageName: overrides.packageName,
+    version: '1.0.0',
+    description: manifest.description,
+    isInstalled: true,
+    isOfficial: true,
+    isProtected: Boolean(overrides.isProtected),
+    manifest,
+    entries: [
+      {
+        id: overrides.entryId,
+        plugin: overrides.packageName,
+        enabled: true,
+        required: Boolean(overrides.isProtected),
+        config: {},
+        status: 'active',
+        epoch: 1,
+        reloadCount: 0,
+        updatedAt: FIXED_TIMESTAMP_MS,
+      },
+    ],
+  }
+}
+
+function createStubAuthHandlers(rpcManifest: RpcManifest) {
   return {
     getAuthStatus: async () => ({
       authMode: 'both' as const,
@@ -84,71 +126,34 @@ function createStubAuthHandlers(manifest: RpcManifest) {
     }),
     login: async () => ({ principal: TEST_OWNER_PRINCIPAL }),
     logout: async () => undefined,
-    getManifest: async () => manifest,
+    getManifest: async () => rpcManifest,
   }
 }
 
 function createRuntimeNavigationRpcStub(): ControlPlaneRpcClient {
-  const runtimeManifest = buildManifest({
-    name: PLUGIN_PACKAGE_RUNTIME,
-    displayName: '核心运行时与消息总线',
-    category: 'system',
-    isProtected: true,
-  })
-  const mcpManifest = buildManifest({
-    name: PLUGIN_PACKAGE_MCP,
-    displayName: 'MCP 工具桥接',
-    category: 'tools',
-  })
-
   const catalogItems: readonly ControlPlaneInstalledPluginSummary[] = [
-    {
+    createInstalledPluginSummary({
       packageName: PLUGIN_PACKAGE_RUNTIME,
-      version: '1.0.0',
-      description: runtimeManifest.description,
-      isInstalled: true,
-      isOfficial: true,
+      entryId: 'runtime',
+      displayName: '核心运行时与消息总线',
+      category: 'system',
       isProtected: true,
-      manifest: runtimeManifest,
-      entries: [
-        {
-          id: 'runtime',
-          plugin: PLUGIN_PACKAGE_RUNTIME,
-          enabled: true,
-          required: true,
-          config: {},
-          status: 'active',
-          epoch: 1,
-          reloadCount: 0,
-          updatedAt: FIXED_TIMESTAMP_MS,
-        },
-      ],
-    },
-    {
+    }),
+    createInstalledPluginSummary({
       packageName: PLUGIN_PACKAGE_MCP,
-      version: '1.0.0',
-      description: mcpManifest.description,
-      isInstalled: true,
-      isOfficial: true,
-      isProtected: false,
-      manifest: mcpManifest,
-      entries: [
-        {
-          id: 'mcp',
-          plugin: PLUGIN_PACKAGE_MCP,
-          enabled: true,
-          required: false,
-          config: {},
-          status: 'active',
-          epoch: 1,
-          reloadCount: 0,
-          updatedAt: FIXED_TIMESTAMP_MS,
-        },
-      ],
-    },
+      entryId: 'mcp',
+      displayName: MCP_DISPLAY_NAME,
+      category: 'tools',
+    }),
+    createInstalledPluginSummary({
+      packageName: PLUGIN_PACKAGE_MEMORY,
+      entryId: 'memory',
+      displayName: '长期记忆系统',
+      category: 'agent',
+    }),
   ]
 
-  const manifest: RpcManifest = {
+  const rpcManifest: RpcManifest = {
     apiVersion: 1,
     serverEpoch: 'epoch-1',
     clientBuildHash: 'hash-1',
@@ -156,7 +161,7 @@ function createRuntimeNavigationRpcStub(): ControlPlaneRpcClient {
     methods: [],
     slots: [],
     mcpApps: [],
-    capabilities: { hasMemory: false, hasMcp: true },
+    capabilities: { hasMemory: true, hasMcp: true },
   }
 
   return {
@@ -187,21 +192,21 @@ function createRuntimeNavigationRpcStub(): ControlPlaneRpcClient {
       }
       if (rpcKey === 'plugins/getDetail') {
         const request = input as BuiltinRpcContractMap['plugins/getDetail']['input']
-        const matched = catalogItems.find(
+        const matchedPlugin = catalogItems.find(
           (plugin) => plugin.packageName === request.pluginOrEntryId,
         )
-        if (!matched) throw new Error(`Plugin not found: ${request.pluginOrEntryId}`)
+        if (!matchedPlugin) throw new Error(`Plugin not found: ${request.pluginOrEntryId}`)
         return {
           rev: 1,
-          packageName: matched.packageName,
-          version: matched.version,
-          description: matched.description,
-          isInstalled: matched.isInstalled,
-          isOfficial: matched.isOfficial,
-          isProtected: matched.isProtected,
-          manifest: matched.manifest,
-          entries: matched.entries,
-          selectedEntryId: matched.entries[0]?.id,
+          packageName: matchedPlugin.packageName,
+          version: matchedPlugin.version,
+          description: matchedPlugin.description,
+          isInstalled: matchedPlugin.isInstalled,
+          isOfficial: matchedPlugin.isOfficial,
+          isProtected: matchedPlugin.isProtected,
+          manifest: matchedPlugin.manifest,
+          entries: matchedPlugin.entries,
+          selectedEntryId: matchedPlugin.entries[0]?.id,
           projectedSchema: null,
         } as BuiltinRpcContractMap[typeof rpcKey]['output']
       }
@@ -211,7 +216,105 @@ function createRuntimeNavigationRpcStub(): ControlPlaneRpcClient {
       } as unknown as BuiltinRpcContractMap[typeof rpcKey]['output']
     },
     callRaw: (async () => ({ servers: [] })) as ControlPlaneRpcClient['callRaw'],
-    ...createStubAuthHandlers(manifest),
+    ...createStubAuthHandlers(rpcManifest),
+  }
+}
+
+function createDirtyDraftRpcStub(state: {
+  alphaTimeout: number
+  rev: number
+}): ControlPlaneRpcClient {
+  const schema: ControlPlaneProjectedConfigSchema = {
+    jsonSchema: {
+      type: 'object',
+      properties: {
+        timeoutMs: { type: 'integer', title: '超时时间', default: INITIAL_TIMEOUT_MS },
+      },
+    },
+    secretPaths: [],
+    reloadTiers: { timeoutMs: 'L0' },
+    uiGroups: [],
+    uiActions: [],
+    uiPresets: [],
+  }
+  const demoManifest = buildManifest({
+    name: PLUGIN_DEMO,
+    displayName: '示例插件',
+    category: 'tools',
+  })
+
+  return {
+    async call<TKey extends BuiltinRpcKey>(
+      rpcKey: TKey,
+      input: BuiltinRpcContractMap[TKey]['input'],
+    ): Promise<BuiltinRpcContractMap[TKey]['output']> {
+      if (rpcKey === 'plugins/getDetail') {
+        return {
+          rev: state.rev,
+          packageName: PLUGIN_DEMO,
+          version: '1.0.0',
+          description: demoManifest.description,
+          isInstalled: true,
+          isOfficial: true,
+          isProtected: false,
+          manifest: demoManifest,
+          entries: [
+            {
+              id: 'demo-alpha',
+              plugin: PLUGIN_DEMO,
+              enabled: true,
+              required: false,
+              config: { timeoutMs: state.alphaTimeout },
+              status: 'active',
+              epoch: 1,
+              reloadCount: 0,
+              updatedAt: FIXED_TIMESTAMP_MS,
+            },
+            {
+              id: 'demo-beta',
+              plugin: PLUGIN_DEMO,
+              enabled: true,
+              required: false,
+              config: { timeoutMs: ENTRY_BETA_TIMEOUT_MS },
+              status: 'active',
+              epoch: 1,
+              reloadCount: 0,
+              updatedAt: FIXED_TIMESTAMP_MS,
+            },
+          ],
+          selectedEntryId: 'demo-alpha',
+          projectedSchema: schema,
+        } as BuiltinRpcContractMap[typeof rpcKey]['output']
+      }
+      if (rpcKey === 'plugins/updateEntry') {
+        const request = input as BuiltinRpcContractMap['plugins/updateEntry']['input']
+        state.alphaTimeout = (request.patch.config as { timeoutMs: number }).timeoutMs
+        state.rev += 1
+        return {
+          rev: state.rev,
+          snapshotHash: `hash-${state.rev}`,
+          level: 'L0',
+          restartRequired: false,
+          changedPointers: ['/entries/0/config/timeoutMs'],
+          affectedEntryIds: [request.entryId],
+          redactedPatch: [],
+          reconciledAt: FIXED_TIMESTAMP_MS,
+        } as BuiltinRpcContractMap[typeof rpcKey]['output']
+      }
+      return {
+        items: [],
+        nextCursor: null,
+      } as unknown as BuiltinRpcContractMap[typeof rpcKey]['output']
+    },
+    ...createStubAuthHandlers({
+      apiVersion: 1,
+      serverEpoch: 'epoch-1',
+      clientBuildHash: 'hash-1',
+      principalRole: 'owner',
+      methods: [],
+      slots: [],
+      mcpApps: [],
+    }),
   }
 }
 
@@ -253,7 +356,7 @@ describe('PluginWorkbench & Studio navigation', () => {
   it('resolves default tabs cleanly via shared module', () => {
     expect(resolveDefaultTabId(PLUGIN_PACKAGE_RUNTIME)).toBe(TAB_CONFIG)
     expect(resolveDefaultTabId(PLUGIN_PACKAGE_MCP)).toBe(TAB_INSPECTOR)
-    expect(resolveDefaultTabId('@elysia-ai/plugin-other')).toBe(TAB_CONFIG)
+    expect(resolveDefaultTabId(PLUGIN_OTHER)).toBe(TAB_CONFIG)
   })
 
   it('returns to 基础配置 when clicking parent plugin row after visiting filters sub-page', async () => {
@@ -273,7 +376,6 @@ describe('PluginWorkbench & Studio navigation', () => {
     ).toBe('true')
     expect(runtimeParentButton.getAttribute('aria-current')).toBe('page')
 
-    // Navigate to filters sub-shortcut via sidebar child item
     const sidebarFiltersButton = screen.getByRole('button', { name: '过滤器规则' })
     fireEvent.click(sidebarFiltersButton)
 
@@ -286,7 +388,6 @@ describe('PluginWorkbench & Studio navigation', () => {
       expect(runtimeParentButton.getAttribute('aria-current')).toBeNull()
     })
 
-    // Clicking the parent plugin row again MUST return immediately to 基础配置
     fireEvent.click(runtimeParentButton)
     await waitFor(() => {
       expect(window.location.search).toBe('')
@@ -297,18 +398,55 @@ describe('PluginWorkbench & Studio navigation', () => {
       expect(sidebarFiltersButton.getAttribute('aria-current')).toBeNull()
     })
 
-    // Verify plugin-mcp parent highlights on default inspector tab and child highlights on config
     const mcpParentButton = screen.getByTestId(`sidebar-plugin-${PLUGIN_PACKAGE_MCP}`)
     fireEvent.click(mcpParentButton)
     await waitFor(() => {
       expect(mcpParentButton.getAttribute('aria-current')).toBe('page')
     })
-    const mcpConfigShortcut = screen.getByRole('button', { name: '服务连接配置' })
+    const mcpConfigShortcut = screen.getByTestId(`sidebar-sub-${PLUGIN_PACKAGE_MCP}-${TAB_CONFIG}`)
     fireEvent.click(mcpConfigShortcut)
     await waitFor(() => {
       expect(window.location.search).toContain('tab=config')
       expect(mcpConfigShortcut.getAttribute('aria-current')).toBe('page')
       expect(mcpParentButton.getAttribute('aria-current')).toBeNull()
+    })
+  })
+
+  it('renders unified scope sub-items for MCP and memory plugins and updates topbar title', async () => {
+    const rpcClient = createRuntimeNavigationRpcStub()
+    render(<App rpcClient={rpcClient} shouldAutoConnectWs={false} />)
+
+    fireEvent.click(await screen.findByTestId('sidebar-toggle-btn'))
+    const mcpParentButton = await screen.findByTestId(`sidebar-plugin-${PLUGIN_PACKAGE_MCP}`)
+    const mcpScopeButton = screen.getByTestId(`sidebar-sub-${PLUGIN_PACKAGE_MCP}-${TAB_SCOPE}`)
+    const memoryScopeButton = screen.getByTestId(
+      `sidebar-sub-${PLUGIN_PACKAGE_MEMORY}-${TAB_SCOPE}`,
+    )
+
+    expect(mcpScopeButton.textContent).toContain(SCOPE_TAB_LABEL)
+    expect(memoryScopeButton.textContent).toContain(SCOPE_TAB_LABEL)
+
+    fireEvent.click(mcpScopeButton)
+    await waitFor(() => {
+      expect(window.location.search).toContain(`tab=${TAB_SCOPE}`)
+      expect(mcpScopeButton.getAttribute('aria-current')).toBe('page')
+      expect(mcpParentButton.getAttribute('aria-current')).toBeNull()
+      expect(screen.getByRole('banner').querySelector('h1')?.textContent).toBe(
+        `${MCP_DISPLAY_NAME} · ${SCOPE_TAB_LABEL}`,
+      )
+    })
+
+    fireEvent.click(mcpParentButton)
+    const tabList = await screen.findByTestId('plugin-workbench-tabs')
+    await waitFor(() => {
+      expect(window.location.search).toBe('')
+      expect(mcpParentButton.getAttribute('aria-current')).toBe('page')
+      expect(mcpScopeButton.getAttribute('aria-current')).toBeNull()
+      expect(
+        within(tabList)
+          .getByRole('tab', { name: 'MCP 服务与工具检查器' })
+          .getAttribute('aria-selected'),
+      ).toBe('true')
     })
   })
 
@@ -327,104 +465,8 @@ describe('PluginWorkbench & Studio navigation', () => {
   })
 
   it('protects dirty drafts from background refetches while resetting on entry switch or save', async () => {
-    let serverAlphaTimeout = INITIAL_TIMEOUT_MS
-    let serverRev = 1
-
-    const schema: ControlPlaneProjectedConfigSchema = {
-      jsonSchema: {
-        type: 'object',
-        properties: {
-          timeoutMs: { type: 'integer', title: '超时时间', default: INITIAL_TIMEOUT_MS },
-        },
-      },
-      secretPaths: [],
-      reloadTiers: { timeoutMs: 'L0' },
-      uiGroups: [],
-      uiActions: [],
-      uiPresets: [],
-    }
-
-    const demoManifest = buildManifest({
-      name: PLUGIN_DEMO,
-      displayName: '示例插件',
-      category: 'tools',
-    })
-
-    const rpcClient: ControlPlaneRpcClient = {
-      async call<TKey extends BuiltinRpcKey>(
-        rpcKey: TKey,
-        input: BuiltinRpcContractMap[TKey]['input'],
-      ): Promise<BuiltinRpcContractMap[TKey]['output']> {
-        if (rpcKey === 'plugins/getDetail') {
-          return {
-            rev: serverRev,
-            packageName: PLUGIN_DEMO,
-            version: '1.0.0',
-            description: demoManifest.description,
-            isInstalled: true,
-            isOfficial: true,
-            isProtected: false,
-            manifest: demoManifest,
-            entries: [
-              {
-                id: 'demo-alpha',
-                plugin: PLUGIN_DEMO,
-                enabled: true,
-                required: false,
-                config: { timeoutMs: serverAlphaTimeout },
-                status: 'active',
-                epoch: 1,
-                reloadCount: 0,
-                updatedAt: FIXED_TIMESTAMP_MS,
-              },
-              {
-                id: 'demo-beta',
-                plugin: PLUGIN_DEMO,
-                enabled: true,
-                required: false,
-                config: { timeoutMs: ENTRY_BETA_TIMEOUT_MS },
-                status: 'active',
-                epoch: 1,
-                reloadCount: 0,
-                updatedAt: FIXED_TIMESTAMP_MS,
-              },
-            ],
-            selectedEntryId: 'demo-alpha',
-            projectedSchema: schema,
-          } as BuiltinRpcContractMap[typeof rpcKey]['output']
-        }
-        if (rpcKey === 'plugins/updateEntry') {
-          const request = input as BuiltinRpcContractMap['plugins/updateEntry']['input']
-          const nextTimeout = (request.patch.config as { timeoutMs: number }).timeoutMs
-          serverAlphaTimeout = nextTimeout
-          serverRev += 1
-          return {
-            rev: serverRev,
-            snapshotHash: `hash-${serverRev}`,
-            level: 'L0',
-            restartRequired: false,
-            changedPointers: ['/entries/0/config/timeoutMs'],
-            affectedEntryIds: [request.entryId],
-            redactedPatch: [],
-            reconciledAt: FIXED_TIMESTAMP_MS,
-          } as BuiltinRpcContractMap[typeof rpcKey]['output']
-        }
-        return {
-          items: [],
-          nextCursor: null,
-        } as unknown as BuiltinRpcContractMap[typeof rpcKey]['output']
-      },
-      ...createStubAuthHandlers({
-        apiVersion: 1,
-        serverEpoch: 'epoch-1',
-        clientBuildHash: 'hash-1',
-        principalRole: 'owner',
-        methods: [],
-        slots: [],
-        mcpApps: [],
-      }),
-    }
-
+    const serverState = { alphaTimeout: INITIAL_TIMEOUT_MS, rev: 1 }
+    const rpcClient = createDirtyDraftRpcStub(serverState)
     const queryClient = createTestQueryClient()
     const onInspect = vi.fn()
     render(
@@ -441,16 +483,14 @@ describe('PluginWorkbench & Studio navigation', () => {
     const timeoutInput = (await screen.findByLabelText(/超时时间/)) as HTMLInputElement
     expect(timeoutInput.value).toBe(String(INITIAL_TIMEOUT_MS))
 
-    // Verify 运行信息 forwards service metadata to Inspector
     fireEvent.click(screen.getByRole('button', { name: '运行信息' }))
     expect(onInspect).toHaveBeenCalledTimes(1)
 
-    // Edit draft -> dirty
     fireEvent.change(timeoutInput, { target: { value: String(EDITED_TIMEOUT_MS) } })
     expect(timeoutInput.value).toBe(String(EDITED_TIMEOUT_MS))
 
-    // Background refetch updates server config for the SAME entry -> draft MUST stay intact
-    serverAlphaTimeout = SERVER_PUSHED_TIMEOUT_MS
+    // Background refetch updates server config for the same entry -> dirty draft must stay intact.
+    serverState.alphaTimeout = SERVER_PUSHED_TIMEOUT_MS
     await act(async () => {
       await queryClient.invalidateQueries()
     })
@@ -460,7 +500,7 @@ describe('PluginWorkbench & Studio navigation', () => {
       )
     })
 
-    // Invalid JSON draft blocks returning to form without losing text
+    // Invalid JSON draft blocks returning to form without discarding unparsed text.
     fireEvent.click(screen.getByRole('button', { name: '编辑源码' }))
     const jsonArea = screen.getByLabelText('插件配置 JSON 源码') as HTMLTextAreaElement
     fireEvent.change(jsonArea, { target: { value: '{ invalid json' } })
@@ -470,15 +510,13 @@ describe('PluginWorkbench & Studio navigation', () => {
       '{ invalid json',
     )
 
-    // Fix JSON and return to form, then save
     fireEvent.change(jsonArea, {
       target: { value: JSON.stringify({ timeoutMs: EDITED_TIMEOUT_MS }) },
     })
     fireEvent.click(screen.getByRole('button', { name: '返回表单' }))
     fireEvent.click(screen.getByRole('button', { name: '保存并应用' }))
-    await waitFor(() => expect(serverAlphaTimeout).toBe(EDITED_TIMEOUT_MS))
+    await waitFor(() => expect(serverState.alphaTimeout).toBe(EDITED_TIMEOUT_MS))
 
-    // Switching to another entry resets draft to demo-beta's server config
     fireEvent.click(screen.getByRole('button', { name: 'demo-beta' }))
     await waitFor(() => {
       expect((screen.getByLabelText(/超时时间/) as HTMLInputElement).value).toBe(

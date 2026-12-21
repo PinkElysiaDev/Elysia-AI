@@ -7,6 +7,7 @@ import { createTempWorkspace, type TempWorkspace } from '@elysia-ai/test-utils'
 import { expect, type Locator, type Page, test } from '@playwright/test'
 
 const CONFIG_FILENAME = 'elysia.config.json'
+const CONFIG_SCHEMA_VERSION = 2
 const SECRETS_RELATIVE_PATH = 'data/secrets.json'
 const LOOPBACK_HOST = '127.0.0.1'
 const DEFAULT_WEBUI_PORT = 5140
@@ -38,6 +39,12 @@ const SPLASH_CENTER_TOLERANCE_PX = 24
 const COMPOSER_ALIGN_TOLERANCE_PX = 1.5
 const HEADER_LAYOUT_TOLERANCE_PX = 0.5
 const SIDEBAR_TOGGLE_TEST_ID = 'sidebar-toggle-btn'
+const SPLASH_START_CONNECT_TEST_ID = 'splash-start-connect'
+const QUICK_SETUP_BASE_URL_TEST_ID = 'quick-setup-base-url'
+const QUICK_SETUP_API_KEY_TEST_ID = 'quick-setup-api-key'
+const QUICK_SETUP_SUBMIT_TEST_ID = 'quick-setup-submit-btn'
+const AGENT_WORKSPACE_TEST_ID = 'agent-workspace-page'
+const PLUGINS_HUB_TEST_ID = 'plugins-hub-page'
 const PLUGIN_DETAIL_PAGE_TEST_ID = 'plugin-detail-page'
 const PLUGIN_WORKBENCH_TABS_TEST_ID = 'plugin-workbench-tabs'
 const RETURN_TO_HUB_BUTTON_LABEL = '返回插件中心'
@@ -129,7 +136,7 @@ export default { name, Config, apply };
 
 function buildV3ConfigJson(extraEntries: readonly Record<string, unknown>[] = []): string {
   const configDocument = {
-    schemaVersion: 2,
+    schemaVersion: CONFIG_SCHEMA_VERSION,
     entries: [
       {
         id: 'webui',
@@ -235,10 +242,33 @@ async function assertVerticalCenterAligned(
   const secondBox = await secondLocator.boundingBox()
   expect(firstBox).not.toBeNull()
   expect(secondBox).not.toBeNull()
-  if (!firstBox || !secondBox) return
+  if (!firstBox || !secondBox) {
+    throw new Error('Expected both locators to expose bounding boxes')
+  }
   const firstCenterY = firstBox.y + firstBox.height / 2
   const secondCenterY = secondBox.y + secondBox.height / 2
   expect(Math.abs(firstCenterY - secondCenterY)).toBeLessThanOrEqual(tolerancePx)
+}
+
+function assertHeaderLayoutStable(
+  beforeBox: { readonly x: number; readonly width: number } | null,
+  afterBox: { readonly x: number; readonly width: number } | null,
+): void {
+  expect(beforeBox).not.toBeNull()
+  expect(afterBox).not.toBeNull()
+  if (!beforeBox || !afterBox) {
+    throw new Error('Expected header locators to expose bounding boxes')
+  }
+  expect(Math.abs(beforeBox.width - afterBox.width)).toBeLessThanOrEqual(HEADER_LAYOUT_TOLERANCE_PX)
+  expect(Math.abs(beforeBox.x - afterBox.x)).toBeLessThanOrEqual(HEADER_LAYOUT_TOLERANCE_PX)
+}
+
+async function readWorkspaceJson<TDocument>(
+  workspace: TempWorkspace,
+  relativePath: string,
+): Promise<{ readonly rawText: string; readonly parsed: TDocument }> {
+  const rawText = await readFile(workspace.resolvePath(relativePath), 'utf8')
+  return { rawText, parsed: JSON.parse(rawText) as TDocument }
 }
 
 async function assertPersistedLlmQuickSetup(
@@ -277,14 +307,6 @@ async function assertPersistedLlmQuickSetup(
     protocolId: OPENAI_CHAT_PROTOCOL_ID,
     enabled: true,
   })
-}
-
-async function readWorkspaceJson<TDocument>(
-  workspace: TempWorkspace,
-  relativePath: string,
-): Promise<{ readonly rawText: string; readonly parsed: TDocument }> {
-  const rawText = await readFile(workspace.resolvePath(relativePath), 'utf8')
-  return { rawText, parsed: JSON.parse(rawText) as TDocument }
 }
 
 async function startMockOpenAiServer(): Promise<MockOpenAiServer> {
@@ -389,8 +411,11 @@ test.describe('WebUI 3.0 Agent-First Onboarding & Per-Plugin Workbench E2E', () 
 
     await expect(page.getByTestId('splash-onboarding-page')).toBeVisible()
     await expect(page.getByTestId('llm-onboarding-banner')).toBeVisible()
+    await expect(page.getByTestId('llm-onboarding-banner')).toContainText('尚未配置大模型')
     await expect(page.getByTestId('llm-onboarding-banner')).not.toContainText('尚未连接模型')
-    await expect(page.getByRole('button', { name: '打开大模型插件配置' })).toBeVisible()
+    await expect(page.getByTestId(SPLASH_START_CONNECT_TEST_ID)).toBeVisible()
+    await expect(page.getByTestId('splash-skip-to-chat')).toBeVisible()
+    await expect(page.getByRole('button', { name: '打开大模型插件配置' })).toHaveCount(0)
 
     await assertVerticalCenterAligned(
       page.locator('main'),
@@ -398,19 +423,20 @@ test.describe('WebUI 3.0 Agent-First Onboarding & Per-Plugin Workbench E2E', () 
       SPLASH_CENTER_TOLERANCE_PX,
     )
 
-    await page.getByTestId('splash-start-connect').click()
+    await page.getByTestId(SPLASH_START_CONNECT_TEST_ID).click()
+    await expect(page.getByRole('button', { name: '打开大模型插件配置' })).toBeVisible()
     await expect(page.getByTestId('quick-setup-endpoint-preview')).toHaveCount(0)
-    const baseUrlInput = page.getByTestId('quick-setup-base-url')
+    const baseUrlInput = page.getByTestId(QUICK_SETUP_BASE_URL_TEST_ID)
     await baseUrlInput.focus()
     await expect(baseUrlInput).not.toHaveCSS('box-shadow', /3px/)
     await baseUrlInput.fill(mockOpenAi.baseUrl)
     await expect(page.getByTestId('quick-setup-endpoint-preview')).toContainText(
       `POST ${mockOpenAi.baseUrl}${OPENAI_CHAT_COMPLETIONS_SUFFIX}`,
     )
-    await page.getByTestId('quick-setup-api-key').fill(MOCK_OPENAI_API_KEY)
-    await page.getByTestId('quick-setup-submit-btn').click()
+    await page.getByTestId(QUICK_SETUP_API_KEY_TEST_ID).fill(MOCK_OPENAI_API_KEY)
+    await page.getByTestId(QUICK_SETUP_SUBMIT_TEST_ID).click()
 
-    await expect(page.getByTestId('agent-workspace-page')).toBeVisible()
+    await expect(page.getByTestId(AGENT_WORKSPACE_TEST_ID)).toBeVisible()
     await expect(page.getByTestId('agent-expand-sidebar-btn')).toBeVisible()
     await expect(page.getByRole('button', { name: '会话历史' })).toHaveCount(1)
     await assertVerticalCenterAligned(
@@ -453,17 +479,7 @@ test.describe('WebUI 3.0 Agent-First Onboarding & Per-Plugin Workbench E2E', () 
     const configHeaderBox = await runtimeHeader.boundingBox()
     await runtimeTabs.getByRole('tab', { name: '过滤器规则' }).click()
     await expect(page).toHaveURL(/tab=filters/)
-    const filtersHeaderBox = await runtimeHeader.boundingBox()
-    expect(configHeaderBox).not.toBeNull()
-    expect(filtersHeaderBox).not.toBeNull()
-    if (configHeaderBox && filtersHeaderBox) {
-      expect(Math.abs(configHeaderBox.width - filtersHeaderBox.width)).toBeLessThanOrEqual(
-        HEADER_LAYOUT_TOLERANCE_PX,
-      )
-      expect(Math.abs(configHeaderBox.x - filtersHeaderBox.x)).toBeLessThanOrEqual(
-        HEADER_LAYOUT_TOLERANCE_PX,
-      )
-    }
+    assertHeaderLayoutStable(configHeaderBox, await runtimeHeader.boundingBox())
     await page.getByTestId(`sidebar-plugin-${PLUGIN_RUNTIME}`).click()
     await expect(page).toHaveURL(buildPluginUrlPattern(PLUGIN_RUNTIME))
     await expect(runtimeTabs.getByRole('tab', { name: '基础配置' })).toHaveAttribute(
@@ -472,14 +488,14 @@ test.describe('WebUI 3.0 Agent-First Onboarding & Per-Plugin Workbench E2E', () 
     )
 
     await page.getByRole('button', { name: '插件中心', exact: true }).click()
-    await expect(page.getByTestId('plugins-hub-page')).toBeVisible()
+    await expect(page.getByTestId(PLUGINS_HUB_TEST_ID)).toBeVisible()
     await page
       .locator(`[data-plugin-card="${PLUGIN_WEBUI}"]`)
       .getByRole('button', { name: '配置' })
       .click()
     await expect(page).toHaveURL(buildPluginUrlPattern(PLUGIN_WEBUI))
     await expect(page.getByTestId(PLUGIN_DETAIL_PAGE_TEST_ID)).toBeVisible()
-    await expect(page.getByTestId('plugins-hub-page')).toHaveCount(0)
+    await expect(page.getByTestId(PLUGINS_HUB_TEST_ID)).toHaveCount(0)
 
     await page.getByTestId(`sidebar-plugin-${DEMO_SCOPE_PLUGIN}`).click()
     await expect(page).toHaveURL(buildPluginUrlPattern(DEMO_SCOPE_PLUGIN))
@@ -508,11 +524,11 @@ test.describe('WebUI 3.0 Agent-First Onboarding & Per-Plugin Workbench E2E', () 
     server = await startLiveV3Server(false)
     await signIn(page, server.baseUrl)
 
-    await page.getByTestId('splash-start-connect').click()
-    await page.getByTestId('quick-setup-base-url').fill(mockOpenAi.baseUrl)
-    await page.getByTestId('quick-setup-api-key').fill(MOCK_OPENAI_API_KEY)
-    await page.getByTestId('quick-setup-submit-btn').click()
-    await expect(page.getByTestId('agent-workspace-page')).toBeVisible()
+    await page.getByTestId(SPLASH_START_CONNECT_TEST_ID).click()
+    await page.getByTestId(QUICK_SETUP_BASE_URL_TEST_ID).fill(mockOpenAi.baseUrl)
+    await page.getByTestId(QUICK_SETUP_API_KEY_TEST_ID).fill(MOCK_OPENAI_API_KEY)
+    await page.getByTestId(QUICK_SETUP_SUBMIT_TEST_ID).click()
+    await expect(page.getByTestId(AGENT_WORKSPACE_TEST_ID)).toBeVisible()
 
     await page.getByTestId(SIDEBAR_TOGGLE_TEST_ID).click()
     const llmParent = page.getByTestId(`sidebar-plugin-${PLUGIN_LLM}`)

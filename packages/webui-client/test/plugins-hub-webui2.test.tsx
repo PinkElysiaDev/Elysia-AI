@@ -14,15 +14,17 @@ import type { JSX } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { App } from '../src/App.tsx'
 import { StudioPage } from '../src/components/StudioShell.tsx'
+import { PLUGIN_PACKAGE_LLM, PLUGIN_PACKAGE_RUNTIME } from '../src/lib/plugin-workbench-tabs.ts'
 import type { ControlPlaneRpcClient } from '../src/lib/rpc-client.ts'
 import { useStudioStore } from '../src/lib/store.ts'
-import { AgentWorkspacePage as ChatPage } from '../src/pages/AgentWorkspacePage.tsx'
+import { AgentWorkspacePage } from '../src/pages/AgentWorkspacePage.tsx'
 
 const PLUGIN_WEBUI = '@elysia-ai/plugin-webui'
-const PLUGIN_LLM = '@elysia-ai/plugin-llm'
-const PLUGIN_RUNTIME = '@elysia-ai/plugin-runtime'
+const WEBUI_ENTRY_ID = 'webui'
 const COMMUNITY_WEATHER_PLUGIN = 'elysia-ai-plugin-weather'
 const MOCK_NPM_REGISTRY = 'https://registry.npmmirror.com'
+const MODEL_DEEPSEEK_CHAT = 'deepseek/deepseek-chat'
+const MODEL_OPENAI_GPT41 = 'openai/gpt-4.1'
 const DEFAULT_WEBUI_PORT = 5140
 const UPDATED_WEBUI_PORT = 6140
 const FIXED_TIMESTAMP_MS = 1_700_000_000_000
@@ -70,7 +72,7 @@ const WEBUI_MANIFEST: ControlPlanePluginManifest = {
 
 const LLM_MANIFEST: ControlPlanePluginManifest = {
   manifestVersion: 1,
-  name: PLUGIN_LLM,
+  name: PLUGIN_PACKAGE_LLM,
   version: '0.1.0',
   kind: 'provider',
   category: 'llm',
@@ -100,6 +102,18 @@ const WEBUI_SCHEMA: ControlPlaneProjectedConfigSchema = {
   uiPresets: [],
 }
 
+const WEBUI_ENTRY = {
+  id: WEBUI_ENTRY_ID,
+  plugin: PLUGIN_WEBUI,
+  enabled: true,
+  required: true,
+  config: { port: DEFAULT_WEBUI_PORT, basePath: '/' },
+  status: 'active',
+  epoch: 1,
+  reloadCount: 0,
+  updatedAt: FIXED_TIMESTAMP_MS,
+} as const
+
 const CATALOG_ITEMS: readonly ControlPlaneInstalledPluginSummary[] = [
   {
     packageName: PLUGIN_WEBUI,
@@ -109,22 +123,10 @@ const CATALOG_ITEMS: readonly ControlPlaneInstalledPluginSummary[] = [
     isOfficial: true,
     isProtected: true,
     manifest: WEBUI_MANIFEST,
-    entries: [
-      {
-        id: 'webui',
-        plugin: PLUGIN_WEBUI,
-        enabled: true,
-        required: true,
-        config: { port: DEFAULT_WEBUI_PORT, basePath: '/' },
-        status: 'active',
-        epoch: 1,
-        reloadCount: 0,
-        updatedAt: FIXED_TIMESTAMP_MS,
-      },
-    ],
+    entries: [WEBUI_ENTRY],
   },
   {
-    packageName: PLUGIN_LLM,
+    packageName: PLUGIN_PACKAGE_LLM,
     version: '0.1.0',
     description: LLM_MANIFEST.description,
     isInstalled: true,
@@ -145,7 +147,7 @@ const DEFAULT_HUB_MANIFEST: RpcManifest = {
   navPages: [
     {
       id: 'filters',
-      pluginId: PLUGIN_RUNTIME,
+      pluginId: PLUGIN_PACKAGE_RUNTIME,
       title: '过滤器规则',
       icon: 'filter',
       order: 10,
@@ -179,8 +181,8 @@ const DEFAULT_HUB_RPC_RESPONSES: Readonly<Record<string, unknown>> = {
     isOfficial: true,
     isProtected: true,
     manifest: WEBUI_MANIFEST,
-    entries: CATALOG_ITEMS[0]?.entries ?? [],
-    selectedEntryId: 'webui',
+    entries: [WEBUI_ENTRY],
+    selectedEntryId: WEBUI_ENTRY_ID,
     projectedSchema: WEBUI_SCHEMA,
   },
   'plugins/marketSearch': {
@@ -237,7 +239,7 @@ function resolveHubRpcCall<TKey extends BuiltinRpcKey>(
       level: 'L2',
       restartRequired: true,
       changedPointers: ['/entries/0/config/port'],
-      affectedEntryIds: ['webui'],
+      affectedEntryIds: [WEBUI_ENTRY_ID],
       redactedPatch: [],
       reconciledAt: FIXED_TIMESTAMP_MS,
     } as BuiltinRpcContractMap[TKey]['output']
@@ -307,17 +309,22 @@ describe('WebUI 2.0 Plugins Hub, Self-Configuring WebUI, Market, Dynamic Nav, an
     render(<App rpcClient={rpcClient} shouldAutoConnectWs={false} />)
 
     const onboarding = await screen.findByTestId('llm-onboarding-banner')
+    expect(onboarding.textContent).toContain('尚未配置大模型，请选择开始方式')
     expect(onboarding.textContent).not.toContain('尚未连接模型')
     expect(screen.getByTestId('splash-onboarding-page')).toBeTruthy()
+    expect(screen.getByTestId('splash-start-connect').textContent).toContain('快速配置模型')
+    expect(screen.getByTestId('splash-skip-to-chat').textContent).toContain('跳过配置')
+    expect(screen.queryByRole('button', { name: '打开大模型插件配置' })).toBeNull()
 
     await waitFor(() => {
       expect(screen.getByRole('button', { name: '过滤器规则' })).toBeTruthy()
       expect(screen.queryByRole('button', { name: '记忆浏览器' })).toBeNull()
     })
 
-    fireEvent.click(screen.getByRole('button', { name: '打开大模型插件配置' }))
+    fireEvent.click(screen.getByTestId('splash-start-connect'))
+    fireEvent.click(await screen.findByTestId('splash-open-llm-plugin-btn'))
     await screen.findByTestId('plugin-detail-page')
-    expect(window.location.pathname).toBe(`/plugin/${encodeURIComponent(PLUGIN_LLM)}`)
+    expect(window.location.pathname).toBe(`/plugin/${encodeURIComponent(PLUGIN_PACKAGE_LLM)}`)
     expect(window.location.search).toBe('?tab=sources')
 
     fireEvent.click(screen.getByRole('button', { name: '插件中心' }))
@@ -339,12 +346,12 @@ describe('WebUI 2.0 Plugins Hub, Self-Configuring WebUI, Market, Dynamic Nav, an
     fireEvent.change(portInput, { target: { value: String(UPDATED_WEBUI_PORT) } })
     fireEvent.click(screen.getByRole('button', { name: '预览影响' }))
     await screen.findByTestId('plugin-config-impact-banner')
-    expect(updateCalls[0]).toMatchObject({ entryId: 'webui', dryRun: true })
+    expect(updateCalls[0]).toMatchObject({ entryId: WEBUI_ENTRY_ID, dryRun: true })
 
     fireEvent.click(screen.getByRole('button', { name: '保存并应用' }))
     await waitFor(() => expect(updateCalls).toHaveLength(2))
     expect(updateCalls[1]).toMatchObject({
-      entryId: 'webui',
+      entryId: WEBUI_ENTRY_ID,
       dryRun: false,
       patch: { config: { port: UPDATED_WEBUI_PORT, basePath: '/' } },
     })
@@ -389,20 +396,20 @@ describe('WebUI 2.0 Plugins Hub, Self-Configuring WebUI, Market, Dynamic Nav, an
     })
   })
 
-  it('lets operator choose a live LLM model in ChatPage and shows active tools & skills counts', async () => {
+  it('lets operator choose a live LLM model in AgentWorkspacePage and shows active tools & skills counts', async () => {
     const submittedPayloads: BuiltinRpcContractMap['agent/submitMessage']['input'][] = []
     const rpcClient = createHubRpcClient({
       llmModels: {
-        defaultModel: 'deepseek/deepseek-chat',
+        defaultModel: MODEL_DEEPSEEK_CHAT,
         items: [
           {
-            id: 'deepseek/deepseek-chat',
+            id: MODEL_DEEPSEEK_CHAT,
             providerId: 'deepseek',
             modelName: 'deepseek-chat',
             displayName: 'DeepSeek V3',
           },
           {
-            id: 'openai/gpt-4.1',
+            id: MODEL_OPENAI_GPT41,
             providerId: 'openai',
             modelName: 'gpt-4.1',
             displayName: 'GPT-4.1',
@@ -412,10 +419,10 @@ describe('WebUI 2.0 Plugins Hub, Self-Configuring WebUI, Market, Dynamic Nav, an
       onSubmitMessage: (request) => submittedPayloads.push(request),
     })
 
-    renderWithQueryClient(<ChatPage rpcClient={rpcClient} />)
+    renderWithQueryClient(<AgentWorkspacePage rpcClient={rpcClient} />)
 
     const modelSelect = (await screen.findByLabelText('选择对话模型')) as HTMLSelectElement
-    fireEvent.change(modelSelect, { target: { value: 'openai/gpt-4.1' } })
+    fireEvent.change(modelSelect, { target: { value: MODEL_OPENAI_GPT41 } })
 
     const capabilitiesButton = await screen.findByRole('button', { name: /工具 1.*技能 1/ })
     fireEvent.click(capabilitiesButton)
@@ -428,7 +435,7 @@ describe('WebUI 2.0 Plugins Hub, Self-Configuring WebUI, Market, Dynamic Nav, an
     await waitFor(() => expect(submittedPayloads).toHaveLength(1))
     expect(submittedPayloads[0]).toEqual({
       text: '你好 Elysia',
-      modelId: 'openai/gpt-4.1',
+      modelId: MODEL_OPENAI_GPT41,
     })
   })
 })
