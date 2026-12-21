@@ -22,6 +22,8 @@ import { useStudioStore } from '../../lib/store.ts'
 
 const DEFAULT_NEW_LEVEL_RANK_STEP = 10
 const MIN_LEVEL_RANK = 0
+const RANK_INPUT_STEP = 1
+const INITIAL_ROW_SEED = 1
 const DEFAULT_LEVELS_SAVE_SUMMARY = 'WebUI Studio 更新权限等级表'
 const LEVEL_GRID_COLUMNS_CLASS = 'grid grid-cols-1 md:grid-cols-[1fr_1fr_110px_140px_auto] gap-2'
 
@@ -96,7 +98,7 @@ function buildNextLevelRow(rows: readonly DraftLevelRow[], keySeed: number): Dra
   const maxRank = rows.reduce((highest, row) => {
     const parsed = Number(row.rankText)
     return Number.isFinite(parsed) ? Math.max(highest, parsed) : highest
-  }, 0)
+  }, MIN_LEVEL_RANK)
   const nextRank = maxRank + DEFAULT_NEW_LEVEL_RANK_STEP
   return {
     rowKey: `lvl-new-${String(keySeed)}`,
@@ -135,7 +137,7 @@ function LevelRowEditor(props: {
       <input
         type="number"
         min={MIN_LEVEL_RANK}
-        step={1}
+        step={RANK_INPUT_STEP}
         aria-label="权限等级 Rank"
         disabled={props.isReadOnly}
         value={row.rankText}
@@ -176,7 +178,7 @@ function LevelRowEditor(props: {
 function useSparseLevelsController(rpcClient: ControlPlaneRpcClient) {
   const queryClient = useQueryClient()
   const toast = useStudioToast()
-  const seedRef = useRef(1)
+  const seedRef = useRef(INITIAL_ROW_SEED)
   const [rows, setRows] = useState<readonly DraftLevelRow[]>([])
   const [isDirty, setIsDirty] = useState(false)
   const [errorMessage, setErrorMessage] = useState<string | null>(null)
@@ -232,7 +234,9 @@ function useSparseLevelsController(rpcClient: ControlPlaneRpcClient) {
     },
   })
 
-  const mutateRows = (updater: (prev: readonly DraftLevelRow[]) => readonly DraftLevelRow[]) => {
+  const mutateRows = (
+    updater: (prev: readonly DraftLevelRow[]) => readonly DraftLevelRow[],
+  ): void => {
     setIsDirty(true)
     setErrorMessage(null)
     setRows(updater)
@@ -274,7 +278,6 @@ export function SparseLevelsSection(props: {
     <StudioSectionCard
       testId="permissions-levels-section"
       title={<span className="studio-display-title text-[15px]">权限等级定义</span>}
-      subtitle="配置用户可被授予的基础权限阶梯，权重越大权限越高。"
       actions={
         !props.isReadOnly ? (
           <>

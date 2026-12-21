@@ -13,6 +13,8 @@ import {
   type LevelFilterValue,
 } from './console-stream-utils.ts'
 
+const CHECKBOX_LABEL_CLASS = 'text-xs font-normal text-[var(--studio-ink-secondary)]'
+
 /** Props accepted by {@link ConsoleToolbar}. */
 export interface ConsoleToolbarProps {
   readonly searchKeyword: string
@@ -45,13 +47,13 @@ export function ConsoleToolbar(props: ConsoleToolbarProps): JSX.Element {
   const isScreenCleared = props.clearedAtSeq > EMPTY_LOG_SEQ
 
   return (
-    <div className="px-4 py-2.5 flex flex-col gap-2 bg-[var(--studio-surface)] studio-hairline-b shrink-0">
-      <div className="flex flex-wrap items-center gap-2">
+    <div className="px-4 py-2 flex flex-wrap items-center justify-between gap-2 bg-transparent studio-hairline-b shrink-0">
+      <div className="flex flex-wrap items-center gap-2 flex-1 min-w-0">
         <StudioSelect
           size="sm"
           aria-label="日志级别过滤"
           value={props.levelFilter}
-          wrapperClassName="w-36 shrink-0"
+          wrapperClassName="w-32 shrink-0"
           onChange={(event) => props.onChangeLevel(event.target.value as LevelFilterValue)}
         >
           {CONSOLE_LEVEL_FILTER_OPTIONS.map((option) => (
@@ -64,7 +66,7 @@ export function ConsoleToolbar(props: ConsoleToolbarProps): JSX.Element {
           size="sm"
           aria-label="模块筛选"
           value={props.scopeFilter}
-          wrapperClassName="w-40 shrink-0"
+          wrapperClassName="w-36 shrink-0"
           onChange={(event) => props.onChangeScope(event.target.value)}
         >
           <option value={CONSOLE_ALL_FILTER_VALUE}>全部模块</option>
@@ -81,40 +83,32 @@ export function ConsoleToolbar(props: ConsoleToolbarProps): JSX.Element {
           value={props.searchKeyword}
           onChange={(event) => props.onChangeKeyword(event.target.value)}
           placeholder="搜索日志内容、模块或 traceId…"
-          wrapperClassName="flex-1 min-w-[200px]"
+          wrapperClassName="flex-1 min-w-[180px] max-w-sm"
           className="h-8 text-xs"
         />
-        <div className="flex items-center gap-3 px-1 shrink-0">
-          <StudioCheckbox
-            isChecked={props.isWordWrap}
-            onCheckedChange={props.onToggleWordWrap}
-            label={
-              <span className="text-xs font-normal text-[var(--studio-ink-secondary)]">
-                自动换行
-              </span>
-            }
-          />
-          <StudioCheckbox
-            isChecked={props.isAutoFollow}
-            onCheckedChange={props.onToggleAutoFollow}
-            label={
-              <span className="text-xs font-normal text-[var(--studio-ink-secondary)]">
-                自动追尾
-              </span>
-            }
-          />
-        </div>
-      </div>
-
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="flex items-center gap-2 text-[11px] studio-mono text-[var(--studio-ink-muted)]">
+        <div className="flex items-center gap-1.5 px-1 text-[11px] studio-mono text-[var(--studio-ink-muted)] shrink-0">
           <Terminal className="w-3.5 h-3.5 text-[var(--studio-selenite)]" />
           <span>{props.totalCount} 条</span>
           {isScreenCleared && (
             <span className="px-1.5 py-0.5 rounded-[var(--studio-radius-xs)] border border-[var(--studio-hairline)] bg-[var(--studio-surface-subtle)] text-[var(--studio-ink-secondary)]">
-              已清屏 · 仅显示 #{props.clearedAtSeq} 之后的新日志
+              已清屏 · #{props.clearedAtSeq} 后
             </span>
           )}
+        </div>
+      </div>
+
+      <div className="flex flex-wrap items-center gap-2 shrink-0">
+        <div className="flex items-center gap-2.5 pr-1">
+          <StudioCheckbox
+            isChecked={props.isWordWrap}
+            onCheckedChange={props.onToggleWordWrap}
+            label={<span className={CHECKBOX_LABEL_CLASS}>自动换行</span>}
+          />
+          <StudioCheckbox
+            isChecked={props.isAutoFollow}
+            onCheckedChange={props.onToggleAutoFollow}
+            label={<span className={CHECKBOX_LABEL_CLASS}>自动追尾</span>}
+          />
         </div>
         <div className="flex flex-wrap items-center gap-1.5">
           <StudioButton variant="secondary" size="xs" icon={Copy} onClick={props.onCopyAll}>

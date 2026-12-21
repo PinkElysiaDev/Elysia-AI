@@ -17,6 +17,7 @@ import {
   RefreshCw,
   Trash2,
 } from 'lucide-react'
+import { motion } from 'motion/react'
 import { type JSX, useId, useState } from 'react'
 import { ConfirmDialog } from '../components/ConfirmDialog.tsx'
 import {
@@ -31,6 +32,7 @@ import {
   useStudioToast,
 } from '../components/ui/index.ts'
 import { buildLabeledOptions, STUDIO_TONE_CLASSES } from '../lib/display-labels.ts'
+import { TAB_PANE_VARIANTS } from '../lib/motion.ts'
 import {
   type ControlPlaneRpcClient,
   isServiceUnavailableError,
@@ -38,7 +40,9 @@ import {
 } from '../lib/rpc-client.ts'
 
 const MEMORY_PAGE_SIZE = 20
+const INITIAL_PAGE_INDEX = 0
 const GLOBAL_NAMESPACE_ID = '*'
+const MEMORY_NAMESPACE_TABS_LAYOUT_ID = 'memory-namespace-tabs'
 const DEFAULT_CONFIDENCE = 0.8
 const MIN_CONFIDENCE = 0
 const MAX_CONFIDENCE = 1
@@ -152,8 +156,11 @@ function formatRelativeTime(timestampMs: number): string {
   return `${String(Math.floor(elapsedMs / MS_PER_DAY))} 天前`
 }
 
+function clampConfidence(confidence: number): number {
+  return Math.min(MAX_CONFIDENCE, Math.max(MIN_CONFIDENCE, confidence))
+}
+
 function buildUpdateMemoryPayload(draft: MemoryDraftFormState): AgentUpdateMemoryInput {
-  const clampedConfidence = Math.min(MAX_CONFIDENCE, Math.max(MIN_CONFIDENCE, draft.confidence))
   return {
     ...(draft.id !== undefined ? { id: draft.id } : {}),
     namespaceType: draft.namespaceType,
@@ -162,7 +169,7 @@ function buildUpdateMemoryPayload(draft: MemoryDraftFormState): AgentUpdateMemor
     title: draft.title.trim(),
     content: draft.content.trim(),
     visibility: draft.visibility,
-    confidence: clampedConfidence,
+    confidence: clampConfidence(draft.confidence),
   }
 }
 
@@ -187,7 +194,7 @@ function MemoryFilterToolbar(props: {
           items={NAMESPACE_TAB_ITEMS}
           activeId={props.scopeFilter}
           onSelect={(id) => props.onScopeChange(id as ScopeFilterOption)}
-          layoutGroupId="memory-namespace-tabs"
+          layoutGroupId={MEMORY_NAMESPACE_TABS_LAYOUT_ID}
           ariaLabel="记忆归属维度切换"
         />
         <div className="flex items-center gap-2">
@@ -463,9 +470,7 @@ function ConfidenceMeter(props: {
   readonly confidence: number
   readonly tooltip: string
 }): JSX.Element {
-  const percent = Math.round(
-    Math.min(MAX_CONFIDENCE, Math.max(MIN_CONFIDENCE, props.confidence)) * PERCENT_MULTIPLIER,
-  )
+  const percent = Math.round(clampConfidence(props.confidence) * PERCENT_MULTIPLIER)
   return (
     <span className="inline-flex items-center gap-1.5" title={props.tooltip}>
       <span
@@ -619,7 +624,7 @@ export function MemoryPage(props: MemoryPageProps): JSX.Element {
   const [namespaceIdFilter, setNamespaceIdFilter] = useState('')
   const [categoryFilter, setCategoryFilter] = useState<CategoryFilterOption>('all')
   const [shouldIncludePrivate, setShouldIncludePrivate] = useState(true)
-  const [pageIndex, setPageIndex] = useState(0)
+  const [pageIndex, setPageIndex] = useState(INITIAL_PAGE_INDEX)
   const [editingDraft, setEditingDraft] = useState<MemoryDraftFormState | null>(null)
   const [pendingDeleteItem, setPendingDeleteItem] = useState<ControlPlaneAgentMemoryItem | null>(
     null,
@@ -658,7 +663,7 @@ export function MemoryPage(props: MemoryPageProps): JSX.Element {
     <TValue,>(setter: (value: TValue) => void) =>
     (nextValue: TValue): void => {
       setter(nextValue)
-      setPageIndex(0)
+      setPageIndex(INITIAL_PAGE_INDEX)
     }
 
   const items = memoriesQuery.data?.items ?? []
@@ -673,7 +678,7 @@ export function MemoryPage(props: MemoryPageProps): JSX.Element {
           <div className="flex items-center gap-2">
             {isReadOnly && <StudioBadge tone="neutral">只读模式</StudioBadge>}
             <span className="text-xs studio-mono text-[var(--studio-ink-muted)]">
-              第 {pageIndex + 1} 页 · {items.length} 条
+              {items.length} 条
             </span>
           </div>
         }
@@ -716,12 +721,19 @@ export function MemoryPage(props: MemoryPageProps): JSX.Element {
       )}
 
       {!isAgentOffline && (
-        <MemoryCardList
-          items={items}
-          isReadOnly={isReadOnly}
-          onEdit={(item) => setEditingDraft(createInitialDraft(scopeFilter, item))}
-          onRequestDelete={setPendingDeleteItem}
-        />
+        <motion.div
+          key={scopeFilter}
+          variants={TAB_PANE_VARIANTS}
+          initial="hidden"
+          animate="visible"
+        >
+          <MemoryCardList
+            items={items}
+            isReadOnly={isReadOnly}
+            onEdit={(item) => setEditingDraft(createInitialDraft(scopeFilter, item))}
+            onRequestDelete={setPendingDeleteItem}
+          />
+        </motion.div>
       )}
 
       <MemoryPaginationBar
@@ -729,7 +741,7 @@ export function MemoryPage(props: MemoryPageProps): JSX.Element {
         hasNextPage={hasNextPage}
         isDisabledNext={isAgentOffline}
         isFetching={memoriesQuery.isFetching}
-        onPrevPage={() => setPageIndex((prev) => Math.max(0, prev - 1))}
+        onPrevPage={() => setPageIndex((prev) => Math.max(INITIAL_PAGE_INDEX, prev - 1))}
         onNextPage={() => setPageIndex((prev) => prev + 1)}
       />
 

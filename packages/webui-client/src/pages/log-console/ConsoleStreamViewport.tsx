@@ -22,8 +22,15 @@ const INITIAL_SCROLL_TOP_PX = 0
 const ZERO_UNREAD_COUNT = 0
 const SCROLL_BEHAVIOR_AUTO = 'auto'
 const SCROLL_BEHAVIOR_SMOOTH = 'smooth'
+const WORD_WRAP_CLASS = 'whitespace-pre-wrap break-words'
+const NO_WRAP_CLASS = 'whitespace-pre'
+const HOVER_ACTION_BUTTON_CLASS = 'h-5 w-5'
 
 type ScrollBehaviorMode = typeof SCROLL_BEHAVIOR_AUTO | typeof SCROLL_BEHAVIOR_SMOOTH
+
+function resolveLineWidthStyle(isWordWrap: boolean): '100%' | 'max-content' {
+  return isWordWrap ? '100%' : 'max-content'
+}
 
 interface ConsoleLogLineProps {
   readonly entry: ControlPlaneLogEntry
@@ -40,7 +47,7 @@ function ConsoleLogLine(props: ConsoleLogLineProps): JSX.Element {
   const levelMeta = CONSOLE_LEVEL_META[entry.level]
   const scopeLabel = resolveLogScope(entry)
   const payloadLines = useMemo(() => formatInlineLogPayload(entry), [entry])
-  const wrapClass = isWordWrap ? 'whitespace-pre-wrap break-words' : 'whitespace-pre'
+  const wrapClass = isWordWrap ? WORD_WRAP_CLASS : NO_WRAP_CLASS
 
   return (
     <div
@@ -51,7 +58,7 @@ function ConsoleLogLine(props: ConsoleLogLineProps): JSX.Element {
         position: 'absolute',
         top: 0,
         left: 0,
-        width: isWordWrap ? '100%' : 'max-content',
+        width: resolveLineWidthStyle(isWordWrap),
         minWidth: '100%',
         transform: `translateY(${String(props.startOffsetPx)}px)`,
       }}
@@ -95,7 +102,7 @@ function ConsoleLogLine(props: ConsoleLogLineProps): JSX.Element {
             icon={Eye}
             aria-label={`查看日志详情 ${String(entry.seq)}`}
             title="查看此条日志详情"
-            className="h-5 w-5"
+            className={HOVER_ACTION_BUTTON_CLASS}
             onClick={props.onInspect}
           />
         )}
@@ -106,7 +113,7 @@ function ConsoleLogLine(props: ConsoleLogLineProps): JSX.Element {
           icon={Copy}
           aria-label={`复制日志 ${String(entry.seq)}`}
           title="复制此条日志"
-          className="h-5 w-5"
+          className={HOVER_ACTION_BUTTON_CLASS}
           onClick={props.onCopy}
         />
       </div>
@@ -213,14 +220,14 @@ export function ConsoleStreamViewport(props: ConsoleStreamViewportProps): JSX.El
   }
 
   return (
-    <div className="relative flex-1 min-h-0 p-3 flex flex-col">
+    <div className="relative flex-1 min-h-0 flex flex-col">
       <div
         ref={scrollContainerRef}
         role="log"
         aria-live={props.isAutoFollow ? 'polite' : 'off'}
         aria-label="控制台日志流"
         onScroll={handleScroll}
-        className={`studio-console bg-[var(--studio-chrome)] flex-1 min-h-0 overflow-y-auto select-text py-2 ${
+        className={`studio-console !border-0 !rounded-none bg-[var(--studio-chrome)] flex-1 min-h-0 overflow-y-auto select-text py-2 ${
           props.isWordWrap ? 'overflow-x-hidden' : 'overflow-x-auto'
         }`}
       >
@@ -233,7 +240,7 @@ export function ConsoleStreamViewport(props: ConsoleStreamViewportProps): JSX.El
             style={{
               height: `${String(virtualizer.getTotalSize())}px`,
               position: 'relative',
-              width: props.isWordWrap ? '100%' : 'max-content',
+              width: resolveLineWidthStyle(props.isWordWrap),
               minWidth: '100%',
             }}
           >

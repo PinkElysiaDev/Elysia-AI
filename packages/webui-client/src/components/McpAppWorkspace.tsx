@@ -3,7 +3,7 @@ import type {
   RpcManifest,
   WebuiSlotRegistration,
 } from '@elysia-ai/webui/contracts'
-import { AlertTriangle, Blocks, ExternalLink, RefreshCw, X } from 'lucide-react'
+import { AlertTriangle, ExternalLink, RefreshCw, X } from 'lucide-react'
 import { type JSX, useEffect, useMemo, useState } from 'react'
 import { extractErrorMessage, STUDIO_TONE_CLASSES } from '../lib/display-labels.ts'
 import { type ControlPlaneRpcClient, resolveRuntimeBasePath } from '../lib/rpc-client.ts'
@@ -29,6 +29,7 @@ export const STUDIO_EXTENSIONS_SLOT = 'studio.extensions' as const
 const ROOT_SLOT_CONTEXT = { scope: SlotScope.ROOT } as const
 const DEFAULT_SLOT_SORT_ORDER = Number.MAX_SAFE_INTEGER
 const MCP_APP_SLOT_KIND = 'mcp-app'
+const MCP_WORKSPACE_TABS_LAYOUT_ID = 'mcp-app-workspace-tabs'
 const UNKNOWN_ERROR_TEXT = '未知错误'
 
 /** Props accepted by {@link McpAppWorkspace}. */
@@ -70,12 +71,8 @@ interface McpAppSlotPayload {
   readonly onSecurityViolation: (violation: McpAppSecurityViolation) => void
 }
 
-function buildAppKey(pluginId: string, appId: string): string {
-  return `${pluginId}:${appId}`
-}
-
-function buildSlotKey(pluginId: string, slotId: string): string {
-  return `${pluginId}:${slotId}`
+function buildScopedEntityKey(pluginId: string, entityId: string): string {
+  return `${pluginId}:${entityId}`
 }
 
 function findMatchingMcpSlot(
@@ -98,10 +95,10 @@ function resolveWorkspaceModel(manifest: RpcManifest | undefined): {
   const entries: McpAppWorkspaceEntry[] = manifest.mcpApps.map((app) => {
     const matchedSlot = findMatchingMcpSlot(app, mcpSlots)
     if (matchedSlot) {
-      matchedSlotKeys.add(buildSlotKey(matchedSlot.pluginId, matchedSlot.slotId))
+      matchedSlotKeys.add(buildScopedEntityKey(matchedSlot.pluginId, matchedSlot.slotId))
     }
     return {
-      key: buildAppKey(app.pluginId, app.appId),
+      key: buildScopedEntityKey(app.pluginId, app.appId),
       title: matchedSlot?.title || app.title,
       slotId: matchedSlot?.slotId ?? app.appId,
       targetSlot: matchedSlot?.targetSlot ?? MCP_APP_WORKSPACE_SLOT,
@@ -116,7 +113,7 @@ function resolveWorkspaceModel(manifest: RpcManifest | undefined): {
   })
 
   const orphanSlots = mcpSlots.filter(
-    (slot) => !matchedSlotKeys.has(buildSlotKey(slot.pluginId, slot.slotId)),
+    (slot) => !matchedSlotKeys.has(buildScopedEntityKey(slot.pluginId, slot.slotId)),
   )
   return { entries, orphanSlots, allSlots: manifest.slots }
 }
@@ -132,7 +129,7 @@ function McpAppSlotSessionHost(props: SlotRenderProps<McpAppSlotPayload>): JSX.E
       title={entry.title}
       themeMode={theme}
       basePath={basePath}
-      shouldShowMetaStrip
+      shouldShowMetaStrip={false}
       onToast={onToast}
       onOpenRoute={onOpenRoute}
       onSecurityViolation={onSecurityViolation}
@@ -220,32 +217,11 @@ function RegisteredSlotsOverview(props: {
               </span>
             </div>
             <span className="px-1.5 py-0.5 rounded-[var(--studio-radius-xs)] border border-[var(--studio-hairline)] text-[11px] text-[var(--studio-ink-secondary)]">
-              {slot.kind === 'mcp-app' ? '独立扩展页' : '面板组件'}
+              {slot.kind === MCP_APP_SLOT_KIND ? '独立扩展页' : '面板组件'}
             </span>
           </div>
         ))}
       </div>
-    </section>
-  )
-}
-
-function WorkspaceHeaderSection(props: { readonly onRefreshManifest?: () => void }): JSX.Element {
-  return (
-    <section className="px-6 py-4 flex flex-wrap items-center justify-between gap-3 bg-[var(--studio-surface)]">
-      <h2 className="studio-title text-sm flex items-center gap-1.5">
-        <Blocks className="w-4 h-4 text-[var(--studio-accent)]" />
-        扩展工作区
-      </h2>
-      {props.onRefreshManifest && (
-        <StudioButton
-          variant="secondary"
-          size="xs"
-          icon={RefreshCw}
-          onClick={props.onRefreshManifest}
-        >
-          刷新
-        </StudioButton>
-      )}
     </section>
   )
 }
@@ -257,15 +233,28 @@ function ActiveMcpAppStage(props: {
   readonly violation: McpAppSecurityViolation | null
   readonly slotPayload: McpAppSlotPayload | null
   readonly registry: SlotCoreRegistry
+  readonly onRefreshManifest?: () => void
   readonly onSelectKey: (key: string) => void
   readonly onDismissViolation: () => void
 }): JSX.Element {
   if (props.entries.length === 0) {
     return (
-      <div className="px-6 py-10 text-center text-xs text-[var(--studio-ink-muted)]">
-        {props.isLoadingManifest
-          ? '正在加载扩展列表…'
-          : '暂无可用的插件扩展界面。安装提供扩展界面的插件后，将在此展示。'}
+      <div className="px-6 py-10 space-y-3 text-center text-xs text-[var(--studio-ink-muted)]">
+        <p>
+          {props.isLoadingManifest
+            ? '正在加载扩展列表…'
+            : '暂无可用的插件扩展界面。安装提供扩展界面的插件后，将在此展示。'}
+        </p>
+        {props.onRefreshManifest && (
+          <StudioButton
+            variant="secondary"
+            size="xs"
+            icon={RefreshCw}
+            onClick={props.onRefreshManifest}
+          >
+            刷新
+          </StudioButton>
+        )}
       </div>
     )
   }
@@ -277,14 +266,26 @@ function ActiveMcpAppStage(props: {
 
   return (
     <div className="flex-1 flex flex-col">
-      <div className="px-6 pt-2 bg-[var(--studio-surface)]">
+      <div className="px-6 flex flex-wrap items-center justify-between gap-2 studio-hairline-b bg-transparent">
         <StudioTabStrip
           items={tabItems}
           activeId={props.activeEntry?.key ?? ''}
           onSelect={props.onSelectKey}
-          layoutGroupId="mcp-app-workspace-tabs"
+          layoutGroupId={MCP_WORKSPACE_TABS_LAYOUT_ID}
           ariaLabel="已注册扩展标签页"
+          className="!border-b-0 flex-1 min-w-0"
         />
+        {props.onRefreshManifest && (
+          <StudioButton
+            variant="ghost"
+            size="xs"
+            icon={RefreshCw}
+            onClick={props.onRefreshManifest}
+            className="shrink-0"
+          >
+            刷新
+          </StudioButton>
+        )}
       </div>
       <div className="p-6 space-y-3 flex-1">
         <SecurityViolationAlert
@@ -346,12 +347,11 @@ export function McpAppWorkspace(props: McpAppWorkspaceProps): JSX.Element {
     : null
 
   return (
-    <div className="min-h-full flex flex-col divide-y divide-[var(--studio-hairline)]">
-      <WorkspaceHeaderSection onRefreshManifest={props.onRefreshManifest} />
+    <div className="min-h-full flex flex-col">
       {props.manifestError !== undefined && props.manifestError !== null && (
         <div
           role="alert"
-          className="px-6 py-3 bg-[var(--studio-danger-soft)] text-[var(--studio-danger)] text-xs"
+          className="px-6 py-3 bg-[var(--studio-danger-soft)] text-[var(--studio-danger)] text-xs studio-hairline-b"
         >
           加载扩展列表失败：{extractErrorMessage(props.manifestError, UNKNOWN_ERROR_TEXT)}
         </div>
@@ -363,11 +363,12 @@ export function McpAppWorkspace(props: McpAppWorkspaceProps): JSX.Element {
         violation={violation}
         slotPayload={slotPayload}
         registry={registry}
+        onRefreshManifest={props.onRefreshManifest}
         onSelectKey={setSelectedKey}
         onDismissViolation={() => setViolation(null)}
       />
       <RegisteredSlotsOverview slots={allSlots} orphanSlots={orphanSlots} />
-      <section className="px-6 py-4">
+      <section className="px-6 py-4 studio-hairline-t">
         <SlotHost
           targetSlot={STUDIO_EXTENSIONS_SLOT}
           kind={SlotKind.LIST}

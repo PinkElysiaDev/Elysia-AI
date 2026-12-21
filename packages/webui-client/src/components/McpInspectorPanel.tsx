@@ -47,6 +47,7 @@ const RPC_INSPECT_SERVERS = 'mcp/inspectServers'
 const RPC_SET_SERVER_ENABLED = 'mcp/setServerEnabled'
 const RPC_RELOAD_SERVER = 'mcp/reloadServer'
 const TOOL_BADGE_CLASS = 'px-1.5 py-0.5 rounded-[var(--studio-radius-xs)] border'
+const EMPTY_PLACEHOLDER_CLASS = 'p-8 text-center text-xs text-[var(--studio-ink-muted)]'
 
 interface ServerStatusMeta {
   readonly label: string
@@ -489,11 +490,8 @@ function McpServerToolsInspector(props: {
 
   if (!server) {
     return (
-      <section
-        data-testid="mcp-server-tools-inspector"
-        className="p-8 text-center text-xs text-[var(--studio-ink-muted)]"
-      >
-        请在左侧选择一个 MCP 服务以查看其工具列表。
+      <section data-testid="mcp-server-tools-inspector" className={EMPTY_PLACEHOLDER_CLASS}>
+        选择左侧服务查看工具
       </section>
     )
   }
@@ -526,7 +524,7 @@ function McpServerToolsInspector(props: {
       </div>
 
       {filteredTools.length === 0 ? (
-        <div className="p-8 text-center text-xs text-[var(--studio-ink-muted)]">
+        <div className={EMPTY_PLACEHOLDER_CLASS}>
           {resolveEmptyToolsMessage(server, searchQuery)}
         </div>
       ) : (
@@ -546,12 +544,7 @@ function EmptyServersState(props: { readonly onSwitchToConfigTab?: () => void })
       <div className="mx-auto w-10 h-10 rounded-full border border-[var(--studio-hairline)] bg-[var(--studio-canvas)] flex items-center justify-center text-[var(--studio-ink-muted)]">
         <Server className="w-5 h-5" />
       </div>
-      <div className="space-y-1">
-        <h3 className="studio-title text-sm">尚未配置 MCP 服务</h3>
-        <p className="text-xs text-[var(--studio-ink-muted)] max-w-md mx-auto leading-relaxed">
-          支持接入本地进程或远程 HTTP MCP 服务，连接成功后可在此查看各工具的说明与参数。
-        </p>
-      </div>
+      <h3 className="studio-title text-sm">尚未配置 MCP 服务</h3>
       {props.onSwitchToConfigTab && (
         <StudioButton
           variant="primary"
@@ -618,11 +611,7 @@ function McpInspectorBody(props: {
   }
 
   if (props.isLoading) {
-    return (
-      <div className="p-8 text-center text-xs text-[var(--studio-ink-muted)]">
-        正在读取 MCP 服务与工具列表…
-      </div>
-    )
+    return <div className={EMPTY_PLACEHOLDER_CLASS}>正在读取 MCP 服务与工具列表…</div>
   }
 
   if (props.servers.length === 0) {
@@ -633,7 +622,7 @@ function McpInspectorBody(props: {
     <div className="grid grid-cols-1 lg:grid-cols-[340px_1fr] flex-1 min-h-0">
       <aside
         aria-label="已配置 MCP 服务列表"
-        className="divide-y divide-[var(--studio-hairline)] lg:studio-hairline-r bg-[var(--studio-surface)] overflow-y-auto"
+        className="divide-y divide-[var(--studio-hairline)] lg:studio-hairline-r bg-[var(--studio-surface)]"
       >
         {props.servers.map((server) => (
           <McpServerCard
@@ -660,6 +649,14 @@ function useMcpInspectorMutations(
   const queryClient = useQueryClient()
   const toast = useStudioToast()
 
+  const invalidateMcpQueries = (shouldIncludeCatalog: boolean): void => {
+    void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.mcpInspectedServers })
+    void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.agentTools })
+    if (shouldIncludeCatalog) {
+      void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.pluginsCatalog })
+    }
+  }
+
   const toggleMutation = useMutation({
     mutationFn: async (payload: { readonly serverId: string; readonly enabled: boolean }) =>
       invokeClientRawRpc(requireRpcClient(rpcClient), RPC_SET_SERVER_ENABLED, payload),
@@ -669,9 +666,7 @@ function useMcpInspectorMutations(
         tone: 'success',
         message: `MCP 服务「${payload.serverId}」已${payload.enabled ? '启用' : '停用'}`,
       })
-      void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.mcpInspectedServers })
-      void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.agentTools })
-      void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.pluginsCatalog })
+      invalidateMcpQueries(true)
     },
     onError: (error) => {
       onError({ message: extractErrorMessage(error, '切换 MCP 服务启停状态失败') })
@@ -684,8 +679,7 @@ function useMcpInspectorMutations(
         serverId,
       })) as McpReloadServerOutputWire,
     onSuccess: (result) => {
-      void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.mcpInspectedServers })
-      void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.agentTools })
+      invalidateMcpQueries(false)
       if (result.ok) {
         onError(null)
         toast({
@@ -778,9 +772,7 @@ export function McpInspectorPanel(props: McpInspectorPanelProps): JSX.Element {
         }
       >
         {!rpcClient ? (
-          <div className="p-8 text-center text-xs text-[var(--studio-ink-muted)]">
-            暂未连接服务端，无法读取 MCP 服务状态。
-          </div>
+          <div className={EMPTY_PLACEHOLDER_CLASS}>暂未连接服务端，无法读取 MCP 服务状态。</div>
         ) : (
           <McpInspectorBody
             isLoading={inspectQuery.isLoading}

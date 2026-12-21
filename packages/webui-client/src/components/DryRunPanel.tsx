@@ -22,6 +22,7 @@ const ERROR_CODE_NETWORK_FAILURE = 'WEBUI_NETWORK_ERROR'
 const SOURCE_LABEL_REMOTE = '服务端校验'
 const SOURCE_LABEL_LOCAL = '本地测试'
 const DEFAULT_EXPLAIN_ERROR_MESSAGE = '规则测试执行失败'
+const VERDICT_ALERT_BASE_CLASS = 'p-2.5 text-xs rounded-[var(--studio-radius-sm)] border'
 
 type TraceVisualStatus = 'matched' | 'unmatched' | 'skipped'
 
@@ -142,20 +143,38 @@ export interface DryRunPanelProps {
   ) => Promise<FilterExplainNode>
 }
 
+function trimNonEmpty(rawText: string): string | undefined {
+  const trimmed = rawText.trim()
+  return trimmed.length > 0 ? trimmed : undefined
+}
+
 function buildEvalInput(form: DryRunFormDraft): FilterEvalInput {
-  const parsedLevel = form.level.trim().length > 0 ? Number(form.level) : undefined
+  const platform = trimNonEmpty(form.platform)
+  const botId = trimNonEmpty(form.botId)
+  const guildId = trimNonEmpty(form.guildId)
+  const channelId = trimNonEmpty(form.channelId)
+  const userId = trimNonEmpty(form.userId)
+  const text = trimNonEmpty(form.text)
+  const rawLevel = trimNonEmpty(form.level)
+  const parsedLevel = rawLevel !== undefined ? Number(rawLevel) : undefined
   return {
-    ...(form.platform.trim() ? { platform: form.platform.trim() } : {}),
-    ...(form.botId.trim() ? { botId: form.botId.trim() } : {}),
-    ...(form.guildId.trim() ? { guildId: form.guildId.trim() } : {}),
-    ...(form.channelId.trim() ? { channelId: form.channelId.trim() } : {}),
-    ...(form.userId.trim() ? { userId: form.userId.trim() } : {}),
-    ...(form.text.trim() ? { text: form.text.trim() } : {}),
+    ...(platform !== undefined ? { platform } : {}),
+    ...(botId !== undefined ? { botId } : {}),
+    ...(guildId !== undefined ? { guildId } : {}),
+    ...(channelId !== undefined ? { channelId } : {}),
+    ...(userId !== undefined ? { userId } : {}),
+    ...(text !== undefined ? { text } : {}),
     isDirect: form.isDirect,
     ...(parsedLevel !== undefined && Number.isFinite(parsedLevel)
       ? { principal: { level: parsedLevel } }
       : {}),
   }
+}
+
+function readNumericStatus(record: Readonly<Record<string, unknown>>): number | null {
+  if (typeof record.httpStatus === 'number') return record.httpStatus
+  if (typeof record.status === 'number') return record.status
+  return null
 }
 
 function readExplainErrorInfo(error: unknown): DryRunErrorInfo {
@@ -165,12 +184,7 @@ function readExplainErrorInfo(error: unknown): DryRunErrorInfo {
   if (error !== null && typeof error === 'object') {
     const record = error as Readonly<Record<string, unknown>>
     const code = typeof record.code === 'string' ? record.code : null
-    const httpStatus =
-      typeof record.httpStatus === 'number'
-        ? record.httpStatus
-        : typeof record.status === 'number'
-          ? record.status
-          : null
+    const httpStatus = readNumericStatus(record)
     const message =
       typeof record.message === 'string' && record.message.length > 0
         ? record.message
@@ -200,16 +214,17 @@ function isLocalFallbackEligibleError(info: DryRunErrorInfo): boolean {
   )
 }
 
+function resolveTraceStatus(node: FilterExplainNode): TraceVisualStatus {
+  if (node.isShortCircuited) return 'skipped'
+  return node.matched ? 'matched' : 'unmatched'
+}
+
 function ExplainTraceItem(props: {
   readonly node: FilterExplainNode
   readonly depth: number
 }): JSX.Element {
   const { node, depth } = props
-  const status: TraceVisualStatus = node.isShortCircuited
-    ? 'skipped'
-    : node.matched
-      ? 'matched'
-      : 'unmatched'
+  const status = resolveTraceStatus(node)
   const statusMeta = TRACE_STATUS_META[status]
   const opLabel = getFilterOperatorLabel(node.op)
   const fieldLabel = node.field
@@ -460,9 +475,7 @@ function DryRunVerdictCard(props: {
 }): JSX.Element | null {
   if (!props.hasValidAst) {
     return (
-      <div
-        className={`p-2.5 text-xs rounded-[var(--studio-radius-sm)] border ${STUDIO_TONE_CLASSES.warn}`}
-      >
+      <div className={`${VERDICT_ALERT_BASE_CLASS} ${STUDIO_TONE_CLASSES.warn}`}>
         条件尚未填写完整，补全后将自动显示测试结果。
       </div>
     )
@@ -472,7 +485,7 @@ function DryRunVerdictCard(props: {
       <div
         role="alert"
         data-testid="dry-run-error-banner"
-        className={`p-2.5 text-xs rounded-[var(--studio-radius-sm)] border ${STUDIO_TONE_CLASSES.danger} space-y-1`}
+        className={`${VERDICT_ALERT_BASE_CLASS} ${STUDIO_TONE_CLASSES.danger} space-y-1`}
       >
         <div className="flex items-center gap-1.5 font-semibold">
           <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
@@ -523,7 +536,7 @@ export function DryRunPanel(props: DryRunPanelProps): JSX.Element {
 
   return (
     <aside aria-label="规则命中测试面板" className="space-y-3">
-      <div className="flex items-center justify-between pb-2 studio-hairline-b">
+      <div className="flex items-center justify-between gap-2">
         <div>
           <h2 className="studio-title text-sm">规则命中测试</h2>
           <p className="text-[11px] text-[var(--studio-ink-muted)]">

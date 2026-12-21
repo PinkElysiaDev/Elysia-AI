@@ -40,6 +40,10 @@ const MAX_WEBUI_PORT = 65_535
 const PORT_RANGE_LABEL = `${String(MIN_WEBUI_PORT)}–${String(MAX_WEBUI_PORT)}`
 const INTEGER_DIGITS_PATTERN = /^\d+$/
 const CUSTOM_SECRET_KEY_VALUE = '__custom__'
+const INITIAL_REVISION = 0
+const EDITOR_VIEW_MODE_LAYOUT_GROUP_ID = 'jsonc-editor-view-mode'
+const EDITOR_BANNER_BASE_CLASS =
+  'flex items-center justify-between gap-2 px-3 py-2 text-xs rounded-[var(--studio-radius-sm)] border'
 
 const TEXT_CONFIG_FIELDS: readonly {
   readonly key: Exclude<keyof ConfigFormDraft, 'logLevel'>
@@ -305,7 +309,7 @@ function ConflictOrDriftBanner(props: {
       <div
         role="alert"
         data-testid="config-conflict-banner"
-        className={`flex items-center justify-between gap-2 px-3 py-2 text-xs rounded-[var(--studio-radius-sm)] border ${STUDIO_TONE_CLASSES.danger}`}
+        className={`${EDITOR_BANNER_BASE_CLASS} ${STUDIO_TONE_CLASSES.danger}`}
       >
         <span className="flex items-center gap-1.5">
           <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
@@ -319,10 +323,7 @@ function ConflictOrDriftBanner(props: {
   }
   if (!props.hasRemoteDrift || props.remoteRev === null) return null
   return (
-    <div
-      role="status"
-      className={`flex items-center justify-between gap-2 px-3 py-2 text-xs rounded-[var(--studio-radius-sm)] border ${STUDIO_TONE_CLASSES.warn}`}
-    >
+    <div role="status" className={`${EDITOR_BANNER_BASE_CLASS} ${STUDIO_TONE_CLASSES.warn}`}>
       <span>远端配置已更新至修订版 #{props.remoteRev}，您的本地草稿已保留未清空。</span>
       <StudioButton variant="secondary" size="xs" onClick={props.onAdoptRemote}>
         加载最新版本
@@ -339,7 +340,7 @@ function ReloadTierPreviewBanner(props: {
   return (
     <div
       data-testid="reload-tier-preview"
-      className={`flex flex-wrap items-center justify-between gap-2 px-3 py-2 text-xs rounded-[var(--studio-radius-sm)] border ${tierMeta.toneClass}`}
+      className={`flex-wrap ${EDITOR_BANNER_BASE_CLASS} ${tierMeta.toneClass}`}
     >
       <span className="flex items-center gap-1.5 font-medium">
         <LunarDiamondDot tone={tierMeta.tone} sizePx={RELOAD_TIER_DOT_SIZE_PX} />
@@ -486,12 +487,9 @@ function JsoncSourcePane(props: {
         value={props.rawJsoncDraft}
         onChange={(event) => props.onChangeRaw(event.target.value)}
         rows={JSONC_EDITOR_ROWS}
-        className="w-full p-3 text-xs studio-mono border border-[var(--studio-hairline-strong)] rounded-[var(--studio-radius-sm)] bg-[var(--studio-surface)] outline-none focus:border-[var(--studio-accent-border)]"
+        className="w-full p-3 text-xs studio-mono border border-[var(--studio-hairline-strong)] rounded-[var(--studio-radius-sm)] bg-[var(--studio-surface)] outline-none focus:outline-none focus:shadow-none focus:border-[var(--studio-ink-muted)]"
       />
-      <div className="flex items-center justify-between gap-2">
-        <span className="text-[11px] text-[var(--studio-ink-muted)]">
-          保存时保留配置文件中的注释与格式；已加密的密钥占位符不会覆盖真实密钥。
-        </span>
+      <div className="flex items-center justify-end gap-2">
         <StudioButton variant="secondary" size="xs" onClick={props.onValidate}>
           校验语法
         </StudioButton>
@@ -516,7 +514,7 @@ function useDraftPreservingConfig(
   snapshot: ControlPlaneMaskedConfigSnapshot | null,
   lastCommittedRev: number | null | undefined,
 ) {
-  const [baselineRev, setBaselineRev] = useState<number>(snapshot?.rev ?? 0)
+  const [baselineRev, setBaselineRev] = useState<number>(snapshot?.rev ?? INITIAL_REVISION)
   const [baselineForm, setBaselineForm] = useState<ConfigFormDraft>(() =>
     buildInitialFormDraft(snapshot),
   )
@@ -528,7 +526,7 @@ function useDraftPreservingConfig(
     snapshot?.rawJsonc ?? DEFAULT_JSONC_PLACEHOLDER,
   )
   const [isDirty, setIsDirty] = useState(false)
-  const consumedCommitRevRef = useRef(0)
+  const consumedCommitRevRef = useRef(INITIAL_REVISION)
 
   const syncSnapshotToDraft = useCallback((nextSnapshot: ControlPlaneMaskedConfigSnapshot) => {
     const nextForm = buildInitialFormDraft(nextSnapshot)
@@ -610,7 +608,7 @@ function EditorTabsSection(props: {
         options={EDITOR_TAB_OPTIONS}
         value={props.activeTab}
         onChange={props.onChangeTab}
-        layoutGroupId="jsonc-editor-view-mode"
+        layoutGroupId={EDITOR_VIEW_MODE_LAYOUT_GROUP_ID}
         ariaLabel="配置编辑视图切换"
         size="sm"
       />

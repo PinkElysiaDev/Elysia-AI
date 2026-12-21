@@ -17,6 +17,7 @@ import {
 import { StudioButton } from './ui/index.ts'
 
 const ONE_TIME_TOKEN_CACHE_MS = 0
+const INITIAL_RELOAD_NONCE = 0
 const DEFAULT_PANE_TEST_ID_PREFIX = 'mcp-workspace-pane-'
 const UNKNOWN_ERROR_MESSAGE = '未知错误'
 
@@ -56,7 +57,7 @@ function SessionMetaStrip(props: {
   readonly onReissueToken: () => void
 }): JSX.Element {
   return (
-    <div className="px-4 py-2.5 flex items-center justify-between gap-3 bg-[var(--studio-surface)] studio-hairline-b text-xs">
+    <div className="px-1 pb-2 flex items-center justify-between gap-3 studio-hairline-b text-xs">
       <span className="font-semibold truncate">{props.title}</span>
       <StudioButton
         variant="ghost"
@@ -84,7 +85,7 @@ export function SandboxAppSessionPane(props: SandboxAppSessionPaneProps): JSX.El
   const basePath = props.basePath ?? resolveRuntimeBasePath()
   const displayTitle = props.title ?? props.app.title
   const shouldShowMetaStrip = props.shouldShowMetaStrip ?? true
-  const [reloadNonce, setReloadNonce] = useState(0)
+  const [reloadNonce, setReloadNonce] = useState(INITIAL_RELOAD_NONCE)
 
   const tokenQuery = useQuery({
     queryKey: STUDIO_QUERY_KEYS.mcpAppSessionToken(

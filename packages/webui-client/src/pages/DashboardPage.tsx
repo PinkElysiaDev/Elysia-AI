@@ -17,6 +17,7 @@ import {
   StudioSectionCard,
 } from '../components/ui/index.ts'
 import { ENTRY_STATUS_META } from '../lib/display-labels.ts'
+import { PLUGIN_PACKAGE_LLM, TAB_LLM_SOURCES } from '../lib/plugin-workbench-tabs.ts'
 import { type StudioRoute, StudioRouteKind } from '../lib/router.ts'
 import { type ControlPlaneRpcClient, STUDIO_QUERY_KEYS } from '../lib/rpc-client.ts'
 import { useStudioStore } from '../lib/store.ts'
@@ -29,8 +30,9 @@ const HEALTH_DOT_SIZE_PX = 7
 const PLUGIN_STATUS_DOT_SIZE_PX = 5
 const DATABASE_PLUGIN_PACKAGE = '@elysia-ai/plugin-database'
 const DASHBOARD_WIDGETS_SLOT = 'dashboard.widgets'
-const LLM_HUB_TAB = 'llm'
 const ROOT_SLOT_CONTEXT = { scope: SlotScope.ROOT } as const
+const DASHBOARD_BANNER_BASE_CLASS =
+  'px-5 py-3.5 rounded-[var(--studio-radius-md)] border flex flex-wrap items-center justify-between gap-3 text-xs'
 
 interface HealthDisplayMeta {
   readonly label: string
@@ -91,11 +93,15 @@ function formatUptime(uptimeMs: number): string {
   return `${minutes}m ${seconds}s`
 }
 
+function resolveHealthMeta(health: ControlPlaneHealthSnapshot | undefined): HealthDisplayMeta {
+  return health ? HEALTH_STATUS_META[health.status] : CONNECTING_HEALTH_META
+}
+
 function LlmOnboardingBanner(props: { readonly onConfigureLlm: () => void }): JSX.Element {
   return (
     <div
       data-testid="llm-onboarding-banner"
-      className="px-5 py-3.5 rounded-[var(--studio-radius-md)] border border-[var(--studio-accent-border)] flex flex-wrap items-center justify-between gap-3 bg-[var(--studio-accent-soft)] text-[var(--studio-accent-ink)] text-xs"
+      className={`${DASHBOARD_BANNER_BASE_CLASS} border-[var(--studio-accent-border)] bg-[var(--studio-accent-soft)] text-[var(--studio-accent-ink)]`}
     >
       <span className="flex items-center gap-2">
         <Sparkles className="w-4 h-4 shrink-0 text-[var(--studio-accent)]" />
@@ -114,7 +120,7 @@ function DbOfflineBanner(props: { readonly onOpenConfig: () => void }): JSX.Elem
     <div
       role="alert"
       data-testid="db-degraded-banner"
-      className="px-5 py-3.5 rounded-[var(--studio-radius-md)] border border-[var(--studio-danger-border)] flex flex-wrap items-center justify-between gap-3 bg-[var(--studio-danger-soft)] text-[var(--studio-danger)] text-xs"
+      className={`${DASHBOARD_BANNER_BASE_CLASS} border-[var(--studio-danger-border)] bg-[var(--studio-danger-soft)] text-[var(--studio-danger)]`}
     >
       <span className="flex items-center gap-2">
         <AlertTriangle className="w-4 h-4 shrink-0" />
@@ -134,7 +140,7 @@ function HealthMetricsGrid(props: {
   readonly volatileChannelCount: number
 }): JSX.Element {
   const { health } = props
-  const healthMeta = health ? HEALTH_STATUS_META[health.status] : CONNECTING_HEALTH_META
+  const healthMeta = resolveHealthMeta(health)
 
   return (
     <StudioSectionCard bodyClassName="px-5 py-4 grid grid-cols-2 lg:grid-cols-4 gap-5">
@@ -155,21 +161,19 @@ function HealthMetricsGrid(props: {
             ? `${health.fibers.active} 活跃 / ${health.fibers.pending} 等待 / ${health.fibers.failed} 故障`
             : '—'}
         </div>
-        <div className="text-[11px] text-[var(--studio-ink-muted)]">各插件独立运行互不影响</div>
       </div>
       <div className="space-y-1">
         <div className="text-[11px] text-[var(--studio-ink-muted)]">在线机器人</div>
         <div className="text-base font-semibold studio-mono">{props.botCount}</div>
-        <div className="text-[11px] text-[var(--studio-ink-muted)]">实时连接状态</div>
       </div>
       <div className="space-y-1">
         <div className="text-[11px] text-[var(--studio-ink-muted)]">待审批操作</div>
         <div className="text-base font-semibold studio-mono">{props.pendingApprovalCount}</div>
-        <div className="text-[11px] text-[var(--studio-ink-muted)]">
-          {props.volatileChannelCount > 0
-            ? `实时通道 ${props.volatileChannelCount} 个`
-            : '多端状态同步正常'}
-        </div>
+        {props.volatileChannelCount > 0 && (
+          <div className="text-[11px] text-[var(--studio-ink-muted)]">
+            实时通道 {props.volatileChannelCount} 个
+          </div>
+        )}
       </div>
     </StudioSectionCard>
   )
@@ -297,7 +301,6 @@ function useDashboardQueries(rpcClient: ControlPlaneRpcClient) {
  * @returns Borderless Studio diagnostics dashboard.
  */
 export function DashboardPage(props: DashboardPageProps): JSX.Element {
-  const openPluginsHub = useStudioStore((state) => state.openPluginsHub)
   const openPluginDetail = useStudioStore((state) => state.openPluginDetail)
   const openInspector = useStudioStore((state) => state.openInspector)
   const botCount = useStudioStore((state) => Object.keys(state.liveBots).length)
@@ -324,10 +327,18 @@ export function DashboardPage(props: DashboardPageProps): JSX.Element {
 
   const handleConfigureLlm = (): void => {
     if (props.onNavigateRoute) {
-      props.onNavigateRoute({ kind: StudioRouteKind.SPLASH })
+      props.onNavigateRoute({
+        kind: StudioRouteKind.PLUGIN_DETAIL,
+        packageName: PLUGIN_PACKAGE_LLM,
+        tab: TAB_LLM_SOURCES,
+      })
       return
     }
-    openPluginsHub(LLM_HUB_TAB)
+    if (props.onOpenPluginWorkbench) {
+      props.onOpenPluginWorkbench(PLUGIN_PACKAGE_LLM, '')
+      return
+    }
+    openPluginDetail(PLUGIN_PACKAGE_LLM)
   }
 
   const handlePluginRowClick = (entry: ControlPlaneEntryRecord): void => {
@@ -338,13 +349,12 @@ export function DashboardPage(props: DashboardPageProps): JSX.Element {
     openInspector(buildEntryInspectorRecord(entry))
   }
 
-  const healthMeta = health ? HEALTH_STATUS_META[health.status] : CONNECTING_HEALTH_META
+  const healthMeta = resolveHealthMeta(health)
 
   return (
-    <StudioPageContainer hasWatermark>
+    <StudioPageContainer>
       <StudioPageHeader
         title="系统概览"
-        subtitle="实时监测控制面健康状况、核心服务就绪度与插件运行明细。"
         badge={
           <StudioBadge tone={healthMeta.badgeTone} hasDot isBreathing={health?.status === 'ok'}>
             {healthMeta.label}

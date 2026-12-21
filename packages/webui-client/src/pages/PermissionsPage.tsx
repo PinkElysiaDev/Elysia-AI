@@ -27,7 +27,7 @@ export function PermissionsPage(props: PermissionsPageProps): JSX.Element {
         <div
           className={`px-4 py-2.5 text-xs rounded-[var(--studio-radius-sm)] border ${STUDIO_TONE_CLASSES.info}`}
         >
-          当前为只读模式，仅允许查看权限等级与策略列表。
+          当前为只读模式
         </div>
       )}
       <SparseLevelsSection rpcClient={props.rpcClient} isReadOnly={isReadOnly} />

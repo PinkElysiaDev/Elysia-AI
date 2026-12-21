@@ -38,6 +38,9 @@ const MAX_CHIP_COUNT_WARNING_TEXT = '单个列表已超过 100 项，建议改�
 const INCOMPLETE_LEAF_MESSAGE = '该条件尚未填写完整，请补全字段与值。'
 const DEFAULT_GLOB_PLACEHOLDER = '*告警*prod*'
 const DEFAULT_REGEX_PLACEHOLDER = '^order-[0-9]{4}$'
+const LEAF_TEXT_INPUT_CLASS = 'studio-input studio-mono flex-1 min-w-[160px]'
+const RULE_ALERT_BASE_CLASS =
+  'flex items-center gap-2 px-3 py-2 text-xs rounded-[var(--studio-radius-sm)] border'
 
 type ExplainVisualStatus = 'matched' | 'unmatched' | 'skipped' | 'none'
 
@@ -189,7 +192,7 @@ function ScalarLeafInput(props: {
           isDraft: !leaf.field || nextValue.trim().length === 0,
         })
       }}
-      className="studio-input studio-mono flex-1 min-w-[160px]"
+      className={LEAF_TEXT_INPUT_CLASS}
     />
   )
 }
@@ -215,7 +218,7 @@ function PatternLeafInput(props: {
           isDraft: !leaf.field || nextPattern.trim().length === 0,
         })
       }}
-      className="studio-input studio-mono flex-1 min-w-[160px]"
+      className={LEAF_TEXT_INPUT_CLASS}
     />
   )
 }
@@ -380,7 +383,6 @@ function FilterLeafRow(props: {
 
 function GroupLogicControls(props: {
   readonly op: 'and' | 'or'
-  readonly isRoot: boolean
   readonly isNegated: boolean
   readonly isReadOnly: boolean
   readonly explainNode: FilterExplainNode | undefined
@@ -392,7 +394,7 @@ function GroupLogicControls(props: {
 
   return (
     <div className="flex flex-wrap items-center gap-1.5">
-      <StudioBadge tone={isAndOp ? 'accent' : 'gilt'} hasStar={props.isRoot} hasDot={!props.isRoot}>
+      <StudioBadge tone={isAndOp ? 'accent' : 'gilt'} hasDot>
         {activeModeLabel}
       </StudioBadge>
       {!props.isReadOnly && (
@@ -526,10 +528,13 @@ function FilterGroupToolbar(props: {
   readonly onDeleteGroup: () => void
 }): JSX.Element {
   return (
-    <div className="flex flex-wrap items-center justify-between gap-2 pb-1.5 studio-hairline-b">
+    <div
+      className={`flex flex-wrap items-center justify-between gap-2 ${
+        props.isRoot ? 'pb-0.5' : 'pb-1.5 studio-hairline-b'
+      }`}
+    >
       <GroupLogicControls
         op={props.group.op}
-        isRoot={props.isRoot}
         isNegated={props.group.isNegated}
         isReadOnly={props.isReadOnly}
         explainNode={props.explainNode}
@@ -618,7 +623,7 @@ function RuleBuilderHeader(props: {
   readonly onSave: () => void
 }): JSX.Element {
   return (
-    <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 studio-hairline-b">
+    <div className="flex flex-wrap items-center justify-between gap-2">
       <div className="min-w-0 flex-1">
         <div className="studio-overline">规则摘要</div>
         <div data-testid="rule-summary" className="text-xs text-[var(--studio-ink-primary)] mt-0.5">
@@ -642,10 +647,7 @@ function RuleBuilderAlerts(props: {
   return (
     <div className="space-y-2">
       {props.isShowingLargeListHint && (
-        <div
-          role="note"
-          className={`flex items-center gap-2 px-3 py-2 text-xs rounded-[var(--studio-radius-sm)] border ${STUDIO_TONE_CLASSES.info}`}
-        >
+        <div role="note" className={`${RULE_ALERT_BASE_CLASS} ${STUDIO_TONE_CLASSES.info}`}>
           <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
           <span>{MAX_CHIP_COUNT_WARNING_TEXT}</span>
         </div>
@@ -654,7 +656,7 @@ function RuleBuilderAlerts(props: {
         <div
           role="alert"
           data-testid="rule-validation-error"
-          className={`flex items-center gap-2 px-3 py-2 text-xs rounded-[var(--studio-radius-sm)] border ${STUDIO_TONE_CLASSES.danger}`}
+          className={`${RULE_ALERT_BASE_CLASS} ${STUDIO_TONE_CLASSES.danger}`}
         >
           <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
           <span>有 {props.invalidCount} 个条件未填写完整，请先补全。</span>

@@ -30,6 +30,8 @@ import { useStudioStore } from '../lib/store.ts'
 
 const CHANNELS_FETCH_LIMIT = 100
 const DIAGNOSTICS_FETCH_LIMIT = 50
+const SECTION_TITLE_CLASS = 'studio-display-title text-[15px]'
+const EMPTY_LIST_STATE_CLASS = 'px-4 py-6 text-center text-xs text-[var(--studio-ink-muted)]'
 const ONLINE_BOT_STATUSES: ReadonlySet<string> = new Set(['online', 'ready', 'connected'])
 const OFFLINE_BOT_STATUSES: ReadonlySet<string> = new Set(['offline', 'error', 'disconnected'])
 
@@ -97,6 +99,10 @@ export interface ChannelsPageProps {
   readonly onInspect?: (title: string, payload: unknown) => void
 }
 
+function formatScopedKey(platform: string, entityId: string): string {
+  return `${platform}:${entityId}`
+}
+
 function getBotStatusMeta(status: string): {
   readonly label: string
   readonly tone: StudioBadgeTone
@@ -119,7 +125,7 @@ function useOnlineBots(rpcClient: ControlPlaneRpcClient) {
     retry: false,
   })
   const bots: readonly ControlPlaneBotDetail[] = (botsQuery.data?.items ?? []).map((bot) => {
-    const liveBot = liveBots[`${bot.platform}:${bot.botId}`]
+    const liveBot = liveBots[formatScopedKey(bot.platform, bot.botId)]
     return liveBot
       ? { ...bot, status: liveBot.status, selfName: liveBot.selfName ?? bot.selfName }
       : bot
@@ -184,7 +190,7 @@ function OnlineBotsBody(props: {
   }
   if (props.bots.length === 0) {
     return (
-      <div className="px-4 py-6 text-center text-xs text-[var(--studio-ink-muted)]">
+      <div className={EMPTY_LIST_STATE_CLASS}>
         {props.isPending ? '正在加载在线机器人…' : '当前暂无已连接的平台机器人。'}
       </div>
     )
@@ -192,7 +198,7 @@ function OnlineBotsBody(props: {
   return (
     <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-2.5">
       {props.bots.map((bot) => (
-        <BotInstanceCard key={`${bot.platform}:${bot.botId}`} bot={bot} />
+        <BotInstanceCard key={formatScopedKey(bot.platform, bot.botId)} bot={bot} />
       ))}
     </div>
   )
@@ -204,7 +210,7 @@ function OnlineBotsSection(props: { readonly rpcClient: ControlPlaneRpcClient })
   return (
     <StudioSectionCard
       testId="channels-bots-section"
-      title={<span className="studio-display-title text-[15px]">在线机器人 ({bots.length})</span>}
+      title={<span className={SECTION_TITLE_CLASS}>在线机器人 ({bots.length})</span>}
       actions={
         <StudioButton
           variant="secondary"
@@ -430,12 +436,12 @@ function ChannelsRoutingList(props: {
   return (
     <div className="divide-y divide-[var(--studio-hairline)]">
       {props.channels.length === 0 ? (
-        <div className="px-4 py-6 text-center text-xs text-[var(--studio-ink-muted)]">
+        <div className={EMPTY_LIST_STATE_CLASS}>
           {props.isPending ? '正在加载频道列表…' : '暂无频道路由记录。'}
         </div>
       ) : (
         props.channels.map((channel) => {
-          const rowKey = `${channel.platform}:${channel.channelId}`
+          const rowKey = formatScopedKey(channel.platform, channel.channelId)
           return (
             <ChannelRoutingRow
               key={rowKey}
@@ -474,13 +480,16 @@ function ChannelsRoutingSection(props: {
   const channels = channelsQuery.data?.items ?? []
   const savingChannelKey =
     updateRoutingMutation.isPending && updateRoutingMutation.variables
-      ? `${updateRoutingMutation.variables.platform}:${updateRoutingMutation.variables.channelId}`
+      ? formatScopedKey(
+          updateRoutingMutation.variables.platform,
+          updateRoutingMutation.variables.channelId,
+        )
       : null
 
   return (
     <StudioSectionCard
       testId="channels-routing-section"
-      title={<span className="studio-display-title text-[15px]">频道路由设置</span>}
+      title={<span className={SECTION_TITLE_CLASS}>频道路由设置</span>}
       actions={
         <ChannelsFilterControls
           platformFilter={platformFilter}
@@ -614,7 +623,7 @@ function RoutingDiagnosticsBody(props: {
   }
   if (props.items.length === 0) {
     return (
-      <div className="px-4 py-6 text-center text-xs text-[var(--studio-ink-muted)]">
+      <div className={EMPTY_LIST_STATE_CLASS}>
         {props.isPending ? '正在加载路由记录…' : '暂无路由记录。'}
       </div>
     )
@@ -670,9 +679,7 @@ function RoutingDiagnosticsSection(props: {
   return (
     <StudioSectionCard
       testId="channels-diagnostics-section"
-      title={
-        <span className="studio-display-title text-[15px]">消息路由记录 ({items.length})</span>
-      }
+      title={<span className={SECTION_TITLE_CLASS}>消息路由记录 ({items.length})</span>}
       actions={
         <DiagnosticsFilterControls
           reasonCodeFilter={reasonCodeFilter}
@@ -709,7 +716,7 @@ export function ChannelsPage(props: ChannelsPageProps): JSX.Element {
         <div
           className={`px-4 py-2.5 text-xs rounded-[var(--studio-radius-sm)] border ${STUDIO_TONE_CLASSES.info}`}
         >
-          当前为只读模式，仅允许查看在线机器人与路由记录。
+          当前为只读模式
         </div>
       )}
       <OnlineBotsSection rpcClient={props.rpcClient} />

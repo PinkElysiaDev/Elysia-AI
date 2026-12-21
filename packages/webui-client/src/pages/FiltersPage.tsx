@@ -45,6 +45,8 @@ const GLOBAL_SCOPE_ID = '*'
 const DEFAULT_PLUGIN_ID = 'default'
 const RULE_STATUS_DOT_SIZE_PX = 5
 const OFFLINE_SERVICE_MESSAGE = '过滤服务暂不可用，请稍后重试。'
+const INLINE_ALERT_BASE_CLASS =
+  'flex items-center gap-2 px-3 text-xs rounded-[var(--studio-radius-sm)] border'
 
 const INITIAL_SAMPLE_AST: FilterNode = {
   op: 'and',
@@ -174,7 +176,7 @@ function ChannelRuleListItem(props: {
   readonly onDelete: () => void
 }): JSX.Element {
   const { rule, isSelected, isReadOnly, isDeleting } = props
-  const statusTone = rule.enabled ? STUDIO_TONE_CLASSES.ok : STUDIO_TONE_CLASSES.muted
+  const statusToneClass = rule.enabled ? STUDIO_TONE_CLASSES.ok : STUDIO_TONE_CLASSES.muted
 
   return (
     <div
@@ -195,7 +197,7 @@ function ChannelRuleListItem(props: {
           <LunarDiamondDot tone={rule.enabled ? 'ok' : 'idle'} sizePx={RULE_STATUS_DOT_SIZE_PX} />
           <span className="text-xs font-medium studio-mono truncate">{rule.pluginId}</span>
           <span
-            className={`px-1.5 py-0.5 text-[10px] rounded-[var(--studio-radius-xs)] border shrink-0 ${statusTone}`}
+            className={`px-1.5 py-0.5 text-[10px] rounded-[var(--studio-radius-xs)] border shrink-0 ${statusToneClass}`}
           >
             {rule.enabled ? '启用' : '停用'}
           </span>
@@ -246,14 +248,10 @@ function ChannelRuleListBody(props: {
     return <div className="p-4 text-xs text-[var(--studio-ink-muted)]">正在加载频道规则…</div>
   }
   if (props.rules.length === 0) {
-    return (
-      <div className="p-4 text-xs text-[var(--studio-ink-muted)]">
-        暂无频道规则，可在右侧配置范围与条件后保存。
-      </div>
-    )
+    return <div className="p-4 text-xs text-[var(--studio-ink-muted)]">暂无频道规则</div>
   }
   return (
-    <div className="divide-y divide-[var(--studio-hairline)] overflow-y-auto">
+    <div className="divide-y divide-[var(--studio-hairline)]">
       {props.rules.map((rule) => (
         <ChannelRuleListItem
           key={rule.id}
@@ -455,7 +453,7 @@ function RuleInlineAlerts(props: {
         <div
           role="alert"
           data-testid="filter-save-error"
-          className={`flex items-center gap-2 px-3 py-2 text-xs rounded-[var(--studio-radius-sm)] border ${STUDIO_TONE_CLASSES.danger}`}
+          className={`${INLINE_ALERT_BASE_CLASS} py-2 ${STUDIO_TONE_CLASSES.danger}`}
         >
           <AlertTriangle className="w-3.5 h-3.5 shrink-0" />
           <span>{props.errorMessage}</span>
@@ -464,7 +462,7 @@ function RuleInlineAlerts(props: {
       {props.savedMessage && (
         <div
           data-testid="filter-save-feedback"
-          className={`flex items-center gap-2 px-3 py-1.5 text-xs rounded-[var(--studio-radius-sm)] border ${STUDIO_TONE_CLASSES.ok}`}
+          className={`${INLINE_ALERT_BASE_CLASS} py-1.5 ${STUDIO_TONE_CLASSES.ok}`}
         >
           <LunarDiamondDot tone="ok" />
           <span>{props.savedMessage}</span>

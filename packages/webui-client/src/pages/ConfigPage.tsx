@@ -290,7 +290,6 @@ export function ConfigPage(props: ConfigPageProps): JSX.Element {
     <StudioPageContainer>
       <StudioPageHeader
         title="全局配置"
-        subtitle="以表单或保留注释的 JSONC 源码编辑系统配置，支持影响预览、并发冲突保护与修订追溯。"
         badge={isReadOnly ? <StudioBadge tone="neutral">只读模式</StudioBadge> : undefined}
       />
       <div className="grid grid-cols-1 xl:grid-cols-[1fr_340px] gap-6 items-start">
@@ -312,7 +311,9 @@ export function ConfigPage(props: ConfigPageProps): JSX.Element {
             <PluginControlList
               entries={pluginsQuery.data?.items ?? []}
               isReadOnly={isReadOnly}
-              onToggle={(id, enabled) => controls.toggleMutation.mutate({ id, enabled })}
+              onToggle={(id, isEnabled) =>
+                controls.toggleMutation.mutate({ id, enabled: isEnabled })
+              }
               onReload={(id) => controls.reloadMutation.mutate(id)}
             />
           </StudioSectionCard>
