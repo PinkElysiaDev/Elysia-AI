@@ -6,7 +6,7 @@ import type {
 } from '@elysia-ai/webui/contracts'
 import * as Tooltip from '@radix-ui/react-tooltip'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { AnimatePresence, motion } from 'motion/react'
+import { motion } from 'motion/react'
 import { type JSX, useCallback, useMemo, useState } from 'react'
 import { ConfirmDialog } from '../components/ConfirmDialog.tsx'
 import { STUDIO_TOOLTIP_DELAY_MS } from '../components/StudioShell.tsx'
@@ -43,7 +43,10 @@ import {
   WorkbenchTabContent,
 } from './workbench/WorkbenchTabContent.tsx'
 
-const WORKBENCH_LAYOUT_GROUP_ID = 'plugin-workbench'
+const WORKBENCH_LAYOUT_GROUP_PREFIX = 'plugin-workbench-'
+const WORKBENCH_TABS_ARIA_LABEL = '插件工作台标签页'
+const SANDBOXED_APP_BODY_CLASS = 'flex-1 w-full p-4 sm:p-6'
+const STANDARD_BODY_CLASS = `flex-1 ${STUDIO_PAGE_MAX_WIDTH_CLASS} py-6`
 
 /** Props accepted by {@link PluginWorkbenchPage}. */
 export interface PluginWorkbenchPageProps {
@@ -91,6 +94,40 @@ function isValidPluginDetailPayload(
 ): rawDetail is PluginsGetDetailOutput {
   return (
     rawDetail !== undefined && rawDetail.manifest !== undefined && Array.isArray(rawDetail.entries)
+  )
+}
+
+function WorkbenchConfirmDialogs(props: {
+  readonly packageName: string
+  readonly activeEntryId: string
+  readonly isConfirmDeleteOpen: boolean
+  readonly isConfirmUninstallOpen: boolean
+  readonly onCancelDelete: () => void
+  readonly onConfirmDelete: () => void
+  readonly onCancelUninstall: () => void
+  readonly onConfirmUninstall: () => void
+}): JSX.Element {
+  return (
+    <>
+      <ConfirmDialog
+        isOpen={props.isConfirmDeleteOpen}
+        title={`确认移除实例「${props.activeEntryId}」？`}
+        description="将从配置中移除该插件实例并停止运行（已安装的插件包不会删除）。"
+        confirmLabel="确认移除实例"
+        tone="danger"
+        onCancel={props.onCancelDelete}
+        onConfirm={props.onConfirmDelete}
+      />
+      <ConfirmDialog
+        isOpen={props.isConfirmUninstallOpen}
+        title={`确认卸载插件包「${props.packageName}」？`}
+        description="将清理关联配置实例并从本地依赖中卸载该插件包。"
+        confirmLabel="确认卸载"
+        tone="danger"
+        onCancel={props.onCancelUninstall}
+        onConfirm={props.onConfirmUninstall}
+      />
+    </>
   )
 }
 
@@ -259,9 +296,7 @@ export function PluginWorkbenchPage(props: PluginWorkbenchPageProps): JSX.Elemen
     if (fallbackCompositeView !== null) {
       return (
         <div data-testid="plugin-detail-page" className="min-h-full flex flex-col">
-          <div className={`flex-1 ${STUDIO_PAGE_MAX_WIDTH_CLASS} py-6`}>
-            {fallbackCompositeView}
-          </div>
+          <div className={STANDARD_BODY_CLASS}>{fallbackCompositeView}</div>
         </div>
       )
     }
@@ -311,6 +346,18 @@ export function PluginWorkbenchPage(props: PluginWorkbenchPageProps): JSX.Elemen
   }
 
   const studioTabItems = tabModel.tabs.map((tab) => ({ id: tab.id, label: tab.label }))
+  const workbenchLayoutGroupId = `${WORKBENCH_LAYOUT_GROUP_PREFIX}${detail.packageName}`
+  const tabStripNode =
+    studioTabItems.length > 1 ? (
+      <StudioTabStrip
+        items={studioTabItems}
+        activeId={activeTabId}
+        onSelect={selectTab}
+        layoutGroupId={workbenchLayoutGroupId}
+        ariaLabel={WORKBENCH_TABS_ARIA_LABEL}
+        testId="plugin-workbench-tabs"
+      />
+    ) : undefined
 
   return (
     <Tooltip.Provider delayDuration={STUDIO_TOOLTIP_DELAY_MS}>
@@ -328,129 +375,98 @@ export function PluginWorkbenchPage(props: PluginWorkbenchPageProps): JSX.Elemen
           onReload={() => mutations.reloadMutation.mutate()}
           onOpenRuntimeInfo={handleOpenRuntimeInfo}
           onRequestUninstall={() => setIsConfirmUninstallOpen(true)}
+          tabStrip={tabStripNode}
         />
-        {studioTabItems.length > 1 && (
-          <div className="bg-[var(--studio-surface)] studio-hairline-b">
-            <div className={STUDIO_PAGE_MAX_WIDTH_CLASS}>
-              <StudioTabStrip
-                items={studioTabItems}
-                activeId={activeTabId}
-                onSelect={selectTab}
-                layoutGroupId={WORKBENCH_LAYOUT_GROUP_ID}
-                ariaLabel="插件工作台标签页"
-                testId="plugin-workbench-tabs"
-                className="!border-b-0"
-              />
-            </div>
-          </div>
-        )}
-        <div
-          className={
-            isSandboxedAppBody
-              ? 'flex-1 w-full p-4 sm:p-6'
-              : `flex-1 ${STUDIO_PAGE_MAX_WIDTH_CLASS} py-6`
-          }
-        >
-          <AnimatePresence mode="wait">
-            <motion.div
-              key={activeTabId}
-              variants={TAB_PANE_VARIANTS}
-              initial="hidden"
-              animate="visible"
-              exit="exit"
-            >
-              <WorkbenchTabContent
-                activeTabId={activeTabId}
-                activeTabDescriptor={activeTabDescriptor}
-                detail={detail}
-                activeEntry={activeEntry}
-                rpcClient={rpcClient}
-                isReadOnly={isReadOnly}
-                theme={theme}
-                shouldAutoOpenLlmSourceForm={shouldAutoOpenLlmSourceForm}
-                onSelectTab={selectTab}
-                onRequestAddLlmSource={() => {
-                  setShouldAutoOpenLlmSourceForm(true)
-                  selectTab(TAB_LLM_SOURCES)
-                }}
-                onConsumedAutoOpenLlmSource={() => setShouldAutoOpenLlmSourceForm(false)}
-                onFilterSaved={invalidatePluginQueries}
-                onOpenRoute={props.onOpenRoute}
-                onInspect={props.onInspect}
-                renderConfigSection={() => (
-                  <PluginConfigSection
-                    detail={detail}
-                    entries={entries}
-                    activeEntry={activeEntry}
-                    isReadOnly={isReadOnly}
-                    theme={theme}
-                    rpcClient={rpcClient}
-                    hasCustomUi={hasCustomUi}
-                    isJsonSourceOpen={draft.isJsonSourceOpen}
-                    isSchemaFallback={draft.isSchemaFallback}
-                    isDirty={draft.isDirty}
-                    draftEntryId={draft.draftEntryId}
-                    draftConfig={draft.draftConfig}
-                    rawJsonText={draft.rawJsonText}
-                    jsonParseError={draft.jsonParseError}
-                    instanceActionMode={instanceActionMode}
-                    instanceDraftId={instanceDraftId}
-                    previewResult={previewResult}
-                    isCreatingEntry={mutations.createEntryMutation.isPending}
-                    isCloningEntry={mutations.cloneEntryMutation.isPending}
-                    isSavingConfig={mutations.updateMutation.isPending}
-                    isRestarting={mutations.restartMutation.isPending}
-                    matchingConfigMcpApp={matchingConfigMcpApp}
-                    mcpApps={props.mcpApps}
-                    onSelectEntry={selectEntry}
-                    onOpenInstanceAction={openInstanceAction}
-                    onInstanceDraftIdChange={setInstanceDraftId}
-                    onSubmitInstanceAction={handleSubmitInstanceAction}
-                    onCancelInstanceAction={() => setInstanceActionMode(null)}
-                    onDraftEntryIdChange={draft.setDraftEntryId}
-                    onCreateFirstEntry={(newId, shouldEnable) =>
-                      mutations.createEntryMutation.mutate({
-                        entryId: newId,
-                        isEnabled: shouldEnable,
-                        config: draft.draftConfig,
-                      })
-                    }
-                    onRequestDeleteEntry={() => setIsConfirmDeleteOpen(true)}
-                    onOpenJsonSource={draft.openJsonSource}
-                    onReturnToForm={draft.handleReturnToForm}
-                    onFallbackToSchema={draft.fallbackToSchema}
-                    onPreviewImpact={() => mutations.updateMutation.mutate({ isDryRun: true })}
-                    onSaveConfig={() => mutations.updateMutation.mutate({ isDryRun: false })}
-                    onSaveAndEnable={() =>
-                      mutations.updateMutation.mutate({ isDryRun: false, shouldEnable: true })
-                    }
-                    onRequestRestart={() => mutations.restartMutation.mutate()}
-                    onDraftConfigChange={draft.handleDraftConfigChange}
-                    onRawJsonChange={draft.handleRawJsonChange}
-                    onNotify={notify}
-                  />
-                )}
-              />
-            </motion.div>
-          </AnimatePresence>
+        <div className={isSandboxedAppBody ? SANDBOXED_APP_BODY_CLASS : STANDARD_BODY_CLASS}>
+          <motion.div
+            key={`${detail.packageName}:${activeTabId}`}
+            variants={TAB_PANE_VARIANTS}
+            initial="hidden"
+            animate="visible"
+          >
+            <WorkbenchTabContent
+              activeTabId={activeTabId}
+              activeTabDescriptor={activeTabDescriptor}
+              detail={detail}
+              activeEntry={activeEntry}
+              rpcClient={rpcClient}
+              isReadOnly={isReadOnly}
+              theme={theme}
+              shouldAutoOpenLlmSourceForm={shouldAutoOpenLlmSourceForm}
+              onSelectTab={selectTab}
+              onRequestAddLlmSource={() => {
+                setShouldAutoOpenLlmSourceForm(true)
+                selectTab(TAB_LLM_SOURCES)
+              }}
+              onConsumedAutoOpenLlmSource={() => setShouldAutoOpenLlmSourceForm(false)}
+              onFilterSaved={invalidatePluginQueries}
+              onOpenRoute={props.onOpenRoute}
+              onInspect={props.onInspect}
+              renderConfigSection={() => (
+                <PluginConfigSection
+                  detail={detail}
+                  entries={entries}
+                  activeEntry={activeEntry}
+                  isReadOnly={isReadOnly}
+                  theme={theme}
+                  rpcClient={rpcClient}
+                  hasCustomUi={hasCustomUi}
+                  isJsonSourceOpen={draft.isJsonSourceOpen}
+                  isSchemaFallback={draft.isSchemaFallback}
+                  isDirty={draft.isDirty}
+                  draftEntryId={draft.draftEntryId}
+                  draftConfig={draft.draftConfig}
+                  rawJsonText={draft.rawJsonText}
+                  jsonParseError={draft.jsonParseError}
+                  instanceActionMode={instanceActionMode}
+                  instanceDraftId={instanceDraftId}
+                  previewResult={previewResult}
+                  isCreatingEntry={mutations.createEntryMutation.isPending}
+                  isCloningEntry={mutations.cloneEntryMutation.isPending}
+                  isSavingConfig={mutations.updateMutation.isPending}
+                  isRestarting={mutations.restartMutation.isPending}
+                  matchingConfigMcpApp={matchingConfigMcpApp}
+                  mcpApps={props.mcpApps}
+                  onSelectEntry={selectEntry}
+                  onOpenInstanceAction={openInstanceAction}
+                  onInstanceDraftIdChange={setInstanceDraftId}
+                  onSubmitInstanceAction={handleSubmitInstanceAction}
+                  onCancelInstanceAction={() => setInstanceActionMode(null)}
+                  onDraftEntryIdChange={draft.setDraftEntryId}
+                  onCreateFirstEntry={(newId, shouldEnable) =>
+                    mutations.createEntryMutation.mutate({
+                      entryId: newId,
+                      isEnabled: shouldEnable,
+                      config: draft.draftConfig,
+                    })
+                  }
+                  onRequestDeleteEntry={() => setIsConfirmDeleteOpen(true)}
+                  onOpenJsonSource={draft.openJsonSource}
+                  onReturnToForm={draft.handleReturnToForm}
+                  onFallbackToSchema={draft.fallbackToSchema}
+                  onPreviewImpact={() => mutations.updateMutation.mutate({ isDryRun: true })}
+                  onSaveConfig={() => mutations.updateMutation.mutate({ isDryRun: false })}
+                  onSaveAndEnable={() =>
+                    mutations.updateMutation.mutate({ isDryRun: false, shouldEnable: true })
+                  }
+                  onRequestRestart={() => mutations.restartMutation.mutate()}
+                  onDraftConfigChange={draft.handleDraftConfigChange}
+                  onRawJsonChange={draft.handleRawJsonChange}
+                  onNotify={notify}
+                />
+              )}
+            />
+          </motion.div>
         </div>
-        <ConfirmDialog
-          isOpen={isConfirmDeleteOpen}
-          title={`确认移除实例「${activeEntry?.id ?? ''}」？`}
-          description="将从配置中移除该插件实例并停止运行（已安装的插件包不会删除）。"
-          confirmLabel="确认移除实例"
-          tone="danger"
-          onCancel={() => setIsConfirmDeleteOpen(false)}
-          onConfirm={() => mutations.deleteEntryMutation.mutate()}
-        />
-        <ConfirmDialog
-          isOpen={isConfirmUninstallOpen}
-          title={`确认卸载插件包「${detail.packageName}」？`}
-          description="将清理关联配置实例并从本地依赖中卸载该插件包。"
-          confirmLabel="确认卸载"
-          tone="danger"
-          onCancel={() => setIsConfirmUninstallOpen(false)}
-          onConfirm={() => mutations.uninstallMutation.mutate()}
+        <WorkbenchConfirmDialogs
+          packageName={detail.packageName}
+          activeEntryId={activeEntry?.id ?? ''}
+          isConfirmDeleteOpen={isConfirmDeleteOpen}
+          isConfirmUninstallOpen={isConfirmUninstallOpen}
+          onCancelDelete={() => setIsConfirmDeleteOpen(false)}
+          onConfirmDelete={() => mutations.deleteEntryMutation.mutate()}
+          onCancelUninstall={() => setIsConfirmUninstallOpen(false)}
+          onConfirmUninstall={() => mutations.uninstallMutation.mutate()}
         />
       </div>
     </Tooltip.Provider>

@@ -32,7 +32,12 @@ import {
   readTrimmedNonEmptyString,
   resolveCustomProtocolKey,
 } from './llm-rpc.ts'
-import { computeRowStaggerDelay, LlmEmptyState } from './llm-shared.tsx'
+import {
+  computeRowStaggerDelay,
+  LLM_ROW_ENTRANCE_ANIMATE,
+  LLM_ROW_ENTRANCE_INITIAL,
+  LlmEmptyState,
+} from './llm-shared.tsx'
 import {
   type CustomProtocolVerificationStatus,
   useCustomProtocolVerification,
@@ -42,6 +47,8 @@ import {
 const INITIAL_COPY_SUFFIX = 2
 const BUILTIN_PROTOCOLS_QUERY_KEY = ['webui', 'llmSource', 'listBuiltinProtocols'] as const
 const CLONE_ERROR_FALLBACK = '读取内置协议失败'
+const PROTOCOL_ROW_CLASS =
+  'flex flex-wrap items-center justify-between gap-3 py-3 px-1 studio-hairline-b hover:bg-[var(--studio-surface-hover)] transition-colors'
 
 /** Props accepted by {@link LlmProtocolDesignerPane}. */
 export interface LlmProtocolDesignerPaneProps {
@@ -74,8 +81,9 @@ function countProtocolReferences(gateway: LlmGatewayConfig, protocolKey: string)
     const isInModels = source.models.some(
       (entry) =>
         typeof entry !== 'string' &&
-        Boolean(entry.protocolId) &&
-        resolveCustomProtocolKey(entry.protocolId ?? '') === protocolKey,
+        entry.protocolId !== undefined &&
+        entry.protocolId.length > 0 &&
+        resolveCustomProtocolKey(entry.protocolId) === protocolKey,
     )
     if (isInProtocols || isInModels) {
       count += 1
@@ -100,11 +108,11 @@ function CustomProtocolRow(props: {
 
   return (
     <motion.div
-      initial={{ opacity: 0, y: 4 }}
-      animate={{ opacity: 1, y: 0 }}
+      initial={LLM_ROW_ENTRANCE_INITIAL}
+      animate={LLM_ROW_ENTRANCE_ANIMATE}
       transition={{ ...TRANSITION_FEATHER_SETTLE, delay: staggerDelay }}
       data-testid={`custom-protocol-row-${props.protocolKey}`}
-      className="flex flex-wrap items-center justify-between gap-3 py-3 px-1 studio-hairline-b hover:bg-[var(--studio-surface-hover)] transition-colors"
+      className={PROTOCOL_ROW_CLASS}
     >
       <div className="flex items-center gap-3 min-w-0">
         <LunarDiamondDot tone={TONE_BY_VERIFICATION[props.status]} />
@@ -156,11 +164,11 @@ function BuiltinProtocolRow(props: {
   const staggerDelay = computeRowStaggerDelay(props.index)
   return (
     <motion.div
-      initial={{ opacity: 0, y: 4 }}
-      animate={{ opacity: 1, y: 0 }}
+      initial={LLM_ROW_ENTRANCE_INITIAL}
+      animate={LLM_ROW_ENTRANCE_ANIMATE}
       transition={{ ...TRANSITION_FEATHER_SETTLE, delay: staggerDelay }}
       data-testid={`builtin-protocol-row-${props.item.protocolId}`}
-      className="flex flex-wrap items-center justify-between gap-3 py-3 px-1 studio-hairline-b hover:bg-[var(--studio-surface-hover)] transition-colors"
+      className={PROTOCOL_ROW_CLASS}
     >
       <div className="flex flex-wrap items-center gap-3 min-w-0">
         <span className="text-xs font-semibold text-[var(--studio-ink-primary)] w-40">
@@ -270,6 +278,10 @@ export function LlmProtocolDesignerPane(props: LlmProtocolDesignerPaneProps): JS
   }
 
   const builtinItems = builtinQuery.data?.items ?? []
+  const deletingProtocolName =
+    deletingKey !== null
+      ? extractCustomProtocolDisplayName(deletingKey, gateway.customProtocols[deletingKey] ?? {})
+      : ''
 
   return (
     <div className="space-y-8" data-testid="llm-protocol-designer-pane">
@@ -310,12 +322,7 @@ export function LlmProtocolDesignerPane(props: LlmProtocolDesignerPaneProps): JS
         </div>
 
         {customEntries.length === 0 ? (
-          <LlmEmptyState
-            title="还没有自定义协议"
-            description="需要接入非标准接口时，可以从内置协议创建副本，或新建一个协议。"
-            headingLevel="h4"
-            isCompact
-          />
+          <LlmEmptyState title="还没有自定义协议" headingLevel="h4" isCompact />
         ) : (
           <div className="studio-hairline-t">
             {customEntries.map(([key, rawEntry], index) => (
@@ -357,7 +364,7 @@ export function LlmProtocolDesignerPane(props: LlmProtocolDesignerPaneProps): JS
 
       <ConfirmDialog
         isOpen={deletingKey !== null}
-        title={`删除自定义协议「${deletingKey ? extractCustomProtocolDisplayName(deletingKey, gateway.customProtocols[deletingKey] ?? {}) : ''}」？`}
+        title={`删除自定义协议「${deletingProtocolName}」？`}
         description="删除后该协议将不可再被模型源选用。"
         confirmLabel="确认删除"
         tone="danger"

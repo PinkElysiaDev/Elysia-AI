@@ -44,6 +44,20 @@ function extractActionApplyValue(result: unknown): unknown {
   return result
 }
 
+const EMPTY_SECTION_FIELDS = { fields: [], isParentDisabled: false } as const
+
+function buildInitialCollapsedGroups(
+  sections: readonly ResolvedGroupSection[],
+): Readonly<Record<string, boolean>> {
+  const initial: Record<string, boolean> = {}
+  for (const section of sections) {
+    if (section.spec.collapsible && section.spec.defaultCollapsed) {
+      initial[section.spec.id] = true
+    }
+  }
+  return initial
+}
+
 function isFieldVisibleInMode(params: {
   readonly field: ResolvedFieldSpec
   readonly filterMode: 'basic' | 'advanced'
@@ -52,15 +66,14 @@ function isFieldVisibleInMode(params: {
   readonly parentPath?: readonly string[]
 }): boolean {
   const { field, filterMode, shouldIncludeAllAdvanced, rootValues, parentPath } = params
-  if (filterMode === 'basic' && field.isAdvanced) return false
-  if (filterMode === 'advanced' && !shouldIncludeAllAdvanced && !field.isAdvanced) return false
-  if (
-    field.effectiveSchema.visibleWhen !== undefined &&
-    !evaluateUiCondition(field.effectiveSchema.visibleWhen, rootValues, parentPath)
-  ) {
-    return false
-  }
-  return true
+  const isExcludedByMode =
+    (filterMode === 'basic' && field.isAdvanced) ||
+    (filterMode === 'advanced' && !shouldIncludeAllAdvanced && !field.isAdvanced)
+  if (isExcludedByMode) return false
+  return (
+    field.effectiveSchema.visibleWhen === undefined ||
+    evaluateUiCondition(field.effectiveSchema.visibleWhen, rootValues, parentPath)
+  )
 }
 
 function resolveVisibleSectionFields(params: {
@@ -77,15 +90,11 @@ function resolveVisibleSectionFields(params: {
   const flattenedObject = getFlattenedSoleObjectField(section)
 
   if (flattenedObject !== null) {
-    if (filterMode === 'basic' && flattenedObject.isAdvanced) {
-      return { fields: [], isParentDisabled: false }
-    }
-    if (
-      flattenedObject.effectiveSchema.visibleWhen !== undefined &&
-      !evaluateUiCondition(flattenedObject.effectiveSchema.visibleWhen, rootValues)
-    ) {
-      return { fields: [], isParentDisabled: false }
-    }
+    const isFlattenedHidden =
+      (filterMode === 'basic' && flattenedObject.isAdvanced) ||
+      (flattenedObject.effectiveSchema.visibleWhen !== undefined &&
+        !evaluateUiCondition(flattenedObject.effectiveSchema.visibleWhen, rootValues))
+    if (isFlattenedHidden) return EMPTY_SECTION_FIELDS
     const isParentDisabled =
       flattenedObject.effectiveSchema.disabledWhen !== undefined &&
       evaluateUiCondition(flattenedObject.effectiveSchema.disabledWhen, rootValues)
@@ -205,13 +214,11 @@ function GroupSection(props: {
 }): JSX.Element | null {
   const { section, rootValues, filterMode } = props
   const isSectionAdvanced = Boolean(section.spec.advanced)
-  if (filterMode === 'basic' && isSectionAdvanced) return null
-  if (
-    section.spec.visibleWhen !== undefined &&
-    !evaluateUiCondition(section.spec.visibleWhen, rootValues)
-  ) {
-    return null
-  }
+  const isSectionHidden =
+    (filterMode === 'basic' && isSectionAdvanced) ||
+    (section.spec.visibleWhen !== undefined &&
+      !evaluateUiCondition(section.spec.visibleWhen, rootValues))
+  if (isSectionHidden) return null
 
   const { fields: visibleFields, isParentDisabled } = resolveVisibleSectionFields({
     section,
@@ -275,7 +282,6 @@ function GroupSection(props: {
         title={titleNode}
         subtitle={section.spec.description}
         actions={actionsNode}
-        hasStar={!isCollapsible}
         isDivided={!isCollapsible}
       >
         {isCollapsible ? (
@@ -338,6 +344,24 @@ function AdvancedSchemaSection(props: {
   )
 }
 
+function ActionStatusBanner(props: {
+  readonly status: { readonly tone: 'success' | 'error'; readonly message: string } | null
+}): JSX.Element | null {
+  if (props.status === null) return null
+  const isSuccess = props.status.tone === 'success'
+  return (
+    <div
+      role={isSuccess ? 'status' : 'alert'}
+      className={`flex items-center gap-2 px-3 py-2 text-xs rounded-[var(--studio-radius-sm)] border ${
+        isSuccess ? STUDIO_TONE_CLASSES.ok : STUDIO_TONE_CLASSES.danger
+      }`}
+    >
+      <LunarDiamondDot tone={isSuccess ? 'ok' : 'danger'} sizePx={STATUS_DOT_SIZE_PX} />
+      <span>{props.status.message}</span>
+    </div>
+  )
+}
+
 /**
  * Declarative configuration form engine rendering unified full-width crystal section cards,
  * flattened single-object groups, collapsible advanced settings, conditional fields,
@@ -364,16 +388,8 @@ export function SchemaForm(props: SchemaFormProps): JSX.Element {
     readonly tone: 'success' | 'error'
     readonly message: string
   } | null>(null)
-  const [collapsedByGroup, setCollapsedByGroup] = useState<Readonly<Record<string, boolean>>>(
-    () => {
-      const initial: Record<string, boolean> = {}
-      for (const section of sections) {
-        if (section.spec.collapsible && section.spec.defaultCollapsed) {
-          initial[section.spec.id] = true
-        }
-      }
-      return initial
-    },
+  const [collapsedByGroup, setCollapsedByGroup] = useState<Readonly<Record<string, boolean>>>(() =>
+    buildInitialCollapsedGroups(sections),
   )
 
   const handleUpdateField = useCallback(
@@ -428,7 +444,7 @@ export function SchemaForm(props: SchemaFormProps): JSX.Element {
         data-schema-form-empty
         className="studio-crystal px-4 py-8 text-center text-xs text-[var(--studio-ink-muted)]"
       >
-        该插件无需额外配置项，启用后即可运行。
+        无额外配置项
       </div>
     )
   }
@@ -453,20 +469,7 @@ export function SchemaForm(props: SchemaFormProps): JSX.Element {
         </div>
       ) : null}
 
-      {actionStatus !== null ? (
-        <div
-          role={actionStatus.tone === 'error' ? 'alert' : 'status'}
-          className={`flex items-center gap-2 px-3 py-2 text-xs rounded-[var(--studio-radius-sm)] border ${
-            actionStatus.tone === 'success' ? STUDIO_TONE_CLASSES.ok : STUDIO_TONE_CLASSES.danger
-          }`}
-        >
-          <LunarDiamondDot
-            tone={actionStatus.tone === 'success' ? 'ok' : 'danger'}
-            sizePx={STATUS_DOT_SIZE_PX}
-          />
-          <span>{actionStatus.message}</span>
-        </div>
-      ) : null}
+      <ActionStatusBanner status={actionStatus} />
 
       <div className="space-y-5">
         {sections.map((section) => (

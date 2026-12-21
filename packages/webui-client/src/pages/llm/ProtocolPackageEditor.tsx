@@ -43,10 +43,11 @@ export function ProtocolPackageEditor(props: ProtocolPackageEditorProps): JSX.El
     const start = target.selectionStart
     const end = target.selectionEnd
     const nextValue = `${props.text.slice(0, start)}${TAB_SPACES}${props.text.slice(end)}`
+    const nextCursorOffset = start + TAB_SPACES.length
     props.onChangeText(nextValue)
     window.requestAnimationFrame(() => {
-      target.selectionStart = start + TAB_SPACES.length
-      target.selectionEnd = start + TAB_SPACES.length
+      target.selectionStart = nextCursorOffset
+      target.selectionEnd = nextCursorOffset
     })
   }
 
@@ -61,7 +62,7 @@ export function ProtocolPackageEditor(props: ProtocolPackageEditorProps): JSX.El
         testId="protocol-package-tabs"
       />
 
-      <div className="flex max-h-80 overflow-hidden rounded-[var(--studio-radius-sm)] border border-[var(--studio-hairline-strong)] bg-[var(--studio-surface)] focus-within:border-[var(--studio-accent-border)]">
+      <div className="flex max-h-80 overflow-hidden rounded-[var(--studio-radius-sm)] border border-[var(--studio-hairline-strong)] bg-[var(--studio-surface)] focus-within:border-[var(--studio-ink-muted)]">
         <div
           aria-hidden
           className="select-none py-2.5 px-2.5 text-right studio-mono text-[11px] leading-5 text-[var(--studio-ink-faint)] bg-[var(--studio-surface-subtle)] studio-hairline-r overflow-hidden"
@@ -78,7 +79,7 @@ export function ProtocolPackageEditor(props: ProtocolPackageEditorProps): JSX.El
           value={props.text}
           onKeyDown={handleKeyDown}
           onChange={(event) => props.onChangeText(event.target.value)}
-          className="flex-1 min-w-0 p-2.5 bg-transparent studio-mono text-[11px] leading-5 text-[var(--studio-ink-primary)] resize-none focus:outline-none overflow-y-auto"
+          className="flex-1 min-w-0 p-2.5 bg-transparent studio-mono text-[11px] leading-5 text-[var(--studio-ink-primary)] resize-none outline-none focus:outline-none focus:shadow-none overflow-y-auto"
         />
       </div>
 

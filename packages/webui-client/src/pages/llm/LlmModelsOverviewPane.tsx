@@ -58,11 +58,12 @@ function CapabilityIcon(props: {
   readonly label: string
 }): JSX.Element {
   const Icon = props.icon
+  const accessibleLabel = props.isSupported ? props.label : `未标记${props.label}`
   return (
     <span
       role="img"
-      title={props.isSupported ? props.label : `未标记${props.label}`}
-      aria-label={props.isSupported ? props.label : `未标记${props.label}`}
+      title={accessibleLabel}
+      aria-label={accessibleLabel}
       className={
         props.isSupported
           ? 'inline-flex items-center justify-center text-[var(--studio-ink-secondary)]'
@@ -139,52 +140,81 @@ function ModelsToolbar(props: {
   readonly onSearchChange: (value: string) => void
   readonly onProtocolChange: (value: string) => void
   readonly onSourceChange: (value: string) => void
-  readonly onNavigateSources: () => void
 }): JSX.Element {
   return (
-    <div className="flex flex-wrap items-center justify-between gap-3">
-      <div className="flex flex-wrap items-center gap-2.5 flex-1 min-w-0">
-        <StudioInput
-          type="search"
-          icon={Search}
-          aria-label="搜索模型或渠道"
-          value={props.searchQuery}
-          onChange={(event) => props.onSearchChange(event.target.value)}
-          placeholder="搜索模型或渠道"
-          wrapperClassName="w-56 max-w-full"
+    <div className="flex flex-wrap items-center gap-2.5 min-w-0">
+      <StudioInput
+        type="search"
+        icon={Search}
+        aria-label="搜索模型或渠道"
+        value={props.searchQuery}
+        onChange={(event) => props.onSearchChange(event.target.value)}
+        placeholder="搜索模型或渠道"
+        wrapperClassName="w-56 max-w-full"
+      />
+      {props.protocolOptions.length > MIN_PROTOCOL_FILTER_OPTIONS && (
+        <StudioSegmentedControl
+          options={props.protocolOptions}
+          value={props.selectedProtocol}
+          onChange={props.onProtocolChange}
+          layoutGroupId={PROTOCOL_FILTER_LAYOUT_GROUP}
+          ariaLabel="按协议筛选"
+          size="sm"
+          testId="llm-models-protocol-filter"
         />
-        {props.protocolOptions.length > MIN_PROTOCOL_FILTER_OPTIONS && (
-          <StudioSegmentedControl
-            options={props.protocolOptions}
-            value={props.selectedProtocol}
-            onChange={props.onProtocolChange}
-            layoutGroupId={PROTOCOL_FILTER_LAYOUT_GROUP}
-            ariaLabel="按协议筛选"
-            size="sm"
-            testId="llm-models-protocol-filter"
-          />
-        )}
-        {props.sourceOptions.length > 0 && (
-          <StudioSelect
-            aria-label="按渠道筛选"
-            size="sm"
-            value={props.selectedSource}
-            onChange={(event) => props.onSourceChange(event.target.value)}
-            wrapperClassName="w-40"
-          >
-            <option value={FILTER_ALL}>全部渠道</option>
-            {props.sourceOptions.map((source) => (
-              <option key={source.id} value={source.id}>
-                {source.label}
-              </option>
-            ))}
-          </StudioSelect>
-        )}
-      </div>
-      <StudioButton variant="secondary" size="sm" onClick={props.onNavigateSources}>
+      )}
+      {props.sourceOptions.length > 0 && (
+        <StudioSelect
+          aria-label="按渠道筛选"
+          size="sm"
+          value={props.selectedSource}
+          onChange={(event) => props.onSourceChange(event.target.value)}
+          wrapperClassName="w-40"
+        >
+          <option value={FILTER_ALL}>全部渠道</option>
+          {props.sourceOptions.map((source) => (
+            <option key={source.id} value={source.id}>
+              {source.label}
+            </option>
+          ))}
+        </StudioSelect>
+      )}
+    </div>
+  )
+}
+
+function renderEmptyStateAction(props: {
+  readonly isFilteredEmpty: boolean
+  readonly hasSources: boolean
+  readonly isReadOnly: boolean
+  readonly onClearFilters: () => void
+  readonly onNavigateSources: () => void
+  readonly onRequestAddSource: () => void
+}): JSX.Element {
+  if (props.isFilteredEmpty) {
+    return (
+      <StudioButton variant="ghost" size="sm" onClick={props.onClearFilters}>
+        清除筛选
+      </StudioButton>
+    )
+  }
+  if (props.hasSources) {
+    return (
+      <StudioButton variant="primary" size="md" onClick={props.onNavigateSources}>
         管理模型源
       </StudioButton>
-    </div>
+    )
+  }
+  return (
+    <StudioButton
+      variant="primary"
+      size="md"
+      icon={Plus}
+      disabled={props.isReadOnly}
+      onClick={props.onRequestAddSource}
+    >
+      添加模型源
+    </StudioButton>
   )
 }
 
@@ -196,35 +226,13 @@ function ModelsEmptyState(props: {
   readonly onNavigateSources: () => void
   readonly onRequestAddSource: () => void
 }): JSX.Element {
-  const description = props.isFilteredEmpty
-    ? undefined
-    : props.hasSources
-      ? '当前模型源尚未启用或未添加模型，前往管理页检查设置。'
-      : '添加一个模型源后，这里会列出它提供的全部模型。'
-  const action = props.isFilteredEmpty ? (
-    <StudioButton variant="ghost" size="sm" onClick={props.onClearFilters}>
-      清除筛选
-    </StudioButton>
-  ) : props.hasSources ? (
-    <StudioButton variant="primary" size="md" onClick={props.onNavigateSources}>
-      管理模型源
-    </StudioButton>
-  ) : (
-    <StudioButton
-      variant="primary"
-      size="md"
-      icon={Plus}
-      disabled={props.isReadOnly}
-      onClick={props.onRequestAddSource}
-    >
-      添加模型源
-    </StudioButton>
-  )
+  const description =
+    !props.isFilteredEmpty && props.hasSources ? '模型源尚未启用或未添加模型' : undefined
   return (
     <LlmEmptyState
       title={props.isFilteredEmpty ? '没有匹配的模型' : '还没有可用模型'}
       description={description}
-      action={action}
+      action={renderEmptyStateAction(props)}
     />
   )
 }
@@ -248,22 +256,19 @@ function ModelRow(props: {
   return (
     <StudioTableRow className="group hover:bg-[var(--studio-surface-hover)]">
       <StudioTableCell>
-        <div className="flex items-center gap-2.5 min-w-0">
-          {props.isDefault && <LunarDiamondDot tone="pulse" label="默认对话模型" />}
-          <div className="min-w-0">
-            <div className="flex items-center gap-2">
-              <span className="text-xs font-semibold text-[var(--studio-ink-primary)] truncate">
-                {model.displayName || model.modelName}
+        <div className="min-w-0">
+          <div className="flex items-center gap-2">
+            <span className="text-xs font-semibold text-[var(--studio-ink-primary)] truncate">
+              {model.displayName || model.modelName}
+            </span>
+            {props.isDefault && (
+              <span className="inline-flex items-center h-4 px-1.5 rounded-[var(--studio-radius-xs)] border border-[var(--studio-pulse-border)] bg-[var(--studio-pulse-soft)] text-[10px] font-medium text-[var(--studio-pulse)]">
+                默认
               </span>
-              {props.isDefault && (
-                <span className="inline-flex items-center h-4 px-1.5 rounded-[var(--studio-radius-xs)] border border-[var(--studio-pulse-border)] bg-[var(--studio-pulse-soft)] text-[10px] font-medium text-[var(--studio-pulse)]">
-                  默认
-                </span>
-              )}
-            </div>
-            <div className="studio-mono text-[11px] text-[var(--studio-ink-faint)] truncate">
-              {model.id}
-            </div>
+            )}
+          </div>
+          <div className="studio-mono text-[11px] text-[var(--studio-ink-faint)] truncate">
+            {model.id}
           </div>
         </div>
       </StudioTableCell>
@@ -440,10 +445,10 @@ export function LlmModelsOverviewPane(props: LlmModelsOverviewPaneProps): JSX.El
   const filteredModels = useMemo(() => {
     const trimmedKeyword = searchQuery.trim().toLowerCase()
     return models.filter((model) => {
-      if (selectedProtocol !== FILTER_ALL && resolveModelProtocolId(model) !== selectedProtocol) {
-        return false
-      }
-      if (selectedSource !== FILTER_ALL && model.providerId !== selectedSource) {
+      if (
+        (selectedProtocol !== FILTER_ALL && resolveModelProtocolId(model) !== selectedProtocol) ||
+        (selectedSource !== FILTER_ALL && model.providerId !== selectedSource)
+      ) {
         return false
       }
       if (trimmedKeyword.length === 0) return true
@@ -497,7 +502,6 @@ export function LlmModelsOverviewPane(props: LlmModelsOverviewPaneProps): JSX.El
           onSearchChange={setSearchQuery}
           onProtocolChange={setSelectedProtocol}
           onSourceChange={setSelectedSource}
-          onNavigateSources={props.onNavigateSources}
         />
       )}
 

@@ -3,10 +3,15 @@
  */
 
 import type { JSX, ReactNode } from 'react'
-import { CrossedLatticeWatermark } from '../../components/ui/index.ts'
 
 const ROW_STAGGER_STEP_SECONDS = 0.03
 const MAX_STAGGER_ROWS = 12
+
+/** Shared initial motion pose for staggered hairline rows inside LLM workbench panes. */
+export const LLM_ROW_ENTRANCE_INITIAL = { opacity: 0, y: 4 } as const
+
+/** Shared settled motion pose for staggered hairline rows inside LLM workbench panes. */
+export const LLM_ROW_ENTRANCE_ANIMATE = { opacity: 1, y: 0 } as const
 
 /**
  * Compute capped entrance stagger delay for hairline table and list rows.
@@ -25,7 +30,7 @@ export interface LlmEmptyStateProps {
 }
 
 /**
- * Centered empty state rendered over the subtle crossed-lattice watermark.
+ * Centered empty state rendered cleanly inside LLM workbench panes.
  */
 export function LlmEmptyState(props: LlmEmptyStateProps): JSX.Element {
   const Heading = props.headingLevel ?? 'h3'
@@ -35,10 +40,9 @@ export function LlmEmptyState(props: LlmEmptyStateProps): JSX.Element {
 
   return (
     <div
-      className={`relative ${paddingClass} px-6 flex flex-col items-center justify-center text-center overflow-hidden rounded-[var(--studio-radius-md)]`}
+      className={`${paddingClass} px-6 flex flex-col items-center justify-center text-center rounded-[var(--studio-radius-md)]`}
     >
-      <CrossedLatticeWatermark />
-      <div className="relative z-10 max-w-sm space-y-2.5">
+      <div className="max-w-sm space-y-2.5">
         <Heading className={headingClass}>{props.title}</Heading>
         {props.description !== undefined && (
           <p className="text-xs leading-relaxed text-[var(--studio-ink-muted)]">

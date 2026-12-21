@@ -7,12 +7,7 @@ import {
   getNestedPathValue,
   setNestedPathValue,
 } from '../../lib/ui-condition.ts'
-import {
-  CelestialStarIcon,
-  StudioBadge,
-  type StudioBadgeTone,
-  StudioSettingRow,
-} from '../ui/index.ts'
+import { StudioBadge, type StudioBadgeTone, StudioSettingRow } from '../ui/index.ts'
 import { renderScalarWidget } from './ScalarWidgets.tsx'
 import {
   type JsonSchemaNode,
@@ -41,8 +36,6 @@ const STACKED_WIDGETS: ReadonlySet<SchemaWidgetKind> = new Set([
   'code',
   'multi-select',
 ])
-
-const SUBSECTION_STAR_SIZE_PX = 11
 
 /** Props accepted by {@link FieldRenderer}. */
 export interface FieldRendererProps {
@@ -132,6 +125,54 @@ export function NestedObjectFields(props: {
   )
 }
 
+function ObjectFieldSection(props: {
+  readonly fieldProps: FieldRendererProps
+  readonly isRequired: boolean
+  readonly isDisabled: boolean
+  readonly fieldError: string | undefined
+  readonly metaTrailing: JSX.Element | undefined
+}): JSX.Element {
+  const { fieldProps, isRequired, isDisabled, fieldError, metaTrailing } = props
+  const { field, rootValues } = fieldProps
+  return (
+    <div data-field-path={field.dottedPath} data-schema-widget="object" className="w-full">
+      <div className="w-full px-5 py-3 bg-[var(--studio-surface-subtle)]/65 studio-hairline-b space-y-0.5">
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-[13px] font-medium text-[var(--studio-ink-primary)]">
+            {field.label}
+            {renderRequiredMark(isRequired)}
+          </span>
+          {metaTrailing}
+        </div>
+        {field.description ? (
+          <p className="text-xs leading-relaxed text-[var(--studio-ink-muted)]">
+            {field.description}
+          </p>
+        ) : null}
+        {fieldError ? (
+          <p role="alert" className="mt-1 text-xs text-[var(--studio-danger)]">
+            {fieldError}
+          </p>
+        ) : null}
+      </div>
+      <NestedObjectFields
+        objectSchema={field.effectiveSchema}
+        parentPath={field.path}
+        rootValues={rootValues}
+        projectedSchema={fieldProps.projectedSchema}
+        rpcClient={fieldProps.rpcClient}
+        entryId={fieldProps.entryId}
+        isReadOnly={fieldProps.isReadOnly}
+        isParentDisabled={isDisabled}
+        shouldShowAdvanced={fieldProps.shouldShowAdvanced}
+        fieldErrors={fieldProps.fieldErrors}
+        onUpdateField={fieldProps.onUpdateField}
+        onNotify={fieldProps.onNotify}
+      />
+    </div>
+  )
+}
+
 /**
  * Render a single schema field as a 100%-width {@link StudioSettingRow} or a full-width
  * nested object sub-section banner, eliminating jagged columns and vertical left stripes.
@@ -141,13 +182,11 @@ export function FieldRenderer(props: FieldRendererProps): JSX.Element | null {
   const { field, rootValues } = props
   const parentPath = field.path.slice(0, -1)
 
-  if (field.isAdvanced && !props.shouldShowAdvanced) return null
-  if (
-    field.effectiveSchema.visibleWhen !== undefined &&
-    !evaluateUiCondition(field.effectiveSchema.visibleWhen, rootValues, parentPath)
-  ) {
-    return null
-  }
+  const isFieldHidden =
+    (field.isAdvanced && !props.shouldShowAdvanced) ||
+    (field.effectiveSchema.visibleWhen !== undefined &&
+      !evaluateUiCondition(field.effectiveSchema.visibleWhen, rootValues, parentPath))
+  if (isFieldHidden) return null
 
   const isConditionallyDisabled =
     field.effectiveSchema.disabledWhen !== undefined &&
@@ -167,42 +206,13 @@ export function FieldRenderer(props: FieldRendererProps): JSX.Element | null {
 
   if (field.widget === 'object') {
     return (
-      <div data-field-path={field.dottedPath} data-schema-widget="object" className="w-full">
-        <div className="w-full px-5 py-3 bg-[var(--studio-surface-subtle)]/65 studio-hairline-b space-y-0.5">
-          <div className="flex flex-wrap items-center gap-2">
-            <CelestialStarIcon sizePx={SUBSECTION_STAR_SIZE_PX} />
-            <span className="text-[13px] font-medium text-[var(--studio-ink-primary)]">
-              {field.label}
-              {renderRequiredMark(isRequired)}
-            </span>
-            {metaTrailing}
-          </div>
-          {field.description ? (
-            <p className="text-xs leading-relaxed text-[var(--studio-ink-muted)] pl-[19px]">
-              {field.description}
-            </p>
-          ) : null}
-          {fieldError ? (
-            <p role="alert" className="mt-1 text-xs text-[var(--studio-danger)] pl-[19px]">
-              {fieldError}
-            </p>
-          ) : null}
-        </div>
-        <NestedObjectFields
-          objectSchema={field.effectiveSchema}
-          parentPath={field.path}
-          rootValues={rootValues}
-          projectedSchema={props.projectedSchema}
-          rpcClient={props.rpcClient}
-          entryId={props.entryId}
-          isReadOnly={props.isReadOnly}
-          isParentDisabled={isDisabled}
-          shouldShowAdvanced={props.shouldShowAdvanced}
-          fieldErrors={props.fieldErrors}
-          onUpdateField={props.onUpdateField}
-          onNotify={props.onNotify}
-        />
-      </div>
+      <ObjectFieldSection
+        fieldProps={props}
+        isRequired={isRequired}
+        isDisabled={isDisabled}
+        fieldError={fieldError}
+        metaTrailing={metaTrailing}
+      />
     )
   }
 

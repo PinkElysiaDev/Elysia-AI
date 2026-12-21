@@ -1,7 +1,7 @@
 import type { ControlPlaneInstalledPluginSummary } from '@elysia-ai/webui/contracts'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Loader2, RefreshCw, Search, Store, X } from 'lucide-react'
-import { AnimatePresence, motion, useReducedMotion } from 'motion/react'
+import { motion, useReducedMotion } from 'motion/react'
 import { type JSX, useMemo, useState } from 'react'
 import { PluginCatalogCard } from '../components/plugins/PluginCatalogCard.tsx'
 import {
@@ -237,12 +237,17 @@ export function PluginsHubPage(props: PluginsHubPageProps): JSX.Element {
     [allItems.length, countsByCategory],
   )
 
+  const isMarketTab = activeTab === MARKET_HUB_TAB
   const filteredItems = useMemo(() => {
-    if (activeTab === MARKET_HUB_TAB) return []
+    if (isMarketTab) return []
     const lowerQuery = keyword.trim().toLowerCase()
     return allItems.filter((item) => {
-      if (activeTab !== DEFAULT_HUB_TAB && item.manifest.category !== activeTab) return false
-      if (isConfiguredOnly && item.entries.length === 0) return false
+      if (
+        (activeTab !== DEFAULT_HUB_TAB && item.manifest.category !== activeTab) ||
+        (isConfiguredOnly && item.entries.length === 0)
+      ) {
+        return false
+      }
       if (lowerQuery.length === 0) return true
       return (
         item.packageName.toLowerCase().includes(lowerQuery) ||
@@ -250,78 +255,64 @@ export function PluginsHubPage(props: PluginsHubPageProps): JSX.Element {
         item.description.toLowerCase().includes(lowerQuery)
       )
     })
-  }, [activeTab, allItems, isConfiguredOnly, keyword])
+  }, [activeTab, allItems, isConfiguredOnly, isMarketTab, keyword])
 
   const paneTransition = pickTransition(isReducedMotion, TRANSITION_FEATHER_SETTLE)
 
   return (
-    <StudioPageContainer testId="plugins-hub-page" hasWatermark className="min-h-full">
+    <StudioPageContainer testId="plugins-hub-page" className="min-h-full">
       <div className="space-y-4">
         <StudioPageHeader title="插件中心" hasDivider={false} />
-        <div className="studio-hairline-b">
-          <StudioTabStrip
-            items={tabItems}
-            activeId={activeTab}
-            layoutGroupId={HUB_TABS_LAYOUT_ID}
-            ariaLabel="插件分类标签"
-            onSelect={(tabId) => handleSelectTab(tabId as PluginsHubTab)}
-          />
-        </div>
+        <StudioTabStrip
+          items={tabItems}
+          activeId={activeTab}
+          layoutGroupId={HUB_TABS_LAYOUT_ID}
+          ariaLabel="插件分类标签"
+          onSelect={(tabId) => handleSelectTab(tabId as PluginsHubTab)}
+        />
       </div>
 
-      <div>
-        <AnimatePresence mode="wait">
-          {activeTab === MARKET_HUB_TAB ? (
-            <motion.div
-              key="market"
-              variants={TAB_PANE_VARIANTS}
-              initial="hidden"
-              animate="visible"
-              exit="exit"
-              transition={paneTransition}
-            >
-              <PluginMarketPanel
-                rpcClient={props.rpcClient}
-                isReadOnly={props.isReadOnly}
-                onOpenInstalledPlugin={(packageName) =>
-                  props.onOpenPluginPage(packageName, undefined, DEFAULT_PLUGIN_OPEN_TAB)
-                }
-              />
-            </motion.div>
-          ) : (
-            <motion.div
-              key="catalog"
-              variants={TAB_PANE_VARIANTS}
-              initial="hidden"
-              animate="visible"
-              exit="exit"
-              transition={paneTransition}
-              className="space-y-4"
-            >
-              <CatalogFilterBar
-                keyword={keyword}
-                isConfiguredOnly={isConfiguredOnly}
-                isFetching={catalogQuery.isFetching}
-                onKeywordChange={setKeyword}
-                onConfiguredOnlyChange={setIsConfiguredOnly}
-                onRefresh={() => void catalogQuery.refetch()}
-              />
-              <PluginCatalogGrid
-                items={filteredItems}
-                isPending={catalogQuery.isPending}
-                error={catalogQuery.error}
-                isReadOnly={props.isReadOnly}
-                isToggling={quickToggleMutation.isPending}
-                onOpenMarket={() => handleSelectTab(MARKET_HUB_TAB)}
-                onOpenPluginPage={props.onOpenPluginPage}
-                onQuickToggle={(entryId, isEnabled) =>
-                  quickToggleMutation.mutate({ id: entryId, enabled: isEnabled })
-                }
-              />
-            </motion.div>
-          )}
-        </AnimatePresence>
-      </div>
+      <motion.div
+        key={activeTab}
+        variants={TAB_PANE_VARIANTS}
+        initial="hidden"
+        animate="visible"
+        transition={paneTransition}
+        className={isMarketTab ? undefined : 'space-y-4'}
+      >
+        {isMarketTab ? (
+          <PluginMarketPanel
+            rpcClient={props.rpcClient}
+            isReadOnly={props.isReadOnly}
+            onOpenInstalledPlugin={(packageName) =>
+              props.onOpenPluginPage(packageName, undefined, DEFAULT_PLUGIN_OPEN_TAB)
+            }
+          />
+        ) : (
+          <>
+            <CatalogFilterBar
+              keyword={keyword}
+              isConfiguredOnly={isConfiguredOnly}
+              isFetching={catalogQuery.isFetching}
+              onKeywordChange={setKeyword}
+              onConfiguredOnlyChange={setIsConfiguredOnly}
+              onRefresh={() => void catalogQuery.refetch()}
+            />
+            <PluginCatalogGrid
+              items={filteredItems}
+              isPending={catalogQuery.isPending}
+              error={catalogQuery.error}
+              isReadOnly={props.isReadOnly}
+              isToggling={quickToggleMutation.isPending}
+              onOpenMarket={() => handleSelectTab(MARKET_HUB_TAB)}
+              onOpenPluginPage={props.onOpenPluginPage}
+              onQuickToggle={(entryId, isEnabled) =>
+                quickToggleMutation.mutate({ id: entryId, enabled: isEnabled })
+              }
+            />
+          </>
+        )}
+      </motion.div>
     </StudioPageContainer>
   )
 }

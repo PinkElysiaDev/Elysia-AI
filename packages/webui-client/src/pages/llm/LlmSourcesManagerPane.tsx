@@ -30,7 +30,12 @@ import {
   resolveKeyForDiscovery,
   summarizeSourceWireOverrides,
 } from './llm-rpc.ts'
-import { computeRowStaggerDelay, LlmEmptyState } from './llm-shared.tsx'
+import {
+  computeRowStaggerDelay,
+  LLM_ROW_ENTRANCE_ANIMATE,
+  LLM_ROW_ENTRANCE_INITIAL,
+  LlmEmptyState,
+} from './llm-shared.tsx'
 import { useLlmGatewayConfig } from './use-llm-gateway.ts'
 
 const DISCOVER_ERROR_FALLBACK = '获取模型列表失败'
@@ -93,8 +98,8 @@ function SourceRow(props: {
 
   return (
     <motion.div
-      initial={{ opacity: 0, y: 4 }}
-      animate={{ opacity: 1, y: 0 }}
+      initial={LLM_ROW_ENTRANCE_INITIAL}
+      animate={LLM_ROW_ENTRANCE_ANIMATE}
       transition={{ ...TRANSITION_FEATHER_SETTLE, delay: staggerDelay }}
       data-testid={`llm-source-row-${source.sourceId}`}
       className="studio-hairline-b"
@@ -124,9 +129,9 @@ function SourceRow(props: {
         </div>
 
         <div className="flex flex-wrap items-center gap-1">
-          {source.protocols.map((protocol, idx) => (
+          {source.protocols.map((protocol, protocolIndex) => (
             <span
-              key={`${protocol.protocolId}-${String(idx)}`}
+              key={`${protocol.protocolId}-${String(protocolIndex)}`}
               className={`inline-flex items-center h-5 px-2 rounded-[var(--studio-radius-xs)] border text-[11px] ${
                 protocol.enabled === false
                   ? 'border-[var(--studio-hairline)] text-[var(--studio-ink-faint)] opacity-60'
@@ -347,7 +352,6 @@ export function LlmSourcesManagerPane(props: LlmSourcesManagerPaneProps): JSX.El
       {sources.length === 0 ? (
         <LlmEmptyState
           title="还没有模型源"
-          description="添加一个模型源后，即可接入对应的模型服务与可用模型。"
           action={
             <StudioButton
               variant="primary"
