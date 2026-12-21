@@ -57,7 +57,7 @@ export function StudioCheckbox(props: StudioCheckboxProps): JSX.Element {
           aria-label={props.ariaLabel}
           data-testid={props.testId}
           onChange={(event) => props.onCheckedChange(event.target.checked)}
-          className="peer sr-only"
+          className="peer absolute inset-0 z-10 m-0 h-full w-full cursor-pointer opacity-0 disabled:cursor-not-allowed"
         />
         <span
           aria-hidden
