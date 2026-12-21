@@ -332,10 +332,7 @@ test.describe('WebUI 3.0 Agent-First Onboarding & Per-Plugin Workbench E2E', () 
     await expect(page.getByTestId('quick-setup-endpoint-preview')).toHaveCount(0)
     const baseUrlInput = page.getByTestId('quick-setup-base-url')
     await baseUrlInput.focus()
-    const inputBoxShadow = await baseUrlInput.evaluate(
-      (element) => window.getComputedStyle(element).boxShadow,
-    )
-    expect(inputBoxShadow).not.toContain('3px')
+    await expect(baseUrlInput).not.toHaveCSS('box-shadow', /3px/)
     await baseUrlInput.fill(mockOpenAi.baseUrl)
     await expect(page.getByTestId('quick-setup-endpoint-preview')).toContainText(
       `POST ${mockOpenAi.baseUrl}${OPENAI_CHAT_COMPLETIONS_SUFFIX}`,
