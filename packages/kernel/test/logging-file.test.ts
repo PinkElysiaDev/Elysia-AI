@@ -466,7 +466,9 @@ describe('runtime.log.file daily NDJSON sink, L1 hot toggle, and prettyLogs', ()
       expect(booted.kernel.logBuffer.capacity).toBe(100)
       const afterShrink = booted.kernel.logBuffer.queryAfter(0)
       expect(afterShrink.items).toHaveLength(100)
-      expect(afterShrink.items.at(-1)?.message).toBe('msg-150')
+      expect(afterShrink.items.filter((item) => item.scope === 'ring').at(-1)?.message).toBe(
+        'msg-150',
+      )
 
       await booted.config.patch({
         expectedRev: booted.config.getSnapshot().rev,

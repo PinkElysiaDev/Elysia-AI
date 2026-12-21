@@ -27,6 +27,9 @@ const DEFAULT_CONFIG_PORT = 5140
 const EPHEMERAL_PORT = 0
 const SMALL_REPLAY_CAPACITY = 10
 const VOLATILE_BURST_COUNT = 25
+const LOG_FLOOD_COUNT = 250
+const BASELINE_LOGS_LIMIT = 200
+const HTTP_STATUS_NOT_FOUND = 404
 const DEFAULT_FRAME_WAIT_MS = 3_000
 
 interface WsTestHarness {
@@ -620,5 +623,56 @@ describe('EventSeqRingBuffer & /api/ws Incremental Sync / Volatile Backpressure'
 
     await chatSubscriber.close()
     await nonChatSubscriber.close()
+  })
+
+  it('sends the newest 200 logs in ascending seq order on WS baseline and logs failed RPC calls', async () => {
+    const harness = await createWsHarness({ replayBufferSize: SMALL_REPLAY_CAPACITY })
+    for (let index = 1; index <= LOG_FLOOD_COUNT; index += 1) {
+      harness.kernel.logBuffer.push({
+        timestamp: Date.now(),
+        level: 'info',
+        scope: 'test-flood',
+        message: `log-item-${String(index)}`,
+      })
+    }
+
+    const headers = { Cookie: harness.cookiePair, Origin: harness.baseUrl }
+    const client = await openAuthenticatedWs(harness.wsUrl, headers)
+    client.send({ type: 'hello', lastSeq: null, topics: ALL_WS_TOPICS })
+    const baselineFrame = await client.waitForFrame((frame) => frame.type === 'baseline')
+    expect(baselineFrame.type).toBe('baseline')
+    if (baselineFrame.type === 'baseline') {
+      const recentLogs = baselineFrame.baseline.recentLogs
+      expect(recentLogs).toHaveLength(BASELINE_LOGS_LIMIT)
+      expect(recentLogs[0]?.message).toBe(
+        `log-item-${String(LOG_FLOOD_COUNT - BASELINE_LOGS_LIMIT + 1)}`,
+      )
+      expect(recentLogs.at(-1)?.message).toBe(`log-item-${String(LOG_FLOOD_COUNT)}`)
+      for (let index = 1; index < recentLogs.length; index += 1) {
+        expect((recentLogs[index]?.seq ?? 0) > (recentLogs[index - 1]?.seq ?? 0)).toBe(true)
+      }
+    }
+    await client.close()
+
+    // Failed authenticated RPC must be logged to ctx.logger('webui') / logBuffer.
+    const rpcRes = await fetch(`${harness.baseUrl}/api/rpc/nonexistent/method`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        Cookie: harness.cookiePair,
+        Origin: harness.baseUrl,
+      },
+      body: JSON.stringify({}),
+    })
+    expect(rpcRes.status).toBe(HTTP_STATUS_NOT_FOUND)
+    const logged = harness.kernel.logBuffer
+      .queryAfter(0)
+      .items.find(
+        (entry) =>
+          entry.scope === 'webui' &&
+          entry.level === 'warn' &&
+          entry.message.includes('nonexistent/method'),
+      )
+    expect(logged).toBeDefined()
   })
 })

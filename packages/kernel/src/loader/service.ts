@@ -2,7 +2,7 @@ import type { z } from 'zod'
 import { collectChangedJsonPaths } from '../config/diff-tier.ts'
 import { toJsonPointer } from '../config/parser.ts'
 import { collectSchemaSecretPaths, resolveConfigFieldMeta } from '../config/schema.ts'
-import { AsyncSerialMutex } from '../config/service.ts'
+import { AsyncSerialMutex, createValidationRejectionError } from '../config/service.ts'
 import {
   ConfigDomainError,
   type ConfigEntry,
@@ -47,6 +47,7 @@ import { isWhenExpressionSatisfied, type WhenEvalContext } from './when-evaluato
 
 const LOADER_SERVICE_KEY = 'loader' as const
 const CONFIG_SERVICE_KEY = 'config' as const
+const CONFIG_LOGGER_SCOPE = 'config'
 const FILTERS_SERVICE_KEY = 'filters' as const
 const LOADER_LOGGER_SCOPE = 'loader'
 const LOADER_EFFECT_LABEL = 'loader:reconciler'
@@ -619,13 +620,30 @@ export class LoaderServiceImpl extends Service implements LoaderService {
     const configService = this.ctx.get(CONFIG_SERVICE_KEY, true) as ConfigService
     const snapshot = configService.getSnapshot()
     const entryIndex = snapshot.data.entries.findIndex((entry) => entry.id === id)
-    if (entryIndex < 0) {
+    const entry = snapshot.data.entries[entryIndex]
+    if (entry === undefined) {
       throw new ElysiaError({
         code: KernelErrorCode.RECONCILE_FAILED,
         domain: ErrorDomain.KERNEL,
         message: `Entry "${id}" not found in configuration`,
         httpStatus: HTTP_STATUS_NOT_FOUND,
       })
+    }
+    if (isEnabled) {
+      const issues = await this.validateEntryConfig(
+        entry.plugin,
+        entry.config,
+        toJsonPointer(['entries', entryIndex, 'config']),
+      )
+      if (issues.length > 0) {
+        this.ctx
+          .logger(CONFIG_LOGGER_SCOPE)
+          .warn(
+            { entryId: id, plugin: entry.plugin, issueCount: issues.length },
+            `启用插件实例「${id}」(${entry.plugin}) 失败：请先补全必填配置`,
+          )
+        throw createValidationRejectionError(issues)
+      }
     }
     await configService.patch({
       expectedRev: snapshot.rev,

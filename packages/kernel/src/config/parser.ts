@@ -21,6 +21,9 @@ import {
 /** Default logical file path attached to diagnostics when callers omit one. */
 export const DEFAULT_CONFIG_FILE_PATH = 'elysia.config.json'
 
+/** Synthetic file path label attached to plugin-scoped config validation issues without a file line. */
+export const SYNTHETIC_PLUGIN_CONFIG_FILE = '<plugin-config>'
+
 /** Hard upper bound on container nesting depth for JSONC parsing and secret resolution. */
 export const MAX_CONFIG_NESTING_DEPTH = 64
 
@@ -674,9 +677,11 @@ export function formatValidationIssues(issues: readonly ConfigValidationIssue[])
 
   for (const [index, issue] of issues.entries()) {
     const pointerDisplay = issue.jsonPointer || POINTER_SEPARATOR
-    lines.push(
-      `  ${String(index + ONE_BASED_OFFSET)}) ${issue.filePath}:${String(issue.line)}:${String(issue.column)}  (pointer: ${pointerDisplay})`,
-    )
+    const locationHeader =
+      issue.filePath === SYNTHETIC_PLUGIN_CONFIG_FILE
+        ? `字段路径：${pointerDisplay}`
+        : `${issue.filePath}:${String(issue.line)}:${String(issue.column)}  (pointer: ${pointerDisplay})`
+    lines.push(`  ${String(index + ONE_BASED_OFFSET)}) ${locationHeader}`)
     lines.push(`     原因：${issue.message}`)
     if (issue.suggestion) {
       lines.push(`     修复：${issue.suggestion}`)

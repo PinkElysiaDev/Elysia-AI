@@ -9,6 +9,7 @@ import { type ConfigDiffResult, computeConfigDiff, isJsonValueEqual } from './di
 import {
   formatValidationIssues,
   fromJsonPointer,
+  SYNTHETIC_PLUGIN_CONFIG_FILE,
   toJsonPointer,
   validateConfigDocument,
 } from './parser.ts'
@@ -66,6 +67,8 @@ const LOADER_SERVICE_KEY = 'loader' as const
 const CONFIG_LOGGER_SCOPE = 'config'
 const CONFIG_RECONCILED_EVENT = 'config/reconciled' as const
 const INITIAL_REVISION = 1
+const SYNTHETIC_ISSUE_POSITION = 1
+const ENTRY_CONFIG_PROPERTY = 'config'
 const FILE_ENCODING = 'utf8'
 const DEFAULT_DISK_RELOAD_ACTOR = 'disk:watcher'
 const SECRET_UPDATE_ACTOR = 'config:secret'
@@ -203,7 +206,14 @@ function readValueAtPointer(rootValue: unknown, pointer: string): unknown {
   return current
 }
 
-function createValidationRejectionError(issues: readonly ConfigValidationIssue[]): Error {
+/**
+ * Convert structured configuration validation issues into the canonical rejection error
+ * (`ElysiaError` for secret issues or `ConfigParseError` for syntax/schema issues).
+ *
+ * @param issues - Structured validation issues returned by config or plugin schema checks.
+ * @returns Canonical error instance ready to throw to RPC or CLI callers.
+ */
+export function createValidationRejectionError(issues: readonly ConfigValidationIssue[]): Error {
   const primaryCode = issues[0]?.code
   const formattedMessage = formatValidationIssues(issues)
   if (primaryCode === ConfigErrorCode.SECRET_NOT_FOUND) {
@@ -235,6 +245,43 @@ function createValidationRejectionError(issues: readonly ConfigValidationIssue[]
     message: formattedMessage,
     issues,
   })
+}
+
+function isPlainConfigObject(value: unknown): boolean {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) return false
+  const prototype: unknown = Object.getPrototypeOf(value)
+  return prototype === Object.prototype || prototype === null
+}
+
+function createPluginConfigValidationError(pointer: string, message: string): Error {
+  return createValidationRejectionError([
+    {
+      code: ConfigErrorCode.VALIDATION_FAILED,
+      filePath: SYNTHETIC_PLUGIN_CONFIG_FILE,
+      line: SYNTHETIC_ISSUE_POSITION,
+      column: SYNTHETIC_ISSUE_POSITION,
+      jsonPointer: pointer,
+      message,
+    },
+  ])
+}
+
+function assertPlainConfigObject(config: unknown, pointer: string): void {
+  if (!isPlainConfigObject(config)) {
+    throw createPluginConfigValidationError(pointer, '插件配置必须是一个可序列化的 JSON 对象')
+  }
+  try {
+    JSON.stringify(config)
+  } catch {
+    throw createPluginConfigValidationError(
+      pointer,
+      '插件配置包含无法序列化为 JSON 的值（例如循环引用或 BigInt）',
+    )
+  }
+}
+
+function buildEntryConfigPointer(entryIndex: number): string {
+  return toJsonPointer(['entries', entryIndex, ENTRY_CONFIG_PROPERTY])
 }
 
 function hasDatabaseChange(changedPointers: readonly string[]): boolean {
@@ -361,7 +408,11 @@ export class ConfigServiceImpl extends Service implements ConfigService {
 
   /** Execute the 6-step optimistic-locked, comment-preserving configuration patch protocol. */
   async patch(request: ConfigPatchRequest): Promise<ConfigPatchResult> {
-    return this.writeMutex.runExclusive(() => this.executePatch(request))
+    return this.writeMutex.runExclusive(async () => {
+      const result = await this.executePatch(request)
+      this.logConfigMutation(`已更新配置：${request.summary}`, result.rev, request.dryRun)
+      return result
+    })
   }
 
   /**
@@ -369,10 +420,14 @@ export class ConfigServiceImpl extends Service implements ConfigService {
    * revision checking, secret resolution, backup creation, and full L0/L1/L2 reconciliation.
    */
   async replaceRawJsonc(request: ConfigRawReplaceRequest): Promise<ConfigPatchResult> {
-    return this.writeMutex.runExclusive(() => this.executeRawReplace(request))
+    return this.writeMutex.runExclusive(async () => {
+      const result = await this.executeRawReplace(request)
+      this.logConfigMutation(`已替换配置：${request.summary}`, result.rev, request.dryRun)
+      return result
+    })
   }
 
-  /** Create a new plugin entry with pre-write Zod schema validation. */
+  /** Create a new plugin entry with pre-write Zod schema validation (skipped for disabled drafts). */
   async createEntry(request: ConfigCreateEntryRequest): Promise<ConfigPatchResult> {
     return this.writeMutex.runExclusive(async () => {
       const active = this.requireState()
@@ -384,6 +439,9 @@ export class ConfigServiceImpl extends Service implements ConfigService {
           httpStatus: HTTP_STATUS_CONFLICT,
         })
       }
+      const pointerPrefix = buildEntryConfigPointer(active.rawConfig.entries.length)
+      const normalizedConfig = request.entry.config ?? {}
+      assertPlainConfigObject(normalizedConfig, pointerPrefix)
       const normalizedEntry = {
         id: request.entry.id,
         plugin: request.entry.plugin,
@@ -392,15 +450,18 @@ export class ConfigServiceImpl extends Service implements ConfigService {
         ...(request.entry.group !== undefined ? { group: request.entry.group } : {}),
         ...(request.entry.when !== undefined ? { when: request.entry.when } : {}),
         ...(request.entry.filter !== undefined ? { filter: request.entry.filter } : {}),
-        config: request.entry.config ?? {},
+        config: normalizedConfig,
       }
-      await this.preValidatePluginEntryConfig(
-        normalizedEntry.plugin,
-        normalizedEntry.config,
-        `/entries/${String(active.rawConfig.entries.length)}/config`,
-      )
+      // Allow saving unconfigured / partial draft entries while disabled (`enabled: false`).
+      if (normalizedEntry.enabled) {
+        await this.preValidatePluginEntryConfig(
+          normalizedEntry.plugin,
+          normalizedEntry.config,
+          pointerPrefix,
+        )
+      }
       const nextEntries = [...active.rawConfig.entries, normalizedEntry]
-      return this.executePatch({
+      const result = await this.executePatch({
         expectedRev: request.expectedRev,
         actor: request.actor,
         summary: request.summary ?? `Add plugin entry "${normalizedEntry.id}"`,
@@ -408,6 +469,13 @@ export class ConfigServiceImpl extends Service implements ConfigService {
         dryRun: request.dryRun,
         allowThreeWayMerge: false,
       })
+      const draftTag = normalizedEntry.enabled ? '' : '（草稿，未启用）'
+      this.logConfigMutation(
+        `已创建插件实例「${normalizedEntry.id}」(${normalizedEntry.plugin})${draftTag}`,
+        result.rev,
+        request.dryRun,
+      )
+      return result
     })
   }
 
@@ -433,12 +501,17 @@ export class ConfigServiceImpl extends Service implements ConfigService {
           httpStatus: HTTP_STATUS_FORBIDDEN,
         })
       }
+      const pointerPrefix = buildEntryConfigPointer(entryIndex)
       if (request.patch.config !== undefined) {
-        await this.preValidatePluginEntryConfig(
-          existing.plugin,
-          request.patch.config,
-          `/entries/${String(entryIndex)}/config`,
-        )
+        assertPlainConfigObject(request.patch.config, pointerPrefix)
+      }
+      const isEffectivelyEnabled = request.patch.enabled ?? existing.enabled
+      const effectiveConfig = request.patch.config ?? existing.config
+      const shouldValidate =
+        isEffectivelyEnabled &&
+        (request.patch.config !== undefined || request.patch.enabled === true)
+      if (shouldValidate) {
+        await this.preValidatePluginEntryConfig(existing.plugin, effectiveConfig, pointerPrefix)
       }
 
       const edits: JsoncPatchOp[] = []
@@ -479,7 +552,7 @@ export class ConfigServiceImpl extends Service implements ConfigService {
         })
       }
 
-      return this.executePatch({
+      const result = await this.executePatch({
         expectedRev: request.expectedRev,
         actor: request.actor,
         summary: request.summary ?? `Update plugin entry "${request.entryId}"`,
@@ -487,6 +560,8 @@ export class ConfigServiceImpl extends Service implements ConfigService {
         dryRun: request.dryRun,
         allowThreeWayMerge: false,
       })
+      this.logConfigMutation(`已更新插件实例「${request.entryId}」配置`, result.rev, request.dryRun)
+      return result
     })
   }
 
@@ -512,13 +587,15 @@ export class ConfigServiceImpl extends Service implements ConfigService {
         })
       }
       const nextEntries = active.rawConfig.entries.filter((item) => item.id !== request.entryId)
-      return this.executePatch({
+      const result = await this.executePatch({
         expectedRev: request.expectedRev,
         actor: request.actor,
         summary: request.summary ?? `Delete plugin entry "${request.entryId}"`,
         edits: [{ path: ['entries'], value: nextEntries }],
         allowThreeWayMerge: false,
       })
+      this.logConfigMutation(`已删除插件实例「${request.entryId}」`, result.rev)
+      return result
     })
   }
 
@@ -553,7 +630,7 @@ export class ConfigServiceImpl extends Service implements ConfigService {
       }
       const nextEntries = [...active.rawConfig.entries]
       nextEntries.splice(sourceIndex + 1, 0, cloned)
-      return this.executePatch({
+      const result = await this.executePatch({
         expectedRev: request.expectedRev,
         actor: request.actor,
         summary:
@@ -562,6 +639,11 @@ export class ConfigServiceImpl extends Service implements ConfigService {
         edits: [{ path: ['entries'], value: nextEntries }],
         allowThreeWayMerge: false,
       })
+      this.logConfigMutation(
+        `已克隆插件实例「${request.sourceEntryId}」→「${request.newEntryId}」`,
+        result.rev,
+      )
+      return result
     })
   }
 
@@ -588,14 +670,21 @@ export class ConfigServiceImpl extends Service implements ConfigService {
       for (const entry of active.rawConfig.entries) {
         if (!seen.has(entry.id)) reordered.push(entry)
       }
-      return this.executePatch({
+      const result = await this.executePatch({
         expectedRev: request.expectedRev,
         actor: request.actor,
         summary: request.summary ?? 'Reorder plugin entries',
         edits: [{ path: ['entries'], value: reordered }],
         allowThreeWayMerge: false,
       })
+      this.logConfigMutation('已调整插件实例顺序', result.rev)
+      return result
     })
+  }
+
+  private logConfigMutation(message: string, rev: number, isDryRun?: boolean): void {
+    if (isDryRun) return
+    this.ctx.logger(CONFIG_LOGGER_SCOPE).info(`${message} (rev #${String(rev)})`)
   }
 
   private async preValidatePluginEntryConfig(

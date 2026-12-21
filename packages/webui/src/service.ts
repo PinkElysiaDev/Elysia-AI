@@ -1611,24 +1611,25 @@ export class WebuiServiceImpl extends Service implements WebuiService {
 
   private async handleRpcRequest(c: WebuiHonoContext): Promise<Response> {
     const requestId = randomUUID()
+    let rpcMethodKey: string | undefined
     try {
       const networkCtx = this.resolveHonoNetworkContext(c)
       // Authenticate before checking route existence so unauthenticated callers cannot enumerate RPC names.
       const principal = await this.authenticateAndAuthorize(c, RpcAccessLevel.OBSERVER, networkCtx)
 
-      const routeKey = `${c.req.param('namespace')}/${c.req.param('method')}`
-      const spec = this.rpcMethods.get(routeKey)
+      rpcMethodKey = `${c.req.param('namespace')}/${c.req.param('method')}`
+      const spec = this.rpcMethods.get(rpcMethodKey)
       if (spec === undefined) {
         throw createWebuiError({
           code: WebuiErrorCode.RPC_METHOD_NOT_FOUND,
-          message: `RPC method "${routeKey}" not found`,
+          message: `RPC method "${rpcMethodKey}" not found`,
           httpStatus: WebuiHttpStatus.NOT_FOUND,
         })
       }
 
       this.authManager.assertAuthorized(principal, spec.access)
       const rawBody = await this.parseJsonBodyWithLimit(c)
-      const redactedResult = await this.executeValidatedRpc(spec, routeKey, rawBody, {
+      const redactedResult = await this.executeValidatedRpc(spec, rpcMethodKey, rawBody, {
         principal,
         requestId,
         signal: AbortSignal.any([
@@ -1639,7 +1640,7 @@ export class WebuiServiceImpl extends Service implements WebuiService {
       })
       return c.json({ ok: true, requestId, result: redactedResult }, WebuiHttpStatus.OK)
     } catch (error: unknown) {
-      return this.buildErrorJsonResponse(c, error, requestId)
+      return this.buildErrorJsonResponse(c, error, requestId, rpcMethodKey)
     }
   }
 
@@ -1831,8 +1832,22 @@ export class WebuiServiceImpl extends Service implements WebuiService {
     return c.text('Not Found', WebuiHttpStatus.NOT_FOUND)
   }
 
-  private buildErrorJsonResponse(c: WebuiHonoContext, error: unknown, requestId: string): Response {
+  private buildErrorJsonResponse(
+    c: WebuiHonoContext,
+    error: unknown,
+    requestId: string,
+    rpcMethodKey?: string,
+  ): Response {
     const mapped = mapErrorToWebuiPayload(error, requestId, this.redactor)
+    if (rpcMethodKey !== undefined) {
+      const logger = this.serviceCtx.logger(WEBUI_LOGGER_SCOPE)
+      const logMessage = `RPC ${rpcMethodKey} 请求失败 (${mapped.payload.code}): ${mapped.payload.message}`
+      if (mapped.httpStatus >= WebuiHttpStatus.INTERNAL_ERROR) {
+        logger.error(logMessage)
+      } else {
+        logger.warn(logMessage)
+      }
+    }
     type ErrorStatus = (typeof WebuiHttpStatus)[keyof typeof WebuiHttpStatus]
     return c.json({ ok: false, requestId, error: mapped.payload }, mapped.httpStatus as ErrorStatus)
   }
@@ -2016,7 +2031,7 @@ export class WebuiServiceImpl extends Service implements WebuiService {
       DEFAULT_BASELINE_APPROVALS_LIMIT,
     )
     const recentLogs =
-      this.options.logBuffer?.queryAfter(0, DEFAULT_BASELINE_LOGS_LIMIT).items ?? []
+      this.options.logBuffer?.queryAfter(0).items.slice(-DEFAULT_BASELINE_LOGS_LIMIT) ?? []
     return {
       configRevision,
       fibers,

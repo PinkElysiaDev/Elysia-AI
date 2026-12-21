@@ -59,6 +59,10 @@ const WINDOWS_DRIVE_PREFIX_PATTERN = /^[a-zA-Z]:/
 const HTTP_STATUS_BAD_REQUEST = 400
 const NEWLINE_CHAR = '\n'
 const DEFAULT_PRETTY_LEVEL_LABEL = 'INFO'
+const TIMESTAMP_TWO_DIGIT_WIDTH = 2
+const TIMESTAMP_MS_DIGIT_WIDTH = 3
+const MONTH_DISPLAY_OFFSET = 1
+const TIMESTAMP_PAD_CHAR = '0'
 
 /** Human-readable severity labels mapped from Pino numeric log levels. */
 const PINO_NUMERIC_LEVEL_LABELS: Readonly<Record<number, string>> = {
@@ -366,6 +370,17 @@ function collectPrettyExtraFields(
   return hasExtra ? extra : undefined
 }
 
+function padDigits(value: number, width: number = TIMESTAMP_TWO_DIGIT_WIDTH): string {
+  return String(value).padStart(width, TIMESTAMP_PAD_CHAR)
+}
+
+function formatLocalTimestamp(epochMs: number): string {
+  const date = new Date(epochMs)
+  const datePart = `${String(date.getFullYear())}-${padDigits(date.getMonth() + MONTH_DISPLAY_OFFSET)}-${padDigits(date.getDate())}`
+  const timePart = `${padDigits(date.getHours())}:${padDigits(date.getMinutes())}:${padDigits(date.getSeconds())}.${padDigits(date.getMilliseconds(), TIMESTAMP_MS_DIGIT_WIDTH)}`
+  return `${datePart} ${timePart}`
+}
+
 function formatPrettyLogLine(ndjsonChunk: string): string {
   let parsed: unknown
   try {
@@ -375,9 +390,7 @@ function formatPrettyLogLine(ndjsonChunk: string): string {
   }
   if (!isPlainFieldObject(parsed)) return ndjsonChunk
 
-  const timestamp = new Date(
-    typeof parsed.time === 'number' ? parsed.time : Date.now(),
-  ).toISOString()
+  const timestamp = formatLocalTimestamp(typeof parsed.time === 'number' ? parsed.time : Date.now())
   const levelLabel =
     typeof parsed.level === 'number'
       ? (PINO_NUMERIC_LEVEL_LABELS[parsed.level] ?? String(parsed.level))

@@ -2,15 +2,18 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import path from 'node:path'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { z } from 'zod'
 import {
   applyJsoncEdits,
   buildV1ToV2MigrationActions,
   CONFIG_SCHEMA_VERSION_CURRENT,
+  ConfigParseError,
   ConfigServiceImpl,
   createKernel,
   findSystemEntryInList,
   findSystemPluginBridgeSpec,
   type KernelHandle,
+  LoaderServiceImpl,
   LogLevel,
   SystemPluginPackage,
   shutdownKernel,
@@ -37,6 +40,7 @@ afterEach(async () => {
 async function createConfigTestHarness(
   initialConfig: Readonly<Record<string, unknown>>,
   onDatabaseReloadRequested?: (changedPointers: readonly string[]) => Promise<void> | void,
+  logLevel: LogLevel = LogLevel.ERROR,
 ) {
   const dir = await mkdtemp(path.join(tmpdir(), 'elysia-cfg-v2-'))
   createdDirs.push(dir)
@@ -46,7 +50,7 @@ async function createConfigTestHarness(
   const kernel = createKernel({
     rootDir: dir,
     configPath,
-    logLevel: LogLevel.ERROR,
+    logLevel,
     logDestination: SILENT_LOG,
   })
   createdKernels.push(kernel)
@@ -316,5 +320,89 @@ describe('ConfigService entry CRUD, protected guards, and v2 database L1 trigger
     })
     expect(delRes.rev).toBe(reorderRes.rev + 1)
     expect(config.getSnapshot().data.entries.map((e) => e.id)).not.toContain('demo-2')
+  })
+
+  it('allows creating and updating disabled draft entries without required fields, then validates on enable via updateEntry or loader.enableEntry', async () => {
+    const { dir, kernel, config } = await createConfigTestHarness(
+      { schemaVersion: 2, entries: [] },
+      undefined,
+      LogLevel.INFO,
+    )
+    const strictPlugin = {
+      name: 'strict-adapter',
+      Config: z.object({ token: z.string().min(1, { message: 'token 不能为空' }) }),
+      apply() {},
+    }
+    await Promise.resolve(
+      kernel.root.plugin(LoaderServiceImpl, {
+        rootDir: dir,
+        moduleImporter: async () => ({ default: strictPlugin }),
+      }),
+    )
+
+    const loader = kernel.root.loader as LoaderServiceImpl
+
+    // Creating an enabled entry without required token fails validation.
+    await expect(
+      config.createEntry({
+        expectedRev: config.getSnapshot().rev,
+        actor: 'test',
+        entry: { id: 'strict-1', plugin: 'strict-adapter', enabled: true, config: {} },
+      }),
+    ).rejects.toBeInstanceOf(ConfigParseError)
+
+    // Creating a disabled draft entry with empty config succeeds and logs info.
+    const createDraftRes = await config.createEntry({
+      expectedRev: config.getSnapshot().rev,
+      actor: 'test',
+      entry: { id: 'strict-draft', plugin: 'strict-adapter', enabled: false, config: {} },
+    })
+    expect(createDraftRes.rev).toBe(2)
+
+    // Updating partial config while still disabled succeeds.
+    const draftUpdateRes = await config.updateEntry({
+      expectedRev: createDraftRes.rev,
+      actor: 'test',
+      entryId: 'strict-draft',
+      patch: { config: { token: '' } },
+    })
+    expect(draftUpdateRes.rev).toBe(3)
+
+    // Enabling via updateEntry validates effective config and rejects with ConfigParseError.
+    await expect(
+      config.updateEntry({
+        expectedRev: draftUpdateRes.rev,
+        actor: 'test',
+        entryId: 'strict-draft',
+        patch: { enabled: true },
+      }),
+    ).rejects.toBeInstanceOf(ConfigParseError)
+
+    // Enabling via loader.enableEntry validates entry.config and emits warning log.
+    await expect(loader.enableEntry('strict-draft', 'test')).rejects.toBeInstanceOf(
+      ConfigParseError,
+    )
+
+    const logs = kernel.logBuffer.queryAfter(0).items
+    expect(logs.some((entry) => entry.scope === 'config' && entry.message.includes('草稿'))).toBe(
+      true,
+    )
+    expect(
+      logs.some(
+        (entry) =>
+          entry.scope === 'config' &&
+          entry.level === LogLevel.WARN &&
+          entry.message.includes('strict-draft'),
+      ),
+    ).toBe(true)
+
+    // Filling the required field and enabling succeeds.
+    const filledRes = await config.updateEntry({
+      expectedRev: draftUpdateRes.rev,
+      actor: 'test',
+      entryId: 'strict-draft',
+      patch: { config: { token: 'ok-token' }, enabled: true },
+    })
+    expect(filledRes.rev).toBe(4)
   })
 })

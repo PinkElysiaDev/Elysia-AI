@@ -13,6 +13,7 @@ import {
   fromJsonPointer,
   locateOffset,
   parseConfigOrThrow,
+  SYNTHETIC_PLUGIN_CONFIG_FILE,
   toJsonPointer,
   validateConfigDocument,
 } from '../src/config/parser.ts'
@@ -232,11 +233,24 @@ describe('JSONC parser, CST locator, and Zod v4 diagnostics', () => {
       const duplicateIssue = parseError.issues.find(
         (issue) => issue.jsonPointer === '/entries/1/id',
       )
-      expect(duplicateIssue?.message).toContain('Duplicate entry id')
+      expect(duplicateIssue?.message).toContain('重复')
 
       const formatted = formatValidationIssues(parseError.issues)
       expect(formatted).toContain('elysia.config.json:4:3')
       expect(formatted).toContain('/webui/port')
+
+      const syntheticFormatted = formatValidationIssues([
+        {
+          code: ConfigErrorCode.VALIDATION_FAILED,
+          filePath: SYNTHETIC_PLUGIN_CONFIG_FILE,
+          line: TEST_COLUMN_ONE,
+          column: TEST_COLUMN_ONE,
+          jsonPointer: '/entries/0/config/token',
+          message: '缺少必填凭证',
+        },
+      ])
+      expect(syntheticFormatted).not.toContain(`${SYNTHETIC_PLUGIN_CONFIG_FILE}:1:1`)
+      expect(syntheticFormatted).toContain('字段路径：/entries/0/config/token')
     }
   })
 
