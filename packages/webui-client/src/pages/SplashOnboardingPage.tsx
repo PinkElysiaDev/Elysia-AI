@@ -3,10 +3,20 @@ import type {
   LlmQuickSetupInput,
 } from '@elysia-ai/webui/contracts'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
-import { ArrowLeft, ArrowRight, Check, Eye, EyeOff, Search } from 'lucide-react'
+import {
+  ArrowLeft,
+  ArrowRight,
+  Check,
+  Eye,
+  EyeOff,
+  MessageSquare,
+  Search,
+  Sparkles,
+} from 'lucide-react'
 import { AnimatePresence, motion } from 'motion/react'
-import { type FormEvent, type JSX, useState } from 'react'
+import { type ComponentType, type FormEvent, type JSX, useState } from 'react'
 import { StudioButton } from '../components/ui/index.ts'
+import { extractErrorMessage } from '../lib/display-labels.ts'
 import {
   BUILTIN_LLM_PROTOCOL_BY_ID,
   BUILTIN_LLM_PROTOCOLS,
@@ -15,14 +25,12 @@ import {
   DEFAULT_BUILTIN_LLM_PROTOCOL_ID,
   formatRequestPreviewHint,
 } from '../lib/llm-endpoint-preview.ts'
-import { SPRING_WING_UNFOLD, TAB_PANE_VARIANTS } from '../lib/motion.ts'
+import { TAB_PANE_VARIANTS } from '../lib/motion.ts'
 import {
   type ControlPlaneRpcClient,
   defaultRpcClient,
   STUDIO_QUERY_KEYS,
 } from '../lib/rpc-client.ts'
-
-type LlmProtocol = BuiltinLlmProtocolId
 
 const OnboardingStage = {
   WELCOME: 'welcome',
@@ -31,16 +39,21 @@ const OnboardingStage = {
 
 type OnboardingStage = (typeof OnboardingStage)[keyof typeof OnboardingStage]
 
-const DEFAULT_PROTOCOL: LlmProtocol = DEFAULT_BUILTIN_LLM_PROTOCOL_ID
+const DEFAULT_PROTOCOL: BuiltinLlmProtocolId = DEFAULT_BUILTIN_LLM_PROTOCOL_ID
 const PATH_QUERY_SEPARATOR = '?'
 const MAX_VISIBLE_DISCOVERED_MODELS = 24
 const REQUEST_PREVIEW_METHOD = 'POST'
+const ICON_XS_CLASS = 'w-3 h-3 shrink-0'
+const ICON_SM_CLASS = 'w-3.5 h-3.5'
+const ICON_MD_CLASS = 'w-4 h-4'
 
-const WELCOME_HEADING = '连接大模型'
+const WELCOME_STATUS_TEXT = '尚未配置大模型，请选择开始方式'
 const READ_ONLY_NOTICE = '当前账号只能查看，无法保存模型配置。'
-const START_CONNECT_LABEL = '开始连接大模型'
+const QUICK_SETUP_TITLE = '快速配置模型'
+const QUICK_SETUP_DESCRIPTION = '填写接口地址与 API Key，立即开始对话'
+const SKIP_SETUP_TITLE = '跳过配置'
+const SKIP_SETUP_DESCRIPTION = '先进入对话与控制台，稍后在侧边栏配置'
 const OPEN_LLM_CONFIG_LABEL = '打开大模型插件配置'
-const ENTER_CHAT_LABEL = '先进入对话界面'
 const BACK_BUTTON_LABEL = '返回'
 const PROTOCOL_LEGEND_LABEL = 'API 协议'
 const BASE_URL_LABEL = '接口地址'
@@ -66,8 +79,11 @@ const DISCOVER_ERROR_FALLBACK = '请检查地址与密钥'
 const QUICK_SETUP_ERROR_FALLBACK = '请检查网络与接口地址'
 
 const SPLASH_ROOT_CLASS = 'relative flex-1 w-full flex items-center justify-center px-4 py-10'
+const WELCOME_CONTAINER_CLASS = 'w-full max-w-xl flex flex-col items-center gap-5'
+const WELCOME_CARD_CLASS =
+  'studio-crystal studio-crystal-interactive p-5 text-left flex flex-col justify-between gap-3 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed group'
 const SPLASH_CARD_CLASS =
-  'studio-crystal relative w-full max-w-xl rounded-[var(--studio-radius-lg)] p-6 sm:p-8'
+  'studio-crystal relative w-full max-w-xl rounded-[var(--studio-radius-lg)] p-6 sm:p-7'
 const NOTICE_BOX_BASE_CLASS = 'px-3 py-2 rounded-[var(--studio-radius-sm)] text-xs'
 const READ_ONLY_NOTICE_CLASS = `${NOTICE_BOX_BASE_CLASS} bg-[var(--studio-warn-soft)] text-[var(--studio-warn)]`
 const QUICK_SETUP_ERROR_CLASS = `${NOTICE_BOX_BASE_CLASS} bg-[var(--studio-danger-soft)] text-[var(--studio-danger)]`
@@ -108,16 +124,12 @@ export interface SplashOnboardingPageProps {
   readonly onEnterChatAnyway?: () => void
 }
 
-function resolveErrorMessage(error: unknown, fallbackMessage: string): string {
-  return error instanceof Error ? error.message : fallbackMessage
-}
-
 function buildEndpointConnectionInput(params: {
-  readonly protocol: LlmProtocol
+  readonly protocol: BuiltinLlmProtocolId
   readonly baseUrl: string
   readonly apiKey: string
 }): {
-  readonly protocol: LlmProtocol
+  readonly protocol: BuiltinLlmProtocolId
   readonly baseUrl: string
   readonly apiKey?: string
 } {
@@ -130,7 +142,7 @@ function buildEndpointConnectionInput(params: {
 }
 
 function buildQuickSetupPayload(params: {
-  readonly protocol: LlmProtocol
+  readonly protocol: BuiltinLlmProtocolId
   readonly baseUrl: string
   readonly apiKey: string
   readonly modelId: string
@@ -146,61 +158,80 @@ function buildQuickSetupPayload(params: {
   }
 }
 
-function OnboardingSecondaryLinks(props: {
-  readonly onSkipToPluginsHub: () => void
-  readonly onEnterChatAnyway?: () => void
+function ActionChoiceCard(props: {
+  readonly icon: ComponentType<{ className?: string }>
+  readonly iconClassName: string
+  readonly title: string
+  readonly description: string
+  readonly testId: string
+  readonly isDisabled?: boolean
+  readonly onClick: () => void
 }): JSX.Element {
+  const CardIcon = props.icon
   return (
-    <div className="flex flex-wrap items-center justify-center gap-x-1 gap-y-2">
-      <StudioButton variant="ghost" size="sm" onClick={props.onSkipToPluginsHub}>
-        {OPEN_LLM_CONFIG_LABEL}
-      </StudioButton>
-      {props.onEnterChatAnyway !== undefined && (
-        <StudioButton variant="ghost" size="sm" onClick={props.onEnterChatAnyway}>
-          {ENTER_CHAT_LABEL}
-        </StudioButton>
-      )}
-    </div>
+    <button
+      type="button"
+      data-testid={props.testId}
+      disabled={props.isDisabled}
+      onClick={props.onClick}
+      className={WELCOME_CARD_CLASS}
+    >
+      <div className="flex items-center justify-between">
+        <CardIcon className={`${ICON_MD_CLASS} ${props.iconClassName}`} />
+        <ArrowRight
+          className={`${ICON_MD_CLASS} text-[var(--studio-ink-muted)] transition-transform group-hover:translate-x-0.5`}
+        />
+      </div>
+      <div className="space-y-1">
+        <div className="text-[15px] font-semibold text-[var(--studio-ink-primary)]">
+          {props.title}
+        </div>
+        <p className="text-xs leading-relaxed text-[var(--studio-ink-muted)]">
+          {props.description}
+        </p>
+      </div>
+    </button>
   )
 }
 
 function WelcomeStage(props: {
   readonly isReadOnly: boolean
   readonly onStartConnect: () => void
-  readonly onSkipToPluginsHub: () => void
-  readonly onEnterChatAnyway?: () => void
+  readonly onSkip: () => void
 }): JSX.Element {
   return (
-    <div className="flex flex-col items-center text-center gap-6 py-4">
-      <h1 className="studio-display-title text-2xl sm:text-[26px]">{WELCOME_HEADING}</h1>
+    <>
+      <p className="text-sm text-[var(--studio-ink-secondary)]">{WELCOME_STATUS_TEXT}</p>
 
       {props.isReadOnly && <div className={READ_ONLY_NOTICE_CLASS}>{READ_ONLY_NOTICE}</div>}
 
-      <div className="flex flex-col items-center gap-3 w-full max-w-xs pt-1">
-        <StudioButton
-          variant="crest"
-          size="lg"
-          data-testid="splash-start-connect"
-          disabled={props.isReadOnly}
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5 w-full">
+        <ActionChoiceCard
+          icon={Sparkles}
+          iconClassName="text-[var(--studio-accent)]"
+          title={QUICK_SETUP_TITLE}
+          description={QUICK_SETUP_DESCRIPTION}
+          testId="splash-start-connect"
+          isDisabled={props.isReadOnly}
           onClick={props.onStartConnect}
-          className="w-full"
-        >
-          {START_CONNECT_LABEL}
-          <ArrowRight className="w-4 h-4" />
-        </StudioButton>
-        <OnboardingSecondaryLinks
-          onSkipToPluginsHub={props.onSkipToPluginsHub}
-          onEnterChatAnyway={props.onEnterChatAnyway}
+        />
+        <ActionChoiceCard
+          icon={MessageSquare}
+          iconClassName="text-[var(--studio-ink-secondary)]"
+          title={SKIP_SETUP_TITLE}
+          description={SKIP_SETUP_DESCRIPTION}
+          testId="splash-skip-to-chat"
+          onClick={props.onSkip}
         />
       </div>
-    </div>
+    </>
   )
 }
 
 function ProtocolCardGrid(props: {
-  readonly protocol: LlmProtocol
+  readonly protocol: BuiltinLlmProtocolId
   readonly isReadOnly: boolean
-  readonly onChange: (protocol: LlmProtocol) => void
+  readonly onChange: (protocol: BuiltinLlmProtocolId) => void
 }): JSX.Element {
   return (
     <fieldset className="m-0 min-w-0 border-0 p-0 space-y-1.5">
@@ -234,7 +265,7 @@ function ProtocolCardGrid(props: {
 }
 
 function BaseUrlField(props: {
-  readonly protocol: LlmProtocol
+  readonly protocol: BuiltinLlmProtocolId
   readonly baseUrl: string
   readonly modelId: string
   readonly isReadOnly: boolean
@@ -281,6 +312,7 @@ function ApiKeyField(props: {
   readonly onChange: (nextValue: string) => void
 }): JSX.Element {
   const [isApiKeyVisible, setIsApiKeyVisible] = useState(false)
+  const VisibilityIcon = isApiKeyVisible ? EyeOff : Eye
   return (
     <div className="space-y-1.5">
       <label htmlFor={INPUT_ID_API_KEY} className={LABEL_CLASS}>
@@ -306,7 +338,7 @@ function ApiKeyField(props: {
           onClick={() => setIsApiKeyVisible((isVisible) => !isVisible)}
           className={API_KEY_TOGGLE_CLASS}
         >
-          {isApiKeyVisible ? <EyeOff className="w-3.5 h-3.5" /> : <Eye className="w-3.5 h-3.5" />}
+          <VisibilityIcon className={ICON_SM_CLASS} />
         </button>
       </div>
     </div>
@@ -335,7 +367,7 @@ function DiscoveredModelChips(props: {
               onClick={() => props.onSelect(model.id)}
               className={`${MODEL_CHIP_BASE_CLASS} ${isSelected ? CHIP_ACTIVE_CLASS : CHIP_IDLE_CLASS}`}
             >
-              {isSelected && <Check className="w-3 h-3 shrink-0" />}
+              {isSelected && <Check className={ICON_XS_CLASS} />}
               {model.id}
             </button>
           )
@@ -387,7 +419,7 @@ function ModelDiscoveryField(props: {
       {props.discoverError !== null && (
         <p role="alert" className="text-[11px] text-[var(--studio-warn)]">
           {DISCOVER_ERROR_PREFIX}
-          {resolveErrorMessage(props.discoverError, DISCOVER_ERROR_FALLBACK)}
+          {extractErrorMessage(props.discoverError, DISCOVER_ERROR_FALLBACK)}
         </p>
       )}
       <DiscoveredModelChips
@@ -405,7 +437,7 @@ function useQuickConnectForm(params: {
   readonly onCompleteToChat: (defaultModel?: string) => void
 }) {
   const queryClient = useQueryClient()
-  const [protocol, setProtocol] = useState<LlmProtocol>(DEFAULT_PROTOCOL)
+  const [protocol, setProtocol] = useState<BuiltinLlmProtocolId>(DEFAULT_PROTOCOL)
   const [baseUrl, setBaseUrl] = useState('')
   const [apiKey, setApiKey] = useState('')
   const [modelId, setModelId] = useState('')
@@ -419,9 +451,9 @@ function useQuickConnectForm(params: {
         'llm/discoverModels',
         buildEndpointConnectionInput({ protocol, baseUrl, apiKey }),
       ),
-    onSuccess: (result) => {
-      setDiscoveredModels(result.items)
-      const firstDiscoveredId = result.items[0]?.id
+    onSuccess: (discoveryResult) => {
+      setDiscoveredModels(discoveryResult.items)
+      const firstDiscoveredId = discoveryResult.items[0]?.id
       if (modelId.trim().length === 0 && firstDiscoveredId !== undefined) {
         setModelId(firstDiscoveredId)
       }
@@ -434,15 +466,15 @@ function useQuickConnectForm(params: {
         'llm/quickSetup',
         buildQuickSetupPayload({ protocol, baseUrl, apiKey, modelId, discoveredModels }),
       ),
-    onSuccess: (result) => {
+    onSuccess: (setupResult) => {
       for (const queryKey of POST_SETUP_INVALIDATION_KEYS) {
         void queryClient.invalidateQueries({ queryKey })
       }
-      params.onCompleteToChat(result.defaultModel)
+      params.onCompleteToChat(setupResult.defaultModel)
     },
   })
 
-  const changeProtocol = (nextProtocol: LlmProtocol): void => {
+  const changeProtocol = (nextProtocol: BuiltinLlmProtocolId): void => {
     setProtocol(nextProtocol)
     setDiscoveredModels([])
     discoverMutation.reset()
@@ -480,28 +512,38 @@ function QuickConnectFormStage(props: {
   readonly onBack: () => void
   readonly onCompleteToChat: (defaultModel?: string) => void
   readonly onSkipToPluginsHub: () => void
-  readonly onEnterChatAnyway?: () => void
 }): JSX.Element {
   const form = useQuickConnectForm({
     rpcClient: props.rpcClient,
     isReadOnly: props.isReadOnly,
     onCompleteToChat: props.onCompleteToChat,
   })
-  const protocolCard = BUILTIN_LLM_PROTOCOL_BY_ID[form.protocol]
+  const activeProtocol = BUILTIN_LLM_PROTOCOL_BY_ID[form.protocol]
+  const isSubmitting = form.quickSetupMutation.isPending
 
   return (
     <form onSubmit={form.submitForm} className="space-y-5">
-      <div className="space-y-2">
-        <StudioButton
-          variant="ghost"
-          size="xs"
-          icon={ArrowLeft}
-          onClick={props.onBack}
-          className="-ml-2"
-        >
-          {BACK_BUTTON_LABEL}
-        </StudioButton>
-        <h2 className="studio-display-title text-xl">{WELCOME_HEADING}</h2>
+      <div className="space-y-2.5">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <StudioButton
+            variant="ghost"
+            size="sm"
+            icon={ArrowLeft}
+            onClick={props.onBack}
+            className="-ml-2"
+          >
+            {BACK_BUTTON_LABEL}
+          </StudioButton>
+          <StudioButton
+            variant="secondary"
+            size="sm"
+            data-testid="splash-open-llm-plugin-btn"
+            onClick={props.onSkipToPluginsHub}
+          >
+            {OPEN_LLM_CONFIG_LABEL}
+          </StudioButton>
+        </div>
+        <h2 className="studio-display-title text-xl">{QUICK_SETUP_TITLE}</h2>
       </div>
 
       <ProtocolCardGrid
@@ -519,12 +561,12 @@ function QuickConnectFormStage(props: {
       <ApiKeyField
         apiKey={form.apiKey}
         isReadOnly={props.isReadOnly}
-        canOmitApiKey={protocolCard.isUniversal}
+        canOmitApiKey={activeProtocol.isUniversal}
         onChange={form.setApiKey}
       />
       <ModelDiscoveryField
         modelId={form.modelId}
-        placeholder={protocolCard.modelPlaceholder}
+        placeholder={activeProtocol.modelPlaceholder}
         isReadOnly={props.isReadOnly}
         canDiscover={form.canDiscover}
         isDiscoverPending={form.discoverMutation.isPending}
@@ -537,35 +579,31 @@ function QuickConnectFormStage(props: {
       {form.quickSetupMutation.isError && (
         <p role="alert" className={QUICK_SETUP_ERROR_CLASS}>
           {QUICK_SETUP_ERROR_PREFIX}
-          {resolveErrorMessage(form.quickSetupMutation.error, QUICK_SETUP_ERROR_FALLBACK)}
+          {extractErrorMessage(form.quickSetupMutation.error, QUICK_SETUP_ERROR_FALLBACK)}
         </p>
       )}
 
-      <div className="space-y-3 pt-1">
+      <div className="pt-1">
         <StudioButton
           type="submit"
           variant="crest"
           size="lg"
           data-testid="quick-setup-submit-btn"
-          isLoading={form.quickSetupMutation.isPending}
+          isLoading={isSubmitting}
           disabled={!form.canSubmit}
           className="w-full"
         >
-          {form.quickSetupMutation.isPending ? CONNECTING_SUBMIT_LABEL : CONNECT_SUBMIT_LABEL}
-          {!form.quickSetupMutation.isPending && <ArrowRight className="w-4 h-4" />}
+          {isSubmitting ? CONNECTING_SUBMIT_LABEL : CONNECT_SUBMIT_LABEL}
+          {!isSubmitting && <ArrowRight className={ICON_MD_CLASS} />}
         </StudioButton>
-        <OnboardingSecondaryLinks
-          onSkipToPluginsHub={props.onSkipToPluginsHub}
-          onEnterChatAnyway={props.onEnterChatAnyway}
-        />
       </div>
     </form>
   )
 }
 
 /**
- * First-run welcome and one-step model connection rendered inside a centered crystal card.
- * Card height transitions smoothly between welcome and connect stages.
+ * First-run start canvas presenting two action cards and a quick-setup form card.
+ * Transitions smoothly between the cardless welcome choices and the connect form.
  *
  * @param props - RPC client, read-only guard and post-onboarding navigation callbacks.
  * @returns Centered onboarding canvas with welcome and connect stages.
@@ -579,45 +617,38 @@ export function SplashOnboardingPage(props: SplashOnboardingPageProps): JSX.Elem
     onEnterChatAnyway,
   } = props
   const [stage, setStage] = useState<OnboardingStage>(OnboardingStage.WELCOME)
+  const isConnectStage = stage === OnboardingStage.CONNECT
 
   return (
     <div data-testid="splash-onboarding-page" className={SPLASH_ROOT_CLASS}>
-      <motion.div
-        layout
-        transition={SPRING_WING_UNFOLD}
-        data-testid="llm-onboarding-banner"
-        data-active={stage === OnboardingStage.CONNECT}
-        className={SPLASH_CARD_CLASS}
-      >
-        <AnimatePresence mode="wait" initial={false}>
-          <motion.div
-            key={stage}
-            layout="position"
-            variants={TAB_PANE_VARIANTS}
-            initial="hidden"
-            animate="visible"
-            exit="exit"
-          >
-            {stage === OnboardingStage.WELCOME ? (
-              <WelcomeStage
-                isReadOnly={isReadOnly}
-                onStartConnect={() => setStage(OnboardingStage.CONNECT)}
-                onSkipToPluginsHub={onSkipToPluginsHub}
-                onEnterChatAnyway={onEnterChatAnyway}
-              />
-            ) : (
-              <QuickConnectFormStage
-                rpcClient={rpcClient}
-                isReadOnly={isReadOnly}
-                onBack={() => setStage(OnboardingStage.WELCOME)}
-                onCompleteToChat={onCompleteToChat}
-                onSkipToPluginsHub={onSkipToPluginsHub}
-                onEnterChatAnyway={onEnterChatAnyway}
-              />
-            )}
-          </motion.div>
-        </AnimatePresence>
-      </motion.div>
+      <AnimatePresence mode="wait" initial={false}>
+        <motion.div
+          key={stage}
+          variants={TAB_PANE_VARIANTS}
+          initial="hidden"
+          animate="visible"
+          exit="exit"
+          data-testid="llm-onboarding-banner"
+          data-active={String(isConnectStage)}
+          className={isConnectStage ? SPLASH_CARD_CLASS : WELCOME_CONTAINER_CLASS}
+        >
+          {isConnectStage ? (
+            <QuickConnectFormStage
+              rpcClient={rpcClient}
+              isReadOnly={isReadOnly}
+              onBack={() => setStage(OnboardingStage.WELCOME)}
+              onCompleteToChat={onCompleteToChat}
+              onSkipToPluginsHub={onSkipToPluginsHub}
+            />
+          ) : (
+            <WelcomeStage
+              isReadOnly={isReadOnly}
+              onStartConnect={() => setStage(OnboardingStage.CONNECT)}
+              onSkip={onEnterChatAnyway ?? onSkipToPluginsHub}
+            />
+          )}
+        </motion.div>
+      </AnimatePresence>
     </div>
   )
 }
