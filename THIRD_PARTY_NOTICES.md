@@ -20,4 +20,4 @@ Elysia-AI builds upon and integrates the following notable open-source software 
 ## Sibling Repository Native Notices
 
 - `Elysia-Vtuber/native/third_party/THIRD_PARTY_NOTICES.md` documents the vendored C/C++ audio libraries (`miniaudio.h`, Public Domain / MIT-0; `stb_vorbis.c`, Public Domain / MIT) used exclusively by the optional `Elysia-Vtuber/native/audio-executor`.
-- Proprietary Live2D Cubism Core SDK (`live2dcubismcore.min.js`) is **never** bundled or distributed in any Elysia-AI repository; users wishing to enable full `webgl-cubism` rendering must supply it separately under Live2D Inc.'s license terms.
+- Proprietary Live2D Cubism Core SDK (`live2dcubismcore.min.js`) is **never** bundled or distributed in any Elysia-AI repository; at runtime `@elysia-ai/plugin-live2d` fetches and caches it locally into `sdkDir` (`data/live2d_sdk/` by default, or user-supplied offline under Live2D Inc.'s license terms) and falls back to `webgl-preview` when unavailable.
