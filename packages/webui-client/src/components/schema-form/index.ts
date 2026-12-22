@@ -11,6 +11,7 @@ export {
   hasAdvancedSchemaItems,
   isPlainRecord,
   type JsonSchemaNode,
+  mergeSchemaDefaultsWithValues,
   type ResolvedFieldSpec,
   type ResolvedGroupSection,
   resolveFieldWidget,

@@ -1,4 +1,8 @@
-import type { ControlPlaneUiFormAction, ControlPlaneUiPresetSpec } from '@elysia-ai/webui/contracts'
+import type {
+  ControlPlaneUiConditionExpr,
+  ControlPlaneUiFormAction,
+  ControlPlaneUiPresetSpec,
+} from '@elysia-ai/webui/contracts'
 import { ChevronDown, ChevronRight, Play, SlidersHorizontal, Sparkles } from 'lucide-react'
 import { type JSX, useCallback, useMemo, useState } from 'react'
 import { extractErrorMessage, STUDIO_TONE_CLASSES } from '../../lib/display-labels.ts'
@@ -18,12 +22,14 @@ import {
 import { FieldRenderer } from './FieldRenderer.tsx'
 import {
   buildResolvedGroupSections,
+  buildSchemaDefaultConfig,
   extractRpcFieldParams,
   getFlattenedSoleObjectField,
   getSchemaPresets,
   getTopLevelFormActions,
   hasAdvancedSchemaItems,
   isPlainRecord,
+  mergeSchemaDefaultsWithValues,
   type ResolvedFieldSpec,
   type ResolvedGroupSection,
   resolveObjectFields,
@@ -31,9 +37,18 @@ import {
 } from './schema-types.ts'
 
 const STATUS_DOT_SIZE_PX = 5
+const EMPTY_SECTION_FIELDS = { fields: [], isParentDisabled: false } as const
 const ACTION_VARIANT_MAP: Readonly<Record<string, StudioButtonVariant>> = {
   primary: 'primary',
   ghost: 'ghost',
+}
+
+function isConditionSatisfied(
+  condition: ControlPlaneUiConditionExpr | undefined,
+  rootValues: Readonly<Record<string, unknown>>,
+  parentPath?: readonly string[],
+): boolean {
+  return condition === undefined || evaluateUiCondition(condition, rootValues, parentPath)
 }
 
 function extractActionApplyValue(result: unknown): unknown {
@@ -43,8 +58,6 @@ function extractActionApplyValue(result: unknown): unknown {
   }
   return result
 }
-
-const EMPTY_SECTION_FIELDS = { fields: [], isParentDisabled: false } as const
 
 function buildInitialCollapsedGroups(
   sections: readonly ResolvedGroupSection[],
@@ -70,10 +83,7 @@ function isFieldVisibleInMode(params: {
     (filterMode === 'basic' && field.isAdvanced) ||
     (filterMode === 'advanced' && !shouldIncludeAllAdvanced && !field.isAdvanced)
   if (isExcludedByMode) return false
-  return (
-    field.effectiveSchema.visibleWhen === undefined ||
-    evaluateUiCondition(field.effectiveSchema.visibleWhen, rootValues, parentPath)
-  )
+  return isConditionSatisfied(field.effectiveSchema.visibleWhen, rootValues, parentPath)
 }
 
 function resolveVisibleSectionFields(params: {
@@ -92,8 +102,7 @@ function resolveVisibleSectionFields(params: {
   if (flattenedObject !== null) {
     const isFlattenedHidden =
       (filterMode === 'basic' && flattenedObject.isAdvanced) ||
-      (flattenedObject.effectiveSchema.visibleWhen !== undefined &&
-        !evaluateUiCondition(flattenedObject.effectiveSchema.visibleWhen, rootValues))
+      !isConditionSatisfied(flattenedObject.effectiveSchema.visibleWhen, rootValues)
     if (isFlattenedHidden) return EMPTY_SECTION_FIELDS
     const isParentDisabled =
       flattenedObject.effectiveSchema.disabledWhen !== undefined &&
@@ -134,9 +143,8 @@ function ActionButtonRow(props: {
   readonly runningActionId: string | null
   readonly onRunAction: (action: ControlPlaneUiFormAction) => void
 }): JSX.Element | null {
-  const visibleActions = props.actions.filter(
-    (action) =>
-      action.visibleWhen === undefined || evaluateUiCondition(action.visibleWhen, props.rootValues),
+  const visibleActions = props.actions.filter((action) =>
+    isConditionSatisfied(action.visibleWhen, props.rootValues),
   )
   if (visibleActions.length === 0) return null
 
@@ -216,8 +224,7 @@ function GroupSection(props: {
   const isSectionAdvanced = Boolean(section.spec.advanced)
   const isSectionHidden =
     (filterMode === 'basic' && isSectionAdvanced) ||
-    (section.spec.visibleWhen !== undefined &&
-      !evaluateUiCondition(section.spec.visibleWhen, rootValues))
+    !isConditionSatisfied(section.spec.visibleWhen, rootValues)
   if (isSectionHidden) return null
 
   const { fields: visibleFields, isParentDisabled } = resolveVisibleSectionFields({
@@ -302,6 +309,7 @@ function AdvancedSchemaSection(props: {
   readonly onToggleAdvanced: () => void
   readonly collapsedByGroup: Readonly<Record<string, boolean>>
   readonly onToggleCollapse: (groupId: string) => void
+  readonly rootValues: Readonly<Record<string, unknown>>
   readonly formProps: SchemaFormProps
   readonly runningActionId: string | null
   readonly onUpdateField: (path: readonly string[], nextValue: unknown) => void
@@ -330,7 +338,7 @@ function AdvancedSchemaSection(props: {
               section={section}
               isCollapsed={Boolean(props.collapsedByGroup[section.spec.id])}
               onToggleCollapse={() => props.onToggleCollapse(section.spec.id)}
-              rootValues={props.formProps.value}
+              rootValues={props.rootValues}
               formProps={props.formProps}
               filterMode="advanced"
               runningActionId={props.runningActionId}
@@ -381,6 +389,14 @@ export function SchemaForm(props: SchemaFormProps): JSX.Element {
     () => hasAdvancedSchemaItems(sections, props.projectedSchema),
     [props.projectedSchema, sections],
   )
+  const defaultRootValues = useMemo(
+    () => buildSchemaDefaultConfig(props.projectedSchema),
+    [props.projectedSchema],
+  )
+  const effectiveRootValues = useMemo(
+    () => mergeSchemaDefaultsWithValues(defaultRootValues, props.value),
+    [defaultRootValues, props.value],
+  )
 
   const [isShowingAdvanced, setIsShowingAdvanced] = useState(false)
   const [runningActionId, setRunningActionId] = useState<string | null>(null)
@@ -407,12 +423,12 @@ export function SchemaForm(props: SchemaFormProps): JSX.Element {
     [props.onChange, props.onNotify, props.value],
   )
 
-  const handleRunAction = useCallback(
+  const executeFormAction = useCallback(
     async (action: ControlPlaneUiFormAction): Promise<void> => {
       setRunningActionId(action.id)
       setActionStatus(null)
       try {
-        const params = extractRpcFieldParams(action.paramsFromFields, props.value)
+        const params = extractRpcFieldParams(action.paramsFromFields, effectiveRootValues)
         const result = await invokeClientRawRpc(props.rpcClient, action.rpc, params)
         if (action.applyResultToField) {
           const segments = action.applyResultToField
@@ -431,7 +447,14 @@ export function SchemaForm(props: SchemaFormProps): JSX.Element {
         setRunningActionId(null)
       }
     },
-    [props.onChange, props.onNotify, props.rpcClient, props.value],
+    [effectiveRootValues, props.onChange, props.onNotify, props.rpcClient, props.value],
+  )
+
+  const handleRunAction = useCallback(
+    (action: ControlPlaneUiFormAction): void => {
+      void executeFormAction(action)
+    },
+    [executeFormAction],
   )
 
   const toggleGroupCollapse = useCallback((groupId: string): void => {
@@ -449,22 +472,20 @@ export function SchemaForm(props: SchemaFormProps): JSX.Element {
     )
   }
 
+  const isReadOnly = Boolean(props.readOnly)
+
   return (
     <div data-schema-form className={`space-y-5 ${props.className ?? ''}`}>
-      <PresetsBar
-        presets={presets}
-        isReadOnly={Boolean(props.readOnly)}
-        onApplyPreset={handleApplyPreset}
-      />
+      <PresetsBar presets={presets} isReadOnly={isReadOnly} onApplyPreset={handleApplyPreset} />
 
       {topActions.length > 0 ? (
         <div className="flex flex-wrap items-center justify-between gap-2">
           <ActionButtonRow
             actions={topActions}
-            rootValues={props.value}
-            isReadOnly={Boolean(props.readOnly)}
+            rootValues={effectiveRootValues}
+            isReadOnly={isReadOnly}
             runningActionId={runningActionId}
-            onRunAction={(action) => void handleRunAction(action)}
+            onRunAction={handleRunAction}
           />
         </div>
       ) : null}
@@ -478,12 +499,12 @@ export function SchemaForm(props: SchemaFormProps): JSX.Element {
             section={section}
             isCollapsed={Boolean(collapsedByGroup[section.spec.id])}
             onToggleCollapse={() => toggleGroupCollapse(section.spec.id)}
-            rootValues={props.value}
+            rootValues={effectiveRootValues}
             formProps={props}
             filterMode="basic"
             runningActionId={runningActionId}
             onUpdateField={handleUpdateField}
-            onRunAction={(action) => void handleRunAction(action)}
+            onRunAction={handleRunAction}
           />
         ))}
       </div>
@@ -495,10 +516,11 @@ export function SchemaForm(props: SchemaFormProps): JSX.Element {
           onToggleAdvanced={() => setIsShowingAdvanced((prev) => !prev)}
           collapsedByGroup={collapsedByGroup}
           onToggleCollapse={toggleGroupCollapse}
+          rootValues={effectiveRootValues}
           formProps={props}
           runningActionId={runningActionId}
           onUpdateField={handleUpdateField}
-          onRunAction={(action) => void handleRunAction(action)}
+          onRunAction={handleRunAction}
         />
       ) : null}
     </div>

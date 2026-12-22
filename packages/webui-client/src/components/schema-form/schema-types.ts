@@ -185,7 +185,7 @@ function cloneSchemaDefault(value: unknown): unknown {
   if (Array.isArray(value)) {
     return value.map((item) => cloneSchemaDefault(item))
   }
-  if (isJsonSchemaNode(value)) {
+  if (isPlainRecord(value)) {
     const copy: Record<string, unknown> = {}
     for (const [key, child] of Object.entries(value)) {
       copy[key] = cloneSchemaDefault(child)
@@ -213,13 +213,44 @@ function extractObjectDefaults(objectSchema: JsonSchemaNode): Record<string, unk
 
 function extractNodeDefault(rawNode: JsonSchemaNode): unknown {
   const effective = unwrapEffectiveSchema(rawNode)
-  if (effective.default !== undefined) {
-    return cloneSchemaDefault(effective.default)
+  const clonedDefault =
+    effective.default !== undefined ? cloneSchemaDefault(effective.default) : undefined
+  if (resolvePrimarySchemaType(effective) !== 'object' || effective.properties === undefined) {
+    return clonedDefault
   }
-  if (resolvePrimarySchemaType(effective) === 'object' && effective.properties !== undefined) {
-    return extractObjectDefaults(effective)
+  const childDefaults = extractObjectDefaults(effective)
+  if (childDefaults === undefined) return clonedDefault
+  if (clonedDefault === undefined) return childDefaults
+  // Zod v4 `.prefault({})` emits `default: {}` on object nodes alongside child defaults;
+  // merge instead of short-circuiting so nested defaults remain visible.
+  return isPlainRecord(clonedDefault)
+    ? mergeSchemaDefaultsWithValues(childDefaults, clonedDefault)
+    : clonedDefault
+}
+
+/**
+ * Recursively merge schema default values with a live config draft without mutating either input.
+ * Explicit draft entries (including `""`, `0`, `false`, and `null`) take precedence; only
+ * `undefined` properties fall back to their corresponding schema defaults.
+ *
+ * @param defaults - Default object extracted from the projected JSON Schema.
+ * @param values - Live configuration object edited or persisted by the operator.
+ * @returns New merged record combining schema defaults with explicit draft values.
+ */
+export function mergeSchemaDefaultsWithValues(
+  defaults: Readonly<Record<string, unknown>>,
+  values: Readonly<Record<string, unknown>>,
+): Record<string, unknown> {
+  const merged: Record<string, unknown> = { ...defaults }
+  for (const [key, value] of Object.entries(values)) {
+    if (value === undefined) continue
+    const defaultValue = defaults[key]
+    merged[key] =
+      isPlainRecord(value) && isPlainRecord(defaultValue)
+        ? mergeSchemaDefaultsWithValues(defaultValue, value)
+        : value
   }
-  return undefined
+  return merged
 }
 
 /**
@@ -384,17 +415,18 @@ export function resolveObjectFields(
     if (!isJsonSchemaNode(rawChild)) continue
     const path = [...parentPath, key]
     const dottedPath = path.join('.')
+    const pointerPath = `/${path.join('/')}`
     const effective = unwrapEffectiveSchema(rawChild)
     const isSecret =
       Boolean(effective.secret) ||
       Boolean(rawChild.secret) ||
       secretPathSet.has(dottedPath) ||
-      secretPathSet.has(`/${path.join('/')}`)
+      secretPathSet.has(pointerPath)
     const widget = resolveFieldWidget(key, effective, isSecret)
     const reloadTier =
       effective.reloadTier ??
       projected.reloadTiers[dottedPath] ??
-      projected.reloadTiers[`/${path.join('/')}`]
+      projected.reloadTiers[pointerPath]
     const isWideWidget = WIDE_WIDGET_KINDS.has(widget)
 
     fields.push({
@@ -422,6 +454,15 @@ export function resolveObjectFields(
   return fields
 }
 
+function appendToMapBucket<TItem>(map: Map<string, TItem[]>, key: string, item: TItem): void {
+  const bucket = map.get(key)
+  if (bucket !== undefined) {
+    bucket.push(item)
+    return
+  }
+  map.set(key, [item])
+}
+
 /**
  * Partition root fields into sorted visual groups matching `projectedSchema.uiGroups`,
  * synthesizing a default "基础配置" card when ungrouped fields exist.
@@ -443,17 +484,13 @@ export function buildResolvedGroupSections(
   const fieldsByGroup = new Map<string, ResolvedFieldSpec[]>()
   for (const field of allFields) {
     const targetGroupId = declaredGroups.has(field.groupId) ? field.groupId : DEFAULT_GROUP_ID
-    const bucket = fieldsByGroup.get(targetGroupId) ?? []
-    bucket.push(field)
-    fieldsByGroup.set(targetGroupId, bucket)
+    appendToMapBucket(fieldsByGroup, targetGroupId, field)
   }
 
   const actionsByGroup = new Map<string, ControlPlaneUiFormAction[]>()
   for (const action of projected.uiActions) {
     if (action.group === undefined) continue
-    const bucket = actionsByGroup.get(action.group) ?? []
-    bucket.push(action)
-    actionsByGroup.set(action.group, bucket)
+    appendToMapBucket(actionsByGroup, action.group, action)
   }
 
   const sections: ResolvedGroupSection[] = []
