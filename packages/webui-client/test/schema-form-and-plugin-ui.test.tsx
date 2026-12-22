@@ -163,6 +163,65 @@ const SAMPLE_PROJECTED_SCHEMA: ControlPlaneProjectedConfigSchema = {
   ],
 }
 
+const PREFAULT_DEFAULT_HOST = '127.0.0.1'
+const PREFAULT_DEFAULT_PORT = 19_276
+const PREFAULT_DEFAULT_BG_COLOR = '#000000'
+
+const PREFAULT_PROJECTED_SCHEMA: ControlPlaneProjectedConfigSchema = {
+  jsonSchema: {
+    type: 'object',
+    properties: {
+      standaloneEnabled: {
+        type: 'boolean',
+        title: '启用独立服务',
+        default: true,
+        order: 1,
+      },
+      host: {
+        type: 'string',
+        title: '监听主机',
+        default: PREFAULT_DEFAULT_HOST,
+        order: 2,
+        visibleWhen: { field: 'standaloneEnabled', eq: true },
+      },
+      port: {
+        type: 'integer',
+        title: '监听端口',
+        default: PREFAULT_DEFAULT_PORT,
+        order: 3,
+        visibleWhen: { field: 'standaloneEnabled', eq: true },
+      },
+      stage: {
+        type: 'object',
+        title: '舞台设置',
+        default: {},
+        order: 4,
+        properties: {
+          bgMode: {
+            type: 'string',
+            title: '背景模式',
+            enum: ['transparent', 'color'],
+            default: 'transparent',
+            order: 1,
+          },
+          bgColor: {
+            type: 'string',
+            title: '背景颜色',
+            default: PREFAULT_DEFAULT_BG_COLOR,
+            order: 2,
+            visibleWhen: { field: 'bgMode', eq: 'color' },
+          },
+        },
+      },
+    },
+  },
+  secretPaths: [],
+  reloadTiers: {},
+  uiGroups: [],
+  uiActions: [],
+  uiPresets: [],
+}
+
 const SAMPLE_MANIFEST: ControlPlanePluginManifest = {
   manifestVersion: 1,
   name: '@elysia-ai/plugin-llm',
@@ -198,12 +257,13 @@ function CrashingCustomPlugin(): never {
 function StatefulSchemaFormHarness(props: {
   readonly initial: Record<string, unknown>
   readonly rpcClient: ControlPlaneRpcClient
-  readonly onSnapshot?: (val: Record<string, unknown>) => void
+  readonly projectedSchema?: ControlPlaneProjectedConfigSchema
+  readonly onSnapshot?: (nextDraft: Record<string, unknown>) => void
 }) {
   const [draft, setDraft] = useState<Record<string, unknown>>(props.initial)
   return (
     <SchemaForm
-      projectedSchema={SAMPLE_PROJECTED_SCHEMA}
+      projectedSchema={props.projectedSchema ?? SAMPLE_PROJECTED_SCHEMA}
       value={draft}
       onChange={(next) => {
         setDraft(next)
@@ -243,8 +303,8 @@ describe('SchemaForm & declarative UI conditions', () => {
       <StatefulSchemaFormHarness
         initial={{ mode: 'local' }}
         rpcClient={rpcClient}
-        onSnapshot={(val) => {
-          latestDraft = val
+        onSnapshot={(nextDraft) => {
+          latestDraft = nextDraft
         }}
       />,
     )
@@ -307,6 +367,32 @@ describe('SchemaForm & declarative UI conditions', () => {
     await waitFor(() => {
       expect(screen.getByRole('status').textContent).toContain('「探测模型」执行成功')
     })
+  })
+
+  it('merges schema and .prefault({}) nested defaults for visibility and display without snapping cleared text inputs back', () => {
+    const rpcClient = createMockRpcClient()
+    const onChangeSpy = vi.fn()
+
+    render(
+      <StatefulSchemaFormHarness
+        initial={{}}
+        projectedSchema={PREFAULT_PROJECTED_SCHEMA}
+        rpcClient={rpcClient}
+        onSnapshot={onChangeSpy}
+      />,
+    )
+
+    const hostInput = screen.getByLabelText('监听主机') as HTMLInputElement
+    const portInput = screen.getByLabelText('监听端口') as HTMLInputElement
+    expect(hostInput.value).toBe(PREFAULT_DEFAULT_HOST)
+    expect(portInput.value).toBe(String(PREFAULT_DEFAULT_PORT))
+    expect(screen.queryByLabelText('背景颜色')).toBeNull()
+    expect(onChangeSpy).not.toHaveBeenCalled()
+
+    fireEvent.change(hostInput, { target: { value: '' } })
+    expect(onChangeSpy).toHaveBeenCalledTimes(1)
+    expect(onChangeSpy).toHaveBeenLastCalledWith({ host: '' })
+    expect((screen.getByLabelText('监听主机') as HTMLInputElement).value).toBe('')
   })
 })
 
