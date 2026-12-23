@@ -357,13 +357,13 @@ const counterFile = ${JSON.stringify(stuckCounterPath)}
 const runNum = (fs.existsSync(counterFile) ? Number(fs.readFileSync(counterFile, 'utf8')) : 0) + 1
 fs.writeFileSync(counterFile, String(runNum))
 if (runNum >= 2) {
-  process.send?.({ type: 'worker:ready', pid: process.pid, webuiUrl: null, bootMs: 2, degradedServices: [] })
   process.on('SIGTERM', () => process.exit(0))
   process.on('message', (msg) => {
     if (msg?.type === 'supervisor:shutdown') {
       process.exit(0)
     }
   })
+  process.send?.({ type: 'worker:ready', pid: process.pid, webuiUrl: null, bootMs: 2, degradedServices: [] })
 }
 setInterval(() => {}, 10_000)
 `,
@@ -413,12 +413,12 @@ setInterval(() => {}, 10_000)
       const drainExit51Script = await writeFixtureWorkerScript(
         tempDir,
         'drain-exit-51.mjs',
-        `process.send?.({ type: 'worker:ready', pid: process.pid, webuiUrl: null, bootMs: 1, degradedServices: [] })
-process.on('message', (msg) => {
+        `process.on('message', (msg) => {
   if (msg?.type === 'supervisor:shutdown') {
     process.exit(51)
   }
 })
+process.send?.({ type: 'worker:ready', pid: process.pid, webuiUrl: null, bootMs: 1, degradedServices: [] })
 setInterval(() => {}, 10_000)
 `,
       )
@@ -456,8 +456,10 @@ setInterval(() => {}, 10_000)
 const counterFile = ${JSON.stringify(counterPath)}
 const runNum = (fs.existsSync(counterFile) ? Number(fs.readFileSync(counterFile, 'utf8')) : 0) + 1
 fs.writeFileSync(counterFile, String(runNum))
-process.send?.({ type: 'worker:ready', pid: process.pid, webuiUrl: null, bootMs: 2, degradedServices: [] })
 let pongedOnce = false
+if (runNum >= 2) {
+  process.on('SIGTERM', () => process.exit(0))
+}
 process.on('message', (msg) => {
   if (runNum === 1) {
     if (msg?.type === 'supervisor:ping' && !pongedOnce) {
@@ -475,9 +477,7 @@ process.on('message', (msg) => {
     process.exit(0)
   }
 })
-if (runNum >= 2) {
-  process.on('SIGTERM', () => process.exit(0))
-}
+process.send?.({ type: 'worker:ready', pid: process.pid, webuiUrl: null, bootMs: 2, degradedServices: [] })
 setInterval(() => {}, 10_000)
 `,
       )
