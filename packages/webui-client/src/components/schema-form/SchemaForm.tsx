@@ -4,7 +4,7 @@ import type {
   ControlPlaneUiPresetSpec,
 } from '@elysia-ai/webui/contracts'
 import { ChevronDown, ChevronRight, Play, SlidersHorizontal, Sparkles } from 'lucide-react'
-import { type JSX, useCallback, useMemo, useState } from 'react'
+import { type JSX, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { extractErrorMessage, STUDIO_TONE_CLASSES } from '../../lib/display-labels.ts'
 import { invokeClientRawRpc } from '../../lib/rpc-client.ts'
 import {
@@ -12,6 +12,7 @@ import {
   evaluateUiCondition,
   setNestedPathValue,
 } from '../../lib/ui-condition.ts'
+import { highlightAndScrollElement } from '../../lib/unsaved-draft-diff.ts'
 import {
   LunarDiamondDot,
   StudioButton,
@@ -21,6 +22,7 @@ import {
 } from '../ui/index.ts'
 import { FieldRenderer } from './FieldRenderer.tsx'
 import {
+  ADVANCED_SECTION_SUFFIX,
   buildResolvedGroupSections,
   buildSchemaDefaultConfig,
   extractRpcFieldParams,
@@ -33,10 +35,12 @@ import {
   type ResolvedFieldSpec,
   type ResolvedGroupSection,
   resolveObjectFields,
+  type SchemaFormLocateRequest,
   type SchemaFormProps,
 } from './schema-types.ts'
 
 const STATUS_DOT_SIZE_PX = 5
+const LOCATE_SCROLL_DELAY_MS = 120
 const EMPTY_SECTION_FIELDS = { fields: [], isParentDisabled: false } as const
 const ACTION_VARIANT_MAP: Readonly<Record<string, StudioButtonVariant>> = {
   primary: 'primary',
@@ -209,6 +213,95 @@ function PresetsBar(props: {
   )
 }
 
+function escapeCssIdentifier(rawId: string): string {
+  if (typeof CSS !== 'undefined' && typeof CSS.escape === 'function') {
+    return CSS.escape(rawId)
+  }
+  return rawId.replace(/["\\]/g, '\\$&')
+}
+
+function findLocateTargetElement(request: SchemaFormLocateRequest): HTMLElement | null {
+  if (typeof document === 'undefined') return null
+  const escaped = escapeCssIdentifier(request.targetId)
+  if (request.kind === 'field') {
+    return document.querySelector<HTMLElement>(`[data-field-path="${escaped}"]`)
+  }
+  return (
+    document.querySelector<HTMLElement>(`[data-schema-section="${escaped}"]`) ??
+    document.querySelector<HTMLElement>(`[data-schema-group="${escaped}"]`)
+  )
+}
+
+function stripAdvancedSectionSuffix(sectionId: string): string {
+  return sectionId.endsWith(ADVANCED_SECTION_SUFFIX)
+    ? sectionId.slice(0, -ADVANCED_SECTION_SUFFIX.length)
+    : sectionId
+}
+
+function useSchemaLocateEffect(params: {
+  readonly locateRequest?: SchemaFormLocateRequest | null
+  readonly setIsShowingAdvanced: (isShowing: boolean) => void
+  readonly setCollapsedByGroup: (
+    updater: (prev: Readonly<Record<string, boolean>>) => Readonly<Record<string, boolean>>,
+  ) => void
+}): void {
+  const { locateRequest, setIsShowingAdvanced, setCollapsedByGroup } = params
+  const lastHandledNonceRef = useRef<number | null>(null)
+  const pulseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const locateTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+
+  useEffect(() => {
+    return () => {
+      if (pulseTimerRef.current !== null) clearTimeout(pulseTimerRef.current)
+      if (locateTimerRef.current !== null) clearTimeout(locateTimerRef.current)
+    }
+  }, [])
+
+  useEffect(() => {
+    if (!locateRequest || lastHandledNonceRef.current === locateRequest.nonce) return
+    lastHandledNonceRef.current = locateRequest.nonce
+
+    const isAdvancedTarget =
+      Boolean(locateRequest.isAdvanced) ||
+      (locateRequest.kind === 'section' && locateRequest.targetId.endsWith(ADVANCED_SECTION_SUFFIX))
+    if (isAdvancedTarget) {
+      setIsShowingAdvanced(true)
+    }
+
+    const groupIdToExpand =
+      locateRequest.groupId ??
+      (locateRequest.kind === 'section'
+        ? stripAdvancedSectionSuffix(locateRequest.targetId)
+        : undefined)
+    if (groupIdToExpand) {
+      setCollapsedByGroup((prev) => ({ ...prev, [groupIdToExpand]: false }))
+    }
+
+    let rafId: number | null = null
+    const scheduleLookup = (): void => {
+      if (locateTimerRef.current !== null) clearTimeout(locateTimerRef.current)
+      locateTimerRef.current = setTimeout(() => {
+        const element = findLocateTargetElement(locateRequest)
+        if (!element) return
+        if (pulseTimerRef.current !== null) clearTimeout(pulseTimerRef.current)
+        pulseTimerRef.current = highlightAndScrollElement(element, locateRequest.kind === 'field')
+      }, LOCATE_SCROLL_DELAY_MS)
+    }
+
+    if (typeof requestAnimationFrame === 'function') {
+      rafId = requestAnimationFrame(scheduleLookup)
+    } else {
+      scheduleLookup()
+    }
+    return () => {
+      if (rafId !== null && typeof cancelAnimationFrame === 'function') {
+        cancelAnimationFrame(rafId)
+      }
+      if (locateTimerRef.current !== null) clearTimeout(locateTimerRef.current)
+    }
+  }, [locateRequest, setCollapsedByGroup, setIsShowingAdvanced])
+}
+
 function GroupSection(props: {
   readonly section: ResolvedGroupSection
   readonly isCollapsed: boolean
@@ -283,8 +376,11 @@ function GroupSection(props: {
       />
     ) : undefined
 
+  const sectionDomId =
+    filterMode === 'advanced' ? `${section.spec.id}${ADVANCED_SECTION_SUFFIX}` : section.spec.id
+
   return (
-    <div data-schema-group={section.spec.id}>
+    <div data-schema-group={section.spec.id} data-schema-section={sectionDomId}>
       <StudioSectionCard
         title={titleNode}
         subtitle={section.spec.description}
@@ -407,6 +503,12 @@ export function SchemaForm(props: SchemaFormProps): JSX.Element {
   const [collapsedByGroup, setCollapsedByGroup] = useState<Readonly<Record<string, boolean>>>(() =>
     buildInitialCollapsedGroups(sections),
   )
+
+  useSchemaLocateEffect({
+    locateRequest: props.locateRequest,
+    setIsShowingAdvanced,
+    setCollapsedByGroup,
+  })
 
   const handleUpdateField = useCallback(
     (path: readonly string[], nextValue: unknown): void => {

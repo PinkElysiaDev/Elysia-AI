@@ -4,7 +4,7 @@ import type {
 } from '@elysia-ai/webui/contracts'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Plus, Save, Trash2 } from 'lucide-react'
-import { type JSX, useEffect, useRef, useState } from 'react'
+import { type JSX, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ConfirmDialog } from '../../components/ConfirmDialog.tsx'
 import {
   StudioButton,
@@ -18,9 +18,15 @@ import {
   isConfigConflictError,
   STUDIO_QUERY_KEYS,
 } from '../../lib/rpc-client.ts'
-import { useStudioStore } from '../../lib/store.ts'
+import type { UnsavedDraftChangeItem } from '../../lib/store.ts'
+import { scrollAndPulseElement, useUnsavedDraftRegistration } from '../../lib/unsaved-draft-diff.ts'
 
 const DEFAULT_NEW_LEVEL_RANK_STEP = 10
+const LEVELS_DRAFT_SOURCE_ID = 'permissions-levels'
+const LEVELS_DRAFT_LABEL = '权限等级表'
+const LEVELS_SECTION_SELECTOR = '[data-testid="permissions-levels-section"]'
+const PENDING_REMOVE_SUMMARY = '待移除'
+const UNNAMED_LEVEL_LABEL = '未命名'
 const MIN_LEVEL_RANK = 0
 const RANK_INPUT_STEP = 1
 const INITIAL_ROW_SEED = 1
@@ -175,11 +181,62 @@ function LevelRowEditor(props: {
   )
 }
 
+function computeSparseLevelDraftChanges(
+  isDirty: boolean,
+  baselineRows: readonly DraftLevelRow[],
+  rows: readonly DraftLevelRow[],
+  onLocate: () => void,
+): readonly UnsavedDraftChangeItem[] {
+  if (!isDirty) return []
+  const items: UnsavedDraftChangeItem[] = []
+  const baselineByKey = new Map(baselineRows.map((row) => [row.rowKey, row]))
+  const currentByKey = new Map(rows.map((row) => [row.rowKey, row]))
+
+  for (const row of rows) {
+    const baselineRow = baselineByKey.get(row.rowKey)
+    if (!baselineRow) {
+      items.push({
+        id: `level-add-${row.rowKey}`,
+        label: `新增等级 · ${row.label || row.id}`,
+        sectionTitle: LEVELS_DRAFT_LABEL,
+        summary: `权重 ${row.rankText}`,
+        onLocate,
+      })
+    } else if (
+      baselineRow.id !== row.id ||
+      baselineRow.label !== row.label ||
+      baselineRow.rankText !== row.rankText ||
+      baselineRow.tierAlias !== row.tierAlias
+    ) {
+      items.push({
+        id: `level-mod-${row.rowKey}`,
+        label: `修改等级 · ${row.label || row.id}`,
+        sectionTitle: LEVELS_DRAFT_LABEL,
+        summary: `${baselineRow.id} / ${baselineRow.label} → ${row.id} / ${row.label}`,
+        onLocate,
+      })
+    }
+  }
+  for (const baselineRow of baselineRows) {
+    if (!currentByKey.has(baselineRow.rowKey)) {
+      items.push({
+        id: `level-del-${baselineRow.rowKey}`,
+        label: `移除等级 · ${baselineRow.label || baselineRow.id}`,
+        sectionTitle: LEVELS_DRAFT_LABEL,
+        summary: PENDING_REMOVE_SUMMARY,
+        onLocate,
+      })
+    }
+  }
+  return items
+}
+
 function useSparseLevelsController(rpcClient: ControlPlaneRpcClient) {
   const queryClient = useQueryClient()
   const toast = useStudioToast()
   const seedRef = useRef(INITIAL_ROW_SEED)
   const [rows, setRows] = useState<readonly DraftLevelRow[]>([])
+  const [baselineRows, setBaselineRows] = useState<readonly DraftLevelRow[]>([])
   const [isDirty, setIsDirty] = useState(false)
   const [errorMessage, setErrorMessage] = useState<string | null>(null)
 
@@ -191,15 +248,26 @@ function useSparseLevelsController(rpcClient: ControlPlaneRpcClient) {
   useEffect(() => {
     if (!levelsQuery.data || isDirty) return
     seedRef.current += 1
-    setRows(toDraftLevelRows(levelsQuery.data.levels, seedRef.current))
+    const hydrated = toDraftLevelRows(levelsQuery.data.levels, seedRef.current)
+    setRows(hydrated)
+    setBaselineRows(hydrated)
   }, [levelsQuery.data, isDirty])
 
-  useEffect(() => {
-    useStudioStore.getState().setUnsavedDraft(isDirty, isDirty ? '权限等级表' : null)
-    return () => {
-      useStudioStore.getState().setUnsavedDraft(false)
-    }
-  }, [isDirty])
+  const locateLevelsSection = useCallback(() => {
+    scrollAndPulseElement(LEVELS_SECTION_SELECTOR, { shouldFocus: false })
+  }, [])
+
+  const unsavedLevelChanges = useMemo(
+    () => computeSparseLevelDraftChanges(isDirty, baselineRows, rows, locateLevelsSection),
+    [baselineRows, isDirty, locateLevelsSection, rows],
+  )
+
+  useUnsavedDraftRegistration({
+    sourceId: LEVELS_DRAFT_SOURCE_ID,
+    label: LEVELS_DRAFT_LABEL,
+    isDirty,
+    changes: unsavedLevelChanges,
+  })
 
   const saveMutation = useMutation({
     mutationFn: (levels: readonly ControlPlanePermissionLevel[]) =>
@@ -212,7 +280,9 @@ function useSparseLevelsController(rpcClient: ControlPlaneRpcClient) {
       setIsDirty(false)
       setErrorMessage(null)
       seedRef.current += 1
-      setRows(toDraftLevelRows(result.levels, seedRef.current))
+      const savedRows = toDraftLevelRows(result.levels, seedRef.current)
+      setRows(savedRows)
+      setBaselineRows(savedRows)
       queryClient.setQueryData(STUDIO_QUERY_KEYS.permissionsLevels, {
         rev: result.rev,
         levels: result.levels,
@@ -335,7 +405,7 @@ export function SparseLevelsSection(props: {
         title="确认删除权限等级"
         description={
           pendingRemoveRow !== null
-            ? `确定要从列表中移除权限等级「${pendingRemoveRow.label || pendingRemoveRow.id || '未命名'}」吗？点击「保存等级表」后生效。`
+            ? `确定要从列表中移除权限等级「${pendingRemoveRow.label || pendingRemoveRow.id || UNNAMED_LEVEL_LABEL}」吗？点击「保存等级表」后生效。`
             : ''
         }
         confirmLabel="确认移除"

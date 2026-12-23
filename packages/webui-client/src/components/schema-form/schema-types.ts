@@ -107,6 +107,23 @@ export type SchemaFormNotifyFn = (
   tone?: 'info' | 'success' | 'warn' | 'error',
 ) => void
 
+/** Descriptor describing a navigable section card inside `<SchemaForm />`. */
+export interface SchemaFormSectionDescriptor {
+  readonly id: string
+  readonly title: string
+  readonly isAdvanced: boolean
+  readonly fieldCount: number
+}
+
+/** Controlled imperative locate request jumping `<SchemaForm />` to a field or section card. */
+export interface SchemaFormLocateRequest {
+  readonly nonce: number
+  readonly kind: 'field' | 'section'
+  readonly targetId: string
+  readonly groupId?: string
+  readonly isAdvanced?: boolean
+}
+
 /** Props accepted by `<SchemaForm />`. */
 export interface SchemaFormProps {
   /** Projected plugin configuration schema returned by `plugins/getDetail` or `plugins/inspect`. */
@@ -125,9 +142,14 @@ export interface SchemaFormProps {
   readonly fieldErrors?: Readonly<Record<string, string>>
   /** Optional toast/status notification sink for preset & RPC action feedback. */
   readonly onNotify?: SchemaFormNotifyFn
+  /** Optional imperative locate request scrolling to and pulsing a field or section. */
+  readonly locateRequest?: SchemaFormLocateRequest | null
   /** Optional CSS class applied to the outer container. */
   readonly className?: string
 }
+
+/** Suffix appended to group section IDs when rendered inside the collapsible Advanced area. */
+export const ADVANCED_SECTION_SUFFIX = '-adv'
 
 const DEFAULT_GROUP_ID = '__default__'
 const DEFAULT_GROUP_TITLE = '基础配置'
@@ -578,4 +600,78 @@ export function getSchemaPresets(
   projected: ControlPlaneProjectedConfigSchema,
 ): readonly ControlPlaneUiPresetSpec[] {
   return projected.uiPresets
+}
+
+/**
+ * Count the total number of basic + advanced leaf fields inside a projected schema (expanding
+ * flattened sole-object groups) to estimate full expanded page height.
+ *
+ * @param projected - Projected plugin configuration schema, or null/undefined.
+ * @returns Total field count across all groups.
+ */
+export function countTotalSchemaFields(
+  projected: ControlPlaneProjectedConfigSchema | null | undefined,
+): number {
+  if (!projected) return 0
+  const sections = buildResolvedGroupSections(projected)
+  let total = 0
+  for (const section of sections) {
+    const flattened = getFlattenedSoleObjectField(section)
+    if (flattened !== null) {
+      total += resolveObjectFields(flattened.effectiveSchema, flattened.path, projected).length
+      continue
+    }
+    total += section.fields.length
+  }
+  return total
+}
+
+/**
+ * Build an ordered outline descriptor list covering both basic and advanced section cards
+ * in `<SchemaForm />`, using the same `-adv` ID suffix as `data-schema-section`.
+ *
+ * @param projected - Projected plugin configuration schema, or null/undefined.
+ * @returns Navigable {@link SchemaFormSectionDescriptor} items.
+ */
+export function extractSchemaOutlineSections(
+  projected: ControlPlaneProjectedConfigSchema | null | undefined,
+): readonly SchemaFormSectionDescriptor[] {
+  if (!projected) return []
+  const sections = buildResolvedGroupSections(projected)
+  const basic: SchemaFormSectionDescriptor[] = []
+  const advanced: SchemaFormSectionDescriptor[] = []
+
+  for (const section of sections) {
+    const isSectionAdvanced = Boolean(section.spec.advanced)
+    const flattened = getFlattenedSoleObjectField(section)
+    const effectiveFields =
+      flattened !== null
+        ? resolveObjectFields(flattened.effectiveSchema, flattened.path, projected)
+        : section.fields
+    const basicCount = isSectionAdvanced
+      ? 0
+      : effectiveFields.filter((field) => !field.isAdvanced).length
+    const advancedCount = isSectionAdvanced
+      ? effectiveFields.length
+      : effectiveFields.filter((field) => field.isAdvanced).length
+
+    if (basicCount > 0 || (!isSectionAdvanced && section.actions.length > 0)) {
+      basic.push({
+        id: section.spec.id,
+        title: section.spec.title,
+        isAdvanced: false,
+        fieldCount: basicCount,
+      })
+    }
+    if (advancedCount > 0 || (isSectionAdvanced && section.actions.length > 0)) {
+      advanced.push({
+        id: `${section.spec.id}${ADVANCED_SECTION_SUFFIX}`,
+        title: section.spec.title,
+        isAdvanced: true,
+        fieldCount: advancedCount,
+      })
+    }
+  }
+
+  return [...basic, ...advanced]
 }

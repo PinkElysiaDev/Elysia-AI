@@ -30,6 +30,12 @@ export {
 } from './StudioCheckbox.tsx'
 export { StudioCollapse, type StudioCollapseProps } from './StudioCollapse.tsx'
 export {
+  type FloatingDockImpactPreview,
+  type FloatingDockSectionItem,
+  StudioFloatingDock,
+  type StudioFloatingDockProps,
+} from './StudioFloatingDock.tsx'
+export {
   StudioInput,
   type StudioInputProps,
   StudioTextarea,

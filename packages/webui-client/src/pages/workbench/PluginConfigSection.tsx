@@ -4,10 +4,21 @@ import type {
   PluginsGetDetailOutput,
 } from '@elysia-ai/webui/contracts'
 import { Code2 } from 'lucide-react'
-import type { JSX } from 'react'
+import { type JSX, useMemo, useRef } from 'react'
 import { PluginUiHost } from '../../components/PluginUiHost.tsx'
-import { SchemaForm, type SchemaFormNotifyFn } from '../../components/schema-form/index.ts'
-import { StudioButton, StudioTextarea } from '../../components/ui/index.ts'
+import {
+  countTotalSchemaFields,
+  extractSchemaOutlineSections,
+  SchemaForm,
+  type SchemaFormLocateRequest,
+  type SchemaFormNotifyFn,
+} from '../../components/schema-form/index.ts'
+import {
+  type FloatingDockImpactPreview,
+  StudioButton,
+  StudioFloatingDock,
+  StudioTextarea,
+} from '../../components/ui/index.ts'
 import type { ControlPlaneRpcClient } from '../../lib/rpc-client.ts'
 import {
   ConfigActionToolbar,
@@ -21,6 +32,9 @@ import {
 import type { PreviewImpactState } from './helpers.ts'
 
 const JSON_TEXTAREA_ROWS = 16
+const CREATE_AND_ENABLE_LABEL = '创建并启用'
+const SAVE_AND_APPLY_LABEL = '保存并应用'
+const SAVE_AND_ENABLE_LABEL = '保存并启用'
 
 function ConfigEditorPane(props: {
   readonly detail: PluginsGetDetailOutput
@@ -37,6 +51,7 @@ function ConfigEditorPane(props: {
   readonly jsonParseError: string | null
   readonly matchingConfigMcpApp?: McpAppManifestEntry
   readonly mcpApps?: readonly McpAppManifestEntry[]
+  readonly locateRequest?: SchemaFormLocateRequest | null
   readonly onDraftConfigChange: (next: Record<string, unknown>) => void
   readonly onRawJsonChange: (text: string) => void
   readonly onOpenJsonSource: () => void
@@ -95,6 +110,7 @@ function ConfigEditorPane(props: {
         entryId={props.activeEntry?.id ?? props.fallbackEntryId}
         readOnly={props.isReadOnly}
         onNotify={props.onNotify}
+        locateRequest={props.locateRequest}
       />
     )
   }
@@ -133,6 +149,11 @@ export interface PluginConfigSectionProps {
   readonly isRestarting: boolean
   readonly matchingConfigMcpApp?: McpAppManifestEntry
   readonly mcpApps?: readonly McpAppManifestEntry[]
+  readonly locateRequest?: SchemaFormLocateRequest | null
+  readonly onSelectSection?: (section: {
+    readonly id: string
+    readonly isAdvanced?: boolean
+  }) => void
   readonly onSelectEntry: (entryId: string) => void
   readonly onOpenInstanceAction: (mode: 'create' | 'clone') => void
   readonly onInstanceDraftIdChange: (value: string) => void
@@ -159,7 +180,34 @@ export interface PluginConfigSectionProps {
  * SchemaForm / custom UI / raw JSON source editing.
  */
 export function PluginConfigSection(props: PluginConfigSectionProps): JSX.Element {
+  const toolbarRef = useRef<HTMLDivElement | null>(null)
   const hasConfigEditor = props.detail.projectedSchema !== null || props.hasCustomUi
+  const isUsingSchemaForm =
+    !props.isJsonSourceOpen &&
+    (!props.hasCustomUi || props.isSchemaFallback) &&
+    props.detail.projectedSchema !== null
+  const outlineSections = useMemo(
+    () => (isUsingSchemaForm ? extractSchemaOutlineSections(props.detail.projectedSchema) : []),
+    [isUsingSchemaForm, props.detail.projectedSchema],
+  )
+  const estimatedFieldCount = useMemo(
+    () => (isUsingSchemaForm ? countTotalSchemaFields(props.detail.projectedSchema) : 0),
+    [isUsingSchemaForm, props.detail.projectedSchema],
+  )
+  const floatingImpact = useMemo<FloatingDockImpactPreview | null>(
+    () =>
+      props.previewResult !== null
+        ? {
+            isApplied: props.previewResult.isApplied,
+            level: props.previewResult.result.level,
+            isRestartRequired: props.previewResult.result.restartRequired,
+            changedPointers: props.previewResult.result.changedPointers,
+            affectedEntryIds: props.previewResult.result.affectedEntryIds,
+          }
+        : null,
+    [props.previewResult],
+  )
+
   const renderEditorPane = (
     activeEntry: ControlPlanePluginEntryView | null,
     fallbackEntryId?: string,
@@ -179,6 +227,7 @@ export function PluginConfigSection(props: PluginConfigSectionProps): JSX.Elemen
       jsonParseError={props.jsonParseError}
       matchingConfigMcpApp={props.matchingConfigMcpApp}
       mcpApps={props.mcpApps}
+      locateRequest={props.locateRequest}
       onDraftConfigChange={props.onDraftConfigChange}
       onRawJsonChange={props.onRawJsonChange}
       onOpenJsonSource={props.onOpenJsonSource}
@@ -202,9 +251,12 @@ export function PluginConfigSection(props: PluginConfigSectionProps): JSX.Elemen
     }
 
     const trimmedDraftId = props.draftEntryId.trim()
+    const isCreateDisabled =
+      props.isReadOnly || trimmedDraftId.length === 0 || props.jsonParseError !== null
     return (
       <div className="space-y-5">
         <DraftCreationToolbar
+          toolbarRef={toolbarRef}
           draftEntryId={props.draftEntryId}
           isJsonSourceOpen={props.isJsonSourceOpen}
           isReadOnly={props.isReadOnly}
@@ -217,9 +269,27 @@ export function PluginConfigSection(props: PluginConfigSectionProps): JSX.Elemen
           onCreateAndEnable={() => props.onCreateFirstEntry(trimmedDraftId, true)}
         />
         {renderEditorPane(null, trimmedDraftId || undefined)}
+        <StudioFloatingDock
+          toolbarAnchorRef={toolbarRef}
+          isDirty={props.isDirty}
+          isSaving={props.isCreatingEntry}
+          isSaveDisabled={isCreateDisabled}
+          saveLabel={CREATE_AND_ENABLE_LABEL}
+          saveIcon="power"
+          onSave={
+            props.isReadOnly ? undefined : () => props.onCreateFirstEntry(trimmedDraftId, true)
+          }
+          sections={outlineSections}
+          estimatedFieldCount={estimatedFieldCount}
+          onSelectSection={props.onSelectSection}
+        />
       </div>
     )
   }
+
+  const isEntryEnabled = Boolean(props.activeEntry?.enabled)
+  const isDirtyActionDisabled =
+    !props.isDirty || props.jsonParseError !== null || props.isSavingConfig
 
   return (
     <div className="space-y-5">
@@ -248,7 +318,8 @@ export function PluginConfigSection(props: PluginConfigSectionProps): JSX.Elemen
         <EntryDiagnosticAlert diagnostic={props.activeEntry.diagnostic} />
       )}
       <ConfigActionToolbar
-        isEntryEnabled={Boolean(props.activeEntry?.enabled)}
+        toolbarRef={toolbarRef}
+        isEntryEnabled={isEntryEnabled}
         isJsonSourceOpen={props.isJsonSourceOpen}
         isReadOnly={props.isReadOnly}
         isDirty={props.isDirty}
@@ -269,6 +340,27 @@ export function PluginConfigSection(props: PluginConfigSectionProps): JSX.Elemen
         />
       )}
       {renderEditorPane(props.activeEntry)}
+      <StudioFloatingDock
+        toolbarAnchorRef={toolbarRef}
+        isDirty={props.isDirty}
+        isSaving={props.isSavingConfig}
+        isSaveDisabled={
+          props.isReadOnly || props.jsonParseError !== null || (isEntryEnabled && !props.isDirty)
+        }
+        saveLabel={isEntryEnabled ? SAVE_AND_APPLY_LABEL : SAVE_AND_ENABLE_LABEL}
+        saveIcon={isEntryEnabled ? 'save' : 'power'}
+        onSave={
+          props.isReadOnly ? undefined : isEntryEnabled ? props.onSaveConfig : props.onSaveAndEnable
+        }
+        isPreviewDisabled={props.isReadOnly || isDirtyActionDisabled}
+        onPreview={props.isReadOnly ? undefined : props.onPreviewImpact}
+        impactResult={floatingImpact}
+        isRestarting={props.isRestarting}
+        onRequestRestart={props.onRequestRestart}
+        sections={outlineSections}
+        estimatedFieldCount={estimatedFieldCount}
+        onSelectSection={props.onSelectSection}
+      />
     </div>
   )
 }

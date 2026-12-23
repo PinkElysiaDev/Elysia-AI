@@ -29,7 +29,6 @@ import {
 } from 'react'
 import { useShallow } from 'zustand/react/shallow'
 import { CommandPalette, type CommandPaletteAction } from './components/CommandPalette.tsx'
-import { ConfirmDialog } from './components/ConfirmDialog.tsx'
 import { McpAppWorkspace } from './components/McpAppWorkspace.tsx'
 import { PluginCustomNavPageHost } from './components/PluginUiHost.tsx'
 import {
@@ -38,6 +37,7 @@ import {
   StudioPage,
   StudioShell,
 } from './components/StudioShell.tsx'
+import { UnsavedDraftLeaveDialog } from './components/UnsavedDraftLeaveDialog.tsx'
 import { StudioButton, StudioModal, StudioToaster } from './components/ui/index.ts'
 import {
   PendingApprovalBadge,
@@ -45,6 +45,7 @@ import {
   WsStatusBadge,
 } from './components/WsStatusBadge.tsx'
 import { runThemeViewTransition } from './lib/motion.ts'
+import { resolvePluginIcon } from './lib/plugin-icons.tsx'
 import {
   isPluginIdMatchingPackage,
   isRootStudioPath,
@@ -64,6 +65,7 @@ import {
 import {
   hasStoredSidebarPreference,
   type StudioInspectorRecord,
+  type UnsavedDraftEntry,
   useStudioStore,
 } from './lib/store.ts'
 import {
@@ -84,15 +86,12 @@ const QUERY_STALE_TIME_MS = 10_000
 const DEFAULT_QUERY_RETRY_COUNT = 1
 const JSON_INDENT_SPACES = 2
 const DEFAULT_INSPECTOR_TITLE = '详情栏'
-const DEFAULT_UNSAVED_DRAFT_LABEL = '当前表单'
 const OBSERVER_ROLE = 'observer'
 
 const PLUGIN_LLM_PACKAGE = '@elysia-ai/plugin-llm'
 const PLUGIN_LLM_SOURCES_TAB = 'sources'
 const PAGE_TRANSITION_PLUGIN_PREFIX = 'plugin:'
 const PAGE_TRANSITION_NAV_PREFIX = 'nav:'
-const DRAFT_LEAVE_TITLE = '存在未保存草稿，确认离开？'
-const DRAFT_LEAVE_CONFIRM_LABEL = '丢弃草稿并切换'
 const NOOP = (): void => undefined
 
 const LLM_SOURCES_ROUTE: StudioRoute = {
@@ -404,7 +403,7 @@ function renderInspectorDetails(record: StudioInspectorRecord | null): JSX.Eleme
           {record.subtitle}
         </div>
       )}
-      <pre className="p-2.5 rounded border border-[var(--studio-hairline)] bg-[var(--studio-canvas)] studio-mono text-[11px] overflow-x-auto whitespace-pre-wrap">
+      <pre className="p-2.5 rounded border border-[var(--studio-hairline)] bg-[var(--studio-canvas)] studio-mono text-[11px] overflow-x-auto overflow-y-hidden whitespace-pre-wrap">
         {JSON.stringify(record.fields, null, JSON_INDENT_SPACES)}
       </pre>
     </div>
@@ -566,6 +565,7 @@ function buildPaletteActions(params: {
     id: `plugin-${plugin.packageName}`,
     label: plugin.manifest.displayName || plugin.packageName,
     section: '已装载插件',
+    icon: resolvePluginIcon(plugin.packageName, plugin.manifest.category),
     keywords: [plugin.packageName, plugin.manifest.category, plugin.description],
     onSelect: () =>
       params.navigate({
@@ -639,6 +639,10 @@ function buildPaletteActions(params: {
   ]
 }
 
+interface GuardedNavigateOptions extends Omit<NavigateStudioRouteOptions, 'basePath'> {
+  readonly shouldBypassDraftGuard?: boolean
+}
+
 interface ActiveWorkspaceParams {
   readonly route: StudioRoute
   readonly theme: 'light' | 'dark'
@@ -650,10 +654,7 @@ interface ActiveWorkspaceParams {
   readonly manifestError: unknown
   readonly onRefreshManifest: () => void
   readonly onToggleSidebar: () => void
-  readonly onNavigateRoute: (
-    next: StudioRoute,
-    options?: Omit<NavigateStudioRouteOptions, 'basePath'>,
-  ) => void
+  readonly onNavigateRoute: (next: StudioRoute, options?: GuardedNavigateOptions) => void
   readonly onOpenRouteString: (routePath: string) => void
   readonly onInspect: (title: string, payload: unknown) => void
   readonly onDismissSplash: () => void
@@ -737,13 +738,16 @@ function renderPluginDetailWorkspace(
           { shouldReplace: true },
         )
       }
-      onSelectTab={(tab) =>
-        params.onNavigateRoute({
-          kind: StudioRouteKind.PLUGIN_DETAIL,
-          packageName: route.packageName,
-          ...(route.entryId !== undefined ? { entryId: route.entryId } : {}),
-          tab,
-        })
+      onSelectTab={(tab, options) =>
+        params.onNavigateRoute(
+          {
+            kind: StudioRouteKind.PLUGIN_DETAIL,
+            packageName: route.packageName,
+            ...(route.entryId !== undefined ? { entryId: route.entryId } : {}),
+            tab,
+          },
+          options,
+        )
       }
       onPluginUninstalled={() => params.onNavigateRoute({ kind: StudioRouteKind.PLUGINS })}
       onOpenRoute={params.onOpenRouteString}
@@ -843,7 +847,8 @@ function useShellUiSlice() {
       onToggleInspector: state.toggleInspector,
       hasUnsavedDraft: state.hasUnsavedDraft,
       unsavedDraftLabel: state.unsavedDraftLabel,
-      setUnsavedDraft: state.setUnsavedDraft,
+      unsavedDrafts: state.unsavedDrafts,
+      clearAllUnsavedDrafts: state.clearAllUnsavedDrafts,
       setActivePage: state.setActivePage,
     })),
   )
@@ -859,6 +864,7 @@ function WorkbenchOverlays(props: {
   readonly onLoginSubmit: (payload: AuthLoginRequest) => void
   readonly isDraftConfirmOpen: boolean
   readonly unsavedDraftLabel: string | null
+  readonly unsavedDrafts: Readonly<Record<string, UnsavedDraftEntry>>
   readonly onCancelDraftLeave: () => void
   readonly onConfirmDraftLeave: () => void
 }): JSX.Element {
@@ -875,12 +881,10 @@ function WorkbenchOverlays(props: {
         errorMessage={props.loginError instanceof Error ? props.loginError.message : null}
         onSubmit={props.onLoginSubmit}
       />
-      <ConfirmDialog
+      <UnsavedDraftLeaveDialog
         isOpen={props.isDraftConfirmOpen}
-        title={DRAFT_LEAVE_TITLE}
-        description={`「${props.unsavedDraftLabel ?? DEFAULT_UNSAVED_DRAFT_LABEL}」仍有未保存的修改。切换页面将丢弃本次未提交草稿，确认继续吗？`}
-        confirmLabel={DRAFT_LEAVE_CONFIRM_LABEL}
-        tone="danger"
+        fallbackLabel={props.unsavedDraftLabel}
+        drafts={props.unsavedDrafts}
         onCancel={props.onCancelDraftLeave}
         onConfirm={props.onConfirmDraftLeave}
       />
@@ -945,9 +949,9 @@ function useStudioNavigation(params: {
   )
 
   const navigateGuarded = useCallback(
-    (nextRoute: StudioRoute, options?: Omit<NavigateStudioRouteOptions, 'basePath'>) => {
+    (nextRoute: StudioRoute, options?: GuardedNavigateOptions) => {
       if (!params.shouldShowFirstRunSplash && isSameStudioRoute(nextRoute, params.route)) return
-      if (params.hasUnsavedDraft) {
+      if (params.hasUnsavedDraft && !options?.shouldBypassDraftGuard) {
         setPendingTransition({ route: nextRoute, options })
         return
       }
@@ -1040,7 +1044,7 @@ function StudioWorkbench(props: {
     hasUnsavedDraft: ui.hasUnsavedDraft,
     navigate,
     onDismissSplash: dismissSplash,
-    onClearUnsavedDraft: () => ui.setUnsavedDraft(false),
+    onClearUnsavedDraft: ui.clearAllUnsavedDrafts,
   })
 
   const handleInspect = useCallback(
@@ -1150,6 +1154,7 @@ function StudioWorkbench(props: {
         onLoginSubmit={(payload) => loginMutation.mutate(payload)}
         isDraftConfirmOpen={navigation.pendingTransition !== null}
         unsavedDraftLabel={ui.unsavedDraftLabel}
+        unsavedDrafts={ui.unsavedDrafts}
         onCancelDraftLeave={navigation.clearPendingTransition}
         onConfirmDraftLeave={navigation.confirmPendingTransition}
       />

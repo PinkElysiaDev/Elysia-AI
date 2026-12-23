@@ -14,13 +14,25 @@ import {
   Save,
   SlidersHorizontal,
 } from 'lucide-react'
-import { type JSX, useCallback, useEffect, useId, useRef, useState } from 'react'
-import { LOG_LEVEL_OPTIONS, STUDIO_TONE_CLASSES } from '../lib/display-labels.ts'
-import { useStudioStore } from '../lib/store.ts'
 import {
+  type JSX,
+  type RefObject,
+  useCallback,
+  useEffect,
+  useId,
+  useMemo,
+  useRef,
+  useState,
+} from 'react'
+import { LOG_LEVEL_OPTIONS, STUDIO_TONE_CLASSES } from '../lib/display-labels.ts'
+import type { UnsavedDraftChangeItem } from '../lib/store.ts'
+import { scrollAndPulseElement, useUnsavedDraftRegistration } from '../lib/unsaved-draft-diff.ts'
+import {
+  type FloatingDockImpactPreview,
   LunarDiamondDot,
   type LunarTone,
   StudioButton,
+  StudioFloatingDock,
   StudioInput,
   StudioSegmentedControl,
   type StudioSegmentOption,
@@ -44,6 +56,22 @@ const CUSTOM_SECRET_KEY_VALUE = '__custom__'
 const INITIAL_REVISION = 0
 const EDITOR_VIEW_MODE_LAYOUT_GROUP_ID = 'jsonc-editor-view-mode'
 const UNSAVED_DRAFT_LABEL = '配置编辑器'
+const JSONC_DRAFT_SOURCE_ID = 'jsonc-editor'
+const JSONC_FORM_SECTION_TITLE = '全局配置'
+const JSONC_SOURCE_LABEL = 'JSONC 源码内容'
+const JSONC_TEXTAREA_ARIA_LABEL = 'JSONC 配置源码'
+const JSONC_RAW_MODIFIED_SUMMARY = '源码已修改'
+const SAVE_CONFIG_LABEL = '保存配置'
+const FORM_FIELD_DIFF_META: readonly {
+  readonly key: keyof Omit<ConfigFormDraft, 'summary'>
+  readonly label: string
+  readonly ariaLabel: string
+}[] = [
+  { key: 'databaseUrl', label: '数据库连接地址', ariaLabel: 'database.url' },
+  { key: 'webuiHost', label: 'WebUI 监听地址', ariaLabel: 'webui.host' },
+  { key: 'webuiPort', label: 'WebUI 监听端口', ariaLabel: 'webui.port' },
+  { key: 'logLevel', label: '全局日志级别', ariaLabel: 'runtime.log.level' },
+]
 const EDITOR_BANNER_BASE_CLASS =
   'flex items-center justify-between gap-2 px-3 py-2 text-xs rounded-[var(--studio-radius-sm)] border'
 const PORT_INPUT_ERROR_CLASS = 'border-[var(--studio-danger)] text-[var(--studio-danger)]'
@@ -440,6 +468,7 @@ function ConfigFormFields(props: {
 }
 
 function EditorToolbar(props: {
+  readonly toolbarRef: RefObject<HTMLDivElement | null>
   readonly baselineRev: number
   readonly isDirty: boolean
   readonly hasPendingEdits: boolean
@@ -449,7 +478,10 @@ function EditorToolbar(props: {
   readonly onSave: () => void
 }): JSX.Element {
   return (
-    <div className="flex flex-wrap items-center justify-between gap-2 pb-2.5 studio-hairline-b">
+    <div
+      ref={props.toolbarRef}
+      className="flex flex-wrap items-center justify-between gap-2 pb-2.5 studio-hairline-b"
+    >
       <div className="flex items-center gap-2 text-xs">
         <span className="studio-mono px-2 py-0.5 rounded-[var(--studio-radius-xs)] bg-[var(--studio-surface-subtle)] border border-[var(--studio-hairline)] text-[var(--studio-ink-secondary)]">
           修订版 #{props.baselineRev}
@@ -482,7 +514,7 @@ function EditorToolbar(props: {
             disabled={!props.hasPendingEdits}
             onClick={props.onSave}
           >
-            保存配置
+            {SAVE_CONFIG_LABEL}
           </StudioButton>
         </div>
       )}
@@ -500,7 +532,7 @@ function JsoncSourcePane(props: {
   return (
     <div className="space-y-2">
       <textarea
-        aria-label="JSONC 配置源码"
+        aria-label={JSONC_TEXTAREA_ARIA_LABEL}
         readOnly={props.isReadOnly}
         value={props.rawJsoncDraft}
         onChange={(event) => props.onChangeRaw(event.target.value)}
@@ -575,13 +607,6 @@ function useDraftPreservingConfig(
     if (isDirty) return
     syncSnapshotToDraft(snapshot)
   }, [snapshot, isDirty, pendingSelfCommitRev, syncSnapshotToDraft])
-
-  useEffect(() => {
-    useStudioStore.getState().setUnsavedDraft(isDirty, isDirty ? UNSAVED_DRAFT_LABEL : null)
-    return () => {
-      useStudioStore.getState().setUnsavedDraft(false)
-    }
-  }, [isDirty])
 
   const adoptRemoteSnapshot = (): void => {
     if (!snapshot) return
@@ -686,6 +711,42 @@ function buildActiveViewPatchRequest(params: {
   }
 }
 
+function computeJsoncDraftChanges(params: {
+  readonly isDirty: boolean
+  readonly baselineForm: ConfigFormDraft
+  readonly formDraft: ConfigFormDraft
+  readonly baselineRawJsonc: string
+  readonly rawJsoncDraft: string
+  readonly onLocateFormField: (ariaLabel: string) => void
+  readonly onLocateJsoncSource: () => void
+}): readonly UnsavedDraftChangeItem[] {
+  if (!params.isDirty) return []
+  const items: UnsavedDraftChangeItem[] = []
+  for (const meta of FORM_FIELD_DIFF_META) {
+    const prevValue = params.baselineForm[meta.key]
+    const nextValue = params.formDraft[meta.key]
+    if (prevValue !== nextValue) {
+      items.push({
+        id: `jsonc-${meta.key}`,
+        label: meta.label,
+        sectionTitle: JSONC_FORM_SECTION_TITLE,
+        summary: `${prevValue} → ${nextValue}`,
+        onLocate: () => params.onLocateFormField(meta.ariaLabel),
+      })
+    }
+  }
+  if (params.rawJsoncDraft !== params.baselineRawJsonc) {
+    items.push({
+      id: 'jsonc-raw',
+      label: JSONC_SOURCE_LABEL,
+      sectionTitle: JSONC_FORM_SECTION_TITLE,
+      summary: JSONC_RAW_MODIFIED_SUMMARY,
+      onLocate: params.onLocateJsoncSource,
+    })
+  }
+  return items
+}
+
 /**
  * Dual-view Form & JSONC configuration editor preserving local unsaved drafts across
  * WS reconnects and remote revisions, supporting comment-preserving source saves,
@@ -697,6 +758,7 @@ function buildActiveViewPatchRequest(params: {
 export function JsoncEditor(props: JsoncEditorProps): JSX.Element {
   const { snapshot, isReadOnly = false } = props
   const [activeTab, setActiveTab] = useState<ConfigEditorTab>('form')
+  const toolbarRef = useRef<HTMLDivElement | null>(null)
   const draftState = useDraftPreservingConfig(snapshot, props.lastCommittedRev)
   const hasRemoteDrift = Boolean(
     snapshot &&
@@ -704,6 +766,15 @@ export function JsoncEditor(props: JsoncEditorProps): JSX.Element {
       !draftState.isPendingSelfCommitSync &&
       snapshot.rev !== draftState.baselineRev,
   )
+
+  const locateFormField = useCallback((ariaLabel: string): void => {
+    setActiveTab('form')
+    scrollAndPulseElement(`[aria-label="${ariaLabel}"]`)
+  }, [])
+  const locateJsoncSource = useCallback((): void => {
+    setActiveTab('jsonc')
+    scrollAndPulseElement(`textarea[aria-label="${JSONC_TEXTAREA_ARIA_LABEL}"]`)
+  }, [])
 
   const isPortModified = draftState.formDraft.webuiPort !== draftState.baselineForm.webuiPort
   const portValidation = isPortModified
@@ -717,10 +788,57 @@ export function JsoncEditor(props: JsoncEditorProps): JSX.Element {
   const hasPendingRawJsonc =
     draftState.rawJsoncDraft !== draftState.baselineRawJsonc &&
     draftState.rawJsoncDraft.trim().length > 0
+
+  const unsavedChanges = useMemo(
+    () =>
+      computeJsoncDraftChanges({
+        isDirty: draftState.isDirty,
+        baselineForm: draftState.baselineForm,
+        formDraft: draftState.formDraft,
+        baselineRawJsonc: draftState.baselineRawJsonc,
+        rawJsoncDraft: draftState.rawJsoncDraft,
+        onLocateFormField: locateFormField,
+        onLocateJsoncSource: locateJsoncSource,
+      }),
+    [
+      draftState.baselineForm,
+      draftState.baselineRawJsonc,
+      draftState.formDraft,
+      draftState.isDirty,
+      draftState.rawJsoncDraft,
+      locateFormField,
+      locateJsoncSource,
+    ],
+  )
+
+  useUnsavedDraftRegistration({
+    sourceId: JSONC_DRAFT_SOURCE_ID,
+    label: UNSAVED_DRAFT_LABEL,
+    isDirty: draftState.isDirty,
+    changes: unsavedChanges,
+  })
+
   const canSubmitActiveView =
     activeTab === 'form'
       ? portValidation.isValid && pendingFormEdits.length > 0
       : hasPendingRawJsonc
+
+  const floatingImpact = useMemo<FloatingDockImpactPreview | null>(
+    () =>
+      props.previewResult
+        ? {
+            isApplied: Boolean(
+              typeof props.lastCommittedRev === 'number' &&
+                props.previewResult.rev === props.lastCommittedRev,
+            ),
+            level: props.previewResult.level,
+            isRestartRequired: props.previewResult.restartRequired,
+            changedPointers: props.previewResult.changedPointers,
+            affectedEntryIds: props.previewResult.affectedEntryIds,
+          }
+        : null,
+    [props.lastCommittedRev, props.previewResult],
+  )
 
   const submitActiveView = (isDryRun: boolean): void => {
     const request = buildActiveViewPatchRequest({
@@ -739,6 +857,7 @@ export function JsoncEditor(props: JsoncEditorProps): JSX.Element {
   return (
     <section aria-label="双视图配置编辑器" className="space-y-3">
       <EditorToolbar
+        toolbarRef={toolbarRef}
         baselineRev={draftState.baselineRev}
         isDirty={draftState.isDirty}
         hasPendingEdits={canSubmitActiveView}
@@ -764,6 +883,16 @@ export function JsoncEditor(props: JsoncEditorProps): JSX.Element {
         isReadOnly={isReadOnly}
         onReplaceSecret={props.onReplaceSecret}
         onValidateJsonc={props.onValidateJsonc}
+      />
+      <StudioFloatingDock
+        toolbarAnchorRef={toolbarRef}
+        isDirty={draftState.isDirty && canSubmitActiveView}
+        isSaveDisabled={isReadOnly || !canSubmitActiveView}
+        saveLabel={SAVE_CONFIG_LABEL}
+        onSave={isReadOnly ? undefined : () => submitActiveView(false)}
+        isPreviewDisabled={isReadOnly || !canSubmitActiveView}
+        onPreview={isReadOnly ? undefined : () => submitActiveView(true)}
+        impactResult={floatingImpact}
       />
     </section>
   )

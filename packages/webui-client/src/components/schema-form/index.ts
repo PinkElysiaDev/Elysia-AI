@@ -5,6 +5,8 @@ export { SecretVaultField, type SecretVaultFieldProps } from './SecretVaultField
 export {
   buildResolvedGroupSections,
   buildSchemaDefaultConfig,
+  countTotalSchemaFields,
+  extractSchemaOutlineSections,
   getFlattenedSoleObjectField,
   getSchemaPresets,
   getTopLevelFormActions,
@@ -17,8 +19,10 @@ export {
   resolveFieldWidget,
   resolveObjectFields,
   resolvePrimarySchemaType,
+  type SchemaFormLocateRequest,
   type SchemaFormNotifyFn,
   type SchemaFormProps,
+  type SchemaFormSectionDescriptor,
   type SchemaWidgetKind,
   unwrapEffectiveSchema,
 } from './schema-types.ts'

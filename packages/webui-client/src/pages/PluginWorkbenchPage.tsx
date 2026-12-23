@@ -7,7 +7,7 @@ import type {
 import * as Tooltip from '@radix-ui/react-tooltip'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { motion } from 'motion/react'
-import { type JSX, useCallback, useMemo, useState } from 'react'
+import { type JSX, useCallback, useMemo, useRef, useState } from 'react'
 import { ConfirmDialog } from '../components/ConfirmDialog.tsx'
 import { STUDIO_TOOLTIP_DELAY_MS } from '../components/StudioShell.tsx'
 import type { SchemaFormNotifyFn } from '../components/schema-form/index.ts'
@@ -17,7 +17,7 @@ import {
   useStudioToast,
 } from '../components/ui/index.ts'
 import { TAB_PANE_VARIANTS } from '../lib/motion.ts'
-import { resolveDefaultTabId, TAB_LLM_SOURCES } from '../lib/plugin-workbench-tabs.ts'
+import { resolveDefaultTabId, TAB_CONFIG, TAB_LLM_SOURCES } from '../lib/plugin-workbench-tabs.ts'
 import { isPluginIdMatchingPackage } from '../lib/router.ts'
 import {
   type ControlPlaneRpcClient,
@@ -67,7 +67,10 @@ export interface PluginWorkbenchPageProps {
   /** Callback invoked when the operator selects a different plugin instance entry. */
   readonly onSelectEntry?: (entryId: string) => void
   /** Callback invoked when the operator switches workbench tabs. */
-  readonly onSelectTab?: (tabId: string) => void
+  readonly onSelectTab?: (
+    tabId: string,
+    options?: { readonly shouldBypassDraftGuard?: boolean },
+  ) => void
   /** Callback invoked after uninstalling the plugin package so the host can navigate away. */
   readonly onPluginUninstalled?: () => void
   /** Callback forwarded to sandboxed apps requesting `ui/open-route`. */
@@ -183,6 +186,22 @@ export function PluginWorkbenchPage(props: PluginWorkbenchPageProps): JSX.Elemen
     [detail?.selectedEntryId, entries, isEntryControlled, localEntryId, props.activeEntryId],
   )
 
+  const activeTabIdRef = useRef(TAB_CONFIG)
+  const selectTab = useCallback(
+    (tabId: string, options?: { readonly shouldBypassDraftGuard?: boolean }) => {
+      if (props.onSelectTab) {
+        props.onSelectTab(tabId, options)
+        return
+      }
+      setLocalTabId(tabId)
+    },
+    [props.onSelectTab],
+  )
+  const ensureConfigTab = useCallback(() => {
+    if (activeTabIdRef.current === TAB_CONFIG) return
+    selectTab(TAB_CONFIG, { shouldBypassDraftGuard: true })
+  }, [selectTab])
+
   const draft = useWorkbenchDraftConfig({
     pluginOrEntryId: props.pluginOrEntryId,
     detail,
@@ -190,6 +209,7 @@ export function PluginWorkbenchPage(props: PluginWorkbenchPageProps): JSX.Elemen
     activeEntry,
     notify,
     onClearPreview: clearPreview,
+    onEnsureConfigTab: ensureConfigTab,
   })
 
   const [prevPluginOrEntryId, setPrevPluginOrEntryId] = useState(props.pluginOrEntryId)
@@ -223,6 +243,7 @@ export function PluginWorkbenchPage(props: PluginWorkbenchPageProps): JSX.Elemen
     tabModel.tabs.find((tab) => tab.id === tabModel.defaultTabId) ??
     tabModel.tabs[0]
   const activeTabId = activeTabDescriptor?.id ?? tabModel.defaultTabId
+  activeTabIdRef.current = activeTabId
 
   const selectEntry = useCallback(
     (entryId: string | null) => {
@@ -233,16 +254,6 @@ export function PluginWorkbenchPage(props: PluginWorkbenchPageProps): JSX.Elemen
       setLocalEntryId(entryId)
     },
     [props.onSelectEntry],
-  )
-  const selectTab = useCallback(
-    (tabId: string) => {
-      if (props.onSelectTab) {
-        props.onSelectTab(tabId)
-        return
-      }
-      setLocalTabId(tabId)
-    },
-    [props.onSelectTab],
   )
 
   const invalidatePluginQueries = useCallback(() => {
@@ -427,6 +438,8 @@ export function PluginWorkbenchPage(props: PluginWorkbenchPageProps): JSX.Elemen
                   isRestarting={mutations.restartMutation.isPending}
                   matchingConfigMcpApp={matchingConfigMcpApp}
                   mcpApps={props.mcpApps}
+                  locateRequest={draft.locateRequest}
+                  onSelectSection={draft.requestLocateSection}
                   onSelectEntry={selectEntry}
                   onOpenInstanceAction={openInstanceAction}
                   onInstanceDraftIdChange={setInstanceDraftId}

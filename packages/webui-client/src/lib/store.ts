@@ -20,6 +20,7 @@ const DEFAULT_THEME: StudioTheme = 'light'
 const DARK_THEME: StudioTheme = 'dark'
 const DEFAULT_PLUGINS_HUB_TAB: PluginsHubTab = 'all'
 const DEFAULT_UNSAVED_DRAFT_LABEL = '当前表单'
+const LEGACY_DRAFT_SOURCE_ID = '__legacy__'
 const STORAGE_TRUE_VALUE = 'true'
 const MAX_VISIBLE_TOASTS = 4
 const DEFAULT_TOAST_TONE: StudioToastTone = 'info'
@@ -111,6 +112,22 @@ export interface StudioToastInput {
   readonly description?: string
 }
 
+/** Single modified field or section recorded for unsaved-draft diff preview and one-click jump. */
+export interface UnsavedDraftChangeItem {
+  readonly id: string
+  readonly label: string
+  readonly sectionTitle?: string
+  readonly summary?: string
+  readonly onLocate?: () => void
+}
+
+/** Keyed unsaved-draft entry owned by a single editor or workbench tab. */
+export interface UnsavedDraftEntry {
+  readonly sourceId: string
+  readonly label: string
+  readonly changes: readonly UnsavedDraftChangeItem[]
+}
+
 /** Structured detail record shown inside the slide-over Inspector drawer. */
 export interface StudioInspectorRecord {
   readonly title: string
@@ -156,6 +173,7 @@ export interface StudioStoreState {
   readonly inspectorRecord: StudioInspectorRecord | null
   readonly hasUnsavedDraft: boolean
   readonly unsavedDraftLabel: string | null
+  readonly unsavedDrafts: Readonly<Record<string, UnsavedDraftEntry>>
   readonly toasts: readonly StudioToast[]
 
   // --- Actions ---
@@ -191,6 +209,9 @@ export interface StudioStoreState {
   readonly setCommandPaletteOpen: (isOpen: boolean) => void
   readonly openInspector: (record: StudioInspectorRecord) => void
   readonly toggleInspector: () => void
+  readonly upsertUnsavedDraft: (entry: UnsavedDraftEntry) => void
+  readonly removeUnsavedDraft: (sourceId: string) => void
+  readonly clearAllUnsavedDrafts: () => void
   readonly setUnsavedDraft: (isDirty: boolean, label?: string | null) => void
   /** Show a floating toast and return its id (oldest toasts drop beyond the visible cap). */
   readonly pushToast: (toast: StudioToastInput) => number
@@ -426,6 +447,27 @@ function buildLiveStreamSlice(set: StoreSetter) {
   }
 }
 
+const EMPTY_UNSAVED_DRAFTS_STATE = {
+  unsavedDrafts: {} as Readonly<Record<string, UnsavedDraftEntry>>,
+  hasUnsavedDraft: false,
+  unsavedDraftLabel: null as string | null,
+} as const
+
+function deriveDraftFlags(drafts: Readonly<Record<string, UnsavedDraftEntry>>): {
+  readonly hasUnsavedDraft: boolean
+  readonly unsavedDraftLabel: string | null
+} {
+  const entries = Object.values(drafts)
+  if (entries.length === 0) {
+    return { hasUnsavedDraft: false, unsavedDraftLabel: null }
+  }
+  const latest = entries[entries.length - 1]
+  return {
+    hasUnsavedDraft: true,
+    unsavedDraftLabel: latest?.label ?? DEFAULT_UNSAVED_DRAFT_LABEL,
+  }
+}
+
 function buildUiSlice(set: StoreSetter) {
   return {
     activePage: StudioPage.CHAT as StudioPage,
@@ -439,6 +481,7 @@ function buildUiSlice(set: StoreSetter) {
     inspectorRecord: null as StudioInspectorRecord | null,
     hasUnsavedDraft: false,
     unsavedDraftLabel: null as string | null,
+    unsavedDrafts: {} as Readonly<Record<string, UnsavedDraftEntry>>,
     setActivePage: (activePage: StudioPage) =>
       set({
         activePage,
@@ -490,10 +533,31 @@ function buildUiSlice(set: StoreSetter) {
     openInspector: (inspectorRecord: StudioInspectorRecord) =>
       set({ isInspectorOpen: true, inspectorRecord }),
     toggleInspector: () => set((state) => ({ isInspectorOpen: !state.isInspectorOpen })),
+    upsertUnsavedDraft: (entry: UnsavedDraftEntry) =>
+      set((state) => {
+        const unsavedDrafts = { ...state.unsavedDrafts, [entry.sourceId]: entry }
+        return { unsavedDrafts, ...deriveDraftFlags(unsavedDrafts) }
+      }),
+    removeUnsavedDraft: (sourceId: string) =>
+      set((state) => {
+        if (!(sourceId in state.unsavedDrafts)) return {}
+        const nextDrafts: Record<string, UnsavedDraftEntry> = { ...state.unsavedDrafts }
+        delete nextDrafts[sourceId]
+        return { unsavedDrafts: nextDrafts, ...deriveDraftFlags(nextDrafts) }
+      }),
+    clearAllUnsavedDrafts: () => set(EMPTY_UNSAVED_DRAFTS_STATE),
     setUnsavedDraft: (hasUnsavedDraft: boolean, label?: string | null) =>
-      set({
-        hasUnsavedDraft,
-        unsavedDraftLabel: hasUnsavedDraft ? (label ?? DEFAULT_UNSAVED_DRAFT_LABEL) : null,
+      set((state) => {
+        if (!hasUnsavedDraft) return EMPTY_UNSAVED_DRAFTS_STATE
+        const unsavedDrafts: Record<string, UnsavedDraftEntry> = {
+          ...state.unsavedDrafts,
+          [LEGACY_DRAFT_SOURCE_ID]: {
+            sourceId: LEGACY_DRAFT_SOURCE_ID,
+            label: label ?? DEFAULT_UNSAVED_DRAFT_LABEL,
+            changes: [],
+          },
+        }
+        return { unsavedDrafts, ...deriveDraftFlags(unsavedDrafts) }
       }),
   }
 }

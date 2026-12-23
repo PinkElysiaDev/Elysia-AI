@@ -15,7 +15,7 @@ import {
   SlidersHorizontal,
   Trash2,
 } from 'lucide-react'
-import { type JSX, useId } from 'react'
+import { type JSX, type RefObject, useId } from 'react'
 import { StudioTooltip } from '../../components/StudioShell.tsx'
 import {
   LunarDiamondDot,
@@ -131,6 +131,7 @@ export function DraftCreationToolbar(props: {
   readonly isReadOnly: boolean
   readonly hasJsonError: boolean
   readonly isCreating: boolean
+  readonly toolbarRef?: RefObject<HTMLDivElement | null>
   readonly onDraftEntryIdChange: (nextId: string) => void
   readonly onOpenJsonSource: () => void
   readonly onReturnToForm: () => void
@@ -142,6 +143,7 @@ export function DraftCreationToolbar(props: {
     props.draftEntryId.trim().length === 0 || props.hasJsonError || props.isCreating
   return (
     <div
+      ref={props.toolbarRef}
       data-testid="plugin-draft-creation-bar"
       className="studio-crystal px-4 py-3.5 flex flex-wrap items-center justify-between gap-3"
     >
@@ -312,6 +314,7 @@ export function ConfigActionToolbar(props: {
   readonly isDirty: boolean
   readonly hasJsonError: boolean
   readonly isSaving: boolean
+  readonly toolbarRef?: RefObject<HTMLDivElement | null>
   readonly onOpenJsonSource: () => void
   readonly onReturnToForm: () => void
   readonly onPreviewImpact: () => void
@@ -320,7 +323,7 @@ export function ConfigActionToolbar(props: {
 }): JSX.Element {
   const isDirtyActionDisabled = !props.isDirty || props.hasJsonError || props.isSaving
   return (
-    <div className="flex flex-wrap items-center justify-between gap-2">
+    <div ref={props.toolbarRef} className="flex flex-wrap items-center justify-between gap-2">
       <div className="flex items-center gap-2">
         {props.isJsonSourceOpen && <ReturnToFormButton onClick={props.onReturnToForm} />}
         {!props.isEntryEnabled && (

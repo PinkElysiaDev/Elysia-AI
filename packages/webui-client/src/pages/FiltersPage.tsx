@@ -8,7 +8,7 @@ import type {
 } from '@elysia-ai/webui/contracts'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { AlertTriangle, Plus, RefreshCw, Trash2 } from 'lucide-react'
-import { type JSX, useCallback, useEffect, useId, useMemo, useState } from 'react'
+import { type JSX, useCallback, useId, useMemo, useState } from 'react'
 import { ConfirmDialog } from '../components/ConfirmDialog.tsx'
 import { DryRunPanel } from '../components/DryRunPanel.tsx'
 import { RuleBuilder } from '../components/RuleBuilder.tsx'
@@ -38,11 +38,21 @@ import {
   STUDIO_QUERY_KEYS,
 } from '../lib/rpc-client.ts'
 import { resolveScopeIdPlaceholder, validateScopeIdInput } from '../lib/scope-id.ts'
-import { useStudioStore } from '../lib/store.ts'
+import type { UnsavedDraftChangeItem } from '../lib/store.ts'
+import { scrollAndPulseElement, useUnsavedDraftRegistration } from '../lib/unsaved-draft-diff.ts'
 
 const CHANNEL_RULES_QUERY_KEY = ['webui', 'filters', 'channelRules'] as const
 const GLOBAL_SCOPE_ID = '*'
 const DEFAULT_PLUGIN_ID = 'default'
+const FILTERS_DRAFT_SOURCE_ID = 'filters-rule-editor'
+const FILTERS_DRAFT_LABEL = '过滤器规则'
+const FILTER_BUILDER_SECTION_TITLE = '规则构建器'
+const FILTER_AST_MODIFIED_SUMMARY = '条件已修改'
+const EMPTY_VALUE_LABEL = '空'
+const BOOLEAN_ENABLED_LABEL = '已开启'
+const BOOLEAN_DISABLED_LABEL = '已关闭'
+const FILTER_META_SECTION_SELECTOR = '[data-filter-section="meta"]'
+const FILTER_BUILDER_SECTION_SELECTOR = '[data-filter-section="builder"]'
 const RULE_STATUS_DOT_SIZE_PX = 5
 const OFFLINE_SERVICE_MESSAGE = '过滤服务暂不可用，请稍后重试。'
 const INLINE_ALERT_BASE_CLASS =
@@ -51,8 +61,8 @@ const INLINE_ALERT_BASE_CLASS =
 const INITIAL_SAMPLE_AST: FilterNode = {
   op: 'and',
   children: [
-    { op: 'eq', field: 'platform', value: 'onebot' },
-    { op: 'in', field: 'guildId', values: ['10086', '10001'] },
+    { op: 'in', field: 'platform', values: ['discord', 'telegram', 'onebot'] },
+    { op: 'eq', field: 'isDirect', value: false },
   ],
 }
 
@@ -118,8 +128,8 @@ function buildConfiguredPluginOptions(
   catalogItems: readonly ControlPlaneInstalledPluginSummary[],
   currentPluginId: string,
 ): readonly PluginSelectOption[] {
-  const options: PluginSelectOption[] = []
-  const seenIds = new Set<string>()
+  const options: PluginSelectOption[] = [{ value: GLOBAL_SCOPE_ID, label: '全局所有插件 (*)' }]
+  const seenIds = new Set<string>([GLOBAL_SCOPE_ID])
   for (const item of catalogItems) {
     for (const entry of item.entries) {
       if (seenIds.has(entry.id)) continue
@@ -132,7 +142,7 @@ function buildConfiguredPluginOptions(
   }
   const trimmedCurrent = currentPluginId.trim()
   if (trimmedCurrent.length > 0 && !seenIds.has(trimmedCurrent)) {
-    options.unshift({ value: trimmedCurrent, label: trimmedCurrent })
+    options.push({ value: trimmedCurrent, label: trimmedCurrent })
   }
   return options
 }
@@ -245,10 +255,10 @@ function ChannelRuleListBody(props: {
     )
   }
   if (props.isLoading) {
-    return <div className="p-4 text-xs text-[var(--studio-ink-muted)]">正在加载频道规则…</div>
+    return <div className="p-4 text-xs text-[var(--studio-ink-muted)]">正在加载动态作用域规则…</div>
   }
   if (props.rules.length === 0) {
-    return <div className="p-4 text-xs text-[var(--studio-ink-muted)]">暂无频道规则</div>
+    return <div className="p-4 text-xs text-[var(--studio-ink-muted)]">暂无动态作用域规则</div>
   }
   return (
     <div className="divide-y divide-[var(--studio-hairline)]">
@@ -280,9 +290,9 @@ function ChannelRuleListRail(props: {
   readonly onDeleteRule: (rule: ControlPlaneChannelRule) => void
 }): JSX.Element {
   return (
-    <aside aria-label="频道规则列表" className="min-w-0">
+    <aside aria-label="动态作用域规则列表" className="min-w-0">
       <StudioSectionCard
-        title={<span className="studio-display-title text-[15px]">频道规则</span>}
+        title={<span className="studio-display-title text-[15px]">动态作用域规则</span>}
         actions={
           <div className="flex items-center gap-1 shrink-0">
             <StudioButton
@@ -505,7 +515,7 @@ function useChannelRulePersistence(
       void queryClient.invalidateQueries({ queryKey: CHANNEL_RULES_QUERY_KEY })
     },
     onError: (error) => {
-      onMutationError(extractErrorMessage(error, '保存频道规则失败'))
+      onMutationError(extractErrorMessage(error, '保存动态作用域规则失败'))
     },
   })
 
@@ -526,7 +536,7 @@ function useChannelRulePersistence(
       void queryClient.invalidateQueries({ queryKey: CHANNEL_RULES_QUERY_KEY })
     },
     onError: (error) => {
-      onMutationError(extractErrorMessage(error, '删除频道规则失败'))
+      onMutationError(extractErrorMessage(error, '删除动态作用域规则失败'))
     },
   })
 
@@ -556,12 +566,74 @@ function useServerExplainCallback(rpcClient: ControlPlaneRpcClient) {
   )
 }
 
+function computeFilterRuleDraftChanges(params: {
+  readonly isRuleDirty: boolean
+  readonly baselineMeta: ChannelRuleDraftMeta
+  readonly ruleMeta: ChannelRuleDraftMeta
+  readonly baselineTreeJson: string
+  readonly editorTree: FilterEditorGroupNode
+  readonly onLocateMeta: () => void
+  readonly onLocateBuilder: () => void
+}): readonly UnsavedDraftChangeItem[] {
+  if (!params.isRuleDirty) return []
+  const { baselineMeta, ruleMeta, onLocateMeta, onLocateBuilder } = params
+  const items: UnsavedDraftChangeItem[] = []
+  if (ruleMeta.scopeType !== baselineMeta.scopeType) {
+    items.push({
+      id: 'filter-scope-type',
+      label: '作用域类型',
+      sectionTitle: FILTERS_DRAFT_LABEL,
+      summary: `${RULE_SCOPE_LABELS[baselineMeta.scopeType]} → ${RULE_SCOPE_LABELS[ruleMeta.scopeType]}`,
+      onLocate: onLocateMeta,
+    })
+  }
+  if (ruleMeta.scopeId !== baselineMeta.scopeId) {
+    items.push({
+      id: 'filter-scope-id',
+      label: '作用域 ID',
+      sectionTitle: FILTERS_DRAFT_LABEL,
+      summary: `${baselineMeta.scopeId || EMPTY_VALUE_LABEL} → ${ruleMeta.scopeId || EMPTY_VALUE_LABEL}`,
+      onLocate: onLocateMeta,
+    })
+  }
+  if (ruleMeta.pluginId !== baselineMeta.pluginId) {
+    items.push({
+      id: 'filter-plugin-id',
+      label: '目标插件',
+      sectionTitle: FILTERS_DRAFT_LABEL,
+      summary: `${baselineMeta.pluginId || EMPTY_VALUE_LABEL} → ${ruleMeta.pluginId || EMPTY_VALUE_LABEL}`,
+      onLocate: onLocateMeta,
+    })
+  }
+  if (ruleMeta.isEnabled !== baselineMeta.isEnabled) {
+    items.push({
+      id: 'filter-enabled',
+      label: '启用状态',
+      sectionTitle: FILTERS_DRAFT_LABEL,
+      summary: ruleMeta.isEnabled ? BOOLEAN_ENABLED_LABEL : BOOLEAN_DISABLED_LABEL,
+      onLocate: onLocateMeta,
+    })
+  }
+  if (JSON.stringify(params.editorTree) !== params.baselineTreeJson) {
+    items.push({
+      id: 'filter-ast',
+      label: '规则条件表达式',
+      sectionTitle: FILTER_BUILDER_SECTION_TITLE,
+      summary: FILTER_AST_MODIFIED_SUMMARY,
+      onLocate: onLocateBuilder,
+    })
+  }
+  return items
+}
+
 function useFiltersPageController(rpcClient: ControlPlaneRpcClient) {
   const [selectedRuleId, setSelectedRuleId] = useState<string | null>(null)
   const [ruleMeta, setRuleMeta] = useState<ChannelRuleDraftMeta>(INITIAL_RULE_META)
   const [editorTree, setEditorTree] = useState<FilterEditorGroupNode>(() =>
     hydrateEditorTree(INITIAL_SAMPLE_AST),
   )
+  const [baselineMeta, setBaselineMeta] = useState<ChannelRuleDraftMeta>(INITIAL_RULE_META)
+  const [baselineTreeJson, setBaselineTreeJson] = useState<string>(() => JSON.stringify(editorTree))
   const [isRuleDirty, setIsRuleDirty] = useState(false)
   const [explainTree, setExplainTree] = useState<FilterExplainNode | null>(null)
   const [errorMessage, setErrorMessage] = useState<string | null>(null)
@@ -571,12 +643,41 @@ function useFiltersPageController(rpcClient: ControlPlaneRpcClient) {
     null,
   )
 
-  useEffect(() => {
-    useStudioStore.getState().setUnsavedDraft(isRuleDirty, isRuleDirty ? '过滤器规则' : null)
-    return () => {
-      useStudioStore.getState().setUnsavedDraft(false)
-    }
-  }, [isRuleDirty])
+  const locateMetaSection = useCallback(() => {
+    scrollAndPulseElement(FILTER_META_SECTION_SELECTOR)
+  }, [])
+  const locateBuilderSection = useCallback(() => {
+    scrollAndPulseElement(FILTER_BUILDER_SECTION_SELECTOR, { shouldFocus: false })
+  }, [])
+
+  const unsavedRuleChanges = useMemo(
+    () =>
+      computeFilterRuleDraftChanges({
+        isRuleDirty,
+        baselineMeta,
+        ruleMeta,
+        baselineTreeJson,
+        editorTree,
+        onLocateMeta: locateMetaSection,
+        onLocateBuilder: locateBuilderSection,
+      }),
+    [
+      baselineMeta,
+      baselineTreeJson,
+      editorTree,
+      isRuleDirty,
+      locateBuilderSection,
+      locateMetaSection,
+      ruleMeta,
+    ],
+  )
+
+  useUnsavedDraftRegistration({
+    sourceId: FILTERS_DRAFT_SOURCE_ID,
+    label: FILTERS_DRAFT_LABEL,
+    isDirty: isRuleDirty,
+    changes: unsavedRuleChanges,
+  })
 
   const { rulesQuery, catalogQuery, saveMutation, deleteMutation } = useChannelRulePersistence(
     rpcClient,
@@ -584,6 +685,8 @@ function useFiltersPageController(rpcClient: ControlPlaneRpcClient) {
     setSelectedRuleId,
     (message) => {
       setIsRuleDirty(false)
+      setBaselineMeta(ruleMeta)
+      setBaselineTreeJson(JSON.stringify(editorTree))
       setErrorMessage(null)
       setSavedMessage(message)
     },
@@ -608,9 +711,12 @@ function useFiltersPageController(rpcClient: ControlPlaneRpcClient) {
     nextMeta: ChannelRuleDraftMeta,
     nextAst: FilterNode | null,
   ): void => {
+    const nextTree = hydrateEditorTree(nextAst)
     setSelectedRuleId(nextRuleId)
     setRuleMeta(nextMeta)
-    setEditorTree(hydrateEditorTree(nextAst))
+    setBaselineMeta(nextMeta)
+    setEditorTree(nextTree)
+    setBaselineTreeJson(JSON.stringify(nextTree))
     setIsRuleDirty(false)
     setErrorMessage(null)
     setSavedMessage(null)
@@ -715,7 +821,7 @@ function FiltersConfirmDialog(props: {
 }): JSX.Element {
   const isDeleteMode = props.pendingDeleteRule !== null
   const isOpen = isDeleteMode || props.pendingDiscardAction !== null
-  const title = isDeleteMode ? '确认删除频道规则' : '放弃未保存的规则修改？'
+  const title = isDeleteMode ? '确认删除动态作用域规则' : '放弃未保存的规则修改？'
   const description = isDeleteMode
     ? `确定要删除插件「${props.pendingDeleteRule.pluginId}」在作用域 ${props.pendingDeleteRule.scopeId} 下的规则吗？`
     : '当前规则存在尚未保存的更改，继续切换将丢失这些修改。'
@@ -759,26 +865,30 @@ export function FiltersPage(props: FiltersPageProps): JSX.Element {
         onDeleteRule={(rule) => controller.setPendingDeleteRule(rule)}
       />
       <div className="min-w-0 space-y-6">
-        <ChannelRuleMetaForm
-          meta={controller.ruleMeta}
-          pluginOptions={controller.pluginOptions}
-          isReadOnly={isReadOnly}
-          isSaving={controller.saveMutation.isPending}
-          onChangeMeta={controller.handleMetaChange}
-        />
+        <div data-filter-section="meta">
+          <ChannelRuleMetaForm
+            meta={controller.ruleMeta}
+            pluginOptions={controller.pluginOptions}
+            isReadOnly={isReadOnly}
+            isSaving={controller.saveMutation.isPending}
+            onChangeMeta={controller.handleMetaChange}
+          />
+        </div>
         <RuleInlineAlerts
           errorMessage={controller.errorMessage}
           savedMessage={controller.savedMessage}
         />
-        <StudioSectionCard bodyClassName="p-5">
-          <RuleBuilder
-            tree={controller.editorTree}
-            onChange={controller.handleTreeChange}
-            explainTree={controller.explainTree}
-            isReadOnly={isReadOnly}
-            onSave={controller.handleSaveRule}
-          />
-        </StudioSectionCard>
+        <div data-filter-section="builder">
+          <StudioSectionCard bodyClassName="p-5">
+            <RuleBuilder
+              tree={controller.editorTree}
+              onChange={controller.handleTreeChange}
+              explainTree={controller.explainTree}
+              isReadOnly={isReadOnly}
+              onSave={controller.handleSaveRule}
+            />
+          </StudioSectionCard>
+        </div>
         <StudioSectionCard bodyClassName="p-5">
           <DryRunPanel
             ast={controller.currentValidAst}

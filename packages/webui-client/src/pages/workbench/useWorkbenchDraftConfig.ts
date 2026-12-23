@@ -6,15 +6,29 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   buildSchemaDefaultConfig,
   isPlainRecord,
+  type SchemaFormLocateRequest,
   type SchemaFormNotifyFn,
 } from '../../components/schema-form/index.ts'
 import { extractErrorMessage } from '../../lib/display-labels.ts'
-import { useStudioStore } from '../../lib/store.ts'
+import type { UnsavedDraftChangeItem } from '../../lib/store.ts'
+import {
+  computeSchemaDraftChanges,
+  type SchemaFieldLocateTarget,
+  scrollAndPulseElement,
+  useUnsavedDraftRegistration,
+} from '../../lib/unsaved-draft-diff.ts'
 import { deriveSuggestedEntryId, JSON_INDENT_SPACES } from './helpers.ts'
 
 const EMPTY_CONFIG_JSON = '{}'
 const CONFIG_ROOT_ERROR_MESSAGE = '配置根节点必须是 JSON 对象'
 const JSON_SYNTAX_ERROR_MESSAGE = 'JSON 语法错误'
+const DRAFT_ENTRY_ID_CHANGE_ID = '__entry_id__'
+const DRAFT_ENTRY_ID_LABEL = '新实例 ID'
+const DRAFT_ENTRY_ID_SECTION_TITLE = '实例创建'
+const DRAFT_SYNC_KEY_PREFIX = '__draft__:'
+const DRAFT_SOURCE_ID_PREFIX = 'plugin-config:'
+const JSON_SOURCE_TEXTAREA_SELECTOR = 'textarea[aria-label="插件配置 JSON 源码"]'
+const ENTRY_ID_INPUT_SELECTOR = `input[aria-label="${DRAFT_ENTRY_ID_LABEL}"]`
 
 function parseDraftConfigJson(
   text: string,
@@ -43,15 +57,23 @@ export interface UseWorkbenchDraftConfigParams {
   readonly activeEntry: ControlPlanePluginEntryView | null
   readonly notify: SchemaFormNotifyFn
   readonly onClearPreview: () => void
+  readonly onEnsureConfigTab?: () => void
 }
 
 /**
  * Manage plugin configuration draft state, raw JSON source editing, dirty tracking,
- * unsaved-draft store synchronization, and refetch clobber protection for the workbench.
+ * keyed unsaved-draft diff registration, locate jumps, and refetch clobber protection.
  */
 export function useWorkbenchDraftConfig(params: UseWorkbenchDraftConfigParams) {
-  const { pluginOrEntryId, detail, entries, activeEntry, notify, onClearPreview } = params
-  const setUnsavedDraft = useStudioStore((state) => state.setUnsavedDraft)
+  const {
+    pluginOrEntryId,
+    detail,
+    entries,
+    activeEntry,
+    notify,
+    onClearPreview,
+    onEnsureConfigTab,
+  } = params
 
   const [isJsonSourceOpen, setIsJsonSourceOpen] = useState(false)
   const [isSchemaFallback, setIsSchemaFallback] = useState(false)
@@ -59,10 +81,19 @@ export function useWorkbenchDraftConfig(params: UseWorkbenchDraftConfigParams) {
   const [draftConfig, setDraftConfig] = useState<Record<string, unknown>>({})
   const [rawJsonText, setRawJsonText] = useState(EMPTY_CONFIG_JSON)
   const [jsonParseError, setJsonParseError] = useState<string | null>(null)
+  const [locateRequest, setLocateRequest] = useState<SchemaFormLocateRequest | null>(null)
+  const locateNonceRef = useRef(0)
 
   const defaultSchemaConfig = useMemo(
     () => buildSchemaDefaultConfig(detail?.projectedSchema),
     [detail?.projectedSchema],
+  )
+  const suggestedEntryId = useMemo(
+    () =>
+      detail !== undefined && entries.length === 0
+        ? deriveSuggestedEntryId(detail.packageName, [])
+        : '',
+    [detail, entries.length],
   )
   const serverConfigSerialized = useMemo(
     () =>
@@ -73,20 +104,31 @@ export function useWorkbenchDraftConfig(params: UseWorkbenchDraftConfigParams) {
       ),
     [activeEntry, defaultSchemaConfig],
   )
+  const baselineConfig = useMemo(
+    () => JSON.parse(serverConfigSerialized) as Record<string, unknown>,
+    [serverConfigSerialized],
+  )
   const activeEntryId = activeEntry?.id ?? null
   const draftSyncKey =
-    activeEntryId ?? (detail !== undefined ? `__draft__:${detail.packageName}` : null)
+    activeEntryId ?? (detail !== undefined ? `${DRAFT_SYNC_KEY_PREFIX}${detail.packageName}` : null)
 
   useEffect(() => {
-    if (detail === undefined || entries.length > 0) return
-    setDraftEntryId(deriveSuggestedEntryId(detail.packageName, []))
-  }, [detail, entries.length])
+    if (suggestedEntryId.length === 0) return
+    setDraftEntryId(suggestedEntryId)
+  }, [suggestedEntryId])
+
+  const isEntryIdModified =
+    entries.length === 0 &&
+    suggestedEntryId.length > 0 &&
+    draftEntryId.trim().length > 0 &&
+    draftEntryId.trim() !== suggestedEntryId
 
   const isDirty = useMemo(
     () =>
       jsonParseError !== null ||
+      isEntryIdModified ||
       JSON.stringify(draftConfig, null, JSON_INDENT_SPACES) !== serverConfigSerialized,
-    [draftConfig, jsonParseError, serverConfigSerialized],
+    [draftConfig, isEntryIdModified, jsonParseError, serverConfigSerialized],
   )
 
   // Protect in-progress edits from being clobbered by background query refetches on the same entry.
@@ -113,10 +155,88 @@ export function useWorkbenchDraftConfig(params: UseWorkbenchDraftConfigParams) {
     }
   }, [draftSyncKey, onClearPreview, serverConfigSerialized])
 
-  useEffect(() => {
-    setUnsavedDraft(isDirty, detail?.manifest.displayName ?? pluginOrEntryId)
-    return () => setUnsavedDraft(false)
-  }, [detail?.manifest.displayName, isDirty, pluginOrEntryId, setUnsavedDraft])
+  const requestLocateField = useCallback(
+    (target: SchemaFieldLocateTarget): void => {
+      onEnsureConfigTab?.()
+      if (jsonParseError === null) setIsJsonSourceOpen(false)
+      locateNonceRef.current += 1
+      setLocateRequest({
+        nonce: locateNonceRef.current,
+        kind: 'field',
+        targetId: target.dottedPath,
+        groupId: target.groupId,
+        isAdvanced: target.isAdvanced,
+      })
+    },
+    [jsonParseError, onEnsureConfigTab],
+  )
+
+  const requestLocateJson = useCallback((): void => {
+    onEnsureConfigTab?.()
+    setIsJsonSourceOpen(true)
+    scrollAndPulseElement(JSON_SOURCE_TEXTAREA_SELECTOR)
+  }, [onEnsureConfigTab])
+
+  const requestLocateEntryId = useCallback((): void => {
+    onEnsureConfigTab?.()
+    scrollAndPulseElement(ENTRY_ID_INPUT_SELECTOR)
+  }, [onEnsureConfigTab])
+
+  const requestLocateSection = useCallback(
+    (section: { readonly id: string; readonly isAdvanced?: boolean }): void => {
+      locateNonceRef.current += 1
+      setLocateRequest({
+        nonce: locateNonceRef.current,
+        kind: 'section',
+        targetId: section.id,
+        isAdvanced: Boolean(section.isAdvanced),
+      })
+    },
+    [],
+  )
+
+  const unsavedChanges = useMemo<readonly UnsavedDraftChangeItem[]>(() => {
+    if (!isDirty) return []
+    const items = computeSchemaDraftChanges({
+      baseline: baselineConfig,
+      draft: draftConfig,
+      projectedSchema: detail?.projectedSchema,
+      jsonParseError,
+      onLocateField: requestLocateField,
+      onLocateJson: requestLocateJson,
+    })
+    if (!isEntryIdModified) return items
+    return [
+      {
+        id: DRAFT_ENTRY_ID_CHANGE_ID,
+        label: DRAFT_ENTRY_ID_LABEL,
+        sectionTitle: DRAFT_ENTRY_ID_SECTION_TITLE,
+        summary: `${suggestedEntryId} → ${draftEntryId.trim()}`,
+        onLocate: requestLocateEntryId,
+      },
+      ...items,
+    ]
+  }, [
+    baselineConfig,
+    detail?.projectedSchema,
+    draftConfig,
+    draftEntryId,
+    isDirty,
+    isEntryIdModified,
+    jsonParseError,
+    requestLocateEntryId,
+    requestLocateField,
+    requestLocateJson,
+    suggestedEntryId,
+  ])
+
+  const draftSourceId = `${DRAFT_SOURCE_ID_PREFIX}${detail?.packageName ?? pluginOrEntryId}`
+  useUnsavedDraftRegistration({
+    sourceId: draftSourceId,
+    label: detail?.manifest.displayName ?? pluginOrEntryId,
+    isDirty,
+    changes: unsavedChanges,
+  })
 
   const resetForPluginChange = (): void => {
     setDraftEntryId('')
@@ -168,6 +288,8 @@ export function useWorkbenchDraftConfig(params: UseWorkbenchDraftConfigParams) {
     rawJsonText,
     jsonParseError,
     isDirty,
+    locateRequest,
+    requestLocateSection,
     setDraftEntryId,
     openJsonSource: () => setIsJsonSourceOpen(true),
     fallbackToSchema: () => setIsSchemaFallback(true),
