@@ -11,6 +11,7 @@ import {
   useState,
 } from 'react'
 import { MODAL_BACKDROP_VARIANTS, MODAL_PANEL_VARIANTS } from '../lib/motion.ts'
+import type { StudioIconComponent } from './ui/ui-helpers.ts'
 
 const COMMAND_SHORTCUT_KEY = 'k'
 const KEY_EVENT_NAME = 'keydown'
@@ -45,6 +46,8 @@ export interface CommandPaletteAction {
   readonly label: string
   /** Grouping header (e.g. `'导航'`, `'已装载插件'`). */
   readonly section: string
+  /** Optional leading icon displayed beside the action label. */
+  readonly icon?: StudioIconComponent
   /** Optional shortcut hint shown on the trailing edge. */
   readonly shortcut?: string
   /** Extra search terms matched case-insensitively. */
@@ -166,6 +169,7 @@ function CommandResultList(props: {
           <div className="px-1.5 space-y-0.5">
             {group.items.map(({ action, flatIndex }) => {
               const isSelected = flatIndex === props.activeIndex
+              const ActionIcon = action.icon
               return (
                 <button
                   key={action.id}
@@ -175,7 +179,12 @@ function CommandResultList(props: {
                     isSelected ? PALETTE_ITEM_SELECTED_CLASS : PALETTE_ITEM_IDLE_CLASS
                   }`}
                 >
-                  <span className="truncate">{action.label}</span>
+                  <span className="inline-flex items-center gap-2 min-w-0">
+                    {ActionIcon !== undefined && (
+                      <ActionIcon className="w-3.5 h-3.5 shrink-0 text-[var(--studio-ink-muted)]" />
+                    )}
+                    <span className="truncate">{action.label}</span>
+                  </span>
                   {action.shortcut !== undefined && (
                     <kbd className="studio-mono text-[10px] text-[var(--studio-ink-muted)] shrink-0 ml-2">
                       {action.shortcut}

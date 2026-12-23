@@ -18,6 +18,7 @@ import {
   Sparkles,
 } from 'lucide-react'
 import type { ComponentType } from 'react'
+import { type PluginStatusTone, resolvePluginIcon } from '../../lib/plugin-icons.tsx'
 import {
   APP_TAB_PREFIX,
   canPluginHaveScopeTab,
@@ -31,10 +32,8 @@ import {
   TAB_FILTERS,
   TAB_MEMORY,
   TAB_PERMISSIONS,
-  TAB_SCOPE,
 } from '../../lib/plugin-workbench-tabs.ts'
 import { isPluginIdMatchingPackage, type StudioRoute, StudioRouteKind } from '../../lib/router.ts'
-import type { LunarTone } from '../ui/index.ts'
 
 const DEFAULT_NAV_PAGE_ORDER = 100
 const DEFAULT_SHELL_TITLE = '控制台'
@@ -60,14 +59,23 @@ export const StudioPage = {
 /** Union of built-in Studio navigation routes. */
 export type StudioPage = (typeof StudioPage)[keyof typeof StudioPage]
 
+const PLUGIN_STATUS_LABEL_BY_TONE: Readonly<Record<PluginStatusTone, string>> = {
+  ok: '运行中',
+  warn: '等待中',
+  danger: '异常',
+  idle: '已停用',
+}
+
 /** Descriptor for a rendered sidebar navigation row. */
 export interface NavItemDefinition {
   readonly id: string
   readonly label: string
+  readonly tooltipLabel?: string
   readonly icon: ComponentType<{ className?: string }>
   readonly targetPage?: StudioPage
   readonly targetRoute?: StudioRoute
   readonly customPageId?: string
+  readonly plugin?: ControlPlaneInstalledPluginSummary
 }
 
 /** Canonical mapping from legacy {@link StudioPage} slugs to typed {@link StudioRoute} values. */
@@ -224,8 +232,10 @@ function resolveDynamicIcon(iconName: string | undefined): ComponentType<{ class
   return DYNAMIC_ICON_MAP[iconName.toLowerCase()] ?? Puzzle
 }
 
-/** Resolve the semantic status dot tone for a plugin summary row in the sidebar tree. */
-export function resolvePluginStatusTone(plugin: ControlPlaneInstalledPluginSummary): LunarTone {
+/** Resolve the semantic status tone for a plugin summary row in the sidebar tree. */
+export function resolvePluginStatusTone(
+  plugin: ControlPlaneInstalledPluginSummary,
+): PluginStatusTone {
   if (plugin.entries.some((entry) => entry.status === 'failed')) return 'danger'
   if (plugin.entries.some((entry) => entry.status === 'pending' || entry.status === 'loading')) {
     return 'warn'
@@ -361,25 +371,33 @@ function resolvePluginShortcutNavItems(
   return navItems
 }
 
+function toCollapsedPluginNavItem(plugin: ControlPlaneInstalledPluginSummary): NavItemDefinition {
+  const displayName = plugin.manifest.displayName || plugin.packageName
+  const statusLabel = PLUGIN_STATUS_LABEL_BY_TONE[resolvePluginStatusTone(plugin)]
+  return {
+    id: `plugin-${plugin.packageName}`,
+    label: displayName,
+    tooltipLabel: `${displayName}${SHELL_TITLE_SEPARATOR}${statusLabel}`,
+    icon: resolvePluginIcon(plugin.packageName, plugin.manifest.category),
+    targetRoute: { kind: StudioRouteKind.PLUGIN_DETAIL, packageName: plugin.packageName },
+    plugin,
+  }
+}
+
 /** Resolve sidebar shortcut items rendered in the collapsed rail or non-tree fallback. */
 export function resolveCollapsedShortcutItems(params: {
   readonly configuredPlugins?: readonly ControlPlaneInstalledPluginSummary[]
   readonly dynamicNavPages?: readonly WebuiNavPageRegistration[]
   readonly hasMemory: boolean
-  readonly manifestMcpApps?: readonly McpAppManifestEntry[]
 }): readonly NavItemDefinition[] {
-  if (params.dynamicNavPages !== undefined) {
-    return resolvePluginShortcutNavItems(params.dynamicNavPages, params.hasMemory)
-  }
+  const shortcutItems = resolvePluginShortcutNavItems(params.dynamicNavPages, params.hasMemory)
   const configuredPlugins = params.configuredPlugins
-  if (configuredPlugins !== undefined && configuredPlugins.length > 0) {
-    return configuredPlugins.flatMap((plugin) =>
-      resolveVisiblePluginShortcuts(plugin, params.hasMemory, params.manifestMcpApps)
-        .filter((shortcut) => shortcut.tab !== TAB_SCOPE)
-        .map(toSubShortcutNavItem),
-    )
+  if (configuredPlugins === undefined || configuredPlugins.length === 0) {
+    return shortcutItems
   }
-  return resolvePluginShortcutNavItems(undefined, params.hasMemory)
+  const pluginItems = configuredPlugins.map(toCollapsedPluginNavItem)
+  const seenIds = new Set(pluginItems.map((item) => item.id))
+  return [...pluginItems, ...shortcutItems.filter((item) => !seenIds.has(item.id))]
 }
 
 function isDynamicNavPageCoveredByTree(

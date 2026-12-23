@@ -317,6 +317,68 @@ html {
   scrollbar-gutter: stable;
 }
 
+.studio-scrollbar-none {
+  scrollbar-width: none;
+  -ms-overflow-style: none;
+}
+
+.studio-scrollbar-none::-webkit-scrollbar {
+  display: none;
+}
+
+/* Unified plugin logo states synced to [data-theme] rather than OS prefers-color-scheme. */
+.studio-plugin-logo[data-logo-state="hollow"] {
+  color: var(--studio-ink-muted);
+}
+
+.studio-plugin-logo[data-logo-state="hollow"] svg {
+  fill: none;
+  stroke-width: 1.75;
+}
+
+.studio-plugin-logo[data-logo-state="filled-ok"] {
+  color: #059669;
+}
+
+.studio-plugin-logo[data-logo-state="filled-warn"] {
+  color: #d97706;
+}
+
+.studio-plugin-logo[data-logo-state="filled-danger"] {
+  color: #e11d48;
+}
+
+[data-theme="dark"] .studio-plugin-logo[data-logo-state="filled-ok"] {
+  color: #34d399;
+}
+
+[data-theme="dark"] .studio-plugin-logo[data-logo-state="filled-warn"] {
+  color: #fbbf24;
+}
+
+[data-theme="dark"] .studio-plugin-logo[data-logo-state="filled-danger"] {
+  color: #fb7185;
+}
+
+.studio-plugin-logo[data-logo-state="filled-ok"] svg,
+.studio-plugin-logo[data-logo-state="filled-warn"] svg,
+.studio-plugin-logo[data-logo-state="filled-danger"] svg {
+  stroke-width: 2;
+}
+
+/* Translucent fills keep inner details (eyes, drawers, panes) crisp while filling the silhouette. */
+.studio-plugin-logo[data-logo-state="filled-ok"] :is(path, rect, circle, ellipse, polygon) {
+  fill: rgba(16, 185, 129, 0.36);
+}
+
+.studio-plugin-logo[data-logo-state="filled-warn"] :is(path, rect, circle, ellipse, polygon) {
+  fill: rgba(245, 158, 11, 0.36);
+}
+
+.studio-plugin-logo[data-logo-state="filled-danger"] :is(path, rect, circle, ellipse, polygon) {
+  fill: rgba(244, 63, 94, 0.36);
+}
+
 @layer components {
   /* Classical editorial serif display heading for page headers and hero metrics. */
   .studio-display-title {
@@ -620,6 +682,26 @@ html {
   to {
     background-position: 240px 0;
   }
+}
+
+@keyframes studio-locate-pulse {
+  0% {
+    box-shadow: 0 0 0 0 rgba(16, 185, 129, 0.48);
+    background-color: rgba(16, 185, 129, 0.14);
+  }
+  35% {
+    box-shadow: 0 0 0 4px rgba(16, 185, 129, 0.34);
+    background-color: rgba(16, 185, 129, 0.1);
+  }
+  100% {
+    box-shadow: 0 0 0 8px rgba(16, 185, 129, 0);
+    background-color: transparent;
+  }
+}
+
+.studio-locate-pulse {
+  animation: studio-locate-pulse 1.6s var(--studio-ease-lunar) 1;
+  border-radius: var(--studio-radius-sm);
 }
 
 .studio-breathing {

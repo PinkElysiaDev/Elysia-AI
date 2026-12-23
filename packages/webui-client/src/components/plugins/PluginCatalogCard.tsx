@@ -2,6 +2,7 @@ import type { ControlPlaneInstalledPluginSummary } from '@elysia-ai/webui/contra
 import { Lock, Power, Settings } from 'lucide-react'
 import type { JSX } from 'react'
 import { getPluginCategoryMeta } from '../../lib/plugin-categories.ts'
+import { resolvePluginIcon } from '../../lib/plugin-icons.tsx'
 import { LunarDiamondDot, type LunarTone, StudioButton } from '../ui/index.ts'
 
 const CONFIGURE_BUTTON_LABEL = '配置'
@@ -93,7 +94,7 @@ export interface PluginCatalogCardProps {
 export function PluginCatalogCard(props: PluginCatalogCardProps): JSX.Element {
   const { item } = props
   const categoryMeta = getPluginCategoryMeta(item.manifest.category)
-  const CategoryIcon = categoryMeta.icon
+  const PluginIcon = resolvePluginIcon(item.packageName, item.manifest.category)
   const status = summarizePluginStatus(item)
 
   return (
@@ -115,7 +116,7 @@ export function PluginCatalogCard(props: PluginCatalogCardProps): JSX.Element {
               {item.iconDataUrl ? (
                 <img src={item.iconDataUrl} alt="" className="w-6 h-6 object-contain" />
               ) : (
-                <CategoryIcon className="w-4 h-4 text-[var(--studio-accent)]" />
+                <PluginIcon className="w-4 h-4 text-[var(--studio-accent)]" />
               )}
             </div>
             <div className="min-w-0">

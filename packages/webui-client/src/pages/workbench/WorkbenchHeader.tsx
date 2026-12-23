@@ -10,7 +10,7 @@ import {
   StudioButton,
   StudioSwitch,
 } from '../../components/ui/index.ts'
-import { getPluginCategoryMeta } from '../../lib/plugin-categories.ts'
+import { resolvePluginIcon } from '../../lib/plugin-icons.tsx'
 import { resolveBadgeTone, resolveEntryStatusMeta } from './helpers.ts'
 
 const STATUS_REFRESH_LABEL = '刷新状态'
@@ -119,8 +119,7 @@ function WorkbenchHeaderActions(props: WorkbenchHeaderBarProps): JSX.Element {
 export function WorkbenchHeaderBar(props: WorkbenchHeaderBarProps): JSX.Element {
   const { detail, activeEntry, tabStrip } = props
   const hasTabStrip = tabStrip !== undefined && tabStrip !== null
-  const categoryMeta = getPluginCategoryMeta(detail.manifest.category)
-  const CategoryIcon = categoryMeta.icon
+  const PluginIcon = resolvePluginIcon(detail.packageName, detail.manifest.category)
   const statusMeta = activeEntry !== null ? resolveEntryStatusMeta(activeEntry) : null
   const hasDistinctPackageName = detail.packageName !== detail.manifest.displayName
   const trimmedDescription = detail.description?.trim() ?? ''
@@ -137,7 +136,7 @@ export function WorkbenchHeaderBar(props: WorkbenchHeaderBarProps): JSX.Element 
             {detail.iconDataUrl ? (
               <img src={detail.iconDataUrl} alt="" className="w-6 h-6 object-contain" />
             ) : (
-              <CategoryIcon className="w-4 h-4 text-[var(--studio-accent)]" />
+              <PluginIcon className="w-4 h-4 text-[var(--studio-accent)]" />
             )}
           </div>
           <div className="min-w-0 space-y-1">

@@ -14,10 +14,11 @@ import {
   SPRING_WING_UNFOLD,
 } from '../../lib/motion.ts'
 import { PLUGIN_CATEGORIES } from '../../lib/plugin-categories.ts'
+import { PluginStatusLogo } from '../../lib/plugin-icons.tsx'
 import { resolveDefaultTabId, type SubShortcutDefinition } from '../../lib/plugin-workbench-tabs.ts'
 import { isPluginIdMatchingPackage, type StudioRoute, StudioRouteKind } from '../../lib/router.ts'
 import { SlotHost, SlotKind, SlotScope } from '../../slots/index.ts'
-import { LunarDiamondDot, StudioButton } from '../ui/index.ts'
+import { StudioButton } from '../ui/index.ts'
 import {
   CORE_NAV_ITEMS,
   isMatchingPluginDetailRoute,
@@ -104,6 +105,7 @@ function SidebarCategoryHeading(props: { readonly label: string }): JSX.Element 
 function SidebarRow(props: {
   readonly leading: ReactNode
   readonly label: string
+  readonly tooltipLabel?: string
   readonly isActive: boolean
   readonly isCollapsed: boolean
   readonly isReducedMotion: boolean
@@ -118,7 +120,11 @@ function SidebarRow(props: {
   const pillLayoutId = props.pillLayoutId ?? NAV_PILL_EXPANDED_LAYOUT_ID
 
   return (
-    <StudioTooltip label={props.label} side={SIDEBAR_TOOLTIP_SIDE} isEnabled={props.isCollapsed}>
+    <StudioTooltip
+      label={props.tooltipLabel ?? props.label}
+      side={SIDEBAR_TOOLTIP_SIDE}
+      isEnabled={props.isCollapsed}
+    >
       <button
         type="button"
         data-testid={props.testId}
@@ -269,7 +275,15 @@ function ConfiguredPluginRow(props: {
   return (
     <div className="space-y-0.5">
       <SidebarRow
-        leading={<LunarDiamondDot tone={resolvePluginStatusTone(plugin)} />}
+        leading={
+          <PluginStatusLogo
+            packageName={plugin.packageName}
+            category={plugin.manifest.category}
+            iconDataUrl={plugin.iconDataUrl}
+            tone={resolvePluginStatusTone(plugin)}
+            className="w-4 h-4 shrink-0"
+          />
+        }
         label={plugin.manifest.displayName || plugin.packageName}
         isActive={isPluginActive}
         isCollapsed={false}
@@ -370,11 +384,24 @@ function SidebarNavGroup(props: {
     <>
       {props.items.map((navItem) => {
         const IconComponent = navItem.icon
+        const leading =
+          navItem.plugin !== undefined ? (
+            <PluginStatusLogo
+              packageName={navItem.plugin.packageName}
+              category={navItem.plugin.manifest.category}
+              iconDataUrl={navItem.plugin.iconDataUrl}
+              tone={resolvePluginStatusTone(navItem.plugin)}
+              className={iconClassName}
+            />
+          ) : (
+            <IconComponent className={iconClassName} />
+          )
         return (
           <SidebarRow
             key={navItem.id}
-            leading={<IconComponent className={iconClassName} />}
+            leading={leading}
             label={navItem.label}
+            tooltipLabel={navItem.tooltipLabel}
             isActive={isNavItemActive(
               navItem,
               props.activePage,
@@ -384,6 +411,11 @@ function SidebarNavGroup(props: {
             isCollapsed={props.isSidebarCollapsed}
             isReducedMotion={props.isReducedMotion}
             pillLayoutId={props.pillLayoutId}
+            testId={
+              navItem.plugin !== undefined
+                ? `sidebar-collapsed-plugin-${navItem.plugin.packageName}`
+                : undefined
+            }
             onSelect={() => props.onNavigateItem(navItem)}
           />
         )
@@ -540,7 +572,6 @@ export function SidebarRail(props: SidebarRailProps): JSX.Element {
     configuredPlugins: props.configuredPlugins,
     dynamicNavPages: props.dynamicNavPages,
     hasMemory: props.hasMemory,
-    manifestMcpApps: props.manifestMcpApps,
   })
 
   return (
