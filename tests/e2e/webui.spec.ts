@@ -126,6 +126,10 @@ async function signInWorkbench(page: Page, baseUrl: string): Promise<void> {
   await expect(page.getByTestId('ws-status-indicator')).toHaveAttribute('data-status', 'connected')
 }
 
+function escapeRegExp(literal: string): string {
+  return literal.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+}
+
 async function seedFiftyFilterConditions(page: Page): Promise<string> {
   await page.getByRole('button', { name: '新建规则' }).click()
   await page.getByLabel('作用域 ID').fill(PERSISTED_GUILD_SCOPE_ID)
@@ -144,18 +148,23 @@ async function seedFiftyFilterConditions(page: Page): Promise<string> {
     const select = element as unknown as {
       readonly options: ArrayLike<{ readonly value: string }>
     }
-    return Array.from(select.options).find((opt) => opt.value.length > 0)?.value ?? ''
+    const nonEmpty = Array.from(select.options).filter((opt) => opt.value.length > 0)
+    return (nonEmpty.find((opt) => opt.value !== '*') ?? nonEmpty[0])?.value ?? ''
   })
   await pluginSelect.selectOption(selectedPluginId)
-  // Delete the initial `in` chip row so all 50 rows are uniform scalar `eq` rows.
+  // Normalize the initial 2-row sample AST into 1 uniform scalar string `eq` row before adding 49 more.
   await page.getByLabel('删除条件').nth(1).click()
+  const fieldSelects = page.getByLabel('条件字段')
+  const valueInputs = page.getByLabel('条件值')
+  await fieldSelects.first().selectOption('guildId')
+  await page.getByLabel('操作符').first().selectOption('eq')
+  await valueInputs.first().fill('guild_001')
   const addButton = page.getByRole('button', { name: '添加条件' })
   for (let index = 1; index < FIFTY_RULE_COUNT; index += 1) {
     await addButton.click()
   }
-  const fieldSelects = page.getByLabel('条件字段')
-  const valueInputs = page.getByLabel('条件值')
   await expect(fieldSelects).toHaveCount(FIFTY_RULE_COUNT)
+  await expect(valueInputs).toHaveCount(FIFTY_RULE_COUNT)
   for (let index = 1; index < FIFTY_RULE_COUNT; index += 1) {
     await fieldSelects.nth(index).selectOption('guildId')
     await valueInputs.nth(index).fill(`guild_${String(index + 1).padStart(3, '0')}`)
@@ -223,7 +232,7 @@ test.describe('WebUI Studio Playwright E2E (E2E-01 ~ E2E-03)', () => {
     await page.getByRole('button', { name: '过滤器规则' }).click()
 
     const savedSidebarButton = page.getByRole('button', {
-      name: new RegExp(`^${targetPluginId}`),
+      name: new RegExp(`^${escapeRegExp(targetPluginId)}`),
     })
     await expect(savedSidebarButton).toBeVisible()
     await savedSidebarButton.click()
