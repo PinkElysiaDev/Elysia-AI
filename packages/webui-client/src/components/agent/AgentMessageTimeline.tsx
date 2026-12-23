@@ -343,7 +343,7 @@ function ToolDetailBlock(props: { readonly label: string; readonly content: stri
   return (
     <div className="space-y-1">
       <div className="studio-overline">{props.label}</div>
-      <pre className="studio-mono whitespace-pre-wrap break-words rounded-[var(--studio-radius-xs)] bg-[var(--studio-surface-subtle)] p-2 text-[var(--studio-ink-primary)] overflow-x-auto">
+      <pre className="studio-mono whitespace-pre-wrap break-words rounded-[var(--studio-radius-xs)] bg-[var(--studio-surface-subtle)] p-2 text-[var(--studio-ink-primary)] overflow-x-auto overflow-y-hidden">
         {props.content}
       </pre>
     </div>

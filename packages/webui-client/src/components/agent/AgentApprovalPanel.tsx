@@ -1,6 +1,7 @@
 import type { ControlPlaneApprovalItem } from '@elysia-ai/webui/contracts'
 import { Check, Clock, Eye, X } from 'lucide-react'
 import { type JSX, useEffect, useState } from 'react'
+import { STUDIO_TONE_CLASSES } from '../../lib/display-labels.ts'
 import { LunarDiamondDot, StudioButton, StudioSlideOver } from '../ui/index.ts'
 
 const JSON_INDENT_SPACES = 2
@@ -76,10 +77,7 @@ function ApprovalExpiryBadge(props: {
   const remainingMs = props.expiresAt - props.nowMs
   const isExpired = remainingMs <= 0
   const isUrgent = !isExpired && remainingMs <= URGENT_APPROVAL_THRESHOLD_MS
-  const toneClass =
-    isExpired || isUrgent
-      ? 'border-[var(--studio-danger-border)] bg-[var(--studio-danger-soft)] text-[var(--studio-danger)]'
-      : 'border-[var(--studio-warn-border)] bg-[var(--studio-warn-soft)] text-[var(--studio-warn)]'
+  const toneClass = isExpired || isUrgent ? STUDIO_TONE_CLASSES.danger : STUDIO_TONE_CLASSES.warn
   return (
     <span
       data-testid={`approval-countdown-${props.approvalId}`}
@@ -197,7 +195,7 @@ export function AgentApprovalPanel(props: AgentApprovalPanelProps): JSX.Element 
             <div
               role="alert"
               data-testid="approval-resolve-error"
-              className="px-3 py-2 rounded-[var(--studio-radius-sm)] border border-[var(--studio-danger-border)] bg-[var(--studio-danger-soft)] text-[var(--studio-danger)] text-xs"
+              className={`px-3 py-2 rounded-[var(--studio-radius-sm)] border text-xs ${STUDIO_TONE_CLASSES.danger}`}
             >
               审批提交失败：{props.resolveErrorMessage}
             </div>
@@ -231,7 +229,7 @@ export function AgentApprovalPanel(props: AgentApprovalPanelProps): JSX.Element 
         {inspectedItem && (
           <div className="space-y-2">
             <div className="studio-overline">调用参数</div>
-            <pre className="studio-mono text-xs whitespace-pre-wrap break-words rounded-[var(--studio-radius-sm)] border border-[var(--studio-hairline)] bg-[var(--studio-surface-subtle)] p-3 text-[var(--studio-ink-primary)] overflow-x-auto">
+            <pre className="studio-mono text-xs whitespace-pre-wrap break-words rounded-[var(--studio-radius-sm)] border border-[var(--studio-hairline)] bg-[var(--studio-surface-subtle)] p-3 text-[var(--studio-ink-primary)] overflow-x-auto overflow-y-hidden">
               {JSON.stringify(inspectedItem.normalizedArgs, null, JSON_INDENT_SPACES)}
             </pre>
           </div>

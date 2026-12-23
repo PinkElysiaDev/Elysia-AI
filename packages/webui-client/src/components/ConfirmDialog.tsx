@@ -1,6 +1,6 @@
 import { AlertTriangle } from 'lucide-react'
-import type { JSX } from 'react'
-import { StudioButton, StudioModal } from './ui/index.ts'
+import type { JSX, ReactNode } from 'react'
+import { StudioButton, StudioModal, type StudioModalProps } from './ui/index.ts'
 
 const DEFAULT_CONFIRM_LABEL = '确认执行'
 const DEFAULT_CANCEL_LABEL = '取消'
@@ -20,6 +20,10 @@ export interface ConfirmDialogProps {
   readonly cancelLabel?: string
   /** Visual emphasis for the confirm button (`'danger'` or `'primary'`). */
   readonly tone?: 'danger' | 'primary'
+  /** Optional modal width override forwarded to {@link StudioModal}. */
+  readonly size?: StudioModalProps['size']
+  /** Optional supplementary body content rendered inside the modal. */
+  readonly children?: ReactNode
   /** Disables buttons while an async mutation is in flight. */
   readonly isPending?: boolean
   /** Callback invoked when the operator cancels or dismisses the modal. */
@@ -42,6 +46,8 @@ export function ConfirmDialog(props: ConfirmDialogProps): JSX.Element {
     confirmLabel = DEFAULT_CONFIRM_LABEL,
     cancelLabel = DEFAULT_CANCEL_LABEL,
     tone = 'danger',
+    size = 'sm',
+    children,
     isPending = false,
     onCancel,
     onConfirm,
@@ -52,7 +58,7 @@ export function ConfirmDialog(props: ConfirmDialogProps): JSX.Element {
       isOpen={isOpen}
       onClose={onCancel}
       isDismissible={!isPending}
-      size="sm"
+      size={size}
       icon={AlertTriangle}
       title={title}
       description={description}
@@ -73,6 +79,8 @@ export function ConfirmDialog(props: ConfirmDialogProps): JSX.Element {
           </StudioButton>
         </>
       }
-    />
+    >
+      {children}
+    </StudioModal>
   )
 }

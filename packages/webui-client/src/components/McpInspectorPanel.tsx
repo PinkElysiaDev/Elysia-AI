@@ -461,7 +461,7 @@ function McpToolCard(props: { readonly tool: McpInspectedToolWire }): JSX.Elemen
           </StudioButton>
         </div>
         <StudioCollapse isOpen={isSchemaOpen}>
-          <pre className="p-2.5 overflow-x-auto rounded-[var(--studio-radius-sm)] border border-[var(--studio-hairline)] bg-[var(--studio-canvas)] studio-mono text-[11px] text-[var(--studio-ink-secondary)]">
+          <pre className="p-2.5 overflow-x-auto overflow-y-hidden rounded-[var(--studio-radius-sm)] border border-[var(--studio-hairline)] bg-[var(--studio-canvas)] studio-mono text-[11px] text-[var(--studio-ink-secondary)]">
             {schemaText}
           </pre>
         </StudioCollapse>

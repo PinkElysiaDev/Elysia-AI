@@ -13,9 +13,9 @@ import { joinClassNames, type StudioIconComponent } from './ui-helpers.ts'
 const DEFAULT_SLIDE_OVER_WIDTH_PX = 480
 const CLOSE_LABEL = '关闭'
 const MODAL_OVERLAY_CLASS =
-  'fixed inset-0 z-50 flex items-start justify-center overflow-y-auto px-4 pt-[10vh] pb-8 bg-[var(--studio-backdrop)] backdrop-blur-[2px]'
+  'fixed inset-0 z-50 flex items-center justify-center overflow-y-auto p-4 sm:p-6 bg-[var(--studio-backdrop)] backdrop-blur-[2px]'
 const MODAL_CONTENT_BASE_CLASS =
-  'studio-glass-elevated w-full rounded-[var(--studio-radius-lg)] border border-[var(--studio-hairline)] text-[var(--studio-ink-primary)]'
+  'studio-glass-elevated my-auto w-full rounded-[var(--studio-radius-lg)] border border-[var(--studio-hairline)] text-[var(--studio-ink-primary)]'
 const SLIDE_OVER_BACKDROP_CLASS = 'fixed inset-0 z-50 bg-[var(--studio-backdrop)]'
 const SLIDE_OVER_PANEL_CLASS =
   'studio-glass-elevated fixed right-0 top-0 bottom-0 z-50 flex flex-col studio-hairline-l text-[var(--studio-ink-primary)]'
@@ -146,7 +146,9 @@ export function StudioModal(props: StudioModalProps): JSX.Element {
                   onClose={props.onClose}
                   isDismissible={isDismissible}
                 />
-                <div className="max-h-[68vh] overflow-y-auto px-5 pb-4">{props.children}</div>
+                {props.children !== undefined && (
+                  <div className="max-h-[68vh] overflow-y-auto px-5 pb-4">{props.children}</div>
+                )}
                 <OverlayFooter>{props.footer}</OverlayFooter>
               </motion.div>
             </Dialog.Content>

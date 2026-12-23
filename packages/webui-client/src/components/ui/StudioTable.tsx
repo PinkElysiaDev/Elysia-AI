@@ -18,7 +18,7 @@ export interface StudioTableProps extends TableHTMLAttributes<HTMLTableElement> 
 export function StudioTable(props: StudioTableProps): JSX.Element {
   const { wrapperClassName, className, children, ...tableProps } = props
   return (
-    <div className={joinClassNames('w-full overflow-x-auto', wrapperClassName)}>
+    <div className={joinClassNames('w-full overflow-x-auto overflow-y-hidden', wrapperClassName)}>
       <table
         {...tableProps}
         className={joinClassNames(

@@ -27,6 +27,7 @@ import {
   StudioSlideOver,
   useStudioToast,
 } from '../components/ui/index.ts'
+import { extractErrorMessage } from '../lib/display-labels.ts'
 import { getPluginCategoryMeta, PLUGIN_CATEGORIES } from '../lib/plugin-categories.ts'
 import { type ControlPlaneRpcClient, STUDIO_QUERY_KEYS } from '../lib/rpc-client.ts'
 import { type PluginInstallLogEntry, useStudioStore } from '../lib/store.ts'
@@ -43,10 +44,6 @@ const INSTALL_LOG_STREAM_CLASS: Readonly<Record<PluginInstallLogEntry['stream'],
   stderr: 'text-[var(--studio-danger)]',
   system: 'text-[var(--studio-info)] font-medium',
   stdout: 'text-[var(--studio-ink-primary)]',
-}
-
-function extractErrorMessage(error: unknown, fallback = UNKNOWN_ERROR_TEXT): string {
-  return error instanceof Error ? error.message : fallback
 }
 
 function formatMarketDisplayName(packageName: string): string {
@@ -115,7 +112,7 @@ function MarketDetailBody(props: {
   if (props.error) {
     return (
       <div role="alert" className="text-xs text-[var(--studio-danger)]">
-        获取详情失败：{extractErrorMessage(props.error)}
+        获取详情失败：{extractErrorMessage(props.error, UNKNOWN_ERROR_TEXT)}
       </div>
     )
   }
@@ -177,7 +174,7 @@ function MarketDetailBody(props: {
       {detail.readmeExcerpt && (
         <div className="space-y-1.5">
           <div className="studio-overline">说明文档</div>
-          <pre className="p-3 rounded-[var(--studio-radius-sm)] border border-[var(--studio-hairline)] bg-[var(--studio-surface-subtle)] text-[11px] leading-relaxed whitespace-pre-wrap break-words text-[var(--studio-ink-secondary)] overflow-x-auto">
+          <pre className="p-3 rounded-[var(--studio-radius-sm)] border border-[var(--studio-hairline)] bg-[var(--studio-surface-subtle)] text-[11px] leading-relaxed whitespace-pre-wrap break-words text-[var(--studio-ink-secondary)] overflow-x-auto overflow-y-hidden">
             {detail.readmeExcerpt}
           </pre>
         </div>
@@ -582,7 +579,7 @@ export function PluginMarketPanel(props: PluginMarketPanelProps): JSX.Element {
     onError: (error: unknown) => {
       pushToast({
         tone: 'error',
-        message: `安装失败：${extractErrorMessage(error)}`,
+        message: `安装失败：${extractErrorMessage(error, UNKNOWN_ERROR_TEXT)}`,
       })
     },
     onSettled: () => {

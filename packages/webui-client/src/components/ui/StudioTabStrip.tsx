@@ -12,11 +12,12 @@ const DEFAULT_SEGMENT_SIZE = 'md'
 const ACTIVE_ITEM_TEXT_CLASS = 'text-[var(--studio-ink-primary)] font-medium'
 const INACTIVE_ITEM_TEXT_CLASS =
   'text-[var(--studio-ink-muted)] hover:text-[var(--studio-ink-primary)]'
-const TAB_STRIP_BASE_CLASS = 'flex items-end gap-1 overflow-x-auto studio-hairline-b'
+const TAB_STRIP_BASE_CLASS =
+  'flex items-end gap-1 overflow-x-auto overflow-y-hidden studio-scrollbar-none studio-hairline-b'
 const TAB_BUTTON_BASE_CLASS =
   'studio-press relative inline-flex items-center gap-1.5 h-10 px-3.5 text-[13px] whitespace-nowrap cursor-pointer'
 const TAB_UNDERLINE_CLASS =
-  'absolute inset-x-2 -bottom-px h-[2px] rounded-full bg-[linear-gradient(90deg,var(--studio-gilt)_0%,var(--studio-crest-solid)_68%,var(--studio-accent)_100%)]'
+  'absolute inset-x-2 bottom-0 h-[2px] rounded-full bg-[linear-gradient(90deg,var(--studio-gilt)_0%,var(--studio-crest-solid)_68%,var(--studio-accent)_100%)]'
 const SEGMENT_GROUP_BASE_CLASS =
   'box-border m-0 min-w-0 items-center gap-0.5 p-0.5 rounded-[var(--studio-radius-sm)] bg-[var(--studio-surface-subtle)] border border-[var(--studio-hairline)] shadow-[inset_0_1px_2px_rgba(8,12,28,0.06)]'
 const SEGMENT_OPTION_BASE_CLASS =
