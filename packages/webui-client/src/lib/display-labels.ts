@@ -75,8 +75,8 @@ export const LOG_LEVEL_OPTIONS: readonly {
 export const RULE_SCOPE_LABELS: Readonly<Record<ControlPlaneRuleScopeType, string>> = {
   global: '全局',
   platform: '平台',
-  guild: '群组',
-  channel: '频道',
+  guild: '空间 / 群组',
+  channel: '频道 / 会话',
 }
 
 /** Ordered select options for rule and policy scope types derived from {@link RULE_SCOPE_LABELS}. */
@@ -109,9 +109,6 @@ export function buildLabeledOptions<TKey extends string>(
  * @returns Readable error message suitable for alerts or toasts.
  */
 export function extractErrorMessage(error: unknown, fallbackMessage: string): string {
-  if (error instanceof RpcClientError && error.message.length > 0) {
-    return error.message
-  }
   if (error instanceof Error && error.message.length > 0) {
     return error.message
   }

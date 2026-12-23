@@ -37,8 +37,10 @@ const TRACE_STATUS_META: Readonly<
 interface DryRunFormDraft {
   readonly platform: string
   readonly botId: string
+  readonly scene: string
   readonly guildId: string
   readonly channelId: string
+  readonly threadId: string
   readonly userId: string
   readonly text: string
   readonly level: string
@@ -62,18 +64,51 @@ interface DryRunErrorInfo {
 }
 
 const DRY_RUN_TEXT_FIELDS: readonly DryRunFieldDescriptor[] = [
-  { key: 'platform', label: '平台', ariaLabel: '模拟 platform', inputType: 'text' },
+  {
+    key: 'platform',
+    label: '平台',
+    ariaLabel: '模拟 platform',
+    inputType: 'text',
+    placeholder: 'discord / onebot / telegram / bililive',
+  },
   { key: 'botId', label: '机器人', ariaLabel: '模拟 botId', inputType: 'text' },
   {
+    key: 'scene',
+    label: '会话场景（留空自动推导）',
+    ariaLabel: '模拟 scene',
+    inputType: 'text',
+    placeholder: 'direct / group / channel / thread / live / webui',
+  },
+  {
     key: 'guildId',
-    label: '群号（留空即缺失）',
+    label: '空间 / 群组 ID（留空即缺失）',
     ariaLabel: '模拟 guildId',
     inputType: 'text',
-    placeholder: '留空表示无群号',
+    placeholder: 'Discord 服务器 / QQ 群 ID',
   },
-  { key: 'channelId', label: '频道', ariaLabel: '模拟 channelId', inputType: 'text' },
+  {
+    key: 'channelId',
+    label: '频道 / 会话 ID',
+    ariaLabel: '模拟 channelId',
+    inputType: 'text',
+    placeholder: '子频道 / 直播间房号',
+  },
+  {
+    key: 'threadId',
+    label: '子话题 ID（可选）',
+    ariaLabel: '模拟 threadId',
+    inputType: 'text',
+    placeholder: '留空表示非子话题',
+  },
   { key: 'userId', label: '用户', ariaLabel: '模拟 userId', inputType: 'text' },
   { key: 'level', label: '权限等级值', ariaLabel: '模拟 level', inputType: 'number' },
+  {
+    key: 'text',
+    label: '消息内容',
+    ariaLabel: '模拟 text',
+    inputType: 'text',
+    placeholder: '例如 /deploy prod',
+  },
 ]
 
 interface DryRunPreset {
@@ -85,8 +120,10 @@ interface DryRunPreset {
 const GROUP_MESSAGE_PRESET_FORM: DryRunFormDraft = {
   platform: 'onebot',
   botId: 'bot-main',
+  scene: 'group',
   guildId: '10086',
   channelId: 'group:10086',
+  threadId: '',
   userId: 'u_1001',
   text: 'hello elysia',
   level: '10',
@@ -95,18 +132,36 @@ const GROUP_MESSAGE_PRESET_FORM: DryRunFormDraft = {
 
 const DRY_RUN_PRESETS: readonly DryRunPreset[] = [
   {
+    id: 'discord-channel',
+    label: 'Discord 服务器频道',
+    form: {
+      platform: 'discord',
+      botId: 'bot-discord',
+      scene: 'channel',
+      guildId: '90001',
+      channelId: '90002',
+      threadId: '',
+      userId: 'u_discord',
+      text: 'hello channel',
+      level: '10',
+      isDirect: false,
+    },
+  },
+  {
     id: 'group-message',
-    label: '典型群聊消息',
+    label: 'QQ / OneBot 群聊',
     form: GROUP_MESSAGE_PRESET_FORM,
   },
   {
     id: 'stranger-dm',
-    label: '陌生人私聊（无群号）',
+    label: '跨平台私聊',
     form: {
-      platform: 'onebot',
+      platform: 'telegram',
       botId: 'bot-main',
+      scene: 'direct',
       guildId: '',
       channelId: 'dm:42',
+      threadId: '',
       userId: 'u_stranger',
       text: 'hi',
       level: '10',
@@ -114,13 +169,31 @@ const DRY_RUN_PRESETS: readonly DryRunPreset[] = [
     },
   },
   {
-    id: 'admin-group',
-    label: '管理员群聊',
+    id: 'bililive-room',
+    label: 'BiliLive 直播间',
     form: {
-      platform: 'onebot',
+      platform: 'bililive',
+      botId: 'bot-live',
+      scene: 'live',
+      guildId: '',
+      channelId: '21452505',
+      threadId: '',
+      userId: 'u_viewer',
+      text: '主播晚上好',
+      level: '10',
+      isDirect: false,
+    },
+  },
+  {
+    id: 'admin-group',
+    label: '管理员指令',
+    form: {
+      platform: 'discord',
       botId: 'bot-main',
+      scene: 'channel',
       guildId: '10086',
-      channelId: 'group:10086',
+      channelId: '10087',
+      threadId: '',
       userId: 'u_admin',
       text: '/deploy prod',
       level: '100',
@@ -151,8 +224,10 @@ function trimNonEmpty(rawText: string): string | undefined {
 function buildEvalInput(form: DryRunFormDraft): FilterEvalInput {
   const platform = trimNonEmpty(form.platform)
   const botId = trimNonEmpty(form.botId)
+  const scene = trimNonEmpty(form.scene)
   const guildId = trimNonEmpty(form.guildId)
   const channelId = trimNonEmpty(form.channelId)
+  const threadId = trimNonEmpty(form.threadId)
   const userId = trimNonEmpty(form.userId)
   const text = trimNonEmpty(form.text)
   const rawLevel = trimNonEmpty(form.level)
@@ -160,8 +235,10 @@ function buildEvalInput(form: DryRunFormDraft): FilterEvalInput {
   return {
     ...(platform !== undefined ? { platform } : {}),
     ...(botId !== undefined ? { botId } : {}),
+    ...(scene !== undefined ? { scene } : {}),
     ...(guildId !== undefined ? { guildId } : {}),
     ...(channelId !== undefined ? { channelId } : {}),
+    ...(threadId !== undefined ? { threadId } : {}),
     ...(userId !== undefined ? { userId } : {}),
     ...(text !== undefined ? { text } : {}),
     isDirect: form.isDirect,

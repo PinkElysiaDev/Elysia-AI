@@ -6,9 +6,9 @@ const WHITESPACE_PATTERN = /\s/
 
 const SCOPE_ID_PLACEHOLDERS: Readonly<Record<ControlPlaneRuleScopeType, string>> = {
   global: '*',
-  platform: '例如 onebot / discord / lark',
-  guild: '例如 onebot:10086（格式 <platform>:<guildId>）',
-  channel: '例如 onebot:10086（格式 <platform>:<channelId>）',
+  platform: '例如 discord 或 bililive',
+  guild: '例如 discord:123456 或 onebot:10086',
+  channel: '例如 discord:987654 或 bililive:21452505',
 }
 
 /**
@@ -19,6 +19,18 @@ const SCOPE_ID_PLACEHOLDERS: Readonly<Record<ControlPlaneRuleScopeType, string>>
  */
 export function resolveScopeIdPlaceholder(scopeType: ControlPlaneRuleScopeType): string {
   return SCOPE_ID_PLACEHOLDERS[scopeType]
+}
+
+function isValidQualifiedScopeId(scopeId: string): boolean {
+  const colonIdx = scopeId.indexOf(SCOPE_COLON)
+  if (colonIdx <= 0) return false
+  const platformPart = scopeId.slice(0, colonIdx)
+  const entityPart = scopeId.slice(colonIdx + 1)
+  return (
+    !WHITESPACE_PATTERN.test(platformPart) &&
+    entityPart.length > 0 &&
+    entityPart === entityPart.trimStart()
+  )
 }
 
 /**
@@ -54,18 +66,7 @@ export function validateScopeIdInput(
     }
     return null
   }
-  const colonIdx = scopeId.indexOf(SCOPE_COLON)
-  if (colonIdx <= 0) {
-    return `作用域 "${scopeType}" 必须采用 "<platform>:<id>" 格式（例如 "onebot:10086"）。`
-  }
-  const platformPart = scopeId.slice(0, colonIdx)
-  const entityPart = scopeId.slice(colonIdx + 1)
-  if (
-    WHITESPACE_PATTERN.test(platformPart) ||
-    entityPart.length === 0 ||
-    entityPart !== entityPart.trim()
-  ) {
-    return `作用域 "${scopeType}" 必须采用 "<platform>:<id>" 格式（例如 "onebot:10086"）。`
-  }
-  return null
+  return isValidQualifiedScopeId(scopeId)
+    ? null
+    : `作用域 "${scopeType}" 必须采用 "<platform>:<id>" 格式（例如 "onebot:10086"）。`
 }

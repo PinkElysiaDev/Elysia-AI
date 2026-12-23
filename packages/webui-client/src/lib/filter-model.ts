@@ -10,10 +10,24 @@ const LARGE_CHIP_SET_HINT_THRESHOLD = 100
 const SUMMARY_CHIP_PREVIEW_LIMIT = 3
 const BULK_CHIP_SPLIT_PATTERN = /[,，;；\s\r\n\t]+/
 
+/** Canonical cross-platform conversation scene values mirroring `@elysia-ai/webui/contracts`. */
+export const FilterScene = {
+  DIRECT: 'direct',
+  GROUP: 'group',
+  CHANNEL: 'channel',
+  THREAD: 'thread',
+  LIVE: 'live',
+  WEBUI: 'webui',
+} as const
+
+/** Union of all canonical {@link FilterScene} identifiers. */
+export type FilterScene = (typeof FilterScene)[keyof typeof FilterScene]
+
 /** Whitelisted runtime fields addressable by Filter AST predicates (aligned with 424-filter-engine). */
 export const FilterField = {
   PLATFORM: 'platform',
   BOT_ID: 'botId',
+  SCENE: 'scene',
   GUILD_ID: 'guildId',
   CHANNEL_ID: 'channelId',
   THREAD_ID: 'threadId',
@@ -197,13 +211,13 @@ export type SerializeEditorResult =
 /** Threshold above which the UI advises moving static lists into `channel_rules`. */
 export const LARGE_CHIP_SET_THRESHOLD = LARGE_CHIP_SET_HINT_THRESHOLD
 
-/** Catalog of all 15 whitelisted filter fields with Chinese labels and strict value kinds. */
+/** Catalog of all 16 whitelisted filter fields with Chinese labels and strict value kinds. */
 export const FILTER_FIELD_SPECS: readonly FilterFieldSpec[] = [
   {
     field: FilterField.PLATFORM,
     label: '平台',
     valueKind: 'string',
-    placeholder: 'onebot',
+    placeholder: 'discord / onebot / telegram',
   },
   {
     field: FilterField.BOT_ID,
@@ -212,16 +226,22 @@ export const FILTER_FIELD_SPECS: readonly FilterFieldSpec[] = [
     placeholder: 'bot-1',
   },
   {
-    field: FilterField.GUILD_ID,
-    label: '群组 / 社区',
+    field: FilterField.SCENE,
+    label: '会话场景',
     valueKind: 'string',
-    placeholder: '10086',
+    placeholder: 'direct / group / channel / thread / live / webui',
+  },
+  {
+    field: FilterField.GUILD_ID,
+    label: '空间 / 群组 ID',
+    valueKind: 'string',
+    placeholder: 'Discord 服务器 / QQ 群 ID',
   },
   {
     field: FilterField.CHANNEL_ID,
-    label: '频道',
+    label: '频道 / 会话 ID',
     valueKind: 'string',
-    placeholder: 'group:10086',
+    placeholder: '子频道 / 直播间房号',
   },
   {
     field: FilterField.THREAD_ID,

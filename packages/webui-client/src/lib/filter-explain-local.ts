@@ -3,8 +3,11 @@ import {
   type FilterExplainNode,
   FilterField,
   type FilterNode,
+  FilterScene,
 } from './filter-model.ts'
 
+const PLATFORM_WEBUI = 'webui'
+const PLATFORM_BILILIVE = 'bililive'
 const MAX_LOCAL_REGEX_INPUT_LENGTH = 4096
 const MAX_LOCAL_REGEX_PATTERN_LENGTH = 256
 const MAX_LOCAL_REGEX_QUANTIFIER_BOUND = 1000
@@ -797,7 +800,28 @@ export function validateLocalRegexSafety(pattern: string, flags = ''): LocalRege
   }
 }
 
+function deriveLocalFilterScene(evalInput: FilterEvalInput): string {
+  if (typeof evalInput.scene === 'string' && evalInput.scene.length > 0) return evalInput.scene
+  if (evalInput.platform === PLATFORM_WEBUI) return FilterScene.WEBUI
+  if (evalInput.platform === PLATFORM_BILILIVE) return FilterScene.LIVE
+  if (evalInput.isDirect === true) return FilterScene.DIRECT
+  if (typeof evalInput.threadId === 'string' && evalInput.threadId.length > 0) {
+    return FilterScene.THREAD
+  }
+  if (
+    typeof evalInput.guildId === 'string' &&
+    evalInput.guildId.length > 0 &&
+    typeof evalInput.channelId === 'string' &&
+    evalInput.channelId.length > 0 &&
+    evalInput.guildId !== evalInput.channelId
+  ) {
+    return FilterScene.CHANNEL
+  }
+  return FilterScene.GROUP
+}
+
 function readEvalField(evalInput: FilterEvalInput, field: FilterField): unknown {
+  if (field === FilterField.SCENE) return deriveLocalFilterScene(evalInput)
   if (field === FilterField.USER_LEVEL) return evalInput.principal?.level
   if (field === FilterField.USER_LEVEL_ID) return evalInput.principal?.levelId
   return evalInput[field]
@@ -955,18 +979,11 @@ function isNonRegexStringMatched(
   node: Extract<FilterNode, { op: 'starts_with' | 'contains' | 'glob' }>,
   text: string,
 ): boolean {
-  if (node.op === 'starts_with') {
-    const left = node.ignoreCase ? text.toLowerCase() : text
-    const right = node.ignoreCase ? node.value.toLowerCase() : node.value
-    return left.startsWith(right)
-  }
-  if (node.op === 'contains') {
-    const left = node.ignoreCase ? text.toLowerCase() : text
-    const right = node.ignoreCase ? node.value.toLowerCase() : node.value
-    return left.includes(right)
-  }
+  const rawExpected = node.op === 'glob' ? node.pattern : node.value
   const left = node.ignoreCase ? text.toLowerCase() : text
-  const right = node.ignoreCase ? node.pattern.toLowerCase() : node.pattern
+  const right = node.ignoreCase ? rawExpected.toLowerCase() : rawExpected
+  if (node.op === 'starts_with') return left.startsWith(right)
+  if (node.op === 'contains') return left.includes(right)
   return isGlobMatchedLinear(left, right)
 }
 

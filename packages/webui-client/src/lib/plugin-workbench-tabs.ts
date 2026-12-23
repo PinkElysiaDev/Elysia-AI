@@ -35,7 +35,6 @@ export const INFRASTRUCTURE_PLUGIN_PACKAGES: ReadonlySet<string> = new Set([
   '@elysia-ai/plugin-database',
   PLUGIN_PACKAGE_RUNTIME,
   '@elysia-ai/plugin-agent',
-  '@elysia-ai/plugin-bot-agent',
 ])
 
 /** Default workbench tab ID for standard configuration views. */
