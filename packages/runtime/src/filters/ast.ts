@@ -26,6 +26,8 @@ const MAX_CLOSEST_FIELD_DISTANCE = 4
 const NUMBER_TOKEN_PATTERN = /^-?(?:0|[1-9]\d*)(?:\.\d+)?/
 const IDENTIFIER_TOKEN_PATTERN = /^[A-Za-z_][A-Za-z0-9_.]*/
 const ROOT_PATH = '$'
+const WEBUI_PLATFORM_ID = 'webui'
+const BILILIVE_PLATFORM_ID = 'bililive'
 
 /** Canonical error codes emitted by the Filter AST parser, validator, and compiler. */
 export const FilterErrorCode = {
@@ -39,10 +41,24 @@ export const FilterErrorCode = {
 /** Union of all canonical {@link FilterErrorCode} string values. */
 export type FilterErrorCode = (typeof FilterErrorCode)[keyof typeof FilterErrorCode]
 
+/** Canonical cross-platform conversation scene values addressable by Filter AST predicates. */
+export const FilterScene = {
+  DIRECT: 'direct',
+  GROUP: 'group',
+  CHANNEL: 'channel',
+  THREAD: 'thread',
+  LIVE: 'live',
+  WEBUI: 'webui',
+} as const
+
+/** Union of all canonical {@link FilterScene} values. */
+export type FilterScene = (typeof FilterScene)[keyof typeof FilterScene]
+
 /** Whitelisted runtime fields addressable by Filter AST predicates (uniformly using `botId`). */
 export const FilterField = {
   PLATFORM: 'platform',
   BOT_ID: 'botId',
+  SCENE: 'scene',
   GUILD_ID: 'guildId',
   CHANNEL_ID: 'channelId',
   THREAD_ID: 'threadId',
@@ -66,6 +82,7 @@ type FilterFieldValueKind = 'string' | 'number' | 'boolean'
 const FILTER_FIELD_TYPES: Readonly<Record<FilterField, FilterFieldValueKind>> = {
   [FilterField.PLATFORM]: 'string',
   [FilterField.BOT_ID]: 'string',
+  [FilterField.SCENE]: 'string',
   [FilterField.GUILD_ID]: 'string',
   [FilterField.CHANNEL_ID]: 'string',
   [FilterField.THREAD_ID]: 'string',
@@ -107,6 +124,7 @@ const STRING_MATCH_OPS: ReadonlySet<string> = new Set(['starts_with', 'contains'
 const FilterFieldSchema = z.enum([
   'platform',
   'botId',
+  'scene',
   'guildId',
   'channelId',
   'threadId',
@@ -264,6 +282,7 @@ export const FilterAstSchema: z.ZodType<FilterAst> = z.lazy(() =>
 export interface FilterEvalInput {
   readonly platform?: string | null
   readonly botId?: string | null
+  readonly scene?: string | null
   readonly guildId?: string | null
   readonly channelId?: string | null
   readonly threadId?: string | null
@@ -279,6 +298,41 @@ export interface FilterEvalInput {
     readonly level?: number | null
     readonly levelId?: string | null
   } | null
+}
+
+/**
+ * Derive the canonical cross-platform {@link FilterScene} identifier from event or target metadata.
+ *
+ * Explicit non-empty `input.scene` values always take precedence; otherwise classifies
+ * `webui`, `bililive`, direct messages, threads, two-level community sub-channels
+ * (e.g. Discord / QQ Guild where `guildId !== channelId`), and flat groups.
+ *
+ * @param input - Partial platform, hierarchy, and direct-message flags.
+ * @returns Canonical scene string (`direct` | `group` | `channel` | `thread` | `live` | `webui`, or explicit `input.scene`).
+ */
+export function deriveFilterScene(input: {
+  readonly scene?: string | null
+  readonly platform?: string | null
+  readonly isDirect?: boolean | null
+  readonly guildId?: string | null
+  readonly channelId?: string | null
+  readonly threadId?: string | null
+}): string {
+  if (typeof input.scene === 'string' && input.scene.length > 0) return input.scene
+  if (input.platform === WEBUI_PLATFORM_ID) return FilterScene.WEBUI
+  if (input.platform === BILILIVE_PLATFORM_ID) return FilterScene.LIVE
+  if (input.isDirect === true) return FilterScene.DIRECT
+  if (typeof input.threadId === 'string' && input.threadId.length > 0) return FilterScene.THREAD
+  if (
+    typeof input.guildId === 'string' &&
+    input.guildId.length > 0 &&
+    typeof input.channelId === 'string' &&
+    input.channelId.length > 0 &&
+    input.guildId !== input.channelId
+  ) {
+    return FilterScene.CHANNEL
+  }
+  return FilterScene.GROUP
 }
 
 /** Per-node explain tree entry produced by {@link explainFilter} for Dry-Run diagnostics. */
@@ -679,6 +733,7 @@ export function validateFilterAst(
  * @returns Raw field value, or `undefined` / `null` when absent.
  */
 function readFilterField(input: FilterEvalInput, field: FilterField): unknown {
+  if (field === FilterField.SCENE) return deriveFilterScene(input)
   if (field === FilterField.USER_LEVEL) return input.principal?.level
   if (field === FilterField.USER_LEVEL_ID) return input.principal?.levelId
   return input[field]

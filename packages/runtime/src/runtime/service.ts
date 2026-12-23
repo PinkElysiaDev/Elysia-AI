@@ -39,7 +39,7 @@ import {
   type SendOptions,
   type SendOutcome,
 } from '@elysia-ai/protocol'
-import type { FilterEvalInput } from '../filters/ast.ts'
+import { deriveFilterScene, type FilterEvalInput } from '../filters/ast.ts'
 import { type FilterService, matchesContextFailClosed } from '../filters/service.ts'
 import type { I18nService } from '../i18n/service.ts'
 import type { IdentityService, Principal } from '../identity/service.ts'
@@ -514,6 +514,7 @@ function buildOutboundFilterContext(target: ChannelTarget): OutboundFilterContex
   const evalInput: FilterEvalInput = {
     platform: target.platform,
     botId: target.botId,
+    scene: deriveFilterScene(target),
     channelId: target.channelId,
     guildId: target.guildId ?? undefined,
     threadId: target.threadId ?? undefined,
@@ -523,6 +524,22 @@ function buildOutboundFilterContext(target: ChannelTarget): OutboundFilterContex
     [Context.filter](targetCtx: Context): boolean {
       return matchesContextFailClosed(targetCtx, evalInput)
     },
+  }
+}
+
+function buildInboundAdapterFilterInput(event: InboundMessageEvent): FilterEvalInput {
+  return {
+    platform: event.platform,
+    botId: event.botId,
+    scene: deriveFilterScene(event.target),
+    channelId: event.target.channelId,
+    guildId: event.target.guildId ?? undefined,
+    threadId: event.target.threadId ?? undefined,
+    isDirect: event.target.isDirect,
+    platformUid: event.author.user.id,
+    isSelf: event.author.isSelf,
+    isBot: event.author.user.isBot,
+    text: event.message.text,
   }
 }
 
@@ -765,6 +782,8 @@ export class RuntimeServiceImpl extends Service implements RuntimeService {
     }
 
     const traceId = randomUUID()
+    if (this.isBlockedByAdapterScope(event, traceId)) return
+
     const gate = await this.evaluateSelfMessageGate(event, traceId)
     if (gate.shouldDrop) return
 
@@ -1033,6 +1052,26 @@ export class RuntimeServiceImpl extends Service implements RuntimeService {
   private removeMiddleware(id: symbol): void {
     const idx = this.middlewares.findIndex((item) => item.id === id)
     if (idx !== -1) this.middlewares.splice(idx, 1)
+  }
+
+  private isBlockedByAdapterScope(event: InboundMessageEvent, traceId: string): boolean {
+    const deps = this.getDeps()
+    if (typeof deps.protocol.getAdapterContext !== 'function') return false
+    const adapterCtx = deps.protocol.getAdapterContext(event.platform, event.botId)
+    if (adapterCtx === undefined) return false
+    const evalInput = buildInboundAdapterFilterInput(event)
+    if (deps.filters.matchesContext(adapterCtx, evalInput)) return false
+    this.serviceCtx.logger(RUNTIME_LOGGER_SCOPE).debug(
+      {
+        platform: event.platform,
+        botId: event.botId,
+        channelId: event.target.channelId,
+        guildId: event.target.guildId,
+        traceId,
+      },
+      'inbound message dropped by adapter filter scope',
+    )
+    return true
   }
 
   private async evaluateSelfMessageGate(

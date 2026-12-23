@@ -74,7 +74,9 @@ export class ProtocolService extends Service {
   // Cordis wraps Service instances in a caller-tracking Proxy; TS `private` fields stay Proxy-safe.
   private readonly serviceCtx: Context
   private readonly adapters = new Set<Adapter>()
+  private readonly adapterContexts = new Map<Adapter, Context>()
   private readonly bots = new Map<string, Bot>()
+  private readonly botContexts = new Map<string, Context>()
   private readonly mediaStore: TempMediaStore
 
   /**
@@ -111,13 +113,16 @@ export class ProtocolService extends Service {
    * @returns Synchronous idempotent {@link Disposable}.
    */
   registerAdapter(adapter: Adapter): Disposable {
+    const callerCtx = this.ctx
     let isDisposed = false
-    const disposeEffect = this.ctx.effect(() => {
+    const disposeEffect = callerCtx.effect(() => {
       this.adapters.add(adapter)
+      this.adapterContexts.set(adapter, callerCtx)
       return async () => {
         if (isDisposed) return
         isDisposed = true
         this.adapters.delete(adapter)
+        this.adapterContexts.delete(adapter)
         await adapter.stop()
       }
     }, `protocol.registerAdapter(${adapter.platform})`)
@@ -149,9 +154,11 @@ export class ProtocolService extends Service {
       })
     }
 
+    const callerCtx = this.ctx
     let isDisposed = false
-    const disposeEffect = this.ctx.effect(() => {
+    const disposeEffect = callerCtx.effect(() => {
       this.bots.set(botKey, bot)
+      this.botContexts.set(botKey, callerCtx)
       return () => {
         if (isDisposed) return
         isDisposed = true
@@ -174,6 +181,22 @@ export class ProtocolService extends Service {
    */
   getBot(platform: string, botId: string): Bot | undefined {
     return this.bots.get(formatBotRegistryKey(platform, botId))
+  }
+
+  /**
+   * Look up the Cordis owner {@link Context} captured when the bot or platform adapter registered.
+   *
+   * @param platform - Platform identifier.
+   * @param botId - Bot account identifier.
+   * @returns Captured owner {@link Context}, or `undefined` when unavailable.
+   */
+  getAdapterContext(platform: string, botId: string): Context | undefined {
+    const botCtx = this.botContexts.get(formatBotRegistryKey(platform, botId))
+    if (botCtx !== undefined) return botCtx
+    for (const [adapter, adapterCtx] of this.adapterContexts) {
+      if (adapter.platform === platform) return adapterCtx
+    }
+    return undefined
   }
 
   /**
@@ -338,6 +361,7 @@ export class ProtocolService extends Service {
     }
     if (this.bots.get(botKey) === bot) {
       this.bots.delete(botKey)
+      this.botContexts.delete(botKey)
     }
     if (isActiveStatus) {
       bot.setStatus(LoginStatus.OFFLINE, BOT_UNREGISTERED_REASON)
@@ -350,6 +374,7 @@ export class ProtocolService extends Service {
     }
     const adaptersSnapshot = [...this.adapters]
     this.adapters.clear()
+    this.adapterContexts.clear()
     await Promise.allSettled(adaptersSnapshot.map((adapter) => adapter.stop()))
     this.mediaStore.disposeAll()
   }

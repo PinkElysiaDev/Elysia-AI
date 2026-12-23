@@ -669,6 +669,38 @@ describe('RuntimeService inbound pipeline & self-message governance', () => {
     expect(scopedBeforeSendHits).toBe(1)
   })
 
+  it('drops inbound messages from an adapter mounted under a failing ctx.filters.scope before entering the pipeline', async () => {
+    const { ctx, handle } = await createRuntimeHarness()
+    const scopedAdapterCtx = ctx.filters.scope(ctx, "guildId == 'g_allowed'", 'adapter-onebot')
+    const scopedBot = new MemoryBot(scopedAdapterCtx, 'onebot', 'bot-scoped')
+    scopedBot.setStatus(LoginStatus.ONLINE)
+    scopedAdapterCtx.protocol.registerBot(scopedBot)
+
+    const seenMessageIds: string[] = []
+    ctx.runtime.middleware(async (session) => {
+      seenMessageIds.push(session.messageId)
+      return handled()
+    })
+
+    await ctx.runtime.dispatchInbound(
+      makeInboundEvent({ botId: 'bot-scoped', guildId: 'g_blocked', messageId: 'm-blocked' }),
+    )
+    await ctx.runtime.dispatchInbound(
+      makeInboundEvent({ botId: 'bot-scoped', isDirect: true, messageId: 'm-direct-blocked' }),
+    )
+    await ctx.runtime.dispatchInbound(
+      makeInboundEvent({ botId: 'bot-scoped', guildId: 'g_allowed', messageId: 'm-allowed' }),
+    )
+
+    expect(seenMessageIds).toEqual(['m-allowed'])
+    const dropLogs = handle.logBuffer
+      .queryAfter(0)
+      .items.filter((entry) =>
+        entry.message.includes('inbound message dropped by adapter filter scope'),
+      )
+    expect(dropLogs).toHaveLength(2)
+  })
+
   it('T-421-07: translates SessionUserError in user locale and logs only debug (zero error logs)', async () => {
     const { ctx, bot, handle } = await createRuntimeHarness()
     ctx.i18n.define('en', { perm: { denied: 'Access denied for this action.' } })

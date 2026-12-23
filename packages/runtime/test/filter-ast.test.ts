@@ -14,11 +14,13 @@ import {
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   compileFilterAst,
+  deriveFilterScene,
   evaluateFilter,
   explainFilter,
   type FilterAst,
   FilterErrorCode,
   FilterField,
+  FilterScene,
   MAX_FILTER_DEPTH,
   MAX_FILTER_NODES,
   MAX_FILTER_SET_SIZE,
@@ -1030,5 +1032,45 @@ describe('FilterService static + four-tier dynamic channel_rules', () => {
     })
     expect(byScope).toHaveLength(1)
     expect(byScope[0]?.pluginId).toBe('plugin-x')
+  })
+
+  it('derives cross-platform FilterScene values and evaluates scene predicates automatically', () => {
+    expect(deriveFilterScene({ scene: 'custom-room', platform: 'discord' })).toBe('custom-room')
+    expect(deriveFilterScene({ platform: 'webui', isDirect: true })).toBe(FilterScene.WEBUI)
+    expect(deriveFilterScene({ platform: 'bililive', channelId: '21452505' })).toBe(
+      FilterScene.LIVE,
+    )
+    expect(deriveFilterScene({ platform: 'telegram', isDirect: true })).toBe(FilterScene.DIRECT)
+    expect(
+      deriveFilterScene({
+        platform: 'discord',
+        guildId: '90001',
+        channelId: '90002',
+        threadId: '90003',
+      }),
+    ).toBe(FilterScene.THREAD)
+    expect(deriveFilterScene({ platform: 'discord', guildId: '90001', channelId: '90002' })).toBe(
+      FilterScene.CHANNEL,
+    )
+    expect(deriveFilterScene({ platform: 'onebot', guildId: '10086', channelId: '10086' })).toBe(
+      FilterScene.GROUP,
+    )
+
+    const compiled = compileFilterAst({
+      op: 'in',
+      field: FilterField.SCENE,
+      values: [FilterScene.CHANNEL, FilterScene.LIVE],
+    })
+    expect(
+      evaluateFilter(compiled, { platform: 'discord', guildId: '90001', channelId: '90002' }),
+    ).toBe(true)
+    expect(evaluateFilter(compiled, { platform: 'bililive', channelId: '21452505' })).toBe(true)
+    expect(
+      evaluateFilter(compiled, { platform: 'onebot', guildId: '10086', channelId: '10086' }),
+    ).toBe(false)
+    expect(evaluateFilter(compiled, { platform: 'webui', isDirect: true })).toBe(false)
+    const explained = explainFilter(compiled, { platform: 'telegram', isDirect: true })
+    expect(explained.matched).toBe(false)
+    expect(explained.actualValue).toBe(FilterScene.DIRECT)
   })
 })

@@ -7,6 +7,7 @@ import type {
   SendOptions,
   SendOutcome,
 } from '@elysia-ai/protocol'
+import { deriveFilterScene } from '../filters/ast.ts'
 import { matchesContextFailClosed } from '../filters/service.ts'
 import type { Principal } from '../identity/service.ts'
 
@@ -45,6 +46,8 @@ export interface InboundSession {
   readonly principal: Principal
   readonly platform: string
   readonly botId: string
+  /** Derived cross-platform conversation scene (`direct` | `group` | `channel` | `thread` | `live` | `webui`). */
+  readonly scene: string
   readonly channelId: string
   /** Normalized guild/server ID: strictly `undefined` (never `null`) when absent (e.g. DMs). */
   readonly guildId?: string
@@ -138,6 +141,8 @@ export class InboundSessionImpl implements InboundSession {
   readonly principal: Principal
   readonly platform: string
   readonly botId: string
+  /** Derived cross-platform conversation scene (`direct` | `group` | `channel` | `thread` | `live` | `webui`). */
+  readonly scene: string
   readonly channelId: string
   readonly guildId?: string
   readonly threadId?: string
@@ -182,6 +187,13 @@ export class InboundSessionImpl implements InboundSession {
     this.guildId = input.target.guildId ?? undefined
     this.threadId = input.target.threadId ?? undefined
     this.isDirect = input.target.isDirect
+    this.scene = deriveFilterScene({
+      platform: this.platform,
+      isDirect: this.isDirect,
+      guildId: this.guildId,
+      channelId: this.channelId,
+      threadId: this.threadId,
+    })
     this.messageId = input.rawEvent.message.id
     this.userId = input.principal.userId
     this.platformUid = input.principal.platformUid
