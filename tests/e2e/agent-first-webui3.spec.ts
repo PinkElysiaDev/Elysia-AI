@@ -650,11 +650,16 @@ test.describe('WebUI 3.0 Agent-First Onboarding & Per-Plugin Workbench E2E', () 
 
     const tabStripOverflow = await page
       .getByTestId(PLUGIN_WORKBENCH_TABS_TEST_ID)
-      .evaluate((element) => ({
-        scrollHeight: element.scrollHeight,
-        clientHeight: element.clientHeight,
-        overflowY: window.getComputedStyle(element).overflowY,
-      }))
+      .evaluate((element) => {
+        const browserGlobal = globalThis as unknown as {
+          getComputedStyle: (node: unknown) => { readonly overflowY: string }
+        }
+        return {
+          scrollHeight: element.scrollHeight,
+          clientHeight: element.clientHeight,
+          overflowY: browserGlobal.getComputedStyle(element).overflowY,
+        }
+      })
     expect(tabStripOverflow.overflowY).toBe('hidden')
     expect(tabStripOverflow.scrollHeight).toBeLessThanOrEqual(tabStripOverflow.clientHeight)
 
