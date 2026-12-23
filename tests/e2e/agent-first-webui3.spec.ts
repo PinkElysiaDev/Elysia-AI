@@ -500,9 +500,9 @@ test.describe('WebUI 3.0 Agent-First Onboarding & Per-Plugin Workbench E2E', () 
     await page.getByTestId(`sidebar-plugin-${DEMO_SCOPE_PLUGIN}`).click()
     await expect(page).toHaveURL(buildPluginUrlPattern(DEMO_SCOPE_PLUGIN))
     await page.getByRole('tab', { name: '生效范围与过滤' }).click()
-    await page.getByRole('button', { name: /指定群聊白名单/ }).click()
-    await page.getByLabel('批量输入群号').fill('10086, 20002')
-    await page.getByLabel('批量输入群号').press('Enter')
+    await page.getByRole('button', { name: /指定空间 \/ 频道白名单/ }).click()
+    await page.getByLabel('批量输入空间或群组 ID').fill('10086, 20002')
+    await page.getByLabel('批量输入空间或群组 ID').press('Enter')
     await page.getByTestId('plugin-scope-save-btn').click()
     await expect(page.getByRole('status')).toContainText(DEMO_SCOPE_ENTRY_ID)
 
@@ -619,5 +619,97 @@ test.describe('WebUI 3.0 Agent-First Onboarding & Per-Plugin Workbench E2E', () 
     )
     expect(strictEntry?.enabled).toBe(true)
     expect(strictEntry?.config?.endpoint).toBe(DEMO_STRICT_WS_ENDPOINT)
+  })
+
+  test('E2E-11: renders hollow vs green-filled root plugin logos, zero-scrollbar tab strip, floating right-popover dock, centered unsaved diff jump dialog, and cross-platform scope UI', async ({
+    page,
+  }) => {
+    await page.setViewportSize({ width: 1720, height: 920 })
+    server = await startLiveV3Server(true)
+    await signIn(page, server.baseUrl)
+
+    const strictAdapterUrl = buildPluginUrl(server.baseUrl, DEMO_STRICT_ADAPTER_PLUGIN)
+    await page.goto(strictAdapterUrl, { waitUntil: 'domcontentloaded' })
+    await page.getByRole('button', { name: '保存草稿' }).click()
+    await expect(
+      page.getByText('当前为已停用草稿，填写配置后点击「保存并启用」即可启动'),
+    ).toBeVisible()
+
+    const runtimeUrl = buildPluginUrl(server.baseUrl, PLUGIN_RUNTIME)
+    await page.goto(runtimeUrl, { waitUntil: 'domcontentloaded' })
+    await expect(page.getByTestId(PLUGIN_DETAIL_PAGE_TEST_ID)).toBeVisible()
+
+    const runtimeRowLogo = page
+      .getByTestId(`sidebar-plugin-${PLUGIN_RUNTIME}`)
+      .locator('[data-logo-state]')
+    const disabledRowLogo = page
+      .getByTestId(`sidebar-plugin-${DEMO_STRICT_ADAPTER_PLUGIN}`)
+      .locator('[data-logo-state]')
+    await expect(runtimeRowLogo).toHaveAttribute('data-logo-state', 'filled-ok')
+    await expect(disabledRowLogo).toHaveAttribute('data-logo-state', 'hollow')
+
+    const tabStripOverflow = await page
+      .getByTestId(PLUGIN_WORKBENCH_TABS_TEST_ID)
+      .evaluate((element) => ({
+        scrollHeight: element.scrollHeight,
+        clientHeight: element.clientHeight,
+        overflowY: window.getComputedStyle(element).overflowY,
+      }))
+    expect(tabStripOverflow.overflowY).toBe('hidden')
+    expect(tabStripOverflow.scrollHeight).toBeLessThanOrEqual(tabStripOverflow.clientHeight)
+
+    await page.getByRole('button', { name: '显示高级配置' }).click()
+    await page.waitForTimeout(260)
+    await page.locator('main').evaluate((mainEl) => {
+      mainEl.scrollTop = 360
+    })
+
+    const outlineBtn = page.getByTestId('floating-dock-outline')
+    await expect(page.getByTestId('floating-dock-save')).toBeVisible()
+    await expect(page.getByTestId('floating-dock-preview')).toBeVisible()
+    await expect(outlineBtn).toBeVisible()
+    await outlineBtn.click()
+
+    const dockPopover = page.getByTestId('floating-dock-popover')
+    await expect(dockPopover).toBeVisible()
+    const outlineBtnBox = await outlineBtn.boundingBox()
+    const popoverBox = await dockPopover.boundingBox()
+    expect(outlineBtnBox).not.toBeNull()
+    expect(popoverBox).not.toBeNull()
+    if (outlineBtnBox && popoverBox) {
+      expect(popoverBox.x).toBeGreaterThanOrEqual(outlineBtnBox.x + outlineBtnBox.width - 2)
+      expect(popoverBox.x + popoverBox.width).toBeLessThanOrEqual(1720)
+    }
+    await page.keyboard.press('Escape')
+
+    await page.locator('[data-field-path="defaultLocale"] input').fill('en-US')
+    await page.getByTestId(`sidebar-plugin-${PLUGIN_DATABASE}`).click()
+
+    const confirmModal = page.getByTestId('studio-confirm-dialog')
+    await expect(confirmModal).toBeVisible()
+    await expect(page.getByTestId('unsaved-draft-change-list')).toContainText('默认语言区域')
+    await expect(page.getByTestId('unsaved-draft-change-list')).toContainText('zh-CN → en-US')
+    const modalBox = await confirmModal.boundingBox()
+    expect(modalBox).not.toBeNull()
+    if (modalBox) {
+      const centerX = modalBox.x + modalBox.width / 2
+      const centerY = modalBox.y + modalBox.height / 2
+      expect(Math.abs(centerX - 1720 / 2)).toBeLessThanOrEqual(24)
+      expect(Math.abs(centerY - 920 / 2)).toBeLessThanOrEqual(36)
+    }
+
+    await page.getByTestId('unsaved-change-item-defaultLocale').click()
+    await expect(confirmModal).toHaveCount(0)
+    await expect(page).toHaveURL(buildPluginUrlPattern(PLUGIN_RUNTIME))
+    await expect(page.locator('[data-field-path="defaultLocale"] input')).toHaveValue('en-US')
+
+    await page.getByTestId(`sidebar-sub-${PLUGIN_BOT_AGENT}-scope`).click()
+    await expect(confirmModal).toBeVisible()
+    await page.getByTestId('studio-confirm-accept').click()
+
+    await expect(page).toHaveURL(buildPluginUrlPattern(PLUGIN_BOT_AGENT))
+    await expect(page.getByRole('button', { name: /全平台与场景/ })).toBeVisible()
+    await expect(page.getByRole('button', { name: /按接入平台限定/ })).toBeVisible()
+    await expect(page.getByText('作用域特例覆写')).toBeVisible()
   })
 })

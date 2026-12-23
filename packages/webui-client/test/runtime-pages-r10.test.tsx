@@ -125,8 +125,8 @@ describe('Track E2 Runtime Pages & Scope/Filter/MCP/SchemaForm Upgrades', () => 
       </>,
     )
 
-    fireEvent.click(screen.getByRole('button', { name: /指定群聊白名单/ }))
-    const bulkInput = screen.getByLabelText('批量输入群号')
+    fireEvent.click(screen.getByRole('button', { name: /指定空间 \/ 频道白名单/ }))
+    const bulkInput = screen.getByLabelText('批量输入空间或群组 ID')
     fireEvent.change(bulkInput, { target: { value: '10086, 20002' } })
     fireEvent.keyDown(bulkInput, { key: 'Enter', code: 'Enter' })
     fireEvent.click(screen.getByTestId('plugin-scope-save-btn'))

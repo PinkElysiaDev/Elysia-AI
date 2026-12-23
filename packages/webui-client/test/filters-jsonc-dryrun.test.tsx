@@ -223,8 +223,8 @@ describe('FiltersPage persisted channel_rules CRUD (W2-H1)', () => {
       filter: {
         op: 'and',
         children: [
-          { op: 'eq', field: 'platform', value: 'onebot' },
-          { op: 'in', field: 'guildId', values: ['10086', '10001'] },
+          { op: 'in', field: 'platform', values: ['discord', 'telegram', 'onebot'] },
+          { op: 'eq', field: 'isDirect', value: false },
         ],
       },
     })
@@ -422,7 +422,7 @@ describe('DryRunPanel & filter-explain-local ReDoS defense and race control (W2-
     expect(capturedSignals[0]?.aborted).toBe(false)
 
     // Trigger second rapid DryRun before first finishes
-    fireEvent.click(screen.getByText('陌生人私聊（无群号）'))
+    fireEvent.click(screen.getByText('跨平台私聊'))
     await waitFor(() => expect(resolvers).toHaveLength(2))
     expect(capturedSignals[0]?.aborted).toBe(true)
     expect(capturedSignals[1]?.aborted).toBe(false)

@@ -243,7 +243,7 @@ test.describe('WebUI Studio Playwright E2E (E2E-01 ~ E2E-03)', () => {
     await expect(page.getByTestId('dry-run-verdict')).toContainText('放行')
     expect(await page.locator('[data-explain-status="matched"]').count()).toBeGreaterThan(0)
 
-    await page.getByRole('button', { name: '陌生人私聊（无群号）' }).click()
+    await page.getByRole('button', { name: '跨平台私聊' }).click()
     await expect(page.getByTestId('dry-run-verdict')).toContainText('拦截')
     expect(await page.locator('[data-explain-status="unmatched"]').count()).toBeGreaterThan(0)
 

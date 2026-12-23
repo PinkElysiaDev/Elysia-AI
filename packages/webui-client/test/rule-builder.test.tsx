@@ -283,7 +283,7 @@ describe('DryRunPanel (E2E-02: strict null DM isolation & per-node green/red/ski
     expect(screen.getByTestId('dry-run-verdict').textContent).toContain('放行')
     expect(document.querySelectorAll('[data-explain-status="matched"]').length).toBeGreaterThan(0)
 
-    fireEvent.click(screen.getByText('陌生人私聊（无群号）'))
+    fireEvent.click(screen.getByText('跨平台私聊'))
 
     expect(screen.getByTestId('dry-run-verdict').textContent).toContain('拦截')
     expect(document.querySelectorAll('[data-explain-status="unmatched"]').length).toBeGreaterThan(0)

@@ -271,7 +271,9 @@ describe('W2-L7 rpc-client 200+ok:false, R1-N1 scopeId validation, and W2-N3 uns
 
   it('provides dynamic scopeId placeholders and validates qualified <platform>:<id> syntax', () => {
     expect(resolveScopeIdPlaceholder('global')).toBe('*')
-    expect(resolveScopeIdPlaceholder('channel')).toContain('onebot:10086')
+    expect(resolveScopeIdPlaceholder('guild')).toContain('onebot:10086')
+    expect(resolveScopeIdPlaceholder('channel')).toContain('discord:987654')
+    expect(resolveScopeIdPlaceholder('channel')).toContain('bililive:21452505')
     expect(validateScopeIdInput('global', '*')).toBeNull()
     expect(validateScopeIdInput('global', 'onebot')).not.toBeNull()
     expect(validateScopeIdInput('platform', 'onebot')).toBeNull()

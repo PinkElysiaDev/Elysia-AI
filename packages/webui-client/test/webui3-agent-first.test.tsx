@@ -30,6 +30,7 @@ import {
   summarizePluginScope,
 } from '../src/lib/filter-preset-codec.ts'
 import {
+  canPluginHaveScopeTab,
   PLUGIN_PACKAGE_LLM,
   PLUGIN_PACKAGE_MCP,
   PLUGIN_PACKAGE_MEMORY,
@@ -990,22 +991,27 @@ describe('McpInspectorPanel server lifecycle, parameter table, rollback issues, 
 })
 
 describe('filter-preset-codec.ts & PluginScopeFilterPanel 3-layer scope editor', () => {
-  it('round-trips all 6 scope modes losslessly and summarizes badges', () => {
+  it('round-trips cross-platform scope modes and backwards-compatible legacy ASTs losslessly', () => {
     const roundTripCases: readonly {
       readonly ast: FilterAst | null
       readonly expectedMode: PluginScopePresetMode
       readonly expectedSummary: string
     }[] = [
-      { ast: null, expectedMode: PluginScopePresetMode.ALL, expectedSummary: '全频道生效' },
+      { ast: null, expectedMode: PluginScopePresetMode.ALL, expectedSummary: '全平台与场景' },
       {
-        ast: { op: 'not_null', field: 'guildId' },
-        expectedMode: PluginScopePresetMode.GROUP_ONLY,
-        expectedSummary: '仅群聊生效',
+        ast: { op: 'eq', field: 'isDirect', value: false },
+        expectedMode: PluginScopePresetMode.MULTI_SPACE,
+        expectedSummary: '仅多人空间',
       },
       {
-        ast: { op: 'is_null', field: 'guildId' },
+        ast: { op: 'eq', field: 'isDirect', value: true },
         expectedMode: PluginScopePresetMode.DIRECT_ONLY,
-        expectedSummary: '仅私聊生效',
+        expectedSummary: '仅私聊会话',
+      },
+      {
+        ast: { op: 'in', field: 'platform', values: ['discord', 'telegram'] },
+        expectedMode: PluginScopePresetMode.PLATFORM_ONLY,
+        expectedSummary: '平台 discord、telegram',
       },
       {
         ast: {
@@ -1015,19 +1021,31 @@ describe('filter-preset-codec.ts & PluginScopeFilterPanel 3-layer scope editor',
             { op: 'in', field: 'guildId', values: ['10086', '20000'] },
           ],
         },
-        expectedMode: PluginScopePresetMode.GUILD_ALLOWLIST,
-        expectedSummary: '仅限 2 个指定群聊',
+        expectedMode: PluginScopePresetMode.SPACE_ALLOWLIST,
+        expectedSummary: '仅限 2 个空间 / 群组 · 平台 onebot、discord',
       },
       {
         ast: {
           op: 'and',
           children: [
-            { op: 'not_null', field: 'guildId' },
+            { op: 'in', field: 'platform', values: ['bililive'] },
+            { op: 'in', field: 'scene', values: ['live'] },
+            { op: 'in', field: 'channelId', values: ['21452505'] },
+          ],
+        },
+        expectedMode: PluginScopePresetMode.SPACE_ALLOWLIST,
+        expectedSummary: '仅限 1 个频道 / 房间 · 平台 bililive · 场景 直播间',
+      },
+      {
+        ast: {
+          op: 'and',
+          children: [
+            { op: 'eq', field: 'isDirect', value: false },
             { op: 'nin', field: 'guildId', values: ['999'] },
           ],
         },
-        expectedMode: PluginScopePresetMode.GUILD_BLOCKLIST,
-        expectedSummary: '已排除 1 个群聊',
+        expectedMode: PluginScopePresetMode.SPACE_BLOCKLIST,
+        expectedSummary: '已排除 1 个空间 / 群组',
       },
       {
         ast: {
@@ -1038,7 +1056,7 @@ describe('filter-preset-codec.ts & PluginScopeFilterPanel 3-layer scope editor',
           ],
         },
         expectedMode: PluginScopePresetMode.CUSTOM,
-        expectedSummary: '自定义过滤条件',
+        expectedSummary: '自定义组合规则',
       },
     ]
 
@@ -1049,10 +1067,35 @@ describe('filter-preset-codec.ts & PluginScopeFilterPanel 3-layer scope editor',
       expect(summarizePluginScope(testCase.ast)).toBe(testCase.expectedSummary)
     }
 
-    expect(summarizePluginScope({ op: 'not_null', field: 'guildId' }, EXAMPLE_OVERRIDE_COUNT)).toBe(
-      `仅群聊生效 · ${EXAMPLE_OVERRIDE_COUNT} 条单群特例`,
-    )
+    // Legacy guildId null-check ASTs still decompile cleanly and compile to cross-platform isDirect.
+    const legacyGroup = decompileFilterToPreset({ op: 'not_null', field: 'guildId' })
+    expect(legacyGroup.mode).toBe(PluginScopePresetMode.MULTI_SPACE)
+    expect(compilePresetToFilter(legacyGroup)).toEqual({
+      op: 'eq',
+      field: 'isDirect',
+      value: false,
+    })
+
+    const legacyDirect = decompileFilterToPreset({ op: 'is_null', field: 'guildId' })
+    expect(legacyDirect.mode).toBe(PluginScopePresetMode.DIRECT_ONLY)
+    expect(compilePresetToFilter(legacyDirect)).toEqual({
+      op: 'eq',
+      field: 'isDirect',
+      value: true,
+    })
+
+    expect(
+      summarizePluginScope({ op: 'eq', field: 'isDirect', value: false }, EXAMPLE_OVERRIDE_COUNT),
+    ).toBe(`仅多人空间 · ${EXAMPLE_OVERRIDE_COUNT} 条作用域特例`)
     expect(KNOWN_SCOPE_PLATFORMS).toContain('qq')
+    expect(KNOWN_SCOPE_PLATFORMS).toContain('webui')
+    expect(
+      canPluginHaveScopeTab({
+        packageName: '@elysia-ai/plugin-bot-agent',
+        category: 'agent',
+        hasConfiguredEntry: true,
+      }),
+    ).toBe(true)
     expect(coerceEntryFilterAst('raw-legacy-expr')).toBeNull()
     expect(coerceEntryFilterAst({ op: 'is_null', field: 'guildId' })).toEqual({
       op: 'is_null',
@@ -1093,8 +1136,8 @@ describe('filter-preset-codec.ts & PluginScopeFilterPanel 3-layer scope editor',
       />,
     )
 
-    fireEvent.click(screen.getByRole('button', { name: /指定群聊白名单/ }))
-    const pasteInput = screen.getByLabelText('批量输入群号')
+    fireEvent.click(screen.getByRole('button', { name: /指定空间 \/ 频道白名单/ }))
+    const pasteInput = screen.getByLabelText('批量输入空间或群组 ID')
     fireEvent.paste(pasteInput, {
       clipboardData: { getData: () => '10086, 20001\n10086' },
     })

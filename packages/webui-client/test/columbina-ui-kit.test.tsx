@@ -4,6 +4,7 @@ import { cleanup, fireEvent, render, screen } from '@testing-library/react'
 import { Search } from 'lucide-react'
 import { useState } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { ConfirmDialog } from '../src/components/ConfirmDialog.tsx'
 import {
   CelestialFiligreeDivider,
   CelestialStarIcon,
@@ -14,6 +15,7 @@ import {
   StudioButton,
   StudioCheckbox,
   StudioInput,
+  StudioModal,
   StudioPageContainer,
   StudioPageHeader,
   StudioSectionCard,
@@ -27,8 +29,10 @@ import {
   StudioTableHead,
   StudioTableHeaderCell,
   StudioTableRow,
+  StudioTabStrip,
   StudioTextarea,
 } from '../src/components/ui/index.ts'
+import { PluginStatusLogo, resolvePluginIcon } from '../src/lib/plugin-icons.tsx'
 
 afterEach(() => {
   cleanup()
@@ -311,5 +315,142 @@ describe('StudioPageLayout & StudioTable', () => {
     expect(screen.getByRole('table', { name: '插件列表' })).toBeTruthy()
     expect(screen.getByRole('columnheader', { name: '名称' })).toBeTruthy()
     expect(screen.getByRole('cell', { name: 'columbina-core' })).toBeTruthy()
+  })
+})
+
+describe('UI kit geometry fixes', () => {
+  it('prevents spurious vertical scrollbars on StudioTabStrip and anchors underline at bottom-0', () => {
+    render(
+      <StudioTabStrip
+        ariaLabel="工作台标签"
+        layoutGroupId="test-strip"
+        activeId="overview"
+        onSelect={() => undefined}
+        items={[
+          { id: 'overview', label: '概览' },
+          { id: 'logs', label: '日志' },
+        ]}
+      />,
+    )
+
+    const tabList = screen.getByRole('tablist', { name: '工作台标签' })
+    expect(tabList.className).toContain('overflow-x-auto')
+    expect(tabList.className).toContain('overflow-y-hidden')
+    expect(tabList.className).toContain('studio-scrollbar-none')
+
+    const activeTab = screen.getByRole('tab', { name: '概览' })
+    const underline = activeTab.querySelector('span')
+    expect(underline).not.toBeNull()
+    expect(underline?.className).toContain('bottom-0')
+    expect(underline?.className).not.toContain('-bottom-px')
+  })
+
+  it('centers StudioModal and omits empty body wrapper on ConfirmDialog without children', () => {
+    const { rerender } = render(
+      <ConfirmDialog
+        isOpen
+        title="卸载插件"
+        description="确认移除当前配置实例？"
+        onCancel={() => undefined}
+        onConfirm={() => undefined}
+      />,
+    )
+
+    const dialog = screen.getByTestId('studio-confirm-dialog')
+    expect(dialog.className).toContain('my-auto')
+    expect(dialog.parentElement?.className).toContain('items-center')
+    expect(dialog.parentElement?.className).not.toContain('pt-[10vh]')
+    expect(dialog.querySelector('.max-h-\\[68vh\\]')).toBeNull()
+
+    rerender(
+      <StudioModal isOpen title="详情弹窗" testId="modal-with-body" onClose={() => undefined}>
+        <p>正文内容</p>
+      </StudioModal>,
+    )
+
+    const modalWithBody = screen.getByTestId('modal-with-body')
+    expect(modalWithBody.querySelector('.max-h-\\[68vh\\]')).not.toBeNull()
+    expect(screen.getByText('正文内容')).toBeTruthy()
+  })
+})
+
+describe('Plugin semantic icon & status logo system', () => {
+  it('assigns distinct closed-silhouette icons across official plugins', () => {
+    const officialPackages = [
+      '@elysia-ai/plugin-runtime',
+      '@elysia-ai/plugin-database',
+      '@elysia-ai/plugin-webui',
+      '@elysia-ai/plugin-llm',
+      '@elysia-ai/plugin-memory',
+      '@elysia-ai/plugin-agent',
+      '@elysia-ai/plugin-bot-agent',
+      '@elysia-ai/plugin-tools-core',
+      '@elysia-ai/plugin-mcp',
+      '@elysia-ai/plugin-adapter-qq',
+      '@elysia-ai/plugin-adapter-onebot',
+      '@elysia-ai/plugin-adapter-discord',
+      '@elysia-ai/plugin-adapter-telegram',
+      '@elysia-ai/plugin-adapter-lark',
+      '@elysia-ai/plugin-adapter-satori',
+      '@elysia-ai/plugin-adapter-bililive',
+      '@elysia-ai/plugin-live2d',
+      '@elysia-ai/plugin-tts',
+      '@elysia-ai/plugin-audio',
+      '@elysia-ai/plugin-jukebox',
+      '@elysia-ai/plugin-live-studio',
+    ]
+
+    const resolvedIcons = officialPackages.map((packageName) => resolvePluginIcon(packageName))
+    expect(new Set(resolvedIcons).size).toBe(officialPackages.length)
+
+    expect(resolvePluginIcon('elysia-ai-plugin-discord-extra')).toBe(
+      resolvePluginIcon('@elysia-ai/plugin-adapter-discord'),
+    )
+    expect(resolvePluginIcon('custom-unknown-pkg', 'streaming')).toBeTruthy()
+  })
+
+  it('switches PluginStatusLogo between hollow idle and emerald-filled ok states', () => {
+    const { container, rerender } = render(
+      <PluginStatusLogo packageName="@elysia-ai/plugin-database" tone="idle" />,
+    )
+    const idleLogo = container.querySelector('[data-logo-state]')
+    expect(idleLogo?.getAttribute('data-logo-state')).toBe('hollow')
+    expect(idleLogo?.querySelector('svg')).not.toBeNull()
+
+    rerender(<PluginStatusLogo packageName="@elysia-ai/plugin-database" tone="ok" />)
+    const okLogo = container.querySelector('[data-logo-state]')
+    expect(okLogo?.getAttribute('data-logo-state')).toBe('filled-ok')
+
+    rerender(<PluginStatusLogo packageName="@elysia-ai/plugin-database" tone="warn" />)
+    expect(container.querySelector('[data-logo-state]')?.getAttribute('data-logo-state')).toBe(
+      'filled-warn',
+    )
+
+    rerender(<PluginStatusLogo packageName="@elysia-ai/plugin-database" tone="danger" />)
+    expect(container.querySelector('[data-logo-state]')?.getAttribute('data-logo-state')).toBe(
+      'filled-danger',
+    )
+
+    rerender(
+      <PluginStatusLogo
+        packageName="@elysia-ai/plugin-database"
+        iconDataUrl="data:image/png;base64,AAAA"
+        tone="idle"
+      />,
+    )
+    const idleImage = container.querySelector('img')
+    expect(idleImage?.getAttribute('data-logo-state')).toBe('hollow')
+    expect(idleImage?.className).toContain('grayscale')
+
+    rerender(
+      <PluginStatusLogo
+        packageName="@elysia-ai/plugin-database"
+        iconDataUrl="data:image/png;base64,AAAA"
+        tone="ok"
+      />,
+    )
+    const okImage = container.querySelector('img')
+    expect(okImage?.getAttribute('data-logo-state')).toBe('filled-ok')
+    expect(okImage?.className).toContain('ring-emerald-500/70')
   })
 })
