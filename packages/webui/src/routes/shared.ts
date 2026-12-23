@@ -308,6 +308,7 @@ export const HotReloadLevelOutputSchema = z.enum([
 export const FilterFieldSchema = z.enum([
   'platform',
   'botId',
+  'scene',
   'guildId',
   'channelId',
   'threadId',

@@ -31,6 +31,7 @@ import {
   SUBAGENT_STATUS_CAPABILITY,
   ToolErrorCode,
   type ToolExecutionContext,
+  type ToolFilterContext,
   ToolGuardAction,
   type ToolPreExecuteDecision,
   toMemoryPromptSlotItems,
@@ -59,6 +60,7 @@ import {
   type CommandInvocationContext,
   type CommandService,
   DefaultTier,
+  deriveFilterScene,
   handled,
   type InboundSession,
   MiddlewareOrder,
@@ -323,6 +325,21 @@ function buildJsonSafeScope(target: ChannelTarget): Readonly<Record<string, stri
   }
   if (target.guildId !== undefined) scope.guildId = target.guildId
   return Object.freeze(scope)
+}
+
+function buildTurnFilterContext(latest: PendingFusionMessage): ToolFilterContext {
+  return Object.freeze({
+    platform: latest.target.platform,
+    botId: latest.target.botId,
+    scene: deriveFilterScene(latest.target),
+    guildId: latest.target.guildId,
+    channelId: latest.target.channelId,
+    threadId: latest.target.threadId,
+    isDirect: latest.target.isDirect,
+    userId: latest.principalRef.userId,
+    locale: latest.locale,
+    principal: Object.freeze({ levelId: latest.principalRef.role }),
+  })
 }
 
 function buildChannelOverrideKey(platform: string, botId: string, channelId: string): string {
@@ -1256,6 +1273,7 @@ export class BotAgentFusionService extends Service implements BotAgentFusionApi 
         modelId: latest.profile.modelId,
         signal: this.acquireSessionTurnSignal(sessionRecord.id),
         metadata: turnMetadata,
+        filterContext: buildTurnFilterContext(latest),
       })
     } catch (error: unknown) {
       if (error instanceof ElysiaError && error.code === AgentErrorCode.CONCURRENCY_LIMIT) {

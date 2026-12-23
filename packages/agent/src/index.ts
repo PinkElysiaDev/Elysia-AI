@@ -638,6 +638,7 @@ export {
   ToolErrorCode,
   type ToolExecutionContext,
   type ToolExecutionResult,
+  type ToolFilterContext,
   ToolGuardAction,
   type ToolListFilter,
   type ToolLogger,

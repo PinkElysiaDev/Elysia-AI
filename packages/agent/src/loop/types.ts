@@ -45,6 +45,7 @@ import type {
   ToolCallRequest,
   ToolExecutionContext,
   ToolExecutionResult,
+  ToolFilterContext,
   ToolPostExecuteContext,
   ToolPreExecuteDecision,
   ToolRegistryApi,
@@ -182,6 +183,8 @@ export interface SubmitTurnInput {
   readonly systemSections?: readonly string[]
   /** Opaque caller metadata forwarded to events and waterfall hooks. */
   readonly metadata?: Readonly<Record<string, unknown>>
+  /** Optional cross-platform scope context used to filter tools via `ctx.filters`. */
+  readonly filterContext?: ToolFilterContext
   /** Optional caller cancellation signal merged with service shutdown signals. */
   readonly signal?: AbortSignal
 }

@@ -123,6 +123,7 @@ import {
   type ToolEntryMetadata,
   ToolErrorCode,
   type ToolExecutionResult,
+  type ToolFilterContext,
   type ToolListFilter,
   type ToolRegistryChangeListener,
 } from '../tools/types.ts'
@@ -149,6 +150,7 @@ import {
 } from './types.ts'
 
 const AGENT_SERVICE_KEY = 'agent' as const
+const FILTERS_SERVICE_KEY = 'filters' as const
 const PERMISSIONS_SERVICE_KEY = 'permissions' as const
 const IDENTITY_SERVICE_KEY = 'identity' as const
 const AGENT_LOGGER_SCOPE = 'agent'
@@ -275,6 +277,7 @@ interface ActiveTurnEntry {
   readonly sessionId: string
   readonly principal: PrincipalRef
   readonly metadata?: Readonly<Record<string, unknown>>
+  readonly filterContext?: ToolFilterContext
   readonly startedAt: number
   readonly abortController: AbortController
   readonly done: Promise<TurnOutcome>
@@ -559,7 +562,11 @@ export class AgentService extends Service implements AgentServiceApi {
     this.serviceCtx = ctx
     this.options = options ?? {}
     this.now = options?.now ?? Date.now
-    this.toolRegistry = createToolRegistry({ shouldEnforceReservedNamespaces: true })
+    this.toolRegistry = createToolRegistry({
+      shouldEnforceReservedNamespaces: true,
+      matchesFilterContext: (ownerCtx, filterContext) =>
+        this.matchesToolOwnerFilter(ownerCtx, filterContext),
+    })
     this.composer = options?.promptComposer ?? new PromptComposer()
   }
 
@@ -1424,15 +1431,26 @@ export class AgentService extends Service implements AgentServiceApi {
     })
   }
 
+  private matchesToolOwnerFilter(ownerCtx: Context, filterContext: ToolFilterContext): boolean {
+    const filters = this.serviceCtx.get(FILTERS_SERVICE_KEY, true) as
+      | { matchesContext?(targetCtx: Context, input: ToolFilterContext): boolean }
+      | undefined
+    if (typeof filters?.matchesContext !== 'function') {
+      return true
+    }
+    return filters.matchesContext(ownerCtx, filterContext)
+  }
+
   private resolveParentAllowedToolsForSession(
     toolSearch: ToolSearch,
     parentSessionId: string,
   ): readonly string[] {
+    const activeTurn = this.activeTurnsBySession.get(parentSessionId)
     const visibleToolNames = toolSearch
-      .getVisibleDefinitions(parentSessionId)
+      .getVisibleDefinitions(parentSessionId, activeTurn?.filterContext)
       .map((def) => def.name)
     const fusionAllowedTools = extractStringListMetadata(
-      this.activeTurnsBySession.get(parentSessionId)?.metadata,
+      activeTurn?.metadata,
       FUSION_ALLOWED_TOOLS_METADATA_KEY,
     )
     if (fusionAllowedTools === undefined) {
@@ -1702,6 +1720,7 @@ export class AgentService extends Service implements AgentServiceApi {
       modelId: input.modelId ?? session.modelId,
       systemSections: input.systemSections,
       metadata: input.metadata,
+      filterContext: input.filterContext,
       externalSignal: input.signal,
     })
   }
@@ -1917,6 +1936,7 @@ export class AgentService extends Service implements AgentServiceApi {
     readonly modelId: string
     readonly systemSections?: readonly string[]
     readonly metadata?: Readonly<Record<string, unknown>>
+    readonly filterContext?: ToolFilterContext
     readonly externalSignal?: AbortSignal
     readonly waiter?: FollowupWaiter
   }): TurnHandle {
@@ -1956,6 +1976,7 @@ export class AgentService extends Service implements AgentServiceApi {
       readonly turnId: string
       readonly principal: PrincipalRef
       readonly metadata?: Readonly<Record<string, unknown>>
+      readonly filterContext?: ToolFilterContext
     },
     abortController: AbortController,
   ): {
@@ -1971,6 +1992,7 @@ export class AgentService extends Service implements AgentServiceApi {
       sessionId: params.session.id,
       principal: params.principal,
       metadata: params.metadata,
+      filterContext: params.filterContext,
       startedAt: this.now(),
       abortController,
       done,
@@ -1991,6 +2013,7 @@ export class AgentService extends Service implements AgentServiceApi {
       readonly modelId: string
       readonly systemSections?: readonly string[]
       readonly metadata?: Readonly<Record<string, unknown>>
+      readonly filterContext?: ToolFilterContext
     },
     signal: AbortSignal,
     activeEntry: ActiveTurnEntry,
@@ -2019,6 +2042,7 @@ export class AgentService extends Service implements AgentServiceApi {
       signal,
       systemSections: params.systemSections,
       metadata: params.metadata,
+      filterContext: params.filterContext,
       onPhaseChange: (phase) => {
         activeEntry.phase = phase
         activeEntry.stepCount = machine.executedSteps

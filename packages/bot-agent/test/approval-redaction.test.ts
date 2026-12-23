@@ -18,7 +18,7 @@ import {
   ShutdownReason,
 } from '@elysia-ai/kernel'
 import { type ChannelTarget, ChannelType, type Element, ElementType, h } from '@elysia-ai/protocol'
-import type { InboundSession } from '@elysia-ai/runtime'
+import { deriveFilterScene, type InboundSession } from '@elysia-ai/runtime'
 import { afterEach, describe, expect, it } from 'vitest'
 import {
   ApprovalNotifyMode,
@@ -124,6 +124,7 @@ function createQuotedReplySession(params: {
     },
     platform: params.target.platform,
     botId: params.target.botId,
+    scene: deriveFilterScene(params.target),
     channelId: params.target.channelId,
     guildId: params.target.guildId,
     threadId: params.target.threadId,

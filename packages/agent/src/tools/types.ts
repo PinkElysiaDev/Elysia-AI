@@ -305,6 +305,31 @@ export interface ToolBatchExecutionItem {
 }
 
 /**
+ * Structural runtime scope snapshot evaluated against `ctx.filters.matchesContext` when
+ * resolving active Agent tools for a turn. Mirrors `FilterEvalInput` without importing `@elysia-ai/runtime`.
+ */
+export interface ToolFilterContext {
+  readonly platform?: string | null
+  readonly botId?: string | null
+  readonly scene?: string | null
+  readonly guildId?: string | null
+  readonly channelId?: string | null
+  readonly threadId?: string | null
+  readonly userId?: string | null
+  readonly platformUid?: string | null
+  readonly isDirect?: boolean | null
+  readonly isSelf?: boolean | null
+  readonly isBot?: boolean | null
+  readonly isMentionedSelf?: boolean | null
+  readonly locale?: string | null
+  readonly text?: string | null
+  readonly principal?: {
+    readonly level?: number | null
+    readonly levelId?: string | null
+  } | null
+}
+
+/**
  * Filter options accepted by {@link ToolRegistryApi.listTools} and LLM projection helpers.
  */
 export interface ToolListFilter {
@@ -312,6 +337,8 @@ export interface ToolListFilter {
   readonly includeDeferred?: boolean
   /** Optional allowlist of deferred tool names activated for the current session. */
   readonly activatedToolNames?: ReadonlySet<string>
+  /** Optional session/turn scope snapshot evaluated against each tool owner's `ctx.filters`. */
+  readonly filterContext?: ToolFilterContext
 }
 
 /**

@@ -9,6 +9,7 @@ import {
   type ToolEntry,
   type ToolEntryMetadata,
   type ToolExecutionResult,
+  type ToolFilterContext,
   ToolRiskLevel,
 } from './types.ts'
 
@@ -416,11 +417,16 @@ export class ToolSearch {
    * Project all tools visible to the LLM for `sessionId` (eager tools + activated deferred tools).
    *
    * @param sessionId - Target Agent session identifier.
+   * @param filterContext - Optional turn scope context evaluated against tool owner filters.
    * @returns Frozen array of {@link LlmToolDefinition} objects with full JSON Schemas.
    */
-  getVisibleDefinitions(sessionId: string): readonly LlmToolDefinition[] {
+  getVisibleDefinitions(
+    sessionId: string,
+    filterContext?: ToolFilterContext,
+  ): readonly LlmToolDefinition[] {
     return this.registry.toLlmDefinitions({
       activatedToolNames: this.getActivatedTools(sessionId),
+      filterContext,
     })
   }
 
@@ -428,11 +434,16 @@ export class ToolSearch {
    * List metadata for all tools visible to `sessionId` (eager tools + activated deferred tools).
    *
    * @param sessionId - Target Agent session identifier.
+   * @param filterContext - Optional turn scope context evaluated against tool owner filters.
    * @returns Frozen array of {@link ToolEntryMetadata}.
    */
-  getVisibleTools(sessionId: string): readonly ToolEntryMetadata[] {
+  getVisibleTools(
+    sessionId: string,
+    filterContext?: ToolFilterContext,
+  ): readonly ToolEntryMetadata[] {
     return this.registry.list({
       activatedToolNames: this.getActivatedTools(sessionId),
+      filterContext,
     })
   }
 

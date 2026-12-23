@@ -221,6 +221,7 @@ export {
   type FilterExplainResponse,
   FilterField,
   type FilterNode,
+  FilterScene,
   type LlmQuickSetupInput,
   type LlmQuickSetupOutput,
   type McpAppBridgeMethod,

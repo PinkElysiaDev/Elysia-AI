@@ -5,6 +5,7 @@ import {
   type ToolEntry,
   type ToolEntryMetadata,
   ToolErrorCode,
+  type ToolFilterContext,
   type ToolListFilter,
   type ToolRegistryChangeEvent,
   type ToolRegistryChangeListener,
@@ -107,6 +108,11 @@ export interface ToolRegistryOptions {
    * `ownerCtx` is omitted so no caller can register reserved names without an explicit grant.
    */
   readonly shouldEnforceReservedNamespaces?: boolean
+  /**
+   * Optional scope predicate invoked when `ToolListFilter.filterContext` is supplied and a tool
+   * has a captured `ownerCtx`. Returns `false` to exclude the tool from the active turn.
+   */
+  readonly matchesFilterContext?: (ownerCtx: Context, filterContext: ToolFilterContext) => boolean
 }
 
 /**
@@ -142,6 +148,7 @@ interface RegisteredToolRecord {
   readonly entry: ToolEntry
   readonly metadata: ToolEntryMetadata
   readonly definition: LlmToolDefinition
+  readonly ownerCtx?: Context
 }
 
 const MIN_TOOL_TIMEOUT_MS = 1
@@ -264,11 +271,26 @@ export function projectZodInputSchema(schema: z.ZodType): Readonly<Record<string
   return Object.freeze(projected)
 }
 
-function isToolVisibleForFilter(entry: ToolEntry, filter?: ToolListFilter): boolean {
-  if (!entry.deferred || filter?.includeDeferred) {
-    return true
+function isToolVisibleForFilter(
+  record: RegisteredToolRecord,
+  filter: ToolListFilter | undefined,
+  matchesFilterContext:
+    | ((ownerCtx: Context, filterContext: ToolFilterContext) => boolean)
+    | undefined,
+): boolean {
+  const isDeferredAllowed =
+    !record.entry.deferred ||
+    Boolean(filter?.includeDeferred) ||
+    filter?.activatedToolNames?.has(record.entry.name) === true
+  if (!isDeferredAllowed) return false
+  if (
+    filter?.filterContext !== undefined &&
+    record.ownerCtx !== undefined &&
+    matchesFilterContext !== undefined
+  ) {
+    return matchesFilterContext(record.ownerCtx, filter.filterContext)
   }
-  return filter?.activatedToolNames?.has(entry.name) === true
+  return true
 }
 
 /**
@@ -279,6 +301,9 @@ export class ToolRegistry {
   private readonly records = new Map<string, RegisteredToolRecord>()
   private readonly changeListeners = new Set<ToolRegistryChangeListener>()
   private readonly shouldEnforceReservedNamespaces: boolean
+  private readonly matchesFilterContext:
+    | ((ownerCtx: Context, filterContext: ToolFilterContext) => boolean)
+    | undefined
 
   /**
    * Construct a {@link ToolRegistry}.
@@ -287,6 +312,7 @@ export class ToolRegistry {
    */
   constructor(options?: ToolRegistryOptions) {
     this.shouldEnforceReservedNamespaces = options?.shouldEnforceReservedNamespaces === true
+    this.matchesFilterContext = options?.matchesFilterContext
   }
 
   /** Total number of currently registered tools. */
@@ -334,6 +360,7 @@ export class ToolRegistry {
         description: erasedEntry.description,
         inputSchema: projectZodInputSchema(erasedEntry.inputSchema),
       }),
+      ownerCtx,
     }
 
     return this.createScopedDisposeHandle(entry.name, record, ownerCtx)
@@ -360,6 +387,16 @@ export class ToolRegistry {
   }
 
   /**
+   * Look up the captured Cordis caller {@link Context} for a registered tool.
+   *
+   * @param name - Exact registered tool name.
+   * @returns Captured owner context or `undefined` when unregistered or registered without context.
+   */
+  getOwnerContext(name: string): Context | undefined {
+    return this.records.get(name)?.ownerCtx
+  }
+
+  /**
    * Check whether a tool with the given exact name is currently registered.
    *
    * @param name - Exact tool name to test.
@@ -378,7 +415,7 @@ export class ToolRegistry {
   list(filter?: ToolListFilter): readonly ToolEntryMetadata[] {
     const visible: ToolEntryMetadata[] = []
     for (const record of this.records.values()) {
-      if (isToolVisibleForFilter(record.entry, filter)) {
+      if (isToolVisibleForFilter(record, filter, this.matchesFilterContext)) {
         visible.push(record.metadata)
       }
     }
@@ -394,7 +431,7 @@ export class ToolRegistry {
   toLlmDefinitions(filter?: ToolListFilter): readonly LlmToolDefinition[] {
     const definitions: LlmToolDefinition[] = []
     for (const record of this.records.values()) {
-      if (isToolVisibleForFilter(record.entry, filter)) {
+      if (isToolVisibleForFilter(record, filter, this.matchesFilterContext)) {
         definitions.push(record.definition)
       }
     }

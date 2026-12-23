@@ -48,6 +48,7 @@ import {
   type ToolCallRequest,
   ToolErrorCode,
   type ToolExecutionResult,
+  type ToolFilterContext,
 } from '../tools/types.ts'
 import type { DurableInbox } from './inbox.ts'
 import {
@@ -140,6 +141,8 @@ export interface TurnMachineOptions {
   readonly systemSections?: readonly string[]
   /** Optional opaque Turn metadata forwarded to events and hooks. */
   readonly metadata?: Readonly<Record<string, unknown>>
+  /** Optional cross-platform scope context used to filter tools via `ctx.filters`. */
+  readonly filterContext?: ToolFilterContext
   /** Optional callback invoked whenever the Turn transitions to a new {@link TurnPhase}. */
   readonly onPhaseChange?: (phase: TurnPhase) => void
   /** Optional injectable wall-clock returning UTC milliseconds. */
@@ -749,11 +752,17 @@ export class TurnMachine {
       this.options.toolSearch.hydrateFromEvents(this.options.sessionId, activeEvents)
       return {
         messages,
-        tools: this.options.toolSearch.getVisibleDefinitions(this.options.sessionId),
+        tools: this.options.toolSearch.getVisibleDefinitions(
+          this.options.sessionId,
+          this.options.filterContext,
+        ),
       }
     }
 
-    return { messages, tools: this.options.registry.toLlmDefinitions() }
+    return {
+      messages,
+      tools: this.options.registry.toLlmDefinitions({ filterContext: this.options.filterContext }),
+    }
   }
 
   private async appendPendingStepInputs(stepId: string): Promise<void> {
@@ -911,7 +920,10 @@ export class TurnMachine {
         stepCtx.sessionId,
       )
       this.options.toolSearch.hydrateFromEvents(stepCtx.sessionId, refreshedEvents)
-      stepCtx.tools = this.options.toolSearch.getVisibleDefinitions(stepCtx.sessionId)
+      stepCtx.tools = this.options.toolSearch.getVisibleDefinitions(
+        stepCtx.sessionId,
+        this.options.filterContext,
+      )
     }
   }
 

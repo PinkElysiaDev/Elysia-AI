@@ -23,6 +23,7 @@ import {
   type ControlPlaneMemoryCategory,
   type ControlPlaneMemoryNamespaceType,
   type ControlPlaneMemoryVisibility,
+  FilterScene,
   WebuiErrorCode,
 } from '../contracts/types.ts'
 import {
@@ -360,6 +361,7 @@ interface OptionalAgentServiceLike {
       readonly isAdmin: boolean
     }
     readonly modelId?: string
+    readonly filterContext?: Readonly<Record<string, unknown>>
     readonly signal?: AbortSignal
   }): Promise<{ readonly turnId: string; readonly sessionId: string; readonly queued: boolean }>
   getThread(
@@ -679,6 +681,13 @@ function registerAgentSubmitMessageRpc(deps: BuiltinRpcRegistrationDeps): Dispos
           isAdmin: true,
         },
         modelId: input.modelId,
+        filterContext: {
+          platform: WEBUI_PLATFORM_ID,
+          scene: FilterScene.WEBUI,
+          isDirect: true,
+          userId: resolvedUserId,
+          principal: { levelId: rpcCtx.principal.role },
+        },
         signal: rpcCtx.signal,
       })
       return {

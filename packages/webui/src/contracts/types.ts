@@ -438,10 +438,24 @@ export interface ControlPlaneAgentSessionSummary {
   readonly updatedAt: number
 }
 
+/** Canonical cross-platform conversation scene values aligned with `@elysia-ai/runtime`. */
+export const FilterScene = {
+  DIRECT: 'direct',
+  GROUP: 'group',
+  CHANNEL: 'channel',
+  THREAD: 'thread',
+  LIVE: 'live',
+  WEBUI: 'webui',
+} as const
+
+/** Union of all canonical {@link FilterScene} identifiers. */
+export type FilterScene = (typeof FilterScene)[keyof typeof FilterScene]
+
 /** Whitelisted Filter AST fields aligned 100% with `@elysia-ai/runtime` (`424-filter-engine.md`). */
 export const FilterField = {
   PLATFORM: 'platform',
   BOT_ID: 'botId',
+  SCENE: 'scene',
   GUILD_ID: 'guildId',
   CHANNEL_ID: 'channelId',
   THREAD_ID: 'threadId',
@@ -515,6 +529,7 @@ export type FilterNode = FilterAst
 export interface FilterEvalInput {
   readonly platform?: string | null
   readonly botId?: string | null
+  readonly scene?: string | null
   readonly guildId?: string | null
   readonly channelId?: string | null
   readonly threadId?: string | null

@@ -31,6 +31,7 @@ import {
   type MessageUpdatedEvent,
 } from '@elysia-ai/protocol'
 import {
+  deriveFilterScene,
   HANDLED,
   I18nServiceImpl,
   type InboundSession,
@@ -182,6 +183,7 @@ function createFakeInboundSession(params: {
     },
     platform: target.platform,
     botId: target.botId,
+    scene: deriveFilterScene(target),
     channelId: target.channelId,
     guildId: target.guildId,
     threadId: target.threadId,

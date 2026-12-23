@@ -104,6 +104,7 @@ const INLINE_MASKED_BEARER_PATTERN = /\bBearer\s+\*\*\*/i
 const FILTER_FIELD_TYPES: Readonly<Record<FilterField, 'string' | 'number' | 'boolean'>> = {
   platform: 'string',
   botId: 'string',
+  scene: 'string',
   guildId: 'string',
   channelId: 'string',
   threadId: 'string',
