@@ -280,15 +280,25 @@ function useToolbarVisibilityObserver(
   return isOutOfView
 }
 
-function useDismissOnEscapeAndOutsideClick(
-  isOpen: boolean,
-  containerRef: RefObject<HTMLElement | null>,
-  onDismiss: () => void,
-): void {
+function useDismissOnEscapeAndOutsideClick(params: {
+  readonly isOpen: boolean
+  readonly shouldDismissOnOutsideClick: boolean
+  readonly containerRef: RefObject<HTMLElement | null>
+  readonly onDismiss: () => void
+}): void {
+  const { isOpen, shouldDismissOnOutsideClick, containerRef, onDismiss } = params
   useEffect(() => {
     if (!isOpen) return
     const handleKeyDown = (event: KeyboardEvent): void => {
       if (event.key === KEY_ESCAPE) onDismiss()
+    }
+    window.addEventListener('keydown', handleKeyDown)
+    // Keep the outline popover pinned while the user clicks form fields or scrollbars;
+    // only outside clicks on the transient impact card dismiss automatically.
+    if (!shouldDismissOnOutsideClick) {
+      return () => {
+        window.removeEventListener('keydown', handleKeyDown)
+      }
     }
     const handlePointerDown = (event: MouseEvent): void => {
       const target = event.target
@@ -300,13 +310,12 @@ function useDismissOnEscapeAndOutsideClick(
         onDismiss()
       }
     }
-    window.addEventListener('keydown', handleKeyDown)
     document.addEventListener('mousedown', handlePointerDown)
     return () => {
       window.removeEventListener('keydown', handleKeyDown)
       document.removeEventListener('mousedown', handlePointerDown)
     }
-  }, [containerRef, isOpen, onDismiss])
+  }, [containerRef, isOpen, onDismiss, shouldDismissOnOutsideClick])
 }
 
 function DockTooltipButton(props: {
@@ -358,6 +367,7 @@ function PopoverHeader(props: {
       <span className="font-semibold text-[var(--studio-ink-primary)]">{props.title}</span>
       <button
         type="button"
+        data-testid="floating-dock-popover-close"
         aria-label={props.closeAriaLabel}
         onClick={props.onClose}
         className={POPOVER_CLOSE_BUTTON_CLASS}
@@ -463,6 +473,7 @@ function OutlinePopoverContent(props: {
               key={section.id}
               type="button"
               data-testid={`floating-outline-item-${section.id}`}
+              aria-current={isActive ? 'location' : undefined}
               onClick={() => props.onSelectSection(section)}
               className={joinClassNames(
                 OUTLINE_ITEM_BASE_CLASS,
@@ -587,7 +598,12 @@ export function StudioFloatingDock(props: StudioFloatingDockProps): JSX.Element 
     popoverMode !== null,
     isLocked,
   )
-  useDismissOnEscapeAndOutsideClick(popoverMode !== null, assemblyRef, closePopover)
+  useDismissOnEscapeAndOutsideClick({
+    isOpen: popoverMode !== null,
+    shouldDismissOnOutsideClick: popoverMode === 'impact',
+    containerRef: assemblyRef,
+    onDismiss: closePopover,
+  })
 
   if (isLocked) return null
 
@@ -618,7 +634,6 @@ export function StudioFloatingDock(props: StudioFloatingDockProps): JSX.Element 
 
   const handleSelectSection = (section: FloatingDockSectionItem): void => {
     onSelectSection?.(section)
-    closePopover()
   }
 
   const dockNode = (
