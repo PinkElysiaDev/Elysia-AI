@@ -38,6 +38,14 @@ const DEMO_STRICT_VALIDATION_MESSAGE = '正向 WebSocket 模式需要填写 ws:/
 const SPLASH_CENTER_TOLERANCE_PX = 24
 const COMPOSER_ALIGN_TOLERANCE_PX = 1.5
 const HEADER_LAYOUT_TOLERANCE_PX = 0.5
+const E2E_DESKTOP_VIEWPORT_WIDTH_PX = 1720
+const E2E_DESKTOP_VIEWPORT_HEIGHT_PX = 920
+const ADVANCED_PANEL_EXPAND_WAIT_MS = 260
+const FLOATING_DOCK_SCROLL_OFFSET_PX = 360
+const DOCK_POPOVER_GAP_TOLERANCE_PX = 2
+const MAIN_OUTSIDE_CLICK_OFFSET_PX = 24
+const MODAL_CENTER_X_TOLERANCE_PX = 24
+const MODAL_CENTER_Y_TOLERANCE_PX = 36
 const SIDEBAR_TOGGLE_TEST_ID = 'sidebar-toggle-btn'
 const SPLASH_START_CONNECT_TEST_ID = 'splash-start-connect'
 const QUICK_SETUP_BASE_URL_TEST_ID = 'quick-setup-base-url'
@@ -380,6 +388,43 @@ async function startLiveV3Server(shouldIncludeDemoScopePlugin: boolean): Promise
   }
 }
 
+async function assertFloatingDockPopoverBehavior(page: Page): Promise<void> {
+  await page.getByRole('button', { name: '显示高级配置' }).click()
+  await page.waitForTimeout(ADVANCED_PANEL_EXPAND_WAIT_MS)
+  await page.locator('main').evaluate((mainElement, scrollTopPx) => {
+    mainElement.scrollTop = scrollTopPx
+  }, FLOATING_DOCK_SCROLL_OFFSET_PX)
+
+  const outlineButton = page.getByTestId('floating-dock-outline')
+  await expect(page.getByTestId('floating-dock-save')).toBeVisible()
+  await expect(page.getByTestId('floating-dock-preview')).toBeVisible()
+  await expect(outlineButton).toBeVisible()
+  await outlineButton.click()
+
+  const dockPopover = page.getByTestId('floating-dock-popover')
+  await expect(dockPopover).toBeVisible()
+  const outlineButtonBox = await outlineButton.boundingBox()
+  const popoverBox = await dockPopover.boundingBox()
+  expect(outlineButtonBox).not.toBeNull()
+  expect(popoverBox).not.toBeNull()
+  if (outlineButtonBox && popoverBox) {
+    expect(popoverBox.x).toBeGreaterThanOrEqual(
+      outlineButtonBox.x + outlineButtonBox.width - DOCK_POPOVER_GAP_TOLERANCE_PX,
+    )
+    expect(popoverBox.x + popoverBox.width).toBeLessThanOrEqual(E2E_DESKTOP_VIEWPORT_WIDTH_PX)
+  }
+
+  // Persistent outline popover stays open across item/main clicks and closes on Escape.
+  await dockPopover.locator('[data-testid^="floating-outline-item-"]').first().click()
+  await expect(dockPopover).toBeVisible()
+  await page.locator('main').click({
+    position: { x: MAIN_OUTSIDE_CLICK_OFFSET_PX, y: MAIN_OUTSIDE_CLICK_OFFSET_PX },
+  })
+  await expect(dockPopover).toBeVisible()
+  await page.keyboard.press('Escape')
+  await expect(dockPopover).toHaveCount(0)
+}
+
 async function signIn(page: Page, baseUrl: string): Promise<void> {
   await page.goto(baseUrl, { waitUntil: 'domcontentloaded' })
   await page.getByLabel('引导令牌或 API Token').fill(E2E_ADMIN_TOKEN)
@@ -500,7 +545,9 @@ test.describe('WebUI 3.0 Agent-First Onboarding & Per-Plugin Workbench E2E', () 
     await page.getByTestId(`sidebar-plugin-${DEMO_SCOPE_PLUGIN}`).click()
     await expect(page).toHaveURL(buildPluginUrlPattern(DEMO_SCOPE_PLUGIN))
     await page.getByRole('tab', { name: '生效范围与过滤' }).click()
-    await page.getByTestId('plugin-scope-policy-mode-conditional').click()
+    await expect(page.getByTestId('plugin-scope-policy-mode')).toHaveCount(0)
+    await expect(page.locator('[data-explain-status]')).toHaveCount(0)
+    await page.getByRole('button', { name: '添加条件' }).click()
     await page.getByLabel('条件字段').selectOption('guildId')
     await page.getByLabel('操作符').selectOption('in')
     await page.getByLabel('批量粘贴或输入集合项').fill('10086, 20002')
@@ -632,7 +679,10 @@ test.describe('WebUI 3.0 Agent-First Onboarding & Per-Plugin Workbench E2E', () 
   test('E2E-11: renders hollow vs green-filled root plugin logos, zero-scrollbar tab strip, floating right-popover dock, centered unsaved diff jump dialog, and cross-platform scope UI', async ({
     page,
   }) => {
-    await page.setViewportSize({ width: 1720, height: 920 })
+    await page.setViewportSize({
+      width: E2E_DESKTOP_VIEWPORT_WIDTH_PX,
+      height: E2E_DESKTOP_VIEWPORT_HEIGHT_PX,
+    })
     server = await startLiveV3Server(true)
     await signIn(page, server.baseUrl)
 
@@ -671,36 +721,7 @@ test.describe('WebUI 3.0 Agent-First Onboarding & Per-Plugin Workbench E2E', () 
     expect(tabStripOverflow.overflowY).toBe('hidden')
     expect(tabStripOverflow.scrollHeight).toBeLessThanOrEqual(tabStripOverflow.clientHeight)
 
-    await page.getByRole('button', { name: '显示高级配置' }).click()
-    await page.waitForTimeout(260)
-    await page.locator('main').evaluate((mainEl) => {
-      mainEl.scrollTop = 360
-    })
-
-    const outlineBtn = page.getByTestId('floating-dock-outline')
-    await expect(page.getByTestId('floating-dock-save')).toBeVisible()
-    await expect(page.getByTestId('floating-dock-preview')).toBeVisible()
-    await expect(outlineBtn).toBeVisible()
-    await outlineBtn.click()
-
-    const dockPopover = page.getByTestId('floating-dock-popover')
-    await expect(dockPopover).toBeVisible()
-    const outlineBtnBox = await outlineBtn.boundingBox()
-    const popoverBox = await dockPopover.boundingBox()
-    expect(outlineBtnBox).not.toBeNull()
-    expect(popoverBox).not.toBeNull()
-    if (outlineBtnBox && popoverBox) {
-      expect(popoverBox.x).toBeGreaterThanOrEqual(outlineBtnBox.x + outlineBtnBox.width - 2)
-      expect(popoverBox.x + popoverBox.width).toBeLessThanOrEqual(1720)
-    }
-
-    // Persistent 分区目录: clicking an outline item or <main> keeps it open; Escape closes it.
-    await dockPopover.locator('[data-testid^="floating-outline-item-"]').first().click()
-    await expect(dockPopover).toBeVisible()
-    await page.locator('main').click({ position: { x: 24, y: 24 } })
-    await expect(dockPopover).toBeVisible()
-    await page.keyboard.press('Escape')
-    await expect(dockPopover).toHaveCount(0)
+    await assertFloatingDockPopoverBehavior(page)
 
     // Verify A -> B -> A semantic dirty auto-clear in the browser (no leave dialog).
     const localeInput = page.locator('[data-field-path="defaultLocale"] input')
@@ -725,8 +746,12 @@ test.describe('WebUI 3.0 Agent-First Onboarding & Per-Plugin Workbench E2E', () 
     if (modalBox) {
       const centerX = modalBox.x + modalBox.width / 2
       const centerY = modalBox.y + modalBox.height / 2
-      expect(Math.abs(centerX - 1720 / 2)).toBeLessThanOrEqual(24)
-      expect(Math.abs(centerY - 920 / 2)).toBeLessThanOrEqual(36)
+      expect(Math.abs(centerX - E2E_DESKTOP_VIEWPORT_WIDTH_PX / 2)).toBeLessThanOrEqual(
+        MODAL_CENTER_X_TOLERANCE_PX,
+      )
+      expect(Math.abs(centerY - E2E_DESKTOP_VIEWPORT_HEIGHT_PX / 2)).toBeLessThanOrEqual(
+        MODAL_CENTER_Y_TOLERANCE_PX,
+      )
     }
 
     await page.getByTestId('unsaved-change-item-defaultLocale').click()
@@ -739,7 +764,7 @@ test.describe('WebUI 3.0 Agent-First Onboarding & Per-Plugin Workbench E2E', () 
     await page.getByTestId('studio-confirm-accept').click()
 
     await expect(page).toHaveURL(buildPluginUrlPattern(PLUGIN_BOT_AGENT))
-    await expect(page.getByTestId('plugin-scope-policy-mode')).toBeVisible()
+    await expect(page.getByTestId('rule-empty-unrestricted-hint')).toBeVisible()
     await expect(page.getByTestId('filter-scope-venn')).toBeVisible()
   })
 })

@@ -23,6 +23,7 @@ const FIFTY_RULE_COUNT = 50
 const MIDDLE_RULE_INDEX = 24
 const MIDDLE_RULE_TYPED_SUFFIX = '-live-focus'
 const PERSISTED_GUILD_SCOPE_ID = 'onebot:guild_e2e_50'
+const GLOBAL_PLUGIN_WILDCARD = '*'
 const REDOS_MALICIOUS_PATTERN = '(a+)+$'
 const REDOS_ATTACK_INPUT = 'aaaaaaaaaaaaaaaaaaaaaaaaaaaa!'
 const MAX_REDOS_RESPONSE_MS = 1_000
@@ -30,6 +31,8 @@ const UNSAVED_DRAFT_DB_URL = 'file:./data/unsaved-browser-draft.db'
 const WS_SIMULATED_RESTART_CODE = 1012
 const WS_SIMULATED_RESTART_REASON = 'Simulated control-plane WS reset'
 const E2E_MOCK_MODEL_ID = 'e2e/mock-stream-model'
+const E2E_MODEL_CONTEXT_WINDOW = 32_000
+const E2E_MODEL_MAX_OUTPUT_TOKENS = 1_024
 const E2E_APPROVAL_TOOL_NAME = 'e2e.deploy_release'
 const STREAM_DELTA_PAUSE_MS = 120
 const SILENT_LOG_DESTINATION = {
@@ -55,7 +58,7 @@ interface ManagedWebuiServer {
 }
 
 function buildWorkerConfigJson(): string {
-  const doc = {
+  const configDocument = {
     schemaVersion: 1,
     runtime: {
       prefixes: ['/', '.'],
@@ -76,7 +79,7 @@ function buildWorkerConfigJson(): string {
     },
     entries: [],
   }
-  return `${JSON.stringify(doc, null, JSON_INDENT_SPACES)}\n`
+  return `${JSON.stringify(configDocument, null, JSON_INDENT_SPACES)}\n`
 }
 
 async function startLiveWebuiServer(): Promise<ManagedWebuiServer> {
@@ -140,17 +143,17 @@ async function seedFiftyFilterConditions(page: Page): Promise<string> {
         const select = element as unknown as {
           readonly options: ArrayLike<{ readonly value: string }>
         }
-        return Array.from(select.options).some((opt) => opt.value.length > 0)
+        return Array.from(select.options).some((option) => option.value.length > 0)
       }),
     )
     .toBe(true)
-  const selectedPluginId = await pluginSelect.evaluate((element) => {
+  const selectedPluginId = await pluginSelect.evaluate((element, wildcardValue) => {
     const select = element as unknown as {
       readonly options: ArrayLike<{ readonly value: string }>
     }
-    const nonEmpty = Array.from(select.options).filter((opt) => opt.value.length > 0)
-    return (nonEmpty.find((opt) => opt.value !== '*') ?? nonEmpty[0])?.value ?? ''
-  })
+    const nonEmpty = Array.from(select.options).filter((option) => option.value.length > 0)
+    return (nonEmpty.find((option) => option.value !== wildcardValue) ?? nonEmpty[0])?.value ?? ''
+  }, GLOBAL_PLUGIN_WILDCARD)
   await pluginSelect.selectOption(selectedPluginId)
   // Normalize the initial 2-row sample AST into 1 uniform scalar string `eq` row before adding 49 more.
   await page.getByLabel('删除条件').nth(1).click()
@@ -249,13 +252,15 @@ test.describe('WebUI Studio Playwright E2E (E2E-01 ~ E2E-03)', () => {
     await signInWorkbench(page, server.baseUrl)
     await page.getByRole('button', { name: '过滤器规则' }).click()
 
+    await page.getByTestId('filter-simulator-toggle-btn').click()
     await expect(page.getByTestId('dry-run-verdict')).toContainText('放行')
     expect(await page.locator('[data-explain-status="matched"]').count()).toBeGreaterThan(0)
 
-    await page.getByRole('button', { name: '跨平台私聊' }).click()
+    await page.getByLabel('模拟 scene').selectOption('direct')
     await expect(page.getByTestId('dry-run-verdict')).toContainText('拦截')
     expect(await page.locator('[data-explain-status="unmatched"]').count()).toBeGreaterThan(0)
 
+    await page.getByLabel('模拟 scene').selectOption('channel')
     await page.getByLabel('条件字段').first().selectOption('guildId')
     await page.getByLabel('操作符').first().selectOption('regex')
     await page.getByLabel('模拟 guildId').fill(REDOS_ATTACK_INPUT)
@@ -345,8 +350,8 @@ test.describe('WebUI Studio Playwright E2E (E2E-01 ~ E2E-03)', () => {
           providerId: 'e2e',
           displayName: 'E2E Stream Model',
           capabilities: {
-            contextWindow: 32_000,
-            maxOutputTokens: 1_024,
+            contextWindow: E2E_MODEL_CONTEXT_WINDOW,
+            maxOutputTokens: E2E_MODEL_MAX_OUTPUT_TOKENS,
             supportsVision: false,
             supportsTools: true,
             supportsThinking: true,

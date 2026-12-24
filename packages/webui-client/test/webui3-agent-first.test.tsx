@@ -397,11 +397,9 @@ function createMcpInspectorRpcStub(options: {
 
 function createPluginScopeRpcStub(recorder: {
   readonly updateCalls: BuiltinRpcContractMap['plugins/updateEntry']['input'][]
-  readonly saveRuleCalls: BuiltinRpcContractMap['filters/saveChannelRule']['input'][]
-  readonly deleteRuleCalls: BuiltinRpcContractMap['filters/deleteChannelRule']['input'][]
   readonly dryRunCalls: BuiltinRpcContractMap['filters/dryRunPlugin']['input'][]
 }): ControlPlaneRpcClient {
-  let currentRules: ControlPlaneChannelRule[] = [
+  const legacyRules: readonly ControlPlaneChannelRule[] = [
     {
       id: 'rule-1',
       scopeType: 'guild',
@@ -430,29 +428,7 @@ function createPluginScopeRpcStub(recorder: {
         } as BuiltinRpcContractMap[typeof rpcKey]['output']
       }
       if (rpcKey === 'filters/listChannelRules') {
-        return { items: currentRules } as BuiltinRpcContractMap[typeof rpcKey]['output']
-      }
-      if (rpcKey === 'filters/saveChannelRule') {
-        const request = input as BuiltinRpcContractMap['filters/saveChannelRule']['input']
-        recorder.saveRuleCalls.push(request)
-        const saved: ControlPlaneChannelRule = {
-          id: `rule-${String(currentRules.length + 1)}`,
-          scopeType: request.scopeType,
-          scopeId: request.scopeId,
-          pluginId: request.pluginId,
-          enabled: request.enabled,
-          filter: request.filter ?? null,
-          updatedBy: 'owner',
-          updatedAt: FIXED_TIMESTAMP_MS,
-        }
-        currentRules = [...currentRules.filter((rule) => rule.scopeId !== request.scopeId), saved]
-        return { rule: saved } as BuiltinRpcContractMap[typeof rpcKey]['output']
-      }
-      if (rpcKey === 'filters/deleteChannelRule') {
-        const request = input as BuiltinRpcContractMap['filters/deleteChannelRule']['input']
-        recorder.deleteRuleCalls.push(request)
-        currentRules = currentRules.filter((rule) => rule.scopeId !== request.scopeId)
-        return { isDeleted: true } as BuiltinRpcContractMap[typeof rpcKey]['output']
+        return { items: [...legacyRules] } as BuiltinRpcContractMap[typeof rpcKey]['output']
       }
       if (rpcKey === 'filters/dryRunPlugin') {
         const request = input as BuiltinRpcContractMap['filters/dryRunPlugin']['input']
@@ -1106,8 +1082,6 @@ describe('filter-preset-codec.ts & PluginScopeFilterPanel 3-layer scope editor',
 
   it('supports 2-state direct RuleBuilder authoring, A->B->A semantic dirty reset, legacy rules notice, Venn diagram, and dry-run', async () => {
     const updateCalls: BuiltinRpcContractMap['plugins/updateEntry']['input'][] = []
-    const saveRuleCalls: BuiltinRpcContractMap['filters/saveChannelRule']['input'][] = []
-    const deleteRuleCalls: BuiltinRpcContractMap['filters/deleteChannelRule']['input'][] = []
     const dryRunCalls: BuiltinRpcContractMap['filters/dryRunPlugin']['input'][] = []
 
     const entry: ControlPlanePluginEntryView = {
@@ -1124,8 +1098,6 @@ describe('filter-preset-codec.ts & PluginScopeFilterPanel 3-layer scope editor',
 
     const rpcClient = createPluginScopeRpcStub({
       updateCalls,
-      saveRuleCalls,
-      deleteRuleCalls,
       dryRunCalls,
     })
 
@@ -1137,28 +1109,28 @@ describe('filter-preset-codec.ts & PluginScopeFilterPanel 3-layer scope editor',
       />,
     )
 
-    // Initial unrestricted state displays summary, Venn diagram, and legacy DB rules banner.
-    expect(
-      screen.getByTestId('plugin-scope-policy-mode-unrestricted').getAttribute('aria-pressed'),
-    ).toBe('true')
+    // Initial unrestricted state (0 conditions) shows hint, summary, Venn diagram, legacy notice, and zero explain badges.
+    expect(screen.queryByTestId('plugin-scope-policy-mode')).toBeNull()
+    expect(screen.getByTestId('rule-empty-unrestricted-hint')).toBeTruthy()
+    expect(document.querySelectorAll('[data-explain-status]')).toHaveLength(0)
     expect(screen.getByTestId('rule-summary')).toBeTruthy()
     expect(screen.getByTestId('filter-scope-venn')).toBeTruthy()
     expect(await screen.findByTestId('plugin-scope-legacy-rules-notice')).toBeTruthy()
 
-    // A -> B -> A semantic dirty reset on policy mode toggle.
-    fireEvent.click(screen.getByTestId('plugin-scope-policy-mode-conditional'))
+    // A -> B -> A semantic dirty reset via adding and clearing conditions.
+    fireEvent.click(screen.getByRole('button', { name: '添加条件' }))
     await waitFor(() =>
       expect(Boolean(useStudioStore.getState().unsavedDrafts[LIVE_STUDIO_SCOPE_DRAFT_ID])).toBe(
         true,
       ),
     )
-    fireEvent.click(screen.getByTestId('plugin-scope-policy-mode-unrestricted'))
+    fireEvent.click(screen.getByTestId('rule-clear-all-btn'))
     await waitFor(() =>
       expect(useStudioStore.getState().unsavedDrafts[LIVE_STUDIO_SCOPE_DRAFT_ID]).toBeUndefined(),
     )
 
-    // Switch back to conditional mode and author `platform in ['onebot'] AND guildId in ['10086', '20001']`.
-    fireEvent.click(screen.getByTestId('plugin-scope-policy-mode-conditional'))
+    // Author `platform in ['onebot'] AND guildId in ['10086', '20001']` directly with no mode toggle.
+    fireEvent.click(screen.getByRole('button', { name: '添加条件' }))
     const fieldSelects = screen.getAllByLabelText('条件字段')
     fireEvent.change(fieldSelects[0] as HTMLSelectElement, { target: { value: 'platform' } })
     fireEvent.change(screen.getAllByLabelText('操作符')[0] as HTMLSelectElement, {
@@ -1197,15 +1169,17 @@ describe('filter-preset-codec.ts & PluginScopeFilterPanel 3-layer scope editor',
       },
     })
 
-    // Execute dry-run hit test while conditional AST is active.
-    fireEvent.click(screen.getByRole('button', { name: '运行测试' }))
+    // Open the default-OFF simulator and execute full-chain dry-run hit test.
+    fireEvent.click(screen.getByTestId('filter-simulator-toggle-btn'))
+    fireEvent.click(screen.getByRole('button', { name: '运行完整链路校验' }))
     const verdict = await screen.findByTestId('plugin-scope-dry-run-verdict')
     expect(verdict.textContent).toContain('拦截')
     expect(verdict.textContent).toContain('FILTER_GUILD_NOT_IN_ALLOWLIST')
     expect(dryRunCalls).toHaveLength(1)
 
-    // Switch back to unrestricted and save `filter: null`.
-    fireEvent.click(screen.getByTestId('plugin-scope-policy-mode-unrestricted'))
+    // Clear all conditions and save `filter: null`.
+    fireEvent.click(screen.getByTestId('rule-clear-all-btn'))
+    expect(screen.getByTestId('rule-empty-unrestricted-hint')).toBeTruthy()
     fireEvent.click(screen.getByTestId('plugin-scope-save-btn'))
     await waitFor(() => expect(updateCalls).toHaveLength(2))
     expect(updateCalls[1]).toMatchObject({

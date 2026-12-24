@@ -4,6 +4,7 @@ import type {
   FilterAst,
   FilterEvalInput,
   FilterExplainNode,
+  FilterField,
 } from '@elysia-ai/webui/contracts'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { AlertTriangle, ExternalLink, Play, Save } from 'lucide-react'
@@ -15,22 +16,21 @@ import {
 } from '../lib/display-labels.ts'
 import { explainFilterAstLocal } from '../lib/filter-explain-local.ts'
 import {
+  collectReferencedFilterFields,
+  collectReferencedPlatformValues,
   type FilterEditorGroupNode,
-  FilterScene,
-  hydrateEditorTree,
+  hydrateRootEditorTree,
   serializeEditorCanonicalSignature,
-  serializeEditorTreeToAst,
+  serializeRootEditorTreeToAst,
 } from '../lib/filter-model.ts'
-import {
-  coerceEntryFilterAst,
-  KNOWN_SCOPE_SCENES,
-  SCOPE_SCENE_LABELS,
-} from '../lib/filter-preset-codec.ts'
+import { coerceEntryFilterAst } from '../lib/filter-preset-codec.ts'
+import { useSimulatorDraftController } from '../lib/filter-simulator-adapters.ts'
 import { PLUGIN_PACKAGE_RUNTIME, TAB_FILTERS } from '../lib/plugin-workbench-tabs.ts'
 import { navigateStudioRoute, StudioRouteKind } from '../lib/router.ts'
 import { type ControlPlaneRpcClient, STUDIO_QUERY_KEYS } from '../lib/rpc-client.ts'
 import type { UnsavedDraftChangeItem } from '../lib/store.ts'
 import { scrollAndPulseElement, useUnsavedDraftRegistration } from '../lib/unsaved-draft-diff.ts'
+import { AdapterSimulatorFields, SimulatorSectionHeader } from './filter/AdapterSimulatorFields.tsx'
 import { FilterScopeVennDiagram } from './filter/FilterScopeVennDiagram.tsx'
 import { RuleExecutionSummary } from './filter/RuleExecutionSummary.tsx'
 import { RuleBuilder } from './RuleBuilder.tsx'
@@ -38,16 +38,9 @@ import {
   type FloatingDockSectionItem,
   LunarDiamondDot,
   StudioButton,
-  StudioCheckbox,
   StudioFloatingDock,
-  StudioInput,
-  StudioSegmentedControl,
-  StudioSelect,
   useStudioToast,
 } from './ui/index.ts'
-
-/** 2-state static filter strategy mode for a plugin entry. */
-type PluginFilterPolicyMode = 'unrestricted' | 'conditional'
 
 const SCOPE_SECTION_ID_POLICY = 'policy'
 const SCOPE_SECTION_ID_SIMULATOR = 'simulator'
@@ -56,113 +49,19 @@ const SCOPE_SECTION_TITLE = '生效范围与过滤'
 const SAVE_SCOPE_LABEL = '保存生效范围'
 const SCOPE_DRAFT_SOURCE_PREFIX = 'plugin-scope:'
 const SCOPE_DRAFT_LABEL_PREFIX = '生效范围 · '
-const DIRECT_SCENES: ReadonlySet<string> = new Set([FilterScene.DIRECT, FilterScene.WEBUI])
-
-const POLICY_MODE_OPTIONS: readonly {
-  readonly value: PluginFilterPolicyMode
-  readonly label: string
-}[] = [
-  { value: 'unrestricted', label: '全量放行（无限制）' },
-  { value: 'conditional', label: '按条件组合过滤' },
-]
+const RUN_FULL_CHAIN_TEST_LABEL = '运行完整链路校验'
+const SCOPE_SIMULATOR_DESCRIPTION =
+  '默认关闭；开启后将基于当前已装载适配器构造样本并实时标注规则命中路径'
 
 const SCOPE_OUTLINE_SECTIONS: readonly FloatingDockSectionItem[] = [
   { id: SCOPE_SECTION_ID_POLICY, title: '策略与条件组合' },
-  { id: SCOPE_SECTION_ID_SIMULATOR, title: '跨平台命中测试' },
+  { id: SCOPE_SECTION_ID_SIMULATOR, title: '模拟命中测试' },
   { id: SCOPE_SECTION_ID_VENN, title: '放行/拒绝维恩图' },
 ]
-
-const DEFAULT_DRY_RUN_FORM = {
-  platform: 'discord',
-  scene: 'channel',
-  guildId: '90001',
-  channelId: '90002',
-  userId: '',
-  isDirect: false,
-} as const
 
 const INCOMPLETE_RULE_ERROR = '过滤条件存在未填写完整的项，请补全后再保存。'
 const SAVE_SCOPE_ERROR_FALLBACK = '保存生效范围失败'
 const HIT_TEST_ERROR_FALLBACK = '规则命中测试失败'
-const SWITCH_UNRESTRICTED_SUMMARY = '切换为全量放行（无限制）'
-const SWITCH_CONDITIONAL_SUMMARY = '切换为按条件组合过滤'
-
-interface DryRunSampleDraft {
-  readonly platform: string
-  readonly scene: string
-  readonly guildId: string
-  readonly channelId: string
-  readonly userId: string
-  readonly isDirect: boolean
-}
-
-interface HitTestScenarioPreset extends DryRunSampleDraft {
-  readonly id: string
-  readonly label: string
-}
-
-const HIT_TEST_SCENARIO_PRESETS: readonly HitTestScenarioPreset[] = [
-  {
-    id: 'discord-channel',
-    label: 'Discord 子频道',
-    platform: 'discord',
-    scene: 'channel',
-    guildId: '90001',
-    channelId: '90002',
-    userId: 'u_discord',
-    isDirect: false,
-  },
-  {
-    id: 'telegram-group',
-    label: 'Telegram 群组',
-    platform: 'telegram',
-    scene: 'group',
-    guildId: '-100123456',
-    channelId: '-100123456',
-    userId: 'u_tg',
-    isDirect: false,
-  },
-  {
-    id: 'qq-onebot-group',
-    label: 'QQ / OneBot 群聊',
-    platform: 'onebot',
-    scene: 'group',
-    guildId: '10086',
-    channelId: '10086',
-    userId: 'u_qq',
-    isDirect: false,
-  },
-  {
-    id: 'direct-chat',
-    label: '私聊会话',
-    platform: 'telegram',
-    scene: 'direct',
-    guildId: '',
-    channelId: 'dm:42',
-    userId: 'u_dm',
-    isDirect: true,
-  },
-  {
-    id: 'bililive-room',
-    label: 'BiliLive 直播间',
-    platform: 'bililive',
-    scene: 'live',
-    guildId: '',
-    channelId: '21452505',
-    userId: 'u_viewer',
-    isDirect: false,
-  },
-  {
-    id: 'webui-chat',
-    label: 'WebUI 对话',
-    platform: 'webui',
-    scene: 'webui',
-    guildId: '',
-    channelId: 'webui:owner',
-    userId: 'u_owner',
-    isDirect: true,
-  },
-]
 
 /** Props accepted by {@link PluginScopeFilterPanel}. */
 export interface PluginScopeFilterPanelProps {
@@ -176,22 +75,6 @@ export interface PluginScopeFilterPanelProps {
   readonly isReadOnly?: boolean
   /** Callback invoked after `plugins/updateEntry` successfully saves the static filter. */
   readonly onFilterSaved?: () => void
-}
-
-function buildDryRunInput(draft: DryRunSampleDraft): FilterEvalInput {
-  const platform = draft.platform.trim()
-  const scene = draft.scene.trim()
-  const guildId = draft.guildId.trim()
-  const channelId = draft.channelId.trim()
-  const userId = draft.userId.trim()
-  return {
-    ...(platform.length > 0 ? { platform } : {}),
-    ...(scene.length > 0 ? { scene } : {}),
-    ...(guildId.length > 0 && !draft.isDirect ? { guildId } : {}),
-    ...(channelId.length > 0 ? { channelId } : {}),
-    ...(userId.length > 0 ? { userId } : {}),
-    isDirect: draft.isDirect,
-  }
 }
 
 function useLegacyChannelRulesCountQuery(
@@ -308,23 +191,30 @@ function HitTestVerdictBanner(props: {
   )
 }
 
-function InlineHitTestBar(props: {
+function InlineSimulatorBody(props: {
   readonly pluginId: string
   readonly currentAst: FilterAst | null
-  readonly sampleDraft: DryRunSampleDraft
-  readonly onChangeSampleDraft: (nextDraft: DryRunSampleDraft) => void
+  readonly referencedFields: ReadonlySet<FilterField>
+  readonly preferredPlatforms: readonly string[]
+  readonly onSampleInputChange: (nextInput: FilterEvalInput | null) => void
   readonly rpcClient?: ControlPlaneRpcClient
 }): JSX.Element {
-  const { sampleDraft, onChangeSampleDraft } = props
+  const { referencedFields, preferredPlatforms, onSampleInputChange, rpcClient } = props
+  const { draft, setDraft, evalInput, context } = useSimulatorDraftController({
+    rpcClient,
+    preferredPlatforms,
+    referencedFields,
+    onSampleInputChange,
+  })
   const [verdict, setVerdict] = useState<ControlPlanePluginDryRunResult | null>(null)
   const [testError, setTestError] = useState<string | null>(null)
 
   const hitTestMutation = useMutation({
     mutationFn: () =>
-      requireRpcClient(props.rpcClient).call('filters/dryRunPlugin', {
+      requireRpcClient(rpcClient).call('filters/dryRunPlugin', {
         pluginId: props.pluginId,
         staticAst: props.currentAst,
-        input: buildDryRunInput(sampleDraft),
+        input: evalInput,
       }),
     onSuccess: (dryRunResult) => {
       setTestError(null)
@@ -337,117 +227,25 @@ function InlineHitTestBar(props: {
   })
 
   return (
-    <div data-scope-section={SCOPE_SECTION_ID_SIMULATOR} className="space-y-2.5">
-      <div className="space-y-0.5">
-        <h3 className="studio-title text-xs">跨平台规则命中测试</h3>
-        <p className="text-[11px] text-[var(--studio-ink-muted)]">
-          选择预设场景或自定义字段，实时在下方维恩图中标出测试样本落点
-        </p>
-      </div>
-      <div className="flex flex-wrap gap-1.5">
-        {HIT_TEST_SCENARIO_PRESETS.map((preset) => (
-          <StudioButton
-            key={preset.id}
-            variant="ghost"
-            size="xs"
-            onClick={() =>
-              onChangeSampleDraft({
-                platform: preset.platform,
-                scene: preset.scene,
-                guildId: preset.guildId,
-                channelId: preset.channelId,
-                userId: preset.userId,
-                isDirect: preset.isDirect,
-              })
-            }
-            className="border border-[var(--studio-hairline)]"
-          >
-            {preset.label}
-          </StudioButton>
-        ))}
-      </div>
-      <div className="flex flex-wrap items-center gap-2 text-xs">
-        <StudioInput
-          type="text"
-          size="sm"
-          isMono
-          aria-label="模拟平台"
-          value={sampleDraft.platform}
-          onChange={(event) =>
-            onChangeSampleDraft({ ...sampleDraft, platform: event.target.value })
-          }
-          placeholder="平台，如 discord"
-          className="w-28"
-        />
-        <StudioSelect
-          aria-label="模拟会话场景"
-          size="sm"
-          value={sampleDraft.scene}
-          onChange={(event) => {
-            const nextScene = event.target.value
-            const isNextDirect = DIRECT_SCENES.has(nextScene)
-              ? true
-              : nextScene.length > 0
-                ? false
-                : sampleDraft.isDirect
-            onChangeSampleDraft({ ...sampleDraft, scene: nextScene, isDirect: isNextDirect })
-          }}
-          wrapperClassName="w-auto min-w-[126px]"
-        >
-          <option value="">自动推导场景</option>
-          {KNOWN_SCOPE_SCENES.map((item) => (
-            <option key={item} value={item}>
-              {SCOPE_SCENE_LABELS[item] ?? item} ({item})
-            </option>
-          ))}
-        </StudioSelect>
-        <StudioInput
-          type="text"
-          size="sm"
-          isMono
-          aria-label="模拟空间/群组 ID"
-          disabled={sampleDraft.isDirect}
-          value={sampleDraft.guildId}
-          onChange={(event) => onChangeSampleDraft({ ...sampleDraft, guildId: event.target.value })}
-          placeholder="空间/群组 ID"
-          className="w-32"
-        />
-        <StudioInput
-          type="text"
-          size="sm"
-          isMono
-          aria-label="模拟频道/房间 ID"
-          value={sampleDraft.channelId}
-          onChange={(event) =>
-            onChangeSampleDraft({ ...sampleDraft, channelId: event.target.value })
-          }
-          placeholder="频道/房间 ID"
-          className="w-32"
-        />
-        <StudioInput
-          type="text"
-          size="sm"
-          isMono
-          aria-label="模拟用户 ID"
-          value={sampleDraft.userId}
-          onChange={(event) => onChangeSampleDraft({ ...sampleDraft, userId: event.target.value })}
-          placeholder="用户 ID"
-          className="w-28"
-        />
-        <StudioCheckbox
-          isChecked={sampleDraft.isDirect}
-          onCheckedChange={(isDirect) => onChangeSampleDraft({ ...sampleDraft, isDirect })}
-          label="模拟私聊"
-        />
+    <div className="space-y-3 pt-2 studio-hairline-t">
+      <AdapterSimulatorFields
+        draft={draft}
+        onChangeDraft={setDraft}
+        profiles={context.platforms}
+        bots={context.bots}
+        recentChannels={context.recentChannels}
+        referencedFields={referencedFields}
+      />
+      <div className="flex flex-wrap items-center gap-2">
         <StudioButton
           variant="secondary"
           size="sm"
           icon={Play}
           isLoading={hitTestMutation.isPending}
-          disabled={!props.rpcClient}
+          disabled={!rpcClient}
           onClick={() => hitTestMutation.mutate()}
         >
-          运行测试
+          {RUN_FULL_CHAIN_TEST_LABEL}
         </StudioButton>
       </div>
       {testError && (
@@ -460,41 +258,71 @@ function InlineHitTestBar(props: {
   )
 }
 
+function ScopeSimulatorAndVennCard(props: {
+  readonly pluginId: string
+  readonly editorTree: FilterEditorGroupNode
+  readonly currentAst: FilterAst | null
+  readonly referencedFields: ReadonlySet<FilterField>
+  readonly preferredPlatforms: readonly string[]
+  readonly isSimulatorOpen: boolean
+  readonly activeSampleInput: FilterEvalInput | null
+  readonly onToggleSimulator: () => void
+  readonly onSampleInputChange: (nextInput: FilterEvalInput | null) => void
+  readonly rpcClient?: ControlPlaneRpcClient
+}): JSX.Element {
+  return (
+    <section className="studio-crystal p-4 space-y-4">
+      <SimulatorSectionHeader
+        headingLevel="h3"
+        scopeSectionId={SCOPE_SECTION_ID_SIMULATOR}
+        description={SCOPE_SIMULATOR_DESCRIPTION}
+        isOpen={props.isSimulatorOpen}
+        onToggle={props.onToggleSimulator}
+      />
+
+      {props.isSimulatorOpen && (
+        <InlineSimulatorBody
+          pluginId={props.pluginId}
+          currentAst={props.currentAst}
+          referencedFields={props.referencedFields}
+          preferredPlatforms={props.preferredPlatforms}
+          onSampleInputChange={props.onSampleInputChange}
+          rpcClient={props.rpcClient}
+        />
+      )}
+
+      <div data-scope-section={SCOPE_SECTION_ID_VENN} className="pt-4 studio-hairline-t">
+        <FilterScopeVennDiagram
+          tree={props.editorTree}
+          isUnrestricted={props.editorTree.children.length === 0}
+          sampleInput={props.isSimulatorOpen ? props.activeSampleInput : null}
+        />
+      </div>
+    </section>
+  )
+}
+
 function computeScopeDraftChanges(params: {
-  readonly initialMode: PluginFilterPolicyMode
-  readonly currentMode: PluginFilterPolicyMode
   readonly initialTreeSignature: string
   readonly currentTreeSignature: string
   readonly onLocatePolicy: () => void
 }): readonly UnsavedDraftChangeItem[] {
-  const { initialMode, currentMode, initialTreeSignature, currentTreeSignature, onLocatePolicy } =
-    params
-  const items: UnsavedDraftChangeItem[] = []
-  if (currentMode !== initialMode) {
-    items.push({
-      id: 'scope-policy-mode',
-      label: '过滤策略模式',
-      sectionTitle: SCOPE_SECTION_TITLE,
-      summary:
-        currentMode === 'unrestricted' ? SWITCH_UNRESTRICTED_SUMMARY : SWITCH_CONDITIONAL_SUMMARY,
-      onLocate: onLocatePolicy,
-    })
-  } else if (currentMode === 'conditional' && currentTreeSignature !== initialTreeSignature) {
-    items.push({
+  if (params.currentTreeSignature === params.initialTreeSignature) return []
+  return [
+    {
       id: 'scope-editor-tree',
       label: '条件组合表达式',
       sectionTitle: SCOPE_SECTION_TITLE,
       summary: '过滤条件已变更',
-      onLocate: onLocatePolicy,
-    })
-  }
-  return items
+      onLocate: params.onLocatePolicy,
+    },
+  ]
 }
 
 /**
- * First-class per-plugin scope & filter configuration panel built around a 2-state policy
- * switch (`全量放行（无限制）` vs `按条件组合过滤`), direct `<RuleBuilder />`, structured
- * execution summary, live cross-platform hit-test simulator, and interactive Venn diagram.
+ * First-class per-plugin scope & filter configuration panel using zero-toggle authoring
+ * (`0` conditions = unrestricted `filter: null`), direct `<RuleBuilder />`, structured execution
+ * summary, default-OFF dynamic adapter simulator, and interactive Venn diagram.
  *
  * @param props - Target plugin entry, config revision, optional RPC client, and callbacks.
  * @returns Scope & filter authoring and visualization panel.
@@ -503,34 +331,35 @@ export function PluginScopeFilterPanel(props: PluginScopeFilterPanelProps): JSX.
   const { entry, expectedRev, rpcClient, isReadOnly = false, onFilterSaved } = props
 
   const initialAst = useMemo(() => coerceEntryFilterAst(entry.filter), [entry.filter])
-  const initialMode: PluginFilterPolicyMode = initialAst === null ? 'unrestricted' : 'conditional'
-  const initialTree = useMemo(() => hydrateEditorTree(initialAst), [initialAst])
+  const initialTree = useMemo(() => hydrateRootEditorTree(initialAst), [initialAst])
   const initialTreeSignature = useMemo(
     () => serializeEditorCanonicalSignature(initialTree),
     [initialTree],
   )
 
-  const [policyMode, setPolicyMode] = useState<PluginFilterPolicyMode>(initialMode)
   const [editorTree, setEditorTree] = useState<FilterEditorGroupNode>(initialTree)
   const [scopeError, setScopeError] = useState<string | null>(null)
-  const [sampleDraft, setSampleDraft] = useState<DryRunSampleDraft>(DEFAULT_DRY_RUN_FORM)
+  const [isSimulatorOpen, setIsSimulatorOpen] = useState(false)
+  const [activeSampleInput, setActiveSampleInput] = useState<FilterEvalInput | null>(null)
   const toolbarRef = useRef<HTMLDivElement | null>(null)
 
   const currentTreeSignature = useMemo(
     () => serializeEditorCanonicalSignature(editorTree),
     [editorTree],
   )
-  const currentAst = useMemo(() => {
-    if (policyMode === 'unrestricted') return null
-    const serialized = serializeEditorTreeToAst(editorTree)
-    return serialized.isValid ? serialized.ast : null
-  }, [editorTree, policyMode])
+  const serializedRoot = useMemo(() => serializeRootEditorTreeToAst(editorTree), [editorTree])
+  const currentAst = serializedRoot.ast
+  const isSaveDisabled = isReadOnly || !rpcClient
+  const referencedFields = useMemo(() => collectReferencedFilterFields(editorTree), [editorTree])
+  const preferredPlatforms = useMemo(
+    () => collectReferencedPlatformValues(editorTree),
+    [editorTree],
+  )
 
-  const sampleInput = useMemo(() => buildDryRunInput(sampleDraft), [sampleDraft])
   const localExplainTree = useMemo<FilterExplainNode | null>(() => {
-    if (policyMode === 'unrestricted' || currentAst === null) return null
-    return explainFilterAstLocal(currentAst, sampleInput)
-  }, [currentAst, policyMode, sampleInput])
+    if (!isSimulatorOpen || activeSampleInput === null || currentAst === null) return null
+    return explainFilterAstLocal(currentAst, activeSampleInput)
+  }, [activeSampleInput, currentAst, isSimulatorOpen])
 
   const locatePolicySection = useCallback((): void => {
     scrollAndPulseElement(`[data-scope-section="${SCOPE_SECTION_ID_POLICY}"]`, {
@@ -541,13 +370,11 @@ export function PluginScopeFilterPanel(props: PluginScopeFilterPanelProps): JSX.
   const scopeChanges = useMemo(
     () =>
       computeScopeDraftChanges({
-        initialMode,
-        currentMode: policyMode,
         initialTreeSignature,
         currentTreeSignature,
         onLocatePolicy: locatePolicySection,
       }),
-    [initialMode, initialTreeSignature, currentTreeSignature, locatePolicySection, policyMode],
+    [initialTreeSignature, currentTreeSignature, locatePolicySection],
   )
   const isDirty = scopeChanges.length > 0
 
@@ -568,12 +395,19 @@ export function PluginScopeFilterPanel(props: PluginScopeFilterPanelProps): JSX.
   })
 
   const handleSaveScope = (): void => {
-    if (policyMode === 'conditional' && currentAst === null) {
+    if (!serializedRoot.isValid) {
       setScopeError(INCOMPLETE_RULE_ERROR)
       return
     }
     setScopeError(null)
-    saveScopeMutation.mutate(policyMode === 'unrestricted' ? null : currentAst)
+    saveScopeMutation.mutate(serializedRoot.ast)
+  }
+
+  const handleToggleSimulator = (): void => {
+    setIsSimulatorOpen((prevOpen) => {
+      if (prevOpen) setActiveSampleInput(null)
+      return !prevOpen
+    })
   }
 
   return (
@@ -584,88 +418,67 @@ export function PluginScopeFilterPanel(props: PluginScopeFilterPanelProps): JSX.
       >
         <div ref={toolbarRef} className="flex flex-wrap items-center justify-between gap-3">
           <div className="min-w-0">
-            <h3 className="studio-title text-sm">生效范围与过滤</h3>
+            <h3 className="studio-title text-sm">{SCOPE_SECTION_TITLE}</h3>
           </div>
-          <div className="flex flex-wrap items-center gap-2 shrink-0">
-            <StudioSegmentedControl
+          {!isReadOnly && (
+            <StudioButton
+              variant="primary"
               size="sm"
-              layoutGroupId={`plugin-scope-policy-${entry.id}`}
-              ariaLabel="过滤策略模式"
-              testId="plugin-scope-policy-mode"
-              options={POLICY_MODE_OPTIONS}
-              value={policyMode}
-              onChange={(nextMode) => {
-                if (isReadOnly) return
-                setPolicyMode(nextMode)
-                setScopeError(null)
-              }}
-            />
-            {!isReadOnly && (
-              <StudioButton
-                variant="primary"
-                size="sm"
-                icon={Save}
-                data-testid="plugin-scope-save-btn"
-                isLoading={saveScopeMutation.isPending}
-                disabled={!rpcClient}
-                onClick={handleSaveScope}
-              >
-                {SAVE_SCOPE_LABEL}
-              </StudioButton>
-            )}
-          </div>
+              icon={Save}
+              data-testid="plugin-scope-save-btn"
+              isLoading={saveScopeMutation.isPending}
+              disabled={!rpcClient}
+              onClick={handleSaveScope}
+            >
+              {SAVE_SCOPE_LABEL}
+            </StudioButton>
+          )}
         </div>
 
         <LegacyRulesNoticeBanner count={legacyDbRuleCount} />
 
         <RuleExecutionSummary
-          mode={policyMode}
           tree={editorTree}
           isDirty={isDirty}
           legacyOverrideCount={legacyDbRuleCount}
         />
 
-        {policyMode === 'conditional' && (
-          <RuleBuilder
-            tree={editorTree}
-            isDirty={isDirty}
-            isSummaryHidden
-            explainTree={localExplainTree}
-            isReadOnly={isReadOnly}
-            onChange={(nextTree) => {
-              setEditorTree(nextTree)
-              if (scopeError) setScopeError(null)
-            }}
-          />
-        )}
+        <RuleBuilder
+          tree={editorTree}
+          canAllowEmptyRoot
+          isDirty={isDirty}
+          isSummaryHidden
+          explainTree={localExplainTree}
+          isReadOnly={isReadOnly}
+          onChange={(nextTree) => {
+            setEditorTree(nextTree)
+            if (scopeError) setScopeError(null)
+          }}
+        />
 
         <ScopeErrorAlert message={scopeError} />
       </section>
 
-      <section className="studio-crystal p-4 space-y-5">
-        <InlineHitTestBar
-          pluginId={entry.id}
-          currentAst={currentAst}
-          sampleDraft={sampleDraft}
-          onChangeSampleDraft={setSampleDraft}
-          rpcClient={rpcClient}
-        />
-        <div data-scope-section={SCOPE_SECTION_ID_VENN} className="pt-4 studio-hairline-t">
-          <FilterScopeVennDiagram
-            tree={editorTree}
-            isUnrestricted={policyMode === 'unrestricted'}
-            sampleInput={sampleInput}
-          />
-        </div>
-      </section>
+      <ScopeSimulatorAndVennCard
+        pluginId={entry.id}
+        editorTree={editorTree}
+        currentAst={currentAst}
+        referencedFields={referencedFields}
+        preferredPlatforms={preferredPlatforms}
+        isSimulatorOpen={isSimulatorOpen}
+        activeSampleInput={activeSampleInput}
+        onToggleSimulator={handleToggleSimulator}
+        onSampleInputChange={setActiveSampleInput}
+        rpcClient={rpcClient}
+      />
 
       <StudioFloatingDock
         toolbarAnchorRef={toolbarRef}
         isDirty={isDirty}
         isSaving={saveScopeMutation.isPending}
-        isSaveDisabled={isReadOnly || !rpcClient}
+        isSaveDisabled={isSaveDisabled}
         saveLabel={SAVE_SCOPE_LABEL}
-        onSave={isReadOnly || !rpcClient ? undefined : handleSaveScope}
+        onSave={isSaveDisabled ? undefined : handleSaveScope}
         sections={SCOPE_OUTLINE_SECTIONS}
         onSelectSection={(section) =>
           scrollAndPulseElement(`[data-scope-section="${section.id}"]`, { shouldFocus: false })

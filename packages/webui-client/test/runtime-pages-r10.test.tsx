@@ -125,7 +125,7 @@ describe('Track E2 Runtime Pages & Scope/Filter/MCP/SchemaForm Upgrades', () => 
       </>,
     )
 
-    fireEvent.click(screen.getByTestId('plugin-scope-policy-mode-conditional'))
+    fireEvent.click(screen.getByRole('button', { name: '添加条件' }))
     fireEvent.change(screen.getByLabelText('条件字段'), { target: { value: 'guildId' } })
     fireEvent.change(screen.getByLabelText('操作符'), { target: { value: 'in' } })
     const bulkInput = screen.getByLabelText('批量粘贴或输入集合项')
@@ -184,7 +184,7 @@ describe('Track E2 Runtime Pages & Scope/Filter/MCP/SchemaForm Upgrades', () => 
 
     const pluginSelect = (await screen.findByLabelText('插件条目 ID')) as HTMLSelectElement
     await waitFor(() => {
-      const optionTexts = Array.from(pluginSelect.options).map((opt) => opt.textContent)
+      const optionTexts = Array.from(pluginSelect.options).map((option) => option.textContent)
       expect(optionTexts.some((text) => text?.includes('点歌台 · plugin-jukebox'))).toBe(true)
     })
 
@@ -347,7 +347,7 @@ describe('Track E2 Runtime Pages & Scope/Filter/MCP/SchemaForm Upgrades', () => 
       '频道 group_10086 主 Bot ID',
     )) as HTMLSelectElement
     expect(botSelect.tagName).toBe('SELECT')
-    expect(Array.from(botSelect.options).some((opt) => opt.value === 'bot_alpha')).toBe(true)
+    expect(Array.from(botSelect.options).some((option) => option.value === 'bot_alpha')).toBe(true)
 
     fireEvent.change(screen.getByLabelText('频道 group_10086 路由模式'), {
       target: { value: 'primary-bot' },
@@ -357,7 +357,7 @@ describe('Track E2 Runtime Pages & Scope/Filter/MCP/SchemaForm Upgrades', () => 
 
     expect(screen.queryByTestId('studio-confirm-dialog')).toBeNull()
     await waitFor(() => expect(updatedPayloads).toHaveLength(1))
-    expect(useStudioStore.getState().toasts.some((t) => t.tone === 'success')).toBe(true)
+    expect(useStudioStore.getState().toasts.some((toast) => toast.tone === 'success')).toBe(true)
   })
 
   it('MemoryPage displays Chinese page number, disables next when <20 items, hides raw IDs, and uses StudioModal', async () => {
@@ -565,9 +565,9 @@ describe('Track E2 Runtime Pages & Scope/Filter/MCP/SchemaForm Upgrades', () => 
     expect(document.body.textContent).not.toContain('expectedRev')
 
     const secretSelect = screen.getByLabelText('密钥名称') as HTMLSelectElement
-    expect(Array.from(secretSelect.options).some((opt) => opt.value === 'openai_api_key')).toBe(
-      true,
-    )
+    expect(
+      Array.from(secretSelect.options).some((option) => option.value === 'openai_api_key'),
+    ).toBe(true)
 
     const diffButton = screen.getByRole('button', { name: /修改端口/ })
     fireEvent.click(diffButton)
@@ -762,8 +762,8 @@ describe('Track E2 Runtime Pages & Scope/Filter/MCP/SchemaForm Upgrades', () => 
       <SchemaForm
         projectedSchema={projectedSchema}
         value={draft}
-        onChange={(next) => {
-          draft = next
+        onChange={(nextDraft) => {
+          draft = nextDraft
         }}
         rpcClient={rpcClient}
       />,
@@ -812,7 +812,7 @@ describe('Track E2 Runtime Pages & Scope/Filter/MCP/SchemaForm Upgrades', () => 
     fireEvent.change(screen.getByPlaceholderText('sk-...'), { target: { value: 'sk-123' } })
     fireEvent.click(screen.getByText('存入密钥库并绑定'))
     await waitFor(() =>
-      expect(useStudioStore.getState().toasts.some((t) => t.tone === 'error')).toBe(true),
+      expect(useStudioStore.getState().toasts.some((toast) => toast.tone === 'error')).toBe(true),
     )
 
     // DynamicComboboxField keyboard nav + clean refresh tooltip

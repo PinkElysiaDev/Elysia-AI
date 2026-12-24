@@ -38,6 +38,7 @@ import {
 const MAX_REDOS_REJECTION_MS = 5
 const EVIL_REPEAT_COUNT = 35
 const OVER_LIMIT_PATTERN_LENGTH = 257
+const EXPECTED_BLOCKED_REDOS_PATTERN_COUNT = 33
 const HTTP_STATUS_BAD_REQUEST = 400
 const HTTP_STATUS_SERVICE_UNAVAILABLE = 503
 
@@ -150,15 +151,15 @@ describe('FiltersPage persisted channel_rules CRUD (W2-H1)', () => {
       if (rpcKey === 'filters/deleteChannelRule') {
         const payload = input as BuiltinRpcContractMap['filters/deleteChannelRule']['input']
         deletedCalls.push(payload)
-        const idx = storedRules.findIndex(
+        const targetIndex = storedRules.findIndex(
           (item) =>
             item.scopeType === payload.scopeType &&
             item.scopeId === payload.scopeId &&
             item.pluginId === payload.pluginId,
         )
-        if (idx >= 0) storedRules.splice(idx, 1)
+        if (targetIndex >= 0) storedRules.splice(targetIndex, 1)
         return {
-          isDeleted: idx >= 0,
+          isDeleted: targetIndex >= 0,
           scopeType: payload.scopeType,
           scopeId: payload.scopeId,
           pluginId: payload.pluginId,
@@ -185,6 +186,10 @@ describe('FiltersPage persisted channel_rules CRUD (W2-H1)', () => {
     )
 
     expect(await screen.findByText('plugin-jukebox')).toBeTruthy()
+    expect(document.querySelectorAll('[data-explain-status]')).toHaveLength(0)
+    expect(explainSignals).toHaveLength(0)
+
+    fireEvent.click(screen.getByTestId('filter-simulator-toggle-btn'))
     await waitFor(() => expect(explainSignals.length).toBeGreaterThan(0))
     expect(explainSignals[0]).toBeInstanceOf(AbortSignal)
 
@@ -292,7 +297,7 @@ describe('FiltersPage persisted channel_rules CRUD (W2-H1)', () => {
 
     fireEvent.click(await screen.findByText('plugin-jukebox'))
 
-    // Edit value A -> B -> A (and toggle mode conditional -> unrestricted -> conditional -> new _uid).
+    // Edit value A -> B -> A and verify semantic dirty state resets cleanly.
     const valueInput = screen.getByLabelText('条件值')
     fireEvent.change(valueInput, { target: { value: 'discord' } })
     fireEvent.change(valueInput, { target: { value: 'onebot' } })
@@ -357,9 +362,9 @@ describe('W2-N1 local regex safety guard calibration & 33-case ReDoS suite', () 
       '(a)\\1+',
       'a{1,1001}',
       '(((((((((((((((((a)))))))))))))))))',
-      'a'.repeat(257),
+      'a'.repeat(OVER_LIMIT_PATTERN_LENGTH),
     ]
-    expect(blockedPatterns).toHaveLength(33)
+    expect(blockedPatterns).toHaveLength(EXPECTED_BLOCKED_REDOS_PATTERN_COUNT)
     for (const pattern of blockedPatterns) {
       const verdict = filterExplainLocal.validateLocalRegexSafety(pattern)
       expect(verdict.isSafe, `expected ReDoS/unsafe pattern blocked: ${pattern}`).toBe(false)
@@ -488,7 +493,7 @@ describe('DryRunPanel & filter-explain-local ReDoS defense and race control (W2-
     expect(capturedSignals[0]?.aborted).toBe(false)
 
     // Trigger second rapid DryRun before first finishes
-    fireEvent.click(screen.getByText('跨平台私聊'))
+    fireEvent.change(screen.getByLabelText('模拟 guildId'), { target: { value: '20002' } })
     await waitFor(() => expect(resolvers).toHaveLength(2))
     expect(capturedSignals[0]?.aborted).toBe(true)
     expect(capturedSignals[1]?.aborted).toBe(false)

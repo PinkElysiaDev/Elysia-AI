@@ -7,12 +7,12 @@ import type {
   FilterNode,
 } from '@elysia-ai/webui/contracts'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { AlertTriangle, Plus, RefreshCw, Save, Trash2 } from 'lucide-react'
+import { AlertTriangle, Plus, RefreshCw, Trash2 } from 'lucide-react'
 import { type JSX, useCallback, useId, useMemo, useState } from 'react'
 import { ConfirmDialog } from '../components/ConfirmDialog.tsx'
 import { DryRunPanel } from '../components/DryRunPanel.tsx'
+import { SimulatorSectionHeader } from '../components/filter/AdapterSimulatorFields.tsx'
 import { FilterScopeVennDiagram } from '../components/filter/FilterScopeVennDiagram.tsx'
-import { RuleExecutionSummary } from '../components/filter/RuleExecutionSummary.tsx'
 import { RuleBuilder } from '../components/RuleBuilder.tsx'
 import {
   LunarDiamondDot,
@@ -20,7 +20,6 @@ import {
   StudioButton,
   StudioCheckbox,
   StudioSectionCard,
-  StudioSegmentedControl,
   StudioSelect,
   useStudioToast,
 } from '../components/ui/index.ts'
@@ -31,10 +30,13 @@ import {
   STUDIO_TONE_CLASSES,
 } from '../lib/display-labels.ts'
 import {
+  collectReferencedFilterFields,
+  collectReferencedPlatformValues,
   type FilterEditorGroupNode,
-  hydrateEditorTree,
+  type FilterField,
+  hydrateRootEditorTree,
   serializeEditorCanonicalSignature,
-  serializeEditorTreeToAst,
+  serializeRootEditorTreeToAst,
 } from '../lib/filter-model.ts'
 import {
   type ControlPlaneRpcClient,
@@ -48,21 +50,29 @@ import { scrollAndPulseElement, useUnsavedDraftRegistration } from '../lib/unsav
 const CHANNEL_RULES_QUERY_KEY = ['webui', 'filters', 'channelRules'] as const
 const GLOBAL_SCOPE_ID = '*'
 const DEFAULT_PLUGIN_ID = 'default'
+const GLOBAL_PLUGINS_OPTION_LABEL = '全局所有插件 (*)'
 const FILTERS_DRAFT_SOURCE_ID = 'filters-rule-editor'
 const FILTERS_DRAFT_LABEL = '过滤器规则'
 const FILTER_BUILDER_SECTION_TITLE = '规则构建器'
 const FILTER_AST_MODIFIED_SUMMARY = '条件已修改'
-const SWITCH_UNRESTRICTED_SUMMARY = '切换为全量放行（无限制）'
-const SWITCH_CONDITIONAL_SUMMARY = '切换为按条件组合过滤'
+const FILTERS_SIMULATOR_DESCRIPTION = '默认关闭；开启后将基于已装载适配器构造样本并实时调用校验链路'
 const EMPTY_VALUE_LABEL = '空'
 const BOOLEAN_ENABLED_LABEL = '已开启'
 const BOOLEAN_DISABLED_LABEL = '已关闭'
-const FILTER_META_SECTION_SELECTOR = '[data-filter-section="meta"]'
-const FILTER_BUILDER_SECTION_SELECTOR = '[data-filter-section="builder"]'
+const FILTER_META_SECTION_ID = 'meta'
+const FILTER_BUILDER_SECTION_ID = 'builder'
+const FILTER_META_SECTION_SELECTOR = `[data-filter-section="${FILTER_META_SECTION_ID}"]`
+const FILTER_BUILDER_SECTION_SELECTOR = `[data-filter-section="${FILTER_BUILDER_SECTION_ID}"]`
 const RULE_STATUS_DOT_SIZE_PX = 5
 const OFFLINE_SERVICE_MESSAGE = '过滤服务暂不可用，请稍后重试。'
+const LOAD_RULES_ERROR_FALLBACK = '加载规则列表失败'
+const SAVE_RULE_ERROR_FALLBACK = '保存动态作用域规则失败'
+const DELETE_RULE_ERROR_FALLBACK = '删除动态作用域规则失败'
 const INLINE_ALERT_BASE_CLASS =
   'flex items-center gap-2 px-3 text-xs rounded-[var(--studio-radius-sm)] border'
+
+const EMPTY_CATALOG_ITEMS: readonly ControlPlaneInstalledPluginSummary[] = []
+const EMPTY_CHANNEL_RULES: readonly ControlPlaneChannelRule[] = []
 
 const INITIAL_SAMPLE_AST: FilterNode = {
   op: 'and',
@@ -83,16 +93,6 @@ interface PluginSelectOption {
   readonly value: string
   readonly label: string
 }
-
-type FilterPolicyMode = 'unrestricted' | 'conditional'
-
-const FILTER_POLICY_MODE_OPTIONS: readonly {
-  readonly value: FilterPolicyMode
-  readonly label: string
-}[] = [
-  { value: 'unrestricted', label: '全量放行（无限制）' },
-  { value: 'conditional', label: '按条件组合过滤' },
-]
 
 interface SaveChannelRulePayload {
   readonly scopeType: ControlPlaneRuleScopeType
@@ -144,7 +144,9 @@ function buildConfiguredPluginOptions(
   catalogItems: readonly ControlPlaneInstalledPluginSummary[],
   currentPluginId: string,
 ): readonly PluginSelectOption[] {
-  const options: PluginSelectOption[] = [{ value: GLOBAL_SCOPE_ID, label: '全局所有插件 (*)' }]
+  const options: PluginSelectOption[] = [
+    { value: GLOBAL_SCOPE_ID, label: GLOBAL_PLUGINS_OPTION_LABEL },
+  ]
   const seenIds = new Set<string>([GLOBAL_SCOPE_ID])
   for (const item of catalogItems) {
     for (const entry of item.entries) {
@@ -266,7 +268,7 @@ function ChannelRuleListBody(props: {
       >
         {isServiceUnavailableError(props.listError)
           ? OFFLINE_SERVICE_MESSAGE
-          : extractErrorMessage(props.listError, '加载规则列表失败')}
+          : extractErrorMessage(props.listError, LOAD_RULES_ERROR_FALLBACK)}
       </div>
     )
   }
@@ -531,7 +533,7 @@ function useChannelRulePersistence(
       void queryClient.invalidateQueries({ queryKey: CHANNEL_RULES_QUERY_KEY })
     },
     onError: (error) => {
-      onMutationError(extractErrorMessage(error, '保存动态作用域规则失败'))
+      onMutationError(extractErrorMessage(error, SAVE_RULE_ERROR_FALLBACK))
     },
   })
 
@@ -552,7 +554,7 @@ function useChannelRulePersistence(
       void queryClient.invalidateQueries({ queryKey: CHANNEL_RULES_QUERY_KEY })
     },
     onError: (error) => {
-      onMutationError(extractErrorMessage(error, '删除动态作用域规则失败'))
+      onMutationError(extractErrorMessage(error, DELETE_RULE_ERROR_FALLBACK))
     },
   })
 
@@ -585,8 +587,6 @@ function useServerExplainCallback(rpcClient: ControlPlaneRpcClient) {
 function computeFilterRuleDraftChanges(params: {
   readonly baselineMeta: ChannelRuleDraftMeta
   readonly ruleMeta: ChannelRuleDraftMeta
-  readonly baselineFilterMode: FilterPolicyMode
-  readonly filterMode: FilterPolicyMode
   readonly baselineTreeSignature: string
   readonly currentTreeSignature: string
   readonly onLocateMeta: () => void
@@ -630,21 +630,7 @@ function computeFilterRuleDraftChanges(params: {
       onLocate: onLocateMeta,
     })
   }
-  if (params.filterMode !== params.baselineFilterMode) {
-    items.push({
-      id: 'filter-mode',
-      label: '过滤策略模式',
-      sectionTitle: FILTER_BUILDER_SECTION_TITLE,
-      summary:
-        params.filterMode === 'unrestricted'
-          ? SWITCH_UNRESTRICTED_SUMMARY
-          : SWITCH_CONDITIONAL_SUMMARY,
-      onLocate: onLocateBuilder,
-    })
-  } else if (
-    params.filterMode === 'conditional' &&
-    params.currentTreeSignature !== params.baselineTreeSignature
-  ) {
+  if (params.currentTreeSignature !== params.baselineTreeSignature) {
     items.push({
       id: 'filter-ast',
       label: '规则条件表达式',
@@ -656,26 +642,12 @@ function computeFilterRuleDraftChanges(params: {
   return items
 }
 
-function useFiltersPageController(rpcClient: ControlPlaneRpcClient) {
-  const [selectedRuleId, setSelectedRuleId] = useState<string | null>(null)
-  const [ruleMeta, setRuleMeta] = useState<ChannelRuleDraftMeta>(INITIAL_RULE_META)
-  const [filterMode, setFilterMode] = useState<FilterPolicyMode>('conditional')
-  const [editorTree, setEditorTree] = useState<FilterEditorGroupNode>(() =>
-    hydrateEditorTree(INITIAL_SAMPLE_AST),
-  )
-  const [baselineMeta, setBaselineMeta] = useState<ChannelRuleDraftMeta>(INITIAL_RULE_META)
-  const [baselineFilterMode, setBaselineFilterMode] = useState<FilterPolicyMode>('conditional')
-  const [baselineTreeSignature, setBaselineTreeSignature] = useState<string>(() =>
-    serializeEditorCanonicalSignature(editorTree),
-  )
-  const [explainTree, setExplainTree] = useState<FilterExplainNode | null>(null)
-  const [errorMessage, setErrorMessage] = useState<string | null>(null)
-  const [savedMessage, setSavedMessage] = useState<string | null>(null)
-  const [pendingDeleteRule, setPendingDeleteRule] = useState<ControlPlaneChannelRule | null>(null)
-  const [pendingDiscardAction, setPendingDiscardAction] = useState<PendingDiscardAction | null>(
-    null,
-  )
-
+function useFiltersDirtyRegistration(params: {
+  readonly baselineMeta: ChannelRuleDraftMeta
+  readonly ruleMeta: ChannelRuleDraftMeta
+  readonly baselineTreeSignature: string
+  readonly currentTreeSignature: string
+}): boolean {
   const locateMetaSection = useCallback(() => {
     scrollAndPulseElement(FILTER_META_SECTION_SELECTOR)
   }, [])
@@ -683,32 +655,23 @@ function useFiltersPageController(rpcClient: ControlPlaneRpcClient) {
     scrollAndPulseElement(FILTER_BUILDER_SECTION_SELECTOR, { shouldFocus: false })
   }, [])
 
-  const currentTreeSignature = useMemo(
-    () => serializeEditorCanonicalSignature(editorTree),
-    [editorTree],
-  )
-
   const unsavedRuleChanges = useMemo(
     () =>
       computeFilterRuleDraftChanges({
-        baselineMeta,
-        ruleMeta,
-        baselineFilterMode,
-        filterMode,
-        baselineTreeSignature,
-        currentTreeSignature,
+        baselineMeta: params.baselineMeta,
+        ruleMeta: params.ruleMeta,
+        baselineTreeSignature: params.baselineTreeSignature,
+        currentTreeSignature: params.currentTreeSignature,
         onLocateMeta: locateMetaSection,
         onLocateBuilder: locateBuilderSection,
       }),
     [
-      baselineFilterMode,
-      baselineMeta,
-      baselineTreeSignature,
-      currentTreeSignature,
-      filterMode,
+      params.baselineMeta,
+      params.baselineTreeSignature,
+      params.currentTreeSignature,
+      params.ruleMeta,
       locateBuilderSection,
       locateMetaSection,
-      ruleMeta,
     ],
   )
   const isRuleDirty = unsavedRuleChanges.length > 0
@@ -720,13 +683,46 @@ function useFiltersPageController(rpcClient: ControlPlaneRpcClient) {
     changes: unsavedRuleChanges,
   })
 
+  return isRuleDirty
+}
+
+function useFiltersPageController(rpcClient: ControlPlaneRpcClient) {
+  const [selectedRuleId, setSelectedRuleId] = useState<string | null>(null)
+  const [ruleMeta, setRuleMeta] = useState<ChannelRuleDraftMeta>(INITIAL_RULE_META)
+  const [editorTree, setEditorTree] = useState<FilterEditorGroupNode>(() =>
+    hydrateRootEditorTree(INITIAL_SAMPLE_AST),
+  )
+  const [baselineMeta, setBaselineMeta] = useState<ChannelRuleDraftMeta>(INITIAL_RULE_META)
+  const [baselineTreeSignature, setBaselineTreeSignature] = useState<string>(() =>
+    serializeEditorCanonicalSignature(editorTree),
+  )
+  const [isSimulatorOpen, setIsSimulatorOpen] = useState(false)
+  const [activeSampleInput, setActiveSampleInput] = useState<FilterEvalInput | null>(null)
+  const [explainTree, setExplainTree] = useState<FilterExplainNode | null>(null)
+  const [errorMessage, setErrorMessage] = useState<string | null>(null)
+  const [savedMessage, setSavedMessage] = useState<string | null>(null)
+  const [pendingDeleteRule, setPendingDeleteRule] = useState<ControlPlaneChannelRule | null>(null)
+  const [pendingDiscardAction, setPendingDiscardAction] = useState<PendingDiscardAction | null>(
+    null,
+  )
+
+  const currentTreeSignature = useMemo(
+    () => serializeEditorCanonicalSignature(editorTree),
+    [editorTree],
+  )
+  const isRuleDirty = useFiltersDirtyRegistration({
+    baselineMeta,
+    ruleMeta,
+    baselineTreeSignature,
+    currentTreeSignature,
+  })
+
   const { rulesQuery, catalogQuery, saveMutation, deleteMutation } = useChannelRulePersistence(
     rpcClient,
     selectedRuleId,
     setSelectedRuleId,
     (message) => {
       setBaselineMeta(ruleMeta)
-      setBaselineFilterMode(filterMode)
       setBaselineTreeSignature(currentTreeSignature)
       setErrorMessage(null)
       setSavedMessage(message)
@@ -737,29 +733,27 @@ function useFiltersPageController(rpcClient: ControlPlaneRpcClient) {
     },
   )
   const requestServerExplain = useServerExplainCallback(rpcClient)
-  const currentValidAst = useMemo(() => {
-    if (filterMode === 'unrestricted') return null
-    const serialized = serializeEditorTreeToAst(editorTree)
-    return serialized.isValid ? serialized.ast : null
-  }, [editorTree, filterMode])
-
+  const currentValidAst = useMemo(() => serializeRootEditorTreeToAst(editorTree).ast, [editorTree])
+  const referencedFields = useMemo(() => collectReferencedFilterFields(editorTree), [editorTree])
+  const preferredPlatforms = useMemo(
+    () => collectReferencedPlatformValues(editorTree),
+    [editorTree],
+  )
+  const catalogItems = catalogQuery.data?.items ?? EMPTY_CATALOG_ITEMS
   const pluginOptions = useMemo(
-    () => buildConfiguredPluginOptions(catalogQuery.data?.items ?? [], ruleMeta.pluginId),
-    [catalogQuery.data?.items, ruleMeta.pluginId],
+    () => buildConfiguredPluginOptions(catalogItems, ruleMeta.pluginId),
+    [catalogItems, ruleMeta.pluginId],
   )
 
   const resetEditorDraft = (
     nextRuleId: string | null,
     nextMeta: ChannelRuleDraftMeta,
     nextAst: FilterNode | null,
-    nextMode: FilterPolicyMode,
   ): void => {
-    const nextTree = hydrateEditorTree(nextAst)
+    const nextTree = hydrateRootEditorTree(nextAst)
     setSelectedRuleId(nextRuleId)
     setRuleMeta(nextMeta)
     setBaselineMeta(nextMeta)
-    setFilterMode(nextMode)
-    setBaselineFilterMode(nextMode)
     setEditorTree(nextTree)
     setBaselineTreeSignature(serializeEditorCanonicalSignature(nextTree))
     setErrorMessage(null)
@@ -767,24 +761,19 @@ function useFiltersPageController(rpcClient: ControlPlaneRpcClient) {
   }
 
   const applySelectRule = (rule: ControlPlaneChannelRule): void =>
-    resetEditorDraft(
-      rule.id,
-      toRuleDraftMeta(rule),
-      rule.filter,
-      rule.filter === null ? 'unrestricted' : 'conditional',
-    )
+    resetEditorDraft(rule.id, toRuleDraftMeta(rule), rule.filter)
 
   const applyCreateNewRule = (): void =>
-    resetEditorDraft(null, NEW_RULE_DRAFT_META, INITIAL_SAMPLE_AST, 'conditional')
+    resetEditorDraft(null, NEW_RULE_DRAFT_META, INITIAL_SAMPLE_AST)
 
-  const handleMetaChange = (
-    updater: (prev: ChannelRuleDraftMeta) => ChannelRuleDraftMeta,
-  ): void => {
-    setRuleMeta(updater)
-  }
-
-  const handleTreeChange = (nextTree: FilterEditorGroupNode): void => {
-    setEditorTree(nextTree)
+  const handleToggleSimulator = (): void => {
+    setIsSimulatorOpen((prevOpen) => {
+      if (prevOpen) {
+        setExplainTree(null)
+        setActiveSampleInput(null)
+      }
+      return !prevOpen
+    })
   }
 
   const handleSelectRule = (rule: ControlPlaneChannelRule): void => {
@@ -832,15 +821,19 @@ function useFiltersPageController(rpcClient: ControlPlaneRpcClient) {
   return {
     selectedRuleId,
     ruleMeta,
-    filterMode,
-    setFilterMode,
     isRuleDirty,
     pluginOptions,
-    handleMetaChange,
+    handleMetaChange: setRuleMeta,
     editorTree,
-    handleTreeChange,
+    handleTreeChange: setEditorTree,
+    isSimulatorOpen,
+    handleToggleSimulator,
+    activeSampleInput,
+    setActiveSampleInput,
     explainTree,
     setExplainTree,
+    referencedFields,
+    preferredPlatforms,
     errorMessage,
     savedMessage,
     pendingDeleteRule,
@@ -890,74 +883,78 @@ function FiltersConfirmDialog(props: {
 }
 
 function FilterPolicyEditorCard(props: {
-  readonly filterMode: FilterPolicyMode
   readonly editorTree: FilterEditorGroupNode
   readonly explainTree: FilterExplainNode | null
   readonly isRuleDirty: boolean
   readonly isReadOnly: boolean
-  readonly onChangeMode: (nextMode: FilterPolicyMode) => void
   readonly onChangeTree: (nextTree: FilterEditorGroupNode) => void
   readonly onSaveRule: (ast: FilterNode | null) => void
 }): JSX.Element {
   return (
-    <div data-filter-section="builder">
+    <div data-filter-section={FILTER_BUILDER_SECTION_ID}>
       <StudioSectionCard bodyClassName="p-5 space-y-4">
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div className="space-y-0.5">
-            <h2 className="studio-title text-sm">过滤策略条件</h2>
-            <p className="text-[11px] text-[var(--studio-ink-muted)]">
-              可设为全量放行（不附加过滤条件），或按条件组合精准控制触发范围
-            </p>
-          </div>
-          <StudioSegmentedControl
-            size="sm"
-            layoutGroupId="filters-page-policy-mode"
-            ariaLabel="过滤策略模式"
-            testId="filters-policy-mode"
-            options={FILTER_POLICY_MODE_OPTIONS}
-            value={props.filterMode}
-            onChange={(nextMode) => {
-              if (props.isReadOnly) return
-              props.onChangeMode(nextMode)
-            }}
-          />
+        <div className="space-y-0.5">
+          <h2 className="studio-title text-sm">过滤策略条件</h2>
+          <p className="text-[11px] text-[var(--studio-ink-muted)]">
+            0 条条件即默认全量放行；点击「+ 添加条件」按需收窄生效范围
+          </p>
         </div>
-        {props.filterMode === 'unrestricted' ? (
-          <RuleExecutionSummary
-            mode="unrestricted"
-            tree={props.editorTree}
-            isDirty={props.isRuleDirty}
-            actions={
-              !props.isReadOnly ? (
-                <StudioButton
-                  variant="primary"
-                  size="sm"
-                  icon={Save}
-                  onClick={() => props.onSaveRule(null)}
-                >
-                  保存规则
-                </StudioButton>
-              ) : undefined
-            }
-          />
-        ) : (
-          <RuleBuilder
-            tree={props.editorTree}
-            onChange={props.onChangeTree}
-            explainTree={props.explainTree}
-            isDirty={props.isRuleDirty}
-            isReadOnly={props.isReadOnly}
-            onSave={props.onSaveRule}
-          />
-        )}
+        <RuleBuilder
+          tree={props.editorTree}
+          canAllowEmptyRoot
+          onChange={props.onChangeTree}
+          explainTree={props.explainTree}
+          isDirty={props.isRuleDirty}
+          isReadOnly={props.isReadOnly}
+          onSaveRoot={props.onSaveRule}
+        />
       </StudioSectionCard>
     </div>
   )
 }
 
+function FilterSimulatorSectionCard(props: {
+  readonly isOpen: boolean
+  readonly currentValidAst: FilterNode | null
+  readonly rpcClient: ControlPlaneRpcClient
+  readonly referencedFields: ReadonlySet<FilterField>
+  readonly preferredPlatforms: readonly string[]
+  readonly onToggle: () => void
+  readonly onSampleInputChange: (evalInput: FilterEvalInput | null) => void
+  readonly onExplainResult: (explainNode: FilterExplainNode | null) => void
+  readonly requestServerExplain: (
+    ast: FilterNode,
+    evalInput: FilterEvalInput,
+    signal?: AbortSignal,
+  ) => Promise<FilterExplainNode>
+}): JSX.Element {
+  return (
+    <StudioSectionCard bodyClassName="p-5 space-y-4">
+      <SimulatorSectionHeader
+        description={FILTERS_SIMULATOR_DESCRIPTION}
+        isOpen={props.isOpen}
+        onToggle={props.onToggle}
+      />
+      {props.isOpen && (
+        <div className="pt-3 studio-hairline-t">
+          <DryRunPanel
+            ast={props.currentValidAst}
+            rpcClient={props.rpcClient}
+            referencedFields={props.referencedFields}
+            preferredPlatforms={props.preferredPlatforms}
+            onSampleInputChange={props.onSampleInputChange}
+            onExplainResult={props.onExplainResult}
+            requestServerExplain={props.requestServerExplain}
+          />
+        </div>
+      )}
+    </StudioSectionCard>
+  )
+}
+
 /**
- * Visual filter rule workspace pairing persisted channel rule management,
- * `<RuleBuilder />`, and live `<DryRunPanel />` hit testing.
+ * Visual filter rule workspace pairing persisted channel rule management, zero-toggle
+ * `<RuleBuilder />`, default-OFF adapter-driven `<DryRunPanel />`, and interactive Venn diagram.
  *
  * @param props - RPC client and optional read-only role flag.
  * @returns Responsive rule management, authoring, and hit-test workspace.
@@ -969,7 +966,7 @@ export function FiltersPage(props: FiltersPageProps): JSX.Element {
   return (
     <div className="grid grid-cols-1 lg:grid-cols-[240px_1fr] gap-6 items-start">
       <ChannelRuleListRail
-        rules={controller.rulesQuery.data?.items ?? []}
+        rules={controller.rulesQuery.data?.items ?? EMPTY_CHANNEL_RULES}
         selectedRuleId={controller.selectedRuleId}
         isLoading={controller.rulesQuery.isLoading}
         listError={controller.rulesQuery.error}
@@ -981,7 +978,7 @@ export function FiltersPage(props: FiltersPageProps): JSX.Element {
         onDeleteRule={(rule) => controller.setPendingDeleteRule(rule)}
       />
       <div className="min-w-0 space-y-6">
-        <div data-filter-section="meta">
+        <div data-filter-section={FILTER_META_SECTION_ID}>
           <ChannelRuleMetaForm
             meta={controller.ruleMeta}
             pluginOptions={controller.pluginOptions}
@@ -995,26 +992,29 @@ export function FiltersPage(props: FiltersPageProps): JSX.Element {
           savedMessage={controller.savedMessage}
         />
         <FilterPolicyEditorCard
-          filterMode={controller.filterMode}
           editorTree={controller.editorTree}
-          explainTree={controller.explainTree}
+          explainTree={controller.isSimulatorOpen ? controller.explainTree : null}
           isRuleDirty={controller.isRuleDirty}
           isReadOnly={isReadOnly}
-          onChangeMode={controller.setFilterMode}
           onChangeTree={controller.handleTreeChange}
           onSaveRule={controller.handleSaveRule}
         />
-        <StudioSectionCard bodyClassName="p-5">
-          <DryRunPanel
-            ast={controller.currentValidAst}
-            onExplainResult={controller.setExplainTree}
-            requestServerExplain={controller.requestServerExplain}
-          />
-        </StudioSectionCard>
+        <FilterSimulatorSectionCard
+          isOpen={controller.isSimulatorOpen}
+          currentValidAst={controller.currentValidAst}
+          rpcClient={rpcClient}
+          referencedFields={controller.referencedFields}
+          preferredPlatforms={controller.preferredPlatforms}
+          onToggle={controller.handleToggleSimulator}
+          onSampleInputChange={controller.setActiveSampleInput}
+          onExplainResult={controller.setExplainTree}
+          requestServerExplain={controller.requestServerExplain}
+        />
         <StudioSectionCard bodyClassName="p-5">
           <FilterScopeVennDiagram
             tree={controller.editorTree}
-            isUnrestricted={controller.filterMode === 'unrestricted'}
+            isUnrestricted={controller.editorTree.children.length === 0}
+            sampleInput={controller.isSimulatorOpen ? controller.activeSampleInput : null}
           />
         </StudioSectionCard>
       </div>

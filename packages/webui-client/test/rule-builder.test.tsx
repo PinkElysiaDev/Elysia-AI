@@ -39,6 +39,48 @@ const EDIT_TARGET_ORIGINAL_INDEX = 39
 const RECONNECT_FIRST_BACKOFF_MS = 600
 const SOCKET_OPEN_STATE = 1
 const SOCKET_CLOSED_STATE = 3
+const HTTP_STATUS_CONFLICT = 409
+const HTTP_STATUS_SERVICE_UNAVAILABLE = 503
+const DEFAULT_TEST_PRINCIPAL = {
+  id: 'u1',
+  username: 'admin',
+  role: 'owner',
+  authMode: 'cookie',
+} as const
+
+function createStubRpcClient(options: {
+  readonly call: ControlPlaneRpcClient['call']
+  readonly isAuthenticated?: () => boolean
+  readonly onLogin?: () => void
+}): ControlPlaneRpcClient {
+  const resolveAuth = options.isAuthenticated ?? (() => true)
+  return {
+    call: options.call,
+    getAuthStatus: async () => {
+      const isAuthenticated = resolveAuth()
+      return {
+        authMode: 'token',
+        isBootstrapPending: false,
+        isAuthenticated,
+        principal: isAuthenticated ? DEFAULT_TEST_PRINCIPAL : null,
+      }
+    },
+    login: async () => {
+      options.onLogin?.()
+      return { principal: DEFAULT_TEST_PRINCIPAL }
+    },
+    logout: async () => undefined,
+    getManifest: async () => ({
+      apiVersion: 1,
+      serverEpoch: 'e1',
+      clientBuildHash: 'h1',
+      principalRole: 'owner',
+      methods: [],
+      slots: [],
+      mcpApps: [],
+    }),
+  }
+}
 
 class FakeWebSocket implements WebSocketLike {
   readyState = 0
@@ -69,10 +111,10 @@ class FakeWebSocket implements WebSocketLike {
 }
 
 function buildFiftyRuleAst(): FilterNode {
-  const children: FilterNode[] = Array.from({ length: FIFTY_RULE_COUNT }, (_, idx) => ({
+  const children: FilterNode[] = Array.from({ length: FIFTY_RULE_COUNT }, (_, index) => ({
     op: 'eq',
     field: 'guildId',
-    value: `guild_${String(idx + 1).padStart(3, '0')}`,
+    value: `guild_${String(index + 1).padStart(3, '0')}`,
   }))
   return { op: 'and', children }
 }
@@ -283,7 +325,7 @@ describe('DryRunPanel (E2E-02: strict null DM isolation & per-node green/red/ski
     expect(screen.getByTestId('dry-run-verdict').textContent).toContain('放行')
     expect(document.querySelectorAll('[data-explain-status="matched"]').length).toBeGreaterThan(0)
 
-    fireEvent.click(screen.getByText('跨平台私聊'))
+    fireEvent.change(screen.getByLabelText('模拟 scene'), { target: { value: 'direct' } })
 
     expect(screen.getByTestId('dry-run-verdict').textContent).toContain('拦截')
     expect(document.querySelectorAll('[data-explain-status="unmatched"]').length).toBeGreaterThan(0)
@@ -416,7 +458,7 @@ describe('ControlPlane WS & RPC resilience (E2E-03: draft preservation, zero rel
                 retryable: false,
               },
             }),
-            { status: 409, headers: { 'Content-Type': 'application/json' } },
+            { status: HTTP_STATUS_CONFLICT, headers: { 'Content-Type': 'application/json' } },
           )
         }
         return new Response(
@@ -429,7 +471,10 @@ describe('ControlPlane WS & RPC resilience (E2E-03: draft preservation, zero rel
               retryable: true,
             },
           }),
-          { status: 503, headers: { 'Content-Type': 'application/json' } },
+          {
+            status: HTTP_STATUS_SERVICE_UNAVAILABLE,
+            headers: { 'Content-Type': 'application/json' },
+          },
         )
       },
     })
@@ -481,7 +526,7 @@ describe('ControlPlane WS & RPC resilience (E2E-03: draft preservation, zero rel
           data: { runtime: { log: { level: 'warn' } } },
           secretKeys: [],
         }}
-        onSubmitPatch={(req) => submittedPatches.push(req)}
+        onSubmitPatch={(patchRequest) => submittedPatches.push(patchRequest)}
       />,
     )
 
@@ -577,7 +622,7 @@ describe('ControlPlane WS & RPC resilience (E2E-03: draft preservation, zero rel
   it('omits sessionId on first ChatPage submit so backend creates a real session, then reuses returned sessionId', async () => {
     const submitInputs: unknown[] = []
     const queryClient = new QueryClient()
-    const mockRpcClient: ControlPlaneRpcClient = {
+    const mockRpcClient = createStubRpcClient({
       async call<TKey extends BuiltinRpcKey>(
         rpcKey: TKey,
         input: BuiltinRpcContractMap[TKey]['input'],
@@ -618,26 +663,7 @@ describe('ControlPlane WS & RPC resilience (E2E-03: draft preservation, zero rel
         }
         throw new Error(`Unexpected RPC call: ${rpcKey}`)
       },
-      getAuthStatus: async () => ({
-        authMode: 'token',
-        isBootstrapPending: false,
-        isAuthenticated: true,
-        principal: { id: 'u1', username: 'admin', role: 'owner', authMode: 'cookie' },
-      }),
-      login: async () => ({
-        principal: { id: 'u1', username: 'admin', role: 'owner', authMode: 'cookie' },
-      }),
-      logout: async () => undefined,
-      getManifest: async () => ({
-        apiVersion: 1,
-        serverEpoch: 'e1',
-        clientBuildHash: 'h1',
-        principalRole: 'owner',
-        methods: [],
-        slots: [],
-        mcpApps: [],
-      }),
-    }
+    })
 
     render(
       <QueryClientProvider client={queryClient}>
@@ -667,7 +693,7 @@ describe('ControlPlane WS & RPC resilience (E2E-03: draft preservation, zero rel
     })
     const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries')
 
-    const mockRpcClient: ControlPlaneRpcClient = {
+    const mockRpcClient = createStubRpcClient({
       async call<TKey extends BuiltinRpcKey>(
         rpcKey: TKey,
       ): Promise<BuiltinRpcContractMap[TKey]['output']> {
@@ -682,29 +708,11 @@ describe('ControlPlane WS & RPC resilience (E2E-03: draft preservation, zero rel
         }
         return { items: [], nextCursor: null } as unknown as BuiltinRpcContractMap[TKey]['output']
       },
-      getAuthStatus: async () => ({
-        authMode: 'token',
-        isBootstrapPending: false,
-        isAuthenticated: isLoggedIn,
-        principal: isLoggedIn
-          ? { id: 'u1', username: 'admin', role: 'owner', authMode: 'cookie' }
-          : null,
-      }),
-      login: async () => {
+      isAuthenticated: () => isLoggedIn,
+      onLogin: () => {
         isLoggedIn = true
-        return { principal: { id: 'u1', username: 'admin', role: 'owner', authMode: 'cookie' } }
       },
-      logout: async () => undefined,
-      getManifest: async () => ({
-        apiVersion: 1,
-        serverEpoch: 'e1',
-        clientBuildHash: 'h1',
-        principalRole: 'owner',
-        methods: [],
-        slots: [],
-        mcpApps: [],
-      }),
-    }
+    })
 
     render(
       <App
