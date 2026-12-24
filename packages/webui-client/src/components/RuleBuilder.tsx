@@ -20,21 +20,21 @@ import {
   mapExplainTreeToEditorUids,
   removeEditorNodeByUid,
   serializeEditorTreeToAst,
-  summarizeFilterEditorTree,
   transitionLeafNode,
   updateEditorNodeByUid,
 } from '../lib/filter-model.ts'
 import { BulkChipInput } from './BulkChipInput.tsx'
+import { RuleExecutionSummary } from './filter/RuleExecutionSummary.tsx'
 import {
-  LunarDiamondDot,
-  type LunarTone,
   StudioBadge,
+  type StudioBadgeSize,
+  type StudioBadgeTone,
   StudioButton,
   StudioInput,
+  StudioSegmentedControl,
   StudioSelect,
 } from './ui/index.ts'
 
-const EXPLAIN_DOT_SIZE_PX = 5
 const MAX_CHIP_COUNT_WARNING_TEXT = `单个列表已超过 ${String(LARGE_CHIP_SET_THRESHOLD)} 项，建议改用频道规则管理。`
 const INCOMPLETE_LEAF_MESSAGE = '该条件尚未填写完整，请补全字段与值。'
 const DEFAULT_VALUE_PLACEHOLDER = '输入匹配值'
@@ -46,14 +46,17 @@ const RULE_ALERT_BASE_CLASS =
   'flex items-center gap-2 px-3 py-2 text-xs rounded-[var(--studio-radius-sm)] border'
 const NEGATED_LEAF_BUTTON_CLASS = `border ${STUDIO_TONE_CLASSES.warn}`
 const INVALID_LEAF_ROW_CLASS = 'border-[var(--studio-danger)] bg-[var(--studio-danger-soft)]'
-const OR_OP_ACTIVE_CLASS =
-  'border-[var(--studio-gilt-border)] bg-[var(--studio-gilt-soft)] text-[var(--studio-gilt)]'
 const NEGATED_GROUP_BUTTON_CLASS =
   'border border-[var(--studio-danger-border)] bg-[var(--studio-danger-soft)]'
 const INVALID_GROUP_CARD_CLASS =
   'border-[var(--studio-danger-border)] bg-[var(--studio-danger-soft)]'
 const DEFAULT_GROUP_CARD_CLASS =
   'border-[var(--studio-hairline)] bg-[var(--studio-surface-subtle)]/45'
+
+const GROUP_OP_OPTIONS: readonly { readonly value: 'and' | 'or'; readonly label: string }[] = [
+  { value: 'and', label: '全部满足' },
+  { value: 'or', label: '任一满足' },
+]
 
 type ExplainVisualStatus = 'matched' | 'unmatched' | 'skipped' | 'none'
 
@@ -67,12 +70,12 @@ const EXPLAIN_STATUS_STYLE: Readonly<Record<ExplainVisualStatus, string>> = {
 const EXPLAIN_BADGE_META: Readonly<
   Record<
     Exclude<ExplainVisualStatus, 'none'>,
-    { readonly label: string; readonly tone: LunarTone; readonly className: string }
+    { readonly label: string; readonly tone: StudioBadgeTone }
   >
 > = {
-  matched: { label: '放行', tone: 'ok', className: STUDIO_TONE_CLASSES.ok },
-  unmatched: { label: '拦截', tone: 'danger', className: STUDIO_TONE_CLASSES.danger },
-  skipped: { label: '跳过', tone: 'idle', className: STUDIO_TONE_CLASSES.muted },
+  matched: { label: '放行', tone: 'ok' },
+  unmatched: { label: '拦截', tone: 'danger' },
+  skipped: { label: '跳过', tone: 'neutral' },
 }
 
 /** Props accepted by `RuleBuilder`. */
@@ -85,6 +88,10 @@ export interface RuleBuilderProps {
   readonly onSave?: (ast: FilterNode) => void
   /** Optional rule-test explain tree highlighting each branch and leaf in real time. */
   readonly explainTree?: FilterExplainNode | null
+  /** Marks the inline execution summary with an unsaved draft indicator. */
+  readonly isDirty?: boolean
+  /** Hides the built-in summary card when a parent container renders its own header summary. */
+  readonly isSummaryHidden?: boolean
   /** Disables editing controls when the current user has `observer` role. */
   readonly isReadOnly?: boolean
 }
@@ -104,17 +111,15 @@ function hasOversizedChipSet(node: FilterEditorNode): boolean {
 
 function ExplainBadge(props: {
   readonly explainNode: FilterExplainNode | undefined
+  readonly size: StudioBadgeSize
 }): JSX.Element | null {
   const status = resolveExplainStatus(props.explainNode)
   if (status === 'none') return null
   const badgeMeta = EXPLAIN_BADGE_META[status]
   return (
-    <span
-      className={`inline-flex items-center gap-1.5 px-2 py-0.5 text-[11px] rounded-[var(--studio-radius-xs)] border ${badgeMeta.className}`}
-    >
-      <LunarDiamondDot tone={badgeMeta.tone} sizePx={EXPLAIN_DOT_SIZE_PX} />
+    <StudioBadge size={props.size} shape="control" tone={badgeMeta.tone} hasDot>
       {badgeMeta.label}
-    </span>
+    </StudioBadge>
   )
 }
 
@@ -256,7 +261,11 @@ function LeafValueControl(props: {
   const placeholder = fieldSpec?.placeholder ?? DEFAULT_VALUE_PLACEHOLDER
 
   if (leaf.op === 'is_null' || leaf.op === 'not_null') {
-    return <span className="text-xs text-[var(--studio-ink-muted)] px-2">无需填写值</span>
+    return (
+      <span className="inline-flex items-center h-8 text-xs text-[var(--studio-ink-muted)] px-2">
+        无需填写值
+      </span>
+    )
   }
   if (leaf.op === 'in' || leaf.op === 'nin') {
     return (
@@ -372,7 +381,7 @@ function FilterLeafRow(props: {
       <div className="flex flex-wrap items-center gap-2">
         <LeafSelectors leaf={leaf} isReadOnly={isReadOnly} onUpdate={onUpdate} />
         <LeafValueControl leaf={leaf} isReadOnly={isReadOnly} onUpdateLeaf={onUpdate} />
-        <ExplainBadge explainNode={explainNode} />
+        <ExplainBadge explainNode={explainNode} size="md" />
         {!isReadOnly && (
           <StudioButton
             variant="danger-ghost"
@@ -399,6 +408,7 @@ function FilterLeafRow(props: {
 }
 
 function GroupLogicControls(props: {
+  readonly groupUid: string
   readonly op: 'and' | 'or'
   readonly isNegated: boolean
   readonly isReadOnly: boolean
@@ -411,33 +421,23 @@ function GroupLogicControls(props: {
 
   return (
     <div className="flex flex-wrap items-center gap-1.5">
-      <StudioBadge tone={isAndOp ? 'accent' : 'gilt'} hasDot>
-        {activeModeLabel}
-      </StudioBadge>
-      {!props.isReadOnly && (
+      {props.isReadOnly ? (
+        <StudioBadge size="sm" shape="control" tone={isAndOp ? 'accent' : 'gilt'} hasDot>
+          {activeModeLabel}
+        </StudioBadge>
+      ) : (
         <>
-          <StudioButton
-            variant={isAndOp ? 'secondary' : 'ghost'}
+          <StudioSegmentedControl
             size="xs"
-            aria-label="切换为全部满足"
-            aria-pressed={isAndOp}
-            onClick={() => props.onSetOp('and')}
-            className={isAndOp ? STUDIO_TONE_CLASSES.accent : undefined}
-          >
-            全部
-          </StudioButton>
+            layoutGroupId={`rule-group-op-${props.groupUid}`}
+            ariaLabel="分组逻辑组合方式"
+            testId={`rule-group-op-${props.groupUid}`}
+            options={GROUP_OP_OPTIONS}
+            value={props.op}
+            onChange={props.onSetOp}
+          />
           <StudioButton
-            variant={!isAndOp ? 'secondary' : 'ghost'}
-            size="xs"
-            aria-label="切换为任一满足"
-            aria-pressed={!isAndOp}
-            onClick={() => props.onSetOp('or')}
-            className={!isAndOp ? OR_OP_ACTIVE_CLASS : undefined}
-          >
-            任一
-          </StudioButton>
-          <StudioButton
-            variant={props.isNegated ? 'danger-ghost' : 'ghost'}
+            variant={props.isNegated ? 'danger-ghost' : 'secondary'}
             size="xs"
             aria-pressed={props.isNegated}
             onClick={props.onToggleNegated}
@@ -447,8 +447,12 @@ function GroupLogicControls(props: {
           </StudioButton>
         </>
       )}
-      {props.isReadOnly && props.isNegated && <StudioBadge tone="danger">结果取反</StudioBadge>}
-      <ExplainBadge explainNode={props.explainNode} />
+      {props.isReadOnly && props.isNegated && (
+        <StudioBadge size="sm" shape="control" tone="danger">
+          结果取反
+        </StudioBadge>
+      )}
+      <ExplainBadge explainNode={props.explainNode} size="sm" />
     </div>
   )
 }
@@ -539,6 +543,7 @@ function FilterGroupToolbar(props: {
       }`}
     >
       <GroupLogicControls
+        groupUid={props.group._uid}
         op={props.group.op}
         isNegated={props.group.isNegated}
         isReadOnly={props.isReadOnly}
@@ -621,24 +626,30 @@ function FilterGroupCard(props: {
 }
 
 function RuleBuilderHeader(props: {
-  readonly summaryText: string
+  readonly tree: FilterEditorGroupNode
+  readonly isDirty: boolean
+  readonly isSummaryHidden: boolean
   readonly canSave: boolean
   readonly onSave: () => void
-}): JSX.Element {
+}): JSX.Element | null {
+  const saveAction = props.canSave ? (
+    <StudioButton variant="primary" size="sm" icon={Save} onClick={props.onSave}>
+      保存规则
+    </StudioButton>
+  ) : undefined
+
+  if (props.isSummaryHidden) {
+    if (!saveAction) return null
+    return <div className="flex justify-end">{saveAction}</div>
+  }
+
   return (
-    <div className="flex flex-wrap items-center justify-between gap-2">
-      <div className="min-w-0 flex-1">
-        <div className="studio-overline">规则摘要</div>
-        <div data-testid="rule-summary" className="text-xs text-[var(--studio-ink-primary)] mt-0.5">
-          当 {props.summaryText} 时放行
-        </div>
-      </div>
-      {props.canSave && (
-        <StudioButton variant="primary" size="sm" icon={Save} onClick={props.onSave}>
-          保存规则
-        </StudioButton>
-      )}
-    </div>
+    <RuleExecutionSummary
+      mode="conditional"
+      tree={props.tree}
+      isDirty={props.isDirty}
+      actions={saveAction}
+    />
   )
 }
 
@@ -677,7 +688,15 @@ function RuleBuilderAlerts(props: {
  * @returns Interactive visual rule builder component.
  */
 export function RuleBuilder(props: RuleBuilderProps): JSX.Element {
-  const { tree, onChange, onSave, explainTree = null, isReadOnly = false } = props
+  const {
+    tree,
+    onChange,
+    onSave,
+    explainTree = null,
+    isDirty = false,
+    isSummaryHidden = false,
+    isReadOnly = false,
+  } = props
   const [invalidUids, setInvalidUids] = useState<readonly string[]>([])
 
   const invalidUidSet = useMemo(() => new Set(invalidUids), [invalidUids])
@@ -685,7 +704,6 @@ export function RuleBuilder(props: RuleBuilderProps): JSX.Element {
     () => mapExplainTreeToEditorUids(tree, explainTree),
     [tree, explainTree],
   )
-  const summaryText = useMemo(() => summarizeFilterEditorTree(tree), [tree])
   const isShowingLargeListHint = useMemo(() => hasOversizedChipSet(tree), [tree])
 
   const applyTreeChange = (nextTree: FilterEditorGroupNode): void => {
@@ -706,7 +724,9 @@ export function RuleBuilder(props: RuleBuilderProps): JSX.Element {
   return (
     <section aria-label="规则条件编辑器" className="space-y-3">
       <RuleBuilderHeader
-        summaryText={summaryText}
+        tree={tree}
+        isDirty={isDirty}
+        isSummaryHidden={isSummaryHidden}
         canSave={Boolean(onSave && !isReadOnly)}
         onSave={submitSerializedAst}
       />

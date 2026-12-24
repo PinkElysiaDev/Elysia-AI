@@ -6,11 +6,11 @@ import { joinClassNames } from './ui/ui-helpers.ts'
 const CLIPBOARD_TEXT_MIME = 'text'
 const KEY_COMMIT_TOKEN = 'Enter'
 const CHIP_PILL_CLASS =
-  'inline-flex items-center gap-1 px-2 py-0.5 text-xs studio-mono rounded-[var(--studio-radius-xs)] bg-[var(--studio-accent-soft)] text-[var(--studio-accent-ink)]'
+  'inline-flex h-6 items-center gap-1 px-2 text-xs leading-none studio-mono rounded-[var(--studio-radius-xs)] bg-[var(--studio-accent-soft)] text-[var(--studio-accent-ink)]'
 const CHIP_CONTAINER_CLASS =
-  'flex min-h-9 flex-wrap items-center gap-1.5 p-1.5 border border-[var(--studio-hairline-strong)] rounded-[var(--studio-radius-sm)] bg-[var(--studio-surface)] shadow-[var(--studio-shadow-key)] transition-colors focus-within:border-[var(--studio-ink-muted)]'
+  'flex min-h-8 flex-wrap items-center gap-1 px-2 py-[3px] border border-[var(--studio-hairline-strong)] rounded-[var(--studio-radius-sm)] bg-[var(--studio-surface)] shadow-[var(--studio-shadow-key)] transition-colors focus-within:border-[var(--studio-ink-muted)]'
 const DRAFT_INPUT_BASE_CLASS =
-  'flex-1 min-w-[140px] bg-transparent text-xs outline-none shadow-none focus:outline-none focus:shadow-none focus-visible:outline-none focus-visible:shadow-none px-1 py-0.5 text-[var(--studio-ink-primary)] placeholder:text-[var(--studio-ink-faint)]'
+  'flex-1 h-6 min-w-[120px] bg-transparent text-xs outline-none shadow-none focus:outline-none focus:shadow-none focus-visible:outline-none focus-visible:shadow-none px-1 text-[var(--studio-ink-primary)] placeholder:text-[var(--studio-ink-faint)]'
 const DRAFT_INPUT_MONO_CLASS = 'studio-mono'
 const CHIP_REMOVE_BUTTON_CLASS = 'hover:text-[var(--studio-danger)] cursor-pointer'
 const DUPLICATE_NOTICE_CLASS = 'text-[11px] text-[var(--studio-info)]'

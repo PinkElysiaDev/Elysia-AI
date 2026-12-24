@@ -10,6 +10,52 @@ const LARGE_CHIP_SET_HINT_THRESHOLD = 100
 const SUMMARY_CHIP_PREVIEW_LIMIT = 3
 const BULK_CHIP_SPLIT_PATTERN = /[,，;；\s\r\n\t]+/
 
+/** Localized Chinese labels for canonical cross-platform conversation scenes. */
+export const FILTER_SCENE_LABELS: Readonly<Record<string, string>> = {
+  direct: '私聊',
+  group: '群组',
+  channel: '子频道',
+  thread: '子话题',
+  live: '直播间',
+  webui: 'WebUI',
+}
+
+/** Localized Chinese labels for common messaging/host platforms. */
+export const FILTER_PLATFORM_LABELS: Readonly<Record<string, string>> = {
+  qq: 'QQ 官方',
+  onebot: 'OneBot / QQ',
+  discord: 'Discord',
+  telegram: 'Telegram',
+  lark: '飞书',
+  satori: 'Satori',
+  bililive: 'BiliLive',
+  webui: 'WebUI',
+}
+
+/** Structured leaf summary node used by {@link RuleExecutionSummary}. */
+export interface FilterSummaryLeaf {
+  readonly kind: 'leaf'
+  readonly uid: string
+  readonly isDraft: boolean
+  readonly isNegated: boolean
+  readonly field: FilterField | ''
+  readonly fieldLabel: string
+  readonly opLabel: string
+  readonly values: readonly string[]
+}
+
+/** Structured group summary node used by {@link RuleExecutionSummary}. */
+export interface FilterSummaryGroup {
+  readonly kind: 'group'
+  readonly uid: string
+  readonly op: 'and' | 'or'
+  readonly isNegated: boolean
+  readonly children: readonly FilterSummaryNode[]
+}
+
+/** Discriminated union of structured summary tree nodes. */
+export type FilterSummaryNode = FilterSummaryLeaf | FilterSummaryGroup
+
 /** Canonical cross-platform conversation scene values mirroring `@elysia-ai/webui/contracts`. */
 export const FilterScene = {
   DIRECT: 'direct',
@@ -678,8 +724,9 @@ function serializeEqualityLeaf(
     return { op, field, value: typeof value === 'boolean' ? value : value === 'true' }
   }
   if (valueKind === 'number') {
-    if (typeof value === 'boolean') return null
-    if (typeof value === 'string' && value.trim().length === 0) return null
+    if (typeof value === 'boolean' || (typeof value === 'string' && value.trim().length === 0)) {
+      return null
+    }
     const numValue = typeof value === 'number' ? value : Number(value)
     return Number.isFinite(numValue) ? { op, field, value: numValue } : null
   }
@@ -878,13 +925,131 @@ export function removeEditorNodeByUid(
   return hasChanged ? { ...root, children: nextChildren } : root
 }
 
+/**
+ * Format a leaf predicate value into a localized human-readable label (e.g. `discord` → `Discord`,
+ * `group` → `群组`, booleans → `是` / `否`).
+ *
+ * @param field - Field identifier owning the value.
+ * @param rawValue - Primitive value stored in the predicate.
+ * @returns Localized display label.
+ */
+export function formatFilterValueLabel(
+  field: FilterField | '',
+  rawValue: string | number | boolean,
+): string {
+  if (typeof rawValue === 'boolean') return rawValue ? '是' : '否'
+  const text = String(rawValue)
+  if (field === FilterField.SCENE) return FILTER_SCENE_LABELS[text] ?? text
+  if (field === FilterField.PLATFORM) return FILTER_PLATFORM_LABELS[text] ?? text
+  return text
+}
+
+function buildCanonicalEditorNode(node: FilterEditorNode): unknown {
+  if (isEditorGroupNode(node)) {
+    return {
+      op: node.op,
+      isNegated: node.isNegated,
+      children: node.children.map(buildCanonicalEditorNode),
+    }
+  }
+  const common = {
+    op: node.op,
+    field: node.field,
+    isNegated: Boolean(node.isNegated),
+    isDraft: Boolean(node.isDraft),
+  }
+  if (node.op === 'in' || node.op === 'nin') {
+    return { ...common, values: node.values.map(String) }
+  }
+  if (node.op === 'is_null' || node.op === 'not_null') {
+    return common
+  }
+  if (node.op === 'glob') {
+    return { ...common, pattern: node.pattern, ignoreCase: Boolean(node.ignoreCase) }
+  }
+  if (node.op === 'regex') {
+    return { ...common, pattern: node.pattern, flags: node.flags ?? '' }
+  }
+  if (node.op === 'starts_with' || node.op === 'contains') {
+    return { ...common, value: node.value, ignoreCase: Boolean(node.ignoreCase) }
+  }
+  const normalizedValue =
+    typeof node.value === 'number' && Number.isNaN(node.value) ? '__NaN__' : node.value
+  return { ...common, value: normalizedValue }
+}
+
+/**
+ * Serialize an editor tree into a deterministic `_uid`-free JSON signature so dirty-state
+ * checks remain accurate across `A → B → A` edits and re-hydrations.
+ *
+ * @param tree - Root editor group node or `null`.
+ * @returns Stable structural signature string.
+ */
+export function serializeEditorCanonicalSignature(tree: FilterEditorGroupNode | null): string {
+  if (tree === null) return 'null'
+  return JSON.stringify(buildCanonicalEditorNode(tree))
+}
+
+function buildLeafSummaryValues(node: FilterEditorLeafNode): readonly string[] {
+  if (node.op === 'is_null' || node.op === 'not_null') return []
+  if (node.op === 'in' || node.op === 'nin') {
+    return node.values.map((item) => formatFilterValueLabel(node.field, item))
+  }
+  if (node.op === 'glob' || node.op === 'regex') {
+    return node.pattern.trim().length > 0 ? [node.pattern] : []
+  }
+  if (
+    (typeof node.value === 'number' && !Number.isFinite(node.value)) ||
+    (typeof node.value === 'string' && node.value.trim().length === 0)
+  ) {
+    return []
+  }
+  return [formatFilterValueLabel(node.field, node.value)]
+}
+
+/**
+ * Build a structured logical summary tree suitable for rendering rich inline pill formulas
+ * in {@link RuleExecutionSummary}.
+ *
+ * @param node - Root or nested editor node.
+ * @returns Structured summary representation preserving groups, negation, and draft state.
+ */
+export function buildFilterSummaryTree(node: FilterEditorNode): FilterSummaryNode {
+  if (isEditorGroupNode(node)) {
+    return {
+      kind: 'group',
+      uid: node._uid,
+      op: node.op,
+      isNegated: node.isNegated,
+      children: node.children.map(buildFilterSummaryTree),
+    }
+  }
+  const values = buildLeafSummaryValues(node)
+  const isValueRequired = node.op !== 'is_null' && node.op !== 'not_null'
+  const isIncomplete =
+    Boolean(node.isDraft) || !node.field || (isValueRequired && values.length === 0)
+  return {
+    kind: 'leaf',
+    uid: node._uid,
+    isDraft: isIncomplete,
+    isNegated: Boolean(node.isNegated),
+    field: node.field,
+    fieldLabel: node.field ? (FIELD_SPEC_MAP.get(node.field)?.label ?? node.field) : '未选字段',
+    opLabel: getFilterOperatorLabel(node.op),
+    values,
+  }
+}
+
 function formatLeafCoreSummary(
   node: FilterEditorLeafNode,
   fieldLabel: string,
   opVerb: string,
 ): string {
   if (node.op === 'in' || node.op === 'nin') {
-    const preview = node.values.slice(0, SUMMARY_CHIP_PREVIEW_LIMIT).map(String).join(', ')
+    const preview = node.values
+      .slice(0, SUMMARY_CHIP_PREVIEW_LIMIT)
+      .map((item) => formatFilterValueLabel(node.field, item))
+      .join('、')
     const suffix =
       node.values.length > SUMMARY_CHIP_PREVIEW_LIMIT ? ` 等 ${node.values.length} 项` : ''
     return `${fieldLabel} ${opVerb} [${preview}${suffix}]`
@@ -895,14 +1060,13 @@ function formatLeafCoreSummary(
   if (node.op === 'is_null' || node.op === 'not_null') {
     return `${fieldLabel} ${opVerb}`
   }
-  const displayVal =
-    typeof node.value === 'boolean' ? (node.value ? '是' : '否') : String(node.value)
-  return `${fieldLabel} ${opVerb} ${displayVal}`
+  const displayValue = formatFilterValueLabel(node.field, node.value)
+  return `${fieldLabel} ${opVerb} ${displayValue}`
 }
 
 function summarizeLeafNode(node: FilterEditorLeafNode): string {
   if (!node.field) return '（未完成条件）'
-  const fieldLabel = FIELD_SPEC_MAP.get(node.field)?.label.split(' ')[0] ?? node.field
+  const fieldLabel = FIELD_SPEC_MAP.get(node.field)?.label ?? node.field
   const opVerb = OP_SPEC_MAP.get(node.op)?.summaryVerb ?? node.op
   const coreSummary = formatLeafCoreSummary(node, fieldLabel, opVerb)
   return node.isNegated ? `排除(${coreSummary})` : coreSummary
