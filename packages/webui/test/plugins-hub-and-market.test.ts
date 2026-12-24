@@ -277,7 +277,7 @@ describe('Step 4: Plugins Hub RPCs, npm Market, Installer, Custom UI Host & LLM 
       )
       expect(symlinkAsset.status).toBe(404)
 
-      // 6) llm/listModels & llm/discoverModels (with ${secret:*} resolution!)
+      // 6) llm/listModels & llm/discoverModels (with ${secret:*} resolution and matrix discovery!)
       const mockServer = http.createServer((req, res) => {
         if (
           req.url === '/v1/models' &&
@@ -294,17 +294,33 @@ describe('Step 4: Plugins Hub RPCs, npm Market, Installer, Custom UI Host & LLM 
           )
           return
         }
+        if (req.url === '/v1/models' && req.headers['x-api-key'] === 'sk-ant-matrix-key') {
+          res.writeHead(200, { 'Content-Type': 'application/json' })
+          res.end(
+            JSON.stringify({
+              data: [{ id: 'claude-sonnet-4-5', display_name: 'Claude Sonnet 4.5' }],
+              has_more: false,
+            }),
+          )
+          return
+        }
+        if (req.url?.startsWith('/v1beta/models')) {
+          res.writeHead(500, { 'Content-Type': 'application/json' })
+          res.end(JSON.stringify({ error: { message: 'gemini probe failed' } }))
+          return
+        }
         res.writeHead(401)
         res.end('unauthorized')
       })
       await new Promise<void>((resolve) => mockServer.listen(0, '127.0.0.1', () => resolve()))
       try {
         const addr = mockServer.address() as { readonly port: number }
+        const discoverBaseUrl = `http://127.0.0.1:${String(addr.port)}`
         const discoverRes = await rpcCall<{
           readonly items: readonly { readonly id: string }[]
         }>(webui, 'llm/discoverModels', {
           protocol: 'openai-compatible',
-          baseUrl: `http://127.0.0.1:${String(addr.port)}/v1`,
+          baseUrl: `${discoverBaseUrl}/v1`,
           apiKey: `\${secret:openai.api_key}`,
         })
         expect(discoverRes.json.ok).toBe(true)
@@ -312,6 +328,61 @@ describe('Step 4: Plugins Hub RPCs, npm Market, Installer, Custom UI Host & LLM 
           'deepseek-chat',
           'deepseek-reasoner',
         ])
+
+        // Matrix discovery across 2 working protocols (masked secret + direct key) + 1 failing endpoint.
+        const matrixRes = await rpcCall<{
+          readonly ok: boolean
+          readonly items: readonly { readonly id: string; readonly protocol?: string }[]
+          readonly models: readonly { readonly id: string; readonly protocol?: string }[]
+          readonly warnings?: readonly {
+            readonly endpointUrl: string
+            readonly protocolId?: string
+            readonly status?: number
+            readonly error: string
+          }[]
+        }>(webui, 'llm/discoverModels', {
+          baseUrl: discoverBaseUrl,
+          protocols: [
+            { id: 'openai-chat-completions', enabled: true },
+            { id: 'anthropic-messages', enabled: true },
+            { id: 'google-generate-content', enabled: true },
+          ],
+          keys: [
+            {
+              key: { masked: true, source: 'secret', ref: 'openai.api_key', value: '***' },
+              enabled: true,
+              protocols: ['openai-chat-completions'],
+            },
+            {
+              key: 'sk-ant-matrix-key',
+              enabled: true,
+              protocols: ['anthropic-messages'],
+            },
+            {
+              key: 'sk-gemini-matrix-key',
+              enabled: true,
+              protocols: ['google-generate-content'],
+            },
+          ],
+        })
+        expect(matrixRes.json.ok).toBe(true)
+        expect(matrixRes.json.result?.ok).toBe(true)
+        const discoveredModels = matrixRes.json.result?.models ?? []
+        expect(discoveredModels).toEqual(
+          expect.arrayContaining([
+            expect.objectContaining({
+              id: 'deepseek-chat',
+              protocol: expect.stringMatching(/^openai-chat/),
+            }),
+            expect.objectContaining({
+              id: 'claude-sonnet-4-5',
+              protocol: 'anthropic-messages',
+            }),
+          ]),
+        )
+        const warnings = matrixRes.json.result?.warnings ?? []
+        expect(warnings.length).toBeGreaterThanOrEqual(1)
+        expect(warnings.some((warning) => warning.status === 500)).toBe(true)
       } finally {
         await new Promise<void>((resolve) => mockServer.close(() => resolve()))
       }

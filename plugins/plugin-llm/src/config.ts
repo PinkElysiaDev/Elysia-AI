@@ -37,6 +37,7 @@ const MIN_NON_EMPTY_LENGTH = 1
 const MIN_COLLECTION_SIZE = 1
 const MIN_POSITIVE_INT = 1
 const MAX_TIMEOUT_MS = 3_600_000
+const MAX_NOTE_LENGTH = 200
 const MODEL_PATH_PARAM_KEY = 'model'
 const MODEL_PATH_PARAM_TOKEN = `{${MODEL_PATH_PARAM_KEY}}`
 const SOURCES_KEY = 'sources'
@@ -197,6 +198,7 @@ export const LlmSourceFetchEndpointSchema = z
     id: NonEmptyTrimmedStringSchema.optional().meta({ title: '端点标识' }),
     protocolId: ProtocolIdSchema.meta({ title: '协议标识' }),
     url: HttpUrlSchema.meta({ title: '模型列表地址' }),
+    note: z.string().trim().max(MAX_NOTE_LENGTH).optional().meta({ title: '备注' }),
     enabled: z.boolean().default(true).meta({ title: '启用' }),
   })
   .strict()

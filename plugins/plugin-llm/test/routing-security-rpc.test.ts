@@ -231,6 +231,98 @@ describe('@elysia-ai/plugin-llm routing, security, and RPCs', () => {
     expect(anthropicAuths).toEqual(['sk-ant-only'])
   })
 
+  it('ignores legacy config.apiKey when apiKeys[] is non-empty (EffectiveKeys authority)', async () => {
+    const seenAuths: string[] = []
+    const provider = new LlmSourceProvider({
+      config: LlmSourceItemConfigSchema.parse({
+        sourceId: 'authority-src',
+        baseUrl: 'https://api.example.com',
+        apiKey: 'sk-legacy-should-be-ignored',
+        apiKeys: [{ key: 'sk-authoritative', enabled: true }],
+        models: ['gpt-4.1'],
+      }),
+      lookupAddresses: TEST_PUBLIC_DNS_LOOKUP,
+      fetch: async (_url, init) => {
+        seenAuths.push(new Headers(init.headers).get('authorization') ?? '')
+        return createTextSseResponse('ok')
+      },
+    })
+
+    for await (const _chunk of provider.stream({
+      modelId: 'authority-src/gpt-4.1',
+      system: [],
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+      signal: new AbortController().signal,
+    })) {
+      // drain
+    }
+
+    expect(seenAuths).toEqual(['Bearer sk-authoritative'])
+  })
+
+  it('skips protocols with zero permitted keys on keyed sources while allowing keyless sources like Ollama', async () => {
+    const calledPaths: string[] = []
+    const keyedProvider = new LlmSourceProvider({
+      config: LlmSourceItemConfigSchema.parse({
+        sourceId: 'partial-keyed',
+        baseUrl: 'https://api.example.com',
+        protocolStrategy: 'native-first',
+        protocols: [
+          { protocolId: BUILTIN_PROTOCOL_IDS.ANTHROPIC_MESSAGES, enabled: true },
+          { protocolId: BUILTIN_PROTOCOL_IDS.OPENAI_CHAT, enabled: true },
+        ],
+        apiKeys: [{ key: 'sk-openai-only', protocols: [BUILTIN_PROTOCOL_IDS.OPENAI_CHAT] }],
+        models: [{ id: 'claude-4', protocolId: BUILTIN_PROTOCOL_IDS.ANTHROPIC_MESSAGES }],
+      }),
+      lookupAddresses: TEST_PUBLIC_DNS_LOOKUP,
+      fetch: async (url) => {
+        calledPaths.push(new URL(url).pathname)
+        return createTextSseResponse('skipped-anthropic')
+      },
+    })
+
+    for await (const _chunk of keyedProvider.stream({
+      modelId: 'partial-keyed/claude-4',
+      system: [],
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+      signal: new AbortController().signal,
+    })) {
+      // drain
+    }
+
+    // Anthropic has 0 permitted keys so it must be skipped instead of sending an empty auth call.
+    expect(calledPaths).toEqual(['/v1/chat/completions'])
+
+    // Keyless source (Ollama) still dispatches keylessly without skipping the protocol.
+    const ollamaPaths: string[] = []
+    const ollamaAuths: Array<string | null> = []
+    const keylessProvider = new LlmSourceProvider({
+      config: LlmSourceItemConfigSchema.parse({
+        sourceId: 'local-ollama',
+        baseUrl: 'https://ollama.example.com',
+        models: ['llama3'],
+      }),
+      lookupAddresses: TEST_PUBLIC_DNS_LOOKUP,
+      fetch: async (url, init) => {
+        ollamaPaths.push(new URL(url).pathname)
+        ollamaAuths.push(new Headers(init.headers).get('authorization'))
+        return createTextSseResponse('keyless-ok')
+      },
+    })
+
+    for await (const _chunk of keylessProvider.stream({
+      modelId: 'local-ollama/llama3',
+      system: [],
+      messages: [{ role: 'user', content: [{ type: 'text', text: 'hi' }] }],
+      signal: new AbortController().signal,
+    })) {
+      // drain
+    }
+
+    expect(ollamaPaths).toEqual(['/v1/chat/completions'])
+    expect(ollamaAuths).toEqual(['Bearer'])
+  })
+
   it(`resolves \${secret:...} live on every request and redacts secrets from thrown errors`, async () => {
     const kernel = createKernel({
       rootDir: '/virtual/plugin-llm-secret',

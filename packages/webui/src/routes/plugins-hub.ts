@@ -28,6 +28,9 @@ import {
 } from '@elysia-ai/kernel'
 import {
   type CompiledProtocol,
+  type DiscoveryFetchEndpoint,
+  type DiscoveryKeyEntry,
+  type DiscoveryProtocolEntry,
   discoverSourceModels,
   type ProtocolOperationSpec,
   ProtocolTransport,
@@ -43,6 +46,7 @@ import {
 } from '@elysia-ai/protocol-custom'
 import { z } from 'zod'
 import {
+  type LlmDiscoverModelsInput,
   type LlmSetDefaultModelInput,
   type LlmSetDefaultModelOutput,
   RpcAccessLevel,
@@ -62,6 +66,11 @@ import {
   type ControlPlanePluginEntryView,
   type ControlPlanePluginManifest,
   type ControlPlaneProjectedConfigSchema,
+  type LlmDiscoverFetchEndpointInput,
+  type LlmDiscoverKeyInput,
+  type LlmDiscoverProtocolTarget,
+  type LlmDiscoverWarningItem,
+  type LlmMatrixDiscoveredModel,
   type LlmQuickSetupInput,
   type LlmQuickSetupOutput,
   WebuiErrorCode,
@@ -136,6 +145,10 @@ const FALLBACK_PROVIDER_ID = 'default'
 const DEFAULT_TOOL_RISK_LEVEL = 'low'
 const DEFAULT_QUICK_SETUP_MODEL = 'gpt-4.1'
 const DEFAULT_CUSTOM_SOURCE_NAME = 'discovery'
+const HTTP_STATUS_IN_MESSAGE_PATTERN = /HTTP\s+(\d{3})/i
+const DECIMAL_RADIX = 10
+const ENDPOINT_SUMMARY_SEPARATOR = ', '
+const DEFAULT_FETCH_ENDPOINT_ID_PREFIX = 'fetch-'
 const AGENT_CORE_ENTRY_ID = 'core-agent'
 const FALLBACK_SYSTEM_PLUGIN_VERSION = '0.1.0'
 const DEFAULT_QUICK_SETUP_MODEL_BY_PROTOCOL: Readonly<Record<string, string>> = {
@@ -418,14 +431,45 @@ const LlmListModelsInputSchema = z
   .strict()
   .prefault({})
 
+const LlmDiscoverProtocolTargetSchema = z
+  .object({
+    id: z.string().min(MIN_NON_EMPTY_LENGTH),
+    enabled: z.boolean().optional(),
+    baseUrl: z.string().optional(),
+  })
+  .strict()
+
+const LlmDiscoverKeyEntrySchema = z
+  .object({
+    key: z.unknown(),
+    enabled: z.boolean().optional(),
+    protocols: z.array(z.string()).optional(),
+    note: z.string().optional(),
+  })
+  .strict()
+
+const LlmDiscoverFetchEndpointSchema = z
+  .object({
+    id: z.string().optional(),
+    protocolId: z.string().optional(),
+    url: z.string().min(MIN_NON_EMPTY_LENGTH),
+    enabled: z.boolean().optional(),
+    note: z.string().optional(),
+  })
+  .strict()
+
 const LlmDiscoverModelsInputSchema = z
   .object({
-    protocol: z.string().min(MIN_NON_EMPTY_LENGTH),
-    baseUrl: z.string().min(MIN_NON_EMPTY_LENGTH),
+    protocol: z.string().min(MIN_NON_EMPTY_LENGTH).optional(),
+    baseUrl: z.string().min(MIN_NON_EMPTY_LENGTH).optional(),
     apiKey: z.string().optional(),
     organization: z.string().optional(),
     headers: z.record(z.string(), z.string()).optional(),
     customProtocol: z.record(z.string(), z.unknown()).optional(),
+    customProtocols: z.record(z.string(), z.record(z.string(), z.unknown())).optional(),
+    protocols: z.array(LlmDiscoverProtocolTargetSchema).optional(),
+    keys: z.array(LlmDiscoverKeyEntrySchema).optional(),
+    fetchEndpoints: z.array(LlmDiscoverFetchEndpointSchema).optional(),
   })
   .strict()
 
@@ -543,6 +587,15 @@ const LlmListModelsOutputSchema = z
   })
   .strict()
 
+const LlmDiscoverWarningOutputSchema = z
+  .object({
+    endpointUrl: z.string(),
+    protocolId: z.string().optional(),
+    status: z.number().optional(),
+    error: z.string(),
+  })
+  .strict()
+
 const LlmDiscoverModelsOutputSchema = z
   .object({
     endpoint: z.string(),
@@ -553,9 +606,24 @@ const LlmDiscoverModelsOutputSchema = z
           displayName: z.string(),
           ownedBy: z.string().optional(),
           created: z.number().optional(),
+          protocol: z.string().optional(),
         })
         .strict(),
     ),
+    ok: z.boolean().optional(),
+    endpointUrl: z.string().optional(),
+    models: z
+      .array(
+        z
+          .object({
+            id: z.string(),
+            name: z.string().optional(),
+            protocol: z.string().optional(),
+          })
+          .strict(),
+      )
+      .optional(),
+    warnings: z.array(LlmDiscoverWarningOutputSchema).optional(),
   })
   .strict()
 
@@ -1178,19 +1246,34 @@ function parseHttpBaseUrl(rawBaseUrl: string): URL {
   return parsedUrl
 }
 
-function createDiscoveryProtocolRegistry(customProtocol?: Readonly<Record<string, unknown>>): {
+function createDiscoveryProtocolRegistry(
+  customProtocol?: Readonly<Record<string, unknown>>,
+  customProtocols?: Readonly<Record<string, Readonly<Record<string, unknown>>>>,
+): {
   readonly registry: ProtocolRegistry
   readonly registeredCustomId?: string
 } {
   const registry = new ProtocolRegistry()
-  if (customProtocol === undefined) return { registry }
+  let registeredCustomId: string | undefined
+  if (customProtocols !== undefined) {
+    for (const [entryKey, rawEntry] of Object.entries(customProtocols)) {
+      if (!isPlainRecord(rawEntry)) continue
+      try {
+        registerInlineCustomProtocol(registry, rawEntry, entryKey)
+      } catch {
+        // Ignore unverified custom protocol definitions not targeted by this discovery call.
+      }
+    }
+  }
+  if (customProtocol === undefined) return { registry, registeredCustomId }
   try {
     const registered = registerInlineCustomProtocol(
       registry,
       customProtocol,
       DEFAULT_CUSTOM_SOURCE_NAME,
     )
-    return { registry, registeredCustomId: registered.id }
+    registeredCustomId = registered.id
+    return { registry, registeredCustomId }
   } catch (error: unknown) {
     throw createWebuiError({
       code: WebuiErrorCode.RPC_INVALID_INPUT,
@@ -1200,16 +1283,24 @@ function createDiscoveryProtocolRegistry(customProtocol?: Readonly<Record<string
   }
 }
 
-function resolveCompiledProtocolForDiscovery(
+function findModelsOperation(
+  compiled: CompiledProtocol,
+): readonly [string, ProtocolOperationSpec] | undefined {
+  return Object.entries(compiled.getOperations()).find(
+    ([, operation]) => operation.kind === MODELS_OPERATION_KIND,
+  )
+}
+
+function resolveCompiledProtocolFromRegistry(
+  registry: ProtocolRegistry,
   rawProtocol: string,
-  customProtocol?: Readonly<Record<string, unknown>>,
+  registeredCustomId?: string,
 ): {
   readonly protocolId: string
   readonly compiled: CompiledProtocol
   readonly modelsOperationName: string
   readonly modelsOperation: ProtocolOperationSpec
 } {
-  const { registry, registeredCustomId } = createDiscoveryProtocolRegistry(customProtocol)
   const normalizedInput = normalizeProtocolIdentifier(rawProtocol)
   const candidateId =
     normalizedInput === ControlPlaneLlmProtocolId.CUSTOM && registeredCustomId !== undefined
@@ -1225,9 +1316,7 @@ function resolveCompiledProtocolForDiscovery(
       httpStatus: WebuiHttpStatus.BAD_REQUEST,
     })
   }
-  const foundModelsOp = Object.entries(compiled.getOperations()).find(
-    ([, operation]) => operation.kind === MODELS_OPERATION_KIND,
-  )
+  const foundModelsOp = findModelsOperation(compiled)
   if (foundModelsOp === undefined) {
     throw createWebuiError({
       code: WebuiErrorCode.RPC_INVALID_INPUT,
@@ -1241,6 +1330,19 @@ function resolveCompiledProtocolForDiscovery(
     modelsOperationName: foundModelsOp[0],
     modelsOperation: foundModelsOp[1],
   }
+}
+
+function resolveCompiledProtocolForDiscovery(
+  rawProtocol: string,
+  customProtocol?: Readonly<Record<string, unknown>>,
+): {
+  readonly protocolId: string
+  readonly compiled: CompiledProtocol
+  readonly modelsOperationName: string
+  readonly modelsOperation: ProtocolOperationSpec
+} {
+  const { registry, registeredCustomId } = createDiscoveryProtocolRegistry(customProtocol)
+  return resolveCompiledProtocolFromRegistry(registry, rawProtocol, registeredCustomId)
 }
 
 function buildDiscoveryExtraHeaders(
@@ -1264,6 +1366,7 @@ function wrapCompiledProtocolWithOperation(
   compiled: CompiledProtocol,
   operationName: string,
   overrideOperation: ProtocolOperationSpec,
+  onDecodedModel?: (modelId: string) => void,
 ): CompiledProtocol {
   const patchedOperations = {
     ...compiled.getOperations(),
@@ -1273,7 +1376,15 @@ function wrapCompiledProtocolWithOperation(
     getIdentity: () => compiled.getIdentity(),
     getLimits: () => compiled.getLimits(),
     getOperations: () => patchedOperations,
-    decodeModelPage: (opName, wire) => compiled.decodeModelPage(opName, wire),
+    decodeModelPage: (opName, wire) => {
+      const page = compiled.decodeModelPage(opName, wire)
+      if (onDecodedModel !== undefined) {
+        for (const model of page.models) {
+          onDecodedModel(model.id)
+        }
+      }
+      return page
+    },
   } as CompiledProtocol
 }
 
@@ -1327,6 +1438,413 @@ function prepareDiscoveryEndpoint(input: {
     normalizedBaseUrl,
     endpoint,
     discoveryCompiled,
+  }
+}
+
+function extractHttpStatusFromMessage(message: string): number | undefined {
+  const match = HTTP_STATUS_IN_MESSAGE_PATTERN.exec(message)
+  if (match?.[1] === undefined) return undefined
+  const parsed = Number.parseInt(match[1], DECIMAL_RADIX)
+  return Number.isFinite(parsed) ? parsed : undefined
+}
+
+function resolveMatrixKeyValue(
+  deps: BuiltinRpcRegistrationDeps,
+  rawKey: unknown,
+): { readonly value?: string; readonly error?: string } {
+  if (isMaskedSecretDescriptor(rawKey)) {
+    if (rawKey.source === 'secret' && typeof rawKey.ref === 'string') {
+      const resolved = deps.ctx.config.getSecret(rawKey.ref)
+      return resolved !== undefined && resolved.trim().length > 0
+        ? { value: resolved.trim() }
+        : { error: `密钥库中未找到引用的密钥 "${rawKey.ref}"` }
+    }
+    if (rawKey.source === 'env' && typeof rawKey.ref === 'string') {
+      const resolved = process.env[rawKey.ref]
+      return resolved !== undefined && resolved.trim().length > 0
+        ? { value: resolved.trim() }
+        : { error: `环境变量 "${rawKey.ref}" 未设置或为空` }
+    }
+    return { error: '无法解析已保存的明文掩码密钥，请重新录入或存入密钥库' }
+  }
+  if (typeof rawKey !== 'string') return {}
+  try {
+    return { value: resolveMaybeSecretApiKey(deps, rawKey) }
+  } catch (error: unknown) {
+    return { error: formatErrorMessage(error) }
+  }
+}
+
+function buildMatrixKeySlots(
+  deps: BuiltinRpcRegistrationDeps,
+  rawKeys: readonly LlmDiscoverKeyInput[] | undefined,
+  fallbackEndpoint: string,
+  warnings: LlmDiscoverWarningItem[],
+): { readonly hasKeyInput: boolean; readonly slots: DiscoveryKeyEntry[] } {
+  if (!rawKeys || rawKeys.length === 0) {
+    return { hasKeyInput: false, slots: [] }
+  }
+  const slots: DiscoveryKeyEntry[] = []
+  for (const [index, entry] of rawKeys.entries()) {
+    if (entry.enabled === false) continue
+    const resolved = resolveMatrixKeyValue(deps, entry.key)
+    if (resolved.error !== undefined) {
+      warnings.push({
+        endpointUrl: fallbackEndpoint,
+        protocolId: entry.protocols?.[0],
+        error: deps.redactor.redactString(resolved.error),
+      })
+      continue
+    }
+    if (!resolved.value) continue
+    const normalizedProtocols = entry.protocols
+      ?.map((id) => id.trim())
+      .filter((id) => id.length > 0)
+      .map((id) => normalizeProtocolIdentifier(id))
+    slots.push({
+      index,
+      value: resolved.value,
+      note: entry.note,
+      protocols: normalizedProtocols,
+    })
+  }
+  return { hasKeyInput: true, slots }
+}
+
+function buildMatrixProtocolEntries(params: {
+  readonly registry: ProtocolRegistry
+  readonly registeredCustomId?: string
+  readonly rawProtocols: readonly LlmDiscoverProtocolTarget[]
+  readonly defaultBaseUrl?: string
+  readonly hasCustomFetchEndpoints: boolean
+  readonly extraHeaders?: Readonly<Record<string, string>>
+  readonly modelProtocolById: Map<string, string>
+  readonly warnings: LlmDiscoverWarningItem[]
+}): {
+  readonly entries: DiscoveryProtocolEntry[]
+  readonly previewUrls: string[]
+} {
+  const entries: DiscoveryProtocolEntry[] = []
+  const previewUrls: string[] = []
+  const seenProtocolIds = new Set<string>()
+
+  for (const target of params.rawProtocols) {
+    if (target.enabled === false) continue
+    const candidateBaseUrl = readNonEmptyString(target.baseUrl) ?? params.defaultBaseUrl
+    if (candidateBaseUrl === undefined && !params.hasCustomFetchEndpoints) continue
+    try {
+      if (candidateBaseUrl !== undefined) {
+        parseHttpBaseUrl(candidateBaseUrl)
+      }
+      const resolved = resolveCompiledProtocolFromRegistry(
+        params.registry,
+        target.id,
+        params.registeredCustomId,
+      )
+      if (seenProtocolIds.has(resolved.protocolId)) continue
+      seenProtocolIds.add(resolved.protocolId)
+
+      const normalizedBaseUrl =
+        candidateBaseUrl !== undefined
+          ? normalizeUserOriginBaseUrl(candidateBaseUrl, resolved.modelsOperation.path)
+          : undefined
+      const effectiveOperation =
+        params.extraHeaders !== undefined
+          ? mergeOperationTransportOverrides(resolved.modelsOperation, {
+              headers: params.extraHeaders,
+            })
+          : resolved.modelsOperation
+      if (normalizedBaseUrl !== undefined) {
+        previewUrls.push(resolveTargetUrl(normalizedBaseUrl, effectiveOperation).toString())
+      }
+
+      const wrappedCompiled = wrapCompiledProtocolWithOperation(
+        resolved.compiled,
+        resolved.modelsOperationName,
+        effectiveOperation,
+        (modelId) => {
+          if (!params.modelProtocolById.has(modelId)) {
+            params.modelProtocolById.set(modelId, resolved.protocolId)
+          }
+        },
+      )
+      entries.push({
+        platform: resolved.protocolId,
+        compiled: wrappedCompiled,
+        ...(normalizedBaseUrl !== undefined ? { baseUrl: normalizedBaseUrl } : {}),
+      })
+    } catch (error: unknown) {
+      params.warnings.push({
+        endpointUrl: candidateBaseUrl ?? '',
+        protocolId: target.id,
+        error: formatErrorMessage(error),
+      })
+    }
+  }
+
+  return { entries, previewUrls }
+}
+
+function buildMatrixFetchEndpoints(params: {
+  readonly rawFetchEndpoints: readonly LlmDiscoverFetchEndpointInput[] | undefined
+  readonly protocolEntries: readonly DiscoveryProtocolEntry[]
+  readonly warnings: LlmDiscoverWarningItem[]
+}): {
+  readonly endpoints: DiscoveryFetchEndpoint[]
+  readonly previewUrls: string[]
+} {
+  if (!params.rawFetchEndpoints || params.rawFetchEndpoints.length === 0) {
+    return { endpoints: [], previewUrls: [] }
+  }
+  const entryByPlatform = new Map<string, DiscoveryProtocolEntry>(
+    params.protocolEntries.map((entry) => [entry.platform, entry]),
+  )
+  const fallbackPlatform = params.protocolEntries[0]?.platform
+  const endpoints: DiscoveryFetchEndpoint[] = []
+  const previewUrls: string[] = []
+
+  for (const [index, rawEndpoint] of params.rawFetchEndpoints.entries()) {
+    if (rawEndpoint.enabled === false) continue
+    const trimmedUrl = rawEndpoint.url.trim()
+    if (trimmedUrl.length === 0) continue
+    const platformId = rawEndpoint.protocolId
+      ? normalizeProtocolIdentifier(rawEndpoint.protocolId)
+      : fallbackPlatform
+    const matchedEntry = platformId !== undefined ? entryByPlatform.get(platformId) : undefined
+    if (platformId === undefined || matchedEntry === undefined) {
+      params.warnings.push({
+        endpointUrl: trimmedUrl,
+        protocolId: rawEndpoint.protocolId,
+        error: `未找到与拉取地址匹配的启用协议「${rawEndpoint.protocolId ?? ''}」`,
+      })
+      continue
+    }
+    try {
+      parseHttpBaseUrl(trimmedUrl)
+      const modelsOp = findModelsOperation(matchedEntry.compiled)?.[1]
+      const normalizedUrl = modelsOp
+        ? normalizeUserOriginBaseUrl(trimmedUrl, modelsOp.path)
+        : trimmedUrl
+      previewUrls.push(
+        modelsOp ? resolveTargetUrl(normalizedUrl, modelsOp).toString() : normalizedUrl,
+      )
+      endpoints.push({
+        id:
+          readNonEmptyString(rawEndpoint.id) ??
+          `${DEFAULT_FETCH_ENDPOINT_ID_PREFIX}${String(index + 1)}`,
+        platform: platformId,
+        url: normalizedUrl,
+        note: readNonEmptyString(rawEndpoint.note),
+      })
+    } catch (error: unknown) {
+      params.warnings.push({
+        endpointUrl: trimmedUrl,
+        protocolId: platformId,
+        error: formatErrorMessage(error),
+      })
+    }
+  }
+
+  return { endpoints, previewUrls }
+}
+
+function buildMatrixDiscoveryResult(params: {
+  readonly endpointUrl: string
+  readonly ok: boolean
+  readonly models: readonly LlmMatrixDiscoveredModel[]
+  readonly warnings: readonly LlmDiscoverWarningItem[]
+}) {
+  const items: ControlPlaneDiscoveredModelItem[] = params.models.map((model) =>
+    Object.freeze({
+      id: model.id,
+      displayName: readNonEmptyString(model.name) ?? model.id,
+      ...(model.protocol !== undefined ? { protocol: model.protocol } : {}),
+    }),
+  )
+  return {
+    endpoint: params.endpointUrl,
+    items,
+    ok: params.ok,
+    endpointUrl: params.endpointUrl,
+    models: params.models.map((model) => ({ ...model })),
+    ...(params.warnings.length > 0
+      ? { warnings: params.warnings.map((warning) => ({ ...warning })) }
+      : {}),
+  }
+}
+
+function buildFailedMatrixDiscoveryResult(
+  endpointUrl: string,
+  warnings: readonly LlmDiscoverWarningItem[],
+  fallbackError: string,
+) {
+  return buildMatrixDiscoveryResult({
+    endpointUrl,
+    ok: false,
+    models: [],
+    warnings: warnings.length > 0 ? warnings : [{ endpointUrl, error: fallbackError }],
+  })
+}
+
+function appendMatrixDiscoveryOutcomeWarnings(
+  deps: BuiltinRpcRegistrationDeps,
+  discovery: Awaited<ReturnType<typeof discoverSourceModels>>,
+  summaryEndpoint: string,
+  warnings: LlmDiscoverWarningItem[],
+): void {
+  const targetErrorMessages = new Set<string>()
+  for (const targetOutcome of discovery.targets) {
+    if (!targetOutcome.error) continue
+    const safeError = deps.redactor.redactString(targetOutcome.error)
+    targetErrorMessages.add(safeError)
+    const status = extractHttpStatusFromMessage(safeError)
+    warnings.push({
+      endpointUrl: targetOutcome.url,
+      protocolId: targetOutcome.platform,
+      ...(status !== undefined ? { status } : {}),
+      error: safeError,
+    })
+  }
+  for (const keyOutcome of discovery.keys) {
+    if (!keyOutcome.error) continue
+    const safeError = deps.redactor.redactString(keyOutcome.error)
+    if (targetErrorMessages.has(safeError)) continue
+    warnings.push({
+      endpointUrl: summaryEndpoint,
+      protocolId: keyOutcome.protocols?.[0],
+      error: safeError,
+    })
+  }
+}
+
+async function executeMatrixModelDiscovery(
+  deps: BuiltinRpcRegistrationDeps,
+  input: LlmDiscoverModelsInput,
+  parentSignal: AbortSignal,
+  timeoutMs: number,
+) {
+  const { registry, registeredCustomId } = createDiscoveryProtocolRegistry(
+    input.customProtocol,
+    input.customProtocols,
+  )
+  const extraHeaders = buildDiscoveryExtraHeaders(input.organization, input.headers)
+  const rawProtocols: readonly LlmDiscoverProtocolTarget[] =
+    input.protocols && input.protocols.length > 0
+      ? input.protocols
+      : input.protocol !== undefined
+        ? [{ id: input.protocol, enabled: true, baseUrl: input.baseUrl }]
+        : []
+  const warnings: LlmDiscoverWarningItem[] = []
+  const modelProtocolById = new Map<string, string>()
+  const defaultBaseUrl = readNonEmptyString(input.baseUrl)
+
+  const hasCustomFetchInput = Boolean(input.fetchEndpoints && input.fetchEndpoints.length > 0)
+  const { entries: protocolEntries, previewUrls: protocolPreviewUrls } = buildMatrixProtocolEntries(
+    {
+      registry,
+      registeredCustomId,
+      rawProtocols,
+      defaultBaseUrl,
+      hasCustomFetchEndpoints: hasCustomFetchInput,
+      extraHeaders,
+      modelProtocolById,
+      warnings,
+    },
+  )
+
+  const { endpoints: fetchEndpoints, previewUrls: customPreviewUrls } = buildMatrixFetchEndpoints({
+    rawFetchEndpoints: input.fetchEndpoints,
+    protocolEntries,
+    warnings,
+  })
+  const activePreviewUrls = customPreviewUrls.length > 0 ? customPreviewUrls : protocolPreviewUrls
+  const summaryEndpoint =
+    activePreviewUrls.length > 0
+      ? [...new Set(activePreviewUrls)].join(ENDPOINT_SUMMARY_SEPARATOR)
+      : (defaultBaseUrl ?? '')
+
+  if (protocolEntries.length === 0) {
+    return buildFailedMatrixDiscoveryResult(
+      summaryEndpoint,
+      warnings,
+      '没有可用于模型发现的启用协议',
+    )
+  }
+  if (hasCustomFetchInput && fetchEndpoints.length === 0) {
+    return buildFailedMatrixDiscoveryResult(
+      summaryEndpoint,
+      warnings,
+      '自定义模型拉取地址均无效或已停用',
+    )
+  }
+
+  const { hasKeyInput, slots: keySlots } = buildMatrixKeySlots(
+    deps,
+    input.keys,
+    summaryEndpoint,
+    warnings,
+  )
+  if (hasKeyInput && keySlots.length === 0) {
+    return buildFailedMatrixDiscoveryResult(
+      summaryEndpoint,
+      warnings,
+      '没有可用的 API Key（均为空或已停用）',
+    )
+  }
+
+  const fallbackApiKey = hasKeyInput ? undefined : resolveMaybeSecretApiKey(deps, input.apiKey)
+  const transport = new ProtocolTransport({
+    timeoutMs,
+    maxBodyBytes: DISCOVER_MODELS_MAX_BYTES,
+    canAllowLoopback: true,
+  })
+  const signal = AbortSignal.any([parentSignal, AbortSignal.timeout(timeoutMs)])
+
+  try {
+    const discovery = await discoverSourceModels({
+      sourceName: DEFAULT_CUSTOM_SOURCE_NAME,
+      baseUrl: defaultBaseUrl,
+      apiKey: fallbackApiKey,
+      protocols: protocolEntries,
+      ...(fetchEndpoints.length > 0 ? { fetchEndpoints } : {}),
+      ...(hasKeyInput ? { keys: keySlots } : {}),
+      transport,
+      signal,
+    })
+
+    appendMatrixDiscoveryOutcomeWarnings(deps, discovery, summaryEndpoint, warnings)
+
+    const models = discovery.models
+      .map((model) => {
+        const protocol = modelProtocolById.get(model.id)
+        return Object.freeze({
+          id: model.id,
+          name: readNonEmptyString(model.name) ?? model.id,
+          ...(protocol !== undefined ? { protocol } : {}),
+        })
+      })
+      .sort((left, right) => left.id.localeCompare(right.id))
+
+    return buildMatrixDiscoveryResult({
+      endpointUrl: summaryEndpoint,
+      ok: true,
+      models,
+      warnings,
+    })
+  } catch (error: unknown) {
+    const safeError = deps.redactor.redactString(formatErrorMessage(error))
+    const status = extractHttpStatusFromMessage(safeError)
+    warnings.push({
+      endpointUrl: summaryEndpoint,
+      ...(status !== undefined ? { status } : {}),
+      error: safeError,
+    })
+    return buildMatrixDiscoveryResult({
+      endpointUrl: summaryEndpoint,
+      ok: false,
+      models: [],
+      warnings,
+    })
   }
 }
 
@@ -2500,20 +3018,48 @@ function registerLlmAndAgentIntrospectionRpcs(
     deps.registerRpc({
       namespace: 'llm',
       method: 'discoverModels',
-      summary: '探测模型服务接口以获取可用模型列表',
+      summary: '探测模型服务接口以获取可用模型列表（支持多协议与多密钥矩阵发现）',
       access: RpcAccessLevel.OWNER,
       input: LlmDiscoverModelsInputSchema,
       output: LlmDiscoverModelsOutputSchema,
       handler: async (input, rpcCtx) => {
+        const isMatrixMode =
+          (input.protocols !== undefined && input.protocols.length > 0) ||
+          (input.fetchEndpoints !== undefined && input.fetchEndpoints.length > 0) ||
+          (input.keys !== undefined && input.keys.length > 0)
+        if (isMatrixMode) {
+          return executeMatrixModelDiscovery(deps, input, rpcCtx.signal, DISCOVER_MODELS_TIMEOUT_MS)
+        }
+        if (input.protocol === undefined || input.baseUrl === undefined) {
+          throw createWebuiError({
+            code: WebuiErrorCode.RPC_INVALID_INPUT,
+            message: '请提供 protocol 与 baseUrl，或传入 protocols / fetchEndpoints 进行矩阵探测',
+            httpStatus: WebuiHttpStatus.BAD_REQUEST,
+          })
+        }
         const discovered = await fetchDiscoveredModels(
           deps,
-          input,
+          {
+            protocol: input.protocol,
+            baseUrl: input.baseUrl,
+            apiKey: input.apiKey,
+            organization: input.organization,
+            headers: input.headers,
+            customProtocol: input.customProtocol,
+          },
           rpcCtx.signal,
           DISCOVER_MODELS_TIMEOUT_MS,
         )
         return {
           endpoint: discovered.endpoint,
           items: [...discovered.items],
+          ok: true,
+          endpointUrl: discovered.endpoint,
+          models: discovered.items.map((item) => ({
+            id: item.id,
+            name: item.displayName,
+            protocol: input.protocol,
+          })),
         }
       },
     }),

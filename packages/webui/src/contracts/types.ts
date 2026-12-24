@@ -1082,6 +1082,79 @@ export interface ControlPlaneDiscoveredModelItem {
   readonly displayName: string
   readonly ownedBy?: string
   readonly created?: number
+  /** Discovered native protocol identifier when returned by matrix discovery. */
+  readonly protocol?: string
+}
+
+/** Bound protocol target accepted by matrix `llm/discoverModels`. */
+export interface LlmDiscoverProtocolTarget {
+  readonly id: string
+  readonly enabled?: boolean
+  readonly baseUrl?: string
+}
+
+/** Masked secret descriptor returned by `config.getMasked` and accepted by `llm/discoverModels`. */
+export interface LlmDiscoverMaskedSecretDescriptor {
+  readonly masked: true
+  readonly source: 'secret' | 'env' | 'plaintext'
+  readonly ref?: string
+  readonly value: string
+}
+
+/** Per-protocol API key entry accepted by matrix `llm/discoverModels`. */
+export interface LlmDiscoverKeyInput {
+  readonly key: unknown
+  readonly enabled?: boolean
+  readonly protocols?: readonly string[]
+  readonly note?: string
+}
+
+/** Custom fetch endpoint override accepted by matrix `llm/discoverModels`. */
+export interface LlmDiscoverFetchEndpointInput {
+  readonly id?: string
+  readonly protocolId?: string
+  readonly url: string
+  readonly enabled?: boolean
+  readonly note?: string
+}
+
+/** Per-protocol or per-endpoint warning emitted by matrix `llm/discoverModels`. */
+export interface LlmDiscoverWarningItem {
+  readonly endpointUrl: string
+  readonly protocolId?: string
+  readonly status?: number
+  readonly error: string
+}
+
+/** Compact model record returned alongside `items` by matrix `llm/discoverModels`. */
+export interface LlmMatrixDiscoveredModel {
+  readonly id: string
+  readonly name?: string
+  readonly protocol?: string
+}
+
+/** Extended matrix discovery input payload accepted by `llm/discoverModels`. */
+export interface LlmMatrixDiscoverModelsInput {
+  readonly protocol?: ControlPlaneLlmProtocolInput
+  readonly baseUrl?: string
+  readonly apiKey?: string
+  readonly organization?: string
+  readonly headers?: Readonly<Record<string, string>>
+  readonly customProtocol?: Readonly<Record<string, unknown>>
+  readonly customProtocols?: Readonly<Record<string, Readonly<Record<string, unknown>>>>
+  readonly protocols?: readonly LlmDiscoverProtocolTarget[]
+  readonly keys?: readonly LlmDiscoverKeyInput[]
+  readonly fetchEndpoints?: readonly LlmDiscoverFetchEndpointInput[]
+}
+
+/** Extended matrix discovery output payload returned by `llm/discoverModels`. */
+export interface LlmMatrixDiscoverModelsOutput {
+  readonly endpoint: string
+  readonly items: readonly ControlPlaneDiscoveredModelItem[]
+  readonly ok: boolean
+  readonly endpointUrl: string
+  readonly models: readonly LlmMatrixDiscoveredModel[]
+  readonly warnings?: readonly LlmDiscoverWarningItem[]
 }
 
 /** Registered Agent tool metadata item returned by `agent/listTools`. */

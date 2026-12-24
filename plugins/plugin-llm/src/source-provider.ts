@@ -77,6 +77,7 @@ const HTTP_STATUS_ABORTED = 499
 const HTTP_STATUS_BAD_GATEWAY = 502
 const HTTP_STATUS_SERVICE_UNAVAILABLE = 503
 const DEFAULT_MAX_BODY_BYTES = 16 * 1024 * 1024
+const KEYLESS_CREDENTIAL = ''
 const UTF8_DECODER = new TextDecoder()
 
 const PRIVATE_NETWORK_CIDRS: ReadonlySet<string> = new Set([
@@ -443,10 +444,14 @@ export class LlmSourceProvider implements LlmProvider {
     const { protocolGroups, redactor } = this.expandProtocolGroups(modelSpec)
 
     if (protocolGroups.length === 0) {
+      const hasEnabledProtocol = this.config.protocols.some((entry) => entry.enabled)
+      const message = hasEnabledProtocol
+        ? `Model source "${this.config.sourceId}" has no enabled protocol endpoint with an available API key`
+        : `Model source "${this.config.sourceId}" has no enabled protocol endpoints`
       throw new ElysiaError({
         code: LlmErrorCode.UPSTREAM_ERROR,
         domain: ErrorDomain.AGENT,
-        message: `Model source "${this.config.sourceId}" has no enabled protocol endpoints`,
+        message,
         httpStatus: HTTP_STATUS_BAD_GATEWAY,
         retryable: false,
         details: { modelId: request.modelId },
@@ -509,34 +514,50 @@ export class LlmSourceProvider implements LlmProvider {
     return [...preferred, ...fallback]
   }
 
-  private resolveRawProtocolCredentials(protocolId: string, collectedSecrets: string[]): string[] {
+  private hasAnyConfiguredKey(): boolean {
+    if (this.config.apiKeys.length > 0) {
+      return this.config.apiKeys.some((entry) => entry.key.trim().length > 0)
+    }
+    return typeof this.config.apiKey === 'string' && this.config.apiKey.trim().length > 0
+  }
+
+  private resolveRawProtocolCredentials(
+    protocolId: string,
+    hasAnyConfiguredKey: boolean,
+    collectedSecrets: string[],
+  ): string[] {
     const configService = this.getConfigService()
     const rawPool: string[] = []
 
-    for (const entry of this.config.apiKeys) {
-      if (!entry.enabled) continue
-      const isProtocolAllowed =
-        !entry.protocols || entry.protocols.length === 0 || entry.protocols.includes(protocolId)
-      if (!isProtocolAllowed) continue
-      const resolved = resolveDynamicCredential(entry.key, configService, this.env)
-      if (resolved) {
+    // apiKeys[] is authoritative when non-empty; legacy apiKey is only a fallback.
+    if (this.config.apiKeys.length > 0) {
+      for (const entry of this.config.apiKeys) {
+        if (!entry.enabled) continue
+        const isProtocolAllowed =
+          !entry.protocols || entry.protocols.length === 0 || entry.protocols.includes(protocolId)
+        if (!isProtocolAllowed) continue
+        const resolved = resolveDynamicCredential(entry.key, configService, this.env)
+        if (!resolved) continue
         collectedSecrets.push(resolved)
-        rawPool.push(resolved)
+        if (!rawPool.includes(resolved)) {
+          rawPool.push(resolved)
+        }
       }
+      if (rawPool.length > 0) return rawPool
+      return hasAnyConfiguredKey ? [] : [KEYLESS_CREDENTIAL]
     }
 
     if (this.config.apiKey) {
       const resolvedSingle = resolveDynamicCredential(this.config.apiKey, configService, this.env)
       if (resolvedSingle) {
         collectedSecrets.push(resolvedSingle)
-        if (!rawPool.includes(resolvedSingle)) {
-          rawPool.push(resolvedSingle)
-        }
+        return [resolvedSingle]
       }
+      return []
     }
 
-    // Allow keyless local endpoints such as Ollama when no credential is configured.
-    return rawPool.length === 0 ? [''] : rawPool
+    // Neither apiKeys[] nor legacy apiKey is configured: allow keyless local endpoints (e.g., Ollama).
+    return [KEYLESS_CREDENTIAL]
   }
 
   private orderProtocolCredentials(protocolId: string, rawPool: readonly string[]): string[] {
@@ -567,11 +588,22 @@ export class LlmSourceProvider implements LlmProvider {
       }
     }
 
-    const protocolGroups: ProtocolCandidateGroup[] = orderedProtocols.map((protocol) => ({
-      protocol,
-      baseUrl: protocol.baseUrl ?? this.config.baseUrl,
-      rawCredentials: this.resolveRawProtocolCredentials(protocol.protocolId, secretValues),
-    }))
+    const hasAnyConfiguredKey = this.hasAnyConfiguredKey()
+    const protocolGroups: ProtocolCandidateGroup[] = []
+    for (const protocol of orderedProtocols) {
+      const rawCredentials = this.resolveRawProtocolCredentials(
+        protocol.protocolId,
+        hasAnyConfiguredKey,
+        secretValues,
+      )
+      // Skip protocols with zero permitted keys on keyed sources to avoid doomed unauthenticated calls.
+      if (rawCredentials.length === 0) continue
+      protocolGroups.push({
+        protocol,
+        baseUrl: protocol.baseUrl ?? this.config.baseUrl,
+        rawCredentials,
+      })
+    }
 
     return {
       protocolGroups,

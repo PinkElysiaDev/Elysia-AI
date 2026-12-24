@@ -52,6 +52,11 @@ import type {
   FilterAst,
   FilterEvalInput,
   FilterExplainResponse,
+  LlmDiscoverFetchEndpointInput,
+  LlmDiscoverKeyInput,
+  LlmDiscoverProtocolTarget,
+  LlmDiscoverWarningItem,
+  LlmMatrixDiscoveredModel,
   LlmQuickSetupInput,
   LlmQuickSetupOutput,
   McpAppDescriptor,
@@ -1037,21 +1042,29 @@ export interface LlmListModelsOutput {
   readonly items: readonly ControlPlaneLlmModelItem[]
 }
 
-/** Input payload for `llm/discoverModels`. */
+/** Input payload for `llm/discoverModels` (single-protocol or multi-protocol matrix). */
 export interface LlmDiscoverModelsInput {
-  readonly protocol: ControlPlaneLlmProtocolInput
-  readonly baseUrl: string
+  readonly protocol?: ControlPlaneLlmProtocolInput
+  readonly baseUrl?: string
   /** Literal API key or `${secret:key}` / `${env:key}` reference resolved server-side. */
   readonly apiKey?: string
   readonly organization?: string
   readonly headers?: Readonly<Record<string, string>>
   readonly customProtocol?: Readonly<Record<string, unknown>>
+  readonly customProtocols?: Readonly<Record<string, Readonly<Record<string, unknown>>>>
+  readonly protocols?: readonly LlmDiscoverProtocolTarget[]
+  readonly keys?: readonly LlmDiscoverKeyInput[]
+  readonly fetchEndpoints?: readonly LlmDiscoverFetchEndpointInput[]
 }
 
 /** Output payload for `llm/discoverModels`. */
 export interface LlmDiscoverModelsOutput {
   readonly endpoint: string
   readonly items: readonly ControlPlaneDiscoveredModelItem[]
+  readonly ok?: boolean
+  readonly endpointUrl?: string
+  readonly models?: readonly LlmMatrixDiscoveredModel[]
+  readonly warnings?: readonly LlmDiscoverWarningItem[]
 }
 
 /** Input payload for `llm/setDefaultModel`. */
