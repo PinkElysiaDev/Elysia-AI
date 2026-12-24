@@ -244,6 +244,72 @@ describe('FiltersPage persisted channel_rules CRUD (W2-H1)', () => {
     })
     await waitFor(() => expect(screen.queryByText('plugin-jukebox')).toBeNull())
   })
+
+  it('returns FiltersPage to clean non-dirty state after rule edit A -> B -> A despite monotonic _uid changes', async () => {
+    const storedRule: ControlPlaneChannelRule = {
+      id: 'rule-clean-1',
+      scopeType: 'guild',
+      scopeId: '10086',
+      pluginId: 'plugin-jukebox',
+      enabled: true,
+      filter: { op: 'eq', field: 'platform', value: 'onebot' },
+      updatedBy: 'webui:owner',
+      updatedAt: 1000,
+    }
+    const rpcClient = createMockRpcClient(async (rpcKey, input) => {
+      if (rpcKey === 'filters/listChannelRules') {
+        return { items: [storedRule] } as BuiltinRpcContractMap[typeof rpcKey]['output']
+      }
+      if (rpcKey === 'plugins/catalog') {
+        return {
+          rev: 1,
+          schemaVersion: 2,
+          items: [
+            {
+              manifest: { displayName: '点歌台' },
+              entries: [{ id: 'plugin-jukebox' }],
+            },
+          ],
+        } as unknown as BuiltinRpcContractMap[typeof rpcKey]['output']
+      }
+      if (rpcKey === 'filters/explain') {
+        const explainInput = input as BuiltinRpcContractMap['filters/explain']['input']
+        const tree = filterExplainLocal.explainFilterAstLocal(explainInput.ast, explainInput.input)
+        return {
+          matched: tree.matched,
+          elapsedUs: 5,
+          tree,
+        } as BuiltinRpcContractMap[typeof rpcKey]['output']
+      }
+      throw new Error(`Unexpected RPC: ${rpcKey}`)
+    })
+
+    render(
+      <QueryClientProvider client={createTestQueryClient()}>
+        <FiltersPage rpcClient={rpcClient} />
+      </QueryClientProvider>,
+    )
+
+    fireEvent.click(await screen.findByText('plugin-jukebox'))
+
+    // Edit value A -> B -> A (and toggle mode conditional -> unrestricted -> conditional -> new _uid).
+    const valueInput = screen.getByLabelText('条件值')
+    fireEvent.change(valueInput, { target: { value: 'discord' } })
+    fireEvent.change(valueInput, { target: { value: 'onebot' } })
+
+    // Because semantic AST matches baseline, clicking 新建规则 must NOT open the discard dialog.
+    fireEvent.click(screen.getByText('新建规则'))
+    expect(screen.queryByTestId('studio-confirm-dialog')).toBeNull()
+
+    // Select rule again, delete leaf and re-add identical leaf (fresh monotonic _uid), still clean!
+    fireEvent.click(screen.getByText('plugin-jukebox'))
+    fireEvent.click(screen.getByLabelText('删除条件'))
+    fireEvent.click(screen.getByRole('button', { name: '添加条件' }))
+    fireEvent.change(screen.getByLabelText('条件字段'), { target: { value: 'platform' } })
+    fireEvent.change(screen.getByLabelText('条件值'), { target: { value: 'onebot' } })
+    fireEvent.click(screen.getByText('新建规则'))
+    expect(screen.queryByTestId('studio-confirm-dialog')).toBeNull()
+  })
 })
 
 describe('W2-N1 local regex safety guard calibration & 33-case ReDoS suite', () => {

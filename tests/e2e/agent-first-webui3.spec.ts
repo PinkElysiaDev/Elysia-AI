@@ -500,9 +500,12 @@ test.describe('WebUI 3.0 Agent-First Onboarding & Per-Plugin Workbench E2E', () 
     await page.getByTestId(`sidebar-plugin-${DEMO_SCOPE_PLUGIN}`).click()
     await expect(page).toHaveURL(buildPluginUrlPattern(DEMO_SCOPE_PLUGIN))
     await page.getByRole('tab', { name: '生效范围与过滤' }).click()
-    await page.getByRole('button', { name: /指定空间 \/ 频道白名单/ }).click()
-    await page.getByLabel('批量输入空间或群组 ID').fill('10086, 20002')
-    await page.getByLabel('批量输入空间或群组 ID').press('Enter')
+    await page.getByTestId('plugin-scope-policy-mode-conditional').click()
+    await page.getByLabel('条件字段').selectOption('guildId')
+    await page.getByLabel('操作符').selectOption('in')
+    await page.getByLabel('批量粘贴或输入集合项').fill('10086, 20002')
+    await page.getByLabel('批量粘贴或输入集合项').press('Enter')
+    await expect(page.getByTestId('filter-scope-venn')).toBeVisible()
     await page.getByTestId('plugin-scope-save-btn').click()
     await expect(page.getByRole('status')).toContainText(DEMO_SCOPE_ENTRY_ID)
 
@@ -511,9 +514,14 @@ test.describe('WebUI 3.0 Agent-First Onboarding & Per-Plugin Workbench E2E', () 
     }>(server.workspace, CONFIG_FILENAME)
     const demoEntry = savedConfigDocument.entries.find((entry) => entry.id === DEMO_SCOPE_ENTRY_ID)
     expect(demoEntry?.filter).toEqual({
-      op: 'in',
-      field: 'guildId',
-      values: ['10086', '20002'],
+      op: 'and',
+      children: [
+        {
+          op: 'in',
+          field: 'guildId',
+          values: ['10086', '20002'],
+        },
+      ],
     })
   })
 
@@ -685,8 +693,26 @@ test.describe('WebUI 3.0 Agent-First Onboarding & Per-Plugin Workbench E2E', () 
       expect(popoverBox.x).toBeGreaterThanOrEqual(outlineBtnBox.x + outlineBtnBox.width - 2)
       expect(popoverBox.x + popoverBox.width).toBeLessThanOrEqual(1720)
     }
-    await page.keyboard.press('Escape')
 
+    // Persistent 分区目录: clicking an outline item or <main> keeps it open; Escape closes it.
+    await dockPopover.locator('[data-testid^="floating-outline-item-"]').first().click()
+    await expect(dockPopover).toBeVisible()
+    await page.locator('main').click({ position: { x: 24, y: 24 } })
+    await expect(dockPopover).toBeVisible()
+    await page.keyboard.press('Escape')
+    await expect(dockPopover).toHaveCount(0)
+
+    // Verify A -> B -> A semantic dirty auto-clear in the browser (no leave dialog).
+    const localeInput = page.locator('[data-field-path="defaultLocale"] input')
+    await localeInput.fill('en-US')
+    await localeInput.fill('zh-CN')
+    await page.getByTestId(`sidebar-plugin-${PLUGIN_DATABASE}`).click()
+    await expect(page.getByTestId('studio-confirm-dialog')).toHaveCount(0)
+    await expect(page).toHaveURL(buildPluginUrlPattern(PLUGIN_DATABASE))
+
+    // Navigate back to runtime and verify real unsaved edit triggers the centered diff dialog.
+    await page.getByTestId(`sidebar-plugin-${PLUGIN_RUNTIME}`).click()
+    await expect(page).toHaveURL(buildPluginUrlPattern(PLUGIN_RUNTIME))
     await page.locator('[data-field-path="defaultLocale"] input').fill('en-US')
     await page.getByTestId(`sidebar-plugin-${PLUGIN_DATABASE}`).click()
 
@@ -713,8 +739,7 @@ test.describe('WebUI 3.0 Agent-First Onboarding & Per-Plugin Workbench E2E', () 
     await page.getByTestId('studio-confirm-accept').click()
 
     await expect(page).toHaveURL(buildPluginUrlPattern(PLUGIN_BOT_AGENT))
-    await expect(page.getByRole('button', { name: /全平台与场景/ })).toBeVisible()
-    await expect(page.getByRole('button', { name: /按接入平台限定/ })).toBeVisible()
-    await expect(page.getByText('作用域特例覆写')).toBeVisible()
+    await expect(page.getByTestId('plugin-scope-policy-mode')).toBeVisible()
+    await expect(page.getByTestId('filter-scope-venn')).toBeVisible()
   })
 })

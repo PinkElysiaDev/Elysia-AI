@@ -70,8 +70,7 @@ const EXISTING_SESSION_KEY = 'webui:existing'
 const HISTORY_BUTTON_LABEL = '会话历史'
 const NEW_CHAT_BUTTON_LABEL = '新对话'
 const DEMO_GUILD_SCOPE_ID = 'onebot:777'
-const DEMO_NEW_GUILD_SCOPE_ID = 'onebot:888'
-const DEMO_GUILD_RULE_TEXT = `guild:${DEMO_GUILD_SCOPE_ID}`
+const LIVE_STUDIO_SCOPE_DRAFT_ID = 'plugin-scope:live-studio'
 
 const TEST_OWNER_PRINCIPAL = {
   id: 'u-owner',
@@ -155,8 +154,10 @@ function createTestQueryClient(): QueryClient {
   })
 }
 
-function renderWithQueryClient(element: JSX.Element): void {
-  render(<QueryClientProvider client={createTestQueryClient()}>{element}</QueryClientProvider>)
+function renderWithQueryClient(element: JSX.Element): ReturnType<typeof render> {
+  return render(
+    <QueryClientProvider client={createTestQueryClient()}>{element}</QueryClientProvider>,
+  )
 }
 
 function buildDefaultManifest(overrides: Partial<RpcManifest> = {}): RpcManifest {
@@ -1103,7 +1104,7 @@ describe('filter-preset-codec.ts & PluginScopeFilterPanel 3-layer scope editor',
     })
   })
 
-  it('saves Layer 1 allowlist with bulk paste & platform filter, manages Layer 2 rules, and runs Layer 3 dry-run', async () => {
+  it('supports 2-state direct RuleBuilder authoring, A->B->A semantic dirty reset, legacy rules notice, Venn diagram, and dry-run', async () => {
     const updateCalls: BuiltinRpcContractMap['plugins/updateEntry']['input'][] = []
     const saveRuleCalls: BuiltinRpcContractMap['filters/saveChannelRule']['input'][] = []
     const deleteRuleCalls: BuiltinRpcContractMap['filters/deleteChannelRule']['input'][] = []
@@ -1128,7 +1129,7 @@ describe('filter-preset-codec.ts & PluginScopeFilterPanel 3-layer scope editor',
       dryRunCalls,
     })
 
-    renderWithQueryClient(
+    const firstRender = renderWithQueryClient(
       <PluginScopeFilterPanel
         entry={entry}
         expectedRev={INITIAL_SCOPE_REV}
@@ -1136,14 +1137,51 @@ describe('filter-preset-codec.ts & PluginScopeFilterPanel 3-layer scope editor',
       />,
     )
 
-    fireEvent.click(screen.getByRole('button', { name: /指定空间 \/ 频道白名单/ }))
-    const pasteInput = screen.getByLabelText('批量输入空间或群组 ID')
-    fireEvent.paste(pasteInput, {
+    // Initial unrestricted state displays summary, Venn diagram, and legacy DB rules banner.
+    expect(
+      screen.getByTestId('plugin-scope-policy-mode-unrestricted').getAttribute('aria-pressed'),
+    ).toBe('true')
+    expect(screen.getByTestId('rule-summary')).toBeTruthy()
+    expect(screen.getByTestId('filter-scope-venn')).toBeTruthy()
+    expect(await screen.findByTestId('plugin-scope-legacy-rules-notice')).toBeTruthy()
+
+    // A -> B -> A semantic dirty reset on policy mode toggle.
+    fireEvent.click(screen.getByTestId('plugin-scope-policy-mode-conditional'))
+    await waitFor(() =>
+      expect(Boolean(useStudioStore.getState().unsavedDrafts[LIVE_STUDIO_SCOPE_DRAFT_ID])).toBe(
+        true,
+      ),
+    )
+    fireEvent.click(screen.getByTestId('plugin-scope-policy-mode-unrestricted'))
+    await waitFor(() =>
+      expect(useStudioStore.getState().unsavedDrafts[LIVE_STUDIO_SCOPE_DRAFT_ID]).toBeUndefined(),
+    )
+
+    // Switch back to conditional mode and author `platform in ['onebot'] AND guildId in ['10086', '20001']`.
+    fireEvent.click(screen.getByTestId('plugin-scope-policy-mode-conditional'))
+    const fieldSelects = screen.getAllByLabelText('条件字段')
+    fireEvent.change(fieldSelects[0] as HTMLSelectElement, { target: { value: 'platform' } })
+    fireEvent.change(screen.getAllByLabelText('操作符')[0] as HTMLSelectElement, {
+      target: { value: 'in' },
+    })
+    const platformInput = screen.getAllByLabelText('批量粘贴或输入集合项')[0] as HTMLInputElement
+    fireEvent.change(platformInput, { target: { value: 'onebot' } })
+    fireEvent.keyDown(platformInput, { key: 'Enter', code: 'Enter' })
+
+    fireEvent.click(screen.getByRole('button', { name: '添加条件' }))
+    fireEvent.change(screen.getAllByLabelText('条件字段')[1] as HTMLSelectElement, {
+      target: { value: 'guildId' },
+    })
+    fireEvent.change(screen.getAllByLabelText('操作符')[1] as HTMLSelectElement, {
+      target: { value: 'in' },
+    })
+    const guildInput = screen.getAllByLabelText('批量粘贴或输入集合项')[1] as HTMLInputElement
+    fireEvent.paste(guildInput, {
       clipboardData: { getData: () => '10086, 20001\n10086' },
     })
-    fireEvent.click(screen.getByLabelText('onebot'))
-    fireEvent.click(screen.getByTestId('plugin-scope-save-btn'))
 
+    // Save conditional filter AST.
+    fireEvent.click(screen.getByTestId('plugin-scope-save-btn'))
     await waitFor(() => expect(updateCalls).toHaveLength(1))
     expect(updateCalls[0]).toMatchObject({
       expectedRev: INITIAL_SCOPE_REV,
@@ -1159,44 +1197,41 @@ describe('filter-preset-codec.ts & PluginScopeFilterPanel 3-layer scope editor',
       },
     })
 
-    expect(await screen.findByText(DEMO_GUILD_RULE_TEXT)).toBeTruthy()
-    fireEvent.change(screen.getByLabelText('特例作用域 ID'), {
-      target: { value: DEMO_NEW_GUILD_SCOPE_ID },
-    })
-    fireEvent.click(screen.getByRole('button', { name: '添加特例' }))
-    await waitFor(() => expect(saveRuleCalls).toHaveLength(1))
-    expect(saveRuleCalls[0]).toMatchObject({
-      scopeType: 'guild',
-      scopeId: DEMO_NEW_GUILD_SCOPE_ID,
-      pluginId: 'live-studio',
-      enabled: true,
-    })
-
-    const existingRuleRow = (await screen.findByText(DEMO_GUILD_RULE_TEXT)).parentElement
-      ?.parentElement as HTMLElement
-    fireEvent.click(within(existingRuleRow).getByRole('button', { name: '改为停用' }))
-    await waitFor(() => expect(saveRuleCalls).toHaveLength(2))
-    expect(saveRuleCalls[1]).toMatchObject({
-      scopeType: 'guild',
-      scopeId: DEMO_GUILD_SCOPE_ID,
-      pluginId: 'live-studio',
-      enabled: false,
-    })
-
-    fireEvent.click(screen.getByRole('button', { name: `删除特例 ${DEMO_GUILD_SCOPE_ID}` }))
-    await waitFor(() => expect(deleteRuleCalls).toHaveLength(1))
-    expect(deleteRuleCalls[0]).toMatchObject({
-      scopeType: 'guild',
-      scopeId: DEMO_GUILD_SCOPE_ID,
-      pluginId: 'live-studio',
-    })
-
-    fireEvent.click(screen.getByRole('button', { name: /高级条件组合/ }))
+    // Execute dry-run hit test while conditional AST is active.
     fireEvent.click(screen.getByRole('button', { name: '运行测试' }))
     const verdict = await screen.findByTestId('plugin-scope-dry-run-verdict')
     expect(verdict.textContent).toContain('拦截')
     expect(verdict.textContent).toContain('FILTER_GUILD_NOT_IN_ALLOWLIST')
     expect(dryRunCalls).toHaveLength(1)
+
+    // Switch back to unrestricted and save `filter: null`.
+    fireEvent.click(screen.getByTestId('plugin-scope-policy-mode-unrestricted'))
+    fireEvent.click(screen.getByTestId('plugin-scope-save-btn'))
+    await waitFor(() => expect(updateCalls).toHaveLength(2))
+    expect(updateCalls[1]).toMatchObject({
+      expectedRev: INITIAL_SCOPE_REV,
+      entryId: 'live-studio',
+      patch: { filter: null },
+    })
+
+    // Legacy notice hides when filters/listChannelRules returns zero rules for the entry.
+    firstRender.unmount()
+    const emptyRulesClient = createStubRpc({
+      call: async (rpcKey) => {
+        if (rpcKey === 'filters/listChannelRules') {
+          return { items: [] } as BuiltinRpcContractMap[typeof rpcKey]['output']
+        }
+        throw new Error(`Unexpected RPC: ${rpcKey}`)
+      },
+    })
+    renderWithQueryClient(
+      <PluginScopeFilterPanel
+        entry={entry}
+        expectedRev={INITIAL_SCOPE_REV}
+        rpcClient={emptyRulesClient}
+      />,
+    )
+    await waitFor(() => expect(screen.queryByTestId('plugin-scope-legacy-rules-notice')).toBeNull())
   })
 })
 

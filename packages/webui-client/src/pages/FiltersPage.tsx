@@ -7,10 +7,12 @@ import type {
   FilterNode,
 } from '@elysia-ai/webui/contracts'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { AlertTriangle, Plus, RefreshCw, Trash2 } from 'lucide-react'
+import { AlertTriangle, Plus, RefreshCw, Save, Trash2 } from 'lucide-react'
 import { type JSX, useCallback, useId, useMemo, useState } from 'react'
 import { ConfirmDialog } from '../components/ConfirmDialog.tsx'
 import { DryRunPanel } from '../components/DryRunPanel.tsx'
+import { FilterScopeVennDiagram } from '../components/filter/FilterScopeVennDiagram.tsx'
+import { RuleExecutionSummary } from '../components/filter/RuleExecutionSummary.tsx'
 import { RuleBuilder } from '../components/RuleBuilder.tsx'
 import {
   LunarDiamondDot,
@@ -18,6 +20,7 @@ import {
   StudioButton,
   StudioCheckbox,
   StudioSectionCard,
+  StudioSegmentedControl,
   StudioSelect,
   useStudioToast,
 } from '../components/ui/index.ts'
@@ -30,6 +33,7 @@ import {
 import {
   type FilterEditorGroupNode,
   hydrateEditorTree,
+  serializeEditorCanonicalSignature,
   serializeEditorTreeToAst,
 } from '../lib/filter-model.ts'
 import {
@@ -48,6 +52,8 @@ const FILTERS_DRAFT_SOURCE_ID = 'filters-rule-editor'
 const FILTERS_DRAFT_LABEL = '过滤器规则'
 const FILTER_BUILDER_SECTION_TITLE = '规则构建器'
 const FILTER_AST_MODIFIED_SUMMARY = '条件已修改'
+const SWITCH_UNRESTRICTED_SUMMARY = '切换为全量放行（无限制）'
+const SWITCH_CONDITIONAL_SUMMARY = '切换为按条件组合过滤'
 const EMPTY_VALUE_LABEL = '空'
 const BOOLEAN_ENABLED_LABEL = '已开启'
 const BOOLEAN_DISABLED_LABEL = '已关闭'
@@ -78,12 +84,22 @@ interface PluginSelectOption {
   readonly label: string
 }
 
+type FilterPolicyMode = 'unrestricted' | 'conditional'
+
+const FILTER_POLICY_MODE_OPTIONS: readonly {
+  readonly value: FilterPolicyMode
+  readonly label: string
+}[] = [
+  { value: 'unrestricted', label: '全量放行（无限制）' },
+  { value: 'conditional', label: '按条件组合过滤' },
+]
+
 interface SaveChannelRulePayload {
   readonly scopeType: ControlPlaneRuleScopeType
   readonly scopeId: string
   readonly pluginId: string
   readonly enabled: boolean
-  readonly filter: FilterNode
+  readonly filter: FilterNode | null
 }
 
 type PendingDiscardAction =
@@ -149,7 +165,7 @@ function buildConfiguredPluginOptions(
 
 function validateAndBuildSavePayload(
   meta: ChannelRuleDraftMeta,
-  ast: FilterNode,
+  ast: FilterNode | null,
 ):
   | { readonly isValid: true; readonly payload: SaveChannelRulePayload }
   | { readonly isValid: false; readonly errorMessage: string } {
@@ -567,15 +583,15 @@ function useServerExplainCallback(rpcClient: ControlPlaneRpcClient) {
 }
 
 function computeFilterRuleDraftChanges(params: {
-  readonly isRuleDirty: boolean
   readonly baselineMeta: ChannelRuleDraftMeta
   readonly ruleMeta: ChannelRuleDraftMeta
-  readonly baselineTreeJson: string
-  readonly editorTree: FilterEditorGroupNode
+  readonly baselineFilterMode: FilterPolicyMode
+  readonly filterMode: FilterPolicyMode
+  readonly baselineTreeSignature: string
+  readonly currentTreeSignature: string
   readonly onLocateMeta: () => void
   readonly onLocateBuilder: () => void
 }): readonly UnsavedDraftChangeItem[] {
-  if (!params.isRuleDirty) return []
   const { baselineMeta, ruleMeta, onLocateMeta, onLocateBuilder } = params
   const items: UnsavedDraftChangeItem[] = []
   if (ruleMeta.scopeType !== baselineMeta.scopeType) {
@@ -614,7 +630,21 @@ function computeFilterRuleDraftChanges(params: {
       onLocate: onLocateMeta,
     })
   }
-  if (JSON.stringify(params.editorTree) !== params.baselineTreeJson) {
+  if (params.filterMode !== params.baselineFilterMode) {
+    items.push({
+      id: 'filter-mode',
+      label: '过滤策略模式',
+      sectionTitle: FILTER_BUILDER_SECTION_TITLE,
+      summary:
+        params.filterMode === 'unrestricted'
+          ? SWITCH_UNRESTRICTED_SUMMARY
+          : SWITCH_CONDITIONAL_SUMMARY,
+      onLocate: onLocateBuilder,
+    })
+  } else if (
+    params.filterMode === 'conditional' &&
+    params.currentTreeSignature !== params.baselineTreeSignature
+  ) {
     items.push({
       id: 'filter-ast',
       label: '规则条件表达式',
@@ -629,12 +659,15 @@ function computeFilterRuleDraftChanges(params: {
 function useFiltersPageController(rpcClient: ControlPlaneRpcClient) {
   const [selectedRuleId, setSelectedRuleId] = useState<string | null>(null)
   const [ruleMeta, setRuleMeta] = useState<ChannelRuleDraftMeta>(INITIAL_RULE_META)
+  const [filterMode, setFilterMode] = useState<FilterPolicyMode>('conditional')
   const [editorTree, setEditorTree] = useState<FilterEditorGroupNode>(() =>
     hydrateEditorTree(INITIAL_SAMPLE_AST),
   )
   const [baselineMeta, setBaselineMeta] = useState<ChannelRuleDraftMeta>(INITIAL_RULE_META)
-  const [baselineTreeJson, setBaselineTreeJson] = useState<string>(() => JSON.stringify(editorTree))
-  const [isRuleDirty, setIsRuleDirty] = useState(false)
+  const [baselineFilterMode, setBaselineFilterMode] = useState<FilterPolicyMode>('conditional')
+  const [baselineTreeSignature, setBaselineTreeSignature] = useState<string>(() =>
+    serializeEditorCanonicalSignature(editorTree),
+  )
   const [explainTree, setExplainTree] = useState<FilterExplainNode | null>(null)
   const [errorMessage, setErrorMessage] = useState<string | null>(null)
   const [savedMessage, setSavedMessage] = useState<string | null>(null)
@@ -650,27 +683,35 @@ function useFiltersPageController(rpcClient: ControlPlaneRpcClient) {
     scrollAndPulseElement(FILTER_BUILDER_SECTION_SELECTOR, { shouldFocus: false })
   }, [])
 
+  const currentTreeSignature = useMemo(
+    () => serializeEditorCanonicalSignature(editorTree),
+    [editorTree],
+  )
+
   const unsavedRuleChanges = useMemo(
     () =>
       computeFilterRuleDraftChanges({
-        isRuleDirty,
         baselineMeta,
         ruleMeta,
-        baselineTreeJson,
-        editorTree,
+        baselineFilterMode,
+        filterMode,
+        baselineTreeSignature,
+        currentTreeSignature,
         onLocateMeta: locateMetaSection,
         onLocateBuilder: locateBuilderSection,
       }),
     [
+      baselineFilterMode,
       baselineMeta,
-      baselineTreeJson,
-      editorTree,
-      isRuleDirty,
+      baselineTreeSignature,
+      currentTreeSignature,
+      filterMode,
       locateBuilderSection,
       locateMetaSection,
       ruleMeta,
     ],
   )
+  const isRuleDirty = unsavedRuleChanges.length > 0
 
   useUnsavedDraftRegistration({
     sourceId: FILTERS_DRAFT_SOURCE_ID,
@@ -684,9 +725,9 @@ function useFiltersPageController(rpcClient: ControlPlaneRpcClient) {
     selectedRuleId,
     setSelectedRuleId,
     (message) => {
-      setIsRuleDirty(false)
       setBaselineMeta(ruleMeta)
-      setBaselineTreeJson(JSON.stringify(editorTree))
+      setBaselineFilterMode(filterMode)
+      setBaselineTreeSignature(currentTreeSignature)
       setErrorMessage(null)
       setSavedMessage(message)
     },
@@ -697,9 +738,10 @@ function useFiltersPageController(rpcClient: ControlPlaneRpcClient) {
   )
   const requestServerExplain = useServerExplainCallback(rpcClient)
   const currentValidAst = useMemo(() => {
+    if (filterMode === 'unrestricted') return null
     const serialized = serializeEditorTreeToAst(editorTree)
     return serialized.isValid ? serialized.ast : null
-  }, [editorTree])
+  }, [editorTree, filterMode])
 
   const pluginOptions = useMemo(
     () => buildConfiguredPluginOptions(catalogQuery.data?.items ?? [], ruleMeta.pluginId),
@@ -710,34 +752,39 @@ function useFiltersPageController(rpcClient: ControlPlaneRpcClient) {
     nextRuleId: string | null,
     nextMeta: ChannelRuleDraftMeta,
     nextAst: FilterNode | null,
+    nextMode: FilterPolicyMode,
   ): void => {
     const nextTree = hydrateEditorTree(nextAst)
     setSelectedRuleId(nextRuleId)
     setRuleMeta(nextMeta)
     setBaselineMeta(nextMeta)
+    setFilterMode(nextMode)
+    setBaselineFilterMode(nextMode)
     setEditorTree(nextTree)
-    setBaselineTreeJson(JSON.stringify(nextTree))
-    setIsRuleDirty(false)
+    setBaselineTreeSignature(serializeEditorCanonicalSignature(nextTree))
     setErrorMessage(null)
     setSavedMessage(null)
   }
 
   const applySelectRule = (rule: ControlPlaneChannelRule): void =>
-    resetEditorDraft(rule.id, toRuleDraftMeta(rule), rule.filter)
+    resetEditorDraft(
+      rule.id,
+      toRuleDraftMeta(rule),
+      rule.filter,
+      rule.filter === null ? 'unrestricted' : 'conditional',
+    )
 
   const applyCreateNewRule = (): void =>
-    resetEditorDraft(null, NEW_RULE_DRAFT_META, INITIAL_SAMPLE_AST)
+    resetEditorDraft(null, NEW_RULE_DRAFT_META, INITIAL_SAMPLE_AST, 'conditional')
 
   const handleMetaChange = (
     updater: (prev: ChannelRuleDraftMeta) => ChannelRuleDraftMeta,
   ): void => {
     setRuleMeta(updater)
-    setIsRuleDirty(true)
   }
 
   const handleTreeChange = (nextTree: FilterEditorGroupNode): void => {
     setEditorTree(nextTree)
-    setIsRuleDirty(true)
   }
 
   const handleSelectRule = (rule: ControlPlaneChannelRule): void => {
@@ -764,7 +811,7 @@ function useFiltersPageController(rpcClient: ControlPlaneRpcClient) {
     else applyCreateNewRule()
   }
 
-  const handleSaveRule = (ast: FilterNode): void => {
+  const handleSaveRule = (ast: FilterNode | null): void => {
     const validated = validateAndBuildSavePayload(ruleMeta, ast)
     if (!validated.isValid) {
       setSavedMessage(null)
@@ -785,6 +832,9 @@ function useFiltersPageController(rpcClient: ControlPlaneRpcClient) {
   return {
     selectedRuleId,
     ruleMeta,
+    filterMode,
+    setFilterMode,
+    isRuleDirty,
     pluginOptions,
     handleMetaChange,
     editorTree,
@@ -839,6 +889,72 @@ function FiltersConfirmDialog(props: {
   )
 }
 
+function FilterPolicyEditorCard(props: {
+  readonly filterMode: FilterPolicyMode
+  readonly editorTree: FilterEditorGroupNode
+  readonly explainTree: FilterExplainNode | null
+  readonly isRuleDirty: boolean
+  readonly isReadOnly: boolean
+  readonly onChangeMode: (nextMode: FilterPolicyMode) => void
+  readonly onChangeTree: (nextTree: FilterEditorGroupNode) => void
+  readonly onSaveRule: (ast: FilterNode | null) => void
+}): JSX.Element {
+  return (
+    <div data-filter-section="builder">
+      <StudioSectionCard bodyClassName="p-5 space-y-4">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="space-y-0.5">
+            <h2 className="studio-title text-sm">过滤策略条件</h2>
+            <p className="text-[11px] text-[var(--studio-ink-muted)]">
+              可设为全量放行（不附加过滤条件），或按条件组合精准控制触发范围
+            </p>
+          </div>
+          <StudioSegmentedControl
+            size="sm"
+            layoutGroupId="filters-page-policy-mode"
+            ariaLabel="过滤策略模式"
+            testId="filters-policy-mode"
+            options={FILTER_POLICY_MODE_OPTIONS}
+            value={props.filterMode}
+            onChange={(nextMode) => {
+              if (props.isReadOnly) return
+              props.onChangeMode(nextMode)
+            }}
+          />
+        </div>
+        {props.filterMode === 'unrestricted' ? (
+          <RuleExecutionSummary
+            mode="unrestricted"
+            tree={props.editorTree}
+            isDirty={props.isRuleDirty}
+            actions={
+              !props.isReadOnly ? (
+                <StudioButton
+                  variant="primary"
+                  size="sm"
+                  icon={Save}
+                  onClick={() => props.onSaveRule(null)}
+                >
+                  保存规则
+                </StudioButton>
+              ) : undefined
+            }
+          />
+        ) : (
+          <RuleBuilder
+            tree={props.editorTree}
+            onChange={props.onChangeTree}
+            explainTree={props.explainTree}
+            isDirty={props.isRuleDirty}
+            isReadOnly={props.isReadOnly}
+            onSave={props.onSaveRule}
+          />
+        )}
+      </StudioSectionCard>
+    </div>
+  )
+}
+
 /**
  * Visual filter rule workspace pairing persisted channel rule management,
  * `<RuleBuilder />`, and live `<DryRunPanel />` hit testing.
@@ -878,22 +994,27 @@ export function FiltersPage(props: FiltersPageProps): JSX.Element {
           errorMessage={controller.errorMessage}
           savedMessage={controller.savedMessage}
         />
-        <div data-filter-section="builder">
-          <StudioSectionCard bodyClassName="p-5">
-            <RuleBuilder
-              tree={controller.editorTree}
-              onChange={controller.handleTreeChange}
-              explainTree={controller.explainTree}
-              isReadOnly={isReadOnly}
-              onSave={controller.handleSaveRule}
-            />
-          </StudioSectionCard>
-        </div>
+        <FilterPolicyEditorCard
+          filterMode={controller.filterMode}
+          editorTree={controller.editorTree}
+          explainTree={controller.explainTree}
+          isRuleDirty={controller.isRuleDirty}
+          isReadOnly={isReadOnly}
+          onChangeMode={controller.setFilterMode}
+          onChangeTree={controller.handleTreeChange}
+          onSaveRule={controller.handleSaveRule}
+        />
         <StudioSectionCard bodyClassName="p-5">
           <DryRunPanel
             ast={controller.currentValidAst}
             onExplainResult={controller.setExplainTree}
             requestServerExplain={controller.requestServerExplain}
+          />
+        </StudioSectionCard>
+        <StudioSectionCard bodyClassName="p-5">
+          <FilterScopeVennDiagram
+            tree={controller.editorTree}
+            isUnrestricted={controller.filterMode === 'unrestricted'}
           />
         </StudioSectionCard>
       </div>
