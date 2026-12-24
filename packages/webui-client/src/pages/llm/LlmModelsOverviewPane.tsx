@@ -144,6 +144,7 @@ function ModelsToolbar(props: {
   return (
     <div className="flex flex-wrap items-center gap-2.5 min-w-0">
       <StudioInput
+        size="sm"
         type="search"
         icon={Search}
         aria-label="搜索模型或渠道"
@@ -462,7 +463,7 @@ export function LlmModelsOverviewPane(props: LlmModelsOverviewPaneProps): JSX.El
     })
   }, [models, searchQuery, selectedProtocol, selectedSource, sourceNameById])
 
-  const distinctProtocolCount = Math.max(0, protocolOptions.length - 1)
+  const distinctProtocolCount = protocolOptions.length - 1
   const enabledSourceCount = gateway.sources.filter((source) => source.enabled !== false).length
 
   const handleCopyModelId = (modelId: string): void => {

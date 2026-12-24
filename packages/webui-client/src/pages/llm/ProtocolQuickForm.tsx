@@ -3,7 +3,7 @@
  */
 
 import type { JSX } from 'react'
-import { StudioSelect } from '../../components/ui/index.ts'
+import { StudioInput, StudioSelect } from '../../components/ui/index.ts'
 import type { SimpleCustomProtocolSpec } from './llm-rpc.ts'
 
 /** Editable string-backed state for the quick custom protocol mapping form. */
@@ -30,10 +30,21 @@ export interface QuickProtocolFormDraft {
   readonly modelsIdPointer: string
 }
 
+const DEFAULT_BASE_PATH = '/v1/chat/completions'
+const DEFAULT_MODELS_PATH = '/v1/models'
+const DEFAULT_HTTP_METHOD: QuickProtocolFormDraft['method'] = 'POST'
+const DEFAULT_AUTH_LOCATION: QuickProtocolFormDraft['authLocation'] = 'header'
+const DEFAULT_AUTH_NAME = 'Authorization'
+const DEFAULT_AUTH_PREFIX = 'Bearer '
 const DEFAULT_MODEL_FIELD = 'model'
 const DEFAULT_MESSAGES_FIELD = 'messages'
 const DEFAULT_ROLE_FIELD = 'role'
 const DEFAULT_CONTENT_FIELD = 'content'
+const DEFAULT_TEXT_POINTER = '/choices/0/message/content'
+const DEFAULT_FINISH_REASON_POINTER = '/choices/0/finish_reason'
+const DEFAULT_STREAM_TEXT_DELTA_POINTER = '/choices/0/delta/content'
+const DEFAULT_MODELS_ITEMS_POINTER = '/data'
+const DEFAULT_MODELS_ID_POINTER = '/id'
 const FIELD_LABEL_CLASS = 'block text-xs font-medium text-[var(--studio-ink-secondary)]'
 
 /** Create a default quick-mapping form draft for a new custom protocol. */
@@ -41,24 +52,24 @@ export function createDefaultQuickProtocolDraft(): QuickProtocolFormDraft {
   return {
     id: '',
     name: '',
-    basePath: '/v1/chat/completions',
+    basePath: DEFAULT_BASE_PATH,
     streamPath: '',
-    modelsPath: '/v1/models',
-    method: 'POST',
-    authLocation: 'header',
-    authName: 'Authorization',
-    authPrefix: 'Bearer ',
+    modelsPath: DEFAULT_MODELS_PATH,
+    method: DEFAULT_HTTP_METHOD,
+    authLocation: DEFAULT_AUTH_LOCATION,
+    authName: DEFAULT_AUTH_NAME,
+    authPrefix: DEFAULT_AUTH_PREFIX,
     modelField: DEFAULT_MODEL_FIELD,
     systemField: '',
     messagesField: DEFAULT_MESSAGES_FIELD,
     messageRoleField: DEFAULT_ROLE_FIELD,
     messageContentField: DEFAULT_CONTENT_FIELD,
-    textPointer: '/choices/0/message/content',
+    textPointer: DEFAULT_TEXT_POINTER,
     reasoningPointer: '',
-    finishReasonPointer: '/choices/0/finish_reason',
-    streamTextDeltaPointer: '/choices/0/delta/content',
-    modelsItemsPointer: '/data',
-    modelsIdPointer: '/id',
+    finishReasonPointer: DEFAULT_FINISH_REASON_POINTER,
+    streamTextDeltaPointer: DEFAULT_STREAM_TEXT_DELTA_POINTER,
+    modelsItemsPointer: DEFAULT_MODELS_ITEMS_POINTER,
+    modelsIdPointer: DEFAULT_MODELS_ID_POINTER,
   }
 }
 
@@ -72,7 +83,7 @@ export function fromSimpleCustomProtocolSpec(
     basePath: spec.basePath,
     streamPath: spec.streamPath ?? '',
     modelsPath: spec.modelsPath ?? '',
-    method: spec.method ?? 'POST',
+    method: spec.method ?? DEFAULT_HTTP_METHOD,
     authLocation: spec.auth.location,
     authName: spec.auth.name ?? '',
     authPrefix: spec.auth.prefix ?? '',
@@ -210,14 +221,14 @@ function QuickField(props: {
       <label htmlFor={props.id} className={FIELD_LABEL_CLASS}>
         {props.label}
       </label>
-      <input
+      <StudioInput
         id={props.id}
-        type="text"
+        size="sm"
+        isMono={props.isMono}
         disabled={props.isReadOnly}
         value={props.value}
         onChange={(event) => props.onChange(event.target.value)}
         placeholder={props.placeholder}
-        className={`studio-input${props.isMono ? ' studio-mono' : ''}`}
       />
     </div>
   )

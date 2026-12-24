@@ -4,6 +4,7 @@
  * expandable model chips + override summary, and create/edit modal.
  */
 
+import type { LlmMatrixDiscoverModelsInput } from '@elysia-ai/webui/contracts'
 import { ChevronRight, Pencil, Plus, RefreshCw, Trash2 } from 'lucide-react'
 import { motion } from 'motion/react'
 import { type JSX, useEffect, useState } from 'react'
@@ -21,13 +22,14 @@ import { TRANSITION_FEATHER_SETTLE } from '../../lib/motion.ts'
 import { type ControlPlaneRpcClient, defaultRpcClient } from '../../lib/rpc-client.ts'
 import { LlmSourceFormModal } from './LlmSourceFormModal.tsx'
 import {
+  callDiscoverModels,
+  countKeysForProtocol,
+  extractSourceDiscoveryKeys,
   formatLlmErrorMessage,
   getModelEntryId,
   type LlmGatewayConfig,
   type LlmSourceConfig,
   mergeDiscoveredModelEntries,
-  resolveCustomProtocolKey,
-  resolveKeyForDiscovery,
   summarizeSourceWireOverrides,
 } from './llm-rpc.ts'
 import {
@@ -53,15 +55,8 @@ function resolveSourceTone(source: LlmSourceConfig): LunarTone {
   return source.models.length > 0 ? 'ok' : 'warn'
 }
 
-function resolveSourceDiscoveryKey(source: LlmSourceConfig): string | undefined {
-  const primary = resolveKeyForDiscovery(source.apiKey)
-  if (primary !== undefined) return primary
-  for (const item of source.apiKeys ?? []) {
-    if (item.enabled === false) continue
-    const poolKey = resolveKeyForDiscovery(item.key)
-    if (poolKey !== undefined) return poolKey
-  }
-  return undefined
+function formatKeyCountBadge(count: number): string {
+  return count === 1 ? '1 Key' : `${String(count)} Keys`
 }
 
 function formatOverrideSummary(source: LlmSourceConfig): string | null {
@@ -73,6 +68,32 @@ function formatOverrideSummary(source: LlmSourceConfig): string | null {
   if (summary.setBodyCount > 0) parts.push(`请求体覆盖 ${String(summary.setBodyCount)} 项`)
   if (summary.removeBodyCount > 0) parts.push(`删除字段 ${String(summary.removeBodyCount)} 项`)
   return parts.length > 0 ? parts.join(' · ') : '已启用扩展字段透传'
+}
+
+function buildSourceDiscoveryPayload(
+  source: LlmSourceConfig,
+  customProtocols: Readonly<Record<string, Readonly<Record<string, unknown>>>>,
+): LlmMatrixDiscoverModelsInput | null {
+  const enabledProtocols = source.protocols
+    .filter((item) => item.enabled !== false)
+    .map((item) => ({
+      id: item.protocolId,
+      enabled: true,
+      ...(item.baseUrl?.trim() ? { baseUrl: item.baseUrl.trim() } : {}),
+    }))
+  if (enabledProtocols.length === 0) return null
+
+  const discoveryKeys = extractSourceDiscoveryKeys(source)
+  const activeFetchEndpoints = (source.fetchEndpoints ?? []).filter(
+    (endpoint) => endpoint.enabled !== false && endpoint.url.trim().length > 0,
+  )
+  return {
+    ...(source.baseUrl.trim() ? { baseUrl: source.baseUrl.trim() } : {}),
+    protocols: enabledProtocols,
+    ...(discoveryKeys.length > 0 ? { keys: discoveryKeys } : {}),
+    ...(activeFetchEndpoints.length > 0 ? { fetchEndpoints: activeFetchEndpoints } : {}),
+    ...(Object.keys(customProtocols).length > 0 ? { customProtocols } : {}),
+  }
 }
 
 function SourceRow(props: {
@@ -129,18 +150,25 @@ function SourceRow(props: {
         </div>
 
         <div className="flex flex-wrap items-center gap-1">
-          {source.protocols.map((protocol, protocolIndex) => (
-            <span
-              key={`${protocol.protocolId}-${String(protocolIndex)}`}
-              className={`inline-flex items-center h-5 px-2 rounded-[var(--studio-radius-xs)] border text-[11px] ${
-                protocol.enabled === false
-                  ? 'border-[var(--studio-hairline)] text-[var(--studio-ink-faint)] opacity-60'
-                  : 'border-[var(--studio-hairline)] bg-[var(--studio-surface-subtle)] text-[var(--studio-ink-secondary)]'
-              }`}
-            >
-              {formatLlmProtocolLabel(protocol.protocolId, props.gateway.customProtocols)}
-            </span>
-          ))}
+          {source.protocols.map((protocol, protocolIndex) => {
+            const keyCount = countKeysForProtocol(source, protocol.protocolId)
+            const label = formatLlmProtocolLabel(protocol.protocolId, props.gateway.customProtocols)
+            return (
+              <span
+                key={`${protocol.protocolId}-${String(protocolIndex)}`}
+                className={`inline-flex items-center gap-1 h-5 px-2 rounded-[var(--studio-radius-xs)] border text-[11px] ${
+                  protocol.enabled === false
+                    ? 'border-[var(--studio-hairline)] text-[var(--studio-ink-faint)] opacity-60'
+                    : 'border-[var(--studio-hairline)] bg-[var(--studio-surface-subtle)] text-[var(--studio-ink-secondary)]'
+                }`}
+              >
+                <span>{label}</span>
+                <span className="text-[10px] text-[var(--studio-ink-faint)] tabular-nums">
+                  ({formatKeyCountBadge(keyCount)})
+                </span>
+              </span>
+            )
+          })}
         </div>
 
         <div className="flex-1 min-w-32 truncate studio-mono text-[11px] text-[var(--studio-ink-faint)]">
@@ -278,32 +306,40 @@ export function LlmSourcesManagerPane(props: LlmSourcesManagerPaneProps): JSX.El
   }
 
   const handleRefreshModels = async (source: LlmSourceConfig): Promise<void> => {
-    const firstProtocol =
-      source.protocols.find((item) => item.enabled !== false) ?? source.protocols[0]
-    if (!firstProtocol) return
+    const discoveryPayload = buildSourceDiscoveryPayload(source, gateway.customProtocols)
+    if (discoveryPayload === null) return
 
     setRefreshingSourceId(source.sourceId)
     try {
-      const discoveryKey = resolveSourceDiscoveryKey(source)
-      const customKey = resolveCustomProtocolKey(firstProtocol.protocolId)
-      const customProtocol = gateway.customProtocols[customKey]
-      const discovered = await rpcClient.call('llm/discoverModels', {
-        protocol: firstProtocol.protocolId,
-        baseUrl: (firstProtocol.baseUrl || source.baseUrl).trim(),
-        ...(discoveryKey !== undefined ? { apiKey: discoveryKey } : {}),
-        ...(customProtocol !== undefined ? { customProtocol } : {}),
-      })
-      const mergedModels = mergeDiscoveredModelEntries(
-        source.models,
-        discovered.items.map((item) => item.id),
-      )
+      const discovered = await callDiscoverModels(rpcClient, discoveryPayload)
+      const discoveredModels = discovered.models
+      const warningCount = discovered.warnings?.length ?? 0
+
+      if (!discovered.ok || (discoveredModels.length === 0 && warningCount > 0)) {
+        const firstWarning = discovered.warnings?.[0]?.error ?? DISCOVER_ERROR_FALLBACK
+        pushToast({ message: firstWarning, tone: 'error' })
+        return
+      }
+
+      const mergedModels = mergeDiscoveredModelEntries(source.models, discoveredModels)
       const nextSources = gateway.sources.map((item) =>
         item.sourceId === source.sourceId ? { ...item, models: mergedModels } : item,
       )
       await saveGateway(
         { ...gateway, sources: nextSources },
-        { successMessage: `获取到 ${String(discovered.items.length)} 个模型` },
+        {
+          successMessage:
+            warningCount > 0
+              ? `获取到 ${String(discoveredModels.length)} 个模型（${String(warningCount)} 个告警）`
+              : `获取到 ${String(discoveredModels.length)} 个模型`,
+        },
       )
+      if (warningCount > 0 && discovered.warnings) {
+        pushToast({
+          message: `部分探测失败：${discovered.warnings[0]?.error ?? ''}`,
+          tone: 'warn',
+        })
+      }
     } catch (error: unknown) {
       pushToast({
         message: formatLlmErrorMessage(error, DISCOVER_ERROR_FALLBACK),

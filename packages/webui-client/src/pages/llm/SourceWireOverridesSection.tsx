@@ -5,12 +5,18 @@
 import { useMutation } from '@tanstack/react-query'
 import { ChevronDown, Eye, Plus, Trash2 } from 'lucide-react'
 import { type JSX, useState } from 'react'
-import { StudioButton, StudioCheckbox, StudioCollapse } from '../../components/ui/index.ts'
+import {
+  StudioButton,
+  StudioCheckbox,
+  StudioCollapse,
+  StudioInput,
+} from '../../components/ui/index.ts'
 import { DEFAULT_PREVIEW_MODEL_ID } from '../../lib/llm-endpoint-preview.ts'
 import type { ControlPlaneRpcClient } from '../../lib/rpc-client.ts'
 import {
   callPreviewWire,
   formatLlmErrorMessage,
+  type PreviewWireOutput,
   summarizeWireOverrides,
   type WireOverrideConfig,
 } from './llm-rpc.ts'
@@ -153,23 +159,25 @@ function KeyValueListEditor(props: {
       </div>
       {props.rows.map((row, index) => (
         <div key={String(index)} className="flex items-center gap-2">
-          <input
-            type="text"
+          <StudioInput
+            size="sm"
+            isMono
             aria-label={`${props.title} 键 ${String(index + 1)}`}
             disabled={props.isReadOnly}
             value={row.key}
             onChange={(event) => updateRow(index, { key: event.target.value })}
             placeholder={props.keyPlaceholder}
-            className="studio-input studio-mono w-44"
+            className="w-44 shrink-0"
           />
-          <input
-            type="text"
+          <StudioInput
+            size="sm"
+            isMono
             aria-label={`${props.title} 值 ${String(index + 1)}`}
             disabled={props.isReadOnly}
             value={row.value}
             onChange={(event) => updateRow(index, { value: event.target.value })}
             placeholder={props.valuePlaceholder}
-            className="studio-input studio-mono flex-1"
+            className="flex-1 min-w-0"
           />
           {!props.isReadOnly && (
             <StudioButton
@@ -211,8 +219,9 @@ function RemoveBodyPathList(props: {
       </div>
       {props.paths.map((path, index) => (
         <div key={String(index)} className="flex items-center gap-2">
-          <input
-            type="text"
+          <StudioInput
+            size="sm"
+            isMono
             aria-label={`删除请求体字段 ${String(index + 1)}`}
             disabled={props.isReadOnly}
             value={path}
@@ -222,7 +231,7 @@ function RemoveBodyPathList(props: {
               )
             }
             placeholder="/max_tokens"
-            className="studio-input studio-mono flex-1"
+            className="flex-1 min-w-0"
           />
           {!props.isReadOnly && (
             <StudioButton
@@ -250,14 +259,103 @@ export interface SourceWireOverridesSectionProps {
   readonly sampleModelId: string
   readonly customProtocols: Readonly<Record<string, Readonly<Record<string, unknown>>>>
   readonly isReadOnly: boolean
+  readonly isEmbedded?: boolean
   readonly onChange: (next: WireOverridesDraft) => void
+}
+
+function WireOverridesEditorBody(props: {
+  readonly draft: WireOverridesDraft
+  readonly isReadOnly: boolean
+  readonly canPreview: boolean
+  readonly isPreviewPending: boolean
+  readonly previewError: Error | null
+  readonly previewData: PreviewWireOutput | undefined
+  readonly onChange: (next: WireOverridesDraft) => void
+  readonly onPreview: () => void
+}): JSX.Element {
+  return (
+    <div className="space-y-4 pt-1">
+      <KeyValueListEditor
+        title="附加请求头"
+        addLabel="添加请求头"
+        keyPlaceholder="X-Custom-Header"
+        valuePlaceholder="value"
+        rows={props.draft.headers}
+        isReadOnly={props.isReadOnly}
+        onChange={(headers) => props.onChange({ ...props.draft, headers })}
+      />
+
+      <KeyValueListEditor
+        title="附加查询参数"
+        addLabel="添加参数"
+        keyPlaceholder="api-version"
+        valuePlaceholder="2025-01-01"
+        rows={props.draft.query}
+        isReadOnly={props.isReadOnly}
+        onChange={(query) => props.onChange({ ...props.draft, query })}
+      />
+
+      <KeyValueListEditor
+        title="覆盖请求体字段"
+        addLabel="添加覆盖"
+        keyPlaceholder="/temperature"
+        valuePlaceholder="0.7"
+        rows={props.draft.setBody}
+        isReadOnly={props.isReadOnly}
+        onChange={(setBody) => props.onChange({ ...props.draft, setBody })}
+      />
+
+      <RemoveBodyPathList
+        paths={props.draft.removeBody}
+        isReadOnly={props.isReadOnly}
+        onChange={(removeBody) => props.onChange({ ...props.draft, removeBody })}
+      />
+
+      <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
+        <StudioCheckbox
+          disabled={props.isReadOnly}
+          isChecked={props.draft.allowUnmodeledWireFields}
+          onCheckedChange={(isAllowed) =>
+            props.onChange({
+              ...props.draft,
+              allowUnmodeledWireFields: isAllowed,
+            })
+          }
+          label={
+            <span className="text-xs font-normal text-[var(--studio-ink-secondary)]">
+              允许发送协议未定义的字段
+            </span>
+          }
+        />
+
+        <StudioButton
+          variant="secondary"
+          size="sm"
+          icon={Eye}
+          isLoading={props.isPreviewPending}
+          disabled={!props.canPreview}
+          onClick={props.onPreview}
+        >
+          预览请求
+        </StudioButton>
+      </div>
+
+      {props.previewError !== null && (
+        <p role="alert" className="text-xs text-[var(--studio-danger)]">
+          预览失败：{formatLlmErrorMessage(props.previewError, PREVIEW_ERROR_FALLBACK)}
+        </p>
+      )}
+
+      {props.previewData !== undefined && <WirePreviewPanel preview={props.previewData} />}
+    </div>
+  )
 }
 
 /**
  * Collapsible advanced HTTP request customization editor + live `llmSource/previewWire` panel.
  */
 export function SourceWireOverridesSection(props: SourceWireOverridesSectionProps): JSX.Element {
-  const [isOpen, setIsOpen] = useState(false)
+  const [isOpen, setIsOpen] = useState(Boolean(props.isEmbedded))
   const compiledOverrides = buildWireOverridesFromDraft(props.draft, props.preservedTransformExpr)
   const overrideCount = summarizeWireOverrides(compiledOverrides).total
 
@@ -273,6 +371,36 @@ export function SourceWireOverridesSection(props: SourceWireOverridesSectionProp
   })
 
   const canPreview = props.effectiveBaseUrl.trim().length > 0 && !previewMutation.isPending
+  const editorBody = (
+    <WireOverridesEditorBody
+      draft={props.draft}
+      isReadOnly={props.isReadOnly}
+      canPreview={canPreview}
+      isPreviewPending={previewMutation.isPending}
+      previewError={previewMutation.error}
+      previewData={previewMutation.data}
+      onChange={props.onChange}
+      onPreview={() => previewMutation.mutate()}
+    />
+  )
+
+  if (props.isEmbedded) {
+    return (
+      <div className="rounded-[var(--studio-radius-sm)] border border-[var(--studio-hairline)] bg-[var(--studio-surface-subtle)] p-3 space-y-2">
+        <div className="flex items-center gap-2">
+          <span className="text-[11px] font-medium text-[var(--studio-ink-secondary)]">
+            协议请求微调
+          </span>
+          {overrideCount > 0 && (
+            <span className="px-1.5 py-0.5 rounded-[var(--studio-radius-xs)] bg-[var(--studio-surface-raised)] border border-[var(--studio-hairline)] text-[10px] tabular-nums text-[var(--studio-ink-secondary)]">
+              {overrideCount} 项
+            </span>
+          )}
+        </div>
+        {editorBody}
+      </div>
+    )
+  }
 
   return (
     <section className="pt-4 studio-hairline-t space-y-3">
@@ -299,84 +427,7 @@ export function SourceWireOverridesSection(props: SourceWireOverridesSectionProp
         </div>
       </button>
 
-      <StudioCollapse isOpen={isOpen}>
-        <div className="space-y-4 pt-2">
-          <KeyValueListEditor
-            title="附加请求头"
-            addLabel="添加请求头"
-            keyPlaceholder="X-Custom-Header"
-            valuePlaceholder="value"
-            rows={props.draft.headers}
-            isReadOnly={props.isReadOnly}
-            onChange={(headers) => props.onChange({ ...props.draft, headers })}
-          />
-
-          <KeyValueListEditor
-            title="附加查询参数"
-            addLabel="添加参数"
-            keyPlaceholder="api-version"
-            valuePlaceholder="2025-01-01"
-            rows={props.draft.query}
-            isReadOnly={props.isReadOnly}
-            onChange={(query) => props.onChange({ ...props.draft, query })}
-          />
-
-          <KeyValueListEditor
-            title="覆盖请求体字段"
-            addLabel="添加覆盖"
-            keyPlaceholder="/temperature"
-            valuePlaceholder="0.7"
-            rows={props.draft.setBody}
-            isReadOnly={props.isReadOnly}
-            onChange={(setBody) => props.onChange({ ...props.draft, setBody })}
-          />
-
-          <RemoveBodyPathList
-            paths={props.draft.removeBody}
-            isReadOnly={props.isReadOnly}
-            onChange={(removeBody) => props.onChange({ ...props.draft, removeBody })}
-          />
-
-          <div className="flex flex-wrap items-center justify-between gap-2 pt-1">
-            <StudioCheckbox
-              disabled={props.isReadOnly}
-              isChecked={props.draft.allowUnmodeledWireFields}
-              onCheckedChange={(isAllowed) =>
-                props.onChange({
-                  ...props.draft,
-                  allowUnmodeledWireFields: isAllowed,
-                })
-              }
-              label={
-                <span className="text-xs font-normal text-[var(--studio-ink-secondary)]">
-                  允许发送协议未定义的字段
-                </span>
-              }
-            />
-
-            <StudioButton
-              variant="secondary"
-              size="sm"
-              icon={Eye}
-              isLoading={previewMutation.isPending}
-              disabled={!canPreview}
-              onClick={() => previewMutation.mutate()}
-            >
-              预览请求
-            </StudioButton>
-          </div>
-
-          {previewMutation.isError && (
-            <p role="alert" className="text-xs text-[var(--studio-danger)]">
-              预览失败：{formatLlmErrorMessage(previewMutation.error, PREVIEW_ERROR_FALLBACK)}
-            </p>
-          )}
-
-          {previewMutation.data !== undefined && (
-            <WirePreviewPanel preview={previewMutation.data} />
-          )}
-        </div>
-      </StudioCollapse>
+      <StudioCollapse isOpen={isOpen}>{editorBody}</StudioCollapse>
     </section>
   )
 }

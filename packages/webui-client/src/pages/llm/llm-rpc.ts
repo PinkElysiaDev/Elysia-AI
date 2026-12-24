@@ -3,6 +3,12 @@
  * `llmSource/*` dynamic RPC callers for the `@elysia-ai/plugin-llm` workbench.
  */
 
+import type {
+  LlmDiscoverKeyInput,
+  LlmDiscoverMaskedSecretDescriptor,
+  LlmMatrixDiscoverModelsInput,
+  LlmMatrixDiscoverModelsOutput,
+} from '@elysia-ai/webui/contracts'
 import {
   CUSTOM_PROTOCOL_PREFIX,
   DEFAULT_BUILTIN_LLM_PROTOCOL_ID,
@@ -35,15 +41,23 @@ export const HTTP_URL_PATTERN = /^https?:\/\/.+/i
 
 const DEFAULT_SOURCE_ID = 'openai'
 const MASKED_SECRET_VALUE = '***'
+const FETCH_ENDPOINT_ID_PREFIX = 'fetch-'
+const MIN_MULTI_PROTOCOL_COUNT = 2
+const SECRET_OR_ENV_REF_RE = /^\$\{(?:secret|env):([^}]+)\}$/
 const SLUG_DISALLOWED_CHARS_RE = /[^a-z0-9._-]+/g
 const SLUG_EDGE_HYPHENS_RE = /^[^a-z0-9]+|[-_.]+$/g
 const MAX_SOURCE_ID_LENGTH = 64
-const VAULT_KEY_SANITIZE_RE = /[^a-zA-Z0-9._-]+/g
-const VAULT_KEY_EDGE_UNDERSCORES_RE = /^_+|_+$/g
 const VAULT_KEY_DEFAULT_SOURCE = 'source'
+const VAULT_KEY_DEFAULT_PROTOCOL = 'protocol'
 const VAULT_KEY_PREFIX = 'llm_'
-const VAULT_KEY_SUFFIX = '_api_key'
+const VAULT_KEY_UID_LENGTH = 8
+const VAULT_KEY_UID_BYTES = 4
+const HEX_RADIX = 16
+const HEX_PAD_LENGTH = 2
+const VAULT_SLUG_SANITIZE_RE = /[^a-zA-Z0-9-]+/g
+const VAULT_SLUG_EDGE_UNDERSCORES_RE = /^_+|_+$/g
 
+const RPC_DISCOVER_MODELS = 'llm/discoverModels' as const
 const RPC_PREVIEW_WIRE = 'llmSource/previewWire'
 const RPC_VERIFY_CUSTOM_PROTOCOL = 'llmSource/verifyCustomProtocol'
 const RPC_LIST_BUILTIN_PROTOCOLS = 'llmSource/listBuiltinProtocols'
@@ -117,6 +131,15 @@ export interface LlmSourceModelObject {
 /** Model entry in `source.models` (bare string ID or capability object). */
 export type LlmSourceModelEntry = string | LlmSourceModelObject
 
+/** Custom model-discovery fetch endpoint entry stored inside `source.fetchEndpoints`. */
+export interface LlmSourceFetchEndpoint {
+  readonly id?: string
+  readonly protocolId: string
+  readonly url: string
+  readonly note?: string
+  readonly enabled?: boolean
+}
+
 /** Single configured model source item inside `LlmGatewayConfig.sources`. */
 export interface LlmSourceConfig {
   readonly sourceId: string
@@ -129,7 +152,7 @@ export interface LlmSourceConfig {
   readonly apiKeys?: readonly LlmSourceApiKeyEntry[]
   readonly keyStrategy?: KeyStrategy
   readonly models: readonly LlmSourceModelEntry[]
-  readonly fetchEndpoints?: readonly Readonly<Record<string, unknown>>[]
+  readonly fetchEndpoints?: readonly LlmSourceFetchEndpoint[]
   readonly defaultMaxOutputTokens?: number
   readonly requestTimeoutMs?: number
   readonly streamIdleTimeoutMs?: number
@@ -292,11 +315,26 @@ export interface GetBuiltinProtocolPackageOutput {
   readonly packageJson: string
 }
 
-interface MaskedSecretDescriptor {
-  readonly masked: true
-  readonly source: 'secret' | 'env' | 'plaintext'
-  readonly ref?: string
-  readonly value: string
+/** Editable draft API key row scoped beneath a single protocol card. */
+export interface DraftProtocolKeyItem {
+  readonly rowId: string
+  readonly existingValue?: unknown
+  readonly replacementSecret: string
+  readonly isReplacing: boolean
+  readonly vaultUid: string
+  readonly note: string
+  readonly enabled: boolean
+}
+
+/** Editable draft protocol card combining protocol settings, overrides, and owned keys. */
+export interface DraftProtocolItem {
+  readonly rowId: string
+  readonly protocolId: string
+  readonly enabled: boolean
+  readonly baseUrl: string
+  readonly isUrlOverrideOpen: boolean
+  readonly wireOverrides?: WireOverrideConfig
+  readonly keys: readonly DraftProtocolKeyItem[]
 }
 
 /** Counts of configured header, query, and body override entries. */
@@ -333,11 +371,43 @@ function normalizeSourceApiKey(rawEntry: Record<string, unknown>): LlmSourceApiK
   }
 }
 
+/**
+ * Build a deterministic default identifier for a fetch endpoint row (`fetch-1`, `fetch-2`, ...).
+ */
+export function createFetchEndpointId(index: number): string {
+  return `${FETCH_ENDPOINT_ID_PREFIX}${String(index + 1)}`
+}
+
+function isKeyEntryAllowedForProtocol(entry: LlmSourceApiKeyEntry, protocolId: string): boolean {
+  return !entry.protocols || entry.protocols.length === 0 || entry.protocols.includes(protocolId)
+}
+
+function normalizeSourceFetchEndpoint(
+  rawEntry: Record<string, unknown>,
+  fallbackProtocolId: string,
+  index: number,
+): LlmSourceFetchEndpoint | null {
+  const url = readTrimmedNonEmptyString(rawEntry.url)
+  if (url === undefined) return null
+  const note = readTrimmedNonEmptyString(rawEntry.note)
+  return {
+    id: readTrimmedNonEmptyString(rawEntry.id) ?? createFetchEndpointId(index),
+    protocolId: readTrimmedNonEmptyString(rawEntry.protocolId) ?? fallbackProtocolId,
+    url,
+    ...(note !== undefined ? { note } : {}),
+    enabled: rawEntry.enabled !== false,
+  }
+}
+
 function normalizeSourceConfig(rawSource: Record<string, unknown>): LlmSourceConfig {
   const sourceId = readTrimmedNonEmptyString(rawSource.sourceId) ?? DEFAULT_SOURCE_ID
   const protocols = Array.isArray(rawSource.protocols)
     ? rawSource.protocols.filter(isPlainRecord).map(normalizeSourceProtocol)
     : []
+  const effectiveProtocols =
+    protocols.length > 0
+      ? protocols
+      : [{ protocolId: DEFAULT_BUILTIN_LLM_PROTOCOL_ID, enabled: true }]
   const models = Array.isArray(rawSource.models)
     ? rawSource.models.filter(
         (entry): entry is LlmSourceModelEntry =>
@@ -347,6 +417,13 @@ function normalizeSourceConfig(rawSource: Record<string, unknown>): LlmSourceCon
   const apiKeys = Array.isArray(rawSource.apiKeys)
     ? rawSource.apiKeys.filter(isPlainRecord).map(normalizeSourceApiKey)
     : undefined
+  const firstProtocolId = effectiveProtocols[0]?.protocolId ?? DEFAULT_BUILTIN_LLM_PROTOCOL_ID
+  const fetchEndpoints = Array.isArray(rawSource.fetchEndpoints)
+    ? rawSource.fetchEndpoints
+        .filter(isPlainRecord)
+        .map((entry, index) => normalizeSourceFetchEndpoint(entry, firstProtocolId, index))
+        .filter((entry): entry is LlmSourceFetchEndpoint => entry !== null)
+    : undefined
 
   return {
     ...(rawSource as Partial<LlmSourceConfig>),
@@ -354,12 +431,10 @@ function normalizeSourceConfig(rawSource: Record<string, unknown>): LlmSourceCon
     displayName: readTrimmedNonEmptyString(rawSource.displayName) ?? sourceId,
     enabled: rawSource.enabled !== false,
     baseUrl: typeof rawSource.baseUrl === 'string' ? rawSource.baseUrl : '',
-    protocols:
-      protocols.length > 0
-        ? protocols
-        : [{ protocolId: DEFAULT_BUILTIN_LLM_PROTOCOL_ID, enabled: true }],
+    protocols: effectiveProtocols,
     models,
     ...(apiKeys !== undefined ? { apiKeys } : {}),
+    ...(fetchEndpoints !== undefined ? { fetchEndpoints } : {}),
   }
 }
 
@@ -435,21 +510,22 @@ export function getModelEntryId(entry: LlmSourceModelEntry): string {
 }
 
 /**
- * Merge newly discovered model IDs into an existing `models[]` list while
- * preserving existing rich capability objects.
+ * Merge newly discovered models (string IDs or objects carrying native `protocol`)
+ * into an existing `models[]` list while preserving existing rich capability objects.
  */
 export function mergeDiscoveredModelEntries(
   existing: readonly LlmSourceModelEntry[],
-  discoveredIds: readonly string[],
+  discovered: readonly (string | { readonly id: string; readonly protocol?: string })[],
 ): LlmSourceModelEntry[] {
   const existingIds = new Set(existing.map(getModelEntryId))
   const next = [...existing]
-  for (const id of discoveredIds) {
-    const trimmed = id.trim()
-    if (trimmed.length > 0 && !existingIds.has(trimmed)) {
-      existingIds.add(trimmed)
-      next.push(trimmed)
-    }
+  for (const item of discovered) {
+    const rawId = typeof item === 'string' ? item : item.id
+    const protocolId = typeof item === 'string' ? undefined : item.protocol
+    const trimmed = rawId.trim()
+    if (trimmed.length === 0 || existingIds.has(trimmed)) continue
+    existingIds.add(trimmed)
+    next.push(protocolId ? { id: trimmed, protocolId } : trimmed)
   }
   return next
 }
@@ -474,13 +550,13 @@ export function summarizeWireOverrides(
   const queryCount = overrides.query ? Object.keys(overrides.query).length : 0
   const setBodyCount = overrides.setBody ? Object.keys(overrides.setBody).length : 0
   const removeBodyCount = overrides.removeBody ? overrides.removeBody.length : 0
-  const allowExtra = overrides.allowUnmodeledWireFields !== undefined ? 1 : 0
+  const allowUnmodeledCount = overrides.allowUnmodeledWireFields !== undefined ? 1 : 0
   return {
     headerCount,
     queryCount,
     setBodyCount,
     removeBodyCount,
-    total: headerCount + queryCount + setBodyCount + removeBodyCount + allowExtra,
+    total: headerCount + queryCount + setBodyCount + removeBodyCount + allowUnmodeledCount,
   }
 }
 
@@ -504,13 +580,30 @@ export function summarizeSourceWireOverrides(source: LlmSourceConfig): WireOverr
   return { headerCount, queryCount, setBodyCount, removeBodyCount, total }
 }
 
-function isMaskedSecretDescriptor(value: unknown): value is MaskedSecretDescriptor {
+/**
+ * Return `true` when `value` is a masked secret descriptor emitted by `config.getMasked`.
+ */
+export function isMaskedSecretDescriptor(
+  value: unknown,
+): value is LlmDiscoverMaskedSecretDescriptor {
   return (
     isPlainRecord(value) &&
     value.masked === true &&
     value.value === MASKED_SECRET_VALUE &&
     (value.source === 'secret' || value.source === 'env' || value.source === 'plaintext')
   )
+}
+
+/**
+ * Extract the vault/env reference identifier from a masked secret descriptor or `\${secret:...}` string.
+ */
+export function extractSecretRefLabel(value: unknown): string | null {
+  if (isMaskedSecretDescriptor(value) && typeof value.ref === 'string' && value.ref.trim()) {
+    return value.ref.trim()
+  }
+  if (typeof value !== 'string') return null
+  const secretMatch = SECRET_OR_ENV_REF_RE.exec(value.trim())
+  return secretMatch?.[1]?.trim() || null
 }
 
 /**
@@ -522,22 +615,238 @@ export function hasConfiguredKeyValue(value: unknown): boolean {
 }
 
 /**
- * Convert a stored or masked API key value into a string accepted by `llm/discoverModels`.
+ * Generate an 8-character lowercase hex identifier using Web Crypto.
  */
-export function resolveKeyForDiscovery(value: unknown): string | undefined {
-  if (isMaskedSecretDescriptor(value)) {
-    if (value.source === 'secret' && typeof value.ref === 'string') {
-      return `\${secret:${value.ref}}`
-    }
-    if (value.source === 'env' && typeof value.ref === 'string') {
-      return `\${env:${value.ref}}`
-    }
-    return undefined
+export function generateShortUid(): string {
+  const bytes = new Uint8Array(VAULT_KEY_UID_BYTES)
+  globalThis.crypto.getRandomValues(bytes)
+  return Array.from(bytes, (byte) => byte.toString(HEX_RADIX).padStart(HEX_PAD_LENGTH, '0'))
+    .join('')
+    .slice(0, VAULT_KEY_UID_LENGTH)
+}
+
+let draftRowSequence = 1
+
+/**
+ * Generate a local React row key for editable protocol/key form rows (never persisted).
+ */
+export function createDraftRowId(prefix: 'proto' | 'key'): string {
+  const id = `${prefix}-${String(draftRowSequence)}`
+  draftRowSequence += 1
+  return id
+}
+
+/**
+ * Create a fresh empty API key draft row with a unique vault UID.
+ */
+export function createEmptyDraftKey(): DraftProtocolKeyItem {
+  return {
+    rowId: createDraftRowId('key'),
+    replacementSecret: '',
+    isReplacing: true,
+    vaultUid: generateShortUid(),
+    note: '',
+    enabled: true,
   }
-  if (typeof value !== 'string') return undefined
-  const trimmed = value.trim()
-  if (trimmed.length === 0 || trimmed === MASKED_SECRET_VALUE) return undefined
-  return trimmed
+}
+
+/**
+ * Clone a key draft row for copying into another protocol card.
+ * Saved vault/env references remain shared until the user explicitly clicks replace.
+ */
+export function cloneDraftKeyForProtocol(source: DraftProtocolKeyItem): DraftProtocolKeyItem {
+  return {
+    rowId: createDraftRowId('key'),
+    existingValue: source.existingValue,
+    replacementSecret: source.replacementSecret,
+    isReplacing: source.isReplacing,
+    vaultUid: generateShortUid(),
+    note: source.note,
+    enabled: source.enabled,
+  }
+}
+
+function toDraftKeyFromEntry(entry: LlmSourceApiKeyEntry): DraftProtocolKeyItem {
+  const isConfigured = hasConfiguredKeyValue(entry.key)
+  return {
+    rowId: createDraftRowId('key'),
+    existingValue: entry.key,
+    replacementSecret: '',
+    isReplacing: !isConfigured,
+    vaultUid: generateShortUid(),
+    note: entry.note ?? '',
+    enabled: entry.enabled !== false,
+  }
+}
+
+/**
+ * Hydrate persisted source protocols and API keys into per-protocol draft cards.
+ * `apiKeys[]` is authoritative over legacy top-level `apiKey`.
+ */
+export function distributeKeysIntoProtocols(
+  source: LlmSourceConfig | null,
+  defaultProtocolId: string,
+): DraftProtocolItem[] {
+  if (!source) {
+    return [
+      {
+        rowId: createDraftRowId('proto'),
+        protocolId: defaultProtocolId,
+        enabled: true,
+        baseUrl: '',
+        isUrlOverrideOpen: false,
+        keys: [],
+      },
+    ]
+  }
+  const sourceProtocols =
+    source.protocols.length > 0
+      ? source.protocols
+      : [{ protocolId: defaultProtocolId, enabled: true }]
+  const rawKeys: readonly LlmSourceApiKeyEntry[] =
+    source.apiKeys && source.apiKeys.length > 0
+      ? source.apiKeys
+      : hasConfiguredKeyValue(source.apiKey)
+        ? [{ key: source.apiKey, enabled: true }]
+        : []
+
+  return sourceProtocols.map((protocol) => {
+    const matchedKeys = rawKeys.filter(
+      (entry) =>
+        sourceProtocols.length === 1 || isKeyEntryAllowedForProtocol(entry, protocol.protocolId),
+    )
+    return {
+      rowId: createDraftRowId('proto'),
+      protocolId: protocol.protocolId,
+      enabled: protocol.enabled !== false,
+      baseUrl: protocol.baseUrl ?? '',
+      isUrlOverrideOpen: Boolean(protocol.baseUrl?.trim()),
+      ...(protocol.wireOverrides !== undefined ? { wireOverrides: protocol.wireOverrides } : {}),
+      keys: matchedKeys.map(toDraftKeyFromEntry),
+    }
+  })
+}
+
+/**
+ * Flatten draft protocol cards back into persisted `apiKeys[]` entries.
+ * Single-protocol sources omit `entry.protocols`; multi-protocol sources bind each entry explicitly.
+ */
+export async function compileApiKeysPayload(params: {
+  readonly sourceId: string
+  readonly protocols: readonly DraftProtocolItem[]
+  readonly onSaveSecret: (key: string, value: string) => Promise<string>
+}): Promise<LlmSourceApiKeyEntry[]> {
+  const isMultiProtocol = params.protocols.length >= MIN_MULTI_PROTOCOL_COUNT
+  const savedEntries: LlmSourceApiKeyEntry[] = []
+
+  for (const protocol of params.protocols) {
+    for (const keyDraft of protocol.keys) {
+      let resolvedKey: unknown
+      if (keyDraft.isReplacing) {
+        const trimmedSecret = keyDraft.replacementSecret.trim()
+        if (trimmedSecret.length === 0) continue
+        const vaultName = buildSourceApiKeyVaultName(
+          params.sourceId,
+          protocol.protocolId,
+          keyDraft.vaultUid,
+        )
+        resolvedKey = await params.onSaveSecret(vaultName, trimmedSecret)
+      } else if (hasConfiguredKeyValue(keyDraft.existingValue)) {
+        resolvedKey = keyDraft.existingValue
+      } else {
+        continue
+      }
+
+      const note = keyDraft.note.trim()
+      savedEntries.push({
+        key: resolvedKey,
+        enabled: keyDraft.enabled,
+        ...(note.length > 0 ? { note } : {}),
+        ...(isMultiProtocol ? { protocols: [protocol.protocolId] } : {}),
+      })
+    }
+  }
+  return savedEntries
+}
+
+/**
+ * Extract matrix-discovery key entries from live draft protocol cards (preserving masked descriptors).
+ */
+export function extractDraftDiscoveryKeys(
+  protocols: readonly DraftProtocolItem[],
+): LlmDiscoverKeyInput[] {
+  const discoveryKeys: LlmDiscoverKeyInput[] = []
+  for (const protocol of protocols) {
+    if (!protocol.enabled) continue
+    for (const keyDraft of protocol.keys) {
+      if (!keyDraft.enabled) continue
+      const candidateKey = keyDraft.isReplacing
+        ? keyDraft.replacementSecret.trim()
+        : keyDraft.existingValue
+      if (!hasConfiguredKeyValue(candidateKey)) continue
+      discoveryKeys.push({
+        key: candidateKey,
+        enabled: true,
+        protocols: [protocol.protocolId],
+        ...(keyDraft.note.trim().length > 0 ? { note: keyDraft.note.trim() } : {}),
+      })
+    }
+  }
+  return discoveryKeys
+}
+
+/**
+ * Extract matrix-discovery key entries from a persisted {@link LlmSourceConfig}.
+ * Honors EAPI authority: `apiKeys[]` overrides legacy `apiKey` when non-empty.
+ */
+export function extractSourceDiscoveryKeys(source: LlmSourceConfig): LlmDiscoverKeyInput[] {
+  if (source.apiKeys && source.apiKeys.length > 0) {
+    return source.apiKeys
+      .filter((entry) => entry.enabled !== false && hasConfiguredKeyValue(entry.key))
+      .map((entry) => ({
+        key: entry.key,
+        enabled: true,
+        ...(entry.protocols && entry.protocols.length > 0 ? { protocols: entry.protocols } : {}),
+        ...(entry.note ? { note: entry.note } : {}),
+      }))
+  }
+  if (hasConfiguredKeyValue(source.apiKey)) {
+    return [{ key: source.apiKey, enabled: true }]
+  }
+  return []
+}
+
+/**
+ * Count enabled configured API keys permitted for a specific protocol on a source.
+ */
+export function countKeysForProtocol(source: LlmSourceConfig, protocolId: string): number {
+  if (source.apiKeys && source.apiKeys.length > 0) {
+    let count = 0
+    for (const entry of source.apiKeys) {
+      if (entry.enabled === false || !hasConfiguredKeyValue(entry.key)) continue
+      if (isKeyEntryAllowedForProtocol(entry, protocolId)) {
+        count += 1
+      }
+    }
+    return count
+  }
+  return hasConfiguredKeyValue(source.apiKey) ? 1 : 0
+}
+
+/**
+ * Extract the generation endpoint path from a stored custom protocol entry.
+ */
+export function extractCustomProtocolPath(
+  protocolId: string,
+  customProtocols: Readonly<Record<string, Readonly<Record<string, unknown>>>>,
+): string | undefined {
+  const entry = customProtocols[resolveCustomProtocolKey(protocolId)]
+  if (!entry) return undefined
+  const directPath = readTrimmedNonEmptyString(entry.basePath)
+  if (directPath !== undefined) return directPath
+  if (!isPlainRecord(entry.spec) || !isPlainRecord(entry.spec.operations)) return undefined
+  const generateOp = entry.spec.operations.generate
+  return isPlainRecord(generateOp) ? readTrimmedNonEmptyString(generateOp.path) : undefined
 }
 
 /**
@@ -547,16 +856,56 @@ export function buildSecretRef(keyName: string): string {
   return `\${secret:${keyName}}`
 }
 
+function sanitizeVaultSlug(raw: string, fallback: string): string {
+  const cleaned = raw
+    .trim()
+    .toLowerCase()
+    .replace(VAULT_SLUG_SANITIZE_RE, '_')
+    .replace(VAULT_SLUG_EDGE_UNDERSCORES_RE, '')
+  return cleaned.length > 0 ? cleaned : fallback
+}
+
 /**
- * Build the deterministic vault key name for a model source (`llm_<sourceId>_api_key`).
+ * Build a collision-free vault key name: `llm_<sourceId>_<protocolId>_<shortUid>`.
  */
-export function buildSourceApiKeyVaultName(sourceId: string, poolIndex?: number): string {
-  const sanitized =
-    sourceId.replace(VAULT_KEY_SANITIZE_RE, '_').replace(VAULT_KEY_EDGE_UNDERSCORES_RE, '') ||
-    VAULT_KEY_DEFAULT_SOURCE
-  return poolIndex === undefined
-    ? `${VAULT_KEY_PREFIX}${sanitized}${VAULT_KEY_SUFFIX}`
-    : `${VAULT_KEY_PREFIX}${sanitized}${VAULT_KEY_SUFFIX}_${String(poolIndex + 1)}`
+export function buildSourceApiKeyVaultName(
+  sourceId: string,
+  protocolId: string,
+  shortUid = generateShortUid(),
+): string {
+  const sourceSlug = sanitizeVaultSlug(sourceId, VAULT_KEY_DEFAULT_SOURCE)
+  const protocolSlug = sanitizeVaultSlug(
+    resolveCustomProtocolKey(protocolId),
+    VAULT_KEY_DEFAULT_PROTOCOL,
+  )
+  return `${VAULT_KEY_PREFIX}${sourceSlug}_${protocolSlug}_${shortUid}`
+}
+
+/**
+ * Invoke `llm/discoverModels` with full matrix discovery support (protocols, keys, fetchEndpoints).
+ */
+export async function callDiscoverModels(
+  rpcClient: ControlPlaneRpcClient,
+  input: LlmMatrixDiscoverModelsInput,
+  signal?: AbortSignal,
+): Promise<LlmMatrixDiscoverModelsOutput> {
+  const response = await rpcClient.call(RPC_DISCOVER_MODELS, input, signal)
+  const models =
+    response.models && response.models.length > 0
+      ? response.models
+      : response.items.map((item) => ({
+          id: item.id,
+          name: item.displayName,
+          ...(item.protocol !== undefined ? { protocol: item.protocol } : {}),
+        }))
+  return {
+    endpoint: response.endpoint,
+    items: response.items,
+    ok: response.ok ?? true,
+    endpointUrl: response.endpointUrl ?? response.endpoint,
+    models,
+    ...(response.warnings !== undefined ? { warnings: response.warnings } : {}),
+  }
 }
 
 /**

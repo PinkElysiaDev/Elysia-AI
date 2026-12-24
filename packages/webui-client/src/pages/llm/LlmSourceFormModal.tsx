@@ -1,54 +1,65 @@
 /**
  * Modal form for creating or editing a model source inside `@elysia-ai/plugin-llm`.
+ * Follows EAPI's per-protocol API key & matrix discovery layout.
  */
 
 import { type FormEvent, type JSX, useEffect, useState } from 'react'
-import { StudioButton, StudioModal } from '../../components/ui/index.ts'
-import { DEFAULT_BUILTIN_LLM_PROTOCOL_ID } from '../../lib/llm-endpoint-preview.ts'
+import {
+  StudioButton,
+  StudioInput,
+  StudioModal,
+  StudioSelect,
+  StudioSwitch,
+} from '../../components/ui/index.ts'
+import {
+  BUILTIN_LLM_PROTOCOL_BY_ID,
+  buildRequestPreview,
+  DEFAULT_BUILTIN_LLM_PROTOCOL_ID,
+  findBuiltinLlmProtocol,
+  formatRequestPreviewHint,
+} from '../../lib/llm-endpoint-preview.ts'
 import type { ControlPlaneRpcClient } from '../../lib/rpc-client.ts'
 import {
-  buildSourceApiKeyVaultName,
+  compileApiKeysPayload,
+  createFetchEndpointId,
+  type DraftProtocolItem,
+  distributeKeysIntoProtocols,
+  extractCustomProtocolPath,
   getModelEntryId,
   HTTP_URL_PATTERN,
-  hasConfiguredKeyValue,
-  isPlainRecord,
   type KeyStrategy,
   LLM_SOURCE_ID_PATTERN,
   type LlmGatewayConfig,
   type LlmSourceApiKeyEntry,
   type LlmSourceConfig,
+  type LlmSourceFetchEndpoint,
   type LlmSourceModelEntry,
   type LlmSourceProtocolItem,
   type ProtocolStrategy,
-  readTrimmedNonEmptyString,
-  resolveCustomProtocolKey,
-  resolveKeyForDiscovery,
   slugifySourceId,
 } from './llm-rpc.ts'
-import {
-  type DraftApiKeyItem,
-  SourceConnectionSection,
-  toDraftApiKeys,
-} from './SourceConnectionSection.tsx'
+import { SourceFetchEndpointsSection } from './SourceFetchEndpointsSection.tsx'
 import { SourceModelsSection } from './SourceModelsSection.tsx'
 import { SourceProtocolsSection } from './SourceProtocolsSection.tsx'
-import {
-  buildWireOverridesFromDraft,
-  SourceWireOverridesSection,
-  toWireOverridesDraft,
-  type WireOverridesDraft,
-} from './SourceWireOverridesSection.tsx'
 
 const SOURCE_FORM_ID = 'llm-source-form'
-const DEFAULT_PRIMARY_PROTOCOL: LlmSourceProtocolItem = {
-  protocolId: DEFAULT_BUILTIN_LLM_PROTOCOL_ID,
-  enabled: true,
-}
+const MIN_MULTI_PROTOCOL_COUNT = 2
+const DEFAULT_KEY_STRATEGY: KeyStrategy = 'round-robin'
+const DEFAULT_PROTOCOL_STRATEGY: ProtocolStrategy = 'native-first'
+const DEFAULT_BASE_URL_PLACEHOLDER =
+  BUILTIN_LLM_PROTOCOL_BY_ID[DEFAULT_BUILTIN_LLM_PROTOCOL_ID].baseUrlPlaceholder
+
+const KEY_STRATEGY_OPTIONS: readonly { readonly value: KeyStrategy; readonly label: string }[] = [
+  { value: 'round-robin', label: '轮询 (Round-robin)' },
+  { value: 'priority', label: '故障转移 (Priority)' },
+  { value: 'random', label: '随机 (Random)' },
+]
 
 interface SourceFormValidationErrors {
   readonly displayName?: string
   readonly sourceId?: string
   readonly baseUrl?: string
+  readonly fetchEndpoints?: string
   readonly models?: string
 }
 
@@ -65,184 +76,76 @@ export interface LlmSourceFormModalProps {
   readonly onSaveGateway: (nextGateway: LlmGatewayConfig, successMessage: string) => Promise<void>
 }
 
-function extractCustomProtocolPath(
-  protocolId: string,
-  customProtocols: Readonly<Record<string, Readonly<Record<string, unknown>>>>,
-): string | undefined {
-  const entry = customProtocols[resolveCustomProtocolKey(protocolId)]
-  if (!entry) return undefined
-  const directPath = readTrimmedNonEmptyString(entry.basePath)
-  if (directPath !== undefined) return directPath
-  if (!isPlainRecord(entry.spec) || !isPlainRecord(entry.spec.operations)) return undefined
-  const generateOp = entry.spec.operations.generate
-  return isPlainRecord(generateOp) ? readTrimmedNonEmptyString(generateOp.path) : undefined
-}
-
-async function resolveSubmittedApiKeys(params: {
-  readonly sourceId: string
-  readonly editingSource: LlmSourceConfig | null
-  readonly isReplacingPrimaryKey: boolean
-  readonly primaryKeyInput: string
-  readonly apiKeys: readonly DraftApiKeyItem[]
-  readonly onSaveSecret: (key: string, value: string) => Promise<string>
-}): Promise<{
-  readonly primaryKey: unknown
-  readonly poolKeys: LlmSourceApiKeyEntry[]
-}> {
-  let primaryKey: unknown
-  if (params.isReplacingPrimaryKey) {
-    const trimmedSecret = params.primaryKeyInput.trim()
-    if (trimmedSecret.length > 0) {
-      primaryKey = await params.onSaveSecret(
-        buildSourceApiKeyVaultName(params.sourceId),
-        trimmedSecret,
-      )
-    }
-  } else if (params.editingSource?.apiKey !== undefined) {
-    primaryKey = params.editingSource.apiKey
-  }
-
-  const poolKeys: LlmSourceApiKeyEntry[] = []
-  for (const [index, entry] of params.apiKeys.entries()) {
-    let resolvedKey: unknown
-    if (entry.isReplacing) {
-      const trimmedPoolSecret = entry.replacementSecret.trim()
-      if (trimmedPoolSecret.length === 0) continue
-      resolvedKey = await params.onSaveSecret(
-        buildSourceApiKeyVaultName(params.sourceId, index),
-        trimmedPoolSecret,
-      )
-    } else if (hasConfiguredKeyValue(entry.existingValue)) {
-      resolvedKey = entry.existingValue
-    } else {
-      continue
-    }
-    poolKeys.push({
-      key: resolvedKey,
-      enabled: entry.enabled,
-      ...(entry.note.trim().length > 0 ? { note: entry.note.trim() } : {}),
-    })
-  }
-  return { primaryKey, poolKeys }
-}
-
 function buildSubmittedSource(params: {
   readonly trimmedSourceId: string
   readonly displayName: string
+  readonly isEnabled: boolean
   readonly baseUrl: string
   readonly editingSource: LlmSourceConfig | null
-  readonly protocols: readonly LlmSourceProtocolItem[]
+  readonly protocols: readonly DraftProtocolItem[]
   readonly protocolStrategy: ProtocolStrategy
-  readonly wireOverridesDraft: WireOverridesDraft
-  readonly primaryKey: unknown
-  readonly poolKeys: readonly LlmSourceApiKeyEntry[]
+  readonly apiKeys: readonly LlmSourceApiKeyEntry[]
   readonly keyStrategy: KeyStrategy
+  readonly isCustomFetchEnabled: boolean
+  readonly fetchEndpoints: readonly LlmSourceFetchEndpoint[]
   readonly models: readonly LlmSourceModelEntry[]
 }): LlmSourceConfig {
-  const firstWireOverrides = buildWireOverridesFromDraft(
-    params.wireOverridesDraft,
-    params.editingSource?.protocols[0]?.wireOverrides?.transformExpr,
-  )
-  const nextProtocols: LlmSourceProtocolItem[] = params.protocols.map((item, index) => {
-    const effectiveOverrides = index === 0 ? firstWireOverrides : item.wireOverrides
+  const nextProtocols: LlmSourceProtocolItem[] = params.protocols.map((item) => {
+    const trimmedUrl = item.isUrlOverrideOpen ? item.baseUrl.trim() : ''
     return {
       protocolId: item.protocolId,
-      enabled: item.enabled !== false,
-      ...(item.baseUrl?.trim() ? { baseUrl: item.baseUrl.trim() } : {}),
-      ...(effectiveOverrides !== undefined ? { wireOverrides: effectiveOverrides } : {}),
+      enabled: item.enabled,
+      ...(trimmedUrl.length > 0 ? { baseUrl: trimmedUrl } : {}),
+      ...(item.wireOverrides !== undefined ? { wireOverrides: item.wireOverrides } : {}),
     }
   })
 
+  const nextFetchEndpoints: LlmSourceFetchEndpoint[] = params.isCustomFetchEnabled
+    ? params.fetchEndpoints
+        .filter((endpoint) => endpoint.url.trim().length > 0)
+        .map((endpoint, index) => {
+          const note = endpoint.note?.trim()
+          return {
+            id: endpoint.id?.trim() || createFetchEndpointId(index),
+            protocolId: endpoint.protocolId,
+            url: endpoint.url.trim(),
+            ...(note ? { note } : {}),
+            enabled: endpoint.enabled !== false,
+          }
+        })
+    : []
+
+  // Strip legacy top-level apiKey so apiKeys[] is the single authoritative key store.
   const {
     apiKey: _ignoredApiKey,
     apiKeys: _ignoredApiKeys,
+    fetchEndpoints: _ignoredFetchEndpoints,
     ...preservedSourceFields
   } = params.editingSource ?? {}
+
   return {
     ...preservedSourceFields,
     sourceId: params.trimmedSourceId,
     displayName: params.displayName.trim(),
-    enabled: params.editingSource?.enabled ?? true,
+    enabled: params.isEnabled,
     baseUrl: params.baseUrl.trim(),
     protocols: nextProtocols,
-    ...(nextProtocols.length > 1 ? { protocolStrategy: params.protocolStrategy } : {}),
-    ...(params.primaryKey !== undefined ? { apiKey: params.primaryKey } : {}),
-    ...(params.poolKeys.length > 0
-      ? { apiKeys: params.poolKeys, keyStrategy: params.keyStrategy }
+    ...(nextProtocols.length >= MIN_MULTI_PROTOCOL_COUNT
+      ? { protocolStrategy: params.protocolStrategy }
       : {}),
+    apiKeys: params.apiKeys,
+    keyStrategy: params.keyStrategy,
+    ...(nextFetchEndpoints.length > 0 ? { fetchEndpoints: nextFetchEndpoints } : {}),
     models: params.models,
   }
-}
-
-function SourceBasicInfoSection(props: {
-  readonly displayName: string
-  readonly sourceId: string
-  readonly displayNameError?: string
-  readonly sourceIdError?: string
-  readonly isReadOnly: boolean
-  readonly onDisplayNameChange: (value: string) => void
-  readonly onSourceIdChange: (value: string) => void
-}): JSX.Element {
-  return (
-    <section className="space-y-3">
-      <h3 className="studio-overline">基本信息</h3>
-      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
-        <div className="space-y-1.5">
-          <label
-            htmlFor="llm-source-display-name"
-            className="block text-xs font-medium text-[var(--studio-ink-secondary)]"
-          >
-            名称
-          </label>
-          <input
-            id="llm-source-display-name"
-            type="text"
-            required
-            disabled={props.isReadOnly}
-            value={props.displayName}
-            onChange={(event) => props.onDisplayNameChange(event.target.value)}
-            placeholder="例如 OpenAI 官方"
-            className="studio-input"
-          />
-          {props.displayNameError !== undefined && (
-            <p role="alert" className="text-[11px] text-[var(--studio-danger)]">
-              {props.displayNameError}
-            </p>
-          )}
-        </div>
-
-        <div className="space-y-1.5">
-          <label
-            htmlFor="llm-source-id"
-            className="block text-xs font-medium text-[var(--studio-ink-secondary)]"
-          >
-            标识
-          </label>
-          <input
-            id="llm-source-id"
-            type="text"
-            required
-            disabled={props.isReadOnly}
-            value={props.sourceId}
-            onChange={(event) => props.onSourceIdChange(event.target.value)}
-            placeholder="openai"
-            className="studio-input studio-mono"
-          />
-          {props.sourceIdError !== undefined && (
-            <p role="alert" className="text-[11px] text-[var(--studio-danger)]">
-              {props.sourceIdError}
-            </p>
-          )}
-        </div>
-      </div>
-    </section>
-  )
 }
 
 function validateSourceDraft(params: {
   readonly displayName: string
   readonly sourceId: string
   readonly baseUrl: string
+  readonly isCustomFetchEnabled: boolean
+  readonly fetchEndpoints: readonly LlmSourceFetchEndpoint[]
   readonly models: readonly LlmSourceModelEntry[]
   readonly existingSourceIds: ReadonlySet<string>
 }): SourceFormValidationErrors {
@@ -250,6 +153,7 @@ function validateSourceDraft(params: {
     displayName?: string
     sourceId?: string
     baseUrl?: string
+    fetchEndpoints?: string
     models?: string
   } = {}
 
@@ -268,6 +172,15 @@ function validateSourceDraft(params: {
     errors.baseUrl = '请输入合法的 http:// 或 https:// 地址'
   }
 
+  if (params.isCustomFetchEnabled) {
+    const enabledEndpoints = params.fetchEndpoints.filter(
+      (endpoint) => endpoint.enabled !== false && endpoint.url.trim().length > 0,
+    )
+    if (enabledEndpoints.some((endpoint) => !HTTP_URL_PATTERN.test(endpoint.url.trim()))) {
+      errors.fetchEndpoints = '自定义拉取地址必须为合法的 http:// 或 https:// 地址'
+    }
+  }
+
   if (params.models.length === 0) {
     errors.models = '请至少添加一个可用模型'
   }
@@ -275,28 +188,179 @@ function validateSourceDraft(params: {
   return errors
 }
 
+function SourceBasicInfoSection(props: {
+  readonly displayName: string
+  readonly sourceId: string
+  readonly baseUrl: string
+  readonly keyStrategy: KeyStrategy
+  readonly isEnabled: boolean
+  readonly primaryProtocolId: string
+  readonly customEndpointPath?: string
+  readonly sampleModelId: string
+  readonly errors: SourceFormValidationErrors
+  readonly isReadOnly: boolean
+  readonly onDisplayNameChange: (value: string) => void
+  readonly onSourceIdChange: (value: string) => void
+  readonly onBaseUrlChange: (value: string) => void
+  readonly onKeyStrategyChange: (value: KeyStrategy) => void
+  readonly onEnabledChange: (isEnabled: boolean) => void
+}): JSX.Element {
+  const builtinMeta = findBuiltinLlmProtocol(props.primaryProtocolId)
+  const baseUrlPlaceholder = builtinMeta?.baseUrlPlaceholder ?? DEFAULT_BASE_URL_PLACEHOLDER
+  const preview = buildRequestPreview(
+    props.primaryProtocolId,
+    props.baseUrl,
+    props.sampleModelId,
+    props.customEndpointPath,
+  )
+
+  return (
+    <section className="space-y-3">
+      <div className="flex items-center justify-between gap-2">
+        <h3 className="studio-overline">基本信息</h3>
+        <span className="inline-flex items-center gap-2 text-xs text-[var(--studio-ink-secondary)]">
+          启用此源
+          <StudioSwitch
+            size="sm"
+            isChecked={props.isEnabled}
+            ariaLabel="启用此模型源"
+            disabled={props.isReadOnly}
+            onCheckedChange={props.onEnabledChange}
+          />
+        </span>
+      </div>
+
+      <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+        <div className="space-y-1.5">
+          <label
+            htmlFor="llm-source-display-name"
+            className="block text-xs font-medium text-[var(--studio-ink-secondary)]"
+          >
+            名称
+          </label>
+          <StudioInput
+            id="llm-source-display-name"
+            size="sm"
+            required
+            disabled={props.isReadOnly}
+            value={props.displayName}
+            onChange={(event) => props.onDisplayNameChange(event.target.value)}
+            placeholder="例如 OpenAI 官方"
+          />
+          {props.errors.displayName !== undefined && (
+            <p role="alert" className="text-[11px] text-[var(--studio-danger)]">
+              {props.errors.displayName}
+            </p>
+          )}
+        </div>
+
+        <div className="space-y-1.5">
+          <label
+            htmlFor="llm-source-id"
+            className="block text-xs font-medium text-[var(--studio-ink-secondary)]"
+          >
+            标识
+          </label>
+          <StudioInput
+            id="llm-source-id"
+            size="sm"
+            isMono
+            required
+            disabled={props.isReadOnly}
+            value={props.sourceId}
+            onChange={(event) => props.onSourceIdChange(event.target.value)}
+            placeholder="openai"
+          />
+          {props.errors.sourceId !== undefined && (
+            <p role="alert" className="text-[11px] text-[var(--studio-danger)]">
+              {props.errors.sourceId}
+            </p>
+          )}
+        </div>
+      </div>
+
+      <div className="grid grid-cols-1 sm:grid-cols-[1fr_12rem] gap-3">
+        <div className="space-y-1.5 min-w-0">
+          <label
+            htmlFor="llm-source-base-url"
+            className="block text-xs font-medium text-[var(--studio-ink-secondary)]"
+          >
+            接口地址
+          </label>
+          <StudioInput
+            id="llm-source-base-url"
+            size="sm"
+            isMono
+            type="url"
+            required
+            disabled={props.isReadOnly}
+            value={props.baseUrl}
+            onChange={(event) => props.onBaseUrlChange(event.target.value)}
+            placeholder={baseUrlPlaceholder}
+          />
+          {preview !== null && (
+            <p className="text-[11px] leading-relaxed text-[var(--studio-ink-muted)] break-all">
+              <span className="studio-mono text-[var(--studio-ink-secondary)]">
+                POST {preview.previewUrl}
+              </span>
+              <span className="text-[var(--studio-ink-faint)]">
+                {formatRequestPreviewHint(preview.isVerbatim)}
+              </span>
+            </p>
+          )}
+          {props.errors.baseUrl !== undefined && (
+            <p role="alert" className="text-[11px] text-[var(--studio-danger)]">
+              {props.errors.baseUrl}
+            </p>
+          )}
+        </div>
+
+        <div className="space-y-1.5">
+          <label
+            htmlFor="llm-source-key-strategy"
+            className="block text-xs font-medium text-[var(--studio-ink-secondary)]"
+          >
+            密钥轮换策略
+          </label>
+          <StudioSelect
+            id="llm-source-key-strategy"
+            size="sm"
+            disabled={props.isReadOnly}
+            value={props.keyStrategy}
+            onChange={(event) => props.onKeyStrategyChange(event.target.value as KeyStrategy)}
+          >
+            {KEY_STRATEGY_OPTIONS.map((option) => (
+              <option key={option.value} value={option.value}>
+                {option.label}
+              </option>
+            ))}
+          </StudioSelect>
+        </div>
+      </div>
+    </section>
+  )
+}
+
 /**
- * Modal dialog for adding or editing a model source, including protocol list,
- * endpoint & encrypted API key management, model discovery, and HTTP overrides.
+ * Modal dialog for adding or editing a model source, with per-protocol API key isolation,
+ * optional custom model-discovery URLs, and matrix model discovery.
  */
 export function LlmSourceFormModal(props: LlmSourceFormModalProps): JSX.Element {
   const isEditing = props.editingSource !== null
   const [displayName, setDisplayName] = useState('')
   const [sourceId, setSourceId] = useState('')
   const [isSourceIdTouched, setIsSourceIdTouched] = useState(false)
-  const [protocols, setProtocols] = useState<LlmSourceProtocolItem[]>([
-    { ...DEFAULT_PRIMARY_PROTOCOL },
-  ])
-  const [protocolStrategy, setProtocolStrategy] = useState<ProtocolStrategy>('priority')
+  const [isEnabled, setIsEnabled] = useState(true)
   const [baseUrl, setBaseUrl] = useState('')
-  const [isReplacingPrimaryKey, setIsReplacingPrimaryKey] = useState(true)
-  const [primaryKeyInput, setPrimaryKeyInput] = useState('')
-  const [apiKeys, setApiKeys] = useState<DraftApiKeyItem[]>([])
-  const [keyStrategy, setKeyStrategy] = useState<KeyStrategy>('priority')
-  const [models, setModels] = useState<LlmSourceModelEntry[]>([])
-  const [wireOverridesDraft, setWireOverridesDraft] = useState<WireOverridesDraft>(() =>
-    toWireOverridesDraft(undefined),
+  const [keyStrategy, setKeyStrategy] = useState<KeyStrategy>(DEFAULT_KEY_STRATEGY)
+  const [protocols, setProtocols] = useState<DraftProtocolItem[]>(() =>
+    distributeKeysIntoProtocols(null, DEFAULT_BUILTIN_LLM_PROTOCOL_ID),
   )
+  const [protocolStrategy, setProtocolStrategy] =
+    useState<ProtocolStrategy>(DEFAULT_PROTOCOL_STRATEGY)
+  const [isCustomFetchEnabled, setIsCustomFetchEnabled] = useState(false)
+  const [fetchEndpoints, setFetchEndpoints] = useState<LlmSourceFetchEndpoint[]>([])
+  const [models, setModels] = useState<LlmSourceModelEntry[]>([])
   const [errors, setErrors] = useState<SourceFormValidationErrors>({})
   const [isSubmitting, setIsSubmitting] = useState(false)
 
@@ -306,33 +370,22 @@ export function LlmSourceFormModal(props: LlmSourceFormModalProps): JSX.Element 
     setDisplayName(source?.displayName ?? '')
     setSourceId(source?.sourceId ?? '')
     setIsSourceIdTouched(source !== null)
-    setProtocols(
-      source && source.protocols.length > 0
-        ? source.protocols.map((item) => ({ ...item }))
-        : [{ ...DEFAULT_PRIMARY_PROTOCOL }],
-    )
-    setProtocolStrategy(source?.protocolStrategy ?? 'priority')
+    setIsEnabled(source?.enabled !== false)
     setBaseUrl(source?.baseUrl ?? '')
-    const hasSavedPrimary = source !== null && hasConfiguredKeyValue(source.apiKey)
-    setIsReplacingPrimaryKey(!hasSavedPrimary)
-    setPrimaryKeyInput('')
-    setApiKeys(toDraftApiKeys(source?.apiKeys))
-    setKeyStrategy(source?.keyStrategy ?? 'priority')
+    setKeyStrategy(source?.keyStrategy ?? DEFAULT_KEY_STRATEGY)
+    setProtocols(distributeKeysIntoProtocols(source, DEFAULT_BUILTIN_LLM_PROTOCOL_ID))
+    setProtocolStrategy(source?.protocolStrategy ?? DEFAULT_PROTOCOL_STRATEGY)
+    const savedEndpoints = source?.fetchEndpoints ? [...source.fetchEndpoints] : []
+    setFetchEndpoints(savedEndpoints)
+    setIsCustomFetchEnabled(savedEndpoints.length > 0)
     setModels(source ? [...source.models] : [])
-    setWireOverridesDraft(toWireOverridesDraft(source?.protocols[0]?.wireOverrides))
     setErrors({})
     setIsSubmitting(false)
   }, [props.editingSource, props.isOpen])
 
   const isBusy = props.isSaving || isSubmitting
-  const hasExistingPrimaryKey =
-    props.editingSource !== null && hasConfiguredKeyValue(props.editingSource.apiKey)
-  const primaryProtocol = protocols[0] ?? DEFAULT_PRIMARY_PROTOCOL
-  const effectiveDiscoveryUrl = (primaryProtocol.baseUrl || baseUrl).trim()
-  const effectiveDiscoveryKey =
-    isReplacingPrimaryKey && primaryKeyInput.trim().length > 0
-      ? primaryKeyInput.trim()
-      : resolveKeyForDiscovery(props.editingSource?.apiKey)
+  const primaryProtocolId = protocols[0]?.protocolId ?? DEFAULT_BUILTIN_LLM_PROTOCOL_ID
+  const firstModelSample = models[0] ? getModelEntryId(models[0]) : ''
 
   const handleDisplayNameChange = (nextName: string): void => {
     setDisplayName(nextName)
@@ -344,6 +397,21 @@ export function LlmSourceFormModal(props: LlmSourceFormModalProps): JSX.Element 
   const handleSourceIdChange = (nextId: string): void => {
     setIsSourceIdTouched(true)
     setSourceId(nextId)
+  }
+
+  const handleToggleCustomFetch = (isChecked: boolean): void => {
+    setIsCustomFetchEnabled(isChecked)
+    if (isChecked && fetchEndpoints.length === 0) {
+      setFetchEndpoints([
+        {
+          id: createFetchEndpointId(0),
+          protocolId: primaryProtocolId,
+          url: baseUrl.trim(),
+          note: '',
+          enabled: true,
+        },
+      ])
+    }
   }
 
   const resolveOtherSourceIds = (): Set<string> => {
@@ -363,6 +431,8 @@ export function LlmSourceFormModal(props: LlmSourceFormModalProps): JSX.Element 
       displayName,
       sourceId,
       baseUrl,
+      isCustomFetchEnabled,
+      fetchEndpoints,
       models,
       existingSourceIds: resolveOtherSourceIds(),
     })
@@ -372,25 +442,23 @@ export function LlmSourceFormModal(props: LlmSourceFormModalProps): JSX.Element 
     setIsSubmitting(true)
     try {
       const trimmedSourceId = sourceId.trim()
-      const { primaryKey, poolKeys } = await resolveSubmittedApiKeys({
+      const apiKeys = await compileApiKeysPayload({
         sourceId: trimmedSourceId,
-        editingSource: props.editingSource,
-        isReplacingPrimaryKey,
-        primaryKeyInput,
-        apiKeys,
+        protocols,
         onSaveSecret: props.onSaveSecret,
       })
       const nextSource = buildSubmittedSource({
         trimmedSourceId,
         displayName,
+        isEnabled,
         baseUrl,
         editingSource: props.editingSource,
         protocols,
         protocolStrategy,
-        wireOverridesDraft,
-        primaryKey,
-        poolKeys,
+        apiKeys,
         keyStrategy,
+        isCustomFetchEnabled,
+        fetchEndpoints,
         models,
       })
       const nextSources = props.editingSource
@@ -412,8 +480,6 @@ export function LlmSourceFormModal(props: LlmSourceFormModalProps): JSX.Element 
       setIsSubmitting(false)
     }
   }
-
-  const firstModelSample = models[0] ? getModelEntryId(models[0]) : ''
 
   return (
     <StudioModal
@@ -443,20 +509,37 @@ export function LlmSourceFormModal(props: LlmSourceFormModalProps): JSX.Element 
         </>
       }
     >
-      <form id={SOURCE_FORM_ID} onSubmit={(e) => void handleSubmit(e)} className="space-y-5 pt-1">
+      <form
+        id={SOURCE_FORM_ID}
+        onSubmit={(event) => void handleSubmit(event)}
+        className="space-y-5 pt-1"
+      >
         <SourceBasicInfoSection
           displayName={displayName}
           sourceId={sourceId}
-          displayNameError={errors.displayName}
-          sourceIdError={errors.sourceId}
+          baseUrl={baseUrl}
+          keyStrategy={keyStrategy}
+          isEnabled={isEnabled}
+          primaryProtocolId={primaryProtocolId}
+          customEndpointPath={extractCustomProtocolPath(
+            primaryProtocolId,
+            props.gateway.customProtocols,
+          )}
+          sampleModelId={firstModelSample}
+          errors={errors}
           isReadOnly={props.isReadOnly}
           onDisplayNameChange={handleDisplayNameChange}
           onSourceIdChange={handleSourceIdChange}
+          onBaseUrlChange={setBaseUrl}
+          onKeyStrategyChange={setKeyStrategy}
+          onEnabledChange={setIsEnabled}
         />
 
         <div className="pt-4 studio-hairline-t">
           <SourceProtocolsSection
             rpcClient={props.rpcClient}
+            baseUrl={baseUrl}
+            sampleModelId={firstModelSample}
             protocols={protocols}
             protocolStrategy={protocolStrategy}
             customProtocols={props.gateway.customProtocols}
@@ -466,54 +549,48 @@ export function LlmSourceFormModal(props: LlmSourceFormModalProps): JSX.Element 
           />
         </div>
 
-        <SourceConnectionSection
-          primaryProtocolId={primaryProtocol.protocolId}
-          customEndpointPath={extractCustomProtocolPath(
-            primaryProtocol.protocolId,
-            props.gateway.customProtocols,
+        <section className="pt-4 studio-hairline-t space-y-2.5">
+          <div className="flex items-center justify-between gap-2">
+            <h3 className="studio-overline">自定义模型拉取地址</h3>
+            <span className="inline-flex items-center gap-2 text-xs text-[var(--studio-ink-secondary)]">
+              启用自定义
+              <StudioSwitch
+                size="sm"
+                isChecked={isCustomFetchEnabled}
+                ariaLabel="启用自定义模型拉取地址"
+                disabled={props.isReadOnly}
+                onCheckedChange={handleToggleCustomFetch}
+              />
+            </span>
+          </div>
+          {isCustomFetchEnabled && (
+            <SourceFetchEndpointsSection
+              endpoints={fetchEndpoints}
+              protocols={protocols}
+              baseUrl={baseUrl}
+              customProtocols={props.gateway.customProtocols}
+              isReadOnly={props.isReadOnly}
+              onChangeEndpoints={setFetchEndpoints}
+            />
           )}
-          baseUrl={baseUrl}
-          baseUrlError={errors.baseUrl}
-          sampleModelId={firstModelSample}
-          hasExistingPrimaryKey={hasExistingPrimaryKey}
-          isReplacingPrimaryKey={isReplacingPrimaryKey}
-          primaryKeyInput={primaryKeyInput}
-          apiKeys={apiKeys}
-          keyStrategy={keyStrategy}
-          isReadOnly={props.isReadOnly}
-          onBaseUrlChange={setBaseUrl}
-          onStartReplacePrimaryKey={() => setIsReplacingPrimaryKey(true)}
-          onCancelReplacePrimaryKey={() => {
-            setIsReplacingPrimaryKey(false)
-            setPrimaryKeyInput('')
-          }}
-          onPrimaryKeyInputChange={setPrimaryKeyInput}
-          onChangeApiKeys={setApiKeys}
-          onChangeKeyStrategy={setKeyStrategy}
-        />
+          {errors.fetchEndpoints !== undefined && (
+            <p role="alert" className="text-[11px] text-[var(--studio-danger)]">
+              {errors.fetchEndpoints}
+            </p>
+          )}
+        </section>
 
         <SourceModelsSection
           rpcClient={props.rpcClient}
           models={models}
           modelsError={errors.models}
-          protocolId={primaryProtocol.protocolId}
-          effectiveBaseUrl={effectiveDiscoveryUrl}
-          discoveryApiKey={effectiveDiscoveryKey}
+          baseUrl={baseUrl}
+          protocols={protocols}
+          fetchEndpoints={fetchEndpoints}
+          isCustomFetchEnabled={isCustomFetchEnabled}
           customProtocols={props.gateway.customProtocols}
           isReadOnly={props.isReadOnly}
           onChangeModels={setModels}
-        />
-
-        <SourceWireOverridesSection
-          rpcClient={props.rpcClient}
-          draft={wireOverridesDraft}
-          preservedTransformExpr={props.editingSource?.protocols[0]?.wireOverrides?.transformExpr}
-          protocolId={primaryProtocol.protocolId}
-          effectiveBaseUrl={effectiveDiscoveryUrl}
-          sampleModelId={firstModelSample}
-          customProtocols={props.gateway.customProtocols}
-          isReadOnly={props.isReadOnly}
-          onChange={setWireOverridesDraft}
         />
       </form>
     </StudioModal>

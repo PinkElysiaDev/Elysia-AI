@@ -9,6 +9,7 @@ import { type JSX, useEffect, useState } from 'react'
 import {
   LunarDiamondDot,
   StudioButton,
+  StudioInput,
   StudioModal,
   StudioSegmentedControl,
   type StudioSegmentOption,
@@ -39,6 +40,7 @@ import {
 } from './ProtocolQuickForm.tsx'
 import { WirePreviewPanel } from './WirePreviewPanel.tsx'
 
+/** Active editing mode inside {@link LlmProtocolEditorModal}. */
 export type ProtocolEditorMode = 'quick' | 'full'
 
 const EDITOR_MODE_LAYOUT_GROUP = 'protocol-editor-mode'
@@ -101,21 +103,21 @@ function formatJson(value: unknown): string {
 
 function tryParseJsonObject(raw: string):
   | {
-      readonly ok: true
+      readonly isOk: true
       readonly value: Record<string, unknown>
     }
   | {
-      readonly ok: false
+      readonly isOk: false
       readonly error: string
     } {
   try {
     const parsed: unknown = JSON.parse(raw)
     if (!isPlainRecord(parsed)) {
-      return { ok: false, error: '根节点必须是 JSON 对象' }
+      return { isOk: false, error: '根节点必须是 JSON 对象' }
     }
-    return { ok: true, value: parsed }
+    return { isOk: true, value: parsed }
   } catch (error: unknown) {
-    return { ok: false, error: formatLlmErrorMessage(error, 'JSON 语法错误') }
+    return { isOk: false, error: formatLlmErrorMessage(error, 'JSON 语法错误') }
   }
 }
 
@@ -150,8 +152,8 @@ function ProtocolVerifyResultBanner(props: {
         </div>
       ) : (
         <ul className="space-y-1">
-          {result.issues.map((issue, idx) => (
-            <li key={`${issue.path}-${String(idx)}`}>
+          {result.issues.map((issue, index) => (
+            <li key={`${issue.path}-${String(index)}`}>
               <button
                 type="button"
                 onClick={() => {
@@ -178,9 +180,9 @@ function ProtocolVerificationSection(props: {
   readonly isDisabled: boolean
   readonly isVerifying: boolean
   readonly isPreviewing: boolean
-  readonly verifyError: unknown
+  readonly verifyError: Error | null
   readonly verifyResult: VerifyCustomProtocolOutput | null
-  readonly previewError: unknown
+  readonly previewError: Error | null
   readonly previewData?: PreviewWireOutput
   readonly onPreviewModelChange: (value: string) => void
   readonly onPreviewBaseUrlChange: (value: string) => void
@@ -203,21 +205,24 @@ function ProtocolVerificationSection(props: {
           校验
         </StudioButton>
 
-        <input
-          type="text"
+        <StudioInput
+          size="sm"
+          isMono
           aria-label="预览测试模型标识"
           value={props.previewModel}
           onChange={(event) => props.onPreviewModelChange(event.target.value)}
           placeholder="模型标识"
-          className="studio-input studio-mono w-32 h-8"
+          className="w-32"
         />
-        <input
+        <StudioInput
+          size="sm"
+          isMono
           type="url"
           aria-label="预览测试接口地址"
           value={props.previewBaseUrl}
           onChange={(event) => props.onPreviewBaseUrlChange(event.target.value)}
           placeholder={DEFAULT_PREVIEW_BASE_URL}
-          className="studio-input studio-mono w-56 h-8"
+          className="w-56"
         />
         <StudioButton
           variant="ghost"
@@ -231,7 +236,7 @@ function ProtocolVerificationSection(props: {
         </StudioButton>
       </div>
 
-      {props.verifyError !== null && props.verifyError !== undefined && (
+      {props.verifyError !== null && (
         <p role="alert" className="text-xs text-[var(--studio-danger)]">
           校验请求失败：{formatLlmErrorMessage(props.verifyError, VERIFY_ERROR_FALLBACK)}
         </p>
@@ -245,7 +250,7 @@ function ProtocolVerificationSection(props: {
         />
       )}
 
-      {props.previewError !== null && props.previewError !== undefined && (
+      {props.previewError !== null && (
         <p role="alert" className="text-xs text-[var(--studio-danger)]">
           预览请求失败：{formatLlmErrorMessage(props.previewError, PREVIEW_ERROR_FALLBACK)}
         </p>
@@ -331,7 +336,7 @@ export function LlmProtocolEditorModal(props: LlmProtocolEditorModalProps): JSX.
       }
     }
     const parsed = tryParseJsonObject(fullJsonText)
-    if (!parsed.ok) return null
+    if (!parsed.isOk) return null
     const specId = isPlainRecord(parsed.value.spec)
       ? readTrimmedNonEmptyString(parsed.value.spec.id)
       : undefined
@@ -373,7 +378,7 @@ export function LlmProtocolEditorModal(props: LlmProtocolEditorModalProps): JSX.
     if (activePackageTab === 'full') {
       setFullJsonText(nextText)
       const parsed = tryParseJsonObject(nextText)
-      if (!parsed.ok) {
+      if (!parsed.isOk) {
         setJsonSyntaxError(parsed.error)
         return
       }
@@ -390,18 +395,18 @@ export function LlmProtocolEditorModal(props: LlmProtocolEditorModalProps): JSX.
     }
 
     const parsedPart = tryParseJsonObject(nextText)
-    if (!parsedPart.ok) {
+    if (!parsedPart.isOk) {
       setJsonSyntaxError(parsedPart.error)
       return
     }
     const parsedFull = tryParseJsonObject(fullJsonText)
-    const baseObj = parsedFull.ok ? parsedFull.value : { ...EMPTY_FULL_PACKAGE }
-    const nextFullObj = {
-      ...baseObj,
+    const basePackage = parsedFull.isOk ? parsedFull.value : { ...EMPTY_FULL_PACKAGE }
+    const nextPackage = {
+      ...basePackage,
       [activePackageTab === 'spec' ? 'spec' : 'mapping']: parsedPart.value,
     }
     setJsonSyntaxError(null)
-    setFullJsonText(formatJson(nextFullObj))
+    setFullJsonText(formatJson(nextPackage))
   }
 
   const activePackageText =

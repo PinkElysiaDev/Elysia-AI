@@ -26,6 +26,9 @@ import { LlmSourcesManagerPane } from '../src/pages/llm/LlmSourcesManagerPane.ts
 import { PluginWorkbenchPage } from '../src/pages/PluginWorkbenchPage.tsx'
 
 const FIXED_TIMESTAMP_MS = 1_760_000_000_000
+const DEEPSEEK_VAULT_KEY_PATTERN = /^llm_deepseek-gateway_openai-chat-completions_[0-9a-f]{8}$/
+const ANTHROPIC_VAULT_KEY_PATTERN = /^llm_hub-multi_anthropic-messages_[0-9a-f]{8}$/
+const SHARED_VAULT_REF = 'llm_hub-multi_openai-chat-completions_aaaaaaaa'
 
 const LLM_MANIFEST: ControlPlanePluginManifest = {
   manifestVersion: 1,
@@ -109,6 +112,7 @@ function createLlmRpcHarness(options?: {
   const setKeyCalls: SecretsSetKeyInput[] = []
   const setDefaultCalls: string[] = []
   const verifyCalls: Record<string, unknown>[] = []
+  const discoverCalls: BuiltinRpcContractMap['llm/discoverModels']['input'][] = []
 
   const rpcClient: ControlPlaneRpcClient = {
     async call<TKey extends BuiltinRpcKey>(
@@ -180,9 +184,19 @@ function createLlmRpcHarness(options?: {
         return { defaultModel, rev } as BuiltinRpcContractMap[typeof rpcKey]['output']
       }
       if (rpcKey === 'llm/discoverModels') {
+        discoverCalls.push(input as BuiltinRpcContractMap['llm/discoverModels']['input'])
         return {
           endpoint: 'https://api.example.com/v1/models',
           items: [{ id: 'deepseek-chat', displayName: 'deepseek-chat' }],
+          ok: true,
+          endpointUrl: 'https://api.example.com/v1/models',
+          models: [
+            {
+              id: 'deepseek-chat',
+              name: 'deepseek-chat',
+              protocol: 'openai-chat-completions',
+            },
+          ],
         } as BuiltinRpcContractMap[typeof rpcKey]['output']
       }
       return {
@@ -285,6 +299,7 @@ function createLlmRpcHarness(options?: {
     setKeyCalls,
     setDefaultCalls,
     verifyCalls,
+    discoverCalls,
     getGatewayConfig: () => gatewayConfig,
   }
 }
@@ -373,7 +388,9 @@ describe('@elysia-ai/plugin-llm three-page workbench', () => {
     fireEvent.change(within(modal).getByLabelText('接口地址'), {
       target: { value: 'https://api.deepseek.com' },
     })
-    fireEvent.change(within(modal).getByLabelText('API Key'), {
+    const openaiCard = within(modal).getByTestId('llm-protocol-card-openai-chat-completions')
+    fireEvent.click(within(openaiCard).getByRole('button', { name: '添加 Key' }))
+    fireEvent.change(within(openaiCard).getByLabelText('OpenAI Chat API Key 1'), {
       target: { value: 'sk-test-deepseek' },
     })
     const manualModelInput = within(modal).getByLabelText('手动添加模型')
@@ -383,21 +400,31 @@ describe('@elysia-ai/plugin-llm three-page workbench', () => {
     fireEvent.click(within(modal).getByTestId('llm-source-save-btn'))
 
     await waitFor(() => {
-      expect(harness.setKeyCalls).toEqual([
-        { key: 'llm_deepseek-gateway_api_key', value: 'sk-test-deepseek' },
-      ])
+      expect(harness.setKeyCalls).toHaveLength(1)
       expect(harness.updateEntryCalls.length).toBe(1)
       expect(screen.queryByTestId('llm-source-form-modal')).toBeNull()
     })
 
+    const savedVaultKey = harness.setKeyCalls[0]?.key ?? ''
+    expect(savedVaultKey).toMatch(DEEPSEEK_VAULT_KEY_PATTERN)
+    expect(harness.setKeyCalls[0]?.value).toBe('sk-test-deepseek')
+
     const firstUpdateConfig = harness.updateEntryCalls[0]?.patch.config as
-      | { sources: Array<{ sourceId: string; apiKey?: string; models: string[] }> }
+      | {
+          sources: Array<{
+            sourceId: string
+            apiKey?: unknown
+            apiKeys?: Array<{ key: unknown; enabled?: boolean; protocols?: string[] }>
+            models: string[]
+          }>
+        }
       | undefined
     const savedSources = firstUpdateConfig?.sources ?? []
     expect(savedSources).toHaveLength(2)
+    expect(savedSources[1]?.apiKey).toBeUndefined()
     expect(savedSources[1]).toMatchObject({
       sourceId: 'deepseek-gateway',
-      apiKey: `\${secret:llm_deepseek-gateway_api_key}`,
+      apiKeys: [{ key: `\${secret:${savedVaultKey}}`, enabled: true }],
       models: ['deepseek-chat'],
     })
 
@@ -422,6 +449,117 @@ describe('@elysia-ai/plugin-llm three-page workbench', () => {
       | undefined
     const afterDeleteSources = afterDeleteConfig?.sources ?? []
     expect(afterDeleteSources.map((s) => s.sourceId)).toEqual(['openai-main'])
+  })
+
+  it('manages multi-protocol per-protocol keys, safe reused-key replacement, URL overrides, and matrix discoverModels', async () => {
+    const harness = createLlmRpcHarness({
+      initialConfig: {
+        sources: [
+          {
+            sourceId: 'hub-multi',
+            displayName: 'Multi Hub',
+            enabled: true,
+            baseUrl: 'https://hub.example.com',
+            protocols: [{ protocolId: 'openai-chat-completions', enabled: true }],
+            apiKeys: [
+              {
+                key: { masked: true, source: 'secret', ref: SHARED_VAULT_REF, value: '***' },
+                enabled: true,
+              },
+            ],
+            models: ['gpt-4.1'],
+          },
+        ],
+        customProtocols: {},
+      },
+    })
+    renderWithProviders(<LlmSourcesManagerPane rpcClient={harness.rpcClient} />)
+
+    const hubRow = await screen.findByTestId('llm-source-row-hub-multi')
+    fireEvent.click(within(hubRow).getByRole('button', { name: '编辑 Multi Hub' }))
+    const modal = await screen.findByTestId('llm-source-form-modal')
+
+    // Enable per-protocol URL override on OpenAI Chat card.
+    const openaiCard = within(modal).getByTestId('llm-protocol-card-openai-chat-completions')
+    fireEvent.click(within(openaiCard).getByRole('button', { name: '覆写地址' }))
+    fireEvent.change(within(openaiCard).getByLabelText('协议 1 覆写地址'), {
+      target: { value: 'https://openai-override.example.com' },
+    })
+
+    // Add second protocol (defaults to next unused: openai-responses), switch to anthropic-messages.
+    fireEvent.click(within(modal).getByRole('button', { name: '添加协议' }))
+    fireEvent.change(within(modal).getByLabelText('协议 2'), {
+      target: { value: 'anthropic-messages' },
+    })
+
+    const anthropicCard = within(modal).getByTestId('llm-protocol-card-anthropic-messages')
+    // Reuse OpenAI Chat's saved Vault key, then click 更换 to allocate a brand-new Vault UID.
+    fireEvent.click(within(anthropicCard).getByRole('button', { name: '复用其他协议 Key' }))
+    expect(within(anthropicCard).getByText(`已存入密钥库 (${SHARED_VAULT_REF})`)).toBeTruthy()
+    fireEvent.click(within(anthropicCard).getByRole('button', { name: '更换' }))
+    fireEvent.change(within(anthropicCard).getByLabelText('Anthropic API Key 1'), {
+      target: { value: 'sk-ant-isolated' },
+    })
+
+    // Trigger matrix model discovery and assert payload carries both protocols and keys.
+    fireEvent.click(within(modal).getByRole('button', { name: '获取模型列表' }))
+    await waitFor(() => expect(harness.discoverCalls).toHaveLength(1))
+    expect(harness.discoverCalls[0]).toMatchObject({
+      baseUrl: 'https://hub.example.com',
+      protocols: [
+        {
+          id: 'openai-chat-completions',
+          enabled: true,
+          baseUrl: 'https://openai-override.example.com',
+        },
+        { id: 'anthropic-messages', enabled: true },
+      ],
+      keys: [
+        {
+          key: { masked: true, source: 'secret', ref: SHARED_VAULT_REF, value: '***' },
+          enabled: true,
+          protocols: ['openai-chat-completions'],
+        },
+        {
+          key: 'sk-ant-isolated',
+          enabled: true,
+          protocols: ['anthropic-messages'],
+        },
+      ],
+    })
+
+    // Save source and verify fresh Vault UID for Anthropic without mutating OpenAI's donor ref.
+    fireEvent.click(within(modal).getByTestId('llm-source-save-btn'))
+    await waitFor(() => {
+      expect(harness.setKeyCalls).toHaveLength(1)
+      expect(harness.updateEntryCalls).toHaveLength(1)
+    })
+    const anthropicVaultKey = harness.setKeyCalls[0]?.key ?? ''
+    expect(anthropicVaultKey).toMatch(ANTHROPIC_VAULT_KEY_PATTERN)
+    expect(anthropicVaultKey).not.toBe(SHARED_VAULT_REF)
+
+    const savedConfig = harness.updateEntryCalls[0]?.patch.config as {
+      sources: Array<{
+        sourceId: string
+        apiKey?: unknown
+        protocols: Array<{ protocolId: string; baseUrl?: string }>
+        apiKeys: Array<{ key: unknown; protocols?: string[] }>
+      }>
+    }
+    const savedHub = savedConfig.sources[0]
+    expect(savedHub?.apiKey).toBeUndefined()
+    expect(savedHub?.apiKeys).toEqual([
+      {
+        key: { masked: true, source: 'secret', ref: SHARED_VAULT_REF, value: '***' },
+        enabled: true,
+        protocols: ['openai-chat-completions'],
+      },
+      {
+        key: `\${secret:${anthropicVaultKey}}`,
+        enabled: true,
+        protocols: ['anthropic-messages'],
+      },
+    ])
   })
 
   it('protocol designer clones a built-in protocol and saves only after verification', async () => {
