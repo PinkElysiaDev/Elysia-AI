@@ -30,11 +30,31 @@ const NEGATION_CHIP_CLASS =
 const NESTED_GROUP_RAIL_CLASS =
   'border-l-2 border-[var(--studio-hairline-strong)] pl-3 py-1 space-y-1.5'
 
+const UNRESTRICTED_STRATEGY_TEXT = '实际生效策略：未设限制条件 — 全平台、全场景默认放行'
+const BLOCKLIST_STRATEGY_TEXT =
+  '实际生效策略：黑名单排除 — 命中下列条件组合时拦截跳过，其余全部放行'
+const ALLOWLIST_STRATEGY_TEXT =
+  '实际生效策略：白名单放行 — 仅当满足下列条件组合时执行，其余自动跳过'
+
+const GROUP_OPERATOR_DISPLAY: Readonly<
+  Record<
+    'and' | 'or',
+    {
+      readonly connectorLabel: string
+      readonly connectorClass: string
+      readonly headerLabel: string
+    }
+  >
+> = {
+  and: { connectorLabel: '且 (AND)', connectorClass: CONNECTOR_AND_CLASS, headerLabel: '全部满足' },
+  or: { connectorLabel: '或 (OR)', connectorClass: CONNECTOR_OR_CLASS, headerLabel: '任一满足' },
+}
+
 /** Props accepted by {@link RuleExecutionSummary}. */
 export interface RuleExecutionSummaryProps {
-  /** Whether the policy is unrestricted (`filter: null`) or conditional. */
-  readonly mode: 'unrestricted' | 'conditional'
-  /** Current controlled editor tree rendered when in conditional mode. */
+  /** Optional policy override; when omitted, `tree.children.length === 0` implies unrestricted. */
+  readonly mode?: 'unrestricted' | 'conditional'
+  /** Current controlled editor tree rendered when conditional clauses exist. */
   readonly tree: FilterEditorGroupNode
   /** Whether current draft differs semantically from the persisted baseline. */
   readonly isDirty?: boolean
@@ -52,25 +72,16 @@ interface StrategyHeaderMeta {
 }
 
 function resolveStrategyHeader(
-  mode: 'unrestricted' | 'conditional',
-  tree: FilterEditorGroupNode,
+  isEffectivelyUnrestricted: boolean,
+  isRootNegated: boolean,
 ): StrategyHeaderMeta {
-  if (mode === 'unrestricted' || tree.children.length === 0) {
-    return {
-      tone: 'ok',
-      text: '实际生效策略：全平台、全场景无条件放行',
-    }
+  if (isEffectivelyUnrestricted) {
+    return { tone: 'ok', text: UNRESTRICTED_STRATEGY_TEXT }
   }
-  if (tree.isNegated) {
-    return {
-      tone: 'warn',
-      text: '实际生效策略：黑名单排除 — 命中下列条件组合时拦截跳过，其余全部放行',
-    }
+  if (isRootNegated) {
+    return { tone: 'warn', text: BLOCKLIST_STRATEGY_TEXT }
   }
-  return {
-    tone: 'accent',
-    text: '实际生效策略：白名单放行 — 仅当满足下列条件组合时执行，其余自动跳过',
-  }
+  return { tone: 'accent', text: ALLOWLIST_STRATEGY_TEXT }
 }
 
 function buildKeyedSummaryChips(
@@ -137,15 +148,16 @@ function GroupSummaryFormula(props: {
   readonly isRoot: boolean
 }): JSX.Element {
   const { group, isRoot } = props
-  const connectorLabel = group.op === 'and' ? '且 (AND)' : '或 (OR)'
-  const connectorClass = group.op === 'and' ? CONNECTOR_AND_CLASS : CONNECTOR_OR_CLASS
+  const operatorDisplay = GROUP_OPERATOR_DISPLAY[group.op]
 
   const childrenContent = (
     <div className="flex flex-wrap items-center gap-1.5">
       {group.children.map((child, index) => (
         <Fragment key={child.uid}>
           {index > 0 && (
-            <span className={`${CONNECTOR_BASE_CLASS} ${connectorClass}`}>{connectorLabel}</span>
+            <span className={`${CONNECTOR_BASE_CLASS} ${operatorDisplay.connectorClass}`}>
+              {operatorDisplay.connectorLabel}
+            </span>
           )}
           <SummaryNodeBranch node={child} isRoot={false} />
         </Fragment>
@@ -158,7 +170,7 @@ function GroupSummaryFormula(props: {
   return (
     <div className={NESTED_GROUP_RAIL_CLASS}>
       <div className="flex items-center gap-1.5 text-[11px] text-[var(--studio-ink-muted)]">
-        <span>{group.op === 'and' ? '全部满足' : '任一满足'}</span>
+        <span>{operatorDisplay.headerLabel}</span>
         {group.isNegated && <span className={NEGATION_CHIP_CLASS}>结果取反</span>}
       </div>
       {childrenContent}
@@ -182,11 +194,11 @@ export function RuleExecutionSummary(props: RuleExecutionSummaryProps): JSX.Elem
     actions,
     testId = 'rule-summary',
   } = props
-  const strategyHeader = resolveStrategyHeader(mode, tree)
+  const isEffectivelyUnrestricted = mode === 'unrestricted' || tree.children.length === 0
+  const strategyHeader = resolveStrategyHeader(isEffectivelyUnrestricted, tree.isNegated)
   const summaryTree = useMemo(
-    () =>
-      mode === 'conditional' && tree.children.length > 0 ? buildFilterSummaryTree(tree) : null,
-    [mode, tree],
+    () => (isEffectivelyUnrestricted ? null : buildFilterSummaryTree(tree)),
+    [isEffectivelyUnrestricted, tree],
   )
 
   return (
@@ -215,7 +227,7 @@ export function RuleExecutionSummary(props: RuleExecutionSummaryProps): JSX.Elem
         </div>
         {actions}
       </div>
-      {summaryTree && summaryTree.kind === 'group' && summaryTree.children.length > 0 && (
+      {summaryTree?.kind === 'group' && (
         <div className="pt-2 studio-hairline-t">
           <GroupSummaryFormula group={summaryTree} isRoot />
         </div>

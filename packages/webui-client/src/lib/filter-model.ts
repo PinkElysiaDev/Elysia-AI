@@ -6,9 +6,23 @@ import type {
 
 export type { FilterEvalInput, FilterExplainNode, FilterNode } from '@elysia-ai/webui/contracts'
 
-const LARGE_CHIP_SET_HINT_THRESHOLD = 100
 const SUMMARY_CHIP_PREVIEW_LIMIT = 3
 const BULK_CHIP_SPLIT_PATTERN = /[,，;；\s\r\n\t]+/
+const EVALUATOR_REASON_PATTERN = /^(Predicate|Field|Short-circuited|At least|All |Negated)/
+const SHORT_CIRCUITED_TEXT = '前面的条件已决定结果，已跳过'
+const GROUP_EXPLAIN_TEXT: Readonly<Record<'and' | 'or' | 'not', readonly [string, string]>> = {
+  and: ['全部条件都满足', '有条件不满足'],
+  or: ['至少一个条件满足', '所有条件都不满足'],
+  not: ['取反后成立', '取反后不成立'],
+}
+const NAN_SIGNATURE_SENTINEL = '__NaN__'
+const DEFAULT_EXPLAIN_FIELD_LABEL = '字段'
+const UNSELECTED_FIELD_LABEL = '未选字段'
+const INCOMPLETE_CONDITION_SUMMARY = '（未完成条件）'
+const EMPTY_GROUP_SUMMARY = '（空条件分组）'
+
+/** Threshold above which the UI advises moving static lists into `channel_rules`. */
+export const LARGE_CHIP_SET_THRESHOLD = 100
 
 /** Localized Chinese labels for canonical cross-platform conversation scenes. */
 export const FILTER_SCENE_LABELS: Readonly<Record<string, string>> = {
@@ -254,8 +268,14 @@ export type SerializeEditorResult =
   | { readonly isValid: true; readonly ast: FilterNode }
   | { readonly isValid: false; readonly invalidUids: readonly string[] }
 
-/** Threshold above which the UI advises moving static lists into `channel_rules`. */
-export const LARGE_CHIP_SET_THRESHOLD = LARGE_CHIP_SET_HINT_THRESHOLD
+/** Result of converting a root editor group where 0 conditions means unrestricted (`null`). */
+export type SerializeRootEditorResult =
+  | {
+      readonly isValid: true
+      readonly ast: FilterNode | null
+      readonly invalidUids: readonly string[]
+    }
+  | { readonly isValid: false; readonly ast: null; readonly invalidUids: readonly string[] }
 
 /** Catalog of all 16 whitelisted filter fields with Chinese labels and strict value kinds. */
 export const FILTER_FIELD_SPECS: readonly FilterFieldSpec[] = [
@@ -445,12 +465,9 @@ export function getFilterOperatorLabel(op: string): string {
   return OP_SPEC_MAP.get(op)?.label ?? op
 }
 
-const EVALUATOR_REASON_PATTERN = /^(Predicate|Field|Short-circuited|At least|All |Negated)/
-const SHORT_CIRCUITED_TEXT = '前面的条件已决定结果，已跳过'
-const GROUP_EXPLAIN_TEXT: Readonly<Record<'and' | 'or' | 'not', readonly [string, string]>> = {
-  and: ['全部条件都满足', '有条件不满足'],
-  or: ['至少一个条件满足', '所有条件都不满足'],
-  not: ['取反后成立', '取反后不成立'],
+function resolveFieldLabel(field: string | undefined, fallback: string): string {
+  if (!field) return fallback
+  return FIELD_SPEC_MAP.get(field)?.label ?? field
 }
 
 /**
@@ -463,14 +480,12 @@ const GROUP_EXPLAIN_TEXT: Readonly<Record<'and' | 'or' | 'not', readonly [string
  */
 export function describeExplainNode(node: FilterExplainNode): string {
   if (!EVALUATOR_REASON_PATTERN.test(node.reason)) return node.reason
-  if (node.isShortCircuited === true) return SHORT_CIRCUITED_TEXT
+  if (node.isShortCircuited) return SHORT_CIRCUITED_TEXT
   if (node.op === 'and' || node.op === 'or' || node.op === 'not') {
     const [matchedText, unmatchedText] = GROUP_EXPLAIN_TEXT[node.op]
     return node.matched ? matchedText : unmatchedText
   }
-  const fieldLabel = node.field
-    ? (getFilterFieldSpec(node.field as FilterField)?.label ?? node.field)
-    : '字段'
+  const fieldLabel = resolveFieldLabel(node.field, DEFAULT_EXPLAIN_FIELD_LABEL)
   const isValueMissing = node.actualValue === undefined || node.actualValue === null
   if (isValueMissing && !node.matched) return `${fieldLabel} 为空，不满足条件`
   const opLabel = getFilterOperatorLabel(node.op)
@@ -547,7 +562,8 @@ export function parseBulkChipTokens(
   rawText: string,
   existingValues: readonly string[],
 ): BulkChipParseResult {
-  const seen = new Set(existingValues.map((item) => String(item)))
+  const normalizedExisting = existingValues.map((item) => String(item))
+  const seen = new Set(normalizedExisting)
   const added: string[] = []
   const duplicates: string[] = []
 
@@ -565,7 +581,7 @@ export function parseBulkChipTokens(
   return {
     added,
     duplicates,
-    nextValues: [...existingValues.map((item) => String(item)), ...added],
+    nextValues: [...normalizedExisting, ...added],
   }
 }
 
@@ -641,6 +657,18 @@ export function hydrateEditorTree(ast: FilterNode | null): FilterEditorGroupNode
   if (!ast) return createEditorGroupNode('and')
   const hydrated = hydrateEditorNode(ast)
   return isEditorGroupNode(hydrated) ? hydrated : createEditorGroupNode('and', [hydrated], false)
+}
+
+/**
+ * Hydrate a root rule AST where `null` means 0 conditions (universal pass) instead of
+ * seeding a blank draft row.
+ *
+ * @param ast - Authoritative filter AST or `null` for unrestricted pass.
+ * @returns Root group node ready for zero-toggle visual editing.
+ */
+export function hydrateRootEditorTree(ast: FilterNode | null): FilterEditorGroupNode {
+  if (!ast) return createEditorGroupNode('and', [], false)
+  return hydrateEditorTree(ast)
 }
 
 function coerceLeafValuesForKind(
@@ -743,10 +771,6 @@ function convertEditorNodeRecursive(
     if (!leafAst) invalidUids.push(node._uid)
     return leafAst
   }
-  if (node.children.length === 0) {
-    invalidUids.push(node._uid)
-    return null
-  }
   const serializedChildren: FilterNode[] = []
   for (const child of node.children) {
     const childAst = convertEditorNodeRecursive(child, invalidUids)
@@ -774,6 +798,129 @@ export function serializeEditorTreeToAst(root: FilterEditorNode): SerializeEdito
     return { isValid: false, invalidUids }
   }
   return { isValid: true, ast }
+}
+
+/**
+ * Convert a root editor group into a strict {@link FilterNode} AST where an empty root
+ * (`children.length === 0`) represents universal pass (`ast: null`), while nested empty
+ * subgroups and incomplete draft leaves still fail validation.
+ *
+ * @param root - Root editor group node.
+ * @returns Validated nullable AST result with any `invalidUids`.
+ */
+export function serializeRootEditorTreeToAst(
+  root: FilterEditorGroupNode,
+): SerializeRootEditorResult {
+  if (root.children.length === 0) {
+    return { isValid: true, ast: null, invalidUids: [] }
+  }
+  const serialized = serializeEditorTreeToAst(root)
+  if (!serialized.isValid) {
+    return { isValid: false, ast: null, invalidUids: serialized.invalidUids }
+  }
+  return { isValid: true, ast: serialized.ast, invalidUids: [] }
+}
+
+function collectNodeFieldsRecursive(node: FilterEditorNode, fields: Set<FilterField>): void {
+  if (isEditorGroupNode(node)) {
+    for (const child of node.children) collectNodeFieldsRecursive(child, fields)
+    return
+  }
+  if (node.field) fields.add(node.field)
+}
+
+/**
+ * Collect every non-empty {@link FilterField} referenced anywhere inside an editor tree
+ * so the simulator can surface rule-relevant context fields automatically.
+ *
+ * @param root - Controlled root editor group node.
+ * @returns Readonly set of referenced filter field identifiers.
+ */
+export function collectReferencedFilterFields(
+  root: FilterEditorGroupNode,
+): ReadonlySet<FilterField> {
+  const fields = new Set<FilterField>()
+  collectNodeFieldsRecursive(root, fields)
+  return fields
+}
+
+function collectPlatformValuesFromLeaf(
+  leaf: {
+    readonly op: string
+    readonly field: string
+    readonly value?: unknown
+    readonly values?: readonly (string | number)[]
+  },
+  platforms: Set<string>,
+): void {
+  if (leaf.field !== FilterField.PLATFORM) return
+  if (leaf.op === 'eq' && typeof leaf.value === 'string') {
+    const trimmed = leaf.value.trim()
+    if (trimmed.length > 0) platforms.add(trimmed)
+    return
+  }
+  if (leaf.op === 'in' && leaf.values) {
+    for (const item of leaf.values) {
+      const trimmed = String(item).trim()
+      if (trimmed.length > 0) platforms.add(trimmed)
+    }
+  }
+}
+
+function collectPlatformValuesRecursive(node: FilterEditorNode, platforms: Set<string>): void {
+  if (isEditorGroupNode(node)) {
+    for (const child of node.children) collectPlatformValuesRecursive(child, platforms)
+    return
+  }
+  if (node.isDraft) return
+  collectPlatformValuesFromLeaf(node, platforms)
+}
+
+/**
+ * Extract positive `platform` values (`eq` / `in`) referenced in the current rule AST
+ * so users can test rules targeting unmounted adapters transparently.
+ *
+ * @param root - Controlled root editor group node.
+ * @returns Ordered unique list of referenced platform identifiers.
+ */
+export function collectReferencedPlatformValues(root: FilterEditorGroupNode): readonly string[] {
+  const platforms = new Set<string>()
+  collectPlatformValuesRecursive(root, platforms)
+  return [...platforms]
+}
+
+function collectAstMetadataRecursive(
+  node: FilterNode,
+  fields: Set<FilterField>,
+  platforms: Set<string>,
+): void {
+  if (node.op === 'and' || node.op === 'or') {
+    for (const child of node.children) collectAstMetadataRecursive(child, fields, platforms)
+    return
+  }
+  if (node.op === 'not') {
+    collectAstMetadataRecursive(node.child, fields, platforms)
+    return
+  }
+  fields.add(node.field)
+  collectPlatformValuesFromLeaf(node, platforms)
+}
+
+/**
+ * Extract referenced filter fields and positive `platform` values directly from a compiled
+ * {@link FilterNode} AST so standalone simulator panels stay aligned with rule predicates.
+ *
+ * @param ast - Compiled filter AST or `null`.
+ * @returns Referenced field set and ordered unique referenced platform identifiers.
+ */
+export function collectFilterAstMetadata(ast: FilterNode | null): {
+  readonly fields: ReadonlySet<FilterField>
+  readonly platforms: readonly string[]
+} {
+  const fields = new Set<FilterField>()
+  const platforms = new Set<string>()
+  if (ast) collectAstMetadataRecursive(ast, fields, platforms)
+  return { fields, platforms: [...platforms] }
 }
 
 function buildEqualityTransition(
@@ -974,7 +1121,7 @@ function buildCanonicalEditorNode(node: FilterEditorNode): unknown {
     return { ...common, value: node.value, ignoreCase: Boolean(node.ignoreCase) }
   }
   const normalizedValue =
-    typeof node.value === 'number' && Number.isNaN(node.value) ? '__NaN__' : node.value
+    typeof node.value === 'number' && Number.isNaN(node.value) ? NAN_SIGNATURE_SENTINEL : node.value
   return { ...common, value: normalizedValue }
 }
 
@@ -1034,7 +1181,7 @@ export function buildFilterSummaryTree(node: FilterEditorNode): FilterSummaryNod
     isDraft: isIncomplete,
     isNegated: Boolean(node.isNegated),
     field: node.field,
-    fieldLabel: node.field ? (FIELD_SPEC_MAP.get(node.field)?.label ?? node.field) : '未选字段',
+    fieldLabel: resolveFieldLabel(node.field, UNSELECTED_FIELD_LABEL),
     opLabel: getFilterOperatorLabel(node.op),
     values,
   }
@@ -1065,8 +1212,8 @@ function formatLeafCoreSummary(
 }
 
 function summarizeLeafNode(node: FilterEditorLeafNode): string {
-  if (!node.field) return '（未完成条件）'
-  const fieldLabel = FIELD_SPEC_MAP.get(node.field)?.label ?? node.field
+  if (!node.field) return INCOMPLETE_CONDITION_SUMMARY
+  const fieldLabel = resolveFieldLabel(node.field, node.field)
   const opVerb = OP_SPEC_MAP.get(node.op)?.summaryVerb ?? node.op
   const coreSummary = formatLeafCoreSummary(node, fieldLabel, opVerb)
   return node.isNegated ? `排除(${coreSummary})` : coreSummary
@@ -1082,7 +1229,7 @@ export function summarizeFilterEditorTree(node: FilterEditorNode): string {
   if (!isEditorGroupNode(node)) {
     return summarizeLeafNode(node)
   }
-  if (node.children.length === 0) return '（空条件分组）'
+  if (node.children.length === 0) return EMPTY_GROUP_SUMMARY
   const joiner = node.op === 'and' ? '，且 ' : '，或 '
   const joined = node.children.map(summarizeFilterEditorTree).join(joiner)
   const wrapped = node.children.length > 1 ? `(${joined})` : joined

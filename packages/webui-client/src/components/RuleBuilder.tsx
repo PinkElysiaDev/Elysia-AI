@@ -20,6 +20,7 @@ import {
   mapExplainTreeToEditorUids,
   removeEditorNodeByUid,
   serializeEditorTreeToAst,
+  serializeRootEditorTreeToAst,
   transitionLeafNode,
   updateEditorNodeByUid,
 } from '../lib/filter-model.ts'
@@ -37,6 +38,9 @@ import {
 
 const MAX_CHIP_COUNT_WARNING_TEXT = `单个列表已超过 ${String(LARGE_CHIP_SET_THRESHOLD)} 项，建议改用频道规则管理。`
 const INCOMPLETE_LEAF_MESSAGE = '该条件尚未填写完整，请补全字段与值。'
+const EMPTY_ROOT_UNRESTRICTED_HINT =
+  '未设置任何限制条件 — 当前默认对所有平台与会话全量放行。点击右上角「+ 添加条件」即可按需收窄范围。'
+const CLEAR_ALL_CONDITIONS_LABEL = '清空条件'
 const DEFAULT_VALUE_PLACEHOLDER = '输入匹配值'
 const DEFAULT_GLOB_PLACEHOLDER = '*告警*prod*'
 const DEFAULT_REGEX_PLACEHOLDER = '^order-[0-9]{4}$'
@@ -84,8 +88,12 @@ export interface RuleBuilderProps {
   readonly tree: FilterEditorGroupNode
   /** Callback invoked on every immutable tree edit. */
   readonly onChange: (nextTree: FilterEditorGroupNode) => void
-  /** Optional save callback receiving a strictly validated `FilterNode` AST (never `{}`). */
+  /** Optional save callback receiving a strictly validated non-null `FilterNode` AST. */
   readonly onSave?: (ast: FilterNode) => void
+  /** Optional save callback accepting `null` when `canAllowEmptyRoot` allows 0 conditions. */
+  readonly onSaveRoot?: (ast: FilterNode | null) => void
+  /** Allows deleting all root conditions (`0` conditions = unrestricted universal pass). */
+  readonly canAllowEmptyRoot?: boolean
   /** Optional rule-test explain tree highlighting each branch and leaf in real time. */
   readonly explainTree?: FilterExplainNode | null
   /** Marks the inline execution summary with an unsaved draft indicator. */
@@ -374,7 +382,7 @@ function FilterLeafRow(props: {
   return (
     <div
       data-node-uid={leaf._uid}
-      data-explain-status={explainStatus}
+      data-explain-status={explainStatus === 'none' ? undefined : explainStatus}
       aria-invalid={isInvalid || undefined}
       className={`p-2 rounded-[var(--studio-radius-sm)] border transition-colors ${rowClass}`}
     >
@@ -411,6 +419,7 @@ function GroupLogicControls(props: {
   readonly groupUid: string
   readonly op: 'and' | 'or'
   readonly isNegated: boolean
+  readonly isNegationDisabled: boolean
   readonly isReadOnly: boolean
   readonly explainNode: FilterExplainNode | undefined
   readonly onSetOp: (op: 'and' | 'or') => void
@@ -422,9 +431,16 @@ function GroupLogicControls(props: {
   return (
     <div className="flex flex-wrap items-center gap-1.5">
       {props.isReadOnly ? (
-        <StudioBadge size="sm" shape="control" tone={isAndOp ? 'accent' : 'gilt'} hasDot>
-          {activeModeLabel}
-        </StudioBadge>
+        <>
+          <StudioBadge size="sm" shape="control" tone={isAndOp ? 'accent' : 'gilt'} hasDot>
+            {activeModeLabel}
+          </StudioBadge>
+          {props.isNegated && (
+            <StudioBadge size="sm" shape="control" tone="danger">
+              结果取反
+            </StudioBadge>
+          )}
+        </>
       ) : (
         <>
           <StudioSegmentedControl
@@ -439,6 +455,7 @@ function GroupLogicControls(props: {
           <StudioButton
             variant={props.isNegated ? 'danger-ghost' : 'secondary'}
             size="xs"
+            disabled={props.isNegationDisabled}
             aria-pressed={props.isNegated}
             onClick={props.onToggleNegated}
             className={props.isNegated ? NEGATED_GROUP_BUTTON_CLASS : undefined}
@@ -447,11 +464,6 @@ function GroupLogicControls(props: {
           </StudioButton>
         </>
       )}
-      {props.isReadOnly && props.isNegated && (
-        <StudioBadge size="sm" shape="control" tone="danger">
-          结果取反
-        </StudioBadge>
-      )}
       <ExplainBadge explainNode={props.explainNode} size="sm" />
     </div>
   )
@@ -459,12 +471,24 @@ function GroupLogicControls(props: {
 
 function GroupActionButtons(props: {
   readonly isRoot: boolean
+  readonly canClearAll: boolean
   readonly onAddLeaf: () => void
   readonly onAddGroup: () => void
+  readonly onClearAll: () => void
   readonly onDeleteGroup: () => void
 }): JSX.Element {
   return (
     <div className="flex items-center gap-1.5">
+      {props.canClearAll && (
+        <StudioButton
+          variant="ghost"
+          size="xs"
+          data-testid="rule-clear-all-btn"
+          onClick={props.onClearAll}
+        >
+          {CLEAR_ALL_CONDITIONS_LABEL}
+        </StudioButton>
+      )}
       <StudioButton variant="secondary" size="xs" icon={Plus} onClick={props.onAddLeaf}>
         添加条件
       </StudioButton>
@@ -529,6 +553,7 @@ function FilterGroupChildren(props: {
 function FilterGroupToolbar(props: {
   readonly group: FilterEditorGroupNode
   readonly isRoot: boolean
+  readonly canAllowEmptyRoot: boolean
   readonly isReadOnly: boolean
   readonly explainNode: FilterExplainNode | undefined
   readonly onUpdateGroup: (
@@ -536,6 +561,9 @@ function FilterGroupToolbar(props: {
   ) => void
   readonly onDeleteGroup: () => void
 }): JSX.Element {
+  const isEmptyRoot = props.isRoot && props.canAllowEmptyRoot && props.group.children.length === 0
+  const canClearAll = props.isRoot && props.canAllowEmptyRoot && props.group.children.length > 0
+
   return (
     <div
       className={`flex flex-wrap items-center justify-between gap-2 ${
@@ -546,6 +574,7 @@ function FilterGroupToolbar(props: {
         groupUid={props.group._uid}
         op={props.group.op}
         isNegated={props.group.isNegated}
+        isNegationDisabled={isEmptyRoot}
         isReadOnly={props.isReadOnly}
         explainNode={props.explainNode}
         onSetOp={(op) => props.onUpdateGroup((currentGroup) => ({ ...currentGroup, op }))}
@@ -559,6 +588,7 @@ function FilterGroupToolbar(props: {
       {!props.isReadOnly && (
         <GroupActionButtons
           isRoot={props.isRoot}
+          canClearAll={canClearAll}
           onAddLeaf={() =>
             props.onUpdateGroup((currentGroup) => ({
               ...currentGroup,
@@ -571,6 +601,13 @@ function FilterGroupToolbar(props: {
               children: [...currentGroup.children, createEditorGroupNode(DEFAULT_CHILD_GROUP_OP)],
             }))
           }
+          onClearAll={() =>
+            props.onUpdateGroup((currentGroup) => ({
+              ...currentGroup,
+              isNegated: false,
+              children: [],
+            }))
+          }
           onDeleteGroup={props.onDeleteGroup}
         />
       )}
@@ -581,6 +618,7 @@ function FilterGroupToolbar(props: {
 function FilterGroupCard(props: {
   readonly group: FilterEditorGroupNode
   readonly isRoot: boolean
+  readonly canAllowEmptyRoot?: boolean
   readonly isReadOnly: boolean
   readonly invalidUidSet: ReadonlySet<string>
   readonly explainByUid: ReadonlyMap<string, FilterExplainNode>
@@ -590,11 +628,21 @@ function FilterGroupCard(props: {
   ) => void
   readonly onDeleteNode: (uid: string) => void
 }): JSX.Element {
-  const { group, isRoot, isReadOnly, invalidUidSet, explainByUid, onUpdateNode, onDeleteNode } =
-    props
+  const {
+    group,
+    isRoot,
+    canAllowEmptyRoot = false,
+    isReadOnly,
+    invalidUidSet,
+    explainByUid,
+    onUpdateNode,
+    onDeleteNode,
+  } = props
   const explainNode = explainByUid.get(group._uid)
+  const explainStatus = resolveExplainStatus(explainNode)
   const isInvalidGroup = invalidUidSet.has(group._uid)
   const cardToneClass = isInvalidGroup ? INVALID_GROUP_CARD_CLASS : DEFAULT_GROUP_CARD_CLASS
+  const isEmptyUnrestrictedRoot = isRoot && canAllowEmptyRoot && group.children.length === 0
   const updateGroup = (
     updater: (currentGroup: FilterEditorGroupNode) => FilterEditorGroupNode,
   ): void => onUpdateNode(group._uid, (node) => (isEditorGroupNode(node) ? updater(node) : node))
@@ -602,25 +650,35 @@ function FilterGroupCard(props: {
   return (
     <div
       data-node-uid={group._uid}
-      data-explain-status={resolveExplainStatus(explainNode)}
+      data-explain-status={explainStatus === 'none' ? undefined : explainStatus}
       className={`rounded-[var(--studio-radius-md)] border ${cardToneClass} p-3.5 space-y-2.5`}
     >
       <FilterGroupToolbar
         group={group}
         isRoot={isRoot}
+        canAllowEmptyRoot={canAllowEmptyRoot}
         isReadOnly={isReadOnly}
         explainNode={explainNode}
         onUpdateGroup={updateGroup}
         onDeleteGroup={() => onDeleteNode(group._uid)}
       />
-      <FilterGroupChildren
-        nodes={group.children}
-        isReadOnly={isReadOnly}
-        invalidUidSet={invalidUidSet}
-        explainByUid={explainByUid}
-        onUpdateNode={onUpdateNode}
-        onDeleteNode={onDeleteNode}
-      />
+      {isEmptyUnrestrictedRoot ? (
+        <div
+          data-testid="rule-empty-unrestricted-hint"
+          className={`px-3 py-2.5 text-xs rounded-[var(--studio-radius-sm)] border ${STUDIO_TONE_CLASSES.ok}`}
+        >
+          {EMPTY_ROOT_UNRESTRICTED_HINT}
+        </div>
+      ) : (
+        <FilterGroupChildren
+          nodes={group.children}
+          isReadOnly={isReadOnly}
+          invalidUidSet={invalidUidSet}
+          explainByUid={explainByUid}
+          onUpdateNode={onUpdateNode}
+          onDeleteNode={onDeleteNode}
+        />
+      )}
     </div>
   )
 }
@@ -643,14 +701,7 @@ function RuleBuilderHeader(props: {
     return <div className="flex justify-end">{saveAction}</div>
   }
 
-  return (
-    <RuleExecutionSummary
-      mode="conditional"
-      tree={props.tree}
-      isDirty={props.isDirty}
-      actions={saveAction}
-    />
-  )
+  return <RuleExecutionSummary tree={props.tree} isDirty={props.isDirty} actions={saveAction} />
 }
 
 function RuleBuilderAlerts(props: {
@@ -692,6 +743,8 @@ export function RuleBuilder(props: RuleBuilderProps): JSX.Element {
     tree,
     onChange,
     onSave,
+    onSaveRoot,
+    canAllowEmptyRoot = false,
     explainTree = null,
     isDirty = false,
     isSummaryHidden = false,
@@ -708,17 +761,27 @@ export function RuleBuilder(props: RuleBuilderProps): JSX.Element {
 
   const applyTreeChange = (nextTree: FilterEditorGroupNode): void => {
     if (invalidUids.length > 0) setInvalidUids([])
+    if (canAllowEmptyRoot && nextTree.children.length === 0 && nextTree.isNegated) {
+      onChange({ ...nextTree, isNegated: false })
+      return
+    }
     onChange(nextTree)
   }
 
   const submitSerializedAst = (): void => {
-    const serializedResult = serializeEditorTreeToAst(tree)
+    const serializedResult = canAllowEmptyRoot
+      ? serializeRootEditorTreeToAst(tree)
+      : serializeEditorTreeToAst(tree)
     if (!serializedResult.isValid) {
       setInvalidUids(serializedResult.invalidUids)
       return
     }
     setInvalidUids([])
-    onSave?.(serializedResult.ast)
+    if (canAllowEmptyRoot && onSaveRoot) {
+      onSaveRoot(serializedResult.ast)
+      return
+    }
+    if (serializedResult.ast !== null) onSave?.(serializedResult.ast)
   }
 
   return (
@@ -727,7 +790,7 @@ export function RuleBuilder(props: RuleBuilderProps): JSX.Element {
         tree={tree}
         isDirty={isDirty}
         isSummaryHidden={isSummaryHidden}
-        canSave={Boolean(onSave && !isReadOnly)}
+        canSave={Boolean((onSave || onSaveRoot) && !isReadOnly)}
         onSave={submitSerializedAst}
       />
       <RuleBuilderAlerts
@@ -737,6 +800,7 @@ export function RuleBuilder(props: RuleBuilderProps): JSX.Element {
       <FilterGroupCard
         group={tree}
         isRoot
+        canAllowEmptyRoot={canAllowEmptyRoot}
         isReadOnly={isReadOnly}
         invalidUidSet={invalidUidSet}
         explainByUid={explainByUid}
