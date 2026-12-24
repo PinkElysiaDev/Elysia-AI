@@ -8,6 +8,7 @@ import { type JSX, useCallback, useEffect, useMemo, useRef, useState } from 'rea
 import { ConfirmDialog } from '../../components/ConfirmDialog.tsx'
 import {
   StudioButton,
+  StudioInput,
   StudioSectionCard,
   StudioSelect,
   useStudioToast,
@@ -58,8 +59,8 @@ function toDraftLevelRows(
 ): readonly DraftLevelRow[] {
   return levels.map((level, index) => ({
     rowKey: `lvl-${String(seed)}-${String(index)}`,
-    id: level.id,
-    label: level.label,
+    id: level.id ?? '',
+    label: level.label ?? '',
     rankText: String(level.rank),
     tierAlias: level.tierAlias ?? '',
   }))
@@ -115,6 +116,47 @@ function buildNextLevelRow(rows: readonly DraftLevelRow[], keySeed: number): Dra
   }
 }
 
+interface NormalizedLevelRow {
+  readonly id: string
+  readonly label: string
+  readonly rank: number | string
+  readonly tierAlias: ControlPlanePermissionTierAlias | ''
+}
+
+function normalizeLevelRowForCompare(row: DraftLevelRow): NormalizedLevelRow {
+  const trimmedRank = row.rankText.trim()
+  const parsedRank = trimmedRank.length > 0 ? Number(trimmedRank) : Number.NaN
+  return {
+    id: row.id.trim(),
+    label: row.label.trim(),
+    rank: Number.isFinite(parsedRank) ? parsedRank : trimmedRank,
+    tierAlias: row.tierAlias,
+  }
+}
+
+function areNormalizedLevelListsEqual(
+  baselineRows: readonly DraftLevelRow[],
+  currentRows: readonly DraftLevelRow[],
+): boolean {
+  if (baselineRows.length !== currentRows.length) return false
+  for (let index = 0; index < baselineRows.length; index += 1) {
+    const baselineRow = baselineRows[index]
+    const currentRow = currentRows[index]
+    if (!baselineRow || !currentRow) return false
+    const left = normalizeLevelRowForCompare(baselineRow)
+    const right = normalizeLevelRowForCompare(currentRow)
+    if (
+      left.id !== right.id ||
+      left.label !== right.label ||
+      left.rank !== right.rank ||
+      left.tierAlias !== right.tierAlias
+    ) {
+      return false
+    }
+  }
+  return true
+}
+
 function LevelRowEditor(props: {
   readonly row: DraftLevelRow
   readonly isReadOnly: boolean
@@ -124,33 +166,36 @@ function LevelRowEditor(props: {
   const { row } = props
   return (
     <div className={`px-4 py-2.5 ${LEVEL_GRID_COLUMNS_CLASS} items-center text-xs`}>
-      <input
+      <StudioInput
         type="text"
+        size="sm"
+        isMono
         aria-label="权限等级 ID"
         disabled={props.isReadOnly}
         value={row.id}
         onChange={(event) => props.onChange({ id: event.target.value })}
-        className="studio-input studio-mono"
       />
-      <input
+      <StudioInput
         type="text"
+        size="sm"
         aria-label="权限等级名称"
         disabled={props.isReadOnly}
         value={row.label}
         onChange={(event) => props.onChange({ label: event.target.value })}
-        className="studio-input"
       />
-      <input
+      <StudioInput
         type="number"
+        size="sm"
+        isMono
         min={MIN_LEVEL_RANK}
         step={RANK_INPUT_STEP}
         aria-label="权限等级 Rank"
         disabled={props.isReadOnly}
         value={row.rankText}
         onChange={(event) => props.onChange({ rankText: event.target.value })}
-        className="studio-input studio-mono"
       />
       <StudioSelect
+        size="sm"
         aria-label="权限语义别名"
         disabled={props.isReadOnly}
         value={row.tierAlias}
@@ -170,7 +215,7 @@ function LevelRowEditor(props: {
       {!props.isReadOnly && (
         <StudioButton
           variant="danger-ghost"
-          size="xs"
+          size="sm"
           isIconOnly
           icon={Trash2}
           aria-label={`删除等级 ${row.id}`}
@@ -235,10 +280,16 @@ function useSparseLevelsController(rpcClient: ControlPlaneRpcClient) {
   const queryClient = useQueryClient()
   const toast = useStudioToast()
   const seedRef = useRef(INITIAL_ROW_SEED)
+  const shouldForceSyncRef = useRef(false)
   const [rows, setRows] = useState<readonly DraftLevelRow[]>([])
   const [baselineRows, setBaselineRows] = useState<readonly DraftLevelRow[]>([])
-  const [isDirty, setIsDirty] = useState(false)
   const [errorMessage, setErrorMessage] = useState<string | null>(null)
+
+  // Compare normalized row payloads (ignoring synthetic rowKey) so reverting edits clears dirty state.
+  const isDirty = useMemo(
+    () => !areNormalizedLevelListsEqual(baselineRows, rows),
+    [baselineRows, rows],
+  )
 
   const levelsQuery = useQuery({
     queryKey: STUDIO_QUERY_KEYS.permissionsLevels,
@@ -246,7 +297,9 @@ function useSparseLevelsController(rpcClient: ControlPlaneRpcClient) {
   })
 
   useEffect(() => {
-    if (!levelsQuery.data || isDirty) return
+    if (!levelsQuery.data) return
+    if (isDirty && !shouldForceSyncRef.current) return
+    shouldForceSyncRef.current = false
     seedRef.current += 1
     const hydrated = toDraftLevelRows(levelsQuery.data.levels, seedRef.current)
     setRows(hydrated)
@@ -277,7 +330,7 @@ function useSparseLevelsController(rpcClient: ControlPlaneRpcClient) {
         levels,
       }),
     onSuccess: (result) => {
-      setIsDirty(false)
+      shouldForceSyncRef.current = false
       setErrorMessage(null)
       seedRef.current += 1
       const savedRows = toDraftLevelRows(result.levels, seedRef.current)
@@ -296,7 +349,7 @@ function useSparseLevelsController(rpcClient: ControlPlaneRpcClient) {
     onError: (error) => {
       if (isConfigConflictError(error)) {
         setErrorMessage(`配置已被其他人修改，请刷新后重试：${error.message}`)
-        setIsDirty(false)
+        shouldForceSyncRef.current = true
         void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.permissionsLevels })
         return
       }
@@ -307,7 +360,6 @@ function useSparseLevelsController(rpcClient: ControlPlaneRpcClient) {
   const mutateRows = (
     updater: (prev: readonly DraftLevelRow[]) => readonly DraftLevelRow[],
   ): void => {
-    setIsDirty(true)
     setErrorMessage(null)
     setRows(updater)
   }

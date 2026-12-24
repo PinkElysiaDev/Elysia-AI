@@ -57,13 +57,13 @@ export function readUiFieldValue(
   parentPath: readonly string[] = [],
 ): unknown {
   const relativeSegments = resolveRelativeFieldSegments(fieldPath, parentPath)
-  const relativeVal = walkPath(rootValues, relativeSegments)
+  const relativeValue = walkPath(rootValues, relativeSegments)
   if (
-    relativeVal !== undefined ||
+    relativeValue !== undefined ||
     parentPath.length === 0 ||
     fieldPath.startsWith(PARENT_SEGMENT)
   ) {
-    return relativeVal
+    return relativeValue
   }
   return walkPath(
     rootValues,
@@ -87,6 +87,8 @@ export function getNestedPathValue(
 
 /**
  * Immutably write or delete (`value === undefined`) a nested property inside a form draft record.
+ * Deleting a leaf recursively prunes any intermediate plain-object parents that become empty so
+ * reverting a nested optional field never leaves orphan `{}` shells behind.
  *
  * @param rootValues - Current immutable form draft object.
  * @param pathSegments - Non-empty property path segments.
@@ -98,7 +100,6 @@ export function setNestedPathValue(
   pathSegments: readonly string[],
   value: unknown,
 ): Record<string, unknown> {
-  if (pathSegments.length === 0) return { ...rootValues }
   const [head, ...rest] = pathSegments
   if (head === undefined) return { ...rootValues }
   const next: Record<string, unknown> = { ...rootValues }
@@ -110,8 +111,17 @@ export function setNestedPathValue(
     }
     return next
   }
-  const existingChild = isPlainRecord(rootValues[head]) ? rootValues[head] : {}
-  next[head] = setNestedPathValue(existingChild, rest, value)
+  const existingValue = rootValues[head]
+  if (value === undefined && !isPlainRecord(existingValue)) {
+    return next
+  }
+  const existingChild = isPlainRecord(existingValue) ? existingValue : {}
+  const nextChild = setNestedPathValue(existingChild, rest, value)
+  if (value === undefined && Object.keys(nextChild).length === 0) {
+    delete next[head]
+  } else {
+    next[head] = nextChild
+  }
   return next
 }
 
@@ -127,10 +137,10 @@ export function applyPresetValues(
   presetValues: Readonly<Record<string, unknown>>,
 ): Record<string, unknown> {
   let next: Record<string, unknown> = { ...rootValues }
-  for (const [key, val] of Object.entries(presetValues)) {
+  for (const [key, presetValue] of Object.entries(presetValues)) {
     const segments = key.split(PATH_DOT_SEPARATOR).filter((seg) => seg.length > 0)
     if (segments.length === 0) continue
-    next = setNestedPathValue(next, segments, val)
+    next = setNestedPathValue(next, segments, presetValue)
   }
   return next
 }
@@ -198,10 +208,10 @@ export function evaluateUiCondition(
     }
   }
   if (expr.any !== undefined && expr.any.length > 0) {
-    const anyMatched = expr.any.some((child) =>
+    const hasMatchedBranch = expr.any.some((child) =>
       evaluateUiCondition(child, rootValues, parentPath, depth + 1),
     )
-    if (!anyMatched) return false
+    if (!hasMatchedBranch) return false
   }
   if (expr.not !== undefined && evaluateUiCondition(expr.not, rootValues, parentPath, depth + 1)) {
     return false

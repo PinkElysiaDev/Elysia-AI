@@ -6,6 +6,7 @@ import {
   isPlainRecord,
   type ResolvedFieldSpec,
   resolveObjectFields,
+  resolvePrimarySchemaType,
 } from '../components/schema-form/schema-types.ts'
 import { type UnsavedDraftChangeItem, useStudioStore } from './store.ts'
 
@@ -109,7 +110,26 @@ interface IndexedSchemaFieldMeta {
   readonly groupId: string
   readonly isAdvanced: boolean
   readonly isSecret: boolean
+  readonly defaultValue: unknown
+  readonly primaryType: string | undefined
+  readonly widget: ResolvedFieldSpec['widget']
 }
+
+const STRING_LIKE_WIDGETS: ReadonlySet<ResolvedFieldSpec['widget']> = new Set([
+  'input',
+  'textarea',
+  'code',
+  'color',
+  'path',
+  'combobox',
+  'secret',
+])
+
+const ARRAY_LIKE_WIDGETS: ReadonlySet<ResolvedFieldSpec['widget']> = new Set([
+  'tags',
+  'multi-select',
+  'object-list',
+])
 
 function isSecretRefString(value: unknown): boolean {
   return typeof value === 'string' && value.startsWith(SECRET_REF_PREFIX)
@@ -150,14 +170,84 @@ function formatChangeSummary(prev: unknown, next: unknown, isSecretField: boolea
   return truncateSummaryText(`${formatPrimitiveSummary(prev)} → ${formatPrimitiveSummary(next)}`)
 }
 
-function areJsonValuesEqual(left: unknown, right: unknown): boolean {
+/**
+ * Compare two JSON-compatible values deeply while ignoring object key insertion order and
+ * explicit `undefined` object properties.
+ *
+ * @param left - First JSON-compatible value.
+ * @param right - Second JSON-compatible value.
+ * @returns `true` when both values represent the same JSON structure.
+ */
+export function areJsonValuesEqual(left: unknown, right: unknown): boolean {
   if (left === right) return true
-  if (left === undefined || right === undefined) return false
-  try {
-    return JSON.stringify(left) === JSON.stringify(right)
-  } catch {
+  if (left === null || right === null || typeof left !== 'object' || typeof right !== 'object') {
     return false
   }
+  if (Array.isArray(left) || Array.isArray(right)) {
+    if (!Array.isArray(left) || !Array.isArray(right) || left.length !== right.length) return false
+    return left.every((item, index) => areJsonValuesEqual(item, right[index]))
+  }
+  if (!isPlainRecord(left) || !isPlainRecord(right)) return false
+
+  const leftKeys = Object.keys(left).filter((key) => left[key] !== undefined)
+  const rightKeys = Object.keys(right).filter((key) => right[key] !== undefined)
+  if (leftKeys.length !== rightKeys.length) return false
+
+  for (const key of leftKeys) {
+    if (!Object.hasOwn(right, key) || !areJsonValuesEqual(left[key], right[key])) return false
+  }
+  return true
+}
+
+function isEmptyArrayValue(value: unknown): boolean {
+  return Array.isArray(value) && value.length === 0
+}
+
+function isStringFieldMeta(meta: IndexedSchemaFieldMeta | undefined): boolean {
+  if (!meta) return false
+  return meta.isSecret || meta.primaryType === 'string' || STRING_LIKE_WIDGETS.has(meta.widget)
+}
+
+function isArrayFieldMeta(meta: IndexedSchemaFieldMeta | undefined): boolean {
+  if (!meta) return false
+  return meta.primaryType === 'array' || ARRAY_LIKE_WIDGETS.has(meta.widget)
+}
+
+function isEmptyOptionalScalarEquivalent(
+  rawPrev: unknown,
+  rawNext: unknown,
+  meta: IndexedSchemaFieldMeta | undefined,
+): boolean {
+  if (!meta) return false
+  const hasOneUndefined = (rawPrev === undefined) !== (rawNext === undefined)
+  if (!hasOneUndefined) return false
+  const definedValue = rawPrev === undefined ? rawNext : rawPrev
+  if (isStringFieldMeta(meta) && meta.defaultValue === undefined && definedValue === '') {
+    return true
+  }
+  if (
+    isArrayFieldMeta(meta) &&
+    isEmptyArrayValue(definedValue) &&
+    (meta.defaultValue === undefined || isEmptyArrayValue(meta.defaultValue))
+  ) {
+    return true
+  }
+  return false
+}
+
+function resolveEffectiveLeafValue(
+  rawValue: unknown,
+  meta: IndexedSchemaFieldMeta | undefined,
+): unknown {
+  return rawValue === undefined ? meta?.defaultValue : rawValue
+}
+
+function resolveEffectiveRecordSide(
+  rawValue: unknown,
+  meta: IndexedSchemaFieldMeta | undefined,
+): Readonly<Record<string, unknown>> {
+  if (isPlainRecord(rawValue)) return rawValue
+  return isPlainRecord(meta?.defaultValue) ? meta.defaultValue : {}
 }
 
 function indexFieldTree(params: {
@@ -177,6 +267,9 @@ function indexFieldTree(params: {
       groupId,
       isAdvanced: isFieldAdvanced,
       isSecret: field.isSecret,
+      defaultValue: field.effectiveSchema.default,
+      primaryType: resolvePrimarySchemaType(field.effectiveSchema),
+      widget: field.widget,
     })
     if (field.widget === 'object' && field.effectiveSchema.properties !== undefined) {
       const childFields = resolveObjectFields(field.effectiveSchema, field.path, projectedSchema)
@@ -274,35 +367,52 @@ function collectRecordDiffItems(
 
   for (const key of keys) {
     const dottedPath = prefix.length > 0 ? `${prefix}.${key}` : key
-    const prevValue = baseline[key]
-    const nextValue = draft[key]
-    if (prevValue === nextValue) continue
+    const rawPrev = baseline[key]
+    const rawNext = draft[key]
+    if (rawPrev === rawNext) continue
 
-    const isPrevRecord = isPlainRecord(prevValue)
-    const isNextRecord = isPlainRecord(nextValue)
-    if (isPrevRecord && isNextRecord) {
-      collectRecordDiffItems(dottedPath, prevValue, nextValue, context)
-      continue
-    }
-    if ((isPrevRecord && nextValue === undefined) || (isNextRecord && prevValue === undefined)) {
-      const beforeCount = context.output.length
+    const meta = context.fieldIndex.get(dottedPath)
+    const isPrevRecord = isPlainRecord(rawPrev)
+    const isNextRecord = isPlainRecord(rawNext)
+    // Keep secret descriptors opaque rather than diffing internal masked fields individually.
+    if (
+      !meta?.isSecret &&
+      ((isPrevRecord && isNextRecord) ||
+        (isPrevRecord && rawNext === undefined) ||
+        (isNextRecord && rawPrev === undefined))
+    ) {
       collectRecordDiffItems(
         dottedPath,
-        isPrevRecord ? prevValue : {},
-        isNextRecord ? nextValue : {},
+        resolveEffectiveRecordSide(rawPrev, meta),
+        resolveEffectiveRecordSide(rawNext, meta),
         context,
       )
-      if (context.output.length > beforeCount) continue
+      continue
     }
 
-    if (areJsonValuesEqual(prevValue, nextValue)) continue
-    context.output.push(buildDiffChangeItem({ dottedPath, prevValue, nextValue, context }))
+    if (isEmptyOptionalScalarEquivalent(rawPrev, rawNext, meta)) continue
+
+    const effectivePrev = resolveEffectiveLeafValue(rawPrev, meta)
+    const effectiveNext = resolveEffectiveLeafValue(rawNext, meta)
+    if (areJsonValuesEqual(effectivePrev, effectiveNext)) continue
+
+    context.output.push(
+      buildDiffChangeItem({
+        dottedPath,
+        prevValue: effectivePrev,
+        nextValue: rawNext === undefined ? undefined : effectiveNext,
+        context,
+      }),
+    )
   }
 }
 
 /**
  * Compute schema-aware human-readable diff items between a baseline configuration and a live
  * draft, preserving field labels, section headings, secret masking, and one-click locate callbacks.
+ *
+ * Sparse baselines omitting schema defaults, reordered object keys, orphan empty objects, and
+ * empty optional string/array clears matching an unset default produce zero diff items.
  *
  * @param params - Baseline record, live draft, optional projected schema, JSON parse error, and locate handlers.
  * @returns Ordered list of {@link UnsavedDraftChangeItem} descriptors.
@@ -326,6 +436,21 @@ export function computeSchemaDraftChanges(
     output,
   })
   return output
+}
+
+/**
+ * Return `true` when two plugin config objects are semantically equivalent under the optional
+ * projected schema (ignoring key insertion order, sparse defaults, and empty optional clears).
+ *
+ * @param params - Baseline config, draft config, and optional projected schema.
+ * @returns Whether `baseline` and `draft` have zero semantic differences.
+ */
+export function arePluginConfigsSemanticallyEqual(params: {
+  readonly baseline: Readonly<Record<string, unknown>>
+  readonly draft: Readonly<Record<string, unknown>>
+  readonly projectedSchema?: ControlPlaneProjectedConfigSchema | null
+}): boolean {
+  return computeSchemaDraftChanges(params).length === 0
 }
 
 function buildChangesSignature(changes: readonly UnsavedDraftChangeItem[]): string {

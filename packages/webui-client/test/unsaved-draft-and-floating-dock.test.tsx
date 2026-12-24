@@ -1,9 +1,10 @@
 // @vitest-environment jsdom
 
 import type { ControlPlaneProjectedConfigSchema } from '@elysia-ai/webui/contracts'
-import { act, cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, within } from '@testing-library/react'
 import { useRef, useState } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { JsoncEditor } from '../src/components/JsoncEditor.tsx'
 import {
   extractSchemaOutlineSections,
   SchemaForm,
@@ -13,7 +14,9 @@ import { UnsavedDraftLeaveDialog } from '../src/components/UnsavedDraftLeaveDial
 import { StudioFloatingDock } from '../src/components/ui/index.ts'
 import type { ControlPlaneRpcClient } from '../src/lib/rpc-client.ts'
 import { createStudioStore, useStudioStore } from '../src/lib/store.ts'
+import { setNestedPathValue } from '../src/lib/ui-condition.ts'
 import {
+  arePluginConfigsSemanticallyEqual,
   computeSchemaDraftChanges,
   useUnsavedDraftRegistration,
 } from '../src/lib/unsaved-draft-diff.ts'
@@ -22,6 +25,7 @@ const TEST_SECRET_TOKEN_OLD = '$' + '{secret:llm.old_key}'
 const TEST_SECRET_TOKEN_NEW = '$' + '{secret:llm.new_key}'
 const LOCATE_TIMER_ADVANCE_MS = 200
 const LONG_FORM_ESTIMATED_FIELD_COUNT = 20
+const JSONC_SOURCE_ID = 'jsonc-editor'
 
 const SAMPLE_SCHEMA: ControlPlaneProjectedConfigSchema = {
   jsonSchema: {
@@ -425,5 +429,130 @@ describe('StudioFloatingDock', () => {
 
     const advSectionDom = container.querySelector('[data-schema-section="tuning-adv"]')
     expect(advSectionDom?.classList.contains('studio-locate-pulse')).toBe(true)
+
+    const findActivePopover = (): HTMLElement | null =>
+      document.querySelector('[data-testid="floating-dock-popover"]:not([inert])')
+
+    // Persistent 分区目录: remains open after selecting a section and ignores outside mousedown.
+    expect(findActivePopover()?.textContent).toContain('分区目录')
+    fireEvent.mouseDown(document.body)
+    expect(findActivePopover()?.textContent).toContain('分区目录')
+
+    // Explicit close button dismisses the outline popover.
+    const activeOutlinePopover = findActivePopover()
+    if (!activeOutlinePopover) throw new Error('Expected active outline popover')
+    fireEvent.click(within(activeOutlinePopover).getByTestId('floating-dock-popover-close'))
+    expect(findActivePopover()).toBeNull()
+
+    // Re-open outline popover and verify Escape key dismisses it cleanly.
+    fireEvent.click(screen.getByTestId('floating-dock-outline'))
+    expect(findActivePopover()?.textContent).toContain('分区目录')
+    fireEvent.keyDown(window, { key: 'Escape' })
+    expect(findActivePopover()).toBeNull()
+  })
+
+  it('treats sparse defaults, pruned nested clears, empty optional strings, and reordered keys as semantically clean', () => {
+    const sparseBaseline: Record<string, unknown> = {}
+    const defaultMaterializedDraft: Record<string, unknown> = {
+      endpoint: 'https://example.com',
+      enabledFlag: false,
+      advancedTuning: { timeoutMs: 5000 },
+    }
+    expect(
+      computeSchemaDraftChanges({
+        baseline: sparseBaseline,
+        draft: defaultMaterializedDraft,
+        projectedSchema: SAMPLE_SCHEMA,
+      }),
+    ).toEqual([])
+    expect(
+      arePluginConfigsSemanticallyEqual({
+        baseline: sparseBaseline,
+        draft: defaultMaterializedDraft,
+        projectedSchema: SAMPLE_SCHEMA,
+      }),
+    ).toBe(true)
+
+    // Nested optional field set & cleared prunes empty parent object shell.
+    const optionalNestedSchema: ControlPlaneProjectedConfigSchema = {
+      jsonSchema: {
+        type: 'object',
+        properties: {
+          optionalNote: { type: 'string', title: '备注' },
+          advancedTuning: {
+            type: 'object',
+            title: '高级调优',
+            properties: {
+              customFlag: { type: 'string', title: '自定义标识' },
+            },
+          },
+        },
+      },
+      secretPaths: [],
+      reloadTiers: {},
+      uiGroups: [],
+      uiActions: [],
+      uiPresets: [],
+    }
+    const withNested = setNestedPathValue({}, ['advancedTuning', 'customFlag'], 'alpha')
+    const afterNestedClear = setNestedPathValue(
+      withNested,
+      ['advancedTuning', 'customFlag'],
+      undefined,
+    )
+    expect(afterNestedClear).toEqual({})
+    expect(
+      arePluginConfigsSemanticallyEqual({
+        baseline: {},
+        draft: afterNestedClear,
+        projectedSchema: optionalNestedSchema,
+      }),
+    ).toBe(true)
+
+    // Optional empty string (undefined vs "") and key-order-permuted objects produce 0 diffs.
+    expect(
+      computeSchemaDraftChanges({
+        baseline: { optionalNote: undefined, meta: { a: 1, b: 2 } },
+        draft: { optionalNote: '', meta: { b: 2, a: 1 } },
+        projectedSchema: optionalNestedSchema,
+      }),
+    ).toEqual([])
+    expect(
+      arePluginConfigsSemanticallyEqual({
+        baseline: { optionalNote: undefined, meta: { a: 1, b: 2 } },
+        draft: { optionalNote: '', meta: { b: 2, a: 1 } },
+        projectedSchema: optionalNestedSchema,
+      }),
+    ).toBe(true)
+  })
+
+  it('clears JsoncEditor dirty state on A -> B -> A revert and keeps summary-only edits clean', async () => {
+    render(
+      <JsoncEditor
+        snapshot={{
+          rev: 1,
+          snapshotHash: 'snap-1',
+          rawJsonc: '{\n  "runtime": { "log": { "level": "info" } }\n}',
+          data: { runtime: { log: { level: 'info' } } },
+          secretKeys: [],
+        }}
+      />,
+    )
+
+    // Summary-only note edit never marks the editor dirty.
+    const summaryInput = screen.getByLabelText('修订摘要')
+    fireEvent.change(summaryInput, { target: { value: '只是改一下修改说明' } })
+    expect(screen.queryByText('未保存草稿')).toBeNull()
+    expect(useStudioStore.getState().unsavedDrafts[JSONC_SOURCE_ID]).toBeUndefined()
+
+    // Form edit A -> B marks dirty; reverting B -> A clears dirty indicator and registry entry.
+    const logSelect = screen.getByLabelText('runtime.log.level')
+    fireEvent.change(logSelect, { target: { value: 'debug' } })
+    expect(screen.getByText('未保存草稿')).toBeTruthy()
+    expect(useStudioStore.getState().unsavedDrafts[JSONC_SOURCE_ID]).toBeDefined()
+
+    fireEvent.change(logSelect, { target: { value: 'info' } })
+    expect(screen.queryByText('未保存草稿')).toBeNull()
+    expect(useStudioStore.getState().unsavedDrafts[JSONC_SOURCE_ID]).toBeUndefined()
   })
 })

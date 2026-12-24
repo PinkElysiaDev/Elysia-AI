@@ -123,38 +123,6 @@ export function useWorkbenchDraftConfig(params: UseWorkbenchDraftConfigParams) {
     draftEntryId.trim().length > 0 &&
     draftEntryId.trim() !== suggestedEntryId
 
-  const isDirty = useMemo(
-    () =>
-      jsonParseError !== null ||
-      isEntryIdModified ||
-      JSON.stringify(draftConfig, null, JSON_INDENT_SPACES) !== serverConfigSerialized,
-    [draftConfig, isEntryIdModified, jsonParseError, serverConfigSerialized],
-  )
-
-  // Protect in-progress edits from being clobbered by background query refetches on the same entry.
-  const prevSyncedKeyRef = useRef<string | null>(null)
-  const isDirtyRef = useRef(isDirty)
-  isDirtyRef.current = isDirty
-  const shouldSyncAfterSaveRef = useRef(false)
-
-  useEffect(() => {
-    if (draftSyncKey === null) return
-    const isSameTarget = prevSyncedKeyRef.current === draftSyncKey
-    const isPostSaveSync = shouldSyncAfterSaveRef.current
-    if (isSameTarget && !isPostSaveSync && isDirtyRef.current) return
-    prevSyncedKeyRef.current = draftSyncKey
-    shouldSyncAfterSaveRef.current = false
-    setDraftConfig(JSON.parse(serverConfigSerialized) as Record<string, unknown>)
-    setRawJsonText(serverConfigSerialized)
-    setJsonParseError(null)
-    // Keep the applied-impact banner when syncing immediately after a save mutation.
-    if (!isPostSaveSync) onClearPreview()
-    if (!isSameTarget) {
-      setIsJsonSourceOpen(false)
-      setIsSchemaFallback(false)
-    }
-  }, [draftSyncKey, onClearPreview, serverConfigSerialized])
-
   const requestLocateField = useCallback(
     (target: SchemaFieldLocateTarget): void => {
       onEnsureConfigTab?.()
@@ -195,17 +163,56 @@ export function useWorkbenchDraftConfig(params: UseWorkbenchDraftConfigParams) {
     [],
   )
 
+  // Derive dirty state from the schema-aware semantic diff so A -> B -> A reverts clear the flag.
+  const configDiffChanges = useMemo<readonly UnsavedDraftChangeItem[]>(
+    () =>
+      computeSchemaDraftChanges({
+        baseline: baselineConfig,
+        draft: draftConfig,
+        projectedSchema: detail?.projectedSchema,
+        jsonParseError,
+        onLocateField: requestLocateField,
+        onLocateJson: requestLocateJson,
+      }),
+    [
+      baselineConfig,
+      detail?.projectedSchema,
+      draftConfig,
+      jsonParseError,
+      requestLocateField,
+      requestLocateJson,
+    ],
+  )
+
+  const isDirty = jsonParseError !== null || isEntryIdModified || configDiffChanges.length > 0
+
+  // Protect in-progress edits from being clobbered by background query refetches on the same entry.
+  const prevSyncedKeyRef = useRef<string | null>(null)
+  const isDirtyRef = useRef(isDirty)
+  isDirtyRef.current = isDirty
+  const shouldSyncAfterSaveRef = useRef(false)
+
+  useEffect(() => {
+    if (draftSyncKey === null) return
+    const isSameTarget = prevSyncedKeyRef.current === draftSyncKey
+    const isPostSaveSync = shouldSyncAfterSaveRef.current
+    if (isSameTarget && !isPostSaveSync && isDirtyRef.current) return
+    prevSyncedKeyRef.current = draftSyncKey
+    shouldSyncAfterSaveRef.current = false
+    setDraftConfig(JSON.parse(serverConfigSerialized) as Record<string, unknown>)
+    setRawJsonText(serverConfigSerialized)
+    setJsonParseError(null)
+    // Keep the applied-impact banner when syncing immediately after a save mutation.
+    if (!isPostSaveSync) onClearPreview()
+    if (!isSameTarget) {
+      setIsJsonSourceOpen(false)
+      setIsSchemaFallback(false)
+    }
+  }, [draftSyncKey, onClearPreview, serverConfigSerialized])
+
   const unsavedChanges = useMemo<readonly UnsavedDraftChangeItem[]>(() => {
     if (!isDirty) return []
-    const items = computeSchemaDraftChanges({
-      baseline: baselineConfig,
-      draft: draftConfig,
-      projectedSchema: detail?.projectedSchema,
-      jsonParseError,
-      onLocateField: requestLocateField,
-      onLocateJson: requestLocateJson,
-    })
-    if (!isEntryIdModified) return items
+    if (!isEntryIdModified) return configDiffChanges
     return [
       {
         id: DRAFT_ENTRY_ID_CHANGE_ID,
@@ -214,19 +221,14 @@ export function useWorkbenchDraftConfig(params: UseWorkbenchDraftConfigParams) {
         summary: `${suggestedEntryId} → ${draftEntryId.trim()}`,
         onLocate: requestLocateEntryId,
       },
-      ...items,
+      ...configDiffChanges,
     ]
   }, [
-    baselineConfig,
-    detail?.projectedSchema,
-    draftConfig,
+    configDiffChanges,
     draftEntryId,
     isDirty,
     isEntryIdModified,
-    jsonParseError,
     requestLocateEntryId,
-    requestLocateField,
-    requestLocateJson,
     suggestedEntryId,
   ])
 

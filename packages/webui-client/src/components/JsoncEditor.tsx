@@ -416,21 +416,27 @@ function ConfigFormFields(props: {
     <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
       {TEXT_CONFIG_FIELDS.map((fieldSpec) => {
         const isPortError = fieldSpec.key === 'webuiPort' && portErrorMessage !== null
+        const fieldInputId = `jsonc-form-field-${fieldSpec.key}`
         return (
-          <label
+          <div
             key={fieldSpec.key}
             className={`space-y-1 text-xs ${fieldSpec.isWide ? 'md:col-span-2' : ''}`}
           >
-            <span className="text-[var(--studio-ink-secondary)]">{fieldSpec.label}</span>
-            <input
+            <label htmlFor={fieldInputId} className="block text-[var(--studio-ink-secondary)]">
+              {fieldSpec.label}
+            </label>
+            <StudioInput
+              id={fieldInputId}
               type="text"
+              size="sm"
+              isMono
               inputMode={fieldSpec.inputMode}
               aria-label={fieldSpec.ariaLabel}
               aria-invalid={isPortError || undefined}
               disabled={isReadOnly}
               value={formDraft[fieldSpec.key]}
               onChange={(event) => onUpdateField(fieldSpec.key, event.target.value)}
-              className={`studio-input studio-mono ${isPortError ? PORT_INPUT_ERROR_CLASS : ''}`}
+              className={isPortError ? PORT_INPUT_ERROR_CLASS : undefined}
             />
             {isPortError && (
               <div
@@ -442,7 +448,7 @@ function ConfigFormFields(props: {
                 <span>{portErrorMessage}</span>
               </div>
             )}
-          </label>
+          </div>
         )
       })}
       <div className="space-y-1 text-xs">
@@ -451,6 +457,7 @@ function ConfigFormFields(props: {
         </label>
         <StudioSelect
           id={logLevelSelectId}
+          size="sm"
           aria-label="runtime.log.level"
           disabled={isReadOnly}
           value={formDraft.logLevel}
@@ -560,6 +567,16 @@ function JsoncSourcePane(props: {
   )
 }
 
+function hasFormFieldChanges(baseline: ConfigFormDraft, current: ConfigFormDraft): boolean {
+  // Exclude the commit summary note so typing a note alone never dirties the editor.
+  return (
+    current.databaseUrl !== baseline.databaseUrl ||
+    current.webuiHost !== baseline.webuiHost ||
+    current.webuiPort !== baseline.webuiPort ||
+    current.logLevel !== baseline.logLevel
+  )
+}
+
 function useDraftPreservingConfig(
   snapshot: ControlPlaneMaskedConfigSnapshot | null,
   lastCommittedRev: number | null | undefined,
@@ -575,8 +592,12 @@ function useDraftPreservingConfig(
   const [rawJsoncDraft, setRawJsoncDraft] = useState<string>(
     snapshot?.rawJsonc ?? DEFAULT_JSONC_PLACEHOLDER,
   )
-  const [isDirty, setIsDirty] = useState(false)
   const consumedCommitRevRef = useRef(INITIAL_REVISION)
+
+  const isDirty = useMemo(
+    () => hasFormFieldChanges(baselineForm, formDraft) || rawJsoncDraft !== baselineRawJsonc,
+    [baselineForm, baselineRawJsonc, formDraft, rawJsoncDraft],
+  )
 
   const syncSnapshotToDraft = useCallback((nextSnapshot: ControlPlaneMaskedConfigSnapshot) => {
     const nextForm = buildInitialFormDraft(nextSnapshot)
@@ -601,7 +622,6 @@ function useDraftPreservingConfig(
     if (pendingSelfCommitRev !== null) {
       consumedCommitRevRef.current = pendingSelfCommitRev
       syncSnapshotToDraft(snapshot)
-      setIsDirty(false)
       return
     }
     if (isDirty) return
@@ -611,7 +631,6 @@ function useDraftPreservingConfig(
   const adoptRemoteSnapshot = (): void => {
     if (!snapshot) return
     syncSnapshotToDraft(snapshot)
-    setIsDirty(false)
   }
 
   return {
@@ -624,11 +643,9 @@ function useDraftPreservingConfig(
     isPendingSelfCommitSync,
     adoptRemoteSnapshot,
     updateField: <K extends keyof ConfigFormDraft>(key: K, value: ConfigFormDraft[K]) => {
-      setIsDirty(true)
       setFormDraft((prev) => ({ ...prev, [key]: value }))
     },
     updateRawJsonc: (nextRaw: string) => {
-      setIsDirty(true)
       setRawJsoncDraft(nextRaw)
     },
   }
