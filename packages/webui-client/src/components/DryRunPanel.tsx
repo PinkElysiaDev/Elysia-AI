@@ -1,8 +1,9 @@
 import { AlertTriangle, Play } from 'lucide-react'
-import { type JSX, useCallback, useEffect, useRef, useState } from 'react'
+import { type JSX, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { extractErrorMessage, STUDIO_TONE_CLASSES } from '../lib/display-labels.ts'
 import { explainFilterAstLocal } from '../lib/filter-explain-local.ts'
 import {
+  collectFilterAstMetadata,
   describeExplainNode,
   type FilterEvalInput,
   type FilterExplainNode,
@@ -11,8 +12,10 @@ import {
   getFilterFieldSpec,
   getFilterOperatorLabel,
 } from '../lib/filter-model.ts'
-import { RpcClientError } from '../lib/rpc-client.ts'
-import { LunarDiamondDot, type LunarTone, StudioButton, StudioCheckbox } from './ui/index.ts'
+import { useSimulatorDraftController } from '../lib/filter-simulator-adapters.ts'
+import { type ControlPlaneRpcClient, RpcClientError } from '../lib/rpc-client.ts'
+import { AdapterSimulatorFields } from './filter/AdapterSimulatorFields.tsx'
+import { LunarDiamondDot, type LunarTone, StudioButton } from './ui/index.ts'
 
 const TRACE_INDENT_PX = 12
 const TRACE_DOT_SIZE_PX = 5
@@ -22,6 +25,8 @@ const ERROR_CODE_NETWORK_FAILURE = 'WEBUI_NETWORK_ERROR'
 const SOURCE_LABEL_REMOTE = '服务端校验'
 const SOURCE_LABEL_LOCAL = '本地测试'
 const DEFAULT_EXPLAIN_ERROR_MESSAGE = '规则测试执行失败'
+const RUNNING_DRY_RUN_HINT = '正在测试…'
+const DEFAULT_DRY_RUN_HINT = '基于当前已装载适配器构造样本，验证规则命中路径'
 const VERDICT_ALERT_BASE_CLASS = 'p-2.5 text-xs rounded-[var(--studio-radius-sm)] border'
 
 type TraceVisualStatus = 'matched' | 'unmatched' | 'skipped'
@@ -34,178 +39,24 @@ const TRACE_STATUS_META: Readonly<
   skipped: { dotTone: 'idle', textClass: 'text-[var(--studio-ink-muted)]' },
 }
 
-interface DryRunFormDraft {
-  readonly platform: string
-  readonly botId: string
-  readonly scene: string
-  readonly guildId: string
-  readonly channelId: string
-  readonly threadId: string
-  readonly userId: string
-  readonly text: string
-  readonly level: string
-  readonly isDirect: boolean
-}
-
-type TextFieldKey = Exclude<keyof DryRunFormDraft, 'isDirect'>
-
-interface DryRunFieldDescriptor {
-  readonly key: TextFieldKey
-  readonly label: string
-  readonly ariaLabel: string
-  readonly inputType: 'text' | 'number'
-  readonly placeholder?: string
-}
-
 interface DryRunErrorInfo {
   readonly code: string | null
   readonly httpStatus: number | null
   readonly message: string
 }
 
-const DRY_RUN_TEXT_FIELDS: readonly DryRunFieldDescriptor[] = [
-  {
-    key: 'platform',
-    label: '平台',
-    ariaLabel: '模拟 platform',
-    inputType: 'text',
-    placeholder: 'discord / onebot / telegram / bililive',
-  },
-  { key: 'botId', label: '机器人', ariaLabel: '模拟 botId', inputType: 'text' },
-  {
-    key: 'scene',
-    label: '会话场景（留空自动推导）',
-    ariaLabel: '模拟 scene',
-    inputType: 'text',
-    placeholder: 'direct / group / channel / thread / live / webui',
-  },
-  {
-    key: 'guildId',
-    label: '空间 / 群组 ID（留空即缺失）',
-    ariaLabel: '模拟 guildId',
-    inputType: 'text',
-    placeholder: 'Discord 服务器 / QQ 群 ID',
-  },
-  {
-    key: 'channelId',
-    label: '频道 / 会话 ID',
-    ariaLabel: '模拟 channelId',
-    inputType: 'text',
-    placeholder: '子频道 / 直播间房号',
-  },
-  {
-    key: 'threadId',
-    label: '子话题 ID（可选）',
-    ariaLabel: '模拟 threadId',
-    inputType: 'text',
-    placeholder: '留空表示非子话题',
-  },
-  { key: 'userId', label: '用户', ariaLabel: '模拟 userId', inputType: 'text' },
-  { key: 'level', label: '权限等级值', ariaLabel: '模拟 level', inputType: 'number' },
-  {
-    key: 'text',
-    label: '消息内容',
-    ariaLabel: '模拟 text',
-    inputType: 'text',
-    placeholder: '例如 /deploy prod',
-  },
-]
-
-interface DryRunPreset {
-  readonly id: string
-  readonly label: string
-  readonly form: DryRunFormDraft
-}
-
-const GROUP_MESSAGE_PRESET_FORM: DryRunFormDraft = {
-  platform: 'onebot',
-  botId: 'bot-main',
-  scene: 'group',
-  guildId: '10086',
-  channelId: 'group:10086',
-  threadId: '',
-  userId: 'u_1001',
-  text: 'hello elysia',
-  level: '10',
-  isDirect: false,
-}
-
-const DRY_RUN_PRESETS: readonly DryRunPreset[] = [
-  {
-    id: 'discord-channel',
-    label: 'Discord 服务器频道',
-    form: {
-      platform: 'discord',
-      botId: 'bot-discord',
-      scene: 'channel',
-      guildId: '90001',
-      channelId: '90002',
-      threadId: '',
-      userId: 'u_discord',
-      text: 'hello channel',
-      level: '10',
-      isDirect: false,
-    },
-  },
-  {
-    id: 'group-message',
-    label: 'QQ / OneBot 群聊',
-    form: GROUP_MESSAGE_PRESET_FORM,
-  },
-  {
-    id: 'stranger-dm',
-    label: '跨平台私聊',
-    form: {
-      platform: 'telegram',
-      botId: 'bot-main',
-      scene: 'direct',
-      guildId: '',
-      channelId: 'dm:42',
-      threadId: '',
-      userId: 'u_stranger',
-      text: 'hi',
-      level: '10',
-      isDirect: true,
-    },
-  },
-  {
-    id: 'bililive-room',
-    label: 'BiliLive 直播间',
-    form: {
-      platform: 'bililive',
-      botId: 'bot-live',
-      scene: 'live',
-      guildId: '',
-      channelId: '21452505',
-      threadId: '',
-      userId: 'u_viewer',
-      text: '主播晚上好',
-      level: '10',
-      isDirect: false,
-    },
-  },
-  {
-    id: 'admin-group',
-    label: '管理员指令',
-    form: {
-      platform: 'discord',
-      botId: 'bot-main',
-      scene: 'channel',
-      guildId: '10086',
-      channelId: '10087',
-      threadId: '',
-      userId: 'u_admin',
-      text: '/deploy prod',
-      level: '100',
-      isDirect: false,
-    },
-  },
-]
-
 /** Props accepted by `DryRunPanel`. */
 export interface DryRunPanelProps {
-  /** Validated `FilterNode` AST to evaluate, or `null` when the editor has incomplete rows. */
+  /** Validated `FilterNode` AST to evaluate, or `null` when empty or incomplete. */
   readonly ast: FilterNode | null
+  /** Optional RPC client powering dynamic mounted-adapter discovery. */
+  readonly rpcClient?: ControlPlaneRpcClient
+  /** Optional set of rule-referenced fields forwarded from the editor tree. */
+  readonly referencedFields?: ReadonlySet<FilterField>
+  /** Optional positive `platform` values extracted from the active rule AST. */
+  readonly preferredPlatforms?: readonly string[]
+  /** Optional callback forwarding the latest `FilterEvalInput` to the Venn diagram. */
+  readonly onSampleInputChange?: (evalInput: FilterEvalInput | null) => void
   /** Optional callback forwarding the latest `FilterExplainNode` tree to `RuleBuilder`. */
   readonly onExplainResult?: (explainNode: FilterExplainNode | null) => void
   /** Optional server RPC delegate (`filters.explain`); falls back locally ONLY on network/503 errors. */
@@ -214,38 +65,6 @@ export interface DryRunPanelProps {
     evalInput: FilterEvalInput,
     signal?: AbortSignal,
   ) => Promise<FilterExplainNode>
-}
-
-function trimNonEmpty(rawText: string): string | undefined {
-  const trimmed = rawText.trim()
-  return trimmed.length > 0 ? trimmed : undefined
-}
-
-function buildEvalInput(form: DryRunFormDraft): FilterEvalInput {
-  const platform = trimNonEmpty(form.platform)
-  const botId = trimNonEmpty(form.botId)
-  const scene = trimNonEmpty(form.scene)
-  const guildId = trimNonEmpty(form.guildId)
-  const channelId = trimNonEmpty(form.channelId)
-  const threadId = trimNonEmpty(form.threadId)
-  const userId = trimNonEmpty(form.userId)
-  const text = trimNonEmpty(form.text)
-  const rawLevel = trimNonEmpty(form.level)
-  const parsedLevel = rawLevel !== undefined ? Number(rawLevel) : undefined
-  return {
-    ...(platform !== undefined ? { platform } : {}),
-    ...(botId !== undefined ? { botId } : {}),
-    ...(scene !== undefined ? { scene } : {}),
-    ...(guildId !== undefined ? { guildId } : {}),
-    ...(channelId !== undefined ? { channelId } : {}),
-    ...(threadId !== undefined ? { threadId } : {}),
-    ...(userId !== undefined ? { userId } : {}),
-    ...(text !== undefined ? { text } : {}),
-    isDirect: form.isDirect,
-    ...(parsedLevel !== undefined && Number.isFinite(parsedLevel)
-      ? { principal: { level: parsedLevel } }
-      : {}),
-  }
 }
 
 function readNumericStatus(record: Readonly<Record<string, unknown>>): number | null {
@@ -335,55 +154,18 @@ function ExplainTraceItem(props: {
   )
 }
 
-function DryRunFieldGrid(props: {
-  readonly form: DryRunFormDraft
-  readonly onChangeForm: (next: DryRunFormDraft) => void
-}): JSX.Element {
-  const { form, onChangeForm } = props
-  return (
-    <div className="grid grid-cols-2 gap-2">
-      {DRY_RUN_TEXT_FIELDS.map((field) => (
-        <label key={field.key} className="space-y-1 text-xs">
-          <span className="text-[var(--studio-ink-muted)]">{field.label}</span>
-          <input
-            type={field.inputType}
-            aria-label={field.ariaLabel}
-            value={form[field.key]}
-            placeholder={field.placeholder}
-            onChange={(event) => onChangeForm({ ...form, [field.key]: event.target.value })}
-            className="studio-input studio-mono"
-          />
-        </label>
-      ))}
-      <div className="col-span-2 pt-1">
-        <StudioCheckbox
-          isChecked={form.isDirect}
-          onCheckedChange={(isDirect) => onChangeForm({ ...form, isDirect })}
-          ariaLabel="模拟 isDirect"
-          label="私聊消息"
-        />
-      </div>
-    </div>
-  )
-}
-
 type ResolveDryRunOutcome =
   | {
       readonly kind: 'ok'
       readonly tree: FilterExplainNode
       readonly source: typeof SOURCE_LABEL_REMOTE | typeof SOURCE_LABEL_LOCAL
     }
-  | {
-      readonly kind: 'aborted'
-    }
-  | {
-      readonly kind: 'error'
-      readonly error: DryRunErrorInfo
-    }
+  | { readonly kind: 'aborted' }
+  | { readonly kind: 'error'; readonly error: DryRunErrorInfo }
 
 async function resolveDryRunTree(
   ast: FilterNode,
-  form: DryRunFormDraft,
+  evalInput: FilterEvalInput,
   requestServerExplain: (
     ast: FilterNode,
     evalInput: FilterEvalInput,
@@ -391,7 +173,6 @@ async function resolveDryRunTree(
   ) => Promise<FilterExplainNode>,
   signal: AbortSignal,
 ): Promise<ResolveDryRunOutcome> {
-  const evalInput = buildEvalInput(form)
   try {
     const tree = await requestServerExplain(ast, evalInput, signal)
     if (signal.aborted) return { kind: 'aborted' }
@@ -485,7 +266,7 @@ function useAbortableRequestTracker() {
 
 function useDryRunEvaluator(
   ast: FilterNode | null,
-  form: DryRunFormDraft,
+  evalInput: FilterEvalInput,
   onExplainResult?: (explainNode: FilterExplainNode | null) => void,
   requestServerExplain?: (
     ast: FilterNode,
@@ -498,10 +279,10 @@ function useDryRunEvaluator(
     useAbortableRequestTracker()
 
   const evaluateOnce = useCallback(
-    async (targetAst: FilterNode, targetForm: DryRunFormDraft) => {
+    async (targetAst: FilterNode, targetInput: FilterEvalInput) => {
       if (!requestServerExplain) {
         invalidatePendingRequests()
-        const localTree = explainFilterAstLocal(targetAst, buildEvalInput(targetForm))
+        const localTree = explainFilterAstLocal(targetAst, targetInput)
         setState({
           explainResult: localTree,
           sourceLabel: SOURCE_LABEL_LOCAL,
@@ -515,7 +296,7 @@ function useDryRunEvaluator(
       setState((prev) => ({ ...prev, isRunning: true, errorInfo: null }))
       const outcome = await resolveDryRunTree(
         targetAst,
-        targetForm,
+        targetInput,
         requestServerExplain,
         controller.signal,
       )
@@ -534,12 +315,12 @@ function useDryRunEvaluator(
       onExplainResult?.(null)
       return
     }
-    void evaluateOnce(ast, form)
+    void evaluateOnce(ast, evalInput)
     return cancelActive
-  }, [ast, cancelActive, evaluateOnce, form, invalidatePendingRequests, onExplainResult])
+  }, [ast, cancelActive, evalInput, evaluateOnce, invalidatePendingRequests, onExplainResult])
 
   const runDryRun = (): void => {
-    if (ast) void evaluateOnce(ast, form)
+    if (ast) void evaluateOnce(ast, evalInput)
   }
   return { ...state, runDryRun }
 }
@@ -552,8 +333,8 @@ function DryRunVerdictCard(props: {
 }): JSX.Element | null {
   if (!props.hasValidAst) {
     return (
-      <div className={`${VERDICT_ALERT_BASE_CLASS} ${STUDIO_TONE_CLASSES.warn}`}>
-        条件尚未填写完整，补全后将自动显示测试结果。
+      <div className={`${VERDICT_ALERT_BASE_CLASS} ${STUDIO_TONE_CLASSES.ok}`}>
+        当前未设置限制条件（默认全量放行），或仍有未填写完整的草稿条件。
       </div>
     )
   }
@@ -596,17 +377,28 @@ function DryRunVerdictCard(props: {
 }
 
 /**
- * Interactive rule hit-test panel evaluating candidate message attributes against
- * the current filter rule and highlighting per-condition outcomes.
+ * Interactive rule hit-test panel deriving platform options, valid scenes, and labeled inputs
+ * dynamically from mounted adapters and evaluating candidate events against the active rule AST.
  *
- * @param props - Validated filter AST, optional server explain delegate, and result listener.
- * @returns Rule hit-test panel.
+ * @param props - Validated filter AST, optional RPC client, and result listeners.
+ * @returns Dynamic adapter-driven rule hit-test panel.
  */
 export function DryRunPanel(props: DryRunPanelProps): JSX.Element {
-  const [form, setForm] = useState<DryRunFormDraft>(GROUP_MESSAGE_PRESET_FORM)
+  const { ast, rpcClient, referencedFields, preferredPlatforms, onSampleInputChange } = props
+
+  const derivedMeta = useMemo(() => collectFilterAstMetadata(ast), [ast])
+  const effectiveReferencedFields = referencedFields ?? derivedMeta.fields
+  const effectivePreferredPlatforms = preferredPlatforms ?? derivedMeta.platforms
+  const { draft, setDraft, evalInput, context } = useSimulatorDraftController({
+    rpcClient,
+    preferredPlatforms: effectivePreferredPlatforms,
+    referencedFields: effectiveReferencedFields,
+    onSampleInputChange,
+  })
+
   const { explainResult, sourceLabel, errorInfo, isRunning, runDryRun } = useDryRunEvaluator(
-    props.ast,
-    form,
+    ast,
+    evalInput,
     props.onExplainResult,
     props.requestServerExplain,
   )
@@ -614,41 +406,26 @@ export function DryRunPanel(props: DryRunPanelProps): JSX.Element {
   return (
     <aside aria-label="规则命中测试面板" className="space-y-3">
       <div className="flex items-center justify-between gap-2">
-        <div>
-          <h2 className="studio-title text-sm">规则命中测试</h2>
-          <p className="text-[11px] text-[var(--studio-ink-muted)]">
-            {isRunning ? '正在测试…' : '模拟消息属性以验证规则结果'}
-          </p>
-        </div>
-        <StudioButton
-          variant="secondary"
-          size="xs"
-          icon={Play}
-          disabled={!props.ast}
-          onClick={runDryRun}
-        >
+        <p className="text-[11px] text-[var(--studio-ink-muted)]">
+          {isRunning ? RUNNING_DRY_RUN_HINT : DEFAULT_DRY_RUN_HINT}
+        </p>
+        <StudioButton variant="secondary" size="xs" icon={Play} disabled={!ast} onClick={runDryRun}>
           运行测试
         </StudioButton>
       </div>
-      <div className="flex flex-wrap gap-1.5">
-        {DRY_RUN_PRESETS.map((preset) => (
-          <StudioButton
-            key={preset.id}
-            variant="ghost"
-            size="xs"
-            onClick={() => setForm(preset.form)}
-            className="border border-[var(--studio-hairline)]"
-          >
-            {preset.label}
-          </StudioButton>
-        ))}
-      </div>
-      <DryRunFieldGrid form={form} onChangeForm={setForm} />
+      <AdapterSimulatorFields
+        draft={draft}
+        onChangeDraft={setDraft}
+        profiles={context.platforms}
+        bots={context.bots}
+        recentChannels={context.recentChannels}
+        referencedFields={effectiveReferencedFields}
+      />
       <DryRunVerdictCard
         explainResult={explainResult}
         sourceLabel={sourceLabel}
         errorInfo={errorInfo}
-        hasValidAst={props.ast !== null}
+        hasValidAst={ast !== null}
       />
     </aside>
   )
