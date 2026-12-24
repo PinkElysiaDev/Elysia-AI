@@ -152,6 +152,7 @@ function PolicySubjectScopeFields(props: {
   return (
     <>
       <StudioSelect
+        size="sm"
         aria-label="策略主体类型"
         disabled={isEditing}
         value={form.subjectType}
@@ -167,6 +168,7 @@ function PolicySubjectScopeFields(props: {
       </StudioSelect>
       <StudioInput
         type="text"
+        size="sm"
         isMono
         aria-label="策略主体 ID"
         placeholder="对象标识（如 u_alice / moderator / *）"
@@ -175,6 +177,7 @@ function PolicySubjectScopeFields(props: {
         onChange={(event) => onPatch({ subjectId: event.target.value })}
       />
       <StudioSelect
+        size="sm"
         aria-label="策略作用域类型"
         disabled={isEditing}
         value={form.scopeType}
@@ -190,6 +193,7 @@ function PolicySubjectScopeFields(props: {
       </StudioSelect>
       <StudioInput
         type="text"
+        size="sm"
         isMono
         aria-label="策略作用域 ID"
         placeholder={resolveScopeIdPlaceholder(form.scopeType)}
@@ -211,6 +215,7 @@ function PolicyEffectFields(props: {
     <>
       <StudioInput
         type="text"
+        size="sm"
         isMono
         aria-label="能力标识"
         placeholder="能力标识（如 agent.tool.shell）"
@@ -219,6 +224,7 @@ function PolicyEffectFields(props: {
         onChange={(event) => onPatch({ capability: event.target.value })}
       />
       <StudioSelect
+        size="sm"
         aria-label="策略效果"
         value={form.effect}
         onChange={(event) => onPatch({ effect: event.target.value as ControlPlanePolicyEffect })}
@@ -227,6 +233,7 @@ function PolicyEffectFields(props: {
       </StudioSelect>
       <StudioInput
         type="number"
+        size="sm"
         isMono
         step={POLICY_PRIORITY_STEP}
         aria-label="策略优先级"
@@ -236,6 +243,7 @@ function PolicyEffectFields(props: {
       />
       <StudioInput
         type="text"
+        size="sm"
         aria-label="策略说明"
         placeholder="备注说明（可选）"
         value={form.reason}
@@ -453,7 +461,7 @@ function PoliciesFilterControls(props: {
         onChange={(event) => props.onCapabilityChange(event.target.value)}
         className="w-44"
       />
-      <StudioButton variant="secondary" size="xs" icon={RefreshCw} onClick={props.onRefresh}>
+      <StudioButton variant="secondary" size="sm" icon={RefreshCw} onClick={props.onRefresh}>
         刷新
       </StudioButton>
     </div>

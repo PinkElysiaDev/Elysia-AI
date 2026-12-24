@@ -6,11 +6,28 @@ import { joinClassNames } from './ui-helpers.ts'
 /** Semantic tone of a {@link StudioBadge}. */
 export type StudioBadgeTone = 'neutral' | 'ok' | 'warn' | 'danger' | 'accent' | 'gilt'
 
+/** Height scale of a {@link StudioBadge} (`xs` = 20px pill default, `sm` = 28px, `md` = 32px). */
+export type StudioBadgeSize = 'xs' | 'sm' | 'md'
+
+/** Corner geometry of a {@link StudioBadge} (`pill` = full capsule, `control` = toolbar radius). */
+export type StudioBadgeShape = 'pill' | 'control'
+
 const BADGE_STAR_SIZE_PX = 9
 const BADGE_DOT_SIZE_PX = 5
 
 const BADGE_BASE_CLASS =
-  'inline-flex items-center gap-1.5 h-5 px-2 rounded-full border text-[11px] font-medium leading-none whitespace-nowrap'
+  'inline-flex items-center gap-1.5 border font-medium leading-none whitespace-nowrap'
+
+const BADGE_SIZE_CLASS: Readonly<Record<StudioBadgeSize, string>> = {
+  xs: 'h-5 px-2 text-[11px]',
+  sm: 'h-7 px-2.5 text-xs',
+  md: 'h-8 px-3 text-xs',
+}
+
+const BADGE_SHAPE_CLASS: Readonly<Record<StudioBadgeShape, string>> = {
+  pill: 'rounded-full',
+  control: 'rounded-[var(--studio-radius-sm)]',
+}
 
 const BADGE_TONE_CLASS: Readonly<Record<StudioBadgeTone, string>> = {
   neutral:
@@ -36,12 +53,18 @@ const DIAMOND_TONE_BY_BADGE_TONE: Readonly<Record<StudioBadgeTone, LunarTone>> =
 /** Props accepted by {@link StudioBadge}. */
 export interface StudioBadgeProps {
   readonly tone?: StudioBadgeTone
+  /** Height scale (`xs` = 20px default, `sm` = 28px inline toolbar, `md` = 32px standard bar). */
+  readonly size?: StudioBadgeSize
+  /** Corner geometry (`pill` = capsule default, `control` = matches buttons/inputs). */
+  readonly shape?: StudioBadgeShape
   /** Renders a leading rotated diamond dot matching the badge tone. */
   readonly hasDot?: boolean
   /** Renders a leading four-point lunar star ornament (ideal for `gilt` / `accent` badges). */
   readonly hasStar?: boolean
   /** Gently breathes the leading diamond dot when live activity is underway. */
   readonly isBreathing?: boolean
+  readonly title?: string
+  readonly testId?: string
   readonly className?: string
   readonly children: ReactNode
 }
@@ -74,16 +97,28 @@ function renderBadgeOrnament(
 export function StudioBadge(props: StudioBadgeProps): JSX.Element {
   const {
     tone = 'neutral',
+    size = 'xs',
+    shape = 'pill',
     hasStar = false,
     hasDot = false,
     isBreathing = false,
+    title,
+    testId,
     className,
     children,
   } = props
   return (
     <span
       data-tone={tone}
-      className={joinClassNames(BADGE_BASE_CLASS, BADGE_TONE_CLASS[tone], className)}
+      data-testid={testId}
+      title={title}
+      className={joinClassNames(
+        BADGE_BASE_CLASS,
+        BADGE_SIZE_CLASS[size],
+        BADGE_SHAPE_CLASS[shape],
+        BADGE_TONE_CLASS[tone],
+        className,
+      )}
     >
       {renderBadgeOrnament(tone, hasStar, hasDot, isBreathing)}
       {children}

@@ -3,11 +3,18 @@ import type { JSX, Ref, SelectHTMLAttributes } from 'react'
 import { hasExplicitWrapperSizing, joinClassNames } from './ui-helpers.ts'
 
 /** Height/padding scale of a {@link StudioSelect}. */
-export type StudioSelectSize = 'sm' | 'md'
+export type StudioSelectSize = 'xs' | 'sm' | 'md'
 
 const SELECT_SIZE_CLASS: Readonly<Record<StudioSelectSize, string>> = {
-  sm: 'h-8 text-xs',
+  xs: 'h-7 pl-2.5 pr-7 text-xs',
+  sm: 'h-8 pl-2.5 pr-7 text-xs',
   md: 'h-9 text-[13px]',
+}
+
+const SELECT_CHEVRON_OFFSET_CLASS: Readonly<Record<StudioSelectSize, string>> = {
+  xs: 'right-2',
+  sm: 'right-2',
+  md: 'right-2.5',
 }
 
 /** Props accepted by {@link StudioSelect}. */
@@ -56,7 +63,10 @@ export function StudioSelect(props: StudioSelectProps): JSX.Element {
       </select>
       <ChevronDown
         aria-hidden
-        className="pointer-events-none absolute right-2.5 h-3.5 w-3.5 text-[var(--studio-ink-muted)]"
+        className={joinClassNames(
+          'pointer-events-none absolute h-3.5 w-3.5 text-[var(--studio-ink-muted)]',
+          SELECT_CHEVRON_OFFSET_CLASS[size],
+        )}
       />
     </div>
   )

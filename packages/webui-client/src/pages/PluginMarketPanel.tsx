@@ -35,6 +35,7 @@ import { type PluginInstallLogEntry, useStudioStore } from '../lib/store.ts'
 const MARKET_SEARCH_LIMIT = 30
 const SEARCH_DEBOUNCE_MS = 300
 const DETAIL_SLIDE_OVER_WIDTH_PX = 520
+const KEY_SUBMIT_SEARCH = 'Enter'
 const REGISTRY_PROBING_LABEL = '正在选择最快的镜像…'
 const UNKNOWN_ERROR_TEXT = '未知错误'
 const NETWORK_UNREACHABLE_TEXT = '网络不可达'
@@ -189,7 +190,7 @@ function MarketPackageDetailSlideOver(props: {
   readonly isReadOnly: boolean
   readonly isInstalling: boolean
   readonly onClose: () => void
-  readonly onInstall: (pkgSpec: string, shouldAutoEnable: boolean) => void
+  readonly onInstall: (packageSpec: string, shouldAutoEnable: boolean) => void
 }): JSX.Element {
   const packageName = props.packageName
   const detailQuery = useQuery({
@@ -428,12 +429,13 @@ function MarketSearchToolbar(props: {
       <div className="flex flex-wrap items-center gap-2">
         <StudioInput
           type="text"
+          size="sm"
           icon={Search}
           aria-label="搜索插件市场"
           value={props.searchInput}
           onChange={(event) => props.onSearchInputChange(event.target.value)}
           onKeyDown={(event) => {
-            if (event.key === 'Enter') props.onSubmitSearch()
+            if (event.key === KEY_SUBMIT_SEARCH) props.onSubmitSearch()
           }}
           placeholder="搜索官方或社区插件…"
           wrapperClassName="flex-1 min-w-[220px]"
@@ -452,6 +454,7 @@ function MarketSearchToolbar(props: {
           }
         />
         <StudioSelect
+          size="sm"
           aria-label="按市场分类筛选"
           value={props.categoryFilter}
           onChange={(event) =>
@@ -460,18 +463,18 @@ function MarketSearchToolbar(props: {
           wrapperClassName="w-auto min-w-[132px]"
         >
           <option value="">全部分类</option>
-          {PLUGIN_CATEGORIES.map((cat) => (
-            <option key={cat.id} value={cat.id}>
-              {cat.label}
+          {PLUGIN_CATEGORIES.map((category) => (
+            <option key={category.id} value={category.id}>
+              {category.label}
             </option>
           ))}
         </StudioSelect>
-        <StudioButton variant="primary" size="md" onClick={props.onSubmitSearch}>
+        <StudioButton variant="primary" size="sm" onClick={props.onSubmitSearch}>
           搜索市场
         </StudioButton>
         <StudioButton
           variant="secondary"
-          size="md"
+          size="sm"
           isIconOnly
           icon={RefreshCw}
           isLoading={props.isFetching}
@@ -492,12 +495,13 @@ function MarketSearchToolbar(props: {
           <div className="flex items-center gap-1.5">
             <StudioInput
               type="text"
+              size="xs"
               isMono
               aria-label="按包名直接安装"
               value={props.manualPackageSpec}
               onChange={(event) => props.onManualPackageSpecChange(event.target.value)}
               placeholder="按包名安装，如 elysia-ai-plugin-xxx"
-              className="w-56 !h-7"
+              className="w-56"
             />
             <StudioButton
               variant="secondary"
@@ -624,8 +628,8 @@ export function PluginMarketPanel(props: PluginMarketPanelProps): JSX.Element {
         isReadOnly={props.isReadOnly}
         isInstalling={installMutation.isPending}
         onClose={() => setInspectPackage(null)}
-        onInstall={(pkgSpec, shouldAutoEnable) =>
-          installMutation.mutate({ packageSpec: pkgSpec, shouldAutoEnable })
+        onInstall={(packageSpec, shouldAutoEnable) =>
+          installMutation.mutate({ packageSpec, shouldAutoEnable })
         }
       />
 

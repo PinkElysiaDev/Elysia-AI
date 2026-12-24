@@ -78,13 +78,13 @@ export function ConsoleToolbar(props: ConsoleToolbarProps): JSX.Element {
         </StudioSelect>
         <StudioInput
           type="text"
+          size="sm"
           icon={Search}
           aria-label="筛选日志关键字或 traceId"
           value={props.searchKeyword}
           onChange={(event) => props.onChangeKeyword(event.target.value)}
           placeholder="搜索日志内容、模块或 traceId…"
           wrapperClassName="flex-1 min-w-[180px] max-w-sm"
-          className="h-8 text-xs"
         />
         <div className="flex items-center gap-1.5 px-1 text-[11px] studio-mono text-[var(--studio-ink-muted)] shrink-0">
           <Terminal className="w-3.5 h-3.5 text-[var(--studio-selenite)]" />
@@ -111,12 +111,12 @@ export function ConsoleToolbar(props: ConsoleToolbarProps): JSX.Element {
           />
         </div>
         <div className="flex flex-wrap items-center gap-1.5">
-          <StudioButton variant="secondary" size="xs" icon={Copy} onClick={props.onCopyAll}>
+          <StudioButton variant="secondary" size="sm" icon={Copy} onClick={props.onCopyAll}>
             复制输出
           </StudioButton>
           <StudioButton
             variant="secondary"
-            size="xs"
+            size="sm"
             icon={RefreshCw}
             isLoading={props.isRefreshing}
             onClick={props.onRefresh}
@@ -126,14 +126,14 @@ export function ConsoleToolbar(props: ConsoleToolbarProps): JSX.Element {
           {isScreenCleared && (
             <StudioButton
               variant="secondary"
-              size="xs"
+              size="sm"
               icon={History}
               onClick={props.onRestoreHistory}
             >
               恢复历史
             </StudioButton>
           )}
-          <StudioButton variant="secondary" size="xs" icon={Trash2} onClick={props.onClearConsole}>
+          <StudioButton variant="secondary" size="sm" icon={Trash2} onClick={props.onClearConsole}>
             清屏
           </StudioButton>
         </div>

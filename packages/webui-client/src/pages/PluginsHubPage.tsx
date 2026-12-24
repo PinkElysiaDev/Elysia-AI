@@ -14,6 +14,7 @@ import {
   StudioTabStrip,
   useStudioToast,
 } from '../components/ui/index.ts'
+import { extractErrorMessage } from '../lib/display-labels.ts'
 import { pickTransition, TAB_PANE_VARIANTS, TRANSITION_FEATHER_SETTLE } from '../lib/motion.ts'
 import { PLUGIN_CATEGORIES, type PluginsHubTab } from '../lib/plugin-categories.ts'
 import { type ControlPlaneRpcClient, STUDIO_QUERY_KEYS } from '../lib/rpc-client.ts'
@@ -26,10 +27,6 @@ const DEFAULT_PLUGIN_OPEN_TAB = 'config'
 const UNKNOWN_ERROR_TEXT = '未知错误'
 const HUB_TABS_LAYOUT_ID = 'plugins-hub-tabs'
 const EMPTY_PLUGIN_ITEMS: readonly ControlPlaneInstalledPluginSummary[] = []
-
-function extractErrorMessage(error: unknown): string {
-  return error instanceof Error ? error.message : UNKNOWN_ERROR_TEXT
-}
 
 function renderTabCountBadge(count: number): JSX.Element | undefined {
   if (count <= 0) return undefined
@@ -62,6 +59,7 @@ function CatalogFilterBar(props: {
     <div className="flex flex-wrap items-center justify-between gap-2">
       <StudioInput
         type="text"
+        size="sm"
         icon={Search}
         aria-label="筛选已安装插件"
         value={props.keyword}
@@ -131,7 +129,7 @@ function PluginCatalogGrid(props: {
         role="alert"
         className="p-4 rounded-[var(--studio-radius-md)] border border-[var(--studio-danger-border)] bg-[var(--studio-danger-soft)] text-xs text-[var(--studio-danger)]"
       >
-        加载插件列表失败：{extractErrorMessage(props.error)}
+        加载插件列表失败：{extractErrorMessage(props.error, UNKNOWN_ERROR_TEXT)}
       </div>
     )
   }
@@ -205,7 +203,7 @@ export function PluginsHubPage(props: PluginsHubPageProps): JSX.Element {
     onError: (error: unknown) => {
       pushToast({
         tone: 'error',
-        message: extractErrorMessage(error),
+        message: extractErrorMessage(error, UNKNOWN_ERROR_TEXT),
       })
     },
   })

@@ -19,17 +19,25 @@ const TAB_BUTTON_BASE_CLASS =
 const TAB_UNDERLINE_CLASS =
   'absolute inset-x-2 bottom-0 h-[2px] rounded-full bg-[linear-gradient(90deg,var(--studio-gilt)_0%,var(--studio-crest-solid)_68%,var(--studio-accent)_100%)]'
 const SEGMENT_GROUP_BASE_CLASS =
-  'box-border m-0 min-w-0 items-center gap-0.5 p-0.5 rounded-[var(--studio-radius-sm)] bg-[var(--studio-surface-subtle)] border border-[var(--studio-hairline)] shadow-[inset_0_1px_2px_rgba(8,12,28,0.06)]'
+  'isolate box-border m-0 min-w-0 items-center gap-0.5 p-0.5 rounded-[var(--studio-radius-sm)] bg-[var(--studio-surface-subtle)] border border-[var(--studio-hairline)] shadow-[inset_0_1px_2px_rgba(8,12,28,0.06)]'
 const SEGMENT_OPTION_BASE_CLASS =
-  'studio-press relative inline-flex items-center justify-center gap-1.5 rounded-[var(--studio-radius-xs)] whitespace-nowrap cursor-pointer'
+  'relative inline-flex items-center justify-center gap-1.5 rounded-[var(--studio-radius-xs)] whitespace-nowrap cursor-pointer transition-colors duration-150'
 const SEGMENT_ACTIVE_KEY_CLASS =
-  'absolute inset-0 rounded-[var(--studio-radius-xs)] bg-[var(--studio-surface)] border border-[var(--studio-hairline)] shadow-[var(--studio-shadow-crystal)]'
+  'pointer-events-none absolute inset-0 z-0 rounded-[var(--studio-radius-xs)] bg-[var(--studio-surface)] border border-[var(--studio-hairline)] shadow-[var(--studio-shadow-crystal)]'
 
-const SEGMENT_CONTAINER_SIZE_CLASS = { sm: 'h-8', md: 'h-9' } as const
-const SEGMENT_ITEM_SIZE_CLASS = {
+/** Height and padding scale of a {@link StudioSegmentedControl}. */
+export type StudioSegmentedControlSize = 'xs' | 'sm' | 'md'
+
+const SEGMENT_CONTAINER_SIZE_CLASS: Readonly<Record<StudioSegmentedControlSize, string>> = {
+  xs: 'h-7',
+  sm: 'h-8',
+  md: 'h-9',
+}
+const SEGMENT_ITEM_SIZE_CLASS: Readonly<Record<StudioSegmentedControlSize, string>> = {
+  xs: 'h-full px-2.5 text-xs',
   sm: 'h-full px-2.5 text-xs',
   md: 'h-full px-3.5 text-[13px]',
-} as const
+}
 
 function useGlideTransition() {
   const isReducedMotion = useReducedMotion()
@@ -159,7 +167,7 @@ export interface StudioSegmentedControlProps<TValue extends string> {
   readonly onChange: (value: TValue) => void
   readonly layoutGroupId: string
   readonly ariaLabel: string
-  readonly size?: 'sm' | 'md'
+  readonly size?: StudioSegmentedControlSize
   readonly isFullWidth?: boolean
   readonly testId?: string
 }
@@ -217,7 +225,7 @@ export function StudioSegmentedControl<TValue extends string>(
                 className={SEGMENT_ACTIVE_KEY_CLASS}
               />
             )}
-            <span className="relative inline-flex items-center gap-1.5">
+            <span className="relative z-10 inline-flex items-center gap-1.5">
               {Icon !== undefined && <Icon className="w-3.5 h-3.5" />}
               {option.label}
             </span>

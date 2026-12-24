@@ -15,6 +15,8 @@ export { LunarDiamondDot, type LunarDiamondDotProps, type LunarTone } from './Lu
 export {
   StudioBadge,
   type StudioBadgeProps,
+  type StudioBadgeShape,
+  type StudioBadgeSize,
   type StudioBadgeTone,
 } from './StudioBadge.tsx'
 export {
@@ -38,6 +40,7 @@ export {
 export {
   StudioInput,
   type StudioInputProps,
+  type StudioInputSize,
   StudioTextarea,
   type StudioTextareaProps,
 } from './StudioInput.tsx'
@@ -90,6 +93,7 @@ export {
 export {
   StudioSegmentedControl,
   type StudioSegmentedControlProps,
+  type StudioSegmentedControlSize,
   type StudioSegmentOption,
   type StudioTabItem,
   StudioTabStrip,

@@ -224,7 +224,7 @@ function MemoryFilterToolbar(props: {
         <div className="flex items-center gap-2">
           <StudioButton
             variant="secondary"
-            size="xs"
+            size="sm"
             icon={RefreshCw}
             disabled={props.isFetching}
             onClick={props.onRefresh}
@@ -234,7 +234,7 @@ function MemoryFilterToolbar(props: {
           {!props.isReadOnly && (
             <StudioButton
               variant="primary"
-              size="xs"
+              size="sm"
               icon={Plus}
               data-testid="memory-create-button"
               onClick={props.onCreateNew}
