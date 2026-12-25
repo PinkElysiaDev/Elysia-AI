@@ -8,7 +8,7 @@ import type {
 } from '@elysia-ai/webui/contracts'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { AlertTriangle, ExternalLink, Play, Save } from 'lucide-react'
-import { type JSX, useCallback, useMemo, useRef, useState } from 'react'
+import { type JSX, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   executeWithNonConflictingRevRetry,
   isPluginEntryFilterUnchanged,
@@ -38,7 +38,11 @@ import {
   STUDIO_QUERY_KEYS,
 } from '../lib/rpc-client.ts'
 import { type UnsavedDraftChangeItem, useStudioStore } from '../lib/store.ts'
-import { scrollAndPulseElement, useUnsavedDraftRegistration } from '../lib/unsaved-draft-diff.ts'
+import {
+  scrollAndPulseElement,
+  useDraftDiscardReset,
+  useUnsavedDraftRegistration,
+} from '../lib/unsaved-draft-diff.ts'
 import { AdapterSimulatorFields, SimulatorSectionHeader } from './filter/AdapterSimulatorFields.tsx'
 import { FilterScopeVennDiagram } from './filter/FilterScopeVennDiagram.tsx'
 import { RuleExecutionSummary } from './filter/RuleExecutionSummary.tsx'
@@ -78,6 +82,18 @@ const SCOPE_SAVE_INVALIDATE_KEYS: readonly (readonly unknown[])[] = [
   STUDIO_QUERY_KEYS.pluginsCatalog,
   STUDIO_QUERY_KEYS.pluginDetailsAll,
 ]
+
+interface SyncedScopeBaseline {
+  readonly signature: string
+  readonly serverSignature: string
+}
+
+function buildSyncedScopeBaseline(
+  signature: string,
+  serverSignature: string = signature,
+): SyncedScopeBaseline {
+  return { signature, serverSignature }
+}
 
 /** Props accepted by {@link PluginScopeFilterPanel}. */
 export interface PluginScopeFilterPanelProps {
@@ -371,13 +387,9 @@ export function PluginScopeFilterPanel(props: PluginScopeFilterPanelProps): JSX.
   )
 
   const [editorTree, setEditorTree] = useState<FilterEditorGroupNode>(initialTree)
-  const [savedTreeSignature, setSavedTreeSignature] = useState<string | null>(null)
-  const [prevInitialSignature, setPrevInitialSignature] = useState(initialTreeSignature)
-  if (prevInitialSignature !== initialTreeSignature) {
-    setPrevInitialSignature(initialTreeSignature)
-    setSavedTreeSignature(null)
-  }
-  const effectiveBaselineSignature = savedTreeSignature ?? initialTreeSignature
+  const [syncedBaseline, setSyncedBaseline] = useState<SyncedScopeBaseline>(() =>
+    buildSyncedScopeBaseline(initialTreeSignature),
+  )
   const [scopeError, setScopeError] = useState<string | null>(null)
   const [isSimulatorOpen, setIsSimulatorOpen] = useState(false)
   const [activeSampleInput, setActiveSampleInput] = useState<FilterEvalInput | null>(null)
@@ -408,14 +420,30 @@ export function PluginScopeFilterPanel(props: PluginScopeFilterPanelProps): JSX.
   const scopeChanges = useMemo(
     () =>
       computeScopeDraftChanges({
-        baselineTreeSignature: effectiveBaselineSignature,
+        baselineTreeSignature: syncedBaseline.signature,
         currentTreeSignature,
         onLocatePolicy: locatePolicySection,
       }),
-    [effectiveBaselineSignature, currentTreeSignature, locatePolicySection],
+    [currentTreeSignature, locatePolicySection, syncedBaseline.signature],
   )
   const isDirty = scopeChanges.length > 0
   const scopeDraftSourceId = `${SCOPE_DRAFT_SOURCE_PREFIX}${entry.id}`
+
+  const syncEditorToServerTree = useCallback((): void => {
+    setEditorTree(initialTree)
+    setSyncedBaseline(buildSyncedScopeBaseline(initialTreeSignature))
+  }, [initialTree, initialTreeSignature])
+
+  useDraftDiscardReset(() => {
+    syncEditorToServerTree()
+    setScopeError(null)
+  })
+
+  // Preserve local scope edits across remote config.patch updates; sync cleanly when untouched.
+  useEffect(() => {
+    if (isDirty || syncedBaseline.serverSignature === initialTreeSignature) return
+    syncEditorToServerTree()
+  }, [initialTreeSignature, isDirty, syncEditorToServerTree, syncedBaseline.serverSignature])
 
   useUnsavedDraftRegistration({
     sourceId: scopeDraftSourceId,
@@ -426,10 +454,10 @@ export function PluginScopeFilterPanel(props: PluginScopeFilterPanelProps): JSX.
 
   const handleScopeCommitted = useCallback(
     (committedSignature: string): void => {
-      setSavedTreeSignature(committedSignature)
+      setSyncedBaseline(buildSyncedScopeBaseline(committedSignature, initialTreeSignature))
       useStudioStore.getState().removeUnsavedDraft(scopeDraftSourceId)
     },
-    [scopeDraftSourceId],
+    [initialTreeSignature, scopeDraftSourceId],
   )
 
   const legacyDbRuleCount = useLegacyChannelRulesCountQuery(entry.id, rpcClient)

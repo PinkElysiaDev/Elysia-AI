@@ -48,6 +48,7 @@ const WORKBENCH_LAYOUT_GROUP_PREFIX = 'plugin-workbench-'
 const WORKBENCH_TABS_ARIA_LABEL = '插件工作台标签页'
 const SANDBOXED_APP_BODY_CLASS = 'flex-1 w-full p-4 sm:p-6'
 const STANDARD_BODY_CLASS = `flex-1 ${STUDIO_PAGE_MAX_WIDTH_CLASS} py-6`
+const EMPTY_PLUGIN_ENTRIES: readonly ControlPlanePluginEntryView[] = []
 
 /** Props accepted by {@link PluginWorkbenchPage}. */
 export interface PluginWorkbenchPageProps {
@@ -153,7 +154,7 @@ export function PluginWorkbenchPage(props: PluginWorkbenchPageProps): JSX.Elemen
       rpcClient.call('plugins/getDetail', { pluginOrEntryId: props.pluginOrEntryId }, signal),
   })
   const detail = isValidPluginDetailPayload(detailQuery.data) ? detailQuery.data : undefined
-  const entries = detail?.entries ?? []
+  const entries = detail?.entries ?? EMPTY_PLUGIN_ENTRIES
 
   const [localEntryId, setLocalEntryId] = useState<string | null>(null)
   const [localTabId, setLocalTabId] = useState<string | null>(null)
@@ -184,6 +185,19 @@ export function PluginWorkbenchPage(props: PluginWorkbenchPageProps): JSX.Elemen
     [detail?.selectedEntryId, entries, isEntryControlled, localEntryId, props.activeEntryId],
   )
 
+  const workspaceApps = useMemo(
+    () => (detail ? resolvePluginWorkspaceApps(detail, props.mcpApps, props.slots) : []),
+    [detail, props.mcpApps, props.slots],
+  )
+  const tabModel = useMemo(
+    () =>
+      detail
+        ? buildWorkbenchTabs(detail, activeEntry, workspaceApps)
+        : { tabs: [], defaultTabId: resolveDefaultTabId(props.pluginOrEntryId) },
+    [activeEntry, detail, props.pluginOrEntryId, workspaceApps],
+  )
+  const hasConfigTab = detail !== undefined && tabModel.tabs.some((tab) => tab.id === TAB_CONFIG)
+
   const activeTabIdRef = useRef(TAB_CONFIG)
   const selectTab = useCallback(
     (tabId: string, options?: DraftGuardBypassOptions) => {
@@ -196,15 +210,16 @@ export function PluginWorkbenchPage(props: PluginWorkbenchPageProps): JSX.Elemen
     [props.onSelectTab],
   )
   const ensureConfigTab = useCallback(() => {
-    if (activeTabIdRef.current === TAB_CONFIG) return
+    if (!hasConfigTab || activeTabIdRef.current === TAB_CONFIG) return
     selectTab(TAB_CONFIG, { shouldBypassDraftGuard: true })
-  }, [selectTab])
+  }, [hasConfigTab, selectTab])
 
   const draft = useWorkbenchDraftConfig({
     pluginOrEntryId: props.pluginOrEntryId,
     detail,
     entries,
     activeEntry,
+    isEnabled: hasConfigTab,
     notify,
     onClearPreview: clearPreview,
     onEnsureConfigTab: ensureConfigTab,
@@ -219,18 +234,6 @@ export function PluginWorkbenchPage(props: PluginWorkbenchPageProps): JSX.Elemen
     setShouldAutoOpenLlmSourceForm(false)
     draft.resetForPluginChange()
   }
-
-  const workspaceApps = useMemo(
-    () => (detail ? resolvePluginWorkspaceApps(detail, props.mcpApps, props.slots) : []),
-    [detail, props.mcpApps, props.slots],
-  )
-  const tabModel = useMemo(
-    () =>
-      detail
-        ? buildWorkbenchTabs(detail, activeEntry, workspaceApps)
-        : { tabs: [], defaultTabId: resolveDefaultTabId(props.pluginOrEntryId) },
-    [activeEntry, detail, props.pluginOrEntryId, workspaceApps],
-  )
 
   const isTabControlled = props.onSelectTab !== undefined
   const requestedTab = isTabControlled

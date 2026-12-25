@@ -45,7 +45,11 @@ import {
 } from '../lib/rpc-client.ts'
 import { resolveScopeIdPlaceholder, validateScopeIdInput } from '../lib/scope-id.ts'
 import type { UnsavedDraftChangeItem } from '../lib/store.ts'
-import { scrollAndPulseElement, useUnsavedDraftRegistration } from '../lib/unsaved-draft-diff.ts'
+import {
+  scrollAndPulseElement,
+  useDraftDiscardReset,
+  useUnsavedDraftRegistration,
+} from '../lib/unsaved-draft-diff.ts'
 
 const CHANNEL_RULES_QUERY_KEY = ['webui', 'filters', 'channelRules'] as const
 const GLOBAL_SCOPE_ID = '*'
@@ -500,13 +504,13 @@ function RuleInlineAlerts(props: {
   )
 }
 
-function useChannelRulePersistence(
-  rpcClient: ControlPlaneRpcClient,
-  selectedRuleId: string | null,
-  onSelectRuleId: (id: string | null) => void,
-  onSavedSuccess: (message: string) => void,
-  onMutationError: (message: string) => void,
-) {
+function useChannelRulePersistence(params: {
+  readonly rpcClient: ControlPlaneRpcClient
+  readonly onRuleSaved: (savedRule: ControlPlaneChannelRule, message: string) => void
+  readonly onRuleDeleted: (deletedRule: ControlPlaneChannelRule, message: string) => void
+  readonly onMutationError: (message: string) => void
+}) {
+  const { rpcClient, onRuleSaved, onRuleDeleted, onMutationError } = params
   const queryClient = useQueryClient()
   const toast = useStudioToast()
 
@@ -526,9 +530,8 @@ function useChannelRulePersistence(
     mutationFn: (payload: SaveChannelRulePayload) =>
       rpcClient.call('filters/saveChannelRule', payload),
     onSuccess: (result) => {
-      onSelectRuleId(result.rule.id)
       const message = `已保存规则：${result.rule.pluginId} (${result.rule.scopeId})`
-      onSavedSuccess(message)
+      onRuleSaved(result.rule, message)
       toast({ tone: 'success', message })
       void queryClient.invalidateQueries({ queryKey: CHANNEL_RULES_QUERY_KEY })
     },
@@ -545,11 +548,10 @@ function useChannelRulePersistence(
         pluginId: rule.pluginId,
       }),
     onSuccess: (result, deletedRule) => {
-      if (selectedRuleId === deletedRule.id) onSelectRuleId(null)
       const message = result.isDeleted
         ? `已删除规则：${result.pluginId}`
         : `规则已被移除：${result.pluginId}`
-      onSavedSuccess(message)
+      onRuleDeleted(deletedRule, message)
       toast({ tone: 'success', message })
       void queryClient.invalidateQueries({ queryKey: CHANNEL_RULES_QUERY_KEY })
     },
@@ -717,21 +719,50 @@ function useFiltersPageController(rpcClient: ControlPlaneRpcClient) {
     currentTreeSignature,
   })
 
-  const { rulesQuery, catalogQuery, saveMutation, deleteMutation } = useChannelRulePersistence(
+  const resetEditorDraft = (
+    nextRuleId: string | null,
+    nextMeta: ChannelRuleDraftMeta,
+    nextAst: FilterNode | null,
+    nextSavedMessage: string | null = null,
+  ): void => {
+    const nextTree = hydrateRootEditorTree(nextAst)
+    setSelectedRuleId(nextRuleId)
+    setRuleMeta(nextMeta)
+    setBaselineMeta(nextMeta)
+    setEditorTree(nextTree)
+    setBaselineTreeSignature(serializeEditorCanonicalSignature(nextTree))
+    setErrorMessage(null)
+    setSavedMessage(nextSavedMessage)
+  }
+
+  const { rulesQuery, catalogQuery, saveMutation, deleteMutation } = useChannelRulePersistence({
     rpcClient,
-    selectedRuleId,
-    setSelectedRuleId,
-    (message) => {
-      setBaselineMeta(ruleMeta)
-      setBaselineTreeSignature(currentTreeSignature)
+    onRuleSaved: (savedRule, message) => {
+      resetEditorDraft(savedRule.id, toRuleDraftMeta(savedRule), savedRule.filter, message)
+    },
+    onRuleDeleted: (deletedRule, message) => {
+      if (selectedRuleId === deletedRule.id) {
+        resetEditorDraft(null, INITIAL_RULE_META, null, message)
+        return
+      }
       setErrorMessage(null)
       setSavedMessage(message)
     },
-    (message) => {
+    onMutationError: (message) => {
       setSavedMessage(null)
       setErrorMessage(message)
     },
-  )
+  })
+
+  const selectedRule = rulesQuery.data?.items.find((rule) => rule.id === selectedRuleId) ?? null
+  useDraftDiscardReset(() => {
+    const restoredTree = hydrateRootEditorTree(selectedRule?.filter ?? null)
+    setRuleMeta(baselineMeta)
+    setEditorTree(restoredTree)
+    setBaselineTreeSignature(serializeEditorCanonicalSignature(restoredTree))
+    setErrorMessage(null)
+  })
+
   const requestServerExplain = useServerExplainCallback(rpcClient)
   const currentValidAst = useMemo(() => serializeRootEditorTreeToAst(editorTree).ast, [editorTree])
   const referencedFields = useMemo(() => collectReferencedFilterFields(editorTree), [editorTree])
@@ -744,21 +775,6 @@ function useFiltersPageController(rpcClient: ControlPlaneRpcClient) {
     () => buildConfiguredPluginOptions(catalogItems, ruleMeta.pluginId),
     [catalogItems, ruleMeta.pluginId],
   )
-
-  const resetEditorDraft = (
-    nextRuleId: string | null,
-    nextMeta: ChannelRuleDraftMeta,
-    nextAst: FilterNode | null,
-  ): void => {
-    const nextTree = hydrateRootEditorTree(nextAst)
-    setSelectedRuleId(nextRuleId)
-    setRuleMeta(nextMeta)
-    setBaselineMeta(nextMeta)
-    setEditorTree(nextTree)
-    setBaselineTreeSignature(serializeEditorCanonicalSignature(nextTree))
-    setErrorMessage(null)
-    setSavedMessage(null)
-  }
 
   const applySelectRule = (rule: ControlPlaneChannelRule): void =>
     resetEditorDraft(rule.id, toRuleDraftMeta(rule), rule.filter)
