@@ -48,7 +48,6 @@ import {
   HotReloadLevel,
   type JsoncPatchOp,
   type MaskedConfigSnapshot,
-  type RedactedPatchItem,
   StaleWriteError,
 } from './types.ts'
 import { findSystemPluginBridgeSpec, SystemPluginPackage } from './v2-bridge.ts'
@@ -68,7 +67,9 @@ const CONFIG_LOGGER_SCOPE = 'config'
 const CONFIG_RECONCILED_EVENT = 'config/reconciled' as const
 const INITIAL_REVISION = 1
 const SYNTHETIC_ISSUE_POSITION = 1
+const ENTRIES_ROOT_KEY = 'entries' as const
 const ENTRY_CONFIG_PROPERTY = 'config'
+const ROOT_CONFLICT_POINTER = ''
 const FILE_ENCODING = 'utf8'
 const DEFAULT_DISK_RELOAD_ACTOR = 'disk:watcher'
 const SECRET_UPDATE_ACTOR = 'config:secret'
@@ -135,7 +136,7 @@ interface EntrySecretRegistration {
 }
 
 interface EvaluatedConfigText {
-  readonly ok: true
+  readonly isOk: true
   readonly rawConfig: ElysiaRootConfig
   readonly resolvedConfig: ElysiaRootConfig
   readonly resolvedSecretValues: readonly string[]
@@ -143,7 +144,7 @@ interface EvaluatedConfigText {
 }
 
 interface FailedConfigText {
-  readonly ok: false
+  readonly isOk: false
   readonly issues: readonly ConfigValidationIssue[]
 }
 
@@ -281,7 +282,11 @@ function assertPlainConfigObject(config: unknown, pointer: string): void {
 }
 
 function buildEntryConfigPointer(entryIndex: number): string {
-  return toJsonPointer(['entries', entryIndex, ENTRY_CONFIG_PROPERTY])
+  return toJsonPointer([ENTRIES_ROOT_KEY, entryIndex, ENTRY_CONFIG_PROPERTY])
+}
+
+function hasPointerAtOrUnder(changedPointers: readonly string[], prefix: string): boolean {
+  return changedPointers.some((pointer) => pointer === prefix || pointer.startsWith(`${prefix}/`))
 }
 
 function hasDatabaseChange(changedPointers: readonly string[]): boolean {
@@ -289,10 +294,61 @@ function hasDatabaseChange(changedPointers: readonly string[]): boolean {
 }
 
 function hasEntriesChange(changedPointers: readonly string[]): boolean {
-  return changedPointers.some(
-    (pointer) =>
-      pointer === ENTRIES_POINTER_PREFIX || pointer.startsWith(`${ENTRIES_POINTER_PREFIX}/`),
-  )
+  return hasPointerAtOrUnder(changedPointers, ENTRIES_POINTER_PREFIX)
+}
+
+function createEntryNotFoundError(entryId: string, label: string = 'Plugin entry'): ElysiaError {
+  return new ElysiaError({
+    code: ConfigErrorCode.VALIDATION_FAILED,
+    domain: ErrorDomain.CONFIG,
+    message: `${label} "${entryId}" not found`,
+    httpStatus: HTTP_STATUS_NOT_FOUND,
+  })
+}
+
+function createEntryAlreadyExistsError(entryId: string): ElysiaError {
+  return new ElysiaError({
+    code: ConfigErrorCode.CONFLICT,
+    domain: ErrorDomain.CONFIG,
+    message: `Entry id "${entryId}" already exists`,
+    httpStatus: HTTP_STATUS_CONFLICT,
+  })
+}
+
+function createProtectedEntryError(plugin: string, action: 'disabled' | 'deleted'): ElysiaError {
+  return new ElysiaError({
+    code: ConfigErrorCode.VALIDATION_FAILED,
+    domain: ErrorDomain.CONFIG,
+    message: `Protected core system plugin "${plugin}" cannot be ${action}`,
+    httpStatus: HTTP_STATUS_FORBIDDEN,
+  })
+}
+
+function buildEntryPatchEdits(
+  entryIndex: number,
+  patch: ConfigUpdateEntryRequest['patch'],
+): JsoncPatchOp[] {
+  const edits: JsoncPatchOp[] = []
+  if (patch.enabled !== undefined) {
+    edits.push({ path: [ENTRIES_ROOT_KEY, entryIndex, 'enabled'], value: patch.enabled })
+  }
+  if (patch.required !== undefined) {
+    edits.push({ path: [ENTRIES_ROOT_KEY, entryIndex, 'required'], value: patch.required })
+  }
+  const nullableFields = ['group', 'when', 'filter'] as const
+  for (const field of nullableFields) {
+    const fieldValue = patch[field]
+    if (fieldValue !== undefined) {
+      edits.push({
+        path: [ENTRIES_ROOT_KEY, entryIndex, field],
+        value: fieldValue === null ? undefined : fieldValue,
+      })
+    }
+  }
+  if (patch.config !== undefined) {
+    edits.push({ path: [ENTRIES_ROOT_KEY, entryIndex, ENTRY_CONFIG_PROPERTY], value: patch.config })
+  }
+  return edits
 }
 
 /**
@@ -346,7 +402,7 @@ export class ConfigServiceImpl extends Service implements ConfigService {
     await this.secretStore.load()
     const rawJsonc = await readFile(this.options.configPath, FILE_ENCODING)
     const evaluated = this.evaluateJsoncText(rawJsonc, true)
-    if (!evaluated.ok) {
+    if (!evaluated.isOk) {
       throw createValidationRejectionError(evaluated.issues)
     }
 
@@ -403,7 +459,7 @@ export class ConfigServiceImpl extends Service implements ConfigService {
   /** Validate raw JSONC text against syntax, Zod schema, and secret rules without side effects. */
   validate(rawText: string): ConfigValidationResult {
     const evaluated = this.evaluateJsoncText(rawText, false)
-    return evaluated.ok ? { ok: true, issues: [] } : { ok: false, issues: evaluated.issues }
+    return evaluated.isOk ? { ok: true, issues: [] } : { ok: false, issues: evaluated.issues }
   }
 
   /** Execute the 6-step optimistic-locked, comment-preserving configuration patch protocol. */
@@ -432,12 +488,7 @@ export class ConfigServiceImpl extends Service implements ConfigService {
     return this.writeMutex.runExclusive(async () => {
       const active = this.requireState()
       if (active.rawConfig.entries.some((entry) => entry.id === request.entry.id)) {
-        throw new ElysiaError({
-          code: ConfigErrorCode.CONFLICT,
-          domain: ErrorDomain.CONFIG,
-          message: `Entry id "${request.entry.id}" already exists`,
-          httpStatus: HTTP_STATUS_CONFLICT,
-        })
+        throw createEntryAlreadyExistsError(request.entry.id)
       }
       const pointerPrefix = buildEntryConfigPointer(active.rawConfig.entries.length)
       const normalizedConfig = request.entry.config ?? {}
@@ -465,7 +516,7 @@ export class ConfigServiceImpl extends Service implements ConfigService {
         expectedRev: request.expectedRev,
         actor: request.actor,
         summary: request.summary ?? `Add plugin entry "${normalizedEntry.id}"`,
-        edits: [{ path: ['entries'], value: nextEntries }],
+        edits: [{ path: [ENTRIES_ROOT_KEY], value: nextEntries }],
         dryRun: request.dryRun,
         allowThreeWayMerge: false,
       })
@@ -486,62 +537,28 @@ export class ConfigServiceImpl extends Service implements ConfigService {
       const entryIndex = active.rawConfig.entries.findIndex((item) => item.id === request.entryId)
       const existing = active.rawConfig.entries[entryIndex]
       if (entryIndex < 0 || existing === undefined) {
-        throw new ElysiaError({
-          code: ConfigErrorCode.VALIDATION_FAILED,
-          domain: ErrorDomain.CONFIG,
-          message: `Plugin entry "${request.entryId}" not found`,
-          httpStatus: HTTP_STATUS_NOT_FOUND,
-        })
+        throw createEntryNotFoundError(request.entryId)
       }
       if (request.patch.enabled === false && (await this.isEntryProtectedInternal(existing))) {
-        throw new ElysiaError({
-          code: ConfigErrorCode.VALIDATION_FAILED,
-          domain: ErrorDomain.CONFIG,
-          message: `Protected core system plugin "${existing.plugin}" cannot be disabled`,
-          httpStatus: HTTP_STATUS_FORBIDDEN,
-        })
+        throw createProtectedEntryError(existing.plugin, 'disabled')
       }
       const pointerPrefix = buildEntryConfigPointer(entryIndex)
       if (request.patch.config !== undefined) {
         assertPlainConfigObject(request.patch.config, pointerPrefix)
       }
       const isEffectivelyEnabled = request.patch.enabled ?? existing.enabled
-      const effectiveConfig = request.patch.config ?? existing.config
       const shouldValidate =
         isEffectivelyEnabled &&
         (request.patch.config !== undefined || request.patch.enabled === true)
       if (shouldValidate) {
-        await this.preValidatePluginEntryConfig(existing.plugin, effectiveConfig, pointerPrefix)
+        await this.preValidatePluginEntryConfig(
+          existing.plugin,
+          request.patch.config ?? existing.config,
+          pointerPrefix,
+        )
       }
 
-      const edits: JsoncPatchOp[] = []
-      if (request.patch.enabled !== undefined) {
-        edits.push({ path: ['entries', entryIndex, 'enabled'], value: request.patch.enabled })
-      }
-      if (request.patch.required !== undefined) {
-        edits.push({ path: ['entries', entryIndex, 'required'], value: request.patch.required })
-      }
-      if (request.patch.group !== undefined) {
-        edits.push({
-          path: ['entries', entryIndex, 'group'],
-          value: request.patch.group === null ? undefined : request.patch.group,
-        })
-      }
-      if (request.patch.when !== undefined) {
-        edits.push({
-          path: ['entries', entryIndex, 'when'],
-          value: request.patch.when === null ? undefined : request.patch.when,
-        })
-      }
-      if (request.patch.filter !== undefined) {
-        edits.push({
-          path: ['entries', entryIndex, 'filter'],
-          value: request.patch.filter === null ? undefined : request.patch.filter,
-        })
-      }
-      if (request.patch.config !== undefined) {
-        edits.push({ path: ['entries', entryIndex, 'config'], value: request.patch.config })
-      }
+      const edits = buildEntryPatchEdits(entryIndex, request.patch)
       if (edits.length === 0) {
         return this.buildPatchResult(active.rev, active.snapshotHash, {
           level: HotReloadLevel.L0_HOT_READ,
@@ -571,27 +588,17 @@ export class ConfigServiceImpl extends Service implements ConfigService {
       const active = this.requireState()
       const existing = active.rawConfig.entries.find((item) => item.id === request.entryId)
       if (existing === undefined) {
-        throw new ElysiaError({
-          code: ConfigErrorCode.VALIDATION_FAILED,
-          domain: ErrorDomain.CONFIG,
-          message: `Plugin entry "${request.entryId}" not found`,
-          httpStatus: HTTP_STATUS_NOT_FOUND,
-        })
+        throw createEntryNotFoundError(request.entryId)
       }
       if (await this.isEntryProtectedInternal(existing)) {
-        throw new ElysiaError({
-          code: ConfigErrorCode.VALIDATION_FAILED,
-          domain: ErrorDomain.CONFIG,
-          message: `Protected core system plugin "${existing.plugin}" cannot be deleted`,
-          httpStatus: HTTP_STATUS_FORBIDDEN,
-        })
+        throw createProtectedEntryError(existing.plugin, 'deleted')
       }
       const nextEntries = active.rawConfig.entries.filter((item) => item.id !== request.entryId)
       const result = await this.executePatch({
         expectedRev: request.expectedRev,
         actor: request.actor,
         summary: request.summary ?? `Delete plugin entry "${request.entryId}"`,
-        edits: [{ path: ['entries'], value: nextEntries }],
+        edits: [{ path: [ENTRIES_ROOT_KEY], value: nextEntries }],
         allowThreeWayMerge: false,
       })
       this.logConfigMutation(`已删除插件实例「${request.entryId}」`, result.rev)
@@ -608,20 +615,10 @@ export class ConfigServiceImpl extends Service implements ConfigService {
       )
       const source = active.rawConfig.entries[sourceIndex]
       if (sourceIndex < 0 || source === undefined) {
-        throw new ElysiaError({
-          code: ConfigErrorCode.VALIDATION_FAILED,
-          domain: ErrorDomain.CONFIG,
-          message: `Source plugin entry "${request.sourceEntryId}" not found`,
-          httpStatus: HTTP_STATUS_NOT_FOUND,
-        })
+        throw createEntryNotFoundError(request.sourceEntryId, 'Source plugin entry')
       }
       if (active.rawConfig.entries.some((item) => item.id === request.newEntryId)) {
-        throw new ElysiaError({
-          code: ConfigErrorCode.CONFLICT,
-          domain: ErrorDomain.CONFIG,
-          message: `Entry id "${request.newEntryId}" already exists`,
-          httpStatus: HTTP_STATUS_CONFLICT,
-        })
+        throw createEntryAlreadyExistsError(request.newEntryId)
       }
       const cloned = {
         ...structuredClone(source),
@@ -636,7 +633,7 @@ export class ConfigServiceImpl extends Service implements ConfigService {
         summary:
           request.summary ??
           `Clone plugin entry "${request.sourceEntryId}" -> "${request.newEntryId}"`,
-        edits: [{ path: ['entries'], value: nextEntries }],
+        edits: [{ path: [ENTRIES_ROOT_KEY], value: nextEntries }],
         allowThreeWayMerge: false,
       })
       this.logConfigMutation(
@@ -674,7 +671,7 @@ export class ConfigServiceImpl extends Service implements ConfigService {
         expectedRev: request.expectedRev,
         actor: request.actor,
         summary: request.summary ?? 'Reorder plugin entries',
-        edits: [{ path: ['entries'], value: reordered }],
+        edits: [{ path: [ENTRIES_ROOT_KEY], value: reordered }],
         allowThreeWayMerge: false,
       })
       this.logConfigMutation('已调整插件实例顺序', result.rev)
@@ -687,12 +684,16 @@ export class ConfigServiceImpl extends Service implements ConfigService {
     this.ctx.logger(CONFIG_LOGGER_SCOPE).info(`${message} (rev #${String(rev)})`)
   }
 
+  private getLoaderService(): Partial<LoaderService> | undefined {
+    return this.ctx.get(LOADER_SERVICE_KEY, true) as Partial<LoaderService> | undefined
+  }
+
   private async preValidatePluginEntryConfig(
     pluginSpecifier: string,
     config: Readonly<Record<string, unknown>>,
     pointerPrefix: string,
   ): Promise<void> {
-    const loader = this.ctx.get(LOADER_SERVICE_KEY, true) as Partial<LoaderService> | undefined
+    const loader = this.getLoaderService()
     if (typeof loader?.validateEntryConfig !== 'function') return
     const issues = await loader.validateEntryConfig(pluginSpecifier, config, pointerPrefix)
     if (issues.length > 0) {
@@ -704,14 +705,14 @@ export class ConfigServiceImpl extends Service implements ConfigService {
     entry: Readonly<{ readonly id: string; readonly plugin: string }>,
   ): Promise<boolean> {
     if (isProtectedPluginPackage(entry.plugin)) return true
-    const loader = this.ctx.get(LOADER_SERVICE_KEY, true) as Partial<LoaderService> | undefined
+    const loader = this.getLoaderService()
     return typeof loader?.isEntryProtected === 'function'
       ? loader.isEntryProtected(entry.id)
       : false
   }
 
   private resolveEntryConfigSchema(entryId: string) {
-    const loader = this.ctx.get(LOADER_SERVICE_KEY, true) as Partial<LoaderService> | undefined
+    const loader = this.getLoaderService()
     return typeof loader?.getEntryConfigSchema === 'function'
       ? loader.getEntryConfigSchema(entryId)
       : undefined
@@ -820,7 +821,7 @@ export class ConfigServiceImpl extends Service implements ConfigService {
   ): EvaluatedConfigText | FailedConfigText {
     const parsed = validateConfigDocument(rawText, { filePath: this.options.configPath })
     if (!parsed.ok) {
-      return { ok: false, issues: parsed.issues }
+      return { isOk: false, issues: parsed.issues }
     }
 
     const isStrict = isStrictSecretModeEnabled(
@@ -842,10 +843,10 @@ export class ConfigServiceImpl extends Service implements ConfigService {
     })
 
     if (secretOutcome.issues.length > 0) {
-      return { ok: false, issues: secretOutcome.issues }
+      return { isOk: false, issues: secretOutcome.issues }
     }
     return {
-      ok: true,
+      isOk: true,
       rawConfig: parsed.config,
       resolvedConfig: secretOutcome.resolvedConfig,
       resolvedSecretValues: secretOutcome.resolvedSecretValues,
@@ -926,7 +927,9 @@ export class ConfigServiceImpl extends Service implements ConfigService {
       const systemSchema = resolveSystemPluginConfigSchema(entry.plugin)
       if (systemSchema === undefined) continue
       for (const secretSegments of collectSchemaSecretPaths(systemSchema)) {
-        dynamicPointers.add(toJsonPointer(['entries', index, 'config', ...secretSegments]))
+        dynamicPointers.add(
+          toJsonPointer([ENTRIES_ROOT_KEY, index, ENTRY_CONFIG_PROPERTY, ...secretSegments]),
+        )
       }
     }
     for (const registration of this.entrySecretRegistrations) {
@@ -1018,6 +1021,56 @@ export class ConfigServiceImpl extends Service implements ConfigService {
     }
   }
 
+  private computeStateDiff(
+    previousState: ActiveConfigState,
+    evaluated: EvaluatedConfigText,
+    shouldResolveEntrySchema: boolean = true,
+  ): ConfigDiffResult {
+    return computeConfigDiff(previousState.resolvedConfig, evaluated.resolvedConfig, {
+      extraSecretPointers: this.buildCombinedExtraSecretPointers(
+        previousState.rawConfig,
+        evaluated.rawConfig,
+      ),
+      ...(shouldResolveEntrySchema
+        ? { resolveEntrySchema: (entry) => this.resolveEntryConfigSchema(entry.id) }
+        : {}),
+    })
+  }
+
+  private async applyEvaluatedTextMutation(
+    previousState: ActiveConfigState,
+    nextText: string,
+    metadata: {
+      readonly actor: string
+      readonly summary: string
+      readonly isDryRun?: boolean
+    },
+  ): Promise<ConfigPatchResult> {
+    const evaluated = this.evaluateJsoncText(nextText, true)
+    if (!evaluated.isOk) {
+      this.emitRejectedEvent(previousState, metadata.actor, metadata.summary, evaluated.issues)
+      throw createValidationRejectionError(evaluated.issues)
+    }
+
+    const diff = this.computeStateDiff(previousState, evaluated)
+    const nextRev = previousState.rev + 1
+    const nextHash = computeContentHash(nextText)
+    if (metadata.isDryRun) {
+      return this.buildPatchResult(nextRev, nextHash, diff)
+    }
+
+    await this.persistPatchedConfig(nextText, nextHash, previousState.snapshotHash)
+    const committed = this.commitState(nextRev, nextText, evaluated)
+    const event = await this.reconcileCommittedDiff(
+      previousState.resolvedConfig,
+      committed,
+      diff,
+      metadata.actor,
+      metadata.summary,
+    )
+    return this.buildPatchResult(event.rev, event.snapshotHash, diff, event.timestamp)
+  }
+
   private async executePatch(request: ConfigPatchRequest): Promise<ConfigPatchResult> {
     const previousState = this.requireState()
     const diskText = await readFile(this.options.configPath, FILE_ENCODING)
@@ -1031,35 +1084,11 @@ export class ConfigServiceImpl extends Service implements ConfigService {
       shouldAllowThreeWayMerge: request.allowThreeWayMerge,
     })
 
-    const evaluated = this.evaluateJsoncText(merged.nextText, true)
-    if (!evaluated.ok) {
-      this.emitRejectedEvent(previousState, request.actor, request.summary, evaluated.issues)
-      throw createValidationRejectionError(evaluated.issues)
-    }
-
-    const diff = computeConfigDiff(previousState.resolvedConfig, evaluated.resolvedConfig, {
-      extraSecretPointers: this.buildCombinedExtraSecretPointers(
-        previousState.rawConfig,
-        evaluated.rawConfig,
-      ),
-      resolveEntrySchema: (entry) => this.resolveEntryConfigSchema(entry.id),
+    return this.applyEvaluatedTextMutation(previousState, merged.nextText, {
+      actor: request.actor,
+      summary: request.summary,
+      isDryRun: request.dryRun,
     })
-    const nextRev = previousState.rev + 1
-    const nextHash = computeContentHash(merged.nextText)
-    if (request.dryRun) {
-      return this.buildPatchResult(nextRev, nextHash, diff)
-    }
-
-    await this.persistPatchedConfig(merged.nextText, nextHash, previousState.snapshotHash)
-    const committed = this.commitState(nextRev, merged.nextText, evaluated)
-    const event = await this.reconcileCommittedDiff(
-      previousState.resolvedConfig,
-      committed,
-      diff,
-      request.actor,
-      request.summary,
-    )
-    return this.buildPatchResult(event.rev, event.snapshotHash, diff, event.timestamp)
   }
 
   private async executeRawReplace(request: ConfigRawReplaceRequest): Promise<ConfigPatchResult> {
@@ -1068,39 +1097,15 @@ export class ConfigServiceImpl extends Service implements ConfigService {
       throw new StaleWriteError({
         expectedRev: request.expectedRev,
         currentRev: previousState.rev,
-        conflictPointers: [''],
+        conflictPointers: [ROOT_CONFLICT_POINTER],
       })
     }
 
-    const evaluated = this.evaluateJsoncText(request.rawJsonc, true)
-    if (!evaluated.ok) {
-      this.emitRejectedEvent(previousState, request.actor, request.summary, evaluated.issues)
-      throw createValidationRejectionError(evaluated.issues)
-    }
-
-    const diff = computeConfigDiff(previousState.resolvedConfig, evaluated.resolvedConfig, {
-      extraSecretPointers: this.buildCombinedExtraSecretPointers(
-        previousState.rawConfig,
-        evaluated.rawConfig,
-      ),
-      resolveEntrySchema: (entry) => this.resolveEntryConfigSchema(entry.id),
+    return this.applyEvaluatedTextMutation(previousState, request.rawJsonc, {
+      actor: request.actor,
+      summary: request.summary,
+      isDryRun: request.dryRun,
     })
-    const nextRev = previousState.rev + 1
-    const nextHash = computeContentHash(request.rawJsonc)
-    if (request.dryRun) {
-      return this.buildPatchResult(nextRev, nextHash, diff)
-    }
-
-    await this.persistPatchedConfig(request.rawJsonc, nextHash, previousState.snapshotHash)
-    const committed = this.commitState(nextRev, request.rawJsonc, evaluated)
-    const event = await this.reconcileCommittedDiff(
-      previousState.resolvedConfig,
-      committed,
-      diff,
-      request.actor,
-      request.summary,
-    )
-    return this.buildPatchResult(event.rev, event.snapshotHash, diff, event.timestamp)
   }
 
   private async readConfigTextForReload(actor: string): Promise<string> {
@@ -1122,7 +1127,7 @@ export class ConfigServiceImpl extends Service implements ConfigService {
     const diskText = await this.readConfigTextForReload(actor)
     const evaluated = this.evaluateJsoncText(diskText, true)
 
-    if (!evaluated.ok) {
+    if (!evaluated.isOk) {
       this.ctx
         .logger(CONFIG_LOGGER_SCOPE)
         .warn({ actor, issueCount: evaluated.issues.length }, 'rejected invalid disk config reload')
@@ -1134,13 +1139,7 @@ export class ConfigServiceImpl extends Service implements ConfigService {
       )
     }
 
-    const diff = computeConfigDiff(previousState.resolvedConfig, evaluated.resolvedConfig, {
-      extraSecretPointers: this.buildCombinedExtraSecretPointers(
-        previousState.rawConfig,
-        evaluated.rawConfig,
-      ),
-      resolveEntrySchema: (entry) => this.resolveEntryConfigSchema(entry.id),
-    })
+    const diff = this.computeStateDiff(previousState, evaluated)
     const nextHash = computeContentHash(diskText)
     if (nextHash === previousState.snapshotHash && diff.changedPointers.length === 0) {
       return Object.freeze({
@@ -1177,7 +1176,7 @@ export class ConfigServiceImpl extends Service implements ConfigService {
     }
 
     const evaluated = this.evaluateJsoncText(previousState.rawJsonc, false)
-    if (!evaluated.ok) {
+    if (!evaluated.isOk) {
       this.ctx
         .logger(CONFIG_LOGGER_SCOPE)
         .warn(
@@ -1188,13 +1187,13 @@ export class ConfigServiceImpl extends Service implements ConfigService {
       return
     }
 
-    const realDiff = computeConfigDiff(previousState.resolvedConfig, evaluated.resolvedConfig, {
-      extraSecretPointers: this.buildCombinedExtraSecretPointers(
-        previousState.rawConfig,
-        evaluated.rawConfig,
-      ),
-    })
+    const realDiff = this.computeStateDiff(previousState, evaluated, false)
     const referencedEntryIds = findEntryIdsReferencingSecret(previousState.rawConfig, secretKey)
+    // Unreferenced secret mutations only refresh the redactor without bumping config revision.
+    if (realDiff.changedPointers.length === 0 && referencedEntryIds.length === 0) {
+      this.refreshActiveRedactor(previousState)
+      return
+    }
     const affectedEntryIds = [...new Set([...realDiff.affectedEntryIds, ...referencedEntryIds])]
     const level =
       affectedEntryIds.length > 0 && realDiff.level === HotReloadLevel.L0_HOT_READ
@@ -1228,10 +1227,7 @@ export class ConfigServiceImpl extends Service implements ConfigService {
         findSystemPluginBridgeSpec(entry.plugin)?.packageName === SystemPluginPackage.DATABASE,
     )
     if (dbEntryIndex < 0) return false
-    const dbPrefix = `/entries/${String(dbEntryIndex)}/config`
-    return changedPointers.some(
-      (pointer) => pointer === dbPrefix || pointer.startsWith(`${dbPrefix}/`),
-    )
+    return hasPointerAtOrUnder(changedPointers, buildEntryConfigPointer(dbEntryIndex))
   }
 
   private async runL1SubtreeActions(
@@ -1245,8 +1241,8 @@ export class ConfigServiceImpl extends Service implements ConfigService {
     }
     if (!shouldForceLoaderReconcile && !hasEntriesChange(diff.changedPointers)) return
 
-    const loader = this.ctx.get(LOADER_SERVICE_KEY, true) as LoaderService | undefined
-    if (loader !== undefined) {
+    const loader = this.getLoaderService()
+    if (typeof loader?.reconcile === 'function') {
       await loader.reconcile(committed.resolvedConfig.entries, { reason: summary })
     }
   }
@@ -1296,7 +1292,6 @@ export class ConfigServiceImpl extends Service implements ConfigService {
     summary: string,
     issues: readonly ConfigValidationIssue[],
   ): ConfigReconciledEvent {
-    const emptyPatch: readonly RedactedPatchItem[] = []
     const event: ConfigReconciledEvent = Object.freeze({
       status: 'rejected',
       rev: active.rev,
@@ -1305,7 +1300,7 @@ export class ConfigServiceImpl extends Service implements ConfigService {
       level: HotReloadLevel.L0_HOT_READ,
       restartRequired: false,
       snapshotHash: active.snapshotHash,
-      redactedPatch: emptyPatch,
+      redactedPatch: [],
       changedPointers: [],
       affectedEntryIds: [],
       issues,

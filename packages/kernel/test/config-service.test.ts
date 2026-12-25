@@ -53,6 +53,10 @@ const UPDATED_WEBUI_PORT = 6140
 const INITIAL_REV = 1
 const SECOND_REV = 2
 const WATCH_DEBOUNCE_TEST_MS = 250
+const REAL_WATCHER_DEBOUNCE_MS = 20
+const FAKE_WATCHER_DEBOUNCE_MS = 10
+const FAKE_WATCHER_SETTLE_MS = 25
+const STALE_REV_OFFSET = 99
 const HTTP_BAD_REQUEST = 400
 const HTTP_INTERNAL_ERROR = 500
 const SILENT_LOG_SINK = { write(): void {} }
@@ -386,8 +390,8 @@ describe('ConfigService patch(), watch(), setSecret(), L0/L1/L2 reconciliation, 
     expect(() => config.watch('/runtime/*', () => {})).toThrow(ElysiaError)
 
     const watchedPrefixes: unknown[] = []
-    const unwatch = config.watch('/runtime/prefixes', (nextVal) => {
-      watchedPrefixes.push(nextVal)
+    const unwatch = config.watch('/runtime/prefixes', (nextValue) => {
+      watchedPrefixes.push(nextValue)
     })
 
     // dryRun predicts L0 patch without mutating rev or emitting events.
@@ -415,7 +419,9 @@ describe('ConfigService patch(), watch(), setSecret(), L0/L1/L2 reconciliation, 
     unwatch()
 
     // Rotating a secret referenced in database.url triggers real L1 DB reload & redacted patch.
+    const revBeforeDbSecret = config.getSnapshot().rev
     await config.setSecret(SECRET_KEY_DB_PASS, SECRET_VALUE_DB_ROTATED)
+    expect(config.getSnapshot().rev).toBe(revBeforeDbSecret + 1)
     expect(dbReloadCalls).toEqual([['/database/url']])
     const dbSecretEvent = reconciledEvents[reconciledEvents.length - 1]
     expect(dbSecretEvent?.level).toBe(HotReloadLevel.L1_SUBTREE_RELOAD)
@@ -423,7 +429,9 @@ describe('ConfigService patch(), watch(), setSecret(), L0/L1/L2 reconciliation, 
     expect(JSON.stringify(dbSecretEvent?.redactedPatch)).not.toContain(SECRET_VALUE_DB_ROTATED)
 
     // Rotating a managed secret referenced by an entry triggers targeted L1 entry reload.
+    const revBeforeEntrySecret = config.getSnapshot().rev
     await config.setSecret(SECRET_KEY_BOT_TOKEN, SECRET_VALUE_BOT_ROTATED)
+    expect(config.getSnapshot().rev).toBe(revBeforeEntrySecret + 1)
     expect(config.getSecret(SECRET_KEY_BOT_TOKEN)).toBe(SECRET_VALUE_BOT_ROTATED)
     expect(config.listSecretKeys()).toEqual([
       SECRET_KEY_DB_PASS,
@@ -452,8 +460,19 @@ describe('ConfigService patch(), watch(), setSecret(), L0/L1/L2 reconciliation, 
     expect(config.getSnapshot().rev).toBe(revBeforeCorrupt)
     expect(config.getSnapshot().data.webui.port).toBe(UPDATED_WEBUI_PORT)
     expect(config.validate('{ broken').ok).toBe(false)
-    await config.setSecret('temp.extra_key', 'temp-secret-value-12345')
+
+    // Unreferenced secret mutations update Vault & redactor without bumping rev or emitting events.
+    const eventCountBeforeUnrefSecret = reconciledEvents.length
+    const unrefSecretValue = 'temp-secret-value-12345'
+    await config.setSecret('temp.extra_key', unrefSecretValue)
+    expect(config.getSnapshot().rev).toBe(revBeforeCorrupt)
+    expect(reconciledEvents).toHaveLength(eventCountBeforeUnrefSecret)
+    expect(kernel.redactor.redactString(`token=${unrefSecretValue}`)).not.toContain(
+      unrefSecretValue,
+    )
     expect(await config.deleteSecret('temp.extra_key')).toBe(true)
+    expect(config.getSnapshot().rev).toBe(revBeforeCorrupt)
+    expect(reconciledEvents).toHaveLength(eventCountBeforeUnrefSecret)
     expect(await config.deleteSecret('nonexistent.key')).toBe(false)
   })
 
@@ -658,8 +677,8 @@ describe('Plugin .meta({ secret: true }) wiring, dynamic index shift, and URL cr
             default: definePlugin({
               name: 'vault-plugin',
               Config: vaultPluginSchema,
-              apply(_ctx, cfg) {
-                seenPassphrases.push(cfg.customPassphrase)
+              apply(_ctx, pluginConfig) {
+                seenPassphrases.push(pluginConfig.customPassphrase)
               },
             }),
           }
@@ -907,7 +926,7 @@ describe('Plugin .meta({ secret: true }) wiring, dynamic index shift, and URL cr
     await writeFile(configPath, '{"schemaVersion":1}\n', UTF8_ENCODING)
     const realWatcher = new ConfigFileWatcher({
       configPath,
-      debounceMs: 20,
+      debounceMs: REAL_WATCHER_DEBOUNCE_MS,
       onExternalChange: () => {},
     })
     realWatcher.start()
@@ -924,7 +943,7 @@ describe('Plugin .meta({ secret: true }) wiring, dynamic index shift, and URL cr
     let readBehavior: 'enoent' | 'eacces' | 'ok' = 'enoent'
     const fakeWatcher = new ConfigFileWatcher({
       configPath,
-      debounceMs: 10,
+      debounceMs: FAKE_WATCHER_DEBOUNCE_MS,
       watchFn: (_dir, listener): CloseableWatcher => {
         emitFsEvent = listener
         return { close(): void {} }
@@ -937,10 +956,11 @@ describe('Plugin .meta({ secret: true }) wiring, dynamic index shift, and URL cr
       onExternalChange: () => {
         throw new Error('external change callback boom')
       },
-      onError: (err) => reportedErrors.push(err),
+      onError: (error) => reportedErrors.push(error),
     })
 
-    const waitTick = (): Promise<void> => new Promise((resolve) => setTimeout(resolve, 25))
+    const waitTick = (): Promise<void> =>
+      new Promise((resolve) => setTimeout(resolve, FAKE_WATCHER_SETTLE_MS))
     fakeWatcher.start()
     emitFsEvent?.('change', 'unrelated.json')
     emitFsEvent?.('change', CONFIG_FILENAME)
@@ -1082,7 +1102,7 @@ describe('Plugin .meta({ secret: true }) wiring, dynamic index shift, and URL cr
     // 2. replaceRawJsonc enforces optimistic expectedRev and writes atomically under writeMutex.
     await expect(
       config.replaceRawJsonc({
-        expectedRev: revBeforeNoop + 99,
+        expectedRev: revBeforeNoop + STALE_REV_OFFSET,
         rawJsonc: initialJson,
         actor: 'test:raw',
         summary: 'stale replace',
