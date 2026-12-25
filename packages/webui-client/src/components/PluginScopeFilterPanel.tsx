@@ -10,6 +10,11 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { AlertTriangle, ExternalLink, Play, Save } from 'lucide-react'
 import { type JSX, useCallback, useMemo, useRef, useState } from 'react'
 import {
+  executeWithNonConflictingRevRetry,
+  isPluginEntryFilterUnchanged,
+  resolveConfigMutationError,
+} from '../lib/config-conflict-retry.ts'
+import {
   extractErrorMessage,
   requireRpcClient,
   STUDIO_TONE_CLASSES,
@@ -27,7 +32,11 @@ import { coerceEntryFilterAst } from '../lib/filter-preset-codec.ts'
 import { useSimulatorDraftController } from '../lib/filter-simulator-adapters.ts'
 import { PLUGIN_PACKAGE_RUNTIME, TAB_FILTERS } from '../lib/plugin-workbench-tabs.ts'
 import { navigateStudioRoute, StudioRouteKind } from '../lib/router.ts'
-import { type ControlPlaneRpcClient, STUDIO_QUERY_KEYS } from '../lib/rpc-client.ts'
+import {
+  type ControlPlaneRpcClient,
+  invalidateStudioQueryKeys,
+  STUDIO_QUERY_KEYS,
+} from '../lib/rpc-client.ts'
 import type { UnsavedDraftChangeItem } from '../lib/store.ts'
 import { scrollAndPulseElement, useUnsavedDraftRegistration } from '../lib/unsaved-draft-diff.ts'
 import { AdapterSimulatorFields, SimulatorSectionHeader } from './filter/AdapterSimulatorFields.tsx'
@@ -62,6 +71,10 @@ const SCOPE_OUTLINE_SECTIONS: readonly FloatingDockSectionItem[] = [
 const INCOMPLETE_RULE_ERROR = '过滤条件存在未填写完整的项，请补全后再保存。'
 const SAVE_SCOPE_ERROR_FALLBACK = '保存生效范围失败'
 const HIT_TEST_ERROR_FALLBACK = '规则命中测试失败'
+const SCOPE_SAVE_INVALIDATE_KEYS: readonly (readonly unknown[])[] = [
+  STUDIO_QUERY_KEYS.pluginsCatalog,
+  STUDIO_QUERY_KEYS.pluginDetailsAll,
+]
 
 /** Props accepted by {@link PluginScopeFilterPanel}. */
 export interface PluginScopeFilterPanelProps {
@@ -101,7 +114,7 @@ function useLegacyChannelRulesCountQuery(
 }
 
 function useSaveScopeMutation(params: {
-  readonly entryId: string
+  readonly entry: ControlPlanePluginEntryView
   readonly expectedRev: number
   readonly rpcClient?: ControlPlaneRpcClient
   readonly onError: (message: string | null) => void
@@ -111,24 +124,32 @@ function useSaveScopeMutation(params: {
   const toast = useStudioToast()
 
   return useMutation({
-    mutationFn: (filterToSave: FilterAst | null) =>
-      requireRpcClient(params.rpcClient).call('plugins/updateEntry', {
-        expectedRev: params.expectedRev,
-        entryId: params.entryId,
-        summary: `Update plugin scope filter for ${params.entryId}`,
-        patch: { filter: filterToSave },
-      }),
+    mutationFn: (filterToSave: FilterAst | null) => {
+      const rpcClient = requireRpcClient(params.rpcClient)
+      return executeWithNonConflictingRevRetry({
+        rpcClient,
+        queryClient,
+        pluginOrEntryId: params.entry.plugin,
+        initialRev: params.expectedRev,
+        execute: (expectedRev) =>
+          rpcClient.call('plugins/updateEntry', {
+            expectedRev,
+            entryId: params.entry.id,
+            summary: `Update plugin scope filter for ${params.entry.id}`,
+            patch: { filter: filterToSave },
+          }),
+        canRetryWithFreshDetail: (freshDetail) =>
+          isPluginEntryFilterUnchanged(freshDetail, params.entry),
+      })
+    },
     onSuccess: () => {
       params.onError(null)
-      toast({ tone: 'success', message: `已保存「${params.entryId}」的生效范围` })
-      void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.pluginsCatalog })
-      void queryClient.invalidateQueries({
-        queryKey: STUDIO_QUERY_KEYS.pluginDetail(params.entryId),
-      })
+      toast({ tone: 'success', message: `已保存「${params.entry.id}」的生效范围` })
+      invalidateStudioQueryKeys(queryClient, SCOPE_SAVE_INVALIDATE_KEYS)
       params.onFilterSaved?.()
     },
     onError: (error) => {
-      params.onError(extractErrorMessage(error, SAVE_SCOPE_ERROR_FALLBACK))
+      params.onError(resolveConfigMutationError(error, SAVE_SCOPE_ERROR_FALLBACK).message)
     },
   })
 }
@@ -387,7 +408,7 @@ export function PluginScopeFilterPanel(props: PluginScopeFilterPanelProps): JSX.
 
   const legacyDbRuleCount = useLegacyChannelRulesCountQuery(entry.id, rpcClient)
   const saveScopeMutation = useSaveScopeMutation({
-    entryId: entry.id,
+    entry,
     expectedRev,
     rpcClient,
     onError: setScopeError,

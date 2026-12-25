@@ -13,12 +13,9 @@ import {
   StudioSelect,
   useStudioToast,
 } from '../../components/ui/index.ts'
-import { extractErrorMessage, STUDIO_TONE_CLASSES } from '../../lib/display-labels.ts'
-import {
-  type ControlPlaneRpcClient,
-  isConfigConflictError,
-  STUDIO_QUERY_KEYS,
-} from '../../lib/rpc-client.ts'
+import { resolveConfigMutationError } from '../../lib/config-conflict-retry.ts'
+import { STUDIO_TONE_CLASSES } from '../../lib/display-labels.ts'
+import { type ControlPlaneRpcClient, STUDIO_QUERY_KEYS } from '../../lib/rpc-client.ts'
 import type { UnsavedDraftChangeItem } from '../../lib/store.ts'
 import { scrollAndPulseElement, useUnsavedDraftRegistration } from '../../lib/unsaved-draft-diff.ts'
 
@@ -32,6 +29,7 @@ const MIN_LEVEL_RANK = 0
 const RANK_INPUT_STEP = 1
 const INITIAL_ROW_SEED = 1
 const DEFAULT_LEVELS_SAVE_SUMMARY = 'WebUI Studio 更新权限等级表'
+const SAVE_LEVELS_ERROR_FALLBACK = '保存权限等级表失败'
 const LEVEL_GRID_COLUMNS_CLASS = 'grid grid-cols-1 md:grid-cols-[1fr_1fr_110px_140px_auto] gap-2'
 
 const TIER_ALIAS_OPTIONS: readonly {
@@ -279,7 +277,6 @@ function useSparseLevelsController(rpcClient: ControlPlaneRpcClient) {
   const queryClient = useQueryClient()
   const toast = useStudioToast()
   const seedRef = useRef(INITIAL_ROW_SEED)
-  const shouldForceSyncRef = useRef(false)
   const [rows, setRows] = useState<readonly DraftLevelRow[]>([])
   const [baselineRows, setBaselineRows] = useState<readonly DraftLevelRow[]>([])
   const [errorMessage, setErrorMessage] = useState<string | null>(null)
@@ -296,8 +293,7 @@ function useSparseLevelsController(rpcClient: ControlPlaneRpcClient) {
   })
 
   useEffect(() => {
-    if (!levelsQuery.data || (isDirty && !shouldForceSyncRef.current)) return
-    shouldForceSyncRef.current = false
+    if (!levelsQuery.data || isDirty) return
     seedRef.current += 1
     const hydrated = toDraftLevelRows(levelsQuery.data.levels, seedRef.current)
     setRows(hydrated)
@@ -328,7 +324,6 @@ function useSparseLevelsController(rpcClient: ControlPlaneRpcClient) {
         levels,
       }),
     onSuccess: (result) => {
-      shouldForceSyncRef.current = false
       setErrorMessage(null)
       seedRef.current += 1
       const savedRows = toDraftLevelRows(result.levels, seedRef.current)
@@ -345,13 +340,12 @@ function useSparseLevelsController(rpcClient: ControlPlaneRpcClient) {
       void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.permissionsLevels })
     },
     onError: (error) => {
-      if (isConfigConflictError(error)) {
-        setErrorMessage(`配置已被其他人修改，请刷新后重试：${error.message}`)
-        shouldForceSyncRef.current = true
+      const feedback = resolveConfigMutationError(error, SAVE_LEVELS_ERROR_FALLBACK)
+      setErrorMessage(feedback.message)
+      if (feedback.isConflict) {
+        // Refresh server rev without wiping unsaved local level edits.
         void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.permissionsLevels })
-        return
       }
-      setErrorMessage(extractErrorMessage(error, '保存权限等级表失败'))
     },
   })
 

@@ -20,6 +20,7 @@ import {
 import { ENTRY_STATUS_META, extractErrorMessage } from '../lib/display-labels.ts'
 import {
   type ControlPlaneRpcClient,
+  invalidateStudioQueryKeys,
   isConfigConflictError,
   RpcClientError,
   STUDIO_QUERY_KEYS,
@@ -29,6 +30,11 @@ import { useStudioStore } from '../lib/store.ts'
 const REVISIONS_FETCH_LIMIT = 15
 const PLUGINS_FETCH_LIMIT = 100
 const PLUGIN_STATUS_DOT_SIZE_PX = 5
+const CONFIG_PATCH_ERROR_FALLBACK = '配置提交失败'
+const CONFIG_SAVE_INVALIDATE_KEYS: readonly (readonly unknown[])[] = [
+  STUDIO_QUERY_KEYS.configMasked,
+  STUDIO_QUERY_KEYS.configRevisions,
+]
 
 /** Props accepted by `ConfigPage`. */
 export interface ConfigPageProps {
@@ -188,8 +194,7 @@ function useConfigMutations(rpcClient: ControlPlaneRpcClient) {
       if (!variables.isDryRun) {
         setLastCommittedRev(result.rev)
         toast({ tone: 'success', message: `已保存配置（修订版 #${String(result.rev)}）` })
-        void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.configMasked })
-        void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.configRevisions })
+        invalidateStudioQueryKeys(queryClient, CONFIG_SAVE_INVALIDATE_KEYS)
       }
     },
     onError: (error) => {
@@ -200,7 +205,7 @@ function useConfigMutations(rpcClient: ControlPlaneRpcClient) {
         void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.configMasked })
         return
       }
-      setConflictMessage(extractErrorMessage(error, '配置提交失败'))
+      setConflictMessage(extractErrorMessage(error, CONFIG_PATCH_ERROR_FALLBACK))
     },
   })
 
@@ -210,6 +215,7 @@ function useConfigMutations(rpcClient: ControlPlaneRpcClient) {
     conflictMessage,
     lastCommittedRev,
     setValidationIssues,
+    clearConflict: () => setConflictMessage(null),
     patchMutation,
   }
 }
@@ -304,6 +310,7 @@ export function ConfigPage(props: ConfigPageProps): JSX.Element {
             onValidateJsonc={validateMutation.mutate}
             onSubmitPatch={configMutations.patchMutation.mutate}
             onReplaceSecret={(key, value) => controls.secretMutation.mutate({ key, value })}
+            onDismissConflict={configMutations.clearConflict}
           />
         </StudioSectionCard>
         <aside className="space-y-6">

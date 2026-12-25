@@ -35,6 +35,7 @@ import {
   type LlmSourceFetchEndpoint,
   type LlmSourceModelEntry,
   type LlmSourceProtocolItem,
+  MIN_MULTI_PROTOCOL_COUNT,
   type ProtocolStrategy,
   slugifySourceId,
 } from './llm-rpc.ts'
@@ -43,7 +44,6 @@ import { SourceModelsSection } from './SourceModelsSection.tsx'
 import { SourceProtocolsSection } from './SourceProtocolsSection.tsx'
 
 const SOURCE_FORM_ID = 'llm-source-form'
-const MIN_MULTI_PROTOCOL_COUNT = 2
 const DEFAULT_KEY_STRATEGY: KeyStrategy = 'round-robin'
 const DEFAULT_PROTOCOL_STRATEGY: ProtocolStrategy = 'native-first'
 const DEFAULT_BASE_URL_PLACEHOLDER =
@@ -74,6 +74,37 @@ export interface LlmSourceFormModalProps {
   readonly onClose: () => void
   readonly onSaveSecret: (key: string, value: string) => Promise<string>
   readonly onSaveGateway: (nextGateway: LlmGatewayConfig, successMessage: string) => Promise<void>
+}
+
+function collectOtherSourceIds(
+  sources: readonly LlmSourceConfig[],
+  editingSource: LlmSourceConfig | null,
+): Set<string> {
+  const ids = new Set<string>()
+  for (const source of sources) {
+    if (editingSource && source.sourceId === editingSource.sourceId) continue
+    ids.add(source.sourceId)
+  }
+  return ids
+}
+
+function markPersistedKeysInDraft(
+  protocols: readonly DraftProtocolItem[],
+  persistedRefs: ReadonlyMap<string, string>,
+): DraftProtocolItem[] {
+  return protocols.map((protocol) => ({
+    ...protocol,
+    keys: protocol.keys.map((keyRow) => {
+      const persistedSecretRef = persistedRefs.get(keyRow.rowId)
+      if (persistedSecretRef === undefined) return keyRow
+      return {
+        ...keyRow,
+        existingValue: persistedSecretRef,
+        replacementSecret: '',
+        isReplacing: false,
+      }
+    }),
+  }))
 }
 
 function buildSubmittedSource(params: {
@@ -414,15 +445,6 @@ export function LlmSourceFormModal(props: LlmSourceFormModalProps): JSX.Element 
     }
   }
 
-  const resolveOtherSourceIds = (): Set<string> => {
-    const ids = new Set<string>()
-    for (const source of props.gateway.sources) {
-      if (props.editingSource && source.sourceId === props.editingSource.sourceId) continue
-      ids.add(source.sourceId)
-    }
-    return ids
-  }
-
   const handleSubmit = async (event: FormEvent<HTMLFormElement>): Promise<void> => {
     event.preventDefault()
     if (props.isReadOnly || isBusy) return
@@ -434,18 +456,22 @@ export function LlmSourceFormModal(props: LlmSourceFormModalProps): JSX.Element 
       isCustomFetchEnabled,
       fetchEndpoints,
       models,
-      existingSourceIds: resolveOtherSourceIds(),
+      existingSourceIds: collectOtherSourceIds(props.gateway.sources, props.editingSource),
     })
     setErrors(nextErrors)
     if (Object.keys(nextErrors).length > 0) return
 
     setIsSubmitting(true)
+    const persistedRefs = new Map<string, string>()
     try {
       const trimmedSourceId = sourceId.trim()
       const apiKeys = await compileApiKeysPayload({
         sourceId: trimmedSourceId,
         protocols,
         onSaveSecret: props.onSaveSecret,
+        onKeyPersisted: (keyRowId, secretRef) => {
+          persistedRefs.set(keyRowId, secretRef)
+        },
       })
       const nextSource = buildSubmittedSource({
         trimmedSourceId,
@@ -475,6 +501,12 @@ export function LlmSourceFormModal(props: LlmSourceFormModalProps): JSX.Element 
       )
       props.onClose()
     } catch {
+      if (persistedRefs.size > 0) {
+        // Mark uploaded secrets as already saved so retries never re-write Vault keys.
+        setProtocols((previousProtocols) =>
+          markPersistedKeysInDraft(previousProtocols, persistedRefs),
+        )
+      }
       // Errors are surfaced via global toast inside useLlmGatewayConfig.
     } finally {
       setIsSubmitting(false)

@@ -39,10 +39,13 @@ export const LLM_SOURCE_ID_PATTERN = /^[a-z0-9][a-z0-9._-]{0,63}$/
 /** Validation pattern for HTTP/HTTPS endpoint base URLs. */
 export const HTTP_URL_PATTERN = /^https?:\/\/.+/i
 
+/** Minimum protocol count on a source that requires explicit protocol-scoped key bindings. */
+export const MIN_MULTI_PROTOCOL_COUNT = 2
+
 const DEFAULT_SOURCE_ID = 'openai'
 const MASKED_SECRET_VALUE = '***'
 const FETCH_ENDPOINT_ID_PREFIX = 'fetch-'
-const MIN_MULTI_PROTOCOL_COUNT = 2
+const INITIAL_DRAFT_ROW_SEQUENCE = 1
 const SECRET_OR_ENV_REF_RE = /^\$\{(?:secret|env):([^}]+)\}$/
 const SLUG_DISALLOWED_CHARS_RE = /[^a-z0-9._-]+/g
 const SLUG_EDGE_HYPHENS_RE = /^[^a-z0-9]+|[-_.]+$/g
@@ -625,7 +628,7 @@ export function generateShortUid(): string {
     .slice(0, VAULT_KEY_UID_LENGTH)
 }
 
-let draftRowSequence = 1
+let draftRowSequence = INITIAL_DRAFT_ROW_SEQUENCE
 
 /**
  * Generate a local React row key for editable protocol/key form rows (never persisted).
@@ -727,6 +730,29 @@ export function distributeKeysIntoProtocols(
   })
 }
 
+async function resolveCompiledKeyValue(params: {
+  readonly sourceId: string
+  readonly protocolId: string
+  readonly keyDraft: DraftProtocolKeyItem
+  readonly onSaveSecret: (key: string, value: string) => Promise<string>
+  readonly onKeyPersisted?: (keyRowId: string, secretRef: string) => void
+}): Promise<unknown | undefined> {
+  const { keyDraft } = params
+  if (keyDraft.isReplacing) {
+    const trimmedSecret = keyDraft.replacementSecret.trim()
+    if (trimmedSecret.length === 0) return undefined
+    const vaultName = buildSourceApiKeyVaultName(
+      params.sourceId,
+      params.protocolId,
+      keyDraft.vaultUid,
+    )
+    const persistedRef = await params.onSaveSecret(vaultName, trimmedSecret)
+    params.onKeyPersisted?.(keyDraft.rowId, persistedRef)
+    return persistedRef
+  }
+  return hasConfiguredKeyValue(keyDraft.existingValue) ? keyDraft.existingValue : undefined
+}
+
 /**
  * Flatten draft protocol cards back into persisted `apiKeys[]` entries.
  * Single-protocol sources omit `entry.protocols`; multi-protocol sources bind each entry explicitly.
@@ -735,27 +761,21 @@ export async function compileApiKeysPayload(params: {
   readonly sourceId: string
   readonly protocols: readonly DraftProtocolItem[]
   readonly onSaveSecret: (key: string, value: string) => Promise<string>
+  readonly onKeyPersisted?: (keyRowId: string, secretRef: string) => void
 }): Promise<LlmSourceApiKeyEntry[]> {
   const isMultiProtocol = params.protocols.length >= MIN_MULTI_PROTOCOL_COUNT
   const savedEntries: LlmSourceApiKeyEntry[] = []
 
   for (const protocol of params.protocols) {
     for (const keyDraft of protocol.keys) {
-      let resolvedKey: unknown
-      if (keyDraft.isReplacing) {
-        const trimmedSecret = keyDraft.replacementSecret.trim()
-        if (trimmedSecret.length === 0) continue
-        const vaultName = buildSourceApiKeyVaultName(
-          params.sourceId,
-          protocol.protocolId,
-          keyDraft.vaultUid,
-        )
-        resolvedKey = await params.onSaveSecret(vaultName, trimmedSecret)
-      } else if (hasConfiguredKeyValue(keyDraft.existingValue)) {
-        resolvedKey = keyDraft.existingValue
-      } else {
-        continue
-      }
+      const resolvedKey = await resolveCompiledKeyValue({
+        sourceId: params.sourceId,
+        protocolId: protocol.protocolId,
+        keyDraft,
+        onSaveSecret: params.onSaveSecret,
+        onKeyPersisted: params.onKeyPersisted,
+      })
+      if (resolvedKey === undefined) continue
 
       const note = keyDraft.note.trim()
       savedEntries.push({

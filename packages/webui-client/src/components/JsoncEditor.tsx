@@ -191,6 +191,8 @@ export interface JsoncEditorProps {
   readonly onSubmitPatch?: (request: JsoncEditorPatchRequest) => void
   /** Invoked when setting a masked secret key one-way (`secrets/setKey`). */
   readonly onReplaceSecret?: (key: string, value: string) => void
+  /** Invoked when the operator explicitly adopts the latest remote snapshot to dismiss a conflict banner. */
+  readonly onDismissConflict?: () => void
 }
 
 function readPathString(
@@ -777,12 +779,11 @@ export function JsoncEditor(props: JsoncEditorProps): JSX.Element {
   const [activeTab, setActiveTab] = useState<ConfigEditorTab>('form')
   const toolbarRef = useRef<HTMLDivElement | null>(null)
   const draftState = useDraftPreservingConfig(snapshot, props.lastCommittedRev)
-  const hasRemoteDrift = Boolean(
-    snapshot &&
-      draftState.isDirty &&
-      !draftState.isPendingSelfCommitSync &&
-      snapshot.rev !== draftState.baselineRev,
-  )
+  const hasRemoteDrift =
+    snapshot !== null &&
+    draftState.isDirty &&
+    !draftState.isPendingSelfCommitSync &&
+    snapshot.rev !== draftState.baselineRev
 
   const locateFormField = useCallback((ariaLabel: string): void => {
     setActiveTab('form')
@@ -844,10 +845,9 @@ export function JsoncEditor(props: JsoncEditorProps): JSX.Element {
     () =>
       props.previewResult
         ? {
-            isApplied: Boolean(
+            isApplied:
               typeof props.lastCommittedRev === 'number' &&
-                props.previewResult.rev === props.lastCommittedRev,
-            ),
+              props.previewResult.rev === props.lastCommittedRev,
             level: props.previewResult.level,
             isRestartRequired: props.previewResult.restartRequired,
             changedPointers: props.previewResult.changedPointers,
@@ -871,6 +871,11 @@ export function JsoncEditor(props: JsoncEditorProps): JSX.Element {
     if (request) props.onSubmitPatch?.(request)
   }
 
+  const handleAdoptRemote = (): void => {
+    draftState.adoptRemoteSnapshot()
+    props.onDismissConflict?.()
+  }
+
   return (
     <section aria-label="双视图配置编辑器" className="space-y-3">
       <EditorToolbar
@@ -879,7 +884,7 @@ export function JsoncEditor(props: JsoncEditorProps): JSX.Element {
         isDirty={draftState.isDirty}
         hasPendingEdits={canSubmitActiveView}
         isReadOnly={isReadOnly}
-        onReset={draftState.adoptRemoteSnapshot}
+        onReset={handleAdoptRemote}
         onPreview={() => submitActiveView(true)}
         onSave={() => submitActiveView(false)}
       />
@@ -887,7 +892,7 @@ export function JsoncEditor(props: JsoncEditorProps): JSX.Element {
         conflictMessage={props.conflictMessage}
         hasRemoteDrift={hasRemoteDrift}
         remoteRev={snapshot?.rev ?? null}
-        onAdoptRemote={draftState.adoptRemoteSnapshot}
+        onAdoptRemote={handleAdoptRemote}
       />
       <ReloadTierPreviewBanner preview={props.previewResult} />
       <EditorTabsSection

@@ -7,14 +7,19 @@ import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useStudioToast } from '../../components/ui/index.ts'
 import {
+  executeWithNonConflictingRevRetry,
+  isPluginEntryAbsent,
+  isPluginEntryConfigUnchanged,
+  resolveConfigMutationError,
+} from '../../lib/config-conflict-retry.ts'
+import {
   type ControlPlaneRpcClient,
   defaultRpcClient,
-  isConfigConflictError,
+  invalidateStudioQueryKeys,
   STUDIO_QUERY_KEYS,
 } from '../../lib/rpc-client.ts'
 import {
   buildSecretRef,
-  formatLlmErrorMessage,
   type LlmGatewayConfig,
   normalizeLlmGatewayConfig,
   PLUGIN_LLM_DEFAULT_ENTRY_ID,
@@ -25,8 +30,13 @@ import {
 
 const INITIAL_CONFIG_REV = 1
 const DEFAULT_SAVE_TOAST = '已保存'
-const CONFLICT_TOAST = '配置已被其他人修改，已为你刷新'
 const SAVE_ERROR_FALLBACK = '保存失败，请检查配置后重试'
+const GATEWAY_INVALIDATE_QUERY_KEYS: readonly (readonly unknown[])[] = [
+  STUDIO_QUERY_KEYS.pluginDetail(PLUGIN_LLM_PACKAGE_NAME),
+  STUDIO_QUERY_KEYS.pluginsCatalog,
+  STUDIO_QUERY_KEYS.llmModels,
+  STUDIO_QUERY_KEYS.agentOnboardingStatus,
+]
 
 /** Verification result cached per custom protocol key. */
 export type CustomProtocolVerificationStatus = 'ok' | 'failed' | 'unchecked'
@@ -75,54 +85,48 @@ export function useLlmGatewayConfig(
 
   const gateway = useMemo(() => normalizeLlmGatewayConfig(firstEntry?.config), [firstEntry?.config])
 
-  const invalidateGatewayQueries = useCallback(() => {
-    const keys = [
-      STUDIO_QUERY_KEYS.pluginDetail(PLUGIN_LLM_PACKAGE_NAME),
-      STUDIO_QUERY_KEYS.pluginsCatalog,
-      STUDIO_QUERY_KEYS.llmModels,
-      STUDIO_QUERY_KEYS.agentOnboardingStatus,
-    ]
-    for (const queryKey of keys) {
-      void queryClient.invalidateQueries({ queryKey })
-    }
-  }, [queryClient])
-
   const saveMutation = useMutation({
     mutationFn: async (variables: SaveGatewayVariables) => {
       const serialized = serializeLlmGatewayConfig(variables.nextConfig)
-      if (entryId !== null) {
-        return rpcClient.call('plugins/updateEntry', {
-          expectedRev: rev,
-          entryId,
-          summary: '更新大模型协议接入配置',
-          patch: { config: serialized },
-        })
-      }
-      return rpcClient.call('plugins/createEntry', {
-        expectedRev: rev,
-        summary: '初始化大模型协议接入配置',
-        entry: {
-          id: PLUGIN_LLM_DEFAULT_ENTRY_ID,
-          plugin: PLUGIN_LLM_PACKAGE_NAME,
-          enabled: true,
-          config: serialized,
+      const baselineGatewayConfig = firstEntry?.config ?? {}
+      return executeWithNonConflictingRevRetry({
+        rpcClient,
+        queryClient,
+        pluginOrEntryId: PLUGIN_LLM_PACKAGE_NAME,
+        initialRev: rev,
+        execute: (expectedRev) => {
+          if (entryId !== null) {
+            return rpcClient.call('plugins/updateEntry', {
+              expectedRev,
+              entryId,
+              summary: '更新大模型协议接入配置',
+              patch: { config: serialized },
+            })
+          }
+          return rpcClient.call('plugins/createEntry', {
+            expectedRev,
+            summary: '初始化大模型协议接入配置',
+            entry: {
+              id: PLUGIN_LLM_DEFAULT_ENTRY_ID,
+              plugin: PLUGIN_LLM_PACKAGE_NAME,
+              enabled: true,
+              config: serialized,
+            },
+          })
         },
+        canRetryWithFreshDetail: (freshDetail) =>
+          entryId === null
+            ? isPluginEntryAbsent(freshDetail, PLUGIN_LLM_DEFAULT_ENTRY_ID)
+            : isPluginEntryConfigUnchanged(freshDetail, entryId, baselineGatewayConfig),
       })
     },
     onSuccess: (_result, variables) => {
-      invalidateGatewayQueries()
+      invalidateStudioQueryKeys(queryClient, GATEWAY_INVALIDATE_QUERY_KEYS)
       pushToast({ message: variables.successMessage ?? DEFAULT_SAVE_TOAST, tone: 'success' })
     },
     onError: (error: unknown) => {
-      if (isConfigConflictError(error)) {
-        pushToast({ message: CONFLICT_TOAST, tone: 'warn' })
-        void detailQuery.refetch()
-        return
-      }
-      pushToast({
-        message: formatLlmErrorMessage(error, SAVE_ERROR_FALLBACK),
-        tone: 'error',
-      })
+      const feedback = resolveConfigMutationError(error, SAVE_ERROR_FALLBACK)
+      pushToast({ message: feedback.message, tone: feedback.tone })
     },
   })
 

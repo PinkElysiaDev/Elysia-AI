@@ -13,7 +13,9 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { buildSchemaDefaultConfig, SchemaForm } from '../src/components/schema-form/index.ts'
 import { StudioToaster } from '../src/components/ui/index.ts'
-import type { ControlPlaneRpcClient } from '../src/lib/rpc-client.ts'
+import { ENTRY_CONFLICT_REFRESHED_MESSAGE } from '../src/lib/config-conflict-retry.ts'
+import { type ControlPlaneRpcClient, RpcClientError } from '../src/lib/rpc-client.ts'
+import { useStudioStore } from '../src/lib/store.ts'
 import { PluginWorkbenchPage } from '../src/pages/PluginWorkbenchPage.tsx'
 
 const PLUGIN_ONEBOT = '@elysia-ai/plugin-adapter-onebot'
@@ -23,6 +25,9 @@ const DEFAULT_MAX_RETRIES = 5
 const DEFAULT_SANDBOX_TIMEOUT_MS = 3_000
 const UPDATED_SANDBOX_TIMEOUT_MS = 5_000
 const TEST_WS_ENDPOINT = 'ws://127.0.0.1:3001'
+const HTTP_STATUS_CONFLICT = 409
+const INITIAL_REV = 1
+const SECOND_REV = 2
 
 const TEST_OWNER_PRINCIPAL = {
   id: 'u-owner',
@@ -165,15 +170,27 @@ function renderWorkbenchPage(rpcClient: ControlPlaneRpcClient): void {
   )
 }
 
-function createStubRpcClient(options: {
+function createStubRpcHarness(options: {
   readonly initialEntries: readonly ControlPlanePluginEntryView[]
   readonly projectedSchema?: ControlPlaneProjectedConfigSchema | null
+  readonly shouldEnforceRev?: boolean
   readonly onCreateEntry?: (input: BuiltinRpcContractMap['plugins/createEntry']['input']) => void
   readonly onUpdateEntry?: (input: BuiltinRpcContractMap['plugins/updateEntry']['input']) => void
-}): ControlPlaneRpcClient {
+}) {
   let entries: ControlPlanePluginEntryView[] = [...options.initialEntries]
-  let rev = 1
-  return {
+  let rev = INITIAL_REV
+
+  const assertExpectedRev = (expectedRev: number): void => {
+    if (!options.shouldEnforceRev || expectedRev === rev) return
+    throw new RpcClientError({
+      status: HTTP_STATUS_CONFLICT,
+      code: 'CONFIG_CONFLICT',
+      message: `expected rev ${String(expectedRev)} but current is ${String(rev)}`,
+      isRetryable: true,
+    })
+  }
+
+  const rpcClient: ControlPlaneRpcClient = {
     async call<TKey extends BuiltinRpcKey>(
       rpcKey: TKey,
       input: BuiltinRpcContractMap[TKey]['input'],
@@ -197,6 +214,7 @@ function createStubRpcClient(options: {
       if (rpcKey === 'plugins/createEntry') {
         const request = input as BuiltinRpcContractMap['plugins/createEntry']['input']
         options.onCreateEntry?.(request)
+        assertExpectedRev(request.expectedRev)
         rev += 1
         entries = [
           ...entries,
@@ -214,7 +232,7 @@ function createStubRpcClient(options: {
         ]
         return {
           rev,
-          snapshotHash: `hash-${rev}`,
+          snapshotHash: `hash-${String(rev)}`,
           level: 'L1',
           restartRequired: false,
           changedPointers: ['/entries'],
@@ -226,6 +244,7 @@ function createStubRpcClient(options: {
       if (rpcKey === 'plugins/updateEntry') {
         const request = input as BuiltinRpcContractMap['plugins/updateEntry']['input']
         options.onUpdateEntry?.(request)
+        assertExpectedRev(request.expectedRev)
         rev += 1
         entries = entries.map((entry) =>
           entry.id === request.entryId
@@ -239,7 +258,7 @@ function createStubRpcClient(options: {
         )
         return {
           rev,
-          snapshotHash: `hash-${rev}`,
+          snapshotHash: `hash-${String(rev)}`,
           level: 'L1',
           restartRequired: false,
           changedPointers: ['/entries/0/config'],
@@ -263,10 +282,30 @@ function createStubRpcClient(options: {
     logout: async () => undefined,
     getManifest: async () => TEST_MANIFEST,
   }
+
+  return {
+    rpcClient,
+    setServerRev: (nextRev: number) => {
+      rev = nextRev
+    },
+    setServerEntries: (nextEntries: readonly ControlPlanePluginEntryView[]) => {
+      entries = [...nextEntries]
+    },
+  }
+}
+
+function createStubRpcClient(options: {
+  readonly initialEntries: readonly ControlPlanePluginEntryView[]
+  readonly projectedSchema?: ControlPlaneProjectedConfigSchema | null
+  readonly onCreateEntry?: (input: BuiltinRpcContractMap['plugins/createEntry']['input']) => void
+  readonly onUpdateEntry?: (input: BuiltinRpcContractMap['plugins/updateEntry']['input']) => void
+}): ControlPlaneRpcClient {
+  return createStubRpcHarness(options).rpcClient
 }
 
 afterEach(() => {
   cleanup()
+  useStudioStore.setState({ toasts: [] })
   vi.restoreAllMocks()
 })
 
@@ -423,5 +462,77 @@ describe('Workbench draft flow & uniform SchemaForm layout', () => {
         sandbox: { timeoutMs: UPDATED_SANDBOX_TIMEOUT_MS },
       },
     })
+  })
+
+  it('self-heals non-conflicting 409 on createEntry after background rev bump while keeping draft config', async () => {
+    const createAttempts: BuiltinRpcContractMap['plugins/createEntry']['input'][] = []
+    const harness = createStubRpcHarness({
+      initialEntries: [],
+      shouldEnforceRev: true,
+      onCreateEntry: (input) => createAttempts.push(input),
+    })
+
+    renderWorkbenchPage(harness.rpcClient)
+
+    const endpointInput = (await screen.findByLabelText(/WebSocket 地址/)) as HTMLInputElement
+    fireEvent.change(endpointInput, { target: { value: TEST_WS_ENDPOINT } })
+
+    // Simulate an unrelated background revision bump (e.g. secret write or another plugin).
+    harness.setServerRev(SECOND_REV)
+    fireEvent.click(screen.getByRole('button', { name: '创建并启用' }))
+
+    await waitFor(() => expect(createAttempts).toHaveLength(2))
+    expect(createAttempts[0]?.expectedRev).toBe(INITIAL_REV)
+    expect(createAttempts[1]?.expectedRev).toBe(SECOND_REV)
+    expect(createAttempts[1]?.entry.config).toMatchObject({
+      endpoint: TEST_WS_ENDPOINT,
+      listenPort: DEFAULT_WS_PORT,
+    })
+  })
+
+  it('refuses to overwrite on genuine 409 entry collision and syncs the latest rev', async () => {
+    const initialEntry: ControlPlanePluginEntryView = {
+      id: 'onebot-main',
+      plugin: PLUGIN_ONEBOT,
+      enabled: true,
+      required: false,
+      config: { mode: 'forward-ws', endpoint: 'ws://initial:3001', listenPort: DEFAULT_WS_PORT },
+      status: 'active',
+      epoch: 1,
+      reloadCount: 0,
+      updatedAt: FIXED_TIMESTAMP_MS,
+    }
+    const updateAttempts: BuiltinRpcContractMap['plugins/updateEntry']['input'][] = []
+    const harness = createStubRpcHarness({
+      initialEntries: [initialEntry],
+      shouldEnforceRev: true,
+      onUpdateEntry: (input) => updateAttempts.push(input),
+    })
+
+    renderWorkbenchPage(harness.rpcClient)
+
+    const endpointInput = (await screen.findByLabelText(/WebSocket 地址/)) as HTMLInputElement
+    fireEvent.change(endpointInput, { target: { value: TEST_WS_ENDPOINT } })
+
+    // Simulate another session modifying the exact same entry remotely.
+    harness.setServerRev(SECOND_REV)
+    harness.setServerEntries([
+      {
+        ...initialEntry,
+        config: { mode: 'forward-ws', endpoint: 'ws://remote:9999', listenPort: DEFAULT_WS_PORT },
+      },
+    ])
+
+    fireEvent.click(screen.getByRole('button', { name: '保存并应用' }))
+
+    await waitFor(() =>
+      expect(
+        useStudioStore
+          .getState()
+          .toasts.some((toast) => toast.message === ENTRY_CONFLICT_REFRESHED_MESSAGE),
+      ).toBe(true),
+    )
+    expect(updateAttempts).toHaveLength(1)
+    expect(endpointInput.value).toBe(TEST_WS_ENDPOINT)
   })
 })

@@ -18,7 +18,7 @@ import {
   resolveDefaultTabId,
   TAB_LLM_MODELS,
 } from '../src/lib/plugin-workbench-tabs.ts'
-import type { ControlPlaneRpcClient } from '../src/lib/rpc-client.ts'
+import { type ControlPlaneRpcClient, RpcClientError } from '../src/lib/rpc-client.ts'
 import { useStudioStore } from '../src/lib/store.ts'
 import { LlmModelsOverviewPane } from '../src/pages/llm/LlmModelsOverviewPane.tsx'
 import { LlmProtocolDesignerPane } from '../src/pages/llm/LlmProtocolDesignerPane.tsx'
@@ -26,6 +26,9 @@ import { LlmSourcesManagerPane } from '../src/pages/llm/LlmSourcesManagerPane.ts
 import { PluginWorkbenchPage } from '../src/pages/PluginWorkbenchPage.tsx'
 
 const FIXED_TIMESTAMP_MS = 1_760_000_000_000
+const HTTP_STATUS_CONFLICT = 409
+const INITIAL_REV = 1
+const SECOND_REV = 2
 const DEEPSEEK_VAULT_KEY_PATTERN = /^llm_deepseek-gateway_openai-chat-completions_[0-9a-f]{8}$/
 const ANTHROPIC_VAULT_KEY_PATTERN = /^llm_hub-multi_anthropic-messages_[0-9a-f]{8}$/
 const SHARED_VAULT_REF = 'llm_hub-multi_openai-chat-completions_aaaaaaaa'
@@ -66,6 +69,7 @@ function createLlmRpcHarness(options?: {
   readonly initialConfig?: Record<string, unknown>
   readonly initialModels?: readonly ControlPlaneLlmModelItem[]
   readonly defaultModel?: string
+  readonly shouldBumpRevOnSetKey?: boolean
 }) {
   let gatewayConfig: Record<string, unknown> = options?.initialConfig ?? {
     sources: [
@@ -81,7 +85,7 @@ function createLlmRpcHarness(options?: {
     ],
     customProtocols: {},
   }
-  let rev = 1
+  let rev = INITIAL_REV
   let defaultModel = options?.defaultModel ?? 'openai-main/gpt-4.1'
   const models: readonly ControlPlaneLlmModelItem[] = options?.initialModels ?? [
     {
@@ -150,6 +154,14 @@ function createLlmRpcHarness(options?: {
       if (rpcKey === 'plugins/updateEntry') {
         const request = input as PluginsUpdateEntryInput
         updateEntryCalls.push(request)
+        if (request.expectedRev !== rev) {
+          throw new RpcClientError({
+            status: HTTP_STATUS_CONFLICT,
+            code: 'CONFIG_CONFLICT',
+            message: `expected rev ${String(request.expectedRev)} but current is ${String(rev)}`,
+            isRetryable: true,
+          })
+        }
         if (request.patch.config) {
           gatewayConfig = request.patch.config as Record<string, unknown>
         }
@@ -168,6 +180,7 @@ function createLlmRpcHarness(options?: {
       if (rpcKey === 'secrets/setKey') {
         const request = input as SecretsSetKeyInput
         setKeyCalls.push(request)
+        if (options?.shouldBumpRevOnSetKey) rev += 1
         return { ok: true, key: request.key } as BuiltinRpcContractMap[typeof rpcKey]['output']
       }
       if (rpcKey === 'llm/listModels') {
@@ -448,7 +461,7 @@ describe('@elysia-ai/plugin-llm three-page workbench', () => {
       | { sources: Array<{ sourceId: string }> }
       | undefined
     const afterDeleteSources = afterDeleteConfig?.sources ?? []
-    expect(afterDeleteSources.map((s) => s.sourceId)).toEqual(['openai-main'])
+    expect(afterDeleteSources.map((source) => source.sourceId)).toEqual(['openai-main'])
   })
 
   it('manages multi-protocol per-protocol keys, safe reused-key replacement, URL overrides, and matrix discoverModels', async () => {
@@ -602,5 +615,47 @@ describe('@elysia-ai/plugin-llm three-page workbench', () => {
     expect(savedConfig.customProtocols['openai-chat-completions-copy']?.spec.name).toBe(
       'OpenAI Chat 副本',
     )
+  })
+
+  it('recovers transparently on first click when replacing an API key bumps rev before updateEntry', async () => {
+    const harness = createLlmRpcHarness({
+      shouldBumpRevOnSetKey: true,
+      initialConfig: {
+        sources: [
+          {
+            sourceId: 'openai-main',
+            displayName: 'OpenAI 官方',
+            enabled: true,
+            baseUrl: 'https://api.openai.com',
+            protocols: [{ protocolId: 'openai-chat-completions', enabled: true }],
+            apiKeys: [
+              {
+                key: { masked: true, source: 'secret', ref: 'llm_openai-main_old', value: '***' },
+                enabled: true,
+              },
+            ],
+            models: ['gpt-4.1'],
+          },
+        ],
+        customProtocols: {},
+      },
+    })
+    renderWithProviders(<LlmSourcesManagerPane rpcClient={harness.rpcClient} />)
+
+    const row = await screen.findByTestId('llm-source-row-openai-main')
+    fireEvent.click(within(row).getByRole('button', { name: '编辑 OpenAI 官方' }))
+    const modal = await screen.findByTestId('llm-source-form-modal')
+
+    fireEvent.click(within(modal).getByRole('button', { name: '更换' }))
+    fireEvent.change(within(modal).getByLabelText('OpenAI Chat API Key 1'), {
+      target: { value: 'sk-rotated-key' },
+    })
+    fireEvent.click(within(modal).getByTestId('llm-source-save-btn'))
+
+    await waitFor(() => expect(screen.queryByTestId('llm-source-form-modal')).toBeNull())
+    expect(harness.setKeyCalls).toHaveLength(1)
+    expect(harness.updateEntryCalls).toHaveLength(2)
+    expect(harness.updateEntryCalls[0]?.expectedRev).toBe(INITIAL_REV)
+    expect(harness.updateEntryCalls[1]?.expectedRev).toBe(SECOND_REV)
   })
 })
