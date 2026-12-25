@@ -48,7 +48,16 @@ const IDENTITY_USERS_MERGED_EVENT = 'identity/users-merged' as const
 const REBIND_FAILURE_ID_PREFIX = 'rebind:'
 const MAX_REBIND_ERROR_LENGTH = 1_000
 const PAIRS_FINGERPRINT_ALGORITHM = 'sha256'
+const DIGEST_ENCODING_HEX = 'hex'
 const PAIRS_FINGERPRINT_SEPARATOR = '\0'
+const ACCOUNT_KEY_DELIMITER = ':'
+const WILDCARD_INVALIDATION_KEY = '*'
+const UNKNOWN_LISTENER_NAME = 'unknown'
+const DEFAULT_LISTENER_NAME = 'anonymous'
+const REPAIR_PLATFORM_NAME = 'repair'
+const LEVEL_ID_BLOCKED = 'blocked'
+const LEVEL_ID_MEMBER = 'member'
+const LEVEL_ID_GUEST = 'guest'
 const DEFAULT_MEMBER_RANK = 10
 const DEFAULT_GUEST_RANK = 0
 const DEFAULT_CACHE_MAX_SIZE = 10_000
@@ -355,7 +364,17 @@ interface RuntimeIdentityConfigExtension {
 
 interface CachedAccountEntry {
   readonly user: UserRecord
+  identityUsername: string
+  identityAvatarUrl: string | null
+  identityUpdatedAt: number
   readonly expiresAt: number
+}
+
+interface ProfileRefreshSnapshot {
+  readonly previousRefreshAt: number | undefined
+  readonly previousUsername: string
+  readonly previousAvatarUrl: string | null
+  readonly previousUpdatedAt: number
 }
 
 interface RawUserRow {
@@ -367,6 +386,12 @@ interface RawUserRow {
   readonly deleted_at: number | null
   readonly created_at: number
   readonly updated_at: number
+}
+
+interface RawAccountRow extends RawUserRow {
+  readonly identity_username: string
+  readonly identity_avatar_url: string | null
+  readonly identity_updated_at: number
 }
 
 /** Raw database row shape read from `identity_rebind_failures`. */
@@ -400,7 +425,7 @@ function computeMergedPairsFingerprint(pairs: readonly MergedUserPair[]): string
     )
     .sort()
     .join('\n')
-  return createHash(PAIRS_FINGERPRINT_ALGORITHM).update(canonicalLines).digest('hex')
+  return createHash(PAIRS_FINGERPRINT_ALGORITHM).update(canonicalLines).digest(DIGEST_ENCODING_HEX)
 }
 
 /**
@@ -417,27 +442,27 @@ export function parsePersistedRebindFailureRow(
   const decoded = decodeJsonbColumn(row.merged_pairs_json)
   const rawPairs = Array.isArray(decoded) ? decoded : []
   const mergedPairs: MergedUserPair[] = []
-  for (const item of rawPairs) {
+  for (const rawPair of rawPairs) {
     if (
-      isPlainRecord(item) &&
-      typeof item.fromUserId === 'string' &&
-      typeof item.toUserId === 'string'
+      isPlainRecord(rawPair) &&
+      typeof rawPair.fromUserId === 'string' &&
+      typeof rawPair.toUserId === 'string'
     ) {
       mergedPairs.push(
         Object.freeze({
-          fromUserId: asUserId(item.fromUserId),
-          toUserId: asUserId(item.toUserId),
-          platformUid: typeof item.platformUid === 'string' ? item.platformUid : '',
+          fromUserId: asUserId(rawPair.fromUserId),
+          toUserId: asUserId(rawPair.toUserId),
+          platformUid: typeof rawPair.platformUid === 'string' ? rawPair.platformUid : '',
         }),
       )
     }
   }
   return Object.freeze({
     id: row.id,
-    listenerName: row.listener_name.length > 0 ? row.listener_name : 'unknown',
+    listenerName: row.listener_name.length > 0 ? row.listener_name : UNKNOWN_LISTENER_NAME,
     errorMessage: sanitizeRebindErrorMessage(row.last_error),
-    fromPlatform: row.from_platform.length > 0 ? row.from_platform : 'repair',
-    toPlatform: row.to_platform.length > 0 ? row.to_platform : 'repair',
+    fromPlatform: row.from_platform.length > 0 ? row.from_platform : REPAIR_PLATFORM_NAME,
+    toPlatform: row.to_platform.length > 0 ? row.to_platform : REPAIR_PLATFORM_NAME,
     mergedPairs: Object.freeze(mergedPairs),
     retryCount: Number(row.retry_count),
     createdAt: Number(row.created_at),
@@ -446,7 +471,7 @@ export function parsePersistedRebindFailureRow(
 }
 
 function buildAccountCacheKey(platform: string, platformUid: string): string {
-  return `${encodeURIComponent(platform)}:${encodeURIComponent(platformUid)}`
+  return `${encodeURIComponent(platform)}${ACCOUNT_KEY_DELIMITER}${encodeURIComponent(platformUid)}`
 }
 
 function mapUserRow(row: RawUserRow): UserRecord {
@@ -460,6 +485,16 @@ function mapUserRow(row: RawUserRow): UserRecord {
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   })
+}
+
+function mapCachedAccountEntry(row: RawAccountRow, expiresAt: number): CachedAccountEntry {
+  return {
+    user: mapUserRow(row),
+    identityUsername: row.identity_username,
+    identityAvatarUrl: row.identity_avatar_url,
+    identityUpdatedAt: row.identity_updated_at,
+    expiresAt,
+  }
 }
 
 function isRestrictedAccount(user: { readonly flags: number; readonly level: number }): boolean {
@@ -487,7 +522,7 @@ function resolveLevelIdForRank(rank: number, levels: readonly PermissionLevelCon
   const exact = sorted.find((lvl) => lvl.rank === rank)
   if (exact !== undefined) return exact.id
 
-  let matchedId = rank <= 0 ? 'blocked' : 'member'
+  let matchedId = rank <= 0 ? LEVEL_ID_BLOCKED : LEVEL_ID_MEMBER
   for (const lvl of sorted) {
     if (lvl.rank <= rank) matchedId = lvl.id
   }
@@ -495,12 +530,14 @@ function resolveLevelIdForRank(rank: number, levels: readonly PermissionLevelCon
 }
 
 function resolveDefaultMemberRank(levels: readonly PermissionLevelConfig[]): number {
-  const member = levels.find((lvl) => lvl.tierAlias === 'member' || lvl.id === 'member')
+  const member = levels.find(
+    (lvl) => lvl.tierAlias === LEVEL_ID_MEMBER || lvl.id === LEVEL_ID_MEMBER,
+  )
   return member?.rank ?? DEFAULT_MEMBER_RANK
 }
 
 function resolveDefaultGuestRank(levels: readonly PermissionLevelConfig[]): number {
-  const guest = levels.find((lvl) => lvl.tierAlias === 'guest' || lvl.id === 'guest')
+  const guest = levels.find((lvl) => lvl.tierAlias === LEVEL_ID_GUEST || lvl.id === LEVEL_ID_GUEST)
   return guest?.rank ?? DEFAULT_GUEST_RANK
 }
 
@@ -651,13 +688,13 @@ export class IdentityServiceImpl extends Service implements IdentityService {
   async resolveAccount(platform: string, platformUid: string): Promise<UserRecord | null> {
     const cacheKey = buildAccountCacheKey(platform, platformUid)
     const cached = this.getCachedAccount(cacheKey, this.now())
-    if (cached !== null) return cached
+    if (cached !== null) return cached.user
 
     const row = await this.queryActiveAccountRow(platform, platformUid)
     if (row === null) return null
-    const user = mapUserRow(row)
-    this.setCachedAccount(cacheKey, user, this.now())
-    return user
+    const entry = mapCachedAccountEntry(row, this.now() + this.resolveCacheTtlMs())
+    this.setCachedAccount(cacheKey, entry)
+    return entry.user
   }
 
   /** @inheritdoc */
@@ -667,7 +704,7 @@ export class IdentityServiceImpl extends Service implements IdentityService {
     const cached = this.getCachedAccount(cacheKey, now)
     if (cached !== null) {
       this.scheduleThrottledProfileRefresh(cacheKey, cached, input, now)
-      return cached
+      return cached.user
     }
 
     const existingFlight = this.inFlightAccounts.get(cacheKey)
@@ -792,7 +829,7 @@ export class IdentityServiceImpl extends Service implements IdentityService {
     }
 
     this.bindCodeStore.commitPending(acquired.digest)
-    this.evictAccountKey(attemptKey)
+    this.evictAccountKey(attemptKey, true)
     this.evictUserCache(acquired.initiatorUserId)
     let rebindFailures: readonly IdentityMergeRebindFailure[] = Object.freeze([])
     if (mergedShadowUserId !== null) {
@@ -848,7 +885,7 @@ export class IdentityServiceImpl extends Service implements IdentityService {
     await this.upsertIdentityLinkRow(record)
 
     const cacheKey = buildAccountCacheKey(record.platform, record.platformUid)
-    this.evictAccountKey(cacheKey)
+    this.evictAccountKey(cacheKey, true)
     this.evictUserCache(record.userId)
     await this.publishIdentityInvalidation(cacheKey, record.boundAt)
     return record
@@ -867,7 +904,7 @@ export class IdentityServiceImpl extends Service implements IdentityService {
     if (unlinkedUserId === null) return false
 
     const cacheKey = buildAccountCacheKey(platform, platformUid)
-    this.evictAccountKey(cacheKey)
+    this.evictAccountKey(cacheKey, true)
     this.evictUserCache(unlinkedUserId)
     await this.publishIdentityInvalidation(cacheKey, this.now())
     return true
@@ -951,7 +988,7 @@ export class IdentityServiceImpl extends Service implements IdentityService {
 
     this.bindCodeStore.revokeForUser(userId)
     for (const key of releasedKeys) {
-      this.evictAccountKey(key)
+      this.evictAccountKey(key, true)
     }
     this.evictUserCache(userId)
     await this.publishIdentityInvalidation(userId, now)
@@ -975,7 +1012,7 @@ export class IdentityServiceImpl extends Service implements IdentityService {
   /** @inheritdoc */
   onUsersMerged(
     listener: (event: IdentityUsersMergedEvent) => Awaitable<void>,
-    listenerName = 'anonymous',
+    listenerName = DEFAULT_LISTENER_NAME,
   ): Disposable {
     const entry = Object.freeze({ name: listenerName, listener })
     const disposeEffect = this.ctx.effect(() => {
@@ -1004,8 +1041,8 @@ export class IdentityServiceImpl extends Service implements IdentityService {
       })
     }
     const event: IdentityUsersMergedEvent = Object.freeze({
-      fromPlatform: input.fromPlatform ?? 'repair',
-      toPlatform: input.toPlatform ?? 'repair',
+      fromPlatform: input.fromPlatform ?? REPAIR_PLATFORM_NAME,
+      toPlatform: input.toPlatform ?? REPAIR_PLATFORM_NAME,
       mergedPairs: normalizedPairs,
       timestamp: input.timestamp ?? this.now(),
     })
@@ -1042,7 +1079,7 @@ export class IdentityServiceImpl extends Service implements IdentityService {
       const pending = await this.listPendingRebindFailures()
       const targets =
         options?.failureId !== undefined
-          ? pending.filter((item) => item.id === options.failureId)
+          ? pending.filter((failure) => failure.id === options.failureId)
           : pending
       const registeredEntries = this.collectUsersMergedListenerEntries()
       const resolvedIds: string[] = []
@@ -1050,70 +1087,12 @@ export class IdentityServiceImpl extends Service implements IdentityService {
       const remainingFailures: PersistedIdentityRebindFailure[] = []
 
       for (const record of targets) {
-        const matchingEntries = registeredEntries.filter(
-          (entry) => entry.name === record.listenerName,
-        )
-        if (matchingEntries.length === 0) {
-          this.ctx
-            .logger(IDENTITY_LOGGER_SCOPE)
-            .warn(
-              { failureId: record.id, listenerName: record.listenerName },
-              'skipping pending identity rebind failure fail-closed: target listener is not registered in this process',
-            )
-          skippedMissingListenerIds.push(record.id)
-          remainingFailures.push(record)
-          continue
-        }
-
-        const now = this.now()
-        const event: IdentityUsersMergedEvent = Object.freeze({
-          fromPlatform: record.fromPlatform,
-          toPlatform: record.toPlatform,
-          mergedPairs: record.mergedPairs,
-          timestamp: now,
-        })
-        const failures = await this.invokeRebindListenerEntries(matchingEntries, event)
-        const nextRetryCount = record.retryCount + 1
-
-        if (failures.length === 0) {
-          const updated = await this.ctx.db.kysely
-            .updateTable('identity_rebind_failures')
-            .set({
-              status: IdentityRebindFailureStatus.RESOLVED,
-              retry_count: nextRetryCount,
-              last_error: '',
-              resolved_at: now,
-              updated_at: now,
-            })
-            .where('id', '=', record.id)
-            .where('status', '=', IdentityRebindFailureStatus.PENDING)
-            .executeTakeFirst()
-          if (Number(updated.numUpdatedRows) > 0) {
-            resolvedIds.push(record.id)
-          }
-          continue
-        }
-
-        const combinedError = sanitizeRebindErrorMessage(
-          failures.map((item) => `${item.listenerName}: ${item.errorMessage}`).join('; '),
-        )
-        await this.ctx.db.kysely
-          .updateTable('identity_rebind_failures')
-          .set({
-            retry_count: nextRetryCount,
-            last_error: combinedError,
-            updated_at: now,
-          })
-          .where('id', '=', record.id)
-          .where('status', '=', IdentityRebindFailureStatus.PENDING)
-          .execute()
-        remainingFailures.push(
-          Object.freeze({
-            ...record,
-            errorMessage: combinedError,
-            retryCount: nextRetryCount,
-            updatedAt: now,
-          }),
+        await this.retrySinglePendingRebind(
+          record,
+          registeredEntries,
+          resolvedIds,
+          skippedMissingListenerIds,
+          remainingFailures,
         )
       }
 
@@ -1124,6 +1103,81 @@ export class IdentityServiceImpl extends Service implements IdentityService {
         remainingFailures: Object.freeze(remainingFailures),
       })
     })
+  }
+
+  private async retrySinglePendingRebind(
+    record: PersistedIdentityRebindFailure,
+    registeredEntries: readonly {
+      readonly name: string
+      readonly invoke: (event: IdentityUsersMergedEvent) => Promise<void>
+    }[],
+    resolvedIds: string[],
+    skippedMissingListenerIds: string[],
+    remainingFailures: PersistedIdentityRebindFailure[],
+  ): Promise<void> {
+    const matchingEntries = registeredEntries.filter((entry) => entry.name === record.listenerName)
+    if (matchingEntries.length === 0) {
+      this.ctx
+        .logger(IDENTITY_LOGGER_SCOPE)
+        .warn(
+          { failureId: record.id, listenerName: record.listenerName },
+          'skipping pending identity rebind failure fail-closed: target listener is not registered in this process',
+        )
+      skippedMissingListenerIds.push(record.id)
+      remainingFailures.push(record)
+      return
+    }
+
+    const now = this.now()
+    const event: IdentityUsersMergedEvent = Object.freeze({
+      fromPlatform: record.fromPlatform,
+      toPlatform: record.toPlatform,
+      mergedPairs: record.mergedPairs,
+      timestamp: now,
+    })
+    const failures = await this.invokeRebindListenerEntries(matchingEntries, event)
+    const nextRetryCount = record.retryCount + 1
+
+    if (failures.length === 0) {
+      const updated = await this.ctx.db.kysely
+        .updateTable('identity_rebind_failures')
+        .set({
+          status: IdentityRebindFailureStatus.RESOLVED,
+          retry_count: nextRetryCount,
+          last_error: '',
+          resolved_at: now,
+          updated_at: now,
+        })
+        .where('id', '=', record.id)
+        .where('status', '=', IdentityRebindFailureStatus.PENDING)
+        .executeTakeFirst()
+      if (Number(updated.numUpdatedRows) > 0) {
+        resolvedIds.push(record.id)
+      }
+      return
+    }
+
+    const combinedError = sanitizeRebindErrorMessage(
+      failures.map((failure) => `${failure.listenerName}: ${failure.errorMessage}`).join('; '),
+    )
+    await this.ctx.db.kysely
+      .updateTable('identity_rebind_failures')
+      .set({
+        retry_count: nextRetryCount,
+        last_error: combinedError,
+        updated_at: now,
+      })
+      .where('id', '=', record.id)
+      .where('status', '=', IdentityRebindFailureStatus.PENDING)
+      .execute()
+    remainingFailures.push(
+      Object.freeze({
+        ...record,
+        errorMessage: combinedError,
+        retryCount: nextRetryCount,
+        updatedAt: now,
+      }),
+    )
   }
 
   private collectUsersMergedListenerEntries(): readonly {
@@ -1292,19 +1346,26 @@ export class IdentityServiceImpl extends Service implements IdentityService {
     )
     const now = this.now()
 
-    const user = await this.ctx.db.transaction(async (trx) => {
+    const outcome = await this.ctx.db.transaction(async (trx) => {
       const existing = await this.selectActiveAccountWithExecutor(
         trx,
         input.platform,
         input.platformUid,
       )
-      if (existing !== null) return mapUserRow(existing)
+      if (existing !== null) {
+        return { row: existing, isCreated: false }
+      }
       return this.insertProvisionedAccountInTx(trx, input, defaultRank, now)
     })
 
-    this.setCachedAccount(cacheKey, user, now)
-    this.recordProfileRefresh(cacheKey, now)
-    return user
+    const entry = mapCachedAccountEntry(outcome.row, now + this.resolveCacheTtlMs())
+    this.setCachedAccount(cacheKey, entry)
+    if (outcome.isCreated) {
+      this.recordProfileRefresh(cacheKey, now)
+    } else {
+      this.scheduleThrottledProfileRefresh(cacheKey, entry, input, now)
+    }
+    return entry.user
   }
 
   private async insertCandidateAccountRows(
@@ -1348,7 +1409,7 @@ export class IdentityServiceImpl extends Service implements IdentityService {
     input: ResolveOrCreateAccountInput,
     defaultRank: number,
     now: number,
-  ): Promise<UserRecord> {
+  ): Promise<{ readonly row: RawAccountRow; readonly isCreated: boolean }> {
     const candidateUserId = randomUUID()
     await this.insertCandidateAccountRows(trx, candidateUserId, input, defaultRank, now)
     const winner = await this.selectActiveAccountWithExecutor(
@@ -1364,10 +1425,11 @@ export class IdentityServiceImpl extends Service implements IdentityService {
         httpStatus: HTTP_STATUS_NOT_FOUND,
       })
     }
-    if (winner.id !== candidateUserId) {
+    const isCreated = winner.id === candidateUserId
+    if (!isCreated) {
       await trx.deleteFrom('users').where('id', '=', candidateUserId).execute()
     }
-    return mapUserRow(winner)
+    return { row: winner, isCreated }
   }
 
   private async assertCanUnlinkIdentityInTx(
@@ -1650,7 +1712,7 @@ export class IdentityServiceImpl extends Service implements IdentityService {
   private async queryActiveAccountRow(
     platform: string,
     platformUid: string,
-  ): Promise<RawUserRow | null> {
+  ): Promise<RawAccountRow | null> {
     return this.selectActiveAccountWithExecutor(this.ctx.db.kysely, platform, platformUid)
   }
 
@@ -1658,7 +1720,7 @@ export class IdentityServiceImpl extends Service implements IdentityService {
     executor: typeof this.ctx.db.kysely,
     platform: string,
     platformUid: string,
-  ): Promise<RawUserRow | null> {
+  ): Promise<RawAccountRow | null> {
     const row = await executor
       .selectFrom('identities')
       .innerJoin('users', 'identities.user_id', 'users.id')
@@ -1671,6 +1733,9 @@ export class IdentityServiceImpl extends Service implements IdentityService {
         'users.deleted_at',
         'users.created_at',
         'users.updated_at',
+        'identities.username as identity_username',
+        'identities.avatar_url as identity_avatar_url',
+        'identities.updated_at as identity_updated_at',
       ])
       .where('identities.platform', '=', platform)
       .where('identities.platform_uid', '=', platformUid)
@@ -1706,35 +1771,95 @@ export class IdentityServiceImpl extends Service implements IdentityService {
 
   private scheduleThrottledProfileRefresh(
     cacheKey: string,
-    cached: UserRecord,
+    account: CachedAccountEntry,
     input: ResolveOrCreateAccountInput,
     now: number,
   ): void {
-    const nextName = input.displayName
-    if (nextName === undefined || nextName === cached.displayName) return
+    const hasUsernameChange =
+      input.displayName !== undefined && input.displayName !== account.identityUsername
+    const hasAvatarChange =
+      input.avatarUrl !== undefined && input.avatarUrl !== account.identityAvatarUrl
+    if (!hasUsernameChange && !hasAvatarChange) return
+
     const minInterval = this.resolveProfileRefreshIntervalMs()
-    const lastRefresh = this.lastProfileRefreshAt.get(cacheKey)
-    if (lastRefresh !== undefined && now - lastRefresh < minInterval) {
-      this.lastProfileRefreshAt.delete(cacheKey)
-      this.lastProfileRefreshAt.set(cacheKey, lastRefresh)
+    const lastRefreshedAt = this.lastProfileRefreshAt.get(cacheKey) ?? account.identityUpdatedAt
+    if (now - lastRefreshedAt < minInterval) {
+      if (this.lastProfileRefreshAt.has(cacheKey)) {
+        this.lastProfileRefreshAt.delete(cacheKey)
+        this.lastProfileRefreshAt.set(cacheKey, lastRefreshedAt)
+      }
       return
     }
+
+    const snapshot: ProfileRefreshSnapshot = {
+      previousRefreshAt: this.lastProfileRefreshAt.get(cacheKey),
+      previousUsername: account.identityUsername,
+      previousAvatarUrl: account.identityAvatarUrl,
+      previousUpdatedAt: account.identityUpdatedAt,
+    }
+    const updateValues: {
+      username?: string
+      avatar_url?: string | null
+      updated_at: number
+    } = { updated_at: now }
+    if (hasUsernameChange && input.displayName !== undefined) {
+      updateValues.username = input.displayName
+      account.identityUsername = input.displayName
+    }
+    if (hasAvatarChange) {
+      const nextAvatarUrl = input.avatarUrl ?? null
+      updateValues.avatar_url = nextAvatarUrl
+      account.identityAvatarUrl = nextAvatarUrl
+    }
+    account.identityUpdatedAt = now
     this.recordProfileRefresh(cacheKey, now)
 
+    this.persistProfileRefreshAsync(cacheKey, account, input, updateValues, now, snapshot)
+  }
+
+  private persistProfileRefreshAsync(
+    cacheKey: string,
+    account: CachedAccountEntry,
+    input: ResolveOrCreateAccountInput,
+    updateValues: { username?: string; avatar_url?: string | null; updated_at: number },
+    refreshTimestamp: number,
+    snapshot: ProfileRefreshSnapshot,
+  ): void {
     void this.ctx.db
       .transaction(async (trx) => {
         await trx
           .updateTable('identities')
-          .set({ username: nextName, avatar_url: input.avatarUrl ?? null, updated_at: now })
+          .set(updateValues)
           .where('platform', '=', input.platform)
           .where('platform_uid', '=', input.platformUid)
           .execute()
       })
       .catch((error: unknown) => {
+        this.restoreProfileRefreshSnapshot(cacheKey, account, refreshTimestamp, snapshot)
         this.ctx
           .logger(IDENTITY_LOGGER_SCOPE)
           .debug({ err: error, cacheKey }, 'throttled identity profile refresh failed')
       })
+  }
+
+  private restoreProfileRefreshSnapshot(
+    cacheKey: string,
+    account: CachedAccountEntry,
+    refreshTimestamp: number,
+    snapshot: ProfileRefreshSnapshot,
+  ): void {
+    if (this.lastProfileRefreshAt.get(cacheKey) === refreshTimestamp) {
+      if (snapshot.previousRefreshAt === undefined) {
+        this.lastProfileRefreshAt.delete(cacheKey)
+      } else {
+        this.lastProfileRefreshAt.set(cacheKey, snapshot.previousRefreshAt)
+      }
+    }
+    if (account.identityUpdatedAt === refreshTimestamp) {
+      account.identityUsername = snapshot.previousUsername
+      account.identityAvatarUrl = snapshot.previousAvatarUrl
+      account.identityUpdatedAt = snapshot.previousUpdatedAt
+    }
   }
 
   private recordProfileRefresh(cacheKey: string, now: number): void {
@@ -1760,7 +1885,7 @@ export class IdentityServiceImpl extends Service implements IdentityService {
     }
   }
 
-  private getCachedAccount(cacheKey: string, now: number): UserRecord | null {
+  private getCachedAccount(cacheKey: string, now: number): CachedAccountEntry | null {
     const entry = this.accountCache.get(cacheKey)
     if (entry === undefined) return null
     if (entry.expiresAt <= now) {
@@ -1770,10 +1895,10 @@ export class IdentityServiceImpl extends Service implements IdentityService {
     // Refresh recency for LRU ordering.
     this.accountCache.delete(cacheKey)
     this.accountCache.set(cacheKey, entry)
-    return entry.user
+    return entry
   }
 
-  private setCachedAccount(cacheKey: string, user: UserRecord, now: number): void {
+  private setCachedAccount(cacheKey: string, entry: CachedAccountEntry): void {
     const maxSize = this.resolveCacheMaxSize()
     if (this.accountCache.has(cacheKey)) {
       this.accountCache.delete(cacheKey)
@@ -1782,17 +1907,20 @@ export class IdentityServiceImpl extends Service implements IdentityService {
       if (oldestKey !== undefined) this.evictAccountKey(oldestKey)
     }
 
-    this.accountCache.set(cacheKey, { user, expiresAt: now + this.resolveCacheTtlMs() })
-    let keysForUser = this.userCacheKeys.get(user.id)
+    this.accountCache.set(cacheKey, entry)
+    let keysForUser = this.userCacheKeys.get(entry.user.id)
     if (keysForUser === undefined) {
       keysForUser = new Set<string>()
-      this.userCacheKeys.set(user.id, keysForUser)
+      this.userCacheKeys.set(entry.user.id, keysForUser)
     }
     keysForUser.add(cacheKey)
   }
 
-  private evictAccountKey(cacheKey: string): void {
-    this.lastProfileRefreshAt.delete(cacheKey)
+  private evictAccountKey(cacheKey: string, shouldClearProfileRefresh = false): void {
+    // Retain lastProfileRefreshAt on routine TTL/LRU eviction so refresh throttling survives cache churn.
+    if (shouldClearProfileRefresh) {
+      this.lastProfileRefreshAt.delete(cacheKey)
+    }
     const existing = this.accountCache.get(cacheKey)
     if (existing === undefined) return
     this.accountCache.delete(cacheKey)
@@ -1814,7 +1942,7 @@ export class IdentityServiceImpl extends Service implements IdentityService {
   }
 
   private evictByInvalidationKey(key: string): void {
-    if (key === '*') {
+    if (key === WILDCARD_INVALIDATION_KEY) {
       this.accountCache.clear()
       this.userCacheKeys.clear()
       this.lastProfileRefreshAt.clear()
@@ -1822,7 +1950,7 @@ export class IdentityServiceImpl extends Service implements IdentityService {
     }
     if (key.trim().length === 0) return
     if (this.accountCache.has(key) || this.lastProfileRefreshAt.has(key)) {
-      this.evictAccountKey(key)
+      this.evictAccountKey(key, true)
       return
     }
     this.evictUserCache(asUserId(key))
@@ -1887,10 +2015,10 @@ export class IdentityServiceImpl extends Service implements IdentityService {
   ): Promise<MigratePlatformDomainResult> {
     const fromPlatform = input.fromPlatform.trim()
     const toPlatform = input.toPlatform.trim()
-    const dryRun = input.dryRun === true
+    const isDryRun = input.dryRun === true
     if (fromPlatform.length === 0 || toPlatform.length === 0 || fromPlatform === toPlatform) {
       return Object.freeze({
-        dryRun,
+        dryRun: isDryRun,
         migratedCount: 0,
         mergedCount: 0,
         migratedUids: Object.freeze([]),
@@ -1900,7 +2028,7 @@ export class IdentityServiceImpl extends Service implements IdentityService {
     }
 
     const nowMs = input.nowMs ?? this.now()
-    if (dryRun) {
+    if (isDryRun) {
       return this.previewPlatformDomainMigration(fromPlatform, toPlatform, input.shouldMigrateUid)
     }
 
@@ -1914,12 +2042,12 @@ export class IdentityServiceImpl extends Service implements IdentityService {
 
     let rebindFailures: readonly IdentityMergeRebindFailure[] = Object.freeze([])
     if (migratedCount > 0 || mergedCount > 0) {
-      this.evictByInvalidationKey('*')
-      await this.publishIdentityInvalidation('*', nowMs)
+      this.evictByInvalidationKey(WILDCARD_INVALIDATION_KEY)
+      await this.publishIdentityInvalidation(WILDCARD_INVALIDATION_KEY, nowMs)
       if (mergedCount > 0) {
         await this.ctx.db.invalidation.publish({
           entity: CacheInvalidationEntity.PERMISSION_POLICIES,
-          key: '*',
+          key: WILDCARD_INVALIDATION_KEY,
           originId: this.ctx.db.invalidation.originId,
           timestamp: nowMs,
         })
@@ -2029,67 +2157,96 @@ export class IdentityServiceImpl extends Service implements IdentityService {
 
       const candidates = legacyRows.filter((row) => shouldMigrateUid(row.platform_uid))
       for (const legacy of candidates) {
-        const existingTarget = await trx
-          .selectFrom('identities')
-          .select(['user_id'])
-          .where('platform', '=', toPlatform)
-          .where('platform_uid', '=', legacy.platform_uid)
-          .executeTakeFirst()
-
-        if (existingTarget === undefined) {
-          await trx
-            .updateTable('identities')
-            .set({ platform: toPlatform, updated_at: nowMs })
-            .where('platform', '=', fromPlatform)
-            .where('platform_uid', '=', legacy.platform_uid)
-            .execute()
-          migratedUids.push(legacy.platform_uid)
-          continue
-        }
-
-        if (existingTarget.user_id !== legacy.user_id) {
-          await this.mergeSplitUserRowInTrx(
-            trx,
-            legacy.user_id,
-            existingTarget.user_id,
-            fromPlatform,
-            nowMs,
-          )
-          mergedPairs.push(
-            Object.freeze({
-              fromUserId: asUserId(legacy.user_id),
-              toUserId: asUserId(existingTarget.user_id),
-              platformUid: legacy.platform_uid,
-            }),
-          )
-        }
-
-        await trx
-          .deleteFrom('identities')
-          .where('platform', '=', fromPlatform)
-          .where('platform_uid', '=', legacy.platform_uid)
-          .execute()
-
-        if (existingTarget.user_id !== legacy.user_id) {
-          const remaining = await trx
-            .selectFrom('identities')
-            .select('platform_uid')
-            .where('user_id', '=', legacy.user_id)
-            .executeTakeFirst()
-          if (remaining === undefined) {
-            await trx
-              .updateTable('users')
-              .set({ deleted_at: nowMs, updated_at: nowMs })
-              .where('id', '=', legacy.user_id)
-              .where('deleted_at', 'is', null)
-              .execute()
-          }
-        }
-        mergedCount += 1
+        const isMerged = await this.migrateOrMergeLegacyIdentityInTrx(
+          trx,
+          legacy,
+          fromPlatform,
+          toPlatform,
+          nowMs,
+          migratedUids,
+          mergedPairs,
+        )
+        if (isMerged) mergedCount += 1
       }
     })
 
     return { migratedUids, mergedPairs, mergedCount }
+  }
+
+  private async migrateOrMergeLegacyIdentityInTrx(
+    trx: Parameters<Parameters<typeof this.ctx.db.transaction>[0]>[0],
+    legacy: { readonly platform_uid: string; readonly user_id: string },
+    fromPlatform: string,
+    toPlatform: string,
+    nowMs: number,
+    migratedUids: string[],
+    mergedPairs: MergedUserPair[],
+  ): Promise<boolean> {
+    const existingTarget = await trx
+      .selectFrom('identities')
+      .select(['user_id'])
+      .where('platform', '=', toPlatform)
+      .where('platform_uid', '=', legacy.platform_uid)
+      .executeTakeFirst()
+
+    if (existingTarget === undefined) {
+      await trx
+        .updateTable('identities')
+        .set({ platform: toPlatform, updated_at: nowMs })
+        .where('platform', '=', fromPlatform)
+        .where('platform_uid', '=', legacy.platform_uid)
+        .execute()
+      migratedUids.push(legacy.platform_uid)
+      return false
+    }
+
+    const isSplitUser = existingTarget.user_id !== legacy.user_id
+    if (isSplitUser) {
+      await this.mergeSplitUserRowInTrx(
+        trx,
+        legacy.user_id,
+        existingTarget.user_id,
+        fromPlatform,
+        nowMs,
+      )
+      mergedPairs.push(
+        Object.freeze({
+          fromUserId: asUserId(legacy.user_id),
+          toUserId: asUserId(existingTarget.user_id),
+          platformUid: legacy.platform_uid,
+        }),
+      )
+    }
+
+    await trx
+      .deleteFrom('identities')
+      .where('platform', '=', fromPlatform)
+      .where('platform_uid', '=', legacy.platform_uid)
+      .execute()
+
+    if (isSplitUser) {
+      await this.softDeleteOrphanedLegacyUserInTrx(trx, legacy.user_id, nowMs)
+    }
+    return true
+  }
+
+  private async softDeleteOrphanedLegacyUserInTrx(
+    trx: Parameters<Parameters<typeof this.ctx.db.transaction>[0]>[0],
+    legacyUserId: string,
+    nowMs: number,
+  ): Promise<void> {
+    const remaining = await trx
+      .selectFrom('identities')
+      .select('platform_uid')
+      .where('user_id', '=', legacyUserId)
+      .executeTakeFirst()
+    if (remaining !== undefined) return
+    await trx
+      .updateTable('users')
+      .set({ deleted_at: nowMs, updated_at: nowMs })
+      .where('id', '=', legacyUserId)
+      .where('deleted_at', 'is', null)
+      .execute()
   }
 
   private async mergeSplitUserRowInTrx(

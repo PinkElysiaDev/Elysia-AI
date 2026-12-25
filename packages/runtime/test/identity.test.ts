@@ -40,6 +40,47 @@ const DEFAULT_MAX_STEPS = 24
 const DEFAULT_MAX_TURNS = 8
 const DEFAULT_TEMPERATURE = 0.7
 const DEFAULT_APPROVAL_TIMEOUT_MS = 300_000
+const PROFILE_CACHE_TTL_MS = 60_000
+const PROFILE_REFRESH_INTERVAL_MS = 3_600_000
+const BASE_PROFILE_EPOCH_MS = 1_700_000_000_000
+const PROFILE_POLL_TIMEOUT_MS = 2_000
+const PROFILE_POLL_INTERVAL_MS = 10
+const SHORT_ASYNC_SETTLE_MS = 20
+const ONE_SECOND_MS = 1_000
+
+interface IdentityProfileRow {
+  readonly username: string
+  readonly avatar_url: string | null
+  readonly updated_at: number
+}
+
+async function readIdentityProfileRow(
+  kernel: KernelHandle,
+  platform: string,
+  platformUid: string,
+): Promise<IdentityProfileRow> {
+  return kernel.root.db.kysely
+    .selectFrom('identities')
+    .select(['username', 'avatar_url', 'updated_at'])
+    .where('platform', '=', platform)
+    .where('platform_uid', '=', platformUid)
+    .executeTakeFirstOrThrow()
+}
+
+async function waitForIdentityProfileRow(
+  kernel: KernelHandle,
+  platform: string,
+  platformUid: string,
+  predicate: (row: IdentityProfileRow) => boolean,
+): Promise<IdentityProfileRow> {
+  const deadline = Date.now() + PROFILE_POLL_TIMEOUT_MS
+  while (Date.now() < deadline) {
+    const row = await readIdentityProfileRow(kernel, platform, platformUid)
+    if (predicate(row)) return row
+    await new Promise((resolve) => setTimeout(resolve, PROFILE_POLL_INTERVAL_MS))
+  }
+  return readIdentityProfileRow(kernel, platform, platformUid)
+}
 
 function createTestRootConfig(): ElysiaRootConfig {
   return {
@@ -556,7 +597,9 @@ describe('IdentityService single-flight provisioning, golden removal, atomic fla
       .execute()
 
     const admins = await identity.listAdminIdentities(ADMIN_RANK)
-    expect(admins.map((item) => ({ userId: item.userId, platformUid: item.platformUid }))).toEqual([
+    expect(
+      admins.map((admin) => ({ userId: admin.userId, platformUid: admin.platformUid })),
+    ).toEqual([
       { userId: owner.id, platformUid: 'dc-owner' },
       { userId: admin.id, platformUid: 'qq-admin' },
     ])
@@ -658,5 +701,110 @@ describe('IdentityService single-flight provisioning, golden removal, atomic fla
     expect(second.migratedCount).toBe(0)
     expect(second.mergedCount).toBe(0)
     expect(emittedEvents).toHaveLength(1)
+  })
+
+  it('refreshes identities.username and identities.avatar_url after cache TTL and refresh interval elapse', async () => {
+    let currentNow = BASE_PROFILE_EPOCH_MS
+
+    const { kernel, identity } = await setupIdentityStack({
+      cacheTtlMs: PROFILE_CACHE_TTL_MS,
+      profileRefreshIntervalMs: PROFILE_REFRESH_INTERVAL_MS,
+      now: () => currentNow,
+    })
+
+    // Initial provisioning sets username, avatar_url, and updated_at at t0.
+    const initialUser = await identity.resolveOrCreateAccount({
+      platform: 'onebot',
+      platformUid: 'r05_user',
+      displayName: 'OldNick',
+      avatarUrl: 'https://cdn.example/old.png',
+    })
+    expect(await readIdentityProfileRow(kernel, 'onebot', 'r05_user')).toEqual({
+      username: 'OldNick',
+      avatar_url: 'https://cdn.example/old.png',
+      updated_at: currentNow,
+    })
+
+    // Cache TTL expires at t0 + 61s; reading existing row must NOT reset the 1h throttle window.
+    currentNow += PROFILE_CACHE_TTL_MS + ONE_SECOND_MS
+    await identity.resolveOrCreateAccount({
+      platform: 'onebot',
+      platformUid: 'r05_user',
+      displayName: 'InterimNick',
+      avatarUrl: 'https://cdn.example/old.png',
+    })
+    await new Promise((resolve) => setTimeout(resolve, SHORT_ASYNC_SETTLE_MS))
+    expect((await readIdentityProfileRow(kernel, 'onebot', 'r05_user')).username).toBe('OldNick')
+
+    // Once 1h passes from t0 (even though cache expired again), updated nickname persists.
+    const nickRefreshAt = BASE_PROFILE_EPOCH_MS + PROFILE_REFRESH_INTERVAL_MS + ONE_SECOND_MS
+    currentNow = nickRefreshAt
+    await identity.resolveOrCreateAccount({
+      platform: 'onebot',
+      platformUid: 'r05_user',
+      displayName: 'NewNick',
+      avatarUrl: 'https://cdn.example/old.png',
+    })
+    expect(
+      await waitForIdentityProfileRow(
+        kernel,
+        'onebot',
+        'r05_user',
+        (row) => row.username === 'NewNick',
+      ),
+    ).toEqual({
+      username: 'NewNick',
+      avatar_url: 'https://cdn.example/old.png',
+      updated_at: nickRefreshAt,
+    })
+
+    // Avatar-only change after another TTL + 1h window updates identities.avatar_url even when displayName is unchanged.
+    const avatarRefreshAt = nickRefreshAt + PROFILE_REFRESH_INTERVAL_MS + ONE_SECOND_MS
+    currentNow = avatarRefreshAt
+    await identity.resolveOrCreateAccount({
+      platform: 'onebot',
+      platformUid: 'r05_user',
+      displayName: 'NewNick',
+      avatarUrl: 'https://cdn.example/new.png',
+    })
+    expect(
+      await waitForIdentityProfileRow(
+        kernel,
+        'onebot',
+        'r05_user',
+        (row) => row.avatar_url === 'https://cdn.example/new.png',
+      ),
+    ).toEqual({
+      username: 'NewNick',
+      avatar_url: 'https://cdn.example/new.png',
+      updated_at: avatarRefreshAt,
+    })
+
+    // Even when users.display_name already matches input.displayName, drifted identities.username still refreshes.
+    await kernel.root.db.kysely
+      .updateTable('users')
+      .set({ display_name: 'DriftedNick' })
+      .where('id', '=', initialUser.id)
+      .execute()
+    const driftRefreshAt = avatarRefreshAt + PROFILE_REFRESH_INTERVAL_MS + ONE_SECOND_MS
+    currentNow = driftRefreshAt
+    await identity.resolveOrCreateAccount({
+      platform: 'onebot',
+      platformUid: 'r05_user',
+      displayName: 'DriftedNick',
+      avatarUrl: 'https://cdn.example/new.png',
+    })
+    expect(
+      await waitForIdentityProfileRow(
+        kernel,
+        'onebot',
+        'r05_user',
+        (row) => row.username === 'DriftedNick',
+      ),
+    ).toEqual({
+      username: 'DriftedNick',
+      avatar_url: 'https://cdn.example/new.png',
+      updated_at: driftRefreshAt,
+    })
   })
 })

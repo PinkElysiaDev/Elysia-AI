@@ -28,7 +28,7 @@ import {
   ProtocolService,
   type SendOptions,
 } from '@elysia-ai/protocol'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { z } from 'zod'
 import {
   ChannelRoutingMode,
@@ -63,6 +63,7 @@ const DEFAULT_MAX_STEPS = 24
 const DEFAULT_MAX_TURNS = 8
 const DEFAULT_TEMPERATURE = 0.7
 const DEFAULT_APPROVAL_TIMEOUT_MS = 300_000
+const LONG_DM_REPEAT_COUNT = 12
 
 const DEFAULT_BOT_CAPS: BotCapabilities = Object.freeze({
   streamingEdit: false,
@@ -914,5 +915,64 @@ describe('CommandService (ctx.commands)', () => {
     expect(() => ctx.commands.resolve([h.text('/halp "unterminated')])).toThrowError(
       expect.objectContaining({ code: CommandErrorCode.INVALID_ARGS }),
     )
+  })
+
+  it('R09: skips fuzzy catalog scan on prefixless DMs while keeping exact DM commands and prefixed typo suggestions', async () => {
+    const { ctx, bot } = await createCommandsHarness({ directNeedsPrefix: false })
+    const fallbackTexts: string[] = []
+    let pingCount = 0
+
+    ctx.commands.register({
+      name: 'ping',
+      description: 'Health check',
+      handler: () => {
+        pingCount += 1
+        return 'pong'
+      },
+    })
+    ctx.runtime.middleware(
+      async (session, next) => {
+        fallbackTexts.push(session.text)
+        return next()
+      },
+      { order: MiddlewareOrder.BUSINESS },
+    )
+
+    const fuzzySpy = vi.spyOn(
+      ctx.commands as unknown as {
+        computeBestTriggerDistance: (
+          attemptedLower: string,
+          entry: unknown,
+          maxDistance: number,
+        ) => number | null
+      },
+      'computeBestTriggerDistance',
+    )
+
+    try {
+      const longParagraph =
+        '今天天气真不错，我想和你聊聊关于人工智能、系统架构以及日常生活的各种话题。'.repeat(
+          LONG_DM_REPEAT_COUNT,
+        )
+      expect(ctx.commands.resolve([h.text(longParagraph)], { isDirect: true })).toBeNull()
+      await ctx.runtime.dispatchInbound(makeCommandEvent({ isDirect: true, text: longParagraph }))
+      expect(fuzzySpy).not.toHaveBeenCalled()
+      expect(fallbackTexts).toEqual([longParagraph])
+
+      // Exact prefixless DM commands execute normally without entering fuzzy scanning.
+      await ctx.runtime.dispatchInbound(makeCommandEvent({ isDirect: true, text: 'ping' }))
+      await ctx.runtime.dispatchInbound(makeCommandEvent({ isDirect: true, text: 'help' }))
+      expect(pingCount).toBe(1)
+      expect(bot.sent[0]).toBe('pong')
+      expect(bot.sent[1]).toContain('ping')
+      expect(fuzzySpy).not.toHaveBeenCalled()
+
+      // Explicit-prefix typos still trigger fuzzy suggestions.
+      await ctx.runtime.dispatchInbound(makeCommandEvent({ isDirect: true, text: '/hlep' }))
+      expect(fuzzySpy).toHaveBeenCalled()
+      expect(bot.sent[2]).toContain('/help')
+    } finally {
+      fuzzySpy.mockRestore()
+    }
   })
 })

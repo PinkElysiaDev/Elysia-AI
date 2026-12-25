@@ -52,7 +52,14 @@ import {
 const COMMANDS_SERVICE_KEY = 'commands' as const
 const COMMANDS_LOGGER_SCOPE = 'commands'
 const COMMANDS_EFFECT_LABEL = 'commands:lifecycle'
+const REGISTRY_CHANGE_EFFECT_LABEL = 'commands:onRegistryChange'
+const INVOCATION_SIGNAL_EFFECT_LABEL = 'commands:invocation-signal'
 const PROTOCOL_INTERACTION_EVENT = 'protocol/interaction' as const
+const DEFAULT_OWNER_PLUGIN_ID = 'unknown'
+const AT_ELEMENT_USER_TYPE = 'user'
+const LEVEL_ID_BLOCKED = 'blocked'
+const LEVEL_ID_MEMBER = 'member'
+const LEVEL_ID_GUEST = 'guest'
 const DEFAULT_COMMAND_PREFIX = '/'
 const DEFAULT_FUZZY_MAX_DISTANCE = 2
 const MIN_FUZZY_DISTANCE = 1
@@ -331,8 +338,8 @@ interface RegisteredCommand {
   readonly args?: z.ZodObject
   readonly requiredCapabilities: readonly string[]
   readonly usage?: string
-  readonly hidden: boolean
-  readonly nativeSlash: boolean
+  readonly isHidden: boolean
+  readonly isNativeSlash: boolean
   readonly exposedTool: ExposedCommandToolDescriptor | null
   readonly ownerCtx: Context
   readonly handler: (
@@ -368,7 +375,9 @@ function deriveOwnerPluginId(ctx: Context): string {
   const scopedPluginId = getScopedPluginId(ctx)
   if (scopedPluginId !== undefined && scopedPluginId.length > 0) return scopedPluginId
   const fiberName = ctx.fiber?.name
-  return typeof fiberName === 'string' && fiberName.trim().length > 0 ? fiberName : 'unknown'
+  return typeof fiberName === 'string' && fiberName.trim().length > 0
+    ? fiberName
+    : DEFAULT_OWNER_PLUGIN_ID
 }
 
 function deriveDefaultToolName(normalizedName: string): string {
@@ -461,7 +470,7 @@ function validateAndBuildExposedTool(
 function isSelfAtElement(element: Element, selfBotId: string | undefined): boolean {
   if (selfBotId === undefined || element.type !== ElementType.AT) return false
   const attrs = element.attrs as { readonly id?: string; readonly type?: string }
-  return attrs.id === selfBotId && (attrs.type === undefined || attrs.type === 'user')
+  return attrs.id === selfBotId && (attrs.type === undefined || attrs.type === AT_ELEMENT_USER_TYPE)
 }
 
 function stripLeadingSelfMentions(
@@ -470,14 +479,14 @@ function stripLeadingSelfMentions(
 ): readonly Element[] {
   let cursor = 0
   while (cursor < elements.length) {
-    const item = elements[cursor]
-    if (item === undefined) break
-    if (isSelfAtElement(item, selfBotId)) {
+    const element = elements[cursor]
+    if (element === undefined) break
+    if (isSelfAtElement(element, selfBotId)) {
       cursor += 1
       continue
     }
-    if (item.type === ElementType.TEXT) {
-      const content = String((item.attrs as { readonly content?: string }).content ?? '')
+    if (element.type === ElementType.TEXT) {
+      const content = String((element.attrs as { readonly content?: string }).content ?? '')
       if (content.trim().length === 0) {
         cursor += 1
         continue
@@ -536,9 +545,14 @@ function extractLeadingUnquotedCommandWord(elements: readonly Element[]): string
   return null
 }
 
-function computeDamerauLevenshtein(source: string, target: string): number {
+function computeDamerauLevenshtein(
+  source: string,
+  target: string,
+  maxDistance = Number.POSITIVE_INFINITY,
+): number {
   const lenA = source.length
   const lenB = target.length
+  if (Math.abs(lenA - lenB) > maxDistance) return maxDistance + 1
   if (lenA === 0) return lenB
   if (lenB === 0) return lenA
 
@@ -555,10 +569,11 @@ function computeDamerauLevenshtein(source: string, target: string): number {
   }
 
   for (let i = 1; i <= lenA; i += 1) {
+    const prevRow = matrix[i - 1] as number[]
+    const currRow = matrix[i] as number[]
+    let rowMin = currRow[0] ?? i
     for (let j = 1; j <= lenB; j += 1) {
       const cost = source[i - 1] === target[j - 1] ? 0 : 1
-      const prevRow = matrix[i - 1] as number[]
-      const currRow = matrix[i] as number[]
       let best = Math.min(
         (prevRow[j] ?? 0) + 1,
         (currRow[j - 1] ?? 0) + 1,
@@ -569,18 +584,23 @@ function computeDamerauLevenshtein(source: string, target: string): number {
         best = Math.min(best, (prevPrevRow[j - 2] ?? 0) + 1)
       }
       currRow[j] = best
+      if (best < rowMin) rowMin = best
     }
+    // For OSA distance, rowMin > maxDistance implies every cell in later rows also exceeds maxDistance.
+    if (rowMin > maxDistance) return maxDistance + 1
   }
   return (matrix[lenA] as number[])[lenB] ?? Math.max(lenA, lenB)
+}
+
+function isElementRecord(value: unknown): value is Element {
+  return isPlainRecord(value) && typeof value.type === 'string' && isPlainRecord(value.attrs)
 }
 
 function projectHandlerOutputToFragment(raw: CommandHandlerOutput | undefined): Fragment | null {
   if (raw === undefined || raw === null) return null
   if (typeof raw === 'string') return raw
   if (Array.isArray(raw)) return raw as readonly Element[]
-  if (isPlainRecord(raw) && typeof raw.type === 'string' && isPlainRecord(raw.attrs)) {
-    return raw as unknown as Element
-  }
+  if (isElementRecord(raw)) return raw
   return JSON.stringify(raw)
 }
 
@@ -593,9 +613,8 @@ function projectHandlerOutputToText(raw: CommandHandlerOutput | undefined): {
   if (Array.isArray(raw)) {
     return { output: raw as readonly Element[], text: h.toPlainText(raw as readonly Element[]) }
   }
-  if (isPlainRecord(raw) && typeof raw.type === 'string' && isPlainRecord(raw.attrs)) {
-    const element = raw as unknown as Element
-    return { output: element, text: h.toPlainText(element) }
+  if (isElementRecord(raw)) {
+    return { output: raw, text: h.toPlainText(raw) }
   }
   return { output: raw as Record<string, unknown>, text: JSON.stringify(raw) }
 }
@@ -606,7 +625,7 @@ function resolveFuzzyMaxDistance(raw: number | undefined): number {
 }
 
 function resolveSlashGuestRank(levels: readonly PermissionLevelDef[]): number {
-  const guest = levels.find((lvl) => lvl.tierAlias === 'guest' || lvl.id === 'guest')
+  const guest = levels.find((lvl) => lvl.tierAlias === LEVEL_ID_GUEST || lvl.id === LEVEL_ID_GUEST)
   return guest?.rank ?? DEFAULT_SLASH_GUEST_RANK
 }
 
@@ -615,7 +634,7 @@ function resolveLevelIdForRank(rank: number, levels: readonly PermissionLevelDef
   const exact = sorted.find((lvl) => lvl.rank === rank)
   if (exact !== undefined) return exact.id
 
-  let matchedId = rank <= 0 ? 'blocked' : 'member'
+  let matchedId = rank <= 0 ? LEVEL_ID_BLOCKED : LEVEL_ID_MEMBER
   for (const lvl of sorted) {
     if (lvl.rank <= rank) matchedId = lvl.id
   }
@@ -851,7 +870,7 @@ export class CommandServiceImpl extends Service implements CommandService {
       return () => {
         this.registryListeners.delete(listener)
       }
-    }, 'commands:onRegistryChange')
+    }, REGISTRY_CHANGE_EFFECT_LABEL)
 
     return () => {
       disposeEffect()
@@ -864,7 +883,7 @@ export class CommandServiceImpl extends Service implements CommandService {
   ): Promise<SyncNativeCommandsResult> {
     const descriptors: NativeSlashDescriptor[] = []
     for (const entry of this.commandsByName.values()) {
-      if (!entry.nativeSlash) continue
+      if (!entry.isNativeSlash) continue
       descriptors.push(
         Object.freeze({
           name: entry.name,
@@ -897,16 +916,16 @@ export class CommandServiceImpl extends Service implements CommandService {
     readonly session?: InboundSession
   }): readonly CommandListItem[] {
     const deps = this.getDeps()
-    const items: CommandListItem[] = []
+    const commands: CommandListItem[] = []
     for (const entry of this.commandsByName.values()) {
-      if (filter?.includeHidden !== true && entry.hidden) continue
       if (
-        filter?.session !== undefined &&
-        !deps.filters.matchesContext(entry.ownerCtx, filter.session)
+        (filter?.includeHidden !== true && entry.isHidden) ||
+        (filter?.session !== undefined &&
+          !deps.filters.matchesContext(entry.ownerCtx, filter.session))
       ) {
         continue
       }
-      items.push(
+      commands.push(
         Object.freeze({
           name: entry.name,
           aliases: entry.aliases,
@@ -917,7 +936,7 @@ export class CommandServiceImpl extends Service implements CommandService {
         }),
       )
     }
-    return Object.freeze(items.sort((a, b) => a.name.localeCompare(b.name)))
+    return Object.freeze(commands.sort((a, b) => a.name.localeCompare(b.name)))
   }
 
   private getDeps(): CommandDependencyServices {
@@ -993,8 +1012,8 @@ export class CommandServiceImpl extends Service implements CommandService {
       /* check-capabilities: dynamic */
       requiredCapabilities,
       usage: spec.usage,
-      hidden: spec.hidden === true,
-      nativeSlash: spec.nativeSlash === true,
+      isHidden: spec.hidden === true,
+      isNativeSlash: spec.nativeSlash === true,
       exposedTool,
       ownerCtx,
       handler: spec.handler as unknown as RegisteredCommand['handler'],
@@ -1128,7 +1147,8 @@ export class CommandServiceImpl extends Service implements CommandService {
     if (stripped === null) return null
 
     const leadingWord = extractLeadingUnquotedCommandWord(stripped.elements)
-    if (leadingWord === null || !this.hasLeadingCommandCandidate(leadingWord)) {
+    const hasExplicitPrefix = stripped.matchedPrefix !== null
+    if (leadingWord === null || !this.hasLeadingCommandCandidate(leadingWord, hasExplicitPrefix)) {
       return null
     }
 
@@ -1136,7 +1156,7 @@ export class CommandServiceImpl extends Service implements CommandService {
     try {
       tokens = tokenizeCommandElements(stripped.elements)
     } catch (error: unknown) {
-      if (stripped.matchedPrefix === null) return null
+      if (!hasExplicitPrefix) return null
       throw error
     }
 
@@ -1149,19 +1169,26 @@ export class CommandServiceImpl extends Service implements CommandService {
     }
   }
 
-  private hasLeadingCommandCandidate(wordLower: string): boolean {
-    if (this.trieRoot.children.has(wordLower)) return true
-    const cfg = this.getRuntimeConfig()
-    const isFuzzyEnabled = this.options.fuzzySuggestEnabled ?? cfg.fuzzySuggest?.enabled ?? true
-    if (!isFuzzyEnabled) return false
+  private isFuzzySuggestEnabled(): boolean {
+    return this.options.fuzzySuggestEnabled ?? this.getRuntimeConfig().fuzzySuggest?.enabled ?? true
+  }
 
-    const maxDistance = resolveFuzzyMaxDistance(
-      this.options.fuzzySuggestMaxDistance ?? cfg.fuzzySuggest?.maxDistance,
+  private resolveEffectiveFuzzyMaxDistance(): number {
+    return resolveFuzzyMaxDistance(
+      this.options.fuzzySuggestMaxDistance ?? this.getRuntimeConfig().fuzzySuggest?.maxDistance,
     )
+  }
+
+  private hasLeadingCommandCandidate(wordLower: string, hasExplicitPrefix: boolean): boolean {
+    if (this.trieRoot.children.has(wordLower)) return true
+    // Prefixless messages never emit fuzzy typo suggestions, so skip the catalog edit-distance scan.
+    if (!hasExplicitPrefix || !this.isFuzzySuggestEnabled()) return false
+
+    const maxDistance = this.resolveEffectiveFuzzyMaxDistance()
     for (const entry of this.commandsByName.values()) {
-      if (entry.hidden) continue
-      const bestDistance = this.computeBestTriggerDistance(wordLower, entry)
-      if (bestDistance !== null && bestDistance <= maxDistance) return true
+      if (entry.isHidden) continue
+      const bestDistance = this.computeBestTriggerDistance(wordLower, entry, maxDistance)
+      if (bestDistance !== null) return true
     }
     return false
   }
@@ -1373,7 +1400,7 @@ export class CommandServiceImpl extends Service implements CommandService {
           isOwnerDisposing = true
           controller.abort()
         }
-      }, 'commands:invocation-signal')
+      }, INVOCATION_SIGNAL_EFFECT_LABEL)
       disposeOwnerEffect = () => {
         if (!isOwnerDisposing) dispose()
       }
@@ -1392,9 +1419,7 @@ export class CommandServiceImpl extends Service implements CommandService {
   }
 
   private async buildFuzzySuggestion(session: InboundSession): Promise<Fragment | null> {
-    const cfg = this.getRuntimeConfig()
-    const isEnabled = this.options.fuzzySuggestEnabled ?? cfg.fuzzySuggest?.enabled ?? true
-    if (!isEnabled || session.observeOnly) return null
+    if (!this.isFuzzySuggestEnabled() || session.observeOnly) return null
 
     const prefixes = this.getCommandPrefixes()
     const stripped = stripCommandPrefixFromElements(
@@ -1409,9 +1434,7 @@ export class CommandServiceImpl extends Service implements CommandService {
     const attempted = h.toPlainText(stripped.elements).trim().split(WHITESPACE_SPLIT_PATTERN)[0]
     if (attempted === undefined || attempted.length === 0) return null
 
-    const maxDistance = resolveFuzzyMaxDistance(
-      this.options.fuzzySuggestMaxDistance ?? cfg.fuzzySuggest?.maxDistance,
-    )
+    const maxDistance = this.resolveEffectiveFuzzyMaxDistance()
     const candidates = await this.findAuthorizedFuzzyCandidates(
       attempted.toLowerCase(),
       session,
@@ -1435,8 +1458,7 @@ export class CommandServiceImpl extends Service implements CommandService {
     const scored: { readonly name: string; readonly distance: number }[] = []
 
     for (const entry of this.commandsByName.values()) {
-      if (entry.hidden) continue
-      if (!deps.filters.matchesContext(entry.ownerCtx, session)) continue
+      if (entry.isHidden || !deps.filters.matchesContext(entry.ownerCtx, session)) continue
       const isPermitted = await this.checkEntryCapabilities(
         entry,
         session.principal,
@@ -1444,24 +1466,27 @@ export class CommandServiceImpl extends Service implements CommandService {
       )
       if (!isPermitted) continue
 
-      const bestDistance = this.computeBestTriggerDistance(attemptedLower, entry)
-      if (bestDistance !== null && bestDistance <= maxDistance) {
+      const bestDistance = this.computeBestTriggerDistance(attemptedLower, entry, maxDistance)
+      if (bestDistance !== null) {
         scored.push({ name: entry.name, distance: bestDistance })
       }
     }
 
     scored.sort((a, b) => a.distance - b.distance || a.name.localeCompare(b.name))
-    return scored.slice(0, MAX_FUZZY_SUGGESTIONS).map((item) => item.name)
+    return scored.slice(0, MAX_FUZZY_SUGGESTIONS).map((candidate) => candidate.name)
   }
 
   private computeBestTriggerDistance(
     attemptedLower: string,
     entry: RegisteredCommand,
+    maxDistance: number,
   ): number | null {
     let best: number | null = null
     const triggers = [entry.name, ...entry.aliases]
     for (const trigger of triggers) {
-      const distance = computeDamerauLevenshtein(attemptedLower, trigger)
+      if (Math.abs(attemptedLower.length - trigger.length) > maxDistance) continue
+      const distance = computeDamerauLevenshtein(attemptedLower, trigger, maxDistance)
+      if (distance > maxDistance) continue
       const maxLen = Math.max(attemptedLower.length, trigger.length)
       const similarity = maxLen === 0 ? 0 : 1 - distance / maxLen
       if (distance >= MIN_FUZZY_DISTANCE && similarity >= MIN_FUZZY_SIMILARITY) {
@@ -1626,8 +1651,9 @@ export class CommandServiceImpl extends Service implements CommandService {
     prefix: string,
     inv: CommandInvocationContext<unknown>,
   ): Promise<string> {
-    const normalized = normalizeCommandSegments(rawQuery).join(' ')
-    const entry = this.lookupExactTrieEntry(normalizeCommandSegments(rawQuery))
+    const segments = normalizeCommandSegments(rawQuery)
+    const normalized = segments.join(' ')
+    const entry = this.lookupExactTrieEntry(segments)
     if (entry === null || !(await this.isCommandVisibleToInvocation(entry, inv))) {
       return inv.t('runtime.command.notFound', { commandName: normalized || rawQuery })
     }
@@ -1639,10 +1665,9 @@ export class CommandServiceImpl extends Service implements CommandService {
     entry: RegisteredCommand,
     inv: CommandInvocationContext<unknown>,
   ): Promise<boolean> {
-    if (entry.hidden) return false
     if (
-      inv.session !== null &&
-      !this.getDeps().filters.matchesContext(entry.ownerCtx, inv.session)
+      entry.isHidden ||
+      (inv.session !== null && !this.getDeps().filters.matchesContext(entry.ownerCtx, inv.session))
     ) {
       return false
     }
