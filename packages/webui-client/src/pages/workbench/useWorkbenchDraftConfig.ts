@@ -10,7 +10,7 @@ import {
   type SchemaFormNotifyFn,
 } from '../../components/schema-form/index.ts'
 import { extractErrorMessage } from '../../lib/display-labels.ts'
-import type { UnsavedDraftChangeItem } from '../../lib/store.ts'
+import { type UnsavedDraftChangeItem, useStudioStore } from '../../lib/store.ts'
 import {
   computeSchemaDraftChanges,
   type SchemaFieldLocateTarget,
@@ -22,6 +22,7 @@ import { deriveSuggestedEntryId, JSON_INDENT_SPACES } from './helpers.ts'
 const EMPTY_CONFIG_JSON = '{}'
 const CONFIG_ROOT_ERROR_MESSAGE = '配置根节点必须是 JSON 对象'
 const JSON_SYNTAX_ERROR_MESSAGE = 'JSON 语法错误'
+const JSON_RETURN_TO_FORM_ERROR_PREFIX = '当前 JSON 无法解析，请修正后再返回表单：'
 const DRAFT_ENTRY_ID_CHANGE_ID = '__entry_id__'
 const DRAFT_ENTRY_ID_LABEL = '新实例 ID'
 const DRAFT_ENTRY_ID_SECTION_TITLE = '实例创建'
@@ -46,6 +47,64 @@ function parseDraftConfigJson(
       isOk: false,
       error: extractErrorMessage(error, JSON_SYNTAX_ERROR_MESSAGE),
     }
+  }
+}
+
+function useWorkbenchLocateController(params: {
+  readonly jsonParseError: string | null
+  readonly onEnsureConfigTab?: () => void
+  readonly setIsJsonSourceOpen: (isOpen: boolean) => void
+}) {
+  const { jsonParseError, onEnsureConfigTab, setIsJsonSourceOpen } = params
+  const [locateRequest, setLocateRequest] = useState<SchemaFormLocateRequest | null>(null)
+  const locateNonceRef = useRef(0)
+
+  const requestLocateField = useCallback(
+    (target: SchemaFieldLocateTarget): void => {
+      onEnsureConfigTab?.()
+      if (jsonParseError === null) setIsJsonSourceOpen(false)
+      locateNonceRef.current += 1
+      setLocateRequest({
+        nonce: locateNonceRef.current,
+        kind: 'field',
+        targetId: target.dottedPath,
+        groupId: target.groupId,
+        isAdvanced: target.isAdvanced,
+      })
+    },
+    [jsonParseError, onEnsureConfigTab, setIsJsonSourceOpen],
+  )
+
+  const requestLocateJson = useCallback((): void => {
+    onEnsureConfigTab?.()
+    setIsJsonSourceOpen(true)
+    scrollAndPulseElement(JSON_SOURCE_TEXTAREA_SELECTOR)
+  }, [onEnsureConfigTab, setIsJsonSourceOpen])
+
+  const requestLocateEntryId = useCallback((): void => {
+    onEnsureConfigTab?.()
+    scrollAndPulseElement(ENTRY_ID_INPUT_SELECTOR)
+  }, [onEnsureConfigTab])
+
+  const requestLocateSection = useCallback(
+    (section: { readonly id: string; readonly isAdvanced?: boolean }): void => {
+      locateNonceRef.current += 1
+      setLocateRequest({
+        nonce: locateNonceRef.current,
+        kind: 'section',
+        targetId: section.id,
+        isAdvanced: Boolean(section.isAdvanced),
+      })
+    },
+    [],
+  )
+
+  return {
+    locateRequest,
+    requestLocateField,
+    requestLocateJson,
+    requestLocateEntryId,
+    requestLocateSection,
   }
 }
 
@@ -81,8 +140,6 @@ export function useWorkbenchDraftConfig(params: UseWorkbenchDraftConfigParams) {
   const [draftConfig, setDraftConfig] = useState<Record<string, unknown>>({})
   const [rawJsonText, setRawJsonText] = useState(EMPTY_CONFIG_JSON)
   const [jsonParseError, setJsonParseError] = useState<string | null>(null)
-  const [locateRequest, setLocateRequest] = useState<SchemaFormLocateRequest | null>(null)
-  const locateNonceRef = useRef(0)
 
   const defaultSchemaConfig = useMemo(
     () => buildSchemaDefaultConfig(detail?.projectedSchema),
@@ -123,45 +180,17 @@ export function useWorkbenchDraftConfig(params: UseWorkbenchDraftConfigParams) {
     draftEntryId.trim().length > 0 &&
     draftEntryId.trim() !== suggestedEntryId
 
-  const requestLocateField = useCallback(
-    (target: SchemaFieldLocateTarget): void => {
-      onEnsureConfigTab?.()
-      if (jsonParseError === null) setIsJsonSourceOpen(false)
-      locateNonceRef.current += 1
-      setLocateRequest({
-        nonce: locateNonceRef.current,
-        kind: 'field',
-        targetId: target.dottedPath,
-        groupId: target.groupId,
-        isAdvanced: target.isAdvanced,
-      })
-    },
-    [jsonParseError, onEnsureConfigTab],
-  )
-
-  const requestLocateJson = useCallback((): void => {
-    onEnsureConfigTab?.()
-    setIsJsonSourceOpen(true)
-    scrollAndPulseElement(JSON_SOURCE_TEXTAREA_SELECTOR)
-  }, [onEnsureConfigTab])
-
-  const requestLocateEntryId = useCallback((): void => {
-    onEnsureConfigTab?.()
-    scrollAndPulseElement(ENTRY_ID_INPUT_SELECTOR)
-  }, [onEnsureConfigTab])
-
-  const requestLocateSection = useCallback(
-    (section: { readonly id: string; readonly isAdvanced?: boolean }): void => {
-      locateNonceRef.current += 1
-      setLocateRequest({
-        nonce: locateNonceRef.current,
-        kind: 'section',
-        targetId: section.id,
-        isAdvanced: Boolean(section.isAdvanced),
-      })
-    },
-    [],
-  )
+  const {
+    locateRequest,
+    requestLocateField,
+    requestLocateJson,
+    requestLocateEntryId,
+    requestLocateSection,
+  } = useWorkbenchLocateController({
+    jsonParseError,
+    onEnsureConfigTab,
+    setIsJsonSourceOpen,
+  })
 
   // Derive dirty state from the schema-aware semantic diff so A -> B -> A reverts clear the flag.
   const configDiffChanges = useMemo<readonly UnsavedDraftChangeItem[]>(
@@ -190,15 +219,17 @@ export function useWorkbenchDraftConfig(params: UseWorkbenchDraftConfigParams) {
   const prevSyncedKeyRef = useRef<string | null>(null)
   const isDirtyRef = useRef(isDirty)
   isDirtyRef.current = isDirty
-  const shouldSyncAfterSaveRef = useRef(false)
+  const postSaveSyncNonceRef = useRef(0)
+  const handledPostSaveSyncNonceRef = useRef(0)
+  const [postSaveSyncNonce, setPostSaveSyncNonce] = useState(0)
 
   useEffect(() => {
     if (draftSyncKey === null) return
     const isSameTarget = prevSyncedKeyRef.current === draftSyncKey
-    const isPostSaveSync = shouldSyncAfterSaveRef.current
+    const isPostSaveSync = postSaveSyncNonce > handledPostSaveSyncNonceRef.current
     if (isSameTarget && !isPostSaveSync && isDirtyRef.current) return
     prevSyncedKeyRef.current = draftSyncKey
-    shouldSyncAfterSaveRef.current = false
+    handledPostSaveSyncNonceRef.current = postSaveSyncNonce
     setDraftConfig(JSON.parse(serverConfigSerialized) as Record<string, unknown>)
     setRawJsonText(serverConfigSerialized)
     setJsonParseError(null)
@@ -208,7 +239,7 @@ export function useWorkbenchDraftConfig(params: UseWorkbenchDraftConfigParams) {
       setIsJsonSourceOpen(false)
       setIsSchemaFallback(false)
     }
-  }, [draftSyncKey, onClearPreview, serverConfigSerialized])
+  }, [draftSyncKey, onClearPreview, postSaveSyncNonce, serverConfigSerialized])
 
   const unsavedChanges = useMemo<readonly UnsavedDraftChangeItem[]>(() => {
     if (!isDirty) return []
@@ -247,12 +278,14 @@ export function useWorkbenchDraftConfig(params: UseWorkbenchDraftConfigParams) {
   }
 
   const markPostSaveSync = useCallback((): void => {
-    shouldSyncAfterSaveRef.current = true
-  }, [])
+    postSaveSyncNonceRef.current += 1
+    useStudioStore.getState().removeUnsavedDraft(draftSourceId)
+    setPostSaveSyncNonce(postSaveSyncNonceRef.current)
+  }, [draftSourceId])
 
   const handleDraftConfigChange = useCallback(
     (next: Record<string, unknown>): void => {
-      shouldSyncAfterSaveRef.current = false
+      handledPostSaveSyncNonceRef.current = postSaveSyncNonceRef.current
       setDraftConfig(next)
       setRawJsonText(JSON.stringify(next, null, JSON_INDENT_SPACES))
       setJsonParseError(null)
@@ -262,7 +295,7 @@ export function useWorkbenchDraftConfig(params: UseWorkbenchDraftConfigParams) {
   )
 
   const handleRawJsonChange = (text: string): void => {
-    shouldSyncAfterSaveRef.current = false
+    handledPostSaveSyncNonceRef.current = postSaveSyncNonceRef.current
     setRawJsonText(text)
     const parsedResult = parseDraftConfigJson(text)
     if (!parsedResult.isOk) {
@@ -275,7 +308,7 @@ export function useWorkbenchDraftConfig(params: UseWorkbenchDraftConfigParams) {
 
   const handleReturnToForm = (): void => {
     if (jsonParseError !== null) {
-      notify(`当前 JSON 无法解析，请修正后再返回表单：${jsonParseError}`, 'warn')
+      notify(`${JSON_RETURN_TO_FORM_ERROR_PREFIX}${jsonParseError}`, 'warn')
       return
     }
     setIsJsonSourceOpen(false)

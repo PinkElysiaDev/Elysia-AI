@@ -37,7 +37,7 @@ import {
   invalidateStudioQueryKeys,
   STUDIO_QUERY_KEYS,
 } from '../lib/rpc-client.ts'
-import type { UnsavedDraftChangeItem } from '../lib/store.ts'
+import { type UnsavedDraftChangeItem, useStudioStore } from '../lib/store.ts'
 import { scrollAndPulseElement, useUnsavedDraftRegistration } from '../lib/unsaved-draft-diff.ts'
 import { AdapterSimulatorFields, SimulatorSectionHeader } from './filter/AdapterSimulatorFields.tsx'
 import { FilterScopeVennDiagram } from './filter/FilterScopeVennDiagram.tsx'
@@ -58,6 +58,9 @@ const SCOPE_SECTION_TITLE = '生效范围与过滤'
 const SAVE_SCOPE_LABEL = '保存生效范围'
 const SCOPE_DRAFT_SOURCE_PREFIX = 'plugin-scope:'
 const SCOPE_DRAFT_LABEL_PREFIX = '生效范围 · '
+const SCOPE_TREE_CHANGE_ID = 'scope-editor-tree'
+const SCOPE_TREE_CHANGE_LABEL = '条件组合表达式'
+const SCOPE_TREE_CHANGE_SUMMARY = '过滤条件已变更'
 const RUN_FULL_CHAIN_TEST_LABEL = '运行完整链路校验'
 const SCOPE_SIMULATOR_DESCRIPTION =
   '默认关闭；开启后将基于当前已装载适配器构造样本并实时标注规则命中路径'
@@ -118,13 +121,17 @@ function useSaveScopeMutation(params: {
   readonly expectedRev: number
   readonly rpcClient?: ControlPlaneRpcClient
   readonly onError: (message: string | null) => void
+  readonly onScopeCommitted: (committedSignature: string) => void
   readonly onFilterSaved?: () => void
 }) {
   const queryClient = useQueryClient()
   const toast = useStudioToast()
 
   return useMutation({
-    mutationFn: (filterToSave: FilterAst | null) => {
+    mutationFn: (variables: {
+      readonly filterToSave: FilterAst | null
+      readonly committedSignature: string
+    }) => {
       const rpcClient = requireRpcClient(params.rpcClient)
       return executeWithNonConflictingRevRetry({
         rpcClient,
@@ -136,14 +143,15 @@ function useSaveScopeMutation(params: {
             expectedRev,
             entryId: params.entry.id,
             summary: `Update plugin scope filter for ${params.entry.id}`,
-            patch: { filter: filterToSave },
+            patch: { filter: variables.filterToSave },
           }),
         canRetryWithFreshDetail: (freshDetail) =>
           isPluginEntryFilterUnchanged(freshDetail, params.entry),
       })
     },
-    onSuccess: () => {
+    onSuccess: (_result, variables) => {
       params.onError(null)
+      params.onScopeCommitted(variables.committedSignature)
       toast({ tone: 'success', message: `已保存「${params.entry.id}」的生效范围` })
       invalidateStudioQueryKeys(queryClient, SCOPE_SAVE_INVALIDATE_KEYS)
       params.onFilterSaved?.()
@@ -323,18 +331,22 @@ function ScopeSimulatorAndVennCard(props: {
   )
 }
 
+function locateScopeSection(sectionId: string): void {
+  scrollAndPulseElement(`[data-scope-section="${sectionId}"]`, { shouldFocus: false })
+}
+
 function computeScopeDraftChanges(params: {
-  readonly initialTreeSignature: string
+  readonly baselineTreeSignature: string
   readonly currentTreeSignature: string
   readonly onLocatePolicy: () => void
 }): readonly UnsavedDraftChangeItem[] {
-  if (params.currentTreeSignature === params.initialTreeSignature) return []
+  if (params.currentTreeSignature === params.baselineTreeSignature) return []
   return [
     {
-      id: 'scope-editor-tree',
-      label: '条件组合表达式',
+      id: SCOPE_TREE_CHANGE_ID,
+      label: SCOPE_TREE_CHANGE_LABEL,
       sectionTitle: SCOPE_SECTION_TITLE,
-      summary: '过滤条件已变更',
+      summary: SCOPE_TREE_CHANGE_SUMMARY,
       onLocate: params.onLocatePolicy,
     },
   ]
@@ -359,6 +371,13 @@ export function PluginScopeFilterPanel(props: PluginScopeFilterPanelProps): JSX.
   )
 
   const [editorTree, setEditorTree] = useState<FilterEditorGroupNode>(initialTree)
+  const [savedTreeSignature, setSavedTreeSignature] = useState<string | null>(null)
+  const [prevInitialSignature, setPrevInitialSignature] = useState(initialTreeSignature)
+  if (prevInitialSignature !== initialTreeSignature) {
+    setPrevInitialSignature(initialTreeSignature)
+    setSavedTreeSignature(null)
+  }
+  const effectiveBaselineSignature = savedTreeSignature ?? initialTreeSignature
   const [scopeError, setScopeError] = useState<string | null>(null)
   const [isSimulatorOpen, setIsSimulatorOpen] = useState(false)
   const [activeSampleInput, setActiveSampleInput] = useState<FilterEvalInput | null>(null)
@@ -383,28 +402,35 @@ export function PluginScopeFilterPanel(props: PluginScopeFilterPanelProps): JSX.
   }, [activeSampleInput, currentAst, isSimulatorOpen])
 
   const locatePolicySection = useCallback((): void => {
-    scrollAndPulseElement(`[data-scope-section="${SCOPE_SECTION_ID_POLICY}"]`, {
-      shouldFocus: false,
-    })
+    locateScopeSection(SCOPE_SECTION_ID_POLICY)
   }, [])
 
   const scopeChanges = useMemo(
     () =>
       computeScopeDraftChanges({
-        initialTreeSignature,
+        baselineTreeSignature: effectiveBaselineSignature,
         currentTreeSignature,
         onLocatePolicy: locatePolicySection,
       }),
-    [initialTreeSignature, currentTreeSignature, locatePolicySection],
+    [effectiveBaselineSignature, currentTreeSignature, locatePolicySection],
   )
   const isDirty = scopeChanges.length > 0
+  const scopeDraftSourceId = `${SCOPE_DRAFT_SOURCE_PREFIX}${entry.id}`
 
   useUnsavedDraftRegistration({
-    sourceId: `${SCOPE_DRAFT_SOURCE_PREFIX}${entry.id}`,
+    sourceId: scopeDraftSourceId,
     label: `${SCOPE_DRAFT_LABEL_PREFIX}${entry.id}`,
     isDirty,
     changes: scopeChanges,
   })
+
+  const handleScopeCommitted = useCallback(
+    (committedSignature: string): void => {
+      setSavedTreeSignature(committedSignature)
+      useStudioStore.getState().removeUnsavedDraft(scopeDraftSourceId)
+    },
+    [scopeDraftSourceId],
+  )
 
   const legacyDbRuleCount = useLegacyChannelRulesCountQuery(entry.id, rpcClient)
   const saveScopeMutation = useSaveScopeMutation({
@@ -412,6 +438,7 @@ export function PluginScopeFilterPanel(props: PluginScopeFilterPanelProps): JSX.
     expectedRev,
     rpcClient,
     onError: setScopeError,
+    onScopeCommitted: handleScopeCommitted,
     onFilterSaved,
   })
 
@@ -421,7 +448,10 @@ export function PluginScopeFilterPanel(props: PluginScopeFilterPanelProps): JSX.
       return
     }
     setScopeError(null)
-    saveScopeMutation.mutate(serializedRoot.ast)
+    saveScopeMutation.mutate({
+      filterToSave: serializedRoot.ast,
+      committedSignature: currentTreeSignature,
+    })
   }
 
   const handleToggleSimulator = (): void => {
@@ -501,9 +531,7 @@ export function PluginScopeFilterPanel(props: PluginScopeFilterPanelProps): JSX.
         saveLabel={SAVE_SCOPE_LABEL}
         onSave={isSaveDisabled ? undefined : handleSaveScope}
         sections={SCOPE_OUTLINE_SECTIONS}
-        onSelectSection={(section) =>
-          scrollAndPulseElement(`[data-scope-section="${section.id}"]`, { shouldFocus: false })
-        }
+        onSelectSection={(section) => locateScopeSection(section.id)}
       />
     </div>
   )

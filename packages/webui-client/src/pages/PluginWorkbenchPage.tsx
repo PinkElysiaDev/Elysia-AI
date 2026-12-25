@@ -25,6 +25,7 @@ import {
   STUDIO_QUERY_KEYS,
 } from '../lib/rpc-client.ts'
 import { useStudioStore } from '../lib/store.ts'
+import type { DraftGuardBypassOptions } from '../lib/unsaved-draft-diff.ts'
 import {
   APP_TAB_PREFIX,
   buildWorkbenchTabs,
@@ -65,12 +66,9 @@ export interface PluginWorkbenchPageProps {
   /** Registered UI slot descriptors from `GET /api/manifest`. */
   readonly slots?: readonly WebuiSlotRegistration[]
   /** Callback invoked when the operator selects a different plugin instance entry. */
-  readonly onSelectEntry?: (entryId: string) => void
+  readonly onSelectEntry?: (entryId: string | null, options?: DraftGuardBypassOptions) => void
   /** Callback invoked when the operator switches workbench tabs. */
-  readonly onSelectTab?: (
-    tabId: string,
-    options?: { readonly shouldBypassDraftGuard?: boolean },
-  ) => void
+  readonly onSelectTab?: (tabId: string, options?: DraftGuardBypassOptions) => void
   /** Callback invoked after uninstalling the plugin package so the host can navigate away. */
   readonly onPluginUninstalled?: () => void
   /** Callback forwarded to sandboxed apps requesting `ui/open-route`. */
@@ -188,7 +186,7 @@ export function PluginWorkbenchPage(props: PluginWorkbenchPageProps): JSX.Elemen
 
   const activeTabIdRef = useRef(TAB_CONFIG)
   const selectTab = useCallback(
-    (tabId: string, options?: { readonly shouldBypassDraftGuard?: boolean }) => {
+    (tabId: string, options?: DraftGuardBypassOptions) => {
       if (props.onSelectTab) {
         props.onSelectTab(tabId, options)
         return
@@ -246,9 +244,9 @@ export function PluginWorkbenchPage(props: PluginWorkbenchPageProps): JSX.Elemen
   activeTabIdRef.current = activeTabId
 
   const selectEntry = useCallback(
-    (entryId: string | null) => {
+    (entryId: string | null, options?: DraftGuardBypassOptions) => {
       if (props.onSelectEntry) {
-        if (entryId !== null) props.onSelectEntry(entryId)
+        props.onSelectEntry(entryId, options)
         return
       }
       setLocalEntryId(entryId)
@@ -440,7 +438,7 @@ export function PluginWorkbenchPage(props: PluginWorkbenchPageProps): JSX.Elemen
                   mcpApps={props.mcpApps}
                   locateRequest={draft.locateRequest}
                   onSelectSection={draft.requestLocateSection}
-                  onSelectEntry={selectEntry}
+                  onSelectEntry={(entryId) => selectEntry(entryId)}
                   onOpenInstanceAction={openInstanceAction}
                   onInstanceDraftIdChange={setInstanceDraftId}
                   onSubmitInstanceAction={handleSubmitInstanceAction}

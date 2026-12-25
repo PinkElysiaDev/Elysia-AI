@@ -33,6 +33,8 @@ import { MemoryPage } from '../MemoryPage.tsx'
 import { PermissionsPage } from '../PermissionsPage.tsx'
 import type { WorkbenchTabDescriptor } from './helpers.ts'
 
+const PLUGIN_NOT_FOUND_FALLBACK = '未找到该插件'
+
 /** Render built-in composite tabs owned by `runtime`, `mcp`, and `memory` plugins. */
 export function renderStandaloneCompositeTab(params: {
   readonly tabId: string
@@ -125,6 +127,7 @@ export function WorkbenchTabContent(props: {
   if (props.activeTabId === TAB_SCOPE && props.activeEntry !== null) {
     return (
       <PluginScopeFilterPanel
+        key={props.activeEntry.id}
         entry={props.activeEntry}
         expectedRev={props.detail.rev}
         rpcClient={props.rpcClient}
@@ -168,7 +171,7 @@ export function PluginWorkbenchErrorView(props: { readonly error: unknown }): JS
         role="alert"
         className="p-4 rounded-[var(--studio-radius-md)] border border-[var(--studio-danger-border)] bg-[var(--studio-danger-soft)] text-xs text-[var(--studio-danger)]"
       >
-        加载插件失败：{extractErrorMessage(props.error, '未找到该插件')}
+        加载插件失败：{extractErrorMessage(props.error, PLUGIN_NOT_FOUND_FALLBACK)}
       </div>
     </div>
   )

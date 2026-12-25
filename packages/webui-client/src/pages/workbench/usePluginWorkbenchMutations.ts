@@ -11,6 +11,7 @@ import {
   resolveConfigMutationError,
 } from '../../lib/config-conflict-retry.ts'
 import type { ControlPlaneRpcClient } from '../../lib/rpc-client.ts'
+import type { DraftGuardBypassOptions } from '../../lib/unsaved-draft-diff.ts'
 import { type PreviewImpactState, resolveImpactLevelLabel } from './helpers.ts'
 
 const SAVE_CONFIG_ERROR_FALLBACK = '保存配置失败'
@@ -21,6 +22,11 @@ const RELOAD_ENTRY_ERROR_FALLBACK = '重载失败'
 const DELETE_ENTRY_ERROR_FALLBACK = '删除实例失败'
 const UNINSTALL_PLUGIN_ERROR_FALLBACK = '卸载插件失败'
 const RESTART_REQUEST_ERROR_FALLBACK = '请求重启失败'
+const NO_EDITABLE_ENTRY_ERROR = '尚未选择可编辑的插件实例'
+const PLUGIN_DETAIL_NOT_LOADED_ERROR = '插件详情未加载'
+const NO_SOURCE_ENTRY_ERROR = '未选择源实例'
+const NO_SELECTED_ENTRY_ERROR = '未选择实例'
+const BYPASS_DRAFT_GUARD_OPTIONS: DraftGuardBypassOptions = { shouldBypassDraftGuard: true }
 
 function notifyMutationError(
   notify: SchemaFormNotifyFn,
@@ -40,7 +46,7 @@ export interface UsePluginWorkbenchMutationsParams {
   readonly draftConfig: Record<string, unknown>
   readonly notify: SchemaFormNotifyFn
   readonly invalidatePluginQueries: () => void
-  readonly onSelectEntryId: (entryId: string | null) => void
+  readonly onSelectEntryId: (entryId: string | null, options?: DraftGuardBypassOptions) => void
   readonly onPluginUninstalled?: () => void
   readonly onSetPreview: (next: PreviewImpactState | null) => void
   readonly onAfterSaveSync: () => void
@@ -69,9 +75,13 @@ export function usePluginWorkbenchMutations(params: UsePluginWorkbenchMutationsP
       canRetryWithFreshDetail,
     })
 
-  const handleEntryAdded = (entryId: string, successMessage: string): void => {
+  const handleEntryAdded = (
+    entryId: string,
+    successMessage: string,
+    options?: DraftGuardBypassOptions,
+  ): void => {
     params.onCloseDialogs()
-    params.onSelectEntryId(entryId)
+    params.onSelectEntryId(entryId, options)
     params.notify(successMessage, 'success')
     params.invalidatePluginQueries()
   }
@@ -82,7 +92,7 @@ export function usePluginWorkbenchMutations(params: UsePluginWorkbenchMutationsP
       readonly shouldEnable?: boolean
     }) => {
       const { detail, activeEntry } = params
-      if (!detail || !activeEntry) throw new Error('尚未选择可编辑的插件实例')
+      if (!detail || !activeEntry) throw new Error(NO_EDITABLE_ENTRY_ERROR)
       return runWithRevRetry(
         detail,
         (expectedRev) =>
@@ -126,7 +136,7 @@ export function usePluginWorkbenchMutations(params: UsePluginWorkbenchMutationsP
       readonly isAdditionalDraft?: boolean
     }) => {
       const { detail } = params
-      if (!detail) throw new Error('插件详情未加载')
+      if (!detail) throw new Error(PLUGIN_DETAIL_NOT_LOADED_ERROR)
       return runWithRevRetry(
         detail,
         (expectedRev) =>
@@ -149,7 +159,14 @@ export function usePluginWorkbenchMutations(params: UsePluginWorkbenchMutationsP
         : input.isEnabled
           ? `已创建并启用实例「${input.entryId}」`
           : `已保存草稿实例「${input.entryId}」`
-      handleEntryAdded(input.entryId, successMessage)
+      if (!input.isAdditionalDraft) {
+        params.onAfterSaveSync()
+      }
+      handleEntryAdded(
+        input.entryId,
+        successMessage,
+        input.isAdditionalDraft ? undefined : BYPASS_DRAFT_GUARD_OPTIONS,
+      )
     },
     onError: (error: unknown) =>
       notifyMutationError(params.notify, error, CREATE_ENTRY_ERROR_FALLBACK),
@@ -158,7 +175,7 @@ export function usePluginWorkbenchMutations(params: UsePluginWorkbenchMutationsP
   const cloneEntryMutation = useMutation({
     mutationFn: async (newEntryId: string) => {
       const { detail, activeEntry } = params
-      if (!detail || !activeEntry) throw new Error('未选择源实例')
+      if (!detail || !activeEntry) throw new Error(NO_SOURCE_ENTRY_ERROR)
       return runWithRevRetry(
         detail,
         (expectedRev) =>
@@ -181,7 +198,7 @@ export function usePluginWorkbenchMutations(params: UsePluginWorkbenchMutationsP
 
   const toggleMutation = useMutation({
     mutationFn: async (isEnabled: boolean) => {
-      if (!params.activeEntry) throw new Error('未选择实例')
+      if (!params.activeEntry) throw new Error(NO_SELECTED_ENTRY_ERROR)
       return params.rpcClient.call('plugins/toggle', {
         id: params.activeEntry.id,
         enabled: isEnabled,
@@ -197,7 +214,7 @@ export function usePluginWorkbenchMutations(params: UsePluginWorkbenchMutationsP
 
   const reloadMutation = useMutation({
     mutationFn: async () => {
-      if (!params.activeEntry) throw new Error('未选择实例')
+      if (!params.activeEntry) throw new Error(NO_SELECTED_ENTRY_ERROR)
       return params.rpcClient.call('plugins/reload', { id: params.activeEntry.id })
     },
     onSuccess: () => {
@@ -211,7 +228,7 @@ export function usePluginWorkbenchMutations(params: UsePluginWorkbenchMutationsP
   const deleteEntryMutation = useMutation({
     mutationFn: async () => {
       const { detail, activeEntry } = params
-      if (!detail || !activeEntry) throw new Error('未选择实例')
+      if (!detail || !activeEntry) throw new Error(NO_SELECTED_ENTRY_ERROR)
       return runWithRevRetry(
         detail,
         (expectedRev) =>
@@ -224,7 +241,8 @@ export function usePluginWorkbenchMutations(params: UsePluginWorkbenchMutationsP
     },
     onSuccess: () => {
       params.onCloseDialogs()
-      params.onSelectEntryId(null)
+      params.onAfterSaveSync()
+      params.onSelectEntryId(null, BYPASS_DRAFT_GUARD_OPTIONS)
       params.notify('已移除插件配置实例', 'success')
       params.invalidatePluginQueries()
     },
@@ -236,7 +254,7 @@ export function usePluginWorkbenchMutations(params: UsePluginWorkbenchMutationsP
 
   const uninstallMutation = useMutation({
     mutationFn: async () => {
-      if (!params.detail) throw new Error('插件详情未加载')
+      if (!params.detail) throw new Error(PLUGIN_DETAIL_NOT_LOADED_ERROR)
       return params.rpcClient.call('plugins/uninstall', {
         packageName: params.detail.packageName,
         removeEntries: true,
@@ -244,6 +262,7 @@ export function usePluginWorkbenchMutations(params: UsePluginWorkbenchMutationsP
     },
     onSuccess: () => {
       params.onCloseDialogs()
+      params.onAfterSaveSync()
       params.invalidatePluginQueries()
       params.onPluginUninstalled?.()
     },

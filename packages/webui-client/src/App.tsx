@@ -68,6 +68,7 @@ import {
   type UnsavedDraftEntry,
   useStudioStore,
 } from './lib/store.ts'
+import type { DraftGuardBypassOptions } from './lib/unsaved-draft-diff.ts'
 import {
   AGENT_TURN_DELTA_TOPIC,
   type ControlPlaneWsManager,
@@ -639,9 +640,9 @@ function buildPaletteActions(params: {
   ]
 }
 
-interface GuardedNavigateOptions extends Omit<NavigateStudioRouteOptions, 'basePath'> {
-  readonly shouldBypassDraftGuard?: boolean
-}
+interface GuardedNavigateOptions
+  extends Omit<NavigateStudioRouteOptions, 'basePath'>,
+    DraftGuardBypassOptions {}
 
 interface ActiveWorkspaceParams {
   readonly route: StudioRoute
@@ -727,15 +728,15 @@ function renderPluginDetailWorkspace(
       isReadOnly={params.isReadOnly}
       mcpApps={params.manifest?.mcpApps}
       slots={params.manifest?.slots}
-      onSelectEntry={(entryId) =>
+      onSelectEntry={(entryId, options) =>
         params.onNavigateRoute(
           {
             kind: StudioRouteKind.PLUGIN_DETAIL,
             packageName: route.packageName,
-            entryId,
+            ...(entryId !== null ? { entryId } : {}),
             ...(route.tab !== undefined ? { tab: route.tab } : {}),
           },
-          { shouldReplace: true },
+          { shouldReplace: true, ...options },
         )
       }
       onSelectTab={(tab, options) =>
@@ -749,7 +750,9 @@ function renderPluginDetailWorkspace(
           options,
         )
       }
-      onPluginUninstalled={() => params.onNavigateRoute({ kind: StudioRouteKind.PLUGINS })}
+      onPluginUninstalled={() =>
+        params.onNavigateRoute({ kind: StudioRouteKind.PLUGINS }, { shouldBypassDraftGuard: true })
+      }
       onOpenRoute={params.onOpenRouteString}
       onInspect={params.onInspect}
     />
@@ -951,14 +954,22 @@ function useStudioNavigation(params: {
   const navigateGuarded = useCallback(
     (nextRoute: StudioRoute, options?: GuardedNavigateOptions) => {
       if (!params.shouldShowFirstRunSplash && isSameStudioRoute(nextRoute, params.route)) return
-      if (params.hasUnsavedDraft && !options?.shouldBypassDraftGuard) {
+      // Read live store state so synchronous post-save draft clears take effect before React re-renders.
+      const hasLiveUnsavedDraft = useStudioStore.getState().hasUnsavedDraft
+      if (hasLiveUnsavedDraft && !options?.shouldBypassDraftGuard) {
         setPendingTransition({ route: nextRoute, options })
         return
       }
       performNavigation(nextRoute, options)
     },
-    [params.hasUnsavedDraft, params.route, params.shouldShowFirstRunSplash, performNavigation],
+    [params.route, params.shouldShowFirstRunSplash, performNavigation],
   )
+
+  useEffect(() => {
+    if (pendingTransition === null || params.hasUnsavedDraft) return
+    setPendingTransition(null)
+    performNavigation(pendingTransition.route, pendingTransition.options)
+  }, [params.hasUnsavedDraft, pendingTransition, performNavigation])
 
   const handleSelectPageGuarded = useCallback(
     (nextPage: StudioPage) => navigateGuarded(BUILTIN_PAGE_TO_ROUTE[nextPage]),
@@ -1152,7 +1163,7 @@ function StudioWorkbench(props: {
         isLoginPending={loginMutation.isPending}
         loginError={loginMutation.error}
         onLoginSubmit={(payload) => loginMutation.mutate(payload)}
-        isDraftConfirmOpen={navigation.pendingTransition !== null}
+        isDraftConfirmOpen={navigation.pendingTransition !== null && ui.hasUnsavedDraft}
         unsavedDraftLabel={ui.unsavedDraftLabel}
         unsavedDrafts={ui.unsavedDrafts}
         onCancelDraftLeave={navigation.clearPendingTransition}
