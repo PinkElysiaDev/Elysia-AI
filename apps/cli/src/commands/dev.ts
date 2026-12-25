@@ -63,6 +63,9 @@ const NO_SUPERVISOR_FLAG = '--no-supervisor'
 const WATCH_FLAG = '--watch'
 const DEV_LOGGER_SCOPE = 'cli:dev'
 const DEFAULT_DEV_MODE = 'development' as const
+const DEV_WHEN_MODE = 'dev' as const
+const L2_DEV_CHANGE_TIER = 'L2' as const
+const JSON_FILE_EXTENSION = '.json'
 
 /** Options configuring {@link attachDevWatcherToWorker}. */
 export interface DevWatcherAttachmentOptions {
@@ -124,6 +127,12 @@ export interface ParsedDevCommandArgs {
   readonly isSupervisorDisabled: boolean
 }
 
+interface LocalEntryLocation {
+  readonly entryId: string
+  readonly entryFileRel: string | null
+  readonly entryDirRel: string
+}
+
 function normalizePosixPath(filePath: string): string {
   return filePath.split(BACKSLASH_CHAR).join(SLASH_CHAR)
 }
@@ -132,6 +141,54 @@ function stripLeadingDotSlash(posixPath: string): string {
   return posixPath.startsWith(LEADING_DOT_SLASH)
     ? posixPath.slice(LEADING_DOT_SLASH.length)
     : posixPath
+}
+
+function normalizeRelativeFilePath(filePath: string): string {
+  return path.posix.normalize(stripLeadingDotSlash(normalizePosixPath(filePath)))
+}
+
+function isExistingDirectory(targetPath: string): boolean {
+  return fs.existsSync(targetPath) && fs.statSync(targetPath).isDirectory()
+}
+
+function resolveLocalEntryLocation(entry: ConfigEntry): LocalEntryLocation | null {
+  const posixPlugin = normalizePosixPath(entry.plugin)
+  if (!posixPlugin.startsWith(LEADING_DOT_SLASH)) return null
+  const normalizedTarget = path.posix.normalize(stripLeadingDotSlash(posixPlugin))
+  if (
+    normalizedTarget === CURRENT_DIR_SEGMENT ||
+    normalizedTarget === PARENT_DIR_SEGMENT ||
+    normalizedTarget.startsWith(`${PARENT_DIR_SEGMENT}${SLASH_CHAR}`) ||
+    path.posix.isAbsolute(normalizedTarget)
+  ) {
+    return null
+  }
+  const hasFileExtension = path.posix.extname(normalizedTarget).length > 0
+  if (!hasFileExtension) {
+    return {
+      entryId: entry.id,
+      entryFileRel: null,
+      entryDirRel: normalizedTarget,
+    }
+  }
+  return {
+    entryId: entry.id,
+    entryFileRel: normalizedTarget,
+    entryDirRel: path.posix.dirname(normalizedTarget),
+  }
+}
+
+function matchesLocalEntryLocation(normalizedFile: string, location: LocalEntryLocation): boolean {
+  if (location.entryFileRel !== null && normalizedFile === location.entryFileRel) {
+    return true
+  }
+  if (location.entryDirRel === CURRENT_DIR_SEGMENT) {
+    return false
+  }
+  return (
+    normalizedFile === location.entryDirRel ||
+    normalizedFile.startsWith(`${location.entryDirRel}${SLASH_CHAR}`)
+  )
 }
 
 function isSafePathSegment(segment: string | undefined): segment is string {
@@ -286,7 +343,9 @@ function isServiceProviderManifest(manifest: unknown): boolean {
   if (elysiaMeta.kind === SERVICE_PLUGIN_KIND) return true
   const services = elysiaMeta.services
   if (!isPlainRecord(services) || !Array.isArray(services.provide)) return false
-  return services.provide.some((item) => typeof item === 'string' && item.trim().length > 0)
+  return services.provide.some(
+    (serviceName) => typeof serviceName === 'string' && serviceName.trim().length > 0,
+  )
 }
 
 /**
@@ -312,7 +371,7 @@ export function resolveCoreRestartPrefixes(
   }
   for (const dirRel of OPTIONAL_DYNAMIC_RESTART_DIRS) {
     const absDir = path.join(resolvedRoot, dirRel)
-    if (fs.existsSync(absDir) && fs.statSync(absDir).isDirectory()) {
+    if (isExistingDirectory(absDir)) {
       detected.push(`${dirRel}${SLASH_CHAR}`)
     }
   }
@@ -326,14 +385,14 @@ function collectLocalEntryWatchDirs(
   if (entries === undefined || entries.length === 0) return []
   const localDirs: string[] = []
   for (const entry of entries) {
-    if (!entry.plugin.startsWith(LEADING_DOT_SLASH)) continue
-    const normalized = stripLeadingDotSlash(normalizePosixPath(entry.plugin))
-    const resolvedTarget = path.resolve(resolvedRoot, normalized)
+    const location = resolveLocalEntryLocation(entry)
+    if (location === null) continue
+    const targetRel = location.entryFileRel ?? location.entryDirRel
+    const resolvedTarget = path.resolve(resolvedRoot, targetRel)
     if (!isPathInsideRoot(resolvedTarget, resolvedRoot)) continue
-    const watchDir =
-      fs.existsSync(resolvedTarget) && fs.statSync(resolvedTarget).isDirectory()
-        ? resolvedTarget
-        : path.dirname(resolvedTarget)
+    const watchDir = isExistingDirectory(resolvedTarget)
+      ? resolvedTarget
+      : path.dirname(resolvedTarget)
     if (watchDir !== resolvedRoot && isPathInsideRoot(watchDir, resolvedRoot)) {
       localDirs.push(watchDir)
     }
@@ -368,7 +427,7 @@ export function resolveExistingWatchRoots(
   const seen = new Set<string>()
   for (const dirPath of candidates) {
     if (seen.has(dirPath)) continue
-    if (fs.existsSync(dirPath) && fs.statSync(dirPath).isDirectory()) {
+    if (isExistingDirectory(dirPath)) {
       seen.add(dirPath)
       existing.push(dirPath)
     }
@@ -378,7 +437,8 @@ export function resolveExistingWatchRoots(
 
 /**
  * Map workspace-relative modified file paths to affected declarative plugin entry IDs
- * using exact plugin directory segment matching.
+ * using exact `plugins/<dir>` segment matching as well as project-relative local plugin
+ * directories with strict `/` path boundaries.
  *
  * @param entries - Configured plugin entries from `elysia.config.json`.
  * @param changedFiles - Workspace-relative modified file paths.
@@ -388,19 +448,55 @@ export function resolveAffectedEntriesForFiles(
   entries: readonly ConfigEntry[],
   changedFiles: readonly string[],
 ): readonly string[] {
+  const localLocations = entries
+    .map((entry) => resolveLocalEntryLocation(entry))
+    .filter((location): location is LocalEntryLocation => location !== null)
   const affected = new Set<string>()
+
   for (const rawFile of changedFiles) {
-    const normalized = stripLeadingDotSlash(normalizePosixPath(rawFile))
-    if (!normalized.startsWith(PLUGINS_PREFIX)) continue
-    const pluginDirName = normalized.slice(PLUGINS_PREFIX.length).split(SLASH_CHAR)[0]
-    if (!pluginDirName) continue
-    for (const entry of entries) {
-      if (isEntryMatchingPluginDir(entry, pluginDirName)) {
-        affected.add(entry.id)
+    const normalized = normalizeRelativeFilePath(rawFile)
+    if (normalized.startsWith(PLUGINS_PREFIX)) {
+      const pluginDirName = normalized.slice(PLUGINS_PREFIX.length).split(SLASH_CHAR)[0]
+      if (pluginDirName !== undefined && pluginDirName.length > 0) {
+        for (const entry of entries) {
+          if (isEntryMatchingPluginDir(entry, pluginDirName)) {
+            affected.add(entry.id)
+          }
+        }
+      }
+    }
+    for (const location of localLocations) {
+      if (matchesLocalEntryLocation(normalized, location)) {
+        affected.add(location.entryId)
       }
     }
   }
   return [...affected]
+}
+
+/**
+ * Find the first changed non-entry sub-module file belonging to a local relative plugin entry.
+ *
+ * Native ESM cache-busting query strings only invalidate the entry module URL, so edits to
+ * relative sub-modules (e.g. `./sub.mjs`) require a controlled exit-51 process restart.
+ *
+ * @param entry - Configured plugin entry to inspect.
+ * @param changedFiles - Workspace-relative modified file paths.
+ * @returns Normalized relative path of the changed sub-module, or `undefined` if only the entry changed.
+ */
+export function findSubModuleChangeForEntry(
+  entry: ConfigEntry,
+  changedFiles: readonly string[],
+): string | undefined {
+  const location = resolveLocalEntryLocation(entry)
+  if (location === null || location.entryFileRel === null) return undefined
+  for (const rawFile of changedFiles) {
+    const normalized = normalizeRelativeFilePath(rawFile)
+    if (matchesLocalEntryLocation(normalized, location) && normalized !== location.entryFileRel) {
+      return normalized
+    }
+  }
+  return undefined
 }
 
 /**
@@ -420,7 +516,7 @@ export function isServiceProviderEntry(
   entries: readonly ConfigEntry[],
   entryId: string,
 ): boolean {
-  const entry = entries.find((item) => item.id === entryId)
+  const entry = entries.find((candidate) => candidate.id === entryId)
   if (entry === undefined) return false
 
   for (const manifestPath of resolvePluginManifestCandidates(rootDir, entry)) {
@@ -499,6 +595,15 @@ export function attachDevWatcherToWorker(
       resolveAffectedEntriesForFiles(runtime.config.getSnapshot().data.entries, changedFiles),
     isServiceProviderEntry: (entryId) =>
       isServiceProviderEntry(rootDir, runtime.config.getSnapshot().data.entries, entryId),
+    resolveEntryRestartReason: (entryId, changedFiles) => {
+      const entry = runtime.config
+        .getSnapshot()
+        .data.entries.find((candidate) => candidate.id === entryId)
+      if (entry === undefined) return undefined
+      const subModuleFile = findSubModuleChangeForEntry(entry, changedFiles)
+      if (subModuleFile === undefined) return undefined
+      return `Sub-module "${subModuleFile}" changed for local plugin "${entryId}"; restarting to avoid stale ESM module graph`
+    },
     reloadLeafEntry: async (entryId, hmrVersion) => {
       await runtime.loader.reloadEntry(entryId, hmrVersion)
     },
@@ -540,6 +645,7 @@ export async function startDevWorker(
 }> {
   const runtime = await startWorkerBootstrap({
     ...options,
+    mode: options?.mode ?? DEV_WHEN_MODE,
     prettyLogs: options?.prettyLogs ?? true,
     shouldWatchConfig: options?.shouldWatchConfig ?? true,
   })
@@ -560,11 +666,11 @@ async function applyDevChangeMessage(
   message: SupervisorDevChangeIpcMessage,
   triggerControlledReload: (reason: string) => Promise<void>,
 ): Promise<void> {
-  if (message.suggestedTier === 'L2') {
+  if (message.suggestedTier === L2_DEV_CHANGE_TIER) {
     await triggerControlledReload(`dev change (${message.changedPaths.join(', ')})`)
     return
   }
-  if (message.changedPaths.some((filePath) => filePath.endsWith('.json'))) {
+  if (message.changedPaths.some((filePath) => filePath.endsWith(JSON_FILE_EXTENSION))) {
     await runtime.config.reloadFromDisk()
     return
   }
@@ -583,6 +689,7 @@ function runDirectDevWorker(
 
   return runWorkerProcess(parsed.workerArgs, {
     cwd: options?.cwd,
+    mode: DEV_WHEN_MODE,
     prettyLogs: options?.prettyLogs ?? true,
     logDestination: options?.logDestination,
     shouldWatchConfig: true,
@@ -605,19 +712,24 @@ function runDirectDevWorker(
       }
     },
     onDevChange(message) {
-      if (activeRuntime && activeAttachment && activeReloadTrigger) {
-        const runtimeForLog = activeRuntime
-        void applyDevChangeMessage(
-          activeRuntime,
-          activeAttachment.watcher,
-          message,
-          activeReloadTrigger,
-        ).catch((error: unknown) => {
-          runtimeForLog.kernel.root
-            .logger(DEV_LOGGER_SCOPE)
-            .error({ err: error }, 'failed to apply supervisor dev-change notification')
-        })
+      if (
+        activeRuntime === undefined ||
+        activeAttachment === undefined ||
+        activeReloadTrigger === undefined
+      ) {
+        return
       }
+      const runtimeForLog = activeRuntime
+      void applyDevChangeMessage(
+        activeRuntime,
+        activeAttachment.watcher,
+        message,
+        activeReloadTrigger,
+      ).catch((error: unknown) => {
+        runtimeForLog.kernel.root
+          .logger(DEV_LOGGER_SCOPE)
+          .error({ err: error }, 'failed to apply supervisor dev-change notification')
+      })
     },
   })
 }

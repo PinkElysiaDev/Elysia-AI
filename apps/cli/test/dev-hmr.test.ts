@@ -11,6 +11,7 @@ import { afterEach, describe, expect, it } from 'vitest'
 import type { WorkerRuntimeHandle } from '../src/bootstrap.ts'
 import {
   attachDevWatcherToWorker,
+  findSubModuleChangeForEntry,
   isServiceProviderEntry,
   resolveAffectedEntriesForFiles,
   resolveCoreRestartPrefixes,
@@ -29,6 +30,12 @@ const HMR_VERSION_ONE = 1
 const HMR_VERSION_TWO = 2
 const EXPECTED_PAIR_COUNT = 2
 const SUBPROCESS_INTEGRATION_TIMEOUT_MS = 15_000
+const SILENT_LOG_SINK = { write(): void {} }
+
+interface RecordedReloadCall {
+  readonly id: string
+  readonly version: number | undefined
+}
 
 const createdTempDirs: string[] = []
 
@@ -80,7 +87,7 @@ export default {
 function createMinimalDevRuntime(
   rootDir: string,
   entries: readonly ConfigEntry[],
-  reloadCalls: Array<{ readonly id: string; readonly version: number | undefined }>,
+  reloadCalls: RecordedReloadCall[],
 ): WorkerRuntimeHandle {
   const loggerStub = {
     info(): void {},
@@ -232,7 +239,7 @@ describe('CLI dev HMR Matching, Service-Provider Redline & Version Passthrough',
       makeEntry('shared-provider', '@demo/shared-provider'),
       makeEntry('kind-service', '@demo/kind-service'),
     ]
-    const reloadCalls: Array<{ readonly id: string; readonly version: number | undefined }> = []
+    const reloadCalls: RecordedReloadCall[] = []
     const restartDecisions: DevHmrDecision[] = []
     const runtime = createMinimalDevRuntime(workspaceDir, entries, reloadCalls)
 
@@ -341,7 +348,7 @@ describe('CLI dev HMR Matching, Service-Provider Redline & Version Passthrough',
         webuiPort: EPHEMERAL_PORT,
         auditGraceMs: ZERO_GRACE_MS,
         shouldWatchConfig: false,
-        logDestination: { write(): void {} },
+        logDestination: SILENT_LOG_SINK,
         devWatcherOptions: {
           rootDir: workspaceDir,
           nodeEnv: 'development',
@@ -411,5 +418,60 @@ describe('CLI dev HMR Matching, Service-Provider Redline & Version Passthrough',
     const detected = resolveCoreRestartPrefixes(standaloneRoot)
     expect(detected).toContain('pnpm-workspace.yaml')
     expect(detected).toContain('native/')
+  })
+
+  it('K08 & K09: routes custom local plugin edits with strict boundaries and escalates sub-module edits to exit 51', async () => {
+    const workspaceDir = await createTempDir()
+    const customEntry: ConfigEntry = makeEntry('custom-local', './my-local-plugin/index.mjs')
+    const entries: readonly ConfigEntry[] = [customEntry]
+
+    expect(resolveAffectedEntriesForFiles(entries, ['my-local-plugin/index.mjs'])).toEqual([
+      'custom-local',
+    ])
+    expect(resolveAffectedEntriesForFiles(entries, ['my-local-plugin/sub.mjs'])).toEqual([
+      'custom-local',
+    ])
+    expect(resolveAffectedEntriesForFiles(entries, ['./my-local-plugin/nested/util.mjs'])).toEqual([
+      'custom-local',
+    ])
+    expect(resolveAffectedEntriesForFiles(entries, ['my-local-plugin-extra/index.mjs'])).toEqual([])
+    expect(findSubModuleChangeForEntry(customEntry, ['my-local-plugin/index.mjs'])).toBeUndefined()
+    expect(findSubModuleChangeForEntry(customEntry, ['my-local-plugin/sub.mjs'])).toBe(
+      'my-local-plugin/sub.mjs',
+    )
+
+    const reloadCalls: RecordedReloadCall[] = []
+    const restartDecisions: DevHmrDecision[] = []
+    const runtime = createMinimalDevRuntime(workspaceDir, entries, reloadCalls)
+    const attachment = attachDevWatcherToWorker(runtime, {
+      rootDir: workspaceDir,
+      watchRoots: [],
+      nodeEnv: 'development',
+      onRestartRequested: (decision) => {
+        restartDecisions.push(decision)
+      },
+    })
+
+    try {
+      const entryEdit = await attachment.watcher.handleChangedFiles(['my-local-plugin/index.mjs'])
+      expect(entryEdit.action).toBe(DevHmrAction.LOCAL_RELOAD)
+      expect(reloadCalls).toEqual([{ id: 'custom-local', version: HMR_VERSION_ONE }])
+
+      const subModuleEdit = await attachment.watcher.handleChangedFiles(['my-local-plugin/sub.mjs'])
+      expect(subModuleEdit.action).toBe(DevHmrAction.PROCESS_RESTART)
+      expect(subModuleEdit.exitCode).toBe(DEV_PROCESS_RESTART_EXIT_CODE)
+      expect(reloadCalls).toHaveLength(1)
+
+      const mixedBatch = await attachment.watcher.handleChangedFiles([
+        'my-local-plugin/index.mjs',
+        'my-local-plugin/sub.mjs',
+      ])
+      expect(mixedBatch.action).toBe(DevHmrAction.PROCESS_RESTART)
+      expect(mixedBatch.exitCode).toBe(DEV_PROCESS_RESTART_EXIT_CODE)
+      expect(reloadCalls).toHaveLength(1)
+      expect(restartDecisions).toHaveLength(EXPECTED_PAIR_COUNT)
+    } finally {
+      attachment.stop()
+    }
   })
 })

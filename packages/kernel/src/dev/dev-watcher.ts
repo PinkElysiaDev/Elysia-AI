@@ -71,6 +71,14 @@ export interface DevWatcherOptions {
   readonly resolveAffectedEntries: (changedFiles: readonly string[]) => readonly string[]
   /** Optional predicate identifying entries that provide services injected by other plugins. */
   readonly isServiceProviderEntry?: (entryId: string) => boolean
+  /**
+   * Optional predicate returning a restart reason when changed files for an affected entry
+   * require a controlled exit-51 restart (e.g. non-entry sub-module changes in native ESM).
+   */
+  readonly resolveEntryRestartReason?: (
+    entryId: string,
+    changedFiles: readonly string[],
+  ) => string | undefined
   /** Callback executing a bounded leaf reload for one entry with the monotonic HMR version. */
   readonly reloadLeafEntry?: (entryId: string, hmrVersion: number) => Promise<void>
   /** Callback invoked when any of the 4 redlines escalates to a controlled exit-51 restart. */
@@ -304,6 +312,11 @@ export class DevWatcher {
       )
     }
 
+    const entryRestartReason = this.#findEntryRestartReason(affectedEntryIds, normalizedFiles)
+    if (entryRestartReason !== undefined) {
+      return this.#createRestartDecision(normalizedFiles, affectedEntryIds, entryRestartReason)
+    }
+
     const budgetFailure = this.#checkBudgetRedlines()
     if (budgetFailure !== undefined) {
       return this.#createRestartDecision(normalizedFiles, affectedEntryIds, budgetFailure)
@@ -337,6 +350,19 @@ export class DevWatcher {
     return normalizedFiles.find((file) =>
       this.#normalizedCorePrefixes.some((prefix) => file === prefix || file.startsWith(prefix)),
     )
+  }
+
+  #findEntryRestartReason(
+    affectedEntryIds: readonly string[],
+    normalizedFiles: readonly string[],
+  ): string | undefined {
+    const resolveReason = this.#options.resolveEntryRestartReason
+    if (resolveReason === undefined) return undefined
+    for (const entryId of affectedEntryIds) {
+      const reason = resolveReason(entryId, normalizedFiles)
+      if (reason !== undefined) return reason
+    }
+    return undefined
   }
 
   #checkBudgetRedlines(): string | undefined {
