@@ -16,6 +16,7 @@ import {
   LogsPage,
   serializeLogsAsPlainText,
 } from '../src/pages/LogsPage.tsx'
+import { selectStudioOption } from './_helpers/studio-select-test-utils.ts'
 
 const SAMPLE_TIMESTAMP_MS = new Date(2026, 11, 21, 20, 42, 8, 142).getTime()
 const ONE_SECOND_MS = 1_000
@@ -313,12 +314,12 @@ describe('LogsPage authentic console stream behavior', () => {
     await waitFor(() => expect(screen.getByText('3 条')).toBeTruthy())
 
     const levelFilterSelect = screen.getByLabelText('日志级别过滤')
-    fireEvent.change(levelFilterSelect, { target: { value: 'error' } })
+    selectStudioOption(levelFilterSelect, 'error')
     expect(screen.getByText('1 条')).toBeTruthy()
     expect(screen.getByTestId('log-row-2')).toBeTruthy()
 
-    fireEvent.change(levelFilterSelect, { target: { value: 'all' } })
-    fireEvent.change(screen.getByLabelText('模块筛选'), { target: { value: 'agent' } })
+    selectStudioOption(levelFilterSelect, 'all')
+    selectStudioOption(screen.getByLabelText('模块筛选'), 'agent')
     expect(screen.getByText('2 条')).toBeTruthy()
 
     fireEvent.change(screen.getByLabelText('筛选日志关键字或 traceId'), {

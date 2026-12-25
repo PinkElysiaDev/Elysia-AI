@@ -26,6 +26,7 @@ import { LlmModelsOverviewPane } from '../src/pages/llm/LlmModelsOverviewPane.ts
 import { LlmProtocolDesignerPane } from '../src/pages/llm/LlmProtocolDesignerPane.tsx'
 import { LlmSourcesManagerPane } from '../src/pages/llm/LlmSourcesManagerPane.tsx'
 import { PluginWorkbenchPage } from '../src/pages/PluginWorkbenchPage.tsx'
+import { selectStudioOption } from './_helpers/studio-select-test-utils.ts'
 
 const FIXED_TIMESTAMP_MS = 1_760_000_000_000
 const HTTP_STATUS_CONFLICT = 409
@@ -526,9 +527,7 @@ describe('@elysia-ai/plugin-llm three-page workbench', () => {
 
     // Add second protocol (defaults to next unused: openai-responses), switch to anthropic-messages.
     fireEvent.click(within(modal).getByRole('button', { name: '添加协议' }))
-    fireEvent.change(within(modal).getByLabelText('协议 2'), {
-      target: { value: 'anthropic-messages' },
-    })
+    selectStudioOption(within(modal).getByLabelText('协议 2'), 'anthropic-messages')
 
     const anthropicCard = within(modal).getByTestId('llm-protocol-card-anthropic-messages')
     // Reuse OpenAI Chat's saved Vault key, then click 更换 to allocate a brand-new Vault UID.

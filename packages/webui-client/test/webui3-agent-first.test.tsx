@@ -49,6 +49,7 @@ import { type ControlPlaneRpcClient, RpcClientError } from '../src/lib/rpc-clien
 import { useStudioStore } from '../src/lib/store.ts'
 import { AgentWorkspacePage } from '../src/pages/AgentWorkspacePage.tsx'
 import { SplashOnboardingPage } from '../src/pages/SplashOnboardingPage.tsx'
+import { selectStudioOption } from './_helpers/studio-select-test-utils.ts'
 
 const PLUGIN_WEBUI = '@elysia-ai/plugin-webui'
 const PLUGIN_LIVE_STUDIO = '@elysia-ai/plugin-live-studio'
@@ -1132,21 +1133,15 @@ describe('filter-preset-codec.ts & PluginScopeFilterPanel 3-layer scope editor',
     // Author `platform in ['onebot'] AND guildId in ['10086', '20001']` directly with no mode toggle.
     fireEvent.click(screen.getByRole('button', { name: '添加条件' }))
     const fieldSelects = screen.getAllByLabelText('条件字段')
-    fireEvent.change(fieldSelects[0] as HTMLSelectElement, { target: { value: 'platform' } })
-    fireEvent.change(screen.getAllByLabelText('操作符')[0] as HTMLSelectElement, {
-      target: { value: 'in' },
-    })
+    selectStudioOption(fieldSelects[0] as HTMLElement, 'platform')
+    selectStudioOption(screen.getAllByLabelText('操作符')[0] as HTMLElement, 'in')
     const platformInput = screen.getAllByLabelText('批量粘贴或输入集合项')[0] as HTMLInputElement
     fireEvent.change(platformInput, { target: { value: 'onebot' } })
     fireEvent.keyDown(platformInput, { key: 'Enter', code: 'Enter' })
 
     fireEvent.click(screen.getByRole('button', { name: '添加条件' }))
-    fireEvent.change(screen.getAllByLabelText('条件字段')[1] as HTMLSelectElement, {
-      target: { value: 'guildId' },
-    })
-    fireEvent.change(screen.getAllByLabelText('操作符')[1] as HTMLSelectElement, {
-      target: { value: 'in' },
-    })
+    selectStudioOption(screen.getAllByLabelText('条件字段')[1] as HTMLElement, 'guildId')
+    selectStudioOption(screen.getAllByLabelText('操作符')[1] as HTMLElement, 'in')
     const guildInput = screen.getAllByLabelText('批量粘贴或输入集合项')[1] as HTMLInputElement
     fireEvent.paste(guildInput, {
       clipboardData: { getData: () => '10086, 20001\n10086' },

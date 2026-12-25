@@ -531,7 +531,7 @@ html {
     color: var(--studio-ink-faint);
   }
 
-  /* Unified native select wrapper target (replaces raw OS dropdown chrome). */
+  /* Unified custom combobox trigger chrome (Columbina hairline surface). */
   .studio-select {
     appearance: none;
     -webkit-appearance: none;
@@ -559,16 +559,16 @@ html {
     box-shadow: none;
   }
 
+  .studio-select:focus-visible {
+    outline: none;
+    border-color: var(--studio-accent);
+    box-shadow: none;
+  }
+
   .studio-input:disabled,
   .studio-select:disabled {
     opacity: 0.55;
     cursor: not-allowed;
-  }
-
-  .studio-select option,
-  .studio-select optgroup {
-    background: var(--studio-surface);
-    color: var(--studio-ink-primary);
   }
 
   /* Unified custom range input (zero raw OS blue slider track or thumb). */

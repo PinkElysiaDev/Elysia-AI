@@ -34,6 +34,7 @@ import {
   computeDeterministicBuildHash,
   createClientBuildHashPlugin,
 } from '../vite.config.ts'
+import { selectStudioOption } from './_helpers/studio-select-test-utils.ts'
 
 const MAX_REDOS_REJECTION_MS = 5
 const EVIL_REPEAT_COUNT = 35
@@ -195,12 +196,12 @@ describe('FiltersPage persisted channel_rules CRUD (W2-H1)', () => {
 
     // Selecting an existing rule loads its scope & pluginId into the metadata bar
     fireEvent.click(screen.getByText('plugin-jukebox'))
-    expect((screen.getByLabelText('规则作用域') as HTMLSelectElement).value).toBe('guild')
+    expect((screen.getByLabelText('规则作用域') as HTMLButtonElement).value).toBe('guild')
     expect((screen.getByLabelText('作用域 ID') as HTMLInputElement).value).toBe('10086')
-    expect((screen.getByLabelText('插件条目 ID') as HTMLSelectElement).value).toBe('plugin-jukebox')
+    expect((screen.getByLabelText('插件条目 ID') as HTMLButtonElement).value).toBe('plugin-jukebox')
 
     // Switching from guild:10086 to global resets scopeId to '*' and blocks non-'*' global saves
-    fireEvent.change(screen.getByLabelText('规则作用域'), { target: { value: 'global' } })
+    selectStudioOption(screen.getByLabelText('规则作用域'), 'global')
     expect((screen.getByLabelText('作用域 ID') as HTMLInputElement).value).toBe('*')
     fireEvent.change(screen.getByLabelText('作用域 ID'), { target: { value: '10086' } })
     fireEvent.click(screen.getByText('保存规则'))
@@ -214,9 +215,9 @@ describe('FiltersPage persisted channel_rules CRUD (W2-H1)', () => {
     expect(screen.getByTestId('filter-save-error')).toBeTruthy()
     expect(savedCalls).toHaveLength(0)
 
-    fireEvent.change(screen.getByLabelText('规则作用域'), { target: { value: 'channel' } })
+    selectStudioOption(screen.getByLabelText('规则作用域'), 'channel')
     fireEvent.change(screen.getByLabelText('作用域 ID'), { target: { value: 'group:20002' } })
-    fireEvent.change(screen.getByLabelText('插件条目 ID'), { target: { value: 'plugin-tts' } })
+    selectStudioOption(screen.getByLabelText('插件条目 ID'), 'plugin-tts')
     fireEvent.click(screen.getByText('保存规则'))
 
     await waitFor(() => expect(savedCalls).toHaveLength(1))
@@ -310,7 +311,7 @@ describe('FiltersPage persisted channel_rules CRUD (W2-H1)', () => {
     fireEvent.click(screen.getByText('plugin-jukebox'))
     fireEvent.click(screen.getByLabelText('删除条件'))
     fireEvent.click(screen.getByRole('button', { name: '添加条件' }))
-    fireEvent.change(screen.getByLabelText('条件字段'), { target: { value: 'platform' } })
+    selectStudioOption(screen.getByLabelText('条件字段'), 'platform')
     fireEvent.change(screen.getByLabelText('条件值'), { target: { value: 'onebot' } })
     fireEvent.click(screen.getByText('新建规则'))
     expect(screen.queryByTestId('studio-confirm-dialog')).toBeNull()
@@ -544,10 +545,10 @@ describe('JsoncEditor & ConfigPage rawJsonc submission and port validation (W2-M
 
     // Invalid port blocks save even when another valid field is modified
     const portInput = screen.getByLabelText('webui.port') as HTMLInputElement
-    const logSelect = screen.getByLabelText('runtime.log.level') as HTMLSelectElement
+    const logSelect = screen.getByLabelText('runtime.log.level') as HTMLButtonElement
     const saveButton = screen.getByText('保存配置') as HTMLButtonElement
 
-    fireEvent.change(logSelect, { target: { value: 'debug' } })
+    selectStudioOption(logSelect, 'debug')
     expect(saveButton.disabled).toBe(false)
 
     for (const invalidPort of ['5140.5', '0', '-1', '70000', 'abc', '']) {

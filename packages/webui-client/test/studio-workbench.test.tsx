@@ -36,6 +36,7 @@ import { AgentWorkspacePage as ChatPage } from '../src/pages/AgentWorkspacePage.
 import { ChannelsPage } from '../src/pages/ChannelsPage.tsx'
 import { PermissionsPage } from '../src/pages/PermissionsPage.tsx'
 import { defaultSlotRegistry, SlotKind, SlotScope } from '../src/slots/index.ts'
+import { selectStudioOption } from './_helpers/studio-select-test-utils.ts'
 
 const SOCKET_OPEN_STATE = 1
 const SOCKET_CLOSED_STATE = 3
@@ -862,12 +863,8 @@ describe('PermissionsPage & ChannelsPage real control-plane RPC integration', ()
       '非指定主机器人跳过',
     )
 
-    fireEvent.change(screen.getByLabelText('频道 group_10086 路由模式'), {
-      target: { value: 'primary-bot' },
-    })
-    fireEvent.change(screen.getByLabelText('频道 group_10086 主 Bot ID'), {
-      target: { value: 'bot_alpha' },
-    })
+    selectStudioOption(screen.getByLabelText('频道 group_10086 路由模式'), 'primary-bot')
+    selectStudioOption(screen.getByLabelText('频道 group_10086 主 Bot ID'), 'bot_alpha')
     fireEvent.click(screen.getByText('应用路由'))
 
     await waitFor(() => expect(routingUpdates).toHaveLength(1))
@@ -878,9 +875,7 @@ describe('PermissionsPage & ChannelsPage real control-plane RPC integration', ()
       primaryBotId: 'bot_alpha',
     })
 
-    fireEvent.change(screen.getByLabelText('按原因码筛选路由诊断'), {
-      target: { value: 'ROUTING_SKIPPED_NOT_PRIMARY' },
-    })
+    selectStudioOption(screen.getByLabelText('按原因码筛选路由诊断'), 'ROUTING_SKIPPED_NOT_PRIMARY')
     await waitFor(() =>
       expect(diagnosticQueries).toContainEqual({
         limit: DEFAULT_DIAGNOSTICS_LIMIT,

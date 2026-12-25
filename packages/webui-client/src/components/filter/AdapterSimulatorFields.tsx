@@ -4,7 +4,8 @@ import type {
   ControlPlaneChannelSummary,
 } from '@elysia-ai/webui/contracts'
 import { FlaskConical } from 'lucide-react'
-import { type JSX, useId, useState } from 'react'
+import { type JSX, type RefObject, useEffect, useId, useRef, useState } from 'react'
+import { createPortal } from 'react-dom'
 import {
   applyPlatformChangeToDraft,
   applyRecordedChannelToDraft,
@@ -18,7 +19,15 @@ import {
   type SimulatorSampleDraft,
   type SimulatorSceneId,
 } from '../../lib/filter-simulator-adapters.ts'
-import { StudioButton, StudioCheckbox, StudioInput, StudioSelect } from '../ui/index.ts'
+import {
+  type FloatingDropdownPosition,
+  STUDIO_PORTAL_MENU_PROPS,
+  StudioButton,
+  StudioCheckbox,
+  StudioInput,
+  StudioSelect,
+  useFloatingAnchorPosition,
+} from '../ui/index.ts'
 
 const FIELD_LABEL_CLASS = 'block text-[11px] font-medium text-[var(--studio-ink-secondary)]'
 const FIELD_WRAPPER_CLASS = 'space-y-1 min-w-0'
@@ -27,6 +36,14 @@ const OPTIONAL_FIELDS_TOGGLE_LABEL_CLOSED = '更多上下文字段'
 const SIMULATOR_SECTION_TITLE = '模拟命中测试'
 const SIMULATOR_TOGGLE_OPEN_LABEL = '关闭模拟测试'
 const SIMULATOR_TOGGLE_CLOSED_LABEL = '开启模拟测试'
+const BOT_ID_LABEL = '机器人账号 ID (botId)'
+const BOT_ID_ARIA_LABEL = '模拟 botId'
+const BOT_ID_PLACEHOLDER = '例如 bot-main'
+const BOT_ID_LISTBOX_ARIA_LABEL = 'botId 候选账号'
+const SUGGESTION_DROPDOWN_OPTIONS = {
+  offsetPx: 4,
+  flipThresholdPx: 160,
+} as const
 
 interface SimulatorFieldMeta {
   readonly label: string
@@ -224,38 +241,127 @@ function LabeledSimulatorTextField(props: {
   )
 }
 
+function BotIdSuggestionPopover(props: {
+  readonly menuRef: RefObject<HTMLDivElement | null>
+  readonly position: FloatingDropdownPosition
+  readonly suggestions: readonly ControlPlaneBotDetail[]
+  readonly onSelectBot: (botId: string) => void
+}): JSX.Element | null {
+  if (typeof document === 'undefined') return null
+  return createPortal(
+    <div
+      ref={props.menuRef}
+      {...STUDIO_PORTAL_MENU_PROPS}
+      role="listbox"
+      aria-label={BOT_ID_LISTBOX_ARIA_LABEL}
+      style={{
+        position: 'fixed',
+        pointerEvents: 'auto',
+        left: props.position.left,
+        minWidth: props.position.width,
+        ...(props.position.isFlipped
+          ? { bottom: props.position.bottom }
+          : { top: props.position.top }),
+      }}
+      className="studio-glass-elevated z-[70] max-h-48 overflow-y-auto rounded-[var(--studio-radius-md)] border border-[var(--studio-hairline-strong)] p-1 shadow-[var(--studio-shadow-float)]"
+    >
+      {props.suggestions.map((bot) => (
+        <button
+          key={bot.botId}
+          type="button"
+          role="option"
+          aria-selected={false}
+          data-value={bot.botId}
+          onMouseDown={(event) => event.preventDefault()}
+          onClick={() => props.onSelectBot(bot.botId)}
+          className="flex w-full cursor-pointer items-center justify-between gap-2 rounded-[var(--studio-radius-xs)] px-2.5 py-1.5 text-left text-xs text-[var(--studio-ink-primary)] hover:bg-[var(--studio-surface-hover)]"
+        >
+          <span className="studio-mono truncate">{bot.botId}</span>
+          {bot.selfName !== undefined && bot.selfName !== bot.botId && (
+            <span className="truncate text-[11px] text-[var(--studio-ink-muted)]">
+              {bot.selfName}
+            </span>
+          )}
+        </button>
+      ))}
+    </div>,
+    document.body,
+  )
+}
+
 function BotIdField(props: {
   readonly value: string
   readonly platformBots: readonly ControlPlaneBotDetail[]
   readonly onChange: (nextBotId: string) => void
 }): JSX.Element {
   const inputId = useId()
-  const datalistId = useId()
-  const hasSuggestions = props.platformBots.length > 0
+  const anchorRef = useRef<HTMLDivElement | null>(null)
+  const menuRef = useRef<HTMLDivElement | null>(null)
+  const [isFocused, setIsFocused] = useState(false)
+
+  const normalizedQuery = props.value.trim().toLowerCase()
+  const matchingSuggestions = props.platformBots.filter((bot) => {
+    const botIdLower = bot.botId.toLowerCase()
+    const selfNameLower = (bot.selfName ?? '').toLowerCase()
+    if (botIdLower === normalizedQuery) return false
+    if (normalizedQuery.length === 0) return true
+    return botIdLower.includes(normalizedQuery) || selfNameLower.includes(normalizedQuery)
+  })
+  const shouldShowSuggestions = isFocused && matchingSuggestions.length > 0
+
+  const { position: menuPosition } = useFloatingAnchorPosition({
+    isOpen: shouldShowSuggestions,
+    anchorRef,
+    menuRef,
+    options: SUGGESTION_DROPDOWN_OPTIONS,
+  })
+
+  useEffect(() => {
+    if (!shouldShowSuggestions) return
+    const handlePointerDown = (event: PointerEvent): void => {
+      const target = event.target as Node | null
+      if (target === null) return
+      if (anchorRef.current?.contains(target) || menuRef.current?.contains(target)) return
+      setIsFocused(false)
+    }
+    document.addEventListener('pointerdown', handlePointerDown, true)
+    return () => {
+      document.removeEventListener('pointerdown', handlePointerDown, true)
+    }
+  }, [shouldShowSuggestions])
 
   return (
     <div className={FIELD_WRAPPER_CLASS}>
       <label htmlFor={inputId} className={FIELD_LABEL_CLASS}>
-        机器人账号 ID (botId)
+        {BOT_ID_LABEL}
       </label>
-      <StudioInput
-        id={inputId}
-        size="sm"
-        isMono
-        list={hasSuggestions ? datalistId : undefined}
-        aria-label="模拟 botId"
-        value={props.value}
-        placeholder="例如 bot-main"
-        onChange={(event) => props.onChange(event.target.value)}
-      />
-      {hasSuggestions && (
-        <datalist id={datalistId}>
-          {props.platformBots.map((bot) => (
-            <option key={bot.botId} value={bot.botId}>
-              {bot.selfName ?? bot.botId}
-            </option>
-          ))}
-        </datalist>
+      <div ref={anchorRef}>
+        <StudioInput
+          id={inputId}
+          size="sm"
+          isMono
+          autoComplete="off"
+          aria-label={BOT_ID_ARIA_LABEL}
+          value={props.value}
+          placeholder={BOT_ID_PLACEHOLDER}
+          onFocus={() => setIsFocused(true)}
+          onBlur={() => setIsFocused(false)}
+          onKeyDown={(event) => {
+            if (event.key === 'Escape') setIsFocused(false)
+          }}
+          onChange={(event) => props.onChange(event.target.value)}
+        />
+      </div>
+      {shouldShowSuggestions && menuPosition !== null && (
+        <BotIdSuggestionPopover
+          menuRef={menuRef}
+          position={menuPosition}
+          suggestions={matchingSuggestions}
+          onSelectBot={(botId) => {
+            props.onChange(botId)
+            setIsFocused(false)
+          }}
+        />
       )}
     </div>
   )
@@ -292,11 +398,8 @@ function RecentChannelQuickFillSelect(props: {
           id={selectId}
           size="xs"
           aria-label="套用近期真实会话"
-          defaultValue=""
-          onChange={(event) => {
-            handleSelectChannel(event.target.value)
-            event.target.value = ''
-          }}
+          value=""
+          onChange={(event) => handleSelectChannel(event.target.value)}
           wrapperClassName="w-auto max-w-[240px]"
         >
           <option value="">套用近期真实会话...</option>

@@ -8,7 +8,7 @@ import {
 import { startWorkerBootstrap, type WorkerRuntimeHandle } from '@elysia-ai/cli'
 import { LogLevel } from '@elysia-ai/kernel'
 import { createTempWorkspace, type TempWorkspace } from '@elysia-ai/test-utils'
-import { expect, type Page, test, type WebSocketRoute } from '@playwright/test'
+import { expect, type Locator, type Page, test, type WebSocketRoute } from '@playwright/test'
 import { z } from 'zod'
 
 const CONFIG_FILENAME = 'elysia.config.json'
@@ -35,6 +35,7 @@ const E2E_MODEL_CONTEXT_WINDOW = 32_000
 const E2E_MODEL_MAX_OUTPUT_TOKENS = 1_024
 const E2E_APPROVAL_TOOL_NAME = 'e2e.deploy_release'
 const STREAM_DELTA_PAUSE_MS = 120
+const STUDIO_SELECT_PORTAL_SELECTOR = '[data-studio-select-portal]'
 const SILENT_LOG_DESTINATION = {
   write(): void {},
 }
@@ -129,6 +130,30 @@ async function signInWorkbench(page: Page, baseUrl: string): Promise<void> {
   await expect(page.getByTestId('ws-status-indicator')).toHaveAttribute('data-status', 'connected')
 }
 
+async function resolveOpenListbox(page: Page, trigger: Locator): Promise<Locator> {
+  const controlsId = await trigger.getAttribute('aria-controls')
+  const listbox =
+    controlsId !== null
+      ? page.locator(`#${controlsId}`)
+      : page.locator(`${STUDIO_SELECT_PORTAL_SELECTOR} [role="listbox"]`).last()
+  await expect(listbox).toBeVisible()
+  return listbox
+}
+
+async function readListboxOptionValues(listbox: Locator): Promise<readonly string[]> {
+  return listbox
+    .locator('[role="option"]')
+    .evaluateAll((elements) => elements.map((element) => element.getAttribute('data-value') ?? ''))
+}
+
+async function selectCustomOption(page: Page, trigger: Locator, value: string): Promise<void> {
+  await trigger.click()
+  const listbox = await resolveOpenListbox(page, trigger)
+  const option = listbox.locator(`[role="option"][data-value=${JSON.stringify(value)}]`)
+  await option.scrollIntoViewIfNeeded()
+  await option.click()
+}
+
 function escapeRegExp(literal: string): string {
   return literal.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 }
@@ -137,30 +162,29 @@ async function seedFiftyFilterConditions(page: Page): Promise<string> {
   await page.getByRole('button', { name: '新建规则' }).click()
   await page.getByLabel('作用域 ID').fill(PERSISTED_GUILD_SCOPE_ID)
   const pluginSelect = page.getByLabel('插件条目 ID')
+  await pluginSelect.click()
+  const pluginListbox = await resolveOpenListbox(page, pluginSelect)
   await expect
-    .poll(async () =>
-      pluginSelect.evaluate((element) => {
-        const select = element as unknown as {
-          readonly options: ArrayLike<{ readonly value: string }>
-        }
-        return Array.from(select.options).some((option) => option.value.length > 0)
-      }),
-    )
+    .poll(async () => {
+      const optionValues = await readListboxOptionValues(pluginListbox)
+      return optionValues.some((value) => value.length > 0)
+    })
     .toBe(true)
-  const selectedPluginId = await pluginSelect.evaluate((element, wildcardValue) => {
-    const select = element as unknown as {
-      readonly options: ArrayLike<{ readonly value: string }>
-    }
-    const nonEmpty = Array.from(select.options).filter((option) => option.value.length > 0)
-    return (nonEmpty.find((option) => option.value !== wildcardValue) ?? nonEmpty[0])?.value ?? ''
-  }, GLOBAL_PLUGIN_WILDCARD)
-  await pluginSelect.selectOption(selectedPluginId)
+  const optionValues = await readListboxOptionValues(pluginListbox)
+  const nonEmptyValues = optionValues.filter((value) => value.length > 0)
+  const selectedPluginId =
+    nonEmptyValues.find((value) => value !== GLOBAL_PLUGIN_WILDCARD) ?? nonEmptyValues[0] ?? ''
+  const targetPluginOption = pluginListbox.locator(
+    `[role="option"][data-value=${JSON.stringify(selectedPluginId)}]`,
+  )
+  await targetPluginOption.scrollIntoViewIfNeeded()
+  await targetPluginOption.click()
   // Normalize the initial 2-row sample AST into 1 uniform scalar string `eq` row before adding 49 more.
   await page.getByLabel('删除条件').nth(1).click()
   const fieldSelects = page.getByLabel('条件字段')
   const valueInputs = page.getByLabel('条件值')
-  await fieldSelects.first().selectOption('guildId')
-  await page.getByLabel('操作符').first().selectOption('eq')
+  await selectCustomOption(page, fieldSelects.first(), 'guildId')
+  await selectCustomOption(page, page.getByLabel('操作符').first(), 'eq')
   await valueInputs.first().fill('guild_001')
   const addButton = page.getByRole('button', { name: '添加条件' })
   for (let index = 1; index < FIFTY_RULE_COUNT; index += 1) {
@@ -169,7 +193,7 @@ async function seedFiftyFilterConditions(page: Page): Promise<string> {
   await expect(fieldSelects).toHaveCount(FIFTY_RULE_COUNT)
   await expect(valueInputs).toHaveCount(FIFTY_RULE_COUNT)
   for (let index = 1; index < FIFTY_RULE_COUNT; index += 1) {
-    await fieldSelects.nth(index).selectOption('guildId')
+    await selectCustomOption(page, fieldSelects.nth(index), 'guildId')
     await valueInputs.nth(index).fill(`guild_${String(index + 1).padStart(3, '0')}`)
   }
   return selectedPluginId
@@ -192,6 +216,81 @@ async function assertMiddleInputKeepsFocusWhileTyping(page: Page): Promise<strin
   const expectedValue = `guild_${String(MIDDLE_RULE_INDEX + 1).padStart(3, '0')}${MIDDLE_RULE_TYPED_SUFFIX}`
   await expect(middleInput).toHaveValue(expectedValue)
   return expectedValue
+}
+
+function registerScriptedApprovalScenario(
+  runtime: WorkerRuntimeHandle,
+  executedReleases: string[],
+): void {
+  let llmCallIndex = 0
+  runtime.kernel.root.llm.registerProvider({
+    id: 'e2e',
+    displayName: 'E2E Scripted Streaming LLM',
+    listModels: () => [
+      {
+        id: E2E_MOCK_MODEL_ID,
+        providerId: 'e2e',
+        displayName: 'E2E Stream Model',
+        capabilities: {
+          contextWindow: E2E_MODEL_CONTEXT_WINDOW,
+          maxOutputTokens: E2E_MODEL_MAX_OUTPUT_TOKENS,
+          supportsVision: false,
+          supportsTools: true,
+          supportsThinking: true,
+          supportsPromptCache: false,
+        },
+      },
+    ],
+    stream: async function* (): AsyncIterable<LlmStreamChunk> {
+      llmCallIndex += 1
+      if (llmCallIndex === 1) {
+        yield { type: 'block_start', index: 0, blockType: 'thinking' }
+        yield { type: 'thinking_delta', index: 0, thinking: '正在检查发布版本并申请审批…' }
+        await new Promise((resolve) => setTimeout(resolve, STREAM_DELTA_PAUSE_MS))
+        yield { type: 'block_stop', index: 0 }
+        yield {
+          type: 'block_start',
+          index: 1,
+          blockType: 'tool_use',
+          toolUseId: 'tc-e2e-deploy-1',
+          toolName: E2E_APPROVAL_TOOL_NAME,
+        }
+        yield {
+          type: 'tool_input_delta',
+          index: 1,
+          partialJson: JSON.stringify({ version: 'v2.4.0' }),
+        }
+        yield { type: 'block_stop', index: 1 }
+        yield { type: 'message_stop', finishReason: FinishReason.TOOL_USE }
+        return
+      }
+      yield { type: 'block_start', index: 0, blockType: 'text' }
+      yield { type: 'text_delta', index: 0, text: '部署 ' }
+      await new Promise((resolve) => setTimeout(resolve, STREAM_DELTA_PAUSE_MS))
+      yield { type: 'text_delta', index: 0, text: 'v2.4.0 已通过审批并完成！' }
+      yield { type: 'block_stop', index: 0 }
+      yield { type: 'message_stop', finishReason: FinishReason.STOP }
+    },
+  })
+
+  runtime.agent?.registerTool({
+    name: E2E_APPROVAL_TOOL_NAME,
+    description: 'High-risk E2E deployment tool requiring explicit WebUI approval',
+    inputSchema: z.object({ version: z.string() }),
+    readOnly: false,
+    destructive: true,
+    concurrencySafe: false,
+    riskLevel: ToolRiskLevel.HIGH,
+    requiredCapabilities: [],
+    needsApproval: ToolApprovalPolicy.ALWAYS,
+    execute: async (input) => {
+      executedReleases.push(input.version)
+      return {
+        ok: true,
+        content: [{ type: ContentBlockType.TEXT, text: `deployed:${input.version}` }],
+      }
+    },
+  })
 }
 
 async function patchRemoteLogLevelForL1Drift(runtime: WorkerRuntimeHandle): Promise<void> {
@@ -256,13 +355,13 @@ test.describe('WebUI Studio Playwright E2E (E2E-01 ~ E2E-03)', () => {
     await expect(page.getByTestId('dry-run-verdict')).toContainText('放行')
     expect(await page.locator('[data-explain-status="matched"]').count()).toBeGreaterThan(0)
 
-    await page.getByLabel('模拟 scene').selectOption('direct')
+    await selectCustomOption(page, page.getByLabel('模拟 scene'), 'direct')
     await expect(page.getByTestId('dry-run-verdict')).toContainText('拦截')
     expect(await page.locator('[data-explain-status="unmatched"]').count()).toBeGreaterThan(0)
 
-    await page.getByLabel('模拟 scene').selectOption('channel')
-    await page.getByLabel('条件字段').first().selectOption('guildId')
-    await page.getByLabel('操作符').first().selectOption('regex')
+    await selectCustomOption(page, page.getByLabel('模拟 scene'), 'channel')
+    await selectCustomOption(page, page.getByLabel('条件字段').first(), 'guildId')
+    await selectCustomOption(page, page.getByLabel('操作符').first(), 'regex')
     await page.getByLabel('模拟 guildId').fill(REDOS_ATTACK_INPUT)
 
     const startedAt = Date.now()
@@ -339,76 +438,7 @@ test.describe('WebUI Studio Playwright E2E (E2E-01 ~ E2E-03)', () => {
   }) => {
     server = await startLiveWebuiServer()
     const executedReleases: string[] = []
-    let llmCallIndex = 0
-
-    server.runtime.kernel.root.llm.registerProvider({
-      id: 'e2e',
-      displayName: 'E2E Scripted Streaming LLM',
-      listModels: () => [
-        {
-          id: E2E_MOCK_MODEL_ID,
-          providerId: 'e2e',
-          displayName: 'E2E Stream Model',
-          capabilities: {
-            contextWindow: E2E_MODEL_CONTEXT_WINDOW,
-            maxOutputTokens: E2E_MODEL_MAX_OUTPUT_TOKENS,
-            supportsVision: false,
-            supportsTools: true,
-            supportsThinking: true,
-            supportsPromptCache: false,
-          },
-        },
-      ],
-      stream: async function* (): AsyncIterable<LlmStreamChunk> {
-        llmCallIndex += 1
-        if (llmCallIndex === 1) {
-          yield { type: 'block_start', index: 0, blockType: 'thinking' }
-          yield { type: 'thinking_delta', index: 0, thinking: '正在检查发布版本并申请审批…' }
-          await new Promise((resolve) => setTimeout(resolve, STREAM_DELTA_PAUSE_MS))
-          yield { type: 'block_stop', index: 0 }
-          yield {
-            type: 'block_start',
-            index: 1,
-            blockType: 'tool_use',
-            toolUseId: 'tc-e2e-deploy-1',
-            toolName: E2E_APPROVAL_TOOL_NAME,
-          }
-          yield {
-            type: 'tool_input_delta',
-            index: 1,
-            partialJson: JSON.stringify({ version: 'v2.4.0' }),
-          }
-          yield { type: 'block_stop', index: 1 }
-          yield { type: 'message_stop', finishReason: FinishReason.TOOL_USE }
-          return
-        }
-        yield { type: 'block_start', index: 0, blockType: 'text' }
-        yield { type: 'text_delta', index: 0, text: '部署 ' }
-        await new Promise((resolve) => setTimeout(resolve, STREAM_DELTA_PAUSE_MS))
-        yield { type: 'text_delta', index: 0, text: 'v2.4.0 已通过审批并完成！' }
-        yield { type: 'block_stop', index: 0 }
-        yield { type: 'message_stop', finishReason: FinishReason.STOP }
-      },
-    })
-
-    server.runtime.agent?.registerTool({
-      name: E2E_APPROVAL_TOOL_NAME,
-      description: 'High-risk E2E deployment tool requiring explicit WebUI approval',
-      inputSchema: z.object({ version: z.string() }),
-      readOnly: false,
-      destructive: true,
-      concurrencySafe: false,
-      riskLevel: ToolRiskLevel.HIGH,
-      requiredCapabilities: [],
-      needsApproval: ToolApprovalPolicy.ALWAYS,
-      execute: async (input) => {
-        executedReleases.push(input.version)
-        return {
-          ok: true,
-          content: [{ type: ContentBlockType.TEXT, text: `deployed:${input.version}` }],
-        }
-      },
-    })
+    registerScriptedApprovalScenario(server.runtime, executedReleases)
 
     await signInWorkbench(page, server.baseUrl)
     await page.getByRole('button', { name: '对话与审批' }).click()

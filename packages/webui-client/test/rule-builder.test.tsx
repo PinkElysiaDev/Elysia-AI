@@ -32,6 +32,7 @@ import {
 import { createStudioStore } from '../src/lib/store.ts'
 import { createControlPlaneWsClient, type WebSocketLike } from '../src/lib/ws-client.ts'
 import { AgentWorkspacePage as ChatPage } from '../src/pages/AgentWorkspacePage.tsx'
+import { selectStudioOption } from './_helpers/studio-select-test-utils.ts'
 
 const FIFTY_RULE_COUNT = 50
 const DELETE_INDEX_TWELFTH = 11
@@ -209,11 +210,11 @@ describe('RuleBuilder (E2E-01: 50-item stability, Tag Chips paste, zero {} leaka
     const shiftedIndex = EDIT_TARGET_ORIGINAL_INDEX - 1
     expect(afterDeleteInputs[shiftedIndex]?.value).toBe('guild_040')
 
-    const fieldSelects = screen.getAllByLabelText('条件字段') as HTMLSelectElement[]
+    const fieldSelects = screen.getAllByLabelText('条件字段') as HTMLButtonElement[]
     const targetFieldSelect = fieldSelects[shiftedIndex]
     expect(targetFieldSelect).toBeDefined()
     if (targetFieldSelect) {
-      fireEvent.change(targetFieldSelect, { target: { value: 'userId' } })
+      selectStudioOption(targetFieldSelect, 'userId')
     }
 
     const updatedValueInputs = screen.getAllByLabelText('条件值') as HTMLInputElement[]
@@ -325,7 +326,7 @@ describe('DryRunPanel (E2E-02: strict null DM isolation & per-node green/red/ski
     expect(screen.getByTestId('dry-run-verdict').textContent).toContain('放行')
     expect(document.querySelectorAll('[data-explain-status="matched"]').length).toBeGreaterThan(0)
 
-    fireEvent.change(screen.getByLabelText('模拟 scene'), { target: { value: 'direct' } })
+    selectStudioOption(screen.getByLabelText('模拟 scene'), 'direct')
 
     expect(screen.getByTestId('dry-run-verdict').textContent).toContain('拦截')
     expect(document.querySelectorAll('[data-explain-status="unmatched"]').length).toBeGreaterThan(0)
@@ -533,7 +534,7 @@ describe('ControlPlane WS & RPC resilience (E2E-03: draft preservation, zero rel
     expect((screen.getByLabelText('database.url') as HTMLInputElement).value).toBe(
       'file:./data/elysia.db',
     )
-    const logSelect = screen.getByLabelText('runtime.log.level') as HTMLSelectElement
+    const logSelect = screen.getByLabelText('runtime.log.level') as HTMLButtonElement
     expect(logSelect.value).toBe('warn')
 
     const saveButton = screen.getByText('保存配置') as HTMLButtonElement
@@ -541,7 +542,7 @@ describe('ControlPlane WS & RPC resilience (E2E-03: draft preservation, zero rel
     fireEvent.click(saveButton)
     expect(submittedPatches).toHaveLength(0)
 
-    fireEvent.change(logSelect, { target: { value: 'debug' } })
+    selectStudioOption(logSelect, 'debug')
     expect(saveButton.disabled).toBe(false)
     fireEvent.click(saveButton)
 

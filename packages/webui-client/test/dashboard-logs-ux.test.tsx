@@ -22,6 +22,7 @@ import { resolveScopeIdPlaceholder, validateScopeIdInput } from '../src/lib/scop
 import { useStudioStore } from '../src/lib/store.ts'
 import { DashboardPage } from '../src/pages/DashboardPage.tsx'
 import { LogsPage } from '../src/pages/LogsPage.tsx'
+import { selectStudioOption } from './_helpers/studio-select-test-utils.ts'
 
 const FIXED_TIMESTAMP_MS = 1_760_000_000_000
 const LOG_STEP_MS = 1_000
@@ -219,10 +220,10 @@ describe('DashboardPage & LogsPage unit coverage (W2-N6)', () => {
     await waitFor(() => expect(screen.getByText('3 条')).toBeTruthy())
 
     const levelFilterSelect = screen.getByLabelText('日志级别过滤')
-    fireEvent.change(levelFilterSelect, { target: { value: 'error' } })
+    selectStudioOption(levelFilterSelect, 'error')
     expect(screen.getByText('1 条')).toBeTruthy()
 
-    fireEvent.change(levelFilterSelect, { target: { value: 'all' } })
+    selectStudioOption(levelFilterSelect, 'all')
     fireEvent.change(screen.getByLabelText('筛选日志关键字或 traceId'), {
       target: { value: 'trace-ccc' },
     })

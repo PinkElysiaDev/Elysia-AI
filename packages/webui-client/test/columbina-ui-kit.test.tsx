@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import { cleanup, fireEvent, render, screen } from '@testing-library/react'
+import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { Search } from 'lucide-react'
 import { useState } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
@@ -33,6 +33,7 @@ import {
   StudioTextarea,
 } from '../src/components/ui/index.ts'
 import { PluginStatusLogo, resolvePluginIcon } from '../src/lib/plugin-icons.tsx'
+import { selectStudioOption } from './_helpers/studio-select-test-utils.ts'
 
 afterEach(() => {
   cleanup()
@@ -161,8 +162,9 @@ describe('StudioCheckbox', () => {
 })
 
 describe('StudioSelect', () => {
-  it('preserves native select options and change events', () => {
+  it('renders a custom Columbina combobox with portaled listbox, optgroup headers, and zero native select', async () => {
     const onChange = vi.fn()
+    const onValueChange = vi.fn()
     render(
       <StudioSelect
         aria-label="选择模型"
@@ -171,6 +173,7 @@ describe('StudioSelect', () => {
         isMono
         testId="model-select"
         onChange={onChange}
+        onValueChange={onValueChange}
       >
         <optgroup label="推荐">
           <option value="lunar">lunar-v2</option>
@@ -179,15 +182,84 @@ describe('StudioSelect', () => {
       </StudioSelect>,
     )
 
-    const select = screen.getByLabelText('选择模型') as HTMLSelectElement
-    expect(select.value).toBe('lunar')
-    expect(select.className).toContain('studio-select')
-    expect(select.className).toContain('studio-mono')
-    expect(select.className).toContain('h-8')
+    expect(document.querySelector('select')).toBeNull()
+    const trigger = screen.getByLabelText('选择模型') as HTMLButtonElement
+    expect(trigger.getAttribute('role')).toBe('combobox')
+    expect(trigger.getAttribute('aria-expanded')).toBe('false')
+    expect(trigger.value).toBe('lunar')
+    expect(trigger.textContent).toContain('lunar-v2')
+    expect(trigger.className).toContain('studio-select')
+    expect(trigger.className).toContain('studio-mono')
+    expect(trigger.className).toContain('h-8')
 
-    fireEvent.change(select, { target: { value: 'seraph' } })
+    fireEvent.click(trigger)
+    expect(trigger.getAttribute('aria-expanded')).toBe('true')
+    const listbox = await screen.findByRole('listbox')
+    expect(listbox.textContent).toContain('推荐')
+    expect(listbox.querySelector('[role="presentation"]')?.textContent).toBe('推荐')
+
+    selectStudioOption(trigger, 'seraph')
     expect(onChange).toHaveBeenCalledTimes(1)
-    expect(select.value).toBe('seraph')
+    expect(onValueChange).toHaveBeenCalledWith('seraph')
+    expect(trigger.value).toBe('seraph')
+    expect(trigger.textContent).toContain('seraph-v3')
+  })
+
+  it('supports keyboard ArrowDown + Enter navigation and Escape dismissal', async () => {
+    const onValueChange = vi.fn()
+    render(
+      <StudioSelect aria-label="键盘选择" defaultValue="alpha" onValueChange={onValueChange}>
+        <option value="alpha">Alpha</option>
+        <option value="beta">Beta</option>
+        <option value="gamma">Gamma</option>
+      </StudioSelect>,
+    )
+
+    const trigger = screen.getByLabelText('键盘选择') as HTMLButtonElement
+    fireEvent.keyDown(trigger, { key: 'ArrowDown' })
+    expect(trigger.getAttribute('aria-expanded')).toBe('true')
+
+    fireEvent.keyDown(trigger, { key: 'ArrowDown' })
+    fireEvent.keyDown(trigger, { key: 'Enter' })
+    expect(onValueChange).toHaveBeenCalledWith('beta')
+    expect(trigger.value).toBe('beta')
+
+    fireEvent.keyDown(trigger, { key: 'ArrowDown' })
+    expect(trigger.getAttribute('aria-expanded')).toBe('true')
+    fireEvent.keyDown(trigger, { key: 'Escape' })
+    expect(trigger.getAttribute('aria-expanded')).toBe('false')
+    expect(document.activeElement).toBe(trigger)
+  })
+
+  it('renders an inline search input when option count exceeds 10 and filters matches', async () => {
+    const manyOptions = Array.from({ length: 12 }, (_, index) => ({
+      value: `opt-${String(index + 1)}`,
+      label: index === 10 ? 'Columbina Special' : `选项 ${String(index + 1)}`,
+      badge: index === 10 ? 'VIP' : undefined,
+    }))
+    const onValueChange = vi.fn()
+    render(
+      <StudioSelect
+        aria-label="大量选项"
+        options={manyOptions}
+        defaultValue="opt-1"
+        onValueChange={onValueChange}
+      />,
+    )
+
+    const trigger = screen.getByLabelText('大量选项') as HTMLButtonElement
+    fireEvent.click(trigger)
+    const searchInput = await screen.findByLabelText('筛选下拉选项')
+    fireEvent.change(searchInput, { target: { value: 'columbina' } })
+    await waitFor(() => {
+      const renderedOptions = screen.getAllByRole('option')
+      expect(renderedOptions).toHaveLength(1)
+      expect(renderedOptions[0]?.getAttribute('data-value')).toBe('opt-11')
+    })
+
+    fireEvent.keyDown(searchInput, { key: 'Enter' })
+    expect(onValueChange).toHaveBeenCalledWith('opt-11')
+    expect(trigger.value).toBe('opt-11')
   })
 })
 

@@ -825,7 +825,7 @@ describe('Workbench draft flow & uniform SchemaForm layout', () => {
     fireEvent.click(screen.getByRole('button', { name: '存入密钥库并绑定' }))
 
     await waitFor(() =>
-      expect((screen.getByLabelText('选择已有密钥库键名') as HTMLSelectElement).value).toBe(
+      expect((screen.getByLabelText('选择已有密钥库键名') as HTMLButtonElement).value).toBe(
         QQ_SECRET_KEY,
       ),
     )

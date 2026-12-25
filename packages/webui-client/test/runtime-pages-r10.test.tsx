@@ -28,6 +28,7 @@ import { FiltersPage } from '../src/pages/FiltersPage.tsx'
 import { LogsPage } from '../src/pages/LogsPage.tsx'
 import { MemoryPage } from '../src/pages/MemoryPage.tsx'
 import { PermissionsPage } from '../src/pages/PermissionsPage.tsx'
+import { readStudioSelectOptions, selectStudioOption } from './_helpers/studio-select-test-utils.ts'
 
 const SAMPLE_TIMESTAMP = 1_760_000_000_000
 const INITIAL_POLICY_PRIORITY = 10
@@ -126,8 +127,8 @@ describe('Track E2 Runtime Pages & Scope/Filter/MCP/SchemaForm Upgrades', () => 
     )
 
     fireEvent.click(screen.getByRole('button', { name: '添加条件' }))
-    fireEvent.change(screen.getByLabelText('条件字段'), { target: { value: 'guildId' } })
-    fireEvent.change(screen.getByLabelText('操作符'), { target: { value: 'in' } })
+    selectStudioOption(screen.getByLabelText('条件字段'), 'guildId')
+    selectStudioOption(screen.getByLabelText('操作符'), 'in')
     const bulkInput = screen.getByLabelText('批量粘贴或输入集合项')
     fireEvent.change(bulkInput, { target: { value: '10086, 20002' } })
     fireEvent.keyDown(bulkInput, { key: 'Enter', code: 'Enter' })
@@ -182,11 +183,17 @@ describe('Track E2 Runtime Pages & Scope/Filter/MCP/SchemaForm Upgrades', () => 
 
     renderWithQueryClient(<FiltersPage rpcClient={rpcClient} />)
 
-    const pluginSelect = (await screen.findByLabelText('插件条目 ID')) as HTMLSelectElement
+    const pluginSelect = (await screen.findByLabelText('插件条目 ID')) as HTMLButtonElement
+    fireEvent.click(pluginSelect)
     await waitFor(() => {
-      const optionTexts = Array.from(pluginSelect.options).map((option) => option.textContent)
-      expect(optionTexts.some((text) => text?.includes('点歌台 · plugin-jukebox'))).toBe(true)
+      const controlsId = pluginSelect.getAttribute('aria-controls')
+      const listbox = controlsId !== null ? document.getElementById(controlsId) : null
+      const optionTexts = Array.from(listbox?.querySelectorAll('[role="option"]') ?? []).map(
+        (option) => option.textContent ?? '',
+      )
+      expect(optionTexts.some((text) => text.includes('点歌台 · plugin-jukebox'))).toBe(true)
     })
+    fireEvent.keyDown(pluginSelect, { key: 'Escape' })
 
     const scopeIdInput = screen.getByLabelText('作用域 ID') as HTMLInputElement
     fireEvent.change(scopeIdInput, { target: { value: '99999' } })
@@ -345,14 +352,14 @@ describe('Track E2 Runtime Pages & Scope/Filter/MCP/SchemaForm Upgrades', () => 
 
     const botSelect = (await screen.findByLabelText(
       '频道 group_10086 主 Bot ID',
-    )) as HTMLSelectElement
-    expect(botSelect.tagName).toBe('SELECT')
-    expect(Array.from(botSelect.options).some((option) => option.value === 'bot_alpha')).toBe(true)
+    )) as HTMLButtonElement
+    expect(botSelect.getAttribute('role')).toBe('combobox')
+    expect(readStudioSelectOptions(botSelect).some((option) => option.value === 'bot_alpha')).toBe(
+      true,
+    )
 
-    fireEvent.change(screen.getByLabelText('频道 group_10086 路由模式'), {
-      target: { value: 'primary-bot' },
-    })
-    fireEvent.change(botSelect, { target: { value: 'bot_alpha' } })
+    selectStudioOption(screen.getByLabelText('频道 group_10086 路由模式'), 'primary-bot')
+    selectStudioOption(botSelect, 'bot_alpha')
     fireEvent.click(screen.getByText('应用路由'))
 
     expect(screen.queryByTestId('studio-confirm-dialog')).toBeNull()
@@ -564,9 +571,9 @@ describe('Track E2 Runtime Pages & Scope/Filter/MCP/SchemaForm Upgrades', () => 
     expect(screen.getByText('预览影响')).toBeTruthy()
     expect(document.body.textContent).not.toContain('expectedRev')
 
-    const secretSelect = screen.getByLabelText('密钥名称') as HTMLSelectElement
+    const secretSelect = screen.getByLabelText('密钥名称') as HTMLButtonElement
     expect(
-      Array.from(secretSelect.options).some((option) => option.value === 'openai_api_key'),
+      readStudioSelectOptions(secretSelect).some((option) => option.value === 'openai_api_key'),
     ).toBe(true)
 
     const diffButton = screen.getByRole('button', { name: /修改端口/ })

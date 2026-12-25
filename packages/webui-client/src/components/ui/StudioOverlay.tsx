@@ -10,6 +10,15 @@ import {
 import { StudioButton } from './StudioButton.tsx'
 import { joinClassNames, type StudioIconComponent } from './ui-helpers.ts'
 
+/** Data attribute marking portaled floating menus (dropdowns, suggestion popovers) that belong to Studio overlays. */
+export const STUDIO_PORTAL_MENU_ATTR = 'data-studio-select-portal'
+/** CSS selector matching any portaled floating menu managed by Studio overlays. */
+export const STUDIO_PORTAL_MENU_SELECTOR = `[${STUDIO_PORTAL_MENU_ATTR}]`
+/** Spreadable JSX attribute object marking a portaled floating menu as Studio overlay-safe. */
+export const STUDIO_PORTAL_MENU_PROPS: Readonly<Record<typeof STUDIO_PORTAL_MENU_ATTR, ''>> = {
+  [STUDIO_PORTAL_MENU_ATTR]: '',
+}
+
 const DEFAULT_SLIDE_OVER_WIDTH_PX = 480
 const DEFAULT_MODAL_SIZE = 'md'
 const CLOSE_LABEL = '关闭'
@@ -112,6 +121,22 @@ function handleOpenChange(isNextOpen: boolean, isDismissible: boolean, onClose: 
   if (!isNextOpen && isDismissible) onClose()
 }
 
+function preventDismissOnPortalMenu(event: {
+  readonly target: EventTarget | null
+  preventDefault: () => void
+}): void {
+  const target = event.target as Element | null
+  if (target?.closest?.(STUDIO_PORTAL_MENU_SELECTOR)) {
+    event.preventDefault()
+  }
+}
+
+const PORTAL_SAFE_DIALOG_EVENTS = {
+  onPointerDownOutside: preventDismissOnPortalMenu,
+  onInteractOutside: preventDismissOnPortalMenu,
+  onFocusOutside: preventDismissOnPortalMenu,
+} as const
+
 /**
  * Centered Plane-4 glass modal that rises out of a soft blur on arrival.
  * Built on Radix Dialog for focus trapping, Escape handling and screen-reader semantics.
@@ -134,6 +159,7 @@ export function StudioModal(props: StudioModalProps): JSX.Element {
             <Dialog.Content
               asChild
               onCloseAutoFocus={props.onCloseAutoFocus}
+              {...PORTAL_SAFE_DIALOG_EVENTS}
               {...buildDescribedByProps(props.description)}
             >
               <motion.div
@@ -187,7 +213,11 @@ export function StudioSlideOver(props: StudioSlideOverProps): JSX.Element {
             className={SLIDE_OVER_BACKDROP_CLASS}
           />
         </Dialog.Overlay>
-        <Dialog.Content asChild {...buildDescribedByProps(props.description)}>
+        <Dialog.Content
+          asChild
+          {...PORTAL_SAFE_DIALOG_EVENTS}
+          {...buildDescribedByProps(props.description)}
+        >
           <motion.aside
             data-testid={props.testId}
             variants={SLIDE_OVER_VARIANTS}

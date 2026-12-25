@@ -21,6 +21,7 @@ import {
   highlightAndScrollElement,
   useUnsavedDraftRegistration,
 } from '../src/lib/unsaved-draft-diff.ts'
+import { selectStudioOption } from './_helpers/studio-select-test-utils.ts'
 
 const TEST_SECRET_TOKEN_OLD = '$' + '{secret:llm.old_key}'
 const TEST_SECRET_TOKEN_NEW = '$' + '{secret:llm.new_key}'
@@ -621,11 +622,11 @@ describe('StudioFloatingDock', () => {
 
     // Form edit A -> B marks dirty; reverting B -> A clears dirty indicator and registry entry.
     const logSelect = screen.getByLabelText('runtime.log.level')
-    fireEvent.change(logSelect, { target: { value: 'debug' } })
+    selectStudioOption(logSelect, 'debug')
     expect(screen.getByText('未保存草稿')).toBeTruthy()
     expect(useStudioStore.getState().unsavedDrafts[JSONC_SOURCE_ID]).toBeDefined()
 
-    fireEvent.change(logSelect, { target: { value: 'info' } })
+    selectStudioOption(logSelect, 'info')
     expect(screen.queryByText('未保存草稿')).toBeNull()
     expect(useStudioStore.getState().unsavedDrafts[JSONC_SOURCE_ID]).toBeUndefined()
   })

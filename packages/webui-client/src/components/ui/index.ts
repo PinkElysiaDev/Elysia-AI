@@ -45,6 +45,9 @@ export {
   type StudioTextareaProps,
 } from './StudioInput.tsx'
 export {
+  STUDIO_PORTAL_MENU_ATTR,
+  STUDIO_PORTAL_MENU_PROPS,
+  STUDIO_PORTAL_MENU_SELECTOR,
   StudioModal,
   type StudioModalProps,
   StudioSlideOver,
@@ -63,9 +66,14 @@ export {
   type StudioSettingRowProps,
 } from './StudioPageLayout.tsx'
 export {
+  computeFloatingDropdownPosition,
+  type FloatingDropdownOptions,
+  type FloatingDropdownPosition,
   StudioSelect,
+  type StudioSelectOptionItem,
   type StudioSelectProps,
   type StudioSelectSize,
+  useFloatingAnchorPosition,
 } from './StudioSelect.tsx'
 export {
   StudioSlider,

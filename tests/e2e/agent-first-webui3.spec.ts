@@ -61,7 +61,21 @@ const PLUGIN_WORKBENCH_TABS_TEST_ID = 'plugin-workbench-tabs'
 const STUDIO_CONFIRM_DIALOG_TEST_ID = 'studio-confirm-dialog'
 const RETURN_TO_HUB_BUTTON_LABEL = '返回插件中心'
 const DISABLED_DRAFT_NOTICE_TEXT = '当前为已停用草稿，填写配置后点击「保存并启用」即可启动'
+const STUDIO_SELECT_PORTAL_SELECTOR = '[data-studio-select-portal]'
 const ZOD_MODULE_FILE_URL = import.meta.resolve('zod')
+
+async function selectCustomOption(page: Page, trigger: Locator, value: string): Promise<void> {
+  await trigger.click()
+  const controlsId = await trigger.getAttribute('aria-controls')
+  const listbox =
+    controlsId !== null
+      ? page.locator(`#${controlsId}`)
+      : page.locator(`${STUDIO_SELECT_PORTAL_SELECTOR} [role="listbox"]`).last()
+  await expect(listbox).toBeVisible()
+  const option = listbox.locator(`[role="option"][data-value=${JSON.stringify(value)}]`)
+  await option.scrollIntoViewIfNeeded()
+  await option.click()
+}
 
 const SILENT_LOG_DESTINATION = {
   write(): void {},
@@ -669,8 +683,8 @@ test.describe('WebUI 3.0 Agent-First Onboarding & Per-Plugin Workbench E2E', () 
     await expect(page.getByTestId('plugin-scope-policy-mode')).toHaveCount(0)
     await expect(page.locator('[data-explain-status]')).toHaveCount(0)
     await page.getByRole('button', { name: '添加条件' }).click()
-    await page.getByLabel('条件字段').selectOption('guildId')
-    await page.getByLabel('操作符').selectOption('in')
+    await selectCustomOption(page, page.getByLabel('条件字段'), 'guildId')
+    await selectCustomOption(page, page.getByLabel('操作符'), 'in')
     await page.getByLabel('批量粘贴或输入集合项').fill('10086, 20002')
     await page.getByLabel('批量粘贴或输入集合项').press('Enter')
     await expect(page.getByTestId('filter-scope-venn')).toBeVisible()
