@@ -1489,4 +1489,270 @@ describe('TurnMachine 10-state lifecycle', () => {
     expect(capturedRequests[0]?.temperature).toBe(0.35)
     expect(capturedRequests[1]?.temperature).toBeUndefined()
   })
+
+  it('self-heals omitted offline defaultModel on createSession and stale persisted sessions', async () => {
+    const capturedModels: string[] = []
+    const harness = await createTurnHarness()
+    await harness.kernel.mountRootChild(RootChildGroup.BUSINESS, AgentService, {
+      loopConfig: { defaultModel: 'openai/gpt-4.1' },
+    })
+
+    harness.kernel.root.llm.registerProvider({
+      id: 'moyuu',
+      displayName: 'Moyuu Provider',
+      listModels: () => [
+        {
+          id: 'moyuu/gemini-4-hydrogen_as',
+          providerId: 'moyuu',
+          displayName: 'gemini-4-hydrogen_as',
+          capabilities: {
+            contextWindow: 128_000,
+            maxOutputTokens: 8_192,
+            supportsTools: true,
+            supportsVision: true,
+            supportsThinking: true,
+            supportsPromptCache: false,
+          },
+        },
+      ],
+      stream(req) {
+        capturedModels.push(req.modelId)
+        return {
+          async *[Symbol.asyncIterator]() {
+            yield { type: 'message_start', model: req.modelId }
+            yield { type: 'block_start', index: 0, blockType: 'text' }
+            yield { type: 'text_delta', index: 0, text: 'healed' }
+            yield { type: 'block_stop', index: 0 }
+            yield { type: 'message_stop', finishReason: FinishReason.STOP }
+          },
+        }
+      },
+    })
+
+    const freshSession = await harness.kernel.root.agent.createSession({
+      conversationKey: 'dm:moyuu:fresh',
+      platform: 'webui',
+      botId: 'control-plane',
+      channelId: 'console',
+    })
+    expect(freshSession.modelId).toBe('moyuu/gemini-4-hydrogen_as')
+
+    const freshTurn = await harness.kernel.root.agent.submitTurn({
+      sessionId: freshSession.id,
+      content: [{ type: ContentBlockType.TEXT, text: 'hello' }],
+      principal: ALICE_PRINCIPAL,
+    })
+    const freshOutcome = await freshTurn.done
+    expect(freshOutcome.finalPhase).toBe(TurnPhase.COMPLETED)
+    expect(freshOutcome.finalText).toBe('healed')
+
+    // Simulate a legacy persisted session pointing at an offline provider model.
+    const staleSession = await harness.kernel.root.agent.createSession({
+      conversationKey: 'dm:moyuu:stale',
+      platform: 'webui',
+      botId: 'control-plane',
+      channelId: 'console',
+      modelId: 'openai/gpt-4.1',
+    })
+    expect(staleSession.modelId).toBe('openai/gpt-4.1')
+
+    const healedTurn = await harness.kernel.root.agent.submitTurn({
+      sessionId: staleSession.id,
+      content: [{ type: ContentBlockType.TEXT, text: 'heal me' }],
+      principal: ALICE_PRINCIPAL,
+    })
+    const healedOutcome = await healedTurn.done
+    expect(healedOutcome.finalPhase).toBe(TurnPhase.COMPLETED)
+    expect(capturedModels).toEqual(['moyuu/gemini-4-hydrogen_as', 'moyuu/gemini-4-hydrogen_as'])
+
+    const reloadedStale = await harness.kernel.root.agent.getSession(staleSession.id)
+    expect(reloadedStale?.modelId).toBe('moyuu/gemini-4-hydrogen_as')
+  })
+
+  it('forwards per-turn tuning overrides, filters and blocks disabledTools, skips memory contributors, and emits thinking_delta', async () => {
+    const capturedRequests: LlmStreamRequest[] = []
+    const emittedDeltas: AgentTurnDeltaEvent[] = []
+    let didInvokeDisabledTool = false
+    let didInvokeEnabledTool = false
+    const harness = await createTurnHarness()
+    await harness.kernel.mountRootChild(RootChildGroup.BUSINESS, AgentService, {
+      loopConfig: { defaultModel: 'tune/think-model', defaultTemperature: 0.7 },
+    })
+
+    harness.kernel.root.on(AgentEventName.TURN_DELTA, (event) => {
+      emittedDeltas.push(event)
+    })
+
+    harness.kernel.root.agent.registerContextContributor?.({
+      id: 'plugin-memory:recall',
+      priority: 10,
+      contribute: () => 'MEMORY_SECRET_CONTEXT',
+    })
+    harness.kernel.root.agent.registerContextContributor?.({
+      id: 'workspace:persona',
+      priority: 20,
+      contribute: () => 'PERSONA_CONTEXT',
+    })
+
+    harness.kernel.root.agent.registerTool({
+      name: 'test.disabled',
+      description: 'Disabled tool',
+      inputSchema: z.object({}).strict(),
+      riskLevel: ToolRiskLevel.LOW,
+      needsApproval: ToolApprovalPolicy.NEVER,
+      readOnly: true,
+      destructive: false,
+      concurrencySafe: true,
+      requiredCapabilities: [],
+      execute: async () => {
+        didInvokeDisabledTool = true
+        return { ok: true, content: [{ type: ContentBlockType.TEXT, text: 'should-not-run' }] }
+      },
+    })
+    harness.kernel.root.agent.registerTool({
+      name: 'test.enabled',
+      description: 'Enabled tool',
+      inputSchema: z.object({}).strict(),
+      riskLevel: ToolRiskLevel.LOW,
+      needsApproval: ToolApprovalPolicy.NEVER,
+      readOnly: true,
+      destructive: false,
+      concurrencySafe: true,
+      requiredCapabilities: [],
+      execute: async () => {
+        didInvokeEnabledTool = true
+        return { ok: true, content: [{ type: ContentBlockType.TEXT, text: 'ran-ok' }] }
+      },
+    })
+
+    let callIndex = 0
+    harness.kernel.root.llm.registerProvider({
+      id: 'tune',
+      displayName: 'Tune Provider',
+      listModels: () => [
+        {
+          id: 'tune/think-model',
+          providerId: 'tune',
+          displayName: 'think-model',
+          capabilities: {
+            contextWindow: 64_000,
+            maxOutputTokens: 8_192,
+            supportsTools: true,
+            supportsVision: false,
+            supportsThinking: true,
+            supportsPromptCache: false,
+          },
+        },
+      ],
+      stream(req) {
+        capturedRequests.push(req)
+        const currentCall = callIndex++
+        return {
+          async *[Symbol.asyncIterator]() {
+            yield { type: 'message_start', model: req.modelId }
+            if (currentCall === 0) {
+              yield { type: 'block_start', index: 0, blockType: 'thinking' }
+              yield { type: 'thinking_delta', index: 0, thinking: 'analyzing...' }
+              yield { type: 'block_stop', index: 0 }
+              // Hallucinate a call to the disabled tool alongside an enabled tool.
+              yield {
+                type: 'block_start',
+                index: 1,
+                blockType: 'tool_use',
+                toolUseId: 'call_dis',
+                toolName: 'test.disabled',
+              }
+              yield { type: 'tool_input_delta', index: 1, partialJson: '{}' }
+              yield { type: 'block_stop', index: 1 }
+              yield {
+                type: 'block_start',
+                index: 2,
+                blockType: 'tool_use',
+                toolUseId: 'call_en',
+                toolName: 'test.enabled',
+              }
+              yield { type: 'tool_input_delta', index: 2, partialJson: '{}' }
+              yield { type: 'block_stop', index: 2 }
+              yield { type: 'message_stop', finishReason: FinishReason.TOOL_USE }
+              return
+            }
+            yield { type: 'block_start', index: 0, blockType: 'text' }
+            yield { type: 'text_delta', index: 0, text: 'done' }
+            yield { type: 'block_stop', index: 0 }
+            yield { type: 'message_stop', finishReason: FinishReason.STOP }
+          },
+        }
+      },
+    })
+
+    const session = await harness.kernel.root.agent.createSession({
+      conversationKey: 'dm:tune:1',
+      platform: 'webui',
+      botId: 'control-plane',
+      channelId: 'console',
+    })
+    const turn = await harness.kernel.root.agent.submitTurn({
+      sessionId: session.id,
+      content: [{ type: ContentBlockType.TEXT, text: 'test tuning' }],
+      principal: ALICE_PRINCIPAL,
+      temperature: 0.2,
+      maxOutputTokens: 1_024,
+      reasoningEffort: 'off',
+      maxSteps: 4,
+      disabledTools: ['test.disabled'],
+      isMemoryEnabled: false,
+    })
+    const outcome = await turn.done
+    expect(outcome.finalPhase).toBe(TurnPhase.COMPLETED)
+    expect(didInvokeDisabledTool).toBe(false)
+    expect(didInvokeEnabledTool).toBe(true)
+
+    const firstReq = capturedRequests[0]
+    expect(firstReq).toBeDefined()
+    expect(firstReq?.temperature).toBe(0.2)
+    expect(firstReq?.maxOutputTokens).toBe(1_024)
+    expect(firstReq?.reasoningEffort).toBe('off')
+    expect(firstReq?.tools?.map((tool) => tool.name)).toContain('test.enabled')
+    expect(firstReq?.tools?.map((tool) => tool.name)).not.toContain('test.disabled')
+    const joinedSystem = firstReq?.system.join('\n') ?? ''
+    expect(joinedSystem).not.toContain('MEMORY_SECRET_CONTEXT')
+    expect(joinedSystem).toContain('PERSONA_CONTEXT')
+
+    expect(
+      emittedDeltas.some(
+        (event) => event.chunk.type === 'thinking_delta' && event.chunk.thinking === 'analyzing...',
+      ),
+    ).toBe(true)
+
+    // Verify per-turn maxSteps override enforces ceiling strictly.
+    const maxStepSession = await harness.kernel.root.agent.createSession({
+      conversationKey: 'dm:tune:maxsteps',
+      platform: 'webui',
+      botId: 'control-plane',
+      channelId: 'console',
+    })
+    callIndex = 0
+    const limitedTurn = await harness.kernel.root.agent.submitTurn({
+      sessionId: maxStepSession.id,
+      content: [{ type: ContentBlockType.TEXT, text: 'stop after 1' }],
+      principal: ALICE_PRINCIPAL,
+      maxSteps: 1,
+      disabledTools: ['test.disabled'],
+    })
+    const limitedOutcome = await limitedTurn.done
+    expect(limitedOutcome.finalPhase).toBe(TurnPhase.ERROR)
+    expect(limitedOutcome.errorCode).toBe(AgentErrorCode.MAX_STEPS_EXCEEDED)
+
+    // Verify forkSession respects upToSeq cutoff.
+    const eventsPage = await harness.kernel.root.agent.listEvents(session.id)
+    const forked = await harness.kernel.root.agent.forkSession(session.id, {
+      conversationKey: 'dm:tune:fork-cutoff',
+      platform: 'webui',
+      botId: 'control-plane',
+      channelId: 'console',
+      upToSeq: eventsPage.items[0]?.seq ?? 0,
+    })
+    const forkedEvents = await harness.kernel.root.agent.listEvents(forked.id)
+    expect(forkedEvents.items).toHaveLength(0)
+  })
 })

@@ -127,7 +127,12 @@ import {
   type ToolListFilter,
   type ToolRegistryChangeListener,
 } from '../tools/types.ts'
-import { createDurableInbox, type DurableInbox, KeyedSerialLock } from './inbox.ts'
+import {
+  createDurableInbox,
+  type DurableInbox,
+  type EnqueueInboxInput,
+  KeyedSerialLock,
+} from './inbox.ts'
 import { TurnMachine } from './turn-machine.ts'
 import {
   type ActiveTurnSnapshot,
@@ -139,10 +144,13 @@ import {
   type AgentStepContext,
   type AgentThreadView,
   type CreateAgentSessionInput,
+  type ForkAgentSessionInput,
   InboxMode,
   type ListSessionEventsQuery,
   type PendingInboxItem,
+  pickTurnExecutionTuning,
   type SubmitTurnInput,
+  type TurnExecutionTuning,
   type TurnHandle,
   type TurnOutcome,
   TurnPhase,
@@ -155,6 +163,12 @@ const PERMISSIONS_SERVICE_KEY = 'permissions' as const
 const IDENTITY_SERVICE_KEY = 'identity' as const
 const AGENT_LOGGER_SCOPE = 'agent'
 const AGENT_LIFECYCLE_EFFECT_LABEL = 'agent:loop-lifecycle'
+const IDENTITY_USERS_MERGED_EVENT = 'identity/users-merged' as const
+const INTERNAL_SERVICE_EVENT = 'internal/service' as const
+const IDENTITY_MERGE_LISTENER_NAME = 'agent:sessions'
+const APPROVAL_RESOLVED_STATUS = 'resolved' as const
+const RECOVERY_EXPIRED_APPROVAL_REASON = 'approval_expired_during_recovery'
+const TOOL_REGISTRY_ADDED_KIND = 'added' as const
 const DEFAULT_CONTEXT_CONTRIBUTOR_PRIORITY = 100
 const DEFAULT_SHUTDOWN_ABORT_REASON = 'service_shutdown'
 const DEFAULT_MANUAL_CANCEL_REASON = 'turn_cancelled'
@@ -164,6 +178,8 @@ const DATA_DIR_SEGMENT = 'data'
 const SPILLS_DIR_SEGMENT = 'spills'
 const EMPTY_LOADED_TEXT_SEPARATOR = '\n'
 const FUSION_ALLOWED_TOOLS_METADATA_KEY = 'fusionAllowedTools'
+const ENABLE_MEMORY_METADATA_KEY = 'enableMemory' as const
+const MEMORY_CONTRIBUTOR_MARKER = 'memory' as const
 const DEFAULT_SPILL_CLEANUP_INTERVAL_MS = 6 * 60 * 60 * 1_000
 const MIN_MAINTENANCE_INTERVAL_MS = 10
 
@@ -473,6 +489,49 @@ function extractStringListMetadata(
     .filter((item): item is string => typeof item === 'string')
     .map((item) => item.trim())
     .filter((item) => item.length > 0)
+}
+
+function mergeTurnMetadata(
+  base: Readonly<Record<string, unknown>> | undefined,
+  isMemoryEnabled: boolean | undefined,
+): Readonly<Record<string, unknown>> | undefined {
+  if (isMemoryEnabled !== false) return base
+  return { ...(base ?? {}), [ENABLE_MEMORY_METADATA_KEY]: false }
+}
+
+function createSessionNotFoundError(sessionId: string): ElysiaError {
+  return new ElysiaError({
+    code: SessionErrorCode.SESSION_NOT_FOUND,
+    domain: ErrorDomain.AGENT,
+    message: `Agent session "${sessionId}" does not exist`,
+    httpStatus: HTTP_STATUS_NOT_FOUND,
+    retryable: false,
+    details: { sessionId },
+  })
+}
+
+function buildEnqueueInboxInput(
+  input: SubmitTurnInput,
+  requestedMode: InboxMode,
+  activeTurnPrincipal: PrincipalRef | null,
+  turnId?: string,
+): EnqueueInboxInput {
+  return {
+    sessionId: input.sessionId,
+    content: input.content,
+    principal: input.principal,
+    requestedMode,
+    activeTurnPrincipal,
+    ...(turnId !== undefined ? { turnId } : {}),
+    modelId: input.modelId,
+    systemSections: input.systemSections,
+    metadata: input.metadata,
+    ...pickTurnExecutionTuning(input),
+  }
+}
+
+function isMemoryContributor(contributor: AgentContextContributor): boolean {
+  return contributor.id.toLowerCase().includes(MEMORY_CONTRIBUTOR_MARKER)
 }
 
 function extractSpillIdsFromEvents(events: readonly AgentEventRecord[], target: Set<string>): void {
@@ -800,7 +859,7 @@ export class AgentService extends Service implements AgentServiceApi {
    */
   async createSession(input: CreateAgentSessionInput): Promise<AgentSessionRecord> {
     const { appender } = this.requireActiveRuntime()
-    const modelId = input.modelId ?? this.readLoopConfig().defaultModel
+    const modelId = this.resolveEffectiveModelId(input.modelId, this.readLoopConfig().defaultModel)
     return appender.createSession({ ...input, modelId })
   }
 
@@ -812,31 +871,29 @@ export class AgentService extends Service implements AgentServiceApi {
    * with guaranteed closed `tool.call`/`tool.result` pairing, without mutating the source session.
    *
    * @param sourceSessionId - Parent `agent_sessions.id` whose completed history prefix is copied.
-   * @param input - Routing metadata and optional model override for the new forked session.
+   * @param input - Routing metadata, optional inclusive `upToSeq` cutoff, and optional model override.
    * @returns Frozen {@link AgentSessionRecord} reflecting the newly seeded forked session.
    */
   async forkSession(
     sourceSessionId: string,
-    input: CreateAgentSessionInput,
+    input: ForkAgentSessionInput,
   ): Promise<AgentSessionRecord> {
     const { appender } = this.requireActiveRuntime()
     const sourceSession = await appender.getSession(sourceSessionId)
     if (!sourceSession) {
-      throw new ElysiaError({
-        code: SessionErrorCode.SESSION_NOT_FOUND,
-        domain: ErrorDomain.AGENT,
-        message: `Agent session "${sourceSessionId}" does not exist`,
-        httpStatus: HTTP_STATUS_NOT_FOUND,
-        retryable: false,
-        details: { sessionId: sourceSessionId },
-      })
+      throw createSessionNotFoundError(sourceSessionId)
     }
 
-    const sourceEvents = await appender.loadEventsFromLatestReplace(sourceSession.id)
+    const { upToSeq, ...createInput } = input
+    const allSourceEvents = await appender.loadEventsFromLatestReplace(sourceSession.id)
+    const sourceEvents =
+      upToSeq !== undefined
+        ? allSourceEvents.filter((event) => event.seq <= upToSeq)
+        : allSourceEvents
     const prefix = extractCompletedTurnPrefix(sourceEvents)
-    const modelId = input.modelId ?? sourceSession.modelId
+    const modelId = this.resolveEffectiveModelId(createInput.modelId, sourceSession.modelId)
     const created = await appender.createSession({
-      ...input,
+      ...createInput,
       modelId,
       parentSessionId: sourceSession.id,
     })
@@ -914,13 +971,13 @@ export class AgentService extends Service implements AgentServiceApi {
     const cancelledWaiters = await this.cancelSessionQueuedWaitersLocked(sessionId, reason)
     const cancelledSubagents = await subagentManager.cancelByParent(sessionId, reason)
     const activeTurn = this.activeTurnsBySession.get(sessionId)
-    let cancelledActive = false
+    let hasCancelledActive = false
     if (activeTurn) {
       activeTurn.abortController.abort(createAbortReasonError(reason))
       await activeTurn.done
-      cancelledActive = true
+      hasCancelledActive = true
     }
-    return cancelledWaiters > 0 || cancelledSubagents > 0 || cancelledActive
+    return cancelledWaiters > 0 || cancelledSubagents > 0 || hasCancelledActive
   }
 
   /**
@@ -1126,11 +1183,8 @@ export class AgentService extends Service implements AgentServiceApi {
     input: ResolveApprovalWithSourceInput,
   ): Promise<ApprovalBrokerResolveResult> {
     const runtime = this.requireActiveRuntime()
-    const settled = this.rehydratedApprovalSettledById.get(input.approvalId)
     const outcome = await runtime.approvalBroker.resolveApproval(input)
-    if (outcome.status === 'resolved' && settled !== undefined) {
-      await settled
-    }
+    await this.awaitRehydratedApprovalIfResolved(input.approvalId, outcome)
     return outcome
   }
 
@@ -1170,16 +1224,24 @@ export class AgentService extends Service implements AgentServiceApi {
     reason?: string,
   ): Promise<ApprovalBrokerResolveResult> {
     const runtime = this.requireActiveRuntime()
-    const settled = this.rehydratedApprovalSettledById.get(approvalId)
     const outcome = await runtime.approvalBroker.cancelApproval(
       approvalId,
       resolvedByUserId,
       reason,
     )
-    if (outcome.status === 'resolved' && settled !== undefined) {
+    await this.awaitRehydratedApprovalIfResolved(approvalId, outcome)
+    return outcome
+  }
+
+  private async awaitRehydratedApprovalIfResolved(
+    approvalId: string,
+    outcome: ApprovalBrokerResolveResult,
+  ): Promise<void> {
+    if (outcome.status !== APPROVAL_RESOLVED_STATUS) return
+    const settled = this.rehydratedApprovalSettledById.get(approvalId)
+    if (settled !== undefined) {
       await settled
     }
-    return outcome
   }
 
   /**
@@ -1467,81 +1529,11 @@ export class AgentService extends Service implements AgentServiceApi {
     await runtime.skillRegistry.reload()
     await runtime.subagentManager.reloadProfiles()
 
-    const builtinToolDisposables: Disposable[] = [
-      this.toolRegistry.register(runtime.toolSearch.createToolEntry(), this.serviceCtx, {
-        namespaceGrant: BUILTIN_TOOL_SEARCH_GRANT,
-      }),
-      this.toolRegistry.register(
-        createSkillReadTool(runtime.skillRegistry, {
-          onSkillLoaded: (info) => recordSkillLoadedAudit(runtime.appender, info, logger, this.now),
-        }),
-        this.serviceCtx,
-        { namespaceGrant: BUILTIN_SKILL_GRANT },
-      ),
-    ]
-    if (runtime.subagentManager.config.isEnabled) {
-      for (const tool of runtime.subagentManager.createTools()) {
-        builtinToolDisposables.push(
-          this.toolRegistry.register(tool, this.serviceCtx, {
-            namespaceGrant: BUILTIN_SUBAGENT_GRANT,
-          }),
-        )
-      }
-    }
+    const builtinToolDisposables = this.registerBuiltinTools(runtime, logger)
     const stopApprovalSweeper = runtime.approvalBroker.startExpirySweeper()
     const stopMaintenanceTimers = this.startSpillMaintenance(runtime, logger)
-    const handledMergeEvents = new WeakSet<IdentityUsersMergedEvent>()
-    const runDedupedMergeHandler = async (event: IdentityUsersMergedEvent): Promise<void> => {
-      if (handledMergeEvents.has(event)) return
-      handledMergeEvents.add(event)
-      await this.handleIdentityUsersMerged(event)
-    }
-    const stopIdentityEventHook = this.serviceCtx.on('identity/users-merged', (event) =>
-      runDedupedMergeHandler(event),
-    )
-    let stopDirectIdentityMergeHook: Disposable | null = null
-    const bindDirectIdentityHook = (identityCandidate: unknown): void => {
-      stopDirectIdentityMergeHook?.()
-      stopDirectIdentityMergeHook = null
-      const seam = identityCandidate as
-        | {
-            onUsersMerged?(
-              listener: (event: IdentityUsersMergedEvent) => Promise<void>,
-              name?: string,
-            ): Disposable
-          }
-        | undefined
-      if (typeof seam?.onUsersMerged === 'function') {
-        stopDirectIdentityMergeHook = seam.onUsersMerged(runDedupedMergeHandler, 'agent:sessions')
-      }
-    }
-    bindDirectIdentityHook(this.serviceCtx.get(IDENTITY_SERVICE_KEY, true))
-    const stopIdentityServiceWatch = this.serviceCtx.on(
-      'internal/service',
-      (serviceName, value) => {
-        if (serviceName === IDENTITY_SERVICE_KEY) {
-          bindDirectIdentityHook(value)
-        }
-      },
-    )
-    const stopIdentityMergeHook: Disposable = () => {
-      stopIdentityServiceWatch()
-      stopDirectIdentityMergeHook?.()
-      stopDirectIdentityMergeHook = null
-      stopIdentityEventHook()
-    }
-    const stopToolCapabilityAuditHook = this.toolRegistry.onChange((event) => {
-      if (event.kind !== 'added' || event.metadata.requiredCapabilities.length === 0) return
-      const known = this.readRegisteredPermissionCapabilities()
-      if (known === null) return
-      const missing = event.metadata.requiredCapabilities.filter((cap) => !known.has(cap))
-      if (missing.length > 0) {
-        logger.warn(
-          { toolName: event.metadata.name, missingCapabilities: missing },
-          'registered agent tool requires unregistered permission capabilities (will fail closed at execution)',
-        )
-      }
-    })
+    const stopIdentityMergeHook = this.bindIdentityMergeHook()
+    const stopToolCapabilityAuditHook = this.bindToolCapabilityAuditHook(logger)
     const stopContextContributorsHook = this.serviceCtx.on(
       AgentEventName.PRE_STEP,
       async (stepCtx, next) => {
@@ -1557,8 +1549,102 @@ export class AgentService extends Service implements AgentServiceApi {
         stopIdentityMergeHook()
       },
       stopMaintenanceTimers,
-      builtinToolDisposables: Object.freeze(builtinToolDisposables),
+      builtinToolDisposables,
     }
+  }
+
+  private registerBuiltinTools(
+    runtime: ActiveAgentRuntime,
+    logger: ReturnType<Context['logger']>,
+  ): readonly Disposable[] {
+    const disposables: Disposable[] = [
+      this.toolRegistry.register(runtime.toolSearch.createToolEntry(), this.serviceCtx, {
+        namespaceGrant: BUILTIN_TOOL_SEARCH_GRANT,
+      }),
+      this.toolRegistry.register(
+        createSkillReadTool(runtime.skillRegistry, {
+          onSkillLoaded: (info) => recordSkillLoadedAudit(runtime.appender, info, logger, this.now),
+        }),
+        this.serviceCtx,
+        { namespaceGrant: BUILTIN_SKILL_GRANT },
+      ),
+    ]
+    if (runtime.subagentManager.config.isEnabled) {
+      for (const tool of runtime.subagentManager.createTools()) {
+        disposables.push(
+          this.toolRegistry.register(tool, this.serviceCtx, {
+            namespaceGrant: BUILTIN_SUBAGENT_GRANT,
+          }),
+        )
+      }
+    }
+    return Object.freeze(disposables)
+  }
+
+  private bindIdentityMergeHook(): Disposable {
+    const handledMergeEvents = new WeakSet<IdentityUsersMergedEvent>()
+    const runDedupedMergeHandler = async (event: IdentityUsersMergedEvent): Promise<void> => {
+      if (handledMergeEvents.has(event)) return
+      handledMergeEvents.add(event)
+      await this.handleIdentityUsersMerged(event)
+    }
+    const stopIdentityEventHook = this.serviceCtx.on(IDENTITY_USERS_MERGED_EVENT, (event) =>
+      runDedupedMergeHandler(event),
+    )
+    let stopDirectIdentityMergeHook: Disposable | null = null
+    const bindDirectIdentityHook = (identityCandidate: unknown): void => {
+      stopDirectIdentityMergeHook?.()
+      stopDirectIdentityMergeHook = null
+      const seam = identityCandidate as
+        | {
+            onUsersMerged?(
+              listener: (event: IdentityUsersMergedEvent) => Promise<void>,
+              name?: string,
+            ): Disposable
+          }
+        | undefined
+      if (typeof seam?.onUsersMerged === 'function') {
+        stopDirectIdentityMergeHook = seam.onUsersMerged(
+          runDedupedMergeHandler,
+          IDENTITY_MERGE_LISTENER_NAME,
+        )
+      }
+    }
+    bindDirectIdentityHook(this.serviceCtx.get(IDENTITY_SERVICE_KEY, true))
+    const stopIdentityServiceWatch = this.serviceCtx.on(
+      INTERNAL_SERVICE_EVENT,
+      (serviceName, value) => {
+        if (serviceName === IDENTITY_SERVICE_KEY) {
+          bindDirectIdentityHook(value)
+        }
+      },
+    )
+    return () => {
+      stopIdentityServiceWatch()
+      stopDirectIdentityMergeHook?.()
+      stopDirectIdentityMergeHook = null
+      stopIdentityEventHook()
+    }
+  }
+
+  private bindToolCapabilityAuditHook(logger: ReturnType<Context['logger']>): Disposable {
+    return this.toolRegistry.onChange((event) => {
+      if (
+        event.kind !== TOOL_REGISTRY_ADDED_KIND ||
+        event.metadata.requiredCapabilities.length === 0
+      ) {
+        return
+      }
+      const known = this.readRegisteredPermissionCapabilities()
+      if (known === null) return
+      const missing = event.metadata.requiredCapabilities.filter((cap) => !known.has(cap))
+      if (missing.length > 0) {
+        logger.warn(
+          { toolName: event.metadata.name, missingCapabilities: missing },
+          'registered agent tool requires unregistered permission capabilities (will fail closed at execution)',
+        )
+      }
+    })
   }
 
   private async applyContextContributors(
@@ -1566,6 +1652,7 @@ export class AgentService extends Service implements AgentServiceApi {
     logger: ReturnType<Context['logger']>,
   ): Promise<void> {
     if (this.contextContributors.size === 0) return
+    const isMemoryDisabled = stepCtx.metadata?.[ENABLE_MEMORY_METADATA_KEY] === false
     const ordered = [...this.contextContributors.values()].sort(
       (left, right) =>
         (left.priority ?? DEFAULT_CONTEXT_CONTRIBUTOR_PRIORITY) -
@@ -1573,6 +1660,7 @@ export class AgentService extends Service implements AgentServiceApi {
     )
     for (const contributor of ordered) {
       if (stepCtx.signal.aborted) return
+      if (isMemoryDisabled && isMemoryContributor(contributor)) continue
       try {
         const result = await contributor.contribute(stepCtx)
         if (typeof result === 'string' && result.trim().length > 0) {
@@ -1691,37 +1779,73 @@ export class AgentService extends Service implements AgentServiceApi {
     return activeSpillIds
   }
 
+  /**
+   * Resolve the effective model ID for a session or turn, self-healing an omitted
+   * model when the fallback model's provider is offline while another provider is registered.
+   */
+  private resolveEffectiveModelId(
+    explicitModelId: string | undefined,
+    fallbackModelId: string,
+  ): string {
+    const trimmedExplicit = explicitModelId?.trim()
+    if (trimmedExplicit !== undefined && trimmedExplicit.length > 0) {
+      return trimmedExplicit
+    }
+    if (this.serviceCtx.llm.getModelInfo(fallbackModelId) !== undefined) {
+      return fallbackModelId
+    }
+    const firstRegistered = this.serviceCtx.llm.listModels()[0]
+    if (firstRegistered !== undefined) {
+      return firstRegistered.id
+    }
+    return fallbackModelId
+  }
+
   private async admitTurnSubmission(input: SubmitTurnInput): Promise<TurnHandle> {
-    const session = await this.requireMutableSession(input.sessionId)
+    const fetchedSession = await this.requireMutableSession(input.sessionId)
     if (input.signal?.aborted) {
       throw createAbortReasonError(extractSignalAbortReason(input.signal))
     }
 
-    const activeTurn = this.activeTurnsBySession.get(input.sessionId)
-    if (activeTurn) {
-      return this.enqueueWhileSessionBusy(input, activeTurn)
+    const runtime = this.requireActiveRuntime()
+    const effectiveModelId = this.resolveEffectiveModelId(input.modelId, fetchedSession.modelId)
+    let session = fetchedSession
+    if (effectiveModelId !== fetchedSession.modelId) {
+      await runtime.appender.updateSessionModel(fetchedSession.id, effectiveModelId)
+      session = Object.freeze({ ...fetchedSession, modelId: effectiveModelId })
     }
 
-    const runtime = this.requireActiveRuntime()
+    const normalizedInput: SubmitTurnInput = {
+      ...input,
+      modelId: effectiveModelId,
+      metadata: mergeTurnMetadata(input.metadata, input.isMemoryEnabled),
+    }
+
+    const activeTurn = this.activeTurnsBySession.get(input.sessionId)
+    if (activeTurn) {
+      return this.enqueueWhileSessionBusy(normalizedInput, activeTurn)
+    }
+
     if (await this.isSessionAwaitingRehydratedApproval(runtime, session)) {
-      return this.enqueueWhileAwaitingRehydratedApproval(input)
+      return this.enqueueWhileAwaitingRehydratedApproval(normalizedInput)
     }
 
     const loopConfig = this.readLoopConfig()
     if (this.activeTurnsBySession.size >= loopConfig.maxConcurrentTurns) {
-      return this.enqueueForConcurrencyLimit(input, loopConfig)
+      return this.enqueueForConcurrencyLimit(normalizedInput, loopConfig)
     }
 
     return this.launchTurn({
       session,
       turnId: generateUuidV7(this.now()),
-      content: input.content,
-      principal: input.principal,
-      modelId: input.modelId ?? session.modelId,
-      systemSections: input.systemSections,
-      metadata: input.metadata,
-      filterContext: input.filterContext,
-      externalSignal: input.signal,
+      content: normalizedInput.content,
+      principal: normalizedInput.principal,
+      modelId: effectiveModelId,
+      systemSections: normalizedInput.systemSections,
+      metadata: normalizedInput.metadata,
+      filterContext: normalizedInput.filterContext,
+      externalSignal: normalizedInput.signal,
+      ...pickTurnExecutionTuning(normalizedInput),
     })
   }
 
@@ -1729,14 +1853,7 @@ export class AgentService extends Service implements AgentServiceApi {
     const { appender } = this.requireActiveRuntime()
     const session = await appender.getSession(sessionId)
     if (!session) {
-      throw new ElysiaError({
-        code: SessionErrorCode.SESSION_NOT_FOUND,
-        domain: ErrorDomain.AGENT,
-        message: `Agent session "${sessionId}" does not exist`,
-        httpStatus: HTTP_STATUS_NOT_FOUND,
-        retryable: false,
-        details: { sessionId },
-      })
+      throw createSessionNotFoundError(sessionId)
     }
     if (session.status === AgentSessionStatus.ARCHIVED || this.archivingSessions.has(sessionId)) {
       throw new ElysiaError({
@@ -1760,17 +1877,9 @@ export class AgentService extends Service implements AgentServiceApi {
       this.assertPerSessionQueueCapacity(input.sessionId, this.readLoopConfig())
     }
     const { inbox } = this.requireActiveRuntime()
-    const enqueued = await inbox.enqueue({
-      sessionId: input.sessionId,
-      content: input.content,
-      principal: input.principal,
-      requestedMode,
-      activeTurnPrincipal: activeTurn.principal,
-      turnId: activeTurn.turnId,
-      modelId: input.modelId,
-      systemSections: input.systemSections,
-      metadata: input.metadata,
-    })
+    const enqueued = await inbox.enqueue(
+      buildEnqueueInboxInput(input, requestedMode, activeTurn.principal, activeTurn.turnId),
+    )
 
     if (enqueued.item.mode === InboxMode.STEER) {
       return Object.freeze({
@@ -1801,16 +1910,7 @@ export class AgentService extends Service implements AgentServiceApi {
   ): Promise<TurnHandle> {
     this.assertPerSessionQueueCapacity(input.sessionId, this.readLoopConfig())
     const { inbox } = this.requireActiveRuntime()
-    const enqueued = await inbox.enqueue({
-      sessionId: input.sessionId,
-      content: input.content,
-      principal: input.principal,
-      requestedMode: InboxMode.FOLLOWUP,
-      activeTurnPrincipal: null,
-      modelId: input.modelId,
-      systemSections: input.systemSections,
-      metadata: input.metadata,
-    })
+    const enqueued = await inbox.enqueue(buildEnqueueInboxInput(input, InboxMode.FOLLOWUP, null))
     return this.registerFollowupWaiterHandle(input.sessionId, enqueued.item, input.signal)
   }
 
@@ -1821,7 +1921,7 @@ export class AgentService extends Service implements AgentServiceApi {
     this.assertPerSessionQueueCapacity(input.sessionId, loopConfig)
     // Reserve the waiting slot synchronously BEFORE awaiting inbox persistence to prevent
     // concurrent cross-session Promise.all admissions from overshooting maxQueuedSessions.
-    const didReserveSlot = this.reserveWaitingSessionSlot(
+    const hasReservedSlot = this.reserveWaitingSessionSlot(
       input.sessionId,
       loopConfig.maxConcurrentTurns,
       loopConfig.maxQueuedSessions,
@@ -1829,19 +1929,10 @@ export class AgentService extends Service implements AgentServiceApi {
 
     try {
       const { inbox } = this.requireActiveRuntime()
-      const enqueued = await inbox.enqueue({
-        sessionId: input.sessionId,
-        content: input.content,
-        principal: input.principal,
-        requestedMode: InboxMode.FOLLOWUP,
-        activeTurnPrincipal: null,
-        modelId: input.modelId,
-        systemSections: input.systemSections,
-        metadata: input.metadata,
-      })
+      const enqueued = await inbox.enqueue(buildEnqueueInboxInput(input, InboxMode.FOLLOWUP, null))
       return this.registerFollowupWaiterHandle(input.sessionId, enqueued.item, input.signal)
     } catch (error: unknown) {
-      if (didReserveSlot) {
+      if (hasReservedSlot) {
         this.pruneWaitingSessionIfEmpty(input.sessionId)
       }
       throw error
@@ -1928,18 +2019,20 @@ export class AgentService extends Service implements AgentServiceApi {
     })
   }
 
-  private launchTurn(params: {
-    readonly session: AgentSessionRecord
-    readonly turnId: string
-    readonly content: SubmitTurnInput['content']
-    readonly principal: PrincipalRef
-    readonly modelId: string
-    readonly systemSections?: readonly string[]
-    readonly metadata?: Readonly<Record<string, unknown>>
-    readonly filterContext?: ToolFilterContext
-    readonly externalSignal?: AbortSignal
-    readonly waiter?: FollowupWaiter
-  }): TurnHandle {
+  private launchTurn(
+    params: {
+      readonly session: AgentSessionRecord
+      readonly turnId: string
+      readonly content: SubmitTurnInput['content']
+      readonly principal: PrincipalRef
+      readonly modelId: string
+      readonly systemSections?: readonly string[]
+      readonly metadata?: Readonly<Record<string, unknown>>
+      readonly filterContext?: ToolFilterContext
+      readonly externalSignal?: AbortSignal
+      readonly waiter?: FollowupWaiter
+    } & TurnExecutionTuning,
+  ): TurnHandle {
     const abortController = new AbortController()
     const combinedSignal = params.externalSignal
       ? AbortSignal.any([abortController.signal, params.externalSignal])
@@ -2014,7 +2107,7 @@ export class AgentService extends Service implements AgentServiceApi {
       readonly systemSections?: readonly string[]
       readonly metadata?: Readonly<Record<string, unknown>>
       readonly filterContext?: ToolFilterContext
-    },
+    } & TurnExecutionTuning,
     signal: AbortSignal,
     activeEntry: ActiveTurnEntry,
   ): TurnMachine {
@@ -2043,6 +2136,7 @@ export class AgentService extends Service implements AgentServiceApi {
       systemSections: params.systemSections,
       metadata: params.metadata,
       filterContext: params.filterContext,
+      ...pickTurnExecutionTuning(params),
       onPhaseChange: (phase) => {
         activeEntry.phase = phase
         activeEntry.stepCount = machine.executedSteps
@@ -2144,11 +2238,12 @@ export class AgentService extends Service implements AgentServiceApi {
         turnId: item.inboxId,
         content: item.content,
         principal: item.principal,
-        modelId: item.modelId ?? session.modelId,
+        modelId: this.resolveEffectiveModelId(item.modelId, session.modelId),
         systemSections: item.systemSections,
         metadata: item.metadata,
         externalSignal: waiter?.externalSignal,
         waiter,
+        ...pickTurnExecutionTuning(item),
       })
     }
     return null
@@ -2612,7 +2707,7 @@ export class AgentService extends Service implements AgentServiceApi {
           toolName: expired.toolName,
           status: ApprovalStatus.EXPIRED,
           resolvedByUserId: null,
-          reason: 'approval_expired_during_recovery',
+          reason: RECOVERY_EXPIRED_APPROVAL_REASON,
           resolvedAt,
         }),
       )

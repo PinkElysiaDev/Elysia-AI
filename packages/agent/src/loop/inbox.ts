@@ -1,6 +1,6 @@
 import { AgentSessionStatus, EventSurface } from '@elysia-ai/database'
 import { AsyncSerialMutex, ElysiaError, ErrorDomain, isPlainRecord } from '@elysia-ai/kernel'
-import type { ContentBlock } from '../llm/types.ts'
+import { type ContentBlock, LlmReasoningEffort } from '../llm/types.ts'
 import { type EventAppender, generateUuidV7, type SessionDbHandle } from '../session/store.ts'
 import {
   type AgentEventRecord,
@@ -14,10 +14,13 @@ import {
   type InboxEnqueuedPayload,
   InboxMode,
   type PendingInboxItem,
+  pickTurnExecutionTuning,
+  type TurnExecutionTuning,
 } from './types.ts'
 
 const HTTP_STATUS_BAD_REQUEST = 400
 const INBOX_LOGGER_SCOPE = 'agent:inbox'
+const VALID_REASONING_EFFORTS: ReadonlySet<string> = new Set(Object.values(LlmReasoningEffort))
 
 /**
  * Minimal logger interface accepted by {@link DurableInbox} for security audit warnings.
@@ -43,7 +46,7 @@ export interface DurableInboxOptions {
 /**
  * Input submitted to {@link DurableInbox.enqueue}.
  */
-export interface EnqueueInboxInput {
+export interface EnqueueInboxInput extends TurnExecutionTuning {
   /** Target persisted Agent session identifier. */
   readonly sessionId: string
   /** Non-empty content blocks to persist in the Durable Inbox. */
@@ -84,6 +87,7 @@ export interface EnqueueInboxResult {
 export interface InboxConsumerRef {
   /** Turn identifier consuming the item (defaults to `item.inboxId` when omitted). */
   readonly turnId?: string
+  /** Optional Step identifier consuming a `steer` item. */
   readonly stepId?: string | null
 }
 
@@ -187,6 +191,36 @@ function isValidInboxMode(value: unknown): value is InboxMode {
   return value === InboxMode.FOLLOWUP || value === InboxMode.STEER
 }
 
+function parseReasoningEffort(value: unknown): LlmReasoningEffort | undefined {
+  return typeof value === 'string' && VALID_REASONING_EFFORTS.has(value)
+    ? (value as LlmReasoningEffort)
+    : undefined
+}
+
+function parsePositiveInteger(value: unknown): number | undefined {
+  return typeof value === 'number' && Number.isInteger(value) && value > 0 ? value : undefined
+}
+
+function parsePendingInboxTuning(payload: Readonly<Record<string, unknown>>): TurnExecutionTuning {
+  const temperature =
+    typeof payload.temperature === 'number' && Number.isFinite(payload.temperature)
+      ? payload.temperature
+      : undefined
+  const maxOutputTokens = parsePositiveInteger(payload.maxOutputTokens)
+  const reasoningEffort = parseReasoningEffort(payload.reasoningEffort)
+  const maxSteps = parsePositiveInteger(payload.maxSteps)
+  const disabledTools = Array.isArray(payload.disabledTools)
+    ? payload.disabledTools.filter((item): item is string => typeof item === 'string')
+    : undefined
+  return pickTurnExecutionTuning({
+    temperature,
+    maxOutputTokens,
+    reasoningEffort,
+    maxSteps,
+    disabledTools,
+  })
+}
+
 function parsePrincipalRef(raw: unknown): PrincipalRef | null {
   if (!isPlainRecord(raw)) return null
   if (
@@ -237,6 +271,7 @@ function parsePendingInboxItem(event: AgentEventRecord): PendingInboxItem | null
     modelId,
     systemSections,
     metadata,
+    ...parsePendingInboxTuning(payload),
     createdAt: event.createdAt,
   })
 }
@@ -296,6 +331,7 @@ function buildEnqueuedPayload(
     isDowngraded,
     content: input.content,
     principal: input.principal,
+    ...pickTurnExecutionTuning(input),
   }
   if (input.modelId !== undefined) {
     payload.modelId = input.modelId
@@ -534,15 +570,9 @@ export class DurableInbox {
     mode: InboxMode,
     consumer: InboxConsumerRef,
   ): Promise<PendingInboxItem | null> {
-    return this.sessionLocks.runExclusive(sessionId, async () => {
-      const queues = await this.listPending(sessionId)
-      const queue = mode === InboxMode.STEER ? queues.steer : queues.followup
-      const nextItem = queue[0]
-      if (!nextItem) return null
-
-      await this.appender.append(buildDequeuedEventInput(sessionId, nextItem, consumer, this.now()))
-      return nextItem
-    })
+    return this.dequeueFirstMatching(sessionId, consumer, (queues) =>
+      mode === InboxMode.STEER ? queues.steer[0] : queues.followup[0],
+    )
   }
 
   /**
@@ -558,9 +588,21 @@ export class DurableInbox {
     sessionId: string,
     consumer: InboxConsumerRef,
   ): Promise<PendingInboxItem | null> {
+    return this.dequeueFirstMatching(
+      sessionId,
+      consumer,
+      (queues) => queues.steer[0] ?? queues.followup[0],
+    )
+  }
+
+  private dequeueFirstMatching(
+    sessionId: string,
+    consumer: InboxConsumerRef,
+    selectNextItem: (queues: ReconstructedInboxQueues) => PendingInboxItem | undefined,
+  ): Promise<PendingInboxItem | null> {
     return this.sessionLocks.runExclusive(sessionId, async () => {
       const queues = await this.listPending(sessionId)
-      const nextItem = queues.steer[0] ?? queues.followup[0]
+      const nextItem = selectNextItem(queues)
       if (!nextItem) return null
 
       await this.appender.append(buildDequeuedEventInput(sessionId, nextItem, consumer, this.now()))

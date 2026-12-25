@@ -63,6 +63,7 @@ const UTF8_ENCODING = 'utf8'
 const DRAIN_EVENT_NAME = 'drain'
 const FINISH_EVENT_NAME = 'finish'
 const ERROR_EVENT_NAME = 'error'
+const GZIP_FILE_EXTENSION = '.gz'
 
 const UUID_BYTE_COUNT = 16
 const UUID_LOW_16_BITS_MODULUS = 0x1_0000
@@ -705,6 +706,29 @@ export class EventAppender {
     return row ? mapSessionRow(row) : null
   }
 
+  private async updateSessionColumns(
+    sessionId: string,
+    patch: {
+      readonly status?: AgentSessionStatus
+      readonly model_id?: string
+      readonly updated_at: number
+    },
+  ): Promise<void> {
+    this.#assertOpen()
+    await this.#runExclusiveForSession(sessionId, async () => {
+      await this.#db.transaction(async (trx) => {
+        const result = await trx
+          .updateTable('agent_sessions')
+          .set(patch)
+          .where('id', '=', sessionId)
+          .executeTakeFirst()
+        if (result.numUpdatedRows === 0n) {
+          throw this.#createSessionNotFoundError(sessionId)
+        }
+      })
+    })
+  }
+
   /**
    * Update `agent_sessions.status` inside the per-session write mutex.
    *
@@ -717,19 +741,22 @@ export class EventAppender {
     status: AgentSessionStatus,
     updatedAt: number = this.#now(),
   ): Promise<void> {
-    this.#assertOpen()
-    await this.#runExclusiveForSession(sessionId, async () => {
-      await this.#db.transaction(async (trx) => {
-        const result = await trx
-          .updateTable('agent_sessions')
-          .set({ status, updated_at: updatedAt })
-          .where('id', '=', sessionId)
-          .executeTakeFirst()
-        if (result.numUpdatedRows === 0n) {
-          throw this.#createSessionNotFoundError(sessionId)
-        }
-      })
-    })
+    await this.updateSessionColumns(sessionId, { status, updated_at: updatedAt })
+  }
+
+  /**
+   * Update `agent_sessions.model_id` inside the per-session write mutex.
+   *
+   * @param sessionId - Target session identifier.
+   * @param modelId - New canonical `<providerId>/<modelName>` model identifier.
+   * @param updatedAt - Optional UTC millisecond timestamp.
+   */
+  async updateSessionModel(
+    sessionId: string,
+    modelId: string,
+    updatedAt: number = this.#now(),
+  ): Promise<void> {
+    await this.updateSessionColumns(sessionId, { model_id: modelId, updated_at: updatedAt })
   }
 
   /**
@@ -1225,7 +1252,7 @@ export async function readSessionJsonl(
   inputPath: string,
   options?: { readonly isGzipped?: boolean },
 ): Promise<ParsedSessionJsonlArchive> {
-  const isGzipped = options?.isGzipped ?? inputPath.endsWith('.gz')
+  const isGzipped = options?.isGzipped ?? inputPath.endsWith(GZIP_FILE_EXTENSION)
   const rawStream = createReadStream(inputPath)
   const gunzipStream = isGzipped ? createGunzip() : null
   const sourceStream: Readable = gunzipStream ? rawStream.pipe(gunzipStream) : rawStream

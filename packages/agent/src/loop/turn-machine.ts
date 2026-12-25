@@ -13,6 +13,7 @@ import {
   FinishReason,
   LlmErrorCode,
   type LlmMessage,
+  LlmReasoningEffort,
   type LlmServiceApi,
   type LlmStreamChunk,
   type LlmStreamRequest,
@@ -67,6 +68,7 @@ import {
   type AgentTurnStoppingContext,
   type StepResult,
   type TerminalTurnPhase,
+  type TurnExecutionTuning,
   type TurnOutcome,
   TurnPhase,
   type TurnStopDecision,
@@ -77,6 +79,10 @@ const HTTP_STATUS_UNPROCESSABLE = 422
 const HTTP_STATUS_BAD_GATEWAY = 502
 const HTTP_STATUS_GATEWAY_TIMEOUT = 504
 const DEFAULT_CANCEL_REASON = 'turn_cancelled'
+const ABORT_ERROR_NAME = 'AbortError'
+const CUSTOM_PROMPT_SECTION_ID_PREFIX = 'turn:custom:'
+const SYNTHETIC_TOOL_CALL_ID_PREFIX = 'call_'
+const COMPACTION_STATUS_COMPACTED = 'compacted'
 const DEFAULT_FALLBACK_CONTEXT_WINDOW = 128_000
 const DEFERRED_TOOL_CATALOG_SECTION_ID = 'm4:deferred-tools-catalog'
 const DEFERRED_TOOL_CATALOG_TITLE = 'Deferred Tools'
@@ -96,7 +102,7 @@ const SOURCE_STEER = 'steer'
 /**
  * Construction dependencies and per-turn parameters for {@link TurnMachine}.
  */
-export interface TurnMachineOptions {
+export interface TurnMachineOptions extends TurnExecutionTuning {
   /** Owning service Cordis context for `agent/*` events and logging. */
   readonly ctx: Context
   /** Model-neutral LLM streaming service (`ctx.llm`). */
@@ -188,7 +194,7 @@ function isAbortSignalError(signal: AbortSignal, error: unknown): boolean {
   if (ElysiaError.is(error)) {
     return error.code === AgentErrorCode.TURN_CANCELLED || error.code === LlmErrorCode.ABORTED
   }
-  return error instanceof Error && error.name === 'AbortError'
+  return error instanceof Error && error.name === ABORT_ERROR_NAME
 }
 
 function extractAbortReasonText(signal: AbortSignal, error: unknown): string {
@@ -216,7 +222,7 @@ function createLlmTimeoutError(modelId: string, timeoutMs: number): ElysiaError 
 function buildExtraPromptSections(rawSections: readonly string[] | undefined): PromptSection[] {
   if (!rawSections || rawSections.length === 0) return []
   return rawSections.map((content, index) => ({
-    id: `turn:custom:${String(index)}`,
+    id: `${CUSTOM_PROMPT_SECTION_ID_PREFIX}${String(index)}`,
     slot: PromptSectionSlot.CUSTOM,
     content,
   }))
@@ -377,7 +383,7 @@ function parseCollectedStreamBlocks(blocks: Map<number, StreamBlockDraft>): Pars
     }
 
     const toolName = draft.toolName ?? ''
-    const toolCallId = draft.toolUseId ?? `call_${String(index)}`
+    const toolCallId = draft.toolUseId ?? `${SYNTHETIC_TOOL_CALL_ID_PREFIX}${String(index)}`
     const parsedInput = parseSingleToolDraftInput(joined, toolName)
     if (!parsedInput.isOk) {
       return {
@@ -516,6 +522,20 @@ function createSyntheticInterruptedToolResult(
   })
 }
 
+function createDisabledToolResult(toolName: string): ToolExecutionResult {
+  return Object.freeze({
+    ok: false,
+    errorCode: ToolErrorCode.GUARD_DENIED,
+    isRetryable: false,
+    content: Object.freeze([
+      Object.freeze({
+        type: ContentBlockType.TEXT,
+        text: `[${ToolErrorCode.GUARD_DENIED}] Tool "${toolName}" is disabled for this turn.`,
+      }),
+    ]),
+  })
+}
+
 /**
  * Deterministic 10-state Agent TurnMachine driving input persistence, `agent/pre-step`,
  * LLM streaming, `finishReason === 'length'` auto-continuation, `assistant.attempt` audit trails,
@@ -524,6 +544,7 @@ function createSyntheticInterruptedToolResult(
 export class TurnMachine {
   private readonly options: TurnMachineOptions
   private readonly now: () => number
+  private readonly disabledToolSet: ReadonlySet<string>
 
   private currentPhase: TurnPhase = TurnPhase.PROCESSING_INPUT
   private stepCount = 0
@@ -545,6 +566,7 @@ export class TurnMachine {
   constructor(options: TurnMachineOptions) {
     this.options = options
     this.now = options.now ?? Date.now
+    this.disabledToolSet = new Set(options.disabledTools ?? [])
   }
 
   /** Current {@link TurnPhase} of this TurnMachine. */
@@ -644,18 +666,19 @@ export class TurnMachine {
   }
 
   private async runStepLoop(startedAt: number): Promise<TurnOutcome> {
+    const maxSteps = this.options.maxSteps ?? this.options.config.maxStepsPerTurn
     while (true) {
       this.options.signal.throwIfAborted()
-      if (this.stepCount >= this.options.config.maxStepsPerTurn) {
+      if (this.stepCount >= maxSteps) {
         throw new ElysiaError({
           code: AgentErrorCode.MAX_STEPS_EXCEEDED,
           domain: ErrorDomain.AGENT,
-          message: `Turn "${this.options.turnId}" exceeded maxStepsPerTurn (${String(this.options.config.maxStepsPerTurn)})`,
+          message: `Turn "${this.options.turnId}" exceeded maxStepsPerTurn (${String(maxSteps)})`,
           httpStatus: HTTP_STATUS_UNPROCESSABLE,
           retryable: false,
           details: {
             turnId: this.options.turnId,
-            maxStepsPerTurn: this.options.config.maxStepsPerTurn,
+            maxStepsPerTurn: maxSteps,
           },
         })
       }
@@ -739,7 +762,7 @@ export class TurnMachine {
         signal: this.options.signal,
       })
       messages = autoResult.messages
-      if (autoResult.status === 'compacted') {
+      if (autoResult.status === COMPACTION_STATUS_COMPACTED) {
         activeEvents = await this.options.appender.loadEventsFromLatestReplace(
           this.options.sessionId,
         )
@@ -748,21 +771,28 @@ export class TurnMachine {
       messages = deriveMessages(activeEvents)
     }
 
+    return { messages, tools: this.resolveVisibleStepTools(activeEvents) }
+  }
+
+  private resolveVisibleStepTools(
+    activeEvents: readonly AgentEventRecord[],
+  ): readonly LlmToolDefinition[] {
+    let visibleTools: readonly LlmToolDefinition[]
     if (this.options.toolSearch) {
       this.options.toolSearch.hydrateFromEvents(this.options.sessionId, activeEvents)
-      return {
-        messages,
-        tools: this.options.toolSearch.getVisibleDefinitions(
-          this.options.sessionId,
-          this.options.filterContext,
-        ),
-      }
+      visibleTools = this.options.toolSearch.getVisibleDefinitions(
+        this.options.sessionId,
+        this.options.filterContext,
+      )
+    } else {
+      visibleTools = this.options.registry.toLlmDefinitions({
+        filterContext: this.options.filterContext,
+      })
     }
 
-    return {
-      messages,
-      tools: this.options.registry.toLlmDefinitions({ filterContext: this.options.filterContext }),
-    }
+    return this.disabledToolSet.size > 0
+      ? visibleTools.filter((tool) => !this.disabledToolSet.has(tool.name))
+      : visibleTools
   }
 
   private async appendPendingStepInputs(stepId: string): Promise<void> {
@@ -919,17 +949,14 @@ export class TurnMachine {
       const refreshedEvents = await this.options.appender.loadEventsFromLatestReplace(
         stepCtx.sessionId,
       )
-      this.options.toolSearch.hydrateFromEvents(stepCtx.sessionId, refreshedEvents)
-      stepCtx.tools = this.options.toolSearch.getVisibleDefinitions(
-        stepCtx.sessionId,
-        this.options.filterContext,
-      )
+      stepCtx.tools = this.resolveVisibleStepTools(refreshedEvents)
     }
   }
 
   private buildFiveGateStepOptions(
     stepId: string,
     loadedSkills: ReadonlySet<string>,
+    resolveSettledIndex?: (batchIndex: number) => number,
   ): FiveGateStepOptions {
     return {
       sessionId: this.options.sessionId,
@@ -948,7 +975,8 @@ export class TurnMachine {
         }
       },
       onItemSettled: (index, item) => {
-        this.settledToolsByIndex.set(index, item)
+        const targetIndex = resolveSettledIndex ? resolveSettledIndex(index) : index
+        this.settledToolsByIndex.set(targetIndex, item)
       },
     }
   }
@@ -957,7 +985,11 @@ export class TurnMachine {
     stepId: string,
     loadedSkills: ReadonlySet<string>,
   ): StreamingToolCoordinator | null {
-    if (!this.options.config.enableStreamingToolPrefetch) return null
+    // Disable speculative prefetch when per-turn disabledTools is active so a hallucinated
+    // disabled call can never begin executing before the turn-level guard rejects it.
+    if (!this.options.config.enableStreamingToolPrefetch || this.disabledToolSet.size > 0) {
+      return null
+    }
     return createStreamingToolCoordinator({
       registry: this.options.registry,
       pipeline: this.options.pipeline,
@@ -1002,23 +1034,7 @@ export class TurnMachine {
     timeoutHandle.unref?.()
 
     const combinedSignal = AbortSignal.any([this.options.signal, timeoutController.signal])
-    const configuredTemperature = this.options.config.defaultTemperature
-    const modelInfo = this.options.llm.getModelInfo(stepCtx.modelId)
-    const shouldIncludeTemperature =
-      configuredTemperature !== undefined && modelInfo?.capabilities.supportsThinking !== true
-    const request: LlmStreamRequest = {
-      modelId: stepCtx.modelId,
-      system: stepCtx.systemSections,
-      messages: stepCtx.messages,
-      tools: stepCtx.tools.length > 0 ? stepCtx.tools : undefined,
-      ...(shouldIncludeTemperature ? { temperature: configuredTemperature } : {}),
-      signal: combinedSignal,
-      metadata: {
-        sessionId: stepCtx.sessionId,
-        turnId: stepCtx.turnId,
-        stepId: stepCtx.stepId,
-      },
-    }
+    const request = this.buildStepStreamRequest(stepCtx, combinedSignal)
 
     try {
       const iterable = await raceWithAbortSignal(this.options.llm.stream(request), combinedSignal)
@@ -1030,6 +1046,35 @@ export class TurnMachine {
       throw error
     } finally {
       clearTimeout(timeoutHandle)
+    }
+  }
+
+  private buildStepStreamRequest(stepCtx: AgentStepContext, signal: AbortSignal): LlmStreamRequest {
+    const configuredTemperature = this.options.temperature ?? this.options.config.defaultTemperature
+    const effectiveReasoningEffort = this.options.reasoningEffort
+    const modelInfo = this.options.llm.getModelInfo(stepCtx.modelId)
+    const shouldSendTemperature =
+      configuredTemperature !== undefined &&
+      (!modelInfo?.capabilities.supportsThinking ||
+        effectiveReasoningEffort === LlmReasoningEffort.OFF)
+    return {
+      modelId: stepCtx.modelId,
+      system: stepCtx.systemSections,
+      messages: stepCtx.messages,
+      tools: stepCtx.tools.length > 0 ? stepCtx.tools : undefined,
+      ...(shouldSendTemperature ? { temperature: configuredTemperature } : {}),
+      ...(this.options.maxOutputTokens !== undefined
+        ? { maxOutputTokens: this.options.maxOutputTokens }
+        : {}),
+      ...(effectiveReasoningEffort !== undefined
+        ? { reasoningEffort: effectiveReasoningEffort }
+        : {}),
+      signal,
+      metadata: {
+        sessionId: stepCtx.sessionId,
+        turnId: stepCtx.turnId,
+        stepId: stepCtx.stepId,
+      },
     }
   }
 
@@ -1050,11 +1095,15 @@ export class TurnMachine {
           state.hasReceivedChunk = true
           this.setPhase(TurnPhase.STREAMING)
         }
-        applyChunkToCollection(nextChunk.value, state)
-        if (nextChunk.value.type === 'text_delta' && nextChunk.value.text.length > 0) {
-          this.emitTurnDelta(stepId, nextChunk.value)
+        const chunk = nextChunk.value
+        applyChunkToCollection(chunk, state)
+        if (
+          (chunk.type === 'text_delta' && chunk.text.length > 0) ||
+          (chunk.type === 'thinking_delta' && chunk.thinking.length > 0)
+        ) {
+          this.emitTurnDelta(stepId, chunk)
         }
-        coordinator?.onChunk(nextChunk.value)
+        coordinator?.onChunk(chunk)
       }
     } finally {
       if (signal.aborted) {
@@ -1123,15 +1172,9 @@ export class TurnMachine {
         text: TRUNCATED_TOOL_RETRY_PROMPT,
         source: SOURCE_TRUNCATED_TOOL_RETRY,
       }
-      return Object.freeze({
-        stepId: stepCtx.stepId,
-        stepNumber: stepCtx.stepNumber,
-        finishReason: streamState.finishReason,
-        assistantText: '',
-        toolCallCount: 0,
+      return buildStepResult(stepCtx, streamState, '', 0, {
         shouldContinue: true,
         shouldStopTurn: false,
-        usage: streamState.usage,
       })
     }
 
@@ -1203,12 +1246,12 @@ export class TurnMachine {
         this.recordStepUsageAnchor(lastToolCallSeq, unanchoredUsage)
       }
       this.setPhase(TurnPhase.EXECUTING_TOOLS)
-      batchItems = coordinator
-        ? await coordinator.finalizeBatch(toolCalls)
-        : await this.options.pipeline.executeBatch(
-            toolCalls,
-            this.buildFiveGateStepOptions(stepId, loadedSkills),
-          )
+      batchItems = await this.executeBatchRespectingDisabledTools(
+        stepId,
+        toolCalls,
+        loadedSkills,
+        coordinator,
+      )
     } catch (error: unknown) {
       await coordinator?.discard(STREAM_DISCARD_REASON_ERROR)
       throw error
@@ -1217,6 +1260,63 @@ export class TurnMachine {
     this.setPhase(TurnPhase.AGGREGATING_RESULTS)
     await this.commitToolResultEvents(stepId, batchItems)
     return batchItems.some((item) => item.shouldStopTurn)
+  }
+
+  private async executeBatchRespectingDisabledTools(
+    stepId: string,
+    toolCalls: readonly ToolCallRequest[],
+    loadedSkills: ReadonlySet<string>,
+    coordinator: StreamingToolCoordinator | null,
+  ): Promise<readonly ToolBatchExecutionItem[]> {
+    const hasDisabledCall =
+      this.disabledToolSet.size > 0 &&
+      toolCalls.some((call) => this.disabledToolSet.has(call.toolName))
+    if (!hasDisabledCall) {
+      return coordinator
+        ? coordinator.finalizeBatch(toolCalls)
+        : this.options.pipeline.executeBatch(
+            toolCalls,
+            this.buildFiveGateStepOptions(stepId, loadedSkills),
+          )
+    }
+
+    const enabledCalls: ToolCallRequest[] = []
+    const enabledIndices: number[] = []
+    const results: ToolBatchExecutionItem[] = new Array<ToolBatchExecutionItem>(toolCalls.length)
+    for (const [index, call] of toolCalls.entries()) {
+      if (this.disabledToolSet.has(call.toolName)) {
+        const deniedItem: ToolBatchExecutionItem = Object.freeze({
+          toolCallId: call.toolCallId,
+          toolName: call.toolName,
+          result: createDisabledToolResult(call.toolName),
+          shouldStopTurn: false,
+        })
+        results[index] = deniedItem
+        this.settledToolsByIndex.set(index, deniedItem)
+      } else {
+        enabledCalls.push(call)
+        enabledIndices.push(index)
+      }
+    }
+
+    if (enabledCalls.length > 0) {
+      const executed = await this.options.pipeline.executeBatch(
+        enabledCalls,
+        this.buildFiveGateStepOptions(
+          stepId,
+          loadedSkills,
+          (batchIndex) => enabledIndices[batchIndex] ?? batchIndex,
+        ),
+      )
+      for (const [offset, item] of executed.entries()) {
+        const originalIndex = enabledIndices[offset]
+        if (originalIndex !== undefined) {
+          results[originalIndex] = item
+          this.settledToolsByIndex.set(originalIndex, item)
+        }
+      }
+    }
+    return results
   }
 
   private async commitToolCallEvents(

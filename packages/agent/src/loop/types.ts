@@ -5,6 +5,7 @@ import type {
   ContentBlock,
   FinishReason,
   LlmMessage,
+  LlmReasoningEffort,
   LlmStreamChunk,
   LlmStreamRequest,
   LlmToolDefinition,
@@ -166,9 +167,46 @@ export const AgentEventName = {
 export type AgentEventName = (typeof AgentEventName)[keyof typeof AgentEventName]
 
 /**
+ * Optional per-turn inference and tool execution tuning overrides.
+ */
+export interface TurnExecutionTuning {
+  /** Optional sampling temperature override (omitted when thinking is active). */
+  readonly temperature?: number
+  /** Optional upper bound on generated output tokens for this Turn. */
+  readonly maxOutputTokens?: number
+  /** Optional reasoning effort hint forwarded to thinking-capable models. */
+  readonly reasoningEffort?: LlmReasoningEffort
+  /** Optional maximum model inference steps override for this Turn. */
+  readonly maxSteps?: number
+  /** Optional tool names excluded from model visibility and rejected if invoked. */
+  readonly disabledTools?: readonly string[]
+}
+
+/**
+ * Extract only defined per-turn inference and tool tuning overrides from `source`.
+ *
+ * Clones non-empty `disabledTools` arrays and omits empty lists so persisted events
+ * and downstream TurnMachine options never carry redundant keys.
+ *
+ * @param source - Turn submission or reconstructed inbox item carrying optional tuning fields.
+ * @returns Clean {@link TurnExecutionTuning} subset containing only active overrides.
+ */
+export function pickTurnExecutionTuning(source: TurnExecutionTuning): TurnExecutionTuning {
+  return {
+    ...(source.temperature !== undefined ? { temperature: source.temperature } : {}),
+    ...(source.maxOutputTokens !== undefined ? { maxOutputTokens: source.maxOutputTokens } : {}),
+    ...(source.reasoningEffort !== undefined ? { reasoningEffort: source.reasoningEffort } : {}),
+    ...(source.maxSteps !== undefined ? { maxSteps: source.maxSteps } : {}),
+    ...(source.disabledTools !== undefined && source.disabledTools.length > 0
+      ? { disabledTools: [...source.disabledTools] }
+      : {}),
+  }
+}
+
+/**
  * Input submitted to `ctx.agent.submitTurn()`.
  */
-export interface SubmitTurnInput {
+export interface SubmitTurnInput extends TurnExecutionTuning {
   /** Target persisted Agent session ID. */
   readonly sessionId: string
   /** Structured provider-neutral content blocks supplied by the caller. */
@@ -181,6 +219,8 @@ export interface SubmitTurnInput {
   readonly modelId?: string
   /** Optional additional system prompt sections appended for this Turn. */
   readonly systemSections?: readonly string[]
+  /** When `false`, skips memory context contributors for this Turn. */
+  readonly isMemoryEnabled?: boolean
   /** Opaque caller metadata forwarded to events and waterfall hooks. */
   readonly metadata?: Readonly<Record<string, unknown>>
   /** Optional cross-platform scope context used to filter tools via `ctx.filters`. */
@@ -244,7 +284,7 @@ export interface ActiveTurnSnapshot {
 /**
  * Payload persisted in `agent_events` for `inbox.enqueued` (`surface='ephemeral'`).
  */
-export interface InboxEnqueuedPayload {
+export interface InboxEnqueuedPayload extends TurnExecutionTuning {
   readonly inboxId: string
   readonly requestedMode: InboxMode
   readonly mode: InboxMode
@@ -269,7 +309,7 @@ export interface InboxDequeuedPayload {
 /**
  * Reconstructed pending Durable Inbox item awaiting delivery to a Turn or Step.
  */
-export interface PendingInboxItem {
+export interface PendingInboxItem extends TurnExecutionTuning {
   readonly inboxId: string
   readonly seq: number
   readonly requestedMode: InboxMode
@@ -544,6 +584,15 @@ export interface CreateAgentSessionInput extends Omit<CreateSessionInput, 'model
 }
 
 /**
+ * Input accepted by `ctx.agent.forkSession()`, extending creation metadata with an optional
+ * inclusive sequence cutoff.
+ */
+export interface ForkAgentSessionInput extends CreateAgentSessionInput {
+  /** Optional inclusive `agent_events.seq` ceiling restricting copied prefix history. */
+  readonly upToSeq?: number
+}
+
+/**
  * Composite thread snapshot returned by `ctx.agent.getThread()`.
  */
 export interface AgentThreadView {
@@ -575,7 +624,7 @@ export interface UnregisteredToolCapabilityReport {
  */
 export interface AgentServiceApi extends ToolRegistryApi {
   createSession(input: CreateAgentSessionInput): Promise<AgentSessionRecord>
-  forkSession(sourceSessionId: string, input: CreateAgentSessionInput): Promise<AgentSessionRecord>
+  forkSession(sourceSessionId: string, input: ForkAgentSessionInput): Promise<AgentSessionRecord>
   getSession(sessionId: string): Promise<AgentSessionRecord | null>
   findLatestSession(conversationKey: string): Promise<AgentSessionRecord | null>
   archiveSession(sessionId: string): Promise<void>
