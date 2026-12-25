@@ -24,6 +24,24 @@ import {
 
 const TEST_SECRET_TOKEN_OLD = '$' + '{secret:llm.old_key}'
 const TEST_SECRET_TOKEN_NEW = '$' + '{secret:llm.new_key}'
+const TEST_QQ_SECRET_KEY_ONE = 'qq_app_secret_1'
+const TEST_QQ_SECRET_KEY_TWO = 'qq_app_secret_2'
+const TEST_QQ_ENV_KEY = 'QQ_BOT_SECRET'
+const TEST_QQ_SECRET_REF_ONE = `${'$'}{secret:${TEST_QQ_SECRET_KEY_ONE}}`
+const TEST_QQ_SECRET_REF_TWO = `${'$'}{secret:${TEST_QQ_SECRET_KEY_TWO}}`
+const TEST_QQ_ENV_REF = `${'$'}{env:${TEST_QQ_ENV_KEY}}`
+const TEST_QQ_MASKED_SECRET_ONE = {
+  masked: true,
+  source: 'secret',
+  ref: TEST_QQ_SECRET_KEY_ONE,
+  value: '***',
+}
+const TEST_QQ_MASKED_ENV = {
+  masked: true,
+  source: 'env',
+  ref: TEST_QQ_ENV_KEY,
+  value: '***',
+}
 const LOCATE_TIMER_ADVANCE_MS = 360
 const LONG_FORM_ESTIMATED_FIELD_COUNT = 20
 const JSONC_SOURCE_ID = 'jsonc-editor'
@@ -537,6 +555,49 @@ describe('StudioFloatingDock', () => {
         projectedSchema: optionalNestedSchema,
       }),
     ).toBe(true)
+  })
+
+  it('treats masked secret and env descriptors as semantically equal to their reference tokens', () => {
+    const nestedDraft = {
+      apiKey: TEST_QQ_SECRET_REF_ONE,
+      nested: { token: TEST_QQ_SECRET_REF_ONE },
+      items: [TEST_QQ_SECRET_REF_ONE],
+    }
+    const nestedMaskedBaseline = {
+      apiKey: TEST_QQ_MASKED_SECRET_ONE,
+      nested: { token: TEST_QQ_MASKED_SECRET_ONE },
+      items: [TEST_QQ_MASKED_SECRET_ONE],
+    }
+    expect(
+      computeSchemaDraftChanges({
+        baseline: nestedMaskedBaseline,
+        draft: nestedDraft,
+        projectedSchema: SAMPLE_SCHEMA,
+      }),
+    ).toEqual([])
+    expect(
+      arePluginConfigsSemanticallyEqual({
+        baseline: nestedMaskedBaseline,
+        draft: nestedDraft,
+        projectedSchema: SAMPLE_SCHEMA,
+      }),
+    ).toBe(true)
+
+    expect(
+      computeSchemaDraftChanges({
+        baseline: { apiKey: TEST_QQ_MASKED_ENV, extra: { envSecret: TEST_QQ_MASKED_ENV } },
+        draft: { apiKey: TEST_QQ_ENV_REF, extra: { envSecret: TEST_QQ_ENV_REF } },
+        projectedSchema: SAMPLE_SCHEMA,
+      }),
+    ).toEqual([])
+
+    const rotatedSecretDiff = computeSchemaDraftChanges({
+      baseline: { apiKey: TEST_QQ_MASKED_SECRET_ONE },
+      draft: { apiKey: TEST_QQ_SECRET_REF_TWO },
+      projectedSchema: SAMPLE_SCHEMA,
+    })
+    expect(rotatedSecretDiff).toHaveLength(1)
+    expect(rotatedSecretDiff[0]?.summary).toBe('密钥配置已变更')
   })
 
   it('clears JsoncEditor dirty state on A -> B -> A revert and keeps summary-only edits clean', async () => {

@@ -13,6 +13,23 @@ import { type UnsavedDraftChangeItem, useStudioStore } from './store.ts'
 const MAX_SUMMARY_VALUE_CHARS = 36
 const TRUNCATION_ELLIPSIS = '…'
 const SECRET_REF_PREFIX = '$' + '{secret:'
+const ENV_REF_PREFIX = '$' + '{env:'
+const REF_SUFFIX = '}'
+const MASKED_SECRET_SOURCE_SECRET = 'secret'
+const MASKED_SECRET_SOURCE_ENV = 'env'
+const MASKED_SECRET_SOURCE_PLAINTEXT = 'plaintext'
+const MASKED_SECRET_SOURCES: ReadonlySet<string> = new Set([
+  MASKED_SECRET_SOURCE_SECRET,
+  MASKED_SECRET_SOURCE_ENV,
+  MASKED_SECRET_SOURCE_PLAINTEXT,
+])
+const MASKED_SOURCE_TO_REF_PREFIX: Readonly<Record<string, string>> = {
+  [MASKED_SECRET_SOURCE_SECRET]: SECRET_REF_PREFIX,
+  [MASKED_SECRET_SOURCE_ENV]: ENV_REF_PREFIX,
+}
+const SCHEMA_TYPE_STRING = 'string'
+const SCHEMA_TYPE_ARRAY = 'array'
+const WIDGET_OBJECT = 'object'
 const SECRET_CHANGE_SUMMARY = '密钥配置已变更'
 const BOOLEAN_ON_LABEL = '已开启'
 const BOOLEAN_OFF_LABEL = '已关闭'
@@ -48,6 +65,12 @@ export interface HighlightAndScrollOptions {
 export interface ScrollAndPulseOptions extends HighlightAndScrollOptions {
   /** Optional delay (`ms`) before querying the DOM and scrolling. */
   readonly delayMs?: number
+}
+
+/** Options allowing trusted post-save transitions to bypass the unsaved-draft leave guard. */
+export interface DraftGuardBypassOptions {
+  /** When `true`, skips the unsaved-draft confirmation prompt for this transition. */
+  readonly shouldBypassDraftGuard?: boolean
 }
 
 /**
@@ -140,11 +163,9 @@ export function highlightAndScrollElement(
 export function scrollAndPulseElement(selector: string, options?: ScrollAndPulseOptions): void {
   if (typeof document === 'undefined') return
   const delayMs = options?.delayMs ?? DEFAULT_LOCATE_DELAY_MS
-  const shouldFocus = options?.shouldFocus ?? true
-  const align = options?.align ?? (shouldFocus ? 'center' : 'start')
   setTimeout(() => {
     const element = document.querySelector<HTMLElement>(selector)
-    if (element) highlightAndScrollElement(element, { shouldFocus, align })
+    if (element) highlightAndScrollElement(element, options)
   }, delayMs)
 }
 
@@ -200,8 +221,56 @@ const ARRAY_LIKE_WIDGETS: ReadonlySet<ResolvedFieldSpec['widget']> = new Set([
   'object-list',
 ])
 
-function isSecretRefString(value: unknown): boolean {
-  return typeof value === 'string' && value.startsWith(SECRET_REF_PREFIX)
+interface MaskedSecretDescriptor extends Readonly<Record<string, unknown>> {
+  readonly masked: true
+  readonly source: string
+  readonly ref?: unknown
+}
+
+function hasWrappedRefSyntax(value: unknown, prefix: string): boolean {
+  return typeof value === 'string' && value.startsWith(prefix) && value.endsWith(REF_SUFFIX)
+}
+
+function isMaskedSecretDescriptor(value: unknown): value is MaskedSecretDescriptor {
+  return (
+    isPlainRecord(value) &&
+    value.masked === true &&
+    typeof value.source === 'string' &&
+    MASKED_SECRET_SOURCES.has(value.source)
+  )
+}
+
+function isOpaqueSecretValue(value: unknown): boolean {
+  return (
+    hasWrappedRefSyntax(value, SECRET_REF_PREFIX) ||
+    hasWrappedRefSyntax(value, ENV_REF_PREFIX) ||
+    isMaskedSecretDescriptor(value)
+  )
+}
+
+/**
+ * Normalize masked secret/env descriptors returned by the server to their reference token strings
+ * so client-side drafts and server-projected configs compare semantically equal.
+ */
+function canonicalizeComparableValue(value: unknown): unknown {
+  if (isMaskedSecretDescriptor(value)) {
+    const refPrefix = MASKED_SOURCE_TO_REF_PREFIX[value.source]
+    if (refPrefix !== undefined && typeof value.ref === 'string' && value.ref.length > 0) {
+      return `${refPrefix}${value.ref}${REF_SUFFIX}`
+    }
+    return value
+  }
+  if (Array.isArray(value)) return value.map(canonicalizeComparableValue)
+  if (isPlainRecord(value)) {
+    const normalized: Record<string, unknown> = {}
+    for (const [key, entryValue] of Object.entries(value)) {
+      if (entryValue !== undefined) {
+        normalized[key] = canonicalizeComparableValue(entryValue)
+      }
+    }
+    return normalized
+  }
+  return value
 }
 
 function truncateSummaryText(text: string): string {
@@ -221,7 +290,7 @@ function formatPrimitiveSummary(value: unknown): string {
 }
 
 function formatChangeSummary(prev: unknown, next: unknown, isSecretField: boolean): string {
-  if (isSecretField || isSecretRefString(prev) || isSecretRefString(next)) {
+  if (isSecretField || isOpaqueSecretValue(prev) || isOpaqueSecretValue(next)) {
     return SECRET_CHANGE_SUMMARY
   }
   if (Array.isArray(next)) {
@@ -273,11 +342,13 @@ function isEmptyArrayValue(value: unknown): boolean {
 }
 
 function isStringFieldMeta(meta: IndexedSchemaFieldMeta): boolean {
-  return meta.isSecret || meta.primaryType === 'string' || STRING_LIKE_WIDGETS.has(meta.widget)
+  return (
+    meta.isSecret || meta.primaryType === SCHEMA_TYPE_STRING || STRING_LIKE_WIDGETS.has(meta.widget)
+  )
 }
 
 function isArrayFieldMeta(meta: IndexedSchemaFieldMeta): boolean {
-  return meta.primaryType === 'array' || ARRAY_LIKE_WIDGETS.has(meta.widget)
+  return meta.primaryType === SCHEMA_TYPE_ARRAY || ARRAY_LIKE_WIDGETS.has(meta.widget)
 }
 
 function isEmptyOptionalScalarEquivalent(
@@ -338,7 +409,7 @@ function indexFieldTree(params: {
       primaryType: resolvePrimarySchemaType(field.effectiveSchema),
       widget: field.widget,
     })
-    if (field.widget === 'object' && field.effectiveSchema.properties !== undefined) {
+    if (field.widget === WIDGET_OBJECT && field.effectiveSchema.properties !== undefined) {
       const childFields = resolveObjectFields(field.effectiveSchema, field.path, projectedSchema)
       indexFieldTree({
         index,
@@ -425,6 +496,25 @@ function buildDiffChangeItem(params: {
   }
 }
 
+function shouldRecurseRecordDiff(
+  rawPrev: unknown,
+  rawNext: unknown,
+  meta: IndexedSchemaFieldMeta | undefined,
+): boolean {
+  // Keep secret descriptors opaque rather than diffing internal masked fields individually.
+  const isOpaqueSecretLeaf =
+    Boolean(meta?.isSecret) ||
+    isMaskedSecretDescriptor(rawPrev) ||
+    isMaskedSecretDescriptor(rawNext)
+  if (isOpaqueSecretLeaf) return false
+  const isPrevRecord = isPlainRecord(rawPrev)
+  const isNextRecord = isPlainRecord(rawNext)
+  return (
+    (isPrevRecord && (isNextRecord || rawNext === undefined)) ||
+    (isNextRecord && rawPrev === undefined)
+  )
+}
+
 function collectRecordDiffItems(
   prefix: string,
   baseline: Readonly<Record<string, unknown>>,
@@ -440,15 +530,7 @@ function collectRecordDiffItems(
     if (rawPrev === rawNext) continue
 
     const meta = context.fieldIndex.get(dottedPath)
-    const isPrevRecord = isPlainRecord(rawPrev)
-    const isNextRecord = isPlainRecord(rawNext)
-    // Keep secret descriptors opaque rather than diffing internal masked fields individually.
-    if (
-      !meta?.isSecret &&
-      ((isPrevRecord && isNextRecord) ||
-        (isPrevRecord && rawNext === undefined) ||
-        (isNextRecord && rawPrev === undefined))
-    ) {
+    if (shouldRecurseRecordDiff(rawPrev, rawNext, meta)) {
       collectRecordDiffItems(
         dottedPath,
         resolveEffectiveRecordSide(rawPrev, meta),
@@ -462,7 +544,14 @@ function collectRecordDiffItems(
 
     const effectivePrev = resolveEffectiveLeafValue(rawPrev, meta)
     const effectiveNext = resolveEffectiveLeafValue(rawNext, meta)
-    if (areJsonValuesEqual(effectivePrev, effectiveNext)) continue
+    if (
+      areJsonValuesEqual(
+        canonicalizeComparableValue(effectivePrev),
+        canonicalizeComparableValue(effectiveNext),
+      )
+    ) {
+      continue
+    }
 
     context.output.push(
       buildDiffChangeItem({
