@@ -9,12 +9,13 @@ import type {
   RpcManifest,
 } from '@elysia-ai/webui/contracts'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { App } from '../src/App.tsx'
 import { buildSchemaDefaultConfig, SchemaForm } from '../src/components/schema-form/index.ts'
 import { StudioToaster } from '../src/components/ui/index.ts'
 import { ENTRY_CONFLICT_REFRESHED_MESSAGE } from '../src/lib/config-conflict-retry.ts'
+import { PLUGIN_PACKAGE_RUNTIME } from '../src/lib/plugin-workbench-tabs.ts'
 import { type ControlPlaneRpcClient, RpcClientError } from '../src/lib/rpc-client.ts'
 import { useStudioStore } from '../src/lib/store.ts'
 import { PluginWorkbenchPage } from '../src/pages/PluginWorkbenchPage.tsx'
@@ -32,7 +33,12 @@ const DEFAULT_WS_PORT = 8080
 const DEFAULT_MAX_RETRIES = 5
 const DEFAULT_SANDBOX_TIMEOUT_MS = 3_000
 const UPDATED_SANDBOX_TIMEOUT_MS = 5_000
+const INITIAL_WS_ENDPOINT = 'ws://initial:3001'
 const TEST_WS_ENDPOINT = 'ws://127.0.0.1:3001'
+const REMOTE_WS_ENDPOINT = 'ws://remote.example:9001'
+const UPDATED_WS_PORT = 9090
+const RUNTIME_TIMEOUT_INITIAL_MS = 10_000
+const RUNTIME_TIMEOUT_EDITED_MS = 25_000
 const HTTP_STATUS_CONFLICT = 409
 const INITIAL_REV = 1
 const SECOND_REV = 2
@@ -169,13 +175,33 @@ function createTestQueryClient(): QueryClient {
   })
 }
 
-function renderWorkbenchPage(rpcClient: ControlPlaneRpcClient): void {
+function renderWorkbenchPage(rpcClient: ControlPlaneRpcClient): QueryClient {
+  const queryClient = createTestQueryClient()
   render(
-    <QueryClientProvider client={createTestQueryClient()}>
+    <QueryClientProvider client={queryClient}>
       <PluginWorkbenchPage pluginOrEntryId={PLUGIN_ONEBOT} rpcClient={rpcClient} />
       <StudioToaster />
     </QueryClientProvider>,
   )
+  return queryClient
+}
+
+function buildOnebotEntry(
+  config: Record<string, unknown>,
+  overrides?: Partial<ControlPlanePluginEntryView>,
+): ControlPlanePluginEntryView {
+  return {
+    id: 'onebot-main',
+    plugin: PLUGIN_ONEBOT,
+    enabled: true,
+    required: false,
+    config,
+    status: 'active',
+    epoch: 1,
+    reloadCount: 0,
+    updatedAt: FIXED_TIMESTAMP_MS,
+    ...overrides,
+  }
 }
 
 function createBaseAuthAndManifestRpcMethods(): Omit<ControlPlaneRpcClient, 'call'> {
@@ -462,6 +488,103 @@ function createQqAppRpcHarness() {
   return { rpcClient, createdPayloads }
 }
 
+const RUNTIME_MANIFEST: ControlPlanePluginManifest = {
+  manifestVersion: 1,
+  name: PLUGIN_PACKAGE_RUNTIME,
+  version: '0.2.0',
+  kind: 'system',
+  category: 'system',
+  displayName: '核心运行时与消息总线',
+  description: '核心运行时配置与过滤策略',
+  bootStage: 'control-plane',
+  protected: true,
+  reusable: false,
+  ownedTables: [],
+  services: { provide: ['runtime'], inject: ['config'], optional: [] },
+  ui: { mode: 'schema', sandbox: 'inline-esm' },
+}
+
+const RUNTIME_SCHEMA: ControlPlaneProjectedConfigSchema = {
+  jsonSchema: {
+    type: 'object',
+    properties: {
+      dispatchTimeoutMs: {
+        type: 'integer',
+        title: '分发超时',
+        default: RUNTIME_TIMEOUT_INITIAL_MS,
+        group: 'runtime',
+        order: 1,
+      },
+    },
+  },
+  secretPaths: [],
+  reloadTiers: { dispatchTimeoutMs: 'L1' },
+  uiGroups: [{ id: 'runtime', title: '运行参数', order: 1 }],
+  uiActions: [],
+  uiPresets: [],
+}
+
+function createRuntimeAppRpcClient(): ControlPlaneRpcClient {
+  const entry: ControlPlanePluginEntryView = {
+    id: 'runtime',
+    plugin: PLUGIN_PACKAGE_RUNTIME,
+    enabled: true,
+    required: true,
+    config: { dispatchTimeoutMs: RUNTIME_TIMEOUT_INITIAL_MS },
+    status: 'active',
+    epoch: 1,
+    reloadCount: 0,
+    updatedAt: FIXED_TIMESTAMP_MS,
+  }
+  return {
+    async call<TKey extends BuiltinRpcKey>(
+      rpcKey: TKey,
+    ): Promise<BuiltinRpcContractMap[TKey]['output']> {
+      if (rpcKey === 'plugins/catalog') {
+        return {
+          rev: INITIAL_REV,
+          schemaVersion: 2,
+          items: [
+            {
+              packageName: PLUGIN_PACKAGE_RUNTIME,
+              version: RUNTIME_MANIFEST.version,
+              description: RUNTIME_MANIFEST.description,
+              isInstalled: true,
+              isOfficial: true,
+              isProtected: true,
+              manifest: RUNTIME_MANIFEST,
+              entries: [entry],
+            },
+          ],
+        } as unknown as BuiltinRpcContractMap[typeof rpcKey]['output']
+      }
+      if (rpcKey === 'plugins/getDetail') {
+        return {
+          rev: INITIAL_REV,
+          packageName: PLUGIN_PACKAGE_RUNTIME,
+          version: RUNTIME_MANIFEST.version,
+          description: RUNTIME_MANIFEST.description,
+          isInstalled: true,
+          isOfficial: true,
+          isProtected: true,
+          manifest: RUNTIME_MANIFEST,
+          entries: [entry],
+          selectedEntryId: entry.id,
+          projectedSchema: RUNTIME_SCHEMA,
+        } as BuiltinRpcContractMap[typeof rpcKey]['output']
+      }
+      if (rpcKey === 'filters/listChannelRules') {
+        return { items: [] } as BuiltinRpcContractMap[typeof rpcKey]['output']
+      }
+      if (rpcKey === 'agent/onboardingStatus') {
+        return { needsSetup: false } as unknown as BuiltinRpcContractMap[typeof rpcKey]['output']
+      }
+      return {} as BuiltinRpcContractMap[typeof rpcKey]['output']
+    },
+    ...createBaseAuthAndManifestRpcMethods(),
+  }
+}
+
 afterEach(() => {
   cleanup()
   useStudioStore.getState().clearAllUnsavedDrafts()
@@ -542,17 +665,10 @@ describe('Workbench draft flow & uniform SchemaForm layout', () => {
     const updatedPayloads: BuiltinRpcContractMap['plugins/updateEntry']['input'][] = []
     const rpcClient = createStubRpcClient({
       initialEntries: [
-        {
-          id: 'onebot-main',
-          plugin: PLUGIN_ONEBOT,
-          enabled: false,
-          required: false,
-          config: { mode: 'forward-ws', listenPort: DEFAULT_WS_PORT },
-          status: 'disposed',
-          epoch: 1,
-          reloadCount: 0,
-          updatedAt: FIXED_TIMESTAMP_MS,
-        },
+        buildOnebotEntry(
+          { mode: 'forward-ws', listenPort: DEFAULT_WS_PORT },
+          { enabled: false, status: 'disposed' },
+        ),
       ],
       onCreateEntry: (input) => createdPayloads.push(input),
       onUpdateEntry: (input) => updatedPayloads.push(input),
@@ -652,17 +768,11 @@ describe('Workbench draft flow & uniform SchemaForm layout', () => {
   })
 
   it('refuses to overwrite on genuine 409 entry collision and syncs the latest rev', async () => {
-    const initialEntry: ControlPlanePluginEntryView = {
-      id: 'onebot-main',
-      plugin: PLUGIN_ONEBOT,
-      enabled: true,
-      required: false,
-      config: { mode: 'forward-ws', endpoint: 'ws://initial:3001', listenPort: DEFAULT_WS_PORT },
-      status: 'active',
-      epoch: 1,
-      reloadCount: 0,
-      updatedAt: FIXED_TIMESTAMP_MS,
-    }
+    const initialEntry = buildOnebotEntry({
+      mode: 'forward-ws',
+      endpoint: INITIAL_WS_ENDPOINT,
+      listenPort: DEFAULT_WS_PORT,
+    })
     const updateAttempts: BuiltinRpcContractMap['plugins/updateEntry']['input'][] = []
     const harness = createStubRpcHarness({
       initialEntries: [initialEntry],
@@ -740,5 +850,107 @@ describe('Workbench draft flow & uniform SchemaForm layout', () => {
     fireEvent.click(screen.getByRole('button', { name: '插件中心' }))
     await waitFor(() => expect(window.location.pathname).toBe('/plugins'))
     expect(screen.queryByTestId('studio-confirm-dialog')).toBeNull()
+  })
+
+  it('auto-syncs clean sparse config baseline on remote refetch without flagging unsaved drafts', async () => {
+    const sparseEntry = buildOnebotEntry({})
+    const harness = createStubRpcHarness({ initialEntries: [sparseEntry] })
+    const queryClient = renderWorkbenchPage(harness.rpcClient)
+
+    const endpointInput = (await screen.findByLabelText(/WebSocket 地址/)) as HTMLInputElement
+    expect(endpointInput.value).toBe('')
+    expect(useStudioStore.getState().hasUnsavedDraft).toBe(false)
+
+    harness.setServerRev(SECOND_REV)
+    harness.setServerEntries([
+      {
+        ...sparseEntry,
+        config: { endpoint: REMOTE_WS_ENDPOINT, listenPort: UPDATED_WS_PORT },
+      },
+    ])
+    await act(async () => {
+      await queryClient.invalidateQueries()
+    })
+
+    await waitFor(() => {
+      expect((screen.getByLabelText(/WebSocket 地址/) as HTMLInputElement).value).toBe(
+        REMOTE_WS_ENDPOINT,
+      )
+      expect((screen.getByLabelText(/监听端口/) as HTMLInputElement).value).toBe(
+        String(UPDATED_WS_PORT),
+      )
+    })
+    expect(useStudioStore.getState().hasUnsavedDraft).toBe(false)
+    expect(useStudioStore.getState().unsavedDrafts).toEqual({})
+  })
+
+  it('preserves dirty draft field X across remote update of unrelated field Y and syncs Y after reverting X', async () => {
+    const initialEntry = buildOnebotEntry({
+      mode: 'forward-ws',
+      endpoint: INITIAL_WS_ENDPOINT,
+      listenPort: DEFAULT_WS_PORT,
+    })
+    const harness = createStubRpcHarness({ initialEntries: [initialEntry] })
+    const queryClient = renderWorkbenchPage(harness.rpcClient)
+
+    const endpointInput = (await screen.findByLabelText(/WebSocket 地址/)) as HTMLInputElement
+    fireEvent.change(endpointInput, { target: { value: TEST_WS_ENDPOINT } })
+    expect(useStudioStore.getState().hasUnsavedDraft).toBe(true)
+
+    harness.setServerRev(SECOND_REV)
+    harness.setServerEntries([
+      {
+        ...initialEntry,
+        config: { mode: 'forward-ws', endpoint: INITIAL_WS_ENDPOINT, listenPort: UPDATED_WS_PORT },
+      },
+    ])
+    await act(async () => {
+      await queryClient.invalidateQueries()
+    })
+
+    await waitFor(() => {
+      expect((screen.getByLabelText(/WebSocket 地址/) as HTMLInputElement).value).toBe(
+        TEST_WS_ENDPOINT,
+      )
+      const draftEntry = useStudioStore.getState().unsavedDrafts[`plugin-config:${PLUGIN_ONEBOT}`]
+      expect(draftEntry?.changes.map((change) => change.id)).toEqual(['endpoint'])
+    })
+
+    // Reverting X back to baseline clears dirty state and adopts the latest server config for Y.
+    fireEvent.change(endpointInput, { target: { value: INITIAL_WS_ENDPOINT } })
+    await waitFor(() => {
+      expect(useStudioStore.getState().hasUnsavedDraft).toBe(false)
+      expect((screen.getByLabelText(/监听端口/) as HTMLInputElement).value).toBe(
+        String(UPDATED_WS_PORT),
+      )
+    })
+  })
+
+  it('resets edited runtime config back to server baseline after same-plugin tab discard', async () => {
+    window.history.replaceState(null, '', `/plugin/${encodeURIComponent(PLUGIN_PACKAGE_RUNTIME)}`)
+    const rpcClient = createRuntimeAppRpcClient()
+    const queryClient = createTestQueryClient()
+
+    render(<App rpcClient={rpcClient} queryClient={queryClient} shouldAutoConnectWs={false} />)
+
+    const timeoutInput = (await screen.findByLabelText(/分发超时/)) as HTMLInputElement
+    expect(timeoutInput.value).toBe(String(RUNTIME_TIMEOUT_INITIAL_MS))
+
+    fireEvent.change(timeoutInput, { target: { value: String(RUNTIME_TIMEOUT_EDITED_MS) } })
+    await waitFor(() => expect(useStudioStore.getState().hasUnsavedDraft).toBe(true))
+
+    const tabList = screen.getByTestId('plugin-workbench-tabs')
+    fireEvent.click(within(tabList).getByRole('tab', { name: '过滤器规则' }))
+
+    const dialog = await screen.findByTestId('studio-confirm-dialog')
+    fireEvent.click(within(dialog).getByTestId('studio-confirm-accept'))
+
+    await waitFor(() => expect(window.location.search).toContain('tab=filters'))
+    await waitFor(() => expect(useStudioStore.getState().hasUnsavedDraft).toBe(false))
+
+    fireEvent.click(within(tabList).getByRole('tab', { name: '基础配置' }))
+    const restoredInput = (await screen.findByLabelText(/分发超时/)) as HTMLInputElement
+    expect(restoredInput.value).toBe(String(RUNTIME_TIMEOUT_INITIAL_MS))
+    expect(useStudioStore.getState().hasUnsavedDraft).toBe(false)
   })
 })

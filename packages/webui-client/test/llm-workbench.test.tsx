@@ -12,11 +12,13 @@ import type {
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { App } from '../src/App.tsx'
 import { StudioToaster } from '../src/components/ui/index.ts'
 import {
   PLUGIN_PACKAGE_LLM,
   resolveDefaultTabId,
   TAB_LLM_MODELS,
+  TAB_LLM_SOURCES,
 } from '../src/lib/plugin-workbench-tabs.ts'
 import { type ControlPlaneRpcClient, RpcClientError } from '../src/lib/rpc-client.ts'
 import { useStudioStore } from '../src/lib/store.ts'
@@ -118,11 +120,44 @@ function createLlmRpcHarness(options?: {
   const verifyCalls: Record<string, unknown>[] = []
   const discoverCalls: BuiltinRpcContractMap['llm/discoverModels']['input'][] = []
 
+  const buildLlmEntryView = () => ({
+    id: 'llm',
+    plugin: PLUGIN_PACKAGE_LLM,
+    enabled: true,
+    required: false,
+    config: gatewayConfig,
+    status: 'active' as const,
+    epoch: 1,
+    reloadCount: 0,
+    updatedAt: FIXED_TIMESTAMP_MS,
+  })
+
   const rpcClient: ControlPlaneRpcClient = {
     async call<TKey extends BuiltinRpcKey>(
       rpcKey: TKey,
       input: BuiltinRpcContractMap[TKey]['input'],
     ): Promise<BuiltinRpcContractMap[TKey]['output']> {
+      if (rpcKey === 'plugins/catalog') {
+        return {
+          rev,
+          schemaVersion: 2,
+          items: [
+            {
+              packageName: PLUGIN_PACKAGE_LLM,
+              version: '0.1.0',
+              description: LLM_MANIFEST.description,
+              isInstalled: true,
+              isOfficial: true,
+              isProtected: false,
+              manifest: LLM_MANIFEST,
+              entries: [buildLlmEntryView()],
+            },
+          ],
+        } as unknown as BuiltinRpcContractMap[typeof rpcKey]['output']
+      }
+      if (rpcKey === 'agent/onboardingStatus') {
+        return { needsSetup: false } as unknown as BuiltinRpcContractMap[typeof rpcKey]['output']
+      }
       if (rpcKey === 'plugins/getDetail') {
         const detail: PluginsGetDetailOutput = {
           rev,
@@ -133,19 +168,7 @@ function createLlmRpcHarness(options?: {
           isOfficial: true,
           isProtected: false,
           manifest: LLM_MANIFEST,
-          entries: [
-            {
-              id: 'llm',
-              plugin: PLUGIN_PACKAGE_LLM,
-              enabled: true,
-              required: false,
-              config: gatewayConfig,
-              status: 'active',
-              epoch: 1,
-              reloadCount: 0,
-              updatedAt: FIXED_TIMESTAMP_MS,
-            },
-          ],
+          entries: [buildLlmEntryView()],
           selectedEntryId: 'llm',
           projectedSchema: null,
         }
@@ -329,7 +352,9 @@ function renderWithProviders(ui: React.ReactElement) {
 
 afterEach(() => {
   cleanup()
+  useStudioStore.getState().clearAllUnsavedDrafts()
   useStudioStore.setState({ toasts: [] })
+  window.history.replaceState(null, '', '/')
   vi.restoreAllMocks()
 })
 
@@ -657,5 +682,50 @@ describe('@elysia-ai/plugin-llm three-page workbench', () => {
     expect(harness.updateEntryCalls).toHaveLength(2)
     expect(harness.updateEntryCalls[0]?.expectedRev).toBe(INITIAL_REV)
     expect(harness.updateEntryCalls[1]?.expectedRev).toBe(SECOND_REV)
+  })
+
+  it('does not register false unsaved drafts when saving a source onto a sparse {} llm config and navigating away', async () => {
+    window.history.replaceState(
+      null,
+      '',
+      `/plugin/${encodeURIComponent(PLUGIN_PACKAGE_LLM)}?tab=${TAB_LLM_SOURCES}`,
+    )
+    const harness = createLlmRpcHarness({ initialConfig: {} })
+    const queryClient = createTestQueryClient()
+
+    render(
+      <App rpcClient={harness.rpcClient} queryClient={queryClient} shouldAutoConnectWs={false} />,
+    )
+
+    const [addSourceButton] = await screen.findAllByRole('button', { name: '添加模型源' })
+    if (!addSourceButton) throw new Error('Expected 添加模型源 button')
+    expect(useStudioStore.getState().hasUnsavedDraft).toBe(false)
+    expect(useStudioStore.getState().unsavedDrafts).toEqual({})
+
+    fireEvent.click(addSourceButton)
+    const modal = await screen.findByTestId('llm-source-form-modal')
+    fireEvent.change(within(modal).getByLabelText('名称'), { target: { value: 'moyuu' } })
+    fireEvent.change(within(modal).getByLabelText('接口地址'), {
+      target: { value: 'https://api.moyuu.example.com' },
+    })
+    const openaiCard = within(modal).getByTestId('llm-protocol-card-openai-chat-completions')
+    fireEvent.click(within(openaiCard).getByRole('button', { name: '添加 Key' }))
+    fireEvent.change(within(openaiCard).getByLabelText('OpenAI Chat API Key 1'), {
+      target: { value: 'sk-moyuu-test' },
+    })
+    const manualModelInput = within(modal).getByLabelText('手动添加模型')
+    fireEvent.change(manualModelInput, { target: { value: 'gpt-4.1-mini' } })
+    fireEvent.keyDown(manualModelInput, { key: 'Enter' })
+
+    fireEvent.click(within(modal).getByTestId('llm-source-save-btn'))
+
+    await waitFor(() => expect(harness.updateEntryCalls).toHaveLength(1))
+    expect(await screen.findByTestId('llm-source-row-moyuu')).toBeTruthy()
+    expect(useStudioStore.getState().hasUnsavedDraft).toBe(false)
+    expect(useStudioStore.getState().unsavedDrafts).toEqual({})
+
+    fireEvent.click(screen.getByRole('button', { name: '插件中心' }))
+    await waitFor(() => expect(window.location.pathname).toBe('/plugins'))
+    expect(screen.queryByTestId('studio-confirm-dialog')).toBeNull()
   })
 })
