@@ -18,6 +18,7 @@ import { PLUGIN_PACKAGE_LLM, PLUGIN_PACKAGE_RUNTIME } from '../src/lib/plugin-wo
 import type { ControlPlaneRpcClient } from '../src/lib/rpc-client.ts'
 import { useStudioStore } from '../src/lib/store.ts'
 import { AgentWorkspacePage } from '../src/pages/AgentWorkspacePage.tsx'
+import { selectStudioOption } from './_helpers/studio-select-test-utils.ts'
 
 const PLUGIN_WEBUI = '@elysia-ai/plugin-webui'
 const WEBUI_ENTRY_ID = 'webui'
@@ -421,13 +422,14 @@ describe('WebUI 2.0 Plugins Hub, Self-Configuring WebUI, Market, Dynamic Nav, an
 
     renderWithQueryClient(<AgentWorkspacePage rpcClient={rpcClient} />)
 
-    const modelSelect = (await screen.findByLabelText('选择对话模型')) as HTMLSelectElement
-    fireEvent.change(modelSelect, { target: { value: MODEL_OPENAI_GPT41 } })
+    const modelSelect = (await screen.findByLabelText('选择对话模型')) as HTMLButtonElement
+    selectStudioOption(modelSelect, MODEL_OPENAI_GPT41)
 
     const capabilitiesButton = await screen.findByRole('button', { name: /工具 1.*技能 1/ })
     fireEvent.click(capabilitiesButton)
     expect(screen.getByText('read_file')).toBeTruthy()
     expect(screen.getByText('daily-summary')).toBeTruthy()
+    fireEvent.click(screen.getByLabelText('关闭'))
 
     fireEvent.change(screen.getByLabelText('对话输入框'), { target: { value: '你好 Elysia' } })
     fireEvent.click(screen.getByRole('button', { name: '发送' }))

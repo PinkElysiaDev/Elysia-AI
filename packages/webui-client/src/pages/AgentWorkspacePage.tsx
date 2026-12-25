@@ -1,15 +1,17 @@
 import type {
   ControlPlaneAgentEventItem,
-  ControlPlaneAgentSkillItem,
-  ControlPlaneAgentToolItem,
+  ControlPlaneAgentSessionSummary,
+  ControlPlaneInboxMode,
   ControlPlaneLlmModelItem,
+  ControlPlaneReasoningEffort,
 } from '@elysia-ai/webui/contracts'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { BookOpen, History, PanelLeftOpen, Plus, Wrench } from 'lucide-react'
-import { type JSX, type RefObject, useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { BookOpen, History, PanelLeftOpen, Plus, SlidersHorizontal, Wrench } from 'lucide-react'
+import { type JSX, useCallback, useEffect, useMemo, useState } from 'react'
 import {
   AgentApprovalPanel,
   type ApprovalDecision,
+  type ApprovalResolveOptions,
   mergeApprovalsById,
 } from '../components/agent/AgentApprovalPanel.tsx'
 import { AgentComposerDock } from '../components/agent/AgentComposerDock.tsx'
@@ -23,7 +25,26 @@ import {
   AgentSessionRail,
   DEFAULT_SESSION_RAIL_MIN_WIDTH_PX,
 } from '../components/agent/AgentSessionRail.tsx'
-import { StudioButton, StudioSelect, useStudioToast } from '../components/ui/index.ts'
+import {
+  AgentTuningDrawer,
+  type AgentTuningDrawerFocusSection,
+} from '../components/agent/AgentTuningDrawer.tsx'
+import {
+  type AgentSessionTuningState,
+  buildSubmitTuningPayload,
+  countActiveTuningOverrides,
+  formatModelCapabilityBadge,
+  formatTuningSummaryLabel,
+  resolveEffectiveChatModelId,
+  useSessionTuningMap,
+} from '../components/agent/agent-session-tuning.ts'
+import {
+  StudioBadge,
+  StudioButton,
+  StudioSelect,
+  type StudioSelectOptionItem,
+  useStudioToast,
+} from '../components/ui/index.ts'
 import {
   type ControlPlaneRpcClient,
   defaultRpcClient,
@@ -53,29 +74,33 @@ const SESSIONS_FETCH_LIMIT = 30
 const EMPTY_THREAD_QUERY_SESSION_ID = 'none'
 const DEFAULT_LLM_HUB_TAB = 'llm'
 const PENDING_APPROVAL_STATUS = 'pending' as const
-const ESCAPE_KEY = 'Escape'
+const TUNING_FOCUS_MODEL: AgentTuningDrawerFocusSection = 'model'
+const TUNING_FOCUS_TOOLS: AgentTuningDrawerFocusSection = 'tools'
+
+const WORKSPACE_PAGE_TEST_ID = 'agent-workspace-page'
+const EXPAND_SIDEBAR_TEST_ID = 'agent-expand-sidebar-btn'
+const INLINE_SETUP_CTA_TEST_ID = 'agent-inline-setup-cta'
+const TUNING_OPEN_BTN_TEST_ID = 'agent-tuning-open-btn'
 
 const HISTORY_LABEL = '会话历史'
 const NEW_SESSION_LABEL = '新对话'
+const TUNING_BUTTON_LABEL = '对话参数'
 const SETUP_LLM_LABEL = '连接大模型'
 const EXPAND_SIDEBAR_ARIA_LABEL = '展开控制台侧边栏'
 const EXPAND_SIDEBAR_LABEL = '展开侧边栏'
 const MODEL_SELECT_ARIA_LABEL = '选择对话模型'
 const DEFAULT_MODEL_FALLBACK_LABEL = '默认模型'
-const CAPABILITIES_POPOVER_LABEL = '可用工具与技能'
-const AVAILABLE_TOOLS_TITLE = '可用工具'
-const EMPTY_TOOLS_MESSAGE = '暂无可用工具'
-const LOADED_SKILLS_TITLE = '已加载技能'
-const EMPTY_SKILLS_MESSAGE = '暂无已加载技能'
 const TOOLS_COUNT_PREFIX = '工具'
 const SKILLS_COUNT_PREFIX = '技能'
 const SEND_MESSAGE_ERROR_FALLBACK = '发送失败，请稍后重试'
 const CANCEL_ERROR_FALLBACK = '停止生成失败，请稍后重试'
+const SET_DEFAULT_ERROR_FALLBACK = '设置全局默认模型失败'
+const ARCHIVE_SESSION_ERROR_FALLBACK = '归档会话失败'
+const FORK_SESSION_ERROR_FALLBACK = '分叉会话失败'
+const SET_DEFAULT_SUCCESS_MESSAGE = '已更新全局默认对话模型'
+const ARCHIVE_SESSION_SUCCESS_MESSAGE = '会话已归档'
+const FORK_SESSION_SUCCESS_MESSAGE = '已创建分叉会话'
 
-const CAPABILITY_BADGE_BASE_CLASS =
-  'px-2 py-0.5 text-[11px] rounded-[var(--studio-radius-xs)] border border-[var(--studio-hairline)] bg-[var(--studio-surface)]'
-const CAPABILITIES_POPOVER_CLASS =
-  'absolute right-4 top-full mt-1.5 z-20 w-[min(520px,calc(100vw-2rem))] studio-glass-elevated rounded-[var(--studio-radius-md)] border border-[var(--studio-hairline)] p-4'
 const FLOATING_BAR_CLASS =
   'relative z-10 px-4 pt-2.5 pb-1 flex items-center justify-between gap-2 shrink-0 text-xs'
 
@@ -109,6 +134,13 @@ interface ComposerSlotPayload {
   readonly isCancelling: boolean
   readonly onSendMessage: (text: string) => void
   readonly onStopStreaming: () => void
+  readonly reasoningEffort: '' | ControlPlaneReasoningEffort
+  readonly onChangeReasoningEffort: (next: '' | ControlPlaneReasoningEffort) => void
+  readonly inboxMode: ControlPlaneInboxMode
+  readonly onChangeInboxMode: (next: ControlPlaneInboxMode) => void
+  readonly tuningSummary: string | null
+  readonly activeOverrideCount: number
+  readonly onOpenTuning: () => void
 }
 
 type CancelTarget = { readonly turnId: string } | { readonly sessionId: string }
@@ -116,9 +148,13 @@ type CancelTarget = { readonly turnId: string } | { readonly sessionId: string }
 interface WorkspaceMutationParams {
   readonly rpcClient: ControlPlaneRpcClient
   readonly activeSessionId: string | null
-  readonly selectedModelId: string
+  readonly effectiveModelId: string
+  readonly shouldIncludeModelId: boolean
+  readonly activeTuning: AgentSessionTuningState
+  readonly availableToolNames: ReadonlySet<string>
   readonly onSelectSession: (sessionId: string | null) => void
   readonly onRecordSessionTitle: (sessionId: string, text: string) => void
+  readonly onMigrateDraftTuning: (sessionId: string) => void
 }
 
 function extractErrorMessage(error: unknown): string | null {
@@ -129,28 +165,24 @@ function readArrayOrEmpty<T>(candidate: readonly T[] | undefined): readonly T[] 
   return Array.isArray(candidate) ? candidate : []
 }
 
-function useDismissablePopover(
-  isOpen: boolean,
-  onClose: () => void,
-  containerRef: RefObject<HTMLDivElement | null>,
-): void {
-  useEffect(() => {
-    if (!isOpen) return
-    const handlePointerDown = (event: PointerEvent): void => {
-      const target = event.target
-      if (target instanceof Node && containerRef.current?.contains(target)) return
-      onClose()
-    }
-    const handleKeyDown = (event: globalThis.KeyboardEvent): void => {
-      if (event.key === ESCAPE_KEY) onClose()
-    }
-    document.addEventListener('pointerdown', handlePointerDown)
-    document.addEventListener('keydown', handleKeyDown)
-    return () => {
-      document.removeEventListener('pointerdown', handlePointerDown)
-      document.removeEventListener('keydown', handleKeyDown)
-    }
-  }, [containerRef, isOpen, onClose])
+function countEnabledTools(
+  tools: readonly { readonly name: string }[],
+  disabledTools: readonly string[],
+): number {
+  const disabledSet = new Set(disabledTools)
+  return tools.filter((tool) => !disabledSet.has(tool.name)).length
+}
+
+function findActiveStreamingTurnId(
+  persistedEvents: readonly ControlPlaneAgentEventItem[],
+  liveEvents: readonly LiveAgentStreamEvent[],
+  streamingDrafts: readonly StreamingAgentDraft[],
+): string | null {
+  const settledTurns = collectSettledTurnIds(persistedEvents, liveEvents)
+  const activeDraft = streamingDrafts.find(
+    (draft) => !draft.isComplete && !settledTurns.has(draft.turnId),
+  )
+  return activeDraft?.turnId ?? null
 }
 
 function useBuiltinComposerSlotRegistration(): void {
@@ -266,9 +298,16 @@ function useWorkspaceQueries(rpcClient: ControlPlaneRpcClient, activeSessionId: 
 
   const rawDefaultModel = llmModelsQuery.data?.defaultModel
   const hasDefaultModel = typeof rawDefaultModel === 'string'
+  const sessions: readonly ControlPlaneAgentSessionSummary[] = sessionsQuery.data?.items ?? []
+  const activeSession =
+    threadQuery.data?.session ??
+    (activeSessionId !== null
+      ? (sessions.find((session) => session.id === activeSessionId) ?? null)
+      : null)
 
   return {
-    sessions: sessionsQuery.data?.items ?? [],
+    sessions,
+    activeSession,
     isDbOffline: isServiceUnavailableError(sessionsQuery.error),
     queriedApprovals: approvalsQuery.data?.items ?? [],
     persistedEvents: threadQuery.data?.events ?? [],
@@ -293,13 +332,19 @@ function useWorkspaceMutations(params: WorkspaceMutationParams) {
   }
 
   const sendMutation = useMutation({
-    mutationFn: (text: string) =>
-      params.rpcClient.call('agent/submitMessage', {
+    mutationFn: (text: string) => {
+      const tuningPayload = buildSubmitTuningPayload(params.activeTuning, params.availableToolNames)
+      return params.rpcClient.call('agent/submitMessage', {
         ...(params.activeSessionId !== null ? { sessionId: params.activeSessionId } : {}),
         text,
-        ...(params.selectedModelId.length > 0 ? { modelId: params.selectedModelId } : {}),
-      }),
+        ...(params.shouldIncludeModelId ? { modelId: params.effectiveModelId } : {}),
+        ...tuningPayload,
+      })
+    },
     onSuccess: (result, text) => {
+      if (params.activeSessionId === null) {
+        params.onMigrateDraftTuning(result.sessionId)
+      }
       params.onRecordSessionTitle(result.sessionId, text)
       params.onSelectSession(result.sessionId)
       void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.agentSessions })
@@ -311,8 +356,12 @@ function useWorkspaceMutations(params: WorkspaceMutationParams) {
   })
 
   const approvalMutation = useMutation({
-    mutationFn: (payload: { readonly approvalId: string; readonly decision: ApprovalDecision }) =>
-      params.rpcClient.call('approvals/resolve', payload),
+    mutationFn: (payload: {
+      readonly approvalId: string
+      readonly decision: ApprovalDecision
+      readonly reason?: string
+      readonly editedArgs?: Readonly<Record<string, unknown>>
+    }) => params.rpcClient.call('approvals/resolve', payload),
     onSuccess: (_result, approvalRequest) => {
       resolveApprovalLocally(approvalRequest.approvalId)
       void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.approvals })
@@ -333,7 +382,53 @@ function useWorkspaceMutations(params: WorkspaceMutationParams) {
     onError: (error: unknown) => notifyError(error, CANCEL_ERROR_FALLBACK),
   })
 
-  return { sendMutation, approvalMutation, cancelMutation }
+  const setDefaultModelMutation = useMutation({
+    mutationFn: (modelId: string) => params.rpcClient.call('llm/setDefaultModel', { modelId }),
+    onSuccess: () => {
+      pushToast({ tone: 'success', message: SET_DEFAULT_SUCCESS_MESSAGE })
+      void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.llmModels })
+    },
+    onError: (error: unknown) => notifyError(error, SET_DEFAULT_ERROR_FALLBACK),
+  })
+
+  const archiveSessionMutation = useMutation({
+    mutationFn: (sessionId: string) => params.rpcClient.call('agent/archiveSession', { sessionId }),
+    onSuccess: (_result, archivedSessionId) => {
+      if (params.activeSessionId === archivedSessionId) {
+        params.onSelectSession(null)
+      }
+      pushToast({ tone: 'success', message: ARCHIVE_SESSION_SUCCESS_MESSAGE })
+      void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.agentSessions })
+    },
+    onError: (error: unknown) => notifyError(error, ARCHIVE_SESSION_ERROR_FALLBACK),
+  })
+
+  const forkSessionMutation = useMutation({
+    mutationFn: (input: { readonly sessionId: string; readonly upToSeq?: number }) =>
+      params.rpcClient.call('agent/forkSession', {
+        sessionId: input.sessionId,
+        ...(input.upToSeq !== undefined ? { upToSeq: input.upToSeq } : {}),
+        ...(params.effectiveModelId.length > 0 ? { modelId: params.effectiveModelId } : {}),
+      }),
+    onSuccess: (result) => {
+      params.onSelectSession(result.session.id)
+      pushToast({ tone: 'success', message: FORK_SESSION_SUCCESS_MESSAGE })
+      void queryClient.invalidateQueries({ queryKey: STUDIO_QUERY_KEYS.agentSessions })
+      void queryClient.invalidateQueries({
+        queryKey: STUDIO_QUERY_KEYS.agentThread(result.session.id),
+      })
+    },
+    onError: (error: unknown) => notifyError(error, FORK_SESSION_ERROR_FALLBACK),
+  })
+
+  return {
+    sendMutation,
+    approvalMutation,
+    cancelMutation,
+    setDefaultModelMutation,
+    archiveSessionMutation,
+    forkSessionMutation,
+  }
 }
 
 function BuiltinWorkspaceComposer(props: SlotRenderProps<ComposerSlotPayload>): JSX.Element {
@@ -345,60 +440,14 @@ function BuiltinWorkspaceComposer(props: SlotRenderProps<ComposerSlotPayload>): 
       isCancelling={props.payload.isCancelling}
       onSendMessage={props.payload.onSendMessage}
       onStopStreaming={props.payload.onStopStreaming}
+      reasoningEffort={props.payload.reasoningEffort}
+      onChangeReasoningEffort={props.payload.onChangeReasoningEffort}
+      inboxMode={props.payload.inboxMode}
+      onChangeInboxMode={props.payload.onChangeInboxMode}
+      tuningSummary={props.payload.tuningSummary}
+      activeOverrideCount={props.payload.activeOverrideCount}
+      onOpenTuning={props.payload.onOpenTuning}
     />
-  )
-}
-
-function CapabilityBadgeGroup(props: {
-  readonly title: string
-  readonly emptyMessage: string
-  readonly capabilities: readonly { readonly name: string; readonly description: string }[]
-  readonly isMonospace?: boolean
-}): JSX.Element {
-  return (
-    <div className="space-y-1.5">
-      <div className="font-semibold text-[11px] text-[var(--studio-ink-secondary)]">
-        {props.title} ({props.capabilities.length})
-      </div>
-      {props.capabilities.length === 0 ? (
-        <div className="text-[11px] text-[var(--studio-ink-muted)]">{props.emptyMessage}</div>
-      ) : (
-        <div className="flex flex-wrap gap-1.5">
-          {props.capabilities.map((capability) => (
-            <span
-              key={capability.name}
-              title={capability.description}
-              className={`${CAPABILITY_BADGE_BASE_CLASS} ${props.isMonospace ? 'studio-mono' : ''}`}
-            >
-              {capability.name}
-            </span>
-          ))}
-        </div>
-      )}
-    </div>
-  )
-}
-
-function CapabilitiesPopover(props: {
-  readonly tools: readonly ControlPlaneAgentToolItem[]
-  readonly skills: readonly ControlPlaneAgentSkillItem[]
-}): JSX.Element {
-  return (
-    <section aria-label={CAPABILITIES_POPOVER_LABEL} className={CAPABILITIES_POPOVER_CLASS}>
-      <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
-        <CapabilityBadgeGroup
-          title={AVAILABLE_TOOLS_TITLE}
-          emptyMessage={EMPTY_TOOLS_MESSAGE}
-          capabilities={props.tools}
-          isMonospace
-        />
-        <CapabilityBadgeGroup
-          title={LOADED_SKILLS_TITLE}
-          emptyMessage={EMPTY_SKILLS_MESSAGE}
-          capabilities={props.skills}
-        />
-      </div>
-    </section>
   )
 }
 
@@ -409,22 +458,30 @@ function ModelSelectorControl(props: {
   readonly onSelectModelId: (modelId: string) => void
   readonly onSetupAction: () => void
 }): JSX.Element {
+  const options: readonly StudioSelectOptionItem[] = useMemo(
+    () =>
+      props.models.map((model) => {
+        const badge = formatModelCapabilityBadge(model)
+        return {
+          value: model.id,
+          label: `${model.displayName} (${model.providerId})`,
+          ...(badge.length > 0 ? { badge } : {}),
+        }
+      }),
+    [props.models],
+  )
+
   if (props.models.length > 0) {
     return (
       <StudioSelect
         aria-label={MODEL_SELECT_ARIA_LABEL}
         size="sm"
         isMono
+        options={options}
         value={props.effectiveModelId}
-        onChange={(event) => props.onSelectModelId(event.target.value)}
-        wrapperClassName="w-auto max-w-64"
-      >
-        {props.models.map((model) => (
-          <option key={model.id} value={model.id}>
-            {model.displayName} ({model.providerId})
-          </option>
-        ))}
-      </StudioSelect>
+        onValueChange={props.onSelectModelId}
+        wrapperClassName="w-auto max-w-72"
+      />
     )
   }
   if (props.isModelsLoaded) {
@@ -432,7 +489,7 @@ function ModelSelectorControl(props: {
       <StudioButton
         variant="secondary"
         size="sm"
-        data-testid="agent-inline-setup-cta"
+        data-testid={INLINE_SETUP_CTA_TEST_ID}
         onClick={props.onSetupAction}
         className="border-[var(--studio-warn-border)] text-[var(--studio-warn)]"
       >
@@ -450,22 +507,23 @@ function WorkspaceFloatingBar(props: {
   readonly onOpenHistory: () => void
   readonly onNewSession: () => void
   readonly models: readonly ControlPlaneLlmModelItem[]
-  readonly defaultModel: string
-  readonly selectedModelId: string
+  readonly effectiveModelId: string
   readonly onSelectModelId: (modelId: string) => void
-  readonly tools: readonly ControlPlaneAgentToolItem[]
-  readonly skills: readonly ControlPlaneAgentSkillItem[]
+  readonly enabledToolsCount: number
+  readonly totalToolsCount: number
+  readonly skillsCount: number
+  readonly activeOverrideCount: number
   readonly isModelsLoaded: boolean
   readonly onSetupAction: () => void
+  readonly onOpenTuning: (section: AgentTuningDrawerFocusSection) => void
 }): JSX.Element {
-  const [isCapabilitiesOpen, setIsCapabilitiesOpen] = useState(false)
-  const popoverContainerRef = useRef<HTMLDivElement | null>(null)
-  const closeCapabilities = useCallback(() => setIsCapabilitiesOpen(false), [])
-  useDismissablePopover(isCapabilitiesOpen, closeCapabilities, popoverContainerRef)
-  const effectiveModelId = props.selectedModelId || props.defaultModel || props.models[0]?.id || ''
+  const toolLabel =
+    props.enabledToolsCount < props.totalToolsCount
+      ? `${TOOLS_COUNT_PREFIX} ${String(props.enabledToolsCount)}/${String(props.totalToolsCount)}`
+      : `${TOOLS_COUNT_PREFIX} ${String(props.totalToolsCount)}`
 
   return (
-    <div ref={popoverContainerRef} className={FLOATING_BAR_CLASS}>
+    <div className={FLOATING_BAR_CLASS}>
       <div className="flex items-center gap-1.5 min-w-0">
         {props.isSidebarCollapsed && props.onToggleSidebar && (
           <StudioButton
@@ -473,7 +531,7 @@ function WorkspaceFloatingBar(props: {
             size="sm"
             icon={PanelLeftOpen}
             aria-label={EXPAND_SIDEBAR_ARIA_LABEL}
-            data-testid="agent-expand-sidebar-btn"
+            data-testid={EXPAND_SIDEBAR_TEST_ID}
             onClick={props.onToggleSidebar}
           >
             {EXPAND_SIDEBAR_LABEL}
@@ -497,40 +555,50 @@ function WorkspaceFloatingBar(props: {
         )}
       </div>
 
-      <div className="flex items-center gap-2 shrink-0">
+      <div className="flex items-center gap-1.5 shrink-0">
         <ModelSelectorControl
           models={props.models}
-          effectiveModelId={effectiveModelId}
+          effectiveModelId={props.effectiveModelId}
           isModelsLoaded={props.isModelsLoaded}
           onSelectModelId={props.onSelectModelId}
           onSetupAction={props.onSetupAction}
         />
         <StudioButton
-          variant={isCapabilitiesOpen ? 'secondary' : 'ghost'}
+          variant="ghost"
           size="sm"
-          aria-expanded={isCapabilitiesOpen}
-          onClick={() => setIsCapabilitiesOpen((isOpen) => !isOpen)}
+          icon={SlidersHorizontal}
+          data-testid={TUNING_OPEN_BTN_TEST_ID}
+          onClick={() => props.onOpenTuning(TUNING_FOCUS_MODEL)}
+        >
+          <span>{TUNING_BUTTON_LABEL}</span>
+          {props.activeOverrideCount > 0 && (
+            <StudioBadge tone="accent">{props.activeOverrideCount}</StudioBadge>
+          )}
+        </StudioButton>
+        <StudioButton
+          variant="ghost"
+          size="sm"
+          onClick={() => props.onOpenTuning(TUNING_FOCUS_TOOLS)}
         >
           <span className="inline-flex items-center gap-1">
             <Wrench className="w-3 h-3" />
-            {TOOLS_COUNT_PREFIX} {props.tools.length}
+            {toolLabel}
           </span>
           <span className="opacity-40">·</span>
           <span className="inline-flex items-center gap-1">
             <BookOpen className="w-3 h-3" />
-            {SKILLS_COUNT_PREFIX} {props.skills.length}
+            {SKILLS_COUNT_PREFIX} {props.skillsCount}
           </span>
         </StudioButton>
       </div>
-
-      {isCapabilitiesOpen && <CapabilitiesPopover tools={props.tools} skills={props.skills} />}
     </div>
   )
 }
 
 /**
  * Full-screen Agent-first conversational workspace preserving real-time WS streaming,
- * cross-channel approval countdowns, model/capabilities bar, and `chat.composer` SlotHost.
+ * cross-channel approval countdowns with editable args, session tuning drawer,
+ * online-validated model routing, and `chat.composer` SlotHost.
  *
  * @param props - Optional RPC client, sidebar collapse toggle, setup callbacks, and session sync.
  * @returns Full-height Agent workspace layout.
@@ -548,12 +616,16 @@ export function AgentWorkspacePage(props: AgentWorkspacePageProps): JSX.Element 
   } = props
 
   const [selectedModelId, setSelectedModelId] = useState('')
+  const [isTuningOpen, setIsTuningOpen] = useState(false)
+  const [tuningFocusSection, setTuningFocusSection] =
+    useState<AgentTuningDrawerFocusSection>(TUNING_FOCUS_MODEL)
   const [isHistoryOpen, setIsHistoryOpen] = useState(
     () => typeof window !== 'undefined' && window.innerWidth >= DEFAULT_SESSION_RAIL_MIN_WIDTH_PX,
   )
   const openPluginsHub = useStudioStore((state) => state.openPluginsHub)
   const { activeSessionId, liveApprovals, liveEvents, streamingDrafts, handleSelectSession } =
     useWorkspaceSessionStreams(initialSessionId, onSessionChange)
+  const { getTuning, updateTuning, resetTuning, migrateDraftTuning } = useSessionTuningMap()
 
   useBuiltinComposerSlotRegistration()
 
@@ -562,21 +634,72 @@ export function AgentWorkspacePage(props: AgentWorkspacePageProps): JSX.Element 
     activeSessionId,
     workspaceQueries.persistedEvents,
   )
-  const { sendMutation, approvalMutation, cancelMutation } = useWorkspaceMutations({
+
+  const availableToolNames = useMemo(
+    () => new Set(workspaceQueries.tools.map((tool) => tool.name)),
+    [workspaceQueries.tools],
+  )
+  const activeTuning = getTuning(activeSessionId)
+  const activeOverrideCount = countActiveTuningOverrides(activeTuning, availableToolNames)
+  const tuningSummary = formatTuningSummaryLabel(activeTuning, availableToolNames)
+  const enabledToolsCount = useMemo(
+    () => countEnabledTools(workspaceQueries.tools, activeTuning.disabledTools),
+    [activeTuning.disabledTools, workspaceQueries.tools],
+  )
+
+  const effectiveModelId = useMemo(
+    () =>
+      resolveEffectiveChatModelId({
+        selectedModelId,
+        sessionModelId: workspaceQueries.activeSession?.modelId,
+        defaultModel: workspaceQueries.defaultModel,
+        models: workspaceQueries.models,
+      }),
+    [
+      selectedModelId,
+      workspaceQueries.activeSession?.modelId,
+      workspaceQueries.defaultModel,
+      workspaceQueries.models,
+    ],
+  )
+
+  const switchToSession = useCallback(
+    (nextSessionId: string | null) => {
+      setSelectedModelId('')
+      handleSelectSession(nextSessionId)
+    },
+    [handleSelectSession],
+  )
+
+  const shouldIncludeModelId =
+    effectiveModelId.length > 0 &&
+    (workspaceQueries.models.length > 0 ||
+      selectedModelId.length > 0 ||
+      workspaceQueries.defaultModel.length > 0)
+
+  const {
+    sendMutation,
+    approvalMutation,
+    cancelMutation,
+    setDefaultModelMutation,
+    archiveSessionMutation,
+    forkSessionMutation,
+  } = useWorkspaceMutations({
     rpcClient,
     activeSessionId,
-    selectedModelId,
-    onSelectSession: handleSelectSession,
+    effectiveModelId,
+    shouldIncludeModelId,
+    activeTuning,
+    availableToolNames,
+    onSelectSession: switchToSession,
     onRecordSessionTitle: recordSessionTitle,
+    onMigrateDraftTuning: migrateDraftTuning,
   })
 
-  const activeStreamingTurnId = useMemo(() => {
-    const settledTurns = collectSettledTurnIds(workspaceQueries.persistedEvents, liveEvents)
-    const activeDraft = streamingDrafts.find(
-      (draft) => !draft.isComplete && !settledTurns.has(draft.turnId),
-    )
-    return activeDraft?.turnId ?? null
-  }, [liveEvents, streamingDrafts, workspaceQueries.persistedEvents])
+  const activeStreamingTurnId = useMemo(
+    () => findActiveStreamingTurnId(workspaceQueries.persistedEvents, liveEvents, streamingDrafts),
+    [liveEvents, streamingDrafts, workspaceQueries.persistedEvents],
+  )
 
   const mergedApprovals = useMemo(
     () => mergeApprovalsById(liveApprovals, workspaceQueries.queriedApprovals),
@@ -586,7 +709,12 @@ export function AgentWorkspacePage(props: AgentWorkspacePageProps): JSX.Element 
     ? approvalMutation.variables
     : undefined
 
-  const handleNewSession = useCallback(() => handleSelectSession(null), [handleSelectSession])
+  const handleNewSession = useCallback(() => switchToSession(null), [switchToSession])
+
+  const handleOpenTuning = useCallback((section: AgentTuningDrawerFocusSection) => {
+    setTuningFocusSection(section)
+    setIsTuningOpen(true)
+  }, [])
 
   const handleSetupAction = (): void => {
     if (onOpenQuickSetup) {
@@ -614,22 +742,38 @@ export function AgentWorkspacePage(props: AgentWorkspacePageProps): JSX.Element 
     }
   }
 
+  const handleResolveApproval = (
+    approvalId: string,
+    decision: ApprovalDecision,
+    options?: ApprovalResolveOptions,
+  ): void => {
+    approvalMutation.mutate({
+      approvalId,
+      decision,
+      ...(options?.reason !== undefined ? { reason: options.reason } : {}),
+      ...(options?.editedArgs !== undefined ? { editedArgs: options.editedArgs } : {}),
+    })
+  }
+
   const composerContext =
     activeSessionId !== null
       ? { scope: SlotScope.SESSION, sessionId: activeSessionId }
       : { scope: SlotScope.SESSION }
 
   return (
-    <div data-testid="agent-workspace-page" className="h-full flex overflow-hidden">
+    <div data-testid={WORKSPACE_PAGE_TEST_ID} className="h-full flex overflow-hidden">
       <AgentSessionRail
         isOpen={isHistoryOpen}
         sessions={workspaceQueries.sessions}
         activeSessionId={activeSessionId}
         isDbOffline={workspaceQueries.isDbOffline}
+        isReadOnly={isReadOnly}
         titlesBySessionId={titlesBySessionId}
-        onSelectSession={handleSelectSession}
+        onSelectSession={switchToSession}
         onNewSession={handleNewSession}
         onClose={() => setIsHistoryOpen(false)}
+        onArchiveSession={(sessionId) => archiveSessionMutation.mutate(sessionId)}
+        onForkSession={(sessionId) => forkSessionMutation.mutate({ sessionId })}
       />
 
       <div className="flex-1 flex flex-col min-h-0 min-w-0">
@@ -640,13 +784,15 @@ export function AgentWorkspacePage(props: AgentWorkspacePageProps): JSX.Element 
           onOpenHistory={() => setIsHistoryOpen(true)}
           onNewSession={handleNewSession}
           models={workspaceQueries.models}
-          defaultModel={workspaceQueries.defaultModel}
-          selectedModelId={selectedModelId}
+          effectiveModelId={effectiveModelId}
           onSelectModelId={setSelectedModelId}
-          tools={workspaceQueries.tools}
-          skills={workspaceQueries.skills}
+          enabledToolsCount={enabledToolsCount}
+          totalToolsCount={workspaceQueries.tools.length}
+          skillsCount={workspaceQueries.skills.length}
+          activeOverrideCount={activeOverrideCount}
           isModelsLoaded={workspaceQueries.isModelsLoaded}
           onSetupAction={handleSetupAction}
+          onOpenTuning={handleOpenTuning}
         />
 
         <AgentApprovalPanel
@@ -655,7 +801,7 @@ export function AgentWorkspacePage(props: AgentWorkspacePageProps): JSX.Element 
           pendingApprovalId={pendingApprovalVariables?.approvalId ?? null}
           pendingDecision={pendingApprovalVariables?.decision ?? null}
           resolveErrorMessage={extractErrorMessage(approvalMutation.error)}
-          onResolve={(approvalId, decision) => approvalMutation.mutate({ approvalId, decision })}
+          onResolve={handleResolveApproval}
         />
 
         <div className="flex-1 overflow-y-auto studio-scroll-stable px-4 sm:px-6 py-4">
@@ -666,6 +812,12 @@ export function AgentWorkspacePage(props: AgentWorkspacePageProps): JSX.Element 
             isReadOnly={isReadOnly}
             isSubmitting={sendMutation.isPending}
             onSendPrompt={handleSendMessage}
+            onRetryPrompt={handleSendMessage}
+            onForkFromSeq={
+              activeSessionId !== null
+                ? (seq) => forkSessionMutation.mutate({ sessionId: activeSessionId, upToSeq: seq })
+                : undefined
+            }
           />
         </div>
 
@@ -680,9 +832,40 @@ export function AgentWorkspacePage(props: AgentWorkspacePageProps): JSX.Element 
             isCancelling: cancelMutation.isPending,
             onSendMessage: handleSendMessage,
             onStopStreaming: handleStopStreaming,
+            reasoningEffort: activeTuning.reasoningEffort,
+            onChangeReasoningEffort: (nextEffort) =>
+              updateTuning(activeSessionId, (current) => ({
+                ...current,
+                reasoningEffort: nextEffort,
+              })),
+            inboxMode: activeTuning.inboxMode,
+            onChangeInboxMode: (nextMode) =>
+              updateTuning(activeSessionId, (current) => ({ ...current, inboxMode: nextMode })),
+            tuningSummary,
+            activeOverrideCount,
+            onOpenTuning: () => handleOpenTuning(TUNING_FOCUS_MODEL),
           }}
         />
       </div>
+
+      <AgentTuningDrawer
+        isOpen={isTuningOpen}
+        onClose={() => setIsTuningOpen(false)}
+        focusSection={tuningFocusSection}
+        isReadOnly={isReadOnly}
+        models={workspaceQueries.models}
+        effectiveModelId={effectiveModelId}
+        configuredDefaultModel={workspaceQueries.defaultModel}
+        isSettingDefaultModel={setDefaultModelMutation.isPending}
+        onSelectModelId={setSelectedModelId}
+        onSetDefaultModel={(modelId) => setDefaultModelMutation.mutate(modelId)}
+        tuning={activeTuning}
+        onUpdateTuning={(updater) => updateTuning(activeSessionId, updater)}
+        onResetTuning={() => resetTuning(activeSessionId)}
+        tools={workspaceQueries.tools}
+        skills={workspaceQueries.skills}
+        tokenUsage={workspaceQueries.activeSession?.tokenUsage}
+      />
     </div>
   )
 }

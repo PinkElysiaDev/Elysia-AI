@@ -1,20 +1,31 @@
 import type { ControlPlaneAgentEventItem } from '@elysia-ai/webui/contracts'
-import { ChevronDown, ChevronRight, Sparkles } from 'lucide-react'
+import { Check, ChevronDown, ChevronRight, Copy, GitFork, RotateCcw, Sparkles } from 'lucide-react'
 import { type JSX, useMemo, useState } from 'react'
 import type { LiveAgentStreamEvent, StreamingAgentDraft } from '../../lib/store.ts'
 import { LunarDiamondDot, type LunarTone, StudioButton, StudioCollapse } from '../ui/index.ts'
+import { AgentMarkdownContent, useClipboardCopyFeedback } from './AgentMarkdownContent.tsx'
+import { isPlainRecord } from './agent-session-tuning.ts'
 
 const JSON_INDENT_SPACES = 2
 const SNIPPET_MAX_CHARS = 28
+const ELLIPSIS_SUFFIX = '…'
 
 const USER_MESSAGE_EVENT_TYPE = 'user.message'
 const ASSISTANT_MESSAGE_EVENT_TYPE = 'assistant.message'
 const TOOL_CALL_EVENT_TYPE = 'tool.call'
 const TOOL_RESULT_EVENT_TYPE = 'tool.result'
+const TURN_END_EVENT_TYPE = 'turn.end'
+const TURN_COMPLETED_EVENT_TYPE = 'turn.completed'
 const TURN_ABORTED_EVENT_TYPE = 'turn.aborted'
 const TURN_ERROR_EVENT_TYPE = 'turn.error'
 const CONTENT_BLOCK_TYPE_TEXT = 'text'
 const CONTENT_BLOCK_TYPE_THINKING = 'thinking'
+
+const PERSISTED_KEY_PREFIX = 'persisted-'
+const LIVE_KEY_PREFIX = 'live-'
+const STREAMING_KEY_PREFIX = 'streaming-'
+const LIVE_EVENT_TEST_ID_PREFIX = 'agent-live-event-'
+const STREAMING_DRAFT_TEST_ID_PREFIX = 'agent-streaming-draft-'
 
 const TEXT_PAYLOAD_KEYS = ['text', 'preview'] as const
 const THINKING_PAYLOAD_KEYS = ['thinking'] as const
@@ -33,8 +44,18 @@ const TOOL_RESULT_FALLBACK_LABEL = '工具结果'
 const TOOL_CALL_LABEL_PREFIX = '调用工具'
 const TOOL_ARGS_LABEL = '参数'
 const TOOL_RESULT_LABEL = '结果'
+const COPY_REPLY_LABEL = '复制'
+const COPY_REPLY_ARIA_LABEL = '复制回复'
+const COPIED_REPLY_LABEL = '已复制'
+const REGENERATE_LABEL = '重新生成'
+const FORK_HERE_LABEL = '分叉会话'
+const FORK_HERE_ARIA_LABEL = '从此分叉会话'
+const RETRY_LABEL = '重试'
+const RETRY_TURN_ARIA_LABEL = '重试本轮提问'
 
 const ASSISTANT_INDENT_CLASS = 'pl-9'
+const ACTION_BUTTON_CLASS =
+  'inline-flex items-center gap-1 rounded-[var(--studio-radius-xs)] px-1.5 py-0.5 text-[11px] text-[var(--studio-ink-muted)] hover:bg-[var(--studio-surface-hover)] hover:text-[var(--studio-ink-primary)] transition-colors cursor-pointer'
 const CREST_AVATAR_CLASS =
   'mt-0.5 inline-flex h-6 w-6 shrink-0 items-center justify-center rotate-45 rounded-[var(--studio-radius-xs)] border border-[var(--studio-accent-border)] bg-[var(--studio-accent-soft)] text-[var(--studio-accent)]'
 const TURN_NOTICE_BASE_CLASS =
@@ -46,16 +67,16 @@ const TURN_NOTICE_IDLE_CLASS =
 
 const SETTLED_TURN_EVENT_TYPES: ReadonlySet<string> = new Set([
   ASSISTANT_MESSAGE_EVENT_TYPE,
-  'turn.end',
-  'turn.completed',
+  TURN_END_EVENT_TYPE,
+  TURN_COMPLETED_EVENT_TYPE,
   TURN_ERROR_EVENT_TYPE,
   TURN_ABORTED_EVENT_TYPE,
 ])
 
 const SILENT_EVENT_TYPES: ReadonlySet<string> = new Set([
   'turn.started',
-  'turn.completed',
-  'turn.end',
+  TURN_COMPLETED_EVENT_TYPE,
+  TURN_END_EVENT_TYPE,
   'inbox.enqueued',
   'inbox.dequeued',
   'tool.approval_requested',
@@ -93,10 +114,8 @@ interface TimelineEntry {
   readonly eventType: string
   readonly details: ExtractedEventDetails
   readonly testId?: string
-}
-
-function isPlainRecord(value: unknown): value is Readonly<Record<string, unknown>> {
-  return value !== null && typeof value === 'object' && !Array.isArray(value)
+  readonly seq?: number
+  readonly precedingUserText?: string
 }
 
 function readOptionalText(
@@ -269,22 +288,34 @@ function buildTimelineEntries(
   persistedEvents: readonly ControlPlaneAgentEventItem[],
   liveEvents: readonly LiveAgentStreamEvent[],
 ): readonly TimelineEntry[] {
-  const persistedEntries: TimelineEntry[] = persistedEvents.map((persistedEvent) => ({
-    key: `persisted-${String(persistedEvent.seq)}`,
-    eventType: persistedEvent.type,
-    details: extractDetailsFromRecord(persistedEvent.type, persistedEvent.payload),
-  }))
-  const liveEntries: TimelineEntry[] = liveEvents.map((event) => ({
-    key: `live-${String(event.seq)}-${String(event.timestamp)}`,
-    eventType: event.type,
-    details: extractDetailsFromRecord(event.type, event.payload ?? {}, {
-      text: event.text,
-      thinking: event.thinking,
-      toolName: event.toolName,
-    }),
-    testId: `agent-live-event-${String(event.seq)}`,
-  }))
-  return [...persistedEntries, ...liveEntries]
+  const rawEntries: TimelineEntry[] = [
+    ...persistedEvents.map((persistedEvent) => ({
+      key: `${PERSISTED_KEY_PREFIX}${String(persistedEvent.seq)}`,
+      eventType: persistedEvent.type,
+      details: extractDetailsFromRecord(persistedEvent.type, persistedEvent.payload),
+      seq: persistedEvent.seq,
+    })),
+    ...liveEvents.map((event) => ({
+      key: `${LIVE_KEY_PREFIX}${String(event.seq)}-${String(event.timestamp)}`,
+      eventType: event.type,
+      details: extractDetailsFromRecord(event.type, event.payload ?? {}, {
+        text: event.text,
+        thinking: event.thinking,
+        toolName: event.toolName,
+      }),
+      testId: `${LIVE_EVENT_TEST_ID_PREFIX}${String(event.seq)}`,
+      ...(event.seq > 0 ? { seq: event.seq } : {}),
+    })),
+  ]
+
+  let lastUserText: string | undefined
+  return rawEntries.map((entry) => {
+    if (entry.eventType === USER_MESSAGE_EVENT_TYPE && entry.details.text) {
+      lastUserText = entry.details.text
+      return entry
+    }
+    return lastUserText ? { ...entry, precedingUserText: lastUserText } : entry
+  })
 }
 
 /**
@@ -296,7 +327,7 @@ function buildTimelineEntries(
 export function truncateSessionSnippet(text: string): string {
   const normalized = text.replace(/\s+/g, ' ').trim()
   return normalized.length > SNIPPET_MAX_CHARS
-    ? `${normalized.slice(0, SNIPPET_MAX_CHARS)}…`
+    ? `${normalized.slice(0, SNIPPET_MAX_CHARS)}${ELLIPSIS_SUFFIX}`
     : normalized
 }
 
@@ -440,6 +471,73 @@ function UserMessageBubble(props: {
   )
 }
 
+function AssistantActionBar(props: {
+  readonly text?: string
+  readonly seq?: number
+  readonly precedingUserText?: string
+  readonly isReadOnly: boolean
+  readonly isSubmitting: boolean
+  readonly onRetryPrompt?: (prompt: string) => void
+  readonly onForkFromSeq?: (seq: number) => void
+}): JSX.Element | null {
+  const { isCopied, copyText } = useClipboardCopyFeedback()
+  const { text, seq, precedingUserText, onRetryPrompt, onForkFromSeq } = props
+
+  const handleCopy = text ? () => copyText(text) : undefined
+  const handleRetry =
+    !props.isReadOnly && !props.isSubmitting && precedingUserText && onRetryPrompt
+      ? () => onRetryPrompt(precedingUserText)
+      : undefined
+  const handleFork =
+    !props.isReadOnly && onForkFromSeq && seq !== undefined && seq > 0
+      ? () => onForkFromSeq(seq)
+      : undefined
+
+  if (!handleCopy && !handleRetry && !handleFork) return null
+
+  return (
+    <div className="flex items-center gap-1 pt-0.5">
+      {handleCopy && (
+        <button
+          type="button"
+          aria-label={COPY_REPLY_ARIA_LABEL}
+          onClick={handleCopy}
+          className={ACTION_BUTTON_CLASS}
+        >
+          {isCopied ? (
+            <Check className="h-3 w-3 text-[var(--studio-ok)]" />
+          ) : (
+            <Copy className="h-3 w-3" />
+          )}
+          <span>{isCopied ? COPIED_REPLY_LABEL : COPY_REPLY_LABEL}</span>
+        </button>
+      )}
+      {handleRetry && (
+        <button
+          type="button"
+          aria-label={REGENERATE_LABEL}
+          onClick={handleRetry}
+          className={ACTION_BUTTON_CLASS}
+        >
+          <RotateCcw className="h-3 w-3" />
+          <span>{REGENERATE_LABEL}</span>
+        </button>
+      )}
+      {handleFork && (
+        <button
+          type="button"
+          aria-label={FORK_HERE_ARIA_LABEL}
+          onClick={handleFork}
+          className={ACTION_BUTTON_CLASS}
+        >
+          <GitFork className="h-3 w-3" />
+          <span>{FORK_HERE_LABEL}</span>
+        </button>
+      )}
+    </div>
+  )
+}
+
 function AssistantMessageBlock(props: {
   readonly testId?: string
   readonly text?: string
@@ -447,8 +545,20 @@ function AssistantMessageBlock(props: {
   readonly toolName?: string
   readonly isStreaming?: boolean
   readonly shouldShowCaret?: boolean
+  readonly seq?: number
+  readonly precedingUserText?: string
+  readonly isReadOnly?: boolean
+  readonly isSubmitting?: boolean
+  readonly onRetryPrompt?: (prompt: string) => void
+  readonly onForkFromSeq?: (seq: number) => void
 }): JSX.Element {
   const shouldRenderText = Boolean(props.text) || Boolean(props.shouldShowCaret)
+  const caretElement = props.shouldShowCaret ? (
+    <span
+      aria-hidden
+      className="inline-block w-[2px] h-[14px] align-middle bg-[var(--studio-pulse)] studio-breathing ml-1"
+    />
+  ) : undefined
 
   return (
     <div data-testid={props.testId} className="flex items-start gap-3">
@@ -461,15 +571,18 @@ function AssistantMessageBlock(props: {
           <ToolCallRow toolName={props.toolName} tone="accent" isBreathing={props.isStreaming} />
         )}
         {shouldRenderText && (
-          <p className="whitespace-pre-wrap break-words text-sm leading-relaxed text-[var(--studio-ink-primary)]">
-            {props.text}
-            {props.shouldShowCaret && (
-              <span
-                aria-hidden
-                className="inline-block w-[2px] h-[14px] align-middle bg-[var(--studio-pulse)] studio-breathing ml-1"
-              />
-            )}
-          </p>
+          <AgentMarkdownContent text={props.text ?? ''} trailing={caretElement} />
+        )}
+        {!props.isStreaming && !props.shouldShowCaret && (
+          <AssistantActionBar
+            text={props.text}
+            seq={props.seq}
+            precedingUserText={props.precedingUserText}
+            isReadOnly={props.isReadOnly ?? false}
+            isSubmitting={props.isSubmitting ?? false}
+            onRetryPrompt={props.onRetryPrompt}
+            onForkFromSeq={props.onForkFromSeq}
+          />
         )}
       </div>
     </div>
@@ -480,12 +593,24 @@ function TurnStatusNotice(props: {
   readonly tone: 'idle' | 'danger'
   readonly message: string
   readonly testId?: string
+  readonly onRetry?: () => void
 }): JSX.Element {
   const toneClass = props.tone === 'danger' ? TURN_NOTICE_DANGER_CLASS : TURN_NOTICE_IDLE_CLASS
   return (
     <div data-testid={props.testId} className={`${TURN_NOTICE_BASE_CLASS} ${toneClass}`}>
       <LunarDiamondDot tone={props.tone} />
       <span>{props.message}</span>
+      {props.onRetry && (
+        <button
+          type="button"
+          aria-label={RETRY_TURN_ARIA_LABEL}
+          onClick={props.onRetry}
+          className="ml-1 inline-flex items-center gap-1 rounded-[var(--studio-radius-xs)] border border-current/25 px-1.5 py-0.5 text-[11px] font-medium hover:bg-black/5 cursor-pointer"
+        >
+          <RotateCcw className="h-3 w-3" />
+          <span>{RETRY_LABEL}</span>
+        </button>
+      )}
     </div>
   )
 }
@@ -526,15 +651,26 @@ function renderToolResultEntry(
   )
 }
 
-function renderTurnStatusEntry(entry: TimelineEntry): JSX.Element {
+function renderTurnStatusEntry(
+  entry: TimelineEntry,
+  isReadOnly: boolean,
+  isSubmitting: boolean,
+  onRetryPrompt?: (prompt: string) => void,
+): JSX.Element {
   const isError = entry.eventType === TURN_ERROR_EVENT_TYPE
   const fallbackMessage = isError ? TURN_ERROR_FALLBACK : TURN_ABORTED_LABEL
+  const { precedingUserText } = entry
+  const retryHandler =
+    !isReadOnly && !isSubmitting && precedingUserText && onRetryPrompt
+      ? () => onRetryPrompt(precedingUserText)
+      : undefined
   return (
     <div key={entry.key} className={ASSISTANT_INDENT_CLASS}>
       <TurnStatusNotice
         testId={entry.testId}
         tone={isError ? 'danger' : 'idle'}
         message={entry.details.errorMessage ?? fallbackMessage}
+        onRetry={retryHandler}
       />
     </div>
   )
@@ -544,8 +680,20 @@ function renderExtractedEvent(params: {
   readonly entry: TimelineEntry
   readonly resultsByCallId: ReadonlyMap<string, PairedToolOutcome>
   readonly pairedCallIds: ReadonlySet<string>
+  readonly isReadOnly: boolean
+  readonly isSubmitting: boolean
+  readonly onRetryPrompt?: (prompt: string) => void
+  readonly onForkFromSeq?: (seq: number) => void
 }): JSX.Element | null {
-  const { entry, resultsByCallId, pairedCallIds } = params
+  const {
+    entry,
+    resultsByCallId,
+    pairedCallIds,
+    isReadOnly,
+    isSubmitting,
+    onRetryPrompt,
+    onForkFromSeq,
+  } = params
   const { eventType, details } = entry
   if (SILENT_EVENT_TYPES.has(eventType)) return null
 
@@ -563,7 +711,7 @@ function renderExtractedEvent(params: {
   }
 
   if (eventType === TURN_ABORTED_EVENT_TYPE || eventType === TURN_ERROR_EVENT_TYPE) {
-    return renderTurnStatusEntry(entry)
+    return renderTurnStatusEntry(entry, isReadOnly, isSubmitting, onRetryPrompt)
   }
 
   if (!details.text && !details.thinking && !details.toolName) return null
@@ -574,6 +722,12 @@ function renderExtractedEvent(params: {
       text={details.text}
       thinking={details.thinking}
       toolName={details.toolName}
+      seq={entry.seq}
+      precedingUserText={entry.precedingUserText}
+      isReadOnly={isReadOnly}
+      isSubmitting={isSubmitting}
+      onRetryPrompt={onRetryPrompt}
+      onForkFromSeq={onForkFromSeq}
     />
   )
 }
@@ -615,13 +769,15 @@ export interface AgentMessageTimelineProps {
   readonly isReadOnly: boolean
   readonly isSubmitting: boolean
   readonly onSendPrompt: (prompt: string) => void
+  readonly onRetryPrompt?: (prompt: string) => void
+  readonly onForkFromSeq?: (seq: number) => void
 }
 
 /**
- * Clean conversational timeline rendering user bubbles, assistant canvas turns,
- * collapsible thinking traces, paired tool calls, and live streaming drafts.
+ * Clean conversational timeline rendering user bubbles, Markdown assistant turns with code copy,
+ * collapsible thinking traces, paired tool calls, retry/fork actions, and live streaming drafts.
  *
- * @param props - Persisted events, live WS events, streaming drafts, and starter prompt handler.
+ * @param props - Persisted events, live WS events, streaming drafts, and action callbacks.
  * @returns Conversational timeline or empty welcome state.
  */
 export function AgentMessageTimeline(props: AgentMessageTimelineProps): JSX.Element {
@@ -635,9 +791,27 @@ export function AgentMessageTimeline(props: AgentMessageTimelineProps): JSX.Elem
     const allEntries = buildTimelineEntries(props.persistedEvents, dedupedLiveEvents)
     const { resultsByCallId, pairedCallIds } = pairToolOutcomes(allEntries)
     return allEntries
-      .map((entry) => renderExtractedEvent({ entry, resultsByCallId, pairedCallIds }))
+      .map((entry) =>
+        renderExtractedEvent({
+          entry,
+          resultsByCallId,
+          pairedCallIds,
+          isReadOnly: props.isReadOnly,
+          isSubmitting: props.isSubmitting,
+          onRetryPrompt: props.onRetryPrompt ?? props.onSendPrompt,
+          onForkFromSeq: props.onForkFromSeq,
+        }),
+      )
       .filter((renderedElement): renderedElement is JSX.Element => renderedElement !== null)
-  }, [dedupedLiveEvents, props.persistedEvents])
+  }, [
+    dedupedLiveEvents,
+    props.isReadOnly,
+    props.isSubmitting,
+    props.onForkFromSeq,
+    props.onRetryPrompt,
+    props.onSendPrompt,
+    props.persistedEvents,
+  ])
 
   if (renderedEntries.length === 0 && visibleDrafts.length === 0) {
     return (
@@ -654,8 +828,8 @@ export function AgentMessageTimeline(props: AgentMessageTimelineProps): JSX.Elem
       {renderedEntries}
       {visibleDrafts.map((draft) => (
         <AssistantMessageBlock
-          key={`streaming-${draft.turnId}`}
-          testId={`agent-streaming-draft-${draft.turnId}`}
+          key={`${STREAMING_KEY_PREFIX}${draft.turnId}`}
+          testId={`${STREAMING_DRAFT_TEST_ID_PREFIX}${draft.turnId}`}
           text={draft.text}
           thinking={draft.thinking}
           toolName={draft.toolName}
