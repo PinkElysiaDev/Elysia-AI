@@ -81,6 +81,9 @@ const EXPECTED_DEFAULT_MICROCOMPACT_RECENT = 4
 const EXPECTED_DEFAULT_MICROCOMPACT_INLINE = 2_048
 const EXPECTED_DEFAULT_AUTO_COMPACT_RATIO = 0.75
 const EXPECTED_DEFAULT_KEEP_TAIL_TURNS = 4
+const EXPECTED_DEFAULT_MAX_REACTIVE_COMPACTS = 2
+const EXPECTED_DEFAULT_REACTIVE_MIN_RECLAIM = 0.15
+const PARTIAL_WS_HEARTBEAT_MS = 10_000
 const EXPECTED_DEFAULT_TOOL_TIMEOUT_MS = 30_000
 const EXPECTED_DEFAULT_MAX_PARALLEL_TOOLS = 6
 const EXPECTED_DEFAULT_EAGER_TOOL_LIMIT = 15
@@ -329,8 +332,8 @@ describe('root config schema backward compatibility and prefault hydration', () 
     expect(starter.agent.compaction).toEqual({
       autoCompactRatio: EXPECTED_DEFAULT_AUTO_COMPACT_RATIO,
       keepTailTurns: EXPECTED_DEFAULT_KEEP_TAIL_TURNS,
-      maxReactiveCompactsPerTurn: 2,
-      reactiveCompactMinReclaimRatio: 0.15,
+      maxReactiveCompactsPerTurn: EXPECTED_DEFAULT_MAX_REACTIVE_COMPACTS,
+      reactiveCompactMinReclaimRatio: EXPECTED_DEFAULT_REACTIVE_MIN_RECLAIM,
     })
     expect(starter.agent.toolsSecurity?.defaultToolTimeoutMs).toBe(EXPECTED_DEFAULT_TOOL_TIMEOUT_MS)
     expect(starter.agent.toolsSecurity?.maxParallelToolsPerStep).toBe(
@@ -386,14 +389,14 @@ describe('root config schema backward compatibility and prefault hydration', () 
   it('hydrates sibling defaults on partial nested overrides via Zod v4 prefault and isolates arrays', () => {
     const partial = ElysiaRootConfigSchema.parse({
       runtime: { filters: { allowRegex: false } },
-      webui: { ws: { heartbeatMs: 10_000 } },
+      webui: { ws: { heartbeatMs: PARTIAL_WS_HEARTBEAT_MS } },
       agent: { toolsSecurity: { sandbox: { mode: 'read-only' } } },
       fusion: { coalesce: { enabled: false } },
     })
 
     expect(partial.runtime.filters?.allowRegex).toBe(false)
     expect(partial.runtime.filters?.maxDepth).toBe(EXPECTED_DEFAULT_FILTER_MAX_DEPTH)
-    expect(partial.webui.ws?.heartbeatMs).toBe(10_000)
+    expect(partial.webui.ws?.heartbeatMs).toBe(PARTIAL_WS_HEARTBEAT_MS)
     expect(partial.webui.ws?.replayBufferSize).toBe(EXPECTED_DEFAULT_WS_REPLAY_SIZE)
     expect(partial.agent.toolsSecurity?.sandbox?.mode).toBe('read-only')
     expect(partial.agent.toolsSecurity?.sandbox?.deniedPaths).toEqual([
@@ -762,5 +765,28 @@ describe('schema metadata & secret-path introspection edge branches', () => {
     expect(isSecretConfigPath(['next', 'next', 'key'], cyclicSchema)).toBe(true)
     const selfLoop: z.ZodType<unknown> = z.lazy(() => selfLoop)
     expect(resolveConfigFieldMeta(['anything'], selfLoop)).toEqual({})
+  })
+
+  it('matches arbitrary descendants inside open z.unknown() / z.any() schemas while rejecting unknown closed object keys', () => {
+    const openSchema = z
+      .object({
+        dynamicUnknown: z.unknown().meta({ reloadTier: HotReloadLevel.L1_SUBTREE_RELOAD }),
+        dynamicAny: z.any().meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+        closed: z
+          .object({ known: z.string() })
+          .strict()
+          .meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+      })
+      .strict()
+      .superRefine(() => undefined)
+      .transform((value) => value)
+
+    expect(
+      resolveConfigFieldMeta(['dynamicUnknown', 'sources', '0', 'enabled'], openSchema),
+    ).toEqual({ reloadTier: HotReloadLevel.L1_SUBTREE_RELOAD })
+    expect(resolveConfigFieldMeta(['dynamicAny', 'nested', 'flag'], openSchema)).toEqual({
+      reloadTier: HotReloadLevel.L0_HOT_READ,
+    })
+    expect(resolveConfigFieldMeta(['closed', 'nonExistent'], openSchema)).toEqual({})
   })
 })

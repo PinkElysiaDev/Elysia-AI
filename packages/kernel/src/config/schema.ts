@@ -22,17 +22,9 @@ const DEFAULT_NICKNAMES: readonly string[] = ['爱莉希雅', '爱莉', 'Elysia'
 const PATH_TRAVERSAL_SEGMENT_PATTERN = /(^|[\\/])\.\.([\\/]|$)/
 const MAX_ASCII_CONTROL_CODE = 0x1f
 const ASCII_DEL_CODE = 0x7f
-
-function hasControlCharacter(value: string): boolean {
-  for (let i = 0; i < value.length; i += 1) {
-    const code = value.charCodeAt(i)
-    if (code <= MAX_ASCII_CONTROL_CODE || code === ASCII_DEL_CODE) {
-      return true
-    }
-  }
-  return false
-}
 const DEFAULT_LOCALE = 'zh-CN'
+const DEFAULT_CHANNEL_ROUTING_MODE = 'shared' as const
+const DEFAULT_CHANNEL_ROUTING_FALLBACK = 'claim' as const
 const DEFAULT_SELF_MESSAGE_POLICY = 'observe-only' as const
 const DEFAULT_FAILOVER_GRACE_MS = 30_000
 
@@ -169,6 +161,9 @@ const MAX_AGENT_LLM_TRANSIENT_RETRIES = 10
 const DEFAULT_AGENT_MAX_QUEUED_SESSIONS = 128
 const MIN_AGENT_MAX_QUEUED_SESSIONS = 1
 const MAX_AGENT_MAX_QUEUED_SESSIONS = 4_096
+const DEFAULT_AGENT_MAX_QUEUED_TURNS_PER_SESSION = 16
+const MIN_AGENT_MAX_QUEUED_TURNS_PER_SESSION = 1
+const MAX_AGENT_MAX_QUEUED_TURNS_PER_SESSION = 256
 const DEFAULT_AGENT_SHUTDOWN_GRACE_MS = 10_000
 const MIN_AGENT_SHUTDOWN_GRACE_MS = 100
 const MAX_AGENT_SHUTDOWN_GRACE_MS = 60_000
@@ -284,7 +279,7 @@ const DEFAULT_PERMISSION_LEVELS: readonly PermissionLevelConfig[] = [
   { id: 'admin', label: '管理员', rank: 100, tierAlias: 'admin' },
 ]
 
-const WRAPPED_SCHEMA_TYPES = new Set([
+const WRAPPED_SCHEMA_TYPES: ReadonlySet<string> = new Set([
   'prefault',
   'default',
   'optional',
@@ -300,11 +295,24 @@ const INTERSECTION_SCHEMA_TYPE = 'intersection'
 const TUPLE_SCHEMA_TYPE = 'tuple'
 const PIPE_SCHEMA_TYPE = 'pipe'
 const LAZY_SCHEMA_TYPE = 'lazy'
+const UNKNOWN_SCHEMA_TYPE = 'unknown'
+const ANY_SCHEMA_TYPE = 'any'
+const OPEN_VALUE_SCHEMA_TYPES: ReadonlySet<string> = new Set([UNKNOWN_SCHEMA_TYPE, ANY_SCHEMA_TYPE])
 
 const RELOAD_TIER_RANK: Readonly<Record<HotReloadLevel, number>> = {
   [HotReloadLevel.L0_HOT_READ]: 0,
   [HotReloadLevel.L1_SUBTREE_RELOAD]: 1,
   [HotReloadLevel.L2_PROCESS_RESTART]: 2,
+}
+
+function hasControlCharacter(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i)
+    if (code <= MAX_ASCII_CONTROL_CODE || code === ASCII_DEL_CODE) {
+      return true
+    }
+  }
+  return false
 }
 
 /** Zod v4 schema for a single permission level entry under `runtime.permissionLevels`. */
@@ -326,11 +334,11 @@ export const DefaultChannelRoutingSchema = z
   .object({
     mode: z
       .enum(['shared', 'mention-only', 'primary-bot', 'exclusive-auto'])
-      .default('shared')
+      .default(DEFAULT_CHANNEL_ROUTING_MODE)
       .meta({ title: '默认路由模式', reloadTier: HotReloadLevel.L0_HOT_READ }),
     fallback: z
       .enum(['claim', 'silent'])
-      .default('claim')
+      .default(DEFAULT_CHANNEL_ROUTING_FALLBACK)
       .meta({ title: '无主机器人时策略', reloadTier: HotReloadLevel.L0_HOT_READ }),
     allowMentionOverride: z
       .boolean()
@@ -1494,13 +1502,19 @@ export const AgentGlobalConfigSchema = z
         advanced: true,
         reloadTier: HotReloadLevel.L0_HOT_READ,
       }),
-    maxQueuedTurnsPerSession: z.number().int().min(1).max(256).default(16).meta({
-      title: '单会话最大排队轮数',
-      group: 'loop',
-      span: 'half',
-      advanced: true,
-      reloadTier: HotReloadLevel.L0_HOT_READ,
-    }),
+    maxQueuedTurnsPerSession: z
+      .number()
+      .int()
+      .min(MIN_AGENT_MAX_QUEUED_TURNS_PER_SESSION)
+      .max(MAX_AGENT_MAX_QUEUED_TURNS_PER_SESSION)
+      .default(DEFAULT_AGENT_MAX_QUEUED_TURNS_PER_SESSION)
+      .meta({
+        title: '单会话最大排队轮数',
+        group: 'loop',
+        span: 'half',
+        advanced: true,
+        reloadTier: HotReloadLevel.L0_HOT_READ,
+      }),
     shutdownGraceMs: z
       .number()
       .int()
@@ -1992,8 +2006,17 @@ const ElysiaRootConfigInputSchema = z
   })
   .strict()
 
-function hasAnyLegacyV1Block(raw: Readonly<Record<string, unknown>>): boolean {
+type ElysiaRootConfigInput = z.infer<typeof ElysiaRootConfigInputSchema>
+
+function hasAnyLegacyV1Block(raw: ElysiaRootConfigInput): boolean {
   return LEGACY_V1_ROOT_KEYS.some((key) => raw[key] !== undefined)
+}
+
+function resolveEffectiveSchemaVersion(
+  raw: ElysiaRootConfigInput,
+): typeof CONFIG_SCHEMA_VERSION_V1 | typeof CONFIG_SCHEMA_VERSION_CURRENT {
+  if (raw.schemaVersion !== undefined) return raw.schemaVersion
+  return hasAnyLegacyV1Block(raw) ? CONFIG_SCHEMA_VERSION_V1 : CONFIG_SCHEMA_VERSION_CURRENT
 }
 
 function validateSystemPluginEntries(
@@ -2015,7 +2038,7 @@ function validateSystemPluginEntries(
   }
 }
 
-function projectV2RootConfig(raw: z.infer<typeof ElysiaRootConfigInputSchema>): ElysiaRootConfig {
+function projectV2RootConfig(raw: ElysiaRootConfigInput): ElysiaRootConfig {
   const entries = raw.entries
   const systemConfigs = new Map<SystemPluginPackage, { entry: ConfigEntry; parsed: unknown }>()
   for (const entry of entries) {
@@ -2072,15 +2095,9 @@ function projectV2RootConfig(raw: z.infer<typeof ElysiaRootConfigInputSchema>): 
  * `schemaVersion: 1` documents (migratable cleanly via `elysia config migrate --apply`).
  */
 export const ElysiaRootConfigSchema = ElysiaRootConfigInputSchema.superRefine((raw, ctx) => {
-  const effectiveVersion =
-    raw.schemaVersion ??
-    (hasAnyLegacyV1Block(raw as unknown as Record<string, unknown>)
-      ? CONFIG_SCHEMA_VERSION_V1
-      : CONFIG_SCHEMA_VERSION_CURRENT)
-
-  if (effectiveVersion === CONFIG_SCHEMA_VERSION_CURRENT) {
+  if (resolveEffectiveSchemaVersion(raw) === CONFIG_SCHEMA_VERSION_CURRENT) {
     for (const legacyKey of LEGACY_V1_ROOT_KEYS) {
-      if ((raw as unknown as Record<string, unknown>)[legacyKey] !== undefined) {
+      if (raw[legacyKey] !== undefined) {
         ctx.addIssue({
           code: 'custom',
           path: [legacyKey],
@@ -2092,13 +2109,7 @@ export const ElysiaRootConfigSchema = ElysiaRootConfigInputSchema.superRefine((r
 
   validateSystemPluginEntries(raw.entries, ctx)
 }).transform((raw): ElysiaRootConfig => {
-  const effectiveVersion =
-    raw.schemaVersion ??
-    (hasAnyLegacyV1Block(raw as unknown as Record<string, unknown>)
-      ? CONFIG_SCHEMA_VERSION_V1
-      : CONFIG_SCHEMA_VERSION_CURRENT)
-
-  if (effectiveVersion === CONFIG_SCHEMA_VERSION_CURRENT) {
+  if (resolveEffectiveSchemaVersion(raw) === CONFIG_SCHEMA_VERSION_CURRENT) {
     return projectV2RootConfig(raw)
   }
 
@@ -2134,7 +2145,7 @@ interface IntrospectableZodNode {
 }
 
 interface PathMetaResolution {
-  readonly matched: boolean
+  readonly isMatched: boolean
   readonly meta: ConfigFieldMeta
 }
 
@@ -2212,6 +2223,25 @@ function parseTupleIndex(segment: string | number): number | undefined {
   return undefined
 }
 
+function collectCompositeBranches(
+  target: IntrospectableZodNode,
+): readonly IntrospectableZodNode[] | undefined {
+  if (target.def.type === UNION_SCHEMA_TYPE && target.def.options) {
+    return target.def.options
+  }
+  if (target.def.type === INTERSECTION_SCHEMA_TYPE) {
+    return [target.def.left, target.def.right].filter(
+      (side): side is IntrospectableZodNode => side !== undefined,
+    )
+  }
+  if (target.def.type === PIPE_SCHEMA_TYPE) {
+    return [target.def.in, target.def.out].filter(
+      (end): end is IntrospectableZodNode => end !== undefined,
+    )
+  }
+  return undefined
+}
+
 function resolveBranchCandidates(
   candidates: readonly IntrospectableZodNode[],
   segments: JsonPath,
@@ -2222,14 +2252,13 @@ function resolveBranchCandidates(
   let matchedMeta: ConfigFieldMeta | undefined
   for (const candidate of candidates) {
     const outcome = resolveNodeMetaAtPath(candidate, segments, index, inheritedMeta, activeNodes)
-    if (!outcome.matched) continue
+    if (!outcome.isMatched) continue
     matchedMeta =
       matchedMeta === undefined ? outcome.meta : mergeBranchFieldMeta(matchedMeta, outcome.meta)
   }
-  if (matchedMeta !== undefined) {
-    return { matched: true, meta: matchedMeta }
-  }
-  return { matched: false, meta: inheritedMeta }
+  return matchedMeta !== undefined
+    ? { isMatched: true, meta: matchedMeta }
+    : { isMatched: false, meta: inheritedMeta }
 }
 
 function resolveCompositeAtSegment(
@@ -2239,20 +2268,9 @@ function resolveCompositeAtSegment(
   meta: ConfigFieldMeta,
   activeNodes: Set<IntrospectableZodNode>,
 ): PathMetaResolution | undefined {
-  if (target.def.type === UNION_SCHEMA_TYPE && target.def.options) {
-    return resolveBranchCandidates(target.def.options, segments, index, meta, activeNodes)
-  }
-  if (target.def.type === INTERSECTION_SCHEMA_TYPE) {
-    const sides = [target.def.left, target.def.right].filter(
-      (side): side is IntrospectableZodNode => side !== undefined,
-    )
-    return resolveBranchCandidates(sides, segments, index, meta, activeNodes)
-  }
-  if (target.def.type === PIPE_SCHEMA_TYPE) {
-    const ends = [target.def.in, target.def.out].filter(
-      (end): end is IntrospectableZodNode => end !== undefined,
-    )
-    return resolveBranchCandidates(ends, segments, index, meta, activeNodes)
+  const branches = collectCompositeBranches(target)
+  if (branches !== undefined) {
+    return resolveBranchCandidates(branches, segments, index, meta, activeNodes)
   }
   if (target.def.type === LAZY_SCHEMA_TYPE && target.def.getter) {
     return resolveNodeMetaAtPath(target.def.getter(), segments, index, meta, activeNodes)
@@ -2291,23 +2309,22 @@ function resolveNodeMetaAtPath(
   const step = unwrapSchemaNode(node, accumulatedMeta)
   const target = step.node
   if (activeNodes.has(target)) {
-    return { matched: index >= segments.length, meta: step.meta }
+    return { isMatched: index >= segments.length, meta: step.meta }
   }
 
   activeNodes.add(target)
   try {
     const composite = resolveCompositeAtSegment(target, segments, index, step.meta, activeNodes)
     if (composite !== undefined) return composite
-    if (index >= segments.length) {
-      return { matched: true, meta: step.meta }
-    }
     const segment = segments[index]
-    if (segment === undefined) {
-      return { matched: true, meta: step.meta }
+    // Treat open wildcard schemas (z.unknown/z.any) as matching arbitrary nested paths so
+    // unannotated plugin config fields inherit their parent reloadTier instead of falling back to L2.
+    if (segment === undefined || OPEN_VALUE_SCHEMA_TYPES.has(target.def.type)) {
+      return { isMatched: true, meta: step.meta }
     }
     const child = resolveDirectChildNode(target, segment)
     if (!child) {
-      return { matched: false, meta: step.meta }
+      return { isMatched: false, meta: step.meta }
     }
     return resolveNodeMetaAtPath(
       child,
@@ -2396,24 +2413,15 @@ function visitContainerSecretPaths(
     visitSecretPaths(target.def.valueType, [...prefix, WILDCARD_PATH_SEGMENT], ctx)
     return
   }
-  if (target.def.type === UNION_SCHEMA_TYPE && target.def.options) {
-    for (const optionNode of target.def.options) {
-      visitSecretPaths(optionNode, prefix, ctx)
-    }
-    return
-  }
-  if (target.def.type === INTERSECTION_SCHEMA_TYPE) {
-    if (target.def.left) visitSecretPaths(target.def.left, prefix, ctx)
-    if (target.def.right) visitSecretPaths(target.def.right, prefix, ctx)
-    return
-  }
   if (target.def.type === TUPLE_SCHEMA_TYPE) {
     visitTupleSecretPaths(target, prefix, ctx)
     return
   }
-  if (target.def.type === PIPE_SCHEMA_TYPE) {
-    if (target.def.in) visitSecretPaths(target.def.in, prefix, ctx)
-    if (target.def.out) visitSecretPaths(target.def.out, prefix, ctx)
+  const compositeBranches = collectCompositeBranches(target)
+  if (compositeBranches !== undefined) {
+    for (const branchNode of compositeBranches) {
+      visitSecretPaths(branchNode, prefix, ctx)
+    }
     return
   }
   if (target.def.type === LAZY_SCHEMA_TYPE && target.def.getter) {

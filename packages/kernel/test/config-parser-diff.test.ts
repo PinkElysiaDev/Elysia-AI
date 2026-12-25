@@ -21,6 +21,7 @@ import {
   collectSchemaSecretPaths,
   ElysiaRootConfigSchema,
   isSecretConfigPath,
+  resolveConfigFieldMeta,
 } from '../src/config/schema.ts'
 import {
   CONFIG_ERROR_DOMAIN,
@@ -47,6 +48,9 @@ const UNKNOWN_KEY_LINE = 4
 const PORT_ERROR_LINE = 6
 const MISSING_COMMA_LINE = 4
 const GUEST_PERMISSION_RANK = 5
+const DEFAULT_LLM_LISTEN_PORT = 8080
+const UPDATED_LLM_LISTEN_PORT = 9090
+const TEST_LLM_ENDPOINT = 'https://llm.example/v1'
 
 const FULL_ANNOTATED_JSONC = `{
   // Top-level schema pointer
@@ -118,6 +122,34 @@ const FULL_ANNOTATED_JSONC = `{
 
 function createBaselineConfig(): ElysiaRootConfig {
   return parseConfigOrThrow(FULL_ANNOTATED_JSONC)
+}
+
+function createV2LlmConfig(options: {
+  readonly isPrimaryEnabled: boolean
+  readonly listenPort: number
+}): ElysiaRootConfig {
+  return parseConfigOrThrow(
+    JSON.stringify({
+      schemaVersion: 2,
+      entries: [
+        {
+          id: 'llm-gateway',
+          plugin: '@elysia-ai/plugin-llm',
+          enabled: true,
+          config: {
+            sources: [
+              {
+                id: 'primary',
+                enabled: options.isPrimaryEnabled,
+                endpoint: TEST_LLM_ENDPOINT,
+              },
+            ],
+            listenPort: options.listenPort,
+          },
+        },
+      ],
+    }),
+  )
 }
 
 describe('JSONC parser, CST locator, and Zod v4 diagnostics', () => {
@@ -544,5 +576,69 @@ describe('config diff, L0/L1/L2 reload tier classification, and patch redaction'
       ['runtime', 'permissionLevels', 1, 'label'],
     ])
     expect(collectKeyedArrayStructuralPaths(baseline, inPlaceLevelConfig)).toEqual([])
+  })
+
+  it('classifies nested plugin config diffs under z.unknown() as L1 while honoring explicit plugin L2 annotations', () => {
+    expect(
+      resolveConfigFieldMeta(['entries', '0', 'config', 'sources', '0', 'enabled']),
+    ).toMatchObject({ reloadTier: HotReloadLevel.L1_SUBTREE_RELOAD })
+    expect(resolveConfigFieldMeta(['entries', '0', 'filter', 'match', 'platform'])).toMatchObject({
+      reloadTier: HotReloadLevel.L1_SUBTREE_RELOAD,
+    })
+
+    const v2Baseline = createV2LlmConfig({
+      isPrimaryEnabled: true,
+      listenPort: DEFAULT_LLM_LISTEN_PORT,
+    })
+    const toggledSourceConfig = createV2LlmConfig({
+      isPrimaryEnabled: false,
+      listenPort: DEFAULT_LLM_LISTEN_PORT,
+    })
+
+    const diffWithoutSchema = computeConfigDiff(v2Baseline, toggledSourceConfig)
+    expect(diffWithoutSchema.changedPointers).toEqual(['/entries/0/config/sources/0/enabled'])
+    expect(diffWithoutSchema.level).toBe(HotReloadLevel.L1_SUBTREE_RELOAD)
+    expect(diffWithoutSchema.restartRequired).toBe(false)
+
+    const unannotatedLlmSchema = z
+      .object({
+        sources: z.array(
+          z
+            .object({
+              id: z.string(),
+              enabled: z.boolean(),
+              endpoint: z.string(),
+            })
+            .strict(),
+        ),
+        listenPort: z.number().int().meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART }),
+      })
+      .strict()
+      .superRefine(() => undefined)
+      .transform((value) => value)
+
+    const diffWithSchema = computeConfigDiff(v2Baseline, toggledSourceConfig, {
+      resolveEntrySchema: () => unannotatedLlmSchema,
+    })
+    expect(diffWithSchema.level).toBe(HotReloadLevel.L1_SUBTREE_RELOAD)
+    expect(diffWithSchema.restartRequired).toBe(false)
+    expect(
+      decideHotReloadLevel(
+        ['/entries/0/config/sources/0/enabled'],
+        toggledSourceConfig.entries,
+        () => unannotatedLlmSchema,
+      ),
+    ).toBe(HotReloadLevel.L1_SUBTREE_RELOAD)
+
+    const l2ChangedConfig = createV2LlmConfig({
+      isPrimaryEnabled: true,
+      listenPort: UPDATED_LLM_LISTEN_PORT,
+    })
+    const l2Diff = computeConfigDiff(v2Baseline, l2ChangedConfig, {
+      resolveEntrySchema: () => unannotatedLlmSchema,
+    })
+    expect(l2Diff.changedPointers).toEqual(['/entries/0/config/listenPort'])
+    expect(l2Diff.level).toBe(HotReloadLevel.L2_PROCESS_RESTART)
+    expect(l2Diff.restartRequired).toBe(true)
   })
 })
