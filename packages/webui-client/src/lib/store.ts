@@ -24,9 +24,10 @@ const LEGACY_DRAFT_SOURCE_ID = '__legacy__'
 const STORAGE_TRUE_VALUE = 'true'
 const MAX_VISIBLE_TOASTS = 4
 const DEFAULT_TOAST_TONE: StudioToastTone = 'info'
+const PENDING_APPROVAL_STATUS = 'pending'
 
-const DRAFT_CLEARING_EVENT_TYPES: ReadonlySet<string> = new Set([
-  'assistant.message',
+const ASSISTANT_MESSAGE_EVENT_TYPE = 'assistant.message'
+const TERMINAL_TURN_EVENT_TYPES: ReadonlySet<string> = new Set([
   'turn.end',
   'turn.completed',
   'turn.error',
@@ -49,6 +50,7 @@ export interface LiveAgentStreamEvent {
   readonly seq: number
   readonly sessionId: string
   readonly turnId?: string
+  readonly stepId?: string
   readonly type: string
   readonly text?: string
   readonly thinking?: string
@@ -56,6 +58,12 @@ export interface LiveAgentStreamEvent {
   readonly status?: string
   readonly timestamp: number
   readonly payload?: Readonly<Record<string, unknown>>
+}
+
+/** Optional controls governing how {@link StudioStoreState.applyWsBaseline} reconciles live state. */
+export interface ApplyWsBaselineOptions {
+  /** When `true`, replaces buffered logs from a prior server epoch instead of merging by `seq`. */
+  readonly isEpochChanged?: boolean
 }
 
 /** Single normalized ephemeral `agent.turnDelta` chunk ready for store accumulation. */
@@ -188,7 +196,7 @@ export interface StudioStoreState {
   }) => void
   readonly recordServerBuildHash: (serverHash: string, pinnedLocalHash?: string | null) => void
   readonly setSystemNotice: (notice: string | null) => void
-  readonly applyWsBaseline: (baseline: WsBaselinePayload) => void
+  readonly applyWsBaseline: (baseline: WsBaselinePayload, options?: ApplyWsBaselineOptions) => void
   readonly appendLiveLogs: (entries: readonly ControlPlaneLogEntry[]) => void
   readonly clearLiveLogs: () => void
   readonly upsertBotStatus: (bot: ControlPlaneBotSummary) => void
@@ -295,14 +303,41 @@ function mergeAgentEventBatch(
   for (const event of incoming) {
     const currentList = nextMap[event.sessionId] ?? []
     const existingIndex =
-      event.seq > 0 ? currentList.findIndex((item) => item.seq === event.seq) : -1
+      event.seq > 0 ? currentList.findIndex((existingEvent) => existingEvent.seq === event.seq) : -1
     const combined =
       existingIndex >= 0
-        ? currentList.map((item, idx) => (idx === existingIndex ? event : item))
+        ? currentList.map((existingEvent, index) =>
+            index === existingIndex ? event : existingEvent,
+          )
         : [...currentList, event]
     nextMap[event.sessionId] = clampTail(combined, MAX_AGENT_EVENTS_PER_SESSION)
   }
   return nextMap
+}
+
+function isMatchingDraftStep(draftStepId: string, eventStepId: string | undefined): boolean {
+  if (eventStepId === undefined || eventStepId.length === 0 || draftStepId.length === 0) {
+    return true
+  }
+  return draftStepId === eventStepId
+}
+
+function isDraftClearingEvent(event: LiveAgentStreamEvent): boolean {
+  return (
+    Boolean(event.turnId) &&
+    (TERMINAL_TURN_EVENT_TYPES.has(event.type) || event.type === ASSISTANT_MESSAGE_EVENT_TYPE)
+  )
+}
+
+function shouldPruneDraftForEvent(
+  draft: StreamingAgentDraft,
+  event: LiveAgentStreamEvent,
+): boolean {
+  if (draft.turnId !== event.turnId) return false
+  if (TERMINAL_TURN_EVENT_TYPES.has(event.type)) return true
+  return (
+    event.type === ASSISTANT_MESSAGE_EVENT_TYPE && isMatchingDraftStep(draft.stepId, event.stepId)
+  )
 }
 
 function pruneSettledStreamingDrafts(
@@ -311,11 +346,11 @@ function pruneSettledStreamingDrafts(
 ): Readonly<Record<string, readonly StreamingAgentDraft[]>> {
   let nextMap: Record<string, readonly StreamingAgentDraft[]> | null = null
   for (const event of incoming) {
-    if (!event.turnId || !DRAFT_CLEARING_EVENT_TYPES.has(event.type)) continue
+    if (!isDraftClearingEvent(event)) continue
     const source = nextMap ?? existing
     const drafts = source[event.sessionId]
     if (!drafts || drafts.length === 0) continue
-    const remaining = drafts.filter((draft) => draft.turnId !== event.turnId)
+    const remaining = drafts.filter((draft) => !shouldPruneDraftForEvent(draft, event))
     if (remaining.length === drafts.length) continue
     if (nextMap === null) nextMap = { ...existing }
     nextMap[event.sessionId] = remaining
@@ -331,12 +366,14 @@ function mergeStreamingTurnDeltaBatch(
   const nextMap: Record<string, readonly StreamingAgentDraft[]> = { ...existing }
   for (const delta of incoming) {
     const currentDrafts = [...(nextMap[delta.sessionId] ?? [])]
-    const existingIndex = currentDrafts.findIndex((item) => item.turnId === delta.turnId)
+    const existingIndex = currentDrafts.findIndex(
+      (draft) => draft.turnId === delta.turnId && draft.stepId === delta.stepId,
+    )
     const previous = existingIndex >= 0 ? currentDrafts[existingIndex] : undefined
     const updated: StreamingAgentDraft = {
       sessionId: delta.sessionId,
       turnId: delta.turnId,
-      stepId: delta.stepId || previous?.stepId || '',
+      stepId: delta.stepId,
       text: `${previous?.text ?? ''}${delta.textDelta ?? ''}`,
       thinking: `${previous?.thinking ?? ''}${delta.thinkingDelta ?? ''}`,
       toolName: delta.toolName ?? previous?.toolName,
@@ -404,25 +441,35 @@ function buildLiveStreamSlice(set: StoreSetter) {
     streamingDraftsBySession: {} as Readonly<Record<string, readonly StreamingAgentDraft[]>>,
     volatileLevels: {} as Readonly<Record<string, VolatileLevelSample>>,
     pluginInstallLogs: [] as readonly PluginInstallLogEntry[],
-    applyWsBaseline: (baseline: WsBaselinePayload) =>
+    applyWsBaseline: (baseline: WsBaselinePayload, options?: ApplyWsBaselineOptions) =>
       set((state) => ({
-        liveLogs: mergeLogRingBuffer(state.liveLogs, baseline.recentLogs),
-        pendingApprovals: baseline.pendingApprovals.filter((item) => item.status === 'pending'),
+        liveLogs: mergeLogRingBuffer(
+          options?.isEpochChanged ? [] : state.liveLogs,
+          baseline.recentLogs,
+        ),
+        pendingApprovals: baseline.pendingApprovals.filter(
+          (approval) => approval.status === PENDING_APPROVAL_STATUS,
+        ),
         liveBots: indexBotsByKey(baseline.bots),
+        liveAgentEventsBySession: {},
+        streamingDraftsBySession: {},
       })),
     appendLiveLogs: (entries: readonly ControlPlaneLogEntry[]) =>
       set((state) => ({ liveLogs: mergeLogRingBuffer(state.liveLogs, entries) })),
     clearLiveLogs: () => set({ liveLogs: [] }),
     upsertBotStatus: (bot: ControlPlaneBotSummary) =>
       set((state) => ({ liveBots: { ...state.liveBots, [buildBotKey(bot)]: bot } })),
-    upsertApprovalItem: (item: ControlPlaneApprovalItem) =>
+    upsertApprovalItem: (approval: ControlPlaneApprovalItem) =>
       set((state) => {
-        const filtered = state.pendingApprovals.filter((existing) => existing.id !== item.id)
-        return { pendingApprovals: item.status === 'pending' ? [item, ...filtered] : filtered }
+        const filtered = state.pendingApprovals.filter((existing) => existing.id !== approval.id)
+        return {
+          pendingApprovals:
+            approval.status === PENDING_APPROVAL_STATUS ? [approval, ...filtered] : filtered,
+        }
       }),
     resolveApprovalItem: (approvalId: string) =>
       set((state) => ({
-        pendingApprovals: state.pendingApprovals.filter((item) => item.id !== approvalId),
+        pendingApprovals: state.pendingApprovals.filter((approval) => approval.id !== approvalId),
       })),
     appendAgentStreamBatch: (events: readonly LiveAgentStreamEvent[]) =>
       set((state) => ({
@@ -584,7 +631,7 @@ function buildToastSlice(set: StoreSetter) {
       return toastId
     },
     dismissToast: (toastId: number) =>
-      set((state) => ({ toasts: state.toasts.filter((item) => item.id !== toastId) })),
+      set((state) => ({ toasts: state.toasts.filter((toast) => toast.id !== toastId) })),
   }
 }
 

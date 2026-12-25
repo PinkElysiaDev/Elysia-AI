@@ -8,8 +8,9 @@ import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { act, cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import type { JSX } from 'react'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { ControlPlaneRpcClient } from '../src/lib/rpc-client.ts'
-import { useStudioStore } from '../src/lib/store.ts'
+import { type ControlPlaneRpcClient, STUDIO_QUERY_KEYS } from '../src/lib/rpc-client.ts'
+import { createStudioStore, useStudioStore } from '../src/lib/store.ts'
+import { createControlPlaneWsClient, type WebSocketLike } from '../src/lib/ws-client.ts'
 import {
   formatConsoleTimestamp,
   formatInlineLogPayload,
@@ -27,6 +28,15 @@ const MOCK_SCROLL_HEIGHT_PX = 1200
 const INITIAL_SCROLL_TOP_PX = 0
 const HTTP_BAD_GATEWAY = 502
 const EXPECTED_REFRESH_FETCH_COUNT = 2
+const WS_OPEN_READY_STATE = 1
+const TEST_WS_URL = 'ws://127.0.0.1:5140/api/ws'
+const FIRST_SERVER_EPOCH = 'epoch-1'
+const SECOND_SERVER_EPOCH = 'epoch-2'
+const TEST_CLIENT_BUILD_HASH = 'hash-1'
+const OLD_EPOCH_LOG_SEQ = 1001
+const OLD_EPOCH_CURRENT_SEQ = 1002
+const NEW_EPOCH_LOG_SEQ = 1
+const NEW_EPOCH_CURRENT_SEQ = 2
 
 const TEST_OWNER_PRINCIPAL = {
   id: 'u-1',
@@ -81,6 +91,38 @@ interface LogsStubRpcOptions {
   readonly onFetch?: () => void
 }
 
+function createMockWsSocket(): {
+  readonly socket: WebSocketLike
+  readonly emitOpen: () => void
+  readonly emitServerFrame: (frame: unknown) => void
+} {
+  const socket: WebSocketLike = {
+    readyState: WS_OPEN_READY_STATE,
+    onopen: null,
+    onclose: null,
+    onerror: null,
+    onmessage: null,
+    send: vi.fn(),
+    close: vi.fn(),
+  }
+  return {
+    socket,
+    emitOpen: () => socket.onopen?.(new Event('open')),
+    emitServerFrame: (frame) =>
+      socket.onmessage?.({ data: JSON.stringify(frame) } as MessageEvent<string>),
+  }
+}
+
+function createMockBaselinePayload(recentLogs: readonly ControlPlaneLogEntry[]) {
+  return {
+    configRevision: 1,
+    fibers: [],
+    bots: [],
+    pendingApprovals: [],
+    recentLogs,
+  }
+}
+
 function createLogsStubRpc(
   items: readonly ControlPlaneLogEntry[],
   options: LogsStubRpcOptions = {},
@@ -120,6 +162,7 @@ afterEach(() => {
   vi.restoreAllMocks()
   useStudioStore.setState({
     liveLogs: [],
+    serverEpoch: null,
     toasts: [],
   })
 })
@@ -386,5 +429,97 @@ describe('LogsPage authentic console stream behavior', () => {
 
     fireEvent.click(jumpPill)
     await waitFor(() => expect(screen.queryByTestId('jump-to-latest-logs')).toBeNull())
+  })
+
+  it('W05: replaces old-process logs and resets clearedAtSeq when serverEpoch changes', async () => {
+    const queryClient = createTestQueryClient()
+    const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries')
+    const store = createStudioStore()
+    const mockWs = createMockWsSocket()
+    const wsClient = createControlPlaneWsClient({
+      url: TEST_WS_URL,
+      queryClient,
+      store,
+      socketFactory: () => mockWs.socket,
+    })
+
+    wsClient.connect()
+    mockWs.emitOpen()
+    mockWs.emitServerFrame({
+      type: 'baseline',
+      serverEpoch: FIRST_SERVER_EPOCH,
+      clientBuildHash: TEST_CLIENT_BUILD_HASH,
+      currentSeq: OLD_EPOCH_CURRENT_SEQ,
+      baseline: createMockBaselinePayload([
+        {
+          seq: OLD_EPOCH_LOG_SEQ,
+          timestamp: SAMPLE_TIMESTAMP_MS,
+          level: 'info',
+          scope: 'webui',
+          message: 'Old epoch log 1001',
+        },
+      ]),
+    })
+
+    expect(store.getState().liveLogs.map((entry) => entry.seq)).toEqual([OLD_EPOCH_LOG_SEQ])
+
+    mockWs.emitServerFrame({
+      type: 'baseline_required',
+      reason: 'epoch_changed',
+      serverEpoch: SECOND_SERVER_EPOCH,
+      clientBuildHash: TEST_CLIENT_BUILD_HASH,
+      currentSeq: NEW_EPOCH_CURRENT_SEQ,
+      baseline: createMockBaselinePayload([
+        {
+          seq: NEW_EPOCH_LOG_SEQ,
+          timestamp: SAMPLE_TIMESTAMP_MS + ONE_SECOND_MS,
+          level: 'info',
+          scope: 'webui',
+          message: 'New epoch log 1',
+        },
+      ]),
+    })
+
+    expect(store.getState().liveLogs.map((entry) => entry.seq)).toEqual([NEW_EPOCH_LOG_SEQ])
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: STUDIO_QUERY_KEYS.diagnosticsLogs })
+    wsClient.disconnect()
+
+    // UI clearedAtSeq reset on serverEpoch change.
+    useStudioStore.setState({
+      serverEpoch: FIRST_SERVER_EPOCH,
+      liveLogs: [
+        {
+          seq: OLD_EPOCH_LOG_SEQ,
+          timestamp: SAMPLE_TIMESTAMP_MS,
+          level: 'info',
+          scope: 'webui',
+          message: 'Before clear in epoch-1',
+        },
+      ],
+    })
+    const rpcClient = createLogsStubRpc([], { latestSeq: OLD_EPOCH_LOG_SEQ })
+    renderWithQueryClient(<LogsPage rpcClient={rpcClient} />)
+    await screen.findByTestId(`log-row-${String(OLD_EPOCH_LOG_SEQ)}`)
+
+    fireEvent.click(screen.getByText('清屏'))
+    expect(screen.getByText('0 条')).toBeTruthy()
+
+    act(() => {
+      useStudioStore.setState({
+        serverEpoch: SECOND_SERVER_EPOCH,
+        liveLogs: [
+          {
+            seq: NEW_EPOCH_LOG_SEQ,
+            timestamp: SAMPLE_TIMESTAMP_MS + TWO_SECONDS_MS,
+            level: 'info',
+            scope: 'webui',
+            message: 'Restarted server log seq 1',
+          },
+        ],
+      })
+    })
+
+    const restartedRow = await screen.findByTestId(`log-row-${String(NEW_EPOCH_LOG_SEQ)}`)
+    expect(restartedRow.textContent).toContain('Restarted server log seq 1')
   })
 })

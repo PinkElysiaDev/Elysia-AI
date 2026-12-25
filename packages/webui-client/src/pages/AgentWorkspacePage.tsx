@@ -7,7 +7,7 @@ import type {
 } from '@elysia-ai/webui/contracts'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { BookOpen, History, PanelLeftOpen, Plus, SlidersHorizontal, Wrench } from 'lucide-react'
-import { type JSX, useCallback, useEffect, useMemo, useState } from 'react'
+import { type JSX, useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AgentApprovalPanel,
   type ApprovalDecision,
@@ -17,8 +17,10 @@ import {
 import { AgentComposerDock } from '../components/agent/AgentComposerDock.tsx'
 import {
   AgentMessageTimeline,
+  collectCommittedAssistantSteps,
   collectSettledTurnIds,
   extractFirstUserMessageSnippet,
+  isDraftCommittedByAssistantMessage,
   truncateSessionSnippet,
 } from '../components/agent/AgentMessageTimeline.tsx'
 import {
@@ -71,6 +73,7 @@ const CHAT_COMPOSER_ASSET_HASH = 'builtin-v1'
 const CHAT_COMPOSER_SLOT_PRIORITY = 1
 
 const SESSIONS_FETCH_LIMIT = 30
+const THREAD_EVENTS_PAGE_LIMIT = 100
 const EMPTY_THREAD_QUERY_SESSION_ID = 'none'
 const DEFAULT_LLM_HUB_TAB = 'llm'
 const PENDING_APPROVAL_STATUS = 'pending' as const
@@ -97,6 +100,7 @@ const CANCEL_ERROR_FALLBACK = '停止生成失败，请稍后重试'
 const SET_DEFAULT_ERROR_FALLBACK = '设置全局默认模型失败'
 const ARCHIVE_SESSION_ERROR_FALLBACK = '归档会话失败'
 const FORK_SESSION_ERROR_FALLBACK = '分叉会话失败'
+const LOAD_EARLIER_ERROR_FALLBACK = '加载更早消息失败，请稍后重试'
 const SET_DEFAULT_SUCCESS_MESSAGE = '已更新全局默认对话模型'
 const ARCHIVE_SESSION_SUCCESS_MESSAGE = '会话已归档'
 const FORK_SESSION_SUCCESS_MESSAGE = '已创建分叉会话'
@@ -173,16 +177,119 @@ function countEnabledTools(
   return tools.filter((tool) => !disabledSet.has(tool.name)).length
 }
 
+function mergeThreadEventsBySeq(
+  earlierEvents: readonly ControlPlaneAgentEventItem[],
+  latestEvents: readonly ControlPlaneAgentEventItem[],
+): readonly ControlPlaneAgentEventItem[] {
+  if (earlierEvents.length === 0) return latestEvents
+  const bySeq = new Map<number, ControlPlaneAgentEventItem>()
+  for (const earlierEvent of earlierEvents) bySeq.set(earlierEvent.seq, earlierEvent)
+  for (const latestEvent of latestEvents) bySeq.set(latestEvent.seq, latestEvent)
+  return Array.from(bySeq.values()).sort((left, right) => left.seq - right.seq)
+}
+
+function parsePositiveBeforeSeq(cursor: string | null): number | null {
+  if (cursor === null || cursor.length === 0) return null
+  const parsed = Number(cursor)
+  return Number.isInteger(parsed) && parsed > 0 ? parsed : null
+}
+
 function findActiveStreamingTurnId(
   persistedEvents: readonly ControlPlaneAgentEventItem[],
   liveEvents: readonly LiveAgentStreamEvent[],
   streamingDrafts: readonly StreamingAgentDraft[],
 ): string | null {
   const settledTurns = collectSettledTurnIds(persistedEvents, liveEvents)
+  const committedSteps = collectCommittedAssistantSteps(persistedEvents, liveEvents)
   const activeDraft = streamingDrafts.find(
-    (draft) => !draft.isComplete && !settledTurns.has(draft.turnId),
+    (draft) =>
+      !draft.isComplete &&
+      !settledTurns.has(draft.turnId) &&
+      !isDraftCommittedByAssistantMessage(draft, committedSteps),
   )
   return activeDraft?.turnId ?? null
+}
+
+interface EarlierThreadPagesState {
+  readonly sessionId: string
+  readonly events: readonly ControlPlaneAgentEventItem[]
+  readonly prevCursor: string | null
+}
+
+function useEarlierThreadPagination(
+  rpcClient: ControlPlaneRpcClient,
+  activeSessionId: string | null,
+  latestEvents: readonly ControlPlaneAgentEventItem[],
+  latestPrevCursor: string | null,
+) {
+  const pushToast = useStudioToast()
+  const serverEpoch = useStudioStore((state) => state.serverEpoch)
+  const [earlierState, setEarlierState] = useState<EarlierThreadPagesState | null>(null)
+  const activeSessionIdRef = useRef(activeSessionId)
+  const previousEpochRef = useRef<string | null>(serverEpoch)
+
+  useEffect(() => {
+    activeSessionIdRef.current = activeSessionId
+  }, [activeSessionId])
+
+  useEffect(() => {
+    if (serverEpoch === null) return
+    if (previousEpochRef.current !== null && previousEpochRef.current !== serverEpoch) {
+      setEarlierState(null)
+    }
+    previousEpochRef.current = serverEpoch
+  }, [serverEpoch])
+
+  const activeEarlierState =
+    activeSessionId !== null && earlierState?.sessionId === activeSessionId ? earlierState : null
+  const effectivePrevCursor = activeEarlierState ? activeEarlierState.prevCursor : latestPrevCursor
+  const nextBeforeSeq = parsePositiveBeforeSeq(effectivePrevCursor)
+
+  const loadEarlierMutation = useMutation({
+    mutationFn: (input: { readonly sessionId: string; readonly beforeSeq: number }) =>
+      rpcClient.call('agent/getThread', {
+        sessionId: input.sessionId,
+        beforeSeq: input.beforeSeq,
+        limit: THREAD_EVENTS_PAGE_LIMIT,
+      }),
+    onSuccess: (page, variables) => {
+      if (activeSessionIdRef.current !== variables.sessionId) return
+      setEarlierState((previous) => {
+        const previousEvents = previous?.sessionId === variables.sessionId ? previous.events : []
+        return {
+          sessionId: variables.sessionId,
+          events: mergeThreadEventsBySeq(page.events, previousEvents),
+          prevCursor: page.prevCursor ?? null,
+        }
+      })
+    },
+    onError: (error: unknown) => {
+      pushToast({
+        tone: 'error',
+        message: extractErrorMessage(error) ?? LOAD_EARLIER_ERROR_FALLBACK,
+      })
+    },
+  })
+
+  const mergedPersistedEvents = useMemo(
+    () =>
+      activeEarlierState
+        ? mergeThreadEventsBySeq(activeEarlierState.events, latestEvents)
+        : latestEvents,
+    [activeEarlierState, latestEvents],
+  )
+
+  const handleLoadEarlier = useCallback(() => {
+    if (activeSessionId === null || nextBeforeSeq === null || loadEarlierMutation.isPending) return
+    loadEarlierMutation.mutate({ sessionId: activeSessionId, beforeSeq: nextBeforeSeq })
+  }, [activeSessionId, loadEarlierMutation, nextBeforeSeq])
+
+  return {
+    mergedPersistedEvents,
+    hasEarlierMessages: nextBeforeSeq !== null,
+    isLoadingEarlier: loadEarlierMutation.isPending,
+    handleLoadEarlier,
+  }
 }
 
 function useBuiltinComposerSlotRegistration(): void {
@@ -276,7 +383,11 @@ function useWorkspaceQueries(rpcClient: ControlPlaneRpcClient, activeSessionId: 
   const threadQuery = useQuery({
     queryKey: STUDIO_QUERY_KEYS.agentThread(activeSessionId ?? EMPTY_THREAD_QUERY_SESSION_ID),
     queryFn: ({ signal }) =>
-      rpcClient.call('agent/getThread', { sessionId: activeSessionId ?? '' }, signal),
+      rpcClient.call(
+        'agent/getThread',
+        { sessionId: activeSessionId ?? '', tail: true, limit: THREAD_EVENTS_PAGE_LIMIT },
+        signal,
+      ),
     enabled: activeSessionId !== null,
     retry: false,
   })
@@ -311,6 +422,7 @@ function useWorkspaceQueries(rpcClient: ControlPlaneRpcClient, activeSessionId: 
     isDbOffline: isServiceUnavailableError(sessionsQuery.error),
     queriedApprovals: approvalsQuery.data?.items ?? [],
     persistedEvents: threadQuery.data?.events ?? [],
+    threadPrevCursor: threadQuery.data?.prevCursor ?? null,
     models: readArrayOrEmpty(llmModelsQuery.data?.items),
     defaultModel: hasDefaultModel ? rawDefaultModel : '',
     isModelsLoaded: llmModelsQuery.isSuccess && hasDefaultModel,
@@ -595,6 +707,48 @@ function WorkspaceFloatingBar(props: {
   )
 }
 
+function buildComposerSlotPayload(params: {
+  readonly isReadOnly: boolean
+  readonly isSubmitting: boolean
+  readonly isStreaming: boolean
+  readonly isCancelling: boolean
+  readonly activeSessionId: string | null
+  readonly activeTuning: AgentSessionTuningState
+  readonly tuningSummary: string | null
+  readonly activeOverrideCount: number
+  readonly onSendMessage: (text: string) => void
+  readonly onStopStreaming: () => void
+  readonly onUpdateTuning: (
+    sessionId: string | null,
+    updater: (current: AgentSessionTuningState) => AgentSessionTuningState,
+  ) => void
+  readonly onOpenTuning: () => void
+}): ComposerSlotPayload {
+  return {
+    isReadOnly: params.isReadOnly,
+    isSubmitting: params.isSubmitting,
+    isStreaming: params.isStreaming,
+    isCancelling: params.isCancelling,
+    onSendMessage: params.onSendMessage,
+    onStopStreaming: params.onStopStreaming,
+    reasoningEffort: params.activeTuning.reasoningEffort,
+    onChangeReasoningEffort: (nextEffort) =>
+      params.onUpdateTuning(params.activeSessionId, (current) => ({
+        ...current,
+        reasoningEffort: nextEffort,
+      })),
+    inboxMode: params.activeTuning.inboxMode,
+    onChangeInboxMode: (nextMode) =>
+      params.onUpdateTuning(params.activeSessionId, (current) => ({
+        ...current,
+        inboxMode: nextMode,
+      })),
+    tuningSummary: params.tuningSummary,
+    activeOverrideCount: params.activeOverrideCount,
+    onOpenTuning: params.onOpenTuning,
+  }
+}
+
 /**
  * Full-screen Agent-first conversational workspace preserving real-time WS streaming,
  * cross-channel approval countdowns with editable args, session tuning drawer,
@@ -630,9 +784,15 @@ export function AgentWorkspacePage(props: AgentWorkspacePageProps): JSX.Element 
   useBuiltinComposerSlotRegistration()
 
   const workspaceQueries = useWorkspaceQueries(rpcClient, activeSessionId)
-  const { titlesBySessionId, recordSessionTitle } = useSessionTitles(
+  const earlierPagination = useEarlierThreadPagination(
+    rpcClient,
     activeSessionId,
     workspaceQueries.persistedEvents,
+    workspaceQueries.threadPrevCursor,
+  )
+  const { titlesBySessionId, recordSessionTitle } = useSessionTitles(
+    activeSessionId,
+    earlierPagination.mergedPersistedEvents,
   )
 
   const availableToolNames = useMemo(
@@ -697,8 +857,13 @@ export function AgentWorkspacePage(props: AgentWorkspacePageProps): JSX.Element 
   })
 
   const activeStreamingTurnId = useMemo(
-    () => findActiveStreamingTurnId(workspaceQueries.persistedEvents, liveEvents, streamingDrafts),
-    [liveEvents, streamingDrafts, workspaceQueries.persistedEvents],
+    () =>
+      findActiveStreamingTurnId(
+        earlierPagination.mergedPersistedEvents,
+        liveEvents,
+        streamingDrafts,
+      ),
+    [earlierPagination.mergedPersistedEvents, liveEvents, streamingDrafts],
   )
 
   const mergedApprovals = useMemo(
@@ -759,6 +924,20 @@ export function AgentWorkspacePage(props: AgentWorkspacePageProps): JSX.Element 
     activeSessionId !== null
       ? { scope: SlotScope.SESSION, sessionId: activeSessionId }
       : { scope: SlotScope.SESSION }
+  const composerPayload = buildComposerSlotPayload({
+    isReadOnly,
+    isSubmitting: sendMutation.isPending,
+    isStreaming: activeStreamingTurnId !== null,
+    isCancelling: cancelMutation.isPending,
+    activeSessionId,
+    activeTuning,
+    tuningSummary,
+    activeOverrideCount,
+    onSendMessage: handleSendMessage,
+    onStopStreaming: handleStopStreaming,
+    onUpdateTuning: updateTuning,
+    onOpenTuning: () => handleOpenTuning(TUNING_FOCUS_MODEL),
+  })
 
   return (
     <div data-testid={WORKSPACE_PAGE_TEST_ID} className="h-full flex overflow-hidden">
@@ -806,11 +985,14 @@ export function AgentWorkspacePage(props: AgentWorkspacePageProps): JSX.Element 
 
         <div className="flex-1 overflow-y-auto studio-scroll-stable px-4 sm:px-6 py-4">
           <AgentMessageTimeline
-            persistedEvents={workspaceQueries.persistedEvents}
+            persistedEvents={earlierPagination.mergedPersistedEvents}
             liveEvents={liveEvents}
             streamingDrafts={streamingDrafts}
             isReadOnly={isReadOnly}
             isSubmitting={sendMutation.isPending}
+            hasEarlierMessages={earlierPagination.hasEarlierMessages}
+            isLoadingEarlier={earlierPagination.isLoadingEarlier}
+            onLoadEarlier={earlierPagination.handleLoadEarlier}
             onSendPrompt={handleSendMessage}
             onRetryPrompt={handleSendMessage}
             onForkFromSeq={
@@ -825,26 +1007,7 @@ export function AgentWorkspacePage(props: AgentWorkspacePageProps): JSX.Element 
           targetSlot={CHAT_COMPOSER_SLOT}
           kind={SlotKind.CHAIN}
           context={composerContext}
-          payload={{
-            isReadOnly,
-            isSubmitting: sendMutation.isPending,
-            isStreaming: activeStreamingTurnId !== null,
-            isCancelling: cancelMutation.isPending,
-            onSendMessage: handleSendMessage,
-            onStopStreaming: handleStopStreaming,
-            reasoningEffort: activeTuning.reasoningEffort,
-            onChangeReasoningEffort: (nextEffort) =>
-              updateTuning(activeSessionId, (current) => ({
-                ...current,
-                reasoningEffort: nextEffort,
-              })),
-            inboxMode: activeTuning.inboxMode,
-            onChangeInboxMode: (nextMode) =>
-              updateTuning(activeSessionId, (current) => ({ ...current, inboxMode: nextMode })),
-            tuningSummary,
-            activeOverrideCount,
-            onOpenTuning: () => handleOpenTuning(TUNING_FOCUS_MODEL),
-          }}
+          payload={composerPayload}
         />
       </div>
 

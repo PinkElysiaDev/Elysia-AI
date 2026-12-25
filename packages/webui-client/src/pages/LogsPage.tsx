@@ -1,6 +1,6 @@
 import type { ControlPlaneLogEntry } from '@elysia-ai/webui/contracts'
 import { useQuery } from '@tanstack/react-query'
-import { type JSX, useMemo, useState } from 'react'
+import { type JSX, useEffect, useMemo, useRef, useState } from 'react'
 import { useStudioToast } from '../components/ui/index.ts'
 import { type ControlPlaneRpcClient, STUDIO_QUERY_KEYS } from '../lib/rpc-client.ts'
 import { useStudioStore } from '../lib/store.ts'
@@ -65,6 +65,7 @@ async function copyConsoleText(
  */
 export function LogsPage(props: LogsPageProps): JSX.Element {
   const liveLogs = useStudioStore((state) => state.liveLogs)
+  const serverEpoch = useStudioStore((state) => state.serverEpoch)
   const clearLiveLogs = useStudioStore((state) => state.clearLiveLogs)
   const showToast = useStudioToast()
 
@@ -74,6 +75,15 @@ export function LogsPage(props: LogsPageProps): JSX.Element {
   const [isWordWrap, setIsWordWrap] = useState(true)
   const [isAutoFollow, setIsAutoFollow] = useState(true)
   const [clearedAtSeq, setClearedAtSeq] = useState(EMPTY_LOG_SEQ)
+  const previousEpochRef = useRef<string | null>(serverEpoch)
+
+  useEffect(() => {
+    if (serverEpoch === null) return
+    if (previousEpochRef.current !== null && previousEpochRef.current !== serverEpoch) {
+      setClearedAtSeq(EMPTY_LOG_SEQ)
+    }
+    previousEpochRef.current = serverEpoch
+  }, [serverEpoch])
 
   const initialLogsQuery = useQuery({
     queryKey: STUDIO_QUERY_KEYS.diagnosticsLogs,

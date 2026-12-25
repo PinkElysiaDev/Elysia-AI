@@ -40,6 +40,13 @@ const DEFAULT_AGENT_STREAM_EVENT_TYPE = 'agent.event'
 const DEFAULT_APPROVAL_RISK_LEVEL = 'high'
 const DEFAULT_APPROVAL_STATUS = 'pending'
 const DEFAULT_SYSTEM_NOTICE_MESSAGE = '收到一条系统通知'
+const CONTENT_BLOCK_TYPE_TEXT = 'text'
+const CONTENT_BLOCK_TYPE_THINKING = 'thinking'
+const CONTENT_BLOCK_TYPE_TOOL_USE = 'tool_use'
+const CHUNK_TYPE_TEXT_DELTA = 'text_delta'
+const CHUNK_TYPE_THINKING_DELTA = 'thinking_delta'
+const CHUNK_TYPE_BLOCK_START = 'block_start'
+const CHUNK_TYPE_MESSAGE_STOP = 'message_stop'
 
 /** High-frequency volatile WS topic carrying ephemeral `agent/turn-delta` chunks. */
 export const AGENT_TURN_DELTA_TOPIC = 'agent.turnDelta' as const
@@ -92,12 +99,14 @@ const BASELINE_QUERY_KEYS: readonly (readonly unknown[])[] = [
   STUDIO_QUERY_KEYS.systemHealth,
   STUDIO_QUERY_KEYS.manifest,
   STUDIO_QUERY_KEYS.diagnosticsPlugins,
+  STUDIO_QUERY_KEYS.diagnosticsLogs,
   STUDIO_QUERY_KEYS.configMasked,
   STUDIO_QUERY_KEYS.configRevisions,
   STUDIO_QUERY_KEYS.permissionsLevels,
   STUDIO_QUERY_KEYS.secretsKeys,
   STUDIO_QUERY_KEYS.approvals,
   STUDIO_QUERY_KEYS.agentSessions,
+  STUDIO_QUERY_KEYS.agentThreadsAll,
 ]
 
 const SUBSCRIBED_WS_TOPICS: readonly WsTopic[] = [
@@ -231,12 +240,12 @@ function extractContentBlockTexts(content: unknown): {
 
   for (const block of content) {
     if (!isRecord(block) || typeof block.type !== 'string') continue
-    if (block.type === 'text' && typeof block.text === 'string') {
+    if (block.type === CONTENT_BLOCK_TYPE_TEXT && typeof block.text === 'string') {
       textParts.push(block.text)
-    } else if (block.type === 'thinking' && typeof block.thinking === 'string') {
+    } else if (block.type === CONTENT_BLOCK_TYPE_THINKING && typeof block.thinking === 'string') {
       thinkingParts.push(block.thinking)
     } else if (
-      block.type === 'tool_use' &&
+      block.type === CONTENT_BLOCK_TYPE_TOOL_USE &&
       typeof block.name === 'string' &&
       toolName === undefined
     ) {
@@ -273,6 +282,21 @@ function readFirstOptionalString(
   return null
 }
 
+function readOptionalNonEmptyString(
+  primary: Readonly<Record<string, unknown>>,
+  fallback: Readonly<Record<string, unknown>> | null,
+  key: string,
+): string | undefined {
+  const fromPrimary = primary[key]
+  if (typeof fromPrimary === 'string' && fromPrimary.length > 0) return fromPrimary
+  const fromFallback = fallback?.[key]
+  return typeof fromFallback === 'string' && fromFallback.length > 0 ? fromFallback : undefined
+}
+
+function drainQueue<T>(queue: T[]): readonly T[] {
+  return queue.splice(0, queue.length)
+}
+
 function resolveEventTimestamp(
   payload: Readonly<Record<string, unknown>>,
   fallbackTimestamp: number,
@@ -298,11 +322,13 @@ function toAgentStreamEvent(
   const thinking = readOptionalString(nestedPayload, payload, 'thinking') ?? extracted.thinking
   const toolName = readOptionalString(nestedPayload, payload, 'toolName') ?? extracted.toolName
   const status = readOptionalString(nestedPayload, payload, 'status')
+  const rawStepId = readOptionalNonEmptyString(payload, nestedPayload, 'stepId')
 
   return {
     seq: typeof payload.seq === 'number' ? payload.seq : fallbackSeq,
     sessionId: payload.sessionId,
     ...(typeof payload.turnId === 'string' ? { turnId: payload.turnId } : {}),
+    ...(rawStepId !== undefined ? { stepId: rawStepId } : {}),
     type: typeof payload.type === 'string' ? payload.type : DEFAULT_AGENT_STREAM_EVENT_TYPE,
     ...(text !== undefined ? { text } : {}),
     ...(thinking !== undefined ? { thinking } : {}),
@@ -330,20 +356,20 @@ function toAgentTurnDelta(payload: unknown, timestamp: number): AgentTurnDeltaIn
     timestamp,
   }
   const chunk = payload.chunk
-  if (chunk.type === 'text_delta' && typeof chunk.text === 'string') {
+  if (chunk.type === CHUNK_TYPE_TEXT_DELTA && typeof chunk.text === 'string') {
     return { ...baseDelta, textDelta: chunk.text }
   }
-  if (chunk.type === 'thinking_delta' && typeof chunk.thinking === 'string') {
+  if (chunk.type === CHUNK_TYPE_THINKING_DELTA && typeof chunk.thinking === 'string') {
     return { ...baseDelta, thinkingDelta: chunk.thinking }
   }
   if (
-    chunk.type === 'block_start' &&
-    chunk.blockType === 'tool_use' &&
+    chunk.type === CHUNK_TYPE_BLOCK_START &&
+    chunk.blockType === CONTENT_BLOCK_TYPE_TOOL_USE &&
     typeof chunk.toolName === 'string'
   ) {
     return { ...baseDelta, toolName: chunk.toolName }
   }
-  if (chunk.type === 'message_stop') {
+  if (chunk.type === CHUNK_TYPE_MESSAGE_STOP) {
     return { ...baseDelta, isComplete: true }
   }
   return null
@@ -447,19 +473,13 @@ class ControlPlaneWsClient implements ControlPlaneWsManager {
       this.#rafId = null
       const state = this.#store.getState()
       if (this.#pendingLogQueue.length > 0) {
-        const logBatch = this.#pendingLogQueue
-        this.#pendingLogQueue = []
-        state.appendLiveLogs(logBatch)
+        state.appendLiveLogs(drainQueue(this.#pendingLogQueue))
       }
       if (this.#pendingAgentQueue.length > 0) {
-        const agentBatch = this.#pendingAgentQueue
-        this.#pendingAgentQueue = []
-        state.appendAgentStreamBatch(agentBatch)
+        state.appendAgentStreamBatch(drainQueue(this.#pendingAgentQueue))
       }
       if (this.#pendingTurnDeltaQueue.length > 0) {
-        const deltaBatch = this.#pendingTurnDeltaQueue
-        this.#pendingTurnDeltaQueue = []
-        state.appendAgentTurnDeltaBatch(deltaBatch)
+        state.appendAgentTurnDeltaBatch(drainQueue(this.#pendingTurnDeltaQueue))
       }
     }
 
@@ -575,6 +595,37 @@ class ControlPlaneWsClient implements ControlPlaneWsManager {
     this.#store.getState().recordVolatileLevel(topic, { topic, rms, peak, updatedAt: timestamp })
   }
 
+  #handleBaselineFrame(
+    frame: Extract<WsServerFrame, { readonly type: 'baseline' | 'baseline_required' }>,
+  ): void {
+    const state = this.#store.getState()
+    const isServerEpochChanged =
+      state.serverEpoch !== null && state.serverEpoch !== frame.serverEpoch
+    const isBaselineRequired = frame.type === 'baseline_required'
+    if (isBaselineRequired) {
+      this.#pendingAgentQueue.length = 0
+      this.#pendingTurnDeltaQueue.length = 0
+    }
+    if (isServerEpochChanged) {
+      this.#pendingLogQueue.length = 0
+    }
+    state.recordServerBuildHash(frame.clientBuildHash, this.#localBuildHash)
+    state.applyWsBaseline(
+      frame.baseline,
+      isServerEpochChanged ? { isEpochChanged: true } : undefined,
+    )
+    state.setWsConnectionState({
+      wsStatus: 'connected',
+      lastSeq: frame.currentSeq,
+      serverEpoch: frame.serverEpoch,
+      reconnectAttempt: 0,
+      nextRetryMs: 0,
+    })
+    if (isBaselineRequired) {
+      invalidateStudioQueryKeys(this.#queryClient, BASELINE_QUERY_KEYS)
+    }
+  }
+
   #handleServerFrame(frame: WsServerFrame): void {
     const state = this.#store.getState()
     if (frame.type === 'heartbeat') {
@@ -586,18 +637,7 @@ class ControlPlaneWsClient implements ControlPlaneWsManager {
       return
     }
     if (frame.type === 'baseline' || frame.type === 'baseline_required') {
-      state.recordServerBuildHash(frame.clientBuildHash, this.#localBuildHash)
-      state.applyWsBaseline(frame.baseline)
-      state.setWsConnectionState({
-        wsStatus: 'connected',
-        lastSeq: frame.currentSeq,
-        serverEpoch: frame.serverEpoch,
-        reconnectAttempt: 0,
-        nextRetryMs: 0,
-      })
-      if (frame.type === 'baseline_required') {
-        invalidateStudioQueryKeys(this.#queryClient, BASELINE_QUERY_KEYS)
-      }
+      this.#handleBaselineFrame(frame)
       return
     }
     if (frame.type === 'replay_end') {

@@ -47,6 +47,7 @@ const AUTH_LOGOUT_PATH = '/api/auth/logout'
 const MANIFEST_PATH = '/api/manifest'
 const JSON_CONTENT_TYPE = 'application/json'
 const PLUGIN_DETAILS_QUERY_KEY = ['webui', 'plugins', 'detail'] as const
+const AGENT_THREADS_QUERY_KEY = ['webui', 'agent', 'thread'] as const
 
 /** Canonical TanStack Query keys shared across pages and WS incremental invalidation. */
 export const STUDIO_QUERY_KEYS = {
@@ -61,7 +62,8 @@ export const STUDIO_QUERY_KEYS = {
   approvals: ['webui', 'approvals', 'list'] as const,
   explorerTables: ['webui', 'explorer', 'tables'] as const,
   agentSessions: ['webui', 'agent', 'sessions'] as const,
-  agentThread: (sessionId: string) => ['webui', 'agent', 'thread', sessionId] as const,
+  agentThreadsAll: AGENT_THREADS_QUERY_KEY,
+  agentThread: (sessionId: string) => [...AGENT_THREADS_QUERY_KEY, sessionId] as const,
   agentMemories: ['webui', 'agent', 'memories'] as const,
   agentTools: ['webui', 'agent', 'tools'] as const,
   agentSkills: ['webui', 'agent', 'skills'] as const,

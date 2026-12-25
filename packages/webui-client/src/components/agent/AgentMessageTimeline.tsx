@@ -26,6 +26,7 @@ const LIVE_KEY_PREFIX = 'live-'
 const STREAMING_KEY_PREFIX = 'streaming-'
 const LIVE_EVENT_TEST_ID_PREFIX = 'agent-live-event-'
 const STREAMING_DRAFT_TEST_ID_PREFIX = 'agent-streaming-draft-'
+const LOAD_EARLIER_BTN_TEST_ID = 'agent-load-earlier-btn'
 
 const TEXT_PAYLOAD_KEYS = ['text', 'preview'] as const
 const THINKING_PAYLOAD_KEYS = ['thinking'] as const
@@ -52,6 +53,8 @@ const FORK_HERE_LABEL = '分叉会话'
 const FORK_HERE_ARIA_LABEL = '从此分叉会话'
 const RETRY_LABEL = '重试'
 const RETRY_TURN_ARIA_LABEL = '重试本轮提问'
+const LOAD_EARLIER_LABEL = '加载更早消息'
+const LOADING_EARLIER_LABEL = '正在加载…'
 
 const ASSISTANT_INDENT_CLASS = 'pl-9'
 const ACTION_BUTTON_CLASS =
@@ -64,14 +67,22 @@ const TURN_NOTICE_DANGER_CLASS =
   'border-[var(--studio-danger-border)] bg-[var(--studio-danger-soft)] text-[var(--studio-danger)]'
 const TURN_NOTICE_IDLE_CLASS =
   'border-[var(--studio-hairline)] bg-[var(--studio-surface-subtle)] text-[var(--studio-ink-muted)]'
+const LOAD_EARLIER_BUTTON_CLASS =
+  'inline-flex items-center gap-1.5 rounded-full border border-[var(--studio-hairline)] bg-[var(--studio-surface)] px-3.5 py-1 text-xs text-[var(--studio-ink-secondary)] hover:bg-[var(--studio-surface-hover)] hover:text-[var(--studio-ink-primary)] disabled:opacity-60 disabled:cursor-not-allowed transition-colors cursor-pointer'
 
 const SETTLED_TURN_EVENT_TYPES: ReadonlySet<string> = new Set([
-  ASSISTANT_MESSAGE_EVENT_TYPE,
   TURN_END_EVENT_TYPE,
   TURN_COMPLETED_EVENT_TYPE,
   TURN_ERROR_EVENT_TYPE,
   TURN_ABORTED_EVENT_TYPE,
 ])
+
+/** Step-level index of committed `assistant.message` events used to retire matching drafts. */
+export interface CommittedAssistantSteps {
+  readonly turnStepKeys: ReadonlySet<string>
+  readonly turnIdsWithAnyAssistant: ReadonlySet<string>
+  readonly latestTimestampWithoutStepByTurn: ReadonlyMap<string, number>
+}
 
 const SILENT_EVENT_TYPES: ReadonlySet<string> = new Set([
   'turn.started',
@@ -244,6 +255,90 @@ export function collectSettledTurnIds(
   return settledTurnIds
 }
 
+function buildTurnStepKey(turnId: string, stepId: string): string {
+  return `${turnId}:${stepId}`
+}
+
+function buildStreamingDraftKey(draft: StreamingAgentDraft): string {
+  return draft.stepId.length > 0 ? buildTurnStepKey(draft.turnId, draft.stepId) : draft.turnId
+}
+
+function recordCommittedAssistantEvent(
+  target: {
+    readonly turnStepKeys: Set<string>
+    readonly turnIdsWithAnyAssistant: Set<string>
+    readonly latestTimestampWithoutStepByTurn: Map<string, number>
+  },
+  turnId: string,
+  stepId: string | null | undefined,
+  timestamp: number,
+): void {
+  target.turnIdsWithAnyAssistant.add(turnId)
+  if (typeof stepId === 'string' && stepId.length > 0) {
+    target.turnStepKeys.add(buildTurnStepKey(turnId, stepId))
+    return
+  }
+  const previousTimestamp = target.latestTimestampWithoutStepByTurn.get(turnId)
+  if (previousTimestamp === undefined || timestamp > previousTimestamp) {
+    target.latestTimestampWithoutStepByTurn.set(turnId, timestamp)
+  }
+}
+
+/**
+ * Collect committed `assistant.message` turn/step pairs across persisted and live events so
+ * Step-1 prelude messages never suppress Step-2 streaming drafts.
+ *
+ * @param persistedEvents - Events loaded from `agent/getThread`.
+ * @param liveEvents - Events received over the WebSocket stream.
+ * @returns Indexed committed assistant step state.
+ */
+export function collectCommittedAssistantSteps(
+  persistedEvents: readonly ControlPlaneAgentEventItem[],
+  liveEvents: readonly LiveAgentStreamEvent[],
+): CommittedAssistantSteps {
+  const index = {
+    turnStepKeys: new Set<string>(),
+    turnIdsWithAnyAssistant: new Set<string>(),
+    latestTimestampWithoutStepByTurn: new Map<string, number>(),
+  }
+  for (const persistedEvent of persistedEvents) {
+    if (persistedEvent.type !== ASSISTANT_MESSAGE_EVENT_TYPE) continue
+    recordCommittedAssistantEvent(
+      index,
+      persistedEvent.turnId,
+      persistedEvent.stepId,
+      persistedEvent.createdAt,
+    )
+  }
+  for (const liveEvent of liveEvents) {
+    if (liveEvent.type !== ASSISTANT_MESSAGE_EVENT_TYPE || liveEvent.turnId === undefined) continue
+    recordCommittedAssistantEvent(index, liveEvent.turnId, liveEvent.stepId, liveEvent.timestamp)
+  }
+  return index
+}
+
+/**
+ * Determine whether a streaming draft has been superseded by a committed `assistant.message`.
+ *
+ * @param draft - Active or completed streaming draft.
+ * @param committedSteps - Index returned by {@link collectCommittedAssistantSteps}.
+ * @returns `true` when the draft's exact step (or legacy stepless turn) is already persisted.
+ */
+export function isDraftCommittedByAssistantMessage(
+  draft: StreamingAgentDraft,
+  committedSteps: CommittedAssistantSteps,
+): boolean {
+  if (draft.stepId.length === 0) {
+    return committedSteps.turnIdsWithAnyAssistant.has(draft.turnId)
+  }
+  if (committedSteps.turnStepKeys.has(buildTurnStepKey(draft.turnId, draft.stepId))) {
+    return true
+  }
+  // Legacy stepless mocks match by turnId unless a newer step draft arrived after that message.
+  const latestSteplessTimestamp = committedSteps.latestTimestampWithoutStepByTurn.get(draft.turnId)
+  return latestSteplessTimestamp !== undefined && draft.updatedAt <= latestSteplessTimestamp
+}
+
 function deduplicateTimelineStreams(
   persistedEvents: readonly ControlPlaneAgentEventItem[],
   liveEvents: readonly LiveAgentStreamEvent[],
@@ -254,11 +349,16 @@ function deduplicateTimelineStreams(
 } {
   const persistedSeqs = new Set(persistedEvents.map((persistedEvent) => persistedEvent.seq))
   const settledTurnIds = collectSettledTurnIds(persistedEvents, liveEvents)
+  const committedSteps = collectCommittedAssistantSteps(persistedEvents, liveEvents)
   return {
     dedupedLiveEvents: liveEvents.filter(
       (event) => event.seq <= 0 || !persistedSeqs.has(event.seq),
     ),
-    visibleDrafts: streamingDrafts.filter((draft) => !settledTurnIds.has(draft.turnId)),
+    visibleDrafts: streamingDrafts.filter(
+      (draft) =>
+        !settledTurnIds.has(draft.turnId) &&
+        !isDraftCommittedByAssistantMessage(draft, committedSteps),
+    ),
   }
 }
 
@@ -732,6 +832,25 @@ function renderExtractedEvent(params: {
   )
 }
 
+function LoadEarlierButton(props: {
+  readonly isLoadingEarlier?: boolean
+  readonly onLoadEarlier?: () => void
+}): JSX.Element {
+  return (
+    <div className="flex justify-center pb-1">
+      <button
+        type="button"
+        data-testid={LOAD_EARLIER_BTN_TEST_ID}
+        disabled={props.isLoadingEarlier}
+        onClick={props.onLoadEarlier}
+        className={LOAD_EARLIER_BUTTON_CLASS}
+      >
+        {props.isLoadingEarlier ? LOADING_EARLIER_LABEL : LOAD_EARLIER_LABEL}
+      </button>
+    </div>
+  )
+}
+
 function EmptyWelcomeState(props: {
   readonly isReadOnly: boolean
   readonly isSubmitting: boolean
@@ -768,6 +887,9 @@ export interface AgentMessageTimelineProps {
   readonly streamingDrafts: readonly StreamingAgentDraft[]
   readonly isReadOnly: boolean
   readonly isSubmitting: boolean
+  readonly hasEarlierMessages?: boolean
+  readonly isLoadingEarlier?: boolean
+  readonly onLoadEarlier?: () => void
   readonly onSendPrompt: (prompt: string) => void
   readonly onRetryPrompt?: (prompt: string) => void
   readonly onForkFromSeq?: (seq: number) => void
@@ -813,7 +935,7 @@ export function AgentMessageTimeline(props: AgentMessageTimelineProps): JSX.Elem
     props.persistedEvents,
   ])
 
-  if (renderedEntries.length === 0 && visibleDrafts.length === 0) {
+  if (renderedEntries.length === 0 && visibleDrafts.length === 0 && !props.hasEarlierMessages) {
     return (
       <EmptyWelcomeState
         isReadOnly={props.isReadOnly}
@@ -825,10 +947,16 @@ export function AgentMessageTimeline(props: AgentMessageTimelineProps): JSX.Elem
 
   return (
     <div className="max-w-3xl mx-auto space-y-5">
+      {props.hasEarlierMessages && (
+        <LoadEarlierButton
+          isLoadingEarlier={props.isLoadingEarlier}
+          onLoadEarlier={props.onLoadEarlier}
+        />
+      )}
       {renderedEntries}
       {visibleDrafts.map((draft) => (
         <AssistantMessageBlock
-          key={`${STREAMING_KEY_PREFIX}${draft.turnId}`}
+          key={`${STREAMING_KEY_PREFIX}${buildStreamingDraftKey(draft)}`}
           testId={`${STREAMING_DRAFT_TEST_ID_PREFIX}${draft.turnId}`}
           text={draft.text}
           thinking={draft.thinking}

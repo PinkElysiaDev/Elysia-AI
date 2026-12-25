@@ -9,12 +9,13 @@ import type {
   ControlPlaneLlmModelItem,
 } from '@elysia-ai/webui/contracts'
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import type { JSX } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { StudioToaster } from '../src/components/ui/index.ts'
-import type { ControlPlaneRpcClient } from '../src/lib/rpc-client.ts'
-import { useStudioStore } from '../src/lib/store.ts'
+import { type ControlPlaneRpcClient, STUDIO_QUERY_KEYS } from '../src/lib/rpc-client.ts'
+import { createStudioStore, useStudioStore } from '../src/lib/store.ts'
+import { createControlPlaneWsClient, type WebSocketLike } from '../src/lib/ws-client.ts'
 import { AgentWorkspacePage } from '../src/pages/AgentWorkspacePage.tsx'
 
 const STALE_DEFAULT_MODEL = 'openai/gpt-4.1'
@@ -26,6 +27,13 @@ const FORKED_SESSION_ID = 'sess-forked-2'
 const NEW_TURN_ID = 'turn-new'
 const FIXED_TIME_MS = 1_700_000_000_000
 const APPROVAL_EXPIRY_OFFSET_MS = 60_000
+const WS_OPEN_READY_STATE = 1
+const TEST_WS_URL = 'ws://127.0.0.1:5140/api/ws'
+const THREAD_PAGE_LIMIT = 100
+const TAIL_FIRST_SEQ = 101
+const TAIL_SECOND_SEQ = 102
+const FIRST_SERVER_EPOCH = 'epoch-1'
+const TEST_CLIENT_BUILD_HASH = 'hash-1'
 
 const SAMPLE_TOOLS = [
   { name: 'read_file', description: '读取文件', riskLevel: 'low' },
@@ -423,5 +431,292 @@ describe('AgentWorkspacePage model routing & tuning drawer', () => {
     const archiveButton = await screen.findByRole('button', { name: /归档会话/ })
     fireEvent.click(archiveButton)
     await waitFor(() => expect(calls.archiveSession).toEqual([{ sessionId: ACTIVE_SESSION_ID }]))
+  })
+})
+
+function createMockWsSocket(): {
+  readonly socket: WebSocketLike
+  readonly emitOpen: () => void
+  readonly emitServerFrame: (frame: unknown) => void
+} {
+  const socket: WebSocketLike = {
+    readyState: WS_OPEN_READY_STATE,
+    onopen: null,
+    onclose: null,
+    onerror: null,
+    onmessage: null,
+    send: vi.fn(),
+    close: vi.fn(),
+  }
+  return {
+    socket,
+    emitOpen: () => socket.onopen?.(new Event('open')),
+    emitServerFrame: (frame) =>
+      socket.onmessage?.({ data: JSON.stringify(frame) } as MessageEvent<string>),
+  }
+}
+
+function createPaginatedThreadRpcClient(
+  getThreadCalls: BuiltinRpcContractMap['agent/getThread']['input'][],
+  tailEvents: readonly ControlPlaneAgentEventItem[],
+  earlierEvents: readonly ControlPlaneAgentEventItem[],
+): ControlPlaneRpcClient {
+  return {
+    async call<K extends BuiltinRpcKey>(
+      rpcKey: K,
+      input: BuiltinRpcContractMap[K]['input'],
+    ): Promise<BuiltinRpcContractMap[K]['output']> {
+      if (rpcKey === 'agent/getThread') {
+        const threadInput = input as BuiltinRpcContractMap['agent/getThread']['input']
+        getThreadCalls.push(threadInput)
+        if (threadInput.beforeSeq === TAIL_FIRST_SEQ) {
+          return {
+            session: SAMPLE_SESSION,
+            events: earlierEvents,
+            nextCursor: null,
+            prevCursor: null,
+          } as BuiltinRpcContractMap[K]['output']
+        }
+        return {
+          session: SAMPLE_SESSION,
+          events: tailEvents,
+          nextCursor: null,
+          prevCursor: String(TAIL_FIRST_SEQ),
+        } as BuiltinRpcContractMap[K]['output']
+      }
+      const fallback = dispatchMockQueryRpc(rpcKey, {
+        defaultModel: MOYUU_HYDROGEN_MODEL,
+        sessions: [SAMPLE_SESSION],
+        events: [],
+        approvals: [],
+      })
+      if (fallback !== undefined) return fallback as BuiltinRpcContractMap[K]['output']
+      throw new Error(`Unexpected RPC call: ${rpcKey}`)
+    },
+  } as unknown as ControlPlaneRpcClient
+}
+
+describe('AgentWorkspacePage W02/W03/W04 regressions', () => {
+  it('W02: loads latest tail page first and prepends earlier pages without duplicates', async () => {
+    const getThreadCalls: BuiltinRpcContractMap['agent/getThread']['input'][] = []
+    const latestUserEvent: ControlPlaneAgentEventItem = {
+      seq: TAIL_FIRST_SEQ,
+      sessionId: ACTIVE_SESSION_ID,
+      turnId: 'turn-101',
+      stepId: null,
+      surface: 'webui',
+      type: 'user.message',
+      payload: { text: '最新提问' },
+      createdAt: FIXED_TIME_MS + 200,
+    }
+    const tailEvents: readonly ControlPlaneAgentEventItem[] = [
+      latestUserEvent,
+      {
+        seq: TAIL_SECOND_SEQ,
+        sessionId: ACTIVE_SESSION_ID,
+        turnId: 'turn-101',
+        stepId: 'step-1',
+        surface: 'webui',
+        type: 'assistant.message',
+        payload: { text: '最新回复' },
+        createdAt: FIXED_TIME_MS + 300,
+      },
+    ]
+    const earlierEvents: readonly ControlPlaneAgentEventItem[] = [
+      {
+        seq: 1,
+        sessionId: ACTIVE_SESSION_ID,
+        turnId: 'turn-1',
+        stepId: null,
+        surface: 'webui',
+        type: 'user.message',
+        payload: { text: '最早提问' },
+        createdAt: FIXED_TIME_MS,
+      },
+      // Overlap seq 101 to verify deduplication preserves ascending seq order.
+      latestUserEvent,
+    ]
+    const rpcClient = createPaginatedThreadRpcClient(getThreadCalls, tailEvents, earlierEvents)
+
+    renderWorkspace(
+      <AgentWorkspacePage rpcClient={rpcClient} initialSessionId={ACTIVE_SESSION_ID} />,
+    )
+
+    expect(await screen.findByText('最新回复')).toBeTruthy()
+    expect(getThreadCalls[0]).toEqual({
+      sessionId: ACTIVE_SESSION_ID,
+      tail: true,
+      limit: THREAD_PAGE_LIMIT,
+    })
+
+    const loadEarlierBtn = screen.getByTestId('agent-load-earlier-btn')
+    expect(loadEarlierBtn.textContent).toBe('加载更早消息')
+    fireEvent.click(loadEarlierBtn)
+
+    expect(await screen.findByText('最早提问')).toBeTruthy()
+    expect(getThreadCalls[1]).toEqual({
+      sessionId: ACTIVE_SESSION_ID,
+      beforeSeq: TAIL_FIRST_SEQ,
+      limit: THREAD_PAGE_LIMIT,
+    })
+    expect(screen.queryByTestId('agent-load-earlier-btn')).toBeNull()
+    expect(screen.getAllByText('最新提问')).toHaveLength(1)
+  })
+
+  it('W03: keeps Step-2 streaming draft and stop button visible after Step-1 prelude assistant.message', async () => {
+    const store = useStudioStore
+    store.getState().appendAgentTurnDeltaBatch([
+      {
+        sessionId: ACTIVE_SESSION_ID,
+        turnId: 'turn-multi',
+        stepId: 'step-1',
+        textDelta: '我先查一下...',
+        timestamp: FIXED_TIME_MS,
+      },
+    ])
+    store.getState().appendAgentStreamBatch([
+      {
+        seq: 20,
+        sessionId: ACTIVE_SESSION_ID,
+        turnId: 'turn-multi',
+        stepId: 'step-1',
+        type: 'assistant.message',
+        text: '我先查一下...',
+        timestamp: FIXED_TIME_MS + 10,
+      },
+    ])
+    expect(store.getState().streamingDraftsBySession[ACTIVE_SESSION_ID]).toEqual([])
+
+    store.getState().appendAgentTurnDeltaBatch([
+      {
+        sessionId: ACTIVE_SESSION_ID,
+        turnId: 'turn-multi',
+        stepId: 'step-2',
+        textDelta: '第二步正在生成回答',
+        timestamp: FIXED_TIME_MS + 50,
+      },
+    ])
+
+    const { rpcClient } = createHarness({
+      defaultModel: MOYUU_HYDROGEN_MODEL,
+      sessions: [SAMPLE_SESSION],
+      events: [
+        {
+          seq: 20,
+          sessionId: ACTIVE_SESSION_ID,
+          turnId: 'turn-multi',
+          stepId: 'step-1',
+          surface: 'webui',
+          type: 'assistant.message',
+          payload: { text: '我先查一下...' },
+          createdAt: FIXED_TIME_MS + 10,
+        },
+      ],
+    })
+
+    renderWorkspace(
+      <AgentWorkspacePage rpcClient={rpcClient} initialSessionId={ACTIVE_SESSION_ID} />,
+    )
+
+    expect(await screen.findByTestId('agent-streaming-draft-turn-multi')).toBeTruthy()
+    expect(screen.getByTestId('agent-streaming-draft-turn-multi').textContent).toContain(
+      '第二步正在生成回答',
+    )
+    expect(screen.getByRole('button', { name: '停止' })).toBeTruthy()
+
+    // Terminal turn event clears all step drafts for the turn.
+    act(() => {
+      store.getState().appendAgentStreamBatch([
+        {
+          seq: 21,
+          sessionId: ACTIVE_SESSION_ID,
+          turnId: 'turn-multi',
+          type: 'turn.completed',
+          timestamp: FIXED_TIME_MS + 100,
+        },
+      ])
+    })
+    expect(store.getState().streamingDraftsBySession[ACTIVE_SESSION_ID]).toEqual([])
+  })
+
+  it('W03: retires legacy stepless streaming draft when assistant.message omits stepId', () => {
+    const store = createStudioStore()
+    store.getState().appendAgentTurnDeltaBatch([
+      {
+        sessionId: ACTIVE_SESSION_ID,
+        turnId: 'turn-legacy',
+        stepId: 'step-1',
+        textDelta: '旧版单步流式输出',
+        timestamp: FIXED_TIME_MS,
+      },
+    ])
+    store.getState().appendAgentStreamBatch([
+      {
+        seq: 30,
+        sessionId: ACTIVE_SESSION_ID,
+        turnId: 'turn-legacy',
+        type: 'assistant.message',
+        text: '旧版单步流式输出',
+        timestamp: FIXED_TIME_MS + 10,
+      },
+    ])
+    expect(store.getState().streamingDraftsBySession[ACTIVE_SESSION_ID]).toEqual([])
+  })
+
+  it('W04: clears frozen streaming drafts and invalidates agent threads and logs on baseline_required', () => {
+    const store = createStudioStore()
+    const queryClient = new QueryClient()
+    const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries')
+    const mockWs = createMockWsSocket()
+    const wsClient = createControlPlaneWsClient({
+      url: TEST_WS_URL,
+      queryClient,
+      store,
+      socketFactory: () => mockWs.socket,
+    })
+
+    store.getState().appendAgentTurnDeltaBatch([
+      {
+        sessionId: ACTIVE_SESSION_ID,
+        turnId: 'turn-stale',
+        stepId: 'step-1',
+        textDelta: '断线前半截草稿',
+        timestamp: FIXED_TIME_MS,
+      },
+    ])
+    store.getState().appendAgentStreamBatch([
+      {
+        seq: 9,
+        sessionId: ACTIVE_SESSION_ID,
+        turnId: 'turn-stale',
+        type: 'user.message',
+        text: '旧消息',
+        timestamp: FIXED_TIME_MS,
+      },
+    ])
+
+    wsClient.connect()
+    mockWs.emitOpen()
+    mockWs.emitServerFrame({
+      type: 'baseline_required',
+      reason: 'gap_too_large',
+      serverEpoch: FIRST_SERVER_EPOCH,
+      clientBuildHash: TEST_CLIENT_BUILD_HASH,
+      currentSeq: 50,
+      baseline: {
+        configRevision: 1,
+        fibers: [],
+        bots: [],
+        pendingApprovals: [],
+        recentLogs: [],
+      },
+    })
+
+    expect(store.getState().streamingDraftsBySession).toEqual({})
+    expect(store.getState().liveAgentEventsBySession).toEqual({})
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: STUDIO_QUERY_KEYS.agentThreadsAll })
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: STUDIO_QUERY_KEYS.diagnosticsLogs })
+
+    wsClient.disconnect()
   })
 })
