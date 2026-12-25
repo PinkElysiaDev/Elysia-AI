@@ -431,6 +431,12 @@ class MockAgentService extends Service {
 
   readonly cancelledTurns: Array<{ readonly turnId: string; readonly reason?: string }> = []
   readonly cancelledSessions: Array<{ readonly sessionId: string; readonly reason?: string }> = []
+  readonly archivedSessions: string[] = []
+  readonly submittedTurns: Array<Readonly<Record<string, unknown>>> = []
+  readonly forkedSessions: Array<{
+    readonly sourceSessionId: string
+    readonly input: Readonly<Record<string, unknown>>
+  }> = []
   private readonly events: readonly ControlPlaneAgentEventItem[] = [
     {
       sessionId: 'ses_01',
@@ -567,11 +573,76 @@ class MockAgentService extends Service {
         modelId: 'openai/gpt-4o',
         status: 'active',
         lastSeq: 2,
+        tokenUsage: {
+          input: 120,
+          cacheRead: 30,
+          cacheWrite: 10,
+          output: 45,
+          reasoning: 15,
+        },
         createdAt: SAMPLE_NOW_MS,
         updatedAt: SAMPLE_NOW_MS,
       },
       events,
       nextCursor,
+    }
+  }
+
+  async createSession(input: Readonly<Record<string, unknown>>) {
+    return {
+      id: 'ses_new_01',
+      ...input,
+    }
+  }
+
+  async submitTurn(input: Readonly<Record<string, unknown>>) {
+    this.submittedTurns.push(input)
+    return {
+      sessionId: String(input.sessionId ?? 'ses_01'),
+      turnId: 'trn_submitted_01',
+      queued: input.inboxMode === 'steer',
+    }
+  }
+
+  async archiveSession(sessionId: string): Promise<void> {
+    this.archivedSessions.push(sessionId)
+  }
+
+  async getSession(sessionId: string) {
+    if (sessionId !== 'ses_01') return null
+    return {
+      id: 'ses_01',
+      conversationKey: 'onebot:ch-1',
+      platform: 'onebot',
+      botId: 'bot-1',
+      channelId: 'ch-1',
+      threadId: null,
+      ownerUserId: 'usr_1',
+      modelId: 'openai/gpt-4o',
+      status: 'active',
+      lastSeq: 2,
+      tokenUsage: { input: 120, cacheRead: 30, cacheWrite: 10, output: 45, reasoning: 15 },
+      createdAt: SAMPLE_NOW_MS,
+      updatedAt: SAMPLE_NOW_MS,
+    }
+  }
+
+  async forkSession(sourceSessionId: string, input: Readonly<Record<string, unknown>>) {
+    this.forkedSessions.push({ sourceSessionId, input })
+    return {
+      id: 'ses_fork_01',
+      conversationKey: String(input.conversationKey ?? 'onebot:ch-1:fork'),
+      platform: String(input.platform ?? 'onebot'),
+      botId: String(input.botId ?? 'bot-1'),
+      channelId: String(input.channelId ?? 'ch-1'),
+      threadId: input.threadId ?? null,
+      ownerUserId: input.ownerUserId ?? null,
+      modelId: String(input.modelId ?? 'openai/gpt-4o'),
+      status: 'idle',
+      lastSeq: 2,
+      tokenUsage: { input: 120, cacheRead: 30, cacheWrite: 10, output: 45, reasoning: 15 },
+      createdAt: SAMPLE_NOW_MS,
+      updatedAt: SAMPLE_NOW_MS,
     }
   }
 
@@ -639,6 +710,13 @@ class MockReadOnlyDbService extends Service {
           title: 'Ops Debugging',
           status: 'active',
           turn_count: 3,
+          token_usage_json: JSON.stringify({
+            input: 120,
+            cacheRead: 30,
+            cacheWrite: 10,
+            output: 45,
+            reasoning: 15,
+          }),
           created_at: SAMPLE_NOW_MS - 2_000,
           updated_at: SAMPLE_NOW_MS - 100,
         },
@@ -1427,23 +1505,119 @@ describe('WebUI control-plane RPCs (Phase 6 C33)', () => {
 
     // --- agent/* ---
     const sessionsRes = await harness.callRpc<{
-      readonly items: readonly { readonly id: string; readonly status: string }[]
+      readonly items: readonly {
+        readonly id: string
+        readonly status: string
+        readonly tokenUsage?: {
+          readonly uncachedInput: number
+          readonly cacheRead: number
+          readonly cacheWrite: number
+          readonly output: number
+          readonly reasoning: number
+        }
+      }[]
     }>('agent/listSessions', { status: 'active' }, harness.observerCookie)
     expect(sessionsRes.status).toBe(HTTP_OK)
     expect(sessionsRes.body.items.map((item) => item.id)).toEqual(['ses_01'])
+    expect(sessionsRes.body.items[0]?.tokenUsage).toEqual({
+      uncachedInput: 120,
+      cacheRead: 30,
+      cacheWrite: 10,
+      output: 45,
+      reasoning: 15,
+    })
 
     const threadRes = await harness.callRpc<{
-      readonly session: { readonly id: string }
+      readonly session: {
+        readonly id: string
+        readonly tokenUsage?: {
+          readonly uncachedInput: number
+          readonly cacheRead: number
+          readonly cacheWrite: number
+          readonly output: number
+          readonly reasoning: number
+        }
+      }
       readonly events: readonly ControlPlaneAgentEventItem[]
       readonly nextCursor: string | null
     }>('agent/getThread', { sessionId: 'ses_01', limit: 1 }, harness.observerCookie)
     expect(threadRes.status).toBe(HTTP_OK)
     expect(threadRes.body.session.id).toBe('ses_01')
+    expect(threadRes.body.session.tokenUsage).toEqual({
+      uncachedInput: 120,
+      cacheRead: 30,
+      cacheWrite: 10,
+      output: 45,
+      reasoning: 15,
+    })
     expect(threadRes.body.events).toHaveLength(1)
     expect(threadRes.body.nextCursor).toBe('1')
     const serializedEvent = JSON.stringify(threadRes.body.events[0]?.payload)
     expect(serializedEvent).not.toContain('plain-api-key-should-be-redacted')
     expect(serializedEvent).not.toContain(ADMIN_SECRET_VALUE)
+
+    const submitRes = await harness.callRpc<{
+      readonly sessionId: string
+      readonly turnId: string
+      readonly isQueued: boolean
+    }>('agent/submitMessage', {
+      sessionId: 'ses_01',
+      text: 'hello tuning',
+      modelId: 'moyuu/gemini-4-hydrogen_as',
+      systemPrompt: '  Be concise.  ',
+      temperature: 0.4,
+      maxOutputTokens: 2_048,
+      reasoningEffort: 'low',
+      maxSteps: 6,
+      disabledTools: ['shell.exec'],
+      isMemoryEnabled: false,
+      inboxMode: 'steer',
+    })
+    expect(submitRes.status).toBe(HTTP_OK)
+    expect(submitRes.body).toEqual({
+      sessionId: 'ses_01',
+      turnId: 'trn_submitted_01',
+      isQueued: true,
+    })
+    expect(agent.submittedTurns[0]).toMatchObject({
+      sessionId: 'ses_01',
+      modelId: 'moyuu/gemini-4-hydrogen_as',
+      systemSections: ['Be concise.'],
+      temperature: 0.4,
+      maxOutputTokens: 2_048,
+      reasoningEffort: 'low',
+      maxSteps: 6,
+      disabledTools: ['shell.exec'],
+      isMemoryEnabled: false,
+      inboxMode: 'steer',
+    })
+
+    const forkRes = await harness.callRpc<{
+      readonly session: {
+        readonly id: string
+        readonly modelId: string
+      }
+    }>('agent/forkSession', {
+      sessionId: 'ses_01',
+      upToSeq: 2,
+      modelId: 'moyuu/gemini-4-hydrogen_as',
+    })
+    expect(forkRes.status).toBe(HTTP_OK)
+    expect(forkRes.body.session.id).toBe('ses_fork_01')
+    expect(forkRes.body.session.modelId).toBe('moyuu/gemini-4-hydrogen_as')
+    expect(agent.forkedSessions[0]?.sourceSessionId).toBe('ses_01')
+    expect(agent.forkedSessions[0]?.input).toMatchObject({
+      upToSeq: 2,
+      modelId: 'moyuu/gemini-4-hydrogen_as',
+    })
+
+    const archiveRes = await harness.callRpc<{
+      readonly sessionId: string
+      readonly isArchived: boolean
+    }>('agent/archiveSession', { sessionId: 'ses_01' })
+    expect(archiveRes.status).toBe(HTTP_OK)
+    expect(archiveRes.body).toEqual({ sessionId: 'ses_01', isArchived: true })
+    expect(agent.archivedSessions).toEqual(['ses_01'])
 
     const cancelRes = await harness.callRpc<{ readonly isCancelled: boolean }>('agent/cancelTurn', {
       turnId: 'trn_active_01',

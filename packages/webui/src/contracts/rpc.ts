@@ -25,6 +25,7 @@ import type {
   ControlPlaneFiberStatus,
   ControlPlaneFilterValidationIssue,
   ControlPlaneHealthSnapshot,
+  ControlPlaneInboxMode,
   ControlPlaneInstalledPluginSummary,
   ControlPlaneJsoncPatchOp,
   ControlPlaneLlmModelItem,
@@ -46,6 +47,7 @@ import type {
   ControlPlanePolicyEffect,
   ControlPlanePolicySubjectType,
   ControlPlaneProjectedConfigSchema,
+  ControlPlaneReasoningEffort,
   ControlPlaneRoutingDiagnostic,
   ControlPlaneRoutingReasonCode,
   ControlPlaneRuleScopeType,
@@ -706,6 +708,29 @@ export interface AgentCancelSessionOutput {
   readonly isCancelled: boolean
 }
 
+/** Input payload for `agent/archiveSession`. */
+export interface AgentArchiveSessionInput {
+  readonly sessionId: string
+}
+
+/** Output payload for `agent/archiveSession`. */
+export interface AgentArchiveSessionOutput {
+  readonly sessionId: string
+  readonly isArchived: boolean
+}
+
+/** Input payload for `agent/forkSession`. */
+export interface AgentForkSessionInput {
+  readonly sessionId: string
+  readonly upToSeq?: number
+  readonly modelId?: string
+}
+
+/** Output payload for `agent/forkSession`. */
+export interface AgentForkSessionOutput {
+  readonly session: ControlPlaneAgentSessionSummary
+}
+
 /** Input payload for `agent/listMemories`. */
 export interface AgentListMemoriesInput {
   readonly namespaceType?: ControlPlaneMemoryNamespaceType
@@ -763,6 +788,14 @@ export interface AgentSubmitMessageInput {
   readonly sessionId?: string
   readonly text: string
   readonly modelId?: string
+  readonly systemPrompt?: string
+  readonly temperature?: number
+  readonly maxOutputTokens?: number
+  readonly reasoningEffort?: ControlPlaneReasoningEffort
+  readonly maxSteps?: number
+  readonly disabledTools?: readonly string[]
+  readonly isMemoryEnabled?: boolean
+  readonly inboxMode?: ControlPlaneInboxMode
 }
 
 /** Output payload for `agent.submitMessage`. */
@@ -1329,6 +1362,14 @@ export interface BuiltinRpcContractMap {
   readonly 'agent/cancelSession': {
     readonly input: AgentCancelSessionInput
     readonly output: AgentCancelSessionOutput
+  }
+  readonly 'agent/archiveSession': {
+    readonly input: AgentArchiveSessionInput
+    readonly output: AgentArchiveSessionOutput
+  }
+  readonly 'agent/forkSession': {
+    readonly input: AgentForkSessionInput
+    readonly output: AgentForkSessionOutput
   }
   readonly 'agent/listMemories': {
     readonly input: AgentListMemoriesInput

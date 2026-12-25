@@ -422,6 +422,21 @@ export interface ControlPlaneExplorerTableSummary {
   readonly rowCount: number
 }
 
+/** Mutually exclusive token usage totals attached to an Agent session summary. */
+export interface ControlPlaneTokenUsage {
+  readonly uncachedInput: number
+  readonly cacheRead: number
+  readonly cacheWrite: number
+  readonly output: number
+  readonly reasoning: number
+}
+
+/** Supported per-turn reasoning effort levels forwarded to `agent/submitMessage`. */
+export type ControlPlaneReasoningEffort = 'off' | 'low' | 'medium' | 'high'
+
+/** Supported Durable Inbox delivery modes forwarded to `agent/submitMessage`. */
+export type ControlPlaneInboxMode = 'followup' | 'steer'
+
 /** Read-only Agent session summary row returned by `agent/listSessions` and `agent/getThread`. */
 export interface ControlPlaneAgentSessionSummary {
   readonly id: string
@@ -434,6 +449,7 @@ export interface ControlPlaneAgentSessionSummary {
   readonly modelId: string
   readonly status: string
   readonly lastSeq: number
+  readonly tokenUsage?: ControlPlaneTokenUsage
   readonly createdAt: number
   readonly updatedAt: number
 }

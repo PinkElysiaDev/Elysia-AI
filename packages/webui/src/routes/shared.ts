@@ -10,6 +10,7 @@ import {
   type Disposable,
   FiberStatus,
   HotReloadLevel,
+  isPlainRecord,
   LogLevel,
   type LogRingBuffer,
   type SecretRedactor,
@@ -20,6 +21,7 @@ import { RpcAccessLevel, type RpcManifest, type RpcMethodSpec } from '../contrac
 import {
   type ControlPlaneAgentSessionSummary,
   type ControlPlaneHealthSnapshot,
+  type ControlPlaneTokenUsage,
   type FilterAst,
   type FilterExplainNode,
   type WebuiExplorerTableRegistration,
@@ -36,6 +38,8 @@ const MAX_FILTER_PATTERN_LENGTH = 256
 const SCOPE_WILDCARD_ID = '*'
 const SCOPE_COLON = ':'
 const WHITESPACE_PATTERN = /\s/
+const DEFAULT_SESSION_STATUS = 'idle'
+const DEFAULT_DB_UNAVAILABLE_CONTEXT = 'Database explorer unavailable'
 
 /**
  * Validate a `(scopeType, scopeId)` pair for dynamic `channel_rules` and `permission_policies`.
@@ -500,6 +504,17 @@ export const ApprovalItemOutputSchema = z
   })
   .strict()
 
+/** Shared Zod v4 output schema for mutually exclusive Agent session token usage totals. */
+export const TokenUsageOutputSchema = z
+  .object({
+    uncachedInput: z.number().int().min(0),
+    cacheRead: z.number().int().min(0),
+    cacheWrite: z.number().int().min(0),
+    output: z.number().int().min(0),
+    reasoning: z.number().int().min(0),
+  })
+  .strict()
+
 /** Shared Zod v4 output schema for a read-only Agent session summary row. */
 export const AgentSessionSummaryOutputSchema = z
   .object({
@@ -513,6 +528,7 @@ export const AgentSessionSummaryOutputSchema = z
     modelId: z.string(),
     status: z.string(),
     lastSeq: z.number().int().min(0),
+    tokenUsage: TokenUsageOutputSchema.optional(),
     createdAt: z.number(),
     updatedAt: z.number(),
   })
@@ -551,6 +567,80 @@ export function parseOffsetCursor(cursor: string | undefined): number {
   return Number.isInteger(parsed) && parsed >= 0 ? parsed : 0
 }
 
+function readNonNegativeTokenInt(value: unknown): number {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0 ? Math.trunc(value) : 0
+}
+
+function readNullableString(primary: unknown, fallback?: unknown): string | null {
+  if (typeof primary === 'string') return primary
+  return typeof fallback === 'string' ? fallback : null
+}
+
+function readFiniteNumberOrZero(primary: unknown, fallback?: unknown): number {
+  if (typeof primary === 'number' && Number.isFinite(primary)) return primary
+  return typeof fallback === 'number' && Number.isFinite(fallback) ? fallback : 0
+}
+
+/**
+ * Parse a persisted `token_usage_json` string or in-memory `SessionTokenUsageTotals` /
+ * `TokenUsageBuckets` object into a normalized {@link ControlPlaneTokenUsage} summary.
+ *
+ * Accepts either `uncachedInput` or `input` as the uncached input token field.
+ *
+ * @param raw - Raw JSON string or object from `agent_sessions` or `AgentSessionRecord`.
+ * @returns Normalized token usage object, or `undefined` when absent or invalid.
+ */
+export function parseSessionTokenUsage(raw: unknown): ControlPlaneTokenUsage | undefined {
+  let candidate: unknown = raw
+  if (typeof candidate === 'string') {
+    const trimmed = candidate.trim()
+    if (trimmed.length === 0) return undefined
+    try {
+      candidate = JSON.parse(trimmed)
+    } catch {
+      return undefined
+    }
+  }
+  if (!isPlainRecord(candidate)) {
+    return undefined
+  }
+  return {
+    uncachedInput: readNonNegativeTokenInt(candidate.uncachedInput ?? candidate.input),
+    cacheRead: readNonNegativeTokenInt(candidate.cacheRead),
+    cacheWrite: readNonNegativeTokenInt(candidate.cacheWrite),
+    output: readNonNegativeTokenInt(candidate.output),
+    reasoning: readNonNegativeTokenInt(candidate.reasoning),
+  }
+}
+
+/**
+ * Map either an in-memory camelCase `AgentSessionRecord` or a snake_case `agent_sessions`
+ * database row into a normalized {@link ControlPlaneAgentSessionSummary}.
+ *
+ * @param record - Session record from `ctx.agent` or Kysely `selectFrom('agent_sessions')`.
+ * @returns Normalized read-only session summary.
+ */
+export function mapAgentSessionSummary(
+  record: Readonly<Record<string, unknown>>,
+): ControlPlaneAgentSessionSummary {
+  const tokenUsage = parseSessionTokenUsage(record.tokenUsage ?? record.token_usage_json)
+  return {
+    id: String(record.id ?? ''),
+    conversationKey: String(record.conversationKey ?? record.conversation_key ?? ''),
+    platform: String(record.platform ?? ''),
+    botId: String(record.botId ?? record.bot_id ?? ''),
+    channelId: String(record.channelId ?? record.channel_id ?? ''),
+    threadId: readNullableString(record.threadId, record.thread_id),
+    ownerUserId: readNullableString(record.ownerUserId, record.owner_user_id),
+    modelId: String(record.modelId ?? record.model_id ?? ''),
+    status: String(record.status ?? DEFAULT_SESSION_STATUS),
+    lastSeq: readFiniteNumberOrZero(record.lastSeq, record.last_seq),
+    ...(tokenUsage !== undefined ? { tokenUsage } : {}),
+    createdAt: readFiniteNumberOrZero(record.createdAt, record.created_at),
+    updatedAt: readFiniteNumberOrZero(record.updatedAt, record.updated_at),
+  }
+}
+
 /**
  * Map a raw `agent_sessions` database row into a {@link ControlPlaneAgentSessionSummary}.
  *
@@ -560,20 +650,7 @@ export function parseOffsetCursor(cursor: string | undefined): number {
 export function mapAgentSessionDbRow(
   row: Readonly<Record<string, unknown>>,
 ): ControlPlaneAgentSessionSummary {
-  return {
-    id: String(row.id ?? ''),
-    conversationKey: String(row.conversation_key ?? ''),
-    platform: String(row.platform ?? ''),
-    botId: String(row.bot_id ?? ''),
-    channelId: String(row.channel_id ?? ''),
-    threadId: typeof row.thread_id === 'string' ? row.thread_id : null,
-    ownerUserId: typeof row.owner_user_id === 'string' ? row.owner_user_id : null,
-    modelId: String(row.model_id ?? ''),
-    status: String(row.status ?? 'idle'),
-    lastSeq: typeof row.last_seq === 'number' ? row.last_seq : 0,
-    createdAt: typeof row.created_at === 'number' ? row.created_at : 0,
-    updatedAt: typeof row.updated_at === 'number' ? row.updated_at : 0,
-  }
+  return mapAgentSessionSummary(row)
 }
 
 /**
@@ -586,7 +663,7 @@ export function mapAgentSessionDbRow(
  */
 export async function runWithDbUnavailableTranslation<TResult>(
   task: () => Promise<TResult>,
-  errorContext: string = 'Database explorer unavailable',
+  errorContext: string = DEFAULT_DB_UNAVAILABLE_CONTEXT,
 ): Promise<TResult> {
   try {
     return await task()

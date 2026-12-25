@@ -18,11 +18,12 @@ import { RpcAccessLevel } from '../contracts/rpc.ts'
 import {
   type ControlPlaneAgentEventItem,
   type ControlPlaneAgentMemoryItem,
-  type ControlPlaneAgentSessionSummary,
   type ControlPlaneApprovalItem,
+  type ControlPlaneInboxMode,
   type ControlPlaneMemoryCategory,
   type ControlPlaneMemoryNamespaceType,
   type ControlPlaneMemoryVisibility,
+  type ControlPlaneReasoningEffort,
   FilterScene,
   WebuiErrorCode,
 } from '../contracts/types.ts'
@@ -39,6 +40,7 @@ import {
   type BuiltinRpcRegistrationDeps,
   MIN_NON_EMPTY_LENGTH,
   mapAgentSessionDbRow,
+  mapAgentSessionSummary,
   parseOffsetCursor,
   runWithDbUnavailableTranslation,
 } from './shared.ts'
@@ -53,10 +55,20 @@ const DEFAULT_MEMORIES_LIMIT = 100
 const MAX_MEMORIES_LIMIT = 500
 const MIN_MEMORY_CONFIDENCE = 0
 const MAX_MEMORY_CONFIDENCE = 1
+const MAX_SYSTEM_PROMPT_CHARS = 32_000
+const MIN_TEMPERATURE = 0
+const MAX_TEMPERATURE = 2
+const MAX_OUTPUT_TOKENS_LIMIT = 262_144
+const MAX_STEPS_LIMIT = 64
+const MAX_DISABLED_TOOLS_COUNT = 256
+const ARCHIVED_SESSION_STATUS = 'archived'
 const WEBUI_PLATFORM_ID = 'webui'
+const WEBUI_ACTOR_PREFIX = 'webui:'
 const WEBUI_BOT_ID = 'control-plane'
 const WEBUI_CHANNEL_ID = 'console'
 const WEBUI_OWNER_ADMIN_LEVEL = 100
+const TEXT_CONTENT_BLOCK_TYPE = 'text' as const
+const DEFAULT_APPROVAL_RISK_LEVEL = 'high'
 const PENDING_APPROVAL_STATUS = 'pending'
 const APPROVED_APPROVAL_STATUS = 'approved'
 const REJECTED_APPROVAL_STATUS = 'rejected'
@@ -91,11 +103,25 @@ const ApprovalsResolveOutputSchema = z
   })
   .strict()
 
+const ReasoningEffortSchema = z.enum(['off', 'low', 'medium', 'high'])
+const InboxModeSchema = z.enum(['followup', 'steer'])
+
 const AgentSubmitMessageInputSchema = z
   .object({
     sessionId: z.string().min(MIN_NON_EMPTY_LENGTH).optional(),
     text: z.string().min(MIN_NON_EMPTY_LENGTH),
     modelId: z.string().min(MIN_NON_EMPTY_LENGTH).optional(),
+    systemPrompt: z.string().max(MAX_SYSTEM_PROMPT_CHARS).optional(),
+    temperature: z.number().min(MIN_TEMPERATURE).max(MAX_TEMPERATURE).optional(),
+    maxOutputTokens: z.number().int().min(1).max(MAX_OUTPUT_TOKENS_LIMIT).optional(),
+    reasoningEffort: ReasoningEffortSchema.optional(),
+    maxSteps: z.number().int().min(1).max(MAX_STEPS_LIMIT).optional(),
+    disabledTools: z
+      .array(z.string().min(MIN_NON_EMPTY_LENGTH))
+      .max(MAX_DISABLED_TOOLS_COUNT)
+      .optional(),
+    isMemoryEnabled: z.boolean().optional(),
+    inboxMode: InboxModeSchema.optional(),
   })
   .strict()
 
@@ -192,6 +218,33 @@ const AgentCancelSessionOutputSchema = z
   })
   .strict()
 
+const AgentArchiveSessionInputSchema = z
+  .object({
+    sessionId: z.string().min(MIN_NON_EMPTY_LENGTH),
+  })
+  .strict()
+
+const AgentArchiveSessionOutputSchema = z
+  .object({
+    sessionId: z.string(),
+    isArchived: z.boolean(),
+  })
+  .strict()
+
+const AgentForkSessionInputSchema = z
+  .object({
+    sessionId: z.string().min(MIN_NON_EMPTY_LENGTH),
+    upToSeq: z.number().int().min(0).optional(),
+    modelId: z.string().min(MIN_NON_EMPTY_LENGTH).optional(),
+  })
+  .strict()
+
+const AgentForkSessionOutputSchema = z
+  .object({
+    session: AgentSessionSummaryOutputSchema,
+  })
+  .strict()
+
 const AgentMemoryItemOutputSchema = z
   .object({
     id: z.string(),
@@ -279,7 +332,6 @@ const AgentUpdateMemoryOutputSchema = z
 
 type ApprovalStatusLike = 'pending' | 'approved' | 'rejected' | 'expired' | 'cancelled'
 type ApprovalDecisionStatus = 'approved' | 'rejected'
-type ApprovalListItem = ControlPlaneApprovalItem & { readonly justification?: string }
 type ApprovalsListQuery = z.infer<typeof ApprovalsListInputSchema>
 
 interface OptionalPendingApprovalViewLike {
@@ -342,7 +394,22 @@ interface OptionalAgentServiceLike {
   }): Promise<OptionalResolveApprovalResultLike>
   cancelTurn?(turnId: string, reason?: string): Promise<boolean>
   cancelSession?(sessionId: string, reason?: string): Promise<boolean>
-  readonly memory?: OptionalMemoryServiceLike
+  archiveSession?(sessionId: string): Promise<void>
+  getSession?(sessionId: string): Promise<Readonly<Record<string, unknown>> | null>
+  forkSession?(
+    sourceSessionId: string,
+    input: {
+      readonly conversationKey: string
+      readonly platform: string
+      readonly botId: string
+      readonly channelId: string
+      readonly threadId?: string | null
+      readonly ownerUserId?: string | null
+      readonly upToSeq?: number
+      readonly modelId?: string
+    },
+  ): Promise<Readonly<Record<string, unknown>>>
+  readonly memory?: OptionalMemoryServiceLike | null
   createSession(input: {
     readonly conversationKey: string
     readonly platform: string
@@ -361,6 +428,14 @@ interface OptionalAgentServiceLike {
       readonly isAdmin: boolean
     }
     readonly modelId?: string
+    readonly systemSections?: readonly string[]
+    readonly temperature?: number
+    readonly maxOutputTokens?: number
+    readonly reasoningEffort?: ControlPlaneReasoningEffort
+    readonly maxSteps?: number
+    readonly disabledTools?: readonly string[]
+    readonly isMemoryEnabled?: boolean
+    readonly inboxMode?: ControlPlaneInboxMode
     readonly filterContext?: Readonly<Record<string, unknown>>
     readonly signal?: AbortSignal
   }): Promise<{ readonly turnId: string; readonly sessionId: string; readonly queued: boolean }>
@@ -383,9 +458,16 @@ interface ApprovalQueryBuilderLike {
   execute(): Promise<readonly Readonly<Record<string, unknown>>[]>
 }
 
+interface OptionalDbUpdateBuilderLike {
+  set(values: Readonly<Record<string, unknown>>): OptionalDbUpdateBuilderLike
+  where(column: string, op: '=', value: string): OptionalDbUpdateBuilderLike
+  executeTakeFirst(): Promise<{ readonly numUpdatedRows?: bigint | number } | undefined>
+}
+
 interface OptionalDbForApprovalsLike {
   readonly kysely: {
     selectFrom(table: string): ApprovalQueryBuilderLike
+    updateTable?(table: string): OptionalDbUpdateBuilderLike
   }
 }
 
@@ -393,12 +475,19 @@ function parseJsonRecord(rawJson: unknown): Readonly<Record<string, unknown>> {
   if (typeof rawJson !== 'string') return {}
   try {
     const parsed: unknown = JSON.parse(rawJson)
-    return typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)
-      ? (parsed as Readonly<Record<string, unknown>>)
-      : {}
+    return isPlainRecord(parsed) ? parsed : {}
   } catch {
     return {}
   }
+}
+
+function createAgentSessionNotFoundError(sessionId: string): ElysiaError {
+  return createWebuiError({
+    code: WebuiErrorCode.NOT_FOUND,
+    message: `Agent session "${sessionId}" not found`,
+    httpStatus: WebuiHttpStatus.NOT_FOUND,
+    details: { sessionId },
+  })
 }
 
 function mapApprovalDbRow(row: Readonly<Record<string, unknown>>): ControlPlaneApprovalItem {
@@ -413,7 +502,7 @@ function mapApprovalDbRow(row: Readonly<Record<string, unknown>>): ControlPlaneA
     toolCallId: String(row.tool_call_id ?? ''),
     toolName: String(row.tool_name ?? ''),
     normalizedArgs: parseJsonRecord(row.normalized_args_json),
-    riskLevel: String(row.risk_level ?? 'high'),
+    riskLevel: String(row.risk_level ?? DEFAULT_APPROVAL_RISK_LEVEL),
     requestedByUserId:
       typeof row.requested_by_user_id === 'string' ? row.requested_by_user_id : null,
     ...(justification !== undefined ? { justification } : {}),
@@ -425,7 +514,7 @@ function mapApprovalDbRow(row: Readonly<Record<string, unknown>>): ControlPlaneA
   }
 }
 
-function mapPendingApprovalView(view: OptionalPendingApprovalViewLike): ApprovalListItem {
+function mapPendingApprovalView(view: OptionalPendingApprovalViewLike): ControlPlaneApprovalItem {
   return {
     id: view.id,
     sessionId: view.sessionId,
@@ -466,7 +555,7 @@ async function queryApprovalsFromOptionalDb(
 async function queryApprovalsFromDbOrThrow(
   db: OptionalDbForApprovalsLike,
   query: ApprovalsListQuery,
-): Promise<readonly ApprovalListItem[]> {
+): Promise<readonly ControlPlaneApprovalItem[]> {
   try {
     return await queryApprovalsFromOptionalDb(db, query)
   } catch (error: unknown) {
@@ -480,7 +569,7 @@ async function queryApprovalsFromDbOrThrow(
 async function listApprovalsWithOptionalFallback(
   ctx: Context,
   input: ApprovalsListQuery,
-): Promise<readonly ApprovalListItem[]> {
+): Promise<readonly ControlPlaneApprovalItem[]> {
   const agent = probeOptionalService<OptionalAgentServiceLike>(ctx, 'agent')
   if (isPendingApprovalQuery(input.status) && typeof agent?.listPendingApprovals === 'function') {
     const pending = await agent.listPendingApprovals({
@@ -595,7 +684,7 @@ function registerApprovalsResolveRpc(deps: BuiltinRpcRegistrationDeps): Disposab
           'Agent approval resolution broker is not active in this runtime',
         )
       }
-      const resolvedBy = `webui:${rpcCtx.principal.username}`
+      const resolvedBy = `${WEBUI_ACTOR_PREFIX}${rpcCtx.principal.username}`
       const outcome = await agent.resolveApproval({
         approvalId: input.approvalId,
         decision: input.decision,
@@ -671,16 +760,27 @@ function registerAgentSubmitMessageRpc(deps: BuiltinRpcRegistrationDeps): Dispos
             modelId: input.modelId,
           })
         ).id
+      const trimmedSystemPrompt = input.systemPrompt?.trim()
       const turnHandle = await agent.submitTurn({
         sessionId,
-        content: [{ type: 'text', text: input.text }],
+        content: [{ type: TEXT_CONTENT_BLOCK_TYPE, text: input.text }],
         principal: {
           userId: resolvedUserId,
           displayName: rpcCtx.principal.username,
           role: rpcCtx.principal.role,
           isAdmin: true,
         },
-        modelId: input.modelId,
+        ...(input.modelId !== undefined ? { modelId: input.modelId } : {}),
+        ...(trimmedSystemPrompt !== undefined && trimmedSystemPrompt.length > 0
+          ? { systemSections: [trimmedSystemPrompt] }
+          : {}),
+        ...(input.temperature !== undefined ? { temperature: input.temperature } : {}),
+        ...(input.maxOutputTokens !== undefined ? { maxOutputTokens: input.maxOutputTokens } : {}),
+        ...(input.reasoningEffort !== undefined ? { reasoningEffort: input.reasoningEffort } : {}),
+        ...(input.maxSteps !== undefined ? { maxSteps: input.maxSteps } : {}),
+        ...(input.disabledTools !== undefined ? { disabledTools: input.disabledTools } : {}),
+        ...(input.isMemoryEnabled !== undefined ? { isMemoryEnabled: input.isMemoryEnabled } : {}),
+        ...(input.inboxMode !== undefined ? { inboxMode: input.inboxMode } : {}),
         filterContext: {
           platform: WEBUI_PLATFORM_ID,
           scene: FilterScene.WEBUI,
@@ -697,50 +797,6 @@ function registerAgentSubmitMessageRpc(deps: BuiltinRpcRegistrationDeps): Dispos
       }
     },
   })
-}
-
-function mapAgentSessionSummaryFromRecord(
-  session: Readonly<Record<string, unknown>>,
-): ControlPlaneAgentSessionSummary {
-  return {
-    id: String(session.id ?? ''),
-    conversationKey: String(session.conversationKey ?? session.conversation_key ?? ''),
-    platform: String(session.platform ?? ''),
-    botId: String(session.botId ?? session.bot_id ?? ''),
-    channelId: String(session.channelId ?? session.channel_id ?? ''),
-    threadId:
-      typeof session.threadId === 'string'
-        ? session.threadId
-        : typeof session.thread_id === 'string'
-          ? session.thread_id
-          : null,
-    ownerUserId:
-      typeof session.ownerUserId === 'string'
-        ? session.ownerUserId
-        : typeof session.owner_user_id === 'string'
-          ? session.owner_user_id
-          : null,
-    modelId: String(session.modelId ?? session.model_id ?? ''),
-    status: String(session.status ?? 'idle'),
-    lastSeq:
-      typeof session.lastSeq === 'number'
-        ? session.lastSeq
-        : typeof session.last_seq === 'number'
-          ? session.last_seq
-          : 0,
-    createdAt:
-      typeof session.createdAt === 'number'
-        ? session.createdAt
-        : typeof session.created_at === 'number'
-          ? session.created_at
-          : 0,
-    updatedAt:
-      typeof session.updatedAt === 'number'
-        ? session.updatedAt
-        : typeof session.updated_at === 'number'
-          ? session.updated_at
-          : 0,
-  }
 }
 
 function registerAgentGetThreadRpc(deps: BuiltinRpcRegistrationDeps): Disposable {
@@ -760,15 +816,10 @@ function registerAgentGetThreadRpc(deps: BuiltinRpcRegistrationDeps): Disposable
         limit: input.limit,
       })
       if (thread === null) {
-        throw createWebuiError({
-          code: WebuiErrorCode.NOT_FOUND,
-          message: `Agent session "${input.sessionId}" not found`,
-          httpStatus: WebuiHttpStatus.NOT_FOUND,
-          details: { sessionId: input.sessionId },
-        })
+        throw createAgentSessionNotFoundError(input.sessionId)
       }
       return {
-        session: mapAgentSessionSummaryFromRecord(thread.session),
+        session: mapAgentSessionSummary(thread.session),
         events: thread.events.map((eventRecord) =>
           redactAgentEventRecord(eventRecord, deps.redactor),
         ),
@@ -890,6 +941,77 @@ function registerAgentCancelSessionRpc(deps: BuiltinRpcRegistrationDeps): Dispos
   })
 }
 
+function registerAgentArchiveSessionRpc(deps: BuiltinRpcRegistrationDeps): Disposable {
+  return deps.registerRpc({
+    namespace: 'agent',
+    method: 'archiveSession',
+    summary: 'Archive an Agent session after cancelling any active or queued work',
+    access: RpcAccessLevel.OWNER,
+    requiresServices: ['agent'],
+    input: AgentArchiveSessionInputSchema,
+    output: AgentArchiveSessionOutputSchema,
+    handler: async (input) => {
+      const agent = probeOptionalService<OptionalAgentServiceLike>(deps.ctx, 'agent')
+      if (typeof agent?.archiveSession === 'function') {
+        await agent.archiveSession(input.sessionId)
+        return { sessionId: input.sessionId, isArchived: true }
+      }
+      const optionalDb = probeOptionalService<OptionalDbForApprovalsLike>(deps.ctx, 'db')
+      const updateTable = optionalDb?.kysely.updateTable
+      if (optionalDb === undefined || typeof updateTable !== 'function') {
+        throw createServiceUnavailableError('agent', 'Agent session archival is not active')
+      }
+      const updateResult = await runWithDbUnavailableTranslation(
+        () =>
+          updateTable
+            .call(optionalDb.kysely, 'agent_sessions')
+            .set({ status: ARCHIVED_SESSION_STATUS, updated_at: Date.now() })
+            .where('id', '=', input.sessionId)
+            .executeTakeFirst(),
+        'Agent session archival unavailable',
+      )
+      if (updateResult !== undefined && Number(updateResult.numUpdatedRows) === 0) {
+        throw createAgentSessionNotFoundError(input.sessionId)
+      }
+      return { sessionId: input.sessionId, isArchived: true }
+    },
+  })
+}
+
+function registerAgentForkSessionRpc(deps: BuiltinRpcRegistrationDeps): Disposable {
+  return deps.registerRpc({
+    namespace: 'agent',
+    method: 'forkSession',
+    summary: 'Fork an Agent session from its completed-turn history prefix',
+    access: RpcAccessLevel.OWNER,
+    requiresServices: ['agent'],
+    input: AgentForkSessionInputSchema,
+    output: AgentForkSessionOutputSchema,
+    handler: async (input) => {
+      const agent = requireOptionalService<OptionalAgentServiceLike>(deps.ctx, 'agent')
+      if (typeof agent.forkSession !== 'function' || typeof agent.getSession !== 'function') {
+        throw createServiceUnavailableError('agent', 'Agent session forking is not active')
+      }
+      const sourceRecord = await agent.getSession(input.sessionId)
+      if (sourceRecord === null) {
+        throw createAgentSessionNotFoundError(input.sessionId)
+      }
+      const source = mapAgentSessionSummary(sourceRecord)
+      const forked = await agent.forkSession(input.sessionId, {
+        conversationKey: `${source.conversationKey}:fork:${String(Date.now())}`,
+        platform: source.platform,
+        botId: source.botId,
+        channelId: source.channelId,
+        ...(source.threadId !== null ? { threadId: source.threadId } : {}),
+        ...(source.ownerUserId !== null ? { ownerUserId: source.ownerUserId } : {}),
+        ...(input.upToSeq !== undefined ? { upToSeq: input.upToSeq } : {}),
+        ...(input.modelId !== undefined ? { modelId: input.modelId } : {}),
+      })
+      return { session: mapAgentSessionSummary(forked) }
+    },
+  })
+}
+
 type AgentMemoryMutationInput = z.infer<
   typeof AgentUpdateMemoryCreateSchema | typeof AgentUpdateMemoryPatchSchema
 >
@@ -928,68 +1050,55 @@ async function resolveMemoryUpsertPayload(
   memoryService: NonNullable<OptionalAgentServiceLike['memory']>,
   input: AgentMemoryMutationInput,
 ): Promise<Parameters<NonNullable<OptionalAgentServiceLike['memory']>['upsert']>[0]> {
-  const hasFullFields =
+  if (
     input.namespaceType !== undefined &&
     input.namespaceId !== undefined &&
     input.category !== undefined &&
     input.title !== undefined &&
     input.content !== undefined
-
-  let existing: ControlPlaneAgentMemoryItem | null = null
-  if (!hasFullFields) {
-    if (input.id === undefined || typeof memoryService.get !== 'function') {
-      throw createWebuiError({
-        code: WebuiErrorCode.RPC_INVALID_INPUT,
-        message:
-          'Creating a memory requires namespaceType, namespaceId, category, title, and content',
-        httpStatus: WebuiHttpStatus.BAD_REQUEST,
-      })
-    }
-    existing = await memoryService.get(input.id)
-    if (existing === null) {
-      throw createWebuiError({
-        code: WebuiErrorCode.NOT_FOUND,
-        message: `Agent memory "${input.id}" not found`,
-        httpStatus: WebuiHttpStatus.NOT_FOUND,
-        details: { memoryId: input.id },
-      })
+  ) {
+    return {
+      ...(input.id !== undefined ? { id: input.id } : {}),
+      namespaceType: input.namespaceType,
+      namespaceId: input.namespaceId,
+      category: input.category,
+      title: input.title,
+      content: input.content,
+      ...(input.visibility !== undefined ? { visibility: input.visibility } : {}),
+      ...(input.confidence !== undefined ? { confidence: input.confidence } : {}),
+      ...(input.sourceSessionId !== undefined ? { sourceSessionId: input.sourceSessionId } : {}),
     }
   }
 
-  const namespaceType = input.namespaceType ?? existing?.namespaceType
-  const namespaceId = input.namespaceId ?? existing?.namespaceId
-  const category = input.category ?? existing?.category
-  const title = input.title ?? existing?.title
-  const content = input.content ?? existing?.content
-  if (
-    namespaceType === undefined ||
-    namespaceId === undefined ||
-    category === undefined ||
-    title === undefined ||
-    content === undefined
-  ) {
+  if (input.id === undefined || typeof memoryService.get !== 'function') {
     throw createWebuiError({
       code: WebuiErrorCode.RPC_INVALID_INPUT,
-      message: 'Incomplete memory payload after hydration',
+      message:
+        'Creating a memory requires namespaceType, namespaceId, category, title, and content',
       httpStatus: WebuiHttpStatus.BAD_REQUEST,
     })
   }
-
-  const visibility = input.visibility ?? existing?.visibility
-  const confidence = input.confidence ?? existing?.confidence
-  const sourceSessionId =
-    input.sourceSessionId !== undefined ? input.sourceSessionId : existing?.sourceSessionId
+  const existing = await memoryService.get(input.id)
+  if (existing === null) {
+    throw createWebuiError({
+      code: WebuiErrorCode.NOT_FOUND,
+      message: `Agent memory "${input.id}" not found`,
+      httpStatus: WebuiHttpStatus.NOT_FOUND,
+      details: { memoryId: input.id },
+    })
+  }
 
   return {
-    ...(input.id !== undefined ? { id: input.id } : {}),
-    namespaceType,
-    namespaceId,
-    category,
-    title,
-    content,
-    ...(visibility !== undefined ? { visibility } : {}),
-    ...(confidence !== undefined ? { confidence } : {}),
-    ...(sourceSessionId !== undefined ? { sourceSessionId } : {}),
+    id: input.id,
+    namespaceType: input.namespaceType ?? existing.namespaceType,
+    namespaceId: input.namespaceId ?? existing.namespaceId,
+    category: input.category ?? existing.category,
+    title: input.title ?? existing.title,
+    content: input.content ?? existing.content,
+    visibility: input.visibility ?? existing.visibility,
+    confidence: input.confidence ?? existing.confidence,
+    sourceSessionId:
+      input.sourceSessionId !== undefined ? input.sourceSessionId : existing.sourceSessionId,
   }
 }
 
@@ -1042,6 +1151,8 @@ export function registerApprovalsRpcRoutes(
     registerAgentListSessionsRpc(deps),
     registerAgentCancelTurnRpc(deps),
     registerAgentCancelSessionRpc(deps),
+    registerAgentArchiveSessionRpc(deps),
+    registerAgentForkSessionRpc(deps),
     ...registerAgentMemoryRpcs(deps),
     registerAgentSubmitMessageRpc(deps),
     registerAgentGetThreadRpc(deps),

@@ -97,10 +97,17 @@ const DISCOVER_MODELS_MAX_BYTES = 2 * 1024 * 1024
 const ENTRY_ID_SUFFIX_START = 2
 const ENTRY_ID_SUFFIX_MAX = 1000
 const MASKED_SECRET_VALUE = '***' as const
+const SECRET_SOURCE_KIND = 'secret' as const
+const ENV_SOURCE_KIND = 'env' as const
+const PLAINTEXT_SOURCE_KIND = 'plaintext' as const
+const SCHEMA_UI_MODE = 'schema' as const
 const WEBUI_ACTOR_PREFIX = 'webui:'
 const PLUGIN_LLM_ENTRY_ID = 'llm'
 const PLUGIN_LLM_SHORTHAND = 'llm'
 const FALLBACK_ENTRY_ID = 'plugin'
+const OFFICIAL_PLUGIN_PREFIX_PATTERN = /^@elysia-ai\/plugin-/
+const SCOPED_COMMUNITY_PLUGIN_PREFIX_PATTERN = /^@[^/]+\/elysia-ai-plugin-/
+const COMMUNITY_PLUGIN_PREFIX_PATTERN = /^elysia-ai-plugin-/
 const LEGACY_LLM_SOURCE_KEYS: ReadonlySet<string> = new Set([
   'sourceId',
   'displayName',
@@ -853,7 +860,7 @@ function resolveCustomConfigEntryUrl(
   manifest: ControlPlanePluginManifest,
 ): string | undefined {
   const ui = manifest.ui
-  if (ui.mode === 'schema' || ui.entry === undefined) return undefined
+  if (ui.mode === SCHEMA_UI_MODE || ui.entry === undefined) return undefined
   const cleanEntry = ui.entry.replace(LEADING_RELATIVE_SLASH_PATTERN, '')
   const encodedPackage = encodeURIComponent(packageName)
   if (ui.sandbox === PluginUiSandbox.IFRAME_MCP) {
@@ -1067,7 +1074,9 @@ function isMaskedSecretDescriptor(value: unknown): value is {
     isPlainRecord(value) &&
     value.masked === true &&
     value.value === MASKED_SECRET_VALUE &&
-    (value.source === 'secret' || value.source === 'env' || value.source === 'plaintext')
+    (value.source === SECRET_SOURCE_KIND ||
+      value.source === ENV_SOURCE_KIND ||
+      value.source === PLAINTEXT_SOURCE_KIND)
   )
 }
 
@@ -1082,10 +1091,10 @@ function readExistingEntryConfig(
 
 function restoreMaskedNode(incoming: unknown, existingRaw: unknown): unknown {
   if (isMaskedSecretDescriptor(incoming)) {
-    if (incoming.source === 'secret' && typeof incoming.ref === 'string') {
+    if (incoming.source === SECRET_SOURCE_KIND && typeof incoming.ref === 'string') {
       return `\${secret:${incoming.ref}}`
     }
-    if (incoming.source === 'env' && typeof incoming.ref === 'string') {
+    if (incoming.source === ENV_SOURCE_KIND && typeof incoming.ref === 'string') {
       return `\${env:${incoming.ref}}`
     }
     if (typeof existingRaw === 'string') {
@@ -1169,13 +1178,30 @@ function buildUniqueEntryId(preferredId: string, existingIds: ReadonlySet<string
 
 function deriveDefaultEntryId(packageName: string, existingIds: ReadonlySet<string>): string {
   const stripped = packageName
-    .replace(/^@elysia-ai\/plugin-/, '')
-    .replace(/^@[^/]+\/elysia-ai-plugin-/, '')
-    .replace(/^elysia-ai-plugin-/, '')
+    .replace(OFFICIAL_PLUGIN_PREFIX_PATTERN, '')
+    .replace(SCOPED_COMMUNITY_PLUGIN_PREFIX_PATTERN, '')
+    .replace(COMMUNITY_PLUGIN_PREFIX_PATTERN, '')
     .replace(SAFE_ENTRY_ID_SANITIZER, '-')
     .replace(/^-+|-+$/g, '')
   const baseId = stripped.length > 0 ? stripped : FALLBACK_ENTRY_ID
   return buildUniqueEntryId(baseId, existingIds)
+}
+
+function resolveNamedCredentialRef(
+  deps: BuiltinRpcRegistrationDeps,
+  source: typeof SECRET_SOURCE_KIND | typeof ENV_SOURCE_KIND,
+  ref: string,
+): { readonly value?: string; readonly missingMessage?: string } {
+  if (source === SECRET_SOURCE_KIND) {
+    const resolved = deps.ctx.config.getSecret(ref)
+    return resolved !== undefined && resolved.trim().length > 0
+      ? { value: resolved.trim() }
+      : { missingMessage: `密钥库中未找到引用的密钥 "${ref}"，请先保存密钥后再拉取模型列表` }
+  }
+  const resolved = process.env[ref]
+  return resolved !== undefined && resolved.trim().length > 0
+    ? { value: resolved.trim() }
+    : { missingMessage: `环境变量 "${ref}" 未设置或为空，无法拉取模型列表` }
 }
 
 function resolveMaybeSecretApiKey(
@@ -1186,27 +1212,27 @@ function resolveMaybeSecretApiKey(
   if (trimmed.length === 0) return undefined
   const secretMatch = SECRET_REF_PATTERN.exec(trimmed)
   if (secretMatch?.[1] !== undefined) {
-    const resolved = deps.ctx.config.getSecret(secretMatch[1])
-    if (resolved === undefined) {
+    const resolved = resolveNamedCredentialRef(deps, SECRET_SOURCE_KIND, secretMatch[1])
+    if (resolved.value === undefined) {
       throw createWebuiError({
         code: WebuiErrorCode.RPC_INVALID_INPUT,
-        message: `密钥库中未找到引用的密钥 "${secretMatch[1]}"，请先保存密钥后再拉取模型列表`,
+        message: resolved.missingMessage ?? '',
         httpStatus: WebuiHttpStatus.BAD_REQUEST,
       })
     }
-    return resolved
+    return resolved.value
   }
   const envMatch = ENV_REF_PATTERN.exec(trimmed)
   if (envMatch?.[1] !== undefined) {
-    const resolved = process.env[envMatch[1]]
-    if (resolved === undefined || resolved.trim().length === 0) {
+    const resolved = resolveNamedCredentialRef(deps, ENV_SOURCE_KIND, envMatch[1])
+    if (resolved.value === undefined) {
       throw createWebuiError({
         code: WebuiErrorCode.RPC_INVALID_INPUT,
-        message: `环境变量 "${envMatch[1]}" 未设置或为空，无法拉取模型列表`,
+        message: resolved.missingMessage ?? '',
         httpStatus: WebuiHttpStatus.BAD_REQUEST,
       })
     }
-    return resolved.trim()
+    return resolved.value
   }
   return trimmed
 }
@@ -1453,17 +1479,14 @@ function resolveMatrixKeyValue(
   rawKey: unknown,
 ): { readonly value?: string; readonly error?: string } {
   if (isMaskedSecretDescriptor(rawKey)) {
-    if (rawKey.source === 'secret' && typeof rawKey.ref === 'string') {
-      const resolved = deps.ctx.config.getSecret(rawKey.ref)
-      return resolved !== undefined && resolved.trim().length > 0
-        ? { value: resolved.trim() }
-        : { error: `密钥库中未找到引用的密钥 "${rawKey.ref}"` }
-    }
-    if (rawKey.source === 'env' && typeof rawKey.ref === 'string') {
-      const resolved = process.env[rawKey.ref]
-      return resolved !== undefined && resolved.trim().length > 0
-        ? { value: resolved.trim() }
-        : { error: `环境变量 "${rawKey.ref}" 未设置或为空` }
+    if (
+      (rawKey.source === SECRET_SOURCE_KIND || rawKey.source === ENV_SOURCE_KIND) &&
+      typeof rawKey.ref === 'string'
+    ) {
+      const resolved = resolveNamedCredentialRef(deps, rawKey.source, rawKey.ref)
+      return resolved.value !== undefined
+        ? { value: resolved.value }
+        : { error: resolved.missingMessage }
     }
     return { error: '无法解析已保存的明文掩码密钥，请重新录入或存入密钥库' }
   }
@@ -1717,6 +1740,20 @@ function appendMatrixDiscoveryOutcomeWarnings(
   }
 }
 
+function createDiscoveryTransportAndSignal(
+  parentSignal: AbortSignal,
+  timeoutMs: number,
+): { readonly transport: ProtocolTransport; readonly signal: AbortSignal } {
+  return {
+    transport: new ProtocolTransport({
+      timeoutMs,
+      maxBodyBytes: DISCOVER_MODELS_MAX_BYTES,
+      canAllowLoopback: true,
+    }),
+    signal: AbortSignal.any([parentSignal, AbortSignal.timeout(timeoutMs)]),
+  }
+}
+
 async function executeMatrixModelDiscovery(
   deps: BuiltinRpcRegistrationDeps,
   input: LlmDiscoverModelsInput,
@@ -1793,12 +1830,7 @@ async function executeMatrixModelDiscovery(
   }
 
   const fallbackApiKey = hasKeyInput ? undefined : resolveMaybeSecretApiKey(deps, input.apiKey)
-  const transport = new ProtocolTransport({
-    timeoutMs,
-    maxBodyBytes: DISCOVER_MODELS_MAX_BYTES,
-    canAllowLoopback: true,
-  })
-  const signal = AbortSignal.any([parentSignal, AbortSignal.timeout(timeoutMs)])
+  const { transport, signal } = createDiscoveryTransportAndSignal(parentSignal, timeoutMs)
 
   try {
     const discovery = await discoverSourceModels({
@@ -1866,12 +1898,7 @@ async function fetchDiscoveredModels(
 }> {
   const target = prepareDiscoveryEndpoint(input)
   const resolvedKey = resolveMaybeSecretApiKey(deps, input.apiKey)
-  const transport = new ProtocolTransport({
-    timeoutMs,
-    maxBodyBytes: DISCOVER_MODELS_MAX_BYTES,
-    canAllowLoopback: true,
-  })
-  const signal = AbortSignal.any([parentSignal, AbortSignal.timeout(timeoutMs)])
+  const { transport, signal } = createDiscoveryTransportAndSignal(parentSignal, timeoutMs)
 
   try {
     const discovery = await discoverSourceModels({
@@ -2957,6 +2984,114 @@ function buildConfiguredSourceFallbackMap(
   return fallbackBySourceId
 }
 
+function mapLiveLlmModelItem(
+  model: OptionalLlmModelLike,
+  providerId: string,
+  modelName: string,
+  fallbackMeta: ConfiguredSourceFallbackMeta | undefined,
+): ControlPlaneLlmModelItem {
+  const sourceDisplayName = readNonEmptyString(model.sourceDisplayName) ?? fallbackMeta?.displayName
+  const protocolId =
+    readNonEmptyString(model.protocolId) ??
+    fallbackMeta?.firstEnabledProtocolId ??
+    fallbackMeta?.modelProtocolIds.get(modelName)
+  const contextWindow = model.capabilities?.contextWindow ?? model.contextWindow
+  const maxOutputTokens = model.capabilities?.maxOutputTokens ?? model.maxOutputTokens
+  const supportsTools = model.capabilities?.supportsTools ?? model.supportsTools
+  const supportsVision = model.capabilities?.supportsVision ?? model.supportsVision
+  const supportsReasoning =
+    model.capabilities?.supportsThinking ??
+    model.capabilities?.supportsReasoning ??
+    model.supportsThinking ??
+    model.supportsReasoning
+  return {
+    id: model.id,
+    providerId,
+    modelName,
+    displayName: model.displayName ?? model.name ?? model.id,
+    ...(sourceDisplayName !== undefined ? { sourceDisplayName } : {}),
+    ...(protocolId !== undefined ? { protocolId } : {}),
+    ...(contextWindow !== undefined ? { contextWindow } : {}),
+    ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
+    ...(supportsTools !== undefined ? { supportsTools } : {}),
+    ...(supportsVision !== undefined ? { supportsVision } : {}),
+    ...(supportsReasoning !== undefined ? { supportsReasoning } : {}),
+  }
+}
+
+function listLiveLlmModelsOutput(
+  deps: BuiltinRpcRegistrationDeps,
+  providerIdFilter: string | undefined,
+): { readonly defaultModel: string; readonly items: ControlPlaneLlmModelItem[] } {
+  const configuredDefaultModel = deps.ctx.config.getSnapshot().data.agent.defaultModel
+  const { models: rawModels } = readLiveLlmModels(deps)
+  if (rawModels.length === 0) {
+    return { defaultModel: configuredDefaultModel, items: [] }
+  }
+  const fallbackBySourceId = buildConfiguredSourceFallbackMap(deps)
+  const items: ControlPlaneLlmModelItem[] = []
+  for (const model of rawModels) {
+    const slashIdx = model.id.indexOf('/')
+    const providerId =
+      model.providerId ?? (slashIdx > 0 ? model.id.slice(0, slashIdx) : FALLBACK_PROVIDER_ID)
+    if (providerIdFilter !== undefined && providerId !== providerIdFilter) continue
+    const modelName = slashIdx > 0 ? model.id.slice(slashIdx + 1) : model.id
+    items.push(
+      mapLiveLlmModelItem(model, providerId, modelName, fallbackBySourceId.get(providerId)),
+    )
+  }
+  const hasConfiguredDefaultOnline = rawModels.some((model) => model.id === configuredDefaultModel)
+  const effectiveDefaultModel = hasConfiguredDefaultOnline
+    ? configuredDefaultModel
+    : (items[0]?.id ?? rawModels[0]?.id ?? configuredDefaultModel)
+  return { defaultModel: effectiveDefaultModel, items }
+}
+
+async function executeDiscoverModelsRpc(
+  deps: BuiltinRpcRegistrationDeps,
+  input: LlmDiscoverModelsInput,
+  rpcCtx: RpcRequestContext,
+) {
+  const isMatrixMode =
+    (input.protocols !== undefined && input.protocols.length > 0) ||
+    (input.fetchEndpoints !== undefined && input.fetchEndpoints.length > 0) ||
+    (input.keys !== undefined && input.keys.length > 0)
+  if (isMatrixMode) {
+    return executeMatrixModelDiscovery(deps, input, rpcCtx.signal, DISCOVER_MODELS_TIMEOUT_MS)
+  }
+  if (input.protocol === undefined || input.baseUrl === undefined) {
+    throw createWebuiError({
+      code: WebuiErrorCode.RPC_INVALID_INPUT,
+      message: '请提供 protocol 与 baseUrl，或传入 protocols / fetchEndpoints 进行矩阵探测',
+      httpStatus: WebuiHttpStatus.BAD_REQUEST,
+    })
+  }
+  const discovered = await fetchDiscoveredModels(
+    deps,
+    {
+      protocol: input.protocol,
+      baseUrl: input.baseUrl,
+      apiKey: input.apiKey,
+      organization: input.organization,
+      headers: input.headers,
+      customProtocol: input.customProtocol,
+    },
+    rpcCtx.signal,
+    DISCOVER_MODELS_TIMEOUT_MS,
+  )
+  return {
+    endpoint: discovered.endpoint,
+    items: [...discovered.items],
+    ok: true,
+    endpointUrl: discovered.endpoint,
+    models: discovered.items.map((item) => ({
+      id: item.id,
+      name: item.displayName,
+      protocol: input.protocol,
+    })),
+  }
+}
+
 function registerLlmAndAgentIntrospectionRpcs(
   deps: BuiltinRpcRegistrationDeps,
 ): readonly Disposable[] {
@@ -2968,52 +3103,7 @@ function registerLlmAndAgentIntrospectionRpcs(
       access: RpcAccessLevel.OBSERVER,
       input: LlmListModelsInputSchema,
       output: LlmListModelsOutputSchema,
-      handler: (input) => {
-        const defaultModel = deps.ctx.config.getSnapshot().data.agent.defaultModel
-        const { models: rawModels } = readLiveLlmModels(deps)
-        if (rawModels.length === 0) {
-          return { defaultModel, items: [] }
-        }
-        const fallbackBySourceId = buildConfiguredSourceFallbackMap(deps)
-        const items: ControlPlaneLlmModelItem[] = []
-        for (const model of rawModels) {
-          const slashIdx = model.id.indexOf('/')
-          const providerId =
-            model.providerId ?? (slashIdx > 0 ? model.id.slice(0, slashIdx) : FALLBACK_PROVIDER_ID)
-          if (input.providerId !== undefined && providerId !== input.providerId) continue
-          const modelName = slashIdx > 0 ? model.id.slice(slashIdx + 1) : model.id
-          const fallbackMeta = fallbackBySourceId.get(providerId)
-          const sourceDisplayName =
-            readNonEmptyString(model.sourceDisplayName) ?? fallbackMeta?.displayName
-          const protocolId =
-            readNonEmptyString(model.protocolId) ??
-            fallbackMeta?.firstEnabledProtocolId ??
-            fallbackMeta?.modelProtocolIds.get(modelName)
-          const contextWindow = model.capabilities?.contextWindow ?? model.contextWindow
-          const maxOutputTokens = model.capabilities?.maxOutputTokens ?? model.maxOutputTokens
-          const supportsTools = model.capabilities?.supportsTools ?? model.supportsTools
-          const supportsVision = model.capabilities?.supportsVision ?? model.supportsVision
-          const supportsReasoning =
-            model.capabilities?.supportsThinking ??
-            model.capabilities?.supportsReasoning ??
-            model.supportsThinking ??
-            model.supportsReasoning
-          items.push({
-            id: model.id,
-            providerId,
-            modelName,
-            displayName: model.displayName ?? model.name ?? model.id,
-            ...(sourceDisplayName !== undefined ? { sourceDisplayName } : {}),
-            ...(protocolId !== undefined ? { protocolId } : {}),
-            ...(contextWindow !== undefined ? { contextWindow } : {}),
-            ...(maxOutputTokens !== undefined ? { maxOutputTokens } : {}),
-            ...(supportsTools !== undefined ? { supportsTools } : {}),
-            ...(supportsVision !== undefined ? { supportsVision } : {}),
-            ...(supportsReasoning !== undefined ? { supportsReasoning } : {}),
-          })
-        }
-        return { defaultModel, items }
-      },
+      handler: (input) => listLiveLlmModelsOutput(deps, input.providerId),
     }),
     deps.registerRpc({
       namespace: 'llm',
@@ -3022,46 +3112,7 @@ function registerLlmAndAgentIntrospectionRpcs(
       access: RpcAccessLevel.OWNER,
       input: LlmDiscoverModelsInputSchema,
       output: LlmDiscoverModelsOutputSchema,
-      handler: async (input, rpcCtx) => {
-        const isMatrixMode =
-          (input.protocols !== undefined && input.protocols.length > 0) ||
-          (input.fetchEndpoints !== undefined && input.fetchEndpoints.length > 0) ||
-          (input.keys !== undefined && input.keys.length > 0)
-        if (isMatrixMode) {
-          return executeMatrixModelDiscovery(deps, input, rpcCtx.signal, DISCOVER_MODELS_TIMEOUT_MS)
-        }
-        if (input.protocol === undefined || input.baseUrl === undefined) {
-          throw createWebuiError({
-            code: WebuiErrorCode.RPC_INVALID_INPUT,
-            message: '请提供 protocol 与 baseUrl，或传入 protocols / fetchEndpoints 进行矩阵探测',
-            httpStatus: WebuiHttpStatus.BAD_REQUEST,
-          })
-        }
-        const discovered = await fetchDiscoveredModels(
-          deps,
-          {
-            protocol: input.protocol,
-            baseUrl: input.baseUrl,
-            apiKey: input.apiKey,
-            organization: input.organization,
-            headers: input.headers,
-            customProtocol: input.customProtocol,
-          },
-          rpcCtx.signal,
-          DISCOVER_MODELS_TIMEOUT_MS,
-        )
-        return {
-          endpoint: discovered.endpoint,
-          items: [...discovered.items],
-          ok: true,
-          endpointUrl: discovered.endpoint,
-          models: discovered.items.map((item) => ({
-            id: item.id,
-            name: item.displayName,
-            protocol: input.protocol,
-          })),
-        }
-      },
+      handler: (input, rpcCtx) => executeDiscoverModelsRpc(deps, input, rpcCtx),
     }),
     deps.registerRpc({
       namespace: 'llm',

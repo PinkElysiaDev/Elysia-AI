@@ -544,6 +544,7 @@ describe('Phase 1: onboardingStatus, llm/quickSetup, system plugin fallbacks, an
     cleanups.push(async () => disposeLlm())
 
     const listModelsRes = await invokeControlPlaneRpc<{
+      readonly defaultModel: string
       readonly items: readonly {
         readonly id: string
         readonly sourceDisplayName?: string
@@ -556,6 +557,8 @@ describe('Phase 1: onboardingStatus, llm/quickSetup, system plugin fallbacks, an
       }[]
     }>(harness.webui, 'llm/listModels', {})
     expect(listModelsRes.status).toBe(HTTP_OK)
+    // Configured default model is offline, so llm/listModels self-heals to the first online model.
+    expect(listModelsRes.json.result?.defaultModel).toBe('gemini/gemini-2.5-flash')
     expect(listModelsRes.json.result?.items[0]).toEqual({
       id: 'gemini/gemini-2.5-flash',
       providerId: 'gemini',
