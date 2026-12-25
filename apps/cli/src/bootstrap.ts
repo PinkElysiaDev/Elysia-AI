@@ -10,6 +10,7 @@ import {
   bootstrapKernel,
   type ConfigService,
   createSecretRedactor,
+  createWhenContext,
   definePlugin,
   type ElysiaRootConfig,
   type FiberHandle,
@@ -87,6 +88,10 @@ const AGENT_SERVICE_KEY = 'agent' as const
 const FUSION_SERVICE_KEY = 'fusion' as const
 const DATABASE_AUDIT_FIBER_NAME = 'database'
 const WORKER_LOGGER_SCOPE = 'cli:worker'
+const BOOTSTRAP_AUDIT_LOGGER_SCOPE = 'bootstrap'
+const BOOTSTRAP_P2_RECONCILE_REASON = 'bootstrap:P2'
+const BOOTSTRAP_P3_RECONCILE_REASON = 'bootstrap:P3'
+const L2_RELOAD_TIER = 'L2' as const
 const FATAL_STARTUP_CODE = 'WORKER_FATAL_STARTUP' as const
 const SIGNAL_SIGINT = 'SIGINT' as const
 const SIGNAL_SIGTERM = 'SIGTERM' as const
@@ -131,6 +136,8 @@ export interface WorkerBootstrapOptions {
   readonly secretsPath?: string
   /** Optional environment variable map overriding `process.env`. */
   readonly env?: Readonly<Record<string, string | undefined>>
+  /** Optional explicit runtime mode (`'prod'` or `'dev'`) forwarded to `loader` `when` evaluation. */
+  readonly mode?: 'prod' | 'dev'
   /** Initial log level applied before `P1_CONFIG` loads `runtime.log.level`. */
   readonly logLevel?: LogLevel
   /** Whether human-readable pretty terminal formatting is enabled (default `true` for `elysia dev`). */
@@ -245,6 +252,8 @@ export interface RunWorkerProcessOptions extends CliOutputOptions {
   readonly logDestination?: LogDestinationStream
   /** Whether human-readable pretty terminal formatting is enabled. */
   readonly prettyLogs?: boolean
+  /** Optional explicit runtime mode (`'prod'` or `'dev'`) forwarded to `loader` `when` evaluation. */
+  readonly mode?: 'prod' | 'dev'
   /** Optional override forcing the P2 WebUI control plane enabled (used by `elysia web`). */
   readonly isWebuiEnabled?: boolean
   /** Whether `ctx.config` should watch `configPath` for external disk edits. */
@@ -475,6 +484,22 @@ function resolveWebuiClientDistDir(explicitDir: string | undefined): string | un
     : undefined
 }
 
+function scheduleDeferredL2Restart(
+  getKernel: () => KernelHandle | null,
+  onRequestL2Restart: (reason?: string) => Promise<void>,
+  reason: string,
+): void {
+  // Defer slightly so an in-flight HTTP RPC response can flush before shutdown tears down sockets.
+  const timer = setTimeout(() => {
+    void onRequestL2Restart(reason).catch((error: unknown) => {
+      getKernel()
+        ?.root.logger(WORKER_LOGGER_SCOPE)
+        .error({ err: error, reason }, 'failed to execute requested L2 restart')
+    })
+  }, L2_RESTART_DEFER_MS)
+  timer.unref?.()
+}
+
 async function mountDefaultControlPlane(
   kernel: KernelHandle,
   rootDir: string,
@@ -494,15 +519,7 @@ async function mountDefaultControlPlane(
     logBuffer: kernel.logBuffer,
     redactor: kernel.redactor,
     onRequestL2Restart: (reason: string) => {
-      // Defer slightly so an in-flight HTTP RPC response can flush before shutdown tears down sockets.
-      const timer = setTimeout(() => {
-        void onRequestL2Restart(reason).catch((error: unknown) => {
-          kernel.root
-            .logger(WORKER_LOGGER_SCOPE)
-            .error({ err: error, reason }, 'failed to execute requested L2 restart')
-        })
-      }, L2_RESTART_DEFER_MS)
-      timer.unref?.()
+      scheduleDeferredL2Restart(() => kernel, onRequestL2Restart, reason)
     },
   }
   const fiber = kernel.mountRootChild(
@@ -836,7 +853,7 @@ async function executeDefaultWorkerDrain(
   signal: AbortSignal,
 ): Promise<void> {
   const startedAtMs = Date.now()
-  const noticeBroadcasted = await broadcastShutdownNotice(params.kernel, {
+  const isNoticeBroadcasted = await broadcastShutdownNotice(params.kernel, {
     reason: params.reason,
     exitCode: params.exitCode,
     signal,
@@ -852,7 +869,7 @@ async function executeDefaultWorkerDrain(
     {
       reason: params.reason,
       exitCode: params.exitCode,
-      noticeBroadcasted,
+      noticeBroadcasted: isNoticeBroadcasted,
       stoppedAdapters,
       drainedTurns,
       aborted: signal.aborted,
@@ -946,8 +963,8 @@ function buildWorkerRuntimeHandle(
     agent: AGENT_SERVICE_KEY,
     fusion: FUSION_SERVICE_KEY,
   }
-  for (const [prop, serviceKey] of Object.entries(serviceGetters)) {
-    Object.defineProperty(handle, prop, {
+  for (const [propertyName, serviceKey] of Object.entries(serviceGetters)) {
+    Object.defineProperty(handle, propertyName, {
       enumerable: true,
       get: () => readOptionalService(kernel, serviceKey),
     })
@@ -1043,7 +1060,7 @@ function createBootstrapPhaseHooks(params: BootstrapPhaseHooksParams) {
       const loader = kernel.root.get(LOADER_SERVICE_KEY, true) as LoaderService | undefined
       if (loader !== undefined) {
         await loader.reconcileStage(snapshot.entries, PluginBootStage.CONTROL_PLANE, {
-          reason: 'bootstrap:P2',
+          reason: BOOTSTRAP_P2_RECONCILE_REASON,
         })
       }
       const isWebuiPluginDeclared = hasSystemPluginEntry(snapshot, SystemPluginPackage.WEBUI)
@@ -1067,13 +1084,13 @@ function createBootstrapPhaseHooks(params: BootstrapPhaseHooksParams) {
       const loader = kernel.root.get(LOADER_SERVICE_KEY, true) as LoaderService | undefined
       if (loader !== undefined && hasSystemPluginEntry(snapshot, SystemPluginPackage.DATABASE)) {
         const summary = await loader.reconcileStage(snapshot.entries, PluginBootStage.DATABASE, {
-          reason: 'bootstrap:P3',
+          reason: BOOTSTRAP_P3_RECONCILE_REASON,
         })
         if (summary.failed.length > 0) {
           const failedId = summary.failed[0]
-          const diag =
+          const diagnostic =
             failedId !== undefined ? loader.getEntryStatus(failedId)?.diagnostic : undefined
-          throw new Error(diag?.message ?? '数据库插件初始化失败')
+          throw new Error(diagnostic?.message ?? '数据库插件初始化失败')
         }
         return
       }
@@ -1112,7 +1129,7 @@ export function auditRuntimeCapabilities(
 ): readonly UnregisteredRuntimeCapabilityFinding[] {
   const permissions = readOptionalService<{
     readonly listCapabilities?: () => readonly { readonly id: string }[]
-  }>(kernel, 'permissions')
+  }>(kernel, PERMISSIONS_SERVICE_KEY)
   if (typeof permissions?.listCapabilities !== 'function') return []
 
   const registeredIds = new Set(permissions.listCapabilities().map((spec) => spec.id))
@@ -1123,10 +1140,12 @@ export function auditRuntimeCapabilities(
       readonly name: string
       readonly requiredCapabilities: readonly string[]
     }[]
-  }>(kernel, 'agent')
+  }>(kernel, AGENT_SERVICE_KEY)
   if (typeof agent?.listTools === 'function') {
     for (const tool of agent.listTools()) {
-      const missing = tool.requiredCapabilities.filter((cap) => !registeredIds.has(cap))
+      const missing = tool.requiredCapabilities.filter(
+        (capabilityId) => !registeredIds.has(capabilityId),
+      )
       if (missing.length > 0) {
         findings.push(
           Object.freeze({ source: 'tool', name: tool.name, missingCapabilities: missing }),
@@ -1140,11 +1159,13 @@ export function auditRuntimeCapabilities(
       readonly name: string
       readonly requiredCapabilities?: readonly string[]
     }[]
-  }>(kernel, 'commands')
+  }>(kernel, COMMANDS_SERVICE_KEY)
   if (typeof commands?.list === 'function') {
     for (const command of commands.list({ includeHidden: true })) {
-      const caps = command.requiredCapabilities ?? []
-      const missing = caps.filter((cap) => !registeredIds.has(cap))
+      const requiredCapabilities = command.requiredCapabilities ?? []
+      const missing = requiredCapabilities.filter(
+        (capabilityId) => !registeredIds.has(capabilityId),
+      )
       if (missing.length > 0) {
         findings.push(
           Object.freeze({ source: 'command', name: command.name, missingCapabilities: missing }),
@@ -1155,7 +1176,7 @@ export function auditRuntimeCapabilities(
 
   if (findings.length > 0) {
     kernel.root
-      .logger('bootstrap')
+      .logger(BOOTSTRAP_AUDIT_LOGGER_SCOPE)
       .warn(
         { unregisteredCapabilities: findings },
         `Detected ${String(findings.length)} tool/command(s) declaring unregistered requiredCapabilities (calls will fail closed until registered)`,
@@ -1225,18 +1246,14 @@ export async function startWorkerBootstrap(
       webuiPortOverride: options?.webuiPort,
       isWebuiForced: options?.isWebuiEnabled,
       onRequestL2Restart: (reason: string) => {
-        const timer = setTimeout(() => {
-          void handleL2Restart(reason).catch((error: unknown) => {
-            activeKernel?.root
-              .logger(WORKER_LOGGER_SCOPE)
-              .error({ err: error, reason }, 'failed to execute requested L2 restart')
-          })
-        }, L2_RESTART_DEFER_MS)
-        timer.unref?.()
+        scheduleDeferredL2Restart(() => activeKernel, handleL2Restart, reason)
       },
     },
     loaderOptions: {
       extraSearchDirs: [CLI_PACKAGE_ROOT],
+      ...(options?.mode !== undefined
+        ? { getWhenContext: () => createWhenContext(options.mode) }
+        : {}),
     },
     ...phaseHooks,
     auditGraceMs: options?.auditGraceMs,
@@ -1325,7 +1342,7 @@ function scrubInlineFatalSecrets(text: string): string {
 
 function scrubInlineFatalTree(value: unknown): unknown {
   if (typeof value === 'string') return scrubInlineFatalSecrets(value)
-  if (Array.isArray(value)) return value.map((item) => scrubInlineFatalTree(item))
+  if (Array.isArray(value)) return value.map((element) => scrubInlineFatalTree(element))
   if (!isPlainRecord(value)) return value
   const output: Record<string, unknown> = {}
   for (const [key, entryValue] of Object.entries(value)) {
@@ -1481,6 +1498,21 @@ function parseWorkerArgsOrReport(
   }
 }
 
+function reportFatalStartupError(
+  error: unknown,
+  redactor: SecretRedactor,
+  messagePrefix: string,
+  writeStderr: (line: string) => void,
+): void {
+  const message = scrubInlineFatalSecrets(redactor.redactString(formatCliError(error)))
+  sendIpcMessageToParent({
+    type: WorkerIpcMessageType.FATAL_SUMMARY,
+    code: FATAL_STARTUP_CODE,
+    message,
+  })
+  writeStderr(`${messagePrefix}：${message}`)
+}
+
 async function startWorkerForProcess(
   configPath: string,
   parsedArgs: ParsedWorkerArgs,
@@ -1503,6 +1535,7 @@ async function startWorkerForProcess(
       webuiHost: parsedArgs.webuiHost,
       webuiPort: parsedArgs.webuiPort,
       shouldWatchConfig: processOptions?.shouldWatchConfig,
+      mode: processOptions?.mode,
       prettyLogs: processOptions?.prettyLogs,
       logDestination: processOptions?.logDestination,
       mountControlPlane: (kernel) => {
@@ -1516,15 +1549,7 @@ async function startWorkerForProcess(
     })
     return runtime
   } catch (error: unknown) {
-    const message = scrubInlineFatalSecrets(
-      callbacks.getRedactor().redactString(formatCliError(error)),
-    )
-    sendIpcMessageToParent({
-      type: WorkerIpcMessageType.FATAL_SUMMARY,
-      code: FATAL_STARTUP_CODE,
-      message,
-    })
-    writeStderr(`启动失败：${message}`)
+    reportFatalStartupError(error, callbacks.getRedactor(), '启动失败', writeStderr)
     return null
   }
 }
@@ -1535,7 +1560,11 @@ async function executeControlledReloadShutdown(
   detachReadyHook: (() => void) | undefined,
   detachHandlers: (() => void) | undefined,
 ): Promise<ExitCode> {
-  sendIpcMessageToParent({ type: WorkerIpcMessageType.REQUEST_RELOAD, reason, tier: 'L2' })
+  sendIpcMessageToParent({
+    type: WorkerIpcMessageType.REQUEST_RELOAD,
+    reason,
+    tier: L2_RELOAD_TIER,
+  })
   detachReadyHook?.()
   const report = await liveRuntime.shutdown({
     reason: ShutdownReason.L2_RESTART,
@@ -1711,15 +1740,7 @@ export async function runWorkerProcess(
         writeStdout,
       })
     } catch (error: unknown) {
-      const message = scrubInlineFatalSecrets(
-        lifecycle.getRedactor().redactString(formatCliError(error)),
-      )
-      sendIpcMessageToParent({
-        type: WorkerIpcMessageType.FATAL_SUMMARY,
-        code: FATAL_STARTUP_CODE,
-        message,
-      })
-      writeStderr(`启动就绪钩子失败：${message}`)
+      reportFatalStartupError(error, lifecycle.getRedactor(), '启动就绪钩子失败', writeStderr)
       await runtime
         .shutdown({ reason: ShutdownReason.FATAL_ERROR, exitCode: ExitCode.FATAL_STARTUP })
         .catch(() => undefined)

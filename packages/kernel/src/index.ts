@@ -264,6 +264,7 @@ export {
   hasJsonPathConflict,
   mergeAndApplyJsoncEdits,
   readErrnoCode,
+  reorderJsoncArrayElements,
   type ThreeWayMergeOptions,
   type ThreeWayMergeResult,
   type WritePatchedConfigOptions,
@@ -368,6 +369,7 @@ export {
   validatePluginConfigWithSchema,
 } from './loader/schema-projector.ts'
 export {
+  createWhenContext,
   LoaderServiceImpl,
   type LoaderServiceOptions,
 } from './loader/service.ts'

@@ -49,6 +49,7 @@ const LOADER_SERVICE_KEY = 'loader' as const
 const CONFIG_SERVICE_KEY = 'config' as const
 const CONFIG_LOGGER_SCOPE = 'config'
 const FILTERS_SERVICE_KEY = 'filters' as const
+const INTERNAL_SERVICE_EVENT = 'internal/service' as const
 const LOADER_LOGGER_SCOPE = 'loader'
 const LOADER_EFFECT_LABEL = 'loader:reconciler'
 const ENTRY_SECRETS_EFFECT_PREFIX = 'loader:entry-secrets:'
@@ -60,7 +61,19 @@ const HTTP_STATUS_BAD_REQUEST = 400
 const HTTP_STATUS_NOT_FOUND = 404
 const NODE_MAJOR_PARSE_RADIX = 10
 const DEFAULT_NODE_MAJOR_FALLBACK = '24'
+const ELYSIA_MODE_ENV_KEY = 'ELYSIA_MODE'
 const PRODUCTION_NODE_ENV = 'production'
+const RUNTIME_MODE_PROD = 'prod' as const
+const RUNTIME_MODE_DEV = 'dev' as const
+const PRODUCTION_MODE_VALUES = new Set(['production', RUNTIME_MODE_PROD])
+const DEVELOPMENT_MODE_VALUES = new Set(['development', RUNTIME_MODE_DEV])
+const BOOT_STAGE_MOUNT_ORDER: readonly PluginBootStage[] = [
+  PluginBootStage.CONTROL_PLANE,
+  PluginBootStage.DATABASE,
+  PluginBootStage.BUSINESS,
+]
+
+type RuntimeMode = typeof RUNTIME_MODE_PROD | typeof RUNTIME_MODE_DEV
 
 /** Options accepted when mounting {@link LoaderServiceImpl}. */
 export interface LoaderServiceOptions {
@@ -89,19 +102,36 @@ interface ManagedEntrySlot {
   status: FiberStatus
   epoch: number
   reloadCount: number
-  whenMatched: boolean
+  isWhenMatched: boolean
   diagnostic: EntryDiagnostic | undefined
   updatedAt: number
 }
 
-function buildDefaultWhenContext(): WhenEvalContext {
+function resolveRuntimeMode(explicitMode?: RuntimeMode): RuntimeMode {
+  if (explicitMode !== undefined) return explicitMode
+  const rawElysiaMode = process.env[ELYSIA_MODE_ENV_KEY]?.trim().toLowerCase() ?? ''
+  if (PRODUCTION_MODE_VALUES.has(rawElysiaMode)) return RUNTIME_MODE_PROD
+  if (DEVELOPMENT_MODE_VALUES.has(rawElysiaMode)) return RUNTIME_MODE_DEV
+  return process.env.NODE_ENV === PRODUCTION_NODE_ENV ? RUNTIME_MODE_PROD : RUNTIME_MODE_DEV
+}
+
+/**
+ * Build the default whitelisted context for evaluating `entries[i].when` expressions.
+ *
+ * Checks an explicit override first, then `ELYSIA_MODE` (`production`/`prod` -> `'prod'`,
+ * `development`/`dev` -> `'dev'`), and falls back to `NODE_ENV`.
+ *
+ * @param mode - Optional explicit runtime mode override.
+ * @returns Whitelisted {@link WhenEvalContext} exposing `process.env` and runtime metadata.
+ */
+export function createWhenContext(mode?: RuntimeMode): WhenEvalContext {
   const majorToken = process.versions.node.split('.')[0] ?? DEFAULT_NODE_MAJOR_FALLBACK
   return {
     env: process.env,
     platform: process.platform,
     arch: process.arch,
     nodeMajor: Number.parseInt(majorToken, NODE_MAJOR_PARSE_RADIX),
-    mode: process.env.NODE_ENV === PRODUCTION_NODE_ENV ? 'prod' : 'dev',
+    mode: resolveRuntimeMode(mode),
     features: {},
   }
 }
@@ -117,8 +147,8 @@ interface DesiredEntriesOutcome {
 }
 
 type WhenConditionOutcome =
-  | { readonly ok: true; readonly matched: boolean }
-  | { readonly ok: false; readonly error: WhenEvalError }
+  | { readonly isOk: true; readonly isMatched: boolean }
+  | { readonly isOk: false; readonly error: WhenEvalError }
 
 function isZodSchemaLike(candidate: unknown): candidate is z.ZodType {
   return (
@@ -142,13 +172,13 @@ function evaluateEntryWhenCondition(
   whenContext: WhenEvalContext,
 ): WhenConditionOutcome {
   if (entry.when === undefined) {
-    return { ok: true, matched: true }
+    return { isOk: true, isMatched: true }
   }
   try {
-    return { ok: true, matched: isWhenExpressionSatisfied(entry.when, whenContext) }
+    return { isOk: true, isMatched: isWhenExpressionSatisfied(entry.when, whenContext) }
   } catch (error: unknown) {
     if (error instanceof WhenEvalError) {
-      return { ok: false, error }
+      return { isOk: false, error }
     }
     throw error
   }
@@ -171,7 +201,7 @@ function createManagedEntrySlot(
     status,
     epoch: 0,
     reloadCount: 0,
-    whenMatched: isWhenMatched,
+    isWhenMatched,
     diagnostic: undefined,
     updatedAt: Date.now(),
   }
@@ -259,6 +289,15 @@ function createDisposedRecordFromEntry(entry: ConfigEntry): EntryRuntimeRecord {
     : Object.freeze(baseRecord)
 }
 
+function createUnknownReloadEntryError(id: string): ElysiaError {
+  return new ElysiaError({
+    code: KernelErrorCode.RECONCILE_FAILED,
+    domain: ErrorDomain.KERNEL,
+    message: `Cannot reload unknown entry "${id}"`,
+    httpStatus: HTTP_STATUS_NOT_FOUND,
+  })
+}
+
 function toFrozenRuntimeRecord(slot: ManagedEntrySlot): EntryRuntimeRecord {
   syncSlotFromLiveFiber(slot)
   const baseRecord = {
@@ -266,7 +305,7 @@ function toFrozenRuntimeRecord(slot: ManagedEntrySlot): EntryRuntimeRecord {
     plugin: slot.entry.plugin,
     enabled: slot.entry.enabled,
     required: slot.entry.required ?? false,
-    whenMatched: slot.whenMatched,
+    whenMatched: slot.isWhenMatched,
     status: slot.status,
     epoch: slot.epoch,
     reloadCount: slot.reloadCount,
@@ -296,6 +335,7 @@ export class LoaderServiceImpl extends Service implements LoaderService {
   private readonly slots = new Map<string, ManagedEntrySlot>()
   private readonly mountedEntries = new Map<string, ConfigEntry>()
   private readonly disabledGroups = new Set<string>()
+  private readonly pendingFilterEntryIds = new Set<string>()
   private readonly inspectedPluginCache = new Map<string, KernelPlugin>()
   private readonly fiberToEntryId = new WeakMap<object, string>()
   private readonly reconcileMutex = new AsyncSerialMutex()
@@ -326,7 +366,20 @@ export class LoaderServiceImpl extends Service implements LoaderService {
       })
       this.aggregator.start()
 
+      const offService = this.ctx.on(INTERNAL_SERVICE_EVENT, (serviceName: string) => {
+        if (
+          serviceName !== FILTERS_SERVICE_KEY ||
+          this.isDisposing ||
+          this.pendingFilterEntryIds.size === 0 ||
+          this.ctx.get(FILTERS_SERVICE_KEY, true) === undefined
+        ) {
+          return
+        }
+        void this.wakePendingFilteredEntries()
+      })
+
       return async () => {
+        offService()
         this.aggregator?.stop()
         this.aggregator = null
         await this.disposeAllEntries()
@@ -352,15 +405,7 @@ export class LoaderServiceImpl extends Service implements LoaderService {
     entries: readonly ConfigEntry[],
     _options?: ReconcileEntriesOptions,
   ): Promise<ReconcileDiffSummary> {
-    if (this.isDisposing) {
-      return createEmptyReconcileSummary(Date.now())
-    }
-    return this.reconcileMutex.runExclusive(async () => {
-      if (this.isDisposing) {
-        return createEmptyReconcileSummary(Date.now())
-      }
-      return this.executeReconcile(entries)
-    })
+    return this.runReconcileExclusive(() => this.executeReconcile(entries))
   }
 
   /** Enable a configured entry by ID through `ctx.config.patch()`. */
@@ -522,13 +567,7 @@ export class LoaderServiceImpl extends Service implements LoaderService {
     stage: PluginBootStage,
     _options?: ReconcileEntriesOptions,
   ): Promise<ReconcileDiffSummary> {
-    if (this.isDisposing) {
-      return createEmptyReconcileSummary(Date.now())
-    }
-    return this.reconcileMutex.runExclusive(async () => {
-      if (this.isDisposing) {
-        return createEmptyReconcileSummary(Date.now())
-      }
+    return this.runReconcileExclusive(async () => {
       const stageEntries: ConfigEntry[] = []
       for (const entry of entries) {
         const entryStage = await this.resolveEntryBootStage(entry)
@@ -547,6 +586,7 @@ export class LoaderServiceImpl extends Service implements LoaderService {
         .filter((slot) => slot.bootStage === stage)
         .reverse()
       for (const slot of stageSlots) {
+        this.pendingFilterEntryIds.delete(slot.id)
         this.mountedEntries.delete(slot.id)
         await this.disposeSlotFiber(slot)
         this.slots.delete(slot.id)
@@ -653,6 +693,20 @@ export class LoaderServiceImpl extends Service implements LoaderService {
     })
   }
 
+  private async runReconcileExclusive(
+    task: () => Promise<ReconcileDiffSummary>,
+  ): Promise<ReconcileDiffSummary> {
+    if (this.isDisposing) {
+      return createEmptyReconcileSummary(Date.now())
+    }
+    return this.reconcileMutex.runExclusive(async () => {
+      if (this.isDisposing) {
+        return createEmptyReconcileSummary(Date.now())
+      }
+      return task()
+    })
+  }
+
   private resolveDisposingReloadRecord(id: string): EntryRuntimeRecord {
     const slot = this.slots.get(id)
     if (slot !== undefined) {
@@ -663,12 +717,7 @@ export class LoaderServiceImpl extends Service implements LoaderService {
     if (lastKnown !== undefined) {
       return createDisposedRecordFromEntry(lastKnown)
     }
-    throw new ElysiaError({
-      code: KernelErrorCode.RECONCILE_FAILED,
-      domain: ErrorDomain.KERNEL,
-      message: `Cannot reload unknown entry "${id}"`,
-      httpStatus: HTTP_STATUS_NOT_FOUND,
-    })
+    throw createUnknownReloadEntryError(id)
   }
 
   private async executeReloadEntryLocked(
@@ -677,12 +726,7 @@ export class LoaderServiceImpl extends Service implements LoaderService {
   ): Promise<EntryRuntimeRecord> {
     const slot = this.slots.get(id)
     if (slot === undefined) {
-      throw new ElysiaError({
-        code: KernelErrorCode.RECONCILE_FAILED,
-        domain: ErrorDomain.KERNEL,
-        message: `Cannot reload unknown entry "${id}"`,
-        httpStatus: HTTP_STATUS_NOT_FOUND,
-      })
+      throw createUnknownReloadEntryError(id)
     }
     if (!this.mountedEntries.has(id)) {
       throw new ElysiaError({
@@ -707,24 +751,99 @@ export class LoaderServiceImpl extends Service implements LoaderService {
     return toFrozenRuntimeRecord(slot)
   }
 
+  private recordLastKnownEntries(
+    entries: readonly ConfigEntry[],
+    onlyStage?: PluginBootStage,
+  ): void {
+    if (onlyStage === undefined) {
+      this.lastKnownEntries = entries
+    } else {
+      const mergedById = new Map<string, ConfigEntry>(
+        this.lastKnownEntries.map((entry) => [entry.id, entry]),
+      )
+      for (const entry of entries) {
+        mergedById.set(entry.id, entry)
+      }
+      this.lastKnownEntries = [...mergedById.values()]
+    }
+    this.hasReconciled = true
+  }
+
+  private async applyAddedEntries(
+    addedEntries: readonly ConfigEntry[],
+    stageByEntryId: ReadonlyMap<string, PluginBootStage>,
+    failedIds: string[],
+  ): Promise<boolean> {
+    const orderedAdded = [...addedEntries].sort(
+      (leftEntry, rightEntry) =>
+        BOOT_STAGE_MOUNT_ORDER.indexOf(
+          stageByEntryId.get(leftEntry.id) ?? PluginBootStage.BUSINESS,
+        ) -
+        BOOT_STAGE_MOUNT_ORDER.indexOf(
+          stageByEntryId.get(rightEntry.id) ?? PluginBootStage.BUSINESS,
+        ),
+    )
+
+    for (const addedEntry of orderedAdded) {
+      if (this.isDisposing) return false
+      const slot = this.ensureSlot(
+        addedEntry,
+        true,
+        stageByEntryId.get(addedEntry.id) ?? PluginBootStage.BUSINESS,
+      )
+      const isSuccess = await this.mountSlot(slot)
+      if (this.isDisposing) return false
+      this.mountedEntries.set(addedEntry.id, addedEntry)
+      if (!isSuccess) failedIds.push(addedEntry.id)
+    }
+    return true
+  }
+
+  private async applyUpdatedEntries(
+    updatedItems: readonly { readonly entry: ConfigEntry; readonly mode: EntryUpdateMode }[],
+    failedIds: string[],
+  ): Promise<boolean> {
+    for (const updateItem of updatedItems) {
+      if (this.isDisposing) return false
+      const previousEntry = this.mountedEntries.get(updateItem.entry.id)
+      const isSuccess = await this.applyEntryUpdate(
+        updateItem.entry,
+        updateItem.mode,
+        previousEntry,
+      )
+      if (this.isDisposing) return false
+      this.mountedEntries.set(updateItem.entry.id, updateItem.entry)
+      if (!isSuccess) failedIds.push(updateItem.entry.id)
+    }
+    return true
+  }
+
+  private refreshUnchangedEntries(
+    unchangedIds: readonly string[],
+    desiredEntries: ReadonlyMap<string, ConfigEntry>,
+  ): void {
+    for (const unchangedId of unchangedIds) {
+      const desired = desiredEntries.get(unchangedId)
+      if (desired === undefined) continue
+      const slot = this.slots.get(unchangedId)
+      if (slot !== undefined) {
+        const hasMetadataChange =
+          slot.entry.group !== desired.group || slot.entry.required !== desired.required
+        slot.entry = desired
+        if (hasMetadataChange) {
+          slot.updatedAt = Date.now()
+        }
+      }
+      this.mountedEntries.set(unchangedId, desired)
+    }
+  }
+
   private async executeReconcile(
     entries: readonly ConfigEntry[],
     onlyStage?: PluginBootStage,
   ): Promise<ReconcileDiffSummary> {
     const startedAt = Date.now()
-    if (onlyStage === undefined) {
-      this.lastKnownEntries = entries
-      this.hasReconciled = true
-    } else {
-      const mergedById = new Map<string, ConfigEntry>(
-        this.lastKnownEntries.map((item) => [item.id, item]),
-      )
-      for (const item of entries) {
-        mergedById.set(item.id, item)
-      }
-      this.lastKnownEntries = [...mergedById.values()]
-      this.hasReconciled = true
-    }
+    this.recordLastKnownEntries(entries, onlyStage)
 
     const stageByEntryId = new Map<string, PluginBootStage>()
     for (const entry of entries) {
@@ -762,46 +881,17 @@ export class LoaderServiceImpl extends Service implements LoaderService {
       failedIds.push(failedId)
     }
 
-    const stageOrder: readonly PluginBootStage[] = [
-      PluginBootStage.CONTROL_PLANE,
-      PluginBootStage.DATABASE,
-      PluginBootStage.BUSINESS,
-    ]
-    const orderedAdded = [...diffPlan.added].sort(
-      (a, b) =>
-        stageOrder.indexOf(stageByEntryId.get(a.id) ?? PluginBootStage.BUSINESS) -
-        stageOrder.indexOf(stageByEntryId.get(b.id) ?? PluginBootStage.BUSINESS),
-    )
+    const isAddCompleted = await this.applyAddedEntries(diffPlan.added, stageByEntryId, failedIds)
+    if (!isAddCompleted) return createEmptyReconcileSummary(startedAt)
 
-    for (const addedEntry of orderedAdded) {
-      if (this.isDisposing) return createEmptyReconcileSummary(startedAt)
-      const slot = this.ensureSlot(
-        addedEntry,
-        true,
-        stageByEntryId.get(addedEntry.id) ?? PluginBootStage.BUSINESS,
-      )
-      const isSuccess = await this.mountSlot(slot)
-      if (this.isDisposing) return createEmptyReconcileSummary(startedAt)
-      this.mountedEntries.set(addedEntry.id, addedEntry)
-      if (!isSuccess) failedIds.push(addedEntry.id)
-    }
+    const isUpdateCompleted = await this.applyUpdatedEntries(diffPlan.updated, failedIds)
+    if (!isUpdateCompleted) return createEmptyReconcileSummary(startedAt)
 
-    for (const updateItem of diffPlan.updated) {
-      if (this.isDisposing) return createEmptyReconcileSummary(startedAt)
-      const previousEntry = this.mountedEntries.get(updateItem.entry.id)
-      const isSuccess = await this.applyEntryUpdate(
-        updateItem.entry,
-        updateItem.mode,
-        previousEntry,
-      )
-      if (this.isDisposing) return createEmptyReconcileSummary(startedAt)
-      this.mountedEntries.set(updateItem.entry.id, updateItem.entry)
-      if (!isSuccess) failedIds.push(updateItem.entry.id)
-    }
+    this.refreshUnchangedEntries(diffPlan.unchanged, desiredEntries)
 
     return Object.freeze({
       added: diffPlan.added.map((entry) => entry.id),
-      updated: diffPlan.updated.map((item) => item.entry.id),
+      updated: diffPlan.updated.map((updateItem) => updateItem.entry.id),
       removed: diffPlan.removed,
       unchanged: diffPlan.unchanged,
       failed: Object.freeze(failedIds),
@@ -814,7 +904,7 @@ export class LoaderServiceImpl extends Service implements LoaderService {
     stageByEntryId: ReadonlyMap<string, PluginBootStage>,
     onlyStage?: PluginBootStage,
   ): DesiredEntriesOutcome {
-    const whenContext = (this.options.getWhenContext ?? buildDefaultWhenContext)()
+    const whenContext = (this.options.getWhenContext ?? createWhenContext)()
     const desired = new Map<string, ConfigEntry>()
     const whenFailures = new Map<string, WhenEntryFailure>()
     const presentIds = new Set<string>()
@@ -823,17 +913,17 @@ export class LoaderServiceImpl extends Service implements LoaderService {
       presentIds.add(entry.id)
       const isGroupDisabled = entry.group !== undefined && this.disabledGroups.has(entry.group)
       const whenOutcome = evaluateEntryWhenCondition(entry, whenContext)
-      if (!whenOutcome.ok) {
+      if (!whenOutcome.isOk) {
         whenFailures.set(entry.id, { entry, error: whenOutcome.error })
         continue
       }
-      if (entry.enabled && !isGroupDisabled && whenOutcome.matched) {
+      if (entry.enabled && !isGroupDisabled && whenOutcome.isMatched) {
         desired.set(entry.id, entry)
         continue
       }
       this.recordInactiveSlot(
         entry,
-        whenOutcome.matched,
+        whenOutcome.isMatched,
         stageByEntryId.get(entry.id) ?? PluginBootStage.BUSINESS,
       )
     }
@@ -869,7 +959,7 @@ export class LoaderServiceImpl extends Service implements LoaderService {
     }
     slot.entry = entry
     slot.bootStage = bootStage
-    slot.whenMatched = isWhenMatched
+    slot.isWhenMatched = isWhenMatched
     if (slot.fiber === null && slot.status === FiberStatus.FAILED) {
       slot.status = FiberStatus.DISPOSED
       slot.diagnostic = undefined
@@ -886,7 +976,7 @@ export class LoaderServiceImpl extends Service implements LoaderService {
     if (existing !== undefined) {
       existing.entry = entry
       existing.bootStage = bootStage
-      existing.whenMatched = isWhenMatched
+      existing.isWhenMatched = isWhenMatched
       return existing
     }
     const created = createManagedEntrySlot(entry, FiberStatus.PENDING, isWhenMatched, bootStage)
@@ -898,6 +988,7 @@ export class LoaderServiceImpl extends Service implements LoaderService {
     entryId: string,
     allEntries: readonly ConfigEntry[],
   ): Promise<void> {
+    this.pendingFilterEntryIds.delete(entryId)
     this.mountedEntries.delete(entryId)
     const slot = this.slots.get(entryId)
     if (slot === undefined) return
@@ -942,7 +1033,7 @@ export class LoaderServiceImpl extends Service implements LoaderService {
   ): Promise<boolean> {
     if (previousConfig === undefined || slot.pluginExport === null) return false
     const onConfigUpdate = (
-      slot.pluginExport as { readonly onConfigUpdate?: (cfg: unknown) => Awaitable<void> }
+      slot.pluginExport as { readonly onConfigUpdate?: (config: unknown) => Awaitable<void> }
     ).onConfigUpdate
     if (typeof onConfigUpdate !== 'function') return false
 
@@ -1044,33 +1135,80 @@ export class LoaderServiceImpl extends Service implements LoaderService {
     }
   }
 
+  private recordSlotTransition(
+    slot: ManagedEntrySlot,
+    previousStatus: FiberStatus | null,
+    currentStatus: FiberStatus,
+    missingServices: readonly string[],
+    errorMessage?: string,
+  ): void {
+    this.aggregator?.recordTransition({
+      entryId: slot.id,
+      plugin: slot.entry.plugin,
+      group: slot.entry.group,
+      previousStatus,
+      currentStatus,
+      epoch: slot.epoch,
+      missingServices,
+      ...(errorMessage !== undefined ? { errorMessage } : {}),
+    })
+  }
+
   private resolveMountContext(slot: ManagedEntrySlot): Context | null {
-    const baseCtx = this.options.stageMountContexts?.[slot.bootStage] ?? this.ctx
+    const baseContext = this.options.stageMountContexts?.[slot.bootStage] ?? this.ctx
     const filterService = this.ctx.get(FILTERS_SERVICE_KEY, true) as FilterScopeProvider | undefined
     if (slot.entry.filter === undefined) {
       return filterService !== undefined && slot.bootStage === PluginBootStage.BUSINESS
-        ? filterService.scope(baseCtx, undefined, slot.id)
-        : baseCtx
+        ? filterService.scope(baseContext, undefined, slot.id)
+        : baseContext
     }
 
     // Fail-closed: never widen a filtered entry to unscoped global context if ctx.filters is absent.
     if (filterService === undefined) {
+      this.pendingFilterEntryIds.add(slot.id)
       const previousStatus = slot.status
       slot.status = FiberStatus.PENDING
       slot.diagnostic = createMissingFiltersDiagnostic()
       slot.updatedAt = Date.now()
-      this.aggregator?.recordTransition({
-        entryId: slot.id,
-        plugin: slot.entry.plugin,
-        group: slot.entry.group,
-        previousStatus,
-        currentStatus: FiberStatus.PENDING,
-        epoch: slot.epoch,
-        missingServices: [FILTERS_SERVICE_KEY],
-      })
+      this.recordSlotTransition(slot, previousStatus, FiberStatus.PENDING, [FILTERS_SERVICE_KEY])
       return null
     }
-    return filterService.scope(baseCtx, slot.entry.filter, slot.id)
+    return filterService.scope(baseContext, slot.entry.filter, slot.id)
+  }
+
+  private async wakePendingFilteredEntries(): Promise<void> {
+    await this.reconcileMutex.runExclusive(async () => {
+      if (this.isDisposing || this.ctx.get(FILTERS_SERVICE_KEY, true) === undefined) return
+      const candidateIds = [...this.pendingFilterEntryIds]
+      for (const entryId of candidateIds) {
+        if (this.isDisposing) return
+        this.pendingFilterEntryIds.delete(entryId)
+        const mountedEntry = this.mountedEntries.get(entryId)
+        const slot = this.slots.get(entryId)
+        if (
+          mountedEntry === undefined ||
+          !mountedEntry.enabled ||
+          slot === undefined ||
+          slot.fiber !== null ||
+          slot.status !== FiberStatus.PENDING
+        ) {
+          continue
+        }
+        const previousStatus = slot.status
+        const isSuccess = await this.mountSlot(slot)
+        if (this.isDisposing) return
+        this.mountedEntries.set(entryId, slot.entry)
+        if (isSuccess && slot.status !== previousStatus) {
+          this.recordSlotTransition(
+            slot,
+            previousStatus,
+            slot.status,
+            slot.diagnostic?.missingServices ?? [],
+          )
+        }
+      }
+      this.aggregator?.flush()
+    })
   }
 
   private async mountFiberAndSettle(
@@ -1079,6 +1217,7 @@ export class LoaderServiceImpl extends Service implements LoaderService {
     pluginExport: KernelPlugin,
   ): Promise<boolean> {
     if (this.isDisposing) return false
+    this.pendingFilterEntryIds.delete(slot.id)
     try {
       const mountedFiber = mountContext.registry.plugin(
         pluginExport as never,
@@ -1089,15 +1228,12 @@ export class LoaderServiceImpl extends Service implements LoaderService {
 
       if (toFiberStatus(mountedFiber.state) === FiberStatus.PENDING) {
         syncSlotFromLiveFiber(slot)
-        this.aggregator?.recordTransition({
-          entryId: slot.id,
-          plugin: slot.entry.plugin,
-          group: slot.entry.group,
-          previousStatus: null,
-          currentStatus: FiberStatus.PENDING,
-          epoch: slot.epoch,
-          missingServices: slot.diagnostic?.missingServices ?? [],
-        })
+        this.recordSlotTransition(
+          slot,
+          null,
+          FiberStatus.PENDING,
+          slot.diagnostic?.missingServices ?? [],
+        )
         return true
       }
 
@@ -1127,16 +1263,7 @@ export class LoaderServiceImpl extends Service implements LoaderService {
     this.ctx
       .logger(LOADER_LOGGER_SCOPE)
       .error({ err: error, entryId: slot.id, plugin: slot.entry.plugin }, diagnostic.message)
-    this.aggregator?.recordTransition({
-      entryId: slot.id,
-      plugin: slot.entry.plugin,
-      group: slot.entry.group,
-      previousStatus,
-      currentStatus: FiberStatus.FAILED,
-      epoch: slot.epoch,
-      missingServices: [],
-      errorMessage: diagnostic.message,
-    })
+    this.recordSlotTransition(slot, previousStatus, FiberStatus.FAILED, [], diagnostic.message)
   }
 
   private async disposeSlotFiber(slot: ManagedEntrySlot): Promise<void> {
@@ -1162,6 +1289,7 @@ export class LoaderServiceImpl extends Service implements LoaderService {
     for (const slot of orderedSlots) {
       await this.disposeSlotFiber(slot)
     }
+    this.pendingFilterEntryIds.clear()
     this.slots.clear()
     this.mountedEntries.clear()
   }

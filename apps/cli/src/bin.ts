@@ -45,6 +45,8 @@ const CLI_ARG_OFFSET = 2
 const CURRENT_CLI_ENTRY_SCRIPT = fileURLToPath(import.meta.url)
 const START_SUBCOMMAND_NAME = 'start'
 const NO_SUPERVISOR_FLAG = '--no-supervisor'
+const PROD_WHEN_MODE = 'prod' as const
+const PRODUCTION_SUPERVISOR_MODE = 'production' as const
 const HELP_TEXT = `Elysia-AI CLI (${CLI_VERSION})
 
 用法:
@@ -167,22 +169,25 @@ async function routeConfigSubcommand(
   ctx: CliDispatchContext,
 ): Promise<ExitCode> {
   const [action, ...rest] = subArgs
-  const io = { cwd: ctx.cwd, writeStdout: ctx.writeStdout, writeStderr: ctx.writeStderr }
+  const ioOptions = { cwd: ctx.cwd, writeStdout: ctx.writeStdout, writeStderr: ctx.writeStderr }
   if (action === 'validate') {
     const parsed = parseConfigValidateArgs(rest)
-    const result = await runConfigValidateCommand({ ...parsed, ...io, env: ctx.env })
+    const result = await runConfigValidateCommand({ ...parsed, ...ioOptions, env: ctx.env })
     return result.exitCode
   }
   if (action === 'diff') {
-    const result = await runConfigDiffCommand({ ...parseConfigDiffArgs(rest), ...io })
+    const result = await runConfigDiffCommand({ ...parseConfigDiffArgs(rest), ...ioOptions })
     return result.exitCode
   }
   if (action === 'rollback') {
-    const result = await runConfigRollbackCommand({ ...parseConfigRollbackArgs(rest), ...io })
+    const result = await runConfigRollbackCommand({
+      ...parseConfigRollbackArgs(rest),
+      ...ioOptions,
+    })
     return result.exitCode
   }
   if (action === 'migrate') {
-    const result = await runConfigMigrateCommand({ ...parseConfigMigrateArgs(rest), ...io })
+    const result = await runConfigMigrateCommand({ ...parseConfigMigrateArgs(rest), ...ioOptions })
     return result.exitCode
   }
   ctx.writeStderr(
@@ -196,7 +201,7 @@ async function routeSecretSubcommand(
   ctx: CliDispatchContext,
 ): Promise<ExitCode> {
   const [action, ...rest] = subArgs
-  const common = {
+  const sharedOptions = {
     cwd: ctx.cwd,
     env: ctx.env,
     platform: ctx.platform,
@@ -206,13 +211,16 @@ async function routeSecretSubcommand(
   if (action === 'set') {
     const result = await runSecretSetCommand({
       ...parseSecretSetArgs(rest),
-      ...common,
+      ...sharedOptions,
       readStdin: ctx.readStdin,
     })
     return result.exitCode
   }
   if (action === 'migrate') {
-    const result = await runSecretMigrateCommand({ ...parseSecretMigrateArgs(rest), ...common })
+    const result = await runSecretMigrateCommand({
+      ...parseSecretMigrateArgs(rest),
+      ...sharedOptions,
+    })
     return result.exitCode
   }
   ctx.writeStderr(`未知 secret 子命令："${action ?? ''}"（支持：set | migrate）`)
@@ -227,6 +235,7 @@ async function routeStartCommand(
   if (parsed.isSupervisorDisabled) {
     return runWorkerProcess(args, {
       cwd: ctx.cwd,
+      mode: PROD_WHEN_MODE,
       writeStdout: ctx.writeStdout,
       writeStderr: ctx.writeStderr,
     })
@@ -234,7 +243,7 @@ async function routeStartCommand(
   const supervisor = new ProcessSupervisor({
     entryScript: CURRENT_CLI_ENTRY_SCRIPT,
     workerArgs: [START_SUBCOMMAND_NAME, NO_SUPERVISOR_FLAG, ...args],
-    mode: 'production',
+    mode: PRODUCTION_SUPERVISOR_MODE,
     cwd: ctx.cwd,
     writeStdout: ctx.writeStdout,
     writeStderr: ctx.writeStderr,
@@ -247,17 +256,17 @@ async function dispatchRuntimeCommand(
   rest: readonly string[],
   ctx: CliDispatchContext,
 ): Promise<ExitCode | null> {
-  const io = { cwd: ctx.cwd, writeStdout: ctx.writeStdout, writeStderr: ctx.writeStderr }
+  const ioOptions = { cwd: ctx.cwd, writeStdout: ctx.writeStdout, writeStderr: ctx.writeStderr }
   if (command === 'init') {
-    return (await runInitCommand({ ...parseInitArgs(rest, ctx.cwd), ...io })).exitCode
+    return (await runInitCommand({ ...parseInitArgs(rest, ctx.cwd), ...ioOptions })).exitCode
   }
   if (command === 'start') return routeStartCommand(rest, ctx)
   if (command === 'dev') {
-    return runDevCommand(rest, { ...io, supervisorEntryScript: CURRENT_CLI_ENTRY_SCRIPT })
+    return runDevCommand(rest, { ...ioOptions, supervisorEntryScript: CURRENT_CLI_ENTRY_SCRIPT })
   }
   if (command === 'web') {
     return runWebCommand(rest, {
-      ...io,
+      ...ioOptions,
       supervisorEntryScript: CURRENT_CLI_ENTRY_SCRIPT,
       openBrowser: ctx.openBrowser,
       platform: ctx.platform,
@@ -273,7 +282,7 @@ async function dispatchSubcommand(
 ): Promise<ExitCode | null> {
   const runtimeExit = await dispatchRuntimeCommand(command, rest, ctx)
   if (runtimeExit !== null) return runtimeExit
-  const common = {
+  const sharedOptions = {
     cwd: ctx.cwd,
     env: ctx.env,
     writeStdout: ctx.writeStdout,
@@ -282,11 +291,12 @@ async function dispatchSubcommand(
   if (command === 'config') return routeConfigSubcommand(rest, ctx)
   if (command === 'secret') return routeSecretSubcommand(rest, ctx)
   if (command === 'backup') {
-    return (await runBackupCommand({ ...parseBackupArgs(rest), ...common, platform: ctx.platform }))
-      .exitCode
+    return (
+      await runBackupCommand({ ...parseBackupArgs(rest), ...sharedOptions, platform: ctx.platform })
+    ).exitCode
   }
   if (command === 'doctor') {
-    return (await runDoctorCommand({ ...parseDoctorArgs(rest), ...common })).exitCode
+    return (await runDoctorCommand({ ...parseDoctorArgs(rest), ...sharedOptions })).exitCode
   }
   if (command === 'plugin') {
     return runPluginSubcommand(rest, {
@@ -296,13 +306,15 @@ async function dispatchSubcommand(
     })
   }
   if (command === 'export-session') {
-    return (await runExportSessionCommand({ ...parseExportSessionArgs(rest), ...common })).exitCode
+    return (await runExportSessionCommand({ ...parseExportSessionArgs(rest), ...sharedOptions }))
+      .exitCode
   }
   if (command === 'identity') {
     const [subcommand, ...subRest] = rest
     if (subcommand === 'rebind-failures') {
-      return (await runIdentityRebindCommand({ ...parseIdentityRebindArgs(subRest), ...common }))
-        .exitCode
+      return (
+        await runIdentityRebindCommand({ ...parseIdentityRebindArgs(subRest), ...sharedOptions })
+      ).exitCode
     }
     throw createCliUsageError(
       `未知 identity 子命令："${subcommand ?? '<empty>'}"，支持：rebind-failures`,

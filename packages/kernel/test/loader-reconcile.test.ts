@@ -10,6 +10,7 @@ import {
   ConfigServiceImpl,
   type Context,
   createKernel,
+  createWhenContext,
   type DynamicModuleImporter,
   definePlugin,
   ElysiaError,
@@ -33,6 +34,8 @@ const INITIAL_COOLDOWN = 1000
 const UPDATED_COOLDOWN = 5000
 const STATUS_DEBOUNCE_ZERO = 0
 const AUDIT_GRACE_ZERO = 0
+const WAKE_FILTER_SETTLE_MS = 25
+const METADATA_TICK_MS = 5
 const PAGE_LIMIT_TWO = 2
 const HTTP_BAD_REQUEST = 400
 const SILENT_LOG_SINK = { write(): void {} }
@@ -82,6 +85,20 @@ function makeEntry(overrides: Partial<ConfigEntry> & { readonly id: string }): C
     required: false,
     config: {},
     ...overrides,
+  }
+}
+
+function waitMs(durationMs: number): Promise<void> {
+  return new Promise((resolveTick) => {
+    setTimeout(resolveTick, durationMs)
+  })
+}
+
+function restoreEnvVar(key: string, previousValue: string | undefined): void {
+  if (previousValue === undefined) {
+    delete process.env[key]
+  } else {
+    process.env[key] = previousValue
   }
 }
 
@@ -220,7 +237,7 @@ describe('LoaderService minimal diff, error isolation, fail-closed filter, and s
       cursor: pageOne.nextCursor ?? undefined,
       limit: PAGE_LIMIT_TWO,
     })
-    expect(pageTwo.items.map((item) => item.id)).toEqual(['entry-c'])
+    expect(pageTwo.items.map((record) => record.id)).toEqual(['entry-c'])
     expect(pageTwo.nextCursor).toBeNull()
   })
 
@@ -318,17 +335,17 @@ describe('LoaderService minimal diff, error isolation, fail-closed filter, and s
 
     // auditPending() accurately enumerates broken, sync-zod-fail, pending-dep, and fail-closed filtered entries.
     const audited = await loader.auditPending(AUDIT_GRACE_ZERO)
-    expect(audited.map((item) => item.id)).toEqual(
+    expect(audited.map((record) => record.id)).toEqual(
       expect.arrayContaining(['broken', 'sync-zod-fail', 'pending-dep', 'filtered']),
     )
-    const pendingDepRecord = audited.find((item) => item.id === 'pending-dep')
+    const pendingDepRecord = audited.find((record) => record.id === 'pending-dep')
     expect(pendingDepRecord?.diagnostic?.missingServices).toEqual(['missingService'])
 
     // Every tracked entry appears in plugin/status-changed with pure string FiberStatus values.
     const latestStatusByEntry = new Map<string, FiberStatus>()
-    for (const item of statusEvents.flatMap((event) => event.changes)) {
-      expect(typeof item.currentStatus).toBe('string')
-      latestStatusByEntry.set(item.entryId, item.currentStatus)
+    for (const changeItem of statusEvents.flatMap((event) => event.changes)) {
+      expect(typeof changeItem.currentStatus).toBe('string')
+      latestStatusByEntry.set(changeItem.entryId, changeItem.currentStatus)
     }
     expect(latestStatusByEntry.get('healthy')).toBe(FiberStatus.ACTIVE)
     expect(latestStatusByEntry.get('broken')).toBe(FiberStatus.FAILED)
@@ -336,11 +353,15 @@ describe('LoaderService minimal diff, error isolation, fail-closed filter, and s
     expect(latestStatusByEntry.get('pending-dep')).toBe(FiberStatus.PENDING)
     expect(latestStatusByEntry.get('filtered')).toBe(FiberStatus.PENDING)
 
-    // Once ctx.filters mounts, reloading the fail-closed pending entry scopes and activates it cleanly.
+    // Once ctx.filters mounts, pending filtered entries auto-activate (K02) and explicit reload remounts cleanly.
     await Promise.resolve(kernel.mountRootChild(RootChildGroup.BUSINESS, MockFilterService))
+    await waitMs(WAKE_FILTER_SETTLE_MS)
+    expect(loader.getEntryStatus('filtered')?.status).toBe(FiberStatus.ACTIVE)
+    expect(filteredApplyCount).toBe(1)
+
     const reloaded = await loader.reloadEntry('filtered')
     expect(reloaded.status).toBe(FiberStatus.ACTIVE)
-    expect(filteredApplyCount).toBe(1)
+    expect(filteredApplyCount).toBe(2)
   })
 
   it('blocks disallowed protocol schemes/traversal and runs P0->P4 bootstrapKernel with L0 log watch & rollback', async () => {
@@ -550,5 +571,148 @@ describe('LoaderService minimal diff, error isolation, fail-closed filter, and s
     expect(loader.getEntryStatus('healthy-before')?.diagnostic).toBeUndefined()
     expect(mountedIds).toContain('virtual:healthy-before')
     expect(mountedIds).toContain('virtual:healthy-after')
+  })
+
+  it('K01: resolves when-context mode from explicit override, ELYSIA_MODE, and NODE_ENV fallback', () => {
+    const previousElysiaMode = process.env.ELYSIA_MODE
+    const previousNodeEnv = process.env.NODE_ENV
+    try {
+      process.env.NODE_ENV = 'development'
+      process.env.ELYSIA_MODE = 'production'
+      expect(createWhenContext().mode).toBe('prod')
+      expect(createWhenContext('dev').mode).toBe('dev')
+
+      process.env.ELYSIA_MODE = 'prod'
+      expect(createWhenContext().mode).toBe('prod')
+
+      process.env.ELYSIA_MODE = 'development'
+      process.env.NODE_ENV = 'production'
+      expect(createWhenContext().mode).toBe('dev')
+
+      process.env.ELYSIA_MODE = 'dev'
+      expect(createWhenContext().mode).toBe('dev')
+
+      delete process.env.ELYSIA_MODE
+      expect(createWhenContext().mode).toBe('prod')
+      expect(createWhenContext().env).toBe(process.env)
+    } finally {
+      restoreEnvVar('ELYSIA_MODE', previousElysiaMode)
+      restoreEnvVar('NODE_ENV', previousNodeEnv)
+    }
+  })
+
+  it('K02: wakes pending filtered entries automatically once filters service mounts', async () => {
+    const workspaceDir = await createTempWorkspaceDir()
+    const configPath = path.join(workspaceDir, CONFIG_FILENAME)
+    await writeFile(configPath, '{"schemaVersion": 1}\n', UTF8_ENCODING)
+
+    let mountCount = 0
+    const moduleImporter: DynamicModuleImporter = async (specifier) => ({
+      default: definePlugin({
+        name: specifier,
+        apply() {
+          mountCount += 1
+        },
+      }),
+    })
+
+    const kernel = createSilentKernel(workspaceDir)
+    await Promise.resolve(
+      kernel.mountRootChild(RootChildGroup.CONTROL_PLANE, ConfigServiceImpl, { configPath }),
+    )
+    await Promise.resolve(
+      kernel.mountRootChild(RootChildGroup.CONTROL_PLANE, LoaderServiceImpl, {
+        rootDir: workspaceDir,
+        moduleImporter,
+        statusDebounceMs: STATUS_DEBOUNCE_ZERO,
+      }),
+    )
+
+    const statusEvents: PluginStatusChangedEvent[] = []
+    kernel.root.on('plugin/status-changed', (event) => statusEvents.push(event))
+
+    const loader = kernel.root.get('loader', true) as LoaderServiceImpl
+    const filteredEntry = makeEntry({
+      id: 'filtered-late',
+      filter: { guildId: 'g-1' },
+    })
+    await loader.reconcile([filteredEntry])
+
+    expect(loader.getEntryStatus('filtered-late')?.status).toBe(FiberStatus.PENDING)
+    expect(mountCount).toBe(0)
+
+    await Promise.resolve(kernel.mountRootChild(RootChildGroup.BUSINESS, MockFilterService))
+    // Allow serialized wake task queued under reconcileMutex to settle.
+    await waitMs(WAKE_FILTER_SETTLE_MS)
+    await loader.auditPending(AUDIT_GRACE_ZERO)
+
+    expect(loader.getEntryStatus('filtered-late')?.status).toBe(FiberStatus.ACTIVE)
+    expect(mountCount).toBe(1)
+    expect(
+      statusEvents.some((event) =>
+        event.changes.some(
+          (change) =>
+            change.entryId === 'filtered-late' && change.currentStatus === FiberStatus.ACTIVE,
+        ),
+      ),
+    ).toBe(true)
+  })
+
+  it('K05: refreshes slot metadata for unchanged entries without remounting their fiber', async () => {
+    const workspaceDir = await createTempWorkspaceDir()
+    const configPath = path.join(workspaceDir, CONFIG_FILENAME)
+    await writeFile(configPath, '{"schemaVersion": 1}\n', UTF8_ENCODING)
+
+    let mountCount = 0
+    const moduleImporter: DynamicModuleImporter = async (specifier) => ({
+      default: definePlugin({
+        name: specifier,
+        apply() {
+          mountCount += 1
+        },
+      }),
+    })
+
+    const kernel = createSilentKernel(workspaceDir)
+    await Promise.resolve(
+      kernel.mountRootChild(RootChildGroup.CONTROL_PLANE, ConfigServiceImpl, { configPath }),
+    )
+    await Promise.resolve(
+      kernel.mountRootChild(RootChildGroup.CONTROL_PLANE, LoaderServiceImpl, {
+        rootDir: workspaceDir,
+        moduleImporter,
+        statusDebounceMs: STATUS_DEBOUNCE_ZERO,
+      }),
+    )
+
+    const loader = kernel.root.get('loader', true) as LoaderServiceImpl
+    await loader.reconcile([
+      makeEntry({
+        id: 'stable-meta',
+        group: 'alpha',
+        required: false,
+        config: { cooldownMs: INITIAL_COOLDOWN },
+      }),
+    ])
+    const initialUid = loader.getEntryFiberUid('stable-meta')
+    const initialUpdatedAt = loader.getEntryStatus('stable-meta')?.updatedAt ?? 0
+
+    await waitMs(METADATA_TICK_MS)
+    const summary = await loader.reconcile([
+      makeEntry({
+        id: 'stable-meta',
+        group: 'beta',
+        required: true,
+        config: { cooldownMs: INITIAL_COOLDOWN },
+      }),
+    ])
+
+    expect(summary.unchanged).toEqual(['stable-meta'])
+    expect(mountCount).toBe(1)
+    expect(loader.getEntryFiberUid('stable-meta')).toBe(initialUid)
+    const updatedRecord = loader.getEntryStatus('stable-meta')
+    expect(updatedRecord?.group).toBe('beta')
+    expect(updatedRecord?.required).toBe(true)
+    expect((updatedRecord?.updatedAt ?? 0) >= initialUpdatedAt).toBe(true)
   })
 })
