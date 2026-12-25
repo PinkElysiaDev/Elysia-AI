@@ -219,27 +219,25 @@ export function useWorkbenchDraftConfig(params: UseWorkbenchDraftConfigParams) {
   const prevSyncedKeyRef = useRef<string | null>(null)
   const isDirtyRef = useRef(isDirty)
   isDirtyRef.current = isDirty
-  const postSaveSyncNonceRef = useRef(0)
-  const handledPostSaveSyncNonceRef = useRef(0)
-  const [postSaveSyncNonce, setPostSaveSyncNonce] = useState(0)
+  const shouldSyncAfterSaveRef = useRef(false)
 
   useEffect(() => {
     if (draftSyncKey === null) return
     const isSameTarget = prevSyncedKeyRef.current === draftSyncKey
-    const isPostSaveSync = postSaveSyncNonce > handledPostSaveSyncNonceRef.current
+    const isPostSaveSync = shouldSyncAfterSaveRef.current
     if (isSameTarget && !isPostSaveSync && isDirtyRef.current) return
     prevSyncedKeyRef.current = draftSyncKey
-    handledPostSaveSyncNonceRef.current = postSaveSyncNonce
+    shouldSyncAfterSaveRef.current = false
     setDraftConfig(JSON.parse(serverConfigSerialized) as Record<string, unknown>)
     setRawJsonText(serverConfigSerialized)
     setJsonParseError(null)
-    // Keep the applied-impact banner when syncing immediately after a save mutation.
+    // Keep the applied-impact banner when syncing once the refreshed server snapshot arrives.
     if (!isPostSaveSync) onClearPreview()
     if (!isSameTarget) {
       setIsJsonSourceOpen(false)
       setIsSchemaFallback(false)
     }
-  }, [draftSyncKey, onClearPreview, postSaveSyncNonce, serverConfigSerialized])
+  }, [draftSyncKey, onClearPreview, serverConfigSerialized])
 
   const unsavedChanges = useMemo<readonly UnsavedDraftChangeItem[]>(() => {
     if (!isDirty) return []
@@ -278,14 +276,13 @@ export function useWorkbenchDraftConfig(params: UseWorkbenchDraftConfigParams) {
   }
 
   const markPostSaveSync = useCallback((): void => {
-    postSaveSyncNonceRef.current += 1
+    shouldSyncAfterSaveRef.current = true
     useStudioStore.getState().removeUnsavedDraft(draftSourceId)
-    setPostSaveSyncNonce(postSaveSyncNonceRef.current)
   }, [draftSourceId])
 
   const handleDraftConfigChange = useCallback(
     (next: Record<string, unknown>): void => {
-      handledPostSaveSyncNonceRef.current = postSaveSyncNonceRef.current
+      shouldSyncAfterSaveRef.current = false
       setDraftConfig(next)
       setRawJsonText(JSON.stringify(next, null, JSON_INDENT_SPACES))
       setJsonParseError(null)
@@ -295,7 +292,7 @@ export function useWorkbenchDraftConfig(params: UseWorkbenchDraftConfigParams) {
   )
 
   const handleRawJsonChange = (text: string): void => {
-    handledPostSaveSyncNonceRef.current = postSaveSyncNonceRef.current
+    shouldSyncAfterSaveRef.current = false
     setRawJsonText(text)
     const parsedResult = parseDraftConfigJson(text)
     if (!parsedResult.isOk) {
