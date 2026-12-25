@@ -26,22 +26,93 @@ const JSON_ERROR_SUMMARY = '存在语法错误，尚未解析'
 const LOCATE_PULSE_CLASS = 'studio-locate-pulse'
 const LOCATE_PULSE_DURATION_MS = 1_600
 const DEFAULT_LOCATE_DELAY_MS = 100
+const SCROLL_OVERFLOW_Y_PATTERN = /(?:auto|scroll|overlay)/
+const MAIN_ELEMENT_TAG_NAME = 'MAIN'
+const SECTION_SCROLL_TOP_OFFSET_PX = 24
+const TALL_FIELD_VIEWPORT_RATIO = 0.75
 const FOCUSABLE_CONTROL_SELECTOR =
   'input:not(:disabled), textarea:not(:disabled), select:not(:disabled), button[role="switch"]:not(:disabled)'
 
+/** Vertical alignment mode used when scrolling a located element into its scroll container. */
+export type ScrollLocateAlign = 'start' | 'center'
+
+/** Options accepted by {@link highlightAndScrollElement}. */
+export interface HighlightAndScrollOptions {
+  /** When `true`, moves keyboard focus to the element or its first enabled form control. */
+  readonly shouldFocus?: boolean
+  /** Vertical alignment mode inside the nearest scrollable container (`'start'` for sections, `'center'` for fields). */
+  readonly align?: ScrollLocateAlign
+}
+
+/** Options accepted by {@link scrollAndPulseElement}. */
+export interface ScrollAndPulseOptions extends HighlightAndScrollOptions {
+  /** Optional delay (`ms`) before querying the DOM and scrolling. */
+  readonly delayMs?: number
+}
+
 /**
- * Scroll smoothly to `element`, restart the `.studio-locate-pulse` highlight ring,
- * and optionally focus the element (or its first enabled form control).
+ * Resolve the nearest ancestor element acting as an explicit vertical scroll container
+ * (`overflow-y: auto|scroll|overlay`) for `element`, stopping before `document.body`.
+ *
+ * @param element - Descendant DOM element whose scroll container should be located.
+ * @returns Nearest scrollable ancestor element, or `null` when none exists.
+ */
+export function findNearestScrollRoot(element: HTMLElement): HTMLElement | null {
+  if (typeof window === 'undefined' || typeof document === 'undefined') return null
+  let current = element.parentElement
+  while (current !== null && current !== document.body && current !== document.documentElement) {
+    const overflowY = window.getComputedStyle(current).overflowY
+    if (
+      SCROLL_OVERFLOW_Y_PATTERN.test(overflowY) &&
+      (current.scrollHeight > current.clientHeight || current.tagName === MAIN_ELEMENT_TAG_NAME)
+    ) {
+      return current
+    }
+    current = current.parentElement
+  }
+  return null
+}
+
+function scrollWithinNearestScrollContainer(element: HTMLElement, align: ScrollLocateAlign): void {
+  const scrollRoot = findNearestScrollRoot(element)
+  if (scrollRoot === null) {
+    element.scrollIntoView?.({ behavior: 'smooth', block: 'nearest' })
+    return
+  }
+  const elementRect = element.getBoundingClientRect()
+  const rootRect = scrollRoot.getBoundingClientRect()
+  const elementOffsetInContent = scrollRoot.scrollTop + (elementRect.top - rootRect.top)
+  const shouldAlignStart =
+    align === 'start' || elementRect.height >= rootRect.height * TALL_FIELD_VIEWPORT_RATIO
+  const desiredTop = shouldAlignStart
+    ? elementOffsetInContent - SECTION_SCROLL_TOP_OFFSET_PX
+    : elementOffsetInContent - (rootRect.height - elementRect.height) / 2
+  const maxScrollTop = Math.max(0, scrollRoot.scrollHeight - scrollRoot.clientHeight)
+  const clampedTop = Math.max(0, Math.min(desiredTop, maxScrollTop))
+  // Scroll strictly on the nearest explicit scroll root so outer wrappers never propagate scroll.
+  if (typeof scrollRoot.scrollTo === 'function') {
+    scrollRoot.scrollTo({ top: clampedTop, behavior: 'smooth' })
+  } else {
+    scrollRoot.scrollTop = clampedTop
+  }
+}
+
+/**
+ * Scroll smoothly within the nearest explicit scroll container to `element`, restart the
+ * `.studio-locate-pulse` highlight ring, and optionally focus the element (or its first enabled
+ * form control).
  *
  * @param element - Target DOM element to scroll into view and highlight.
- * @param shouldFocus - When `true`, moves keyboard focus to the element or its first control.
+ * @param options - Optional focus and alignment behavior.
  * @returns Timer handle clearing the pulse class so callers may cancel it on unmount.
  */
 export function highlightAndScrollElement(
   element: HTMLElement,
-  shouldFocus = true,
+  options?: HighlightAndScrollOptions,
 ): ReturnType<typeof setTimeout> {
-  element.scrollIntoView?.({ behavior: 'smooth', block: 'center' })
+  const shouldFocus = options?.shouldFocus ?? true
+  const align = options?.align ?? (shouldFocus ? 'center' : 'start')
+  scrollWithinNearestScrollContainer(element, align)
   element.classList.remove(LOCATE_PULSE_CLASS)
   // Force reflow so repeating a locate jump restarts the CSS keyframe animation.
   void element.offsetWidth
@@ -64,18 +135,16 @@ export function highlightAndScrollElement(
  * highlight ring, and optionally focus the element (or its first enabled input control).
  *
  * @param selector - CSS selector locating the target field or section container.
- * @param options - Optional delay (`ms`) and focus behavior.
+ * @param options - Optional delay (`ms`), focus behavior, and scroll alignment.
  */
-export function scrollAndPulseElement(
-  selector: string,
-  options?: { readonly delayMs?: number; readonly shouldFocus?: boolean },
-): void {
+export function scrollAndPulseElement(selector: string, options?: ScrollAndPulseOptions): void {
   if (typeof document === 'undefined') return
   const delayMs = options?.delayMs ?? DEFAULT_LOCATE_DELAY_MS
   const shouldFocus = options?.shouldFocus ?? true
+  const align = options?.align ?? (shouldFocus ? 'center' : 'start')
   setTimeout(() => {
     const element = document.querySelector<HTMLElement>(selector)
-    if (element) highlightAndScrollElement(element, shouldFocus)
+    if (element) highlightAndScrollElement(element, { shouldFocus, align })
   }, delayMs)
 }
 
@@ -158,11 +227,11 @@ function formatChangeSummary(prev: unknown, next: unknown, isSecretField: boolea
   if (Array.isArray(next)) {
     return `共 ${String(next.length)} 项（已修改）`
   }
-  if (Array.isArray(prev)) {
-    return next === undefined ? RESTORED_DEFAULT_SUMMARY : formatPrimitiveSummary(next)
-  }
   if (next === undefined) {
     return RESTORED_DEFAULT_SUMMARY
+  }
+  if (Array.isArray(prev)) {
+    return formatPrimitiveSummary(next)
   }
   if (prev === undefined) {
     return `新增: ${formatPrimitiveSummary(next)}`
@@ -203,13 +272,11 @@ function isEmptyArrayValue(value: unknown): boolean {
   return Array.isArray(value) && value.length === 0
 }
 
-function isStringFieldMeta(meta: IndexedSchemaFieldMeta | undefined): boolean {
-  if (!meta) return false
+function isStringFieldMeta(meta: IndexedSchemaFieldMeta): boolean {
   return meta.isSecret || meta.primaryType === 'string' || STRING_LIKE_WIDGETS.has(meta.widget)
 }
 
-function isArrayFieldMeta(meta: IndexedSchemaFieldMeta | undefined): boolean {
-  if (!meta) return false
+function isArrayFieldMeta(meta: IndexedSchemaFieldMeta): boolean {
   return meta.primaryType === 'array' || ARRAY_LIKE_WIDGETS.has(meta.widget)
 }
 
@@ -338,10 +405,11 @@ function buildDiffChangeItem(params: {
 }): UnsavedDraftChangeItem {
   const { dottedPath, prevValue, nextValue, context } = params
   const meta = context.fieldIndex.get(dottedPath)
+  const { onLocateField } = context
   const onLocate =
-    meta !== undefined && context.onLocateField !== undefined
+    meta !== undefined && onLocateField !== undefined
       ? () =>
-          context.onLocateField?.({
+          onLocateField({
             dottedPath,
             groupId: meta.groupId,
             isAdvanced: meta.isAdvanced,

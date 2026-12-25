@@ -21,6 +21,7 @@ import {
   StudioTextarea,
 } from '../../components/ui/index.ts'
 import type { ControlPlaneRpcClient } from '../../lib/rpc-client.ts'
+import { findNearestScrollRoot } from '../../lib/unsaved-draft-diff.ts'
 import {
   ConfigActionToolbar,
   DraftCreationToolbar,
@@ -35,28 +36,20 @@ import type { PreviewImpactState } from './helpers.ts'
 const JSON_TEXTAREA_ROWS = 16
 const OUTLINE_ACTIVATION_OFFSET_PX = 240
 const BOTTOM_SCROLL_THRESHOLD_PX = 8
-const PROGRAMMATIC_JUMP_LOCK_MS = 600
+const PROGRAMMATIC_JUMP_LOCK_MS = 950
 const MANUAL_SCROLL_RELEASE_PX = 24
-const SCHEMA_SECTION_SELECTOR = '[data-schema-section]'
+const SCHEMA_SECTION_ATTR = 'data-schema-section'
+const SCHEMA_SECTION_SELECTOR = `[${SCHEMA_SECTION_ATTR}]`
 const HIDDEN_ANCESTOR_SELECTOR = '[data-state="closed"], [inert]'
-const SCROLL_OVERFLOW_PATTERN = /(?:auto|scroll|overlay)/
+const MAIN_ELEMENT_SELECTOR = 'main'
+const SECTION_ID_DELIMITER = '\0'
 const CREATE_AND_ENABLE_LABEL = '创建并启用'
 const SAVE_AND_APPLY_LABEL = '保存并应用'
 const SAVE_AND_ENABLE_LABEL = '保存并启用'
 
-function resolveScrollRoot(anchor: HTMLElement | null): HTMLElement | null {
-  if (typeof window === 'undefined' || typeof document === 'undefined') return null
-  let current = anchor?.parentElement ?? null
-  while (current !== null && current !== document.body && current !== document.documentElement) {
-    const overflowY = window.getComputedStyle(current).overflowY
-    if (SCROLL_OVERFLOW_PATTERN.test(overflowY) && current.scrollHeight > current.clientHeight) {
-      return current
-    }
-    current = current.parentElement
-  }
-  const closestMain = anchor?.closest('main')
-  if (closestMain instanceof HTMLElement) return closestMain
-  return document.querySelector('main')
+interface OutlineSectionTarget {
+  readonly id: string
+  readonly isAdvanced?: boolean
 }
 
 function isVisibleSectionElement(element: HTMLElement): boolean {
@@ -71,8 +64,8 @@ function isScrolledToBottom(scrollRoot: HTMLElement | null): boolean {
     return scrollRoot.scrollTop > 0 && remaining <= BOTTOM_SCROLL_THRESHOLD_PX
   }
   if (typeof window === 'undefined' || typeof document === 'undefined') return false
-  const docEl = document.documentElement
-  const remaining = docEl.scrollHeight - window.scrollY - window.innerHeight
+  const { documentElement } = document
+  const remaining = documentElement.scrollHeight - window.scrollY - window.innerHeight
   return window.scrollY > 0 && remaining <= BOTTOM_SCROLL_THRESHOLD_PX
 }
 
@@ -84,7 +77,7 @@ function findActiveSectionId(
   const candidates = container.querySelectorAll<HTMLElement>(SCHEMA_SECTION_SELECTOR)
   const visibleSections: Array<{ readonly id: string; readonly top: number }> = []
   for (const element of candidates) {
-    const sectionId = element.getAttribute('data-schema-section')
+    const sectionId = element.getAttribute(SCHEMA_SECTION_ATTR)
     if (sectionId === null || !validIds.has(sectionId) || !isVisibleSectionElement(element)) {
       continue
     }
@@ -115,6 +108,24 @@ function readCurrentScrollOffset(scrollRoot: HTMLElement | null): number {
   return typeof window !== 'undefined' ? window.scrollY : 0
 }
 
+function resolvePinnedSectionId(
+  pinnedJumpRef: { current: PinnedOutlineJump | null },
+  validIds: ReadonlySet<string>,
+  currentScrollTop: number,
+): string | null {
+  const pinned = pinnedJumpRef.current
+  if (pinned === null || !validIds.has(pinned.sectionId)) return null
+  if (Date.now() < pinned.unlockAtMs || pinned.settledScrollTop === null) {
+    pinned.settledScrollTop = currentScrollTop
+    return pinned.sectionId
+  }
+  if (Math.abs(currentScrollTop - pinned.settledScrollTop) <= MANUAL_SCROLL_RELEASE_PX) {
+    return pinned.sectionId
+  }
+  pinnedJumpRef.current = null
+  return null
+}
+
 function useActiveOutlineSection(
   containerRef: RefObject<HTMLDivElement | null>,
   sections: readonly SchemaFormSectionDescriptor[],
@@ -124,7 +135,7 @@ function useActiveOutlineSection(
 } {
   const [activeSectionId, setActiveSectionId] = useState<string | null>(null)
   const pinnedJumpRef = useRef<PinnedOutlineJump | null>(null)
-  const sectionIdsKey = sections.map((section) => section.id).join('\0')
+  const sectionIdsKey = sections.map((section) => section.id).join(SECTION_ID_DELIMITER)
 
   useEffect(() => {
     const container = containerRef.current
@@ -133,30 +144,20 @@ function useActiveOutlineSection(
       setActiveSectionId(null)
       return
     }
-    const validIds = new Set(sectionIdsKey.split('\0'))
-    const scrollRoot = resolveScrollRoot(container)
+    const validIds = new Set(sectionIdsKey.split(SECTION_ID_DELIMITER))
+    const scrollRoot =
+      findNearestScrollRoot(container) ??
+      container.closest<HTMLElement>(MAIN_ELEMENT_SELECTOR) ??
+      document.querySelector<HTMLElement>(MAIN_ELEMENT_SELECTOR)
     let rafId: number | null = null
 
     const updateActive = (): void => {
       rafId = null
       const currentScrollTop = readCurrentScrollOffset(scrollRoot)
-      const pinned = pinnedJumpRef.current
-      if (pinned !== null && validIds.has(pinned.sectionId)) {
-        if (Date.now() < pinned.unlockAtMs) {
-          pinned.settledScrollTop = currentScrollTop
-          setActiveSectionId(pinned.sectionId)
-          return
-        }
-        if (pinned.settledScrollTop === null) {
-          pinned.settledScrollTop = currentScrollTop
-          setActiveSectionId(pinned.sectionId)
-          return
-        }
-        if (Math.abs(currentScrollTop - pinned.settledScrollTop) <= MANUAL_SCROLL_RELEASE_PX) {
-          setActiveSectionId(pinned.sectionId)
-          return
-        }
-        pinnedJumpRef.current = null
+      const pinnedSectionId = resolvePinnedSectionId(pinnedJumpRef, validIds, currentScrollTop)
+      if (pinnedSectionId !== null) {
+        setActiveSectionId(pinnedSectionId)
+        return
       }
 
       const nextId = findActiveSectionId(container, validIds, scrollRoot)
@@ -309,10 +310,7 @@ export interface PluginConfigSectionProps {
   readonly matchingConfigMcpApp?: McpAppManifestEntry
   readonly mcpApps?: readonly McpAppManifestEntry[]
   readonly locateRequest?: SchemaFormLocateRequest | null
-  readonly onSelectSection?: (section: {
-    readonly id: string
-    readonly isAdvanced?: boolean
-  }) => void
+  readonly onSelectSection?: (section: OutlineSectionTarget) => void
   readonly onSelectEntry: (entryId: string) => void
   readonly onOpenInstanceAction: (mode: 'create' | 'clone') => void
   readonly onInstanceDraftIdChange: (value: string) => void
@@ -340,10 +338,7 @@ function EmptyEntriesConfigView(props: {
   readonly outlineSections: readonly SchemaFormSectionDescriptor[]
   readonly activeSectionId: string | null
   readonly estimatedFieldCount: number
-  readonly onJumpToSection: (section: {
-    readonly id: string
-    readonly isAdvanced?: boolean
-  }) => void
+  readonly onJumpToSection: (section: OutlineSectionTarget) => void
   readonly editorPane: JSX.Element
 }): JSX.Element {
   const { sectionProps } = props
@@ -410,7 +405,7 @@ export function PluginConfigSection(props: PluginConfigSectionProps): JSX.Elemen
     outlineSections,
   )
   const handleJumpToSection = useCallback(
-    (section: { readonly id: string; readonly isAdvanced?: boolean }): void => {
+    (section: OutlineSectionTarget): void => {
       markActiveSection(section.id)
       props.onSelectSection?.(section)
     },
@@ -490,6 +485,11 @@ export function PluginConfigSection(props: PluginConfigSectionProps): JSX.Elemen
   const isEntryEnabled = Boolean(props.activeEntry?.enabled)
   const isDirtyActionDisabled =
     !props.isDirty || props.jsonParseError !== null || props.isSavingConfig
+  const floatingSaveHandler = props.isReadOnly
+    ? undefined
+    : isEntryEnabled
+      ? props.onSaveConfig
+      : props.onSaveAndEnable
 
   return (
     <div ref={sectionContainerRef} className="space-y-5">
@@ -549,9 +549,7 @@ export function PluginConfigSection(props: PluginConfigSectionProps): JSX.Elemen
         }
         saveLabel={isEntryEnabled ? SAVE_AND_APPLY_LABEL : SAVE_AND_ENABLE_LABEL}
         saveIcon={isEntryEnabled ? 'save' : 'power'}
-        onSave={
-          props.isReadOnly ? undefined : isEntryEnabled ? props.onSaveConfig : props.onSaveAndEnable
-        }
+        onSave={floatingSaveHandler}
         isPreviewDisabled={props.isReadOnly || isDirtyActionDisabled}
         onPreview={props.isReadOnly ? undefined : props.onPreviewImpact}
         impactResult={floatingImpact}

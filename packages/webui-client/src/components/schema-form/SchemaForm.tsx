@@ -40,7 +40,9 @@ import {
 } from './schema-types.ts'
 
 const STATUS_DOT_SIZE_PX = 5
-const LOCATE_SCROLL_DELAY_MS = 120
+// Must exceed `--studio-duration-unfold` (300ms) so nested StudioCollapse heights settle before measuring.
+const LOCATE_POST_UNFOLD_DELAY_MS = 320
+const LOCATE_IMMEDIATE_DELAY_MS = 24
 const EMPTY_SECTION_FIELDS = { fields: [], isParentDisabled: false } as const
 const ACTION_VARIANT_MAP: Readonly<Record<string, StudioButtonVariant>> = {
   primary: 'primary',
@@ -238,17 +240,82 @@ function stripAdvancedSectionSuffix(sectionId: string): string {
     : sectionId
 }
 
+function isSectionEffectivelyCollapsed(
+  section: ResolvedGroupSection | undefined,
+  collapsedByGroup: Readonly<Record<string, boolean>>,
+): boolean {
+  if (!section?.spec.collapsible) return false
+  return collapsedByGroup[section.spec.id] ?? Boolean(section.spec.defaultCollapsed)
+}
+
+function resolveLocateGroupId(request: SchemaFormLocateRequest): string | undefined {
+  if (request.groupId !== undefined) return request.groupId
+  return request.kind === 'section' ? stripAdvancedSectionSuffix(request.targetId) : undefined
+}
+
+function expandLocateAncestors(params: {
+  readonly locateRequest: SchemaFormLocateRequest
+  readonly sections: readonly ResolvedGroupSection[]
+  readonly isShowingAdvanced: boolean
+  readonly collapsedByGroup: Readonly<Record<string, boolean>>
+  readonly setIsShowingAdvanced: (isShowing: boolean) => void
+  readonly setCollapsedByGroup: (
+    updater: (prev: Readonly<Record<string, boolean>>) => Readonly<Record<string, boolean>>,
+  ) => void
+}): boolean {
+  const {
+    locateRequest,
+    sections,
+    isShowingAdvanced,
+    collapsedByGroup,
+    setIsShowingAdvanced,
+    setCollapsedByGroup,
+  } = params
+  const isAdvancedTarget =
+    Boolean(locateRequest.isAdvanced) ||
+    (locateRequest.kind === 'section' && locateRequest.targetId.endsWith(ADVANCED_SECTION_SUFFIX))
+  const shouldUnfoldAdvanced = isAdvancedTarget && !isShowingAdvanced
+  if (shouldUnfoldAdvanced) {
+    setIsShowingAdvanced(true)
+  }
+
+  const groupIdToExpand = resolveLocateGroupId(locateRequest)
+  if (groupIdToExpand === undefined || groupIdToExpand.length === 0) {
+    return shouldUnfoldAdvanced
+  }
+
+  const targetSection = sections.find((section) => section.spec.id === groupIdToExpand)
+  const shouldUnfoldGroup = isSectionEffectivelyCollapsed(targetSection, collapsedByGroup)
+  setCollapsedByGroup((prev) =>
+    prev[groupIdToExpand] === false ? prev : { ...prev, [groupIdToExpand]: false },
+  )
+  return shouldUnfoldAdvanced || shouldUnfoldGroup
+}
+
 function useSchemaLocateEffect(params: {
   readonly locateRequest?: SchemaFormLocateRequest | null
+  readonly sections: readonly ResolvedGroupSection[]
+  readonly isShowingAdvanced: boolean
+  readonly collapsedByGroup: Readonly<Record<string, boolean>>
   readonly setIsShowingAdvanced: (isShowing: boolean) => void
   readonly setCollapsedByGroup: (
     updater: (prev: Readonly<Record<string, boolean>>) => Readonly<Record<string, boolean>>,
   ) => void
 }): void {
-  const { locateRequest, setIsShowingAdvanced, setCollapsedByGroup } = params
+  const {
+    locateRequest,
+    sections,
+    isShowingAdvanced,
+    collapsedByGroup,
+    setIsShowingAdvanced,
+    setCollapsedByGroup,
+  } = params
   const lastHandledNonceRef = useRef<number | null>(null)
   const pulseTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
   const locateTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null)
+  // Read live collapse flags via ref so unfolding state updates do not re-trigger/cancel this effect.
+  const liveStateRef = useRef({ sections, isShowingAdvanced, collapsedByGroup })
+  liveStateRef.current = { sections, isShowingAdvanced, collapsedByGroup }
 
   useEffect(() => {
     return () => {
@@ -261,21 +328,17 @@ function useSchemaLocateEffect(params: {
     if (!locateRequest || lastHandledNonceRef.current === locateRequest.nonce) return
     lastHandledNonceRef.current = locateRequest.nonce
 
-    const isAdvancedTarget =
-      Boolean(locateRequest.isAdvanced) ||
-      (locateRequest.kind === 'section' && locateRequest.targetId.endsWith(ADVANCED_SECTION_SUFFIX))
-    if (isAdvancedTarget) {
-      setIsShowingAdvanced(true)
-    }
-
-    const groupIdToExpand =
-      locateRequest.groupId ??
-      (locateRequest.kind === 'section'
-        ? stripAdvancedSectionSuffix(locateRequest.targetId)
-        : undefined)
-    if (groupIdToExpand) {
-      setCollapsedByGroup((prev) => ({ ...prev, [groupIdToExpand]: false }))
-    }
+    const shouldWaitForUnfold = expandLocateAncestors({
+      locateRequest,
+      sections: liveStateRef.current.sections,
+      isShowingAdvanced: liveStateRef.current.isShowingAdvanced,
+      collapsedByGroup: liveStateRef.current.collapsedByGroup,
+      setIsShowingAdvanced,
+      setCollapsedByGroup,
+    })
+    const delayMs = shouldWaitForUnfold ? LOCATE_POST_UNFOLD_DELAY_MS : LOCATE_IMMEDIATE_DELAY_MS
+    const align = locateRequest.kind === 'section' ? 'start' : 'center'
+    const shouldFocus = locateRequest.kind === 'field'
 
     let rafId: number | null = null
     const scheduleLookup = (): void => {
@@ -284,8 +347,8 @@ function useSchemaLocateEffect(params: {
         const element = findLocateTargetElement(locateRequest)
         if (!element) return
         if (pulseTimerRef.current !== null) clearTimeout(pulseTimerRef.current)
-        pulseTimerRef.current = highlightAndScrollElement(element, locateRequest.kind === 'field')
-      }, LOCATE_SCROLL_DELAY_MS)
+        pulseTimerRef.current = highlightAndScrollElement(element, { shouldFocus, align })
+      }, delayMs)
     }
 
     if (typeof requestAnimationFrame === 'function') {
@@ -432,7 +495,7 @@ function AdvancedSchemaSection(props: {
             <GroupSection
               key={`${section.spec.id}-adv`}
               section={section}
-              isCollapsed={Boolean(props.collapsedByGroup[section.spec.id])}
+              isCollapsed={isSectionEffectivelyCollapsed(section, props.collapsedByGroup)}
               onToggleCollapse={() => props.onToggleCollapse(section.spec.id)}
               rootValues={props.rootValues}
               formProps={props.formProps}
@@ -506,6 +569,9 @@ export function SchemaForm(props: SchemaFormProps): JSX.Element {
 
   useSchemaLocateEffect({
     locateRequest: props.locateRequest,
+    sections,
+    isShowingAdvanced,
+    collapsedByGroup,
     setIsShowingAdvanced,
     setCollapsedByGroup,
   })
@@ -559,9 +625,16 @@ export function SchemaForm(props: SchemaFormProps): JSX.Element {
     [executeFormAction],
   )
 
-  const toggleGroupCollapse = useCallback((groupId: string): void => {
-    setCollapsedByGroup((prev) => ({ ...prev, [groupId]: !prev[groupId] }))
-  }, [])
+  const toggleGroupCollapse = useCallback(
+    (groupId: string): void => {
+      const targetSection = sections.find((section) => section.spec.id === groupId)
+      setCollapsedByGroup((prev) => ({
+        ...prev,
+        [groupId]: !isSectionEffectivelyCollapsed(targetSection, prev),
+      }))
+    },
+    [sections],
+  )
 
   if (sections.length === 0) {
     return (
@@ -599,7 +672,7 @@ export function SchemaForm(props: SchemaFormProps): JSX.Element {
           <GroupSection
             key={section.spec.id}
             section={section}
-            isCollapsed={Boolean(collapsedByGroup[section.spec.id])}
+            isCollapsed={isSectionEffectivelyCollapsed(section, collapsedByGroup)}
             onToggleCollapse={() => toggleGroupCollapse(section.spec.id)}
             rootValues={effectiveRootValues}
             formProps={props}
