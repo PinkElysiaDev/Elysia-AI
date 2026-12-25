@@ -14,6 +14,7 @@ import {
   AgentEventName,
   type AgentStepContext,
   buildMemoryScopeQuery,
+  type ContentBlock,
   ContentBlockType,
   formatMemoryContextSection,
   InboxMode,
@@ -127,6 +128,7 @@ import { createStreamHub, type StreamHub, type StreamSubscriber } from './stream
 
 const FUSION_SERVICE_KEY = 'fusion' as const
 const COMMANDS_SERVICE_KEY = 'commands' as const
+const CONFIG_SERVICE_KEY = 'config' as const
 const INTERNAL_SERVICE_EVENT = 'internal/service' as const
 const FUSION_LOGGER_SCOPE = 'bot-agent'
 const FUSION_LIFECYCLE_EFFECT_LABEL = 'bot-agent:fusion-lifecycle'
@@ -136,6 +138,12 @@ const MESSAGE_UPDATED_EVENT = 'protocol/message-updated' as const
 const MESSAGE_DELETED_EVENT = 'protocol/message-deleted' as const
 const CHANNEL_PROFILE_KEY_DELIMITER = ':'
 const ANONYMOUS_ACTOR_PREFIX = 'anon:'
+const AT_MENTION_USER_TYPE = 'user'
+const INTERNAL_MEDIA_URI_PREFIX = 'internal:media/'
+const DEFAULT_IMAGE_MIME_TYPE = 'image/png'
+const DEFAULT_BINARY_MIME_TYPE = 'application/octet-stream'
+const FUSION_ALLOWED_TOOLS_METADATA_KEY = 'fusionAllowedTools'
+const FUSION_ROLES_METADATA_KEY = 'fusionRoles'
 const MEMORY_CONTEXT_OPEN_TAG = '<memory-context>'
 const STREAM_DRAIN_TIMEOUT_MS = 3_000
 const MAX_TRACKED_SESSIONS = 1_024
@@ -360,7 +368,7 @@ function hasExplicitSelfAtMention(elements: readonly Element[], botId: string): 
   for (const element of elements) {
     if (element.type !== ElementType.AT) continue
     const attrs = element.attrs as { readonly id?: string; readonly type?: string }
-    if (attrs.id === botId && (attrs.type === undefined || attrs.type === 'user')) {
+    if (attrs.id === botId && (attrs.type === undefined || attrs.type === AT_MENTION_USER_TYPE)) {
       return true
     }
   }
@@ -398,14 +406,11 @@ function extractEffectiveMessageText(
 ): string {
   const baseText =
     session.strippedText.trim().length > 0 ? session.strippedText.trim() : session.text.trim()
-  const matchedNickname = findMatchingLeadingToken(baseText, profile.triggerNicknames)
-  if (matchedNickname !== null) {
-    const stripped = stripLeadingTriggerToken(baseText, matchedNickname)
-    return stripped.length > 0 ? stripped : baseText
-  }
-  const matchedPrefix = findMatchingLeadingToken(baseText, prefixes)
-  if (matchedPrefix !== null) {
-    const stripped = stripLeadingTriggerToken(baseText, matchedPrefix)
+  const matchedToken =
+    findMatchingLeadingToken(baseText, profile.triggerNicknames) ??
+    findMatchingLeadingToken(baseText, prefixes)
+  if (matchedToken !== null) {
+    const stripped = stripLeadingTriggerToken(baseText, matchedToken)
     return stripped.length > 0 ? stripped : baseText
   }
   return baseText
@@ -415,23 +420,63 @@ function extractStringArrayMetadata(
   metadata: Readonly<Record<string, unknown>> | undefined,
   key: string,
 ): readonly string[] | undefined {
-  const raw = metadata?.[key]
-  if (!Array.isArray(raw)) return undefined
-  return raw.filter((item): item is string => typeof item === 'string')
+  const rawValue = metadata?.[key]
+  if (!Array.isArray(rawValue)) return undefined
+  return rawValue.filter((entry): entry is string => typeof entry === 'string')
 }
 
 function extractScopeFromMetadata(
   metadata: Readonly<Record<string, unknown>> | undefined,
 ): PermissionScope | null {
-  const raw = metadata?.fusionScope
-  if (!isPlainRecord(raw)) return null
-  const platform = typeof raw.platform === 'string' ? raw.platform : undefined
-  const guildId = typeof raw.guildId === 'string' ? raw.guildId : undefined
-  const channelId = typeof raw.channelId === 'string' ? raw.channelId : undefined
+  const rawScope = metadata?.fusionScope
+  if (!isPlainRecord(rawScope)) return null
+  const platform = typeof rawScope.platform === 'string' ? rawScope.platform : undefined
+  const guildId = typeof rawScope.guildId === 'string' ? rawScope.guildId : undefined
+  const channelId = typeof rawScope.channelId === 'string' ? rawScope.channelId : undefined
   if (platform === undefined && guildId === undefined && channelId === undefined) {
     return null
   }
   return { platform, guildId, channelId }
+}
+
+function buildTurnContentBlocks(
+  envelopeBlocks: readonly ContentBlock[],
+  resolvedMediaUris: readonly {
+    readonly uri: string
+    readonly name: string
+    readonly mimeType: string
+  }[],
+): readonly ContentBlock[] {
+  if (resolvedMediaUris.length === 0) return envelopeBlocks
+  return Object.freeze([
+    ...envelopeBlocks,
+    ...resolvedMediaUris.map((entry) =>
+      Object.freeze({
+        type: ContentBlockType.FILE,
+        ref: entry.uri,
+        name: entry.name,
+        mimeType: entry.mimeType,
+      }),
+    ),
+  ])
+}
+
+function canPrincipalStopSession(params: {
+  readonly isAdmin: boolean
+  readonly callerUserId: string | null
+  readonly activeTurnUserId: string | null | undefined
+  readonly sessionOwnerUserId: string | null
+  readonly lastInitiatorUserId: string | null
+}): boolean {
+  if (params.isAdmin) return true
+  if (params.callerUserId === null) return false
+  if (params.activeTurnUserId !== undefined) {
+    return params.activeTurnUserId === params.callerUserId
+  }
+  if (params.sessionOwnerUserId !== null) {
+    return params.sessionOwnerUserId === params.callerUserId
+  }
+  return params.lastInitiatorUserId === params.callerUserId
 }
 
 function extractLatestUserQueryText(messages: readonly LlmMessage[]): string {
@@ -636,7 +681,7 @@ export class BotAgentFusionService extends Service implements BotAgentFusionApi 
   }
 
   private readLiveFusionConfig(): BotAgentFusionConfig {
-    const configService = this.serviceCtx.get('config', true) as
+    const configService = this.serviceCtx.get(CONFIG_SERVICE_KEY, true) as
       | {
           getSnapshot(): {
             readonly rev?: number
@@ -883,16 +928,13 @@ export class BotAgentFusionService extends Service implements BotAgentFusionApi 
     }
 
     const activeTurn = this.serviceCtx.agent.getActiveTurn(agentSession.id)
-    const isAdmin = this.isAdminPrincipal(invocation.principal)
-    const lastInitiatorUserId = this.sessionLastInitiatorUserId.get(agentSession.id) ?? null
-    const callerUserId = invocation.principal.userId
-    const isAuthorized =
-      isAdmin ||
-      (activeTurn !== null
-        ? activeTurn.principal.userId !== null && activeTurn.principal.userId === callerUserId
-        : agentSession.ownerUserId !== null
-          ? agentSession.ownerUserId === callerUserId
-          : lastInitiatorUserId !== null && lastInitiatorUserId === callerUserId)
+    const isAuthorized = canPrincipalStopSession({
+      isAdmin: this.isAdminPrincipal(invocation.principal),
+      callerUserId: invocation.principal.userId,
+      activeTurnUserId: activeTurn !== null ? activeTurn.principal.userId : undefined,
+      sessionOwnerUserId: agentSession.ownerUserId,
+      lastInitiatorUserId: this.sessionLastInitiatorUserId.get(agentSession.id) ?? null,
+    })
     if (!isAuthorized) {
       return invocation.t(STOP_FORBIDDEN_I18N_KEY)
     }
@@ -1217,14 +1259,13 @@ export class BotAgentFusionService extends Service implements BotAgentFusionApi 
     if (latest === undefined) return
 
     const sessionRecord = await this.resolveOrCreateAgentSession(conversationKey, latest)
-    this.recordSessionTarget(sessionRecord.id, latest.target)
-    this.ensureSessionProjector(sessionRecord.id, latest.target)
-
     const activeTurn = this.serviceCtx.agent.getActiveTurn(sessionRecord.id)
     if (activeTurn !== null && latest.profile.busyPolicy === BusyTurnPolicy.BUSY_NOTICE) {
       await this.sendBusyNotice(latest.target, latest.locale)
       return
     }
+    this.recordSessionTarget(sessionRecord.id, latest.target)
+    this.ensureSessionProjector(sessionRecord.id, latest.target)
 
     const inboxMode =
       activeTurn !== null && latest.profile.busyPolicy === BusyTurnPolicy.STEER_OR_FOLLOWUP
@@ -1247,20 +1288,7 @@ export class BotAgentFusionService extends Service implements BotAgentFusionApi 
 
     const resolvedMediaUris = await this.resolveOnDemandMediaUris(latest.target, items)
     const turnMetadata = this.buildTurnMetadata(envelope.metadata, latest, resolvedMediaUris)
-    const contentBlocks =
-      resolvedMediaUris.length > 0
-        ? Object.freeze([
-            ...envelope.contentBlocks,
-            ...resolvedMediaUris.map((entry) =>
-              Object.freeze({
-                type: ContentBlockType.FILE,
-                ref: entry.uri,
-                name: entry.name,
-                mimeType: entry.mimeType,
-              }),
-            ),
-          ])
-        : envelope.contentBlocks
+    const contentBlocks = buildTurnContentBlocks(envelope.contentBlocks, resolvedMediaUris)
 
     this.sessionLastInitiatorUserId.delete(sessionRecord.id)
     this.sessionLastInitiatorUserId.set(sessionRecord.id, latest.principalRef.userId)
@@ -1319,13 +1347,15 @@ export class BotAgentFusionService extends Service implements BotAgentFusionApi 
         readonly alt?: string
         readonly mime?: string
       }
-      if (typeof attrs.src !== 'string' || !attrs.src.startsWith('internal:media/')) continue
+      if (typeof attrs.src !== 'string' || !attrs.src.startsWith(INTERNAL_MEDIA_URI_PREFIX)) {
+        continue
+      }
       mediaRefs.push({
         uri: attrs.src,
         name: attrs.filename ?? attrs.alt ?? element.type,
         mimeType:
           attrs.mime ??
-          (element.type === ElementType.IMAGE ? 'image/png' : 'application/octet-stream'),
+          (element.type === ElementType.IMAGE ? DEFAULT_IMAGE_MIME_TYPE : DEFAULT_BINARY_MIME_TYPE),
       })
     }
     return Object.freeze(mediaRefs)
@@ -1340,13 +1370,13 @@ export class BotAgentFusionService extends Service implements BotAgentFusionApi 
       ...envelopeMetadata,
       fusionTarget: buildJsonSafeTarget(latest.target),
       fusionScope: buildJsonSafeScope(latest.target),
-      fusionRoles: latest.roles,
+      [FUSION_ROLES_METADATA_KEY]: latest.roles,
     }
     if (latest.profile.allowedTools !== undefined) {
-      turnMetadata.fusionAllowedTools = latest.profile.allowedTools
+      turnMetadata[FUSION_ALLOWED_TOOLS_METADATA_KEY] = latest.profile.allowedTools
     }
     if (resolvedMediaUris.length > 0) {
-      turnMetadata.resolvedMediaUris = Object.freeze(resolvedMediaUris.map((item) => item.uri))
+      turnMetadata.resolvedMediaUris = Object.freeze(resolvedMediaUris.map((entry) => entry.uri))
     }
     return Object.freeze(turnMetadata)
   }
@@ -1522,10 +1552,11 @@ export class BotAgentFusionService extends Service implements BotAgentFusionApi 
     stepCtx: AgentStepContext,
     next: () => Promise<StepResult>,
   ): Promise<StepResult> {
-    if (!this.isMemoryRecallEnabled) return next()
-    const memoryService = this.tryGetMemoryService()
-    if (memoryService === null) return next()
-    if (stepCtx.systemSections.some((block) => block.includes(MEMORY_CONTEXT_OPEN_TAG))) {
+    const memoryService = this.isMemoryRecallEnabled ? this.tryGetMemoryService() : null
+    if (
+      memoryService === null ||
+      stepCtx.systemSections.some((block) => block.includes(MEMORY_CONTEXT_OPEN_TAG))
+    ) {
       return next()
     }
 
@@ -1551,7 +1582,10 @@ export class BotAgentFusionService extends Service implements BotAgentFusionApi 
       return innerDecision
     }
 
-    const allowedTools = extractStringArrayMetadata(toolCtx.metadata, 'fusionAllowedTools')
+    const allowedTools = extractStringArrayMetadata(
+      toolCtx.metadata,
+      FUSION_ALLOWED_TOOLS_METADATA_KEY,
+    )
     if (allowedTools !== undefined && !allowedTools.includes(toolCtx.toolName)) {
       return {
         action: ToolGuardAction.DENY,
@@ -1594,7 +1628,7 @@ export class BotAgentFusionService extends Service implements BotAgentFusionApi 
     toolCtx: ToolExecutionContext,
   ): Promise<PermissionPrincipal> {
     const levels = this.serviceCtx.permissions.listLevels()
-    const roles = extractStringArrayMetadata(toolCtx.metadata, 'fusionRoles') ?? []
+    const roles = extractStringArrayMetadata(toolCtx.metadata, FUSION_ROLES_METADATA_KEY) ?? []
     const userId = toolCtx.principal.userId
 
     if (userId !== null && userId.length > 0) {

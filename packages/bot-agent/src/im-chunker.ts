@@ -44,6 +44,13 @@ const CRLF_PATTERN = /\r\n?/g
 const OPENING_FENCE_PATTERN = /^( {0,3})(`{3,}|~{3,})(.*)$/
 const CLOSING_FENCE_PATTERN = /^ {0,3}(`{3,}|~{3,})[ \t]*$/
 const BACKTICK_CHAR = '`'
+const FENCE_OVERHEAD_RESERVE_CHARS = 4
+const FENCE_PAIR_MULTIPLIER = 2
+const FENCE_INDENT_CAPTURE_GROUP = 1
+const FENCE_MARKER_CAPTURE_GROUP = 2
+const FENCE_INFO_CAPTURE_GROUP = 3
+const PROJECTOR_ID_PREFIX = 'fusion:projector:'
+const DEFAULT_TOOL_NAME = 'tool'
 const DEFAULT_TOOL_WORKING_PREFIX = '🔧 '
 const DEFAULT_ERROR_FALLBACK_TEXT = '请求处理失败，请稍后重试。'
 const DEFAULT_ABORT_NOTICE_TEXT = '本次回复已取消。'
@@ -141,6 +148,7 @@ interface ChannelBucketState {
 }
 
 interface TurnProjectionBuffer {
+  target: ChannelTarget
   finalText: string
   streamedDraftText: string
   activeStepId: string | null
@@ -174,12 +182,6 @@ function adjustEndIndexForSurrogatePair(text: string, endIndex: number): number 
   }
   return endIndex
 }
-
-const FENCE_OVERHEAD_RESERVE_CHARS = 4
-const FENCE_PAIR_MULTIPLIER = 2
-const FENCE_INDENT_CAPTURE_GROUP = 1
-const FENCE_MARKER_CAPTURE_GROUP = 2
-const FENCE_INFO_CAPTURE_GROUP = 3
 
 function parseOpeningFence(line: string, maxChars: number): FenceState | null {
   const match = OPENING_FENCE_PATTERN.exec(line)
@@ -222,16 +224,16 @@ function findSemanticLineSplitIndex(line: string, maxLength: number): number {
   const minBreakIndex = Math.floor(safeMax * MIN_SEMANTIC_SPLIT_RATIO)
   let bestWhitespace = -1
 
-  for (let idx = safeMax - 1; idx >= minBreakIndex; idx -= 1) {
-    const ch = line[idx] ?? ''
-    if (SENTENCE_BREAK_CHARS.has(ch)) {
-      return idx + 1
+  for (let index = safeMax - 1; index >= minBreakIndex; index -= 1) {
+    const char = line[index] ?? ''
+    if (SENTENCE_BREAK_CHARS.has(char)) {
+      return index + 1
     }
-    if (ASCII_SENTENCE_BREAK_CHARS.has(ch) && WHITESPACE_BREAK_CHARS.has(line[idx + 1] ?? '')) {
-      return idx + 1
+    if (ASCII_SENTENCE_BREAK_CHARS.has(char) && WHITESPACE_BREAK_CHARS.has(line[index + 1] ?? '')) {
+      return index + 1
     }
-    if (bestWhitespace === -1 && WHITESPACE_BREAK_CHARS.has(ch)) {
-      bestWhitespace = idx + 1
+    if (bestWhitespace === -1 && WHITESPACE_BREAK_CHARS.has(char)) {
+      bestWhitespace = index + 1
     }
   }
 
@@ -762,6 +764,42 @@ export function createChannelRateLimiter(options?: ChannelRateLimiterOptions): C
   return new ChannelRateLimiter(options)
 }
 
+function extractPinnedChannelTarget(
+  payload: Readonly<Record<string, unknown>>,
+): ChannelTarget | null {
+  const metadata = payload.metadata
+  if (!isPlainRecord(metadata)) return null
+  const rawTarget = metadata.fusionTarget
+  if (!isPlainRecord(rawTarget)) return null
+  if (
+    typeof rawTarget.platform !== 'string' ||
+    rawTarget.platform.length === 0 ||
+    typeof rawTarget.botId !== 'string' ||
+    rawTarget.botId.length === 0 ||
+    typeof rawTarget.channelId !== 'string' ||
+    rawTarget.channelId.length === 0 ||
+    typeof rawTarget.isDirect !== 'boolean'
+  ) {
+    return null
+  }
+  const target: {
+    platform: string
+    botId: string
+    channelId: string
+    isDirect: boolean
+    guildId?: string
+    threadId?: string
+  } = {
+    platform: rawTarget.platform,
+    botId: rawTarget.botId,
+    channelId: rawTarget.channelId,
+    isDirect: rawTarget.isDirect,
+  }
+  if (typeof rawTarget.guildId === 'string') target.guildId = rawTarget.guildId
+  if (typeof rawTarget.threadId === 'string') target.threadId = rawTarget.threadId
+  return Object.freeze(target)
+}
+
 function extractAssistantTextFromPayload(payload: Readonly<Record<string, unknown>>): string {
   const rawContent = payload.content
   if (!Array.isArray(rawContent)) return ''
@@ -823,7 +861,7 @@ export class ChannelStreamProjector implements StreamSubscriber {
     )
     this.#isToolSummaryEnabled = options.isToolSummaryEnabled ?? true
     this.#now = options.now ?? Date.now
-    this.id = `fusion:projector:${options.sessionId}`
+    this.id = `${PROJECTOR_ID_PREFIX}${options.sessionId}`
   }
 
   /**
@@ -867,21 +905,17 @@ export class ChannelStreamProjector implements StreamSubscriber {
 
     buffer.lastEditAt = nowMs
     buffer.nextWorkingSeq += 1
-    await this.#streamHub.submitAnchorUpdate(anchorKey, {
-      rank: StatusRank.WORKING,
-      seq: buffer.nextWorkingSeq,
-      content: preview,
-      apply: async (content) => {
-        await this.#sendOrEditAnchor(buffer, content)
-        buffer.lastEditAt = this.#now()
-      },
-    })
+    await this.#submitWorkingAnchorUpdate(anchorKey, buffer, preview)
   }
 
   /** @inheritdoc */
   async onEvent(record: AgentEventRecord): Promise<void> {
     if (record.sessionId !== this.#sessionId) return
 
+    if (record.type === AgentEventType.TURN_STARTED) {
+      this.#pinTurnTarget(record)
+      return
+    }
     if (record.type === AgentEventType.ASSISTANT_MESSAGE) {
       this.#recordAssistantStep(record)
       return
@@ -903,10 +937,19 @@ export class ChannelStreamProjector implements StreamSubscriber {
     }
   }
 
+  #pinTurnTarget(record: AgentEventRecord): void {
+    const buffer = this.#getOrCreateTurnBuffer(record.turnId)
+    const pinnedTarget = extractPinnedChannelTarget(record.payload)
+    if (pinnedTarget !== null) {
+      buffer.target = pinnedTarget
+    }
+  }
+
   #getOrCreateTurnBuffer(turnId: string): TurnProjectionBuffer {
     const existing = this.#turns.get(turnId)
     if (existing !== undefined) return existing
     const created: TurnProjectionBuffer = {
+      target: this.#target,
       finalText: '',
       streamedDraftText: '',
       activeStepId: null,
@@ -973,16 +1016,25 @@ export class ChannelStreamProjector implements StreamSubscriber {
       return
     }
 
-    const toolName = typeof record.payload.toolName === 'string' ? record.payload.toolName : 'tool'
+    const toolName =
+      typeof record.payload.toolName === 'string' ? record.payload.toolName : DEFAULT_TOOL_NAME
     const progressText = `${DEFAULT_TOOL_WORKING_PREFIX}Running ${toolName}...`
     const anchorKey = this.#buildAnchorKey(record.turnId)
 
     buffer.lastEditAt = nowMs
     buffer.nextWorkingSeq = Math.max(buffer.nextWorkingSeq + 1, record.seq)
+    await this.#submitWorkingAnchorUpdate(anchorKey, buffer, progressText)
+  }
+
+  async #submitWorkingAnchorUpdate(
+    anchorKey: string,
+    buffer: TurnProjectionBuffer,
+    contentText: string,
+  ): Promise<void> {
     await this.#streamHub.submitAnchorUpdate(anchorKey, {
       rank: StatusRank.WORKING,
       seq: buffer.nextWorkingSeq,
-      content: progressText,
+      content: contentText,
       apply: async (content) => {
         await this.#sendOrEditAnchor(buffer, content)
         buffer.lastEditAt = this.#now()
@@ -1056,20 +1108,19 @@ export class ChannelStreamProjector implements StreamSubscriber {
     const chunks = chunkMarkdownForIm(text, { maxChars: this.#resolveEffectiveChunkMaxChars() })
     if (chunks.length === 0) return
 
+    const target = buffer.target
     const firstChunk = chunks[0] ?? ''
     if (this.#capabilities.streamingEdit && buffer.anchorMessageId !== null) {
       await this.#sendOrEditAnchor(buffer, firstChunk)
       for (let idx = 1; idx < chunks.length; idx += 1) {
         const chunk = chunks[idx] ?? ''
-        await this.#rateLimiter.schedule(this.#target, () =>
-          this.#sendOutbound(this.#target, chunk),
-        )
+        await this.#rateLimiter.schedule(target, () => this.#sendOutbound(target, chunk))
       }
       return
     }
 
     for (const chunk of chunks) {
-      await this.#rateLimiter.schedule(this.#target, () => this.#sendOutbound(this.#target, chunk))
+      await this.#rateLimiter.schedule(target, () => this.#sendOutbound(target, chunk))
     }
   }
 
@@ -1077,12 +1128,13 @@ export class ChannelStreamProjector implements StreamSubscriber {
     if (buffer.anchorMessageId !== null && buffer.lastRenderedContent === content) {
       return
     }
+    const target = buffer.target
     if (buffer.anchorMessageId !== null && this.#editOutbound !== undefined) {
       try {
         const messageId = buffer.anchorMessageId
         await this.#rateLimiter.schedule(
-          this.#target,
-          () => this.#editOutbound?.(this.#target, messageId, content) ?? Promise.resolve(),
+          target,
+          () => this.#editOutbound?.(target, messageId, content) ?? Promise.resolve(),
         )
         buffer.lastRenderedContent = content
         return
@@ -1093,8 +1145,8 @@ export class ChannelStreamProjector implements StreamSubscriber {
       }
     }
 
-    const receipt = await this.#rateLimiter.schedule(this.#target, () =>
-      this.#sendOutbound(this.#target, content),
+    const receipt = await this.#rateLimiter.schedule(target, () =>
+      this.#sendOutbound(target, content),
     )
     const firstId = receipt.messageIds[0]
     if (!receipt.cancelled && firstId !== undefined) {
