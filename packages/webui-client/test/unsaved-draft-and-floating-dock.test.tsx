@@ -18,14 +18,27 @@ import { setNestedPathValue } from '../src/lib/ui-condition.ts'
 import {
   arePluginConfigsSemanticallyEqual,
   computeSchemaDraftChanges,
+  highlightAndScrollElement,
   useUnsavedDraftRegistration,
 } from '../src/lib/unsaved-draft-diff.ts'
 
 const TEST_SECRET_TOKEN_OLD = '$' + '{secret:llm.old_key}'
 const TEST_SECRET_TOKEN_NEW = '$' + '{secret:llm.new_key}'
-const LOCATE_TIMER_ADVANCE_MS = 200
+const LOCATE_TIMER_ADVANCE_MS = 360
 const LONG_FORM_ESTIMATED_FIELD_COUNT = 20
 const JSONC_SOURCE_ID = 'jsonc-editor'
+const INITIAL_LOCATE_NONCE = 1
+const OUTLINE_LOCATE_NONCE = 42
+const MOCK_OBSERVER_THRESHOLD = 0.1
+const MOCK_MAIN_CLIENT_HEIGHT_PX = 600
+const MOCK_MAIN_SCROLL_HEIGHT_PX = 2400
+const MOCK_MAIN_INITIAL_SCROLL_TOP_PX = 100
+const MOCK_SECTION_TOP_PX = 1400
+const MOCK_SECTION_HEIGHT_PX = 300
+const MOCK_FIELD_TOP_PX = 500
+const MOCK_FIELD_HEIGHT_PX = 80
+const EXPECTED_SECTION_SCROLL_TOP_PX = 1476
+const EXPECTED_FIELD_SCROLL_TOP_PX = 340
 
 const SAMPLE_SCHEMA: ControlPlaneProjectedConfigSchema = {
   jsonSchema: {
@@ -122,7 +135,7 @@ function installMockIntersectionObserver(): MockObserverInstance[] {
   class MockIntersectionObserver implements IntersectionObserver {
     readonly root = null
     readonly rootMargin = '0px'
-    readonly thresholds = [0.1]
+    readonly thresholds = [MOCK_OBSERVER_THRESHOLD]
     readonly elements: Element[] = []
     constructor(callback: IntersectionObserverCallback) {
       instances.push({ callback, elements: this.elements })
@@ -146,7 +159,7 @@ function installMockIntersectionObserver(): MockObserverInstance[] {
 
 function JumpDialogHarness() {
   const [isOpen, setIsOpen] = useState(true)
-  const [discarded, setDiscarded] = useState(false)
+  const [isDiscarded, setIsDiscarded] = useState(false)
   const [value, setValue] = useState<Record<string, unknown>>({
     advancedTuning: { timeoutMs: 8000 },
   })
@@ -157,7 +170,7 @@ function JumpDialogHarness() {
     projectedSchema: SAMPLE_SCHEMA,
     onLocateField: (target) => {
       setLocateRequest({
-        nonce: 1,
+        nonce: INITIAL_LOCATE_NONCE,
         kind: 'field',
         targetId: target.dottedPath,
         groupId: target.groupId,
@@ -168,7 +181,7 @@ function JumpDialogHarness() {
 
   return (
     <div>
-      <span data-testid="discard-state">{String(discarded)}</span>
+      <span data-testid="discard-state">{String(isDiscarded)}</span>
       <SchemaForm
         projectedSchema={SAMPLE_SCHEMA}
         value={value}
@@ -188,7 +201,7 @@ function JumpDialogHarness() {
         }}
         onCancel={() => setIsOpen(false)}
         onConfirm={() => {
-          setDiscarded(true)
+          setIsDiscarded(true)
           setIsOpen(false)
         }}
       />
@@ -236,7 +249,7 @@ function DockHarness(props: { readonly onSave: () => void; readonly onPreview: (
         estimatedFieldCount={LONG_FORM_ESTIMATED_FIELD_COUNT}
         onSelectSection={(section) => {
           setLocateRequest({
-            nonce: 42,
+            nonce: OUTLINE_LOCATE_NONCE,
             kind: 'section',
             targetId: section.id,
             isAdvanced: section.isAdvanced,
@@ -399,13 +412,13 @@ describe('StudioFloatingDock', () => {
       }
     })
 
-    const saveBtn = screen.getByTestId('floating-dock-save')
-    const previewBtn = screen.getByTestId('floating-dock-preview')
-    expect(saveBtn).toBeTruthy()
-    expect(previewBtn).toBeTruthy()
+    const saveButton = screen.getByTestId('floating-dock-save')
+    const previewButton = screen.getByTestId('floating-dock-preview')
+    expect(saveButton).toBeTruthy()
+    expect(previewButton).toBeTruthy()
 
     // Clicking Preview invokes onPreview and renders the animated message card as the RIGHT sibling.
-    fireEvent.click(previewBtn)
+    fireEvent.click(previewButton)
     expect(onPreview).toHaveBeenCalledTimes(1)
     const popover = screen.getByTestId('floating-dock-popover')
     const dockRoot = screen.getByTestId('floating-dock')
@@ -414,21 +427,21 @@ describe('StudioFloatingDock', () => {
     expect(popover.textContent).toContain('L1')
 
     // Clicking Save invokes onSave.
-    fireEvent.click(saveBtn)
+    fireEvent.click(saveButton)
     expect(onSave).toHaveBeenCalledTimes(1)
 
     // Clicking Outline lists sections including the advanced section card, and clicking jumps to it.
     fireEvent.click(screen.getByTestId('floating-dock-outline'))
-    const advSectionBtn = screen.getByTestId('floating-outline-item-tuning-adv')
-    expect(advSectionBtn.textContent).toContain('高级')
-    fireEvent.click(advSectionBtn)
+    const advancedSectionButton = screen.getByTestId('floating-outline-item-tuning-adv')
+    expect(advancedSectionButton.textContent).toContain('高级')
+    fireEvent.click(advancedSectionButton)
 
     await act(async () => {
       vi.advanceTimersByTime(LOCATE_TIMER_ADVANCE_MS)
     })
 
-    const advSectionDom = container.querySelector('[data-schema-section="tuning-adv"]')
-    expect(advSectionDom?.classList.contains('studio-locate-pulse')).toBe(true)
+    const advancedSectionElement = container.querySelector('[data-schema-section="tuning-adv"]')
+    expect(advancedSectionElement?.classList.contains('studio-locate-pulse')).toBe(true)
 
     const findActivePopover = (): HTMLElement | null =>
       document.querySelector('[data-testid="floating-dock-popover"]:not([inert])')
@@ -554,5 +567,81 @@ describe('StudioFloatingDock', () => {
     fireEvent.change(logSelect, { target: { value: 'info' } })
     expect(screen.queryByText('未保存草稿')).toBeNull()
     expect(useStudioStore.getState().unsavedDrafts[JSONC_SOURCE_ID]).toBeUndefined()
+  })
+})
+
+function createMockDomRect(top: number, height: number): DOMRect {
+  return { top, bottom: top + height, height } as DOMRect
+}
+
+function createScrollContainerFixture() {
+  const outerWrapper = document.createElement('div')
+  outerWrapper.style.overflowY = 'hidden'
+  outerWrapper.scrollTop = 0
+
+  const mainRoot = document.createElement('main')
+  mainRoot.style.overflowY = 'auto'
+  Object.defineProperty(mainRoot, 'clientHeight', {
+    configurable: true,
+    value: MOCK_MAIN_CLIENT_HEIGHT_PX,
+  })
+  Object.defineProperty(mainRoot, 'scrollHeight', {
+    configurable: true,
+    value: MOCK_MAIN_SCROLL_HEIGHT_PX,
+  })
+  mainRoot.scrollTop = MOCK_MAIN_INITIAL_SCROLL_TOP_PX
+  const scrollToMock = vi.fn((options?: ScrollToOptions) => {
+    if (typeof options?.top === 'number') mainRoot.scrollTop = options.top
+  })
+  Object.defineProperty(mainRoot, 'scrollTo', {
+    configurable: true,
+    value: scrollToMock,
+  })
+  mainRoot.getBoundingClientRect = () => createMockDomRect(0, MOCK_MAIN_CLIENT_HEIGHT_PX)
+
+  const sectionElement = document.createElement('div')
+  sectionElement.getBoundingClientRect = () =>
+    createMockDomRect(MOCK_SECTION_TOP_PX, MOCK_SECTION_HEIGHT_PX)
+
+  const fieldElement = document.createElement('div')
+  fieldElement.getBoundingClientRect = () =>
+    createMockDomRect(MOCK_FIELD_TOP_PX, MOCK_FIELD_HEIGHT_PX)
+
+  mainRoot.append(sectionElement, fieldElement)
+  outerWrapper.append(mainRoot)
+  document.body.append(outerWrapper)
+  return { outerWrapper, mainRoot, sectionElement, fieldElement, scrollToMock }
+}
+
+describe('highlightAndScrollElement scroll isolation', () => {
+  it('scrolls only the nearest explicit scroll root (<main>) and leaves outer wrapper scrollTop at 0', () => {
+    vi.useFakeTimers()
+    const scrollIntoViewMock = vi.fn()
+    Element.prototype.scrollIntoView = scrollIntoViewMock
+    const { outerWrapper, mainRoot, sectionElement, fieldElement, scrollToMock } =
+      createScrollContainerFixture()
+
+    try {
+      highlightAndScrollElement(sectionElement, { shouldFocus: false, align: 'start' })
+      expect(scrollIntoViewMock).not.toHaveBeenCalled()
+      expect(scrollToMock).toHaveBeenLastCalledWith({
+        top: EXPECTED_SECTION_SCROLL_TOP_PX,
+        behavior: 'smooth',
+      })
+      expect(mainRoot.scrollTop).toBe(EXPECTED_SECTION_SCROLL_TOP_PX)
+      expect(outerWrapper.scrollTop).toBe(0)
+
+      mainRoot.scrollTop = MOCK_MAIN_INITIAL_SCROLL_TOP_PX
+      highlightAndScrollElement(fieldElement, { shouldFocus: false, align: 'center' })
+      expect(scrollIntoViewMock).not.toHaveBeenCalled()
+      expect(scrollToMock).toHaveBeenLastCalledWith({
+        top: EXPECTED_FIELD_SCROLL_TOP_PX,
+        behavior: 'smooth',
+      })
+      expect(mainRoot.scrollTop).toBe(EXPECTED_FIELD_SCROLL_TOP_PX)
+      expect(outerWrapper.scrollTop).toBe(0)
+    } finally {
+      outerWrapper.remove()
+    }
   })
 })

@@ -46,6 +46,9 @@ const DOCK_POPOVER_GAP_TOLERANCE_PX = 2
 const MAIN_OUTSIDE_CLICK_OFFSET_PX = 24
 const MODAL_CENTER_X_TOLERANCE_PX = 24
 const MODAL_CENTER_Y_TOLERANCE_PX = 36
+const VIEWPORT_EDGE_TOLERANCE_PX = 1
+const OUTLINE_SECTION_VISIBLE_MARGIN_PX = 120
+const AGENT_OUTLINE_JUMP_SETTLE_MS = 750
 const SIDEBAR_TOGGLE_TEST_ID = 'sidebar-toggle-btn'
 const SPLASH_START_CONNECT_TEST_ID = 'splash-start-connect'
 const QUICK_SETUP_BASE_URL_TEST_ID = 'quick-setup-base-url'
@@ -56,6 +59,7 @@ const PLUGINS_HUB_TEST_ID = 'plugins-hub-page'
 const PLUGIN_DETAIL_PAGE_TEST_ID = 'plugin-detail-page'
 const PLUGIN_WORKBENCH_TABS_TEST_ID = 'plugin-workbench-tabs'
 const RETURN_TO_HUB_BUTTON_LABEL = '返回插件中心'
+const DISABLED_DRAFT_NOTICE_TEXT = '当前为已停用草稿，填写配置后点击「保存并启用」即可启动'
 const ZOD_MODULE_FILE_URL = import.meta.resolve('zod')
 
 const SILENT_LOG_DESTINATION = {
@@ -241,34 +245,43 @@ function buildPluginUrlPattern(packageName: string): RegExp {
   return new RegExp(`/plugin/${encodeURIComponent(packageName)}`)
 }
 
+interface BoundingRect {
+  readonly x: number
+  readonly y: number
+  readonly width: number
+  readonly height: number
+}
+
+function requireBoundingBox(box: BoundingRect | null, label: string): BoundingRect {
+  expect(box, `Expected ${label} to expose a bounding box`).not.toBeNull()
+  if (box === null) {
+    throw new Error(`Expected ${label} to expose a bounding box`)
+  }
+  return box
+}
+
 async function assertVerticalCenterAligned(
   firstLocator: Locator,
   secondLocator: Locator,
   tolerancePx: number,
 ): Promise<void> {
-  const firstBox = await firstLocator.boundingBox()
-  const secondBox = await secondLocator.boundingBox()
-  expect(firstBox).not.toBeNull()
-  expect(secondBox).not.toBeNull()
-  if (!firstBox || !secondBox) {
-    throw new Error('Expected both locators to expose bounding boxes')
-  }
+  const firstBox = requireBoundingBox(await firstLocator.boundingBox(), 'first locator')
+  const secondBox = requireBoundingBox(await secondLocator.boundingBox(), 'second locator')
   const firstCenterY = firstBox.y + firstBox.height / 2
   const secondCenterY = secondBox.y + secondBox.height / 2
   expect(Math.abs(firstCenterY - secondCenterY)).toBeLessThanOrEqual(tolerancePx)
 }
 
 function assertHeaderLayoutStable(
-  beforeBox: { readonly x: number; readonly width: number } | null,
-  afterBox: { readonly x: number; readonly width: number } | null,
+  beforeBox: BoundingRect | null,
+  afterBox: BoundingRect | null,
 ): void {
-  expect(beforeBox).not.toBeNull()
-  expect(afterBox).not.toBeNull()
-  if (!beforeBox || !afterBox) {
-    throw new Error('Expected header locators to expose bounding boxes')
-  }
-  expect(Math.abs(beforeBox.width - afterBox.width)).toBeLessThanOrEqual(HEADER_LAYOUT_TOLERANCE_PX)
-  expect(Math.abs(beforeBox.x - afterBox.x)).toBeLessThanOrEqual(HEADER_LAYOUT_TOLERANCE_PX)
+  const initialRect = requireBoundingBox(beforeBox, 'initial header')
+  const updatedRect = requireBoundingBox(afterBox, 'updated header')
+  expect(Math.abs(initialRect.width - updatedRect.width)).toBeLessThanOrEqual(
+    HEADER_LAYOUT_TOLERANCE_PX,
+  )
+  expect(Math.abs(initialRect.x - updatedRect.x)).toBeLessThanOrEqual(HEADER_LAYOUT_TOLERANCE_PX)
 }
 
 async function readWorkspaceJson<TDocument>(
@@ -403,16 +416,15 @@ async function assertFloatingDockPopoverBehavior(page: Page): Promise<void> {
 
   const dockPopover = page.getByTestId('floating-dock-popover')
   await expect(dockPopover).toBeVisible()
-  const outlineButtonBox = await outlineButton.boundingBox()
-  const popoverBox = await dockPopover.boundingBox()
-  expect(outlineButtonBox).not.toBeNull()
-  expect(popoverBox).not.toBeNull()
-  if (outlineButtonBox && popoverBox) {
-    expect(popoverBox.x).toBeGreaterThanOrEqual(
-      outlineButtonBox.x + outlineButtonBox.width - DOCK_POPOVER_GAP_TOLERANCE_PX,
-    )
-    expect(popoverBox.x + popoverBox.width).toBeLessThanOrEqual(E2E_DESKTOP_VIEWPORT_WIDTH_PX)
-  }
+  const outlineButtonBox = requireBoundingBox(
+    await outlineButton.boundingBox(),
+    'floating outline button',
+  )
+  const popoverBox = requireBoundingBox(await dockPopover.boundingBox(), 'floating dock popover')
+  expect(popoverBox.x).toBeGreaterThanOrEqual(
+    outlineButtonBox.x + outlineButtonBox.width - DOCK_POPOVER_GAP_TOLERANCE_PX,
+  )
+  expect(popoverBox.x + popoverBox.width).toBeLessThanOrEqual(E2E_DESKTOP_VIEWPORT_WIDTH_PX)
 
   // Persistent outline popover stays open across item/main clicks and closes on Escape.
   await dockPopover.locator('[data-testid^="floating-outline-item-"]').first().click()
@@ -423,6 +435,114 @@ async function assertFloatingDockPopoverBehavior(page: Page): Promise<void> {
   await expect(dockPopover).toBeVisible()
   await page.keyboard.press('Escape')
   await expect(dockPopover).toHaveCount(0)
+}
+
+async function assertTabStripHasNoVerticalOverflow(page: Page): Promise<void> {
+  const tabStripOverflow = await page
+    .getByTestId(PLUGIN_WORKBENCH_TABS_TEST_ID)
+    .evaluate((element) => {
+      const browserGlobal = globalThis as unknown as {
+        getComputedStyle: (node: unknown) => { readonly overflowY: string }
+      }
+      return {
+        scrollHeight: element.scrollHeight,
+        clientHeight: element.clientHeight,
+        overflowY: browserGlobal.getComputedStyle(element).overflowY,
+      }
+    })
+  expect(tabStripOverflow.overflowY).toBe('hidden')
+  expect(tabStripOverflow.scrollHeight).toBeLessThanOrEqual(tabStripOverflow.clientHeight)
+}
+
+async function assertCenteredUnsavedDiffDialogFlow(page: Page): Promise<void> {
+  // Verify A -> B -> A semantic dirty auto-clear in the browser (no leave dialog).
+  const localeInput = page.locator('[data-field-path="defaultLocale"] input')
+  await localeInput.fill('en-US')
+  await localeInput.fill('zh-CN')
+  await page.getByTestId(`sidebar-plugin-${PLUGIN_DATABASE}`).click()
+  await expect(page.getByTestId('studio-confirm-dialog')).toHaveCount(0)
+  await expect(page).toHaveURL(buildPluginUrlPattern(PLUGIN_DATABASE))
+
+  // Navigate back to runtime and verify real unsaved edit triggers the centered diff dialog.
+  await page.getByTestId(`sidebar-plugin-${PLUGIN_RUNTIME}`).click()
+  await expect(page).toHaveURL(buildPluginUrlPattern(PLUGIN_RUNTIME))
+  await page.locator('[data-field-path="defaultLocale"] input').fill('en-US')
+  await page.getByTestId(`sidebar-plugin-${PLUGIN_DATABASE}`).click()
+
+  const confirmModal = page.getByTestId('studio-confirm-dialog')
+  await expect(confirmModal).toBeVisible()
+  await expect(page.getByTestId('unsaved-draft-change-list')).toContainText('默认语言区域')
+  await expect(page.getByTestId('unsaved-draft-change-list')).toContainText('zh-CN → en-US')
+  const modalBox = requireBoundingBox(await confirmModal.boundingBox(), 'unsaved leave dialog')
+  const centerX = modalBox.x + modalBox.width / 2
+  const centerY = modalBox.y + modalBox.height / 2
+  expect(Math.abs(centerX - E2E_DESKTOP_VIEWPORT_WIDTH_PX / 2)).toBeLessThanOrEqual(
+    MODAL_CENTER_X_TOLERANCE_PX,
+  )
+  expect(Math.abs(centerY - E2E_DESKTOP_VIEWPORT_HEIGHT_PX / 2)).toBeLessThanOrEqual(
+    MODAL_CENTER_Y_TOLERANCE_PX,
+  )
+
+  await page.getByTestId('unsaved-change-item-defaultLocale').click()
+  await expect(confirmModal).toHaveCount(0)
+  await expect(page).toHaveURL(buildPluginUrlPattern(PLUGIN_RUNTIME))
+  await expect(page.locator('[data-field-path="defaultLocale"] input')).toHaveValue('en-US')
+
+  await page.getByTestId(`sidebar-sub-${PLUGIN_BOT_AGENT}-scope`).click()
+  await expect(confirmModal).toBeVisible()
+  await page.getByTestId('studio-confirm-accept').click()
+
+  await expect(page).toHaveURL(buildPluginUrlPattern(PLUGIN_BOT_AGENT))
+  await expect(page.getByTestId('rule-empty-unrestricted-hint')).toBeVisible()
+  await expect(page.getByTestId('filter-scope-venn')).toBeVisible()
+}
+
+async function assertAgentOutlineJumpScrollContained(page: Page, baseUrl: string): Promise<void> {
+  await page.goto(buildPluginUrl(baseUrl, PLUGIN_AGENT), { waitUntil: 'domcontentloaded' })
+  await expect(page.locator('[data-schema-form]')).toBeVisible()
+  await expect(page.getByTestId('schema-advanced-collapse')).toHaveAttribute('data-state', 'closed')
+
+  await page.getByTestId('floating-dock-outline').click()
+  const extensibilityOutlineButton = page.getByTestId('floating-outline-item-extensibility-adv')
+  await expect(extensibilityOutlineButton).toBeVisible()
+  await extensibilityOutlineButton.click()
+  await page.waitForTimeout(AGENT_OUTLINE_JUMP_SETTLE_MS)
+
+  const headerBox = requireBoundingBox(
+    await page.locator('header').first().boundingBox(),
+    'shell header',
+  )
+  const mainBox = requireBoundingBox(await page.locator('main').boundingBox(), 'shell main')
+  expect(Math.abs(headerBox.y)).toBeLessThanOrEqual(VIEWPORT_EDGE_TOLERANCE_PX)
+  expect(Math.abs(mainBox.y + mainBox.height - E2E_DESKTOP_VIEWPORT_HEIGHT_PX)).toBeLessThanOrEqual(
+    VIEWPORT_EDGE_TOLERANCE_PX,
+  )
+  expect(mainBox.y).toBeGreaterThanOrEqual(
+    headerBox.y + headerBox.height - VIEWPORT_EDGE_TOLERANCE_PX,
+  )
+
+  const nonZeroAncestorScrolls = await page.locator('main').evaluate((mainElement) => {
+    const scrolled: Array<{ readonly tagName: string; readonly scrollTop: number }> = []
+    let current = mainElement.parentElement
+    while (current !== null) {
+      if (current.scrollTop !== 0) {
+        scrolled.push({ tagName: current.tagName, scrollTop: current.scrollTop })
+      }
+      current = current.parentElement
+    }
+    return scrolled
+  })
+  expect(nonZeroAncestorScrolls).toEqual([])
+
+  const targetSection = page.locator('[data-schema-section="extensibility-adv"]')
+  await expect(targetSection).toBeVisible()
+  const sectionBox = requireBoundingBox(
+    await targetSection.boundingBox(),
+    'extensibility-adv section',
+  )
+  expect(sectionBox.y).toBeGreaterThanOrEqual(mainBox.y - VIEWPORT_EDGE_TOLERANCE_PX)
+  expect(sectionBox.y).toBeLessThan(mainBox.y + mainBox.height - OUTLINE_SECTION_VISIBLE_MARGIN_PX)
+  await expect(page.locator('[data-field-path="subagents.defaultMaxSteps"]')).toBeVisible()
 }
 
 async function signIn(page: Page, baseUrl: string): Promise<void> {
@@ -652,9 +772,7 @@ test.describe('WebUI 3.0 Agent-First Onboarding & Per-Plugin Workbench E2E', () 
 
     await page.goto(strictAdapterUrl, { waitUntil: 'domcontentloaded' })
     await page.getByRole('button', { name: '保存草稿' }).click()
-    await expect(
-      page.getByText('当前为已停用草稿，填写配置后点击「保存并启用」即可启动'),
-    ).toBeVisible()
+    await expect(page.getByText(DISABLED_DRAFT_NOTICE_TEXT)).toBeVisible()
 
     await page.locator('[data-field-path="endpoint"] input').fill(DEMO_STRICT_WS_ENDPOINT)
     await page.getByRole('button', { name: '保存并启用' }).click()
@@ -689,9 +807,7 @@ test.describe('WebUI 3.0 Agent-First Onboarding & Per-Plugin Workbench E2E', () 
     const strictAdapterUrl = buildPluginUrl(server.baseUrl, DEMO_STRICT_ADAPTER_PLUGIN)
     await page.goto(strictAdapterUrl, { waitUntil: 'domcontentloaded' })
     await page.getByRole('button', { name: '保存草稿' }).click()
-    await expect(
-      page.getByText('当前为已停用草稿，填写配置后点击「保存并启用」即可启动'),
-    ).toBeVisible()
+    await expect(page.getByText(DISABLED_DRAFT_NOTICE_TEXT)).toBeVisible()
 
     const runtimeUrl = buildPluginUrl(server.baseUrl, PLUGIN_RUNTIME)
     await page.goto(runtimeUrl, { waitUntil: 'domcontentloaded' })
@@ -706,65 +822,9 @@ test.describe('WebUI 3.0 Agent-First Onboarding & Per-Plugin Workbench E2E', () 
     await expect(runtimeRowLogo).toHaveAttribute('data-logo-state', 'filled-ok')
     await expect(disabledRowLogo).toHaveAttribute('data-logo-state', 'hollow')
 
-    const tabStripOverflow = await page
-      .getByTestId(PLUGIN_WORKBENCH_TABS_TEST_ID)
-      .evaluate((element) => {
-        const browserGlobal = globalThis as unknown as {
-          getComputedStyle: (node: unknown) => { readonly overflowY: string }
-        }
-        return {
-          scrollHeight: element.scrollHeight,
-          clientHeight: element.clientHeight,
-          overflowY: browserGlobal.getComputedStyle(element).overflowY,
-        }
-      })
-    expect(tabStripOverflow.overflowY).toBe('hidden')
-    expect(tabStripOverflow.scrollHeight).toBeLessThanOrEqual(tabStripOverflow.clientHeight)
-
+    await assertTabStripHasNoVerticalOverflow(page)
     await assertFloatingDockPopoverBehavior(page)
-
-    // Verify A -> B -> A semantic dirty auto-clear in the browser (no leave dialog).
-    const localeInput = page.locator('[data-field-path="defaultLocale"] input')
-    await localeInput.fill('en-US')
-    await localeInput.fill('zh-CN')
-    await page.getByTestId(`sidebar-plugin-${PLUGIN_DATABASE}`).click()
-    await expect(page.getByTestId('studio-confirm-dialog')).toHaveCount(0)
-    await expect(page).toHaveURL(buildPluginUrlPattern(PLUGIN_DATABASE))
-
-    // Navigate back to runtime and verify real unsaved edit triggers the centered diff dialog.
-    await page.getByTestId(`sidebar-plugin-${PLUGIN_RUNTIME}`).click()
-    await expect(page).toHaveURL(buildPluginUrlPattern(PLUGIN_RUNTIME))
-    await page.locator('[data-field-path="defaultLocale"] input').fill('en-US')
-    await page.getByTestId(`sidebar-plugin-${PLUGIN_DATABASE}`).click()
-
-    const confirmModal = page.getByTestId('studio-confirm-dialog')
-    await expect(confirmModal).toBeVisible()
-    await expect(page.getByTestId('unsaved-draft-change-list')).toContainText('默认语言区域')
-    await expect(page.getByTestId('unsaved-draft-change-list')).toContainText('zh-CN → en-US')
-    const modalBox = await confirmModal.boundingBox()
-    expect(modalBox).not.toBeNull()
-    if (modalBox) {
-      const centerX = modalBox.x + modalBox.width / 2
-      const centerY = modalBox.y + modalBox.height / 2
-      expect(Math.abs(centerX - E2E_DESKTOP_VIEWPORT_WIDTH_PX / 2)).toBeLessThanOrEqual(
-        MODAL_CENTER_X_TOLERANCE_PX,
-      )
-      expect(Math.abs(centerY - E2E_DESKTOP_VIEWPORT_HEIGHT_PX / 2)).toBeLessThanOrEqual(
-        MODAL_CENTER_Y_TOLERANCE_PX,
-      )
-    }
-
-    await page.getByTestId('unsaved-change-item-defaultLocale').click()
-    await expect(confirmModal).toHaveCount(0)
-    await expect(page).toHaveURL(buildPluginUrlPattern(PLUGIN_RUNTIME))
-    await expect(page.locator('[data-field-path="defaultLocale"] input')).toHaveValue('en-US')
-
-    await page.getByTestId(`sidebar-sub-${PLUGIN_BOT_AGENT}-scope`).click()
-    await expect(confirmModal).toBeVisible()
-    await page.getByTestId('studio-confirm-accept').click()
-
-    await expect(page).toHaveURL(buildPluginUrlPattern(PLUGIN_BOT_AGENT))
-    await expect(page.getByTestId('rule-empty-unrestricted-hint')).toBeVisible()
-    await expect(page.getByTestId('filter-scope-venn')).toBeVisible()
+    await assertCenteredUnsavedDiffDialogFlow(page)
+    await assertAgentOutlineJumpScrollContained(page, server.baseUrl)
   })
 })
