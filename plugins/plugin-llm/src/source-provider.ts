@@ -459,40 +459,47 @@ export class LlmSourceProvider implements LlmProvider {
     }
 
     let lastError: unknown
+    for (const candidate of this.iterateOrderedCandidateAttempts(protocolGroups)) {
+      request.signal.throwIfAborted()
+      let hasYieldedChunk = false
+      try {
+        for await (const chunk of this.executeSingleCandidate(
+          candidate,
+          request,
+          modelName,
+          modelSpec,
+        )) {
+          hasYieldedChunk = true
+          yield chunk
+        }
+        return
+      } catch (error: unknown) {
+        if (hasYieldedChunk || !shouldFailoverCandidate(error, request.signal)) {
+          throw mapUnknownErrorToElysiaError(error, redactor, request.modelId, request.signal)
+        }
+        lastError = error
+      }
+    }
+
+    throw mapUnknownErrorToElysiaError(lastError, redactor, request.modelId, request.signal)
+  }
+
+  private *iterateOrderedCandidateAttempts(
+    protocolGroups: readonly ProtocolCandidateGroup[],
+  ): IterableIterator<CandidateAttempt> {
     for (const group of protocolGroups) {
       const credentials = this.orderProtocolCredentials(
         group.protocol.protocolId,
         group.rawCredentials,
       )
       for (const credential of credentials) {
-        const candidate: CandidateAttempt = {
+        yield {
           protocol: group.protocol,
           baseUrl: group.baseUrl,
           credential,
         }
-        request.signal.throwIfAborted()
-        let hasYieldedChunk = false
-        try {
-          for await (const chunk of this.executeSingleCandidate(
-            candidate,
-            request,
-            modelName,
-            modelSpec,
-          )) {
-            hasYieldedChunk = true
-            yield chunk
-          }
-          return
-        } catch (error: unknown) {
-          if (hasYieldedChunk || !shouldFailoverCandidate(error, request.signal)) {
-            throw mapUnknownErrorToElysiaError(error, redactor, request.modelId, request.signal)
-          }
-          lastError = error
-        }
       }
     }
-
-    throw mapUnknownErrorToElysiaError(lastError, redactor, request.modelId, request.signal)
   }
 
   private orderEnabledProtocols(
@@ -725,55 +732,76 @@ export class LlmSourceProvider implements LlmProvider {
         )
       }
 
-      const session = target.compiled.createStreamSession(Direction.DECODE_EVENT, {
-        scope: target.scope,
-      })
-      const sourceState = prepared.conversion.createSourceEventState()
-      const eventState = prepared.conversion.createEventState(prepared.route)
-      const adapter = new CoreEventToLlmChunkAdapter(target, request.metadata?.sessionId)
       const chunkQueue = createAsyncChunkQueue<LlmStreamChunk>()
-
-      const applyEventsToChunks = (
-        events: Iterable<Parameters<typeof eventState.apply>[0]>,
-      ): LlmStreamChunk[] => {
-        const chunks: LlmStreamChunk[] = []
-        for (const rawEvent of events) {
-          for (const converted of eventState.apply(rawEvent)) {
-            chunks.push(...adapter.push(converted))
-          }
-        }
-        return chunks
-      }
-
-      const decodeFrameToChunks = (frame: JsonValue): LlmStreamChunk[] =>
-        applyEventsToChunks(session.decodeFrame(frame))
-
-      const pumpPromise = readProtocolFrames(
+      const pumpPromise = this.pumpStreamingFramesToQueue(
         streamResponse.body,
-        operation,
-        target.compiled.getLimits(),
-        async (frame) => {
-          for (const orderedFrame of sourceState.push(frame, prepared.route)) {
-            chunkQueue.push(decodeFrameToChunks(orderedFrame))
-          }
-        },
         streamResponse.idleController.signal,
+        operation,
+        prepared,
+        target,
+        request.metadata?.sessionId,
+        chunkQueue,
       )
-        .then(() => {
-          for (const flushedFrame of sourceState.flush()) {
-            chunkQueue.push(decodeFrameToChunks(flushedFrame))
-          }
-          chunkQueue.push([...applyEventsToChunks(session.finish().events), ...adapter.finish()])
-          chunkQueue.complete()
-        })
-        .catch((error: unknown) => {
-          chunkQueue.fail(error)
-        })
 
       yield* chunkQueue.drain()
       await pumpPromise
     } finally {
       streamResponse.close()
     }
+  }
+
+  private pumpStreamingFramesToQueue(
+    body: ReadableStream<Uint8Array>,
+    idleSignal: AbortSignal,
+    operation: ProtocolOperationSpec,
+    prepared: PreparedWireRequest,
+    target: BridgeTargetContext,
+    sessionId: string | undefined,
+    chunkQueue: AsyncChunkQueue<LlmStreamChunk>,
+  ): Promise<void> {
+    const session = target.compiled.createStreamSession(Direction.DECODE_EVENT, {
+      scope: target.scope,
+      deferEvents: false,
+    })
+    const sourceState = prepared.conversion.createSourceEventState()
+    const eventState = prepared.conversion.createEventState(prepared.route)
+    const adapter = new CoreEventToLlmChunkAdapter(target, sessionId)
+
+    const applyEventsToChunks = (
+      events: Iterable<Parameters<typeof eventState.apply>[0]>,
+    ): LlmStreamChunk[] => {
+      const chunks: LlmStreamChunk[] = []
+      for (const rawEvent of events) {
+        for (const converted of eventState.apply(rawEvent)) {
+          chunks.push(...adapter.push(converted))
+        }
+      }
+      return chunks
+    }
+
+    const decodeFrameToChunks = (frame: JsonValue): LlmStreamChunk[] =>
+      applyEventsToChunks(session.decodeFrame(frame))
+
+    return readProtocolFrames(
+      body,
+      operation,
+      target.compiled.getLimits(),
+      async (frame) => {
+        for (const orderedFrame of sourceState.push(frame, prepared.route)) {
+          chunkQueue.push(decodeFrameToChunks(orderedFrame))
+        }
+      },
+      idleSignal,
+    )
+      .then(() => {
+        for (const flushedFrame of sourceState.flush()) {
+          chunkQueue.push(decodeFrameToChunks(flushedFrame))
+        }
+        chunkQueue.push([...applyEventsToChunks(session.finish().events), ...adapter.finish()])
+        chunkQueue.complete()
+      })
+      .catch((error: unknown) => {
+        chunkQueue.fail(error)
+      })
   }
 }

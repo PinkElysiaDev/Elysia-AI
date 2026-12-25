@@ -107,6 +107,10 @@ const STREAMING_TRANSPORTS: ReadonlySet<string> = new Set(['sse', 'ndjson'])
 const WEBSOCKET_TRANSPORT = 'websocket'
 const SESSION_OPERATION_KIND = 'session'
 const GENERATE_OPERATION_KIND = 'generate'
+const PATH_PARAM_OPEN_BRACE = '{'
+const REQUEST_CONVERSION_PHASE: ConversionPhase = 'request'
+const HEADER_TOKEN_SEPARATOR = ','
+const ZERO_BIGINT = 0n
 
 /** Immutable initialization payload constructed by `compileProtocolPackage`. */
 export interface CompiledProtocolInit {
@@ -190,8 +194,8 @@ export class CompiledProtocol implements ConversionPolicyProtocolSource {
     if (direction === undefined) {
       return { ...this.init.capabilities }
     }
-    const dir = this.init.directions.get(direction)
-    return dir ? { ...dir.capabilities } : {}
+    const compiledDirection = this.init.directions.get(direction)
+    return compiledDirection ? { ...compiledDirection.capabilities } : {}
   }
 
   /** Return all compiled operation specs. */
@@ -206,20 +210,23 @@ export class CompiledProtocol implements ConversionPolicyProtocolSource {
 
   /** Report whether any operation path uses `{param}` templates. */
   hasPathParams(): boolean {
-    return Object.values(this.init.operations).some((op) => op.path.includes('{'))
+    return Object.values(this.init.operations).some((operation) =>
+      operation.path.includes(PATH_PARAM_OPEN_BRACE),
+    )
   }
 
   /** Report whether any operation handles async job control. */
   hasJobControlOperations(): boolean {
-    return Object.values(this.init.operations).some((op) =>
-      JOB_CONTROL_OPERATION_KINDS.has(op.kind),
+    return Object.values(this.init.operations).some((operation) =>
+      JOB_CONTROL_OPERATION_KINDS.has(operation.kind),
     )
   }
 
   /** Report whether any operation handles WebSocket sessions. */
   hasSessionOperations(): boolean {
     return Object.values(this.init.operations).some(
-      (op) => op.kind === SESSION_OPERATION_KIND && op.transport === WEBSOCKET_TRANSPORT,
+      (operation) =>
+        operation.kind === SESSION_OPERATION_KIND && operation.transport === WEBSOCKET_TRANSPORT,
     )
   }
 
@@ -227,7 +234,7 @@ export class CompiledProtocol implements ConversionPolicyProtocolSource {
   getDefaultRequestConversionRules(
     _ingress?: ConversionPolicyProtocolSource,
   ): readonly ConversionRule[] {
-    return this.init.conversionDefaults.filter((rule) => rule.phase === 'request')
+    return this.init.conversionDefaults.filter((rule) => rule.phase === REQUEST_CONVERSION_PHASE)
   }
 
   /** Return default conversion rules for `phase`. */
@@ -405,31 +412,46 @@ export class CompiledProtocol implements ConversionPolicyProtocolSource {
       outputStream: createStreamOutputView(wireValidator, emittedFrames.length, emissionOffset),
     })
 
+    const runSessionProgram = (
+      program: CompiledDirection['program'],
+      input: JsonValue,
+      nativeCapture?: NativeCaptureState,
+    ): JsonValue => {
+      const vm = new VmRuntime(program, {
+        input,
+        root: input,
+        context: encodedContext,
+        stateSlots,
+        streamIndexes,
+        streamTransaction,
+        nativeCapture,
+        runtime: makeRuntimeMeta(),
+        limits,
+      })
+      return renderOptionalOutput(vm.run())
+    }
+
     const updateStateSlots = (input: JsonValue): void => {
       for (const slot of compiledDirection.stateSlots) {
-        const vm = new VmRuntime(slot.updateProgram, {
-          input,
-          root: input,
-          context: encodedContext,
-          stateSlots,
-          streamIndexes,
-          streamTransaction,
-          runtime: makeRuntimeMeta(),
-          limits,
-        })
-        const next = renderOptionalOutput(vm.run())
-        if (!isAbsentValue(next)) {
-          stateSlots[slot.slot] = next
+        const nextValue = runSessionProgram(slot.updateProgram, input)
+        if (!isAbsentValue(nextValue)) {
+          stateSlots[slot.slot] = nextValue
         }
       }
     }
 
-    const createNativeCapture = (): NativeCaptureState | undefined =>
-      this.createNativeCaptureState(direction, options.scope)
+    const validateWireFrames = (frames: readonly JsonValue[]): void => {
+      if (wireValidator === undefined || options.skipOutputValidation) return
+      for (const frame of frames) {
+        wireValidator.consumeFrame(frame, options.values)
+      }
+    }
+
+    const shouldDeferEvents = options.deferEvents ?? compiledDirection.shouldDeferEvents
 
     return {
       direction,
-      decodeFrame(frame: JsonValue): CoreEvent[] {
+      decodeFrame: (frame: JsonValue): CoreEvent[] => {
         if (!isDecoder) {
           throw makePackageError(
             IssueCode.INVALID_INPUT,
@@ -442,30 +464,27 @@ export class CompiledProtocol implements ConversionPolicyProtocolSource {
         if (wireValidator !== undefined && !options.skipOutputValidation) {
           wireValidator.consumeFrame(frame, options.values)
         }
-        const vm = new VmRuntime(compiledDirection.program, {
-          input: frame,
-          root: frame,
-          context: encodedContext,
-          stateSlots,
-          streamIndexes,
-          streamTransaction,
-          nativeCapture: createNativeCapture(),
-          runtime: makeRuntimeMeta(),
-          limits,
-        })
-        const rawOutput = renderOptionalOutput(vm.run())
-        updateStateSlots(frame)
-        const items = extractStreamOutputItems(rawOutput, compiledDirection.isEventBatch)
-        const decoded = items.map((item) =>
-          stampEventProvenance(parseCoreEventFromValue(item), protocolIdentity, options.scope),
+        const rawOutput = runSessionProgram(
+          compiledDirection.program,
+          frame,
+          this.createNativeCaptureState(direction, options.scope),
         )
-        if (compiledDirection.shouldDeferEvents) {
-          pendingEvents.push(...decoded)
+        updateStateSlots(frame)
+        const decodedItems = extractStreamOutputItems(rawOutput, compiledDirection.isEventBatch)
+        const decodedEvents = decodedItems.map((decodedItem) =>
+          stampEventProvenance(
+            parseCoreEventFromValue(decodedItem),
+            protocolIdentity,
+            options.scope,
+          ),
+        )
+        if (shouldDeferEvents) {
+          pendingEvents.push(...decodedEvents)
           return []
         }
-        return decoded
+        return decodedEvents
       },
-      encodeFrame(event: CoreEvent): JsonValue[] {
+      encodeFrame: (event: CoreEvent): JsonValue[] => {
         if (isDecoder) {
           throw makePackageError(
             IssueCode.INVALID_INPUT,
@@ -476,58 +495,30 @@ export class CompiledProtocol implements ConversionPolicyProtocolSource {
           )
         }
         const input = encodeCoreEventToValue(event)
-        const vm = new VmRuntime(compiledDirection.program, {
-          input,
-          root: input,
-          context: encodedContext,
-          stateSlots,
-          streamIndexes,
-          streamTransaction,
-          runtime: makeRuntimeMeta(),
-          limits,
-        })
-        const rawOutput = renderOptionalOutput(vm.run())
+        const rawOutput = runSessionProgram(compiledDirection.program, input)
         updateStateSlots(input)
         const frames = extractStreamOutputItems(rawOutput, compiledDirection.isFrameBatch)
-        if (wireValidator !== undefined && !options.skipOutputValidation) {
-          for (const frame of frames) {
-            wireValidator.consumeFrame(frame, options.values)
-          }
-        }
+        validateWireFrames(frames)
         emittedFrames.push(...frames)
         return frames
       },
-      finish(): { readonly events: CoreEvent[]; readonly frames: JsonValue[] } {
+      finish: (): { readonly events: CoreEvent[]; readonly frames: JsonValue[] } => {
         const finalEvents = [...pendingEvents]
         pendingEvents.length = 0
         const finalFrames: JsonValue[] = []
         if (compiledDirection.finalizeProgram !== undefined) {
-          const vm = new VmRuntime(compiledDirection.finalizeProgram, {
-            input: NULL_VALUE,
-            root: NULL_VALUE,
-            context: encodedContext,
-            stateSlots,
-            streamIndexes,
-            streamTransaction,
-            runtime: makeRuntimeMeta(),
-            limits,
-          })
-          const finalizedOutput = renderOptionalOutput(vm.run())
-          const items = extractStreamOutputItems(
+          const finalizedOutput = runSessionProgram(compiledDirection.finalizeProgram, NULL_VALUE)
+          const finalizedItems = extractStreamOutputItems(
             finalizedOutput,
             isDecoder ? compiledDirection.isEventBatch : compiledDirection.isFrameBatch,
           )
           if (isDecoder) {
-            for (const item of items) {
-              finalEvents.push(parseCoreEventFromValue(item))
+            for (const finalizedItem of finalizedItems) {
+              finalEvents.push(parseCoreEventFromValue(finalizedItem))
             }
           } else {
-            finalFrames.push(...items)
-            if (wireValidator !== undefined && !options.skipOutputValidation) {
-              for (const frame of items) {
-                wireValidator.consumeFrame(frame, options.values)
-              }
-            }
+            finalFrames.push(...finalizedItems)
+            validateWireFrames(finalizedItems)
           }
         }
         if (wireValidator !== undefined && !options.skipOutputValidation) {
@@ -535,9 +526,7 @@ export class CompiledProtocol implements ConversionPolicyProtocolSource {
         }
         return { events: finalEvents, frames: finalFrames }
       },
-      getStateSnapshot(): readonly JsonValue[] {
-        return [...stateSlots]
-      },
+      getStateSnapshot: (): readonly JsonValue[] => [...stateSlots],
     }
   }
 
@@ -599,17 +588,13 @@ export class CompiledProtocol implements ConversionPolicyProtocolSource {
     wire: JsonValue,
     options: EvaluationOptions = {},
   ): CoreRequest {
-    const bundle = this.requireTokenCount(operation)
-    const dir = bundle.requestDirections[Direction.DECODE_REQUEST]
-    if (!dir) {
-      throw makePackageError(
-        IssueCode.UNSUPPORTED_CAPABILITY,
-        `/operations/${operation}/countTokens/request/decode_request`,
-        'missing decode_request',
-      )
-    }
-    const out = this.runDirectionProgram(dir, wire, options)
-    return stampRequestProvenance(parseCoreRequestFromValue(out), this.getIdentity(), options.scope)
+    const compiledDirection = this.requireTokenCountDirection(operation, Direction.DECODE_REQUEST)
+    const output = this.runDirectionProgram(compiledDirection, wire, options)
+    return stampRequestProvenance(
+      parseCoreRequestFromValue(output),
+      this.getIdentity(),
+      options.scope,
+    )
   }
 
   /** Encode a `count_tokens` request using its operation-scoped program. */
@@ -618,21 +603,13 @@ export class CompiledProtocol implements ConversionPolicyProtocolSource {
     request: CoreRequest,
     options: EvaluationOptions = {},
   ): JsonValue {
-    const bundle = this.requireTokenCount(operation)
-    const dir = bundle.requestDirections[Direction.ENCODE_REQUEST]
-    if (!dir) {
-      throw makePackageError(
-        IssueCode.UNSUPPORTED_CAPABILITY,
-        `/operations/${operation}/countTokens/request/encode_request`,
-        'missing encode_request',
-      )
-    }
+    const compiledDirection = this.requireTokenCountDirection(operation, Direction.ENCODE_REQUEST)
     const input = encodeCoreRequestToValue(request)
-    const out = this.runDirectionProgram(dir, input, options)
+    const output = this.runDirectionProgram(compiledDirection, input, options)
     if (!options.skipOutputValidation) {
-      this.validateOutputContract(dir, out, options)
+      this.validateOutputContract(compiledDirection, output, options)
     }
-    return out
+    return output
   }
 
   /** Decode a provider `count_tokens` response into a {@link TokenCount}. */
@@ -648,8 +625,8 @@ export class CompiledProtocol implements ConversionPolicyProtocolSource {
       root: wire,
       limits: this.init.limits,
     })
-    const out = renderJsonOutput(vm.run())
-    const fields = readJsonObject(out)
+    const output = renderJsonOutput(vm.run())
+    const fields = readJsonObject(output)
     const rawCount = fields.inputTokens
     if (!rawCount) {
       throw makePackageError(
@@ -659,26 +636,14 @@ export class CompiledProtocol implements ConversionPolicyProtocolSource {
       )
     }
     const inputTokens = decodeInt64Value(rawCount)
-    if (inputTokens < 0n) {
-      throw makePackageError(
-        IssueCode.INVALID_INPUT,
-        '/tokenCount/inputTokens',
-        'token count must be nonnegative',
-      )
-    }
+    assertNonNegativeTokenCount(inputTokens)
     return { inputTokens }
   }
 
   /** Encode a {@link TokenCount} into the target client response wire format. */
   encodeTokenCount(operation: string, result: TokenCount): JsonValue {
     const bundle = this.requireTokenCount(operation)
-    if (result.inputTokens < 0n) {
-      throw makePackageError(
-        IssueCode.INVALID_INPUT,
-        '/tokenCount/inputTokens',
-        'token count must be nonnegative',
-      )
-    }
+    assertNonNegativeTokenCount(result.inputTokens)
     const input = parseRawJsonValue(`{"inputTokens":${result.inputTokens.toString()}}`)
     const vm = new VmRuntime(bundle.encodeProgram, {
       input,
@@ -698,9 +663,9 @@ export class CompiledProtocol implements ConversionPolicyProtocolSource {
     }
     const inputParts: string[] = []
     for (const headerName of controls.headers) {
-      const raw = getHeader(headerName) ?? ''
-      const tokens = raw
-        .split(',')
+      const rawHeader = getHeader(headerName) ?? ''
+      const tokens = rawHeader
+        .split(HEADER_TOKEN_SEPARATOR)
         .map((token) => token.trim())
         .filter((token) => token.length > 0)
       inputParts.push(`${JSON.stringify(headerName)}:${JSON.stringify(tokens)}`)
@@ -711,11 +676,11 @@ export class CompiledProtocol implements ConversionPolicyProtocolSource {
       root: input,
       limits: this.init.limits,
     })
-    const out = renderJsonOutput(vm.run())
-    if (!isObjectValue(out)) {
+    const output = renderJsonOutput(vm.run())
+    if (!isObjectValue(output)) {
       return { isInterleavedThinking: false }
     }
-    const fields = readJsonObject(out)
+    const fields = readJsonObject(output)
     const interleaved = fields.interleavedThinking
     return {
       isInterleavedThinking:
@@ -725,18 +690,8 @@ export class CompiledProtocol implements ConversionPolicyProtocolSource {
 
   /** Execute the verified Agent parameter policy without referencing a preset name. */
   buildAgentParameters(preferences: AgentPreferences): JsonObject {
-    const input = this.validateAgentPreferences(preferences)
-    const agent = this.init.agent
-    if (!agent) {
-      throw makePackageError(IssueCode.UNSUPPORTED_CAPABILITY, '/agent', 'missing agent policy')
-    }
-    const vm = new VmRuntime(agent.parametersProgram, {
-      input,
-      root: input,
-      limits: this.init.limits,
-    })
-    const out = renderJsonOutput(vm.run())
-    return readJsonObject(out)
+    const { agent, encodedPreferences } = this.validateAgentPreferences(preferences)
+    return this.executeAgentParametersProgram(agent, encodedPreferences)
   }
 
   /** Prepare both Agent parameters and client output metadata for verification or execution. */
@@ -744,23 +699,20 @@ export class CompiledProtocol implements ConversionPolicyProtocolSource {
     preferences: AgentPreferences,
     current?: CoreRequest['clientOutput'],
   ): AgentPreparation {
-    const input = this.validateAgentPreferences(preferences)
-    const parameters = this.buildAgentParameters(preferences)
-    const agent = this.init.agent
+    const { agent, encodedPreferences } = this.validateAgentPreferences(preferences)
+    const parameters = this.executeAgentParametersProgram(agent, encodedPreferences)
     const output: Record<string, unknown> = current
       ? { ...(current as unknown as Record<string, unknown>) }
       : {}
-    if (agent !== undefined) {
-      for (const entry of agent.clientOutputPrograms) {
-        const vm = new VmRuntime(entry.program, {
-          input,
-          root: input,
-          limits: this.init.limits,
-        })
-        const out = renderJsonOutput(vm.run())
-        if (!isAbsentValue(out)) {
-          output[entry.field] = JSON.parse(out.raw) as unknown
-        }
+    for (const entry of agent.clientOutputPrograms) {
+      const vm = new VmRuntime(entry.program, {
+        input: encodedPreferences,
+        root: encodedPreferences,
+        limits: this.init.limits,
+      })
+      const renderedOutput = renderJsonOutput(vm.run())
+      if (!isAbsentValue(renderedOutput)) {
+        output[entry.field] = JSON.parse(renderedOutput.raw) as unknown
       }
     }
     if (preferences.stream) {
@@ -812,7 +764,22 @@ export class CompiledProtocol implements ConversionPolicyProtocolSource {
     }
   }
 
-  private validateAgentPreferences(preferences: AgentPreferences): JsonValue {
+  private executeAgentParametersProgram(
+    agent: CompiledAgentBundle,
+    encodedPreferences: JsonValue,
+  ): JsonObject {
+    const vm = new VmRuntime(agent.parametersProgram, {
+      input: encodedPreferences,
+      root: encodedPreferences,
+      limits: this.init.limits,
+    })
+    return readJsonObject(renderJsonOutput(vm.run()))
+  }
+
+  private validateAgentPreferences(preferences: AgentPreferences): {
+    readonly agent: CompiledAgentBundle
+    readonly encodedPreferences: JsonValue
+  } {
     const agent = this.init.agent
     if (!agent) {
       throw makePackageError(
@@ -838,11 +805,11 @@ export class CompiledProtocol implements ConversionPolicyProtocolSource {
         'protocol does not declare the selected Agent thinking effort',
       )
     }
-    const hasTransport = Object.values(this.init.operations).some((op) => {
-      const isStream = STREAMING_TRANSPORTS.has(op.transport)
+    const hasTransport = Object.values(this.init.operations).some((operation) => {
+      const isStream = STREAMING_TRANSPORTS.has(operation.transport)
       return (
-        op.kind === GENERATE_OPERATION_KIND &&
-        op.transport !== WEBSOCKET_TRANSPORT &&
+        operation.kind === GENERATE_OPERATION_KIND &&
+        operation.transport !== WEBSOCKET_TRANSPORT &&
         isStream === preferences.stream
       )
     })
@@ -853,7 +820,20 @@ export class CompiledProtocol implements ConversionPolicyProtocolSource {
         'protocol does not declare the selected Agent generation transport',
       )
     }
-    return parseRawJsonValue(JSON.stringify(preferences))
+    return { agent, encodedPreferences: parseRawJsonValue(JSON.stringify(preferences)) }
+  }
+
+  private requireTokenCountDirection(operation: string, direction: Direction): CompiledDirection {
+    const bundle = this.requireTokenCount(operation)
+    const compiledDirection = bundle.requestDirections[direction]
+    if (!compiledDirection) {
+      throw makePackageError(
+        IssueCode.UNSUPPORTED_CAPABILITY,
+        `/operations/${operation}/countTokens/request/${direction}`,
+        `missing ${direction}`,
+      )
+    }
+    return compiledDirection
   }
 
   private requireDirection(direction: Direction): CompiledDirection {
@@ -1061,6 +1041,16 @@ export class CompiledProtocol implements ConversionPolicyProtocolSource {
     if (compiledDirection.finalContract !== undefined) {
       validateWireDocument(compiledDirection.finalContract, wire, validationOptions)
     }
+  }
+}
+
+function assertNonNegativeTokenCount(inputTokens: bigint): void {
+  if (inputTokens < ZERO_BIGINT) {
+    throw makePackageError(
+      IssueCode.INVALID_INPUT,
+      '/tokenCount/inputTokens',
+      'token count must be nonnegative',
+    )
   }
 }
 

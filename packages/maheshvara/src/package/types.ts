@@ -294,6 +294,8 @@ export interface EvaluationOptions {
   readonly interleavedThinking?: boolean
   readonly clientModel?: JsonValue
   readonly skipOutputValidation?: boolean
+  /** Overrides the package's static `deferEvents` flag for live incremental stream decoding. */
+  readonly deferEvents?: boolean
 }
 
 /** Optional hash-pinned native codec hook bypassing the bytecode VM. */
