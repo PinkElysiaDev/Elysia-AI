@@ -58,6 +58,7 @@ const AGENT_WORKSPACE_TEST_ID = 'agent-workspace-page'
 const PLUGINS_HUB_TEST_ID = 'plugins-hub-page'
 const PLUGIN_DETAIL_PAGE_TEST_ID = 'plugin-detail-page'
 const PLUGIN_WORKBENCH_TABS_TEST_ID = 'plugin-workbench-tabs'
+const STUDIO_CONFIRM_DIALOG_TEST_ID = 'studio-confirm-dialog'
 const RETURN_TO_HUB_BUTTON_LABEL = '返回插件中心'
 const DISABLED_DRAFT_NOTICE_TEXT = '当前为已停用草稿，填写配置后点击「保存并启用」即可启动'
 const ZOD_MODULE_FILE_URL = import.meta.resolve('zod')
@@ -460,7 +461,7 @@ async function assertCenteredUnsavedDiffDialogFlow(page: Page): Promise<void> {
   await localeInput.fill('en-US')
   await localeInput.fill('zh-CN')
   await page.getByTestId(`sidebar-plugin-${PLUGIN_DATABASE}`).click()
-  await expect(page.getByTestId('studio-confirm-dialog')).toHaveCount(0)
+  await expect(page.getByTestId(STUDIO_CONFIRM_DIALOG_TEST_ID)).toHaveCount(0)
   await expect(page).toHaveURL(buildPluginUrlPattern(PLUGIN_DATABASE))
 
   // Navigate back to runtime and verify real unsaved edit triggers the centered diff dialog.
@@ -469,7 +470,7 @@ async function assertCenteredUnsavedDiffDialogFlow(page: Page): Promise<void> {
   await page.locator('[data-field-path="defaultLocale"] input').fill('en-US')
   await page.getByTestId(`sidebar-plugin-${PLUGIN_DATABASE}`).click()
 
-  const confirmModal = page.getByTestId('studio-confirm-dialog')
+  const confirmModal = page.getByTestId(STUDIO_CONFIRM_DIALOG_TEST_ID)
   await expect(confirmModal).toBeVisible()
   await expect(page.getByTestId('unsaved-draft-change-list')).toContainText('默认语言区域')
   await expect(page.getByTestId('unsaved-draft-change-list')).toContainText('zh-CN → en-US')
@@ -779,6 +780,7 @@ test.describe('WebUI 3.0 Agent-First Onboarding & Per-Plugin Workbench E2E', () 
     await expect(
       page.getByTestId(PLUGIN_DETAIL_PAGE_TEST_ID).getByText('运行中').first(),
     ).toBeVisible()
+    await expect(page.getByTestId(STUDIO_CONFIRM_DIALOG_TEST_ID)).toHaveCount(0)
 
     const { parsed: savedConfigDocument } = await readWorkspaceJson<{
       entries: Array<{

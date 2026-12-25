@@ -11,6 +11,7 @@ import type {
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
 import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { App } from '../src/App.tsx'
 import { buildSchemaDefaultConfig, SchemaForm } from '../src/components/schema-form/index.ts'
 import { StudioToaster } from '../src/components/ui/index.ts'
 import { ENTRY_CONFLICT_REFRESHED_MESSAGE } from '../src/lib/config-conflict-retry.ts'
@@ -19,6 +20,13 @@ import { useStudioStore } from '../src/lib/store.ts'
 import { PluginWorkbenchPage } from '../src/pages/PluginWorkbenchPage.tsx'
 
 const PLUGIN_ONEBOT = '@elysia-ai/plugin-adapter-onebot'
+const PLUGIN_QQ = '@elysia-ai/plugin-adapter-qq'
+const QQ_ENTRY_ID = 'adapter-qq'
+const QQ_APP_ID = '1906516517'
+const QQ_SECRET_KEY = 'qq_app_secret_1'
+const QQ_SECRET_VALUE = 'qq-secret-value-for-test'
+const QQ_SECRET_REF = `${'$'}{secret:${QQ_SECRET_KEY}}`
+const MASKED_SECRET_PLACEHOLDER = '***'
 const FIXED_TIMESTAMP_MS = 1_760_000_000_000
 const DEFAULT_WS_PORT = 8080
 const DEFAULT_MAX_RETRIES = 5
@@ -170,6 +178,37 @@ function renderWorkbenchPage(rpcClient: ControlPlaneRpcClient): void {
   )
 }
 
+function createBaseAuthAndManifestRpcMethods(): Omit<ControlPlaneRpcClient, 'call'> {
+  return {
+    getAuthStatus: async () => ({
+      authMode: 'both',
+      isBootstrapPending: false,
+      isAuthenticated: true,
+      principal: TEST_OWNER_PRINCIPAL,
+    }),
+    login: async () => ({ principal: TEST_OWNER_PRINCIPAL }),
+    logout: async () => undefined,
+    getManifest: async () => TEST_MANIFEST,
+  }
+}
+
+function buildConfigMutationReceipt(
+  rev: number,
+  affectedEntryId: string,
+  changedPointers: readonly string[],
+) {
+  return {
+    rev,
+    snapshotHash: `hash-${String(rev)}`,
+    level: 'L1' as const,
+    restartRequired: false,
+    changedPointers: [...changedPointers],
+    affectedEntryIds: [affectedEntryId],
+    redactedPatch: [],
+    reconciledAt: FIXED_TIMESTAMP_MS,
+  }
+}
+
 function createStubRpcHarness(options: {
   readonly initialEntries: readonly ControlPlanePluginEntryView[]
   readonly projectedSchema?: ControlPlaneProjectedConfigSchema | null
@@ -230,16 +269,9 @@ function createStubRpcHarness(options: {
             updatedAt: FIXED_TIMESTAMP_MS,
           },
         ]
-        return {
-          rev,
-          snapshotHash: `hash-${String(rev)}`,
-          level: 'L1',
-          restartRequired: false,
-          changedPointers: ['/entries'],
-          affectedEntryIds: [request.entry.id],
-          redactedPatch: [],
-          reconciledAt: FIXED_TIMESTAMP_MS,
-        } as BuiltinRpcContractMap[typeof rpcKey]['output']
+        return buildConfigMutationReceipt(rev, request.entry.id, [
+          '/entries',
+        ]) as BuiltinRpcContractMap[typeof rpcKey]['output']
       }
       if (rpcKey === 'plugins/updateEntry') {
         const request = input as BuiltinRpcContractMap['plugins/updateEntry']['input']
@@ -256,31 +288,16 @@ function createStubRpcHarness(options: {
               }
             : entry,
         )
-        return {
-          rev,
-          snapshotHash: `hash-${String(rev)}`,
-          level: 'L1',
-          restartRequired: false,
-          changedPointers: ['/entries/0/config'],
-          affectedEntryIds: [request.entryId],
-          redactedPatch: [],
-          reconciledAt: FIXED_TIMESTAMP_MS,
-        } as BuiltinRpcContractMap[typeof rpcKey]['output']
+        return buildConfigMutationReceipt(rev, request.entryId, [
+          '/entries/0/config',
+        ]) as BuiltinRpcContractMap[typeof rpcKey]['output']
       }
       if (rpcKey === 'secrets/listKeys') {
         return { keys: [] } as unknown as BuiltinRpcContractMap[typeof rpcKey]['output']
       }
       return {} as BuiltinRpcContractMap[typeof rpcKey]['output']
     },
-    getAuthStatus: async () => ({
-      authMode: 'both',
-      isBootstrapPending: false,
-      isAuthenticated: true,
-      principal: TEST_OWNER_PRINCIPAL,
-    }),
-    login: async () => ({ principal: TEST_OWNER_PRINCIPAL }),
-    logout: async () => undefined,
-    getManifest: async () => TEST_MANIFEST,
+    ...createBaseAuthAndManifestRpcMethods(),
   }
 
   return {
@@ -303,9 +320,153 @@ function createStubRpcClient(options: {
   return createStubRpcHarness(options).rpcClient
 }
 
+const QQ_MANIFEST: ControlPlanePluginManifest = {
+  manifestVersion: 1,
+  name: PLUGIN_QQ,
+  version: '0.2.0',
+  kind: 'adapter',
+  category: 'adapter',
+  displayName: 'QQ 适配器',
+  description: 'QQ 官方机器人接入',
+  bootStage: 'business',
+  protected: false,
+  reusable: true,
+  ownedTables: [],
+  services: { provide: ['adapter'], inject: ['runtime'], optional: [] },
+  ui: { mode: 'schema', sandbox: 'inline-esm' },
+}
+
+const QQ_SCHEMA: ControlPlaneProjectedConfigSchema = {
+  jsonSchema: {
+    type: 'object',
+    properties: {
+      appId: {
+        type: 'string',
+        title: 'AppID',
+        group: 'conn',
+        order: 1,
+      },
+      appSecret: {
+        type: 'string',
+        title: 'AppSecret',
+        secret: true,
+        group: 'conn',
+        order: 2,
+      },
+    },
+    required: ['appId'],
+  },
+  secretPaths: ['appSecret'],
+  reloadTiers: {
+    appId: 'L1',
+    appSecret: 'L1',
+  },
+  uiGroups: [{ id: 'conn', title: '连接参数', order: 1 }],
+  uiActions: [],
+  uiPresets: [],
+}
+
+function createQqAppRpcHarness() {
+  let entries: ControlPlanePluginEntryView[] = []
+  let rev = INITIAL_REV
+  let storedSecrets: string[] = []
+  const createdPayloads: BuiltinRpcContractMap['plugins/createEntry']['input'][] = []
+
+  const rpcClient: ControlPlaneRpcClient = {
+    async call<TKey extends BuiltinRpcKey>(
+      rpcKey: TKey,
+      input: BuiltinRpcContractMap[TKey]['input'],
+    ): Promise<BuiltinRpcContractMap[TKey]['output']> {
+      if (rpcKey === 'plugins/catalog') {
+        return {
+          items: [
+            {
+              packageName: PLUGIN_QQ,
+              version: QQ_MANIFEST.version,
+              description: QQ_MANIFEST.description,
+              isInstalled: true,
+              isOfficial: true,
+              isProtected: false,
+              manifest: QQ_MANIFEST,
+              entries,
+            },
+          ],
+        } as unknown as BuiltinRpcContractMap[typeof rpcKey]['output']
+      }
+      if (rpcKey === 'plugins/getDetail') {
+        return {
+          rev,
+          packageName: PLUGIN_QQ,
+          version: QQ_MANIFEST.version,
+          description: QQ_MANIFEST.description,
+          isInstalled: true,
+          isOfficial: true,
+          isProtected: false,
+          manifest: QQ_MANIFEST,
+          entries,
+          selectedEntryId: entries[0]?.id,
+          projectedSchema: QQ_SCHEMA,
+        } as BuiltinRpcContractMap[typeof rpcKey]['output']
+      }
+      if (rpcKey === 'plugins/createEntry') {
+        const request = input as BuiltinRpcContractMap['plugins/createEntry']['input']
+        createdPayloads.push(request)
+        rev += 1
+        entries = [
+          {
+            id: request.entry.id,
+            plugin: request.entry.plugin,
+            enabled: Boolean(request.entry.enabled),
+            required: false,
+            config: {
+              appId: QQ_APP_ID,
+              appSecret: {
+                masked: true,
+                source: 'secret',
+                ref: QQ_SECRET_KEY,
+                value: MASKED_SECRET_PLACEHOLDER,
+              },
+            },
+            status: request.entry.enabled ? 'active' : 'disposed',
+            epoch: 1,
+            reloadCount: 0,
+            updatedAt: FIXED_TIMESTAMP_MS,
+          },
+        ]
+        return buildConfigMutationReceipt(rev, request.entry.id, [
+          '/entries',
+        ]) as BuiltinRpcContractMap[typeof rpcKey]['output']
+      }
+      if (rpcKey === 'secrets/listKeys') {
+        return { keys: storedSecrets } as unknown as BuiltinRpcContractMap[typeof rpcKey]['output']
+      }
+      if (rpcKey === 'secrets/setKey') {
+        const request = input as BuiltinRpcContractMap['secrets/setKey']['input']
+        storedSecrets = Array.from(new Set([...storedSecrets, request.key])).sort()
+        return { ok: true } as unknown as BuiltinRpcContractMap[typeof rpcKey]['output']
+      }
+      if (rpcKey === 'agent/onboardingStatus') {
+        return { needsSetup: false } as unknown as BuiltinRpcContractMap[typeof rpcKey]['output']
+      }
+      if (rpcKey === 'llm/listModels') {
+        return {
+          items: [],
+          defaultModel: '',
+        } as unknown as BuiltinRpcContractMap[typeof rpcKey]['output']
+      }
+      return {} as BuiltinRpcContractMap[typeof rpcKey]['output']
+    },
+    ...createBaseAuthAndManifestRpcMethods(),
+  }
+
+  return { rpcClient, createdPayloads }
+}
+
 afterEach(() => {
   cleanup()
+  useStudioStore.getState().clearAllUnsavedDrafts()
   useStudioStore.setState({ toasts: [] })
+  window.history.replaceState(null, '', '/')
   vi.restoreAllMocks()
 })
 
@@ -534,5 +695,50 @@ describe('Workbench draft flow & uniform SchemaForm layout', () => {
     )
     expect(updateAttempts).toHaveLength(1)
     expect(endpointInput.value).toBe(TEST_WS_ENDPOINT)
+  })
+
+  it('creates and enables QQ adapter with masked secret ref without triggering a false unsaved-draft modal', async () => {
+    window.history.replaceState(null, '', `/plugin/${encodeURIComponent(PLUGIN_QQ)}`)
+    const harness = createQqAppRpcHarness()
+    const queryClient = createTestQueryClient()
+
+    render(
+      <App rpcClient={harness.rpcClient} queryClient={queryClient} shouldAutoConnectWs={false} />,
+    )
+
+    const appIdInput = (await screen.findByLabelText(/AppID/)) as HTMLInputElement
+    fireEvent.change(appIdInput, { target: { value: QQ_APP_ID } })
+
+    fireEvent.click(screen.getByRole('button', { name: '录入新密钥' }))
+    fireEvent.change(screen.getByLabelText('新密钥名称'), { target: { value: QQ_SECRET_KEY } })
+    fireEvent.change(screen.getByLabelText('密钥内容'), { target: { value: QQ_SECRET_VALUE } })
+    fireEvent.click(screen.getByRole('button', { name: '存入密钥库并绑定' }))
+
+    await waitFor(() =>
+      expect((screen.getByLabelText('选择已有密钥库键名') as HTMLSelectElement).value).toBe(
+        QQ_SECRET_KEY,
+      ),
+    )
+    expect(useStudioStore.getState().hasUnsavedDraft).toBe(true)
+
+    fireEvent.click(screen.getByRole('button', { name: '创建并启用' }))
+
+    await waitFor(() => expect(harness.createdPayloads).toHaveLength(1))
+    expect(harness.createdPayloads[0]?.entry.config).toEqual({
+      appId: QQ_APP_ID,
+      appSecret: QQ_SECRET_REF,
+    })
+    await waitFor(() => expect(window.location.search).toContain(`entry=${QQ_ENTRY_ID}`))
+    await waitFor(() => expect(useStudioStore.getState().hasUnsavedDraft).toBe(false))
+    expect(screen.queryByTestId('studio-confirm-dialog')).toBeNull()
+
+    // Wait for post-create refetch to settle with masked secret descriptor and navigate away cleanly.
+    await screen.findByText('运行中')
+    expect(useStudioStore.getState().hasUnsavedDraft).toBe(false)
+    expect(screen.queryByTestId('studio-confirm-dialog')).toBeNull()
+
+    fireEvent.click(screen.getByRole('button', { name: '插件中心' }))
+    await waitFor(() => expect(window.location.pathname).toBe('/plugins'))
+    expect(screen.queryByTestId('studio-confirm-dialog')).toBeNull()
   })
 })
