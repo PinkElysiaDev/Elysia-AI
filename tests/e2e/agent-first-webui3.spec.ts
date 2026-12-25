@@ -45,7 +45,9 @@ const FLOATING_DOCK_SCROLL_OFFSET_PX = 360
 const DOCK_POPOVER_GAP_TOLERANCE_PX = 2
 const MAIN_OUTSIDE_CLICK_OFFSET_PX = 24
 const MODAL_CENTER_X_TOLERANCE_PX = 24
+const MODAL_OPTICAL_CENTER_Y_RATIO = 0.413
 const MODAL_CENTER_Y_TOLERANCE_PX = 36
+const MODAL_PALETTE_TOP_ALIGNMENT_TOLERANCE_PX = 36
 const VIEWPORT_EDGE_TOLERANCE_PX = 1
 const OUTLINE_SECTION_VISIBLE_MARGIN_PX = 120
 const AGENT_OUTLINE_JUMP_SETTLE_MS = 750
@@ -491,10 +493,11 @@ async function assertCenteredUnsavedDiffDialogFlow(page: Page): Promise<void> {
   const modalBox = requireBoundingBox(await confirmModal.boundingBox(), 'unsaved leave dialog')
   const centerX = modalBox.x + modalBox.width / 2
   const centerY = modalBox.y + modalBox.height / 2
+  const expectedOpticalCenterY = E2E_DESKTOP_VIEWPORT_HEIGHT_PX * MODAL_OPTICAL_CENTER_Y_RATIO
   expect(Math.abs(centerX - E2E_DESKTOP_VIEWPORT_WIDTH_PX / 2)).toBeLessThanOrEqual(
     MODAL_CENTER_X_TOLERANCE_PX,
   )
-  expect(Math.abs(centerY - E2E_DESKTOP_VIEWPORT_HEIGHT_PX / 2)).toBeLessThanOrEqual(
+  expect(Math.abs(centerY - expectedOpticalCenterY)).toBeLessThanOrEqual(
     MODAL_CENTER_Y_TOLERANCE_PX,
   )
 
@@ -502,6 +505,17 @@ async function assertCenteredUnsavedDiffDialogFlow(page: Page): Promise<void> {
   await expect(confirmModal).toHaveCount(0)
   await expect(page).toHaveURL(buildPluginUrlPattern(PLUGIN_RUNTIME))
   await expect(page.locator('[data-field-path="defaultLocale"] input')).toHaveValue('en-US')
+
+  // Verify Command+K palette top horizon aligns closely with the raised unsaved-draft dialog.
+  await page.keyboard.press('Control+k')
+  const paletteDialog = page.getByRole('dialog', { name: '全局命令面板' })
+  await expect(paletteDialog).toBeVisible()
+  const paletteBox = requireBoundingBox(await paletteDialog.boundingBox(), 'command palette')
+  expect(Math.abs(modalBox.y - paletteBox.y)).toBeLessThanOrEqual(
+    MODAL_PALETTE_TOP_ALIGNMENT_TOLERANCE_PX,
+  )
+  await page.keyboard.press('Escape')
+  await expect(paletteDialog).toHaveCount(0)
 
   await page.getByTestId(`sidebar-sub-${PLUGIN_BOT_AGENT}-scope`).click()
   await expect(confirmModal).toBeVisible()
