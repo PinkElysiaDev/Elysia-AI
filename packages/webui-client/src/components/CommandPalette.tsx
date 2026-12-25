@@ -242,7 +242,7 @@ function usePaletteState(
 
   useEffect(() => {
     if (isOpen) {
-      searchInputRef.current?.focus()
+      searchInputRef.current?.focus({ preventScroll: true })
       return
     }
     setQuery('')
@@ -299,7 +299,7 @@ export function CommandPalette(props: CommandPaletteProps): JSX.Element {
                   aria-label={PALETTE_DIALOG_TITLE}
                   onOpenAutoFocus={(event) => {
                     event.preventDefault()
-                    palette.searchInputRef.current?.focus()
+                    palette.searchInputRef.current?.focus({ preventScroll: true })
                   }}
                 >
                   <motion.div

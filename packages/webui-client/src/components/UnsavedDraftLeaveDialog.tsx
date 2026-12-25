@@ -1,5 +1,5 @@
 import { AlertTriangle, ArrowUpRight } from 'lucide-react'
-import type { JSX } from 'react'
+import { type JSX, useRef } from 'react'
 import type { UnsavedDraftChangeItem, UnsavedDraftEntry } from '../lib/store.ts'
 import { StudioButton, StudioModal } from './ui/index.ts'
 import { joinClassNames } from './ui/ui-helpers.ts'
@@ -98,6 +98,7 @@ function DraftChangeRow(props: {
  * @returns Accessible centered confirmation modal.
  */
 export function UnsavedDraftLeaveDialog(props: UnsavedDraftLeaveDialogProps): JSX.Element {
+  const shouldPreventCloseAutoFocusRef = useRef(false)
   const entries = Object.values(props.drafts)
   const rows = flattenDraftRows(entries)
   const activeLabel =
@@ -107,14 +108,22 @@ export function UnsavedDraftLeaveDialog(props: UnsavedDraftLeaveDialogProps): JS
   const description = formatLeaveDialogDescription(activeLabel, rows.length)
 
   const handleLocateClick = (item: UnsavedDraftChangeItem): void => {
+    shouldPreventCloseAutoFocusRef.current = true
     props.onCancel()
     item.onLocate?.()
+  }
+
+  const handleCloseAutoFocus = (event: Event): void => {
+    if (!shouldPreventCloseAutoFocusRef.current) return
+    shouldPreventCloseAutoFocusRef.current = false
+    event.preventDefault()
   }
 
   return (
     <StudioModal
       isOpen={props.isOpen}
       onClose={props.onCancel}
+      onCloseAutoFocus={handleCloseAutoFocus}
       size="md"
       icon={AlertTriangle}
       title={DIALOG_TITLE}

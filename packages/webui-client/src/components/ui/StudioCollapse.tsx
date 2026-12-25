@@ -32,7 +32,7 @@ export function StudioCollapse(props: StudioCollapseProps): JSX.Element {
       style={style}
       className={props.className}
     >
-      <div className="min-h-0 overflow-hidden">{props.children}</div>
+      <div className="min-h-0 overflow-clip">{props.children}</div>
     </div>
   )
 }

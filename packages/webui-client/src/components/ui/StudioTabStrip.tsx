@@ -19,7 +19,7 @@ const TAB_BUTTON_BASE_CLASS =
 const TAB_UNDERLINE_CLASS =
   'absolute inset-x-2 bottom-0 h-[2px] rounded-full bg-[linear-gradient(90deg,var(--studio-gilt)_0%,var(--studio-crest-solid)_68%,var(--studio-accent)_100%)]'
 const SEGMENT_GROUP_BASE_CLASS =
-  'isolate box-border m-0 min-w-0 items-center gap-0.5 p-0.5 rounded-[var(--studio-radius-sm)] bg-[var(--studio-surface-subtle)] border border-[var(--studio-hairline)] shadow-[inset_0_1px_2px_rgba(8,12,28,0.06)]'
+  'relative isolate box-border m-0 min-w-0 items-center gap-0.5 p-0.5 rounded-[var(--studio-radius-sm)] bg-[var(--studio-surface-subtle)] border border-[var(--studio-hairline)] shadow-[inset_0_1px_2px_rgba(8,12,28,0.06)]'
 const SEGMENT_OPTION_BASE_CLASS =
   'relative inline-flex items-center justify-center gap-1.5 rounded-[var(--studio-radius-xs)] whitespace-nowrap cursor-pointer transition-colors duration-150'
 const SEGMENT_ACTIVE_KEY_CLASS =
@@ -49,14 +49,14 @@ function useGlideTransition() {
  *
  * @returns Key handler selecting the neighbouring item and moving focus to it.
  */
-function useRovingSelection(
-  ids: readonly string[],
-  activeId: string,
-  onSelect: (id: string) => void,
+function useRovingSelection<TId extends string>(
+  ids: readonly TId[],
+  activeId: TId,
+  onSelect: (id: TId) => void,
 ) {
-  const itemRefs = useRef(new Map<string, HTMLButtonElement>())
+  const itemRefs = useRef(new Map<TId, HTMLButtonElement>())
 
-  const registerItem = useCallback((id: string, element: HTMLButtonElement | null) => {
+  const registerItem = useCallback((id: TId, element: HTMLButtonElement | null) => {
     if (element === null) itemRefs.current.delete(id)
     else itemRefs.current.set(id, element)
   }, [])
@@ -75,7 +75,7 @@ function useRovingSelection(
     if (targetId === undefined) return
     event.preventDefault()
     onSelect(targetId)
-    itemRefs.current.get(targetId)?.focus()
+    itemRefs.current.get(targetId)?.focus({ preventScroll: true })
   }
 
   return { registerItem, handleKeyDown }
@@ -184,7 +184,7 @@ export function StudioSegmentedControl<TValue extends string>(
   const { registerItem, handleKeyDown } = useRovingSelection(
     optionValues,
     props.value,
-    (selectedValue) => props.onChange(selectedValue as TValue),
+    props.onChange,
   )
   const resolvedSize = props.size ?? DEFAULT_SEGMENT_SIZE
   return (

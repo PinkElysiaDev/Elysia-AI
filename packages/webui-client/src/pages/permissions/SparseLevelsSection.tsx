@@ -59,6 +59,7 @@ function toDraftLevelRows(
 ): readonly DraftLevelRow[] {
   return levels.map((level, index) => ({
     rowKey: `lvl-${String(seed)}-${String(index)}`,
+    // Coerce RPC boundary fields so sparse/legacy level payloads never crash string normalization.
     id: level.id ?? '',
     label: level.label ?? '',
     rankText: String(level.rank),
@@ -134,27 +135,30 @@ function normalizeLevelRowForCompare(row: DraftLevelRow): NormalizedLevelRow {
   }
 }
 
+function formatLevelRowDisplayName(row: DraftLevelRow): string {
+  return row.label || row.id || UNNAMED_LEVEL_LABEL
+}
+
+function areNormalizedLevelRowsEqual(leftRow: DraftLevelRow, rightRow: DraftLevelRow): boolean {
+  const left = normalizeLevelRowForCompare(leftRow)
+  const right = normalizeLevelRowForCompare(rightRow)
+  return (
+    left.id === right.id &&
+    left.label === right.label &&
+    left.rank === right.rank &&
+    left.tierAlias === right.tierAlias
+  )
+}
+
 function areNormalizedLevelListsEqual(
   baselineRows: readonly DraftLevelRow[],
   currentRows: readonly DraftLevelRow[],
 ): boolean {
   if (baselineRows.length !== currentRows.length) return false
-  for (let index = 0; index < baselineRows.length; index += 1) {
-    const baselineRow = baselineRows[index]
+  return baselineRows.every((baselineRow, index) => {
     const currentRow = currentRows[index]
-    if (!baselineRow || !currentRow) return false
-    const left = normalizeLevelRowForCompare(baselineRow)
-    const right = normalizeLevelRowForCompare(currentRow)
-    if (
-      left.id !== right.id ||
-      left.label !== right.label ||
-      left.rank !== right.rank ||
-      left.tierAlias !== right.tierAlias
-    ) {
-      return false
-    }
-  }
-  return true
+    return currentRow !== undefined && areNormalizedLevelRowsEqual(baselineRow, currentRow)
+  })
 }
 
 function LevelRowEditor(props: {
@@ -242,20 +246,15 @@ function computeSparseLevelDraftChanges(
     if (!baselineRow) {
       items.push({
         id: `level-add-${row.rowKey}`,
-        label: `新增等级 · ${row.label || row.id}`,
+        label: `新增等级 · ${formatLevelRowDisplayName(row)}`,
         sectionTitle: LEVELS_DRAFT_LABEL,
         summary: `权重 ${row.rankText}`,
         onLocate,
       })
-    } else if (
-      baselineRow.id !== row.id ||
-      baselineRow.label !== row.label ||
-      baselineRow.rankText !== row.rankText ||
-      baselineRow.tierAlias !== row.tierAlias
-    ) {
+    } else if (!areNormalizedLevelRowsEqual(baselineRow, row)) {
       items.push({
         id: `level-mod-${row.rowKey}`,
-        label: `修改等级 · ${row.label || row.id}`,
+        label: `修改等级 · ${formatLevelRowDisplayName(row)}`,
         sectionTitle: LEVELS_DRAFT_LABEL,
         summary: `${baselineRow.id} / ${baselineRow.label} → ${row.id} / ${row.label}`,
         onLocate,
@@ -266,7 +265,7 @@ function computeSparseLevelDraftChanges(
     if (!currentByKey.has(baselineRow.rowKey)) {
       items.push({
         id: `level-del-${baselineRow.rowKey}`,
-        label: `移除等级 · ${baselineRow.label || baselineRow.id}`,
+        label: `移除等级 · ${formatLevelRowDisplayName(baselineRow)}`,
         sectionTitle: LEVELS_DRAFT_LABEL,
         summary: PENDING_REMOVE_SUMMARY,
         onLocate,
@@ -297,8 +296,7 @@ function useSparseLevelsController(rpcClient: ControlPlaneRpcClient) {
   })
 
   useEffect(() => {
-    if (!levelsQuery.data) return
-    if (isDirty && !shouldForceSyncRef.current) return
+    if (!levelsQuery.data || (isDirty && !shouldForceSyncRef.current)) return
     shouldForceSyncRef.current = false
     seedRef.current += 1
     const hydrated = toDraftLevelRows(levelsQuery.data.levels, seedRef.current)
@@ -429,7 +427,7 @@ export function SparseLevelsSection(props: {
         </div>
       )}
       <div
-        className={`px-4 py-2.5 bg-[var(--studio-surface-subtle)] ${LEVEL_GRID_COLUMNS_CLASS} studio-overline`}
+        className={`relative px-4 py-2.5 bg-[var(--studio-surface-subtle)] ${LEVEL_GRID_COLUMNS_CLASS} studio-overline`}
       >
         <span>等级标识</span>
         <span>显示名称</span>
@@ -457,7 +455,7 @@ export function SparseLevelsSection(props: {
         title="确认删除权限等级"
         description={
           pendingRemoveRow !== null
-            ? `确定要从列表中移除权限等级「${pendingRemoveRow.label || pendingRemoveRow.id || UNNAMED_LEVEL_LABEL}」吗？点击「保存等级表」后生效。`
+            ? `确定要从列表中移除权限等级「${formatLevelRowDisplayName(pendingRemoveRow)}」吗？点击「保存等级表」后生效。`
             : ''
         }
         confirmLabel="确认移除"

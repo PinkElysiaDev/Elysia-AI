@@ -261,6 +261,10 @@ function BotIdField(props: {
   )
 }
 
+function formatRecentChannelKey(channel: ControlPlaneChannelSummary): string {
+  return `${channel.platform}:${channel.channelId}`
+}
+
 function RecentChannelQuickFillSelect(props: {
   readonly recentChannels: readonly ControlPlaneChannelSummary[]
   readonly draft: SimulatorSampleDraft
@@ -272,7 +276,7 @@ function RecentChannelQuickFillSelect(props: {
   const handleSelectChannel = (encodedKey: string): void => {
     if (!encodedKey) return
     const matched = props.recentChannels.find(
-      (channel) => `${channel.platform}:${channel.channelId}` === encodedKey,
+      (channel) => formatRecentChannelKey(channel) === encodedKey,
     )
     if (!matched) return
     props.onChangeDraft(applyRecordedChannelToDraft(props.draft, matched))
@@ -280,7 +284,7 @@ function RecentChannelQuickFillSelect(props: {
 
   return (
     <div className="flex justify-end">
-      <div className="flex items-center gap-2 min-w-0">
+      <div className="relative flex items-center gap-2 min-w-0">
         <label htmlFor={selectId} className="sr-only">
           套用近期真实会话
         </label>
@@ -297,7 +301,7 @@ function RecentChannelQuickFillSelect(props: {
         >
           <option value="">套用近期真实会话...</option>
           {props.recentChannels.map((channel) => {
-            const key = `${channel.platform}:${channel.channelId}`
+            const key = formatRecentChannelKey(channel)
             const displayName = channel.name || channel.channelId
             return (
               <option key={key} value={key}>

@@ -38,9 +38,9 @@ const KEY_EVENT_NAME = 'keydown'
 const SIDEBAR_TOGGLE_SHORTCUT_KEY = 'b'
 const DEFAULT_WS_STATUS: StudioWsStatus = 'idle'
 const SHELL_ROOT_CLASS =
-  'h-screen w-screen flex flex-col overflow-hidden bg-[var(--studio-canvas)] text-[var(--studio-ink-primary)]'
-const MAIN_BASE_CLASS = 'flex-1 min-w-0 studio-aura bg-[var(--studio-canvas)]'
-const MAIN_LOCKED_CLASS = `${MAIN_BASE_CLASS} overflow-hidden`
+  'h-screen w-screen flex flex-col overflow-clip bg-[var(--studio-canvas)] text-[var(--studio-ink-primary)]'
+const MAIN_BASE_CLASS = 'relative flex-1 min-w-0 studio-aura bg-[var(--studio-canvas)]'
+const MAIN_LOCKED_CLASS = `${MAIN_BASE_CLASS} overflow-clip`
 const MAIN_SCROLLABLE_CLASS = `${MAIN_BASE_CLASS} overflow-y-auto studio-scroll-stable`
 const PAGE_CONTAINER_BASE_CLASS = 'flex flex-col'
 const PAGE_CONTAINER_LOCKED_CLASS = `h-full ${PAGE_CONTAINER_BASE_CLASS}`
@@ -204,7 +204,7 @@ export function StudioShell(props: StudioShellProps): JSX.Element {
     <Tooltip.Provider delayDuration={STUDIO_TOOLTIP_DELAY_MS}>
       <div className={SHELL_ROOT_CLASS}>
         {topBanners}
-        <div className="flex-1 min-h-0 flex overflow-hidden">
+        <div className="flex-1 min-h-0 flex overflow-clip">
           <SidebarRail
             activePage={props.activePage}
             activeRoute={props.activeRoute}
@@ -221,7 +221,7 @@ export function StudioShell(props: StudioShellProps): JSX.Element {
             onSelectCustomNavPage={props.onSelectCustomNavPage}
             onToggleSidebar={props.onToggleSidebar}
           />
-          <div className="flex-1 min-w-0 flex flex-col overflow-hidden">
+          <div className="flex-1 min-w-0 flex flex-col overflow-clip">
             <StudioTopBar
               title={activeTitle}
               wsStatusBadge={wsStatusBadge}
@@ -231,7 +231,7 @@ export function StudioShell(props: StudioShellProps): JSX.Element {
               onToggleInspector={props.onToggleInspector}
               onToggleTheme={props.onToggleTheme}
             />
-            <div className="flex-1 min-h-0 flex overflow-hidden relative">
+            <div className="flex-1 min-h-0 flex overflow-clip relative">
               <main className={isViewportLocked ? MAIN_LOCKED_CLASS : MAIN_SCROLLABLE_CLASS}>
                 {renderMainContent(
                   props.children,

@@ -11,6 +11,7 @@ import { StudioButton } from './StudioButton.tsx'
 import { joinClassNames, type StudioIconComponent } from './ui-helpers.ts'
 
 const DEFAULT_SLIDE_OVER_WIDTH_PX = 480
+const DEFAULT_MODAL_SIZE = 'md'
 const CLOSE_LABEL = '关闭'
 const MODAL_OVERLAY_CLASS =
   'fixed inset-0 z-50 flex items-center justify-center overflow-y-auto p-4 sm:p-6 bg-[var(--studio-backdrop)] backdrop-blur-[2px]'
@@ -43,6 +44,8 @@ interface OverlayBaseProps {
 /** Props accepted by {@link StudioModal}. */
 export interface StudioModalProps extends OverlayBaseProps {
   readonly size?: keyof typeof MODAL_SIZE_CLASS
+  /** Optional Radix close auto-focus hook (e.g. suppress focus restore during locate jumps). */
+  readonly onCloseAutoFocus?: (event: Event) => void
 }
 
 /** Props accepted by {@link StudioSlideOver}. */
@@ -128,7 +131,11 @@ export function StudioModal(props: StudioModalProps): JSX.Element {
             animate="visible"
             className={MODAL_OVERLAY_CLASS}
           >
-            <Dialog.Content asChild {...buildDescribedByProps(props.description)}>
+            <Dialog.Content
+              asChild
+              onCloseAutoFocus={props.onCloseAutoFocus}
+              {...buildDescribedByProps(props.description)}
+            >
               <motion.div
                 data-testid={props.testId}
                 variants={MODAL_PANEL_VARIANTS}
@@ -136,7 +143,7 @@ export function StudioModal(props: StudioModalProps): JSX.Element {
                 animate="visible"
                 className={joinClassNames(
                   MODAL_CONTENT_BASE_CLASS,
-                  MODAL_SIZE_CLASS[props.size ?? 'md'],
+                  MODAL_SIZE_CLASS[props.size ?? DEFAULT_MODAL_SIZE],
                 )}
               >
                 <OverlayHeader

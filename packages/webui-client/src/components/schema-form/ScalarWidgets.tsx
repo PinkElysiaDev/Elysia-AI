@@ -47,7 +47,7 @@ const SELECTED_OPTION_CLASS =
 const UNSELECTED_RADIO_OPTION_CLASS =
   'border-[var(--studio-hairline-strong)] bg-[var(--studio-surface)] text-[var(--studio-ink-secondary)] hover:bg-[var(--studio-surface-hover)] hover:text-[var(--studio-ink-primary)]'
 const RADIO_OPTION_BASE_CLASS =
-  'studio-press inline-flex items-center gap-1.5 h-8 px-3 text-xs rounded-[var(--studio-radius-sm)] border cursor-pointer select-none'
+  'relative studio-press inline-flex items-center gap-1.5 h-8 px-3 text-xs rounded-[var(--studio-radius-sm)] border cursor-pointer select-none'
 const DISABLED_OPTION_CLASS = 'opacity-50 pointer-events-none'
 const COLOR_PICKER_SWATCH_CLASS =
   'h-9 w-11 shrink-0 p-0.5 rounded-[var(--studio-radius-sm)] border border-[var(--studio-hairline-strong)] bg-[var(--studio-surface)] cursor-pointer disabled:opacity-50'
