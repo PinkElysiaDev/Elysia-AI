@@ -57,6 +57,8 @@ const REAL_WATCHER_DEBOUNCE_MS = 20
 const FAKE_WATCHER_DEBOUNCE_MS = 10
 const FAKE_WATCHER_SETTLE_MS = 25
 const STALE_REV_OFFSET = 99
+const EXPECTED_WATCHER_ERROR_COUNT = 2
+const EXPECTED_K03_REJECTION_COUNT = 3
 const HTTP_BAD_REQUEST = 400
 const HTTP_INTERNAL_ERROR = 500
 const SILENT_LOG_SINK = { write(): void {} }
@@ -286,7 +288,7 @@ describe('ConfigService secret resolution, strict plaintext guard, masking, and 
     expect(devMasked.rawJsonc).not.toContain(SHORT_DEV_PLAINTEXT_TOKEN)
     expect(JSON.stringify(devMasked.data)).not.toContain(SHORT_DEV_PLAINTEXT_TOKEN)
     const logQuery = devKernel.logBuffer.queryAfter(0)
-    expect(logQuery.items.some((item) => item.level === 'warn')).toBe(true)
+    expect(logQuery.items.some((entry) => entry.level === 'warn')).toBe(true)
   })
 
   it('keeps SecretStore memory consistent when disk write fails and wraps corrupt JSON in ElysiaError', async () => {
@@ -973,7 +975,7 @@ describe('Plugin .meta({ secret: true }) wiring, dynamic index shift, and URL cr
     readBehavior = 'ok'
     emitFsEvent?.('change', CONFIG_FILENAME)
     await waitTick()
-    expect(reportedErrors).toHaveLength(2)
+    expect(reportedErrors).toHaveLength(EXPECTED_WATCHER_ERROR_COUNT)
 
     emitFsEvent?.('change', CONFIG_FILENAME)
     fakeWatcher.stop()
@@ -1132,5 +1134,274 @@ describe('Plugin .meta({ secret: true }) wiring, dynamic index shift, and URL cr
     ).rejects.toThrow('db reload transient error')
     expect(reconciledEvents.length).toBe(countBeforeL1Fail + 1)
     expect(reconciledEvents.at(-1)?.summary).toBe('switch sqlite db url')
+  })
+
+  it('K03: validates affected enabled plugin entries on patch, dryRun, replaceRawJsonc, and reloadFromDisk while exempting disabled drafts', async () => {
+    const workspaceDir = await createTempWorkspaceDir()
+    const configPath = path.join(workspaceDir, CONFIG_FILENAME)
+    const secretsPath = path.join(workspaceDir, SECRETS_FILENAME)
+    const initialJson = `{
+  "schemaVersion": 1,
+  "runtime": { "strictSecrets": false },
+  "entries": [
+    {
+      "id": "entry-a",
+      "plugin": "virtual:strict-a",
+      "enabled": true,
+      "config": { "count": 1 }
+    }
+  ]
+}
+`
+    await writeFile(configPath, initialJson, UTF8_ENCODING)
+
+    const strictPluginSchema = z.object({ count: z.number().int().min(1) })
+    const kernel = createSilentKernel(workspaceDir)
+    await Promise.resolve(
+      kernel.mountRootChild(RootChildGroup.CONTROL_PLANE, ConfigServiceImpl, {
+        configPath,
+        secretsPath,
+        redactor: kernel.redactor,
+      }),
+    )
+    await Promise.resolve(
+      kernel.mountRootChild(RootChildGroup.CONTROL_PLANE, LoaderServiceImpl, {
+        rootDir: workspaceDir,
+        moduleImporter: async (specifier) => ({
+          default: definePlugin({
+            name: specifier,
+            Config: strictPluginSchema,
+            apply() {},
+          }),
+        }),
+      }),
+    )
+
+    const config = kernel.root.get('config', true) as ConfigServiceImpl
+    const rejectedEvents: ConfigReconciledEvent[] = []
+    kernel.root.on('config/reconciled', (event) => {
+      if (event.status === 'rejected') rejectedEvents.push(event)
+    })
+
+    const initialRev = config.getSnapshot().rev
+
+    // 1. patch with dryRun: true must reject invalid enabled entry config.
+    await expect(
+      config.patch({
+        expectedRev: initialRev,
+        actor: 'test:k03-dry',
+        summary: 'invalid dry-run patch',
+        dryRun: true,
+        edits: [{ path: ['entries', 0, 'config', 'count'], value: 0 }],
+      }),
+    ).rejects.toThrow()
+    expect(config.getSnapshot().rev).toBe(initialRev)
+
+    // 2. replaceRawJsonc must reject invalid enabled entry config without bumping rev.
+    await expect(
+      config.replaceRawJsonc({
+        expectedRev: initialRev,
+        rawJsonc: initialJson.replace('"count": 1', '"count": -5'),
+        actor: 'test:k03-raw',
+        summary: 'invalid raw replace',
+      }),
+    ).rejects.toThrow()
+    expect(config.getSnapshot().rev).toBe(initialRev)
+
+    // 3. reloadFromDisk must reject invalid enabled entry config and preserve active snapshot.
+    await writeFile(configPath, initialJson.replace('"count": 1', '"count": -9'), UTF8_ENCODING)
+    const rejectedReload = await config.reloadFromDisk('test:k03-reload')
+    expect(rejectedReload.status).toBe('rejected')
+    expect(config.getSnapshot().rev).toBe(initialRev)
+    expect(config.getSnapshot().data.entries[0]?.config.count).toBe(1)
+    expect(rejectedEvents.length).toBeGreaterThanOrEqual(EXPECTED_K03_REJECTION_COUNT)
+
+    // 4. Disabled drafts remain exempt from plugin schema validation.
+    await writeFile(configPath, initialJson, UTF8_ENCODING)
+    const draftPatch = await config.patch({
+      expectedRev: initialRev,
+      actor: 'test:k03-draft',
+      summary: 'add invalid disabled draft',
+      edits: [
+        {
+          path: ['entries', -1],
+          value: {
+            id: 'draft-b',
+            plugin: 'virtual:strict-a',
+            enabled: false,
+            config: { count: -99 },
+          },
+        },
+      ],
+    })
+    expect(draftPatch.rev).toBe(initialRev + 1)
+  })
+
+  it('K04: invokes loader.reconcile on L0_HOT_READ entry config changes without remounting or calling db reload', async () => {
+    const workspaceDir = await createTempWorkspaceDir()
+    const configPath = path.join(workspaceDir, CONFIG_FILENAME)
+    const secretsPath = path.join(workspaceDir, SECRETS_FILENAME)
+    const initialJson = `{
+  "schemaVersion": 1,
+  "runtime": { "strictSecrets": false },
+  "entries": [
+    {
+      "id": "reactive-l0",
+      "plugin": "virtual:reactive-l0",
+      "enabled": true,
+      "config": { "greeting": "hi" }
+    }
+  ]
+}
+`
+    await writeFile(configPath, initialJson, UTF8_ENCODING)
+
+    const reactiveL0Schema = z.object({
+      greeting: z.string().meta({ reloadTier: HotReloadLevel.L0_HOT_READ }),
+    })
+    let mountCount = 0
+    let dbReloadCalls = 0
+    const receivedGreetings: string[] = []
+    const reactivePlugin = Object.assign(
+      definePlugin({
+        name: 'reactive-l0',
+        Config: reactiveL0Schema,
+        apply(_ctx, pluginConfig) {
+          mountCount += 1
+          receivedGreetings.push(`mount:${pluginConfig.greeting}`)
+        },
+      }),
+      {
+        onConfigUpdate(nextConfig: z.infer<typeof reactiveL0Schema>) {
+          receivedGreetings.push(`l0:${nextConfig.greeting}`)
+        },
+      },
+    )
+
+    const kernel = createSilentKernel(workspaceDir)
+    await Promise.resolve(
+      kernel.mountRootChild(RootChildGroup.CONTROL_PLANE, ConfigServiceImpl, {
+        configPath,
+        secretsPath,
+        redactor: kernel.redactor,
+        onDatabaseReloadRequested: () => {
+          dbReloadCalls += 1
+        },
+      }),
+    )
+    await Promise.resolve(
+      kernel.mountRootChild(RootChildGroup.CONTROL_PLANE, LoaderServiceImpl, {
+        rootDir: workspaceDir,
+        moduleImporter: async () => ({ default: reactivePlugin }),
+      }),
+    )
+
+    const config = kernel.root.get('config', true) as ConfigServiceImpl
+    const loader = kernel.root.get('loader', true) as LoaderServiceImpl
+    await loader.reconcile(config.getSnapshot().data.entries)
+    expect(mountCount).toBe(1)
+
+    const patched = await config.patch({
+      expectedRev: config.getSnapshot().rev,
+      actor: 'test:k04',
+      summary: 'update L0 greeting',
+      edits: [{ path: ['entries', 0, 'config', 'greeting'], value: 'hello' }],
+    })
+    expect(patched.level).toBe(HotReloadLevel.L0_HOT_READ)
+    expect(mountCount).toBe(1)
+    expect(dbReloadCalls).toBe(0)
+    expect(receivedGreetings).toEqual(['mount:hi', 'l0:hello'])
+  })
+
+  it('K06: preserves user JSONC comments across createEntry, cloneEntry, reorderEntries, and deleteEntry', async () => {
+    const workspaceDir = await createTempWorkspaceDir()
+    const configPath = path.join(workspaceDir, CONFIG_FILENAME)
+    const secretsPath = path.join(workspaceDir, SECRETS_FILENAME)
+    const initialJsonc = `{
+  // top comment
+  "schemaVersion": 1,
+  "runtime": { "strictSecrets": false },
+  "entries": [
+    {
+      // alpha internal comment
+      "id": "alpha",
+      "plugin": "virtual:alpha",
+      "enabled": true,
+      "config": {}
+    },
+    {
+      // beta internal comment
+      "id": "beta",
+      "plugin": "virtual:beta",
+      "enabled": true,
+      "config": {}
+    }
+  ]
+}
+`
+    await writeFile(configPath, initialJsonc, UTF8_ENCODING)
+
+    const kernel = createSilentKernel(workspaceDir)
+    await Promise.resolve(
+      kernel.mountRootChild(RootChildGroup.CONTROL_PLANE, ConfigServiceImpl, {
+        configPath,
+        secretsPath,
+        redactor: kernel.redactor,
+      }),
+    )
+    const config = kernel.root.get('config', true) as ConfigServiceImpl
+    const assertCommentsPreserved = (diskText: string, comments: readonly string[]): void => {
+      for (const comment of comments) {
+        expect(diskText).toContain(comment)
+      }
+    }
+    const entryComments = ['// alpha internal comment', '// beta internal comment']
+
+    const created = await config.createEntry({
+      expectedRev: config.getSnapshot().rev,
+      actor: 'test:k06',
+      entry: { id: 'gamma', plugin: 'virtual:gamma', enabled: false, config: {} },
+    })
+    let onDisk = await readFile(configPath, UTF8_ENCODING)
+    assertCommentsPreserved(onDisk, entryComments)
+
+    const cloned = await config.cloneEntry({
+      expectedRev: created.rev,
+      actor: 'test:k06',
+      sourceEntryId: 'alpha',
+      newEntryId: 'alpha-copy',
+    })
+    onDisk = await readFile(configPath, UTF8_ENCODING)
+    assertCommentsPreserved(onDisk, entryComments)
+    expect(config.getSnapshot().data.entries.map((entry) => entry.id)).toEqual([
+      'alpha',
+      'alpha-copy',
+      'beta',
+      'gamma',
+    ])
+
+    const reordered = await config.reorderEntries({
+      expectedRev: cloned.rev,
+      actor: 'test:k06',
+      orderedIds: ['beta', 'alpha', 'alpha-copy', 'gamma'],
+    })
+    onDisk = await readFile(configPath, UTF8_ENCODING)
+    assertCommentsPreserved(onDisk, entryComments)
+    expect(onDisk.indexOf('// beta internal comment')).toBeLessThan(
+      onDisk.indexOf('// alpha internal comment'),
+    )
+
+    await config.deleteEntry({
+      expectedRev: reordered.rev,
+      actor: 'test:k06',
+      entryId: 'gamma',
+    })
+    onDisk = await readFile(configPath, UTF8_ENCODING)
+    assertCommentsPreserved(onDisk, ['// top comment', ...entryComments])
+    expect(config.getSnapshot().data.entries.map((entry) => entry.id)).toEqual([
+      'beta',
+      'alpha',
+      'alpha-copy',
+    ])
   })
 })

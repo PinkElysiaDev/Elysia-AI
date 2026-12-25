@@ -18,6 +18,7 @@ import {
   DEFAULT_RENAME_MAX_ATTEMPTS,
   hasJsonPathConflict,
   mergeAndApplyJsoncEdits,
+  reorderJsoncArrayElements,
   writePatchedConfigFile,
 } from '../src/config/writer.ts'
 
@@ -42,6 +43,7 @@ const EXPECTED_BACKOFF_DELAYS: readonly number[] = Array.from(
 const INITIAL_REV = 1
 const NEXT_REV = 2
 const STALE_CURRENT_REV = 5
+const JSONC_ARRAY_APPEND_INDEX = -1
 const BASE_TIMESTAMP_MS = 1_700_000_000_000
 const TEMP_DIR_PREFIX = 'elysia-config-writer-'
 const UTF8_ENCODING = 'utf8'
@@ -550,5 +552,67 @@ describe('rolling backups and Windows lock-retry atomic file replacement', () =>
     expect(persisted).toContain('// 主配置顶部注释：必须完整保留')
     expect(persisted).toContain('// 欢迎插件注释')
     expect((await readdir(backupDir)).length).toBe(1)
+  })
+
+  it('K06: inserts array entries via isArrayInsertion and reorders AST slices while preserving internal comments', () => {
+    const inserted = applyJsoncEdits(COMMENTED_BASE_JSONC, [
+      {
+        path: ['entries', 0],
+        isArrayInsertion: true,
+        value: {
+          id: 'plugin-inserted',
+          plugin: '@elysia-ai/plugin-inserted',
+          enabled: false,
+          config: {},
+        },
+      },
+      {
+        path: ['entries', JSONC_ARRAY_APPEND_INDEX],
+        value: {
+          id: 'plugin-appended',
+          plugin: '@elysia-ai/plugin-appended',
+          enabled: false,
+          config: {},
+        },
+      },
+    ])
+    expect(inserted).toContain('// 欢迎插件注释')
+    const parsedInserted = parseConfigOrThrow(inserted)
+    expect(parsedInserted.entries.map((entry) => entry.id)).toEqual([
+      'plugin-inserted',
+      'plugin-welcome',
+      'plugin-appended',
+    ])
+
+    const twoEntriesJsonc = `{
+  "schemaVersion": 1,
+  "entries": [
+    {
+      // first comment
+      "id": "first",
+      "plugin": "virtual:first",
+      "enabled": true,
+      "config": {}
+    },
+    {
+      // second comment
+      "id": "second",
+      "plugin": "virtual:second",
+      "enabled": true,
+      "config": {}
+    }
+  ]
+}
+`
+    const reordered = reorderJsoncArrayElements(twoEntriesJsonc, ['entries'], [1, 0], [])
+    expect(reordered).toContain('// first comment')
+    expect(reordered).toContain('// second comment')
+    expect(reordered.indexOf('// second comment')).toBeLessThan(
+      reordered.indexOf('// first comment'),
+    )
+    expect(parseConfigOrThrow(reordered).entries.map((entry) => entry.id)).toEqual([
+      'second',
+      'first',
+    ])
   })
 })

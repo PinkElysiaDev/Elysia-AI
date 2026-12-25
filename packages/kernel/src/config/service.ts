@@ -31,6 +31,7 @@ import {
   type ConfigCloneEntryRequest,
   type ConfigCreateEntryRequest,
   type ConfigDeleteEntryRequest,
+  type ConfigEntry,
   ConfigErrorCode,
   ConfigParseError,
   type ConfigPatchRequest,
@@ -59,6 +60,7 @@ import {
   computeContentHash,
   createConfigBackup,
   mergeAndApplyJsoncEdits,
+  reorderJsoncArrayElements,
 } from './writer.ts'
 
 const CONFIG_SERVICE_KEY = 'config' as const
@@ -67,8 +69,14 @@ const CONFIG_LOGGER_SCOPE = 'config'
 const CONFIG_RECONCILED_EVENT = 'config/reconciled' as const
 const INITIAL_REVISION = 1
 const SYNTHETIC_ISSUE_POSITION = 1
+const JSONC_ARRAY_APPEND_INDEX = -1
 const ENTRIES_ROOT_KEY = 'entries' as const
-const ENTRY_CONFIG_PROPERTY = 'config'
+const ENTRY_ENABLED_PROPERTY = 'enabled' as const
+const ENTRY_REQUIRED_PROPERTY = 'required' as const
+const ENTRY_CONFIG_PROPERTY = 'config' as const
+const NULLABLE_ENTRY_PATCH_FIELDS = ['group', 'when', 'filter'] as const
+const RECONCILED_STATUS_APPLIED = 'applied' as const
+const RECONCILED_STATUS_REJECTED = 'rejected' as const
 const ROOT_CONFLICT_POINTER = ''
 const FILE_ENCODING = 'utf8'
 const DEFAULT_DISK_RELOAD_ACTOR = 'disk:watcher'
@@ -181,8 +189,8 @@ function deepFreezeValue<TValue>(value: TValue): TValue {
   }
   Object.freeze(value)
   if (Array.isArray(value)) {
-    for (const item of value) {
-      deepFreezeValue(item)
+    for (const element of value) {
+      deepFreezeValue(element)
     }
     return value
   }
@@ -324,19 +332,76 @@ function createProtectedEntryError(plugin: string, action: 'disabled' | 'deleted
   })
 }
 
+function findEntryByIdOrThrow(
+  entries: readonly ConfigEntry[],
+  entryId: string,
+  label: string = 'Plugin entry',
+): { readonly index: number; readonly entry: ConfigEntry } {
+  const index = entries.findIndex((entry) => entry.id === entryId)
+  const entry = entries[index]
+  if (entry === undefined) {
+    throw createEntryNotFoundError(entryId, label)
+  }
+  return { index, entry }
+}
+
+function buildReorderedEntries(
+  entries: readonly ConfigEntry[],
+  orderedIds: readonly string[],
+): {
+  readonly orderedIndices: readonly number[]
+  readonly reorderedEntries: readonly ConfigEntry[]
+} {
+  const indexedEntries = new Map(
+    entries.map((entry, entryIndex) => [entry.id, { index: entryIndex, entry }]),
+  )
+  const orderedIndices: number[] = []
+  const reorderedEntries: ConfigEntry[] = []
+  const seenIds = new Set<string>()
+
+  for (const id of orderedIds) {
+    const matched = indexedEntries.get(id)
+    if (matched === undefined || seenIds.has(id)) {
+      throw new ElysiaError({
+        code: ConfigErrorCode.VALIDATION_FAILED,
+        domain: ErrorDomain.CONFIG,
+        message: `Invalid entry id "${id}" in reorder list`,
+        httpStatus: HTTP_STATUS_BAD_REQUEST,
+      })
+    }
+    seenIds.add(id)
+    orderedIndices.push(matched.index)
+    reorderedEntries.push(matched.entry)
+  }
+
+  for (const [entryIndex, entry] of entries.entries()) {
+    if (!seenIds.has(entry.id)) {
+      orderedIndices.push(entryIndex)
+      reorderedEntries.push(entry)
+    }
+  }
+
+  return { orderedIndices, reorderedEntries }
+}
+
 function buildEntryPatchEdits(
   entryIndex: number,
   patch: ConfigUpdateEntryRequest['patch'],
 ): JsoncPatchOp[] {
   const edits: JsoncPatchOp[] = []
   if (patch.enabled !== undefined) {
-    edits.push({ path: [ENTRIES_ROOT_KEY, entryIndex, 'enabled'], value: patch.enabled })
+    edits.push({
+      path: [ENTRIES_ROOT_KEY, entryIndex, ENTRY_ENABLED_PROPERTY],
+      value: patch.enabled,
+    })
   }
   if (patch.required !== undefined) {
-    edits.push({ path: [ENTRIES_ROOT_KEY, entryIndex, 'required'], value: patch.required })
+    edits.push({
+      path: [ENTRIES_ROOT_KEY, entryIndex, ENTRY_REQUIRED_PROPERTY],
+      value: patch.required,
+    })
   }
-  const nullableFields = ['group', 'when', 'filter'] as const
-  for (const field of nullableFields) {
+  for (const field of NULLABLE_ENTRY_PATCH_FIELDS) {
     const fieldValue = patch[field]
     if (fieldValue !== undefined) {
       edits.push({
@@ -511,12 +576,11 @@ export class ConfigServiceImpl extends Service implements ConfigService {
           pointerPrefix,
         )
       }
-      const nextEntries = [...active.rawConfig.entries, normalizedEntry]
       const result = await this.executePatch({
         expectedRev: request.expectedRev,
         actor: request.actor,
         summary: request.summary ?? `Add plugin entry "${normalizedEntry.id}"`,
-        edits: [{ path: [ENTRIES_ROOT_KEY], value: nextEntries }],
+        edits: [{ path: [ENTRIES_ROOT_KEY, JSONC_ARRAY_APPEND_INDEX], value: normalizedEntry }],
         dryRun: request.dryRun,
         allowThreeWayMerge: false,
       })
@@ -534,11 +598,10 @@ export class ConfigServiceImpl extends Service implements ConfigService {
   async updateEntry(request: ConfigUpdateEntryRequest): Promise<ConfigPatchResult> {
     return this.writeMutex.runExclusive(async () => {
       const active = this.requireState()
-      const entryIndex = active.rawConfig.entries.findIndex((item) => item.id === request.entryId)
-      const existing = active.rawConfig.entries[entryIndex]
-      if (entryIndex < 0 || existing === undefined) {
-        throw createEntryNotFoundError(request.entryId)
-      }
+      const { index: entryIndex, entry: existing } = findEntryByIdOrThrow(
+        active.rawConfig.entries,
+        request.entryId,
+      )
       if (request.patch.enabled === false && (await this.isEntryProtectedInternal(existing))) {
         throw createProtectedEntryError(existing.plugin, 'disabled')
       }
@@ -586,19 +649,18 @@ export class ConfigServiceImpl extends Service implements ConfigService {
   async deleteEntry(request: ConfigDeleteEntryRequest): Promise<ConfigPatchResult> {
     return this.writeMutex.runExclusive(async () => {
       const active = this.requireState()
-      const existing = active.rawConfig.entries.find((item) => item.id === request.entryId)
-      if (existing === undefined) {
-        throw createEntryNotFoundError(request.entryId)
-      }
+      const { index: existingIndex, entry: existing } = findEntryByIdOrThrow(
+        active.rawConfig.entries,
+        request.entryId,
+      )
       if (await this.isEntryProtectedInternal(existing)) {
         throw createProtectedEntryError(existing.plugin, 'deleted')
       }
-      const nextEntries = active.rawConfig.entries.filter((item) => item.id !== request.entryId)
       const result = await this.executePatch({
         expectedRev: request.expectedRev,
         actor: request.actor,
         summary: request.summary ?? `Delete plugin entry "${request.entryId}"`,
-        edits: [{ path: [ENTRIES_ROOT_KEY], value: nextEntries }],
+        edits: [{ path: [ENTRIES_ROOT_KEY, existingIndex], value: undefined }],
         allowThreeWayMerge: false,
       })
       this.logConfigMutation(`已删除插件实例「${request.entryId}」`, result.rev)
@@ -610,14 +672,12 @@ export class ConfigServiceImpl extends Service implements ConfigService {
   async cloneEntry(request: ConfigCloneEntryRequest): Promise<ConfigPatchResult> {
     return this.writeMutex.runExclusive(async () => {
       const active = this.requireState()
-      const sourceIndex = active.rawConfig.entries.findIndex(
-        (item) => item.id === request.sourceEntryId,
+      const { index: sourceIndex, entry: source } = findEntryByIdOrThrow(
+        active.rawConfig.entries,
+        request.sourceEntryId,
+        'Source plugin entry',
       )
-      const source = active.rawConfig.entries[sourceIndex]
-      if (sourceIndex < 0 || source === undefined) {
-        throw createEntryNotFoundError(request.sourceEntryId, 'Source plugin entry')
-      }
-      if (active.rawConfig.entries.some((item) => item.id === request.newEntryId)) {
+      if (active.rawConfig.entries.some((entry) => entry.id === request.newEntryId)) {
         throw createEntryAlreadyExistsError(request.newEntryId)
       }
       const cloned = {
@@ -625,15 +685,15 @@ export class ConfigServiceImpl extends Service implements ConfigService {
         id: request.newEntryId,
         enabled: request.enabled ?? false,
       }
-      const nextEntries = [...active.rawConfig.entries]
-      nextEntries.splice(sourceIndex + 1, 0, cloned)
       const result = await this.executePatch({
         expectedRev: request.expectedRev,
         actor: request.actor,
         summary:
           request.summary ??
           `Clone plugin entry "${request.sourceEntryId}" -> "${request.newEntryId}"`,
-        edits: [{ path: [ENTRIES_ROOT_KEY], value: nextEntries }],
+        edits: [
+          { path: [ENTRIES_ROOT_KEY, sourceIndex + 1], value: cloned, isArrayInsertion: true },
+        ],
         allowThreeWayMerge: false,
       })
       this.logConfigMutation(
@@ -648,31 +708,34 @@ export class ConfigServiceImpl extends Service implements ConfigService {
   async reorderEntries(request: ConfigReorderEntriesRequest): Promise<ConfigPatchResult> {
     return this.writeMutex.runExclusive(async () => {
       const active = this.requireState()
-      const byId = new Map(active.rawConfig.entries.map((item) => [item.id, item]))
-      const reordered = []
-      const seen = new Set<string>()
-      for (const id of request.orderedIds) {
-        const entry = byId.get(id)
-        if (entry === undefined || seen.has(id)) {
-          throw new ElysiaError({
-            code: ConfigErrorCode.VALIDATION_FAILED,
-            domain: ErrorDomain.CONFIG,
-            message: `Invalid entry id "${id}" in reorder list`,
-            httpStatus: HTTP_STATUS_BAD_REQUEST,
-          })
-        }
-        seen.add(id)
-        reordered.push(entry)
+      if (request.expectedRev !== active.rev) {
+        throw new StaleWriteError({
+          expectedRev: request.expectedRev,
+          currentRev: active.rev,
+          conflictPointers: [ENTRIES_POINTER_PREFIX],
+        })
       }
-      for (const entry of active.rawConfig.entries) {
-        if (!seen.has(entry.id)) reordered.push(entry)
+      const { orderedIndices, reorderedEntries } = buildReorderedEntries(
+        active.rawConfig.entries,
+        request.orderedIds,
+      )
+      const diskText = await readFile(this.options.configPath, FILE_ENCODING)
+      if (computeContentHash(diskText) !== active.snapshotHash) {
+        throw new StaleWriteError({
+          expectedRev: request.expectedRev,
+          currentRev: active.rev,
+          conflictPointers: [ENTRIES_POINTER_PREFIX],
+        })
       }
-      const result = await this.executePatch({
-        expectedRev: request.expectedRev,
+      const nextText = reorderJsoncArrayElements(
+        diskText,
+        [ENTRIES_ROOT_KEY],
+        orderedIndices,
+        reorderedEntries,
+      )
+      const result = await this.applyEvaluatedTextMutation(active, nextText, {
         actor: request.actor,
         summary: request.summary ?? 'Reorder plugin entries',
-        edits: [{ path: [ENTRIES_ROOT_KEY], value: reordered }],
-        allowThreeWayMerge: false,
       })
       this.logConfigMutation('已调整插件实例顺序', result.rev)
       return result
@@ -688,17 +751,60 @@ export class ConfigServiceImpl extends Service implements ConfigService {
     return this.ctx.get(LOADER_SERVICE_KEY, true) as Partial<LoaderService> | undefined
   }
 
+  private async validatePluginEntryConfigIssues(
+    pluginSpecifier: string,
+    config: Readonly<Record<string, unknown>>,
+    pointerPrefix: string,
+  ): Promise<readonly ConfigValidationIssue[]> {
+    const loader = this.getLoaderService()
+    if (typeof loader?.validateEntryConfig !== 'function') return []
+    return loader.validateEntryConfig(pluginSpecifier, config, pointerPrefix)
+  }
+
   private async preValidatePluginEntryConfig(
     pluginSpecifier: string,
     config: Readonly<Record<string, unknown>>,
     pointerPrefix: string,
   ): Promise<void> {
-    const loader = this.getLoaderService()
-    if (typeof loader?.validateEntryConfig !== 'function') return
-    const issues = await loader.validateEntryConfig(pluginSpecifier, config, pointerPrefix)
+    const issues = await this.validatePluginEntryConfigIssues(
+      pluginSpecifier,
+      config,
+      pointerPrefix,
+    )
     if (issues.length > 0) {
       throw createValidationRejectionError(issues)
     }
+  }
+
+  private async validateAffectedEnabledPluginEntries(
+    previousEntries: readonly ConfigEntry[] | undefined,
+    nextEntries: readonly ConfigEntry[],
+  ): Promise<readonly ConfigValidationIssue[]> {
+    const loader = this.getLoaderService()
+    if (typeof loader?.validateEntryConfig !== 'function') return []
+
+    const previousById = new Map<string, ConfigEntry>(
+      (previousEntries ?? []).map((entry) => [entry.id, entry]),
+    )
+    const collectedIssues: ConfigValidationIssue[] = []
+    for (const [index, entry] of nextEntries.entries()) {
+      if (!entry.enabled) continue
+      const previous = previousById.get(entry.id)
+      const isAffected =
+        previous === undefined ||
+        !previous.enabled ||
+        previous.plugin !== entry.plugin ||
+        !isJsonValueEqual(previous.config, entry.config)
+      if (!isAffected) continue
+
+      const entryIssues = await this.validatePluginEntryConfigIssues(
+        entry.plugin,
+        entry.config,
+        buildEntryConfigPointer(index),
+      )
+      collectedIssues.push(...entryIssues)
+    }
+    return collectedIssues
   }
 
   private async isEntryProtectedInternal(
@@ -1052,6 +1158,15 @@ export class ConfigServiceImpl extends Service implements ConfigService {
       throw createValidationRejectionError(evaluated.issues)
     }
 
+    const pluginIssues = await this.validateAffectedEnabledPluginEntries(
+      previousState.resolvedConfig.entries,
+      evaluated.resolvedConfig.entries,
+    )
+    if (pluginIssues.length > 0) {
+      this.emitRejectedEvent(previousState, metadata.actor, metadata.summary, pluginIssues)
+      throw createValidationRejectionError(pluginIssues)
+    }
+
     const diff = this.computeStateDiff(previousState, evaluated)
     const nextRev = previousState.rev + 1
     const nextHash = computeContentHash(nextText)
@@ -1122,20 +1237,32 @@ export class ConfigServiceImpl extends Service implements ConfigService {
     }
   }
 
+  private rejectDiskReload(
+    previousState: ActiveConfigState,
+    actor: string,
+    issues: readonly ConfigValidationIssue[],
+    warningMessage: string,
+  ): ConfigReconciledEvent {
+    this.ctx.logger(CONFIG_LOGGER_SCOPE).warn({ actor, issueCount: issues.length }, warningMessage)
+    return this.emitRejectedEvent(
+      previousState,
+      actor,
+      'Reload configuration from disk (rejected)',
+      issues,
+    )
+  }
+
   private async executeReloadFromDisk(actor: string): Promise<ConfigReconciledEvent> {
     const previousState = this.requireState()
     const diskText = await this.readConfigTextForReload(actor)
     const evaluated = this.evaluateJsoncText(diskText, true)
 
     if (!evaluated.isOk) {
-      this.ctx
-        .logger(CONFIG_LOGGER_SCOPE)
-        .warn({ actor, issueCount: evaluated.issues.length }, 'rejected invalid disk config reload')
-      return this.emitRejectedEvent(
+      return this.rejectDiskReload(
         previousState,
         actor,
-        'Reload configuration from disk (rejected)',
         evaluated.issues,
+        'rejected invalid disk config reload',
       )
     }
 
@@ -1143,7 +1270,7 @@ export class ConfigServiceImpl extends Service implements ConfigService {
     const nextHash = computeContentHash(diskText)
     if (nextHash === previousState.snapshotHash && diff.changedPointers.length === 0) {
       return Object.freeze({
-        status: 'applied',
+        status: RECONCILED_STATUS_APPLIED,
         rev: previousState.rev,
         actor,
         summary: 'Reload configuration from disk (no-op)',
@@ -1156,6 +1283,20 @@ export class ConfigServiceImpl extends Service implements ConfigService {
         timestamp: Date.now(),
       })
     }
+
+    const pluginIssues = await this.validateAffectedEnabledPluginEntries(
+      previousState.resolvedConfig.entries,
+      evaluated.resolvedConfig.entries,
+    )
+    if (pluginIssues.length > 0) {
+      return this.rejectDiskReload(
+        previousState,
+        actor,
+        pluginIssues,
+        'rejected invalid plugin entry config during disk reload',
+      )
+    }
+
     const committed = this.commitState(previousState.rev + 1, diskText, evaluated)
     this.fileWatcher?.recordSelfWriteHash(committed.snapshotHash)
 
@@ -1230,16 +1371,23 @@ export class ConfigServiceImpl extends Service implements ConfigService {
     return hasPointerAtOrUnder(changedPointers, buildEntryConfigPointer(dbEntryIndex))
   }
 
-  private async runL1SubtreeActions(
+  private async runReconcileActions(
     committed: ActiveConfigState,
     diff: ConfigDiffResult,
     summary: string,
     shouldForceLoaderReconcile: boolean,
   ): Promise<void> {
-    if (this.hasDatabaseConfigChange(committed, diff.changedPointers)) {
+    const isL1Reload = diff.level === HotReloadLevel.L1_SUBTREE_RELOAD
+    const isL0Read = diff.level === HotReloadLevel.L0_HOT_READ
+    if (isL1Reload && this.hasDatabaseConfigChange(committed, diff.changedPointers)) {
       await this.options.onDatabaseReloadRequested?.(diff.changedPointers)
     }
-    if (!shouldForceLoaderReconcile && !hasEntriesChange(diff.changedPointers)) return
+    if (
+      (!isL0Read && !isL1Reload) ||
+      (!shouldForceLoaderReconcile && !hasEntriesChange(diff.changedPointers))
+    ) {
+      return
+    }
 
     const loader = this.getLoaderService()
     if (typeof loader?.reconcile === 'function') {
@@ -1258,7 +1406,7 @@ export class ConfigServiceImpl extends Service implements ConfigService {
     this.notifyWatchers(previousConfig, committed.resolvedConfig)
 
     const event: ConfigReconciledEvent = Object.freeze({
-      status: 'applied',
+      status: RECONCILED_STATUS_APPLIED,
       rev: committed.rev,
       actor,
       summary,
@@ -1271,11 +1419,9 @@ export class ConfigServiceImpl extends Service implements ConfigService {
       timestamp: Date.now(),
     })
 
-    // Always emit config/reconciled audit even if an L1 subtree hook throws after disk commit.
+    // Always emit config/reconciled audit even if a subtree reconciliation hook throws after commit.
     try {
-      if (diff.level === HotReloadLevel.L1_SUBTREE_RELOAD) {
-        await this.runL1SubtreeActions(committed, diff, summary, shouldForceLoaderReconcile)
-      }
+      await this.runReconcileActions(committed, diff, summary, shouldForceLoaderReconcile)
     } finally {
       this.ctx.emit(CONFIG_RECONCILED_EVENT, event)
     }
@@ -1293,7 +1439,7 @@ export class ConfigServiceImpl extends Service implements ConfigService {
     issues: readonly ConfigValidationIssue[],
   ): ConfigReconciledEvent {
     const event: ConfigReconciledEvent = Object.freeze({
-      status: 'rejected',
+      status: RECONCILED_STATUS_REJECTED,
       rev: active.rev,
       actor,
       summary,

@@ -448,6 +448,8 @@ export interface JsoncPatchOp {
   readonly path: JsonPath
   /** Replacement value; `undefined` deletes the target property or array element. */
   readonly value: unknown
+  /** When `true`, inserts `value` at the target array index instead of replacing that element. */
+  readonly isArrayInsertion?: boolean
 }
 
 /** Optimistic-locked configuration patch request submitted to `ctx.config.patch()`. */

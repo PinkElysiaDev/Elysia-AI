@@ -7,6 +7,7 @@ import {
   findNodeAtLocation,
   getNodeValue,
   modify,
+  parseTree,
 } from 'jsonc-parser'
 import type { z } from 'zod'
 import { collectChangedJsonPaths, collectKeyedArrayStructuralPaths } from './diff-tier.ts'
@@ -45,6 +46,15 @@ const TEMP_FILE_SUFFIX = '.tmp'
 const DEFAULT_INDENT_SIZE = 2
 const CRLF_EOL = '\r\n'
 const LF_EOL = '\n'
+const CR_CHAR = '\r'
+const LINE_COMMENT_MARKER = '//'
+const BLOCK_COMMENT_MARKER = '/*'
+const LEADING_COMMA_PATTERN = /^(\s*),/
+const TRAILING_COMMA_PATTERN = /^\s*,/
+const TRAILING_LINE_AND_INDENT_PATTERN = /\r?\n[ \t]*$/
+const JSONC_ARRAY_NODE_TYPE = 'array'
+const JSONC_PROPERTY_NODE_TYPE = 'property'
+const MIN_REORDERABLE_ARRAY_LENGTH = 2
 const BACKUP_DIR_SEGMENTS: readonly string[] = ['data', 'backups', 'config']
 const BACKUP_FILENAME_PREFIX = 'elysia.config.'
 const BACKUP_FILENAME_SUFFIX = '.json'
@@ -180,7 +190,7 @@ function resolveSingleLineArrayDeletion(
   const parsed = parseJsoncDocument(rawText)
   if (parsed.rootNode === undefined) return undefined
   const parentNode = findNodeAtLocation(parsed.rootNode, [...parentPath])
-  if (parentNode?.type !== 'array') return undefined
+  if (parentNode?.type !== JSONC_ARRAY_NODE_TYPE) return undefined
 
   const startLine = locateOffset(parsed.lineStartOffsets, parentNode.offset).line
   const endOffset = parentNode.offset + Math.max(0, parentNode.length - 1)
@@ -193,19 +203,22 @@ function resolveSingleLineArrayDeletion(
   if (!Array.isArray(currentArray)) return undefined
   if (targetSegment >= currentArray.length) return rawText
 
-  const nextArray = currentArray.filter((_, itemIndex) => itemIndex !== targetSegment)
+  const nextArray = currentArray.filter((_, elementIndex) => elementIndex !== targetSegment)
   const textEdits = modify(rawText, [...parentPath], nextArray, { formattingOptions })
   return applyEdits(rawText, textEdits)
 }
 
-const LINE_COMMENT_MARKER = '//'
-const BLOCK_COMMENT_MARKER = '/*'
-const LEADING_COMMA_PATTERN = /^(\s*),/
-const TRAILING_COMMA_PATTERN = /^\s*,/
-const TRAILING_LINE_AND_INDENT_PATTERN = /\r?\n[ \t]*$/
-
 function containsJsoncComment(snippet: string): boolean {
   return snippet.includes(LINE_COMMENT_MARKER) || snippet.includes(BLOCK_COMMENT_MARKER)
+}
+
+function extractPreservedLeadingComment(leadingSlice: string, nextChar: string): string {
+  const leadingWithoutComma = leadingSlice.replace(LEADING_COMMA_PATTERN, '$1')
+  if (!containsJsoncComment(leadingWithoutComma)) return ''
+  if (nextChar === LF_EOL || nextChar === CR_CHAR) {
+    return leadingWithoutComma.replace(TRAILING_LINE_AND_INDENT_PATTERN, '')
+  }
+  return leadingWithoutComma
 }
 
 function resolveCommentPreservingPropertyDeletion(
@@ -230,23 +243,19 @@ function resolveCommentPreservingPropertyDeletion(
   const parsed = parseJsoncDocument(rawText)
   if (parsed.rootNode === undefined) return undefined
   const propertyNode = findNodeAtLocation(parsed.rootNode, [...edit.path])?.parent
-  if (propertyNode?.type !== 'property') return undefined
+  if (propertyNode?.type !== JSONC_PROPERTY_NODE_TYPE) return undefined
 
-  const propStart = propertyNode.offset
-  const propEnd = propertyNode.offset + propertyNode.length
-  if (propStart < singleEdit.offset || propEnd > editEnd) return undefined
+  const propertyStart = propertyNode.offset
+  const propertyEnd = propertyNode.offset + propertyNode.length
+  if (propertyStart < singleEdit.offset || propertyEnd > editEnd) return undefined
 
-  const leadingWithoutComma = rawText
-    .slice(singleEdit.offset, propStart)
-    .replace(LEADING_COMMA_PATTERN, '$1')
-  const nextChar = rawText.slice(editEnd, editEnd + 1)
-  const keptLeading = containsJsoncComment(leadingWithoutComma)
-    ? nextChar === LF_EOL || nextChar === '\r'
-      ? leadingWithoutComma.replace(TRAILING_LINE_AND_INDENT_PATTERN, '')
-      : leadingWithoutComma
-    : ''
-
-  const trailingWithoutComma = rawText.slice(propEnd, editEnd).replace(TRAILING_COMMA_PATTERN, '')
+  const keptLeading = extractPreservedLeadingComment(
+    rawText.slice(singleEdit.offset, propertyStart),
+    rawText.slice(editEnd, editEnd + 1),
+  )
+  const trailingWithoutComma = rawText
+    .slice(propertyEnd, editEnd)
+    .replace(TRAILING_COMMA_PATTERN, '')
   const keptTrailing = containsJsoncComment(trailingWithoutComma) ? trailingWithoutComma : ''
 
   return `${rawText.slice(0, singleEdit.offset)}${keptLeading}${keptTrailing}${rawText.slice(editEnd)}`
@@ -275,11 +284,79 @@ export function applyJsoncEdits(rawText: string, edits: readonly JsoncPatchOp[])
       updatedText = commentPreserved
       continue
     }
-    const textEdits = modify(updatedText, [...edit.path], edit.value, { formattingOptions })
+    const textEdits = modify(updatedText, [...edit.path], edit.value, {
+      formattingOptions,
+      ...(edit.isArrayInsertion !== undefined ? { isArrayInsertion: edit.isArrayInsertion } : {}),
+    })
     updatedText = applyEdits(updatedText, textEdits)
   }
 
   return updatedText
+}
+
+function isValidIndexPermutation(orderedIndices: readonly number[], length: number): boolean {
+  return (
+    orderedIndices.length === length &&
+    new Set(orderedIndices).size === length &&
+    orderedIndices.every((index) => Number.isInteger(index) && index >= 0 && index < length)
+  )
+}
+
+function replaceArrayWithFallback(
+  rawText: string,
+  arrayPath: JsonPath,
+  fallbackValue: readonly unknown[],
+  formattingOptions: FormattingOptions,
+): string {
+  return applyEdits(rawText, modify(rawText, [...arrayPath], fallbackValue, { formattingOptions }))
+}
+
+/**
+ * Reorder elements of a JSONC array at `arrayPath` using raw AST element slices so
+ * comments inside each object, indentation, blank lines, and trailing commas remain intact.
+ *
+ * Falls back to `jsonc-parser` `modify()` only when the target array AST node is absent
+ * or `orderedIndices` is not a valid permutation of the array's current element count.
+ *
+ * @param rawText - Original JSONC document text.
+ * @param arrayPath - JSON Path targeting the array node (for example `['entries']`).
+ * @param orderedIndices - Permutation of `0 .. length - 1` specifying the desired order.
+ * @param fallbackValue - Replacement array value used when surgical AST splicing is unavailable.
+ * @returns Updated JSONC text with elements reordered in place.
+ */
+export function reorderJsoncArrayElements(
+  rawText: string,
+  arrayPath: JsonPath,
+  orderedIndices: readonly number[],
+  fallbackValue: readonly unknown[],
+): string {
+  const formattingOptions = detectFormattingOptions(rawText)
+  const rootNode = parseTree(rawText)
+  const arrayNode =
+    rootNode !== undefined ? findNodeAtLocation(rootNode, [...arrayPath]) : undefined
+  const children = arrayNode?.children
+
+  if (arrayNode?.type !== JSONC_ARRAY_NODE_TYPE || children === undefined) {
+    return replaceArrayWithFallback(rawText, arrayPath, fallbackValue, formattingOptions)
+  }
+  if (children.length < MIN_REORDERABLE_ARRAY_LENGTH) {
+    return rawText
+  }
+  if (!isValidIndexPermutation(orderedIndices, children.length)) {
+    return replaceArrayWithFallback(rawText, arrayPath, fallbackValue, formattingOptions)
+  }
+
+  // Replace each element slot with the reordered raw source slice so surrounding commas,
+  // indentation, and comments inside each entry object are preserved verbatim.
+  const rawSlices = children.map((child) =>
+    rawText.slice(child.offset, child.offset + child.length),
+  )
+  const spliceEdits = children.map((child, slotIndex) => ({
+    offset: child.offset,
+    length: child.length,
+    content: rawSlices[orderedIndices[slotIndex] ?? slotIndex] ?? '',
+  }))
+  return applyEdits(rawText, spliceEdits)
 }
 
 /**
@@ -324,6 +401,18 @@ export function findConflictingPointers(
   return [...conflicts]
 }
 
+function resolveMergeConflictPointers(
+  shouldAllowMerge: boolean,
+  conflictBasisPaths: readonly JsonPath[],
+  editPaths: readonly JsonPath[],
+  externalPointers: readonly string[],
+): readonly string[] {
+  if (shouldAllowMerge) {
+    return findConflictingPointers(conflictBasisPaths, editPaths)
+  }
+  return externalPointers.length > 0 ? externalPointers : [toJsonPointer([])]
+}
+
 function resolveThreeWayMerge(
   options: ThreeWayMergeOptions,
   shouldAllowMerge: boolean,
@@ -347,11 +436,12 @@ function resolveThreeWayMerge(
   const editPaths = options.edits.map((edit) => edit.path)
   const conflictBasisPaths = [...externalPaths, ...structuralKeyedArrayPaths]
 
-  const conflictPointers = shouldAllowMerge
-    ? findConflictingPointers(conflictBasisPaths, editPaths)
-    : externalPointers.length > 0
-      ? externalPointers
-      : [toJsonPointer([])]
+  const conflictPointers = resolveMergeConflictPointers(
+    shouldAllowMerge,
+    conflictBasisPaths,
+    editPaths,
+    externalPointers,
+  )
 
   if (conflictPointers.length > 0) {
     throw new StaleWriteError({
