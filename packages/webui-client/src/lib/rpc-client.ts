@@ -7,6 +7,7 @@ import type {
   RpcManifest,
   RpcResponse,
 } from '@elysia-ai/webui/contracts'
+import type { QueryClient } from '@tanstack/react-query'
 
 const HTTP_STATUS_NETWORK_FAILURE = 0
 const HTTP_STATUS_BAD_REQUEST = 400
@@ -45,6 +46,7 @@ const AUTH_LOGIN_PATH = '/api/auth/login'
 const AUTH_LOGOUT_PATH = '/api/auth/logout'
 const MANIFEST_PATH = '/api/manifest'
 const JSON_CONTENT_TYPE = 'application/json'
+const PLUGIN_DETAILS_QUERY_KEY = ['webui', 'plugins', 'detail'] as const
 
 /** Canonical TanStack Query keys shared across pages and WS incremental invalidation. */
 export const STUDIO_QUERY_KEYS = {
@@ -69,8 +71,9 @@ export const STUDIO_QUERY_KEYS = {
   filterChannelRules: (pluginId?: string) =>
     ['webui', 'filters', 'channelRules', pluginId ?? 'all'] as const,
   pluginsCatalog: ['webui', 'plugins', 'catalog'] as const,
+  pluginDetailsAll: PLUGIN_DETAILS_QUERY_KEY,
   pluginDetail: (pluginOrEntryId: string) =>
-    ['webui', 'plugins', 'detail', pluginOrEntryId] as const,
+    [...PLUGIN_DETAILS_QUERY_KEY, pluginOrEntryId] as const,
   pluginsMarketSearch: (query: string, category: string) =>
     ['webui', 'plugins', 'market', 'search', query, category] as const,
   pluginsMarketDetail: (packageName: string) =>
@@ -84,6 +87,22 @@ export const STUDIO_QUERY_KEYS = {
   mcpAppSessionToken: (pluginId: string, appId: string, assetHash: string, nonce: number) =>
     ['webui', 'mcpApps', 'sessionToken', pluginId, appId, assetHash, nonce] as const,
 } as const
+
+/**
+ * Invalidate a batch of TanStack Query keys safely when a {@link QueryClient} is available.
+ *
+ * @param queryClient - Optional TanStack QueryClient instance.
+ * @param queryKeys - Query key tuples to mark stale and refetch if active.
+ */
+export function invalidateStudioQueryKeys(
+  queryClient: QueryClient | null | undefined,
+  queryKeys: readonly (readonly unknown[])[],
+): void {
+  if (!queryClient) return
+  for (const queryKey of queryKeys) {
+    void queryClient.invalidateQueries({ queryKey })
+  }
+}
 
 /** Options accepted when constructing a {@link ControlPlaneRpcClient}. */
 export interface RpcClientOptions {

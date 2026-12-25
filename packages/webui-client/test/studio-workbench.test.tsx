@@ -21,7 +21,11 @@ import { App } from '../src/App.tsx'
 import { MCP_APP_IFRAME_SANDBOX } from '../src/components/McpAppSandbox.tsx'
 import { STUDIO_EXTENSIONS_SLOT } from '../src/components/McpAppWorkspace.tsx'
 import { StudioPage } from '../src/components/StudioShell.tsx'
-import { type ControlPlaneRpcClient, RpcClientError } from '../src/lib/rpc-client.ts'
+import {
+  type ControlPlaneRpcClient,
+  RpcClientError,
+  STUDIO_QUERY_KEYS,
+} from '../src/lib/rpc-client.ts'
 import { createStudioStore, useStudioStore } from '../src/lib/store.ts'
 import {
   computeReconnectDelayMs,
@@ -1149,6 +1153,36 @@ describe('ChatPage approval countdown and action button feedback', () => {
     expect(liveRecord?.thinking).toBe('Final thought')
     expect(liveRecord?.text).toBe('Final persisted reply')
     expect(store.getState().streamingDraftsBySession['sess-live']).toEqual([])
+
+    wsClient.disconnect()
+  })
+
+  it('invalidates plugin detail prefix, permissionsLevels, and secretsKeys on config.patch WS frame', () => {
+    const queryClient = new QueryClient()
+    const invalidateSpy = vi.spyOn(queryClient, 'invalidateQueries')
+    const store = createStudioStore()
+    const { sockets, socketFactory } = createSocketRecorder()
+    const wsClient = createControlPlaneWsClient({
+      queryClient,
+      store,
+      socketFactory,
+    })
+
+    wsClient.connect()
+    const activeSocket = sockets[0]
+    activeSocket?.emitOpen()
+
+    activeSocket?.emitServerFrame({
+      type: 'event',
+      seq: 1,
+      ts: FIXED_CLOCK_EPOCH_MS,
+      topic: 'config.patch',
+      payload: { rev: 2 },
+    })
+
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: STUDIO_QUERY_KEYS.pluginDetailsAll })
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: STUDIO_QUERY_KEYS.permissionsLevels })
+    expect(invalidateSpy).toHaveBeenCalledWith({ queryKey: STUDIO_QUERY_KEYS.secretsKeys })
 
     wsClient.disconnect()
   })

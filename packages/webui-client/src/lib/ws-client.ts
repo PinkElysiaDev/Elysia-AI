@@ -7,7 +7,11 @@ import type {
   WsTopic,
 } from '@elysia-ai/webui/contracts'
 import type { QueryClient } from '@tanstack/react-query'
-import { resolveRuntimeBasePath, STUDIO_QUERY_KEYS } from './rpc-client.ts'
+import {
+  invalidateStudioQueryKeys,
+  resolveRuntimeBasePath,
+  STUDIO_QUERY_KEYS,
+} from './rpc-client.ts'
 import {
   type AgentTurnDeltaInput,
   type LiveAgentStreamEvent,
@@ -54,6 +58,7 @@ const WS_UNAUTHORIZED_REASON_PATTERN = /(?:unauthoriz|auth|401|expired|session)/
 
 const PLUGIN_AND_MODEL_QUERY_KEYS: readonly (readonly unknown[])[] = [
   STUDIO_QUERY_KEYS.pluginsCatalog,
+  STUDIO_QUERY_KEYS.pluginDetailsAll,
   STUDIO_QUERY_KEYS.agentOnboardingStatus,
   STUDIO_QUERY_KEYS.llmModels,
   STUDIO_QUERY_KEYS.mcpInspectedServers,
@@ -63,6 +68,8 @@ const CONFIG_PATCH_QUERY_KEYS: readonly (readonly unknown[])[] = [
   ...PLUGIN_AND_MODEL_QUERY_KEYS,
   STUDIO_QUERY_KEYS.configMasked,
   STUDIO_QUERY_KEYS.configRevisions,
+  STUDIO_QUERY_KEYS.permissionsLevels,
+  STUDIO_QUERY_KEYS.secretsKeys,
 ]
 
 const PLUGIN_DELTA_QUERY_KEYS: readonly (readonly unknown[])[] = [
@@ -87,6 +94,8 @@ const BASELINE_QUERY_KEYS: readonly (readonly unknown[])[] = [
   STUDIO_QUERY_KEYS.diagnosticsPlugins,
   STUDIO_QUERY_KEYS.configMasked,
   STUDIO_QUERY_KEYS.configRevisions,
+  STUDIO_QUERY_KEYS.permissionsLevels,
+  STUDIO_QUERY_KEYS.secretsKeys,
   STUDIO_QUERY_KEYS.approvals,
   STUDIO_QUERY_KEYS.agentSessions,
 ]
@@ -340,16 +349,6 @@ function toAgentTurnDelta(payload: unknown, timestamp: number): AgentTurnDeltaIn
   return null
 }
 
-function invalidateQueryKeys(
-  queryClient: QueryClient | undefined,
-  queryKeys: readonly (readonly unknown[])[],
-): void {
-  if (!queryClient) return
-  for (const queryKey of queryKeys) {
-    void queryClient.invalidateQueries({ queryKey })
-  }
-}
-
 function toPluginInstallLogEntry(
   payload: unknown,
   fallbackTimestamp: number,
@@ -500,11 +499,11 @@ class ControlPlaneWsClient implements ControlPlaneWsManager {
       return
     }
     if (topic === 'config.patch') {
-      invalidateQueryKeys(this.#queryClient, CONFIG_PATCH_QUERY_KEYS)
+      invalidateStudioQueryKeys(this.#queryClient, CONFIG_PATCH_QUERY_KEYS)
       return
     }
     if (topic === 'plugin.delta') {
-      invalidateQueryKeys(this.#queryClient, PLUGIN_DELTA_QUERY_KEYS)
+      invalidateStudioQueryKeys(this.#queryClient, PLUGIN_DELTA_QUERY_KEYS)
       return
     }
     if (topic === 'plugin.install.log') {
@@ -512,7 +511,7 @@ class ControlPlaneWsClient implements ControlPlaneWsManager {
       if (!logEntry) return
       state.appendPluginInstallLog(logEntry)
       if (logEntry.done === true) {
-        invalidateQueryKeys(this.#queryClient, PLUGIN_INSTALL_DONE_QUERY_KEYS)
+        invalidateStudioQueryKeys(this.#queryClient, PLUGIN_INSTALL_DONE_QUERY_KEYS)
       }
       return
     }
@@ -597,7 +596,7 @@ class ControlPlaneWsClient implements ControlPlaneWsManager {
         nextRetryMs: 0,
       })
       if (frame.type === 'baseline_required') {
-        invalidateQueryKeys(this.#queryClient, BASELINE_QUERY_KEYS)
+        invalidateStudioQueryKeys(this.#queryClient, BASELINE_QUERY_KEYS)
       }
       return
     }

@@ -1,7 +1,12 @@
+import { QueryClientContext } from '@tanstack/react-query'
 import { Check, KeyRound, Lock, Plus, X } from 'lucide-react'
-import { type JSX, useCallback, useEffect, useId, useMemo, useState } from 'react'
+import { type JSX, useCallback, useContext, useEffect, useId, useMemo, useState } from 'react'
 import { extractErrorMessage, STUDIO_TONE_CLASSES } from '../../lib/display-labels.ts'
-import type { ControlPlaneRpcClient } from '../../lib/rpc-client.ts'
+import {
+  type ControlPlaneRpcClient,
+  invalidateStudioQueryKeys,
+  STUDIO_QUERY_KEYS,
+} from '../../lib/rpc-client.ts'
 import {
   LunarDiamondDot,
   StudioButton,
@@ -25,6 +30,10 @@ const INVALID_KEY_ERROR_MESSAGE = '密钥名称仅支持字母、数字、点、
 const EMPTY_SECRET_ERROR_MESSAGE = '请输入要保存的密钥内容'
 const LOAD_KEYS_ERROR_FALLBACK = '读取已保存密钥列表失败'
 const SAVE_SECRET_ERROR_FALLBACK = '保存密钥失败'
+const SECRET_MUTATION_INVALIDATE_KEYS: readonly (readonly unknown[])[] = [
+  STUDIO_QUERY_KEYS.secretsKeys,
+  STUDIO_QUERY_KEYS.pluginDetailsAll,
+]
 const STATUS_BADGE_BASE_CLASS =
   'inline-flex h-9 items-center gap-1.5 px-3 text-xs font-medium rounded-[var(--studio-radius-sm)] border shrink-0 whitespace-nowrap'
 const DRAWER_PANEL_CLASS =
@@ -271,6 +280,8 @@ function SecretWriteDrawer(props: {
 export function SecretVaultField(props: SecretVaultFieldProps): JSX.Element {
   const selectId = useId()
   const toast = useStudioToast()
+  // Read QueryClient optionally so standalone unit tests without QueryClientProvider keep working.
+  const queryClient = useContext(QueryClientContext)
 
   const fieldState = useMemo(() => parseSecretFieldState(props.value), [props.value])
   const boundKey = fieldState.boundVaultKey
@@ -351,6 +362,7 @@ export function SecretVaultField(props: SecretVaultFieldProps): JSX.Element {
         key: normalizedKey,
         value: draftSecretValue,
       })
+      invalidateStudioQueryKeys(queryClient, SECRET_MUTATION_INVALIDATE_KEYS)
       const secretReference = buildSecretReference(normalizedKey)
       props.onChange(secretReference)
       setDraftSecretValue('')
