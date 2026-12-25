@@ -61,6 +61,11 @@ const MAX_TEMPERATURE = 2
 const MAX_OUTPUT_TOKENS_LIMIT = 262_144
 const MAX_STEPS_LIMIT = 64
 const MAX_DISABLED_TOOLS_COUNT = 256
+const AGENT_SERVICE_KEY = 'agent'
+const DB_SERVICE_KEY = 'db'
+const IDENTITY_SERVICE_KEY = 'identity'
+const AGENT_APPROVALS_TABLE = 'agent_approvals'
+const AGENT_SESSIONS_TABLE = 'agent_sessions'
 const ARCHIVED_SESSION_STATUS = 'archived'
 const WEBUI_PLATFORM_ID = 'webui'
 const WEBUI_ACTOR_PREFIX = 'webui:'
@@ -72,11 +77,23 @@ const DEFAULT_APPROVAL_RISK_LEVEL = 'high'
 const PENDING_APPROVAL_STATUS = 'pending'
 const APPROVED_APPROVAL_STATUS = 'approved'
 const REJECTED_APPROVAL_STATUS = 'rejected'
+const EXPIRED_APPROVAL_STATUS = 'expired'
+const CANCELLED_APPROVAL_STATUS = 'cancelled'
 const ALREADY_RESOLVED_OUTCOME_STATUS = 'already_resolved_or_expired'
+
+const ApprovalStatusSchema = z.enum([
+  PENDING_APPROVAL_STATUS,
+  APPROVED_APPROVAL_STATUS,
+  REJECTED_APPROVAL_STATUS,
+  EXPIRED_APPROVAL_STATUS,
+  CANCELLED_APPROVAL_STATUS,
+])
+
+const ApprovalDecisionSchema = z.enum([APPROVED_APPROVAL_STATUS, REJECTED_APPROVAL_STATUS])
 
 const ApprovalsListInputSchema = z
   .object({
-    status: z.enum(['pending', 'approved', 'rejected', 'expired', 'cancelled']).optional(),
+    status: ApprovalStatusSchema.optional(),
     sessionId: z.string().min(MIN_NON_EMPTY_LENGTH).optional(),
     limit: z.number().int().min(1).max(MAX_APPROVALS_LIMIT).default(DEFAULT_APPROVALS_LIMIT),
   })
@@ -88,7 +105,7 @@ const ApprovalsListOutputSchema = z.object({ items: z.array(ApprovalItemOutputSc
 const ApprovalsResolveInputSchema = z
   .object({
     approvalId: z.string().min(MIN_NON_EMPTY_LENGTH),
-    decision: z.enum(['approved', 'rejected']),
+    decision: ApprovalDecisionSchema,
     reason: z.string().optional(),
     editedArgs: z.record(z.string(), z.unknown()).optional(),
   })
@@ -97,7 +114,7 @@ const ApprovalsResolveInputSchema = z
 const ApprovalsResolveOutputSchema = z
   .object({
     approvalId: z.string(),
-    status: z.enum(['approved', 'rejected']),
+    status: ApprovalDecisionSchema,
     resolvedBy: z.string(),
     resolvedAt: z.number(),
   })
@@ -150,6 +167,8 @@ const AgentGetThreadInputSchema = z
   .object({
     sessionId: z.string().min(MIN_NON_EMPTY_LENGTH),
     afterSeq: z.number().int().min(0).optional(),
+    beforeSeq: z.number().int().positive().optional(),
+    tail: z.boolean().optional(),
     cursor: z.string().min(MIN_NON_EMPTY_LENGTH).optional(),
     limit: z
       .number()
@@ -165,6 +184,7 @@ const AgentGetThreadOutputSchema = z
     session: AgentSessionSummaryOutputSchema,
     events: z.array(AgentEventItemOutputSchema),
     nextCursor: z.string().nullable(),
+    prevCursor: z.string().nullable().optional(),
   })
   .strict()
 
@@ -330,9 +350,10 @@ const AgentUpdateMemoryOutputSchema = z
   })
   .strict()
 
-type ApprovalStatusLike = 'pending' | 'approved' | 'rejected' | 'expired' | 'cancelled'
-type ApprovalDecisionStatus = 'approved' | 'rejected'
+type ApprovalStatusLike = z.infer<typeof ApprovalStatusSchema>
+type ApprovalDecisionStatus = z.infer<typeof ApprovalDecisionSchema>
 type ApprovalsListQuery = z.infer<typeof ApprovalsListInputSchema>
+type AgentSubmitMessagePayload = z.infer<typeof AgentSubmitMessageInputSchema>
 
 interface OptionalPendingApprovalViewLike {
   readonly id: string
@@ -441,11 +462,18 @@ interface OptionalAgentServiceLike {
   }): Promise<{ readonly turnId: string; readonly sessionId: string; readonly queued: boolean }>
   getThread(
     sessionId: string,
-    query?: { readonly afterSeq?: number; readonly cursor?: string; readonly limit?: number },
+    query?: {
+      readonly afterSeq?: number
+      readonly beforeSeq?: number
+      readonly isTail?: boolean
+      readonly cursor?: string
+      readonly limit?: number
+    },
   ): Promise<{
     readonly session: Readonly<Record<string, unknown>>
     readonly events: readonly ControlPlaneAgentEventItem[]
     readonly nextCursor: string | null
+    readonly prevCursor?: string | null
   } | null>
 }
 
@@ -545,7 +573,7 @@ async function queryApprovalsFromOptionalDb(
     readonly limit: number
   },
 ): Promise<readonly ControlPlaneApprovalItem[]> {
-  let builder = db.kysely.selectFrom('agent_approvals').selectAll()
+  let builder = db.kysely.selectFrom(AGENT_APPROVALS_TABLE).selectAll()
   if (query.status !== undefined) builder = builder.where('status', '=', query.status)
   if (query.sessionId !== undefined) builder = builder.where('session_id', '=', query.sessionId)
   const rows = await builder.orderBy('created_at', 'desc').limit(query.limit).execute()
@@ -560,7 +588,7 @@ async function queryApprovalsFromDbOrThrow(
     return await queryApprovalsFromOptionalDb(db, query)
   } catch (error: unknown) {
     throw createServiceUnavailableError(
-      'db',
+      DB_SERVICE_KEY,
       error instanceof Error ? error.message : 'Unable to query agent approvals',
     )
   }
@@ -570,7 +598,7 @@ async function listApprovalsWithOptionalFallback(
   ctx: Context,
   input: ApprovalsListQuery,
 ): Promise<readonly ControlPlaneApprovalItem[]> {
-  const agent = probeOptionalService<OptionalAgentServiceLike>(ctx, 'agent')
+  const agent = probeOptionalService<OptionalAgentServiceLike>(ctx, AGENT_SERVICE_KEY)
   if (isPendingApprovalQuery(input.status) && typeof agent?.listPendingApprovals === 'function') {
     const pending = await agent.listPendingApprovals({
       ...(input.sessionId !== undefined ? { sessionId: input.sessionId } : {}),
@@ -579,15 +607,15 @@ async function listApprovalsWithOptionalFallback(
     return pending.map(mapPendingApprovalView)
   }
 
-  const optionalDb = probeOptionalService<OptionalDbForApprovalsLike>(ctx, 'db')
+  const optionalDb = probeOptionalService<OptionalDbForApprovalsLike>(ctx, DB_SERVICE_KEY)
   if (optionalDb !== undefined) {
     return queryApprovalsFromDbOrThrow(optionalDb, input)
   }
   if (agent === undefined) {
-    throw createServiceUnavailableError('agent')
+    throw createServiceUnavailableError(AGENT_SERVICE_KEY)
   }
   throw createServiceUnavailableError(
-    'db',
+    DB_SERVICE_KEY,
     'Optional service "db" is unavailable to query historical approvals',
   )
 }
@@ -635,13 +663,13 @@ export async function listPendingApprovalsSoft(
   ctx: Context,
   limit: number = DEFAULT_APPROVALS_LIMIT,
 ): Promise<readonly ControlPlaneApprovalItem[]> {
-  const agent = probeOptionalService<OptionalAgentServiceLike>(ctx, 'agent')
+  const agent = probeOptionalService<OptionalAgentServiceLike>(ctx, AGENT_SERVICE_KEY)
   try {
     if (typeof agent?.listPendingApprovals === 'function') {
       const pending = await agent.listPendingApprovals({ limit })
       return pending.map(mapPendingApprovalView)
     }
-    const optionalDb = probeOptionalService<OptionalDbForApprovalsLike>(ctx, 'db')
+    const optionalDb = probeOptionalService<OptionalDbForApprovalsLike>(ctx, DB_SERVICE_KEY)
     if (optionalDb === undefined) return []
     return await queryApprovalsFromOptionalDb(optionalDb, {
       status: PENDING_APPROVAL_STATUS,
@@ -658,7 +686,7 @@ function registerApprovalsListRpc(deps: BuiltinRpcRegistrationDeps): Disposable 
     method: 'list',
     summary: 'List pending or historical Agent tool approvals via optional ctx.agent/ctx.db probe',
     access: RpcAccessLevel.OBSERVER,
-    requiresServices: ['agent'],
+    requiresServices: [AGENT_SERVICE_KEY],
     input: ApprovalsListInputSchema,
     output: ApprovalsListOutputSchema,
     handler: async (input) => ({
@@ -673,14 +701,14 @@ function registerApprovalsResolveRpc(deps: BuiltinRpcRegistrationDeps): Disposab
     method: 'resolve',
     summary: 'Approve or reject a pending Agent tool approval via optional ctx.agent probe',
     access: RpcAccessLevel.OWNER,
-    requiresServices: ['agent'],
+    requiresServices: [AGENT_SERVICE_KEY],
     input: ApprovalsResolveInputSchema,
     output: ApprovalsResolveOutputSchema,
     handler: async (input, rpcCtx) => {
-      const agent = requireOptionalService<OptionalAgentServiceLike>(deps.ctx, 'agent')
+      const agent = requireOptionalService<OptionalAgentServiceLike>(deps.ctx, AGENT_SERVICE_KEY)
       if (typeof agent.resolveApproval !== 'function') {
         throw createServiceUnavailableError(
-          'agent',
+          AGENT_SERVICE_KEY,
           'Agent approval resolution broker is not active in this runtime',
         )
       }
@@ -720,7 +748,7 @@ async function resolveWebuiOwnerUserId(
   ctx: Context,
   principal: { readonly id: string; readonly username: string },
 ): Promise<string> {
-  const identity = probeOptionalService<OptionalIdentityServiceLike>(ctx, 'identity')
+  const identity = probeOptionalService<OptionalIdentityServiceLike>(ctx, IDENTITY_SERVICE_KEY)
   if (identity === undefined || typeof identity.resolveOrCreateAccount !== 'function') {
     return principal.id
   }
@@ -736,17 +764,34 @@ async function resolveWebuiOwnerUserId(
   return account.id
 }
 
+function buildOptionalSubmitTurnTuning(input: AgentSubmitMessagePayload) {
+  const trimmedSystemPrompt = input.systemPrompt?.trim()
+  return {
+    ...(input.modelId !== undefined ? { modelId: input.modelId } : {}),
+    ...(trimmedSystemPrompt !== undefined && trimmedSystemPrompt.length > 0
+      ? { systemSections: [trimmedSystemPrompt] }
+      : {}),
+    ...(input.temperature !== undefined ? { temperature: input.temperature } : {}),
+    ...(input.maxOutputTokens !== undefined ? { maxOutputTokens: input.maxOutputTokens } : {}),
+    ...(input.reasoningEffort !== undefined ? { reasoningEffort: input.reasoningEffort } : {}),
+    ...(input.maxSteps !== undefined ? { maxSteps: input.maxSteps } : {}),
+    ...(input.disabledTools !== undefined ? { disabledTools: input.disabledTools } : {}),
+    ...(input.isMemoryEnabled !== undefined ? { isMemoryEnabled: input.isMemoryEnabled } : {}),
+    ...(input.inboxMode !== undefined ? { inboxMode: input.inboxMode } : {}),
+  }
+}
+
 function registerAgentSubmitMessageRpc(deps: BuiltinRpcRegistrationDeps): Disposable {
   return deps.registerRpc({
     namespace: 'agent',
     method: 'submitMessage',
     summary: 'Submit a test console turn to ctx.agent from the WebUI Chat workbench',
     access: RpcAccessLevel.OWNER,
-    requiresServices: ['agent'],
+    requiresServices: [AGENT_SERVICE_KEY],
     input: AgentSubmitMessageInputSchema,
     output: AgentSubmitMessageOutputSchema,
     handler: async (input, rpcCtx) => {
-      const agent = requireOptionalService<OptionalAgentServiceLike>(deps.ctx, 'agent')
+      const agent = requireOptionalService<OptionalAgentServiceLike>(deps.ctx, AGENT_SERVICE_KEY)
       const resolvedUserId = await resolveWebuiOwnerUserId(deps.ctx, rpcCtx.principal)
       const sessionId =
         input.sessionId ??
@@ -760,7 +805,6 @@ function registerAgentSubmitMessageRpc(deps: BuiltinRpcRegistrationDeps): Dispos
             modelId: input.modelId,
           })
         ).id
-      const trimmedSystemPrompt = input.systemPrompt?.trim()
       const turnHandle = await agent.submitTurn({
         sessionId,
         content: [{ type: TEXT_CONTENT_BLOCK_TYPE, text: input.text }],
@@ -770,17 +814,7 @@ function registerAgentSubmitMessageRpc(deps: BuiltinRpcRegistrationDeps): Dispos
           role: rpcCtx.principal.role,
           isAdmin: true,
         },
-        ...(input.modelId !== undefined ? { modelId: input.modelId } : {}),
-        ...(trimmedSystemPrompt !== undefined && trimmedSystemPrompt.length > 0
-          ? { systemSections: [trimmedSystemPrompt] }
-          : {}),
-        ...(input.temperature !== undefined ? { temperature: input.temperature } : {}),
-        ...(input.maxOutputTokens !== undefined ? { maxOutputTokens: input.maxOutputTokens } : {}),
-        ...(input.reasoningEffort !== undefined ? { reasoningEffort: input.reasoningEffort } : {}),
-        ...(input.maxSteps !== undefined ? { maxSteps: input.maxSteps } : {}),
-        ...(input.disabledTools !== undefined ? { disabledTools: input.disabledTools } : {}),
-        ...(input.isMemoryEnabled !== undefined ? { isMemoryEnabled: input.isMemoryEnabled } : {}),
-        ...(input.inboxMode !== undefined ? { inboxMode: input.inboxMode } : {}),
+        ...buildOptionalSubmitTurnTuning(input),
         filterContext: {
           platform: WEBUI_PLATFORM_ID,
           scene: FilterScene.WEBUI,
@@ -805,13 +839,15 @@ function registerAgentGetThreadRpc(deps: BuiltinRpcRegistrationDeps): Disposable
     method: 'getThread',
     summary: 'Load a read-only Agent session thread with cursor-paginated redacted events',
     access: RpcAccessLevel.OBSERVER,
-    requiresServices: ['agent'],
+    requiresServices: [AGENT_SERVICE_KEY],
     input: AgentGetThreadInputSchema,
     output: AgentGetThreadOutputSchema,
     handler: async (input) => {
-      const agent = requireOptionalService<OptionalAgentServiceLike>(deps.ctx, 'agent')
+      const agent = requireOptionalService<OptionalAgentServiceLike>(deps.ctx, AGENT_SERVICE_KEY)
       const thread = await agent.getThread(input.sessionId, {
         ...(input.afterSeq !== undefined ? { afterSeq: input.afterSeq } : {}),
+        ...(input.beforeSeq !== undefined ? { beforeSeq: input.beforeSeq } : {}),
+        ...(input.tail !== undefined ? { isTail: input.tail } : {}),
         ...(input.cursor !== undefined ? { cursor: input.cursor } : {}),
         limit: input.limit,
       })
@@ -824,6 +860,7 @@ function registerAgentGetThreadRpc(deps: BuiltinRpcRegistrationDeps): Disposable
           redactAgentEventRecord(eventRecord, deps.redactor),
         ),
         nextCursor: thread.nextCursor,
+        ...(thread.prevCursor !== undefined ? { prevCursor: thread.prevCursor } : {}),
       }
     },
   })
@@ -872,14 +909,17 @@ function registerAgentListSessionsRpc(deps: BuiltinRpcRegistrationDeps): Disposa
     method: 'listSessions',
     summary: 'List persisted Agent sessions with cursor pagination via optional ctx.db',
     access: RpcAccessLevel.OBSERVER,
-    requiresServices: ['db'],
+    requiresServices: [DB_SERVICE_KEY],
     input: AgentListSessionsInputSchema,
     output: AgentListSessionsOutputSchema,
     handler: async (input) => {
-      const optionalDb = requireOptionalService<OptionalDbForApprovalsLike>(deps.ctx, 'db')
+      const optionalDb = requireOptionalService<OptionalDbForApprovalsLike>(
+        deps.ctx,
+        DB_SERVICE_KEY,
+      )
       return runWithDbUnavailableTranslation(async () => {
         const offset = parseOffsetCursor(input.cursor)
-        let builder = optionalDb.kysely.selectFrom('agent_sessions').selectAll()
+        let builder = optionalDb.kysely.selectFrom(AGENT_SESSIONS_TABLE).selectAll()
         if (input.status !== undefined) builder = builder.where('status', '=', input.status)
         if (input.platform !== undefined) builder = builder.where('platform', '=', input.platform)
         if (input.channelId !== undefined) {
@@ -907,13 +947,16 @@ function registerAgentCancelTurnRpc(deps: BuiltinRpcRegistrationDeps): Disposabl
     method: 'cancelTurn',
     summary: 'Request deterministic cancellation of an active or queued Agent turn',
     access: RpcAccessLevel.OWNER,
-    requiresServices: ['agent'],
+    requiresServices: [AGENT_SERVICE_KEY],
     input: AgentCancelTurnInputSchema,
     output: AgentCancelTurnOutputSchema,
     handler: async (input) => {
-      const agent = requireOptionalService<OptionalAgentServiceLike>(deps.ctx, 'agent')
+      const agent = requireOptionalService<OptionalAgentServiceLike>(deps.ctx, AGENT_SERVICE_KEY)
       if (typeof agent.cancelTurn !== 'function') {
-        throw createServiceUnavailableError('agent', 'Agent turn cancellation is not active')
+        throw createServiceUnavailableError(
+          AGENT_SERVICE_KEY,
+          'Agent turn cancellation is not active',
+        )
       }
       const isCancelled = await agent.cancelTurn(input.turnId, input.reason)
       return { turnId: input.turnId, isCancelled }
@@ -927,13 +970,16 @@ function registerAgentCancelSessionRpc(deps: BuiltinRpcRegistrationDeps): Dispos
     method: 'cancelSession',
     summary: 'Cancel all active and queued turns plus child subagents on an Agent session',
     access: RpcAccessLevel.OWNER,
-    requiresServices: ['agent'],
+    requiresServices: [AGENT_SERVICE_KEY],
     input: AgentCancelSessionInputSchema,
     output: AgentCancelSessionOutputSchema,
     handler: async (input) => {
-      const agent = requireOptionalService<OptionalAgentServiceLike>(deps.ctx, 'agent')
+      const agent = requireOptionalService<OptionalAgentServiceLike>(deps.ctx, AGENT_SERVICE_KEY)
       if (typeof agent.cancelSession !== 'function') {
-        throw createServiceUnavailableError('agent', 'Agent session cancellation is not active')
+        throw createServiceUnavailableError(
+          AGENT_SERVICE_KEY,
+          'Agent session cancellation is not active',
+        )
       }
       const isCancelled = await agent.cancelSession(input.sessionId, input.reason)
       return { sessionId: input.sessionId, isCancelled }
@@ -947,24 +993,27 @@ function registerAgentArchiveSessionRpc(deps: BuiltinRpcRegistrationDeps): Dispo
     method: 'archiveSession',
     summary: 'Archive an Agent session after cancelling any active or queued work',
     access: RpcAccessLevel.OWNER,
-    requiresServices: ['agent'],
+    requiresServices: [AGENT_SERVICE_KEY],
     input: AgentArchiveSessionInputSchema,
     output: AgentArchiveSessionOutputSchema,
     handler: async (input) => {
-      const agent = probeOptionalService<OptionalAgentServiceLike>(deps.ctx, 'agent')
+      const agent = probeOptionalService<OptionalAgentServiceLike>(deps.ctx, AGENT_SERVICE_KEY)
       if (typeof agent?.archiveSession === 'function') {
         await agent.archiveSession(input.sessionId)
         return { sessionId: input.sessionId, isArchived: true }
       }
-      const optionalDb = probeOptionalService<OptionalDbForApprovalsLike>(deps.ctx, 'db')
+      const optionalDb = probeOptionalService<OptionalDbForApprovalsLike>(deps.ctx, DB_SERVICE_KEY)
       const updateTable = optionalDb?.kysely.updateTable
       if (optionalDb === undefined || typeof updateTable !== 'function') {
-        throw createServiceUnavailableError('agent', 'Agent session archival is not active')
+        throw createServiceUnavailableError(
+          AGENT_SERVICE_KEY,
+          'Agent session archival is not active',
+        )
       }
       const updateResult = await runWithDbUnavailableTranslation(
         () =>
           updateTable
-            .call(optionalDb.kysely, 'agent_sessions')
+            .call(optionalDb.kysely, AGENT_SESSIONS_TABLE)
             .set({ status: ARCHIVED_SESSION_STATUS, updated_at: Date.now() })
             .where('id', '=', input.sessionId)
             .executeTakeFirst(),
@@ -984,13 +1033,16 @@ function registerAgentForkSessionRpc(deps: BuiltinRpcRegistrationDeps): Disposab
     method: 'forkSession',
     summary: 'Fork an Agent session from its completed-turn history prefix',
     access: RpcAccessLevel.OWNER,
-    requiresServices: ['agent'],
+    requiresServices: [AGENT_SERVICE_KEY],
     input: AgentForkSessionInputSchema,
     output: AgentForkSessionOutputSchema,
     handler: async (input) => {
-      const agent = requireOptionalService<OptionalAgentServiceLike>(deps.ctx, 'agent')
+      const agent = requireOptionalService<OptionalAgentServiceLike>(deps.ctx, AGENT_SERVICE_KEY)
       if (typeof agent.forkSession !== 'function' || typeof agent.getSession !== 'function') {
-        throw createServiceUnavailableError('agent', 'Agent session forking is not active')
+        throw createServiceUnavailableError(
+          AGENT_SERVICE_KEY,
+          'Agent session forking is not active',
+        )
       }
       const sourceRecord = await agent.getSession(input.sessionId)
       if (sourceRecord === null) {
@@ -1022,14 +1074,17 @@ function registerAgentListMemoriesRpc(deps: BuiltinRpcRegistrationDeps): Disposa
     method: 'listMemories',
     summary: 'List layered Agent long-term memories via optional ctx.agent.memory probe',
     access: RpcAccessLevel.OBSERVER,
-    requiresServices: ['agent'],
+    requiresServices: [AGENT_SERVICE_KEY],
     input: AgentListMemoriesInputSchema,
     output: AgentListMemoriesOutputSchema,
     handler: async (input) => {
-      const agent = requireOptionalService<OptionalAgentServiceLike>(deps.ctx, 'agent')
+      const agent = requireOptionalService<OptionalAgentServiceLike>(deps.ctx, AGENT_SERVICE_KEY)
       const memoryService = agent.memory
       if (typeof memoryService?.list !== 'function') {
-        throw createServiceUnavailableError('agent', 'Agent memory subsystem is not active')
+        throw createServiceUnavailableError(
+          AGENT_SERVICE_KEY,
+          'Agent memory subsystem is not active',
+        )
       }
       const entries = await memoryService.list({
         ...(input.namespaceType !== undefined ? { namespaceType: input.namespaceType } : {}),
@@ -1108,18 +1163,24 @@ function registerAgentUpdateMemoryRpc(deps: BuiltinRpcRegistrationDeps): Disposa
     method: 'updateMemory',
     summary: 'Create, update, or delete an Agent memory entry via optional ctx.agent.memory',
     access: RpcAccessLevel.OWNER,
-    requiresServices: ['agent'],
+    requiresServices: [AGENT_SERVICE_KEY],
     input: AgentUpdateMemoryInputSchema,
     output: AgentUpdateMemoryOutputSchema,
     handler: async (input) => {
-      const agent = requireOptionalService<OptionalAgentServiceLike>(deps.ctx, 'agent')
+      const agent = requireOptionalService<OptionalAgentServiceLike>(deps.ctx, AGENT_SERVICE_KEY)
       const memoryService = agent.memory
       if (memoryService === undefined || memoryService === null) {
-        throw createServiceUnavailableError('agent', 'Agent memory subsystem is not active')
+        throw createServiceUnavailableError(
+          AGENT_SERVICE_KEY,
+          'Agent memory subsystem is not active',
+        )
       }
       if (input.delete === true) {
         if (typeof memoryService.delete !== 'function') {
-          throw createServiceUnavailableError('agent', 'Agent memory deletion is not active')
+          throw createServiceUnavailableError(
+            AGENT_SERVICE_KEY,
+            'Agent memory deletion is not active',
+          )
         }
         const isDeleted = await memoryService.delete(input.id)
         return { memory: null, isDeleted }

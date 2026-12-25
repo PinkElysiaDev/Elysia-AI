@@ -45,9 +45,12 @@ const OBSERVER_PASSWORD = 'ObserverPassword!2026'
 const HTTP_OK = 200
 const HTTP_BAD_REQUEST = 400
 const HTTP_FORBIDDEN = 403
+const HTTP_NOT_FOUND = 404
 const HTTP_CONFLICT = 409
+const HTTP_INTERNAL_SERVER_ERROR = 500
 const HTTP_NOT_IMPLEMENTED = 501
 const HTTP_SERVICE_UNAVAILABLE = 503
+const DEFAULT_MOCK_PAGE_LIMIT = 50
 const SAMPLE_NOW_MS = 1_760_000_000_000
 const INITIAL_COMMENT = '// keep-this-top-comment: production baseline'
 const INLINE_COMMENT = '// keep-this-port-comment: default listener'
@@ -241,7 +244,7 @@ class MockPermissionService extends Service {
       return true
     })
     const offset = query?.cursor !== undefined ? Number(query.cursor) || 0 : 0
-    const limit = query?.limit ?? 50
+    const limit = query?.limit ?? DEFAULT_MOCK_PAGE_LIMIT
     const items = filtered.slice(offset, offset + limit)
     const nextCursor =
       offset + items.length < filtered.length ? String(offset + items.length) : null
@@ -493,17 +496,19 @@ class MockAgentService extends Service {
       readonly limit?: number
       readonly offset?: number
     }) => {
-      const filtered = [...this.memories.values()].filter((item) => {
-        if (query?.namespaceType !== undefined && item.namespaceType !== query.namespaceType) {
+      const filtered = [...this.memories.values()].filter((memory) => {
+        if (query?.namespaceType !== undefined && memory.namespaceType !== query.namespaceType) {
           return false
         }
-        if (query?.namespaceId !== undefined && item.namespaceId !== query.namespaceId) return false
-        if (query?.category !== undefined && item.category !== query.category) return false
-        if (query?.allowPrivate === false && item.visibility === 'private') return false
+        if (query?.namespaceId !== undefined && memory.namespaceId !== query.namespaceId) {
+          return false
+        }
+        if (query?.category !== undefined && memory.category !== query.category) return false
+        if (query?.allowPrivate === false && memory.visibility === 'private') return false
         return true
       })
       const offset = query?.offset ?? 0
-      const limit = query?.limit ?? 50
+      const limit = query?.limit ?? DEFAULT_MOCK_PAGE_LIMIT
       return filtered.slice(offset, offset + limit)
     },
     get: async (id: string) => this.memories.get(id) ?? null,
@@ -549,43 +554,86 @@ class MockAgentService extends Service {
 
   async [Service.init](): Promise<void> {}
 
-  async getThread(
-    sessionId: string,
-    query?: { readonly afterSeq?: number; readonly cursor?: string; readonly limit?: number },
-  ) {
-    if (sessionId !== 'ses_01') return null
-    const minSeq = query?.cursor !== undefined ? Number(query.cursor) || 0 : (query?.afterSeq ?? 0)
-    const matched = this.events.filter((item) => item.sessionId === sessionId && item.seq > minSeq)
-    const limit = query?.limit ?? 50
-    const events = matched.slice(0, limit)
-    const lastItem = events[events.length - 1]
-    const nextCursor =
-      matched.length > limit && lastItem !== undefined ? String(lastItem.seq) : null
+  private createPrimarySessionSummary() {
     return {
-      session: {
-        id: 'ses_01',
-        conversationKey: 'onebot:ch-1',
-        platform: 'onebot',
-        botId: 'bot-1',
-        channelId: 'ch-1',
-        threadId: null,
-        ownerUserId: 'usr_1',
-        modelId: 'openai/gpt-4o',
-        status: 'active',
-        lastSeq: 2,
-        tokenUsage: {
-          input: 120,
-          cacheRead: 30,
-          cacheWrite: 10,
-          output: 45,
-          reasoning: 15,
-        },
-        createdAt: SAMPLE_NOW_MS,
-        updatedAt: SAMPLE_NOW_MS,
+      id: 'ses_01',
+      conversationKey: 'onebot:ch-1',
+      platform: 'onebot',
+      botId: 'bot-1',
+      channelId: 'ch-1',
+      threadId: null,
+      ownerUserId: 'usr_1',
+      modelId: 'openai/gpt-4o',
+      status: 'active',
+      lastSeq: 2,
+      tokenUsage: {
+        input: 120,
+        cacheRead: 30,
+        cacheWrite: 10,
+        output: 45,
+        reasoning: 15,
       },
+      createdAt: SAMPLE_NOW_MS,
+      updatedAt: SAMPLE_NOW_MS,
+    }
+  }
+
+  private paginateThreadTail(
+    sessionEvents: readonly ControlPlaneAgentEventItem[],
+    beforeSeq: number | undefined,
+    limit: number,
+  ) {
+    const upperBound = beforeSeq ?? Number.POSITIVE_INFINITY
+    const beforeEvents = sessionEvents
+      .filter((event) => event.seq < upperBound)
+      .sort((left, right) => right.seq - left.seq)
+    const events = beforeEvents.slice(0, limit).reverse()
+    const firstEvent = events[0]
+    const prevCursor =
+      beforeEvents.length > limit && firstEvent !== undefined ? String(firstEvent.seq) : null
+    return {
+      session: this.createPrimarySessionSummary(),
+      events,
+      nextCursor: null,
+      prevCursor,
+    }
+  }
+
+  private paginateThreadForward(
+    sessionEvents: readonly ControlPlaneAgentEventItem[],
+    minSeq: number,
+    limit: number,
+  ) {
+    const matchedEvents = sessionEvents.filter((event) => event.seq > minSeq)
+    const events = matchedEvents.slice(0, limit)
+    const lastEvent = events[events.length - 1]
+    const nextCursor =
+      matchedEvents.length > limit && lastEvent !== undefined ? String(lastEvent.seq) : null
+    return {
+      session: this.createPrimarySessionSummary(),
       events,
       nextCursor,
     }
+  }
+
+  async getThread(
+    sessionId: string,
+    query?: {
+      readonly afterSeq?: number
+      readonly beforeSeq?: number
+      readonly isTail?: boolean
+      readonly cursor?: string
+      readonly limit?: number
+    },
+  ) {
+    if (sessionId !== 'ses_01') return null
+    const limit = query?.limit ?? DEFAULT_MOCK_PAGE_LIMIT
+    const sessionEvents = this.events.filter((event) => event.sessionId === sessionId)
+    if (query?.isTail === true || query?.beforeSeq !== undefined) {
+      return this.paginateThreadTail(sessionEvents, query.beforeSeq, limit)
+    }
+    const minSeq = query?.cursor !== undefined ? Number(query.cursor) || 0 : (query?.afterSeq ?? 0)
+    return this.paginateThreadForward(sessionEvents, minSeq, limit)
   }
 
   async createSession(input: Readonly<Record<string, unknown>>) {
@@ -610,21 +658,7 @@ class MockAgentService extends Service {
 
   async getSession(sessionId: string) {
     if (sessionId !== 'ses_01') return null
-    return {
-      id: 'ses_01',
-      conversationKey: 'onebot:ch-1',
-      platform: 'onebot',
-      botId: 'bot-1',
-      channelId: 'ch-1',
-      threadId: null,
-      ownerUserId: 'usr_1',
-      modelId: 'openai/gpt-4o',
-      status: 'active',
-      lastSeq: 2,
-      tokenUsage: { input: 120, cacheRead: 30, cacheWrite: 10, output: 45, reasoning: 15 },
-      createdAt: SAMPLE_NOW_MS,
-      updatedAt: SAMPLE_NOW_MS,
-    }
+    return this.createPrimarySessionSummary()
   }
 
   async forkSession(sourceSessionId: string, input: Readonly<Record<string, unknown>>) {
@@ -765,30 +799,29 @@ class MockReadOnlyDbService extends Service {
         const sourceRows = tables[tableName] ?? []
         const filters: Array<(row: Readonly<Record<string, unknown>>) => boolean> = []
         let orderColumn: string | null = null
-        let orderDir: 'asc' | 'desc' = 'desc'
-        let limitVal: number | null = null
-        let offsetVal = 0
+        let orderDirection: 'asc' | 'desc' = 'desc'
+        let limitCount: number | null = null
+        let offsetCount = 0
         let isCountOnly = false
 
         const applyQuery = (): readonly Readonly<Record<string, unknown>>[] => {
-          let rows = sourceRows.filter((row) => filters.every((fn) => fn(row)))
+          let rows = sourceRows.filter((row) => filters.every((predicate) => predicate(row)))
           if (orderColumn !== null) {
-            const col = orderColumn
-            rows = [...rows].sort((a, b) => {
-              const av = a[col]
-              const bv = b[col]
-              const cmp = String(av ?? '').localeCompare(String(bv ?? ''))
-              return orderDir === 'asc' ? cmp : -cmp
+            const sortColumn = orderColumn
+            rows = [...rows].sort((leftRow, rightRow) => {
+              const leftValue = leftRow[sortColumn]
+              const rightValue = rightRow[sortColumn]
+              const comparison = String(leftValue ?? '').localeCompare(String(rightValue ?? ''))
+              return orderDirection === 'asc' ? comparison : -comparison
             })
           }
-          const sliced = rows.slice(offsetVal, limitVal !== null ? offsetVal + limitVal : undefined)
-          return sliced
+          return rows.slice(offsetCount, limitCount !== null ? offsetCount + limitCount : undefined)
         }
 
         const builder = {
           selectAll: () => builder,
-          select: (arg: unknown) => {
-            if (typeof arg === 'function') isCountOnly = true
+          select: (selector: unknown) => {
+            if (typeof selector === 'function') isCountOnly = true
             return builder
           },
           where: (column: string, op: string, value: unknown) => {
@@ -799,21 +832,24 @@ class MockReadOnlyDbService extends Service {
           },
           orderBy: (column: string, direction: 'asc' | 'desc' = 'asc') => {
             orderColumn = column
-            orderDir = direction
+            orderDirection = direction
             return builder
           },
           limit: (value: number) => {
-            limitVal = value
+            limitCount = value
             return builder
           },
           offset: (value: number) => {
-            offsetVal = value
+            offsetCount = value
             return builder
           },
           execute: async () => applyQuery(),
           executeTakeFirst: async () => {
             if (isCountOnly) {
-              return { total: sourceRows.filter((row) => filters.every((fn) => fn(row))).length }
+              return {
+                total: sourceRows.filter((row) => filters.every((predicate) => predicate(row)))
+                  .length,
+              }
             }
             return applyQuery()[0]
           },
@@ -1556,6 +1592,30 @@ describe('WebUI control-plane RPCs (Phase 6 C33)', () => {
     expect(serializedEvent).not.toContain('plain-api-key-should-be-redacted')
     expect(serializedEvent).not.toContain(ADMIN_SECRET_VALUE)
 
+    interface ThreadEventsPageBody {
+      readonly events: readonly ControlPlaneAgentEventItem[]
+      readonly nextCursor: string | null
+      readonly prevCursor?: string | null
+    }
+
+    const tailThreadResponse = await harness.callRpc<ThreadEventsPageBody>(
+      'agent/getThread',
+      { sessionId: 'ses_01', tail: true, limit: 1 },
+      harness.observerCookie,
+    )
+    expect(tailThreadResponse.status).toBe(HTTP_OK)
+    expect(tailThreadResponse.body.events.map((event) => event.seq)).toEqual([2])
+    expect(tailThreadResponse.body.prevCursor).toBe('2')
+
+    const earlierThreadResponse = await harness.callRpc<ThreadEventsPageBody>(
+      'agent/getThread',
+      { sessionId: 'ses_01', beforeSeq: 2, limit: 1 },
+      harness.observerCookie,
+    )
+    expect(earlierThreadResponse.status).toBe(HTTP_OK)
+    expect(earlierThreadResponse.body.events.map((event) => event.seq)).toEqual([1])
+    expect(earlierThreadResponse.body.prevCursor).toBeNull()
+
     const submitRes = await harness.callRpc<{
       readonly sessionId: string
       readonly turnId: string
@@ -1901,7 +1961,7 @@ describe('WebUI control-plane RPCs (Phase 6 C33)', () => {
         {},
         harness.observerCookie,
       )
-      expect(boomRes.status).toBe(500)
+      expect(boomRes.status).toBe(HTTP_INTERNAL_SERVER_ERROR)
       expect(boomRes.body.error.message).toBe('Control plane internal error')
       expect(boomRes.body.error.message).not.toContain('SQLITE_CORRUPT')
       expect(boomRes.body.error.message).not.toContain('/var/secret')
@@ -2068,7 +2128,7 @@ describe('WebUI control-plane RPCs (Phase 6 C33)', () => {
     const unknownRetry = await harness.callRpc<RpcErrorEnvelope>('plugins/retryFailed', {
       id: 'does-not-exist',
     })
-    expect(unknownRetry.status).toBe(404)
+    expect(unknownRetry.status).toBe(HTTP_NOT_FOUND)
 
     const retryRes = await harness.callRpc<{
       readonly attempted: readonly string[]

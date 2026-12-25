@@ -809,6 +809,8 @@ export interface AgentSubmitMessageOutput {
 export interface AgentGetThreadInput {
   readonly sessionId: string
   readonly afterSeq?: number
+  readonly beforeSeq?: number
+  readonly tail?: boolean
   readonly cursor?: string
   readonly limit?: number
 }
@@ -818,6 +820,7 @@ export interface AgentGetThreadOutput {
   readonly session: ControlPlaneAgentSessionSummary
   readonly events: readonly ControlPlaneAgentEventItem[]
   readonly nextCursor: string | null
+  readonly prevCursor?: string | null
 }
 
 /** Merged user-ID pair recorded in a persisted identity rebind failure. */
