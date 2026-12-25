@@ -174,6 +174,8 @@ export interface StudioStoreState {
   readonly hasUnsavedDraft: boolean
   readonly unsavedDraftLabel: string | null
   readonly unsavedDrafts: Readonly<Record<string, UnsavedDraftEntry>>
+  /** Monotonic counter incremented when global unsaved drafts are discarded so mounted editors reset to baseline. */
+  readonly draftDiscardNonce: number
   readonly toasts: readonly StudioToast[]
 
   // --- Actions ---
@@ -479,9 +481,8 @@ function buildUiSlice(set: StoreSetter) {
     isCommandPaletteOpen: false,
     isInspectorOpen: false,
     inspectorRecord: null as StudioInspectorRecord | null,
-    hasUnsavedDraft: false,
-    unsavedDraftLabel: null as string | null,
-    unsavedDrafts: {} as Readonly<Record<string, UnsavedDraftEntry>>,
+    ...EMPTY_UNSAVED_DRAFTS_STATE,
+    draftDiscardNonce: 0,
     setActivePage: (activePage: StudioPage) =>
       set({
         activePage,
@@ -545,7 +546,11 @@ function buildUiSlice(set: StoreSetter) {
         delete nextDrafts[sourceId]
         return { unsavedDrafts: nextDrafts, ...deriveDraftFlags(nextDrafts) }
       }),
-    clearAllUnsavedDrafts: () => set(EMPTY_UNSAVED_DRAFTS_STATE),
+    clearAllUnsavedDrafts: () =>
+      set((state) => ({
+        ...EMPTY_UNSAVED_DRAFTS_STATE,
+        draftDiscardNonce: state.draftDiscardNonce + 1,
+      })),
     setUnsavedDraft: (hasUnsavedDraft: boolean, label?: string | null) =>
       set((state) => {
         if (!hasUnsavedDraft) return EMPTY_UNSAVED_DRAFTS_STATE

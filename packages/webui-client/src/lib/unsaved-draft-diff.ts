@@ -661,25 +661,24 @@ export function useUnsavedDraftRegistration(params: UseUnsavedDraftRegistrationP
 
   const signature = buildChangesSignature(changes)
   const lastRegisteredKeyRef = useRef<string | null>(null)
+  const isRegisteredInStore = useStudioStore((state) => sourceId in state.unsavedDrafts)
 
   useEffect(() => {
     const store = useStudioStore.getState()
     if (!isDirty) {
-      if (lastRegisteredKeyRef.current !== null) {
-        lastRegisteredKeyRef.current = null
-        store.removeUnsavedDraft(sourceId)
-      }
+      lastRegisteredKeyRef.current = null
+      if (isRegisteredInStore) store.removeUnsavedDraft(sourceId)
       return
     }
     const nextKey = `${sourceId}\n${label}\n${signature}`
-    if (lastRegisteredKeyRef.current === nextKey) return
+    if (lastRegisteredKeyRef.current === nextKey && isRegisteredInStore) return
     lastRegisteredKeyRef.current = nextKey
     store.upsertUnsavedDraft({
       sourceId,
       label,
       changes: wrapChangesWithStableLocators(latestChangesRef.current, locateHandlersRef),
     })
-  }, [isDirty, label, signature, sourceId])
+  }, [isDirty, isRegisteredInStore, label, signature, sourceId])
 
   useEffect(
     () => () => {
@@ -688,4 +687,27 @@ export function useUnsavedDraftRegistration(params: UseUnsavedDraftRegistrationP
     },
     [sourceId],
   )
+}
+
+/**
+ * Invoke `onDiscard` whenever global unsaved drafts are discarded via
+ * `clearAllUnsavedDrafts`, allowing mounted editors that stay alive across same-page
+ * transitions to reset local state back to their latest clean baseline.
+ *
+ * The latest `onDiscard` closure is tracked via a ref so the callback fires strictly when
+ * `draftDiscardNonce` increments rather than on unrelated render dependency changes.
+ *
+ * @param onDiscard - Callback resetting local draft state back to the clean server baseline.
+ */
+export function useDraftDiscardReset(onDiscard: () => void): void {
+  const draftDiscardNonce = useStudioStore((state) => state.draftDiscardNonce)
+  const handledDiscardNonceRef = useRef(draftDiscardNonce)
+  const latestOnDiscardRef = useRef(onDiscard)
+  latestOnDiscardRef.current = onDiscard
+
+  useEffect(() => {
+    if (draftDiscardNonce === handledDiscardNonceRef.current) return
+    handledDiscardNonceRef.current = draftDiscardNonce
+    latestOnDiscardRef.current()
+  }, [draftDiscardNonce])
 }
