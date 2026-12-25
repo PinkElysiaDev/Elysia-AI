@@ -766,6 +766,42 @@ describe('RuntimeService inbound pipeline & self-message governance', () => {
     expect(triggerCount).toBe(1)
   })
 
+  it('R04: skips middleware disposed while an inbound pipeline is already in flight', async () => {
+    const { ctx } = await createRuntimeHarness()
+    const executionOrder: string[] = []
+    let disposeTargetMiddleware: (() => void) | null = null
+
+    ctx.runtime.middleware(
+      async (_session, next) => {
+        executionOrder.push('before-dispose')
+        disposeTargetMiddleware?.()
+        return next()
+      },
+      { order: MiddlewareOrder.PREPROCESS, name: 'disposer-mw' },
+    )
+    disposeTargetMiddleware = ctx.runtime.middleware(
+      async (_session, next) => {
+        executionOrder.push('disposed-mw')
+        return next()
+      },
+      { order: MiddlewareOrder.BUSINESS, name: 'victim-mw' },
+    )
+    ctx.runtime.middleware(
+      async () => {
+        executionOrder.push('after-mw')
+        return handled()
+      },
+      { order: MiddlewareOrder.FALLBACK, name: 'tail-mw' },
+    )
+
+    await ctx.runtime.dispatchInbound(makeInboundEvent({ text: 'in-flight-dispose' }))
+    expect(executionOrder).toEqual(['before-dispose', 'after-mw'])
+
+    executionOrder.length = 0
+    await ctx.runtime.dispatchInbound(makeInboundEvent({ text: 'subsequent-dispatch' }))
+    expect(executionOrder).toEqual(['before-dispose', 'after-mw'])
+  })
+
   it('C28: resolves principal via author.identityPlatform without splitting cross-domain accounts', async () => {
     const { ctx } = await createRuntimeHarness()
     const bililiveBot = new MemoryBot(ctx, 'bililive', 'bili-room-1')

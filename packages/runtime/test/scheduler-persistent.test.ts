@@ -27,7 +27,7 @@ import {
   ProtocolService,
   type SendOptions,
 } from '@elysia-ai/protocol'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import { z } from 'zod'
 import {
   CommandErrorCode,
@@ -74,6 +74,12 @@ const SHORT_JOB_TIMEOUT_MS = 40
 const LONG_HANG_MS = 5_000
 const MAX_QUOTA_FOR_TEST = 2
 const BASE_FIXED_EPOCH_MS = Date.UTC(2026, 5, 10, 8, 0, 0)
+const AFTER_LEAK_CHECK_COUNT = 200
+const AFTER_CANCEL_DELAY_MS = 10
+const AFTER_SETTLE_WAIT_MS = 40
+const REMINDER_CANCEL_REASON = 'outbound_moderation_blocked'
+const REMINDER_HANDLER_KEY = 'core:reminder'
+const DEFAULT_TEST_MAX_RETRIES = 3
 
 const DEFAULT_BOT_CAPS: BotCapabilities = Object.freeze({
   streamingEdit: false,
@@ -840,12 +846,12 @@ describe('Persistent CAS SchedulerService (W4A-4B)', () => {
 
     // 2. Cancelling a running job aborts it and prevents completion from resurrecting status
     let releaseHandler!: () => void
-    let wasSignalAborted = false
+    let isSignalAborted = false
     ctx.scheduler.registerHandler('slow:cancelable', async ({ signal }) => {
       await new Promise<void>((resolve) => {
         releaseHandler = resolve
         signal.addEventListener('abort', () => {
-          wasSignalAborted = true
+          isSignalAborted = true
         })
       })
     })
@@ -862,7 +868,7 @@ describe('Persistent CAS SchedulerService (W4A-4B)', () => {
     expect(await ctx.scheduler.cancel(cancelJob.id)).toBe(true)
     releaseHandler()
     const cancelPollReport = await pollPromise
-    expect(wasSignalAborted).toBe(true)
+    expect(isSignalAborted).toBe(true)
     expect(cancelPollReport.succeededCount).toBe(0)
     expect(cancelPollReport.failedCount).toBe(0)
     expect((await ctx.scheduler.getJob(cancelJob.id))?.status).toBe(JobStatus.CANCELLED)
@@ -1297,5 +1303,156 @@ describe('Persistent CAS SchedulerService (W4A-4B)', () => {
     expect(cancelNonReminder.ok).toBe(false)
     expect(cancelNonReminder.errorCode).toBe(SchedulerErrorCode.JOB_NOT_FOUND)
     expect((await ctx.scheduler.getJob(missingCron.id))?.status).toBe(JobStatus.ACTIVE)
+  })
+
+  it('R02: marks policy-cancelled reminders failed without retrying once jobs and advances cron jobs', async () => {
+    let nowMs = BASE_FIXED_EPOCH_MS
+    const { ctx } = await createSchedulerHarness({
+      schedulerOptions: {
+        now: () => nowMs,
+        retryBaseDelayMs: BACKOFF_BASE_MS,
+        retryMaxBackoffMs: BACKOFF_MAX_MS,
+      },
+    })
+    const target: ChannelTarget = {
+      platform: 'onebot',
+      botId: 'bot-1',
+      channelId: 'grp-policy',
+      guildId: 'g-1',
+      isDirect: false,
+    }
+    const sendSpy = vi.spyOn(ctx.runtime, 'send').mockResolvedValue({
+      messageIds: [],
+      cancelled: true,
+      reason: REMINDER_CANCEL_REASON,
+    })
+
+    try {
+      const onceReminder = await ctx.scheduler.schedulePersistent({
+        name: 'blocked-once-reminder',
+        scheduleType: ScheduleType.ONCE,
+        runAt: nowMs + ONE_SECOND_MS,
+        target,
+        handlerKey: REMINDER_HANDLER_KEY,
+        payload: { content: 'secret reminder' },
+        maxRetries: DEFAULT_TEST_MAX_RETRIES,
+      })
+      const cronReminder = await ctx.scheduler.schedulePersistent({
+        name: 'blocked-cron-reminder',
+        scheduleType: ScheduleType.CRON,
+        cronExpr: '*/5 * * * *',
+        timezone: 'UTC',
+        target,
+        handlerKey: REMINDER_HANDLER_KEY,
+        payload: { content: 'recurring blocked reminder' },
+        maxRetries: DEFAULT_TEST_MAX_RETRIES,
+      })
+
+      nowMs = Math.max(nowMs + ONE_SECOND_MS, cronReminder.nextRunAt ?? nowMs)
+      const report = await ctx.scheduler.pollAndExecuteDueJobs()
+
+      expect(sendSpy).toHaveBeenCalledTimes(2)
+      expect(report.failedCount).toBe(2)
+      expect(report.succeededCount).toBe(0)
+
+      const onceState = await ctx.scheduler.getJob(onceReminder.id)
+      expect(onceState?.status).toBe(JobStatus.FAILED)
+      expect(onceState?.retryCount).toBe(0)
+      expect(onceState?.lastError).toContain(REMINDER_CANCEL_REASON)
+
+      const cronState = await ctx.scheduler.getJob(cronReminder.id)
+      expect(cronState?.status).toBe(JobStatus.ACTIVE)
+      expect(cronState?.retryCount).toBe(0)
+      expect(cronState?.nextRunAt).toBeGreaterThan(nowMs)
+      expect(cronState?.lastError).toContain(REMINDER_CANCEL_REASON)
+    } finally {
+      sendSpy.mockRestore()
+    }
+  })
+
+  it('R07: self-releases completed after() abort listeners and still cancels pending or async callbacks on dispose', async () => {
+    const { ctx } = await createSchedulerHarness()
+    const schedulerInternal = ctx.scheduler as unknown as {
+      readonly serviceAbortController: AbortController
+    }
+    const abortSignal = schedulerInternal.serviceAbortController.signal
+    const originalAdd = abortSignal.addEventListener.bind(abortSignal)
+    const originalRemove = abortSignal.removeEventListener.bind(abortSignal)
+    let activeAbortListeners = 0
+
+    const addSpy = vi
+      .spyOn(abortSignal, 'addEventListener')
+      .mockImplementation((type, listener, options) => {
+        if (type === 'abort') activeAbortListeners += 1
+        return originalAdd(type, listener, options)
+      })
+    const removeSpy = vi
+      .spyOn(abortSignal, 'removeEventListener')
+      .mockImplementation((type, listener, options) => {
+        if (type === 'abort') activeAbortListeners -= 1
+        return originalRemove(type, listener, options)
+      })
+
+    try {
+      let completedCount = 0
+      const pendingDisposers: (() => void)[] = []
+      for (let idx = 0; idx < AFTER_LEAK_CHECK_COUNT; idx += 1) {
+        pendingDisposers.push(
+          ctx.scheduler.after(0, async () => {
+            completedCount += 1
+            if (idx === 0) {
+              throw new Error('intentional async after failure')
+            }
+          }),
+        )
+      }
+      await new Promise((resolve) => setTimeout(resolve, AFTER_SETTLE_WAIT_MS))
+      expect(completedCount).toBe(AFTER_LEAK_CHECK_COUNT)
+      expect(activeAbortListeners).toBe(0)
+
+      // Calling returned disposers after self-release is safely idempotent
+      for (const dispose of pendingDisposers) {
+        dispose()
+      }
+      expect(activeAbortListeners).toBe(0)
+
+      // Early manual dispose cancels pending timer and cleans up listener
+      let hasCancelledPendingRun = false
+      const cancelPending = ctx.scheduler.after(AFTER_CANCEL_DELAY_MS, () => {
+        hasCancelledPendingRun = true
+      })
+      expect(activeAbortListeners).toBe(1)
+      cancelPending()
+      expect(activeAbortListeners).toBe(0)
+
+      // Early manual dispose while async callback is in flight aborts its signal
+      let isInFlightAborted = false
+      let markStarted!: () => void
+      const started = new Promise<void>((resolve) => {
+        markStarted = resolve
+      })
+      const cancelInFlight = ctx.scheduler.after(0, async (signal) => {
+        markStarted()
+        await new Promise<void>((resolve) => {
+          signal.addEventListener(
+            'abort',
+            () => {
+              isInFlightAborted = true
+              resolve()
+            },
+            { once: true },
+          )
+        })
+      })
+      await started
+      cancelInFlight()
+      await new Promise((resolve) => setTimeout(resolve, AFTER_SETTLE_WAIT_MS))
+      expect(hasCancelledPendingRun).toBe(false)
+      expect(isInFlightAborted).toBe(true)
+      expect(activeAbortListeners).toBe(0)
+    } finally {
+      addSpy.mockRestore()
+      removeSpy.mockRestore()
+    }
   })
 })

@@ -80,8 +80,12 @@ const RUNTIME_EFFECT_LABEL = 'runtime:lifecycle'
 const PROTOCOL_MESSAGE_EVENT = 'protocol/message' as const
 const PROTOCOL_INTERACTION_EVENT = 'protocol/interaction' as const
 const PROTOCOL_BOT_STATUS_EVENT = 'protocol/bot-status' as const
+const RUNTIME_BEFORE_SEND_EVENT = 'runtime/before-send' as const
 const RUNTIME_AFTER_SEND_EVENT = 'runtime/after-send' as const
 const RUNTIME_SESSION_CREATED_EVENT = 'runtime/session-created' as const
+const PROMPT_WAITER_EFFECT_LABEL = 'runtime:prompt-waiter'
+const DEGRADED_ACTION_INTERACTION_PREFIX = 'degraded-act:'
+const AT_ELEMENT_USER_TYPE = 'user'
 const DEFAULT_CHANNEL_CACHE_MAX_SIZE = 4096
 const DEFAULT_CHANNEL_CACHE_TTL_MS = 300_000
 const DEFAULT_ROUTING_DIAGNOSTICS_CAPACITY = 200
@@ -275,11 +279,20 @@ interface RegisteredMiddleware {
   readonly id: symbol
   readonly order: number
   readonly sequence: number
-  readonly includeSelf: boolean
-  readonly includeUnrouted: boolean
+  readonly shouldIncludeSelf: boolean
+  readonly shouldIncludeUnrouted: boolean
   readonly name: string
   readonly ownerCtx: Context
   readonly fn: MiddlewareFn
+  isDisposed: boolean
+}
+
+interface SelfMessageGateResult {
+  readonly shouldDrop: boolean
+  readonly isSelfObserveOnly: boolean
+  readonly isUnrouted: boolean
+  readonly echoHop: number
+  readonly channel: ChannelRecord | null
 }
 
 interface PendingPromptWaiter {
@@ -312,16 +325,16 @@ class BoundedChannelCache {
     this.#ttlMs = resolvePositiveInt(ttlMs, DEFAULT_CHANNEL_CACHE_TTL_MS)
   }
 
-  get(key: string, now: number): { readonly hit: boolean; readonly value: ChannelRecord | null } {
+  get(key: string, now: number): { readonly isHit: boolean; readonly value: ChannelRecord | null } {
     const entry = this.#entries.get(key)
-    if (entry === undefined) return { hit: false, value: null }
+    if (entry === undefined) return { isHit: false, value: null }
     if (entry.expiresAt <= now) {
       this.#entries.delete(key)
-      return { hit: false, value: null }
+      return { isHit: false, value: null }
     }
     this.#entries.delete(key)
     this.#entries.set(key, entry)
-    return { hit: true, value: entry.record }
+    return { isHit: true, value: entry.record }
   }
 
   set(key: string, record: ChannelRecord | null, now: number): void {
@@ -374,8 +387,8 @@ class BoundedRoutingDiagnosticRing {
     const startSlot = (this.#head - takeCount + this.#capacity) % this.#capacity
     const result: RoutingDiagnosticEntry[] = []
     for (let offset = 0; offset < takeCount; offset += 1) {
-      const item = this.#slots[(startSlot + offset) % this.#capacity]
-      if (item !== undefined) result.push(item)
+      const entry = this.#slots[(startSlot + offset) % this.#capacity]
+      if (entry !== undefined) result.push(entry)
     }
     return Object.freeze(result)
   }
@@ -452,7 +465,7 @@ function deriveChannelType(event: InboundMessageEvent): DbChannelType {
 function isSelfMentionElement(element: Element, botId: string): boolean {
   if (element.type !== ElementType.AT) return false
   const attrs = element.attrs as { readonly id?: string; readonly type?: string }
-  return attrs.id === botId && (attrs.type === undefined || attrs.type === 'user')
+  return attrs.id === botId && (attrs.type === undefined || attrs.type === AT_ELEMENT_USER_TYPE)
 }
 
 function computeStrippedText(
@@ -664,16 +677,18 @@ export class RuntimeServiceImpl extends Service implements RuntimeService {
       id: Symbol(options.name ?? 'middleware'),
       order,
       sequence: this.nextMiddlewareSeq++,
-      includeSelf: options.includeSelf === true,
-      includeUnrouted: options.includeUnrouted === true,
+      shouldIncludeSelf: options.includeSelf === true,
+      shouldIncludeUnrouted: options.includeUnrouted === true,
       name: options.name ?? (fn.name || 'anonymous-middleware'),
       ownerCtx: callerCtx,
       fn,
+      isDisposed: false,
     }
 
     const disposeEffect = callerCtx.effect(() => {
       this.insertMiddleware(entry, options.prepend === true)
       return () => {
+        entry.isDisposed = true
         this.removeMiddleware(entry.id)
       }
     }, `runtime.middleware(${entry.name})`)
@@ -717,11 +732,7 @@ export class RuntimeServiceImpl extends Service implements RuntimeService {
       normalized,
       this.getRuntimeConfig().outbound,
       this.redactor,
-      (pattern, reason) => {
-        this.serviceCtx
-          .logger(RUNTIME_LOGGER_SCOPE)
-          .warn({ pattern, reason }, 'skipping unsafe runtime.outbound blockedPattern regex')
-      },
+      (pattern, reason) => this.logUnsafeBlockedPattern(pattern, reason),
     )
     if (outcome.isBlocked) {
       this.serviceCtx.logger(RUNTIME_LOGGER_SCOPE).warn(
@@ -750,11 +761,7 @@ export class RuntimeServiceImpl extends Service implements RuntimeService {
       text,
       this.getRuntimeConfig().outbound,
       this.redactor,
-      (pattern, reason) => {
-        this.serviceCtx
-          .logger(RUNTIME_LOGGER_SCOPE)
-          .warn({ pattern, reason }, 'skipping unsafe runtime.outbound blockedPattern regex')
-      },
+      (pattern, reason) => this.logUnsafeBlockedPattern(pattern, reason),
     )
     if (outcome.isBlocked) {
       this.serviceCtx
@@ -812,7 +819,7 @@ export class RuntimeServiceImpl extends Service implements RuntimeService {
   async getChannel(platform: string, channelId: string): Promise<ChannelRecord | null> {
     const key = buildChannelKey(platform, channelId)
     const cached = this.channelCache.get(key, this.now())
-    if (cached.hit) return cached.value
+    if (cached.isHit) return cached.value
 
     const row = await this.getDeps()
       .db.kysely.selectFrom('channels')
@@ -970,17 +977,13 @@ export class RuntimeServiceImpl extends Service implements RuntimeService {
       },
     )
     const unsubBeforeSend = this.serviceCtx.on(
-      'runtime/before-send',
+      RUNTIME_BEFORE_SEND_EVENT,
       async (sendCtx: OutboundSendContext, next: () => Promise<SendOutcome>) => {
         const outcome = applyOutboundModeration(
           sendCtx.elements,
           this.getRuntimeConfig().outbound,
           this.redactor,
-          (pattern, reason) => {
-            this.serviceCtx
-              .logger(RUNTIME_LOGGER_SCOPE)
-              .warn({ pattern, reason }, 'skipping unsafe runtime.outbound blockedPattern regex')
-          },
+          (pattern, reason) => this.logUnsafeBlockedPattern(pattern, reason),
         )
         if (outcome.isBlocked) {
           this.serviceCtx.logger(RUNTIME_LOGGER_SCOPE).warn(
@@ -1049,9 +1052,15 @@ export class RuntimeServiceImpl extends Service implements RuntimeService {
     this.middlewares.splice(insertIndex, 0, entry)
   }
 
+  private logUnsafeBlockedPattern(pattern: string, reason: string): void {
+    this.serviceCtx
+      .logger(RUNTIME_LOGGER_SCOPE)
+      .warn({ pattern, reason }, 'skipping unsafe runtime.outbound blockedPattern regex')
+  }
+
   private removeMiddleware(id: symbol): void {
-    const idx = this.middlewares.findIndex((item) => item.id === id)
-    if (idx !== -1) this.middlewares.splice(idx, 1)
+    const index = this.middlewares.findIndex((entry) => entry.id === id)
+    if (index !== -1) this.middlewares.splice(index, 1)
   }
 
   private isBlockedByAdapterScope(event: InboundMessageEvent, traceId: string): boolean {
@@ -1077,13 +1086,7 @@ export class RuntimeServiceImpl extends Service implements RuntimeService {
   private async evaluateSelfMessageGate(
     event: InboundMessageEvent,
     traceId: string,
-  ): Promise<{
-    readonly shouldDrop: boolean
-    readonly isSelfObserveOnly: boolean
-    readonly isUnrouted: boolean
-    readonly echoHop: number
-    readonly channel: ChannelRecord | null
-  }> {
+  ): Promise<SelfMessageGateResult> {
     if (!event.author.isSelf) {
       const channel = await this.syncInboundChannel(event)
       const decision = await this.evaluateChannelRouting(event, traceId)
@@ -1145,13 +1148,7 @@ export class RuntimeServiceImpl extends Service implements RuntimeService {
   private async evaluateSelfAuthoredEvent(
     event: InboundMessageEvent,
     traceId: string,
-  ): Promise<{
-    readonly shouldDrop: boolean
-    readonly isSelfObserveOnly: boolean
-    readonly isUnrouted: boolean
-    readonly echoHop: number
-    readonly channel: ChannelRecord | null
-  }> {
+  ): Promise<SelfMessageGateResult> {
     const runtimeCfg = this.getRuntimeConfig()
     const maxSelfEchoHops = resolveNonNegativeInt(
       this.options.maxSelfEchoHops ?? runtimeCfg.maxSelfEchoHops,
@@ -1195,13 +1192,7 @@ export class RuntimeServiceImpl extends Service implements RuntimeService {
     configuredPolicy: SelfMessagePolicy,
     maxSelfEchoHops: number,
     echoWindowMs: number,
-  ): Promise<{
-    readonly shouldDrop: boolean
-    readonly isSelfObserveOnly: boolean
-    readonly isUnrouted: boolean
-    readonly echoHop: number
-    readonly channel: ChannelRecord | null
-  }> {
+  ): Promise<SelfMessageGateResult> {
     const channel = await this.syncInboundChannel(event)
     const effectivePolicy = this.resolveEffectiveSelfPolicy(channel, configuredPolicy)
     if (effectivePolicy === SelfMessagePolicy.IGNORE) {
@@ -1328,12 +1319,7 @@ export class RuntimeServiceImpl extends Service implements RuntimeService {
   private async assembleInboundSession(
     event: InboundMessageEvent,
     traceId: string,
-    gate: {
-      readonly isSelfObserveOnly: boolean
-      readonly isUnrouted: boolean
-      readonly echoHop: number
-      readonly channel: ChannelRecord | null
-    },
+    gate: Omit<SelfMessageGateResult, 'shouldDrop'>,
     signal: AbortSignal,
   ): Promise<InboundSessionImpl> {
     const deps = this.getDeps()
@@ -1494,7 +1480,7 @@ export class RuntimeServiceImpl extends Service implements RuntimeService {
       platform: session.platform,
       botId: session.botId,
       timestamp: this.now(),
-      interactionId: `degraded-act:${session.messageId}:${resolved.action.index}`,
+      interactionId: `${DEGRADED_ACTION_INTERACTION_PREFIX}${session.messageId}:${resolved.action.index}`,
       target: session.target,
       author: session.rawEvent.author,
       actionId: resolved.action.id,
@@ -1510,8 +1496,13 @@ export class RuntimeServiceImpl extends Service implements RuntimeService {
     isSelfObserveOnly: boolean,
     isUnrouted: boolean,
   ): boolean {
-    if (isSelfObserveOnly && !mw.includeSelf) return false
-    if (isUnrouted && !mw.includeUnrouted) return false
+    if (
+      mw.isDisposed ||
+      (isSelfObserveOnly && !mw.shouldIncludeSelf) ||
+      (isUnrouted && !mw.shouldIncludeUnrouted)
+    ) {
+      return false
+    }
     return matchesContextFailClosed(mw.ownerCtx, session)
   }
 
@@ -1539,10 +1530,9 @@ export class RuntimeServiceImpl extends Service implements RuntimeService {
 
     stackNames.push(mw.name)
     try {
-      const raw = await this.depthAls.run(depth, () =>
+      const result = await this.depthAls.run(depth, () =>
         this.activeMiddlewareOwnerAls.run(mw.ownerCtx, () => mw.fn(session, invokeNext)),
       )
-      const result: MiddlewareResult = raw === undefined ? undefined : raw
       if (result === undefined && !isNextCalled) {
         this.serviceCtx
           .logger(RUNTIME_LOGGER_SCOPE)
@@ -1699,7 +1689,7 @@ export class RuntimeServiceImpl extends Service implements RuntimeService {
           isOwnerDisposing = true
           onCancel()
         }
-      }, 'runtime:prompt-waiter')
+      }, PROMPT_WAITER_EFFECT_LABEL)
       return () => {
         if (!isOwnerDisposing) dispose()
       }

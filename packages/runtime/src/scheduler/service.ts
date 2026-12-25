@@ -57,6 +57,9 @@ const I18N_SERVICE_KEY = 'i18n' as const
 const INTERNAL_SERVICE_EVENT = 'internal/service' as const
 const SCHEDULER_LOGGER_SCOPE = 'scheduler'
 const SCHEDULER_EFFECT_LABEL = 'scheduler:lifecycle'
+const AFTER_EFFECT_LABEL = 'scheduler.after'
+const SHUTDOWN_GRACE_EXPIRED_LABEL = 'shutdown_grace_expired'
+const UNKNOWN_PLUGIN_ID = 'unknown'
 const DEFAULT_TIMEZONE = 'Asia/Shanghai'
 const DEFAULT_TICK_INTERVAL_MS = 1_000
 const MIN_TICK_INTERVAL_MS = 50
@@ -83,6 +86,8 @@ const HTTP_STATUS_CONFLICT = 409
 const HTTP_STATUS_TOO_MANY_REQUESTS = 429
 const HTTP_STATUS_SERVICE_UNAVAILABLE = 503
 const HTTP_STATUS_GATEWAY_TIMEOUT = 504
+const REMINDER_SEND_CANCELLED_CODE = 'RUNTIME_SCHEDULER_REMINDER_CANCELLED' as const
+const UNKNOWN_CANCEL_REASON = 'unknown'
 const WHITESPACE_SPLIT_PATTERN = /\s+/
 
 /** Built-in persistent handler key registered by `ctx.scheduler` for channel reminders. */
@@ -354,11 +359,9 @@ interface EffectiveSchedulerSettings {
   readonly shutdownGraceMs: number
 }
 
-interface ResolvedReminderSchedule {
-  readonly scheduleType: ScheduleType
-  readonly cronExpr?: string
-  readonly runAt?: number
-}
+type ResolvedReminderSchedule =
+  | { readonly scheduleType: typeof ScheduleType.CRON; readonly cronExpr: string }
+  | { readonly scheduleType: typeof ScheduleType.ONCE; readonly runAt: number }
 
 type ClaimedJobOutcome =
   | 'succeeded'
@@ -376,11 +379,17 @@ const EMPTY_POLL_REPORT: PollDueJobsReport = Object.freeze({
   skippedCasCount: 0,
 })
 
+function isInactiveEffectError(error: unknown): boolean {
+  return error instanceof ElysiaError && error.code === KernelErrorCode.INACTIVE_EFFECT
+}
+
 function derivePluginIdFromContext(ctx: Context): string {
   const scopedPluginId = getScopedPluginId(ctx)
   if (scopedPluginId !== undefined && scopedPluginId.length > 0) return scopedPluginId
   const fiberName = ctx.fiber?.name
-  return typeof fiberName === 'string' && fiberName.trim().length > 0 ? fiberName : 'unknown'
+  return typeof fiberName === 'string' && fiberName.trim().length > 0
+    ? fiberName
+    : UNKNOWN_PLUGIN_ID
 }
 
 function resolveReminderCreatorKey(principal: {
@@ -682,22 +691,28 @@ export class SchedulerServiceImpl extends Service implements SchedulerService {
     const callerCtx = this.ctx
     const clampedDelay = Math.min(Math.trunc(delayMs), MAX_NODE_TIMEOUT_MS)
 
-    const disposeEffect = callerCtx.effect(
-      () => this.scheduleAfterEffect(fn, clampedDelay),
-      'scheduler.after',
+    const disposeRef: { current: Disposable | null } = { current: null }
+    let isDisposed = false
+    const releaseEffect = (): void => {
+      if (isDisposed) return
+      isDisposed = true
+      disposeRef.current?.()
+    }
+
+    disposeRef.current = callerCtx.effect(
+      () => this.scheduleAfterEffect(fn, clampedDelay, releaseEffect),
+      AFTER_EFFECT_LABEL,
     )
 
-    return () => {
-      disposeEffect()
-    }
+    return releaseEffect
   }
 
   private runAfterCallbackSafely(
     fn: (signal: AbortSignal) => Awaitable<void>,
     signal: AbortSignal,
-  ): void {
-    if (signal.aborted) return
-    void Promise.resolve()
+  ): Promise<void> {
+    if (signal.aborted) return Promise.resolve()
+    return Promise.resolve()
       .then(() => fn(signal))
       .catch((error: unknown) => {
         this.serviceCtx
@@ -709,28 +724,40 @@ export class SchedulerServiceImpl extends Service implements SchedulerService {
   private scheduleAfterEffect(
     fn: (signal: AbortSignal) => Awaitable<void>,
     clampedDelay: number,
+    releaseEffect: () => void,
   ): () => void {
     const controller = new AbortController()
     const combinedSignal = AbortSignal.any([controller.signal, this.serviceAbortController.signal])
     let timer: ReturnType<typeof setTimeout> | null = null
+    let isCleanedUp = false
     const onServiceAbort = (): void => {
       if (timer !== null) clearTimeout(timer)
     }
-    this.serviceAbortController.signal.addEventListener('abort', onServiceAbort, { once: true })
+
+    const cleanup = (): void => {
+      if (isCleanedUp) return
+      isCleanedUp = true
+      this.serviceAbortController.signal.removeEventListener('abort', onServiceAbort)
+      if (timer !== null) {
+        clearTimeout(timer)
+        timer = null
+      }
+      controller.abort()
+    }
 
     if (!combinedSignal.aborted) {
+      this.serviceAbortController.signal.addEventListener('abort', onServiceAbort, { once: true })
       timer = setTimeout(() => {
         timer = null
-        this.runAfterCallbackSafely(fn, combinedSignal)
+        // Release both the Fiber effect closure and service abort listener once execution settles.
+        void this.runAfterCallbackSafely(fn, combinedSignal).finally(() => {
+          if (!isCleanedUp) releaseEffect()
+        })
       }, clampedDelay)
       timer.unref?.()
     }
 
-    return () => {
-      this.serviceAbortController.signal.removeEventListener('abort', onServiceAbort)
-      if (timer !== null) clearTimeout(timer)
-      controller.abort()
-    }
+    return cleanup
   }
 
   /** @inheritdoc */
@@ -1011,17 +1038,20 @@ export class SchedulerServiceImpl extends Service implements SchedulerService {
     error: unknown,
   ): Promise<boolean> {
     const errorMessage = error instanceof Error ? error.message : String(error)
-    const backoffDelayMs = computeRetryBackoffMs(job.retryCount, {
-      baseDelayMs: this.options.retryBaseDelayMs,
-      maxBackoffMs: this.options.retryMaxBackoffMs,
-      jitterRatio: this.options.retryJitterRatio,
-      random: this.options.random,
-    })
+    const isNonRetryable = error instanceof ElysiaError && !error.retryable
+    const backoffDelayMs = isNonRetryable
+      ? 0
+      : computeRetryBackoffMs(job.retryCount, {
+          baseDelayMs: this.options.retryBaseDelayMs,
+          maxBackoffMs: this.options.retryMaxBackoffMs,
+          jitterRatio: this.options.retryJitterRatio,
+          random: this.options.random,
+        })
     const failureOutcome = await this.getStore().recordJobFailure({
       job,
       errorMessage,
       failedAtMs: this.now(),
-      maxRetries: envelope.maxRetries,
+      maxRetries: isNonRetryable ? 0 : envelope.maxRetries,
       backoffDelayMs,
     })
     if (!failureOutcome.isUpdated) return false
@@ -1045,9 +1075,12 @@ export class SchedulerServiceImpl extends Service implements SchedulerService {
         jobId: job.id,
         handlerKey: envelope.handlerKey,
         disposition: failureOutcome.disposition,
+        isNonRetryable,
         err: error,
       },
-      'scheduled job exhausted retries',
+      isNonRetryable
+        ? 'scheduled job failed with non-retryable error'
+        : 'scheduled job exhausted retries',
     )
     return true
   }
@@ -1121,7 +1154,18 @@ export class SchedulerServiceImpl extends Service implements SchedulerService {
 
     const envelope = parsePersistedJobEnvelope(job.payload)
     const elements = buildReminderElements(envelope)
-    await runtime.send(job.target, elements, { signal })
+    const sendOutcome = await runtime.send(job.target, elements, { signal })
+    if (sendOutcome.cancelled) {
+      const cancelReason = sendOutcome.reason ?? UNKNOWN_CANCEL_REASON
+      throw new ElysiaError({
+        code: REMINDER_SEND_CANCELLED_CODE,
+        domain: ErrorDomain.RUNTIME,
+        message: `Reminder job "${job.id}" delivery was cancelled: ${cancelReason}`,
+        httpStatus: HTTP_STATUS_FORBIDDEN,
+        retryable: false,
+        details: { jobId: job.id, reason: cancelReason },
+      })
+    }
   }
 
   private tryAttachI18n(): void {
@@ -1140,7 +1184,7 @@ export class SchedulerServiceImpl extends Service implements SchedulerService {
         disposeZh()
       }
     } catch (error: unknown) {
-      if (error instanceof ElysiaError && error.code === KernelErrorCode.INACTIVE_EFFECT) return
+      if (isInactiveEffectError(error)) return
       throw error
     }
   }
@@ -1162,7 +1206,7 @@ export class SchedulerServiceImpl extends Service implements SchedulerService {
         defaultTier: DefaultTier.ADMIN,
       })
     } catch (error: unknown) {
-      if (error instanceof ElysiaError && error.code === KernelErrorCode.INACTIVE_EFFECT) return
+      if (isInactiveEffectError(error)) return
       throw error
     }
   }
@@ -1183,7 +1227,7 @@ export class SchedulerServiceImpl extends Service implements SchedulerService {
       }
     } catch (error: unknown) {
       for (const dispose of disposers.reverse()) dispose()
-      if (error instanceof ElysiaError && error.code === KernelErrorCode.INACTIVE_EFFECT) return
+      if (isInactiveEffectError(error)) return
       throw error
     }
   }
@@ -1286,37 +1330,33 @@ export class SchedulerServiceImpl extends Service implements SchedulerService {
     const callerKey = resolveReminderCreatorKey(invocation.principal)
     const isAdmin = await this.hasReminderManagePermission(invocation)
     const activeReminders = await this.getStore().listNonTerminalJobsByHandler(REMINDER_HANDLER_KEY)
-    const visible = activeReminders.filter((job) => {
-      const envelope = parsePersistedJobEnvelope(job.payload)
-      if (envelope.createdByUserId === callerKey) return true
-      if (!isAdmin) return false
-      if (invocation.args.all) return true
-      return (
-        job.target !== null &&
-        job.target.platform === invocation.target.platform &&
-        job.target.channelId === invocation.target.channelId
-      )
-    })
+    const visible = activeReminders
+      .map((job) => ({ job, envelope: parsePersistedJobEnvelope(job.payload) }))
+      .filter(({ job, envelope }) => {
+        if (envelope.createdByUserId === callerKey) return true
+        if (!isAdmin) return false
+        if (invocation.args.all) return true
+        return (
+          job.target !== null &&
+          job.target.platform === invocation.target.platform &&
+          job.target.channelId === invocation.target.channelId
+        )
+      })
 
     if (invocation.source === InvocationSource.TOOL) {
       return {
-        reminders: visible.map((job) => {
-          const envelope = parsePersistedJobEnvelope(job.payload)
-          return {
-            jobId: job.id,
-            status: job.status,
-            scheduleType: job.scheduleType,
-            nextRunAt: job.nextRunAt,
-            content: typeof envelope.data.content === 'string' ? envelope.data.content : job.name,
-            createdByUserId: envelope.createdByUserId,
-          }
-        }),
+        reminders: visible.map(({ job, envelope }) => ({
+          jobId: job.id,
+          status: job.status,
+          scheduleType: job.scheduleType,
+          nextRunAt: job.nextRunAt,
+          content: typeof envelope.data.content === 'string' ? envelope.data.content : job.name,
+          createdByUserId: envelope.createdByUserId,
+        })),
       }
     }
     if (visible.length === 0) return invocation.t('runtime.scheduler.reminderListEmpty')
-    const lines = visible.map((job) =>
-      formatReminderSummaryLine(job, parsePersistedJobEnvelope(job.payload)),
-    )
+    const lines = visible.map(({ job, envelope }) => formatReminderSummaryLine(job, envelope))
     return `${invocation.t('runtime.scheduler.reminderListHeader')}\n${lines.join('\n')}`
   }
 
@@ -1436,8 +1476,8 @@ export class SchedulerServiceImpl extends Service implements SchedulerService {
       {
         name,
         scheduleType: resolved.scheduleType,
-        cronExpr: resolved.cronExpr,
-        runAt: resolved.runAt,
+        cronExpr: resolved.scheduleType === ScheduleType.CRON ? resolved.cronExpr : undefined,
+        runAt: resolved.scheduleType === ScheduleType.ONCE ? resolved.runAt : undefined,
         timezone,
         target: invocation.target,
         handlerKey: REMINDER_HANDLER_KEY,
@@ -1490,7 +1530,7 @@ export class SchedulerServiceImpl extends Service implements SchedulerService {
     minIntervalMs: number,
   ): void {
     if (resolved.scheduleType === ScheduleType.ONCE) {
-      if (resolved.runAt === undefined || resolved.runAt <= nowMs) {
+      if (resolved.runAt <= nowMs) {
         throw createReminderUserError(
           SchedulerErrorCode.INVALID_SCHEDULE,
           'One-shot reminder time must be in the future',
@@ -1500,7 +1540,7 @@ export class SchedulerServiceImpl extends Service implements SchedulerService {
       }
       return
     }
-    const cronExpr = resolved.cronExpr ?? ''
+    const { cronExpr } = resolved
     let minGapMs: number
     try {
       minGapMs = computeMinimumCronIntervalMs(cronExpr, nowMs, timezone)
@@ -1569,7 +1609,7 @@ export class SchedulerServiceImpl extends Service implements SchedulerService {
     for (const remainingJobId of this.inFlightJobs.keys()) {
       if (this.releasedOnShutdownJobIds.has(remainingJobId)) continue
       this.releasedOnShutdownJobIds.add(remainingJobId)
-      await this.releaseShutdownLeaseSafely(remainingJobId, 'shutdown_grace_expired')
+      await this.releaseShutdownLeaseSafely(remainingJobId, SHUTDOWN_GRACE_EXPIRED_LABEL)
     }
     this.shutdownGraceExpiredController.abort()
   }

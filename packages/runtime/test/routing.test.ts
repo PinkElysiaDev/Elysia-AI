@@ -25,7 +25,7 @@ import {
   ProtocolService,
   type SendOptions,
 } from '@elysia-ai/protocol'
-import { afterEach, describe, expect, it } from 'vitest'
+import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   ChannelRoutingMode,
   FilterServiceImpl,
@@ -48,6 +48,12 @@ const DEFAULT_MAX_STEPS = 24
 const DEFAULT_MAX_TURNS = 8
 const DEFAULT_TEMPERATURE = 0.7
 const DEFAULT_APPROVAL_TIMEOUT_MS = 300_000
+const INITIAL_TEST_EPOCH_MS = 1_000_000
+const WITHIN_GRACE_ADVANCE_MS = 10_000
+const AFTER_GRACE_ADVANCE_MS = 21_000
+const ONE_SECOND_MS = 1_000
+const DIAGNOSTICS_TEST_CAPACITY = 3
+const CONCURRENT_SAME_BOT_RACES = 2
 
 const DEFAULT_BOT_CAPS: BotCapabilities = Object.freeze({
   streamingEdit: false,
@@ -255,7 +261,7 @@ async function createRoutingHarness(
     readonly logLevel?: LogLevel
   },
 ) {
-  let currentNow = 1_000_000
+  let currentNow = INITIAL_TEST_EPOCH_MS
   const handle = createKernel({
     rootDir: '/virtual/routing-test',
     logLevel: extraRuntimeOptions?.logLevel ?? LogLevel.ERROR,
@@ -317,8 +323,8 @@ describe('Multi-bot channel routing engine (ctx.runtime.routing)', () => {
       ctx.runtime.routing.evaluate(makeGroupEvent({ botId: 'bot-b', channelId: 'ch-race' })),
     ])
 
-    const winners = [decisionA, decisionB].filter((item) => item.shouldRespond)
-    const losers = [decisionA, decisionB].filter((item) => !item.shouldRespond)
+    const winners = [decisionA, decisionB].filter((decision) => decision.shouldRespond)
+    const losers = [decisionA, decisionB].filter((decision) => !decision.shouldRespond)
     expect(winners).toHaveLength(1)
     expect(losers).toHaveLength(1)
     expect(winners[0]?.reasonCode).toBe('EXCLUSIVE_CLAIMED')
@@ -369,7 +375,7 @@ describe('Multi-bot channel routing engine (ctx.runtime.routing)', () => {
     botA.setStatus(LoginStatus.OFFLINE, 'network drop')
 
     // Within grace window (t + 10s < 30s): bot-b must NOT steal ownership
-    advanceNow(10_000)
+    advanceNow(WITHIN_GRACE_ADVANCE_MS)
     const duringGrace = await ctx.runtime.routing.evaluate(
       makeGroupEvent({ botId: 'bot-b', channelId: 'ch-failover' }),
     )
@@ -377,7 +383,7 @@ describe('Multi-bot channel routing engine (ctx.runtime.routing)', () => {
     expect(duringGrace.reasonCode).toBe('ROUTING_SKIPPED_NOT_PRIMARY')
 
     // After grace window expires (t + 31s >= 30s): bot-b atomically takes over
-    advanceNow(21_000)
+    advanceNow(AFTER_GRACE_ADVANCE_MS)
     const afterGrace = await ctx.runtime.routing.evaluate(
       makeGroupEvent({ botId: 'bot-b', channelId: 'ch-failover' }),
     )
@@ -493,25 +499,25 @@ describe('Multi-bot channel routing engine (ctx.runtime.routing)', () => {
     ]
 
     // 1. primary-if-set routes ch-1 to primary bot-a and ch-2 to explicit bot-b
-    const resPrimary = await ctx.runtime.routing.broadcast(targets, 'announcement', {
+    const primaryResult = await ctx.runtime.routing.broadcast(targets, 'announcement', {
       botSelection: 'primary-if-set',
       concurrency: 2,
     })
-    expect(resPrimary).toEqual({ sent: 2, failed: 0 })
+    expect(primaryResult).toEqual({ sent: 2, failed: 0 })
     expect(botA.sent).toEqual([{ channelId: 'ch-1', text: 'announcement' }])
     expect(botB.sent).toEqual([{ channelId: 'ch-2', text: 'announcement' }])
 
     // 2. explicit ignores inbound primary-bot and delivers via target.botId directly
     botA.sent.length = 0
     botB.sent.length = 0
-    const resExplicit = await ctx.runtime.routing.broadcast(
+    const explicitResult = await ctx.runtime.routing.broadcast(
       [targets[0] as ChannelTarget],
       'direct-b',
       {
         botSelection: 'explicit',
       },
     )
-    expect(resExplicit).toEqual({ sent: 1, failed: 0 })
+    expect(explicitResult).toEqual({ sent: 1, failed: 0 })
     expect(botB.sent).toEqual([{ channelId: 'ch-1', text: 'direct-b' }])
     expect(botA.sent).toHaveLength(0)
 
@@ -519,12 +525,12 @@ describe('Multi-bot channel routing engine (ctx.runtime.routing)', () => {
     botA.sent.length = 0
     botB.sent.length = 0
     botB.setStatus(LoginStatus.OFFLINE)
-    const resFallback = await ctx.runtime.routing.broadcast(
+    const fallbackResult = await ctx.runtime.routing.broadcast(
       [{ platform: 'onebot', botId: 'bot-b', channelId: 'ch-3', guildId: 'g-1', isDirect: false }],
       'failover-broadcast',
       { botSelection: 'any-online' },
     )
-    expect(resFallback).toEqual({ sent: 1, failed: 0 })
+    expect(fallbackResult).toEqual({ sent: 1, failed: 0 })
     expect(botA.sent).toEqual([{ channelId: 'ch-3', text: 'failover-broadcast' }])
   })
 
@@ -536,22 +542,22 @@ describe('Multi-bot channel routing engine (ctx.runtime.routing)', () => {
         allowMentionOverride: true,
         failoverGraceMs: DEFAULT_FAILOVER_GRACE_MS,
       },
-      { routingDiagnosticsCapacity: 3, logLevel: LogLevel.DEBUG },
+      { routingDiagnosticsCapacity: DIAGNOSTICS_TEST_CAPACITY, logLevel: LogLevel.DEBUG },
     )
 
     // 1. Unclaimed silent skip
     await ctx.runtime.dispatchInbound(makeGroupEvent({ botId: 'bot-a', channelId: 'ch-silent' }))
-    advanceNow(1_000)
+    advanceNow(ONE_SECOND_MS)
 
     // 2. Primary-bot non-primary skip
     await ctx.runtime.routing.claim('onebot', 'ch-primary', 'bot-a')
     await ctx.runtime.dispatchInbound(makeGroupEvent({ botId: 'bot-b', channelId: 'ch-primary' }))
-    advanceNow(1_000)
+    advanceNow(ONE_SECOND_MS)
 
     // 3. Mention-only unmentioned skip
     await ctx.runtime.routing.setMode('onebot', 'ch-mention', ChannelRoutingMode.MENTION_ONLY)
     await ctx.runtime.dispatchInbound(makeGroupEvent({ botId: 'bot-a', channelId: 'ch-mention' }))
-    advanceNow(1_000)
+    advanceNow(ONE_SECOND_MS)
 
     // 4. Disabled channel skip (evicts #1 due to capacity=3)
     await ctx.runtime.routing.setMode('onebot', 'ch-disabled', ChannelRoutingMode.DISABLED)
@@ -561,8 +567,8 @@ describe('Multi-bot channel routing engine (ctx.runtime.routing)', () => {
     await ctx.runtime.dispatchInbound(makeGroupEvent({ botId: 'bot-a', channelId: 'ch-primary' }))
 
     const retained = ctx.runtime.getRecentRoutingDiagnostics()
-    expect(retained).toHaveLength(3)
-    expect(retained.map((item) => item.reasonCode)).toEqual([
+    expect(retained).toHaveLength(DIAGNOSTICS_TEST_CAPACITY)
+    expect(retained.map((entry) => entry.reasonCode)).toEqual([
       'ROUTING_SKIPPED_NOT_PRIMARY',
       'ROUTING_SKIPPED_NOT_MENTIONED',
       'ROUTING_CHANNEL_DISABLED',
@@ -581,7 +587,7 @@ describe('Multi-bot channel routing engine (ctx.runtime.routing)', () => {
 
     // Limit slices the newest N entries chronologically
     const lastTwo = ctx.runtime.getRecentRoutingDiagnostics(2)
-    expect(lastTwo.map((item) => item.reasonCode)).toEqual([
+    expect(lastTwo.map((entry) => entry.reasonCode)).toEqual([
       'ROUTING_SKIPPED_NOT_MENTIONED',
       'ROUTING_CHANNEL_DISABLED',
     ])
@@ -601,5 +607,64 @@ describe('Multi-bot channel routing engine (ctx.runtime.routing)', () => {
       effectiveMode: ChannelRoutingMode.PRIMARY_BOT,
       primaryBotId: 'bot-a',
     })
+  })
+
+  it('R03: allows both concurrent exclusive-auto CAS requests on the same bot while allowing only the winner across different bots', async () => {
+    const { ctx } = await createRoutingHarness()
+
+    // (a) Same botId racing into #attemptAtomicCasClaim simultaneously -> both respond
+    const originalTransaction = ctx.db.transaction.bind(ctx.db)
+    let enteredSameBotTx = 0
+    let releaseSameBotBarrier!: () => void
+    const sameBotBarrier = new Promise<void>((resolve) => {
+      releaseSameBotBarrier = resolve
+    })
+    const txSpy = vi.spyOn(ctx.db, 'transaction').mockImplementation(async (callback) => {
+      enteredSameBotTx += 1
+      if (enteredSameBotTx === CONCURRENT_SAME_BOT_RACES) {
+        releaseSameBotBarrier()
+      } else if (enteredSameBotTx === 1) {
+        await sameBotBarrier
+      }
+      return originalTransaction(callback)
+    })
+
+    try {
+      const [firstSameBot, secondSameBot] = await Promise.all([
+        ctx.runtime.routing.evaluate(
+          makeGroupEvent({ botId: 'bot-a', channelId: 'ch-same-bot-race' }),
+        ),
+        ctx.runtime.routing.evaluate(
+          makeGroupEvent({ botId: 'bot-a', channelId: 'ch-same-bot-race' }),
+        ),
+      ])
+      expect(enteredSameBotTx).toBe(CONCURRENT_SAME_BOT_RACES)
+      expect(firstSameBot.shouldRespond).toBe(true)
+      expect(secondSameBot.shouldRespond).toBe(true)
+      expect(firstSameBot.primaryBotId).toBe('bot-a')
+      expect(secondSameBot.primaryBotId).toBe('bot-a')
+      expect([firstSameBot.reasonCode, secondSameBot.reasonCode].sort()).toEqual([
+        'EXCLUSIVE_CLAIMED',
+        'PRIMARY_BOT_ALLOW',
+      ])
+    } finally {
+      txSpy.mockRestore()
+    }
+
+    // (b) Different botIds racing on a fresh channel -> only winner responds
+    const [crossA, crossB] = await Promise.all([
+      ctx.runtime.routing.evaluate(
+        makeGroupEvent({ botId: 'bot-a', channelId: 'ch-cross-bot-race' }),
+      ),
+      ctx.runtime.routing.evaluate(
+        makeGroupEvent({ botId: 'bot-b', channelId: 'ch-cross-bot-race' }),
+      ),
+    ])
+    const crossWinners = [crossA, crossB].filter((decision) => decision.shouldRespond)
+    const crossLosers = [crossA, crossB].filter((decision) => !decision.shouldRespond)
+    expect(crossWinners).toHaveLength(1)
+    expect(crossLosers).toHaveLength(1)
+    expect(crossWinners[0]?.reasonCode).toBe('EXCLUSIVE_CLAIMED')
+    expect(crossLosers[0]?.reasonCode).toBe('ROUTING_SKIPPED_NOT_PRIMARY')
   })
 })

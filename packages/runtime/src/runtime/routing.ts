@@ -13,10 +13,12 @@ import {
 } from '@elysia-ai/protocol'
 
 const HTTP_STATUS_CONFLICT = 409
+const MIN_BROADCAST_CONCURRENCY = 1
 const DEFAULT_BROADCAST_CONCURRENCY = 4
 const MAX_BROADCAST_CONCURRENCY = 64
 const DEFAULT_FAILOVER_GRACE_MS = 30_000
 const BOT_KEY_DELIMITER = ':'
+const AT_ELEMENT_USER_TYPE = 'user'
 
 /** Canonical error code emitted when a channel routing mutation or primary-bot selection conflicts. */
 export const RUNTIME_CHANNEL_ROUTING_CONFLICT_CODE = 'RUNTIME_CHANNEL_ROUTING_CONFLICT' as const
@@ -148,7 +150,7 @@ function resolveBroadcastConcurrency(rawConcurrency: number | undefined): number
     return DEFAULT_BROADCAST_CONCURRENCY
   }
   const truncated = Math.trunc(rawConcurrency)
-  return Math.min(Math.max(1, truncated), MAX_BROADCAST_CONCURRENCY)
+  return Math.min(Math.max(MIN_BROADCAST_CONCURRENCY, truncated), MAX_BROADCAST_CONCURRENCY)
 }
 
 function mapProtocolChannelType(event: InboundMessageEvent): DbChannelType {
@@ -187,7 +189,10 @@ export function isBotMentionedInEvent(event: InboundMessageEvent): boolean {
   for (const element of event.message.elements) {
     if (element.type !== ElementType.AT) continue
     const attrs = element.attrs as { readonly id?: string; readonly type?: string }
-    if (attrs.id === event.botId && (attrs.type === undefined || attrs.type === 'user')) {
+    if (
+      attrs.id === event.botId &&
+      (attrs.type === undefined || attrs.type === AT_ELEMENT_USER_TYPE)
+    ) {
       return true
     }
   }
@@ -388,20 +393,12 @@ export class ChannelRouter implements ChannelRoutingApi {
         primaryBotId,
       }
     }
-    if (isMentioned && defaults.allowMentionOverride) {
-      return {
-        shouldRespond: true,
-        effectiveMode: ChannelRoutingMode.PRIMARY_BOT,
-        reasonCode: 'MENTION_ALLOW',
-        primaryBotId,
-      }
-    }
-    return {
-      shouldRespond: false,
-      effectiveMode: ChannelRoutingMode.PRIMARY_BOT,
-      reasonCode: 'ROUTING_SKIPPED_NOT_PRIMARY',
+    return this.#buildMentionOrSkipDecision(
+      ChannelRoutingMode.PRIMARY_BOT,
       primaryBotId,
-    }
+      isMentioned,
+      defaults.allowMentionOverride,
+    )
   }
 
   async #evaluateExclusiveAuto(
@@ -433,20 +430,13 @@ export class ChannelRouter implements ChannelRoutingApi {
     }
 
     if (defaults.fallback === UnownedChannelFallback.SILENT) {
-      if (isMentioned && defaults.allowMentionOverride) {
-        return {
-          shouldRespond: true,
-          effectiveMode: ChannelRoutingMode.EXCLUSIVE_AUTO,
-          reasonCode: 'MENTION_ALLOW',
-          primaryBotId,
-        }
-      }
-      return {
-        shouldRespond: false,
-        effectiveMode: ChannelRoutingMode.EXCLUSIVE_AUTO,
-        reasonCode: 'ROUTING_UNCLAIMED_SILENT',
+      return this.#buildMentionOrSkipDecision(
+        ChannelRoutingMode.EXCLUSIVE_AUTO,
         primaryBotId,
-      }
+        isMentioned,
+        defaults.allowMentionOverride,
+        'ROUTING_UNCLAIMED_SILENT',
+      )
     }
 
     return this.#attemptAtomicCasClaim(event, primaryBotId, isMentioned, defaults, now)
@@ -467,6 +457,15 @@ export class ChannelRouter implements ChannelRoutingApi {
         shouldRespond: true,
         effectiveMode: ChannelRoutingMode.EXCLUSIVE_AUTO,
         reasonCode: 'EXCLUSIVE_CLAIMED',
+        primaryBotId: event.botId,
+      }
+    }
+
+    if (casOutcome.winnerBotId === event.botId) {
+      return {
+        shouldRespond: true,
+        effectiveMode: ChannelRoutingMode.EXCLUSIVE_AUTO,
+        reasonCode: 'PRIMARY_BOT_ALLOW',
         primaryBotId: event.botId,
       }
     }
@@ -525,6 +524,7 @@ export class ChannelRouter implements ChannelRoutingApi {
     primaryBotId: string | null,
     isMentioned: boolean,
     isAllowMentionOverride: boolean,
+    skipReason: ChannelRoutingReasonCode = 'ROUTING_SKIPPED_NOT_PRIMARY',
   ): ChannelRoutingDecision {
     if (isMentioned && isAllowMentionOverride) {
       return { shouldRespond: true, effectiveMode, reasonCode: 'MENTION_ALLOW', primaryBotId }
@@ -532,9 +532,14 @@ export class ChannelRouter implements ChannelRoutingApi {
     return {
       shouldRespond: false,
       effectiveMode,
-      reasonCode: 'ROUTING_SKIPPED_NOT_PRIMARY',
+      reasonCode: skipReason,
       primaryBotId,
     }
+  }
+
+  #isBotOnline(platform: string, botId: string): boolean {
+    const bot = this.#deps.protocol.getBot(platform, botId)
+    return bot !== undefined && bot.status === LoginStatus.ONLINE
   }
 
   #isBotAliveWithinGrace(
@@ -544,8 +549,7 @@ export class ChannelRouter implements ChannelRoutingApi {
     now: number,
   ): boolean {
     const key = buildBotStatusKey(platform, botId)
-    const bot = this.#deps.protocol.getBot(platform, botId)
-    if (bot !== undefined && bot.status === LoginStatus.ONLINE) {
+    if (this.#isBotOnline(platform, botId)) {
       this.#botOfflineSince.delete(key)
       return true
     }
@@ -612,21 +616,18 @@ export class ChannelRouter implements ChannelRoutingApi {
     selection: BroadcastBotSelection,
   ): Promise<ChannelTarget | null> {
     if (selection === 'explicit') {
-      const bot = this.#deps.protocol.getBot(target.platform, target.botId)
-      return bot !== undefined && bot.status === LoginStatus.ONLINE ? target : null
+      return this.#isBotOnline(target.platform, target.botId) ? target : null
     }
 
     if (selection === 'primary-if-set') {
       const row = await this.#readChannelRoutingRow(target.platform, target.channelId)
       const chosenBotId = row?.primary_bot_id ?? target.botId
-      const bot = this.#deps.protocol.getBot(target.platform, chosenBotId)
-      return bot !== undefined && bot.status === LoginStatus.ONLINE
+      return this.#isBotOnline(target.platform, chosenBotId)
         ? { ...target, botId: chosenBotId }
         : null
     }
 
-    const explicitBot = this.#deps.protocol.getBot(target.platform, target.botId)
-    if (explicitBot !== undefined && explicitBot.status === LoginStatus.ONLINE) {
+    if (this.#isBotOnline(target.platform, target.botId)) {
       return target
     }
     const onlineBots = this.#deps.protocol.listBots({
