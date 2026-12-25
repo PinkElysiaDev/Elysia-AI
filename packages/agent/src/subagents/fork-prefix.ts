@@ -3,10 +3,20 @@ import type { EventAppender } from '../session/store.ts'
 import { type AgentEventRecord, AgentEventType, type AppendEventInput } from '../session/types.ts'
 
 const TURN_TOOL_KEY_SEPARATOR = '\0'
+const NOT_FOUND_INDEX = -1
+const FORKED_SEED_MARKER_PAYLOAD: Readonly<Record<string, unknown>> = Object.freeze({
+  forkedSeed: true,
+})
 
 interface OpenToolCallBucket {
   readonly turnId: string
+  readonly firstIndex: number
   openCount: number
+}
+
+interface UnclosedToolCallLocation {
+  readonly index: number
+  readonly turnId: string
 }
 
 /**
@@ -41,7 +51,7 @@ function findLatestVisibleReplaceIndex(events: readonly AgentEventRecord[]): num
       return index
     }
   }
-  return -1
+  return NOT_FOUND_INDEX
 }
 
 function collectCompletedTurnIds(events: readonly AgentEventRecord[]): ReadonlySet<string> {
@@ -67,6 +77,7 @@ function recordOpenToolCall(
   openCallsByKey: Map<string, OpenToolCallBucket>,
   turnId: string,
   toolCallId: string,
+  eventIndex: number,
 ): void {
   const key = `${turnId}${TURN_TOOL_KEY_SEPARATOR}${toolCallId}`
   const existing = openCallsByKey.get(key)
@@ -74,7 +85,7 @@ function recordOpenToolCall(
     existing.openCount += 1
     return
   }
-  openCallsByKey.set(key, { turnId, openCount: 1 })
+  openCallsByKey.set(key, { turnId, firstIndex: eventIndex, openCount: 1 })
 }
 
 function closeOpenToolCall(
@@ -91,13 +102,22 @@ function closeOpenToolCall(
   }
 }
 
-function findFirstUnclosedToolCallTurnId(events: readonly AgentEventRecord[]): string | null {
+function findFirstUnclosedToolCall(
+  events: readonly AgentEventRecord[],
+): UnclosedToolCallLocation | null {
   const openCallsByKey = new Map<string, OpenToolCallBucket>()
-  for (const event of events) {
+  for (let index = 0; index < events.length; index += 1) {
+    const event = events[index]
+    if (!event) continue
     if (event.type === AgentEventType.TOOL_CALL) {
       const toolCallId = extractToolCallId(event)
-      if (toolCallId === null) return event.turnId
-      recordOpenToolCall(openCallsByKey, event.turnId, toolCallId)
+      if (toolCallId === null) {
+        const earliestOpen = openCallsByKey.values().next().value
+        return earliestOpen
+          ? { index: earliestOpen.firstIndex, turnId: earliestOpen.turnId }
+          : { index, turnId: event.turnId }
+      }
+      recordOpenToolCall(openCallsByKey, event.turnId, toolCallId, index)
       continue
     }
     if (event.type === AgentEventType.TOOL_RESULT) {
@@ -109,18 +129,22 @@ function findFirstUnclosedToolCallTurnId(events: readonly AgentEventRecord[]): s
   }
 
   const firstUnclosed = openCallsByKey.values().next().value
-  return firstUnclosed?.turnId ?? null
+  return firstUnclosed ? { index: firstUnclosed.firstIndex, turnId: firstUnclosed.turnId } : null
 }
 
-function truncateAtUnclosedToolTurn(
+function truncateUnsafeToolPrefix(
   candidates: readonly AgentEventRecord[],
+  shouldCutAtEventIndex: boolean,
 ): readonly AgentEventRecord[] {
-  const unsafeTurnId = findFirstUnclosedToolCallTurnId(candidates)
-  if (unsafeTurnId === null) {
+  const unclosed = findFirstUnclosedToolCall(candidates)
+  if (unclosed === null) {
     return candidates
   }
+  if (shouldCutAtEventIndex) {
+    return candidates.slice(0, unclosed.index)
+  }
   const cutIndex = candidates.findIndex(
-    (event) => event.surface !== EventSurface.REPLACE && event.turnId === unsafeTurnId,
+    (event) => event.surface !== EventSurface.REPLACE && event.turnId === unclosed.turnId,
   )
   return cutIndex < 0 ? candidates : candidates.slice(0, cutIndex)
 }
@@ -139,17 +163,20 @@ function collectOrderedTurnIds(events: readonly AgentEventRecord[]): readonly st
 /**
  * Extract the longest safe completed-turn model-visible prefix from a parent session's event log.
  *
- * Enforces two strict protocol invariants for `fork` subagents:
+ * Enforces two strict protocol invariants for `fork` subagents and reply-seq session forks:
  * 1. Begins at the latest visible `surface = 'replace'` compaction anchor (matching `deriveMessages`).
- * 2. Retains ONLY visible events belonging to turns closed by `turn.completed` (plus any leading
- *    `replace` compaction anchor), and truncates before any turn containing an unclosed `tool.call`
- *    without a paired `tool.result`.
+ * 2. Determines completed turns across the full active slice before applying an optional `upToSeq`
+ *    cutoff, so targeting an `assistant.message` seq before its trailing `turn.completed` event still
+ *    preserves that turn cleanly. Unpaired `tool.call` events without a matching `tool.result`
+ *    inside the prefix are excluded.
  *
  * @param parentEvents - Persisted parent session events (any order; normalized ascending by `seq`).
+ * @param upToSeq - Optional inclusive upper `seq` ceiling (e.g. a reply's `assistant.message.seq`).
  * @returns Frozen {@link CompletedTurnPrefixResult} with guaranteed closed tool-call pairing.
  */
 export function extractCompletedTurnPrefix(
   parentEvents: readonly AgentEventRecord[],
+  upToSeq?: number,
 ): CompletedTurnPrefixResult {
   if (parentEvents.length === 0) {
     return Object.freeze({
@@ -167,13 +194,15 @@ export function extractCompletedTurnPrefix(
 
   const candidates: AgentEventRecord[] = []
   for (const event of activeSlice) {
-    if (!isModelVisibleEvent(event)) continue
-    const isIncluded = event.surface === EventSurface.REPLACE || completedTurnIds.has(event.turnId)
-    if (!isIncluded) continue
+    const isEligible =
+      isModelVisibleEvent(event) &&
+      (upToSeq === undefined || event.seq <= upToSeq) &&
+      (event.surface === EventSurface.REPLACE || completedTurnIds.has(event.turnId))
+    if (!isEligible) continue
     candidates.push(event)
   }
 
-  const safeEvents = truncateAtUnclosedToolTurn(candidates)
+  const safeEvents = truncateUnsafeToolPrefix(candidates, upToSeq !== undefined)
   const lastEvent = safeEvents[safeEvents.length - 1]
   const totalVisibleCount = activeSlice.filter(isModelVisibleEvent).length
 
@@ -189,7 +218,9 @@ export function extractCompletedTurnPrefix(
  * Persist a validated completed-turn prefix into a newly created forked child session.
  *
  * Preserves `surface`, `turnId`, `stepId`, `type`, `payload`, and `createdAt` so `deriveMessages()`
- * projects identical history for the child session without mutating the parent session.
+ * projects identical history for the child session without mutating the parent session. Appends an
+ * ephemeral `turn.completed` marker (`{ forkedSeed: true }`) after each seeded turn so subsequent
+ * chained forks recognize all seeded turns as completed.
  *
  * @param appender - Append-only session event store.
  * @param childSessionId - Newly created forked child `agent_sessions.id`.
@@ -205,15 +236,38 @@ export async function seedForkedSessionEvents(
     return Object.freeze([])
   }
 
-  const inputs: AppendEventInput[] = prefixEvents.map((source) => ({
-    sessionId: childSessionId,
-    turnId: source.turnId,
-    stepId: source.stepId,
-    type: source.type,
-    surface: source.surface,
-    payload: source.payload,
-    createdAt: source.createdAt,
-  }))
+  const lastIndexByTurnId = new Map<string, number>()
+  for (let index = 0; index < prefixEvents.length; index += 1) {
+    const source = prefixEvents[index]
+    if (!source || source.surface === EventSurface.REPLACE) continue
+    lastIndexByTurnId.set(source.turnId, index)
+  }
+
+  const inputs: AppendEventInput[] = []
+  for (let index = 0; index < prefixEvents.length; index += 1) {
+    const source = prefixEvents[index]
+    if (!source) continue
+    inputs.push({
+      sessionId: childSessionId,
+      turnId: source.turnId,
+      stepId: source.stepId,
+      type: source.type,
+      surface: source.surface,
+      payload: source.payload,
+      createdAt: source.createdAt,
+    })
+    if (source.surface !== EventSurface.REPLACE && lastIndexByTurnId.get(source.turnId) === index) {
+      inputs.push({
+        sessionId: childSessionId,
+        turnId: source.turnId,
+        stepId: null,
+        type: AgentEventType.TURN_COMPLETED,
+        surface: EventSurface.EPHEMERAL,
+        payload: FORKED_SEED_MARKER_PAYLOAD,
+        createdAt: source.createdAt,
+      })
+    }
+  }
 
   return appender.appendBatchInSession(childSessionId, inputs)
 }

@@ -1,0 +1,516 @@
+import { DatabaseService, EventSurface, SQLITE_MEMORY_PATH } from '@elysia-ai/database'
+import {
+  type Context,
+  createKernel,
+  ElysiaError,
+  ElysiaRootConfigSchema,
+  type KernelHandle,
+  LogLevel,
+  RootChildGroup,
+  Service,
+  ShutdownReason,
+} from '@elysia-ai/kernel'
+import { afterEach, describe, expect, it } from 'vitest'
+import {
+  AgentErrorCode,
+  type AgentEventRecord,
+  AgentEventType,
+  AgentService,
+  ContentBlockType,
+  createDurableInbox,
+  createSessionDbHandle,
+  EventAppender,
+  extractCompletedTurnPrefix,
+  FinishReason,
+  InboxMode,
+  type LlmModelInfo,
+  LlmService,
+  type LlmStreamChunk,
+  type PrincipalRef,
+  seedForkedSessionEvents,
+  TurnPhase,
+} from '../src/index.ts'
+
+const PRIMARY_MODEL_ID = 'mock/primary-v1'
+const SECONDARY_MODEL_ID = 'mock/secondary-v1'
+const TEST_PROVIDER_ID = 'mock'
+const TEST_ROOT_DIR = '/virtual/agent-audit-regressions'
+const SOURCE_SESSION_ID = 'sess-src'
+const TEST_PLATFORM = 'cli'
+const TEST_BOT_ID = 'bot'
+const TEST_CHANNEL_ID = 'ch'
+const TEST_OWNER_USER_ID = 'alice'
+const BASE_TIMESTAMP_MS = 1_700_000_000_000
+const DEFAULT_MAX_QUEUED_TURNS = 2
+const TEST_MAX_CONCURRENT_TURNS = 4
+const CONTEXT_WINDOW_TOKENS = 32_000
+const MAX_OUTPUT_TOKENS = 4_096
+const CLEAN_EXIT_CODE = 0
+const POLL_INTERVAL_MS = 10
+const POLL_TIMEOUT_MS = 2_000
+
+const ALICE_PRINCIPAL: PrincipalRef = Object.freeze({
+  userId: 'alice',
+  displayName: 'Alice',
+  role: 'member',
+  isAdmin: false,
+})
+
+const BOB_PRINCIPAL: PrincipalRef = Object.freeze({
+  userId: 'bob',
+  displayName: 'Bob',
+  role: 'member',
+  isAdmin: false,
+})
+
+interface Deferred {
+  readonly promise: Promise<void>
+  resolve(): void
+}
+
+function createDeferred(): Deferred {
+  let resolveFn!: () => void
+  const promise = new Promise<void>((resolve) => {
+    resolveFn = resolve
+  })
+  return { promise, resolve: resolveFn }
+}
+
+class RegressionConfigService extends Service {
+  static readonly provide = 'config' as const
+  private readonly snapshotData: ReturnType<typeof ElysiaRootConfigSchema.parse>
+
+  constructor(ctx: Context, maxQueuedTurnsPerSession: number = DEFAULT_MAX_QUEUED_TURNS) {
+    super(ctx, 'config')
+    this.snapshotData = ElysiaRootConfigSchema.parse({
+      database: { url: SQLITE_MEMORY_PATH },
+      agent: {
+        defaultModel: PRIMARY_MODEL_ID,
+        maxConcurrentTurns: TEST_MAX_CONCURRENT_TURNS,
+        maxQueuedTurnsPerSession,
+      },
+    })
+  }
+
+  getSnapshot(): { readonly data: ReturnType<typeof ElysiaRootConfigSchema.parse> } {
+    return { data: this.snapshotData }
+  }
+
+  listSecretKeys(): readonly string[] {
+    return []
+  }
+
+  getSecret(_key: string): string | undefined {
+    return undefined
+  }
+}
+
+function buildModelInfo(id: string): LlmModelInfo {
+  return {
+    id,
+    providerId: TEST_PROVIDER_ID,
+    displayName: id,
+    capabilities: {
+      contextWindow: CONTEXT_WINDOW_TOKENS,
+      maxOutputTokens: MAX_OUTPUT_TOKENS,
+      supportsVision: false,
+      supportsTools: true,
+      supportsThinking: false,
+      supportsPromptCache: false,
+    },
+  }
+}
+
+async function waitUntil(predicate: () => Promise<boolean> | boolean): Promise<void> {
+  const deadline = Date.now() + POLL_TIMEOUT_MS
+  while (Date.now() < deadline) {
+    if (await predicate()) return
+    await new Promise<void>((resolve) => setTimeout(resolve, POLL_INTERVAL_MS))
+  }
+  throw new Error('Timed out waiting for condition')
+}
+
+async function* yieldCompleteText(text: string): AsyncIterable<LlmStreamChunk> {
+  yield { type: 'message_start', model: PRIMARY_MODEL_ID }
+  yield { type: 'block_start', index: 0, blockType: ContentBlockType.TEXT }
+  yield { type: 'text_delta', index: 0, text }
+  yield { type: 'block_stop', index: 0 }
+  yield { type: 'message_stop', finishReason: FinishReason.STOP }
+}
+
+const activeKernels: KernelHandle[] = []
+
+afterEach(async () => {
+  while (activeKernels.length > 0) {
+    const kernel = activeKernels.pop()
+    if (kernel) {
+      await kernel.shutdown({
+        reason: ShutdownReason.MANUAL,
+        exitCode: CLEAN_EXIT_CODE,
+      })
+    }
+  }
+})
+
+async function createRegressionHarness(options?: {
+  readonly maxQueuedTurnsPerSession?: number
+  readonly llmTransientMaxRetries?: number
+  readonly streamFn?: () => AsyncIterable<LlmStreamChunk>
+}): Promise<{
+  readonly kernel: KernelHandle
+  readonly appender: EventAppender
+  readonly inbox: ReturnType<typeof createDurableInbox>
+}> {
+  const kernel = createKernel({
+    rootDir: TEST_ROOT_DIR,
+    logLevel: LogLevel.ERROR,
+    logDestination: { write: () => {} },
+  })
+  activeKernels.push(kernel)
+
+  await kernel.mountRootChild(
+    RootChildGroup.CONTROL_PLANE,
+    RegressionConfigService,
+    options?.maxQueuedTurnsPerSession ?? DEFAULT_MAX_QUEUED_TURNS,
+  )
+  await kernel.mountRootChild(RootChildGroup.DATABASE, DatabaseService)
+  await kernel.mountRootChild(RootChildGroup.BUSINESS, LlmService, { defaultMaxRetries: 0 })
+  kernel.root.llm.registerProvider({
+    id: TEST_PROVIDER_ID,
+    displayName: TEST_PROVIDER_ID,
+    listModels: () => [buildModelInfo(PRIMARY_MODEL_ID), buildModelInfo(SECONDARY_MODEL_ID)],
+    stream: () => (options?.streamFn ? options.streamFn() : yieldCompleteText('ok')),
+  })
+  await kernel.mountRootChild(RootChildGroup.BUSINESS, AgentService, {
+    loopConfig: {
+      llmTransientMaxRetries: options?.llmTransientMaxRetries ?? 0,
+      maxQueuedTurnsPerSession: options?.maxQueuedTurnsPerSession ?? DEFAULT_MAX_QUEUED_TURNS,
+    },
+  })
+
+  const dbHandle = createSessionDbHandle(kernel.root.db.kysely)
+  const appender = new EventAppender({ db: dbHandle, ctx: kernel.root })
+  const inbox = createDurableInbox({ appender, db: dbHandle })
+  return { kernel, appender, inbox }
+}
+
+function createTestSession(kernel: KernelHandle, conversationKey: string) {
+  return kernel.root.agent.createSession({
+    conversationKey,
+    platform: TEST_PLATFORM,
+    botId: TEST_BOT_ID,
+    channelId: TEST_CHANNEL_ID,
+    threadId: null,
+    ownerUserId: TEST_OWNER_USER_ID,
+  })
+}
+
+function createTestEvent(
+  seq: number,
+  turnId: string,
+  type: AgentEventType,
+  surface: EventSurface,
+  payload: Record<string, unknown> = {},
+): AgentEventRecord {
+  return Object.freeze({
+    sessionId: SOURCE_SESSION_ID,
+    seq,
+    turnId,
+    stepId: null,
+    type,
+    surface,
+    payload,
+    createdAt: BASE_TIMESTAMP_MS + seq,
+  })
+}
+
+describe('A02 reply-seq fork and chained fork preservation', () => {
+  it('preserves completed turn when upToSeq targets assistant.message and excludes unpaired tool calls', () => {
+    const events: AgentEventRecord[] = [
+      createTestEvent(1, 't1', AgentEventType.USER_MESSAGE, EventSurface.APPEND, {
+        content: [{ type: ContentBlockType.TEXT, text: 'hi' }],
+      }),
+      createTestEvent(2, 't1', AgentEventType.ASSISTANT_MESSAGE, EventSurface.APPEND, {
+        content: [{ type: ContentBlockType.TEXT, text: 'step 1' }],
+      }),
+      createTestEvent(3, 't1', AgentEventType.TOOL_CALL, EventSurface.APPEND, {
+        toolCallId: 'call_1',
+        toolName: 'read_file',
+      }),
+      createTestEvent(4, 't1', AgentEventType.TOOL_RESULT, EventSurface.APPEND, {
+        toolCallId: 'call_1',
+        content: 'data',
+      }),
+      createTestEvent(5, 't1', AgentEventType.ASSISTANT_MESSAGE, EventSurface.APPEND, {
+        content: [{ type: ContentBlockType.TEXT, text: 'final reply' }],
+      }),
+      createTestEvent(6, 't1', AgentEventType.TURN_COMPLETED, EventSurface.EPHEMERAL, {}),
+    ]
+
+    const atFinalReply = extractCompletedTurnPrefix(events, 5)
+    expect(atFinalReply.events.map((event) => event.seq)).toEqual([1, 2, 3, 4, 5])
+    expect(atFinalReply.completedTurnIds).toEqual(['t1'])
+
+    const midToolCall = extractCompletedTurnPrefix(events, 3)
+    expect(midToolCall.events.map((event) => event.seq)).toEqual([1, 2])
+  })
+
+  it('seeds ephemeral turn.completed markers so chained forks retain prior turns', async () => {
+    const { kernel, appender } = await createRegressionHarness()
+    const source = await createTestSession(kernel, 'conv-chain-src')
+    const prefix = extractCompletedTurnPrefix([
+      createTestEvent(1, 't1', AgentEventType.USER_MESSAGE, EventSurface.APPEND, {
+        content: [{ type: ContentBlockType.TEXT, text: 'q1' }],
+      }),
+      createTestEvent(2, 't1', AgentEventType.ASSISTANT_MESSAGE, EventSurface.APPEND, {
+        content: [{ type: ContentBlockType.TEXT, text: 'a1' }],
+      }),
+      createTestEvent(3, 't1', AgentEventType.TURN_COMPLETED, EventSurface.EPHEMERAL, {}),
+    ])
+
+    const child1 = await createTestSession(kernel, 'conv-chain-c1')
+    await seedForkedSessionEvents(appender, child1.id, prefix.events)
+
+    const child2 = await kernel.root.agent.forkSession(child1.id, {
+      conversationKey: 'conv-chain-c2',
+      platform: TEST_PLATFORM,
+      botId: TEST_BOT_ID,
+      channelId: TEST_CHANNEL_ID,
+      threadId: null,
+      ownerUserId: TEST_OWNER_USER_ID,
+    })
+    const child2Events = await appender.loadAllEvents(child2.id)
+    expect(child2Events.filter((event) => event.surface !== EventSurface.EPHEMERAL)).toHaveLength(2)
+    expect(source.id).not.toBe(child2.id)
+  })
+})
+
+describe('A03 / A04 / A10 / A11 session cancellation, queue capacity, model mutation, and FIFO wakeup', () => {
+  it('A03 cancelSession clears pending steer directives so no replacement turn starts', async () => {
+    const started = createDeferred()
+    const release = createDeferred()
+    let invocations = 0
+
+    const { kernel, inbox } = await createRegressionHarness({
+      streamFn: () => ({
+        async *[Symbol.asyncIterator]() {
+          invocations += 1
+          started.resolve()
+          await release.promise
+          yield* yieldCompleteText('done')
+        },
+      }),
+    })
+
+    const session = await createTestSession(kernel, 'conv-a03')
+    const activeHandle = await kernel.root.agent.submitTurn({
+      sessionId: session.id,
+      content: [{ type: ContentBlockType.TEXT, text: 'first' }],
+      principal: ALICE_PRINCIPAL,
+    })
+    await started.promise
+
+    await kernel.root.agent.submitTurn({
+      sessionId: session.id,
+      content: [{ type: ContentBlockType.TEXT, text: 'steer after stop' }],
+      principal: ALICE_PRINCIPAL,
+      inboxMode: InboxMode.STEER,
+    })
+    await kernel.root.agent.cancelSession(session.id, 'user_stop')
+    release.resolve()
+    await activeHandle.done
+
+    const pendingAfterCancel = await inbox.listPending(session.id)
+    expect(pendingAfterCancel.steer).toHaveLength(0)
+    expect(pendingAfterCancel.followup).toHaveLength(0)
+    expect(invocations).toBe(1)
+  })
+
+  it('A04 & A10 enforces queue limit on downgraded steer without mutating session.modelId on rejection', async () => {
+    const started = createDeferred()
+    const release = createDeferred()
+
+    const { kernel } = await createRegressionHarness({
+      maxQueuedTurnsPerSession: 1,
+      streamFn: () => ({
+        async *[Symbol.asyncIterator]() {
+          started.resolve()
+          await release.promise
+          yield* yieldCompleteText('active')
+        },
+      }),
+    })
+
+    const session = await createTestSession(kernel, 'conv-a04-a10')
+    const activeHandle = await kernel.root.agent.submitTurn({
+      sessionId: session.id,
+      content: [{ type: ContentBlockType.TEXT, text: 'run' }],
+      principal: ALICE_PRINCIPAL,
+    })
+    await started.promise
+
+    // Bob's steer downgrades to followup and fills maxQueuedTurnsPerSession = 1.
+    const queuedHandle = await kernel.root.agent.submitTurn({
+      sessionId: session.id,
+      content: [{ type: ContentBlockType.TEXT, text: 'bob steer 1' }],
+      principal: BOB_PRINCIPAL,
+      inboxMode: InboxMode.STEER,
+    })
+    expect(queuedHandle.inboxMode).toBe(InboxMode.FOLLOWUP)
+
+    let caughtError: unknown
+    try {
+      await kernel.root.agent.submitTurn({
+        sessionId: session.id,
+        content: [{ type: ContentBlockType.TEXT, text: 'bob steer 2' }],
+        principal: BOB_PRINCIPAL,
+        inboxMode: InboxMode.STEER,
+        modelId: SECONDARY_MODEL_ID,
+      })
+    } catch (error: unknown) {
+      caughtError = error
+    }
+
+    expect(ElysiaError.is(caughtError)).toBe(true)
+    expect((caughtError as ElysiaError).code).toBe(AgentErrorCode.CONCURRENCY_LIMIT)
+    const persisted = await kernel.root.agent.getSession(session.id)
+    expect(persisted?.modelId).toBe(PRIMARY_MODEL_ID)
+
+    release.resolve()
+    await activeHandle.done
+    await queuedHandle.done
+  })
+
+  it('A11 queues incoming user message behind existing persisted pending items to preserve FIFO', async () => {
+    const executionOrder: string[] = []
+    const { kernel, inbox } = await createRegressionHarness({
+      streamFn: () => ({
+        async *[Symbol.asyncIterator]() {
+          yield* yieldCompleteText('fifo-ok')
+        },
+      }),
+    })
+
+    const session = await createTestSession(kernel, 'conv-a11')
+    await inbox.enqueue({
+      sessionId: session.id,
+      inboxId: 'subagent-result-1',
+      requestedMode: InboxMode.FOLLOWUP,
+      principal: ALICE_PRINCIPAL,
+      content: [{ type: ContentBlockType.TEXT, text: 'subagent finished first' }],
+    })
+
+    const userHandle = await kernel.root.agent.submitTurn({
+      sessionId: session.id,
+      content: [{ type: ContentBlockType.TEXT, text: 'user message second' }],
+      principal: ALICE_PRINCIPAL,
+    })
+    expect(userHandle.queued).toBe(true)
+    await userHandle.done
+
+    await waitUntil(async () => {
+      const pending = await inbox.listPending(session.id)
+      return pending.followup.length === 0 && pending.steer.length === 0
+    })
+
+    const allEvents = await kernel.root.agent.listEvents(session.id)
+    for (const event of allEvents.items) {
+      if (event.type === AgentEventType.USER_MESSAGE) {
+        const blocks = event.payload.content as readonly { readonly text?: string }[]
+        if (blocks[0]?.text) executionOrder.push(blocks[0].text)
+      }
+    }
+    expect(executionOrder).toEqual(['subagent finished first', 'user message second'])
+  })
+})
+
+describe('A05 incomplete/error stream validation', () => {
+  it.each([
+    [
+      'empty stream',
+      async function* (): AsyncIterable<LlmStreamChunk> {
+        // yields nothing
+      },
+    ],
+    [
+      'missing message_stop',
+      async function* (): AsyncIterable<LlmStreamChunk> {
+        yield { type: 'message_start', model: PRIMARY_MODEL_ID }
+        yield { type: 'block_start', index: 0, blockType: ContentBlockType.TEXT }
+        yield { type: 'text_delta', index: 0, text: 'partial sentence' }
+      },
+    ],
+    [
+      'error finish reason',
+      async function* (): AsyncIterable<LlmStreamChunk> {
+        yield { type: 'message_start', model: PRIMARY_MODEL_ID }
+        yield { type: 'block_start', index: 0, blockType: ContentBlockType.TEXT }
+        yield { type: 'text_delta', index: 0, text: 'broken output' }
+        yield { type: 'message_stop', finishReason: FinishReason.ERROR }
+      },
+    ],
+  ])('rejects %s without committing partial assistant.message', async (caseLabel, makeStream) => {
+    const { kernel, appender } = await createRegressionHarness({
+      llmTransientMaxRetries: 0,
+      streamFn: makeStream,
+    })
+    const session = await createTestSession(kernel, `conv-a05-${caseLabel}`)
+    const handle = await kernel.root.agent.submitTurn({
+      sessionId: session.id,
+      content: [{ type: ContentBlockType.TEXT, text: 'trigger' }],
+      principal: ALICE_PRINCIPAL,
+    })
+    const outcome = await handle.done
+    expect(outcome.finalPhase).toBe(TurnPhase.ERROR)
+
+    const events = await appender.loadAllEvents(session.id)
+    expect(events.some((event) => event.type === AgentEventType.ASSISTANT_MESSAGE)).toBe(false)
+    expect(events.some((event) => event.type === AgentEventType.ASSISTANT_ATTEMPT)).toBe(true)
+    expect(events.some((event) => event.type === AgentEventType.TURN_ERROR)).toBe(true)
+  })
+})
+
+describe('A06 loadEventsByTypes and W02 tail pagination', () => {
+  it('filters by event types in ascending seq order and supports isTail/beforeSeq pagination', async () => {
+    const { kernel, appender } = await createRegressionHarness()
+    const session = await createTestSession(kernel, 'conv-a06-w02')
+
+    for (let index = 1; index <= 5; index += 1) {
+      await appender.append({
+        sessionId: session.id,
+        turnId: `t-${String(index)}`,
+        stepId: null,
+        type: index % 2 === 0 ? AgentEventType.ASSISTANT_MESSAGE : AgentEventType.USER_MESSAGE,
+        surface: EventSurface.APPEND,
+        payload: { index },
+        createdAt: BASE_TIMESTAMP_MS + index,
+      })
+    }
+
+    expect(await appender.loadEventsByTypes(session.id, [])).toEqual([])
+    const assistantOnly = await appender.loadEventsByTypes(session.id, [
+      AgentEventType.ASSISTANT_MESSAGE,
+    ])
+    expect(assistantOnly.map((event) => event.seq)).toEqual([2, 4])
+
+    const tailPage = await kernel.root.agent.getThread(session.id, { isTail: true, limit: 2 })
+    expect(tailPage?.events.map((event) => event.seq)).toEqual([4, 5])
+    expect(tailPage?.nextCursor).toBeNull()
+    expect(tailPage?.prevCursor).toBe('4')
+
+    const prevPage = await kernel.root.agent.listEvents(session.id, {
+      beforeSeq: Number(tailPage?.prevCursor),
+      limit: 2,
+    })
+    expect(prevPage.items.map((event) => event.seq)).toEqual([2, 3])
+    expect(prevPage.nextCursor).toBeNull()
+    expect(prevPage.prevCursor).toBe('2')
+
+    const oldestPage = await kernel.root.agent.listEvents(session.id, {
+      beforeSeq: Number(prevPage.prevCursor),
+      limit: 2,
+    })
+    expect(oldestPage.items.map((event) => event.seq)).toEqual([1])
+    expect(oldestPage.prevCursor).toBeNull()
+  })
+})

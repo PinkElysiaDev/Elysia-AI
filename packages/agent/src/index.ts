@@ -365,6 +365,7 @@ export {
   recoverCrashedSessions,
 } from './session/recovery.ts'
 export {
+  type AgentEventsPage,
   type AgentKysely,
   type AppendBatchOptions,
   createSessionDbHandle,
@@ -375,6 +376,7 @@ export {
   EventAppender,
   type EventAppenderOptions,
   generateUuidV7,
+  type ListAgentEventsOptions,
   MAX_LIST_EVENTS_LIMIT,
   type ParsedSessionJsonlArchive,
   readSessionJsonl,

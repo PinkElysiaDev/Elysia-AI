@@ -74,6 +74,9 @@ const HTTP_STATUS_NOT_FOUND = 404
 const HTTP_STATUS_CONFLICT = 409
 const HTTP_STATUS_TOO_MANY_REQUESTS = 429
 const HTTP_STATUS_SERVICE_UNAVAILABLE = 503
+const INBOX_ENQUEUED_EVENT_TYPES: readonly AgentEventType[] = Object.freeze([
+  AgentEventType.INBOX_ENQUEUED,
+])
 
 /**
  * Input parameters accepted by {@link narrowSubagentAllowedTools}.
@@ -151,6 +154,8 @@ export interface SubagentManagerOptions {
   readonly onApprovalMirrored?: (event: SubagentMirroredApprovalRequest) => void
   /** Optional synchronous hook invoked whenever a mirrored subagent approval resolves. */
   readonly onApprovalResolvedMirrored?: (event: SubagentMirroredApprovalResolved) => void
+  /** Optional callback waking the parent session drain after a background result is enqueued. */
+  readonly onParentInboxEnqueued?: (parentSessionId: string) => void
   /** Optional structured logger overriding `ctx.logger('agent:subagents')`. */
   readonly logger?: SubagentLogger
   /** Optional injectable wall-clock returning UTC epoch milliseconds. */
@@ -448,12 +453,8 @@ function buildSubagentInboxMetadata(
   return Object.freeze(metadata)
 }
 
-function buildMirroredApprovalRequest(
-  event: ApprovalRequestEvent,
-  tracked: TrackedSubagentRun,
-): SubagentMirroredApprovalRequest {
-  return Object.freeze({
-    ...event,
+function buildMirroredApprovalFields(tracked: TrackedSubagentRun) {
+  return {
     sessionId: tracked.parentSessionId,
     parentSessionId: tracked.parentSessionId,
     rootSessionId: tracked.rootSessionId,
@@ -462,24 +463,21 @@ function buildMirroredApprovalRequest(
     parentTurnId: tracked.parentTurnId,
     depth: tracked.depth,
     isMirroredFromSubagent: true as const,
-  })
+  }
+}
+
+function buildMirroredApprovalRequest(
+  event: ApprovalRequestEvent,
+  tracked: TrackedSubagentRun,
+): SubagentMirroredApprovalRequest {
+  return Object.freeze({ ...event, ...buildMirroredApprovalFields(tracked) })
 }
 
 function buildMirroredApprovalResolved(
   event: ApprovalResolvedEvent,
   tracked: TrackedSubagentRun,
 ): SubagentMirroredApprovalResolved {
-  return Object.freeze({
-    ...event,
-    sessionId: tracked.parentSessionId,
-    parentSessionId: tracked.parentSessionId,
-    rootSessionId: tracked.rootSessionId,
-    subagentId: tracked.subagentId,
-    subagentSessionId: tracked.subagentSessionId,
-    parentTurnId: tracked.parentTurnId,
-    depth: tracked.depth,
-    isMirroredFromSubagent: true as const,
-  })
+  return Object.freeze({ ...event, ...buildMirroredApprovalFields(tracked) })
 }
 
 /**
@@ -497,6 +495,7 @@ export class SubagentManager implements SubagentManagerApi {
   readonly #logger: SubagentLogger
   readonly #now: () => number
   readonly #resolveParentAllowedTools: SubagentManagerOptions['resolveParentAllowedTools']
+  readonly #onParentInboxEnqueued: SubagentManagerOptions['onParentInboxEnqueued']
   readonly #defaultBackendId: string
 
   readonly #backends = new Map<string, AgentExecutionBackend>()
@@ -535,6 +534,7 @@ export class SubagentManager implements SubagentManagerApi {
     this.#logger = options.logger ?? options.ctx.logger(SUBAGENT_LOGGER_SCOPE)
     this.#now = options.now ?? Date.now
     this.#resolveParentAllowedTools = options.resolveParentAllowedTools
+    this.#onParentInboxEnqueued = options.onParentInboxEnqueued
     this.#hasLoadedDiskProfiles = options.profileRegistry !== undefined
     this.#profileRegistry =
       options.profileRegistry ??
@@ -1285,11 +1285,11 @@ export class SubagentManager implements SubagentManagerApi {
         return
       }
       const inboxId = `${SUBAGENT_INBOX_ID_PREFIX}${tracked.subagentId}`
-      const existingEvents = await this.#appender.loadAllEvents(tracked.parentSessionId)
-      const isAlreadyDelivered = existingEvents.some(
-        (event) =>
-          event.type === AgentEventType.INBOX_ENQUEUED && event.payload.inboxId === inboxId,
+      const existingEvents = await this.#appender.loadEventsByTypes(
+        tracked.parentSessionId,
+        INBOX_ENQUEUED_EVENT_TYPES,
       )
+      const isAlreadyDelivered = existingEvents.some((event) => event.payload.inboxId === inboxId)
       if (isAlreadyDelivered) return
 
       await this.#inbox.enqueue({
@@ -1305,6 +1305,7 @@ export class SubagentManager implements SubagentManagerApi {
         ],
         metadata: buildSubagentInboxMetadata(tracked, result),
       })
+      this.#onParentInboxEnqueued?.(tracked.parentSessionId)
     } catch (error: unknown) {
       this.#logger.warn(
         { err: error, subagentId: tracked.subagentId, parentSessionId: tracked.parentSessionId },

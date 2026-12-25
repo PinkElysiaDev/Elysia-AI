@@ -21,6 +21,10 @@ import {
 const HTTP_STATUS_BAD_REQUEST = 400
 const INBOX_LOGGER_SCOPE = 'agent:inbox'
 const VALID_REASONING_EFFORTS: ReadonlySet<string> = new Set(Object.values(LlmReasoningEffort))
+const INBOX_EVENT_TYPES: readonly AgentEventType[] = Object.freeze([
+  AgentEventType.INBOX_ENQUEUED,
+  AgentEventType.INBOX_DEQUEUED,
+])
 
 /**
  * Minimal logger interface accepted by {@link DurableInbox} for security audit warnings.
@@ -201,6 +205,11 @@ function parsePositiveInteger(value: unknown): number | undefined {
   return typeof value === 'number' && Number.isInteger(value) && value > 0 ? value : undefined
 }
 
+function extractStringArray(value: unknown): string[] | undefined {
+  if (!Array.isArray(value)) return undefined
+  return value.filter((entry): entry is string => typeof entry === 'string')
+}
+
 function parsePendingInboxTuning(payload: Readonly<Record<string, unknown>>): TurnExecutionTuning {
   const temperature =
     typeof payload.temperature === 'number' && Number.isFinite(payload.temperature)
@@ -209,9 +218,7 @@ function parsePendingInboxTuning(payload: Readonly<Record<string, unknown>>): Tu
   const maxOutputTokens = parsePositiveInteger(payload.maxOutputTokens)
   const reasoningEffort = parseReasoningEffort(payload.reasoningEffort)
   const maxSteps = parsePositiveInteger(payload.maxSteps)
-  const disabledTools = Array.isArray(payload.disabledTools)
-    ? payload.disabledTools.filter((item): item is string => typeof item === 'string')
-    : undefined
+  const disabledTools = extractStringArray(payload.disabledTools)
   return pickTurnExecutionTuning({
     temperature,
     maxOutputTokens,
@@ -221,21 +228,21 @@ function parsePendingInboxTuning(payload: Readonly<Record<string, unknown>>): Tu
   })
 }
 
-function parsePrincipalRef(raw: unknown): PrincipalRef | null {
-  if (!isPlainRecord(raw)) return null
+function parsePrincipalRef(rawValue: unknown): PrincipalRef | null {
+  if (!isPlainRecord(rawValue)) return null
   if (
-    (raw.userId !== null && typeof raw.userId !== 'string') ||
-    typeof raw.displayName !== 'string' ||
-    typeof raw.role !== 'string' ||
-    typeof raw.isAdmin !== 'boolean'
+    (rawValue.userId !== null && typeof rawValue.userId !== 'string') ||
+    typeof rawValue.displayName !== 'string' ||
+    typeof rawValue.role !== 'string' ||
+    typeof rawValue.isAdmin !== 'boolean'
   ) {
     return null
   }
   return Object.freeze({
-    userId: raw.userId,
-    displayName: raw.displayName,
-    role: raw.role,
-    isAdmin: raw.isAdmin,
+    userId: rawValue.userId,
+    displayName: rawValue.displayName,
+    role: rawValue.role,
+    isAdmin: rawValue.isAdmin,
   })
 }
 
@@ -255,9 +262,7 @@ function parsePendingInboxItem(event: AgentEventRecord): PendingInboxItem | null
   const requestedMode = isValidInboxMode(payload.requestedMode) ? payload.requestedMode : mode
   const isDowngraded = payload.isDowngraded === true
   const modelId = typeof payload.modelId === 'string' ? payload.modelId : undefined
-  const systemSections = Array.isArray(payload.systemSections)
-    ? payload.systemSections.filter((item): item is string => typeof item === 'string')
-    : undefined
+  const systemSections = extractStringArray(payload.systemSections)
   const metadata = isPlainRecord(payload.metadata) ? payload.metadata : undefined
 
   return Object.freeze({
@@ -350,6 +355,7 @@ function buildDequeuedEventInput(
   item: PendingInboxItem,
   consumer: InboxConsumerRef,
   createdAt: number,
+  reason?: string,
 ): AppendEventInput {
   const effectiveTurnId = consumer.turnId ?? item.inboxId
   const payload: InboxDequeuedPayload = {
@@ -357,6 +363,7 @@ function buildDequeuedEventInput(
     mode: item.mode,
     consumedByTurnId: effectiveTurnId,
     consumedByStepId: consumer.stepId ?? null,
+    ...(reason !== undefined ? { reason } : {}),
   }
   return {
     sessionId,
@@ -406,9 +413,9 @@ function groupInboxEventsBySession(
   for (const row of rows) {
     const record = mapInboxEventRow(row)
     if (!record) continue
-    const list = grouped.get(row.session_id)
-    if (list) {
-      list.push(record)
+    const sessionEvents = grouped.get(row.session_id)
+    if (sessionEvents) {
+      sessionEvents.push(record)
     } else {
       grouped.set(row.session_id, [record])
     }
@@ -510,7 +517,7 @@ export class DurableInbox {
    * @returns Frozen pending queues ordered by ascending `seq`.
    */
   async listPending(sessionId: string): Promise<ReconstructedInboxQueues> {
-    const events = await this.appender.loadAllEvents(sessionId)
+    const events = await this.appender.loadEventsByTypes(sessionId, INBOX_EVENT_TYPES)
     return reconstructPendingInbox(events)
   }
 
@@ -537,10 +544,7 @@ export class DurableInbox {
         'agent_events.created_at',
       ])
       .where('agent_sessions.status', '=', AgentSessionStatus.IDLE)
-      .where('agent_events.type', 'in', [
-        AgentEventType.INBOX_ENQUEUED,
-        AgentEventType.INBOX_DEQUEUED,
-      ])
+      .where('agent_events.type', 'in', [...INBOX_EVENT_TYPES])
       .orderBy('agent_sessions.updated_at', 'asc')
       .orderBy('agent_sessions.id', 'asc')
       .orderBy('agent_events.seq', 'asc')
@@ -656,6 +660,37 @@ export class DurableInbox {
         buildDequeuedEventInput(sessionId, target, { turnId: inboxId, stepId: null }, this.now()),
       )
       return true
+    })
+  }
+
+  /**
+   * Durably cancel all unconsumed `steer` and `followup` items for a session.
+   *
+   * Used by explicit session stop/archive paths so pending steering directives cannot spawn a
+   * replacement background turn after the active turn aborts.
+   *
+   * @param sessionId - Target session identifier.
+   * @param reason - Optional cancellation reason recorded on `inbox.dequeued` events.
+   * @returns Number of pending items marked dequeued.
+   */
+  async cancelAllPending(sessionId: string, reason?: string): Promise<number> {
+    return this.sessionLocks.runExclusive(sessionId, async () => {
+      const queues = await this.listPending(sessionId)
+      const pending = [...queues.steer, ...queues.followup]
+      if (pending.length === 0) return 0
+
+      const timestamp = this.now()
+      const dequeueInputs = pending.map((item) =>
+        buildDequeuedEventInput(
+          sessionId,
+          item,
+          { turnId: item.inboxId, stepId: null },
+          timestamp,
+          reason,
+        ),
+      )
+      await this.appender.appendBatchInSession(sessionId, dequeueInputs)
+      return pending.length
     })
   }
 }

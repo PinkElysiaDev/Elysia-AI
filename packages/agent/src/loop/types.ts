@@ -304,6 +304,7 @@ export interface InboxDequeuedPayload {
   readonly mode: InboxMode
   readonly consumedByTurnId: string
   readonly consumedByStepId: string | null
+  readonly reason?: string
 }
 
 /**
@@ -601,6 +602,7 @@ export interface AgentThreadView {
   readonly messages: readonly LlmMessage[]
   readonly activeTurn: ActiveTurnSnapshot | null
   readonly nextCursor: string | null
+  readonly prevCursor?: string | null
 }
 
 /**
@@ -608,6 +610,10 @@ export interface AgentThreadView {
  */
 export interface ListSessionEventsQuery extends PageQuery {
   readonly afterSeq?: number
+  /** Exclusive upper sequence bound for backward/tail pagination. */
+  readonly beforeSeq?: number
+  /** When `true`, return the latest `limit` events ordered ascending by `seq` with `prevCursor`. */
+  readonly isTail?: boolean
 }
 
 /**
@@ -635,7 +641,7 @@ export interface AgentServiceApi extends ToolRegistryApi {
   listEvents(
     sessionId: string,
     query?: ListSessionEventsQuery,
-  ): Promise<PageResult<AgentEventRecord>>
+  ): Promise<PageResult<AgentEventRecord> & { readonly prevCursor?: string | null }>
   getThread(sessionId: string, query?: ListSessionEventsQuery): Promise<AgentThreadView | null>
   /** Execute a single registered tool through the five-gate pipeline (G1–G5) without an LLM step. */
   executeTool(call: ToolCallRequest, options: FiveGateStepOptions): Promise<ToolBatchExecutionItem>

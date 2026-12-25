@@ -89,6 +89,9 @@ const DEFERRED_TOOL_CATALOG_TITLE = 'Deferred Tools'
 const STREAM_DISCARD_REASON_ERROR = 'stream_failed'
 const STREAM_DISCARD_REASON_MALFORMED = 'malformed_tool_json'
 const STREAM_DISCARD_REASON_NO_TOOLS = 'no_tool_calls'
+const INCOMPLETE_STREAM_REASON_EMPTY = 'empty_stream'
+const INCOMPLETE_STREAM_REASON_NO_STOP = 'missing_message_stop'
+const INCOMPLETE_STREAM_REASON_ERROR = 'error_finish_reason'
 
 const AUTO_CONTINUATION_PROMPT =
   'Continue directly from where your previous response was cut off without repeating earlier text.'
@@ -170,6 +173,7 @@ interface StreamCollectionState {
   finishReason: FinishReason
   usage: TokenUsageBuckets
   hasReceivedChunk: boolean
+  hasReceivedMessageStop: boolean
 }
 
 interface ParsedStreamBlocks {
@@ -206,6 +210,39 @@ function extractAbortReasonText(signal: AbortSignal, error: unknown): string {
     return candidate.message.trim()
   }
   return DEFAULT_CANCEL_REASON
+}
+
+function createIncompleteStreamError(
+  modelId: string,
+  reason: string,
+  details: Readonly<Record<string, unknown>>,
+): ElysiaError {
+  return new ElysiaError({
+    code: LlmErrorCode.UPSTREAM_ERROR,
+    domain: ErrorDomain.AGENT,
+    message: `LLM stream for "${modelId}" terminated abnormally: ${reason}`,
+    httpStatus: HTTP_STATUS_BAD_GATEWAY,
+    retryable: true,
+    details: { modelId, reason, ...details },
+  })
+}
+
+function assertValidStreamCompletion(state: StreamCollectionState, modelId: string): void {
+  if (!state.hasReceivedChunk) {
+    throw createIncompleteStreamError(modelId, INCOMPLETE_STREAM_REASON_EMPTY, {
+      hasReceivedChunk: false,
+    })
+  }
+  if (!state.hasReceivedMessageStop) {
+    throw createIncompleteStreamError(modelId, INCOMPLETE_STREAM_REASON_NO_STOP, {
+      hasReceivedMessageStop: false,
+    })
+  }
+  if (state.finishReason === FinishReason.ERROR) {
+    throw createIncompleteStreamError(modelId, INCOMPLETE_STREAM_REASON_ERROR, {
+      finishReason: state.finishReason,
+    })
+  }
 }
 
 function createLlmTimeoutError(modelId: string, timeoutMs: number): ElysiaError {
@@ -312,6 +349,7 @@ function applyChunkToCollection(chunk: LlmStreamChunk, state: StreamCollectionSt
     return
   }
   if (chunk.type === 'message_stop') {
+    state.hasReceivedMessageStop = true
     state.finishReason = chunk.finishReason
   }
 }
@@ -921,22 +959,22 @@ export class TurnMachine {
         return { streamState, coordinator, loadedSkills }
       } catch (error: unknown) {
         await coordinator?.discard(STREAM_DISCARD_REASON_ERROR)
+        const compaction = this.options.compaction
         const canReactiveCompact =
-          this.options.compaction !== undefined &&
-          isContextOverflowError(error) &&
-          !this.options.signal.aborted
+          compaction !== undefined && isContextOverflowError(error) && !this.options.signal.aborted
         if (!canReactiveCompact) {
           throw error
         }
         hasReactiveCompactedInStep = true
-        await this.applyReactiveCompaction(stepCtx)
+        await this.applyReactiveCompaction(stepCtx, compaction)
       }
     }
   }
 
-  private async applyReactiveCompaction(stepCtx: AgentStepContext): Promise<void> {
-    const compaction = this.options.compaction
-    if (!compaction) return
+  private async applyReactiveCompaction(
+    stepCtx: AgentStepContext,
+    compaction: CompactionEngine,
+  ): Promise<void> {
     const compacted = await compaction.reactiveCompact({
       sessionId: stepCtx.sessionId,
       turnId: stepCtx.turnId,
@@ -1024,6 +1062,7 @@ export class TurnMachine {
       finishReason: FinishReason.STOP,
       usage: EMPTY_TOKEN_USAGE_BUCKETS,
       hasReceivedChunk: false,
+      hasReceivedMessageStop: false,
     }
     const timeoutController = new AbortController()
     const timeoutHandle = setTimeout(() => {
@@ -1040,6 +1079,7 @@ export class TurnMachine {
       const iterable = await raceWithAbortSignal(this.options.llm.stream(request), combinedSignal)
       await this.drainModelChunks(iterable, state, combinedSignal, coordinator, stepCtx.stepId)
       combinedSignal.throwIfAborted()
+      assertValidStreamCompletion(state, stepCtx.modelId)
       return state
     } catch (error: unknown) {
       await this.recordFailedAttemptAudit(stepCtx.stepId, state, error)

@@ -25,6 +25,7 @@ import type { TokenUsageBuckets } from '../llm/types.ts'
 import {
   AGENT_EVENT_APPENDED_EVENT,
   type AgentEventRecord,
+  type AgentEventType,
   type AgentSessionRecord,
   type AppendEventInput,
   type CreateSessionInput,
@@ -57,13 +58,20 @@ const HTTP_STATUS_CONFLICT = 409
 const HTTP_STATUS_PAYLOAD_TOO_LARGE = 413
 const HTTP_STATUS_SERVICE_UNAVAILABLE = 503
 const FORBIDDEN_PAYLOAD_OBJECT_KEY = '__proto__'
+const ROOT_PAYLOAD_PATH = 'payload'
+const UNKNOWN_CONSTRUCTOR_NAME = 'unknown'
 const JSONL_SCHEMA_VERSION = 1 as const
 const JSONL_NEWLINE = '\n'
 const UTF8_ENCODING = 'utf8'
+const HEX_ENCODING = 'hex'
 const DRAIN_EVENT_NAME = 'drain'
 const FINISH_EVENT_NAME = 'finish'
 const ERROR_EVENT_NAME = 'error'
 const GZIP_FILE_EXTENSION = '.gz'
+const FIRST_EVENT_SEQ = 1
+const PAGINATION_LOOKAHEAD = 1
+const NO_UPDATED_ROW_COUNT = 0n
+const EXPECTED_UPDATED_ROW_COUNT = 1n
 
 const UUID_BYTE_COUNT = 16
 const UUID_LOW_16_BITS_MODULUS = 0x1_0000
@@ -88,6 +96,25 @@ const TIMESTAMP_BYTE_INDEX_4 = 4
 const TIMESTAMP_BYTE_INDEX_5 = 5
 const UUID_VERSION_BYTE_INDEX = 6
 const UUID_VARIANT_BYTE_INDEX = 8
+
+/**
+ * Optional query parameters accepted by {@link EventAppender.listEvents}.
+ */
+export interface ListAgentEventsOptions extends PageQuery {
+  readonly afterSeq?: number
+  /** Exclusive upper sequence bound for backward/tail pagination. */
+  readonly beforeSeq?: number
+  /** When `true`, return the latest `limit` events ordered ascending by `seq` with `prevCursor`. */
+  readonly isTail?: boolean
+}
+
+/**
+ * Paginated event slice returned by {@link EventAppender.listEvents}.
+ */
+export interface AgentEventsPage extends PageResult<AgentEventRecord> {
+  /** Opaque cursor referencing the oldest event returned when earlier events exist (`null` otherwise). */
+  readonly prevCursor?: string | null
+}
 
 /** Strongly typed Kysely query builder alias derived from `@elysia-ai/database`. */
 export type AgentKysely = DatabaseService['kysely']
@@ -213,7 +240,7 @@ export function generateUuidV7(timestampMs: number = Date.now()): string {
   bytes[UUID_VARIANT_BYTE_INDEX] =
     ((bytes[UUID_VARIANT_BYTE_INDEX] ?? 0) & UUID_VARIANT_MASK) | UUID_VARIANT_PREFIX
 
-  const hex = bytes.toString('hex')
+  const hex = bytes.toString(HEX_ENCODING)
   return [
     hex.slice(0, UUID_HEX_SLICE_1),
     hex.slice(UUID_HEX_SLICE_1, UUID_HEX_SLICE_2),
@@ -237,8 +264,8 @@ export function deepFreeze<TValue>(value: TValue): Readonly<TValue> {
   }
   Object.freeze(value)
   if (Array.isArray(value)) {
-    for (const item of value) {
-      deepFreeze(item)
+    for (const element of value) {
+      deepFreeze(element)
     }
     return value
   }
@@ -263,26 +290,30 @@ function createInvalidEventError(
 }
 
 function isStrictlyPlainObject(value: object): value is Readonly<Record<string, unknown>> {
-  const proto = Object.getPrototypeOf(value)
-  return proto === Object.prototype || proto === null
+  const prototype = Object.getPrototypeOf(value)
+  return prototype === Object.prototype || prototype === null
+}
+
+function validateBoundedFiniteInteger(
+  fieldName: string,
+  rawValue: number,
+  minValue: number,
+  description: string,
+): number {
+  if (!Number.isFinite(rawValue) || rawValue < minValue) {
+    throw createInvalidEventError(`${fieldName} must be a ${description} finite number`, {
+      field: fieldName,
+    })
+  }
+  return Math.trunc(rawValue)
 }
 
 function validatePositiveFiniteInteger(fieldName: string, rawValue: number): number {
-  if (!Number.isFinite(rawValue) || rawValue < 1) {
-    throw createInvalidEventError(`${fieldName} must be a positive finite number`, {
-      field: fieldName,
-    })
-  }
-  return Math.trunc(rawValue)
+  return validateBoundedFiniteInteger(fieldName, rawValue, MIN_NON_EMPTY_LENGTH, 'positive')
 }
 
 function validateNonNegativeFiniteInteger(fieldName: string, rawValue: number): number {
-  if (!Number.isFinite(rawValue) || rawValue < 0) {
-    throw createInvalidEventError(`${fieldName} must be a non-negative finite number`, {
-      field: fieldName,
-    })
-  }
-  return Math.trunc(rawValue)
+  return validateBoundedFiniteInteger(fieldName, rawValue, MIN_NON_NEGATIVE, 'non-negative')
 }
 
 function cloneAndValidatePlainRecord(
@@ -329,7 +360,7 @@ function cloneAndValidateJsonValue(
   if (!isArray && !isStrictlyPlainObject(value)) {
     throw createInvalidEventError(
       `Event payload contains non-plain object at "${pathLabel}" (only JSON primitives, arrays, and plain objects are allowed)`,
-      { path: pathLabel, constructorName: value.constructor?.name ?? 'unknown' },
+      { path: pathLabel, constructorName: value.constructor?.name ?? UNKNOWN_CONSTRUCTOR_NAME },
     )
   }
   if (ancestors.has(value)) {
@@ -341,7 +372,9 @@ function cloneAndValidateJsonValue(
   ancestors.add(value)
   try {
     return isArray
-      ? value.map((item, idx) => cloneAndValidateJsonValue(item, `${pathLabel}[${idx}]`, ancestors))
+      ? value.map((element, index) =>
+          cloneAndValidateJsonValue(element, `${pathLabel}[${index}]`, ancestors),
+        )
       : cloneAndValidatePlainRecord(value, pathLabel, ancestors)
   } finally {
     ancestors.delete(value)
@@ -366,7 +399,7 @@ function validateAndFreezeEventDraft(
   // Validate raw input.payload directly so forbidden keys (e.g. __proto__) are rejected rather than stripped by z.record.
   const sanitizedPayload = cloneAndValidateJsonValue(
     input.payload,
-    'payload',
+    ROOT_PAYLOAD_PATH,
     new WeakSet<object>(),
   ) as Record<string, unknown>
   const payloadJson = JSON.stringify(sanitizedPayload)
@@ -722,7 +755,7 @@ export class EventAppender {
           .set(patch)
           .where('id', '=', sessionId)
           .executeTakeFirst()
-        if (result.numUpdatedRows === 0n) {
+        if (result.numUpdatedRows === NO_UPDATED_ROW_COUNT) {
           throw this.#createSessionNotFoundError(sessionId)
         }
       })
@@ -835,13 +868,13 @@ export class EventAppender {
   ): Promise<readonly AgentEventRecord[]> {
     this.#assertOpen()
     const nowMs = this.#now()
-    const drafts = inputs.map((item) => {
-      if (item.sessionId !== sessionId) {
+    const drafts = inputs.map((eventInput) => {
+      if (eventInput.sessionId !== sessionId) {
         throw createInvalidEventError(
-          `Batch event sessionId "${item.sessionId}" does not match target "${sessionId}"`,
+          `Batch event sessionId "${eventInput.sessionId}" does not match target "${sessionId}"`,
         )
       }
-      return validateAndFreezeEventDraft(item, this.#maxPayloadBytes, nowMs)
+      return validateAndFreezeEventDraft(eventInput, this.#maxPayloadBytes, nowMs)
     })
 
     const committedRecords = await this.#runExclusiveForSession(sessionId, async () => {
@@ -855,21 +888,26 @@ export class EventAppender {
   }
 
   /**
-   * Paginate persisted session events in ascending `seq` order using opaque cursor pagination.
+   * Paginate persisted session events using forward cursor pagination (default) or tail/backward
+   * pagination when `isTail` is `true` or `beforeSeq` is provided.
+   *
+   * Returned `items` are always ordered ascending by `seq`.
    *
    * @param sessionId - Target session identifier.
-   * @param query - Optional `afterSeq`, `cursor`, and `limit` pagination parameters.
-   * @returns Cursor-paginated {@link PageResult} of frozen {@link AgentEventRecord} rows.
+   * @param query - Optional `afterSeq`, `beforeSeq`, `isTail`, `cursor`, and `limit` parameters.
+   * @returns Cursor-paginated {@link AgentEventsPage} of frozen {@link AgentEventRecord} rows.
    */
-  async listEvents(
-    sessionId: string,
-    query?: PageQuery & { readonly afterSeq?: number },
-  ): Promise<PageResult<AgentEventRecord>> {
+  async listEvents(sessionId: string, query?: ListAgentEventsOptions): Promise<AgentEventsPage> {
     const requestedLimit =
       query?.limit !== undefined
         ? validatePositiveFiniteInteger('limit', query.limit)
         : DEFAULT_LIST_EVENTS_LIMIT
     const safeLimit = Math.min(MAX_LIST_EVENTS_LIMIT, requestedLimit)
+
+    if (query?.isTail === true || query?.beforeSeq !== undefined) {
+      return this.#listEventsTail(sessionId, safeLimit, query.beforeSeq)
+    }
+
     const cursorSeq =
       query?.cursor !== undefined
         ? validateNonNegativeFiniteInteger('cursor', Number(query.cursor))
@@ -886,7 +924,7 @@ export class EventAppender {
       .where('session_id', '=', sessionId)
       .where('seq', '>', afterSeq)
       .orderBy('seq', 'asc')
-      .limit(safeLimit + 1)
+      .limit(safeLimit + PAGINATION_LOOKAHEAD)
       .execute()
 
     const hasMore = rows.length > safeLimit
@@ -897,6 +935,60 @@ export class EventAppender {
       items,
       nextCursor: hasMore && lastItem ? String(lastItem.seq) : null,
     })
+  }
+
+  async #listEventsTail(
+    sessionId: string,
+    safeLimit: number,
+    rawBeforeSeq: number | undefined,
+  ): Promise<AgentEventsPage> {
+    let tailQuery = this.#db.kysely
+      .selectFrom('agent_events')
+      .selectAll()
+      .where('session_id', '=', sessionId)
+    if (rawBeforeSeq !== undefined) {
+      const beforeSeq = validateNonNegativeFiniteInteger('beforeSeq', rawBeforeSeq)
+      tailQuery = tailQuery.where('seq', '<', beforeSeq)
+    }
+    const rows = await tailQuery
+      .orderBy('seq', 'desc')
+      .limit(safeLimit + PAGINATION_LOOKAHEAD)
+      .execute()
+    const hasMoreBefore = rows.length > safeLimit
+    const slice = hasMoreBefore ? rows.slice(0, safeLimit) : rows
+    const items = slice.reverse().map((row) => mapEventRow(row))
+    const firstItem = items[0]
+    return Object.freeze({
+      items,
+      nextCursor: null,
+      prevCursor: hasMoreBefore && firstItem ? String(firstItem.seq) : null,
+    })
+  }
+
+  /**
+   * Load persisted events for a session filtered to specific event types in ascending `seq` order.
+   *
+   * Backed directly by `idx_agent_events_session_type` to avoid scanning full session histories.
+   *
+   * @param sessionId - Target session identifier.
+   * @param types - Event types to include.
+   * @returns Frozen ordered event records matching `types`.
+   */
+  async loadEventsByTypes(
+    sessionId: string,
+    types: readonly AgentEventType[],
+  ): Promise<readonly AgentEventRecord[]> {
+    if (types.length === 0) {
+      return Object.freeze([])
+    }
+    const rows = await this.#db.kysely
+      .selectFrom('agent_events')
+      .selectAll()
+      .where('session_id', '=', sessionId)
+      .where('type', 'in', [...types])
+      .orderBy('seq', 'asc')
+      .execute()
+    return Object.freeze(rows.map((row) => mapEventRow(row)))
   }
 
   /**
@@ -916,7 +1008,7 @@ export class EventAppender {
       .limit(1)
       .executeTakeFirst()
 
-    const minSeq = anchorRow?.seq ?? 1
+    const minSeq = anchorRow?.seq ?? FIRST_EVENT_SEQ
     const rows = await this.#db.kysely
       .selectFrom('agent_events')
       .selectAll()
@@ -1208,7 +1300,7 @@ async function updateSessionHeadRow(
     .where('id', '=', params.sessionId)
     .where('last_seq', '=', params.previousSeq)
     .executeTakeFirst()
-  if (updateResult.numUpdatedRows !== 1n) {
+  if (updateResult.numUpdatedRows !== EXPECTED_UPDATED_ROW_COUNT) {
     throw new ElysiaError({
       code: SessionErrorCode.SESSION_CONFLICT,
       domain: ErrorDomain.AGENT,

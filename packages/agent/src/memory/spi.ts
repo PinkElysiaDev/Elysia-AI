@@ -89,9 +89,13 @@ const SCORE_WEIGHT_SPECIFICITY = 0.1
 const MIN_ASCII_TOKEN_LENGTH = 2
 const CJK_BIGRAM_LENGTH = 2
 const MEMORY_WRAPPER_OVERHEAD_TOKENS = 12
+const MEMORY_LINE_NEWLINE_TOKENS = 1
+const MIN_COLD_PRUNE_AGE_MS = 0
+const DEFAULT_UTC_OFFSET_MINUTES = 0
 
 const SCOPED_NAMESPACE_ID_PATTERN = /^[^\s:]+:[^\s].*$/
 const USER_NAMESPACE_ID_PATTERN = /^[^\s]+$/
+const WHITESPACE_PATTERN = /\s/
 const ASCII_TOKEN_PATTERN = /[a-z0-9_]+/g
 const CJK_SEQUENCE_PATTERN = /[\u3400-\u9fff\uf900-\ufaff]+/g
 const NORMALIZE_PUNCTUATION_PATTERN = /[^\p{L}\p{N}]+/gu
@@ -290,13 +294,18 @@ export const DreamConfigSchema = z
         title: '冷修剪置信度阈值',
         description: '长期未命中且置信度低于该值的 episode 记忆将被冷清理',
       }),
-    coldPruneMaxAgeMs: z.number().int().min(0).default(DEFAULT_COLD_PRUNE_AGE_MS).meta({
-      title: '冷修剪不活跃时长',
-      description: 'episode 记忆超过该时长未命中时允许被冷清理（默认 30 天）',
-      unit: 'ms',
-      advanced: true,
-    }),
-    utcOffsetMinutes: z.number().int().default(0).meta({
+    coldPruneMaxAgeMs: z
+      .number()
+      .int()
+      .min(MIN_COLD_PRUNE_AGE_MS)
+      .default(DEFAULT_COLD_PRUNE_AGE_MS)
+      .meta({
+        title: '冷修剪不活跃时长',
+        description: 'episode 记忆超过该时长未命中时允许被冷清理（默认 30 天）',
+        unit: 'ms',
+        advanced: true,
+      }),
+    utcOffsetMinutes: z.number().int().default(DEFAULT_UTC_OFFSET_MINUTES).meta({
       title: '日期锚定 UTC 偏移（分钟）',
       description: '用于将相对时间锚定为绝对日期的时区偏移（东八区为 480）',
       unit: 'min',
@@ -437,6 +446,8 @@ export interface ExtractionSessionContext {
   readonly guildId?: string | null
   readonly channelId?: string | null
   readonly userId?: string | null
+  /** Originating turn ID when scheduled from a turn-end boundary. */
+  readonly turnId?: string
   /** Only privileged/admin sessions may promote memories into the `global` namespace. */
   readonly isAdminSession?: boolean
   /** Allow explicit `visibility: 'public'` user memories when extracted from a DM (`false` default). */
@@ -626,7 +637,7 @@ export function formatScopedNamespaceId(platform: string, scopeId: string): stri
     trimmedPlatform.length === 0 ||
     trimmedScopeId.length === 0 ||
     trimmedPlatform.includes(':') ||
-    /\s/.test(trimmedPlatform)
+    WHITESPACE_PATTERN.test(trimmedPlatform)
   ) {
     throw createMemoryError(
       MemoryErrorCode.INVALID_NAMESPACE,
@@ -721,29 +732,27 @@ function appendGroupNamespaces(
   input: BuildMemoryScopeQueryInput,
 ): void {
   const platform = input.platform?.trim() ?? ''
-  if (platform.length > 0 && input.guildId && input.guildId.trim().length > 0) {
+  const trimmedGuildId = input.guildId?.trim() ?? ''
+  if (platform.length > 0 && trimmedGuildId.length > 0) {
     namespaces.push({
       type: MemoryNamespaceType.GUILD,
-      id: formatScopedNamespaceId(platform, input.guildId),
+      id: formatScopedNamespaceId(platform, trimmedGuildId),
       allowPrivate: false,
     })
   }
-  if (platform.length > 0 && input.channelId && input.channelId.trim().length > 0) {
+  const trimmedChannelId = input.channelId?.trim() ?? ''
+  if (platform.length > 0 && trimmedChannelId.length > 0) {
     namespaces.push({
       type: MemoryNamespaceType.CHANNEL,
-      id: formatScopedNamespaceId(platform, input.channelId),
+      id: formatScopedNamespaceId(platform, trimmedChannelId),
       allowPrivate: false,
     })
   }
-  const shouldIncludePublicUser =
-    input.shouldIncludePublicUserMemories !== false &&
-    input.userId !== undefined &&
-    input.userId !== null &&
-    input.userId.trim().length > 0
-  if (shouldIncludePublicUser && input.userId) {
+  const trimmedUserId = input.userId?.trim() ?? ''
+  if (input.shouldIncludePublicUserMemories !== false && trimmedUserId.length > 0) {
     namespaces.push({
       type: MemoryNamespaceType.USER,
-      id: input.userId.trim(),
+      id: trimmedUserId,
       allowPrivate: false,
     })
   }
@@ -758,10 +767,11 @@ export function buildMemoryScopeQuery(input: BuildMemoryScopeQueryInput): Memory
   ]
 
   if (input.scene === MemoryScene.DIRECT) {
-    if (input.userId && input.userId.trim().length > 0) {
+    const trimmedUserId = input.userId?.trim() ?? ''
+    if (trimmedUserId.length > 0) {
       namespaces.push({
         type: MemoryNamespaceType.USER,
-        id: input.userId.trim(),
+        id: trimmedUserId,
         allowPrivate: true,
       })
     }
@@ -877,7 +887,7 @@ export function selectMemoriesWithinBudgets(
   for (const entry of rankedEntries) {
     if (selected.length >= maxItems) break
     const line = `- [${entry.namespaceType}/${entry.category}] ${entry.title}: ${entry.content}`
-    const lineTokens = estimateTextTokens(line) + 1
+    const lineTokens = estimateTextTokens(line) + MEMORY_LINE_NEWLINE_TOKENS
     if (usedTokens + lineTokens > maxTokens) continue
     selected.push(entry)
     usedTokens += lineTokens
