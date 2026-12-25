@@ -4,6 +4,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { Search } from 'lucide-react'
 import { useState } from 'react'
 import { afterEach, describe, expect, it, vi } from 'vitest'
+import { CommandPalette } from '../src/components/CommandPalette.tsx'
 import { ConfirmDialog } from '../src/components/ConfirmDialog.tsx'
 import {
   CelestialFiligreeDivider,
@@ -34,6 +35,22 @@ import {
 } from '../src/components/ui/index.ts'
 import { PluginStatusLogo, resolvePluginIcon } from '../src/lib/plugin-icons.tsx'
 import { selectStudioOption } from './_helpers/studio-select-test-utils.ts'
+
+const NOOP = (): void => undefined
+
+function expectOverlayBackdropClasses(
+  dialogElement: HTMLElement,
+  expectedClasses: readonly string[],
+  forbiddenClasses: readonly string[] = [],
+): void {
+  const backdropClassName = dialogElement.parentElement?.className ?? ''
+  for (const expectedClass of expectedClasses) {
+    expect(backdropClassName).toContain(expectedClass)
+  }
+  for (const forbiddenClass of forbiddenClasses) {
+    expect(backdropClassName).not.toContain(forbiddenClass)
+  }
+}
 
 afterEach(() => {
   cleanup()
@@ -397,7 +414,7 @@ describe('UI kit geometry fixes', () => {
         ariaLabel="工作台标签"
         layoutGroupId="test-strip"
         activeId="overview"
-        onSelect={() => undefined}
+        onSelect={NOOP}
         items={[
           { id: 'overview', label: '概览' },
           { id: 'logs', label: '日志' },
@@ -417,32 +434,67 @@ describe('UI kit geometry fixes', () => {
     expect(underline?.className).not.toContain('-bottom-px')
   })
 
-  it('centers StudioModal and omits empty body wrapper on ConfirmDialog without children', () => {
+  it('centers StudioModal with harmonized optical-horizon padding and omits empty body wrapper on ConfirmDialog', () => {
     const { rerender } = render(
       <ConfirmDialog
         isOpen
         title="卸载插件"
         description="确认移除当前配置实例？"
-        onCancel={() => undefined}
-        onConfirm={() => undefined}
+        onCancel={NOOP}
+        onConfirm={NOOP}
       />,
     )
 
     const dialog = screen.getByTestId('studio-confirm-dialog')
     expect(dialog.className).toContain('my-auto')
-    expect(dialog.parentElement?.className).toContain('items-center')
-    expect(dialog.parentElement?.className).not.toContain('pt-[10vh]')
+    expectOverlayBackdropClasses(
+      dialog,
+      ['items-center', 'pb-[18vh]', 'sm:pb-[20vh]'],
+      ['pt-[10vh]'],
+    )
     expect(dialog.querySelector('.max-h-\\[68vh\\]')).toBeNull()
 
     rerender(
-      <StudioModal isOpen title="详情弹窗" testId="modal-with-body" onClose={() => undefined}>
+      <StudioModal isOpen title="详情弹窗" testId="modal-with-body" onClose={NOOP}>
         <p>正文内容</p>
       </StudioModal>,
     )
 
     const modalWithBody = screen.getByTestId('modal-with-body')
+    expectOverlayBackdropClasses(modalWithBody, ['pb-[18vh]', 'sm:pb-[20vh]'])
     expect(modalWithBody.querySelector('.max-h-\\[68vh\\]')).not.toBeNull()
     expect(screen.getByText('正文内容')).toBeTruthy()
+
+    rerender(
+      <StudioModal isOpen size="lg" title="大型表单" testId="modal-large" onClose={NOOP}>
+        <p>表单内容</p>
+      </StudioModal>,
+    )
+
+    const largeModal = screen.getByTestId('modal-large')
+    expectOverlayBackdropClasses(
+      largeModal,
+      ['items-center', 'pb-[6vh]', 'sm:pb-[8vh]'],
+      ['pb-[18vh]'],
+    )
+    expect(largeModal.className).toContain('my-auto')
+  })
+
+  it('aligns CommandPalette overlay top edge at the upper-center optical horizon', () => {
+    render(
+      <CommandPalette
+        isOpen
+        onOpenChange={NOOP}
+        actions={[{ id: 'home', label: '返回首页', section: '导航', onSelect: NOOP }]}
+      />,
+    )
+
+    const paletteDialog = screen.getByRole('dialog', { name: '全局命令面板' })
+    expectOverlayBackdropClasses(
+      paletteDialog,
+      ['items-start', 'overflow-y-auto', 'pt-[25vh]'],
+      ['pt-[14vh]'],
+    )
   })
 })
 

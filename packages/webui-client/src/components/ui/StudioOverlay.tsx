@@ -19,13 +19,20 @@ export const STUDIO_PORTAL_MENU_PROPS: Readonly<Record<typeof STUDIO_PORTAL_MENU
   [STUDIO_PORTAL_MENU_ATTR]: '',
 }
 
+/** Shared Plane-4 backdrop classes used by centered modals and the global command palette. */
+export const STUDIO_OVERLAY_BACKDROP_CLASS =
+  'fixed inset-0 z-50 flex justify-center overflow-y-auto bg-[var(--studio-backdrop)] backdrop-blur-[2px]'
+/** Shared Plane-4 elevated glass panel classes used by Studio modal surfaces. */
+export const STUDIO_GLASS_PANEL_CLASS =
+  'studio-glass-elevated rounded-[var(--studio-radius-lg)] border border-[var(--studio-hairline)] text-[var(--studio-ink-primary)]'
+
 const DEFAULT_SLIDE_OVER_WIDTH_PX = 480
 const DEFAULT_MODAL_SIZE = 'md'
 const CLOSE_LABEL = '关闭'
-const MODAL_OVERLAY_CLASS =
-  'fixed inset-0 z-50 flex items-center justify-center overflow-y-auto p-4 sm:p-6 bg-[var(--studio-backdrop)] backdrop-blur-[2px]'
-const MODAL_CONTENT_BASE_CLASS =
-  'studio-glass-elevated my-auto w-full rounded-[var(--studio-radius-lg)] border border-[var(--studio-hairline)] text-[var(--studio-ink-primary)]'
+const MODAL_OVERLAY_BASE_CLASS = joinClassNames(STUDIO_OVERLAY_BACKDROP_CLASS, 'items-center')
+const MODAL_COMPACT_HORIZON_PADDING_CLASS = 'px-4 pt-4 pb-[18vh] sm:px-6 sm:pt-6 sm:pb-[20vh]'
+const MODAL_LARGE_HORIZON_PADDING_CLASS = 'px-4 pt-4 pb-[6vh] sm:px-6 sm:pt-6 sm:pb-[8vh]'
+const MODAL_CONTENT_BASE_CLASS = joinClassNames(STUDIO_GLASS_PANEL_CLASS, 'my-auto w-full')
 const SLIDE_OVER_BACKDROP_CLASS = 'fixed inset-0 z-50 bg-[var(--studio-backdrop)]'
 const SLIDE_OVER_PANEL_CLASS =
   'studio-glass-elevated fixed right-0 top-0 bottom-0 z-50 flex flex-col studio-hairline-l text-[var(--studio-ink-primary)]'
@@ -36,6 +43,14 @@ const MODAL_SIZE_CLASS = {
   lg: 'max-w-2xl',
   xl: 'max-w-4xl',
 } as const
+
+// Raise compact dialogs toward the upper-center optical horizon while keeping tall forms clear of the top edge.
+const MODAL_OVERLAY_PADDING_BY_SIZE: Readonly<Record<keyof typeof MODAL_SIZE_CLASS, string>> = {
+  sm: MODAL_COMPACT_HORIZON_PADDING_CLASS,
+  md: MODAL_COMPACT_HORIZON_PADDING_CLASS,
+  lg: MODAL_LARGE_HORIZON_PADDING_CLASS,
+  xl: MODAL_LARGE_HORIZON_PADDING_CLASS,
+}
 
 interface OverlayBaseProps {
   readonly isOpen: boolean
@@ -125,13 +140,13 @@ function preventDismissOnPortalMenu(event: {
   readonly target: EventTarget | null
   preventDefault: () => void
 }): void {
-  const target = event.target as Element | null
-  if (target?.closest?.(STUDIO_PORTAL_MENU_SELECTOR)) {
+  if (event.target instanceof Element && event.target.closest(STUDIO_PORTAL_MENU_SELECTOR)) {
     event.preventDefault()
   }
 }
 
-const PORTAL_SAFE_DIALOG_EVENTS = {
+/** Spreadable Radix Dialog outside-interaction handlers that keep portaled Studio menus clickable. */
+export const STUDIO_PORTAL_SAFE_DIALOG_EVENTS = {
   onPointerDownOutside: preventDismissOnPortalMenu,
   onInteractOutside: preventDismissOnPortalMenu,
   onFocusOutside: preventDismissOnPortalMenu,
@@ -142,7 +157,8 @@ const PORTAL_SAFE_DIALOG_EVENTS = {
  * Built on Radix Dialog for focus trapping, Escape handling and screen-reader semantics.
  */
 export function StudioModal(props: StudioModalProps): JSX.Element {
-  const isDismissible = props.isDismissible !== false
+  const isDismissible = props.isDismissible ?? true
+  const modalSize = props.size ?? DEFAULT_MODAL_SIZE
   return (
     <Dialog.Root
       open={props.isOpen}
@@ -154,12 +170,15 @@ export function StudioModal(props: StudioModalProps): JSX.Element {
             variants={MODAL_BACKDROP_VARIANTS}
             initial="hidden"
             animate="visible"
-            className={MODAL_OVERLAY_CLASS}
+            className={joinClassNames(
+              MODAL_OVERLAY_BASE_CLASS,
+              MODAL_OVERLAY_PADDING_BY_SIZE[modalSize],
+            )}
           >
             <Dialog.Content
               asChild
               onCloseAutoFocus={props.onCloseAutoFocus}
-              {...PORTAL_SAFE_DIALOG_EVENTS}
+              {...STUDIO_PORTAL_SAFE_DIALOG_EVENTS}
               {...buildDescribedByProps(props.description)}
             >
               <motion.div
@@ -167,10 +186,7 @@ export function StudioModal(props: StudioModalProps): JSX.Element {
                 variants={MODAL_PANEL_VARIANTS}
                 initial="hidden"
                 animate="visible"
-                className={joinClassNames(
-                  MODAL_CONTENT_BASE_CLASS,
-                  MODAL_SIZE_CLASS[props.size ?? DEFAULT_MODAL_SIZE],
-                )}
+                className={joinClassNames(MODAL_CONTENT_BASE_CLASS, MODAL_SIZE_CLASS[modalSize])}
               >
                 <OverlayHeader
                   title={props.title}
@@ -197,7 +213,7 @@ export function StudioModal(props: StudioModalProps): JSX.Element {
  * (package details, verbose arguments, record inspection).
  */
 export function StudioSlideOver(props: StudioSlideOverProps): JSX.Element {
-  const isDismissible = props.isDismissible !== false
+  const isDismissible = props.isDismissible ?? true
   const widthPx = props.widthPx ?? DEFAULT_SLIDE_OVER_WIDTH_PX
   return (
     <Dialog.Root
@@ -215,7 +231,7 @@ export function StudioSlideOver(props: StudioSlideOverProps): JSX.Element {
         </Dialog.Overlay>
         <Dialog.Content
           asChild
-          {...PORTAL_SAFE_DIALOG_EVENTS}
+          {...STUDIO_PORTAL_SAFE_DIALOG_EVENTS}
           {...buildDescribedByProps(props.description)}
         >
           <motion.aside

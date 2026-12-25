@@ -11,9 +11,15 @@ import {
   useState,
 } from 'react'
 import { MODAL_BACKDROP_VARIANTS, MODAL_PANEL_VARIANTS } from '../lib/motion.ts'
-import type { StudioIconComponent } from './ui/ui-helpers.ts'
+import {
+  STUDIO_GLASS_PANEL_CLASS,
+  STUDIO_OVERLAY_BACKDROP_CLASS,
+  STUDIO_PORTAL_SAFE_DIALOG_EVENTS,
+} from './ui/StudioOverlay.tsx'
+import { joinClassNames, type StudioIconComponent } from './ui/ui-helpers.ts'
 
 const COMMAND_SHORTCUT_KEY = 'k'
+const COMMAND_SHORTCUT_DISPLAY_KEY = COMMAND_SHORTCUT_KEY.toUpperCase()
 const KEY_EVENT_NAME = 'keydown'
 const KEY_NEXT = 'ArrowDown'
 const KEY_PREVIOUS = 'ArrowUp'
@@ -33,10 +39,15 @@ const PALETTE_ITEM_SELECTED_CLASS =
   'bg-[var(--studio-accent-soft)] text-[var(--studio-accent-ink)] font-medium'
 const PALETTE_ITEM_IDLE_CLASS =
   'text-[var(--studio-ink-primary)] hover:bg-[var(--studio-surface-hover)]'
-const PALETTE_OVERLAY_CLASS =
-  'fixed inset-0 z-50 flex items-start justify-center px-4 pt-[14vh] pb-8 bg-[var(--studio-backdrop)] backdrop-blur-[2px]'
-const PALETTE_PANEL_CLASS =
-  'studio-glass-elevated w-[min(560px,92vw)] rounded-[var(--studio-radius-lg)] border border-[var(--studio-hairline)] text-[var(--studio-ink-primary)] overflow-hidden'
+// Align the palette's top edge (~25vh) with compact dialog optical horizon while keeping items-start so filtering never shifts the search bar.
+const PALETTE_OVERLAY_CLASS = joinClassNames(
+  STUDIO_OVERLAY_BACKDROP_CLASS,
+  'items-start px-4 pt-[25vh] pb-8',
+)
+const PALETTE_PANEL_CLASS = joinClassNames(
+  STUDIO_GLASS_PANEL_CLASS,
+  'w-[min(560px,92vw)] overflow-hidden',
+)
 
 /** Single actionable item displayed in {@link CommandPalette}. */
 export interface CommandPaletteAction {
@@ -79,7 +90,7 @@ function isMatchingCommandQuery(action: CommandPaletteAction, normalizedQuery: s
     normalizedQuery.length === 0 ||
     action.label.toLowerCase().includes(normalizedQuery) ||
     action.section.toLowerCase().includes(normalizedQuery) ||
-    (action.keywords ?? []).some((keyword) => keyword.toLowerCase().includes(normalizedQuery))
+    action.keywords?.some((keyword) => keyword.toLowerCase().includes(normalizedQuery)) === true
   )
 }
 
@@ -140,7 +151,8 @@ function CommandSearchBar(props: {
         className={SEARCH_INPUT_CLASS}
       />
       <kbd className="inline-flex items-center gap-0.5 px-1.5 py-0.5 text-[10px] studio-mono rounded-[var(--studio-radius-xs)] border border-[var(--studio-hairline)] text-[var(--studio-ink-muted)]">
-        <Command className="w-2.5 h-2.5" />K
+        <Command className="w-2.5 h-2.5" />
+        {COMMAND_SHORTCUT_DISPLAY_KEY}
       </kbd>
     </div>
   )
@@ -175,9 +187,10 @@ function CommandResultList(props: {
                   key={action.id}
                   type="button"
                   onClick={() => props.onExecute(action)}
-                  className={`${PALETTE_ITEM_BASE_CLASS} ${
-                    isSelected ? PALETTE_ITEM_SELECTED_CLASS : PALETTE_ITEM_IDLE_CLASS
-                  }`}
+                  className={joinClassNames(
+                    PALETTE_ITEM_BASE_CLASS,
+                    isSelected ? PALETTE_ITEM_SELECTED_CLASS : PALETTE_ITEM_IDLE_CLASS,
+                  )}
                 >
                   <span className="inline-flex items-center gap-2 min-w-0">
                     {ActionIcon !== undefined && (
@@ -218,10 +231,16 @@ function dispatchPaletteKeyDown(
   if (nextIndex !== null) {
     event.preventDefault()
     setActiveIndex(nextIndex)
-  } else if (event.key === KEY_CONFIRM) {
+    return
+  }
+  if (event.key === KEY_CONFIRM) {
     event.preventDefault()
     onExecute(orderedActions[activeIndex])
   }
+}
+
+function focusSearchInput(inputRef: RefObject<HTMLInputElement | null>): void {
+  inputRef.current?.focus({ preventScroll: true })
 }
 
 function usePaletteState(
@@ -242,7 +261,7 @@ function usePaletteState(
 
   useEffect(() => {
     if (isOpen) {
-      searchInputRef.current?.focus({ preventScroll: true })
+      focusSearchInput(searchInputRef)
       return
     }
     setQuery('')
@@ -260,6 +279,11 @@ function usePaletteState(
     setActiveIndex(0)
   }
 
+  const handleOpenAutoFocus = (event: Event): void => {
+    event.preventDefault()
+    focusSearchInput(searchInputRef)
+  }
+
   return {
     query,
     activeIndex,
@@ -267,6 +291,7 @@ function usePaletteState(
     groups,
     executeAction,
     handleQueryChange,
+    handleOpenAutoFocus,
     handleInputKeyDown: (event: KeyboardEvent<HTMLInputElement>) =>
       dispatchPaletteKeyDown(event, activeIndex, orderedActions, setActiveIndex, executeAction),
   }
@@ -297,10 +322,8 @@ export function CommandPalette(props: CommandPaletteProps): JSX.Element {
                   asChild
                   forceMount
                   aria-label={PALETTE_DIALOG_TITLE}
-                  onOpenAutoFocus={(event) => {
-                    event.preventDefault()
-                    palette.searchInputRef.current?.focus({ preventScroll: true })
-                  }}
+                  onOpenAutoFocus={palette.handleOpenAutoFocus}
+                  {...STUDIO_PORTAL_SAFE_DIALOG_EVENTS}
                 >
                   <motion.div
                     variants={MODAL_PANEL_VARIANTS}
