@@ -72,6 +72,11 @@ const SHORT_BUSY_TIMEOUT_MS = 60
 const LONG_STALE_TIMEOUT_MS = 60_000
 const HTTP_STATUS_SERVICE_UNAVAILABLE = 503
 const FROZEN_BACKUP_ISO = '2026-12-09T18:32:45.123Z'
+const TRANSIENT_EPERM_FAILURES = 2
+const STALE_LOCK_PID = 999_999
+const FS_OPEN_EXCLUSIVE_FLAG = 'wx'
+const FS_ERROR_EPERM = 'EPERM'
+const FS_ERROR_EACCES = 'EACCES'
 
 const EXPECTED_CORE_INDEX_NAMES = [
   'idx_schema_migrations_applied',
@@ -215,6 +220,22 @@ async function seedCoreUserAndSession(db: Kysely<DatabaseSchema>): Promise<void>
       updated_at: FIXED_TIMESTAMP_MS,
     })
     .execute()
+}
+
+function createFsError(code: string, message: string): NodeJS.ErrnoException {
+  const error = new Error(message) as NodeJS.ErrnoException
+  error.code = code
+  return error
+}
+
+function spyLockFileOpen(lockPath: string, onExclusiveOpen: () => void) {
+  const originalOpen = fs.promises.open.bind(fs.promises)
+  return vi.spyOn(fs.promises, 'open').mockImplementation(async (targetPath, flags) => {
+    if (targetPath === lockPath && flags === FS_OPEN_EXCLUSIVE_FLAG) {
+      onExclusiveOpen()
+    }
+    return originalOpen(targetPath, flags)
+  })
 }
 
 function createSyntheticCoreMigration(sequenceNumber: number): MigrationDefinition {
@@ -837,7 +858,7 @@ describe('SHA-256 Tamper Detection, Validation & SQLite VACUUM INTO Rolling Back
     fs.writeFileSync(
       lockPath,
       JSON.stringify({
-        pid: 999_999,
+        pid: STALE_LOCK_PID,
         scope: CORE_MIGRATION_SCOPE,
         createdAt: Date.now() - STALE_LOCK_AGE_MS,
         token: 'stale-owner',
@@ -877,6 +898,81 @@ describe('SHA-256 Tamper Detection, Validation & SQLite VACUUM INTO Rolling Back
       expect(fs.existsSync(lockPath)).toBe(true)
     } finally {
       fs.rmSync(lockPath, { force: true })
+    }
+  })
+
+  it('D09: retries transient Windows EPERM lock contention in a writable directory and fails fast when unwritable', async () => {
+    const { dbPath } = createTempDbPath()
+    const lockPath = `${dbPath}.migrate.lock`
+    const lockDir = path.dirname(lockPath)
+    const conn = createSqliteConnection({ filename: dbPath })
+    openConnections.push(conn)
+
+    // 1. Transient EPERM on open(lockPath, 'wx') while parent dir is writable -> succeeds on retry
+    let transientFailuresRemaining = TRANSIENT_EPERM_FAILURES
+    const openSpy = spyLockFileOpen(lockPath, () => {
+      if (transientFailuresRemaining > 0) {
+        transientFailuresRemaining -= 1
+        throw createFsError(FS_ERROR_EPERM, `EPERM: operation not permitted, open '${lockPath}'`)
+      }
+    })
+    try {
+      const report = await createRunner(conn).runCoreMigrations()
+      expect(report.applied).toEqual(['0001_init_core'])
+      expect(transientFailuresRemaining).toBe(0)
+      expect(fs.existsSync(lockPath)).toBe(false)
+    } finally {
+      openSpy.mockRestore()
+    }
+
+    // 2. Persistent transient EPERM exceeding busyTimeoutMs -> MigrationError preserving cause
+    const persistentErr = createFsError(FS_ERROR_EPERM, 'persistent delete pending lock')
+    const persistentOpenSpy = spyLockFileOpen(lockPath, () => {
+      throw persistentErr
+    })
+    try {
+      const timeoutError = await expectAsyncMigrationError(
+        () =>
+          createRunner(conn, {
+            busyTimeoutMs: SHORT_BUSY_TIMEOUT_MS,
+            staleLockTimeoutMs: LONG_STALE_TIMEOUT_MS,
+          }).runCoreMigrations(),
+        MigrationErrorCode.EXECUTION_FAILED,
+        HTTP_STATUS_SERVICE_UNAVAILABLE,
+      )
+      expect(timeoutError.retryable).toBe(true)
+      expect(timeoutError.cause).toBe(persistentErr)
+    } finally {
+      persistentOpenSpy.mockRestore()
+    }
+
+    // 3. Genuinely unwritable parent directory -> access(W_OK) fails fast without retrying
+    const originalAccess = fs.promises.access.bind(fs.promises)
+    let unwritableOpenCalls = 0
+    const unwritableErr = createFsError(
+      FS_ERROR_EACCES,
+      `EACCES: permission denied, access '${lockDir}'`,
+    )
+    const unwritableOpenSpy = spyLockFileOpen(lockPath, () => {
+      unwritableOpenCalls += 1
+      throw createFsError(FS_ERROR_EPERM, `EPERM: operation not permitted, open '${lockPath}'`)
+    })
+    const accessSpy = vi
+      .spyOn(fs.promises, 'access')
+      .mockImplementation(async (targetPath, mode) => {
+        if (targetPath === lockDir && mode === fs.constants.W_OK) {
+          throw unwritableErr
+        }
+        return originalAccess(targetPath, mode)
+      })
+    try {
+      await expect(
+        createRunner(conn, { busyTimeoutMs: LONG_STALE_TIMEOUT_MS }).runCoreMigrations(),
+      ).rejects.toBe(unwritableErr)
+      expect(unwritableOpenCalls).toBe(1)
+    } finally {
+      accessSpy.mockRestore()
+      unwritableOpenSpy.mockRestore()
     }
   })
 })
