@@ -69,12 +69,16 @@ export interface ImageContentBlock {
   readonly dataBase64?: string
 }
 
-/** File attachment block pointing to an opaque file reference. */
+/** File attachment block pointing to an opaque file reference, optional inline text, or inline base64 payload. */
 export interface FileContentBlock {
   readonly type: 'file'
   readonly mimeType: string
   readonly name: string
   readonly ref: string
+  /** Optional decoded UTF-8 text payload injected inline for text-based attachments. */
+  readonly textContent?: string
+  /** Optional raw base64 payload for binary document attachments (such as PDF). */
+  readonly dataBase64?: string
 }
 
 /** Structured tool invocation emitted by the model. */
@@ -317,16 +321,19 @@ export interface LlmServiceApi {
   complete(req: LlmStreamRequest): Promise<LlmCompleteResult>
 }
 
+const nonEmptyStringSchema = z.string().min(MIN_NON_EMPTY_STRING_LENGTH)
+const nonNegativeTokenCountSchema = z.number().int().min(MIN_NON_NEGATIVE_TOKENS)
+
 /**
  * Zod v4 schema validating mutually exclusive {@link TokenUsageBuckets}.
  */
 export const TokenUsageBucketsSchema: z.ZodType<TokenUsageBuckets> = z
   .object({
-    uncachedInput: z.number().int().min(MIN_NON_NEGATIVE_TOKENS),
-    cacheRead: z.number().int().min(MIN_NON_NEGATIVE_TOKENS),
-    cacheWrite: z.number().int().min(MIN_NON_NEGATIVE_TOKENS),
-    output: z.number().int().min(MIN_NON_NEGATIVE_TOKENS),
-    reasoning: z.number().int().min(MIN_NON_NEGATIVE_TOKENS),
+    uncachedInput: nonNegativeTokenCountSchema,
+    cacheRead: nonNegativeTokenCountSchema,
+    cacheWrite: nonNegativeTokenCountSchema,
+    output: nonNegativeTokenCountSchema,
+    reasoning: nonNegativeTokenCountSchema,
   })
   .strict()
 
@@ -347,7 +354,7 @@ export const ContentBlockSchema: z.ZodType<ContentBlock> = z.lazy(() =>
     z
       .object({
         type: z.literal(ContentBlockType.IMAGE),
-        mimeType: z.string().min(MIN_NON_EMPTY_STRING_LENGTH),
+        mimeType: nonEmptyStringSchema,
         url: z.string().optional(),
         dataBase64: z.string().optional(),
       })
@@ -355,24 +362,26 @@ export const ContentBlockSchema: z.ZodType<ContentBlock> = z.lazy(() =>
     z
       .object({
         type: z.literal(ContentBlockType.FILE),
-        mimeType: z.string().min(MIN_NON_EMPTY_STRING_LENGTH),
-        name: z.string().min(MIN_NON_EMPTY_STRING_LENGTH),
-        ref: z.string().min(MIN_NON_EMPTY_STRING_LENGTH),
+        mimeType: nonEmptyStringSchema,
+        name: nonEmptyStringSchema,
+        ref: nonEmptyStringSchema,
+        textContent: z.string().optional(),
+        dataBase64: z.string().optional(),
       })
       .strict(),
     z
       .object({
         type: z.literal(ContentBlockType.TOOL_USE),
-        id: z.string().min(MIN_NON_EMPTY_STRING_LENGTH),
-        name: z.string().min(MIN_NON_EMPTY_STRING_LENGTH),
+        id: nonEmptyStringSchema,
+        name: nonEmptyStringSchema,
         input: z.record(z.string(), z.unknown()),
-        continuationToken: z.string().min(MIN_NON_EMPTY_STRING_LENGTH).optional(),
+        continuationToken: nonEmptyStringSchema.optional(),
       })
       .strict(),
     z
       .object({
         type: z.literal(ContentBlockType.TOOL_RESULT),
-        toolUseId: z.string().min(MIN_NON_EMPTY_STRING_LENGTH),
+        toolUseId: nonEmptyStringSchema,
         content: z.array(ContentBlockSchema),
         isError: z.boolean(),
       })

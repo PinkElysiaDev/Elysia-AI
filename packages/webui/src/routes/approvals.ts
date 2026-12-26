@@ -60,8 +60,14 @@ const MIN_TEMPERATURE = 0
 const MAX_TEMPERATURE = 2
 const MAX_OUTPUT_TOKENS_LIMIT = 262_144
 const MAX_STEPS_LIMIT = 64
+const MAX_ALLOWED_TOOLS_COUNT = 256
 const MAX_DISABLED_TOOLS_COUNT = 256
+const MAX_CHAT_ATTACHMENTS_PER_TURN = 6
+const MAX_CHAT_ATTACHMENTS_TOTAL_BYTES = 3 * 1024 * 1024
+const MAX_SINGLE_TEXT_ATTACHMENT_CHARS = 512_000
+const MAX_CONTEXT_BLOCKS_PER_TURN = 16
 const AGENT_SERVICE_KEY = 'agent'
+const CONFIG_SERVICE_KEY = 'config'
 const DB_SERVICE_KEY = 'db'
 const IDENTITY_SERVICE_KEY = 'identity'
 const AGENT_APPROVALS_TABLE = 'agent_approvals'
@@ -72,7 +78,13 @@ const WEBUI_ACTOR_PREFIX = 'webui:'
 const WEBUI_BOT_ID = 'control-plane'
 const WEBUI_CHANNEL_ID = 'console'
 const WEBUI_OWNER_ADMIN_LEVEL = 100
+const WEBUI_UPLOAD_REF_PREFIX = 'webui-upload:'
+const WORKSPACE_CONTEXT_OPEN_TAG = '<workspace-context>'
+const WORKSPACE_CONTEXT_CLOSE_TAG = '</workspace-context>'
+const FORK_KEY_SEGMENT = ':fork:'
 const TEXT_CONTENT_BLOCK_TYPE = 'text' as const
+const IMAGE_CONTENT_BLOCK_TYPE = 'image' as const
+const FILE_CONTENT_BLOCK_TYPE = 'file' as const
 const DEFAULT_APPROVAL_RISK_LEVEL = 'high'
 const PENDING_APPROVAL_STATUS = 'pending'
 const APPROVED_APPROVAL_STATUS = 'approved'
@@ -122,17 +134,33 @@ const ApprovalsResolveOutputSchema = z
 
 const ReasoningEffortSchema = z.enum(['off', 'low', 'medium', 'high'])
 const InboxModeSchema = z.enum(['followup', 'steer'])
+const ChatAttachmentInputSchema = z
+  .object({
+    kind: z.enum([IMAGE_CONTENT_BLOCK_TYPE, FILE_CONTENT_BLOCK_TYPE]),
+    name: z.string().min(MIN_NON_EMPTY_LENGTH),
+    mimeType: z.string().min(MIN_NON_EMPTY_LENGTH),
+    sizeBytes: z.number().int().min(0),
+    dataBase64: z.string().optional(),
+    textContent: z.string().max(MAX_SINGLE_TEXT_ATTACHMENT_CHARS).optional(),
+  })
+  .strict()
 
 const AgentSubmitMessageInputSchema = z
   .object({
     sessionId: z.string().min(MIN_NON_EMPTY_LENGTH).optional(),
-    text: z.string().min(MIN_NON_EMPTY_LENGTH),
+    text: z.string(),
+    attachments: z.array(ChatAttachmentInputSchema).max(MAX_CHAT_ATTACHMENTS_PER_TURN).optional(),
+    contextBlocks: z.array(z.string()).max(MAX_CONTEXT_BLOCKS_PER_TURN).optional(),
     modelId: z.string().min(MIN_NON_EMPTY_LENGTH).optional(),
     systemPrompt: z.string().max(MAX_SYSTEM_PROMPT_CHARS).optional(),
     temperature: z.number().min(MIN_TEMPERATURE).max(MAX_TEMPERATURE).optional(),
     maxOutputTokens: z.number().int().min(1).max(MAX_OUTPUT_TOKENS_LIMIT).optional(),
     reasoningEffort: ReasoningEffortSchema.optional(),
     maxSteps: z.number().int().min(1).max(MAX_STEPS_LIMIT).optional(),
+    allowedTools: z
+      .array(z.string().min(MIN_NON_EMPTY_LENGTH))
+      .max(MAX_ALLOWED_TOOLS_COUNT)
+      .optional(),
     disabledTools: z
       .array(z.string().min(MIN_NON_EMPTY_LENGTH))
       .max(MAX_DISABLED_TOOLS_COUNT)
@@ -400,6 +428,45 @@ interface OptionalMemoryServiceLike {
   delete?(memoryId: string): Promise<boolean>
 }
 
+type SubmitTurnContentBlockLike =
+  | { readonly type: 'text'; readonly text: string }
+  | { readonly type: 'image'; readonly mimeType: string; readonly dataBase64?: string }
+  | {
+      readonly type: 'file'
+      readonly mimeType: string
+      readonly name: string
+      readonly ref: string
+      readonly textContent?: string
+      readonly dataBase64?: string
+    }
+
+interface OptionalWebuiAssistantConfigLike {
+  readonly systemPrompt?: string
+  readonly modelId?: string
+  readonly allowedTools?: readonly string[]
+  readonly disabledTools?: readonly string[]
+}
+
+interface OptionalConfigSnapshotForAssistantLike {
+  getSnapshot?(): {
+    readonly data?: {
+      readonly webui?: {
+        readonly assistant?: OptionalWebuiAssistantConfigLike
+      }
+    }
+  }
+}
+
+interface OptionalIdentityServiceLike {
+  resolveOrCreateAccount?(input: {
+    readonly platform: string
+    readonly platformUid: string
+    readonly displayName: string
+    readonly isBot?: boolean
+  }): Promise<{ readonly id: string; readonly level: number }>
+  setUserLevel?(userId: string, level: number): Promise<void>
+}
+
 interface OptionalAgentServiceLike {
   listPendingApprovals?(filter?: {
     readonly sessionId?: string
@@ -441,7 +508,7 @@ interface OptionalAgentServiceLike {
   }): Promise<{ readonly id: string }>
   submitTurn(input: {
     readonly sessionId: string
-    readonly content: readonly { readonly type: 'text'; readonly text: string }[]
+    readonly content: readonly SubmitTurnContentBlockLike[]
     readonly principal: {
       readonly userId: string | null
       readonly displayName: string
@@ -454,6 +521,7 @@ interface OptionalAgentServiceLike {
     readonly maxOutputTokens?: number
     readonly reasoningEffort?: ControlPlaneReasoningEffort
     readonly maxSteps?: number
+    readonly allowedTools?: readonly string[]
     readonly disabledTools?: readonly string[]
     readonly isMemoryEnabled?: boolean
     readonly inboxMode?: ControlPlaneInboxMode
@@ -734,16 +802,6 @@ function registerApprovalsResolveRpc(deps: BuiltinRpcRegistrationDeps): Disposab
   })
 }
 
-interface OptionalIdentityServiceLike {
-  resolveOrCreateAccount?(input: {
-    readonly platform: string
-    readonly platformUid: string
-    readonly displayName: string
-    readonly isBot?: boolean
-  }): Promise<{ readonly id: string; readonly level: number }>
-  setUserLevel?(userId: string, level: number): Promise<void>
-}
-
 async function resolveWebuiOwnerUserId(
   ctx: Context,
   principal: { readonly id: string; readonly username: string },
@@ -764,21 +822,133 @@ async function resolveWebuiOwnerUserId(
   return account.id
 }
 
-function buildOptionalSubmitTurnTuning(input: AgentSubmitMessagePayload) {
-  const trimmedSystemPrompt = input.systemPrompt?.trim()
+function readWebuiAssistantBaseline(ctx: Context): OptionalWebuiAssistantConfigLike | undefined {
+  const configService = probeOptionalService<OptionalConfigSnapshotForAssistantLike>(
+    ctx,
+    CONFIG_SERVICE_KEY,
+  )
+  return configService?.getSnapshot?.()?.data?.webui?.assistant
+}
+
+function readNonEmptyTrimmed(value: string | undefined): string | undefined {
+  const trimmed = value?.trim()
+  return trimmed !== undefined && trimmed.length > 0 ? trimmed : undefined
+}
+
+function assertSubmitAttachmentBudget(
+  attachments: NonNullable<AgentSubmitMessagePayload['attachments']>,
+): void {
+  let totalAttachmentBytes = 0
+  for (const attachment of attachments) {
+    totalAttachmentBytes += attachment.sizeBytes
+  }
+  if (totalAttachmentBytes > MAX_CHAT_ATTACHMENTS_TOTAL_BYTES) {
+    throw createWebuiError({
+      code: WebuiErrorCode.RPC_INVALID_INPUT,
+      message: `Attachments exceed the ${String(MAX_CHAT_ATTACHMENTS_TOTAL_BYTES)} byte per-turn budget`,
+      httpStatus: WebuiHttpStatus.BAD_REQUEST,
+    })
+  }
+}
+
+function buildAttachmentContentBlock(
+  attachment: NonNullable<AgentSubmitMessagePayload['attachments']>[number],
+): SubmitTurnContentBlockLike {
+  if (attachment.kind === IMAGE_CONTENT_BLOCK_TYPE) {
+    return {
+      type: IMAGE_CONTENT_BLOCK_TYPE,
+      mimeType: attachment.mimeType,
+      ...(attachment.dataBase64 !== undefined ? { dataBase64: attachment.dataBase64 } : {}),
+    }
+  }
   return {
-    ...(input.modelId !== undefined ? { modelId: input.modelId } : {}),
-    ...(trimmedSystemPrompt !== undefined && trimmedSystemPrompt.length > 0
-      ? { systemSections: [trimmedSystemPrompt] }
-      : {}),
+    type: FILE_CONTENT_BLOCK_TYPE,
+    mimeType: attachment.mimeType,
+    name: attachment.name,
+    ref: `${WEBUI_UPLOAD_REF_PREFIX}${attachment.name}`,
+    ...(attachment.textContent !== undefined ? { textContent: attachment.textContent } : {}),
+    ...(attachment.dataBase64 !== undefined ? { dataBase64: attachment.dataBase64 } : {}),
+  }
+}
+
+function validateAndBuildSubmitContent(
+  input: AgentSubmitMessagePayload,
+): SubmitTurnContentBlockLike[] {
+  const attachments = input.attachments ?? []
+  assertSubmitAttachmentBudget(attachments)
+
+  const contextBlocks = (input.contextBlocks ?? [])
+    .map((block) => block.trim())
+    .filter((block) => block.length > 0)
+  const hasText = input.text.trim().length > 0
+  if (!hasText && attachments.length === 0 && contextBlocks.length === 0) {
+    throw createWebuiError({
+      code: WebuiErrorCode.RPC_INVALID_INPUT,
+      message: 'Message must include non-empty text, at least one attachment, or a context block',
+      httpStatus: WebuiHttpStatus.BAD_REQUEST,
+    })
+  }
+
+  const content: SubmitTurnContentBlockLike[] = contextBlocks.map((block) => ({
+    type: TEXT_CONTENT_BLOCK_TYPE,
+    text: `${WORKSPACE_CONTEXT_OPEN_TAG}\n${block}\n${WORKSPACE_CONTEXT_CLOSE_TAG}`,
+  }))
+  for (const attachment of attachments) {
+    content.push(buildAttachmentContentBlock(attachment))
+  }
+  if (hasText) {
+    content.push({ type: TEXT_CONTENT_BLOCK_TYPE, text: input.text })
+  }
+  return content
+}
+
+function buildOptionalSubmitTurnTuning(
+  input: AgentSubmitMessagePayload,
+  assistantBaseline: OptionalWebuiAssistantConfigLike | undefined,
+) {
+  const effectiveSystemPrompt =
+    readNonEmptyTrimmed(input.systemPrompt) ?? readNonEmptyTrimmed(assistantBaseline?.systemPrompt)
+  const effectiveModelId = input.modelId ?? readNonEmptyTrimmed(assistantBaseline?.modelId)
+  const baselineAllowedTools =
+    assistantBaseline?.allowedTools !== undefined && assistantBaseline.allowedTools.length > 0
+      ? assistantBaseline.allowedTools
+      : undefined
+  const effectiveAllowedTools = input.allowedTools ?? baselineAllowedTools
+  const mergedDisabledTools = [
+    ...new Set([...(assistantBaseline?.disabledTools ?? []), ...(input.disabledTools ?? [])]),
+  ]
+
+  return {
+    ...(effectiveModelId !== undefined ? { modelId: effectiveModelId } : {}),
+    ...(effectiveSystemPrompt !== undefined ? { systemSections: [effectiveSystemPrompt] } : {}),
     ...(input.temperature !== undefined ? { temperature: input.temperature } : {}),
     ...(input.maxOutputTokens !== undefined ? { maxOutputTokens: input.maxOutputTokens } : {}),
     ...(input.reasoningEffort !== undefined ? { reasoningEffort: input.reasoningEffort } : {}),
     ...(input.maxSteps !== undefined ? { maxSteps: input.maxSteps } : {}),
-    ...(input.disabledTools !== undefined ? { disabledTools: input.disabledTools } : {}),
+    ...(effectiveAllowedTools !== undefined ? { allowedTools: effectiveAllowedTools } : {}),
+    ...(mergedDisabledTools.length > 0 ? { disabledTools: mergedDisabledTools } : {}),
     ...(input.isMemoryEnabled !== undefined ? { isMemoryEnabled: input.isMemoryEnabled } : {}),
     ...(input.inboxMode !== undefined ? { inboxMode: input.inboxMode } : {}),
   }
+}
+
+async function resolveOrCreateWebuiSessionId(
+  agent: OptionalAgentServiceLike,
+  explicitSessionId: string | undefined,
+  principalId: string,
+  resolvedUserId: string,
+  modelId: string | undefined,
+): Promise<string> {
+  if (explicitSessionId !== undefined) return explicitSessionId
+  const createdSession = await agent.createSession({
+    conversationKey: `${WEBUI_PLATFORM_ID}:${principalId}:${String(Date.now())}`,
+    platform: WEBUI_PLATFORM_ID,
+    botId: WEBUI_BOT_ID,
+    channelId: WEBUI_CHANNEL_ID,
+    ownerUserId: resolvedUserId,
+    modelId,
+  })
+  return createdSession.id
 }
 
 function registerAgentSubmitMessageRpc(deps: BuiltinRpcRegistrationDeps): Disposable {
@@ -791,30 +961,28 @@ function registerAgentSubmitMessageRpc(deps: BuiltinRpcRegistrationDeps): Dispos
     input: AgentSubmitMessageInputSchema,
     output: AgentSubmitMessageOutputSchema,
     handler: async (input, rpcCtx) => {
+      const content = validateAndBuildSubmitContent(input)
+      const assistantBaseline = readWebuiAssistantBaseline(deps.ctx)
+      const tuning = buildOptionalSubmitTurnTuning(input, assistantBaseline)
       const agent = requireOptionalService<OptionalAgentServiceLike>(deps.ctx, AGENT_SERVICE_KEY)
       const resolvedUserId = await resolveWebuiOwnerUserId(deps.ctx, rpcCtx.principal)
-      const sessionId =
-        input.sessionId ??
-        (
-          await agent.createSession({
-            conversationKey: `${WEBUI_PLATFORM_ID}:${rpcCtx.principal.id}:${String(Date.now())}`,
-            platform: WEBUI_PLATFORM_ID,
-            botId: WEBUI_BOT_ID,
-            channelId: WEBUI_CHANNEL_ID,
-            ownerUserId: resolvedUserId,
-            modelId: input.modelId,
-          })
-        ).id
+      const sessionId = await resolveOrCreateWebuiSessionId(
+        agent,
+        input.sessionId,
+        rpcCtx.principal.id,
+        resolvedUserId,
+        tuning.modelId,
+      )
       const turnHandle = await agent.submitTurn({
         sessionId,
-        content: [{ type: TEXT_CONTENT_BLOCK_TYPE, text: input.text }],
+        content,
         principal: {
           userId: resolvedUserId,
           displayName: rpcCtx.principal.username,
           role: rpcCtx.principal.role,
           isAdmin: true,
         },
-        ...buildOptionalSubmitTurnTuning(input),
+        ...tuning,
         filterContext: {
           platform: WEBUI_PLATFORM_ID,
           scene: FilterScene.WEBUI,
@@ -1050,7 +1218,7 @@ function registerAgentForkSessionRpc(deps: BuiltinRpcRegistrationDeps): Disposab
       }
       const source = mapAgentSessionSummary(sourceRecord)
       const forked = await agent.forkSession(input.sessionId, {
-        conversationKey: `${source.conversationKey}:fork:${String(Date.now())}`,
+        conversationKey: `${source.conversationKey}${FORK_KEY_SEGMENT}${String(Date.now())}`,
         platform: source.platform,
         botId: source.botId,
         channelId: source.channelId,

@@ -104,10 +104,23 @@ const SCHEMA_UI_MODE = 'schema' as const
 const WEBUI_ACTOR_PREFIX = 'webui:'
 const PLUGIN_LLM_ENTRY_ID = 'llm'
 const PLUGIN_LLM_SHORTHAND = 'llm'
+const LLM_SERVICE_KEY = 'llm'
+const DB_SERVICE_KEY = 'db'
+const AGENT_SERVICE_KEY = 'agent'
+const OFFICIAL_PLUGIN_PACKAGE_PREFIX = '@elysia-ai/plugin-'
+const COMMUNITY_PLUGIN_PACKAGE_PREFIX = 'elysia-ai-plugin-'
+const MCP_APPS_ROUTE_PREFIX = '/apps'
+const PLUGIN_UI_ROUTE_PREFIX = '/api/plugin-ui'
+const CONFIGURED_SORT_RANK = 0
+const UNCONFIGURED_SORT_RANK = 1
+const MODEL_ID_SEPARATOR = '/'
 const FALLBACK_ENTRY_ID = 'plugin'
 const OFFICIAL_PLUGIN_PREFIX_PATTERN = /^@elysia-ai\/plugin-/
 const SCOPED_COMMUNITY_PLUGIN_PREFIX_PATTERN = /^@[^/]+\/elysia-ai-plugin-/
 const COMMUNITY_PLUGIN_PREFIX_PATTERN = /^elysia-ai-plugin-/
+const EDGE_HYPHENS_PATTERN = /^-+|-+$/g
+const LEADING_NON_ALNUM_PATTERN = /^[^a-z0-9]+/
+const TRAILING_SOURCE_PUNCTUATION_PATTERN = /[-._]+$/
 const LEGACY_LLM_SOURCE_KEYS: ReadonlySet<string> = new Set([
   'sourceId',
   'displayName',
@@ -574,6 +587,8 @@ const PluginsUninstallOutputSchema = z
 const LlmListModelsOutputSchema = z
   .object({
     defaultModel: z.string(),
+    configuredDefaultModel: z.string().optional(),
+    isConfiguredDefaultOnline: z.boolean().optional(),
     items: z.array(
       z
         .object({
@@ -783,7 +798,7 @@ function readLiveLlmModels(deps: BuiltinRpcRegistrationDeps): {
   readonly hasLlmService: boolean
   readonly models: readonly OptionalLlmModelLike[]
 } {
-  const llm = probeOptionalService<OptionalLlmServiceLike>(deps.ctx, 'llm')
+  const llm = probeOptionalService<OptionalLlmServiceLike>(deps.ctx, LLM_SERVICE_KEY)
   const hasLlmService = llm !== undefined
   const models = hasLlmService && typeof llm.listModels === 'function' ? llm.listModels() : []
   return { hasLlmService, models }
@@ -826,9 +841,9 @@ function canonicalizeEntryPluginName(
   if (installedByName.has(specifier)) return specifier
   const systemSpec = findSystemPluginBridgeSpec(specifier)
   if (systemSpec !== undefined) return systemSpec.packageName
-  const officialCandidate = `@elysia-ai/plugin-${specifier}`
+  const officialCandidate = `${OFFICIAL_PLUGIN_PACKAGE_PREFIX}${specifier}`
   if (installedByName.has(officialCandidate)) return officialCandidate
-  const communityCandidate = `elysia-ai-plugin-${specifier}`
+  const communityCandidate = `${COMMUNITY_PLUGIN_PACKAGE_PREFIX}${specifier}`
   if (installedByName.has(communityCandidate)) return communityCandidate
   return specifier
 }
@@ -863,10 +878,9 @@ function resolveCustomConfigEntryUrl(
   if (ui.mode === SCHEMA_UI_MODE || ui.entry === undefined) return undefined
   const cleanEntry = ui.entry.replace(LEADING_RELATIVE_SLASH_PATTERN, '')
   const encodedPackage = encodeURIComponent(packageName)
-  if (ui.sandbox === PluginUiSandbox.IFRAME_MCP) {
-    return `/apps/${encodedPackage}/${cleanEntry}`
-  }
-  return `/api/plugin-ui/${encodedPackage}/${cleanEntry}`
+  const routePrefix =
+    ui.sandbox === PluginUiSandbox.IFRAME_MCP ? MCP_APPS_ROUTE_PREFIX : PLUGIN_UI_ROUTE_PREFIX
+  return `${routePrefix}/${encodedPackage}/${cleanEntry}`
 }
 
 async function resolveProjectedSchemaWithFallback(
@@ -1031,8 +1045,8 @@ async function buildPluginCatalogItems(deps: BuiltinRpcRegistrationDeps): Promis
   }
 
   summaries.sort((left, right) => {
-    const leftSortRank = left.entries.length > 0 ? 0 : 1
-    const rightSortRank = right.entries.length > 0 ? 0 : 1
+    const leftSortRank = left.entries.length > 0 ? CONFIGURED_SORT_RANK : UNCONFIGURED_SORT_RANK
+    const rightSortRank = right.entries.length > 0 ? CONFIGURED_SORT_RANK : UNCONFIGURED_SORT_RANK
     if (left.isProtected !== right.isProtected) return left.isProtected ? -1 : 1
     if (leftSortRank !== rightSortRank) return leftSortRank - rightSortRank
     if (left.isOfficial !== right.isOfficial) return left.isOfficial ? -1 : 1
@@ -1044,24 +1058,24 @@ async function buildPluginCatalogItems(deps: BuiltinRpcRegistrationDeps): Promis
 
 async function findCatalogPluginItem(
   deps: BuiltinRpcRegistrationDeps,
-  items: readonly ControlPlaneInstalledPluginSummary[],
+  summaries: readonly ControlPlaneInstalledPluginSummary[],
   pluginOrEntryId: string,
 ): Promise<{
-  readonly item: ControlPlaneInstalledPluginSummary
+  readonly summary: ControlPlaneInstalledPluginSummary
   readonly selectedEntryId?: string
 } | null> {
-  const directMatch = items.find((item) => item.packageName === pluginOrEntryId)
-  if (directMatch !== undefined) return { item: directMatch }
+  const directMatch = summaries.find((summary) => summary.packageName === pluginOrEntryId)
+  if (directMatch !== undefined) return { summary: directMatch }
 
-  for (const item of items) {
-    const entry = item.entries.find((candidate) => candidate.id === pluginOrEntryId)
-    if (entry !== undefined) return { item, selectedEntryId: entry.id }
+  for (const summary of summaries) {
+    const entry = summary.entries.find((candidate) => candidate.id === pluginOrEntryId)
+    if (entry !== undefined) return { summary, selectedEntryId: entry.id }
   }
 
   const installed = await deps.ctx.loader.getInstalledPlugin(pluginOrEntryId)
   if (installed === null) return null
-  const installedMatch = items.find((item) => item.packageName === installed.packageName)
-  return installedMatch !== undefined ? { item: installedMatch } : null
+  const installedMatch = summaries.find((summary) => summary.packageName === installed.packageName)
+  return installedMatch !== undefined ? { summary: installedMatch } : null
 }
 
 function isMaskedSecretDescriptor(value: unknown): value is {
@@ -1085,7 +1099,7 @@ function readExistingEntryConfig(
   entryId: string,
 ): Readonly<Record<string, unknown>> {
   const entries = deps.ctx.config.getSnapshot().data.entries
-  const matched = entries.find((item) => item.id === entryId)
+  const matched = entries.find((entry) => entry.id === entryId)
   return matched && isPlainRecord(matched.config) ? matched.config : {}
 }
 
@@ -1111,7 +1125,7 @@ function restoreMaskedNode(incoming: unknown, existingRaw: unknown): unknown {
   }
   if (Array.isArray(incoming)) {
     const existingArray = Array.isArray(existingRaw) ? existingRaw : []
-    return incoming.map((item, idx) => restoreMaskedNode(item, existingArray[idx]))
+    return incoming.map((element, index) => restoreMaskedNode(element, existingArray[index]))
   }
   if (isPlainRecord(incoming)) {
     const existingRecord = isPlainRecord(existingRaw) ? existingRaw : {}
@@ -1182,7 +1196,7 @@ function deriveDefaultEntryId(packageName: string, existingIds: ReadonlySet<stri
     .replace(SCOPED_COMMUNITY_PLUGIN_PREFIX_PATTERN, '')
     .replace(COMMUNITY_PLUGIN_PREFIX_PATTERN, '')
     .replace(SAFE_ENTRY_ID_SANITIZER, '-')
-    .replace(/^-+|-+$/g, '')
+    .replace(EDGE_HYPHENS_PATTERN, '')
   const baseId = stripped.length > 0 ? stripped : FALLBACK_ENTRY_ID
   return buildUniqueEntryId(baseId, existingIds)
 }
@@ -1204,35 +1218,35 @@ function resolveNamedCredentialRef(
     : { missingMessage: `环境变量 "${ref}" 未设置或为空，无法拉取模型列表` }
 }
 
+function resolveCredentialRefOrThrow(
+  deps: BuiltinRpcRegistrationDeps,
+  source: typeof SECRET_SOURCE_KIND | typeof ENV_SOURCE_KIND,
+  ref: string,
+): string {
+  const resolved = resolveNamedCredentialRef(deps, source, ref)
+  if (resolved.value === undefined) {
+    throw createWebuiError({
+      code: WebuiErrorCode.RPC_INVALID_INPUT,
+      message: resolved.missingMessage ?? '',
+      httpStatus: WebuiHttpStatus.BAD_REQUEST,
+    })
+  }
+  return resolved.value
+}
+
 function resolveMaybeSecretApiKey(
   deps: BuiltinRpcRegistrationDeps,
   rawApiKey: string | undefined,
 ): string | undefined {
-  const trimmed = rawApiKey?.trim() ?? ''
-  if (trimmed.length === 0) return undefined
+  const trimmed = readNonEmptyString(rawApiKey)
+  if (trimmed === undefined) return undefined
   const secretMatch = SECRET_REF_PATTERN.exec(trimmed)
   if (secretMatch?.[1] !== undefined) {
-    const resolved = resolveNamedCredentialRef(deps, SECRET_SOURCE_KIND, secretMatch[1])
-    if (resolved.value === undefined) {
-      throw createWebuiError({
-        code: WebuiErrorCode.RPC_INVALID_INPUT,
-        message: resolved.missingMessage ?? '',
-        httpStatus: WebuiHttpStatus.BAD_REQUEST,
-      })
-    }
-    return resolved.value
+    return resolveCredentialRefOrThrow(deps, SECRET_SOURCE_KIND, secretMatch[1])
   }
   const envMatch = ENV_REF_PATTERN.exec(trimmed)
   if (envMatch?.[1] !== undefined) {
-    const resolved = resolveNamedCredentialRef(deps, ENV_SOURCE_KIND, envMatch[1])
-    if (resolved.value === undefined) {
-      throw createWebuiError({
-        code: WebuiErrorCode.RPC_INVALID_INPUT,
-        message: resolved.missingMessage ?? '',
-        httpStatus: WebuiHttpStatus.BAD_REQUEST,
-      })
-    }
-    return resolved.value
+    return resolveCredentialRefOrThrow(deps, ENV_SOURCE_KIND, envMatch[1])
   }
   return trimmed
 }
@@ -1421,6 +1435,15 @@ interface DiscoveryEndpointTarget {
   readonly discoveryCompiled: CompiledProtocol
 }
 
+function applyExtraHeadersToOperation(
+  operation: ProtocolOperationSpec,
+  extraHeaders: Readonly<Record<string, string>> | undefined,
+): ProtocolOperationSpec {
+  return extraHeaders !== undefined
+    ? mergeOperationTransportOverrides(operation, { headers: extraHeaders })
+    : operation
+}
+
 function prepareDiscoveryEndpoint(input: {
   readonly protocol: string
   readonly baseUrl: string
@@ -1433,14 +1456,10 @@ function prepareDiscoveryEndpoint(input: {
   const normalizedBaseUrl = normalizeUserOriginBaseUrl(input.baseUrl, resolved.modelsOperation.path)
   const extraHeaders = buildDiscoveryExtraHeaders(input.organization, input.headers)
 
-  let effectiveOperation = resolved.modelsOperation
+  let effectiveOperation: ProtocolOperationSpec
   let endpoint: string
   try {
-    if (extraHeaders !== undefined) {
-      effectiveOperation = mergeOperationTransportOverrides(resolved.modelsOperation, {
-        headers: extraHeaders,
-      })
-    }
+    effectiveOperation = applyExtraHeadersToOperation(resolved.modelsOperation, extraHeaders)
     endpoint = resolveTargetUrl(normalizedBaseUrl, effectiveOperation).toString()
   } catch (error: unknown) {
     throw createWebuiError({
@@ -1571,12 +1590,10 @@ function buildMatrixProtocolEntries(params: {
         candidateBaseUrl !== undefined
           ? normalizeUserOriginBaseUrl(candidateBaseUrl, resolved.modelsOperation.path)
           : undefined
-      const effectiveOperation =
-        params.extraHeaders !== undefined
-          ? mergeOperationTransportOverrides(resolved.modelsOperation, {
-              headers: params.extraHeaders,
-            })
-          : resolved.modelsOperation
+      const effectiveOperation = applyExtraHeadersToOperation(
+        resolved.modelsOperation,
+        params.extraHeaders,
+      )
       if (normalizedBaseUrl !== undefined) {
         previewUrls.push(resolveTargetUrl(normalizedBaseUrl, effectiveOperation).toString())
       }
@@ -1673,7 +1690,7 @@ function buildMatrixFetchEndpoints(params: {
 
 function buildMatrixDiscoveryResult(params: {
   readonly endpointUrl: string
-  readonly ok: boolean
+  readonly isOk: boolean
   readonly models: readonly LlmMatrixDiscoveredModel[]
   readonly warnings: readonly LlmDiscoverWarningItem[]
 }) {
@@ -1687,7 +1704,7 @@ function buildMatrixDiscoveryResult(params: {
   return {
     endpoint: params.endpointUrl,
     items,
-    ok: params.ok,
+    ok: params.isOk,
     endpointUrl: params.endpointUrl,
     models: params.models.map((model) => ({ ...model })),
     ...(params.warnings.length > 0
@@ -1703,7 +1720,7 @@ function buildFailedMatrixDiscoveryResult(
 ) {
   return buildMatrixDiscoveryResult({
     endpointUrl,
-    ok: false,
+    isOk: false,
     models: [],
     warnings: warnings.length > 0 ? warnings : [{ endpointUrl, error: fallbackError }],
   })
@@ -1751,6 +1768,78 @@ function createDiscoveryTransportAndSignal(
       canAllowLoopback: true,
     }),
     signal: AbortSignal.any([parentSignal, AbortSignal.timeout(timeoutMs)]),
+  }
+}
+
+async function runMatrixDiscoveryWithTransport(params: {
+  readonly deps: BuiltinRpcRegistrationDeps
+  readonly defaultBaseUrl?: string
+  readonly fallbackApiKey?: string
+  readonly protocolEntries: readonly DiscoveryProtocolEntry[]
+  readonly fetchEndpoints: readonly DiscoveryFetchEndpoint[]
+  readonly hasKeyInput: boolean
+  readonly keySlots: readonly DiscoveryKeyEntry[]
+  readonly modelProtocolById: ReadonlyMap<string, string>
+  readonly summaryEndpoint: string
+  readonly warnings: LlmDiscoverWarningItem[]
+  readonly parentSignal: AbortSignal
+  readonly timeoutMs: number
+}) {
+  const { transport, signal } = createDiscoveryTransportAndSignal(
+    params.parentSignal,
+    params.timeoutMs,
+  )
+
+  try {
+    const discovery = await discoverSourceModels({
+      sourceName: DEFAULT_CUSTOM_SOURCE_NAME,
+      baseUrl: params.defaultBaseUrl,
+      apiKey: params.fallbackApiKey,
+      protocols: [...params.protocolEntries],
+      ...(params.fetchEndpoints.length > 0 ? { fetchEndpoints: [...params.fetchEndpoints] } : {}),
+      ...(params.hasKeyInput ? { keys: [...params.keySlots] } : {}),
+      transport,
+      signal,
+    })
+
+    appendMatrixDiscoveryOutcomeWarnings(
+      params.deps,
+      discovery,
+      params.summaryEndpoint,
+      params.warnings,
+    )
+
+    const models = discovery.models
+      .map((model) => {
+        const protocol = params.modelProtocolById.get(model.id)
+        return Object.freeze({
+          id: model.id,
+          name: readNonEmptyString(model.name) ?? model.id,
+          ...(protocol !== undefined ? { protocol } : {}),
+        })
+      })
+      .sort((left, right) => left.id.localeCompare(right.id))
+
+    return buildMatrixDiscoveryResult({
+      endpointUrl: params.summaryEndpoint,
+      isOk: true,
+      models,
+      warnings: params.warnings,
+    })
+  } catch (error: unknown) {
+    const safeError = params.deps.redactor.redactString(formatErrorMessage(error))
+    const status = extractHttpStatusFromMessage(safeError)
+    params.warnings.push({
+      endpointUrl: params.summaryEndpoint,
+      ...(status !== undefined ? { status } : {}),
+      error: safeError,
+    })
+    return buildMatrixDiscoveryResult({
+      endpointUrl: params.summaryEndpoint,
+      isOk: false,
+      models: [],
+      warnings: params.warnings,
+    })
   }
 }
 
@@ -1830,54 +1919,20 @@ async function executeMatrixModelDiscovery(
   }
 
   const fallbackApiKey = hasKeyInput ? undefined : resolveMaybeSecretApiKey(deps, input.apiKey)
-  const { transport, signal } = createDiscoveryTransportAndSignal(parentSignal, timeoutMs)
-
-  try {
-    const discovery = await discoverSourceModels({
-      sourceName: DEFAULT_CUSTOM_SOURCE_NAME,
-      baseUrl: defaultBaseUrl,
-      apiKey: fallbackApiKey,
-      protocols: protocolEntries,
-      ...(fetchEndpoints.length > 0 ? { fetchEndpoints } : {}),
-      ...(hasKeyInput ? { keys: keySlots } : {}),
-      transport,
-      signal,
-    })
-
-    appendMatrixDiscoveryOutcomeWarnings(deps, discovery, summaryEndpoint, warnings)
-
-    const models = discovery.models
-      .map((model) => {
-        const protocol = modelProtocolById.get(model.id)
-        return Object.freeze({
-          id: model.id,
-          name: readNonEmptyString(model.name) ?? model.id,
-          ...(protocol !== undefined ? { protocol } : {}),
-        })
-      })
-      .sort((left, right) => left.id.localeCompare(right.id))
-
-    return buildMatrixDiscoveryResult({
-      endpointUrl: summaryEndpoint,
-      ok: true,
-      models,
-      warnings,
-    })
-  } catch (error: unknown) {
-    const safeError = deps.redactor.redactString(formatErrorMessage(error))
-    const status = extractHttpStatusFromMessage(safeError)
-    warnings.push({
-      endpointUrl: summaryEndpoint,
-      ...(status !== undefined ? { status } : {}),
-      error: safeError,
-    })
-    return buildMatrixDiscoveryResult({
-      endpointUrl: summaryEndpoint,
-      ok: false,
-      models: [],
-      warnings,
-    })
-  }
+  return runMatrixDiscoveryWithTransport({
+    deps,
+    defaultBaseUrl,
+    fallbackApiKey,
+    protocolEntries,
+    fetchEndpoints,
+    hasKeyInput,
+    keySlots,
+    modelProtocolById,
+    summaryEndpoint,
+    warnings,
+    parentSignal,
+    timeoutMs,
+  })
 }
 
 async function fetchDiscoveredModels(
@@ -1959,8 +2014,8 @@ function sanitizeSourceIdSlug(raw: string): string {
     .trim()
     .toLowerCase()
     .replace(SOURCE_ID_SLUG_SANITIZER, '-')
-    .replace(/^[^a-z0-9]+/, '')
-    .replace(/[-._]+$/, '')
+    .replace(LEADING_NON_ALNUM_PATTERN, '')
+    .replace(TRAILING_SOURCE_PUNCTUATION_PATTERN, '')
     .slice(0, SOURCE_ID_MAX_LENGTH)
   return SOURCE_ID_PATTERN.test(cleaned) ? cleaned : ''
 }
@@ -1970,12 +2025,13 @@ function deriveQuickSetupSourceId(
   parsedUrl: URL,
   explicitSourceId: string | undefined,
 ): string {
-  if (explicitSourceId !== undefined && explicitSourceId.trim().length > 0) {
-    const slug = sanitizeSourceIdSlug(explicitSourceId)
+  const trimmedExplicit = readNonEmptyString(explicitSourceId)
+  if (trimmedExplicit !== undefined) {
+    const slug = sanitizeSourceIdSlug(trimmedExplicit)
     if (slug.length === 0) {
       throw createWebuiError({
         code: WebuiErrorCode.RPC_INVALID_INPUT,
-        message: `sourceId "${explicitSourceId}" 格式无效，仅支持小写字母、数字及 ._-`,
+        message: `sourceId "${trimmedExplicit}" 格式无效，仅支持小写字母、数字及 ._-`,
         httpStatus: WebuiHttpStatus.BAD_REQUEST,
       })
     }
@@ -2053,7 +2109,7 @@ async function resolveQuickSetupModels(
     )
     const discoveredIds = normalizeQuickSetupModelList(
       sourceId,
-      discovered.items.slice(0, QUICK_SETUP_MAX_DISCOVERED_MODELS).map((item) => item.id),
+      discovered.items.slice(0, QUICK_SETUP_MAX_DISCOVERED_MODELS).map((model) => model.id),
       undefined,
     )
     if (discoveredIds.length > 0) return discoveredIds as [string, ...string[]]
@@ -2525,8 +2581,8 @@ async function buildAgentOnboardingStatus(
   const { installedByName, runtimeById } = await loadPluginRuntimeIndex(deps)
   const configuredProviders = collectConfiguredLlmProviders(entries, installedByName, runtimeById)
 
-  const hasDb = probeOptionalService(deps.ctx, 'db') !== undefined
-  const hasAgent = probeOptionalService(deps.ctx, 'agent') !== undefined
+  const hasDb = probeOptionalService(deps.ctx, DB_SERVICE_KEY) !== undefined
+  const hasAgent = probeOptionalService(deps.ctx, AGENT_SERVICE_KEY) !== undefined
   const { hasLlmService, models: registeredModels } = readLiveLlmModels(deps)
   const registeredModelCount = registeredModels.length
   const defaultModel = deps.ctx.config.getSnapshot().data.agent.defaultModel
@@ -2549,6 +2605,25 @@ async function buildAgentOnboardingStatus(
   }
 }
 
+function matchesCatalogFilter(
+  summary: ControlPlaneInstalledPluginSummary,
+  input: z.infer<typeof PluginsCatalogInputSchema>,
+  normalizedKeyword: string,
+): boolean {
+  if (input.category !== undefined && summary.manifest.category !== input.category) return false
+  if (input.onlyConfigured && summary.entries.length === 0) return false
+  if (normalizedKeyword.length === 0) return true
+  const haystack = [
+    summary.packageName,
+    summary.manifest.displayName,
+    summary.description,
+    ...summary.entries.map((entry) => entry.id),
+  ]
+    .join(' ')
+    .toLowerCase()
+  return haystack.includes(normalizedKeyword)
+}
+
 function registerPluginCatalogAndDetailRpcs(
   deps: BuiltinRpcRegistrationDeps,
 ): readonly Disposable[] {
@@ -2563,24 +2638,10 @@ function registerPluginCatalogAndDetailRpcs(
       output: PluginsCatalogOutputSchema,
       handler: async (input) => {
         const { rev, schemaVersion, items } = await buildPluginCatalogItems(deps)
-        const keyword = input.keyword?.trim().toLowerCase() ?? ''
-        const filtered = items.filter((item) => {
-          if (input.category !== undefined && item.manifest.category !== input.category)
-            return false
-          if (input.onlyConfigured && item.entries.length === 0) return false
-          if (keyword.length > 0) {
-            const haystack = [
-              item.packageName,
-              item.manifest.displayName,
-              item.description,
-              ...item.entries.map((entry) => entry.id),
-            ]
-              .join(' ')
-              .toLowerCase()
-            if (!haystack.includes(keyword)) return false
-          }
-          return true
-        })
+        const normalizedKeyword = input.keyword?.trim().toLowerCase() ?? ''
+        const filtered = items.filter((summary) =>
+          matchesCatalogFilter(summary, input, normalizedKeyword),
+        )
         return { rev, schemaVersion, items: filtered }
       },
     }),
@@ -2603,30 +2664,30 @@ function registerPluginCatalogAndDetailRpcs(
           })
         }
 
-        const { item: matchedItem } = matched
+        const { summary: matchedSummary } = matched
         const projectedSchema = await resolveProjectedSchemaWithFallback(
           deps,
-          matchedItem.packageName,
+          matchedSummary.packageName,
         )
         const customConfigEntryUrl = resolveCustomConfigEntryUrl(
-          matchedItem.packageName,
-          matchedItem.manifest,
+          matchedSummary.packageName,
+          matchedSummary.manifest,
         )
-        const effectiveSelectedEntryId = matched.selectedEntryId ?? matchedItem.entries[0]?.id
+        const effectiveSelectedEntryId = matched.selectedEntryId ?? matchedSummary.entries[0]?.id
 
         return {
           rev,
-          packageName: matchedItem.packageName,
-          version: matchedItem.version,
-          description: matchedItem.description,
-          isInstalled: matchedItem.isInstalled,
-          isOfficial: matchedItem.isOfficial,
-          isProtected: matchedItem.isProtected,
-          manifest: matchedItem.manifest as unknown as Readonly<Record<string, unknown>>,
-          ...(matchedItem.iconDataUrl !== undefined
-            ? { iconDataUrl: matchedItem.iconDataUrl }
+          packageName: matchedSummary.packageName,
+          version: matchedSummary.version,
+          description: matchedSummary.description,
+          isInstalled: matchedSummary.isInstalled,
+          isOfficial: matchedSummary.isOfficial,
+          isProtected: matchedSummary.isProtected,
+          manifest: matchedSummary.manifest as unknown as Readonly<Record<string, unknown>>,
+          ...(matchedSummary.iconDataUrl !== undefined
+            ? { iconDataUrl: matchedSummary.iconDataUrl }
             : {}),
-          entries: [...matchedItem.entries],
+          entries: [...matchedSummary.entries],
           ...(effectiveSelectedEntryId !== undefined
             ? { selectedEntryId: effectiveSelectedEntryId }
             : {}),
@@ -2660,6 +2721,35 @@ function registerPluginCatalogAndDetailRpcs(
   ]
 }
 
+function isLlmSourcePluginSpecifier(pluginSpecifier: string | undefined): boolean {
+  return pluginSpecifier === PLUGIN_LLM_PACKAGE_NAME || pluginSpecifier === PLUGIN_LLM_SHORTHAND
+}
+
+async function tryReconcileOfflineDefaultModel(
+  deps: BuiltinRpcRegistrationDeps,
+  actor: string,
+): Promise<void> {
+  try {
+    const { models: rawModels } = readLiveLlmModels(deps)
+    const fallbackModel = rawModels[0]
+    const configuredDefaultModel = deps.ctx.config.getSnapshot().data.agent.defaultModel
+    if (
+      fallbackModel === undefined ||
+      rawModels.some((model) => model.id === configuredDefaultModel)
+    ) {
+      return
+    }
+    await applyAgentDefaultModel(
+      deps,
+      fallbackModel.id,
+      actor,
+      `Auto-reconcile offline defaultModel "${configuredDefaultModel}" to "${fallbackModel.id}"`,
+    )
+  } catch {
+    // Best-effort reconciliation must never fail a successful plugin-llm entry save.
+  }
+}
+
 function registerPluginEntryCrudRpcs(deps: BuiltinRpcRegistrationDeps): readonly Disposable[] {
   return [
     deps.registerRpc({
@@ -2671,15 +2761,20 @@ function registerPluginEntryCrudRpcs(deps: BuiltinRpcRegistrationDeps): readonly
       output: ConfigPatchResultOutputSchema,
       handler: async (input, rpcCtx) => {
         const createEntry = requireConfigCrudMethod(deps, 'createEntry')
-        return runConfigMutationOrEnrichConflict(deps, () =>
+        const actor = formatWebuiActor(rpcCtx.principal.username)
+        const result = await runConfigMutationOrEnrichConflict(deps, () =>
           createEntry({
             expectedRev: input.expectedRev,
-            actor: formatWebuiActor(rpcCtx.principal.username),
+            actor,
             summary: input.summary,
             dryRun: input.dryRun,
             entry: input.entry,
           }),
         )
+        if (!input.dryRun && isLlmSourcePluginSpecifier(input.entry.plugin)) {
+          await tryReconcileOfflineDefaultModel(deps, actor)
+        }
+        return result
       },
     }),
     deps.registerRpc({
@@ -2691,6 +2786,10 @@ function registerPluginEntryCrudRpcs(deps: BuiltinRpcRegistrationDeps): readonly
       output: ConfigPatchResultOutputSchema,
       handler: async (input, rpcCtx) => {
         const updateEntry = requireConfigCrudMethod(deps, 'updateEntry')
+        const actor = formatWebuiActor(rpcCtx.principal.username)
+        const targetEntryPlugin = deps.ctx.config
+          .getSnapshot()
+          .data.entries.find((entry) => entry.id === input.entryId)?.plugin
         const restoredConfig =
           input.patch.config !== undefined
             ? (restoreMaskedNode(
@@ -2698,11 +2797,11 @@ function registerPluginEntryCrudRpcs(deps: BuiltinRpcRegistrationDeps): readonly
                 readExistingEntryConfig(deps, input.entryId),
               ) as Readonly<Record<string, unknown>>)
             : undefined
-        return runConfigMutationOrEnrichConflict(deps, () =>
+        const result = await runConfigMutationOrEnrichConflict(deps, () =>
           updateEntry({
             expectedRev: input.expectedRev,
             entryId: input.entryId,
-            actor: formatWebuiActor(rpcCtx.principal.username),
+            actor,
             summary: input.summary,
             dryRun: input.dryRun,
             patch: {
@@ -2711,6 +2810,10 @@ function registerPluginEntryCrudRpcs(deps: BuiltinRpcRegistrationDeps): readonly
             },
           }),
         )
+        if (!input.dryRun && isLlmSourcePluginSpecifier(targetEntryPlugin)) {
+          await tryReconcileOfflineDefaultModel(deps, actor)
+        }
+        return result
       },
     }),
     deps.registerRpc({
@@ -2775,6 +2878,30 @@ function registerPluginEntryCrudRpcs(deps: BuiltinRpcRegistrationDeps): readonly
   ]
 }
 
+async function removePluginEntriesForUninstall(
+  deps: BuiltinRpcRegistrationDeps,
+  matchingEntries: readonly { readonly id: string }[],
+  packageName: string,
+  username: string,
+): Promise<string[]> {
+  if (matchingEntries.length === 0 || deps.ctx.config.deleteEntry === undefined) {
+    return []
+  }
+  const removedEntryIds: string[] = []
+  const actor = formatWebuiActor(username)
+  for (const entry of matchingEntries) {
+    const currentRev = deps.ctx.config.getSnapshot().rev
+    await deps.ctx.config.deleteEntry({
+      expectedRev: currentRev,
+      entryId: entry.id,
+      actor,
+      summary: `Remove entry "${entry.id}" prior to uninstalling "${packageName}"`,
+    })
+    removedEntryIds.push(entry.id)
+  }
+  return removedEntryIds
+}
+
 function registerPluginMarketRpcs(deps: BuiltinRpcRegistrationDeps): readonly Disposable[] {
   const rootDir = deps.rootDir ?? process.cwd()
   return [
@@ -2789,7 +2916,7 @@ function registerPluginMarketRpcs(deps: BuiltinRpcRegistrationDeps): readonly Di
       handler: async (input, rpcCtx) => {
         const installed = await deps.ctx.loader.scanInstalledPlugins()
         const installedVersions = new Map<string, string>(
-          installed.map((item) => [item.packageName, item.version]),
+          installed.map((plugin) => [plugin.packageName, plugin.version]),
         )
         const configuredCounts = new Map<string, number>()
         for (const entry of deps.ctx.config.getSnapshot().data.entries) {
@@ -2899,19 +3026,12 @@ function registerPluginMarketRpcs(deps: BuiltinRpcRegistrationDeps): readonly Di
           })
         }
 
-        const removedEntryIds: string[] = []
-        if (matchingEntries.length > 0 && deps.ctx.config.deleteEntry !== undefined) {
-          for (const entry of matchingEntries) {
-            const currentRev = deps.ctx.config.getSnapshot().rev
-            await deps.ctx.config.deleteEntry({
-              expectedRev: currentRev,
-              entryId: entry.id,
-              actor: formatWebuiActor(rpcCtx.principal.username),
-              summary: `Remove entry "${entry.id}" prior to uninstalling "${input.packageName}"`,
-            })
-            removedEntryIds.push(entry.id)
-          }
-        }
+        const removedEntryIds = await removePluginEntriesForUninstall(
+          deps,
+          matchingEntries,
+          input.packageName,
+          rpcCtx.principal.username,
+        )
 
         const result = await uninstallPluginPackage(input.packageName, {
           rootDir,
@@ -3022,29 +3142,45 @@ function mapLiveLlmModelItem(
 function listLiveLlmModelsOutput(
   deps: BuiltinRpcRegistrationDeps,
   providerIdFilter: string | undefined,
-): { readonly defaultModel: string; readonly items: ControlPlaneLlmModelItem[] } {
+): {
+  readonly defaultModel: string
+  readonly configuredDefaultModel: string
+  readonly isConfiguredDefaultOnline: boolean
+  readonly items: ControlPlaneLlmModelItem[]
+} {
   const configuredDefaultModel = deps.ctx.config.getSnapshot().data.agent.defaultModel
   const { models: rawModels } = readLiveLlmModels(deps)
   if (rawModels.length === 0) {
-    return { defaultModel: configuredDefaultModel, items: [] }
+    return {
+      defaultModel: configuredDefaultModel,
+      configuredDefaultModel,
+      isConfiguredDefaultOnline: false,
+      items: [],
+    }
   }
   const fallbackBySourceId = buildConfiguredSourceFallbackMap(deps)
   const items: ControlPlaneLlmModelItem[] = []
   for (const model of rawModels) {
-    const slashIdx = model.id.indexOf('/')
+    const separatorIndex = model.id.indexOf(MODEL_ID_SEPARATOR)
     const providerId =
-      model.providerId ?? (slashIdx > 0 ? model.id.slice(0, slashIdx) : FALLBACK_PROVIDER_ID)
+      model.providerId ??
+      (separatorIndex > 0 ? model.id.slice(0, separatorIndex) : FALLBACK_PROVIDER_ID)
     if (providerIdFilter !== undefined && providerId !== providerIdFilter) continue
-    const modelName = slashIdx > 0 ? model.id.slice(slashIdx + 1) : model.id
+    const modelName = separatorIndex > 0 ? model.id.slice(separatorIndex + 1) : model.id
     items.push(
       mapLiveLlmModelItem(model, providerId, modelName, fallbackBySourceId.get(providerId)),
     )
   }
-  const hasConfiguredDefaultOnline = rawModels.some((model) => model.id === configuredDefaultModel)
-  const effectiveDefaultModel = hasConfiguredDefaultOnline
+  const isConfiguredDefaultOnline = rawModels.some((model) => model.id === configuredDefaultModel)
+  const effectiveDefaultModel = isConfiguredDefaultOnline
     ? configuredDefaultModel
     : (items[0]?.id ?? rawModels[0]?.id ?? configuredDefaultModel)
-  return { defaultModel: effectiveDefaultModel, items }
+  return {
+    defaultModel: effectiveDefaultModel,
+    configuredDefaultModel,
+    isConfiguredDefaultOnline,
+    items,
+  }
 }
 
 async function executeDiscoverModelsRpc(
@@ -3084,9 +3220,9 @@ async function executeDiscoverModelsRpc(
     items: [...discovered.items],
     ok: true,
     endpointUrl: discovered.endpoint,
-    models: discovered.items.map((item) => ({
-      id: item.id,
-      name: item.displayName,
+    models: discovered.items.map((model) => ({
+      id: model.id,
+      name: model.displayName,
       protocol: input.protocol,
     })),
   }
@@ -3150,7 +3286,7 @@ function registerLlmAndAgentIntrospectionRpcs(
       input: EmptyInputSchema,
       output: AgentListToolsOutputSchema,
       handler: () => {
-        const agent = probeOptionalService<OptionalAgentServiceLike>(deps.ctx, 'agent')
+        const agent = probeOptionalService<OptionalAgentServiceLike>(deps.ctx, AGENT_SERVICE_KEY)
         if (agent === undefined || typeof agent.listTools !== 'function') {
           return { items: [] }
         }
@@ -3174,7 +3310,7 @@ function registerLlmAndAgentIntrospectionRpcs(
       input: EmptyInputSchema,
       output: AgentListSkillsOutputSchema,
       handler: () => {
-        const agent = probeOptionalService<OptionalAgentServiceLike>(deps.ctx, 'agent')
+        const agent = probeOptionalService<OptionalAgentServiceLike>(deps.ctx, AGENT_SERVICE_KEY)
         if (agent?.skills === undefined || typeof agent.skills.listSkills !== 'function') {
           return { items: [] }
         }

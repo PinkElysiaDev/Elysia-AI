@@ -94,6 +94,7 @@ const FAMILY_ANTHROPIC = 'claude'
 const FAMILY_GEMINI = 'gemini'
 const EMPTY_CONVERSION_POLICY_ID = 'plugin-llm-compatible'
 const CONVERSION_POLICY_SCHEMA_VERSION = 2
+const DATA_URI_BASE64_PATTERN = /^data:(?<mime>[^;,]+)?(?:;base64)?,(?<payload>.*)$/s
 
 const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER)
 const STREAMING_TRANSPORTS: ReadonlySet<string> = new Set(['sse', 'ndjson'])
@@ -263,28 +264,65 @@ function buildReasoningNode(
     kind: NodeKind.REASONING,
     payload: encodeStringValue(block.thinking),
   }
-  return tokenCandidate !== undefined
-    ? tryRestoreNodeContinuation(baseNode, tokenCandidate, target)
-    : baseNode
+  return tryRestoreNodeContinuation(baseNode, tokenCandidate, target)
 }
 
-function resolveImageUri(block: Extract<ContentBlock, { readonly type: 'image' }>): string | null {
-  if (block.url !== undefined && block.url.length > 0) return block.url
-  if (block.dataBase64 !== undefined && block.dataBase64.length > 0) {
-    return `data:${block.mimeType};base64,${block.dataBase64}`
-  }
-  return null
+function parseDataUriPayload(
+  uri: string,
+  fallbackMime: string,
+): { readonly mime: string; readonly data: string } | null {
+  const match = DATA_URI_BASE64_PATTERN.exec(uri)
+  const payload = match?.groups?.payload ?? ''
+  if (payload.length === 0) return null
+  const mime = match?.groups?.mime?.trim() || fallbackMime
+  return { mime, data: payload }
 }
 
 function buildImageNode(block: Extract<ContentBlock, { readonly type: 'image' }>): CoreNode | null {
-  const rawUri = resolveImageUri(block)
-  if (rawUri === null) return null
+  if (block.dataBase64 !== undefined && block.dataBase64.length > 0) {
+    return {
+      kind: NodeKind.IMAGE,
+      payload: toJsonValue({
+        data: block.dataBase64,
+        mime: block.mimeType,
+      }),
+    }
+  }
+  if (block.url === undefined || block.url.length === 0) return null
+  const parsedDataUri = parseDataUriPayload(block.url, block.mimeType)
   return {
     kind: NodeKind.IMAGE,
-    payload: toJsonValue({
-      url: rawUri,
-      mediaType: block.mimeType,
-    }),
+    payload: toJsonValue(
+      parsedDataUri ?? {
+        url: block.url,
+        mime: block.mimeType,
+      },
+    ),
+  }
+}
+
+function buildFileNode(block: Extract<ContentBlock, { readonly type: 'file' }>): CoreNode {
+  if (typeof block.textContent === 'string') {
+    return {
+      kind: NodeKind.TEXT,
+      payload: encodeStringValue(
+        `<attached-file name="${block.name}" mime="${block.mimeType}">\n${block.textContent}\n</attached-file>`,
+      ),
+    }
+  }
+  if (typeof block.dataBase64 === 'string' && block.dataBase64.length > 0) {
+    return {
+      kind: NodeKind.DOCUMENT,
+      payload: toJsonValue({
+        data: block.dataBase64,
+        mime: block.mimeType,
+        name: block.name,
+      }),
+    }
+  }
+  return {
+    kind: NodeKind.TEXT,
+    payload: encodeStringValue(`[file: ${block.name} (${block.mimeType})]`),
   }
 }
 
@@ -371,10 +409,7 @@ function convertMessageToCoreNodes(
       const image = buildImageNode(block)
       if (image) children.push(image)
     } else if (block.type === ContentBlockType.FILE) {
-      children.push({
-        kind: NodeKind.TEXT,
-        payload: encodeStringValue(`[file: ${block.name} (${block.mimeType})]`),
-      })
+      children.push(buildFileNode(block))
     } else if (block.type === ContentBlockType.TOOL_USE) {
       toolNameByCallId.set(block.id, block.name)
       children.push(buildToolCallNode(block, target))
@@ -775,9 +810,7 @@ export class CoreEventToLlmChunkAdapter {
     const chunks: LlmStreamChunk[] = []
     this.ensureMessageStart(chunks)
     for (const block of this.blocksByItemId.values()) {
-      if (!block.isClosed) {
-        this.closeBlock(block, chunks)
-      }
+      this.closeBlock(block, chunks)
     }
     if (this.mergedUsage) {
       chunks.push({
@@ -814,14 +847,14 @@ export class CoreEventToLlmChunkAdapter {
   }
 
   private handleItemStarted(event: CoreEvent, chunks: LlmStreamChunk[]): void {
-    const item = event.item
+    const node = event.item
     const itemKey = this.resolveItemKey(event)
-    if (!item || item.kind === NodeKind.MESSAGE || !itemKey) return
+    if (!node || node.kind === NodeKind.MESSAGE || !itemKey) return
 
     // Responses API emits reasoning summary deltas as nested child text items.
     const parentKey = readOptionalString(event.parentId)
     if (
-      item.kind === NodeKind.TEXT &&
+      node.kind === NodeKind.TEXT &&
       event.collection === REASONING_SUMMARY_COLLECTION &&
       parentKey
     ) {
@@ -838,19 +871,19 @@ export class CoreEventToLlmChunkAdapter {
     const blockIndex = this.nextBlockIndex
     this.nextBlockIndex += 1
 
-    if (item.kind === NodeKind.TEXT) {
-      this.startTextBlock(itemKey, blockIndex, item, chunks)
-    } else if (item.kind === NodeKind.REASONING) {
-      this.startThinkingBlock(itemKey, blockIndex, item, chunks)
-    } else if (item.kind === NodeKind.TOOL_CALL) {
-      this.startToolCallBlock(itemKey, blockIndex, item, chunks)
+    if (node.kind === NodeKind.TEXT) {
+      this.startTextBlock(itemKey, blockIndex, node, chunks)
+    } else if (node.kind === NodeKind.REASONING) {
+      this.startThinkingBlock(itemKey, blockIndex, node, chunks)
+    } else if (node.kind === NodeKind.TOOL_CALL) {
+      this.startToolCallBlock(itemKey, blockIndex, node, chunks)
     }
   }
 
   private startTextBlock(
     itemKey: string,
     blockIndex: number,
-    item: CoreNode,
+    node: CoreNode,
     chunks: LlmStreamChunk[],
   ): void {
     const tracked: TrackedStreamBlock = {
@@ -865,7 +898,7 @@ export class CoreEventToLlmChunkAdapter {
     }
     this.blocksByItemId.set(itemKey, tracked)
     chunks.push({ type: 'block_start', index: blockIndex, blockType: 'text' })
-    const initialText = readOptionalString(item.payload)
+    const initialText = readOptionalString(node.payload)
     if (initialText) {
       tracked.visibleParts.push(initialText)
       chunks.push({ type: 'text_delta', index: blockIndex, text: initialText })
@@ -875,7 +908,7 @@ export class CoreEventToLlmChunkAdapter {
   private startThinkingBlock(
     itemKey: string,
     blockIndex: number,
-    item: CoreNode,
+    node: CoreNode,
     chunks: LlmStreamChunk[],
   ): void {
     const tracked: TrackedStreamBlock = {
@@ -883,13 +916,13 @@ export class CoreEventToLlmChunkAdapter {
       blockType: 'thinking',
       itemId: itemKey,
       visibleParts: [],
-      pendingResources: (item.resources ?? []).filter(isContinuationResource),
+      pendingResources: (node.resources ?? []).filter(isContinuationResource),
       isClosed: false,
       hasEmittedToolInput: false,
       hasEmittedContinuation: false,
-      source: item.source,
-      native: item.native,
-      reasoningForm: item.reasoningForm,
+      source: node.source,
+      native: node.native,
+      reasoningForm: node.reasoningForm,
     }
     this.blocksByItemId.set(itemKey, tracked)
     const hasEncryptedResource = tracked.pendingResources.some(
@@ -907,7 +940,7 @@ export class CoreEventToLlmChunkAdapter {
     if (redactedToken) {
       tracked.hasEmittedContinuation = true
     }
-    const initialThinking = readOptionalString(item.payload)
+    const initialThinking = readOptionalString(node.payload)
     if (initialThinking) {
       tracked.visibleParts.push(initialThinking)
       chunks.push({ type: 'thinking_delta', index: blockIndex, thinking: initialThinking })
@@ -917,14 +950,14 @@ export class CoreEventToLlmChunkAdapter {
   private startToolCallBlock(
     itemKey: string,
     blockIndex: number,
-    item: CoreNode,
+    node: CoreNode,
     chunks: LlmStreamChunk[],
   ): void {
-    const toolName = readOptionalString(item.name) ?? ''
+    const toolName = readOptionalString(node.name) ?? ''
     const toolUseId =
-      readOptionalString(item.callId) ?? `${FALLBACK_CALL_ID_PREFIX}${String(blockIndex)}`
-    const initialInputRaw = isPresentValue(item.input?.value) ? item.input.value.raw : undefined
-    const continuationResources = (item.resources ?? []).filter(isContinuationResource)
+      readOptionalString(node.callId) ?? `${FALLBACK_CALL_ID_PREFIX}${String(blockIndex)}`
+    const initialInputRaw = isPresentValue(node.input?.value) ? node.input.value.raw : undefined
+    const continuationResources = (node.resources ?? []).filter(isContinuationResource)
     const continuationToken =
       continuationResources.length > 0
         ? this.sealToolCallContinuation({
@@ -934,8 +967,8 @@ export class CoreEventToLlmChunkAdapter {
             toolName,
             inputRaw: initialInputRaw ?? EMPTY_JSON_OBJECT,
             resources: continuationResources,
-            source: item.source,
-            native: item.native,
+            source: node.source,
+            native: node.native,
           })
         : undefined
 
@@ -950,8 +983,8 @@ export class CoreEventToLlmChunkAdapter {
       isClosed: false,
       hasEmittedToolInput: initialInputRaw !== undefined,
       hasEmittedContinuation: continuationToken !== undefined,
-      source: item.source,
-      native: item.native,
+      source: node.source,
+      native: node.native,
     }
     this.blocksByItemId.set(itemKey, tracked)
     this.hasEmittedToolUse = true
@@ -986,12 +1019,11 @@ export class CoreEventToLlmChunkAdapter {
   }
 
   private handleItemSnapshot(event: CoreEvent): void {
-    const item = event.item
+    const node = event.item
     const itemKey = this.resolveItemKey(event)
-    if (!item || !itemKey) return
-    const block = this.blocksByItemId.get(itemKey)
-    if (!block) return
-    this.absorbItemResources(block, item)
+    const block = itemKey ? this.blocksByItemId.get(itemKey) : undefined
+    if (!node || !block) return
+    this.absorbItemResources(block, node)
   }
 
   private handleItemFinished(event: CoreEvent, chunks: LlmStreamChunk[]): void {
@@ -1030,17 +1062,17 @@ export class CoreEventToLlmChunkAdapter {
     }
   }
 
-  private absorbItemResources(block: TrackedStreamBlock, item: CoreNode): void {
-    if (item.resources) {
-      for (const resource of item.resources) {
+  private absorbItemResources(block: TrackedStreamBlock, node: CoreNode): void {
+    if (node.resources) {
+      for (const resource of node.resources) {
         if (isContinuationResource(resource)) {
           block.pendingResources.push(resource)
         }
       }
     }
-    if (item.source) block.source = item.source
-    if (item.native) block.native = item.native
-    if (item.reasoningForm) block.reasoningForm = item.reasoningForm
+    if (node.source) block.source = node.source
+    if (node.native) block.native = node.native
+    if (node.reasoningForm) block.reasoningForm = node.reasoningForm
   }
 
   private closeBlock(block: TrackedStreamBlock, chunks: LlmStreamChunk[]): void {

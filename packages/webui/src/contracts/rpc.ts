@@ -15,6 +15,7 @@ import type {
   ControlPlaneChannelRoutingMode,
   ControlPlaneChannelRule,
   ControlPlaneChannelSummary,
+  ControlPlaneChatAttachment,
   ControlPlaneConfigPatchResult,
   ControlPlaneConfigRevision,
   ControlPlaneConfigValidationIssue,
@@ -787,12 +788,15 @@ export interface AgentUpdateMemoryOutput {
 export interface AgentSubmitMessageInput {
   readonly sessionId?: string
   readonly text: string
+  readonly attachments?: readonly ControlPlaneChatAttachment[]
+  readonly contextBlocks?: readonly string[]
   readonly modelId?: string
   readonly systemPrompt?: string
   readonly temperature?: number
   readonly maxOutputTokens?: number
   readonly reasoningEffort?: ControlPlaneReasoningEffort
   readonly maxSteps?: number
+  readonly allowedTools?: readonly string[]
   readonly disabledTools?: readonly string[]
   readonly isMemoryEnabled?: boolean
   readonly inboxMode?: ControlPlaneInboxMode
@@ -1075,6 +1079,8 @@ export interface LlmListModelsInput {
 /** Output payload for `llm/listModels`. */
 export interface LlmListModelsOutput {
   readonly defaultModel: string
+  readonly configuredDefaultModel?: string
+  readonly isConfiguredDefaultOnline?: boolean
   readonly items: readonly ControlPlaneLlmModelItem[]
 }
 

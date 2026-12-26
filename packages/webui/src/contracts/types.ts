@@ -437,6 +437,19 @@ export type ControlPlaneReasoningEffort = 'off' | 'low' | 'medium' | 'high'
 /** Supported Durable Inbox delivery modes forwarded to `agent/submitMessage`. */
 export type ControlPlaneInboxMode = 'followup' | 'steer'
 
+/** Supported inline attachment kinds accepted by `agent/submitMessage`. */
+export type ControlPlaneChatAttachmentKind = 'image' | 'file'
+
+/** Inline image or file attachment submitted with a WebUI control-plane chat turn. */
+export interface ControlPlaneChatAttachment {
+  readonly kind: ControlPlaneChatAttachmentKind
+  readonly name: string
+  readonly mimeType: string
+  readonly sizeBytes: number
+  readonly dataBase64?: string
+  readonly textContent?: string
+}
+
 /** Read-only Agent session summary row returned by `agent/listSessions` and `agent/getThread`. */
 export interface ControlPlaneAgentSessionSummary {
   readonly id: string

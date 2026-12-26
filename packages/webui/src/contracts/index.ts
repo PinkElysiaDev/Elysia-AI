@@ -166,6 +166,8 @@ export {
   type ControlPlaneChannelRule,
   type ControlPlaneChannelSummary,
   type ControlPlaneChannelType,
+  type ControlPlaneChatAttachment,
+  type ControlPlaneChatAttachmentKind,
   type ControlPlaneConfigPatchResult,
   type ControlPlaneConfigRevision,
   type ControlPlaneConfiguredLlmProviderItem,
