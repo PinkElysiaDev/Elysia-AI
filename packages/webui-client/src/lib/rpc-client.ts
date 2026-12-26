@@ -39,6 +39,8 @@ const ERROR_CODE_TO_STATUS: Readonly<Record<string, number>> = {
 const DEFAULT_AUTH_MODE = 'both' as const
 const DEFAULT_NETWORK_ERROR_MESSAGE = 'Network request failed'
 const DEFAULT_RPC_ERROR_MESSAGE = 'RPC request failed'
+const FILTER_ALL_PLUGINS = 'all'
+const HTTP_ERROR_CODE_PREFIX = 'HTTP_'
 
 const RPC_BASE_SEGMENT = '/api/rpc/'
 const AUTH_STATUS_PATH = '/api/auth/status'
@@ -48,6 +50,7 @@ const MANIFEST_PATH = '/api/manifest'
 const JSON_CONTENT_TYPE = 'application/json'
 const PLUGIN_DETAILS_QUERY_KEY = ['webui', 'plugins', 'detail'] as const
 const AGENT_THREADS_QUERY_KEY = ['webui', 'agent', 'thread'] as const
+const DYNAMIC_OPTIONS_QUERY_KEY = ['webui', 'dynamic-options'] as const
 
 /** Canonical TanStack Query keys shared across pages and WS incremental invalidation. */
 export const STUDIO_QUERY_KEYS = {
@@ -69,9 +72,12 @@ export const STUDIO_QUERY_KEYS = {
   agentSkills: ['webui', 'agent', 'skills'] as const,
   agentOnboardingStatus: ['webui', 'agent', 'onboardingStatus'] as const,
   llmModels: ['webui', 'llm', 'models'] as const,
+  dynamicOptionsAll: DYNAMIC_OPTIONS_QUERY_KEY,
+  dynamicOptions: (rpc: string, paramsKey: string) =>
+    [...DYNAMIC_OPTIONS_QUERY_KEY, rpc, paramsKey] as const,
   mcpInspectedServers: ['webui', 'mcp', 'inspectServers'] as const,
   filterChannelRules: (pluginId?: string) =>
-    ['webui', 'filters', 'channelRules', pluginId ?? 'all'] as const,
+    ['webui', 'filters', 'channelRules', pluginId ?? FILTER_ALL_PLUGINS] as const,
   pluginsCatalog: ['webui', 'plugins', 'catalog'] as const,
   pluginDetailsAll: PLUGIN_DETAILS_QUERY_KEY,
   pluginDetail: (pluginOrEntryId: string) =>
@@ -104,6 +110,31 @@ export function invalidateStudioQueryKeys(
   for (const queryKey of queryKeys) {
     void queryClient.invalidateQueries({ queryKey })
   }
+}
+
+const MODEL_AND_AGENT_CONFIG_QUERY_KEYS = [
+  STUDIO_QUERY_KEYS.llmModels,
+  STUDIO_QUERY_KEYS.dynamicOptionsAll,
+  STUDIO_QUERY_KEYS.agentOnboardingStatus,
+  STUDIO_QUERY_KEYS.pluginDetailsAll,
+  STUDIO_QUERY_KEYS.pluginsCatalog,
+  STUDIO_QUERY_KEYS.configMasked,
+] as const
+
+/**
+ * Invalidate LLM model inventory, dynamic schema options, agent onboarding status,
+ * plugin details/catalog, and masked config caches in parallel after model or provider mutations.
+ *
+ * @param queryClient - Active TanStack QueryClient instance.
+ */
+export async function invalidateModelAndAgentConfigQueries(
+  queryClient: QueryClient,
+): Promise<void> {
+  await Promise.all(
+    MODEL_AND_AGENT_CONFIG_QUERY_KEYS.map((queryKey) =>
+      queryClient.invalidateQueries({ queryKey }),
+    ),
+  )
 }
 
 /** Options accepted when constructing a {@link ControlPlaneRpcClient}. */
@@ -222,7 +253,7 @@ function normalizeBasePath(basePath: string | undefined): string {
 }
 
 function buildFallbackErrorCode(status: number): string {
-  return STATUS_TO_ERROR_CODE[status] ?? `HTTP_${String(status)}`
+  return STATUS_TO_ERROR_CODE[status] ?? `${HTTP_ERROR_CODE_PREFIX}${String(status)}`
 }
 
 async function parseJsonSafely(response: Response): Promise<unknown> {
@@ -235,32 +266,35 @@ async function parseJsonSafely(response: Response): Promise<unknown> {
   }
 }
 
+interface StructuredRpcErrorEnvelope {
+  readonly requestId?: string
+  readonly error?: {
+    readonly code?: string
+    readonly message?: string
+    readonly retryable?: boolean
+    readonly details?: Readonly<Record<string, unknown>>
+  }
+}
+
 function extractRpcError(status: number, body: unknown, fallbackMessage: string): RpcClientError {
-  if (body && typeof body === 'object' && 'error' in body) {
-    const envelope = body as {
-      readonly requestId?: string
-      readonly error?: {
-        readonly code?: string
-        readonly message?: string
-        readonly retryable?: boolean
-        readonly details?: Readonly<Record<string, unknown>>
-      }
-    }
-    const errorPayload = envelope.error
-    if (
-      errorPayload &&
-      typeof errorPayload.code === 'string' &&
-      typeof errorPayload.message === 'string'
-    ) {
-      return new RpcClientError({
-        status,
-        code: errorPayload.code,
-        message: errorPayload.message,
-        isRetryable: Boolean(errorPayload.retryable) || status === HTTP_STATUS_SERVICE_UNAVAILABLE,
-        requestId: envelope.requestId,
-        details: errorPayload.details,
-      })
-    }
+  const envelope =
+    body !== null && typeof body === 'object' && 'error' in body
+      ? (body as StructuredRpcErrorEnvelope)
+      : null
+  const errorPayload = envelope?.error
+  if (
+    errorPayload &&
+    typeof errorPayload.code === 'string' &&
+    typeof errorPayload.message === 'string'
+  ) {
+    return new RpcClientError({
+      status,
+      code: errorPayload.code,
+      message: errorPayload.message,
+      isRetryable: Boolean(errorPayload.retryable) || status === HTTP_STATUS_SERVICE_UNAVAILABLE,
+      requestId: envelope.requestId,
+      details: errorPayload.details,
+    })
   }
   return new RpcClientError({
     status,

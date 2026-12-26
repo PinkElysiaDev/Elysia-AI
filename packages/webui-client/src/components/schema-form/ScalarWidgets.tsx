@@ -49,6 +49,7 @@ const UNSELECTED_RADIO_OPTION_CLASS =
 const RADIO_OPTION_BASE_CLASS =
   'relative studio-press inline-flex items-center gap-1.5 h-8 px-3 text-xs rounded-[var(--studio-radius-sm)] border cursor-pointer select-none'
 const DISABLED_OPTION_CLASS = 'opacity-50 pointer-events-none'
+const DISABLED_SEGMENTED_CLASS = 'opacity-60 pointer-events-none'
 const COLOR_PICKER_SWATCH_CLASS =
   'h-9 w-11 shrink-0 p-0.5 rounded-[var(--studio-radius-sm)] border border-[var(--studio-hairline-strong)] bg-[var(--studio-surface)] cursor-pointer disabled:opacity-50'
 
@@ -85,9 +86,11 @@ function resolveSliderValue(value: unknown, schema: JsonSchemaNode): number {
 
 function resolveNumberStep(schema: JsonSchemaNode): number {
   if (schema.multipleOf !== undefined && schema.multipleOf > 0) return schema.multipleOf
-  const primaryType = resolvePrimarySchemaType(schema)
-  if (primaryType === 'integer') return DEFAULT_NUMBER_STEP
-  if (schema.maximum !== undefined && schema.maximum <= SMALL_MAX_NUMBER_THRESHOLD) {
+  if (
+    resolvePrimarySchemaType(schema) !== 'integer' &&
+    schema.maximum !== undefined &&
+    schema.maximum <= SMALL_MAX_NUMBER_THRESHOLD
+  ) {
     return SMALL_NUMBER_STEP
   }
   return DEFAULT_NUMBER_STEP
@@ -135,7 +138,7 @@ function renderSegmentedControl(params: {
   return (
     <div
       data-schema-widget="segmented"
-      className={params.isDisabled ? 'opacity-60 pointer-events-none' : undefined}
+      className={params.isDisabled ? DISABLED_SEGMENTED_CLASS : undefined}
     >
       <StudioSegmentedControl
         options={segmentOptions}
@@ -296,13 +299,15 @@ function renderChoiceWidget(
 ): JSX.Element | null {
   const { field, value, isDisabled, controlId } = params
   const schema = field.effectiveSchema
+  const enumOptions = field.enumValues ?? []
+  const resolvedValue = value ?? schema.default
   switch (field.widget) {
     case 'segmented':
       return renderSegmentedControl({
         layoutGroupId: `${SEGMENTED_LAYOUT_ID_PREFIX}${controlId}`,
         label: field.label,
-        options: field.enumValues ?? [],
-        value: value ?? schema.default,
+        options: enumOptions,
+        value: resolvedValue,
         isDisabled,
         onChange: emitChange,
       })
@@ -310,24 +315,25 @@ function renderChoiceWidget(
       return renderRadioControl({
         layoutGroupId: `${RADIO_LAYOUT_ID_PREFIX}${controlId}`,
         label: field.label,
-        options: field.enumValues ?? [],
-        value: value ?? schema.default,
+        options: enumOptions,
+        value: resolvedValue,
         isDisabled,
         onChange: emitChange,
       })
     case 'select': {
-      const options = field.enumValues ?? []
-      const currentValue = value ?? schema.default ?? ''
+      const currentValue = resolvedValue ?? ''
       return (
         <StudioSelect
           id={controlId}
           data-schema-widget="select"
           disabled={isDisabled}
           value={String(currentValue)}
-          onChange={(event) => emitChange(resolveMatchingOptionValue(options, event.target.value))}
+          onChange={(event) =>
+            emitChange(resolveMatchingOptionValue(enumOptions, event.target.value))
+          }
         >
-          {!params.isRequired ? <option value="">{UNSPECIFIED_SELECT_OPTION_LABEL}</option> : null}
-          {options.map((option) => (
+          {!params.isRequired && <option value="">{UNSPECIFIED_SELECT_OPTION_LABEL}</option>}
+          {enumOptions.map((option) => (
             <option key={String(option)} value={String(option)}>
               {formatEnumOptionLabel(option)}
             </option>
@@ -338,7 +344,7 @@ function renderChoiceWidget(
     case 'multi-select': {
       const itemSchema = schema.items ? unwrapEffectiveSchema(schema.items) : undefined
       return renderMultiSelectControl({
-        options: itemSchema?.enum ?? field.enumValues ?? [],
+        options: itemSchema?.enum ?? enumOptions,
         value: Array.isArray(value) ? value : [],
         isDisabled,
         onChange: emitChange,
@@ -395,6 +401,10 @@ function renderCollectionOrTextWidget(
           onChange={emitChange}
           placeholder={schema.placeholder}
           isDisabled={isDisabled}
+          optionsSource={schema.optionsSource}
+          rpcClient={params.rpcClient}
+          rootValues={params.rootValues}
+          parentPath={params.parentPath}
         />
       )
     case 'kv-table':

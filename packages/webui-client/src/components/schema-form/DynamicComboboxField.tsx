@@ -1,11 +1,15 @@
 import type { ControlPlaneUiOptionsSource } from '@elysia-ai/webui/contracts'
-import { ChevronDown, RefreshCw } from 'lucide-react'
+import { QueryClientContext, useQuery } from '@tanstack/react-query'
+import { Check, ChevronDown, RefreshCw } from 'lucide-react'
 import {
+  type CSSProperties,
   type FocusEvent,
+  Fragment,
   type JSX,
   type KeyboardEvent,
   type RefObject,
   useCallback,
+  useContext,
   useEffect,
   useId,
   useMemo,
@@ -14,7 +18,11 @@ import {
 } from 'react'
 import { createPortal } from 'react-dom'
 import { extractErrorMessage } from '../../lib/display-labels.ts'
-import { type ControlPlaneRpcClient, invokeClientRawRpc } from '../../lib/rpc-client.ts'
+import {
+  type ControlPlaneRpcClient,
+  invokeClientRawRpc,
+  STUDIO_QUERY_KEYS,
+} from '../../lib/rpc-client.ts'
 import {
   type FloatingDropdownPosition,
   STUDIO_PORTAL_MENU_PROPS,
@@ -27,16 +35,41 @@ import { extractRpcFieldParams, isPlainRecord } from './schema-types.ts'
 const DEFAULT_ITEMS_PATH = 'items'
 const NO_HIGHLIGHTED_OPTION = -1
 const OPTION_ID_SEGMENT = '-opt-'
+const UNGROUPED_SECTION_KEY_PREFIX = 'ungrouped-'
+const KEY_ESCAPE = 'Escape'
+const KEY_ARROW_DOWN = 'ArrowDown'
+const KEY_ARROW_UP = 'ArrowUp'
+const KEY_ENTER = 'Enter'
 const DEFAULT_COMBOBOX_PLACEHOLDER = '输入或从列表选择...'
 const LOAD_OPTIONS_FALLBACK_ERROR = '加载候选项失败'
+const LOAD_OPTIONS_ERROR_PREFIX = '候选项加载失败（可直接手动输入）：'
 const EXPAND_OPTIONS_ARIA_LABEL = '展开候选项'
 const REFRESH_OPTIONS_ARIA_LABEL = '刷新候选项'
 const LOADING_OPTIONS_MESSAGE = '正在加载候选项...'
 const EMPTY_OPTIONS_MESSAGE = '暂无匹配项，可直接手动输入'
-const COMBOBOX_DROPDOWN_OPTIONS = {
+const EMPTY_DYNAMIC_OPTIONS: readonly DynamicComboboxOption[] = []
+
+/** Shared floating dropdown positioning defaults for schema-form combobox and tag popovers. */
+export const FLOATING_DROPDOWN_OPTIONS = {
   offsetPx: 4,
   flipThresholdPx: 180,
 } as const
+
+/**
+ * Build fixed viewport positioning styles for a portaled floating listbox popover.
+ *
+ * @param position - Computed anchor position from {@link useFloatingAnchorPosition}.
+ * @returns Inline CSS properties anchoring the popover above or below its trigger.
+ */
+export function buildFloatingPopoverStyle(position: FloatingDropdownPosition): CSSProperties {
+  return {
+    position: 'fixed',
+    pointerEvents: 'auto',
+    left: position.left,
+    width: position.width,
+    ...(position.isFlipped ? { bottom: position.bottom } : { top: position.top }),
+  }
+}
 
 /** Single normalized option item extracted from an RPC `optionsSource` response. */
 export interface DynamicComboboxOption {
@@ -44,6 +77,14 @@ export interface DynamicComboboxOption {
   readonly label: string
   readonly description?: string
   readonly group?: string
+}
+
+/** Reactive option list state exposed by {@link DynamicOptionsProvider}. */
+export interface DynamicOptionsState {
+  readonly options: readonly DynamicComboboxOption[]
+  readonly isLoading: boolean
+  readonly errorMessage: string | null
+  readonly refetch: () => void
 }
 
 /** Props accepted by {@link DynamicComboboxField}. */
@@ -66,37 +107,43 @@ export interface DynamicComboboxFieldProps {
   readonly isDisabled?: boolean
 }
 
+interface GroupedOptionSection {
+  readonly group?: string
+  readonly startIndex: number
+  readonly options: readonly DynamicComboboxOption[]
+}
+
 function extractItemsArray(payload: unknown, itemsPath: string | undefined): readonly unknown[] {
   if (Array.isArray(payload)) return payload
   if (!isPlainRecord(payload)) return []
   const segments = (itemsPath ?? DEFAULT_ITEMS_PATH)
     .split('.')
     .filter((segment) => segment.length > 0)
-  let cursor: unknown = payload
+  let currentNode: unknown = payload
   for (const segment of segments) {
-    if (!isPlainRecord(cursor)) return []
-    cursor = cursor[segment]
+    if (!isPlainRecord(currentNode)) return []
+    currentNode = currentNode[segment]
   }
-  return Array.isArray(cursor) ? cursor : []
+  return Array.isArray(currentNode) ? currentNode : []
 }
 
 function mapOptionsFromResponse(
   payload: unknown,
   source: ControlPlaneUiOptionsSource,
 ): readonly DynamicComboboxOption[] {
-  const rawItems = extractItemsArray(payload, source.itemsPath)
+  const rawOptions = extractItemsArray(payload, source.itemsPath)
   const options: DynamicComboboxOption[] = []
   const seenValues = new Set<string>()
-  for (const item of rawItems) {
-    if (!isPlainRecord(item)) continue
-    const rawValue = item[source.valueField]
+  for (const rawOption of rawOptions) {
+    if (!isPlainRecord(rawOption)) continue
+    const rawValue = rawOption[source.valueField]
     if (typeof rawValue !== 'string' && typeof rawValue !== 'number') continue
     const serializedValue = String(rawValue)
     if (seenValues.has(serializedValue)) continue
     seenValues.add(serializedValue)
-    const rawLabel = item[source.labelField]
-    const rawDescription = source.descriptionField ? item[source.descriptionField] : undefined
-    const rawGroup = source.groupField ? item[source.groupField] : undefined
+    const rawLabel = rawOption[source.labelField]
+    const rawDescription = source.descriptionField ? rawOption[source.descriptionField] : undefined
+    const rawGroup = source.groupField ? rawOption[source.groupField] : undefined
     options.push({
       value: serializedValue,
       label: typeof rawLabel === 'string' && rawLabel.length > 0 ? rawLabel : serializedValue,
@@ -109,8 +156,281 @@ function mapOptionsFromResponse(
   return options
 }
 
+async function fetchDynamicOptions(
+  rpcClient: ControlPlaneRpcClient,
+  optionsSource: ControlPlaneUiOptionsSource,
+  rpcParamsKey: string,
+  signal?: AbortSignal,
+): Promise<readonly DynamicComboboxOption[]> {
+  const parsedParams = JSON.parse(rpcParamsKey) as Readonly<Record<string, unknown>>
+  const responsePayload = await invokeClientRawRpc(
+    rpcClient,
+    optionsSource.rpc,
+    parsedParams,
+    signal,
+  )
+  return mapOptionsFromResponse(responsePayload, optionsSource)
+}
+
+function isNodeInsideMenu(
+  target: Node | null,
+  anchorContainerRef: RefObject<HTMLElement | null>,
+  menuRef: RefObject<HTMLElement | null>,
+): boolean {
+  return (
+    target !== null &&
+    Boolean(anchorContainerRef.current?.contains(target) || menuRef.current?.contains(target))
+  )
+}
+
+type HighlightDirection = 1 | -1
+
+function resolveNextHighlightIndex(
+  currentIndex: number,
+  optionCount: number,
+  direction: HighlightDirection,
+): number {
+  if (optionCount === 0) return NO_HIGHLIGHTED_OPTION
+  if (direction === 1) return currentIndex + 1 >= optionCount ? 0 : currentIndex + 1
+  return currentIndex <= 0 ? optionCount - 1 : currentIndex - 1
+}
+
 function formatComboboxOptionId(listboxId: string, index: number): string {
   return `${listboxId}${OPTION_ID_SEGMENT}${String(index)}`
+}
+
+/**
+ * Filter dynamic options case-insensitively against value, label, group, and description.
+ *
+ * @param options - Normalized dynamic options list.
+ * @param rawQuery - User-entered search text.
+ * @returns Matching options preserving original order.
+ */
+export function filterDynamicOptions(
+  options: readonly DynamicComboboxOption[],
+  rawQuery: string,
+): readonly DynamicComboboxOption[] {
+  const normalizedQuery = rawQuery.trim().toLowerCase()
+  if (normalizedQuery.length === 0) return options
+  return options.filter(
+    (option) =>
+      option.value.toLowerCase().includes(normalizedQuery) ||
+      option.label.toLowerCase().includes(normalizedQuery) ||
+      (option.group?.toLowerCase().includes(normalizedQuery) ?? false) ||
+      (option.description?.toLowerCase().includes(normalizedQuery) ?? false),
+  )
+}
+
+/**
+ * Dismiss a portaled floating menu on outside `pointerdown` or `Escape` key press.
+ *
+ * @param params - Active open state, anchor/menu refs, and dismissal callback.
+ */
+export function useFloatingMenuDismiss(params: {
+  readonly isOpen: boolean
+  readonly anchorContainerRef: RefObject<HTMLElement | null>
+  readonly menuRef: RefObject<HTMLElement | null>
+  readonly onDismiss: () => void
+}): void {
+  const { isOpen, anchorContainerRef, menuRef, onDismiss } = params
+  useEffect(() => {
+    if (!isOpen) return
+    const handlePointerDown = (event: PointerEvent): void => {
+      const target = event.target as Node | null
+      if (target === null || isNodeInsideMenu(target, anchorContainerRef, menuRef)) return
+      onDismiss()
+    }
+    const handleKeyDown = (event: globalThis.KeyboardEvent): void => {
+      if (event.key !== KEY_ESCAPE) return
+      event.preventDefault()
+      onDismiss()
+    }
+    document.addEventListener('pointerdown', handlePointerDown, true)
+    document.addEventListener('keydown', handleKeyDown)
+    return () => {
+      document.removeEventListener('pointerdown', handlePointerDown, true)
+      document.removeEventListener('keydown', handleKeyDown)
+    }
+  }, [isOpen, anchorContainerRef, menuRef, onDismiss])
+}
+
+function groupDynamicOptions(options: readonly DynamicComboboxOption[]): {
+  readonly orderedOptions: readonly DynamicComboboxOption[]
+  readonly sections: readonly GroupedOptionSection[]
+} {
+  const hasAnyGroup = options.some((option) => Boolean(option.group))
+  if (!hasAnyGroup) {
+    return {
+      orderedOptions: options,
+      sections: options.length > 0 ? [{ startIndex: 0, options }] : [],
+    }
+  }
+  const buckets = new Map<string, DynamicComboboxOption[]>()
+  for (const option of options) {
+    const groupKey = option.group ?? ''
+    const existing = buckets.get(groupKey)
+    if (existing) {
+      existing.push(option)
+    } else {
+      buckets.set(groupKey, [option])
+    }
+  }
+  const orderedOptions: DynamicComboboxOption[] = []
+  const sections: GroupedOptionSection[] = []
+  for (const [groupKey, groupOptions] of buckets.entries()) {
+    sections.push({
+      ...(groupKey.length > 0 ? { group: groupKey } : {}),
+      startIndex: orderedOptions.length,
+      options: groupOptions,
+    })
+    orderedOptions.push(...groupOptions)
+  }
+  return { orderedOptions, sections }
+}
+
+function QueryBackedDynamicOptions(props: {
+  readonly optionsSource: ControlPlaneUiOptionsSource
+  readonly rpcClient: ControlPlaneRpcClient
+  readonly rpcParamsKey: string
+  readonly children: (state: DynamicOptionsState) => JSX.Element
+}): JSX.Element {
+  const { optionsSource, rpcClient, rpcParamsKey } = props
+  const optionsQuery = useQuery({
+    queryKey: STUDIO_QUERY_KEYS.dynamicOptions(optionsSource.rpc, rpcParamsKey),
+    queryFn: ({ signal }) => fetchDynamicOptions(rpcClient, optionsSource, rpcParamsKey, signal),
+  })
+
+  return props.children({
+    options: optionsQuery.data ?? EMPTY_DYNAMIC_OPTIONS,
+    isLoading: optionsQuery.isFetching,
+    errorMessage:
+      optionsQuery.error !== null
+        ? extractErrorMessage(optionsQuery.error, LOAD_OPTIONS_FALLBACK_ERROR)
+        : null,
+    refetch: () => {
+      void optionsQuery.refetch()
+    },
+  })
+}
+
+function StandaloneDynamicOptions(props: {
+  readonly optionsSource: ControlPlaneUiOptionsSource
+  readonly rpcClient: ControlPlaneRpcClient
+  readonly rpcParamsKey: string
+  readonly children: (state: DynamicOptionsState) => JSX.Element
+}): JSX.Element {
+  const { optionsSource, rpcClient, rpcParamsKey } = props
+  const [options, setOptions] = useState<readonly DynamicComboboxOption[]>(EMPTY_DYNAMIC_OPTIONS)
+  const [isLoading, setIsLoading] = useState(false)
+  const [errorMessage, setErrorMessage] = useState<string | null>(null)
+
+  const loadOptions = useCallback(async () => {
+    setIsLoading(true)
+    setErrorMessage(null)
+    try {
+      setOptions(await fetchDynamicOptions(rpcClient, optionsSource, rpcParamsKey))
+    } catch (error: unknown) {
+      setErrorMessage(extractErrorMessage(error, LOAD_OPTIONS_FALLBACK_ERROR))
+    } finally {
+      setIsLoading(false)
+    }
+  }, [rpcClient, optionsSource, rpcParamsKey])
+
+  useEffect(() => {
+    void loadOptions()
+  }, [loadOptions])
+
+  return props.children({
+    options,
+    isLoading,
+    errorMessage,
+    refetch: () => {
+      void loadOptions()
+    },
+  })
+}
+
+/**
+ * Load declarative RPC `optionsSource` items via TanStack Query when a `QueryClientProvider`
+ * is present, falling back to local component state in isolated renders without a provider.
+ */
+export function DynamicOptionsProvider(props: {
+  readonly optionsSource: ControlPlaneUiOptionsSource
+  readonly rpcClient: ControlPlaneRpcClient
+  readonly rootValues?: Readonly<Record<string, unknown>>
+  readonly parentPath?: readonly string[]
+  readonly children: (state: DynamicOptionsState) => JSX.Element
+}): JSX.Element {
+  const queryClient = useContext(QueryClientContext)
+  const rpcParamsKey = useMemo(
+    () =>
+      JSON.stringify(
+        extractRpcFieldParams(
+          props.optionsSource.paramsFromFields,
+          props.rootValues ?? {},
+          props.parentPath,
+        ),
+      ),
+    [props.optionsSource.paramsFromFields, props.rootValues, props.parentPath],
+  )
+
+  if (queryClient !== undefined) {
+    return (
+      <QueryBackedDynamicOptions
+        optionsSource={props.optionsSource}
+        rpcClient={props.rpcClient}
+        rpcParamsKey={rpcParamsKey}
+      >
+        {props.children}
+      </QueryBackedDynamicOptions>
+    )
+  }
+  return (
+    <StandaloneDynamicOptions
+      optionsSource={props.optionsSource}
+      rpcClient={props.rpcClient}
+      rpcParamsKey={rpcParamsKey}
+    >
+      {props.children}
+    </StandaloneDynamicOptions>
+  )
+}
+
+function DynamicComboboxOptionButton(props: {
+  readonly id: string
+  readonly option: DynamicComboboxOption
+  readonly isSelected: boolean
+  readonly isHighlighted: boolean
+  readonly onSelectOption: (nextValue: string) => void
+}): JSX.Element {
+  const { option, isSelected, isHighlighted } = props
+  return (
+    <button
+      id={props.id}
+      type="button"
+      role="option"
+      aria-selected={isSelected}
+      onPointerDown={(event) => {
+        event.preventDefault()
+        props.onSelectOption(option.value)
+      }}
+      className={`w-full text-left px-3 py-1.5 text-xs flex items-start justify-between gap-2 cursor-pointer ${
+        isSelected || isHighlighted
+          ? 'bg-[var(--studio-accent-soft)] text-[var(--studio-accent-ink)]'
+          : 'text-[var(--studio-ink-primary)] hover:bg-[var(--studio-surface-hover)]'
+      }`}
+    >
+      <div className="min-w-0 flex-1 flex flex-col gap-0.5">
+        <span className="font-medium truncate">{option.label}</span>
+        <span className="text-[11px] studio-mono opacity-75 truncate">
+          {option.description ? `${option.value} · ${option.description}` : option.value}
+        </span>
+      </div>
+      {isSelected && (
+        <Check aria-hidden className="w-3.5 h-3.5 mt-0.5 shrink-0 text-[var(--studio-accent)]" />
+      )}
+    </button>
+  )
 }
 
 function DynamicComboboxPopover(props: {
@@ -118,9 +438,10 @@ function DynamicComboboxPopover(props: {
   readonly listboxRef: RefObject<HTMLDivElement | null>
   readonly position: FloatingDropdownPosition
   readonly isLoading: boolean
-  readonly options: readonly DynamicComboboxOption[]
+  readonly sections: readonly GroupedOptionSection[]
   readonly selectedValue: string
   readonly highlightedIndex: number
+  readonly shouldShowOfflineHint: boolean
   readonly onSelectOption: (nextValue: string) => void
 }): JSX.Element | null {
   if (typeof document === 'undefined') return null
@@ -130,76 +451,130 @@ function DynamicComboboxPopover(props: {
       {...STUDIO_PORTAL_MENU_PROPS}
       id={props.listboxId}
       role="listbox"
-      style={{
-        position: 'fixed',
-        pointerEvents: 'auto',
-        left: props.position.left,
-        width: props.position.width,
-        ...(props.position.isFlipped
-          ? { bottom: props.position.bottom }
-          : { top: props.position.top }),
-      }}
-      className="studio-glass-elevated z-[70] max-h-56 overflow-y-auto rounded-[var(--studio-radius-md)] border border-[var(--studio-hairline-strong)] py-1 shadow-[var(--studio-shadow-float)]"
+      style={buildFloatingPopoverStyle(props.position)}
+      className="studio-glass-elevated z-[70] max-h-60 overflow-y-auto rounded-[var(--studio-radius-md)] border border-[var(--studio-hairline-strong)] py-1 shadow-[var(--studio-shadow-float)]"
     >
-      {props.options.length === 0 ? (
+      {props.shouldShowOfflineHint && (
+        <div className="px-3 py-1.5 mb-1 border-b border-[var(--studio-hairline)] text-[11px] text-[var(--studio-warn)] bg-[var(--studio-warn-soft)]">
+          当前配置值 &quot;{props.selectedValue}&quot; 未在线，可从下方已注册渠道中选择
+        </div>
+      )}
+      {props.sections.length === 0 ? (
         <div className="px-3 py-2 text-xs text-[var(--studio-ink-muted)]">
           {props.isLoading ? LOADING_OPTIONS_MESSAGE : EMPTY_OPTIONS_MESSAGE}
         </div>
       ) : (
-        props.options.map((option, index) => {
-          const isSelected = option.value === props.selectedValue
-          const isHighlighted = index === props.highlightedIndex
-          return (
-            <button
-              key={option.value}
-              id={formatComboboxOptionId(props.listboxId, index)}
-              type="button"
-              role="option"
-              aria-selected={isSelected}
-              onPointerDown={(event) => {
-                event.preventDefault()
-                props.onSelectOption(option.value)
-              }}
-              className={`w-full text-left px-3 py-1.5 text-xs flex flex-col gap-0.5 cursor-pointer ${
-                isSelected || isHighlighted
-                  ? 'bg-[var(--studio-accent-soft)] text-[var(--studio-accent-ink)]'
-                  : 'text-[var(--studio-ink-primary)] hover:bg-[var(--studio-surface-hover)]'
-              }`}
-            >
-              <div className="flex items-center justify-between gap-2">
-                <span className="font-medium truncate">{option.label}</span>
-                {option.group ? (
-                  <span className="text-[10px] px-1.5 py-0.5 rounded-[var(--studio-radius-xs)] bg-[var(--studio-surface-subtle)] text-[var(--studio-ink-muted)] shrink-0">
-                    {option.group}
-                  </span>
-                ) : null}
+        props.sections.map((section, sectionIndex) => (
+          <Fragment key={section.group ?? `${UNGROUPED_SECTION_KEY_PREFIX}${String(sectionIndex)}`}>
+            {section.group !== undefined && (
+              <div
+                role="presentation"
+                className="studio-overline px-3 pt-2 pb-1 text-[10px] select-none"
+              >
+                {section.group}
               </div>
-              <div className="text-[11px] studio-mono opacity-75 truncate">
-                {option.description ? `${option.value} · ${option.description}` : option.value}
-              </div>
-            </button>
-          )
-        })
+            )}
+            {section.options.map((option, optionIndex) => {
+              const flatIndex = section.startIndex + optionIndex
+              return (
+                <DynamicComboboxOptionButton
+                  key={option.value}
+                  id={formatComboboxOptionId(props.listboxId, flatIndex)}
+                  option={option}
+                  isSelected={option.value === props.selectedValue}
+                  isHighlighted={flatIndex === props.highlightedIndex}
+                  onSelectOption={props.onSelectOption}
+                />
+              )
+            })}
+          </Fragment>
+        ))
       )}
     </div>,
     document.body,
   )
 }
 
-/**
- * Live RPC-backed combobox with keyboard navigation (ArrowUp/ArrowDown/Enter/Escape),
- * pointer-safe selection, and custom text entry.
- */
-export function DynamicComboboxField(props: DynamicComboboxFieldProps): JSX.Element {
+function DynamicComboboxInputRow(props: {
+  readonly inputId: string
+  readonly listboxId: string
+  readonly inputWrapperRef: RefObject<HTMLDivElement | null>
+  readonly activeOptionId: string | undefined
+  readonly value: string
+  readonly placeholder: string | undefined
+  readonly isOpen: boolean
+  readonly isDisabled: boolean | undefined
+  readonly isLoading: boolean
+  readonly onFocusOpen: () => void
+  readonly onToggleMenu: () => void
+  readonly onBlur: (event: FocusEvent<HTMLInputElement>) => void
+  readonly onKeyDown: (event: KeyboardEvent<HTMLInputElement>) => void
+  readonly onInputChange: (nextValue: string) => void
+  readonly onRefresh: () => void
+}): JSX.Element {
+  return (
+    <div className="flex items-center gap-1.5">
+      <div ref={props.inputWrapperRef} className="relative flex-1">
+        <StudioInput
+          id={props.inputId}
+          type="text"
+          isMono
+          role="combobox"
+          aria-expanded={props.isOpen}
+          aria-controls={props.isOpen ? props.listboxId : undefined}
+          aria-activedescendant={props.activeOptionId}
+          aria-autocomplete="list"
+          disabled={props.isDisabled}
+          value={props.value}
+          placeholder={props.placeholder ?? DEFAULT_COMBOBOX_PLACEHOLDER}
+          onFocus={props.onFocusOpen}
+          onClick={() => {
+            if (!props.isOpen) props.onFocusOpen()
+          }}
+          onBlur={props.onBlur}
+          onKeyDown={props.onKeyDown}
+          onChange={(event) => props.onInputChange(event.target.value)}
+          className="pr-7"
+        />
+        <button
+          type="button"
+          aria-label={EXPAND_OPTIONS_ARIA_LABEL}
+          disabled={props.isDisabled}
+          onPointerDown={(event) => {
+            event.preventDefault()
+            props.onToggleMenu()
+          }}
+          className="absolute right-1.5 top-1/2 -translate-y-1/2 p-0.5 text-[var(--studio-ink-muted)] hover:text-[var(--studio-ink-primary)] cursor-pointer disabled:opacity-50"
+        >
+          <ChevronDown className="w-3.5 h-3.5" />
+        </button>
+      </div>
+      <StudioButton
+        variant="secondary"
+        size="md"
+        isIconOnly
+        icon={RefreshCw}
+        aria-label={REFRESH_OPTIONS_ARIA_LABEL}
+        title={REFRESH_OPTIONS_ARIA_LABEL}
+        isLoading={props.isLoading}
+        disabled={props.isDisabled}
+        onClick={props.onRefresh}
+      />
+    </div>
+  )
+}
+
+function DynamicComboboxControl(
+  props: DynamicComboboxFieldProps & { readonly optionsState: DynamicOptionsState },
+): JSX.Element {
+  const { optionsState } = props
   const inputId = useId()
   const listboxId = useId()
   const containerRef = useRef<HTMLDivElement | null>(null)
   const inputWrapperRef = useRef<HTMLDivElement | null>(null)
   const listboxRef = useRef<HTMLDivElement | null>(null)
-  const [options, setOptions] = useState<readonly DynamicComboboxOption[]>([])
-  const [isLoading, setIsLoading] = useState(false)
-  const [errorMessage, setErrorMessage] = useState<string | null>(null)
   const [isOpen, setIsOpen] = useState(false)
+  const [isTypingFilterActive, setIsTypingFilterActive] = useState(false)
   const [highlightedIndex, setHighlightedIndex] = useState(NO_HIGHLIGHTED_OPTION)
 
   const isMenuVisible = isOpen && !props.isDisabled
@@ -207,187 +582,163 @@ export function DynamicComboboxField(props: DynamicComboboxFieldProps): JSX.Elem
     isOpen: isMenuVisible,
     anchorRef: inputWrapperRef,
     menuRef: listboxRef,
-    options: COMBOBOX_DROPDOWN_OPTIONS,
+    options: FLOATING_DROPDOWN_OPTIONS,
   })
 
-  const rpcParamsKey = useMemo(
+  const filteredOptions = useMemo(
     () =>
-      JSON.stringify(
-        extractRpcFieldParams(
-          props.optionsSource.paramsFromFields,
-          props.rootValues,
-          props.parentPath,
-        ),
-      ),
-    [props.optionsSource.paramsFromFields, props.rootValues, props.parentPath],
+      isTypingFilterActive
+        ? filterDynamicOptions(optionsState.options, props.value)
+        : optionsState.options,
+    [isTypingFilterActive, optionsState.options, props.value],
+  )
+  const { orderedOptions, sections } = useMemo(
+    () => groupDynamicOptions(filteredOptions),
+    [filteredOptions],
   )
 
-  const loadOptions = useCallback(async () => {
-    setIsLoading(true)
-    setErrorMessage(null)
-    try {
-      const parsedParams = JSON.parse(rpcParamsKey) as Readonly<Record<string, unknown>>
-      const result = await invokeClientRawRpc(
-        props.rpcClient,
-        props.optionsSource.rpc,
-        parsedParams,
-      )
-      setOptions(mapOptionsFromResponse(result, props.optionsSource))
-    } catch (error: unknown) {
-      setErrorMessage(extractErrorMessage(error, LOAD_OPTIONS_FALLBACK_ERROR))
-    } finally {
-      setIsLoading(false)
-    }
-  }, [props.rpcClient, props.optionsSource, rpcParamsKey])
+  const shouldShowOfflineHint =
+    !isTypingFilterActive &&
+    props.value.trim().length > 0 &&
+    optionsState.options.length > 0 &&
+    !optionsState.options.some((option) => option.value === props.value)
 
-  useEffect(() => {
-    void loadOptions()
-  }, [loadOptions])
+  const openMenuWithFullList = useCallback((): void => {
+    setIsOpen(true)
+    setIsTypingFilterActive(false)
+    setHighlightedIndex(NO_HIGHLIGHTED_OPTION)
+  }, [])
 
-  const filteredOptions = useMemo(() => {
-    const query = props.value.trim().toLowerCase()
-    if (query.length === 0) return options
-    return options.filter(
-      (option) =>
-        option.value.toLowerCase().includes(query) ||
-        option.label.toLowerCase().includes(query) ||
-        (option.description?.toLowerCase().includes(query) ?? false),
-    )
-  }, [options, props.value])
+  const closeMenu = useCallback((): void => {
+    setIsOpen(false)
+    setIsTypingFilterActive(false)
+    setHighlightedIndex(NO_HIGHLIGHTED_OPTION)
+  }, [])
+
+  useFloatingMenuDismiss({
+    isOpen: isMenuVisible,
+    anchorContainerRef: containerRef,
+    menuRef: listboxRef,
+    onDismiss: closeMenu,
+  })
 
   const selectOption = (nextValue: string): void => {
     props.onChange(nextValue)
-    setIsOpen(false)
-    setHighlightedIndex(NO_HIGHLIGHTED_OPTION)
+    closeMenu()
   }
 
   const handleInputBlur = (event: FocusEvent<HTMLInputElement>): void => {
-    const nextTarget = event.relatedTarget as Node | null
-    if (
-      nextTarget !== null &&
-      (containerRef.current?.contains(nextTarget) || listboxRef.current?.contains(nextTarget))
-    ) {
-      return
-    }
-    setIsOpen(false)
-    setHighlightedIndex(NO_HIGHLIGHTED_OPTION)
+    if (isNodeInsideMenu(event.relatedTarget as Node | null, containerRef, listboxRef)) return
+    closeMenu()
   }
 
-  const moveHighlight = (delta: 1 | -1): void => {
+  const moveHighlight = (direction: HighlightDirection): void => {
     if (!isOpen) {
       setIsOpen(true)
+      setIsTypingFilterActive(false)
       setHighlightedIndex(
-        filteredOptions.length === 0
-          ? NO_HIGHLIGHTED_OPTION
-          : delta === 1
-            ? 0
-            : filteredOptions.length - 1,
+        resolveNextHighlightIndex(NO_HIGHLIGHTED_OPTION, orderedOptions.length, direction),
       )
       return
     }
-    if (filteredOptions.length === 0) return
-    setHighlightedIndex((prev) => {
-      if (delta === 1) return prev + 1 >= filteredOptions.length ? 0 : prev + 1
-      return prev <= 0 ? filteredOptions.length - 1 : prev - 1
-    })
+    setHighlightedIndex((previousIndex) =>
+      resolveNextHighlightIndex(previousIndex, orderedOptions.length, direction),
+    )
   }
 
   const handleInputKeyDown = (event: KeyboardEvent<HTMLInputElement>): void => {
-    if (event.key === 'Escape') {
+    if (event.key === KEY_ESCAPE) {
       if (!isOpen) return
       event.preventDefault()
-      setIsOpen(false)
-      setHighlightedIndex(NO_HIGHLIGHTED_OPTION)
+      closeMenu()
       return
     }
-    if (event.key === 'ArrowDown' || event.key === 'ArrowUp') {
+    if (event.key === KEY_ARROW_DOWN || event.key === KEY_ARROW_UP) {
       event.preventDefault()
-      moveHighlight(event.key === 'ArrowDown' ? 1 : -1)
+      moveHighlight(event.key === KEY_ARROW_DOWN ? 1 : -1)
       return
     }
-    if (event.key === 'Enter' && isOpen && highlightedIndex >= 0) {
-      const target = filteredOptions[highlightedIndex]
-      if (!target) return
+    if (event.key === KEY_ENTER && isOpen && highlightedIndex >= 0) {
+      const highlightedOption = orderedOptions[highlightedIndex]
+      if (!highlightedOption) return
       event.preventDefault()
-      selectOption(target.value)
+      selectOption(highlightedOption.value)
     }
   }
 
   const activeOptionId =
-    isOpen && highlightedIndex >= 0 && highlightedIndex < filteredOptions.length
+    isOpen && highlightedIndex >= 0 && highlightedIndex < orderedOptions.length
       ? formatComboboxOptionId(listboxId, highlightedIndex)
       : undefined
 
   return (
     <div ref={containerRef} className="relative space-y-1" data-schema-widget="combobox">
-      <div className="flex items-center gap-1.5">
-        <div ref={inputWrapperRef} className="relative flex-1">
-          <StudioInput
-            id={inputId}
-            type="text"
-            isMono
-            role="combobox"
-            aria-expanded={isOpen}
-            aria-controls={isOpen ? listboxId : undefined}
-            aria-activedescendant={activeOptionId}
-            aria-autocomplete="list"
-            disabled={props.isDisabled}
-            value={props.value}
-            placeholder={props.placeholder ?? DEFAULT_COMBOBOX_PLACEHOLDER}
-            onFocus={() => setIsOpen(true)}
-            onBlur={handleInputBlur}
-            onKeyDown={handleInputKeyDown}
-            onChange={(event) => {
-              props.onChange(event.target.value)
-              setIsOpen(true)
-              setHighlightedIndex(NO_HIGHLIGHTED_OPTION)
-            }}
-            className="pr-7"
-          />
-          <button
-            type="button"
-            aria-label={EXPAND_OPTIONS_ARIA_LABEL}
-            disabled={props.isDisabled}
-            onPointerDown={(event) => {
-              event.preventDefault()
-              setIsOpen((prev) => !prev)
-            }}
-            className="absolute right-1.5 top-1/2 -translate-y-1/2 p-0.5 text-[var(--studio-ink-muted)] hover:text-[var(--studio-ink-primary)] cursor-pointer disabled:opacity-50"
-          >
-            <ChevronDown className="w-3.5 h-3.5" />
-          </button>
-        </div>
-        <StudioButton
-          variant="secondary"
-          size="md"
-          isIconOnly
-          icon={RefreshCw}
-          aria-label={REFRESH_OPTIONS_ARIA_LABEL}
-          title={REFRESH_OPTIONS_ARIA_LABEL}
-          isLoading={isLoading}
-          disabled={props.isDisabled}
-          onClick={() => void loadOptions()}
-        />
-      </div>
+      <DynamicComboboxInputRow
+        inputId={inputId}
+        listboxId={listboxId}
+        inputWrapperRef={inputWrapperRef}
+        activeOptionId={activeOptionId}
+        value={props.value}
+        placeholder={props.placeholder}
+        isOpen={isOpen}
+        isDisabled={props.isDisabled}
+        isLoading={optionsState.isLoading}
+        onFocusOpen={openMenuWithFullList}
+        onToggleMenu={() => {
+          if (isOpen) closeMenu()
+          else openMenuWithFullList()
+        }}
+        onBlur={handleInputBlur}
+        onKeyDown={handleInputKeyDown}
+        onInputChange={(nextValue) => {
+          props.onChange(nextValue)
+          setIsOpen(true)
+          setIsTypingFilterActive(true)
+          setHighlightedIndex(NO_HIGHLIGHTED_OPTION)
+        }}
+        onRefresh={() => {
+          optionsState.refetch()
+          openMenuWithFullList()
+        }}
+      />
 
-      {errorMessage !== null ? (
+      {optionsState.errorMessage !== null && (
         <p className="text-[11px] text-[var(--studio-warn)]">
-          候选项加载失败（可直接手动输入）：{errorMessage}
+          {LOAD_OPTIONS_ERROR_PREFIX}
+          {optionsState.errorMessage}
         </p>
-      ) : null}
+      )}
 
       {isMenuVisible && popoverPosition !== null && (
         <DynamicComboboxPopover
           listboxId={listboxId}
           listboxRef={listboxRef}
           position={popoverPosition}
-          isLoading={isLoading}
-          options={filteredOptions}
+          isLoading={optionsState.isLoading}
+          sections={sections}
           selectedValue={props.value}
           highlightedIndex={highlightedIndex}
+          shouldShowOfflineHint={shouldShowOfflineHint}
           onSelectOption={selectOption}
         />
       )}
     </div>
+  )
+}
+
+/**
+ * Live RPC-backed combobox displaying all registered provider/model options grouped by
+ * provider on open, filtering only during active typing, with keyboard & outside-click dismissal.
+ */
+export function DynamicComboboxField(props: DynamicComboboxFieldProps): JSX.Element {
+  return (
+    <DynamicOptionsProvider
+      optionsSource={props.optionsSource}
+      rpcClient={props.rpcClient}
+      rootValues={props.rootValues}
+      parentPath={props.parentPath}
+    >
+      {(optionsState) => <DynamicComboboxControl {...props} optionsState={optionsState} />}
+    </DynamicOptionsProvider>
   )
 }

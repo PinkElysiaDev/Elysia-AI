@@ -29,7 +29,7 @@ import { TAB_PANE_VARIANTS } from '../lib/motion.ts'
 import {
   type ControlPlaneRpcClient,
   defaultRpcClient,
-  STUDIO_QUERY_KEYS,
+  invalidateModelAndAgentConfigQueries,
 } from '../lib/rpc-client.ts'
 
 const OnboardingStage = {
@@ -39,7 +39,6 @@ const OnboardingStage = {
 
 type OnboardingStage = (typeof OnboardingStage)[keyof typeof OnboardingStage]
 
-const DEFAULT_PROTOCOL: BuiltinLlmProtocolId = DEFAULT_BUILTIN_LLM_PROTOCOL_ID
 const PATH_QUERY_SEPARATOR = '?'
 const MAX_VISIBLE_DISCOVERED_MODELS = 24
 const REQUEST_PREVIEW_METHOD = 'POST'
@@ -103,12 +102,6 @@ const CHIP_ACTIVE_CLASS =
   'border-[var(--studio-accent-border)] bg-[var(--studio-accent-soft)] text-[var(--studio-accent-ink)]'
 const CHIP_IDLE_CLASS =
   'border-[var(--studio-hairline)] bg-[var(--studio-surface-subtle)] text-[var(--studio-ink-secondary)] hover:border-[var(--studio-accent-border)] hover:text-[var(--studio-ink-primary)]'
-
-const POST_SETUP_INVALIDATION_KEYS = [
-  STUDIO_QUERY_KEYS.agentOnboardingStatus,
-  STUDIO_QUERY_KEYS.llmModels,
-  STUDIO_QUERY_KEYS.pluginsCatalog,
-] as const
 
 /** Props accepted by {@link SplashOnboardingPage}. */
 export interface SplashOnboardingPageProps {
@@ -437,7 +430,7 @@ function useQuickConnectForm(params: {
   readonly onCompleteToChat: (defaultModel?: string) => void
 }) {
   const queryClient = useQueryClient()
-  const [protocol, setProtocol] = useState<BuiltinLlmProtocolId>(DEFAULT_PROTOCOL)
+  const [protocol, setProtocol] = useState<BuiltinLlmProtocolId>(DEFAULT_BUILTIN_LLM_PROTOCOL_ID)
   const [baseUrl, setBaseUrl] = useState('')
   const [apiKey, setApiKey] = useState('')
   const [modelId, setModelId] = useState('')
@@ -467,9 +460,7 @@ function useQuickConnectForm(params: {
         buildQuickSetupPayload({ protocol, baseUrl, apiKey, modelId, discoveredModels }),
       ),
     onSuccess: (setupResult) => {
-      for (const queryKey of POST_SETUP_INVALIDATION_KEYS) {
-        void queryClient.invalidateQueries({ queryKey })
-      }
+      void invalidateModelAndAgentConfigQueries(queryClient)
       params.onCompleteToChat(setupResult.defaultModel)
     },
   })
@@ -513,16 +504,16 @@ function QuickConnectFormStage(props: {
   readonly onCompleteToChat: (defaultModel?: string) => void
   readonly onSkipToPluginsHub: () => void
 }): JSX.Element {
-  const form = useQuickConnectForm({
+  const connectForm = useQuickConnectForm({
     rpcClient: props.rpcClient,
     isReadOnly: props.isReadOnly,
     onCompleteToChat: props.onCompleteToChat,
   })
-  const activeProtocol = BUILTIN_LLM_PROTOCOL_BY_ID[form.protocol]
-  const isSubmitting = form.quickSetupMutation.isPending
+  const activeProtocol = BUILTIN_LLM_PROTOCOL_BY_ID[connectForm.protocol]
+  const isSubmitting = connectForm.quickSetupMutation.isPending
 
   return (
-    <form onSubmit={form.submitForm} className="space-y-5">
+    <form onSubmit={connectForm.submitForm} className="space-y-5">
       <div className="space-y-2.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
           <StudioButton
@@ -547,39 +538,39 @@ function QuickConnectFormStage(props: {
       </div>
 
       <ProtocolCardGrid
-        protocol={form.protocol}
+        protocol={connectForm.protocol}
         isReadOnly={props.isReadOnly}
-        onChange={form.changeProtocol}
+        onChange={connectForm.changeProtocol}
       />
       <BaseUrlField
-        protocol={form.protocol}
-        baseUrl={form.baseUrl}
-        modelId={form.modelId}
+        protocol={connectForm.protocol}
+        baseUrl={connectForm.baseUrl}
+        modelId={connectForm.modelId}
         isReadOnly={props.isReadOnly}
-        onChange={form.setBaseUrl}
+        onChange={connectForm.setBaseUrl}
       />
       <ApiKeyField
-        apiKey={form.apiKey}
+        apiKey={connectForm.apiKey}
         isReadOnly={props.isReadOnly}
         canOmitApiKey={activeProtocol.isUniversal}
-        onChange={form.setApiKey}
+        onChange={connectForm.setApiKey}
       />
       <ModelDiscoveryField
-        modelId={form.modelId}
+        modelId={connectForm.modelId}
         placeholder={activeProtocol.modelPlaceholder}
         isReadOnly={props.isReadOnly}
-        canDiscover={form.canDiscover}
-        isDiscoverPending={form.discoverMutation.isPending}
-        discoverError={form.discoverMutation.error}
-        discoveredModels={form.discoveredModels}
-        onModelIdChange={form.setModelId}
-        onDiscover={() => form.discoverMutation.mutate()}
+        canDiscover={connectForm.canDiscover}
+        isDiscoverPending={connectForm.discoverMutation.isPending}
+        discoverError={connectForm.discoverMutation.error}
+        discoveredModels={connectForm.discoveredModels}
+        onModelIdChange={connectForm.setModelId}
+        onDiscover={() => connectForm.discoverMutation.mutate()}
       />
 
-      {form.quickSetupMutation.isError && (
+      {connectForm.quickSetupMutation.isError && (
         <p role="alert" className={QUICK_SETUP_ERROR_CLASS}>
           {QUICK_SETUP_ERROR_PREFIX}
-          {extractErrorMessage(form.quickSetupMutation.error, QUICK_SETUP_ERROR_FALLBACK)}
+          {extractErrorMessage(connectForm.quickSetupMutation.error, QUICK_SETUP_ERROR_FALLBACK)}
         </p>
       )}
 
@@ -590,7 +581,7 @@ function QuickConnectFormStage(props: {
           size="lg"
           data-testid="quick-setup-submit-btn"
           isLoading={isSubmitting}
-          disabled={!form.canSubmit}
+          disabled={!connectForm.canSubmit}
           className="w-full"
         >
           {isSubmitting ? CONNECTING_SUBMIT_LABEL : CONNECT_SUBMIT_LABEL}
