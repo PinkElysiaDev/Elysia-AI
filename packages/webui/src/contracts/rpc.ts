@@ -11,6 +11,7 @@ import type {
   ControlPlaneAgentSkillItem,
   ControlPlaneAgentToolItem,
   ControlPlaneApprovalItem,
+  ControlPlaneApprovalMode,
   ControlPlaneBotDetail,
   ControlPlaneChannelRoutingMode,
   ControlPlaneChannelRule,
@@ -21,6 +22,7 @@ import type {
   ControlPlaneConfigValidationIssue,
   ControlPlaneDiscoveredModelItem,
   ControlPlaneEntryRecord,
+  ControlPlaneExecutionMode,
   ControlPlaneExplorerTableName,
   ControlPlaneExplorerTableSummary,
   ControlPlaneFiberStatus,
@@ -800,6 +802,8 @@ export interface AgentSubmitMessageInput {
   readonly disabledTools?: readonly string[]
   readonly isMemoryEnabled?: boolean
   readonly inboxMode?: ControlPlaneInboxMode
+  readonly approvalMode?: ControlPlaneApprovalMode
+  readonly executionMode?: ControlPlaneExecutionMode
 }
 
 /** Output payload for `agent.submitMessage`. */

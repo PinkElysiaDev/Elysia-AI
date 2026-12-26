@@ -19,6 +19,8 @@ import {
   type ControlPlaneAgentEventItem,
   type ControlPlaneAgentMemoryItem,
   type ControlPlaneApprovalItem,
+  type ControlPlaneApprovalMode,
+  type ControlPlaneExecutionMode,
   type ControlPlaneInboxMode,
   type ControlPlaneMemoryCategory,
   type ControlPlaneMemoryNamespaceType,
@@ -26,6 +28,7 @@ import {
   type ControlPlaneReasoningEffort,
   FilterScene,
   WebuiErrorCode,
+  WebuiRole,
 } from '../contracts/types.ts'
 import {
   createServiceUnavailableError,
@@ -92,6 +95,22 @@ const REJECTED_APPROVAL_STATUS = 'rejected'
 const EXPIRED_APPROVAL_STATUS = 'expired'
 const CANCELLED_APPROVAL_STATUS = 'cancelled'
 const ALREADY_RESOLVED_OUTCOME_STATUS = 'already_resolved_or_expired'
+const ADMIN_ROLE_NAME = 'admin'
+const ASK_BEFORE_EDITS_APPROVAL_MODE = 'ask-before-edits' as const
+const AUTO_APPROVE_APPROVAL_MODE = 'auto-approve' as const
+const FULL_CONTROL_APPROVAL_MODE = 'full-control' as const
+const APPROVAL_MODE_VALUES = [
+  ASK_BEFORE_EDITS_APPROVAL_MODE,
+  AUTO_APPROVE_APPROVAL_MODE,
+  FULL_CONTROL_APPROVAL_MODE,
+] as const satisfies readonly ControlPlaneApprovalMode[]
+const DEFAULT_EXECUTION_MODE = 'default' as const
+const PLAN_EXECUTION_MODE = 'plan' as const
+const EXECUTION_MODE_VALUES = [
+  DEFAULT_EXECUTION_MODE,
+  PLAN_EXECUTION_MODE,
+] as const satisfies readonly ControlPlaneExecutionMode[]
+const FULL_CONTROL_ALLOWED_ROLES: ReadonlySet<string> = new Set([WebuiRole.OWNER, ADMIN_ROLE_NAME])
 
 const ApprovalStatusSchema = z.enum([
   PENDING_APPROVAL_STATUS,
@@ -134,6 +153,8 @@ const ApprovalsResolveOutputSchema = z
 
 const ReasoningEffortSchema = z.enum(['off', 'low', 'medium', 'high'])
 const InboxModeSchema = z.enum(['followup', 'steer'])
+const ApprovalModeSchema = z.enum(APPROVAL_MODE_VALUES)
+const ExecutionModeSchema = z.enum(EXECUTION_MODE_VALUES)
 const ChatAttachmentInputSchema = z
   .object({
     kind: z.enum([IMAGE_CONTENT_BLOCK_TYPE, FILE_CONTENT_BLOCK_TYPE]),
@@ -167,6 +188,8 @@ const AgentSubmitMessageInputSchema = z
       .optional(),
     isMemoryEnabled: z.boolean().optional(),
     inboxMode: InboxModeSchema.optional(),
+    approvalMode: ApprovalModeSchema.optional(),
+    executionMode: ExecutionModeSchema.optional(),
   })
   .strict()
 
@@ -525,6 +548,8 @@ interface OptionalAgentServiceLike {
     readonly disabledTools?: readonly string[]
     readonly isMemoryEnabled?: boolean
     readonly inboxMode?: ControlPlaneInboxMode
+    readonly approvalMode?: ControlPlaneApprovalMode
+    readonly executionMode?: ControlPlaneExecutionMode
     readonly filterContext?: Readonly<Record<string, unknown>>
     readonly signal?: AbortSignal
   }): Promise<{ readonly turnId: string; readonly sessionId: string; readonly queued: boolean }>
@@ -929,6 +954,8 @@ function buildOptionalSubmitTurnTuning(
     ...(mergedDisabledTools.length > 0 ? { disabledTools: mergedDisabledTools } : {}),
     ...(input.isMemoryEnabled !== undefined ? { isMemoryEnabled: input.isMemoryEnabled } : {}),
     ...(input.inboxMode !== undefined ? { inboxMode: input.inboxMode } : {}),
+    ...(input.approvalMode !== undefined ? { approvalMode: input.approvalMode } : {}),
+    ...(input.executionMode !== undefined ? { executionMode: input.executionMode } : {}),
   }
 }
 
@@ -951,6 +978,22 @@ async function resolveOrCreateWebuiSessionId(
   return createdSession.id
 }
 
+function assertApprovalModeAuthorized(
+  approvalMode: ControlPlaneApprovalMode | undefined,
+  principalRole: string,
+): void {
+  if (
+    approvalMode === FULL_CONTROL_APPROVAL_MODE &&
+    !FULL_CONTROL_ALLOWED_ROLES.has(principalRole)
+  ) {
+    throw createWebuiError({
+      code: WebuiErrorCode.FORBIDDEN,
+      message: `approvalMode "${FULL_CONTROL_APPROVAL_MODE}" requires owner or admin role`,
+      httpStatus: WebuiHttpStatus.FORBIDDEN,
+    })
+  }
+}
+
 function registerAgentSubmitMessageRpc(deps: BuiltinRpcRegistrationDeps): Disposable {
   return deps.registerRpc({
     namespace: 'agent',
@@ -961,6 +1004,7 @@ function registerAgentSubmitMessageRpc(deps: BuiltinRpcRegistrationDeps): Dispos
     input: AgentSubmitMessageInputSchema,
     output: AgentSubmitMessageOutputSchema,
     handler: async (input, rpcCtx) => {
+      assertApprovalModeAuthorized(input.approvalMode, rpcCtx.principal.role)
       const content = validateAndBuildSubmitContent(input)
       const assistantBaseline = readWebuiAssistantBaseline(deps.ctx)
       const tuning = buildOptionalSubmitTurnTuning(input, assistantBaseline)

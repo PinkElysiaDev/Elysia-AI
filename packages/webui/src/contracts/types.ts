@@ -437,6 +437,12 @@ export type ControlPlaneReasoningEffort = 'off' | 'low' | 'medium' | 'high'
 /** Supported Durable Inbox delivery modes forwarded to `agent/submitMessage`. */
 export type ControlPlaneInboxMode = 'followup' | 'steer'
 
+/** Supported per-turn tool approval modes forwarded to `agent/submitMessage`. */
+export type ControlPlaneApprovalMode = 'ask-before-edits' | 'auto-approve' | 'full-control'
+
+/** Supported per-turn execution modes forwarded to `agent/submitMessage`. */
+export type ControlPlaneExecutionMode = 'default' | 'plan'
+
 /** Supported inline attachment kinds accepted by `agent/submitMessage`. */
 export type ControlPlaneChatAttachmentKind = 'image' | 'file'
 
