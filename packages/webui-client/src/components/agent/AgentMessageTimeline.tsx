@@ -1,14 +1,36 @@
 import type { ControlPlaneAgentEventItem } from '@elysia-ai/webui/contracts'
-import { Check, ChevronDown, ChevronRight, Copy, GitFork, RotateCcw, Sparkles } from 'lucide-react'
+import {
+  AtSign,
+  Check,
+  ChevronDown,
+  ChevronRight,
+  Copy,
+  FileText,
+  GitFork,
+  RotateCcw,
+  Sparkles,
+} from 'lucide-react'
 import { type JSX, useMemo, useState } from 'react'
 import type { LiveAgentStreamEvent, StreamingAgentDraft } from '../../lib/store.ts'
-import { LunarDiamondDot, type LunarTone, StudioButton, StudioCollapse } from '../ui/index.ts'
+import {
+  LunarDiamondDot,
+  type LunarTone,
+  StudioButton,
+  StudioCollapse,
+  StudioModal,
+} from '../ui/index.ts'
 import { AgentMarkdownContent, useClipboardCopyFeedback } from './AgentMarkdownContent.tsx'
 import { isPlainRecord } from './agent-session-tuning.ts'
 
 const JSON_INDENT_SPACES = 2
 const SNIPPET_MAX_CHARS = 28
+const CONTEXT_TAG_MAX_CHARS = 32
+const IMAGE_KEY_PREFIX_LENGTH = 32
 const ELLIPSIS_SUFFIX = '…'
+const NEWLINE_CHAR = '\n'
+const TURN_STEP_KEY_SEPARATOR = ':'
+const SINGLE_SPACE = ' '
+const COLLAPSE_WHITESPACE_PATTERN = /\s+/g
 
 const USER_MESSAGE_EVENT_TYPE = 'user.message'
 const ASSISTANT_MESSAGE_EVENT_TYPE = 'assistant.message'
@@ -20,7 +42,19 @@ const TURN_ABORTED_EVENT_TYPE = 'turn.aborted'
 const TURN_ERROR_EVENT_TYPE = 'turn.error'
 const CONTENT_BLOCK_TYPE_TEXT = 'text'
 const CONTENT_BLOCK_TYPE_THINKING = 'thinking'
+const CONTENT_BLOCK_TYPE_IMAGE = 'image'
+const CONTENT_BLOCK_TYPE_FILE = 'file'
+const DEFAULT_IMAGE_MIME = 'image/png'
+const DEFAULT_FILE_MIME = 'application/octet-stream'
+const DEFAULT_FILE_NAME = '附件文件'
+const IMAGE_SNIPPET_FALLBACK = '[图片]'
+const FILE_SNIPPET_PREFIX = '[文件: '
+const FILE_SNIPPET_SUFFIX = ']'
+const WORKSPACE_CONTEXT_PREFIX_PATTERN =
+  /^\s*<workspace-context>([\s\S]*?)<\/workspace-context>\s*/i
+const CONTEXT_HEADER_LINE_PATTERN = /^\[上下文引用:\s*([^\]]+)\]/
 
+const LEADING_AT_CHAR = '@'
 const PERSISTED_KEY_PREFIX = 'persisted-'
 const LIVE_KEY_PREFIX = 'live-'
 const STREAMING_KEY_PREFIX = 'streaming-'
@@ -55,6 +89,8 @@ const RETRY_LABEL = '重试'
 const RETRY_TURN_ARIA_LABEL = '重试本轮提问'
 const LOAD_EARLIER_LABEL = '加载更早消息'
 const LOADING_EARLIER_LABEL = '正在加载…'
+const PREVIEW_IMAGE_ARIA_LABEL = '预览图片附件'
+const DEFAULT_IMAGE_PREVIEW_TITLE = '图片预览'
 
 const ASSISTANT_INDENT_CLASS = 'pl-9'
 const ACTION_BUTTON_CLASS =
@@ -69,6 +105,22 @@ const TURN_NOTICE_IDLE_CLASS =
   'border-[var(--studio-hairline)] bg-[var(--studio-surface-subtle)] text-[var(--studio-ink-muted)]'
 const LOAD_EARLIER_BUTTON_CLASS =
   'inline-flex items-center gap-1.5 rounded-full border border-[var(--studio-hairline)] bg-[var(--studio-surface)] px-3.5 py-1 text-xs text-[var(--studio-ink-secondary)] hover:bg-[var(--studio-surface-hover)] hover:text-[var(--studio-ink-primary)] disabled:opacity-60 disabled:cursor-not-allowed transition-colors cursor-pointer'
+
+const COMPACT_WELCOME_LAYOUT = {
+  outer: 'min-h-full flex flex-col items-center justify-center text-center py-8 px-3',
+  inner: 'flex flex-col items-center space-y-4 w-full',
+  heading: 'studio-display-title text-xl text-[var(--studio-ink-primary)]',
+  promptList: 'flex flex-col w-full gap-1.5',
+  promptButton: 'justify-start text-left',
+} as const
+
+const REGULAR_WELCOME_LAYOUT = {
+  outer: 'min-h-full flex flex-col items-center justify-center text-center py-12 px-4',
+  inner: 'flex flex-col items-center space-y-6 max-w-2xl',
+  heading: 'studio-display-title text-2xl text-[var(--studio-ink-primary)]',
+  promptList: 'flex flex-wrap items-center justify-center gap-2',
+  promptButton: undefined,
+} as const
 
 const SETTLED_TURN_EVENT_TYPES: ReadonlySet<string> = new Set([
   TURN_END_EVENT_TYPE,
@@ -103,9 +155,25 @@ const STARTER_PROMPTS: readonly string[] = [
   '测试时间查询与基础工具调用',
 ]
 
+interface TimelineImageAttachment {
+  readonly mimeType: string
+  readonly src: string
+  readonly name?: string
+}
+
+interface TimelineFileAttachment {
+  readonly name: string
+  readonly mimeType: string
+  readonly textContent?: string
+  readonly dataBase64?: string
+}
+
 interface ExtractedEventDetails {
   readonly text?: string
   readonly thinking?: string
+  readonly images: readonly TimelineImageAttachment[]
+  readonly files: readonly TimelineFileAttachment[]
+  readonly contextTags: readonly string[]
   readonly toolName?: string
   readonly toolCallId?: string
   readonly toolInput?: unknown
@@ -129,13 +197,21 @@ interface TimelineEntry {
   readonly precedingUserText?: string
 }
 
+function readNonEmptyString(
+  record: Readonly<Record<string, unknown>>,
+  key: string,
+): string | undefined {
+  const candidate = record[key]
+  return typeof candidate === 'string' && candidate.length > 0 ? candidate : undefined
+}
+
 function readOptionalText(
   record: Readonly<Record<string, unknown>>,
   keys: readonly string[],
 ): string | undefined {
   for (const key of keys) {
-    const candidate = record[key]
-    if (typeof candidate === 'string' && candidate.length > 0) return candidate
+    const candidate = readNonEmptyString(record, key)
+    if (candidate !== undefined) return candidate
   }
   return undefined
 }
@@ -150,25 +226,125 @@ function readFirstDefined(
   return undefined
 }
 
+function extractImageFromRecord(
+  record: Readonly<Record<string, unknown>>,
+): TimelineImageAttachment | null {
+  const mimeType = readNonEmptyString(record, 'mimeType') ?? DEFAULT_IMAGE_MIME
+  const url = readNonEmptyString(record, 'url')
+  const dataBase64 = readNonEmptyString(record, 'dataBase64')
+  const src = url ?? (dataBase64 ? `data:${mimeType};base64,${dataBase64}` : undefined)
+  if (!src) return null
+  const name = readNonEmptyString(record, 'name')
+  return { mimeType, src, ...(name ? { name } : {}) }
+}
+
+function extractFileFromRecord(record: Readonly<Record<string, unknown>>): TimelineFileAttachment {
+  const name = readNonEmptyString(record, 'name') ?? DEFAULT_FILE_NAME
+  const mimeType = readNonEmptyString(record, 'mimeType') ?? DEFAULT_FILE_MIME
+  const textContent = typeof record.textContent === 'string' ? record.textContent : undefined
+  const dataBase64 = typeof record.dataBase64 === 'string' ? record.dataBase64 : undefined
+  return {
+    name,
+    mimeType,
+    ...(textContent !== undefined ? { textContent } : {}),
+    ...(dataBase64 !== undefined ? { dataBase64 } : {}),
+  }
+}
+
 function extractBlocksFromContent(content: unknown): {
   readonly text?: string
   readonly thinking?: string
+  readonly images: readonly TimelineImageAttachment[]
+  readonly files: readonly TimelineFileAttachment[]
 } {
-  if (!Array.isArray(content)) return {}
+  if (!Array.isArray(content)) return { images: [], files: [] }
   const textParts: string[] = []
   const thinkingParts: string[] = []
+  const images: TimelineImageAttachment[] = []
+  const files: TimelineFileAttachment[] = []
+
   for (const block of content) {
     if (!isPlainRecord(block)) continue
     if (block.type === CONTENT_BLOCK_TYPE_TEXT && typeof block.text === 'string') {
       textParts.push(block.text)
     } else if (block.type === CONTENT_BLOCK_TYPE_THINKING && typeof block.thinking === 'string') {
       thinkingParts.push(block.thinking)
+    } else if (block.type === CONTENT_BLOCK_TYPE_IMAGE) {
+      const image = extractImageFromRecord(block)
+      if (image) images.push(image)
+    } else if (block.type === CONTENT_BLOCK_TYPE_FILE) {
+      files.push(extractFileFromRecord(block))
     }
   }
+
   return {
     ...(textParts.length > 0 ? { text: textParts.join('') } : {}),
     ...(thinkingParts.length > 0 ? { thinking: thinkingParts.join('') } : {}),
+    images,
+    files,
   }
+}
+
+function extractAttachmentsFromArray(rawAttachments: unknown): {
+  readonly images: readonly TimelineImageAttachment[]
+  readonly files: readonly TimelineFileAttachment[]
+} {
+  if (!Array.isArray(rawAttachments)) return { images: [], files: [] }
+  const images: TimelineImageAttachment[] = []
+  const files: TimelineFileAttachment[] = []
+  for (const rawAttachment of rawAttachments) {
+    if (!isPlainRecord(rawAttachment)) continue
+    if (rawAttachment.kind === CONTENT_BLOCK_TYPE_IMAGE) {
+      const image = extractImageFromRecord(rawAttachment)
+      if (image) images.push(image)
+    } else if (rawAttachment.kind === CONTENT_BLOCK_TYPE_FILE) {
+      files.push(extractFileFromRecord(rawAttachment))
+    }
+  }
+  return { images, files }
+}
+
+function extractContextTagsFromBlock(blockBody: string): readonly string[] {
+  const headerTags: string[] = []
+  for (const line of blockBody.split(NEWLINE_CHAR)) {
+    const trimmedLine = line.trim()
+    if (!trimmedLine) continue
+    const headerMatch = CONTEXT_HEADER_LINE_PATTERN.exec(trimmedLine)
+    if (headerMatch?.[1]) {
+      headerTags.push(headerMatch[1].trim())
+    }
+  }
+  if (headerTags.length > 0) return headerTags
+
+  const firstLine = blockBody.split(NEWLINE_CHAR)[0]?.trim() ?? ''
+  if (firstLine.length === 0) return []
+  const truncatedTag =
+    firstLine.length > CONTEXT_TAG_MAX_CHARS
+      ? `${firstLine.slice(0, CONTEXT_TAG_MAX_CHARS)}${ELLIPSIS_SUFFIX}`
+      : firstLine
+  return [truncatedTag]
+}
+
+function parseWorkspaceContextPrefix(rawText: string | undefined): {
+  readonly text?: string
+  readonly contextTags: readonly string[]
+} {
+  if (!rawText) return { contextTags: [] }
+  let remaining = rawText
+  const contextTags: string[] = []
+
+  while (true) {
+    const match = WORKSPACE_CONTEXT_PREFIX_PATTERN.exec(remaining)
+    if (!match) break
+    const body = (match[1] ?? '').trim()
+    if (body.length > 0) {
+      contextTags.push(...extractContextTagsFromBlock(body))
+    }
+    remaining = remaining.slice(match[0].length)
+  }
+
+  const cleanedText = remaining.length > 0 ? remaining : undefined
+  return { ...(cleanedText !== undefined ? { text: cleanedText } : {}), contextTags }
 }
 
 function extractDetailsFromRecord(
@@ -182,10 +358,15 @@ function extractDetailsFromRecord(
 ): ExtractedEventDetails {
   const payload = isPlainRecord(rawPayload.payload) ? rawPayload.payload : rawPayload
   const blocks = extractBlocksFromContent(payload.content)
+  const payloadAttachments = extractAttachmentsFromArray(payload.attachments)
   const isToolResult = eventType === TOOL_RESULT_EVENT_TYPE
-  const text =
+  const rawText =
     liveOverrides?.text ??
     (isToolResult ? undefined : (readOptionalText(payload, TEXT_PAYLOAD_KEYS) ?? blocks.text))
+  const parsedContext =
+    eventType === USER_MESSAGE_EVENT_TYPE
+      ? parseWorkspaceContextPrefix(rawText)
+      : { text: rawText, contextTags: [] }
   const thinking =
     liveOverrides?.thinking ?? readOptionalText(payload, THINKING_PAYLOAD_KEYS) ?? blocks.thinking
   const toolName = liveOverrides?.toolName ?? readOptionalText(payload, TOOL_NAME_PAYLOAD_KEYS)
@@ -196,8 +377,11 @@ function extractDetailsFromRecord(
   const errorMessage = readOptionalText(payload, ERROR_MESSAGE_PAYLOAD_KEYS)
 
   return {
-    ...(text !== undefined ? { text } : {}),
+    ...(parsedContext.text !== undefined ? { text: parsedContext.text } : {}),
     ...(thinking !== undefined ? { thinking } : {}),
+    images: [...blocks.images, ...payloadAttachments.images],
+    files: [...blocks.files, ...payloadAttachments.files],
+    contextTags: parsedContext.contextTags,
     ...(toolName !== undefined ? { toolName } : {}),
     ...(toolCallId !== undefined ? { toolCallId } : {}),
     ...(toolInput !== undefined ? { toolInput } : {}),
@@ -215,7 +399,7 @@ function formatPrettyValue(value: unknown): string | null {
       .map((block) => (isPlainRecord(block) && typeof block.text === 'string' ? block.text : null))
       .filter((blockText): blockText is string => blockText !== null)
     if (blockTexts.length === value.length && blockTexts.length > 0) {
-      return blockTexts.join('\n')
+      return blockTexts.join(NEWLINE_CHAR)
     }
   }
   try {
@@ -256,7 +440,7 @@ export function collectSettledTurnIds(
 }
 
 function buildTurnStepKey(turnId: string, stepId: string): string {
-  return `${turnId}:${stepId}`
+  return `${turnId}${TURN_STEP_KEY_SEPARATOR}${stepId}`
 }
 
 function buildStreamingDraftKey(draft: StreamingAgentDraft): string {
@@ -425,7 +609,7 @@ function buildTimelineEntries(
  * @returns Single-line snippet capped at {@link SNIPPET_MAX_CHARS} characters.
  */
 export function truncateSessionSnippet(text: string): string {
-  const normalized = text.replace(/\s+/g, ' ').trim()
+  const normalized = text.replace(COLLAPSE_WHITESPACE_PATTERN, SINGLE_SPACE).trim()
   return normalized.length > SNIPPET_MAX_CHARS
     ? `${normalized.slice(0, SNIPPET_MAX_CHARS)}${ELLIPSIS_SUFFIX}`
     : normalized
@@ -433,7 +617,7 @@ export function truncateSessionSnippet(text: string): string {
 
 /**
  * Extract a concise friendly snippet from the first user message in a thread for display
- * inside the session history rail.
+ * inside the session history rail, falling back to image/file labels for attachment-only turns.
  *
  * @param events - Persisted or live session events.
  * @returns Truncated snippet, or `null` when no user message is present.
@@ -444,9 +628,17 @@ export function extractFirstUserMessageSnippet(
   for (const event of events) {
     if (event.type !== USER_MESSAGE_EVENT_TYPE) continue
     const details = extractDetailsFromRecord(event.type, event.payload)
-    if (!details.text) continue
-    const snippet = truncateSessionSnippet(details.text)
-    if (snippet.length > 0) return snippet
+    if (details.text) {
+      const snippet = truncateSessionSnippet(details.text)
+      if (snippet.length > 0) return snippet
+    }
+    if (details.images.length > 0) {
+      return IMAGE_SNIPPET_FALLBACK
+    }
+    const firstFile = details.files[0]
+    if (firstFile) {
+      return truncateSessionSnippet(`${FILE_SNIPPET_PREFIX}${firstFile.name}${FILE_SNIPPET_SUFFIX}`)
+    }
   }
   return null
 }
@@ -559,16 +751,86 @@ function ToolCallRow(props: {
 }
 
 function UserMessageBubble(props: {
-  readonly text: string
+  readonly text?: string
+  readonly images: readonly TimelineImageAttachment[]
+  readonly files: readonly TimelineFileAttachment[]
+  readonly contextTags: readonly string[]
   readonly testId?: string
+  readonly onPreviewImage: (image: TimelineImageAttachment) => void
 }): JSX.Element {
   return (
     <div data-testid={props.testId} className="flex justify-end">
-      <div className="max-w-[82%] rounded-[var(--studio-radius-md)] border border-[var(--studio-accent-border)] bg-[var(--studio-accent-soft)] px-4 py-2.5 text-sm leading-relaxed text-[var(--studio-ink-primary)] whitespace-pre-wrap break-words">
-        {props.text}
+      <div className="max-w-[82%] space-y-2 rounded-[var(--studio-radius-md)] border border-[var(--studio-accent-border)] bg-[var(--studio-accent-soft)] px-4 py-2.5 text-sm leading-relaxed text-[var(--studio-ink-primary)]">
+        {props.contextTags.length > 0 && (
+          <div className="flex flex-wrap gap-1">
+            {props.contextTags.map((tag, index) => (
+              <span
+                key={`${tag}-${String(index)}`}
+                className="inline-flex items-center gap-1 rounded-full border border-[var(--studio-accent-border)] bg-[var(--studio-surface)]/80 px-2 py-0.5 text-[10px] font-medium text-[var(--studio-accent-ink)]"
+              >
+                {!tag.startsWith(LEADING_AT_CHAR) && <AtSign className="h-2.5 w-2.5 shrink-0" />}
+                <span className="truncate max-w-[200px]">{tag}</span>
+              </span>
+            ))}
+          </div>
+        )}
+
+        {props.images.length > 0 && (
+          <div className="flex flex-wrap gap-2">
+            {props.images.map((image, index) => (
+              <button
+                key={`${image.src.slice(0, IMAGE_KEY_PREFIX_LENGTH)}-${String(index)}`}
+                type="button"
+                aria-label={image.name ?? PREVIEW_IMAGE_ARIA_LABEL}
+                onClick={() => props.onPreviewImage(image)}
+                className="relative block h-24 w-24 sm:h-28 sm:w-28 overflow-hidden rounded-[var(--studio-radius-sm)] border border-[var(--studio-hairline-strong)] bg-[var(--studio-surface)] cursor-pointer hover:border-[var(--studio-accent)] transition-colors"
+              >
+                <img
+                  src={image.src}
+                  alt={image.name ?? DEFAULT_IMAGE_PREVIEW_TITLE}
+                  className="h-full w-full object-cover"
+                />
+                {image.name && (
+                  <span className="pointer-events-none absolute inset-x-0 bottom-0 truncate bg-black/55 px-1.5 py-0.5 text-[10px] leading-tight text-white">
+                    {image.name}
+                  </span>
+                )}
+              </button>
+            ))}
+          </div>
+        )}
+
+        {props.files.length > 0 && (
+          <div className="flex flex-wrap gap-1.5">
+            {props.files.map((file, index) => (
+              <span
+                key={`${file.name}-${String(index)}`}
+                className="inline-flex items-center gap-1.5 max-w-full rounded-[var(--studio-radius-sm)] border border-[var(--studio-hairline)] bg-[var(--studio-surface)]/85 px-2.5 py-1 text-[11px] text-[var(--studio-ink-primary)]"
+              >
+                <FileText className="h-3.5 w-3.5 shrink-0 text-[var(--studio-accent)]" />
+                <span className="truncate font-medium">{file.name}</span>
+                <span className="shrink-0 text-[10px] text-[var(--studio-ink-muted)] studio-mono">
+                  {file.mimeType}
+                </span>
+              </span>
+            ))}
+          </div>
+        )}
+
+        {props.text && <div className="whitespace-pre-wrap break-words">{props.text}</div>}
       </div>
     </div>
   )
+}
+
+function createRetryHandler(
+  isReadOnly: boolean,
+  isSubmitting: boolean,
+  precedingUserText: string | undefined,
+  onRetryPrompt: ((prompt: string) => void) | undefined,
+): (() => void) | undefined {
+  if (isReadOnly || isSubmitting || !precedingUserText || !onRetryPrompt) return undefined
+  return () => onRetryPrompt(precedingUserText)
 }
 
 function AssistantActionBar(props: {
@@ -584,10 +846,12 @@ function AssistantActionBar(props: {
   const { text, seq, precedingUserText, onRetryPrompt, onForkFromSeq } = props
 
   const handleCopy = text ? () => copyText(text) : undefined
-  const handleRetry =
-    !props.isReadOnly && !props.isSubmitting && precedingUserText && onRetryPrompt
-      ? () => onRetryPrompt(precedingUserText)
-      : undefined
+  const handleRetry = createRetryHandler(
+    props.isReadOnly,
+    props.isSubmitting,
+    precedingUserText,
+    onRetryPrompt,
+  )
   const handleFork =
     !props.isReadOnly && onForkFromSeq && seq !== undefined && seq > 0
       ? () => onForkFromSeq(seq)
@@ -759,18 +1023,19 @@ function renderTurnStatusEntry(
 ): JSX.Element {
   const isError = entry.eventType === TURN_ERROR_EVENT_TYPE
   const fallbackMessage = isError ? TURN_ERROR_FALLBACK : TURN_ABORTED_LABEL
-  const { precedingUserText } = entry
-  const retryHandler =
-    !isReadOnly && !isSubmitting && precedingUserText && onRetryPrompt
-      ? () => onRetryPrompt(precedingUserText)
-      : undefined
+  const handleRetry = createRetryHandler(
+    isReadOnly,
+    isSubmitting,
+    entry.precedingUserText,
+    onRetryPrompt,
+  )
   return (
     <div key={entry.key} className={ASSISTANT_INDENT_CLASS}>
       <TurnStatusNotice
         testId={entry.testId}
         tone={isError ? 'danger' : 'idle'}
         message={entry.details.errorMessage ?? fallbackMessage}
-        onRetry={retryHandler}
+        onRetry={handleRetry}
       />
     </div>
   )
@@ -782,6 +1047,7 @@ function renderExtractedEvent(params: {
   readonly pairedCallIds: ReadonlySet<string>
   readonly isReadOnly: boolean
   readonly isSubmitting: boolean
+  readonly onPreviewImage: (image: TimelineImageAttachment) => void
   readonly onRetryPrompt?: (prompt: string) => void
   readonly onForkFromSeq?: (seq: number) => void
 }): JSX.Element | null {
@@ -791,6 +1057,7 @@ function renderExtractedEvent(params: {
     pairedCallIds,
     isReadOnly,
     isSubmitting,
+    onPreviewImage,
     onRetryPrompt,
     onForkFromSeq,
   } = params
@@ -798,8 +1065,25 @@ function renderExtractedEvent(params: {
   if (SILENT_EVENT_TYPES.has(eventType)) return null
 
   if (eventType === USER_MESSAGE_EVENT_TYPE) {
-    if (!details.text) return null
-    return <UserMessageBubble key={entry.key} testId={entry.testId} text={details.text} />
+    if (
+      !details.text &&
+      details.images.length === 0 &&
+      details.files.length === 0 &&
+      details.contextTags.length === 0
+    ) {
+      return null
+    }
+    return (
+      <UserMessageBubble
+        key={entry.key}
+        testId={entry.testId}
+        text={details.text}
+        images={details.images}
+        files={details.files}
+        contextTags={details.contextTags}
+        onPreviewImage={onPreviewImage}
+      />
+    )
   }
 
   if (eventType === TOOL_CALL_EVENT_TYPE) {
@@ -852,17 +1136,17 @@ function LoadEarlierButton(props: {
 }
 
 function EmptyWelcomeState(props: {
+  readonly isCompact: boolean
   readonly isReadOnly: boolean
   readonly isSubmitting: boolean
   readonly onSendPrompt: (prompt: string) => void
 }): JSX.Element {
+  const layout = props.isCompact ? COMPACT_WELCOME_LAYOUT : REGULAR_WELCOME_LAYOUT
   return (
-    <div className="min-h-full flex flex-col items-center justify-center text-center py-12 px-4">
-      <div className="flex flex-col items-center space-y-6 max-w-2xl">
-        <h1 className="studio-display-title text-2xl text-[var(--studio-ink-primary)]">
-          {WELCOME_HEADING}
-        </h1>
-        <div className="flex flex-wrap items-center justify-center gap-2">
+    <div className={layout.outer}>
+      <div className={layout.inner}>
+        <h1 className={layout.heading}>{WELCOME_HEADING}</h1>
+        <div className={layout.promptList}>
           {STARTER_PROMPTS.map((prompt) => (
             <StudioButton
               key={prompt}
@@ -870,6 +1154,7 @@ function EmptyWelcomeState(props: {
               size="sm"
               disabled={props.isReadOnly || props.isSubmitting}
               onClick={() => props.onSendPrompt(prompt)}
+              className={layout.promptButton}
             >
               {prompt}
             </StudioButton>
@@ -885,6 +1170,7 @@ export interface AgentMessageTimelineProps {
   readonly persistedEvents: readonly ControlPlaneAgentEventItem[]
   readonly liveEvents: readonly LiveAgentStreamEvent[]
   readonly streamingDrafts: readonly StreamingAgentDraft[]
+  readonly isCompact?: boolean
   readonly isReadOnly: boolean
   readonly isSubmitting: boolean
   readonly hasEarlierMessages?: boolean
@@ -896,13 +1182,17 @@ export interface AgentMessageTimelineProps {
 }
 
 /**
- * Clean conversational timeline rendering user bubbles, Markdown assistant turns with code copy,
- * collapsible thinking traces, paired tool calls, retry/fork actions, and live streaming drafts.
+ * Clean conversational timeline rendering multimodal user bubbles (images, files, context pills),
+ * Markdown assistant turns with code copy, collapsible thinking traces, paired tool calls,
+ * retry/fork actions, and live streaming drafts.
  *
  * @param props - Persisted events, live WS events, streaming drafts, and action callbacks.
  * @returns Conversational timeline or empty welcome state.
  */
 export function AgentMessageTimeline(props: AgentMessageTimelineProps): JSX.Element {
+  const [previewImage, setPreviewImage] = useState<TimelineImageAttachment | null>(null)
+  const isCompact = props.isCompact ?? false
+
   const { dedupedLiveEvents, visibleDrafts } = useMemo(
     () =>
       deduplicateTimelineStreams(props.persistedEvents, props.liveEvents, props.streamingDrafts),
@@ -920,6 +1210,7 @@ export function AgentMessageTimeline(props: AgentMessageTimelineProps): JSX.Elem
           pairedCallIds,
           isReadOnly: props.isReadOnly,
           isSubmitting: props.isSubmitting,
+          onPreviewImage: setPreviewImage,
           onRetryPrompt: props.onRetryPrompt ?? props.onSendPrompt,
           onForkFromSeq: props.onForkFromSeq,
         }),
@@ -938,6 +1229,7 @@ export function AgentMessageTimeline(props: AgentMessageTimelineProps): JSX.Elem
   if (renderedEntries.length === 0 && visibleDrafts.length === 0 && !props.hasEarlierMessages) {
     return (
       <EmptyWelcomeState
+        isCompact={isCompact}
         isReadOnly={props.isReadOnly}
         isSubmitting={props.isSubmitting}
         onSendPrompt={props.onSendPrompt}
@@ -946,7 +1238,7 @@ export function AgentMessageTimeline(props: AgentMessageTimelineProps): JSX.Elem
   }
 
   return (
-    <div className="max-w-3xl mx-auto space-y-5">
+    <div className={isCompact ? 'max-w-full space-y-3.5' : 'max-w-3xl mx-auto space-y-5'}>
       {props.hasEarlierMessages && (
         <LoadEarlierButton
           isLoadingEarlier={props.isLoadingEarlier}
@@ -965,6 +1257,23 @@ export function AgentMessageTimeline(props: AgentMessageTimelineProps): JSX.Elem
           shouldShowCaret={!draft.isComplete}
         />
       ))}
+
+      <StudioModal
+        isOpen={previewImage !== null}
+        onClose={() => setPreviewImage(null)}
+        size="lg"
+        title={previewImage?.name ?? DEFAULT_IMAGE_PREVIEW_TITLE}
+      >
+        {previewImage && (
+          <div className="flex items-center justify-center">
+            <img
+              src={previewImage.src}
+              alt={previewImage.name ?? DEFAULT_IMAGE_PREVIEW_TITLE}
+              className="max-h-[60vh] w-auto rounded-[var(--studio-radius-sm)] object-contain"
+            />
+          </div>
+        )}
+      </StudioModal>
     </div>
   )
 }
