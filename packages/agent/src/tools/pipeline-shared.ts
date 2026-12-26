@@ -2,13 +2,16 @@ import { ElysiaError, ErrorDomain } from '@elysia-ai/kernel'
 import type { PrincipalRef } from '../session/types.ts'
 import {
   TOOL_GUARD_ACTION_RANK,
+  type ToolApprovalMode,
   ToolApprovalPolicy,
   type ToolBatchExecutionItem,
   type ToolEntry,
+  type ToolEntryMetadata,
   ToolErrorCode,
   ToolGuardAction,
   type ToolPreExecuteDecision,
   ToolRiskLevel,
+  type TurnExecutionMode,
 } from './types.ts'
 
 /** Default per-tool G4 execution timeout in milliseconds. */
@@ -40,6 +43,10 @@ export interface ToolStepExecutionOptions {
   readonly loadedSkills?: ReadonlySet<string>
   /** Optional opaque Turn metadata forwarded to waterfall hooks. */
   readonly metadata?: Readonly<Record<string, unknown>>
+  /** Optional per-turn tool approval mode overriding G2 baseline confirmation behavior. */
+  readonly approvalMode?: ToolApprovalMode
+  /** Optional per-turn execution mode restricting mutations in `plan` mode. */
+  readonly executionMode?: TurnExecutionMode
   /** Optional callback invoked immediately when an individual item settles (used for partial abort recovery). */
   readonly onItemSettled?: (index: number, item: ToolBatchExecutionItem) => void
 }
@@ -164,6 +171,20 @@ export function canonicalizeAndFreezeValue<T>(value: T): CanonicalFrozenValue<T>
     frozen,
     canonicalJson: JSON.stringify(frozen),
   }
+}
+
+/**
+ * Determine whether a tool entry or metadata snapshot is strictly read-only and non-destructive.
+ *
+ * Shared by Plan mode tool visibility filtering and G2 mutation guards so both gates agree.
+ *
+ * @param entry - Tool entry or metadata snapshot to inspect.
+ * @returns `true` only when `readOnly` is `true` and `destructive` is `false`.
+ */
+export function isReadOnlyToolEntry(
+  entry: Pick<ToolEntryMetadata, 'readOnly' | 'destructive'> | undefined,
+): boolean {
+  return entry?.readOnly === true && !entry.destructive
 }
 
 /**

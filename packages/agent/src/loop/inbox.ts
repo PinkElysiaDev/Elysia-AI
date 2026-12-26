@@ -8,7 +8,7 @@ import {
   type AppendEventInput,
   type PrincipalRef,
 } from '../session/types.ts'
-import type { ToolFilterContext } from '../tools/types.ts'
+import { ToolApprovalMode, type ToolFilterContext, TurnExecutionMode } from '../tools/types.ts'
 import {
   AgentErrorCode,
   type InboxDequeuedPayload,
@@ -22,6 +22,8 @@ import {
 const HTTP_STATUS_BAD_REQUEST = 400
 const INBOX_LOGGER_SCOPE = 'agent:inbox'
 const VALID_REASONING_EFFORTS: ReadonlySet<string> = new Set(Object.values(LlmReasoningEffort))
+const VALID_APPROVAL_MODES: ReadonlySet<string> = new Set(Object.values(ToolApprovalMode))
+const VALID_EXECUTION_MODES: ReadonlySet<string> = new Set(Object.values(TurnExecutionMode))
 const INBOX_EVENT_TYPES: readonly AgentEventType[] = Object.freeze([
   AgentEventType.INBOX_ENQUEUED,
   AgentEventType.INBOX_DEQUEUED,
@@ -194,10 +196,11 @@ function isValidInboxMode(value: unknown): value is InboxMode {
   return value === InboxMode.FOLLOWUP || value === InboxMode.STEER
 }
 
-function parseReasoningEffort(value: unknown): LlmReasoningEffort | undefined {
-  return typeof value === 'string' && VALID_REASONING_EFFORTS.has(value)
-    ? (value as LlmReasoningEffort)
-    : undefined
+function parseAllowedEnumString<T extends string>(
+  value: unknown,
+  allowedValues: ReadonlySet<string>,
+): T | undefined {
+  return typeof value === 'string' && allowedValues.has(value) ? (value as T) : undefined
 }
 
 function parsePositiveInteger(value: unknown): number | undefined {
@@ -215,10 +218,21 @@ function parsePendingInboxTuning(payload: Readonly<Record<string, unknown>>): Tu
       ? payload.temperature
       : undefined
   const maxOutputTokens = parsePositiveInteger(payload.maxOutputTokens)
-  const reasoningEffort = parseReasoningEffort(payload.reasoningEffort)
+  const reasoningEffort = parseAllowedEnumString<LlmReasoningEffort>(
+    payload.reasoningEffort,
+    VALID_REASONING_EFFORTS,
+  )
   const maxSteps = parsePositiveInteger(payload.maxSteps)
   const allowedTools = extractStringArray(payload.allowedTools)
   const disabledTools = extractStringArray(payload.disabledTools)
+  const approvalMode = parseAllowedEnumString<ToolApprovalMode>(
+    payload.approvalMode,
+    VALID_APPROVAL_MODES,
+  )
+  const executionMode = parseAllowedEnumString<TurnExecutionMode>(
+    payload.executionMode,
+    VALID_EXECUTION_MODES,
+  )
   return pickTurnExecutionTuning({
     temperature,
     maxOutputTokens,
@@ -226,6 +240,8 @@ function parsePendingInboxTuning(payload: Readonly<Record<string, unknown>>): Tu
     maxSteps,
     allowedTools,
     disabledTools,
+    approvalMode,
+    executionMode,
   })
 }
 

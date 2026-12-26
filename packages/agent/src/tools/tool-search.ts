@@ -494,12 +494,16 @@ export class ToolSearch {
    * suitable for injection into the system prompt.
    *
    * @param maxChars - Optional maximum character budget (defaults to `2000`).
+   * @param shouldIncludeTool - Optional filter predicate restricting listed deferred tools (e.g. read-only in Plan mode).
    * @returns Compact catalog string, or empty string when no deferred tools exist.
    */
-  formatDeferredCatalogSummary(maxChars: number = DEFAULT_CATALOG_SUMMARY_MAX_CHARS): string {
+  formatDeferredCatalogSummary(
+    maxChars: number = DEFAULT_CATALOG_SUMMARY_MAX_CHARS,
+    shouldIncludeTool?: (tool: ToolEntryMetadata) => boolean,
+  ): string {
     const deferredTools = this.registry
       .list({ includeDeferred: true })
-      .filter((tool) => tool.deferred === true)
+      .filter((tool) => tool.deferred === true && (!shouldIncludeTool || shouldIncludeTool(tool)))
     if (deferredTools.length === 0) return ''
 
     const grouped = new Map<string, string[]>()

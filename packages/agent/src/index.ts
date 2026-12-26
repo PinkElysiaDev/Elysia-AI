@@ -632,6 +632,7 @@ export {
   type ResolveApprovalOutcome,
   SandboxMode,
   TOOL_GUARD_ACTION_RANK,
+  ToolApprovalMode,
   ToolApprovalPolicy,
   type ToolBatchExecutionItem,
   type ToolCallRequest,
@@ -652,6 +653,7 @@ export {
   type ToolResolveContext,
   ToolRiskLevel,
   type ToolRunContext,
+  TurnExecutionMode,
 } from './tools/types.ts'
 
 /** Canonical workspace package identifier for `@elysia-ai/agent`. */

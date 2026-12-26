@@ -42,6 +42,7 @@ import type { FiveGateStepOptions } from '../tools/pipeline.ts'
 import type { ToolRegistry } from '../tools/registry.ts'
 import type {
   PendingApprovalView,
+  ToolApprovalMode,
   ToolBatchExecutionItem,
   ToolCallRequest,
   ToolExecutionContext,
@@ -51,6 +52,7 @@ import type {
   ToolPreExecuteDecision,
   ToolRegistryApi,
   ToolRiskLevel,
+  TurnExecutionMode,
 } from '../tools/types.ts'
 
 const MIN_NON_EMPTY_LENGTH = 1
@@ -182,6 +184,10 @@ export interface TurnExecutionTuning {
   readonly allowedTools?: readonly string[]
   /** Optional tool names excluded from model visibility and rejected if invoked. */
   readonly disabledTools?: readonly string[]
+  /** Optional per-turn tool approval mode overriding G2 baseline confirmation behavior. */
+  readonly approvalMode?: ToolApprovalMode
+  /** Optional per-turn execution mode restricting state modifications when set to `'plan'`. */
+  readonly executionMode?: TurnExecutionMode
 }
 
 /**
@@ -203,6 +209,8 @@ export function pickTurnExecutionTuning(source: TurnExecutionTuning): TurnExecut
     ...(source.disabledTools !== undefined && source.disabledTools.length > 0
       ? { disabledTools: [...source.disabledTools] }
       : {}),
+    ...(source.approvalMode !== undefined ? { approvalMode: source.approvalMode } : {}),
+    ...(source.executionMode !== undefined ? { executionMode: source.executionMode } : {}),
   }
 }
 

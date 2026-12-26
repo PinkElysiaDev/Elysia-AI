@@ -41,15 +41,17 @@ import {
   type ToolResultPayload,
 } from '../session/types.ts'
 import type { FiveGateStepOptions } from '../tools/pipeline.ts'
-import { raceWithAbortSignal } from '../tools/pipeline-shared.ts'
+import { isReadOnlyToolEntry, raceWithAbortSignal } from '../tools/pipeline-shared.ts'
 import type { ToolRegistry } from '../tools/registry.ts'
 import type { ToolSearch } from '../tools/tool-search.ts'
 import {
+  ToolApprovalMode,
   type ToolBatchExecutionItem,
   type ToolCallRequest,
   ToolErrorCode,
   type ToolExecutionResult,
   type ToolFilterContext,
+  TurnExecutionMode,
 } from '../tools/types.ts'
 import type { DurableInbox } from './inbox.ts'
 import {
@@ -81,6 +83,14 @@ const HTTP_STATUS_GATEWAY_TIMEOUT = 504
 const DEFAULT_CANCEL_REASON = 'turn_cancelled'
 const ABORT_ERROR_NAME = 'AbortError'
 const CUSTOM_PROMPT_SECTION_ID_PREFIX = 'turn:custom:'
+const PLAN_MODE_SECTION_ID = 'turn:plan-mode'
+const PLAN_MODE_DIRECTIVE = [
+  '<plan-mode-directive>',
+  'Current turn is in **Plan Mode (read-only research & planning)**.',
+  '- Only read-only inspection tools are available; do not attempt any state modifications.',
+  '- Inspect relevant context as needed, then output a clear, structured Markdown execution plan (目标结论、分步实施方案、关键风险或待确认项) and wait for the user to approve execution.',
+  '</plan-mode-directive>',
+].join('\n')
 const SYNTHETIC_TOOL_CALL_ID_PREFIX = 'call_'
 const COMPACTION_STATUS_COMPACTED = 'compacted'
 const DEFAULT_FALLBACK_CONTEXT_WINDOW = 128_000
@@ -280,8 +290,20 @@ function buildExtraPromptSections(rawSections: readonly string[] | undefined): P
 }
 
 function buildTurnPromptComposeInput(options: TurnMachineOptions): PromptComposeInput {
+  const isPlanMode = options.executionMode === TurnExecutionMode.PLAN
   const extraSections = buildExtraPromptSections(options.systemSections)
-  const deferredCatalog = options.toolSearch?.formatDeferredCatalogSummary() ?? ''
+  if (isPlanMode) {
+    extraSections.push({
+      id: PLAN_MODE_SECTION_ID,
+      slot: PromptSectionSlot.CUSTOM,
+      content: PLAN_MODE_DIRECTIVE,
+    })
+  }
+  const deferredCatalog =
+    options.toolSearch?.formatDeferredCatalogSummary(
+      undefined,
+      isPlanMode ? isReadOnlyToolEntry : undefined,
+    ) ?? ''
   if (deferredCatalog.length > 0) {
     extraSections.push({
       id: DEFERRED_TOOL_CATALOG_SECTION_ID,
@@ -693,6 +715,18 @@ export class TurnMachine {
       startedPayload.metadata = this.options.metadata
       userPayload.metadata = this.options.metadata
     }
+    if (
+      this.options.executionMode !== undefined &&
+      this.options.executionMode !== TurnExecutionMode.DEFAULT
+    ) {
+      userPayload.executionMode = this.options.executionMode
+    }
+    if (
+      this.options.approvalMode !== undefined &&
+      this.options.approvalMode !== ToolApprovalMode.AUTO_APPROVE
+    ) {
+      userPayload.approvalMode = this.options.approvalMode
+    }
 
     await this.options.appender.appendBatchInSession(
       this.options.sessionId,
@@ -856,6 +890,12 @@ export class TurnMachine {
       visibleTools = this.options.registry.toLlmDefinitions({
         filterContext: this.options.filterContext,
       })
+    }
+
+    if (this.options.executionMode === TurnExecutionMode.PLAN) {
+      visibleTools = visibleTools.filter((tool) =>
+        isReadOnlyToolEntry(this.options.registry.getMetadata(tool.name)),
+      )
     }
 
     return this.hasActiveToolRestriction()
@@ -1038,6 +1078,12 @@ export class TurnMachine {
       signal: this.options.signal,
       loadedSkills,
       metadata: this.options.metadata,
+      ...(this.options.approvalMode !== undefined
+        ? { approvalMode: this.options.approvalMode }
+        : {}),
+      ...(this.options.executionMode !== undefined
+        ? { executionMode: this.options.executionMode }
+        : {}),
       onAwaitingApproval: () => {
         this.setPhase(TurnPhase.AWAITING_PERMISSION)
       },

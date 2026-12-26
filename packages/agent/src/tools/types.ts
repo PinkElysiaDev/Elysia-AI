@@ -31,6 +31,29 @@ export const ToolApprovalPolicy = {
 export type ToolApprovalPolicy = (typeof ToolApprovalPolicy)[keyof typeof ToolApprovalPolicy]
 
 /**
+ * Per-turn operator tool approval mode controlling G2 baseline confirmation behavior.
+ */
+export const ToolApprovalMode = {
+  ASK_BEFORE_EDITS: 'ask-before-edits',
+  AUTO_APPROVE: 'auto-approve',
+  FULL_CONTROL: 'full-control',
+} as const
+
+/** Union of valid {@link ToolApprovalMode} string values. */
+export type ToolApprovalMode = (typeof ToolApprovalMode)[keyof typeof ToolApprovalMode]
+
+/**
+ * Per-turn execution mode determining whether state-mutating tools are permitted.
+ */
+export const TurnExecutionMode = {
+  DEFAULT: 'default',
+  PLAN: 'plan',
+} as const
+
+/** Union of valid {@link TurnExecutionMode} string values. */
+export type TurnExecutionMode = (typeof TurnExecutionMode)[keyof typeof TurnExecutionMode]
+
+/**
  * Monotonically ordered security guard actions produced by the `tools/pre-execute` waterfall.
  *
  * Strict severity order: `allow (0) < require-approval (1) < deny (2)`.

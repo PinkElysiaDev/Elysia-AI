@@ -26,6 +26,7 @@ import {
   DEFAULT_MAX_PARALLEL_TOOLS,
   DEFAULT_TOOL_TIMEOUT_MS,
   evaluateBaselineGuardDecision,
+  isReadOnlyToolEntry,
   raceWithAbortSignal,
   type ToolStepExecutionOptions,
 } from './pipeline-shared.ts'
@@ -43,6 +44,7 @@ import {
   type PendingApprovalView,
   SandboxMode,
   TOOL_GUARD_ACTION_RANK,
+  ToolApprovalMode,
   ToolApprovalPolicy,
   type ToolBatchExecutionItem,
   type ToolCallRequest,
@@ -57,6 +59,7 @@ import {
   type ToolPreExecuteDecision,
   type ToolResolveContext,
   type ToolRunContext,
+  TurnExecutionMode,
 } from './types.ts'
 
 /** Canonical error code returned when a tool's `requiredSkills` are missing from active context (HTTP 428). */
@@ -751,12 +754,12 @@ function annotateEditedApprovalResult(
 }
 
 /**
- * Full M4 Five-Gate Tool Execution Pipeline (G1–G5):
- * - **G1**: Zod validation + optional 428 skill gate + `resolveInput` normalization + deep freeze (TOCTOU immunity)
- * - **G2**: `tools/pre-execute` waterfall with strict per-layer monotonic guard enforcement (`allow < require-approval < deny`)
- * - **G3**: Persistent cross-channel {@link ApprovalBroker} suspension + `editedArgs` G1/G2 re-validation + fail-closed expiration
- * - **G4**: `tools/execute` waterfall + unswallowable `AbortSignal` fuse + per-tool timeout + optional output Spill callback
- * - **G5**: `tools/post-execute` waterfall + strict model-order batch aggregation and commit hook
+ * Redact known secret values from text content blocks and structured metadata of a
+ * {@link ToolExecutionResult} without mutating the original object.
+ *
+ * @param result - Raw or post-hook tool execution result to scrub.
+ * @param redactor - Active secret redactor instance.
+ * @returns Frozen redacted {@link ToolExecutionResult}.
  */
 export function redactToolExecutionResult(
   result: ToolExecutionResult,
@@ -783,6 +786,14 @@ export function redactToolExecutionResult(
   })
 }
 
+/**
+ * Full M4 Five-Gate Tool Execution Pipeline (G1–G5):
+ * - **G1**: Zod validation + optional 428 skill gate + `resolveInput` normalization + deep freeze (TOCTOU immunity)
+ * - **G2**: `tools/pre-execute` waterfall with strict per-layer monotonic guard enforcement (`allow < require-approval < deny`)
+ * - **G3**: Persistent cross-channel {@link ApprovalBroker} suspension + `editedArgs` G1/G2 re-validation + fail-closed expiration
+ * - **G4**: `tools/execute` waterfall + unswallowable `AbortSignal` fuse + per-tool timeout + optional output Spill callback
+ * - **G5**: `tools/post-execute` waterfall + strict model-order batch aggregation and commit hook
+ */
 export class FiveGateToolPipeline {
   private readonly ctx: Context
   private readonly registry: ToolRegistry
@@ -867,7 +878,7 @@ export class FiveGateToolPipeline {
       escalationCheck.escalation,
       stepOptions.signal,
     )
-    const g2 = await this.runGate2WithFailureBoundary(entry, g1.execution, escalation)
+    const g2 = await this.runGate2WithFailureBoundary(entry, g1.execution, escalation, stepOptions)
     if (!g2.isOk) return buildShortCircuitedItem(call, g2.errorResult)
     if (g2.decision.action === ToolGuardAction.DENY) {
       return buildShortCircuitedItem(call, this.buildDeniedResult(entry.name, g2.decision))
@@ -1247,7 +1258,19 @@ export class FiveGateToolPipeline {
   private computeGate2Baseline(
     entry: ToolEntry,
     escalation: ResolvedStepEscalation,
+    stepOptions: ToolStepExecutionOptions,
   ): ToolPreExecuteDecision {
+    const isMutatingTool = !isReadOnlyToolEntry(entry)
+    if (stepOptions.executionMode === TurnExecutionMode.PLAN && isMutatingTool) {
+      return {
+        action: ToolGuardAction.DENY,
+        reason: `Tool "${entry.name}" is blocked in Plan mode because it modifies state; complete the plan and switch to execution mode first.`,
+      }
+    }
+    if (stepOptions.approvalMode === ToolApprovalMode.FULL_CONTROL) {
+      return { action: ToolGuardAction.ALLOW }
+    }
+
     const baseline = evaluateBaselineGuardDecision(entry)
     if (baseline.action !== ToolGuardAction.ALLOW) {
       return baseline
@@ -1275,6 +1298,12 @@ export class FiveGateToolPipeline {
         reason: `Tool "${entry.name}" requires approval under strict auto-approve policy`,
       }
     }
+    if (stepOptions.approvalMode === ToolApprovalMode.ASK_BEFORE_EDITS && isMutatingTool) {
+      return {
+        action: ToolGuardAction.REQUIRE_APPROVAL,
+        reason: `Tool "${entry.name}" modifies state and requires confirmation under ask-before-edits mode`,
+      }
+    }
     return baseline
   }
 
@@ -1282,6 +1311,7 @@ export class FiveGateToolPipeline {
     entry: ToolEntry,
     execution: ToolExecutionContext,
     escalation: ResolvedStepEscalation,
+    stepOptions: ToolStepExecutionOptions,
   ): Promise<
     | { readonly isOk: true; readonly decision: ToolPreExecuteDecision }
     | {
@@ -1292,7 +1322,7 @@ export class FiveGateToolPipeline {
       }
   > {
     try {
-      const decision = await this.runGate2PreExecute(entry, execution, escalation)
+      const decision = await this.runGate2PreExecute(entry, execution, escalation, stepOptions)
       return { isOk: true, decision }
     } catch (error: unknown) {
       execution.signal.throwIfAborted()
@@ -1314,8 +1344,9 @@ export class FiveGateToolPipeline {
     entry: ToolEntry,
     execution: ToolExecutionContext,
     escalation: ResolvedStepEscalation,
+    stepOptions: ToolStepExecutionOptions,
   ): Promise<ToolPreExecuteDecision> {
-    const baseline = this.computeGate2Baseline(entry, escalation)
+    const baseline = this.computeGate2Baseline(entry, escalation, stepOptions)
     const callbacks = collectEventCallbacks(this.ctx, TOOL_PRE_EXECUTE_EVENT)
     const tracker = {
       strictestRank: TOOL_GUARD_ACTION_RANK[baseline.action],
@@ -1625,7 +1656,7 @@ export class FiveGateToolPipeline {
     )
     if (!g1.isOk) return g1
 
-    const g2 = await this.runGate2WithFailureBoundary(entry, g1.execution, escalation)
+    const g2 = await this.runGate2WithFailureBoundary(entry, g1.execution, escalation, stepOptions)
     if (!g2.isOk) return g2
     if (g2.decision.action === ToolGuardAction.DENY) {
       const errorCode = g2.decision.errorCode ?? ToolErrorCode.GUARD_DENIED
