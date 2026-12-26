@@ -180,6 +180,8 @@ const FUSION_DEFAULT_I18N_DICTS: Readonly<Record<string, Readonly<Record<string,
     }),
   })
 const BLOCKED_LEVEL_ID = 'blocked'
+const BLOCKED_PERMISSION_RANK = 0
+const EMPTY_USER_FLAGS = 0
 const HTTP_STATUS_SERVICE_UNAVAILABLE = 503
 const NICKNAME_SEPARATOR_PATTERN = /^[\s,，:：]+/
 
@@ -494,6 +496,14 @@ function extractLatestUserQueryText(messages: readonly LlmMessage[]): string {
     }
   }
   return ''
+}
+
+function createGuardDeniedDecision(reason: string): ToolPreExecuteDecision {
+  return {
+    action: ToolGuardAction.DENY,
+    errorCode: ToolErrorCode.GUARD_DENIED,
+    reason,
+  }
 }
 
 function resolveMemorySceneForTarget(target: ChannelTarget): MemoryScene {
@@ -953,7 +963,7 @@ export class BotAgentFusionService extends Service implements BotAgentFusionApi 
     return (
       adminMinRank !== null &&
       principal.level >= adminMinRank &&
-      (principal.flags & UserFlag.BANNED) === 0
+      (principal.flags & UserFlag.BANNED) === EMPTY_USER_FLAGS
     )
   }
 
@@ -1118,24 +1128,22 @@ export class BotAgentFusionService extends Service implements BotAgentFusionApi 
     session: InboundSession,
     next: () => Promise<MiddlewareResult>,
   ): Promise<MiddlewareResult> {
-    if (!session.isDirect) {
-      const profile = this.resolveProfileForTarget(session.target)
-      if (profile.ambientBufferEnabled) {
-        this.ambientBuffer.record(
-          session.platform,
-          session.channelId,
-          {
-            messageId: session.messageId,
-            userId: session.userId,
-            displayName: session.principal.displayName,
-            role: session.principal.levelId,
-            text: session.text,
-            timestamp: session.timestamp,
-          },
-          session.target.threadId,
-        )
-      }
-    }
+    if (session.isDirect) return next()
+    const profile = this.resolveProfileForTarget(session.target)
+    if (!profile.ambientBufferEnabled) return next()
+    this.ambientBuffer.record(
+      session.platform,
+      session.channelId,
+      {
+        messageId: session.messageId,
+        userId: session.userId,
+        displayName: session.principal.displayName,
+        role: session.principal.levelId,
+        text: session.text,
+        timestamp: session.timestamp,
+      },
+      session.target.threadId,
+    )
     return next()
   }
 
@@ -1253,9 +1261,9 @@ export class BotAgentFusionService extends Service implements BotAgentFusionApi 
 
   private async submitPendingMessages(
     conversationKey: string,
-    items: readonly PendingFusionMessage[],
+    pendingMessages: readonly PendingFusionMessage[],
   ): Promise<void> {
-    const latest = items[items.length - 1]
+    const latest = pendingMessages[pendingMessages.length - 1]
     if (latest === undefined) return
 
     const sessionRecord = await this.resolveOrCreateAgentSession(conversationKey, latest)
@@ -1272,7 +1280,23 @@ export class BotAgentFusionService extends Service implements BotAgentFusionApi 
         ? InboxMode.STEER
         : InboxMode.FOLLOWUP
 
-    const ambientMessages = this.consumeAmbientForBatch(conversationKey, items, latest)
+    await this.dispatchSessionTurn(
+      sessionRecord.id,
+      conversationKey,
+      pendingMessages,
+      latest,
+      inboxMode,
+    )
+  }
+
+  private async dispatchSessionTurn(
+    sessionId: string,
+    conversationKey: string,
+    pendingMessages: readonly PendingFusionMessage[],
+    latest: PendingFusionMessage,
+    inboxMode: InboxMode,
+  ): Promise<void> {
+    const ambientMessages = this.consumeAmbientForBatch(conversationKey, pendingMessages, latest)
     const envelope = buildAuthenticatedEnvelope({
       platform: latest.target.platform,
       channelId: latest.target.channelId,
@@ -1282,24 +1306,34 @@ export class BotAgentFusionService extends Service implements BotAgentFusionApi 
         displayName: latest.principalRef.displayName,
         role: latest.principalRef.role,
       },
-      messages: items.map((item) => item.message),
+      messages: pendingMessages.map((pendingMessage) => pendingMessage.message),
       ambientMessages,
     })
 
-    const resolvedMediaUris = await this.resolveOnDemandMediaUris(latest.target, items)
+    const resolvedMediaUris = await this.resolveOnDemandMediaUris(latest.target, pendingMessages)
     const turnMetadata = this.buildTurnMetadata(envelope.metadata, latest, resolvedMediaUris)
     const contentBlocks = buildTurnContentBlocks(envelope.contentBlocks, resolvedMediaUris)
 
-    this.sessionLastInitiatorUserId.delete(sessionRecord.id)
-    this.sessionLastInitiatorUserId.set(sessionRecord.id, latest.principalRef.userId)
+    const trimmedSystemPrompt = latest.profile.systemPrompt?.trim()
+    this.sessionLastInitiatorUserId.delete(sessionId)
+    this.sessionLastInitiatorUserId.set(sessionId, latest.principalRef.userId)
     try {
       await this.serviceCtx.agent.submitTurn({
-        sessionId: sessionRecord.id,
+        sessionId,
         content: contentBlocks,
         principal: latest.principalRef,
         inboxMode,
         modelId: latest.profile.modelId,
-        signal: this.acquireSessionTurnSignal(sessionRecord.id),
+        ...(trimmedSystemPrompt !== undefined && trimmedSystemPrompt.length > 0
+          ? { systemSections: [trimmedSystemPrompt] }
+          : {}),
+        ...(latest.profile.allowedTools !== undefined
+          ? { allowedTools: latest.profile.allowedTools }
+          : {}),
+        ...(latest.profile.disabledTools !== undefined
+          ? { disabledTools: latest.profile.disabledTools }
+          : {}),
+        signal: this.acquireSessionTurnSignal(sessionId),
         metadata: turnMetadata,
         filterContext: buildTurnFilterContext(latest),
       })
@@ -1314,11 +1348,11 @@ export class BotAgentFusionService extends Service implements BotAgentFusionApi 
 
   private async resolveOnDemandMediaUris(
     target: ChannelTarget,
-    items: readonly PendingFusionMessage[],
+    pendingMessages: readonly PendingFusionMessage[],
   ): Promise<
     readonly { readonly uri: string; readonly name: string; readonly mimeType: string }[]
   > {
-    const allMedia = items.flatMap((item) => item.mediaElements)
+    const allMedia = pendingMessages.flatMap((pendingMessage) => pendingMessage.mediaElements)
     if (allMedia.length === 0) return Object.freeze([])
 
     const bot = this.serviceCtx.protocol.getBot(target.platform, target.botId) as
@@ -1407,13 +1441,15 @@ export class BotAgentFusionService extends Service implements BotAgentFusionApi 
 
   private consumeAmbientForBatch(
     conversationKey: string,
-    items: readonly PendingFusionMessage[],
+    pendingMessages: readonly PendingFusionMessage[],
     latest: PendingFusionMessage,
   ): readonly AmbientMessageEntry[] {
     if (!latest.profile.ambientBufferEnabled || latest.target.isDirect) {
       return Object.freeze([])
     }
-    const excludedIds = new Set(items.map((item) => item.message.messageId))
+    const excludedIds = new Set(
+      pendingMessages.map((pendingMessage) => pendingMessage.message.messageId),
+    )
     return this.ambientBuffer.consume(latest.target.platform, latest.target.channelId, {
       consumerKey: conversationKey,
       threadId: latest.target.threadId,
@@ -1510,14 +1546,8 @@ export class BotAgentFusionService extends Service implements BotAgentFusionApi 
     const agentLike = this.serviceCtx.agent as unknown as {
       readonly memory?: MemoryServiceApi | null
     }
-    if (
-      agentLike.memory !== undefined &&
-      agentLike.memory !== null &&
-      typeof agentLike.memory.recall === 'function'
-    ) {
-      return agentLike.memory
-    }
-    return null
+    const memory = agentLike.memory
+    return typeof memory?.recall === 'function' ? memory : null
   }
 
   private async resolveStepTarget(stepCtx: AgentStepContext): Promise<ChannelTarget | null> {
@@ -1587,20 +1617,16 @@ export class BotAgentFusionService extends Service implements BotAgentFusionApi 
       FUSION_ALLOWED_TOOLS_METADATA_KEY,
     )
     if (allowedTools !== undefined && !allowedTools.includes(toolCtx.toolName)) {
-      return {
-        action: ToolGuardAction.DENY,
-        errorCode: ToolErrorCode.GUARD_DENIED,
-        reason: `Tool "${toolCtx.toolName}" is not permitted by channel policy`,
-      }
+      return createGuardDeniedDecision(
+        `Tool "${toolCtx.toolName}" is not permitted by channel policy`,
+      )
     }
 
     const permPrincipal = await this.resolveAuthoritativePermissionPrincipal(toolCtx)
     if (isPrincipalBlocked(permPrincipal)) {
-      return {
-        action: ToolGuardAction.DENY,
-        errorCode: ToolErrorCode.GUARD_DENIED,
-        reason: `Principal "${toolCtx.principal.displayName}" is blocked from executing "${toolCtx.toolName}"`,
-      }
+      return createGuardDeniedDecision(
+        `Principal "${toolCtx.principal.displayName}" is blocked from executing "${toolCtx.toolName}"`,
+      )
     }
 
     if (toolCtx.entry.requiredCapabilities.length === 0) {
@@ -1614,11 +1640,9 @@ export class BotAgentFusionService extends Service implements BotAgentFusionApi 
       scope,
     )
     if (!isAuthorized) {
-      return {
-        action: ToolGuardAction.DENY,
-        errorCode: ToolErrorCode.GUARD_DENIED,
-        reason: `Principal "${toolCtx.principal.displayName}" lacks required capabilities for tool "${toolCtx.toolName}"`,
-      }
+      return createGuardDeniedDecision(
+        `Principal "${toolCtx.principal.displayName}" lacks required capabilities for tool "${toolCtx.toolName}"`,
+      )
     }
 
     return innerDecision
@@ -1636,7 +1660,7 @@ export class BotAgentFusionService extends Service implements BotAgentFusionApi 
       if (userRecord === null) {
         return Object.freeze({
           userId,
-          level: 0,
+          level: BLOCKED_PERMISSION_RANK,
           levelId: BLOCKED_LEVEL_ID,
           flags: UserFlag.BANNED,
           roles: Object.freeze([]),
@@ -1656,7 +1680,7 @@ export class BotAgentFusionService extends Service implements BotAgentFusionApi 
       userId: null,
       level: guestRank,
       levelId: resolveLevelIdForRank(guestRank, levels),
-      flags: 0,
+      flags: EMPTY_USER_FLAGS,
       roles: Object.freeze([...roles]),
     })
   }

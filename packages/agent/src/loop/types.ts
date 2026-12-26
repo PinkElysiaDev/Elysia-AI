@@ -178,6 +178,8 @@ export interface TurnExecutionTuning {
   readonly reasoningEffort?: LlmReasoningEffort
   /** Optional maximum model inference steps override for this Turn. */
   readonly maxSteps?: number
+  /** Optional tool allowlist; empty array `[]` explicitly disables all tools for this Turn. */
+  readonly allowedTools?: readonly string[]
   /** Optional tool names excluded from model visibility and rejected if invoked. */
   readonly disabledTools?: readonly string[]
 }
@@ -185,8 +187,8 @@ export interface TurnExecutionTuning {
 /**
  * Extract only defined per-turn inference and tool tuning overrides from `source`.
  *
- * Clones non-empty `disabledTools` arrays and omits empty lists so persisted events
- * and downstream TurnMachine options never carry redundant keys.
+ * Preserves explicit empty `allowedTools: []` (meaning zero tools permitted) while omitting
+ * empty `disabledTools` lists so persisted events and TurnMachine options stay minimal.
  *
  * @param source - Turn submission or reconstructed inbox item carrying optional tuning fields.
  * @returns Clean {@link TurnExecutionTuning} subset containing only active overrides.
@@ -197,6 +199,7 @@ export function pickTurnExecutionTuning(source: TurnExecutionTuning): TurnExecut
     ...(source.maxOutputTokens !== undefined ? { maxOutputTokens: source.maxOutputTokens } : {}),
     ...(source.reasoningEffort !== undefined ? { reasoningEffort: source.reasoningEffort } : {}),
     ...(source.maxSteps !== undefined ? { maxSteps: source.maxSteps } : {}),
+    ...(source.allowedTools !== undefined ? { allowedTools: [...source.allowedTools] } : {}),
     ...(source.disabledTools !== undefined && source.disabledTools.length > 0
       ? { disabledTools: [...source.disabledTools] }
       : {}),
@@ -294,6 +297,7 @@ export interface InboxEnqueuedPayload extends TurnExecutionTuning {
   readonly modelId?: string
   readonly systemSections?: readonly string[]
   readonly metadata?: Readonly<Record<string, unknown>>
+  readonly filterContext?: ToolFilterContext
 }
 
 /**
@@ -321,6 +325,7 @@ export interface PendingInboxItem extends TurnExecutionTuning {
   readonly modelId?: string
   readonly systemSections?: readonly string[]
   readonly metadata?: Readonly<Record<string, unknown>>
+  readonly filterContext?: ToolFilterContext
   readonly createdAt: number
 }
 

@@ -238,6 +238,14 @@ export interface WebuiWsConfig {
   readonly volatileMaxBufferedBytes?: number
 }
 
+/** Control plane Agent assistant baseline configuration under `webui.assistant`. */
+export interface WebuiAssistantConfig {
+  readonly systemPrompt?: string
+  readonly modelId?: string
+  readonly allowedTools?: readonly string[]
+  readonly disabledTools?: readonly string[]
+}
+
 /** Control-plane WebUI server configuration (`elysia.config.json#webui`). */
 export interface WebuiConfig {
   readonly enabled: boolean
@@ -250,6 +258,7 @@ export interface WebuiConfig {
   readonly allowedOrigins?: readonly string[]
   readonly maxUploadBytes?: number
   readonly ws?: WebuiWsConfig
+  readonly assistant?: WebuiAssistantConfig
 }
 
 /** L1 micro-compaction settings under `agent.microcompact`. */
@@ -374,8 +383,17 @@ export interface FusionApprovalRelayConfig {
   readonly adminDedupWindowMs?: number
 }
 
+/** Bot-Agent persona prompt, model override, and tool scope under `fusion.persona`. */
+export interface FusionPersonaConfig {
+  readonly systemPrompt?: string
+  readonly modelId?: string
+  readonly allowedTools?: readonly string[]
+  readonly disabledTools?: readonly string[]
+}
+
 /** Optional Bot-Agent fusion orchestration settings (`elysia.config.json#fusion`). */
 export interface FusionConfig {
+  readonly persona?: FusionPersonaConfig
   readonly mode?: FusionOrchestrationMode
   readonly delegatedPlatforms?: readonly string[]
   readonly defaultRoutingMode?: FusionRoutingMode

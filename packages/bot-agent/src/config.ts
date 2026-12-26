@@ -7,6 +7,8 @@ import type { ChannelTarget } from '@elysia-ai/protocol'
 import { z } from 'zod'
 
 const MIN_NON_EMPTY_LENGTH = 1
+const DEFAULT_PERSONA_SYSTEM_PROMPT = ''
+const DISABLED_COALESCE_WINDOW_MS = 0
 
 const DEFAULT_TRIGGER_NICKNAMES: readonly string[] = Object.freeze(['爱莉希雅', '爱莉', 'Elysia'])
 
@@ -270,12 +272,23 @@ export const ApprovalRelayConfigSchema = z.object({
 })
 
 /**
+ * Zod v4 schema for role persona prompt, model override, and tool restrictions (`persona` section).
+ */
+export const PersonaConfigSchema = z.object({
+  systemPrompt: z.string().default(DEFAULT_PERSONA_SYSTEM_PROMPT),
+  modelId: z.string().min(MIN_NON_EMPTY_LENGTH).optional(),
+  allowedTools: z.array(z.string().min(MIN_NON_EMPTY_LENGTH)).default(() => []),
+  disabledTools: z.array(z.string().min(MIN_NON_EMPTY_LENGTH)).default(() => []),
+})
+
+/**
  * Authoritative Zod v4 schema for `@elysia-ai/bot-agent` fusion configuration.
  *
  * All nested object schemas use `.prefault({})` per Zod v4 conventions so partial
  * overrides and empty configs populate every nested default cleanly.
  */
 export const BotAgentFusionConfigSchema = z.object({
+  persona: PersonaConfigSchema.prefault({}),
   mode: z
     .enum([FusionOrchestrationMode.STANDARD, FusionOrchestrationMode.DELEGATED])
     .default(FusionOrchestrationMode.STANDARD),
@@ -333,10 +346,14 @@ export interface ChannelFusionProfile {
   readonly coalesceWindowMs: number
   /** Strategy applied when a new trigger arrives while a Turn is already running. */
   readonly busyPolicy: BusyTurnPolicy
+  /** Optional role-playing system prompt injected into turns for this channel. */
+  readonly systemPrompt?: string
   /** Optional channel-specific canonical `<providerId>/<modelName>` override. */
   readonly modelId?: string
   /** Optional L3 channel allowlist monotonically narrowing permitted tool names. */
   readonly allowedTools?: readonly string[]
+  /** Optional tool names excluded from model visibility and rejected if invoked. */
+  readonly disabledTools?: readonly string[]
 }
 
 /**
@@ -381,6 +398,16 @@ export function isChannelDelegated(
   return config.mode === FusionOrchestrationMode.DELEGATED
 }
 
+function resolveProfileAllowedTools(
+  overrideAllowedTools: readonly string[] | undefined,
+  globalAllowedTools: readonly string[],
+): readonly string[] | undefined {
+  if (overrideAllowedTools !== undefined) {
+    return Object.freeze([...overrideAllowedTools])
+  }
+  return globalAllowedTools.length > 0 ? Object.freeze([...globalAllowedTools]) : undefined
+}
+
 /**
  * Resolve the complete, frozen {@link ChannelFusionProfile} for `target` by merging
  * optional channel overrides over global {@link BotAgentFusionConfig} defaults.
@@ -409,6 +436,15 @@ export function resolveChannelFusionProfile(
     ? ConversationRouteMode.DIRECT
     : (override?.routingMode ?? fallbackRoutingMode)
 
+  const mergedDisabledTools = [
+    ...new Set([...config.persona.disabledTools, ...(override?.disabledTools ?? [])]),
+  ]
+  const resolvedAllowedTools = resolveProfileAllowedTools(
+    override?.allowedTools,
+    config.persona.allowedTools,
+  )
+  const resolvedSystemPrompt = override?.systemPrompt ?? config.persona.systemPrompt
+
   return Object.freeze({
     target: Object.freeze({ ...target }),
     mode,
@@ -420,10 +456,14 @@ export function resolveChannelFusionProfile(
     ambientBufferEnabled: override?.ambientBufferEnabled ?? config.ambient.enabled,
     ambientMaxMessages: override?.ambientMaxMessages ?? config.ambient.maxMessagesPerChannel,
     coalesceWindowMs:
-      override?.coalesceWindowMs ?? (config.coalesce.enabled ? config.coalesce.windowMs : 0),
+      override?.coalesceWindowMs ??
+      (config.coalesce.enabled ? config.coalesce.windowMs : DISABLED_COALESCE_WINDOW_MS),
     busyPolicy: override?.busyPolicy ?? config.busyPolicy,
-    modelId: override?.modelId,
-    allowedTools:
-      override?.allowedTools !== undefined ? Object.freeze([...override.allowedTools]) : undefined,
+    ...(resolvedSystemPrompt.length > 0 ? { systemPrompt: resolvedSystemPrompt } : {}),
+    modelId: override?.modelId ?? config.persona.modelId,
+    allowedTools: resolvedAllowedTools,
+    ...(mergedDisabledTools.length > 0
+      ? { disabledTools: Object.freeze(mergedDisabledTools) }
+      : {}),
   })
 }

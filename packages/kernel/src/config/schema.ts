@@ -230,6 +230,21 @@ const DEFAULT_SUBAGENT_DEFAULT_MAX_STEPS = 12
 const MIN_SUBAGENT_DEFAULT_MAX_STEPS = 1
 const MAX_SUBAGENT_DEFAULT_MAX_STEPS = 50
 
+const DEFAULT_WEBUI_ASSISTANT_SYSTEM_PROMPT =
+  '你是 Elysia-AI 控制平面的工程与配置助手，协助管理员诊断系统状态、审阅日志并调整插件配置。回答应准确、直接、可操作。'
+const LLM_MODEL_OPTIONS_SOURCE = {
+  rpc: 'llm/listModels',
+  labelField: 'displayName',
+  valueField: 'id',
+  groupField: 'providerId',
+} as const
+const AGENT_TOOL_OPTIONS_SOURCE = {
+  rpc: 'agent/listTools',
+  labelField: 'name',
+  valueField: 'name',
+  descriptionField: 'description',
+} as const
+const DEFAULT_FUSION_PERSONA_SYSTEM_PROMPT = ''
 const DEFAULT_FUSION_MODE = 'standard' as const
 const DEFAULT_FUSION_ROUTING_MODE = 'channel_shared' as const
 const DEFAULT_FUSION_BUSY_POLICY = 'steer_or_followup' as const
@@ -1059,6 +1074,47 @@ export const WebuiWsConfigSchema = z
     reloadTier: HotReloadLevel.L0_HOT_READ,
   })
 
+/** Zod v4 schema for WebUI control plane Agent assistant defaults (`webui.assistant`, L0). */
+export const WebuiAssistantConfigSchema = z
+  .object({
+    systemPrompt: z.string().default(DEFAULT_WEBUI_ASSISTANT_SYSTEM_PROMPT).meta({
+      title: '控制台助手系统提示词',
+      widget: 'textarea',
+      reloadTier: HotReloadLevel.L0_HOT_READ,
+    }),
+    modelId: z.string().min(MIN_NON_EMPTY_LENGTH).optional().meta({
+      title: '控制台对话专属模型',
+      widget: 'combobox',
+      optionsSource: LLM_MODEL_OPTIONS_SOURCE,
+      reloadTier: HotReloadLevel.L0_HOT_READ,
+    }),
+    allowedTools: z
+      .array(z.string().min(MIN_NON_EMPTY_LENGTH))
+      .default(() => [])
+      .meta({
+        title: '允许调用的工具白名单',
+        description: '留空允许全部已注册工具；填写后仅向控制台对话暴露所选工具',
+        widget: 'tags',
+        optionsSource: AGENT_TOOL_OPTIONS_SOURCE,
+        reloadTier: HotReloadLevel.L0_HOT_READ,
+      }),
+    disabledTools: z
+      .array(z.string().min(MIN_NON_EMPTY_LENGTH))
+      .default(() => [])
+      .meta({
+        title: '禁用工具列表',
+        widget: 'tags',
+        optionsSource: AGENT_TOOL_OPTIONS_SOURCE,
+        reloadTier: HotReloadLevel.L0_HOT_READ,
+      }),
+  })
+  .strict()
+  .meta({
+    title: '控制台 Agent 助手',
+    group: 'assistant',
+    reloadTier: HotReloadLevel.L0_HOT_READ,
+  })
+
 /** Zod v4 schema for the resident WebUI control plane (`elysia.config.json#webui`). */
 export const WebuiConfigSchema = z
   .object({
@@ -1136,6 +1192,7 @@ export const WebuiConfigSchema = z
         reloadTier: HotReloadLevel.L0_HOT_READ,
       }),
     ws: WebuiWsConfigSchema.prefault({}),
+    assistant: WebuiAssistantConfigSchema.prefault({}),
   })
   .strict()
   .meta({
@@ -1155,12 +1212,18 @@ export const WebuiConfigSchema = z
         order: 2,
       },
       {
+        id: 'assistant',
+        title: '控制台 Agent 助手',
+        description: '配置控制台对话的默认系统提示词、专属模型与工具范围',
+        order: 3,
+      },
+      {
         id: 'advanced',
         title: 'WebSocket 与上传限额',
         collapsible: true,
         defaultCollapsed: true,
         advanced: true,
-        order: 3,
+        order: 4,
       },
     ],
   })
@@ -1206,11 +1269,12 @@ export const AgentCompactionConfigSchema = z
       .max(MAX_COMPACTION_KEEP_TAIL_TURNS)
       .default(DEFAULT_COMPACTION_KEEP_TAIL_TURNS)
       .meta({ title: '保留末尾对话轮数', reloadTier: HotReloadLevel.L0_HOT_READ }),
-    summaryModelId: z
-      .string()
-      .min(MIN_NON_EMPTY_LENGTH)
-      .optional()
-      .meta({ title: '摘要专用模型', reloadTier: HotReloadLevel.L0_HOT_READ }),
+    summaryModelId: z.string().min(MIN_NON_EMPTY_LENGTH).optional().meta({
+      title: '摘要专用模型',
+      widget: 'combobox',
+      optionsSource: LLM_MODEL_OPTIONS_SOURCE,
+      reloadTier: HotReloadLevel.L0_HOT_READ,
+    }),
     maxReactiveCompactsPerTurn: z
       .number()
       .int()
@@ -1375,23 +1439,14 @@ export const AgentSubagentsConfigSchema = z
 /** Zod v4 schema for global Agent runtime defaults (`elysia.config.json#agent`). */
 export const AgentGlobalConfigSchema = z
   .object({
-    defaultModel: z
-      .string()
-      .min(MIN_NON_EMPTY_LENGTH)
-      .default(DEFAULT_AGENT_MODEL)
-      .meta({
-        title: '默认对话模型',
-        description: '从已注册的大模型 Provider 中选择默认推理模型（也可手动输入 provider/model）',
-        group: 'model',
-        widget: 'combobox',
-        optionsSource: {
-          rpc: 'llm/listModels',
-          labelField: 'displayName',
-          valueField: 'id',
-          groupField: 'providerId',
-        },
-        reloadTier: HotReloadLevel.L0_HOT_READ,
-      }),
+    defaultModel: z.string().min(MIN_NON_EMPTY_LENGTH).default(DEFAULT_AGENT_MODEL).meta({
+      title: '默认对话模型',
+      description: '从已注册的大模型 Provider 中选择默认推理模型（也可手动输入 provider/model）',
+      group: 'model',
+      widget: 'combobox',
+      optionsSource: LLM_MODEL_OPTIONS_SOURCE,
+      reloadTier: HotReloadLevel.L0_HOT_READ,
+    }),
     defaultTemperature: z
       .number()
       .min(MIN_AGENT_TEMPERATURE)
@@ -1777,9 +1832,51 @@ export const FusionApprovalRelayConfigSchema = z
   .strict()
   .meta({ reloadTier: HotReloadLevel.L2_PROCESS_RESTART })
 
+/** Zod v4 schema for Bot-Agent persona prompt and tool scope (`fusion.persona`, L0). */
+export const FusionPersonaConfigSchema = z
+  .object({
+    systemPrompt: z.string().default(DEFAULT_FUSION_PERSONA_SYSTEM_PROMPT).meta({
+      title: '角色扮演系统提示词',
+      widget: 'textarea',
+      reloadTier: HotReloadLevel.L0_HOT_READ,
+    }),
+    modelId: z.string().min(MIN_NON_EMPTY_LENGTH).optional().meta({
+      title: '聊天渠道专属模型',
+      widget: 'combobox',
+      optionsSource: LLM_MODEL_OPTIONS_SOURCE,
+      reloadTier: HotReloadLevel.L0_HOT_READ,
+    }),
+    allowedTools: z
+      .array(z.string().min(MIN_NON_EMPTY_LENGTH))
+      .default(() => [])
+      .meta({
+        title: '允许调用的工具白名单',
+        description: '留空允许全部授权工具；填写后仅暴露所选工具',
+        widget: 'tags',
+        optionsSource: AGENT_TOOL_OPTIONS_SOURCE,
+        reloadTier: HotReloadLevel.L0_HOT_READ,
+      }),
+    disabledTools: z
+      .array(z.string().min(MIN_NON_EMPTY_LENGTH))
+      .default(() => [])
+      .meta({
+        title: '禁用工具列表',
+        widget: 'tags',
+        optionsSource: AGENT_TOOL_OPTIONS_SOURCE,
+        reloadTier: HotReloadLevel.L0_HOT_READ,
+      }),
+  })
+  .strict()
+  .meta({
+    title: '角色人设与工具范围',
+    group: 'persona',
+    reloadTier: HotReloadLevel.L0_HOT_READ,
+  })
+
 /** Zod v4 schema for optional root-level Bot-Agent fusion settings (`elysia.config.json#fusion`). */
 export const FusionConfigSchema = z
   .object({
+    persona: FusionPersonaConfigSchema.prefault({}),
     mode: z.enum(['standard', 'delegated']).default(DEFAULT_FUSION_MODE).meta({
       title: '聊天融合模式',
       description: 'standard 为常规聊天自动回复；delegated 允许特定平台交由直播/导播插件托管',
@@ -1861,28 +1958,34 @@ export const FusionConfigSchema = z
     reloadTier: HotReloadLevel.L0_HOT_READ,
     uiGroups: [
       {
+        id: 'persona',
+        title: '角色人设与工具范围',
+        description: '配置聊天渠道的角色扮演提示词、专属模型与工具白名单/禁用列表',
+        order: 1,
+      },
+      {
         id: 'routing',
         title: '会话路由与模式',
         description: '融合运行模式、上下文隔离粒度与忙碌处理',
-        order: 1,
+        order: 2,
       },
       {
         id: 'trigger',
         title: '消息唤醒触发器',
-        order: 2,
+        order: 3,
       },
       {
         id: 'context',
         title: '环境缓冲与连发合并',
         description: '提升群聊自然感与连续输入合并',
-        order: 3,
+        order: 4,
       },
       {
         id: 'delivery',
         title: '流式输出与审批中继',
         collapsible: true,
         defaultCollapsed: true,
-        order: 4,
+        order: 5,
       },
     ],
   })
@@ -2292,9 +2395,9 @@ function resolveDirectChildNode(
     return target.def.valueType
   }
   if (target.def.type === TUPLE_SCHEMA_TYPE) {
-    const tupleIdx = parseTupleIndex(segment)
-    const item = tupleIdx !== undefined ? target.def.items?.[tupleIdx] : undefined
-    return item ?? target.def.rest ?? undefined
+    const tupleIndex = parseTupleIndex(segment)
+    const tupleItem = tupleIndex !== undefined ? target.def.items?.[tupleIndex] : undefined
+    return tupleItem ?? target.def.rest ?? undefined
   }
   return undefined
 }

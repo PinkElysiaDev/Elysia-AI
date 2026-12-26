@@ -294,6 +294,7 @@ interface ActiveTurnEntry {
   readonly principal: PrincipalRef
   readonly metadata?: Readonly<Record<string, unknown>>
   readonly filterContext?: ToolFilterContext
+  readonly allowedTools?: readonly string[]
   readonly startedAt: number
   readonly abortController: AbortController
   readonly done: Promise<TurnOutcome>
@@ -309,6 +310,10 @@ interface FollowupWaiter {
   readonly externalSignal?: AbortSignal
   readonly detachSignalListener: () => void
   isCancelled: boolean
+}
+
+interface AdmittedTurnInput extends SubmitTurnInput {
+  readonly modelId: string
 }
 
 function extractSignalAbortReason(signal: AbortSignal): string {
@@ -544,6 +549,7 @@ function buildEnqueueInboxInput(
     modelId: input.modelId,
     systemSections: input.systemSections,
     metadata: input.metadata,
+    ...(input.filterContext !== undefined ? { filterContext: input.filterContext } : {}),
     ...pickTurnExecutionTuning(input),
   }
 }
@@ -987,8 +993,7 @@ export class AgentService extends Service implements AgentServiceApi {
     const activeTurn = this.activeTurnsBySession.get(sessionId)
     let hasCancelledActive = false
     if (activeTurn) {
-      activeTurn.abortController.abort(createAbortReasonError(reason))
-      await activeTurn.done
+      await this.abortActiveTurnAndAwait(activeTurn, reason)
       hasCancelledActive = true
     }
     const cancelledPending = runtime.appender.isClosed
@@ -1041,8 +1046,7 @@ export class AgentService extends Service implements AgentServiceApi {
   ): Promise<boolean> {
     const active = this.activeTurnsById.get(turnId)
     if (active) {
-      active.abortController.abort(createAbortReasonError(reason))
-      await active.done
+      await this.abortActiveTurnAndAwait(active, reason)
       return true
     }
 
@@ -1052,14 +1056,21 @@ export class AgentService extends Service implements AgentServiceApi {
     return this.sessionAdmissionLocks.runExclusive(waiter.sessionId, async () => {
       const promotedActive = this.activeTurnsById.get(turnId)
       if (promotedActive) {
-        promotedActive.abortController.abort(createAbortReasonError(reason))
-        await promotedActive.done
+        await this.abortActiveTurnAndAwait(promotedActive, reason)
         return true
       }
       if (waiter.isCancelled) return false
       await this.finalizeCancelledWaiterLocked(waiter, reason)
       return true
     })
+  }
+
+  private async abortActiveTurnAndAwait(
+    activeTurn: ActiveTurnEntry,
+    reason: string,
+  ): Promise<void> {
+    activeTurn.abortController.abort(createAbortReasonError(reason))
+    await activeTurn.done
   }
 
   /**
@@ -1529,18 +1540,22 @@ export class AgentService extends Service implements AgentServiceApi {
     parentSessionId: string,
   ): readonly string[] {
     const activeTurn = this.activeTurnsBySession.get(parentSessionId)
-    const visibleToolNames = toolSearch
+    let allowedNames = toolSearch
       .getVisibleDefinitions(parentSessionId, activeTurn?.filterContext)
       .map((def) => def.name)
+    if (activeTurn?.allowedTools !== undefined) {
+      const turnAllowedSet = new Set(activeTurn.allowedTools)
+      allowedNames = allowedNames.filter((toolName) => turnAllowedSet.has(toolName))
+    }
     const fusionAllowedTools = extractStringListMetadata(
       activeTurn?.metadata,
       FUSION_ALLOWED_TOOLS_METADATA_KEY,
     )
-    if (fusionAllowedTools === undefined) {
-      return visibleToolNames
+    if (fusionAllowedTools !== undefined) {
+      const fusionAllowedSet = new Set(fusionAllowedTools)
+      allowedNames = allowedNames.filter((toolName) => fusionAllowedSet.has(toolName))
     }
-    const fusionAllowedSet = new Set(fusionAllowedTools)
-    return visibleToolNames.filter((toolName) => fusionAllowedSet.has(toolName))
+    return allowedNames
   }
 
   private async startRuntimeSubsystems(
@@ -1804,11 +1819,7 @@ export class AgentService extends Service implements AgentServiceApi {
     if (this.serviceCtx.llm.getModelInfo(fallbackModelId) !== undefined) {
       return fallbackModelId
     }
-    const firstRegistered = this.serviceCtx.llm.listModels()[0]
-    if (firstRegistered !== undefined) {
-      return firstRegistered.id
-    }
-    return fallbackModelId
+    return this.serviceCtx.llm.listModels()[0]?.id ?? fallbackModelId
   }
 
   private async persistSessionModelIfChanged(
@@ -1831,7 +1842,7 @@ export class AgentService extends Service implements AgentServiceApi {
     const runtime = this.requireActiveRuntime()
     const effectiveModelId = this.resolveEffectiveModelId(input.modelId, fetchedSession.modelId)
 
-    const normalizedInput: SubmitTurnInput = {
+    const normalizedInput: AdmittedTurnInput = {
       ...input,
       modelId: effectiveModelId,
       metadata: mergeTurnMetadata(input.metadata, input.isMemoryEnabled),
@@ -1873,17 +1884,17 @@ export class AgentService extends Service implements AgentServiceApi {
 
   private async enqueueFollowupAndRegisterWaiter(
     fetchedSession: AgentSessionRecord,
-    input: SubmitTurnInput,
+    input: AdmittedTurnInput,
   ): Promise<TurnHandle> {
     const { inbox } = this.requireActiveRuntime()
     const enqueued = await inbox.enqueue(buildEnqueueInboxInput(input, InboxMode.FOLLOWUP, null))
-    await this.persistSessionModelIfChanged(fetchedSession, input.modelId ?? fetchedSession.modelId)
+    await this.persistSessionModelIfChanged(fetchedSession, input.modelId)
     return this.registerFollowupWaiterHandle(fetchedSession.id, enqueued.item, input.signal)
   }
 
   private async enqueueBehindPendingInboxItems(
     fetchedSession: AgentSessionRecord,
-    input: SubmitTurnInput,
+    input: AdmittedTurnInput,
     loopConfig: AgentLoopConfig,
   ): Promise<TurnHandle> {
     await this.assertPerSessionQueueCapacity(fetchedSession.id, loopConfig)
@@ -1914,7 +1925,7 @@ export class AgentService extends Service implements AgentServiceApi {
 
   private async enqueueWhileSessionBusy(
     fetchedSession: AgentSessionRecord,
-    input: SubmitTurnInput,
+    input: AdmittedTurnInput,
     activeTurn: ActiveTurnEntry,
   ): Promise<TurnHandle> {
     const requestedMode = input.inboxMode ?? InboxMode.FOLLOWUP
@@ -1930,7 +1941,7 @@ export class AgentService extends Service implements AgentServiceApi {
     const enqueued = await inbox.enqueue(
       buildEnqueueInboxInput(input, requestedMode, activeTurn.principal, activeTurn.turnId),
     )
-    await this.persistSessionModelIfChanged(fetchedSession, input.modelId ?? fetchedSession.modelId)
+    await this.persistSessionModelIfChanged(fetchedSession, input.modelId)
 
     if (enqueued.item.mode === InboxMode.STEER) {
       return Object.freeze({
@@ -1958,7 +1969,7 @@ export class AgentService extends Service implements AgentServiceApi {
 
   private async enqueueWhileAwaitingRehydratedApproval(
     fetchedSession: AgentSessionRecord,
-    input: SubmitTurnInput,
+    input: AdmittedTurnInput,
   ): Promise<TurnHandle> {
     await this.assertPerSessionQueueCapacity(input.sessionId, this.readLoopConfig())
     return this.enqueueFollowupAndRegisterWaiter(fetchedSession, input)
@@ -1966,7 +1977,7 @@ export class AgentService extends Service implements AgentServiceApi {
 
   private async enqueueForConcurrencyLimit(
     fetchedSession: AgentSessionRecord,
-    input: SubmitTurnInput,
+    input: AdmittedTurnInput,
     loopConfig: AgentLoopConfig,
   ): Promise<TurnHandle> {
     await this.assertPerSessionQueueCapacity(input.sessionId, loopConfig)
@@ -2009,11 +2020,19 @@ export class AgentService extends Service implements AgentServiceApi {
     return true
   }
 
-  private pruneWaitingSessionIfEmpty(sessionId: string): void {
+  private countActiveFollowupWaiters(sessionId: string): number {
+    let activeCount = 0
     for (const waiter of this.followupWaiters.values()) {
       if (waiter.sessionId === sessionId && !waiter.isCancelled) {
-        return
+        activeCount += 1
       }
+    }
+    return activeCount
+  }
+
+  private pruneWaitingSessionIfEmpty(sessionId: string): void {
+    if (this.countActiveFollowupWaiters(sessionId) > 0) {
+      return
     }
     const index = this.waitingSessionQueue.indexOf(sessionId)
     if (index >= 0) {
@@ -2023,7 +2042,7 @@ export class AgentService extends Service implements AgentServiceApi {
 
   private registerFollowupWaiterHandle(
     sessionId: string,
-    item: PendingInboxItem,
+    pendingItem: PendingInboxItem,
     externalSignal?: AbortSignal,
   ): TurnHandle {
     let resolveOutcome!: (outcome: TurnOutcome) => void
@@ -2032,13 +2051,13 @@ export class AgentService extends Service implements AgentServiceApi {
     })
     const onExternalAbort = (): void => {
       if (!externalSignal) return
-      void this.cancelTurn(item.inboxId, extractSignalAbortReason(externalSignal))
+      void this.cancelTurn(pendingItem.inboxId, extractSignalAbortReason(externalSignal))
     }
     const detachSignalListener = (): void => {
       externalSignal?.removeEventListener(ABORT_EVENT_NAME, onExternalAbort)
     }
     const waiter: FollowupWaiter = {
-      inboxId: item.inboxId,
+      inboxId: pendingItem.inboxId,
       sessionId,
       promise,
       resolve: resolveOutcome,
@@ -2046,7 +2065,7 @@ export class AgentService extends Service implements AgentServiceApi {
       detachSignalListener,
       isCancelled: false,
     }
-    this.followupWaiters.set(item.inboxId, waiter)
+    this.followupWaiters.set(pendingItem.inboxId, waiter)
 
     if (externalSignal) {
       if (externalSignal.aborted) {
@@ -2057,13 +2076,13 @@ export class AgentService extends Service implements AgentServiceApi {
     }
 
     return Object.freeze({
-      turnId: item.inboxId,
+      turnId: pendingItem.inboxId,
       sessionId,
       queued: true,
       inboxMode: InboxMode.FOLLOWUP,
       done: promise,
       cancel: async (reason?: string) => {
-        await this.cancelTurn(item.inboxId, reason)
+        await this.cancelTurn(pendingItem.inboxId, reason)
       },
     })
   }
@@ -2119,6 +2138,7 @@ export class AgentService extends Service implements AgentServiceApi {
       readonly principal: PrincipalRef
       readonly metadata?: Readonly<Record<string, unknown>>
       readonly filterContext?: ToolFilterContext
+      readonly allowedTools?: readonly string[]
     },
     abortController: AbortController,
   ): {
@@ -2135,6 +2155,7 @@ export class AgentService extends Service implements AgentServiceApi {
       principal: params.principal,
       metadata: params.metadata,
       filterContext: params.filterContext,
+      allowedTools: params.allowedTools,
       startedAt: this.now(),
       abortController,
       done,
@@ -2235,15 +2256,18 @@ export class AgentService extends Service implements AgentServiceApi {
   }
 
   private async tryLaunchNextFollowup(sessionId: string): Promise<TurnHandle | null> {
-    if (!this.canStartTurnForSession(sessionId)) {
+    const runtime = this.activeRuntime
+    if (!runtime || runtime.appender.isClosed || !this.canStartTurnForSession(sessionId)) {
       return null
     }
-
-    const runtime = this.activeRuntime
-    if (!runtime || runtime.appender.isClosed) return null
     const session = await runtime.appender.getSession(sessionId)
-    if (!session || session.status === AgentSessionStatus.ARCHIVED) return null
-    if (await this.isSessionAwaitingRehydratedApproval(runtime, session)) return null
+    if (
+      !session ||
+      session.status === AgentSessionStatus.ARCHIVED ||
+      (await this.isSessionAwaitingRehydratedApproval(runtime, session))
+    ) {
+      return null
+    }
 
     return this.dequeueAndLaunchQueuedTurn(session, runtime.inbox)
   }
@@ -2270,13 +2294,13 @@ export class AgentService extends Service implements AgentServiceApi {
     inbox: DurableInbox,
   ): Promise<TurnHandle | null> {
     while (this.isAcceptingTurns && !this.archivingSessions.has(session.id)) {
-      const item = await inbox.dequeueNextAny(session.id, {})
-      if (!item) {
+      const pendingItem = await inbox.dequeueNextAny(session.id, {})
+      if (!pendingItem) {
         this.pruneWaitingSessionIfEmpty(session.id)
         return null
       }
 
-      const waiter = this.claimFollowupWaiter(item.inboxId)
+      const waiter = this.claimFollowupWaiter(pendingItem.inboxId)
       this.pruneWaitingSessionIfEmpty(session.id)
       if (waiter && (waiter.isCancelled || waiter.externalSignal?.aborted)) {
         continue
@@ -2284,15 +2308,16 @@ export class AgentService extends Service implements AgentServiceApi {
 
       return this.launchTurn({
         session,
-        turnId: item.inboxId,
-        content: item.content,
-        principal: item.principal,
-        modelId: this.resolveEffectiveModelId(item.modelId, session.modelId),
-        systemSections: item.systemSections,
-        metadata: item.metadata,
+        turnId: pendingItem.inboxId,
+        content: pendingItem.content,
+        principal: pendingItem.principal,
+        modelId: this.resolveEffectiveModelId(pendingItem.modelId, session.modelId),
+        systemSections: pendingItem.systemSections,
+        metadata: pendingItem.metadata,
+        filterContext: pendingItem.filterContext,
         externalSignal: waiter?.externalSignal,
         waiter,
-        ...pickTurnExecutionTuning(item),
+        ...pickTurnExecutionTuning(pendingItem),
       })
     }
     return null
@@ -2437,27 +2462,15 @@ export class AgentService extends Service implements AgentServiceApi {
       origin,
     )
     if (eventsToAppend === null) return
-
-    const hasRemainingPending = await this.hasRemainingPendingApprovals(runtime, ticket.sessionId)
-    if (!hasRemainingPending) {
-      eventsToAppend.push(
-        buildRehydratedApprovalCompletedEvent({
-          sessionId: ticket.sessionId,
-          turnId: ticket.turnId,
-          approvalId: ticket.id,
-          toolCallId: ticket.toolCallId,
-          createdAt: this.now(),
-        }),
-      )
-    }
-    await runtime.appender.appendBatchInSession(ticket.sessionId, eventsToAppend, {
-      nextSessionStatus: hasRemainingPending
-        ? AgentSessionStatus.WAITING_APPROVAL
-        : AgentSessionStatus.IDLE,
-    })
-    if (!hasRemainingPending) {
-      this.scheduleFollowupDrain(ticket.sessionId)
-    }
+    await this.commitRehydrationBatch(runtime, ticket.sessionId, eventsToAppend, () =>
+      buildRehydratedApprovalCompletedEvent({
+        sessionId: ticket.sessionId,
+        turnId: ticket.turnId,
+        approvalId: ticket.id,
+        toolCallId: ticket.toolCallId,
+        createdAt: this.now(),
+      }),
+    )
   }
 
   private async collectApprovedRehydrationEvents(
@@ -2562,19 +2575,28 @@ export class AgentService extends Service implements AgentServiceApi {
       eventsToAppend.push(buildRehydratedApprovalErrorResultEvent(failureInput))
     }
 
-    const hasRemainingPending = await this.hasRemainingPendingApprovals(runtime, ticket.sessionId)
-    if (!hasRemainingPending) {
-      eventsToAppend.push(buildRehydratedApprovalAbortedEvent(failureInput))
-    }
-    const nextSessionStatus = hasRemainingPending
-      ? AgentSessionStatus.WAITING_APPROVAL
-      : AgentSessionStatus.IDLE
+    await this.commitRehydrationBatch(runtime, ticket.sessionId, eventsToAppend, () =>
+      buildRehydratedApprovalAbortedEvent(failureInput),
+    )
+  }
 
-    await runtime.appender.appendBatchInSession(ticket.sessionId, eventsToAppend, {
-      nextSessionStatus,
+  private async commitRehydrationBatch(
+    runtime: ActiveAgentRuntime,
+    sessionId: string,
+    eventsToAppend: AppendEventInput[],
+    buildTerminalEvent: () => AppendEventInput,
+  ): Promise<void> {
+    const hasRemainingPending = await this.hasRemainingPendingApprovals(runtime, sessionId)
+    if (!hasRemainingPending) {
+      eventsToAppend.push(buildTerminalEvent())
+    }
+    await runtime.appender.appendBatchInSession(sessionId, eventsToAppend, {
+      nextSessionStatus: hasRemainingPending
+        ? AgentSessionStatus.WAITING_APPROVAL
+        : AgentSessionStatus.IDLE,
     })
     if (!hasRemainingPending) {
-      this.scheduleFollowupDrain(ticket.sessionId)
+      this.scheduleFollowupDrain(sessionId)
     }
   }
 
@@ -2724,12 +2746,7 @@ export class AgentService extends Service implements AgentServiceApi {
     sessionId: string,
     loopConfig: AgentLoopConfig,
   ): Promise<void> {
-    let inMemoryWaiterCount = 0
-    for (const waiter of this.followupWaiters.values()) {
-      if (waiter.sessionId === sessionId && !waiter.isCancelled) {
-        inMemoryWaiterCount += 1
-      }
-    }
+    const inMemoryWaiterCount = this.countActiveFollowupWaiters(sessionId)
     const persistedPending = await this.requireActiveRuntime().inbox.listPending(sessionId)
     const queuedCount = Math.max(inMemoryWaiterCount, persistedPending.followup.length)
     if (queuedCount >= loopConfig.maxQueuedTurnsPerSession) {

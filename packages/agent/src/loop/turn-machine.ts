@@ -193,6 +193,20 @@ function formatErrorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
 }
 
+function resolveLlmErrorCode(error: unknown): string {
+  return ElysiaError.is(error) ? error.code : LlmErrorCode.UPSTREAM_ERROR
+}
+
+function isNonEmptyString(value: string | undefined): value is string {
+  return value !== undefined && value.length > 0
+}
+
+function getOrderedStreamBlockEntries(
+  blocks: ReadonlyMap<number, StreamBlockDraft>,
+): [number, StreamBlockDraft][] {
+  return [...blocks.entries()].sort(([left], [right]) => left - right)
+}
+
 function isAbortSignalError(signal: AbortSignal, error: unknown): boolean {
   if (signal.aborted) return true
   if (ElysiaError.is(error)) {
@@ -316,41 +330,39 @@ function isSpillLocatorRecord(value: unknown): value is SpillLocator {
 }
 
 function applyChunkToCollection(chunk: LlmStreamChunk, state: StreamCollectionState): void {
-  if (chunk.type === 'block_start') {
-    state.blocks.set(chunk.index, {
-      blockType: chunk.blockType,
-      toolUseId: chunk.toolUseId,
-      toolName: chunk.toolName,
-      redactedData: chunk.redactedData,
-      continuationToken: chunk.continuationToken,
-      parts: [],
-      signatureParts: [],
-    })
-    return
-  }
-  if (chunk.type === 'text_delta') {
-    state.blocks.get(chunk.index)?.parts.push(chunk.text)
-    return
-  }
-  if (chunk.type === 'thinking_delta') {
-    state.blocks.get(chunk.index)?.parts.push(chunk.thinking)
-    return
-  }
-  if (chunk.type === 'thinking_signature_delta') {
-    state.blocks.get(chunk.index)?.signatureParts.push(chunk.signature)
-    return
-  }
-  if (chunk.type === 'tool_input_delta') {
-    state.blocks.get(chunk.index)?.parts.push(chunk.partialJson)
-    return
-  }
-  if (chunk.type === 'usage') {
-    state.usage = addTokenUsageBuckets(state.usage, chunk.usage)
-    return
-  }
-  if (chunk.type === 'message_stop') {
-    state.hasReceivedMessageStop = true
-    state.finishReason = chunk.finishReason
+  switch (chunk.type) {
+    case 'block_start':
+      state.blocks.set(chunk.index, {
+        blockType: chunk.blockType,
+        toolUseId: chunk.toolUseId,
+        toolName: chunk.toolName,
+        redactedData: chunk.redactedData,
+        continuationToken: chunk.continuationToken,
+        parts: [],
+        signatureParts: [],
+      })
+      return
+    case 'text_delta':
+      state.blocks.get(chunk.index)?.parts.push(chunk.text)
+      return
+    case 'thinking_delta':
+      state.blocks.get(chunk.index)?.parts.push(chunk.thinking)
+      return
+    case 'thinking_signature_delta':
+      state.blocks.get(chunk.index)?.signatureParts.push(chunk.signature)
+      return
+    case 'tool_input_delta':
+      state.blocks.get(chunk.index)?.parts.push(chunk.partialJson)
+      return
+    case 'usage':
+      state.usage = addTokenUsageBuckets(state.usage, chunk.usage)
+      return
+    case 'message_stop':
+      state.hasReceivedMessageStop = true
+      state.finishReason = chunk.finishReason
+      return
+    default:
+      return
   }
 }
 
@@ -385,7 +397,7 @@ function buildThinkingContentBlock(draft: StreamBlockDraft): ThinkingContentBloc
   const thinking = draft.parts.join('')
   const signature = draft.signatureParts.join('')
   const hasSignature = signature.length > 0
-  const hasRedactedData = draft.redactedData !== undefined && draft.redactedData.length > 0
+  const hasRedactedData = isNonEmptyString(draft.redactedData)
   if (thinking.length === 0 && !hasSignature && !hasRedactedData) {
     return null
   }
@@ -401,7 +413,7 @@ function parseCollectedStreamBlocks(blocks: Map<number, StreamBlockDraft>): Pars
   const assistantBlocks: ContentBlock[] = []
   const textParts: string[] = []
   const toolCalls: ToolCallRequest[] = []
-  const ordered = [...blocks.entries()].sort(([left], [right]) => left - right)
+  const ordered = getOrderedStreamBlockEntries(blocks)
 
   for (const [index, draft] of ordered) {
     const joined = draft.parts.join('')
@@ -432,8 +444,7 @@ function parseCollectedStreamBlocks(blocks: Map<number, StreamBlockDraft>): Pars
         invalidToolReason: parsedInput.reason,
       }
     }
-    const hasContinuationToken =
-      draft.continuationToken !== undefined && draft.continuationToken.length > 0
+    const hasContinuationToken = isNonEmptyString(draft.continuationToken)
     toolCalls.push({
       toolCallId,
       toolName,
@@ -460,7 +471,7 @@ function buildAttemptAuditPayload(
   const partialThinkingParts: string[] = []
   const partialTools: Array<Record<string, string>> = []
 
-  const ordered = [...state.blocks.entries()].sort(([left], [right]) => left - right)
+  const ordered = getOrderedStreamBlockEntries(state.blocks)
   for (const [, draft] of ordered) {
     const joined = draft.parts.join('')
     if (draft.blockType === 'text') partialTextParts.push(joined)
@@ -560,7 +571,13 @@ function createSyntheticInterruptedToolResult(
   })
 }
 
-function createDisabledToolResult(toolName: string): ToolExecutionResult {
+function createRestrictedToolResult(
+  toolName: string,
+  isOutsideAllowedList: boolean,
+): ToolExecutionResult {
+  const reason = isOutsideAllowedList
+    ? `is not permitted by the allowedTools whitelist for this turn`
+    : `is disabled for this turn`
   return Object.freeze({
     ok: false,
     errorCode: ToolErrorCode.GUARD_DENIED,
@@ -568,7 +585,7 @@ function createDisabledToolResult(toolName: string): ToolExecutionResult {
     content: Object.freeze([
       Object.freeze({
         type: ContentBlockType.TEXT,
-        text: `[${ToolErrorCode.GUARD_DENIED}] Tool "${toolName}" is disabled for this turn.`,
+        text: `[${ToolErrorCode.GUARD_DENIED}] Tool "${toolName}" ${reason}.`,
       }),
     ]),
   })
@@ -582,6 +599,7 @@ function createDisabledToolResult(toolName: string): ToolExecutionResult {
 export class TurnMachine {
   private readonly options: TurnMachineOptions
   private readonly now: () => number
+  private readonly allowedToolSet: ReadonlySet<string> | null
   private readonly disabledToolSet: ReadonlySet<string>
 
   private currentPhase: TurnPhase = TurnPhase.PROCESSING_INPUT
@@ -604,6 +622,7 @@ export class TurnMachine {
   constructor(options: TurnMachineOptions) {
     this.options = options
     this.now = options.now ?? Date.now
+    this.allowedToolSet = options.allowedTools !== undefined ? new Set(options.allowedTools) : null
     this.disabledToolSet = new Set(options.disabledTools ?? [])
   }
 
@@ -642,7 +661,7 @@ export class TurnMachine {
           errorMessage: reason,
         })
       }
-      const errorCode = ElysiaError.is(error) ? error.code : LlmErrorCode.UPSTREAM_ERROR
+      const errorCode = resolveLlmErrorCode(error)
       return this.convergeTerminal({
         phase: TurnPhase.ERROR,
         startedAt,
@@ -812,6 +831,17 @@ export class TurnMachine {
     return { messages, tools: this.resolveVisibleStepTools(activeEvents) }
   }
 
+  private isToolPermitted(toolName: string): boolean {
+    if (this.allowedToolSet !== null && !this.allowedToolSet.has(toolName)) {
+      return false
+    }
+    return !this.disabledToolSet.has(toolName)
+  }
+
+  private hasActiveToolRestriction(): boolean {
+    return this.allowedToolSet !== null || this.disabledToolSet.size > 0
+  }
+
   private resolveVisibleStepTools(
     activeEvents: readonly AgentEventRecord[],
   ): readonly LlmToolDefinition[] {
@@ -828,8 +858,8 @@ export class TurnMachine {
       })
     }
 
-    return this.disabledToolSet.size > 0
-      ? visibleTools.filter((tool) => !this.disabledToolSet.has(tool.name))
+    return this.hasActiveToolRestriction()
+      ? visibleTools.filter((tool) => this.isToolPermitted(tool.name))
       : visibleTools
   }
 
@@ -839,8 +869,8 @@ export class TurnMachine {
       turnId: this.options.turnId,
       stepId,
     })
-    const stepEvents = steerItems.map((item) =>
-      this.buildSteerUserMessageEvent(stepId, item, timestamp),
+    const stepEvents = steerItems.map((steerItem) =>
+      this.buildSteerUserMessageEvent(stepId, steerItem, timestamp),
     )
 
     if (this.pendingInjectedPrompt !== null) {
@@ -856,7 +886,7 @@ export class TurnMachine {
 
   private buildSteerUserMessageEvent(
     stepId: string,
-    item: {
+    steerItem: {
       readonly inboxId: string
       readonly content: readonly ContentBlock[]
       readonly principal: PrincipalRef
@@ -871,9 +901,13 @@ export class TurnMachine {
       type: AgentEventType.USER_MESSAGE,
       surface: EventSurface.APPEND,
       payload: {
-        content: item.content,
-        principal: item.principal,
-        metadata: { ...(item.metadata ?? {}), source: SOURCE_STEER, inboxId: item.inboxId },
+        content: steerItem.content,
+        principal: steerItem.principal,
+        metadata: {
+          ...(steerItem.metadata ?? {}),
+          source: SOURCE_STEER,
+          inboxId: steerItem.inboxId,
+        },
       },
       createdAt,
     }
@@ -1012,9 +1046,9 @@ export class TurnMachine {
           this.setPhase(TurnPhase.EXECUTING_TOOLS)
         }
       },
-      onItemSettled: (index, item) => {
+      onItemSettled: (index, settledItem) => {
         const targetIndex = resolveSettledIndex ? resolveSettledIndex(index) : index
-        this.settledToolsByIndex.set(targetIndex, item)
+        this.settledToolsByIndex.set(targetIndex, settledItem)
       },
     }
   }
@@ -1023,9 +1057,9 @@ export class TurnMachine {
     stepId: string,
     loadedSkills: ReadonlySet<string>,
   ): StreamingToolCoordinator | null {
-    // Disable speculative prefetch when per-turn disabledTools is active so a hallucinated
-    // disabled call can never begin executing before the turn-level guard rejects it.
-    if (!this.options.config.enableStreamingToolPrefetch || this.disabledToolSet.size > 0) {
+    // Disable speculative prefetch when per-turn allowedTools or disabledTools is active so a
+    // hallucinated restricted call can never begin executing before the turn-level guard rejects it.
+    if (!this.options.config.enableStreamingToolPrefetch || this.hasActiveToolRestriction()) {
       return null
     }
     return createStreamingToolCoordinator({
@@ -1163,11 +1197,7 @@ export class TurnMachine {
     const isAborted = isAbortSignalError(this.options.signal, error)
     if (isAborted && !state.hasReceivedChunk) return
 
-    const errorCode = isAborted
-      ? AgentErrorCode.TURN_CANCELLED
-      : ElysiaError.is(error)
-        ? error.code
-        : LlmErrorCode.UPSTREAM_ERROR
+    const errorCode = isAborted ? AgentErrorCode.TURN_CANCELLED : resolveLlmErrorCode(error)
     try {
       await this.options.appender.append({
         sessionId: this.options.sessionId,
@@ -1286,7 +1316,7 @@ export class TurnMachine {
         this.recordStepUsageAnchor(lastToolCallSeq, unanchoredUsage)
       }
       this.setPhase(TurnPhase.EXECUTING_TOOLS)
-      batchItems = await this.executeBatchRespectingDisabledTools(
+      batchItems = await this.executeBatchRespectingToolRestrictions(
         stepId,
         toolCalls,
         loadedSkills,
@@ -1299,19 +1329,19 @@ export class TurnMachine {
 
     this.setPhase(TurnPhase.AGGREGATING_RESULTS)
     await this.commitToolResultEvents(stepId, batchItems)
-    return batchItems.some((item) => item.shouldStopTurn)
+    return batchItems.some((batchItem) => batchItem.shouldStopTurn)
   }
 
-  private async executeBatchRespectingDisabledTools(
+  private async executeBatchRespectingToolRestrictions(
     stepId: string,
     toolCalls: readonly ToolCallRequest[],
     loadedSkills: ReadonlySet<string>,
     coordinator: StreamingToolCoordinator | null,
   ): Promise<readonly ToolBatchExecutionItem[]> {
-    const hasDisabledCall =
-      this.disabledToolSet.size > 0 &&
-      toolCalls.some((call) => this.disabledToolSet.has(call.toolName))
-    if (!hasDisabledCall) {
+    const hasRestrictedCall =
+      this.hasActiveToolRestriction() &&
+      toolCalls.some((call) => !this.isToolPermitted(call.toolName))
+    if (!hasRestrictedCall) {
       return coordinator
         ? coordinator.finalizeBatch(toolCalls)
         : this.options.pipeline.executeBatch(
@@ -1320,43 +1350,56 @@ export class TurnMachine {
           )
     }
 
-    const enabledCalls: ToolCallRequest[] = []
-    const enabledIndices: number[] = []
     const results: ToolBatchExecutionItem[] = new Array<ToolBatchExecutionItem>(toolCalls.length)
-    for (const [index, call] of toolCalls.entries()) {
-      if (this.disabledToolSet.has(call.toolName)) {
-        const deniedItem: ToolBatchExecutionItem = Object.freeze({
-          toolCallId: call.toolCallId,
-          toolName: call.toolName,
-          result: createDisabledToolResult(call.toolName),
-          shouldStopTurn: false,
-        })
-        results[index] = deniedItem
-        this.settledToolsByIndex.set(index, deniedItem)
-      } else {
-        enabledCalls.push(call)
-        enabledIndices.push(index)
-      }
+    const { enabledCalls, enabledIndices } = this.partitionToolCallsByRestriction(
+      toolCalls,
+      results,
+    )
+    if (enabledCalls.length === 0) {
+      return results
     }
 
-    if (enabledCalls.length > 0) {
-      const executed = await this.options.pipeline.executeBatch(
-        enabledCalls,
-        this.buildFiveGateStepOptions(
-          stepId,
-          loadedSkills,
-          (batchIndex) => enabledIndices[batchIndex] ?? batchIndex,
-        ),
-      )
-      for (const [offset, item] of executed.entries()) {
-        const originalIndex = enabledIndices[offset]
-        if (originalIndex !== undefined) {
-          results[originalIndex] = item
-          this.settledToolsByIndex.set(originalIndex, item)
-        }
-      }
+    const executed = await this.options.pipeline.executeBatch(
+      enabledCalls,
+      this.buildFiveGateStepOptions(
+        stepId,
+        loadedSkills,
+        (batchIndex) => enabledIndices[batchIndex] ?? batchIndex,
+      ),
+    )
+    for (const [offset, settledItem] of executed.entries()) {
+      const originalIndex = enabledIndices[offset]
+      if (originalIndex === undefined) continue
+      results[originalIndex] = settledItem
+      this.settledToolsByIndex.set(originalIndex, settledItem)
     }
     return results
+  }
+
+  private partitionToolCallsByRestriction(
+    toolCalls: readonly ToolCallRequest[],
+    results: ToolBatchExecutionItem[],
+  ): { readonly enabledCalls: ToolCallRequest[]; readonly enabledIndices: number[] } {
+    const enabledCalls: ToolCallRequest[] = []
+    const enabledIndices: number[] = []
+    for (const [index, call] of toolCalls.entries()) {
+      if (this.isToolPermitted(call.toolName)) {
+        enabledCalls.push(call)
+        enabledIndices.push(index)
+        continue
+      }
+      const isOutsideAllowedList =
+        this.allowedToolSet !== null && !this.allowedToolSet.has(call.toolName)
+      const deniedItem: ToolBatchExecutionItem = Object.freeze({
+        toolCallId: call.toolCallId,
+        toolName: call.toolName,
+        result: createRestrictedToolResult(call.toolName, isOutsideAllowedList),
+        shouldStopTurn: false,
+      })
+      results[index] = deniedItem
+      this.settledToolsByIndex.set(index, deniedItem)
+    }
+    return { enabledCalls, enabledIndices }
   }
 
   private async commitToolCallEvents(
@@ -1374,7 +1417,7 @@ export class TurnMachine {
         toolCallId: call.toolCallId,
         toolName: call.toolName,
         input: call.rawInput,
-        ...(call.continuationToken !== undefined && call.continuationToken.length > 0
+        ...(isNonEmptyString(call.continuationToken)
           ? { continuationToken: call.continuationToken }
           : {}),
       },
@@ -1394,14 +1437,14 @@ export class TurnMachine {
     batchItems: readonly ToolBatchExecutionItem[],
   ): Promise<void> {
     const timestamp = this.now()
-    const inputs = batchItems.map((item) =>
+    const inputs = batchItems.map((batchItem) =>
       buildToolResultEventInput({
         sessionId: this.options.sessionId,
         turnId: this.options.turnId,
         stepId,
-        toolCallId: item.toolCallId,
-        toolName: item.toolName,
-        result: item.result,
+        toolCallId: batchItem.toolCallId,
+        toolName: batchItem.toolName,
+        result: batchItem.result,
         createdAt: timestamp,
       }),
     )

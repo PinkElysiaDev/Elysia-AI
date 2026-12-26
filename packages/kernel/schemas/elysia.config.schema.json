@@ -1014,6 +1014,65 @@
           "group": "advanced",
           "advanced": true,
           "reloadTier": "L0"
+        },
+        "assistant": {
+          "default": {},
+          "type": "object",
+          "properties": {
+            "systemPrompt": {
+              "default": "你是 Elysia-AI 控制平面的工程与配置助手，协助管理员诊断系统状态、审阅日志并调整插件配置。回答应准确、直接、可操作。",
+              "title": "控制台助手系统提示词",
+              "widget": "textarea",
+              "reloadTier": "L0",
+              "type": "string"
+            },
+            "modelId": {
+              "title": "控制台对话专属模型",
+              "widget": "combobox",
+              "optionsSource": {
+                "rpc": "llm/listModels",
+                "labelField": "displayName",
+                "valueField": "id",
+                "groupField": "providerId"
+              },
+              "reloadTier": "L0",
+              "type": "string",
+              "minLength": 1
+            },
+            "allowedTools": {
+              "default": [],
+              "title": "允许调用的工具白名单",
+              "description": "留空允许全部已注册工具；填写后仅向控制台对话暴露所选工具",
+              "widget": "tags",
+              "optionsSource": {
+                "rpc": "agent/listTools",
+                "labelField": "name",
+                "valueField": "name",
+                "descriptionField": "description"
+              },
+              "reloadTier": "L0",
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 }
+            },
+            "disabledTools": {
+              "default": [],
+              "title": "禁用工具列表",
+              "widget": "tags",
+              "optionsSource": {
+                "rpc": "agent/listTools",
+                "labelField": "name",
+                "valueField": "name",
+                "descriptionField": "description"
+              },
+              "reloadTier": "L0",
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 }
+            }
+          },
+          "additionalProperties": false,
+          "title": "控制台 Agent 助手",
+          "group": "assistant",
+          "reloadTier": "L0"
         }
       },
       "additionalProperties": false,
@@ -1023,12 +1082,18 @@
         { "id": "network", "title": "服务监听与网络", "description": "配置控制台端口、绑定地址与 TLS 证书", "order": 1 },
         { "id": "security", "title": "鉴权与访问控制", "description": "登录认证模式、管理令牌与跨域来源", "order": 2 },
         {
+          "id": "assistant",
+          "title": "控制台 Agent 助手",
+          "description": "配置控制台对话的默认系统提示词、专属模型与工具范围",
+          "order": 3
+        },
+        {
           "id": "advanced",
           "title": "WebSocket 与上传限额",
           "collapsible": true,
           "defaultCollapsed": true,
           "advanced": true,
-          "order": 3
+          "order": 4
         }
       ]
     },
@@ -1248,6 +1313,13 @@
             },
             "summaryModelId": {
               "title": "摘要专用模型",
+              "widget": "combobox",
+              "optionsSource": {
+                "rpc": "llm/listModels",
+                "labelField": "displayName",
+                "valueField": "id",
+                "groupField": "providerId"
+              },
               "reloadTier": "L0",
               "type": "string",
               "minLength": 1
@@ -1501,6 +1573,65 @@
     "fusion": {
       "type": "object",
       "properties": {
+        "persona": {
+          "default": {},
+          "type": "object",
+          "properties": {
+            "systemPrompt": {
+              "default": "",
+              "title": "角色扮演系统提示词",
+              "widget": "textarea",
+              "reloadTier": "L0",
+              "type": "string"
+            },
+            "modelId": {
+              "title": "聊天渠道专属模型",
+              "widget": "combobox",
+              "optionsSource": {
+                "rpc": "llm/listModels",
+                "labelField": "displayName",
+                "valueField": "id",
+                "groupField": "providerId"
+              },
+              "reloadTier": "L0",
+              "type": "string",
+              "minLength": 1
+            },
+            "allowedTools": {
+              "default": [],
+              "title": "允许调用的工具白名单",
+              "description": "留空允许全部授权工具；填写后仅暴露所选工具",
+              "widget": "tags",
+              "optionsSource": {
+                "rpc": "agent/listTools",
+                "labelField": "name",
+                "valueField": "name",
+                "descriptionField": "description"
+              },
+              "reloadTier": "L0",
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 }
+            },
+            "disabledTools": {
+              "default": [],
+              "title": "禁用工具列表",
+              "widget": "tags",
+              "optionsSource": {
+                "rpc": "agent/listTools",
+                "labelField": "name",
+                "valueField": "name",
+                "descriptionField": "description"
+              },
+              "reloadTier": "L0",
+              "type": "array",
+              "items": { "type": "string", "minLength": 1 }
+            }
+          },
+          "additionalProperties": false,
+          "title": "角色人设与工具范围",
+          "group": "persona",
+          "reloadTier": "L0"
+        },
         "mode": {
           "default": "standard",
           "title": "聊天融合模式",
@@ -1765,15 +1896,21 @@
       "title": "Bot-Agent 聊天融合层",
       "reloadTier": "L0",
       "uiGroups": [
-        { "id": "routing", "title": "会话路由与模式", "description": "融合运行模式、上下文隔离粒度与忙碌处理", "order": 1 },
-        { "id": "trigger", "title": "消息唤醒触发器", "order": 2 },
-        { "id": "context", "title": "环境缓冲与连发合并", "description": "提升群聊自然感与连续输入合并", "order": 3 },
+        {
+          "id": "persona",
+          "title": "角色人设与工具范围",
+          "description": "配置聊天渠道的角色扮演提示词、专属模型与工具白名单/禁用列表",
+          "order": 1
+        },
+        { "id": "routing", "title": "会话路由与模式", "description": "融合运行模式、上下文隔离粒度与忙碌处理", "order": 2 },
+        { "id": "trigger", "title": "消息唤醒触发器", "order": 3 },
+        { "id": "context", "title": "环境缓冲与连发合并", "description": "提升群聊自然感与连续输入合并", "order": 4 },
         {
           "id": "delivery",
           "title": "流式输出与审批中继",
           "collapsible": true,
           "defaultCollapsed": true,
-          "order": 4
+          "order": 5
         }
       ]
     },

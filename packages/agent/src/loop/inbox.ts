@@ -8,6 +8,7 @@ import {
   type AppendEventInput,
   type PrincipalRef,
 } from '../session/types.ts'
+import type { ToolFilterContext } from '../tools/types.ts'
 import {
   AgentErrorCode,
   type InboxDequeuedPayload,
@@ -71,6 +72,8 @@ export interface EnqueueInboxInput extends TurnExecutionTuning {
   readonly systemSections?: readonly string[]
   /** Optional opaque metadata carried forward when the item executes. */
   readonly metadata?: Readonly<Record<string, unknown>>
+  /** Optional cross-platform scope context used to filter tools via `ctx.filters`. */
+  readonly filterContext?: ToolFilterContext
 }
 
 /**
@@ -156,14 +159,10 @@ export function canPrincipalSteerTurn(
   if (candidate.isAdmin) {
     return true
   }
-  if (activeTurnPrincipal === null) {
+  if (activeTurnPrincipal === null || candidate.userId === null) {
     return false
   }
-  return (
-    candidate.userId !== null &&
-    activeTurnPrincipal.userId !== null &&
-    candidate.userId === activeTurnPrincipal.userId
-  )
+  return candidate.userId === activeTurnPrincipal.userId
 }
 
 /**
@@ -218,12 +217,14 @@ function parsePendingInboxTuning(payload: Readonly<Record<string, unknown>>): Tu
   const maxOutputTokens = parsePositiveInteger(payload.maxOutputTokens)
   const reasoningEffort = parseReasoningEffort(payload.reasoningEffort)
   const maxSteps = parsePositiveInteger(payload.maxSteps)
+  const allowedTools = extractStringArray(payload.allowedTools)
   const disabledTools = extractStringArray(payload.disabledTools)
   return pickTurnExecutionTuning({
     temperature,
     maxOutputTokens,
     reasoningEffort,
     maxSteps,
+    allowedTools,
     disabledTools,
   })
 }
@@ -264,6 +265,9 @@ function parsePendingInboxItem(event: AgentEventRecord): PendingInboxItem | null
   const modelId = typeof payload.modelId === 'string' ? payload.modelId : undefined
   const systemSections = extractStringArray(payload.systemSections)
   const metadata = isPlainRecord(payload.metadata) ? payload.metadata : undefined
+  const filterContext = isPlainRecord(payload.filterContext)
+    ? (payload.filterContext as ToolFilterContext)
+    : undefined
 
   return Object.freeze({
     inboxId,
@@ -276,6 +280,7 @@ function parsePendingInboxItem(event: AgentEventRecord): PendingInboxItem | null
     modelId,
     systemSections,
     metadata,
+    ...(filterContext !== undefined ? { filterContext } : {}),
     ...parsePendingInboxTuning(payload),
     createdAt: event.createdAt,
   })
@@ -307,12 +312,12 @@ export function reconstructPendingInbox(
   const followup: PendingInboxItem[] = []
   for (const event of ordered) {
     if (event.type !== AgentEventType.INBOX_ENQUEUED) continue
-    const item = parsePendingInboxItem(event)
-    if (!item || dequeuedIds.has(item.inboxId)) continue
-    if (item.mode === InboxMode.STEER) {
-      steer.push(item)
+    const pendingItem = parsePendingInboxItem(event)
+    if (!pendingItem || dequeuedIds.has(pendingItem.inboxId)) continue
+    if (pendingItem.mode === InboxMode.STEER) {
+      steer.push(pendingItem)
     } else {
-      followup.push(item)
+      followup.push(pendingItem)
     }
   }
 
@@ -347,20 +352,23 @@ function buildEnqueuedPayload(
   if (input.metadata !== undefined) {
     payload.metadata = input.metadata
   }
+  if (input.filterContext !== undefined) {
+    payload.filterContext = input.filterContext
+  }
   return payload satisfies Partial<InboxEnqueuedPayload> & Record<string, unknown>
 }
 
 function buildDequeuedEventInput(
   sessionId: string,
-  item: PendingInboxItem,
+  pendingItem: PendingInboxItem,
   consumer: InboxConsumerRef,
   createdAt: number,
   reason?: string,
 ): AppendEventInput {
-  const effectiveTurnId = consumer.turnId ?? item.inboxId
+  const effectiveTurnId = consumer.turnId ?? pendingItem.inboxId
   const payload: InboxDequeuedPayload = {
-    inboxId: item.inboxId,
-    mode: item.mode,
+    inboxId: pendingItem.inboxId,
+    mode: pendingItem.mode,
     consumedByTurnId: effectiveTurnId,
     consumedByStepId: consumer.stepId ?? null,
     ...(reason !== undefined ? { reason } : {}),
@@ -488,8 +496,8 @@ export class DurableInbox {
       createdAt,
     })
 
-    const item = parsePendingInboxItem(record) as PendingInboxItem
-    return Object.freeze({ item, record, isDowngraded })
+    const pendingItem = parsePendingInboxItem(record) as PendingInboxItem
+    return Object.freeze({ item: pendingItem, record, isDowngraded })
   }
 
   private logDowngradedSteer(
@@ -631,8 +639,8 @@ export class DurableInbox {
       if (queues.steer.length === 0) return Object.freeze([])
 
       const timestamp = this.now()
-      const dequeueInputs = queues.steer.map((item) =>
-        buildDequeuedEventInput(sessionId, item, consumer, timestamp),
+      const dequeueInputs = queues.steer.map((pendingItem) =>
+        buildDequeuedEventInput(sessionId, pendingItem, consumer, timestamp),
       )
       await this.appender.appendBatchInSession(sessionId, dequeueInputs)
       return queues.steer
@@ -652,8 +660,8 @@ export class DurableInbox {
     return this.sessionLocks.runExclusive(sessionId, async () => {
       const queues = await this.listPending(sessionId)
       const target =
-        queues.followup.find((item) => item.inboxId === inboxId) ??
-        queues.steer.find((item) => item.inboxId === inboxId)
+        queues.followup.find((pendingItem) => pendingItem.inboxId === inboxId) ??
+        queues.steer.find((pendingItem) => pendingItem.inboxId === inboxId)
       if (!target) return false
 
       await this.appender.append(
@@ -680,11 +688,11 @@ export class DurableInbox {
       if (pending.length === 0) return 0
 
       const timestamp = this.now()
-      const dequeueInputs = pending.map((item) =>
+      const dequeueInputs = pending.map((pendingItem) =>
         buildDequeuedEventInput(
           sessionId,
-          item,
-          { turnId: item.inboxId, stepId: null },
+          pendingItem,
+          { turnId: pendingItem.inboxId, stepId: null },
           timestamp,
           reason,
         ),
